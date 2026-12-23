@@ -1707,3 +1707,10 @@ A/B arms and diagnostic censuses are in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §64.
 | variable | default | class | what it does |
 |---|---|---|---|
 | `GGML_CUDA_MMVF_STALL_PAD` | `8` | tuning (value) | Padding block rows added to a `mul_mat_vec_f` launch on RDNA4 when `ggml_cuda_grid_stall_pad()` fires (the gfx1201 dispatch-stall workaround, §7.4).  `8` is the measured clean pad for a 513-block 512-row F32 router GEMV; `1` restores the old one-block pad; `0` disables this site (no pad at `mul_mat_vec_f`; `GGML_CUDA_GRID_STALL_PAD=0` still disables every site).  Inert off RDNA4 unless `GGML_CUDA_GRID_STALL_PAD=1` forces the helper on. |
+
+## 65. (pointer) the MoE identity no-split scheduler collapse — a kill switch, not an end-user variable
+
+`GGML_SCHED_MOE_IDENTITY_NOSPLIT` (default on; `=0` restores the normal split input copy and per-layer split
+boundaries) and the `GGML_SCHED_MOE_NOSPLIT_FORCE_FALLBACK` diagnostic are the switches for the block
+`0012`/`0016`/`0019` MoE identity no-split collapse.  The mechanism, safety fallbacks and `-lv 4` census are
+[`DIAGNOSTIC.md`](DIAGNOSTIC.md) §65.

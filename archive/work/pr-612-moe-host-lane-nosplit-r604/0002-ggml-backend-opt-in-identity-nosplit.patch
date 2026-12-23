@@ -1,0 +1,1019 @@
+From 99b806d667b029d6334699050a87765e64657799 Mon Sep 17 00:00:00 2001
+From: rdna-verify <verify@local>
+Date: Wed, 23 Dec 2026 08:52:03 +0800
+Subject: [PATCH 2/2] ggml-backend: opt-in identity nosplit
+
+
+diff --git a/ggml/src/ggml-backend-impl.h b/ggml/src/ggml-backend-impl.h
+index d3c28f465..dc4de03f2 100644
+--- a/ggml/src/ggml-backend-impl.h
++++ b/ggml/src/ggml-backend-impl.h
+@@ -453,6 +453,18 @@ extern "C" {
+         // APPENDED at the very end, so the other backends' positional initializers stay valid (NULL).
+         int (*moe_cache_pass_view)(ggml_backend_t backend, const struct ggml_tensor * weight,
+                                    const struct ggml_tensor * weight_cpy, void * slot, size_t size);
++
++        // MoE expert cache (P7a, opt-in GGML_SCHED_MOE_IDENTITY_NOSPLIT, default off): may the scheduler leave this
++        // decode-band routed host weight OUT of its split inputs altogether -- no input_cpy, no per-layer split
++        // boundary -- because the backend serves the op from an identity arena that reads the raw routing ids?
++        // Side-effect free, like moe_cache_in_place, and strictly narrower than it: only an UNSPLIT identity table
++        // (whole-expert host stride, no slice / fused / strided geometry) whose arena is armed and whose fills never
++        // failed may answer true.  False or NULL = keep the normal split input copy.  The scheduler re-asks this
++        // before every compute of a collapsed graph (the answer can change when an arena is released or stood down)
++        // and, on a false answer, keeps the host master as src0 and renews the split graph uids so a captured graph
++        // is not replayed; the backend's routed-op dispatch then stages the table per op.
++        // APPENDED at the very end, so the other backends' positional initializers stay valid (NULL).
++        bool (*moe_cache_identity_nosplit)(ggml_backend_t backend, const struct ggml_tensor * weight, int64_t n_tok);
+     };
+ 
+ 
+diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
+index 82031c6b0..dc84aee8a 100644
+--- a/ggml/src/ggml-backend-meta.cpp
++++ b/ggml/src/ggml-backend-meta.cpp
+@@ -6026,6 +6026,7 @@ static const ggml_backend_i ggml_backend_meta_i = {
+     /* .stage_release           = */ nullptr,
+     /* .moe_cache_residency     = */ ggml_backend_meta_moe_cache_residency,
+     /* .moe_cache_pass_view     = */ nullptr,
++    /* .moe_cache_identity_nosplit = */ nullptr,
+ };
+ 
+ bool ggml_backend_is_meta(ggml_backend_t backend) {
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index c587bc8a5..fa8e89aa4 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -1624,6 +1624,15 @@ static bool    sched_graph_has_tiny_k(const struct ggml_cgraph * cgraph);
+ static int64_t sched_graph_n_tokens(const struct ggml_cgraph * cgraph);
+ static void    sched_tiny_k_seen(void);
+ 
++// P7a (GGML_SCHED_MOE_IDENTITY_NOSPLIT, opt-in): one decode-band routed host weight the split pass left OUT of the
++// split inputs because the backend serves it from an identity arena.  src0 stays the host master (never swapped).
++struct ggml_backend_sched_moe_ns {
++    struct ggml_tensor * node;
++    struct ggml_tensor * master;
++    int                  bid;
++    bool                 served;   // the last pre-compute re-check answer
++};
++
+ // The staging transport's buffer count is at most GGML_SCHED_PIPE_MAX_BUFS (the scheduler's per-buffer arrays are
+ // indexed by it), and the pipeline occupies backend stage slots 0..n-1 of the backend's stage array.
+ #define GGML_SCHED_PIPE_MAX_BUFS 4
+@@ -1779,6 +1788,13 @@ struct ggml_backend_sched {
+     int n_prefetched;
+     int prefetch_split;     // the split that reads the prefetched inputs
+     int prefetch_backend_id; // the backend that copies them
++
++    // P7a (GGML_SCHED_MOE_IDENTITY_NOSPLIT, opt-in): routed host weights the split pass left out of the split inputs
++    // (no input_cpy, no per-layer split boundary).  One entry per collapsed consumer of the CURRENT graph; rebuilt
++    // by every split pass.
++    struct ggml_backend_sched_moe_ns * moe_ns;
++    int                                moe_ns_n;
++    int                                moe_ns_cap;
+ };
+ 
+ #define hash_id(tensor) ggml_hash_find_or_insert(&sched->hash_set, tensor)
+@@ -2122,6 +2138,41 @@ static bool sched_moe_dup_split(void) {
+     return on;
+ }
+ 
++// P7a: opt-in (default 0).  Set GGML_SCHED_MOE_IDENTITY_NOSPLIT=1 to let the split pass leave a decode-band routed
++// host weight the backend serves from an identity arena out of the split inputs (no input_cpy, no split boundary).
++static bool sched_moe_identity_nosplit(void) {
++    static const bool on = [] {
++        const char * e = GGML_ENV_STR("GGML_SCHED_MOE_IDENTITY_NOSPLIT");
++        return e != nullptr && atoi(e) != 0;
++    }();
++    return on;
++}
++
++// Diagnostic (GGML_SCHED_MOE_NOSPLIT_FORCE_FALLBACK=<count>): make the first <count> compute passes of a collapsed
++// graph treat every uncopied table as unserved, to exercise the scheduler-side fallback (served flip + split graph
++// uid renewal) deterministically.  SIMULATION ONLY: the backend hook is not re-asked, CUDA-side
++// moe_cache_table_serves stays true and mm.cu per-op staging is NOT reached (that needs a real arena invalidation
++// or stand-down on the CUDA side).
++static bool sched_moe_nosplit_force_fallback(void) {
++    static int remaining = [] {
++        const char * e = GGML_ENV_STR("GGML_SCHED_MOE_NOSPLIT_FORCE_FALLBACK");
++        const int n = e != nullptr ? atoi(e) : 0;
++        return n > 0 ? n : 0;
++    }();
++    if (remaining <= 0) {
++        return false;
++    }
++    static bool logged = false;
++    if (!logged) {
++        logged = true;
++        GGML_LOG_INFO("%s: diagnostic GGML_SCHED_MOE_NOSPLIT_FORCE_FALLBACK: simulating scheduler-side fallback "
++                      "(served=false + graph.uid renewal) for %d compute pass(es); CUDA table_serves / mm.cu staging "
++                      "are not exercised\n", __func__, remaining);
++    }
++    remaining--;
++    return true;
++}
++
+ static int moe_name_layer(const struct ggml_tensor * t) {
+     if (t->name[0] == '\0') {
+         return -1;
+@@ -2150,6 +2201,17 @@ static int sched_host_weight_layer(const struct ggml_tensor * node) {
+     return -1;
+ }
+ 
++// P7a: record one routed host weight the split pass left out of the split inputs (see sched_moe_identity_nosplit).
++static void sched_moe_nosplit_push(ggml_backend_sched_t sched, struct ggml_tensor * node, int bid) {
++    if (sched->moe_ns_n >= sched->moe_ns_cap) {
++        const int cap = sched->moe_ns_cap > 0 ? 2 * sched->moe_ns_cap : 256;
++        sched->moe_ns = (struct ggml_backend_sched_moe_ns *) realloc(sched->moe_ns, cap * sizeof(*sched->moe_ns));
++        GGML_ASSERT(sched->moe_ns != NULL);
++        sched->moe_ns_cap = cap;
++    }
++    sched->moe_ns[sched->moe_ns_n++] = { node, node->src[0], bid, true };
++}
++
+ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
+     // reset splits
+     sched->n_splits = 0;
+@@ -2493,6 +2555,40 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+         // Used to keep the gate/up/down (and the GLU between them) of ONE layer in one split - see the
+         // `need_new_split` suppression below.
+         int cur_moe_layer = -1;
++        // P7a (GGML_SCHED_MOE_IDENTITY_NOSPLIT, opt-in): a decode-band routed op whose host expert table the backend
++        // serves from an identity arena reads that arena with the raw routing ids, so the scheduler's input_cpy
++        // carries nothing and the per-layer split boundary it forces buys nothing.  Such a weight is left OUT of
++        // the split inputs: the op keeps the host master as src0 and the backend resolves it to the arena through
++        // the explicit moe_cache_identity_nosplit hook.  The answer is cached per (weight, backend, width) for this
++        // pass so the boundary test and the input loop always agree.
++        sched->moe_ns_n = 0;
++        const bool ns_on = sched_moe_identity_nosplit();
++        struct ns_answer_t { const struct ggml_tensor * w; int bid; int64_t n_tok; bool ok; };
++        std::vector<ns_answer_t> ns_seen;
++        auto ns_src = [&](struct ggml_tensor * node, int j, int bid) -> bool {
++            if (!ns_on || j != 0 || node->op != GGML_OP_MUL_MAT_ID || bid < 0 || bid >= sched->n_backends - 1) {
++                return false;
++            }
++            struct ggml_tensor * w = node->src[0];
++            if (w == NULL || w->view_src != NULL || w->buffer == NULL ||
++                ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
++                !ggml_backend_buffer_is_host(w->buffer)) {
++                return false;
++            }
++            ggml_backend_t be = sched->backends[bid];
++            if (be->iface.moe_cache_identity_nosplit == NULL || node->ne[2] > sched_moe_cache_band(be) ||
++                !ggml_backend_offload_op(be, node)) {
++                return false;
++            }
++            for (const ns_answer_t & a : ns_seen) {
++                if (a.w == w && a.bid == bid && a.n_tok == node->ne[2]) {
++                    return a.ok;
++                }
++            }
++            const bool ok = be->iface.moe_cache_identity_nosplit(be, w, node->ne[2]);
++            ns_seen.push_back({ w, bid, node->ne[2], ok });
++            return ok;
++        };
+         for (; i < graph->n_nodes; i++) {
+             struct ggml_tensor * node = graph->nodes[i];
+ 
+@@ -2526,6 +2622,9 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+                     if (src_buf != NULL && src_buf->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+                         int src_backend_id = tensor_backend_id(src);
+                         if (src_backend_id != cur_backend_id && !ggml_backend_sched_buffer_supported(sched, src, cur_backend_id)) {
++                            if (ns_src(node, j, cur_backend_id)) {
++                                continue;   // P7a: read in place from the identity arena, no copy and no boundary
++                            }
+                             // wip/moe-expert-cache: a cache-managed routed expert op (the decode MoE) reads
+                             // the cache arena at runtime - the scheduler's `input_cpy` is never filled (the
+                             // backend hook takes it over) and only exists to carry the tensor's split state.
+@@ -2583,7 +2682,8 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+             // previous split and the ids are ready, which is the shape every other config has.
+             // `next_moe_layer` keeps the layer's gate/up/down in the split that starts here.
+             if (!need_new_split && node_backend_id == cur_backend_id &&
+-                node->op == GGML_OP_MUL_MAT_ID && node->src[2] != NULL) {
++                node->op == GGML_OP_MUL_MAT_ID && node->src[2] != NULL &&
++                !ns_src(node, 0, cur_backend_id)) {   // P7a: an uncopied weight has no upload to prune
+                 const int L = sched_host_weight_layer(node);
+                 if (L >= 0) {
+                     const struct ggml_tensor * ids_root = node->src[2];
+@@ -2633,6 +2733,11 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+                 const int src_backend_id = sched->hv_tensor_backend_ids[src_id];
+                 GGML_ASSERT(src_backend_id != -1); // all inputs should be assigned by now
+ 
++                if (src_backend_id != cur_backend_id && !ggml_backend_sched_buffer_supported(sched, src, cur_backend_id) &&
++                    ns_src(node, j, cur_backend_id)) {
++                    sched_moe_nosplit_push(sched, node, cur_backend_id);   // P7a: no split input, src stays the master
++                    continue;
++                }
+                 if (src_backend_id != cur_backend_id && !ggml_backend_sched_buffer_supported(sched, src, cur_backend_id)) {
+                     const bool is_split_host_copy = sched->n_copies == 1 && ggml_backend_sched_is_host_weight(src);
+                     bool new_copy = tensor_id_copy(src_id, cur_backend_id, 0) == NULL;
+@@ -2715,6 +2820,15 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+         }
+         split->i_end = graph->n_nodes;
+         sched->n_splits = i_split + 1;
++        if (sched->moe_ns_n > 0) {
++            static int logged_ns = -1, logged_splits = -1;
++            if (logged_ns != sched->moe_ns_n || logged_splits != sched->n_splits) {
++                logged_ns = sched->moe_ns_n;
++                logged_splits = sched->n_splits;
++                GGML_LOG_INFO("%s: MoE identity no-split (opt-in): %d routed host weight(s) uncopied, graph has %d splits\n",
++                              __func__, sched->moe_ns_n, sched->n_splits);
++            }
++        }
+     }
+ 
+     // which split produced which tensor: the eager-copy mapping (a consumer input is eager-copied when its
+@@ -5120,9 +5234,59 @@ static enum ggml_status ggml_backend_sched_compute_split(ggml_backend_sched_t sc
+         return GGML_STATUS_SUCCESS;
+ }
+ 
++// P7a: before EVERY compute of a graph with uncopied routed weights, re-ask the backend whether it still serves each
++// one from its identity arena.  The answer can change between computes (OOM stand-down, arena release, failed fill,
++// re-arm) while a reused graph keeps the collapsed shape.  Nothing is allocated or swapped: node->src[0] IS the host
++// master and stays it, so there is no staged copy to free and no dangling pointer across a reset + re-alloc.  On a
++// changed answer the split graph uids are renewed -- a backend caching captured graphs per uid (CUDA/HIP) then
++// re-checks compatibility instead of replaying a capture that baked the arena's address, and every arena free bumps
++// the graph memory generation as well.  A false answer leaves the op on its per-op staging path; a later true answer
++// resumes the arena redirect.  There is no sticky disable: the next split pass re-asks the hook from scratch.
++static void sched_moe_nosplit_prepare(ggml_backend_sched_t sched) {
++    if (sched->moe_ns_n == 0) {
++        return;
++    }
++    const bool force_fb = sched_moe_nosplit_force_fallback();
++    bool changed = false;
++    int  n_lost  = 0;
++    for (int k = 0; k < sched->moe_ns_n; k++) {
++        struct ggml_backend_sched_moe_ns & e = sched->moe_ns[k];
++        ggml_backend_t be = sched->backends[e.bid];
++        const bool ok = !force_fb && be->iface.moe_cache_identity_nosplit != NULL &&
++                        be->iface.moe_cache_identity_nosplit(be, e.master, e.node->ne[2]);
++        if (ok != e.served) {
++            e.served = ok;
++            changed  = true;
++            n_lost  += ok ? 0 : 1;
++        }
++        if (e.node->src[0] != e.master) {
++            e.node->src[0] = e.master;   // defensive: the split pass never replaces a collapsed src0
++            changed = true;
++        }
++    }
++    if (n_lost > 0) {
++        if (force_fb) {
++            GGML_LOG_INFO("%s: simulated fallback (scheduler-side only): %d collapsed weight(s) marked unserved and "
++                          "the split graph uids renewed; CUDA table_serves / mm.cu staging are not exercised\n",
++                          __func__, n_lost);
++        } else {
++            GGML_LOG_WARN("%s: %d uncopied routed weight(s) are no longer served from their identity arena; the "
++                          "backend's per-op staging takes over until the next split\n", __func__, n_lost);
++        }
++    }
++    if (changed) {
++        // A reused graph keeps its split uids, and a cached CUDA/HIP graph keyed by uid would replay the old capture
++        // (with the arena address baked in) without re-checking.  Fresh uids force that check.
++        for (int s = 0; s < sched->n_splits; s++) {
++            sched->splits[s].graph.uid = ggml_graph_next_uid();
++        }
++    }
++}
++
+ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
+     GGML_ASSERT(sched);
+ 
++    sched_moe_nosplit_prepare(sched);
+     sched_moe_register_tables(sched, sched->splits);
+     ggml_backend_sched_clear_input_events(sched);
+     ggml_backend_sched_pipe_begin(sched);
+@@ -5436,6 +5600,7 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
+     free(sched->context_buffer);
+     free(sched->graph.nodes);
+     free(sched->graph.leafs);
++    free(sched->moe_ns);
+     free(sched);
+ }
+ 
+@@ -5451,6 +5616,7 @@ void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
+         sched->is_reset = true;
+     }
+     sched->is_alloc = false;
++    sched->moe_ns_n = 0;   // P7a: the recorded consumers belong to the graph being dropped
+ }
+ 
+ void ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph, size_t * sizes) {
+@@ -5651,6 +5817,8 @@ enum ggml_status ggml_backend_sched_graph_compute_async_pair(ggml_backend_sched_
+     for (int i = 0; i < sched_a->n_backends; i++) {
+         GGML_ASSERT(sched_a->backends[i] == sched_b->backends[i]);
+     }
++    sched_moe_nosplit_prepare(sched_a);   // P7a: see ggml_backend_sched_compute_splits
++    sched_moe_nosplit_prepare(sched_b);
+     // wip/flash-next-prefill: the staging transport's slots live on the BACKEND
+     // (`stage_buffer`/`stage_upload`/`stage_wait`), ONE set per backend (0..depth-1), and a pair shares every
+     // backend between its two lanes.  Two lanes therefore cannot both own slots 0..depth-1: whichever lane ran
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
+index 22ada5791..16b5137ab 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.cpp
++++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
+@@ -449,6 +449,7 @@ static const struct ggml_backend_i ggml_backend_cpu_i = {
+     /* .stage_release           = */ NULL,
+     /* .moe_cache_residency     = */ NULL,
+     /* .moe_cache_pass_view     = */ NULL,
++    /* .moe_cache_identity_nosplit = */ NULL,
+ };
+ 
+ static ggml_guid_t ggml_backend_cpu_guid(void) {
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu b/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu
+index c9dede3a5..f5cccec98 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu
+@@ -426,6 +426,12 @@ bool ggml_backend_cuda_moe_cache_in_place(ggml_backend_t backend, const ggml_ten
+     return ops->serves_in_place != nullptr && ops->serves_in_place(weight, n_tok, ctx->device);
+ }
+ 
++// P7a (GGML_SCHED_MOE_IDENTITY_NOSPLIT): explicit no-split query -- no weight_cpy sentinel (see the iface comment).
++bool ggml_backend_cuda_moe_cache_identity_nosplit(ggml_backend_t backend, const ggml_tensor * weight, int64_t n_tok) {
++    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
++    return moe_cache_nosplit_ok(weight, n_tok, ctx->device);
++}
++
+ // TODO #388: hand the expert cache an identity view of a STAGED table (see `moe_cache_pass_view`).  Host-side
+ // bookkeeping only -- no device work, so this takes no device lock and issues nothing on a stream.
+ int ggml_backend_cuda_moe_cache_pass_view(ggml_backend_t backend, const ggml_tensor * weight,
+@@ -542,4 +548,4 @@ size_t ggml_backend_cuda_h2d_stage_bound(ggml_backend_t backend, size_t max_tabl
+     }
+ #endif
+     return ggml_backend_cuda_context::h2d_stage_bound(max_table);
+-}
+\ No newline at end of file
++}
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cuh b/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cuh
+index b2278fb2b..c94845742 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cuh
++++ b/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cuh
+@@ -39,6 +39,7 @@ void   ggml_cuda_moe_transport_decide(int64_t arena_bytes, int64_t host_total_by
+ bool   ggml_backend_cuda_moe_cache_update(ggml_backend_t backend, const ggml_tensor * weight, const ggml_tensor * weight_cpy, const int32_t * ids, int64_t n_used, int64_t n_tok, size_t ids_nb0, size_t ids_nb1, size_t slice_off, int split_axis, const struct ggml_backend_moe_slice * slices, int n_slices);
+ bool   ggml_backend_cuda_moe_cache_take_over(ggml_backend_t backend, const ggml_tensor * weight, const ggml_tensor * weight_cpy, int64_t n_tok);
+ bool   ggml_backend_cuda_moe_cache_in_place(ggml_backend_t backend, const ggml_tensor * weight, const ggml_tensor * weight_cpy, int64_t n_tok);
++bool   ggml_backend_cuda_moe_cache_identity_nosplit(ggml_backend_t backend, const ggml_tensor * weight, int64_t n_tok);
+ // TODO #388: in-place consume of a STAGED table (see `moe_cache_pass_view`): 1 = the cache serves `slot` for this
+ // graph, 0 = not a cache table, -1 = the cache owns it but cannot serve that slot (copy required).
+ int    ggml_backend_cuda_moe_cache_pass_view(ggml_backend_t backend, const ggml_tensor * weight,
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index efaa69de6..af0f6a4fd 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -12198,6 +12198,21 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
+                     GGML_LOG_DEBUG("%s: disabling CUDA graphs due to unsupported node type\n", __func__);
+                 }
+             }
++            // P7a (GGML_SCHED_MOE_IDENTITY_NOSPLIT, opt-in): a routed op whose host weight the scheduler left uncopied
++            // reads the HOST MASTER.  While the cache serves it from an identity arena a capture bakes that arena's
++            // address (every arena free bumps the graph memory generation, forcing a recapture), but once the cache
++            // no longer serves it the op must stage the host table per call -- a pageable H2D is illegal inside a
++            // capture.  Run such a split directly instead of capturing or replaying it.
++            if (node->src[0] != nullptr && node->src[0]->buffer != nullptr &&
++                ggml_backend_buffer_is_host(node->src[0]->buffer)) {
++                const int dev = ggml_cuda_get_device();
++                if (!ggml_cuda_info().devices[dev].integrated && !moe_cache_table_serves(node, node->src[0], dev)) {
++                    use_cuda_graph = false;
++                    if (ggml_cuda_graph_debug_enabled()) {
++                        GGML_LOG_DEBUG("%s: disabling CUDA graphs: uncopied host expert table is not served\n", __func__);
++                    }
++                }
++            }
+         }
+ 
+         if (!use_cuda_graph) {
+@@ -12709,6 +12724,33 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
+ // and are declared in ggml-cuda-try-fuse.cuh; block 09 reconciled them into ONE dispatcher, so upstream's
+ // inline copy in this file is not carried.  `graph` is the entry the caller resolved once from
+ // `ggml_cuda_graph_get_key(cgraph)` (the delivery's keyed cache), not the key itself.
++#ifndef NDEBUG
++// P7a (GGML_SCHED_MOE_IDENTITY_NOSPLIT, opt-in, default off): the ONE host src the debug assertion below accepts on a
++// discrete device.  With the opt-in split elision a decode-band routed op keeps its HOST expert master as src0: the
++// MoE cache serves it from the identity arena, and when the cache no longer serves the table the MUL_MAT_ID dispatch
++// stages a device copy for the op (mm.cu last resort).  Requiring the opt-in switch, the routed op / slot / weight
++// master shape (weight buffer, no view, whole expert table, blk.N name) keeps every other host pointer loud.
++static bool ggml_cuda_moe_nosplit_host_src(int device, const ggml_tensor * node, int j) {
++    static const bool nosplit_on = [] {
++        const char * e = getenv("GGML_SCHED_MOE_IDENTITY_NOSPLIT");
++        return e != nullptr && atoi(e) != 0;
++    }();
++    // node->ne[2] is n_tokens (1 for a decode step); src->ne[2] below is n_experts.
++    if (!nosplit_on || j != 0 || node->op != GGML_OP_MUL_MAT_ID || node->ne[2] < 1) {
++        return false;
++    }
++    const ggml_tensor * src = node->src[0];
++    if (src == nullptr || src->buffer == nullptr || src->data == nullptr || src->view_src != nullptr ||
++        !ggml_backend_buffer_is_host(src->buffer) ||
++        ggml_backend_buffer_get_usage(src->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
++        src->ne[2] < 2 || strncmp(src->name, "blk.", 4) != 0) {
++        return false;
++    }
++    GGML_UNUSED(device);
++    return true;
++}
++#endif // NDEBUG
++
+ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, ggml_cuda_graph * graph) {
+     int64_t t_ev = g_cgc_on ? ggml_time_us() : 0;
+     bool graph_evaluated_or_captured = false;
+@@ -13024,7 +13066,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                     if (node->src[j] != nullptr) {
+                         assert(node->src[j]->buffer);
+                         assert(node->src[j]->buffer->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) ||
+-                               (integrated && ggml_backend_buft_is_cuda_host(node->src[j]->buffer->buft)));
++                               (integrated && ggml_backend_buft_is_cuda_host(node->src[j]->buffer->buft)) ||
++                               ggml_cuda_moe_nosplit_host_src(cuda_ctx->device, node, j));
+                     }
+                 }
+ #else
+@@ -14885,6 +14928,7 @@ static const ggml_backend_i ggml_backend_cuda_interface = {
+     /* .stage_release           = */ ggml_backend_cuda_stage_release,
+     /* .moe_cache_residency     = */ ggml_backend_cuda_moe_cache_residency,
+     /* .moe_cache_pass_view     = */ ggml_backend_cuda_moe_cache_pass_view,
++    /* .moe_cache_identity_nosplit = */ ggml_backend_cuda_moe_cache_identity_nosplit,
+ };
+ 
+ // A per-arch VARIANT library (r401) is a different backend implementation, not another handle on one: it owns
+diff --git a/ggml/src/ggml-rpc/ggml-rpc.cpp b/ggml/src/ggml-rpc/ggml-rpc.cpp
+index 47e1eb780..71bfd8cec 100644
+--- a/ggml/src/ggml-rpc/ggml-rpc.cpp
++++ b/ggml/src/ggml-rpc/ggml-rpc.cpp
+@@ -1456,6 +1456,7 @@ static ggml_backend_i ggml_backend_rpc_interface = {
+     /* .stage_release           = */ NULL,
+     /* .moe_cache_residency     = */ NULL,
+     /* .moe_cache_pass_view     = */ NULL,
++    /* .moe_cache_identity_nosplit = */ NULL,
+ };
+ 
+ ggml_backend_buffer_type_t ggml_backend_rpc_buffer_type(const char * endpoint, uint32_t device) {
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index a4e786d94..f72b1ee47 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -505,6 +505,7 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
+     llama_build_and_test(test-alloc.cpp  LABEL "behavior backend"  LINK ggml)
+     llama_build_and_test(test-backend-tensor.cpp LINK ggml)
+     llama_build_and_test(test-backend-meta-plan.cpp LINK ggml)
++    llama_build_and_test(test-sched-nosplit.cpp LINK ggml)
+ endif()
+ 
+ llama_build(test-export-graph-ops.cpp)
+diff --git a/tests/test-sched-nosplit.cpp b/tests/test-sched-nosplit.cpp
+new file mode 100644
+index 000000000..5c71ca47a
+--- /dev/null
++++ b/tests/test-sched-nosplit.cpp
+@@ -0,0 +1,551 @@
++// tests/test-sched-nosplit.cpp
++//
++// P7a (GGML_SCHED_MOE_IDENTITY_NOSPLIT) scheduler split elision, CPU-only:
++//   * default off: the scheduler never asks the hook and keeps the normal split input copy;
++//   * opt-in: a backend that answers true gets its routed host weight left out of the split inputs (src0 stays the
++//     host master), two routed consumers of one table stay in ONE split (no boundary), and the pre-compute re-check
++//     sees the answer flip true -> false -> true on a reused graph without allocating or swapping any tensor;
++//   * after a reset + fresh graph the answer is re-asked: false gives the normal input copy, true collapses again.
++//   * the SAME ggml_cgraph object is reused across reset + re-alloc (aux inputs on the mock backend, so no src
++//     pointer is rewritten): the collapsed src0 == host master survives and the output stays bit-exact.
++//
++// A tiny MOCK device backend owns a malloc-backed host buffer type, answers moe_cache_identity_nosplit from a test
++// flag, and forwards graph_compute to the CPU backend.  No GPU is needed.
++
++#include "ggml.h"
++#include "ggml-alloc.h"
++#include "ggml-backend.h"
++#include "ggml-cpp.h"
++
++#include "../ggml/src/ggml-backend-impl.h"
++
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <vector>
++
++#ifdef _WIN32
++#include <malloc.h>
++static void set_env(const char * name, const char * value) {
++    _putenv_s(name, value);
++}
++#else
++#include <sys/wait.h>
++static void set_env(const char * name, const char * value) {
++    setenv(name, value, 1);
++}
++#endif
++
++static int g_failures = 0;
++
++static void check(bool ok, const char * case_name, const char * what) {
++    if (!ok) {
++        g_failures++;
++        printf("[FAIL] %s: %s\n", case_name, what);
++    }
++}
++
++static void pass(const char * case_name, const char * detail) {
++    printf("[PASS] %s: %s\n", case_name, detail);
++}
++
++// ---- mock device backend -------------------------------------------------------------------------------------------
++
++static ggml_backend_t g_cpu = nullptr;
++
++struct mock_state_t {
++    bool nosplit_ok = true;
++    int  hook_calls = 0;
++};
++static mock_state_t g_mock_state;
++
++static ggml_guid         g_mock_guid = { 0x51, 0x4d, 0x4f, 0x43, 0x4b, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa };
++static ggml_backend_buffer_type g_mock_buft;
++static ggml_backend_device      g_mock_dev;
++static ggml_backend             g_mock_backend;
++
++static void * mock_aligned_alloc(size_t size) {
++#ifdef _WIN32
++    return _aligned_malloc(size ? size : 1, 64);
++#else
++    void * p = nullptr;
++    if (posix_memalign(&p, 64, size ? size : 1) != 0) {
++        return nullptr;
++    }
++    return p;
++#endif
++}
++
++static void mock_aligned_free(void * p) {
++#ifdef _WIN32
++    _aligned_free(p);
++#else
++    free(p);
++#endif
++}
++
++static void mock_buffer_free(ggml_backend_buffer_t buffer) {
++    mock_aligned_free(buffer->context);
++}
++static void * mock_buffer_base(ggml_backend_buffer_t buffer) {
++    return buffer->context;
++}
++static void mock_buffer_memset(ggml_backend_buffer_t, struct ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
++    memset((char *) tensor->data + offset, value, size);
++}
++static void mock_buffer_set(ggml_backend_buffer_t, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
++    memcpy((char *) tensor->data + offset, data, size);
++}
++static void mock_buffer_get(ggml_backend_buffer_t, const struct ggml_tensor * tensor, void * data, size_t offset, size_t size) {
++    memcpy(data, (const char *) tensor->data + offset, size);
++}
++static void mock_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
++    memset(buffer->context, value, buffer->size);
++}
++
++static ggml_backend_buffer_t mock_buft_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
++    void * data = mock_aligned_alloc(size);
++    if (data == nullptr) {
++        return nullptr;
++    }
++    ggml_backend_buffer_i iface = {};
++    iface.free_buffer   = mock_buffer_free;
++    iface.get_base      = mock_buffer_base;
++    iface.memset_tensor = mock_buffer_memset;
++    iface.set_tensor    = mock_buffer_set;
++    iface.get_tensor    = mock_buffer_get;
++    iface.clear         = mock_buffer_clear;
++    return ggml_backend_buffer_init(buft, iface, data, size);
++}
++
++static const char * mock_buft_name(ggml_backend_buffer_type_t) { return "MOCK"; }
++static size_t mock_buft_alignment(ggml_backend_buffer_type_t) { return 64; }
++static bool mock_buft_is_host(ggml_backend_buffer_type_t) { return true; }
++
++static const char * mock_be_name(ggml_backend_t) { return "MOCK"; }
++static void mock_be_free(ggml_backend_t) {}
++static enum ggml_status mock_be_graph_compute(ggml_backend_t, struct ggml_cgraph * cgraph) {
++    return ggml_backend_graph_compute(g_cpu, cgraph);
++}
++static bool mock_be_identity_nosplit(ggml_backend_t, const struct ggml_tensor *, int64_t) {
++    g_mock_state.hook_calls++;
++    return g_mock_state.nosplit_ok;
++}
++
++static const char * mock_dev_name(ggml_backend_dev_t) { return "MOCK0"; }
++static const char * mock_dev_desc(ggml_backend_dev_t) { return "mock device backend for the scheduler no-split test"; }
++static void mock_dev_memory(ggml_backend_dev_t, size_t * free_mem, size_t * total_mem) { *free_mem = 0; *total_mem = 0; }
++static enum ggml_backend_dev_type mock_dev_type(ggml_backend_dev_t) { return GGML_BACKEND_DEVICE_TYPE_GPU; }
++static void mock_dev_props(ggml_backend_dev_t dev, struct ggml_backend_dev_props * props) {
++    props->name        = mock_dev_name(dev);
++    props->description = mock_dev_desc(dev);
++    props->type        = mock_dev_type(dev);
++}
++static ggml_backend_buffer_type_t mock_dev_buffer_type(ggml_backend_dev_t) { return &g_mock_buft; }
++static bool mock_dev_supports_op(ggml_backend_dev_t, const struct ggml_tensor * op) {
++    return op->op == GGML_OP_MUL_MAT_ID || op->op == GGML_OP_NONE || op->op == GGML_OP_VIEW ||
++           op->op == GGML_OP_RESHAPE || op->op == GGML_OP_PERMUTE || op->op == GGML_OP_TRANSPOSE;
++}
++static bool mock_dev_supports_buft(ggml_backend_dev_t, ggml_backend_buffer_type_t buft) { return buft == &g_mock_buft; }
++static bool mock_dev_offload_op(ggml_backend_dev_t, const struct ggml_tensor * op) { return op->op == GGML_OP_MUL_MAT_ID; }
++
++static void mock_init() {
++    g_mock_buft.iface.get_name      = mock_buft_name;
++    g_mock_buft.iface.alloc_buffer  = mock_buft_alloc_buffer;
++    g_mock_buft.iface.get_alignment = mock_buft_alignment;
++    g_mock_buft.iface.is_host       = mock_buft_is_host;
++    g_mock_buft.device              = &g_mock_dev;
++    g_mock_buft.context             = nullptr;
++
++    g_mock_dev.iface.get_name        = mock_dev_name;
++    g_mock_dev.iface.get_description = mock_dev_desc;
++    g_mock_dev.iface.get_memory      = mock_dev_memory;
++    g_mock_dev.iface.get_type        = mock_dev_type;
++    g_mock_dev.iface.get_props       = mock_dev_props;
++    g_mock_dev.iface.get_buffer_type = mock_dev_buffer_type;
++    g_mock_dev.iface.supports_op     = mock_dev_supports_op;
++    g_mock_dev.iface.supports_buft   = mock_dev_supports_buft;
++    g_mock_dev.iface.offload_op      = mock_dev_offload_op;
++    g_mock_dev.reg                   = nullptr;
++    g_mock_dev.context               = nullptr;
++
++    g_mock_backend.guid                      = &g_mock_guid;
++    g_mock_backend.iface.get_name            = mock_be_name;
++    g_mock_backend.iface.free                = mock_be_free;
++    g_mock_backend.iface.graph_compute       = mock_be_graph_compute;
++    g_mock_backend.iface.moe_cache_identity_nosplit = mock_be_identity_nosplit;
++    g_mock_backend.device                    = &g_mock_dev;
++    g_mock_backend.context                   = nullptr;
++}
++
++// ---- graph ---------------------------------------------------------------------------------------------------------
++
++static constexpr int k_embd    = 8;
++static constexpr int k_ff      = 4;
++static constexpr int k_experts = 4;
++static constexpr int k_used    = 2;
++static constexpr int k_tok     = 1;
++
++struct test_graph_t {
++    ggml_context * ctx = nullptr;
++    ggml_cgraph *  gf  = nullptr;
++    ggml_tensor *  w   = nullptr;
++    ggml_tensor *  b   = nullptr;
++    ggml_tensor *  ids = nullptr;
++    ggml_tensor *  out1 = nullptr;
++    ggml_tensor *  out2 = nullptr;
++    ggml_backend_buffer_t wbuf = nullptr;
++    ggml_backend_buffer_t ibuf = nullptr;
++};
++
++static float test_val(int i) {
++    return (float) ((i * 37) % 101) / 101.0f - 0.5f;
++}
++
++static bool build_graph(test_graph_t & g, ggml_backend_buffer_type_t aux_buft = nullptr) {
++    ggml_init_params params = {
++        /* .mem_size   = */ (size_t) (ggml_tensor_overhead() * 8 + ggml_graph_overhead_custom(16, false)),
++        /* .mem_buffer = */ nullptr,
++        /* .no_alloc   = */ true,
++    };
++    g.ctx = ggml_init(params);
++    if (g.ctx == nullptr) {
++        return false;
++    }
++    g.w   = ggml_new_tensor_3d(g.ctx, GGML_TYPE_F32, k_embd, k_ff, k_experts);
++    g.b   = ggml_new_tensor_3d(g.ctx, GGML_TYPE_F32, k_embd, k_used, k_tok);
++    g.ids = ggml_new_tensor_2d(g.ctx, GGML_TYPE_I32, k_used, k_tok);
++    ggml_set_name(g.w, "blk.0.ffn_gate_exps.weight");
++    ggml_set_name(g.b, "act");
++    ggml_set_name(g.ids, "ids");
++    g.out1 = ggml_mul_mat_id(g.ctx, g.w, g.b, g.ids);
++    g.out2 = ggml_mul_mat_id(g.ctx, g.w, g.b, g.ids);
++    ggml_set_name(g.out1, "out1");
++    ggml_set_name(g.out2, "out2");
++
++    g.gf = ggml_new_graph_custom(g.ctx, 16, false);
++    ggml_build_forward_expand(g.gf, g.out1);
++    ggml_build_forward_expand(g.gf, g.out2);
++
++    g.wbuf = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), ggml_nbytes(g.w));
++    ggml_backend_buffer_set_usage(g.wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++    if (ggml_backend_tensor_alloc(g.wbuf, g.w, ggml_backend_buffer_get_base(g.wbuf)) != GGML_STATUS_SUCCESS) {
++        return false;
++    }
++    const size_t nb_b    = ggml_nbytes(g.b);
++    const size_t nb_ids  = ggml_nbytes(g.ids);
++    const size_t off_ids = (nb_b + 63) & ~(size_t) 63;
++    if (aux_buft == nullptr) {
++        aux_buft = ggml_backend_cpu_buffer_type();
++    }
++    g.ibuf = ggml_backend_buft_alloc_buffer(aux_buft, off_ids + nb_ids);
++    if (ggml_backend_tensor_alloc(g.ibuf, g.b, (char *) ggml_backend_buffer_get_base(g.ibuf)) != GGML_STATUS_SUCCESS ||
++        ggml_backend_tensor_alloc(g.ibuf, g.ids, (char *) ggml_backend_buffer_get_base(g.ibuf) + off_ids) != GGML_STATUS_SUCCESS) {
++        return false;
++    }
++
++    const int n_w = (int) ggml_nelements(g.w);
++    for (int i = 0; i < n_w; i++) {
++        ((float *) g.w->data)[i] = test_val(i);
++    }
++    for (int i = 0; i < k_embd * k_used * k_tok; i++) {
++        ((float *) g.b->data)[i] = test_val(i + 7);
++    }
++    ((int32_t *) g.ids->data)[0] = 0;
++    ((int32_t *) g.ids->data)[1] = k_experts - 1;
++    return true;
++}
++
++static void free_graph(test_graph_t & g) {
++    if (g.wbuf != nullptr) {
++        ggml_backend_buffer_free(g.wbuf);
++    }
++    if (g.ibuf != nullptr) {
++        ggml_backend_buffer_free(g.ibuf);
++    }
++    if (g.ctx != nullptr) {
++        ggml_free(g.ctx);
++    }
++}
++
++static bool out_matches(const ggml_tensor * out, const std::vector<float> & ref) {
++    if (out->data == nullptr || (size_t) ggml_nelements(out) != ref.size()) {
++        return false;
++    }
++    const float * p = (const float *) out->data;
++    for (size_t i = 0; i < ref.size(); i++) {
++        if (memcmp(&p[i], &ref[i], sizeof(float)) != 0) {
++            return false;
++        }
++    }
++    return true;
++}
++
++static bool compute_reference(std::vector<float> & ref) {
++    test_graph_t g;
++    if (!build_graph(g)) {
++        return false;
++    }
++    ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(g_cpu);
++    ggml_backend_sched_ptr sched(ggml_backend_sched_new(&g_cpu, &buft, 1, 16, false, false));
++    bool ok = ggml_backend_sched_graph_compute(sched.get(), g.gf) == GGML_STATUS_SUCCESS;
++    if (ok) {
++        ref.resize((size_t) ggml_nelements(g.out1));
++        memcpy(ref.data(), g.out1->data, ref.size() * sizeof(float));
++        ok = out_matches(g.out2, ref);
++    }
++    free_graph(g);
++    return ok;
++}
++
++// ---- tests ---------------------------------------------------------------------------------------------------------
++
++static int run_default_off() {
++    test_graph_t g;
++    if (!build_graph(g)) {
++        printf("[FAIL] default off: build_graph failed\n");
++        return 1;
++    }
++    std::vector<float> ref;
++    if (!compute_reference(ref)) {
++        printf("[FAIL] default off: CPU reference failed\n");
++        return 1;
++    }
++
++    ggml_backend_t backends[2] = { &g_mock_backend, g_cpu };
++    ggml_backend_buffer_type_t bufts[2] = { &g_mock_buft, ggml_backend_get_default_buffer_type(g_cpu) };
++    ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, bufts, 2, 16, false, false));
++    ggml_backend_sched_set_tensor_backend(sched.get(), g.out1, &g_mock_backend);
++    ggml_backend_sched_set_tensor_backend(sched.get(), g.out2, &g_mock_backend);
++
++    g_mock_state.nosplit_ok = true;
++    g_mock_state.hook_calls = 0;
++    const bool allocated = ggml_backend_sched_alloc_graph(sched.get(), g.gf);
++    const enum ggml_status st = allocated ? ggml_backend_sched_graph_compute(sched.get(), g.gf) : GGML_STATUS_FAILED;
++
++    const bool ok = allocated && st == GGML_STATUS_SUCCESS && g_mock_state.hook_calls == 0 &&
++                    g.out1->src[0] != g.w && g.out2->src[0] != g.w && out_matches(g.out1, ref) && out_matches(g.out2, ref);
++    check(allocated, "default off", "alloc_graph failed");
++    check(st == GGML_STATUS_SUCCESS, "default off", "graph_compute failed");
++    check(g_mock_state.hook_calls == 0, "default off", "the no-split hook must not be consulted by default");
++    check(g.out1->src[0] != g.w && g.out2->src[0] != g.w, "default off", "default must keep the normal split input copy");
++    check(out_matches(g.out1, ref) && out_matches(g.out2, ref), "default off", "output differs from CPU reference");
++    if (ok) {
++        pass("default off", "GGML_SCHED_MOE_IDENTITY_NOSPLIT unset: hook never consulted, input_cpy kept, output bit-exact");
++    }
++    ggml_backend_sched_reset(sched.get());
++    free_graph(g);
++    return g_failures == 0 ? 0 : 1;
++}
++
++static int run_opt_in() {
++    set_env("GGML_SCHED_MOE_IDENTITY_NOSPLIT", "1");
++
++    test_graph_t g;
++    if (!build_graph(g)) {
++        printf("[FAIL] opt-in: build_graph failed\n");
++        return 1;
++    }
++    std::vector<float> ref;
++    if (!compute_reference(ref)) {
++        printf("[FAIL] opt-in: CPU reference failed\n");
++        return 1;
++    }
++
++    ggml_backend_t backends[2] = { &g_mock_backend, g_cpu };
++    ggml_backend_buffer_type_t bufts[2] = { &g_mock_buft, ggml_backend_get_default_buffer_type(g_cpu) };
++    ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, bufts, 2, 16, false, false));
++    ggml_backend_sched_set_tensor_backend(sched.get(), g.out1, &g_mock_backend);
++    ggml_backend_sched_set_tensor_backend(sched.get(), g.out2, &g_mock_backend);
++
++    // 1. opt-in collapse: both routed consumers of the same identity table stay in ONE split (no input_cpy)
++    g_mock_state.nosplit_ok = true;
++    g_mock_state.hook_calls = 0;
++    bool allocated = ggml_backend_sched_alloc_graph(sched.get(), g.gf);
++    const int n_splits_collapsed = ggml_backend_sched_get_n_splits(sched.get());
++    enum ggml_status st = allocated ? ggml_backend_sched_graph_compute(sched.get(), g.gf) : GGML_STATUS_FAILED;
++    const bool collapse_ok = allocated && st == GGML_STATUS_SUCCESS && n_splits_collapsed == 1 &&
++                             g_mock_state.hook_calls >= 2 &&
++                             g.out1->src[0] == g.w && g.out2->src[0] == g.w &&
++                             out_matches(g.out1, ref) && out_matches(g.out2, ref);
++    check(allocated, "collapse", "alloc_graph failed");
++    check(st == GGML_STATUS_SUCCESS, "collapse", "graph_compute failed");
++    check(n_splits_collapsed == 1, "collapse", "two uncopied routed consumers must share one split");
++    check(g_mock_state.hook_calls >= 2, "collapse", "expected split + prepare hook calls");
++    check(g.out1->src[0] == g.w && g.out2->src[0] == g.w, "collapse", "weight src0 must stay the host master (uncopied)");
++    check(out_matches(g.out1, ref) && out_matches(g.out2, ref), "collapse", "output differs from CPU reference");
++    if (collapse_ok) {
++        pass("opt-in collapse", "2 routed consumers in 1 split (vs 2 when split), src0 == host master, output bit-exact");
++    }
++
++    // 2. runtime fallback: the answer flips true -> false -> true on the reused allocated graph
++    const int calls_before_fb = g_mock_state.hook_calls;
++    g_mock_state.nosplit_ok = false;
++    st = ggml_backend_sched_graph_compute(sched.get(), g.gf);
++    const int calls_after_fb = g_mock_state.hook_calls;
++    const bool fb_down_ok = st == GGML_STATUS_SUCCESS && calls_after_fb == calls_before_fb + 2 &&
++                            g.out1->src[0] == g.w && g.out2->src[0] == g.w &&
++                            out_matches(g.out1, ref) && out_matches(g.out2, ref);
++    check(st == GGML_STATUS_SUCCESS, "fallback", "graph_compute failed on hook flip to false");
++    check(calls_after_fb == calls_before_fb + 2, "fallback", "prepare must re-ask the hook for both collapsed consumers");
++    check(g.out1->src[0] == g.w && g.out2->src[0] == g.w, "fallback", "src0 must remain the host master (no staged copy)");
++    check(out_matches(g.out1, ref) && out_matches(g.out2, ref), "fallback", "output differs from CPU reference");
++    g_mock_state.nosplit_ok = true;
++    st = ggml_backend_sched_graph_compute(sched.get(), g.gf);
++    const int calls_after_restore = g_mock_state.hook_calls;
++    const bool fb_up_ok = st == GGML_STATUS_SUCCESS && calls_after_restore == calls_after_fb + 2 &&
++                          g.out1->src[0] == g.w && g.out2->src[0] == g.w &&
++                          out_matches(g.out1, ref) && out_matches(g.out2, ref);
++    check(st == GGML_STATUS_SUCCESS, "fallback restore", "graph_compute failed on hook flip back to true");
++    check(calls_after_restore == calls_after_fb + 2, "fallback restore", "prepare must re-ask the hook for both collapsed consumers");
++    check(g.out1->src[0] == g.w && g.out2->src[0] == g.w, "fallback restore", "src0 must still be the host master");
++    check(out_matches(g.out1, ref) && out_matches(g.out2, ref), "fallback restore", "output differs from CPU reference");
++    if (fb_down_ok && fb_up_ok) {
++        pass("runtime fallback", "hook true -> false -> true on a reused graph: src0 unchanged, no allocation/swap, output bit-exact");
++    }
++
++    // 3. reset + fresh graph: hook false -> normal input copy (2 splits); hook true -> collapsed again (1 split)
++    ggml_backend_sched_reset(sched.get());
++    free_graph(g);
++
++    test_graph_t g2;
++    if (!build_graph(g2)) {
++        printf("[FAIL] fresh graph: build_graph failed\n");
++        return 1;
++    }
++    ggml_backend_sched_set_tensor_backend(sched.get(), g2.out1, &g_mock_backend);
++    ggml_backend_sched_set_tensor_backend(sched.get(), g2.out2, &g_mock_backend);
++    g_mock_state.nosplit_ok = false;
++    allocated = ggml_backend_sched_alloc_graph(sched.get(), g2.gf);
++    const int n_splits_unserved = ggml_backend_sched_get_n_splits(sched.get());
++    st = allocated ? ggml_backend_sched_graph_compute(sched.get(), g2.gf) : GGML_STATUS_FAILED;
++    const bool unserved_ok = allocated && st == GGML_STATUS_SUCCESS && n_splits_unserved == 2 &&
++                              g2.out1->src[0] != g2.w && g2.out2->src[0] != g2.w &&
++                              out_matches(g2.out1, ref) && out_matches(g2.out2, ref);
++    check(allocated, "fresh graph unserved", "alloc_graph failed");
++    check(st == GGML_STATUS_SUCCESS, "fresh graph unserved", "graph_compute failed");
++    check(n_splits_unserved == 2, "fresh graph unserved", "a normal split copy is expected when the hook answers false");
++    check(g2.out1->src[0] != g2.w && g2.out2->src[0] != g2.w, "fresh graph unserved", "unserved table must get the input copy");
++    check(out_matches(g2.out1, ref) && out_matches(g2.out2, ref), "fresh graph unserved", "output differs from CPU reference");
++
++    ggml_backend_sched_reset(sched.get());
++    free_graph(g2);
++
++    test_graph_t g3;
++    if (!build_graph(g3)) {
++        printf("[FAIL] fresh graph 2: build_graph failed\n");
++        return 1;
++    }
++    ggml_backend_sched_set_tensor_backend(sched.get(), g3.out1, &g_mock_backend);
++    ggml_backend_sched_set_tensor_backend(sched.get(), g3.out2, &g_mock_backend);
++    g_mock_state.nosplit_ok = true;
++    allocated = ggml_backend_sched_alloc_graph(sched.get(), g3.gf);
++    const int n_splits_again = ggml_backend_sched_get_n_splits(sched.get());
++    st = allocated ? ggml_backend_sched_graph_compute(sched.get(), g3.gf) : GGML_STATUS_FAILED;
++    const bool again_ok = allocated && st == GGML_STATUS_SUCCESS && n_splits_again == 1 &&
++                          g3.out1->src[0] == g3.w && g3.out2->src[0] == g3.w &&
++                          out_matches(g3.out1, ref) && out_matches(g3.out2, ref);
++    check(allocated, "fresh graph served again", "alloc_graph failed");
++    check(st == GGML_STATUS_SUCCESS, "fresh graph served again", "graph_compute failed");
++    check(n_splits_again == 1, "fresh graph served again", "a re-served table must collapse again (no sticky disable)");
++    check(g3.out1->src[0] == g3.w && g3.out2->src[0] == g3.w, "fresh graph served again", "src0 must be the host master again");
++    check(out_matches(g3.out1, ref) && out_matches(g3.out2, ref), "fresh graph served again", "output differs from CPU reference");
++    if (unserved_ok && again_ok) {
++        pass("reset + fresh graph", "hook false -> input_cpy + 2 splits, hook true -> collapsed again + 1 split, output bit-exact");
++    }
++
++    ggml_backend_sched_reset(sched.get());
++    free_graph(g3);
++
++    // 4. SAME ggml_cgraph object across reset + re-alloc: b/ids live in the mock buffer (same backend as the node),
++    //    so the split pass rewrites no src pointer and the collapsed state (src0 == host master) survives reset +
++    //    re-alloc unchanged.  (A non-collapsed split rewrites src0 to an input copy in sched->ctx, which is
++    //    upstream's single-use-per-alloc contract; this is the P7-specific collapsed state under test.)
++    test_graph_t g4;
++    if (!build_graph(g4, &g_mock_buft)) {
++        printf("[FAIL] same graph: build_graph failed\n");
++        return 1;
++    }
++    g_mock_state.nosplit_ok = true;
++    ggml_backend_sched_set_tensor_backend(sched.get(), g4.out1, &g_mock_backend);
++    ggml_backend_sched_set_tensor_backend(sched.get(), g4.out2, &g_mock_backend);
++    bool alloc4 = ggml_backend_sched_alloc_graph(sched.get(), g4.gf);
++    const int n_splits_same1 = ggml_backend_sched_get_n_splits(sched.get());
++    enum ggml_status st4 = alloc4 ? ggml_backend_sched_graph_compute(sched.get(), g4.gf) : GGML_STATUS_FAILED;
++    const bool same_first_ok = alloc4 && st4 == GGML_STATUS_SUCCESS && n_splits_same1 == 1 &&
++                               g4.out1->src[0] == g4.w && g4.out2->src[0] == g4.w &&
++                               out_matches(g4.out1, ref) && out_matches(g4.out2, ref);
++    check(alloc4, "same graph reset + realloc", "first alloc_graph failed");
++    check(st4 == GGML_STATUS_SUCCESS, "same graph reset + realloc", "first graph_compute failed");
++    check(n_splits_same1 == 1, "same graph reset + realloc", "first split pass must collapse both consumers into 1 split");
++    check(g4.out1->src[0] == g4.w && g4.out2->src[0] == g4.w, "same graph reset + realloc", "first src0 must be the host master");
++    check(out_matches(g4.out1, ref) && out_matches(g4.out2, ref), "same graph reset + realloc", "first output differs from CPU reference");
++
++    ggml_backend_sched_reset(sched.get());
++    ggml_backend_sched_set_tensor_backend(sched.get(), g4.out1, &g_mock_backend);
++    ggml_backend_sched_set_tensor_backend(sched.get(), g4.out2, &g_mock_backend);
++    bool alloc4b = ggml_backend_sched_alloc_graph(sched.get(), g4.gf);
++    const int n_splits_same2 = ggml_backend_sched_get_n_splits(sched.get());
++    enum ggml_status st4b = alloc4b ? ggml_backend_sched_graph_compute(sched.get(), g4.gf) : GGML_STATUS_FAILED;
++    const bool same_second_ok = alloc4b && st4b == GGML_STATUS_SUCCESS && n_splits_same2 == 1 &&
++                                g4.out1->src[0] == g4.w && g4.out2->src[0] == g4.w &&
++                                out_matches(g4.out1, ref) && out_matches(g4.out2, ref);
++    check(alloc4b, "same graph reset + realloc", "second alloc_graph failed");
++    check(st4b == GGML_STATUS_SUCCESS, "same graph reset + realloc", "second graph_compute failed");
++    check(n_splits_same2 == 1, "same graph reset + realloc", "second split pass must collapse both consumers into 1 split");
++    check(g4.out1->src[0] == g4.w && g4.out2->src[0] == g4.w, "same graph reset + realloc", "second src0 must still be the host master");
++    check(out_matches(g4.out1, ref) && out_matches(g4.out2, ref), "same graph reset + realloc", "second output differs from CPU reference");
++    if (same_first_ok && same_second_ok) {
++        pass("same graph reset + realloc", "same ggml_cgraph object after reset: collapsed again (1 split), src0 == master, output bit-exact");
++    }
++
++    ggml_backend_sched_reset(sched.get());
++    free_graph(g4);
++    return g_failures == 0 ? 0 : 1;
++}
++
++static int spawn_default_off(const char * self_exe) {
++    set_env("GGML_SCHED_MOE_IDENTITY_NOSPLIT", "");
++    const std::string cmd = std::string("\"") + self_exe + "\" --default-off";
++    int rc = std::system(cmd.c_str());
++#ifndef _WIN32
++    if (rc != -1 && WIFEXITED(rc)) {
++        rc = WEXITSTATUS(rc);
++    }
++#endif
++    return rc;
++}
++
++int main(int argc, char ** argv) {
++    ggml_backend_load_all();
++    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
++    if (cpu_dev == nullptr) {
++        printf("[FAIL] no CPU backend device\n");
++        return 1;
++    }
++    g_cpu = ggml_backend_dev_init(cpu_dev, nullptr);
++    if (g_cpu == nullptr) {
++        printf("[FAIL] CPU backend init failed\n");
++        return 1;
++    }
++    mock_init();
++
++    int rc = 0;
++    if (argc > 1 && strcmp(argv[1], "--default-off") == 0) {
++        rc = run_default_off();
++    } else {
++        rc = spawn_default_off(argv[0]);
++        if (rc != 0) {
++            printf("[FAIL] default-off child process exited with %d\n", rc);
++            g_failures++;
++            rc = 1;
++        } else {
++            rc = run_opt_in();
++        }
++    }
++
++    ggml_backend_free(g_cpu);
++    return rc;
++}
+-- 
+2.55.0.windows.5
+

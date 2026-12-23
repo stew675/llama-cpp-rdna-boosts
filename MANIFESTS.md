@@ -1458,7 +1458,7 @@ proof.  Record: `benchmarks/2026-11-27-shexp-down-epilogue-rounding.md`.
     (`test-arg-parser`: an abbreviation pair ordered longest-first; `test-llama-context`: a device-state restore
     copying a zero-length piece).  The check applies the default set at `release.json.base` in a throwaway clone
     (strict `git am`), configures `-DLLAMA_BUILD_TESTS=ON -DGGML_HIP=OFF -DGGML_CUDA=OFF`, builds once, and runs
-    `ctest --output-on-failure`; it prints `OFFLINE_TESTS=PASS`.  **The delivery's own four tests are never exempt**
+    `ctest --output-on-failure`; it prints `OFFLINE_TESTS=PASS`.  **The delivery's own six tests are never exempt**
     (`test-kv-cache`, `test-fp8-kv`, `test-arg-parser`, `test-llama-context`), and the only exemptions are the
     box's missing packages/git-lfs (`test-tokenizers-ggml-vocabs`, `test-jinja-py`, `test-conversion-fp8`,
     `test-kv-cache-scales`), which are REPORTED per run and required under `--strict`.  Non-vacuity: on the r373

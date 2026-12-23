@@ -1,4 +1,4 @@
-From 64a62682dd097478147b55bbbce0b370a9a6d7bd Mon Sep 17 00:00:00 2001
+From 4adb4b668301509624a353f166c5873cd45baa21 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:51 -0600
 Subject: [PATCH 11/20] rdna-boosts: block 0011: the fusion extension: the
@@ -35,7 +35,7 @@ r550 (follow-up): the independent pair fusions in this block (gate+up pair, RMS_
  ggml/src/ggml-cuda/fusion.cuh             |   39 -
  ggml/src/ggml-cuda/gdn-conv-store.cu      |    1 +
  ggml/src/ggml-cuda/ggml-cuda-gdn-arms.cu  |    3 +
- ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu  | 5227 +++++++++++++++++++++
+ ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu  | 5251 +++++++++++++++++++++
  ggml/src/ggml-cuda/ggml-cuda-try-fuse.cuh |   28 +
  ggml/src/ggml-cuda/ggml-cuda.cu           |    8 +
  ggml/src/ggml-cuda/inkling2.cu            |  958 +---
@@ -43,14 +43,14 @@ r550 (follow-up): the independent pair fusions in this block (gate+up pair, RMS_
  ggml/src/ggml-cuda/mm.cuh                 |    2 +
  ggml/src/ggml-cuda/mmid.cuh               |    9 +-
  ggml/src/ggml-cuda/mmvf.cu                |   74 +-
- ggml/src/ggml-cuda/mmvq.cu                |  259 +-
+ ggml/src/ggml-cuda/mmvq.cu                |  262 +-
  ggml/src/ggml-cuda/mmvq.cuh               |   44 +
  ggml/src/ggml-cuda/norm.cu                |  850 ++++
  ggml/src/ggml-cuda/norm.cuh               |   16 +
  ggml/src/ggml-cuda/rope.cu                |  136 +-
  ggml/src/ggml-cuda/rope.cuh               |    1 +
  tests/test-fusion-gate-beta-multiseq.cpp  |  289 ++
- 20 files changed, 7213 insertions(+), 824 deletions(-)
+ 20 files changed, 7240 insertions(+), 824 deletions(-)
  delete mode 100644 ggml/src/ggml-cuda/fusion.cuh
 
 diff --git a/ggml/src/ggml-cuda/common-context.cuh b/ggml/src/ggml-cuda/common-context.cuh
@@ -303,7 +303,7 @@ index 99f39aedc..9e96a4ef8 100644
          return 0;
      }
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
-index e11d3baf5..99d388cde 100644
+index e11d3baf5..c826b61ba 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
 @@ -1,51 +1,862 @@
@@ -1169,7 +1169,7 @@ index e11d3baf5..99d388cde 100644
      return true;
  }
  
-@@ -54,6 +865,4422 @@ bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int node_idx,
+@@ -54,6 +865,4446 @@ bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int node_idx,
  // plus op offload) is a leaf too, but it lives in the COMPUTE buffer, and the allocator's last-use rule is computed
  // on the UNFUSED graph: a fused window reads the copy before the later node that owns its output runs, so the
  // allocator may already have reused the copy's memory for that output (GitHub issue #287).
@@ -2064,7 +2064,31 @@ index e11d3baf5..99d388cde 100644
 +    }
 +}
 +
++// P7b (GGML_SCHED_MOE_IDENTITY_NOSPLIT): a routed op whose expert table the scheduler left out of its split reads
++// the HOST MASTER unless the cache serves it from the identity arena.  The fusions read src0 directly (or fall back
++// to it raw), so any such lane the cache does not serve -- including with the cache released -- stands the fusion
++// down and the per-op dispatch (which stages it) runs instead.  Discrete devices only: an integrated one reads host
++// memory.
++static bool ggml_cuda_moe_host_lane_unserved(ggml_backend_cuda_context * cuda_ctx, const ggml_tensor * mm) {
++    if (mm == nullptr || mm->op != GGML_OP_MUL_MAT_ID || mm->src[0] == nullptr || mm->src[0]->buffer == nullptr ||
++        !ggml_backend_buffer_is_host(mm->src[0]->buffer) || ggml_cuda_info().devices[cuda_ctx->device].integrated) {
++        return false;
++    }
++    return !moe_cache_table_serves(mm, mm->src[0], cuda_ctx->device);
++}
++
 +static bool ggml_cuda_cache_blocks_fusion(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i) {
++    {
++        // The routed lanes of every matcher that starts here sit within the next two nodes: [i] and [i + 1] for the
++        // plain pair / GLU folds, [i] and [i + 2] for the biased gate+up+GLU (MUL_MAT_ID, ADD_ID, MUL_MAT_ID, ...).
++        const ggml_tensor * n0 = cgraph->nodes[i];
++        const ggml_tensor * n1 = i + 1 < cgraph->n_nodes ? cgraph->nodes[i + 1] : nullptr;
++        const ggml_tensor * n2 = i + 2 < cgraph->n_nodes ? cgraph->nodes[i + 2] : nullptr;
++        if (ggml_cuda_moe_host_lane_unserved(cuda_ctx, n0) || ggml_cuda_moe_host_lane_unserved(cuda_ctx, n1) ||
++            ggml_cuda_moe_host_lane_unserved(cuda_ctx, n2)) {
++            return true;
++        }
++    }
 +    if (!moe_cache_enabled()) {
 +        return false;
 +    }
@@ -6902,7 +6926,7 @@ index e90052fce..0974b968e 100644
                  ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
                  ne03, ne3, s03, s13, s3, ids_stride, prec, ctx.stream());
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index e65c3f436..10f7f6132 100644
+index e65c3f436..854821f28 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
 @@ -19,6 +19,7 @@
@@ -7193,6 +7217,16 @@ index e65c3f436..10f7f6132 100644
  }
  
  
+@@ -3609,6 +3866,9 @@ int ggml_cuda_moe_down_fold_try_fuse(ggml_backend_cuda_context & ctx, const ggml
+                                                                        mm_ids, ctx.device, ctx.stream(),
+                                                                        &src0_c, &ids_c, &gate_c);
+             moe_cache_fusion_launched(serve, 5);
++            if (serve == MOE_CACHE_SERVE_MIXED) {
++                return 0;   // stand down: the lane is neither served nor a scheduler copy (P7b uncopied host master)
++            }
+             if (serve == MOE_CACHE_SERVE_IN_PLACE) {
+                 ggml_cuda_mul_mat_vec_q(ctx, &src0_c, mm_node->src[1], &ids_c, mul_node, &fusion_data);
+             } else {
 diff --git a/ggml/src/ggml-cuda/mmvq.cuh b/ggml/src/ggml-cuda/mmvq.cuh
 index 4fd735916..ce5702ece 100644
 --- a/ggml/src/ggml-cuda/mmvq.cuh

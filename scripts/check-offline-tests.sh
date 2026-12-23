@@ -22,9 +22,9 @@
 #       test-conversion-fp8           needs `torch`
 #       test-kv-cache-scales          needs `torch`
 #   A skipped-by-environment test is REPORTED, never silently dropped, and `--strict` requires them to pass too
-#   (use it on a box that has git-lfs + jinja2 + torch).  The delivery's own five tests -- `test-kv-cache`,
-#   `test-fp8-kv`, `test-arg-parser`, `test-llama-context` and (since r379) `test-backend-meta-plan` -- are never
-#   exempt: they are the reason the check exists.
+#   (use it on a box that has git-lfs + jinja2 + torch).  The delivery's own six tests -- `test-kv-cache`,
+#   `test-fp8-kv`, `test-arg-parser`, `test-llama-context`, (since r379) `test-backend-meta-plan` and (since r611)
+#   `test-sched-nosplit` -- are never exempt: they are the reason the check exists.
 #
 # USAGE
 #   ./scripts/check-offline-tests.sh [--build-dir DIR] [--fork PATH] [--jobs N] [--keep] [--strict]
@@ -52,7 +52,7 @@ KEEP=0
 STRICT=0
 
 # tests that need a package / a git extension this check cannot require a box to have; they are NOT the
-# delivery's, and the five tests that ARE the delivery's must never appear here
+# delivery's, and the six tests that ARE the delivery's must never appear here
 ALLOW=(
     test-tokenizers-ggml-vocabs   # git-lfs
     test-jinja-py                 # python jinja2
@@ -78,6 +78,7 @@ REQUIRED=(
     test-arg-parser
     test-llama-context
     test-backend-meta-plan     # r379: the split plan's only oracle (the state path's geometry)
+    test-sched-nosplit         # r611: the scheduler identity no-split collapse / fallback / kill switch
 )
 
 usage() { sed -n '2,40p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
