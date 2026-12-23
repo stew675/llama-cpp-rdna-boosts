@@ -2,7 +2,7 @@ Thank you for folding #601 into r591 so quickly, and for validating it on your 3
 
 This is the pair we mentioned under "Not in this series" on #601: the dense row concat at the MTP verify width, which NemoChonk MTP was still missing. In our fork it also has an RDNA3_0 Q8_0 arm. That arm depends on gfx1100 launcher tuning that stock does not have, so we left it out and this series is RDNA4-only. Each change is a separate commit, so you can take, test or defer any of them on its own. All three are bit-identical with their switch on or off.
 
-Three commits on stock r598 (release `v20-6a72ead81-r598`, `rdna-boosts-all.patch` sha256 `d90a7c37` on `6a72ead81`, tree `a84b920e`; applied tree `7d4433aa`). They apply with `git am` in order on a fresh r598 tree.
+Three commits on stock r600 (release `v20-6a72ead81-r600`, `rdna-boosts-all.patch` sha256 `86a9927d` on `6a72ead81`, tree `810f2dcd`; applied tree `0c4ff68c`). They apply with `git am` in order on a fresh r600 tree.
 
 | | commit | files, +/- | switch |
 |---|---|---|---|
@@ -28,7 +28,7 @@ Net diff: 6 files, +160/-21. Switches default on, and `=0` turns each one off. T
 
 Flash-Next MTP-3 is flat within load-to-load noise (server decode 106.1 / 104.7 stock vs 102.9 / 106.0 with the series). For Qwen4 we make no speed claim: its stock arm ran first and once, and every later arm, including paths the series does not touch, reads about 3.6 % higher.
 
-**Base.** The runs above used r594 (applied tree `e587d4d8`); the series is the same diff on r598. r595-r598 change `gated_delta_net.cu` and the expert cache, none of the files here, and the series builds on r598. We can rerun on r598 if you would like the numbers there.
+**Base.** The runs above used r594 (applied tree `e587d4d8`); the series is the same diff on r600. r595-r600 change none of the files here, and the series builds on r600. We can rerun on r600 if you would like the numbers there.
 
 **One thing worth knowing.** With `GGML_CUDA_GDN_QKVZ_REORDER=0`, the Q6_K verify concat can group z with ssm_beta / ssm_alpha, and your verify-band gate / beta epilogue then does not fire for that layer. The output is the same; only the speed changes. With the reorder on (the default) that grouping does not happen.
 
