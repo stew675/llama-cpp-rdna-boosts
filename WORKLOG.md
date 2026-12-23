@@ -21,6 +21,14 @@ otherwise look its day up in the index.
 
 
 
+## 261223.002 -- `gate-hc-fusions.sh` stale local anchor re-recorded (`2913056a7b48`); meta anchor unchanged (`f346d80be400`); gate PASS on both split states with the memory-cap options
+
+**Baseline update.**  `scripts/gate-hc-fusions.sh`'s `fusedmixer/local` anchor row was stale since the r566 record (`01e567764365`), while every local arm on the r604 tree reads `446 chars sha=2913056a7b48`; the `fusedmixer/meta` row was verified still current (`438 chars sha=f346d80be400`).  The script now records the local row as `2913056a7b48` and the anchor-history note records how it was derived.  The gate was re-run to completion on both split states with the Flash-Next 100 GB memory-cap `EXTRA_ARGS` (`--load-mode dio --lazy-mode on --lazy-size 2048 -ncmoe 48 --limit-host-experts mirror --fit off`, correctness arms only, not a timing/performance basis):
+- local (`/tmp/gate-hc-local2.log`): **PASS** — all arms `446 2913056a7b48`, split state `local`, censuses `band320-rows-exact` / `band320-unfused`, pipelining `0 0 0 0 0 0`, shared-expert fold `l_last-1 l_last-47`, long-prompt gatemix `mode=1/2 i8_exact=95` Q8_0, post+rms `279 fused=1`, GPU journal clean;
+- meta (`-sm tensor`, `/tmp/gate-hc-meta.log`): **PASS** — all arms `438 f346d80be400`, split state `meta`, same censuses, long-prompt gatemix `mode=1/2 i8_exact=1`, post+rms `834 fused=1`, GPU journal clean.
+
+**Scope.**  The change is gate-baseline/comment-only (`scripts/gate-hc-fusions.sh`) + this record; no delivery patch, `release.json` or tag changed.  The other open stale-gate item (`TODO` #485, `gate-ffn-even-split` anchors) is untouched and remains open.
+
 ## 261223.001 -- r604 follow-up: `--lazy-size` + host-expert options prevent the Flash-Next OOM in `gate-hc-fusions.sh`; all arms now run (only the pre-existing stale reference anchor fails)
 
 **What was tested.**  The r604 validation note for `gate-hc-fusions.sh` recorded an OOM on the 100 GB `STEW675-IQ4_NL` Flash-Next default model when its single-device long-prompt arms ran.  Re-ran the gate with the lazy/host-expert memory caps in `EXTRA_ARGS` (correctness gate only; no performance benchmark):

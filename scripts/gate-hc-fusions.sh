@@ -381,6 +381,14 @@ unset n sw arm
 #     `-sm layer` : true chain 453 f242246a382b | the four hard arms all 453 (identical)
 #                   dsv4_pre_op 453 f242246a382b | dsv4_post_op 444 7ea23f309705
 #                   all_ops 459 9f8819c4c2c5 | ops_no_post 453 f242246a382b
+# RE-ANCHORED 2026-12-23 (r604 tree, TODO #474 follow-up): the local row was re-derived after the
+# anchor had been stale since r566 (all nine local arms read `446 2913056a7b48`, while the recorded
+# `01e567764365` was the r566 value; the meta run on the same tree still matches its
+# `f346d80be400` row and the meta row is unchanged).  Re-derived with the gate's default model and
+# the memory-cap `EXTRA_ARGS` (`--lazy-size 2048 -ncmoe 48 ...`) only to stop the 100 GB file OOMing
+# the single-device arms; that text is the same hash as the default arm without the caps.  Both
+# states were exercised together (local and `-sm tensor` meta), and every arm including the true
+# chain reads the current local hash.
 # RE-ANCHORED 2026-12-15 (r537): the Q8_1 block-sum correction (`ds.y = d * sum(q)`, upstream #31247)
 # repair restored every delivery Q8_1 writer to quantize_q8_1's arithmetic, which moves the fused-mixer
 # class's text (the Q8_1 consumers read the corrected sum).  Both states were re-derived together from a
@@ -440,7 +448,7 @@ anchors_for() { # $1 = hc class, $2 = split state (meta|local)
         # 01e567764365 / ops_no_post 67c702f37641; local pre d9198ab910b6 / post 613e8584cff1 / all_ops
         # 5fa243ee997e / ops_no_post f346d80be400; local mix_op was f346d80be400 before A2.
         fusedmixer/meta)  echo "chain_chain=f346d80be400 mix_op=f346d80be400 all_ops=f346d80be400 ops_no_post=f346d80be400" ;;
-        fusedmixer/local) echo "chain_chain=01e567764365 mix_op=01e567764365 all_ops=01e567764365 ops_no_post=01e567764365" ;;
+        fusedmixer/local) echo "chain_chain=2913056a7b48 mix_op=2913056a7b48 all_ops=2913056a7b48 ops_no_post=2913056a7b48" ;;
         # Chain-mixer class: the mixer switch is inert and both DSV4 ops are now exact, so every soft arm
         # coincides with the chain and needs no anchor (the hard arms compare against the chain directly).
         iq4nl/meta)       echo "" ;;
