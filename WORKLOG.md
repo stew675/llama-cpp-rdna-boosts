@@ -21,6 +21,14 @@ otherwise look its day up in the index.
 
 
 
+## 261222.045 (r604) -- release actions: tag/push, GitHub Release assets, fork refresh; container watcher not waited on
+
+**Release.**  `release.json` records `v20-6a72ead81-r604` (base `6a72ead81`, 20 official + 1 temporary = 21 default blocks, tree `81d773e329b5db177e24f4b66b87197ae3dfedb8`, derived tip `0cf1bb8f3`).  Release commit `bb0ec924` on `main` tagged annotated `v20-6a72ead81-r604` (tag object `389e7f03f702a61270f2af500c0d5a87a455641c`) and pushed to `origin main` + tag.  `Release patch set` workflow succeeded and published GitHub Release `v20-6a72ead81-r604`: `patches.tar.gz` (`f914f10e40897d5422eac7a3e4f6da36700432a6b29029f3ba9e731de988e982`), `rdna-boosts-all.patch` (`117b9badcd89bbada992f7e245b17838e164ff209acf8b4b4a5060402f64f658`), `release.json` (`1e3be9dddcd010d9a119db34178e5d36dfce23fb72fb8bda9acd954101a883c2`) and `SHA256SUMS` (`814b59d74acf5fe5e92070b3d227be4bcdaf4b56623140be8dcbd7943508c2da`); the tag-triggered `Validate delivery set` run was still in progress at this record's commit time.
+
+**Fork refresh.**  `scripts/fork-refresh.sh --build --gates --push --yes`: strict 21/21 apply at base `6a72ead81`, tree `81d773e329b5db177e24f4b66b87197ae3dfedb8` match, applied tip `0cf1bb8f3` == `release.json.tip`, whole-set build rc 0, `check-shlib-symbols.sh` 16/16, coherence gate ran, canonical prefill-logit gate PASS **0.000000 / 100.000 %** (build `0cf1bb8f3`); force-with-lease push to `git@github.com:stew675/llama.cpp.git` at `0cf1bb8f349a5b38090c393ff1157c43c85460ce` (`gh api` reads the same); `~/llama.cpp` clean on `rdna-boosts` @ `0cf1bb8f3`.  Container images are built by the `radiance` tag watcher and were not waited on here; `scripts/build-containers.sh --verify-only` on radiance is owed when that build completes.
+
+**Final state.**  `TODO` #474 is retired (row and detail section removed); all A1-A8 Tier A items and the §6 policy/record items are resolved/recorded, `v20-6a72ead81-r604` is tagged and the fork branch refreshed; delivery tree clean after this record commit on `main` (tag remains on `bb0ec924`).
+
 ## 261222.044 (r604) -- TODO #474 completed: exact gfx11 `hc_gate_mix` (BF16 opt-in everywhere), dead routed-MMB kernels removed, default-on numeric policy + register + check, audit record reconciliations; release `v20-6a72ead81-r604`
 
 **Why this revision.**  The correctness-audit follow-up `TODO` #474 had one code item left (the r536 `BF16 never default-on` arch scoping) and three record/policy items (§6 recommendations: default-on numeric policy, gate/evidence instrumentation, remaining contradictions) plus the r541/r542 cross-arch validation gap.  All Tier A items A1-A8 were already resolved; this revision finishes the campaign and retires the item.
