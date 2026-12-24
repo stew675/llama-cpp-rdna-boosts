@@ -1,0 +1,450 @@
+From 3ff6e80858ac7a394739321032542be084df9f72 Mon Sep 17 00:00:00 2001
+From: yikuaier <445078388@qq.com>
+Date: Wed, 23 Dec 2026 09:28:26 +0800
+Subject: [PATCH] ggml-cuda: sub-mirror inline batch repair via decode wave
+ engine
+
+P5b of M2 Rev 5: devremap_submirror_repair_batch (up to MOE_DEVREMAP_MAX_JOBS tables), devremap_submirror_miss_repair_locked wrapper, moe_cache_remap_dev batch path, per-table remap_n_used reset on missed, respecting capture guard and slim P2b 1-arg want mask.
+---
+ ggml/src/ggml-cuda/moe-expert-cache.cu | 335 ++++++++++++++++++-------
+ 1 file changed, 250 insertions(+), 85 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
+index 701c51628..2de1e0c4c 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.cu
++++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
+@@ -19594,6 +19594,7 @@ struct devremap_batch_t {
+     int64_t          n_tok  = 0;
+     std::vector<int> pending;   // table ids already served (hit) by this layer's first call
+     std::vector<int> repair;    // sub-mirror sibling ids with miss ready for inline repair from dr_lag_host
++    std::vector<int> repaired;  // sub-mirror sibling ids already repaired in layer-batched pass (bind alias only)
+     std::vector<int> missed;    // sub-mirror sibling ids needing full eager fallback (bad id / timeout)
+ };
+ static std::map<int, devremap_batch_t> g_dr_batch;
+@@ -19847,80 +19848,148 @@ static bool devremap_prep_locked(table_t & t, void * stream) {
+     return true;
+ }
+ 
+-// Inline sub-mirror miss repair: when moe_cache_remap_kernel signals MOE_DEVREMAP_MISS_BIT (without BAD_BIT),
+-// t.dr_lag_host[0..n-1] already holds the exact routing in host RAM (fenced by __threadfence_system + release).
+-// Repair residency and overwrite t.remap_dev on `stream` directly, avoiding the scheduler's extra D2H ids copy
+-// and hipStreamSynchronize.  Returns false on any error or incomplete remap (cleanly falling back to eager host).
+-static bool devremap_submirror_miss_repair_locked(table_t & t, const ggml_tensor * weight_cpy, int id,
+-                                                  int64_t n_used, int64_t n_tok, void * stream) {
+-    const int64_t n = n_used * n_tok;
+-    if (t.arena == nullptr || t.slots <= 0 || t.remap_dev == nullptr || n > t.remap_cap || n > t.dr_cap ||
+-        t.dr_lag_host == nullptr || (!table_cold_ok(t) && !pool_covers_table(t) && t.slots < (int) n)) {
+-        return false;
+-    }
+-    const int32_t * lag = t.dr_lag_host;
+-    for (int64_t i = 0; i < n; i++) {
+-        if (lag[i] < 0 || lag[i] >= t.n_experts) {
+-            return false;
++// PR-M2: inline sub-mirror miss repair (single table or layer-batched across sibling tables of the same layer).
++// When moe_cache_remap_kernel signals MOE_DEVREMAP_MISS_BIT (without BAD_BIT), u.dr_lag_host[0..n-1] already
++// holds the exact routing in host RAM (fenced by __threadfence_system + release).  Deduplicates across n_tok
++// (R1, respecting g_decode_dedup / MOE_EXPERT_CACHE_DEDUP), prefetches >= 2 unique disk-backed misses in
++// parallel waves at qd <= 12 with g_mutex released (R2, MOE_DECODE_MISS_PARALLEL=1), then overwrites u.remap_dev
++// on `stream` directly.  Sets out_ok[j] = true for every job j whose repair and remap upload succeeded.
++static void devremap_submirror_repair_batch(std::unique_lock<std::mutex> & lock, int device, void * stream,
++                                            const int * job_id, const bool * want_repair, int n_jobs,
++                                            int64_t n_used, int64_t n_tok, bool * out_ok) {
++    const int64_t  n         = n_used * n_tok;
++    const uint64_t saved_gen = g_tables_gen;
++    std::vector<int32_t>   lag_snap[MOE_DEVREMAP_MAX_JOBS];
++    std::vector<int32_t>   acc_snap[MOE_DEVREMAP_MAX_JOBS];
++    decode_access_target_t targets[MOE_DEVREMAP_MAX_JOBS];
++
++    int n_active = 0;
++    for (int j = 0; j < n_jobs; j++) {
++        out_ok[j] = false;
++        if (!want_repair[j]) {
++            continue;
+         }
+-    }
+-    if (g_heat_on && n_tok <= MOE_EXPERT_CACHE_MAX_TOK && t.n_experts > 0) {
+-        if ((int) t.heat.size() != t.n_experts)     { t.heat.assign((size_t) t.n_experts, 0); }
+-        if ((int) t.heat_dec.size() != t.n_experts) { t.heat_dec.assign((size_t) t.n_experts, 0); }
++        const int tid = job_id[j];
++        if (tid < 0 || tid >= (int) g_tables.size()) {
++            continue;
++        }
++        table_t & u = g_tables[(size_t) tid];
++        if (u.arena == nullptr || u.slots <= 0 || u.remap_dev == nullptr || n > u.remap_cap || n > u.dr_cap ||
++            u.dr_lag_host == nullptr || (!table_cold_ok(u) && !pool_covers_table(u) && u.slots < (int) n)) {
++            continue;
++        }
++        const int32_t * lag = u.dr_lag_host;
++        bool valid_ids = true;
+         for (int64_t i = 0; i < n; i++) {
+-            const int32_t e = lag[i];
+-            if (t.heat[(size_t) e] != 0xffffffffu)     { t.heat[(size_t) e]++;     g_heat_dirty = true; }
+-            if (t.heat_dec[(size_t) e] != 0xffffffffu) { t.heat_dec[(size_t) e]++; g_heat_dirty = true; }
++            if (lag[i] < 0 || lag[i] >= u.n_experts) {
++                valid_ids = false;
++                break;
++            }
+         }
++        if (!valid_ids) {
++            continue;
++        }
++        lag_snap[j].assign(lag, lag + n);
++        if (g_heat_on && n_tok <= MOE_EXPERT_CACHE_MAX_TOK && u.n_experts > 0) {
++            if ((int) u.heat.size() != u.n_experts)     { u.heat.assign((size_t) u.n_experts, 0); }
++            if ((int) u.heat_dec.size() != u.n_experts) { u.heat_dec.assign((size_t) u.n_experts, 0); }
++            for (int64_t i = 0; i < n; i++) {
++                const int32_t e = lag_snap[j][(size_t) i];
++                if (u.heat[(size_t) e] != 0xffffffffu)     { u.heat[(size_t) e]++;     g_heat_dirty = true; }
++                if (u.heat_dec[(size_t) e] != 0xffffffffu) { u.heat_dec[(size_t) e]++; g_heat_dirty = true; }
++            }
++        }
++        decay_call_locked(u, n_used);
++        if (g_decode_dedup) {
++            moe_cache_dedup_ptr(lag_snap[j].data(), n, u.n_experts, u.dedup_seen, u.dedup_gen, u.dedup_used);
++            g_dedup_raw  += n;
++            g_dedup_uniq += (int64_t) u.dedup_used.size();
++            acc_snap[j]   = u.dedup_used;
++        } else {
++            acc_snap[j] = lag_snap[j];
++        }
++        targets[j].table_id   = tid;
++        targets[j].table_host = u.host;
++        targets[j].acc_ids    = acc_snap[j].data();
++        targets[j].acc_n      = (int) acc_snap[j].size();
++        targets[j].cursor     = 0;
++        targets[j].active     = true;
++        n_active++;
+     }
+-    decay_call_locked(t, n_used);
+-    const int32_t * acc_data = lag;
+-    int             acc_n    = (int) n;
+-    if (g_decode_dedup) {
+-        moe_cache_dedup_ids(lag, n, t.n_experts, t.dedup_seen, t.dedup_gen, t.dedup_used);
+-        g_dedup_raw  += n;
+-        g_dedup_uniq += (int64_t) t.dedup_used.size();
+-        acc_data = t.dedup_used.data();
+-        acc_n    = (int) t.dedup_used.size();
+-    }
+-    for (int i = 0; i < acc_n; i++) {
+-        bool cold = false;
+-        (void) access_locked(t, acc_data[i], stream, acc_data, acc_n, &cold);
+-    }
+-    if (t.fill_failed || t.arena == nullptr || t.slots <= 0) {
+-        return false;
++    if (n_active == 0) {
++        return;
+     }
+-    std::vector<int32_t> & remap = t.remap_host;
+-    if (remap.size() < (size_t) n) {
+-        remap.resize((size_t) n);
++
++    decode_run_access_waves(lock, device, stream, targets, n_jobs);
++
++    if (g_tables_gen != saved_gen) {
++        return;
+     }
+-    const int n_res_slots = t.slots;
+-    for (int64_t i = 0; i < n; i++) {
+-        const int32_t e = lag[i];
+-        const auto it = t.expert_slot.find(e);
+-        if (it != t.expert_slot.end()) {
+-            remap[(size_t) i] = it->second;
+-        } else if (const int ps = pool_cold_slot_locked(t, e); ps >= 0) {
+-            pool_cold_touch_and_fence_locked(t, e, ps, stream);
+-            remap[(size_t) i] = n_res_slots + ps;
+-            g_cold_reaches++;
+-        } else {
+-            return false;
++    for (int j = 0; j < n_jobs; j++) {
++        if (!targets[j].active) {
++            continue;
++        }
++        const int tid = job_id[j];
++        if (tid < 0 || tid >= (int) g_tables.size()) {
++            continue;
++        }
++        table_t & u = g_tables[(size_t) tid];
++        if (u.host != targets[j].table_host || u.fill_failed || u.arena == nullptr || u.slots <= 0 ||
++            u.remap_dev == nullptr || n > u.remap_cap) {
++            continue;
++        }
++        std::vector<int32_t> & remap = u.remap_host;
++        if (remap.size() < (size_t) n) {
++            remap.resize((size_t) n);
++        }
++        const int n_res_slots = u.slots;
++        bool all_mapped = true;
++        for (int64_t i = 0; i < n; i++) {
++            const int32_t e = lag_snap[j][(size_t) i];
++            const auto it = u.expert_slot.find(e);
++            if (it != u.expert_slot.end()) {
++                remap[(size_t) i] = it->second;
++            } else if (const int ps = pool_cold_slot_locked(u, e); ps >= 0) {
++                pool_cold_touch_and_fence_locked(u, e, ps, stream);
++                remap[(size_t) i] = n_res_slots + ps;
++                g_cold_reaches++;
++            } else {
++                all_mapped = false;
++                break;
++            }
+         }
++        if (!all_mapped) {
++            continue;
++        }
++        if (cudaMemcpyAsync(u.remap_dev, remap.data(), (size_t) n * sizeof(int32_t),
++                            cudaMemcpyHostToDevice, (cudaStream_t) stream) != cudaSuccess) {
++            (void) cudaGetLastError();
++            continue;
++        }
++        u.dr_lag_n      = 0;   // policy already ran synchronously for this call
++        u.dr_lag_nused  = 0;
++        u.remap_n_used  = n_used;
++        u.remap_n_tok   = n_tok;
++        u.remap_prefill = false;
++        out_ok[j]       = true;
+     }
+-    if (cudaMemcpyAsync(t.remap_dev, remap.data(), (size_t) n * sizeof(int32_t),
+-                        cudaMemcpyHostToDevice, (cudaStream_t) stream) != cudaSuccess) {
+-        (void) cudaGetLastError();
++}
++
++static bool devremap_submirror_miss_repair_locked(std::unique_lock<std::mutex> & lock,
++                                                  const ggml_tensor * weight_cpy, int id, int device,
++                                                  int64_t n_used, int64_t n_tok, void * stream) {
++    const int  job_id[1]      = { id };
++    const bool want_repair[1] = { true };
++    bool       out_ok[1]      = { false };
++    const uint64_t saved_gen  = g_tables_gen;
++    devremap_submirror_repair_batch(lock, device, stream, job_id, want_repair, 1, n_used, n_tok, out_ok);
++    if (!out_ok[0] || g_tables_gen != saved_gen || id < 0 || id >= (int) g_tables.size()) {
+         return false;
+     }
+-    t.dr_lag_n      = 0;   // policy already ran synchronously for this call
+-    t.dr_lag_nused  = 0;
+-    t.remap_n_used  = n_used;
+-    t.remap_n_tok   = n_tok;
+-    t.remap_prefill = false;
++    table_t & t_post = g_tables[(size_t) id];
+     g_alias_to_id[weight_cpy] = id;
+     g_takeover++;
+-    set_taken_cpy_locked(t, weight_cpy);
++    set_taken_cpy_locked(t_post, weight_cpy);
+     g_devremap_calls++;
+     return true;
+ }
+@@ -19937,7 +20006,7 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
+         ids->nb[0] != sizeof(int32_t) || ids->nb[1] % sizeof(int32_t) != 0) {
+         return false;
+     }
+-    std::lock_guard<std::mutex> lock(g_mutex);
++    std::unique_lock<std::mutex> lock(g_mutex);
+     const auto it = g_dr_key_to_id.find({ (const void *) weight, device });
+     if (it == g_dr_key_to_id.end() || it->second < 0 || it->second >= (int) g_tables.size()) {
+         return false;   // not seen by the eager path yet (priming / sizing run there)
+@@ -19954,28 +20023,35 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
+     }
+     g_write_seq++;
+     const auto decline = [&]() {
+-        t.remap_n_used  = 0;
+-        t.remap_prefill = false;
+-        t.dr_lag_n      = 0;
+-        t.dr_lag_nused  = 0;
++        if (id >= 0 && id < (int) g_tables.size()) {
++            table_t & tb = g_tables[(size_t) id];
++            tb.remap_n_used  = 0;
++            tb.remap_prefill = false;
++            tb.dr_lag_n      = 0;
++            tb.dr_lag_nused  = 0;
++        }
+         return false;
+     };
+     const int64_t n  = n_used * n_tok;
+     const int64_t s1 = (int64_t) (ids->nb[1] / sizeof(int32_t));
+     const bool submirror = !devremap_cold_ok_locked(t);
+     const auto publish = [&]() {
+-        t.dr_lag_n     = n;
+-        t.dr_lag_nused = n_used;
+-        t.remap_n_used = n_used;
+-        t.remap_n_tok  = n_tok;
++        if (id < 0 || id >= (int) g_tables.size()) {
++            return false;
++        }
++        table_t & tb = g_tables[(size_t) id];
++        tb.dr_lag_n       = n;
++        tb.dr_lag_nused   = n_used;
++        tb.remap_n_used   = n_used;
++        tb.remap_n_tok    = n_tok;
+         g_alias_to_id[weight_cpy] = id;
+-        t.dr_last_ids    = ids->data;
+-        t.dr_last_stream = stream;
++        tb.dr_last_ids    = ids->data;
++        tb.dr_last_stream = stream;
+         g_takeover++;
+-        set_taken_cpy_locked(t, weight_cpy);   // TODO #335/#336: the scheduler skips `input_cpy` for this pass
+-        if (t.host_dev == nullptr) {
+-            if (host_pool_t * cp = table_pool_peek_locked(t); cp != nullptr && !cp->failed) {
+-                pool_record_cold_stream_locked(*cp, t.device, stream);
++        set_taken_cpy_locked(tb, weight_cpy);   // TODO #335/#336: the scheduler skips `input_cpy` for this pass
++        if (tb.host_dev == nullptr) {
++            if (host_pool_t * cp = table_pool_peek_locked(tb); cp != nullptr && !cp->failed) {
++                pool_record_cold_stream_locked(*cp, tb.device, stream);
+             }
+         }
+         g_devremap_calls++;
+@@ -19984,21 +20060,26 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
+     // A sibling of this layer's first call with the same routing: its remap was already written in that launch.
+     devremap_batch_t & b = g_dr_batch[device];
+     const bool batch_match = b.ids == ids->data && b.s1 == s1 && b.n_used == n_used && b.n_tok == n_tok;
+-    const auto pit = std::find(b.pending.begin(), b.pending.end(), id);
+-    const auto rit = std::find(b.repair.begin(),  b.repair.end(),  id);
+-    const auto mit = std::find(b.missed.begin(),  b.missed.end(),  id);
+-    const bool served     = batch_match && pit != b.pending.end();
+-    const bool repair_hit = batch_match && rit != b.repair.end();
+-    const bool missed_hit = batch_match && mit != b.missed.end();
++    const auto pit = std::find(b.pending.begin(),  b.pending.end(),  id);
++    const auto rit = std::find(b.repair.begin(),   b.repair.end(),   id);
++    const auto dit = std::find(b.repaired.begin(), b.repaired.end(), id);
++    const auto mit = std::find(b.missed.begin(),   b.missed.end(),   id);
++    const bool served       = batch_match && pit != b.pending.end();
++    const bool repair_hit   = batch_match && rit != b.repair.end();
++    const bool repaired_hit = batch_match && dit != b.repaired.end();
++    const bool missed_hit   = batch_match && mit != b.missed.end();
+     if (served) {
+         b.pending.erase(pit);
+     } else if (repair_hit) {
+         b.repair.erase(rit);
++    } else if (repaired_hit) {
++        b.repaired.erase(dit);
+     } else if (missed_hit) {
+         b.missed.erase(mit);
+     } else {
+         b.pending.clear();
+         b.repair.clear();
++        b.repaired.clear();
+         b.missed.clear();
+     }
+     if (!ok) {
+@@ -20010,9 +20091,28 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
+         }
+         return publish();
+     }
++    if (repaired_hit) {
++        if (t.fill_failed || t.arena == nullptr || t.slots <= 0) {
++            g_devremap_submirror_fallbacks++;
++            return decline();
++        }
++        t.dr_lag_n       = 0;
++        t.dr_lag_nused   = 0;
++        t.remap_n_used   = n_used;
++        t.remap_n_tok    = n_tok;
++        t.remap_prefill  = false;
++        g_alias_to_id[weight_cpy] = id;
++        t.dr_last_ids    = ids->data;
++        t.dr_last_stream = stream;
++        g_takeover++;
++        set_taken_cpy_locked(t, weight_cpy);
++        g_devremap_calls++;
++        g_devremap_submirror_repairs++;
++        return true;
++    }
+     if (repair_hit) {
+         device_guard dg_rep(t.device);
+-        if (devremap_submirror_miss_repair_locked(t, weight_cpy, id, n_used, n_tok, stream)) {
++        if (devremap_submirror_miss_repair_locked(lock, weight_cpy, id, device, n_used, n_tok, stream)) {
+             g_devremap_submirror_repairs++;
+             return true;
+         }
+@@ -20085,6 +20185,7 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
+         b.n_tok  = n_tok;
+         b.pending.assign(job_id + 1, job_id + n_jobs);
+         b.repair.clear();
++        b.repaired.clear();
+         b.missed.clear();
+         return publish();
+     }
+@@ -20147,12 +20248,76 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
+         job_miss[j] = job_bad[j] || ((word & MOE_DEVREMAP_MISS_BIT) != 0);
+     }
+ 
++    const uint64_t saved_gen = g_tables_gen;
++    if (decode_miss_parallel_enabled()) {
++        bool want_repair[MOE_DEVREMAP_MAX_JOBS] = {};
++        bool repair_ok[MOE_DEVREMAP_MAX_JOBS]   = {};
++        bool any_repair = false;
++        for (int j = 0; j < n_jobs; j++) {
++            want_repair[j] = job_miss[j] && !job_bad[j];
++            if (want_repair[j]) {
++                any_repair = true;
++            }
++        }
++        if (any_repair) {
++            devremap_submirror_repair_batch(lock, device, stream, job_id, want_repair, n_jobs,
++                                            n_used, n_tok, repair_ok);
++        }
++        if (g_tables_gen != saved_gen || id < 0 || id >= (int) g_tables.size()) {
++            return false;
++        }
++        devremap_batch_t & b_post = g_dr_batch[device];
++        b_post.ids    = ids->data;
++        b_post.s1     = s1;
++        b_post.n_used = n_used;
++        b_post.n_tok  = n_tok;
++        b_post.pending.clear();
++        b_post.repair.clear();
++        b_post.repaired.clear();
++        b_post.missed.clear();
++        for (int j = 1; j < n_jobs; j++) {
++            if (!job_miss[j]) {
++                b_post.pending.push_back(job_id[j]);
++            } else if (want_repair[j] && repair_ok[j]) {
++                b_post.repaired.push_back(job_id[j]);
++            } else {
++                if (job_id[j] >= 0 && job_id[j] < (int) g_tables.size()) {
++                    table_t & u = g_tables[(size_t) job_id[j]];
++                    u.remap_n_used  = 0;
++                    u.remap_prefill = false;
++                    u.dr_lag_n      = 0;
++                    u.dr_lag_nused  = 0;
++                }
++                b_post.missed.push_back(job_id[j]);
++            }
++        }
++        if (!job_miss[0]) {
++            g_devremap_submirror_hits++;
++            return publish();
++        }
++        if (want_repair[0] && repair_ok[0]) {
++            table_t & t_post = g_tables[(size_t) id];
++            g_alias_to_id[weight_cpy] = id;
++            g_takeover++;
++            set_taken_cpy_locked(t_post, weight_cpy);
++            g_devremap_calls++;
++            g_devremap_submirror_repairs++;
++            return true;
++        }
++        g_devremap_submirror_fallbacks++;
++        if (timed_out) {
++            g_devremap_submirror_timeouts++;
++        }
++        return decline();
++    }
++
+     b.ids    = ids->data;
+     b.s1     = s1;
+     b.n_used = n_used;
+     b.n_tok  = n_tok;
+     b.pending.clear();
+     b.repair.clear();
++    b.repaired.clear();
+     b.missed.clear();
+     for (int j = 1; j < n_jobs; j++) {
+         if (!job_miss[j]) {
+@@ -20172,7 +20337,7 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
+         g_devremap_submirror_hits++;
+         return publish();
+     }
+-    if (!job_bad[0] && devremap_submirror_miss_repair_locked(t, weight_cpy, id, n_used, n_tok, stream)) {
++    if (!job_bad[0] && devremap_submirror_miss_repair_locked(lock, weight_cpy, id, device, n_used, n_tok, stream)) {
+         g_devremap_submirror_repairs++;
+         return true;
+     }

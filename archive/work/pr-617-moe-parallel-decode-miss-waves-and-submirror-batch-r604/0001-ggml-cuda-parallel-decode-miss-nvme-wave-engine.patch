@@ -1,0 +1,2071 @@
+From 57f2cb3a8abecf537d24e0dfd940b897380013c6 Mon Sep 17 00:00:00 2001
+From: yikuaier <445078388@qq.com>
+Date: Wed, 23 Dec 2026 09:27:46 +0800
+Subject: [PATCH] ggml-cuda: parallel decode-miss NVMe wave engine and eager
+ update_host
+
+P5a of M2 Rev 5 (LOCKED qd=12 default): unlocked parallel decode-miss waves over pf_read_pool, transport deferral, reading/held slot states, direct L2 fills (slot_state==4), decode_io_wave_guard_t RAII, capture guard, eager moe_cache_update_host rewrite, forgot_all counter resets, pf_job_t::msrc and telemetry.
+---
+ ggml/src/ggml-cuda/moe-expert-cache.cu | 1808 ++++++++++++++++++++++--
+ 1 file changed, 1720 insertions(+), 88 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
+index be825a2f0..701c51628 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.cu
++++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
+@@ -173,11 +173,12 @@ static bool moe_cache_type_remap_servable(ggml_type type) {
+ // (see `expert_host_src`).  `busy` means a device copy is reading it, so it must not be rewritten until
+ // `ev` signals.
+ struct bounce_t {
+-    char *      host = nullptr;
+-    cudaEvent_t ev   = nullptr;
+-    bool        busy = false;
+-    uint64_t    seq  = 0;   // acquisition order (the bounded ring waits on the oldest entry)
+-    size_t      cap  = 0;   // shared per-device ring only: bytes at `host` (a per-table entry is `host_bytes`)
++    char *      host    = nullptr;
++    cudaEvent_t ev      = nullptr;
++    bool        busy    = false;
++    bool        reading = false;   // host parallel decode read in flight (`ev` not yet recorded)
++    uint64_t    seq     = 0;       // acquisition order (the bounded ring waits on the oldest entry)
++    size_t      cap     = 0;       // shared per-device ring only: bytes at `host` (a per-table entry is `host_bytes`)
+ };
+ 
+ // The bounce ring a table draws from: its own entries, or -- `MOE_HOST_POOL_SHARED_BOUNCE`, bound by
+@@ -3227,9 +3228,19 @@ static const char * pool_transport_name(int a) {
+     return a == POOL_TR_FILE ? "file" : (a == POOL_TR_DIO ? "dio" : "map");
+ }
+ 
++// PR-M2: active unlocked parallel decode-miss I/O counter and deferred transport escalation state.
++// Closing open fds in `pool_transport_reopen_locked` while decode workers are reading them is unsafe;
++// any runtime escalation requested during an unlocked decode wave is deferred until `g_decode_io_inflight == 0`.
++static int         g_decode_io_inflight   = 0;
++static int         g_pool_tr_pending_next = -1;
++static std::string g_pool_tr_pending_why;
++
+ // A transport switch MUST close every open file handle: the O_DIRECT bit lives in the OPEN FLAGS
+ // (`pool_open_file(path, dio)`), so a cached fd keeps serving the old transport.  Caller holds `g_mutex`.
+ static void pool_transport_reopen_locked() {
++    if (g_decode_io_inflight > 0) {
++        return;
++    }
+     for (auto & kv : g_host_pools) {
+         if (kv.second.fd >= 0) {
+             pool_close_file(kv.second.fd);
+@@ -3269,6 +3280,13 @@ static void pool_transport_apply_locked(int next, const char * why) {
+     if (g_pool_tr_applied && next == prev) {
+         return;
+     }
++    if (g_decode_io_inflight > 0) {
++        if (next > g_pool_tr_pending_next) {
++            g_pool_tr_pending_next = next;
++            g_pool_tr_pending_why  = why != nullptr ? why : "";
++        }
++        return;
++    }
+     g_pool_tr_applied = true;
+     pool_transport_reopen_locked();
+     g_pool_transport        = next;
+@@ -3287,6 +3305,16 @@ static void pool_transport_apply_locked(int next, const char * why) {
+     GGML_LOG_INFO("%s: host read transport -> %s (%s)\n", __func__, pool_transport_name(next), why);
+ }
+ 
++static void pool_transport_flush_pending_locked() {
++    if (g_decode_io_inflight == 0 && g_pool_tr_pending_next >= 0) {
++        const int         next = g_pool_tr_pending_next;
++        const std::string why  = g_pool_tr_pending_why;
++        g_pool_tr_pending_next = -1;
++        g_pool_tr_pending_why.clear();
++        pool_transport_apply_locked(next, why.c_str());
++    }
++}
++
+ // Decide the transport ONCE, at the first pool build.  The capacity question is the only one that decides
+ // MAP-vs-disk, and it is a CAPACITY question -- a rate cannot answer it (the mapping's advantage is the WARM
+ // case, 17 GiB/s, which no in-process probe can see: `posix_fadvise` skips mapped pages and
+@@ -6167,6 +6195,9 @@ static int bounce_acquire_shared_locked(table_t & t) {
+     int small_idle = -1;
+     for (int i = 0; i < (int) ring.size(); i++) {
+         bounce_t & e = ring[(size_t) i];
++        if (e.reading) {
++            continue;
++        }
+         if (e.busy) {
+ #if defined(GGML_USE_HIP)
+             const hipError_t qe    = hipEventQuery((hipEvent_t) e.ev);
+@@ -6209,7 +6240,7 @@ static int bounce_acquire_shared_locked(table_t & t) {
+     int best = -1;
+     for (int i = 0; i < (int) ring.size(); i++) {
+         const bounce_t & e = ring[(size_t) i];
+-        if (e.host != nullptr && e.cap >= need && (best < 0 || e.seq < ring[(size_t) best].seq)) {
++        if (!e.reading && e.host != nullptr && e.cap >= need && (best < 0 || e.seq < ring[(size_t) best].seq)) {
+             best = i;
+         }
+     }
+@@ -6221,11 +6252,14 @@ static int bounce_acquire_shared_locked(table_t & t) {
+             return -1;
+         }
+         for (int i = 0; i < (int) ring.size(); i++) {
+-            if (best < 0 || ring[(size_t) i].seq < ring[(size_t) best].seq) {
++            if (!ring[(size_t) i].reading && (best < 0 || ring[(size_t) i].seq < ring[(size_t) best].seq)) {
+                 best = i;
+             }
+         }
+     }
++    if (best < 0) {
++        return -1;
++    }
+     bounce_t & e = ring[(size_t) best];
+     if (e.busy) {
+         const int64_t tw = ggml_time_us();
+@@ -6289,12 +6323,18 @@ static void bounce_shared_free_locked(int device) {
+ // Caller holds `g_mutex` and has established `!t.bounce.empty()`.
+ static int bounce_drain_oldest_locked(table_t & t) {
+     device_guard dg(t.device);
+-    int best = 0;
+-    for (int i = 1; i < (int) t.bounce.size(); i++) {
+-        if (t.bounce[(size_t) i].seq < t.bounce[(size_t) best].seq) {
++    int best = -1;
++    for (int i = 0; i < (int) t.bounce.size(); i++) {
++        if (t.bounce[(size_t) i].reading) {
++            continue;
++        }
++        if (best < 0 || t.bounce[(size_t) i].seq < t.bounce[(size_t) best].seq) {
+             best = i;
+         }
+     }
++    if (best < 0) {
++        return -1;
++    }
+     if (t.bounce[(size_t) best].ev != nullptr) {
+         (void) cudaEventSynchronize(t.bounce[(size_t) best].ev);
+         (void) cudaGetLastError();
+@@ -6311,6 +6351,9 @@ static int bounce_acquire(table_t & t) {
+         return bounce_acquire_shared_locked(t);
+     }
+     for (int i = 0; i < (int) t.bounce.size(); i++) {
++        if (t.bounce[(size_t) i].reading) {
++            continue;
++        }
+         if (t.bounce[(size_t) i].busy) {
+             // issue #294: only `NotReady` means "still copying".  A query that FAILS (a handle from another
+             // device's context, a sticky error from an earlier swallowed call) used to fall through as
+@@ -7013,6 +7056,8 @@ struct split_cold_slot_t {
+     uint32_t     want_mask  = 0;
+     uint32_t     done_mask  = 0;
+     uint64_t     seq        = 0;
++    bool         reading    = false;
++    bool         held       = false;   // published by decode wave, held until owner consumes/releases
+     cudaEvent_t  ev[GGML_CUDA_MAX_DEVICES] = {};
+ };
+ static std::vector<split_cold_slot_t> g_split_cold;
+@@ -7037,6 +7082,9 @@ static uint32_t split_cold_want_mask_locked(const table_t & t) {
+ }
+ 
+ static bool split_cold_slot_drained_locked(const split_cold_slot_t & s) {
++    if (s.reading || s.held) {
++        return false;
++    }
+     for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
+         if (s.ev[d] == nullptr) { continue; }
+ #if defined(GGML_USE_HIP)
+@@ -7110,7 +7158,8 @@ static bool split_cold_acquire_locked(table_t & t, int32_t expert, void * stream
+     // 1. Peer hit: full expert is already staged in portable pinned RAM by a peer GPU.
+     for (int i = 0; i < (int) g_split_cold.size(); i++) {
+         split_cold_slot_t & s = g_split_cold[(size_t) i];
+-        if (s.host != nullptr && s.table_host == t.host && s.expert == expert && s.host_bytes == t.host_bytes) {
++        if (!s.reading && s.host != nullptr && s.table_host == t.host && s.expert == expert &&
++            s.host_bytes == t.host_bytes) {
+             if (!ensure_dev_event(s)) { return false; }
+             s.seq = ++g_split_cold_seq;
+             bind_out(s, i);
+@@ -7223,12 +7272,422 @@ static bool split_cold_acquire_locked(table_t & t, int32_t expert, void * stream
+     return true;
+ }
+ 
++// PR-M2: parallel decode-miss prefetch state and synchronization.
++// Reuses ONLY already-allocated idle `g_dev_bounce` / `g_split_cold` entries or free drained L2 `host_pool_t`
++// slots (`slot_state == 4`, 0 extra pinned RAM) and `pf_read_pool` workers, while leaving at least 1 spare
++// bounce / split-cold entry unreserved so un-prefetched misses never starve.
++struct decode_prefetch_entry_t {
++    int          table_id             = -1;
++    int          device               = -1;
++    const void * table_host           = nullptr;
++    int32_t      expert               = -1;
++    size_t       host_bytes           = 0;
++    size_t       rd_off               = 0;
++    size_t       rd_len               = 0;
++    int          pool_slot            = -1;    // direct L2 pool slot reserved in `slot_state == 4`
++    bool         pool_ready           = false; // I/O into `pool_slot` succeeded; publish on consume
++    int          bounce_idx           = -1;
++    bool         bounce_shared        = false;
++    int          split_cold_idx       = -1;
++    bool         split_cold_published = false;
++    bool         split_cold_private   = false;
++    uint64_t     split_cold_seq       = 0;
++    bool         register_inflight    = false;
++    uint32_t     want_mask            = 0;
++    char *       buf_host             = nullptr;
++    bool         ok                   = false;
++    bool         used_file            = false;
++    bool         consumed             = false;
++};
++
++struct decode_prefetch_ctx_t {
++    std::vector<decode_prefetch_entry_t> entries;
++};
++
++struct decode_inflight_key_t {
++    const void * table_host = nullptr;
++    int32_t      expert     = -1;
++    size_t       host_bytes = 0;
++    int          device     = -1;
++    uint64_t     wave_id    = 0;
++};
++
++struct decode_io_sync_t {
++    std::condition_variable cv;
++};
++static decode_io_sync_t * decode_io_sync() {
++    static decode_io_sync_t * s = new decode_io_sync_t;
++    return s;
++}
++static std::vector<decode_inflight_key_t> g_decode_inflight_keys;
++static uint64_t g_decode_wave_seq = 0;
++static uint64_t g_tables_gen      = 0;
++static uint64_t g_par_dec_waves   = 0;
++static uint64_t g_par_dec_experts = 0;
++static uint64_t g_par_dec_bytes   = 0;
++static uint64_t g_par_dec_us      = 0;
++
++static bool decode_miss_parallel_enabled() {
++    static const bool on = [] {
++        const char * e = getenv("MOE_DECODE_MISS_PARALLEL");
++        return e == nullptr || atoi(e) != 0;
++    }();
++    return on;
++}
++
++static int decode_miss_qd() {
++    static const int qd = [] {
++        const char * e = getenv("MOE_DECODE_MISS_QD");
++        if (e != nullptr && e[0] != '\0') {
++            const int v = atoi(e);
++            return v < 1 ? 1 : (v > 16 ? 16 : v);
++        }
++        if (getenv("MOE_EXPERT_FILL_QD") != nullptr) {
++            const int v = pool_fill_qd();
++            return v < 1 ? 1 : (v > 16 ? 16 : v);
++        }
++        return 12;
++    }();
++    return qd;
++}
++
++static bool pool_fill_fault_active() {
++    static const bool active = [] {
++        const char * mode = getenv("MOE_HOST_POOL_FILL_FAULT");
++        if (mode == nullptr || mode[0] == '\0') {
++            return false;
++        }
++        return strcmp(mode, "late") == 0 || atoll(mode) > 0;
++    }();
++    return active;
++}
++
++static bool decode_inflight_has_other_locked(const void * table_host, int32_t expert,
++                                             size_t host_bytes, int device) {
++    for (const decode_inflight_key_t & k : g_decode_inflight_keys) {
++        if (k.table_host == table_host && k.expert == expert &&
++            k.host_bytes == host_bytes && k.device != device) {
++            return true;
++        }
++    }
++    return false;
++}
++
++// True when a `g_split_cold` slot is empty or every participating peer GPU has already consumed it.
++static bool split_cold_slot_peer_done(const split_cold_slot_t & s) {
++    return s.table_host == nullptr ||
++           (s.want_mask != 0 && (s.done_mask & s.want_mask) == s.want_mask);
++}
++
++// Reserve a free drained L2 pool slot directly for an unlocked parallel decode fill (`slot_state == 4`).
++// Preserves `pool_sink_reserve`, `pool_slot_drained_locked`, and `p.gen` invariants; `slot_state == 4`
++// with `slot_expert[s] == expert >= 0` keeps the slot invisible to all readers, reapers, and evictors
++// while `g_mutex` is released.  Caller holds `g_mutex`.
++static int decode_pool_try_reserve_slot_locked(host_pool_t & p, const table_t & t, int32_t expert) {
++    if (p.failed || p.base == nullptr || p.slots <= 0 || p.host_bytes != t.host_bytes ||
++        t.src_off + t.expert_bytes > t.host_bytes || expert < 0 || expert >= p.n_experts) {
++        return -1;
++    }
++    if (p.expert_slot.find(expert) != p.expert_slot.end()) {
++        return -1;   // already resident or retiring
++    }
++    const int n_slots = p.slots < (int) p.slot_state.size() ? p.slots : (int) p.slot_state.size();
++    const int n_exp   = n_slots < (int) p.slot_expert.size() ? n_slots : (int) p.slot_expert.size();
++    for (int s = 0; s < n_exp; s++) {
++        if (p.slot_state[(size_t) s] == 4 && p.slot_expert[(size_t) s] == expert) {
++            return -1;   // already being filled by another wave
++        }
++    }
++    const int slot = pool_free_slot_locked(p, pool_sink_reserve(p));
++    if (slot < 0 || slot >= n_exp || p.slot_state[(size_t) slot] != 0 ||
++        p.slot_expert[(size_t) slot] >= 0 || !pool_slot_drained_locked(p, slot)) {
++        return -1;
++    }
++    p.slot_expert[(size_t) slot] = expert;
++    p.slot_state[(size_t) slot]  = 4;   // in-flight parallel decode L2 fill
++    p.gen++;
++    return slot;
++}
++
++// True when the slimmed P2b growth budget (byte cap + alloc-fail latch + pinned tier latch) or the
++// `g_devremap_split_cold_slots` ring cap prevents `g_split_cold` from growing for a `need`-byte payload.
++// Queries the same slim P2b helpers
++// (`moe_split_cold_byte_cap_plan` / `moe_split_cold_can_grow_plan`) that `split_cold_acquire_locked` uses.
++static bool split_cold_wave_at_cap_locked(size_t need) {
++    if (g_pinned_off || pinned_tier_disabled() || pinned_alloc_fault(/*grow*/ true)) {
++        return true;
++    }
++    if ((int) g_split_cold.size() >= g_devremap_split_cold_slots) {
++        return true;
++    }
++    const size_t byte_cap = moe_split_cold_byte_cap_plan(pool_ram_cap_locked());
++    const size_t cur_live = g_split_cold_live_bytes > 0 ? (size_t) g_split_cold_live_bytes : 0;
++    return !moe_split_cold_can_grow_plan(need, g_split_cold_refused_min_bytes, cur_live, 0, byte_cap);
++}
++
++// Non-blocking, zero-growth reservation of an already-allocated drained `g_split_cold` slot.
++// Never allocates pinned RAM, never latches `g_pinned_off` or the alloc-fail threshold, and defers the
++// victim choice to the slimmed P2b planner (`moe_split_cold_pick_victim_plan`) through the same
++// `split_cold_slot_drained_locked` predicate that hides `reading` / `held` slots.  Empty / peer-done slots
++// are always preferred; unread peer-pending slots are only recycled once the ring is at its cap, and the
++// caller always keeps >= 1 drained fitting slot unreserved as a spare.
++static int decode_split_cold_try_reserve_idle_locked(table_t & t, bool * out_has_busy = nullptr,
++                                                     int wave_reserved = 0) {
++    if (out_has_busy != nullptr) {
++        *out_has_busy = false;
++    }
++    const int dev = t.device;
++    if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES) {
++        return -1;
++    }
++    const bool at_cap = split_cold_wave_at_cap_locked(t.host_bytes);
++    std::vector<moe_split_cold_slot_meta> meta(g_split_cold.size());
++    int n_eligible = 0;
++    int n_busy     = 0;
++    int n_avail    = 0;
++    for (int i = 0; i < (int) g_split_cold.size(); i++) {
++        const split_cold_slot_t & s = g_split_cold[(size_t) i];
++        const bool drained  = split_cold_slot_drained_locked(s);
++        const bool fits     = s.host != nullptr && s.cap >= t.host_bytes;
++        const bool p_done   = split_cold_slot_peer_done(s);
++        const bool eligible = fits && (s.table_host == nullptr || p_done || at_cap);
++        meta[(size_t) i] = {
++            eligible && drained,
++            eligible && s.table_host != nullptr,
++            eligible && s.host != nullptr,
++            s.cap,
++            s.want_mask,
++            s.done_mask,
++            s.seq,
++        };
++        if (s.reading || s.held || !eligible) {
++            continue;
++        }
++        n_eligible++;
++        if (!drained) {
++            n_busy++;
++            continue;
++        }
++        n_avail++;
++    }
++    if (out_has_busy != nullptr) {
++        *out_has_busy = (n_busy > 0 && (n_eligible + wave_reserved) >= 3);
++    }
++    if (n_avail < 2) {
++        return -1;   // always keep at least 1 drained fitting slot unreserved as a spare
++    }
++    const moe_split_cold_victim_plan_t vp = moe_split_cold_pick_victim_plan(
++            meta.empty() ? nullptr : meta.data(), (int) meta.size(), t.host_bytes);
++    const int idx = vp.idle_fit >= 0 ? vp.idle_fit : (vp.live_done >= 0 ? vp.live_done : vp.live_pending);
++    if (idx < 0) {
++        return -1;
++    }
++    split_cold_slot_t & sc = g_split_cold[(size_t) idx];
++    if (sc.ev[dev] == nullptr) {
++        device_guard dg(dev);
++        if (cudaEventCreateWithFlags(&sc.ev[dev], cudaEventDisableTiming) != cudaSuccess) {
++            (void) cudaGetLastError();
++            sc.ev[dev] = nullptr;
++            return -1;
++        }
++    }
++    sc.table_host = nullptr;
++    sc.expert     = -1;
++    sc.done_mask  = 0;
++    sc.reading    = true;
++    sc.held       = false;
++    sc.seq        = ++g_split_cold_seq;
++    return idx;
++}
++
++// Drain ONLY the single oldest in-flight `g_split_cold` H2D slot OUTSIDE `g_mutex` (preferring peer-done
++// slots before peer-pending).  Holds `g_decode_io_inflight++` across the unlock so `moe_cache_forget_all`
++// cannot destroy events while synchronizing; caller holds zero slot reservations (deadlock-free).
++static bool decode_split_cold_sync_oldest_unlocked(std::unique_lock<std::mutex> & lock, size_t need_bytes) {
++    const bool at_cap = split_cold_wave_at_cap_locked(need_bytes);
++    int best_done    = -1;
++    int best_pending = -1;
++    for (int i = 0; i < (int) g_split_cold.size(); i++) {
++        const split_cold_slot_t & s = g_split_cold[(size_t) i];
++        if (s.reading || s.held || s.host == nullptr || s.cap < need_bytes) {
++            continue;
++        }
++        const bool p_done = split_cold_slot_peer_done(s);
++        if (!p_done && !at_cap) {
++            continue;
++        }
++        if (split_cold_slot_drained_locked(s)) {
++            continue;
++        }
++        if (p_done) {
++            if (best_done < 0 || s.seq < g_split_cold[(size_t) best_done].seq) {
++                best_done = i;
++            }
++        } else {
++            if (best_pending < 0 || s.seq < g_split_cold[(size_t) best_pending].seq) {
++                best_pending = i;
++            }
++        }
++    }
++    const int best = best_done >= 0 ? best_done : best_pending;
++    if (best < 0) {
++        return false;
++    }
++
++    struct ev_wait_t {
++        int         dev;
++        cudaEvent_t ev;
++    };
++    ev_wait_t waits[GGML_CUDA_MAX_DEVICES];
++    int n_waits = 0;
++    const split_cold_slot_t & sc = g_split_cold[(size_t) best];
++    for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
++        if (sc.ev[d] == nullptr) {
++            continue;
++        }
++#if defined(GGML_USE_HIP)
++        const bool ready = hipEventQuery((hipEvent_t) sc.ev[d]) != hipErrorNotReady;
++#else
++        const bool ready = cudaEventQuery(sc.ev[d]) != cudaErrorNotReady;
++#endif
++        (void) cudaGetLastError();
++        if (!ready) {
++            waits[n_waits++] = { d, sc.ev[d] };
++        }
++    }
++    if (n_waits == 0) {
++        return true;   // drained between checks; caller may retry immediately
++    }
++
++    struct inflight_pin_t {
++        std::unique_lock<std::mutex> & lk;
++        bool active = true;
++        explicit inflight_pin_t(std::unique_lock<std::mutex> & l) : lk(l) {
++            g_decode_io_inflight++;
++        }
++        ~inflight_pin_t() {
++            if (active) {
++                if (!lk.owns_lock()) {
++                    lk.lock();
++                }
++                g_decode_io_inflight--;
++                decode_io_sync()->cv.notify_all();
++                pool_transport_flush_pending_locked();
++                active = false;
++            }
++        }
++    } pin(lock);
++
++    lock.unlock();
++    for (int i = 0; i < n_waits; i++) {
++        device_guard dg(waits[i].dev);
++        (void) cudaEventSynchronize(waits[i].ev);
++        (void) cudaGetLastError();
++    }
++    lock.lock();
++    return true;
++}
++static decode_prefetch_entry_t * decode_prefetch_find_locked(decode_prefetch_ctx_t & ctx,
++                                                             const table_t & t, int32_t expert) {
++    for (decode_prefetch_entry_t & e : ctx.entries) {
++        if (!e.ok || e.consumed || e.expert != expert || e.table_host != t.host ||
++            e.device != t.device || e.host_bytes != t.host_bytes) {
++            continue;
++        }
++        if (e.bounce_idx >= 0 && !e.bounce_shared) {
++            if (e.table_id < 0 || e.table_id >= (int) g_tables.size() || &g_tables[(size_t) e.table_id] != &t) {
++                continue;
++            }
++        }
++        return &e;
++    }
++    return nullptr;
++}
++
++static void decode_prefetch_release_entry_locked(decode_prefetch_entry_t & e, int device) {
++    if (e.consumed) {
++        return;
++    }
++    if (e.pool_slot >= 0) {
++        const auto pit = g_host_pools.find(e.table_host);
++        if (pit != g_host_pools.end()) {
++            host_pool_t & p = pit->second;
++            if (e.pool_slot < p.slots && (size_t) e.pool_slot < p.slot_state.size() &&
++                (size_t) e.pool_slot < p.slot_expert.size() && p.base != nullptr &&
++                p.base + (size_t) e.pool_slot * p.host_bytes == e.buf_host &&
++                p.slot_state[(size_t) e.pool_slot] == 4 &&
++                p.slot_expert[(size_t) e.pool_slot] == e.expert) {
++                p.slot_expert[(size_t) e.pool_slot] = -1;
++                p.slot_state[(size_t) e.pool_slot]  = 0;
++                p.gen++;
++            }
++        }
++        e.pool_slot  = -1;
++        e.pool_ready = false;
++    } else if (e.split_cold_idx >= 0 && e.split_cold_idx < (int) g_split_cold.size()) {
++        split_cold_slot_t & sc = g_split_cold[(size_t) e.split_cold_idx];
++        if (!e.split_cold_published) {
++            if (sc.host == e.buf_host && sc.reading) {
++                sc.reading    = false;
++                sc.held       = false;
++                sc.table_host = nullptr;
++                sc.expert     = -1;
++                sc.done_mask  = 0;
++            }
++        } else {
++            if (sc.host == e.buf_host && sc.held && sc.seq == e.split_cold_seq) {
++                sc.held = false;
++            }
++        }
++        e.split_cold_idx = -1;
++    } else if (e.bounce_idx >= 0) {
++        if (e.bounce_shared) {
++            if (device >= 0 && device < GGML_CUDA_MAX_DEVICES &&
++                e.bounce_idx < (int) g_dev_bounce[device].size()) {
++                bounce_t & b = g_dev_bounce[device][(size_t) e.bounce_idx];
++                if (b.host == e.buf_host && b.reading) {
++                    b.reading = false;
++                    b.busy    = false;
++                }
++            }
++        } else if (e.table_id >= 0 && e.table_id < (int) g_tables.size()) {
++            table_t & u = g_tables[(size_t) e.table_id];
++            if (e.bounce_idx < (int) u.bounce.size()) {
++                bounce_t & b = u.bounce[(size_t) e.bounce_idx];
++                if (b.host == e.buf_host && b.reading) {
++                    b.reading = false;
++                    b.busy    = false;
++                }
++            }
++        }
++        e.bounce_idx = -1;
++    }
++}
++
++static void decode_prefetch_release_unconsumed_bounces_locked(decode_prefetch_ctx_t & ctx, int device) {
++    for (decode_prefetch_entry_t & e : ctx.entries) {
++        if (!e.consumed && e.bounce_idx >= 0) {
++            decode_prefetch_release_entry_locked(e, device);
++            e.ok = false;
++        }
++    }
++}
++
++static void decode_prefetch_release_all_locked(decode_prefetch_ctx_t & ctx, int device) {
++    for (decode_prefetch_entry_t & e : ctx.entries) {
++        decode_prefetch_release_entry_locked(e, device);
++    }
++    ctx.entries.clear();
++}
++
++
+ // TODO #87: `allow_empty_fill` lets the demand path take an EMPTY pool slot for a miss (and then keep it --
+ // the pool is the other tier, not a bounce buffer).  It never evicts: a full pool misses through the bounce.
+ // Caller holds `g_mutex`.
+ static bool expert_host_src(table_t & t, int32_t expert, host_pool_t * pool, bool allow_empty_fill,
+                             expert_src_t * out, const char ** why = nullptr, bool prefill = false,
+-                            bool decode_miss = false, void * stream = nullptr) {
++                            bool decode_miss = false, void * stream = nullptr,
++                            decode_prefetch_ctx_t * prefetch = nullptr) {
+     *out = expert_src_t{};
+     if (why != nullptr) {
+         *why = nullptr;
+@@ -7250,6 +7709,9 @@ static bool expert_host_src(table_t & t, int32_t expert, host_pool_t * pool, boo
+         }
+         return false;
+     }
++    decode_prefetch_entry_t * pf = (decode_miss && !prefill && prefetch != nullptr)
++                                       ? decode_prefetch_find_locked(*prefetch, t, expert)
++                                       : nullptr;
+     if (pool != nullptr && t.src_off + t.expert_bytes <= t.host_bytes) {
+         // wip/host-pool-speed: the copy KIND out of the pool.  Default keeps the historical D2D from the
+         // mapped UVA alias (`base_dev`), which is required when the copying device is not the one that
+@@ -7272,6 +7734,52 @@ static bool expert_host_src(table_t & t, int32_t expert, host_pool_t * pool, boo
+             return true;
+         }
+         if (allow_empty_fill) {
++            // PR-M2 direct parallel L2 fill: bytes were read directly into `pool->base + ps*host_bytes`
++            // outside `g_mutex` while held in `slot_state == 4`; publish live (`slot_state = 1`) with 0 memcpy.
++            if (pf != nullptr && pf->pool_slot >= 0 && pf->pool_ready && !pool->failed &&
++                pf->pool_slot < pool->slots && (size_t) pf->pool_slot < pool->slot_state.size() &&
++                (size_t) pf->pool_slot < pool->slot_expert.size() && pool->base != nullptr &&
++                pool->base + (size_t) pf->pool_slot * pool->host_bytes == pf->buf_host &&
++                pool->slot_state[(size_t) pf->pool_slot] == 4 &&
++                pool->slot_expert[(size_t) pf->pool_slot] == expert) {
++                pool_reap_locked(*pool);
++                if (pool->expert_slot.find(expert) == pool->expert_slot.end()) {
++                    const int ps = pf->pool_slot;
++                    pool_slot_assign_locked(*pool, ps, expert);
++                    pool->fills++;
++                    pf->consumed   = true;
++                    pf->pool_slot  = -1;
++                    pf->pool_ready = false;
++                    out->base      = pool_h2d ? (const char *) pool->base + (size_t) ps * pool->host_bytes
++                                              : (const char *) pool->base_dev + (size_t) ps * pool->host_bytes;
++                    out->kind      = pool_h2d ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice;
++                    out->pool_slot = ps;
++                    out->pool_hit  = false;
++                    if (g_pinned_off) {
++                        g_pool_after_latch++;
++                    }
++                    return true;
++                }
++            }
++            if (pf != nullptr && pf->pool_slot < 0 && pf->rd_off == 0 && pf->rd_len == pool->host_bytes &&
++                !pool->failed && expert >= 0 && expert < pool->n_experts &&
++                pool->expert_slot.find(expert) == pool->expert_slot.end()) {
++                const int ps = pool_free_slot_locked(*pool, prefill ? 0 : pool_sink_reserve(*pool));
++                if (ps >= 0) {
++                    memcpy(pool->base + (size_t) ps * pool->host_bytes, pf->buf_host, pool->host_bytes);
++                    pool_slot_assign_locked(*pool, ps, expert);
++                    pool->fills++;
++                    out->base      = pool_h2d ? (const char *) pool->base + (size_t) ps * pool->host_bytes
++                                              : (const char *) pool->base_dev + (size_t) ps * pool->host_bytes;
++                    out->kind      = pool_h2d ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice;
++                    out->pool_slot = ps;
++                    out->pool_hit  = false;
++                    if (g_pinned_off) {
++                        g_pool_after_latch++;
++                    }
++                    return true;
++                }
++            }
+             p = pool_fill_empty_locked(*pool, expert, &s, prefill);
+             if (p != nullptr && s >= 0) {
+                 out->base      = pool_h2d ? (const char *) pool->base + (size_t) s * pool->host_bytes
+@@ -7291,10 +7799,86 @@ static bool expert_host_src(table_t & t, int32_t expert, host_pool_t * pool, boo
+     // full-expert read across peer GPUs via the portable handoff cache before falling back to the
+     // per-device bounce ring.  Startup seed fills and `moe_cache_repair_copy` keep `decode_miss=false`.
+     if (decode_miss && !prefill && g_devremap_split_cold_share && t.split_axis >= 0) {
+-        if (split_cold_acquire_locked(t, expert, stream, out)) {
++        if (pf != nullptr && pf->split_cold_idx >= 0 && pf->split_cold_idx < (int) g_split_cold.size()) {
++            split_cold_slot_t & sc = g_split_cold[(size_t) pf->split_cold_idx];
++            const bool key_ok = pf->split_cold_private
++                ? (sc.table_host == nullptr && sc.expert == -1 && sc.host_bytes == t.host_bytes)
++                : (sc.table_host == t.host && sc.expert == expert && sc.host_bytes == t.host_bytes);
++            if (sc.host == pf->buf_host && pf->split_cold_published && !sc.reading && sc.held &&
++                sc.seq == pf->split_cold_seq && key_ok &&
++                t.device >= 0 && t.device < GGML_CUDA_MAX_DEVICES && sc.ev[t.device] != nullptr) {
++                sc.held      = false;
++                pf->consumed = true;
++                static const bool pool_h2d = getenv("MOE_HOST_POOL_H2D") != nullptr;
++                out->base            = pool_h2d ? (const char *) sc.host : (const char *) sc.dev;
++                out->kind            = pool_h2d ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice;
++                out->split_cold_slot = pf->split_cold_idx;
++                g_split_cold_fills++;
++                return true;
++            }
++        }
++        // If we already prefetched the expert into a bounce buffer, check for a peer hit first; if the full
++        // expert is in RAM (e.g. L2 had a free slot at plan time but filled before consumption), copy it into
++        // an existing idle `g_split_cold` slot so peer GPUs still get a PR-T4B hit with zero extra disk I/O.
++        if (pf != nullptr && pf->bounce_idx >= 0) {
++            for (int j = 0; j < (int) g_split_cold.size(); j++) {
++                const split_cold_slot_t & o = g_split_cold[(size_t) j];
++                if (!o.reading && o.host != nullptr && o.table_host == t.host && o.expert == expert &&
++                    o.host_bytes == t.host_bytes) {
++                    if (split_cold_acquire_locked(t, expert, stream, out)) {
++                        return true;
++                    }
++                    break;
++                }
++            }
++            if (pf->rd_off == 0 && pf->rd_len == t.host_bytes && split_cold_geom_ok(t)) {
++                const uint32_t wmask = split_cold_want_mask_locked(t);
++                if (wmask != 0) {
++                    const int sc_idx = decode_split_cold_try_reserve_idle_locked(t);
++                    if (sc_idx >= 0) {
++                        split_cold_slot_t & sc = g_split_cold[(size_t) sc_idx];
++                        memcpy(sc.host, pf->buf_host, t.host_bytes);
++                        sc.table_host = t.host;
++                        sc.expert     = expert;
++                        sc.host_bytes = t.host_bytes;
++                        sc.want_mask  = wmask;
++                        sc.done_mask  = 0;
++                        sc.seq        = ++g_split_cold_seq;
++                        sc.reading    = false;
++                        static const bool pool_h2d = getenv("MOE_HOST_POOL_H2D") != nullptr;
++                        out->base            = pool_h2d ? (const char *) sc.host : (const char *) sc.dev;
++                        out->kind            = pool_h2d ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice;
++                        out->split_cold_slot = sc_idx;
++                        g_split_cold_fills++;
++                        return true;   // `pf->consumed` stays false so the bounce entry is released
++                    }
++                }
++            }
++        } else if (split_cold_acquire_locked(t, expert, stream, out)) {
+             return true;
+         }
+     }
++    if (pf != nullptr && pf->bounce_idx >= 0) {
++        const bool cov_ok = (pf->rd_off == 0 && pf->rd_len == t.host_bytes) ||
++                            (table_slice_readable(t) && pf->rd_off == t.src_off && pf->rd_len == t.expert_bytes);
++        if (cov_ok) {
++            if (pf->bounce_shared && table_bounce_shared(t)) {
++                t.bounce.shared = &g_dev_bounce[t.device];
++            }
++            if (pf->bounce_idx < (int) t.bounce.size()) {
++                bounce_t & b = t.bounce[(size_t) pf->bounce_idx];
++                if (b.host == pf->buf_host && b.reading) {
++                    b.reading    = false;
++                    b.busy       = false;
++                    pf->consumed = true;
++                    out->base    = pf->buf_host;
++                    out->kind    = cudaMemcpyHostToDevice;
++                    out->bounce  = pf->bounce_idx;
++                    return true;
++                }
++            }
++        }
++    }
+     // Bounce: reuse an entry whose copy has drained, else grow the ring.  Copying the page-cache-backed
+     // mapping into pinned memory is a plain host memcpy, so the transfer below is a pinned H2D.
+     //
+@@ -7303,7 +7887,11 @@ static bool expert_host_src(table_t & t, int32_t expert, host_pool_t * pool, boo
+     // copied out of the model mapping instead -- the same bytes, only with the page cache populated.  A hard
+     // failure here is a WRONG ANSWER, not a slow one: the demand path cannot serve the expert at all, and it
+     // used to record the slot as resident anyway (`access_locked`).
+-    const int idx = bounce_acquire(t);
++    int idx = bounce_acquire(t);
++    if (idx < 0 && prefetch != nullptr) {
++        decode_prefetch_release_unconsumed_bounces_locked(*prefetch, t.device);
++        idx = bounce_acquire(t);
++    }
+     if (idx < 0) {
+         // Name the real cause: a closed tier can be a run-time decision (the WDDM ceiling, `MOE_HOST_POOL_PIN=0`)
+         // with `g_pinned_off_why` set, not only a refused `cudaHostAlloc`.
+@@ -7683,7 +8271,8 @@ static cudaError_t fill_slot_from_host(table_t & t, void * dst, size_t expert, c
+ 
+ moe_cache_alias access_locked(table_t & t, int32_t expert, void * stream,
+                               const int32_t * protect = nullptr, int n_protect = 0,
+-                              bool * out_cold = nullptr) {
++                              bool * out_cold = nullptr,
++                              decode_prefetch_ctx_t * prefetch = nullptr) {
+     if (stream != nullptr) {
+         t.last_compute_stream = stream;
+     }
+@@ -7884,7 +8473,7 @@ moe_cache_alias access_locked(table_t & t, int32_t expert, void * stream,
+             }
+         } else {
+             no_src = !expert_host_src(t, expert, pool, /*allow_empty_fill*/ true, &hsrc, &why,
+-                                      /*prefill*/ false, /*decode_miss*/ true, stream);
++                                      /*prefill*/ false, /*decode_miss*/ true, stream, prefetch);
+         }
+         // wip/host-expert-split W2: demote the victim BEFORE the fill overwrites it.  One D2H straight into a
+         // free pool slot -- no staging buffer, no second copy.  `dst` still holds the victim's bytes here and
+@@ -11712,7 +12301,20 @@ static void report_snapshot_locked() {
+ }
+ 
+ void moe_cache_forget_all(int device) {
+-    std::lock_guard<std::mutex> lock(g_mutex);
++    std::unique_lock<std::mutex> lock(g_mutex);
++    // P5-P2-3: wait out any in-flight unlocked parallel decode wave before tearing down pinned rings,
++    // events or host pools.  `cv.wait` RELEASES `g_mutex` while waiting and re-acquires it on wake, so a
++    // wave owner that needs `g_mutex` to publish, decrement `g_decode_io_inflight` and notify always makes
++    // progress; the `pf_read_pool` workers it waits on never take `g_mutex`.  No lock-order cycle exists.
++    // Deliberately no timeout: freeing buffers while a wave reads into them would be a use-after-free.
++    decode_io_sync()->cv.wait(lock, [] { return g_decode_io_inflight == 0; });
++    // P5-P2-1 wave-abort sequence: bump `g_tables_gen` BEFORE the early return so even a forget call on an
++    // empty table list aborts waves that were started before a concurrent forget/reload (every wave
++    // re-validates table id + host + generation after each unlock and bails out when it changed), then wake
++    // all waiters.  Per-model counter/plan resets stay below, after `report_locked()` and
++    // `g_tables = std::move(kept)`, inside the `g_tables.empty()` block.
++    g_tables_gen++;
++    decode_io_sync()->cv.notify_all();
+     if (g_tables.empty()) {
+         return;
+     }
+@@ -11845,6 +12447,12 @@ void moe_cache_forget_all(int device) {
+         g_split_cold_fills = g_split_cold_hits = g_split_cold_bypass = g_split_cold_bytes_saved = 0;
+         g_split_cold_seq = 0;
+     }
++    if (g_tables.empty()) {
++        g_par_dec_waves   = 0;
++        g_par_dec_experts = 0;
++        g_par_dec_bytes   = 0;
++        g_par_dec_us      = 0;
++    }
+     for (auto it = g_dr_key_to_id.begin(); it != g_dr_key_to_id.end(); ) {
+         const int nid = (it->second >= 0 && (size_t) it->second < new_id.size()) ? new_id[(size_t) it->second] : -1;
+         if (nid < 0) { it = g_dr_key_to_id.erase(it); } else { it->second = nid; ++it; }
+@@ -15706,6 +16314,7 @@ struct pf_job_t {
+     bool               placement = false;   // a placement-fill job, not a prefill span
+     bool               dio       = false;   // O_DIRECT (the alignment lives inside `pool_dio_read`)
+     size_t             align     = 4096;    // the fd's alignment when `dio`
++    const char *       msrc      = nullptr; // optional mmap source when `placement && fd < 0`
+ };
+ // DELIBERATELY LEAKED (a heap object behind a function-local pointer, replaced never): the reader threads live for
+ // the process, and a static `std::condition_variable`/`std::mutex` would be DESTROYED by the runtime's exit
+@@ -15732,8 +16341,15 @@ static void pf_read_do(pf_job_t * job) {
+     // decline path, and failing a placement fill with it would test something else (its own gate arm).
+     static const bool fault = getenv("MOE_EXPERT_GTT_PREFILL_FAULT") != nullptr;
+     if (job->placement) {
+-        job->ok = job->dio ? pool_dio_read(job->fd, job->dst, job->len, job->off, job->align)
+-                           : pool_pread(job->fd, job->dst, job->len, job->off) == (pool_ssize_t) job->len;
++        if (job->fd >= 0) {
++            job->ok = job->dio ? pool_dio_read(job->fd, job->dst, job->len, job->off, job->align)
++                               : pool_pread(job->fd, job->dst, job->len, job->off) == (pool_ssize_t) job->len;
++        } else if (job->msrc != nullptr) {
++            memcpy(job->dst, job->msrc, job->len);
++            job->ok = true;
++        } else {
++            job->ok = false;
++        }
+     } else {
+         job->ok = !fault && pool_pread(job->fd, job->dst, job->len, job->off) == (pool_ssize_t) job->len;
+     }
+@@ -15779,6 +16395,7 @@ static void pf_read_submit(std::vector<pf_job_t> & jobs, std::atomic<int> & pend
+     pf_pool_t * P = pf_pool();
+     {
+         std::lock_guard<std::mutex> lk(P->m);
++        P->q.reserve(P->q.size() + jobs.size());   // throw before queuing any pointer (no partial submit)
+         for (pf_job_t & j : jobs) {
+             P->q.push_back(&j);
+         }
+@@ -17448,50 +18065,1049 @@ int moe_cache_register_host(const ggml_tensor * weight, const ggml_tensor * weig
+     return table;
+ }
+ 
+-bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weight_cpy,
+-                           const int32_t * ids, int64_t n_used, int64_t n_tok,
+-                           size_t ids_nb0, size_t ids_nb1, void * stream,
+-                           int device, size_t slice_off, int split_axis,
+-                           const struct ggml_backend_moe_slice * slices, int n_slices) {
+-    g_routed_op_seen = true;
+-    // TODO #332: the first ROUTED op is the first moment a message is certainly not inside the `--fit`
+-    // probe's quiet log scope (the probe decodes nothing), so it reports what `parse_env()` buffered.
+-    env_log_flush();
+-    g_write_seq++;
+-    if (!g_enabled || weight == nullptr || ids == nullptr || weight->ne[2] < 1) {
+-        return false;
++// PR-M2: pointer-based first-appearance order-preserving deduplication (matches `moe_cache_dedup_ids`
++// in `moe-expert-cache-plan.h` without requiring a temporary `std::vector` copy of `dr_lag_host`).
++static inline void moe_cache_dedup_ptr(const int32_t * raw, int64_t n, int n_experts,
++                                       std::vector<uint32_t> & seen, uint32_t & gen,
++                                       std::vector<int32_t> & out) {
++    out.clear();
++    if (raw == nullptr || n <= 0 || n_experts <= 0) {
++        return;
+     }
+-    const int layer = name_layer(weight);
+-    if (layer < 0) {
+-        return false;
++    if ((int) seen.size() != n_experts) {
++        seen.assign((size_t) n_experts, 0);
++        gen = 0;
+     }
+-    // Decode/verify band only, unchanged: when the prefill seed is off a prefill ubatch returns before
+-    // the table is even registered, exactly as before this feature existed.
+-    if (n_tok > MOE_EXPERT_CACHE_MAX_TOK && !g_prefill_seed) {
+-        return false;
++    if (++gen == 0) {
++        std::fill(seen.begin(), seen.end(), 0u);
++        gen = 1;
+     }
+-
+-    // TODO #61 P1: the DECODE band's routing trace record.  The scheduler has already read these ids back
+-    // to the host (that is why this hook exists), so recording them costs no readback and no sync.  A
+-    // prefill ubatch is not traced from here: its ids never reach this hook under the default staging, so
+-    // the PREFILL records come from the device entry (`moe_cache_heat_observe`) instead.
+-    if (g_trace_on && !g_trace_stopped && n_tok <= MOE_EXPERT_CACHE_MAX_TOK) {
+-        std::vector<int32_t> ids_host((size_t) n_used * (size_t) n_tok, -1);
+-        for (int64_t tok = 0; tok < n_tok; tok++) {
+-            for (int64_t j = 0; j < n_used; j++) {
+-                ids_host[(size_t) (tok * n_used + j)] =
+-                    *(const int32_t *) ((const char *) ids + (size_t) tok * ids_nb1 + (size_t) j * ids_nb0);
+-            }
++    out.reserve((size_t) n);
++    for (int64_t i = 0; i < n; i++) {
++        const int32_t e = raw[i];
++        if (e >= 0 && e < n_experts && seen[(size_t) e] != gen) {
++            seen[(size_t) e] = gen;
++            out.push_back(e);
+         }
+-        moe_trace_emit('D', layer, sem_role(weight).c_str(), (int) n_tok, (int) n_used, ids_host.data(),
+-                       (int) weight->ne[2], weight->nb[2] > 0 ? (size_t) weight->nb[2] : 0);
+     }
+-    const int table = moe_cache_register_host(weight, weight_cpy, device, slice_off, split_axis, slices, n_slices);
+-    if (table < 0) {
++}
++
++static bool pool_has_resident_locked(const host_pool_t & p, int32_t expert) {
++    if (expert < 0 || expert >= p.n_experts) {
++        return false;
++    }
++    const auto hit = p.expert_slot.find(expert);
++    if (hit == p.expert_slot.end()) {
++        return false;
++    }
++    const int hs = hit->second;
++    return hs >= 0 && hs < p.slots && p.slot_state[(size_t) hs] == 1;
++}
++
++// Pure read-only predicate: will `access_locked` have to read `expert` from disk/mapping (missing L1 VRAM,
++// L2 host pool, `g_split_cold` peer handoff cache, and any in-flight peer wave)?  Also models the
++// `access_locked` `slot < 0` all-protected early-out (note: for pageable non-L2 experts `table_cold_ok(t)`
++// and `pool_cold_slot_locked(t, expert) >= 0` are both false, so `access_locked` never cold-rejects them).
++// Caller holds `g_mutex`.
++static bool decode_table_miss_eligible_locked(const table_t & t, const host_pool_t * pool, int32_t expert,
++                                              const int32_t * acc_ids, int acc_n) {
++    if (expert < 0 || expert >= t.n_experts || t.fill_failed || t.arena == nullptr || t.slots <= 0 ||
++        t.host == nullptr || t.host_bytes == 0 || !table_master_pageable(t)) {
++        return false;
++    }
++    if (g_gtt_arena && g_pool_transport == POOL_TR_FILE && direct_fill_wanted() && table_direct_readable(t)) {
++        return false;
++    }
++    if (t.expert_slot.find(expert) != t.expert_slot.end()) {
++        return false;
++    }
++    if (pool != nullptr && pool_has_resident_locked(*pool, expert)) {
++        return false;
++    }
++    if (t.split_axis >= 0) {
++        if (g_devremap_split_cold_share && split_cold_geom_ok(t)) {
++            for (int i = 0; i < (int) g_split_cold.size(); i++) {
++                const split_cold_slot_t & s = g_split_cold[(size_t) i];
++                if (!s.reading && s.host != nullptr && s.table_host == t.host && s.expert == expert &&
++                    s.host_bytes == t.host_bytes) {
++                    return false;
++                }
++            }
++        }
++        if (decode_inflight_has_other_locked(t.host, expert, t.host_bytes, t.device)) {
++            return false;
++        }
++    }
++    // Model `access_locked` `slot < 0`: if the arena is full and every resident is in the protected set,
++    // `access_locked` cannot evict a victim and returns without issuing any read.
++    if ((int) t.expert_slot.size() >= t.slots && acc_ids != nullptr && acc_n > 0) {
++        bool has_victim = false;
++        const int lim = t.slots < (int) t.slot_expert.size() ? t.slots : (int) t.slot_expert.size();
++        for (int s = 0; s < lim; s++) {
++            const int32_t re = t.slot_expert[(size_t) s];
++            if (re < 0) {
++                has_victim = true;
++                break;
++            }
++            bool prot = false;
++            for (int p = 0; p < acc_n; p++) {
++                if (acc_ids[p] == re) {
++                    prot = true;
++                    break;
++                }
++            }
++            if (!prot) {
++                has_victim = true;
++                break;
++            }
++        }
++        if (!has_victim) {
++            return false;
++        }
++    }
++    return true;
++}
++
++// Non-blocking, zero-growth reservation of an already-allocated idle bounce slot for parallel decode prefetch.
++// Never calls `bounce_shared_grow_locked` / `cudaHostAlloc`, never latches `g_pinned_off` or triggers WDDM
++// ceiling growth, never calls `cudaEventSynchronize`, and ALWAYS keeps >= 1 idle fitting entry unreserved as
++// a spare so un-prefetched misses never starve `bounce_acquire` or latch `t.fill_failed`.
++static int decode_bounce_try_reserve_locked(table_t & t, bool * out_shared) {
++    if (table_bounce_shared(t)) {
++        *out_shared = true;
++        t.bounce.shared = &g_dev_bounce[t.device];
++        std::vector<bounce_t> & ring = g_dev_bounce[t.device];
++        const size_t need = t.host_bytes;
++        device_guard dg(t.device);
++        int n_idle_fit = 0;
++        int best       = -1;
++        for (int i = 0; i < (int) ring.size(); i++) {
++            bounce_t & e = ring[(size_t) i];
++            if (e.reading) {
++                continue;
++            }
++            if (e.busy) {
++#if defined(GGML_USE_HIP)
++                const hipError_t qe = hipEventQuery((hipEvent_t) e.ev);
++                const bool ready = qe != hipErrorNotReady;
++#else
++                const bool ready = cudaEventQuery(e.ev) != cudaErrorNotReady;
++#endif
++                (void) cudaGetLastError();
++                if (!ready) {
++                    continue;
++                }
++                e.busy = false;
++            }
++            if (e.host != nullptr && e.cap >= need) {
++                n_idle_fit++;
++                if (best < 0 || e.seq < ring[(size_t) best].seq) {
++                    best = i;
++                }
++            }
++        }
++        if (n_idle_fit < 2 || best < 0) {
++            return -1;   // keep >= 1 idle fitting spare unreserved
++        }
++        bounce_t & chosen = ring[(size_t) best];
++        chosen.reading = true;
++        chosen.seq     = ++g_bounce_seq;
++        g_dev_bounce_reuses++;
++        return best;
++    }
++
++    *out_shared = false;
++    device_guard dg(t.device);
++    int n_idle = 0;
++    int best   = -1;
++    for (int i = 0; i < (int) t.bounce.size(); i++) {
++        bounce_t & e = t.bounce[(size_t) i];
++        if (e.reading) {
++            continue;
++        }
++        if (e.busy) {
++#if defined(GGML_USE_HIP)
++            const hipError_t qe = hipEventQuery((hipEvent_t) e.ev);
++            const bool ready = qe != hipErrorNotReady;
++#else
++            const bool ready = cudaEventQuery(e.ev) != cudaErrorNotReady;
++#endif
++            (void) cudaGetLastError();
++            if (!ready) {
++                continue;
++            }
++            e.busy = false;
++        }
++        if (e.host != nullptr) {
++            n_idle++;
++            if (best < 0 || e.seq < t.bounce[(size_t) best].seq) {
++                best = i;
++            }
++        }
++    }
++    if (n_idle < 2 || best < 0) {
++        return -1;   // keep >= 1 idle spare unreserved
++    }
++    bounce_t & chosen = t.bounce[(size_t) best];
++    chosen.reading = true;
++    chosen.seq     = ++g_bounce_seq;
++    return best;
++}
++
++// Exception-safe RAII scope guard for an unlocked parallel decode-miss wave.
++// Guarantees `g_decode_io_inflight`, `g_decode_inflight_keys`, and any unreleased `reading` slots are
++// always cleaned up and waiters (`moe_cache_forget_all` / peer GPUs) are notified even on `std::bad_alloc`.
++struct decode_io_wave_guard_t {
++    std::unique_lock<std::mutex> & lock;
++    decode_prefetch_ctx_t *        pf_ctx  = nullptr;
++    int                            device  = -1;
++    uint64_t                       wave_id = 0;
++    bool                           active  = false;
++
++    decode_io_wave_guard_t(std::unique_lock<std::mutex> & lk, decode_prefetch_ctx_t * ctx, int dev)
++        : lock(lk), pf_ctx(ctx), device(dev) {}
++
++    void begin(const std::vector<decode_prefetch_entry_t> & entries) {
++        size_t add_keys = 0;
++        for (const decode_prefetch_entry_t & e : entries) {
++            if (e.register_inflight) {
++                add_keys++;
++            }
++        }
++        if (add_keys > 0) {
++            // Pre-reserve before mutating state so `std::bad_alloc` cannot leave orphan keys (P3-B).
++            g_decode_inflight_keys.reserve(g_decode_inflight_keys.size() + add_keys);
++        }
++        wave_id = ++g_decode_wave_seq;
++        g_decode_io_inflight++;
++        active = true;
++        for (const decode_prefetch_entry_t & e : entries) {
++            if (e.register_inflight) {
++                g_decode_inflight_keys.push_back({ e.table_host, e.expert, e.host_bytes, device, wave_id });
++            }
++        }
++    }
++
++    void end_locked() {
++        if (!active) {
++            return;
++        }
++        if (!lock.owns_lock()) {
++            lock.lock();
++        }
++        for (size_t i = g_decode_inflight_keys.size(); i > 0; i--) {
++            if (g_decode_inflight_keys[i - 1].wave_id == wave_id) {
++                g_decode_inflight_keys.erase(g_decode_inflight_keys.begin() + (ptrdiff_t) (i - 1));
++            }
++        }
++        g_decode_io_inflight--;
++        active = false;
++        decode_io_sync()->cv.notify_all();
++    }
++
++    ~decode_io_wave_guard_t() {
++        if (active) {
++            if (!lock.owns_lock()) {
++                lock.lock();
++            }
++            if (pf_ctx != nullptr) {
++                decode_prefetch_release_all_locked(*pf_ctx, device);
++            }
++            end_locked();
++            pool_transport_flush_pending_locked();
++        }
++    }
++};
++
++struct decode_access_target_t {
++    int             table_id   = -1;
++    const void *    table_host = nullptr;
++    const int32_t * acc_ids    = nullptr;
++    int             acc_n      = 0;
++    int             cursor     = 0;
++    bool            active     = false;
++};
++
++// Run `access_locked` across 1..N tables on `device`, prefetching waves of >= 2 unique disk-backed misses
++// in parallel (`qd <= 12` default via `MOE_DECODE_MISS_QD`) with `g_mutex` released.  Single-miss (`<= 1`)
++// and `MOE_DECODE_MISS_PARALLEL=0` take the zero-overhead serial fast path.  Caller holds `lock` (`g_mutex`)
++// and `device_guard(device)`.
++static void decode_run_access_waves(std::unique_lock<std::mutex> & lock, int device, void * stream,
++                                    decode_access_target_t * targets, int n_targets) {
++    auto run_serial_remaining = [&]() {
++        for (int k = 0; k < n_targets; k++) {
++            if (!targets[k].active || targets[k].cursor >= targets[k].acc_n) {
++                continue;
++            }
++            const int tid = targets[k].table_id;
++            if (tid < 0 || tid >= (int) g_tables.size()) {
++                targets[k].active = false;
++                continue;
++            }
++            table_t & u = g_tables[(size_t) tid];
++            if (u.host != targets[k].table_host || u.fill_failed || u.arena == nullptr || u.slots <= 0) {
++                targets[k].active = false;
++                continue;
++            }
++            for (; targets[k].cursor < targets[k].acc_n; targets[k].cursor++) {
++                bool cold = false;
++                (void) access_locked(u, targets[k].acc_ids[targets[k].cursor], stream,
++                                     targets[k].acc_ids, targets[k].acc_n, &cold);
++                if (u.fill_failed || u.arena == nullptr || u.slots <= 0) {
++                    targets[k].active = false;
++                    break;
++                }
++            }
++        }
++    };
++
++    // P5-P1-2: capture guard (matches r600 `fill_slot_from_host`): a host `pread` wave and
++    // `cudaEventSynchronize` are capture-illegal, and a graph capture must never be broken for an
++    // optimisation.  While the stream is capturing, fall back to the stream-ordered serial path.
++    const bool allow_parallel = decode_miss_parallel_enabled() && g_fill && g_sized &&
++                                !pool_fill_fault_active() && !moe_stream_is_capturing(stream);
++    if (!allow_parallel) {
++        run_serial_remaining();
++        return;
++    }
++
++    bool any_split = false;
++    for (int k = 0; k < n_targets; k++) {
++        if (!targets[k].active || targets[k].cursor >= targets[k].acc_n) {
++            continue;
++        }
++        const int tid = targets[k].table_id;
++        if (tid >= 0 && tid < (int) g_tables.size() && g_tables[(size_t) tid].split_axis >= 0) {
++            any_split = true;
++            break;
++        }
++    }
++
++    // Cap split-table waves at <= 8 (25% of the 32-slot `g_split_cold` ring) so one GPU never monopolizes
++    // the handoff cache (`P0-3`); unsplit tables allow up to `max(12, decode_miss_qd())` (<= 16) so 9..12-read
++    // layers finish in one round-trip (`P2-1`).
++    const int qd_cfg = decode_miss_qd();
++    int wave_cap = any_split ? 8 : (qd_cfg > 12 ? qd_cfg : 12);
++    if (wave_cap > 16) {
++        wave_cap = 16;
++    }
++    if (!any_split) {
++        const int bcap = bounce_shared_slots();
++        if (bcap < wave_cap) {
++            wave_cap = bcap;
++        }
++    }
++    if (wave_cap < 2) {
++        run_serial_remaining();
++        return;
++    }
++
++    struct wave_cand_t {
++        int     target_idx;
++        int     table_id;
++        int32_t expert;
++        int     acc_pos;
++    };
++    struct wait_key_t {
++        const void * table_host;
++        int32_t      expert;
++        size_t       host_bytes;
++    };
++
++    int sc_sync_retries = 0;
++
++    for (;;) {
++        bool any_left = false;
++        for (int k = 0; k < n_targets; k++) {
++            if (targets[k].active && targets[k].cursor < targets[k].acc_n) {
++                any_left = true;
++                break;
++            }
++        }
++        if (!any_left) {
++            break;
++        }
++
++        // PR-T4B peer reuse across unlock (P1-1): if another GPU is currently reading any of our missing
++        // split-table experts into `g_split_cold` or shared L2, wait (holding zero reading slots / zero
++        // inflight keys -> deadlock-free) until the peer finishes and publishes, then consume its hit.
++        if (!g_decode_inflight_keys.empty()) {
++            std::vector<wait_key_t> peer_waits;
++            for (int k = 0; k < n_targets; k++) {
++                if (!targets[k].active || targets[k].cursor >= targets[k].acc_n) {
++                    continue;
++                }
++                const int tid = targets[k].table_id;
++                if (tid < 0 || tid >= (int) g_tables.size()) {
++                    continue;
++                }
++                const table_t & u = g_tables[(size_t) tid];
++                if (u.host != targets[k].table_host || u.split_axis < 0 || u.host == nullptr) {
++                    continue;
++                }
++                for (int i = targets[k].cursor; i < targets[k].acc_n; i++) {
++                    const int32_t e = targets[k].acc_ids[i];
++                    if (decode_inflight_has_other_locked(u.host, e, u.host_bytes, device)) {
++                        peer_waits.push_back({ u.host, e, u.host_bytes });
++                    }
++                }
++            }
++            if (!peer_waits.empty()) {
++                const uint64_t wait_gen = g_tables_gen;
++                decode_io_sync()->cv.wait(lock, [&] {
++                    if (g_tables_gen != wait_gen) {
++                        return true;
++                    }
++                    for (const wait_key_t & wk : peer_waits) {
++                        if (decode_inflight_has_other_locked(wk.table_host, wk.expert, wk.host_bytes, device)) {
++                            return false;
++                        }
++                    }
++                    return true;
++                });
++                if (g_tables_gen != wait_gen) {
++                    for (int k = 0; k < n_targets; k++) {
++                        targets[k].active = false;
++                    }
++                    return;
++                }
++            }
++        }
++
++        std::vector<wave_cand_t> cands;
++        cands.reserve((size_t) wave_cap);
++        int end_k = n_targets;
++        int end_i = 0;
++        for (int k = 0; k < n_targets && (int) cands.size() < wave_cap; k++) {
++            if (!targets[k].active || targets[k].cursor >= targets[k].acc_n) {
++                continue;
++            }
++            const int tid = targets[k].table_id;
++            if (tid < 0 || tid >= (int) g_tables.size()) {
++                targets[k].active = false;
++                continue;
++            }
++            table_t & u = g_tables[(size_t) tid];
++            if (u.host != targets[k].table_host || u.fill_failed || u.arena == nullptr || u.slots <= 0) {
++                targets[k].active = false;
++                continue;
++            }
++            host_pool_t * pool = table_pool_locked(u);
++            for (int i = targets[k].cursor; i < targets[k].acc_n; i++) {
++                const int32_t e = targets[k].acc_ids[i];
++                if (!decode_table_miss_eligible_locked(u, pool, e, targets[k].acc_ids, targets[k].acc_n)) {
++                    continue;
++                }
++                bool dup = false;
++                for (const wave_cand_t & prev : cands) {
++                    if (prev.table_id == tid && prev.expert == e) {
++                        dup = true;
++                        break;
++                    }
++                }
++                if (dup) {
++                    continue;
++                }
++                cands.push_back({ k, tid, e, i });
++                if ((int) cands.size() >= wave_cap) {
++                    end_k = k;
++                    end_i = i + 1;
++                    break;
++                }
++            }
++        }
++
++        // Single-miss fast path: zero lock-release or thread-pool wake overhead.
++        if (cands.size() < 2) {
++            run_serial_remaining();
++            break;
++        }
++
++        // Preserve apples-to-apples qd=1 adaptive-transport monitoring while auto-transport is still below
++        // `POOL_TR_DIO`: parallel waves never feed `pool_transport_observe_locked` (amortized `io_us / n_ok`
++        // dilutes `g_pool_tr_ewma_us` by 8..12x against qd=1 probes, while contended per-job `job_us` causes
++        // false stall escalations).  Instead, leave at most one qd=1 baseline sample (seed while cold, then
++        // 1 per `probe_every / 2` on `map` / 1 per `probe_every` on `file` L2 fills, aligned immediately
++        // before each probe) and the single `% g_pool_tr_probe_every == 0` probe candidate on the serial path
++        // (< 3% of reads, and 0% once `POOL_TR_DIO` or a pinned `--load-mode` is active).
++        int  pool_probe_off       = -1;
++        int  pool_base_off        = -1;
++        int  bounce_probe_off     = -1;
++        int  bounce_base_off      = -1;
++        bool pool_probe_skipped   = false;
++        bool pool_base_skipped    = false;
++        bool bounce_probe_skipped = false;
++        bool bounce_base_skipped  = false;
++        if (g_pool_tr_mode == 3 && g_pool_tr_probe_every > 0 && pool_transport_next_arm_locked() >= 0) {
++            const int64_t P        = g_pool_tr_probe_every;
++            const int64_t n_cands  = (int64_t) cands.size();
++            const bool    ewma_low = g_pool_tr_ewma_us <= 0.0 || g_pool_tr_reads < 4;
++
++            const int64_t frem = (g_pool_tr_fill_calls + 1) % P;
++            const int64_t foff = frem == 0 ? 0 : (P - frem);
++            if (foff < n_cands) {
++                pool_probe_off = (int) foff;
++            }
++            if (P >= 2) {
++                if (pool_probe_off > 0) {
++                    pool_base_off = pool_probe_off - 1;
++                } else if (pool_probe_off == 0) {
++                    if ((ewma_low || P == 2) && n_cands > 1) {
++                        pool_base_off = 1;
++                    }
++                } else if (ewma_low) {
++                    pool_base_off = 0;
++                } else {
++                    const int64_t B    = (g_pool_transport == POOL_TR_MAP && P >= 4 && (P % 2) == 0) ? (P / 2) : P;
++                    const int64_t brem = (g_pool_tr_fill_calls + 1) % B;
++                    const int64_t boff = (B - 1) - brem;
++                    if (boff < n_cands) {
++                        pool_base_off = (int) boff;
++                    }
++                }
++            }
++
++            const int64_t brem = g_pool_tr_bounce_reads % P;
++            const int64_t boff = brem == 0 ? 0 : (P - brem);
++            if (boff < n_cands) {
++                bounce_probe_off = (int) boff;
++            }
++            // Bounce / `g_split_cold` serial reads only call `pool_transport_observe_locked` on `POOL_TR_MAP`;
++            // skip bounce baseline sampling on `POOL_TR_FILE` so steady-state `file` bounce stays 0% extra overhead.
++            if (g_pool_transport == POOL_TR_MAP && P >= 2) {
++                if (bounce_probe_off > 0) {
++                    bounce_base_off = bounce_probe_off - 1;
++                } else if (bounce_probe_off == 0) {
++                    if ((ewma_low || P == 2) && n_cands > 1) {
++                        bounce_base_off = 1;
++                    }
++                } else if (ewma_low) {
++                    bounce_base_off = 0;
++                } else {
++                    const int64_t B     = (P >= 4 && (P % 2) == 0) ? (P / 2) : P;
++                    const int64_t bbrem = g_pool_tr_bounce_reads % B;
++                    const int64_t bboff = (B - 1) - bbrem;
++                    if (bboff < n_cands) {
++                        bounce_base_off = (int) bboff;
++                    }
++                }
++            }
++        }
++
++        decode_prefetch_ctx_t pf_ctx;
++        struct decode_prefetch_scope_t {
++            decode_prefetch_ctx_t & ctx;
++            int                     dev;
++            ~decode_prefetch_scope_t() { decode_prefetch_release_all_locked(ctx, dev); }
++        } pf_scope{ pf_ctx, device };
++        pf_ctx.entries.reserve(cands.size());
++        std::vector<pf_job_t> pj;
++        pj.reserve(cands.size());
++        int    last_k                   = -1;
++        int    last_i                   = 0;
++        bool   stopped_early            = false;
++        bool   stopped_split_cold_busy  = false;
++        size_t stopped_split_cold_bytes = 0;
++        int    pool_cand_seen           = 0;
++        int    bounce_cand_seen         = 0;
++        int    sc_wave_reserved         = 0;
++
++        for (size_t ci = 0; ci < cands.size(); ci++) {
++            const wave_cand_t & c = cands[ci];
++            table_t & u = g_tables[(size_t) c.table_id];
++            host_pool_t * pool = table_pool_locked(u);
++
++            decode_prefetch_entry_t ent;
++            ent.table_id   = c.table_id;
++            ent.device     = u.device;
++            ent.table_host = u.host;
++            ent.expert     = c.expert;
++            ent.host_bytes = u.host_bytes;
++
++            // P0-1: reserve a free drained L2 pool slot directly (`slot_state == 4`, 0 extra RAM, 0 bounce
++            // ring needed, 0 host-to-host memcpy) so `-sm tensor` and all topologies fill L2 in parallel.
++            const int ps = pool != nullptr ? decode_pool_try_reserve_slot_locked(*pool, u, c.expert) : -1;
++            if (ps >= 0) {
++                const int idx_seen = pool_cand_seen++;
++                if (!pool_probe_skipped && pool_probe_off >= 0 && idx_seen == pool_probe_off) {
++                    pool->slot_expert[(size_t) ps] = -1;
++                    pool->slot_state[(size_t) ps]  = 0;
++                    pool->gen++;
++                    pool_probe_skipped = true;
++                    continue;
++                }
++                if (!pool_base_skipped && pool_base_off >= 0 && idx_seen == pool_base_off) {
++                    pool->slot_expert[(size_t) ps] = -1;
++                    pool->slot_state[(size_t) ps]  = 0;
++                    pool->gen++;
++                    pool_base_skipped = true;
++                    continue;
++                }
++                ent.pool_slot         = ps;
++                ent.buf_host          = pool->base + (size_t) ps * pool->host_bytes;
++                ent.rd_off            = 0;
++                ent.rd_len            = pool->host_bytes;
++                ent.register_inflight = u.split_axis >= 0;
++            } else {
++                const int idx_seen = bounce_cand_seen++;
++                if (!bounce_probe_skipped && bounce_probe_off >= 0 && idx_seen == bounce_probe_off) {
++                    bounce_probe_skipped = true;
++                    continue;
++                }
++                if (!bounce_base_skipped && bounce_base_off >= 0 && idx_seen == bounce_base_off) {
++                    bounce_base_skipped = true;
++                    continue;
++                }
++                int sc_idx = -1;
++                uint32_t wmask = 0;
++                if (g_devremap_split_cold_share && u.split_axis >= 0 && split_cold_geom_ok(u)) {
++                    wmask = split_cold_want_mask_locked(u);
++                    if (wmask != 0) {
++                        bool sc_busy = false;
++                        sc_idx = decode_split_cold_try_reserve_idle_locked(u, &sc_busy, sc_wave_reserved);
++                        if (sc_idx < 0 && sc_busy) {
++                            stopped_split_cold_busy  = true;
++                            stopped_split_cold_bytes = u.host_bytes;
++                        }
++                    }
++                }
++                if (sc_idx >= 0) {
++                    sc_wave_reserved++;
++                    ent.split_cold_idx    = sc_idx;
++                    ent.want_mask         = wmask;
++                    ent.buf_host          = g_split_cold[(size_t) sc_idx].host;
++                    ent.rd_off            = 0;
++                    ent.rd_len            = u.host_bytes;
++                    ent.register_inflight = true;
++                } else {
++                    bool b_shared = false;
++                    const int b_idx = decode_bounce_try_reserve_locked(u, &b_shared);
++                    if (b_idx < 0) {
++                        stopped_early = true;
++                        break;
++                    }
++                    ent.bounce_idx        = b_idx;
++                    ent.bounce_shared     = b_shared;
++                    ent.buf_host          = b_shared ? g_dev_bounce[u.device][(size_t) b_idx].host
++                                                     : u.bounce[(size_t) b_idx].host;
++                    const bool trim       = table_slice_readable(u);
++                    ent.rd_off            = trim ? u.src_off      : 0;
++                    ent.rd_len            = trim ? u.expert_bytes : u.host_bytes;
++                    // Register all split-table full-expert bounce reads too (Variant-B split_cold)
++                    // so peer GPUs wait instead of duplicating full-expert NVMe reads (P2-A).
++                    ent.register_inflight = u.split_axis >= 0 && ent.rd_off == 0 && ent.rd_len == u.host_bytes;
++                }
++            }
++
++            pf_job_t job;
++            job.placement = true;
++            job.dst       = ent.buf_host + ent.rd_off;
++            job.len       = ent.rd_len;
++            if (ent.pool_slot >= 0) {
++                const bool want_file = (g_pool_dio || g_pool_fill_src_file) && pool_file_io_available() &&
++                                       !pool->path.empty();
++                if (want_file) {
++                    if (pool->fd < 0) {
++                        pool->fd = pool_open_file(pool->path.c_str(), g_pool_dio);
++                        if (pool->fd >= 0) {
++                            pool_fd_align(pool->fd, &pool->align);
++                        }
++                    }
++                    if (pool->fd >= 0) {
++                        job.fd        = pool->fd;
++                        job.off       = pool->file_offs + (size_t) c.expert * pool->host_bytes;
++                        job.dio       = g_pool_dio;
++                        job.align     = pool->align;
++                        ent.used_file = true;
++                    }
++                }
++                if (!ent.used_file) {
++                    const void * mbase = pool->src_host != nullptr ? pool->src_host : u.host;
++                    if (mbase != nullptr) {
++                        job.fd   = -1;
++                        job.msrc = (const char *) mbase + (size_t) c.expert * pool->host_bytes;
++                    } else {
++                        decode_prefetch_release_entry_locked(ent, device);
++                        continue;
++                    }
++                }
++            } else {
++                const bool want_file = (g_pool_dio || g_pool_demand_src_file) && pool_file_io_available() &&
++                                       u.src_known && !u.src_path.empty();
++                if (want_file) {
++                    if (u.src_fd < 0) {
++                        u.src_fd = pool_open_file(u.src_path.c_str(), g_pool_dio);
++                        if (u.src_fd >= 0) {
++                            pool_fd_align(u.src_fd, &u.src_align);
++                        }
++                    }
++                    if (u.src_fd >= 0) {
++                        job.fd        = u.src_fd;
++                        job.off       = u.src_offs + (size_t) c.expert * u.host_bytes + ent.rd_off;
++                        job.dio       = g_pool_dio;
++                        job.align     = u.src_align;
++                        ent.used_file = true;
++                    }
++                }
++                if (!ent.used_file) {
++                    if (u.host != nullptr) {
++                        job.fd   = -1;
++                        job.msrc = (const char *) u.host + (size_t) c.expert * u.host_bytes + ent.rd_off;
++                    } else {
++                        decode_prefetch_release_entry_locked(ent, device);
++                        continue;
++                    }
++                }
++            }
++
++            pf_ctx.entries.push_back(ent);
++            pj.push_back(job);
++            last_k = c.target_idx;
++            last_i = c.acc_pos;
++        }
++
++        if (pf_ctx.entries.size() < 2) {
++            decode_prefetch_release_all_locked(pf_ctx, device);
++            // P0-3: if `g_split_cold` slots are only transiently occupied by in-flight ~40 us H2Ds, sync
++            // ONLY the oldest in-flight H2D slot OUTSIDE `g_mutex` and retry instead of aborting the layer.
++            if (stopped_early && stopped_split_cold_busy && sc_sync_retries < 4) {
++                sc_sync_retries++;
++                const uint64_t sync_gen = g_tables_gen;
++                if (decode_split_cold_sync_oldest_unlocked(lock, stopped_split_cold_bytes)) {
++                    if (g_tables_gen != sync_gen) {
++                        for (int k = 0; k < n_targets; k++) {
++                            targets[k].active = false;
++                        }
++                        return;
++                    }
++                    continue;
++                }
++            }
++            run_serial_remaining();
++            break;
++        }
++        sc_sync_retries = 0;
++
++        if (stopped_early && last_k >= 0) {
++            end_k = last_k;
++            end_i = last_i + 1;
++        }
++
++        const int n_io   = (int) pj.size();
++        const int qd_max = decode_miss_qd();
++        const int qd     = qd_max < n_io ? qd_max : n_io;
++        if (qd > 1) {
++            pf_read_pool(qd - 1);
++        }
++        std::atomic<int> pending{0};
++        for (int i = 0; i < n_io; i++) {
++            pj[(size_t) i].left = &pending;
++        }
++
++        // RAII guard ensures `g_decode_io_inflight`, `g_decode_inflight_keys`, and `reading` / `slot_state == 4`
++        // reservations are always cleaned up even on `std::bad_alloc` inside `pf_read_submit` (P3-1).
++        decode_io_wave_guard_t wave_guard(lock, &pf_ctx, device);
++        wave_guard.begin(pf_ctx.entries);
++        lock.unlock();
++        const int64_t t_io0 = ggml_time_us();   // pure unlocked I/O window only (P3-3)
++        pf_read_submit(pj, pending);
++        pf_read_wait(pending);
++        std::atomic_thread_fence(std::memory_order_acquire);
++        const int64_t io_us = ggml_time_us() - t_io0;
++        lock.lock();
++
++        // While `g_decode_io_inflight > 0`, `moe_cache_forget_all` cannot run, so `g_host_pools`, `g_split_cold`,
++        // and `g_dev_bounce` indices remain valid.  Publish completed `g_split_cold` entries immediately before
++        // `wave_guard.end_locked()` wakes waiting peer GPUs (P1-1); direct L2 fills stay in `slot_state == 4`
++        // through Step F (still under `g_mutex`) so `access_locked` admission semantics match the serial path,
++        // and transition to live `slot_state == 1` before `g_mutex` is ever released.
++        int     n_ok                   = 0;
++        int     n_pool_ok              = 0;
++        int     n_pool_file_ok         = 0;
++        int     n_pool_map_ok          = 0;
++        int     n_bounce_ok            = 0;
++        int     n_bounce_file_ok       = 0;
++        int     n_bounce_map_ok        = 0;
++        int64_t ok_bytes               = 0;
++        int64_t pool_file_bytes        = 0;
++        int64_t pool_map_bytes         = 0;
++        int64_t bounce_file_bytes      = 0;
++        int64_t bounce_map_bytes       = 0;
++        bool    wave_used_split_shared = false;
++        for (int i = 0; i < n_io; i++) {
++            decode_prefetch_entry_t & ent = pf_ctx.entries[(size_t) i];
++            ent.ok = pj[(size_t) i].ok;
++            if (ent.ok && ent.pool_slot >= 0) {
++                const auto pit = g_host_pools.find(ent.table_host);
++                if (pit != g_host_pools.end()) {
++                    host_pool_t & p = pit->second;
++                    if (!p.failed && ent.pool_slot < p.slots &&
++                        (size_t) ent.pool_slot < p.slot_state.size() &&
++                        (size_t) ent.pool_slot < p.slot_expert.size() && p.base != nullptr &&
++                        p.base + (size_t) ent.pool_slot * p.host_bytes == ent.buf_host &&
++                        p.slot_state[(size_t) ent.pool_slot] == 4 &&
++                        p.slot_expert[(size_t) ent.pool_slot] == ent.expert) {
++                        ent.pool_ready = true;
++                    } else {
++                        ent.ok = false;
++                    }
++                } else {
++                    ent.ok = false;
++                }
++            }
++            if (ent.ok) {
++                n_ok++;
++                ok_bytes += (int64_t) ent.rd_len;
++                if (ent.register_inflight) {
++                    wave_used_split_shared = true;
++                }
++                if (ent.pool_slot >= 0) {
++                    n_pool_ok++;
++                    g_fill_total_bytes += (int64_t) ent.rd_len;
++                    if (ent.used_file) {
++                        n_pool_file_ok++;
++                        pool_file_bytes += (int64_t) ent.rd_len;
++                        g_fill_read_calls++;
++                    } else {
++                        n_pool_map_ok++;
++                        pool_map_bytes += (int64_t) ent.rd_len;
++                        g_fill_memcpy_calls++;
++                    }
++                } else {
++                    n_bounce_ok++;
++                    if (ent.used_file) {
++                        n_bounce_file_ok++;
++                        bounce_file_bytes += (int64_t) ent.rd_len;
++                        g_bounce_read_calls++;
++                        g_bounce_read_bytes += (int64_t) ent.rd_len;
++                    } else {
++                        n_bounce_map_ok++;
++                        bounce_map_bytes += (int64_t) ent.rd_len;
++                        g_bounce_map_calls++;
++                        g_bounce_map_bytes += (int64_t) ent.rd_len;
++                    }
++                    g_pool_tr_bounce_seen = true;
++                }
++                if (ent.split_cold_idx >= 0 && ent.split_cold_idx < (int) g_split_cold.size()) {
++                    split_cold_slot_t & sc = g_split_cold[(size_t) ent.split_cold_idx];
++                    if (sc.host == ent.buf_host && sc.reading) {
++                        bool dup_key = false;
++                        for (int j = 0; j < (int) g_split_cold.size(); j++) {
++                            if (j == ent.split_cold_idx) {
++                                continue;
++                            }
++                            const split_cold_slot_t & o = g_split_cold[(size_t) j];
++                            if (!o.reading && o.host != nullptr && o.table_host == ent.table_host &&
++                                o.expert == ent.expert && o.host_bytes == ent.host_bytes) {
++                                dup_key = true;
++                                break;
++                            }
++                        }
++                        if (dup_key) {
++                            sc.table_host = nullptr;
++                            sc.expert     = -1;
++                            sc.host_bytes = ent.host_bytes;
++                            sc.want_mask  = (device >= 0 && device < 32) ? (1u << device) : 0u;
++                            sc.done_mask  = 0;
++                        } else {
++                            sc.table_host = ent.table_host;
++                            sc.expert     = ent.expert;
++                            sc.host_bytes = ent.host_bytes;
++                            sc.want_mask  = ent.want_mask;
++                            sc.done_mask  = 0;
++                        }
++                        sc.seq                   = ++g_split_cold_seq;
++                        sc.reading               = false;
++                        sc.held                  = true;   // protected from recycling until owner consumes/releases (P1-A)
++                        ent.split_cold_seq       = sc.seq;
++                        ent.split_cold_private   = dup_key;
++                        ent.split_cold_published = true;
++                    }
++                }
++            } else {
++                decode_prefetch_release_entry_locked(ent, device);
++            }
++        }
++        wave_guard.end_locked();
++        pool_transport_flush_pending_locked();
++
++        // Advance `g_pool_tr_fill_calls` and `g_pool_tr_bounce_reads` so any qd=1 baseline and probe
++        // candidates intentionally left un-prefetched execute on their exact non-probe / `% probe_every == 0`
++        // boundaries during Step F, then credit the remaining wave reads afterward without jumping past a
++        // probe boundary if a skipped candidate was absorbed by a peer L2/L1 hit.
++        const int tr_before_step_f = g_pool_transport;
++        int64_t pool_fills_post   = 0;
++        int64_t pool_probe_target = -1;
++        if (g_pool_tr_probe_every > 0 && n_pool_ok > 0 && (pool_probe_skipped || pool_base_skipped)) {
++            const int64_t rem         = (g_pool_tr_fill_calls + 1) % g_pool_tr_probe_every;
++            const int64_t need        = rem == 0 ? 0 : (g_pool_tr_probe_every - rem);
++            const bool    base_before = pool_base_skipped && (!pool_probe_skipped || pool_base_off < pool_probe_off);
++            const int64_t need_pre    = (base_before && need > 0) ? (need - 1) : need;
++            const int64_t pre         = need_pre < (int64_t) n_pool_ok ? need_pre : (int64_t) n_pool_ok;
++            g_pool_tr_fill_calls += pre;
++            pool_fills_post       = (int64_t) n_pool_ok - pre;
++            if (pool_probe_skipped && pre == need_pre) {
++                pool_probe_target = g_pool_tr_fill_calls + 1 + ((base_before && need > 0) ? 1 : 0);
++            }
++        } else {
++            g_pool_tr_fill_calls += (int64_t) n_pool_ok;
++        }
++        int64_t bounce_reads_post   = 0;
++        int64_t bounce_probe_target = -1;
++        if (g_pool_tr_probe_every > 0 && n_bounce_ok > 0 && (bounce_probe_skipped || bounce_base_skipped)) {
++            const int64_t rem         = g_pool_tr_bounce_reads % g_pool_tr_probe_every;
++            const int64_t need        = rem == 0 ? 0 : (g_pool_tr_probe_every - rem);
++            const bool    base_before = bounce_base_skipped && (!bounce_probe_skipped || bounce_base_off < bounce_probe_off);
++            const int64_t need_pre    = (base_before && need > 0) ? (need - 1) : need;
++            const int64_t pre         = need_pre < (int64_t) n_bounce_ok ? need_pre : (int64_t) n_bounce_ok;
++            g_pool_tr_bounce_reads += pre;
++            bounce_reads_post       = (int64_t) n_bounce_ok - pre;
++            if (bounce_probe_skipped && pre == need_pre) {
++                bounce_probe_target = g_pool_tr_bounce_reads + ((base_before && need > 0) ? 1 : 0);
++            }
++        } else {
++            g_pool_tr_bounce_reads += (int64_t) n_bounce_ok;
++        }
++
++        if (io_us > 0 && ok_bytes > 0) {
++            if (n_pool_file_ok > 0) {
++                g_fill_read_us += (io_us * pool_file_bytes) / ok_bytes;
++            }
++            if (n_pool_map_ok > 0) {
++                g_fill_memcpy_us += (io_us * pool_map_bytes) / ok_bytes;
++            }
++            if (n_bounce_file_ok > 0) {
++                g_bounce_read_us += (io_us * bounce_file_bytes) / ok_bytes;
++            }
++            if (n_bounce_map_ok > 0) {
++                g_bounce_map_us += (io_us * bounce_map_bytes) / ok_bytes;
++            }
++        }
++        if (n_ok > 0) {
++            g_par_dec_waves++;
++            g_par_dec_experts += (uint64_t) n_ok;
++            g_par_dec_bytes   += (uint64_t) ok_bytes;
++            g_par_dec_us      += (uint64_t) (io_us > 0 ? io_us : 0);
++        }
++
++        for (int k = 0; k < n_targets && k <= end_k; k++) {
++            if (!targets[k].active || targets[k].cursor >= targets[k].acc_n) {
++                continue;
++            }
++            const int tid = targets[k].table_id;
++            if (tid < 0 || tid >= (int) g_tables.size()) {
++                targets[k].active = false;
++                continue;
++            }
++            table_t & u = g_tables[(size_t) tid];
++            if (u.host != targets[k].table_host || u.fill_failed || u.arena == nullptr || u.slots <= 0) {
++                targets[k].active = false;
++                continue;
++            }
++            const int lim = (k == end_k && end_i < targets[k].acc_n) ? end_i : targets[k].acc_n;
++            for (; targets[k].cursor < lim; targets[k].cursor++) {
++                bool cold = false;
++                (void) access_locked(u, targets[k].acc_ids[targets[k].cursor], stream,
++                                     targets[k].acc_ids, targets[k].acc_n, &cold, &pf_ctx);
++                if (u.fill_failed || u.arena == nullptr || u.slots <= 0) {
++                    targets[k].active = false;
++                    break;
++                }
++            }
++        }
++        if (pool_fills_post > 0 && g_pool_transport == tr_before_step_f) {
++            int64_t add = pool_fills_post;
++            if (pool_probe_target > 0 && g_pool_tr_fill_calls < pool_probe_target) {
++                const int64_t cap = pool_probe_target - 1 - g_pool_tr_fill_calls;
++                if (cap < add) {
++                    add = cap > 0 ? cap : 0;
++                }
++            }
++            g_pool_tr_fill_calls += add;
++        }
++        if (bounce_reads_post > 0 && g_pool_transport == tr_before_step_f) {
++            int64_t add = bounce_reads_post;
++            if (bounce_probe_target >= 0 && g_pool_tr_bounce_reads <= bounce_probe_target) {
++                const int64_t cap = bounce_probe_target - g_pool_tr_bounce_reads;
++                if (cap < add) {
++                    add = cap > 0 ? cap : 0;
++                }
++            }
++            g_pool_tr_bounce_reads += add;
++        }
++        decode_prefetch_release_all_locked(pf_ctx, device);
++
++        // P0-3: on split tables with more waves remaining, briefly yield `g_mutex` (holding zero slot
++        // reservations) so the peer GPU can consume Wave 1's published `g_split_cold` / L2 entries before
++        // Wave 2 recycles them.
++        if (wave_used_split_shared) {
++            bool more_left = false;
++            for (int k = 0; k < n_targets; k++) {
++                if (targets[k].active && targets[k].cursor < targets[k].acc_n) {
++                    more_left = true;
++                    break;
++                }
++            }
++            if (more_left) {
++                const uint64_t yield_gen = g_tables_gen;
++                lock.unlock();
++                std::this_thread::yield();
++                lock.lock();
++                if (g_tables_gen != yield_gen) {
++                    for (int k = 0; k < n_targets; k++) {
++                        targets[k].active = false;
++                    }
++                    return;
++                }
++            }
++        }
++    }
++}
++
++bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weight_cpy,
++                           const int32_t * ids, int64_t n_used, int64_t n_tok,
++                           size_t ids_nb0, size_t ids_nb1, void * stream,
++                           int device, size_t slice_off, int split_axis,
++                           const struct ggml_backend_moe_slice * slices, int n_slices) {
++    g_routed_op_seen = true;
++    // TODO #332: the first ROUTED op is the first moment a message is certainly not inside the `--fit`
++    // probe's quiet log scope (the probe decodes nothing), so it reports what `parse_env()` buffered.
++    env_log_flush();
++    g_write_seq++;
++    if (!g_enabled || weight == nullptr || ids == nullptr || weight->ne[2] < 1) {
++        return false;
++    }
++    const int layer = name_layer(weight);
++    if (layer < 0) {
++        return false;
++    }
++    // Decode/verify band only, unchanged: when the prefill seed is off a prefill ubatch returns before
++    // the table is even registered, exactly as before this feature existed.
++    if (n_tok > MOE_EXPERT_CACHE_MAX_TOK && !g_prefill_seed) {
++        return false;
++    }
++
++    // TODO #61 P1: the DECODE band's routing trace record.  The scheduler has already read these ids back
++    // to the host (that is why this hook exists), so recording them costs no readback and no sync.  A
++    // prefill ubatch is not traced from here: its ids never reach this hook under the default staging, so
++    // the PREFILL records come from the device entry (`moe_cache_heat_observe`) instead.
++    if (g_trace_on && !g_trace_stopped && n_tok <= MOE_EXPERT_CACHE_MAX_TOK) {
++        std::vector<int32_t> ids_host((size_t) n_used * (size_t) n_tok, -1);
++        for (int64_t tok = 0; tok < n_tok; tok++) {
++            for (int64_t j = 0; j < n_used; j++) {
++                ids_host[(size_t) (tok * n_used + j)] =
++                    *(const int32_t *) ((const char *) ids + (size_t) tok * ids_nb1 + (size_t) j * ids_nb0);
++            }
++        }
++        moe_trace_emit('D', layer, sem_role(weight).c_str(), (int) n_tok, (int) n_used, ids_host.data(),
++                       (int) weight->ne[2], weight->nb[2] > 0 ? (size_t) weight->nb[2] : 0);
++    }
++    const int table = moe_cache_register_host(weight, weight_cpy, device, slice_off, split_axis, slices, n_slices);
++    if (table < 0) {
+         return false;
+     }
+     moe_cache_note_n_used((int) n_used);
+-    std::lock_guard<std::mutex> lock(g_mutex);
++    std::unique_lock<std::mutex> lock(g_mutex);
+     table_t & t = g_tables[table];
+     // issue #471: this table's type is not served by the routed-expert MMVQ kernel, so a cold id in its remap
+     // would be read as an arena slot by whichever kernel does run -- past the compact arena.  Identity (the
+@@ -17801,53 +19417,59 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
+     // (true whenever `slots >= used.size()`), which is what a CUDA graph replay needs - a decision that
+     // flips per token cannot be baked into one captured graph.
+     decay_call_locked(t, n_used);
++    std::vector<int32_t> acc_snap;
+     const std::vector<int32_t> * acc_ids = &used;
+     if (g_decode_dedup) {
+         moe_cache_dedup_ids(used, t.n_experts, t.dedup_seen, t.dedup_gen, t.dedup_used);
+         g_dedup_raw  += (int64_t) used.size();
+         g_dedup_uniq += (int64_t) t.dedup_used.size();
+-        acc_ids = &t.dedup_used;
++        acc_snap = t.dedup_used;
++        acc_ids  = &acc_snap;
++    }
++    const uint64_t saved_gen  = g_tables_gen;
++    const void *   saved_host = t.host;
++    decode_access_target_t target;
++    target.table_id   = table;
++    target.table_host = saved_host;
++    target.acc_ids    = acc_ids->data();
++    target.acc_n      = (int) acc_ids->size();
++    target.cursor     = 0;
++    target.active     = true;
++    decode_run_access_waves(lock, device, stream, &target, 1);
++
++    if (g_tables_gen != saved_gen || table < 0 || table >= (int) g_tables.size()) {
++        g_decline_all++;
++        return false;
+     }
+-    for (int32_t e : *acc_ids) {
+-        bool cold = false;
+-        (void) access_locked(t, e, stream, acc_ids->data(), (int) acc_ids->size(), &cold);
+-    }
+-
+-    // issue #274 follow-up (@briansp2020): a fill can fail DURING the pass above, and that is the moment the
+-    // table's `fill_failed` is set.  The guard at the top of this function only covers a table that had
+-    // ALREADY failed on a previous call, so the call that fails half way through used to carry on: pass 1 had
+-    // admitted the experts before the failure (and rolled the failed one back), pass 2 then found a valid
+-    // cold or pool id for the failed expert (a pool HIT is rolled back the same way but is still resident in
+-    // the pool), `all` stayed true and the hook returned TRUE.  The scheduler then skipped its `input_cpy`
+-    // copy -- while `moe_cache_get_table`, which the consuming op calls a few lines later, sees the SAME
+-    // `fill_failed` and returns false.  The op therefore read an `input_cpy` that was never populated, which
+-    // is the reported "correct until the pool starts failing, then `This!!!!!!`" output (NaN-shaped logits),
+-    // reproduced on stock r220 with `MOE_HOST_POOL_FILL_FAULT=200`.  Decline HERE, after the fills and before
+-    // anything is remapped, so the scheduler populates the copy the op will actually read.
+-    if (t.fill_failed) {
++    table_t & t_post = g_tables[(size_t) table];
++    if (t_post.host != saved_host || t_post.fill_failed || t_post.arena == nullptr || t_post.slots <= 0) {
+         g_decline_all++;
+         return false;
+     }
+ 
+     // Pass 2: build the remap from the FINAL map.  Nothing evicts between here and the read.
+     //
+-    const int  n_res_slots = t.slots;
++    std::vector<int32_t> & remap_post = t_post.remap_host;
++    if (remap_post.size() < (size_t) n_used * n_tok) {
++        remap_post.resize((size_t) n_used * n_tok);
++    }
++    const int n_res_slots = t_post.slots;
+     for (int64_t tok = 0; tok < n_tok; tok++) {
+         for (int64_t j = 0; j < n_used; j++) {
+             const int32_t e = id_at(tok, j);
+-            const auto it = t.expert_slot.find(e);
+-            if (it != t.expert_slot.end()) {
+-                remap[(size_t) tok * n_used + j] = it->second;
+-            } else if (g_cold_uva && t.cold_safe && t.host_dev != nullptr && e >= 0 && e < t.n_experts) {
++            const auto it = t_post.expert_slot.find(e);
++            if (it != t_post.expert_slot.end()) {
++                remap_post[(size_t) tok * n_used + j] = it->second;
++            } else if (g_cold_uva && t_post.cold_safe && t_post.host_dev != nullptr && e >= 0 && e < t_post.n_experts) {
+                 // Phase 1b: not resident (never admitted / rejected / evicted).  Encode it in the COLD
+                 // region of the id space - the kernel reads `id - n_res_slots` from the host alias.
+-                remap[(size_t) tok * n_used + j] = n_res_slots + e;
++                remap_post[(size_t) tok * n_used + j] = n_res_slots + e;
+                 g_cold_reaches++;
+-            } else if (const int ps = pool_cold_slot_locked(t, e); ps >= 0) {
++            } else if (const int ps = pool_cold_slot_locked(t_post, e); ps >= 0) {
+                 // MOE_HOST_POOL_COLD: the expert's pinned pool slot, read in place (`moe_cache_get_cold` returns
+                 // the pool's base for this table)
+-                pool_cold_touch_and_fence_locked(t, e, ps, stream);
+-                remap[(size_t) tok * n_used + j] = n_res_slots + ps;
++                pool_cold_touch_and_fence_locked(t_post, e, ps, stream);
++                remap_post[(size_t) tok * n_used + j] = n_res_slots + ps;
+                 g_cold_reaches++;
+             } else {
+                 all = false;   // evicted and not re-admitted, or slots == 0: fall back
+@@ -17863,18 +19485,18 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
+     // hook could overwrite the remap before this graph's op reads it (observed as stale remaps under
+     // eviction pressure).  The source is a persistent table member and the scheduler synchronizes the
+     // backend before the next hook, so the async read does not race.
+-    (void) cudaMemcpyAsync(t.remap_dev, remap.data(), (size_t) n_used * n_tok * sizeof(int32_t),
++    (void) cudaMemcpyAsync(t_post.remap_dev, remap_post.data(), (size_t) n_used * n_tok * sizeof(int32_t),
+                            cudaMemcpyHostToDevice, (cudaStream_t) stream);
+-    t.hook_experts.resize((size_t) n_used * n_tok);
++    t_post.hook_experts.resize((size_t) n_used * n_tok);
+     for (int64_t tok = 0; tok < n_tok; tok++) {
+         for (int64_t j = 0; j < n_used; j++) {
+-            t.hook_experts[(size_t) tok * n_used + j] = id_at(tok, j);
++            t_post.hook_experts[(size_t) tok * n_used + j] = id_at(tok, j);
+         }
+     }
+-    t.remap_n_used = n_used;
+-    t.remap_n_tok  = n_tok;
++    t_post.remap_n_used = n_used;
++    t_post.remap_n_tok  = n_tok;
+     g_takeover++;
+-    set_taken_cpy_locked(t, weight_cpy);   // TODO #335/#336: the scheduler skips `input_cpy` for this pass
++    set_taken_cpy_locked(t_post, weight_cpy);   // TODO #335/#336: the scheduler skips `input_cpy` for this pass
+     return true;
+ }
+ 
+@@ -19989,6 +21611,16 @@ static void report_locked() {
+                       (long long) g_split_cold_bypass,
+                       (double) g_split_cold_bytes_saved / (1024.0 * 1024.0));
+     }
++    if (g_par_dec_experts > 0) {
++        const double par_mib = (double) g_par_dec_bytes / (1024.0 * 1024.0);
++        const double par_ms  = (double) g_par_dec_us / 1000.0;
++        const double par_bw  = g_par_dec_us > 0 ? par_mib / ((double) g_par_dec_us / 1e6) : 0.0;
++        GGML_LOG_INFO("%s: parallel decode reads (qd=%d): %llu waves, %llu experts, %.1f MiB, %.1f ms (%.1f MiB/s)\n",
++                      __func__, decode_miss_qd(),
++                      (unsigned long long) g_par_dec_waves,
++                      (unsigned long long) g_par_dec_experts,
++                      par_mib, par_ms, par_bw);
++    }
+     if (g_bounce_map_calls > 0) {
+         // wip/host-read-transport: the same reads served by the MODEL MAPPING.  Print it beside the storage
+         // line so the two arms of an A/B are both visible (a map arm has zero storage reads and would
