@@ -16,6 +16,16 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261224.012 (r626) -- release actions: tag/push, fork refresh, PR #632 commented and closed; container publish on the radiance worker owed
+
+**Release.**  `release.json` records `v20-6a72ead81-r626` (base `6a72ead81`, 20 official + 1 temporary = 21 default blocks, tree `fda7ab6baf6a329b3fc09a48bc8dd72a846dc201`, derived tip `e5dd868ca`).  Release commit `9f3675bc6ea0663833cfbc7cc32b7e8aca644668` on `main` tagged annotated `v20-6a72ead81-r626` (tag object `01a5e35914db5c1402b47bea0fc7501f5f8319e1`) and pushed to `origin main` + tag.  The tag-triggered `Release patch set` run completed success; the two `Validate delivery set` runs (`main` and tag) were `in_progress` at record time.
+
+**Fork refresh.**  `scripts/fork-refresh.sh --push --yes`: strict 21/21 apply at base `6a72ead81`, tree `fda7ab6baf6a329b3fc09a48bc8dd72a846dc201` match, applied tip `e5dd868ca` == `release.json.tip`, force-with-lease push to `git@github.com:stew675/llama.cpp.git` at `e5dd868cab8c568498dae86e1ed2586d8c8dcddc` (`gh api repos/stew675/llama.cpp/branches/rdna-boosts` reads the same SHA and tree).
+
+**PR close-out.**  Comment posted to PR #632 ([comment 8039060134](https://github.com/stew675/llama-cpp-rdna-boosts/pull/632#issuecomment-8039060134)) with the integration notes, adaptations (block `0014` only, gate 77 added, two-INFO-line wording correction, separate `-md` head / reserve comment correction), the measured gate-77 and `-c 131072` arms, and the Linux/cross-arch validation; the PR was closed as promoted on the delivery repo.
+
+**Containers (owed).**  `scripts/build-containers.sh --verify-only` run after the tag reported the r626 tags `MISSING` (`3 missing, 0 stale, 0 module-coverage, 3/6 present`, moving tags still at r625 digest); the off-host radiance worker watcher polls every ~10 min and had not yet built this tag.  No full container build was run on the primary box; `--verify-only` remains owed once the worker reports the image pushed.
+
 ## 261224.011 (r626) -- PR #632 accepted and folded (block 0014): qwen4exp sparse-MTP draft KV window; release `v20-6a72ead81-r626` prepared (not tagged/pushed)
 
 **Assessment (PR #632, `@briansp2020`, base r618, folded on the r625 tree).**  Sound and accurate in mechanism and direction.  With Qwen4 (`qwen4exp`) and the default sparse MTP draft (`LLAMA_MTP_SPARSE` on), `create_memory` built the draft's `llama_memory_hybrid_idx` (attention + indexer cache) before `create_memory_attn`'s window logic, so `--spec-draft-kv-window auto|N` was silently ignored (no granted INFO, no declined WARN, draft cache stayed `-c` cells).  The patch routes a granted window to the plain KV cache with dense draft attention (the indexer cache has no window and only the plain cache can be a ring), logs the reroute beside the existing window-geometry INFO, keeps the sparse hybrid-idx cache at full `-c` cells and logs the same declined WARN when declined, and makes `graph_mtp` follow the memory type `create_memory` actually built (`dynamic_cast` to `llama_memory_hybrid_idx_context`) instead of re-deciding from the env.  `--spec-draft-kv-window 0` unchanged.
