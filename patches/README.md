@@ -54,6 +54,71 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261224.009 amendment (r625, contributor PR #630, register @briansp2020): gfx1100 Q8_0 verify-width rows per block and dense row concat (`0000` + `0003`)
+
+**What it carries.**  Contributor PR #630 (`@briansp2020`, base r612, folded on the r624 tree; submission archived under
+`archive/work/pr-630-gfx1100-q8-verify-r618/`).  Two gfx1100 (RDNA3_0) launch-shape items at the MTP verify width
+(2..4 tokens), both bit-identical by construction:
+1. `mmvq-rdna-params.cuh`'s `calc_rows_per_block_weight()` gives an RDNA3_0 `Q8_0` weight 2 rows per block in the 8-warp
+   block and 1 row in the one-warp `small_m` block for `ncols_dst` 2..8 (`GGML_MMVQ_RDNA3_Q8_0_RPB_WIDE` /
+   `_RPB_NARROW`, build-time knobs), and the launcher's short-weight one-row fallback starts at
+   `GGML_MMVQ_RDNA3_Q8_0_MIN_BLOCKS` (256 blocks = 512 rows) instead of the RDNA4 512; every other type keeps the shared
+   floor.  Each row keeps its own dot product, K order and warp reduction.
+2. The verify-width dense row concat (`ggml_cuda_mul_mat_row_concat_try_fuse`, `mmvq.cu`) also takes RDNA3_0 `Q8_0`: a
+   group whose matmuls share the type, K, row stride and row count, and whose segments each take the concatenated
+   launch's `small_m` and rows-per-block, runs as one ksplit launch (every row keeps its own unchanged dot product); a
+   group whose concatenated grid lands in gfx1100's second dispatch-stall band `[2*slots-32, 2*slots]` (which
+   `ggml_cuda_rdna3_wave_stall_pad` does not pad) is left as two launches.  The existing
+   `GGML_CUDA_MMVQ_ROW_CONCAT_VERIFY` switch gates it and `GGML_CUDA_MMVQ_ROW_CONCAT_VERIFY_Q8=0` restores the
+   pre-change RDNA3_0 launch.  The `GGML_CUDA_GDN_EPI_LOG` `row_concat_verify:` census covers the new arm and
+   `GGML_CUDA_MMVQ_RDNA3_TWO_ROWS_TRACE=1` already prints `MMVQ_RDNA3_WEIGHT_RPB` for the rows-per-block rule.
+
+**Placement.**  No block added, renumbered or retired.  Block `0000`: `mmvq.cu`'s `GGML_MMVQ_RDNA3_Q8_0_MIN_BLOCKS`
+define (used only by the launcher and the matcher in this TU), the launcher `min_blocks_w`, the verify row-concat
+matcher/branch/`static_assert`, and the comment.  Block `0003`: `mmvq-rdna-params.cuh`'s `GGML_MMVQ_RDNA3_Q8_0_RPB_WIDE`
+/ `_RPB_NARROW` macros and the `calc_rows_per_block_weight()` Q8_0 arm.  Both block commit messages record r625/PR #630;
+`DIAGNOSTIC.md` §7.4/§64 documents the widened switch scopes; credit in `CONTRIBUTORS.md` (`register`).  No new env
+var or CLI option; three new build-time `#define`s.
+
+**Adaptations found at review.**  (1) The RDNA3_0 verify concat is also gated by
+`GGML_CUDA_MMVQ_ROW_CONCAT_VERIFY_Q8`, so `_Q8=0` really restores the pre-change RDNA3_0 launch (the submission used
+only `_VERIFY`, which would have contradicted that switch's documented "the Q8_0 arm" semantics on RDNA3_0).
+(2) `GGML_MMVQ_RDNA3_Q8_0_MIN_BLOCKS` was moved into block `0000`'s `mmvq.cu` (it is used only there; block `0003`
+keeps the rows-per-block macros), so block closure stays at 7 instead of gaining a block-0000 -> block-0003 DEFINE
+inversion.  (3) No new gate script: the width probe, server greedy text, and the two censuses are the oracles.
+
+**Evidence (Linux gfx1100 / ROCm 10.2, box `fingon`, RX 7900 XTX; tree
+`2e191d7f32c50f0ad812cac19b8fbf1d11ec0d93`, derived tip `964b6842a`; full record
+`archive/work/pr-630-gfx1100-q8-verify-r618/logs/` and `benchmarks/2026-12-24-pr630-gfx1100-q8-verify.md`).**
+Exactness: `test-logits-width-probe` P=2048 ub=512 on Qwen4-35B-A3B UD-Q4_K_XL and Q4_K_M reads the same 16-row
+hash table as r624 (PASS, every `maxdiff_vs_W8=0`); server MTP-2 1024-token text/acceptance identical to r624 and to
+the submission's hashes (`a73ba20d92e3` 381/568 sky, `abe86d7d5261` 397/554 hash table); MTP-3 and plain decode
+256-token texts identical (`9f1fc78fb47b` / `c11aa2598c46`); 0 GPU faults in every arm.  Census: default
+`row_concat_verify: q8_0 rows 512 512 tokens 2` and `MMVQ_RDNA3_WEIGHT_RPB type=q8_0 ... rpb=2`;
+`GGML_CUDA_MMVQ_ROW_CONCAT_VERIFY_Q8=0` suppresses the `row_concat_verify:` line and leaves the probe hash unchanged.
+Performance (12 interleaved loads S/C/Q, Qwen4-35B-A3B UD-Q4_K_XL server MTP-2 greedy 256-token replies, pins
+`ROCBLAS_USE_HIPBLASLT=0 MOE_EXPERT_HEATMAP=load`): median t/s S (r624) / C (0001 only) / Q (both) = sky
+202.0 / 205.45 / 207.6 (**+1.7 % / +2.8 %**, 0002 adds +1.0 %), hash table 195.3 / 198.55 / 200.25
+(**+1.7 % / +2.5 %**, 0002 adds +0.9 %); every C and Q load read above every S load.  The submission's +2.5/+3.2 %
+and +2.0/+2.9 % on ROCm 10.1 reproduce in direction and magnitude.  MTP-3 sky/hash 184.6 -> 192.5 / 184.4 -> 193.5
+(+4.3 / +4.9 %); plain decode flat within load-to-load spread (139.6/139.6 vs 138.8/138.0 mean, T=1 is outside the
+changed path).  Contributor's ROCm 10.1 arms remain theirs.
+
+**Gates / records.**  `validate-set.sh` PASS (strict 21/21, tree `2e191d7f32c50f0ad812cac19b8fbf1d11ec0d93`, closure 7
+within ratchet 32, syntax 63, rung 0 unexplained / 0 moved / 3 new defines, hub churn 0, credit 0 debt, check 14 OK);
+whole-set `all` build rc 0; `check-shlib-symbols.sh` 16/16; `check-gen-docs.sh` OK; `check-credit.sh` PASS;
+`check-offline-tests.sh` PASS; `gate-prefill-logits.sh` 0.000000 / 100.000 %; `gate-spec-purity.sh --no-probe
+--no-four-axis` PASS (q8_0 `7faa30b876f7`, bf16 `9fde951db8b9`); `gate-spec-gdn-split.sh` PASS;
+`gate-spec-hybrid-arbiter.sh` PASS 12/12; `gate-mtp-dev-rows.sh` PASS (`ef279d67a708`, 84/126);
+`gate-moe-residency-repro.sh --quick` PASS (4/4 `86b796d314e3`, rows-host 4/4, evictions 9156, acceptance 0.68836);
+`gate-spec-ckpt-device.sh` PASS (18/5, host/device same text/drafts); coherence 4B `7e6229b260f6` on 1 GPU and
+3-GPU tensor; MTP four-axis Protocol A on Qwen3.6-35B-A3B UD-Q4_K_M 1 GPU (`-n 3000`, draft-mtp n3, pins)
+`none == draft-mtp` all axes (R `9416 9fb18591ceb1`, P `5678 3a40aac83d3b`, C `12771 f8763d74aa88`, K `2173
+b99f18798b64`; acceptance 0.80227 / 0.75637 / 0.88649 / 0.98148); `llama-batched-bench -npp 16 -ntg 32 -npl 1,4,8`
+on Qwen3.8-27B Q8_0 3-GPU tensor rc 0 (TG 37.59 / 136.63 / 242.24 t/s); cross-arch carrier builds rc 0 on gfx1100
+(`fingon`, coherence 9B `116 chars sha=0fcee4c7c9cb`) and gfx1151 (`halo`, coherence 4B `111 chars sha=7e6229b260f6`);
+GPU journal clean since 09:05; `gate-optional-build.sh` SKIP.
+
 ### 261224.007 amendment (r624, contributor PR #626, register @briansp2020): ngram-mod drafts up to the 15-token rollback bound share the target's recurrent rollback window (`0014`)
 
 **What it carries.**  Contributor PR #626 (`@briansp2020`, base r612, folded on the r623 tree; submission archived under `archive/work/pr-626-ngram-mod-rollback-r618/`).  `common_params_speculative::need_n_rs_seq()` is split into `n_rs_seq_model()` (the model drafter's depth) and, when `COMMON_SPECULATIVE_TYPE_NGRAM_MOD` is enabled, the ngram-mod share `clamp(ngram_mod.n_max, 0, 15)` (`LLAMA_SPEC_NGRAM_MOD_RS_SHARE=0` kill switch restores the model-drafter-only depth; default ON), returned as the larger with or without a model drafter in the chain.  `common_init_result` caps the share before context creation at `min(n_ubatch_eff - 2, moe_band - 1)` (the `split_equal` `n_rs_seq + 1` tail rule; `n_batch`/`n_ctx`/`n_ubatch` mirror `llama_context`) and drops it back to `n_rs_seq_model()` when `min(ngram_mod.n_min, ngram_mod.n_max)` exceeds the cap (dense or slab-declined config with default `n_min` 48 keeps the old depth; band-clamped MoE configs and user-narrowed `n_max <= 15` grant it).  The model drafter's own `n_max` is never lowered and draft contexts keep `n_rs_seq = 0`.  A `-lv 4` line names the raise (`common_init_result: ngram-mod rollback window n_rs_seq A -> B (MoE verify band N, ubatch U; ...)`); the `LLAMA_NGRAM_V2_REPLAY` log now reports `n_rs_seq_model()` as the model-drafter depth.

@@ -1,0 +1,65 @@
+From 18792ec46022ca62128b2206e99e960c289e4392 Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Sun, 6 Dec 2026 08:29:20 -0800
+Subject: [PATCH 1/2] ggml-cuda: gfx1100 Q8_0 rows per block at the MTP verify
+ width
+
+At 2..8 columns on RDNA3_0, a Q8_0 GEMV through the ksplit launcher now takes 2 rows per block for 8-warp blocks
+and 1 row for one-warp blocks (the small_m band), and the launcher's one-row fallback for short weights starts at
+256 blocks instead of the RDNA4 512.  In practice a 512..1023-row Q8_0 weight at the verify width (Qwen4-35B-A3B
+shared-expert gate / up, attention K / V) gets two-row blocks instead of one-row blocks.
+
+Only the row-to-block map changes: each row keeps its thread mapping, K order and warp reduction, so the logits do
+not change.  T = 1, RDNA4 and other archs are untouched.  Build-time knobs: GGML_MMVQ_RDNA3_Q8_0_RPB_WIDE (2),
+GGML_MMVQ_RDNA3_Q8_0_RPB_NARROW (1), GGML_MMVQ_RDNA3_Q8_0_MIN_BLOCKS (256).
+---
+ ggml/src/ggml-cuda/mmvq-rdna-params.cuh | 14 ++++++++++++++
+ ggml/src/ggml-cuda/mmvq.cu              |  5 ++++-
+ 2 files changed, 18 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-cuda/mmvq-rdna-params.cuh b/ggml/src/ggml-cuda/mmvq-rdna-params.cuh
+index 2ae4221e63..f3bb62ca43 100644
+--- a/ggml/src/ggml-cuda/mmvq-rdna-params.cuh
++++ b/ggml/src/ggml-cuda/mmvq-rdna-params.cuh
+@@ -84,7 +84,21 @@ static constexpr __host__ __device__ bool mmvq_decode_grid_loop_type(ggml_type t
+ #ifndef GGML_MMVQ_RDNA3_IQ4XS_WEIGHT_RPB
+ #define GGML_MMVQ_RDNA3_IQ4XS_WEIGHT_RPB 2
+ #endif
++// gfx1100 (RDNA3_0) rows per block for a Q8_0 verify batch (ncols_dst 2..8): WIDE = 8-warp blocks (every M outside the small_m band),
++// NARROW = one-warp blocks (small_m: M in 2048..GGML_CUDA_MMVQ_RDNA3_SMALL_M).  Only the row-to-block map changes: bit-identical.
++#ifndef GGML_MMVQ_RDNA3_Q8_0_RPB_WIDE
++#define GGML_MMVQ_RDNA3_Q8_0_RPB_WIDE 2
++#endif
++#ifndef GGML_MMVQ_RDNA3_Q8_0_MIN_BLOCKS
++#define GGML_MMVQ_RDNA3_Q8_0_MIN_BLOCKS 256
++#endif
++#ifndef GGML_MMVQ_RDNA3_Q8_0_RPB_NARROW
++#define GGML_MMVQ_RDNA3_Q8_0_RPB_NARROW 1
++#endif
+ static constexpr __host__ __device__ int calc_rows_per_block_weight(ggml_type type, int ncols_dst, int table_id, bool small_k, int nwarps) {
++    if (table_id == MMVQ_PARAMETERS_RDNA3_0 && type == GGML_TYPE_Q8_0 && ncols_dst >= 2 && ncols_dst <= MMVQ_MAX_BATCH_SIZE) {
++        return nwarps > 1 ? GGML_MMVQ_RDNA3_Q8_0_RPB_WIDE : GGML_MMVQ_RDNA3_Q8_0_RPB_NARROW;
++    }
+     if (table_id == MMVQ_PARAMETERS_RDNA3_0 && type == GGML_TYPE_Q4_K && ncols_dst >= 2 && ncols_dst <= MMVQ_MAX_BATCH_SIZE) {
+         return GGML_MMVQ_RDNA3_Q4K_WEIGHT_RPB;
+     }
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 854821f284..466537ff6f 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -1934,8 +1934,11 @@ static void mul_mat_vec_q_switch_ncols_dst(
+                     // RDNA3_0 Q4_K: GGML_MMVQ_RDNA3_Q4K_WEIGHT_RPB, Q6_K: 2)
+                     const int rpb_w = calc_rows_per_block_weight(type, c_ncols_dst, table_id, false,
+                         calc_nwarps_weight(type, c_ncols_dst, table_id, long_k, small_m));
++                    // gfx1100 Q8_0: two-row blocks pay from 256 blocks on (GGML_MMVQ_RDNA3_Q8_0_MIN_BLOCKS)
++                    const int min_blocks_w = table_id == MMVQ_PARAMETERS_RDNA3_0 && type == GGML_TYPE_Q8_0 ?
++                        GGML_MMVQ_RDNA3_Q8_0_MIN_BLOCKS : GGML_MMVQ_RDNA4_WEIGHT_MIN_BLOCKS;
+                     if ((table_id == MMVQ_PARAMETERS_RDNA4 || table_id == MMVQ_PARAMETERS_RDNA3_0) && rpb_w > 1 &&
+-                        (nrows_x % rpb_w != 0 || nrows_x < rpb_w * GGML_MMVQ_RDNA4_WEIGHT_MIN_BLOCKS)) {
++                        (nrows_x % rpb_w != 0 || nrows_x < rpb_w * min_blocks_w)) {
+                         if (long_k) {
+                             launch_ksplit_sm(ncols_tag, std::integral_constant<int, 1>{}, std::true_type{});
+                         } else {
+-- 
+2.53.0
+

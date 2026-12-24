@@ -16,6 +16,39 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261224.009 (r625) -- PR #630 accepted and folded (blocks 0000 + 0003): gfx1100 Q8_0 verify-width rows per block and dense row concat; release `v20-6a72ead81-r625` prepared (not tagged/pushed)
+
+**Assessment (PR #630, `@briansp2020`, base r612, folded on the r624 tree).**  Sound and accurate.  Two bit-identical
+gfx1100 (RDNA3_0) launch-shape items at the MTP verify width: (1) Q8_0 rows per block for `ncols_dst` 2..8 (2 rows in
+the 8-warp block, 1 in the one-warp `small_m` block, one-row fallback from 256 blocks / 512 rows instead of the RDNA4
+512) and (2) the verify-width dense row concat for RDNA3_0 Q8_0 (same type/K/row-stride/row-count group, segment
+launch configs equal to the concatenated launch, gfx1100 second dispatch-stall band declined).  **Measured on Linux
+gfx1100 (`fingon`, RX 7900 XTX, ROCm 10.2.0-gfx1100; Qwen4-35B-A3B UD-Q4_K_XL, the submission's exact two-part file:
+sha256 `df7f699db92f...` / `419b93856e79...`; full record `benchmarks/2026-12-24-pr630-gfx1100-q8-verify.md` and
+`archive/work/pr-630-gfx1100-q8-verify-r618/logs/fingon-r624.log`):** `test-logits-width-probe` P=2048 ub=512 on
+UD-Q4_K_XL and Q4_K_M reads the same 16-row hash table as r624 (every `maxdiff_vs_W8=0`; output sha256
+`b8251fcda8dc...`); server MTP-2 1024-token sky `a73ba20d92e3` (381/568) and hash table `abe86d7d5261` (397/554) on
+S/C/Q, matching the submission; MTP-3 and plain 256-token texts identical; 12 interleaved server loads (4 replies per
+prompt per load) read median S/C/Q = 202.0 / 205.45 / 207.6 t/s sky (+1.7 % / **+2.8 %**, row concat +1.0 %) and
+195.3 / 198.55 / 200.25 t/s hash table (+1.7 % / **+2.5 %**, row concat +0.9 %), every C and Q load above every S load
+(the submission's ROCm 10.1 arms 186.9 -> 191.7 -> 192.8 and 184.9 -> 188.6 -> 190.2 reproduce in direction and
+magnitude); MTP-3 +4.3 / +4.9 %; plain decode flat within load-to-load spread (T=1 never reaches the changed path).
+Census: default `row_concat_verify: q8_0 rows 512 512 tokens 2` and `MMVQ_RDNA3_WEIGHT_RPB type=q8_0 ... rpb=2`;
+`GGML_CUDA_MMVQ_ROW_CONCAT_VERIFY_Q8=0` suppresses the `row_concat_verify:` line with an unchanged probe hash; 0 GPU
+faults in every arm.
+
+**Adaptations.**  (1) RDNA3_0 verify concat gated by `GGML_CUDA_MMVQ_ROW_CONCAT_VERIFY_Q8` as well as `_VERIFY`, so
+`_Q8=0` restores the pre-change RDNA3_0 launch (the submission used `_VERIFY` only); (2) `GGML_MMVQ_RDNA3_Q8_0_MIN_BLOCKS`
+defined in block `0000`'s `mmvq.cu` (its only users: launcher + matcher there), with `_RPB_WIDE`/`_RPB_NARROW` kept in
+block `0003`'s header, keeping block closure at 7 rather than adding a DEFINE inversion; (3) `DIAGNOSTIC.md` §7.4/§64
+widened to RDNA4 + RDNA3_0, no new env var/CLI option/block/gate script; credit in `CONTRIBUTORS.md` (`register`);
+submission archived under `archive/work/pr-630-gfx1100-q8-verify-r618/` (+ `RESOLUTION.md`); `INVARIANTS.md` r625;
+`patches/README.md` 261224.009; blocks `0000` + `0003`.
+
+**Validation (tree `2e191d7f32c50f0ad812cac19b8fbf1d11ec0d93`, derived tip `964b6842a`, release `v20-6a72ead81-r625`; local gfx1201 / ROCm 10.2 unless noted).**  `validate-set.sh` PASS (strict 21/21, tree match, closure 7 within ratchet 32, syntax 63, rung 0 unexplained / 0 moved / 3 new defines, hub churn 0, credit 0 debt, check 14 OK); whole-set `all` build rc 0; `check-shlib-symbols.sh` 16/16; `check-gen-docs.sh` OK; `check-offline-tests.sh` PASS (4 environment-exempt); canonical `gate-prefill-logits.sh` **0.000000 / 100.000 %**; `gate-spec-purity.sh --no-probe --no-four-axis` PASS (q8_0 `7faa30b876f7`, bf16 `9fde951db8b9`); `gate-spec-gdn-split.sh` PASS (one prefill tail 16, all four texts `02c3e328c0ca`); `gate-spec-hybrid-arbiter.sh` PASS 12/12 (code `d1f6b1929be4` x1.097, prose `047d6a43c185` x1.104, recall `9d914f47aebb` x0.996); `gate-mtp-dev-rows.sh` PASS (`ef279d67a708`, acceptance 84/126 both); `gate-moe-residency-repro.sh --quick` PASS (claim 4/4 `86b796d314e3`, rows-host 4/4, pressure/trigger agree, evictions 9156, acceptance 0.68836); `gate-spec-ckpt-device.sh` PASS (device 18 created / 5 restored, host same text/drafts); coherence Qwen3.5-4B Q8_0 n24 `111 chars sha=7e6229b260f6` on 1 GPU and 3-GPU tensor; MTP four-axis Protocol A on Qwen3.6-35B-A3B UD-Q4_K_M 1 GPU (`-n 3000`, draft-mtp n3, pins) `none == draft-mtp` all axes (R `9416 9fb18591ceb1` 0.80227, P `5678 3a40aac83d3b` 0.75637, C `12771 f8763d74aa88` 0.88649, K `2173 b99f18798b64` 0.98148); `llama-batched-bench -npp 16 -ntg 32 -npl 1,4,8` on Qwen3.8-27B Q8_0 3-GPU tensor rc 0 (TG 37.59 / 136.63 / 242.24 t/s); cross-arch carrier builds rc 0 and coherence on gfx1100 (`fingon`, 9B `116 chars sha=0fcee4c7c9cb`) and gfx1151 (`halo`, 4B `111 chars sha=7e6229b260f6`); GPU journal clean since 09:05; `gate-optional-build.sh` SKIP.
+
+**Records.**  `release.json` `v20-6a72ead81-r625` (base `6a72ead81`, 20 official + 1 temporary = 21 default blocks, tree `2e191d7f32c50f0ad812cac19b8fbf1d11ec0d93`, derived tip `964b6842a`); `patches/README.md` 261224.009; `INVARIANTS.md` r625; `DIAGNOSTIC.md` §7.4/§64; `CONTRIBUTORS.md`; `benchmarks/2026-12-24-pr630-gfx1100-q8-verify.md`; `archive/work/pr-630-gfx1100-q8-verify-r618/`; blocks `0000` + `0003`.
+
 ## 261224.008 (r624) -- release actions: tag/push, fork refresh, PR #626 commented and closed; container publish on the radiance worker owed
 
 **Release.**  `release.json` records `v20-6a72ead81-r624` (base `6a72ead81`, 20 official + 1 temporary = 21 default blocks, tree `95bc61362b25be8df27f7e9de50dc9046c5c452d`, derived tip `aedaa5fce`).  Release commit `9a96749bea9f887a258991cf392ba1c607e00cc1` on `main` tagged annotated `v20-6a72ead81-r624` and pushed to `origin main` + tag.  The tag-triggered `Release patch set` and the two `Validate delivery set` runs were `in_progress` at record time.

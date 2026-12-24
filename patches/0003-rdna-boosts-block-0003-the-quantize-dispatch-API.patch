@@ -1,4 +1,4 @@
-From 0f1391c17cedc757c13ae6b9d92415a695607c6b Mon Sep 17 00:00:00 2001
+From 3430b0b2387a346190bcb8a2c4edec719a196b7b Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:45 -0600
 Subject: [PATCH 03/20] rdna-boosts: block 0003: the quantize/dispatch API:
@@ -76,6 +76,8 @@ small-K eval matrix (K in {1,2,3,5,8}, M in {1,3,16}, F32/F16/BF16, limits, stri
 issue's 6291456-column read/mix/write shapes plus NemoChonk perf shapes.  `test-backend-ops` MUL_MAT reads 3267/3268
 with `=0` (the one failure is the pre-existing wide f16 K=32 case, also past the rocBLAS limit) and the issue
 read/mix/write file passes under `=0`; coherence and the prefill-logit gate are unchanged.
+
+r625 (contributor PR #630, @briansp2020, register in CONTRIBUTORS.md): gfx1100 (RDNA3_0) Q8_0 rows per block at the MTP verify width.  For ncols_dst 2..8 a Q8_0 weight takes GGML_MMVQ_RDNA3_Q8_0_RPB_WIDE (2) rows per block in the 8-warp block and GGML_MMVQ_RDNA3_Q8_0_RPB_NARROW (1) in the one-warp small_m block; each row keeps its own dot product, K order and warp reduction, so the logits are unchanged (bit-identical).  The launcher's short-weight one-row fallback for RDNA3_0 Q8_0 starts at GGML_MMVQ_RDNA3_Q8_0_MIN_BLOCKS (256 blocks) instead of the RDNA4 512, while every other type keeps the shared floor.  GGML_MMVQ_RDNA3_TWO_ROWS_TRACE=1 already prints the MMVQ_RDNA3_WEIGHT_RPB line for this rule.
 ---
  ggml/include/ggml-qsa.h                       |  11 +
  ggml/src/ggml-backend-impl.h                  |  12 +
@@ -116,7 +118,7 @@ read/mix/write file passes under `=0`; coherence and the prefill-logit gate are 
  ggml/src/ggml-cuda/mmq.cuh                    | 695 +++++++++++++-----
  ggml/src/ggml-cuda/mmvf.cu                    | 561 +++++++++++++-
  ggml/src/ggml-cuda/mmvf.cuh                   |  33 +-
- ggml/src/ggml-cuda/mmvq-rdna-params.cuh       | 158 ++++
+ ggml/src/ggml-cuda/mmvq-rdna-params.cuh       | 169 +++++
  ggml/src/ggml-cuda/mmvq-rdna.cuh              | 158 ++++
  ggml/src/ggml-cuda/mmvq-vecdot.cuh            | 100 +++
  ggml/src/ggml-cuda/mmvq-wmma.cu               | 395 ++++++++++
@@ -141,7 +143,7 @@ read/mix/write file passes under `=0`; coherence and the prefill-logit gate are 
  tests/test-backend-ops/gemm.cpp               |  38 +
  tests/test-fp8.cpp                            |   5 +-
  tools/server/server-common.h                  |   5 +
- 64 files changed, 4879 insertions(+), 343 deletions(-)
+ 64 files changed, 4890 insertions(+), 343 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/fusion-predicates.cuh
  create mode 100644 ggml/src/ggml-cuda/mm-small-k.cu
  create mode 100644 ggml/src/ggml-cuda/mm-small-k.cuh
@@ -5338,10 +5340,10 @@ index bad48b077..c04936065 100644
  void ggml_cuda_op_mul_mat_vec_f(
 diff --git a/ggml/src/ggml-cuda/mmvq-rdna-params.cuh b/ggml/src/ggml-cuda/mmvq-rdna-params.cuh
 new file mode 100644
-index 000000000..2ae4221e6
+index 000000000..300c08ec6
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/mmvq-rdna-params.cuh
-@@ -0,0 +1,158 @@
+@@ -0,0 +1,169 @@
 +#pragma once
 +
 +#include "common.cuh"
@@ -5428,7 +5430,18 @@ index 000000000..2ae4221e6
 +#ifndef GGML_MMVQ_RDNA3_IQ4XS_WEIGHT_RPB
 +#define GGML_MMVQ_RDNA3_IQ4XS_WEIGHT_RPB 2
 +#endif
++// gfx1100 (RDNA3_0) rows per block for a Q8_0 verify batch (ncols_dst 2..8): WIDE = 8-warp blocks (every M outside the small_m band),
++// NARROW = one-warp blocks (small_m: M in 2048..GGML_CUDA_MMVQ_RDNA3_SMALL_M).  Only the row-to-block map changes: bit-identical.
++#ifndef GGML_MMVQ_RDNA3_Q8_0_RPB_WIDE
++#define GGML_MMVQ_RDNA3_Q8_0_RPB_WIDE 2
++#endif
++#ifndef GGML_MMVQ_RDNA3_Q8_0_RPB_NARROW
++#define GGML_MMVQ_RDNA3_Q8_0_RPB_NARROW 1
++#endif
 +static constexpr __host__ __device__ int calc_rows_per_block_weight(ggml_type type, int ncols_dst, int table_id, bool small_k, int nwarps) {
++    if (table_id == MMVQ_PARAMETERS_RDNA3_0 && type == GGML_TYPE_Q8_0 && ncols_dst >= 2 && ncols_dst <= MMVQ_MAX_BATCH_SIZE) {
++        return nwarps > 1 ? GGML_MMVQ_RDNA3_Q8_0_RPB_WIDE : GGML_MMVQ_RDNA3_Q8_0_RPB_NARROW;
++    }
 +    if (table_id == MMVQ_PARAMETERS_RDNA3_0 && type == GGML_TYPE_Q4_K && ncols_dst >= 2 && ncols_dst <= MMVQ_MAX_BATCH_SIZE) {
 +        return GGML_MMVQ_RDNA3_Q4K_WEIGHT_RPB;
 +    }
