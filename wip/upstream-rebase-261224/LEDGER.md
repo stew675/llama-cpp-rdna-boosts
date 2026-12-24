@@ -15,7 +15,7 @@ versus the previous hop's tree, or `MOVED` + the gate that sanctioned it.  `re-c
 | **HOP-1** | `6a72ead81..f9e6c2572` | 15 (1 skipped/absorbed) | `d6c4aab6d` | PASS (4 absorbed) | ok (`all`) | `1c5d32ac537d` == HOP-0 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `8023/8023` ROCm0+ROCm1; `test-arg-parser` OK; `test-llama-archs` pre-existing gemma4 abort; gpu-faults clean; evidence recorded on `d6c4aab6d` | **DONE** 2026-12-24 |
 | **HOP-2** | `f9e6c2572..8fc9d4a59` | 15 (+2 carry fixups) | `158e16407` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-1 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `8023/8023` x3 devices; `gate-kv-residency` PASS; `check-gen-docs` PASS; gpu-faults clean; evidence recorded on `158e16407` | **DONE** 2026-12-24 |
 | **HOP-3** | `8fc9d4a59..eab7ba7ff` | 15 | `8dfe9676d` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-2 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `8023/8023` x3; `gate-gdn-epi` PASS; `gate-fused-probe-splits` PASS; `SSM_CONV` 77/77 x3; gpu-faults clean; evidence recorded on `8dfe9676d` | **DONE** 2026-12-24 |
-| **HOP-4** | `eab7ba7ff..869eb9625` | 15 | – | – | – | – | – | – | **PENDING** |
+| **HOP-4** | `eab7ba7ff..869eb9625` | 15 (+1 carry fixup) | `628b532e0` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-3 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `8023/8023` x3; MUL_MAT `3275/3275` x3; MUL_MAT_ID `1793/1793` x3; width probe `RS=0` P=256/508 maxdiff 0; `gate-gdn-epi` PASS (`GPU_MERGED=0,1,2`); `gate-meta-slot` PASS; `gate-tq` 18/18; `SSM_CONV` 77/77 + `SSM_CONV_STATE` 22/22 + `GDN_PROLOGUE` 12/12 x3; `check-shlib-symbols` 16/16; `check-gen-docs` PASS; gpu-faults clean; evidence recorded on `628b532e0` | **DONE** 2026-12-24 |
 | **HOP-5** | `869eb9625..e251ff1fd` | 14 | – | – | – | – | – | – | **PENDING** |
 | **HOP-6** | `e251ff1fd..4ad6576f7` | 15 | – | – | – | – | – | – | **PENDING** |
 | **HOP-7** | `4ad6576f7..50f577f42` | 15 | – | – | – | – | – | – | **PENDING** |
@@ -203,3 +203,96 @@ the block that last touches `common/arg.cpp`). Carry tip `d278188bb`, tree
 - `test-backend-ops -o SSM_CONV` **77/77** on ROCm0/1/2 (new `Ts=130/512` tiling cases);
 - `check-gpu-faults.sh` clean; evidence recorded on tree `8dfe9676d` for coherence, gate-prefill-logits,
   flash-attn-ext, gate-gdn-epi, gate-fused-probe-splits, test-backend-ops-ssm-conv.
+
+
+---
+
+## HOP-4 — the spine: dp4a MMQ unified MMA layout + BF16 GDN decode fusions (`eab7ba7ff..869eb9625`) — DONE 2026-12-24
+
+**Landed:** 15 upstream commits; carry tip `c689498cabdab7ae14a917481abe3cf0aea6d18e`, tree
+`628b532e0837062b5450e6eed708bd63f3c14e01`.  The 15 carried commits end at `cc49b508d`; carry fixup
+`c689498ca` restores the `cc` argument in two `quantize.cu` calls that auto-merged upstream's 1-arg form.
+
+**Conflicts and resolutions:**
+- **`2cd6e67b0` — dp4a MMQ MMA data layout (6 conflicted files, 23 files total).**  Took upstream's unified
+  MMA data layout / structure and re-homed the delivery additions:
+  - `quantize-types.cuh`: kept delivery's moved `mmq_get_q8_1_ds_layout(type_x, cc)` and the `D2S6` enum/union
+    member (delivery `quantize.cu` still carries the D2S6 branches), but the `Q2_K` case returns `D4` on every
+    arch as upstream's unified layout requires (the old non-MMA `(2*MMQ_TILE_NE_K+1)` dp4a layout is gone;
+    RDNA1/2/GCN use the new unified dp4a fallback with sram padding 1; RDNA3+/CDNA unchanged).
+  - `quantize.cu`: kept delivery's chunked/glu/swiglu quantize kernels and D2S6 switch cases; kept the 2-arg
+    helper calls (fixup `c689498ca` restored `cc` in the two auto-merged callers).
+  - `vecdotq.cuh`: took upstream's `quantize-unpack.cuh` include (unpack helpers moved there) and the removal
+    of the old dp4a MMQ functions and `VDR_*_MMQ` defines; kept every delivery MMVQ addition (q4_K/q5_K/q6_K
+    VDR4/VDR2/dense + MoE VDR kernels, the `GGML_HIP_Q6K_DENSE_VDR1` switch, `apply_ksigns`/`mul_small` iq*
+    optimizations, q1_0 `ggml_cuda_byte_perm`).  Delivery helpers `ggml_cuda_mul_small`,
+    `ggml_cuda_byte_perm`, `apply_ksigns` re-homed to `quantize-unpack.cuh` (T-81 header move);
+    `ggml_cuda_mmq_scale_sumi` dropped as dead weight (its only consumers were the removed dp4a MMQ impls).
+  - `mmq-load-tiles.cuh`: upstream unified layout; dropped the two old non-MMA `#else` branches (and the
+    delivery `apply_ksigns` lines inside them); upstream's new IQ2_XS/IQ2_S Q8_0 re-quantization supersedes
+    the old algorithm (its two `apply_ksigns` lines in IQ2_S accounted); kept `apply_ksigns`/`byte_perm` in
+    iq2_xxs/iq3_xxs/iq3_s/q1_0.
+  - `mmq-vec-dot.cuh`: upstream unified functions; all delivery RDNA4/RDNA3_5 additions auto-merged into the
+    unified AMD branches (acc_init/acc_f32, halo-box Q8_0 J=128 `split_j`, `#pragma unroll 1` pins,
+    dmA/x_df/x_sc/x_s2 register caching) — verified in place.
+  - `mmq.cuh`: kept the delivery float*-dst (no `type_dst`, prior-campaign delivery state) write_back
+    architecture, `has_gate` fused gate+up arm, routed-compact MoE, MoE-KQ dispatch, L1 snapshots and the
+    write_back function pointer; replaced the removed util-func table with upstream's sram-layout keyed
+    `ggml_cuda_mmq_get_load_tiles`/`_get_vec_dot` plus delivery's `_get_write_back` selecting mma/dp4a on
+    `use_mma()`.  All delivery quantize routes, MMQ band boundaries and `mul_mat_q` extras preserved.
+  - `ggml-hip/CMakeLists.txt`: kept the RDNA3 escapes, dropped upstream-retired
+    `GGML_HIP_MMQ_MFMA`/`GGML_HIP_NO_MMQ_MFMA` plumbing (`ggml/CMakeLists.txt`, `common-arch.cuh`, `common.cuh`
+    auto-merged).  `mmq-config*.cuh` (incl. new `mmq-config-volta.cuh`) and `mmq-few.cu` auto-merged;
+    `mmq-config.cuh` kept delivery's `mmq_args` extras (`expert_bounds`, `x_gate`, `glu_*`, `l1*`,
+    `DECL_MMQ_CASE_GATE`, template params).
+- **`127699c61` — BF16 GDN decode fusions (fusion.cu modify/delete + gated_delta_net.cu).**  Ported all
+  `fusion.cu` hunks into `ggml-cuda-try-fuse.cu` and `git rm`'d `fusion.cu`: `ggml_cuda_is_cast` helper;
+  `ssm_conv_hist` templated `ggml_cuda_ssm_conv_state<float>`; `ssm_conv_state` cast-window (`n_cast`/`j`),
+  type checks, cast-in-subgraph and BF16/F32 launch switch; `gather_ssm_conv_state` cast node + state-root
+  check; `gdn_prologue` BF16 q/k type checks and tensor `pro.q`/`pro.k`; dispatch on `GGML_OP_CONCAT` or a
+  cast node.  `gated_delta_net.cu` unioned: templated `gdn_rms_norm_scale`, BF16-capable prologue
+  static_assert, `prologue_supported` F32/BF16 switch behind delivery's chunked-prefill guard,
+  `beta_presig`/`beta_sigmoid` + prologue beta/g read for every T, and delivery's deferred state gather kept
+  alongside `q_rows`/`k_rows` contiguity asserts.  `gated_delta_net.cuh`, `norm.{cu,cuh}`, `ssm-conv.{cu,cuh}`,
+  `ggml.c`, `tests/test-backend-ops/fusion.cpp` auto-merged (delivery additions preserved).
+- **`841b0c287` — fit DFlash draft contexts (`common/fit.cpp`).**  Signature union: added upstream's
+  `common_fit_loaded * loaded` before `log_level` while keeping delivery's 7 extra out-params after it; updated
+  every internal call (ctx_other extra measurement, kv/host-expert outputs, draft geometry outputs).
+  `common/common.cpp` (paired draft ctx_other + draft ubatch kept in `--moe-cache-fit`), `common/fit.h`,
+  `docs/moe-cache.md` auto-merged.
+- **`726e634cf` — meta compute-view rotation** auto-merged into `ggml-backend-meta.cpp`: the `used_buffers`
+  loop now also collects node-source buffers, alongside delivery's view-slot rotation and partial-sync logic.
+- **`892a853fd` — CUDA IM2COL non-contiguous src0** auto-merged (`ggml-cuda.cu` `supports_op`).
+- Other commits (`a5074439f`, `2335c5adf`, OpenCL/Vulkan pairs, `e1061363c`) auto-merged.
+
+**Guards and semantic checks:**
+- `preserve.py --before eab7ba7ff 3674d1d5f --after 869eb9625 HEAD` — **PASS** LOST 0 (FA 7742, files 1218,
+  options 23, defines 219, env 671; 24 pre-existing dead tile instances).
+- T-3/T-74: delivery `+` lines accounted for every HOP-4 file.  Missing delivery lines are only the accounted
+  re-homes/re-expressions: `vecdotq.cuh` (helpers moved to `quantize-unpack.cuh`, dead
+  `ggml_cuda_mmq_scale_sumi`, removed old dp4a MMQ impls), `mmq.cuh` (util-func table rewritten to upstream's
+  getters + delivery `_get_write_back`), `mmq-load-tiles.cuh` (2 `apply_ksigns` lines in the superseded IQ2_S
+  algorithm), `quantize-types.cuh` (3 lines of the `Q2_K` D2S6 conditional re-expressed as D4),
+  `gated_delta_net.cu` (1 beta line re-expressed pro-aware), `common/fit.cpp` (call sites updated for `loaded`).
+  Pre-existing residues untouched: `mm-small-k.*` (ABSORBED HOP-1), `ggml-backend-meta.cpp`/`qwen4exp.cpp`/KV
+  memory/`gemm.cpp` (earlier-hop re-expressions).
+- build `~/bin/build-llama-rocm` (`all`) rc 0; `check-shlib-symbols.sh` 16/16; `check-gen-docs.sh` PASS.
+
+**Ladder (tree `628b532e0`):**
+- coherence `1c5d32ac537d` == HOP-3 (4B Q8_0 3-GPU tensor, no `-lv`);
+- `gate-prefill-logits.sh` **PASS** `0.000000 / 100.000 %` (canonical 27B Q8_0);
+- `FLASH_ATTN_EXT` **8023/8023** on ROCm0/1/2 (4/4 backends);
+- `test-backend-ops -o MUL_MAT` **3275/3275** x3; `-o MUL_MAT_ID` **1793/1793** x3;
+- `test-logits-width-probe RS=0` 4B Q8_0 **PASS** P=256 and P=508 boundary, worst maxdiff 0;
+- `gate-gdn-epi.sh` (`GPU_MERGED=0,1,2`) **PASS** — f32/q4k/merged bit-identical at ub 2/4/8/512;
+- `gate-meta-slot.sh` **PASS** (`plain == mtp_fused == chain` `50ef4385ff0b`, role arm diverges `a3165603391a`);
+- `gate-tq.sh` **18/18** (NMSE exactly 0, three-arm text, census, neutrality);
+- `SSM_CONV` **77/77** x3; `SSM_CONV_STATE` **22/22** x3 (incl. new BF16 fusion cases); `GDN_PROLOGUE` **12/12** x3
+  (incl. BF16 cases);
+- `check-gpu-faults.sh` clean; evidence recorded on tree `628b532e0` for coherence, gate-prefill-logits,
+  flash-attn-ext, test-backend-ops-mul-mat, test-backend-ops-mul-mat-id, test-logits-width-probe, gate-gdn-epi,
+  gate-meta-slot, gate-tq, test-backend-ops-ssm-conv, test-backend-ops-gdn-prologue, check-gpu-faults,
+  check-shlib-symbols, check-gen-docs.
+- **Cross-arch (carry bundled and built on both boxes, tree `628b532e0`):** `fingon` (gfx1100) build rc 0, 9B Q8_0
+  1-GPU greedy `aa6691ba9089` == local gfx1201; `halo` (gfx1151) build rc 0, 4B Q8_0 1-GPU greedy `1c5d32ac537d`
+  == local gfx1201; both clean at `c689498ca`; evidence recorded `cross-arch-fingon`, `cross-arch-halo`.

@@ -85,6 +85,12 @@ features compete for one allocation/residency decision.
 
 **Status:** CARRIED — capability unioned; delivery streaming/residency priority preserved.
 
+**Also (HOP-4, 2026-12-24):** `841b0c287` (DFlash draft-context fit + draft ubatch in `--moe-cache-fit`) was
+unioned into the CLI/fit plumbing (`common/fit.cpp` signature and `common/common.cpp` paired draft ctx_other/
+draft ubatch) with the upstream MoE cache left separate/dormant; `2cd6e67b0` unified the dp4a MMQ data layout
+across archs (delivery quantize routes/MMQ bands and the D2S6 enum/member kept, D4 for Q2_K on every arch).
+No delivery arm was retired and no new maintainer ruling was required.
+
 ### D502 — Inkling 2 `OUT_PROD` depth mix (`cbe12fcef`, HOP-6)
 
 **Context.** Upstream changes the inkling depth mix to `OUT_PROD`, touching `inkling2.cpp`,
