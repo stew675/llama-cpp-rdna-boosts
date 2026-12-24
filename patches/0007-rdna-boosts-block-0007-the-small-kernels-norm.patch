@@ -1,4 +1,4 @@
-From 77685d692fbdbefe98dc93dc3dff6d077e12d86b Mon Sep 17 00:00:00 2001
+From 50270e8ace7584927853b1fa37c980da31f623d9 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:48 -0600
 Subject: [PATCH 07/20] rdna-boosts: block 0007: the small kernels: norm,
@@ -55,6 +55,9 @@ adopted: its FMA arithmetic moves greedy text and fails gate-prefill-logits at 0
 r572 (contributor PR #565, @zhq445078388, register in CONTRIBUTORS.md): wddm-mem.cu -- factored the thread-safe D3DKMT VMI proc cache (wddm_vmi_api) and added wddm_local_vmi_avail(), which reads this process's WDDM LOCAL segment-group Budget - CurrentUsage; a later block clamps wddm_free() to it on discrete GPUs.
 
 r573 (contributor PR #566, @zhq445078388, register in CONTRIBUTORS.md): stage_gather sizes its ring slot request as total + tail_zero so a quantized device slice's MATRIX_ROW_PADDING tail fits.
+
+r621: declaration of ggml_cuda_ffn_act_f32 in unary.cuh (RDNA3.5-scoped FFN activation fusion;
+definition in block 0006, matcher in block 0016).  TODO #496 tracks extending the sequence to RDNA3/RDNA4.
 ---
  common/common.h                               |   5 +-
  ggml/include/ggml-ext.h                       |   1 +
@@ -130,8 +133,8 @@ r573 (contributor PR #566, @zhq445078388, register in CONTRIBUTORS.md): stage_ga
  ggml/src/ggml-cuda/topk-moe-dev.cuh           | 292 ++++++
  ggml/src/ggml-cuda/topk-moe.cu                | 734 +++------------
  ggml/src/ggml-cuda/topk-moe.cuh               |  45 +
- ggml/src/ggml-cuda/unary.cu                   | 164 ++++
- ggml/src/ggml-cuda/unary.cuh                  |  32 +
+ ggml/src/ggml-cuda/unary.cu                   | 184 ++++
+ ggml/src/ggml-cuda/unary.cuh                  |  37 +
  ggml/src/ggml-cuda/wddm-mem.cu                | 276 ++++++
  ggml/src/ggml-hip/CMakeLists.txt              |   3 +
  ggml/src/ggml.c                               |  32 +
@@ -144,7 +147,7 @@ r573 (contributor PR #566, @zhq445078388, register in CONTRIBUTORS.md): stage_ga
  tests/test-fusion-gate-beta-multiseq.cpp      |   2 +
  tests/test-logits-width-probe.cpp             | 238 +++++
  tests/test-recurrent-state-depth.cpp          | 325 +++++++
- 88 files changed, 6261 insertions(+), 926 deletions(-)
+ 88 files changed, 6286 insertions(+), 926 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/gdn-norm-gate.cuh
  create mode 100644 ggml/src/ggml-cuda/mmvq-ksplit-body.inc
  create mode 100644 ggml/src/ggml-cuda/ssm-gate-beta-q8.cuh
@@ -3279,7 +3282,7 @@ index 1ef5475df..9cc26bcc8 100644
  static void ggml_cuda_kv_pool_drop(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
      const ggml_tensor * wids = dst->src[0];
 diff --git a/ggml/src/ggml-cuda/mmb.cu b/ggml/src/ggml-cuda/mmb.cu
-index 1d028f299..e3a9dabd0 100644
+index ecae45e6c..6387159ba 100644
 --- a/ggml/src/ggml-cuda/mmb.cu
 +++ b/ggml/src/ggml-cuda/mmb.cu
 @@ -1166,6 +1166,7 @@ mmb_bf16_exact_gsu3_kernel(const uint16_t * __restrict__ W, const uint16_t * __r
@@ -3347,7 +3350,7 @@ index 1d028f299..e3a9dabd0 100644
  static std::unordered_map<const ggml_backend_cuda_context *, mmb_ctx_state> g_mmb_state;
  static const ggml_backend_cuda_context * g_mmb_active_ctx = nullptr;
  static mmb_ctx_state & mmb_state() {
-@@ -6408,6 +6417,9 @@ static const mmb_arch_cfg & mmb_cfg_for_device(int device) {
+@@ -7014,6 +7023,9 @@ static const mmb_arch_cfg & mmb_cfg_for_device(int device) {
          const bool changed = cudaGetDevice(&prev) == cudaSuccess && prev != physical_device &&
                               cudaSetDevice(physical_device) == cudaSuccess;
          cfg[device] = mmb_cfg();
@@ -3357,7 +3360,7 @@ index 1d028f299..e3a9dabd0 100644
          init[device] = true;
      }
      return cfg[device];
-@@ -6533,6 +6545,8 @@ static uint16_t * mmb_cache_insert(ggml_backend_cuda_context & ctx, const ggml_t
+@@ -7139,6 +7151,8 @@ static uint16_t * mmb_cache_insert(ggml_backend_cuda_context & ctx, const ggml_t
          }
      }
      uint16_t * buf = mmb_cache_insert(ctx, src1, n);
@@ -3366,7 +3369,7 @@ index 1d028f299..e3a9dabd0 100644
      mmb_cvt_f32_bf16<<<(unsigned)((n / 8 + 255) / 256), 256, 0, stream>>>((const float *) src1->data, buf, n);
      return buf;
  
-@@ -6577,6 +6591,8 @@ __global__ void mmb_dq_iq4nl_bf16_kernel(const uint8_t * __restrict__ W, uint16_
+@@ -7183,6 +7197,8 @@ __global__ void mmb_dq_iq4nl_bf16_kernel(const uint8_t * __restrict__ W, uint16_
          o[2*w] = mmb_pack2(l0, l1); o[2*w + 1] = mmb_pack2(l2, l3); o[8 + 2*w] = mmb_pack2(h0, h1); o[8 + 2*w + 1] = mmb_pack2(h2, h3);
      }
  }
@@ -3375,7 +3378,7 @@ index 1d028f299..e3a9dabd0 100644
  int mmb_shadow_mode() { return mmb_policy<int>([](int d) { const char * e = getenv("GGML_CUDA_MMB_SHADOW"); return e ? atoi(e) : mmb_cfg_for_device(d).shadow_mode; }); }
  bool   mmb_shadow()    { return mmb_shadow_mode() != 0; }
  bool   mmb_shadow_q6k(){ return mmb_shadow_mode() >= 1; }
-@@ -7017,6 +7033,8 @@ void ggml_cuda_mmb_release_all() {
+@@ -7633,6 +7649,8 @@ void ggml_cuda_mmb_release_all() {
      // the shadow weights are raw cudaMalloc, keyed by data pointer and held for the life of the
      // process. A model has finitely many weights so this never mattered, but a long-lived process
      // that sees many distinct tensors (test-backend-ops) keeps every one of them.
@@ -3384,7 +3387,7 @@ index 1d028f299..e3a9dabd0 100644
      g_mmb_shadow.clear();
      g_mmb_shadow_pair.clear();
      g_mmb_shadow_bytes = 0;
-@@ -7410,7 +7428,9 @@ bool ggml_cuda_hc_gate_mix(ggml_backend_cuda_context & ctx, const ggml_tensor *
+@@ -8031,7 +8049,9 @@ bool ggml_cuda_hc_gate_mix(ggml_backend_cuda_context & ctx, const ggml_tensor *
      return true;
  }
  
@@ -3394,7 +3397,7 @@ index 1d028f299..e3a9dabd0 100644
      if (w->type == GGML_TYPE_Q4_K) {
          mmb_routed_kernel<128, 128, 32, 64, 3><<<gbig,   MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K);
          mmb_routed_kernel<128,  32, 32, 16, 3><<<gsmall, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K);
-@@ -7466,6 +7486,7 @@ bool ggml_cuda_hc_gate_mix(ggml_backend_cuda_context & ctx, const ggml_tensor *
+@@ -8087,6 +8107,7 @@ bool ggml_cuda_hc_gate_mix(ggml_backend_cuda_context & ctx, const ggml_tensor *
          mmb_routed_kernel<128, 128, 32, 64, 0><<<gbig,   MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K);
          mmb_routed_kernel<128,  32, 32, 16, 0><<<gsmall, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K);
      }
@@ -3402,7 +3405,7 @@ index 1d028f299..e3a9dabd0 100644
  
  void ggml_cuda_mul_mat_id_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
      mmb_fp8_invalidate_tensor(ctx, dst);
-@@ -7534,7 +7555,9 @@ bool ggml_cuda_mmb_supported_glu(const ggml_tensor * gw, const ggml_tensor * uw,
+@@ -8157,7 +8178,9 @@ bool ggml_cuda_mmb_supported_glu(const ggml_tensor * gw, const ggml_tensor * uw,
      return ggml_cuda_mmb_supported_mmid(gw, src1, ids, glu->src[0]) && ggml_cuda_mmb_supported_mmid(uw, src1, ids, glu->src[1]);
  }
  
@@ -3412,7 +3415,7 @@ index 1d028f299..e3a9dabd0 100644
      if (gw->type == GGML_TYPE_Q4_K) {
          mmb_routed_glu_kernel<64, 128, 32, 32, 3><<<gbig,   MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K);
          mmb_routed_glu_kernel<64,  32, 16, 16, 3><<<gsmall, MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K);
-@@ -7590,6 +7613,7 @@ bool ggml_cuda_mmb_supported_glu(const ggml_tensor * gw, const ggml_tensor * uw,
+@@ -8213,6 +8236,7 @@ bool ggml_cuda_mmb_supported_glu(const ggml_tensor * gw, const ggml_tensor * uw,
          mmb_routed_glu_kernel<64, 128, 32, 32, 0><<<gbig,   MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K);
          mmb_routed_glu_kernel<64,  32, 16, 16, 0><<<gsmall, MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K);
      }
@@ -3420,7 +3423,7 @@ index 1d028f299..e3a9dabd0 100644
  
  void ggml_cuda_mul_mat_id_mmb_glu(ggml_backend_cuda_context & ctx, const ggml_tensor * gw, const ggml_tensor * uw, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * glu) {
      mmb_fp8_invalidate_tensor(ctx, glu);
-@@ -7655,6 +7679,7 @@ void ggml_cuda_mmb_shadow_prepare(ggml_backend_cuda_context & ctx, const ggml_te
+@@ -8278,6 +8302,7 @@ void ggml_cuda_mmb_shadow_prepare(ggml_backend_cuda_context & ctx, const ggml_te
          if (!mmb_shadow_q6k() || g_mmb_shadow.count(w->data) > 0) return;
          if (g_mmb_shadow_bytes + bytes > mmb_shadow_cap()) { fprintf(stderr, "MMB_SHADOW cap reached; %s stays Q6_K\n", w->name); return; }
          uint16_t * buf = nullptr;
@@ -3428,7 +3431,7 @@ index 1d028f299..e3a9dabd0 100644
          mmb_dq_q6k_bf16_kernel<<<(unsigned) ((n / 256 + 255) / 256), 256, 0, ctx.stream()>>>((const uint8_t *) w->data, buf, n / 256);
          CUDA_CHECK(cudaGetLastError());
          g_mmb_shadow[w->data] = buf; g_mmb_shadow_bytes += bytes;
-@@ -7667,6 +7692,7 @@ void ggml_cuda_mmb_shadow_prepare(ggml_backend_cuda_context & ctx, const ggml_te
+@@ -8290,6 +8315,7 @@ void ggml_cuda_mmb_shadow_prepare(ggml_backend_cuda_context & ctx, const ggml_te
      if (concat ? g_mmb_shadow_pair.count({w->src[0]->data, w->src[1]->data}) > 0 : g_mmb_shadow.count(w->data) > 0) return;
      if (g_mmb_shadow_bytes + bytes > mmb_shadow_cap()) { static bool warned = false; if (!warned) { fprintf(stderr, "MMB_SHADOW cap reached at %.1f MB; further weights stay IQ4_NL\n", g_mmb_shadow_bytes / 1048576.0); warned = true; } return; }
      uint16_t * buf = nullptr;
@@ -9378,7 +9381,7 @@ index 48d1b082b..f65d1a944 100644
 +
 +void ggml_cuda_router_topk_moe_launch(ggml_backend_cuda_context & ctx, const ggml_cuda_router_topk_launch & L);
 diff --git a/ggml/src/ggml-cuda/unary.cu b/ggml/src/ggml-cuda/unary.cu
-index d582eaf25..e8259f39a 100644
+index d582eaf25..e0b64f600 100644
 --- a/ggml/src/ggml-cuda/unary.cu
 +++ b/ggml/src/ggml-cuda/unary.cu
 @@ -1335,6 +1335,63 @@ int ggml_cuda_scale_unary_try_fuse(ggml_backend_cuda_context & ctx, const ggml_c
@@ -9445,10 +9448,30 @@ index d582eaf25..e8259f39a 100644
  // FFN activation build_relu_clamp + LLM_FFN_RELU_SQR (SCALE -> TANH -> SCALE -> RELU -> SQR) feeding a decode matmul
  // (ggml_cuda_ffn_act_q8_1_try_fuse): softcap_f32's expression, then op_relu_sqr's, stored F32 and quantized to Q8_1 as
  // quantize_q8_1 does (one warp = one 32-block; k is a multiple of 512, so whole blocks and no row padding).
-@@ -1390,3 +1447,110 @@ void ggml_cuda_ffn_act_q8_1(ggml_backend_cuda_context & ctx, const ggml_tensor *
+@@ -1390,3 +1447,130 @@ void ggml_cuda_ffn_act_q8_1(ggml_backend_cuda_context & ctx, const ggml_tensor *
      ggml_cuda_kernel_launch(ffn_act_q8_1_kernel, lp, (const float *) x->data, scale, softcap, (float *) dst->data,
          cached ? nullptr : y, k);
  }
++
++// F32-only variant of the chain above (no Q8_1 side output).
++static __global__ void ffn_act_f32_kernel(const float * x, const float scale, const float softcap, float * dst, const int64_t k) {
++    ggml_cuda_pdl_lc();
++    const int64_t i = (int64_t) blockDim.x*blockIdx.x + threadIdx.x;
++    if (i >= k) {
++        return;
++    }
++    ggml_cuda_pdl_sync();
++    const float v = tanhf(scale * x[i]) * softcap;
++    const float r = fmaxf(v, 0.0f);
++    dst[i] = r * r;
++}
++
++void ggml_cuda_ffn_act_f32(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const float scale, const float softcap,
++        ggml_tensor * dst) {
++    const int64_t k = ggml_nelements(dst);
++    const ggml_cuda_kernel_launch_params lp((dim3) ((k + 255) / 256), (dim3) 256, 0, ctx.stream());
++    ggml_cuda_kernel_launch(ffn_act_f32_kernel, lp, (const float *) x->data, scale, softcap, (float *) dst->data, k);
++}
 +
 +void ggml_cuda_nc_gdn_tail_q8_1(ggml_backend_cuda_context & ctx, const ggml_tensor * o, const ggml_tensor * z,
 +        const ggml_tensor * w, const float eps, ggml_tensor * dst, const ggml_tensor * mm) {
@@ -9557,7 +9580,7 @@ index d582eaf25..e8259f39a 100644
 +        (float *) q_out->data, (float *) k_out->data, (float *) v_out->data, (float *) g_out->data);
 +}
 diff --git a/ggml/src/ggml-cuda/unary.cuh b/ggml/src/ggml-cuda/unary.cuh
-index 693539dca..f0a3d8eb3 100644
+index 693539dca..fea6da1b2 100644
 --- a/ggml/src/ggml-cuda/unary.cuh
 +++ b/ggml/src/ggml-cuda/unary.cuh
 @@ -43,6 +43,8 @@ void ggml_cuda_op_relu(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
@@ -9578,7 +9601,7 @@ index 693539dca..f0a3d8eb3 100644
  
  void ggml_cuda_op_elu(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
  
-@@ -94,6 +98,29 @@ void ggml_cuda_op_xielu(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+@@ -94,6 +98,34 @@ void ggml_cuda_op_xielu(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
  
  void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node);
  
@@ -9601,6 +9624,11 @@ index 693539dca..f0a3d8eb3 100644
 +void ggml_cuda_ffn_act_q8_1(ggml_backend_cuda_context & ctx, const ggml_tensor * x, float scale, float softcap,
 +        ggml_tensor * dst, const ggml_tensor * mm);
 +
++// SCALE -> TANH -> SCALE -> RELU -> SQR (x -> dst) as one F32-only kernel
++// (ggml_cuda_ffn_act_f32_try_fuse)
++void ggml_cuda_ffn_act_f32(ggml_backend_cuda_context & ctx, const ggml_tensor * x, float scale, float softcap,
++        ggml_tensor * dst);
++
 +void ggml_cuda_op_unary_mul_q8_1(ggml_backend_cuda_context & ctx,
 +                                 ggml_tensor * unary_node, ggml_tensor * mul_node,
 +                                 const ggml_tensor * mm, const ggml_tensor * unary_view = nullptr,
@@ -9608,7 +9636,7 @@ index 693539dca..f0a3d8eb3 100644
  
  void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_node, ggml_tensor * sqr_node);
  
-@@ -138,3 +165,8 @@ __device__ __forceinline__ float ggml_cuda_op_glu_single(ggml_glu_op op, float g
+@@ -138,3 +170,8 @@ __device__ __forceinline__ float ggml_cuda_op_glu_single(ggml_glu_op op, float g
              return up * gate;
      }
  }

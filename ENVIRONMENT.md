@@ -445,11 +445,14 @@ tuning knobs for tile/shape selection and cache sizing.  The validated configura
 `LLAMA_HC_GATEMIX`, `LLAMA_HC_RES16`.
 
 On RDNA3/RDNA3_5 the routed MMB path (`GGML_CUDA_MMB_ROUTED`, default on both RDNA3_0 and RDNA3_5) serves only the exact
-per-32 `Q8_1 x IQ4_NL/IQ4_XS` INT8-WMMA GEMM and fused `gate+up+SwiGLU` kernels (r558, A7); every other
-routed weight type stands down to stock MMQ, and `GGML_CUDA_MMB_ROUTED=0` restores stock routed MMQ.  RDNA4 has
-no routed MMB path (the old opt-in BF16 routed kernels were removed at r604, TODO #474).  The
-RDNA3/RDNA3_5 routed descriptor thresholds `GGML_CUDA_MMB_ROUTED_THRESH` / `GGML_CUDA_MMB_GLU_THRESH` default
-to `64`; `GGML_CUDA_MMB_LOG=1` prints `MMB_ROUTED_EXACT_CENSUS` for the exact path.
+per-32 `Q8_1 x IQ4_NL/IQ4_XS` INT8-WMMA GEMM and fused `gate+up+SwiGLU` kernels (r558, A7), plus on **RDNA3.5 only**
+since r621 the exact per-32 routed `MXFP4` path (`mmb_routed_exact_gemm_kernel` WTYPE 2: doubled-E2M1 LUT,
+per-32 E8M0 weight scales, `Q8_1 x MXFP4` INT8-WMMA); every other routed weight type stands down to stock
+MMQ, and `GGML_CUDA_MMB_ROUTED=0` restores stock routed MMQ.  RDNA4 has no routed MMB path (the old opt-in BF16
+routed kernels were removed at r604, TODO #474).  The RDNA3/RDNA3_5 routed descriptor thresholds
+`GGML_CUDA_MMB_ROUTED_THRESH` / `GGML_CUDA_MMB_GLU_THRESH` default to `64`; `GGML_CUDA_MMB_LOG=1` prints
+`MMB_ROUTED_EXACT_CENSUS` for the exact path.  The dense k-quant exact path and the fused FFN activation/Q8_1
+cache are in §10.10.
 
 The per-arch policy (defaults, weight-type sets, the dense flag) is resolved **per device** from the cc of the
 device the kernel runs on, and every accessor is per device — that is what makes a mixed-arch box behave (MMB
@@ -704,6 +707,41 @@ chain) into one kernel launch.  `LLAMA_HC_GATEMIX=0` is the kill-switch; the mod
 
 *The teardown `hc_gate_mix:` census, debug switch (`LLAMA_HC_GATEMIX_DEBUG=1`), and long-prompt gate arm are in
 [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §10.10.*
+
+### 10.10 Dense exact k-quants, routed MXFP4 and fused FFN activation — RDNA3.5 (r621, default ON, exact)
+
+**On by default on RDNA3.5 (`gfx1150`/`gfx1151`) only; exact arithmetic, no new block.**  Three additions ride on
+blocks `0006`/`0007`/`0012`/`0016`:
+
+* **Dense Q4_K/Q5_K/Q6_K exact per-32 INT8-WMMA** (`mmb_kquant_exact_gemm_kernel`, RDNA3.5): reads the native
+  k-quant blocks directly through the gfx11 16-byte WMMA fragment, caches the exact per-32 `Q8_1` activation
+  (`DS4` for Q4_K/Q5_K, `D4` for Q6_K), and replaces stock MMQ on the shapes where MMQ is the stock path.
+  **Q6_K is admitted only at `T <= 256`**: above 256 rows `ggml_cuda_should_use_mmq` routes Q6_K to the
+  higher-precision dequant + rocBLAS path on RDNA3_5, and the per-32 INT8-WMMA arm is a lossy family switch
+  there (measured mean KLD `0.003378` / same-top-p `96.814 %` on Q4_K_M at `-ub 2048`, below the 98 % default-on
+  floor), so stock rocBLAS keeps the large-T Q6_K path.  Q4_K/Q5_K stay on MMQ at every width, so their path is
+  exact all the way up.  Measured here (`Qwen3.5-9B-Q6_K`, `ctx 512/chunks 8/ub 256`, `ROCBLAS_USE_HIPBLASLT=0`):
+  KLD **0.000000 / 100.000 %** vs `GGML_CUDA_MMB_KQUANT_I8=0`; `Q4_K_M` at `ub 2048` pinned
+  `MOE_EXPERT_HEATMAP=load`: **-0.000012 / 100.000 %** (the gate's NemoChonk quantisation floor; see §10.11 of
+  `DIAGNOSTIC.md`).  `llama-bench` same-build A/B: Q4_K_M pp512/pp2048 **+7.0 % / +9.5 %**, decode +0.6 %.
+* **Routed MXFP4 exact per-32 INT8-WMMA** (block `0006` kernel/predicates + `0012` eligibility/launch): `MXFP4`
+  expert tables on RDNA3.5 join the routed `IQ4_NL/IQ4_XS` exact path (`GGML_CUDA_MMB_ROUTED` stays the switch).
+  NemoChonk original MXFP4 prefill `pp512/pp2048` **+11.3 % / +15.2 %**, decode +0.4 % (same-build A/B).
+* **Fused FFN activation** (`SCALE -> TANH -> SCALE -> RELU -> SQR`): `ffn_act_f32_kernel` (F32-only chain) and
+  `mmb_ffn_act_q8_1_kernel` (same chain plus the downstream matmul's per-32 `Q8_1` activation cache; it skips
+  the F32 output when that matmul is the sole reader).  `GGML_CUDA_MMB_FFN_ACT_Q8_1=0` falls back to the F32-only
+  fused kernel, and `GGML_CUDA_FFN_ACT_F32=0` restores the separate softcap/ReLU/SQR launches.  Default == all
+  kill-switches-off greedy text on original MXFP4, Q4_K_M, Q5_K_M and Q6_K; prefill-logit A/B **-0.000000 /
+  100.000 %** on original MXFP4 and -0.000012 / 100.000 % on Q4_K_M (the MoE floor above).
+
+| variable | default | class | what it does |
+|---|---|---|---|
+| `GGML_CUDA_MMB_KQUANT_I8` | **`1` (on)** | kill-switch (default-on) | `=0` disables the dense Q4_K/Q5_K/Q6_K exact per-32 INT8-WMMA arm and restores the stock path (MMQ where stock uses it, rocBLAS for large-T Q6_K). |
+| `GGML_CUDA_MMB_KQUANT_I8_MIN_T` | **`128`** | tuning | Minimum token rows `T` admitted to the dense k-quant arm.  Values `< 1` clamp to 128.  Q6_K additionally requires `T <= 256` (the RDNA3.5 stock-MMQ cutoff) regardless of this value. |
+| `GGML_CUDA_MMB_FFN_ACT_Q8_1` | **`1` (on)** | kill-switch (default-on) | `=0` disables the fused activation + downstream per-32 `Q8_1` cache helper and leaves the F32-only `ffn_act_f32` fusion (when `GGML_CUDA_FFN_ACT_F32=1`) or the stock chain. |
+| `GGML_CUDA_FFN_ACT_F32` | **`1` (on)** | kill-switch (default-on) | Enables the fused F32 `SCALE -> TANH -> SCALE -> RELU -> SQR` activation kernel when the `Q8_1` helper declines (or is disabled); `=0` restores the separate softcap and ReLU/SQR kernels. |
+
+*The kill-switch order, debug line and gate coverage are in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §10.11.*
 
 ---
 

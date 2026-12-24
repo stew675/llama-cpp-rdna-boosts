@@ -54,6 +54,61 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261224.001 amendment (r621): RDNA3.5 dense exact k-quant Q4_K/Q5_K/Q6_K INT8-WMMA, routed MXFP4 exact, and fused FFN activation/Q8_1 cache (`0006` + `0007` + `0012` + `0016`)
+
+**What it carries.**  Internal RDNA3.5 (`gfx1151`, `GGML_CUDA_CC_IS_RDNA3_5`) optimization pass; no external
+contribution, no new block, no renumbering.  (1) **Dense exact per-32 INT8-WMMA k-quant GEMM** on RDNA3.5:
+`mmb_kquant_i8_supported_mm` / `mmb_kquant_i8_enabled` / `mmb_kquant_i8_min_t`
+(`GGML_CUDA_MMB_KQUANT_I8` default ON, `GGML_CUDA_MMB_KQUANT_I8_MIN_T` default 128), `mmb_kquant_quant_act_kernel`
+(DS4 for Q4_K/Q5_K, D4 for Q6_K), `mmb_kquant_exact_gemm_kernel<QT>` and
+`mmb_dense_kquant_i8_launch[_t]`, wired into `ggml_cuda_mul_mat_mmb` / `ggml_cuda_mmb_supported_mm`; Q4_K/Q5_K
+read native k-quant blocks and use the gfx11 16-byte WMMA fragment.  **Q6_K is admitted only for `T <= 256`**:
+above 256 rows `ggml_cuda_should_use_mmq()` sends RDNA3_5 Q6_K to the higher-precision dequant + rocBLAS family,
+and the per-32 INT8 arithmetic there is a lossy family switch (measured mean KLD `0.003378` / same-top-p
+`96.814 %` on Q4_K_M at `-ub 2048`, below the 98 % default-on floor), so stock rocBLAS keeps the large-T Q6_K
+path and the default stays exact.  (2) **Routed MXFP4 exact INT8-WMMA**: `mmb_routed_exact_gemm_kernel` WTYPE 2
+(doubled-E2M1 LUT, per-32 E8M0 weight scales), `mmb_routed_exact_census_t` MXFP4 counters, and the RDNA3.5-only
+MXFP4 eligibility edits in `mmb_routed_weight_ok` / `ggml_cuda_mmb_supported_mmid` and the
+`mmb_routed_exact_gemm_launch` MXFP4 branch (existing `GGML_CUDA_MMB_ROUTED` switch; IQ4_NL/IQ4_XS unchanged on
+RDNA3).  (3) **Fused FFN activation**: `ffn_act_f32_kernel` / `ggml_cuda_ffn_act_f32` in `unary.cu`/`unary.cuh`
+(`GGML_CUDA_FFN_ACT_F32` default ON), `mmb_ffn_act_q8_1_kernel<DS4>` / `mmb_ffn_act_q8_1_impl` /
+`ggml_cuda_mmb_ffn_act_q8_1` in `mmb.cu`/`mmb.cuh` (`GGML_CUDA_MMB_FFN_ACT_Q8_1` default ON) which computes
+`SCALE -> TANH -> SCALE -> RELU -> SQR`, writes the downstream matmul's per-32 `Q8_1` cache and elides the F32
+output when that matmul is its sole data consumer, and the RDNA3.5-scoped `ggml_cuda_ffn_act_f32_try_fuse` matcher
+plus dispatcher hook in `ggml-cuda-try-fuse.cu`.  All new code is gated to RDNA3.5 at runtime; RDNA3_0/RDNA4 are
+out of scope (`TODO` #496).
+
+**Placement.**  `0006`: `mmb.cu` dense k-quant/routed MXFP4/FFN q8_1 kernels+predicates, `mmb.cuh` declaration,
+`unary.cu` `ffn_act_f32_kernel`/`ggml_cuda_ffn_act_f32`; `0007`: `unary.cuh` declaration; `0012`: the
+`mmb.cu` `mmb_routed_weight_ok`/`supported_mmid` MXFP4 eligibility and `mmb_routed_exact_gemm_launch` branch;
+`0016`: `ggml-cuda-try-fuse.cu` matcher + dispatcher hook (the file's last official toucher).  Block commit
+messages record r621 and the Q6_K cutoff finding; no block added, renumbered or retired.  Closure 4 within
+ratchet 32 (unchanged), block syntax 63, rung reconciliation 0 unexplained / 4 new env vars, hub churn 0, credit
+0 debt.
+
+**Evidence (Linux gfx1151 / ROCm 10.2, tree `8746dfea1a345ae7570a31962d75c3b7a3eabad2`, derived tip `e2a313ac7`;
+full record `benchmarks/2026-12-24-r621-gfx1151-nemochonk.md`).**  Same-build `llama-bench` A/B (`-b 2048 -ub 2048
+-p 512,2048 -n 128 -r 2`, pins `ROCBLAS_USE_HIPBLASLT=0 MOE_EXPERT_HEATMAP=load`): original MXFP4
+pp512/pp2048 940.88 -> **1046.78** (+11.3 %) / 1044.65 -> **1203.04** (+15.2 %), tg128 31.66 -> 31.79; Q4_K_M
+pp512/pp2048 894.83 -> **957.65** (+7.0 %) / 1016.97 -> **1113.85** (+9.5 %), tg128 41.35 -> 41.61.  Greedy
+default == all kill-switches off on original MXFP4 `847 chars sha=1d65b29149ae`, Q4_K_M `844 chars
+sha=9ee6d8649b13`, Q5_K_M `798 chars sha=b6b73e1f2ff6`, Q6_K `851 chars sha=7edaed14a553`.  Prefill-logit:
+canonical `Qwen3.8-27B-Q8_0` PASS `0.000654 / 98.833 %` (pre-existing base); original MXFP4 vs
+`GGML_CUDA_MMB_ROUTED=0` **-0.000000 / 100.000 %** (base PPL 6.4123), vs
+`GGML_CUDA_MMB_FFN_ACT_Q8_1=0 GGML_CUDA_FFN_ACT_F32=0` **-0.000000 / 100.000 %**; Q4_K_M vs
+`GGML_CUDA_MMB_KQUANT_I8=0` and vs the FFN pair off **-0.000012 / 100.000 %** each (base PPL 6.4721; this is the
+NemoChonk MoE gate's logit-file floor — identical arms read the same); `Qwen3.5-9B-Q6_K` at `-ub 256` vs
+`GGML_CUDA_MMB_KQUANT_I8=0` **0.000000 / 100.000 %** (base PPL 8.4679).  The same 9B Q6_K point at `-ub 2048`
+reads `0.001046 / 98.382 %` and Q4_K_M `-ub 2048` reads `0.003378 / 96.814 %` when Q6_K is NOT capped — the
+family-switch finding that set the `T <= 256` admission.  Validation: `validate-set.sh` PASS (strict 21/21, tree
+match, closure 4 within ratchet 32, syntax 63, rung 0 unexplained / 4 new, hub churn 0, credit 0 debt, check 14
+OK); whole-set `all` build rc 0; `check-shlib-symbols.sh` 16/16; `check-gen-docs.sh` OK; `check-offline-tests.sh`
+PASS (4 environment-exempt); `check-windows-portability.sh` / `check-windows-paths.sh` / system-headers /
+macro-brace / tree-hygiene clean; `test-backend-ops -o MUL_MAT` **3268/3268**, `-o MUL_MAT_ID` **1793/1793**;
+`check-numeric-policy.py` OK (23 rows); GPU journal clean.  `gate-nemochonk-tensor-split.sh` (gate 74) is
+RDNA4/multi-RDNA4-only and not runnable on this single gfx1151 box; RDNA3_0/RDNA4 validation is `TODO` #496.
+Release `v20-6a72ead81-r621` prepared; record `WORKLOG.md` 261224.001; `INVARIANTS.md` r621.
+
 ### 261223.032 amendment (r620, contributor PR #625, register @briansp2020): unified-KV solo compaction's already-compact fast path and restore-side derived-pool invalidation (`0012`)
 
 **What it carries.**  Contributor PR #625 (`@briansp2020`, base r618, folded on the r619 tree; submission archived under `archive/work/pr-625-kv-park-compact-r618/`).  `llama_kv_cells::seq_is_compact(seq_id, n)` checks in one pass over the cell arrays that cells `[0, n)` hold that sequence alone in strictly increasing position order (the layout `seq_compact()` produces); `llama_kv_cache::can_compact()` / `seq_compact()` return early on that layout and the hybrid indexer's `attn_idx_in_step()` compares the two caches' positions directly when both are compact (any other layout takes the existing `std::set` walks).  When both the attention and indexer caches are already compact the hybrid `seq_compact()` returns before `mem_idx_stale_set(-1, 0)` / `pool_invalidate_all()`: nothing moved, so the pool layout and derived indexer rows stay valid (the old code regrouped the pool and refilled each derived layer from row 0 once per request).  Because that launch-time drop also masked a restore, `llama_memory_hybrid_idx::state_read()` now calls `pool_invalidate_all()` itself whenever it rewrites cells.  No new env var, option or block; no arithmetic change.
