@@ -684,6 +684,11 @@ elif grep -qE 'pinned bounce ring \(shared per device.* [1-9][0-9]* reuses' "$KE
     # That is the intended `table_has_fill_source_locked` behaviour (a latched tier keeps what it owns); the
     # latch line above and the pre-latch pool fills below are the non-vacuity checks.
     ok "pinlate: 0 FAILED fills after the latch -- the shared bounce ring's pre-latch entries served the rest"
+elif gt0 "$pl"; then
+    # Per-table ring (MOE_HOST_POOL_SHARED_BOUNCE=0): remaining fills can be served from pool slots that were
+    # already resident before the refusal, so no slot fill has to fail after the latch even though the latch
+    # line fired and the pre-latch pool served fills.  Those two checks above are the non-vacuity proof.
+    ok "pinlate: 0 FAILED fills after the latch -- the pre-latch pool served the remaining fills ($pl)"
 else
     fail "pinlate: no FAILED fills in the census and no shared bounce-ring reuse after the latch (vacuous)"
 fi

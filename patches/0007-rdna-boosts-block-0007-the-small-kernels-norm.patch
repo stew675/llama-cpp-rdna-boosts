@@ -1,4 +1,4 @@
-From 1ecd1ad9b3cba368211fbdb8d588c73964c4059d Mon Sep 17 00:00:00 2001
+From a5be111c8d4a31cba568ed2a3d9168992e93e8c0 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:48 -0600
 Subject: [PATCH 07/20] rdna-boosts: block 0007: the small kernels: norm,
@@ -4117,7 +4117,7 @@ index 000000000..d280aa37b
 +#undef MMVQ_KSPLIT_BLOCK_X_DEFAULT
 +#endif
 diff --git a/ggml/src/ggml-cuda/mmvq-moe.cu b/ggml/src/ggml-cuda/mmvq-moe.cu
-index 35b664ba9..485c2dbd9 100644
+index 565192e52..be8e662d3 100644
 --- a/ggml/src/ggml-cuda/mmvq-moe.cu
 +++ b/ggml/src/ggml-cuda/mmvq-moe.cu
 @@ -23,13 +23,18 @@
@@ -4147,7 +4147,7 @@ index 35b664ba9..485c2dbd9 100644
      const float * x_bias     = nullptr;
      const float * gate_bias  = nullptr;
      const float * x_scale    = nullptr;
-@@ -111,12 +117,14 @@ static __global__ void mul_mat_vec_q_moe(
+@@ -127,6 +133,7 @@ static __global__ void mul_mat_vec_q_moe(
      // uses the host pitch.  The default (cold_base == nullptr, n_res_cold == 0) leaves the resident-only
      // 1a contract untouched.
      const bool     cold      = !shared_expert && cold_base != nullptr && channel_x_raw >= n_res_cold;
@@ -4155,14 +4155,15 @@ index 35b664ba9..485c2dbd9 100644
      const uint32_t channel_x = shared_expert ? 0u : (cold ? (channel_x_raw - n_res_cold) : channel_x_raw);
      const uint32_t stride_channel_x_use = cold ? cold_channel_stride : stride_channel_x;
      const uint32_t stride_row_x_use     = (cold && cold_row_stride != 0) ? cold_row_stride : stride_row_x;
-     // The fused gate lane is a SEPARATE expert table with its own host geometry (same raw routing id,
-     // but its own slot count and pinned host master), so resolve it independently of the up lane.
-     const bool     gate_cold        = !shared_expert && cold_gate_base != nullptr && channel_x_raw >= cold_gate_n_res;
+@@ -134,6 +141,7 @@ static __global__ void mul_mat_vec_q_moe(
+     // geometry, so resolve it independently of the up lane.
+     const uint32_t gate_channel_x_raw = (uint32_t) raw_gate_id;
+     const bool     gate_cold        = !shared_expert && cold_gate_base != nullptr && gate_channel_x_raw >= cold_gate_n_res;
 +    const void *   vgate_use        = gate_cold ? cold_gate_base : vgate;
-     const uint32_t gate_channel_x   = shared_expert ? 0u : (gate_cold ? (channel_x_raw - cold_gate_n_res) : channel_x_raw);
+     const uint32_t gate_channel_x   = shared_expert ? 0u : (gate_cold ? (gate_channel_x_raw - cold_gate_n_res) : gate_channel_x_raw);
      const uint32_t gate_channel_x_st = gate_cold ? cold_gate_channel_stride : stride_channel_x;
      const uint32_t gate_row_x_st     = (gate_cold && cold_gate_row_stride != 0) ? cold_gate_row_stride : stride_row_x;
-@@ -388,6 +396,7 @@ static __global__ void mul_mat_vec_q_moe(
+@@ -405,6 +413,7 @@ static __global__ void mul_mat_vec_q_moe(
  
  template <ggml_type type>
  void mul_mat_vec_q_moe_launch(
@@ -4170,7 +4171,7 @@ index 35b664ba9..485c2dbd9 100644
          const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t nrows_x,
          const uint32_t stride_row_x, const uint32_t stride_col_y, const uint32_t stride_col_dst,
          const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
-@@ -400,8 +409,11 @@ void mul_mat_vec_q_moe_launch(
+@@ -417,8 +426,11 @@ void mul_mat_vec_q_moe_launch(
      // kernel.  The default lookup misses and the kernel gets (nullptr, 0, 0, 0): the resident-only 1a
      // contract, unchanged.  The fused gate lane is a different table/arena, so resolve its cold geometry
      // too (without it the fused kernel would index the compact gate arena with a cold (host) expert id).
@@ -4179,10 +4180,10 @@ index 35b664ba9..485c2dbd9 100644
 +    void *  cold_gate_base     = nullptr;
      int64_t cold_gate_n_res    = 0;
 +        (void) moe_cache_get_cold(vx, &cold_base, &n_res_cold, &cold_channel_bytes, &cold_row_bytes);
-         if (cold_base != nullptr && fusion.gate != nullptr) {
+         if (fusion.gate != nullptr) {
              (void) moe_cache_get_cold(fusion.gate, &cold_gate_base, &cold_gate_n_res,
                                        &cold_gate_channel_bytes, &cold_gate_row_bytes);
-@@ -519,8 +531,11 @@ void mul_mat_vec_q_moe_launch(
+@@ -537,8 +549,11 @@ void mul_mat_vec_q_moe_launch(
  // The dense dispatch (mmvq.cu) instantiates the surrounding per-type switch, so every
  // type it can reach must have its MoE launch specialization available here.
  #define GGML_CUDA_MMVQ_MOE_INSTANTIATE(TYPE) \

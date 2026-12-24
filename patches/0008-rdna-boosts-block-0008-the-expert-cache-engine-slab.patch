@@ -1,4 +1,4 @@
-From 518c1a390f917732f226a1502a764a96658cfbf7 Mon Sep 17 00:00:00 2001
+From 294d4477c30258285a921d8af89ec301a0650d72 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:49 -0600
 Subject: [PATCH 08/20] rdna-boosts: block 0008: the expert-cache engine: slab
@@ -38,8 +38,9 @@ Co-authored-by: yikuaier <445078388@qq.com>
  ggml/src/ggml-cuda/mmvq-moe.cu                |     3 +
  ggml/src/ggml-cuda/moe-arena-fit-plan.h       |   368 +
  ggml/src/ggml-cuda/moe-expert-cache-plan.h    |  1091 ++
- ggml/src/ggml-cuda/moe-expert-cache.cu        | 13600 ++++++++++++++++
- ggml/src/ggml-cuda/moe-expert-cache.h         |   322 +
+ ggml/src/ggml-cuda/moe-expert-cache.cu        | 13670 ++++++++++++++++
+ ggml/src/ggml-cuda/moe-expert-cache.h         |   334 +
+ ggml/src/ggml-cuda/moe-glu-fuse.h             |    85 +
  ggml/src/ggml-cuda/topk-moe.cu                |     1 +
  ggml/src/ggml-hip/CMakeLists.txt              |     1 +
  ggml/src/ggml-rpc/ggml-rpc.cpp                |     9 +
@@ -50,9 +51,10 @@ Co-authored-by: yikuaier <445078388@qq.com>
  tests/CMakeLists.txt                          |     1 +
  tests/test-moe-cache-plan.cpp                 |  1109 ++
  tools/llama-bench/llama-bench.cpp             |     1 +
- 29 files changed, 17659 insertions(+), 1 deletion(-)
+ 30 files changed, 17826 insertions(+), 1 deletion(-)
  create mode 100644 ggml/src/ggml-cuda/moe-arena-fit-plan.h
  create mode 100644 ggml/src/ggml-cuda/moe-expert-cache-plan.h
+ create mode 100644 ggml/src/ggml-cuda/moe-glu-fuse.h
  create mode 100644 src/llama-expert-gtt.cpp
  create mode 100644 tests/test-moe-cache-plan.cpp
 
@@ -1755,7 +1757,7 @@ index 7ed002a0d..d043cb1fd 100644
  #include "mmq-moe-kq.cuh"
  
 diff --git a/ggml/src/ggml-cuda/mmvq-moe.cu b/ggml/src/ggml-cuda/mmvq-moe.cu
-index 485c2dbd9..1b7e348eb 100644
+index be8e662d3..c519beb53 100644
 --- a/ggml/src/ggml-cuda/mmvq-moe.cu
 +++ b/ggml/src/ggml-cuda/mmvq-moe.cu
 @@ -6,6 +6,7 @@
@@ -1766,20 +1768,20 @@ index 485c2dbd9..1b7e348eb 100644
  #include "unary.cuh"
  #include "vecdotq.cuh"
  
-@@ -413,11 +414,13 @@ void mul_mat_vec_q_moe_launch(
+@@ -430,11 +431,13 @@ void mul_mat_vec_q_moe_launch(
      int64_t n_res_cold = 0;
      void *  cold_gate_base     = nullptr;
      int64_t cold_gate_n_res    = 0;
 +    if (moe_cache_enabled()) {
          (void) moe_cache_get_cold(vx, &cold_base, &n_res_cold, &cold_channel_bytes, &cold_row_bytes);
-         if (cold_base != nullptr && fusion.gate != nullptr) {
+         if (fusion.gate != nullptr) {
              (void) moe_cache_get_cold(fusion.gate, &cold_gate_base, &cold_gate_n_res,
                                        &cold_gate_channel_bytes, &cold_gate_row_bytes);
          }
 +    }
+     GGML_ASSERT(fusion.gate == nullptr || fusion.gate_ids != nullptr);
      // The kernel indexes in type-block units; the cold geometry is reported in bytes.
      const uint32_t cold_channel_stride      = cold_channel_bytes      > 0 ? (uint32_t) (cold_channel_bytes      / ts) : 0;
-     const uint32_t cold_row_stride          = cold_row_bytes          > 0 ? (uint32_t) (cold_row_bytes          / ts) : 0;
 diff --git a/ggml/src/ggml-cuda/moe-arena-fit-plan.h b/ggml/src/ggml-cuda/moe-arena-fit-plan.h
 new file mode 100644
 index 000000000..515c6d0a2
@@ -3252,10 +3254,10 @@ index 000000000..f91dcc1f5
 +    return res;
 +}
 diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
-index de9a3f300..7edc3c5c0 100644
+index de9a3f300..7f28dfe3f 100644
 --- a/ggml/src/ggml-cuda/moe-expert-cache.cu
 +++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
-@@ -1,50 +1,9237 @@
+@@ -1,50 +1,9238 @@
 +#include "common-context.cuh"
 +// wip/moe-expert-cache — Phase 1a foundation.  See moe-expert-cache.h for the contract.
 +
@@ -3264,6 +3266,7 @@ index de9a3f300..7edc3c5c0 100644
 +#include "ggml-cuda-moe-cache-hooks.cuh"   // wip/flash-next-prefill: ggml_cuda_device_h2d_gbps()
 +#include "gtt-expert-store.cuh"
 +#include "ggml-cuda-vmm.h"
++#include "moe-glu-fuse.h"
 +
 +#include "common.cuh"
 +#include "common-rdna-host.cuh"
@@ -12493,7 +12496,7 @@ index de9a3f300..7edc3c5c0 100644
  void moe_cache_set_host_pool(bool on) {
      // Enable the bounded host pool for the table's host experts that stay in the read-only model mapping
      // (the not-fitting band of `-lme auto`, i.e. the historical `--host-experts pool`).  The loader calls
-@@ -56,13 +9243,4426 @@ void moe_cache_set_host_pool(bool on) {
+@@ -56,13 +9244,4495 @@ void moe_cache_set_host_pool(bool on) {
      // already resolved the pool from the environment, so re-resolve it here.  Without this the pool stayed
      // off (parse_env had run with no request) and every hole fell back to the per-table bounce ring --
      // measured 37.4 t/s decode at 2 devices against the pool's 51.5.
@@ -15980,7 +15983,8 @@ index de9a3f300..7edc3c5c0 100644
 +moe_cache_serve_status moe_cache_fusion_serve(const ggml_tensor * op, const ggml_tensor * src0,
 +                                             const ggml_tensor * gate, const ggml_tensor * ids,
 +                                             int device, void * stream,
-+                                             ggml_tensor * src0_cpy, ggml_tensor * ids_cpy, ggml_tensor * gate_cpy) {
++                                             ggml_tensor * src0_cpy, ggml_tensor * ids_cpy, ggml_tensor * gate_cpy,
++                                             ggml_tensor * gate_ids_cpy) {
 +        return MOE_CACHE_SERVE_NONE;
 +    }
 +    const auto lane_serves = [&](const ggml_tensor * w) -> bool {
@@ -15990,7 +15994,7 @@ index de9a3f300..7edc3c5c0 100644
 +            return false;
 +        }
 +        // The same routing-shape check the per-op consumer applies before it reads a remap.
-+        return rm == nullptr || (nu == ids->ne[0] && nt == ids->ne[1]);
++        return moe_glu_shape_ok(rm != nullptr, nu, nt, ids->ne[0], ids->ne[1]);
 +    };
 +    // A gate-less caller has ONE lane -- the decode down fold, the single-lane routed bias/scale folds and the
 +    // RDNA3_5 swiglu->down fold all pass `gate == nullptr` -- so `gate_ok` must follow `up_ok` there.  Read as
@@ -15999,7 +16003,8 @@ index de9a3f300..7edc3c5c0 100644
 +    // staged, i.e. its kernel set was a function of residency (issue #332, the same impurity TODO #327 removes).
 +    const bool up_ok   = lane_serves(src0);
 +    const bool gate_ok = gate == nullptr ? up_ok : lane_serves(gate);
-+    if (!up_ok && !gate_ok) {
++    const moe_glu_serve_action action = moe_glu_serve_classify(gate != nullptr, up_ok, gate_ok);
++    if (action == MOE_GLU_SERVE_STAGED) {
 +        // STAGED: the fused launch reads the scheduler's copies.  A take-over promise can still be outstanding
 +        // for a lane whose arena the slab took between the hook and this query (TODO #335/#336), and a fused
 +        // launch never passes the per-op dispatch that repairs it -- so re-fill each staged lane HERE, once, and
@@ -16011,12 +16016,12 @@ index de9a3f300..7edc3c5c0 100644
 +        }
 +        return MOE_CACHE_SERVE_NONE;   // staged: the scheduler's copies are what every fused lane reads
 +    }
-+    if (!up_ok || !gate_ok) {
++    if (action == MOE_GLU_SERVE_MIXED) {
 +        return MOE_CACHE_SERVE_MIXED;  // one lane in the arena and one on a copy the scheduler may not have filled
 +    }
 +    // Both lanes are served: build the shallow arena/remap copies.  The redirect re-resolves under the
 +    // lock, so a table that flips unserveable in between lands as MIXED (the caller stands down).
-+    if (!moe_cache_redirect_fused(op, src0, gate, ids, device, stream, src0_cpy, ids_cpy, gate_cpy)) {
++    if (!moe_cache_redirect_fused(op, src0, gate, ids, device, stream, src0_cpy, ids_cpy, gate_cpy, gate_ids_cpy)) {
 +        return MOE_CACHE_SERVE_MIXED;
 +    }
 +    return MOE_CACHE_SERVE_IN_PLACE;
@@ -16039,14 +16044,10 @@ index de9a3f300..7edc3c5c0 100644
 +    return status;
 +}
 +
-+// Per-table fusion-guard query (wip/moe-verify-fusions OPEN 2).  Mirrors `moe_cache_take_over`'s
-+// `identity` decision for THIS table, with no side effects, so the fusion guard and the scheduler
-+// take-over agree per table instead of on the whole-graph `moe_cache_has_arena()`.
-+bool moe_cache_table_serves(const ggml_tensor * op, const ggml_tensor * weight, int device) {
-+    if (!g_enabled || weight == nullptr) {
-+        return false;
++static int moe_cache_table_resolve_locked(const ggml_tensor * op, const ggml_tensor * weight, int device) {
++    if (weight == nullptr) {
++        return -1;
 +    }
-+    std::lock_guard<std::mutex> lock(g_mutex);
 +    int id = alias_find_checked(weight, device, op != nullptr ? name_layer(op) : -1);
 +    if (id < 0 && op != nullptr && weight->buffer != nullptr) {
 +        const int layer = name_layer(op);
@@ -16055,10 +16056,74 @@ index de9a3f300..7edc3c5c0 100644
 +            id = sit->second;
 +        }
 +    }
++        return -1;
++    }
++    return id;
++}
++
++static bool moe_cache_nonid_glu_enabled() {
++    static const bool on = [] {
++        const char * e = getenv("GGML_CUDA_MOE_NONID_GLU");
++        return moe_glu_nonid_env_on(e);
++    }();
++    return on;
++}
++
++// Per-table identity query.  Mirrors `moe_cache_take_over`'s identity decision for THIS table, with
++// no side effects.  P7b and graph-capture guards require identity because an uncopied host master can
++// only be served by the identity arena.
++bool moe_cache_table_serves(const ggml_tensor * op, const ggml_tensor * weight, int device) {
++    if (!g_enabled || weight == nullptr) {
++        return false;
++    }
++    std::lock_guard<std::mutex> lock(g_mutex);
++    const int id = moe_cache_table_resolve_locked(op, weight, device);
++    if (id < 0) {
 +        return false;
 +    }
 +    const table_t & t = g_tables[id];
 +    return t.identity && t.arena != nullptr && t.slots >= t.n_experts;
++}
++
++// Per-table decode fusion query.  Accepts an identity table, or a non-identity table whose slot
++// remap is published for this routing.  The non-identity arm is disabled by GGML_CUDA_MOE_NONID_GLU=0.
++bool moe_cache_table_fusion_serves(const ggml_tensor * op, const ggml_tensor * weight, int device) {
++    if (!g_enabled || weight == nullptr) {
++        return false;
++    }
++    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
++        return false;
++    }
++    std::lock_guard<std::mutex> lock(g_mutex);
++    const int id = moe_cache_table_resolve_locked(op, weight, device);
++    if (id < 0) {
++        return false;
++    }
++    const table_t & t = g_tables[id];
++    moe_glu_table_view v;
++    v.fill_failed     = t.fill_failed;
++    v.need_full       = t.need_full;
++    v.identity        = t.identity;
++    v.has_arena       = t.arena != nullptr;
++    v.has_remap       = t.remap_dev != nullptr;
++    v.raw_host_master = !g_gtt_arena && weight->data != nullptr && weight->data == t.host;
++    v.slots           = t.slots;
++    v.n_experts       = t.n_experts;
++    v.remap_n_used    = t.remap_n_used;
++    v.remap_n_tok     = t.remap_n_tok;
++    if (moe_glu_identity_serves(v)) {
++        return true;
++    }
++    // moe_cache_max_tok_dev(device) is the per-device form of the decode band macro
++    // MOE_EXPERT_CACHE_MAX_TOK (moe_cache_max_tok(), current device).  They agree whenever the
++    // caller's device is current; using the explicit device here fails safe (stand-down) if a
++    // graph is planned while another device is current, rather than admitting a wider band.
++    if (op == nullptr || op->op != GGML_OP_MUL_MAT_ID || op->src[2] == nullptr ||
++        op->ne[2] > moe_cache_max_tok_dev(device)) {
++        return false;
++    }
++    const ggml_tensor * ids = op->src[2];
++    return moe_glu_table_fusable(v, ids->ne[0], ids->ne[1], moe_cache_nonid_glu_enabled());
 +}
 +
 +// Caller holds `g_mutex`.  The single identity decision shared by `moe_cache_take_over` (which acts on it)
@@ -16138,7 +16203,8 @@ index de9a3f300..7edc3c5c0 100644
 +
 +bool moe_cache_redirect_fused(const ggml_tensor * op, const ggml_tensor * src0, const ggml_tensor * gate,
 +                              const ggml_tensor * ids, int device, void * stream,
-+                              ggml_tensor * src0_cpy, ggml_tensor * ids_cpy, ggml_tensor * gate_cpy) {
++                              ggml_tensor * src0_cpy, ggml_tensor * ids_cpy, ggml_tensor * gate_cpy,
++                              ggml_tensor * gate_ids_cpy) {
 +    if (!g_enabled || ids == nullptr || src0 == nullptr) {
 +        return false;
 +    }
@@ -16160,26 +16226,32 @@ index de9a3f300..7edc3c5c0 100644
 +        }
 +        gate_arena = ga;
 +    }
-+    // remap == nullptr is the identity fast path: the raw routing ids already index the arena.
-+    if (remap != nullptr && (nu != ids->ne[0] || nt != ids->ne[1])) {
++    const bool up_has_remap   = remap != nullptr;
++    const bool gate_has_remap = gate_ok && gr != nullptr;
++    if (!moe_glu_redirect_ok(up_has_remap, gate_has_remap, gate != nullptr, gate_ids_cpy != nullptr,
++                             nu, nt, gnu, gnt, ids->ne[0], ids->ne[1])) {
 +        return false;
-+    }
-+    // A gate remap must match the up shape (both lanes read the same routing).
-+    if (gate_ok && gr != nullptr && (gnu != nu || gnt != nt)) {
-+        return false;   // never leave one lane redirected and the other reading a stale copy
 +    }
 +    // Both lanes committed to IN_PLACE under the same lock: consume their promises and tally hits now.
 +    *src0_cpy = *src0;
 +    src0_cpy->data   = arena;
 +    src0_cpy->buffer = nullptr;
 +    *ids_cpy = *ids;
-+    if (remap != nullptr) {
++    if (up_has_remap) {
 +        ids_cpy->data  = remap;
 +        ids_cpy->nb[0] = sizeof(int32_t);
 +    if (gate != nullptr) {
 +        *gate_cpy = *gate;
 +        gate_cpy->data   = gate_arena;
 +        gate_cpy->buffer = nullptr;
++        if (gate_ids_cpy != nullptr) {
++            *gate_ids_cpy = *ids;
++            if (gate_has_remap) {
++                gate_ids_cpy->data  = gr;
++                gate_ids_cpy->nb[0] = sizeof(int32_t);
++                gate_ids_cpy->nb[1] = (size_t) ids->ne[0] * sizeof(int32_t);
++            }
++        }
 +    }
 +    return true;
 +}
@@ -16921,7 +16993,7 @@ index de9a3f300..7edc3c5c0 100644
 +        GGML_LOG_INFO("%s: %s: table slots=%d resident=%zu hits=%lld misses=%lld fills=%lld evictions=%lld\n",
 +                      (long long) t.hits, (long long) t.misses, (long long) t.fills, (long long) t.evictions);
 diff --git a/ggml/src/ggml-cuda/moe-expert-cache.h b/ggml/src/ggml-cuda/moe-expert-cache.h
-index 2abefb485..f2c41bd70 100644
+index 2abefb485..014e4ea28 100644
 --- a/ggml/src/ggml-cuda/moe-expert-cache.h
 +++ b/ggml/src/ggml-cuda/moe-expert-cache.h
 @@ -1,8 +1,93 @@
@@ -17075,7 +17147,7 @@ index 2abefb485..f2c41bd70 100644
  bool moe_cache_shrink_step(int device);
  
  // OPEN 2 (TODO #42): disable the cache outright (stream the experts from the host) because the
-@@ -87,11 +203,50 @@ void moe_cache_validate(const char * where);
+@@ -87,11 +203,53 @@ void moe_cache_validate(const char * where);
  
  // True when the in-place UVA cold transport is active.  Both the per-op consumer and the cache-band
  // gate+up+GLU / down-fold kernels do the cold-region lookup, so no fusion has to stand down.
@@ -17096,19 +17168,22 @@ index 2abefb485..f2c41bd70 100644
 +// path at every width, while the gather reads the two pinned tiers on the device.
 +bool moe_cache_table_is_pool(const struct ggml_tensor * weight, int device);
 +
-+// True only when EVERY table has a usable arena.  The cache-band fusion guard is global (one answer
-+// for the whole graph) and the gate+up fused kernel indexes the gate lane with the up table's remap, so
-+// a partially-failed cache (any allocation failed, or a budget below one expert) must stand its fusions
-+// down wholesale and let the per-op path run.  Returns false before sizing and for an empty cache.
++// True only when EVERY table has a usable arena.  Kept for whole-cache queries that need all tables
++// resident; per-table fusion uses `moe_cache_table_fusion_serves` below.  Returns false before sizing
++// and for an empty cache.
 +bool moe_cache_has_arena();
 +
-+// Per-table form of the fusion guard: true when THIS table can serve the cache-aware fused path, i.e.
-+// it is an identity table (fully resident; `moe_cache_take_over` serves it with the raw ids).  The
-+// global `moe_cache_has_arena()` requires ALL tables, so one evicted table flips the arithmetic of
-+// every other table in the graph; this lets a resident table keep the fused path while only the
-+// unserveable op(s) stand down.  `op` is the `MUL_MAT_ID` (for the layer suffix), `weight` is the
-+// tensor the fused call site would redirect (the scheduler's copy or the original).
++// Per-table identity query: true when THIS table is an identity table (fully resident).  The P7b
++// host-master guard and graph-capture guard require identity, because an uncopied host master can
++// only be served by the identity arena.  `op` is the `MUL_MAT_ID` (for the layer suffix), `weight`
++// is the tensor the op reads (the scheduler's copy or the original host master).
 +bool moe_cache_table_serves(const struct ggml_tensor * op, const struct ggml_tensor * weight, int device);
++
++// Per-table decode fusion query: true when THIS table can serve a fused gate+up+GLU launch in
++// place, either from the identity arena or from a non-identity arena with a published slot remap.
++// `GGML_CUDA_MOE_NONID_GLU=0` keeps the non-identity arm off.  P7b host masters still require
++// identity, so this never relaxes the host-lane guard.
++bool moe_cache_table_fusion_serves(const struct ggml_tensor * op, const struct ggml_tensor * weight, int device);
 +
 +// Geometry-only registration of a host-resident expert table (no routing needed).  The scheduler calls it
 +// for every routed host-expert input of every split BEFORE the first split of a graph runs, which is what
@@ -17126,7 +17201,7 @@ index 2abefb485..f2c41bd70 100644
  bool moe_cache_pending(int device);
  
  // wip/slab-ring-region: the deferred arena sizing has run.  The slab's staging region must stay ARMED
-@@ -112,6 +267,16 @@ bool moe_cache_is_sized();
+@@ -112,6 +270,16 @@ bool moe_cache_is_sized();
  // wip/fix-gemma-4 (TODO #77/C): `slices`/`n_slices` describe a FUSED table whose device slot is the
  // concatenation of several ranges of the host expert blob (gemma4 `ffn_gate_up_exps` under `-sm tensor`).
  // `n_slices == 0` keeps the historical single-slice geometry (`src_off`/`host_pitch`/`split_axis`).
@@ -17143,7 +17218,7 @@ index 2abefb485..f2c41bd70 100644
  void moe_cache_set_host_pool(bool on);
  
  // r362 (issue #368): did the LOADER ask for the explicit `--host-experts pool` tier?  Such a tier has no
-@@ -130,12 +295,73 @@ bool moe_cache_host_pool_requested();
+@@ -130,12 +298,73 @@ bool moe_cache_host_pool_requested();
  // `MOE_EXPERT_HEATMAP` is on and a sidecar exists, in which case a caller that gets no score falls back to
  // the model's own order.  The sidecar is the same one the residency prior uses, so a pinned set and a
  // pool's contents are ranked by the same evidence.
@@ -17217,7 +17292,7 @@ index 2abefb485..f2c41bd70 100644
  bool moe_cache_source_pageable(const void * p);
  
  // wip/host-expert-master-drop (TODO #55): copy `size` bytes of a POOL-BACKED host expert master (the
-@@ -175,6 +401,25 @@ void moe_cache_materialize_prefill_l1(const void * weight_data, int device, void
+@@ -175,6 +404,25 @@ void moe_cache_materialize_prefill_l1(const void * weight_data, int device, void
  // the arena may have been written) and returns true; the caller records its completion event.  A
  // geometry mismatch or an unusable table declines (false) so the caller uses the plain upload.  Kill
  // switch: `GGML_MOE_CACHE_STAGE=0` (the plain whole-table upload).
@@ -17243,7 +17318,7 @@ index 2abefb485..f2c41bd70 100644
  size_t moe_cache_repair_copy(const struct ggml_tensor * weight_cpy, int device, void * stream);
  
  // Lock-free fast-path predicate: true iff at least one table has an unconsumed take-over promise.
-@@ -192,12 +437,84 @@ bool moe_cache_has_pending_promises();
+@@ -192,12 +440,93 @@ bool moe_cache_has_pending_promises();
  // appears in `cgraph` are cleared (so Meta `-sm tensor` child subgraph 0 does not wipe promises belonging to
  // child subgraphs `i >= 1`, while single-GPU CUDA/HIP graph replays still drop stale promises for `cgraph`).
  // Returns the number of promises dropped, and adds it to the `stale` census counter.
@@ -17268,10 +17343,16 @@ index 2abefb485..f2c41bd70 100644
 +// routed up table (`src0`) and the gate table (`gate`) are both cache-managed for the current routing,
 +// fills the caller-owned shallow copies `src0_cpy`/`ids_cpy`/`gate_cpy` (arena base + slot-remapped ids)
 +// and returns true - the caller then passes them to the mmvq gate+up+GLU fusion, which reads the compact
-+// arena exactly as the unfused per-op consumer does.  Returns false when the cache is not managing this
-+// op (declined for the shape, or disabled), in which case the caller keeps the original tensors - which
-+// the scheduler copied in full.  Both tables must be redirected together: the hook takes over each of
-+// them independently and skips the scheduler's copy, so a mixed redirect would read a stale table.
++// arena exactly as the unfused per-op consumer does.  When `gate_ids_cpy` is non-null it receives the
++// gate table's own routing: its remap when published, otherwise the raw ids for an identity gate.
++// Callers that cannot consume a separate gate routing (including the prefill MMB/MMQ fusions) pass
++// `gate_ids_cpy == nullptr`; they safely stand down (MIXED) whenever either lane uses a slot remap,
++// regardless of `GGML_CUDA_MOE_NONID_GLU`.  Pre-patch reused the up lane's remap for gate, which was
++// unsafe for non-identity gate tables; standing down here is intentionally safer than that behavior.
++// Returns false when the cache is not managing this op (declined for the shape, or disabled), in which
++// case the caller keeps the original tensors - which the scheduler copied in full.  Both tables must be
++// redirected together: the hook takes over each of them independently and skips the scheduler's copy,
++// so a mixed redirect would read a stale table.
 +bool moe_cache_redirect_fused(const struct ggml_tensor * op,
 +                              const struct ggml_tensor * src0,
 +                              const struct ggml_tensor * gate,
@@ -17280,7 +17361,8 @@ index 2abefb485..f2c41bd70 100644
 +                              void * stream,
 +                              struct ggml_tensor * src0_cpy,
 +                              struct ggml_tensor * ids_cpy,
-+                              struct ggml_tensor * gate_cpy);
++                              struct ggml_tensor * gate_cpy,
++                              struct ggml_tensor * gate_ids_cpy = nullptr);
 +
 +// TODO #327: the PREFILL fusions' in-place contract.  A prefill MoE fusion (the MMB gate+up+GLU triple, the MMQ
 +// gate+up+GLU triple, the MMQ shared-quantize pair, the MMQ swiglu->down fold) reads its expert table DIRECTLY
@@ -17292,7 +17374,8 @@ index 2abefb485..f2c41bd70 100644
 +//   MOE_CACHE_SERVE_NONE      -- no lane is served: keep the graph's tensors (the scheduler staged them).  The
 +//                                query has ALREADY re-filled any staged lane whose take-over promise a mid-pass
 +//                                eviction broke (`moe_cache_repair_copy`), so the fused launch reads live bytes.
-+//   MOE_CACHE_SERVE_IN_PLACE  -- every lane is served: pass `src0_cpy`/`gate_cpy`/`ids_cpy` to the fused launch.
++//   MOE_CACHE_SERVE_IN_PLACE  -- every lane is served: pass `src0_cpy`/`gate_cpy`/`ids_cpy` (and
++//                                `gate_ids_cpy` for a gate pair) to the fused launch.
 +//   MOE_CACHE_SERVE_MIXED     -- the lanes disagree (or a lane flipped unserveable mid-call): STAND THE FUSION
 +//                                DOWN.  A one-lane redirect would read a table the scheduler never copied (its
 +//                                in-place decision is per split), so the per-op chain, which resolves each table
@@ -17323,12 +17406,13 @@ index 2abefb485..f2c41bd70 100644
 +                                                  void * stream,
 +                                                  struct ggml_tensor * src0_cpy,
 +                                                  struct ggml_tensor * ids_cpy,
-+                                                  struct ggml_tensor * gate_cpy);
++                                                  struct ggml_tensor * gate_cpy,
++                                                  struct ggml_tensor * gate_ids_cpy = nullptr);
 +
  enum moe_cache_serve_status moe_cache_fusion_launched(enum moe_cache_serve_status status, int kind);
  
  // Phase 1b/3 UVA cold seam.  Given the arena base the op is reading (`src0->data` after the slot-remap
-@@ -210,4 +527,9 @@ enum moe_cache_serve_status moe_cache_fusion_launched(enum moe_cache_serve_statu
+@@ -210,4 +539,9 @@ enum moe_cache_serve_status moe_cache_fusion_launched(enum moe_cache_serve_statu
  // right host bytes.  The strides are in BYTES; the caller converts them to the kernel's type-block
  // units.  Returns false when cold reads are disabled or this arena is not cache-managed, in which case
  // every id is a resident slot (the 1a contract).
@@ -17338,6 +17422,97 @@ index 2abefb485..f2c41bd70 100644
  void moe_cache_init(int device);   // lazy, per device; safe to call repeatedly
 +void moe_cache_selftest();         // synthetic arena fill/verify
 +void moe_cache_report();           // hit/miss/fill/eviction summary
+diff --git a/ggml/src/ggml-cuda/moe-glu-fuse.h b/ggml/src/ggml-cuda/moe-glu-fuse.h
+new file mode 100644
+index 000000000..77c77c118
+--- /dev/null
++++ b/ggml/src/ggml-cuda/moe-glu-fuse.h
+@@ -0,0 +1,85 @@
++#pragma once
++
++// Pure-C++ decisions for the decode MoE gate+up+GLU cache redirect.
++// Kept free of CUDA/HIP/ggml headers so CPU unit tests can include this directly.
++
++#include <cstdint>
++#include <cstdlib>
++
++struct moe_glu_table_view {
++    bool    fill_failed     = false;
++    bool    need_full       = false;
++    bool    identity        = false;
++    bool    has_arena       = false;
++    bool    has_remap       = false;
++    bool    raw_host_master = false;
++    int64_t slots           = 0;
++    int64_t n_experts       = 0;
++    int64_t remap_n_used    = 0;
++    int64_t remap_n_tok     = 0;
++};
++
++static inline bool moe_glu_nonid_env_on(const char * env) {
++    return env == nullptr || std::atoi(env) != 0;
++}
++
++static inline bool moe_glu_identity_serves(const moe_glu_table_view & t) {
++    return !t.fill_failed && t.has_arena && t.identity && t.slots >= t.n_experts;
++}
++
++static inline bool moe_glu_shape_ok(bool has_remap, int64_t n_used, int64_t n_tok,
++                                    int64_t ids_used, int64_t ids_tok) {
++    return !has_remap || (n_used == ids_used && n_tok == ids_tok);
++}
++
++static inline bool moe_glu_table_fusable(const moe_glu_table_view & t,
++                                         int64_t ids_used, int64_t ids_tok,
++                                         bool nonid_enabled) {
++    if (moe_glu_identity_serves(t)) {
++        return true;
++    }
++    if (!nonid_enabled || t.fill_failed || !t.has_arena || t.need_full || t.slots <= 0 ||
++        !t.has_remap || t.remap_n_used <= 0) {
++        return false;
++    }
++    if (!moe_glu_shape_ok(true, t.remap_n_used, t.remap_n_tok, ids_used, ids_tok)) {
++        return false;
++    }
++    return !t.raw_host_master;
++}
++
++static inline bool moe_glu_redirect_ok(bool up_has_remap, bool gate_has_remap, bool has_gate,
++                                       bool gate_ids_supported,
++                                       int64_t up_nu, int64_t up_nt,
++                                       int64_t gate_nu, int64_t gate_nt,
++                                       int64_t ids_used, int64_t ids_tok) {
++    if (!moe_glu_shape_ok(up_has_remap, up_nu, up_nt, ids_used, ids_tok)) {
++        return false;
++    }
++    if (!has_gate) {
++        return true;
++    }
++    if (!moe_glu_shape_ok(gate_has_remap, gate_nu, gate_nt, ids_used, ids_tok)) {
++        return false;
++    }
++    if (!gate_ids_supported && (up_has_remap || gate_has_remap)) {
++        return false;
++    }
++    return true;
++}
++
++enum moe_glu_serve_action {
++    MOE_GLU_SERVE_STAGED   = 0,
++    MOE_GLU_SERVE_REDIRECT = 1,
++    MOE_GLU_SERVE_MIXED    = 2,
++};
++
++static inline moe_glu_serve_action moe_glu_serve_classify(bool has_gate, bool up_ok, bool gate_ok) {
++    if (!up_ok && (!has_gate || !gate_ok)) {
++        return MOE_GLU_SERVE_STAGED;
++    }
++    if (has_gate && (up_ok != gate_ok)) {
++        return MOE_GLU_SERVE_MIXED;
++    }
++    return MOE_GLU_SERVE_REDIRECT;
++}
 diff --git a/ggml/src/ggml-cuda/topk-moe.cu b/ggml/src/ggml-cuda/topk-moe.cu
 index 52fd82f13..1a394b4fb 100644
 --- a/ggml/src/ggml-cuda/topk-moe.cu

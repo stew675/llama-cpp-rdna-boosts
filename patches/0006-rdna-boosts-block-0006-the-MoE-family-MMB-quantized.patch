@@ -1,4 +1,4 @@
-From 9591ecb6b0b7782e366a218ed1112569a1f7c29f Mon Sep 17 00:00:00 2001
+From f0bfbc0bf528973b9a308e10edad92a0c0850acd Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:47 -0600
 Subject: [PATCH 06/20] rdna-boosts: block 0006: the MoE family: MMB quantized
@@ -252,7 +252,7 @@ to RDNA3 and RDNA4.  No new block.
  ggml/src/ggml-cuda/mmq.cu                     |   19 +
  ggml/src/ggml-cuda/mmq.cuh                    |   37 +-
  ggml/src/ggml-cuda/mmvf.cu                    |    3 +
- ggml/src/ggml-cuda/mmvq-moe.cu                |  548 +
+ ggml/src/ggml-cuda/mmvq-moe.cu                |  566 ++
  ggml/src/ggml-cuda/mmvq-moe.cuh               |   14 +
  ggml/src/ggml-cuda/mmvq.cu                    |    9 +
  ggml/src/ggml-cuda/mmvq.cuh                   |    2 +
@@ -266,7 +266,7 @@ to RDNA3 and RDNA4.  No new block.
  ggml/src/ggml-moe-weighted-reduction.h        |  158 +
  tests/test-backend-ops/fusion.cpp             |    8 +
  tests/test-backend-ops/gemm.cpp               |   24 +
- 29 files changed, 16109 insertions(+), 80 deletions(-)
+ 29 files changed, 16127 insertions(+), 80 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/mmq-moe-kq-f16.cu
  create mode 100644 ggml/src/ggml-cuda/mmq-moe-kq-f16.cuh
  create mode 100644 ggml/src/ggml-cuda/mmq-moe-kq.cu
@@ -413,10 +413,10 @@ index 958ba7936..29d7a7ef8 100644
  }
  bool ggml_cuda_hc_combine_norm_identify(const ggml_cgraph * cgraph, const int i, ggml_cuda_hc_combine_norm_args & args) {
 diff --git a/ggml/src/ggml-cuda/mm.cuh b/ggml/src/ggml-cuda/mm.cuh
-index ea921c137..0d22aecca 100644
+index c467d7932..2c88e499c 100644
 --- a/ggml/src/ggml-cuda/mm.cuh
 +++ b/ggml/src/ggml-cuda/mm.cuh
-@@ -79,6 +79,10 @@ struct ggml_cuda_mm_fusion_args_device {
+@@ -81,6 +81,10 @@ struct ggml_cuda_mm_fusion_args_device {
      float * red_dst = nullptr;
      const float * red_w = nullptr;
      const float * red_scale = nullptr;
@@ -15114,10 +15114,10 @@ index c7d2c862e..bd48c77af 100644
              gate->type != GGML_TYPE_F32 || !ggml_is_contiguous(gate) || gate->ne[0] != 1 || gate->ne[1] != nt ||
              mul->ne[1] != nt || add->ne[0] > INT_MAX ||
 diff --git a/ggml/src/ggml-cuda/mmvq-moe.cu b/ggml/src/ggml-cuda/mmvq-moe.cu
-index 18a8df381..35b664ba9 100644
+index 18a8df381..565192e52 100644
 --- a/ggml/src/ggml-cuda/mmvq-moe.cu
 +++ b/ggml/src/ggml-cuda/mmvq-moe.cu
-@@ -1 +1,549 @@
+@@ -1 +1,567 @@
 +#include "common-context.cuh"
 +#include "common-fastdiv.cuh"
 +#include "common-launch.cuh"
@@ -15214,12 +15214,28 @@ index 18a8df381..35b664ba9 100644
 +    if (raw_id < 0) {
 +        // a negative id skips the slot (#26631, upstream d27064223): its dst rows are zero and no expert
 +        // table is read for it.  The fused MoE cascade (the fused reduction / the GLU q8_1 publish) is the
-+        // delivery's own graph shape, which never emits an id of -1; the plain MUL_MAT_ID dst is what this
-+        // guard owns.
++        // delivery's own graph shape, which never emits an id of -1 for either raw_id or raw_gate_id.  Both
++        // must stay non-negative when glu_q8 is armed: this return (and the symmetric raw_gate_id < 0 guard
++        // below) happens before the glu_q8 publish/counter update, so a negative id would leave its counter
++        // stuck.  The plain MUL_MAT_ID dst is what this guard owns.
 +        if (threadIdx.x < c_rows_per_block && (c_rows_per_block == 1 || uint32_t(row0 + threadIdx.x) < nrows_x)) {
 +            dst[channel_dst*stride_channel_dst + token_idx*stride_col_dst + row0 + threadIdx.x] = 0.0f;
 +        }
 +        return;
++    }
++    int32_t raw_gate_id = raw_id;
++    if constexpr (has_fusion) {
++        if (use_gate && !shared_expert) {
++            raw_gate_id = ((const int32_t *) fusion.gate_ids)[channel_dst + token_idx * fusion.gate_ids_stride];
++        }
++        if (use_gate && raw_gate_id < 0) {
++            // Symmetric invariant to raw_id < 0: return before the glu_q8 publish/counter update; the
++            // fused delivery graph never emits a negative gate id while glu_q8 is armed.
++            if (threadIdx.x < c_rows_per_block && (c_rows_per_block == 1 || uint32_t(row0 + threadIdx.x) < nrows_x)) {
++                dst[channel_dst*stride_channel_dst + token_idx*stride_col_dst + row0 + threadIdx.x] = 0.0f;
++            }
++            return;
++        }
 +    }
 +    // The cache serves the routed lane through a materialized slot-remapped id (or the raw id for an
 +    // identity table); the shared-expert lane reads its own table at channel 0.
@@ -15234,10 +15250,11 @@ index 18a8df381..35b664ba9 100644
 +    const uint32_t channel_x = shared_expert ? 0u : (cold ? (channel_x_raw - n_res_cold) : channel_x_raw);
 +    const uint32_t stride_channel_x_use = cold ? cold_channel_stride : stride_channel_x;
 +    const uint32_t stride_row_x_use     = (cold && cold_row_stride != 0) ? cold_row_stride : stride_row_x;
-+    // The fused gate lane is a SEPARATE expert table with its own host geometry (same raw routing id,
-+    // but its own slot count and pinned host master), so resolve it independently of the up lane.
-+    const bool     gate_cold        = !shared_expert && cold_gate_base != nullptr && channel_x_raw >= cold_gate_n_res;
-+    const uint32_t gate_channel_x   = shared_expert ? 0u : (gate_cold ? (channel_x_raw - cold_gate_n_res) : channel_x_raw);
++    // The fused gate lane is a separate expert table with its own remapped id, slot count, and host
++    // geometry, so resolve it independently of the up lane.
++    const uint32_t gate_channel_x_raw = (uint32_t) raw_gate_id;
++    const bool     gate_cold        = !shared_expert && cold_gate_base != nullptr && gate_channel_x_raw >= cold_gate_n_res;
++    const uint32_t gate_channel_x   = shared_expert ? 0u : (gate_cold ? (gate_channel_x_raw - cold_gate_n_res) : gate_channel_x_raw);
 +    const uint32_t gate_channel_x_st = gate_cold ? cold_gate_channel_stride : stride_channel_x;
 +    const uint32_t gate_row_x_st     = (gate_cold && cold_gate_row_stride != 0) ? cold_gate_row_stride : stride_row_x;
 +    const uint32_t channel_y = fastmodulo(channel_dst, nchannels_y);
@@ -15522,10 +15539,11 @@ index 18a8df381..35b664ba9 100644
 +    // too (without it the fused kernel would index the compact gate arena with a cold (host) expert id).
 +    int64_t n_res_cold = 0;
 +    int64_t cold_gate_n_res    = 0;
-+        if (cold_base != nullptr && fusion.gate != nullptr) {
++        if (fusion.gate != nullptr) {
 +            (void) moe_cache_get_cold(fusion.gate, &cold_gate_base, &cold_gate_n_res,
 +                                      &cold_gate_channel_bytes, &cold_gate_row_bytes);
 +        }
++    GGML_ASSERT(fusion.gate == nullptr || fusion.gate_ids != nullptr);
 +    // The kernel indexes in type-block units; the cold geometry is reported in bytes.
 +    const uint32_t cold_channel_stride      = cold_channel_bytes      > 0 ? (uint32_t) (cold_channel_bytes      / ts) : 0;
 +    const uint32_t cold_row_stride          = cold_row_bytes          > 0 ? (uint32_t) (cold_row_bytes          / ts) : 0;
@@ -15688,10 +15706,10 @@ index 000000000..b0ecf24c7
 +        const uint32_t ncols_dst, const uint32_t ids_stride,
 +        const int warp_size, const int nchannels_dst, cudaStream_t stream);
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index 91d85dce2..b021e7c68 100644
+index 81b7f03e1..0efecbbc3 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
-@@ -4120,6 +4120,15 @@ int ggml_cuda_match_shared_expert_try_fuse(ggml_backend_cuda_context & ctx, cons
+@@ -4132,6 +4132,15 @@ int ggml_cuda_match_shared_expert_try_fuse(ggml_backend_cuda_context & ctx, cons
      return 5;
  }
  

@@ -1,4 +1,4 @@
-From 01cfcc8452730d5a685c6e10c140b6d15ddfc6f1 Mon Sep 17 00:00:00 2001
+From 899b0df1f97b49cf264642cfa297353a8ddee762 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:51 -0600
 Subject: [PATCH 11/20] rdna-boosts: block 0011: the fusion extension: the
@@ -35,14 +35,14 @@ r550 (follow-up): the independent pair fusions in this block (gate+up pair, RMS_
  ggml/src/ggml-cuda/fusion.cuh             |   39 -
  ggml/src/ggml-cuda/gdn-conv-store.cu      |    1 +
  ggml/src/ggml-cuda/ggml-cuda-gdn-arms.cu  |    3 +
- ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu  | 5251 +++++++++++++++++++++
+ ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu  | 5265 +++++++++++++++++++++
  ggml/src/ggml-cuda/ggml-cuda-try-fuse.cuh |   28 +
  ggml/src/ggml-cuda/ggml-cuda.cu           |    8 +
  ggml/src/ggml-cuda/inkling2.cu            |  958 +---
  ggml/src/ggml-cuda/inkling2.cuh           |    5 +-
  ggml/src/ggml-cuda/mm.cuh                 |    2 +
  ggml/src/ggml-cuda/mmid.cuh               |    9 +-
- ggml/src/ggml-cuda/mmvf.cu                |   74 +-
+ ggml/src/ggml-cuda/mmvf.cu                |   78 +-
  ggml/src/ggml-cuda/mmvq.cu                |  262 +-
  ggml/src/ggml-cuda/mmvq.cuh               |   44 +
  ggml/src/ggml-cuda/norm.cu                |  850 ++++
@@ -50,7 +50,7 @@ r550 (follow-up): the independent pair fusions in this block (gate+up pair, RMS_
  ggml/src/ggml-cuda/rope.cu                |  136 +-
  ggml/src/ggml-cuda/rope.cuh               |    1 +
  tests/test-fusion-gate-beta-multiseq.cpp  |  289 ++
- 20 files changed, 7240 insertions(+), 824 deletions(-)
+ 20 files changed, 7258 insertions(+), 824 deletions(-)
  delete mode 100644 ggml/src/ggml-cuda/fusion.cuh
 
 diff --git a/ggml/src/ggml-cuda/common-context.cuh b/ggml/src/ggml-cuda/common-context.cuh
@@ -303,7 +303,7 @@ index 99f39aedc..9e96a4ef8 100644
          return 0;
      }
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
-index e11d3baf5..c826b61ba 100644
+index e11d3baf5..dd3c754e3 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
 @@ -1,51 +1,862 @@
@@ -1169,7 +1169,7 @@ index e11d3baf5..c826b61ba 100644
      return true;
  }
  
-@@ -54,6 +865,4446 @@ bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int node_idx,
+@@ -54,6 +865,4460 @@ bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int node_idx,
  // plus op offload) is a leaf too, but it lives in the COMPUTE buffer, and the allocator's last-use rule is computed
  // on the UNFUSED graph: a fused window reads the copy before the later node that owns its output runs, so the
  // allocator may already have reused the copy's memory for that output (GitHub issue #287).
@@ -2131,17 +2131,16 @@ index e11d3baf5..c826b61ba 100644
 +        // which requires EVERY table.  The movable-boundary slab evicts tables PER TABLE, so one
 +        // evicted table flipped the cache-band arithmetic of the whole graph -- and because the plain
 +        // and MTP arms evict at different points, the greedy streams diverged at a near-tie.  Ask THIS
-+        // table instead, under the exact `identity` condition the scheduler take-over uses,
-+        // so the fusion guard and the take-over agree per table (the code's own OPEN 2 invariant).
++        // table instead, so the fusion guard and the per-op dispatch agree per table (OPEN 2 invariant).
 +        const int device = cuda_ctx->device;
-+        // gate+up+GLU: one fused kernel reads both lanes, and it seeds the gate lane from the up
-+        // table's remap, so BOTH tables must serve or the pair stands down together.
++        // gate+up+GLU: one fused kernel reads both lanes.  Each lane can be served from its own
++        // identity arena or its own slot remap, so both tables must be fusable.
 +        if (i + 2 < cgraph->n_nodes &&
 +                cgraph->nodes[i + 1]->op == GGML_OP_MUL_MAT_ID &&
 +                cgraph->nodes[i + 2]->op == GGML_OP_GLU) {
-+            const bool up_ok   = moe_cache_table_serves(node, node->src[0], device);
-+            const bool gate_ok = moe_cache_table_serves(cgraph->nodes[i + 1],
-+                                                        cgraph->nodes[i + 1]->src[0], device);
++            const bool up_ok   = moe_cache_table_fusion_serves(node, node->src[0], device);
++            const bool gate_ok = moe_cache_table_fusion_serves(cgraph->nodes[i + 1],
++                                                               cgraph->nodes[i + 1]->src[0], device);
 +            moe_fuse_trace((int) node->ne[2], !(up_ok && gate_ok), up_ok && gate_ok ? "gate+up+glu" : "gate+up+glu-unserveable");
 +            return !(up_ok && gate_ok);   // allowed: the plain gate+up+GLU decode fusion
 +        }
@@ -2193,10 +2192,11 @@ index e11d3baf5..c826b61ba 100644
 +static bool fuse_serve_routed(ggml_backend_cuda_context * ctx, const ggml_tensor * op,
 +        const ggml_tensor * src0, const ggml_tensor * gate, const ggml_tensor * ids,
 +        ggml_cuda_mm_fusion_args_host * args, int kind,
-+        ggml_tensor * src0_c, ggml_tensor * ids_c, ggml_tensor * gate_c, bool * stand_down) {
++        ggml_tensor * src0_c, ggml_tensor * ids_c, ggml_tensor * gate_c,
++        ggml_tensor * gate_ids_c, bool * stand_down) {
 +    *stand_down = false;
 +    const moe_cache_serve_status serve = moe_cache_fusion_serve(op, src0, gate, ids, ctx->device, ctx->stream(),
-+                                                               src0_c, ids_c, gate_c);
++                                                               src0_c, ids_c, gate_c, false, gate_ids_c);
 +    moe_cache_fusion_launched(serve, kind);
 +    if (serve == MOE_CACHE_SERVE_MIXED) {
 +        *stand_down = true;
@@ -2211,6 +2211,9 @@ index e11d3baf5..c826b61ba 100644
 +    }
 +    if (gate != nullptr) {
 +        args->gate = gate_c;
++        if (gate_ids_c != nullptr) {
++            args->gate_ids = gate_ids_c;
++        }
 +    }
 +    return true;
 +}
@@ -4145,14 +4148,19 @@ index e11d3baf5..c826b61ba 100644
 +                // issue #294: the per-lane scale/bias shapes are NOT recognised by the cache's fusion
 +                // guard, so one lane can be served while the other is staged -- resolve both here.
 +                ggml_cuda_mm_fusion_args_host fusion_local = fusion_data;
-+                ggml_tensor src0_c, ids_c, gate_c;
++                ggml_tensor src0_c, ids_c, gate_c, gate_ids_c;
 +                bool stand_down = false;
 +                const bool arena = fuse_serve_routed(cuda_ctx, glu, src0, fusion_data.gate, ids, &fusion_local, 4,
-+                                                     &src0_c, &ids_c, &gate_c, &stand_down);
++                                                     &src0_c, &ids_c, &gate_c, &gate_ids_c, &stand_down);
 +                // a cache-served (in-place) table hands over SLOT ids: a PER-EXPERT scale is indexed by the ids
 +                // the kernel reads, so it may only be applied when those are the graph's own (the per-op chain
 +                // applies it with the raw ids from its outer call).  A per-tensor scale has no such coupling (#405).
-+                if (stand_down || (arena && scale_raw_id)) {
++                // Bias is also indexed by the slot id (`channel_x`): stand down when either lane carries a
++                // remapped ids buffer instead of relying on cache_blocks_fusion to decline the chain.
++                const bool remapped_bias_ids = arena && (up_bias_tensor != nullptr || gate_bias_tensor != nullptr) &&
++                    (ids_c.data != ids->data ||
++                     (fusion_local.gate_ids != nullptr && fusion_local.gate_ids->data != ids->data));
++                if (stand_down || (arena && scale_raw_id) || remapped_bias_ids) {
 +                    return 0;
 +                }
 +                ggml_cuda_mul_mat_vec_f(*cuda_ctx, arena ? &src0_c : src0, src1, arena ? &ids_c : ids, glu, &fusion_local);
@@ -4170,14 +4178,19 @@ index e11d3baf5..c826b61ba 100644
 +                fusion_data.glu_limit  = ggml_get_op_params_f32(glu, 3);
 +
 +                ggml_cuda_mm_fusion_args_host fusion_local = fusion_data;
-+                ggml_tensor src0_c, ids_c, gate_c;
++                ggml_tensor src0_c, ids_c, gate_c, gate_ids_c;
 +                bool stand_down = false;
 +                const bool arena = fuse_serve_routed(cuda_ctx, glu, src0, fusion_data.gate, ids, &fusion_local, 5,
-+                                                     &src0_c, &ids_c, &gate_c, &stand_down);
++                                                     &src0_c, &ids_c, &gate_c, &gate_ids_c, &stand_down);
 +                // a cache-served (in-place) table hands over SLOT ids: a PER-EXPERT scale is indexed by the ids
 +                // the kernel reads, so it may only be applied when those are the graph's own (the per-op chain
 +                // applies it with the raw ids from its outer call).  A per-tensor scale has no such coupling (#405).
-+                if (stand_down || (arena && scale_raw_id)) {
++                // Bias is also indexed by the slot id (`channel_x`): stand down when either lane carries a
++                // remapped ids buffer instead of relying on cache_blocks_fusion to decline the chain.
++                const bool remapped_bias_ids = arena && (up_bias_tensor != nullptr || gate_bias_tensor != nullptr) &&
++                    (ids_c.data != ids->data ||
++                     (fusion_local.gate_ids != nullptr && fusion_local.gate_ids->data != ids->data));
++                if (stand_down || (arena && scale_raw_id) || remapped_bias_ids) {
 +                    return 0;
 +                }
 +                if (scaled_pair) {
@@ -4221,7 +4234,8 @@ index e11d3baf5..c826b61ba 100644
 +                // arena -- the scheduler skipped its copy -- so the fused kernel must read the same arena base
 +                // the per-op chain would have.  Redirect BOTH lanes together; MIXED (one lane arena, one staged)
 +                // means a lane's copy was never filled, so stand the fusion down and let the per-op chain, which
-+                // resolves each table itself, run.
++                // resolves each table itself, run.  Prefill callers pass no `gate_ids_cpy`, so any slot remap
++                // stands down as MIXED regardless of GGML_CUDA_MOE_NONID_GLU (safer than pre-patch up-remap reuse).
 +                ggml_tensor src0_c, ids_c, gate_c;
 +                const moe_cache_serve_status serve = moe_cache_fusion_serve(
 +                    glu, up->src[0], gate->src[0], ids, cuda_ctx->device, cuda_ctx->stream(),
@@ -4253,10 +4267,10 @@ index e11d3baf5..c826b61ba 100644
 +                // issue #294: this arm reads F32/F16/BF16 expert weights directly -- the reporter's
 +                // corrupting path on a BF16-expert layer -- so it must resolve the cache the same way.
 +                ggml_cuda_mm_fusion_args_host fusion_local = fusion_data;
-+                ggml_tensor src0_c, ids_c, gate_c;
++                ggml_tensor src0_c, ids_c, gate_c, gate_ids_c;
 +                bool stand_down = false;
 +                const bool arena = fuse_serve_routed(cuda_ctx, glu, src0, fusion_data.gate, ids, &fusion_local, 4,
-+                                                     &src0_c, &ids_c, &gate_c, &stand_down);
++                                                     &src0_c, &ids_c, &gate_c, &gate_ids_c, &stand_down);
 +                // a cache-served (in-place) table hands over SLOT ids: a PER-EXPERT scale is indexed by the ids
 +                // the kernel reads, so it may only be applied when those are the graph's own (the per-op chain
 +                // applies it with the raw ids from its outer call).  A per-tensor scale has no such coupling (#405).
@@ -4279,10 +4293,10 @@ index e11d3baf5..c826b61ba 100644
 +                // full expert tables.  Resolve BOTH lanes together: a take-over skips the scheduler copy
 +                // per TABLE, so a one-lane redirect would read a lane nobody filled.
 +                ggml_cuda_mm_fusion_args_host fusion_local = fusion_data;
-+                ggml_tensor src0_c, ids_c, gate_c;
++                ggml_tensor src0_c, ids_c, gate_c, gate_ids_c;
 +                bool stand_down = false;
 +                const bool arena = fuse_serve_routed(cuda_ctx, glu, src0, fusion_data.gate, ids, &fusion_local, 5,
-+                                                     &src0_c, &ids_c, &gate_c, &stand_down);
++                                                     &src0_c, &ids_c, &gate_c, &gate_ids_c, &stand_down);
 +                // a cache-served (in-place) table hands over SLOT ids: a PER-EXPERT scale is indexed by the ids
 +                // the kernel reads, so it may only be applied when those are the graph's own (the per-op chain
 +                // applies it with the raw ids from its outer call).  A per-tensor scale has no such coupling (#405).
@@ -4926,7 +4940,7 @@ index e11d3baf5..c826b61ba 100644
 +                ggml_tensor src0_c, ids_c, gate_c;
 +                bool stand_down = false;
 +                const bool arena = fuse_serve_routed(cuda_ctx, out_node, src0, nullptr, ids, &fusion_local, 5,
-+                                                     &src0_c, &ids_c, &gate_c, &stand_down);
++                                                     &src0_c, &ids_c, &gate_c, nullptr, &stand_down);
 +                if (stand_down) {
 +                    break;
 +                }
@@ -5095,7 +5109,7 @@ index e11d3baf5..c826b61ba 100644
 +            ggml_tensor src0_c, ids_c, gate_c;
 +            bool stand_down = false;
 +            const bool arena = fuse_serve_routed(cuda_ctx, bias_node, src0, nullptr, ids, &fusion_local, 4,
-+                                                 &src0_c, &ids_c, &gate_c, &stand_down);
++                                                 &src0_c, &ids_c, &gate_c, nullptr, &stand_down);
 +            if (stand_down) {
 +                break;
 +            }
@@ -5110,7 +5124,7 @@ index e11d3baf5..c826b61ba 100644
 +            ggml_tensor src0_c, ids_c, gate_c;
 +            bool stand_down = false;
 +            const bool arena = fuse_serve_routed(cuda_ctx, bias_node, src0, nullptr, ids, &fusion_local, 5,
-+                                                 &src0_c, &ids_c, &gate_c, &stand_down);
++                                                 &src0_c, &ids_c, &gate_c, nullptr, &stand_down);
 +            if (stand_down) {
 +                break;
 +            }
@@ -6736,10 +6750,10 @@ index 786c94ef9..b97b5777b 100644
  void ggml_cuda_op_rel_bias(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * r, const ggml_tensor * s,
          ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cuda/mm.cuh b/ggml/src/ggml-cuda/mm.cuh
-index ab1f75f0a..78263be9b 100644
+index 0d338bd67..1de9b5343 100644
 --- a/ggml/src/ggml-cuda/mm.cuh
 +++ b/ggml/src/ggml-cuda/mm.cuh
-@@ -97,6 +97,8 @@ struct ggml_cuda_mm_fusion_args_device {
+@@ -99,6 +99,8 @@ struct ggml_cuda_mm_fusion_args_device {
      const float * gb_a = nullptr;
      int gb_nrows = 0;
      // 1: the beta rows store sigmoid(v) (the merged ssm_beta_alpha fold, which writes the SIGMOID node's tensor)
@@ -6766,7 +6780,7 @@ index ab1fd54a0..7d035f1ae 100644
 +        float * __restrict__ dst2 = nullptr, const int nrows2 = 0,
 +        const int64_t stride_channel_dst2 = 0, const int64_t stride_col_dst2 = 0);
 diff --git a/ggml/src/ggml-cuda/mmvf.cu b/ggml/src/ggml-cuda/mmvf.cu
-index e90052fce..0974b968e 100644
+index e90052fce..a27c0a656 100644
 --- a/ggml/src/ggml-cuda/mmvf.cu
 +++ b/ggml/src/ggml-cuda/mmvf.cu
 @@ -38,6 +38,7 @@ int64_t ggml_cuda_mmvf_block_size(const int64_t ncols, const int cc, const int w
@@ -6823,7 +6837,15 @@ index e90052fce..0974b968e 100644
      GGML_ASSERT(         dst->type == GGML_TYPE_F32);
  
      GGML_TENSOR_BINARY_OP_LOCALS;
-@@ -1248,13 +1256,10 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor
+@@ -1244,17 +1252,18 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor
+     ggml_cuda_mm_fusion_args_device fusion_local{};
+ 
+     if (fusion) {
++        // MMVF expert tables are type-pinned need_full identity-only tables: a separate gate-lane
++        // remap must never reach this path.  It may only be null or point at the same ids buffer.
++        GGML_ASSERT(fusion->gate_ids == nullptr || fusion->gate_ids == ids ||
++                    (ids != nullptr && fusion->gate_ids->data == ids->data));
+         GGML_ASSERT( !ids || dst->ne[2] == 1);
          GGML_ASSERT(  ids || dst->ne[1] == 1);
          GGML_ASSERT((fusion->x_scale == nullptr && fusion->gate_scale == nullptr) || src0->type == GGML_TYPE_F8_E4M3);
          if (fusion->x_bias) {
@@ -6839,7 +6861,7 @@ index e90052fce..0974b968e 100644
          }
          if (fusion->gate) {
              GGML_ASSERT(fusion->gate->type == src0->type && ggml_are_same_stride(fusion->gate, src0));
-@@ -1282,6 +1287,7 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor
+@@ -1282,6 +1291,7 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor
          fusion_local.glu_op = fusion->glu_op;
          fusion_local.glu_limit = fusion->glu_limit;
      }
@@ -6847,7 +6869,7 @@ index e90052fce..0974b968e 100644
          GGML_ASSERT(!fusion && !ids && gb->gb_x2 == nullptr && ne01 == 1);
          fusion_local.sma_x      = gb->sma_x;
          fusion_local.sma_y      = gb->sma_y;
-@@ -1290,12 +1296,15 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor
+@@ -1290,12 +1300,15 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor
          fusion_local.sma_x_s1   = gb->sma_x_s1;
          fusion_local.sma_y_s1   = gb->sma_y_s1;
          fusion_local.sma_dst_s1 = gb->sma_dst_s1;
@@ -6863,7 +6885,7 @@ index e90052fce..0974b968e 100644
  
      const int64_t s01 = src0->nb[1] / ts_src0;
      const int64_t s11 = src1->nb[1] / ts_src1;
-@@ -1318,32 +1327,10 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor
+@@ -1318,32 +1331,10 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor
  
      const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
  
@@ -6897,7 +6919,7 @@ index e90052fce..0974b968e 100644
                  ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
                  ne03,              ne3,           s03, s13,              s3,                 ids_stride, prec, ctx.stream());
          } break;
-@@ -1354,10 +1341,25 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor
+@@ -1354,10 +1345,25 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor
                  ne03,              ne3,           s03, s13,              s3,                 ids_stride, prec, ctx.stream());
          } break;
          case GGML_TYPE_BF16: {
@@ -6926,7 +6948,7 @@ index e90052fce..0974b968e 100644
                  ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
                  ne03, ne3, s03, s13, s3, ids_stride, prec, ctx.stream());
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index b021e7c68..aec53d69d 100644
+index 0efecbbc3..37c3a4f10 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
 @@ -19,6 +19,7 @@
@@ -7128,7 +7150,7 @@ index b021e7c68..aec53d69d 100644
      const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
      ggml_cuda_kernel_launch(mul_mat_vec_q_ksplit<type, c_ncols_dst, false, small_k, halve_iters, rows_per_block, long_k, small_m>, launch_params,
          vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
-@@ -3589,8 +3767,87 @@ int ggml_cuda_mul_mat_row_concat_try_fuse(ggml_backend_cuda_context & ctx, const
+@@ -3599,8 +3777,87 @@ int ggml_cuda_mul_mat_row_concat_try_fuse(ggml_backend_cuda_context & ctx, const
              fprintf(stderr, " tokens %d\n", (int) T);
          }
      }
@@ -7217,7 +7239,7 @@ index b021e7c68..aec53d69d 100644
  }
  
  
-@@ -3653,6 +3910,9 @@ int ggml_cuda_moe_down_fold_try_fuse(ggml_backend_cuda_context & ctx, const ggml
+@@ -3663,6 +3920,9 @@ int ggml_cuda_moe_down_fold_try_fuse(ggml_backend_cuda_context & ctx, const ggml
                                                                         mm_ids, ctx.device, ctx.stream(),
                                                                         &src0_c, &ids_c, &gate_c);
              moe_cache_fusion_launched(serve, 5);

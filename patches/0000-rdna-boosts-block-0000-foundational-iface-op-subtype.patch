@@ -1,4 +1,4 @@
-From e343504129e5657204d777f0db1afa683e57c9ac Mon Sep 17 00:00:00 2001
+From 31cd2c48c717fba7da09f95500969a9c5c39735b Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:43 -0600
 Subject: [PATCH 00/20] rdna-boosts: block 0000: foundational iface: op/subtype
@@ -149,7 +149,7 @@ r625 (contributor PR #630, @briansp2020, register in CONTRIBUTORS.md): the verif
  ggml/src/ggml-cuda/ggml-cuda.cu               |  107 +-
  ggml/src/ggml-cuda/inkling2.cu                |    1 +
  ggml/src/ggml-cuda/mm.cu                      |  798 +++-
- ggml/src/ggml-cuda/mm.cuh                     |   12 +
+ ggml/src/ggml-cuda/mm.cuh                     |   17 +
  ggml/src/ggml-cuda/mmb.cu                     |   12 +
  ggml/src/ggml-cuda/mmid.cu                    |  346 +-
  ggml/src/ggml-cuda/mmid.cuh                   |    1 +
@@ -161,7 +161,7 @@ r625 (contributor PR #630, @briansp2020, register in CONTRIBUTORS.md): the verif
  ggml/src/ggml-cuda/mmvf.cu                    |   15 +-
  ggml/src/ggml-cuda/mmvq-vecdot.cuh            |    8 +
  ggml/src/ggml-cuda/mmvq-wmma.cu               |    5 +
- ggml/src/ggml-cuda/mmvq.cu                    | 3413 +++++++++++---
+ ggml/src/ggml-cuda/mmvq.cu                    | 3425 +++++++++++---
  ggml/src/ggml-cuda/moe-expert-cache.cu        |   24 +
  ggml/src/ggml-cuda/moe-expert-cache.h         |   44 +
  ggml/src/ggml-cuda/moe-weighted-reduction.cu  |    6 +
@@ -266,7 +266,7 @@ r625 (contributor PR #630, @briansp2020, register in CONTRIBUTORS.md): the verif
  tools/server/server-slot-sched.cpp            |  242 +-
  tools/server/server-slot-sched.h              |   16 +
  .../tests/unit/test_kv_keep_only_active.py    |   22 +
- 182 files changed, 26429 insertions(+), 5661 deletions(-)
+ 182 files changed, 26446 insertions(+), 5661 deletions(-)
  create mode 100644 ggml/include/ggml-ext.h
  create mode 100644 ggml/include/ggml-hc.h
  create mode 100644 ggml/include/ggml-meta.h
@@ -20879,10 +20879,10 @@ index ab739452d..3d60e361e 100644
      const ggml_tensor * scale = ggml_get_src_scale(dst, 0);
      GGML_ASSERT(scale != NULL && scale->type == GGML_TYPE_F32);
 diff --git a/ggml/src/ggml-cuda/mm.cuh b/ggml/src/ggml-cuda/mm.cuh
-index e3f98d3dc..524d79cf5 100644
+index e3f98d3dc..2872ef5dd 100644
 --- a/ggml/src/ggml-cuda/mm.cuh
 +++ b/ggml/src/ggml-cuda/mm.cuh
-@@ -2,12 +2,19 @@
+@@ -2,18 +2,27 @@
  
  #include "common-context.cuh"
  
@@ -20902,20 +20902,31 @@ index e3f98d3dc..524d79cf5 100644
      ggml_glu_op glu_op;
      float glu_limit = 0.0f;
      ggml_prec prec_src1 = GGML_PREC_UNDEFINED; // src1 precision requested by the fused MUL_MATs (MMQ)
-@@ -29,8 +36,12 @@ struct ggml_cuda_mm_fusion_args_device {
+     const ggml_tensor * shared_up = nullptr;
+     const ggml_tensor * shared_gate = nullptr;
+     ggml_tensor * shared_dst = nullptr;
++    // gate-lane routing when the gate table has its own slot remap (nullptr: same as ids)
++    const ggml_tensor * gate_ids = nullptr;
+ };
+ 
+ struct ggml_cuda_mm_fusion_args_device {
+@@ -29,8 +38,15 @@ struct ggml_cuda_mm_fusion_args_device {
      void * shared_dst = nullptr; // of the type of dst
      uint32_t shared_stride_col_dst = 0;
      ggml_type x_bias_type = GGML_TYPE_F32;
 +    // the segments' own column strides (floats); read by the RDNA4 verify-width row concat (Q6_K / Q8_0), whose segments
 +    // may have different row counts (GDN attn_qkv + attn_gate, wg | alpha | beta)
 +    uint32_t cat_stride_col_dst[2] = { 0, 0 };
++    // separate slot-remapped routing for the gate lane (nullptr: reuse ids)
++    const void * gate_ids = nullptr;
++    uint32_t gate_ids_stride = 0;
  };
  
 +
  void ggml_cuda_op_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
  bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, int cc);
  
-@@ -54,6 +65,7 @@ void ggml_cuda_mul_mat_q(
+@@ -54,6 +70,7 @@ void ggml_cuda_mul_mat_q(
  
  bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts);
  
@@ -21963,7 +21974,7 @@ index 000000000..ed00d5c7d
 +#define WMMA(sa, a, sb, b, c) __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(sa, a, sb, b, c, false)
 +#define WMMA(sa, a, sb, b, c) (c)
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index b2b1c9bbb..4cd2d41af 100644
+index b2b1c9bbb..09cebf663 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
 @@ -5,16 +5,52 @@
@@ -23970,7 +23981,7 @@ index b2b1c9bbb..4cd2d41af 100644
  
          if (fusion->shared_up) {
              GGML_ASSERT(ids && fusion->gate && fusion->shared_gate && fusion->shared_dst);
-@@ -1669,22 +2117,19 @@ void ggml_cuda_mul_mat_vec_q(
+@@ -1669,26 +2117,33 @@ void ggml_cuda_mul_mat_vec_q(
              GGML_ASSERT(ggml_is_contiguous(fusion->shared_up) && ggml_is_contiguous(fusion->shared_gate));
              GGML_ASSERT(fusion->shared_up->ne[0] == ne00 && fusion->shared_up->ne[1] == ne01);
              GGML_ASSERT(fusion->shared_up->nb[1] == nb01 && ggml_is_matrix(fusion->shared_up));
@@ -23997,7 +24008,21 @@ index b2b1c9bbb..4cd2d41af 100644
          }
          if (fusion->gate) {
              GGML_ASSERT(fusion->gate->type == src0->type && ggml_are_same_stride(fusion->gate, src0));
-@@ -1699,9 +2144,23 @@ void ggml_cuda_mul_mat_vec_q(
+             fusion_local.gate = fusion->gate->data;
++            if (ids) {
++                const ggml_tensor * gate_ids = fusion->gate_ids != nullptr ? fusion->gate_ids : ids;
++                GGML_ASSERT(gate_ids->type == GGML_TYPE_I32);
++                GGML_ASSERT(gate_ids->nb[0] == sizeof(int32_t));
++                GGML_ASSERT(gate_ids->ne[0] == ids->ne[0] && gate_ids->ne[1] == ids->ne[1]);
++                fusion_local.gate_ids = gate_ids->data;
++                fusion_local.gate_ids_stride = (uint32_t) (gate_ids->nb[1] / sizeof(int32_t));
++            } else {
++                GGML_ASSERT(fusion->gate_ids == nullptr);
++            }
+         }
+         if (fusion->gate_bias) {
+             GGML_ASSERT(fusion->gate_bias->type == GGML_TYPE_F32);
+@@ -1699,9 +2154,23 @@ void ggml_cuda_mul_mat_vec_q(
          if (fusion->x_scale) {
              GGML_ASSERT(fusion->x_scale->type == GGML_TYPE_F32);
              GGML_ASSERT(ggml_is_contiguous(fusion->x_scale));
@@ -24022,7 +24047,7 @@ index b2b1c9bbb..4cd2d41af 100644
          if (fusion->gate_scale) {
              GGML_ASSERT(fusion->gate_scale->type == GGML_TYPE_F32);
              GGML_ASSERT(ggml_is_contiguous(fusion->gate_scale));
-@@ -1710,10 +2169,114 @@ void ggml_cuda_mul_mat_vec_q(
+@@ -1710,10 +2179,114 @@ void ggml_cuda_mul_mat_vec_q(
          }
          fusion_local.glu_op = fusion->glu_op;
          fusion_local.glu_limit = fusion->glu_limit;
@@ -24098,8 +24123,10 @@ index b2b1c9bbb..4cd2d41af 100644
 +            fusion_local.gdn_gate_seg = fusion->gdn_gate_seg;
 +            fusion_local.gdn_beta_seg = fusion->gdn_beta_seg;
 +        }
-+    }
-+
+     }
+ 
+-    // If src0 is a temporary compute buffer, clear any potential padding.
+-    if (ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
 +    // MoE down + weighted reduction fold, armed by ggml_cuda_mwr_fold_mark for this MUL_MAT_ID
 +    if (ids && ctx.mwr_fold_experts == dst && ggml_cuda_mwr_fold_serve_ok(ctx, dst) &&
 +            fusion_local.gate == nullptr && fusion_local.shared_up == nullptr &&
@@ -24126,11 +24153,9 @@ index b2b1c9bbb..4cd2d41af 100644
 +                ctx.mwr_fold_wscale == nullptr ? "none" : (ctx.mwr_fold_wscale_per_expert ? "per-expert" : "per-tensor"));
 +        ctx.mwr_done_graph = ctx.mwr_fold_graph;
 +        ctx.mwr_done_idx   = ctx.mwr_fold_idx;
-     }
++    }
 +    ctx.mwr_fold_experts = nullptr;
- 
--    // If src0 is a temporary compute buffer, clear any potential padding.
--    if (ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
++
 +    // If src0 is a temporary compute buffer, clear any potential padding.  A redirected expert
 +    // table (wip/moe-expert-cache) carries no buffer; its compact arena has no padding to clear,
 +    // and `ggml_nbytes(src0)` would describe the full expert count, so the memset below would run
@@ -24139,7 +24164,7 @@ index b2b1c9bbb..4cd2d41af 100644
          const size_t size_data  = ggml_nbytes(src0);
          const size_t size_alloc = ggml_backend_buffer_get_alloc_size(src0->buffer, src0);
          if (size_alloc > size_data) {
-@@ -1725,15 +2288,30 @@ void ggml_cuda_mul_mat_vec_q(
+@@ -1725,15 +2298,30 @@ void ggml_cuda_mul_mat_vec_q(
  
      const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
      // [TAG_CONVERT_SCRATCH] the producer of src1 may have written the q8_1 rows already
@@ -24179,7 +24204,7 @@ index b2b1c9bbb..4cd2d41af 100644
      }
  
      const int64_t s01 = src0->nb[1] / ts_src0;
-@@ -1758,13 +2336,579 @@ void ggml_cuda_mul_mat_vec_q(
+@@ -1758,13 +2346,579 @@ void ggml_cuda_mul_mat_vec_q(
  
      const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
  
@@ -24761,7 +24786,7 @@ index b2b1c9bbb..4cd2d41af 100644
  void ggml_cuda_op_mul_mat_vec_q(
      ggml_backend_cuda_context & ctx,
      const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, const char * src0_dd_i, const float * src1_ddf_i,
-@@ -1790,8 +2934,1193 @@ void ggml_cuda_op_mul_mat_vec_q(
+@@ -1790,8 +2944,1195 @@ void ggml_cuda_op_mul_mat_vec_q(
  
      ggml_cuda_mm_fusion_args_device fusion_local{};
      mul_mat_vec_q_switch_type(
@@ -25902,16 +25927,18 @@ index b2b1c9bbb..4cd2d41af 100644
 +    // issue #294: the ROUTED pair is read directly (the shared pair is a dense weight), so resolve both
 +    // routed lanes through the cache exactly as the per-op chain would.  One lane served and one staged
 +    // (MIXED) means the scheduler filled only one copy: stand the fusion down.
-+    ggml_tensor src0_c, ids_c, gate_c;
++    ggml_tensor src0_c, ids_c, gate_c, gate_ids_c;
 +    const ggml_tensor * up_ids = up->op == GGML_OP_MUL_MAT_ID ? up->src[2] : nullptr;
 +    const moe_cache_serve_status serve = moe_cache_fusion_serve(routed, up->src[0], fusion.gate, up_ids,
-+                                                               ctx.device, ctx.stream(), &src0_c, &ids_c, &gate_c);
++                                                               ctx.device, ctx.stream(), &src0_c, &ids_c, &gate_c,
++                                                               false, &gate_ids_c);
 +    moe_cache_fusion_launched(serve, 5);
 +    if (serve == MOE_CACHE_SERVE_MIXED) {
 +        return 0;
 +    }
 +    if (serve == MOE_CACHE_SERVE_IN_PLACE) {
 +        fusion.gate = &gate_c;
++        fusion.gate_ids = &gate_ids_c;
 +        ggml_cuda_mul_mat_vec_q(ctx, &src0_c, up->src[1], &ids_c, routed, &fusion);
 +    } else {
 +        // STAGED: the lanes the scheduler copied (the serve query re-filled any a broken take-over promise
