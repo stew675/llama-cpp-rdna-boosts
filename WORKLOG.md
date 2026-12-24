@@ -16,6 +16,29 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261224.002 (r621) -- release actions: tag/push, GitHub Release assets and workflows success, fork refresh; container publish on the radiance worker owed
+
+**Release.**  `release.json` records `v20-6a72ead81-r621` (base `6a72ead81`, 20 official + 1 temporary = 21 default
+blocks, tree `8746dfea1a345ae7570a31962d75c3b7a3eabad2`, derived tip `e2a313ac7`).  Release commit
+`fe342133e87eb89ec3211846b9377314e196c311` on `main` tagged annotated `v20-6a72ead81-r621` (tag object
+`0968da9f890b8b476e312c380699239cf1daea97`) and pushed to `origin main` + tag.  Tag-triggered `Release patch set`
+run `51576173863` completed `success`; both `Validate delivery set` runs (`51576173881` tag, `51576171005` main)
+completed `success`.  GitHub Release `rdna-boosts v20-6a72ead81-r621` (not a draft) carries `patches.tar.gz`
+(`sha256:9c8a95addb23193f68d2153297ec0f4db5d88427aa8402905cd8e2a747a35e6c`), `rdna-boosts-all.patch`
+(`sha256:9bef935bb181c7c9fd7906eba1a0e577e7785db86ace411641019dfbb039bc55`), `release.json`
+(`sha256:eaf2ff34bfc18d5b2c6d1ed5030afe508bef6da42d467867d61f1e592122071d`) and `SHA256SUMS`
+(`sha256:f27ece71c72179c4bb4912b8eecea963744d11298a75b56463e39da00cbc297b`).
+
+**Fork refresh.**  `scripts/fork-refresh.sh --push --yes`: strict 21/21 apply at base `6a72ead81`, tree
+`8746dfea1a345ae7570a31962d75c3b7a3eabad2` match, applied tip `e2a313ac7` == `release.json.tip`, force-with-lease
+push to `git@github.com:stew675/llama.cpp.git` at `e2a313ac7b9337a298b56bf9001f4f3f508bb56c` (`gh api
+repos/stew675/llama.cpp/branches/rdna-boosts` reads the same SHA and tree `8746dfea1a345ae7570a31962d75c3b7a3eabad2`).
+
+**Containers (owed).**  `scripts/build-containers.sh --verify-only` run after the tag reported the r621 tags
+`MISSING` (`3 missing, 0 stale, 0 module-coverage, 3/6 present`); the off-host radiance worker watcher polls every
+~10 min and had not yet built this tag.  No full container build was run on the primary box; `--verify-only`
+remains owed once the worker reports the image pushed.
+
 ## 261224.001 (r621) -- RDNA3.5-scoped NemoChonk/MXFP4 optimization pass: dense exact k-quant INT8-WMMA, routed MXFP4, fused FFN activation/Q8_1 cache; Q6_K capped to the stock-MMQ domain; TODO #496 filed; release `v20-6a72ead81-r621` prepared (not tagged/pushed)
 
 **Scope and rebase.**  Rebased the in-progress MXFP4/activation prototype onto r620 (`6a72ead81` base, release
