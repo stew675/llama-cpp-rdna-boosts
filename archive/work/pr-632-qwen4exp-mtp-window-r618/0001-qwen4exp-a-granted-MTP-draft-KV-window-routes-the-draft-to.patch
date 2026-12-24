@@ -1,0 +1,109 @@
+From fc2dfb4104a1ead795f2021925adee19d6fc6fd5 Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Thu, 24 Dec 2026 06:05:35 -0800
+Subject: [PATCH] qwen4exp: a granted MTP draft KV window routes the draft to
+ the plain KV cache
+
+--spec-draft-kv-window auto|N was silently ignored for the qwen4exp MTP draft
+while the sparse draft is on (LLAMA_MTP_SPARSE, default on): create_memory
+returned the hybrid-idx memory sized n_ctx_seq before the window logic in
+create_memory_attn was reached, so neither its INFO (granted) nor its WARN
+(declined) was printed and the draft cache stayed -c cells.
+
+The indexer cache has no window and only the plain cache can be a ring, so
+when llama_spec_draft_kv_cells() grants a window the MTP context now takes the
+plain KV branch with dense draft attention -- the same memory and graph as
+LLAMA_MTP_SPARSE=0 with that window -- and says so in one INFO line.  A window
+the user asked for that is declined keeps the sparse draft and logs the same
+WARN as the plain path, under the same condition.
+
+graph_mtp now follows the memory type that create_memory built (dynamic_cast
+of the MTP context's memory context) instead of re-reading the switch, so the
+two cannot disagree.
+
+--spec-draft-kv-window 0 (the default) is unchanged.
+---
+ src/models/qwen4exp.cpp | 45 +++++++++++++++++++++++++++++++----------
+ 1 file changed, 34 insertions(+), 11 deletions(-)
+
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 4c1d1cb0c0..bfccabb955 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -1,5 +1,6 @@
+ #include "models.h"
+ #include "llama-batch.h"
++#include "llama-ext.h"
+ #include "llama-impl.h"
+ #include "llama-memory-hybrid-idx.h"
+ #include "llama-memory-recurrent.h"
+@@ -108,8 +109,8 @@ static int qsa_arch_gfx() {
+     return gfx;
+ }
+ 
+-// The qwen4exp MTP draft can attend sparsely (QSA) like the trunk.  The memory type
+-// (create_memory) and the graph routing (graph_mtp) must agree, so both read this one switch.
++// The qwen4exp MTP draft can attend sparsely (QSA) like the trunk.  create_memory reads this
++// switch to pick the memory type, and graph_mtp follows the memory type it was given.
+ //
+ // **ON by default**: the MTP draft uses the trunk's hybrid-idx memory and attends its prefill
+ // sparsely (QSA) above the depth gate (LLAMA_MTP_SPARSE_MIN_KV, default 32768).  Measured on
+@@ -977,11 +978,32 @@ llama_memory_i * llama_model_qwen4exp::create_memory(const llama_memory_params &
+     if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+         // The qwen4exp MTP draft attends sparsely (QSA) like the trunk by default, so
+         // its MTP context gets an indexer cache instead of a plain KV cache.
+-        // LLAMA_MTP_SPARSE=0 restores the plain cache + dense draft attention;
+-        // graph_mtp reads the same env, so the memory type and the graph routing cannot
+-        // disagree.
+-        const bool mtp_sparse = qwen4exp_mtp_sparse_enabled();
+-        if (mtp_sparse && hparams.indexer_head_size > 0) {
++        // LLAMA_MTP_SPARSE=0 restores the plain cache + dense draft attention, and so
++        // does a granted --spec-draft-kv-window: the indexer cache has no window, and
++        // only the plain cache can be a ring.  graph_mtp follows the memory type built
++        // here, so the two cannot disagree.
++        bool mtp_sparse = qwen4exp_mtp_sparse_enabled() && hparams.indexer_head_size > 0;
++        if (mtp_sparse) {
++            uint32_t win = 0;
++            const uint32_t cells = llama_spec_draft_kv_cells(cparams.n_ctx_seq, cparams.n_ubatch,
++                                                             cparams.n_seq_max, cparams.kv_unified,
++                                                             cparams.spec_draft_kv_window, &win);
++            if (cells != 0) {
++                LLAMA_LOG_INFO("%s: MTP draft KV window granted -> plain KV cache + dense draft "
++                               "attention (the sparse draft's indexer cache has no window)\n", __func__);
++                mtp_sparse = false;
++            } else if (cparams.spec_draft_kv_window > 0 ||
++                       (cparams.spec_draft_kv_window < 0 && cparams.n_ctx_seq > 65536)) {
++                LLAMA_LOG_WARN("%s: MTP draft KV window: declined for %u cells per stream x %u "
++                               "sequence(s) (%s) -- the sparse draft cache stays %u cells and no "
++                               "draft is truncated\n", __func__, cparams.n_ctx_seq, cparams.n_seq_max,
++                               cparams.spec_draft_kv_window < 0
++                                   ? "--spec-draft-kv-window auto: 65536 cells would not fit"
++                                   : "--spec-draft-kv-window N: N would not fit",
++                               cparams.n_ctx_seq);
++            }
++        }
++        if (mtp_sparse) {
+             llama_memory_hybrid_idx::layer_filter_cb f_attn =
+                 [&](uint32_t il) { return il >= hparams.n_layer(); };
+             llama_memory_hybrid_idx::layer_filter_cb f_recr =
+@@ -1631,12 +1653,13 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+     ggml_tensor * inp_pos     = build_inp_pos();
+     ggml_tensor * inp_out_ids = build_inp_out_ids();
+ 
+-    // The MTP context is a hybrid-idx memory when the sparse draft is on (create_memory reads the
+-    // same switch), so the draft head can use the same sparse attention path as the trunk - one QSA
+-    // call per target chunk, as the reference does.  Otherwise it stays a plain KV cache.
++    // The MTP context is a hybrid-idx memory when create_memory chose the sparse draft, so the draft
++    // head can use the same sparse attention path as the trunk - one QSA call per target chunk, as the
++    // reference does.  Otherwise (LLAMA_MTP_SPARSE=0, or a granted draft KV window) it is a plain KV
++    // cache: follow the memory type actually built rather than re-deciding here.
+     llm_graph_input_attn_kv * inp_attn = nullptr;
+     const llama_memory_hybrid_idx_context * mctx_hyb = nullptr;
+-    if (qwen4exp_mtp_sparse_enabled() && hparams.indexer_head_size > 0) {
++    if (dynamic_cast<const llama_memory_hybrid_idx_context *>(mctx) != nullptr) {
+         auto * inp_hyb = build_inp_mem_hybrid();
+         const auto * m = static_cast<const llama_memory_hybrid_idx_context *>(inp_hyb->mctx);
+         if (m->get_idx() != nullptr) {
+-- 
+2.53.0
+
