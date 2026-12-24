@@ -1,0 +1,110 @@
+# DECISIONS — inherited policy and the questions this climb may open
+
+The previous registers are
+[`archive/work/upstream-rebase-261220/DECISIONS.md`](../upstream-rebase-261220/DECISIONS.md) (D401–D407) and
+[`archive/work/upstream-rebase-261216/DECISIONS.md`](../upstream-rebase-261216/DECISIONS.md) (D201–D303).
+Their rulings carry forward unless this delta changes the facts.  A row marked **OPEN** is a stop-and-ask under
+`AGENTS.md` rules 12/13/14.  Nothing in this delta has yet required a new maintainer ruling.
+
+---
+
+## Carried policy (binding without re-asking)
+
+### D401 — TQ1_0/TQ2_0: delivery block `0009` stays the active path
+
+No new upstream TQ commit in `6a72ead81..9c6a37dab`.  Keep the delivery TQ kernels, authorship and credit;
+never renumber/replace/narrow delivery TQ types, predicates or instances.  Run `gate-tq.sh` if any shared TQ
+file is touched.
+
+### D402 — Upstream MoE cache stays separate and dormant
+
+Upstream's `src/llama-moe-cache.{cpp,h}` engine and the delivery's CUDA slab/expert cache
+(`ggml/src/ggml-cuda/moe-expert-cache.{cu,h}`, block `0008`) are **two engines**.  Keep upstream's engine whole
+and separate; `--moe-cache-mib` stays default off; the delivery CUDA cache remains the primary default path.
+Union this delta's upstream cache commits (`cf11ccf42` warmup, `3432cc9af` Apple speculative-page fix,
+`d106dbe71` server mmproj VRAM with `--moe-cache-fit`, `841b0c287` DFlash draft contexts) into the CLI/fit/
+server plumbing without changing delivery defaults or routing delivery expert access through upstream's engine.
+
+### D403 — `qwen4exp`: the delivery graph is the default; measure genuine additions
+
+`0301` stays retired.  The delivery `qwen4exp.cpp` graph (QSA derived visibility, PLE conv fold, hc fusions,
+DFlash taps, MTP head) is the default.  `20dfac565` touches `qwen4exp.cpp` for `--kv-offload-dir`; union its
+capability without replacing the delivery graph.  Adopt an upstream graph change only with an op-level /
+four-axis A/B; keep both arms and record any owed measurement (never silently replace).
+
+### D404 — Delivery tests in `tests/test-backend-ops/` are preserved
+
+Upstream's split tree is already in place (`attention.cpp`, `fusion.cpp`, `gemm.cpp`, `common.{cpp,h}`,
+`other.cpp`, ...).  Port every upstream test addition and keep every delivery test/hook (harness hooks, HC/MMB/
+quant/TQ/FA cases).  Never drop a delivery case to resolve a conflict.
+
+### D405 — NextN hidden width and `n_embd_out_impl`
+
+Both capabilities stay: the delivery's `n_embd_out_impl` / graph-produced row width (`gate-embeddings.sh`, r486)
+and upstream's separate NextN hidden width.  Widen, never rename or narrow.  This delta adds upstream's
+`mtmd` -> `llama_batch_ext` move and server embeddings pool span; keep the delivery row-width contract.
+
+### D406 — Server scheduling: delivery admission/full-stop/parking priority
+
+Where upstream and the delivery both own a server scheduling site, make one union with the delivery's
+admission/parking/full-stop approach as priority (`block 0016`, `gate-kv-admit`, `gate-park-idle-slots`,
+`gate-cache-ram`, `gate-prefill-fairness/duty`, `gate-server-text-reuse`).  Upstream's new capabilities
+(router eviction guard `8aa63a888`, id_slot range check `9fe57f753`, hint injection `2bd161d32`, A2A/embeddings
+pool span `aa23e8815`) are added where they do not displace a delivery mechanism.
+
+### D407 — Sparse-tile FA / RDNA tuning
+
+The delivery keeps its sparse-tile FA gates and RDNA tuning (`TODO` #484).  This delta's FA commits
+(`3829b077c` ncols2 trimming, `471dec17a`/`205...` Vulkan, `e4b54f391` soft-max sweep) are unioned with
+delivery FA instances preserved; measure only where an upstream hunk would replace a delivery path.
+
+---
+
+## Delta-specific rows (open only if a conflict reaches them)
+
+### D501 — `--kv-offload-dir` vs delivery streaming/growable KV and hybrid memory (HOP-2)
+
+**Context.** `20dfac565` adds a mapped-file K/V tier for sparse-attention layers and touches 20 shared files
+(`llama-kv-cache.*`, `llama-memory-hybrid*.{cpp,h}`, `llama-memory.h`, `llama-context.cpp`, `llama-model.cpp`,
+`qwen4exp.cpp`, `nemochonk.cpp`, `common/*`).  The delivery owns streaming/growable KV (block `0014`), residency/
+attendance, hybrid-index memory and the qwen4exp/nemochonk graphs.
+
+**Default rule (union).** Add the capability opt-in, keep the delivery's streaming/residency/window paths and
+defaults, and preserve all delivery knobs (`preserve.py`).  **Question for the maintainer only if the two
+compete for one allocation/residency decision or a delivery path must be narrowed:** which mechanism owns it?
+Until asked, keep both where they can coexist.
+
+**Status:** OPEN (watch item) — no ruling needed yet.
+
+### D502 — Inkling 2 `OUT_PROD` depth mix (`cbe12fcef`, HOP-6)
+
+**Context.** Upstream changes the inkling depth mix to `OUT_PROD`, touching `inkling2.cpp`,
+`inkling2.{cu,cuh}`, `llama-graph.*`, `llama-cparams.h`, `arg.cpp`, tests.  Delivery block `0011` owns the
+Inkling 2 decode fusions (`depth_mix_pre_f32`, loop controller, FILL/PAD) and `gate-inkling-decode.sh`.
+
+**Carried rule (D403 analogue).** The delivery's Inkling decode path stays the default; adopt upstream's
+`OUT_PROD` only with an op-level/four-axis A/B and keep both arms if measured.  Do not replace the delivery
+`depth_mix_pre_f32` without that measurement.
+
+**Status:** OPEN (measurement rule) — keep delivery default.
+
+### D503 — HGGC backend / GLM-5.4 / new model families (HOP-8/9)
+
+**Context.** `5f8595928` adds a new `ggml` backend (`HGGC`), `29bf7a1b2` adds GLM-5.4 text support, plus
+plamo2 `n_rot`, minimax-01 loader validation, Haiku build.
+
+**Rule.** Additive capabilities: append tables/rows/fields, never shift a delivery enum or break the delivery
+backend target/arch-split wiring.  No feature retirement.  Run `test-llama-archs`, `test-backend-sched`,
+`test-arg-parser`, `check-shlib-symbols.sh`, `validate-set.sh` at the final re-cut.
+
+**Status:** CARRIED policy — no open question.
+
+### D504 — Embeddings server pool span API and `llama_batch_ext` mtmd move (HOP-8/10)
+
+**Context.** `cc69a1f76` moves mtmd embeddings to `llama_batch_ext`; `aa23e8815` adds an embeddings pool span API
+across `llama-ext.h`, `llama-graph.*`, `server-common.*`, `server-context.cpp`, `server-task.h`.
+
+**Rule.** Keep the delivery's `n_embd_out_impl` row-width contract and server admission/parking priority; union
+upstream's APIs around them.  Run `gate-embeddings.sh`, server gates and `test-server-component`.
+
+**Status:** CARRIED policy — no open question.
