@@ -4226,3 +4226,33 @@ prefill KLD 0.000000 / 100.000 % (base PPL 6.3077), width purity PASS, tg128 @ d
 
 Record: `WORKLOG.md` 261223.020; `benchmarks/2026-12-23-pr619-fa-rdna3-iq4nl-loader.md`;
 `INVARIANTS.md` r614; `patches/README.md` 261223.020; `ENVIRONMENT.md` §14.
+
+## 129 (r624, contributor PR #626, block `0014`) — an ngram-mod draft covered by the target's rollback window takes the device `seq_rm` rather than the host checkpoint; the rollback path is near-tie sensitive on a wide verify
+
+**Claim.**  The delivery's `need_n_rs_seq()` sized the target's recurrent rollback window only for a model
+drafter (MTP 3, DFlash2 7), while the n-gram speculators were not clamped by `--spec-draft-n-max` and a
+draft longer than `n_rs_seq` used the server's host checkpoint (save the state before the verify, restore and
+replay on partial acceptance).  Covering the ngram-mod draft length up to 15 (`LLAMA_SPEC_NGRAM_MOD_RS_SHARE`,
+default on) makes those drafts device `seq_rm` rollbacks on configs where `n_min` can be that short (the
+band-clamped MoE path) or the user narrowed `n_max`; it does not change the verify width.
+
+**Rule.**  A rollback-path change inside the already-relaxed wide-verify band (`draft > 8` rows, the
+existing ngram-mod warning and §11/§19 trade) may move greedy text on a near-tie; it must not move the
+no-spec prefill logits (the share is `n_rs_seq` only, which a no-spec run keeps at 0), and it must not
+change the prefill GDN split (`gate-spec-gdn-split.sh`).  Diff two builds or arms with
+`LLAMA_SPEC_NGRAM_MOD_RS_SHARE=0` to isolate the pre-r624 rollback arithmetic; judge a speculator text claim
+by its basins (`scripts/textbasin.sh`), not a single run on a wide verify.  A config whose ngram-mod drafts
+cannot be shorter than the cap (dense/slab-declined, default `n_min` 48) keeps the pre-r624 depth.
+
+**Numbers (gfx1201 / ROCm 10.2, 2 × R9700 `-sm tensor`, Flash-Next GSQ-RCO-IQ3_S + shared Q4_K_M MTP,
+`-c 32768 -ub 2048 -ctk q8_0 -ctv q8_0 -ncmoe 48 --host-experts pool -np 4`, greedy seed 1, 1200 tokens).**
+MTP n3 + ngram-mod: 4/5 repo prompts byte-identical across stock / final / `RS_SHARE=0` (kill switch
+restores stock text and depth 3); `prompts/code-python.txt` moves from stock/kill `0093495042a3` to
+`de7d0f0c4385` (the submitter's code prompt showed the same near-tie difference: their stock, replay and
+patch arms disagreed there).  Recall (the ngram-mod-heavy prompt) reads one text `7937fa9e814c` and gains
++18.7 % over the kill switch (141.92 -> 168.47 t/s); ngram-mod alone on recall reads one text and gains
++10.0 % (214.51 -> 236.02 t/s, checkpoint restore 1 -> 0).  The submitted patch had the same trade at depth
+<= 15; no prefill-only arm is affected (`gate-prefill-logits.sh` 0.000000 / 100.000 %).
+
+Record: `WORKLOG.md` 261224.007; `benchmarks/2026-12-24-pr626-ngram-mod-rollback.md`; `INVARIANTS.md` r624;
+`DIAGNOSTIC.md` §3; `patches/README.md` 261224.007.

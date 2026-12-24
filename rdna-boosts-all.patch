@@ -1605,7 +1605,7 @@ index e4e4aaf54..afc82f0cb 100644
  // override special tokens for testing
  void        common_chat_templates_set_specials(struct common_chat_templates * tmpls, common_peg_tokens specials);
 diff --git a/common/common.cpp b/common/common.cpp
-index 7fd7cb119..b17ddd6cf 100644
+index 7fd7cb119..8a6435afd 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
 @@ -7,6 +7,7 @@
@@ -1851,7 +1851,7 @@ index 7fd7cb119..b17ddd6cf 100644
      if (model_only) {
          return;
      }
-@@ -1852,7 +2018,153 @@ common_init_result::common_init_result(common_params & params, bool model_only)
+@@ -1852,7 +2018,186 @@ common_init_result::common_init_result(common_params & params, bool model_only)
          cparams.n_samplers = pimpl->samplers_seq_config.size();
      }
  
@@ -2000,12 +2000,45 @@ index 7fd7cb119..b17ddd6cf 100644
 +    // the band-limited width instead (`llama_context::verify_batch_width()`), so a live arena still
 +    // reserves for the clamped draft rather than for the wide one.
 +
++    // The ngram-mod share of the rollback window (`need_n_rs_seq()` covers ngram-mod drafts up to 15) is only
++    // worth its pending columns if ngram-mod drafts can be that short, and it must leave the ubatch wider than
++    // n_rs_seq + 1 (`split_equal` keeps n_rs_seq + 1 tail tokens).  ngram-mod discards a draft shorter than
++    // min(n_min, n_max); only the band clamp below lowers n_min (default 48), so without it every draft is longer
++    // than any window and would take the server's checkpoint path anyway.  Cap the share here, before the context
++    // is created; the model drafter's own n_max is never lowered.  The band read here is the model-load answer:
++    // if the slab declines later the drafts stay wide and are checkpointed as before (a draft longer than
++    // n_rs_seq is checkpointed whole).
++    if (const uint32_t n_model = params.speculative.n_rs_seq_model(); cparams.n_rs_seq > n_model) {
++        uint32_t n_b = cparams.n_batch;
++        if (cparams.n_ctx > 0) {
++            n_b = std::min(n_b, cparams.n_ctx); // as llama_context (causal attention)
++        }
++        const uint32_t n_ub = std::min(n_b, cparams.n_ubatch == 0 ? n_b : cparams.n_ubatch); // as llama_context
++        uint32_t cap = n_ub > 2 ? n_ub - 2 : 0;
++        const int moe_band = llama_model_moe_cache_band(model);
++        int32_t ng_min = std::min(params.speculative.ngram_mod.n_min, params.speculative.ngram_mod.n_max);
++        if (moe_band > 1) {
++            cap = std::min(cap, (uint32_t) (moe_band - 1));
++            const char * env = getenv("LLAMA_SPEC_NGRAM_MOD_BAND_CLAMP"); // same switch as the clamp below
++            if (env == nullptr || atoi(env) != 0) {
++                ng_min = std::min(ng_min, moe_band - 1);
++            }
++        }
++        const uint32_t want = std::min(cparams.n_rs_seq, cap);
++        cparams.n_rs_seq = ng_min > (int32_t) want ? n_model : std::max(n_model, want);
++        if (cparams.n_rs_seq > n_model) {
++            LOG_INF("common_init_result: ngram-mod rollback window n_rs_seq %u -> %u (MoE verify band %d, ubatch %u; "
++                    "LLAMA_SPEC_NGRAM_MOD_RS_SHARE=0 restores %u)\n",
++                    n_model, cparams.n_rs_seq, moe_band, n_ub, n_model);
++        }
++    }
++
      llama_context * lctx = llama_init_from_model(model, cparams);
 +    llama_model_set_embeddings_layer_inp_preset(model, nullptr, 0); // only this context: not an MTP draft context made later
      if (lctx == NULL) {
          COM_ERR("failed to create context with model '%s'\n", params.model.path.c_str());
          return;
-@@ -1860,6 +2172,28 @@ common_init_result::common_init_result(common_params & params, bool model_only)
+@@ -1860,6 +2205,28 @@ common_init_result::common_init_result(common_params & params, bool model_only)
  
      pimpl->context.reset(lctx);
  
@@ -2034,7 +2067,7 @@ index 7fd7cb119..b17ddd6cf 100644
      set_process_priority(params.cpuparams.priority);
  
      pimpl->threadpools.init(lctx, params);
-@@ -1869,6 +2203,14 @@ llama_model * common_init_result::model() {
+@@ -1869,6 +2236,14 @@ llama_model * common_init_result::model() {
      return pimpl->model.get();
  }
  
@@ -2049,7 +2082,7 @@ index 7fd7cb119..b17ddd6cf 100644
  llama_context * common_init_result::context() {
      return pimpl->context.get();
  }
-@@ -1898,8 +2240,159 @@ static void common_batch_set_zero_state(common_batch & batch, const llama_model
+@@ -1898,8 +2273,159 @@ static void common_batch_set_zero_state(common_batch & batch, const llama_model
      }
  }
  
@@ -2211,7 +2244,7 @@ index 7fd7cb119..b17ddd6cf 100644
  
      llama_model * model = res->model();
      if (model == NULL) {
-@@ -2133,6 +2626,23 @@ void common_memory::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, lla
+@@ -2133,6 +2659,23 @@ void common_memory::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, lla
      }
  }
  
@@ -2235,7 +2268,7 @@ index 7fd7cb119..b17ddd6cf 100644
  void common_memory::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos delta) const {
      common_context_seq_add(ctx_tgt, seq_id, p0, p1, delta);
      if (ctx_dft) {
-@@ -2152,9 +2662,38 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
+@@ -2152,9 +2695,38 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
      llama_set_adapters_lora(ctx, loras.data(), loras.size(), scales.data());
  }
  
@@ -2274,7 +2307,7 @@ index 7fd7cb119..b17ddd6cf 100644
      if (!params.devices.empty()) {
          mparams.devices = params.devices.data();
      }
-@@ -2164,8 +2703,24 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+@@ -2164,8 +2736,24 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
      mparams.split_mode      = params.split_mode;
      mparams.load_mode       = params.load_mode;
      mparams.lazy_mode = params.lazy_mode;
@@ -2299,7 +2332,7 @@ index 7fd7cb119..b17ddd6cf 100644
      mparams.use_extra_bufts = !params.no_extra_bufts;
      mparams.no_host         = params.no_host;
  
-@@ -2186,7 +2741,8 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+@@ -2186,7 +2774,8 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
      mparams.progress_callback           = params.load_progress_callback;
      mparams.progress_callback_user_data = params.load_progress_callback_user_data;
      mparams.no_alloc                    = params.no_alloc;
@@ -2309,7 +2342,7 @@ index 7fd7cb119..b17ddd6cf 100644
  
      return mparams;
  }
-@@ -2204,12 +2760,53 @@ struct llama_model * common_model_load(const std::vector<std::string> & paths, c
+@@ -2204,12 +2793,53 @@ struct llama_model * common_model_load(const std::vector<std::string> & paths, c
      return llama_model_load_from_splits(c_paths.data(), c_paths.size(), mparams);
  }
  
@@ -2347,7 +2380,7 @@ index 7fd7cb119..b17ddd6cf 100644
 +    }
 +    if (!logged) {
 +        LOG_INF("LLAMA_NGRAM_V2_REPLAY=1: asking for a replay rollback of %d tokens for the n-gram drafts "
-+                "(model drafter depth %u; archs without replay ignore it)\n", n_max, params.speculative.need_n_rs_seq());
++                "(model drafter depth %u; archs without replay ignore it)\n", n_max, params.speculative.n_rs_seq_model());
 +        logged = true;
 +    }
 +    return (uint32_t) n_max;
@@ -2363,7 +2396,7 @@ index 7fd7cb119..b17ddd6cf 100644
      cparams.n_outputs_max     = std::max(params.n_outputs_max, 0);
      cparams.n_outputs_max_per_seq = std::max(params.n_outputs_max_per_seq, 0);
      cparams.n_batch           = params.n_batch;
-@@ -2236,6 +2833,18 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+@@ -2236,6 +2866,18 @@ struct llama_context_params common_context_params_to_llama(const common_params &
      cparams.op_offload        = !params.no_op_offload;
      cparams.swa_full          = params.swa_full;
      cparams.kv_unified        = params.kv_unified;
@@ -2382,7 +2415,7 @@ index 7fd7cb119..b17ddd6cf 100644
  
      cparams.type_k = params.cache_type_k;
      cparams.type_v = params.cache_type_v;
-@@ -2354,6 +2963,15 @@ std::vector<llama_token> common_tokenize(
+@@ -2354,6 +2996,15 @@ std::vector<llama_token> common_tokenize(
      return result;
  }
  
@@ -2398,7 +2431,7 @@ index 7fd7cb119..b17ddd6cf 100644
  std::string common_token_to_piece(const struct llama_context * ctx, llama_token token, bool special) {
      const llama_model * model = llama_get_model(ctx);
      const llama_vocab * vocab = llama_model_get_vocab(model);
-@@ -2840,7 +3458,9 @@ bool common_prompt_batch_decode(
+@@ -2840,7 +3491,9 @@ bool common_prompt_batch_decode(
                                 int & n_past,
                                 int   n_batch,
                    std::string_view   state_path,
@@ -2409,7 +2442,7 @@ index 7fd7cb119..b17ddd6cf 100644
      if (n_new == 0) {
          return true;
      }
-@@ -2876,6 +3496,56 @@ bool common_prompt_batch_decode(
+@@ -2876,6 +3529,56 @@ bool common_prompt_batch_decode(
          }
          n_past++;
      } else {
@@ -2467,7 +2500,7 @@ index 7fd7cb119..b17ddd6cf 100644
          common_batch batch = common_batch_get_one(ctx, new_tokens);
          if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
 diff --git a/common/common.h b/common/common.h
-index 57c1e6f95..6d12f435a 100644
+index 57c1e6f95..a9aca2803 100644
 --- a/common/common.h
 +++ b/common/common.h
 @@ -14,12 +14,14 @@
@@ -2581,7 +2614,7 @@ index 57c1e6f95..6d12f435a 100644
      common_params_speculative_ngram_map ngram_simple;
      common_params_speculative_ngram_map ngram_map_k;
      common_params_speculative_ngram_map ngram_map_k4v;
-@@ -420,14 +452,67 @@ struct common_params_speculative {
+@@ -420,21 +452,101 @@ struct common_params_speculative {
          return !draft.mparams.empty();
      }
  
@@ -2598,11 +2631,11 @@ index 57c1e6f95..6d12f435a 100644
 +
 +    // KEEP THIS LIST COMPLETE.  Every type that drafts with a model must be named here or `-md` is ignored
 +    // silently (only a WRN is printed) -- which is exactly what happened to `draft-dflash2`/`draft-lilicorr`:
-+    // upstream #32016 added both types after this predicate was written, `need_n_rs_seq()` below was extended at
++    // upstream #32016 added both types after this predicate was written, `n_rs_seq_model()` below was extended at
 +    // the re-base and this list was not, so `--spec-type draft-dflash2 -md <head>` loaded no drafter at all
 +    // (`wip/state-stage-per-device`, found 2026-11-28).  The set is "every enum value whose impl drafts with a
 +    // model", i.e. everything above the n-gram block except NONE: the n-gram types and NONE are model-free by
-+    // construction, and a new model-drafting type must be added HERE and to `need_n_rs_seq()` in one change.
++    // construction, and a new model-drafting type must be added HERE and to `n_rs_seq_model()` in one change.
 +    bool uses_dft() const {
 +        return std::any_of(types.begin(), types.end(), [](auto t) {
 +            return t == COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE ||
@@ -2626,6 +2659,10 @@ index 57c1e6f95..6d12f435a 100644
          return synth_len != -1.0 || !synth_rates.empty();
      }
  
+-    uint32_t need_n_rs_seq() const {
+-        bool needs_rs_seq = std::any_of(types.begin(), types.end(), [&](auto t) {
+-            return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP     ||
+-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3  ||
 +    // The rollback-snapshot depth the TARGET context must carry.  `n_rs_seq > 0` is not free and it is not
 +    // neutral: it floors the recurrent (chunked-GDN) kernel threshold at `n_rs_seq + 1`, so every decode batch
 +    // runs the SEQUENTIAL GDN kernel and writes/restores one snapshot per token (src/llama-context.cpp,
@@ -2637,22 +2674,54 @@ index 57c1e6f95..6d12f435a 100644
 +    // 33.2 / 33.1 t/s, the same argv plus `--spec-type draft-dflash2` (no `-md`, so nothing loads) reads
 +    // 31.9 / 31.9 -- 3.8 % for a drafter that does not exist.  That is the r378 "a dead `-md` costs decode"
 +    // finding of issue #400: at r378 `--spec-type draft-dflash2 -md X` had `uses_dft()` false, so the drafter
-+    // was never attached, but this predicate still answered n_max from the TYPE alone.  Gate on `has_aux()`
-+    // (a draft context is going to be created).
-     uint32_t need_n_rs_seq() const {
--        bool needs_rs_seq = std::any_of(types.begin(), types.end(), [&](auto t) {
--            return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP     ||
--                   t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3  ||
++    // was never attached, but this predicate still answered n_max from the TYPE alone.  Gate the model share
++    // on `has_aux()` (a draft context is going to be created).
++    //
++    // The rollback depth a MODEL drafter needs (0 when no draft context will be created, or when its type
++    // does not use recurrent rollback).  Kept separate from the n-gram share below so a caller can tell a
++    // model-drafter depth from an ngram-mod depth it may drop again.
++    uint32_t n_rs_seq_model() const {
 +        if (!has_aux()) {
 +            return 0;
 +        }
 +
-+        bool needs_rs_seq = has_mtp() || std::any_of(types.begin(), types.end(), [](auto t) {
++        const bool needs_rs_seq = has_mtp() || std::any_of(types.begin(), types.end(), [](auto t) {
 +            return t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3  ||
                     t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH  ||
                     t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK  ||
                     t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
-@@ -522,6 +607,23 @@ struct common_params {
+                    t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
+         });
+ 
+-        return needs_rs_seq ? draft.n_max : 0u;
++        return needs_rs_seq ? (uint32_t) std::max(draft.n_max, 0) : 0u;
++    }
++
++    uint32_t need_n_rs_seq() const {
++        uint32_t n = n_rs_seq_model();
++
++        // ngram-mod's drafts reach the verify batch too, with or without a model drafter in the chain.  A draft
++        // longer than n_rs_seq is not a rollback target, so the server saves a host checkpoint of the recurrent
++        // state before every such verify and restores + replays it on a partial accept: on 2-GPU Flash-Next that
++        // turned a 15-token verify from 47.6 ms into 77.5 ms.  Cover the ngram-mod draft up to the rollback
++        // depth bound of 15 (`--spec-draft-n-max` clamp, common.cpp); common_init_result caps this share at the
++        // MoE verify band - 1 and below the ubatch before the context is created, and drops it when ngram-mod
++        // drafts cannot be that short (no band clamp: n_min 48).  A wider ngram-mod draft (band clamp off) still
++        // takes the checkpoint path.  `LLAMA_SPEC_NGRAM_MOD_RS_SHARE=0` restores the model-drafter-only depth.
++        if (std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_NGRAM_MOD) != types.end()) {
++            static const bool ngram_share = []() {
++                const char * env = getenv("LLAMA_SPEC_NGRAM_MOD_RS_SHARE");
++                return env == nullptr || atoi(env) != 0;
++            }();
++            if (ngram_share) {
++                n = std::max(n, (uint32_t) std::clamp(ngram_mod.n_max, 0, 15));
++            }
++        }
++        return n;
+     }
+ };
+ 
+@@ -522,6 +634,23 @@ struct common_params {
      enum llama_load_mode  load_mode  = LLAMA_LOAD_MODE_AUTO; // how to load the model
  
      enum llama_lazy_mode lazy_mode = LLAMA_LAZY_MODE_AUTO; // on-demand reading of tensors marked by the arch
@@ -2676,7 +2745,7 @@ index 57c1e6f95..6d12f435a 100644
  
      common_cpu_params cpuparams;
      common_cpu_params cpuparams_batch;
-@@ -610,12 +712,29 @@ struct common_params {
+@@ -610,12 +739,29 @@ struct common_params {
      bool swa_full          = false; // use full-size SWA cache (https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055)
      bool kv_unified        = false; // enable unified KV cache
  
@@ -2706,7 +2775,7 @@ index 57c1e6f95..6d12f435a 100644
      bool no_op_offload     = false; // globally disable offload host tensor operations to device
      bool no_extra_bufts    = false; // disable extra buffer types (used for weight repacking)
      bool no_host           = false; // bypass host buffer allowing extra buffers to be used
-@@ -626,6 +745,23 @@ struct common_params {
+@@ -626,6 +772,23 @@ struct common_params {
      ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
      ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
  
@@ -2730,7 +2799,7 @@ index 57c1e6f95..6d12f435a 100644
      size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
      float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
      bool   moe_cache_fit       = false; // pick the MoE cache parameters that are not set, see common_moe_cache_fit
-@@ -640,6 +776,12 @@ struct common_params {
+@@ -640,6 +803,12 @@ struct common_params {
          bool cpu_share     = false;
      } moe_cache_fit_keep;
  
@@ -2743,7 +2812,7 @@ index 57c1e6f95..6d12f435a 100644
      common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
  
      // multimodal models (see tools/mtmd)
-@@ -689,6 +831,16 @@ struct common_params {
+@@ -689,6 +858,16 @@ struct common_params {
      int32_t cache_disk_max_size_mib = -1;       // -1 = no limit
      int32_t cache_disk_min_tokens = 1024;          // shorter prompts are not saved to disk
  
@@ -2760,7 +2829,7 @@ index 57c1e6f95..6d12f435a 100644
      // llama-connect params
      bool        server_connect      = false;
      std::string server_connect_code = "";
-@@ -971,6 +1123,33 @@ std::string wstring_to_utf8(const std::wstring & str);
+@@ -971,6 +1150,33 @@ std::string wstring_to_utf8(const std::wstring & str);
  std::string common_get_env(const std::string & name);
  void        common_set_env(const std::string & name, const std::string & value);
  
@@ -2794,7 +2863,7 @@ index 57c1e6f95..6d12f435a 100644
  //
  // Filesystem utils
  //
-@@ -1052,12 +1231,21 @@ common_gguf_info common_get_gguf_info(const std::string & fname);
+@@ -1052,12 +1258,21 @@ common_gguf_info common_get_gguf_info(const std::string & fname);
  
  // note: defines the model, context, samplers, ets. lifetimes
  struct common_init_result {
@@ -2817,7 +2886,7 @@ index 57c1e6f95..6d12f435a 100644
      common_sampler * sampler(llama_seq_id seq_id);
      void reset_samplers();
  
-@@ -1070,7 +1258,7 @@ private:
+@@ -1070,7 +1285,7 @@ private:
  
  using common_init_result_ptr = std::unique_ptr<common_init_result>;
  
@@ -2826,7 +2895,7 @@ index 57c1e6f95..6d12f435a 100644
  
  struct llama_model_params   common_model_params_to_llama  (      common_params & params);
  struct llama_context_params common_context_params_to_llama(const common_params & params);
-@@ -1140,6 +1328,16 @@ struct common_memory {
+@@ -1140,6 +1355,16 @@ struct common_memory {
      void seq_rm (llama_seq_id seq_id, llama_pos p0, llama_pos p1) const;
      void seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos delta) const;
      void seq_cp (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) const;
@@ -2843,7 +2912,7 @@ index 57c1e6f95..6d12f435a 100644
  };
  
  //
-@@ -1231,7 +1429,9 @@ bool common_prompt_batch_decode(
+@@ -1231,7 +1456,9 @@ bool common_prompt_batch_decode(
                                 int & n_past,
                                 int   n_batch,
                    std::string_view   state_path,
@@ -2854,7 +2923,7 @@ index 57c1e6f95..6d12f435a 100644
  
  // replays the last token after loading state to regenerate logits
  // used after loading session state to ensure the sampling context has valid logits
-@@ -1255,6 +1455,15 @@ std::vector<llama_token> common_tokenize(
+@@ -1255,6 +1482,15 @@ std::vector<llama_token> common_tokenize(
                          bool   add_special,
                          bool   parse_special = false);
  
@@ -2870,7 +2939,7 @@ index 57c1e6f95..6d12f435a 100644
  // tokenizes a token into a piece, optionally renders special/control tokens
  // should work similar to Python's `tokenizer.id_to_piece`
  std::string common_token_to_piece(
-@@ -1342,6 +1551,8 @@ inline llama_model_tensor_buft_override llm_ffn_exps_cpu_override() {
+@@ -1342,6 +1578,8 @@ inline llama_model_tensor_buft_override llm_ffn_exps_cpu_override() {
  inline void llm_add_n_cpu_ffn_overrides(int n, const char * ffn_regex, std::vector<llama_model_tensor_buft_override> & overrides) {
      // keep strings alive and avoid leaking memory by storing them in a static list
      static std::list<std::string> buft_override_strings;
@@ -220116,10 +220185,10 @@ index e14f414f8..8c149daa6 100644
      {
 diff --git a/tests/test-spec-type-exclusion.cpp b/tests/test-spec-type-exclusion.cpp
 new file mode 100644
-index 000000000..d03387256
+index 000000000..b3d859fea
 --- /dev/null
 +++ b/tests/test-spec-type-exclusion.cpp
-@@ -0,0 +1,49 @@
+@@ -0,0 +1,86 @@
 +// The speculative types that share ONE draft context are rejected in combination, never merged.
 +//
 +// `draft-mtp` and `draft-mtp-adaptive` are one implementation class
@@ -220166,7 +220235,44 @@ index 000000000..d03387256
 +    assert(init_throws({ COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH, COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK }));
 +    assert(!init_throws({ COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH }));
 +
-+    printf("OK: the shared-draft-context type pairs are rejected and single types are accepted\n");
++    // need_n_rs_seq(): the model drafter's depth, plus the ngram-mod share (capped at 15) even without a
++    // model drafter.  common_init_result caps that share at the MoE verify band - 1 and below the ubatch.
++    {
++        common_params_speculative p;
++        p.types = { COMMON_SPECULATIVE_TYPE_NGRAM_MOD };
++        assert(p.n_rs_seq_model() == 0);
++        assert(p.need_n_rs_seq() == 15); // default n_max 64 -> clamped to the rollback depth bound 15
++
++        p.ngram_mod.n_max = 7;
++        assert(p.need_n_rs_seq() == 7);
++        p.ngram_mod.n_max = 30;
++        assert(p.need_n_rs_seq() == 15);
++        p.ngram_mod.n_max = 0;
++        assert(p.need_n_rs_seq() == 0);
++
++        // an external model drafter (a -md model) answers its own n_max, and ngram-mod takes the larger share
++        p.types = { COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 };
++        p.draft.n_max = 7;
++        assert(p.n_rs_seq_model() == 0); // no -md model: has_aux() is false
++        assert(p.need_n_rs_seq() == 0);
++        p.draft.mparams.path = "draft.gguf";
++        assert(p.n_rs_seq_model() == 7);
++        assert(p.need_n_rs_seq() == 7);
++        p.types.push_back(COMMON_SPECULATIVE_TYPE_NGRAM_MOD);
++        p.ngram_mod.n_max = 64;
++        assert(p.n_rs_seq_model() == 7);
++        assert(p.need_n_rs_seq() == 15);
++
++        // an embedded MTP drafter needs no -md
++        p.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
++        p.draft.mparams.path.clear();
++        p.draft.n_max = 3;
++        assert(p.n_rs_seq_model() == 3);
++        assert(p.need_n_rs_seq() == 3);
++    }
++
++    printf("OK: the shared-draft-context type pairs are rejected, single types are accepted, and "
++           "need_n_rs_seq() covers the ngram-mod share\n");
 +    return 0;
 +}
 diff --git a/tests/test-speculative-adaptive.cpp b/tests/test-speculative-adaptive.cpp
