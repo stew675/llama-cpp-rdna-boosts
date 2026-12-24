@@ -1,3 +1,9 @@
+> **ARCHIVED (2026-12-23, r619): PR #622 prefill MoE up+gate split merge promoted to `archive/work/`** --
+> contributor PR #622 (`@zhq445078388` `register`) was folded into existing block `0012` in
+> `v20-6a72ead81-r619` (tree `2427045b597f715a356cdbf7bc5dad911cac6b92`, derived tip `56ec7dbf8`).  The submission
+> dir is preserved (no stub) under `archive/work/pr-622-prefill-moe-up-gate-merge-r617/`; record `WORKLOG.md`
+> 261223.030, `INVARIANTS.md` r619, `benchmarks/2026-12-23-pr622-prefill-moe-up-gate-merge.md`.
+
 > **ARCHIVED (2026-12-23, r618): PR #617 parallel decode-miss NVMe wave engine + sub-mirror batch repair promoted to `archive/work/`** --
 > contributor PR #617 (`@zhq445078388` `register`) was folded into existing block `0012` in `v20-6a72ead81-r618` (tree `ec98f22db0c683f13a4085b0e85fb6941bcbd368`, derived tip `62ae90672`).  The submission dir is preserved (no stub) under `archive/work/pr-617-moe-parallel-decode-miss-waves-and-submirror-batch-r604/`; record `WORKLOG.md` 261223.028, `INVARIANTS.md` r618, `benchmarks/2026-12-23-pr617-moe-parallel-decode-miss-waves.md`.
 
