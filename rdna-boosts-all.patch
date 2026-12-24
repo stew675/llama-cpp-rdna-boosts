@@ -22058,10 +22058,10 @@ index 00d115619..c2f892018 100644
      file(GLOB   SRCS "template-instances/mmf*.cu")
 diff --git a/ggml/src/ggml-cuda/allreduce-hip.cu b/ggml/src/ggml-cuda/allreduce-hip.cu
 new file mode 100644
-index 000000000..4255950e4
+index 000000000..d490d53bc
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/allreduce-hip.cu
-@@ -0,0 +1,3142 @@
+@@ -0,0 +1,3148 @@
 +#include "common-context.cuh"
 +#include "common-math.cuh"
 +#include "common-reduce.cuh"
@@ -22257,9 +22257,9 @@ index 000000000..4255950e4
 +        uint64_t                    spin_hard_budget_cycles,      // hard wall_clock64() deadline -> poison; 0 = unbounded
 +        T_wire       *              wire_write_base,              // where OUR wire data goes: == host_wire_base, or the peer's VRAM (P2P)
 +        int          *              arrival_write_base,           // where OUR arrival token goes: == arrival_base, or the peer's VRAM (P2P)
-+        bool                        p2p,                          // the read bases are this device's fine-grained VRAM, written by the peer
++        bool                        p2p,                          // wire read base is this device's fine-grained VRAM, arrival read base its uncached VRAM; both written by the peer
 +        bool                        lite) {                       // P2P only: store-count drain + release flag, no system fences
-+    // `lite` (radiance's discipline for fine-grained peer VRAM): the peer scratch and flags are fine-grained, so
++    // `lite` (radiance's discipline for fine-grained peer VRAM): the peer scratch (wire) is fine-grained and the arrival flag uncached device VRAM, so
 +    // writes go straight to the fabric and reads are not served from a stale L2.  Waiting for this wave's
 +    // stores to post (s_wait_storecnt 0) and publishing the flag with a system-scope release store orders the
 +    // data before the flag (PCIe keeps posted writes to one peer in order) without the L2 write-back /
@@ -22744,8 +22744,10 @@ index 000000000..4255950e4
 +    int                       large_blocks = 0; // 0 = auto (8 for <=6 MiB, 16 for >6 MiB); >0 = explicit override
 +    uint64_t                  large_calls  = 0; // -lv 4 teardown census (non-vacuity: the path really ran)
 +    uint64_t                  large_chunks = 0;
-+    // GGML_CUDA_AR_P2P=1: per-device fine-grained VRAM copies of host_wire / arrival (same layout); the peer
-+    // writes into them, the owner polls and reads them locally.
++    // GGML_CUDA_AR_P2P=1: per-device VRAM copies of host_wire / arrival (same layout); the peer
++    // writes into them, the owner polls and reads them locally.  The wire stays fine-grained; the
++    // arrival flag is uncached VRAM because on a partial-P2PDMA topology (P2P write-only, issue #621)
++    // the peer-written fine-grained arrival read stealth-fails as 0 and the poll spins forever.
 +    bool      p2p = false;
 +    uint8_t * p2p_wire[GGML_CUDA_MAX_DEVICES] = {};
 +    uint8_t * p2p_arrival[GGML_CUDA_MAX_DEVICES] = {};
@@ -23555,12 +23557,16 @@ index 000000000..4255950e4
 +            (void) hipGetLastError();
 +            ok = ok &&
 +                 hipExtMallocWithFlags(reinterpret_cast<void **>(&p->p2p_wire[i]), host_wire_total, hipDeviceMallocFinegrained) == hipSuccess &&
-+                 hipExtMallocWithFlags(reinterpret_cast<void **>(&p->p2p_arrival[i]), arrival_bytes, hipDeviceMallocFinegrained) == hipSuccess &&
++                 // The arrival flag is the peer-written, locally-polled spinlock.  On a partial-P2PDMA
++                 // topology (P2P write-only, e.g. Intel P2PDMA) a fine-grained arrival read stealth-fails
++                 // as 0 and the poll spins forever (issue #621); uncached device VRAM keeps the peer's
++                 // write visible to the owner's local read.  The wire buffer stays fine-grained.
++                 hipExtMallocWithFlags(reinterpret_cast<void **>(&p->p2p_arrival[i]), arrival_bytes, hipDeviceMallocUncached) == hipSuccess &&
 +                 hipMemset(p->p2p_arrival[i], 0, arrival_bytes) == hipSuccess;
 +        }
 +        p->p2p = ok;
 +        GGML_LOG_WARN("%s: P2P push all-reduce (GGML_CUDA_AR_P2P=1): %s\n", __func__,
-+                      ok ? "on (wire + arrival in each device's fine-grained VRAM)" : "unavailable, staying on host staging");
++                      ok ? "on (wire in each device's fine-grained VRAM, arrival in uncached VRAM)" : "unavailable, staying on host staging");
 +        (void) hipGetLastError();
 +    }
 +

@@ -1,4 +1,4 @@
-From 8751206f341ff8b4a9e0ee60338950836275a941 Mon Sep 17 00:00:00 2001
+From 4080f4b65f86be0de98c93fee05a23a89acb88e3 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:48 -0600
 Subject: [PATCH 07/20] rdna-boosts: block 0007: the small kernels: norm,
@@ -65,7 +65,7 @@ r573 (contributor PR #566, @zhq445078388, register in CONTRIBUTORS.md): stage_ga
  ggml/src/ggml-backend.cpp                     |   3 +
  ggml/src/ggml-cpu/ops.cpp                     |   7 +
  ggml/src/ggml-cuda/CMakeLists.txt             |   1 +
- ggml/src/ggml-cuda/allreduce-hip.cu           |  39 +
+ ggml/src/ggml-cuda/allreduce-hip.cu           |  43 +
  ggml/src/ggml-cuda/allreduce.cuh              |   4 +
  ggml/src/ggml-cuda/argsort.cu                 |  11 +-
  ggml/src/ggml-cuda/common-context.cuh         |  64 ++
@@ -144,7 +144,7 @@ r573 (contributor PR #566, @zhq445078388, register in CONTRIBUTORS.md): stage_ga
  tests/test-fusion-gate-beta-multiseq.cpp      |   2 +
  tests/test-logits-width-probe.cpp             | 238 +++++
  tests/test-recurrent-state-depth.cpp          | 325 +++++++
- 88 files changed, 6257 insertions(+), 926 deletions(-)
+ 88 files changed, 6261 insertions(+), 926 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/gdn-norm-gate.cuh
  create mode 100644 ggml/src/ggml-cuda/mmvq-ksplit-body.inc
  create mode 100644 ggml/src/ggml-cuda/ssm-gate-beta-q8.cuh
@@ -490,7 +490,7 @@ index 40a9a28b1..286df0214 100644
      file(GLOB   SRCS "template-instances/mmq*.cu")
      list(APPEND GGML_SOURCES_CUDA ${SRCS})
 diff --git a/ggml/src/ggml-cuda/allreduce-hip.cu b/ggml/src/ggml-cuda/allreduce-hip.cu
-index 1642b5e91..dbbdcfd56 100644
+index 86c3afe57..a5eb87a80 100644
 --- a/ggml/src/ggml-cuda/allreduce-hip.cu
 +++ b/ggml/src/ggml-cuda/allreduce-hip.cu
 @@ -480,6 +480,7 @@ struct ggml_cuda_ar_host_mapping {
@@ -501,7 +501,7 @@ index 1642b5e91..dbbdcfd56 100644
          if (rc != hipSuccess) {
              CUDA_CHECK(hipHostFree(host));
              host = nullptr;
-@@ -1010,22 +1011,29 @@ static __global__ void ggml_cuda_ar_large_kernel(
+@@ -1012,22 +1013,29 @@ static __global__ void ggml_cuda_ar_large_kernel(
  // node.  The table is empty unless a pipeline was initialized in fused mode.
  // ---------------------------------------------------------------------------
  static ggml_cuda_ar_stage_fn  ggml_cuda_ar_stage_hook_fns[GGML_CUDA_MAX_DEVICES];
@@ -531,7 +531,7 @@ index 1642b5e91..dbbdcfd56 100644
      auto * p = static_cast<ggml_cuda_ar_pipeline *>(user_data);
      int rank = -1;
      for (int i = 0; i < p->n_devices; ++i) {
-@@ -1052,6 +1060,7 @@ void ggml_cuda_ar_stage_hook_set(int device, ggml_cuda_ar_stage_fn fn, void * us
+@@ -1054,6 +1062,7 @@ void ggml_cuda_ar_stage_hook_set(int device, ggml_cuda_ar_stage_fn fn, void * us
          p->n_devices,
          (int) count);
      CUDA_CHECK(hipGetLastError());
@@ -539,7 +539,7 @@ index 1642b5e91..dbbdcfd56 100644
  
  static uint64_t ggml_cuda_ar_env_u64(const char * name, uint64_t default_value) {
      const char * value = getenv(name);
-@@ -1197,9 +1206,14 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init_raw(
+@@ -1199,9 +1208,14 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init_raw(
          GGML_LOG_WARN("%s: per-call profiling enabled (GGML_CUDA_AR_PROFILE=1); "
                        "this is WIP tuning instrumentation\n", __func__);
              ggml_cuda_set_device(p->devices[i]);
@@ -554,7 +554,7 @@ index 1642b5e91..dbbdcfd56 100644
      }
  
      // Per-device streams and event pools.
-@@ -1333,17 +1347,24 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init_raw(
+@@ -1335,17 +1349,28 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init_raw(
          return nullptr;
      }
  
@@ -568,18 +568,22 @@ index 1642b5e91..dbbdcfd56 100644
 +            (void) hipGetLastError();
              ok = ok &&
 +                 hipExtMallocWithFlags(reinterpret_cast<void **>(&p->p2p_wire[i]), host_wire_total, hipDeviceMallocFinegrained) == hipSuccess &&
-+                 hipExtMallocWithFlags(reinterpret_cast<void **>(&p->p2p_arrival[i]), arrival_bytes, hipDeviceMallocFinegrained) == hipSuccess &&
++                 // The arrival flag is the peer-written, locally-polled spinlock.  On a partial-P2PDMA
++                 // topology (P2P write-only, e.g. Intel P2PDMA) a fine-grained arrival read stealth-fails
++                 // as 0 and the poll spins forever (issue #621); uncached device VRAM keeps the peer's
++                 // write visible to the owner's local read.  The wire buffer stays fine-grained.
++                 hipExtMallocWithFlags(reinterpret_cast<void **>(&p->p2p_arrival[i]), arrival_bytes, hipDeviceMallocUncached) == hipSuccess &&
                   hipMemset(p->p2p_arrival[i], 0, arrival_bytes) == hipSuccess;
          p->p2p = ok;
          GGML_LOG_WARN("%s: P2P push all-reduce (GGML_CUDA_AR_P2P=1): %s\n", __func__,
-                       ok ? "on (wire + arrival in each device's fine-grained VRAM)" : "unavailable, staying on host staging");
+                       ok ? "on (wire in each device's fine-grained VRAM, arrival in uncached VRAM)" : "unavailable, staying on host staging");
 +        (void) hipGetLastError();
 +    }
 +
      if (p->fused) {
          // Stage control: device-mapped so the stage kernel (baked into graphs)
          // and the reduce kernel share per-call slot/token/type state without
-@@ -1351,9 +1372,14 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init_raw(
+@@ -1353,9 +1378,14 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init_raw(
          // (call_count 0 -> slot 0, token 1; F32 input, BF16 wire).
          p->stage_control_host = { 0, 1, 1, 1 };
              ggml_cuda_set_device(p->devices[i]);
@@ -594,7 +598,7 @@ index 1642b5e91..dbbdcfd56 100644
              if (hipMemcpy(p->stage_control_dev[i], &p->stage_control_host,
                            sizeof(ggml_cuda_ar_stage_control), hipMemcpyHostToDevice) != hipSuccess) {
                  GGML_LOG_ERROR("%s: failed to init stage control\n", __func__);
-@@ -1376,10 +1402,15 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init_raw(
+@@ -1378,10 +1408,15 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init_raw(
          }
          // dev_tmp is only used by the pairwise (n_devices == 2) copy-engine path; skip when
          // large_kernel owns all host-staged large ARs or when n_devices >= 3.
@@ -610,7 +614,7 @@ index 1642b5e91..dbbdcfd56 100644
  
      GGML_LOG_INFO("%s: initialized HIP AllReduce pipeline: %zu GPUs, "
                    "%zu KB chunked kernel staging + %zu MB copy-engine staging per GPU\n",
-@@ -1413,6 +1444,12 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init_raw(
+@@ -1415,6 +1450,12 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init_raw(
  }
  
  void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
@@ -623,7 +627,7 @@ index 1642b5e91..dbbdcfd56 100644
      if (!p) {
          return;
      }
-@@ -1813,6 +1850,8 @@ bool ggml_cuda_ar_allreduce_raw(
+@@ -1815,6 +1856,8 @@ bool ggml_cuda_ar_allreduce_raw(
      // shard's accumulator must start at zero.
                  ggml_cuda_set_device(p->devices[i]);
      ggml_cuda_pool_alloc<nv_bfloat16> bf16_tmp[GGML_CUDA_MAX_DEVICES];

@@ -1,4 +1,4 @@
-From deedf9339964d7248736542552ba20661c75cc4b Mon Sep 17 00:00:00 2001
+From 102563ce6317c8605123a9c2956ee5e7b32e148c Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:44 -0600
 Subject: [PATCH 02/20] rdna-boosts: block 0002: the hybrid HIP all-reduce and
@@ -58,22 +58,30 @@ chain, GGML_CUDA_ALLREDUCE=internal, and the collective module when P2P_LARGE is
 contributor's Windows WDDM arms (2x R9700, Qwen3.8-27B / Qwen4-35B-A3B) remain theirs; the delivery's
 Linux arms on gfx1201 are +5.1% pp512 for 2 GPUs and +7.8% for 3 GPUs over baseline, with the prefill-logit
 points 0.000000 (2 GPUs) and 0.000040 (3 GPUs) and greedy hashes identical.
+
+r617 (GitHub issue #621, @kapitalmouse): the opt-in P2P push all-reduce's arrival flag moves from
+fine-grained to uncached device VRAM (`hipDeviceMallocUncached`), keeping the wire buffer fine-grained.
+On a partial-P2PDMA topology (Intel P2PDMA is P2P-write-only) the peer-written fine-grained arrival
+read stealth-fails as 0, so the receiving rank spins forever at its 100% GPU barrier; uncached VRAM
+keeps the peer write visible to the local poll.  The allocation stays inside the existing `ok` check,
+so `GGML_CUDA_AR_P2P=1` still falls back to the host ring when peer access or either allocation fails,
+and the default host-staged path is untouched.  Reported and diagnosed by @kapitalmouse (issue #621).
 ---
- ggml/src/ggml-cuda/allreduce-hip.cu | 1734 +++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/allreduce-hip.cu | 1736 +++++++++++++++++++++++++++
  ggml/src/ggml-cuda/allreduce.cu     |   30 +-
  ggml/src/ggml-cuda/allreduce.cuh    |    4 +
  ggml/src/ggml-cuda/mmvf.cu          |   66 +-
  ggml/src/ggml-cuda/topk-moe.cu      |   32 +
  tools/server/server-context.cpp     |    2 +
- 6 files changed, 1860 insertions(+), 8 deletions(-)
+ 6 files changed, 1862 insertions(+), 8 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/allreduce-hip.cu
 
 diff --git a/ggml/src/ggml-cuda/allreduce-hip.cu b/ggml/src/ggml-cuda/allreduce-hip.cu
 new file mode 100644
-index 000000000..ae5ec54c1
+index 000000000..701ff655c
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/allreduce-hip.cu
-@@ -0,0 +1,1734 @@
+@@ -0,0 +1,1736 @@
 +#include "common-context.cuh"
 +#include "common-math.cuh"
 +#include "common-reduce.cuh"
@@ -199,9 +207,9 @@ index 000000000..ae5ec54c1
 +        uint64_t                    spin_hard_budget_cycles,      // hard wall_clock64() deadline -> poison; 0 = unbounded
 +        T_wire       *              wire_write_base,              // where OUR wire data goes: == host_wire_base, or the peer's VRAM (P2P)
 +        int          *              arrival_write_base,           // where OUR arrival token goes: == arrival_base, or the peer's VRAM (P2P)
-+        bool                        p2p,                          // the read bases are this device's fine-grained VRAM, written by the peer
++        bool                        p2p,                          // wire read base is this device's fine-grained VRAM, arrival read base its uncached VRAM; both written by the peer
 +        bool                        lite) {                       // P2P only: store-count drain + release flag, no system fences
-+    // `lite` (radiance's discipline for fine-grained peer VRAM): the peer scratch and flags are fine-grained, so
++    // `lite` (radiance's discipline for fine-grained peer VRAM): the peer scratch (wire) is fine-grained and the arrival flag uncached device VRAM, so
 +    // writes go straight to the fabric and reads are not served from a stale L2.  Waiting for this wave's
 +    // stores to post (s_wait_storecnt 0) and publishing the flag with a system-scope release store orders the
 +    // data before the flag (PCIe keeps posted writes to one peer in order) without the L2 write-back /
@@ -633,8 +641,10 @@ index 000000000..ae5ec54c1
 +    int                       large_blocks = 0; // 0 = auto (8 for <=6 MiB, 16 for >6 MiB); >0 = explicit override
 +    uint64_t                  large_calls  = 0; // -lv 4 teardown census (non-vacuity: the path really ran)
 +    uint64_t                  large_chunks = 0;
-+    // GGML_CUDA_AR_P2P=1: per-device fine-grained VRAM copies of host_wire / arrival (same layout); the peer
-+    // writes into them, the owner polls and reads them locally.
++    // GGML_CUDA_AR_P2P=1: per-device VRAM copies of host_wire / arrival (same layout); the peer
++    // writes into them, the owner polls and reads them locally.  The wire stays fine-grained; the
++    // arrival flag is uncached VRAM because on a partial-P2PDMA topology (P2P write-only, issue #621)
++    // the peer-written fine-grained arrival read stealth-fails as 0 and the poll spins forever.
 +    bool      p2p = false;
 +    uint8_t * p2p_wire[GGML_CUDA_MAX_DEVICES] = {};
 +    uint8_t * p2p_arrival[GGML_CUDA_MAX_DEVICES] = {};
@@ -1025,7 +1035,7 @@ index 000000000..ae5ec54c1
 +                 hipMemset(p->p2p_arrival[i], 0, arrival_bytes) == hipSuccess;
 +        p->p2p = ok;
 +        GGML_LOG_WARN("%s: P2P push all-reduce (GGML_CUDA_AR_P2P=1): %s\n", __func__,
-+                      ok ? "on (wire + arrival in each device's fine-grained VRAM)" : "unavailable, staying on host staging");
++                      ok ? "on (wire in each device's fine-grained VRAM, arrival in uncached VRAM)" : "unavailable, staying on host staging");
 +    if (p->fused) {
 +        // Stage control: device-mapped so the stage kernel (baked into graphs)
 +        // and the reduce kernel share per-call slot/token/type state without
