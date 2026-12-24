@@ -21,6 +21,16 @@ otherwise look its day up in the index.
 
 
 
+## 261223.027 (r617) -- release actions: tag/push, GitHub Release assets and Release workflow success, fork refresh, issue #621 replied and closed; container publish on the radiance worker owed
+
+**Release.**  `release.json` records `v20-6a72ead81-r617` (base `6a72ead81`, 20 official + 1 temporary = 21 default blocks, tree `d29c824d681e15d79e8c58552b49c83586ee690f`, derived tip `4b4311b61`).  Release commit `dcee9068f6c13ead3820119327c01bd16c4cae7e` on `main` tagged annotated `v20-6a72ead81-r617` (tag object `84a99757ef049f1d3c251ab82a472c29844f66bd`) and pushed to `origin main` + tag.  Tag-triggered `Release patch set` run `51483563786` completed `success`; GitHub Release `rdna-boosts v20-6a72ead81-r617` (not a draft) carries `patches.tar.gz` (`sha256:efc45fb2182622ce59fa43b96937326a6d37bcb379ce8109878dfb510a776f7e`), `rdna-boosts-all.patch` (`sha256:dad868e4c5ad3977cfd61b30979604f5a5ed02a4ed4f7848a976943ea0480292`), `release.json` (`sha256:9da3606f3a0329b16b73c028e21c65e87d512fe394bbdf25d41fb47663d59b6d`) and `SHA256SUMS` (`sha256:cb5495dd0e686f179106fdb1e62fbc0c92602edbd6cece364e0813b60a5ef76f`).  Both `Validate delivery set` runs (`51483563718` tag, `51483559823` main) were `in_progress` at record time.
+
+**Fork refresh.**  `scripts/fork-refresh.sh --push --yes`: strict 21/21 apply at base `6a72ead81`, tree `d29c824d681e15d79e8c58552b49c83586ee690f` match, applied tip `4b4311b61` == `release.json.tip`, force-with-lease push to `git@github.com:stew675/llama.cpp.git` at `4b4311b61d99f7a40b95843b2909f8e24fa4c922` (`gh api repos/stew675/llama.cpp/branches/rdna-boosts` reads the same SHA and tree `d29c824d681e15d79e8c58552b49c83586ee690f`).
+
+**Issue #621.**  Reply posted on the issue (comment id `8016232680`) without em dashes, naming the release, the fold at blocks `0002` + `0007`, the credit, the local validation limits (no partial-P2PDMA topology here) and the pre-existing addendum items left unchanged; the issue was closed as fixed.
+
+**Containers (owed).**  `scripts/build-containers.sh --verify-only` run right after the tag reported the r617 tags `MISSING` (the off-host radiance worker watcher polls every ~10 min; it had not yet built this tag).  No full container build was run on the primary box; `--verify-only` remains owed once the worker reports the image pushed.
+
 ## 261223.026 (r617) -- GitHub issue #621 fixed: the opt-in P2P push all-reduce arrival flag moves to uncached device VRAM (`0002` + `0007`); release `v20-6a72ead81-r617` prepared
 
 **Report and diagnosis (issue #621, @kapitalmouse).**  On a partial-P2PDMA topology (Intel P2PDMA is P2P-write-only), the opt-in 2-device P2P push all-reduce (`GGML_CUDA_AR_P2P=1` / `-of ar-p2p`) hung with the GPU at 100 % in `-sm tensor`: the peer-written arrival flag in `hipDeviceMallocFinegrained` memory stealth-failed the local poll read as 0, so the receiver spun forever at its barrier.  The reporter supplied the one-line fix: allocate `p2p_arrival` with `hipDeviceMallocUncached`; the `p2p_wire` data buffer stays fine-grained.  The allocation stays inside the existing `ok` check, so the documented host-ring fallback still applies when peer access or either allocation fails; the default host-staged path is unchanged.
