@@ -16,6 +16,16 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261224.010 (r625) -- release actions: tag/push, fork refresh, PR #630 commented and closed; container publish on the radiance worker owed
+
+**Release.**  `release.json` records `v20-6a72ead81-r625` (base `6a72ead81`, 20 official + 1 temporary = 21 default blocks, tree `2e191d7f32c50f0ad812cac19b8fbf1d11ec0d93`, derived tip `964b6842a`).  Release commit `19d729a98b10bccc296e207ebb965e950ea16f26` on `main` tagged annotated `v20-6a72ead81-r625` (tag object `3bee84a7f03df7e4dc31714d697ddfbc2dd349ea`) and pushed to `origin main` + tag.  The tag-triggered `Release patch set` and the two `Validate delivery set` runs were `in_progress` at record time.
+
+**Fork refresh.**  `scripts/fork-refresh.sh --push --yes`: strict 21/21 apply at base `6a72ead81`, tree `2e191d7f32c50f0ad812cac19b8fbf1d11ec0d93` match, applied tip `964b6842a` == `release.json.tip`, force-with-lease push to `git@github.com:stew675/llama.cpp.git` at `964b6842a8b9874b1a2b5c9a57a8a44ec3f358d3` (`gh api repos/stew675/llama.cpp/branches/rdna-boosts` reads the same SHA).
+
+**PR close-out.**  Comment posted to PR #630 ([comment 8038068660](https://github.com/stew675/llama-cpp-rdna-boosts/pull/630#issuecomment-8038068660)) with the integration notes, the two adaptations (`GGML_CUDA_MMVQ_ROW_CONCAT_VERIFY_Q8` also gates the RDNA3_0 verify row concat; `GGML_MMVQ_RDNA3_Q8_0_MIN_BLOCKS` defined in block `0000` so closure stays 7), the exactness/census/perf reproduction on the submission's exact two-part Qwen4 file, and the Linux/cross-arch validation; the PR was closed as promoted on the delivery repo.
+
+**Containers (owed).**  `scripts/build-containers.sh --verify-only` run after the tag reported the r625 tags `MISSING` (`3 missing, 0 stale, 0 module-coverage, 3/6 present`); the off-host radiance worker watcher polls every ~10 min and had not yet built this tag.  No full container build was run on the primary box; `--verify-only` remains owed once the worker reports the image pushed.
+
 ## 261224.009 (r625) -- PR #630 accepted and folded (blocks 0000 + 0003): gfx1100 Q8_0 verify-width rows per block and dense row concat; release `v20-6a72ead81-r625` prepared (not tagged/pushed)
 
 **Assessment (PR #630, `@briansp2020`, base r612, folded on the r624 tree).**  Sound and accurate.  Two bit-identical
