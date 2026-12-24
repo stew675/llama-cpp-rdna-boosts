@@ -16,6 +16,55 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261224.003 (r622) -- PR #623 accepted and folded (blocks `0001` + `0013` + `0016`): decode graph-cache retention, M4-D device `h_nextn` ping-pong and exact greedy device argmax; release `v20-6a72ead81-r622` prepared
+
+**Assessment (PR #623, `@zhq445078388`, base r617, folded on the r621 tree).**  Sound and accurate on the mechanism.
+The three commits are self-contained: (1) decode graph retention — buffer-handle-free node match with per-node buffer
+type/usage/nullness metadata, full node/source structural key, 256-entry LRU map cap (`graph-cache-lru.h`), plain
+`cudaFree` graph memory generation, multi-token width test before the key; (2) M4-D device-resident 2-slot `h_nextn`
+ping-pong with Meta-wrapper compatibility for `-sm tensor`; (3) MTP-CHAIN Phase 1 exact 0-ULP greedy device argmax
+(`mtp-greedy.cu`, mapped pinned host poll, multi-lane `-sm tensor` merge, host raw-logits fallback).  The PR's Windows
+11 / 2x R9700 arms remain theirs; Linux gfx1201 / ROCm 10.2 validation was completed here.  **Adaptations:** M4-D log
+line renamed to `M4-D draft ping-pong buffer size` because the old `... h_nextn buffer size` substring made
+`gate-mtp-dev-rows.sh` read the draft ping-pong buffer as the target `h_nextn` buffer on its host arm (initial gate
+FAIL, then PASS); single-device fast-greedy path now explicitly declines views, non-contiguous and multi-row logits
+to match the PR README; `temp` eligibility is `temp <= 0.0f` (NaN excluded); added offline
+`tests/test-mtp-helpers.cpp`.  Folded by line ownership into blocks `0001` (`graph-cache-lru.h`, `graph.cuh`), `0013`
+(`common/speculative.cpp`, `mtp-greedy.{cu,cuh}`, `llama-mtp-helpers.h`, MTP `llama-context`/`llama-graph`/`llama-ext`
+hunks, test) and `0016` (`ggml-cuda.cu` retention hunks + greedy include/proc-address exposure); no block
+added/renumbered/retired.  `DIAGNOSTIC.md` §3/§7.4 and `ENVIRONMENT.md` §3/§7.4 document the five new env vars
+(`GGML_CUDA_GRAPH_IGNORE_BUFFER`, `GGML_CUDA_GRAPH_KEY_SHAPE`, `GGML_CUDA_GRAPH_MAX_ENTRIES`,
+`LLAMA_MTP_DRAFT_DEV_H`, `LLAMA_MTP_DEV_GREEDY`); credit in `CONTRIBUTORS.md` (`register`); submission archived under
+`archive/work/pr-623-mtp-graph-retention-device-h-greedy-argmax-r617/` with `RESOLUTION.md`.
+
+**Measured / validated (tree `6cd9b357f7e30415dd4e595b8da8dc8bc50caa4a`, derived tip `527d029b7`, release
+`v20-6a72ead81-r622`; local gfx1201 / ROCm 10.2 unless noted; full record
+`benchmarks/2026-12-24-pr623-mtp-graph-retention.md`).**  Default vs `LLAMA_MTP_DRAFT_DEV_H=0 LLAMA_MTP_DEV_GREEDY=0`
+greedy text and acceptance identical: Qwen3.5-4B Q8_0 1/2/3-device `220 chars sha=6ff72e08d38b`, acceptance 33/40;
+Flash-Next GSQ-RCO-IQ3_S + shared Q4_K_M MTP 3-device `-sm tensor` `89 chars sha=b564304f8c3d`, acceptance 4/7;
+Qwen3.8-27B UD-Q4_K_XL 2-GPU layer `530 chars sha=28197357bdb6` / 3-GPU tensor `534 chars sha=7b54a1ae72b3`; M4-D
+and greedy censuses active (1/2/3 lanes) and `--spec-draft-mtp-vocab 4096` / `p_min 0.5` preserve acceptance 23/24.
+2-slot server smoke (`-np 2 --kv-unified`, MTP) M4-D buffer 4 rows, both requests complete.  Local llama-cli A/B on
+27B was flat within single-run noise (2-GPU layer 53.8 vs 53.4 t/s, 3-GPU tensor 90.7 vs 91.4 t/s).  `validate-set.sh`
+PASS (strict 21/21, tree match, closure 6 within ratchet 32, block syntax 63, rung 0 unexplained / 0 moved / 6 new
+envs, hub churn 1 code header `src/llama-graph.h`, credit 0 debt, check 14 OK); whole-set `all` build rc 0;
+`test-mtp-helpers` PASS (ROCm and CPU); `check-shlib-symbols.sh` 16/16; `check-gen-docs.sh` OK;
+`check-offline-tests.sh` PASS (4 environment-exempt); canonical `gate-prefill-logits.sh` **0.000000 / 100.000 %**;
+`gate-meta-slot.sh` PASS (`568 chars sha=50ef4385ff0b`, non-vacuity `547 chars sha=a3165603391a`);
+`gate-mtp-dev-rows.sh` PASS (`ef279d67a708`, acceptance 84/126 both); `gate-graph-replay-width.sh` PASS;
+`gate-spec-purity.sh --no-probe --no-four-axis` PASS (q8_0 `7faa30b876f7`, bf16 `9fde951db8b9`);
+`gate-moe-residency-repro.sh --quick` PASS (claim 4/4 `86b796d314e3`, rows-host 4/4, evictions 9158, acceptance
+0.68836); MTP four-axis Protocol A on Qwen3.6-35B-A3B UD-Q4_K_M 1 GPU `none == draft-mtp` all axes (R
+`9fb18591ceb1`, P `3a40aac83d3b`, C `f8763d74aa88`, K `b99f18798b64`); `llama-batched-bench -npl 1,4,8` rc 0 (TG
+32.53 / 136.75 / 236.15 t/s); coherence Qwen3.5-4B Q8_0 n24 `111 chars sha=7e6229b260f6` on 1 GPU and 3-GPU tensor;
+cross-arch carrier builds rc 0 with `test-mtp-helpers` PASS on gfx1100 (`fingon`, 9B `116 chars sha=0fcee4c7c9cb`)
+and gfx1151 (`halo`, 4B `111 chars sha=7e6229b260f6`); GPU journal clean; `gate-optional-build.sh` SKIP.
+
+**Records.**  `patches/README.md` 261224.002; `INVARIANTS.md` r622; `CONTRIBUTORS.md`;
+`DIAGNOSTIC.md` §3/§7.4; `ENVIRONMENT.md` §3/§7.4; `benchmarks/2026-12-24-pr623-mtp-graph-retention.md`;
+`archive/work/pr-623-mtp-graph-retention-device-h-greedy-argmax-r617/` (+ `RESOLUTION.md`); blocks
+`0001` / `0013` / `0016`; `release.json` `v20-6a72ead81-r622` prepared.
+
 ## 261224.002 (r621) -- release actions: tag/push, GitHub Release assets and workflows success, fork refresh; container publish on the radiance worker owed
 
 **Release.**  `release.json` records `v20-6a72ead81-r621` (base `6a72ead81`, 20 official + 1 temporary = 21 default

@@ -1,4 +1,4 @@
-From e5f081cdfabddb7b91c32f0f709e840e4e871a48 Mon Sep 17 00:00:00 2001
+From e15d8acd7d8cc46091cad5910459168b4bb5cb43 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:44 -0600
 Subject: [PATCH 01/20] rdna-boosts: block 0001: CUDA backend scaffolding:
@@ -38,6 +38,9 @@ Co-authored-by: yikuaier <445078388@qq.com>
 r572 (contributor PR #569, @zhq445078388, register in CONTRIBUTORS.md; widened to Linux slab-off at review): --fit slab accounting parity.  ggml_backend_cuda_device_slab_headroom_bytes() and ggml_backend_cuda_h2d_stage_bound() no longer read GGML_CUDA_SLAB ad hoc: on Windows HIP both treat unset and explicit 0 identically (headroom kept unless GGML_CUDA_SLAB_HEADROOM_MIB=0; no static H2D reserve, since live optional allocations are bounded by the slab-inactive free-VRAM floor), and on Linux HIP the headroom getter uses ggml_cuda_slab_configured() while the H2D bound omits the static worst-case reserve whenever the slab is inactive (the widened live-floor rule; GGML_CUDA_SLAB=0 no longer adds +6144 MiB/GPU to the --fit compute projection).  Non-HIP keeps its getenv path.
 
 r573 (contributor PR #566, @zhq445078388, register in CONTRIBUTORS.md): the CUDA stage_upload/stage_gather hooks take a tail_zero byte count and zero the tail on the copy stream before recording the done event (cache, pageable, plain H2D, pinned 2-D and 2-D compaction paths); H2D_STAGE_TAIL_RESERVE = 2048 raises h2d_stage_bound's per-slot headroom.
+
+r622: contributor PR #623 (@zhq445078388): the decode graph-cache count cap/LRU policy
+(graph-cache-lru.h) and the per-node buffer metadata fields in graph.cuh.
 ---
  common/sampling.cpp                           |    3 +
  ggml/cmake/common.cmake                       |    1 +
@@ -88,7 +91,8 @@ r573 (contributor PR #566, @zhq445078388, register in CONTRIBUTORS.md): the CUDA
  ggml/src/ggml-cuda/ggml-cuda-vmm-region.h     |  144 +
  ggml/src/ggml-cuda/ggml-cuda-vmm.h            |  163 ++
  ggml/src/ggml-cuda/ggml-cuda.cu               | 2544 ++++++++++++++++-
- ggml/src/ggml-cuda/graph.cuh                  |   42 +-
+ ggml/src/ggml-cuda/graph-cache-lru.h          |   36 +
+ ggml/src/ggml-cuda/graph.cuh                  |   56 +-
  ggml/src/ggml-cuda/gtt-expert-store.cu        |   17 +
  ggml/src/ggml-cuda/gtt-expert-store.cuh       |   29 +
  ggml/src/ggml-cuda/hc-mix.cu                  |    4 +
@@ -135,7 +139,7 @@ r573 (contributor PR #566, @zhq445078388, register in CONTRIBUTORS.md): the CUDA
  src/llama-model-loader.h                      |    3 +
  src/llama-model.h                             |    5 +
  tools/server/server-context.cpp               |   14 +-
- 96 files changed, 10700 insertions(+), 240 deletions(-)
+ 97 files changed, 10750 insertions(+), 240 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/cpy-batch.cu
  create mode 100644 ggml/src/ggml-cuda/cpy-batch.cuh
  create mode 100644 ggml/src/ggml-cuda/fattn-qsa.cu
@@ -148,6 +152,7 @@ r573 (contributor PR #566, @zhq445078388, register in CONTRIBUTORS.md): the CUDA
  create mode 100644 ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu
  create mode 100644 ggml/src/ggml-cuda/ggml-cuda-vmm-region.cu
  create mode 100644 ggml/src/ggml-cuda/ggml-cuda-vmm-region.h
+ create mode 100644 ggml/src/ggml-cuda/graph-cache-lru.h
  create mode 100644 ggml/src/ggml-cuda/gtt-expert-store.cu
  create mode 100644 ggml/src/ggml-cuda/gtt-expert-store.cuh
  create mode 100644 ggml/src/ggml-cuda/hc-mix.cu
@@ -11181,11 +11186,62 @@ index 703b4a4b1..d36430355 100644
 +#endif
 +
  GGML_BACKEND_DL_IMPL(ggml_backend_cuda_reg)
+diff --git a/ggml/src/ggml-cuda/graph-cache-lru.h b/ggml/src/ggml-cuda/graph-cache-lru.h
+new file mode 100644
+index 000000000..ca766f389
+--- /dev/null
++++ b/ggml/src/ggml-cuda/graph-cache-lru.h
+@@ -0,0 +1,36 @@
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <cstdlib>
++
++// Count cap / LRU eviction policy for the CUDA graph cache (cuda_graphs, see
++// ggml_backend_cuda_context::cuda_graph in ggml-cuda.cu).  Header-only and dependency-free so host
++// unit tests can check the policy directly.
++
++static constexpr size_t GGML_CUDA_GRAPH_MAX_ENTRIES_DEFAULT = 256;
++
++// GGML_CUDA_GRAPH_MAX_ENTRIES: positive override; unset / <= 0 / unparsable keeps the default.
++static inline size_t ggml_cuda_graph_max_entries(const char * env_value) {
++    const long v = env_value != nullptr ? atol(env_value) : 0;
++    return v > 0 ? (size_t) v : GGML_CUDA_GRAPH_MAX_ENTRIES_DEFAULT;
++}
++
++// Iterator of the least-recently-used entry (the smallest last_used value, first on ties), or
++// last when the range is empty.
++template <typename Iter, typename LastUsedFn>
++static inline Iter ggml_cuda_graph_lru_victim(Iter first, Iter last, LastUsedFn last_used) {
++    if (first == last) {
++        return last;
++    }
++    Iter victim = first;
++    int64_t best = last_used(*first);
++    for (Iter it = first; ++it != last; ) {
++        const int64_t t = last_used(*it);
++        if (t < best) {
++            best = t;
++            victim = it;
++        }
++    }
++    return victim;
++}
 diff --git a/ggml/src/ggml-cuda/graph.cuh b/ggml/src/ggml-cuda/graph.cuh
-index 9ef1a3f46..5109b8db8 100644
+index 9ef1a3f46..4f4ec1b24 100644
 --- a/ggml/src/ggml-cuda/graph.cuh
 +++ b/ggml/src/ggml-cuda/graph.cuh
-@@ -52,16 +52,43 @@ struct ggml_cuda_graph {
+@@ -4,6 +4,8 @@
+ 
+ #include "common-context.cuh"
+ 
++#include "graph-cache-lru.h"
++
+ #include <algorithm>
+ #include <unordered_map>
+ #include <utility>
+@@ -52,16 +54,55 @@ struct ggml_cuda_graph {
      std::vector<cudaGraphNode_t> nodes;
      bool disable_due_to_gpu_arch = false;
      bool warmup_complete = false;
@@ -11211,9 +11267,10 @@ index 9ef1a3f46..5109b8db8 100644
 +    // `cgraph->uid` per split, so the `uid` early-out in ggml_cuda_graph_update_required cannot fire),
 +    // so its per-node bytes are a decode-time cost: a fixed GGML_MAX_SRC layout spends 720 of its 1048
 +    // bytes on slots a node leaves empty (measured: 1.4 non-null sources per node on a decode split).
-+    //   `prop_nodes`   the node header verbatim, `src[]`/`view_src`/`buffer` object identity included --
-+    //                  that is what the guard compares, and it is why a null/non-null source layout can
-+    //                  be taken for granted when the src run is walked.
++    //   `prop_nodes`   the node header verbatim, `src[]`/`view_src` object identity included (the backend
++    //                  buffer handle is excluded where GGML_CUDA_GRAPH_IGNORE_BUFFER is on -- see
++    //                  ggml_cuda_graph_node_match) -- that is what the guard compares, and it is why a
++    //                  null/non-null source layout can be taken for granted when the src run is walked.
 +    //   `prop_srcs`    the data pointer, TYPE and geometry of every non-null source, in source index
 +    //                  order.  `data`/`ne`/`nb`/`type` is the complete set of source properties the
 +    //                  kernels' dispatch reads (a quantised type's block size, `ggml_is_quantized`,
@@ -11226,17 +11283,28 @@ index 9ef1a3f46..5109b8db8 100644
 +    //                  kernel -- NaN for iq3_s->q3_K, ~0.5 for f16->bf16.
 +    //   `prop_src_off` prop_nodes.size() + 1 entries delimiting each node's run in `prop_srcs`.
 +    struct src_properties {
-     };
--    std::vector<node_properties> node_props;
++    };
 +    std::vector<ggml_tensor>    prop_nodes;
 +    std::vector<uint32_t>       prop_src_off;
 +    std::vector<src_properties> prop_srcs;
 +    // convert scratch data pointer per node (not a src of any node, but captured kernels use it)
 +    std::vector<const void *>   prop_extra;
++    // P2-1: the buffer metadata of each node (its buffer-type object, usage and presence), compared
++    // alongside the header.  The buffer HANDLE itself is excluded (see ggml_cuda_graph_node_match):
++    // a drop and re-reserve creates a new handle at the same addresses, but a freed VA reused by a
++    // different buffer type / usage (unified memory) or flipping null <-> non-null is caught here.
++    // The type pointer is a buffer-type singleton, stable across buffer re-creation (never dereferenced).
++    struct buffer_properties {
++        const void * buft;
++        uint32_t     usage;
++        uint32_t     has;
+     };
+-    std::vector<node_properties> node_props;
++    std::vector<buffer_properties> prop_bufs;
  
      bool is_enabled() const {
          static const bool disable_cuda_graphs_due_to_env = (getenv("GGML_CUDA_DISABLE_GRAPHS") != nullptr);
-@@ -133,6 +160,7 @@ struct ggml_cuda_concurrent_event {
+@@ -133,6 +174,7 @@ struct ggml_cuda_concurrent_event {
  
              // concurrent streams begin from 1
              write_ranges[stream - 1].emplace_back(t_start, t_end);

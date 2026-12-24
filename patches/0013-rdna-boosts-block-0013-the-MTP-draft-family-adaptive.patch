@@ -1,26 +1,41 @@
-From 64a84d0a4d94512cd99f6a9832b37afaf527b8d5 Mon Sep 17 00:00:00 2001
+From 27f2daf7998b6a1335ec55870891dfdfa4a531d3 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:53 -0600
 Subject: [PATCH 13/20] rdna-boosts: block 0013: the MTP draft family: adaptive
 
+r622: contributor PR #623 (@zhq445078388): device-resident 2-slot h_nextn ping-pong (M4-D),
+exact greedy device argmax (MTP-CHAIN Phase 1) incl. -sm tensor multi-lane, the pure helpers
+(llama-mtp-helpers.h) and the offline unit test (test-mtp-helpers).
 ---
- common/common.h                |   15 +
- common/draft-reserve.cpp       |  283 ++++++
- common/draft-reserve.h         |   54 ++
- common/speculative-adaptive.h  |  142 +++
- common/speculative.cpp         | 1479 ++++++++++++++++++++++++++++++--
- common/speculative.h           |   50 +-
- src/llama-context.h            |    7 +
- src/models/qwen35.cpp          |   45 +-
- src/models/qwen35moe.cpp       |   43 +-
- src/models/qwen4exp.cpp        |   43 +
- tests/CMakeLists.txt           |    5 +
- tests/test-mtp-draft-vocab.cpp |  305 +++++++
- 12 files changed, 2348 insertions(+), 123 deletions(-)
+ common/common.h                   |   15 +
+ common/draft-reserve.cpp          |  283 +++++
+ common/draft-reserve.h            |   54 +
+ common/speculative-adaptive.h     |  142 +++
+ common/speculative.cpp            | 1695 +++++++++++++++++++++++++++--
+ common/speculative.h              |   50 +-
+ ggml/src/ggml-cuda/mtp-greedy.cu  |  361 ++++++
+ ggml/src/ggml-cuda/mtp-greedy.cuh |   20 +
+ src/llama-context.cpp             |  676 +++++++++++-
+ src/llama-context.h               |   53 +
+ src/llama-ext.h                   |   14 +
+ src/llama-graph.cpp               |   44 +-
+ src/llama-graph.h                 |   29 +-
+ src/llama-mtp-helpers.h           |  242 ++++
+ src/models/qwen35.cpp             |   45 +-
+ src/models/qwen35moe.cpp          |   43 +-
+ src/models/qwen4exp.cpp           |   43 +
+ tests/CMakeLists.txt              |    8 +
+ tests/test-mtp-draft-vocab.cpp    |  305 ++++++
+ tests/test-mtp-helpers.cpp        |  165 +++
+ 20 files changed, 4127 insertions(+), 160 deletions(-)
  create mode 100644 common/draft-reserve.cpp
  create mode 100644 common/draft-reserve.h
  create mode 100644 common/speculative-adaptive.h
+ create mode 100644 ggml/src/ggml-cuda/mtp-greedy.cu
+ create mode 100644 ggml/src/ggml-cuda/mtp-greedy.cuh
+ create mode 100644 src/llama-mtp-helpers.h
  create mode 100644 tests/test-mtp-draft-vocab.cpp
+ create mode 100644 tests/test-mtp-helpers.cpp
 
 diff --git a/common/common.h b/common/common.h
 index 37e2032ed..59713ebab 100644
@@ -556,16 +571,17 @@ index 000000000..1f8e8a6b5
 +    }
 +};
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index 8285c92ae..11576b044 100644
+index 8285c92ae..54738c223 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
-@@ -10,10 +10,15 @@
+@@ -10,10 +10,16 @@
  #include "ngram-map.h"
  #include "ngram-mod.h"
  #include "sampling.h"
 +#include "speculative-adaptive.h"
 +
 +#include "../src/llama-ext.h" // staging API: llama_set_embeddings_nextn_from (used by the MTP prompt-tail ingest)
++#include "../src/llama-mtp-helpers.h" // pure C++ MTP ping-pong helpers (M4-D)
  
  #include <algorithm>
 +#include <array>
@@ -575,7 +591,7 @@ index 8285c92ae..11576b044 100644
  #include <cstring>
  #include <fstream>
  #include <iomanip>
-@@ -31,6 +36,65 @@
+@@ -31,6 +37,65 @@
  #define SPEC_VOCAB_MAX_SIZE_DIFFERENCE  128
  #define SPEC_VOCAB_CHECK_START_TOKEN_ID 5
  
@@ -641,7 +657,7 @@ index 8285c92ae..11576b044 100644
  
  // Rebuild seq_id's draft sampler at the target's temperature: rejection weighs q against p, so
  // both have to sample alike. Only temp and seed carry over; the draft keeps its own top_k.
-@@ -72,19 +136,20 @@ static void spec_retune(
+@@ -72,19 +137,20 @@ static void spec_retune(
  }
  
  const std::map<std::string, common_speculative_type> common_speculative_type_from_name_map = {
@@ -675,7 +691,7 @@ index 8285c92ae..11576b044 100644
  };
  
  static std::string common_speculative_get_devices_str(const std::vector<ggml_backend_dev_t> & devices) {
-@@ -174,6 +239,59 @@ bool common_speculative_are_compatible(
+@@ -174,6 +240,59 @@ bool common_speculative_are_compatible(
  
  using common_speculative_draft_params_vec = std::vector<common_speculative_draft_params>;
  
@@ -735,7 +751,7 @@ index 8285c92ae..11576b044 100644
  // state of an implementation of speculative decoding
  //
  // each implementation has a unique type and a state that is implementation-specific
-@@ -210,10 +328,16 @@ struct common_speculative_impl {
+@@ -210,10 +329,16 @@ struct common_speculative_impl {
  
      virtual bool process(const common_batch & batch) = 0;
  
@@ -752,7 +768,7 @@ index 8285c92ae..11576b044 100644
  
      // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
      virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
-@@ -1004,9 +1128,19 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
+@@ -1004,9 +1129,19 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
      int32_t     block_size    = 0;
      llama_token mask_token_id = 0;
  
@@ -772,7 +788,7 @@ index 8285c92ae..11576b044 100644
  
      const int32_t * target_layer_ids   = nullptr; // model_dft's extract layer indices
      uint32_t        target_layer_ids_n = 0;
-@@ -1073,10 +1207,25 @@ protected:
+@@ -1073,10 +1208,25 @@ protected:
  
          mask_token_id = llama_vocab_mask(llama_model_get_vocab(model_dft));
  
@@ -798,7 +814,7 @@ index 8285c92ae..11576b044 100644
      }
  
      void init(const dflash_options & opt) {
-@@ -1107,6 +1256,13 @@ protected:
+@@ -1107,6 +1257,13 @@ protected:
          batch        = common_batch(ctx_dft);
          batch_inject = common_batch(ctx_dft);
  
@@ -812,7 +828,7 @@ index 8285c92ae..11576b044 100644
  
          smpls.resize(n_seq);
          for (auto & s : smpls) {
-@@ -1159,6 +1315,14 @@ protected:
+@@ -1159,6 +1316,14 @@ protected:
                      [](int32_t a, int32_t b) { return a >= b; }) == target_layer_ids + target_layer_ids_n;
  
              use_dev_features = opt.dev_features && ascending && (env == nullptr || atoi(env) != 0);
@@ -827,7 +843,7 @@ index 8285c92ae..11576b044 100644
              if (use_dev_features) {
                  llama_set_embeddings_layer_inp_dev(ctx_tgt, true);
                  use_dev_features = llama_supports_embd_row(ctx_dft);
-@@ -1210,6 +1374,12 @@ public:
+@@ -1210,6 +1375,12 @@ public:
          }
      }
  
@@ -840,7 +856,7 @@ index 8285c92ae..11576b044 100644
      bool process(const common_batch & batch_in) override {
          if (batch_in.size() <= 0) {
              return true;
-@@ -1241,31 +1411,65 @@ public:
+@@ -1241,31 +1412,65 @@ public:
              }
          }
  
@@ -914,7 +930,7 @@ index 8285c92ae..11576b044 100644
              int32_t start_offset = 0;
              if (swa_bound > 0) {
                  const llama_pos pos_max = batch_in.tokens[i_batch_end[seq_id]].pos[0];
-@@ -1392,6 +1596,16 @@ public:
+@@ -1392,6 +1597,16 @@ public:
  
              auto & result = *dp.result;
  
@@ -931,7 +947,7 @@ index 8285c92ae..11576b044 100644
              // greedily read the predicted block at this sequence's noise positions 1..n_block_tokens-1
              for (int32_t i = 1; i < n_block_tokens; ++i) {
                  common_sampler_sample(smpl, ctx_dft, beg + i, true);
-@@ -1410,6 +1624,11 @@ public:
+@@ -1410,6 +1625,11 @@ public:
                      break;
                  }
  
@@ -943,7 +959,7 @@ index 8285c92ae..11576b044 100644
                  common_sampler_accept(smpl, id, true);
  
                  result.push_back(id);
-@@ -1797,6 +2016,24 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+@@ -1797,6 +2017,24 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
              std::vector<float>   probs;
              std::vector<int32_t> sorted_idx;
  
@@ -968,7 +984,7 @@ index 8285c92ae..11576b044 100644
              int32_t predecessor = 0;
              for (int32_t i = 1; i < n_block_tokens; ++i) {
                  const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
-@@ -1805,6 +2042,16 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+@@ -1805,6 +2043,16 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
  
                  predecessor = (int32_t) std::distance(scores,
                          std::max_element(scores, scores + top_k));
@@ -985,7 +1001,7 @@ index 8285c92ae..11576b044 100644
                  if (params.p_min > 0.0f || sample) {
                      // softmax(scores / temp) at the argmax, i.e. 1 / sum(exp((s_k - s_max) / temp))
                      probs.resize(top_k);
-@@ -1990,6 +2237,46 @@ public:
+@@ -1990,6 +2238,67 @@ public:
      }
  };
  
@@ -1000,6 +1016,27 @@ index 8285c92ae..11576b044 100644
 +static bool mtp_dev_rows_enabled() {
 +    static const bool enabled = [] {
 +        const char * e = getenv("LLAMA_MTP_DEV_ROWS");
++        return e == nullptr || e[0] == '\0' || atoi(e) != 0;
++    }();
++    return enabled;
++}
++
++// M4-D: device-resident 2-slot ping-pong h_nextn buffer across consecutive MTP draft steps.
++// LLAMA_MTP_DRAFT_DEV_H=0 restores the host D2H+H2D h_row round-trip per draft step.
++static bool mtp_draft_dev_h_enabled() {
++    static const bool enabled = [] {
++        const char * e = getenv("LLAMA_MTP_DRAFT_DEV_H");
++        return e == nullptr || e[0] == '\0' || atoi(e) != 0;
++    }();
++    return enabled;
++}
++
++// MTP-CHAIN Phase 1: single-pass exact 0-ULP greedy device argmax + WDDM-flushed mapped-memory poll.
++// Bypassed cleanly when p_min > 0.0f so stock GPU top_k(10) handles confidence gating with zero regression.
++// LLAMA_MTP_DEV_GREEDY=0 restores the top_k(10) backend sampler path.
++static bool mtp_dev_greedy_enabled() {
++    static const bool enabled = [] {
++        const char * e = getenv("LLAMA_MTP_DEV_GREEDY");
 +        return e == nullptr || e[0] == '\0' || atoi(e) != 0;
 +    }();
 +    return enabled;
@@ -1032,7 +1069,7 @@ index 8285c92ae..11576b044 100644
  struct common_speculative_impl_draft_mtp : public common_speculative_impl {
      common_params_speculative_draft params; // reuses the draft-model params slot (ctx_tgt/ctx_dft)
  
-@@ -2011,6 +2298,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2011,6 +2320,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
      int32_t n_mtp_layers  = 1;
      bool    is_mem_shared = false;   // gemma4
      bool    chain_heads   = false;   // derived in the ctor: n_mtp_layers > 1 && !is_mem_shared
@@ -1040,9 +1077,17 @@ index 8285c92ae..11576b044 100644
  
      // Per-sequence cross-batch carryover: pair (h_p, x_{p+1}) at MTP pos p+1.
      // The last h-row of one process() call needs the first token of the NEXT
-@@ -2034,10 +2322,69 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
-     bool    dev_rows    = false;
-     int32_t n_batch_tgt = 0;
+@@ -2031,13 +2341,75 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     // target h rows on the device (llama_set_embeddings_nextn_dev): the catch-up in process() reads row k - 1 of the last
+     // target decode in place, and row n_batch_tgt + seq_id for the first token of seq_id, uploaded from pending_h
+     // pending_h stays on the host: process() and accept() fetch it before the next target decode overwrites the rows
+-    bool    dev_rows    = false;
+-    int32_t n_batch_tgt = 0;
++    bool    dev_rows          = false;
++    bool    draft_dev_h       = false;
++    bool    dev_greedy_ready  = false;
++    int32_t draft_dev_h_n_seq = 0;
++    int32_t n_batch_tgt       = 0;
      std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
 +    // per-sequence "do not draft" latch, set when the drafter could not place a batch even into an empty
 +    // cache (issue #297).  Sticky for the request so one poison chunk cannot make every later chunk pay the
@@ -1112,7 +1157,7 @@ index 8285c92ae..11576b044 100644
          , params(params.draft)
      {
          auto * ctx_tgt = this->params.ctx_tgt;
-@@ -2045,10 +2392,32 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2045,10 +2417,32 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
          GGML_ASSERT(ctx_tgt && ctx_dft && "MTP requires ctx_tgt and ctx_dft to be set");
  
          n_embd = llama_model_n_embd_nextn(llama_get_model(ctx_dft));
@@ -1145,7 +1190,7 @@ index 8285c92ae..11576b044 100644
  
          SPC_TRC("%s", "adding speculative implementation 'draft-mtp'\n");
          SPC_TRC("- n_max=%d, n_min=%d, p_min=%.2f, n_embd=%d, backend_sampling=%d\n", this->params.n_max, this->params.n_min, this->params.p_min, n_embd, (int) this->params.backend_sampling);
-@@ -2087,12 +2456,29 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2087,12 +2481,29 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
              }
          }
  
@@ -1176,7 +1221,7 @@ index 8285c92ae..11576b044 100644
          if (chain_heads) {
              this->params.n_max = std::min(this->params.n_max, n_mtp_layers);
  
-@@ -2103,6 +2489,33 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2103,6 +2514,33 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
          }
          this->n_max = this->params.n_max;
  
@@ -1210,7 +1255,7 @@ index 8285c92ae..11576b044 100644
  
          pending_h.assign(n_seq, std::vector<float>(n_embd, 0.0f));
  
-@@ -2117,7 +2530,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2117,7 +2555,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
          verify_row0.assign(n_seq, -1);
  
          // shared memory and chained heads keep the host rows
@@ -1219,15 +1264,56 @@ index 8285c92ae..11576b044 100644
              dev_rows = llama_set_embeddings_nextn_dev(ctx_tgt, true) && llama_set_ctx_state_src(ctx_dft, ctx_tgt);
              if (!dev_rows) {
                  llama_set_ctx_state_src(ctx_dft, nullptr);
-@@ -2125,6 +2538,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2125,10 +2563,48 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
              }
          }
          SPC_TRC("- target h rows on the device: %s\n", dev_rows ? "yes" : "no");
++
++        // M4-D: device-resident 2-slot ping-pong h_nextn chain inside ctx_dft draft steps
++        {
++            const bool env_on   = mtp_draft_dev_h_enabled();
++            const bool same_dev = llama_mtp_draft_dev_h_same_device(ctx_dft, ctx_tgt);
++            const int32_t n_seq_dft = (int32_t) llama_n_seq_max(ctx_dft);
++            const bool seq_ok   = n_seq_dft >= (int32_t) n_seq;
++            const bool buf_ok   = env_on && !chain_heads && !is_mem_shared && same_dev && seq_ok &&
++                                  llama_mtp_draft_dev_h_init(ctx_dft, true);
++            draft_dev_h = mtp_draft_dev_h_eligible(env_on, chain_heads, is_mem_shared, same_dev && seq_ok, buf_ok);
++            if (draft_dev_h) {
++                draft_dev_h_n_seq = n_seq_dft;
++            }
++        }
++        SPC_TRC("- draft h ping-pong on device (M4-D): %s\n", draft_dev_h ? "yes" : "no");
++
++        // MTP-CHAIN Ph1: single-pass exact 0-ULP greedy device argmax + WDDM-flushed mapped-memory poll
++        if (mtp_dev_greedy_enabled() && !chain_heads && !is_mem_shared) {
++            int32_t n_suppress = 0;
++            (void) llama_vocab_get_suppress_tokens(llama_model_get_vocab(llama_get_model(ctx_dft)), &n_suppress);
++            if (!(this->params.p_min <= 0.0f)) {
++                SPC_TRC("- draft greedy fast path disabled: p_min=%.3f not <= 0\n", this->params.p_min);
++            } else if (n_suppress > 0) {
++                SPC_TRC("- draft greedy fast path disabled: vocab has %d suppress_tokens (P2-3)\n", (int) n_suppress);
++            } else {
++                dev_greedy_ready = llama_mtp_dev_greedy_init(ctx_dft, true);
++            }
++        }
++        SPC_TRC("- draft exact greedy argmax mapped poll (MTP-CHAIN Ph1): %s\n", dev_greedy_ready ? "yes" : "no");
 +        dft_skip.assign(n_seq, false);
      }
  
      ~common_speculative_impl_draft_mtp() override {
-@@ -2149,6 +2563,24 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         auto * ctx_dft = this->params.ctx_dft;
++        if (dev_greedy_ready) {
++            llama_mtp_dev_greedy_set_mode(ctx_dft, false);
++            llama_mtp_dev_greedy_init(ctx_dft, false);
++        }
++        if (draft_dev_h) {
++            llama_mtp_draft_dev_h_set_mode(ctx_dft, false, 0);
++            llama_mtp_draft_dev_h_init(ctx_dft, false);
++        }
+         if (dev_rows) {
+             llama_set_ctx_state_src(ctx_dft, nullptr);
+             llama_set_embeddings_nextn_dev(this->params.ctx_tgt, false);
+@@ -2149,6 +2625,24 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
          // reset here rather than per round, or two identical requests differ
          common_sampler_reset(smpls[seq_id].get());
  
@@ -1252,7 +1338,7 @@ index 8285c92ae..11576b044 100644
          const int32_t N = (int32_t) prompt.size();
          if (N <= 0) {
              return;
-@@ -2166,6 +2598,48 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2166,6 +2660,48 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
          }
      }
  
@@ -1301,7 +1387,7 @@ index 8285c92ae..11576b044 100644
      bool process(const common_batch & batch_in) override {
          if (batch_in.size() <= 0) {
              return true;
-@@ -2175,6 +2649,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2175,6 +2711,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
              return true;
          }
  
@@ -1316,7 +1402,7 @@ index 8285c92ae..11576b044 100644
              return true;
          }
  
-@@ -2221,11 +2703,24 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2221,11 +2765,24 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
  
              const float * h_tgt = dev_rows ? nullptr : llama_get_embeddings_nextn(ctx_tgt);
  
@@ -1341,7 +1427,7 @@ index 8285c92ae..11576b044 100644
  
                  // vision tokens carry an embedding instead of an id
                  const int32_t idx = t.id != LLAMA_TOKEN_NULL
-@@ -2246,34 +2741,76 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2246,34 +2803,76 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
  
              auto * mem_dft = llama_get_memory(ctx_dft);
  
@@ -1379,15 +1465,15 @@ index 8285c92ae..11576b044 100644
                          }
 -                        llama_memory_seq_rm(mem_dft, seq_id, batch_in.tokens[i_batch_beg[seq_id]].pos[0], -1);
 +                        llama_set_nextn_layer_offset(ctx_dft, head);
-+                    }
+                     }
+-                    llama_set_nextn_layer_offset(ctx_dft, head);
 +
 +                    const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
 +                    if (rc != 0) {
 +                        SPC_ERR("llama_process(ctx_dft) head=%d failed rc=%d (pos=%d)\n",
 +                                head, (int) rc, (int) batch_in.tokens[0].pos[0]);
 +                        return rc;
-                     }
--                    llama_set_nextn_layer_offset(ctx_dft, head);
++                    }
 +                }
 +                return 0;
 +            };
@@ -1434,7 +1520,7 @@ index 8285c92ae..11576b044 100644
              }
          }
  
-@@ -2282,25 +2819,57 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2282,25 +2881,57 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                  continue;
              }
  
@@ -1503,7 +1589,7 @@ index 8285c92ae..11576b044 100644
                  continue;
              }
  
-@@ -2315,6 +2884,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2315,6 +2946,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                      verify_h[seq_id].data() + (size_t) (h_rows - 1) * n_embd, row_bytes);
          }
  
@@ -1514,7 +1600,7 @@ index 8285c92ae..11576b044 100644
          }
  
          return true;
-@@ -2336,8 +2909,27 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2336,8 +2971,27 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                  continue;
              }
  
@@ -1542,7 +1628,7 @@ index 8285c92ae..11576b044 100644
              // greedy drafting leaves no candidates behind, so the verifier falls back to sample-and-match
              if (!params.probabilistic) {
                  dp.result_q = nullptr;
-@@ -2353,6 +2945,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2353,8 +3007,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                  common_sampler_reset(smpls[seq_id].get());
              }
  
@@ -1551,12 +1637,62 @@ index 8285c92ae..11576b044 100644
 +            }
 +
              const int32_t idx = batch.add(dp.id_last, dp.pos0, seq_id, true);
-             batch.set_embd_state(idx, { pending_h[seq_id].data(), 1, (size_t) n_embd });
+-            batch.set_embd_state(idx, { pending_h[seq_id].data(), 1, (size_t) n_embd });
++            if (!draft_dev_h) {
++                batch.set_embd_state(idx, { pending_h[seq_id].data(), 1, (size_t) n_embd });
++            }
  
-@@ -2363,6 +2959,18 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+             i_last[seq_id] = idx;
+ 
+@@ -2363,8 +3023,75 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
              }
          }
  
++        // M4-D: upload step-0 pending_h into ping-pong read slot uniformly for all active seqs
++        // (never mix set_embd_state and set_embd_state_row in the same batch).
++        bool use_draft_dev_h_round = false;
++        if (draft_dev_h && n_drafting > 0) {
++            const int32_t init_read_slot = mtp_draft_read_slot(0); // slot 1; step 0 writes slot 0
++            bool all_ok = true;
++            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++                if (!drafting[seq_id]) {
++                    continue;
++                }
++                const int32_t row = mtp_draft_row_idx(init_read_slot, draft_dev_h_n_seq, seq_id);
++                if (row < 0 || !llama_mtp_draft_dev_h_set_rows(ctx_dft, row, 1, pending_h[seq_id].data())) {
++                    all_ok = false;
++                    break;
++                }
++            }
++            if (all_ok) {
++                use_draft_dev_h_round = true;
++                for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++                    if (!drafting[seq_id]) {
++                        continue;
++                    }
++                    const int32_t row = mtp_draft_row_idx(init_read_slot, draft_dev_h_n_seq, seq_id);
++                    batch.set_embd_state_row(i_last[seq_id], row);
++                }
++            } else {
++                for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++                    if (!drafting[seq_id]) {
++                        continue;
++                    }
++                    batch.set_embd_state(i_last[seq_id], { pending_h[seq_id].data(), 1, (size_t) n_embd });
++                }
++            }
++        }
++
++        struct draft_dev_h_guard {
++            llama_context * ctx;
++            bool active;
++            ~draft_dev_h_guard() {
++                if (active) {
++                    llama_mtp_draft_dev_h_set_mode(ctx, false, 0);
++                }
++            }
++        } dev_h_guard { ctx_dft, use_draft_dev_h_round };
++
 +        if (align && n_drafting > 1) {
 +            align_draft_caps(drafting, n_drafting);
 +        }
@@ -1571,8 +1707,128 @@ index 8285c92ae..11576b044 100644
 +            llama_set_mtp_draft_full(this->params.ctx_dft, want_full);
          }
  
++        struct dev_greedy_guard {
++            llama_context * ctx;
++            bool active = false;
++            ~dev_greedy_guard() {
++                if (active) {
++                    llama_mtp_dev_greedy_set_mode(ctx, false);
++                }
++            }
++        } greedy_guard { ctx_dft, false };
++
          int i = 0;
-@@ -2435,7 +3043,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+ 
+         while (n_drafting > 0) {
+@@ -2384,6 +3111,38 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                 llama_set_nextn_layer_offset(ctx_dft, i);
+             }
+ 
++            // MTP-CHAIN Ph1: check strict eligibility for single-row greedy draft step.
++            llama_seq_id single_seq = -1;
++            if (n_drafting == 1) {
++                for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++                    if (drafting[seq_id]) {
++                        single_seq = seq_id;
++                        break;
++                    }
++                }
++            }
++            const bool use_dev_greedy_step = single_seq >= 0 && mtp_dev_greedy_eligible(
++                    mtp_dev_greedy_enabled(),
++                    chain_heads,
++                    is_mem_shared,
++                    n_drafting,
++                    dparams[single_seq].result_q != nullptr,
++                    dparams[single_seq].temp,
++                    params.p_min,
++                    /*has_sampler_constraints*/ false,
++                    dev_greedy_ready);
++            greedy_guard.active = use_dev_greedy_step && llama_mtp_dev_greedy_set_mode(ctx_dft, true);
++            if (!greedy_guard.active && dev_greedy_ready) {
++                llama_mtp_dev_greedy_set_mode(ctx_dft, false);
++            }
++
++            if (use_draft_dev_h_round) {
++                if (!llama_mtp_draft_dev_h_set_mode(ctx_dft, true, mtp_draft_write_slot(i))) {
++                    SPC_ERR("llama_mtp_draft_dev_h_set_mode[%d] failed\n", i);
++                    break;
++                }
++            }
++
+             int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+             if (ret != 0) {
+                 SPC_ERR("llama_process[%d] returned %d\n", i, ret);
+@@ -2401,23 +3160,51 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                 }
+ 
+                 auto * smpl = smpls[seq_id].get();
++                const float * h_row = use_draft_dev_h_round ? nullptr : llama_get_embeddings_nextn_ith(ctx_dft, i_last[seq_id]);
++
++                llama_token id = LLAMA_TOKEN_NULL;
++                float p_top1   = 0.0f;
++                bool used_fast_greedy = false;
++
++                if (greedy_guard.active && seq_id == single_seq) {
++                    int32_t g_id = -1;
++                    float   g_p1 = 0.0f;
++                    const bool poll_ok = llama_mtp_dev_greedy_poll(ctx_dft, &g_id, &g_p1);
++                    if (poll_ok && !mtp_dev_greedy_needs_fallback(g_id, g_p1, params.p_min)) {
++                        id     = g_id;
++                        p_top1 = g_p1;
++                        used_fast_greedy = true;
++                        SPC_DBG(" - seq_id %d, draft fast-greedy pos %3d: %6d (%8.3f) '%s'\n",
++                                seq_id, i, id, p_top1, common_token_to_piece(ctx_dft, id).c_str());
++                    } else if (llama_mtp_dev_greedy_fallback_topk(ctx_dft, i_last[seq_id], 1, &id, &p_top1)) {
++                        used_fast_greedy = true;
++                        SPC_DBG(" - seq_id %d, draft fast-greedy fallback pos %3d: %6d (%8.3f) '%s'\n",
++                                seq_id, i, id, p_top1, common_token_to_piece(ctx_dft, id).c_str());
++                    } else {
++                        SPC_WRN("draft fast-greedy poll/fallback failed for seq_id=%d; stopping draft round\n", (int) seq_id);
++                        drafting[seq_id] = false;
++                        n_drafting--;
++                        continue;
++                    }
++                }
+ 
+-                const llama_token id_sampled = common_sampler_sample(smpl, ctx_dft, i_last[seq_id], true);
+-                const float * h_row = llama_get_embeddings_nextn_ith(ctx_dft, i_last[seq_id]);
++                if (!used_fast_greedy) {
++                    const llama_token id_sampled = common_sampler_sample(smpl, ctx_dft, i_last[seq_id], true);
++                    const auto * cur_p = common_sampler_get_candidates(smpl, true);
+ 
+-                const auto * cur_p = common_sampler_get_candidates(smpl, true);
++                    for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
++                        SPC_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
++                                seq_id, k, i, cur_p->data[k].id, cur_p->data[k].p,
++                                common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
++                    }
+ 
+-                for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
+-                    SPC_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
+-                            seq_id, k, i, cur_p->data[k].id, cur_p->data[k].p,
+-                            common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
++                    // add drafted token for each sequence
++                    id     = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
++                    p_top1 = cur_p->data[0].p;
+                 }
+ 
+-                // add drafted token for each sequence
+-                const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
+-
+                 // only collect very high-confidence draft tokens
+-                if (cur_p->data[0].p < params.p_min) {
++                if (p_top1 < params.p_min) {
+                     drafting[seq_id] = false;
+                     n_drafting--;
+ 
+@@ -2431,11 +3218,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+ 
+                 result.push_back(id);
+ 
+-                if (dp.result_q) {
++                if (dp.result_q && !used_fast_greedy) {
++                    const auto * cur_p = common_sampler_get_candidates(smpl, true);
                      dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
                  }
  
@@ -1581,7 +1837,20 @@ index 8285c92ae..11576b044 100644
                      drafting[seq_id] = false;
                      n_drafting--;
                      continue;
-@@ -2482,17 +3090,106 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2458,6 +3246,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                     const int32_t idx = batch.add(id, dp.pos0, seq_id, true);
+                     batch.set_embd_state(idx, { h_row, 1, (size_t) n_embd });
+                     i_last[seq_id] = idx;
++                } else if (use_draft_dev_h_round) {
++                    const int32_t next_read_slot = mtp_draft_write_slot(i); // step i wrote this slot; step i+1 reads it
++                    const int32_t row = mtp_draft_row_idx(next_read_slot, draft_dev_h_n_seq, seq_id);
++                    const int32_t idx = batch.add(id, dp.pos0 + i + 1, seq_id, true);
++                    batch.set_embd_state_row(idx, row);
++                    i_last[seq_id] = idx;
+                 } else {
+                     const int32_t idx = batch.add(id, dp.pos0 + i + 1, seq_id, true);
+                     batch.set_embd_state(idx, { h_row, 1, (size_t) n_embd });
+@@ -2482,17 +3276,106 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                  continue;
              }
  
@@ -1690,7 +1959,7 @@ index 8285c92ae..11576b044 100644
          }
  
          const int32_t n_rows = verify_h_rows[seq_id];
-@@ -2501,7 +3198,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2501,7 +3384,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
          }
  
          const int32_t i_h = std::min<int32_t>(n_accepted, n_rows - 1);
@@ -1699,7 +1968,7 @@ index 8285c92ae..11576b044 100644
              // process() already fetched the last row
              if (i_h != n_rows - 1) {
                  llama_get_embeddings_nextn_rows(params.ctx_tgt, verify_row0[seq_id] + i_h, 1, pending_h[seq_id].data());
-@@ -2534,6 +3231,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2534,6 +3417,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
          }
          std::memcpy(pending_h[seq_id].data(), data.data(), row_bytes);
      }
@@ -1716,7 +1985,7 @@ index 8285c92ae..11576b044 100644
      }
  };
  
-@@ -2960,6 +3667,276 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
+@@ -2960,6 +3853,276 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
      }
  };
  
@@ -1993,7 +2262,7 @@ index 8285c92ae..11576b044 100644
  struct common_speculative {
      common_speculative_draft_params_vec dparams;
  
-@@ -2970,6 +3947,8 @@ struct common_speculative {
+@@ -2970,6 +4133,8 @@ struct common_speculative {
      std::vector<common_speculative_impl *> impl_last;
  
      std::vector<double> synth_probs;
@@ -2002,7 +2271,7 @@ index 8285c92ae..11576b044 100644
  };
  
  static common_ngram_map get_common_ngram_map(
-@@ -3017,20 +3996,21 @@ const char * common_speculative_all_types_str() {
+@@ -3017,20 +4182,21 @@ const char * common_speculative_all_types_str() {
  
  std::string common_speculative_type_to_str(common_speculative_type type) {
      switch (type) {
@@ -2038,7 +2307,7 @@ index 8285c92ae..11576b044 100644
      }
  }
  
-@@ -3112,6 +4092,7 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
+@@ -3112,6 +4278,7 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
              case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE:
              case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:
              case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
@@ -2046,7 +2315,7 @@ index 8285c92ae..11576b044 100644
              case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
              case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
              case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
-@@ -3237,6 +4218,15 @@ const std::vector<double> & common_speculative_get_synth_probs(const common_spec
+@@ -3237,6 +4404,15 @@ const std::vector<double> & common_speculative_get_synth_probs(const common_spec
      return spec->synth_probs;
  }
  
@@ -2062,7 +2331,7 @@ index 8285c92ae..11576b044 100644
  common_params common_base_params_to_speculative(const common_params & params) {
      const bool has_draft = params.speculative.has_dft();
  
-@@ -3246,6 +4236,9 @@ common_params common_base_params_to_speculative(const common_params & params) {
+@@ -3246,6 +4422,9 @@ common_params common_base_params_to_speculative(const common_params & params) {
      result.embedding    = false;
      result.pooling_type = LLAMA_POOLING_TYPE_UNSPECIFIED;
  
@@ -2072,7 +2341,7 @@ index 8285c92ae..11576b044 100644
  
      if (has_draft) {
          // default to global devices value
-@@ -3270,8 +4263,16 @@ common_params common_base_params_to_speculative(const common_params & params) {
+@@ -3270,8 +4449,16 @@ common_params common_base_params_to_speculative(const common_params & params) {
          }
      }
  
@@ -2091,7 +2360,7 @@ index 8285c92ae..11576b044 100644
      result.n_outputs_max = params.n_parallel;
      result.n_outputs_max_per_seq = 1;
  
-@@ -3283,6 +4284,10 @@ common_params common_base_params_to_speculative(const common_params & params) {
+@@ -3283,6 +4470,10 @@ common_params common_base_params_to_speculative(const common_params & params) {
      result.moe_cache_size = 0;
      result.moe_cache_fit  = false;
  
@@ -2102,7 +2371,7 @@ index 8285c92ae..11576b044 100644
  
      // dflash/dspark decode the whole noise block in a single pass and sample every block position on the backend
      // TODO: refactor such properties to be announced by the speculative types
-@@ -3316,26 +4321,71 @@ struct common_speculative_init_result::impl {
+@@ -3316,26 +4507,71 @@ struct common_speculative_init_result::impl {
      llama_context_ptr context;
  };
  
@@ -2180,7 +2449,7 @@ index 8285c92ae..11576b044 100644
  
      // note: for small models maybe we can set this to the maximum possible draft from all speculative types
      //       the extra memory for small models is likely negligible?
-@@ -3345,9 +4395,22 @@ common_speculative_init_result::common_speculative_init_result(
+@@ -3345,9 +4581,22 @@ common_speculative_init_result::common_speculative_init_result(
      std::string model_path;
      if (has_draft) {
          model_path = params.speculative.draft.mparams.path;
@@ -2205,7 +2474,7 @@ index 8285c92ae..11576b044 100644
          if (model_dft == NULL) {
              LOG_ERR("%s: failed to load draft model, '%s'\n", __func__, model_path.c_str());
              return;
-@@ -3375,6 +4438,15 @@ common_speculative_init_result::common_speculative_init_result(
+@@ -3375,6 +4624,15 @@ common_speculative_init_result::common_speculative_init_result(
  
          pimpl->context.reset(ctx_dft);
      }
@@ -2221,7 +2490,7 @@ index 8285c92ae..11576b044 100644
  }
  
  common_speculative_init_result::~common_speculative_init_result() = default;
-@@ -3387,8 +4459,9 @@ llama_context * common_speculative_init_result::context() {
+@@ -3387,8 +4645,9 @@ llama_context * common_speculative_init_result::context() {
      return pimpl->context.get();
  }
  
@@ -2233,7 +2502,7 @@ index 8285c92ae..11576b044 100644
  }
  
  common_speculative_output_limits common_speculative_get_output_limits(
-@@ -3418,6 +4491,15 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+@@ -3418,6 +4677,15 @@ common_speculative * common_speculative_init(common_params_speculative & params,
              throw std::runtime_error("draft-dflash, draft-dflash2, draft-dspark and draft-lilicorr cannot be combined");
          }
  
@@ -2249,7 +2518,7 @@ index 8285c92ae..11576b044 100644
          auto add_config_if_enabled = [&](common_speculative_type type, bool available = true) {
              if (available && (enabled_configs & (1u << type))) {
                  configs.emplace_back(type, params);
-@@ -3425,7 +4507,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+@@ -3425,7 +4693,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
          };
  
          // when adding a new type - update here the logic above
@@ -2258,7 +2527,7 @@ index 8285c92ae..11576b044 100644
  
          // this list here defines the priority of the speculators
          // the one with highest priority are listed first
-@@ -3436,16 +4518,19 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+@@ -3436,16 +4704,19 @@ common_speculative * common_speculative_init(common_params_speculative & params,
          add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_CACHE);
  
          add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE);
@@ -2284,7 +2553,7 @@ index 8285c92ae..11576b044 100644
  
      for (const common_speculative_config & config : configs) {
          switch (config.type) {
-@@ -3460,7 +4545,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+@@ -3460,7 +4731,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                  break;
              }
              case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: {
@@ -2297,7 +2566,7 @@ index 8285c92ae..11576b044 100644
                  break;
              }
              case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
-@@ -3576,8 +4665,30 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+@@ -3576,8 +4851,30 @@ common_speculative * common_speculative_init(common_params_speculative & params,
          /* .impls       = */ std::move(impls),
          /* .impl_last   = */ std::vector<common_speculative_impl *>(n_seq, nullptr),
          /* .synth_probs = */ {},
@@ -2328,7 +2597,7 @@ index 8285c92ae..11576b044 100644
      const int32_t n_max_configured = common_speculative_n_max(&params);
      const int32_t n_max_effective  = common_speculative_n_max(result.get());
      const auto rates = common_speculative_synth_rates_resolve(&params, n_max_effective);
-@@ -3628,6 +4739,8 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
+@@ -3628,6 +4925,8 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
          return;
      }
  
@@ -2337,7 +2606,7 @@ index 8285c92ae..11576b044 100644
      for (auto & impl : spec->impls) {
          common_time_meas tm(impl->t_begin_us, !impl->gen_perf);
          impl->begin(seq_id, prompt);
-@@ -3635,6 +4748,15 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
+@@ -3635,6 +4934,15 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
      }
  }
  
@@ -2353,7 +2622,7 @@ index 8285c92ae..11576b044 100644
  bool common_speculative_process(common_speculative * spec, const common_batch & batch) {
      bool result = true;
  
-@@ -3672,6 +4794,19 @@ void common_speculative_draft(common_speculative * spec) {
+@@ -3672,6 +4980,19 @@ void common_speculative_draft(common_speculative * spec) {
          }
      }
  
@@ -2373,7 +2642,7 @@ index 8285c92ae..11576b044 100644
      for (auto & impl : spec->impls) {
          {
              common_time_meas tm(impl->t_draft_us, !impl->gen_perf);
-@@ -3679,6 +4814,9 @@ void common_speculative_draft(common_speculative * spec) {
+@@ -3679,6 +5000,9 @@ void common_speculative_draft(common_speculative * spec) {
              impl->n_call_draft++;
          }
  
@@ -2383,7 +2652,7 @@ index 8285c92ae..11576b044 100644
          int n_drafting = 0;
  
          for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
-@@ -3692,8 +4830,6 @@ void common_speculative_draft(common_speculative * spec) {
+@@ -3692,8 +5016,6 @@ void common_speculative_draft(common_speculative * spec) {
  
              // a new draft has been sampled
              if (dp.drafting && !result.empty()) {
@@ -2392,7 +2661,7 @@ index 8285c92ae..11576b044 100644
                  if (dp.n_max > 0) {
                      if (!result.empty() && (int) result.size() > dp.n_max) {
                          SPC_DBG("truncating draft to %d tokens\n", dp.n_max);
-@@ -3706,6 +4842,29 @@ void common_speculative_draft(common_speculative * spec) {
+@@ -3706,6 +5028,29 @@ void common_speculative_draft(common_speculative * spec) {
                      }
                  }
  
@@ -2422,7 +2691,7 @@ index 8285c92ae..11576b044 100644
                  if (!result.empty()) {
                      SPC_DBG("called impl %s, hist size = %zu, call_count = %zu, gen = %zu\n",
                              common_speculative_type_to_str(impl.get()->type).c_str(), dp.prompt->size(),
-@@ -3716,6 +4875,12 @@ void common_speculative_draft(common_speculative * spec) {
+@@ -3716,6 +5061,12 @@ void common_speculative_draft(common_speculative * spec) {
  
                      impl->n_gen_drafts++;
                      impl->n_gen_tokens += result.size();
@@ -2435,7 +2704,7 @@ index 8285c92ae..11576b044 100644
                  }
              }
  
-@@ -3729,11 +4894,22 @@ void common_speculative_draft(common_speculative * spec) {
+@@ -3729,11 +5080,22 @@ void common_speculative_draft(common_speculative * spec) {
          }
      }
  
@@ -2459,7 +2728,7 @@ index 8285c92ae..11576b044 100644
              dp.drafting = false;
          }
      }
-@@ -3747,6 +4923,8 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
+@@ -3747,6 +5109,8 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
          return;
      }
  
@@ -2468,7 +2737,7 @@ index 8285c92ae..11576b044 100644
      {
          common_time_meas tm(impl->t_accept_us, !impl->gen_perf);
  
-@@ -3775,6 +4953,19 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
+@@ -3775,6 +5139,19 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
      }
  }
  
@@ -2488,7 +2757,7 @@ index 8285c92ae..11576b044 100644
  // TODO: support the case of more than one speculative implementations having a state
  bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data) {
      if (spec == nullptr) {
-@@ -3844,4 +5035,106 @@ void common_speculative_print_stats(const common_speculative * spec) {
+@@ -3844,4 +5221,106 @@ void common_speculative_print_stats(const common_speculative * spec) {
                  str_stats.c_str(),
                  str_perf.c_str());
      }
@@ -2687,17 +2956,1267 @@ index c6d960f3f..14d30193f 100644
 -common_speculative_init_result_ptr common_speculative_init_from_params(common_params & params, llama_model * model_tgt, llama_context * ctx_tgt);
 +common_speculative_init_result_ptr common_speculative_init_from_params(common_params & params, llama_model * model_tgt, llama_context * ctx_tgt,
 +                                                                       llama_model * model_dft = nullptr);
+diff --git a/ggml/src/ggml-cuda/mtp-greedy.cu b/ggml/src/ggml-cuda/mtp-greedy.cu
+new file mode 100644
+index 000000000..c881cfdc6
+--- /dev/null
++++ b/ggml/src/ggml-cuda/mtp-greedy.cu
+@@ -0,0 +1,361 @@
++#include "mtp-greedy.cuh"
++#include "common-context.cuh"
++#include "common-reduce.cuh"
++#include "common.cuh"
++#include "ggml-backend-impl.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++
++// Layout must match src/llama-mtp-helpers.h (mtp_greedy_host_slot).
++struct mtp_greedy_host_slot_cuda {
++    volatile int32_t  id;
++    volatile float    max_val;
++    volatile uint32_t seq;
++    volatile uint32_t any_bad;
++};
++static_assert(sizeof(mtp_greedy_host_slot_cuda) == 16, "mtp_greedy_host_slot_cuda must be 16 bytes");
++static_assert(offsetof(mtp_greedy_host_slot_cuda, id)      == 0,  "id offset mismatch");
++static_assert(offsetof(mtp_greedy_host_slot_cuda, max_val) == 4,  "max_val offset mismatch");
++static_assert(offsetof(mtp_greedy_host_slot_cuda, seq)     == 8,  "seq offset mismatch");
++static_assert(offsetof(mtp_greedy_host_slot_cuda, any_bad) == 12, "any_bad offset mismatch");
++
++struct mtp_greedy_partial {
++    float   max_val;
++    int32_t best_id;
++    int32_t any_bad;
++    int32_t pad;
++};
++static_assert(sizeof(mtp_greedy_partial) == 16, "mtp_greedy_partial must be 16 bytes");
++
++struct mtp_greedy_handle {
++    int                           device       = -1; // logical ggml device-table position
++    int                           phys_device  = -1; // physical CUDA/HIP runtime ordinal
++    mtp_greedy_host_slot_cuda   * host_slot    = nullptr;
++    mtp_greedy_host_slot_cuda   * host_dev     = nullptr;
++    mtp_greedy_partial          * partials_dev = nullptr;
++    unsigned int                * done_dev     = nullptr;
++};
++
++static constexpr int MTP_GREEDY_BLOCK_SIZE = 256;
++static constexpr int MTP_GREEDY_MAX_BLOCKS = 64;
++// Largest vocabulary the int32 block / column arithmetic can cover without overflow; the host launch
++// gate in llama-context.cpp uses the same bound (MTP_GREEDY_MAX_BLOCKS * MTP_GREEDY_BLOCK_SIZE).
++static constexpr int32_t MTP_GREEDY_MAX_COLS = INT32_MAX - MTP_GREEDY_MAX_BLOCKS * MTP_GREEDY_BLOCK_SIZE;
++
++#if !defined(GGML_USE_MUSA)
++
++// Force Windows WDDM/PAL to submit queued stream work to the GPU hardware queue immediately.
++// Benign NotReady does not set an error; any other unexpected query status is cleared.
++static inline void mtp_greedy_stream_flush(cudaStream_t s) {
++#if defined(GGML_USE_HIP)
++    const hipError_t qerr = hipStreamQuery(s);
++    if (qerr != hipSuccess && qerr != hipErrorNotReady) {
++        (void) hipGetLastError();
++    }
++#else
++    const cudaError_t qerr = cudaStreamQuery(s);
++    if (qerr != cudaSuccess && qerr != cudaErrorNotReady) {
++        (void) cudaGetLastError();
++    }
++#endif
++}
++
++static __device__ __forceinline__ void mtp_greedy_merge_scalar(
++        float   & a_max, int32_t & a_id, int32_t & a_bad,
++        float     b_max, int32_t   b_id, int32_t   b_bad) {
++    a_bad |= b_bad;
++    if (b_id < 0) {
++        return;
++    }
++    // Strict lowest token_id tie-break matching llama_sampler_greedy_apply.
++    if (a_id < 0 || b_max > a_max || (b_max == a_max && b_id < a_id)) {
++        a_max = b_max;
++        a_id  = b_id;
++    }
++}
++
++static __device__ __forceinline__ void mtp_greedy_warp_reduce(
++        float & max_val, int32_t & best_id, int32_t & any_bad) {
++#pragma unroll
++    for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
++        const float   o_max = ggml_cuda_shfl_xor(max_val, offset, WARP_SIZE);
++        const int32_t o_id  = ggml_cuda_shfl_xor(best_id, offset, WARP_SIZE);
++        const int32_t o_bad = ggml_cuda_shfl_xor(any_bad, offset, WARP_SIZE);
++        mtp_greedy_merge_scalar(max_val, best_id, any_bad, o_max, o_id, o_bad);
++    }
++}
++
++static __device__ __forceinline__ void mtp_greedy_block_reduce(
++        float & max_val, int32_t & best_id, int32_t & any_bad,
++        float * s_max, int32_t * s_id, int32_t * s_bad) {
++    const int n_warps = blockDim.x / WARP_SIZE;
++    const int lane_id = threadIdx.x % WARP_SIZE;
++    const int warp_id = threadIdx.x / WARP_SIZE;
++
++    mtp_greedy_warp_reduce(max_val, best_id, any_bad);
++    if (lane_id == 0) {
++        s_max[warp_id] = max_val;
++        s_id[warp_id]  = best_id;
++        s_bad[warp_id] = any_bad;
++    }
++    __syncthreads();
++
++    if (warp_id == 0) {
++        float   r_max = -INFINITY;
++        int32_t r_id  = -1;
++        int32_t r_bad = 0;
++        if (lane_id < n_warps) {
++            r_max = s_max[lane_id];
++            r_id  = s_id[lane_id];
++            r_bad = s_bad[lane_id];
++        }
++        mtp_greedy_warp_reduce(r_max, r_id, r_bad);
++        if (lane_id == 0) {
++            s_max[0] = r_max;
++            s_id[0]  = r_id;
++            s_bad[0] = r_bad;
++        }
++    }
++    __syncthreads();
++    max_val = s_max[0];
++    best_id = s_id[0];
++    any_bad = s_bad[0];
++}
++
++// Single-launch last-block reduction: scans one slice (ncols columns starting at global column
++// col_base) once across <= 64 blocks with zero expf() calls, writes the lane's exact raw result
++// (global best id with strict lowest-id tie-break, raw max value, NaN/+Inf flag) to mapped pinned
++// host memory, fences system-wide, then publishes seq.  The host finalizes/merges lanes (one lane
++// for a single device, one per simple device for a -sm tensor vocabulary split).
++static __global__ void mtp_greedy_argmax_f32(
++        const float * __restrict__ logits,
++        const int32_t              ncols,
++        const int32_t              col_base,
++        mtp_greedy_partial * __restrict__ partials,
++        unsigned int * __restrict__       done_counter,
++        mtp_greedy_host_slot_cuda * __restrict__ out,
++        const uint32_t             seq) {
++    constexpr int MAX_WARPS = MTP_GREEDY_BLOCK_SIZE / 32;
++    __shared__ float   s_max[MAX_WARPS];
++    __shared__ int32_t s_id[MAX_WARPS];
++    __shared__ int32_t s_bad[MAX_WARPS];
++    __shared__ int     is_last;
++
++    float   acc_max = -INFINITY;
++    int32_t acc_id  = -1;
++    int32_t acc_bad = 0;
++    const int32_t stride = (int32_t) gridDim.x * (int32_t) blockDim.x;
++    for (int32_t col = (int32_t) blockIdx.x * (int32_t) blockDim.x + (int32_t) threadIdx.x;
++         col < ncols;
++         col += stride) {
++        const float val = logits[col];
++        if (val != val || val == INFINITY) {
++            acc_bad = 1;
++            continue;
++        }
++        const int32_t gcol = col_base + col;
++        if (acc_id < 0 || val > acc_max || (val == acc_max && gcol < acc_id)) {
++            acc_max = val;
++            acc_id  = gcol;
++        }
++    }
++
++    mtp_greedy_block_reduce(acc_max, acc_id, acc_bad, s_max, s_id, s_bad);
++    if (threadIdx.x == 0) {
++        partials[blockIdx.x] = { acc_max, acc_id, acc_bad, 0 };
++        __threadfence();
++        const unsigned int prev = atomicAdd(done_counter, 1u);
++        is_last = (prev == gridDim.x - 1u) ? 1 : 0;
++    }
++    __syncthreads();
++
++    if (!is_last) {
++        return;
++    }
++    // Acquire fence: pair with every block's `__threadfence()` before its atomicAdd so the writes to
++    // `partials[]` are visible to this block's plain reads below (same protocol as mmvq-moe.cu).
++    __threadfence();
++
++    float   p_max = -INFINITY;
++    int32_t p_id  = -1;
++    int32_t p_bad = 0;
++    for (int32_t i = (int32_t) threadIdx.x; i < (int32_t) gridDim.x; i += (int32_t) blockDim.x) {
++        const mtp_greedy_partial pt = partials[i];
++        mtp_greedy_merge_scalar(p_max, p_id, p_bad, pt.max_val, pt.best_id, pt.any_bad);
++    }
++
++    mtp_greedy_block_reduce(p_max, p_id, p_bad, s_max, s_id, s_bad);
++    if (threadIdx.x == 0) {
++        *done_counter = 0u;
++        out->id      = p_id;
++        out->max_val = p_max;
++        out->any_bad = (uint32_t) (p_bad != 0);
++        __threadfence_system();
++        out->seq     = seq;
++    }
++}
++
++#endif // !defined(GGML_USE_MUSA)
++
++void * ggml_backend_cuda_mtp_greedy_alloc(ggml_backend_t backend, void ** host_slot_out) {
++#if defined(GGML_USE_MUSA)
++    GGML_UNUSED(backend);
++    GGML_UNUSED(host_slot_out);
++    return nullptr;
++#else
++    if (backend == nullptr || host_slot_out == nullptr || !ggml_backend_is_cuda(backend)) {
++        return nullptr;
++    }
++    auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
++    if (cuda_ctx == nullptr) {
++        return nullptr;
++    }
++
++    // Translate ggml logical device-table position to physical CUDA/HIP ordinal (P1-1).
++    const int phys_dev = ggml_cuda_get_physical_device(cuda_ctx->device);
++    int prev_phys = -1;
++    (void) cudaGetDevice(&prev_phys);
++    if (cudaSetDevice(phys_dev) != cudaSuccess) {
++        return nullptr;
++    }
++
++    auto * h = new mtp_greedy_handle();
++    h->device      = cuda_ctx->device;
++    h->phys_device = phys_dev;
++
++    bool ok = true;
++    if (cudaHostAlloc(reinterpret_cast<void **>(&h->host_slot),
++                      sizeof(mtp_greedy_host_slot_cuda),
++                      cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess) {
++        ok = false;
++    }
++    if (ok && cudaHostGetDevicePointer(reinterpret_cast<void **>(&h->host_dev), h->host_slot, 0) != cudaSuccess) {
++        ok = false;
++    }
++    if (ok && cudaMalloc(reinterpret_cast<void **>(&h->partials_dev),
++                         MTP_GREEDY_MAX_BLOCKS * sizeof(mtp_greedy_partial)) != cudaSuccess) {
++        ok = false;
++    }
++    if (ok && cudaMalloc(reinterpret_cast<void **>(&h->done_dev), sizeof(unsigned int)) != cudaSuccess) {
++        ok = false;
++    }
++    if (ok) {
++        h->host_slot->id      = -1;
++        h->host_slot->max_val = -INFINITY;
++        h->host_slot->seq     = 0u;
++        h->host_slot->any_bad = 0u;
++        if (cudaMemsetAsync(h->done_dev, 0, sizeof(unsigned int), cuda_ctx->stream()) != cudaSuccess) {
++            ok = false;
++        }
++    }
++
++    if (!ok) {
++        if (h->done_dev != nullptr)     { (void) cudaFree(h->done_dev); }
++        if (h->partials_dev != nullptr) { (void) cudaFree(h->partials_dev); }
++        if (h->host_slot != nullptr)    { (void) cudaFreeHost(h->host_slot); }
++        delete h;
++        if (prev_phys >= 0 && prev_phys != phys_dev) { (void) cudaSetDevice(prev_phys); }
++        return nullptr;
++    }
++
++    if (prev_phys >= 0 && prev_phys != phys_dev) {
++        (void) cudaSetDevice(prev_phys);
++    }
++    *host_slot_out = h->host_slot;
++    return h;
++#endif
++}
++
++void ggml_backend_cuda_mtp_greedy_free(void * handle) {
++#if defined(GGML_USE_MUSA)
++    GGML_UNUSED(handle);
++#else
++    if (handle == nullptr) {
++        return;
++    }
++    auto * h = static_cast<mtp_greedy_handle *>(handle);
++    int prev_phys = -1;
++    (void) cudaGetDevice(&prev_phys);
++    if (h->device >= 0) {
++        ggml_cuda_set_device(h->device);
++    }
++    if (h->done_dev != nullptr)     { (void) cudaFree(h->done_dev); }
++    if (h->partials_dev != nullptr) { (void) cudaFree(h->partials_dev); }
++    if (h->host_slot != nullptr)    { (void) cudaFreeHost(h->host_slot); }
++    const int owned_phys = h->phys_device;
++    delete h;
++    if (prev_phys >= 0 && prev_phys != owned_phys) {
++        (void) cudaSetDevice(prev_phys);
++    }
++#endif
++}
++
++bool ggml_backend_cuda_mtp_greedy_launch(
++        ggml_backend_t   backend,
++        void           * handle,
++        const float    * logits_dev,
++        int32_t          col_base,
++        int32_t          ncols,
++        uint32_t         seq) {
++#if defined(GGML_USE_MUSA)
++    GGML_UNUSED(backend);
++    GGML_UNUSED(handle);
++    GGML_UNUSED(logits_dev);
++    GGML_UNUSED(col_base);
++    GGML_UNUSED(ncols);
++    GGML_UNUSED(seq);
++    return false;
++#else
++    if (backend == nullptr || handle == nullptr || logits_dev == nullptr || ncols <= 0 ||
++            ncols > MTP_GREEDY_MAX_COLS || col_base < 0 ||
++            (int64_t) col_base + (int64_t) ncols > (int64_t) INT32_MAX - 16384 || seq == 0u) {
++        return false;
++    }
++    if (!ggml_backend_is_cuda(backend)) {
++        return false;
++    }
++    auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
++    auto * h = static_cast<mtp_greedy_handle *>(handle);
++    if (cuda_ctx == nullptr || h->device != cuda_ctx->device) {
++        return false;
++    }
++
++    // Ensure the active runtime device matches the backend's physical GPU before launch & cudaGetLastError().
++    ggml_cuda_set_device(cuda_ctx->device);
++
++    const int32_t n_blocks = std::min<int32_t>(
++            MTP_GREEDY_MAX_BLOCKS,
++            std::max<int32_t>(1, (ncols + MTP_GREEDY_BLOCK_SIZE - 1) / MTP_GREEDY_BLOCK_SIZE));
++
++    mtp_greedy_argmax_f32<<<n_blocks, MTP_GREEDY_BLOCK_SIZE, 0, cuda_ctx->stream()>>>(
++            logits_dev, ncols, col_base, h->partials_dev, h->done_dev, h->host_dev, seq);
++    if (cudaGetLastError() != cudaSuccess) {
++        return false;
++    }
++    // Flush the Windows WDDM user-mode command buffer immediately so polling does not stall
++    // when no D2H copy follows (e.g. M4-D + MTP-CHAIN both active).
++    mtp_greedy_stream_flush(cuda_ctx->stream());
++    return true;
++#endif
++}
++
++void ggml_backend_cuda_mtp_greedy_flush(ggml_backend_t backend, void * handle) {
++#if defined(GGML_USE_MUSA)
++    GGML_UNUSED(backend);
++    GGML_UNUSED(handle);
++#else
++    if (backend == nullptr || handle == nullptr || !ggml_backend_is_cuda(backend)) {
++        return;
++    }
++    auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
++    auto * h = static_cast<mtp_greedy_handle *>(handle);
++    if (cuda_ctx == nullptr || h->device != cuda_ctx->device) {
++        return;
++    }
++    ggml_cuda_set_device(cuda_ctx->device);
++    mtp_greedy_stream_flush(cuda_ctx->stream());
++#endif
++}
+diff --git a/ggml/src/ggml-cuda/mtp-greedy.cuh b/ggml/src/ggml-cuda/mtp-greedy.cuh
+new file mode 100644
+index 000000000..6be7c1512
+--- /dev/null
++++ b/ggml/src/ggml-cuda/mtp-greedy.cuh
+@@ -0,0 +1,20 @@
++#pragma once
++
++#include "ggml-backend.h"
++
++#include <cstdint>
++
++// Single-pass exact 0-ULP greedy argmax kernel writing into mapped pinned host memory
++// (MTP-CHAIN Phase 1), with explicit WDDM stream flush on launch/poll. Exposed via
++// ggml_backend_reg_get_proc_address so no ggml-backend.h ABI changes or new GGML_OP_* enum values are required.
++
++void * ggml_backend_cuda_mtp_greedy_alloc(ggml_backend_t backend, void ** host_slot_out);
++void   ggml_backend_cuda_mtp_greedy_free(void * handle);
++bool   ggml_backend_cuda_mtp_greedy_launch(
++        ggml_backend_t   backend,
++        void           * handle,
++        const float    * logits_dev,
++        int32_t          col_base,
++        int32_t          ncols,
++        uint32_t         seq);
++void   ggml_backend_cuda_mtp_greedy_flush(ggml_backend_t backend, void * handle);
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 848c37a1e..52d5a424f 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -19,6 +19,7 @@
+ #include "llama-model.h"
+ #include "llama-moe-cache.h"
+ #include "llama-ext.h"
++#include "llama-mtp-helpers.h"
+ #include "llama-sampler.h"
+ #include "llama.h"
+ #include "ggml-ext.h"
+@@ -26,7 +27,11 @@
+ 
+ #include <algorithm>
+ #include <atomic>
++#include <chrono>
+ #include <cinttypes>
++#if defined(__x86_64__) || defined(_M_X64)
++#include <immintrin.h>
++#endif
+ #include <cmath>
+ #include <cstring>
+ #include <limits>
+@@ -1483,6 +1488,8 @@ llama_context::llama_context(
+ }
+ 
+ llama_context::~llama_context() {
++    mtp_dev_greedy_init(false);
++
+     // give the Meta view-slot pair back: the pair belongs to the BUFFER, so a later context may reuse it
+     meta_slot_pairs().release(meta_slot_pair);
+     meta_slot_pair = -1;
+@@ -3159,6 +3166,577 @@ bool llama_context::set_h_nextn_rows(int64_t row0, int64_t n_rows, const float *
+     return true;
+ }
+ 
++bool llama_context::mtp_draft_dev_h_init(bool enable) {
++    synchronize();
++
++    auto reset = [&]() {
++        h_nextn_draft_dev        = nullptr;
++        h_nextn_draft_dev_dev    = nullptr;
++        h_nextn_draft_backend    = nullptr;
++        h_nextn_draft_active     = false;
++        h_nextn_draft_write_slot = 0;
++        buf_h_nextn_draft_dev.reset();
++        ctx_h_nextn_draft_dev.reset();
++    };
++
++    reset();
++
++    if (!enable) {
++        return true;
++    }
++
++    if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP || !cparams.embeddings_nextn || cparams.pooling_type != LLAMA_POOLING_TYPE_NONE) {
++        return false;
++    }
++
++    const int64_t n_embd_nextn = model.hparams.n_embd_nextn();
++    const int64_t n_embd_state = (int64_t) llama_batch_ext_select_n_embd_state(cparams.ctx_type, model.hparams);
++    if (n_embd_nextn <= 0 || n_embd_nextn != n_embd_state || cparams.n_seq_max == 0) {
++        return false;
++    }
++
++    const int64_t n_rows = 2 * (int64_t) cparams.n_seq_max;
++    const size_t  n_bytes = (size_t) n_embd_nextn * (size_t) n_rows * sizeof(float);
++    if (n_bytes > 64u * 1024u * 1024u) {
++        LLAMA_LOG_WARN("%s: ping-pong buffer (%zu bytes) exceeds 64 MiB cap; using host h rows\n", __func__, n_bytes);
++        return false;
++    }
++
++    h_nextn_draft_dev_dev = model.dev_output();
++    h_nextn_draft_backend = h_nextn_draft_dev_dev ? backend_from_dev(h_nextn_draft_dev_dev) : nullptr;
++    if (h_nextn_draft_backend == nullptr) {
++        reset();
++        return false;
++    }
++
++    ggml_init_params params = {
++        /*.mem_size   =*/ ggml_tensor_overhead(),
++        /*.mem_buffer =*/ nullptr,
++        /*.no_alloc   =*/ true,
++    };
++    ctx_h_nextn_draft_dev.reset(ggml_init(params));
++
++    h_nextn_draft_dev = ggml_new_tensor_2d(ctx_h_nextn_draft_dev.get(), GGML_TYPE_F32, n_embd_nextn, n_rows);
++    ggml_set_name(h_nextn_draft_dev, "h_nextn_draft_dev");
++
++    ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(h_nextn_draft_dev_dev);
++    // require at least one backend to read the buffer and avoid cross-device split mismatch
++    bool supported = false;
++    for (const auto & backend : backends) {
++        if (ggml_backend_supports_buft(backend.get(), buft)) {
++            supported = true;
++            break;
++        }
++    }
++    if (!supported) {
++        reset();
++        return false;
++    }
++
++    buf_h_nextn_draft_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_h_nextn_draft_dev.get(), buft));
++    if (!buf_h_nextn_draft_dev) {
++        reset();
++        return false;
++    }
++    ggml_backend_buffer_set_usage(buf_h_nextn_draft_dev.get(), GGML_BACKEND_BUFFER_USAGE_COMPUTE);
++
++    LLAMA_LOG_INFO("%s: %10s M4-D draft ping-pong buffer size = %8.3f MiB (%" PRId64 " rows)\n",
++            __func__, ggml_backend_buffer_name(buf_h_nextn_draft_dev.get()),
++            ggml_backend_buffer_get_size(buf_h_nextn_draft_dev.get())/1024.0/1024.0, n_rows);
++
++    return true;
++}
++
++bool llama_context::mtp_draft_dev_h_same_device(const llama_context * ctx_tgt) const {
++    if (ctx_tgt == nullptr || model.dev_output() == nullptr) {
++        return false;
++    }
++    // require output device of ctx_dft to match output device of ctx_tgt: the same machine device,
++    // or under `-sm tensor` two Meta wrappers over the same ordered simple devices (a separate `-md`
++    // MTP model creates its own Meta device over the same GPUs, so pointer identity alone rejects a
++    // compatible split)
++    ggml_backend_dev_t dev_dft = model.dev_output();
++    ggml_backend_dev_t dev_tgt = ctx_tgt->model.dev_output();
++    const bool dft_meta = ggml_backend_dev_is_meta(dev_dft);
++    const bool tgt_meta = dev_tgt != nullptr && ggml_backend_dev_is_meta(dev_tgt);
++    const size_t dft_n  = dft_meta ? ggml_backend_meta_dev_n_devs(dev_dft) : 1;
++    const size_t tgt_n  = tgt_meta ? ggml_backend_meta_dev_n_devs(dev_tgt) : 1;
++    bool simple_devs_equal = true;
++    if (dev_dft != dev_tgt && dft_meta && tgt_meta) {
++        simple_devs_equal = dft_n == tgt_n;
++        for (size_t j = 0; simple_devs_equal && j < dft_n; ++j) {
++            simple_devs_equal = ggml_backend_meta_dev_simple_dev(dev_dft, j) ==
++                                ggml_backend_meta_dev_simple_dev(dev_tgt, j);
++        }
++    }
++    if (!mtp_draft_dev_h_devices_compatible(dev_dft == dev_tgt, dft_meta, dft_n, tgt_meta, tgt_n, simple_devs_equal)) {
++        return false;
++    }
++    // Check MTP layer(s) [n_layer, n_layer_all), not trunk layer 0 (which sits on ROCm0 under -sm layer).
++    const uint32_t il_start = model.hparams.n_layer();
++    const uint32_t il_end   = model.hparams.n_layer_all;
++    if (il_start >= il_end) {
++        return false;
++    }
++    for (uint32_t il = il_start; il < il_end; ++il) {
++        ggml_backend_dev_t dev_mtp = model.dev_layer((int) il);
++        if (dev_mtp != nullptr && dev_mtp != dev_dft) {
++            return false;
++        }
++    }
++    return true;
++}
++
++bool llama_context::mtp_draft_dev_h_set_rows(int64_t row0, int64_t n_rows, const float * data) {
++    if (h_nextn_draft_dev == nullptr || data == nullptr || row0 < 0 || n_rows < 0 || row0 + n_rows > h_nextn_draft_dev->ne[1]) {
++        return false;
++    }
++    ggml_backend_tensor_set(h_nextn_draft_dev, data, row0*h_nextn_draft_dev->nb[1], n_rows*h_nextn_draft_dev->nb[1]);
++    return true;
++}
++
++bool llama_context::mtp_draft_dev_h_set_mode(bool active, int32_t write_slot) {
++    if (active) {
++        if (h_nextn_draft_dev == nullptr || (write_slot != 0 && write_slot != 1)) {
++            return false;
++        }
++        h_nextn_draft_active     = true;
++        h_nextn_draft_write_slot = write_slot;
++        return true;
++    }
++    h_nextn_draft_active     = false;
++    h_nextn_draft_write_slot = 0;
++    return true;
++}
++
++bool llama_context::mtp_dev_greedy_init(bool enable) {
++    if (!mtp_greedy_lanes.empty()) {
++        synchronize();
++        for (auto & lane : mtp_greedy_lanes) {
++            if (lane.free_fn != nullptr && lane.handle != nullptr) {
++                lane.free_fn(lane.handle);
++            }
++        }
++        mtp_greedy_lanes.clear();
++    }
++    mtp_greedy_dev        = nullptr;
++    mtp_greedy_seq        = 0;
++    mtp_dev_greedy_active = false;
++    mtp_greedy_launched   = false;
++
++    if (!enable) {
++        return true;
++    }
++
++    if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP || cparams.pooling_type != LLAMA_POOLING_TYPE_NONE) {
++        return false;
++    }
++
++    ggml_backend_dev_t dev = model.dev_output();
++    ggml_backend_t backend = dev ? backend_from_dev(dev) : nullptr;
++    if (dev == nullptr || backend == nullptr) {
++        return false;
++    }
++
++    auto resolve_lane = [](ggml_backend_dev_t lane_dev, mtp_greedy_lane & lane) -> bool {
++        ggml_backend_reg_t reg = lane_dev ? ggml_backend_dev_backend_reg(lane_dev) : nullptr;
++        if (reg == nullptr) {
++            return false;
++        }
++        lane.dev       = lane_dev;
++        lane.alloc_fn  = (void * (*)(ggml_backend_t, void **))
++                ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_mtp_greedy_alloc");
++        lane.free_fn   = (void (*)(void *))
++                ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_mtp_greedy_free");
++        lane.launch_fn = (bool (*)(ggml_backend_t, void *, const float *, int32_t, int32_t, uint32_t))
++                ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_mtp_greedy_launch");
++        lane.flush_fn  = (void (*)(ggml_backend_t, void *))
++                ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_mtp_greedy_flush");
++        return lane.alloc_fn != nullptr && lane.free_fn != nullptr && lane.launch_fn != nullptr;
++    };
++
++    if (ggml_backend_dev_is_meta(dev)) {
++        // `-sm tensor`: the logits live in a Meta buffer split along the vocabulary, one slice per
++        // simple device.  One greedy lane per simple device; each lane's handle and mapped slot are
++        // allocated on first launch, where the split reader names the exact simple backend the Meta
++        // backend computed the logits on (so the kernel is queued on that backend's own stream).
++        const size_t n_devs = ggml_backend_meta_dev_n_devs(dev);
++        if (n_devs == 0 || n_devs > MTP_GREEDY_MAX_LANES) {
++            return false;
++        }
++        for (size_t j = 0; j < n_devs; ++j) {
++            mtp_greedy_lane lane;
++            if (!resolve_lane(ggml_backend_meta_dev_simple_dev(dev, j), lane)) {
++                mtp_greedy_lanes.clear();
++                return false;
++            }
++            mtp_greedy_lanes.push_back(lane);
++        }
++    } else {
++        mtp_greedy_lane lane;
++        if (!resolve_lane(dev, lane)) {
++            return false;
++        }
++        void * host_slot = nullptr;
++        void * handle = lane.alloc_fn(backend, &host_slot);
++        if (handle == nullptr || host_slot == nullptr) {
++            if (handle != nullptr) {
++                lane.free_fn(handle);
++            }
++            return false;
++        }
++        lane.backend   = backend;
++        lane.handle    = handle;
++        lane.host_slot = host_slot;
++        mtp_greedy_lanes.push_back(lane);
++    }
++
++    mtp_greedy_dev = dev;
++    mtp_greedy_seq = 0;
++
++    if (mtp_greedy_lanes.size() == 1) {
++        LLAMA_LOG_INFO("%s: MTP-CHAIN Ph1 mapped exact greedy argmax ready on %s\n",
++                __func__, ggml_backend_dev_name(dev));
++    } else {
++        LLAMA_LOG_INFO("%s: MTP-CHAIN Ph1 mapped exact greedy argmax ready on %s (%zu lanes)\n",
++                __func__, ggml_backend_dev_name(dev), mtp_greedy_lanes.size());
++    }
++    return true;
++}
++
++bool llama_context::mtp_dev_greedy_set_mode(bool active) {
++    if (active) {
++        if (mtp_greedy_lanes.empty()) {
++            return false;
++        }
++        for (auto & lane : mtp_greedy_lanes) {
++            lane.launched = false;
++        }
++        mtp_dev_greedy_active = true;
++        mtp_greedy_launched   = false;
++        return true;
++    }
++    mtp_dev_greedy_active = false;
++    for (auto & lane : mtp_greedy_lanes) {
++        lane.launched = false;
++    }
++    return true;
++}
++
++// MTP-CHAIN Ph1: launch the exact greedy argmax kernel for this ubatch's single logits row (its mapped
++// result is polled by mtp_dev_greedy_poll).  False when the fast path does not apply to this ubatch, the
++// logits are not on the greedy device, or the launch failed.  The upper vocabulary bound keeps the
++// kernel's int32 block / column arithmetic (MTP_GREEDY_MAX_BLOCKS * MTP_GREEDY_BLOCK_SIZE) overflow-free.
++// Under `-sm tensor` the row is split along the vocabulary across the simple devices of the Meta
++// backend: one kernel per slice, launched on the exact stream that produced that slice, with the
++// slice's global column base; mtp_dev_greedy_poll merges the lane results on the host.
++bool llama_context::mtp_dev_greedy_try_launch(ggml_tensor * t_logits, ggml_backend_sched_t sched_x, bool active) {
++    if (!active || t_logits == nullptr || n_outputs != 1 ||
++        t_logits->type != GGML_TYPE_F32 || t_logits->ne[0] <= 0 ||
++        t_logits->ne[0] > INT32_MAX - 16384 ||
++        t_logits->view_src != nullptr || !ggml_is_contiguous(t_logits) ||
++        ggml_nrows(t_logits) != 1) {
++        return false;
++    }
++    ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched_x, t_logits);
++    if (backend_res == nullptr || ggml_backend_get_device(backend_res) != mtp_greedy_dev) {
++        return false;
++    }
++    uint32_t next_seq = mtp_greedy_seq + 1u;
++    if (next_seq == 0u) {
++        next_seq = 1u;
++    }
++
++    for (auto & lane : mtp_greedy_lanes) {
++        lane.launched = false;
++    }
++
++    if (!ggml_backend_dev_is_meta(mtp_greedy_dev)) {
++        // single device (1x / -sm layer): one lane over the whole row on its own stream
++        if (mtp_greedy_lanes.size() != 1) {
++            return false;
++        }
++        mtp_greedy_lane & lane = mtp_greedy_lanes[0];
++        if (lane.handle == nullptr || lane.launch_fn == nullptr) {
++            return false;
++        }
++        if (!lane.launch_fn(backend_res, lane.handle, (const float *) t_logits->data, 0,
++                (int32_t) t_logits->ne[0], next_seq)) {
++            return false;
++        }
++        lane.backend  = backend_res;
++        lane.launched = true;
++        mtp_greedy_seq      = next_seq;
++        mtp_greedy_launched = true;
++        return true;
++    }
++
++    // `-sm tensor`: the logits row is a single [n_vocab, 1] F32 tensor in a Meta buffer.  Build the
++    // lane layout from the same split plan the host readback uses, then launch one kernel per
++    // simple-device slice with its global column base.
++    if (t_logits->buffer == nullptr) {
++        return false;
++    }
++    const size_t nbytes = ggml_nbytes(t_logits);
++    size_t n_pieces = 0;
++    if (!ggml_backend_buffer_get_tensor_split_plan(t_logits->buffer, t_logits, 0, nbytes, nullptr, &n_pieces) ||
++            n_pieces == 0 || n_pieces > MTP_GREEDY_MAX_LANES) {
++        return false;
++    }
++    ggml_backend_split_piece raw_pieces[MTP_GREEDY_MAX_LANES];
++    size_t cap = n_pieces;
++    if (!ggml_backend_buffer_get_tensor_split_plan(t_logits->buffer, t_logits, 0, nbytes, raw_pieces, &cap) ||
++            cap != n_pieces) {
++        return false;
++    }
++    mtp_greedy_split_piece pieces[MTP_GREEDY_MAX_LANES];
++    for (size_t i = 0; i < n_pieces; ++i) {
++        pieces[i].device   = raw_pieces[i].device;
++        pieces[i].dst_off  = raw_pieces[i].dst_off;
++        pieces[i].size     = raw_pieces[i].size;
++        pieces[i].n_rows   = raw_pieces[i].n_rows;
++        pieces[i].mirrored = raw_pieces[i].mirrored;
++    }
++    mtp_greedy_lane_span spans[MTP_GREEDY_MAX_LANES];
++    size_t n_spans = 0;
++    if (!mtp_greedy_lane_spans(pieces, n_pieces, (int64_t) t_logits->ne[0], (int64_t) ggml_nrows(t_logits),
++            spans, MTP_GREEDY_MAX_LANES, &n_spans) || n_spans == 0) {
++        return false;
++    }
++
++    struct launch_lane {
++        mtp_greedy_lane * lane;
++        ggml_backend_t    backend;
++        const float *     logits;
++        int32_t           col_base;
++        int32_t           ncols;
++    };
++    launch_lane plan[MTP_GREEDY_MAX_LANES];
++
++    for (size_t i = 0; i < n_spans; ++i) {
++        const mtp_greedy_lane_span & span = spans[i];
++        if (span.device < 0 || (size_t) span.device >= mtp_greedy_lanes.size()) {
++            return false;
++        }
++        ggml_backend_t     simple_bk = nullptr;
++        const ggml_tensor * simple_t = nullptr;
++        if (!ggml_backend_meta_split_reader(backend_res, t_logits, (size_t) span.device, &simple_bk, &simple_t) ||
++                simple_bk == nullptr || simple_t == nullptr) {
++            return false;
++        }
++        mtp_greedy_lane & lane = mtp_greedy_lanes[(size_t) span.device];
++        if (lane.dev == nullptr || ggml_backend_get_device(simple_bk) != lane.dev) {
++            return false;
++        }
++        if (simple_t->type != GGML_TYPE_F32 || simple_t->data == nullptr ||
++                simple_t->ne[0] != span.ncols || ggml_nrows(simple_t) != 1 || !ggml_is_contiguous(simple_t)) {
++            return false;
++        }
++        if (lane.handle == nullptr) {
++            if (lane.alloc_fn == nullptr) {
++                return false;
++            }
++            void * host_slot = nullptr;
++            void * handle = lane.alloc_fn(simple_bk, &host_slot);
++            if (handle == nullptr || host_slot == nullptr) {
++                if (handle != nullptr && lane.free_fn != nullptr) {
++                    lane.free_fn(handle);
++                }
++                return false;
++            }
++            lane.backend   = simple_bk;
++            lane.handle    = handle;
++            lane.host_slot = host_slot;
++        }
++        plan[i] = { &lane, simple_bk, (const float *) simple_t->data, span.col_base, span.ncols };
++    }
++
++    // From here on the sequence is consumed: advance it even when a launch fails so a partially
++    // launched round can never make the next poll accept a stale slot.
++    mtp_greedy_seq = next_seq;
++
++    bool all_launched = true;
++    for (size_t i = 0; i < n_spans; ++i) {
++        mtp_greedy_lane & lane = *plan[i].lane;
++        if (!all_launched || !lane.launch_fn(plan[i].backend, lane.handle, plan[i].logits,
++                plan[i].col_base, plan[i].ncols, next_seq)) {
++            all_launched = false;
++            continue;
++        }
++        lane.backend  = plan[i].backend;
++        lane.launched = true;
++    }
++    if (!all_launched) {
++        for (auto & lane : mtp_greedy_lanes) {
++            lane.launched = false;
++        }
++        return false;
++    }
++    mtp_greedy_launched = true;
++    return true;
++}
++
++// MTP-CHAIN Ph1 / P2-1: samplers were skipped for the fast greedy path but its launch did not run.
++// Force the raw-logits readback and neutralize stale backend-sampling rows so CPU sampling never
++// reads old data.  Returns true when the caller must read logits back (force_raw_logits).
++bool llama_context::mtp_dev_greedy_fallback_arm(ggml_tensor * t_logits, int64_t n_outputs_prev) {
++    if (!mtp_greedy_samplers_skipped || mtp_greedy_launched || t_logits == nullptr || n_outputs <= 0) {
++        return false;
++    }
++    if (!mtp_greedy_fallback_warned) {
++        mtp_greedy_fallback_warned = true;
++        LLAMA_LOG_WARN("%s: MTP-CHAIN Ph1 skipped backend samplers but fast greedy launch was unavailable; "
++                       "falling back to raw logits readback\n", __func__);
++    }
++    if (sampling.sampled.has_data()) {
++        for (int64_t r = 0; r < n_outputs && n_outputs_prev + r < (int64_t) sampling.sampled.size; ++r) {
++            sampling.sampled.data[n_outputs_prev + r] = LLAMA_TOKEN_NULL;
++        }
++    }
++    for (int64_t r = 0; r < n_outputs; ++r) {
++        const size_t idx_row = (size_t) (n_outputs_prev + r);
++        if (idx_row < sampling.logits_count.size())     { sampling.logits_count[idx_row]     = 0; }
++        if (idx_row < sampling.probs_count.size())      { sampling.probs_count[idx_row]      = 0; }
++        if (idx_row < sampling.candidates_count.size()) { sampling.candidates_count[idx_row] = 0; }
++    }
++    return true;
++}
++
++bool llama_context::mtp_dev_greedy_poll(int32_t * out_id, float * out_p_top1) {
++    if (!mtp_greedy_launched || mtp_greedy_lanes.empty() || out_id == nullptr || out_p_top1 == nullptr) {
++        return false;
++    }
++    mtp_greedy_launched = false;
++
++    const uint32_t expected_seq = mtp_greedy_seq;
++
++    auto slot_of = [](const mtp_greedy_lane & lane) -> const struct mtp_greedy_host_slot * {
++        return static_cast<const struct mtp_greedy_host_slot *>(lane.host_slot);
++    };
++    auto lane_done = [&](const mtp_greedy_lane & lane) -> bool {
++        if (!lane.launched) {
++            return true;
++        }
++        const auto * slot = slot_of(lane);
++        return slot != nullptr && slot->seq == expected_seq;
++    };
++    auto all_done = [&]() -> bool {
++        for (const auto & lane : mtp_greedy_lanes) {
++            if (!lane_done(lane)) {
++                return false;
++            }
++        }
++        return true;
++    };
++
++    const auto t_start = std::chrono::steady_clock::now();
++    bool kicked = false;
++    constexpr int CHECK_EVERY = 2048;
++    constexpr auto KICK_AFTER = std::chrono::milliseconds(1);
++    constexpr auto SYNC_AFTER = std::chrono::milliseconds(5);
++    int iters = 0;
++    while (!all_done()) {
++#if defined(__x86_64__) || defined(_M_X64)
++        _mm_pause();
++#elif defined(__aarch64__)
++        asm volatile("yield");
++#endif
++        if ((++iters & (CHECK_EVERY - 1)) == 0) {
++            const auto elapsed = std::chrono::steady_clock::now() - t_start;
++            if (!kicked && elapsed >= KICK_AFTER) {
++                kicked = true;
++                for (const auto & lane : mtp_greedy_lanes) {
++                    if (lane.launched && lane.flush_fn != nullptr && lane.backend != nullptr && lane.handle != nullptr) {
++                        lane.flush_fn(lane.backend, lane.handle);
++                    }
++                }
++            }
++            if (elapsed >= SYNC_AFTER) {
++                break;
++            }
++        }
++    }
++
++    if (!all_done()) {
++        // Safety net for unusual driver/WDDM latency spikes (5 ms cap instead of 160 ms spin).
++        synchronize();
++        if (!all_done()) {
++            return false;
++        }
++    }
++
++    std::atomic_thread_fence(std::memory_order_acquire);
++
++    mtp_greedy_acc results[MTP_GREEDY_MAX_LANES];
++    size_t n_results = 0;
++    for (const auto & lane : mtp_greedy_lanes) {
++        if (!lane.launched) {
++            continue;
++        }
++        const auto * slot = slot_of(lane);
++        if (slot == nullptr) {
++            return false;
++        }
++        mtp_greedy_acc a;
++        a.max_val = (float) slot->max_val;
++        a.best_id = (int32_t) slot->id;
++        a.any_bad = (int32_t) slot->any_bad;
++        results[n_results++] = a;
++    }
++    if (n_results == 0 || n_results > MTP_GREEDY_MAX_LANES) {
++        return false;
++    }
++    for (auto & lane : mtp_greedy_lanes) {
++        lane.launched = false;
++    }
++    mtp_greedy_merge_lanes(results, n_results, out_id, out_p_top1);
++    return true;
++}
++
++bool llama_context::mtp_dev_greedy_fallback_topk(int32_t row, int32_t k, llama_token * out_id, float * out_p_top1) {
++    if (out_id == nullptr || out_p_top1 == nullptr || row < 0 || k <= 0) {
++        return false;
++    }
++    synchronize();
++
++    const int32_t n_vocab = (int32_t) model.vocab.n_tokens();
++    if (n_vocab <= 0) {
++        return false;
++    }
++
++    const float * logits_row = nullptr;
++    if (gf_res_prev_active != nullptr && gf_res_prev_active->get_logits() != nullptr) {
++        ggml_tensor * t_logits = gf_res_prev_active->get_logits();
++        if (t_logits->type == GGML_TYPE_F32 && t_logits->ne[0] == n_vocab && row < ggml_nrows(t_logits)) {
++            mtp_greedy_fallback_buf.resize((size_t) n_vocab);
++            ggml_backend_tensor_get(t_logits, mtp_greedy_fallback_buf.data(),
++                    (size_t) row * (size_t) t_logits->nb[1], (size_t) n_vocab * sizeof(float));
++            logits_row = mtp_greedy_fallback_buf.data();
++        }
++    }
++    if (logits_row == nullptr) {
++        logits_row = get_logits_ith(row);
++    }
++    if (logits_row == nullptr) {
++        return false;
++    }
++
++    // Match llama_sampler_greedy_apply exactly (strict lowest token_id on ties; NaN at idx 0 stays 0).
++    // Only invoked for NaN/+Inf/-Inf-only fallback when p_min <= 0.0f, so no top-k partial_sort is needed.
++    int32_t best_id = 0;
++    float   best_l  = logits_row[0];
++    for (int32_t j = 1; j < n_vocab; ++j) {
++        if (logits_row[j] > best_l) {
++            best_l  = logits_row[j];
++            best_id = j;
++        }
++    }
++
++    *out_id     = best_id;
++    *out_p_top1 = 1.0f;
++    return true;
++}
++
+ bool llama_context::set_ctx_state_src(llama_context * ctx_src) {
+     if (cparams.ctx_state_src != ctx_src) {
+         sched_need_reserve = true;
+@@ -4168,7 +4746,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+     }
+ 
+     const bool has_state_row = !batch_inp.tokens.empty() && batch_inp.tokens[0].state_row >= 0;
+-    if (has_state_row && !supports_state_row()) {
++    if (has_state_row && !(h_nextn_draft_active ? (h_nextn_draft_dev != nullptr) : supports_state_row())) {
+         LLAMA_LOG_ERROR("%s: this context cannot read state rows (needs an MTP context and an h_nextn device buffer in ctx_state_src)\n", __func__);
+         return -1;
+     }
+@@ -4182,7 +4760,17 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+     const bool output_all   = cparams.embeddings;
+     // non-causal attention needs the whole sequence in one ubatch
+     const bool embd_all     = output_all || !cparams.causal_attn;
+-    const bool has_samplers = !sampling.samplers.empty();
++    bool use_mtp_dev_greedy = mtp_dev_greedy_active && !mtp_greedy_lanes.empty();
++    if (use_mtp_dev_greedy) {
++        size_t n_out_inp = 0;
++        for (const auto & tok : batch_inp.tokens) {
++            n_out_inp += (output_all || tok.output) ? 1 : 0;
++        }
++        use_mtp_dev_greedy = (n_out_inp == 1);
++    }
++    mtp_greedy_launched         = false;
++    mtp_greedy_samplers_skipped = use_mtp_dev_greedy;
++    const bool has_samplers     = !sampling.samplers.empty() && !use_mtp_dev_greedy;
+ 
+     const uint32_t n_seq_max = cparams.kv_unified ? LLAMA_MAX_SEQ : cparams.n_seq_max;
+ 
+@@ -4380,8 +4968,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+     };
+ 
+     // start a new sampling transaction for this logical batch
+-    for (const auto & entry : sampling.samplers) {
+-        llama_sampler_backend_begin(entry.second);
++    if (has_samplers) {
++        for (const auto & entry : sampling.samplers) {
++            llama_sampler_backend_begin(entry.second);
++        }
+     }
+ 
+     int64_t n_outputs_prev = 0;
+@@ -4423,7 +5013,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+     }
+ 
+     // ordering for the h_nextn device buffer, as for the layer input buffer
+-    llama_context * state_src     = has_state_row ? cparams.ctx_state_src : nullptr;
++    llama_context * state_src     = (has_state_row && !h_nextn_draft_active) ? cparams.ctx_state_src : nullptr;
+     ggml_backend_t  state_backend = nullptr;
+     if (state_src) {
+         state_backend = backend_from_dev(state_src->h_nextn_dev_dev);
+@@ -4442,7 +5032,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+             }
+         }
+     }
+-    const bool write_h_nextn = cparams.embeddings_nextn_dev && h_nextn_dev != nullptr;
++    const bool write_h_nextn       = cparams.embeddings_nextn_dev && h_nextn_dev != nullptr && !h_nextn_draft_active;
++    const bool write_h_nextn_draft = h_nextn_draft_active && h_nextn_draft_dev != nullptr;
+     if (write_h_nextn && ev_h_nextn_read_recorded) {
+         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
+     }
+@@ -4510,8 +5101,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+ 
+         auto * t_embd_span = cparams.embeddings && ub.span ? res->get_embd_span() : nullptr;
+ 
++        // MTP-CHAIN Ph1: single-pass exact 0-ULP greedy argmax into mapped memory (WDDM-flushed)
++        mtp_dev_greedy_try_launch(t_logits, sched_x, use_mtp_dev_greedy);
++        // P2-1: samplers were skipped for fast greedy but the launch did not run -> raw logits.
++        const bool force_raw_logits = mtp_dev_greedy_fallback_arm(t_logits, n_outputs_prev);
++
+         // extract logits
+-        if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ub, sampling.samplers)) {
++        if (!mtp_greedy_launched && logits.data && t_logits && n_outputs > 0 &&
++                (force_raw_logits || needs_raw_logits(ub, sampling.samplers))) {
+             ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched_x, t_logits);
+             GGML_ASSERT(backend_res != nullptr);
+             GGML_ASSERT(logits.data != nullptr);
+@@ -4616,7 +5213,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+             }
+ 
+             // the device buffer replaces the host extraction when it is active (build_h_nextn_dev(), #31927)
+-            if (nextn_rows && !write_h_nextn) {
++            if (nextn_rows && !write_h_nextn && !write_h_nextn_draft) {
+                 if (nextn_unneeded) {
+                     // the host row bookkeeping below is kept: embd_batch_idxs must stay aligned with the dense unmasked
+                     // host rows, or output_reorder()'s nextn permutation would place a later ub's rows wrongly
+@@ -4661,9 +5258,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+         // it no longer exists, and syncing the device once per ubatch would serialize a multi-ubatch prefill) -
+         // except for an embedding ubatch, which fills the host rows the draft reads.
+         if (has_next && readback_sync && (n_outputs > 0 || layer_inp_read || nextn_read)) {
+-            sync_readback(t_logits, sched_x);
++            if (!mtp_greedy_launched) {
++                sync_readback(t_logits, sched_x);
++            }
+             sync_readback(t_embd, sched_x);
+-            sync_readback(t_h_nextn, sched_x);
++            if (!write_h_nextn_draft) {
++                sync_readback(t_h_nextn, sched_x);
++            }
+             if (layer_inp_read) {
+                 for (uint32_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
+                     if (cparams.embeddings_layer_inp[il]) {
+@@ -4804,8 +5405,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+ 
+         auto * t_embd_span = cparams.embeddings && ubatch.span ? res->get_embd_span() : nullptr;
+ 
++        // MTP-CHAIN Ph1: single-pass exact 0-ULP greedy argmax into mapped memory (WDDM-flushed)
++        mtp_dev_greedy_try_launch(t_logits, sched.get(), use_mtp_dev_greedy);
++        // P2-1: samplers were skipped for fast greedy but the launch did not run -> raw logits.
++        const bool force_raw_logits = mtp_dev_greedy_fallback_arm(t_logits, n_outputs_prev);
++
+         // extract logits
+-        if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
++        if (!mtp_greedy_launched && logits.data && t_logits && n_outputs > 0 &&
++                (force_raw_logits || needs_raw_logits(ubatch, sampling.samplers))) {
+             ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
+             GGML_ASSERT(backend_res != nullptr);
+             GGML_ASSERT(logits.data != nullptr);
+@@ -4905,7 +5512,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+             }
+ 
+             // the device buffer replaces the host extraction when it is active (build_h_nextn_dev(), #31927)
+-            if (nextn_rows && !write_h_nextn) {
++            if (nextn_rows && !write_h_nextn && !write_h_nextn_draft) {
+                 if (nextn_unneeded) {
+                     // the host row bookkeeping below is kept: embd_batch_idxs must stay aligned with the dense unmasked
+                     // host rows, or output_reorder()'s nextn permutation would place a later ubatch's rows wrongly
+@@ -5670,6 +6277,8 @@ llm_graph_params llama_context::graph_params(
+                             (int) ubatch.pos[0], (int) ubatch.pos[ubatch.n_tokens - 1]);
+         }
+     }
++    static const std::map<llama_seq_id, llama_sampler *> empty_samplers;
++    const bool skip_samplers = mtp_greedy_samplers_skipped && n_outputs == 1;
+     return {
+         /*.model       =*/ &model,
+         /*.cparams     =*/ cparams,
+@@ -5684,11 +6293,14 @@ llm_graph_params llama_context::graph_params(
+         /*.moe_cache   =*/ moe_cache.get(),
+         /*.layer_inp_dev =*/ layer_inp_dev,
+         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
+-        /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
+-        /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
+-        /*.nextn_tail_skip =*/ skip_nextn_tail,
++        /*.h_nextn_dev         =*/ h_nextn_draft_active ? h_nextn_draft_dev : (cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr),
++        /*.h_nextn_src         =*/ h_nextn_draft_active ? h_nextn_draft_dev : (supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr),
++        /*.h_nextn_draft_write =*/ h_nextn_draft_active && h_nextn_draft_dev != nullptr,
++        /*.h_nextn_draft_slot  =*/ &h_nextn_draft_write_slot,
++        /*.h_nextn_draft_n_seq =*/ (int32_t) cparams.n_seq_max,
++        /*.nextn_tail_skip     =*/ skip_nextn_tail,
+         /*.w_scales    =*/ &model.w_scales,
+-        /*.samplers    =*/ sampling.samplers,
++        /*.samplers    =*/ skip_samplers ? empty_samplers : sampling.samplers,
+         /*.mtp_draft   =*/ mtp_draft_full ? nullptr : mtp_draft.get(),
+         /*.n_outputs   =*/ n_outputs,
+         /*.cb          =*/ graph_get_cb(),
+@@ -8813,6 +9425,38 @@ bool llama_set_ctx_state_src(llama_context * ctx, llama_context * ctx_src) {
+     return ctx->set_ctx_state_src(ctx_src);
+ }
+ 
++bool llama_mtp_draft_dev_h_init(llama_context * ctx, bool enable) {
++    return ctx != nullptr && ctx->mtp_draft_dev_h_init(enable);
++}
++
++bool llama_mtp_draft_dev_h_same_device(const llama_context * ctx_dft, const llama_context * ctx_tgt) {
++    return ctx_dft != nullptr && ctx_dft->mtp_draft_dev_h_same_device(ctx_tgt);
++}
++
++bool llama_mtp_draft_dev_h_set_rows(llama_context * ctx, int64_t row0, int64_t n_rows, const float * data) {
++    return ctx != nullptr && ctx->mtp_draft_dev_h_set_rows(row0, n_rows, data);
++}
++
++bool llama_mtp_draft_dev_h_set_mode(llama_context * ctx, bool active, int32_t write_slot) {
++    return ctx != nullptr && ctx->mtp_draft_dev_h_set_mode(active, write_slot);
++}
++
++bool llama_mtp_dev_greedy_init(llama_context * ctx, bool enable) {
++    return ctx != nullptr && ctx->mtp_dev_greedy_init(enable);
++}
++
++bool llama_mtp_dev_greedy_set_mode(llama_context * ctx, bool active) {
++    return ctx != nullptr && ctx->mtp_dev_greedy_set_mode(active);
++}
++
++bool llama_mtp_dev_greedy_poll(llama_context * ctx, int32_t * out_id, float * out_p_top1) {
++    return ctx != nullptr && ctx->mtp_dev_greedy_poll(out_id, out_p_top1);
++}
++
++bool llama_mtp_dev_greedy_fallback_topk(llama_context * ctx, int32_t row, int32_t k, llama_token * out_id, float * out_p_top1) {
++    return ctx != nullptr && ctx->mtp_dev_greedy_fallback_topk(row, k, out_id, out_p_top1);
++}
++
+ bool llama_set_embeddings_layer_inp_attn(llama_context * ctx, bool value) {
+     return ctx->set_embeddings_layer_inp_attn(value);
+ }
 diff --git a/src/llama-context.h b/src/llama-context.h
-index 916e9e1fe..43364fed0 100644
+index 916e9e1fe..fe057d9fb 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
-@@ -672,12 +672,19 @@ private:
+@@ -145,6 +145,20 @@ struct llama_context {
+     bool get_h_nextn_rows(int64_t row0, int64_t n_rows, float * out);
+     bool set_h_nextn_rows(int64_t row0, int64_t n_rows, const float * data);
+ 
++    // M4-D: device-resident 2-slot ping-pong h_nextn buffer for MTP draft steps
++    bool mtp_draft_dev_h_init(bool enable);
++    bool mtp_draft_dev_h_same_device(const llama_context * ctx_tgt) const;
++    bool mtp_draft_dev_h_set_rows(int64_t row0, int64_t n_rows, const float * data);
++    bool mtp_draft_dev_h_set_mode(bool active, int32_t write_slot);
++
++    // MTP-CHAIN Phase 1: exact 0-ULP greedy device argmax + WDDM-flushed mapped-memory poll
++    bool mtp_dev_greedy_init(bool enable);
++    bool mtp_dev_greedy_set_mode(bool active);
++    bool mtp_dev_greedy_poll(int32_t * out_id, float * out_p_top1);
++    bool mtp_dev_greedy_fallback_topk(int32_t row, int32_t k, llama_token * out_id, float * out_p_top1);
++    bool mtp_dev_greedy_try_launch(ggml_tensor * t_logits, ggml_backend_sched_t sched_x, bool active);
++    bool mtp_dev_greedy_fallback_arm(ggml_tensor * t_logits, int64_t n_outputs_prev);
++
+     // state rows read from the h_nextn device buffer of ctx_src, see llama_set_ctx_state_src()
+     bool set_ctx_state_src(llama_context * ctx_src);
+     bool supports_state_row() const;
+@@ -672,12 +686,51 @@ private:
      ggml_backend_event_ptr  ev_h_nextn_written;
      ggml_backend_event_ptr  ev_h_nextn_read;
      bool ev_h_nextn_written_recorded = false;
 +    bool ev_h_nextn_written_synced   = false;
      bool ev_h_nextn_read_recorded    = false;
  
++    // M4-D: 2-slot ping-pong device buffer for MTP draft steps, F32 [n_embd_nextn, 2 * n_seq_max]
++    ggml_context_ptr        ctx_h_nextn_draft_dev;
++    ggml_backend_buffer_ptr buf_h_nextn_draft_dev;
++    ggml_tensor *           h_nextn_draft_dev        = nullptr;
++    ggml_backend_dev_t      h_nextn_draft_dev_dev    = nullptr;
++    ggml_backend_t          h_nextn_draft_backend    = nullptr;
++    bool                    h_nextn_draft_active     = false;
++    int32_t                 h_nextn_draft_write_slot = 0;
++
++    // MTP-CHAIN Phase 1: exact 0-ULP greedy device argmax mapped-memory poll state
++    // One lane per CUDA/HIP stream: a single device is one lane over the whole row; `-sm tensor`
++    // is one lane per simple device (each scans its own vocabulary slice of the Meta logits row).
++    struct mtp_greedy_lane {
++        ggml_backend_t     backend   = nullptr; // backend whose stream carries this lane's kernel
++        ggml_backend_dev_t dev       = nullptr; // its device
++        void * (* alloc_fn)(ggml_backend_t, void **) = nullptr;
++        void   (* free_fn)(void *)                   = nullptr;
++        bool   (* launch_fn)(ggml_backend_t, void *, const float *, int32_t, int32_t, uint32_t) = nullptr;
++        void   (* flush_fn)(ggml_backend_t, void *)  = nullptr;
++        void * handle    = nullptr;
++        void * host_slot = nullptr;
++        bool   launched  = false;
++    };
++    std::vector<mtp_greedy_lane> mtp_greedy_lanes;
++    ggml_backend_dev_t      mtp_greedy_dev       = nullptr;
++    uint32_t                mtp_greedy_seq       = 0;
++    bool                    mtp_dev_greedy_active            = false;
++    bool                    mtp_greedy_launched              = false;
++    bool                    mtp_greedy_samplers_skipped      = false;
++    bool                    mtp_greedy_fallback_warned       = false;
++    std::vector<float>      mtp_greedy_fallback_buf;
++
      // keep copies of the per-sequence memory on the device
      std::map<llama_seq_id, llama_memory_buffers> mem_storage;
  
@@ -2711,6 +4230,409 @@ index 916e9e1fe..43364fed0 100644
      std::map<ggml_backend_dev_t, size_t> slab_narrow_boundary;
      // wip/slab-ring-region: the narrow (decode/verify) work floor was pinned before the first wide view
      // was placed, so the slab could carve the H2D staging ring for the first prefill (not only after the
+diff --git a/src/llama-ext.h b/src/llama-ext.h
+index 4ebb3ed61..474eaf791 100644
+--- a/src/llama-ext.h
++++ b/src/llama-ext.h
+@@ -246,6 +246,20 @@ LLAMA_API void llama_model_set_attn_rot(struct llama_model * model, bool value);
+ // stale data.  0 (the default) = every row is needed.  Used by the MTP prompt-tail ingest (LLAMA_MTP_INGEST_TAIL);
+ // the skip it enables is a bisect kill-switch away (LLAMA_MTP_TAIL_READBACK=0 reads every row again).
+ LLAMA_API void llama_set_embeddings_nextn_from(struct llama_context * ctx, llama_seq_id seq_id, llama_pos pos);
++
++// Device-resident 2-slot ping-pong buffer for MTP draft hidden state rows (M4-D).
++// Avoids synchronous D2H + H2D round-trips of h_nextn between consecutive draft steps.
++LLAMA_API bool llama_mtp_draft_dev_h_init(struct llama_context * ctx, bool enable);
++LLAMA_API bool llama_mtp_draft_dev_h_same_device(const struct llama_context * ctx_dft, const struct llama_context * ctx_tgt);
++LLAMA_API bool llama_mtp_draft_dev_h_set_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, const float * data);
++LLAMA_API bool llama_mtp_draft_dev_h_set_mode(struct llama_context * ctx, bool active, int32_t write_slot);
++
++// Exact 0-ULP greedy device argmax + WDDM-flushed mapped-memory poll for MTP draft steps
++// (MTP-CHAIN Phase 1). Active only when p_min <= 0.0f; bypasses top_k_radix_cuda on single-row greedy steps.
++LLAMA_API bool llama_mtp_dev_greedy_init(struct llama_context * ctx, bool enable);
++LLAMA_API bool llama_mtp_dev_greedy_set_mode(struct llama_context * ctx, bool active);
++LLAMA_API bool llama_mtp_dev_greedy_poll(struct llama_context * ctx, int32_t * out_id, float * out_p_top1);
++LLAMA_API bool llama_mtp_dev_greedy_fallback_topk(struct llama_context * ctx, int32_t row, int32_t k, llama_token * out_id, float * out_p_top1);
+ // span id of an entry, 0 (default) = no span
+ // a span is one run of entries in one sequence, a batch with spans must fit in one ubatch
+ // with mean, cls or last pooling, each span is pooled instead of each sequence
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index c2fb9fec0..6f9a402a5 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -423,6 +423,29 @@ bool llm_graph_input_batch_idxs::can_reuse(const llm_graph_params & params) {
+     return idxs->ne[0] == params.ubatch.n_tokens;
+ }
+ 
++void llm_graph_input_draft_dst_rows::set_input(const llama_ubatch * ubatch) {
++    const int64_t n_tokens = ubatch->n_tokens;
++
++    GGML_ASSERT(slot_ptr != nullptr && n_seq > 0);
++    GGML_ASSERT(ggml_backend_buffer_is_host(idxs->buffer));
++
++    const int32_t write_slot = *slot_ptr;
++    GGML_ASSERT(write_slot == 0 || write_slot == 1);
++
++    int64_t * data = (int64_t *) idxs->data;
++    for (int64_t i = 0; i < n_tokens; ++i) {
++        const int32_t seq_id = ubatch->seq_id[i][0];
++        GGML_ASSERT(seq_id >= 0 && seq_id < n_seq);
++        data[i] = (int64_t) write_slot * n_seq + seq_id;
++    }
++}
++
++bool llm_graph_input_draft_dst_rows::can_reuse(const llm_graph_params & params) {
++    return idxs->ne[0] == params.ubatch.n_tokens &&
++           slot_ptr    == params.h_nextn_draft_slot &&
++           n_seq       == params.h_nextn_draft_n_seq;
++}
++
+ void llm_graph_input_pos::set_input(const llama_ubatch * ubatch) {
+     if (ubatch->pos && pos) {
+         const int64_t n_tokens = ubatch->n_tokens;
+@@ -1964,9 +1987,12 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
+     hdmd             (model.hdmd.rot.empty() ? nullptr : &model.hdmd),
+     layer_inp_dev    (params.layer_inp_dev),
+     layer_inp_src    (params.layer_inp_src),
+-    h_nextn_dev      (params.h_nextn_dev),
+-    h_nextn_src      (params.h_nextn_src),
+-    nextn_tail_skip  (params.nextn_tail_skip),
++    h_nextn_dev         (params.h_nextn_dev),
++    h_nextn_src         (params.h_nextn_src),
++    h_nextn_draft_write (params.h_nextn_draft_write),
++    h_nextn_draft_slot  (params.h_nextn_draft_slot),
++    h_nextn_draft_n_seq (params.h_nextn_draft_n_seq),
++    nextn_tail_skip     (params.nextn_tail_skip),
+     w_scales         (params.w_scales),
+     samplers         (params.samplers),
+     mtp_draft        (params.mtp_draft),
+@@ -5110,6 +5136,18 @@ void llm_graph_context::build_h_nextn_dev() const {
+         GGML_ASSERT(src->ne[2]*src->ne[3] == n_tokens);
+     }
+ 
++    if (h_nextn_draft_write) {
++        auto inp = std::make_unique<llm_graph_input_draft_dst_rows>(h_nextn_draft_slot, h_nextn_draft_n_seq);
++
++        inp->idxs = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_tokens);
++        ggml_set_input(inp->idxs);
++
++        ggml_build_forward_expand(gf, ggml_set_rows(ctx0, h_nextn_dev, ggml_reshape_2d(ctx0, src, n_embd_out, n_tokens), inp->idxs));
++
++        res->add_input(std::move(inp));
++        return;
++    }
++
+     auto inp = std::make_unique<llm_graph_input_batch_idxs>();
+ 
+     inp->idxs = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_tokens);
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 52db74acc..c996c4278 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -193,6 +193,22 @@ public:
+     ggml_tensor * idxs = nullptr; // I64 [n_batch]
+ };
+ 
++// ping-pong destination row (write_slot * n_seq + seq_id) for MTP draft device h buffer (M4-D)
++class llm_graph_input_draft_dst_rows : public llm_graph_input_i {
++public:
++    llm_graph_input_draft_dst_rows(const int32_t * slot_ptr, int32_t n_seq)
++        : slot_ptr(slot_ptr), n_seq(n_seq) {}
++    virtual ~llm_graph_input_draft_dst_rows() = default;
++
++    void set_input(const llama_ubatch * ubatch) override;
++
++    bool can_reuse(const llm_graph_params & params) override;
++
++    ggml_tensor * idxs = nullptr; // I64 [n_batch]
++    const int32_t * slot_ptr = nullptr;
++    const int32_t   n_seq    = 0;
++};
++
+ class llm_graph_input_pos : public llm_graph_input_i {
+ public:
+     llm_graph_input_pos(uint32_t n_pos_per_embd, llama_rope_section_order rope_section_order = LLAMA_ROPE_SECTION_ORDER_TYXZ)
+@@ -971,6 +987,9 @@ struct llm_graph_params {
+     ggml_tensor * layer_inp_src = nullptr; // ctx_other's layer input device buffer (read)
+     ggml_tensor * h_nextn_dev   = nullptr; // own h_nextn device buffer (write)
+     ggml_tensor * h_nextn_src   = nullptr; // ctx_state_src's h_nextn device buffer (read)
++    bool            h_nextn_draft_write = false;   // M4-D: write h_nextn rows into ping-pong draft buffer
++    const int32_t * h_nextn_draft_slot  = nullptr; // live pointer to active write slot (0 or 1)
++    int32_t         h_nextn_draft_n_seq = 0;       // stride (n_seq_max) per ping-pong slot
+     bool nextn_tail_skip        = false;   // skip unmasked full-row nextn tail & device write when every row is unneeded
+     const llama_weight_scales * w_scales = nullptr;
+ 
+@@ -1077,9 +1096,10 @@ struct llm_graph_params {
+             cparams.causal_attn             == other.cparams.causal_attn             &&
+             layer_inp_dev == other.layer_inp_dev &&
+             layer_inp_src == other.layer_inp_src &&
+-            h_nextn_dev     == other.h_nextn_dev     &&
+-            h_nextn_src     == other.h_nextn_src     &&
+-            nextn_tail_skip == other.nextn_tail_skip &&
++            h_nextn_dev         == other.h_nextn_dev         &&
++            h_nextn_src         == other.h_nextn_src         &&
++            h_nextn_draft_write == other.h_nextn_draft_write &&
++            nextn_tail_skip     == other.nextn_tail_skip     &&
+             model == other.model &&
+             // (`arch` is not compared any more: the model pointer above already implies it, #31733)
+             gtype == other.gtype &&
+@@ -1274,6 +1294,9 @@ struct llm_graph_context {
+     ggml_tensor * layer_inp_src;
+     ggml_tensor * h_nextn_dev;
+     ggml_tensor * h_nextn_src;
++    bool            h_nextn_draft_write;
++    const int32_t * h_nextn_draft_slot;
++    int32_t         h_nextn_draft_n_seq;
+     const bool nextn_tail_skip;
+     const llama_weight_scales * w_scales;
+ 
+diff --git a/src/llama-mtp-helpers.h b/src/llama-mtp-helpers.h
+new file mode 100644
+index 000000000..e6a28e1fe
+--- /dev/null
++++ b/src/llama-mtp-helpers.h
+@@ -0,0 +1,242 @@
++#pragma once
++
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++
++// Pure C++ helpers for MTP draft device-resident state ping-pong (M4-D).
++// Kept free of ggml/llama headers so host unit tests can include this directly.
++
++static inline int32_t mtp_draft_write_slot(int32_t step) {
++    return step & 1;
++}
++
++static inline int32_t mtp_draft_read_slot(int32_t step) {
++    return (step & 1) ^ 1;
++}
++
++static inline int32_t mtp_draft_row_idx(int32_t slot, int32_t n_seq, int32_t seq_id) {
++    if (slot < 0 || slot > 1 || n_seq <= 0 || seq_id < 0 || seq_id >= n_seq) {
++        return -1;
++    }
++    return slot * n_seq + seq_id;
++}
++
++// M4-D: the draft output device and the target output device are compatible when they are the same
++// device handle, or both are Meta (tensor-split) wrappers over the same ordered list of simple
++// devices.  Under `-sm tensor` the target and a separate `-md` MTP model each own a Meta wrapper
++// (ggml_backend_meta_device() keys on the model's split-state userdata), so pointer identity alone
++// rejected a compatible split.
++static inline bool mtp_draft_dev_h_devices_compatible(
++        bool same_handle,
++        bool dft_is_meta,
++        size_t dft_n_devs,
++        bool tgt_is_meta,
++        size_t tgt_n_devs,
++        bool simple_devs_equal) {
++    if (same_handle) {
++        return true;
++    }
++    if (!dft_is_meta || !tgt_is_meta) {
++        return false;
++    }
++    return dft_n_devs > 0 && dft_n_devs == tgt_n_devs && simple_devs_equal;
++}
++
++static inline bool mtp_draft_dev_h_eligible(
++        bool env_enabled,
++        bool chain_heads,
++        bool is_mem_shared,
++        bool same_device,
++        bool buf_ready) {
++    return env_enabled && !chain_heads && !is_mem_shared && same_device && buf_ready;
++}
++
++// Pure C++ helpers for MTP-CHAIN Phase 1 exact 0-ULP greedy device argmax + WDDM-flushed mapped poll.
++// Active only when p_min <= 0.0f so zero expf/softmax work or top_k partial_sort is needed.
++
++// Layout shared with ggml/src/ggml-cuda/mtp-greedy.cu (16 bytes, mapped pinned host memory).
++// One slot per launch lane: a single-device launch has one lane over the whole vocabulary; a
++// `-sm tensor` launch has one lane per simple device, each scanning its own vocabulary slice with
++// `id` holding the GLOBAL token id.  The kernel writes the raw lane result (no finalize); the host
++// merges the lanes with `mtp_greedy_merge_lanes()` (strict lowest-global-id tie-break).
++struct mtp_greedy_host_slot {
++    volatile int32_t  id;       // best token id (global), -1 if none
++    volatile float    max_val;  // best raw logit value
++    volatile uint32_t seq;      // publication sequence
++    volatile uint32_t any_bad;  // 1 if a NaN or +Inf was seen
++};
++static_assert(sizeof(mtp_greedy_host_slot) == 16, "mtp_greedy_host_slot must be 16 bytes");
++static_assert(offsetof(mtp_greedy_host_slot, id)      == 0,  "id offset mismatch");
++static_assert(offsetof(mtp_greedy_host_slot, max_val) == 4,  "max_val offset mismatch");
++static_assert(offsetof(mtp_greedy_host_slot, seq)     == 8,  "seq offset mismatch");
++static_assert(offsetof(mtp_greedy_host_slot, any_bad) == 12, "any_bad offset mismatch");
++
++struct mtp_greedy_acc {
++    float   max_val;
++    int32_t best_id;
++    int32_t any_bad; // 1 if NaN or +infinity encountered
++};
++
++static inline mtp_greedy_acc mtp_greedy_acc_init() {
++    mtp_greedy_acc a;
++    a.max_val = -INFINITY;
++    a.best_id = -1;
++    a.any_bad = 0;
++    return a;
++}
++
++static inline void mtp_greedy_acc_update(mtp_greedy_acc & a, float val, int32_t idx) {
++    if (std::isnan(val) || val == INFINITY) {
++        a.any_bad = 1;
++        return;
++    }
++    if (a.best_id < 0 || val > a.max_val || (val == a.max_val && idx < a.best_id)) {
++        a.max_val = val;
++        a.best_id = idx;
++    }
++}
++
++static inline mtp_greedy_acc mtp_greedy_acc_merge(const mtp_greedy_acc & a, const mtp_greedy_acc & b) {
++    if (a.best_id < 0) {
++        mtp_greedy_acc r = b;
++        r.any_bad |= a.any_bad;
++        return r;
++    }
++    if (b.best_id < 0) {
++        mtp_greedy_acc r = a;
++        r.any_bad |= b.any_bad;
++        return r;
++    }
++    mtp_greedy_acc r;
++    r.any_bad = a.any_bad | b.any_bad;
++    if (b.max_val > a.max_val || (b.max_val == a.max_val && b.best_id < a.best_id)) {
++        r.max_val = b.max_val;
++        r.best_id = b.best_id;
++    } else {
++        r.max_val = a.max_val;
++        r.best_id = a.best_id;
++    }
++    return r;
++}
++
++static inline void mtp_greedy_finalize(const mtp_greedy_acc & a, int32_t * out_id, float * out_p_top1) {
++    const bool valid = a.any_bad == 0 && a.best_id >= 0 && std::isfinite(a.max_val);
++    if (valid) {
++        *out_id     = a.best_id;
++        *out_p_top1 = 1.0f;
++    } else {
++        *out_id     = -1;
++        *out_p_top1 = 0.0f;
++    }
++}
++
++// Maximum number of greedy argmax lanes: one per simple device of a `-sm tensor` split.
++static constexpr size_t MTP_GREEDY_MAX_LANES = 16;
++
++// One piece of the Meta split plan of the logits tensor (the same geometry the host readback uses).
++struct mtp_greedy_split_piece {
++    int32_t  device;
++    uint64_t dst_off;   // byte offset inside the full logits row
++    uint64_t size;      // slice byte length
++    uint64_t n_rows;
++    bool     mirrored;
++};
++
++// One greedy lane's geometry: this device's slice covers the global token ids [col_base, col_base+ncols).
++struct mtp_greedy_lane_span {
++    int32_t device;
++    int32_t col_base;
++    int32_t ncols;
++};
++
++// Map the split plan of a single-row F32 logits tensor [n_vocab, 1] onto greedy lanes:
++//   - a MIRRORED tensor is one lane over the whole row on its named device;
++//   - a plain split is one lane per device piece, in ascending order and covering [0, n_vocab)
++//     exactly (no gap, no overlap; `col_base` is the global token id the lane starts at).
++// Returns false (caller keeps the raw-logits fallback) when the geometry is not a clean single-row
++// coverage: n_rows != 1, a gap/overlap, a non-4-byte-aligned window, > lanes_max lanes, or a
++// vocabulary outside the int32 column bound the kernel works in.
++static inline bool mtp_greedy_lane_spans(
++        const mtp_greedy_split_piece * pieces, size_t n_pieces,
++        int64_t n_vocab, int64_t n_rows,
++        mtp_greedy_lane_span * lanes, size_t lanes_max, size_t * out_n_lanes) {
++    if (n_vocab <= 0 || n_rows != 1 || pieces == nullptr || n_pieces == 0 || lanes == nullptr ||
++            out_n_lanes == nullptr || n_vocab > (int64_t) INT32_MAX - 16384) {
++        return false;
++    }
++    *out_n_lanes = 0;
++    if (n_pieces == 1 && pieces[0].mirrored) {
++        if (pieces[0].n_rows != 1 || pieces[0].size != (uint64_t) n_vocab * sizeof(float)) {
++            return false;
++        }
++        lanes[0] = { pieces[0].device, 0, (int32_t) n_vocab };
++        *out_n_lanes = 1;
++        return true;
++    }
++    if (n_pieces > lanes_max) {
++        return false;
++    }
++    int64_t next_col = 0;
++    for (size_t i = 0; i < n_pieces; ++i) {
++        const mtp_greedy_split_piece & p = pieces[i];
++        if (p.mirrored || p.n_rows != 1 || p.device < 0) {
++            return false;
++        }
++        if (p.size == 0 || p.size % sizeof(float) != 0 || p.dst_off % sizeof(float) != 0) {
++            return false;
++        }
++        const int64_t col_base = (int64_t) (p.dst_off / sizeof(float));
++        const int64_t ncols    = (int64_t) (p.size / sizeof(float));
++        if (col_base != next_col || col_base + ncols > n_vocab || ncols > (int64_t) INT32_MAX - 16384) {
++            return false;
++        }
++        lanes[i] = { p.device, (int32_t) col_base, (int32_t) ncols };
++        next_col = col_base + ncols;
++    }
++    if (next_col != n_vocab) {
++        return false;
++    }
++    *out_n_lanes = n_pieces;
++    return true;
++}
++
++// Merge per-lane exact greedy results and finalize with the single-device validity rule: valid
++// only when no lane saw NaN/+Inf, some lane found a token, and the max is finite; else id = -1 /
++// p_top1 = 0 (host fallback).  `mtp_greedy_acc_merge` keeps the strict lowest-id tie-break, so a
++// partitioned vocabulary gives the exact same 0-ULP result as one pass over the full row.
++static inline void mtp_greedy_merge_lanes(
++        const mtp_greedy_acc * lanes, size_t n_lanes,
++        int32_t * out_id, float * out_p_top1) {
++    mtp_greedy_acc total = mtp_greedy_acc_init();
++    for (size_t i = 0; i < n_lanes; ++i) {
++        total = mtp_greedy_acc_merge(total, lanes[i]);
++    }
++    mtp_greedy_finalize(total, out_id, out_p_top1);
++}
++
++// Guard against invalid/NaN/Inf fast-greedy results or unexpected positive p_min.
++static inline bool mtp_dev_greedy_needs_fallback(int32_t id, float p_top1, float p_min) {
++    if (id < 0 || !std::isfinite(p_top1) || p_top1 < 0.0f || p_top1 > 1.0f + 1e-4f) {
++        return true;
++    }
++    if (p_min > 0.0f && p_top1 < p_min + 1e-4f) {
++        return true;
++    }
++    return false;
++}
++
++static inline bool mtp_dev_greedy_eligible(
++        bool env_enabled,
++        bool chain_heads,
++        bool is_mem_shared,
++        int32_t n_drafting,
++        bool has_result_q,
++        float temp,
++        float p_min,
++        bool has_sampler_constraints,
++        bool ready) {
++    return env_enabled && !chain_heads && !is_mem_shared &&
++           n_drafting == 1 && !has_result_q && temp <= 0.0f &&
++           p_min <= 0.0f && !has_sampler_constraints && ready;
++}
 diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
 index 30d246606..f92e4f5ba 100644
 --- a/src/models/qwen35.cpp
@@ -2924,10 +4846,20 @@ index 012adb5ff..b8d51a65d 100644
              llama_memory_hybrid_idx::layer_filter_cb f_attn =
                  [&](uint32_t il) { return il >= hparams.n_layer(); };
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 9d343566e..bfe700d09 100644
+index 9d343566e..c5406c96f 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -204,6 +204,11 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+@@ -192,6 +192,9 @@ llama_build_and_test(test-moe-cache-plan.cpp LABEL "main behavior")
+ # scheduler prefill MoE up+gate split-merge decision table (PR #622, default ON with
+ # GGML_SCHED_PREFILL_MOE_MERGE=0 kill switch): CPU-only, no model/GPU needed.
+ llama_build_and_test(test-sched-moe-merge-plan.cpp LABEL "main behavior")
++# MTP draft device h ping-pong / exact greedy argmax helpers + graph-cache LRU policy
++# (PR #623): CPU-only, no model/GPU needed.
++llama_build_and_test(test-mtp-helpers.cpp LABEL "main behavior")
+ 
+ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+     # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
+@@ -204,6 +207,11 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
      llama_build_and_test(test-batch-alloc.cpp  LABEL behavior  LINK llama)
      llama_build_and_test(test-kv-cache.cpp LABEL behavior)
      target_include_directories(test-kv-cache PRIVATE ${PROJECT_SOURCE_DIR}/src)
@@ -3249,6 +5181,177 @@ index 000000000..d06346570
 +
 +    fprintf(stderr, "%s\n", ok ? "PASS" : "FAIL");
 +    return ok ? 0 : 1;
++}
+diff --git a/tests/test-mtp-helpers.cpp b/tests/test-mtp-helpers.cpp
+new file mode 100644
+index 000000000..a3aaa8115
+--- /dev/null
++++ b/tests/test-mtp-helpers.cpp
+@@ -0,0 +1,165 @@
++// Deterministic CPU-only unit test for the pure MTP/M4-D/MTP-CHAIN helpers in
++// src/llama-mtp-helpers.h and the graph-cache LRU policy in
++// ggml/src/ggml-cuda/graph-cache-lru.h.  Exercises slot ping-pong, Meta device
++// compatibility, exact greedy argmax merge/tie/poison handling, vocabulary split
++// span validation and LRU eviction without a GPU.
++
++#include "../src/llama-mtp-helpers.h"
++#include "../ggml/src/ggml-cuda/graph-cache-lru.h"
++
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstdint>
++#include <limits>
++#include <vector>
++
++#define CHECK(cond)                                                              \
++    do {                                                                         \
++        if (!(cond)) {                                                           \
++            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
++            std::abort();                                                        \
++        }                                                                        \
++    } while (0)
++
++static void test_draft_pingpong() {
++    CHECK(mtp_draft_write_slot(0) == 0);
++    CHECK(mtp_draft_write_slot(1) == 1);
++    CHECK(mtp_draft_read_slot(0) == 1);
++    CHECK(mtp_draft_read_slot(1) == 0);
++    CHECK(mtp_draft_row_idx(0, 4, 2) == 2);
++    CHECK(mtp_draft_row_idx(1, 4, 2) == 6);
++    CHECK(mtp_draft_row_idx(-1, 4, 0) == -1);
++    CHECK(mtp_draft_row_idx(2, 4, 0) == -1);
++    CHECK(mtp_draft_row_idx(0, 0, 0) == -1);
++    CHECK(mtp_draft_row_idx(0, 4, -1) == -1);
++    CHECK(mtp_draft_row_idx(0, 4, 4) == -1);
++
++    CHECK(mtp_draft_dev_h_devices_compatible(true, false, 1, false, 1, false));
++    CHECK(!mtp_draft_dev_h_devices_compatible(false, false, 1, true, 1, true));
++    CHECK(!mtp_draft_dev_h_devices_compatible(false, true, 1, false, 1, true));
++    CHECK(!mtp_draft_dev_h_devices_compatible(false, true, 2, true, 3, true));
++    CHECK(!mtp_draft_dev_h_devices_compatible(false, true, 0, true, 0, true));
++    CHECK(!mtp_draft_dev_h_devices_compatible(false, true, 2, true, 2, false));
++    CHECK(mtp_draft_dev_h_devices_compatible(false, true, 2, true, 2, true));
++
++    CHECK(mtp_draft_dev_h_eligible(true, false, false, true, true));
++    CHECK(!mtp_draft_dev_h_eligible(false, false, false, true, true));
++    CHECK(!mtp_draft_dev_h_eligible(true, true, false, true, true));
++    CHECK(!mtp_draft_dev_h_eligible(true, false, true, true, true));
++    CHECK(!mtp_draft_dev_h_eligible(true, false, false, false, true));
++    CHECK(!mtp_draft_dev_h_eligible(true, false, false, true, false));
++}
++
++static void test_greedy_acc() {
++    mtp_greedy_acc a = mtp_greedy_acc_init();
++    CHECK(a.best_id == -1 && a.any_bad == 0);
++
++    mtp_greedy_acc_update(a, 1.5f, 7);
++    mtp_greedy_acc_update(a, 1.5f, 3);   // tie -> lower id
++    mtp_greedy_acc_update(a, 1.0f, 1);
++    CHECK(a.best_id == 3 && a.max_val == 1.5f && a.any_bad == 0);
++
++    mtp_greedy_acc b = mtp_greedy_acc_init();
++    mtp_greedy_acc_update(b, 1.5f, 2);
++    const mtp_greedy_acc m = mtp_greedy_acc_merge(a, b);
++    CHECK(m.best_id == 2 && m.max_val == 1.5f && m.any_bad == 0);
++
++    mtp_greedy_acc poison = mtp_greedy_acc_init();
++    mtp_greedy_acc_update(poison, std::numeric_limits<float>::quiet_NaN(), 4);
++    CHECK(poison.any_bad == 1 && poison.best_id == -1);
++    const mtp_greedy_acc p = mtp_greedy_acc_merge(a, poison);
++    CHECK(p.any_bad == 1);
++
++    int32_t id = 0;
++    float p1 = 1.0f;
++    mtp_greedy_finalize(a, &id, &p1);
++    CHECK(id == 3 && p1 == 1.0f);
++    mtp_greedy_finalize(p, &id, &p1);
++    CHECK(id == -1 && p1 == 0.0f);
++
++    // Partitioned vocabulary gives the same result as one full pass.
++    mtp_greedy_acc lanes[3];
++    lanes[0] = mtp_greedy_acc_init();
++    lanes[1] = mtp_greedy_acc_init();
++    lanes[2] = mtp_greedy_acc_init();
++    mtp_greedy_acc_update(lanes[0], 0.5f, 100);
++    mtp_greedy_acc_update(lanes[1], 2.0f, 200);
++    mtp_greedy_acc_update(lanes[2], 2.0f, 300);
++    mtp_greedy_merge_lanes(lanes, 3, &id, &p1);
++    CHECK(id == 200 && p1 == 1.0f);
++
++    lanes[1].any_bad = 1;
++    mtp_greedy_merge_lanes(lanes, 3, &id, &p1);
++    CHECK(id == -1 && p1 == 0.0f);
++
++    CHECK(!mtp_dev_greedy_needs_fallback(5, 1.0f, 0.0f));
++    CHECK(mtp_dev_greedy_needs_fallback(-1, 1.0f, 0.0f));
++    CHECK(mtp_dev_greedy_needs_fallback(5, 0.25f, 0.5f));
++    CHECK(mtp_dev_greedy_needs_fallback(5, std::numeric_limits<float>::quiet_NaN(), 0.0f));
++
++    CHECK(mtp_dev_greedy_eligible(true, false, false, 1, false, 0.0f, 0.0f, false, true));
++    CHECK(!mtp_dev_greedy_eligible(true, false, false, 2, false, 0.0f, 0.0f, false, true));
++    CHECK(!mtp_dev_greedy_eligible(true, false, false, 1, true, 0.0f, 0.0f, false, true));
++    CHECK(!mtp_dev_greedy_eligible(true, false, false, 1, false, 0.1f, 0.0f, false, true));
++    CHECK(!mtp_dev_greedy_eligible(true, false, false, 1, false, 0.0f, 0.1f, false, true));
++    CHECK(!mtp_dev_greedy_eligible(true, false, false, 1, false, std::numeric_limits<float>::quiet_NaN(), 0.0f, false, true));
++    CHECK(!mtp_dev_greedy_eligible(false, false, false, 1, false, 0.0f, 0.0f, false, true));
++}
++
++static void test_lane_spans() {
++    mtp_greedy_split_piece pieces[3];
++    mtp_greedy_lane_span spans[3];
++    size_t n = 0;
++
++    // MIRRORED whole row.
++    pieces[0] = { 1, 0, 16, 1, true };
++    CHECK(mtp_greedy_lane_spans(pieces, 1, 4, 1, spans, 3, &n));
++    CHECK(n == 1 && spans[0].device == 1 && spans[0].col_base == 0 && spans[0].ncols == 4);
++
++    // Clean 2-way split.
++    pieces[0] = { 0, 0, 8, 1, false };
++    pieces[1] = { 1, 8, 8, 1, false };
++    CHECK(mtp_greedy_lane_spans(pieces, 2, 4, 1, spans, 3, &n));
++    CHECK(n == 2 && spans[0].device == 0 && spans[0].col_base == 0 && spans[0].ncols == 2);
++    CHECK(spans[1].device == 1 && spans[1].col_base == 2 && spans[1].ncols == 2);
++
++    // Gap, overlap, wrong rows, unaligned, bad args.
++    pieces[0] = { 0, 0, 8, 1, false };
++    pieces[1] = { 1, 12, 4, 1, false };
++    CHECK(!mtp_greedy_lane_spans(pieces, 2, 4, 1, spans, 3, &n));
++    pieces[1] = { 1, 4, 8, 1, false };
++    CHECK(!mtp_greedy_lane_spans(pieces, 2, 4, 1, spans, 3, &n));
++    pieces[1] = { 1, 8, 8, 2, false };
++    CHECK(!mtp_greedy_lane_spans(pieces, 2, 4, 1, spans, 3, &n));
++    pieces[1] = { 1, 9, 7, 1, false };
++    CHECK(!mtp_greedy_lane_spans(pieces, 2, 4, 1, spans, 3, &n));
++    CHECK(!mtp_greedy_lane_spans(pieces, 2, 4, 2, spans, 3, &n));
++    CHECK(!mtp_greedy_lane_spans(pieces, 2, 4, 1, spans, 1, &n));
++}
++
++static void test_graph_cache_lru() {
++    CHECK(ggml_cuda_graph_max_entries(nullptr) == GGML_CUDA_GRAPH_MAX_ENTRIES_DEFAULT);
++    CHECK(ggml_cuda_graph_max_entries("0") == GGML_CUDA_GRAPH_MAX_ENTRIES_DEFAULT);
++    CHECK(ggml_cuda_graph_max_entries("-5") == GGML_CUDA_GRAPH_MAX_ENTRIES_DEFAULT);
++    CHECK(ggml_cuda_graph_max_entries("junk") == GGML_CUDA_GRAPH_MAX_ENTRIES_DEFAULT);
++    CHECK(ggml_cuda_graph_max_entries("12") == 12);
++
++    struct entry { int64_t last_used; int id; };
++    std::vector<entry> v = { {100, 0}, {50, 1}, {75, 2}, {50, 3} };
++    auto victim = ggml_cuda_graph_lru_victim(v.begin(), v.end(),
++            [](const entry & e) { return e.last_used; });
++    CHECK(victim->last_used == 50 && victim->id == 1);   // first on ties
++    auto empty = ggml_cuda_graph_lru_victim(v.begin(), v.begin(),
++            [](const entry & e) { return e.last_used; });
++    CHECK(empty == v.begin());
++}
++
++int main() {
++    test_draft_pingpong();
++    test_greedy_acc();
++    test_lane_spans();
++    test_graph_cache_lru();
++    std::printf("test-mtp-helpers: PASS\n");
++    return 0;
 +}
 -- 
 2.56.1

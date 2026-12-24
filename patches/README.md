@@ -54,6 +54,67 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261224.002 amendment (r622, contributor PR #623, register @zhq445078388): decode graph-cache retention, M4-D device h ping-pong and exact greedy device argmax (`0001` + `0013` + `0016`)
+
+**What it carries.**  Contributor PR #623 (`@zhq445078388`, base r617, folded on the r621 tree; submission archived under
+`archive/work/pr-623-mtp-graph-retention-device-h-greedy-argmax-r617/`).  (1) **Decode graph-cache retention**
+(`graph-cache-lru.h`, `graph.cuh`, `ggml-cuda.cu`): replay compares the node header without the
+`ggml_backend_buffer*` handle while still comparing each node's buffer type/usage/nullness (`prop_bufs`), the
+structural graph key mixes every node/source geometry and data pointer (`GGML_CUDA_GRAPH_KEY_SHAPE`), the graph map
+is capped at 256 entries with least-recently-used eviction (`GGML_CUDA_GRAPH_MAX_ENTRIES`), a plain `cudaFree` bumps
+the graph memory generation, and the multi-token width test runs before the key walk.  Kill switches
+`GGML_CUDA_GRAPH_IGNORE_BUFFER=0`, `GGML_CUDA_GRAPH_KEY_SHAPE=0` and `GGML_CUDA_GRAPH_MAX_ENTRIES`.  (2) **M4-D
+device-resident 2-slot `h_nextn` ping-pong**: the MTP draft context keeps `[n_embd_nextn, 2*n_seq_max]` F32 in the
+draft output device's buffer (MIRRORED per simple device under `-sm tensor`) and chains step i's `SET_ROWS` write to
+slot `i & 1` with step i+1's read of that row; `mtp_draft_dev_h_devices_compatible()` accepts equal Meta wrappers,
+and `LLAMA_MTP_DRAFT_DEV_H=0` restores the host round-trip.  (3) **MTP-CHAIN Phase 1 exact greedy device argmax**:
+`mtp-greedy.cu`/`.cuh` scans the draft logits once and writes the exact lowest-id argmax plus NaN/+Inf poison to
+mapped pinned host memory (one lane per simple device on `-sm tensor`, host merge with the same tie-break), with
+`LLAMA_MTP_DEV_GREEDY=0` restoring the top-k(10) backend sample path; views, non-contiguous/multi-row logits and
+poisoned maxima fall back to host raw-logits greedy, and `p_min > 0`, `temp > 0`, probabilistic drafting
+(`result_q`), shared-memory/chained-head MTP and suppress tokens keep the existing sampler.  New pure helper header
+`src/llama-mtp-helpers.h` and offline `tests/test-mtp-helpers.cpp` (also covers the LRU policy).
+
+**Placement.**  No block added, renumbered or retired.  `0001`: `graph-cache-lru.h` and `graph.cuh`; `0013`:
+`common/speculative.cpp`, `mtp-greedy.{cu,cuh}`, `llama-mtp-helpers.h`, the MTP `llama-context.{cpp,h}` /
+`llama-graph.{cpp,h}` / `llama-ext.h` hunks, `tests/CMakeLists.txt` and `tests/test-mtp-helpers.cpp`; `0016`:
+`ggml-cuda.cu` (graph retention hunks and the greedy kernel's include/proc-address exposure).  Block commit messages
+record r622/PR #623; `DIAGNOSTIC.md` §3/§7.4 and `ENVIRONMENT.md` §3/§7.4 carry the rows.  Closure 6 within ratchet
+32 (pre-existing 4 + the new `free_fn` field-name collision against block 0016), block syntax 63, rung reconciliation
+0 unexplained / 0 moved / 6 new envs, hub churn 1 code header (`src/llama-graph.h` 115 tokens, 39 objects), credit
+0 debt, check 14 OK.
+
+**Adaptations found at review.**  The M4-D allocation log line was renamed from `M4-D draft ping-pong h_nextn buffer
+size` to `M4-D draft ping-pong buffer size` because the substring `h_nextn buffer size` made
+`scripts/gate-mtp-dev-rows.sh`'s host arm read the draft ping-pong buffer as the target's `h_nextn` buffer (gate FAIL
+with `buffer allocated` on the host arm; fixed and re-verified).  The single-device fast-greedy path gained explicit
+`view_src`/contiguous/single-row guards to match the documented fallback, and the eligibility predicate uses
+`temp <= 0.0f` so a NaN temperature cannot take the fast path.  No behavioural change to the accepted mechanism.
+
+**Evidence (Linux gfx1201 / ROCm 10.2, tree `6cd9b357f7e30415dd4e595b8da8dc8bc50caa4a`, derived tip `527d029b7`;
+full record `benchmarks/2026-12-24-pr623-mtp-graph-retention.md`).**  `validate-set.sh` PASS (strict 21/21, tree
+match, closure 6 within ratchet 32, syntax 63, rung 0 unexplained / 0 moved / 6 new envs, hub churn 1 code header,
+credit 0 debt, check 14 OK); whole-set `all` build rc 0; `test-mtp-helpers` PASS; `check-shlib-symbols.sh` 16/16;
+`check-gen-docs.sh` OK; `check-offline-tests.sh` PASS (4 environment-exempt); canonical `gate-prefill-logits.sh`
+**0.000000 / 100.000 %**; `gate-meta-slot.sh` PASS (`568 chars sha=50ef4385ff0b`, non-vacuity `547 chars
+sha=a3165603391a`); `gate-mtp-dev-rows.sh` PASS (`ef279d67a708`, acceptance 84/126 both, buffer yes/no);
+`gate-graph-replay-width.sh` PASS (reach/kill switch/default untouched/pre-fill, faults clean); `gate-spec-purity.sh
+--no-probe --no-four-axis` PASS (q8_0 `7faa30b876f7`, bf16 `9fde951db8b9`); `gate-moe-residency-repro.sh --quick`
+PASS (claim 4/4 `86b796d314e3`, rows-host 4/4, evictions 9158, acceptance 0.68836); MTP four-axis Protocol A on
+Qwen3.6-35B-A3B UD-Q4_K_M 1 GPU (`-n 3000`, `draft-mtp n3`) `none == draft-mtp` all axes (R `9fb18591ceb1`, P
+`3a40aac83d3b`, C `f8763d74aa88`, K `b99f18798b64`); `llama-batched-bench -npp 16 -ntg 32 -npl 1,4,8` rc 0 (TG
+32.53 / 136.75 / 236.15 t/s); coherence Qwen3.5-4B Q8_0 n24 `111 chars sha=7e6229b260f6` on 1 GPU and 3-GPU
+`-sm tensor`; cross-arch carrier builds tree match and `test-mtp-helpers` PASS on gfx1100 (`fingon`, 9B coherence
+`116 chars sha=0fcee4c7c9cb`) and gfx1151 (`halo`, 4B coherence `111 chars sha=7e6229b260f6`); GPU journal clean;
+`gate-optional-build.sh` SKIP.  Text parity: default vs `LLAMA_MTP_DRAFT_DEV_H=0 LLAMA_MTP_DEV_GREEDY=0` is identical
+on Qwen3.5-4B (1/2/3 devices, `220 chars sha=6ff72e08d38b`), Qwen3.8-27B UD-Q4_K_XL (2-GPU layer `530 chars
+sha=28197357bdb6`, 3-GPU tensor `534 chars sha=7b54a1ae72b3`) and Flash-Next GSQ-RCO-IQ3_S + shared Q4_K_M MTP
+(3-GPU tensor `89 chars sha=b564304f8c3d`, acceptance 4/7 both); `--spec-draft-mtp-vocab 4096` keeps the path active
+with identical acceptance 23/24; `p_min 0.5` disables it with identical acceptance 23/24.  The submission's Windows
+11 / 2x R9700 throughput arms (draft median -11.86 %, `dur_g/call` -4.49 % on -sm tensor) remain theirs; local
+Linux llama-cli single-run A/B on 27B was flat within noise (2-GPU layer 53.8 vs 53.4 t/s, 3-GPU tensor 90.7 vs
+91.4 t/s) and no Windows-only WDDM poll behaviour is claimed as measured here.
+
 ### 261224.001 amendment (r621): RDNA3.5 dense exact k-quant Q4_K/Q5_K/Q6_K INT8-WMMA, routed MXFP4 exact, and fused FFN activation/Q8_1 cache (`0006` + `0007` + `0012` + `0016`)
 
 **What it carries.**  Internal RDNA3.5 (`gfx1151`, `GGML_CUDA_CC_IS_RDNA3_5`) optimization pass; no external

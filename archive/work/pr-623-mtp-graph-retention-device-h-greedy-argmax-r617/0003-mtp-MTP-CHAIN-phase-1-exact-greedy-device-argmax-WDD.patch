@@ -1,0 +1,1505 @@
+From 03445c2354e6d4c243f824589fe8f743548c0428 Mon Sep 17 00:00:00 2001
+From: yikuaier <445078388@qq.com>
+Date: Thu, 24 Dec 2026 08:23:40 +0800
+Subject: [PATCH 3/3] mtp(MTP-CHAIN): phase 1 exact greedy device argmax +
+ WDDM-flushed mapped poll
+
+For single-sequence greedy MTP draft steps (p_min <= 0, temp <= 0), one CUDA kernel scans the
+draft logits once with zero expf() calls and writes the exact 0-ULP greedy token (strict lowest
+token_id tie-break; NaN/+Inf/-Inf-only -> id = -1 host fallback) and p_top1 = 1.0f to mapped
+pinned host memory, replacing the top_k(10) backend sampler chain.  The kernel is launched after
+graph_compute (never captured), on the same stream that produced the logits.
+
+- Bypassed when p_min > 0 (or NaN), temp > 0, n_drafting != 1, result_q is set, the MoE cache is
+  shared, chain_heads is on, or the vocab has suppress_tokens; LLAMA_MTP_DEV_GREEDY=0 disables it.
+- Windows WDDM: hipStreamQuery/cudaStreamQuery flush on launch + a steady-clock bounded poll
+  (1 ms re-kick, 5 ms synchronize safety net) instead of the 16M-spin stall.
+- Device selection goes through ggml_cuda_set_device / ggml_cuda_get_device; the kernel uses
+  scalar reductions (0 B scratch / 0 spills on gfx1100, gfx1151, gfx1201).
+- The ctor skips init unless p_min <= 0.0f (NaN included), so p_min > 0 allocates no handle.
+- -sm tensor: the Meta device has no backend reg of its own, so init resolves the CUDA/HIP greedy
+  proc addresses from each simple device (one lane per simple device).  At launch the logits
+  tensor's split plan (the same plan the host readback uses) maps each device's vocabulary slice
+  onto a lane: the kernel scans its slice with the slice's global column base (tie-break and id are
+  global token ids) and writes its raw result {id, max_val, any_bad} to its own mapped host slot,
+  on the exact simple backend stream that produced that slice.  The host poll waits for all lanes,
+  merges them with the strict lowest-id rule and finalizes; a MIRRORED row is one lane over the
+  whole row.  Any geometry that is not a clean single-row tiling of [0, n_vocab) declines the fast
+  path, which keeps the existing raw-logits fallback.
+
+Follow-ups:
+- P3-2: add the __threadfence() acquire fence after the last-block return, before reading
+  partials[] (pairs with each block's __threadfence() before atomicAdd).
+- Bound the launch vocabulary at INT32_MAX - 64 * 256 so the kernel's int32 block/column
+  arithmetic cannot overflow.
+- Fold the two identical fast-greedy launch + raw-logits fallback blocks in decode() (two-lane and
+  single-lane) into mtp_dev_greedy_try_launch() / mtp_dev_greedy_fallback_arm().
+---
+ common/speculative.cpp            | 118 ++++++-
+ ggml/src/ggml-cuda/ggml-cuda.cu   |  13 +
+ ggml/src/ggml-cuda/mtp-greedy.cu  | 361 ++++++++++++++++++++++
+ ggml/src/ggml-cuda/mtp-greedy.cuh |  20 ++
+ src/llama-context.cpp             | 492 +++++++++++++++++++++++++++++-
+ src/llama-context.h               |  31 ++
+ src/llama-ext.h                   |   7 +
+ src/llama-mtp-helpers.h           | 189 ++++++++++++
+ 8 files changed, 1212 insertions(+), 19 deletions(-)
+ create mode 100644 ggml/src/ggml-cuda/mtp-greedy.cu
+ create mode 100644 ggml/src/ggml-cuda/mtp-greedy.cuh
+
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 520c8d097..bb7e2c565 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -2266,6 +2266,17 @@ static bool mtp_draft_dev_h_enabled() {
+     return enabled;
+ }
+ 
++// MTP-CHAIN Phase 1: single-pass exact 0-ULP greedy device argmax + WDDM-flushed mapped-memory poll.
++// Bypassed cleanly when p_min > 0.0f so stock GPU top_k(10) handles confidence gating with zero regression.
++// LLAMA_MTP_DEV_GREEDY=0 restores the top_k(10) backend sampler path.
++static bool mtp_dev_greedy_enabled() {
++    static const bool enabled = [] {
++        const char * e = getenv("LLAMA_MTP_DEV_GREEDY");
++        return e == nullptr || e[0] == '\0' || atoi(e) != 0;
++    }();
++    return enabled;
++}
++
+ // The target and the drafter share ONE process-wide expert cache (ggml/src/ggml-cuda/moe-expert-cache.cu: the
+ // arena, the host pool and the per-table remap buffer are global, and a table is keyed by (layer, role, device) --
+ // no context identity, because the in-model MTP head is the same model).  On the DEVICE h-rows path the two
+@@ -2334,6 +2345,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     // pending_h stays on the host: process() and accept() fetch it before the next target decode overwrites the rows
+     bool    dev_rows          = false;
+     bool    draft_dev_h       = false;
++    bool    dev_greedy_ready  = false;
+     int32_t draft_dev_h_n_seq = 0;
+     int32_t n_batch_tgt       = 0;
+     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
+@@ -2568,11 +2580,29 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+             }
+         }
+         SPC_TRC("- draft h ping-pong on device (M4-D): %s\n", draft_dev_h ? "yes" : "no");
++
++        // MTP-CHAIN Ph1: single-pass exact 0-ULP greedy device argmax + WDDM-flushed mapped-memory poll
++        if (mtp_dev_greedy_enabled() && !chain_heads && !is_mem_shared) {
++            int32_t n_suppress = 0;
++            (void) llama_vocab_get_suppress_tokens(llama_model_get_vocab(llama_get_model(ctx_dft)), &n_suppress);
++            if (!(this->params.p_min <= 0.0f)) {
++                SPC_TRC("- draft greedy fast path disabled: p_min=%.3f not <= 0\n", this->params.p_min);
++            } else if (n_suppress > 0) {
++                SPC_TRC("- draft greedy fast path disabled: vocab has %d suppress_tokens (P2-3)\n", (int) n_suppress);
++            } else {
++                dev_greedy_ready = llama_mtp_dev_greedy_init(ctx_dft, true);
++            }
++        }
++        SPC_TRC("- draft exact greedy argmax mapped poll (MTP-CHAIN Ph1): %s\n", dev_greedy_ready ? "yes" : "no");
+         dft_skip.assign(n_seq, false);
+     }
+ 
+     ~common_speculative_impl_draft_mtp() override {
+         auto * ctx_dft = this->params.ctx_dft;
++        if (dev_greedy_ready) {
++            llama_mtp_dev_greedy_set_mode(ctx_dft, false);
++            llama_mtp_dev_greedy_init(ctx_dft, false);
++        }
+         if (draft_dev_h) {
+             llama_mtp_draft_dev_h_set_mode(ctx_dft, false, 0);
+             llama_mtp_draft_dev_h_init(ctx_dft, false);
+@@ -3054,6 +3084,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+             llama_set_mtp_draft_full(this->params.ctx_dft, want_full);
+         }
+ 
++        struct dev_greedy_guard {
++            llama_context * ctx;
++            bool active = false;
++            ~dev_greedy_guard() {
++                if (active) {
++                    llama_mtp_dev_greedy_set_mode(ctx, false);
++                }
++            }
++        } greedy_guard { ctx_dft, false };
++
+         int i = 0;
+ 
+         while (n_drafting > 0) {
+@@ -3073,6 +3113,31 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                 llama_set_nextn_layer_offset(ctx_dft, i);
+             }
+ 
++            // MTP-CHAIN Ph1: check strict eligibility for single-row greedy draft step.
++            llama_seq_id single_seq = -1;
++            if (n_drafting == 1) {
++                for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++                    if (drafting[seq_id]) {
++                        single_seq = seq_id;
++                        break;
++                    }
++                }
++            }
++            const bool use_dev_greedy_step = single_seq >= 0 && mtp_dev_greedy_eligible(
++                    mtp_dev_greedy_enabled(),
++                    chain_heads,
++                    is_mem_shared,
++                    n_drafting,
++                    dparams[single_seq].result_q != nullptr,
++                    dparams[single_seq].temp,
++                    params.p_min,
++                    /*has_sampler_constraints*/ false,
++                    dev_greedy_ready);
++            greedy_guard.active = use_dev_greedy_step && llama_mtp_dev_greedy_set_mode(ctx_dft, true);
++            if (!greedy_guard.active && dev_greedy_ready) {
++                llama_mtp_dev_greedy_set_mode(ctx_dft, false);
++            }
++
+             if (use_draft_dev_h_round) {
+                 if (!llama_mtp_draft_dev_h_set_mode(ctx_dft, true, mtp_draft_write_slot(i))) {
+                     SPC_ERR("llama_mtp_draft_dev_h_set_mode[%d] failed\n", i);
+@@ -3097,23 +3162,51 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                 }
+ 
+                 auto * smpl = smpls[seq_id].get();
+-
+-                const llama_token id_sampled = common_sampler_sample(smpl, ctx_dft, i_last[seq_id], true);
+                 const float * h_row = use_draft_dev_h_round ? nullptr : llama_get_embeddings_nextn_ith(ctx_dft, i_last[seq_id]);
+ 
+-                const auto * cur_p = common_sampler_get_candidates(smpl, true);
+-
+-                for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
+-                    SPC_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
+-                            seq_id, k, i, cur_p->data[k].id, cur_p->data[k].p,
+-                            common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
++                llama_token id = LLAMA_TOKEN_NULL;
++                float p_top1   = 0.0f;
++                bool used_fast_greedy = false;
++
++                if (greedy_guard.active && seq_id == single_seq) {
++                    int32_t g_id = -1;
++                    float   g_p1 = 0.0f;
++                    const bool poll_ok = llama_mtp_dev_greedy_poll(ctx_dft, &g_id, &g_p1);
++                    if (poll_ok && !mtp_dev_greedy_needs_fallback(g_id, g_p1, params.p_min)) {
++                        id     = g_id;
++                        p_top1 = g_p1;
++                        used_fast_greedy = true;
++                        SPC_DBG(" - seq_id %d, draft fast-greedy pos %3d: %6d (%8.3f) '%s'\n",
++                                seq_id, i, id, p_top1, common_token_to_piece(ctx_dft, id).c_str());
++                    } else if (llama_mtp_dev_greedy_fallback_topk(ctx_dft, i_last[seq_id], 1, &id, &p_top1)) {
++                        used_fast_greedy = true;
++                        SPC_DBG(" - seq_id %d, draft fast-greedy fallback pos %3d: %6d (%8.3f) '%s'\n",
++                                seq_id, i, id, p_top1, common_token_to_piece(ctx_dft, id).c_str());
++                    } else {
++                        SPC_WRN("draft fast-greedy poll/fallback failed for seq_id=%d; stopping draft round\n", (int) seq_id);
++                        drafting[seq_id] = false;
++                        n_drafting--;
++                        continue;
++                    }
+                 }
+ 
+-                // add drafted token for each sequence
+-                const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
++                if (!used_fast_greedy) {
++                    const llama_token id_sampled = common_sampler_sample(smpl, ctx_dft, i_last[seq_id], true);
++                    const auto * cur_p = common_sampler_get_candidates(smpl, true);
++
++                    for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
++                        SPC_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
++                                seq_id, k, i, cur_p->data[k].id, cur_p->data[k].p,
++                                common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
++                    }
++
++                    // add drafted token for each sequence
++                    id     = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
++                    p_top1 = cur_p->data[0].p;
++                }
+ 
+                 // only collect very high-confidence draft tokens
+-                if (cur_p->data[0].p < params.p_min) {
++                if (p_top1 < params.p_min) {
+                     drafting[seq_id] = false;
+                     n_drafting--;
+ 
+@@ -3127,7 +3220,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+ 
+                 result.push_back(id);
+ 
+-                if (dp.result_q) {
++                if (dp.result_q && !used_fast_greedy) {
++                    const auto * cur_p = common_sampler_get_candidates(smpl, true);
+                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
+                 }
+ 
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 0508a5c14..a7d73cc53 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -43,6 +43,7 @@
+ #include "ggml-cuda/fp8.cuh"
+ #include "ggml-cuda/fattn-qsa.cuh"
+ #include "ggml-cuda/indexer-topk.cuh"
++#include "ggml-cuda/mtp-greedy.cuh"
+ #include "ggml-cuda/kv-pool.cuh"
+ #include "ggml-cuda/indexer-score.cuh"
+ #include "ggml-cuda/fwht.cuh"
+@@ -17260,6 +17261,18 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
+     if (strcmp(name, "ggml_backend_cuda_h2d_stage_used") == 0) {
+         return (void *) ggml_backend_cuda_h2d_stage_used;
+     }
++    if (strcmp(name, "ggml_backend_cuda_mtp_greedy_alloc") == 0) {
++        return (void *) ggml_backend_cuda_mtp_greedy_alloc;
++    }
++    if (strcmp(name, "ggml_backend_cuda_mtp_greedy_free") == 0) {
++        return (void *) ggml_backend_cuda_mtp_greedy_free;
++    }
++    if (strcmp(name, "ggml_backend_cuda_mtp_greedy_launch") == 0) {
++        return (void *) ggml_backend_cuda_mtp_greedy_launch;
++    }
++    if (strcmp(name, "ggml_backend_cuda_mtp_greedy_flush") == 0) {
++        return (void *) ggml_backend_cuda_mtp_greedy_flush;
++    }
+     if (strcmp(name, "ggml_backend_comm_init") == 0) {
+         return (void *)ggml_backend_cuda_comm_init;
+     }
+diff --git a/ggml/src/ggml-cuda/mtp-greedy.cu b/ggml/src/ggml-cuda/mtp-greedy.cu
+new file mode 100644
+index 000000000..c881cfdc6
+--- /dev/null
++++ b/ggml/src/ggml-cuda/mtp-greedy.cu
+@@ -0,0 +1,361 @@
++#include "mtp-greedy.cuh"
++#include "common-context.cuh"
++#include "common-reduce.cuh"
++#include "common.cuh"
++#include "ggml-backend-impl.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++
++// Layout must match src/llama-mtp-helpers.h (mtp_greedy_host_slot).
++struct mtp_greedy_host_slot_cuda {
++    volatile int32_t  id;
++    volatile float    max_val;
++    volatile uint32_t seq;
++    volatile uint32_t any_bad;
++};
++static_assert(sizeof(mtp_greedy_host_slot_cuda) == 16, "mtp_greedy_host_slot_cuda must be 16 bytes");
++static_assert(offsetof(mtp_greedy_host_slot_cuda, id)      == 0,  "id offset mismatch");
++static_assert(offsetof(mtp_greedy_host_slot_cuda, max_val) == 4,  "max_val offset mismatch");
++static_assert(offsetof(mtp_greedy_host_slot_cuda, seq)     == 8,  "seq offset mismatch");
++static_assert(offsetof(mtp_greedy_host_slot_cuda, any_bad) == 12, "any_bad offset mismatch");
++
++struct mtp_greedy_partial {
++    float   max_val;
++    int32_t best_id;
++    int32_t any_bad;
++    int32_t pad;
++};
++static_assert(sizeof(mtp_greedy_partial) == 16, "mtp_greedy_partial must be 16 bytes");
++
++struct mtp_greedy_handle {
++    int                           device       = -1; // logical ggml device-table position
++    int                           phys_device  = -1; // physical CUDA/HIP runtime ordinal
++    mtp_greedy_host_slot_cuda   * host_slot    = nullptr;
++    mtp_greedy_host_slot_cuda   * host_dev     = nullptr;
++    mtp_greedy_partial          * partials_dev = nullptr;
++    unsigned int                * done_dev     = nullptr;
++};
++
++static constexpr int MTP_GREEDY_BLOCK_SIZE = 256;
++static constexpr int MTP_GREEDY_MAX_BLOCKS = 64;
++// Largest vocabulary the int32 block / column arithmetic can cover without overflow; the host launch
++// gate in llama-context.cpp uses the same bound (MTP_GREEDY_MAX_BLOCKS * MTP_GREEDY_BLOCK_SIZE).
++static constexpr int32_t MTP_GREEDY_MAX_COLS = INT32_MAX - MTP_GREEDY_MAX_BLOCKS * MTP_GREEDY_BLOCK_SIZE;
++
++#if !defined(GGML_USE_MUSA)
++
++// Force Windows WDDM/PAL to submit queued stream work to the GPU hardware queue immediately.
++// Benign NotReady does not set an error; any other unexpected query status is cleared.
++static inline void mtp_greedy_stream_flush(cudaStream_t s) {
++#if defined(GGML_USE_HIP)
++    const hipError_t qerr = hipStreamQuery(s);
++    if (qerr != hipSuccess && qerr != hipErrorNotReady) {
++        (void) hipGetLastError();
++    }
++#else
++    const cudaError_t qerr = cudaStreamQuery(s);
++    if (qerr != cudaSuccess && qerr != cudaErrorNotReady) {
++        (void) cudaGetLastError();
++    }
++#endif
++}
++
++static __device__ __forceinline__ void mtp_greedy_merge_scalar(
++        float   & a_max, int32_t & a_id, int32_t & a_bad,
++        float     b_max, int32_t   b_id, int32_t   b_bad) {
++    a_bad |= b_bad;
++    if (b_id < 0) {
++        return;
++    }
++    // Strict lowest token_id tie-break matching llama_sampler_greedy_apply.
++    if (a_id < 0 || b_max > a_max || (b_max == a_max && b_id < a_id)) {
++        a_max = b_max;
++        a_id  = b_id;
++    }
++}
++
++static __device__ __forceinline__ void mtp_greedy_warp_reduce(
++        float & max_val, int32_t & best_id, int32_t & any_bad) {
++#pragma unroll
++    for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
++        const float   o_max = ggml_cuda_shfl_xor(max_val, offset, WARP_SIZE);
++        const int32_t o_id  = ggml_cuda_shfl_xor(best_id, offset, WARP_SIZE);
++        const int32_t o_bad = ggml_cuda_shfl_xor(any_bad, offset, WARP_SIZE);
++        mtp_greedy_merge_scalar(max_val, best_id, any_bad, o_max, o_id, o_bad);
++    }
++}
++
++static __device__ __forceinline__ void mtp_greedy_block_reduce(
++        float & max_val, int32_t & best_id, int32_t & any_bad,
++        float * s_max, int32_t * s_id, int32_t * s_bad) {
++    const int n_warps = blockDim.x / WARP_SIZE;
++    const int lane_id = threadIdx.x % WARP_SIZE;
++    const int warp_id = threadIdx.x / WARP_SIZE;
++
++    mtp_greedy_warp_reduce(max_val, best_id, any_bad);
++    if (lane_id == 0) {
++        s_max[warp_id] = max_val;
++        s_id[warp_id]  = best_id;
++        s_bad[warp_id] = any_bad;
++    }
++    __syncthreads();
++
++    if (warp_id == 0) {
++        float   r_max = -INFINITY;
++        int32_t r_id  = -1;
++        int32_t r_bad = 0;
++        if (lane_id < n_warps) {
++            r_max = s_max[lane_id];
++            r_id  = s_id[lane_id];
++            r_bad = s_bad[lane_id];
++        }
++        mtp_greedy_warp_reduce(r_max, r_id, r_bad);
++        if (lane_id == 0) {
++            s_max[0] = r_max;
++            s_id[0]  = r_id;
++            s_bad[0] = r_bad;
++        }
++    }
++    __syncthreads();
++    max_val = s_max[0];
++    best_id = s_id[0];
++    any_bad = s_bad[0];
++}
++
++// Single-launch last-block reduction: scans one slice (ncols columns starting at global column
++// col_base) once across <= 64 blocks with zero expf() calls, writes the lane's exact raw result
++// (global best id with strict lowest-id tie-break, raw max value, NaN/+Inf flag) to mapped pinned
++// host memory, fences system-wide, then publishes seq.  The host finalizes/merges lanes (one lane
++// for a single device, one per simple device for a -sm tensor vocabulary split).
++static __global__ void mtp_greedy_argmax_f32(
++        const float * __restrict__ logits,
++        const int32_t              ncols,
++        const int32_t              col_base,
++        mtp_greedy_partial * __restrict__ partials,
++        unsigned int * __restrict__       done_counter,
++        mtp_greedy_host_slot_cuda * __restrict__ out,
++        const uint32_t             seq) {
++    constexpr int MAX_WARPS = MTP_GREEDY_BLOCK_SIZE / 32;
++    __shared__ float   s_max[MAX_WARPS];
++    __shared__ int32_t s_id[MAX_WARPS];
++    __shared__ int32_t s_bad[MAX_WARPS];
++    __shared__ int     is_last;
++
++    float   acc_max = -INFINITY;
++    int32_t acc_id  = -1;
++    int32_t acc_bad = 0;
++    const int32_t stride = (int32_t) gridDim.x * (int32_t) blockDim.x;
++    for (int32_t col = (int32_t) blockIdx.x * (int32_t) blockDim.x + (int32_t) threadIdx.x;
++         col < ncols;
++         col += stride) {
++        const float val = logits[col];
++        if (val != val || val == INFINITY) {
++            acc_bad = 1;
++            continue;
++        }
++        const int32_t gcol = col_base + col;
++        if (acc_id < 0 || val > acc_max || (val == acc_max && gcol < acc_id)) {
++            acc_max = val;
++            acc_id  = gcol;
++        }
++    }
++
++    mtp_greedy_block_reduce(acc_max, acc_id, acc_bad, s_max, s_id, s_bad);
++    if (threadIdx.x == 0) {
++        partials[blockIdx.x] = { acc_max, acc_id, acc_bad, 0 };
++        __threadfence();
++        const unsigned int prev = atomicAdd(done_counter, 1u);
++        is_last = (prev == gridDim.x - 1u) ? 1 : 0;
++    }
++    __syncthreads();
++
++    if (!is_last) {
++        return;
++    }
++    // Acquire fence: pair with every block's `__threadfence()` before its atomicAdd so the writes to
++    // `partials[]` are visible to this block's plain reads below (same protocol as mmvq-moe.cu).
++    __threadfence();
++
++    float   p_max = -INFINITY;
++    int32_t p_id  = -1;
++    int32_t p_bad = 0;
++    for (int32_t i = (int32_t) threadIdx.x; i < (int32_t) gridDim.x; i += (int32_t) blockDim.x) {
++        const mtp_greedy_partial pt = partials[i];
++        mtp_greedy_merge_scalar(p_max, p_id, p_bad, pt.max_val, pt.best_id, pt.any_bad);
++    }
++
++    mtp_greedy_block_reduce(p_max, p_id, p_bad, s_max, s_id, s_bad);
++    if (threadIdx.x == 0) {
++        *done_counter = 0u;
++        out->id      = p_id;
++        out->max_val = p_max;
++        out->any_bad = (uint32_t) (p_bad != 0);
++        __threadfence_system();
++        out->seq     = seq;
++    }
++}
++
++#endif // !defined(GGML_USE_MUSA)
++
++void * ggml_backend_cuda_mtp_greedy_alloc(ggml_backend_t backend, void ** host_slot_out) {
++#if defined(GGML_USE_MUSA)
++    GGML_UNUSED(backend);
++    GGML_UNUSED(host_slot_out);
++    return nullptr;
++#else
++    if (backend == nullptr || host_slot_out == nullptr || !ggml_backend_is_cuda(backend)) {
++        return nullptr;
++    }
++    auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
++    if (cuda_ctx == nullptr) {
++        return nullptr;
++    }
++
++    // Translate ggml logical device-table position to physical CUDA/HIP ordinal (P1-1).
++    const int phys_dev = ggml_cuda_get_physical_device(cuda_ctx->device);
++    int prev_phys = -1;
++    (void) cudaGetDevice(&prev_phys);
++    if (cudaSetDevice(phys_dev) != cudaSuccess) {
++        return nullptr;
++    }
++
++    auto * h = new mtp_greedy_handle();
++    h->device      = cuda_ctx->device;
++    h->phys_device = phys_dev;
++
++    bool ok = true;
++    if (cudaHostAlloc(reinterpret_cast<void **>(&h->host_slot),
++                      sizeof(mtp_greedy_host_slot_cuda),
++                      cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess) {
++        ok = false;
++    }
++    if (ok && cudaHostGetDevicePointer(reinterpret_cast<void **>(&h->host_dev), h->host_slot, 0) != cudaSuccess) {
++        ok = false;
++    }
++    if (ok && cudaMalloc(reinterpret_cast<void **>(&h->partials_dev),
++                         MTP_GREEDY_MAX_BLOCKS * sizeof(mtp_greedy_partial)) != cudaSuccess) {
++        ok = false;
++    }
++    if (ok && cudaMalloc(reinterpret_cast<void **>(&h->done_dev), sizeof(unsigned int)) != cudaSuccess) {
++        ok = false;
++    }
++    if (ok) {
++        h->host_slot->id      = -1;
++        h->host_slot->max_val = -INFINITY;
++        h->host_slot->seq     = 0u;
++        h->host_slot->any_bad = 0u;
++        if (cudaMemsetAsync(h->done_dev, 0, sizeof(unsigned int), cuda_ctx->stream()) != cudaSuccess) {
++            ok = false;
++        }
++    }
++
++    if (!ok) {
++        if (h->done_dev != nullptr)     { (void) cudaFree(h->done_dev); }
++        if (h->partials_dev != nullptr) { (void) cudaFree(h->partials_dev); }
++        if (h->host_slot != nullptr)    { (void) cudaFreeHost(h->host_slot); }
++        delete h;
++        if (prev_phys >= 0 && prev_phys != phys_dev) { (void) cudaSetDevice(prev_phys); }
++        return nullptr;
++    }
++
++    if (prev_phys >= 0 && prev_phys != phys_dev) {
++        (void) cudaSetDevice(prev_phys);
++    }
++    *host_slot_out = h->host_slot;
++    return h;
++#endif
++}
++
++void ggml_backend_cuda_mtp_greedy_free(void * handle) {
++#if defined(GGML_USE_MUSA)
++    GGML_UNUSED(handle);
++#else
++    if (handle == nullptr) {
++        return;
++    }
++    auto * h = static_cast<mtp_greedy_handle *>(handle);
++    int prev_phys = -1;
++    (void) cudaGetDevice(&prev_phys);
++    if (h->device >= 0) {
++        ggml_cuda_set_device(h->device);
++    }
++    if (h->done_dev != nullptr)     { (void) cudaFree(h->done_dev); }
++    if (h->partials_dev != nullptr) { (void) cudaFree(h->partials_dev); }
++    if (h->host_slot != nullptr)    { (void) cudaFreeHost(h->host_slot); }
++    const int owned_phys = h->phys_device;
++    delete h;
++    if (prev_phys >= 0 && prev_phys != owned_phys) {
++        (void) cudaSetDevice(prev_phys);
++    }
++#endif
++}
++
++bool ggml_backend_cuda_mtp_greedy_launch(
++        ggml_backend_t   backend,
++        void           * handle,
++        const float    * logits_dev,
++        int32_t          col_base,
++        int32_t          ncols,
++        uint32_t         seq) {
++#if defined(GGML_USE_MUSA)
++    GGML_UNUSED(backend);
++    GGML_UNUSED(handle);
++    GGML_UNUSED(logits_dev);
++    GGML_UNUSED(col_base);
++    GGML_UNUSED(ncols);
++    GGML_UNUSED(seq);
++    return false;
++#else
++    if (backend == nullptr || handle == nullptr || logits_dev == nullptr || ncols <= 0 ||
++            ncols > MTP_GREEDY_MAX_COLS || col_base < 0 ||
++            (int64_t) col_base + (int64_t) ncols > (int64_t) INT32_MAX - 16384 || seq == 0u) {
++        return false;
++    }
++    if (!ggml_backend_is_cuda(backend)) {
++        return false;
++    }
++    auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
++    auto * h = static_cast<mtp_greedy_handle *>(handle);
++    if (cuda_ctx == nullptr || h->device != cuda_ctx->device) {
++        return false;
++    }
++
++    // Ensure the active runtime device matches the backend's physical GPU before launch & cudaGetLastError().
++    ggml_cuda_set_device(cuda_ctx->device);
++
++    const int32_t n_blocks = std::min<int32_t>(
++            MTP_GREEDY_MAX_BLOCKS,
++            std::max<int32_t>(1, (ncols + MTP_GREEDY_BLOCK_SIZE - 1) / MTP_GREEDY_BLOCK_SIZE));
++
++    mtp_greedy_argmax_f32<<<n_blocks, MTP_GREEDY_BLOCK_SIZE, 0, cuda_ctx->stream()>>>(
++            logits_dev, ncols, col_base, h->partials_dev, h->done_dev, h->host_dev, seq);
++    if (cudaGetLastError() != cudaSuccess) {
++        return false;
++    }
++    // Flush the Windows WDDM user-mode command buffer immediately so polling does not stall
++    // when no D2H copy follows (e.g. M4-D + MTP-CHAIN both active).
++    mtp_greedy_stream_flush(cuda_ctx->stream());
++    return true;
++#endif
++}
++
++void ggml_backend_cuda_mtp_greedy_flush(ggml_backend_t backend, void * handle) {
++#if defined(GGML_USE_MUSA)
++    GGML_UNUSED(backend);
++    GGML_UNUSED(handle);
++#else
++    if (backend == nullptr || handle == nullptr || !ggml_backend_is_cuda(backend)) {
++        return;
++    }
++    auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
++    auto * h = static_cast<mtp_greedy_handle *>(handle);
++    if (cuda_ctx == nullptr || h->device != cuda_ctx->device) {
++        return;
++    }
++    ggml_cuda_set_device(cuda_ctx->device);
++    mtp_greedy_stream_flush(cuda_ctx->stream());
++#endif
++}
+diff --git a/ggml/src/ggml-cuda/mtp-greedy.cuh b/ggml/src/ggml-cuda/mtp-greedy.cuh
+new file mode 100644
+index 000000000..6be7c1512
+--- /dev/null
++++ b/ggml/src/ggml-cuda/mtp-greedy.cuh
+@@ -0,0 +1,20 @@
++#pragma once
++
++#include "ggml-backend.h"
++
++#include <cstdint>
++
++// Single-pass exact 0-ULP greedy argmax kernel writing into mapped pinned host memory
++// (MTP-CHAIN Phase 1), with explicit WDDM stream flush on launch/poll. Exposed via
++// ggml_backend_reg_get_proc_address so no ggml-backend.h ABI changes or new GGML_OP_* enum values are required.
++
++void * ggml_backend_cuda_mtp_greedy_alloc(ggml_backend_t backend, void ** host_slot_out);
++void   ggml_backend_cuda_mtp_greedy_free(void * handle);
++bool   ggml_backend_cuda_mtp_greedy_launch(
++        ggml_backend_t   backend,
++        void           * handle,
++        const float    * logits_dev,
++        int32_t          col_base,
++        int32_t          ncols,
++        uint32_t         seq);
++void   ggml_backend_cuda_mtp_greedy_flush(ggml_backend_t backend, void * handle);
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index e493e91c3..f8cfb0ea5 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -19,6 +19,7 @@
+ #include "llama-model.h"
+ #include "llama-moe-cache.h"
+ #include "llama-ext.h"
++#include "llama-mtp-helpers.h"
+ #include "llama-sampler.h"
+ #include "llama.h"
+ #include "ggml-ext.h"
+@@ -26,7 +27,11 @@
+ 
+ #include <algorithm>
+ #include <atomic>
++#include <chrono>
+ #include <cinttypes>
++#if defined(__x86_64__) || defined(_M_X64)
++#include <immintrin.h>
++#endif
+ #include <cmath>
+ #include <cstring>
+ #include <limits>
+@@ -1483,6 +1488,8 @@ llama_context::llama_context(
+ }
+ 
+ llama_context::~llama_context() {
++    mtp_dev_greedy_init(false);
++
+     // give the Meta view-slot pair back: the pair belongs to the BUFFER, so a later context may reuse it
+     meta_slot_pairs().release(meta_slot_pair);
+     meta_slot_pair = -1;
+@@ -3302,6 +3309,433 @@ bool llama_context::mtp_draft_dev_h_set_mode(bool active, int32_t write_slot) {
+     return true;
+ }
+ 
++bool llama_context::mtp_dev_greedy_init(bool enable) {
++    if (!mtp_greedy_lanes.empty()) {
++        synchronize();
++        for (auto & lane : mtp_greedy_lanes) {
++            if (lane.free_fn != nullptr && lane.handle != nullptr) {
++                lane.free_fn(lane.handle);
++            }
++        }
++        mtp_greedy_lanes.clear();
++    }
++    mtp_greedy_dev        = nullptr;
++    mtp_greedy_seq        = 0;
++    mtp_dev_greedy_active = false;
++    mtp_greedy_launched   = false;
++
++    if (!enable) {
++        return true;
++    }
++
++    if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP || cparams.pooling_type != LLAMA_POOLING_TYPE_NONE) {
++        return false;
++    }
++
++    ggml_backend_dev_t dev = model.dev_output();
++    ggml_backend_t backend = dev ? backend_from_dev(dev) : nullptr;
++    if (dev == nullptr || backend == nullptr) {
++        return false;
++    }
++
++    auto resolve_lane = [](ggml_backend_dev_t lane_dev, mtp_greedy_lane & lane) -> bool {
++        ggml_backend_reg_t reg = lane_dev ? ggml_backend_dev_backend_reg(lane_dev) : nullptr;
++        if (reg == nullptr) {
++            return false;
++        }
++        lane.dev       = lane_dev;
++        lane.alloc_fn  = (void * (*)(ggml_backend_t, void **))
++                ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_mtp_greedy_alloc");
++        lane.free_fn   = (void (*)(void *))
++                ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_mtp_greedy_free");
++        lane.launch_fn = (bool (*)(ggml_backend_t, void *, const float *, int32_t, int32_t, uint32_t))
++                ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_mtp_greedy_launch");
++        lane.flush_fn  = (void (*)(ggml_backend_t, void *))
++                ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_mtp_greedy_flush");
++        return lane.alloc_fn != nullptr && lane.free_fn != nullptr && lane.launch_fn != nullptr;
++    };
++
++    if (ggml_backend_dev_is_meta(dev)) {
++        // `-sm tensor`: the logits live in a Meta buffer split along the vocabulary, one slice per
++        // simple device.  One greedy lane per simple device; each lane's handle and mapped slot are
++        // allocated on first launch, where the split reader names the exact simple backend the Meta
++        // backend computed the logits on (so the kernel is queued on that backend's own stream).
++        const size_t n_devs = ggml_backend_meta_dev_n_devs(dev);
++        if (n_devs == 0 || n_devs > MTP_GREEDY_MAX_LANES) {
++            return false;
++        }
++        for (size_t j = 0; j < n_devs; ++j) {
++            mtp_greedy_lane lane;
++            if (!resolve_lane(ggml_backend_meta_dev_simple_dev(dev, j), lane)) {
++                mtp_greedy_lanes.clear();
++                return false;
++            }
++            mtp_greedy_lanes.push_back(lane);
++        }
++    } else {
++        mtp_greedy_lane lane;
++        if (!resolve_lane(dev, lane)) {
++            return false;
++        }
++        void * host_slot = nullptr;
++        void * handle = lane.alloc_fn(backend, &host_slot);
++        if (handle == nullptr || host_slot == nullptr) {
++            if (handle != nullptr) {
++                lane.free_fn(handle);
++            }
++            return false;
++        }
++        lane.backend   = backend;
++        lane.handle    = handle;
++        lane.host_slot = host_slot;
++        mtp_greedy_lanes.push_back(lane);
++    }
++
++    mtp_greedy_dev = dev;
++    mtp_greedy_seq = 0;
++
++    if (mtp_greedy_lanes.size() == 1) {
++        LLAMA_LOG_INFO("%s: MTP-CHAIN Ph1 mapped exact greedy argmax ready on %s\n",
++                __func__, ggml_backend_dev_name(dev));
++    } else {
++        LLAMA_LOG_INFO("%s: MTP-CHAIN Ph1 mapped exact greedy argmax ready on %s (%zu lanes)\n",
++                __func__, ggml_backend_dev_name(dev), mtp_greedy_lanes.size());
++    }
++    return true;
++}
++
++bool llama_context::mtp_dev_greedy_set_mode(bool active) {
++    if (active) {
++        if (mtp_greedy_lanes.empty()) {
++            return false;
++        }
++        for (auto & lane : mtp_greedy_lanes) {
++            lane.launched = false;
++        }
++        mtp_dev_greedy_active = true;
++        mtp_greedy_launched   = false;
++        return true;
++    }
++    mtp_dev_greedy_active = false;
++    for (auto & lane : mtp_greedy_lanes) {
++        lane.launched = false;
++    }
++    return true;
++}
++
++// MTP-CHAIN Ph1: launch the exact greedy argmax kernel for this ubatch's single logits row (its mapped
++// result is polled by mtp_dev_greedy_poll).  False when the fast path does not apply to this ubatch, the
++// logits are not on the greedy device, or the launch failed.  The upper vocabulary bound keeps the
++// kernel's int32 block / column arithmetic (MTP_GREEDY_MAX_BLOCKS * MTP_GREEDY_BLOCK_SIZE) overflow-free.
++// Under `-sm tensor` the row is split along the vocabulary across the simple devices of the Meta
++// backend: one kernel per slice, launched on the exact stream that produced that slice, with the
++// slice's global column base; mtp_dev_greedy_poll merges the lane results on the host.
++bool llama_context::mtp_dev_greedy_try_launch(ggml_tensor * t_logits, ggml_backend_sched_t sched_x, bool active) {
++    if (!active || t_logits == nullptr || n_outputs != 1 ||
++        t_logits->type != GGML_TYPE_F32 || t_logits->ne[0] <= 0 ||
++        t_logits->ne[0] > INT32_MAX - 16384) {
++        return false;
++    }
++    ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched_x, t_logits);
++    if (backend_res == nullptr || ggml_backend_get_device(backend_res) != mtp_greedy_dev) {
++        return false;
++    }
++    uint32_t next_seq = mtp_greedy_seq + 1u;
++    if (next_seq == 0u) {
++        next_seq = 1u;
++    }
++
++    for (auto & lane : mtp_greedy_lanes) {
++        lane.launched = false;
++    }
++
++    if (!ggml_backend_dev_is_meta(mtp_greedy_dev)) {
++        // single device (1x / -sm layer): one lane over the whole row on its own stream
++        if (mtp_greedy_lanes.size() != 1) {
++            return false;
++        }
++        mtp_greedy_lane & lane = mtp_greedy_lanes[0];
++        if (lane.handle == nullptr || lane.launch_fn == nullptr) {
++            return false;
++        }
++        if (!lane.launch_fn(backend_res, lane.handle, (const float *) t_logits->data, 0,
++                (int32_t) t_logits->ne[0], next_seq)) {
++            return false;
++        }
++        lane.backend  = backend_res;
++        lane.launched = true;
++        mtp_greedy_seq      = next_seq;
++        mtp_greedy_launched = true;
++        return true;
++    }
++
++    // `-sm tensor`: the logits row is a single [n_vocab, 1] F32 tensor in a Meta buffer.  Build the
++    // lane layout from the same split plan the host readback uses, then launch one kernel per
++    // simple-device slice with its global column base.
++    if (t_logits->view_src != nullptr || !ggml_is_contiguous(t_logits) ||
++            ggml_nrows(t_logits) != 1 || t_logits->buffer == nullptr) {
++        return false;
++    }
++    const size_t nbytes = ggml_nbytes(t_logits);
++    size_t n_pieces = 0;
++    if (!ggml_backend_buffer_get_tensor_split_plan(t_logits->buffer, t_logits, 0, nbytes, nullptr, &n_pieces) ||
++            n_pieces == 0 || n_pieces > MTP_GREEDY_MAX_LANES) {
++        return false;
++    }
++    ggml_backend_split_piece raw_pieces[MTP_GREEDY_MAX_LANES];
++    size_t cap = n_pieces;
++    if (!ggml_backend_buffer_get_tensor_split_plan(t_logits->buffer, t_logits, 0, nbytes, raw_pieces, &cap) ||
++            cap != n_pieces) {
++        return false;
++    }
++    mtp_greedy_split_piece pieces[MTP_GREEDY_MAX_LANES];
++    for (size_t i = 0; i < n_pieces; ++i) {
++        pieces[i].device   = raw_pieces[i].device;
++        pieces[i].dst_off  = raw_pieces[i].dst_off;
++        pieces[i].size     = raw_pieces[i].size;
++        pieces[i].n_rows   = raw_pieces[i].n_rows;
++        pieces[i].mirrored = raw_pieces[i].mirrored;
++    }
++    mtp_greedy_lane_span spans[MTP_GREEDY_MAX_LANES];
++    size_t n_spans = 0;
++    if (!mtp_greedy_lane_spans(pieces, n_pieces, (int64_t) t_logits->ne[0], (int64_t) ggml_nrows(t_logits),
++            spans, MTP_GREEDY_MAX_LANES, &n_spans) || n_spans == 0) {
++        return false;
++    }
++
++    struct launch_lane {
++        mtp_greedy_lane * lane;
++        ggml_backend_t    backend;
++        const float *     logits;
++        int32_t           col_base;
++        int32_t           ncols;
++    };
++    launch_lane plan[MTP_GREEDY_MAX_LANES];
++
++    for (size_t i = 0; i < n_spans; ++i) {
++        const mtp_greedy_lane_span & span = spans[i];
++        if (span.device < 0 || (size_t) span.device >= mtp_greedy_lanes.size()) {
++            return false;
++        }
++        ggml_backend_t     simple_bk = nullptr;
++        const ggml_tensor * simple_t = nullptr;
++        if (!ggml_backend_meta_split_reader(backend_res, t_logits, (size_t) span.device, &simple_bk, &simple_t) ||
++                simple_bk == nullptr || simple_t == nullptr) {
++            return false;
++        }
++        mtp_greedy_lane & lane = mtp_greedy_lanes[(size_t) span.device];
++        if (lane.dev == nullptr || ggml_backend_get_device(simple_bk) != lane.dev) {
++            return false;
++        }
++        if (simple_t->type != GGML_TYPE_F32 || simple_t->data == nullptr ||
++                simple_t->ne[0] != span.ncols || ggml_nrows(simple_t) != 1 || !ggml_is_contiguous(simple_t)) {
++            return false;
++        }
++        if (lane.handle == nullptr) {
++            if (lane.alloc_fn == nullptr) {
++                return false;
++            }
++            void * host_slot = nullptr;
++            void * handle = lane.alloc_fn(simple_bk, &host_slot);
++            if (handle == nullptr || host_slot == nullptr) {
++                if (handle != nullptr && lane.free_fn != nullptr) {
++                    lane.free_fn(handle);
++                }
++                return false;
++            }
++            lane.backend   = simple_bk;
++            lane.handle    = handle;
++            lane.host_slot = host_slot;
++        }
++        plan[i] = { &lane, simple_bk, (const float *) simple_t->data, span.col_base, span.ncols };
++    }
++
++    // From here on the sequence is consumed: advance it even when a launch fails so a partially
++    // launched round can never make the next poll accept a stale slot.
++    mtp_greedy_seq = next_seq;
++
++    bool all_launched = true;
++    for (size_t i = 0; i < n_spans; ++i) {
++        mtp_greedy_lane & lane = *plan[i].lane;
++        if (!all_launched || !lane.launch_fn(plan[i].backend, lane.handle, plan[i].logits,
++                plan[i].col_base, plan[i].ncols, next_seq)) {
++            all_launched = false;
++            continue;
++        }
++        lane.backend  = plan[i].backend;
++        lane.launched = true;
++    }
++    if (!all_launched) {
++        for (auto & lane : mtp_greedy_lanes) {
++            lane.launched = false;
++        }
++        return false;
++    }
++    mtp_greedy_launched = true;
++    return true;
++}
++
++// MTP-CHAIN Ph1 / P2-1: samplers were skipped for the fast greedy path but its launch did not run.
++// Force the raw-logits readback and neutralize stale backend-sampling rows so CPU sampling never
++// reads old data.  Returns true when the caller must read logits back (force_raw_logits).
++bool llama_context::mtp_dev_greedy_fallback_arm(ggml_tensor * t_logits, int64_t n_outputs_prev) {
++    if (!mtp_greedy_samplers_skipped || mtp_greedy_launched || t_logits == nullptr || n_outputs <= 0) {
++        return false;
++    }
++    if (!mtp_greedy_fallback_warned) {
++        mtp_greedy_fallback_warned = true;
++        LLAMA_LOG_WARN("%s: MTP-CHAIN Ph1 skipped backend samplers but fast greedy launch was unavailable; "
++                       "falling back to raw logits readback\n", __func__);
++    }
++    if (sampling.sampled.has_data()) {
++        for (int64_t r = 0; r < n_outputs && n_outputs_prev + r < (int64_t) sampling.sampled.size; ++r) {
++            sampling.sampled.data[n_outputs_prev + r] = LLAMA_TOKEN_NULL;
++        }
++    }
++    for (int64_t r = 0; r < n_outputs; ++r) {
++        const size_t idx_row = (size_t) (n_outputs_prev + r);
++        if (idx_row < sampling.logits_count.size())     { sampling.logits_count[idx_row]     = 0; }
++        if (idx_row < sampling.probs_count.size())      { sampling.probs_count[idx_row]      = 0; }
++        if (idx_row < sampling.candidates_count.size()) { sampling.candidates_count[idx_row] = 0; }
++    }
++    return true;
++}
++
++bool llama_context::mtp_dev_greedy_poll(int32_t * out_id, float * out_p_top1) {
++    if (!mtp_greedy_launched || mtp_greedy_lanes.empty() || out_id == nullptr || out_p_top1 == nullptr) {
++        return false;
++    }
++    mtp_greedy_launched = false;
++
++    const uint32_t expected_seq = mtp_greedy_seq;
++
++    auto slot_of = [](const mtp_greedy_lane & lane) -> const struct mtp_greedy_host_slot * {
++        return static_cast<const struct mtp_greedy_host_slot *>(lane.host_slot);
++    };
++    auto lane_done = [&](const mtp_greedy_lane & lane) -> bool {
++        if (!lane.launched) {
++            return true;
++        }
++        const auto * slot = slot_of(lane);
++        return slot != nullptr && slot->seq == expected_seq;
++    };
++    auto all_done = [&]() -> bool {
++        for (const auto & lane : mtp_greedy_lanes) {
++            if (!lane_done(lane)) {
++                return false;
++            }
++        }
++        return true;
++    };
++
++    const auto t_start = std::chrono::steady_clock::now();
++    bool kicked = false;
++    constexpr int CHECK_EVERY = 2048;
++    constexpr auto KICK_AFTER = std::chrono::milliseconds(1);
++    constexpr auto SYNC_AFTER = std::chrono::milliseconds(5);
++    int iters = 0;
++    while (!all_done()) {
++#if defined(__x86_64__) || defined(_M_X64)
++        _mm_pause();
++#elif defined(__aarch64__)
++        asm volatile("yield");
++#endif
++        if ((++iters & (CHECK_EVERY - 1)) == 0) {
++            const auto elapsed = std::chrono::steady_clock::now() - t_start;
++            if (!kicked && elapsed >= KICK_AFTER) {
++                kicked = true;
++                for (const auto & lane : mtp_greedy_lanes) {
++                    if (lane.launched && lane.flush_fn != nullptr && lane.backend != nullptr && lane.handle != nullptr) {
++                        lane.flush_fn(lane.backend, lane.handle);
++                    }
++                }
++            }
++            if (elapsed >= SYNC_AFTER) {
++                break;
++            }
++        }
++    }
++
++    if (!all_done()) {
++        // Safety net for unusual driver/WDDM latency spikes (5 ms cap instead of 160 ms spin).
++        synchronize();
++        if (!all_done()) {
++            return false;
++        }
++    }
++
++    std::atomic_thread_fence(std::memory_order_acquire);
++
++    mtp_greedy_acc results[MTP_GREEDY_MAX_LANES];
++    size_t n_results = 0;
++    for (const auto & lane : mtp_greedy_lanes) {
++        if (!lane.launched) {
++            continue;
++        }
++        const auto * slot = slot_of(lane);
++        if (slot == nullptr) {
++            return false;
++        }
++        mtp_greedy_acc a;
++        a.max_val = (float) slot->max_val;
++        a.best_id = (int32_t) slot->id;
++        a.any_bad = (int32_t) slot->any_bad;
++        results[n_results++] = a;
++    }
++    if (n_results == 0 || n_results > MTP_GREEDY_MAX_LANES) {
++        return false;
++    }
++    for (auto & lane : mtp_greedy_lanes) {
++        lane.launched = false;
++    }
++    mtp_greedy_merge_lanes(results, n_results, out_id, out_p_top1);
++    return true;
++}
++
++bool llama_context::mtp_dev_greedy_fallback_topk(int32_t row, int32_t k, llama_token * out_id, float * out_p_top1) {
++    if (out_id == nullptr || out_p_top1 == nullptr || row < 0 || k <= 0) {
++        return false;
++    }
++    synchronize();
++
++    const int32_t n_vocab = (int32_t) model.vocab.n_tokens();
++    if (n_vocab <= 0) {
++        return false;
++    }
++
++    const float * logits_row = nullptr;
++    if (gf_res_prev_active != nullptr && gf_res_prev_active->get_logits() != nullptr) {
++        ggml_tensor * t_logits = gf_res_prev_active->get_logits();
++        if (t_logits->type == GGML_TYPE_F32 && t_logits->ne[0] == n_vocab && row < ggml_nrows(t_logits)) {
++            mtp_greedy_fallback_buf.resize((size_t) n_vocab);
++            ggml_backend_tensor_get(t_logits, mtp_greedy_fallback_buf.data(),
++                    (size_t) row * (size_t) t_logits->nb[1], (size_t) n_vocab * sizeof(float));
++            logits_row = mtp_greedy_fallback_buf.data();
++        }
++    }
++    if (logits_row == nullptr) {
++        logits_row = get_logits_ith(row);
++    }
++    if (logits_row == nullptr) {
++        return false;
++    }
++
++    // Match llama_sampler_greedy_apply exactly (strict lowest token_id on ties; NaN at idx 0 stays 0).
++    // Only invoked for NaN/+Inf/-Inf-only fallback when p_min <= 0.0f, so no top-k partial_sort is needed.
++    int32_t best_id = 0;
++    float   best_l  = logits_row[0];
++    for (int32_t j = 1; j < n_vocab; ++j) {
++        if (logits_row[j] > best_l) {
++            best_l  = logits_row[j];
++            best_id = j;
++        }
++    }
++
++    *out_id     = best_id;
++    *out_p_top1 = 1.0f;
++    return true;
++}
++
+ bool llama_context::set_ctx_state_src(llama_context * ctx_src) {
+     if (cparams.ctx_state_src != ctx_src) {
+         sched_need_reserve = true;
+@@ -4325,7 +4759,17 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+     const bool output_all   = cparams.embeddings;
+     // non-causal attention needs the whole sequence in one ubatch
+     const bool embd_all     = output_all || !cparams.causal_attn;
+-    const bool has_samplers = !sampling.samplers.empty();
++    bool use_mtp_dev_greedy = mtp_dev_greedy_active && !mtp_greedy_lanes.empty();
++    if (use_mtp_dev_greedy) {
++        size_t n_out_inp = 0;
++        for (const auto & tok : batch_inp.tokens) {
++            n_out_inp += (output_all || tok.output) ? 1 : 0;
++        }
++        use_mtp_dev_greedy = (n_out_inp == 1);
++    }
++    mtp_greedy_launched         = false;
++    mtp_greedy_samplers_skipped = use_mtp_dev_greedy;
++    const bool has_samplers     = !sampling.samplers.empty() && !use_mtp_dev_greedy;
+ 
+     const uint32_t n_seq_max = cparams.kv_unified ? LLAMA_MAX_SEQ : cparams.n_seq_max;
+ 
+@@ -4523,8 +4967,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+     };
+ 
+     // start a new sampling transaction for this logical batch
+-    for (const auto & entry : sampling.samplers) {
+-        llama_sampler_backend_begin(entry.second);
++    if (has_samplers) {
++        for (const auto & entry : sampling.samplers) {
++            llama_sampler_backend_begin(entry.second);
++        }
+     }
+ 
+     int64_t n_outputs_prev = 0;
+@@ -4654,8 +5100,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+ 
+         auto * t_embd_span = cparams.embeddings && ub.span ? res->get_embd_span() : nullptr;
+ 
++        // MTP-CHAIN Ph1: single-pass exact 0-ULP greedy argmax into mapped memory (WDDM-flushed)
++        mtp_dev_greedy_try_launch(t_logits, sched_x, use_mtp_dev_greedy);
++        // P2-1: samplers were skipped for fast greedy but the launch did not run -> raw logits.
++        const bool force_raw_logits = mtp_dev_greedy_fallback_arm(t_logits, n_outputs_prev);
++
+         // extract logits
+-        if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ub, sampling.samplers)) {
++        if (!mtp_greedy_launched && logits.data && t_logits && n_outputs > 0 &&
++                (force_raw_logits || needs_raw_logits(ub, sampling.samplers))) {
+             ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched_x, t_logits);
+             GGML_ASSERT(backend_res != nullptr);
+             GGML_ASSERT(logits.data != nullptr);
+@@ -4805,7 +5257,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+         // it no longer exists, and syncing the device once per ubatch would serialize a multi-ubatch prefill) -
+         // except for an embedding ubatch, which fills the host rows the draft reads.
+         if (has_next && readback_sync && (n_outputs > 0 || layer_inp_read || nextn_read)) {
+-            sync_readback(t_logits, sched_x);
++            if (!mtp_greedy_launched) {
++                sync_readback(t_logits, sched_x);
++            }
+             sync_readback(t_embd, sched_x);
+             if (!write_h_nextn_draft) {
+                 sync_readback(t_h_nextn, sched_x);
+@@ -4950,8 +5404,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+ 
+         auto * t_embd_span = cparams.embeddings && ubatch.span ? res->get_embd_span() : nullptr;
+ 
++        // MTP-CHAIN Ph1: single-pass exact 0-ULP greedy argmax into mapped memory (WDDM-flushed)
++        mtp_dev_greedy_try_launch(t_logits, sched.get(), use_mtp_dev_greedy);
++        // P2-1: samplers were skipped for fast greedy but the launch did not run -> raw logits.
++        const bool force_raw_logits = mtp_dev_greedy_fallback_arm(t_logits, n_outputs_prev);
++
+         // extract logits
+-        if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
++        if (!mtp_greedy_launched && logits.data && t_logits && n_outputs > 0 &&
++                (force_raw_logits || needs_raw_logits(ubatch, sampling.samplers))) {
+             ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
+             GGML_ASSERT(backend_res != nullptr);
+             GGML_ASSERT(logits.data != nullptr);
+@@ -5816,6 +6276,8 @@ llm_graph_params llama_context::graph_params(
+                             (int) ubatch.pos[0], (int) ubatch.pos[ubatch.n_tokens - 1]);
+         }
+     }
++    static const std::map<llama_seq_id, llama_sampler *> empty_samplers;
++    const bool skip_samplers = mtp_greedy_samplers_skipped && n_outputs == 1;
+     return {
+         /*.model       =*/ &model,
+         /*.cparams     =*/ cparams,
+@@ -5837,7 +6299,7 @@ llm_graph_params llama_context::graph_params(
+         /*.h_nextn_draft_n_seq =*/ (int32_t) cparams.n_seq_max,
+         /*.nextn_tail_skip     =*/ skip_nextn_tail,
+         /*.w_scales    =*/ &model.w_scales,
+-        /*.samplers    =*/ sampling.samplers,
++        /*.samplers    =*/ skip_samplers ? empty_samplers : sampling.samplers,
+         /*.mtp_draft   =*/ mtp_draft_full ? nullptr : mtp_draft.get(),
+         /*.n_outputs   =*/ n_outputs,
+         /*.cb          =*/ graph_get_cb(),
+@@ -8979,6 +9441,22 @@ bool llama_mtp_draft_dev_h_set_mode(llama_context * ctx, bool active, int32_t wr
+     return ctx != nullptr && ctx->mtp_draft_dev_h_set_mode(active, write_slot);
+ }
+ 
++bool llama_mtp_dev_greedy_init(llama_context * ctx, bool enable) {
++    return ctx != nullptr && ctx->mtp_dev_greedy_init(enable);
++}
++
++bool llama_mtp_dev_greedy_set_mode(llama_context * ctx, bool active) {
++    return ctx != nullptr && ctx->mtp_dev_greedy_set_mode(active);
++}
++
++bool llama_mtp_dev_greedy_poll(llama_context * ctx, int32_t * out_id, float * out_p_top1) {
++    return ctx != nullptr && ctx->mtp_dev_greedy_poll(out_id, out_p_top1);
++}
++
++bool llama_mtp_dev_greedy_fallback_topk(llama_context * ctx, int32_t row, int32_t k, llama_token * out_id, float * out_p_top1) {
++    return ctx != nullptr && ctx->mtp_dev_greedy_fallback_topk(row, k, out_id, out_p_top1);
++}
++
+ bool llama_set_embeddings_layer_inp_attn(llama_context * ctx, bool value) {
+     return ctx->set_embeddings_layer_inp_attn(value);
+ }
+diff --git a/src/llama-context.h b/src/llama-context.h
+index e94523e7d..dd0e8d8dd 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -152,6 +152,14 @@ struct llama_context {
+     bool mtp_draft_dev_h_set_rows(int64_t row0, int64_t n_rows, const float * data);
+     bool mtp_draft_dev_h_set_mode(bool active, int32_t write_slot);
+ 
++    // MTP-CHAIN Phase 1: exact 0-ULP greedy device argmax + WDDM-flushed mapped-memory poll
++    bool mtp_dev_greedy_init(bool enable);
++    bool mtp_dev_greedy_set_mode(bool active);
++    bool mtp_dev_greedy_poll(int32_t * out_id, float * out_p_top1);
++    bool mtp_dev_greedy_fallback_topk(int32_t row, int32_t k, llama_token * out_id, float * out_p_top1);
++    bool mtp_dev_greedy_try_launch(ggml_tensor * t_logits, ggml_backend_sched_t sched_x, bool active);
++    bool mtp_dev_greedy_fallback_arm(ggml_tensor * t_logits, int64_t n_outputs_prev);
++
+     // state rows read from the h_nextn device buffer of ctx_src, see llama_set_ctx_state_src()
+     bool set_ctx_state_src(llama_context * ctx_src);
+     bool supports_state_row() const;
+@@ -744,6 +752,29 @@ private:
+     bool                    h_nextn_draft_active     = false;
+     int32_t                 h_nextn_draft_write_slot = 0;
+ 
++    // MTP-CHAIN Phase 1: exact 0-ULP greedy device argmax mapped-memory poll state
++    // One lane per CUDA/HIP stream: a single device is one lane over the whole row; `-sm tensor`
++    // is one lane per simple device (each scans its own vocabulary slice of the Meta logits row).
++    struct mtp_greedy_lane {
++        ggml_backend_t     backend   = nullptr; // backend whose stream carries this lane's kernel
++        ggml_backend_dev_t dev       = nullptr; // its device
++        void * (* alloc_fn)(ggml_backend_t, void **) = nullptr;
++        void   (* free_fn)(void *)                   = nullptr;
++        bool   (* launch_fn)(ggml_backend_t, void *, const float *, int32_t, int32_t, uint32_t) = nullptr;
++        void   (* flush_fn)(ggml_backend_t, void *)  = nullptr;
++        void * handle    = nullptr;
++        void * host_slot = nullptr;
++        bool   launched  = false;
++    };
++    std::vector<mtp_greedy_lane> mtp_greedy_lanes;
++    ggml_backend_dev_t      mtp_greedy_dev       = nullptr;
++    uint32_t                mtp_greedy_seq       = 0;
++    bool                    mtp_dev_greedy_active            = false;
++    bool                    mtp_greedy_launched              = false;
++    bool                    mtp_greedy_samplers_skipped      = false;
++    bool                    mtp_greedy_fallback_warned       = false;
++    std::vector<float>      mtp_greedy_fallback_buf;
++
+     // keep copies of the per-sequence memory on the device
+     std::map<llama_seq_id, llama_memory_buffers> mem_storage;
+ 
+diff --git a/src/llama-ext.h b/src/llama-ext.h
+index dd4ab8cee..474eaf791 100644
+--- a/src/llama-ext.h
++++ b/src/llama-ext.h
+@@ -253,6 +253,13 @@ LLAMA_API bool llama_mtp_draft_dev_h_init(struct llama_context * ctx, bool enabl
+ LLAMA_API bool llama_mtp_draft_dev_h_same_device(const struct llama_context * ctx_dft, const struct llama_context * ctx_tgt);
+ LLAMA_API bool llama_mtp_draft_dev_h_set_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, const float * data);
+ LLAMA_API bool llama_mtp_draft_dev_h_set_mode(struct llama_context * ctx, bool active, int32_t write_slot);
++
++// Exact 0-ULP greedy device argmax + WDDM-flushed mapped-memory poll for MTP draft steps
++// (MTP-CHAIN Phase 1). Active only when p_min <= 0.0f; bypasses top_k_radix_cuda on single-row greedy steps.
++LLAMA_API bool llama_mtp_dev_greedy_init(struct llama_context * ctx, bool enable);
++LLAMA_API bool llama_mtp_dev_greedy_set_mode(struct llama_context * ctx, bool active);
++LLAMA_API bool llama_mtp_dev_greedy_poll(struct llama_context * ctx, int32_t * out_id, float * out_p_top1);
++LLAMA_API bool llama_mtp_dev_greedy_fallback_topk(struct llama_context * ctx, int32_t row, int32_t k, llama_token * out_id, float * out_p_top1);
+ // span id of an entry, 0 (default) = no span
+ // a span is one run of entries in one sequence, a batch with spans must fit in one ubatch
+ // with mean, cls or last pooling, each span is pooled instead of each sequence
+diff --git a/src/llama-mtp-helpers.h b/src/llama-mtp-helpers.h
+index 8308f579f..97d890a77 100644
+--- a/src/llama-mtp-helpers.h
++++ b/src/llama-mtp-helpers.h
+@@ -51,3 +51,192 @@ static inline bool mtp_draft_dev_h_eligible(
+         bool buf_ready) {
+     return env_enabled && !chain_heads && !is_mem_shared && same_device && buf_ready;
+ }
++
++// Pure C++ helpers for MTP-CHAIN Phase 1 exact 0-ULP greedy device argmax + WDDM-flushed mapped poll.
++// Active only when p_min <= 0.0f so zero expf/softmax work or top_k partial_sort is needed.
++
++// Layout shared with ggml/src/ggml-cuda/mtp-greedy.cu (16 bytes, mapped pinned host memory).
++// One slot per launch lane: a single-device launch has one lane over the whole vocabulary; a
++// `-sm tensor` launch has one lane per simple device, each scanning its own vocabulary slice with
++// `id` holding the GLOBAL token id.  The kernel writes the raw lane result (no finalize); the host
++// merges the lanes with `mtp_greedy_merge_lanes()` (strict lowest-global-id tie-break).
++struct mtp_greedy_host_slot {
++    volatile int32_t  id;       // best token id (global), -1 if none
++    volatile float    max_val;  // best raw logit value
++    volatile uint32_t seq;      // publication sequence
++    volatile uint32_t any_bad;  // 1 if a NaN or +Inf was seen
++};
++static_assert(sizeof(mtp_greedy_host_slot) == 16, "mtp_greedy_host_slot must be 16 bytes");
++static_assert(offsetof(mtp_greedy_host_slot, id)      == 0,  "id offset mismatch");
++static_assert(offsetof(mtp_greedy_host_slot, max_val) == 4,  "max_val offset mismatch");
++static_assert(offsetof(mtp_greedy_host_slot, seq)     == 8,  "seq offset mismatch");
++static_assert(offsetof(mtp_greedy_host_slot, any_bad) == 12, "any_bad offset mismatch");
++
++struct mtp_greedy_acc {
++    float   max_val;
++    int32_t best_id;
++    int32_t any_bad; // 1 if NaN or +infinity encountered
++};
++
++static inline mtp_greedy_acc mtp_greedy_acc_init() {
++    mtp_greedy_acc a;
++    a.max_val = -INFINITY;
++    a.best_id = -1;
++    a.any_bad = 0;
++    return a;
++}
++
++static inline void mtp_greedy_acc_update(mtp_greedy_acc & a, float val, int32_t idx) {
++    if (std::isnan(val) || val == INFINITY) {
++        a.any_bad = 1;
++        return;
++    }
++    if (a.best_id < 0 || val > a.max_val || (val == a.max_val && idx < a.best_id)) {
++        a.max_val = val;
++        a.best_id = idx;
++    }
++}
++
++static inline mtp_greedy_acc mtp_greedy_acc_merge(const mtp_greedy_acc & a, const mtp_greedy_acc & b) {
++    if (a.best_id < 0) {
++        mtp_greedy_acc r = b;
++        r.any_bad |= a.any_bad;
++        return r;
++    }
++    if (b.best_id < 0) {
++        mtp_greedy_acc r = a;
++        r.any_bad |= b.any_bad;
++        return r;
++    }
++    mtp_greedy_acc r;
++    r.any_bad = a.any_bad | b.any_bad;
++    if (b.max_val > a.max_val || (b.max_val == a.max_val && b.best_id < a.best_id)) {
++        r.max_val = b.max_val;
++        r.best_id = b.best_id;
++    } else {
++        r.max_val = a.max_val;
++        r.best_id = a.best_id;
++    }
++    return r;
++}
++
++static inline void mtp_greedy_finalize(const mtp_greedy_acc & a, int32_t * out_id, float * out_p_top1) {
++    const bool valid = a.any_bad == 0 && a.best_id >= 0 && std::isfinite(a.max_val);
++    if (valid) {
++        *out_id     = a.best_id;
++        *out_p_top1 = 1.0f;
++    } else {
++        *out_id     = -1;
++        *out_p_top1 = 0.0f;
++    }
++}
++
++// Maximum number of greedy argmax lanes: one per simple device of a `-sm tensor` split.
++static constexpr size_t MTP_GREEDY_MAX_LANES = 16;
++
++// One piece of the Meta split plan of the logits tensor (the same geometry the host readback uses).
++struct mtp_greedy_split_piece {
++    int32_t  device;
++    uint64_t dst_off;   // byte offset inside the full logits row
++    uint64_t size;      // slice byte length
++    uint64_t n_rows;
++    bool     mirrored;
++};
++
++// One greedy lane's geometry: this device's slice covers the global token ids [col_base, col_base+ncols).
++struct mtp_greedy_lane_span {
++    int32_t device;
++    int32_t col_base;
++    int32_t ncols;
++};
++
++// Map the split plan of a single-row F32 logits tensor [n_vocab, 1] onto greedy lanes:
++//   - a MIRRORED tensor is one lane over the whole row on its named device;
++//   - a plain split is one lane per device piece, in ascending order and covering [0, n_vocab)
++//     exactly (no gap, no overlap; `col_base` is the global token id the lane starts at).
++// Returns false (caller keeps the raw-logits fallback) when the geometry is not a clean single-row
++// coverage: n_rows != 1, a gap/overlap, a non-4-byte-aligned window, > lanes_max lanes, or a
++// vocabulary outside the int32 column bound the kernel works in.
++static inline bool mtp_greedy_lane_spans(
++        const mtp_greedy_split_piece * pieces, size_t n_pieces,
++        int64_t n_vocab, int64_t n_rows,
++        mtp_greedy_lane_span * lanes, size_t lanes_max, size_t * out_n_lanes) {
++    if (n_vocab <= 0 || n_rows != 1 || pieces == nullptr || n_pieces == 0 || lanes == nullptr ||
++            out_n_lanes == nullptr || n_vocab > (int64_t) INT32_MAX - 16384) {
++        return false;
++    }
++    *out_n_lanes = 0;
++    if (n_pieces == 1 && pieces[0].mirrored) {
++        if (pieces[0].n_rows != 1 || pieces[0].size != (uint64_t) n_vocab * sizeof(float)) {
++            return false;
++        }
++        lanes[0] = { pieces[0].device, 0, (int32_t) n_vocab };
++        *out_n_lanes = 1;
++        return true;
++    }
++    if (n_pieces > lanes_max) {
++        return false;
++    }
++    int64_t next_col = 0;
++    for (size_t i = 0; i < n_pieces; ++i) {
++        const mtp_greedy_split_piece & p = pieces[i];
++        if (p.mirrored || p.n_rows != 1 || p.device < 0) {
++            return false;
++        }
++        if (p.size == 0 || p.size % sizeof(float) != 0 || p.dst_off % sizeof(float) != 0) {
++            return false;
++        }
++        const int64_t col_base = (int64_t) (p.dst_off / sizeof(float));
++        const int64_t ncols    = (int64_t) (p.size / sizeof(float));
++        if (col_base != next_col || col_base + ncols > n_vocab || ncols > (int64_t) INT32_MAX - 16384) {
++            return false;
++        }
++        lanes[i] = { p.device, (int32_t) col_base, (int32_t) ncols };
++        next_col = col_base + ncols;
++    }
++    if (next_col != n_vocab) {
++        return false;
++    }
++    *out_n_lanes = n_pieces;
++    return true;
++}
++
++// Merge per-lane exact greedy results and finalize with the single-device validity rule: valid
++// only when no lane saw NaN/+Inf, some lane found a token, and the max is finite; else id = -1 /
++// p_top1 = 0 (host fallback).  `mtp_greedy_acc_merge` keeps the strict lowest-id tie-break, so a
++// partitioned vocabulary gives the exact same 0-ULP result as one pass over the full row.
++static inline void mtp_greedy_merge_lanes(
++        const mtp_greedy_acc * lanes, size_t n_lanes,
++        int32_t * out_id, float * out_p_top1) {
++    mtp_greedy_acc total = mtp_greedy_acc_init();
++    for (size_t i = 0; i < n_lanes; ++i) {
++        total = mtp_greedy_acc_merge(total, lanes[i]);
++    }
++    mtp_greedy_finalize(total, out_id, out_p_top1);
++}
++
++// Guard against invalid/NaN/Inf fast-greedy results or unexpected positive p_min.
++static inline bool mtp_dev_greedy_needs_fallback(int32_t id, float p_top1, float p_min) {
++    if (id < 0 || !std::isfinite(p_top1) || p_top1 < 0.0f || p_top1 > 1.0f + 1e-4f) {
++        return true;
++    }
++    if (p_min > 0.0f && p_top1 < p_min + 1e-4f) {
++        return true;
++    }
++    return false;
++}
++
++static inline bool mtp_dev_greedy_eligible(
++        bool env_enabled,
++        bool chain_heads,
++        bool is_mem_shared,
++        int32_t n_drafting,
++        bool has_result_q,
++        float temp,
++        float p_min,
++        bool has_sampler_constraints,
++        bool ready) {
++    return env_enabled && !chain_heads && !is_mem_shared &&
++           n_drafting == 1 && !has_result_q && !(temp > 0.0f) &&
++           p_min <= 0.0f && !has_sampler_constraints && ready;
++}
+-- 
+2.55.0.windows.5
+
