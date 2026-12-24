@@ -1,0 +1,277 @@
+From 3ba3920d763be47a6a9acc8be0eb4306b75ec94c Mon Sep 17 00:00:00 2001
+From: yikuaier <445078388@qq.com>
+Date: Wed, 23 Dec 2026 18:49:26 +0800
+Subject: [PATCH] ggml-sched : merge prefill MoE up+gate splits to unlock WMMA
+ SwiGLU fusion
+
+Under -cmoe, ggml_backend_sched_split_graph only grouped same-layer MUL_MAT_ID ops inside the decode/verify cache band (T <= 16), splitting every prefill up/gate/down op into separate child graphs (144 splits) so ggml_cuda_mul_mat_q_pair_try_fuse never fired (pair=0/0).
+
+Extract the routed host-weight split decision into ggml-sched-moe-merge-plan.h and merge same-layer prefill up+gate pairs sharing both activation input (src1) and routing ids (src2) while:
+- keeping down (different src1 = SwiGLU output) in its own split to avoid tripling overflow staging VRAM or shifting split counts mid-run;
+- preserving PR #186 staged_here duplicate-weight splitting and Issue #129 ids-computed-in-split splitting;
+- guarding ggml_backend_meta_stage_input against reusing an in-flight pending ring slot when stage_n_slots == 1;
+- providing opt-out kill switch GGML_SCHED_PREFILL_MOE_MERGE=0 (default ON).
+
+The kill switch is checked ahead of the Issue #129 early return in the prefill band, so GGML_SCHED_PREFILL_MOE_MERGE=0 returns {true, -1} for every prefill host weight (the exact pre-patch decision, next_moe_layer included).
+---
+ ggml/src/ggml-backend-meta.cpp       |   8 ++
+ ggml/src/ggml-backend.cpp            | 107 ++++++++++++++++++++-------
+ ggml/src/ggml-sched-moe-merge-plan.h |  77 +++++++++++++++++++
+ 3 files changed, 167 insertions(+), 25 deletions(-)
+ create mode 100644 ggml/src/ggml-sched-moe-merge-plan.h
+
+diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
+index 82031c6b0..6037702ff 100644
+--- a/ggml/src/ggml-backend-meta.cpp
++++ b/ggml/src/ggml-backend-meta.cpp
+@@ -4240,6 +4240,14 @@ static bool ggml_backend_meta_stage_input(ggml_backend_t backend, ggml_tensor *
+     }
+ 
+     const int slot = backend_ctx->stage_slot_next;
++    // A merged split can carry multiple host-weight inputs (e.g., prefill up+gate). Never reuse a ring
++    // slot already claimed by an earlier pending entry in this same split (e.g., when stage_n_slots == 1),
++    // which would overwrite the earlier input before `graph_compute` drains `stage_pending`.
++    for (const auto & pend : backend_ctx->stage_pending) {
++        if (pend.slot == slot) {
++            return false;
++        }
++    }
+     backend_ctx->stage_slot_next = (backend_ctx->stage_slot_next + 1) % backend_ctx->stage_n_slots;
+ 
+     // Reserve every device's ring slot before anything is uploaded: a ring that cannot hold its chunk
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index c587bc8a5..ef028c2e2 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -12,6 +12,7 @@
+ #include "ggml-backend-impl.h"
+ #include "ggml-alloc.h"
+ #include "ggml-impl.h"
++#include "ggml-sched-moe-merge-plan.h"
+ 
+ #include <assert.h>
+ #include <limits.h>
+@@ -2104,6 +2105,18 @@ static void ggml_backend_sched_set_if_supported(ggml_backend_sched_t sched, stru
+ // wip/moe-expert-cache: the layer index a weight tensor belongs to, parsed from its `blk.<N>.` name.
+ // Used only to find which device OWNS a layer when deciding where a host-weight op should run.
+ 
++// Prefill routed MoE up+gate pair merge (default on): merges same-layer prefill `MUL_MAT_ID`
++// up+gate pairs sharing activation input and routing ids into one split so backend fused
++// gate+up+SwiGLU kernels (`ggml_cuda_mul_mat_q_pair_try_fuse`) can fire under `-cmoe`.
++// `GGML_SCHED_PREFILL_MOE_MERGE=0` restores legacy per-op prefill splitting for A/B and bisection.
++static bool sched_prefill_moe_merge(void) {
++    static const bool on = [] {
++        const char * e = GGML_ENV_STR("GGML_SCHED_PREFILL_MOE_MERGE");
++        return e == nullptr || e[0] == '\0' || atoi(e) != 0;
++    }();
++    return on;
++}
++
+ // The MoE expert cache's decode/verify band on `backend`: routed MUL_MAT_ID batches up to this many tokens are
+ // taken over by the cache instead of the ids readback + used-expert copy.  The backend owns the value (the CUDA
+ // cache clamps it to its routed-expert MMVQ band per device); a backend without the hook keeps the historical 8.
+@@ -2486,6 +2499,8 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+             }
+         }
+         split->i_start = 0;
++        const struct ggml_tensor * cur_moe_src1 = NULL;
++        const struct ggml_tensor * cur_moe_src2 = NULL;
+         split->n_inputs = 0;
+         split->n_tokens_hc = -1;
+         int cur_backend_id = split->backend_id;
+@@ -2536,35 +2551,61 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+                             // layer change still lets the input copies be reused across layers).
+                             // `ggml_backend_offload_op` is true for a decode `MUL_MAT_ID` exactly when the
+                             // cache is enabled (the CUDA offload relaxation), so it is the cache-active test.
+-                            const bool cache_op = node->op == GGML_OP_MUL_MAT_ID && node->ne[2] <= sched_moe_cache_band(sched->backends[cur_backend_id]) &&
+-                                ggml_backend_offload_op(sched->backends[cur_backend_id], node);
+-                            if (cache_op) {
+-                                const int L = moe_name_layer(src);
+-                                // Fold (r96, PR #186): a second `MUL_MAT_ID` consumer of the expert weights
+-                                // this split already stages (qwen4exp's full-row MTP export tail next to the
+-                                // gathered logits tail) starts a split of its own.  The re-registration path
+-                                // in the input pass then stages the weights again for that consumer's own
+-                                // routing, which is ready by then.  This is required for correctness as well
+-                                // as throughput: in one merged split the second consumer reads the arena
+-                                // slots staged for the first consumer's routing (or a table copy that the
+-                                // guarded fast paths declined to prune), which silently corrupts the result
+-                                // on `-sm layer` + `-ncmoe` + MTP and costs a full table copy per prompt
+-                                // chunk on `-sm tensor`.
+-                                bool staged_here = false;
+-                                if (sched_moe_dup_split()) {
+-                                    for (int k = 0; k < split->n_inputs; k++) {
+-                                        if (split->inputs[k].tensor == src) {
+-                                            staged_here = true;
+-                                            break;
+-                                        }
++                            const bool is_mmid = j == 0 && node->op == GGML_OP_MUL_MAT_ID;
++                            const bool offload_ok = is_mmid && ggml_backend_offload_op(sched->backends[cur_backend_id], node);
++                            const int L = offload_ok ? moe_name_layer(src) : -1;
++                            // Fold (r96, PR #186): a second `MUL_MAT_ID` consumer of the expert weights
++                            // this split already stages (qwen4exp's full-row MTP export tail next to the
++                            // gathered logits tail) starts a split of its own.  The re-registration path
++                            // in the input pass then stages the weights again for that consumer's own
++                            // routing, which is ready by then.  This is required for correctness as well
++                            // as throughput: in one merged split the second consumer reads the arena
++                            // slots staged for the first consumer's routing (or a table copy that the
++                            // guarded fast paths declined to prune), which silently corrupts the result
++                            // on `-sm layer` + `-ncmoe` + MTP and costs a full table copy per prompt
++                            // chunk on `-sm tensor`.
++                            bool staged_here = false;
++                            if (offload_ok && sched_moe_dup_split()) {
++                                for (int k = 0; k < split->n_inputs; k++) {
++                                    if (split->inputs[k].tensor == src) {
++                                        staged_here = true;
++                                        break;
+                                     }
+                                 }
+-                                if (!(cur_moe_layer >= 0 && L == cur_moe_layer) || staged_here) {
+-                                    need_new_split  = true;   // first routed op of a new layer, or a re-stage
+-                                    next_moe_layer  = L;
++                            }
++                            bool ids_in_split = false;
++                            if (offload_ok && node->src[2] != NULL && cur_moe_layer >= 0 && L == cur_moe_layer) {
++                                const struct ggml_tensor * ids_root = node->src[2];
++                                while (ids_root->view_src != NULL) {
++                                    ids_root = ids_root->view_src;
+                                 }
+-                            } else {
++                                for (int k = split->i_start; k < i; k++) {
++                                    if (graph->nodes[k] == ids_root) {
++                                        ids_in_split = true;
++                                        break;
++                                    }
++                                }
++                            }
++                            const ggml_sched_moe_split_input split_in = {
++                                /* .is_mul_mat_id         = */ is_mmid,
++                                /* .offload_ok            = */ offload_ok,
++                                /* .prefill_merge_enabled = */ sched_prefill_moe_merge(),
++                                /* .dup_split_enabled     = */ sched_moe_dup_split(),
++                                /* .staged_here           = */ staged_here,
++                                /* .ids_computed_in_split = */ ids_in_split,
++                                /* .n_tokens              = */ node->ne[2],
++                                /* .cache_band            = */ sched_moe_cache_band(sched->backends[cur_backend_id]),
++                                /* .node_layer            = */ L,
++                                /* .cur_moe_layer         = */ cur_moe_layer,
++                                /* .node_src1             = */ node->src[1],
++                                /* .node_src2             = */ node->src[2],
++                                /* .cur_moe_src1          = */ cur_moe_src1,
++                                /* .cur_moe_src2          = */ cur_moe_src2,
++                            };
++                            const ggml_sched_moe_split_decision dec = ggml_sched_decide_moe_host_weight_split(split_in);
++                            if (dec.need_new_split) {
+                                 need_new_split = true;
++                                next_moe_layer = dec.next_moe_layer;
+                             }
+                             break;
+                         }
+@@ -2620,6 +2661,22 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+                 split->n_tokens_hc = -1;
+                 cur_backend_id = node_backend_id;
+                 cur_moe_layer = next_moe_layer;   // -1 unless this split starts at a routed op
++                cur_moe_src1 = NULL;
++                cur_moe_src2 = NULL;
++            }
++
++            // Record the first routed host-weight op's layer and pre-rewrite (src1, src2) on this split
++            // so a matching same-layer up+gate partner can merge into it even when the split began via
++            // Issue #129, a backend switch (-sm layer), or split 0 with no prior inputs.
++            if (cur_moe_src1 == NULL && cur_backend_id < sched->n_backends - 1 &&
++                node->op == GGML_OP_MUL_MAT_ID && node->src[1] != NULL && node->src[2] != NULL &&
++                ggml_backend_offload_op(sched->backends[cur_backend_id], node)) {
++                const int L = cur_moe_layer >= 0 ? cur_moe_layer : sched_host_weight_layer(node);
++                if (L >= 0) {
++                    cur_moe_layer = L;
++                    cur_moe_src1  = node->src[1];
++                    cur_moe_src2  = node->src[2];
++                }
+             }
+ 
+             // find inputs that are not on the same backend
+diff --git a/ggml/src/ggml-sched-moe-merge-plan.h b/ggml/src/ggml-sched-moe-merge-plan.h
+new file mode 100644
+index 000000000..515186e4d
+--- /dev/null
++++ b/ggml/src/ggml-sched-moe-merge-plan.h
+@@ -0,0 +1,77 @@
++#pragma once
++
++#include <stdint.h>
++
++// Pure decision plan for host-weight MUL_MAT_ID split merging in `ggml_backend_sched_split_graph`.
++// Kept header-only with zero ggml runtime dependencies so host unit tests can verify every
++// boundary condition directly under strict Release warning flags.
++
++struct ggml_sched_moe_split_input {
++    bool         is_mul_mat_id;         // node->op == GGML_OP_MUL_MAT_ID
++    bool         offload_ok;            // ggml_backend_offload_op(backend, node)
++    bool         prefill_merge_enabled; // GGML_SCHED_PREFILL_MOE_MERGE != 0 (default true)
++    bool         dup_split_enabled;     // GGML_SCHED_MOE_DUP_SPLIT != 0 (default true)
++    bool         staged_here;           // src weight is already in split->inputs (PR #186)
++    bool         ids_computed_in_split; // routing ids root is in split's prior nodes (Issue #129)
++    int64_t      n_tokens;              // node->ne[2]
++    int64_t      cache_band;            // sched_moe_cache_band(backend)
++    int          node_layer;            // moe_name_layer(src), or -1 if unnamed
++    int          cur_moe_layer;         // layer owned by current split, or -1
++    const void * node_src1;             // node->src[1] (activation input, pre-rewrite)
++    const void * node_src2;             // node->src[2] (routing ids, pre-rewrite)
++    const void * cur_moe_src1;          // first routed op's src[1] in current split, or nullptr
++    const void * cur_moe_src2;          // first routed op's src[2] in current split, or nullptr
++};
++
++struct ggml_sched_moe_split_decision {
++    bool need_new_split;
++    int  next_moe_layer;
++};
++
++static inline ggml_sched_moe_split_decision ggml_sched_decide_moe_host_weight_split(
++        const ggml_sched_moe_split_input & in) {
++    // Non-MUL_MAT_ID or non-offloadable host weight: start a new split so prior weight memory is reused.
++    if (!in.is_mul_mat_id || !in.offload_ok) {
++        return { true, -1 };
++    }
++
++    const bool in_decode_band = in.n_tokens <= in.cache_band;
++    const bool same_layer     = in.cur_moe_layer >= 0 && in.node_layer >= 0 && in.node_layer == in.cur_moe_layer;
++    const bool dup_blocked    = in.dup_split_enabled && in.staged_here;
++
++    // Prefill band (T > cache_band): opt-out kill switch restores legacy per-op splitting.  Checked
++    // before the Issue #129 early return so the decision is exactly the pre-patch `{true, -1}` in
++    // every prefill state, including a routed op whose ids are computed in the same split.
++    if (!in_decode_band && !in.prefill_merge_enabled) {
++        return { true, -1 };
++    }
++
++    // Issue #129: routing ids computed inside this split are uninitialised when split inputs are copied.
++    if (in.ids_computed_in_split) {
++        return { true, in.node_layer };
++    }
++
++    if (in_decode_band) {
++        // Decode/verify band (T <= cache_band): keep one layer's routed ops together unless starting
++        // a new layer or re-staging a weight already present in this split (PR #186).
++        if (!same_layer || dup_blocked) {
++            return { true, in.node_layer };
++        }
++        return { false, -1 };
++    }
++
++    // Prefill up+gate pair merge: merge ONLY a same-layer routed op that uses a distinct weight
++    // tensor (!dup_blocked) and shares both activation input (src1) and routing ids (src2) with
++    // the split's first routed op.  Keeping `down` (different src1 = SwiGLU output) in its own
++    // split unlocks exact INT8-WMMA gate+up+SwiGLU fusion (`ggml_cuda_mul_mat_q_pair_try_fuse`)
++    // without tripling overflow staging VRAM or changing split count mid-run.
++    const bool pair_partner = same_layer && !dup_blocked &&
++        in.node_src1 != nullptr && in.node_src2 != nullptr &&
++        in.node_src1 == in.cur_moe_src1 && in.node_src2 == in.cur_moe_src2;
++
++    if (pair_partner) {
++        return { false, -1 };
++    }
++
++    return { true, in.node_layer };
++}
+-- 
+2.55.0.windows.5
+
