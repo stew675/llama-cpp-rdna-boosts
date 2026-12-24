@@ -74,7 +74,16 @@ defaults, and preserve all delivery knobs (`preserve.py`).  **Question for the m
 compete for one allocation/residency decision or a delivery path must be narrowed:** which mechanism owns it?
 Until asked, keep both where they can coexist.
 
-**Status:** OPEN (watch item) — no ruling needed yet.
+**HOP-2 outcome (tree `158e16407`, 2026-12-24).** Upstream's `--kv-offload-dir` capability is unioned as an
+opt-in across `common/arg.cpp`, `llama-kv-cache.*`, `llama-memory-hybrid*`, `llama-memory.*`, `llama-model.cpp`
+and `llama-graph.cpp`, with the delivery's `kv_window_setup()`/streaming/residency setup kept alongside it and
+all delivery params/knobs preserved (`preserve.py` PASS, `gate-kv-residency` PASS, prefill KLD 0.000000 / 100 %).
+Upstream's 6-line `qwen4exp.cpp` `sel_rows`/`sel` hunk is inapplicable to the delivery's differently-shaped
+`build_attn_qsa` (delivery keeps its own `top_k` mask path, D403) and was dropped; no delivery mechanism was
+removed.  No maintainer ruling was needed; D501 remains a watch item only if a future change makes the two
+features compete for one allocation/residency decision.
+
+**Status:** CARRIED — capability unioned; delivery streaming/residency priority preserved.
 
 ### D502 — Inkling 2 `OUT_PROD` depth mix (`cbe12fcef`, HOP-6)
 

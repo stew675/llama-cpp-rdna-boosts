@@ -13,7 +13,7 @@ versus the previous hop's tree, or `MOVED` + the gate that sanctioned it.  `re-c
 |---|---|---|---|---|---|---|---|---|---|
 | **HOP-0** | baseline `a2671bea9` (r628) | – | `523331c40` | PASS | ok (`all`) | `1c5d32ac537d` (4B Q8_0 3-GPU) | – | prefill KLD `0.000000 / 100.000 %`; FA 8023/8023 per ROCm device; preserve PASS | **DONE** 2026-12-24 |
 | **HOP-1** | `6a72ead81..f9e6c2572` | 15 (1 skipped/absorbed) | `d6c4aab6d` | PASS (4 absorbed) | ok (`all`) | `1c5d32ac537d` == HOP-0 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `8023/8023` ROCm0+ROCm1; `test-arg-parser` OK; `test-llama-archs` pre-existing gemma4 abort; gpu-faults clean; evidence recorded on `d6c4aab6d` | **DONE** 2026-12-24 |
-| **HOP-2** | `f9e6c2572..8fc9d4a59` | 15 | – | – | – | – | – | – | **PENDING** |
+| **HOP-2** | `f9e6c2572..8fc9d4a59` | 15 (+2 carry fixups) | `158e16407` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-1 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `8023/8023` x3 devices; `gate-kv-residency` PASS; `check-gen-docs` PASS; gpu-faults clean; evidence recorded on `158e16407` | **DONE** 2026-12-24 |
 | **HOP-3** | `8fc9d4a59..eab7ba7ff` | 15 | – | – | – | – | – | – | **PENDING** |
 | **HOP-4** | `eab7ba7ff..869eb9625` | 15 | – | – | – | – | – | – | **PENDING** |
 | **HOP-5** | `869eb9625..e251ff1fd` | 14 | – | – | – | – | – | – | **PENDING** |
@@ -107,3 +107,63 @@ Carry tip `54b29be98`, tree `d6c4aab6d0e4ef5a0ffec9169454e53a2ac15d03`.
   OK;
 - `check-gpu-faults.sh --since '30 minutes ago'` clean;
 - evidence recorded on tree `d6c4aab6d` for `coherence`, `gate-prefill-logits`, `flash-attn-ext`.
+
+---
+
+## HOP-2 — `--kv-offload-dir` union + the rest of the 2026-12-21 batch (`f9e6c2572..8fc9d4a59`) — DONE 2026-12-24
+
+**Landed:** 15 upstream commits. Two carry fixup commits after the range: `51b884084` (hybrid constructor/documentation
+signature repairs + drop the inapplicable `qwen4exp.cpp` hunk) and `d278188bb` (regenerated
+`tools/{cli,completion,server}/README.md` for the new `--kv-offload-dir` option, folded at the final re-cut into
+the block that last touches `common/arg.cpp`). Carry tip `d278188bb`, tree
+`158e1640707f89da163e5b0374b37cbadac677a3`.
+
+**Conflicts and resolutions (2 commits):**
+- **`20dfac565` (`--kv-offload-dir`, 10 conflicted files):**
+  - `common/arg.cpp`: union — kept delivery's `--kv-window`, `--kv-region-pool`, `-tlp` options and appended
+    upstream's `--kv-offload-dir` option with env `LLAMA_ARG_KV_OFFLOAD_DIR`.
+  - `src/llama-kv-cache.h` / `.cpp`: union — kept delivery's constructor parameters (`v_enabled`,
+    `kv_pool_capable`, `kv_pool_cells`, `swa_ring`) and appended upstream's `mmap_dir`/`filter_mmap`; kept
+    delivery's `kv_window_setup()` call and upstream's mapped-file `ctx_file`/`file_dir` setup right after it; kept
+    both includes (`<functional>/<map>` + `<memory>/<set>`); updated `llama-kv-cache-dsa.cpp` base-call to pass
+    the delivery defaults before upstream's mmap args.
+  - `src/llama-memory.h`: union — kept delivery's `kv_pool_bytes`/`graph_extra_entries` virtuals and added
+    upstream's `n_layers_in_file()`.
+  - `src/llama-memory-hybrid.{h,cpp}` / `src/llama-memory-hybrid-idx.{h,cpp}`: union — kept delivery
+    `kv_pool`/`kv_pool_cells` params and appended upstream `attn_mmap_dir`/`filter_attn_mmap`; base
+    `llama_kv_cache` initializer passes `v_enabled=true`, `swa_ring=false` plus both sets; kept both method sets
+    (`kv_pool_bytes`/`graph_extra_entries` + `n_layers_in_file`).
+  - `src/llama-model.cpp`: union — passes `params.kv_pool`/`kv_pool_cells` and upstream's
+    `attn_mmap_dir`/`filter_attn_mmap` (upstream's `filter_attn_mmap` for `qwen4exp` retained).
+  - `src/llama-graph.cpp`: union — upstream moved `get_k`/`get_v` before the `top_k` block; dropped the now
+    redundant duplicate retrieval from delivery's old conflict region and kept the delivery's overlapped-KV
+    stage declaration block (`kv_stage_active()` / `llama_kv_stage_declare_hook()`) after `cpy_k`/`cpy_v`.
+  - `src/models/qwen4exp.cpp` (auto-merged incorrectly at first): upstream's 6-line `sel_rows`/`sel` pre-expand
+    block was inserted into the delivery's different `build_attn_qsa` (which has its own `top_k` mask path and
+    no `sel_rows`); removed the inapplicable block in `51b884084`. Delivery qwen4exp graph kept per D403; the
+    upstream `--kv-offload-dir` capability remains for upstream DSA models and its `filter_mmap` wiring; no
+    delivery feature was dropped.
+- **`12e4ac331` (`common/chat.h`):** union — kept `<stdexcept>` and added `<memory>` (rest of the chat-dialect
+  refactor auto-merged with delivery chat additions preserved).
+- **`51b884084`:** fixed the hybrid constructor signature union (removing stray `)` from the delivery param list)
+  and dropped the inapplicable qwen4exp hunk; `d278188bb` regenerated generated docs.
+
+**Guards and semantic checks:**
+- `preserve.py --before f9e6c2572 54b29be98 --after 8fc9d4a59 HEAD` — **PASS** LOST 0 (FA 7742, files 1218,
+  CLI options 23, `#define`s 219, env 671; 24 pre-existing unreachable tile instances).
+- T-74 check over the 32 shared files: all delivery `+` lines present (only signature punctuation re-expressed);
+  upstream `+` lines present except the deliberately inapplicable qwen4exp `sel_rows` block and re-expressed
+  constructor parameter layouts. Read the auto-merged interaction in `llama-context.cpp` (`kv_offload_dir`
+  support check uses `memory->n_layers_in_file()`), `llama-graph.cpp`/`.h`, `llama-model.cpp`, `llama-moe-cache.cpp`,
+  `nemochonk.cpp`, `dflash2.cpp`, `server-context.cpp`, `common/common.*`, `speculative.cpp` — delivery paths kept.
+- build `~/bin/build-llama-rocm` (`all`) rc 0; `check-gen-docs.sh` PASS after regeneration.
+
+**Ladder (tree `158e16407`):**
+- coherence `1c5d32ac537d` == HOP-1 (4B Q8_0 3-GPU tensor, no `-lv`);
+- `gate-prefill-logits.sh` **PASS** `0.000000 / 100.000 %`;
+- `test-backend-ops -o FLASH_ATTN_EXT` **8023/8023** on ROCm0, ROCm1 and ROCm2;
+- `scripts/gate-kv-residency.sh` **PASS** (window wref/wres/wspill, stage HSA/kill-switch, pool pref/pres/pres/pdecl,
+  pstale, multi-device pool — all placements non-vacuous, texts identical/reported as the gate defines, GPU
+  journal clean);
+- `check-gpu-faults.sh --since '30 minutes ago'` clean; evidence recorded on tree `158e16407` for coherence,
+  gate-prefill-logits, flash-attn-ext, gate-kv-residency, check-gen-docs.
