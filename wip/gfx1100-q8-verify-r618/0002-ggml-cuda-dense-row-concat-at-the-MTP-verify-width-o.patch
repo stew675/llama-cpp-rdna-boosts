@@ -1,0 +1,97 @@
+From 101c28bc376d8dd9a2b145512f8849ec0adfa13e Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Mon, 7 Dec 2026 14:34:11 -0800
+Subject: [PATCH 2/2] ggml-cuda: dense row concat at the MTP verify width on
+ gfx1100 (Q8_0)
+
+The verify-width dense row concat (ggml_cuda_mul_mat_row_concat_try_fuse, RDNA4 Q6_K / Q8_0 at 2..4 tokens) now
+also takes RDNA3_0 for Q8_0.  On Qwen4-35B-A3B that runs the shared-expert gate + up and the attention K + V of
+each layer as one launch each, about 50 fewer launches per verify step.
+
+The RDNA3_0 case requires every matmul of the group to have the same type, K, row count and row stride, and every
+segment's own launch to take the concatenated launch's configuration: small_m, and the rows per block of the
+verify-width ksplit rule (including its one-row fallback for short weights).  Each block then runs one segment's
+rows with that segment's weight and output, every row its unchanged dot product, so the logits do not change.  A
+concatenated grid that would land in gfx1100's second dispatch-stall band (the last 32 waves below two full loads,
+which ggml_cuda_rdna3_wave_stall_pad does not pad) is left as two launches.
+
+GGML_CUDA_MMVQ_ROW_CONCAT_VERIFY=0 turns it off, as for RDNA4.
+---
+ ggml/src/ggml-cuda/mmvq.cu | 41 +++++++++++++++++++++++++++++++++++---
+ 1 file changed, 38 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 466537ff6f..5b9270b43f 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -1499,7 +1499,7 @@ static void mul_mat_vec_q_switch_fusion_ksplit(
+     }
+ 
+     if (fusion.cat_dst[0] != nullptr) {
+-        // dense row concat at the verify width (RDNA4 Q6_K / Q8_0, 2..4 tokens; ggml_cuda_mul_mat_row_concat_try_fuse):
++        // dense row concat at the verify width (RDNA3_0 Q8_0, RDNA4 Q6_K / Q8_0, 2..4 tokens; ggml_cuda_mul_mat_row_concat_try_fuse):
+         // every segment has the launch's launch configuration, each row its own unchanged dot product
+         if constexpr ((type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q6_K) && c_ncols_dst >= 2 && c_ncols_dst <= 4 && !small_k && !halve_iters) {
+             GGML_ASSERT(!has_fusion && fusion.cat2_k < 0);
+@@ -3531,14 +3531,18 @@ int ggml_cuda_mul_mat_row_concat_try_fuse(ggml_backend_cuda_context & ctx, const
+     static const bool on_verify_q8 = [] { const char * e = getenv("GGML_CUDA_MMVQ_ROW_CONCAT_VERIFY_Q8"); return e == nullptr || atoi(e) != 0; }();
+     const bool verify_rdna4 = T > 1 && T <= 4 && on_verify && table_id == MMVQ_PARAMETERS_RDNA4 &&
+         (node->src[0]->type == GGML_TYPE_Q6_K || (on_verify_q8 && node->src[0]->type == GGML_TYPE_Q8_0));
+-    if (T > 1 && !verify_rdna4) {
++    // RDNA3_0: Q8_0 only, every matmul of the group the same type, K, row stride and output shape (one column
++    // stride for the launch)
++    const bool verify_rdna3 = T > 1 && T <= 4 && on_verify && table_id == MMVQ_PARAMETERS_RDNA3_0 &&
++        node->src[0]->type == GGML_TYPE_Q8_0;
++    if (T > 1 && !verify_rdna4 && !verify_rdna3) {
+         return 0;
+     }
+     const auto ok = [&](const ggml_tensor * t) {
+         if (t->op != GGML_OP_MUL_MAT) {
+             return false;
+         }
+-        if (T > 1 && t->src[0]->type != node->src[0]->type) {
++        if (T > 1 && (t->src[0]->type != node->src[0]->type || (verify_rdna3 && (t->ne[0] != node->ne[0] || t->nb[1] != node->nb[1])))) {
+             return false;
+         }
+         const bool same  = t->src[0]->type == node->src[0]->type;
+@@ -3640,6 +3644,37 @@ int ggml_cuda_mul_mat_row_concat_try_fuse(ggml_backend_cuda_context & ctx, const
+         if (all_small) {
+             return 0;
+         }
++    } else if (T > 1) {
++        // the verify-width launch configuration of the launcher (ksplit dispatch): nwarps and small_m from the row count,
++        // rows per block from nwarps, one row per block when the rows are not a multiple of it or too few blocks; every
++        // segment's own launch must take what the concatenated launch takes
++        const auto small_m_of = [&](int64_t n) { return mmvq_rdna3_0_small_m_weight(type, n); };
++        const auto rpb_of = [&](int64_t n) {
++            const int rpb_w = calc_rows_per_block_weight(type, (int) T, MMVQ_PARAMETERS_RDNA3_0, false,
++                                                         calc_nwarps_weight(type, (int) T, MMVQ_PARAMETERS_RDNA3_0, long_k, small_m_of(n)));
++            return rpb_w > 1 && (n % rpb_w != 0 || n < (int64_t) rpb_w * GGML_MMVQ_RDNA3_Q8_0_MIN_BLOCKS) ? 1 : rpb_w;
++        };
++        // the launcher's one-row fallback above is compiled only where a multi-row Q8_0 block exists at these widths
++        static_assert(calc_rows_per_block_weight(GGML_TYPE_Q8_0, 2, MMVQ_PARAMETERS_RDNA4, false, 1) > 1 &&
++                      calc_rows_per_block_weight(GGML_TYPE_Q8_0, 4, MMVQ_PARAMETERS_RDNA4, false, 1) > 1,
++                      "verify row concat: the launcher's rows-per-block fallback must be compiled for Q8_0 at 2..4 columns");
++        const bool sm  = small_m_of(total);
++        const int  rpb = rpb_of(total);
++        for (int k = 0; k < n_mm; ++k) {
++            const int64_t n = mm[k]->ne[0];
++            if (small_m_of(n) != sm || rpb_of(n) != rpb) {
++                return 0;
++            }
++        }
++        // a concatenated grid in gfx1100's second dispatch-stall band (ggml_cuda_rdna3_wave_stall_pad: the last 32 waves
++        // below two full loads, not padded) would stall where the two launches did not: keep them apart
++        {
++            const int64_t slots = (int64_t) ggml_cuda_info().devices[ctx.device].nsm * 64;
++            const int64_t waves = (total / rpb) * calc_nwarps_weight(type, (int) T, MMVQ_PARAMETERS_RDNA3_0, long_k, sm);
++            if (waves >= 2*slots - 32 && waves <= 2*slots) {
++                return 0;
++            }
++        }
+     } else if (table_id == MMVQ_PARAMETERS_RDNA4) {
+         for (int k = 0; k < n_mm; ++k) {
+             if (mm[k]->ne[0] % 2 != 0) {
+-- 
+2.53.0
+
