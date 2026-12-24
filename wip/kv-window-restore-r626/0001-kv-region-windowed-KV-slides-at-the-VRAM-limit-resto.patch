@@ -1,0 +1,377 @@
+From 0bcca5b5609147c1cddbb4ffeb03407b782b0bb4 Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Tue, 22 Dec 2026 12:38:52 -0800
+Subject: [PATCH] kv-region: windowed KV slides at the VRAM limit (restore
+ slides first, true footprint commit, slide reserve)
+
+A windowed KV (--kv-window) can run out of VRAM for its own window once the card is full: the ggml pools
+and the optional staging buffers take every free byte between batches, and the window still allocated
+VRAM at run time.  The worst case is a slot restore: kv_region refuses the writes it cannot map ("a write
+outside the KV region's mapped extent; refusing the access") and the restored sequence continues with
+those cells unwritten.
+
+- state_read_data slides the window to the restored extent before it writes.  The backing of each write is
+  decided from the current spill boundary, which only apply() advanced, so a slot restore wrote every
+  restored cell past the window into new VRAM.
+- init_tensor commits the steady footprint: W + 512 cells + one map unit, clamped to the stream extent.
+  The boundary floors on the used cells while the mapped extent ceils on the padded n_kv.
+- The staging scratches and a one-unit slide reserve per device are taken when the window is committed.
+  vmm_map still tries the quarantine hold first and spends the reserve only when the hold or a device
+  cuMemCreate fails.  The reserve is retaken after the hold is released, and again at the next grow.
+- A write below a tensor's spill boundary marks the KV stage mirror dirty, so a restore cannot leave
+  the mirror serving pre-restore bytes.  That flag covers every tensor, so a slide that finds it set
+  refreshes the whole mirror once (which clears it) before filling incrementally, instead of letting one
+  tensor's fill clear it; an incremental fill also starts no higher than what the mirror really holds.
+
+gfx1100, Qwen4-35B-A3B UD-IQ4_XS, -c 262144 -np 2 --kv-unified --kv-window 196608: conversations of
+145,680 and 104,169 tokens, then both continued concurrently.  Before: 21 writes are refused while the
+first conversation is restored, and its replies differ from the build with this change (one stops at
+398 of 600 tokens); the second conversation's replies are identical in both builds.  After: no refused
+writes.
+
+Greedy text with --kv-window 8192 at -c 24576 (2 slots, conversation switches) and at -c 40960 (1 slot,
+RAM prompt-cache restores, then a 10.7K-token prefill on the restored conversation) is byte-identical to
+the unchanged build, with LLAMA_KV_STAGE on and off and with LLAMA_KV_STAGE_VERIFY on.  0 GPU faults.
+---
+ ggml/src/ggml-cuda/ggml-cuda-vmm-region.cu | 121 ++++++++++++++++++++-
+ ggml/src/ggml-cuda/ggml-cuda-vmm-region.h  |   7 ++
+ ggml/src/ggml-cuda/ggml-cuda.cu            |  68 ++++++++++--
+ src/llama-kv-cache.cpp                     |  15 +++
+ 4 files changed, 202 insertions(+), 9 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-vmm-region.cu b/ggml/src/ggml-cuda/ggml-cuda-vmm-region.cu
+index 83380a6880..5c3368b5d9 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-vmm-region.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-vmm-region.cu
+@@ -210,6 +210,73 @@ static bool vmm_canary_on() {
+     return on;
+ }
+ 
++// The SLIDE RESERVE: one map unit of VRAM per device, taken when a windowed region commits its window
++// (`ggml_cuda_vmm_region_prepare_window`) and spent only when the card is otherwise full.  A slide needs one
++// spare unit at the moment it runs: the flip frees the trailing unit, the hold (below) takes it, and the new
++// unit above the window needs a second one.  At the VRAM limit -- the ggml pools and the optional staging
++// buffers take every free byte between batches -- that second unit is not there, the map is refused and the
++// batch aborts (grow_regions).  `vmm_map` frees the reserve only after its own first attempt failed and
++// takes it back after the hold is released, so the window's footprint is unchanged.
++static std::mutex g_vmm_reserve_mtx;
++static void *     g_vmm_reserve[GGML_CUDA_MAX_DEVICES]       = {};
++static size_t     g_vmm_reserve_bytes[GGML_CUDA_MAX_DEVICES] = {};
++
++// Release the reserve of `device` if it covers `bytes`; true = released (the caller retries its allocation).
++static bool vmm_reserve_release(int device, size_t bytes) {
++    std::lock_guard<std::mutex> lock(g_vmm_reserve_mtx);
++    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || g_vmm_reserve[device] == nullptr ||
++            g_vmm_reserve_bytes[device] < bytes) {
++        return false;
++    }
++    (void) cudaFree(g_vmm_reserve[device]);
++    g_vmm_reserve[device] = nullptr;
++    return true;
++}
++
++// (Re)take the reserve of `device` at its recorded size; false = the card had no room (logged once).
++static bool vmm_reserve_take(int device) {
++    std::lock_guard<std::mutex> lock(g_vmm_reserve_mtx);
++    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || g_vmm_reserve_bytes[device] == 0) {
++        return false;
++    }
++    if (g_vmm_reserve[device] != nullptr) {
++        return true;
++    }
++    void * p = nullptr;
++    if (cudaMalloc(&p, g_vmm_reserve_bytes[device]) != cudaSuccess) {
++        (void) cudaGetLastError();
++        static std::atomic<bool> warned{false};
++        if (!warned.exchange(true)) {
++            GGML_LOG_WARN("%s: device %d: the windowed KV's %.2f MiB slide reserve could not be (re)taken; a "
++                          "slide at the VRAM limit may be refused\n", __func__, device,
++                          g_vmm_reserve_bytes[device] / 1048576.0);
++        }
++        return false;
++    }
++    g_vmm_reserve[device] = p;
++    return true;
++}
++
++// Spends the reserve on demand and gives it back on scope exit.  Declared BEFORE the quarantine hold in
++// `vmm_map`, so it is destroyed AFTER it: the unit the hold kept is free again when the reserve is retaken.
++struct vmm_reserve_spend {
++    int  device = -1;
++    bool spent  = false;
++    bool spend(int dev, size_t bytes) {
++        if (spent || !vmm_reserve_release(dev, bytes)) {
++            return false;
++        }
++        device = dev;
++        spent  = true;
++        return true;
++    }
++    ~vmm_reserve_spend() {
++        if (spent) {
++            (void) vmm_reserve_take(device);
++        }
++    }
++};
++
+ bool vmm_quarantine_enabled() {
+     static const bool on = [] {
+         const char * e = getenv("LLAMA_KV_REGION_QUARANTINE");
+@@ -227,8 +294,12 @@ bool vmm_map(ggml_cuda_vmm_region * r, size_t addr_off, size_t bytes, bool host
+     // Take the physical an imminent `cuMemUnmap` released out of the pool before creating this mapping: see
+     // the hazard note above.  Held across `cuMemCreate`/`cuMemMap`/`cuMemSetAccess` and released on return.
+     const bool quarantine = vmm_quarantine_enabled();
++    vmm_reserve_spend   reserve;   // destroyed after `hold`: see vmm_reserve_spend
+     vmm_quarantine_hold hold;
+-    if (quarantine && !hold.acquire(bytes)) {
++    // The hold is always tried FIRST, so a just-released physical that is free still goes into it; only when
++    // the card has no unit left (the released physical is not free as a whole, or there was no release) is
++    // the slide reserve spent on the hold.
++    if (quarantine && !hold.acquire(bytes) && !(reserve.spend(r->device, bytes) && hold.acquire(bytes))) {
+         GGML_LOG_ERROR("%s: device %d: could not reserve a %.2f MiB hold for the map at %.2f MiB.  The hold is "
+                        "what keeps a VMM host-location mapping in this reservation from being zeroed by the "
+                        "driver (LLAMA_KV_REGION_QUARANTINE); mapping without it is a silent wrong answer, so the "
+@@ -247,7 +318,12 @@ bool vmm_map(ggml_cuda_vmm_region * r, size_t addr_off, size_t bytes, bool host
+     CUmemGenericAllocationHandle handle = 0;
+     if (cuMemCreate(&handle, bytes, &prop, 0) != cudaSuccess) {
+         (void) cudaGetLastError();
+-        return false;
++        // a device-located create at the VRAM limit: spend the slide reserve (if the hold did not already) and
++        // retry once.  The hold still keeps whatever an unmap released, so the quarantine is unchanged.
++        if (host || !reserve.spend(r->device, bytes) || cuMemCreate(&handle, bytes, &prop, 0) != cudaSuccess) {
++            (void) cudaGetLastError();
++            return false;
++        }
+     }
+     const CUdeviceptr addr = (CUdeviceptr) ((uintptr_t) r->base + addr_off);
+     if (cuMemMap(addr, bytes, 0, handle, 0) != cudaSuccess) {
+@@ -534,6 +610,47 @@ static bool vmm_ensure_dev_stage(ggml_cuda_vmm_region * r, size_t bytes) {
+     return true;
+ }
+ 
++// Allocate what a slide of this region will need up front, while the card still has room: both staging
++// scratches at `stage_bytes` (one mapping is at most one unit) and the device's slide reserve of one unit.
++// Called when a windowed region commits its window; idempotent.  false = something could not be taken (the
++// window still works while the card has free memory).
++bool ggml_cuda_vmm_region_prepare_window(ggml_cuda_vmm_region * r, size_t stage_bytes) {
++    if (r == nullptr || stage_bytes == 0) {
++        return false;
++    }
++    vmm_bind_device(r->device);
++    bool ok = vmm_ensure_stage(r, stage_bytes) && vmm_ensure_dev_stage(r, stage_bytes);
++    if (r->device >= 0 && r->device < GGML_CUDA_MAX_DEVICES) {
++        {
++            std::lock_guard<std::mutex> lock(g_vmm_reserve_mtx);
++            if (g_vmm_reserve_bytes[r->device] < r->unit) {
++                if (g_vmm_reserve[r->device] != nullptr) {
++                    (void) cudaFree(g_vmm_reserve[r->device]);
++                    g_vmm_reserve[r->device] = nullptr;
++                }
++                g_vmm_reserve_bytes[r->device] = r->unit;
++            }
++        }
++        ok = vmm_reserve_take(r->device) && ok;
++    }
++    return ok;
++}
++
++// Retake the device's slide reserve if an earlier retake failed (cheap when it is held).
++void ggml_cuda_vmm_region_reserve_retake(ggml_cuda_vmm_region * r) {
++    if (r == nullptr || r->device < 0 || r->device >= GGML_CUDA_MAX_DEVICES) {
++        return;
++    }
++    {
++        std::lock_guard<std::mutex> lock(g_vmm_reserve_mtx);
++        if (g_vmm_reserve_bytes[r->device] == 0 || g_vmm_reserve[r->device] != nullptr) {
++            return;
++        }
++    }
++    vmm_bind_device(r->device);
++    (void) vmm_reserve_take(r->device);
++}
++
+ // Stage a mapping's bytes to the pinned scratch, unmap it and drop its table entry (updating the counters).
+ // A remap is unmap + map, and the driver hands back fresh physical with no relation to what was there
+ // (measured: stale on device chunks, zero on host ones), so everything that changes a mapping's KIND -- or
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-vmm-region.h b/ggml/src/ggml-cuda/ggml-cuda-vmm-region.h
+index dc114e0345..79eebeecc2 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-vmm-region.h
++++ b/ggml/src/ggml-cuda/ggml-cuda-vmm-region.h
+@@ -62,6 +62,13 @@ ggml_cuda_vmm_region * ggml_cuda_vmm_region_create(int device, size_t bytes, siz
+ // bytes are valid and cleared, so a caller can still run on a shorter extent).
+ bool ggml_cuda_vmm_region_grow(ggml_cuda_vmm_region * r, size_t used_bytes);
+ 
++// Windowed KV: take the staging scratches (`stage_bytes`, one mapping) and the device's one-unit slide reserve
++// now, while the card has room, so a slide at the VRAM limit needs no new allocation.  Idempotent.
++bool ggml_cuda_vmm_region_prepare_window(ggml_cuda_vmm_region * r, size_t stage_bytes);
++
++// Retake the device's slide reserve if a retake after a slide at the VRAM limit failed.
++void ggml_cuda_vmm_region_reserve_retake(ggml_cuda_vmm_region * r);
++
+ // wip/kv-residency (TODO #118) A2: map [off, off + bytes) from PINNED SYSTEM RAM instead of VRAM.
+ //
+ // This is what makes a *windowed* KV possible without touching a kernel: one VA reservation, the resident
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index a7d73cc53e..c65542e9ad 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -5706,6 +5706,9 @@ static int ggml_backend_cuda_kv_region_grow_cells(ggml_backend_buffer_t buffer,
+     const size_t unit = ggml_cuda_vmm_region_unit(ctx->vmm_region);
+     const size_t rsize = ggml_cuda_vmm_region_size(ctx->vmm_region);
+     const size_t mapped_before = ggml_cuda_vmm_region_mapped(ctx->vmm_region);
++    if (ctx->kv_resident_cells != 0) {
++        ggml_cuda_vmm_region_reserve_retake(ctx->vmm_region);   // a retake that failed earlier (card full)
++    }
+ 
+     // A2 the windowed KV: the newest `W` cells of the USED extent stay in VRAM, everything older is in pinned
+     // system RAM.  The boundary therefore SLIDES with the watermark, and it moves in whole map units so a
+@@ -5811,11 +5814,18 @@ static int ggml_backend_cuda_kv_region_grow_cells(ggml_backend_buffer_t buffer,
+             // prefix.  A refused or failed fill leaves `dirty` set, which S2 turns into a refresh from 0
+             // before the next fill (never a hole served as resident).
+             if (ggml_cuda_kv_stage_enabled() && lead_t > lead_prev) {
++                // `dirty` covers the WHOLE mirror (a restore can write below every tensor's lead), so one
++                // tensor's refill must not clear it.  Refresh the whole mirror once, which clears it, and then
++                // fill incrementally; if the refresh fails, refill this tensor from 0 and leave `dirty` set.
++                if (ctx->kv_stage != nullptr && ctx->kv_stage->dirty) {
++                    (void) ggml_cuda_kv_stage_mirror_refresh(ctx);
++                }
+                 const bool refresh = ctx->kv_stage != nullptr && ctx->kv_stage->dirty;
+-                if (ggml_cuda_kv_stage_mirror_fill(ctx, it, refresh ? 0 : lead_prev, lead_t)) {
+-                    if (ctx->kv_stage != nullptr) {
+-                        ctx->kv_stage->dirty = false;
+-                    }
++                size_t from = refresh ? 0 : lead_prev;
++                if (ctx->kv_stage != nullptr && it < ctx->kv_stage->seg.size()) {
++                    from = std::min(from, ctx->kv_stage->seg[it].valid);   // never leave [valid, lead_prev) unfilled
++                }
++                if (ggml_cuda_kv_stage_mirror_fill(ctx, it, from, lead_t)) {
+                     // the transport has a mirror, so the device ring exists from here on (§2.2)
+                     if (ctx->kv_ring == nullptr) {
+                         ctx->kv_ring = new ggml_cuda_kv_stage_ring();
+@@ -5956,14 +5966,23 @@ static enum ggml_status ggml_backend_cuda_kv_region_init_tensor(ggml_backend_buf
+         // ever a fresh host mapping, never a partial flip.
+         const size_t unit   = ggml_cuda_vmm_region_unit(ctx->vmm_region);
+         const size_t rsize  = ggml_cuda_vmm_region_size(ctx->vmm_region);
+-        const size_t raw    = cells * tensor->nb[1];
+-        const size_t want   = unit != 0 ? ((raw + unit - 1) / unit) * unit : raw;
++        // The STEADY footprint is more than W cells: the spill boundary floors on the used cells while the
++        // mapped extent ceils on the graph's padded n_kv (256-cell decode pad), so W + the pad + one unit of
++        // grid rounding is what stays in VRAM.  Committing only W left that difference to be mapped at run time,
++        // which at the VRAM limit is refused (2026-12-22, two deep slots on -c 262144 --kv-window 196608).
++        const size_t pad_cells = 512;
++        const size_t raw    = std::min(cells + pad_cells, (size_t) tensor->ne[1]) * tensor->nb[1];
++        const size_t want   = unit != 0 ? ((raw + unit - 1) / unit + 1) * unit : raw;
+         const size_t off_t  = (size_t) ((char *) tensor->data - (char *) ctx->dev_ptr);
+         ggml_cuda_set_device(ctx->device);
+         for (int64_t st = 0; st < tensor->ne[2]; ++st) {
+             const size_t off  = off_t + (size_t) st * tensor->nb[2];
+             const size_t room = off < rsize ? rsize - off : 0;
+-            const size_t window = std::min(want, unit != 0 ? room - room % unit : room);
++            // ... nor past this tensor's own STREAM extent: tensors are placed on the 4 KiB grid, not the unit
++            // grid, so a commit that runs past `ne1 * nb1` would device-map the head of the next stream / tensor
++            // off that tensor's grid, and its first flip is then refused as a partial mapping.
++            const size_t ext    = (size_t) tensor->ne[1] * tensor->nb[1];
++            const size_t window = std::min(std::min(want, ext), unit != 0 ? room - room % unit : room);
+             if (window == 0) {
+                 continue;
+             }
+@@ -5972,6 +5991,10 @@ static enum ggml_status ggml_backend_cuda_kv_region_init_tensor(ggml_backend_buf
+                                "windowed KV needs that room at SLAB_INIT\n", __func__, window / 1048576.0, ctx->device);
+             }
+         }
++        if (unit != 0 && !ggml_cuda_vmm_region_prepare_window(ctx->vmm_region, unit)) {
++            GGML_LOG_WARN("%s: device %d: the windowed KV's staging scratch / slide reserve could not be taken at "
++                          "init; a slide at the VRAM limit may be refused\n", __func__, ctx->device);
++        }
+     }
+ 
+     // The byte watermark (`grow_cells`) maps the rest; the padding memset below is skipped at this point and
+@@ -6063,10 +6086,14 @@ static void ggml_backend_cuda_kv_region_grow_for(ggml_backend_cuda_buffer_contex
+     }
+ }
+ 
++static void ggml_cuda_kv_region_stage_note_write(ggml_backend_cuda_buffer_context * ctx, const ggml_tensor * tensor,
++        size_t offset, size_t size);
++
+ static void ggml_backend_cuda_kv_region_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor,
+         uint8_t value, size_t offset, size_t size) {
+     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+     ggml_backend_cuda_kv_region_grow_for(ctx, tensor, offset, size);
++    ggml_cuda_kv_region_stage_note_write(ctx, tensor, offset, size);
+     if (!ggml_cuda_kv_region_range_ok(ctx, tensor, offset, size)) {
+         ggml_backend_cuda_kv_region_warn_range("a memset");
+         return;
+@@ -6074,10 +6101,36 @@ static void ggml_backend_cuda_kv_region_memset_tensor(ggml_backend_buffer_t buff
+     ggml_backend_cuda_buffer_memset_tensor(buffer, tensor, value, offset, size);
+ }
+ 
++// The KV stage mirror copies the spilled prefix [0, lead) when the boundary advances.  A direct write into
++// that prefix afterwards -- a state restore, which slides the window BEFORE it writes the restored cells --
++// would leave the mirror serving the old bytes, so such a write marks it dirty (it is re-filled from the
++// region).  A write that crosses into the next stream reaches that stream's prefix too.
++static void ggml_cuda_kv_region_stage_note_write(ggml_backend_cuda_buffer_context * ctx, const ggml_tensor * tensor,
++        size_t offset, size_t size) {
++    if (ctx->kv_stage == nullptr || ctx->kv_resident_cells == 0 || tensor->nb[2] == 0 || size == 0) {
++        return;
++    }
++    const size_t tensor_off = (size_t) ((const char *) tensor->data - (const char *) ctx->dev_ptr);
++    const size_t nb2        = (size_t) tensor->nb[2];
++    size_t lead = ctx->kv_lead_bytes;
++    for (const auto & t : ctx->vmm_tensors) {
++        const size_t t_end = t.off + (size_t) t.ne2 * t.nb2;
++        if (tensor_off >= t.off && tensor_off < t_end) {
++            lead = t.lead_bytes;
++            break;
++        }
++    }
++    const size_t rel = offset % nb2;
++    if (lead != 0 && (rel < lead || size > nb2 - rel)) {
++        ggml_cuda_kv_stage_dirty(ctx);
++    }
++}
++
+ static void ggml_backend_cuda_kv_region_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor,
+         const void * data, size_t offset, size_t size) {
+     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+     ggml_backend_cuda_kv_region_grow_for(ctx, tensor, offset, size);
++    ggml_cuda_kv_region_stage_note_write(ctx, tensor, offset, size);
+     if (!ggml_cuda_kv_region_range_ok(ctx, tensor, offset, size)) {
+         ggml_backend_cuda_kv_region_warn_range("a write");
+         return;
+@@ -6381,6 +6434,7 @@ static void ggml_backend_cuda_kv_region_set_tensor_2d(ggml_backend_buffer_t buff
+     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+     const size_t span = n_copies > 0 ? (n_copies - 1) * stride_tensor + size : 0;
+     ggml_backend_cuda_kv_region_grow_for(ctx, tensor, offset, span);
++    ggml_cuda_kv_region_stage_note_write(ctx, tensor, offset, span);
+     if (!ggml_cuda_kv_region_range_ok(ctx, tensor, offset, span)) {
+         ggml_backend_cuda_kv_region_warn_range("a 2-D write");
+         return;
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 7b47ed743f..4c638f32f0 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -2896,6 +2896,21 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
+ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo) {
+     auto & cells = v_cells[strm];
+ 
++    // A windowed KV decides each write's backing from the CURRENT spill boundary, which only a batch's
++    // `apply()` advances.  A restore of a long sequence (prompt cache, slot load) would otherwise write every
++    // restored cell past the window into new VRAM -- refused at the VRAM limit, and a larger VRAM footprint
++    // than the window allows when it is not.  `state_read_meta` has placed the cells, so slide the window to
++    // the extent they now occupy first, exactly as the next batch's `apply()` would.
++    if (kv_region && cell_count > 0) {
++        uint32_t used = 0;
++        for (const auto & vc : v_cells) {
++            used = std::max(used, parked.empty() ? vc.used_max_p1() : vc.used_max_p1_below(park_bound()));
++        }
++        if (used > 0) {
++            grow_regions(std::min<uint32_t>(GGML_PAD(used, 256), cells.size()), used);
++        }
++    }
++
+     // batch the scatter reads per contiguous run of destination indices
+     // from inclusive, to exclusive - same convention as cell_ranges_t
+     // contiguous cells yield a single run covering the whole block
+-- 
+2.53.0
+
