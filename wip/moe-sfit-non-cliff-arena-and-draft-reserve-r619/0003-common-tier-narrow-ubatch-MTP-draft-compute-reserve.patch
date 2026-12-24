@@ -1,0 +1,68 @@
+From 947b2bfaa5d19a07d302176069980bb1ebccd512 Mon Sep 17 00:00:00 2001
+From: yikuaier <445078388@qq.com>
+Date: Thu, 24 Dec 2026 01:05:12 +0800
+Subject: [PATCH 3/4] common : tier narrow-ubatch MTP draft compute reserve
+
+Assisted-by: Gemini Helium
+---
+ common/common.cpp        |  2 +-
+ common/draft-reserve.cpp |  2 +-
+ common/draft-reserve.h   | 16 ++++++++++++++++
+ 3 files changed, 18 insertions(+), 2 deletions(-)
+
+diff --git a/common/common.cpp b/common/common.cpp
+index b17ddd6cf..f0a27833e 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1388,7 +1388,7 @@ static common_draft_reserve common_draft_reserve_derive(const common_params & pa
+     common_draft_reserve r = common_draft_reserve_estimate(
+             mtp_shared ? params.model.path : params.speculative.draft.mparams.path,
+             params.n_ctx,
+-            mtp_shared ? n_ubatch_dft : params.n_ubatch,
++            params.speculative.has_mtp() ? n_ubatch_dft : params.n_ubatch,
+             params.cache_type_k, params.cache_type_v,
+             mtp_shared,
+             (uint32_t) params.n_parallel, params.kv_unified,
+diff --git a/common/draft-reserve.cpp b/common/draft-reserve.cpp
+index f7be683ff..a3ae98da2 100644
+--- a/common/draft-reserve.cpp
++++ b/common/draft-reserve.cpp
+@@ -263,7 +263,7 @@ common_draft_reserve common_draft_reserve_estimate(const std::string & path,
+     // `slab_extend` cannot reclaim a surplus and it stays unmapped.  Reserve the measured minimum plus the
+     // one term that does key on the target's ubatch (a wide ubatch measured +256 MiB at `-c 16384`); where
+     // the real buffer is larger the surplus is a placement question, not a reserve one.
+-    r.compute = ((n_ubatch > 4096 ? (size_t) 1024 : (size_t) 768)) << 20;
++    r.compute = common_draft_reserve_compute_bytes(kv_layers, n_ctx, n_ubatch);
+     r.slack   = (size_t) 192 << 20;   // measured ~135
+ 
+     r.total = r.weights + r.kv + r.compute + r.slack;
+diff --git a/common/draft-reserve.h b/common/draft-reserve.h
+index 20a42f3b2..4e21051f2 100644
+--- a/common/draft-reserve.h
++++ b/common/draft-reserve.h
+@@ -43,6 +43,22 @@ struct common_draft_reserve {
+ // `n_seq_max` / `kv_unified` size the MTP draft window the same way the cache does
+ // (`llama_spec_draft_kv_cells()`): a unified cache holds every sequence in one stream, so its window is
+ // granted per sequence and its cell count is `(win + one batch) x n_seq_max` (issue #264).
++static inline size_t common_draft_reserve_compute_bytes(
++        uint32_t kv_layers,
++        uint32_t n_ctx,
++        uint32_t n_ubatch) {
++    if (kv_layers == 1 && n_ubatch <= 512) {
++        if (n_ctx <= 65536) {
++            return (size_t) 384 << 20;
++        }
++        if (n_ctx <= 131072) {
++            return (size_t) 512 << 20;
++        }
++        return (size_t) 768 << 20;
++    }
++    return (n_ubatch > 4096 ? (size_t) 1024 : (size_t) 768) << 20;
++}
++
+ common_draft_reserve common_draft_reserve_estimate(const std::string & path,
+                                                    uint32_t n_ctx,
+                                                    uint32_t n_ubatch,
+-- 
+2.55.0.windows.5
+
