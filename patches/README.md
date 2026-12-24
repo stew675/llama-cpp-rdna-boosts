@@ -54,6 +54,54 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261224.005 amendment (r623, contributor PR #624, register @zhq445078388): script-balanced multilingual `--spec-draft-mtp-vocab` subset (`0012` + `0013` + `0017` + `0019`)
+
+**What it carries.**  Contributor PR #624 (`@zhq445078388`, base r617, folded on the r622 tree; submission archived under
+`archive/work/pr-624-mtp-balanced-multilingual-draft-vocab-r617/`).  New pure planner `src/llama-mtp-vocab-plan.h`:
+on an untrimmed head the `--spec-draft-mtp-vocab N` subset is chosen by script bucket instead of a plain `id < N`
+prefix — CONTROL|USER_DEFINED tokens first (takes precedence over UNUSED), then byte/single-byte tokens, ordinary
+UNUSED skipped, then the remaining budget water-filled 50 % ASCII/Latin / 45 % CJK / 5 % other in ascending token-id
+order with slack redistribution; at most `N` sorted unique ids; a vocabulary with no CJK tokens or
+`LLAMA_MTP_VOCAB_BALANCED=0` degrades to the exact legacy `{id < n_keep} U special` set.  `LLAMA_MTP_VOCAB_BALANCED`
+defaults to 1 when `N > 0` (kill switch `=0` restores the legacy prefix); the `d2t`-trimmed arm is unchanged and never
+balanced.  The subset cache is keyed by `(n_keep, balanced, buft)`, the d2t arm reads only its `n_keep` mapped
+entries, and scattered row copies above 8 runs gather through one `ggml_backend_tensor_get_n` call.
+
+**Placement.**  No block added, renumbered or retired.  `0012`: `src/llama-mtp-vocab-plan.h` and the
+`src/llama-model.cpp` hunks (`mtp_draft_vocab_get`: plan wiring, cache key, batched gather, d2t read, census mode
+text); `0013`: `tests/test-mtp-draft-vocab.cpp` (balanced + legacy arms) and NEW model-free
+`tests/test-mtp-vocab-plan.cpp` + its ctest registration in `tests/CMakeLists.txt`; `0017`: `common/arg.cpp` help text;
+`0019`: regenerated `tools/cli/README.md` + `tools/server/README.md`.  Block commit messages record r623/PR #624;
+`DIAGNOSTIC.md` §3 and `ENVIRONMENT.md` §3 document the kill switch and the balanced/legacy tradeoff; credit in
+`CONTRIBUTORS.md` (`register`).  Closure 7 within ratchet 32 (unchanged symbol edges; `free_fn` pre-existing), block
+syntax 63, rung reconciliation 0 unexplained / 0 moved / 1 new env (`LLAMA_MTP_VOCAB_BALANCED`), hub-header churn 0,
+credit 0 debt, check 14 OK.
+
+**Adaptations found at review.**  (1) Dropped the submission's two comment-only edits to hub headers `include/llama.h`
+and `common/common.h`: `check-hub-header-churn.py` (validate-set check 13) fails a cosmetic hub-header change; the
+current behaviour is documented in the repo docs and the planner header instead.  (2) Added the offline
+`tests/test-mtp-vocab-plan.cpp` (the PR had a standalone MSVC planner test that was not shipped) so the legacy
+oracle, 50/45/5 water-fill, cap, special/unused precedence, no-CJK degradation and UTF-8 classifier are graded in
+ctest; `test-mtp-draft-vocab` still grades the model-level membership/switch arms in both modes.
+
+**Evidence (Linux gfx1201 / ROCm 10.2, tree `099216eaa4720b28f0ccb8eb922aa979c7df0688`, derived tip `197522eae`; full
+record `benchmarks/2026-12-24-pr624-mtp-balanced-vocab.md`).**  `validate-set.sh` PASS (strict 21/21, tree match,
+closure 7 within ratchet 32, syntax 63, rung 0 unexplained / 0 moved / 1 new env, hub churn 0, credit 0 debt, check 14
+OK); whole-set `all` build rc 0; `test-mtp-vocab-plan` PASS; `test-mtp-draft-vocab` PASS (58 OK rows, both modes);
+`check-shlib-symbols.sh` 16/16; `check-gen-docs.sh` OK; `check-offline-tests.sh` PASS (4 environment-exempt);
+canonical `gate-prefill-logits.sh` **0.000000 / 100.000 %**; `gate-spec-purity.sh --no-probe --no-four-axis` PASS
+(q8_0 `7faa30b876f7`, bf16 `9fde951db8b9`); `gate-mtp-dev-rows.sh` PASS (`ef279d67a708`, acceptance 84/126);
+`gate-moe-residency-repro.sh --quick` PASS (claim 4/4 `86b796d314e3`, rows-host 4/4, evictions 9148, acceptance
+0.68836); MTP four-axis Protocol A on Qwen3.6-35B-A3B UD-Q4_K_M 1 GPU (`-n 3000`, `draft-mtp n3`) `none == draft-mtp`
+all axes (R `9416 9fb18591ceb1`, P `5678 3a40aac83d3b`, C `12771 f8763d74aa88`, K `2173 b99f18798b64`);
+`llama-batched-bench -npp 16 -ntg 32 -npl 1,4,8` on 3-GPU 27B Q8_0 rc 0 (TG 31.93 / 137.61 / 235.54 t/s);
+coherence 4B `111 chars sha=7e6229b260f6` (1 GPU + 3-GPU tensor); cross-arch carrier build + `test-mtp-vocab-plan`
+PASS on gfx1100 (`fingon`, 9B `116 chars sha=0fcee4c7c9cb`) and gfx1151 (`halo`, 4B `111 chars sha=7e6229b260f6`);
+GPU journal clean; `gate-optional-build.sh` SKIP.  On the Qwen3.8 tokenizer at `N = 98,304` the balanced arm fixes the
+Chinese fallback (0/52 OOV vs 18/52 legacy; 59.2 vs 54.8/54.6 t/s, +8.4 % vs full) with identical greedy text, at a
+measured English/code cost (5.1 % OOV vs 0.0 % legacy; 0.494 vs 0.531 acceptance; at `N = 65,536` the prose last-64
+trips the fallback where legacy does not — the `LLAMA_MTP_VOCAB_BALANCED=0` arm is the legacy prefix).
+
 ### 261224.002 amendment (r622, contributor PR #623, register @zhq445078388): decode graph-cache retention, M4-D device h ping-pong and exact greedy device argmax (`0001` + `0013` + `0016`)
 
 **What it carries.**  Contributor PR #623 (`@zhq445078388`, base r617, folded on the r621 tree; submission archived under

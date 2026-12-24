@@ -1,4 +1,4 @@
-From 27f2daf7998b6a1335ec55870891dfdfa4a531d3 Mon Sep 17 00:00:00 2001
+From fa156f7ee87a46863fe8893dbb8060db8e2075b1 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:53 -0600
 Subject: [PATCH 13/20] rdna-boosts: block 0013: the MTP draft family: adaptive
@@ -6,6 +6,10 @@ Subject: [PATCH 13/20] rdna-boosts: block 0013: the MTP draft family: adaptive
 r622: contributor PR #623 (@zhq445078388): device-resident 2-slot h_nextn ping-pong (M4-D),
 exact greedy device argmax (MTP-CHAIN Phase 1) incl. -sm tensor multi-lane, the pure helpers
 (llama-mtp-helpers.h) and the offline unit test (test-mtp-helpers).
+
+r623 (contributor PR #624, @zhq445078388): tests/test-mtp-draft-vocab grades the balanced arm, the
+legacy kill-switch arm and the membership/full-head switch on both, and the new model-free
+tests/test-mtp-vocab-plan.cpp is registered in ctest for the offline sweep.
 ---
  common/common.h                   |   15 +
  common/draft-reserve.cpp          |  283 +++++
@@ -24,10 +28,11 @@ exact greedy device argmax (MTP-CHAIN Phase 1) incl. -sm tensor multi-lane, the 
  src/models/qwen35.cpp             |   45 +-
  src/models/qwen35moe.cpp          |   43 +-
  src/models/qwen4exp.cpp           |   43 +
- tests/CMakeLists.txt              |    8 +
- tests/test-mtp-draft-vocab.cpp    |  305 ++++++
+ tests/CMakeLists.txt              |   10 +
+ tests/test-mtp-draft-vocab.cpp    |  385 +++++++
  tests/test-mtp-helpers.cpp        |  165 +++
- 20 files changed, 4127 insertions(+), 160 deletions(-)
+ tests/test-mtp-vocab-plan.cpp     |  227 ++++
+ 21 files changed, 4436 insertions(+), 160 deletions(-)
  create mode 100644 common/draft-reserve.cpp
  create mode 100644 common/draft-reserve.h
  create mode 100644 common/speculative-adaptive.h
@@ -36,6 +41,7 @@ exact greedy device argmax (MTP-CHAIN Phase 1) incl. -sm tensor multi-lane, the 
  create mode 100644 src/llama-mtp-helpers.h
  create mode 100644 tests/test-mtp-draft-vocab.cpp
  create mode 100644 tests/test-mtp-helpers.cpp
+ create mode 100644 tests/test-mtp-vocab-plan.cpp
 
 diff --git a/common/common.h b/common/common.h
 index 37e2032ed..59713ebab 100644
@@ -4846,7 +4852,7 @@ index 012adb5ff..b8d51a65d 100644
              llama_memory_hybrid_idx::layer_filter_cb f_attn =
                  [&](uint32_t il) { return il >= hparams.n_layer(); };
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 9d343566e..c5406c96f 100644
+index 9d343566e..06d9babe5 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
 @@ -192,6 +192,9 @@ llama_build_and_test(test-moe-cache-plan.cpp LABEL "main behavior")
@@ -4859,7 +4865,7 @@ index 9d343566e..c5406c96f 100644
  
  if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
      # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
-@@ -204,6 +207,11 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+@@ -204,6 +207,13 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
      llama_build_and_test(test-batch-alloc.cpp  LABEL behavior  LINK llama)
      llama_build_and_test(test-kv-cache.cpp LABEL behavior)
      target_include_directories(test-kv-cache PRIVATE ${PROJECT_SOURCE_DIR}/src)
@@ -4868,15 +4874,17 @@ index 9d343566e..c5406c96f 100644
 +    # ctest would just add a red arm with no model to run on.
 +    llama_build(test-mtp-draft-vocab.cpp)
 +    target_include_directories(test-mtp-draft-vocab PRIVATE ${PROJECT_SOURCE_DIR}/src)
++    # the planner itself is pure and model-free: registered in ctest so the offline sweep grades it
++    llama_build_and_test(test-mtp-vocab-plan.cpp LABEL "main behavior")
      llama_build_and_test(test-chat.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
      target_include_directories(test-chat PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
      target_link_libraries(test-chat PRIVATE server-context)
 diff --git a/tests/test-mtp-draft-vocab.cpp b/tests/test-mtp-draft-vocab.cpp
 new file mode 100644
-index 000000000..d06346570
+index 000000000..2c3b70fa2
 --- /dev/null
 +++ b/tests/test-mtp-draft-vocab.cpp
-@@ -0,0 +1,305 @@
+@@ -0,0 +1,385 @@
 +// Regression test for llama_context_params::mtp_draft_vocab.
 +//
 +// The draft vocabulary subset belongs to the MTP context that asked for it. Contexts over the same model with a
@@ -4887,26 +4895,64 @@ index 000000000..d06346570
 +//
 +//   test-mtp-draft-vocab -m Qwen3.8-27B-UD-IQ4_XS.gguf -ngl 99
 +//
-+// A context with N > 0 must produce -inf exactly at the token ids outside {id < N} + control + user-defined tokens,
-+// and its finite logits must match those of a full-vocabulary context fed the same inputs. A context with N = 0 must
-+// produce finite logits everywhere.
++// A context with N > 0 must produce -inf exactly at the token ids outside the planned subset
++// (script-balanced by default via llama-mtp-vocab-plan.h, or legacy {id < N} + control + user-defined
++// when LLAMA_MTP_VOCAB_BALANCED=0), and its finite logits must match those of a full-vocabulary context
++// fed the same inputs. A context with N = 0 must produce finite logits everywhere.
 +
 +#include "arg.h"
 +#include "common.h"
 +#include "llama.h"
 +
 +#include "../src/llama-ext.h"
++#include "llama-mtp-vocab-plan.h"
 +
 +#include <algorithm>
 +#include <atomic>
 +#include <clocale>
 +#include <cmath>
 +#include <cstdio>
++#include <cstdlib>
 +#include <memory>
 +#include <random>
 +#include <string>
++#include <string_view>
 +#include <thread>
 +#include <vector>
++
++struct scoped_env_override {
++    std::string name;
++    bool        had_prev = false;
++    std::string prev;
++
++    scoped_env_override(const char * key, const char * value) : name(key) {
++        if (const char * old = std::getenv(key)) {
++            had_prev = true;
++            prev     = old;
++        }
++        set(value);
++    }
++
++    ~scoped_env_override() {
++        set(had_prev ? prev.c_str() : nullptr);
++    }
++
++    scoped_env_override(const scoped_env_override &) = delete;
++    scoped_env_override & operator=(const scoped_env_override &) = delete;
++
++private:
++    void set(const char * value) const {
++#ifdef _WIN32
++        _putenv_s(name.c_str(), value ? value : "");
++#else
++        if (value) {
++            setenv(name.c_str(), value, 1);
++        } else {
++            unsetenv(name.c_str());
++        }
++#endif
++    }
++};
 +
 +struct mtp_ctx {
 +    int32_t        n_vocab_draft; // requested mtp_draft_vocab
@@ -4930,15 +4976,45 @@ index 000000000..d06346570
 +}
 +
 +// true for the token ids a context with mtp_draft_vocab = n may draft
-+static std::vector<uint8_t> draft_mask(const llama_vocab * vocab, int32_t n) {
++static std::vector<uint8_t> draft_mask(const llama_vocab * vocab, int32_t n, bool balanced = true) {
 +    const int32_t n_vocab = llama_vocab_n_tokens(vocab);
 +    std::vector<uint8_t> mask((size_t) n_vocab, 1);
 +    if (n <= 0 || n >= n_vocab) {
 +        return mask;
 +    }
-+    for (int32_t t = 0; t < n_vocab; ++t) {
-+        const int attr = (int) llama_vocab_get_attr(vocab, t);
-+        mask[(size_t) t] = t < n || (attr & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED));
++    llama_mtp_vocab_plan_params plan_params;
++    plan_params.balanced = balanced;
++    char stack_buf[256];
++    std::string tmp_piece;
++    const std::vector<int64_t> ids = llama_mtp_vocab_build_plan(
++        n_vocab,
++        n,
++        [&](int32_t t) -> llama_mtp_vocab_token_info {
++            const int attr = (int) llama_vocab_get_attr(vocab, t);
++            llama_mtp_vocab_token_info info;
++            info.is_special = (attr & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED)) != 0;
++            info.is_byte    = (attr & LLAMA_TOKEN_ATTR_BYTE) != 0;
++            info.is_unused  = (attr & LLAMA_TOKEN_ATTR_UNUSED) != 0;
++            if (!info.is_special && !info.is_unused) {
++                int32_t len = llama_token_to_piece(vocab, t, stack_buf, (int32_t) sizeof(stack_buf), 0, /*special=*/ true);
++                if (len < 0) {
++                    tmp_piece.resize((size_t) (-len));
++                    len = llama_token_to_piece(vocab, t, tmp_piece.data(), (int32_t) tmp_piece.size(), 0, /*special=*/ true);
++                    if (len > 0) {
++                        info.piece = std::string_view(tmp_piece.data(), (size_t) len);
++                    }
++                } else if (len > 0) {
++                    info.piece = std::string_view(stack_buf, (size_t) len);
++                }
++            }
++            return info;
++        },
++        plan_params);
++    mask.assign((size_t) n_vocab, 0);
++    for (int64_t id : ids) {
++        if (id >= 0 && id < n_vocab) {
++            mask[(size_t) id] = 1;
++        }
 +    }
 +    return mask;
 +}
@@ -5020,7 +5096,8 @@ index 000000000..d06346570
 +}
 +
 +// decode the same inputs, interleaved, in every context plus a full-vocabulary reference context, and check each
-+static bool run_interleaved(llama_model * model, const std::string & name, std::vector<mtp_ctx> & ctxs, int n_steps) {
++static bool run_interleaved(llama_model * model, const std::string & name, std::vector<mtp_ctx> & ctxs, int n_steps,
++        bool balanced = true) {
 +    const llama_vocab * vocab = llama_model_get_vocab(model);
 +    bool ok = true;
 +    for (int step = 0; step < n_steps; ++step) {
@@ -5038,8 +5115,9 @@ index 000000000..d06346570
 +        }
 +        for (size_t i = 0; i < ctxs.size(); ++i) {
 +            const std::string label = name + " step " + std::to_string(step) + " ctx " + std::string(1, char('A' + i)) +
-+                                      " (N=" + std::to_string(ctxs[i].n_vocab_draft) + ")";
-+            ok &= check_logits(label, logits[i], draft_mask(vocab, ctxs[i].n_vocab_draft),
++                                      " (N=" + std::to_string(ctxs[i].n_vocab_draft) +
++                                      (balanced ? ", bal" : ", leg") + ")";
++            ok &= check_logits(label, logits[i], draft_mask(vocab, ctxs[i].n_vocab_draft, balanced),
 +                               ref && ctxs[i].n_vocab_draft != 0 ? *ref : std::vector<float>());
 +        }
 +    }
@@ -5047,7 +5125,7 @@ index 000000000..d06346570
 +}
 +
 +// create contexts one after the other, in the given order, then decode them interleaved
-+static bool test_sequential(llama_model * model, const std::vector<int32_t> & ns, bool add_ref) {
++static bool test_sequential(llama_model * model, const std::vector<int32_t> & ns, bool add_ref, bool balanced = true) {
 +    std::string name;
 +    std::vector<mtp_ctx> ctxs;
 +    for (int32_t n : ns) {
@@ -5058,12 +5136,12 @@ index 000000000..d06346570
 +            return false;
 +        }
 +    }
-+    name = "create " + name;
++    name = (balanced ? "create " : "create [legacy] ") + name;
 +    if (add_ref) {
 +        ctxs.push_back({ 0, make_ctx(model, 0) });
 +    }
 +    fprintf(stderr, "%s:\n", name.c_str());
-+    return run_interleaved(model, name, ctxs, 3);
++    return run_interleaved(model, name, ctxs, 3, balanced);
 +}
 +
 +// create two contexts from two threads at the same time, then decode them interleaved
@@ -5090,11 +5168,11 @@ index 000000000..d06346570
 +// The membership API and the full-head switch are what the MTP drafter's per-request fallback rides on: membership
 +// must be the ids the subset's rows really scatter to, and the switch must score the full head and then restore the
 +// subset's logits exactly.
-+static bool test_membership_and_full(llama_model * model, int32_t n1) {
++static bool test_membership_and_full(llama_model * model, int32_t n1, bool balanced = true) {
 +    const llama_vocab * vocab = llama_model_get_vocab(model);
 +    const int32_t n_vocab = llama_vocab_n_tokens(vocab);
-+    const std::vector<uint8_t> mask = draft_mask(vocab, n1);
-+    fprintf(stderr, "membership + full-head switch, N = %d\n", n1);
++    const std::vector<uint8_t> mask = draft_mask(vocab, n1, balanced);
++    fprintf(stderr, "membership + full-head switch (%s), N = %d\n", balanced ? "balanced" : "legacy", n1);
 +
 +    llama_context_ptr ctx_full = make_ctx(model, 0);
 +    llama_context_ptr ctx_sub  = make_ctx(model, n1);
@@ -5170,14 +5248,24 @@ index 000000000..d06346570
 +    const int32_t n2 = std::min(32768, n_vocab / 4);
 +
 +    bool ok = true;
-+    ok &= test_sequential(model.get(), { n1, 0 },  false); // A = N then B = 0
-+    ok &= test_sequential(model.get(), { 0, n1 },  false); // A = 0 then B = N
-+    ok &= test_sequential(model.get(), { n1, n2 }, true);  // A = N1 then B = N2
-+    ok &= test_sequential(model.get(), { n2, n2 }, true);  // two contexts with the same N
-+    ok &= test_concurrent(model.get(), n1, n2);            // simultaneous creation
-+    ok &= test_membership_and_full(model.get(), n1);       // membership + the full-head switch
-+    // a subset freed with its last context and requested again
-+    ok &= test_sequential(model.get(), { n2 }, true);
++    {
++        // default balanced mode (explicitly set so ambient env cannot skew the arm)
++        scoped_env_override env_bal("LLAMA_MTP_VOCAB_BALANCED", "1");
++        ok &= test_sequential(model.get(), { n1, 0 },  false, true); // A = N then B = 0
++        ok &= test_sequential(model.get(), { 0, n1 },  false, true); // A = 0 then B = N
++        ok &= test_sequential(model.get(), { n1, n2 }, true,  true); // A = N1 then B = N2
++        ok &= test_sequential(model.get(), { n2, n2 }, true,  true); // two contexts with the same N
++        ok &= test_concurrent(model.get(), n1, n2);                  // simultaneous creation
++        ok &= test_membership_and_full(model.get(), n1, true);       // membership + the full-head switch
++        // a subset freed with its last context and requested again
++        ok &= test_sequential(model.get(), { n2 }, true, true);
++    }
++    {
++        // explicit legacy prefix arm (LLAMA_MTP_VOCAB_BALANCED=0)
++        scoped_env_override env_leg("LLAMA_MTP_VOCAB_BALANCED", "0");
++        ok &= test_sequential(model.get(), { n1, 0 }, false, false);
++        ok &= test_membership_and_full(model.get(), n1, false);
++    }
 +
 +    fprintf(stderr, "%s\n", ok ? "PASS" : "FAIL");
 +    return ok ? 0 : 1;
@@ -5352,6 +5440,239 @@ index 000000000..a3aaa8115
 +    test_graph_cache_lru();
 +    std::printf("test-mtp-helpers: PASS\n");
 +    return 0;
++}
+diff --git a/tests/test-mtp-vocab-plan.cpp b/tests/test-mtp-vocab-plan.cpp
+new file mode 100644
+index 000000000..cd53483e9
+--- /dev/null
++++ b/tests/test-mtp-vocab-plan.cpp
+@@ -0,0 +1,227 @@
++// Deterministic CPU-only unit test for src/llama-mtp-vocab-plan.h.
++// The planner is the pure selector behind `--spec-draft-mtp-vocab N` on an untrimmed head:
++// script-balanced by default (ASCII/Latin 50 %, CJK 45 %, other 5 % after fixed special and
++// byte tokens), legacy `id < N` plus special tokens when LLAMA_MTP_VOCAB_BALANCED=0 or the
++// vocabulary carries no CJK tokens.  Exercises every branch with synthetic token info.
++
++#include "../src/llama-mtp-vocab-plan.h"
++
++#include <algorithm>
++#include <cstdio>
++#include <set>
++#include <string>
++#include <string_view>
++#include <vector>
++
++static int g_fail = 0;
++
++#define CHECK(cond)                                                              \
++    do {                                                                         \
++        if (!(cond)) {                                                           \
++            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
++            g_fail++;                                                            \
++        }                                                                        \
++    } while (0)
++
++struct synth_token {
++    const char * piece;
++    bool special = false;
++    bool byte    = false;
++    bool unused  = false;
++};
++
++static llama_mtp_vocab_token_info info_of(const synth_token & t) {
++    llama_mtp_vocab_token_info info;
++    info.piece      = t.piece ? std::string_view(t.piece) : std::string_view();
++    info.is_special = t.special;
++    info.is_byte    = t.byte;
++    info.is_unused  = t.unused;
++    return info;
++}
++
++static std::vector<int64_t> build(
++        const std::vector<synth_token> & toks, int32_t n_keep,
++        const llama_mtp_vocab_plan_params & params = {},
++        llama_mtp_vocab_plan_stats * stats = nullptr) {
++    return llama_mtp_vocab_build_plan(
++        (int32_t) toks.size(), n_keep,
++        [&](int32_t t) { return info_of(toks[(size_t) t]); },
++        params, stats);
++}
++
++// The legacy rule, written independently of the planner.
++static std::vector<int64_t> legacy_oracle(const std::vector<synth_token> & toks, int32_t n_keep) {
++    std::vector<int64_t> ids;
++    if (n_keep <= 0) {
++        return ids;
++    }
++    for (int32_t t = 0; t < (int32_t) toks.size(); ++t) {
++        if (t < n_keep || toks[(size_t) t].special) {
++            ids.push_back(t);
++        }
++    }
++    return ids;
++}
++
++static bool sorted_unique(const std::vector<int64_t> & v) {
++    for (size_t i = 1; i < v.size(); ++i) {
++        if (v[i] <= v[i - 1]) {
++            return false;
++        }
++    }
++    return true;
++}
++
++// 200 ASCII, 50 CJK, 30 other, 10 special, 4 byte, 6 unused (one special+unused).
++static std::vector<synth_token> synthetic_vocab(bool with_cjk = true) {
++    std::vector<synth_token> toks;
++    for (int i = 0; i < 200; ++i) {
++        toks.push_back({ "ab" });                       // length >= 2 -> ASCII bucket
++    }
++    for (int i = 0; i < 50; ++i) {
++        toks.push_back({ with_cjk ? "\xE4\xB8\xAD" : "cd" }); // CJK or ASCII
++    }
++    for (int i = 0; i < 30; ++i) {
++        toks.push_back({ "\xD0\x9F" });                 // Cyrillic -> Other
++    }
++    for (int i = 0; i < 10; ++i) {
++        toks.push_back({ "<|s|>", /*special*/ true });
++    }
++    for (int i = 0; i < 4; ++i) {
++        toks.push_back({ "\x80", /*special*/ false, /*byte*/ true });
++    }
++    for (int i = 0; i < 6; ++i) {
++        synth_token t{ "<|u|>", /*special*/ false, /*byte*/ false, /*unused*/ true };
++        if (i == 5) {
++            t.special = true;                           // special takes precedence over unused
++        }
++        toks.push_back(t);
++    }
++    return toks;
++}
++
++static void test_utf8_classifier() {
++    CHECK(llama_mtp_vocab_classify_utf8("abc") == LLAMA_MTP_SCRIPT_ASCII);
++    CHECK(llama_mtp_vocab_classify_utf8("\xC3\xA9") == LLAMA_MTP_SCRIPT_ASCII);       // é Latin-1
++    CHECK(llama_mtp_vocab_classify_utf8("\xE4\xB8\xAD") == LLAMA_MTP_SCRIPT_CJK);     // 中
++    CHECK(llama_mtp_vocab_classify_utf8("\xEF\xBC\x8C") == LLAMA_MTP_SCRIPT_CJK);     // fullwidth comma
++    CHECK(llama_mtp_vocab_classify_utf8("\xD0\x9F") == LLAMA_MTP_SCRIPT_OTHER);       // П
++    CHECK(llama_mtp_vocab_classify_utf8("") == LLAMA_MTP_SCRIPT_OTHER);
++    CHECK(llama_mtp_vocab_classify_utf8("\xFF") == LLAMA_MTP_SCRIPT_OTHER);           // invalid UTF-8
++    CHECK(llama_mtp_vocab_classify_utf8("ab\xE4\xB8\xAD") == LLAMA_MTP_SCRIPT_CJK);   // CJK wins over Latin
++    CHECK(llama_mtp_vocab_classify_utf8("ab\xD0\x9F") == LLAMA_MTP_SCRIPT_OTHER);
++}
++
++static void test_legacy_and_edges(const std::vector<synth_token> & toks) {
++    const int32_t n_vocab = (int32_t) toks.size();
++
++    CHECK(build(toks, 0).empty());
++    CHECK(build(toks, -5).empty());
++
++    // n_keep >= n_vocab: every id, ascending
++    {
++        auto ids = build(toks, n_vocab);
++        CHECK((int32_t) ids.size() == n_vocab);
++        CHECK(sorted_unique(ids));
++        CHECK(ids.front() == 0 && ids.back() == n_vocab - 1);
++    }
++
++    // Legacy (`balanced = false`) matches the independent oracle exactly.
++    for (int32_t n : { 1, 5, 14, 100, 250 }) {
++        llama_mtp_vocab_plan_params pp;
++        pp.balanced = false;
++        llama_mtp_vocab_plan_stats st;
++        const auto ids = build(toks, n, pp, &st);
++        CHECK(ids == legacy_oracle(toks, n));
++        CHECK(!st.used_balanced);
++        CHECK(sorted_unique(ids));
++    }
++
++    // Balanced with all weights zero degrades to legacy.
++    {
++        llama_mtp_vocab_plan_params pp;
++        pp.w_ascii = pp.w_cjk = pp.w_other = 0;
++        const auto ids = build(toks, 100, pp);
++        CHECK(ids == legacy_oracle(toks, 100));
++    }
++
++    // Small budget: specials take precedence up to n_keep, never over budget.
++    {
++        auto ids = build(toks, 5);
++        CHECK((int32_t) ids.size() <= 5);
++        CHECK(sorted_unique(ids));
++        for (int64_t id : ids) {
++            CHECK(id >= 280 && id <= 289); // only specials fit
++        }
++    }
++}
++
++static void test_balanced(const std::vector<synth_token> & toks) {
++    const llama_mtp_vocab_plan_params pp;
++
++    for (int32_t n : { 50, 100, 150, 250 }) {
++        llama_mtp_vocab_plan_stats st;
++        const auto a = build(toks, n, pp, &st);
++        const auto b = build(toks, n, pp);
++        CHECK(a == b);                                  // deterministic
++        CHECK((int32_t) a.size() <= n);                 // hard cap
++        CHECK(sorted_unique(a));                        // sorted, unique
++        CHECK(st.used_balanced);
++
++        std::set<int64_t> sel(a.begin(), a.end());
++        // control/user-defined tokens (incl. special+unused) and byte tokens are fixed and included
++        // whenever the budget is large enough (n >= 50 > 14 fixed tokens)
++        for (int64_t id = 280; id <= 293; ++id) {
++            CHECK(sel.count(id) == 1);
++        }
++        CHECK(sel.count(299) == 1);                     // special beats unused
++        // ordinary non-special unused tokens are never selected in balanced mode
++        for (int64_t id = 294; id <= 298; ++id) {
++            CHECK(sel.count(id) == 0);
++        }
++        // no CJK starvation: the high-id CJK bucket is represented
++        int n_cjk = 0;
++        for (int64_t id = 200; id < 250; ++id) {
++            n_cjk += sel.count(id) ? 1 : 0;
++        }
++        CHECK(n_cjk > 0);
++        CHECK(st.n_cjk == n_cjk);
++        CHECK(st.n_ascii + st.n_cjk + st.n_other + st.n_fixed == (int32_t) a.size());
++        CHECK(st.total_ascii == 200 && st.total_cjk == 50 && st.total_other == 30);
++    }
++
++    // At n_keep = 100 the 50/45/5 water-fill gives CJK the 45 % share and ASCII the slack
++    // (15 fixed incl. the special+unused token, 85 left -> ascii 43, cjk 38, other 4).
++    {
++        llama_mtp_vocab_plan_stats st;
++        build(toks, 100, pp, &st);
++        CHECK(st.n_fixed == 15);
++        CHECK(st.n_cjk == 38);
++        CHECK(st.n_ascii == 43);
++        CHECK(st.n_other == 4);
++    }
++}
++
++static void test_no_cjk_degrades(const std::vector<synth_token> & toks) {
++    // No-CJK vocabulary: balanced must equal the legacy oracle exactly, with used_balanced = false.
++    llama_mtp_vocab_plan_stats st;
++    const auto ids = build(toks, 100, {}, &st);
++    CHECK(ids == legacy_oracle(toks, 100));
++    CHECK(!st.used_balanced);
++}
++
++int main() {
++    test_utf8_classifier();
++
++    const auto toks     = synthetic_vocab(true);
++    const auto toks_asc = synthetic_vocab(false);
++
++    test_legacy_and_edges(toks);
++    test_balanced(toks);
++    test_no_cjk_degrades(toks_asc);
++
++    if (g_fail == 0) {
++        std::printf("OK: test-mtp-vocab-plan\n");
++    }
++    return g_fail == 0 ? 0 : 1;
 +}
 -- 
 2.56.1

@@ -16,6 +16,54 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261224.005 (r623) -- PR #624 accepted and folded (blocks `0012` + `0013` + `0017` + `0019`): script-balanced multilingual `--spec-draft-mtp-vocab` subset; release `v20-6a72ead81-r623` prepared (not tagged/pushed)
+
+**Assessment (PR #624, `@zhq445078388`, base r617, folded on the r622 tree).**  Mechanism sound and claims substantially
+accurate.  New pure planner `src/llama-mtp-vocab-plan.h`: on an untrimmed head the `--spec-draft-mtp-vocab N` subset
+is script-balanced — control/user-defined + byte tokens first, then ASCII/Latin 50 %, CJK 45 %, other 5 % in ascending
+token-id order — with `LLAMA_MTP_VOCAB_BALANCED=0` restoring the legacy `id < N` prefix and a no-CJK vocabulary
+degrading to legacy automatically; the `d2t`-trimmed arm is unchanged, the cache key is `(n_keep, balanced, buft)`,
+and scattered row copies gather through one `ggml_backend_tensor_get_n` call.  **Measured on Linux gfx1201 / ROCm 10.2
+(Qwen3.8-27B UD-Q4_K_XL, 1 GPU, `GGML_CUDA_SLAB=0`, `-fa on -c 4096 -t 8 -n 128 --seed 42 --temp 0 --spec-type
+draft-mtp --spec-draft-n-max 4`; full record `benchmarks/2026-12-24-pr624-mtp-balanced-vocab.md`):** at `N = 98,304`
+the Qwen3.8 tokenizer (140,071 ASCII / 55,571 CJK / 52,146 other / 289 fixed) gives Chinese prompt OOV 0/52 balanced vs
+18/52 legacy (0 vs 1 fallback flips) and 59.2 t/s balanced vs 54.8 legacy-fallback / 54.6 full (+8.4 % vs full);
+English prompt OOV 2/39 (5.1 %) vs 0/39 legacy, acceptance 0.494 vs 0.531 legacy (0.551 full), 65.5 t/s vs 69.0
+legacy / 64.5 full; prose/code-python/recall OOV 4.6/3.4/2.0 % vs 0.2/0.0/0.2 % legacy, and at `N = 65,536` prose
+last-64 OOV 8/64 (12.5 %) trips the fallback where legacy does not — the PR's own English caveat reproduces.  Greedy
+text identical across all arms per prompt (English `580 chars sha=f5774d6b41f9`, Chinese `219 chars
+sha=6f30f48edf44`); the contributor's Windows 11 / 2x R9700 Flash-Next Q4_0 head arms (−25.7 % draft time, +0.36 %
+net TG, Chinese fallback 4/4 -> 0/4 at 81,920) remain theirs.  The balance is a Han-CJK fix, not general multilingual
+(kana/Hangul/Cyrillic stay in the 5 % other bucket and still fall back in both arms).  **Adaptations:** dropped two
+comment-only hub-header edits (`include/llama.h`, `common/common.h`) for `check-hub-header-churn.py`; added offline
+`tests/test-mtp-vocab-plan.cpp` (the PR's standalone planner test was not shipped) and registered it in ctest;
+extended `tests/test-mtp-draft-vocab.cpp` for both modes; folded by line ownership into blocks `0012` (new header +
+`src/llama-model.cpp`), `0013` (tests + CMake), `0017` (`common/arg.cpp` help) and `0019` (regenerated READMEs); no
+block added/renumbered/retired; documented `LLAMA_MTP_VOCAB_BALANCED` in `DIAGNOSTIC.md` §3 / `ENVIRONMENT.md` §3;
+credit in `CONTRIBUTORS.md` (`register`); archived submission under
+`archive/work/pr-624-mtp-balanced-multilingual-draft-vocab-r617/`.
+
+**Validation (tree `099216eaa4720b28f0ccb8eb922aa979c7df0688`, derived tip `197522eae`, release
+`v20-6a72ead81-r623`; local gfx1201 / ROCm 10.2 unless noted).**  `validate-set.sh` PASS (strict 21/21, tree match,
+closure 7 within ratchet 32, block syntax 63, rung 0 unexplained / 0 moved / 1 new env, hub churn 0, credit 0 debt,
+check 14 OK); whole-set `all` build rc 0; `test-mtp-vocab-plan` PASS; `test-mtp-draft-vocab` PASS (58 OK rows, both
+modes, 0 mismatches); `check-shlib-symbols.sh` 16/16; `check-gen-docs.sh` OK; `check-offline-tests.sh` PASS (4
+environment-exempt); canonical `gate-prefill-logits.sh` **0.000000 / 100.000 %**; `gate-spec-purity.sh --no-probe
+--no-four-axis` PASS (q8_0 `7faa30b876f7`, bf16 `9fde951db8b9`); `gate-mtp-dev-rows.sh` PASS (`ef279d67a708`,
+acceptance 84/126 both); `gate-moe-residency-repro.sh --quick` PASS (claim 4/4 `86b796d314e3`, rows-host 4/4,
+evictions 9148, acceptance 0.68836); MTP four-axis Protocol A on Qwen3.6-35B-A3B UD-Q4_K_M 1 GPU (`-n 3000`,
+`draft-mtp n3`, pins `ROCBLAS_USE_HIPBLASLT=0 MOE_EXPERT_HEATMAP=load`) `none == draft-mtp` all axes (R `9416
+9fb18591ceb1`, P `5678 3a40aac83d3b`, C `12771 f8763d74aa88`, K `2173 b99f18798b64`); `llama-batched-bench -npp 16
+-ntg 32 -npl 1,4,8` on Qwen3.8-27B Q8_0 3-GPU tensor rc 0 (TG 31.93 / 137.61 / 235.54 t/s); coherence Qwen3.5-4B
+Q8_0 n24 `111 chars sha=7e6229b260f6` on 1 GPU and 3-GPU tensor; cross-arch carrier build + `test-mtp-vocab-plan`
+PASS and coherence on gfx1100 (`fingon`, 9B `116 chars sha=0fcee4c7c9cb`) and gfx1151 (`halo`, 4B `111 chars
+sha=7e6229b260f6`); GPU journal clean since `2026-12-24 06:40:00`; `gate-optional-build.sh` SKIP.
+
+**Records.**  `patches/README.md` 261224.005; `INVARIANTS.md` r623 (plus r447/r464 wording); `CONTRIBUTORS.md`;
+`DIAGNOSTIC.md` §3; `ENVIRONMENT.md` §3; `benchmarks/mtp-adaptive-methodology.md`; `MANIFESTS.md` gate row 12/13/17;
+`benchmarks/2026-12-24-pr624-mtp-balanced-vocab.md`; `archive/work/pr-624-mtp-balanced-multilingual-draft-vocab-r617/`;
+blocks `0012` / `0013` / `0017` / `0019`; `wip/CAMPAIGNS.md`; `release.json` `v20-6a72ead81-r623` prepared.
+
 ## 261224.004 (r622) -- release actions: tag/push, fork refresh, PR #623 commented and closed; container publish on the radiance worker owed
 
 **Release.**  `release.json` records `v20-6a72ead81-r622` (base `6a72ead81`, 20 official + 1 temporary = 21 default

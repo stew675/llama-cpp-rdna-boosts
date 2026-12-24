@@ -1,4 +1,4 @@
-From a681c7cd9cb36cbbef4b694038e73f5505f1a91b Mon Sep 17 00:00:00 2001
+From b7c829166ccc9b8cb6b58cbdfb0e17dd14a70181 Mon Sep 17 00:00:00 2001
 From: Stew Forster <ci@rdna-boosts.invalid>
 Date: Sun, 6 Dec 2026 22:37:43 -0600
 Subject: [PATCH 12/20] rdna-boosts: block 0012: the model/loader/graph/context
@@ -330,6 +330,13 @@ launch-time compaction drop no longer covers a restore.  No new env var, option 
 r621: the routed-MMB eligibility predicates (ggml_cuda_mmb_routed_weight_ok, ggml_cuda_mmb_supported_mmid)
 and the mmb_routed_exact_gemm_launch MXFP4 branch accept MXFP4 experts on RDNA3.5 only, paired with
 block 0006's WTYPE 2 routed kernel.  TODO #496 tracks extending the sequence to RDNA3/RDNA4.
+
+r623 (contributor PR #624, @zhq445078388, register in CONTRIBUTORS.md): the untrimmed MTP draft-vocab
+subset builder is script-balanced (ASCII/Latin 50 %, CJK 45 %, other 5 %, after special and byte tokens)
+in the new pure planner header llama-mtp-vocab-plan.h, with LLAMA_MTP_VOCAB_BALANCED=0 restoring the
+legacy id < N prefix; the subset cache key gains the mode flag and scattered row copies gather through
+one ggml_backend_tensor_get_n call (the d2t arm reads only its n_keep mapped entries).  The LLAMA_MTP_VOCAB_BALANCED
+kill switch is documented in DIAGNOSTIC.md section 3 / ENVIRONMENT.md section 3.
 ---
  common/common.cpp                             |    86 +-
  common/common.h                               |    27 +-
@@ -463,8 +470,9 @@ block 0006's WTYPE 2 routed kernel.  TODO #496 tracks extending the sequence to 
  src/llama-mmap.h                              |    10 +
  src/llama-model-loader.cpp                    |   377 +-
  src/llama-model-loader.h                      |   313 +-
- src/llama-model.cpp                           |   223 +-
+ src/llama-model.cpp                           |   318 +-
  src/llama-model.h                             |    84 +-
+ src/llama-mtp-vocab-plan.h                    |   355 +
  src/llama-quant.cpp                           |    20 +-
  src/llama-sampler.cpp                         |   108 +-
  src/llama-state-pipe.cpp                      |   322 +
@@ -495,7 +503,7 @@ block 0006's WTYPE 2 routed kernel.  TODO #496 tracks extending the sequence to 
  tests/test-sched-nosplit.cpp                  |   720 +
  tools/cli/cli.cpp                             |     6 +
  tools/completion/completion.cpp               |     8 +-
- 164 files changed, 35307 insertions(+), 3158 deletions(-)
+ 165 files changed, 35739 insertions(+), 3176 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/gdn-conv-body.inc
  create mode 100644 ggml/src/ggml-cuda/moe-host-pool-overflow-plan.h
  create mode 100644 ggml/src/ggml-cuda/moe-span-ring-plan.h
@@ -505,6 +513,7 @@ block 0006's WTYPE 2 routed kernel.  TODO #496 tracks extending the sequence to 
  create mode 100644 ggml/src/ggml-sched-moe-merge-plan.h
  create mode 100644 src/llama-lazy-reader.cpp
  create mode 100644 src/llama-lazy-reader.h
+ create mode 100644 src/llama-mtp-vocab-plan.h
  create mode 100644 src/llama-state-pipe.cpp
  create mode 100644 tests/test-qsa-multiseq-purity.cpp
  create mode 100644 tests/test-sched-moe-merge-plan.cpp
@@ -48062,10 +48071,18 @@ index 6236ebf36..702af74e2 100644
      void unmap_weight(const llama_tensor_weight & w) const;
  
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 1d5b652f0..f9b1501b4 100644
+index 1d5b652f0..90ae0da98 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
-@@ -598,6 +598,40 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+@@ -7,6 +7,7 @@
+ #include "llama-mmap.h"
+ #include "llama-cparams.h"
+ #include "llama-model-loader.h"
++#include "llama-mtp-vocab-plan.h"
+ 
+ #include "llama-kv-cache.h"
+ #include "llama-kv-cache-iswa.h"
+@@ -598,6 +599,40 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
      static const std::regex pattern_output_weight("output\\.weight");
      static const std::regex pattern_output_bias  ("output\\.bias");
  
@@ -48106,7 +48123,7 @@ index 1d5b652f0..f9b1501b4 100644
      struct tensor_config {
          ggml_backend_meta_split_axis axis;
  
-@@ -676,6 +710,24 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+@@ -676,6 +711,24 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
              // aliased cache slots cannot satisfy the meta-split invariants, so replicate all tensors
              return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, tensor, 0, 0};
          }
@@ -48131,7 +48148,7 @@ index 1d5b652f0..f9b1501b4 100644
          if (is_dsv4) {
              if (std::regex_match(tensor_name, pattern_kv_cache) ||
                      std::regex_match(tensor_name, pattern_dsv4_state)) {
-@@ -713,7 +765,10 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+@@ -713,7 +766,10 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                  return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "attn_output.weight");
              }
          }
@@ -48143,7 +48160,7 @@ index 1d5b652f0..f9b1501b4 100644
              if (std::regex_match(tensor_name, pattern_ffn_up_shexp_weight) ||
                      std::regex_match(tensor_name, pattern_ffn_gate_shexp_weight)) {
                  return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "ffn_down_shexp.weight");
-@@ -833,7 +888,64 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+@@ -833,7 +889,64 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
      };
  
      // if a model has fused tensors they need to be separated into "segments", see the comments on ggml_backend_meta_split_state struct
@@ -48208,7 +48225,7 @@ index 1d5b652f0..f9b1501b4 100644
          if (is_glm5_next && std::regex_match(tensor_name, pattern_r_cache)) {
              // the conv state holds the q, k and v windows one after the other
              const int64_t d_inner         = hparams.n_head(il) * hparams.n_embd_head_kda;
-@@ -967,7 +1079,29 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+@@ -967,7 +1080,29 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
          return {{tensor->ne[axis], 1}};
      };
  
@@ -48238,7 +48255,7 @@ index 1d5b652f0..f9b1501b4 100644
          // for better performance it may make sense to round up blck_size to a higher power of 2 so that more efficient kernels can be used
          if (is_glm5_next && hparams.is_recr(il)) {
              // KDA, each device holds whole heads
-@@ -1217,11 +1351,16 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+@@ -1217,11 +1352,16 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
              }
          }
          const std::vector<std::pair<int64_t, uint32_t>> segments = get_split_segments(split_state.axis, tc.il);
@@ -48257,7 +48274,7 @@ index 1d5b652f0..f9b1501b4 100644
              int64_t low = 0;
              size_t j = 0;
              for (; j < ud->n_devices - 1; j++) {
-@@ -1230,10 +1369,10 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+@@ -1230,10 +1370,10 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                  if (high % g_s != 0) {
                      high -= high % g_s;
                  }
@@ -48270,7 +48287,7 @@ index 1d5b652f0..f9b1501b4 100644
              split_state.nr[is] = nr_s;
          }
          split_state.n_segments = segments.size();
-@@ -1621,6 +1760,7 @@ struct llama_model::impl {
+@@ -1621,6 +1761,7 @@ struct llama_model::impl {
      // bytes of the tensors that are read on demand from the mapped file
      size_t lazy_size = 0;
      // bytes reserved by the unified PLE manager's bounded row pool (host RAM)
@@ -48278,16 +48295,19 @@ index 1d5b652f0..f9b1501b4 100644
  
      buft_list_t cpu_buft_list;
      std::map<ggml_backend_dev_t, buft_list_t> gpu_buft_list;
-@@ -1637,6 +1777,8 @@ struct llama_model::impl {
+@@ -1637,8 +1778,10 @@ struct llama_model::impl {
      bool has_tensor_overrides;
  
      std::vector<float> tensor_split_owned;
 +
-+    // MTP draft vocabulary subsets by (n_keep, buffer type), alive while a context holds one
++    // MTP draft vocabulary subsets by (n_keep, balanced, buffer type), alive while a context holds one
      std::mutex mtp_draft_mutex;
-     std::map<std::pair<int32_t, ggml_backend_buffer_type_t>, std::weak_ptr<const llama_mtp_draft_vocab>> mtp_draft_cache;
+-    std::map<std::pair<int32_t, ggml_backend_buffer_type_t>, std::weak_ptr<const llama_mtp_draft_vocab>> mtp_draft_cache;
++    std::map<std::pair<std::pair<int32_t, bool>, ggml_backend_buffer_type_t>, std::weak_ptr<const llama_mtp_draft_vocab>> mtp_draft_cache;
  };
-@@ -2124,19 +2266,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+ 
+ bool llama_prec_policy::apply(ggml_tensor * res, const ggml_tensor * w) const {
+@@ -2124,19 +2267,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
              ggml_backend_dev_get_props(dev.dev, &props);
              if (!props.caps.mmap_support) {
                  ml.use_mmap = false;
@@ -48308,7 +48328,7 @@ index 1d5b652f0..f9b1501b4 100644
                  break;
              }
          }
-@@ -2196,39 +2327,38 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2196,39 +2328,38 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
          splits[i] = split_sum != 0.0f ? splits[i] / split_sum : float(i + 1) / n_devices();
      }
  
@@ -48359,7 +48379,7 @@ index 1d5b652f0..f9b1501b4 100644
      // assign the input layer.  Default: the upstream host placement.  On a discrete multi-GPU box
      // the input embedding then lives in host memory and the scheduler peels a CPU split off every
      // graph; the 0029 single-thread heuristic keeps that split from spinning the OpenMP pool, and
-@@ -2249,7 +2379,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2249,7 +2380,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
      // placement unit whose weights it reads (see `layer_weights()`)
      pimpl->dev_layer.resize(n_layer_all);
      for (int il = 0; il < n_layer_all; ++il) {
@@ -48367,7 +48387,7 @@ index 1d5b652f0..f9b1501b4 100644
          const int ip = llama_layer_weights_placement() ? layer_weights(il) : il;
          pimpl->dev_layer[il] = dev_place[ip];
          if (ip != il) {
-@@ -2259,7 +2388,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2259,7 +2389,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
      }
  
      // assign the output layer
@@ -48375,7 +48395,7 @@ index 1d5b652f0..f9b1501b4 100644
      pimpl->dev_output = dev_place[n_layer_place];
  
      // issue #439: record WHERE the weights land, before the `-lme` plan runs.  The plan's memory-fit
-@@ -2345,6 +2473,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2345,6 +2474,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
  
      ml.done_getting_tensors();
  
@@ -48384,7 +48404,7 @@ index 1d5b652f0..f9b1501b4 100644
      if (per_layer_tok_embd && ml.lazy.has(per_layer_tok_embd)) {
          LLAMA_LOG_INFO("%s: enabling prefetch for '%s'\n", __func__, per_layer_tok_embd->name);
  
-@@ -2358,6 +2488,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2358,6 +2489,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
          }
      }
  
@@ -48392,7 +48412,7 @@ index 1d5b652f0..f9b1501b4 100644
      moe_host_expert_bytes = ml.moe_host_expert_bytes;
  
      load_prec_policy(ml);
-@@ -2413,13 +2544,11 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2413,13 +2545,11 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
  
          std::vector<ggml_backend_buffer_ptr> bufs;
  
@@ -48406,7 +48426,7 @@ index 1d5b652f0..f9b1501b4 100644
          // wip/host-expert-master-drop (TODO #55): a POOL-BACKED host expert master keeps its tensors in
          // the read-only model mapping instead of a full pinned allocation (`--host-experts pool`).  The
          // mapping is the source of truth (page cache / GGUF on disk, reclaimable), the bounded pinned
-@@ -2429,6 +2558,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2429,6 +2559,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
          const bool host_master_mapped = ml.host_expert_master_mapped() && !ml.no_alloc && dev != nullptr && buft != nullptr &&
              buft == ggml_backend_dev_moe_host_master_buft(dev);
  
@@ -48414,7 +48434,7 @@ index 1d5b652f0..f9b1501b4 100644
              const size_t max_size = ggml_get_max_tensor_size(ctx);
  
              for (uint32_t idx = 0; idx < ml.files.size(); idx++) {
-@@ -2459,6 +2589,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2459,6 +2590,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                  throw std::runtime_error(format("host expert master: no mapped range covers the %s expert tensors",
                                                  ggml_backend_buft_name(buft)));
              }
@@ -48422,7 +48442,7 @@ index 1d5b652f0..f9b1501b4 100644
              GGML_ASSERT(!ml.no_alloc);
              const size_t max_size = ggml_get_max_tensor_size(ctx);
  
-@@ -2479,6 +2610,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2479,6 +2611,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                      bufs.emplace_back(buf);
                  }
              }
@@ -48433,7 +48453,7 @@ index 1d5b652f0..f9b1501b4 100644
              for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
                  const auto * w = ml.get_weight(ggml_get_name(t));
                  if (w != nullptr) {
-@@ -2533,7 +2668,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2533,7 +2669,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
      }
  
      if (llama_supports_gpu_offload()) {
@@ -48441,7 +48461,7 @@ index 1d5b652f0..f9b1501b4 100644
          // the report counts placement units, so a 24-block model that repeats 12 of them reads 25/25 rather
          // than 49/49 over cache slots that carry no weights of their own (issue #420)
          const int n_gpu = std::min(n_gpu_layers, n_layer_place);
-@@ -2545,8 +2679,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2545,8 +2680,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
          }
          LLAMA_LOG_INFO("%s: offloading %d repeating layers to GPU\n", __func__, n_repeating);
  
@@ -48450,7 +48470,7 @@ index 1d5b652f0..f9b1501b4 100644
          const int max_backend_supported_layers = n_layer_place + 1;
          const int max_offloadable_layers       = n_layer_place + 1;
  
-@@ -2601,6 +2733,15 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2601,6 +2734,15 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
  
      if (use_mmap_buffer) {
          for (size_t idx = 0; idx < ml.mappings.size(); idx++) {
@@ -48466,7 +48486,7 @@ index 1d5b652f0..f9b1501b4 100644
              pimpl->mapping_paths.emplace_back(ml.files.at(idx)->path());
              pimpl->mappings.emplace_back(std::move(ml.mappings[idx]));
          }
-@@ -2612,6 +2753,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2612,6 +2754,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
  
      load_tensors_hadamard();
  
@@ -48474,7 +48494,7 @@ index 1d5b652f0..f9b1501b4 100644
      ml.report_host_expert_placement();
  
      // TODO #135: refuse a degenerate `-sm tensor` spread of the host-resident expert tables (a silent ~5x
-@@ -3105,6 +3247,13 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() con
+@@ -3105,6 +3248,13 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() con
              }
          }
      }
@@ -48488,7 +48508,151 @@ index 1d5b652f0..f9b1501b4 100644
      return ret;
  }
  
-@@ -4154,6 +4303,8 @@ llama_model_params llama_model_default_params() {
+@@ -3660,6 +3810,9 @@ std::shared_ptr<const llama_mtp_draft_vocab> llama_model::mtp_draft_vocab_get(in
+ 
+     const ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(out->buffer);
+ 
++    const char * e_bal = getenv("LLAMA_MTP_VOCAB_BALANCED");
++    const bool use_balanced = (e_bal == nullptr || atoi(e_bal) != 0);
++
+     // the lock covers the build, so that contexts created at the same time with the same n_keep share one subset
+     std::lock_guard<std::mutex> lock(pimpl->mtp_draft_mutex);
+ 
+@@ -3667,21 +3820,22 @@ std::shared_ptr<const llama_mtp_draft_vocab> llama_model::mtp_draft_vocab_get(in
+     for (auto it = cache.begin(); it != cache.end(); ) {
+         it = it->second.expired() ? cache.erase(it) : std::next(it);
+     }
+-    const auto key = std::make_pair(n_keep, buft);
++    const auto key = std::make_pair(std::make_pair(n_keep, use_balanced), buft);
+     if (auto it = cache.find(key); it != cache.end()) {
+         return it->second.lock();
+     }
+ 
+     std::string why;
++    std::string mode_desc;
+     std::vector<int64_t> ids;      // the token id each selected row scatters to
+     std::vector<int64_t> rows;     // the HEAD ROW each selected row is copied from
+-    ids.reserve(n_vocab);
+-    rows.reserve(n_vocab);
+     if (d2t_trimmed) {
+         // the first n_keep DRAFT rows of the trimmed head, scattered to the token ids the table names.  A
+         // control/user-defined token is draftable on this arm only when the file's own draft rows contain it --
+         // the head has no row to copy otherwise (the census line says which arm ran).
+-        std::vector<int64_t> map((size_t) n_rows);
++        ids.reserve((size_t) n_keep);
++        rows.reserve((size_t) n_keep);
++        std::vector<int64_t> map((size_t) n_keep);
+         ggml_backend_tensor_get(d2t, map.data(), 0, map.size() * sizeof(int64_t));
+         for (int64_t r = 0; r < n_keep; ++r) {
+             ids.push_back(map[(size_t) r]);
+@@ -3691,17 +3845,48 @@ std::shared_ptr<const llama_mtp_draft_vocab> llama_model::mtp_draft_vocab_get(in
+             LLAMA_LOG_WARN("%s: mtp_draft_vocab = %d declined on a d2t-trimmed head: %s\n", __func__, n_keep, why.c_str());
+             return nullptr;
+         }
++        mode_desc = ", mapped through the file's d2t table";
+     } else {
+         if (!mtp_draft_vocab_ids_follow_merge_order(vocab, why)) {
+             LLAMA_LOG_ERROR("%s: mtp_draft_vocab = %d ignored: %s\n", __func__, n_keep, why.c_str());
+             return nullptr;
+         }
+-        for (int t = 0; t < n_vocab; ++t) {
+-            const int attr = (int) vocab.token_get_attr(t);
+-            if (t < n_keep || (attr & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED))) {
+-                ids.push_back(t);
+-                rows.push_back(t);
+-            }
++        llama_mtp_vocab_plan_params plan_params;
++        plan_params.balanced = use_balanced;
++        llama_mtp_vocab_plan_stats plan_stats;
++        char stack_buf[256];
++        std::string tmp_piece;
++        ids = llama_mtp_vocab_build_plan(
++            n_vocab,
++            n_keep,
++            [&](int32_t t) -> llama_mtp_vocab_token_info {
++                const int attr = (int) vocab.token_get_attr(t);
++                llama_mtp_vocab_token_info info;
++                info.is_special = (attr & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED)) != 0;
++                info.is_byte    = (attr & LLAMA_TOKEN_ATTR_BYTE) != 0;
++                info.is_unused  = (attr & LLAMA_TOKEN_ATTR_UNUSED) != 0;
++                if (!info.is_special && !info.is_unused) {
++                    int32_t len = vocab.token_to_piece(t, stack_buf, (int32_t) sizeof(stack_buf), 0, /*special=*/ true);
++                    if (len < 0) {
++                        tmp_piece.resize((size_t) (-len));
++                        len = vocab.token_to_piece(t, tmp_piece.data(), (int32_t) tmp_piece.size(), 0, /*special=*/ true);
++                        if (len > 0) {
++                            info.piece = std::string_view(tmp_piece.data(), (size_t) len);
++                        }
++                    } else if (len > 0) {
++                        info.piece = std::string_view(stack_buf, (size_t) len);
++                    }
++                }
++                return info;
++            },
++            plan_params,
++            &plan_stats);
++        rows = ids;
++        if (plan_stats.used_balanced) {
++            mode_desc = format(", balanced: ascii=%d cjk=%d other=%d fixed=%d",
++                    plan_stats.n_ascii, plan_stats.n_cjk, plan_stats.n_other, plan_stats.n_fixed);
++        } else {
++            mode_desc = ", prefix (id < N)";
+         }
+     }
+     const int64_t n_sel = (int64_t) ids.size();
+@@ -3710,13 +3895,36 @@ std::shared_ptr<const llama_mtp_draft_vocab> llama_model::mtp_draft_vocab_get(in
+     }
+     const size_t row_bytes = out->nb[1];
+     std::vector<uint8_t> host((size_t) n_sel * row_bytes);
+-    for (size_t j = 0; j < ids.size(); ) {
+-        size_t k = j;
+-        while (k + 1 < ids.size() && rows[k + 1] == rows[k] + 1) {
+-            k++;
++    // Count the contiguous row runs.  The legacy prefix rule is one run; the balanced planner scatters
++    // its rows over the whole vocabulary (one run per token), so above a handful of runs gather them
++    // in ONE ggml_backend_tensor_get_n: the CUDA/HIP buffer path enqueues every row copy on one stream
++    // and synchronises once instead of paying a host round-trip for every row.
++    size_t n_runs = 0;
++    for (size_t j = 0; j < rows.size(); ++j) {
++        if (j == 0 || rows[j] != rows[j - 1] + 1) {
++            n_runs++;
++        }
++    }
++    if (n_runs <= 8) {
++        for (size_t j = 0; j < ids.size(); ) {
++            size_t k = j;
++            while (k + 1 < ids.size() && rows[k + 1] == rows[k] + 1) {
++                k++;
++            }
++            ggml_backend_tensor_get(out, host.data() + j * row_bytes, (size_t) rows[j] * row_bytes, (k - j + 1) * row_bytes);
++            j = k + 1;
++        }
++    } else {
++        const size_t n_sel_size = rows.size();
++        std::vector<const ggml_tensor *> t_ptrs(n_sel_size, out);
++        std::vector<size_t> offsets(n_sel_size);
++        std::vector<size_t> sizes(n_sel_size, row_bytes);
++        std::vector<size_t> data_offsets(n_sel_size);
++        for (size_t j = 0; j < n_sel_size; ++j) {
++            offsets[j]      = (size_t) rows[j] * row_bytes;
++            data_offsets[j] = j * row_bytes;
+         }
+-        ggml_backend_tensor_get(out, host.data() + j * row_bytes, (size_t) rows[j] * row_bytes, (k - j + 1) * row_bytes);
+-        j = k + 1;
++        ggml_backend_tensor_get_n(t_ptrs.data(), host.data(), offsets.data(), sizes.data(), data_offsets.data(), n_sel_size);
+     }
+ 
+     auto res = std::make_shared<llama_mtp_draft_vocab>();
+@@ -3746,7 +3954,7 @@ std::shared_ptr<const llama_mtp_draft_vocab> llama_model::mtp_draft_vocab_get(in
+     LLAMA_LOG_INFO("%s: mtp_draft_vocab = %d: MTP draft head uses %lld of %lld rows (%.2f MiB of %s, %s)%s\n", __func__, n_keep,
+                    (long long) n_sel, (long long) n_rows, (double) (n_sel * row_bytes) / 1048576.0, ggml_type_name(out->type),
+                    ggml_backend_buft_name(buft),
+-                   d2t_trimmed ? ", mapped through the file's d2t table" : "");
++                   mode_desc.c_str());
+ 
+     cache[key] = res;
+     return res;
+@@ -4154,6 +4362,8 @@ llama_model_params llama_model_default_params() {
          /*.split_mode                  =*/ LLAMA_SPLIT_MODE_LAYER,
          /*.load_mode                   =*/ LLAMA_LOAD_MODE_AUTO,
          /*.lazy_mode                   =*/ LLAMA_LAZY_MODE_AUTO,
@@ -48661,6 +48825,367 @@ index 16eaa8c96..d7ec1210b 100644
  
      // optional, runs after the scale pass
      virtual void post_arch_tensors(llama_model_loader &) {}
+diff --git a/src/llama-mtp-vocab-plan.h b/src/llama-mtp-vocab-plan.h
+new file mode 100644
+index 000000000..be4e14fba
+--- /dev/null
++++ b/src/llama-mtp-vocab-plan.h
+@@ -0,0 +1,355 @@
++#pragma once
++
++// Standalone, dependency-free planner for `--spec-draft-mtp-vocab N`.
++//
++// Multilingual BPE vocabularies (such as Qwen3/Qwen3.8) place ASCII/Latin merges
++// at low token IDs and CJK/other scripts at much higher token IDs. A naive
++// `id < N` prefix cutoff starves CJK almost completely and forces the drafter's
++// 1/8 out-of-subset fallback latch to fire on every Chinese request.
++//
++// This header classifies each decoded UTF-8 token piece into script buckets
++// (ASCII/Latin, CJK, Other) and allocates the budget across them in BPE/ID
++// order with slack redistribution. If a vocabulary has no CJK tokens (or when
++// balanced mode is disabled), it degrades identically to the legacy prefix rule
++// (`id < N` plus control/user-defined tokens).
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <string_view>
++#include <vector>
++
++enum llama_mtp_vocab_script : uint8_t {
++    LLAMA_MTP_SCRIPT_ASCII = 0,
++    LLAMA_MTP_SCRIPT_CJK   = 1,
++    LLAMA_MTP_SCRIPT_OTHER = 2,
++};
++
++struct llama_mtp_vocab_token_info {
++    std::string_view piece;
++    bool is_special = false; // LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED
++    bool is_byte    = false; // LLAMA_TOKEN_ATTR_BYTE
++    bool is_unused  = false; // LLAMA_TOKEN_ATTR_UNUSED
++};
++
++struct llama_mtp_vocab_plan_params {
++    int32_t w_ascii  = 50;
++    int32_t w_cjk    = 45;
++    int32_t w_other  = 5;
++    bool    balanced = true;
++};
++
++struct llama_mtp_vocab_plan_stats {
++    bool    used_balanced = false;
++    int32_t n_fixed       = 0;
++    int32_t n_ascii       = 0;
++    int32_t n_cjk         = 0;
++    int32_t n_other       = 0;
++    int32_t total_ascii   = 0;
++    int32_t total_cjk     = 0;
++    int32_t total_other   = 0;
++};
++
++inline bool llama_mtp_vocab_is_cjk(uint32_t cp) {
++    return (cp >= 0x3000u  && cp <= 0x303Fu)  || // CJK Symbols and Punctuation
++           (cp >= 0x3400u  && cp <= 0x4DBFu)  || // CJK Unified Ideographs Extension A
++           (cp >= 0x4E00u  && cp <= 0x9FFFu)  || // CJK Unified Ideographs
++           (cp >= 0xF900u  && cp <= 0xFAFFu)  || // CJK Compatibility Ideographs
++           (cp >= 0xFF00u  && cp <= 0xFFEFu)  || // Halfwidth and Fullwidth Forms
++           (cp >= 0x20000u && cp <= 0x2CEAFu) || // CJK Unified Ideographs Extensions B-E
++           (cp >= 0x2CEB0u && cp <= 0x2EBEFu) || // CJK Unified Ideographs Extension F
++           (cp >= 0x30000u && cp <= 0x3134Fu);   // CJK Unified Ideographs Extension G
++}
++
++inline bool llama_mtp_vocab_is_latin_or_ascii(uint32_t cp) {
++    return cp <= 0x024Fu ||                      // ASCII + Latin-1 Supplement + Latin Extended-A/B
++           (cp >= 0x2000u && cp <= 0x206Fu);     // General Punctuation
++}
++
++// Strict UTF-8 decoder: advances pos and writes decoded codepoint.
++// Returns false on truncated, overlong, surrogate, or invalid byte sequences.
++inline bool llama_mtp_vocab_utf8_next(std::string_view s, size_t & pos, uint32_t & cp) {
++    if (pos >= s.size()) {
++        return false;
++    }
++    const uint8_t b0 = static_cast<uint8_t>(s[pos]);
++    if (b0 < 0x80u) {
++        cp = b0;
++        pos += 1;
++        return true;
++    }
++    if ((b0 & 0xE0u) == 0xC0u) {
++        if (pos + 2 > s.size()) {
++            return false;
++        }
++        const uint8_t b1 = static_cast<uint8_t>(s[pos + 1]);
++        if ((b1 & 0xC0u) != 0x80u) {
++            return false;
++        }
++        const uint32_t v = ((static_cast<uint32_t>(b0 & 0x1Fu)) << 6) |
++                           static_cast<uint32_t>(b1 & 0x3Fu);
++        if (v < 0x80u) {
++            return false;
++        }
++        cp = v;
++        pos += 2;
++        return true;
++    }
++    if ((b0 & 0xF0u) == 0xE0u) {
++        if (pos + 3 > s.size()) {
++            return false;
++        }
++        const uint8_t b1 = static_cast<uint8_t>(s[pos + 1]);
++        const uint8_t b2 = static_cast<uint8_t>(s[pos + 2]);
++        if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) {
++            return false;
++        }
++        const uint32_t v = ((static_cast<uint32_t>(b0 & 0x0Fu)) << 12) |
++                           ((static_cast<uint32_t>(b1 & 0x3Fu)) << 6)  |
++                           static_cast<uint32_t>(b2 & 0x3Fu);
++        if (v < 0x800u || (v >= 0xD800u && v <= 0xDFFFu)) {
++            return false;
++        }
++        cp = v;
++        pos += 3;
++        return true;
++    }
++    if ((b0 & 0xF8u) == 0xF0u) {
++        if (pos + 4 > s.size()) {
++            return false;
++        }
++        const uint8_t b1 = static_cast<uint8_t>(s[pos + 1]);
++        const uint8_t b2 = static_cast<uint8_t>(s[pos + 2]);
++        const uint8_t b3 = static_cast<uint8_t>(s[pos + 3]);
++        if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) {
++            return false;
++        }
++        const uint32_t v = ((static_cast<uint32_t>(b0 & 0x07u)) << 18) |
++                           ((static_cast<uint32_t>(b1 & 0x3Fu)) << 12) |
++                           ((static_cast<uint32_t>(b2 & 0x3Fu)) << 6)  |
++                           static_cast<uint32_t>(b3 & 0x3Fu);
++        if (v < 0x10000u || v > 0x10FFFFu) {
++            return false;
++        }
++        cp = v;
++        pos += 4;
++        return true;
++    }
++    return false;
++}
++
++inline llama_mtp_vocab_script llama_mtp_vocab_classify_utf8(std::string_view piece) {
++    if (piece.empty()) {
++        return LLAMA_MTP_SCRIPT_OTHER;
++    }
++    bool has_cjk   = false;
++    bool has_other = false;
++    size_t pos = 0;
++    while (pos < piece.size()) {
++        uint32_t cp = 0;
++        if (!llama_mtp_vocab_utf8_next(piece, pos, cp)) {
++            return LLAMA_MTP_SCRIPT_OTHER;
++        }
++        if (llama_mtp_vocab_is_cjk(cp)) {
++            has_cjk = true;
++        } else if (!llama_mtp_vocab_is_latin_or_ascii(cp)) {
++            has_other = true;
++        }
++    }
++    if (has_cjk) {
++        return LLAMA_MTP_SCRIPT_CJK;
++    }
++    if (has_other) {
++        return LLAMA_MTP_SCRIPT_OTHER;
++    }
++    return LLAMA_MTP_SCRIPT_ASCII;
++}
++
++// Select a deterministic, sorted, deduplicated list of token IDs.
++//
++// `get_info(int32_t token_id)` must return a `llama_mtp_vocab_token_info` whose
++// `piece` is valid for the duration of the call (used immediately for script
++// classification, never stored).
++//
++// Behavior:
++//   - If `!params.balanced`, all weights <= 0, or the vocabulary contains zero
++//     non-fixed CJK tokens: returns the legacy prefix `{id < n_keep} U special`.
++//   - Otherwise: reserves special tokens (CONTROL|USER_DEFINED; takes precedence
++//     over UNUSED so control tokens are never dropped), then byte/single-byte
++//     tokens, skips ordinary non-special UNUSED tokens, and water-fills the
++//     remaining budget across ASCII, CJK, and Other buckets in ascending
++//     token-ID (BPE merge) order.
++//     In balanced mode, the returned vector strictly satisfies size() <= n_keep.
++template <typename TokenInfoFn>
++inline std::vector<int64_t> llama_mtp_vocab_build_plan(
++        int32_t n_vocab,
++        int32_t n_keep,
++        TokenInfoFn && get_info,
++        const llama_mtp_vocab_plan_params & params = {},
++        llama_mtp_vocab_plan_stats * stats_out = nullptr) {
++    llama_mtp_vocab_plan_stats stats;
++    std::vector<int64_t> ids;
++
++    if (n_vocab <= 0 || n_keep <= 0) {
++        if (stats_out) {
++            *stats_out = stats;
++        }
++        return ids;
++    }
++    if (n_keep >= n_vocab) {
++        ids.reserve(static_cast<size_t>(n_vocab));
++        for (int32_t t = 0; t < n_vocab; ++t) {
++            ids.push_back(t);
++        }
++        if (stats_out) {
++            *stats_out = stats;
++        }
++        return ids;
++    }
++
++    const int32_t weights[3] = {
++        params.w_ascii > 0 ? params.w_ascii : 0,
++        params.w_cjk   > 0 ? params.w_cjk   : 0,
++        params.w_other > 0 ? params.w_other : 0,
++    };
++    const bool have_weights = (weights[0] + weights[1] + weights[2]) > 0;
++
++    if (!params.balanced || !have_weights) {
++        ids.reserve(static_cast<size_t>(n_keep) + 64);
++        for (int32_t t = 0; t < n_keep; ++t) {
++            ids.push_back(t);
++        }
++        for (int32_t t = n_keep; t < n_vocab; ++t) {
++            const llama_mtp_vocab_token_info info = get_info(t);
++            if (info.is_special) {
++                ids.push_back(t);
++            }
++        }
++        if (stats_out) {
++            *stats_out = stats;
++        }
++        return ids;
++    }
++
++    std::vector<int64_t> special_ids;
++    std::vector<int64_t> byte_ids;
++    std::vector<int64_t> buckets[3];
++
++    special_ids.reserve(64);
++    byte_ids.reserve(256);
++    for (int b = 0; b < 3; ++b) {
++        buckets[b].reserve(static_cast<size_t>(n_vocab) / 3);
++    }
++
++    for (int32_t t = 0; t < n_vocab; ++t) {
++        const llama_mtp_vocab_token_info info = get_info(t);
++        // Explicit precedence: is_special (CONTROL | USER_DEFINED) takes priority over
++        // is_unused so control/user-defined tokens are never dropped even if a
++        // tokenizer auto-tags them as CONTROL | UNUSED (e.g. text containing "unused").
++        // Ordinary non-special UNUSED tokens are skipped in balanced mode.
++        if (info.is_special) {
++            special_ids.push_back(t);
++            continue;
++        }
++        if (info.is_unused) {
++            continue;
++        }
++        if (info.is_byte || info.piece.size() == 1) {
++            byte_ids.push_back(t);
++            continue;
++        }
++        const llama_mtp_vocab_script sc = llama_mtp_vocab_classify_utf8(info.piece);
++        buckets[static_cast<size_t>(sc)].push_back(t);
++    }
++
++    stats.total_ascii = static_cast<int32_t>(buckets[LLAMA_MTP_SCRIPT_ASCII].size());
++    stats.total_cjk   = static_cast<int32_t>(buckets[LLAMA_MTP_SCRIPT_CJK].size());
++    stats.total_other = static_cast<int32_t>(buckets[LLAMA_MTP_SCRIPT_OTHER].size());
++
++    // Degrade identically to the legacy prefix rule when the vocab has no CJK tokens:
++    // {id < n_keep} U special, ascending.  special_ids is already ascending, so appending only the
++    // ones past the prefix preserves the exact order without a vocabulary-sized bitmap / second pass.
++    if (buckets[LLAMA_MTP_SCRIPT_CJK].empty()) {
++        ids.reserve(static_cast<size_t>(n_keep) + special_ids.size());
++        for (int32_t t = 0; t < n_keep; ++t) {
++            ids.push_back(t);
++        }
++        for (int64_t id : special_ids) {
++            if (id >= n_keep) {
++                ids.push_back(id);
++            }
++        }
++        stats.used_balanced = false;
++        if (stats_out) {
++            *stats_out = stats;
++        }
++        return ids;
++    }
++
++    stats.used_balanced = true;
++    ids.reserve(static_cast<size_t>(n_keep));
++
++    // Fixed tokens: prioritize control/user-defined, then byte/single-byte tokens.
++    int32_t budget = n_keep;
++    const size_t n_take_special = std::min(special_ids.size(), static_cast<size_t>(budget));
++    ids.insert(ids.end(), special_ids.begin(), special_ids.begin() + static_cast<ptrdiff_t>(n_take_special));
++    budget -= static_cast<int32_t>(n_take_special);
++
++    const size_t n_take_byte = std::min(byte_ids.size(), static_cast<size_t>(budget));
++    ids.insert(ids.end(), byte_ids.begin(), byte_ids.begin() + static_cast<ptrdiff_t>(n_take_byte));
++    budget -= static_cast<int32_t>(n_take_byte);
++
++    stats.n_fixed = static_cast<int32_t>(n_take_special + n_take_byte);
++
++    // Water-filling quota allocation across active script buckets.
++    size_t alloc[3] = { 0, 0, 0 };
++    while (budget > 0) {
++        int64_t w_sum = 0;
++        for (int b = 0; b < 3; ++b) {
++            if (weights[b] > 0 && alloc[b] < buckets[b].size()) {
++                w_sum += weights[b];
++            }
++        }
++        if (w_sum <= 0) {
++            break;
++        }
++        int32_t given = 0;
++        for (int b = 0; b < 3; ++b) {
++            if (weights[b] <= 0 || alloc[b] >= buckets[b].size()) {
++                continue;
++            }
++            const int64_t share = (static_cast<int64_t>(budget) * weights[b]) / w_sum;
++            const size_t avail = buckets[b].size() - alloc[b];
++            const size_t take = std::min(avail, static_cast<size_t>(share));
++            alloc[b] += take;
++            given += static_cast<int32_t>(take);
++        }
++        if (given == 0) {
++            // Rounding residual: hand out one slot per active bucket in deterministic order.
++            for (int b = 0; b < 3 && budget > 0; ++b) {
++                if (weights[b] > 0 && alloc[b] < buckets[b].size()) {
++                    alloc[b] += 1;
++                    budget -= 1;
++                    given += 1;
++                }
++            }
++            continue;
++        }
++        budget -= given;
++    }
++
++    for (int b = 0; b < 3; ++b) {
++        ids.insert(ids.end(), buckets[b].begin(), buckets[b].begin() + static_cast<ptrdiff_t>(alloc[b]));
++    }
++    stats.n_ascii = static_cast<int32_t>(alloc[LLAMA_MTP_SCRIPT_ASCII]);
++    stats.n_cjk   = static_cast<int32_t>(alloc[LLAMA_MTP_SCRIPT_CJK]);
++    stats.n_other = static_cast<int32_t>(alloc[LLAMA_MTP_SCRIPT_OTHER]);
++
++    std::sort(ids.begin(), ids.end());
++    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
++
++    if (stats_out) {
++        *stats_out = stats;
++    }
++    return ids;
++}
 diff --git a/src/llama-quant.cpp b/src/llama-quant.cpp
 index d154a7662..8ba792f4b 100644
 --- a/src/llama-quant.cpp

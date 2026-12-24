@@ -1,4 +1,4 @@
-From d9173a4b1b176109b0a34ed06d107ad90d78fba1 Mon Sep 17 00:00:00 2001
+From b32c907e6ef0a505864c332f407fe389fdd36ce6 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:56 -0600
 Subject: [PATCH 17/20] rdna-boosts: block 0017: the CLI/args surface, the two
@@ -22,8 +22,11 @@ CONTRIBUTORS.md.
   file could otherwise set `LD_PRELOAD` in every child.
 * `tests/test-preset.cpp` pins the reader (the repeated keys, the per-variable cascade, the round trip and the
   refusals); an `env` line that reaches a program which cannot re-exec itself is ignored with a warning.
+
+r623 (contributor PR #624, @zhq445078388): --spec-draft-mtp-vocab help text describes the
+script-balanced subset and the LLAMA_MTP_VOCAB_BALANCED=0 legacy prefix arm.
 ---
- common/arg.cpp                       | 501 +++++++++++++++++++++++++--
+ common/arg.cpp                       | 502 +++++++++++++++++++++++++--
  common/arg.h                         |   1 +
  common/preset.cpp                    |  96 ++++-
  common/preset.h                      |   4 +
@@ -40,11 +43,11 @@ CONTRIBUTORS.md.
  tools/server/server-models-sched.cpp |   1 +
  tools/server/server-models.cpp       |  32 ++
  tools/server/server-models.h         |   3 +
- 17 files changed, 919 insertions(+), 53 deletions(-)
+ 17 files changed, 920 insertions(+), 53 deletions(-)
  create mode 100644 tests/test-preset.cpp
 
 diff --git a/common/arg.cpp b/common/arg.cpp
-index ff1ae264a..356cd7278 100644
+index ff1ae264a..43e5367f5 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
 @@ -349,9 +349,7 @@ common_models_handler common_models_handler_init(const common_params & params, l
@@ -556,7 +559,7 @@ index ff1ae264a..356cd7278 100644
          }
      ).set_env("LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_V"));
      add_opt(common_arg(
-@@ -4303,25 +4644,50 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -4303,25 +4644,51 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
      ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_CPU_MOE"));
      add_opt(common_arg(
          {"--spec-draft-n-cpu-moe", "--spec-draft-ncmoe", "-ncmoed", "--n-cpu-moe-draft"}, "N",
@@ -592,11 +595,12 @@ index ff1ae264a..356cd7278 100644
      ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MAX"));
 +    add_opt(common_arg(
 +        {"--spec-draft-mtp-vocab"}, "N",
-+        string_format("MTP drafts only: score the draft with the LM-head rows of token ids < N plus the "
-+                      "control/user-defined ids, then scatter into the full-vocabulary row of -inf "
-+                      "(default: %d = the full head; a file that carries a d2t table already trims its own "
-+                      "head). Only the DRAFT changes - the target still verifies the full vocabulary, so it "
-+                      "can lose a proposal but never accept a different token. It pays when "
++        string_format("MTP drafts only: score the draft with a script-balanced subset of up to N LM-head rows "
++                      "(ASCII/Latin, CJK, and other scripts in merge order, plus control/user-defined/byte tokens; "
++                      "LLAMA_MTP_VOCAB_BALANCED=0 selects the legacy token ids < N prefix), then scatter into the "
++                      "full-vocabulary row of -inf (default: %d = the full head; a file that carries a d2t table "
++                      "already trims its own head). Only the DRAFT changes - the target still verifies the full "
++                      "vocabulary, so it can lose a proposal but never accept a different token. It pays when "
 +                      "N * n_devices < the head's row count (measured +1.4%% on the dense 27B at 2 devices, "
 +                      "-2.2%% at 3), so the default is off. A request whose recent text is 1/8 or more outside the "
 +                      "subset drafts with the full head instead, latched for that request "
@@ -609,7 +613,7 @@ index ff1ae264a..356cd7278 100644
      add_opt(common_arg(
          {"--spec-draft-n-min"}, "N",
          string_format("minimum number of draft tokens to use for speculative decoding (default: %d)", params.speculative.draft.n_min),
-@@ -4339,6 +4705,59 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -4339,6 +4706,59 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.speculative.draft.n_ubatch = value;
          }
      ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_UBATCH"));
@@ -669,7 +673,7 @@ index ff1ae264a..356cd7278 100644
      add_opt(common_arg(
          {"--spec-synth-len"}, "L",
          "target mean synthetic acceptance length, including the target token (benchmarking only)",
-@@ -4453,7 +4872,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -4453,7 +4873,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
          [](common_params & params, const std::string & value) {
              const auto types_str = string_split<std::string>(value, ',');
              auto types = common_speculative_types_from_names(types_str);
@@ -688,7 +692,7 @@ index ff1ae264a..356cd7278 100644
          }
      ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_TYPE"));
      add_opt(common_arg(
-@@ -4486,6 +4915,26 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -4486,6 +4916,26 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.speculative.ngram_mod.n_match = value;
          }
      ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
@@ -715,7 +719,7 @@ index ff1ae264a..356cd7278 100644
  
      add_opt(common_arg(
          {"--spec-ngram-simple-size-n"}, "N",
-@@ -4976,6 +5425,12 @@ void common_params_add_preset_options(std::vector<common_arg> & args) {
+@@ -4976,6 +5426,12 @@ void common_params_add_preset_options(std::vector<common_arg> & args) {
          [](common_params &, const std::string &) { /* unused */ }
      ).set_env(COMMON_ARG_PRESET_DEDUP_CACHE_MODELS).set_preset_only());
  
@@ -1053,10 +1057,10 @@ index 3cd77046d..d5a51d35a 100644
  
  To measure the end-to-end effect of speculative decoding (throughput, latency, and draft acceptance) across diverse prompts, see the SPEED-Bench client in [tools/server/bench/speed-bench](../tools/server/bench/speed-bench/README.md).
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index c5406c96f..53b8b1298 100644
+index 06d9babe5..36920e1a8 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -403,6 +403,7 @@ llama_build_and_test(test-thread-safety.cpp  LABEL "main backend"  ARGS -m "${MO
+@@ -405,6 +405,7 @@ llama_build_and_test(test-thread-safety.cpp  LABEL "main backend"  ARGS -m "${MO
  set_tests_properties(test-thread-safety PROPERTIES FIXTURES_REQUIRED test-download-model)
  
  llama_build_and_test(test-arg-parser.cpp  LABEL behavior)

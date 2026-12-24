@@ -246,7 +246,7 @@ campaign code applied the r106 build already gives three different greedy texts 
 |---|---|---|
 | not given (`0`) | no | baseline: the full LM head, no subset, no scatter (every GGUF on this box) |
 | not given (`0`) | yes | upstream's `d2t` trim — the file's head is already trimmed and the scatter uses the table |
-| `N > 0` | no | the runtime subset over the full head (the r107 form): rows `id < N` plus control/user-defined ids |
+| `N > 0` | no | the runtime subset over the full head: since r623 the **script-balanced** subset (control/user-defined/byte tokens, then ASCII/Latin 50 %, CJK 45 %, other 5 % in merge order; `LLAMA_MTP_VOCAB_BALANCED=0` selects the r107 legacy form, rows `id < N` plus control/user-defined ids) |
 | `N > 0` | yes | the runtime subset of the **already-trimmed** head: the first `N` draft rows, scattered to `d2t[0..N)` |
 
 The `-lv 4` census line names the arm per draft context, so **quote it** in a result table — the target verifies either

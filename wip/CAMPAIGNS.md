@@ -1,3 +1,9 @@
+> **ARCHIVED (2026-12-24, r623): PR #624 script-balanced multilingual `--spec-draft-mtp-vocab` subset promoted to `archive/work/`** --
+> contributor PR #624 (`@zhq445078388` `register`) was folded by line ownership into existing blocks `0012` + `0013` + `0017` + `0019`
+> in `v20-6a72ead81-r623` (tree `099216eaa4720b28f0ccb8eb922aa979c7df0688`, derived tip `197522eae`).  The submission
+> dir is preserved (no stub) under `archive/work/pr-624-mtp-balanced-multilingual-draft-vocab-r617/`; record `WORKLOG.md`
+> 261224.005, `INVARIANTS.md` r623, `benchmarks/2026-12-24-pr624-mtp-balanced-vocab.md`.
+
 > **ARCHIVED (2026-12-23, r619): PR #622 prefill MoE up+gate split merge promoted to `archive/work/`** --
 > contributor PR #622 (`@zhq445078388` `register`) was folded into existing block `0012` in
 > `v20-6a72ead81-r619` (tree `2427045b597f715a356cdbf7bc5dad911cac6b92`, derived tip `56ec7dbf8`).  The submission
