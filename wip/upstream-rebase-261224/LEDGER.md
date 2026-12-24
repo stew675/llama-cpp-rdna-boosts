@@ -14,7 +14,7 @@ versus the previous hop's tree, or `MOVED` + the gate that sanctioned it.  `re-c
 | **HOP-0** | baseline `a2671bea9` (r628) | – | `523331c40` | PASS | ok (`all`) | `1c5d32ac537d` (4B Q8_0 3-GPU) | – | prefill KLD `0.000000 / 100.000 %`; FA 8023/8023 per ROCm device; preserve PASS | **DONE** 2026-12-24 |
 | **HOP-1** | `6a72ead81..f9e6c2572` | 15 (1 skipped/absorbed) | `d6c4aab6d` | PASS (4 absorbed) | ok (`all`) | `1c5d32ac537d` == HOP-0 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `8023/8023` ROCm0+ROCm1; `test-arg-parser` OK; `test-llama-archs` pre-existing gemma4 abort; gpu-faults clean; evidence recorded on `d6c4aab6d` | **DONE** 2026-12-24 |
 | **HOP-2** | `f9e6c2572..8fc9d4a59` | 15 (+2 carry fixups) | `158e16407` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-1 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `8023/8023` x3 devices; `gate-kv-residency` PASS; `check-gen-docs` PASS; gpu-faults clean; evidence recorded on `158e16407` | **DONE** 2026-12-24 |
-| **HOP-3** | `8fc9d4a59..eab7ba7ff` | 15 | – | – | – | – | – | – | **PENDING** |
+| **HOP-3** | `8fc9d4a59..eab7ba7ff` | 15 | `8dfe9676d` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-2 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `8023/8023` x3; `gate-gdn-epi` PASS; `gate-fused-probe-splits` PASS; `SSM_CONV` 77/77 x3; gpu-faults clean; evidence recorded on `8dfe9676d` | **DONE** 2026-12-24 |
 | **HOP-4** | `eab7ba7ff..869eb9625` | 15 | – | – | – | – | – | – | **PENDING** |
 | **HOP-5** | `869eb9625..e251ff1fd` | 14 | – | – | – | – | – | – | **PENDING** |
 | **HOP-6** | `e251ff1fd..4ad6576f7` | 15 | – | – | – | – | – | – | **PENDING** |
@@ -167,3 +167,39 @@ the block that last touches `common/arg.cpp`). Carry tip `d278188bb`, tree
   journal clean);
 - `check-gpu-faults.sh --since '30 minutes ago'` clean; evidence recorded on tree `158e16407` for coherence,
   gate-prefill-logits, flash-attn-ext, gate-kv-residency, check-gen-docs.
+
+---
+
+## HOP-3 — ssm_conv_state token tiling, fused-op-probe ACCEL, Vulkan/OpenCL (`8fc9d4a59..eab7ba7ff`) — DONE 2026-12-24
+
+**Landed:** 15 upstream commits. Carry tip `3674d1d5f2a1a60215ac5c34647828756aa650b2`, tree
+`8dfe9676d78476a09927d5237e8e4485d25d8779`.
+
+**Conflicts and resolutions (1 commit):**
+- **`cbaade73f` — `ggml/src/ggml-cuda/fusion.cu` (modify/delete, delivery deleted it):** ported the two
+  predicate edits into `ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu` — `ggml_cuda_try_fuse_ssm_conv_hist` drops
+  `n_t > 32` and adds `(n_t > 64 && n_dst > n_t)`, `ggml_cuda_try_fuse_ssm_conv_state` drops `n_t > 32`; also
+  relaxed the delivery-added gather shape gate in `ggml_cuda_gather_ssm_conv_state` (same `n_t > 32` bound)
+  so graph_optimize matches the widened matcher while keeping the `ggml_cuda_gdn_conv_claimed_at_cat` guard.
+  Then `git rm ggml/src/ggml-cuda/fusion.cu`.  `ssm-conv.cu` (64-token tiles, `conv_state_seg=64`) and the new
+  `test_ssm_conv_state` cases (Ts 130/512, `-o SSM_CONV` 77/77) auto-merged.
+
+**Guards and semantic checks:**
+- `preserve.py --before 8fc9d4a59 d278188bb --after eab7ba7ff HEAD` — **PASS** LOST 0 (FA 7742, files 1218,
+  options 23, defines 219, env 671; 24 pre-existing dead tile instances).
+- T-74 over the 7 existing shared files: 0 delivery lines missing, 0 upstream lines missing; `fusion.cu` is
+  deleted in delivery and its two hunks were ported (verified in try-fuse) plus the third delivery gate relaxed.
+  `src/llama-context.cpp` auto-merged upstream's `is_cpu_accel` probe acceptance (`f59b660b5`) alongside the
+  delivery layer-weights probe (`model.dev_layer(model.layer_weights(node.il))`) — both present.
+- build `~/bin/build-llama-rocm` (`all`) rc 0.
+
+**Ladder (tree `8dfe9676d`):**
+- coherence `1c5d32ac537d` == HOP-2; `gate-prefill-logits.sh` **PASS** `0.000000 / 100.000 %`;
+  `FLASH_ATTN_EXT` **8023/8023** on ROCm0/1/2;
+- `gate-gdn-epi.sh` (with `GPU_MERGED=0,1,2`) **PASS** — f32/q4k/merged decode+verify mechanism lines, all arms
+  bit-identical to fused-off at ub 2/4/8/512;
+- `gate-fused-probe-splits.sh` **PASS** — fixture audit + real-model NGPU=3 Flash-Next arms (default/plain/
+  dense-always/sparse/rows-off, splits=4, text hashes as recorded by the gate);
+- `test-backend-ops -o SSM_CONV` **77/77** on ROCm0/1/2 (new `Ts=130/512` tiling cases);
+- `check-gpu-faults.sh` clean; evidence recorded on tree `8dfe9676d` for coherence, gate-prefill-logits,
+  flash-attn-ext, gate-gdn-epi, gate-fused-probe-splits, test-backend-ops-ssm-conv.
