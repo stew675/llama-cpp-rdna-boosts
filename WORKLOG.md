@@ -16,6 +16,29 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261224.004 (r622) -- release actions: tag/push, fork refresh, PR #623 commented and closed; container publish on the radiance worker owed
+
+**Release.**  `release.json` records `v20-6a72ead81-r622` (base `6a72ead81`, 20 official + 1 temporary = 21 default
+blocks, tree `6cd9b357f7e30415dd4e595b8da8dc8bc50caa4a`, derived tip `527d029b7`).  Release commit
+`49c61167d556c5c535c5f070894904dd1f98c5ed` on `main` tagged annotated `v20-6a72ead81-r622` (tag object
+`81fbf7875cc03c80991ce28e1adb9c029a67347c`) and pushed to `origin main` + tag.  Tag-triggered `Release patch set`
+run `51585381465` completed `success`; the two `Validate delivery set` runs (`51585381348` main, `51585381436` tag)
+were `in_progress` at record time.
+
+**Fork refresh.**  `scripts/fork-refresh.sh --push --yes`: strict 21/21 apply at base `6a72ead81`, tree
+`6cd9b357f7e30415dd4e595b8da8dc8bc50caa4a` match, applied tip `527d029b7` == `release.json.tip`, force-with-lease
+push to `git@github.com:stew675/llama.cpp.git` at `527d029b778493bbfabf124c381b70a72d7cc0a9` (`gh api
+repos/stew675/llama.cpp/branches/rdna-boosts` reads the same SHA and tree `6cd9b357f7e30415dd4e595b8da8dc8bc50caa4a`).
+
+**PR close-out.**  Comment posted to PR #623 (issue comment `8032953690`) with the integration notes, the three
+adaptations, block placement (`0001`/`0013`/`0016`), Linux validation and the Windows-claims scope; the PR was closed
+as promoted on the delivery repo.
+
+**Containers (owed).**  `scripts/build-containers.sh --verify-only` run after the tag reported the r622 tags
+`MISSING` (`3 missing, 0 stale, 0 module-coverage, 3/6 present`); the off-host radiance worker watcher polls every
+~10 min and had not yet built this tag.  No full container build was run on the primary box; `--verify-only` remains
+owed once the worker reports the image pushed.
+
 ## 261224.003 (r622) -- PR #623 accepted and folded (blocks `0001` + `0013` + `0016`): decode graph-cache retention, M4-D device `h_nextn` ping-pong and exact greedy device argmax; release `v20-6a72ead81-r622` prepared
 
 **Assessment (PR #623, `@zhq445078388`, base r617, folded on the r621 tree).**  Sound and accurate on the mechanism.
