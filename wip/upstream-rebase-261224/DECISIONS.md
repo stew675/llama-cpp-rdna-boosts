@@ -52,6 +52,12 @@ admission/parking/full-stop approach as priority (`block 0016`, `gate-kv-admit`,
 (router eviction guard `8aa63a888`, id_slot range check `9fe57f753`, hint injection `2bd161d32`, A2A/embeddings
 pool span `aa23e8815`) are added where they do not displace a delivery mechanism.
 
+**HOP-5 outcome (tree `9fcf52809`, 2026-12-24).** `2bd161d32` hint injection unioned: `prompt_hints` field appended
+after the delivery server chat params, `--prompt-hints` (`LLAMA_ARG_PROMPT_HINTS`) added to `common/arg.cpp`,
+`common/chat.{cpp,h}`/`common/json.h`/`server-common.{cpp,h}`/`server-context.cpp`/`server-realtime.cpp` unioned;
+delivery chat/CLI/server admission and tool-text protection kept, `check-gen-docs.sh` PASS, `test-chat`,
+`test-arg-parser`, `test-server-component` PASS.  No server scheduling site was displaced.
+
 ### D407 — Sparse-tile FA / RDNA tuning
 
 The delivery keeps its sparse-tile FA gates and RDNA tuning (`TODO` #484).  This delta's FA commits

@@ -16,7 +16,7 @@ versus the previous hop's tree, or `MOVED` + the gate that sanctioned it.  `re-c
 | **HOP-2** | `f9e6c2572..8fc9d4a59` | 15 (+2 carry fixups) | `158e16407` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-1 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `8023/8023` x3 devices; `gate-kv-residency` PASS; `check-gen-docs` PASS; gpu-faults clean; evidence recorded on `158e16407` | **DONE** 2026-12-24 |
 | **HOP-3** | `8fc9d4a59..eab7ba7ff` | 15 | `8dfe9676d` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-2 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `8023/8023` x3; `gate-gdn-epi` PASS; `gate-fused-probe-splits` PASS; `SSM_CONV` 77/77 x3; gpu-faults clean; evidence recorded on `8dfe9676d` | **DONE** 2026-12-24 |
 | **HOP-4** | `eab7ba7ff..869eb9625` | 15 (+1 carry fixup) | `628b532e0` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-3 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `8023/8023` x3; MUL_MAT `3275/3275` x3; MUL_MAT_ID `1793/1793` x3; width probe `RS=0` P=256/508 maxdiff 0; `gate-gdn-epi` PASS (`GPU_MERGED=0,1,2`); `gate-meta-slot` PASS; `gate-tq` 18/18; `SSM_CONV` 77/77 + `SSM_CONV_STATE` 22/22 + `GDN_PROLOGUE` 12/12 x3; `check-shlib-symbols` 16/16; `check-gen-docs` PASS; gpu-faults clean; evidence recorded on `628b532e0` | **DONE** 2026-12-24 |
-| **HOP-5** | `869eb9625..e251ff1fd` | 14 | – | – | – | – | – | – | **PENDING** |
+| **HOP-5** | `869eb9625..e251ff1fd` | 14 (+2 carry fixups) | `9fcf52809` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-4 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `8028/8028` x3; MUL_MAT `3275/3275` x3; MUL_MAT_ID `1793/1793` x3; width probe `RS=0` P=256/508 maxdiff 0; `test-backend-sched` PASS; `gate-lora-fusion` PASS; `test-chat`/`test-arg-parser`/`test-server-component` OK; `check-gen-docs` PASS; `check-shlib-symbols` 16/16; gpu-faults clean; cross-arch fingon/halo PASS; evidence recorded on `9fcf52809` | **DONE** 2026-12-24 |
 | **HOP-6** | `e251ff1fd..4ad6576f7` | 15 | – | – | – | – | – | – | **PENDING** |
 | **HOP-7** | `4ad6576f7..50f577f42` | 15 | – | – | – | – | – | – | **PENDING** |
 | **HOP-8** | `50f577f42..8fc662071` | 15 | – | – | – | – | – | – | **PENDING** |
@@ -296,3 +296,80 @@ the block that last touches `common/arg.cpp`). Carry tip `d278188bb`, tree
 - **Cross-arch (carry bundled and built on both boxes, tree `628b532e0`):** `fingon` (gfx1100) build rc 0, 9B Q8_0
   1-GPU greedy `aa6691ba9089` == local gfx1201; `halo` (gfx1151) build rc 0, 4B Q8_0 1-GPU greedy `1c5d32ac537d`
   == local gfx1201; both clean at `c689498ca`; evidence recorded `cross-arch-fingon`, `cross-arch-halo`.
+
+
+---
+
+## HOP-5 — hint injection, HIP staged row batching, MMVQ src1 grouping (`869eb9625..e251ff1fd`) — DONE 2026-12-24
+
+**Landed:** 14 upstream commits; carry tip `4583de793e9823c180bd9dbe1d8167ab7b4cbb3c`, tree
+`9fcf5280906bfbff9f7f3093880cd04ceba703e4`.  Two carry fixups after the range: `4f6d051da` (keep the
+`GGML_CUDA_GRAPH_OPT` `getenv` read visible to `preserve.py`'s env scanner while providing upstream's
+`ggml_cuda_graph_opt_enabled()` helper) and `4583de793` (invalidate stale Q8_1 cache entries on an in-place
+`src1` write, exposed by upstream's new `test_mul_mat_shared_src1`).
+
+**Conflicts and resolutions:**
+- **`471dec17a` (Vulkan FA Intel B70) — `flash_attn_cm1.comp`:** union — kept the delivery's `col_live` /
+  `tile_has_dead` dead-column staging, upstream's `V_INTEL_LAYOUT` `load_v_raw`/`v_raw_to_mat`, `col_sgs`/
+  `sg_split` and `direct_v` double-buffering; added `use_direct_v = direct_v && !USE_SPARSE && !tile_has_dead`
+  and the delivery flags on the `else if` direct-load condition so dead/sparse columns still stage through kvsh.
+- **`2bd161d32` (hint injection for tools) — `tools/server/server-common.h`, `server-context.cpp`:** union —
+  appended `bool prompt_hints = true;` after the delivery's `tool_text_protected`/`tool_text_control`/
+  `json_schema` fields and its designated initializer; `common/arg.cpp` gained `--prompt-hints`
+  (`LLAMA_ARG_PROMPT_HINTS`), `common/chat.{cpp,h}` gained `prompt_hint()`/`apply_prompt_hint()`,
+  `common/json.h` gained the reverse iterator; all delivery chat/CLI/server options and admission code preserved.
+  `tools/server/README.md` updated by the upstream commit; `check-gen-docs.sh` PASS.  `test-chat`,
+  `test-arg-parser` and `test-server-component` PASS.
+- **`e251ff1fd` (CUDA MMVQ src1 grouping, NVIDIA-only) — `mmvq.cu`, `mmvq.cuh`, `ggml-cuda.cu`,
+  `ggml-cuda-try-fuse.{cu,cuh}`, `fusion.cu/.cuh` (modify/delete):** delivery `mmvq.cu` architecture kept
+  (float* F32 dst kernel, ksplit/row-concat/rows-per-block, Q8_1 cache); upstream group delta adapted onto it —
+  `mmvq_group_args` + `mmvq_group()`; kernel template gains a trailing `typename... group_t` pack AFTER the
+  delivery `rows_per_block` parameter (`nrows_dst` non-const, group block/`block0`/`row_offset`, channel/sample
+  zeroing, item-split dot uses `row_offset[i]` for groups); `mmvq_flags_ncols_dst_1` helper added beside the
+  delivery switch; NVIDIA-only group launchers + the `#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)`
+  stubs added (group launch instantiates `<..., 0, mmvq_group_args>` and drops the dropped runtime `type_dst`;
+  `mmvq_get_src1_q8_1` lives inside the group block, delivery's Q8_1 cache block in
+  `ggml_cuda_mul_mat_vec_q` kept verbatim).  `mmvq.cuh` unions `MMVQ_MOE_MAX_BATCH_SIZE` with
+  `MMVQ_MAX_GROUP_SIZE=8` / `MMVQ_MAX_GROUP_BATCH_SIZE=4` and the group declarations.  `ggml-cuda.cu` keeps the
+  delivery graph_optimize (factored its alloc-deps block into `ggml_cuda_fusion_add_alloc_deps` so upstream's
+  wrapper can re-run it), adds upstream's `ggml_cuda_graph_opt_enabled` + `graph_optimize_mmvq_groups` wrapper
+  and points `.graph_optimize` at it; delivery interface hooks intact.  `fusion.cu`/`fusion.cuh` ported into
+  `ggml-cuda-try-fuse.{cu,cuh}` (group candidate/groupable/fused-next/can-move-before/try-fuse arm +
+  `ggml_cuda_fusion_reorder_mul_mat_vec_q`, placed last in `ggml_cuda_try_fuse` after delivery fusions) and
+  `git rm`'d.  Upstream test additions in `tests/test-backend-ops/fusion.cpp` and `tests/test-backend-sched.cpp`
+  auto-merged with every delivery test preserved.
+- **`4583de793` carry fixup (delivery bug exposed by `test_mul_mat_shared_src1`):** the delivery Q8_1 cache
+  reused stale rows after an in-place write to `src1` (`ggml_scale_inplace(x)` between two matmuls).  Added
+  `q8_1_cache_invalidate_written(node, old_count)` in `common-context.cuh`, called after each executed non-fused
+  node in `ggml_cuda_graph_compute` with the cache size snapshot before the node (drops only pre-existing
+  entries whose root/alias is written, so fused producers' own fresh entries survive).  `test-backend-sched` now
+  passes silently (all 214 cases); coherence unchanged.  This is a delivery-level fix to fold into the Q8_1-cache
+  owning block at the final re-cut.
+- Other HOP-5 commits (`477ff0439`, `2d190d496`, `0da96df54`, `c755a7284`, `12dc2ba79`, `7106edaff`,
+  `1415ad311`, `25dc00738`, `feee865ca`, `1e7cca681`, `63cce872a`) auto-merged (incl. `7106edaff` HIP staged
+  small-row upload with delivery staging paths preserved).
+
+**Guards and semantic checks:**
+- `preserve.py --before 869eb9625 c689498ca --after e251ff1fd HEAD` — **PASS** LOST 0 (FA 7742, files 1218,
+  options 23, defines 219, env 672; 24 pre-existing dead tile instances).
+- T-74 per-line: 19 shared files both sides touched; missing delivery lines are only the 7 accounted
+  re-expressions (3 `ggml-cuda.cu` graph-opt lambda/uses -> helper, 3 `mmvq.cu` template/signature/dot line
+  merged with the group pack/row_offset, 1 `flash_attn_cm1.comp` direct-v condition split); `fusion.cu/.cuh` had
+  0 delivery lines.  Auto-merged test files retain every delivery line.
+- build `~/bin/build-llama-rocm` (`all`) rc 0; `check-gen-docs.sh` PASS; `check-shlib-symbols.sh` 16/16.
+
+**Ladder (tree `9fcf52809`):**
+- coherence `1c5d32ac537d` == HOP-4 (4B Q8_0 3-GPU tensor, no `-lv`);
+- `gate-prefill-logits.sh` **PASS** `0.000000 / 100.000 %`;
+- `FLASH_ATTN_EXT` **8028/8028** on ROCm0/1/2; `MUL_MAT` **3275/3275** x3; `MUL_MAT_ID` **1793/1793** x3;
+- `test-logits-width-probe RS=0` 4B Q8_0 **PASS** P=256 and P=508, worst maxdiff 0;
+- `test-backend-sched` **PASS** (3 devices, all cases; new `test_mul_mat_shared_src1` included);
+- `gate-lora-fusion.sh` **PASS** (decode+prefill parity, adapter moves text, mechanism census);
+- `test-chat` OK; `test-arg-parser` OK; `test-server-component` 83 tests / 587 assertions / 0 failures;
+- `check-gpu-faults.sh` clean; evidence recorded on tree `9fcf52809` for coherence, gate-prefill-logits,
+  test-logits-width-probe, flash-attn-ext, test-backend-ops-mul-mat, test-backend-ops-mul-mat-id,
+  gate-lora-fusion, test-backend-sched, test-chat, test-arg-parser, test-server-component, check-gen-docs,
+  check-shlib-symbols, check-gpu-faults, cross-arch-fingon, cross-arch-halo.
+- **Cross-arch (carry bundled and built on both boxes, tree `9fcf52809`):** `fingon` (gfx1100) build rc 0, 9B Q8_0
+  1-GPU greedy `aa6691ba9089` (matches HOP-4 reference); `halo` (gfx1151) build rc 0, 4B Q8_0 1-GPU greedy
+  `1c5d32ac537d` == local gfx1201; both clean at `4583de793`; evidence recorded cross-arch-fingon/halo.
