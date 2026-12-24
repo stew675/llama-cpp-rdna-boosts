@@ -1,0 +1,313 @@
+From 318b146ce7344dda9fcd2231808a081a7fe31449 Mon Sep 17 00:00:00 2001
+From: yikuaier <445078388@qq.com>
+Date: Wed, 23 Dec 2026 09:27:13 +0800
+Subject: [PATCH] ggml-cuda: direct L2 prefill fill and dead startup
+ bounce-ring release
+
+---
+ ggml/src/ggml-cuda/moe-expert-cache.cu | 167 +++++++++++++++++++++++--
+ 1 file changed, 157 insertions(+), 10 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
+index 2316aae81..b5d8e2d53 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.cu
++++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
+@@ -110,6 +110,8 @@ const ggml_cuda_moe_cache_ops_engine_install g_ggml_cuda_moe_cache_ops_engine_in
+ // wip/moe-heatmap-persistence: defined after the anonymous namespace (it is used by the global
+ // `moe_cache_get_stats`/`moe_cache_report`), but called from inside it too.
+ static void heat_pull_locked();
++// P4c: defined at file scope after the anonymous namespace, called from `pool_post_sizing_overflow_locked`.
++static void moe_cache_sync_devices_locked();
+ #if defined(GGML_USE_HIP) && defined(_WIN32)
+ int64_t ggml_hip_win_available_ram_bytes();   // GlobalMemoryStatusEx (wddm-mem.cu)
+ // The adapter's NON-LOCAL (system-memory) segment group for this process -- what a pinned host allocation is
+@@ -814,8 +816,10 @@ bool    g_arena_sizing_done               = false;
+ bool    g_pool_overflow_fit               = false;
+ std::map<const void *, int> g_pool_overflow_slots;
+ int64_t g_pool_overflow_bytes             = 0;
+-int64_t g_pool_overflow_total_experts     = 0;
+-int     g_pool_overflow_skipped_tables    = 0;
++int64_t g_pool_overflow_total_experts      = 0;
++int64_t g_pool_overflow_unmirrored_experts = 0;
++bool    g_pool_overflow_all_mirrored       = false;
++int     g_pool_overflow_skipped_tables     = 0;
+ int64_t g_pool_planned_overflow_est       = 0;
+ bool    g_pool_planned_overflow_est_valid = false;
+ bool    g_pool_layout_reported            = false;
+@@ -4412,9 +4416,11 @@ static void pool_fit_overflow_locked() {
+     if (g_pool_overflow_fit) { return; }
+     g_pool_overflow_fit            = true;
+     g_pool_overflow_slots.clear();
+-    g_pool_overflow_bytes          = 0;
+-    g_pool_overflow_total_experts  = 0;
+-    g_pool_overflow_skipped_tables = 0;
++    g_pool_overflow_bytes              = 0;
++    g_pool_overflow_total_experts      = 0;
++    g_pool_overflow_unmirrored_experts = 0;
++    g_pool_overflow_all_mirrored       = false;
++    g_pool_overflow_skipped_tables     = 0;
+ 
+     struct host_agg_t { int n_experts = 0; size_t host_bytes = 0; int min_vram_slots = 0; size_t rep_idx = 0; };
+     std::map<const void *, host_agg_t> agg;
+@@ -4481,13 +4487,19 @@ static void pool_fit_overflow_locked() {
+     std::vector<int> slots(n_ov, 1);
+     moe_pool_overflow_waterfill_plan(items.data(), n_ov, effective_budget, slots.data());
+ 
+-    int64_t kept_slots = 0, kept_bytes = 0;
++    int64_t kept_slots = 0, kept_bytes = 0, unmirrored_exp = 0;
+     for (size_t i = 0; i < n_ov; i++) {
+         g_pool_overflow_slots[meta[i].host] = slots[i];
+         kept_slots += slots[i];
+         kept_bytes += (int64_t) slots[i] * (int64_t) items[i].host_bytes;
++        if (!g_pool_enabled) {
++            unmirrored_exp += meta[i].overflow_experts;
++        } else if (slots[i] < meta[i].overflow_experts) {
++            unmirrored_exp += (meta[i].overflow_experts - slots[i]);
++        }
+     }
+-    g_pool_overflow_bytes = kept_bytes;
++    g_pool_overflow_bytes              = kept_bytes;
++    g_pool_overflow_unmirrored_experts = unmirrored_exp;
+     if (g_pool_enabled && skipped_full_vram > 0) {
+         GGML_LOG_INFO("%s: host pool (overflow-only): %zu overflowing tensor(s) sized to %lld slots "
+                       "(%.1f MiB within %.1f MiB budget), %d full-VRAM skipped "
+@@ -9970,6 +9982,7 @@ void alloc_table_locked(table_t & t, int slots, bool defer_identity = false) {
+     }
+     t.slots = slots;
+     if (slots <= 0 || t.expert_bytes == 0) {
++        if (slots <= 0) { g_pool_overflow_all_mirrored = false; }
+         return;
+     }
+     const int  arena_slots  = slots;
+@@ -10074,6 +10087,7 @@ void alloc_table_locked(table_t & t, int slots, bool defer_identity = false) {
+         t.arena        = nullptr;
+         t.slots        = 0;
+         t.alloc_failed = true;
++        g_pool_overflow_all_mirrored = false;
+         return;
+     }
+     if (got_slots < arena_slots) {
+@@ -10087,6 +10101,9 @@ void alloc_table_locked(table_t & t, int slots, bool defer_identity = false) {
+     // arena holds -> the decode band read past the allocation (measured: `////` + MTP acc 0.007 on an
+     // over-filled arena).
+     t.slots        = got_slots;
++    if (g_arena_sizing_done && got_slots < t.n_experts) {
++        g_pool_overflow_all_mirrored = false;
++    }
+     const size_t arena_size = (size_t) slots * t.expert_bytes + head_pad;
+     if (t.arena_in_gtt) {
+         // The GTT store is host-writable by construction (it is how the loader fills it), so the head-guard
+@@ -10741,14 +10758,41 @@ static void pool_post_sizing_overflow_locked() {
+     if (!g_pool_overflow_only) {
+         return;
+     }
++    auto free_startup_bounce_locked = []() {
++        bool any_bounce = false;
++        for (int d = 0; d < GGML_CUDA_MAX_DEVICES && !any_bounce; d++) {
++            any_bounce = !g_dev_bounce[d].empty();
++        }
++        for (const table_t & t : g_tables) {
++            if (!any_bounce && t.bounce.shared == nullptr && !t.bounce.empty()) { any_bounce = true; }
++        }
++        if (!any_bounce) { return; }
++        ::moe_cache_sync_devices_locked();
++        for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) { bounce_shared_free_locked(d); }
++        for (table_t & t : g_tables) {
++            if (t.bounce.shared == nullptr && !t.bounce.empty()) {
++                device_guard dg(t.device >= 0 ? t.device : 0);
++                for (bounce_t & b : t.bounce) {
++                    if (b.ev != nullptr) { (void) cudaEventDestroy(b.ev); }
++                    if (b.host != nullptr) { (void) cudaFreeHost(b.host); pinned_tier_release(t.host_bytes); }
++                }
++                (void) cudaGetLastError();
++                t.bounce.clear();
++            }
++        }
++    };
++
+     pool_fit_overflow_locked();
+     if (g_pool_overflow_total_experts <= 0) {
+         if (!g_tables.empty()) {
+             pool_ensure_transport_before_sizing_locked(g_tables.front());
+         }
++        g_pool_overflow_all_mirrored = true;
++        free_startup_bounce_locked();
+         return;
+     }
+     if (!g_pool_enabled) {
++        g_pool_overflow_all_mirrored = false;
+         return;
+     }
+     for (table_t & t : g_tables) {
+@@ -10761,6 +10805,28 @@ static void pool_post_sizing_overflow_locked() {
+         }
+         pool_rerank_from_heat_locked(t);
+     }
++    bool all_covered = (g_pool_overflow_unmirrored_experts == 0) && !g_pinned_off && !pinned_tier_disabled();
++    if (all_covered) {
++        for (const table_t & t : g_tables) {
++            if (!t.src_known || t.host == nullptr || t.host_pinned || t.host_bytes == 0 || t.n_experts <= 0) {
++                continue;
++            }
++            const int eff = table_effective_vram_slots(t);
++            const int ov  = eff < t.n_experts ? (t.n_experts - eff) : 0;
++            if (ov <= 0) { continue; }
++            const auto pit = g_host_pools.find(t.host);
++            if (pit == g_host_pools.end() || pit->second.failed || pit->second.base == nullptr || pit->second.slots < ov) {
++                all_covered = false;
++                break;
++            }
++        }
++    }
++    g_pool_overflow_all_mirrored = all_covered;
++    if (all_covered) {
++        free_startup_bounce_locked();
++        GGML_LOG_INFO("%s: all overflowing host tensors are 100%% L2-covered (0 unmirrored experts); "
++                      "dead startup bounce rings released and prefill fills stream directly into L2\n", __func__);
++    }
+ }
+ 
+ void alloc_all_locked() {
+@@ -12541,6 +12607,7 @@ bool moe_cache_shrink_arena(size_t need_bytes) {
+         t.identity = false;
+         t.identity_declined = false;
+         t.identity_pending = false;
++        g_pool_overflow_all_mirrored = false;
+         t.slot_expert.clear();
+         t.slot_prov.clear();
+         t.slot_land.clear();
+@@ -12604,6 +12671,7 @@ bool moe_cache_release_arena() {
+         t.identity = false;
+         t.identity_declined = false;
+         t.identity_pending = false;
++        g_pool_overflow_all_mirrored = false;
+         t.slot_expert.clear();
+         t.expert_slot.clear();
+         pool_sink_on_table_standdown_locked(t, /*synced=*/true);
+@@ -12867,6 +12935,8 @@ void moe_cache_forget_all(int device) {
+         g_pool_overflow_slots.clear();
+         g_pool_overflow_bytes              = 0;
+         g_pool_overflow_total_experts      = 0;
++        g_pool_overflow_unmirrored_experts = 0;
++        g_pool_overflow_all_mirrored       = false;
+         g_pool_overflow_skipped_tables     = 0;
+         g_pool_planned_overflow_est        = 0;
+         g_pool_planned_overflow_est_valid  = false;
+@@ -13821,6 +13891,7 @@ size_t moe_cache_evict_slab_range(int device, void * lo, void * hi) {
+         t.identity          = false;
+         t.identity_declined = false;
+         t.identity_pending  = false;
++        g_pool_overflow_all_mirrored = false;
+         t.remap_n_used      = 0;
+         t.slot_dirty     = true;
+         t.slot_expert.clear();
+@@ -15496,6 +15567,68 @@ static cudaError_t stage_span_scatter_async(const table_t & t, const moe_split_s
+     return err;
+ }
+ 
++// P4c: when overflow-only L2 sizing covers 100% of overflowing experts in L2 (0 unmirrored experts),
++// fill missing prefill experts directly into `pool->base` via `pool_fill_batch_locked` and scatter to GPU
++// without allocating `g_span_buf`.  Returns false to let `g_span_buf` lazy-grow whenever `pool` cannot
++// directly absorb all missing experts.
++static bool stage_span_direct_pool_fill_locked(table_t & t, host_pool_t * pool, const int32_t * map, int device,
++                                               char * dst_base, cudaStream_t st, std::vector<uint8_t> & served,
++                                               int e_first, int e_end, cudaError_t * out_err) {
++    *out_err = cudaSuccess;
++    if (!g_pool_overflow_only || !g_pool_overflow_all_mirrored || pool == nullptr || pool->failed ||
++        pool->base == nullptr || pool->host_bytes != t.host_bytes || pool->n_experts != t.n_experts ||
++        pool->path.empty() || !pool_file_io_available() ||
++        t.src_off > t.host_bytes || t.expert_bytes > t.host_bytes - t.src_off) {
++        return false;
++    }
++    std::vector<int32_t> missing;
++    int need_fill = 0;
++    for (int e = e_first; e < e_end; e++) {
++        if (map[e] != -1 || served[(size_t) e] != 0) { continue; }
++        missing.push_back(e);
++        if (pool->expert_slot.find(e) == pool->expert_slot.end()) { need_fill++; }
++    }
++    if (missing.empty()) { return true; }
++    static const bool fault = getenv("MOE_EXPERT_GTT_PREFILL_FAULT") != nullptr;
++    if (fault || pool_fill_fault(t)) { return false; }
++    if (need_fill > 0) {
++        pool_reap_locked(*pool);
++        int free_slots = 0;
++        for (int s = 0; s < pool->slots && (size_t) s < pool->slot_state.size(); s++) {
++            if (pool->slot_state[(size_t) s] == 0) { free_slots++; }
++        }
++        if (free_slots - pool_sink_reserve(*pool) < need_fill) {
++            return false;
++        }
++        (void) pool_fill_batch_locked(*pool, missing.data(), (int) missing.size());
++    }
++    static const bool pool_h2d = getenv("MOE_HOST_POOL_H2D") != nullptr;
++    const bool        use_h2d  = pool_h2d || pool->base_dev == nullptr;
++    for (int32_t e : missing) {
++        const auto it = pool->expert_slot.find(e);
++        if (it == pool->expert_slot.end()) { continue; }
++        const int slot = it->second;
++        if (slot < 0 || slot >= pool->slots || (size_t) slot >= pool->slot_state.size() ||
++            pool->slot_state[(size_t) slot] != 1) {
++            continue;
++        }
++        expert_src_t hsrc;
++        hsrc.base = use_h2d ? ((const char *) pool->base + (size_t) slot * pool->host_bytes)
++                            : ((const char *) pool->base_dev + (size_t) slot * pool->host_bytes);
++        hsrc.kind = use_h2d ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice;
++        const cudaError_t cerr = copy_slot_from_src(
++            t, dst_base + (size_t) (e - e_first) * t.expert_bytes, hsrc, st);
++        if (cerr != cudaSuccess) {
++            *out_err = cerr;
++            return true;
++        }
++        cudaEvent_t ev = pool_slot_event(*pool, slot, device);
++        if (ev != nullptr) { (void) cudaEventRecord(ev, st); }
++        served[(size_t) e] = 1;
++    }
++    return true;
++}
++
+ // Opportunistically populate free/drained slots of shared `g_host_pools[t.host]` with freshly-read FULL
+ // experts (`t.host_bytes` each) from a completed span buffer (never evicts live peer-read slots).
+ static void stage_span_fill_pool_locked(host_pool_t * pool, const table_t & t, const moe_split_slice_geom_t & geom,
+@@ -15522,6 +15655,16 @@ static cudaError_t stage_span_fill(table_t & t, host_pool_t * pool, const int32_
+     if (!geom.ok) {
+         return cudaSuccess;
+     }
++    if (g_pool_stage_span_parallel) {
++        return stage_span_fill_parallel(t, pool, map, device, dst_base, stream, served);
++    }
++    {
++        cudaError_t direct_err = cudaSuccess;
++        if (stage_span_direct_pool_fill_locked(
++                t, pool, map, device, dst_base, (cudaStream_t) stream, served, 0, t.n_experts, &direct_err)) {
++            return direct_err;
++        }
++    }
+     if (t.src_fd < 0) {
+         t.src_fd = pool_open_file(t.src_path.c_str(), g_pool_dio);
+         if (t.src_fd >= 0) {
+@@ -15531,9 +15674,6 @@ static cudaError_t stage_span_fill(table_t & t, host_pool_t * pool, const int32_
+     if (t.src_fd < 0) {
+         return cudaSuccess;   // nothing served: the caller's per-expert path runs exactly as before
+     }
+-    if (g_pool_stage_span_parallel) {
+-        return stage_span_fill_parallel(t, pool, map, device, dst_base, stream, served);
+-    }
+     const cudaStream_t st    = (cudaStream_t) stream;
+     const size_t       chunk = (size_t) g_pool_stage_span_n;
+     const int          SPAN_MIN = MOE_STAGE_SPAN_MIN < g_pool_stage_span_n ? MOE_STAGE_SPAN_MIN : g_pool_stage_span_n;
+@@ -16964,6 +17104,13 @@ static cudaError_t stage_span_fill_parallel(table_t & t, host_pool_t * pool, con
+     if (!geom.ok) {
+         return cudaSuccess;
+     }
++    {
++        cudaError_t direct_err = cudaSuccess;
++        if (stage_span_direct_pool_fill_locked(
++                t, pool, map, device, dst_base, (cudaStream_t) stream, served, e_first, e_end, &direct_err)) {
++            return direct_err;
++        }
++    }
+     if (t.src_fd < 0) {
+         t.src_fd = pool_open_file(t.src_path.c_str(), g_pool_dio);
+         if (t.src_fd >= 0) {

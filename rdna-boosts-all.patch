@@ -119662,16 +119662,17 @@ index 000000000..b1775bc61
 +}
 diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
 new file mode 100644
-index 000000000..5c022d6d7
+index 000000000..fc7da09ff
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
-@@ -0,0 +1,21016 @@
+@@ -0,0 +1,22641 @@
 +#include "common-context.cuh"
 +// wip/moe-expert-cache — Phase 1a foundation.  See moe-expert-cache.h for the contract.
 +
 +#include "moe-expert-cache.h"
 +#include "moe-expert-cache-plan.h"
 +#include "moe-split-prefill-plan.h"
++#include "moe-host-pool-overflow-plan.h"
 +#include "ggml-cuda-moe-cache-hooks.cuh"   // wip/flash-next-prefill: ggml_cuda_device_h2d_gbps()
 +#include "gtt-expert-store.cuh"
 +#include "ggml-cuda-vmm.h"
@@ -119723,6 +119724,7 @@ index 000000000..5c022d6d7
 +#include <mutex>
 +#include <thread>
 +#include "moe-split-sink-plan.h"
++#include "moe-span-ring-plan.h"
 +#include <string>
 +#include <tuple>
 +#include <unordered_map>
@@ -119777,6 +119779,8 @@ index 000000000..5c022d6d7
 +// wip/moe-heatmap-persistence: defined after the anonymous namespace (it is used by the global
 +// `moe_cache_get_stats`/`moe_cache_report`), but called from inside it too.
 +static void heat_pull_locked();
++// P4c: defined at file scope after the anonymous namespace, called from `pool_post_sizing_overflow_locked`.
++static void moe_cache_sync_devices_locked();
 +#if defined(GGML_USE_HIP) && defined(_WIN32)
 +int64_t ggml_hip_win_available_ram_bytes();   // GlobalMemoryStatusEx (wddm-mem.cu)
 +// The adapter's NON-LOCAL (system-memory) segment group for this process -- what a pinned host allocation is
@@ -119964,7 +119968,9 @@ index 000000000..5c022d6d7
 +    // Session 7 identity fast path: slots == n_experts, slot == expert, the whole table was copied
 +    // in at sizing time, and the consumer reads the arena with the raw routing ids (no remap, no
 +    // per-token host routing readback).
-+    bool        identity    = false;
++    bool        identity          = false;
++    bool        identity_declined = false;   // P4a: slots == n_experts after alloc_table_locked with !identity
++    bool        identity_pending  = false;   // P4b: deferred bulk startup identity fill during alloc_all_locked
 +    // TODO #335/#336: the scheduler-backed buffer this table's last take-over PROMISED to serve (the
 +    // scheduler skips filling it when a hook returns true), or nullptr.  Cleared when the redirect serves the
 +    // table; a table still holding a promise when the redirect declines has had its copy skipped, which is the
@@ -120447,6 +120453,8 @@ index 000000000..5c022d6d7
 +bool    g_pool_stage_span  = true;   // MOE_HOST_POOL_STAGE_SPAN=0: kill switch for the coalesced read
 +bool    g_pool_stage_span_parallel = true;   // MOE_HOST_POOL_STAGE_SPAN_PARALLEL=0: restore serial span reads
 +bool    g_pool_stage_span_split    = true;   // MOE_HOST_POOL_STAGE_SPAN_SPLIT=0: decline split tables in span reads
++bool    g_pool_stage_span_two_tier = true;   // MOE_HOST_POOL_SPAN_TWO_TIER=0: restore 32-entry uniform span ring
++bool    g_pool_stage_span_peer_reuse = true; // MOE_HOST_POOL_SPAN_PEER_REUSE=0: disable cross-device span-ring peer reuse
 +int     g_pool_stage_span_n = 16;    // MOE_HOST_POOL_STAGE_SPAN_EXPERTS: experts per coalesced read
 +// The shortest run worth a span read is a CODE CONSTANT, not a knob: it is a property of the read-latency /
 +// copy-ordering geometry, it is load-bearing (measured at -lme 36: 1 -> 362 t/s, 2 -> 379, 4 -> 331), and a
@@ -120470,6 +120478,23 @@ index 000000000..5c022d6d7
 +// proportional scale over the SIZING's own plan, so it needs that plan's total as its denominator --
 +// using the uniform FRAC total instead would scale a ceiling-fitted cov plan a second time.
 +int64_t g_pool_cov_bytes = 0;
++// P4a: overflow-only host pool (L2) sizing (`MOE_HOST_POOL_OVERFLOW_ONLY=1`, default ON; 0 restores legacy
++// uniform/cov sizing across all registered host tensors).  Full-VRAM host tensors (`overflow_experts == 0`)
++// receive 0 L2 slots (0 MiB pinned RAM), and the existing WDDM-safe L2 byte budget is redistributed
++// proportionally across overflowing host tensors only, up to a full mirror (the byte budget still bounds total pinned RAM).
++bool    g_pool_overflow_only              = true;
++bool    g_startup_fill_parallel           = true;
++bool    g_arena_sizing_done               = false;
++bool    g_pool_overflow_fit               = false;
++std::map<const void *, int> g_pool_overflow_slots;
++int64_t g_pool_overflow_bytes             = 0;
++int64_t g_pool_overflow_total_experts      = 0;
++int64_t g_pool_overflow_unmirrored_experts = 0;
++bool    g_pool_overflow_all_mirrored       = false;
++int     g_pool_overflow_skipped_tables     = 0;
++int64_t g_pool_planned_overflow_est       = 0;
++bool    g_pool_planned_overflow_est_valid = false;
++bool    g_pool_layout_reported            = false;
 +
 +// L1 VRAM arena per-layer marginal-mass-per-byte slot sizing (default-on; MOE_EXPERT_CACHE_SIZING=0 = uniform)
 +// and eager decode/MTP cross-token routing dedup (opt-in; MOE_EXPERT_CACHE_DEDUP=1, 0 = raw per-entry loop).
@@ -120659,6 +120684,7 @@ index 000000000..5c022d6d7
 +    int     dev_tables[GGML_CUDA_MAX_DEVICES] = {0};
 +    int64_t arena_bytes = 0;
 +    int64_t n_pools = 0, p_slots = 0, p_hits = 0, p_misses = 0, p_fills = 0, p_evict = 0, p_bytes = 0;
++    int     p_skipped_full_vram = 0;
 +    // wip/apu-expert-gtt P3c: the MTP/nextn head's own accounting.  `head_evictions` MUST be 0 -- the head is read
 +    // on every draft step and is pinned at full residency, so nothing may ever take a head slot away.  The pair
 +    // (head_slots, head_experts) proves the residency: equal means every expert of every head table is resident.
@@ -120972,6 +120998,9 @@ index 000000000..5c022d6d7
 +int64_t                             g_stage_span_split_reads      = 0;   // split-table spans read (axis 0/1)
 +int64_t                             g_stage_span_split_experts    = 0;   // split-table experts scattered from spans
 +int64_t                             g_stage_span_split_pool_fills = 0;   // full experts populated into shared L2 pool from split spans
++int64_t                             g_span_peer_hits              = 0;   // split-table spans served from peer device's portable span ring
++int64_t                             g_span_peer_experts           = 0;   // split-table experts served from peer span ring (0 storage reads)
++int64_t                             g_span_peer_saved_bytes       = 0;   // full-expert storage read bytes avoided via peer span ring
 +int64_t                             g_span_ring_wait_us   = 0;   // (P5) the same, per prefill-stream call
 +// wip/apu-expert-gtt P5 (prefill streaming): the census of the tier's prefill-band fill path.  It separates the
 +// ways a used expert can be served: `arena` (a D2D from the GTT store, no storage read), `read` (a coalesced
@@ -121956,6 +121985,8 @@ index 000000000..5c022d6d7
 +    g_pool_cov_pct     = env_int("MOE_HOST_POOL_COV_PCT", 90);
 +    if (g_pool_cov_pct < 1)   { g_pool_cov_pct = 1;  }
 +    if (g_pool_cov_pct > 100) { g_pool_cov_pct = 100; }
++    g_pool_overflow_only    = env_int("MOE_HOST_POOL_OVERFLOW_ONLY", 1) != 0;
++    g_startup_fill_parallel = env_int("MOE_STARTUP_FILL_PARALLEL", 1) != 0;
 +    g_pool_ram_pct     = env_int("MOE_HOST_POOL_RAM_PCT", 85);
 +    if (g_pool_ram_pct < 0) {
 +        g_pool_ram_pct = 0;
@@ -122000,6 +122031,8 @@ index 000000000..5c022d6d7
 +    g_pool_stage_span  = env_int("MOE_HOST_POOL_STAGE_SPAN", 1) != 0;
 +    g_pool_stage_span_parallel = env_int("MOE_HOST_POOL_STAGE_SPAN_PARALLEL", 1) != 0;
 +    g_pool_stage_span_split    = env_int("MOE_HOST_POOL_STAGE_SPAN_SPLIT", 1) != 0;
++    g_pool_stage_span_two_tier   = env_int("MOE_HOST_POOL_SPAN_TWO_TIER", 1) != 0;
++    g_pool_stage_span_peer_reuse = env_int("MOE_HOST_POOL_SPAN_PEER_REUSE", 1) != 0;
 +    g_pool_stage_span_n = env_int("MOE_HOST_POOL_STAGE_SPAN_EXPERTS", 16);
 +    if (g_pool_stage_span_n < 1) {
 +        g_pool_stage_span_n = 1;
@@ -122909,9 +122942,11 @@ index 000000000..5c022d6d7
 +        return;
 +    }
 +    int64_t pool = planned_pool;
++    const bool zero_overflow_plan = g_pool_overflow_only && planned_pool == 0 &&
++                                    (g_pool_overflow_fit || g_pool_planned_overflow_est_valid);
 +    if (g_pool_ram_pct > 0) {
 +        const int64_t cap = (int64_t) ((double) avail * (double) g_pool_ram_pct / 100.0);
-+        if (pool <= 0 || pool > cap) {
++        if ((!zero_overflow_plan && pool <= 0) || pool > cap) {
 +            pool = cap;
 +        }
 +    }
@@ -123688,11 +123723,10 @@ index 000000000..5c022d6d7
 +// band where the arena exchange is ENGAGED and, on a `-sm tensor` split, can never demote).  This is the
 +// authoritative line, and it is WARN because a layout decision must not be INFO-only (issue #274).
 +static void pool_report_layout_once_locked(const table_t & t, int slots, int64_t planned_pool) {
-+    static bool done = false;
-+    if (done || slots <= 0 || t.n_experts <= 0) {
++    if (g_pool_layout_reported || slots <= 0 || t.n_experts <= 0) {
 +        return;
 +    }
-+    done = true;
++    g_pool_layout_reported = true;
 +    const double cov    = 100.0 * (double) slots / (double) t.n_experts;
 +    const bool   mirror = slots >= t.n_experts;
 +    const bool   near_mirror = !mirror && (int64_t) (t.n_experts - slots) * 25 < (int64_t) t.n_experts;
@@ -123953,6 +123987,213 @@ index 000000000..5c022d6d7
 +static void pool_sink_sync_table_counts_locked(host_pool_t & p);
 +static void pool_sink_reap_partials_locked(host_pool_t & p);
 +static void pool_sink_free_locked(host_pool_t & p);
++static bool moe_cache_tables_complete_locked();
++
++// P4a: effective guaranteed VRAM residency for a table under overflow-only L2 sizing.
++static int table_effective_vram_slots(const table_t & t) {
++    int eff = t.slots < 0 ? 0 : (t.slots > t.n_experts ? t.n_experts : t.slots);
++    if (eff >= t.n_experts && t.identity_declined && !t.identity && !g_gtt_arena) {
++        const int seeded = (int) t.expert_slot.size();
++        eff = seeded < t.n_experts ? seeded : (t.n_experts > 0 ? t.n_experts - 1 : 0);
++    }
++    return eff;
++}
++
++static int64_t pool_registered_pageable_host_bytes_locked() {
++    int64_t total = 0;
++    std::set<const void *> hs;
++    for (const table_t & tt : g_tables) {
++        if (tt.src_known && tt.host != nullptr && !tt.host_pinned && hs.insert(tt.host).second) {
++            total += (int64_t) tt.host_bytes * (int64_t) tt.n_experts;
++        }
++    }
++    return total;
++}
++
++static int64_t pool_derived_budget_bytes_locked(int64_t reg_host_bytes) {
++    const int64_t host_total = g_preflight_host_bytes > 0 ? g_preflight_host_bytes : reg_host_bytes;
++    return g_pool_total_bytes > 0 ? (int64_t) g_pool_total_bytes : (host_total * g_pool_frac) / 100;
++}
++
++static int64_t pool_effective_budget_locked(int64_t reg_host_bytes) {
++    int64_t budget = pool_derived_budget_bytes_locked(reg_host_bytes);
++    if (!g_pool_budget_explicit) {
++        const int64_t ram_cap = pool_ram_cap_locked();
++        if (ram_cap > 0 && budget > ram_cap) { budget = ram_cap; }
++    }
++    return budget;
++}
++
++static int pool_overflow_max_useful_slots_locked(int n_experts, int overflow_experts) {
++    return moe_pool_overflow_max_useful_plan(n_experts, overflow_experts);
++}
++
++// P4a: pre-compute overflow-only planned pool bytes from `layer_slots[0..511]` before startup
++// bounce fills latch read transport / DIO.  Caller holds `g_mutex`.
++static void pool_estimate_overflow_bytes_from_layers_locked(const int (&layer_slots)[512]) {
++    if (!g_pool_overflow_only) { return; }
++    struct est_agg_t { int n_experts = 0; size_t host_bytes = 0; int min_planned = 0; };
++    std::map<const void *, est_agg_t> agg;
++    for (const table_t & t : g_tables) {
++        if (!t.src_known || t.host == nullptr || t.host_pinned || t.host_bytes == 0 || t.n_experts <= 0) { continue; }
++        int planned = t.allocated ? table_effective_vram_slots(t)
++                                  : ((t.layer >= 0 && t.layer < 512 && layer_slots[t.layer] >= 0) ? layer_slots[t.layer] : 0);
++        planned = planned < 0 ? 0 : (planned > t.n_experts ? t.n_experts : planned);
++        auto it = agg.find(t.host);
++        if (it == agg.end()) {
++            agg.emplace(t.host, est_agg_t{ t.n_experts, t.host_bytes, planned });
++        } else if (planned < it->second.min_planned) {
++            it->second.min_planned = planned;
++        }
++    }
++    int64_t est_useful_b = 0, reg_host_b = 0;
++    for (const auto & kv : agg) {
++        const est_agg_t & e = kv.second;
++        reg_host_b += (int64_t) e.host_bytes * (int64_t) e.n_experts;
++        const int ov = e.min_planned < e.n_experts ? (e.n_experts - e.min_planned) : 0;
++        if (ov > 0) {
++            est_useful_b += (int64_t) pool_overflow_max_useful_slots_locked(e.n_experts, ov) *
++                            (int64_t) e.host_bytes;
++        }
++    }
++    g_pool_planned_overflow_est_valid = true;
++    if (est_useful_b <= 0) {
++        g_pool_planned_overflow_est = 0;
++        return;
++    }
++    const int64_t budget = pool_effective_budget_locked(reg_host_b);
++    g_pool_planned_overflow_est = (budget > 0 && est_useful_b > budget) ? budget : est_useful_b;
++}
++
++// P4a: initialize host read transport / DIO before startup bounce fills when L2 pool creation is deferred.
++static void pool_ensure_transport_before_sizing_locked(const table_t & t) {
++    if ((g_pool_tr_mode >= 0 && g_pool_tr_applied) || (g_pool_tr_mode < 0 && g_pool_dio_decided)) { return; }
++    const int64_t host_total = g_preflight_host_bytes > 0 ? g_preflight_host_bytes
++                                                          : pool_registered_pageable_host_bytes_locked();
++    int64_t planned_pool = g_pool_total_bytes > 0 ? (int64_t) g_pool_total_bytes : (host_total * g_pool_frac) / 100;
++    if (g_pool_overflow_only) {
++        if (g_pool_overflow_fit) {
++            planned_pool = g_pool_overflow_bytes;
++        } else if (g_pool_planned_overflow_est_valid) {
++            planned_pool = g_pool_planned_overflow_est;
++        } else if (g_slots_hint > 0) {
++            int64_t est_b = 0;
++            std::set<const void *> hs;
++            for (const table_t & tt : g_tables) {
++                if (tt.src_known && tt.host != nullptr && !tt.host_pinned && tt.host_bytes > 0 &&
++                    tt.n_experts > 0 && hs.insert(tt.host).second) {
++                    const int ov = g_slots_hint < tt.n_experts ? (tt.n_experts - g_slots_hint) : 0;
++                    if (ov > 0) {
++                        est_b += (int64_t) pool_overflow_max_useful_slots_locked(tt.n_experts, ov) *
++                                 (int64_t) tt.host_bytes;
++                    }
++                }
++            }
++            if (est_b < planned_pool) { planned_pool = est_b; }
++        }
++    }
++    if (g_pool_tr_mode >= 0) { pool_transport_init_locked(t, planned_pool); }
++    else                     { pool_decide_dio_locked(host_total, planned_pool); }
++}
++
++// P4a: one-shot post-sizing overflow-only host pool planner (`MOE_HOST_POOL_OVERFLOW_ONLY=1`).
++static void pool_fit_overflow_locked() {
++    if (g_pool_overflow_fit) { return; }
++    g_pool_overflow_fit            = true;
++    g_pool_overflow_slots.clear();
++    g_pool_overflow_bytes              = 0;
++    g_pool_overflow_total_experts      = 0;
++    g_pool_overflow_unmirrored_experts = 0;
++    g_pool_overflow_all_mirrored       = false;
++    g_pool_overflow_skipped_tables     = 0;
++
++    struct host_agg_t { int n_experts = 0; size_t host_bytes = 0; int min_vram_slots = 0; size_t rep_idx = 0; };
++    std::map<const void *, host_agg_t> agg;
++    std::vector<const void *> host_order;
++    for (size_t i = 0; i < g_tables.size(); i++) {
++        const table_t & t = g_tables[i];
++        if (!t.src_known || t.host == nullptr || t.host_pinned || t.host_bytes == 0 || t.n_experts <= 0) { continue; }
++        const int cur_slots = table_effective_vram_slots(t);
++        auto it = agg.find(t.host);
++        if (it == agg.end()) {
++            agg.emplace(t.host, host_agg_t{ t.n_experts, t.host_bytes, cur_slots, i });
++            host_order.push_back(t.host);
++        } else if (cur_slots < it->second.min_vram_slots) {
++            it->second.min_vram_slots = cur_slots;
++        }
++    }
++
++    struct ov_meta_t { const void * host = nullptr; int overflow_experts = 0; };
++    std::vector<ov_meta_t>                meta;
++    std::vector<moe_pool_overflow_item_t> items;
++    meta.reserve(host_order.size());
++    items.reserve(host_order.size());
++    int     skipped_full_vram     = 0;
++    int64_t total_overflow_exp    = 0;
++    int64_t registered_host_total = 0;
++
++    for (const void * key : host_order) {
++        const host_agg_t & h = agg[key];
++        registered_host_total += (int64_t) h.host_bytes * (int64_t) h.n_experts;
++        const int ov = h.min_vram_slots < h.n_experts ? (h.n_experts - h.min_vram_slots) : 0;
++        if (ov <= 0) {
++            g_pool_overflow_slots[key] = 0;
++            skipped_full_vram++;
++            continue;
++        }
++        moe_pool_overflow_item_t item;
++        item.host_bytes = h.host_bytes;
++        item.max_useful = pool_overflow_max_useful_slots_locked(h.n_experts, ov);
++        item.weight     = (double) ov * (double) h.host_bytes;
++        if (g_pool_total_bytes <= 0 && g_pool_sizing == 1) {
++            const int ck = table_cov_slots_locked(g_tables[h.rep_idx], g_pool_cov_pct);
++            if (ck > 0) {
++                item.weight = (double) (ck > item.max_useful ? item.max_useful : ck) * (double) h.host_bytes;
++            }
++        }
++        total_overflow_exp += ov;
++        meta.push_back({ key, ov });
++        items.push_back(item);
++    }
++
++    g_pool_overflow_total_experts  = total_overflow_exp;
++    g_pool_overflow_skipped_tables = skipped_full_vram;
++    if (items.empty()) {
++        if (g_pool_enabled && skipped_full_vram > 0) {
++            GGML_LOG_INFO("%s: host pool (overflow-only): all %d host tensor(s) fit 100%% in VRAM "
++                          "(0 overflowing experts -> 0.0 MiB pinned L2; MOE_HOST_POOL_OVERFLOW_ONLY=0 restores uniform)\n",
++                          __func__, skipped_full_vram);
++        }
++        return;
++    }
++
++    const int64_t effective_budget = pool_effective_budget_locked(registered_host_total);
++    const size_t  n_ov             = items.size();
++    std::vector<int> slots(n_ov, 1);
++    moe_pool_overflow_waterfill_plan(items.data(), n_ov, effective_budget, slots.data());
++
++    int64_t kept_slots = 0, kept_bytes = 0, unmirrored_exp = 0;
++    for (size_t i = 0; i < n_ov; i++) {
++        g_pool_overflow_slots[meta[i].host] = slots[i];
++        kept_slots += slots[i];
++        kept_bytes += (int64_t) slots[i] * (int64_t) items[i].host_bytes;
++        if (!g_pool_enabled) {
++            unmirrored_exp += meta[i].overflow_experts;
++        } else if (slots[i] < meta[i].overflow_experts) {
++            unmirrored_exp += (meta[i].overflow_experts - slots[i]);
++        }
++    }
++    g_pool_overflow_bytes              = kept_bytes;
++    g_pool_overflow_unmirrored_experts = unmirrored_exp;
++    if (g_pool_enabled && skipped_full_vram > 0) {
++        GGML_LOG_INFO("%s: host pool (overflow-only): %zu overflowing tensor(s) sized to %lld slots "
++                      "(%.1f MiB within %.1f MiB budget), %d full-VRAM skipped "
++                      "(MOE_HOST_POOL_OVERFLOW_ONLY=0 restores uniform)\n",
++                      __func__, n_ov, (long long) kept_slots,
++                      (double) kept_bytes / (1024.0 * 1024.0),
++                      (double) effective_budget / (1024.0 * 1024.0), skipped_full_vram);
++    }
++}
 +
 +static host_pool_t * table_pool_locked(table_t & t) {
 +    if (!g_pool_enabled || !t.src_known || t.host == nullptr || t.host_bytes == 0 || t.n_experts <= 0) {
@@ -123974,6 +124215,80 @@ index 000000000..5c022d6d7
 +            pool_sink_register_table_locked(it->second, t);
 +        }
 +        return it->second.failed ? nullptr : &it->second;
++    }
++    // P4a: under overflow-only L2 sizing, never commit a pinned host pool before VRAM arena sizing
++    // completes across all registered tables, and never allocate one for a 100% VRAM-resident host tensor.
++    int  ov_planned_slots = -1;
++    bool ov_has_plan      = false;
++    if (g_pool_overflow_only) {
++        if (t.host_pinned) {
++            return nullptr;
++        }
++        if (g_slots_hint <= 0) {
++            if (!g_arena_sizing_done) {
++                pool_ensure_transport_before_sizing_locked(t);
++                return nullptr;
++            }
++        } else if (table_effective_vram_slots(t) >= t.n_experts || !moe_cache_tables_complete_locked()) {
++            pool_ensure_transport_before_sizing_locked(t);
++            return nullptr;
++        }
++        pool_fit_overflow_locked();
++        auto oit = g_pool_overflow_slots.find(key);
++        if (oit != g_pool_overflow_slots.end() && oit->second > 0) {
++            ov_planned_slots = oit->second;
++            ov_has_plan      = true;
++        } else {
++            if (table_effective_vram_slots(t) >= t.n_experts) {
++                if (oit == g_pool_overflow_slots.end()) {
++                    g_pool_overflow_slots[key] = 0;
++                    g_pool_overflow_skipped_tables++;
++                }
++                return nullptr;
++            }
++            int cur_min_vram = t.n_experts;
++            for (const table_t & tt : g_tables) {
++                if (tt.src_known && tt.host == key && !tt.host_pinned) {
++                    const int s = table_effective_vram_slots(tt);
++                    if (s < cur_min_vram) { cur_min_vram = s; }
++                }
++            }
++            if (cur_min_vram >= t.n_experts) {
++                if (oit == g_pool_overflow_slots.end()) {
++                    g_pool_overflow_slots[key] = 0;
++                    g_pool_overflow_skipped_tables++;
++                }
++                return nullptr;
++            }
++#if defined(_WIN32)
++            if (g_pinned_off) { return nullptr; }
++#else
++            if (g_pinned_off && (pinned_latch_emulated() || pinned_tier_disabled())) { return nullptr; }
++#endif
++            const int     late_ov   = t.n_experts - cur_min_vram;
++            const int     want_sl   = pool_overflow_max_useful_slots_locked(t.n_experts, late_ov);
++            const int64_t reg_b     = g_preflight_host_bytes > 0 ? 0 : pool_registered_pageable_host_bytes_locked();
++            const int64_t derived_b = pool_derived_budget_bytes_locked(reg_b);
++            const int64_t ram_cap   = g_pool_budget_explicit ? -1 : pool_ram_cap_locked();
++            const int     late_slots = moe_pool_overflow_late_cap_plan(
++                want_sl, t.host_bytes, g_pool_budget_explicit, (int64_t) g_pool_total_bytes,
++                derived_b, ram_cap, g_pool_overflow_bytes, g_pool_ram_used);
++            if (late_slots <= 0) { return nullptr; }
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++            if (!g_pool_budget_explicit) {
++                const size_t late_alloc_bytes = (size_t) late_slots * t.host_bytes + 2 * POOL_PLACE_ALIGN;
++                device_guard wdg(t.device);
++                if (!win32_wddm_pin_headroom_ok(late_alloc_bytes)) { return nullptr; }
++            }
++#endif
++            const bool was_skipped = (oit != g_pool_overflow_slots.end() && oit->second <= 0);
++            g_pool_overflow_slots[key] = late_slots;
++            if (was_skipped && g_pool_overflow_skipped_tables > 0) { g_pool_overflow_skipped_tables--; }
++            g_pool_overflow_bytes         += (int64_t) late_slots * (int64_t) t.host_bytes;
++            g_pool_overflow_total_experts += late_ov;
++            ov_planned_slots               = late_slots;
++            ov_has_plan                    = true;
++        }
 +    }
 +#if defined(_WIN32)
 +    if (g_pinned_off) {
@@ -124029,8 +124344,11 @@ index 000000000..5c022d6d7
 +        }
 +    }
 +    int slots = 0;
-+    int64_t planned_pool = g_pool_total_bytes > 0 ? g_pool_total_bytes
++    int64_t planned_pool = g_pool_total_bytes > 0 ? (int64_t) g_pool_total_bytes
 +                                                 : (host_total * g_pool_frac) / 100;
++    if (ov_has_plan && g_pool_overflow_bytes > 0) {
++        planned_pool = g_pool_overflow_bytes;
++    }
 +    // TODO #87 (1): decide the fill mode before ANY read happens, from the process-wide numbers.
 +    // wip/host-read-transport: `MOE_HOST_POOL_TRANSPORT` (pin or `auto`) OWNS the decision when set --
 +    // `auto` measures instead of guessing; unset keeps the delivered `MemAvailable` heuristic untouched.
@@ -124039,7 +124357,10 @@ index 000000000..5c022d6d7
 +    } else {
 +        pool_decide_dio_locked(host_total, planned_pool);
 +    }
-+    if (g_pool_total_bytes > 0) {
++    if (ov_has_plan) {
++        // P4a: per-tensor slot count already fitted to the overflow-only WDDM/RAM-safe budget.
++        slots = ov_planned_slots;
++    } else if (g_pool_total_bytes > 0) {
 +        // explicit process-wide budget, split proportionally to each tensor's share of the host set
 +        if (host_total > 0) {
 +            slots = (int) ((int64_t) t.n_experts * g_pool_total_bytes / host_total);
@@ -124054,7 +124375,7 @@ index 000000000..5c022d6d7
 +    } else {
 +        slots = (int) ((int64_t) t.n_experts * g_pool_frac / 100);
 +    }
-+    if (g_pool_total_bytes <= 0 && g_pool_sizing == 1 && g_pool_cov_bytes > 0) {
++    if (!ov_has_plan && g_pool_total_bytes <= 0 && g_pool_sizing == 1 && g_pool_cov_bytes > 0) {
 +        // The fit is the plan that ran: the ceiling's denominator must be what it actually planned, or a
 +        // ceiling-fitted `cov` plan is scaled a second time here.
 +        planned_pool = g_pool_cov_bytes;
@@ -129300,9 +129621,11 @@ index 000000000..5c022d6d7
 +
 +    pool_sink_on_table_standdown_locked(t, /*synced=*/true);
 +    arena_bytes_delta(t.device, (int64_t) t.slots, (int64_t) t.expert_bytes, -1);
-+    t.slots          = 0;
-+    t.allocated      = false;
-+    t.identity       = false;
++    t.slots             = 0;
++    t.allocated         = false;
++    t.identity          = false;
++    t.identity_declined = false;
++    t.identity_pending  = false;
 +    t.remap_cap      = 0;
 +    t.remap_n_used   = 0;
 +    t.remap_n_tok    = 0;
@@ -129316,12 +129639,54 @@ index 000000000..5c022d6d7
 +    t.hook_experts.clear();
 +}
 +
-+void alloc_table_locked(table_t & t, int slots) {
++// P4b: serial per-expert identity fill helper, shared by legacy `alloc_table_locked(..., defer_identity=false)`
++// and as fail-soft fallback for tables declined/failed by parallel startup bulk placement.
++static void alloc_table_identity_serial_locked(table_t & t) {
++    device_guard dg(t.device);
++    bool ok = true;
++    for (int e = 0; e < t.n_experts && ok; ++e) {
++        void * dst = (char *) t.arena + (size_t) e * t.expert_bytes;
++        const cudaError_t err = fill_slot_from_host(t, dst, (size_t) e, (cudaStream_t) 0);
++        if (err != cudaSuccess) {
++            (void) cudaGetLastError();
++            ok = false;
++        } else {
++            t.slot_expert[e] = e;
++            t.expert_slot[e] = e;
++        }
++    }
++    if (ok && cudaDeviceSynchronize() != cudaSuccess) {
++        (void) cudaGetLastError();
++        ok = false;
++    }
++    if (ok) {
++        t.identity          = true;
++        t.identity_declined = false;
++        t.fills            += t.n_experts;
++        GGML_LOG_INFO("alloc_table_locked: layer=%d role=%s is FULLY RESIDENT (%d/%d slots): identity fast path ON "
++                      "(the decode band now reads the arena directly; no per-token routing readback)\n",
++                      t.layer, t.role.c_str(), t.slots, t.n_experts);
++    } else {
++        t.expert_slot.clear();
++        t.slot_expert.assign(t.slots, -1);
++        t.slot_land.assign(t.slots, 0);
++        pool_sink_on_table_standdown_locked(t, /*synced=*/false);
++        if (t.slots == t.n_experts) {
++            t.identity_declined = true;
++        }
++        GGML_LOG_INFO("alloc_table_locked: identity fill failed for layer=%d role=%s; keeping the remap path\n",
++                      t.layer, t.role.c_str());
++    }
++}
++
++void alloc_table_locked(table_t & t, int slots, bool defer_identity = false) {
 +    // The arena and the remap staging are all raw cudaMalloc'd on
 +    // `t.device`, so make it current for the whole function.  `alloc_all_locked` runs the sweep on
 +    // the first table's owner device and this guard moves to each table's own device per iteration.
 +    device_guard dg(t.device);
-+    t.allocated = true;
++    t.allocated         = true;
++    t.identity_declined = false;
++    t.identity_pending  = false;
 +    if (slots > t.n_experts) {
 +        slots = t.n_experts;
 +    }
@@ -129330,6 +129695,7 @@ index 000000000..5c022d6d7
 +    }
 +    t.slots = slots;
 +    if (slots <= 0 || t.expert_bytes == 0) {
++        if (slots <= 0) { g_pool_overflow_all_mirrored = false; }
 +        return;
 +    }
 +    const int  arena_slots  = slots;
@@ -129434,6 +129800,7 @@ index 000000000..5c022d6d7
 +        t.arena        = nullptr;
 +        t.slots        = 0;
 +        t.alloc_failed = true;
++        g_pool_overflow_all_mirrored = false;
 +        return;
 +    }
 +    if (got_slots < arena_slots) {
@@ -129447,6 +129814,9 @@ index 000000000..5c022d6d7
 +    // arena holds -> the decode band read past the allocation (measured: `////` + MTP acc 0.007 on an
 +    // over-filled arena).
 +    t.slots        = got_slots;
++    if (g_arena_sizing_done && got_slots < t.n_experts) {
++        g_pool_overflow_all_mirrored = false;
++    }
 +    const size_t arena_size = (size_t) slots * t.expert_bytes + head_pad;
 +    if (t.arena_in_gtt) {
 +        // The GTT store is host-writable by construction (it is how the loader fills it), so the head-guard
@@ -129480,7 +129850,8 @@ index 000000000..5c022d6d7
 +    // copy is blocking and one-time (the sizing token pays it); it is ordered before any consumer
 +    // because the arena is not read until a later token.  A partial copy rolls the table back to the
 +    // normal remap path.
-+    t.identity = false;
++    t.identity          = false;
++    t.identity_declined = false;
 +    // wip/apu-expert-gtt P3: on the GTT arena tier the master is the PAGEABLE model mapping, so the identity
 +    // fast path (mirror every expert into the arena at sizing) is `n_experts` pageable H2D copies of a whole
 +    // table -- measured as the pathological arm: a 19 GiB set mirrored through the mapping for zero benefit,
@@ -129491,41 +129862,23 @@ index 000000000..5c022d6d7
 +    // issue #471: `heat_seed_above_floor` asks whether this table's arena starts above the wide work layout,
 +    // and refuses to seed one that does not.  A type-pinned table cannot take the remap path at all, so the
 +    // answer is not a preference for it: mirror it regardless, or it must not be served (the guards below).
-+    if (identity_ok && slots == t.n_experts && t.host != nullptr && t.expert_bytes > 0 &&
-+        (t.need_full || heat_seed_above_floor(t))) {
-+        bool ok = true;
-+        for (int e = 0; e < t.n_experts && ok; ++e) {
-+            void * dst = (char *) t.arena + (size_t) e * t.expert_bytes;
-+            const cudaError_t err = fill_slot_from_host(t, dst, (size_t) e, (cudaStream_t) 0);
-+            if (err != cudaSuccess) {
-+                (void) cudaGetLastError();
-+                ok = false;
-+            } else {
-+                t.slot_expert[e] = e;
-+                t.expert_slot[e] = e;
-+            }
++    const bool want_identity = identity_ok && slots == t.n_experts && t.host != nullptr && t.expert_bytes > 0 &&
++                               (t.need_full || heat_seed_above_floor(t));
++    if (want_identity && defer_identity) {
++        t.identity_pending = true;
++        // Allocate the small device routing-tally mirror while VRAM sizing runs; identity bytes are
++        // bulk-placed in one coalesced qd=8 pass once every layer's uniform slot count has settled.
++        if (g_heat_on) {
++            (void) heat_dev_ensure_locked(t, t.device);
 +        }
-+        if (ok && cudaDeviceSynchronize() != cudaSuccess) {
-+            (void) cudaGetLastError();
-+            ok = false;
-+        }
-+        if (ok) {
-+            t.identity = true;
-+            t.fills   += t.n_experts;
-+            // INFO: this is the SUCCESS case (one line per table, 108 of them on a Flash-Next at
-+            // `-ncmoe 36`), not a warning.  A table that did not get there falls back to the remap path,
-+            // which is the normal path and is reported by the sizing summary.
-+            GGML_LOG_INFO("%s: layer=%d role=%s is FULLY RESIDENT (%d/%d slots): identity fast path ON "
-+                          "(the decode band now reads the arena directly; no per-token routing readback)\n",
-+                          __func__, t.layer, t.role.c_str(), slots, t.n_experts);
-+        } else {
-+            t.expert_slot.clear();
-+            t.slot_expert.assign(slots, -1);
-+            t.slot_land.assign(slots, 0);
-+            pool_sink_on_table_standdown_locked(t, /*synced=*/false);
-+            GGML_LOG_INFO("%s: identity fill failed for layer=%d role=%s; keeping the remap path\n",
-+                          __func__, t.layer, t.role.c_str());
-+        }
++        arena_bytes_delta(t.device, (int64_t) slots, (int64_t) t.expert_bytes, +1);
++        return;
++    }
++    if (want_identity) {
++        alloc_table_identity_serial_locked(t);
++    }
++    if (slots == t.n_experts && !t.identity) {
++        t.identity_declined = true;
 +    }
 +    // Prefill seed: bulk-admit the prompt's hottest experts before the first decode token (one-shot).
 +    // This sizing-time call only serves the gate-off/eager path.
@@ -129629,6 +129982,566 @@ index 000000000..5c022d6d7
 +    return on;
 +}
 +
++// P4b: non-mutating check for `MOE_HOST_POOL_FILL_FAULT` so fault-injection tests take the
++// legacy serial identity path without distorting `pool_fill_fault()` counters.
++static bool startup_fill_fault_active() {
++    static const char * mode = getenv("MOE_HOST_POOL_FILL_FAULT");
++    return mode != nullptr && strcmp(mode, "0") != 0;
++}
++
++// P4b: validate that a deferred-identity table has self-consistent slice geometry matching `copy_slot_from_src()`.
++static bool startup_table_geom_ok(const table_t & t) {
++    if (t.n_experts <= 0 || t.host_bytes == 0 || t.expert_bytes == 0 || t.arena == nullptr ||
++        t.arena_in_gtt || t.slots != t.n_experts || t.device < 0 || t.device >= GGML_CUDA_MAX_DEVICES) {
++        return false;
++    }
++    if (t.n_slices > 0) {
++        if (t.n_slices > GGML_BACKEND_MOE_MAX_SLICES) { return false; }
++        size_t total_len = 0;
++        for (int k = 0; k < t.n_slices; k++) {
++            if (t.slice[k].src_off > t.host_bytes || t.slice[k].len > t.host_bytes - t.slice[k].src_off) {
++                return false;
++            }
++            total_len += t.slice[k].len;
++        }
++        return total_len == t.expert_bytes;
++    }
++    if (t.split_axis == 0 && t.host_pitch > 0) {
++        const size_t rows      = t.host_bytes / t.host_pitch;
++        const size_t row_bytes = rows > 0 ? (t.expert_bytes / rows) : 0;
++        return rows > 0 && row_bytes > 0 && row_bytes * rows == t.expert_bytes &&
++               t.src_off <= t.host_pitch && row_bytes <= t.host_pitch - t.src_off &&
++               t.host_pitch * rows <= t.host_bytes;
++    }
++    return t.src_off <= t.host_bytes && t.expert_bytes <= t.host_bytes - t.src_off;
++}
++
++// P4b: stream `cnt` contiguous full experts from pinned `src_base` (`cnt * t.host_bytes`) into `dst_base`
++// (`cnt * t.expert_bytes`) on `st`, strictly honoring the 16,384-row hardware SDMA 2D height ceiling.
++static cudaError_t startup_copy_chunk_async(const table_t & t, char * dst_base, const char * src_base,
++                                            size_t cnt, cudaStream_t st) {
++    if (t.n_slices > 0) {
++        for (size_t k = 0; k < cnt; k++) {
++            expert_src_t esrc;
++            esrc.base = src_base + k * t.host_bytes;
++            esrc.kind = cudaMemcpyHostToDevice;
++            const cudaError_t err = copy_slot_from_src(t, dst_base + k * t.expert_bytes, esrc, st);
++            if (err != cudaSuccess) { return err; }
++        }
++        return cudaSuccess;
++    }
++    if (t.split_axis == 0 && t.host_pitch > 0) {
++        const size_t rows      = t.host_bytes / t.host_pitch;
++        const size_t row_bytes = t.expert_bytes / rows;
++        if (rows * t.host_pitch == t.host_bytes && rows <= MOE_SPLIT_MAX_SDMA_2D_HEIGHT) {
++            const size_t step = moe_sdma_2d_batch_step_plan(rows);
++            for (size_t k = 0; k < cnt; k += step) {
++                const size_t n = step < (cnt - k) ? step : (cnt - k);
++                const cudaError_t err = cudaMemcpy2DAsync(
++                    dst_base + k * t.expert_bytes, row_bytes,
++                    src_base + k * t.host_bytes + t.src_off, t.host_pitch,
++                    row_bytes, n * rows, cudaMemcpyHostToDevice, st);
++                if (err != cudaSuccess) { return err; }
++            }
++            return cudaSuccess;
++        }
++        for (size_t k = 0; k < cnt; k++) {
++            const cudaError_t err = cuda_memcpy_2d_chunked_async(
++                dst_base + k * t.expert_bytes, row_bytes,
++                src_base + k * t.host_bytes + t.src_off, t.host_pitch,
++                row_bytes, rows, cudaMemcpyHostToDevice, st);
++            if (err != cudaSuccess) { return err; }
++        }
++        return cudaSuccess;
++    }
++    if (t.src_off == 0 && t.expert_bytes == t.host_bytes) {
++        return cudaMemcpyAsync(dst_base, src_base, cnt * t.expert_bytes, cudaMemcpyHostToDevice, st);
++    }
++    return cuda_memcpy_2d_chunked_async(
++        dst_base, t.expert_bytes, src_base + t.src_off, t.host_bytes,
++        t.expert_bytes, cnt, cudaMemcpyHostToDevice, st);
++}
++
++// P4b: coalesced qd=8 single-read multi-GPU bulk startup VRAM identity placement.
++// Groups deferred identity tables by `t.host` so `-sm tensor` sibling slices share ONE contiguous
++// sequential read, streams double-buffered H2D through a bounded temporary pinned staging ring
++// (<= 64 MiB), and synchronizes + frees the staging ring before returning (0.0 MiB steady pinned RAM).
++// Caller holds `g_mutex`.
++static void startup_fill_deferred_identities_locked() {
++    std::vector<int> pending_ids;
++    for (int i = 0; i < (int) g_tables.size(); ++i) {
++        if (g_tables[(size_t) i].identity_pending) { pending_ids.push_back(i); }
++    }
++    if (pending_ids.empty()) { return; }
++
++    auto finish_serial_table = [](table_t & t) {
++        t.identity_pending = false;
++        if (!t.allocated || t.slots != t.n_experts || t.arena == nullptr || t.expert_bytes == 0 || t.host == nullptr) {
++            if (t.slots == t.n_experts && !t.identity) { t.identity_declined = true; }
++            return;
++        }
++        alloc_table_identity_serial_locked(t);
++        if (t.slots == t.n_experts && !t.identity) { t.identity_declined = true; }
++        apply_heat_seed_locked(t);
++        apply_prefill_seed_locked(t);
++        pool_rerank_from_heat_locked(t);
++    };
++
++    struct host_group_t {
++        const void *     host       = nullptr;
++        std::string      src_path;
++        size_t           src_offs   = 0;
++        int              n_experts  = 0;
++        size_t           host_bytes = 0;
++        std::vector<int> table_ids;
++        bool             eligible   = true;
++    };
++    std::map<const void *, size_t> host_to_grp;
++    std::vector<host_group_t>      groups;
++    std::vector<int>               serial_fallback;
++
++    const bool can_parallel_global =
++        !g_gtt_arena && pool_file_io_available() && !startup_fill_fault_active() &&
++        !pinned_tier_disabled() && !g_pinned_off && !pinned_alloc_fault(/*grow=*/false);
++
++    for (int idx : pending_ids) {
++        const table_t & t = g_tables[(size_t) idx];
++        if (!can_parallel_global || !table_master_pageable(t) || !t.src_known || t.src_path.empty() ||
++            !startup_table_geom_ok(t)) {
++            serial_fallback.push_back(idx);
++            continue;
++        }
++        auto it = host_to_grp.find(t.host);
++        if (it == host_to_grp.end()) {
++            host_group_t g;
++            g.host = t.host; g.src_path = t.src_path; g.src_offs = t.src_offs;
++            g.n_experts = t.n_experts; g.host_bytes = t.host_bytes;
++            g.table_ids.push_back(idx);
++            host_to_grp.emplace(t.host, groups.size());
++            groups.push_back(std::move(g));
++        } else {
++            host_group_t & g = groups[it->second];
++            if (g.src_path != t.src_path || g.src_offs != t.src_offs ||
++                g.n_experts != t.n_experts || g.host_bytes != t.host_bytes) {
++                g.eligible = false;
++            }
++            g.table_ids.push_back(idx);
++        }
++    }
++
++    std::vector<host_group_t> active_groups;
++    active_groups.reserve(groups.size());
++    size_t max_host_bytes = 0;
++    bool   dev_used[GGML_CUDA_MAX_DEVICES] = {};
++    for (host_group_t & g : groups) {
++        if (!g.eligible || g.table_ids.empty()) {
++            for (int idx : g.table_ids) { serial_fallback.push_back(idx); }
++            continue;
++        }
++        if (g.host_bytes > max_host_bytes) { max_host_bytes = g.host_bytes; }
++        for (int idx : g.table_ids) {
++            const int d = g_tables[(size_t) idx].device;
++            if (d >= 0 && d < GGML_CUDA_MAX_DEVICES) { dev_used[d] = true; }
++        }
++        active_groups.push_back(std::move(g));
++    }
++
++    int n_active_devs = 0, first_dev = 0;
++    for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
++        if (dev_used[d]) {
++            if (n_active_devs == 0) { first_dev = d; }
++            n_active_devs++;
++        }
++    }
++
++    if (!active_groups.empty() && max_host_bytes > 0 && n_active_devs > 0) {
++        const size_t align          = POOL_PLACE_ALIGN;
++        const int    qd             = pool_fill_qd();
++        constexpr size_t MAX_STAGING_BYTES = 64ull * 1024 * 1024;
++        const size_t target_payload = (4ull * 1024 * 1024) > (3 * align) ? ((4ull * 1024 * 1024) - 3 * align) : align;
++        const size_t slot_payload   = max_host_bytes > target_payload ? max_host_bytes : target_payload;
++        const size_t slot_stride    = ((slot_payload + 2 * align) + align - 1) & ~(align - 1);
++
++        int n_halves = 2, slots_per_half = qd;
++        while (n_halves >= 1) {
++            while (slots_per_half >= 1 &&
++                   ((size_t) n_halves * (size_t) slots_per_half * slot_stride + align) > MAX_STAGING_BYTES) {
++                slots_per_half--;
++            }
++            if (slots_per_half >= (n_halves == 2 ? 2 : 1)) { break; }
++            n_halves--;
++            slots_per_half = qd;
++        }
++
++        void * staging_raw         = nullptr;
++        size_t staging_alloc_bytes = 0;
++        // Use 0u (hipHostMallocDefault) when single-device: vendors/hip.h does not define cudaHostAllocDefault.
++        const unsigned int alloc_flags = n_active_devs > 1 ? (unsigned int) cudaHostAllocPortable : 0u;
++
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++        {
++            device_guard dg(first_dev);
++            while (n_halves >= 1 && slots_per_half >= 1) {
++                const size_t cand_alloc = (size_t) n_halves * (size_t) slots_per_half * slot_stride + align;
++                const size_t wddm_need  = n_active_devs > 1 ? cand_alloc * (size_t) n_active_devs : cand_alloc;
++                if (win32_wddm_pin_headroom_ok(wddm_need)) { break; }
++                if (n_halves > 1)            { n_halves = 1; }
++                else if (slots_per_half > 1) { slots_per_half /= 2; }
++                else                         { n_halves = 0; slots_per_half = 0; break; }
++            }
++        }
++#endif
++
++        if (n_halves >= 1 && slots_per_half >= 1) {
++            device_guard dg(first_dev);
++            const size_t want = (size_t) n_halves * (size_t) slots_per_half * slot_stride + align;
++            if (cudaHostAlloc(&staging_raw, want, alloc_flags) == cudaSuccess && staging_raw != nullptr) {
++                staging_alloc_bytes  = want;
++                g_pinned_tier_bytes += (int64_t) staging_alloc_bytes;
++            } else {
++                (void) cudaGetLastError();
++                staging_raw = nullptr;
++            }
++        }
++
++        if (staging_raw == nullptr) {
++            GGML_LOG_INFO("%s: temporary pinned staging ring unavailable; falling back to serial startup identity fill "
++                          "for %zu host tensor(s)\n", __func__, active_groups.size());
++            for (const host_group_t & g : active_groups) {
++                for (int idx : g.table_ids) { serial_fallback.push_back(idx); }
++            }
++        } else {
++            char * const staging_base = (char *) (((uintptr_t) staging_raw + align - 1) & ~(align - 1));
++            cudaStream_t dev_stream[GGML_CUDA_MAX_DEVICES]       = {};
++            bool         dev_stream_owned[GGML_CUDA_MAX_DEVICES] = {};
++            cudaEvent_t  half_ev[2][GGML_CUDA_MAX_DEVICES]       = {};
++            bool         half_ev_armed[2][GGML_CUDA_MAX_DEVICES] = {};
++            for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
++                if (!dev_used[d]) { continue; }
++                device_guard dg(d);
++                (void) cudaDeviceSynchronize();
++                (void) cudaGetLastError();
++                if (cudaStreamCreateWithFlags(&dev_stream[d], cudaStreamNonBlocking) == cudaSuccess) {
++                    dev_stream_owned[d] = true;
++                } else {
++                    (void) cudaGetLastError();
++                    dev_stream[d] = (cudaStream_t) 0;
++                }
++                for (int h = 0; h < n_halves; h++) {
++                    if (cudaEventCreateWithFlags(&half_ev[h][d], cudaEventDisableTiming) != cudaSuccess) {
++                        (void) cudaGetLastError();
++                        half_ev[h][d] = nullptr;
++                    }
++                }
++            }
++
++            std::sort(active_groups.begin(), active_groups.end(), [](const host_group_t & a, const host_group_t & b) {
++                return a.src_path != b.src_path ? (a.src_path < b.src_path) : (a.src_offs < b.src_offs);
++            });
++
++            std::vector<char> group_ok(active_groups.size(), 1);
++            std::vector<char> table_ok(g_tables.size(), 1);
++            int64_t           total_bytes_read = 0;
++            bool              used_dio_any = false, used_buf_any = false;
++            const int64_t     t0_us = ggml_time_us();
++
++            struct startup_chunk_t { size_t grp_idx = 0; int e0 = 0; int cnt = 0; };
++            size_t g_begin = 0;
++            while (g_begin < active_groups.size()) {
++                size_t g_end = g_begin + 1;
++                while (g_end < active_groups.size() && active_groups[g_end].src_path == active_groups[g_begin].src_path) {
++                    g_end++;
++                }
++                const std::string & fpath = active_groups[g_begin].src_path;
++                bool      dio = pool_bulk_fill_dio();
++                pool_fd_t fd  = pool_open_file(fpath.c_str(), dio);
++                if (fd < 0 && dio) { dio = false; fd = pool_open_file(fpath.c_str(), false); }
++                if (fd < 0) {
++                    for (size_t gi = g_begin; gi < g_end; gi++) { group_ok[gi] = 0; }
++                    g_begin = g_end;
++                    continue;
++                }
++                size_t fd_align = align;
++                pool_fd_align(fd, &fd_align);
++                if (fd_align == 0 || (fd_align & (fd_align - 1)) != 0) { fd_align = align; }
++                if (dio && fd_align > align) {
++                    pool_close_file(fd);
++                    dio = false; fd_align = align;
++                    fd = pool_open_file(fpath.c_str(), false);
++                    if (fd < 0) {
++                        for (size_t gi = g_begin; gi < g_end; gi++) { group_ok[gi] = 0; }
++                        g_begin = g_end;
++                        continue;
++                    }
++                }
++                if (dio) { used_dio_any = true; } else { used_buf_any = true; }
++
++                std::vector<startup_chunk_t> chunks;
++                for (size_t gi = g_begin; gi < g_end; gi++) {
++                    const host_group_t & g = active_groups[gi];
++                    const size_t per_slot  = slot_payload >= g.host_bytes ? (slot_payload / g.host_bytes) : 1;
++                    for (int e = 0; e < g.n_experts; ) {
++                        const int rem = g.n_experts - e;
++                        const int cnt = (int) (per_slot < (size_t) rem ? per_slot : (size_t) rem);
++                        chunks.push_back({ gi, e, cnt });
++                        e += cnt;
++                    }
++                }
++
++                pool_fd_t bfd = -1;
++                std::vector<pool_read_job> jobs((size_t) slots_per_half);
++                std::vector<size_t> skips((size_t) slots_per_half, 0), offs((size_t) slots_per_half, 0),
++                                    lens((size_t) slots_per_half, 0);
++
++                size_t ci = 0;
++                int    batch_seq = 0;
++                while (ci < chunks.size()) {
++                    const int half = batch_seq++ % n_halves;
++                    for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
++                        if (!half_ev_armed[half][d]) { continue; }
++                        device_guard dg(d);
++                        if (half_ev[half][d] != nullptr) { (void) cudaEventSynchronize(half_ev[half][d]); }
++                        else                             { (void) cudaStreamSynchronize(dev_stream[d]); }
++                        (void) cudaGetLastError();
++                        half_ev_armed[half][d] = false;
++                    }
++
++                    const size_t rem_chunks = chunks.size() - ci;
++                    const int    batch_n    = (int) ((size_t) slots_per_half < rem_chunks ? (size_t) slots_per_half : rem_chunks);
++                    for (int k = 0; k < batch_n; k++) {
++                        const startup_chunk_t & ck   = chunks[ci + (size_t) k];
++                        const host_group_t &    g    = active_groups[ck.grp_idx];
++                        const size_t            off  = g.src_offs + (size_t) ck.e0 * g.host_bytes;
++                        const size_t            len  = (size_t) ck.cnt * g.host_bytes;
++                        const size_t            aoff = dio ? (off & ~(fd_align - 1)) : off;
++                        const size_t            skip = off - aoff;
++                        const size_t            blen = dio ? ((skip + len + fd_align - 1) & ~(fd_align - 1)) : len;
++                        jobs[(size_t) k] = { aoff, blen, staging_base + (size_t) (half * slots_per_half + k) * slot_stride, true };
++                        skips[(size_t) k] = skip; offs[(size_t) k] = off; lens[(size_t) k] = len;
++                    }
++
++                    const int bad = pool_run_reads(fd, dio, fd_align, jobs.data(), batch_n);
++                    if (bad > 0) {
++                        if (dio) {
++                            if (bfd < 0) { bfd = pool_open_file(fpath.c_str(), false); }
++                            if (bfd >= 0) {
++                                used_buf_any = true;
++                                for (int k = 0; k < batch_n; k++) {
++                                    if (jobs[(size_t) k].ok) { continue; }
++                                    if (pool_pread(bfd, jobs[(size_t) k].dst + skips[(size_t) k], lens[(size_t) k], offs[(size_t) k]) ==
++                                        (pool_ssize_t) lens[(size_t) k]) {
++                                        jobs[(size_t) k].ok = true;
++                                    }
++                                }
++                                if (bad == batch_n) { pool_close_file(fd); fd = bfd; bfd = -1; dio = false; }
++                            }
++                        }
++                        for (int k = 0; k < batch_n; k++) {
++                            if (jobs[(size_t) k].ok) { continue; }
++                            const startup_chunk_t & ck = chunks[ci + (size_t) k];
++                            const host_group_t &    g  = active_groups[ck.grp_idx];
++                            if (g.host != nullptr) {
++                                memcpy(jobs[(size_t) k].dst + skips[(size_t) k],
++                                       (const char *) g.host + (size_t) ck.e0 * g.host_bytes, lens[(size_t) k]);
++                                jobs[(size_t) k].ok = true;
++                            } else {
++                                group_ok[ck.grp_idx] = 0;
++                            }
++                        }
++                    }
++
++                    bool dev_touched[GGML_CUDA_MAX_DEVICES] = {};
++                    for (int k = 0; k < batch_n; k++) {
++                        const startup_chunk_t & ck = chunks[ci + (size_t) k];
++                        if (!jobs[(size_t) k].ok || !group_ok[ck.grp_idx]) { continue; }
++                        total_bytes_read += (int64_t) lens[(size_t) k];
++                        const host_group_t & g        = active_groups[ck.grp_idx];
++                        const char * const   src_base = jobs[(size_t) k].dst + skips[(size_t) k];
++                        for (int idx : g.table_ids) {
++                            if (!table_ok[(size_t) idx]) { continue; }
++                            table_t & t = g_tables[(size_t) idx];
++                            device_guard dg(t.device);
++                            char * const dst_ptr = (char *) t.arena + (size_t) ck.e0 * t.expert_bytes;
++                            if (startup_copy_chunk_async(t, dst_ptr, src_base, (size_t) ck.cnt, dev_stream[t.device]) != cudaSuccess) {
++                                (void) cudaGetLastError();
++                                table_ok[(size_t) idx] = 0;
++                            } else {
++                                dev_touched[t.device] = true;
++                            }
++                        }
++                    }
++
++                    for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
++                        if (!dev_touched[d]) { continue; }
++                        device_guard dg(d);
++                        if (half_ev[half][d] != nullptr && cudaEventRecord(half_ev[half][d], dev_stream[d]) == cudaSuccess) {
++                            half_ev_armed[half][d] = true;
++                        } else {
++                            (void) cudaGetLastError();
++                            (void) cudaStreamSynchronize(dev_stream[d]);
++                            (void) cudaGetLastError();
++                            half_ev_armed[half][d] = false;
++                        }
++                    }
++                    ci += (size_t) batch_n;
++                }
++
++                if (bfd >= 0) { pool_close_file(bfd); }
++                pool_close_file(fd);
++                g_begin = g_end;
++            }
++
++            bool dev_sync_ok[GGML_CUDA_MAX_DEVICES];
++            for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
++                dev_sync_ok[d] = true;
++                if (!dev_used[d]) { continue; }
++                device_guard dg(d);
++                if (cudaDeviceSynchronize() != cudaSuccess) {
++                    (void) cudaGetLastError();
++                    dev_sync_ok[d] = false;
++                }
++                for (int h = 0; h < n_halves; h++) {
++                    if (half_ev[h][d] != nullptr) { (void) cudaEventDestroy(half_ev[h][d]); half_ev[h][d] = nullptr; }
++                }
++                if (dev_stream_owned[d] && dev_stream[d] != (cudaStream_t) 0) {
++                    (void) cudaStreamDestroy(dev_stream[d]);
++                    dev_stream[d] = (cudaStream_t) 0;
++                    dev_stream_owned[d] = false;
++                }
++                (void) cudaGetLastError();
++            }
++            {
++                device_guard dg(first_dev);
++                (void) cudaFreeHost(staging_raw);
++                (void) cudaGetLastError();
++                pinned_tier_release(staging_alloc_bytes);
++                staging_raw = nullptr;
++            }
++
++            int n_ok_tables = 0, n_ok_groups = 0;
++            for (size_t gi = 0; gi < active_groups.size(); gi++) {
++                const host_group_t & g = active_groups[gi];
++                bool any_table_ok = false;
++                for (int idx : g.table_ids) {
++                    table_t & t = g_tables[(size_t) idx];
++                    t.identity_pending = false;
++                    if (group_ok[gi] && table_ok[(size_t) idx] && dev_sync_ok[t.device]) {
++                        t.expert_slot.reserve((size_t) t.n_experts);
++                        for (int e = 0; e < t.n_experts; ++e) {
++                            t.slot_expert[(size_t) e] = e;
++                            t.expert_slot[e]          = e;
++                        }
++                        t.identity          = true;
++                        t.identity_declined = false;
++                        t.fills            += t.n_experts;
++                        n_ok_tables++;
++                        any_table_ok = true;
++                        GGML_LOG_INFO("alloc_table_locked: layer=%d role=%s is FULLY RESIDENT (%d/%d slots): identity fast path ON "
++                                      "(the decode band now reads the arena directly; no per-token routing readback)\n",
++                                      t.layer, t.role.c_str(), t.slots, t.n_experts);
++                    } else {
++                        serial_fallback.push_back(idx);
++                    }
++                }
++                if (any_table_ok) { n_ok_groups++; }
++            }
++            if (n_ok_tables > 0) {
++                const int64_t elapsed_us = ggml_time_us() - t0_us;
++                const double  mib        = (double) total_bytes_read / (1024.0 * 1024.0);
++                const double  sec        = elapsed_us > 0 ? ((double) elapsed_us / 1e6) : 1e-6;
++                const char *  mode_str   = used_dio_any ? (used_buf_any ? "O_DIRECT+buffered" : "O_DIRECT") : "buffered";
++                GGML_LOG_INFO("%s: parallel startup identity fill: %d table(s) from %d unique host tensor(s), "
++                              "%.1f MiB read once at qd=%d (%.1f MiB temp staging freed) in %.1f ms (%.1f MiB/s, %s; "
++                              "MOE_STARTUP_FILL_PARALLEL=0 restores serial)\n",
++                              __func__, n_ok_tables, n_ok_groups, mib, slots_per_half,
++                              (double) staging_alloc_bytes / (1024.0 * 1024.0),
++                              (double) elapsed_us / 1000.0, mib / sec, mode_str);
++            }
++        }
++    }
++
++    for (int idx : serial_fallback) {
++        finish_serial_table(g_tables[(size_t) idx]);
++    }
++}
++
++// P4a: finalize overflow-only host pool sizing after VRAM arenas have settled across all devices.
++// Caller holds `g_mutex`.
++static void pool_post_sizing_overflow_locked() {
++    if (!g_pool_overflow_only) {
++        return;
++    }
++    auto free_startup_bounce_locked = []() {
++        bool any_bounce = false;
++        for (int d = 0; d < GGML_CUDA_MAX_DEVICES && !any_bounce; d++) {
++            any_bounce = !g_dev_bounce[d].empty();
++        }
++        for (const table_t & t : g_tables) {
++            if (!any_bounce && t.bounce.shared == nullptr && !t.bounce.empty()) { any_bounce = true; }
++        }
++        if (!any_bounce) { return; }
++        ::moe_cache_sync_devices_locked();
++        for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) { bounce_shared_free_locked(d); }
++        for (table_t & t : g_tables) {
++            if (t.bounce.shared == nullptr && !t.bounce.empty()) {
++                device_guard dg(t.device >= 0 ? t.device : 0);
++                for (bounce_t & b : t.bounce) {
++                    if (b.ev != nullptr) { (void) cudaEventDestroy(b.ev); }
++                    if (b.host != nullptr) { (void) cudaFreeHost(b.host); pinned_tier_release(t.host_bytes); }
++                }
++                (void) cudaGetLastError();
++                t.bounce.clear();
++            }
++        }
++    };
++
++    pool_fit_overflow_locked();
++    if (g_pool_overflow_total_experts <= 0) {
++        if (!g_tables.empty()) {
++            pool_ensure_transport_before_sizing_locked(g_tables.front());
++        }
++        g_pool_overflow_all_mirrored = true;
++        free_startup_bounce_locked();
++        return;
++    }
++    if (!g_pool_enabled) {
++        g_pool_overflow_all_mirrored = false;
++        return;
++    }
++    for (table_t & t : g_tables) {
++        if (!t.src_known || t.host == nullptr || t.host_pinned || t.host_bytes == 0 || t.n_experts <= 0 || t.identity) {
++            continue;
++        }
++        const auto oit = g_pool_overflow_slots.find(t.host);
++        if (oit == g_pool_overflow_slots.end() || oit->second <= 0) {
++            continue;
++        }
++        pool_rerank_from_heat_locked(t);
++    }
++    bool all_covered = (g_pool_overflow_unmirrored_experts == 0) && !g_pinned_off && !pinned_tier_disabled();
++    if (all_covered) {
++        for (const table_t & t : g_tables) {
++            if (!t.src_known || t.host == nullptr || t.host_pinned || t.host_bytes == 0 || t.n_experts <= 0) {
++                continue;
++            }
++            const int eff = table_effective_vram_slots(t);
++            const int ov  = eff < t.n_experts ? (t.n_experts - eff) : 0;
++            if (ov <= 0) { continue; }
++            const auto pit = g_host_pools.find(t.host);
++            if (pit == g_host_pools.end() || pit->second.failed || pit->second.base == nullptr || pit->second.slots < ov) {
++                all_covered = false;
++                break;
++            }
++        }
++    }
++    g_pool_overflow_all_mirrored = all_covered;
++    if (all_covered) {
++        free_startup_bounce_locked();
++        GGML_LOG_INFO("%s: all overflowing host tensors are 100%% L2-covered (0 unmirrored experts); "
++                      "dead startup bounce rings released and prefill fills stream directly into L2\n", __func__);
++    }
++}
++
 +void alloc_all_locked() {
 +    g_write_seq++;
 +    if (g_sized) {
@@ -129639,7 +130552,8 @@ index 000000000..5c022d6d7
 +    // explicit `MOE_EXPERT_CACHE_MIB=0`): nothing to size.  See `moe_cache_disable_streaming` for why the
 +    // decision has to be made that early.
 +    if (!g_enabled) {
-+        g_sized = true;
++        g_sized             = true;
++        g_arena_sizing_done = true;
 +        return;
 +    }
 +    // r507: divide a TOTAL budget now that the host-expert device set is known, before anything is sized
@@ -130242,6 +131156,11 @@ index 000000000..5c022d6d7
 +    for (int i = 0; i < 512; ++i) {
 +        layer_plan_req[i] = layer_slots[i];
 +    }
++    // P4a: pre-compute overflow-only planned pool bytes from `layer_slots` BEFORE startup
++    // identity/seed bounce fills latch the read transport / DIO decision.
++    if (g_pool_overflow_only) {
++        pool_estimate_overflow_bytes_from_layers_locked(layer_slots);
++    }
 +    // WIP item 1 (TODO #42): allocate each LAYER as a unit.  gate/up/down of a layer MUST expose the
 +    // same slot count (an expert resident for gate must be resident for up and down, or the shared
 +    // remap points a role at the wrong expert).  `alloc_table_locked` keeps the largest count that
@@ -130304,7 +131223,7 @@ index 000000000..5c022d6d7
 +                    }
 +                }
 +                for (int i : ids) {
-+                    alloc_table_locked(g_tables[i], target);
++                    alloc_table_locked(g_tables[i], target, g_startup_fill_parallel);
 +                }
 +                int mn = target;
 +                for (int i : ids) {
@@ -130373,7 +131292,9 @@ index 000000000..5c022d6d7
 +                GGML_LOG_WARN("%s: layer %d is not slot-uniform (%s has %d, layer min %d); disabling the cache "
 +                              "rather than risking a role mismatch\n",
 +                              __func__, t.layer, t.role.c_str(), t.slots, got_min[t.layer]);
-+                g_enabled = false;
++                for (table_t & tt : g_tables) { tt.identity_pending = false; }
++                g_enabled           = false;
++                g_arena_sizing_done = true;
 +                return;
 +            }
 +        }
@@ -130403,10 +131324,14 @@ index 000000000..5c022d6d7
 +                           "(cap %.1f MiB = 1.25x); refusing to run a residency policy that cannot be bounded by "
 +                           "the store\n", __func__, (double) g_arena_bytes / (1024 * 1024),
 +                           (double) g_budget / (1024 * 1024), (double) cap / (1024 * 1024));
-+            g_enabled = false;
++            for (table_t & tt : g_tables) { tt.identity_pending = false; }
++            g_enabled           = false;
++            g_arena_sizing_done = true;
 +            return;
 +        }
 +    }
++    // P4b: bulk-fill deferred full-VRAM identity tables in one coalesced qd=8 single-read pass grouped by `t.host`.
++    startup_fill_deferred_identities_locked();
 +    // The traffic report's denominator: one routed-MoE op per (layer, role, device) table per token, so
 +    // the decode-band census divided by this is the token count.  Snapshotted HERE (sizing) rather than
 +    // read from `g_tables` at report time, because `llama_model_free` now drops the tables before the
@@ -130489,6 +131414,10 @@ index 000000000..5c022d6d7
 +                          "prior at exit, so the next run can take the band)\n", __func__);
 +        }
 +    }
++    // P4a: VRAM arena slot counts are now final across every device and table; compute the
++    // overflow-only L2 host-pool plan before latching `t.dr_pool_ok`.
++    g_arena_sizing_done = true;
++    pool_post_sizing_overflow_locked();
 +    // TODO #269: latch each table's remap cold SOURCE while the layout is final and `g_sized` is still
 +    // false, so `devremap_ok_locked` never has to ask a question whose answer could change later (a graph
 +    // capture needs a per-shape constant).  A host pool that covers the tensor gives every expert a
@@ -130646,6 +131575,8 @@ index 000000000..5c022d6d7
 +
 +static void devremap_batch_clear_locked();   // device remap: drop the pending sibling batches (defined with g_dr_batch)
 +static void report_locked();                 // the whole exit census (defined with `moe_cache_report` below)
++static void span_ring_layout_invalidate_locked();
++static void span_ring_forget_locked(int device, const std::set<const void *> & dead_hosts, bool full_reset);
 +
 +
 +
@@ -131437,6 +132368,9 @@ index 000000000..5c022d6d7
 +        t.arena = nullptr;
 +        t.slots = 0;
 +        t.identity = false;
++        t.identity_declined = false;
++        t.identity_pending = false;
++        g_pool_overflow_all_mirrored = false;
 +        t.slot_expert.clear();
 +        t.slot_prov.clear();
 +        t.slot_land.clear();
@@ -131498,6 +132432,9 @@ index 000000000..5c022d6d7
 +        }
 +        t.slots = 0;
 +        t.identity = false;
++        t.identity_declined = false;
++        t.identity_pending = false;
++        g_pool_overflow_all_mirrored = false;
 +        t.slot_expert.clear();
 +        t.expert_slot.clear();
 +        pool_sink_on_table_standdown_locked(t, /*synced=*/true);
@@ -131573,7 +132510,8 @@ index 000000000..5c022d6d7
 +            g_report_snap.pf_reads.push_back(t.pf_read_bytes + t.pf_fallback_bytes);
 +        }
 +    }
-+    g_report_snap.n_pools     = (int64_t) g_host_pools.size();
++    g_report_snap.n_pools             = (int64_t) g_host_pools.size();
++    g_report_snap.p_skipped_full_vram = g_pool_overflow_only ? g_pool_overflow_skipped_tables : 0;
 +    for (const auto & kv : g_host_pools) {
 +        const host_pool_t & p = kv.second;
 +        g_report_snap.p_slots  += p.slots;
@@ -131676,6 +132614,7 @@ index 000000000..5c022d6d7
 +        }
 +        g_host_src.erase(h);
 +    }
++    span_ring_forget_locked(device, dead_hosts, device < 0 || drop.size() == g_tables.size());
 +
 +    // Erase the tables, then re-point every id map (the ids are `g_tables` indices).
 +    std::vector<int>     new_id(g_tables.size(), -1);
@@ -131737,6 +132676,9 @@ index 000000000..5c022d6d7
 +        g_stage_span_split_experts    = 0;
 +        g_stage_span_split_pool_fills = 0;
 +        g_stage_used_split_calls      = 0;
++        g_span_peer_hits              = 0;
++        g_span_peer_experts           = 0;
++        g_span_peer_saved_bytes       = 0;
 +    }
 +    // Per-model preflight accounting (see `moe_cache_tables_complete_locked`): the expectations were the
 +    // dead model's host bytes and the unregisterable set is keyed by ITS tensor data pointers, which the
@@ -131752,8 +132694,29 @@ index 000000000..5c022d6d7
 +    g_preflight_aux  = 0;
 +    // The arena was sized for the model that just went away; un-size it so the next model sizes again.
 +    g_sized                = false;
++    g_arena_sizing_done    = false;
 +    g_sizing_applied       = false;
 +    g_sizing_identity_mode = false;
++    if (moe_pool_overflow_should_reset_global_plan(g_tables.size())) {
++        g_pool_overflow_fit                = false;
++        g_pool_overflow_slots.clear();
++        g_pool_overflow_bytes              = 0;
++        g_pool_overflow_total_experts      = 0;
++        g_pool_overflow_unmirrored_experts = 0;
++        g_pool_overflow_all_mirrored       = false;
++        g_pool_overflow_skipped_tables     = 0;
++        g_pool_planned_overflow_est        = 0;
++        g_pool_planned_overflow_est_valid  = false;
++        g_pool_cov_fit                     = false;
++        g_pool_cov_slots.clear();
++        g_pool_cov_bytes                   = 0;
++        g_pool_ram_cap                     = -1;
++        g_pool_ram_cap_src                 = 0;
++        g_pool_ram_cap_win32_pct           = 0;
++        g_pool_ram_used                    = 0;
++        g_pool_ram_scale                   = -1.0;
++        g_pool_layout_reported             = false;
++    }
 +    g_sizing_min_s         = 0;
 +    g_sizing_med_s         = 0;
 +    g_sizing_max_s         = 0;
@@ -132689,11 +133652,14 @@ index 000000000..5c022d6d7
 +        arena_bytes_delta(device, (int64_t) t.slots, (int64_t) t.expert_bytes, -1);
 +        freed += bytes;
 +
-+        t.arena          = nullptr;
-+        t.arena_reserved = 0;
-+        t.slots          = 0;
-+        t.identity       = false;
-+        t.remap_n_used   = 0;
++        t.arena             = nullptr;
++        t.arena_reserved    = 0;
++        t.slots             = 0;
++        t.identity          = false;
++        t.identity_declined = false;
++        t.identity_pending  = false;
++        g_pool_overflow_all_mirrored = false;
++        t.remap_n_used      = 0;
 +        t.slot_dirty     = true;
 +        t.slot_expert.clear();
 +        t.expert_slot.clear();
@@ -133189,6 +134155,7 @@ index 000000000..5c022d6d7
 +        attach_host_src_locked(t, t.host);
 +        bind_host_dev_locked(t);
 +        pool_sink_register_if_exists_locked(t);
++        span_ring_layout_invalidate_locked();
 +        if (g_slots_hint > 0 && !t.allocated) {
 +            alloc_table_locked(t, g_slots_hint);
 +        }
@@ -133260,6 +134227,7 @@ index 000000000..5c022d6d7
 +    g_sem_to_id.emplace(std::make_tuple(layer, sem_role((const ggml_tensor *) src0), device), id);
 +    bind_host_dev_locked(g_tables[id]);
 +    pool_sink_register_if_exists_locked(g_tables[id]);
++    span_ring_layout_invalidate_locked();
 +    // The host set only grows with registration, so this is where its mirror is refreshed -- O(tables) once per
 +    // table at load, never on the per-drop path.
 +    residency_host_refresh_locked(g_tables[id].device);
@@ -133967,20 +134935,39 @@ index 000000000..5c022d6d7
 +    cudaEvent_t ev        = nullptr;
 +    bool        busy      = false;     // a device copy (or pending host read) still uses `host`
 +    bool        reading   = false;     // background host read in flight: `ev` is NOT recorded yet
-+    // MOE_HOST_POOL_SHARED_SPAN_RING: the device (runtime ordinal) `ev` belongs to, and one lazily created
-+    // event per device so a hand-over between devices never creates or destroys an event (`span_buf_bind_ev`).
-+    int         ev_device = -1;
-+    cudaEvent_t ev_dev[GGML_CUDA_MAX_DEVICES] = {};
++    bool        compact   = false;     // P3a two-tier span ring: true = compact (<= compact_alloc), false = large/uniform
++    // P3b: per-device reader events indexed by runtime (physical) device ordinal (`cudaGetDevice`),
++    // plus `ev_mask` tracking every device whose H2D read out of `host` has not yet been confirmed complete.
++    int          ev_device = -1;
++    cudaEvent_t  ev_dev[GGML_CUDA_MAX_DEVICES]    = {};
++    cudaStream_t ev_stream[GGML_CUDA_MAX_DEVICES] = {};
++    uint32_t     ev_mask   = 0;
++    // P3b: read-only full-expert span tag in portable pinned `host` for cross-device peer reuse.
++    const void * cache_host       = nullptr;
++    int          cache_e0         = -1;
++    int          cache_n          = 0;
++    size_t       cache_skip       = 0;
++    size_t       cache_host_bytes = 0;
++    size_t       cache_src_offs   = 0;
++    uint64_t     cache_seq        = 0;
 +};
-+// The ring is GROWN ON DEMAND (up to `SPAN_RING_MAX` entries per device) instead of being fixed, for the
-+// same measured reason the bounce ring is: the H2D copies are queued on the compute stream, so they only run
-+// as the layer's kernel queue reaches them, and a fixed 2-4 deep ring spent 5 s of a 16 s prefill WAITING on
-+// its own copies.  An entry that has drained is reused; only when every entry is still in flight does the
-+// caller wait, which then means the device is genuinely behind the reads.
-+#define SPAN_RING_MAX 32
-+static span_buf_t g_span_buf[GGML_CUDA_MAX_DEVICES][SPAN_RING_MAX];
++static_assert(GGML_CUDA_MAX_DEVICES <= 32, "span_buf_t::ev_mask requires GGML_CUDA_MAX_DEVICES <= 32");
++// The ring is GROWN ON DEMAND (up to `SPAN_RING_MAX` uniform entries per device, or split-mode
++// `SPAN_RING_SPLIT_LARGE` + `SPAN_RING_SPLIT_COMPACT` = 80 entries vs unsplit-mode
++// `SPAN_RING_UNSPLIT_LARGE` + `SPAN_RING_UNSPLIT_COMPACT` = 80 entries in the same <= 32 * full_span
++// pinned budget when two-tier sizing is active on the shared portable ring).
++#define SPAN_RING_MAX             MOE_SPAN_RING_MAX
++#define SPAN_RING_SPLIT_LARGE     MOE_SPAN_RING_SPLIT_LARGE
++#define SPAN_RING_SPLIT_COMPACT   MOE_SPAN_RING_SPLIT_COMPACT
++#define SPAN_RING_UNSPLIT_LARGE   MOE_SPAN_RING_UNSPLIT_LARGE
++#define SPAN_RING_UNSPLIT_COMPACT MOE_SPAN_RING_UNSPLIT_COMPACT
++#define SPAN_RING_CAP             MOE_SPAN_RING_CAP
++static span_buf_t g_span_buf[GGML_CUDA_MAX_DEVICES][SPAN_RING_CAP];
 +static int        g_span_used[GGML_CUDA_MAX_DEVICES] = {};   // entries ever allocated (grows to the backlog)
 +static int        g_span_next[GGML_CUDA_MAX_DEVICES] = {};   // round-robin cursor
++static uint64_t   g_span_cache_seq = 0;                      // monotonic LRU stamp for cached split spans
++static bool       g_span_last_two_tier   = false;
++static bool       g_span_last_split_mode = false;
 +// A refused pinned allocation latches the coalesced path OFF for the run (the per-expert path is correct on
 +// its own, so there is nothing to report but the fallback itself).
 +static bool       g_span_off = false;
@@ -134000,31 +134987,186 @@ index 000000000..5c022d6d7
 +    return on;
 +}
 +
-+// Point `b.ev` at the CURRENT device's event before `b` is handed out.  An event belongs to the device it was
-+// created on, so when `b` last served another device, that device's event is first synchronized ON that device
-+// (its H2D out of `host` must be complete before the new borrower rewrites the buffer -- normally already
-+// drained by `span_buf_acquire`, so this is a no-op wait).  Caller holds `g_mutex` and has made the borrowing
-+// device current; returns false (the caller latches `g_span_off`) if the hand-over cannot be made safe.
++static bool span_peer_reuse_on() {
++    return g_pool_stage_span_peer_reuse && span_ring_shared();
++}
++
++// Switch by physical/runtime device ordinal (`cudaGetDevice` / `ev_dev[]` index) without remapping through
++// `ggml_cuda_get_physical_device`, and restore the caller's runtime device on scope exit.
++struct span_raw_dev_guard {
++    int  prev    = -1;
++    bool changed = false;
++    bool ok      = true;
++    explicit span_raw_dev_guard(int phys_dev) {
++        if (phys_dev < 0 || phys_dev >= GGML_CUDA_MAX_DEVICES) { ok = false; return; }
++        if (cudaGetDevice(&prev) != cudaSuccess) { (void) cudaGetLastError(); prev = -1; ok = false; return; }
++        if (prev != phys_dev) {
++            if (cudaSetDevice(phys_dev) == cudaSuccess) { changed = true; }
++            else { (void) cudaGetLastError(); ok = false; }
++        }
++    }
++    ~span_raw_dev_guard() {
++        if (changed && prev >= 0 && cudaSetDevice(prev) != cudaSuccess) { (void) cudaGetLastError(); }
++    }
++};
++
++static void span_buf_invalidate_cache(span_buf_t & b) {
++    b.cache_host = nullptr; b.cache_e0 = -1; b.cache_n = 0;
++    b.cache_skip = 0; b.cache_host_bytes = 0; b.cache_src_offs = 0; b.cache_seq = 0;
++}
++
++// Record an H2D reader completion event on `b` for the current runtime device on stream `st`,
++// preserving all other devices' bits in `b.ev_mask` for concurrent read-only H2D scatters.
++static bool span_buf_record_reader(span_buf_t & b, cudaStream_t st) {
++    int cur = -1;
++    if (cudaGetDevice(&cur) != cudaSuccess || cur < 0 || cur >= GGML_CUDA_MAX_DEVICES) {
++        (void) cudaGetLastError();
++        return false;
++    }
++    if (b.ev_dev[cur] == nullptr &&
++        cudaEventCreateWithFlags(&b.ev_dev[cur], cudaEventDisableTiming) != cudaSuccess) {
++        (void) cudaGetLastError();
++        b.ev_dev[cur] = nullptr;
++        return false;
++    }
++    const uint32_t bit = 1u << (unsigned) cur;
++    if ((b.ev_mask & bit) != 0 && b.ev_stream[cur] != st) {
++        if (cudaStreamWaitEvent(st, b.ev_dev[cur], 0) != cudaSuccess) {
++            (void) cudaGetLastError();
++            if (cudaEventSynchronize(b.ev_dev[cur]) != cudaSuccess) {
++                (void) cudaGetLastError();
++                return false;
++            }
++        }
++    }
++    if (cudaEventRecord(b.ev_dev[cur], st) != cudaSuccess) {
++        (void) cudaGetLastError();
++        return false;
++    }
++    b.ev_mask       |= bit;
++    b.ev_stream[cur] = st;
++    b.ev             = b.ev_dev[cur];
++    b.ev_device      = cur;
++    b.busy           = true;
++    return true;
++}
++
++// Non-blocking poll of every active per-device reader event on `b`.
++static bool span_buf_poll_drained(span_buf_t & b) {
++    if (b.reading) { return false; }
++    if (b.ev_mask == 0) { b.busy = false; return true; }
++    uint32_t mask = b.ev_mask;
++    for (int d = 0; d < GGML_CUDA_MAX_DEVICES && mask != 0; d++) {
++        const uint32_t bit = 1u << (unsigned) d;
++        if ((mask & bit) == 0) { continue; }
++        mask &= ~bit;
++        cudaEvent_t ev = b.ev_dev[d];
++        if (ev == nullptr) { b.ev_mask &= ~bit; b.ev_stream[d] = nullptr; continue; }
++        span_raw_dev_guard dg(d);
++        if (!dg.ok) { return false; }
++#if defined(GGML_USE_HIP)
++        const bool ready = (hipEventQuery((hipEvent_t) ev) == hipSuccess);
++#else
++        const bool ready = (cudaEventQuery(ev) == cudaSuccess);
++#endif
++        if (ready) { b.ev_mask &= ~bit; b.ev_stream[d] = nullptr; }
++        else       { (void) cudaGetLastError(); }
++    }
++    if (b.ev_mask == 0) { b.busy = false; return true; }
++    return false;
++}
++
++// Synchronize every active per-device reader event in `b.ev_mask` on its owning runtime device.
++static bool span_buf_drain_all_readers(span_buf_t & b, bool count_ring_wait) {
++    if (b.reading) { return false; }
++    if (b.ev_mask == 0) { b.busy = false; return true; }
++    int cur = -1;
++    if (cudaGetDevice(&cur) != cudaSuccess) { (void) cudaGetLastError(); return false; }
++    const int64_t tw = ggml_time_us();
++    bool all_ok = true;
++    uint32_t mask = b.ev_mask;
++    for (int d = 0; d < GGML_CUDA_MAX_DEVICES && mask != 0; d++) {
++        const uint32_t bit = 1u << (unsigned) d;
++        if ((mask & bit) == 0) { continue; }
++        mask &= ~bit;
++        cudaEvent_t ev = b.ev_dev[d];
++        if (ev == nullptr) { b.ev_mask &= ~bit; b.ev_stream[d] = nullptr; continue; }
++        const int64_t t_d = ggml_time_us();
++        span_raw_dev_guard dg(d);
++        const bool ok = dg.ok && (cudaEventSynchronize(ev) == cudaSuccess);
++        if (!ok) { (void) cudaGetLastError(); all_ok = false; }
++        else     { b.ev_mask &= ~bit; b.ev_stream[d] = nullptr; }
++        if (d != cur) { g_span_xdev_wait_us += ggml_time_us() - t_d; }
++    }
++    if (count_ring_wait) {
++        const int64_t dt = ggml_time_us() - tw;
++        g_stage_span_wait_us += dt;
++        g_span_ring_wait_us  += dt;
++    }
++    if (all_ok && b.ev_mask == 0) { b.busy = false; return true; }
++    return false;
++}
++
++// Teardown hook called from `moe_cache_forget_all`: invalidate dead peer-cache tags and destroy
++// per-device events on their owning devices while preserving live buffers' real allocation tier.
++static void span_ring_forget_locked(int device, const std::set<const void *> & dead_hosts, bool full_reset) {
++    span_ring_layout_invalidate_locked();
++    if (full_reset) {
++        g_span_last_two_tier   = false;
++        g_span_last_split_mode = false;
++        g_span_cache_seq       = 0;
++    }
++    const int phys = device >= 0 ? ggml_cuda_get_physical_device(device) : -1;
++    for (int r = 0; r < GGML_CUDA_MAX_DEVICES; r++) {
++        for (int i = 0; i < SPAN_RING_CAP; i++) {
++            span_buf_t & b = g_span_buf[r][i];
++            if (full_reset) {
++                span_buf_invalidate_cache(b);
++                b.busy = false; b.reading = false;
++                if (b.raw == nullptr) { b.compact = false; }
++                b.ev_mask = 0; b.ev = nullptr; b.ev_device = -1;
++                for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
++                    if (b.ev_dev[d] != nullptr) {
++                        span_raw_dev_guard dg(d);
++                        if (dg.ok) { (void) cudaEventDestroy(b.ev_dev[d]); }
++                        (void) cudaGetLastError();
++                        b.ev_dev[d] = nullptr;
++                    }
++                    b.ev_stream[d] = nullptr;
++                }
++            } else {
++                if (b.cache_host != nullptr && dead_hosts.find(b.cache_host) != dead_hosts.end()) {
++                    span_buf_invalidate_cache(b);
++                }
++                if (phys >= 0 && phys < GGML_CUDA_MAX_DEVICES) {
++                    if (b.ev_dev[phys] != nullptr) {
++                        span_raw_dev_guard dg(phys);
++                        if (dg.ok) { (void) cudaEventDestroy(b.ev_dev[phys]); }
++                        (void) cudaGetLastError();
++                        b.ev_dev[phys] = nullptr;
++                    }
++                    b.ev_stream[phys] = nullptr;
++                    b.ev_mask        &= ~(1u << (unsigned) phys);
++                    if (b.ev_device == phys) { b.ev = nullptr; b.ev_device = -1; }
++                    if (b.ev_mask == 0 && !b.reading) { b.busy = false; }
++                }
++            }
++        }
++    }
++}
++
++// Point `b.ev` at the CURRENT device's event before `b` is handed out for a new disk read.
 +static bool span_buf_bind_ev(span_buf_t & b) {
 +    int cur = -1;
 +    if (cudaGetDevice(&cur) != cudaSuccess || cur < 0 || cur >= GGML_CUDA_MAX_DEVICES) {
 +        (void) cudaGetLastError();
 +        return false;
 +    }
-+    if (b.ev_device == cur && b.ev != nullptr) {
-+        return true;
++    if (b.ev_mask != 0 && !span_buf_drain_all_readers(b, /*count_ring_wait*/ false)) {
++        return false;
 +    }
-+    if (b.ev != nullptr && b.ev_device >= 0) {
-+        const int64_t tw = ggml_time_us();
-+        const bool    ok = cudaSetDevice(b.ev_device) == cudaSuccess && cudaEventSynchronize(b.ev) == cudaSuccess;
-+        (void) cudaGetLastError();
-+        const bool back = cudaSetDevice(cur) == cudaSuccess;
-+        g_span_xdev_wait_us += ggml_time_us() - tw;
++    if (b.ev_device >= 0 && b.ev_device != cur) {
 +        g_span_rebinds++;
-+        if (!ok || !back) {
-+            (void) cudaGetLastError();
-+            return false;
-+        }
 +    }
 +    if (b.ev_dev[cur] == nullptr && cudaEventCreateWithFlags(&b.ev_dev[cur], cudaEventDisableTiming) != cudaSuccess) {
 +        (void) cudaGetLastError();
@@ -134036,32 +135178,109 @@ index 000000000..5c022d6d7
 +    return true;
 +}
 +
-+// The largest span a ring entry can be asked for: `MOE_HOST_POOL_STAGE_SPAN_EXPERTS` experts of the largest
-+// table the coalesced read can serve (unsplit, pageable master) on the current device -- on every device when
-+// the ring is shared.  0 while no such table is registered.  Caller holds `g_mutex` and has made the borrowing
-+// device current.
-+static size_t span_buf_presize_locked() {
++// P3a: two-tier span ring layout computed from registered pageable tables (`g_tables`).
++// Partitions the exact same <= 32 * full_alloc pinned budget by split mode (0 extra pinned RAM):
++//   - split (`-sm tensor`): 16 large + 64 compact = 80 entries;
++//   - unsplit (`1x` / `-sm layer`): 16 large + 64 compact = 80 entries.
++struct span_ring_layout_t {
++    bool   two_tier         = false;
++    bool   split_mode       = false;
++    int    large_cap        = SPAN_RING_MAX;
++    int    compact_cap      = 0;
++    size_t max_host_bytes   = 0;
++    size_t full_pre         = 0;
++    size_t full_alloc       = 0;
++    size_t compact_alloc    = 0;
++    size_t compact_need_max = 0;
++};
++
++struct span_ring_layout_cache_t {
++    bool               valid       = false;
++    uint64_t           gen         = 0;
++    size_t             n_tables    = 0;
++    size_t             align       = 0;
++    int                phys_dev    = -1;
++    int                span_n      = 0;
++    bool               two_tier_on = false;
++    bool               split_on    = false;
++    span_ring_layout_t layout;
++};
++static span_ring_layout_cache_t g_span_layout_cache;
++static uint64_t                 g_span_layout_gen = 0;
++
++static void span_ring_layout_invalidate_locked() {
++    g_span_layout_gen++;
++    g_span_layout_cache.valid = false;
++}
++
++static span_ring_layout_t span_ring_layout_locked(size_t align) {
++    span_ring_layout_t lo;
++    if (align == 0 || (align & (align - 1)) != 0) {
++        align = 4096;
++    }
++    const bool shared      = span_ring_shared();
++    const bool two_tier_on = shared && g_pool_stage_span_two_tier;
 +    int cur = -1;
-+    if (!span_ring_shared() && cudaGetDevice(&cur) != cudaSuccess) {
++    if (!shared && cudaGetDevice(&cur) != cudaSuccess) {
 +        (void) cudaGetLastError();
-+        return 0;
++        return lo;
 +    }
-+    size_t max_eb = 0;
++    if (g_span_layout_cache.valid &&
++        g_span_layout_cache.gen         == g_span_layout_gen &&
++        g_span_layout_cache.n_tables    == g_tables.size() &&
++        g_span_layout_cache.align       == align &&
++        g_span_layout_cache.phys_dev    == cur &&
++        g_span_layout_cache.span_n      == g_pool_stage_span_n &&
++        g_span_layout_cache.two_tier_on == two_tier_on &&
++        g_span_layout_cache.split_on    == g_pool_stage_span_split) {
++        return g_span_layout_cache.layout;
++    }
++    size_t max_eb    = 0;
++    bool   has_split = false;
 +    for (const table_t & t : g_tables) {
-+        if (t.host_pinned || t.device < 0 || !moe_split_slice_geom(t, g_pool_stage_span_split).ok) {
-+            continue;
-+        }
-+        if (!span_ring_shared() && ggml_cuda_get_physical_device(t.device) != cur) {
-+            continue;
-+        }
-+        max_eb = std::max(max_eb, t.host_bytes);
++        if (t.host_pinned || t.device < 0) { continue; }
++        const moe_split_slice_geom_t geom = moe_split_slice_geom(t, g_pool_stage_span_split);
++        if (!geom.ok) { continue; }
++        if (!shared && ggml_cuda_get_physical_device(t.device) != cur) { continue; }
++        if (t.host_bytes > max_eb) { max_eb = t.host_bytes; }
++        if (t.split_axis >= 0 && !geom.unsplit) { has_split = true; }
 +    }
-+    return max_eb * (size_t) g_pool_stage_span_n;
++    lo.max_host_bytes = max_eb;
++    if (max_eb > 0 && g_pool_stage_span_n > 0) {
++        const size_t max_sz = ~((size_t) 0);
++        const size_t span_n = (size_t) g_pool_stage_span_n;
++        if (max_eb <= max_sz / span_n) {
++            const size_t full_pre = max_eb * span_n;
++            if (full_pre <= max_sz - 4 * align) {
++                lo.full_pre   = full_pre;
++                lo.full_alloc = full_pre + 4 * align;
++                if (two_tier_on) {
++                    const size_t round_a = align > 4096 ? align : 4096;
++                    const size_t ca      = (lo.full_alloc / 4) & ~(round_a - 1);
++                    if (max_eb <= max_sz - 4 * align &&
++                        ca >= max_eb + 4 * align &&
++                        ca < lo.full_alloc &&
++                        ca > 2 * align) {
++                        lo.two_tier         = true;
++                        lo.split_mode       = has_split;
++                        lo.large_cap        = has_split ? SPAN_RING_SPLIT_LARGE   : SPAN_RING_UNSPLIT_LARGE;
++                        lo.compact_cap      = has_split ? SPAN_RING_SPLIT_COMPACT : SPAN_RING_UNSPLIT_COMPACT;
++                        lo.compact_alloc    = ca;
++                        lo.compact_need_max = ca - 2 * align;
++                    }
++                }
++            }
++        }
++    }
++    g_span_layout_cache = { true, g_span_layout_gen, g_tables.size(), align, cur,
++                            g_pool_stage_span_n, two_tier_on, g_pool_stage_span_split, lo };
++    return lo;
 +}
 +
 +// (Re)allocate `b` so it holds `need` span bytes cut to `align`.  Caller has established that no copy or host
 +// read is in flight on `b`, holds `g_mutex`, and is inside a `device_guard`.
-+static span_buf_t * span_buf_ensure(span_buf_t & b, size_t need, size_t align) {
++static span_buf_t * span_buf_ensure(span_buf_t & b, size_t need, size_t align,
++                                    size_t presize_alloc = 0, bool is_compact = false) {
 +    if (align == 0 || (align & (align - 1)) != 0) {
 +        align = 4096;
 +    }
@@ -134069,37 +135288,45 @@ index 000000000..5c022d6d7
 +        g_span_off = true;   // MOE_HOST_POOL_PIN=0: do not ask the driver for a pinned ring either
 +        return nullptr;
 +    }
-+    if (span_ring_shared() && !span_buf_bind_ev(b)) {
-+        g_span_off = true;   // the per-expert path serves it, as for any other refusal of this ring
-+        return nullptr;
-+    }
++    span_buf_invalidate_cache(b);
 +    // One partial block ahead of the span (`skip` at the call site) plus the chunk itself; `skip` can be a
 +    // whole block, hence two.  `cap` is what the caller must not overrun.
 +    if (b.host != nullptr && b.align == align && b.cap >= need + align) {
-+        return &b;
++        if (!span_buf_bind_ev(b)) {
++            g_span_off = true;
++            return nullptr;
++        }
++        return &b;   // zero reallocation: preserve `b.compact` reflecting actual `b.raw_bytes`
 +    }
-+    // Size a new or regrown entry for the LARGEST chunk this ring can be asked for (`span_buf_presize_locked`),
-+    // not for this request: growing entry by entry as larger tables come by (225 -> 306 -> 450 MiB of ring on
-+    // 1x IQ3_S, 450 -> 550 -> 850 on 2x Q4_K_M) freed and re-pinned every entry, and the freed host buffers
-+    // stayed resident in the Windows HIP host allocator.  Falls back to `need` if the larger size does not fit
-+    // under the WDDM ceiling.
-+    // `+ 2 * align`: an O_DIRECT window rounds its read out to `align` at both ends (`blen` up to the span plus
-+    // two blocks), and the host pointer is cut to `align` inside the allocation, so the pre-sized entry must still
-+    // pass the `cap >= need + align` fit test for the largest window.
-+    const size_t pre      = span_buf_presize_locked();
-+    const size_t pre_need = pre > 0 ? pre + 2 * align : 0;
-+    size_t       want     = (pre_need > need ? pre_need : need) + 2 * align;
++    if (b.ev_mask != 0 && !span_buf_drain_all_readers(b, /*count_ring_wait*/ false)) {
++        g_span_off = true;
++        return nullptr;
++    }
++    const size_t min_want = need + 2 * align;
++    size_t       want     = min_want;
++    if (is_compact) {
++        if (presize_alloc >= min_want) { want = presize_alloc; }
++    } else {
++        size_t full_want = presize_alloc > 0 ? presize_alloc : span_ring_layout_locked(align).full_alloc;
++        if (full_want > want) { want = full_want; }
++    }
++    if (pinned_alloc_fault(/*grow*/ true)) {
++        g_span_off = true;
++        GGML_LOG_WARN("%s: MOE_HOST_POOL_PIN_FAULT: the coalesced prefill read is OFF for this run "
++                      "(refusing span buffer alloc of %.1f MiB; %.1f MiB of the pinned tier was already "
++                      "allocated); the per-expert read path serves it as before\n",
++                      __func__, (double) want / (1024.0 * 1024.0),
++                      (double) g_pinned_tier_bytes / (1024.0 * 1024.0));
++        return nullptr;
++    }
 +#if defined(_WIN32) && defined(GGML_USE_HIP)
 +    {
-+        // Even an align-change realloc (`want <= b.raw_bytes`, `net_need == 0`) still calls `cudaHostAlloc`
-+        // after `cudaFreeHost`; passing `std::max<size_t>(net_need, 1)` refuses any new `cudaHostAlloc` once
-+        // resident shared memory is already at or past the WDDM safety ceiling.
 +        size_t net_need = want > b.raw_bytes ? (want - b.raw_bytes) : 0;
 +        int64_t wddm_ceil_mib = 0, wddm_hard_ceil_mib = 0, wddm_res_mib = 0;
 +        bool ok = win32_wddm_pin_headroom_ok(net_need > 0 ? net_need : 1, &wddm_ceil_mib, &wddm_hard_ceil_mib,
 +                                             &wddm_res_mib);
-+        if (!ok && want > need + 2 * align) {
-+            want     = need + 2 * align;
++        if (!ok && want > min_want) {
++            want     = min_want;
 +            net_need = want > b.raw_bytes ? (want - b.raw_bytes) : 0;
 +            ok       = win32_wddm_pin_headroom_ok(net_need > 0 ? net_need : 1, &wddm_ceil_mib, &wddm_hard_ceil_mib,
 +                                                  &wddm_res_mib);
@@ -134119,10 +135346,6 @@ index 000000000..5c022d6d7
 +    if (b.raw != nullptr) {
 +        (void) cudaFreeHost(b.raw);
 +        pinned_tier_release(b.raw_bytes);   // was left counted: the census then held every freed regrowth
-+        if (b.ev != nullptr && !span_ring_shared()) {   // a shared entry's event lives on in `ev_dev`
-+            (void) cudaEventDestroy(b.ev);
-+            b.ev = nullptr;
-+        }
 +        b.raw       = nullptr;
 +        b.raw_bytes = 0;
 +        b.host      = nullptr;
@@ -134138,10 +135361,9 @@ index 000000000..5c022d6d7
 +                      (double) g_pinned_tier_bytes / (1024.0 * 1024.0));
 +        return nullptr;
 +    }
-+    if (b.ev == nullptr && cudaEventCreateWithFlags(&b.ev, cudaEventDisableTiming) != cudaSuccess) {
-+        (void) cudaGetLastError();
++    if (!span_buf_bind_ev(b)) {
 +        (void) cudaFreeHost(mem);
-+        b.ev = nullptr;
++        (void) cudaGetLastError();
 +        g_span_off = true;
 +        return nullptr;
 +    }
@@ -134150,6 +135372,7 @@ index 000000000..5c022d6d7
 +    b.host      = (char *) (((uintptr_t) mem + align - 1) & ~((uintptr_t) align - 1));
 +    b.cap       = want - (size_t) (b.host - (char *) mem);
 +    b.align     = align;
++    b.compact   = is_compact;
 +    g_pinned_tier_bytes += (int64_t) want;   // census (see `g_pinned_off`); released again on a regrow
 +    return &b;
 +}
@@ -134159,123 +135382,317 @@ index 000000000..5c022d6d7
 +// Returns null when the path cannot run (pinned allocation refused) or when every existing entry is actively
 +// held by a background host read (`reading == true`) while ring growth is paused.  Caller holds `g_mutex` and
 +// is inside a `device_guard`.
-+static span_buf_t * span_buf_acquire(int device, size_t need, size_t align) {
++static span_buf_t * span_buf_acquire(int device, size_t need, size_t align,
++                                     const void * protect_host = nullptr) {
 +    if (g_span_off || device < 0 || device >= GGML_CUDA_MAX_DEVICES || need == 0) {
 +        return nullptr;
 +    }
-+    if (span_ring_shared()) {
++    const bool shared  = span_ring_shared();
++    const bool peer_on = span_peer_reuse_on();
++    if (shared) {
 +        device = 0;   // every device borrows from the one portable ring
-+        // Hand every entry last used by ANOTHER device over to this one before anything below queries or waits
-+        // on its event: `span_buf_bind_ev` synchronizes the old event on its own device (raw `cudaSetDevice`,
-+        // `ev_device` is already a runtime ordinal) and binds this device's event.  So the readiness checks and
-+        // the drain below only ever see same-device events, whatever the HIP cross-device event semantics are.
-+        // An entry with a host read in flight (`reading`) belongs to the current call and is left alone.
-+        int cur = -1;
-+        if (cudaGetDevice(&cur) != cudaSuccess) {
-+            (void) cudaGetLastError();
-+            return nullptr;
-+        }
-+        for (int i = 0; i < g_span_used[0]; i++) {
-+            span_buf_t & c = g_span_buf[0][i];
-+            if (c.reading || c.ev_device < 0 || c.ev_device == cur) {
-+                continue;
-+            }
-+            if (!span_buf_bind_ev(c)) {
-+                g_span_off = true;   // the per-expert path serves it, as for any other refusal of this ring
-+                return nullptr;
-+            }
-+            c.busy = false;          // its copies on the previous device have drained
-+        }
 +    }
 +    const size_t eff_align = (align == 0 || (align & (align - 1)) != 0) ? 4096 : align;
-+    const int used = g_span_used[device];
-+    int first_idle = -1;
++    const int    used      = g_span_used[device];
++    size_t total_raw_bytes = 0;
 +    for (int i = 0; i < used; i++) {
-+        const int idx = (g_span_next[device] + i) % used;
-+        span_buf_t & c = g_span_buf[device][idx];
-+        if (c.reading) {
-+            continue;
-+        }
-+        if (c.busy) {
-+            if (g_pool_stage_span_parallel && c.ev != nullptr && cudaEventQuery(c.ev) == cudaSuccess) {
-+                c.busy = false;
-+            } else {
-+                if (g_pool_stage_span_parallel) {
-+                    (void) cudaGetLastError();
-+                }
-+                continue;
-+            }
-+        }
-+        if (c.host != nullptr && c.align == eff_align && c.cap >= need + eff_align) {
-+            g_span_next[device] = (idx + 1) % used;
-+            return span_buf_ensure(g_span_buf[device][idx], need, align);
-+        }
-+        if (first_idle < 0) {
-+            first_idle = idx;
-+        }
++        total_raw_bytes += g_span_buf[device][i].raw_bytes;
 +    }
-+    auto find_drainable = [&](bool require_fit) -> int {
-+        int fallback = -1;
++    bool peer_lru = peer_on && (protect_host != nullptr);
++    if (peer_on && !peer_lru && g_span_cache_seq > 0) {
 +        for (int i = 0; i < used; i++) {
-+            const int idx = (g_span_next[device] + i) % used;
-+            const span_buf_t & c = g_span_buf[device][idx];
-+            if (c.reading) {
-+                continue;   // background host read in progress: `ev` is NOT recorded for this read
-+            }
-+            if (c.host != nullptr && c.align == eff_align && c.cap >= need + eff_align) {
-+                return idx;
-+            }
-+            if (!require_fit && fallback < 0) {
-+                fallback = idx;
-+            }
++            if (g_span_buf[device][i].cache_host != nullptr) { peer_lru = true; break; }
 +        }
-+        return fallback;
-+    };
-+    auto drain_entry = [&](int idx) -> span_buf_t * {
-+        span_buf_t & b = g_span_buf[device][idx];
-+        const int64_t tw = ggml_time_us();
-+        if (b.ev != nullptr) {
-+            (void) cudaEventSynchronize(b.ev);
-+        }
-+        (void) cudaGetLastError();
-+        g_stage_span_wait_us += ggml_time_us() - tw;
-+        g_span_ring_wait_us  += ggml_time_us() - tw;
-+        b.busy = false;
-+        g_span_next[device] = (idx + 1) % used;
-+        return span_buf_ensure(b, need, align);
-+    };
-+    if (first_idle >= 0) {
-+#if defined(_WIN32) && defined(GGML_USE_HIP)
-+        // If growing this undersized idle buffer would cross the WDDM ceiling, prefer draining an
-+        // already-large-enough GPU-copying entry instead of refusing and latching `g_span_off`.
-+        const span_buf_t & idle_b = g_span_buf[device][first_idle];
-+        const size_t want_bytes = need + 2 * eff_align;
-+        const size_t net_need   = want_bytes > idle_b.raw_bytes ? (want_bytes - idle_b.raw_bytes) : 0;
-+        if (!win32_wddm_pin_headroom_ok(net_need > 0 ? net_need : 1)) {
-+            const int fit_busy = find_drainable(/*require_fit*/ true);
-+            if (fit_busy >= 0) {
-+                return drain_entry(fit_busy);
-+            }
-+        }
-+#endif
-+        g_span_next[device] = (first_idle + 1) % used;
-+        return span_buf_ensure(g_span_buf[device][first_idle], need, align);
 +    }
-+    if (used < SPAN_RING_MAX) {
-+        bool can_grow = true;
-+#if defined(_WIN32) && defined(GGML_USE_HIP)
-+        if (used > 0) {
-+            can_grow = win32_wddm_pin_headroom_ok(need + 2 * eff_align);
++    auto victim_tier = [&](const span_buf_t & c) -> int {
++        if (c.cache_host == nullptr) { return 0; }
++        return (protect_host != nullptr && c.cache_host == protect_host) ? 2 : 1;
++    };
++    auto better_victim = [&](int cand_idx, int best_idx) -> bool {
++        if (best_idx < 0) { return true; }
++        const span_buf_t & cand = g_span_buf[device][cand_idx];
++        const span_buf_t & best = g_span_buf[device][best_idx];
++        const int tc = victim_tier(cand), tb = victim_tier(best);
++        if (tc != tb) { return tc < tb; }
++        return tc != 0 && cand.cache_seq < best.cache_seq;
++    };
++
++    const span_ring_layout_t base_lo = span_ring_layout_locked(eff_align);
++    const size_t budget_full_alloc   = base_lo.full_alloc > 0 ? base_lo.full_alloc : (need + 2 * eff_align);
++    const span_ring_layout_t lo      = (shared && g_pool_stage_span_two_tier) ? base_lo : span_ring_layout_t{};
++    auto want_for_tier = [&](size_t presize, bool is_compact) -> size_t {
++        const size_t min_want = need + 2 * eff_align;
++        if (is_compact) { return presize >= min_want ? presize : min_want; }
++        const size_t full_want = presize > 0 ? presize : base_lo.full_alloc;
++        return full_want > min_want ? full_want : min_want;
++    };
++    if (lo.two_tier) {
++        g_span_last_two_tier   = true;
++        g_span_last_split_mode = lo.split_mode;
++        int n_compact = 0, n_large = 0;
++        for (int i = 0; i < used; i++) {
++            span_buf_t & e = g_span_buf[device][i];
++            if (e.raw == nullptr) { e.compact = false; continue; }
++            e.compact = moe_span_ring_reclassify_compact_plan(e.raw_bytes, lo.compact_alloc, true);
++            if (e.compact) { n_compact++; } else { n_large++; }
 +        }
++
++        auto can_grow_tier = [&](bool grow_compact) -> bool {
++            const size_t presize = grow_compact ? lo.compact_alloc : lo.full_alloc;
++            return moe_span_ring_can_grow_tier_plan(
++                used, n_large, n_compact, lo.large_cap, lo.compact_cap, grow_compact,
++                total_raw_bytes, want_for_tier(presize, grow_compact), budget_full_alloc);
++        };
++        auto try_grow_tier = [&](bool grow_compact) -> span_buf_t * {
++            if (!can_grow_tier(grow_compact)) { return nullptr; }
++            const size_t presize = grow_compact ? lo.compact_alloc : lo.full_alloc;
++            if (used > 0 && pinned_alloc_fault(/*grow*/ true)) { return nullptr; }
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++            if (used > 0) {
++                const int    tier_n   = grow_compact ? n_compact : n_large;
++                const size_t min_need = need + 2 * eff_align;
++                const size_t check_sz = (tier_n > 0 && presize >= min_need) ? presize : min_need;
++                if (!win32_wddm_pin_headroom_ok(check_sz)) { return nullptr; }
++            }
 +#endif
-+        if (can_grow) {
-+            span_buf_t * s = span_buf_ensure(g_span_buf[device][used], need, align);
++            span_buf_t * s = span_buf_ensure(g_span_buf[device][used], need, align, presize, grow_compact);
 +            if (s != nullptr) {
 +                g_span_used[device] = used + 1;
 +                g_span_next[device] = 0;
 +            }
 +            return s;
++        };
++        auto find_drainable_tier = [&](bool target_compact, bool require_fit) -> int {
++            const size_t presize = target_compact ? lo.compact_alloc : lo.full_alloc;
++            const size_t want_sz = want_for_tier(presize, target_compact);
++            int best_fit = -1, best_any = -1;
++            for (int i = 0; i < used; i++) {
++                const int idx = (g_span_next[device] + i) % used;
++                const span_buf_t & c = g_span_buf[device][idx];
++                if (c.compact != target_compact || c.reading) { continue; }
++                const bool fits = (c.host != nullptr && c.align == eff_align && c.cap >= need + eff_align);
++                if (fits) {
++                    if (!peer_lru || c.cache_host == nullptr) { return idx; }
++                    if (better_victim(idx, best_fit)) { best_fit = idx; }
++                } else if (!require_fit &&
++                           moe_span_ring_budget_allows_plan(total_raw_bytes, c.raw_bytes, want_sz, budget_full_alloc)) {
++                    if (!peer_lru) { if (best_any < 0) { best_any = idx; } }
++                    else if (better_victim(idx, best_any)) { best_any = idx; }
++                }
++            }
++            return best_fit >= 0 ? best_fit : best_any;
++        };
++        auto drain_entry_tier = [&](int idx, size_t presize, bool is_compact) -> span_buf_t * {
++            span_buf_t & b = g_span_buf[device][idx];
++            const bool fits = (b.host != nullptr && b.align == eff_align && b.cap >= need + eff_align);
++            if (!fits && !moe_span_ring_budget_allows_plan(
++                    total_raw_bytes, b.raw_bytes, want_for_tier(presize, is_compact), budget_full_alloc)) {
++                return nullptr;
++            }
++            if (!span_buf_drain_all_readers(b, /*count_ring_wait*/ true)) {
++                g_span_off = true;
++                return nullptr;
++            }
++            g_span_next[device] = (idx + 1) % used;
++            return span_buf_ensure(b, need, align, presize, is_compact);
++        };
++        auto acquire_tier = [&](bool target_compact, bool allow_regrow) -> span_buf_t * {
++            const size_t presize = target_compact ? lo.compact_alloc : lo.full_alloc;
++            const size_t want_sz = want_for_tier(presize, target_compact);
++            int best_idle_fit = -1, best_idle_any = -1;
++            for (int i = 0; i < used; i++) {
++                const int idx = (g_span_next[device] + i) % used;
++                span_buf_t & c = g_span_buf[device][idx];
++                if (c.compact != target_compact || c.reading) { continue; }
++                if (c.busy || c.ev_mask != 0) {
++                    if (!(g_pool_stage_span_parallel || peer_lru) || !span_buf_poll_drained(c)) { continue; }
++                }
++                const bool fits = (c.host != nullptr && c.align == eff_align && c.cap >= need + eff_align);
++                if (fits) {
++                    if (!peer_lru || c.cache_host == nullptr) {
++                        g_span_next[device] = (idx + 1) % used;
++                        return span_buf_ensure(c, need, align, presize, target_compact);
++                    }
++                    if (better_victim(idx, best_idle_fit)) { best_idle_fit = idx; }
++                } else if (allow_regrow &&
++                           moe_span_ring_budget_allows_plan(total_raw_bytes, c.raw_bytes, want_sz, budget_full_alloc)) {
++                    if (!peer_lru) { if (best_idle_any < 0) { best_idle_any = idx; } }
++                    else if (better_victim(idx, best_idle_any)) { best_idle_any = idx; }
++                }
++            }
++            if (best_idle_fit >= 0) {
++                if (peer_lru && protect_host != nullptr &&
++                    victim_tier(g_span_buf[device][best_idle_fit]) >= 1 && can_grow_tier(target_compact)) {
++                    span_buf_t * grown = try_grow_tier(target_compact);
++                    if (grown != nullptr || g_span_off) { return grown; }
++                }
++                g_span_next[device] = (best_idle_fit + 1) % used;
++                return span_buf_ensure(g_span_buf[device][best_idle_fit], need, align, presize, target_compact);
++            }
++            if (best_idle_any >= 0) {
++                if (can_grow_tier(target_compact)) {
++                    span_buf_t * grown = try_grow_tier(target_compact);
++                    if (grown != nullptr || g_span_off) { return grown; }
++                }
++                if (pinned_alloc_fault(/*grow*/ true)) {
++                    const int fit_busy = find_drainable_tier(target_compact, /*require_fit*/ true);
++                    return fit_busy >= 0 ? drain_entry_tier(fit_busy, presize, target_compact) : nullptr;
++                }
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++                const span_buf_t & idle_b = g_span_buf[device][best_idle_any];
++                const size_t want_bytes = need + 2 * eff_align;
++                const size_t net_need   = want_bytes > idle_b.raw_bytes ? (want_bytes - idle_b.raw_bytes) : 0;
++                if (!win32_wddm_pin_headroom_ok(net_need > 0 ? net_need : 1)) {
++                    const int fit_busy = find_drainable_tier(target_compact, /*require_fit*/ true);
++                    if (fit_busy >= 0) { return drain_entry_tier(fit_busy, presize, target_compact); }
++                }
++#endif
++                g_span_next[device] = (best_idle_any + 1) % used;
++                return span_buf_ensure(g_span_buf[device][best_idle_any], need, align, presize, target_compact);
++            }
++            if (can_grow_tier(target_compact)) {
++                span_buf_t * s = try_grow_tier(target_compact);
++                if (s != nullptr || g_span_off) { return s; }
++            }
++            const int pick = find_drainable_tier(target_compact, /*require_fit*/ !allow_regrow);
++            if (pick >= 0) {
++                return drain_entry_tier(pick, presize, target_compact);
++            }
++            if (!target_compact && allow_regrow && used >= SPAN_RING_CAP && n_large < lo.large_cap &&
++                !pinned_alloc_fault(/*grow*/ true)) {
++                for (int i = 0; i < used; i++) {
++                    const int idx = (g_span_next[device] + i) % used;
++                    span_buf_t & c = g_span_buf[device][idx];
++                    if (!c.compact || c.reading || c.busy || c.ev_mask != 0) { continue; }
++                    if (!moe_span_ring_can_promote_compact_plan(
++                            n_large, lo.large_cap, total_raw_bytes, c.raw_bytes, want_sz, budget_full_alloc)) {
++                        continue;
++                    }
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++                    const size_t net_need = want_sz > c.raw_bytes ? (want_sz - c.raw_bytes) : 0;
++                    if (!win32_wddm_pin_headroom_ok(net_need > 0 ? net_need : 1)) { continue; }
++#endif
++                    g_span_next[device] = (idx + 1) % used;
++                    return span_buf_ensure(c, need, align, lo.full_alloc, /*is_compact*/ false);
++                }
++            }
++            return nullptr;
++        };
++
++        if (need <= lo.compact_need_max) {
++            span_buf_t * sb = acquire_tier(/*target_compact*/ true, /*allow_regrow*/ true);
++            if (sb != nullptr || g_span_off) { return sb; }
++            return acquire_tier(/*target_compact*/ false, /*allow_regrow*/ false);
 +        }
++        return acquire_tier(/*target_compact*/ false, /*allow_regrow*/ true);
++    }
++    if (used == 0) {
++        g_span_last_two_tier   = false;
++        g_span_last_split_mode = false;
++    }
++
++    const size_t legacy_want = want_for_tier(0, /*is_compact*/ false);
++    auto try_grow = [&]() -> span_buf_t * {
++        if (used >= SPAN_RING_MAX) { return nullptr; }
++        if (!moe_span_ring_budget_allows_plan(total_raw_bytes, 0, legacy_want, budget_full_alloc)) { return nullptr; }
++        if (used > 0 && pinned_alloc_fault(/*grow*/ true)) { return nullptr; }
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++        if (used > 0 && !win32_wddm_pin_headroom_ok(need + 2 * eff_align)) { return nullptr; }
++#endif
++        span_buf_t * s = span_buf_ensure(g_span_buf[device][used], need, align);
++        if (s != nullptr) {
++            g_span_used[device] = used + 1;
++            g_span_next[device] = 0;
++        }
++        return s;
++    };
++
++    const int legacy_used = used < SPAN_RING_MAX ? used : SPAN_RING_MAX;
++    int best_idle_fit = -1, best_idle_any = -1;
++    for (int i = 0; i < legacy_used; i++) {
++        const int idx = (g_span_next[device] + i) % legacy_used;
++        span_buf_t & c = g_span_buf[device][idx];
++        if (c.reading) { continue; }
++        if (c.busy || c.ev_mask != 0) {
++            if (!(g_pool_stage_span_parallel || peer_lru) || !span_buf_poll_drained(c)) { continue; }
++        }
++        const bool fits = (c.host != nullptr && c.align == eff_align && c.cap >= need + eff_align);
++        if (fits) {
++            if (!peer_lru || c.cache_host == nullptr) {
++                g_span_next[device] = (idx + 1) % legacy_used;
++                return span_buf_ensure(c, need, align);
++            }
++            if (better_victim(idx, best_idle_fit)) { best_idle_fit = idx; }
++        } else if (moe_span_ring_budget_allows_plan(total_raw_bytes, c.raw_bytes, legacy_want, budget_full_alloc)) {
++            if (!peer_lru) { if (best_idle_any < 0) { best_idle_any = idx; } }
++            else if (better_victim(idx, best_idle_any)) { best_idle_any = idx; }
++        }
++    }
++    if (best_idle_fit >= 0) {
++        if (peer_lru && protect_host != nullptr &&
++            victim_tier(g_span_buf[device][best_idle_fit]) >= 1 && used < SPAN_RING_MAX) {
++            span_buf_t * grown = try_grow();
++            if (grown != nullptr || g_span_off) { return grown; }
++        }
++        g_span_next[device] = (best_idle_fit + 1) % legacy_used;
++        return span_buf_ensure(g_span_buf[device][best_idle_fit], need, align);
++    }
++    auto find_drainable = [&](bool require_fit) -> int {
++        int best_fit = -1, best_any = -1;
++        for (int i = 0; i < legacy_used; i++) {
++            const int idx = (g_span_next[device] + i) % legacy_used;
++            const span_buf_t & c = g_span_buf[device][idx];
++            if (c.reading) { continue; }
++            const bool fits = (c.host != nullptr && c.align == eff_align && c.cap >= need + eff_align);
++            if (fits) {
++                if (!peer_lru || c.cache_host == nullptr) { return idx; }
++                if (better_victim(idx, best_fit)) { best_fit = idx; }
++            } else if (!require_fit &&
++                       moe_span_ring_budget_allows_plan(total_raw_bytes, c.raw_bytes, legacy_want, budget_full_alloc)) {
++                if (!peer_lru) { if (best_any < 0) { best_any = idx; } }
++                else if (better_victim(idx, best_any)) { best_any = idx; }
++            }
++        }
++        return best_fit >= 0 ? best_fit : best_any;
++    };
++    auto drain_entry = [&](int idx) -> span_buf_t * {
++        span_buf_t & b = g_span_buf[device][idx];
++        const bool fits = (b.host != nullptr && b.align == eff_align && b.cap >= need + eff_align);
++        if (!fits && !moe_span_ring_budget_allows_plan(total_raw_bytes, b.raw_bytes, legacy_want, budget_full_alloc)) {
++            return nullptr;
++        }
++        if (!span_buf_drain_all_readers(b, /*count_ring_wait*/ true)) {
++            g_span_off = true;
++            return nullptr;
++        }
++        g_span_next[device] = (idx + 1) % legacy_used;
++        return span_buf_ensure(b, need, align);
++    };
++    if (best_idle_any >= 0) {
++        if (peer_lru && protect_host != nullptr &&
++            victim_tier(g_span_buf[device][best_idle_any]) >= 1 && used < SPAN_RING_MAX) {
++            span_buf_t * grown = try_grow();
++            if (grown != nullptr || g_span_off) { return grown; }
++        }
++        if (pinned_alloc_fault(/*grow*/ true)) {
++            const int fit_busy = find_drainable(/*require_fit*/ true);
++            return fit_busy >= 0 ? drain_entry(fit_busy) : nullptr;
++        }
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++        const span_buf_t & idle_b = g_span_buf[device][best_idle_any];
++        const size_t want_bytes = need + 2 * eff_align;
++        const size_t net_need   = want_bytes > idle_b.raw_bytes ? (want_bytes - idle_b.raw_bytes) : 0;
++        if (!win32_wddm_pin_headroom_ok(net_need > 0 ? net_need : 1)) {
++            const int fit_busy = find_drainable(/*require_fit*/ true);
++            if (fit_busy >= 0) { return drain_entry(fit_busy); }
++        }
++#endif
++        g_span_next[device] = (best_idle_any + 1) % legacy_used;
++        return span_buf_ensure(g_span_buf[device][best_idle_any], need, align);
++    }
++    if (used < SPAN_RING_MAX) {
++        span_buf_t * s = try_grow();
++        if (s != nullptr || g_span_off) { return s; }
 +    }
 +    // Full ring (or WDDM growth paused with existing entries): wait on a GPU-copying (`!reading`) entry,
 +    // preferring one that already has sufficient capacity so we reuse it without needing to grow.
@@ -134373,6 +135790,68 @@ index 000000000..5c022d6d7
 +    return err;
 +}
 +
++// P4c: when overflow-only L2 sizing covers 100% of overflowing experts in L2 (0 unmirrored experts),
++// fill missing prefill experts directly into `pool->base` via `pool_fill_batch_locked` and scatter to GPU
++// without allocating `g_span_buf`.  Returns false to let `g_span_buf` lazy-grow whenever `pool` cannot
++// directly absorb all missing experts.
++static bool stage_span_direct_pool_fill_locked(table_t & t, host_pool_t * pool, const int32_t * map, int device,
++                                               char * dst_base, cudaStream_t st, std::vector<uint8_t> & served,
++                                               int e_first, int e_end, cudaError_t * out_err) {
++    *out_err = cudaSuccess;
++    if (!g_pool_overflow_only || !g_pool_overflow_all_mirrored || pool == nullptr || pool->failed ||
++        pool->base == nullptr || pool->host_bytes != t.host_bytes || pool->n_experts != t.n_experts ||
++        pool->path.empty() || !pool_file_io_available() ||
++        t.src_off > t.host_bytes || t.expert_bytes > t.host_bytes - t.src_off) {
++        return false;
++    }
++    std::vector<int32_t> missing;
++    int need_fill = 0;
++    for (int e = e_first; e < e_end; e++) {
++        if (map[e] != -1 || served[(size_t) e] != 0) { continue; }
++        missing.push_back(e);
++        if (pool->expert_slot.find(e) == pool->expert_slot.end()) { need_fill++; }
++    }
++    if (missing.empty()) { return true; }
++    static const bool fault = getenv("MOE_EXPERT_GTT_PREFILL_FAULT") != nullptr;
++    if (fault || pool_fill_fault(t)) { return false; }
++    if (need_fill > 0) {
++        pool_reap_locked(*pool);
++        int free_slots = 0;
++        for (int s = 0; s < pool->slots && (size_t) s < pool->slot_state.size(); s++) {
++            if (pool->slot_state[(size_t) s] == 0) { free_slots++; }
++        }
++        if (free_slots - pool_sink_reserve(*pool) < need_fill) {
++            return false;
++        }
++        (void) pool_fill_batch_locked(*pool, missing.data(), (int) missing.size());
++    }
++    static const bool pool_h2d = getenv("MOE_HOST_POOL_H2D") != nullptr;
++    const bool        use_h2d  = pool_h2d || pool->base_dev == nullptr;
++    for (int32_t e : missing) {
++        const auto it = pool->expert_slot.find(e);
++        if (it == pool->expert_slot.end()) { continue; }
++        const int slot = it->second;
++        if (slot < 0 || slot >= pool->slots || (size_t) slot >= pool->slot_state.size() ||
++            pool->slot_state[(size_t) slot] != 1) {
++            continue;
++        }
++        expert_src_t hsrc;
++        hsrc.base = use_h2d ? ((const char *) pool->base + (size_t) slot * pool->host_bytes)
++                            : ((const char *) pool->base_dev + (size_t) slot * pool->host_bytes);
++        hsrc.kind = use_h2d ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice;
++        const cudaError_t cerr = copy_slot_from_src(
++            t, dst_base + (size_t) (e - e_first) * t.expert_bytes, hsrc, st);
++        if (cerr != cudaSuccess) {
++            *out_err = cerr;
++            return true;
++        }
++        cudaEvent_t ev = pool_slot_event(*pool, slot, device);
++        if (ev != nullptr) { (void) cudaEventRecord(ev, st); }
++        served[(size_t) e] = 1;
++    }
++    return true;
++}
++
 +// Opportunistically populate free/drained slots of shared `g_host_pools[t.host]` with freshly-read FULL
 +// experts (`t.host_bytes` each) from a completed span buffer (never evicts live peer-read slots).
 +static void stage_span_fill_pool_locked(host_pool_t * pool, const table_t & t, const moe_split_slice_geom_t & geom,
@@ -134392,12 +135871,94 @@ index 000000000..5c022d6d7
 +    }
 +}
 +
++// P3b: serve missing split-table experts in `[e_first, e_end)` already cached in the shared portable
++// span ring (`g_span_buf[0]`) from a peer device's full-expert read (0 storage reads).
++// Caller holds `g_mutex` and a `device_guard`.
++static cudaError_t stage_span_serve_peer_hits_locked(
++        const table_t & t, const moe_split_slice_geom_t & geom, host_pool_t * pool,
++        const int32_t * map, char * dst_base, cudaStream_t st,
++        std::vector<uint8_t> & served, int e_first, int e_end) {
++    if (!span_peer_reuse_on() || geom.unsplit || g_span_off ||
++        t.host == nullptr || t.host_bytes == 0 || e_first >= e_end) {
++        return cudaSuccess;
++    }
++    int peer_idx[SPAN_RING_CAP];
++    int n_peer = 0;
++    const int used = g_span_used[0] < SPAN_RING_CAP ? g_span_used[0] : SPAN_RING_CAP;
++    for (int i = 0; i < used; i++) {
++        const span_buf_t & c = g_span_buf[0][i];
++        if (!c.reading && c.raw != nullptr && c.host != nullptr &&
++            c.cache_host == t.host && c.cache_host_bytes == t.host_bytes &&
++            c.cache_src_offs == t.src_offs && c.cache_e0 >= 0 && c.cache_n > 0) {
++            peer_idx[n_peer++] = i;
++        }
++    }
++    if (n_peer == 0) { return cudaSuccess; }
++    const size_t max_size = ~((size_t) 0);
++    cudaError_t err = cudaSuccess;
++    for (int e = e_first; e < e_end && err == cudaSuccess; ) {
++        if (map[e] != -1 || served[(size_t) e] != 0) { e++; continue; }
++        int run_end = e + 1;
++        while (run_end < e_end && map[run_end] == -1 && served[(size_t) run_end] == 0) { run_end++; }
++        while (e < run_end && err == cudaSuccess) {
++            int best_idx = -1, best_len = 0;
++            for (int p = 0; p < n_peer; p++) {
++                const span_buf_t & c = g_span_buf[0][peer_idx[p]];
++                if (e < c.cache_e0 || (e - c.cache_e0) >= c.cache_n) { continue; }
++                const int avail_buf = c.cache_n - (e - c.cache_e0);
++                const int avail_run = run_end - e;
++                const int cover = avail_buf < avail_run ? avail_buf : avail_run;
++                if (cover > best_len) { best_len = cover; best_idx = peer_idx[p]; }
++            }
++            if (best_idx < 0 || best_len <= 0) { e++; continue; }
++            span_buf_t & sb = g_span_buf[0][best_idx];
++            const size_t rel_e = (size_t) (e - sb.cache_e0);
++            const size_t n_hit = (size_t) best_len;
++            if (rel_e > max_size / t.host_bytes || n_hit > max_size / t.host_bytes) { e++; continue; }
++            const size_t rel_bytes = rel_e * t.host_bytes;
++            const size_t hit_bytes = n_hit * t.host_bytes;
++            if (sb.cache_skip > sb.cap || rel_bytes > sb.cap - sb.cache_skip ||
++                hit_bytes > sb.cap - sb.cache_skip - rel_bytes) {
++                e++;
++                continue;
++            }
++            const char * src_base = sb.host + sb.cache_skip + rel_bytes;
++            bool any_queued = false;
++            err = stage_span_scatter_async(
++                t, geom, dst_base + (size_t) (e - e_first) * t.expert_bytes,
++                src_base, n_hit, e, st, served, &any_queued);
++            if (err == cudaSuccess) {
++                stage_span_fill_pool_locked(pool, t, geom, src_base, e, n_hit);
++                g_span_peer_hits++;
++                g_span_peer_experts     += (int64_t) n_hit;
++                g_span_peer_saved_bytes += (int64_t) hit_bytes;
++            }
++            if ((err == cudaSuccess || any_queued) && !span_buf_record_reader(sb, st)) {
++                (void) cudaStreamSynchronize(st);
++                (void) cudaGetLastError();
++            }
++            e += best_len;
++        }
++    }
++    return err;
++}
++
 +static cudaError_t stage_span_fill(table_t & t, host_pool_t * pool, const int32_t * map, int device,
 +                                   char * dst_base, void * stream, std::vector<uint8_t> & served) {
 +    served.assign((size_t) t.n_experts, 0);
 +    const moe_split_slice_geom_t geom = moe_split_slice_geom(t, g_pool_stage_span_split);
 +    if (!geom.ok) {
 +        return cudaSuccess;
++    }
++    if (g_pool_stage_span_parallel) {
++        return stage_span_fill_parallel(t, pool, map, device, dst_base, stream, served);
++    }
++    {
++        cudaError_t direct_err = cudaSuccess;
++        if (stage_span_direct_pool_fill_locked(
++                t, pool, map, device, dst_base, (cudaStream_t) stream, served, 0, t.n_experts, &direct_err)) {
++            return direct_err;
++        }
 +    }
 +    if (t.src_fd < 0) {
 +        t.src_fd = pool_open_file(t.src_path.c_str(), g_pool_dio);
@@ -134407,9 +135968,6 @@ index 000000000..5c022d6d7
 +    }
 +    if (t.src_fd < 0) {
 +        return cudaSuccess;   // nothing served: the caller's per-expert path runs exactly as before
-+    }
-+    if (g_pool_stage_span_parallel) {
-+        return stage_span_fill_parallel(t, pool, map, device, dst_base, stream, served);
 +    }
 +    const cudaStream_t st    = (cudaStream_t) stream;
 +    const size_t       chunk = (size_t) g_pool_stage_span_n;
@@ -134456,6 +136014,7 @@ index 000000000..5c022d6d7
 +                                   : (pool_ssize_t) -1;
 +            g_stage_span_read_us += ggml_time_us() - tr;
 +            if (sb == nullptr || got != (pool_ssize_t) blen) {
++                if (sb != nullptr) { span_buf_invalidate_cache(*sb); }
 +                g_stage_span_fallback++;   // this chunk takes the per-expert path
 +                e += (int) n;
 +                continue;
@@ -134502,13 +136061,13 @@ index 000000000..5c022d6d7
 +                }
 +            }
 +            if (err == cudaSuccess || any_queued) {
-+                if (cudaEventRecord(sb->ev, st) == cudaSuccess) {
-+                    sb->busy = true;
-+                } else {
++                if (!span_buf_record_reader(*sb, st)) {
 +                    (void) cudaStreamSynchronize(st);
 +                    (void) cudaGetLastError();
-+                    sb->busy = false;
++                    sb->busy = (sb->ev_mask != 0);
 +                }
++            } else {
++                span_buf_invalidate_cache(*sb);
 +            }
 +            e += (int) n;
 +        }
@@ -135841,6 +137400,13 @@ index 000000000..5c022d6d7
 +    if (!geom.ok) {
 +        return cudaSuccess;
 +    }
++    {
++        cudaError_t direct_err = cudaSuccess;
++        if (stage_span_direct_pool_fill_locked(
++                t, pool, map, device, dst_base, (cudaStream_t) stream, served, e_first, e_end, &direct_err)) {
++            return direct_err;
++        }
++    }
 +    if (t.src_fd < 0) {
 +        t.src_fd = pool_open_file(t.src_path.c_str(), g_pool_dio);
 +        if (t.src_fd >= 0) {
@@ -135855,6 +137421,12 @@ index 000000000..5c022d6d7
 +    const size_t       align = t.src_align != 0 && (t.src_align & (t.src_align - 1)) == 0 ? t.src_align : 4096;
 +    const bool         dio   = g_pool_dio;
 +
++    cudaError_t peer_err = stage_span_serve_peer_hits_locked(
++        t, geom, pool, map, dst_base, st, served, e_first, e_end);
++    if (peer_err != cudaSuccess) {
++        return peer_err;
++    }
++
 +    struct stage_span_win_t {
 +        int    e;
 +        size_t n;
@@ -135862,12 +137434,12 @@ index 000000000..5c022d6d7
 +    std::vector<stage_span_win_t> wins;
 +    wins.reserve(64);
 +    for (int e = e_first; e < e_end; ) {
-+        if (map[e] != -1) {
++        if (map[e] != -1 || served[(size_t) e] != 0) {
 +            e++;
 +            continue;
 +        }
 +        int run_end = e + 1;
-+        while (run_end < e_end && map[run_end] == -1) {
++        while (run_end < e_end && map[run_end] == -1 && served[(size_t) run_end] == 0) {
 +            run_end++;
 +        }
 +        while (e < run_end) {
@@ -135895,6 +137467,8 @@ index 000000000..5c022d6d7
 +    std::deque<stage_span_batch_t> inflight;
 +    size_t wi = 0;
 +
++    const void * protect_host = (!geom.unsplit && span_peer_reuse_on()) ? t.host : nullptr;
++
 +    auto make_batch = [&](stage_span_batch_t & b) {
 +        for (int i = 0; i < readers && wi < wins.size(); i++) {
 +            const stage_span_win_t & w = wins[wi];
@@ -135903,7 +137477,7 @@ index 000000000..5c022d6d7
 +            const size_t aoff = dio ? (off & ~(align - 1)) : off;
 +            const size_t skip = off - aoff;
 +            const size_t blen = dio ? ((skip + len + align - 1) & ~(align - 1)) : len;
-+            span_buf_t * sb   = span_buf_acquire(device, dio ? blen : len, align);
++            span_buf_t * sb   = span_buf_acquire(device, dio ? blen : len, align, protect_host);
 +            if (sb == nullptr) {
 +                if (!g_span_off && (!b.jobs.empty() || inflight.size() > 1)) {
 +                    break;   // all ring slots held by in-flight host reads; drain front batch and retry `wi`
@@ -135952,12 +137526,14 @@ index 000000000..5c022d6d7
 +            span_buf_t * sb = b.bufs[i];
 +            sb->reading = false;
 +            if (!b.jobs[i].ok) {
++                span_buf_invalidate_cache(*sb);
 +                g_stage_span_fallback++;
-+                sb->busy = false;
++                sb->busy = (sb->ev_mask != 0);
 +                continue;
 +            }
 +            if (err != cudaSuccess) {
-+                sb->busy = false;
++                span_buf_invalidate_cache(*sb);
++                sb->busy = (sb->ev_mask != 0);
 +                continue;
 +            }
 +            const stage_span_win_t & w = wins[b.win[i]];
@@ -135975,17 +137551,29 @@ index 000000000..5c022d6d7
 +                if (!geom.unsplit) {
 +                    g_stage_span_split_reads++;
 +                    g_stage_span_split_experts += (int64_t) w.n;
++                    if (span_peer_reuse_on() && t.host != nullptr && w.n > 0 &&
++                        b.skip[i] <= sb->cap && len <= sb->cap - b.skip[i]) {
++                        sb->cache_host       = t.host;
++                        sb->cache_e0         = w.e;
++                        sb->cache_n          = (int) w.n;
++                        sb->cache_skip       = b.skip[i];
++                        sb->cache_host_bytes = t.host_bytes;
++                        sb->cache_src_offs   = t.src_offs;
++                        sb->cache_seq        = ++g_span_cache_seq;
++                    }
 +                }
++            } else {
++                span_buf_invalidate_cache(*sb);
 +            }
 +            if (err == cudaSuccess || any_queued) {
-+                if (cudaEventRecord(sb->ev, st) != cudaSuccess) {
++                if (!span_buf_record_reader(*sb, st)) {
 +                    (void) cudaStreamSynchronize(st);
 +                    (void) cudaGetLastError();
-+                    sb->busy = false;
++                    sb->busy = (sb->ev_mask != 0);
 +                }
 +            } else {
 +                (void) cudaGetLastError();
-+                sb->busy = false;
++                sb->busy = (sb->ev_mask != 0);
 +            }
 +        }
 +        return err;
@@ -136012,8 +137600,9 @@ index 000000000..5c022d6d7
 +        stage_span_batch_t & rem = inflight.front();
 +        pf_read_wait(rem.pending);
 +        for (span_buf_t * sb : rem.bufs) {
++            span_buf_invalidate_cache(*sb);
 +            sb->reading = false;
-+            sb->busy    = false;
++            sb->busy    = (sb->ev_mask != 0);
 +        }
 +        inflight.pop_front();
 +    }
@@ -136323,11 +137912,14 @@ index 000000000..5c022d6d7
 +        }
 +        for (span_buf_t * sb : b.bufs) {
 +            sb->reading = false;   // host read batch already joined in `pf_read_wait` above
-+            if (err == cudaSuccess && cudaEventRecord(sb->ev, st) == cudaSuccess) {
++            if (err == cudaSuccess && span_buf_record_reader(*sb, st)) {
 +                continue;   // stays busy until the ring waits on the event
 +            }
++            if (err == cudaSuccess) {
++                (void) cudaStreamSynchronize(st);
++            }
 +            (void) cudaGetLastError();
-+            sb->busy = false;   // never recorded: free it so the ring cannot wedge
++            sb->busy = (sb->ev_mask != 0);   // never recorded: free it so the ring cannot wedge
 +        }
 +        return err;
 +    };
@@ -136369,8 +137961,9 @@ index 000000000..5c022d6d7
 +        pf_batch_t & rem = inflight.front();
 +        pf_read_wait(rem.pending);
 +        for (span_buf_t * sb : rem.bufs) {
++            span_buf_invalidate_cache(*sb);
 +            sb->reading = false;
-+            sb->busy    = false;
++            sb->busy    = (sb->ev_mask != 0);
 +        }
 +        inflight.pop_front();
 +    }
@@ -139832,23 +141425,37 @@ index 000000000..5c022d6d7
 +                      (long long) g_dev_bounce_regrows, n_table_entries, n_tables_with_ring);
 +    }
 +    {
-+        int     n_span = 0, n_rows = 0;
++        int     n_span = 0, n_compact = 0, n_large = 0, n_rows = 0;
 +        int64_t span_b = 0;
 +        for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
 +            n_rows += g_span_used[d] > 0 ? 1 : 0;
 +            for (int i = 0; i < g_span_used[d]; i++) {
-+                n_span += g_span_buf[d][i].raw != nullptr ? 1 : 0;
-+                span_b += (int64_t) g_span_buf[d][i].raw_bytes;
++                if (g_span_buf[d][i].raw != nullptr) {
++                    n_span++;
++                    if (g_span_buf[d][i].compact) { n_compact++; } else { n_large++; }
++                    span_b += (int64_t) g_span_buf[d][i].raw_bytes;
++                }
 +            }
 +        }
 +        if (n_span > 0) {
-+            GGML_LOG_INFO("%s: coalesced span ring (%s): %d entries in %d ring(s), %.1f MiB pinned, %lld cross-device "
-+                          "hand-overs (%.1f ms draining)\n", __func__,
-+                          span_ring_shared() ? "one portable ring for all devices, MOE_HOST_POOL_SHARED_SPAN_RING=0 "
-+                                               "restores per-device"
-+                                             : "per device, MOE_HOST_POOL_SHARED_SPAN_RING=0",
-+                          n_span, n_rows, (double) span_b / (1024 * 1024), (long long) g_span_rebinds,
-+                          g_span_xdev_wait_us / 1000.0);
++            const char * ring_desc = span_ring_shared()
++                ? "one portable ring for all devices, MOE_HOST_POOL_SHARED_SPAN_RING=0 restores per-device"
++                : "per device, MOE_HOST_POOL_SHARED_SPAN_RING=0";
++            if (n_compact > 0 || g_span_last_two_tier) {
++                const char * part_desc = g_span_last_split_mode
++                    ? "split: 64 compact + 16 large"
++                    : "unsplit: 64 compact + 16 large";
++                GGML_LOG_INFO("%s: coalesced span ring (%s): %d entries (%d compact + %d large) in %d ring(s), "
++                              "%.1f MiB pinned, %lld cross-device hand-overs (%.1f ms draining) [%s]\n",
++                              __func__, ring_desc, n_span, n_compact, n_large, n_rows,
++                              (double) span_b / (1024 * 1024),
++                              (long long) g_span_rebinds, g_span_xdev_wait_us / 1000.0, part_desc);
++            } else {
++                GGML_LOG_INFO("%s: coalesced span ring (%s): %d entries in %d ring(s), %.1f MiB pinned, %lld cross-device "
++                              "hand-overs (%.1f ms draining)\n",
++                              __func__, ring_desc, n_span, n_rows, (double) span_b / (1024 * 1024),
++                              (long long) g_span_rebinds, g_span_xdev_wait_us / 1000.0);
++            }
 +        }
 +    }
 +    if (g_gather_calls > 0) {
@@ -139867,11 +141474,21 @@ index 000000000..5c022d6d7
 +        const int64_t ptot = p_hits + p_misses;
 +        // WARN, not INFO: llama-cli's default threshold filters INFO, so the pool summary was invisible on a
 +        // plain run (it needs `-lv 4`/`-v`).  The pool is a tuning surface, so its summary must be visible.
-+        GGML_LOG_WARN("%s: host pool (L2): %zu tensors, %lld slots, %.1f MiB pinned; h=%.4f (%lld/%lld), "
-+                      "fills=%lld evictions=%lld\n",
-+                      __func__, (size_t) g_report_snap.n_pools, (long long) p_slots, (double) p_bytes / (1024 * 1024),
-+                      ptot > 0 ? (double) p_hits / (double) ptot : 0.0, (long long) p_hits, (long long) ptot,
-+                      (long long) p_fills, (long long) p_evict);
++        if (g_report_snap.p_skipped_full_vram > 0) {
++            GGML_LOG_WARN("%s: host pool (L2): %zu tensors, %lld slots, %.1f MiB pinned, %d full-VRAM skipped; "
++                          "h=%.4f (%lld/%lld), fills=%lld evictions=%lld\n",
++                          __func__, (size_t) g_report_snap.n_pools, (long long) p_slots,
++                          (double) p_bytes / (1024 * 1024), g_report_snap.p_skipped_full_vram,
++                          ptot > 0 ? (double) p_hits / (double) ptot : 0.0, (long long) p_hits, (long long) ptot,
++                          (long long) p_fills, (long long) p_evict);
++        } else {
++            GGML_LOG_WARN("%s: host pool (L2): %zu tensors, %lld slots, %.1f MiB pinned; h=%.4f (%lld/%lld), "
++                          "fills=%lld evictions=%lld\n",
++                          __func__, (size_t) g_report_snap.n_pools, (long long) p_slots,
++                          (double) p_bytes / (1024 * 1024),
++                          ptot > 0 ? (double) p_hits / (double) ptot : 0.0, (long long) p_hits, (long long) ptot,
++                          (long long) p_fills, (long long) p_evict);
++        }
 +    }
 +    if (g_pool_sink) {
 +        GGML_LOG_WARN("%s: sink (MOE_HOST_POOL_SINK): %lld demoted, %.1f MiB | declined: %lld no-free-slot, "
@@ -140197,6 +141814,14 @@ index 000000000..5c022d6d7
 +                          (long long) g_stage_span_split_reads,
 +                          (long long) g_stage_span_split_experts,
 +                          (long long) g_stage_span_split_pool_fills);
++        }
++        if (g_span_peer_hits > 0) {
++            GGML_LOG_INFO("%s: coalesced span peer reuse (MOE_HOST_POOL_SPAN_PEER_REUSE=%s): "
++                          "%lld peer_span_hits, %lld experts, %.1f MiB saved\n",
++                          __func__, g_pool_stage_span_peer_reuse ? "on" : "off",
++                          (long long) g_span_peer_hits,
++                          (long long) g_span_peer_experts,
++                          (double) g_span_peer_saved_bytes / (1024.0 * 1024.0));
 +        }
 +    }
 +    if (g_fill_direct_capture > 0) {
@@ -141312,6 +142937,248 @@ index 000000000..192b786aa
 +void moe_cache_init(int device);   // lazy, per device; safe to call repeatedly
 +void moe_cache_selftest();         // synthetic arena fill/verify
 +void moe_cache_report();           // hit/miss/fill/eviction summary
+diff --git a/ggml/src/ggml-cuda/moe-host-pool-overflow-plan.h b/ggml/src/ggml-cuda/moe-host-pool-overflow-plan.h
+new file mode 100644
+index 000000000..5e0c2fd8a
+--- /dev/null
++++ b/ggml/src/ggml-cuda/moe-host-pool-overflow-plan.h
+@@ -0,0 +1,153 @@
++#pragma once
++
++// Pure-C++ helpers for overflow-only MoE host-pool (L2) sizing (P4a).
++// Kept free of CUDA/HIP headers so CPU unit tests exercise the exact production math.
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <vector>
++
++// A host tensor that fits 100 % in the VRAM arena needs 0 L2 slots.  An overflowing tensor may use up to
++// `n_experts` slots: the fixed L2 pool is the arena's COMPLEMENT and its exchange headroom (the sink demote
++// writes arena victims into free pool slots), so capping it at the bare overflow count
++// (`n_experts - arena_slots`) removes the headroom and regresses the partial-pool prefill.  The total pinned
++// bytes are still bounded by the derived/explicit budget in `moe_pool_overflow_waterfill_plan` and
++// `moe_pool_overflow_late_cap_plan`.
++static inline int moe_pool_overflow_max_useful_plan(int n_experts, int overflow_experts) {
++    if (overflow_experts <= 0 || n_experts <= 0) { return 0; }
++    return n_experts;
++}
++
++// Strict remaining-budget cap for late lazy L2 allocation after stand-down/shrink or late registration.
++// Honors explicit byte budgets (`MOE_HOST_POOL_MIB` / `-lme N`) AND derived budgets (`min(derived, ram_cap)`).
++static inline int moe_pool_overflow_late_cap_plan(
++        int wanted_slots, size_t host_bytes,
++        bool budget_explicit, int64_t explicit_budget_bytes,
++        int64_t derived_budget_bytes, int64_t ram_ov_cap_bytes,
++        int64_t committed_overflow_bytes, int64_t ram_ov_used_bytesytes) {
++    if (wanted_slots <= 0 || host_bytes == 0) { return 0; }
++    int64_t ov_cap_bytes = -1;
++    if (budget_explicit) {
++        if (explicit_budget_bytes <= 0) { return 0; }
++        ov_cap_bytes = explicit_budget_bytes;
++    } else {
++        if (derived_budget_bytes > 0) { ov_cap_bytes = derived_budget_bytes; }
++        if (ram_ov_cap_bytes > 0 && (ov_cap_bytes < 0 || ram_ov_cap_bytes < ov_cap_bytes)) {
++            ov_cap_bytes = ram_ov_cap_bytes;
++        }
++    }
++    int out = wanted_slots;
++    if (ov_cap_bytes >= 0) {
++        const int64_t used  = committed_overflow_bytes > ram_ov_used_bytesytes ? committed_overflow_bytes : ram_ov_used_bytesytes;
++        const int64_t spare = ov_cap_bytes - used;
++        if (spare <= 0) { return 0; }
++        const int64_t fit = spare / (int64_t) host_bytes;
++        if (fit <= 0) { return 0; }
++        if ((int64_t) out > fit) { out = (int) fit; }
++    }
++    return out;
++}
++
++struct moe_pool_overflow_item_t {
++    size_t host_bytes = 0;
++    int    max_useful = 0;
++    double weight     = 0.0;
++};
++
++// Proportional water-filling redistribution across `n_ov` overflowing host tensors
++// within `effective_budget` bytes, capped at `items[i].max_useful` with a 1-slot floor.
++static inline void moe_pool_overflow_waterfill_plan(
++        const moe_pool_overflow_item_t * items, size_t n_ov, int64_t effective_budget, int * out_slots) {
++    if (items == nullptr || out_slots == nullptr || n_ov == 0) { return; }
++    int64_t max_useful_total_b = 0;
++    int64_t ov_floor_bytes        = 0;
++    for (size_t i = 0; i < n_ov; i++) {
++        out_slots[i]        = 1;
++        max_useful_total_b += (int64_t) items[i].max_useful * (int64_t) items[i].host_bytes;
++        ov_floor_bytes        += (int64_t) items[i].host_bytes;
++    }
++    if (effective_budget <= 0) { return; }
++    if (max_useful_total_b <= effective_budget) {
++        for (size_t i = 0; i < n_ov; i++) { out_slots[i] = items[i].max_useful; }
++        return;
++    }
++    if (effective_budget <= ov_floor_bytes) { return; }
++
++    std::vector<char>   capped(n_ov, 0);
++    std::vector<double> frac(n_ov, 0.0);
++    int64_t             rem_budget = effective_budget;
++
++    for (size_t iter = 0; iter <= n_ov; iter++) {
++        double w_sum = 0.0;
++        for (size_t i = 0; i < n_ov; i++) {
++            if (!capped[i]) { w_sum += items[i].weight; }
++        }
++        if (w_sum <= 0.0 || rem_budget <= 0) { break; }
++        bool any_capped = false;
++        for (size_t i = 0; i < n_ov; i++) {
++            if (capped[i]) { continue; }
++            const double share_b = (double) rem_budget * (items[i].weight / w_sum);
++            const double cap_b   = (double) items[i].max_useful * (double) items[i].host_bytes;
++            if (share_b >= cap_b) {
++                out_slots[i] = items[i].max_useful;
++                capped[i]    = 1;
++                frac[i]      = 0.0;
++                rem_budget  -= (int64_t) items[i].max_useful * (int64_t) items[i].host_bytes;
++                any_capped   = true;
++            }
++        }
++        if (!any_capped) {
++            for (size_t i = 0; i < n_ov; i++) {
++                if (capped[i]) { continue; }
++                const double exact = ((double) rem_budget * (items[i].weight / w_sum)) / (double) items[i].host_bytes;
++                int sl = (int) exact;
++                if (sl < 1) { sl = 1; }
++                if (sl > items[i].max_useful) { sl = items[i].max_useful; }
++                out_slots[i] = sl;
++                frac[i]      = exact > (double) sl ? (exact - (double) sl) : 0.0;
++            }
++            break;
++        }
++    }
++
++    int64_t ov_used_bytes = 0;
++    std::vector<size_t> order(n_ov);
++    for (size_t i = 0; i < n_ov; i++) {
++        ov_used_bytes  += (int64_t) out_slots[i] * (int64_t) items[i].host_bytes;
++        order[i] = i;
++    }
++    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
++        if (frac[a] != frac[b]) { return frac[a] > frac[b]; }
++        if (items[a].weight != items[b].weight) { return items[a].weight > items[b].weight; }
++        return a < b;
++    });
++    bool progress = true;
++    while (progress && ov_used_bytes < effective_budget) {
++        progress = false;
++        for (size_t i : order) {
++            if (out_slots[i] < items[i].max_useful && ov_used_bytes + (int64_t) items[i].host_bytes <= effective_budget) {
++                out_slots[i]++;
++                ov_used_bytes  += (int64_t) items[i].host_bytes;
++                progress = true;
++            }
++        }
++    }
++    if (ov_used_bytes > effective_budget) {
++        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
++            if (items[a].weight != items[b].weight) { return items[a].weight < items[b].weight; }
++            return a > b;
++        });
++        for (size_t i : order) {
++            while (out_slots[i] > 1 && ov_used_bytes > effective_budget) {
++                out_slots[i]--;
++                ov_used_bytes -= (int64_t) items[i].host_bytes;
++            }
++            if (ov_used_bytes <= effective_budget) { break; }
++        }
++    }
++}
++
++static inline bool moe_pool_overflow_should_reset_global_plan(size_t kept_tables) {
++    return kept_tables == 0;
++}
+diff --git a/ggml/src/ggml-cuda/moe-span-ring-plan.h b/ggml/src/ggml-cuda/moe-span-ring-plan.h
+new file mode 100644
+index 000000000..a249db077
+--- /dev/null
++++ b/ggml/src/ggml-cuda/moe-span-ring-plan.h
+@@ -0,0 +1,77 @@
++#pragma once
++
++// Pure-C++ helpers for split-aware two-tier MoE span-ring sizing and budget enforcement (P3a).
++// Kept free of CUDA/HIP headers so CPU unit tests exercise the exact production invariants.
++
++#include <cstddef>
++#include <cstdint>
++#include <limits>
++
++static constexpr int MOE_SPAN_RING_MAX             = 32;
++static constexpr int MOE_SPAN_RING_SPLIT_LARGE     = 16;
++static constexpr int MOE_SPAN_RING_SPLIT_COMPACT   = 64;
++static constexpr int MOE_SPAN_RING_UNSPLIT_LARGE   = 16;
++static constexpr int MOE_SPAN_RING_UNSPLIT_COMPACT = 64;
++static constexpr int MOE_SPAN_RING_CAP =
++    ((MOE_SPAN_RING_SPLIT_LARGE + MOE_SPAN_RING_SPLIT_COMPACT) >
++     (MOE_SPAN_RING_UNSPLIT_LARGE + MOE_SPAN_RING_UNSPLIT_COMPACT))
++        ? (MOE_SPAN_RING_SPLIT_LARGE + MOE_SPAN_RING_SPLIT_COMPACT)
++        : (MOE_SPAN_RING_UNSPLIT_LARGE + MOE_SPAN_RING_UNSPLIT_COMPACT);
++
++static_assert(MOE_SPAN_RING_CAP >= MOE_SPAN_RING_MAX,
++              "MOE_SPAN_RING_CAP must hold uniform ring");
++static_assert(MOE_SPAN_RING_SPLIT_LARGE * 4 + MOE_SPAN_RING_SPLIT_COMPACT <= MOE_SPAN_RING_MAX * 4,
++              "split two-tier span ring must fit within the 32 * full_span pinned budget");
++static_assert(MOE_SPAN_RING_UNSPLIT_LARGE * 4 + MOE_SPAN_RING_UNSPLIT_COMPACT <= MOE_SPAN_RING_MAX * 4,
++              "unsplit two-tier span ring must fit within the 32 * full_span pinned budget");
++
++// Total pinned-byte budget ceiling (`32 * full_alloc`, saturating on overflow).
++static inline size_t moe_span_ring_budget_bytes_plan(size_t full_alloc) {
++    if (full_alloc == 0) { return 0; }
++    const size_t max_sz = std::numeric_limits<size_t>::max();
++    if (full_alloc > max_sz / (size_t) MOE_SPAN_RING_MAX) { return max_sz; }
++    return full_alloc * (size_t) MOE_SPAN_RING_MAX;
++}
++
++// Classify an allocated entry's physical tier strictly from its actual `raw_bytes` against `compact_alloc`.
++static inline bool moe_span_ring_reclassify_compact_plan(
++        size_t raw_bytes, size_t compact_alloc, bool two_tier) {
++    return two_tier && compact_alloc > 0 && raw_bytes > 0 && raw_bytes <= compact_alloc;
++}
++
++// Verify whether (re)allocating an entry from `cur_entry_raw_bytes` to `want_bytes` keeps the ring's
++// total pinned bytes within `32 * full_alloc`.  Shrinking or same-size reuse never increases pinned RAM.
++static inline bool moe_span_ring_budget_allows_plan(
++        size_t total_raw_bytes, size_t cur_entry_raw_bytes, size_t want_bytes, size_t full_alloc) {
++    if (want_bytes <= cur_entry_raw_bytes) { return true; }
++    const size_t budget = moe_span_ring_budget_bytes_plan(full_alloc);
++    if (budget == 0) { return false; }
++    const size_t net_add = want_bytes - cur_entry_raw_bytes;
++    return total_raw_bytes <= budget && net_add <= budget - total_raw_bytes;
++}
++
++// Two-tier growth gate: enforces both the <= 128 unit cap (`n_large * 4 + n_compact <= 32 * 4`),
++// the per-tier cap (`lo_large_cap` / `lo_compact_cap`), AND the exact `<= 32 * full_alloc` byte ceiling.
++static inline bool moe_span_ring_can_grow_tier_plan(
++        int used, int n_large, int n_compact, int lo_large_cap, int lo_compact_cap,
++        bool grow_compact, size_t total_raw_bytes, size_t want_bytes, size_t full_alloc) {
++    if (used < 0 || used >= MOE_SPAN_RING_CAP) { return false; }
++    if (n_large < 0 || n_compact < 0) { return false; }
++    const int add_units = grow_compact ? 1 : 4;
++    if (n_large * 4 + n_compact + add_units > MOE_SPAN_RING_MAX * 4) { return false; }
++    if (grow_compact) {
++        if (n_compact >= lo_compact_cap) { return false; }
++    } else {
++        if (n_large >= lo_large_cap) { return false; }
++    }
++    return moe_span_ring_budget_allows_plan(total_raw_bytes, 0, want_bytes, full_alloc);
++}
++
++// Allow promoting an idle compact entry to large ONLY when a model reload filled all `MOE_SPAN_RING_CAP`
++// slots with smaller buffers (`n_large < lo_large_cap`) and total pinned bytes stay <= `32 * full_alloc`.
++static inline bool moe_span_ring_can_promote_compact_plan(
++        int n_large, int lo_large_cap, size_t total_raw_bytes,
++        size_t cur_raw_bytes, size_t want_bytes, size_t full_alloc) {
++    if (n_large < 0 || n_large >= lo_large_cap) { return false; }
++    return moe_span_ring_budget_allows_plan(total_raw_bytes, cur_raw_bytes, want_bytes, full_alloc);
++}
 diff --git a/ggml/src/ggml-cuda/moe-split-cold-plan.h b/ggml/src/ggml-cuda/moe-split-cold-plan.h
 new file mode 100644
 index 000000000..3ca1a20f8
@@ -209542,10 +211409,10 @@ index 000000000..994971109
 +}
 diff --git a/tests/test-moe-cache-plan.cpp b/tests/test-moe-cache-plan.cpp
 new file mode 100644
-index 000000000..1e6e1b608
+index 000000000..590d85c67
 --- /dev/null
 +++ b/tests/test-moe-cache-plan.cpp
-@@ -0,0 +1,1339 @@
+@@ -0,0 +1,1456 @@
 +// Deterministic CPU-only unit & randomized property test suite for
 +// ggml/src/ggml-cuda/moe-expert-cache-plan.h.
 +// Exercises initial marginal planning, cross-token dedup, the shadow-legacy
@@ -209557,6 +211424,8 @@ index 000000000..1e6e1b608
 +#include "../ggml/src/ggml-cuda/moe-split-prefill-plan.h"
 +#include "../ggml/src/ggml-cuda/moe-split-cold-plan.h"
 +#include "../ggml/src/ggml-cuda/moe-split-sink-plan.h"
++#include "../ggml/src/ggml-cuda/moe-host-pool-overflow-plan.h"
++#include "../ggml/src/ggml-cuda/moe-span-ring-plan.h"
 +
 +#include <algorithm>
 +#include <cstdlib>
@@ -210860,6 +212729,119 @@ index 000000000..1e6e1b608
 +    std::printf("[PASS] test_split_sink_plan\n");
 +}
 +
++
++static void test_host_pool_overflow_plan() {
++    // Full-VRAM tensors need no L2 slots; an overflowing tensor may use up to a full mirror.
++    CHECK(moe_pool_overflow_max_useful_plan(512, 0) == 0);
++    CHECK(moe_pool_overflow_max_useful_plan(512, -3) == 0);
++    CHECK(moe_pool_overflow_max_useful_plan(0, 1) == 0);
++    CHECK(moe_pool_overflow_max_useful_plan(512, 1) == 512);
++    CHECK(moe_pool_overflow_max_useful_plan(512, 512) == 512);
++
++    // Late budget cap: explicit, derived and ram-cap paths.
++    CHECK(moe_pool_overflow_late_cap_plan(100, 1024, false, 0, 0, 0, 0, 0) == 100);
++    CHECK(moe_pool_overflow_late_cap_plan(100, 1024, true, 10 * 1024, 0, 0, 0, 0) == 10);
++    CHECK(moe_pool_overflow_late_cap_plan(100, 1024, true, 0, 0, 0, 0, 0) == 0);
++    CHECK(moe_pool_overflow_late_cap_plan(100, 1024, true, -1, 0, 0, 0, 0) == 0);
++    CHECK(moe_pool_overflow_late_cap_plan(100, 1024, false, 0, 5 * 1024, 0, 2048, 0) == 3);
++    CHECK(moe_pool_overflow_late_cap_plan(100, 1024, false, 0, 100 * 1024, 4 * 1024, 0, 0) == 4);
++    CHECK(moe_pool_overflow_late_cap_plan(100, 1024, true, 10 * 1024, 0, 0, 2048, 5 * 1024) == 5);
++    CHECK(moe_pool_overflow_late_cap_plan(100, 1024, true, 4 * 1024, 0, 0, 4 * 1024, 0) == 0);
++    CHECK(moe_pool_overflow_late_cap_plan(0, 1024, false, 0, 10 * 1024, 0, 0, 0) == 0);
++    CHECK(moe_pool_overflow_late_cap_plan(100, 0, false, 0, 10 * 1024, 0, 0, 0) == 0);
++
++    // Water-fill: full mirror when budget allows, proportional otherwise, cap redistribution, budget bound.
++    {
++        moe_pool_overflow_item_t items[2] = { { 1024, 512, 1.0 }, { 1024, 512, 1.0 } };
++        int slots[2] = { 0, 0 };
++        moe_pool_overflow_waterfill_plan(items, 2, 100 * 1024, slots);
++        CHECK(slots[0] == 50 && slots[1] == 50);
++        moe_pool_overflow_waterfill_plan(items, 2, 2000 * 1024, slots);
++        CHECK(slots[0] == 512 && slots[1] == 512);
++        moe_pool_overflow_waterfill_plan(items, 2, 1024, slots);
++        CHECK(slots[0] == 1 && slots[1] == 1);
++    }
++    {
++        moe_pool_overflow_item_t items[2] = { { 1024, 2, 1.0 }, { 1024, 10, 1.0 } };
++        int slots[2] = { 0, 0 };
++        moe_pool_overflow_waterfill_plan(items, 2, 8 * 1024, slots);
++        CHECK(slots[0] == 2 && slots[1] == 6);
++        int64_t used = (int64_t) slots[0] * items[0].host_bytes + (int64_t) slots[1] * items[1].host_bytes;
++        CHECK(used <= 8 * 1024);
++    }
++    {
++        // Unequal host bytes: every slot allocation stays within the byte budget and its cap.
++        moe_pool_overflow_item_t items[3] = { { 4096, 100, 3.0 }, { 1024, 50, 1.0 }, { 2048, 20, 2.0 } };
++        int slots[3] = { 0, 0, 0 };
++        const int64_t budget = 300 * 1024;
++        moe_pool_overflow_waterfill_plan(items, 3, budget, slots);
++        int64_t used = 0;
++        for (int i = 0; i < 3; ++i) {
++            CHECK(slots[i] >= 1 && slots[i] <= items[i].max_useful);
++            used += (int64_t) slots[i] * (int64_t) items[i].host_bytes;
++        }
++        CHECK(used <= budget);
++    }
++    CHECK(moe_pool_overflow_should_reset_global_plan(0));
++    CHECK(!moe_pool_overflow_should_reset_global_plan(1));
++    CHECK(!moe_pool_overflow_should_reset_global_plan(5));
++    std::printf("[PASS] test_host_pool_overflow_plan\n");
++}
++
++static void test_span_ring_plan() {
++    CHECK(MOE_SPAN_RING_MAX == 32);
++    CHECK(MOE_SPAN_RING_SPLIT_LARGE == 16 && MOE_SPAN_RING_SPLIT_COMPACT == 64);
++    CHECK(MOE_SPAN_RING_UNSPLIT_LARGE == 16 && MOE_SPAN_RING_UNSPLIT_COMPACT == 64);
++    CHECK(MOE_SPAN_RING_CAP == 80);
++    CHECK(MOE_SPAN_RING_SPLIT_LARGE * 4 + MOE_SPAN_RING_SPLIT_COMPACT == 128);
++
++    // Pinned-byte budget ceiling: 32 * full_alloc, saturating on overflow.
++    CHECK(moe_span_ring_budget_bytes_plan(0) == 0);
++    CHECK(moe_span_ring_budget_bytes_plan(1024) == 32 * 1024);
++    CHECK(moe_span_ring_budget_bytes_plan(std::numeric_limits<size_t>::max() / 2) ==
++          std::numeric_limits<size_t>::max());
++
++    // Tier classification is strictly raw_bytes <= compact_alloc under two-tier mode.
++    CHECK(!moe_span_ring_reclassify_compact_plan(4096, 8192, false));
++    CHECK(!moe_span_ring_reclassify_compact_plan(4096, 0, true));
++    CHECK(!moe_span_ring_reclassify_compact_plan(0, 8192, true));
++    CHECK(moe_span_ring_reclassify_compact_plan(8192, 8192, true));
++    CHECK(moe_span_ring_reclassify_compact_plan(4096, 8192, true));
++    CHECK(!moe_span_ring_reclassify_compact_plan(8193, 8192, true));
++
++    // Budget guard: shrinking/same-size is free; growth must stay within 32 * full_alloc.
++    const size_t full = 1024 * 1024;
++    CHECK(moe_span_ring_budget_allows_plan(32 * full, full, full, full));
++    CHECK(moe_span_ring_budget_allows_plan(0, full, full / 2, full));
++    CHECK(!moe_span_ring_budget_allows_plan(0, 0, 32 * full + 1, full));
++    CHECK(!moe_span_ring_budget_allows_plan(32 * full, 0, full, full));
++    CHECK(moe_span_ring_budget_allows_plan(29 * full, 0, 3 * full, full));
++    CHECK(moe_span_ring_budget_allows_plan(0, 0, full, 0) == false);
++
++    // Two-tier growth: 16L + 64c = 128 units, per-tier caps, byte ceiling, CAP.
++    CHECK(!moe_span_ring_can_grow_tier_plan(MOE_SPAN_RING_CAP, 0, 0, 40, 80, true, 0, full, full));
++    CHECK(!moe_span_ring_can_grow_tier_plan(-1, 0, 0, 16, 64, true, 0, full, full));
++    CHECK(!moe_span_ring_can_grow_tier_plan(80, 16, 64, 16, 64, false, 0, full, full));
++    CHECK(!moe_span_ring_can_grow_tier_plan(80, 16, 64, 16, 64, true, 0, full, full));
++    // Unit ceiling: 32 large = 128 units; another large would be 132.
++    CHECK(!moe_span_ring_can_grow_tier_plan(32, 32, 0, 40, 64, false, 0, full, full));
++    CHECK(!moe_span_ring_can_grow_tier_plan(32, 31, 4, 40, 64, true, 0, full, full));
++    CHECK(moe_span_ring_can_grow_tier_plan(31, 30, 4, 40, 64, true, 0, full, full));
++    CHECK(moe_span_ring_can_grow_tier_plan(31, 30, 4, 40, 64, false, 0, full, full));
++    // Byte budget: full ring already at the ceiling cannot grow; empty ring can.
++    CHECK(!moe_span_ring_can_grow_tier_plan(1, 0, 1, 16, 64, true, 32 * full, full / 4, full));
++    CHECK(moe_span_ring_can_grow_tier_plan(1, 0, 1, 16, 64, true, 0, full / 4, full));
++    CHECK(moe_span_ring_can_grow_tier_plan(0, 0, 0, 16, 64, false, 0, full, full));
++
++    // Promote-compact guard: only below the large cap and only inside the byte ceiling.
++    CHECK(!moe_span_ring_can_promote_compact_plan(16, 16, 0, 0, full, full));
++    CHECK(!moe_span_ring_can_promote_compact_plan(-1, 16, 0, 0, full, full));
++    CHECK(moe_span_ring_can_promote_compact_plan(9, 16, full, full / 4, full, full));
++    CHECK(!moe_span_ring_can_promote_compact_plan(9, 16, 32 * full, full / 4, full, full));
++    CHECK(moe_span_ring_can_promote_compact_plan(9, 16, 32 * full, full, full / 2, full));
++    std::printf("[PASS] test_span_ring_plan\n");
++}
++
 +int main() {
 +    test_cold_start();
 +    test_single_gpu_48_layers_skewed_and_determinism();
@@ -210882,6 +212864,8 @@ index 000000000..1e6e1b608
 +    test_split_prefill_plan();
 +    test_split_cold_plan();
 +    test_split_sink_plan();
++    test_host_pool_overflow_plan();
++    test_span_ring_plan();
 +    std::printf("ALL CPU UNIT + STANDALONE-LEGACY RANDOMIZED PROPERTY TESTS PASSED\n");
 +    return 0;
 +}

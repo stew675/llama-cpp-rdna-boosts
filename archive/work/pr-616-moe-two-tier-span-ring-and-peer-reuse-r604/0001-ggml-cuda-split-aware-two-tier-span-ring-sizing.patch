@@ -1,0 +1,702 @@
+From bd866c0624faf46f7df4cc402ee59c0a87811a15 Mon Sep 17 00:00:00 2001
+From: yikuaier <445078388@qq.com>
+Date: Wed, 23 Dec 2026 09:29:06 +0800
+Subject: [PATCH] ggml-cuda: split-aware two-tier span ring sizing
+
+---
+ ggml/src/ggml-cuda/moe-expert-cache.cu  | 435 ++++++++++++++++++++----
+ ggml/src/ggml-cuda/moe-span-ring-plan.h |  77 +++++
+ 2 files changed, 448 insertions(+), 64 deletions(-)
+ create mode 100644 ggml/src/ggml-cuda/moe-span-ring-plan.h
+
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
+index 59d0ece6e..1261935ae 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.cu
++++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
+@@ -55,6 +55,7 @@
+ #include <mutex>
+ #include <thread>
+ #include "moe-split-sink-plan.h"
++#include "moe-span-ring-plan.h"
+ #include <string>
+ #include <tuple>
+ #include <unordered_map>
+@@ -778,6 +779,7 @@ bool    g_pool_stage_batch = true;   // MOE_HOST_POOL_STAGE_BATCH=0: one cudaMem
+ bool    g_pool_stage_span  = true;   // MOE_HOST_POOL_STAGE_SPAN=0: kill switch for the coalesced read
+ bool    g_pool_stage_span_parallel = true;   // MOE_HOST_POOL_STAGE_SPAN_PARALLEL=0: restore serial span reads
+ bool    g_pool_stage_span_split    = true;   // MOE_HOST_POOL_STAGE_SPAN_SPLIT=0: decline split tables in span reads
++bool    g_pool_stage_span_two_tier = true;   // MOE_HOST_POOL_SPAN_TWO_TIER=0: restore 32-entry uniform span ring
+ int     g_pool_stage_span_n = 16;    // MOE_HOST_POOL_STAGE_SPAN_EXPERTS: experts per coalesced read
+ // The shortest run worth a span read is a CODE CONSTANT, not a knob: it is a property of the read-latency /
+ // copy-ordering geometry, it is load-bearing (measured at -lme 36: 1 -> 362 t/s, 2 -> 379, 4 -> 331), and a
+@@ -2307,6 +2309,7 @@ void parse_env() {
+     g_pool_stage_span  = env_int("MOE_HOST_POOL_STAGE_SPAN", 1) != 0;
+     g_pool_stage_span_parallel = env_int("MOE_HOST_POOL_STAGE_SPAN_PARALLEL", 1) != 0;
+     g_pool_stage_span_split    = env_int("MOE_HOST_POOL_STAGE_SPAN_SPLIT", 1) != 0;
++    g_pool_stage_span_two_tier = env_int("MOE_HOST_POOL_SPAN_TWO_TIER", 1) != 0;
+     g_pool_stage_span_n = env_int("MOE_HOST_POOL_STAGE_SPAN_EXPERTS", 16);
+     if (g_pool_stage_span_n < 1) {
+         g_pool_stage_span_n = 1;
+@@ -10873,6 +10876,8 @@ int64_t moe_cache_pass_end(int device, const struct ggml_cgraph * cgraph, void *
+ 
+ static void devremap_batch_clear_locked();   // device remap: drop the pending sibling batches (defined with g_dr_batch)
+ static void report_locked();                 // the whole exit census (defined with `moe_cache_report` below)
++static void span_ring_layout_invalidate_locked();
++static void span_ring_reset_tiers_locked(bool full_reset);
+ 
+ 
+ 
+@@ -11855,6 +11860,7 @@ void moe_cache_forget_all(int device) {
+         }
+         g_host_src.erase(h);
+     }
++    span_ring_reset_tiers_locked(device < 0 || drop.size() == g_tables.size());
+ 
+     // Erase the tables, then re-point every id map (the ids are `g_tables` indices).
+     std::vector<int>     new_id(g_tables.size(), -1);
+@@ -13368,6 +13374,7 @@ int moe_cache_table(const void * src0, int layer, const char * role, int n_exper
+         attach_host_src_locked(t, t.host);
+         bind_host_dev_locked(t);
+         pool_sink_register_if_exists_locked(t);
++        span_ring_layout_invalidate_locked();
+         if (g_slots_hint > 0 && !t.allocated) {
+             alloc_table_locked(t, g_slots_hint);
+         }
+@@ -13439,6 +13446,7 @@ int moe_cache_table(const void * src0, int layer, const char * role, int n_exper
+     g_sem_to_id.emplace(std::make_tuple(layer, sem_role((const ggml_tensor *) src0), device), id);
+     bind_host_dev_locked(g_tables[id]);
+     pool_sink_register_if_exists_locked(g_tables[id]);
++    span_ring_layout_invalidate_locked();
+     // The host set only grows with registration, so this is where its mirror is refreshed -- O(tables) once per
+     // table at load, never on the per-drop path.
+     residency_host_refresh_locked(g_tables[id].device);
+@@ -14142,20 +14150,27 @@ struct span_buf_t {
+     cudaEvent_t ev        = nullptr;
+     bool        busy      = false;     // a device copy (or pending host read) still uses `host`
+     bool        reading   = false;     // background host read in flight: `ev` is NOT recorded yet
++    bool        compact   = false;     // P3a two-tier span ring: true = compact (<= compact_alloc), false = large/uniform
+     // MOE_HOST_POOL_SHARED_SPAN_RING: the device (runtime ordinal) `ev` belongs to, and one lazily created
+     // event per device so a hand-over between devices never creates or destroys an event (`span_buf_bind_ev`).
+     int         ev_device = -1;
+     cudaEvent_t ev_dev[GGML_CUDA_MAX_DEVICES] = {};
+ };
+-// The ring is GROWN ON DEMAND (up to `SPAN_RING_MAX` entries per device) instead of being fixed, for the
+-// same measured reason the bounce ring is: the H2D copies are queued on the compute stream, so they only run
+-// as the layer's kernel queue reaches them, and a fixed 2-4 deep ring spent 5 s of a 16 s prefill WAITING on
+-// its own copies.  An entry that has drained is reused; only when every entry is still in flight does the
+-// caller wait, which then means the device is genuinely behind the reads.
+-#define SPAN_RING_MAX 32
+-static span_buf_t g_span_buf[GGML_CUDA_MAX_DEVICES][SPAN_RING_MAX];
++// The ring is GROWN ON DEMAND (up to `SPAN_RING_MAX` uniform entries per device, or split-mode
++// `SPAN_RING_SPLIT_LARGE` + `SPAN_RING_SPLIT_COMPACT` = 80 entries vs unsplit-mode
++// `SPAN_RING_UNSPLIT_LARGE` + `SPAN_RING_UNSPLIT_COMPACT` = 80 entries in the same <= 32 * full_span
++// pinned budget when two-tier sizing is active on the shared portable ring).
++#define SPAN_RING_MAX             MOE_SPAN_RING_MAX
++#define SPAN_RING_SPLIT_LARGE     MOE_SPAN_RING_SPLIT_LARGE
++#define SPAN_RING_SPLIT_COMPACT   MOE_SPAN_RING_SPLIT_COMPACT
++#define SPAN_RING_UNSPLIT_LARGE   MOE_SPAN_RING_UNSPLIT_LARGE
++#define SPAN_RING_UNSPLIT_COMPACT MOE_SPAN_RING_UNSPLIT_COMPACT
++#define SPAN_RING_CAP             MOE_SPAN_RING_CAP
++static span_buf_t g_span_buf[GGML_CUDA_MAX_DEVICES][SPAN_RING_CAP];
+ static int        g_span_used[GGML_CUDA_MAX_DEVICES] = {};   // entries ever allocated (grows to the backlog)
+ static int        g_span_next[GGML_CUDA_MAX_DEVICES] = {};   // round-robin cursor
++static bool       g_span_last_two_tier   = false;
++static bool       g_span_last_split_mode = false;
+ // A refused pinned allocation latches the coalesced path OFF for the run (the per-expert path is correct on
+ // its own, so there is nothing to report but the fallback itself).
+ static bool       g_span_off = false;
+@@ -14211,32 +14226,124 @@ static bool span_buf_bind_ev(span_buf_t & b) {
+     return true;
+ }
+ 
+-// The largest span a ring entry can be asked for: `MOE_HOST_POOL_STAGE_SPAN_EXPERTS` experts of the largest
+-// table the coalesced read can serve (unsplit, pageable master) on the current device -- on every device when
+-// the ring is shared.  0 while no such table is registered.  Caller holds `g_mutex` and has made the borrowing
+-// device current.
+-static size_t span_buf_presize_locked() {
++// P3a: two-tier span ring layout computed from registered pageable tables (`g_tables`).
++// Partitions the exact same <= 32 * full_alloc pinned budget by split mode (0 extra pinned RAM):
++//   - split (`-sm tensor`): 16 large + 64 compact = 80 entries;
++//   - unsplit (`1x` / `-sm layer`): 16 large + 64 compact = 80 entries.
++struct span_ring_layout_t {
++    bool   two_tier         = false;
++    bool   split_mode       = false;
++    int    large_cap        = SPAN_RING_MAX;
++    int    compact_cap      = 0;
++    size_t max_host_bytes   = 0;
++    size_t full_pre         = 0;
++    size_t full_alloc       = 0;
++    size_t compact_alloc    = 0;
++    size_t compact_need_max = 0;
++};
++
++struct span_ring_layout_cache_t {
++    bool               valid       = false;
++    uint64_t           gen         = 0;
++    size_t             n_tables    = 0;
++    size_t             align       = 0;
++    int                phys_dev    = -1;
++    int                span_n      = 0;
++    bool               two_tier_on = false;
++    bool               split_on    = false;
++    span_ring_layout_t layout;
++};
++static span_ring_layout_cache_t g_span_layout_cache;
++static uint64_t                 g_span_layout_gen = 0;
++
++static void span_ring_layout_invalidate_locked() {
++    g_span_layout_gen++;
++    g_span_layout_cache.valid = false;
++}
++
++static void span_ring_reset_tiers_locked(bool full_reset) {
++    span_ring_layout_invalidate_locked();
++    if (full_reset) {
++        g_span_last_two_tier   = false;
++        g_span_last_split_mode = false;
++        for (int r = 0; r < GGML_CUDA_MAX_DEVICES; r++) {
++            for (int i = 0; i < SPAN_RING_CAP; i++) {
++                if (g_span_buf[r][i].raw == nullptr) {
++                    g_span_buf[r][i].compact = false;
++                }
++            }
++        }
++    }
++}
++
++static span_ring_layout_t span_ring_layout_locked(size_t align) {
++    span_ring_layout_t lo;
++    if (align == 0 || (align & (align - 1)) != 0) {
++        align = 4096;
++    }
++    const bool shared      = span_ring_shared();
++    const bool two_tier_on = shared && g_pool_stage_span_two_tier;
+     int cur = -1;
+-    if (!span_ring_shared() && cudaGetDevice(&cur) != cudaSuccess) {
++    if (!shared && cudaGetDevice(&cur) != cudaSuccess) {
+         (void) cudaGetLastError();
+-        return 0;
+-    }
+-    size_t max_eb = 0;
++        return lo;
++    }
++    if (g_span_layout_cache.valid &&
++        g_span_layout_cache.gen         == g_span_layout_gen &&
++        g_span_layout_cache.n_tables    == g_tables.size() &&
++        g_span_layout_cache.align       == align &&
++        g_span_layout_cache.phys_dev    == cur &&
++        g_span_layout_cache.span_n      == g_pool_stage_span_n &&
++        g_span_layout_cache.two_tier_on == two_tier_on &&
++        g_span_layout_cache.split_on    == g_pool_stage_span_split) {
++        return g_span_layout_cache.layout;
++    }
++    size_t max_eb    = 0;
++    bool   has_split = false;
+     for (const table_t & t : g_tables) {
+-        if (t.host_pinned || t.device < 0 || !moe_split_slice_geom(t, g_pool_stage_span_split).ok) {
+-            continue;
+-        }
+-        if (!span_ring_shared() && ggml_cuda_get_physical_device(t.device) != cur) {
+-            continue;
++        if (t.host_pinned || t.device < 0) { continue; }
++        const moe_split_slice_geom_t geom = moe_split_slice_geom(t, g_pool_stage_span_split);
++        if (!geom.ok) { continue; }
++        if (!shared && ggml_cuda_get_physical_device(t.device) != cur) { continue; }
++        if (t.host_bytes > max_eb) { max_eb = t.host_bytes; }
++        if (t.split_axis >= 0 && !geom.unsplit) { has_split = true; }
++    }
++    lo.max_host_bytes = max_eb;
++    if (max_eb > 0 && g_pool_stage_span_n > 0) {
++        const size_t max_sz = ~((size_t) 0);
++        const size_t span_n = (size_t) g_pool_stage_span_n;
++        if (max_eb <= max_sz / span_n) {
++            const size_t full_pre = max_eb * span_n;
++            if (full_pre <= max_sz - 4 * align) {
++                lo.full_pre   = full_pre;
++                lo.full_alloc = full_pre + 4 * align;
++                if (two_tier_on) {
++                    const size_t round_a = align > 4096 ? align : 4096;
++                    const size_t ca      = (lo.full_alloc / 4) & ~(round_a - 1);
++                    if (max_eb <= max_sz - 4 * align &&
++                        ca >= max_eb + 4 * align &&
++                        ca < lo.full_alloc &&
++                        ca > 2 * align) {
++                        lo.two_tier         = true;
++                        lo.split_mode       = has_split;
++                        lo.large_cap        = has_split ? SPAN_RING_SPLIT_LARGE   : SPAN_RING_UNSPLIT_LARGE;
++                        lo.compact_cap      = has_split ? SPAN_RING_SPLIT_COMPACT : SPAN_RING_UNSPLIT_COMPACT;
++                        lo.compact_alloc    = ca;
++                        lo.compact_need_max = ca - 2 * align;
++                    }
++                }
++            }
+         }
+-        max_eb = std::max(max_eb, t.host_bytes);
+     }
+-    return max_eb * (size_t) g_pool_stage_span_n;
++    g_span_layout_cache = { true, g_span_layout_gen, g_tables.size(), align, cur,
++                            g_pool_stage_span_n, two_tier_on, g_pool_stage_span_split, lo };
++    return lo;
+ }
+ 
+ // (Re)allocate `b` so it holds `need` span bytes cut to `align`.  Caller has established that no copy or host
+ // read is in flight on `b`, holds `g_mutex`, and is inside a `device_guard`.
+-static span_buf_t * span_buf_ensure(span_buf_t & b, size_t need, size_t align) {
++static span_buf_t * span_buf_ensure(span_buf_t & b, size_t need, size_t align,
++                                    size_t presize_alloc = 0, bool is_compact = false) {
+     if (align == 0 || (align & (align - 1)) != 0) {
+         align = 4096;
+     }
+@@ -14251,30 +14358,33 @@ static span_buf_t * span_buf_ensure(span_buf_t & b, size_t need, size_t align) {
+     // One partial block ahead of the span (`skip` at the call site) plus the chunk itself; `skip` can be a
+     // whole block, hence two.  `cap` is what the caller must not overrun.
+     if (b.host != nullptr && b.align == align && b.cap >= need + align) {
+-        return &b;
+-    }
+-    // Size a new or regrown entry for the LARGEST chunk this ring can be asked for (`span_buf_presize_locked`),
+-    // not for this request: growing entry by entry as larger tables come by (225 -> 306 -> 450 MiB of ring on
+-    // 1x IQ3_S, 450 -> 550 -> 850 on 2x Q4_K_M) freed and re-pinned every entry, and the freed host buffers
+-    // stayed resident in the Windows HIP host allocator.  Falls back to `need` if the larger size does not fit
+-    // under the WDDM ceiling.
+-    // `+ 2 * align`: an O_DIRECT window rounds its read out to `align` at both ends (`blen` up to the span plus
+-    // two blocks), and the host pointer is cut to `align` inside the allocation, so the pre-sized entry must still
+-    // pass the `cap >= need + align` fit test for the largest window.
+-    const size_t pre      = span_buf_presize_locked();
+-    const size_t pre_need = pre > 0 ? pre + 2 * align : 0;
+-    size_t       want     = (pre_need > need ? pre_need : need) + 2 * align;
++        return &b;   // zero reallocation: preserve `b.compact` reflecting actual `b.raw_bytes`
++    }
++    const size_t min_want = need + 2 * align;
++    size_t       want     = min_want;
++    if (is_compact) {
++        if (presize_alloc >= min_want) { want = presize_alloc; }
++    } else {
++        size_t full_want = presize_alloc > 0 ? presize_alloc : span_ring_layout_locked(align).full_alloc;
++        if (full_want > want) { want = full_want; }
++    }
++    if (pinned_alloc_fault(/*grow*/ true)) {
++        g_span_off = true;
++        GGML_LOG_WARN("%s: MOE_HOST_POOL_PIN_FAULT: the coalesced prefill read is OFF for this run "
++                      "(refusing span buffer alloc of %.1f MiB; %.1f MiB of the pinned tier was already "
++                      "allocated); the per-expert read path serves it as before\n",
++                      __func__, (double) want / (1024.0 * 1024.0),
++                      (double) g_pinned_tier_bytes / (1024.0 * 1024.0));
++        return nullptr;
++    }
+ #if defined(_WIN32) && defined(GGML_USE_HIP)
+     {
+-        // Even an align-change realloc (`want <= b.raw_bytes`, `net_need == 0`) still calls `cudaHostAlloc`
+-        // after `cudaFreeHost`; passing `std::max<size_t>(net_need, 1)` refuses any new `cudaHostAlloc` once
+-        // resident shared memory is already at or past the WDDM safety ceiling.
+         size_t net_need = want > b.raw_bytes ? (want - b.raw_bytes) : 0;
+         int64_t wddm_ceil_mib = 0, wddm_hard_ceil_mib = 0, wddm_res_mib = 0;
+         bool ok = win32_wddm_pin_headroom_ok(net_need > 0 ? net_need : 1, &wddm_ceil_mib, &wddm_hard_ceil_mib,
+                                              &wddm_res_mib);
+-        if (!ok && want > need + 2 * align) {
+-            want     = need + 2 * align;
++        if (!ok && want > min_want) {
++            want     = min_want;
+             net_need = want > b.raw_bytes ? (want - b.raw_bytes) : 0;
+             ok       = win32_wddm_pin_headroom_ok(net_need > 0 ? net_need : 1, &wddm_ceil_mib, &wddm_hard_ceil_mib,
+                                                   &wddm_res_mib);
+@@ -14324,6 +14434,7 @@ static span_buf_t * span_buf_ensure(span_buf_t & b, size_t need, size_t align) {
+     b.host      = (char *) (((uintptr_t) mem + align - 1) & ~((uintptr_t) align - 1));
+     b.cap       = want - (size_t) (b.host - (char *) mem);
+     b.align     = align;
++    b.compact   = is_compact;
+     g_pinned_tier_bytes += (int64_t) want;   // census (see `g_pinned_off`); released again on a regrow
+     return &b;
+ }
+@@ -14363,9 +14474,182 @@ static span_buf_t * span_buf_acquire(int device, size_t need, size_t align) {
+     }
+     const size_t eff_align = (align == 0 || (align & (align - 1)) != 0) ? 4096 : align;
+     const int used = g_span_used[device];
+-    int first_idle = -1;
++    size_t total_raw_bytes = 0;
+     for (int i = 0; i < used; i++) {
+-        const int idx = (g_span_next[device] + i) % used;
++        total_raw_bytes += g_span_buf[device][i].raw_bytes;
++    }
++    const span_ring_layout_t base_lo = span_ring_layout_locked(eff_align);
++    const size_t budget_full_alloc   = base_lo.full_alloc > 0 ? base_lo.full_alloc : (need + 2 * eff_align);
++    const span_ring_layout_t lo      = (span_ring_shared() && g_pool_stage_span_two_tier)
++                                     ? base_lo
++                                     : span_ring_layout_t{};
++    auto want_for_tier = [&](size_t presize, bool is_compact) -> size_t {
++        const size_t min_want = need + 2 * eff_align;
++        if (is_compact) { return presize >= min_want ? presize : min_want; }
++        const size_t full_want = presize > 0 ? presize : base_lo.full_alloc;
++        return full_want > min_want ? full_want : min_want;
++    };
++    if (lo.two_tier) {
++        g_span_last_two_tier   = true;
++        g_span_last_split_mode = lo.split_mode;
++        int n_compact = 0, n_large = 0;
++        for (int i = 0; i < used; i++) {
++            span_buf_t & e = g_span_buf[device][i];
++            if (e.raw == nullptr) { e.compact = false; continue; }
++            e.compact = moe_span_ring_reclassify_compact_plan(e.raw_bytes, lo.compact_alloc, true);
++            if (e.compact) { n_compact++; } else { n_large++; }
++        }
++
++        auto can_grow_tier = [&](bool grow_compact) -> bool {
++            const size_t presize = grow_compact ? lo.compact_alloc : lo.full_alloc;
++            return moe_span_ring_can_grow_tier_plan(
++                used, n_large, n_compact, lo.large_cap, lo.compact_cap, grow_compact,
++                total_raw_bytes, want_for_tier(presize, grow_compact), budget_full_alloc);
++        };
++        auto try_grow_tier = [&](bool grow_compact) -> span_buf_t * {
++            if (!can_grow_tier(grow_compact)) { return nullptr; }
++            const size_t presize = grow_compact ? lo.compact_alloc : lo.full_alloc;
++            if (used > 0 && pinned_alloc_fault(/*grow*/ true)) { return nullptr; }
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++            if (used > 0) {
++                const int    tier_n   = grow_compact ? n_compact : n_large;
++                const size_t min_need = need + 2 * eff_align;
++                const size_t check_sz = (tier_n > 0 && presize >= min_need) ? presize : min_need;
++                if (!win32_wddm_pin_headroom_ok(check_sz)) { return nullptr; }
++            }
++#endif
++            span_buf_t * s = span_buf_ensure(g_span_buf[device][used], need, align, presize, grow_compact);
++            if (s != nullptr) {
++                g_span_used[device] = used + 1;
++                g_span_next[device] = 0;
++            }
++            return s;
++        };
++        auto find_drainable_tier = [&](bool target_compact, bool require_fit) -> int {
++            const size_t presize  = target_compact ? lo.compact_alloc : lo.full_alloc;
++            const size_t want_sz  = want_for_tier(presize, target_compact);
++            int          fallback = -1;
++            for (int i = 0; i < used; i++) {
++                const int idx = (g_span_next[device] + i) % used;
++                const span_buf_t & c = g_span_buf[device][idx];
++                if (c.compact != target_compact || c.reading) { continue; }
++                if (c.host != nullptr && c.align == eff_align && c.cap >= need + eff_align) { return idx; }
++                if (!require_fit && fallback < 0 &&
++                    moe_span_ring_budget_allows_plan(total_raw_bytes, c.raw_bytes, want_sz, budget_full_alloc)) {
++                    fallback = idx;
++                }
++            }
++            return fallback;
++        };
++        auto drain_entry_tier = [&](int idx, size_t presize, bool is_compact) -> span_buf_t * {
++            span_buf_t & b = g_span_buf[device][idx];
++            const bool fits = (b.host != nullptr && b.align == eff_align && b.cap >= need + eff_align);
++            if (!fits && !moe_span_ring_budget_allows_plan(
++                    total_raw_bytes, b.raw_bytes, want_for_tier(presize, is_compact), budget_full_alloc)) {
++                return nullptr;
++            }
++            const int64_t tw = ggml_time_us();
++            if (b.ev != nullptr) { (void) cudaEventSynchronize(b.ev); }
++            (void) cudaGetLastError();
++            g_stage_span_wait_us += ggml_time_us() - tw;
++            g_span_ring_wait_us  += ggml_time_us() - tw;
++            b.busy = false;
++            g_span_next[device] = (idx + 1) % used;
++            return span_buf_ensure(b, need, align, presize, is_compact);
++        };
++        auto acquire_tier = [&](bool target_compact, bool allow_regrow) -> span_buf_t * {
++            const size_t presize = target_compact ? lo.compact_alloc : lo.full_alloc;
++            const size_t want_sz = want_for_tier(presize, target_compact);
++            int first_idle_any = -1;
++            for (int i = 0; i < used; i++) {
++                const int idx = (g_span_next[device] + i) % used;
++                span_buf_t & c = g_span_buf[device][idx];
++                if (c.compact != target_compact || c.reading) { continue; }
++                if (c.busy) {
++                    if (g_pool_stage_span_parallel && c.ev != nullptr && cudaEventQuery(c.ev) == cudaSuccess) {
++                        c.busy = false;
++                    } else {
++                        if (g_pool_stage_span_parallel) { (void) cudaGetLastError(); }
++                        continue;
++                    }
++                }
++                if (c.host != nullptr && c.align == eff_align && c.cap >= need + eff_align) {
++                    g_span_next[device] = (idx + 1) % used;
++                    return span_buf_ensure(c, need, align, presize, target_compact);
++                }
++                if (allow_regrow && first_idle_any < 0 &&
++                    moe_span_ring_budget_allows_plan(total_raw_bytes, c.raw_bytes, want_sz, budget_full_alloc)) {
++                    first_idle_any = idx;
++                }
++            }
++            if (first_idle_any >= 0) {
++                if (can_grow_tier(target_compact)) {
++                    span_buf_t * grown = try_grow_tier(target_compact);
++                    if (grown != nullptr || g_span_off) { return grown; }
++                }
++                if (pinned_alloc_fault(/*grow*/ true)) {
++                    const int fit_busy = find_drainable_tier(target_compact, /*require_fit*/ true);
++                    return fit_busy >= 0 ? drain_entry_tier(fit_busy, presize, target_compact) : nullptr;
++                }
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++                const span_buf_t & idle_b = g_span_buf[device][first_idle_any];
++                const size_t want_bytes = need + 2 * eff_align;
++                const size_t net_need   = want_bytes > idle_b.raw_bytes ? (want_bytes - idle_b.raw_bytes) : 0;
++                if (!win32_wddm_pin_headroom_ok(net_need > 0 ? net_need : 1)) {
++                    const int fit_busy = find_drainable_tier(target_compact, /*require_fit*/ true);
++                    if (fit_busy >= 0) { return drain_entry_tier(fit_busy, presize, target_compact); }
++                }
++#endif
++                g_span_next[device] = (first_idle_any + 1) % used;
++                return span_buf_ensure(g_span_buf[device][first_idle_any], need, align, presize, target_compact);
++            }
++            if (can_grow_tier(target_compact)) {
++                span_buf_t * s = try_grow_tier(target_compact);
++                if (s != nullptr || g_span_off) { return s; }
++            }
++            const int pick = find_drainable_tier(target_compact, /*require_fit*/ !allow_regrow);
++            if (pick >= 0) {
++                return drain_entry_tier(pick, presize, target_compact);
++            }
++            // Reload from a smaller model that filled all `SPAN_RING_CAP` slots with compact-sized buffers:
++            // allow promoting one idle compact entry to large iff `n_large < lo.large_cap` and `<= 32 * full_alloc`.
++            if (!target_compact && allow_regrow && used >= SPAN_RING_CAP && n_large < lo.large_cap &&
++                !pinned_alloc_fault(/*grow*/ true)) {
++                for (int i = 0; i < used; i++) {
++                    const int idx = (g_span_next[device] + i) % used;
++                    span_buf_t & c = g_span_buf[device][idx];
++                    if (!c.compact || c.reading || c.busy) { continue; }
++                    if (!moe_span_ring_can_promote_compact_plan(
++                            n_large, lo.large_cap, total_raw_bytes, c.raw_bytes, want_sz, budget_full_alloc)) {
++                        continue;
++                    }
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++                    const size_t net_need = want_sz > c.raw_bytes ? (want_sz - c.raw_bytes) : 0;
++                    if (!win32_wddm_pin_headroom_ok(net_need > 0 ? net_need : 1)) { continue; }
++#endif
++                    g_span_next[device] = (idx + 1) % used;
++                    return span_buf_ensure(c, need, align, lo.full_alloc, /*is_compact*/ false);
++                }
++            }
++            return nullptr;
++        };
++
++        if (need <= lo.compact_need_max) {
++            span_buf_t * sb = acquire_tier(/*target_compact*/ true, /*allow_regrow*/ true);
++            if (sb != nullptr || g_span_off) { return sb; }
++            return acquire_tier(/*target_compact*/ false, /*allow_regrow*/ false);
++        }
++        return acquire_tier(/*target_compact*/ false, /*allow_regrow*/ true);
++    }
++    if (used == 0) {
++        g_span_last_two_tier   = false;
++        g_span_last_split_mode = false;
++    }
++    const size_t legacy_want = want_for_tier(0, /*is_compact*/ false);
++    const int legacy_used = used < SPAN_RING_MAX ? used : SPAN_RING_MAX;
++    int first_idle = -1;
++    for (int i = 0; i < legacy_used; i++) {
++        const int idx = (g_span_next[device] + i) % legacy_used;
+         span_buf_t & c = g_span_buf[device][idx];
+         if (c.reading) {
+             continue;
+@@ -14381,17 +14665,18 @@ static span_buf_t * span_buf_acquire(int device, size_t need, size_t align) {
+             }
+         }
+         if (c.host != nullptr && c.align == eff_align && c.cap >= need + eff_align) {
+-            g_span_next[device] = (idx + 1) % used;
++            g_span_next[device] = (idx + 1) % legacy_used;
+             return span_buf_ensure(g_span_buf[device][idx], need, align);
+         }
+-        if (first_idle < 0) {
++        if (first_idle < 0 &&
++            moe_span_ring_budget_allows_plan(total_raw_bytes, c.raw_bytes, legacy_want, budget_full_alloc)) {
+             first_idle = idx;
+         }
+     }
+     auto find_drainable = [&](bool require_fit) -> int {
+         int fallback = -1;
+-        for (int i = 0; i < used; i++) {
+-            const int idx = (g_span_next[device] + i) % used;
++        for (int i = 0; i < legacy_used; i++) {
++            const int idx = (g_span_next[device] + i) % legacy_used;
+             const span_buf_t & c = g_span_buf[device][idx];
+             if (c.reading) {
+                 continue;   // background host read in progress: `ev` is NOT recorded for this read
+@@ -14399,7 +14684,8 @@ static span_buf_t * span_buf_acquire(int device, size_t need, size_t align) {
+             if (c.host != nullptr && c.align == eff_align && c.cap >= need + eff_align) {
+                 return idx;
+             }
+-            if (!require_fit && fallback < 0) {
++            if (!require_fit && fallback < 0 &&
++                moe_span_ring_budget_allows_plan(total_raw_bytes, c.raw_bytes, legacy_want, budget_full_alloc)) {
+                 fallback = idx;
+             }
+         }
+@@ -14407,6 +14693,10 @@ static span_buf_t * span_buf_acquire(int device, size_t need, size_t align) {
+     };
+     auto drain_entry = [&](int idx) -> span_buf_t * {
+         span_buf_t & b = g_span_buf[device][idx];
++        const bool fits = (b.host != nullptr && b.align == eff_align && b.cap >= need + eff_align);
++        if (!fits && !moe_span_ring_budget_allows_plan(total_raw_bytes, b.raw_bytes, legacy_want, budget_full_alloc)) {
++            return nullptr;
++        }
+         const int64_t tw = ggml_time_us();
+         if (b.ev != nullptr) {
+             (void) cudaEventSynchronize(b.ev);
+@@ -14415,13 +14705,15 @@ static span_buf_t * span_buf_acquire(int device, size_t need, size_t align) {
+         g_stage_span_wait_us += ggml_time_us() - tw;
+         g_span_ring_wait_us  += ggml_time_us() - tw;
+         b.busy = false;
+-        g_span_next[device] = (idx + 1) % used;
++        g_span_next[device] = (idx + 1) % legacy_used;
+         return span_buf_ensure(b, need, align);
+     };
+     if (first_idle >= 0) {
++        if (pinned_alloc_fault(/*grow*/ true)) {
++            const int fit_busy = find_drainable(/*require_fit*/ true);
++            return fit_busy >= 0 ? drain_entry(fit_busy) : nullptr;
++        }
+ #if defined(_WIN32) && defined(GGML_USE_HIP)
+-        // If growing this undersized idle buffer would cross the WDDM ceiling, prefer draining an
+-        // already-large-enough GPU-copying entry instead of refusing and latching `g_span_off`.
+         const span_buf_t & idle_b = g_span_buf[device][first_idle];
+         const size_t want_bytes = need + 2 * eff_align;
+         const size_t net_need   = want_bytes > idle_b.raw_bytes ? (want_bytes - idle_b.raw_bytes) : 0;
+@@ -14432,10 +14724,11 @@ static span_buf_t * span_buf_acquire(int device, size_t need, size_t align) {
+             }
+         }
+ #endif
+-        g_span_next[device] = (first_idle + 1) % used;
++        g_span_next[device] = (first_idle + 1) % legacy_used;
+         return span_buf_ensure(g_span_buf[device][first_idle], need, align);
+     }
+-    if (used < SPAN_RING_MAX) {
++    if (used < SPAN_RING_MAX &&
++        moe_span_ring_budget_allows_plan(total_raw_bytes, 0, legacy_want, budget_full_alloc)) {
+         bool can_grow = true;
+ #if defined(_WIN32) && defined(GGML_USE_HIP)
+         if (used > 0) {
+@@ -19784,23 +20077,37 @@ static void report_locked() {
+                       (long long) g_dev_bounce_regrows, n_table_entries, n_tables_with_ring);
+     }
+     {
+-        int     n_span = 0, n_rows = 0;
++        int     n_span = 0, n_compact = 0, n_large = 0, n_rows = 0;
+         int64_t span_b = 0;
+         for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
+             n_rows += g_span_used[d] > 0 ? 1 : 0;
+             for (int i = 0; i < g_span_used[d]; i++) {
+-                n_span += g_span_buf[d][i].raw != nullptr ? 1 : 0;
+-                span_b += (int64_t) g_span_buf[d][i].raw_bytes;
++                if (g_span_buf[d][i].raw != nullptr) {
++                    n_span++;
++                    if (g_span_buf[d][i].compact) { n_compact++; } else { n_large++; }
++                    span_b += (int64_t) g_span_buf[d][i].raw_bytes;
++                }
+             }
+         }
+         if (n_span > 0) {
+-            GGML_LOG_INFO("%s: coalesced span ring (%s): %d entries in %d ring(s), %.1f MiB pinned, %lld cross-device "
+-                          "hand-overs (%.1f ms draining)\n", __func__,
+-                          span_ring_shared() ? "one portable ring for all devices, MOE_HOST_POOL_SHARED_SPAN_RING=0 "
+-                                               "restores per-device"
+-                                             : "per device, MOE_HOST_POOL_SHARED_SPAN_RING=0",
+-                          n_span, n_rows, (double) span_b / (1024 * 1024), (long long) g_span_rebinds,
+-                          g_span_xdev_wait_us / 1000.0);
++            const char * ring_desc = span_ring_shared()
++                ? "one portable ring for all devices, MOE_HOST_POOL_SHARED_SPAN_RING=0 restores per-device"
++                : "per device, MOE_HOST_POOL_SHARED_SPAN_RING=0";
++            if (n_compact > 0 || g_span_last_two_tier) {
++                const char * part_desc = g_span_last_split_mode
++                    ? "split: 64 compact + 16 large"
++                    : "unsplit: 64 compact + 16 large";
++                GGML_LOG_INFO("%s: coalesced span ring (%s): %d entries (%d compact + %d large) in %d ring(s), "
++                              "%.1f MiB pinned, %lld cross-device hand-overs (%.1f ms draining) [%s]\n",
++                              __func__, ring_desc, n_span, n_compact, n_large, n_rows,
++                              (double) span_b / (1024 * 1024),
++                              (long long) g_span_rebinds, g_span_xdev_wait_us / 1000.0, part_desc);
++            } else {
++                GGML_LOG_INFO("%s: coalesced span ring (%s): %d entries in %d ring(s), %.1f MiB pinned, %lld cross-device "
++                              "hand-overs (%.1f ms draining)\n",
++                              __func__, ring_desc, n_span, n_rows, (double) span_b / (1024 * 1024),
++                              (long long) g_span_rebinds, g_span_xdev_wait_us / 1000.0);
++            }
+         }
+     }
+     if (g_gather_calls > 0) {
+diff --git a/ggml/src/ggml-cuda/moe-span-ring-plan.h b/ggml/src/ggml-cuda/moe-span-ring-plan.h
+new file mode 100644
+index 000000000..a249db077
+--- /dev/null
++++ b/ggml/src/ggml-cuda/moe-span-ring-plan.h
+@@ -0,0 +1,77 @@
++#pragma once
++
++// Pure-C++ helpers for split-aware two-tier MoE span-ring sizing and budget enforcement (P3a).
++// Kept free of CUDA/HIP headers so CPU unit tests exercise the exact production invariants.
++
++#include <cstddef>
++#include <cstdint>
++#include <limits>
++
++static constexpr int MOE_SPAN_RING_MAX             = 32;
++static constexpr int MOE_SPAN_RING_SPLIT_LARGE     = 16;
++static constexpr int MOE_SPAN_RING_SPLIT_COMPACT   = 64;
++static constexpr int MOE_SPAN_RING_UNSPLIT_LARGE   = 16;
++static constexpr int MOE_SPAN_RING_UNSPLIT_COMPACT = 64;
++static constexpr int MOE_SPAN_RING_CAP =
++    ((MOE_SPAN_RING_SPLIT_LARGE + MOE_SPAN_RING_SPLIT_COMPACT) >
++     (MOE_SPAN_RING_UNSPLIT_LARGE + MOE_SPAN_RING_UNSPLIT_COMPACT))
++        ? (MOE_SPAN_RING_SPLIT_LARGE + MOE_SPAN_RING_SPLIT_COMPACT)
++        : (MOE_SPAN_RING_UNSPLIT_LARGE + MOE_SPAN_RING_UNSPLIT_COMPACT);
++
++static_assert(MOE_SPAN_RING_CAP >= MOE_SPAN_RING_MAX,
++              "MOE_SPAN_RING_CAP must hold uniform ring");
++static_assert(MOE_SPAN_RING_SPLIT_LARGE * 4 + MOE_SPAN_RING_SPLIT_COMPACT <= MOE_SPAN_RING_MAX * 4,
++              "split two-tier span ring must fit within the 32 * full_span pinned budget");
++static_assert(MOE_SPAN_RING_UNSPLIT_LARGE * 4 + MOE_SPAN_RING_UNSPLIT_COMPACT <= MOE_SPAN_RING_MAX * 4,
++              "unsplit two-tier span ring must fit within the 32 * full_span pinned budget");
++
++// Total pinned-byte budget ceiling (`32 * full_alloc`, saturating on overflow).
++static inline size_t moe_span_ring_budget_bytes_plan(size_t full_alloc) {
++    if (full_alloc == 0) { return 0; }
++    const size_t max_sz = std::numeric_limits<size_t>::max();
++    if (full_alloc > max_sz / (size_t) MOE_SPAN_RING_MAX) { return max_sz; }
++    return full_alloc * (size_t) MOE_SPAN_RING_MAX;
++}
++
++// Classify an allocated entry's physical tier strictly from its actual `raw_bytes` against `compact_alloc`.
++static inline bool moe_span_ring_reclassify_compact_plan(
++        size_t raw_bytes, size_t compact_alloc, bool two_tier) {
++    return two_tier && compact_alloc > 0 && raw_bytes > 0 && raw_bytes <= compact_alloc;
++}
++
++// Verify whether (re)allocating an entry from `cur_entry_raw_bytes` to `want_bytes` keeps the ring's
++// total pinned bytes within `32 * full_alloc`.  Shrinking or same-size reuse never increases pinned RAM.
++static inline bool moe_span_ring_budget_allows_plan(
++        size_t total_raw_bytes, size_t cur_entry_raw_bytes, size_t want_bytes, size_t full_alloc) {
++    if (want_bytes <= cur_entry_raw_bytes) { return true; }
++    const size_t budget = moe_span_ring_budget_bytes_plan(full_alloc);
++    if (budget == 0) { return false; }
++    const size_t net_add = want_bytes - cur_entry_raw_bytes;
++    return total_raw_bytes <= budget && net_add <= budget - total_raw_bytes;
++}
++
++// Two-tier growth gate: enforces both the <= 128 unit cap (`n_large * 4 + n_compact <= 32 * 4`),
++// the per-tier cap (`lo_large_cap` / `lo_compact_cap`), AND the exact `<= 32 * full_alloc` byte ceiling.
++static inline bool moe_span_ring_can_grow_tier_plan(
++        int used, int n_large, int n_compact, int lo_large_cap, int lo_compact_cap,
++        bool grow_compact, size_t total_raw_bytes, size_t want_bytes, size_t full_alloc) {
++    if (used < 0 || used >= MOE_SPAN_RING_CAP) { return false; }
++    if (n_large < 0 || n_compact < 0) { return false; }
++    const int add_units = grow_compact ? 1 : 4;
++    if (n_large * 4 + n_compact + add_units > MOE_SPAN_RING_MAX * 4) { return false; }
++    if (grow_compact) {
++        if (n_compact >= lo_compact_cap) { return false; }
++    } else {
++        if (n_large >= lo_large_cap) { return false; }
++    }
++    return moe_span_ring_budget_allows_plan(total_raw_bytes, 0, want_bytes, full_alloc);
++}
++
++// Allow promoting an idle compact entry to large ONLY when a model reload filled all `MOE_SPAN_RING_CAP`
++// slots with smaller buffers (`n_large < lo_large_cap`) and total pinned bytes stay <= `32 * full_alloc`.
++static inline bool moe_span_ring_can_promote_compact_plan(
++        int n_large, int lo_large_cap, size_t total_raw_bytes,
++        size_t cur_raw_bytes, size_t want_bytes, size_t full_alloc) {
++    if (n_large < 0 || n_large >= lo_large_cap) { return false; }
++    return moe_span_ring_budget_allows_plan(total_raw_bytes, cur_raw_bytes, want_bytes, full_alloc);
++}
