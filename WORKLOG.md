@@ -16,6 +16,30 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261224.006 (r623) -- release actions: tag/push, fork refresh, PR #624 commented and closed; container publish on the radiance worker owed
+
+**Release.**  `release.json` records `v20-6a72ead81-r623` (base `6a72ead81`, 20 official + 1 temporary = 21 default
+blocks, tree `099216eaa4720b28f0ccb8eb922aa979c7df0688`, derived tip `197522eae`).  Release commit
+`789221b78a3d366d34f34ba70b36f4fbb8d6b56b` on `main` tagged annotated `v20-6a72ead81-r623` (tag object
+`7752d5f0bc20ddb6e4b68313aa149dc661d4bb3f`) and pushed to `origin main` + tag.  Tag-triggered `Release patch set`
+run `51590296174` completed `success`; the two `Validate delivery set` runs (`51590296325` tag, `51590291248` main)
+were `in_progress` at record time.
+
+**Fork refresh.**  `scripts/fork-refresh.sh --push --yes`: strict 21/21 apply at base `6a72ead81`, tree
+`099216eaa4720b28f0ccb8eb922aa979c7df0688` match, applied tip `197522eae` == `release.json.tip`, force-with-lease
+push to `git@github.com:stew675/llama.cpp.git` at `197522eae8f1936832b29d87fa432398d26f4fff` (`gh api
+repos/stew675/llama.cpp/branches/rdna-boosts` reads the same SHA and tree `099216eaa4720b28f0ccb8eb922aa979c7df0688`).
+
+**PR close-out.**  Comment posted to PR #624 (issue comment `8033747029`) with the integration notes, the two
+adaptations (hub-header comment churn dropped, offline planner test added), the claim check (Chinese fix reproduced,
+English/code tradeoff quantified, Han-CJK scope limitation) and the Linux/cross-arch validation; the PR was closed
+as promoted on the delivery repo.
+
+**Containers (owed).**  `scripts/build-containers.sh --verify-only` run after the tag reported the r623 tags
+`MISSING` (`3 missing, 0 stale, 0 module-coverage, 3/6 present`); the off-host radiance worker watcher polls every
+~10 min and had not yet built this tag.  No full container build was run on the primary box; `--verify-only` remains
+owed once the worker reports the image pushed.
+
 ## 261224.005 (r623) -- PR #624 accepted and folded (blocks `0012` + `0013` + `0017` + `0019`): script-balanced multilingual `--spec-draft-mtp-vocab` subset; release `v20-6a72ead81-r623` prepared (not tagged/pushed)
 
 **Assessment (PR #624, `@zhq445078388`, base r617, folded on the r622 tree).**  Mechanism sound and claims substantially
