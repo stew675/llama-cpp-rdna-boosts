@@ -1,0 +1,855 @@
+From 5b3903baacc7de8c5225c007c32ebdd2e6ae5767 Mon Sep 17 00:00:00 2001
+From: yikuaier <445078388@qq.com>
+Date: Wed, 23 Dec 2026 18:49:27 +0800
+Subject: [PATCH] mtp: balance --spec-draft-mtp-vocab across scripts for
+ multilingual vocabs (M4-C2)
+
+The --spec-draft-mtp-vocab N row subset used a plain "id < N" prefix, which on a multilingual BPE
+vocabulary (ASCII/Latin merges at low ids, CJK at high ids) starves CJK and trips the drafter's
+1/8 out-of-subset fallback latch on Chinese requests.  Classify each decoded piece into
+ASCII/Latin, CJK and Other buckets, reserve special and byte/single-byte tokens, and water-fill
+the remaining N budget across the script buckets in ascending token-id order.  Vocabularies with
+no CJK tokens (and LLAMA_MTP_VOCAB_BALANCED=0) degrade exactly to the legacy prefix rule; the
+cache is keyed by (n_keep, balanced, buft).
+
+Faster table construction (identical selected ids and copied row bytes):
+- gather scattered rows through one ggml_backend_tensor_get_n() above a handful of contiguous
+  runs (one stream + one sync instead of one host round-trip per selected row);
+- read only the first n_keep d2t entries, reserve ids/rows per arm instead of n_vocab;
+- the no-CJK fallback and prefix path no longer allocate a vocabulary-sized bitmap or re-scan
+  the prefix.
+---
+ common/arg.cpp                 |  11 +-
+ common/common.h                |   2 +-
+ include/llama.h                |   2 +-
+ src/llama-model.cpp            |  97 +++++++--
+ src/llama-mtp-vocab-plan.h     | 355 +++++++++++++++++++++++++++++++++
+ tests/test-mtp-draft-vocab.cpp | 128 +++++++++---
+ tools/cli/README.md            |   2 +-
+ tools/server/README.md         |   2 +-
+ 8 files changed, 547 insertions(+), 52 deletions(-)
+ create mode 100644 src/llama-mtp-vocab-plan.h
+
+diff --git a/common/arg.cpp b/common/arg.cpp
+index ed75be809..9221f175a 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -4736,11 +4736,12 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MAX"));
+     add_opt(common_arg(
+         {"--spec-draft-mtp-vocab"}, "N",
+-        string_format("MTP drafts only: score the draft with the LM-head rows of token ids < N plus the "
+-                      "control/user-defined ids, then scatter into the full-vocabulary row of -inf "
+-                      "(default: %d = the full head; a file that carries a d2t table already trims its own "
+-                      "head). Only the DRAFT changes - the target still verifies the full vocabulary, so it "
+-                      "can lose a proposal but never accept a different token. It pays when "
++        string_format("MTP drafts only: score the draft with a script-balanced subset of up to N LM-head rows "
++                      "(ASCII/Latin, CJK, and other scripts in merge order, plus control/user-defined/byte tokens; "
++                      "LLAMA_MTP_VOCAB_BALANCED=0 selects the legacy token ids < N prefix), then scatter into the "
++                      "full-vocabulary row of -inf (default: %d = the full head; a file that carries a d2t table "
++                      "already trims its own head). Only the DRAFT changes - the target still verifies the full "
++                      "vocabulary, so it can lose a proposal but never accept a different token. It pays when "
+                       "N * n_devices < the head's row count (measured +1.4%% on the dense 27B at 2 devices, "
+                       "-2.2%% at 3), so the default is off. A request whose recent text is 1/8 or more outside the "
+                       "subset drafts with the full head instead, latched for that request "
+diff --git a/common/common.h b/common/common.h
+index 6d12f435a..80bdc611a 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -388,7 +388,7 @@ struct common_params_speculative_draft {
+     bool cache_type_k_set = false;
+     bool cache_type_v_set = false;
+ 
+-    // MTP only: draft over token ids < N plus control tokens (0 = full vocabulary)
++    // MTP only: draft over a balanced subset of N rows (or legacy id < N with LLAMA_MTP_VOCAB_BALANCED=0; 0 = full vocabulary)
+     int32_t mtp_vocab = 0;
+ 
+     // MTP only (`--spec-draft-kv-window`): the draft context's KV window in CELLS per sequence.
+diff --git a/include/llama.h b/include/llama.h
+index e0edd25a0..8dddf644a 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -448,7 +448,7 @@ extern "C" {
+         uint32_t n_outputs_max_per_seq; // max outputs per sequence (0 = n_outputs_max)
+         int32_t  n_threads;             // number of threads to use for generation
+         int32_t  n_threads_batch;       // number of threads to use for batch processing
+-        int32_t  mtp_draft_vocab;       // MTP contexts only: draft over token ids < N plus control tokens (0 = full vocabulary) [EXPERIMENTAL]
++        int32_t  mtp_draft_vocab;       // MTP contexts only: draft over a balanced subset of N rows (or legacy id < N with LLAMA_MTP_VOCAB_BALANCED=0; 0 = full vocabulary) [EXPERIMENTAL]
+ 
+         enum llama_context_type      ctx_type;          // set the context type (e.g. MTP)
+         enum llama_rope_scaling_type rope_scaling_type; // RoPE scaling type, from `enum llama_rope_scaling_type`
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index f9b1501b4..90ae0da98 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -7,6 +7,7 @@
+ #include "llama-mmap.h"
+ #include "llama-cparams.h"
+ #include "llama-model-loader.h"
++#include "llama-mtp-vocab-plan.h"
+ 
+ #include "llama-kv-cache.h"
+ #include "llama-kv-cache-iswa.h"
+@@ -1778,9 +1779,9 @@ struct llama_model::impl {
+ 
+     std::vector<float> tensor_split_owned;
+ 
+-    // MTP draft vocabulary subsets by (n_keep, buffer type), alive while a context holds one
++    // MTP draft vocabulary subsets by (n_keep, balanced, buffer type), alive while a context holds one
+     std::mutex mtp_draft_mutex;
+-    std::map<std::pair<int32_t, ggml_backend_buffer_type_t>, std::weak_ptr<const llama_mtp_draft_vocab>> mtp_draft_cache;
++    std::map<std::pair<std::pair<int32_t, bool>, ggml_backend_buffer_type_t>, std::weak_ptr<const llama_mtp_draft_vocab>> mtp_draft_cache;
+ };
+ 
+ bool llama_prec_policy::apply(ggml_tensor * res, const ggml_tensor * w) const {
+@@ -3809,6 +3810,9 @@ std::shared_ptr<const llama_mtp_draft_vocab> llama_model::mtp_draft_vocab_get(in
+ 
+     const ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(out->buffer);
+ 
++    const char * e_bal = getenv("LLAMA_MTP_VOCAB_BALANCED");
++    const bool use_balanced = (e_bal == nullptr || atoi(e_bal) != 0);
++
+     // the lock covers the build, so that contexts created at the same time with the same n_keep share one subset
+     std::lock_guard<std::mutex> lock(pimpl->mtp_draft_mutex);
+ 
+@@ -3816,21 +3820,22 @@ std::shared_ptr<const llama_mtp_draft_vocab> llama_model::mtp_draft_vocab_get(in
+     for (auto it = cache.begin(); it != cache.end(); ) {
+         it = it->second.expired() ? cache.erase(it) : std::next(it);
+     }
+-    const auto key = std::make_pair(n_keep, buft);
++    const auto key = std::make_pair(std::make_pair(n_keep, use_balanced), buft);
+     if (auto it = cache.find(key); it != cache.end()) {
+         return it->second.lock();
+     }
+ 
+     std::string why;
++    std::string mode_desc;
+     std::vector<int64_t> ids;      // the token id each selected row scatters to
+     std::vector<int64_t> rows;     // the HEAD ROW each selected row is copied from
+-    ids.reserve(n_vocab);
+-    rows.reserve(n_vocab);
+     if (d2t_trimmed) {
+         // the first n_keep DRAFT rows of the trimmed head, scattered to the token ids the table names.  A
+         // control/user-defined token is draftable on this arm only when the file's own draft rows contain it --
+         // the head has no row to copy otherwise (the census line says which arm ran).
+-        std::vector<int64_t> map((size_t) n_rows);
++        ids.reserve((size_t) n_keep);
++        rows.reserve((size_t) n_keep);
++        std::vector<int64_t> map((size_t) n_keep);
+         ggml_backend_tensor_get(d2t, map.data(), 0, map.size() * sizeof(int64_t));
+         for (int64_t r = 0; r < n_keep; ++r) {
+             ids.push_back(map[(size_t) r]);
+@@ -3840,17 +3845,48 @@ std::shared_ptr<const llama_mtp_draft_vocab> llama_model::mtp_draft_vocab_get(in
+             LLAMA_LOG_WARN("%s: mtp_draft_vocab = %d declined on a d2t-trimmed head: %s\n", __func__, n_keep, why.c_str());
+             return nullptr;
+         }
++        mode_desc = ", mapped through the file's d2t table";
+     } else {
+         if (!mtp_draft_vocab_ids_follow_merge_order(vocab, why)) {
+             LLAMA_LOG_ERROR("%s: mtp_draft_vocab = %d ignored: %s\n", __func__, n_keep, why.c_str());
+             return nullptr;
+         }
+-        for (int t = 0; t < n_vocab; ++t) {
+-            const int attr = (int) vocab.token_get_attr(t);
+-            if (t < n_keep || (attr & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED))) {
+-                ids.push_back(t);
+-                rows.push_back(t);
+-            }
++        llama_mtp_vocab_plan_params plan_params;
++        plan_params.balanced = use_balanced;
++        llama_mtp_vocab_plan_stats plan_stats;
++        char stack_buf[256];
++        std::string tmp_piece;
++        ids = llama_mtp_vocab_build_plan(
++            n_vocab,
++            n_keep,
++            [&](int32_t t) -> llama_mtp_vocab_token_info {
++                const int attr = (int) vocab.token_get_attr(t);
++                llama_mtp_vocab_token_info info;
++                info.is_special = (attr & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED)) != 0;
++                info.is_byte    = (attr & LLAMA_TOKEN_ATTR_BYTE) != 0;
++                info.is_unused  = (attr & LLAMA_TOKEN_ATTR_UNUSED) != 0;
++                if (!info.is_special && !info.is_unused) {
++                    int32_t len = vocab.token_to_piece(t, stack_buf, (int32_t) sizeof(stack_buf), 0, /*special=*/ true);
++                    if (len < 0) {
++                        tmp_piece.resize((size_t) (-len));
++                        len = vocab.token_to_piece(t, tmp_piece.data(), (int32_t) tmp_piece.size(), 0, /*special=*/ true);
++                        if (len > 0) {
++                            info.piece = std::string_view(tmp_piece.data(), (size_t) len);
++                        }
++                    } else if (len > 0) {
++                        info.piece = std::string_view(stack_buf, (size_t) len);
++                    }
++                }
++                return info;
++            },
++            plan_params,
++            &plan_stats);
++        rows = ids;
++        if (plan_stats.used_balanced) {
++            mode_desc = format(", balanced: ascii=%d cjk=%d other=%d fixed=%d",
++                    plan_stats.n_ascii, plan_stats.n_cjk, plan_stats.n_other, plan_stats.n_fixed);
++        } else {
++            mode_desc = ", prefix (id < N)";
+         }
+     }
+     const int64_t n_sel = (int64_t) ids.size();
+@@ -3859,13 +3895,36 @@ std::shared_ptr<const llama_mtp_draft_vocab> llama_model::mtp_draft_vocab_get(in
+     }
+     const size_t row_bytes = out->nb[1];
+     std::vector<uint8_t> host((size_t) n_sel * row_bytes);
+-    for (size_t j = 0; j < ids.size(); ) {
+-        size_t k = j;
+-        while (k + 1 < ids.size() && rows[k + 1] == rows[k] + 1) {
+-            k++;
++    // Count the contiguous row runs.  The legacy prefix rule is one run; the balanced planner scatters
++    // its rows over the whole vocabulary (one run per token), so above a handful of runs gather them
++    // in ONE ggml_backend_tensor_get_n: the CUDA/HIP buffer path enqueues every row copy on one stream
++    // and synchronises once instead of paying a host round-trip for every row.
++    size_t n_runs = 0;
++    for (size_t j = 0; j < rows.size(); ++j) {
++        if (j == 0 || rows[j] != rows[j - 1] + 1) {
++            n_runs++;
++        }
++    }
++    if (n_runs <= 8) {
++        for (size_t j = 0; j < ids.size(); ) {
++            size_t k = j;
++            while (k + 1 < ids.size() && rows[k + 1] == rows[k] + 1) {
++                k++;
++            }
++            ggml_backend_tensor_get(out, host.data() + j * row_bytes, (size_t) rows[j] * row_bytes, (k - j + 1) * row_bytes);
++            j = k + 1;
++        }
++    } else {
++        const size_t n_sel_size = rows.size();
++        std::vector<const ggml_tensor *> t_ptrs(n_sel_size, out);
++        std::vector<size_t> offsets(n_sel_size);
++        std::vector<size_t> sizes(n_sel_size, row_bytes);
++        std::vector<size_t> data_offsets(n_sel_size);
++        for (size_t j = 0; j < n_sel_size; ++j) {
++            offsets[j]      = (size_t) rows[j] * row_bytes;
++            data_offsets[j] = j * row_bytes;
+         }
+-        ggml_backend_tensor_get(out, host.data() + j * row_bytes, (size_t) rows[j] * row_bytes, (k - j + 1) * row_bytes);
+-        j = k + 1;
++        ggml_backend_tensor_get_n(t_ptrs.data(), host.data(), offsets.data(), sizes.data(), data_offsets.data(), n_sel_size);
+     }
+ 
+     auto res = std::make_shared<llama_mtp_draft_vocab>();
+@@ -3895,7 +3954,7 @@ std::shared_ptr<const llama_mtp_draft_vocab> llama_model::mtp_draft_vocab_get(in
+     LLAMA_LOG_INFO("%s: mtp_draft_vocab = %d: MTP draft head uses %lld of %lld rows (%.2f MiB of %s, %s)%s\n", __func__, n_keep,
+                    (long long) n_sel, (long long) n_rows, (double) (n_sel * row_bytes) / 1048576.0, ggml_type_name(out->type),
+                    ggml_backend_buft_name(buft),
+-                   d2t_trimmed ? ", mapped through the file's d2t table" : "");
++                   mode_desc.c_str());
+ 
+     cache[key] = res;
+     return res;
+diff --git a/src/llama-mtp-vocab-plan.h b/src/llama-mtp-vocab-plan.h
+new file mode 100644
+index 000000000..be4e14fba
+--- /dev/null
++++ b/src/llama-mtp-vocab-plan.h
+@@ -0,0 +1,355 @@
++#pragma once
++
++// Standalone, dependency-free planner for `--spec-draft-mtp-vocab N`.
++//
++// Multilingual BPE vocabularies (such as Qwen3/Qwen3.8) place ASCII/Latin merges
++// at low token IDs and CJK/other scripts at much higher token IDs. A naive
++// `id < N` prefix cutoff starves CJK almost completely and forces the drafter's
++// 1/8 out-of-subset fallback latch to fire on every Chinese request.
++//
++// This header classifies each decoded UTF-8 token piece into script buckets
++// (ASCII/Latin, CJK, Other) and allocates the budget across them in BPE/ID
++// order with slack redistribution. If a vocabulary has no CJK tokens (or when
++// balanced mode is disabled), it degrades identically to the legacy prefix rule
++// (`id < N` plus control/user-defined tokens).
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <string_view>
++#include <vector>
++
++enum llama_mtp_vocab_script : uint8_t {
++    LLAMA_MTP_SCRIPT_ASCII = 0,
++    LLAMA_MTP_SCRIPT_CJK   = 1,
++    LLAMA_MTP_SCRIPT_OTHER = 2,
++};
++
++struct llama_mtp_vocab_token_info {
++    std::string_view piece;
++    bool is_special = false; // LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED
++    bool is_byte    = false; // LLAMA_TOKEN_ATTR_BYTE
++    bool is_unused  = false; // LLAMA_TOKEN_ATTR_UNUSED
++};
++
++struct llama_mtp_vocab_plan_params {
++    int32_t w_ascii  = 50;
++    int32_t w_cjk    = 45;
++    int32_t w_other  = 5;
++    bool    balanced = true;
++};
++
++struct llama_mtp_vocab_plan_stats {
++    bool    used_balanced = false;
++    int32_t n_fixed       = 0;
++    int32_t n_ascii       = 0;
++    int32_t n_cjk         = 0;
++    int32_t n_other       = 0;
++    int32_t total_ascii   = 0;
++    int32_t total_cjk     = 0;
++    int32_t total_other   = 0;
++};
++
++inline bool llama_mtp_vocab_is_cjk(uint32_t cp) {
++    return (cp >= 0x3000u  && cp <= 0x303Fu)  || // CJK Symbols and Punctuation
++           (cp >= 0x3400u  && cp <= 0x4DBFu)  || // CJK Unified Ideographs Extension A
++           (cp >= 0x4E00u  && cp <= 0x9FFFu)  || // CJK Unified Ideographs
++           (cp >= 0xF900u  && cp <= 0xFAFFu)  || // CJK Compatibility Ideographs
++           (cp >= 0xFF00u  && cp <= 0xFFEFu)  || // Halfwidth and Fullwidth Forms
++           (cp >= 0x20000u && cp <= 0x2CEAFu) || // CJK Unified Ideographs Extensions B-E
++           (cp >= 0x2CEB0u && cp <= 0x2EBEFu) || // CJK Unified Ideographs Extension F
++           (cp >= 0x30000u && cp <= 0x3134Fu);   // CJK Unified Ideographs Extension G
++}
++
++inline bool llama_mtp_vocab_is_latin_or_ascii(uint32_t cp) {
++    return cp <= 0x024Fu ||                      // ASCII + Latin-1 Supplement + Latin Extended-A/B
++           (cp >= 0x2000u && cp <= 0x206Fu);     // General Punctuation
++}
++
++// Strict UTF-8 decoder: advances pos and writes decoded codepoint.
++// Returns false on truncated, overlong, surrogate, or invalid byte sequences.
++inline bool llama_mtp_vocab_utf8_next(std::string_view s, size_t & pos, uint32_t & cp) {
++    if (pos >= s.size()) {
++        return false;
++    }
++    const uint8_t b0 = static_cast<uint8_t>(s[pos]);
++    if (b0 < 0x80u) {
++        cp = b0;
++        pos += 1;
++        return true;
++    }
++    if ((b0 & 0xE0u) == 0xC0u) {
++        if (pos + 2 > s.size()) {
++            return false;
++        }
++        const uint8_t b1 = static_cast<uint8_t>(s[pos + 1]);
++        if ((b1 & 0xC0u) != 0x80u) {
++            return false;
++        }
++        const uint32_t v = ((static_cast<uint32_t>(b0 & 0x1Fu)) << 6) |
++                           static_cast<uint32_t>(b1 & 0x3Fu);
++        if (v < 0x80u) {
++            return false;
++        }
++        cp = v;
++        pos += 2;
++        return true;
++    }
++    if ((b0 & 0xF0u) == 0xE0u) {
++        if (pos + 3 > s.size()) {
++            return false;
++        }
++        const uint8_t b1 = static_cast<uint8_t>(s[pos + 1]);
++        const uint8_t b2 = static_cast<uint8_t>(s[pos + 2]);
++        if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) {
++            return false;
++        }
++        const uint32_t v = ((static_cast<uint32_t>(b0 & 0x0Fu)) << 12) |
++                           ((static_cast<uint32_t>(b1 & 0x3Fu)) << 6)  |
++                           static_cast<uint32_t>(b2 & 0x3Fu);
++        if (v < 0x800u || (v >= 0xD800u && v <= 0xDFFFu)) {
++            return false;
++        }
++        cp = v;
++        pos += 3;
++        return true;
++    }
++    if ((b0 & 0xF8u) == 0xF0u) {
++        if (pos + 4 > s.size()) {
++            return false;
++        }
++        const uint8_t b1 = static_cast<uint8_t>(s[pos + 1]);
++        const uint8_t b2 = static_cast<uint8_t>(s[pos + 2]);
++        const uint8_t b3 = static_cast<uint8_t>(s[pos + 3]);
++        if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) {
++            return false;
++        }
++        const uint32_t v = ((static_cast<uint32_t>(b0 & 0x07u)) << 18) |
++                           ((static_cast<uint32_t>(b1 & 0x3Fu)) << 12) |
++                           ((static_cast<uint32_t>(b2 & 0x3Fu)) << 6)  |
++                           static_cast<uint32_t>(b3 & 0x3Fu);
++        if (v < 0x10000u || v > 0x10FFFFu) {
++            return false;
++        }
++        cp = v;
++        pos += 4;
++        return true;
++    }
++    return false;
++}
++
++inline llama_mtp_vocab_script llama_mtp_vocab_classify_utf8(std::string_view piece) {
++    if (piece.empty()) {
++        return LLAMA_MTP_SCRIPT_OTHER;
++    }
++    bool has_cjk   = false;
++    bool has_other = false;
++    size_t pos = 0;
++    while (pos < piece.size()) {
++        uint32_t cp = 0;
++        if (!llama_mtp_vocab_utf8_next(piece, pos, cp)) {
++            return LLAMA_MTP_SCRIPT_OTHER;
++        }
++        if (llama_mtp_vocab_is_cjk(cp)) {
++            has_cjk = true;
++        } else if (!llama_mtp_vocab_is_latin_or_ascii(cp)) {
++            has_other = true;
++        }
++    }
++    if (has_cjk) {
++        return LLAMA_MTP_SCRIPT_CJK;
++    }
++    if (has_other) {
++        return LLAMA_MTP_SCRIPT_OTHER;
++    }
++    return LLAMA_MTP_SCRIPT_ASCII;
++}
++
++// Select a deterministic, sorted, deduplicated list of token IDs.
++//
++// `get_info(int32_t token_id)` must return a `llama_mtp_vocab_token_info` whose
++// `piece` is valid for the duration of the call (used immediately for script
++// classification, never stored).
++//
++// Behavior:
++//   - If `!params.balanced`, all weights <= 0, or the vocabulary contains zero
++//     non-fixed CJK tokens: returns the legacy prefix `{id < n_keep} U special`.
++//   - Otherwise: reserves special tokens (CONTROL|USER_DEFINED; takes precedence
++//     over UNUSED so control tokens are never dropped), then byte/single-byte
++//     tokens, skips ordinary non-special UNUSED tokens, and water-fills the
++//     remaining budget across ASCII, CJK, and Other buckets in ascending
++//     token-ID (BPE merge) order.
++//     In balanced mode, the returned vector strictly satisfies size() <= n_keep.
++template <typename TokenInfoFn>
++inline std::vector<int64_t> llama_mtp_vocab_build_plan(
++        int32_t n_vocab,
++        int32_t n_keep,
++        TokenInfoFn && get_info,
++        const llama_mtp_vocab_plan_params & params = {},
++        llama_mtp_vocab_plan_stats * stats_out = nullptr) {
++    llama_mtp_vocab_plan_stats stats;
++    std::vector<int64_t> ids;
++
++    if (n_vocab <= 0 || n_keep <= 0) {
++        if (stats_out) {
++            *stats_out = stats;
++        }
++        return ids;
++    }
++    if (n_keep >= n_vocab) {
++        ids.reserve(static_cast<size_t>(n_vocab));
++        for (int32_t t = 0; t < n_vocab; ++t) {
++            ids.push_back(t);
++        }
++        if (stats_out) {
++            *stats_out = stats;
++        }
++        return ids;
++    }
++
++    const int32_t weights[3] = {
++        params.w_ascii > 0 ? params.w_ascii : 0,
++        params.w_cjk   > 0 ? params.w_cjk   : 0,
++        params.w_other > 0 ? params.w_other : 0,
++    };
++    const bool have_weights = (weights[0] + weights[1] + weights[2]) > 0;
++
++    if (!params.balanced || !have_weights) {
++        ids.reserve(static_cast<size_t>(n_keep) + 64);
++        for (int32_t t = 0; t < n_keep; ++t) {
++            ids.push_back(t);
++        }
++        for (int32_t t = n_keep; t < n_vocab; ++t) {
++            const llama_mtp_vocab_token_info info = get_info(t);
++            if (info.is_special) {
++                ids.push_back(t);
++            }
++        }
++        if (stats_out) {
++            *stats_out = stats;
++        }
++        return ids;
++    }
++
++    std::vector<int64_t> special_ids;
++    std::vector<int64_t> byte_ids;
++    std::vector<int64_t> buckets[3];
++
++    special_ids.reserve(64);
++    byte_ids.reserve(256);
++    for (int b = 0; b < 3; ++b) {
++        buckets[b].reserve(static_cast<size_t>(n_vocab) / 3);
++    }
++
++    for (int32_t t = 0; t < n_vocab; ++t) {
++        const llama_mtp_vocab_token_info info = get_info(t);
++        // Explicit precedence: is_special (CONTROL | USER_DEFINED) takes priority over
++        // is_unused so control/user-defined tokens are never dropped even if a
++        // tokenizer auto-tags them as CONTROL | UNUSED (e.g. text containing "unused").
++        // Ordinary non-special UNUSED tokens are skipped in balanced mode.
++        if (info.is_special) {
++            special_ids.push_back(t);
++            continue;
++        }
++        if (info.is_unused) {
++            continue;
++        }
++        if (info.is_byte || info.piece.size() == 1) {
++            byte_ids.push_back(t);
++            continue;
++        }
++        const llama_mtp_vocab_script sc = llama_mtp_vocab_classify_utf8(info.piece);
++        buckets[static_cast<size_t>(sc)].push_back(t);
++    }
++
++    stats.total_ascii = static_cast<int32_t>(buckets[LLAMA_MTP_SCRIPT_ASCII].size());
++    stats.total_cjk   = static_cast<int32_t>(buckets[LLAMA_MTP_SCRIPT_CJK].size());
++    stats.total_other = static_cast<int32_t>(buckets[LLAMA_MTP_SCRIPT_OTHER].size());
++
++    // Degrade identically to the legacy prefix rule when the vocab has no CJK tokens:
++    // {id < n_keep} U special, ascending.  special_ids is already ascending, so appending only the
++    // ones past the prefix preserves the exact order without a vocabulary-sized bitmap / second pass.
++    if (buckets[LLAMA_MTP_SCRIPT_CJK].empty()) {
++        ids.reserve(static_cast<size_t>(n_keep) + special_ids.size());
++        for (int32_t t = 0; t < n_keep; ++t) {
++            ids.push_back(t);
++        }
++        for (int64_t id : special_ids) {
++            if (id >= n_keep) {
++                ids.push_back(id);
++            }
++        }
++        stats.used_balanced = false;
++        if (stats_out) {
++            *stats_out = stats;
++        }
++        return ids;
++    }
++
++    stats.used_balanced = true;
++    ids.reserve(static_cast<size_t>(n_keep));
++
++    // Fixed tokens: prioritize control/user-defined, then byte/single-byte tokens.
++    int32_t budget = n_keep;
++    const size_t n_take_special = std::min(special_ids.size(), static_cast<size_t>(budget));
++    ids.insert(ids.end(), special_ids.begin(), special_ids.begin() + static_cast<ptrdiff_t>(n_take_special));
++    budget -= static_cast<int32_t>(n_take_special);
++
++    const size_t n_take_byte = std::min(byte_ids.size(), static_cast<size_t>(budget));
++    ids.insert(ids.end(), byte_ids.begin(), byte_ids.begin() + static_cast<ptrdiff_t>(n_take_byte));
++    budget -= static_cast<int32_t>(n_take_byte);
++
++    stats.n_fixed = static_cast<int32_t>(n_take_special + n_take_byte);
++
++    // Water-filling quota allocation across active script buckets.
++    size_t alloc[3] = { 0, 0, 0 };
++    while (budget > 0) {
++        int64_t w_sum = 0;
++        for (int b = 0; b < 3; ++b) {
++            if (weights[b] > 0 && alloc[b] < buckets[b].size()) {
++                w_sum += weights[b];
++            }
++        }
++        if (w_sum <= 0) {
++            break;
++        }
++        int32_t given = 0;
++        for (int b = 0; b < 3; ++b) {
++            if (weights[b] <= 0 || alloc[b] >= buckets[b].size()) {
++                continue;
++            }
++            const int64_t share = (static_cast<int64_t>(budget) * weights[b]) / w_sum;
++            const size_t avail = buckets[b].size() - alloc[b];
++            const size_t take = std::min(avail, static_cast<size_t>(share));
++            alloc[b] += take;
++            given += static_cast<int32_t>(take);
++        }
++        if (given == 0) {
++            // Rounding residual: hand out one slot per active bucket in deterministic order.
++            for (int b = 0; b < 3 && budget > 0; ++b) {
++                if (weights[b] > 0 && alloc[b] < buckets[b].size()) {
++                    alloc[b] += 1;
++                    budget -= 1;
++                    given += 1;
++                }
++            }
++            continue;
++        }
++        budget -= given;
++    }
++
++    for (int b = 0; b < 3; ++b) {
++        ids.insert(ids.end(), buckets[b].begin(), buckets[b].begin() + static_cast<ptrdiff_t>(alloc[b]));
++    }
++    stats.n_ascii = static_cast<int32_t>(alloc[LLAMA_MTP_SCRIPT_ASCII]);
++    stats.n_cjk   = static_cast<int32_t>(alloc[LLAMA_MTP_SCRIPT_CJK]);
++    stats.n_other = static_cast<int32_t>(alloc[LLAMA_MTP_SCRIPT_OTHER]);
++
++    std::sort(ids.begin(), ids.end());
++    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
++
++    if (stats_out) {
++        *stats_out = stats;
++    }
++    return ids;
++}
+diff --git a/tests/test-mtp-draft-vocab.cpp b/tests/test-mtp-draft-vocab.cpp
+index d06346570..2c3b70fa2 100644
+--- a/tests/test-mtp-draft-vocab.cpp
++++ b/tests/test-mtp-draft-vocab.cpp
+@@ -8,27 +8,65 @@
+ //
+ //   test-mtp-draft-vocab -m Qwen3.8-27B-UD-IQ4_XS.gguf -ngl 99
+ //
+-// A context with N > 0 must produce -inf exactly at the token ids outside {id < N} + control + user-defined tokens,
+-// and its finite logits must match those of a full-vocabulary context fed the same inputs. A context with N = 0 must
+-// produce finite logits everywhere.
++// A context with N > 0 must produce -inf exactly at the token ids outside the planned subset
++// (script-balanced by default via llama-mtp-vocab-plan.h, or legacy {id < N} + control + user-defined
++// when LLAMA_MTP_VOCAB_BALANCED=0), and its finite logits must match those of a full-vocabulary context
++// fed the same inputs. A context with N = 0 must produce finite logits everywhere.
+ 
+ #include "arg.h"
+ #include "common.h"
+ #include "llama.h"
+ 
+ #include "../src/llama-ext.h"
++#include "llama-mtp-vocab-plan.h"
+ 
+ #include <algorithm>
+ #include <atomic>
+ #include <clocale>
+ #include <cmath>
+ #include <cstdio>
++#include <cstdlib>
+ #include <memory>
+ #include <random>
+ #include <string>
++#include <string_view>
+ #include <thread>
+ #include <vector>
+ 
++struct scoped_env_override {
++    std::string name;
++    bool        had_prev = false;
++    std::string prev;
++
++    scoped_env_override(const char * key, const char * value) : name(key) {
++        if (const char * old = std::getenv(key)) {
++            had_prev = true;
++            prev     = old;
++        }
++        set(value);
++    }
++
++    ~scoped_env_override() {
++        set(had_prev ? prev.c_str() : nullptr);
++    }
++
++    scoped_env_override(const scoped_env_override &) = delete;
++    scoped_env_override & operator=(const scoped_env_override &) = delete;
++
++private:
++    void set(const char * value) const {
++#ifdef _WIN32
++        _putenv_s(name.c_str(), value ? value : "");
++#else
++        if (value) {
++            setenv(name.c_str(), value, 1);
++        } else {
++            unsetenv(name.c_str());
++        }
++#endif
++    }
++};
++
+ struct mtp_ctx {
+     int32_t        n_vocab_draft; // requested mtp_draft_vocab
+     llama_context_ptr ctx;
+@@ -51,15 +89,45 @@ static llama_context_ptr make_ctx(llama_model * model, int32_t n_vocab_draft) {
+ }
+ 
+ // true for the token ids a context with mtp_draft_vocab = n may draft
+-static std::vector<uint8_t> draft_mask(const llama_vocab * vocab, int32_t n) {
++static std::vector<uint8_t> draft_mask(const llama_vocab * vocab, int32_t n, bool balanced = true) {
+     const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+     std::vector<uint8_t> mask((size_t) n_vocab, 1);
+     if (n <= 0 || n >= n_vocab) {
+         return mask;
+     }
+-    for (int32_t t = 0; t < n_vocab; ++t) {
+-        const int attr = (int) llama_vocab_get_attr(vocab, t);
+-        mask[(size_t) t] = t < n || (attr & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED));
++    llama_mtp_vocab_plan_params plan_params;
++    plan_params.balanced = balanced;
++    char stack_buf[256];
++    std::string tmp_piece;
++    const std::vector<int64_t> ids = llama_mtp_vocab_build_plan(
++        n_vocab,
++        n,
++        [&](int32_t t) -> llama_mtp_vocab_token_info {
++            const int attr = (int) llama_vocab_get_attr(vocab, t);
++            llama_mtp_vocab_token_info info;
++            info.is_special = (attr & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED)) != 0;
++            info.is_byte    = (attr & LLAMA_TOKEN_ATTR_BYTE) != 0;
++            info.is_unused  = (attr & LLAMA_TOKEN_ATTR_UNUSED) != 0;
++            if (!info.is_special && !info.is_unused) {
++                int32_t len = llama_token_to_piece(vocab, t, stack_buf, (int32_t) sizeof(stack_buf), 0, /*special=*/ true);
++                if (len < 0) {
++                    tmp_piece.resize((size_t) (-len));
++                    len = llama_token_to_piece(vocab, t, tmp_piece.data(), (int32_t) tmp_piece.size(), 0, /*special=*/ true);
++                    if (len > 0) {
++                        info.piece = std::string_view(tmp_piece.data(), (size_t) len);
++                    }
++                } else if (len > 0) {
++                    info.piece = std::string_view(stack_buf, (size_t) len);
++                }
++            }
++            return info;
++        },
++        plan_params);
++    mask.assign((size_t) n_vocab, 0);
++    for (int64_t id : ids) {
++        if (id >= 0 && id < n_vocab) {
++            mask[(size_t) id] = 1;
++        }
+     }
+     return mask;
+ }
+@@ -141,7 +209,8 @@ static bool check_logits(const std::string & label, const std::vector<float> & l
+ }
+ 
+ // decode the same inputs, interleaved, in every context plus a full-vocabulary reference context, and check each
+-static bool run_interleaved(llama_model * model, const std::string & name, std::vector<mtp_ctx> & ctxs, int n_steps) {
++static bool run_interleaved(llama_model * model, const std::string & name, std::vector<mtp_ctx> & ctxs, int n_steps,
++        bool balanced = true) {
+     const llama_vocab * vocab = llama_model_get_vocab(model);
+     bool ok = true;
+     for (int step = 0; step < n_steps; ++step) {
+@@ -159,8 +228,9 @@ static bool run_interleaved(llama_model * model, const std::string & name, std::
+         }
+         for (size_t i = 0; i < ctxs.size(); ++i) {
+             const std::string label = name + " step " + std::to_string(step) + " ctx " + std::string(1, char('A' + i)) +
+-                                      " (N=" + std::to_string(ctxs[i].n_vocab_draft) + ")";
+-            ok &= check_logits(label, logits[i], draft_mask(vocab, ctxs[i].n_vocab_draft),
++                                      " (N=" + std::to_string(ctxs[i].n_vocab_draft) +
++                                      (balanced ? ", bal" : ", leg") + ")";
++            ok &= check_logits(label, logits[i], draft_mask(vocab, ctxs[i].n_vocab_draft, balanced),
+                                ref && ctxs[i].n_vocab_draft != 0 ? *ref : std::vector<float>());
+         }
+     }
+@@ -168,7 +238,7 @@ static bool run_interleaved(llama_model * model, const std::string & name, std::
+ }
+ 
+ // create contexts one after the other, in the given order, then decode them interleaved
+-static bool test_sequential(llama_model * model, const std::vector<int32_t> & ns, bool add_ref) {
++static bool test_sequential(llama_model * model, const std::vector<int32_t> & ns, bool add_ref, bool balanced = true) {
+     std::string name;
+     std::vector<mtp_ctx> ctxs;
+     for (int32_t n : ns) {
+@@ -179,12 +249,12 @@ static bool test_sequential(llama_model * model, const std::vector<int32_t> & ns
+             return false;
+         }
+     }
+-    name = "create " + name;
++    name = (balanced ? "create " : "create [legacy] ") + name;
+     if (add_ref) {
+         ctxs.push_back({ 0, make_ctx(model, 0) });
+     }
+     fprintf(stderr, "%s:\n", name.c_str());
+-    return run_interleaved(model, name, ctxs, 3);
++    return run_interleaved(model, name, ctxs, 3, balanced);
+ }
+ 
+ // create two contexts from two threads at the same time, then decode them interleaved
+@@ -211,11 +281,11 @@ static bool test_concurrent(llama_model * model, int32_t n1, int32_t n2) {
+ // The membership API and the full-head switch are what the MTP drafter's per-request fallback rides on: membership
+ // must be the ids the subset's rows really scatter to, and the switch must score the full head and then restore the
+ // subset's logits exactly.
+-static bool test_membership_and_full(llama_model * model, int32_t n1) {
++static bool test_membership_and_full(llama_model * model, int32_t n1, bool balanced = true) {
+     const llama_vocab * vocab = llama_model_get_vocab(model);
+     const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+-    const std::vector<uint8_t> mask = draft_mask(vocab, n1);
+-    fprintf(stderr, "membership + full-head switch, N = %d\n", n1);
++    const std::vector<uint8_t> mask = draft_mask(vocab, n1, balanced);
++    fprintf(stderr, "membership + full-head switch (%s), N = %d\n", balanced ? "balanced" : "legacy", n1);
+ 
+     llama_context_ptr ctx_full = make_ctx(model, 0);
+     llama_context_ptr ctx_sub  = make_ctx(model, n1);
+@@ -291,14 +361,24 @@ int main(int argc, char ** argv) {
+     const int32_t n2 = std::min(32768, n_vocab / 4);
+ 
+     bool ok = true;
+-    ok &= test_sequential(model.get(), { n1, 0 },  false); // A = N then B = 0
+-    ok &= test_sequential(model.get(), { 0, n1 },  false); // A = 0 then B = N
+-    ok &= test_sequential(model.get(), { n1, n2 }, true);  // A = N1 then B = N2
+-    ok &= test_sequential(model.get(), { n2, n2 }, true);  // two contexts with the same N
+-    ok &= test_concurrent(model.get(), n1, n2);            // simultaneous creation
+-    ok &= test_membership_and_full(model.get(), n1);       // membership + the full-head switch
+-    // a subset freed with its last context and requested again
+-    ok &= test_sequential(model.get(), { n2 }, true);
++    {
++        // default balanced mode (explicitly set so ambient env cannot skew the arm)
++        scoped_env_override env_bal("LLAMA_MTP_VOCAB_BALANCED", "1");
++        ok &= test_sequential(model.get(), { n1, 0 },  false, true); // A = N then B = 0
++        ok &= test_sequential(model.get(), { 0, n1 },  false, true); // A = 0 then B = N
++        ok &= test_sequential(model.get(), { n1, n2 }, true,  true); // A = N1 then B = N2
++        ok &= test_sequential(model.get(), { n2, n2 }, true,  true); // two contexts with the same N
++        ok &= test_concurrent(model.get(), n1, n2);                  // simultaneous creation
++        ok &= test_membership_and_full(model.get(), n1, true);       // membership + the full-head switch
++        // a subset freed with its last context and requested again
++        ok &= test_sequential(model.get(), { n2 }, true, true);
++    }
++    {
++        // explicit legacy prefix arm (LLAMA_MTP_VOCAB_BALANCED=0)
++        scoped_env_override env_leg("LLAMA_MTP_VOCAB_BALANCED", "0");
++        ok &= test_sequential(model.get(), { n1, 0 }, false, false);
++        ok &= test_membership_and_full(model.get(), n1, false);
++    }
+ 
+     fprintf(stderr, "%s\n", ok ? "PASS" : "FAIL");
+     return ok ? 0 : 1;
+diff --git a/tools/cli/README.md b/tools/cli/README.md
+index f91dc94a2..c7dc06fa4 100644
+--- a/tools/cli/README.md
++++ b/tools/cli/README.md
+@@ -213,7 +213,7 @@
+ | `--spec-draft-cpu-moe, -cmoed, --cpu-moe-draft` | keep all Mixture of Experts (MoE) weights in the CPU for the draft model<br/>(env: LLAMA_ARG_SPEC_DRAFT_CPU_MOE) |
+ | `--spec-draft-n-cpu-moe, --spec-draft-ncmoe, -ncmoed, --n-cpu-moe-draft N` | keep the Mixture of Experts (MoE) weights of the LAST N trunk layers in the CPU for the draft model<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_CPU_MOE) |
+ | `--spec-draft-n-max N` | number of tokens to draft for speculative decoding (default: 3, max: 15)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_MAX) |
+-| `--spec-draft-mtp-vocab N` | MTP drafts only: score the draft with the LM-head rows of token ids < N plus the control/user-defined ids, then scatter into the full-vocabulary row of -inf (default: 0 = the full head; a file that carries a d2t table already trims its own head). Only the DRAFT changes - the target still verifies the full vocabulary, so it can lose a proposal but never accept a different token. It pays when N * n_devices < the head's row count (measured +1.4% on the dense 27B at 2 devices, -2.2% at 3), so the default is off. A request whose recent text is 1/8 or more outside the subset drafts with the full head instead, latched for that request (LLAMA_MTP_VOCAB_FALLBACK=0: off).<br/>(env: LLAMA_ARG_SPEC_DRAFT_MTP_VOCAB) |
++| `--spec-draft-mtp-vocab N` | MTP drafts only: score the draft with a script-balanced subset of up to N LM-head rows (ASCII/Latin, CJK, and other scripts in merge order, plus control/user-defined/byte tokens; LLAMA_MTP_VOCAB_BALANCED=0 selects the legacy token ids < N prefix), then scatter into the full-vocabulary row of -inf (default: 0 = the full head; a file that carries a d2t table already trims its own head). Only the DRAFT changes - the target still verifies the full vocabulary, so it can lose a proposal but never accept a different token. It pays when N * n_devices < the head's row count (measured +1.4% on the dense 27B at 2 devices, -2.2% at 3), so the default is off. A request whose recent text is 1/8 or more outside the subset drafts with the full head instead, latched for that request (LLAMA_MTP_VOCAB_FALLBACK=0: off).<br/>(env: LLAMA_ARG_SPEC_DRAFT_MTP_VOCAB) |
+ | `--spec-draft-n-min N` | minimum number of draft tokens to use for speculative decoding (default: 0)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_MIN) |
+ | `--spec-draft-n-ubatch N` | physical maximum batch size of the draft context, use a smaller value to spare VRAM (default: 0 - same as --n-ubatch)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_UBATCH) |
+ | `--spec-draft-kv-window [auto\|N]` | MTP only: the draft context's own KV window, in cells per sequence -- 'auto', '0' (a full `-c` draft cache, the DEFAULT), or N cells (default: 0).  The draft context carries a KV of its own, sized `-c` (one draft layer: 256 MiB of a 27B at `-c 65536`, 1 GiB at `-c 262144`), although the drafter only reads its recent prefix; a window makes it a ring instead.  This is an APPROXIMATION the target verifies: a truncated draft is a slower run, never a wrong answer.  'auto' is THE CAP OR NOTHING -- 65536 cells, or no window at all when 65536 would not leave a batch of room below every sequence's own context.  OFF by default since r247: a window the request outgrows costs draft acceptance AND a per-step cost past the ring wrap (measured -9.7 % of MTP decode on a tensor split at 105k tokens; benchmarks/mtp-draft-window-depth.md), so 'auto' and N are a conscious opt-in.  Formerly the LLAMA_SPEC_DRAFT_WINDOW env var<br/>(env: LLAMA_ARG_SPEC_DRAFT_KV_WINDOW) |
+diff --git a/tools/server/README.md b/tools/server/README.md
+index fab969f19..3139580fa 100644
+--- a/tools/server/README.md
++++ b/tools/server/README.md
+@@ -288,7 +288,7 @@ For the full list of features, please refer to [server's changelog](https://gith
+ | `--spec-draft-cpu-moe, -cmoed, --cpu-moe-draft` | keep all Mixture of Experts (MoE) weights in the CPU for the draft model<br/>(env: LLAMA_ARG_SPEC_DRAFT_CPU_MOE) |
+ | `--spec-draft-n-cpu-moe, --spec-draft-ncmoe, -ncmoed, --n-cpu-moe-draft N` | keep the Mixture of Experts (MoE) weights of the LAST N trunk layers in the CPU for the draft model<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_CPU_MOE) |
+ | `--spec-draft-n-max N` | number of tokens to draft for speculative decoding (default: 3, max: 15)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_MAX) |
+-| `--spec-draft-mtp-vocab N` | MTP drafts only: score the draft with the LM-head rows of token ids < N plus the control/user-defined ids, then scatter into the full-vocabulary row of -inf (default: 0 = the full head; a file that carries a d2t table already trims its own head). Only the DRAFT changes - the target still verifies the full vocabulary, so it can lose a proposal but never accept a different token. It pays when N * n_devices < the head's row count (measured +1.4% on the dense 27B at 2 devices, -2.2% at 3), so the default is off. A request whose recent text is 1/8 or more outside the subset drafts with the full head instead, latched for that request (LLAMA_MTP_VOCAB_FALLBACK=0: off).<br/>(env: LLAMA_ARG_SPEC_DRAFT_MTP_VOCAB) |
++| `--spec-draft-mtp-vocab N` | MTP drafts only: score the draft with a script-balanced subset of up to N LM-head rows (ASCII/Latin, CJK, and other scripts in merge order, plus control/user-defined/byte tokens; LLAMA_MTP_VOCAB_BALANCED=0 selects the legacy token ids < N prefix), then scatter into the full-vocabulary row of -inf (default: 0 = the full head; a file that carries a d2t table already trims its own head). Only the DRAFT changes - the target still verifies the full vocabulary, so it can lose a proposal but never accept a different token. It pays when N * n_devices < the head's row count (measured +1.4% on the dense 27B at 2 devices, -2.2% at 3), so the default is off. A request whose recent text is 1/8 or more outside the subset drafts with the full head instead, latched for that request (LLAMA_MTP_VOCAB_FALLBACK=0: off).<br/>(env: LLAMA_ARG_SPEC_DRAFT_MTP_VOCAB) |
+ | `--spec-draft-n-min N` | minimum number of draft tokens to use for speculative decoding (default: 0)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_MIN) |
+ | `--spec-draft-n-ubatch N` | physical maximum batch size of the draft context, use a smaller value to spare VRAM (default: 0 - same as --n-ubatch)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_UBATCH) |
+ | `--spec-draft-kv-window [auto\|N]` | MTP only: the draft context's own KV window, in cells per sequence -- 'auto', '0' (a full `-c` draft cache, the DEFAULT), or N cells (default: 0).  The draft context carries a KV of its own, sized `-c` (one draft layer: 256 MiB of a 27B at `-c 65536`, 1 GiB at `-c 262144`), although the drafter only reads its recent prefix; a window makes it a ring instead.  This is an APPROXIMATION the target verifies: a truncated draft is a slower run, never a wrong answer.  'auto' is THE CAP OR NOTHING -- 65536 cells, or no window at all when 65536 would not leave a batch of room below every sequence's own context.  OFF by default since r247: a window the request outgrows costs draft acceptance AND a per-step cost past the ring wrap (measured -9.7 % of MTP decode on a tensor split at 105k tokens; benchmarks/mtp-draft-window-depth.md), so 'auto' and N are a conscious opt-in.  Formerly the LLAMA_SPEC_DRAFT_WINDOW env var<br/>(env: LLAMA_ARG_SPEC_DRAFT_KV_WINDOW) |
+-- 
+2.55.0.windows.5
+
