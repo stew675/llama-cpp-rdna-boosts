@@ -1,0 +1,169 @@
+From 8568f095d26e9ba790ce70a3e55cd5cf2d8c7856 Mon Sep 17 00:00:00 2001
+From: yikuaier <445078388@qq.com>
+Date: Thu, 24 Dec 2026 01:45:27 +0800
+Subject: [PATCH 4/4] ggml-cuda : reset preflight state on empty-table model
+ teardown
+
+Assisted-by: Gemini Helium
+---
+ ggml/src/ggml-cuda/ggml-cuda.cu        |  2 +-
+ ggml/src/ggml-cuda/moe-expert-cache.cu | 73 ++++++++++++++++++++++----
+ ggml/src/ggml-cuda/moe-expert-cache.h  |  3 ++
+ 3 files changed, 67 insertions(+), 11 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index b0f2494e7..57a6b8532 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -16587,7 +16587,7 @@ static void ggml_backend_cuda_device_moe_cache_forget(ggml_backend_dev_t dev) {
+     // Drop them before its host masters go: the deferred arena sizing fills EVERY registered table, so a
+     // surviving table would read freed memory (a host memcpy SIGSEGV in `fill_slot_from_host`).
+     ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *) dev->context;
+-    if (moe_cache_enabled() || moe_cache_has_tables()) {
++    if (moe_cache_enabled() || moe_cache_has_tables() || moe_cache_has_preflight(ctx->device)) {
+         moe_cache_forget_all(ctx->device);
+     }
+ }
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
+index de4dc17a6..0ef9f67dc 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.cu
++++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
+@@ -1161,6 +1161,7 @@ bool                                g_preflight_device_seen [GGML_CUDA_MAX_DEVIC
+ // load (aux 0, before the speculative params are known) and again from `common` with the real estimate;
+ // a LARGER estimate re-runs the floor instead of latching the load-time answer.
+ static size_t                       g_preflight_aux = 0;
++static bool                         g_preflight_disabled = false;
+ 
+ // WIP moe-upload-overlap: a host table the cache can NEVER hold (an unaddressable split slice) must not
+ // keep the deferred sizing waiting for bytes it will never see.  Keyed on the host master + device, so
+@@ -12903,7 +12904,11 @@ bool moe_cache_preflight(int device, size_t host_expert_bytes, size_t aux_reserv
+                       (double) g_reserve_mib, (double) aux_reserve_bytes / (1024 * 1024),
+                       (double) floor_b / (1024 * 1024), (double) host_expert_bytes / (1024 * 1024),
+                       (long long) g_reserve_mib);
+-        g_enabled = false;
++        {
++            std::lock_guard<std::mutex> lock(g_mutex);
++            g_enabled            = false;
++            g_preflight_disabled = true;
++        }
+         return false;
+     }
+     GGML_LOG_INFO("%s: auto cache preflight: device %d projected arena %.1f MiB (free %.1f - reserve %.1f - "
+@@ -13548,6 +13553,44 @@ static void report_snapshot_locked() {
+     }
+ }
+ 
++static void reset_preflight_state_locked(int device) {
++    bool any_seen = false;
++    int64_t remaining_host_bytes = 0;
++    for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
++        if (device < 0 || d == device) {
++            g_preflight_device_bytes[d] = 0;
++            g_preflight_device_max[d]   = 0;
++            g_preflight_device_seen[d]  = false;
++        } else if (g_preflight_device_seen[d]) {
++            any_seen = true;
++            remaining_host_bytes += g_preflight_device_bytes[d];
++        }
++    }
++    if (device < 0) {
++        g_unregisterable_keys.clear();
++    } else {
++        for (auto it = g_unregisterable_keys.begin(); it != g_unregisterable_keys.end(); ) {
++            if (it->second == device) {
++                it = g_unregisterable_keys.erase(it);
++            } else {
++                ++it;
++            }
++        }
++    }
++    if (!any_seen) {
++        g_preflight_host_bytes = 0;
++        g_preflight_done       = false;
++        g_preflight_aux        = 0;
++        g_unregisterable_keys.clear();
++        if (g_preflight_disabled) {
++            g_enabled            = true;
++            g_preflight_disabled = false;
++        }
++    } else if (g_pool_enabled) {
++        g_preflight_host_bytes = remaining_host_bytes;
++    }
++}
++
+ void moe_cache_forget_all(int device) {
+     std::unique_lock<std::mutex> lock(g_mutex);
+     // P5-P2-3: wait out any in-flight unlocked parallel decode wave before tearing down pinned rings,
+@@ -13564,6 +13607,7 @@ void moe_cache_forget_all(int device) {
+     g_tables_gen++;
+     decode_io_sync()->cv.notify_all();
+     if (g_tables.empty()) {
++        reset_preflight_state_locked(device);
+         return;
+     }
+     report_snapshot_locked();   // before anything is un-sized: the exit-time report describes the RUN
+@@ -13598,6 +13642,7 @@ void moe_cache_forget_all(int device) {
+         }
+     }
+     if (drop.empty()) {
++        reset_preflight_state_locked(device);
+         return;
+     }
+     // Same hazard as the arena release: the fused MoE kernels carry the arena address in their launch
+@@ -13727,15 +13772,7 @@ void moe_cache_forget_all(int device) {
+     // Per-model preflight accounting (see `moe_cache_tables_complete_locked`): the expectations were the
+     // dead model's host bytes and the unregisterable set is keyed by ITS tensor data pointers, which the
+     // allocator will reuse.  The next model's load preflights again and re-derives them.
+-    for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
+-        if (device < 0 || d == device) {
+-            g_preflight_device_bytes[d] = 0;
+-            g_preflight_device_seen [d] = false;
+-        }
+-    }
+-    g_unregisterable_keys.clear();
+-    g_preflight_done = false;
+-    g_preflight_aux  = 0;
++    reset_preflight_state_locked(device);
+     // The arena was sized for the model that just went away; un-size it so the next model sizes again.
+     g_sized                = false;
+     g_arena_sizing_done    = false;
+@@ -15005,6 +15042,22 @@ bool moe_cache_has_tables() {
+     return !g_tables.empty();
+ }
+ 
++bool moe_cache_has_preflight(int device) {
++    std::lock_guard<std::mutex> lock(g_mutex);
++    if (device < 0) {
++        if (g_preflight_disabled) {
++            return true;
++        }
++        for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
++            if (g_preflight_device_seen[d]) {
++                return true;
++            }
++        }
++        return false;
++    }
++    return device < GGML_CUDA_MAX_DEVICES && (g_preflight_device_seen[device] || g_preflight_disabled);
++}
++
+ // Attach the loader-registered on-disk source (if any) to `t`.  Caller holds `g_mutex`.
+ static void attach_host_src_locked(table_t & t, const void * host) {
+     if (host == nullptr || !t.src_path.empty()) {
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.h b/ggml/src/ggml-cuda/moe-expert-cache.h
+index 192b786aa..8b841fcb7 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.h
++++ b/ggml/src/ggml-cuda/moe-expert-cache.h
+@@ -223,6 +223,9 @@ bool moe_cache_capture_safe(int device, const struct ggml_cgraph * cgraph);
+ // an input over, so its fusions must behave exactly as if it were disabled.
+ bool moe_cache_has_tables();
+ 
++// True when preflight recorded per-device state or disabled the cache via the auto floor.
++bool moe_cache_has_preflight(int device);
++
+ // wip/host-pool-speed (#131): true when the routed expert table backing `weight` on `device` is served by
+ // the bounded pinned host POOL (`--host-experts pool`) instead of a pinned master.  The scheduler uses this
+ // to send a pool-backed table to the device gather unconditionally: its whole-table staging is the slow
+-- 
+2.55.0.windows.5
+

@@ -1,0 +1,558 @@
+From 3378a3daabc32710f384601196ce3e1d9bd0059d Mon Sep 17 00:00:00 2001
+From: yikuaier <445078388@qq.com>
+Date: Thu, 24 Dec 2026 01:05:11 +0800
+Subject: [PATCH 2/4] ggml-cuda : add non-cliff MoE arena slot fit planner
+
+Assisted-by: Gemini Helium
+---
+ ggml/src/ggml-cuda/moe-arena-fit-plan.h | 368 ++++++++++++++++++++++++
+ ggml/src/ggml-cuda/moe-expert-cache.cu  | 116 +++++++-
+ 2 files changed, 478 insertions(+), 6 deletions(-)
+ create mode 100644 ggml/src/ggml-cuda/moe-arena-fit-plan.h
+
+diff --git a/ggml/src/ggml-cuda/moe-arena-fit-plan.h b/ggml/src/ggml-cuda/moe-arena-fit-plan.h
+new file mode 100644
+index 000000000..515c6d0a2
+--- /dev/null
++++ b/ggml/src/ggml-cuda/moe-arena-fit-plan.h
+@@ -0,0 +1,368 @@
++#pragma once
++
++// Pure-C++ non-cliff per-layer MoE arena slot planner.
++// Guarantees zero layers drop to 0 slots whenever the device budget can hold min_slots per layer.
++// Plans each connected (layer, device) component independently so a shortfall on one device
++// (e.g. ROCm1 under -sm layer) never shrinks layers on another device that fits 100%.
++// Kept free of CUDA/HIP/ggml headers so CPU unit tests can include this directly.
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <vector>
++
++struct moe_arena_fit_table {
++    int     device       = -1;
++    int64_t expert_bytes = 0;
++};
++
++struct moe_arena_fit_layer {
++    int                              layer     = -1;
++    int                              n_experts = 0;
++    int                              min_slots = 1;
++    uint64_t                         weight    = 1;
++    std::vector<moe_arena_fit_table> tables;
++};
++
++struct moe_arena_fit_result {
++    bool                 all_full   = false; // every eligible layer fits at n_experts unchanged
++    bool                 applied    = false; // non-cliff allocation replaced shortfall placement
++    bool                 zero_drop  = false; // no eligible layer with n_experts > 0 got 0 slots
++    int                  min_slots  = 0;
++    int                  max_slots  = 0;
++    int                  n_zero     = 0;
++    std::vector<int>     slots;              // [layers.size()]
++    std::vector<int64_t> used_bytes;         // [n_dev]
++};
++
++static inline int64_t moe_arena_fit_align_up(int64_t bytes, int64_t unit) {
++    if (bytes <= 0 || unit <= 1) {
++        return bytes > 0 ? bytes : 0;
++    }
++    const int64_t rem = bytes % unit;
++    return rem == 0 ? bytes : (bytes + (unit - rem));
++}
++
++static inline int64_t moe_arena_fit_table_bytes(int slots, int64_t expert_bytes, int64_t slab_unit) {
++    if (slots <= 0 || expert_bytes <= 0) {
++        return 0;
++    }
++    int64_t raw = (int64_t) slots * expert_bytes;
++    if (slab_unit > 1) {
++        const int64_t head_pad = expert_bytes < 512 ? expert_bytes : 512;
++        raw += head_pad;
++    }
++    return moe_arena_fit_align_up(raw, slab_unit);
++}
++
++static inline int64_t moe_arena_fit_layer_dev_bytes(
++        const moe_arena_fit_layer & layer,
++        int                         slots,
++        int                         dev,
++        int64_t                     slab_unit) {
++    if (slots <= 0) {
++        return 0;
++    }
++    int64_t total = 0;
++    for (const moe_arena_fit_table & t : layer.tables) {
++        if (t.device != dev || t.expert_bytes <= 0) {
++            continue;
++        }
++        total += moe_arena_fit_table_bytes(slots, t.expert_bytes, slab_unit);
++    }
++    return total;
++}
++
++static inline bool moe_arena_fit_sum_and_check_subset(
++        const std::vector<moe_arena_fit_layer> & layers,
++        const std::vector<size_t> &              comp_layers,
++        const std::vector<int> &                 slots_global,
++        const std::vector<int64_t> &             dev_budget,
++        const std::vector<int64_t> &             slab_unit,
++        std::vector<int64_t> &                   used_out) {
++    const size_t n_dev = dev_budget.size();
++    used_out.assign(n_dev, 0);
++    for (size_t idx : comp_layers) {
++        const int s = slots_global[idx];
++        if (s <= 0) {
++            continue;
++        }
++        for (const moe_arena_fit_table & t : layers[idx].tables) {
++            if (t.device < 0 || (size_t) t.device >= n_dev || t.expert_bytes <= 0) {
++                continue;
++            }
++            const int64_t unit = (size_t) t.device < slab_unit.size() ? slab_unit[(size_t) t.device] : 0;
++            const int64_t b = moe_arena_fit_table_bytes(s, t.expert_bytes, unit);
++            used_out[(size_t) t.device] += b;
++            if (used_out[(size_t) t.device] > dev_budget[(size_t) t.device]) {
++                return false;
++            }
++        }
++    }
++    return true;
++}
++
++static inline moe_arena_fit_result moe_arena_fit_plan_noncliff(
++        const std::vector<moe_arena_fit_layer> & layers,
++        const std::vector<int64_t> &             dev_budget,
++        const std::vector<int64_t> &             slab_unit = {}) {
++    moe_arena_fit_result res;
++    const size_t n_layers = layers.size();
++    const size_t n_dev    = dev_budget.size();
++    if (n_layers == 0 || n_dev == 0) {
++        return res;
++    }
++
++    for (size_t d = 0; d < n_dev; ++d) {
++        if (dev_budget[d] < 0) {
++            return res;
++        }
++    }
++
++    std::vector<int> full_slots(n_layers, 0);
++    bool any_eligible = false;
++    for (size_t i = 0; i < n_layers; ++i) {
++        if (layers[i].n_experts < 0) {
++            return res;
++        }
++        full_slots[i] = layers[i].n_experts;
++        if (layers[i].n_experts > 0) {
++            any_eligible = true;
++        }
++    }
++    if (!any_eligible) {
++        res.all_full = true;
++        res.zero_drop = true;
++        res.slots = full_slots;
++        res.used_bytes.assign(n_dev, 0);
++        return res;
++    }
++
++    std::vector<size_t> all_idx(n_layers);
++    for (size_t i = 0; i < n_layers; ++i) {
++        all_idx[i] = i;
++    }
++    std::vector<int64_t> used_all(n_dev, 0);
++    if (moe_arena_fit_sum_and_check_subset(layers, all_idx, full_slots, dev_budget, slab_unit, used_all)) {
++        res.all_full   = true;
++        res.zero_drop  = true;
++        res.slots      = full_slots;
++        res.used_bytes = used_all;
++        int mn = -1, mx = 0;
++        for (size_t i = 0; i < n_layers; ++i) {
++            if (layers[i].n_experts > 0) {
++                if (mn < 0 || full_slots[i] < mn) mn = full_slots[i];
++                if (full_slots[i] > mx) mx = full_slots[i];
++            }
++        }
++        res.min_slots = mn < 0 ? 0 : mn;
++        res.max_slots = mx;
++        return res;
++    }
++
++    // Build connected components across the layer-device bipartite graph.
++    std::vector<std::vector<size_t>> dev_to_layers(n_dev);
++    for (size_t i = 0; i < n_layers; ++i) {
++        for (const moe_arena_fit_table & t : layers[i].tables) {
++            if (t.device >= 0 && (size_t) t.device < n_dev && t.expert_bytes > 0) {
++                dev_to_layers[(size_t) t.device].push_back(i);
++            }
++        }
++    }
++
++    std::vector<int> chosen = full_slots;
++    std::vector<int64_t> total_used(n_dev, 0);
++    std::vector<bool> layer_seen(n_layers, false);
++    std::vector<bool> dev_seen(n_dev, false);
++    bool any_short = false;
++
++    for (size_t start = 0; start < n_layers; ++start) {
++        if (layer_seen[start]) {
++            continue;
++        }
++        std::vector<size_t> comp_layers;
++        std::vector<size_t> stack_l;
++        stack_l.push_back(start);
++        layer_seen[start] = true;
++        while (!stack_l.empty()) {
++            const size_t li = stack_l.back();
++            stack_l.pop_back();
++            comp_layers.push_back(li);
++            for (const moe_arena_fit_table & t : layers[li].tables) {
++                if (t.device < 0 || (size_t) t.device >= n_dev || t.expert_bytes <= 0) {
++                    continue;
++                }
++                const size_t di = (size_t) t.device;
++                if (dev_seen[di]) {
++                    continue;
++                }
++                dev_seen[di] = true;
++                for (size_t nb : dev_to_layers[di]) {
++                    if (!layer_seen[nb]) {
++                        layer_seen[nb] = true;
++                        stack_l.push_back(nb);
++                    }
++                }
++            }
++        }
++
++        std::vector<int64_t> comp_used(n_dev, 0);
++        if (moe_arena_fit_sum_and_check_subset(layers, comp_layers, full_slots, dev_budget, slab_unit, comp_used)) {
++            for (size_t d = 0; d < n_dev; ++d) {
++                total_used[d] += comp_used[d];
++            }
++            continue;
++        }
++        any_short = true;
++
++        // Try caller min_slots first, then relax to 1 slot per layer if tighter.
++        std::vector<int> floor_slots = chosen;
++        bool floor_ok = false;
++        for (int pass = 0; pass < 2 && !floor_ok; ++pass) {
++            for (size_t idx : comp_layers) {
++                if (layers[idx].n_experts <= 0) {
++                    floor_slots[idx] = 0;
++                    continue;
++                }
++                const int req_min = pass == 0 ? std::max(1, layers[idx].min_slots) : 1;
++                floor_slots[idx] = std::min(layers[idx].n_experts, req_min);
++            }
++            floor_ok = moe_arena_fit_sum_and_check_subset(layers, comp_layers, floor_slots, dev_budget, slab_unit, comp_used);
++        }
++
++        std::vector<size_t> order = comp_layers;
++        std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
++            if (layers[a].weight != layers[b].weight) {
++                return layers[a].weight > layers[b].weight;
++            }
++            if (layers[a].layer != layers[b].layer) {
++                return layers[a].layer < layers[b].layer;
++            }
++            return a < b;
++        });
++
++        for (size_t idx : comp_layers) {
++            chosen[idx] = 0;
++        }
++        if (!floor_ok) {
++            // Extreme tiny budget: grant 1 slot to highest-weight layers that fit.
++            comp_used.assign(n_dev, 0);
++            for (size_t idx : order) {
++                if (layers[idx].n_experts <= 0) {
++                    continue;
++                }
++                bool fits = true;
++                std::vector<int64_t> delta(n_dev, 0);
++                for (const moe_arena_fit_table & t : layers[idx].tables) {
++                    if (t.device < 0 || (size_t) t.device >= n_dev || t.expert_bytes <= 0) {
++                        continue;
++                    }
++                    const int64_t unit = (size_t) t.device < slab_unit.size() ? slab_unit[(size_t) t.device] : 0;
++                    delta[(size_t) t.device] += moe_arena_fit_table_bytes(1, t.expert_bytes, unit);
++                }
++                for (size_t d = 0; d < n_dev; ++d) {
++                    if (comp_used[d] + delta[d] > dev_budget[d]) {
++                        fits = false;
++                        break;
++                    }
++                }
++                if (fits) {
++                    chosen[idx] = 1;
++                    for (size_t d = 0; d < n_dev; ++d) {
++                        comp_used[d] += delta[d];
++                    }
++                }
++            }
++        } else {
++            // Smooth proportional fill via binary search on ratio r in [0, 1].
++            double lo = 0.0;
++            double hi = 1.0;
++            for (size_t idx : comp_layers) {
++                chosen[idx] = floor_slots[idx];
++            }
++            std::vector<int> cand = chosen;
++            std::vector<int64_t> cand_used(n_dev, 0);
++            for (int it = 0; it < 64; ++it) {
++                const double mid = 0.5 * (lo + hi);
++                for (size_t idx : comp_layers) {
++                    if (layers[idx].n_experts <= 0) {
++                        cand[idx] = 0;
++                        continue;
++                    }
++                    const int prop = (int) std::floor(mid * (double) layers[idx].n_experts);
++                    cand[idx] = std::min(layers[idx].n_experts, std::max(floor_slots[idx], prop));
++                }
++                if (moe_arena_fit_sum_and_check_subset(layers, comp_layers, cand, dev_budget, slab_unit, cand_used)) {
++                    lo = mid;
++                    for (size_t idx : comp_layers) {
++                        chosen[idx] = cand[idx];
++                    }
++                    comp_used = cand_used;
++                } else {
++                    hi = mid;
++                }
++            }
++        }
++
++        // Water-fill leftover bytes in descending weight order so no usable capacity is wasted.
++        bool progressed = true;
++        while (progressed) {
++            progressed = false;
++            for (size_t idx : order) {
++                const auto & L = layers[idx];
++                if (L.n_experts <= 0 || chosen[idx] >= L.n_experts) {
++                    continue;
++                }
++                bool fits = true;
++                std::vector<int64_t> new_used = comp_used;
++                for (size_t d = 0; d < n_dev; ++d) {
++                    const int64_t unit = d < slab_unit.size() ? slab_unit[d] : 0;
++                    const int64_t cur_b = moe_arena_fit_layer_dev_bytes(L, chosen[idx], (int) d, unit);
++                    const int64_t nxt_b = moe_arena_fit_layer_dev_bytes(L, chosen[idx] + 1, (int) d, unit);
++                    new_used[d] += (nxt_b - cur_b);
++                    if (new_used[d] > dev_budget[d]) {
++                        fits = false;
++                        break;
++                    }
++                }
++                if (fits) {
++                    chosen[idx]++;
++                    comp_used = std::move(new_used);
++                    progressed = true;
++                }
++            }
++        }
++
++        for (size_t d = 0; d < n_dev; ++d) {
++            total_used[d] += comp_used[d];
++        }
++    }
++
++    int mn = -1;
++    int mx = 0;
++    int nz = 0;
++    for (size_t i = 0; i < n_layers; ++i) {
++        if (layers[i].n_experts <= 0) {
++            continue;
++        }
++        if (chosen[i] <= 0) {
++            nz++;
++        }
++        if (mn < 0 || chosen[i] < mn) {
++            mn = chosen[i];
++        }
++        if (chosen[i] > mx) {
++            mx = chosen[i];
++        }
++    }
++
++    res.all_full   = !any_short;
++    res.applied    = any_short;
++    res.slots      = std::move(chosen);
++    res.used_bytes = std::move(total_used);
++    res.min_slots  = mn < 0 ? 0 : mn;
++    res.max_slots  = mx;
++    res.n_zero     = nz;
++    res.zero_drop  = (nz == 0);
++    return res;
++}
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
+index 203481210..de4dc17a6 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.cu
++++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
+@@ -3,6 +3,7 @@
+ 
+ #include "moe-expert-cache.h"
+ #include "moe-expert-cache-plan.h"
++#include "moe-arena-fit-plan.h"
+ #include "moe-split-prefill-plan.h"
+ #include "moe-host-pool-overflow-plan.h"
+ #include "ggml-cuda-moe-cache-hooks.cuh"   // wip/flash-next-prefill: ggml_cuda_device_h2d_gbps()
+@@ -10894,10 +10895,27 @@ static bool layer_pinned_head(int layer) {
+ // `total_expert_bytes` is known once the first decode pass has registered every table; that first
+ // pass runs uncached (the scheduler copies the full experts), the second sizes and starts filling.
+ // r117 (TODO #93): prefer whole-table identity placement -- see the pre-pass in `alloc_all_locked`.
+-// Default ON; `MOE_EXPERT_CACHE_IDENTITY_PREF=0` restores the pre-r117 uniform placement (A/B only).
++// Default ON; MOE_EXPERT_CACHE_IDENTITY_PREF=0 disables identity drop-to-0.
++// Restoring pre-r117 uniform placement also requires MOE_EXPERT_CACHE_NONCLIFF=0.
++static int moe_cache_identity_pref_env() {
++    static const int v = [] {
++        const char * e = getenv("MOE_EXPERT_CACHE_IDENTITY_PREF");
++        if (e == nullptr || e[0] == '\0') {
++            return -1;
++        }
++        return atoi(e) != 0 ? 1 : 0;
++    }();
++    return v;
++}
++
+ static bool moe_cache_identity_pref() {
++    return moe_cache_identity_pref_env() != 0;
++}
++
++// Default ON; MOE_EXPERT_CACHE_NONCLIFF=0 restores legacy drop-to-0 allocation.
++static bool moe_cache_noncliff_enabled() {
+     static const bool on = [] {
+-        const char * e = getenv("MOE_EXPERT_CACHE_IDENTITY_PREF");
++        const char * e = getenv("MOE_EXPERT_CACHE_NONCLIFF");
+         return e == nullptr || atoi(e) != 0;
+     }();
+     return on;
+@@ -11624,8 +11642,12 @@ void alloc_all_locked() {
+         budget_d[d] = 0;
+     }
+     int slots_d[GGML_CUDA_MAX_DEVICES];
++    bool slab_clamped_d[GGML_CUDA_MAX_DEVICES];
++    size_t slab_cap_d[GGML_CUDA_MAX_DEVICES];
+     for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
+         slots_d[d] = 0;
++        slab_clamped_d[d] = false;
++        slab_cap_d[d] = 0;
+     }
+     for (int d = 0; d <= max_dev; d++) {
+         if (dev_n_tables[d] == 0) {
+@@ -11670,12 +11692,17 @@ void alloc_all_locked() {
+                 // (up to one unit per table) or the sizing over-commits and the tail of the tables fails.
+                 const size_t rounding = (size_t) dev_n_tables[d] * ggml_cuda_slab_arena_unit(d);
+                 const size_t need = (size_t) g_extra_reserve + rounding;
++                const size_t cap_minus_extra = cap > (size_t) g_extra_reserve ? cap - (size_t) g_extra_reserve : 0;
+                 const size_t avail = cap > need ? cap - need : 0;
+                 slab_avail_here    = avail;
+                 slab_headroom_here = need;
+-                if (budget > avail) {
+-                    budget = avail;
+-                    g_alloc_clamped++;
++                if (budget >= avail) {
++                    if (budget > avail) {
++                        budget = avail;
++                        g_alloc_clamped++;
++                    }
++                    slab_clamped_d[d] = true;
++                    slab_cap_d[d] = cap_minus_extra;
+                 }
+             } else if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+                 const size_t avail = free_b > reserve + (size_t) g_extra_reserve
+@@ -11824,7 +11851,9 @@ void alloc_all_locked() {
+     for (int i = 0; i < 512; i++) {
+         layer_full[i] = -1;
+     }
+-    if (moe_cache_identity_pref() && max_dev >= 0) {
++    const bool noncliff_on = moe_cache_noncliff_enabled();
++    const bool identity_pref_drop_ok = moe_cache_identity_pref() && (!noncliff_on || moe_cache_identity_pref_env() == 1);
++    if (identity_pref_drop_ok && max_dev >= 0) {
+         for (const table_t & t : g_tables) {
+             if (t.allocated || t.layer < 0 || t.layer >= 512 || t.device < 0) {
+                 continue;
+@@ -12070,6 +12099,81 @@ void alloc_all_locked() {
+                           g_sizing_n_ident, g_sizing_uni_pct, g_sizing_plan_pct, g_sizing_plan_pct - g_sizing_uni_pct);
+         }
+     }
++    // Defense-in-depth non-cliff allocation when SIZING did not run and identity drop-to-0 was suppressed.
++    if (!identity_mode && !g_sizing_applied && noncliff_on && g_slots_hint <= 0 && max_dev >= 0) {
++        const int n_dev_plan = max_dev + 1;
++        std::vector<int64_t> dev_budget_nc((size_t) n_dev_plan, 0);
++        std::vector<int64_t> slab_unit_nc((size_t) n_dev_plan, 0);
++        for (int d = 0; d < n_dev_plan; ++d) {
++            if (ggml_cuda_slab_enabled()) {
++                slab_unit_nc[(size_t) d] = (int64_t) ggml_cuda_slab_arena_unit(d);
++            }
++            if (!g_gtt_arena && slab_clamped_d[d]) {
++                // Auto-budget slab mode: align directly against pre-rounding slab cap so rounding is not double-counted.
++                const size_t b = slab_cap_d[d] > (size_t) INT64_MAX ? (size_t) INT64_MAX : slab_cap_d[d];
++                dev_budget_nc[(size_t) d] = (int64_t) b;
++            } else {
++                const size_t b = budget_d[d] > (size_t) INT64_MAX ? (size_t) INT64_MAX : budget_d[d];
++                dev_budget_nc[(size_t) d] = (int64_t) b;
++            }
++        }
++        for (const table_t & t : g_tables) {
++            if (t.allocated || t.layer < 0 || t.layer >= 512 || t.device < 0 || t.device >= n_dev_plan) {
++                continue;
++            }
++            const bool clamped_slab = !g_gtt_arena && slab_clamped_d[t.device];
++            const bool deduct_full = clamped_slab && t.need_full && !table_pinned_head(t);
++            const bool deduct_sib  = layer_need_full[t.layer] && !t.need_full && !table_pinned_head(t) && layer_slots[t.layer] > 0;
++            if (deduct_full || deduct_sib) {
++                const int64_t unit = slab_unit_nc[(size_t) t.device];
++                const int64_t slots_deduct = deduct_full ? (int64_t) t.n_experts : (int64_t) layer_slots[t.layer];
++                const int64_t bytes = moe_arena_fit_table_bytes((int) slots_deduct, (int64_t) t.expert_bytes, unit);
++                dev_budget_nc[(size_t) t.device] =
++                    dev_budget_nc[(size_t) t.device] > bytes ? dev_budget_nc[(size_t) t.device] - bytes : 0;
++            }
++        }
++        std::vector<moe_arena_fit_layer> nc_in;
++        for (int layer = 0; layer < 512; ++layer) {
++            if (layer_need_full[layer] || layer_pinned_head(layer) || layer_slots[layer] < 0) {
++                continue;
++            }
++            moe_arena_fit_layer fl;
++            fl.layer = layer;
++            int n_exp = -1;
++            uint64_t wsum = 0;
++            for (const table_t & t : g_tables) {
++                if (t.allocated || t.layer != layer || t.device < 0 || t.device >= n_dev_plan) {
++                    continue;
++                }
++                if (table_pinned_head(t) || t.need_full) {
++                    continue;
++                }
++                if (n_exp < 0 || t.n_experts < n_exp) {
++                    n_exp = t.n_experts;
++                }
++                fl.tables.push_back({ t.device, (int64_t) t.expert_bytes });
++                for (uint32_t v : heat_rank_vec(t)) {
++                    wsum += (uint64_t) v;
++                }
++            }
++            if (n_exp <= 0 || fl.tables.empty()) {
++                continue;
++            }
++            fl.n_experts = n_exp;
++            fl.min_slots = 1;
++            fl.weight = wsum > 0 ? wsum : 1;
++            nc_in.push_back(std::move(fl));
++        }
++        const moe_arena_fit_result nc = moe_arena_fit_plan_noncliff(nc_in, dev_budget_nc, slab_unit_nc);
++        if (nc.applied) {
++            for (size_t i = 0; i < nc_in.size(); ++i) {
++                layer_slots[nc_in[i].layer] = nc.slots[i];
++            }
++            GGML_LOG_INFO("%s: non-cliff arena fit (default; MOE_EXPERT_CACHE_NONCLIFF=0 restores legacy): "
++                          "%zu layers, slots min/max=%d/%d, zero_layers=%d\n",
++                          __func__, nc_in.size(), nc.min_slots, nc.max_slots, nc.n_zero);
++        }
++    }
+     // Snapshot the slot target each layer actually asked for (the marginal plan when it applied,
+     // otherwise the legacy uniform count), so the initial-allocation shortfall below can clamp the
+     // shadow `SIZING=0` estimate to what really fit.
+-- 
+2.55.0.windows.5
+

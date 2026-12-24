@@ -1,4 +1,4 @@
-From 07da9450a716412fdcb30a2ec2357cfca82e62f0 Mon Sep 17 00:00:00 2001
+From 684876667ccbd70a5e51897e717520064288fbb9 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:53 -0600
 Subject: [PATCH 13/20] rdna-boosts: block 0013: the MTP draft family: adaptive
@@ -13,7 +13,7 @@ tests/test-mtp-vocab-plan.cpp is registered in ctest for the offline sweep.
 ---
  common/common.h                   |   15 +
  common/draft-reserve.cpp          |  283 +++++
- common/draft-reserve.h            |   54 +
+ common/draft-reserve.h            |   70 ++
  common/speculative-adaptive.h     |  142 +++
  common/speculative.cpp            | 1695 +++++++++++++++++++++++++++--
  common/speculative.h              |   50 +-
@@ -32,7 +32,7 @@ tests/test-mtp-vocab-plan.cpp is registered in ctest for the offline sweep.
  tests/test-mtp-draft-vocab.cpp    |  385 +++++++
  tests/test-mtp-helpers.cpp        |  165 +++
  tests/test-mtp-vocab-plan.cpp     |  227 ++++
- 21 files changed, 4436 insertions(+), 160 deletions(-)
+ 21 files changed, 4452 insertions(+), 160 deletions(-)
  create mode 100644 common/draft-reserve.cpp
  create mode 100644 common/draft-reserve.h
  create mode 100644 common/speculative-adaptive.h
@@ -81,7 +81,7 @@ index 37e2032ed..59713ebab 100644
      common_cpu_params cpuparams_batch;
 diff --git a/common/draft-reserve.cpp b/common/draft-reserve.cpp
 new file mode 100644
-index 000000000..f7be683ff
+index 000000000..a3ae98da2
 --- /dev/null
 +++ b/common/draft-reserve.cpp
 @@ -0,0 +1,283 @@
@@ -350,7 +350,7 @@ index 000000000..f7be683ff
 +    // `slab_extend` cannot reclaim a surplus and it stays unmapped.  Reserve the measured minimum plus the
 +    // one term that does key on the target's ubatch (a wide ubatch measured +256 MiB at `-c 16384`); where
 +    // the real buffer is larger the surplus is a placement question, not a reserve one.
-+    r.compute = ((n_ubatch > 4096 ? (size_t) 1024 : (size_t) 768)) << 20;
++    r.compute = common_draft_reserve_compute_bytes(kv_layers, n_ctx, n_ubatch);
 +    r.slack   = (size_t) 192 << 20;   // measured ~135
 +
 +    r.total = r.weights + r.kv + r.compute + r.slack;
@@ -370,10 +370,10 @@ index 000000000..f7be683ff
 +}
 diff --git a/common/draft-reserve.h b/common/draft-reserve.h
 new file mode 100644
-index 000000000..20a42f3b2
+index 000000000..4e21051f2
 --- /dev/null
 +++ b/common/draft-reserve.h
-@@ -0,0 +1,54 @@
+@@ -0,0 +1,70 @@
 +#pragma once
 +
 +// wip/slab-transient-absorption (step 1): DERIVE the slab's auxiliary ("draft") reserve from the draft
@@ -419,6 +419,22 @@ index 000000000..20a42f3b2
 +// `n_seq_max` / `kv_unified` size the MTP draft window the same way the cache does
 +// (`llama_spec_draft_kv_cells()`): a unified cache holds every sequence in one stream, so its window is
 +// granted per sequence and its cell count is `(win + one batch) x n_seq_max` (issue #264).
++static inline size_t common_draft_reserve_compute_bytes(
++        uint32_t kv_layers,
++        uint32_t n_ctx,
++        uint32_t n_ubatch) {
++    if (kv_layers == 1 && n_ubatch <= 512) {
++        if (n_ctx <= 65536) {
++            return (size_t) 384 << 20;
++        }
++        if (n_ctx <= 131072) {
++            return (size_t) 512 << 20;
++        }
++        return (size_t) 768 << 20;
++    }
++    return (n_ubatch > 4096 ? (size_t) 1024 : (size_t) 768) << 20;
++}
++
 +common_draft_reserve common_draft_reserve_estimate(const std::string & path,
 +                                                   uint32_t n_ctx,
 +                                                   uint32_t n_ubatch,

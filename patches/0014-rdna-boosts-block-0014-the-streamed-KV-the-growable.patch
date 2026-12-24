@@ -1,4 +1,4 @@
-From 27efbac2c075f009fc51a4e699e9e795846dc3cb Mon Sep 17 00:00:00 2001
+From 7cec51ff2e83a201b46587c0ae3d8a4370aa9985 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:54 -0600
 Subject: [PATCH 14/20] rdna-boosts: block 0014: the streamed KV: the growable
@@ -64,11 +64,12 @@ logs the same WARN (--spec-draft-kv-window 0 unchanged).  common/draft-reserve.c
 separate -md qwen4exp MTP head also takes a granted window while the estimate still conservatively charges the
 full cache.
 ---
- common/CMakeLists.txt                         |    2 +
+ common/CMakeLists.txt                         |    3 +
  common/common.cpp                             |  621 +++-
  common/common.h                               |  207 +-
  common/draft-reserve.cpp                      |    9 +-
- common/fit.cpp                                | 1180 ++++++-
+ common/fit-draft-balance.h                    |  313 ++
+ common/fit.cpp                                | 1287 ++++++-
  common/fit.h                                  |    7 +
  common/sampling.cpp                           |  432 ++-
  common/speculative.cpp                        |  371 +-
@@ -97,27 +98,32 @@ full cache.
  src/llama-memory.cpp                          |   17 +
  src/llama-memory.h                            |    6 +
  src/models/qwen4exp.cpp                       |   72 +-
+ tests/CMakeLists.txt                          |    2 +
  tests/test-arg-parser.cpp                     |   39 +
+ tests/test-fit-draft-balance.cpp              |   88 +
  tests/test-recurrent-state-depth.cpp          |    1 +
  tests/test-spec-type-exclusion.cpp            |   83 +
  tests/test-speculative-adaptive.cpp           |  235 ++
- 37 files changed, 7706 insertions(+), 142 deletions(-)
+ 40 files changed, 8216 insertions(+), 143 deletions(-)
+ create mode 100644 common/fit-draft-balance.h
+ create mode 100644 tests/test-fit-draft-balance.cpp
 
 diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
-index 592758d21..10624bf53 100644
+index 592758d21..517d3f8c0 100644
 --- a/common/CMakeLists.txt
 +++ b/common/CMakeLists.txt
-@@ -78,6 +78,8 @@ add_library(${TARGET}
+@@ -78,6 +78,9 @@ add_library(${TARGET}
      debug.h
      download.cpp
      download.h
 +    draft-reserve.cpp
 +    draft-reserve.h
++    fit-draft-balance.h
      fit.cpp
      fit.h
      file-lock.cpp
 diff --git a/common/common.cpp b/common/common.cpp
-index 44f077945..6a0bb4d78 100644
+index 44f077945..2d05279f4 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
 @@ -7,6 +7,7 @@
@@ -295,7 +301,7 @@ index 44f077945..6a0bb4d78 100644
 +    common_draft_reserve r = common_draft_reserve_estimate(
 +            mtp_shared ? params.model.path : params.speculative.draft.mparams.path,
 +            params.n_ctx,
-+            mtp_shared ? n_ubatch_dft : params.n_ubatch,
++            params.speculative.has_mtp() ? n_ubatch_dft : params.n_ubatch,
 +            params.cache_type_k, params.cache_type_v,
 +            mtp_shared,
 +            (uint32_t) params.n_parallel, params.kv_unified,
@@ -1213,7 +1219,7 @@ index 59713ebab..8f0a31cd4 100644
      common_sampler * sampler(llama_seq_id seq_id);
      void reset_samplers();
 diff --git a/common/draft-reserve.cpp b/common/draft-reserve.cpp
-index f7be683ff..26d48375c 100644
+index a3ae98da2..66516bf3b 100644
 --- a/common/draft-reserve.cpp
 +++ b/common/draft-reserve.cpp
 @@ -225,10 +225,11 @@ common_draft_reserve common_draft_reserve_estimate(const std::string & path,
@@ -1232,11 +1238,336 @@ index f7be683ff..26d48375c 100644
      //
      // The cell count comes from `llama_spec_draft_kv_cells()`, the same function the cache itself uses, so the
      // reserve cannot disagree with the allocation: under `--kv-unified` the window is granted per SEQUENCE and
+diff --git a/common/fit-draft-balance.h b/common/fit-draft-balance.h
+new file mode 100644
+index 000000000..343167165
+--- /dev/null
++++ b/common/fit-draft-balance.h
+@@ -0,0 +1,313 @@
++#pragma once
++
++// Pure-C++ draft-aware layer balance planner for multi-GPU `-sm layer` runs.
++// Kept free of ggml/llama headers so CPU unit tests can include this directly.
++
++#include <algorithm>
++#include <cstdint>
++#include <cstdlib>
++#include <vector>
++
++struct common_fit_draft_balance_input {
++    bool                 enabled               = true;
++    bool                 is_layer_split        = false;
++    bool                 has_draft             = false;
++    bool                 explicit_tensor_split = false;
++    bool                 has_host_experts      = false;
++    bool                 require_draft_locality = false; // verify draft output/MTP layers stay co-located
++    int                  n_layer_place         = 0;      // repeating weight layers (output unit is +1)
++    int                  n_skip_nextn          = 0;      // skipped NextN layers appended to output device
++    int                  draft_n_layer_place   = 0;      // draft repeating weight layers (output unit is +1)
++    int                  draft_n_layer_nextn   = 0;      // draft MTP/NextN layers at end of draft_n_layer_place
++    int64_t              draft_compute_cap     = 0;      // >0 caps inflated draft probe compute bytes (MTP)
++    std::vector<int64_t> free_bytes;                     // [n_dev] free VRAM before target/draft load
++    std::vector<int64_t> target_dense_bytes;             // [n_dev] target model bytes excluding draft/host experts
++    std::vector<int64_t> host_expert_bytes;              // [n_dev] host-resident MoE expert bytes per device
++    std::vector<int64_t> draft_model_bytes;              // [n_dev] draft weights bytes per device
++    std::vector<int64_t> draft_context_bytes;            // [n_dev] draft KV/context bytes per device
++    std::vector<int64_t> draft_compute_bytes;            // [n_dev] draft compute bytes per device
++};
++
++struct common_fit_draft_balance_result {
++    bool                 applied       = false;
++    int                  n_shifts      = 0;
++    int64_t              min_hr_before = 0;
++    int64_t              min_hr_after  = 0;
++    std::vector<int>     init_counts;                    // [n_dev] loader initial unit counts (sum = n_layer_place + 1)
++    std::vector<int>     counts;                         // [n_dev] balanced unit counts (output + n_skip_nextn included)
++    std::vector<int64_t> headroom_before;                // [n_dev]
++    std::vector<int64_t> headroom_after;                 // [n_dev]
++};
++
++// Derive MTP draft compute cap matching common_speculative_draft_n_ubatch() (default 512, 0 = uncapped).
++// Returns 0 (no cap) when draft ubatch >= target ubatch or MTP_DRAFT_N_UBATCH=0.
++static inline int64_t common_fit_draft_compute_cap_bytes(
++        int64_t      probe_compute_bytes,
++        uint32_t     target_ubatch,
++        const char * env_mtp_draft_ub,
++        int64_t      min_cap_bytes = 256LL * 1024LL * 1024LL) {
++    if (probe_compute_bytes <= 0 || target_ubatch == 0) {
++        return 0;
++    }
++    const int64_t raw_ub = env_mtp_draft_ub != nullptr
++        ? std::atoll(env_mtp_draft_ub)
++        : 512;
++    if (raw_ub <= 0) {
++        return 0; // uncapped: draft runs at target ubatch
++    }
++    const uint32_t eff_ub = (uint32_t) std::max<int64_t>(1, std::min<int64_t>(raw_ub, (int64_t) target_ubatch));
++    if (eff_ub >= target_ubatch) {
++        return 0;
++    }
++    const int64_t scaled = (probe_compute_bytes * (int64_t) eff_ub) / (int64_t) target_ubatch;
++    return std::max<int64_t>(min_cap_bytes, scaled);
++}
++
++static inline std::vector<float> common_fit_normalize_splits_from_counts(const std::vector<int> & counts) {
++    const size_t nd = counts.size();
++    std::vector<float> splits(nd, 0.0f);
++    float sum = 0.0f;
++    for (size_t i = 0; i < nd; ++i) {
++        sum += counts[i] > 0 ? (float) counts[i] : 0.0f;
++        splits[i] = sum;
++    }
++    for (size_t i = 0; i < nd; ++i) {
++        splits[i] = sum != 0.0f ? splits[i] / sum : float(i + 1) / float(nd);
++    }
++    return splits;
++}
++
++static inline std::vector<float> common_fit_normalize_splits_from_free(const std::vector<int64_t> & free_bytes) {
++    const size_t nd = free_bytes.size();
++    std::vector<float> splits(nd, 0.0f);
++    float sum = 0.0f;
++    for (size_t i = 0; i < nd; ++i) {
++        sum += free_bytes[i] > 0 ? (float) free_bytes[i] : 0.0f;
++        splits[i] = sum;
++    }
++    for (size_t i = 0; i < nd; ++i) {
++        splits[i] = sum != 0.0f ? splits[i] / sum : float(i + 1) / float(nd);
++    }
++    return splits;
++}
++
++static inline size_t common_fit_unit_device(int ip, int n_units, const std::vector<float> & splits) {
++    const size_t nd = splits.size();
++    if (nd == 0 || n_units <= 0) {
++        return 0;
++    }
++    const float pos = float(ip) / float(n_units);
++    size_t dev = (size_t) (std::upper_bound(splits.begin(), splits.end(), pos) - splits.begin());
++    if (dev >= nd) {
++        dev = nd - 1;
++    }
++    return dev;
++}
++
++static inline bool common_fit_draft_locality_ok(
++        int                        tgt_n_layer_place,
++        int                        draft_n_layer_place,
++        int                        draft_n_layer_nextn,
++        bool                       shares_model,
++        const std::vector<float> & init_splits,
++        const std::vector<float> & prop_splits) {
++    if (draft_n_layer_place <= 0) {
++        return false;
++    }
++    const int tgt_n_units   = tgt_n_layer_place + 1;
++    const int dft_n_units   = draft_n_layer_place + 1;
++    const size_t tgt_out_dev = common_fit_unit_device(tgt_n_layer_place, tgt_n_units, prop_splits);
++    const size_t dft_out_init = common_fit_unit_device(draft_n_layer_place, dft_n_units, init_splits);
++    const size_t dft_out_prop = common_fit_unit_device(draft_n_layer_place, dft_n_units, prop_splits);
++
++    // Draft units must never move off the probe device.  For a shared-weights (embedded) MTP head the
++    // draft output IS the target output, so it must also stay on the target output's device; a separate
++    // draft head is its own model laid out by the same tensor_split and may sit on a different device.
++    if (dft_out_prop != dft_out_init) {
++        return false;
++    }
++    if (shares_model && dft_out_prop != tgt_out_dev) {
++        return false;
++    }
++
++    if (draft_n_layer_nextn > 0) {
++        const int il_start = std::max(0, draft_n_layer_place - draft_n_layer_nextn);
++        for (int il = il_start; il < draft_n_layer_place; ++il) {
++            const size_t dev_init = common_fit_unit_device(il, dft_n_units, init_splits);
++            const size_t dev_prop = common_fit_unit_device(il, dft_n_units, prop_splits);
++            if (dev_prop != dev_init || (shares_model && dev_prop != tgt_out_dev)) {
++                return false;
++            }
++        }
++    } else {
++        // Standalone draft: keep all layers on the same devices as the probe so accounting stays valid.
++        for (int il = 0; il < draft_n_layer_place; ++il) {
++            const size_t dev_init = common_fit_unit_device(il, dft_n_units, init_splits);
++            const size_t dev_prop = common_fit_unit_device(il, dft_n_units, prop_splits);
++            if (dev_prop != dev_init) {
++                return false;
++            }
++        }
++    }
++    return true;
++}
++
++static inline std::vector<int> common_fit_draft_initial_counts(
++        int                          n_layer_place,
++        const std::vector<int64_t> & free_bytes) {
++    const size_t nd = free_bytes.size();
++    std::vector<int> counts(nd, 0);
++    if (nd == 0 || n_layer_place <= 0) {
++        return counts;
++    }
++    const std::vector<float> splits = common_fit_normalize_splits_from_free(free_bytes);
++    const int n_units = n_layer_place + 1;
++    for (int ip = 0; ip < n_units; ++ip) {
++        counts[common_fit_unit_device(ip, n_units, splits)]++;
++    }
++    return counts;
++}
++
++static inline common_fit_draft_balance_result common_fit_draft_balance_plan(
++        const common_fit_draft_balance_input & in) {
++    common_fit_draft_balance_result res;
++    const size_t nd = in.free_bytes.size();
++    if (!in.enabled || !in.is_layer_split || !in.has_draft || in.explicit_tensor_split ||
++        !in.has_host_experts || nd < 2 || in.n_layer_place < 2) {
++        return res;
++    }
++    if (in.target_dense_bytes.size() != nd || in.host_expert_bytes.size() != nd ||
++        in.draft_model_bytes.size() != nd || in.draft_context_bytes.size() != nd ||
++        in.draft_compute_bytes.size() != nd) {
++        return res;
++    }
++    if (in.draft_n_layer_place <= 0) {
++        return res;
++    }
++
++    int64_t total_draft = 0;
++    int64_t total_dense = 0;
++    int64_t total_experts = 0;
++    std::vector<int64_t> draft_bytes(nd, 0);
++    std::vector<int64_t> headroom(nd, 0);
++    for (size_t d = 0; d < nd; ++d) {
++        int64_t dc = in.draft_compute_bytes[d] > 0 ? in.draft_compute_bytes[d] : 0;
++        if (in.draft_compute_cap > 0 && dc > in.draft_compute_cap) {
++            dc = in.draft_compute_cap;
++        }
++        const int64_t dm = in.draft_model_bytes[d] > 0 ? in.draft_model_bytes[d] : 0;
++        const int64_t dk = in.draft_context_bytes[d] > 0 ? in.draft_context_bytes[d] : 0;
++        draft_bytes[d] = dm + dk + dc;
++        total_draft += draft_bytes[d];
++
++        const int64_t td = in.target_dense_bytes[d] > 0 ? in.target_dense_bytes[d] : 0;
++        const int64_t he = in.host_expert_bytes[d] > 0 ? in.host_expert_bytes[d] : 0;
++        total_dense += td;
++        total_experts += he;
++        headroom[d] = in.free_bytes[d] - td - draft_bytes[d] - he;
++    }
++
++    if (total_draft <= 0 || total_experts <= 0) {
++        return res;
++    }
++
++    const int64_t avg_expert_per_layer = total_experts / (int64_t) in.n_layer_place;
++    const int64_t avg_dense_per_layer  = total_dense / (int64_t) (in.n_layer_place + 1);
++    const int64_t shift_cost = avg_expert_per_layer + avg_dense_per_layer;
++    if (shift_cost <= 0) {
++        return res;
++    }
++
++    const std::vector<float> init_splits = common_fit_normalize_splits_from_free(in.free_bytes);
++    std::vector<int> counts = common_fit_draft_initial_counts(in.n_layer_place, in.free_bytes);
++    res.init_counts = counts;
++    res.headroom_before = headroom;
++
++    int64_t min_before = headroom[0];
++    for (size_t d = 1; d < nd; ++d) {
++        min_before = std::min(min_before, headroom[d]);
++    }
++    res.min_hr_before = min_before;
++
++    // Shift boundary layers between adjacent devices while min pair headroom strictly increases
++    // and draft output/MTP layers remain co-located with target output and probe devices.
++    // Keep at least 1 unit on non-last devices and at least 2 units (1 layer + output) on the last device.
++    int n_shifts = 0;
++    const int max_shifts = in.n_layer_place;
++    while (n_shifts < max_shifts) {
++        bool moved = false;
++        size_t best_src = nd;
++        size_t best_dst = nd;
++        int64_t best_gain = 0;
++        int64_t best_pair_min = 0;
++
++        for (size_t d = 0; d + 1 < nd; ++d) {
++            const size_t pair[2][2] = { { d, d + 1 }, { d + 1, d } };
++            for (int k = 0; k < 2; ++k) {
++                const size_t src = pair[k][0];
++                const size_t dst = pair[k][1];
++                const int min_keep = (src == nd - 1) ? 2 : 1;
++                if (counts[src] <= min_keep) {
++                    continue;
++                }
++                const int64_t cur_min = std::min(headroom[src], headroom[dst]);
++                const int64_t new_src = headroom[src] + shift_cost;
++                const int64_t new_dst = headroom[dst] - shift_cost;
++                const int64_t new_min = std::min(new_src, new_dst);
++                const int64_t gain = new_min - cur_min;
++                if (gain > best_gain || (gain == best_gain && gain > 0 && new_min < best_pair_min)) {
++                    if (in.require_draft_locality || in.draft_n_layer_place > 0) {
++                        std::vector<int> cand_counts = counts;
++                        cand_counts[src]--;
++                        cand_counts[dst]++;
++                        const std::vector<float> cand_splits = common_fit_normalize_splits_from_counts(cand_counts);
++                        if (!common_fit_draft_locality_ok(
++                                in.n_layer_place, in.draft_n_layer_place, in.draft_n_layer_nextn,
++                                !in.require_draft_locality, init_splits, cand_splits)) {
++                            continue;
++                        }
++                    }
++                    best_gain = gain;
++                    best_pair_min = new_min;
++                    best_src = src;
++                    best_dst = dst;
++                    moved = true;
++                }
++            }
++        }
++
++        if (!moved) {
++            break;
++        }
++        counts[best_src]--;
++        counts[best_dst]++;
++        headroom[best_src] += shift_cost;
++        headroom[best_dst] -= shift_cost;
++        n_shifts++;
++    }
++
++    int64_t min_after = headroom[0];
++    for (size_t d = 1; d < nd; ++d) {
++        min_after = std::min(min_after, headroom[d]);
++    }
++
++    res.headroom_after = headroom;
++    res.min_hr_after   = min_after;
++    res.counts         = counts;
++    res.n_shifts       = n_shifts;
++
++    if (n_shifts <= 0) {
++        return res;
++    }
++
++    if (in.n_skip_nextn > 0) {
++        size_t id_last = nd - 1;
++        while (id_last > 0 && res.counts[id_last] == 0) {
++            id_last--;
++        }
++        res.counts[id_last] += in.n_skip_nextn;
++    }
++
++    res.applied = true;
++    return res;
++}
 diff --git a/common/fit.cpp b/common/fit.cpp
-index 79ecf9d0a..947d23870 100644
+index 79ecf9d0a..e3d943b32 100644
 --- a/common/fit.cpp
 +++ b/common/fit.cpp
-@@ -55,6 +55,230 @@ private:
+@@ -1,4 +1,5 @@
+ #include "fit.h"
++#include "fit-draft-balance.h"
+ 
+ #include "common.h"
+ #include "json.h"
+@@ -55,6 +56,230 @@ private:
      ggml_log_level min_level;
  };
  
@@ -1467,7 +1798,7 @@ index 79ecf9d0a..947d23870 100644
  static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
          const std::vector<std::string> & paths_model,
          const llama_model_params * mparams,
-@@ -64,7 +288,12 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
+@@ -64,7 +289,14 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
          uint32_t & hp_ngl_skip,
          uint32_t & hp_n_ctx_train,
          uint32_t & hp_n_expert,
@@ -1477,11 +1808,29 @@ index 79ecf9d0a..947d23870 100644
 +        std::vector<std::pair<ggml_backend_dev_t, size_t>> * host_experts_out = nullptr,
 +        std::vector<size_t> * kv_bytes_out = nullptr,
 +        size_t * kv_pool_vram_out = nullptr,
-+        size_t * kv_pool_ram_out = nullptr) {
++        size_t * kv_pool_ram_out = nullptr,
++        uint32_t * n_layer_nextn_out = nullptr,
++        uint32_t * n_layer_place_out = nullptr) {
      common_fit_log_scope log_scope(log_level);
  
      llama_model_params mparams_copy = *mparams;
-@@ -95,6 +324,24 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
+@@ -75,6 +307,15 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
+     if (model == nullptr) {
+         throw std::runtime_error("failed to load model");
+     }
++    // Capture the model geometry before the context is created: a separate MTP/qwen4exp draft cannot
++    // build a context during fitting (ctx_other is absent), but the fit balance still needs its layer
++    // count to keep draft locality across a proposed -sm layer split.
++    if (n_layer_nextn_out != nullptr) {
++        *n_layer_nextn_out = llama_model_n_layer_nextn(model);
++    }
++    if (n_layer_place_out != nullptr) {
++        *n_layer_place_out = llama_model_n_layer_weights(model);
++    }
+ 
+     llama_context * ctx = llama_init_from_model(model, *cparams);
+     if (ctx == nullptr) {
+@@ -95,6 +336,24 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
  
      llama_memory_breakdown memory_breakdown = llama_get_memory_breakdown(ctx);
  
@@ -1506,7 +1855,7 @@ index 79ecf9d0a..947d23870 100644
      for (const auto & [buft, mb] : memory_breakdown) {
          if (ggml_backend_buft_is_host(buft)) {
              ret.back().mb.model   += mb.model;
-@@ -112,6 +359,11 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
+@@ -112,6 +371,11 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
                  ret[i].mb.model   += mb.model;
                  ret[i].mb.context += mb.context;
                  ret[i].mb.compute += mb.compute;
@@ -1518,7 +1867,7 @@ index 79ecf9d0a..947d23870 100644
                  break;
              }
          }
-@@ -157,7 +409,30 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
+@@ -157,7 +421,30 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
          devs.push_back(llama_model_get_device(model, i));
      }
  
@@ -1550,7 +1899,7 @@ index 79ecf9d0a..947d23870 100644
      hp_ngl         = llama_model_n_layer_weights(model) - llama_model_n_layer_nextn(model);
      if (mparams->load_mtp) {
          hp_ngl    += llama_model_n_layer_nextn(model);
-@@ -167,6 +442,27 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
+@@ -167,6 +454,27 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
      hp_n_ctx_train = llama_model_n_ctx_train(model);
      hp_n_expert    = llama_model_n_expert(model);
  
@@ -1578,7 +1927,7 @@ index 79ecf9d0a..947d23870 100644
  
      common_memory_breakdown_print(ctx);
  
-@@ -275,11 +571,80 @@ common_device_memory_data_vec common_get_device_memory_data(
+@@ -275,11 +583,80 @@ common_device_memory_data_vec common_get_device_memory_data(
      return ret;
  }
  
@@ -1659,9 +2008,32 @@ index 79ecf9d0a..947d23870 100644
      typedef std::vector<llama_device_memory_data> dmds_t;
      const llama_model_params default_mparams = llama_model_default_params();
  
-@@ -321,10 +686,48 @@ static void common_params_fit_impl(
+@@ -296,6 +673,9 @@ static void common_params_fit_impl(
+ 
+     dmds_t   dmds_extra;       // memory of the extra model, laid out on the devices of the main model
+     uint32_t n_ctx_extra = 0;  // context that memory was measured at
++    int      draft_n_layer_place = 0;
++    int      draft_n_layer_nextn = 0;
++    bool     draft_has_geom      = false;
+ 
+     // the extra model competes for the same memory as the main model, add it to every measurement
+     // its memory is measured again whenever the context it follows changes
+@@ -310,6 +690,8 @@ static void common_params_fit_impl(
+             uint32_t nsk_extra = 0;
+             uint32_t nct_extra = 0;
+             uint32_t nex_extra = 0;
++            uint32_t n_nextn_extra = 0;
++            uint32_t n_layer_extra = 0;
+ 
+             extra->cparams->n_ctx = cparams->n_ctx;
+ 
+@@ -319,14 +701,59 @@ static void common_params_fit_impl(
+             dmds_t measured;
+             try {
                  measured = common_get_device_memory_data_impl(
-                     extra->paths_model, extra->mparams, extra->cparams, devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, log_level);
+-                    extra->paths_model, extra->mparams, extra->cparams, devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, log_level);
++                    extra->paths_model, extra->mparams, extra->cparams, devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, log_level,
++                    nullptr, nullptr, nullptr, nullptr, nullptr, &n_nextn_extra, &n_layer_extra);
              } catch (const std::runtime_error & e) {
 -                // the extra model is optional, fit the main model alone rather than giving up
 -                LOG_WRN("%s: failed to measure the memory of the extra model, fitting without it: %s\n", __func__, e.what());
@@ -1674,6 +2046,9 @@ index 79ecf9d0a..947d23870 100644
 +                // draft shares with the main model.
                  dmds_extra = dmds_t(devs.size() + 1);
                  n_ctx_extra = cparams->n_ctx;
++                draft_n_layer_place = (int) n_layer_extra;
++                draft_n_layer_nextn = (int) n_nextn_extra;
++                draft_has_geom      = draft_n_layer_place > 0;
 +                if (extra->reserve_bytes == 0) {
 +                    LOG_WRN("%s: failed to measure the memory of the extra model, fitting without it: %s\n",
 +                            __func__, e.what());
@@ -1709,8 +2084,13 @@ index 79ecf9d0a..947d23870 100644
 +                // `measured` is empty: the code below dereferences it, so the fallback must not fall through.
                  return;
              }
++            draft_n_layer_place = (int) n_layer_extra;
++            draft_n_layer_nextn = (int) n_nextn_extra;
++            draft_has_geom      = draft_n_layer_place > 0;
  
-@@ -361,10 +764,30 @@ static void common_params_fit_impl(
+             dmds_extra = dmds_t(devs.size() + 1);
+             dmds_extra.back().mb = measured.back().mb;
+@@ -361,10 +788,30 @@ static void common_params_fit_impl(
          }
      };
  
@@ -1742,7 +2122,7 @@ index 79ecf9d0a..947d23870 100644
  
      // saturate instead of overflowing, this also preserves the UINT32_MAX sentinel of n_ctx_min:
      const uint32_t n_ctx_max       = (uint32_t) std::min<uint64_t>(uint64_t(hp_nct)    * n_streams, UINT32_MAX);
-@@ -376,11 +799,26 @@ static void common_params_fit_impl(
+@@ -376,11 +823,26 @@ static void common_params_fit_impl(
          if (n_streams > 1) {
              LOG_TRC("%s: context size unset and KV cache not unified -> using %" PRIu32 " for %" PRIu32 " sequences:\n",
                  __func__, n_ctx_max, n_streams);
@@ -1770,7 +2150,7 @@ index 79ecf9d0a..947d23870 100644
  
      const size_t nd = devs.size(); // number of devices
  
-@@ -390,7 +828,627 @@ static void common_params_fit_impl(
+@@ -390,7 +852,627 @@ static void common_params_fit_impl(
          margins.push_back(margins_s[0]);
      } else {
          for (size_t id = 0; id < nd; id++) {
@@ -2399,7 +2779,95 @@ index 79ecf9d0a..947d23870 100644
          }
      }
  
-@@ -476,6 +1534,7 @@ static void common_params_fit_impl(
+@@ -468,6 +1550,87 @@ static void common_params_fit_impl(
+                 }
+             }
+             if (!changes_needed) {
++                const char * env_draft_bal = getenv("LLAMA_FIT_DRAFT_BALANCE");
++                const bool draft_bal_on = env_draft_bal == nullptr || atoi(env_draft_bal) != 0;
++                bool user_tensor_split = false;
++                if (mparams->tensor_split != nullptr) {
++                    for (size_t id = 0; id < nd; id++) {
++                        if (mparams->tensor_split[id] != 0.0f) {
++                            user_tensor_split = true;
++                            break;
++                        }
++                    }
++                }
++                const bool tgt_full_offload = mparams->n_gpu_layers < 0 ||
++                    mparams->n_gpu_layers >= (int32_t) hp_ngl + 1;
++                const bool dft_full_offload = extra != nullptr &&
++                    (extra->shares_model ||
++                     (extra->mparams != nullptr &&
++                      (extra->mparams->n_gpu_layers < 0 ||
++                       (draft_has_geom && extra->mparams->n_gpu_layers >= draft_n_layer_place + 1))));
++                if (draft_bal_on && mparams->split_mode == LLAMA_SPLIT_MODE_LAYER &&
++                    tgt_full_offload && dft_full_offload &&
++                    extra != nullptr && tensor_split != nullptr && !user_tensor_split &&
++                    host_total > 0 && nd > 1 && hp_ngl >= 2 &&
++                    (extra->shares_model || draft_has_geom)) {
++                    common_fit_draft_balance_input bin;
++                    bin.enabled                = true;
++                    bin.is_layer_split         = true;
++                    bin.has_draft              = true;
++                    bin.explicit_tensor_split  = false;
++                    bin.has_host_experts       = true;
++                    bin.require_draft_locality = !extra->shares_model;
++                    bin.n_layer_place          = (int) hp_ngl;
++                    bin.n_skip_nextn           = (int) hp_nsk;
++                    bin.draft_n_layer_place    = draft_n_layer_place;
++                    bin.draft_n_layer_nextn    = draft_n_layer_nextn;
++                    int64_t max_dc = 0;
++                    for (size_t id = 0; id < nd && id < dmds_extra.size(); id++) {
++                        max_dc = std::max<int64_t>(max_dc, (int64_t) dmds_extra[id].mb.compute);
++                    }
++                    const uint32_t target_ub = cparams->n_ubatch > 0
++                        ? cparams->n_ubatch
++                        : (extra->cparams != nullptr ? extra->cparams->n_ubatch : 0);
++                    bin.draft_compute_cap = (extra->cparams != nullptr && extra->cparams->ctx_type == LLAMA_CONTEXT_TYPE_MTP)
++                        ? common_fit_draft_compute_cap_bytes(max_dc, target_ub, getenv("MTP_DRAFT_N_UBATCH"), (int64_t) (256 * MiB))
++                        : 0;
++                    bin.free_bytes.assign(nd, 0);
++                    bin.target_dense_bytes.assign(nd, 0);
++                    bin.host_expert_bytes.assign(nd, 0);
++                    bin.draft_model_bytes.assign(nd, 0);
++                    bin.draft_context_bytes.assign(nd, 0);
++                    bin.draft_compute_bytes.assign(nd, 0);
++                    for (size_t id = 0; id < nd; id++) {
++                        bin.free_bytes[id] = (int64_t) dmds_full[id].free;
++                        const int64_t dm = id < dmds_extra.size() ? (int64_t) dmds_extra[id].mb.model   : 0;
++                        const int64_t dk = id < dmds_extra.size() ? (int64_t) dmds_extra[id].mb.context : 0;
++                        const int64_t dc = id < dmds_extra.size() ? (int64_t) dmds_extra[id].mb.compute : 0;
++                        bin.draft_model_bytes[id]   = dm;
++                        bin.draft_context_bytes[id] = dk;
++                        bin.draft_compute_bytes[id] = dc;
++                        const int64_t full_m = (int64_t) dmds_full[id].mb.model;
++                        bin.target_dense_bytes[id] = full_m > dm ? (full_m - dm) : 0;
++                        bin.host_expert_bytes[id]  = id < host_expert_bytes.size() ? (int64_t) host_expert_bytes[id] : 0;
++                    }
++                    const common_fit_draft_balance_result bal = common_fit_draft_balance_plan(bin);
++                    if (bal.applied) {
++                        std::string ts_desc;
++                        for (size_t id = 0; id < nd; id++) {
++                            tensor_split[id] = (float) bal.counts[id];
++                            if (id > 0) {
++                                ts_desc += ", ";
++                            }
++                            ts_desc += std::to_string(bal.counts[id]);
++                        }
++                        mparams->tensor_split = tensor_split;
++                        LOG_INF("%s: draft-aware -sm layer balance (LLAMA_FIT_DRAFT_BALANCE=0 disables): "
++                                "shifted %d layer(s) to balance draft reserve; tensor_split=[%s] "
++                                "(min headroom %" PRId64 " -> %" PRId64 " MiB)\n",
++                                __func__, bal.n_shifts, ts_desc.c_str(),
++                                bal.min_hr_before / MiB, bal.min_hr_after / MiB);
++                        return;
++                    }
++                }
+                 LOG_TRC("%s: targets for free memory can be met on all devices, no changes needed\n", __func__);
+                 return;
+             }
+@@ -476,6 +1639,7 @@ static void common_params_fit_impl(
  
      // step 2: try reducing memory use by reducing the context size
  
@@ -2407,7 +2875,7 @@ index 79ecf9d0a..947d23870 100644
      {
          int64_t global_surplus = sum_projected_free;
          if (nd == 0) {
-@@ -486,6 +1545,7 @@ static void common_params_fit_impl(
+@@ -486,6 +1650,7 @@ static void common_params_fit_impl(
              }
          }
          if (global_surplus < 0) {
@@ -2415,7 +2883,7 @@ index 79ecf9d0a..947d23870 100644
              if (nd <= 1) {
                  LOG_TRC("%s: cannot meet free memory target of %" PRId64 " MiB, need to reduce device memory by %" PRId64 " MiB\n",
                      __func__, margins[0]/MiB, -global_surplus/MiB);
-@@ -494,7 +1554,15 @@ static void common_params_fit_impl(
+@@ -494,7 +1659,15 @@ static void common_params_fit_impl(
                      "%s: cannot meet free memory targets on all devices, need to use %" PRId64 " MiB less in total\n",
                      __func__, -global_surplus/MiB);
              }
@@ -2432,7 +2900,7 @@ index 79ecf9d0a..947d23870 100644
                  if (n_ctx_max > n_ctx_min_total) {
                      int64_t sum_used_target = sum_free;
                      if (nd == 0) {
-@@ -541,6 +1609,7 @@ static void common_params_fit_impl(
+@@ -541,6 +1714,7 @@ static void common_params_fit_impl(
                              LOG_TRC("%s: entire model can be fit by reducing context\n", __func__);
                              return;
                          }
@@ -2440,7 +2908,7 @@ index 79ecf9d0a..947d23870 100644
                          LOG_TRC("%s: entire model should be fit across devices by reducing context\n", __func__);
                      } else {
                          const int64_t memory_reduction = sum_projected_used - sum_projected_used_min_ctx;
-@@ -557,6 +1626,56 @@ static void common_params_fit_impl(
+@@ -557,6 +1731,56 @@ static void common_params_fit_impl(
                  }
              } else {
                  LOG_TRC("%s: context size set by user to %" PRIu32 " -> no change\n", __func__, cparams->n_ctx);
@@ -2497,7 +2965,7 @@ index 79ecf9d0a..947d23870 100644
              }
          }
      }
-@@ -731,6 +1850,22 @@ static void common_params_fit_impl(
+@@ -731,6 +1955,22 @@ static void common_params_fit_impl(
          return ret;
      };
  
@@ -2520,7 +2988,7 @@ index 79ecf9d0a..947d23870 100644
      int64_t global_surplus_cpu_moe = 0;
      if (hp_nex > 0) {
          const static std::string pattern_moe_all = "blk\\.\\d+\\.ffn_(up|down|gate_up|gate)_(ch|)exps"; // matches all MoE tensors
-@@ -865,6 +2000,15 @@ static void common_params_fit_impl(
+@@ -865,6 +2105,15 @@ static void common_params_fit_impl(
      }
      assert(id_dense_start < nd);
  
@@ -2536,7 +3004,7 @@ index 79ecf9d0a..947d23870 100644
      LOG_TRC("%s: converting dense-only layers to full layers and filling them front-to-back with overflow to next device/system memory:\n", __func__);
      for (size_t id = 0; id <= id_dense_start && id_dense_start < nd; id++) {
          std::vector<ngl_t> ngl_per_device_high = ngl_per_device;
-@@ -877,13 +2021,14 @@ static void common_params_fit_impl(
+@@ -877,13 +2126,14 @@ static void common_params_fit_impl(
          size_t id_dense_start_high = nd - 1;
          std::vector<int64_t> mem_high = get_memory_for_layers(__func__, ngl_per_device_high, overflow_bufts);
  
@@ -2555,7 +3023,7 @@ index 79ecf9d0a..947d23870 100644
  
                  std::vector<ngl_t> ngl_per_device_test = ngl_per_device;
                  size_t id_dense_start_test = id_dense_start;
-@@ -901,7 +2046,7 @@ static void common_params_fit_impl(
+@@ -901,7 +2151,7 @@ static void common_params_fit_impl(
                  }
                  const std::vector<int64_t> mem_test = get_memory_for_layers(__func__, ngl_per_device_test, overflow_bufts);
  
@@ -2564,7 +3032,7 @@ index 79ecf9d0a..947d23870 100644
                      ngl_per_device = ngl_per_device_test;
                      mem            = mem_test;
                      id_dense_start = id_dense_start_test;
-@@ -943,7 +2088,7 @@ static void common_params_fit_impl(
+@@ -943,7 +2193,7 @@ static void common_params_fit_impl(
              }
              LOG_TRC("%s: trying to fit one extra layer with overflow_type=LAYER_FRACTION_UP\n", __func__);
              std::vector<int64_t> mem_test = get_memory_for_layers(__func__, ngl_per_device_test, overflow_bufts_test);
@@ -2573,7 +3041,7 @@ index 79ecf9d0a..947d23870 100644
                  ngl_per_device = ngl_per_device_test;
                  overflow_bufts = overflow_bufts_test;
                  mem            = mem_test;
-@@ -954,7 +2099,7 @@ static void common_params_fit_impl(
+@@ -954,7 +2204,7 @@ static void common_params_fit_impl(
                  ngl_per_device_test[id].overflow_type = LAYER_FRACTION_GATE;
                  LOG_TRC("%s: trying to fit one extra layer with overflow_type=LAYER_FRACTION_GATE\n", __func__);
                  mem_test = get_memory_for_layers(__func__, ngl_per_device_test, overflow_bufts_test);
@@ -2582,7 +3050,7 @@ index 79ecf9d0a..947d23870 100644
                      ngl_per_device = ngl_per_device_test;
                      overflow_bufts = overflow_bufts_test;
                      mem            = mem_test;
-@@ -966,7 +2111,7 @@ static void common_params_fit_impl(
+@@ -966,7 +2216,7 @@ static void common_params_fit_impl(
                  ngl_per_device_test[id].overflow_type = LAYER_FRACTION_ATTN;
                  LOG_TRC("%s: trying to fit one extra layer with overflow_type=LAYER_FRACTION_ATTN\n", __func__);
                  mem_test = get_memory_for_layers(__func__, ngl_per_device_test, overflow_bufts_test);
@@ -2591,7 +3059,7 @@ index 79ecf9d0a..947d23870 100644
                      ngl_per_device = ngl_per_device_test;
                      overflow_bufts = overflow_bufts_test;
                      mem            = mem_test;
-@@ -1006,11 +2151,14 @@ enum common_params_fit_status common_fit_params(
+@@ -1006,11 +2256,14 @@ enum common_params_fit_status common_fit_params(
          ggml_log_level log_level) {
      const int64_t t0_us = llama_time_us();
      common_params_fit_status status = COMMON_PARAMS_FIT_STATUS_SUCCESS;
@@ -3826,7 +4294,7 @@ index a960c0b12..191ab7e57 100644
      return K->type != V->type && !ggml_cuda_fattn_tile_kv_mixed_ok(K, V);
  }
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 67d7338a8..6aadb4a70 100644
+index 48aec9a4e..5f9760620 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -4,6 +4,11 @@
@@ -9249,6 +9717,19 @@ index b8d51a65d..07b172785 100644
      if (!inp_attn) { inp_attn = build_attn_inp_kv(); }
  
      ggml_tensor * h_norm;
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 06d9babe5..0cd286cde 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -189,6 +189,8 @@ llama_build(test-qsa-multiseq-purity.cpp)
+ llama_build_and_test(test-fusion-gate-beta-multiseq.cpp LINK ggml)
+ llama_build_and_test(test-fa-causal.cpp LINK ggml LABEL "main behavior backend")
+ llama_build_and_test(test-moe-cache-plan.cpp LABEL "main behavior")
++# draft-aware -sm layer fit balance helper (PR #627): CPU-only, no model/GPU needed.
++llama_build_and_test(test-fit-draft-balance.cpp LABEL "main behavior")
+ # scheduler prefill MoE up+gate split-merge decision table (PR #622, default ON with
+ # GGML_SCHED_PREFILL_MOE_MERGE=0 kill switch): CPU-only, no model/GPU needed.
+ llama_build_and_test(test-sched-moe-merge-plan.cpp LABEL "main behavior")
 diff --git a/tests/test-arg-parser.cpp b/tests/test-arg-parser.cpp
 index a7517364b..19cc4b525 100644
 --- a/tests/test-arg-parser.cpp
@@ -9299,6 +9780,100 @@ index a7517364b..19cc4b525 100644
      argv = {"binary_name", "-lm", "none"};
      assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
      assert(params.load_mode == LLAMA_LOAD_MODE_NONE);
+diff --git a/tests/test-fit-draft-balance.cpp b/tests/test-fit-draft-balance.cpp
+new file mode 100644
+index 000000000..bfa959179
+--- /dev/null
++++ b/tests/test-fit-draft-balance.cpp
+@@ -0,0 +1,88 @@
++// CPU-only tests for the pure draft-aware -sm layer fit balance helper (common/fit-draft-balance.h).
++#include "../common/fit-draft-balance.h"
++
++#include <cstdio>
++#include <cstdlib>
++
++#define CHECK(cond)                                                              \
++    do {                                                                         \
++        if (!(cond)) {                                                           \
++            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
++            std::abort();                                                        \
++        }                                                                        \
++    } while (0)
++
++int main() {
++    const int64_t MiB = 1024LL * 1024LL;
++    // MTP draft compute cap follows MTP_DRAFT_N_UBATCH (default 512), with a 256 MiB floor.
++    CHECK(common_fit_draft_compute_cap_bytes(1024 * MiB, 6144, nullptr) == 256 * MiB);
++    CHECK(common_fit_draft_compute_cap_bytes(6144 * MiB, 6144, nullptr) == 512 * MiB);
++    CHECK(common_fit_draft_compute_cap_bytes(1024 * MiB, 512, nullptr) == 0);
++    CHECK(common_fit_draft_compute_cap_bytes(1024 * MiB, 6144, "0") == 0);
++    CHECK(common_fit_draft_compute_cap_bytes(1024 * MiB, 6144, "128") == 256 * MiB);
++
++    // External 1-layer draft: its output unit stays on device 1 across [3,2] -> [2,3], so the shift is
++    // allowed even though the target output layer is on device 1 (a separate draft need not match it).
++    {
++        common_fit_draft_balance_input in;
++        in.enabled = true;
++        in.is_layer_split = true;
++        in.has_draft = true;
++        in.has_host_experts = true;
++        in.require_draft_locality = true; // separate draft (shares_model = false)
++        in.n_layer_place = 4;
++        in.draft_n_layer_place = 1;
++        in.free_bytes = {900, 1200};
++        in.target_dense_bytes = {100, 100};
++        in.host_expert_bytes = {200, 200};
++        in.draft_model_bytes = {10, 10};
++        in.draft_context_bytes = {0, 0};
++        in.draft_compute_bytes = {0, 0};
++        const auto r = common_fit_draft_balance_plan(in);
++        CHECK(r.applied);
++        CHECK(r.n_shifts == 1);
++        CHECK(r.init_counts.size() == 2 && r.init_counts[0] == 3 && r.init_counts[1] == 2);
++        CHECK(r.counts[0] == 2 && r.counts[1] == 3);
++        CHECK(r.min_hr_after > r.min_hr_before);
++    }
++    // Balanced free memory: nothing to shift.
++    {
++        common_fit_draft_balance_input in;
++        in.enabled = true;
++        in.is_layer_split = true;
++        in.has_draft = true;
++        in.has_host_experts = true;
++        in.require_draft_locality = true;
++        in.n_layer_place = 4;
++        in.draft_n_layer_place = 1;
++        in.free_bytes = {1000, 1000};
++        in.target_dense_bytes = {100, 100};
++        in.host_expert_bytes = {200, 200};
++        in.draft_model_bytes = {10, 10};
++        in.draft_context_bytes = {0, 0};
++        in.draft_compute_bytes = {0, 0};
++        const auto r = common_fit_draft_balance_plan(in);
++        CHECK(!r.applied);
++        CHECK(r.n_shifts == 0);
++    }
++    // An explicit user tensor_split disables the pass.
++    {
++        common_fit_draft_balance_input in;
++        in.enabled = true;
++        in.is_layer_split = true;
++        in.has_draft = true;
++        in.has_host_experts = true;
++        in.explicit_tensor_split = true;
++        in.n_layer_place = 4;
++        in.draft_n_layer_place = 1;
++        in.free_bytes = {900, 1200};
++        in.target_dense_bytes = {100, 100};
++        in.host_expert_bytes = {200, 200};
++        in.draft_model_bytes = {10, 10};
++        in.draft_context_bytes = {0, 0};
++        in.draft_compute_bytes = {0, 0};
++        CHECK(!common_fit_draft_balance_plan(in).applied);
++    }
++    std::printf("[PASS] test_fit_draft_balance\n");
++    return 0;
++}
 diff --git a/tests/test-recurrent-state-depth.cpp b/tests/test-recurrent-state-depth.cpp
 index efa3ebcfe..8c8d9ade5 100644
 --- a/tests/test-recurrent-state-depth.cpp
