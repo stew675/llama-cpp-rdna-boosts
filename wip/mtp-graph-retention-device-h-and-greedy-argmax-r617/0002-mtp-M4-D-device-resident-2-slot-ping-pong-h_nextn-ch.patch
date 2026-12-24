@@ -1,0 +1,699 @@
+From cea7912243b8b68832eecf491e8b1a4b84c0f17c Mon Sep 17 00:00:00 2001
+From: yikuaier <445078388@qq.com>
+Date: Thu, 24 Dec 2026 08:23:23 +0800
+Subject: [PATCH 2/3] mtp(M4-D): device-resident 2-slot ping-pong h_nextn
+ chaining
+
+The MTP draft steps used to round-trip the hidden state h_nextn through the host (D2H after
+each draft step, H2D for the next), costing ~0.9 ms per draft window on 2x R9700 -sm layer.
+
+Keep a device-resident F32 buffer [n_embd_nextn, 2 * n_seq_max] in the draft context and
+ping-pong the two slots (step i writes slot i & 1 and reads slot (i & 1) ^ 1).  Step 0 uploads
+pending_h into slot 1 and the draft graph writes its output rows with ggml_set_rows() using a
+host-written I64 row-index input (slot * n_seq_max + seq_id); no graph rebuild or pointer
+change is needed between steps.  Enabled when the draft context shares the output device with
+the target and all MTP layers live on it; LLAMA_MTP_DRAFT_DEV_H=0 restores the host path.
+
+-sm tensor: a separate `-md` MTP model builds its own Meta (tensor-split) wrapper over the same
+simple devices, so the target/draft `model.dev_output()` handles differ even though the split is
+the same.  The compatibility check now accepts two Meta devices whose ordered simple-device lists
+match (same count, same handles in the same order); the ping-pong buffer then lives in the draft
+context's Meta buffer as a MIRRORED tensor (one copy per simple device), written by the draft
+graph's ggml_set_rows() and by the host upload on every device, and read by the draft graph's
+ggml_get_rows() on the same streams.  Plain single-device behaviour (same handle) is unchanged.
+---
+ common/speculative.cpp  | 100 +++++++++++++++++++++-
+ src/llama-context.cpp   | 183 ++++++++++++++++++++++++++++++++++++++--
+ src/llama-context.h     |  15 ++++
+ src/llama-ext.h         |   7 ++
+ src/llama-graph.cpp     |  44 +++++++++-
+ src/llama-graph.h       |  29 ++++++-
+ src/llama-mtp-helpers.h |  53 ++++++++++++
+ 7 files changed, 412 insertions(+), 19 deletions(-)
+ create mode 100644 src/llama-mtp-helpers.h
+
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 320f1f992..520c8d097 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -13,6 +13,7 @@
+ #include "speculative-adaptive.h"
+ 
+ #include "../src/llama-ext.h" // staging API: llama_set_embeddings_nextn_from (used by the MTP prompt-tail ingest)
++#include "../src/llama-mtp-helpers.h" // pure C++ MTP ping-pong helpers (M4-D)
+ 
+ #include <algorithm>
+ #include <array>
+@@ -2255,6 +2256,16 @@ static bool mtp_dev_rows_enabled() {
+     return enabled;
+ }
+ 
++// M4-D: device-resident 2-slot ping-pong h_nextn buffer across consecutive MTP draft steps.
++// LLAMA_MTP_DRAFT_DEV_H=0 restores the host D2H+H2D h_row round-trip per draft step.
++static bool mtp_draft_dev_h_enabled() {
++    static const bool enabled = [] {
++        const char * e = getenv("LLAMA_MTP_DRAFT_DEV_H");
++        return e == nullptr || e[0] == '\0' || atoi(e) != 0;
++    }();
++    return enabled;
++}
++
+ // The target and the drafter share ONE process-wide expert cache (ggml/src/ggml-cuda/moe-expert-cache.cu: the
+ // arena, the host pool and the per-table remap buffer are global, and a table is keyed by (layer, role, device) --
+ // no context identity, because the in-model MTP head is the same model).  On the DEVICE h-rows path the two
+@@ -2321,8 +2332,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     // target h rows on the device (llama_set_embeddings_nextn_dev): the catch-up in process() reads row k - 1 of the last
+     // target decode in place, and row n_batch_tgt + seq_id for the first token of seq_id, uploaded from pending_h
+     // pending_h stays on the host: process() and accept() fetch it before the next target decode overwrites the rows
+-    bool    dev_rows    = false;
+-    int32_t n_batch_tgt = 0;
++    bool    dev_rows          = false;
++    bool    draft_dev_h       = false;
++    int32_t draft_dev_h_n_seq = 0;
++    int32_t n_batch_tgt       = 0;
+     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
+     // per-sequence "do not draft" latch, set when the drafter could not place a batch even into an empty
+     // cache (issue #297).  Sticky for the request so one poison chunk cannot make every later chunk pay the
+@@ -2540,11 +2553,30 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+             }
+         }
+         SPC_TRC("- target h rows on the device: %s\n", dev_rows ? "yes" : "no");
++
++        // M4-D: device-resident 2-slot ping-pong h_nextn chain inside ctx_dft draft steps
++        {
++            const bool env_on   = mtp_draft_dev_h_enabled();
++            const bool same_dev = llama_mtp_draft_dev_h_same_device(ctx_dft, ctx_tgt);
++            const int32_t n_seq_dft = (int32_t) llama_n_seq_max(ctx_dft);
++            const bool seq_ok   = n_seq_dft >= (int32_t) n_seq;
++            const bool buf_ok   = env_on && !chain_heads && !is_mem_shared && same_dev && seq_ok &&
++                                  llama_mtp_draft_dev_h_init(ctx_dft, true);
++            draft_dev_h = mtp_draft_dev_h_eligible(env_on, chain_heads, is_mem_shared, same_dev && seq_ok, buf_ok);
++            if (draft_dev_h) {
++                draft_dev_h_n_seq = n_seq_dft;
++            }
++        }
++        SPC_TRC("- draft h ping-pong on device (M4-D): %s\n", draft_dev_h ? "yes" : "no");
+         dft_skip.assign(n_seq, false);
+     }
+ 
+     ~common_speculative_impl_draft_mtp() override {
+         auto * ctx_dft = this->params.ctx_dft;
++        if (draft_dev_h) {
++            llama_mtp_draft_dev_h_set_mode(ctx_dft, false, 0);
++            llama_mtp_draft_dev_h_init(ctx_dft, false);
++        }
+         if (dev_rows) {
+             llama_set_ctx_state_src(ctx_dft, nullptr);
+             llama_set_embeddings_nextn_dev(this->params.ctx_tgt, false);
+@@ -2952,7 +2984,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+             }
+ 
+             const int32_t idx = batch.add(dp.id_last, dp.pos0, seq_id, true);
+-            batch.set_embd_state(idx, { pending_h[seq_id].data(), 1, (size_t) n_embd });
++            if (!draft_dev_h) {
++                batch.set_embd_state(idx, { pending_h[seq_id].data(), 1, (size_t) n_embd });
++            }
+ 
+             i_last[seq_id] = idx;
+ 
+@@ -2961,6 +2995,51 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+             }
+         }
+ 
++        // M4-D: upload step-0 pending_h into ping-pong read slot uniformly for all active seqs
++        // (never mix set_embd_state and set_embd_state_row in the same batch).
++        bool use_draft_dev_h_round = false;
++        if (draft_dev_h && n_drafting > 0) {
++            const int32_t init_read_slot = mtp_draft_read_slot(0); // slot 1; step 0 writes slot 0
++            bool all_ok = true;
++            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++                if (!drafting[seq_id]) {
++                    continue;
++                }
++                const int32_t row = mtp_draft_row_idx(init_read_slot, draft_dev_h_n_seq, seq_id);
++                if (row < 0 || !llama_mtp_draft_dev_h_set_rows(ctx_dft, row, 1, pending_h[seq_id].data())) {
++                    all_ok = false;
++                    break;
++                }
++            }
++            if (all_ok) {
++                use_draft_dev_h_round = true;
++                for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++                    if (!drafting[seq_id]) {
++                        continue;
++                    }
++                    const int32_t row = mtp_draft_row_idx(init_read_slot, draft_dev_h_n_seq, seq_id);
++                    batch.set_embd_state_row(i_last[seq_id], row);
++                }
++            } else {
++                for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++                    if (!drafting[seq_id]) {
++                        continue;
++                    }
++                    batch.set_embd_state(i_last[seq_id], { pending_h[seq_id].data(), 1, (size_t) n_embd });
++                }
++            }
++        }
++
++        struct draft_dev_h_guard {
++            llama_context * ctx;
++            bool active;
++            ~draft_dev_h_guard() {
++                if (active) {
++                    llama_mtp_draft_dev_h_set_mode(ctx, false, 0);
++                }
++            }
++        } dev_h_guard { ctx_dft, use_draft_dev_h_round };
++
+         if (align && n_drafting > 1) {
+             align_draft_caps(drafting, n_drafting);
+         }
+@@ -2994,6 +3073,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                 llama_set_nextn_layer_offset(ctx_dft, i);
+             }
+ 
++            if (use_draft_dev_h_round) {
++                if (!llama_mtp_draft_dev_h_set_mode(ctx_dft, true, mtp_draft_write_slot(i))) {
++                    SPC_ERR("llama_mtp_draft_dev_h_set_mode[%d] failed\n", i);
++                    break;
++                }
++            }
++
+             int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+             if (ret != 0) {
+                 SPC_ERR("llama_process[%d] returned %d\n", i, ret);
+@@ -3013,7 +3099,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                 auto * smpl = smpls[seq_id].get();
+ 
+                 const llama_token id_sampled = common_sampler_sample(smpl, ctx_dft, i_last[seq_id], true);
+-                const float * h_row = llama_get_embeddings_nextn_ith(ctx_dft, i_last[seq_id]);
++                const float * h_row = use_draft_dev_h_round ? nullptr : llama_get_embeddings_nextn_ith(ctx_dft, i_last[seq_id]);
+ 
+                 const auto * cur_p = common_sampler_get_candidates(smpl, true);
+ 
+@@ -3068,6 +3154,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                     const int32_t idx = batch.add(id, dp.pos0, seq_id, true);
+                     batch.set_embd_state(idx, { h_row, 1, (size_t) n_embd });
+                     i_last[seq_id] = idx;
++                } else if (use_draft_dev_h_round) {
++                    const int32_t next_read_slot = mtp_draft_write_slot(i); // step i wrote this slot; step i+1 reads it
++                    const int32_t row = mtp_draft_row_idx(next_read_slot, draft_dev_h_n_seq, seq_id);
++                    const int32_t idx = batch.add(id, dp.pos0 + i + 1, seq_id, true);
++                    batch.set_embd_state_row(idx, row);
++                    i_last[seq_id] = idx;
+                 } else {
+                     const int32_t idx = batch.add(id, dp.pos0 + i + 1, seq_id, true);
+                     batch.set_embd_state(idx, { h_row, 1, (size_t) n_embd });
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 250233faa..e493e91c3 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -3159,6 +3159,149 @@ bool llama_context::set_h_nextn_rows(int64_t row0, int64_t n_rows, const float *
+     return true;
+ }
+ 
++bool llama_context::mtp_draft_dev_h_init(bool enable) {
++    synchronize();
++
++    auto reset = [&]() {
++        h_nextn_draft_dev        = nullptr;
++        h_nextn_draft_dev_dev    = nullptr;
++        h_nextn_draft_backend    = nullptr;
++        h_nextn_draft_active     = false;
++        h_nextn_draft_write_slot = 0;
++        buf_h_nextn_draft_dev.reset();
++        ctx_h_nextn_draft_dev.reset();
++    };
++
++    reset();
++
++    if (!enable) {
++        return true;
++    }
++
++    if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP || !cparams.embeddings_nextn || cparams.pooling_type != LLAMA_POOLING_TYPE_NONE) {
++        return false;
++    }
++
++    const int64_t n_embd_nextn = model.hparams.n_embd_nextn();
++    const int64_t n_embd_state = (int64_t) llama_batch_ext_select_n_embd_state(cparams.ctx_type, model.hparams);
++    if (n_embd_nextn <= 0 || n_embd_nextn != n_embd_state || cparams.n_seq_max == 0) {
++        return false;
++    }
++
++    const int64_t n_rows = 2 * (int64_t) cparams.n_seq_max;
++    const size_t  n_bytes = (size_t) n_embd_nextn * (size_t) n_rows * sizeof(float);
++    if (n_bytes > 64u * 1024u * 1024u) {
++        LLAMA_LOG_WARN("%s: ping-pong buffer (%zu bytes) exceeds 64 MiB cap; using host h rows\n", __func__, n_bytes);
++        return false;
++    }
++
++    h_nextn_draft_dev_dev = model.dev_output();
++    h_nextn_draft_backend = h_nextn_draft_dev_dev ? backend_from_dev(h_nextn_draft_dev_dev) : nullptr;
++    if (h_nextn_draft_backend == nullptr) {
++        reset();
++        return false;
++    }
++
++    ggml_init_params params = {
++        /*.mem_size   =*/ ggml_tensor_overhead(),
++        /*.mem_buffer =*/ nullptr,
++        /*.no_alloc   =*/ true,
++    };
++    ctx_h_nextn_draft_dev.reset(ggml_init(params));
++
++    h_nextn_draft_dev = ggml_new_tensor_2d(ctx_h_nextn_draft_dev.get(), GGML_TYPE_F32, n_embd_nextn, n_rows);
++    ggml_set_name(h_nextn_draft_dev, "h_nextn_draft_dev");
++
++    ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(h_nextn_draft_dev_dev);
++    // require at least one backend to read the buffer and avoid cross-device split mismatch
++    bool supported = false;
++    for (const auto & backend : backends) {
++        if (ggml_backend_supports_buft(backend.get(), buft)) {
++            supported = true;
++            break;
++        }
++    }
++    if (!supported) {
++        reset();
++        return false;
++    }
++
++    buf_h_nextn_draft_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_h_nextn_draft_dev.get(), buft));
++    if (!buf_h_nextn_draft_dev) {
++        reset();
++        return false;
++    }
++    ggml_backend_buffer_set_usage(buf_h_nextn_draft_dev.get(), GGML_BACKEND_BUFFER_USAGE_COMPUTE);
++
++    LLAMA_LOG_INFO("%s: %10s M4-D draft ping-pong h_nextn buffer size = %8.3f MiB (%" PRId64 " rows)\n",
++            __func__, ggml_backend_buffer_name(buf_h_nextn_draft_dev.get()),
++            ggml_backend_buffer_get_size(buf_h_nextn_draft_dev.get())/1024.0/1024.0, n_rows);
++
++    return true;
++}
++
++bool llama_context::mtp_draft_dev_h_same_device(const llama_context * ctx_tgt) const {
++    if (ctx_tgt == nullptr || model.dev_output() == nullptr) {
++        return false;
++    }
++    // require output device of ctx_dft to match output device of ctx_tgt: the same machine device,
++    // or under `-sm tensor` two Meta wrappers over the same ordered simple devices (a separate `-md`
++    // MTP model creates its own Meta device over the same GPUs, so pointer identity alone rejects a
++    // compatible split)
++    ggml_backend_dev_t dev_dft = model.dev_output();
++    ggml_backend_dev_t dev_tgt = ctx_tgt->model.dev_output();
++    const bool dft_meta = ggml_backend_dev_is_meta(dev_dft);
++    const bool tgt_meta = dev_tgt != nullptr && ggml_backend_dev_is_meta(dev_tgt);
++    const size_t dft_n  = dft_meta ? ggml_backend_meta_dev_n_devs(dev_dft) : 1;
++    const size_t tgt_n  = tgt_meta ? ggml_backend_meta_dev_n_devs(dev_tgt) : 1;
++    bool simple_devs_equal = true;
++    if (dev_dft != dev_tgt && dft_meta && tgt_meta) {
++        simple_devs_equal = dft_n == tgt_n;
++        for (size_t j = 0; simple_devs_equal && j < dft_n; ++j) {
++            simple_devs_equal = ggml_backend_meta_dev_simple_dev(dev_dft, j) ==
++                                ggml_backend_meta_dev_simple_dev(dev_tgt, j);
++        }
++    }
++    if (!mtp_draft_dev_h_devices_compatible(dev_dft == dev_tgt, dft_meta, dft_n, tgt_meta, tgt_n, simple_devs_equal)) {
++        return false;
++    }
++    // Check MTP layer(s) [n_layer, n_layer_all), not trunk layer 0 (which sits on ROCm0 under -sm layer).
++    const uint32_t il_start = model.hparams.n_layer();
++    const uint32_t il_end   = model.hparams.n_layer_all;
++    if (il_start >= il_end) {
++        return false;
++    }
++    for (uint32_t il = il_start; il < il_end; ++il) {
++        ggml_backend_dev_t dev_mtp = model.dev_layer((int) il);
++        if (dev_mtp != nullptr && dev_mtp != dev_dft) {
++            return false;
++        }
++    }
++    return true;
++}
++
++bool llama_context::mtp_draft_dev_h_set_rows(int64_t row0, int64_t n_rows, const float * data) {
++    if (h_nextn_draft_dev == nullptr || data == nullptr || row0 < 0 || n_rows < 0 || row0 + n_rows > h_nextn_draft_dev->ne[1]) {
++        return false;
++    }
++    ggml_backend_tensor_set(h_nextn_draft_dev, data, row0*h_nextn_draft_dev->nb[1], n_rows*h_nextn_draft_dev->nb[1]);
++    return true;
++}
++
++bool llama_context::mtp_draft_dev_h_set_mode(bool active, int32_t write_slot) {
++    if (active) {
++        if (h_nextn_draft_dev == nullptr || (write_slot != 0 && write_slot != 1)) {
++            return false;
++        }
++        h_nextn_draft_active     = true;
++        h_nextn_draft_write_slot = write_slot;
++        return true;
++    }
++    h_nextn_draft_active     = false;
++    h_nextn_draft_write_slot = 0;
++    return true;
++}
++
+ bool llama_context::set_ctx_state_src(llama_context * ctx_src) {
+     if (cparams.ctx_state_src != ctx_src) {
+         sched_need_reserve = true;
+@@ -4168,7 +4311,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+     }
+ 
+     const bool has_state_row = !batch_inp.tokens.empty() && batch_inp.tokens[0].state_row >= 0;
+-    if (has_state_row && !supports_state_row()) {
++    if (has_state_row && !(h_nextn_draft_active ? (h_nextn_draft_dev != nullptr) : supports_state_row())) {
+         LLAMA_LOG_ERROR("%s: this context cannot read state rows (needs an MTP context and an h_nextn device buffer in ctx_state_src)\n", __func__);
+         return -1;
+     }
+@@ -4423,7 +4566,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+     }
+ 
+     // ordering for the h_nextn device buffer, as for the layer input buffer
+-    llama_context * state_src     = has_state_row ? cparams.ctx_state_src : nullptr;
++    llama_context * state_src     = (has_state_row && !h_nextn_draft_active) ? cparams.ctx_state_src : nullptr;
+     ggml_backend_t  state_backend = nullptr;
+     if (state_src) {
+         state_backend = backend_from_dev(state_src->h_nextn_dev_dev);
+@@ -4442,7 +4585,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+             }
+         }
+     }
+-    const bool write_h_nextn = cparams.embeddings_nextn_dev && h_nextn_dev != nullptr;
++    const bool write_h_nextn       = cparams.embeddings_nextn_dev && h_nextn_dev != nullptr && !h_nextn_draft_active;
++    const bool write_h_nextn_draft = h_nextn_draft_active && h_nextn_draft_dev != nullptr;
+     if (write_h_nextn && ev_h_nextn_read_recorded) {
+         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
+     }
+@@ -4616,7 +4760,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+             }
+ 
+             // the device buffer replaces the host extraction when it is active (build_h_nextn_dev(), #31927)
+-            if (nextn_rows && !write_h_nextn) {
++            if (nextn_rows && !write_h_nextn && !write_h_nextn_draft) {
+                 if (nextn_unneeded) {
+                     // the host row bookkeeping below is kept: embd_batch_idxs must stay aligned with the dense unmasked
+                     // host rows, or output_reorder()'s nextn permutation would place a later ub's rows wrongly
+@@ -4663,7 +4807,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+         if (has_next && readback_sync && (n_outputs > 0 || layer_inp_read || nextn_read)) {
+             sync_readback(t_logits, sched_x);
+             sync_readback(t_embd, sched_x);
+-            sync_readback(t_h_nextn, sched_x);
++            if (!write_h_nextn_draft) {
++                sync_readback(t_h_nextn, sched_x);
++            }
+             if (layer_inp_read) {
+                 for (uint32_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
+                     if (cparams.embeddings_layer_inp[il]) {
+@@ -4905,7 +5051,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+             }
+ 
+             // the device buffer replaces the host extraction when it is active (build_h_nextn_dev(), #31927)
+-            if (nextn_rows && !write_h_nextn) {
++            if (nextn_rows && !write_h_nextn && !write_h_nextn_draft) {
+                 if (nextn_unneeded) {
+                     // the host row bookkeeping below is kept: embd_batch_idxs must stay aligned with the dense unmasked
+                     // host rows, or output_reorder()'s nextn permutation would place a later ubatch's rows wrongly
+@@ -5684,9 +5830,12 @@ llm_graph_params llama_context::graph_params(
+         /*.moe_cache   =*/ moe_cache.get(),
+         /*.layer_inp_dev =*/ layer_inp_dev,
+         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
+-        /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
+-        /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
+-        /*.nextn_tail_skip =*/ skip_nextn_tail,
++        /*.h_nextn_dev         =*/ h_nextn_draft_active ? h_nextn_draft_dev : (cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr),
++        /*.h_nextn_src         =*/ h_nextn_draft_active ? h_nextn_draft_dev : (supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr),
++        /*.h_nextn_draft_write =*/ h_nextn_draft_active && h_nextn_draft_dev != nullptr,
++        /*.h_nextn_draft_slot  =*/ &h_nextn_draft_write_slot,
++        /*.h_nextn_draft_n_seq =*/ (int32_t) cparams.n_seq_max,
++        /*.nextn_tail_skip     =*/ skip_nextn_tail,
+         /*.w_scales    =*/ &model.w_scales,
+         /*.samplers    =*/ sampling.samplers,
+         /*.mtp_draft   =*/ mtp_draft_full ? nullptr : mtp_draft.get(),
+@@ -8814,6 +8963,22 @@ bool llama_set_ctx_state_src(llama_context * ctx, llama_context * ctx_src) {
+     return ctx->set_ctx_state_src(ctx_src);
+ }
+ 
++bool llama_mtp_draft_dev_h_init(llama_context * ctx, bool enable) {
++    return ctx != nullptr && ctx->mtp_draft_dev_h_init(enable);
++}
++
++bool llama_mtp_draft_dev_h_same_device(const llama_context * ctx_dft, const llama_context * ctx_tgt) {
++    return ctx_dft != nullptr && ctx_dft->mtp_draft_dev_h_same_device(ctx_tgt);
++}
++
++bool llama_mtp_draft_dev_h_set_rows(llama_context * ctx, int64_t row0, int64_t n_rows, const float * data) {
++    return ctx != nullptr && ctx->mtp_draft_dev_h_set_rows(row0, n_rows, data);
++}
++
++bool llama_mtp_draft_dev_h_set_mode(llama_context * ctx, bool active, int32_t write_slot) {
++    return ctx != nullptr && ctx->mtp_draft_dev_h_set_mode(active, write_slot);
++}
++
+ bool llama_set_embeddings_layer_inp_attn(llama_context * ctx, bool value) {
+     return ctx->set_embeddings_layer_inp_attn(value);
+ }
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 9231bda3f..e94523e7d 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -146,6 +146,12 @@ struct llama_context {
+     bool get_h_nextn_rows(int64_t row0, int64_t n_rows, float * out);
+     bool set_h_nextn_rows(int64_t row0, int64_t n_rows, const float * data);
+ 
++    // M4-D: device-resident 2-slot ping-pong h_nextn buffer for MTP draft steps
++    bool mtp_draft_dev_h_init(bool enable);
++    bool mtp_draft_dev_h_same_device(const llama_context * ctx_tgt) const;
++    bool mtp_draft_dev_h_set_rows(int64_t row0, int64_t n_rows, const float * data);
++    bool mtp_draft_dev_h_set_mode(bool active, int32_t write_slot);
++
+     // state rows read from the h_nextn device buffer of ctx_src, see llama_set_ctx_state_src()
+     bool set_ctx_state_src(llama_context * ctx_src);
+     bool supports_state_row() const;
+@@ -729,6 +735,15 @@ private:
+     bool ev_h_nextn_written_synced   = false;
+     bool ev_h_nextn_read_recorded    = false;
+ 
++    // M4-D: 2-slot ping-pong device buffer for MTP draft steps, F32 [n_embd_nextn, 2 * n_seq_max]
++    ggml_context_ptr        ctx_h_nextn_draft_dev;
++    ggml_backend_buffer_ptr buf_h_nextn_draft_dev;
++    ggml_tensor *           h_nextn_draft_dev        = nullptr;
++    ggml_backend_dev_t      h_nextn_draft_dev_dev    = nullptr;
++    ggml_backend_t          h_nextn_draft_backend    = nullptr;
++    bool                    h_nextn_draft_active     = false;
++    int32_t                 h_nextn_draft_write_slot = 0;
++
+     // keep copies of the per-sequence memory on the device
+     std::map<llama_seq_id, llama_memory_buffers> mem_storage;
+ 
+diff --git a/src/llama-ext.h b/src/llama-ext.h
+index 4ebb3ed61..dd4ab8cee 100644
+--- a/src/llama-ext.h
++++ b/src/llama-ext.h
+@@ -246,6 +246,13 @@ LLAMA_API void llama_model_set_attn_rot(struct llama_model * model, bool value);
+ // stale data.  0 (the default) = every row is needed.  Used by the MTP prompt-tail ingest (LLAMA_MTP_INGEST_TAIL);
+ // the skip it enables is a bisect kill-switch away (LLAMA_MTP_TAIL_READBACK=0 reads every row again).
+ LLAMA_API void llama_set_embeddings_nextn_from(struct llama_context * ctx, llama_seq_id seq_id, llama_pos pos);
++
++// Device-resident 2-slot ping-pong buffer for MTP draft hidden state rows (M4-D).
++// Avoids synchronous D2H + H2D round-trips of h_nextn between consecutive draft steps.
++LLAMA_API bool llama_mtp_draft_dev_h_init(struct llama_context * ctx, bool enable);
++LLAMA_API bool llama_mtp_draft_dev_h_same_device(const struct llama_context * ctx_dft, const struct llama_context * ctx_tgt);
++LLAMA_API bool llama_mtp_draft_dev_h_set_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, const float * data);
++LLAMA_API bool llama_mtp_draft_dev_h_set_mode(struct llama_context * ctx, bool active, int32_t write_slot);
+ // span id of an entry, 0 (default) = no span
+ // a span is one run of entries in one sequence, a batch with spans must fit in one ubatch
+ // with mean, cls or last pooling, each span is pooled instead of each sequence
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 56917ce06..6c0a58ddc 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -424,6 +424,29 @@ bool llm_graph_input_batch_idxs::can_reuse(const llm_graph_params & params) {
+     return idxs->ne[0] == params.ubatch.n_tokens;
+ }
+ 
++void llm_graph_input_draft_dst_rows::set_input(const llama_ubatch * ubatch) {
++    const int64_t n_tokens = ubatch->n_tokens;
++
++    GGML_ASSERT(slot_ptr != nullptr && n_seq > 0);
++    GGML_ASSERT(ggml_backend_buffer_is_host(idxs->buffer));
++
++    const int32_t write_slot = *slot_ptr;
++    GGML_ASSERT(write_slot == 0 || write_slot == 1);
++
++    int64_t * data = (int64_t *) idxs->data;
++    for (int64_t i = 0; i < n_tokens; ++i) {
++        const int32_t seq_id = ubatch->seq_id[i][0];
++        GGML_ASSERT(seq_id >= 0 && seq_id < n_seq);
++        data[i] = (int64_t) write_slot * n_seq + seq_id;
++    }
++}
++
++bool llm_graph_input_draft_dst_rows::can_reuse(const llm_graph_params & params) {
++    return idxs->ne[0] == params.ubatch.n_tokens &&
++           slot_ptr    == params.h_nextn_draft_slot &&
++           n_seq       == params.h_nextn_draft_n_seq;
++}
++
+ void llm_graph_input_pos::set_input(const llama_ubatch * ubatch) {
+     if (ubatch->pos && pos) {
+         const int64_t n_tokens = ubatch->n_tokens;
+@@ -1965,9 +1988,12 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
+     hdmd             (model.hdmd.rot.empty() ? nullptr : &model.hdmd),
+     layer_inp_dev    (params.layer_inp_dev),
+     layer_inp_src    (params.layer_inp_src),
+-    h_nextn_dev      (params.h_nextn_dev),
+-    h_nextn_src      (params.h_nextn_src),
+-    nextn_tail_skip  (params.nextn_tail_skip),
++    h_nextn_dev         (params.h_nextn_dev),
++    h_nextn_src         (params.h_nextn_src),
++    h_nextn_draft_write (params.h_nextn_draft_write),
++    h_nextn_draft_slot  (params.h_nextn_draft_slot),
++    h_nextn_draft_n_seq (params.h_nextn_draft_n_seq),
++    nextn_tail_skip     (params.nextn_tail_skip),
+     w_scales         (params.w_scales),
+     samplers         (params.samplers),
+     mtp_draft        (params.mtp_draft),
+@@ -5123,6 +5149,18 @@ void llm_graph_context::build_h_nextn_dev() const {
+         GGML_ASSERT(src->ne[2]*src->ne[3] == n_tokens);
+     }
+ 
++    if (h_nextn_draft_write) {
++        auto inp = std::make_unique<llm_graph_input_draft_dst_rows>(h_nextn_draft_slot, h_nextn_draft_n_seq);
++
++        inp->idxs = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_tokens);
++        ggml_set_input(inp->idxs);
++
++        ggml_build_forward_expand(gf, ggml_set_rows(ctx0, h_nextn_dev, ggml_reshape_2d(ctx0, src, n_embd_out, n_tokens), inp->idxs));
++
++        res->add_input(std::move(inp));
++        return;
++    }
++
+     auto inp = std::make_unique<llm_graph_input_batch_idxs>();
+ 
+     inp->idxs = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_tokens);
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 52db74acc..c996c4278 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -193,6 +193,22 @@ public:
+     ggml_tensor * idxs = nullptr; // I64 [n_batch]
+ };
+ 
++// ping-pong destination row (write_slot * n_seq + seq_id) for MTP draft device h buffer (M4-D)
++class llm_graph_input_draft_dst_rows : public llm_graph_input_i {
++public:
++    llm_graph_input_draft_dst_rows(const int32_t * slot_ptr, int32_t n_seq)
++        : slot_ptr(slot_ptr), n_seq(n_seq) {}
++    virtual ~llm_graph_input_draft_dst_rows() = default;
++
++    void set_input(const llama_ubatch * ubatch) override;
++
++    bool can_reuse(const llm_graph_params & params) override;
++
++    ggml_tensor * idxs = nullptr; // I64 [n_batch]
++    const int32_t * slot_ptr = nullptr;
++    const int32_t   n_seq    = 0;
++};
++
+ class llm_graph_input_pos : public llm_graph_input_i {
+ public:
+     llm_graph_input_pos(uint32_t n_pos_per_embd, llama_rope_section_order rope_section_order = LLAMA_ROPE_SECTION_ORDER_TYXZ)
+@@ -971,6 +987,9 @@ struct llm_graph_params {
+     ggml_tensor * layer_inp_src = nullptr; // ctx_other's layer input device buffer (read)
+     ggml_tensor * h_nextn_dev   = nullptr; // own h_nextn device buffer (write)
+     ggml_tensor * h_nextn_src   = nullptr; // ctx_state_src's h_nextn device buffer (read)
++    bool            h_nextn_draft_write = false;   // M4-D: write h_nextn rows into ping-pong draft buffer
++    const int32_t * h_nextn_draft_slot  = nullptr; // live pointer to active write slot (0 or 1)
++    int32_t         h_nextn_draft_n_seq = 0;       // stride (n_seq_max) per ping-pong slot
+     bool nextn_tail_skip        = false;   // skip unmasked full-row nextn tail & device write when every row is unneeded
+     const llama_weight_scales * w_scales = nullptr;
+ 
+@@ -1077,9 +1096,10 @@ struct llm_graph_params {
+             cparams.causal_attn             == other.cparams.causal_attn             &&
+             layer_inp_dev == other.layer_inp_dev &&
+             layer_inp_src == other.layer_inp_src &&
+-            h_nextn_dev     == other.h_nextn_dev     &&
+-            h_nextn_src     == other.h_nextn_src     &&
+-            nextn_tail_skip == other.nextn_tail_skip &&
++            h_nextn_dev         == other.h_nextn_dev         &&
++            h_nextn_src         == other.h_nextn_src         &&
++            h_nextn_draft_write == other.h_nextn_draft_write &&
++            nextn_tail_skip     == other.nextn_tail_skip     &&
+             model == other.model &&
+             // (`arch` is not compared any more: the model pointer above already implies it, #31733)
+             gtype == other.gtype &&
+@@ -1274,6 +1294,9 @@ struct llm_graph_context {
+     ggml_tensor * layer_inp_src;
+     ggml_tensor * h_nextn_dev;
+     ggml_tensor * h_nextn_src;
++    bool            h_nextn_draft_write;
++    const int32_t * h_nextn_draft_slot;
++    int32_t         h_nextn_draft_n_seq;
+     const bool nextn_tail_skip;
+     const llama_weight_scales * w_scales;
+ 
+diff --git a/src/llama-mtp-helpers.h b/src/llama-mtp-helpers.h
+new file mode 100644
+index 000000000..8308f579f
+--- /dev/null
++++ b/src/llama-mtp-helpers.h
+@@ -0,0 +1,53 @@
++#pragma once
++
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++
++// Pure C++ helpers for MTP draft device-resident state ping-pong (M4-D).
++// Kept free of ggml/llama headers so host unit tests can include this directly.
++
++static inline int32_t mtp_draft_write_slot(int32_t step) {
++    return step & 1;
++}
++
++static inline int32_t mtp_draft_read_slot(int32_t step) {
++    return (step & 1) ^ 1;
++}
++
++static inline int32_t mtp_draft_row_idx(int32_t slot, int32_t n_seq, int32_t seq_id) {
++    if (slot < 0 || slot > 1 || n_seq <= 0 || seq_id < 0 || seq_id >= n_seq) {
++        return -1;
++    }
++    return slot * n_seq + seq_id;
++}
++
++// M4-D: the draft output device and the target output device are compatible when they are the same
++// device handle, or both are Meta (tensor-split) wrappers over the same ordered list of simple
++// devices.  Under `-sm tensor` the target and a separate `-md` MTP model each own a Meta wrapper
++// (ggml_backend_meta_device() keys on the model's split-state userdata), so pointer identity alone
++// rejected a compatible split.
++static inline bool mtp_draft_dev_h_devices_compatible(
++        bool same_handle,
++        bool dft_is_meta,
++        size_t dft_n_devs,
++        bool tgt_is_meta,
++        size_t tgt_n_devs,
++        bool simple_devs_equal) {
++    if (same_handle) {
++        return true;
++    }
++    if (!dft_is_meta || !tgt_is_meta) {
++        return false;
++    }
++    return dft_n_devs > 0 && dft_n_devs == tgt_n_devs && simple_devs_equal;
++}
++
++static inline bool mtp_draft_dev_h_eligible(
++        bool env_enabled,
++        bool chain_heads,
++        bool is_mem_shared,
++        bool same_device,
++        bool buf_ready) {
++    return env_enabled && !chain_heads && !is_mem_shared && same_device && buf_ready;
++}
+-- 
+2.55.0.windows.5
+

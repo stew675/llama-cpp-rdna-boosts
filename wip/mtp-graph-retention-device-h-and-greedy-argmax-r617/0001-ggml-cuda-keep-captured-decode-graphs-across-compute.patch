@@ -1,0 +1,360 @@
+From 48dcb9482c4a201cee6abb51ebf16a5e788e62fe Mon Sep 17 00:00:00 2001
+From: yikuaier <445078388@qq.com>
+Date: Thu, 24 Dec 2026 08:23:04 +0800
+Subject: [PATCH 1/3] ggml-cuda: keep captured decode graphs across
+ compute-buffer re-reserves and n_kv shape changes
+
+Two replay-guard false positives recaptured every split of the MTP verify graph on each request (2x R9700, Qwen3.8-Flash-Next IQ3_S, -sm layer -ub 2048, draft-mtp n_max 4):
+
+1. ggml_cuda_graph_props_match compared the whole ggml_tensor header, including the
+   ggml_backend_buffer* handle.  The prefill -> decode compute-buffer drop
+   (ggml_backend_sched_drop_buffers) re-creates the buffer objects; when the re-reserved
+   layout lands on the same addresses every tensor data pointer, view, source, type and
+   geometry is unchanged and the captured graph is still valid, yet the new handle
+   rejected the replay.  Compare the header without the buffer handle
+   (GGML_CUDA_GRAPH_IGNORE_BUFFER=0 restores the old compare).
+
+2. ggml_cuda_graph_shape_sig mixed only the first and last node geometry, so one cache
+   entry described several graph shapes once n_kv stepped at a 256-cell pad boundary or
+   reset when a request freed its cells.  Mix every node geometry into the signature
+   (GGML_CUDA_GRAPH_KEY_SHAPE=0 restores the old signature) so each shape keeps its own
+   entry instead of alternating.
+
+Follow-ups in the same change:
+- P2-1: compare each node's buffer metadata (buffer-type object, usage, presence) beside
+  the handle-free header compare, so a VA reused by a different buffer type / usage (or
+  flipping null <-> non-null) still recaptures.
+- P2-2: bump ggml_cuda_graph_mem_freed() on the plain cudaFree path of a CUDA buffer context.
+- P2-3: test ggml_cuda_graph_is_multi_token() BEFORE computing the graph key, so prefill
+  splits skip the first-weight walk and the structural signature entirely.
+- P1-1: cap the cuda_graphs map (default 256 entries, GGML_CUDA_GRAPH_MAX_ENTRIES) and
+  evict the least-recently-used entry (destroying its captured instances) before inserting
+  above the cap.  The count cap and LRU victim policy live in graph-cache-lru.h so the
+  host unit test can exercise them directly.
+- Speed-mine: mix every node/source data pointer and source geometry into the shape
+  signature, so the n_kv pad layouts that re-lay the compute buffer keep separate cache
+  entries instead of one entry alternating and recapturing on every request transition.
+
+Measured before the follow-ups (1 warmup + 3 reps x 256 tok, GGML_CUDA_GRAPH_TRACE=1):
+  properties_changed 354 -> 182, capture 352 -> 308, direct 3154 -> 2993,
+  replay 12467 -> 12672 (replay% 78.05 -> 79.33).
+Clean timing (no trace): TG mean 95.81 -> 97.10 t/s (+1.35 %), PP 2778 -> 2764 t/s,
+greedy output SHA-256 bit-identical on every rep.
+---
+ ggml/src/ggml-cuda/ggml-cuda.cu      | 139 +++++++++++++++++++++++----
+ ggml/src/ggml-cuda/graph-cache-lru.h |  36 +++++++
+ ggml/src/ggml-cuda/graph.cuh         |  20 +++-
+ 3 files changed, 172 insertions(+), 23 deletions(-)
+ create mode 100644 ggml/src/ggml-cuda/graph-cache-lru.h
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index b0f2494e7..0508a5c14 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2034,6 +2034,18 @@ ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(const ggml_cuda_graph_ke
+ 
+     auto it = cuda_graphs.find(key);
+     if (it == cuda_graphs.end()) {
++        // P1-1: hard cap on the number of cached graph entries.  TTL-only eviction (10 s idle) bounds the
++        // lifetime of a stale entry, not how many distinct shapes a burst of requests / a growing context
++        // leaves resident at once (every n_kv 256-cell bucket is a distinct entry, e.g. 85 splits x 2
++        // buckets on 2x R9700 -sm layer).  Inserting above the cap evicts the least-recently-used entry
++        // (the eviction destroys the ggml_cuda_graph and its captured instances via cudaGraphExecDestroy).
++        // GGML_CUDA_GRAPH_MAX_ENTRIES overrides the default (see graph-cache-lru.h).
++        const size_t max_entries = ggml_cuda_graph_max_entries(getenv("GGML_CUDA_GRAPH_MAX_ENTRIES"));
++        while (cuda_graphs.size() >= max_entries && !cuda_graphs.empty()) {
++            auto victim = ggml_cuda_graph_lru_victim(cuda_graphs.begin(), cuda_graphs.end(),
++                [](const auto & kv) { return kv.second->last_used_time; });
++            cuda_graphs.erase(victim);
++        }
+         it = cuda_graphs.emplace(key, std::make_unique<ggml_cuda_graph>()).first;
+     }
+     it->second->last_used_time = time_now;
+@@ -2409,6 +2421,9 @@ struct ggml_backend_cuda_buffer_context {
+         }
+         // A compute buffer allocated from the slab is a VIEW (handled above); everything else here is a
+         // plain cudaMalloc pointer.
++        // P2-2: a captured graph may bake this VA as a kernel argument (weights / KV / scratch), so a
++        // plain cudaFree invalidates in-flight graphs exactly like a pool or slab free does.
++        ggml_cuda_graph_mem_freed(device);
+         CUDA_CHECK(cudaFree(dev_ptr));
+     }
+ };
+@@ -12345,6 +12360,16 @@ static bool ggml_cuda_graph_key_by_weight() {
+     return on;
+ }
+ 
++// Whether the graph key's structural signature mixes every node's geometry (not only the first and last
++// node).  GGML_CUDA_GRAPH_KEY_SHAPE=0 restores the pre-fix signature (A/B and bisect only).
++static bool ggml_cuda_graph_key_shape() {
++    static const bool on = [] {
++        const char * e = getenv("GGML_CUDA_GRAPH_KEY_SHAPE");
++        return e == nullptr || atoi(e) != 0;
++    }();
++    return on;
++}
++
+ // The data of the first device-resident weight any node of the subgraph reads.  Under a split mode the
+ // layers' subgraphs share their first activation buffer but never their weights.
+ static const void * ggml_cuda_graph_first_weight(const ggml_cgraph * cgraph) {
+@@ -12394,6 +12419,36 @@ static uint64_t ggml_cuda_graph_shape_sig(const ggml_cgraph * cgraph) {
+     for (const char * c = nl->name; c < nl->name + GGML_MAX_NAME && *c; ++c) {
+         mix((uint64_t) (unsigned char) *c);
+     }
++    // The KV width (n_kv) is a padded value that steps at 256-cell boundaries and resets when a request
++    // frees its cells, so the same (first node, n_tokens, first weight) tuple can describe more than one
++    // graph shape over a server's life.  Mixing every node's geometry lets each shape keep its own cache
++    // entry instead of one entry alternating between shapes and recapturing on every transition.
++    //
++    // Speed-mine (residual properties_changed): an n_kv pad step re-lays the scheduler's shared compute
++    // buffer, so MoE splits whose own node geometry and first node do not change still have a host-weight
++    // copy or an expert-gate output move address.  Mixing every node and source data pointer (and the
++    // source geometry) gives each buffer layout its own cache entry, so returning to a layout already
++    // seen is a replay instead of a properties_changed warmup + recapture.  The signature only selects
++    // an entry: a hash collision still falls through to ggml_cuda_graph_props_match.
++    if (ggml_cuda_graph_key_shape()) {
++        for (int i = 0; i < cgraph->n_nodes; ++i) {
++            const ggml_tensor * n = cgraph->nodes[i];
++            for (int d = 0; d < GGML_MAX_DIMS; ++d) {
++                mix((uint64_t) n->ne[d]);
++            }
++            mix((uint64_t) (uintptr_t) n->data);
++            for (int j = 0; j < GGML_MAX_SRC; ++j) {
++                const ggml_tensor * src = n->src[j];
++                if (src == nullptr) {
++                    continue;
++                }
++                mix((uint64_t) (uintptr_t) src->data);
++                for (int d = 0; d < GGML_MAX_DIMS; ++d) {
++                    mix((uint64_t) src->ne[d]);
++                }
++            }
++        }
++    }
+     return h;
+ }
+ 
+@@ -12501,11 +12556,46 @@ static void ggml_cuda_graph_stats_arm() {
+     (void) armed;
+ }
+ 
++// The node-header compare.  With GGML_CUDA_GRAPH_IGNORE_BUFFER on (the default), the ggml_backend_buffer*
++// HANDLE is excluded: a captured graph bakes each tensor's data pointer and geometry, never the buffer
++// object that owns the memory.  A prefill -> decode compute-buffer drop (ggml_backend_sched_drop_buffers)
++// re-creates the buffer objects -- new handles -- and when the re-reserved layout lands on the same
++// addresses nothing a replay depends on has changed, so comparing the handle used to recapture every
++// split of the decode graph for nothing.  Every tensor address, view, source, type and geometry is still
++// compared.  GGML_CUDA_GRAPH_IGNORE_BUFFER=0 restores the handle compare (A/B and bisect only).
++static bool ggml_cuda_graph_node_match(const ggml_tensor * stored, const ggml_tensor * node) {
++    static const bool ignore_buffer = [] {
++        const char * e = getenv("GGML_CUDA_GRAPH_IGNORE_BUFFER");
++        return e == nullptr || atoi(e) != 0;
++    }();
++    if (!ignore_buffer) {
++        return memcmp(stored, node, sizeof(ggml_tensor)) == 0;
++    }
++    const size_t off = offsetof(ggml_tensor, buffer);
++    const char * a = (const char *) stored;
++    const char * b = (const char *) node;
++    return memcmp(a, b, off) == 0 &&
++           memcmp(a + off + sizeof(node->buffer), b + off + sizeof(node->buffer),
++                  sizeof(ggml_tensor) - off - sizeof(node->buffer)) == 0;
++}
++
++// P2-1: the buffer metadata compared alongside the header (see ggml_cuda_graph::prop_bufs).
++static ggml_cuda_graph::buffer_properties ggml_cuda_graph_node_buf(const ggml_tensor * node) {
++    ggml_cuda_graph::buffer_properties p = {};
++    if (node->buffer != nullptr) {
++        p.buft  = ggml_backend_buffer_get_type(node->buffer);
++        p.usage = (uint32_t) ggml_backend_buffer_get_usage(node->buffer);
++        p.has   = 1;
++    }
++    return p;
++}
++
+ // Does the stored property set still describe `cgraph` exactly?  This is a replay's only guard: it
+ // compares everything a capture baked into its executable graph -- the node's op/type/op_params/geometry/
+-// data/flags (and the `src[]`/`view_src`/`buffer` object identities), then each source's data pointer and
+-// geometry.  It reads the live tensors in place rather than assembling a temporary per node, and stops at
+-// the first difference: on a healthy decode it is the only per-node work `graph_compute` does.
++// data/flags (and the `src[]`/`view_src` object identities, plus the buffer handle unless
++// GGML_CUDA_GRAPH_IGNORE_BUFFER is on), then each source's data pointer and geometry.  It reads the live
++// tensors in place rather than assembling a temporary per node, and stops at the first difference: on a
++// healthy decode it is the only per-node work `graph_compute` does.
+ //
+ // The source run is looked up by source INDEX, so it is equivalent to the old fixed GGML_MAX_SRC compare:
+ // the node-header compare has already established that the null/non-null layout of `src[]` is unchanged.
+@@ -12516,7 +12606,14 @@ static bool ggml_cuda_graph_props_match(const ggml_cuda_graph & graph, const ggm
+ 
+     for (int i = 0; i < cgraph->n_nodes; i++) {
+         const ggml_tensor * node = cgraph->nodes[i];
+-        if (memcmp(&graph.prop_nodes[i], node, sizeof(ggml_tensor)) != 0) {
++        if (!ggml_cuda_graph_node_match(&graph.prop_nodes[i], node)) {
++            return false;
++        }
++
++        const ggml_cuda_graph::buffer_properties cur_buf = ggml_cuda_graph_node_buf(node);
++        if (graph.prop_bufs[i].buft  != cur_buf.buft ||
++            graph.prop_bufs[i].usage != cur_buf.usage ||
++            graph.prop_bufs[i].has   != cur_buf.has) {
+             return false;
+         }
+ 
+@@ -12555,10 +12652,12 @@ static void ggml_cuda_graph_props_store(ggml_cuda_graph & graph, const ggml_cgra
+     graph.prop_src_off.resize((size_t) cgraph->n_nodes + 1);
+     graph.prop_srcs.clear();
+     graph.prop_extra.resize(cgraph->n_nodes);
++    graph.prop_bufs.resize(cgraph->n_nodes);
+ 
+     for (int i = 0; i < cgraph->n_nodes; i++) {
+         const ggml_tensor * node = cgraph->nodes[i];
+         memcpy(&graph.prop_nodes[i], node, sizeof(ggml_tensor));
++        graph.prop_bufs[i] = ggml_cuda_graph_node_buf(node);
+         const ggml_tensor * scratch = ggml_cuda_convert_scratch(node);
+         graph.prop_extra[i] = scratch != nullptr ? scratch->data : nullptr;
+         for (int j = 0; j < GGML_MAX_SRC; ++j) {
+@@ -13324,12 +13423,24 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+     const bool op_timing = g_op_timing_on;
+ 
+ #ifdef USE_CUDA_GRAPH
+-    graph_key = ggml_cuda_graph_get_key(cgraph);
++    // PRE-FILL graphs use varying ubatch sizes, so each is a separate graph key and CUDA-graph capture
++    // never amortizes: the per-call update_required probe + failed capture is pure overhead.  Only
++    // single-token decode (stable shape) and the repeating verify widths benefit from graph replay.
++    // Skip the whole graph path (incl. the update_required probe) for multi-token graphs.  This must
++    // not use nodes[0]->ne[1] directly: a split-MoE decode split can start on an expert tensor whose
++    // ne[1] is n_expert_used (see ggml_cuda_graph_is_multi_token).
++    //
++    // P2-3: the width test comes BEFORE the key: ggml_cuda_graph_get_key walks every node and source
++    // of the split (first-weight lookup + the structural signature), and a prefill split that skips
++    // the graph path must not pay for a key it will not use.
++    if (!ggml_cuda_graph_is_multi_token(cgraph)) {
++        graph_key = ggml_cuda_graph_get_key(cgraph);
+ 
+-    graph = cuda_ctx->cuda_graph(graph_key);
+-    ggml_cuda_graph_set_enabled(cuda_ctx, graph);
++        graph = cuda_ctx->cuda_graph(graph_key);
++        ggml_cuda_graph_set_enabled(cuda_ctx, graph);
++    }
+ 
+-    if (!op_timing && graph->is_enabled()) {
++    if (graph != nullptr && !op_timing && graph->is_enabled()) {
+         // graph->uid is set only for a compatible graph (see ggml_cuda_graph_update_required), so a reused graph needs no new check
+         // -- except the KV stage decline, which can flip after that first check (issue #603).
+         const bool graph_reused     = cgraph->uid != 0 && cgraph->uid == graph->uid;
+@@ -13337,17 +13448,6 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+                                       !ggml_cuda_graph_kv_stage_declines(cgraph) &&
+                                       moe_cache_capture_safe(cuda_ctx->device, cgraph);
+         if (graph_compatible) {
+-            // PRE-FILL graphs use varying ubatch sizes, so each is a separate graph
+-            // key and CUDA-graph capture never amortizes: the per-call update_required
+-            // probe + failed capture is pure overhead. Measured pp512 is ~6.7% faster
+-            // with graphs OFF. Only single-token decode (stable shape) benefits from
+-            // graph replay. Skip the whole graph path (incl. the update_required probe)
+-            // for multi-token graphs. Note this must not use nodes[0]->ne[1] directly:
+-            // a split-MoE decode split can start on an expert tensor whose ne[1] is
+-            // n_expert_used (see ggml_cuda_graph_is_multi_token).
+-            if (ggml_cuda_graph_is_multi_token(cgraph)) {
+-                use_cuda_graph = false;
+-            } else {
+             const bool properties_changed = ggml_cuda_graph_update_required(graph, cgraph);
+ 
+             // A capture must NEVER start while the slab's wide band is armed.  The band is reclaimed at
+@@ -13422,7 +13522,6 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+                 graph->warmup_complete = false;
+                 graph->capture_deferred = true;
+             }
+-            } // else: not prefill
+         }
+     }
+ #endif // USE_CUDA_GRAPH
+diff --git a/ggml/src/ggml-cuda/graph-cache-lru.h b/ggml/src/ggml-cuda/graph-cache-lru.h
+new file mode 100644
+index 000000000..ca766f389
+--- /dev/null
++++ b/ggml/src/ggml-cuda/graph-cache-lru.h
+@@ -0,0 +1,36 @@
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <cstdlib>
++
++// Count cap / LRU eviction policy for the CUDA graph cache (cuda_graphs, see
++// ggml_backend_cuda_context::cuda_graph in ggml-cuda.cu).  Header-only and dependency-free so host
++// unit tests can check the policy directly.
++
++static constexpr size_t GGML_CUDA_GRAPH_MAX_ENTRIES_DEFAULT = 256;
++
++// GGML_CUDA_GRAPH_MAX_ENTRIES: positive override; unset / <= 0 / unparsable keeps the default.
++static inline size_t ggml_cuda_graph_max_entries(const char * env_value) {
++    const long v = env_value != nullptr ? atol(env_value) : 0;
++    return v > 0 ? (size_t) v : GGML_CUDA_GRAPH_MAX_ENTRIES_DEFAULT;
++}
++
++// Iterator of the least-recently-used entry (the smallest last_used value, first on ties), or
++// last when the range is empty.
++template <typename Iter, typename LastUsedFn>
++static inline Iter ggml_cuda_graph_lru_victim(Iter first, Iter last, LastUsedFn last_used) {
++    if (first == last) {
++        return last;
++    }
++    Iter victim = first;
++    int64_t best = last_used(*first);
++    for (Iter it = first; ++it != last; ) {
++        const int64_t t = last_used(*it);
++        if (t < best) {
++            best = t;
++            victim = it;
++        }
++    }
++    return victim;
++}
+diff --git a/ggml/src/ggml-cuda/graph.cuh b/ggml/src/ggml-cuda/graph.cuh
+index e22ce0401..84fd0cde1 100644
+--- a/ggml/src/ggml-cuda/graph.cuh
++++ b/ggml/src/ggml-cuda/graph.cuh
+@@ -4,6 +4,8 @@
+ 
+ #include "common-context.cuh"
+ 
++#include "graph-cache-lru.h"
++
+ #include <algorithm>
+ #include <unordered_map>
+ #include <utility>
+@@ -68,9 +70,10 @@ struct ggml_cuda_graph {
+     // `cgraph->uid` per split, so the `uid` early-out in ggml_cuda_graph_update_required cannot fire),
+     // so its per-node bytes are a decode-time cost: a fixed GGML_MAX_SRC layout spends 720 of its 1048
+     // bytes on slots a node leaves empty (measured: 1.4 non-null sources per node on a decode split).
+-    //   `prop_nodes`   the node header verbatim, `src[]`/`view_src`/`buffer` object identity included --
+-    //                  that is what the guard compares, and it is why a null/non-null source layout can
+-    //                  be taken for granted when the src run is walked.
++    //   `prop_nodes`   the node header verbatim, `src[]`/`view_src` object identity included (the backend
++    //                  buffer handle is excluded where GGML_CUDA_GRAPH_IGNORE_BUFFER is on -- see
++    //                  ggml_cuda_graph_node_match) -- that is what the guard compares, and it is why a
++    //                  null/non-null source layout can be taken for granted when the src run is walked.
+     //   `prop_srcs`    the data pointer, TYPE and geometry of every non-null source, in source index
+     //                  order.  `data`/`ne`/`nb`/`type` is the complete set of source properties the
+     //                  kernels' dispatch reads (a quantised type's block size, `ggml_is_quantized`,
+@@ -93,6 +96,17 @@ struct ggml_cuda_graph {
+     std::vector<src_properties> prop_srcs;
+     // convert scratch data pointer per node (not a src of any node, but captured kernels use it)
+     std::vector<const void *>   prop_extra;
++    // P2-1: the buffer metadata of each node (its buffer-type object, usage and presence), compared
++    // alongside the header.  The buffer HANDLE itself is excluded (see ggml_cuda_graph_node_match):
++    // a drop and re-reserve creates a new handle at the same addresses, but a freed VA reused by a
++    // different buffer type / usage (unified memory) or flipping null <-> non-null is caught here.
++    // The type pointer is a buffer-type singleton, stable across buffer re-creation (never dereferenced).
++    struct buffer_properties {
++        const void * buft;
++        uint32_t     usage;
++        uint32_t     has;
++    };
++    std::vector<buffer_properties> prop_bufs;
+ 
+     bool is_enabled() const {
+         static const bool disable_cuda_graphs_due_to_env = (getenv("GGML_CUDA_DISABLE_GRAPHS") != nullptr);
+-- 
+2.55.0.windows.5
+
