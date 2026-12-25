@@ -446,3 +446,144 @@ slow on RDNA as `INVARIANTS.md` r359 predicted.  Kept only as a comparison arm.
 Tooling added under `wip/nemochonk-prefill/tools/`: `logits-dump.cpp` (prefills a prompt file and
 writes raw float32 final-token logits; compile with the build's clang++ against `build-rocm/bin`) and
 `compare-logits.py` (KLD / same-top-1 / maxabs).  Prompt-65536 added (table above).
+
+## 8. STEP 2 — filtered/streamed indexer and exact top-k (2026-12-25)
+
+**Status:** STEP 2 implemented and gated on the WIP branch; nothing in `patches/`, no delivery default or
+`TODO.md` change.  WIP code is on `~/llama.cpp` branch `wip/nemochonk-prefill` at commit
+`311bdb4a0` (base `2a83525a4`; build dir `build-rocm`).  Switch `LLAMA_NEMOCHONK_INDEXER_TOPK`:
+`0` = existing dense `ggml_lightning_indexer` + `ggml_top_k` full `[n_kv,n_tokens]` F32 score matrix
+(reference/default); `1` = new fused `GGML_OP_LIGHTNING_INDEXER_TOPK` filtered/streamed path (no full score
+matrix).  Diagnostic WIP envs: `LLAMA_NEMOCHONK_INDEXER_TOPK_CENSUS=1` (device counts),
+`LLAMA_NEMOCHONK_INDEXER_TOPK_FALLBACK=1` (forced exact fallback arm),
+`LLAMA_NEMOCHONK_INDEXER_TOPK_DEBUG=1` (first fallback row indices).
+
+### 8.1 Measurement-first: current score/top-k shape and cost
+
+The existing dense path is one F32 `[n_kv, n_tokens]` score tensor (`8,960 MiB` at the 299K full chunk,
+`n_kv=299008`, `n_tokens=8192`) followed by `top_k_radix` over that row.  Existing 32K profile in §4:
+indexer score `167.1 ms/chunk` (5.5 %), top-k `71.0 ms/chunk` (2.3 %).  Fresh 64K STEP 1 mode-3 kernel
+trace (`~/.cache/rdna-boosts/nemochonk-prefill/profiles/64k/trace_kernel_trace.csv`, prompt-65536,
+`-ub 8192`): total kernel `23,473.1 ms`, indexer score (`lightning_indexer_kernel_tile<8,64,128,4,Q8_0>`)
+`2,424.7 ms` (10.3 %, 72 tile launches + 8 vec tail), dense top-k (`top_k_radix_{histogram,select,gather}`)
+`997.8 ms` (4.3 %); attention FA+mask `1,633.6 ms` (7.0 %).
+
+### 8.2 Implementation
+
+`src/models/nemochonk.cpp` `build_indexer_top_k()` calls `ggml_lightning_indexer_top_k(q, keys, weights,
+mask_f16, top_k)` when the switch is 1 and the key type is neither F16 nor F32 (those two take the dense
+RDNA4 WMMA4 kernel with a different rounding chain; quantized/BF16 keys — the model's q8_0 cache — use the
+generic tile arithmetic that this path reproduces bit for bit).  New op plumbing:
+`ggml.h`/`ggml.c` (`GGML_OP_LIGHTNING_INDEXER_TOPK`, builder + `ggml_lightning_indexer_top_k_set_config`),
+CUDA support/dispatch in `ggml-cuda.cu`, CPU reference in `ggml-cpu/ops.cpp`, exposed radix helper in
+`top-k.cu/.cuh`, new `ggml-cuda/lightning-indexer-topk.cu/.cuh`.
+
+Per call, tokens are processed in 2048-row chunks (bounded scratch: sample + candidate + indexes):
+1. **Sample pass** (`li_topk_sample_kernel`): one key per `S=16`-key block, with a per-block hashed offset
+   (`li_topk_sample_key`, stratified, avoiding positional-period alignment), scored with the exact tile
+   arithmetic and mask addition.
+2. **Exact sampled bound** (`li_topk_threshold_kernel`): existing radix top-r over the sample row gives the
+   exact r-th largest sampled score (ordered key), with `r = ceil(top_k/S) + max(8, ceil(top_k/S))`
+   (`r=256` for `top_k=2048`, `S=16`); `r >= n_samp` uses `-inf`'s ordered key.
+3. **Candidate filter** (`li_topk_filter_kernel`): one pass over all keys, 64-key tile staged in shared,
+   exact tile arithmetic (same FMA order as `lightning_indexer_kernel_tile<8,64,128,4>`), append every key
+   whose ordered key `>= bound` (or `> -inf` when bound is `-inf`) to a per-row candidate list in
+   **ascending key order** via warp ballot, capped at `cap = min(n_kv, 3*top_k)` (`6144`); tail padded with
+   `-inf`.
+4. **Candidate top-k** (`ggml_cuda_op_top_k_f32_radix` over `cap_cols`): exact ordered radix selection on
+   only the candidate list; ties at threshold take the lowest candidate column, which is the lowest original
+   key because the list is ascending; map candidate positions back to key indices.
+5. **Exact fallbacks**: `underflow` (count < top_k) and `overflow` (count > cap) rows take
+   `li_topk_fallback_kernel` (4-pass exact radix select + ascending-column gather over scores recomputed on
+   the fly, 5 score passes, no full matrix); `threshold=-inf` rows with finite count < top_k take
+   `li_topk_special_fill_kernel` (all finite keys selected, then the lowest-column `-inf` mask keys fill the
+   remainder, matching the dense tie rule).  The `=0` arm is the existing dense full-score path.
+
+Correctness argument is deterministic, not statistical: if the filter accepts `count >= top_k` and
+`count <= cap`, the k-th selected ordered key is `>= bound`, so every excluded key is strictly below it and
+the selected set and tie order equal the dense top-k.  The sample rank only controls fallback frequency.
+
+### 8.3 Oracles and results
+
+**Exact top-k oracle harness** (`tools/indexer-topk-oracle.cpp`, built against `build-rocm/bin`; logs
+`results/step2-oracle-default.log`, `results/step2-oracle-fallback.log`).  Runs the new op and the dense
+reference on identical synthetic tensors; mask-only cases (q=k=w=0 so score==mask) also compare against a
+host reference with the dense tie rule.  Cases: n_kv 2048 (k=n_kv), 2049, 4096 (ties/repeats/negatives/
+±65504/-inf), 8192 causal special-fill, 32768 mixed (all-equal overflow fallback, candidate path,
+all `-inf`, underflow row with only first 192 sampled keys high), cap-override overflow (cap=64), 2055
+tokens (chunk boundary), 131072 and 300000 candidates, and random q/k/w Q8_0 keys.  **All PASS** in both
+default and `LLAMA_NEMOCHONK_INDEXER_TOPK_FALLBACK=1` arms (forced-fallback census shows `forced=<rows>`,
+candidate count 0; normal census shows mixed valid/special/underflow/overflow counts in the synthetic
+cases).  Note: synthetic F32/F16 dense references on RDNA4 use WMMA4, so the Q8_0 random case uses the
+generic tile arithmetic that NemoChonk's quantized cache uses.
+
+**Model logits / KLD**
+- 32K prefill-logit gate (`scripts/gate-prefill-logits.sh --base .../kld-32768-ub8192.kld --ctx 32768
+  --chunks 1 --ub 8192 --kv q8_0 --pin "MOE_EXPERT_HEATMAP=load,ROCBLAS_USE_HIPBLASLT=0"
+  --candidate-env "LLAMA_NEMOCHONK_SPARSE_TOPK=3 LLAMA_NEMOCHONK_INDEXER_TOPK=1"
+  --extra "-ncmoe 40 --host-experts auto"`): **mean KLD 0.000570, same-top-p 98.968 % PASS**
+  (`results/step2-kld-32768-gate.log`; identical to STEP 1 mode 3 vs dense base).
+- Final-token logits (`tools/logits-dump.cpp` + `tools/compare-logits.py`, pinned) vs STEP 1 mode-3 dense-
+  indexer dumps: 8K `KLD 0.000000 same_top1 maxabs 0.000000` (`step2-logits-8192-ub8192.bin`), 32K
+  `0.000000 / 0.000000` (`step2-logits-32768-ub8192.bin`), 64K `0.000000 / 0.000000`
+  (`step2-logits-65536-ub8192.bin`), 131K `0.000000 / 0.000000` (`step2-logits-131072-ub8192.bin`).
+- Same-seed greedy text at 8K (`prompt-8192.txt`, `-n 20 --seed 42 --temp 0`, pinned, S3 I0 vs I1):
+  both `117 chars sha=77e8cc853f26` (`results/step2-8k-text-I{0,1}.log`; also equals the STEP 1 mode-3
+  long-prompt hash).
+
+**Census (non-vacuity)** (`-lv 4`, `LLAMA_NEMOCHONK_INDEXER_TOPK_CENSUS=1`, logs `step2-{8k,32k,299k}-*-census.log`):
+- 32K chunks: `n_kv=8192/16384/24576/33024`, `n_samp=512/1024/1536/2064`, `sample_rank=256`, `cap=6144`,
+  candidate mean `2897/3761/3786/3821`, max `4334/4459/4575/4649`, underflow `0`, overflow `0`, special
+  `2047` in the first chunk (causal early tokens), candidate scratch `118–130 MiB` vs full score
+  `256–1031.5 MiB` (**avoided 138–901 MiB/call**; the op runs per DSA layer).
+- 299K full chunk: `n_kv=299008`, `n_tokens=8192`, `n_samp=18704`, `sample_rank=256`, `cap=6144`,
+  candidate mean ~`3771–3899`, max `4893`, underflow `1` in a few chunks (real fallback row exercised,
+  exact by oracle), overflow `0`, `special=2047` first chunk; full score `8960 MiB` vs candidate scratch
+  `254 MiB` (**avoided 8706 MiB per DSA layer**).  `-lv 4` 32K/299K reserve lines show no full score tensor.
+
+### 8.4 Performance and memory
+
+All bench arms `llama-bench -p <P> -n 0 -ngl 99 -ncmoe 40 --host-experts auto -fa on -ctk q8_0 -ctv q8_0
+-b 8192 -ub 8192 -r 1`, one R9700, idle, pinned `MOE_EXPERT_HEATMAP=load ROCBLAS_USE_HIPBLASLT=0`
+except the 131K default arm.  Both arms also use STEP 1 mode 3 (`LLAMA_NEMOCHONK_SPARSE_TOPK=3`) so the
+top-k mask is not materialised.
+
+| prompt | I0 dense indexer (tok/s) | I1 filtered indexer (tok/s) | delta | log |
+|---|---:|---:|---:|---|
+| 32K pinned | 1490.19 | **1495.21** | +0.34 % | `step2-bench-pp32768-ub8192-pin-S3-I1.log` |
+| 64K pinned | 1416.36 | **1431.91** | +1.10 % | `step2-bench-pp65536-ub8192-pin-S3-I1.log` |
+| 131K default | 2403.36 | **2471.01** | +2.82 % | `step2-bench-pp131072-ub8192-default-S3-I1.log` |
+| 299K pinned `llama-cli -lv4` | 939.6 (5:27) | **1025.0 (4:59)** | +9.1 % | `step2-299k-mode3-indexer1-census.log` |
+
+64K new-path kernel trace (`profiles/64k-step2/`, before the final sample-batch batching): total kernel
+`23,283.0 ms`; new op `2,902.6 ms` (12.5 %) = filter `2,577.0` + sample `256.2` + fallback `37.9` +
+candidate radix `222.7` + map `27.2` + threshold/special ~`4.2`; dense baseline score+top-k was
+`3,422.5 ms` (14.6 %), so the candidate path saves ~`520 ms` of kernel time at 64K (filter itself is ~6 %
+slower than the dense score kernel; the saving is the eliminated full-row radix top-k).
+
+**Memory / arena milestone (the STEP 1 negative finding is resolved):** 299K pinned `-lv 4` arm
+(`results/step2-299k-mode3-indexer1-census.log`, `-c 300032 -ub 8192`, prompt-299008):
+- startup `ROCm0` compute buffer reserve **`16,772.94 MiB -> 8,995.39 MiB`**;
+- runtime last-chunk compute buffer **`15,616.00 MiB -> 8,192.00 MiB`**;
+- expert-cache arena `~4.1 GiB (9 %)` -> **`18.0 GiB` (`GPU arena_resident 18018.9 MiB`)**, above the
+  `8,225.3 MiB` floor with **no `below the floor` warning**;
+- `ROCm_Host` compute buffer unchanged at `5,168.25 MiB` (base mask is a host input, not a GPU score).
+  The remaining ~8 GiB compute buffer is not the indexer score (it is gone); future steps can profile what
+  else grew with `n_kv` in mode 3.
+
+### 8.5 Findings / open points
+
+- Exactness holds for q8_0 (the validated model cache) and mask-only synthetic ties/ranges/boundaries;
+  F16/F32 key caches are deliberately left on the dense path because RDNA4's dense WMMA4 indexer has a
+  different rounding chain.  Matching WMMA4 would be a separate arithmetic port.
+- Sample margin `r=256` (was 192) removed the ~1 % underflow fallback at 8K/32K; at 299K a rare 1 row per
+  chunk still underflows and takes the exact fallback (max candidate 4893 vs cap 6144, ~20 % headroom).
+  If long-context candidate max approaches the cap, raise `cap` or `r`; overflow remains exact via fallback.
+- A model-wide forced-fallback arm (`LLAMA_NEMOCHONK_INDEXER_TOPK_FALLBACK=1`) is exact but very slow on the
+  8K model (5 scored passes per row, one block per row; killed at 240 s), so the model-level fallback proof
+  is the oracle forced arm plus the 299K census underflow row; the forced model run should use a ~2–4K
+  token prompt if a full-model arm is needed later.
+- 32K is ~flat because indexer+top-k is a smaller share there; the net win grows with context (131K +2.8 %,
+  299K +9.1 % pinned) and the memory/arena recovery is the major STEP 2 win.  Filter-kernel overhead vs
+  dense (~6 %) and sample pass (~1 %) are the remaining micro-tuning targets (larger key tile / fewer
+  barriers), not correctness.
