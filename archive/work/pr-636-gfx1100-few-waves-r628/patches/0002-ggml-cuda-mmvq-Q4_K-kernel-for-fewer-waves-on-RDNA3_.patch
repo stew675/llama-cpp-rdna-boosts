@@ -1,0 +1,106 @@
+From 4c3afd1fffaf3e444212f92d7e2e65c039e1d07f Mon Sep 17 00:00:00 2001
+From: Radu0120 <74659438+Radu0120@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 23:11:14 +0100
+Subject: [PATCH 2/2] ggml-cuda : mmvq: Q4_K kernel for fewer waves on RDNA3_0
+ for large matrices
+
+A copy of mul_mat_vec_q_ksplit for at most 6 waves per SIMD, used for dense
+Q4_K weights with both sides >= 4096 (at one column also >= 48M weights).
+From 6 columns on and >= 48M weights a block takes 4 rows instead of 2.
+Smaller matrices keep the existing kernel, which is faster there.
+
+Every row keeps its own dot product, the results are bit-identical.
+GGML_CUDA_RDNA3_FEW_WAVES=0 selects the previous kernels.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/mmvq.cu | 66 ++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 66 insertions(+)
+
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 37c3a4f10..a1705835d 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -1279,6 +1279,35 @@ static __global__ void mul_mat_vec_q_ksplit(
+ #include "mmvq-ksplit-body.inc"
+ }
+ 
++// Q4_K on RDNA3_0: the same body with a lower occupancy target.  At the default target (16 waves per SIMD = 96 VGPRs) the
++// scheduler squeezes this kernel's registers and keeps few loads in flight; allowing 6 waves gives it room.  Codegen only:
++// every row keeps its own dot product, so the outputs are bit-identical.  A separate kernel, so no other type is recompiled.
++template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k, bool halve_iters, int rows_per_block, bool long_k, bool small_m>
++#if defined(RDNA3_0)
++__attribute__((amdgpu_waves_per_eu(1, 6)))
++#endif
++__launch_bounds__(calc_nwarps_weight(type, ncols_dst, get_device_table_id(), long_k, small_m)*ggml_cuda_get_physical_warp_size(), 1)
++static __global__ void mul_mat_vec_q_ksplit_wide(
++        const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion, float * dst_ptr,
++        const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t stride_row_x, const uint32_t stride_col_y,
++        uint32_t stride_col_dst, const uint3 channel_ratio, const uint32_t stride_channel_x,
++        const uint32_t stride_channel_y, const uint32_t stride_channel_dst, const uint3 sample_ratio,
++        const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst,
++        const uint32_t ids_stride, const uint32_t nrows_loop) {
++    constexpr bool row_cat = false, gdn_epi = false;
++#include "mmvq-ksplit-body.inc"
++}
++
++// Where the lower occupancy pays (7900 XTX sweep, 2560x1024 .. 21504x5376, 1..8 tokens): both sides >= 4096, and at one token
++// also >= 48M weights.  Below that the launch is too short for the extra registers and the waves are worth more.
++static bool mmvq_q4k_wide_large(const int64_t ncols, const int64_t nrows) {
++    return ncols * nrows >= 48000000;
++}
++
++static bool mmvq_q4k_wide_shape(const int64_t ncols, const int64_t nrows, const int ntokens) {
++    return ncols >= 4096 && nrows >= 4096 && (ntokens > 1 || mmvq_q4k_wide_large(ncols, nrows));
++}
++
+ // Mixed-type dense row concat (1 token, RDNA4; ggml_cuda_mmvq_cat2_ok): the row blocks of segment fusion.cat2_k run the body
+ // of its own type (type_b, row stride fusion.cat2_stride_row), every other block the launch type's.  The type is chosen once
+ // per block, so the RDNA4 decode grid loop (a block walking several row groups) is off for these launches.  Both types take the
+@@ -1454,6 +1483,43 @@ static void mul_mat_vec_q_switch_fusion_ksplit(
+         const uint32_t ids_stride, cudaStream_t stream, const uint32_t nrows_loop = 0) {
+ 
+     const bool has_fusion = mmvq_has_fusion(fusion);
++    if constexpr (type == GGML_TYPE_Q4_K && !small_k && !halve_iters && c_ncols_dst <= MMVQ_MAX_BATCH_SIZE) {
++        constexpr int rpb0 = rows_per_block > 0 ? rows_per_block : calc_rows_per_block_weight(type, c_ncols_dst, MMVQ_PARAMETERS_RDNA3_0, false, 1);
++        const int64_t nrows_dst = nrows_loop != 0 ? (int64_t) nrows_loop : (int64_t) block_nums.x * rpb0;
++        if (ggml_cuda_rdna3_few_waves() && ids == nullptr && fusion.gdn_gate_seg < 0 && fusion.cat_dst[0] == nullptr &&
++                fusion.cat2_k < 0 && ggml_cuda_router_shexp_req.L == nullptr && mmvq_q4k_wide_shape(ncols_x, nrows_dst, c_ncols_dst)) {
++            if constexpr (c_ncols_dst == 1) {
++                if (has_fusion) {
++                    ggml_cuda_kernel_launch(mul_mat_vec_q_ksplit_wide<type, c_ncols_dst, true, false, false, rows_per_block, long_k, small_m>,
++                        ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream),
++                        vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
++                        channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
++                        sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, nrows_loop);
++                    return;
++                }
++            }
++            if (!has_fusion) {
++                // four rows per block pay from 6 tokens on: the block reads its activations once for all its rows
++                if constexpr (c_ncols_dst >= 6 && rpb0 == 2) {
++                    if (mmvq_q4k_wide_large(ncols_x, nrows_dst) && nrows_loop == 0 && block_nums.x % 2 == 0 &&
++                            ggml_cuda_rdna3_wave_stall_pad(dim3(block_nums.x / 2, block_nums.y, block_nums.z), block_dims) == 0) {
++                        ggml_cuda_kernel_launch(mul_mat_vec_q_ksplit_wide<type, c_ncols_dst, false, false, false, 4, long_k, small_m>,
++                            ggml_cuda_kernel_launch_params(dim3(block_nums.x / 2, block_nums.y, block_nums.z), block_dims, nbytes_shared, stream),
++                            vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
++                            channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
++                            sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, nrows_loop);
++                        return;
++                    }
++                }
++                ggml_cuda_kernel_launch(mul_mat_vec_q_ksplit_wide<type, c_ncols_dst, false, false, false, rows_per_block, long_k, small_m>,
++                    ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream),
++                    vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
++                    channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
++                    sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, nrows_loop);
++                return;
++            }
++        }
++    }
+     if (fusion.gdn_gate_seg >= 0) {
+         // row concat with the GDN gate / beta epilogue: decode (alpha, beta and z), the verify band (alpha and beta) and the
+         // RDNA4 verify row concat (wg | alpha | beta at 2..4 tokens)
+-- 
+2.54.0.windows.1
+

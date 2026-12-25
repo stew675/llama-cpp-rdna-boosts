@@ -1,4 +1,4 @@
-From fd883db6fa55555252cba6840f48e6a42925717f Mon Sep 17 00:00:00 2001
+From 345ad440f42563e686c0369c4e3516de4d7d9d4b Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:44 -0600
 Subject: [PATCH 01/20] rdna-boosts: block 0001: CUDA backend scaffolding:
@@ -41,6 +41,11 @@ r573 (contributor PR #566, @zhq445078388, register in CONTRIBUTORS.md): the CUDA
 
 r622: contributor PR #623 (@zhq445078388): the decode graph-cache count cap/LRU policy
 (graph-cache-lru.h) and the per-node buffer metadata fields in graph.cuh.
+
+r633 (contributor PR #636, @Radu0120, register in CONTRIBUTORS.md): ggml_cuda_rdna_few_waves() and
+ggml_cuda_rdna3_0_few_waves() plus the presence-only GGML_CUDA_RDNA_FEW_WAVES_LOG census, shared by the
+few-row WMMA (RDNA3/3.5/4) and Q4_K MMVQ (RDNA3_0) occupancy kernels.  GGML_CUDA_RDNA_FEW_WAVES=0 is the
+kill switch; codegen-only and bit-identical (block 0007).
 ---
  common/common.cpp                             |   42 +
  common/sampling.cpp                           |    3 +
@@ -61,7 +66,7 @@ r622: contributor PR #623 (@zhq445078388): the decode graph-cache count cap/LRU 
  ggml/src/ggml-cuda/common-context.cuh         | 1179 ++++++++
  ggml/src/ggml-cuda/common-math.cuh            |    9 +
  ggml/src/ggml-cuda/common-rdna-dev.cuh        |   12 +
- ggml/src/ggml-cuda/common-rdna-host.cuh       |  155 +
+ ggml/src/ggml-cuda/common-rdna-host.cuh       |  201 ++
  ggml/src/ggml-cuda/common-reduce.cuh          |   77 +-
  ggml/src/ggml-cuda/common.cuh                 |   53 +
  ggml/src/ggml-cuda/cpy-batch.cu               |  111 +
@@ -142,7 +147,7 @@ r622: contributor PR #623 (@zhq445078388): the decode graph-cache count cap/LRU 
  src/llama-model.cpp                           |   23 +
  src/llama-model.h                             |    5 +
  tools/server/server-context.cpp               |   14 +-
- 100 files changed, 10797 insertions(+), 208 deletions(-)
+ 100 files changed, 10843 insertions(+), 208 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/cpy-batch.cu
  create mode 100644 ggml/src/ggml-cuda/cpy-batch.cuh
  create mode 100644 ggml/src/ggml-cuda/fattn-qsa.cu
@@ -3319,10 +3324,10 @@ index 57db8e6f6..dce478d62 100644
 +// Used to pair BF16 values from two consecutive KV rows for v_dot2_f32_bf16 in the PV phase.
 +// The %2, %1 operand order was verified on RDNA3 (gfx1100), RDNA3.5 (gfx1151), and RDNA4 (gfx120x).
 diff --git a/ggml/src/ggml-cuda/common-rdna-host.cuh b/ggml/src/ggml-cuda/common-rdna-host.cuh
-index 2e3710f64..38b73d7a1 100644
+index 2e3710f64..3b8614ab7 100644
 --- a/ggml/src/ggml-cuda/common-rdna-host.cuh
 +++ b/ggml/src/ggml-cuda/common-rdna-host.cuh
-@@ -17,3 +17,158 @@
+@@ -17,3 +17,204 @@
  
  // Read-once diagnostic flags.  These are queried on per-allocation / per-table paths and getenv() is
  // expensive on Windows; a function-local static caches the answer for the process.
@@ -3481,6 +3486,52 @@ index 2e3710f64..38b73d7a1 100644
 +//     not instantiated here) -- those pairs keep the class decline.
 +// src[3+i] (the INPUT scale) is not part of this: no backend applies it (the CPU reference applies src[2+i]
 +// only), so both the fused and the plain chain ignore it.
++
++// RDNA matmul occupancy: launch the few-row WMMA kernel (9..16 columns, RDNA3/3.5/4) and the Q4_K MMVQ
++// kernel (1..8 columns, RDNA3_0) compiled for fewer waves per SIMD and more VGPRs.  Codegen only: the
++// arithmetic and every row's accumulation are unchanged.  GGML_CUDA_RDNA_FEW_WAVES=0 restores the
++// default-occupancy kernels; GGML_CUDA_RDNA_FEW_WAVES_LOG=1 (presence-only) prints one line per process
++// per selected kernel, because a value-neutral kernel variant that stopped being selected reads the same
++// text and can only be observed this way.
++static inline bool ggml_cuda_rdna_few_waves_env() {
++#if defined(GGML_USE_HIP)
++    static const bool on = [] { const char * e = getenv("GGML_CUDA_RDNA_FEW_WAVES"); return e == nullptr || atoi(e) != 0; }();
++    return on;
++#else
++    return false;
++#endif // defined(GGML_USE_HIP)
++}
++
++static inline bool ggml_cuda_rdna_few_waves() {
++#if defined(GGML_USE_HIP)
++    if (!ggml_cuda_rdna_few_waves_env()) {
++        return false;
++    }
++    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
++    return GGML_CUDA_CC_IS_RDNA3_0(cc) || GGML_CUDA_CC_IS_RDNA3_5(cc) || GGML_CUDA_CC_IS_RDNA4(cc);
++#else
++    return false;
++#endif // defined(GGML_USE_HIP)
++}
++
++// The Q4_K MMVQ wide kernel is RDNA3_0 only (the 4-row verify rule it pairs with is RDNA3_0's).
++static inline bool ggml_cuda_rdna3_0_few_waves() {
++#if defined(GGML_USE_HIP)
++    if (!ggml_cuda_rdna_few_waves_env()) {
++        return false;
++    }
++    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
++    return GGML_CUDA_CC_IS_RDNA3_0(cc);
++#else
++    return false;
++#endif // defined(GGML_USE_HIP)
++}
++
++static inline bool ggml_cuda_rdna_few_waves_log() {
++    static const bool on = getenv("GGML_CUDA_RDNA_FEW_WAVES_LOG") != nullptr;
++    return on;
++}
++
 diff --git a/ggml/src/ggml-cuda/common-reduce.cuh b/ggml/src/ggml-cuda/common-reduce.cuh
 index 18db8081b..c88047a08 100644
 --- a/ggml/src/ggml-cuda/common-reduce.cuh

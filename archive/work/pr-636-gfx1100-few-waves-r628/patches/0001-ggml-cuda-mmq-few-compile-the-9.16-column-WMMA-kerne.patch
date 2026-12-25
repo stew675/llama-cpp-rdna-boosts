@@ -1,0 +1,104 @@
+From 2a053145fff189394541e6051ca763729729ec1f Mon Sep 17 00:00:00 2001
+From: Radu0120 <74659438+Radu0120@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 23:11:14 +0100
+Subject: [PATCH 1/2] ggml-cuda : mmq-few: compile the 9..16-column WMMA kernel
+ for fewer waves on RDNA3_0
+
+The compiler assumes 16 waves per SIMD, which leaves 96 VGPRs per wave.
+On the RX 7900 XTX this kernel is faster with fewer waves and more VGPRs:
+9 waves for Q4_K, Q5_K and IQ4_NL, 6 waves for Q6_K.
+
+Only the code generation changes, the results are bit-identical.
+GGML_CUDA_RDNA3_FEW_WAVES=0 selects the previous kernels.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/common-rdna-host.cuh | 11 +++++++++++
+ ggml/src/ggml-cuda/mmq-few.cu           | 20 +++++++++++++++++---
+ 2 files changed, 28 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/common-rdna-host.cuh b/ggml/src/ggml-cuda/common-rdna-host.cuh
+index bb3f0f824..a9bb34f8f 100644
+--- a/ggml/src/ggml-cuda/common-rdna-host.cuh
++++ b/ggml/src/ggml-cuda/common-rdna-host.cuh
+@@ -123,6 +123,17 @@ static inline int ggml_cuda_rdna3_wave_stall_pad(const dim3 & grid, const dim3 &
+ #endif
+ }
+ 
++// RDNA3_0: launch the matmul kernels compiled for fewer waves per SIMD and more VGPRs (Q4_K MMVQ, 9..16-column few-row MMQ).
++// Same arithmetic, bit-identical results.  GGML_CUDA_RDNA3_FEW_WAVES=0 goes back to the default-occupancy kernels.
++static inline bool ggml_cuda_rdna3_few_waves() {
++#if defined(GGML_USE_HIP)
++    static const bool on = [] { const char * e = getenv("GGML_CUDA_RDNA3_FEW_WAVES"); return e == nullptr || atoi(e) != 0; }();
++    return on && GGML_CUDA_CC_IS_RDNA3_0(ggml_cuda_info().devices[ggml_cuda_get_device()].cc);
++#else
++    return false;
++#endif // defined(GGML_USE_HIP)
++}
++
+ // BF16 src1 cache (GGML_CUDA_BF16_SRC1_CACHE=0: off), shared by the MMB / HC producers.
+ static inline bool ggml_cuda_bf16_src1_cache_on() {
+     static const bool on = [] { const char * e = getenv("GGML_CUDA_BF16_SRC1_CACHE"); return e == nullptr || atoi(e) != 0; }();
+diff --git a/ggml/src/ggml-cuda/mmq-few.cu b/ggml/src/ggml-cuda/mmq-few.cu
+index 5d4f21048..cbdec515f 100644
+--- a/ggml/src/ggml-cuda/mmq-few.cu
++++ b/ggml/src/ggml-cuda/mmq-few.cu
+@@ -3,6 +3,7 @@
+ #include "common-launch.cuh"
+ #include "common-float.cuh"
+ #include "common-math.cuh"
++#include "common-rdna-host.cuh"
+ #include "mmq-few.cuh"
+ #include "convert.cuh"
+ #include "cp-async.cuh"
+@@ -1232,8 +1233,19 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot(const char * x, cons
+ 
+ #endif // defined(AMD_WMMA_AVAILABLE)
+ 
++// RDNA3_0: occupancy limit (waves per SIMD) of the 9..16-column kernel, tuned on the RX 7900 XTX.  At the default of 16 waves
++// the compiler has 96 VGPRs per wave and holds back loads; fewer waves with more registers are faster.  Codegen only, the
++// arithmetic is unchanged.
++template <ggml_type type, bool wide>
++static constexpr int mmq_few_wmma_max_waves() {
++    return !wide ? 16 : type == GGML_TYPE_Q6_K ? 6 : 9;
++}
++
+ // The warps split K in units of 256 values, a block has 16 src0 rows. half: at most 8 src1 columns.
+-template <ggml_type type, bool half>
++template <ggml_type type, bool half, bool wide>
++#if defined(RDNA3_0)
++__attribute__((amdgpu_waves_per_eu(1, mmq_few_wmma_max_waves<type, wide>())))
++#endif
+ __launch_bounds__(MMQ_FEW_NWARPS*WARP_SIZE, 1)
+ static __global__ void mul_mat_q_few_wmma(
+         const char * x, const int4 * y_ptr, float * dst,
+@@ -1383,7 +1395,7 @@ static void launch_mul_mat_q_few_switch_ncg(const ggml_tensor * src0, const ggml
+     }
+ }
+ 
+-template <ggml_type type, bool half>
++template <ggml_type type, bool half, bool wide = false>
+ static void launch_mul_mat_q_few_wmma(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+         const int4 * src1_q, cudaStream_t stream) {
+     GGML_TENSOR_BINARY_OP_LOCALS;
+@@ -1393,7 +1405,7 @@ static void launch_mul_mat_q_few_wmma(const ggml_tensor * src0, const ggml_tenso
+     const dim3 block_nums((ne01 + MMQ_FEW_NROWS - 1) / MMQ_FEW_NROWS, ne12, ne13);
+     const dim3 block_dims(WARP_SIZE, MMQ_FEW_NWARPS, 1);
+     const ggml_cuda_kernel_launch_params params(block_nums, block_dims, MMQ_FEW_WMMA_NBYTES_SHARED, stream);
+-    ggml_cuda_kernel_launch(mul_mat_q_few_wmma<type, half>, params,
++    ggml_cuda_kernel_launch(mul_mat_q_few_wmma<type, half, wide>, params,
+         (const char *) src0->data, src1_q, (float *) dst->data,
+         nunits, (int) ne01, (int) ne1, (int64_t) nb01, (int) (nb1/sizeof(float)),
+         (int) (ne12/ne02), (int64_t) nb02, (int) (nb2/sizeof(float)),
+@@ -1405,6 +1417,8 @@ static void launch_mul_mat_q_few_wmma_switch_ncols(const ggml_tensor * src0, con
+         const int4 * src1_q, cudaStream_t stream) {
+     if (src1->ne[1] <= MMQ_FEW_WMMA_NCOLS/2) {
+         launch_mul_mat_q_few_wmma<type, true>(src0, src1, dst, src1_q, stream);
++    } else if (ggml_cuda_rdna3_few_waves()) {
++        launch_mul_mat_q_few_wmma<type, false, true>(src0, src1, dst, src1_q, stream);
+     } else {
+         launch_mul_mat_q_few_wmma<type, false>(src0, src1, dst, src1_q, stream);
+     }
+-- 
+2.54.0.windows.1
+

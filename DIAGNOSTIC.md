@@ -3023,3 +3023,21 @@ last-resort staging) keeps a host pointer out of a kernel.  The `-lv 4` line is
 |---|---|---|---|
 | `GGML_SCHED_MOE_IDENTITY_NOSPLIT` | unset / `1` = on | **kill-switch** | `0` disables the collapse and restores the normal split input copy + per-layer split boundaries on both `-sm layer` and `-sm tensor`.  Any other non-zero value leaves it on.  Inert on integrated devices (they read host memory), and on `-sm tensor` when any device declines, the table is fused, or the split geometry is not representable. |
 | `GGML_SCHED_MOE_NOSPLIT_FORCE_FALLBACK` | unset / `0` = off | **diagnostic** | Simulate scheduler-side fallback for the first `<count>` compute passes of a collapsed graph: marks the entries unserved and renews the graph UIDs.  Scheduler-side only — it does not re-ask the CUDA cache or exercise `mm.cu` staging.  One INFO line says so; `<= 0` / unset disables. |
+
+## 66. RDNA few-waves matmul occupancy (`GGML_CUDA_RDNA_FEW_WAVES`, blocks `0001` + `0007`, r633)
+
+Two bit-identical matmul kernel variants are compiled for fewer waves per SIMD and more VGPRs: the 9..16-column
+few-row MMQ WMMA kernel on RDNA3_0, RDNA3_5 and RDNA4 (9 waves for Q4_K/Q5_K/IQ4_NL, 6 for Q6_K; a separate
+copy so the <=8-column kernel is untouched), and the 1..8-column Q4_K MMVQ kernel on **RDNA3_0 only** (6 waves,
+large dense matrices, 4 rows/block from 6 columns).  The WMMA copy is 9/6 waves on all three arches; the MMVQ
+arm stays RDNA3_0 because the 4-row rule needs that table and 6 waves regressed gfx1151/gfx1201 W=1..8.
+
+| variable | default | class | what it does |
+|---|---|---|---|
+| `GGML_CUDA_RDNA_FEW_WAVES` | unset / `1` = on | **kill-switch** | `0` restores the default-occupancy kernels for both arms on every arch.  On RDNA3_5/RDNA4 only the WMMA arm exists. |
+| `GGML_CUDA_RDNA_FEW_WAVES_LOG` | unset | census (presence) | prints one `-lv 4` INFO line per process per selected shape: `rdna-few-waves: mmq_few_wmma type=.. max_waves=..` and, on gfx1100, `rdna-few-waves: mmvq_q4k_wide ncols=.. rows_per_block=.. max_waves=6`.  A value-neutral selection that stopped firing reads identical text, so this census is the only observation. |
+
+**Gate.**  `scripts/gate-rdna-few-waves.sh` (gate 80): default prints the census and the RDNA3_0 MMVQ line (and
+none on other arches), kill switch prints none; `MUL_MAT` q4_K/q5_K/q6_K/iq4_nl pass on/off; width probe P=4096
+ub=512 KV=iq4_nl PASS with identical arm hashes; Glimmer + DFlash greedy text identical; GPU journal clean.
+Numeric register: `scripts/numeric-defaults.tsv` row `r633-rdna-few-waves`.

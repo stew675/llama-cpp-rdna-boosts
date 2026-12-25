@@ -1766,3 +1766,10 @@ boundaries on `-sm layer` and `-sm tensor`) and the `GGML_SCHED_MOE_NOSPLIT_FORC
 switches for the block `0012`/`0016`/`0019` MoE identity no-split collapse.  The mechanism (including the
 all-or-nothing Meta tensor-split query and fused-table decline), safety fallbacks and `-lv 4` census are
 [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §65.
+
+## 66. (pointer) RDNA few-waves matmul occupancy — a kill switch, not an end-user variable
+
+Catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §66: `GGML_CUDA_RDNA_FEW_WAVES` (unset/1 on; `0` restores the
+default-occupancy few-row WMMA and Q4_K MMVQ kernels) and `GGML_CUDA_RDNA_FEW_WAVES_LOG` (presence-only
+census).  The WMMA arm covers RDNA3_0/RDNA3_5/RDNA4; the Q4_K MMVQ 6-wave copy is RDNA3_0 only.  Both are
+bit-identical codegen changes, so `=0` is a diagnostic/A-B arm, never needed to run the delivery.

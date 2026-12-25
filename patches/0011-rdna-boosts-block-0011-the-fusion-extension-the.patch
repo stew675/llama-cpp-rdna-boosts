@@ -1,4 +1,4 @@
-From 84f03480ab73a462521bc3248a3b76551285eebf Mon Sep 17 00:00:00 2001
+From 2fbe10a8e2081b3b5654a3c9404fffe98eea4c56 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:51 -0600
 Subject: [PATCH 11/20] rdna-boosts: block 0011: the fusion extension: the
@@ -31,7 +31,7 @@ block owns the code it sits in; the feature, its knobs, its cost record and its 
 r550 (follow-up): the independent pair fusions in this block (gate+up pair, RMS_NORM+SCALE view pair) and the norm.cu L2-norm view pair decline while stream_context().concurrent_events is non-empty: their members share an input and can be assigned to different concurrent branch streams under GGML_CUDA_GRAPH_OPT=1.
 ---
  ggml/src/ggml-cuda/common-context.cuh     |   71 +-
- ggml/src/ggml-cuda/common-rdna-host.cuh   |   17 +
+ ggml/src/ggml-cuda/common-rdna-host.cuh   |   98 +-
  ggml/src/ggml-cuda/fusion.cuh             |   42 -
  ggml/src/ggml-cuda/gdn-conv-store.cu      |    1 +
  ggml/src/ggml-cuda/ggml-cuda-gdn-arms.cu  |    3 +
@@ -50,7 +50,7 @@ r550 (follow-up): the independent pair fusions in this block (gate+up pair, RMS_
  ggml/src/ggml-cuda/rope.cu                |  136 +-
  ggml/src/ggml-cuda/rope.cuh               |    1 +
  tests/test-fusion-gate-beta-multiseq.cpp  |  289 ++
- 20 files changed, 7282 insertions(+), 923 deletions(-)
+ 20 files changed, 7322 insertions(+), 964 deletions(-)
  delete mode 100644 ggml/src/ggml-cuda/fusion.cuh
 
 diff --git a/ggml/src/ggml-cuda/common-context.cuh b/ggml/src/ggml-cuda/common-context.cuh
@@ -203,30 +203,123 @@ index 877baf081..bcf99259a 100644
  struct ggml_cuda_wide_scratch {
      ggml_cuda_pool_alloc<T> pool;
 diff --git a/ggml/src/ggml-cuda/common-rdna-host.cuh b/ggml/src/ggml-cuda/common-rdna-host.cuh
-index b68681f2f..bb3f0f824 100644
+index cde18e1b2..b33b8b932 100644
 --- a/ggml/src/ggml-cuda/common-rdna-host.cuh
 +++ b/ggml/src/ggml-cuda/common-rdna-host.cuh
-@@ -180,3 +180,20 @@ static inline bool ggml_cuda_mm_scaled(const struct ggml_tensor * t) {
+@@ -123,6 +123,51 @@ static inline int ggml_cuda_rdna3_wave_stall_pad(const dim3 & grid, const dim3 &
+ #endif
+ }
+ 
++// RDNA matmul occupancy: launch the few-row WMMA kernel (9..16 columns, RDNA3/3.5/4) and the Q4_K MMVQ
++// kernel (1..8 columns, RDNA3_0) compiled for fewer waves per SIMD and more VGPRs.  Codegen only: the
++// arithmetic and every row's accumulation are unchanged.  GGML_CUDA_RDNA_FEW_WAVES=0 restores the
++// default-occupancy kernels; GGML_CUDA_RDNA_FEW_WAVES_LOG=1 (presence-only) prints one line per process
++// per selected kernel, because a value-neutral kernel variant that stopped being selected reads the same
++// text and can only be observed this way.
++static inline bool ggml_cuda_rdna_few_waves_env() {
++#if defined(GGML_USE_HIP)
++    static const bool on = [] { const char * e = getenv("GGML_CUDA_RDNA_FEW_WAVES"); return e == nullptr || atoi(e) != 0; }();
++    return on;
++#else
++    return false;
++#endif // defined(GGML_USE_HIP)
++}
++
++static inline bool ggml_cuda_rdna_few_waves() {
++#if defined(GGML_USE_HIP)
++    if (!ggml_cuda_rdna_few_waves_env()) {
++        return false;
++    }
++    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
++    return GGML_CUDA_CC_IS_RDNA3_0(cc) || GGML_CUDA_CC_IS_RDNA3_5(cc) || GGML_CUDA_CC_IS_RDNA4(cc);
++#else
++    return false;
++#endif // defined(GGML_USE_HIP)
++}
++
++// The Q4_K MMVQ wide kernel is RDNA3_0 only (the 4-row verify rule it pairs with is RDNA3_0's).
++static inline bool ggml_cuda_rdna3_0_few_waves() {
++#if defined(GGML_USE_HIP)
++    if (!ggml_cuda_rdna_few_waves_env()) {
++        return false;
++    }
++    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
++    return GGML_CUDA_CC_IS_RDNA3_0(cc);
++#else
++    return false;
++#endif // defined(GGML_USE_HIP)
++}
++
++static inline bool ggml_cuda_rdna_few_waves_log() {
++    static const bool on = getenv("GGML_CUDA_RDNA_FEW_WAVES_LOG") != nullptr;
++    return on;
++}
++
+ // BF16 src1 cache (GGML_CUDA_BF16_SRC1_CACHE=0: off), shared by the MMB / HC producers.
+ static inline bool ggml_cuda_bf16_src1_cache_on() {
+     static const bool on = [] { const char * e = getenv("GGML_CUDA_BF16_SRC1_CACHE"); return e == nullptr || atoi(e) != 0; }();
+@@ -180,49 +225,20 @@ static inline bool ggml_cuda_mm_scaled(const struct ggml_tensor * t) {
  //     not instantiated here) -- those pairs keep the class decline.
  // src[3+i] (the INPUT scale) is not part of this: no backend applies it (the CPU reference applies src[2+i]
  // only), so both the fused and the plain chain ignore it.
+-
+-// RDNA matmul occupancy: launch the few-row WMMA kernel (9..16 columns, RDNA3/3.5/4) and the Q4_K MMVQ
+-// kernel (1..8 columns, RDNA3_0) compiled for fewer waves per SIMD and more VGPRs.  Codegen only: the
+-// arithmetic and every row's accumulation are unchanged.  GGML_CUDA_RDNA_FEW_WAVES=0 restores the
+-// default-occupancy kernels; GGML_CUDA_RDNA_FEW_WAVES_LOG=1 (presence-only) prints one line per process
+-// per selected kernel, because a value-neutral kernel variant that stopped being selected reads the same
+-// text and can only be observed this way.
+-static inline bool ggml_cuda_rdna_few_waves_env() {
+-#if defined(GGML_USE_HIP)
+-    static const bool on = [] { const char * e = getenv("GGML_CUDA_RDNA_FEW_WAVES"); return e == nullptr || atoi(e) != 0; }();
+-    return on;
+-#else
+-    return false;
+-#endif // defined(GGML_USE_HIP)
+-}
+-
+-static inline bool ggml_cuda_rdna_few_waves() {
+-#if defined(GGML_USE_HIP)
+-    if (!ggml_cuda_rdna_few_waves_env()) {
 +static inline bool ggml_cuda_mm_scale_foldable(const struct ggml_tensor * t) {
 +    const struct ggml_tensor * s = ggml_get_src_scale(t, 0);
 +    if (s == nullptr) {
 +        return true;
 +    }
 +    if (s->type != GGML_TYPE_F32 || !ggml_is_contiguous(s)) {
-+        return false;
-+    }
+         return false;
+     }
+-    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+-    return GGML_CUDA_CC_IS_RDNA3_0(cc) || GGML_CUDA_CC_IS_RDNA3_5(cc) || GGML_CUDA_CC_IS_RDNA4(cc);
+-#else
+-    return false;
+-#endif // defined(GGML_USE_HIP)
+-}
+-
+-// The Q4_K MMVQ wide kernel is RDNA3_0 only (the 4-row verify rule it pairs with is RDNA3_0's).
+-static inline bool ggml_cuda_rdna3_0_few_waves() {
+-#if defined(GGML_USE_HIP)
+-    if (!ggml_cuda_rdna_few_waves_env()) {
 +    if (t->src[0]->type != GGML_TYPE_NVFP4) {
-+        return false;
-+    }
+         return false;
+     }
+-    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+-    return GGML_CUDA_CC_IS_RDNA3_0(cc);
+-#else
+-    return false;
+-#endif // defined(GGML_USE_HIP)
+-}
+-
+-static inline bool ggml_cuda_rdna_few_waves_log() {
+-    static const bool on = getenv("GGML_CUDA_RDNA_FEW_WAVES_LOG") != nullptr;
+-    return on;
 +    if (ggml_is_scalar(s)) {
 +        return t->op != GGML_OP_MUL_MAT_ID;
 +    }
 +    return t->op == GGML_OP_MUL_MAT_ID && s->ne[0] == t->src[0]->ne[2] &&
 +           s->ne[1] == 1 && s->ne[2] == 1 && s->ne[3] == 1;
-+}
+ }
+-
 diff --git a/ggml/src/ggml-cuda/fusion.cuh b/ggml/src/ggml-cuda/fusion.cuh
 deleted file mode 100644
 index f0c50471d..000000000
@@ -6995,7 +7088,7 @@ index e65ee51be..a27c0a656 100644
                  ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
                  ne03, ne3, s03, s13, s3, ids_stride, prec, ctx.stream());
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index 4e62ee1b0..4e73343be 100644
+index ad86323cb..7f9c6bfb2 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
 @@ -19,6 +19,7 @@
@@ -7102,7 +7195,7 @@ index 4e62ee1b0..4e73343be 100644
  static __device__ __forceinline__ float mmvq_gdn_epi(const float v, const int seg, const int row,
                                                       const ggml_cuda_mm_fusion_args_device & fusion) {
      if (seg == fusion.gdn_gate_seg) {
-@@ -1390,6 +1351,7 @@ static __global__ void mul_mat_vec_q_ksplit_cat2(
+@@ -1434,6 +1395,7 @@ static __global__ void mul_mat_vec_q_ksplit_cat2(
          const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst,
          const uint32_t ids_stride, const uint32_t nrows_loop) {
      constexpr mmvq_parameter_table_id table_id = get_device_table_id();
@@ -7110,7 +7203,7 @@ index 4e62ee1b0..4e73343be 100644
          static_assert(calc_nwarps_weight(type, 1, table_id, long_k, small_m) == calc_nwarps_weight(type_b, 1, table_id, long_k, small_m),
                        "mixed row concat: both types must take the same nwarps");
          constexpr int rpb = rows_per_block > 0 ? rows_per_block :
-@@ -1398,9 +1360,12 @@ static __global__ void mul_mat_vec_q_ksplit_cat2(
+@@ -1442,9 +1404,12 @@ static __global__ void mul_mat_vec_q_ksplit_cat2(
          const int      kb   = fusion.cat2_k;
          const uint32_t lo   = fusion.cat_row[kb];
          const uint32_t hi   = (kb == 0 && fusion.cat_dst[1] != nullptr) ? fusion.cat_row[1] : 0xFFFFFFFFu;
@@ -7123,7 +7216,7 @@ index 4e62ee1b0..4e73343be 100644
          GGML_UNUSED_VARS(vx_ptr, vy_ptr, ids_ptr, fusion, dst_ptr, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
                           channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio, stride_sample_x,
                           stride_sample_y, stride_sample_dst, ids_stride, nrows_loop);
-@@ -1408,123 +1373,107 @@ static __global__ void mul_mat_vec_q_ksplit_cat2(
+@@ -1452,123 +1417,107 @@ static __global__ void mul_mat_vec_q_ksplit_cat2(
      }
  }
  
@@ -7330,7 +7423,7 @@ index 4e62ee1b0..4e73343be 100644
  template<ggml_type type, bool weight_rule = false>
  static std::pair<dim3, dim3> calc_launch_params(
          const int ncols_dst, const int nrows_x, const int nchannels_dst, const int nsamples_or_ntokens,
-@@ -1628,6 +1577,83 @@ static void mul_mat_vec_q_switch_fusion_ksplit(
+@@ -1715,6 +1664,83 @@ static void mul_mat_vec_q_switch_fusion_ksplit(
  
      GGML_ASSERT(!has_fusion && "fusion only supported for ncols_dst=1");
  
@@ -7414,7 +7507,7 @@ index 4e62ee1b0..4e73343be 100644
      const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
      ggml_cuda_kernel_launch(mul_mat_vec_q_ksplit<type, c_ncols_dst, false, small_k, halve_iters, rows_per_block, long_k, small_m>, launch_params,
          vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
-@@ -3786,6 +3812,7 @@ void mmvq_gdn_epi_log(const char * what, const ggml_tensor * x, const int ncols)
+@@ -3873,6 +3899,7 @@ void mmvq_gdn_epi_log(const char * what, const ggml_tensor * x, const int ncols)
  // every segment must have an even row count (Qwen3-30B-A3B -1 launch per layer).
  // Returns the index offset of the last fused matmul.  GGML_CUDA_MMVQ_ROW_CONCAT=0: off; GGML_CUDA_MMVQ_ROW_CONCAT_RDNA4=0:
  // off on RDNA4 only.
@@ -7422,7 +7515,7 @@ index 4e62ee1b0..4e73343be 100644
      static const bool on = [] { const char * e = getenv("GGML_CUDA_MMVQ_ROW_CONCAT"); return e == nullptr || atoi(e) != 0; }();
      static const bool on_rdna4 = [] { const char * e = getenv("GGML_CUDA_MMVQ_ROW_CONCAT_RDNA4"); return e == nullptr || atoi(e) != 0; }();
      ggml_tensor * node = cgraph->nodes[i];
-@@ -4046,7 +4073,85 @@ void mmvq_gdn_epi_log(const char * what, const ggml_tensor * x, const int ncols)
+@@ -4133,7 +4160,85 @@ void mmvq_gdn_epi_log(const char * what, const ggml_tensor * x, const int ncols)
      // the allocator cannot have given that buffer to anything written or read in between except the group's own
      // (unwritten) outputs -- and the activation the launch reads: its Q8_1 copy (a compute-buffer scratch when the producer
      // wrote it, [TAG_CONVERT_SCRATCH]) or, when the activation is Q8_1 already, the activation itself.  Both are checked.
@@ -7508,7 +7601,7 @@ index 4e62ee1b0..4e73343be 100644
  bool ggml_cuda_mwr_fold_serve_ok(const ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {
      return ggml_cuda_info().devices[ctx.device].warp_size == 32 &&
             dst->ne[2] == 1 && dst->ne[3] == 1 &&
-@@ -4104,6 +4209,9 @@ int ggml_cuda_moe_down_fold_try_fuse(ggml_backend_cuda_context & ctx, const ggml
+@@ -4191,6 +4296,9 @@ int ggml_cuda_moe_down_fold_try_fuse(ggml_backend_cuda_context & ctx, const ggml
                                                                         mm_ids, ctx.device, ctx.stream(),
                                                                         &src0_c, &ids_c, &gate_c);
              moe_cache_fusion_launched(serve, 5);

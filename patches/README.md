@@ -53,6 +53,33 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261225.007 amendment (r633, contributor PR #636, register @Radu0120): RDNA few-waves matmul occupancy (blocks `0001` + `0007`)
+
+**What it carries.** Contributor PR #636 (`@Radu0120`, base r628): the 9..16-column few-row MMQ WMMA kernel is
+compiled for fewer waves per SIMD / more VGPRs on RDNA3_0, RDNA3_5 and RDNA4 (9 for Q4_K/Q5_K/IQ4_NL, 6 for
+Q6_K), in a separate copy so the <=8-column kernel's codegen is untouched; the Q4_K MMVQ 1..8-column kernel on
+RDNA3_0 has a 6-wave copy for large dense matrices with the 4-rows-per-block verify path from 6 columns.  Both
+are codegen-only, bit-identical.  Kill switch `GGML_CUDA_RDNA_FEW_WAVES=0`; presence-only census
+`GGML_CUDA_RDNA_FEW_WAVES_LOG=1`.
+
+**Placement / adaptations.**  No block added, renumbered or retired.  Block `0001` carries the helper/census in
+`common-rdna-host.cuh`; block `0007` carries the WMMA wide kernel, the Q4_K MMVQ wide kernel and the dispatch in
+`mmq-few.cu` / `mmvq.cu` (rows-per-block lookup uses the active device table).  The contributor's scope was
+gfx1100-only; the WMMA arm was measured on gfx1151 (+13.6..13.8 % at pp9/12/16) and gfx1201 (+14.7..15.2 %)
+and enabled there, while the Q4_K MMVQ arm stays RDNA3_0-only (6 waves regressed W=1..8 on the other two).  The
+switch was renamed from `GGML_CUDA_RDNA3_FEW_WAVES` to `GGML_CUDA_RDNA_FEW_WAVES`; the block messages record
+r633/PR #636.  Added gate **80** `scripts/gate-rdna-few-waves.sh`, numeric register row `r633-rdna-few-waves`,
+`DIAGNOSTIC.md`/`ENVIRONMENT.md` §66, `INVARIANTS.md` r633, `CONTRIBUTORS.md` (`@Radu0120`, `register`),
+`benchmarks/2026-12-25-pr636-rdna-few-waves.md` and `archive/work/pr-636-gfx1100-few-waves-r628/`.
+
+**Evidence (tree `07cd7a97e32c7e92e18aa5bcc6c72382027f9385`, derived tip `f725d04d9`, release `v20-9c6a37dab-r633`).**
+Gate 80 **PASS** (gfx1201; default `mmq_few_wmma type=q4_K max_waves=9`, kill switch silent, `MUL_MAT`
+q4_K/q5_K/q6_K/iq4_nl 174/116/96/98 both arms, width probe hashes identical, DFlash `9c7d38614880`, GPU journal
+clean); reaching prefill-logit A/B vs `GGML_CUDA_RDNA_FEW_WAVES=0` **0.000000 / 100.000 %** (base PPL 10.5448),
+canonical **0.000000 / 100.000 %**; `validate-set.sh` PASS; whole-set `all` build rc 0; `check-shlib-symbols.sh`
+16/16; `check-gen-docs.sh` PASS; `fingon`/`halo` final builds and width-probe/op/DFlash arms identical; full
+record `WORKLOG.md` 261225.007.
+
 ### 261225.005 amendment (r632, contributor PR #637, register @zhq445078388): cap slab-inactive pipeline staging depth against live free-VRAM headroom (`0019`)
 
 **What it carries.**  Contributor PR #637 (`@zhq445078388`, base r628; submission archived under `archive/work/pr-637-sched-pipe-wddm-cap-r628/`).  On a slab-inactive transport (Windows WDDM, `GGML_CUDA_SLAB=0`, a dense/declined slab) `sched_pipe_free_vram_rule()` treated a live free-VRAM reading of `0` (`fr == 0 && tot > 0`) as unknown and returned depth **3**.  **Premise correction:** the backend's `optional_alloc_within_free_cap()` floor (`GGML_CUDA_OPTIONAL_ALLOC_MIN_FREE_MIB`, default 768 MiB, from r572) already refused the actual over-headroom staging allocation; what remained was the scheduler planning a non-zero depth and retrying futile `stage_buffer()` fills on every host-weight split (no 3 x 850 MiB allocation occurred).  Block `0019` now makes the scheduler's non-slab depth follow the same headroom rule: `sched_pipe_min_free_vram()` counts a reported `0` free with non-zero total as known (when the cap is on) and takes the minimum across GPU/ACCEL backends (META excluded -- it reports a summed figure); `sched_pipe_wddm_min_free_bytes()` mirrors the backend's optional-allocation floor ladder; `sched_pipe_cap_depth_for_free_vram()` caps the legacy depth against `(min_free - floor) / (pipe_size + 512)` with a `SIZE_MAX - 512` overflow guard; `ggml_backend_sched_pipe_begin()` degrades cleanly to depth 0 (`pipe_n_buf = 0`, `pipe_n_host = 0`, serial/gather path) when headroom cannot fit one buffer, re-enables when headroom returns, and re-caps/releases dropped slots via `stage_release` when a held ring's `pipe_size` grows (`pipe_size_grew` captured before the update); the `compute_split` pipeline paths guard `pipe_n_buf > 0`.  The cap is logged once per scheduler transition (`pipe_cap_logged_legacy/chosen`).  The slab-active path returns before any `ggml_backend_dev_memory()` query (`0` live queries, bit-identical).  Kill switch `GGML_SCHED_PIPE_WDDM_CAP=0` restores the exact pre-patch legacy depth behaviour, including `fr == 0 && tot > 0 -> 3` and no growth-while-held re-cap.
