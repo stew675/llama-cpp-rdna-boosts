@@ -18,7 +18,7 @@ versus the previous hop's tree, or `MOVED` + the gate that sanctioned it.  `re-c
 | **HOP-4** | `eab7ba7ff..869eb9625` | 15 (+1 carry fixup) | `628b532e0` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-3 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `8023/8023` x3; MUL_MAT `3275/3275` x3; MUL_MAT_ID `1793/1793` x3; width probe `RS=0` P=256/508 maxdiff 0; `gate-gdn-epi` PASS (`GPU_MERGED=0,1,2`); `gate-meta-slot` PASS; `gate-tq` 18/18; `SSM_CONV` 77/77 + `SSM_CONV_STATE` 22/22 + `GDN_PROLOGUE` 12/12 x3; `check-shlib-symbols` 16/16; `check-gen-docs` PASS; gpu-faults clean; evidence recorded on `628b532e0` | **DONE** 2026-12-24 |
 | **HOP-5** | `869eb9625..e251ff1fd` | 14 (+2 carry fixups) | `9fcf52809` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-4 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `8028/8028` x3; MUL_MAT `3275/3275` x3; MUL_MAT_ID `1793/1793` x3; width probe `RS=0` P=256/508 maxdiff 0; `test-backend-sched` PASS; `gate-lora-fusion` PASS; `test-chat`/`test-arg-parser`/`test-server-component` OK; `check-gen-docs` PASS; `check-shlib-symbols` 16/16; gpu-faults clean; cross-arch fingon/halo PASS; evidence recorded on `9fcf52809` | **DONE** 2026-12-24 |
 | **HOP-6** | `e251ff1fd..4ad6576f7` | 15 | `bb419d95f` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-5 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `8041/8041` x3; MUL_MAT `3783/3783` x3; MUL_MAT_ID `1793/1793` x3; OUT_PROD `76/76` x3; DEPTH_MIX `44/44` x3; LOOP_CTRL `13/13` x3; PAD `39/39` x3; FILL `11/11` x3; width probe `RS=0` P=256/508 maxdiff 0; `gate-inkling-decode` PASS; `gate-lora-fusion` PASS; `gate-cublas-residency` functional PASS; `test-backend-sched` PASS; `test-chat`/`test-arg-parser`/`test-server-component` OK; `check-gen-docs` PASS; `check-shlib-symbols` 16/16; gpu-faults windowed clean; cross-arch fingon/halo PASS; evidence recorded on `bb419d95f` | **DONE** 2026-12-24 |
-| **HOP-7** | `4ad6576f7..50f577f42` | 15 | – | – | – | – | – | – | **PENDING** |
+| **HOP-7** | `4ad6576f7..50f577f42` | 15 | `8477eea28` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-6 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `8041/8041` x3; MUL_MAT `3783/3783` x3; MUL_MAT_ID `1793/1793` x3; ARGSORT `105/105` 1+3 dev; CUMSUM `21/21` 1+3 dev; IM2COL `115/115` x3; width probe `RS=0` P=256/508 maxdiff 0; `check-gen-docs` PASS; `check-shlib-symbols` 16/16; gpu-faults clean; cross-arch fingon/halo PASS; evidence recorded on `8477eea28` | **DONE** 2026-12-24 |
 | **HOP-8** | `50f577f42..8fc662071` | 15 | – | – | – | – | – | – | **PENDING** |
 | **HOP-9** | `8fc662071..2227b5a97` | 14 | – | – | – | – | – | – | **PENDING** |
 | **HOP-10** | `2227b5a97..9c6a37dab` | 10 | – | – | – | – | – | – | **PENDING** (final re-cut) |
@@ -451,3 +451,47 @@ the block that last touches `common/arg.cpp`). Carry tip `d278188bb`, tree
 - **Cross-arch (carry bundled and built on both boxes, tree `bb419d95f`):** `fingon` (gfx1100) build rc 0, 9B Q8_0
   1-GPU greedy `aa6691ba9089` (matches HOP-5 reference); `halo` (gfx1151) build rc 0, 4B Q8_0 1-GPU greedy
   `1c5d32ac537d` == local gfx1201; both clean at `220517507`; evidence recorded cross-arch-fingon/halo.
+
+---
+
+## HOP-7 — CUMSUM segmenting, global-memory argsort, Vulkan RDNA3 mat-vec workgroups, metal/OpenCL/UI fixes (`4ad6576f7..50f577f42`) — DONE 2026-12-24
+
+**Landed:** 15 upstream commits; carry tip `92eebc417aacf4c46b6efbd7d75fd8de8a21aec4`, tree
+`8477eea28403c8b67d3a3639d0684af2c15e9e0c`.  No conflicts and no carry fixups; every commit auto-merged.
+
+**Key commits:**
+- **`636561b7e` (CUDA CUMSUM segmented rows without CUB)** — `cumsum.cu` only; auto-merged; `CUMSUM` op
+  matrix 21/21 on 1 and 3 devices.
+- **`532f04bf6` (HIP/CUDA global-memory argsort for rows wider than shared memory)** — `argsort.cu` +
+  `ggml-cuda.cu` `supports_op` argsort bound (now `ne[0] <= (1 << 30)` for the bitonic path instead of the
+  shared-memory check); auto-merged, delivery dispatch/quantize/bands untouched; `ARGSORT` op matrix 105/105 on
+  1 and 3 devices; coherence/KLD unchanged.
+- **`50f577f42` (Vulkan larger mat-vec workgroups for 8/16-bit weights on RDNA3)** — Vulkan-only (out of scope
+  for RDNA AMD validation, shared source consistent); auto-merged.
+- **`0dc183905`, `4aec11771` (metal), `0b144e87c` (webgpu), `a8c760a84`/`d483d45c1` (convert),
+  `fb681a34c`/`6876fbd06` (UI), `b73db588e` (imatrix guard), `d7d27617a` (jinja), `70138320c`/`9b63a3c5a`
+  (compare-llama-bench scripts), `5fa6accd3` (test-backend-ops skill)** — auto-merged; the two removed UI
+  components were upstream deletions (not delivery files); every delivery `+` line preserved.
+
+**Guards and semantic checks:**
+- `preserve.py --before 4ad6576f7 220517507 --after 50f577f42 HEAD` — **PASS** LOST 0 (FA 7742, files 1218,
+  options 23, defines 219, env 672; 24 pre-existing dead tile instances).
+- T-74: no new missing delivery `+` lines in any hop-touched file (only pre-existing residues in
+  `ggml-cuda.cu`); T-3 per-file multiset matches for every hop-touched shared file except that pre-existing
+  `ggml-cuda.cu` residue, unchanged from HOP-6.
+- build `~/bin/build-llama-rocm` (`all`) rc 0; `check-gen-docs.sh` PASS (arg.cpp untouched);
+  `check-shlib-symbols.sh` 16/16.
+
+**Ladder (tree `8477eea28`):**
+- coherence `1c5d32ac537d` == HOP-6 (4B Q8_0 3-GPU tensor, no `-lv`);
+- `gate-prefill-logits.sh` **PASS** `0.000000 / 100.000 %` (canonical 27B Q8_0);
+- `FLASH_ATTN_EXT` **8041/8041** x3; `MUL_MAT` **3783/3783** x3; `MUL_MAT_ID` **1793/1793** x3;
+  `ARGSORT` **105/105** on 1 and 3 devices; `CUMSUM` **21/21** on 1 and 3 devices; `IM2COL` **115/115** x3;
+- `test-logits-width-probe RS=0` 4B Q8_0 **PASS** P=256 and P=508, worst maxdiff 0;
+- `check-gpu-faults.sh --since '2026-12-24 18:20:00'` clean; evidence recorded on tree `8477eea28` for
+  coherence, gate-prefill-logits, flash-attn-ext, test-backend-ops-mul-mat, test-backend-ops-mul-mat-id,
+  test-backend-ops-argsort, test-backend-ops-cumsum, test-backend-ops-im2col, test-logits-width-probe,
+  check-gen-docs, check-shlib-symbols, check-gpu-faults, cross-arch-fingon, cross-arch-halo.
+- **Cross-arch (carry bundled and built on both boxes, tree `8477eea28`):** `fingon` (gfx1100) build rc 0, 9B Q8_0
+  1-GPU greedy `aa6691ba9089` (matches HOP-6 reference); `halo` (gfx1151) build rc 0, 4B Q8_0 1-GPU greedy
+  `1c5d32ac537d` == local gfx1201; both clean at `92eebc417`; evidence recorded cross-arch-fingon/halo.
