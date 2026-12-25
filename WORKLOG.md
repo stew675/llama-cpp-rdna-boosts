@@ -20,6 +20,8 @@ otherwise look its day up in the index.
 
 **Release actions.**  Release commit `c8966766` on `main` tagged annotated `v20-9c6a37dab-r631` and pushed to `origin main` + tag (`git ls-remote origin refs/tags/v20-9c6a37dab-r631` -> `93a1f4d7c7d465e0dfefe8026404de99628e9725`).  Tag-triggered `Release patch set` and both `Validate delivery set` runs were `in_progress` at record time.  `scripts/fork-refresh.sh --push --yes`: strict 21/21 apply at base `9c6a37dab`, tree `42078957f5d2e2ed31a034f92b5c5f887795e000` match, applied tip `a83ac4f17` == `release.json.tip`, force-with-lease push to `git@github.com:stew675/llama.cpp.git` (`gh api repos/stew675/llama.cpp/branches/rdna-boosts` confirms branch tip `a83ac4f174507dff829a3a07137260d5d2909bfb` and tree `42078957f5d2e2ed31a034f92b5c5f887795e000`).
 
+**PR reply.**  Contributor PR #634 answered with the verification, adaptations and release/tree pointers at https://github.com/stew675/llama-cpp-rdna-boosts/pull/634#issuecomment-8063590498 and closed as completed (integrated, not merged).
+
 **Containers (owed).**  `scripts/build-containers.sh --verify-only` immediately after the tag reported `3 missing, 0 stale, 0 module-coverage, 0 unverifiable, 3/6 present` for `v20-9c6a37dab-r631` (moving tags still on digest `44dc477c4ab2`; immutable `full-rocm-10.2-v20-9c6a37dab-r631`, `rocm-10.2-v20-9c6a37dab-r631` and module coverage pending).  The off-host radiance worker (`scripts/container-watch.sh`) builds them from the pushed tag; re-run `--verify-only` after the worker reports.
 
 ## 261225.003 (r631) -- PR #634 integrated (block 0014): windowed KV slot restore slides the window, commits the padded steady footprint and reserves a slide unit; release `v20-9c6a37dab-r631` prepared
