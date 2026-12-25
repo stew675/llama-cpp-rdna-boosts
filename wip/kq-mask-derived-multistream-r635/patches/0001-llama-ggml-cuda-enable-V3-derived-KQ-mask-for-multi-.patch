@@ -1,0 +1,773 @@
+From 15ef6ab8fc7fed6d751bf3e5b77e3f0a2d2000d8 Mon Sep 17 00:00:00 2001
+From: yikuaier <445078388@qq.com>
+Date: Sat, 26 Dec 2026 00:09:02 +0800
+Subject: [PATCH 1/2] llama,ggml-cuda: enable V3 derived KQ mask for
+ multi-stream KV caches (OPT-NP2)
+
+---
+ ggml/src/ggml-cuda/fattn-common.cuh         |  49 +++--
+ ggml/src/ggml-cuda/fattn-mma-f16.cuh        |  35 +++-
+ ggml/src/ggml-cuda/fattn-prefill-rdna4.cu   |   9 +-
+ ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh |  14 +-
+ ggml/src/ggml-cuda/fattn-tile.cuh           |  14 +-
+ ggml/src/ggml.c                             |   7 +
+ src/llama-context-mask.cpp                  |   5 +-
+ src/llama-context.cpp                       |  36 ++--
+ src/llama-graph.cpp                         |   9 +-
+ src/llama-kv-cache.h                        |   5 +-
+ src/llama-kv-mask.cpp                       | 211 +++++++++++++++++---
+ 11 files changed, 317 insertions(+), 77 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
+index 9501f0424..1fd63b228 100644
+--- a/ggml/src/ggml-cuda/fattn-common.cuh
++++ b/ggml/src/ggml-cuda/fattn-common.cuh
+@@ -105,6 +105,18 @@ struct kq_derived_t {
+     const int * cell_pos; // per KV cell: INT32_MIN = always dropped (empty cell, or another sequence's)
+     const int * tok_lo;   // per query token: inclusive lower bound of the visible position range
+     const int * tok_hi;   // per query token: inclusive upper bound
++
++    __device__ __forceinline__ kq_derived_t for_sequence(int sequence, int n_kv, int n_tps, int n_streams) const {
++        if (cell_pos == nullptr || n_streams <= 1) {
++            return *this;
++        }
++        const int s = sequence < n_streams ? sequence : (sequence % n_streams);
++        return {
++            cell_pos + int64_t(s)*n_kv,
++            tok_lo   + int64_t(s)*n_tps,
++            tok_hi   + int64_t(s)*n_tps,
++        };
++    }
+ };
+ 
+ // upstream 94a1e4b72 typed the kernel signature (Q as float2*, mask as half*, sinks as float*) and
+@@ -1199,16 +1211,23 @@ static __global__ void flash_attn_kq_derived_blocks(
+         const int * __restrict__ cell_pos,
+         const int * __restrict__ tok_lo, const int * __restrict__ tok_hi, const int n_tps,
+         uint32_t * __restrict__ blocks,
+-        const int n_kv, const int n_groups) {
++        const int n_kv, const int n_groups, const int n_words, const int n_d_streams) {
+     __shared__ int s_lo[FATTN_KQ_BLOCK_THREADS];
+     __shared__ int s_hi[FATTN_KQ_BLOCK_THREADS];
+-    const int tid = threadIdx.x;
++    const int tid      = threadIdx.x;
++    const int stream   = blockIdx.y;
++    const int d_stream = n_d_streams > 1 ? (stream < n_d_streams ? stream : (stream % n_d_streams)) : 0;
++
++    const int * cell_pos_s = cell_pos + int64_t(d_stream)*n_kv;
++    const int * tok_lo_s   = tok_lo   + int64_t(d_stream)*n_tps;
++    const int * tok_hi_s   = tok_hi   + int64_t(d_stream)*n_tps;
++    uint32_t  * blocks_s   = blocks   + int64_t(stream)*n_words;
+ 
+     int lo_min = INT32_MAX;
+     int hi_max = INT32_MIN;
+     for (int i = tid; i < n_tps; i += blockDim.x) {
+-        lo_min = min(lo_min, tok_lo[i]);
+-        hi_max = max(hi_max, tok_hi[i]);
++        lo_min = min(lo_min, tok_lo_s[i]);
++        hi_max = max(hi_max, tok_hi_s[i]);
+     }
+     s_lo[tid] = lo_min;
+     s_hi[tid] = hi_max;
+@@ -1224,7 +1243,7 @@ static __global__ void flash_attn_kq_derived_blocks(
+     hi_max = s_hi[0];
+ 
+     const int word = blockIdx.x*blockDim.x + tid;
+-    if (word >= (n_groups + 31)/32) {
++    if (word >= n_words) {
+         return;
+     }
+ 
+@@ -1241,7 +1260,7 @@ static __global__ void flash_attn_kq_derived_blocks(
+ 
+         bool skip = true;
+         for (int j = j0; j < j1; ++j) {
+-            const int p = cell_pos[j];
++            const int p = cell_pos_s[j];
+             if (p != INT32_MIN && p >= lo_min && p <= hi_max) {
+                 skip = false;
+                 break;
+@@ -1252,7 +1271,7 @@ static __global__ void flash_attn_kq_derived_blocks(
+         }
+     }
+ 
+-    blocks[word] = bits;
++    blocks_s[word] = bits;
+ }
+ 
+ void ggml_cuda_flash_attn_ext_compact_mask(
+@@ -1725,7 +1744,9 @@ void launch_fattn(
+         K->type != GGML_TYPE_F16 && ggml_get_to_fp16_nc_cuda(K->type) != nullptr &&
+         (V_is_K_view || (V->type != GGML_TYPE_F16 && ggml_get_to_fp16_nc_cuda(V->type) != nullptr));
+     int64_t chunk_rows = 0;
++    // chunked launch slices 1D cell_pos + k0; decline multi-stream derived tensors
+     if (chunk_rows_env > 0 && can_chunk && chunk_types_ok && !native_width && !use_sparse &&
++            (cell_pos == nullptr || Q->ne[3] == 1) &&
+             stage_req != 0 && stage_cap_K && stage_cap_V) {
+         chunk_rows = std::max<int64_t>(chunk_align, (chunk_rows_env/chunk_align)*chunk_align);
+         chunk_rows = std::min<int64_t>(chunk_rows, K->ne[1]);
+@@ -2030,9 +2051,13 @@ void launch_fattn(
+ 
+     if (kq_block_skip_derived) {
+         const int64_t n_kv = K->ne[1];
++        const int n_streams   = (int) Q->ne[3];
++        const int n_d_streams = (int) cell_pos->ne[1];
+         GGML_ASSERT(cell_pos->ne[0] == n_kv);
+         GGML_ASSERT(tok_lo->ne[0] == Q->ne[1]);
+         GGML_ASSERT(tok_hi->ne[0] == Q->ne[1]);
++        GGML_ASSERT(n_d_streams == 1 || n_d_streams == n_streams);
++        GGML_ASSERT(tok_lo->ne[1] == n_d_streams && tok_hi->ne[1] == n_d_streams);
+ 
+         const int n_groups = (int) ((n_kv + FATTN_KQ_STRIDE - 1) / FATTN_KQ_STRIDE);
+         const int n_words  = (n_groups + 31) / 32;
+@@ -2042,13 +2067,13 @@ void launch_fattn(
+         // The batch-wide visibility window is derived inside the kernel: `tok_lo`/`tok_hi` here are
+         // device tensors (the scheduler copies the host graph inputs), so they must not be
+         // dereferenced on the host (issue #53).
+-        kq_blocks.alloc(n_words);
++        kq_blocks.alloc((int64_t) n_streams * n_words);
+         ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(
+-            dim3(n_blocks, 1, 1), dim3(FATTN_KQ_BLOCK_THREADS, 1, 1), 0, main_stream);
++            dim3(n_blocks, n_streams, 1), dim3(FATTN_KQ_BLOCK_THREADS, 1, 1), 0, main_stream);
+         ggml_cuda_kernel_launch(flash_attn_kq_derived_blocks, launch_params,
+             (const int *) cell_pos->data,
+             (const int *) tok_lo->data, (const int *) tok_hi->data, (int) Q->ne[1],
+-            kq_blocks.ptr, (int) n_kv, n_groups);
++            kq_blocks.ptr, (int) n_kv, n_groups, n_words, n_d_streams);
+         CUDA_CHECK(cudaGetLastError());
+ 
+         kq_blocks_arg = kq_blocks.ptr;
+@@ -2478,7 +2503,7 @@ void launch_fattn(
+                 K->ne[0], nc, K->ne[2], K->ne[3],
+                 int32_t(c_nb11 / sizeof(T_K_stride)), int32_t(c_nb12 / sizeof(T_K_stride)), int64_t(c_nb13 / sizeof(T_K_stride)),
+                 int32_t(c_nb21 / sizeof(T_V_stride)), int32_t(c_nb22 / sizeof(T_V_stride)), int64_t(c_nb23 / sizeof(T_V_stride)),
+-                mask ? mask->ne[1] : 0, mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0,
++                mask ? mask->ne[1] : 0, mask ? mask->ne[2] : 0, mask ? mask->ne[3] : (cell_pos ? cell_pos->ne[1] : 0),
+                 mask ? int32_t(mask->nb[1] / sizeof(half)) : 0,
+                 mask ? int64_t(mask->nb[2] / sizeof(half)) : 0,
+                 mask ? int64_t(mask->nb[3] / sizeof(half)) : 0,
+@@ -2571,7 +2596,7 @@ void launch_fattn(
+         K->ne[0], n_kv, K->ne[2], K->ne[3],
+         int32_t(nb11 / sizeof(T_K_stride)), int32_t(nb12 / sizeof(T_K_stride)), int64_t(nb13 / sizeof(T_K_stride)),
+         int32_t(nb21 / sizeof(T_V_stride)), int32_t(nb22 / sizeof(T_V_stride)), int64_t(nb23 / sizeof(T_V_stride)),
+-        mask ? mask->ne[1] : 0, mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0,
++        mask ? mask->ne[1] : 0, mask ? mask->ne[2] : 0, mask ? mask->ne[3] : (cell_pos ? cell_pos->ne[1] : 0),
+         mask ? int32_t(mask->nb[1] / sizeof(half)) : 0,
+         mask ? int64_t(mask->nb[2] / sizeof(half)) : 0,
+         mask ? int64_t(mask->nb[3] / sizeof(half)) : 0,
+diff --git a/ggml/src/ggml-cuda/fattn-mma-f16.cuh b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+index f72c7050d..07f1992ea 100644
+--- a/ggml/src/ggml-cuda/fattn-mma-f16.cuh
++++ b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+@@ -3148,6 +3148,7 @@ static __global__ void flash_attn_ext_f16(
+             // The packed fully-masked group bitmap of this (Q stream, query tile), when the launcher
+             // built one (GGML_CUDA_FA_BAND_SKIP): the round-robin split stays, the masked iterations
+             // in it are skipped.  Same layout the prefill path reads below.
++            const kq_derived_t derived_seq = derived.for_sequence(sequence, ne11, ne01.z, ne33);
+             const uint32_t * kq_blocks_tile = kq_blocks != nullptr && mask != nullptr ?
+                 kq_blocks + int64_t(sequence*iter_j + jt)*(((ne11/FATTN_KQ_STRIDE) + 31)/32) : nullptr;
+ 
+@@ -3165,14 +3166,14 @@ static __global__ void flash_attn_ext_f16(
+                 flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, type_K, type_V, use_logit_softcap, bias_indexed, V_is_K_view, use_sparse, needs_fixup, is_fixup, band_fetch_ahead, band_wide>
+                     (Q_f2, K_h2, V_h2, mask_h, nullptr, kq_blocks_tile, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
+                      ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, head_bias, jt, zt_gqa,
+-                     kb0_start, kb0_stop, derived, kv_native, nullptr, 0, kb0_step);
++                     kb0_start, kb0_stop, derived_seq, kv_native, nullptr, 0, kb0_step);
+             } else {
+                 constexpr bool needs_fixup = false;
+                 constexpr bool is_fixup    = true;
+                 flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, type_K, type_V, use_logit_softcap, bias_indexed, V_is_K_view, use_sparse, needs_fixup, is_fixup, band_fetch_ahead, band_wide>
+                     (Q_f2, K_h2, V_h2, mask_h, nullptr, kq_blocks_tile, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
+                      ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, head_bias, jt, zt_gqa,
+-                     kb0_start, kb0_stop, derived, kv_native, nullptr, 0, kb0_step);
++                     kb0_start, kb0_stop, derived_seq, kv_native, nullptr, 0, kb0_step);
+             }
+             return;
+         }
+@@ -3229,10 +3230,16 @@ static __global__ void flash_attn_ext_f16(
+         const float * sinks_f = sinks ? (const float *) sinks + (bias_indexed && ncols2 > 1 ? z_KV*gqa_ratio : zt_Q) : nullptr;
+         const int32_t * indices = use_sparse ? sparse_indices + (int64_t(sequence % ne33)*iter_j + jt)*ne11 :
+                                   KV_rows_ptr ? KV_rows_ptr + int64_t(sequence)*ne11 : nullptr;
++        const kq_derived_t derived_seq = derived.for_sequence(sequence, ne11, ne01.z, ne33);
+         const uint32_t * kq_blocks_tile = kq_blocks;
+-        if (kq_blocks != nullptr && mask != nullptr) { // packed mask: per (Q stream, query tile)
+-            const int kq_words_per_tile = ((ne11/FATTN_KQ_STRIDE) + 31)/32;
+-            kq_blocks_tile = kq_blocks + int64_t(sequence*iter_j + jt)*kq_words_per_tile;
++        if (kq_blocks != nullptr) {
++            if (mask != nullptr) { // packed mask: per (Q stream, query tile)
++                const int kq_words_per_tile = ((ne11/FATTN_KQ_STRIDE) + 31)/32;
++                kq_blocks_tile = kq_blocks + int64_t(sequence*iter_j + jt)*kq_words_per_tile;
++            } else if (ne03 > 1) { // derived mask: per Q stream
++                const int kq_words_per_stream = (((ne11 + FATTN_KQ_STRIDE - 1)/FATTN_KQ_STRIDE) + 31)/32;
++                kq_blocks_tile = kq_blocks + int64_t(sequence)*kq_words_per_stream;
++            }
+         }
+ 
+         const float slope = ncols2 == 1 ? get_alibi_slope(max_bias, zt_Q, n_head_log2, m0, m1) : 1.0f;
+@@ -3249,13 +3256,13 @@ static __global__ void flash_attn_ext_f16(
+             constexpr bool needs_fixup = false; // CUDA block is working on an entire tile.
+             flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, type_K, type_V, use_logit_softcap, bias_indexed, V_is_K_view, use_sparse, needs_fixup, is_fixup, band_fetch_ahead, band_wide>
+                 (Q_f2, K_h2, V_h2, mask_h, indices, kq_blocks_tile, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
+-                 ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, head_bias, jt, zt_gqa, kb0_start, kb0_stop, derived, kv_native,
++                 ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, head_bias, jt, zt_gqa, kb0_start, kb0_stop, derived_seq, kv_native,
+                  meta_kv, kv_start);
+         } else {
+             constexpr bool needs_fixup = true; // CUDA block is missing the beginning of a tile.
+             flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, type_K, type_V, use_logit_softcap, bias_indexed, V_is_K_view, use_sparse, needs_fixup, is_fixup, band_fetch_ahead, band_wide>
+                 (Q_f2, K_h2, V_h2, mask_h, indices, kq_blocks_tile, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
+-                 ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, head_bias, jt, zt_gqa, kb0_start, kb0_stop, derived, kv_native,
++                 ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, head_bias, jt, zt_gqa, kb0_start, kb0_stop, derived_seq, kv_native,
+                  meta_kv, kv_start);
+         }
+ 
+@@ -3308,10 +3315,16 @@ static __global__ void flash_attn_ext_f16(
+     const float * sinks_f = sinks ? (const float *) sinks + (bias_indexed && ncols2 > 1 ? z_KV*gqa_ratio : zt_Q) : nullptr;
+     const int32_t * indices = use_sparse ? sparse_indices + (int64_t(sequence % ne33)*iter_j + jt)*ne11 :
+                               KV_rows_ptr ? KV_rows_ptr + int64_t(sequence)*ne11 : nullptr;
++    const kq_derived_t derived_seq = derived.for_sequence(sequence, ne11, ne01.z, ne33);
+     const uint32_t * kq_blocks_tile = kq_blocks;
+-    if (kq_blocks != nullptr && mask != nullptr) { // packed mask: per (Q stream, query tile)
+-        const int kq_words_per_tile = ((ne11/FATTN_KQ_STRIDE) + 31)/32;
+-        kq_blocks_tile = kq_blocks + int64_t(sequence*iter_j + jt)*kq_words_per_tile;
++    if (kq_blocks != nullptr) {
++        if (mask != nullptr) { // packed mask: per (Q stream, query tile)
++            const int kq_words_per_tile = ((ne11/FATTN_KQ_STRIDE) + 31)/32;
++            kq_blocks_tile = kq_blocks + int64_t(sequence*iter_j + jt)*kq_words_per_tile;
++        } else if (ne03 > 1) { // derived mask: per Q stream
++            const int kq_words_per_stream = (((ne11 + FATTN_KQ_STRIDE - 1)/FATTN_KQ_STRIDE) + 31)/32;
++            kq_blocks_tile = kq_blocks + int64_t(sequence)*kq_words_per_stream;
++        }
+     }
+ 
+     const float slope = ncols2 == 1 ? get_alibi_slope(max_bias, zt_Q, n_head_log2, m0, m1) : 1.0f;
+@@ -3327,7 +3340,7 @@ static __global__ void flash_attn_ext_f16(
+     constexpr bool needs_fixup = false;
+     flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, type_K, type_V, use_logit_softcap, bias_indexed, V_is_K_view, use_sparse, needs_fixup, is_fixup, band_fetch_ahead, band_wide>
+         (Q_f2, K_h2, V_h2, mask_h, indices, kq_blocks_tile, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
+-         ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, head_bias, jt, zt_gqa, kb0_start, kb0_stop, derived, kv_native,
++         ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, head_bias, jt, zt_gqa, kb0_start, kb0_stop, derived_seq, kv_native,
+          meta_kv, kv_start);
+ #else
+     GGML_UNUSED_VARS(Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, KV_rows_ptr, dst_ptr, dst_meta_ptr, scale, kq_blocks_ptr,
+diff --git a/ggml/src/ggml-cuda/fattn-prefill-rdna4.cu b/ggml/src/ggml-cuda/fattn-prefill-rdna4.cu
+index 6443917d1..bebe6a6aa 100644
+--- a/ggml/src/ggml-cuda/fattn-prefill-rdna4.cu
++++ b/ggml/src/ggml-cuda/fattn-prefill-rdna4.cu
+@@ -452,8 +452,13 @@ bool ggml_cuda_flash_attn_ext_prefill_rdna4_applies(const int device, const ggml
+             return false;
+         }
+     }
+-    if (cell_pos != nullptr && (dst->src[GGML_FA_EXT_SRC_KQ_DERIVED_TOK_LO] == nullptr || dst->src[GGML_FA_EXT_SRC_KQ_DERIVED_TOK_HI] == nullptr)) {
+-        return false;
++    if (cell_pos != nullptr) {
++        const ggml_tensor * tok_lo = dst->src[GGML_FA_EXT_SRC_KQ_DERIVED_TOK_LO];
++        const ggml_tensor * tok_hi = dst->src[GGML_FA_EXT_SRC_KQ_DERIVED_TOK_HI];
++        if (tok_lo == nullptr || tok_hi == nullptr ||
++                cell_pos->ne[1] != 1 || tok_lo->ne[1] != 1 || tok_hi->ne[1] != 1) {
++            return false;
++        }
+     }
+ 
+     float max_bias = 0.0f, logit_softcap = 0.0f;
+diff --git a/ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh b/ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh
+index 9f156f47d..70db9ca58 100644
+--- a/ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh
++++ b/ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh
+@@ -678,7 +678,7 @@ static __global__ void flash_attn_tile_gqa6_fold(
+     const float  * GGML_CUDA_RESTRICT sinks  = sinks_ptr;
+     // Fully-masked KV-group bitmap (issue #48): batch-wide on the derived path (mask == nullptr),
+     // per query tile on the packed path.  See launch_fattn.
+-    const kq_derived_t derived = { cell_pos_ptr, tok_lo_ptr, tok_hi_ptr };
++    kq_derived_t derived = { cell_pos_ptr, tok_lo_ptr, tok_hi_ptr };
+     const uint32_t * GGML_CUDA_RESTRICT kq_blocks = kq_blocks_ptr;
+     const int  * GGML_CUDA_RESTRICT KV_max   = KV_max_ptr;
+     float      * GGML_CUDA_RESTRICT dst      = dst_ptr;
+@@ -742,6 +742,7 @@ static __global__ void flash_attn_tile_gqa6_fold(
+         sequence = blockIdx.z / (ne02/ncols2);
+         head0    = blockIdx.z*ncols2 - sequence*ne02; // == blockIdx.z % (ne02/ncols2)
+     }
++    derived = derived.for_sequence(sequence, ne11, ne01.z, ne33);
+ 
+     const int col_Q_0 = blockIdx.x * ncols1_eff; // Index of the first Q column for this CUDA block to work on.
+     const float2 * Q_f2 = Q + s03*sequence + s02* head0;
+@@ -933,9 +934,14 @@ static __global__ void flash_attn_tile_gqa6_fold(
+     // Fully-masked KV-group bitmap (issue #48): batch-wide on the derived path (mask == nullptr),
+     // per (stream, query tile) on the packed path (one query tile per block, blockIdx.x).
+     const uint32_t * kq_blocks_tile = kq_blocks;
+-    if (kq_blocks != nullptr && mask != nullptr) {
+-        const int kq_words_per_tile = ((ne11/FATTN_KQ_STRIDE) + 31)/32;
+-        kq_blocks_tile = kq_blocks + int64_t(sequence*gridDim.x + blockIdx.x)*kq_words_per_tile;
++    if (kq_blocks != nullptr) {
++        if (mask != nullptr) {
++            const int kq_words_per_tile = ((ne11/FATTN_KQ_STRIDE) + 31)/32;
++            kq_blocks_tile = kq_blocks + int64_t(sequence*gridDim.x + blockIdx.x)*kq_words_per_tile;
++        } else if (ne03 > 1) {
++            const int kq_words_per_stream = (((ne11 + FATTN_KQ_STRIDE - 1)/FATTN_KQ_STRIDE) + 31)/32;
++            kq_blocks_tile = kq_blocks + int64_t(sequence)*kq_words_per_stream;
++        }
+     }
+ 
+     if (ncols2 == 1) {
+diff --git a/ggml/src/ggml-cuda/fattn-tile.cuh b/ggml/src/ggml-cuda/fattn-tile.cuh
+index 09f52706b..c01486991 100644
+--- a/ggml/src/ggml-cuda/fattn-tile.cuh
++++ b/ggml/src/ggml-cuda/fattn-tile.cuh
+@@ -1233,7 +1233,7 @@ static __global__ void flash_attn_tile(
+     const float  * GGML_CUDA_RESTRICT sinks  = sinks_ptr;
+     // Fully-masked KV-group bitmap (issue #48): batch-wide on the derived path (mask == nullptr),
+     // per query tile on the packed path.  See launch_fattn.
+-    const kq_derived_t derived = { cell_pos_ptr, tok_lo_ptr, tok_hi_ptr };
++    kq_derived_t derived = { cell_pos_ptr, tok_lo_ptr, tok_hi_ptr };
+     const uint32_t * GGML_CUDA_RESTRICT kq_blocks = kq_blocks_ptr;
+     const int  * GGML_CUDA_RESTRICT KV_max   = KV_max_ptr;
+     float      * GGML_CUDA_RESTRICT dst      = dst_ptr;
+@@ -1278,6 +1278,7 @@ static __global__ void flash_attn_tile(
+ 
+     const int sequence = blockIdx.z / (ne02/ncols2);
+     const int head0 = blockIdx.z*ncols2 - sequence*ne02; // == blockIdx.z % (ne02/ncols2)
++    derived = derived.for_sequence(sequence, ne11, ne01.z, ne33);
+     // For sparse attention, ne11 is the capacity of each index list, not the KV cache length.
+     const int64_t list = use_sparse ? int64_t(sequence % ne33)*gridDim.x + blockIdx.x : 0;
+     const int32_t * rows = use_sparse ? KV_max + list*ne11 :
+@@ -1475,9 +1476,14 @@ static __global__ void flash_attn_tile(
+     // Fully-masked KV-group bitmap (issue #48): batch-wide on the derived path (mask == nullptr),
+     // per (stream, query tile) on the packed path (one query tile per block, blockIdx.x).
+     const uint32_t * kq_blocks_tile = kq_blocks;
+-    if (kq_blocks != nullptr && mask != nullptr) {
+-        const int kq_words_per_tile = ((ne11/FATTN_KQ_STRIDE) + 31)/32;
+-        kq_blocks_tile = kq_blocks + int64_t(sequence*gridDim.x + blockIdx.x)*kq_words_per_tile;
++    if (kq_blocks != nullptr) {
++        if (mask != nullptr) {
++            const int kq_words_per_tile = ((ne11/FATTN_KQ_STRIDE) + 31)/32;
++            kq_blocks_tile = kq_blocks + int64_t(sequence*gridDim.x + blockIdx.x)*kq_words_per_tile;
++        } else if (ne03 > 1) {
++            const int kq_words_per_stream = (((ne11 + FATTN_KQ_STRIDE - 1)/FATTN_KQ_STRIDE) + 31)/32;
++            kq_blocks_tile = kq_blocks + int64_t(sequence)*kq_words_per_stream;
++        }
+     }
+ 
+     if (ncols2 == 1 || use_sparse) {
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 4437139df..7690aaaa4 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -5785,6 +5785,13 @@ void ggml_flash_attn_ext_add_kq_derived(
+     GGML_ASSERT(cell_pos->ne[0] == a->src[1]->ne[1]);
+     GGML_ASSERT(tok_lo->ne[0]   == a->src[0]->ne[1]);
+     GGML_ASSERT(tok_hi->ne[0]   == a->src[0]->ne[1]);
++    GGML_ASSERT(cell_pos->ne[1] == a->src[1]->ne[3] || cell_pos->ne[1] == 1);
++    GGML_ASSERT(tok_lo->ne[1]   == a->src[0]->ne[3] || tok_lo->ne[1]   == 1);
++    GGML_ASSERT(tok_hi->ne[1]   == tok_lo->ne[1]);
++    GGML_ASSERT(cell_pos->ne[1] == tok_lo->ne[1]);
++    GGML_ASSERT(cell_pos->ne[2] == 1 && cell_pos->ne[3] == 1);
++    GGML_ASSERT(tok_lo->ne[2]   == 1 && tok_lo->ne[3]   == 1);
++    GGML_ASSERT(tok_hi->ne[2]   == 1 && tok_hi->ne[3]   == 1);
+ 
+     a->src[GGML_FA_EXT_SRC_KQ_DERIVED_CELL_POS] = cell_pos;
+     a->src[GGML_FA_EXT_SRC_KQ_DERIVED_TOK_LO]   = tok_lo;
+diff --git a/src/llama-context-mask.cpp b/src/llama-context-mask.cpp
+index 83ef78d3f..6b7bfe179 100644
+--- a/src/llama-context-mask.cpp
++++ b/src/llama-context-mask.cpp
+@@ -48,9 +48,12 @@ bool llama_context::kq_mask_packed_reachable() const {
+     // range, llama_kv_cache::kq_mask_derivable_seqs); a batch they cannot serve latches `kq_mask_multiseq_seen` in
+     // decode() and re-reserves once.  Without the multi-sequence form (LLAMA_KQ_MASK_DERIVED_MULTISEQ=0, or a memory
+     // it does not cover) such batches take the packed mask.
++    const bool multi_enabled = cparams.kv_unified
++            ? llama_kv_cache::kq_mask_derived_multiseq_enabled()
++            : llama_kv_cache::kq_mask_derived_multistream_enabled();
+     const bool multiseq_packed = cparams.n_seq_max > 1 &&
+             (kq_mask_multiseq_seen || !cparams.kq_mask_derived || kq_mask_kvs().empty() ||
+-             !llama_kv_cache::kq_mask_derived_multiseq_enabled());
++             !multi_enabled);
+ 
+     if (model.hparams.n_pos_per_embd() > 1) {
+         // 2-D (M-RoPE) positions.  Only a caller that can submit them (a multimodal projector) needs the
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 5d8308e33..e1211e82c 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1738,25 +1738,26 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
+ 
+     // note: after the flash attention probe, so that cparams.flash_attn is already resolved
+     if (cparams.auto_kq_mask_derived) {
+-        // The derived form needs a single KV stream: llama_kv_cache::kq_mask_derivable() rejects a
+-        // multi-stream cache.  That is `n_seq_max > 1` without kv_unified for the plain cache, and
+-        // always `n_seq_max > 1` for the dsv4 caches (deepseek4 and deepseek41), which keep
+-        // per-sequence streams even in unified mode (llama_kv_cache_dsv4 pins
+-        // unified_raw/unified_compressed to false).  Do not run the probe there - it forces a
+-        // single-sequence graph, and on a multi-stream cache that is a shape the cache-layout-driven
+-        // attention builders reject (dsv4's lightning indexer ties its query stream count to the
+-        // cache K's ne[3] while its mask uses the plan's stream count, so mask->ne[1] != q->ne[2]
+-        // and ggml_lightning_indexer asserts; V4.1's indexer asserts the same way, issue #300).
+-        // Derived is dead in that configuration anyway, so skipping the probe loses nothing.
+-        const bool multi_stream = n_seqs > 1 && (!cparams.kv_unified ||
+-                model.arch == LLM_ARCH_DEEPSEEK4 || model.arch == LLM_ARCH_DEEPSEEK41);
+-
+-        if (multi_stream) {
++        // dsv4 caches keep per-sequence streams even in unified mode and tie the lightning indexer
++        // query stream count to cache K ne[3]; keep them disabled for multi-sequence caches.
++        const bool dsv4_multi = n_seqs > 1 &&
++                (model.arch == LLM_ARCH_DEEPSEEK4 || model.arch == LLM_ARCH_DEEPSEEK41);
++        const bool multi_stream_cache = n_seqs > 1 && !cparams.kv_unified;
++        const bool multi_stream_disabled = dsv4_multi ||
++                (multi_stream_cache && !llama_kv_cache::kq_mask_derived_multistream_enabled());
++
++        if (multi_stream_disabled) {
+             LLAMA_LOG_INFO("%s: derived kq mask disabled (multi-stream KV cache)\n", func);
+             cparams.kq_mask_derived = false;
+         } else {
+             LLAMA_LOG_INFO("%s: resolving derived kq mask support:\n", func);
+-            resolve(llm_fused_op_kq_derived_probe, cparams.kq_mask_derived);
++            if (multi_stream_cache) {
++                llm_fused_op_probe probe = llm_fused_op_kq_derived_probe;
++                probe.n_seqs = n_seqs;
++                resolve(probe, cparams.kq_mask_derived);
++            } else {
++                resolve(llm_fused_op_kq_derived_probe, cparams.kq_mask_derived);
++            }
+         }
+         cparams.auto_kq_mask_derived = false;
+     }
+@@ -4934,8 +4935,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+     }
+ 
+     // the same for a batch of several sequences the derived kq mask cannot serve together
++    const bool kq_derived_multi_on = cparams.kv_unified
++            ? llama_kv_cache::kq_mask_derived_multiseq_enabled()
++            : llama_kv_cache::kq_mask_derived_multistream_enabled();
+     if (!kq_mask_multiseq_seen && cparams.kq_mask_packed_reserve != 0 && cparams.n_seq_max > 1 && cparams.kq_mask_derived &&
+-            llama_kv_cache::kq_mask_derived_multiseq_enabled() && batch_needs_packed_multiseq(batch_inp, kq_mask_kvs())) {
++            kq_derived_multi_on && batch_needs_packed_multiseq(batch_inp, kq_mask_kvs())) {
+         kq_mask_multiseq_seen = true;
+         sched_need_reserve = true;
+         LLAMA_LOG_INFO("%s: a batch of several sequences the derived kq mask cannot serve - re-reserving with the packed kq mask\n", __func__);
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 7688ca70a..b7dd3f3d3 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -137,8 +137,11 @@ ggml_tensor * llm_graph_context::build_attn_inp_kq_mask(
+     // instead of this mask.  The mask itself is still created and still filled whenever anything else
+     // consumes it - only when it ends up with no consumer at all does the allocator leave it
+     // unallocated (no VRAM, no host copy, no per-ubatch fill).
++    const bool derived_stream_ok = n_stream == 1 ||
++            (llama_kv_cache::kq_mask_derived_multistream_enabled() &&
++             n_stream == mctx->get_n_stream() && n_tokens % n_stream == 0);
+     if (allow_derived && cparams.kq_mask_derived && cparams.flash_attn &&
+-            n_stream == 1 && n_kv % LLM_KQ_MASK_DERIVED_KV_STRIDE == 0 && mctx->kq_mask_derivable(ubatch)) {
++            derived_stream_ok && n_kv % LLM_KQ_MASK_DERIVED_KV_STRIDE == 0 && mctx->kq_mask_derivable(ubatch)) {
+         auto inp = std::make_unique<llm_graph_input_kq_derived>(hparams, cparams, mctx,
+                 kq_derived_subcache_of(this->mctx, mctx));
+ 
+@@ -195,12 +198,14 @@ bool llm_graph_input_kq_derived::can_reuse(const llm_graph_params & params) {
+ 
+     const auto n_tokens = params.ubatch.n_tokens;
+     const auto n_stream = params.cparams.kv_unified ? 1 : params.ubatch.n_seqs_unq;
++    const bool multi_ok = llama_kv_cache::kq_mask_derived_multistream_enabled();
+ 
+     bool res = true;
+ 
+     res &= cell_pos != nullptr && cell_pos->ne[0] == (int64_t) mctx->get_n_kv();
+-    res &= n_stream == 1 && cell_pos->ne[1] == n_stream;
++    res &= (n_stream == 1 || multi_ok) && n_stream == mctx->get_n_stream() && cell_pos->ne[1] == n_stream;
+     res &= tok_lo != nullptr && tok_hi != nullptr;
++    res &= tok_lo->ne[1] == n_stream && tok_hi->ne[1] == n_stream;
+     res &= n_tokens%n_stream == 0 && tok_lo->ne[0] == n_tokens/n_stream && tok_hi->ne[0] == n_tokens/n_stream;
+ 
+     // the derived form has to stay applicable for the new batch - the same predicate that decided
+diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
+index 9d9aac78e..f9a12d8d9 100644
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -383,12 +383,14 @@ public:
+     // V3 derived kq mask: true when the packed mask for this batch can be replaced by the compact
+     // per-cell state (see set_input_kq_derived).  The predicate is exactly the shape the phase-1
+     // host oracle proved bit-exact against the packed fill - extend it only with new coverage.
+-    bool kq_mask_derivable(const llama_ubatch & ubatch) const;
++    bool kq_mask_derivable(const llama_ubatch & ubatch, const slot_info * sinfo = nullptr) const;
+ 
+     // the derived kq mask over several sequences (LLAMA_KQ_MASK_DERIVED_MULTISEQ, on unless 0): each sequence of the
+     // batch gets its own position range, so it needs every cell to carry at most one of `seqs` and every position below
+     // the range stride (see kq_mask_derivable_seqs in the .cpp)
+     static bool kq_mask_derived_multiseq_enabled();
++    // multi-stream KV cache support (LLAMA_KQ_MASK_DERIVED_MULTISTREAM, on unless 0)
++    static bool kq_mask_derived_multistream_enabled();
+     // a batch of several sequences takes the derived form only above this many tokens: the multi-slot verify batches below
+     // it (2 x 6, 4 x 6, 2 x 16 rows) keep the packed mask, whose few MiB the reserve covers, and the per-ubatch checks
+     static constexpr uint32_t KQ_DERIVED_MULTISEQ_MIN_TOKENS = 32;
+@@ -675,6 +677,7 @@ public:
+ 
+     uint32_t get_n_kv() const;
+     uint32_t get_n_kv_rows() const;
++    uint32_t get_n_stream() const;
+ 
+     // wip/kv-residency (TODO #118) B2: see llama_kv_cache::is_streaming
+     bool is_streaming(uint32_t n_kv_asked) const;
+diff --git a/src/llama-kv-mask.cpp b/src/llama-kv-mask.cpp
+index 4ed5c8493..a489c0272 100644
+--- a/src/llama-kv-mask.cpp
++++ b/src/llama-kv-mask.cpp
+@@ -57,8 +57,39 @@ bool llama_kv_cache::kq_mask_derived_multiseq_enabled() {
+     return enabled;
+ }
+ 
++bool llama_kv_cache::kq_mask_derived_multistream_enabled() {
++    static const bool enabled = [] {
++        const char * e = getenv("LLAMA_KQ_MASK_DERIVED_MULTISTREAM");
++        return e == nullptr || atoi(e) != 0;
++    }();
++    return enabled;
++}
++
+ bool llama_kv_cache::kq_mask_derivable_seqs(const llama_seq_id * seqs, uint32_t n_seqs, llama_pos pos_max) const {
+-    if (!kq_mask_derived_multiseq_enabled() || n_stream != 1 || n_seqs > LLAMA_MAX_SEQ || pos_max >= KQ_DERIVED_SEQ_STRIDE) {
++    if (n_stream > 1) {
++        if (!kq_mask_derived_multistream_enabled() || n_seqs == 0 || n_seqs > n_stream) {
++            return false;
++        }
++        uint32_t s0 = n_stream;
++        uint32_t s1 = 0;
++        std::vector<uint8_t> seen_stream(n_stream, 0);
++        for (uint32_t k = 0; k < n_seqs; ++k) {
++            if (seqs[k] < 0 || (size_t) seqs[k] >= seq_to_stream.size()) {
++                return false;
++            }
++            const uint32_t strm = seq_to_stream[seqs[k]];
++            if (strm >= n_stream || seen_stream[strm]) {
++                return false;
++            }
++            seen_stream[strm] = 1;
++            s0 = std::min(s0, strm);
++            s1 = std::max(s1, strm);
++        }
++        // streams must form a contiguous range [s0, s1] matching get_k() slice width
++        return (s1 - s0 + 1) == n_seqs;
++    }
++
++    if (!kq_mask_derived_multiseq_enabled() || n_seqs > LLAMA_MAX_SEQ || pos_max >= KQ_DERIVED_SEQ_STRIDE) {
+         return false;
+     }
+ 
+@@ -88,19 +119,88 @@ bool llama_kv_cache::kq_mask_derivable_seqs(const llama_seq_id * seqs, uint32_t
+     return true;
+ }
+ 
+-bool llama_kv_cache::kq_mask_derivable(const llama_ubatch & ubatch) const {
++bool llama_kv_cache::kq_mask_derivable(const llama_ubatch & ubatch, const slot_info * sinfo) const {
+     // alibi writes a distance into the mask, that is a value, not a predicate
+     if (hparams.use_alibi) {
+         return false;
+     }
+ 
+-    // a single KV stream too: build_attn_mha derives the attention stream count from the KV tensor
+-    // (k->ne[3] == the cache's n_stream), so a multi-stream cache (n_seq_max > 1 without kv_unified)
+-    // cannot use the derived form even when the ubatch holds a single sequence.  Without this the
+-    // derived tok_lo is built for one stream while Q is reshaped for n_seq_max streams and the
+-    // shape assert in ggml_flash_attn_ext_add_kq_derived fires at context creation.
+-    if (n_stream != 1) {
+-        return false;
++    if (n_stream > 1) {
++        if (!kq_mask_derived_multistream_enabled()) {
++            return false;
++        }
++
++        const uint32_t ns = ubatch.n_seqs_unq;
++        if (ns == 0 || !ubatch.equal_seqs() || ubatch.n_tokens % ns != 0) {
++            return false;
++        }
++
++        // build_attn_mha derives attention stream count from k->ne[3] == sinfo.s1 - sinfo.s0 + 1
++        if (sinfo != nullptr) {
++            const uint32_t ns_kv = sinfo->s1 - sinfo->s0 + 1;
++            if (ns_kv != ns) {
++                return false;
++            }
++        }
++
++        const uint32_t n_tps = ubatch.n_tokens / ns;
++        // per-stream query length must exceed vec/decode threshold
++        if (n_tps <= 8) {
++            return false;
++        }
++
++        uint32_t s0_expected = 0;
++        for (uint32_t s = 0; s < ns; ++s) {
++            const llama_seq_id seq_s = ubatch.seq_id_unq[s];
++            if (seq_s < 0 || (size_t) seq_s >= seq_to_stream.size()) {
++                return false;
++            }
++            const uint32_t strm = seq_to_stream[seq_s];
++            if (strm >= n_stream) {
++                return false;
++            }
++            if (s == 0) {
++                s0_expected = sinfo != nullptr ? sinfo->s0 : strm;
++            }
++            if (strm != s0_expected + s) {
++                return false;
++            }
++            for (uint32_t ii = 0; ii < n_tps; ++ii) {
++                const uint32_t i = s*n_tps + ii;
++                if (ubatch.n_seq_id[i] != 1 || ubatch.seq_id[i] == nullptr || ubatch.seq_id[i][0] != seq_s) {
++                    return false;
++                }
++            }
++        }
++
++        if (ubatch.is_pos_2d()) {
++            for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
++                const llama_pos p = ubatch.pos[i];
++
++                if (p != ubatch.pos[i + ubatch.n_tokens    ] ||
++                    p != ubatch.pos[i + 2*ubatch.n_tokens]) {
++                    return false;
++                }
++            }
++
++            for (uint32_t s = 0; s < ns; ++s) {
++                const llama_seq_id seq_s = ubatch.seq_id_unq[s];
++                const auto & cells = v_cells.at(seq_to_stream[seq_s]);
++
++                for (uint32_t j = 0; j < cells.size(); ++j) {
++                    if (cells.is_empty(j) || !cells.seq_has(j, seq_s)) {
++                        continue;
++                    }
++
++                    const auto & e = cells.ext_get(j);
++                    if (e.x != e.y || e.x != cells.pos_get(j)) {
++                        return false;
++                    }
++                }
++            }
++        }
++
++        return true;
+     }
+ 
+     // prefill-shaped batches only: below this the packed mask is a few hundred KiB, the launcher may
+@@ -170,28 +270,20 @@ void llama_kv_cache::set_input_kq_derived(
+     GGML_ASSERT(ggml_backend_buffer_is_host(tok_lo->buffer));
+     GGML_ASSERT(ggml_backend_buffer_is_host(tok_hi->buffer));
+ 
+-    const int64_t n_kv     = cell_pos->ne[0];
++    const int64_t n_kv       = cell_pos->ne[0];
+     const int64_t n_stream_l = cell_pos->ne[1];
+-    const int64_t n_tps    = tok_lo->ne[0];
++    const int64_t n_tps      = tok_lo->ne[0];
+ 
+     GGML_ASSERT(tok_hi->ne[0] == n_tps && tok_lo->ne[1] == n_stream_l && tok_hi->ne[1] == n_stream_l);
+     GGML_ASSERT(n_tps*n_stream_l == (int64_t) ubatch->n_tokens);
+ 
+-    // the derived form is only created for the shape kq_mask_derivable() accepts; the asserts above
+-    // and here keep the fill aligned with the packed fill in set_input_kq_mask
+-    GGML_ASSERT(n_stream_l == 1);
+-
+-    // several sequences: sequence k of the ubatch lives in [k*KQ_DERIVED_SEQ_STRIDE, (k + 1)*KQ_DERIVED_SEQ_STRIDE)
+-    // (see kq_mask_derivable_seqs); one sequence keeps offset 0 and the unbounded non-causal window
+-    const bool multi_seq = ubatch->n_seqs_unq > 1;
+-    auto seq_offset = [&](llama_seq_id s) -> int32_t {
+-        return multi_seq ? ubatch->seq_idx[s]*KQ_DERIVED_SEQ_STRIDE : 0;
+-    };
+-
+-    // see llama_non_causal_type - same adjustment as set_input_kq_mask
++    // see llama_non_causal_type - same adjustment as set_input_attn_mask
+     if (!causal_attn && hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_SWA_ONLY) {
+         causal_attn = swa_type == LLAMA_SWA_TYPE_NONE;
+     }
++    if (!causal_attn && hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_DENSE_ONLY) {
++        causal_attn = swa_type != LLAMA_SWA_TYPE_NONE;
++    }
+ 
+     // the min position in the batch for each sequence
+     llama_pos seq_pos_min[LLAMA_MAX_SEQ];
+@@ -210,6 +302,69 @@ void llama_kv_cache::set_input_kq_derived(
+     int32_t * tok_lo_data   = (int32_t *) tok_lo->data;
+     int32_t * tok_hi_data   = (int32_t *) tok_hi->data;
+ 
++    if (n_stream > 1) {
++        GGML_ASSERT(n_stream_l >= 1 && n_stream_l == (int64_t) ubatch->n_seqs_unq);
++
++        for (int64_t s = 0; s < n_stream_l; ++s) {
++            const llama_seq_id seq_id = ubatch->seq_id[s*n_tps][0];
++            const auto & cells = v_cells.at(seq_to_stream[seq_id]);
++
++            int32_t * cp_s = cell_pos_data + s*n_kv;
++            int32_t * lo_s = tok_lo_data   + s*n_tps;
++            int32_t * hi_s = tok_hi_data   + s*n_tps;
++
++            for (int64_t j = 0; j < n_kv; ++j) {
++                const bool own = !cells.is_empty((uint32_t) j) && cells.seq_has((uint32_t) j, seq_id);
++
++                cp_s[j] = own ? (int32_t) cells.pos_get((uint32_t) j) : INT32_MIN;
++            }
++
++            for (int64_t ii = 0; ii < n_tps; ++ii) {
++                const int64_t i = s*n_tps + ii;
++                const llama_pos p1 = ubatch->pos[i];
++                const llama_pos hi = causal_attn ? p1 : INT32_MAX;
++
++                llama_pos lo = 0;
++                if (swa) {
++                    switch (swa_type) {
++                        case LLAMA_SWA_TYPE_STANDARD:
++                            lo = p1 - (llama_pos) n_swa + 1;
++                            break;
++                        case LLAMA_SWA_TYPE_CHUNKED:
++                            lo = (p1/(llama_pos) n_swa)*(llama_pos) n_swa;
++                            break;
++                        default:
++                            lo = 0;
++                            break;
++                    }
++
++                    if (swa_full) {
++                        lo = std::min(lo, seq_pos_min[seq_id]);
++                    }
++                }
++
++                if (lo < 0) {
++                    lo = 0;
++                }
++
++                lo_s[ii] = (int32_t) lo;
++                hi_s[ii] = (int32_t) hi;
++            }
++        }
++        return;
++    }
++
++    // the derived form is only created for the shape kq_mask_derivable() accepts; the asserts above
++    // and here keep the fill aligned with the packed fill in set_input_kq_mask
++    GGML_ASSERT(n_stream_l == 1);
++
++    // several sequences: sequence k of the ubatch lives in [k*KQ_DERIVED_SEQ_STRIDE, (k + 1)*KQ_DERIVED_SEQ_STRIDE)
++    // (see kq_mask_derivable_seqs); one sequence keeps offset 0 and the unbounded non-causal window
++    const bool multi_seq = ubatch->n_seqs_unq > 1;
++    auto seq_offset = [&](llama_seq_id s) -> int32_t {
++        return multi_seq ? ubatch->seq_idx[s]*KQ_DERIVED_SEQ_STRIDE : 0;
++    };
++
+     // per-cell positions (INT32_MIN = never visible)
+     if (!multi_seq) {
+         const llama_seq_id seq_id = ubatch->seq_id[0][0];
+@@ -285,8 +440,16 @@ void llama_kv_cache::set_input_kq_derived(
+ }
+ // ==============================================================================================
+ 
++uint32_t llama_kv_cache_context::get_n_stream() const {
++    if (!sinfos.empty() && i_cur < sinfos.size()) {
++        return sinfos[i_cur].s1 - sinfos[i_cur].s0 + 1;
++    }
++    return kv->get_n_stream();
++}
++
+ bool llama_kv_cache_context::kq_mask_derivable(const llama_ubatch & ubatch) const {
+-    return kv->kq_mask_derivable(ubatch);
++    const llama_kv_cache::slot_info * sinfo = (!sinfos.empty() && i_cur < sinfos.size()) ? &sinfos[i_cur] : nullptr;
++    return kv->kq_mask_derivable(ubatch, sinfo);
+ }
+ 
+ void llama_kv_cache_context::set_input_kq_derived(
+-- 
+2.55.0.windows.5
+
