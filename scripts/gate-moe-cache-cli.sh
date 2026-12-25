@@ -32,8 +32,16 @@
 #   * `mib`, `mib-env`: the translation line prints the total and one share per device; every device's census
 #     budget EQUALS the share the translation printed for it; the cache is on (`tables>0`); the text is T0.
 #   * `mib0`: `--moe-cache-mib 0` DISABLES the cache (no `tables=` line at all), does not abort, text T0.
+#   * `small` / `small-env` (issue #640): sub-2048 MiB budgets are SUPPORTED, not refused: `--moe-cache-mib
+#     576` and `MOE_EXPERT_CACHE_MIB=576` must run, show the arena ON at that budget (the slab floor follows
+#     an explicit small budget), and read T0.  `tiny-refuse` pins the 64 MiB/device technical minimum with
+#     the arithmetic in its refusal.
 #   * `mib-both`: an explicit `MOE_EXPERT_CACHE_MIB` wins over the command line (per-device budget = the env
 #     value, and BOTH notices are printed), text T0.
+#   * `decline-auto` / `fallback-small` (section G): with the slab forced to decline, the AUTO budget keeps
+#     the #136 streaming fallback (cache disabled, no raw arena), while an EXPLICIT small budget falls back
+#     to the plain no-slab path and STILL gets its bounded raw-arena cache (the issue #640 tight-VRAM path).
+#     Both read T0, so the fallback changes residency only, never the answer.
 #   * `mib-3dev` (`-sm layer`, 3 devices): the division is proportional -- the shares sum to the total to
 #     within one MiB per device and each clears the 2048 MiB floor -- the census agrees per device, and the
 #     text equals the SAME shape without the option (`default-3dev`).
@@ -89,6 +97,7 @@ DEVICES="${DEVICES:-0}"
 DEVICES_2="${DEVICES_2:-0,1}"
 DEVICES_3="${DEVICES_3:-0,1,2}"
 TOTAL_MIB="${TOTAL_MIB:-6000}"
+SMALL_MIB="${SMALL_MIB:-576}"
 TOTAL_3_MIB="${TOTAL_3_MIB:-12288}"
 TOTAL_T_MIB="${TOTAL_T_MIB:-8192}"
 ENV_MIB="${ENV_MIB:-4096}"
@@ -247,6 +256,44 @@ if [ "$(text_hash B-mibenv)" = "${T0:-x}" ]; then
     pass "B6 the env spelling reads the default text"
 else
     fail "B6 the env spelling moved the text"
+fi
+
+# small budgets (issue #640): below the old 2048 MiB/device floor, still supported
+run_arm B-small-census "$DEVICES" "" --moe-cache-mib "$SMALL_MIB" -lv 4
+run_arm B-small "$DEVICES" "" --moe-cache-mib "$SMALL_MIB"
+if [ "$(rc_of B-small-census)" = "0" ]         && grep -q "MOE_EXPERT_CACHE_MIB_TOTAL: $SMALL_MIB MiB total -> $SMALL_MIB MiB on 1 device(s)" \
+            "$WORK/B-small-census.log" \
+        && grep -qE "device [0-9]+: tables=[1-9][0-9]* .*\(budget $SMALL_MIB MiB/device\)" \
+            "$WORK/B-small-census.log"; then
+    pass "B6a --moe-cache-mib $SMALL_MIB (sub-2048) runs with the arena ON at $SMALL_MIB MiB/device"
+else
+    fail "B6a --moe-cache-mib $SMALL_MIB did not run/resolve at the small budget (exit $(rc_of B-small-census))"
+    info "$(grep -o "MOE_EXPERT_CACHE_MIB_TOTAL:.*\|device [0-9]*: tables=.*" "$WORK/B-small-census.log" | tail -2)"
+fi
+if [ "$(text_hash B-small)" = "${T0:-x}" ]; then
+    pass "B6b --moe-cache-mib $SMALL_MIB reads the default text"
+else
+    fail "B6b --moe-cache-mib $SMALL_MIB moved the text ($(text_hash B-small) vs ${T0:-x})"
+fi
+run_arm B-smallenv-census "$DEVICES" "MOE_EXPERT_CACHE_MIB=$SMALL_MIB" -lv 4
+run_arm B-smallenv "$DEVICES" "MOE_EXPERT_CACHE_MIB=$SMALL_MIB"
+if [ "$(rc_of B-smallenv-census)" = "0" ] \
+        && grep -qE "device [0-9]+: tables=[1-9][0-9]* .*\(budget $SMALL_MIB MiB/device\)" \
+            "$WORK/B-smallenv-census.log"; then
+    pass "B6c MOE_EXPERT_CACHE_MIB=$SMALL_MIB (sub-2048) runs with the arena ON"
+else
+    fail "B6c MOE_EXPERT_CACHE_MIB=$SMALL_MIB did not run/resolve"
+fi
+if [ "$(text_hash B-smallenv)" = "${T0:-x}" ]; then
+    pass "B6d MOE_EXPERT_CACHE_MIB=$SMALL_MIB reads the default text"
+else
+    fail "B6d MOE_EXPERT_CACHE_MIB=$SMALL_MIB moved the text"
+fi
+run_arm B-tinyrefuse "$DEVICES" "" --moe-cache-mib 63
+if [ "$(rc_of B-tinyrefuse)" != "0" ] && grep -q "below the 64 MiB/device" "$WORK/B-tinyrefuse.log"; then
+    pass "B6e a budget below the 64 MiB/device technical minimum is refused with the floor named"
+else
+    fail "B6e --moe-cache-mib 63 was not refused at the 64 MiB/device floor (exit $(rc_of B-tinyrefuse))"
 fi
 
 # mib0: 0 disables
@@ -422,6 +469,54 @@ else
     else
         fail "F1 the reporter's shape still fails on the build under test (exit $(rc_of F-fixed))"
     fi
+fi
+
+# -----------------------------------------------------------------------------------------------------------
+# section G: the tight-VRAM no-slab fallback (issue #640)
+#   A forced slab decline (GGML_CUDA_SLAB_MIN_ARENA_MIB=999999) is the deterministic stand-in for a card
+#   with too little free VRAM for the slab.  AUTO keeps streaming (#136); an EXPLICIT small budget takes
+#   the plain raw-arena path and keeps its bounded cache.
+# -----------------------------------------------------------------------------------------------------------
+echo "--- G: slab-decline fallbacks"
+run_arm G-auto-env "$DEVICES" "GGML_CUDA_SLAB_MIN_ARENA_MIB=999999"
+if [ "$(rc_of G-auto-env)" = "0" ] \
+        && grep -q "disabling the MoE expert cache and STREAMING" "$WORK/G-auto-env.log" \
+        && ! grep -q "device [0-9]\+: tables=" "$WORK/G-auto-env.log" \
+        && ! grep -q "falling back to the plain" "$WORK/G-auto-env.log"; then
+    pass "G1 an AUTO budget keeps the streaming fallback on a slab decline (no raw arena)"
+else
+    fail "G1 the AUTO slab-decline fallback changed (exit $(rc_of G-auto-env))"
+fi
+if [ "$(text_hash G-auto-env)" = "${T0:-x}" ]; then
+    pass "G2 the streaming fallback reads the default text"
+else
+    fail "G2 the streaming fallback moved the text"
+fi
+run_arm G-small-census "$DEVICES" "GGML_CUDA_SLAB_MIN_ARENA_MIB=999999" --moe-cache-mib "$SMALL_MIB" -lv 4
+run_arm G-small "$DEVICES" "GGML_CUDA_SLAB_MIN_ARENA_MIB=999999" --moe-cache-mib "$SMALL_MIB"
+if [ "$(rc_of G-small-census)" = "0" ] \
+        && grep -q "falling back to the plain" "$WORK/G-small-census.log" \
+        && grep -qE "device [0-9]+: tables=[1-9][0-9]* .*\(budget $SMALL_MIB MiB/device\)" \
+            "$WORK/G-small-census.log" \
+        && ! grep -q "disabling the MoE expert cache and STREAMING" "$WORK/G-small-census.log"; then
+    pass "G3 an explicit small budget falls back to the plain no-slab path with its cache ON"
+else
+    fail "G3 the explicit-small-budget slab-decline fallback did not keep the cache (exit $(rc_of G-small-census))"
+    info "$(grep -oE "falling back|disabling the MoE|device [0-9]+: tables=.*" "$WORK/G-small-census.log" | tail -3)"
+fi
+if [ "$(text_hash G-small)" = "${T0:-x}" ]; then
+    pass "G4 the plain-path small fallback reads the default text"
+else
+    fail "G4 the plain-path small fallback moved the text"
+fi
+run_arm G-smallenv-census "$DEVICES" "GGML_CUDA_SLAB_MIN_ARENA_MIB=999999 MOE_EXPERT_CACHE_MIB=$SMALL_MIB" -lv 4
+if [ "$(rc_of G-smallenv-census)" = "0" ] \
+        && grep -q "falling back to the plain" "$WORK/G-smallenv-census.log" \
+        && grep -qE "device [0-9]+: tables=[1-9][0-9]* .*\(budget $SMALL_MIB MiB/device\)" \
+            "$WORK/G-smallenv-census.log"; then
+    pass "G5 the explicit per-device small env budget takes the same plain fallback"
+else
+    fail "G5 the explicit per-device small env budget did not take the plain fallback"
 fi
 
 echo

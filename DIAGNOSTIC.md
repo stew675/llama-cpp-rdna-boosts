@@ -38,7 +38,7 @@ the gate on a fused chain).  Value-gated; `0` restores the pre-r323 allocator.  
 
 ### 1.2 MoE expert-cache arena
 
-*The upstream `--moe-cache-mib` / `--moe-cache-cpu-share` options are TRANSLATED onto this engine (`--moe-cache-mib` sizes it as a total, `MOE_EXPERT_CACHE_MIB_TOTAL`; `--moe-cache-cpu-share` is accepted and ignored) — [`ENVIRONMENT.md`](ENVIRONMENT.md) §1.2, gate `scripts/gate-moe-cache-cli.sh`.  The CPU-computes-the-misses arm has no switch here because it does not exist (measured negative, `wip/moe-cpu-overlap/`).**
+*The upstream `--moe-cache-mib` / `--moe-cache-cpu-share` options are TRANSLATED onto this engine (`--moe-cache-mib` sizes it as a total, `MOE_EXPERT_CACHE_MIB_TOTAL`; `--moe-cache-cpu-share` is accepted and ignored) — [`ENVIRONMENT.md`](ENVIRONMENT.md) §1.2, gate `scripts/gate-moe-cache-cli.sh`.  Sub-2048 MiB budgets are supported since r634 (64 MiB/device technical minimum); an explicit small budget whose slab cannot fit falls back to the plain no-slab raw arena, while AUTO keeps the `GGML_CUDA_SLAB=0`-style streaming fallback.  `--moe-cache-fit` no longer re-arms upstream `llama_moe_cache`.  The CPU-computes-the-misses arm has no switch here because it does not exist (measured negative, `wip/moe-cpu-overlap/`).**
 
 | variable | default | class | what it does |
 |---|---|---|---|
