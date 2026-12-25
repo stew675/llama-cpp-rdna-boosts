@@ -1,4 +1,4 @@
-From 8ef4ac388e66950c25449d760aeea7f961bfaf90 Mon Sep 17 00:00:00 2001
+From 58e46218b2ea513a63c9575743fd448d91f0bf5d Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:48 -0600
 Subject: [PATCH 07/20] rdna-boosts: block 0007: the small kernels: norm,
@@ -66,6 +66,8 @@ r633 (contributor PR #636, @Radu0120, register in CONTRIBUTORS.md): the few-row 
 path from 6 columns; the rows-per-block lookup is the active device table.  Codegen only, bit-identical;
 GGML_CUDA_RDNA_FEW_WAVES=0 restores the default-occupancy kernels and GGML_CUDA_RDNA_FEW_WAVES_LOG=1
 censuses the selection.
+
+r640 (contributor PR #644, register @Radu0120): RDNA3_0 verify-step matmul savings. (1) One wide few-row WMMA launch for neighbouring dense MUL_MATs reading the same src1 at 9..16 columns (`ggml_cuda_mul_mat_q_few_multi_supported` / `ggml_cuda_mul_mat_q_few_multi` in mmq-few.cu, hooked from block 0011's try-fuse): src1 is quantized once and every row is computed as in the separate launches, bit-identical; `GGML_CUDA_MMQ_FEW_MULTI=0` (also off with `GGML_CUDA_RDNA_FEW_WAVES=0`) and the `rdna-few-waves: mmq_few_multi` census under `GGML_CUDA_RDNA_FEW_WAVES_LOG=1`. (2) Q4_K MMVQ at 7 and 8 columns on large RDNA3_0 matrices repacks the activation once per graph into `block_q8_1x2_half` records (2x16 values, scales and scale-times-sum, cache `layout=1`) and runs one 1-warp 4-rows-per-block ksplit kernel; same operations in the same order, bit-identical; `GGML_CUDA_MMVQ_X2_HALF=0` (also off with `GGML_CUDA_RDNA_FEW_WAVES=0`) and the `mmvq_q4k_x2_half` census. `tests/test-backend-ops/gemm.cpp` gains 11 large-matrix Q4_K cases.
 ---
  common/common.h                               |   5 +-
  ggml/include/ggml-ext.h                       |   1 +
@@ -105,14 +107,15 @@ censuses the selection.
  ggml/src/ggml-cuda/hc-mix.cuh                 |   1 +
  ggml/src/ggml-cuda/kv-pool.cu                 |   6 +
  ggml/src/ggml-cuda/mmb.cu                     |  18 +
- ggml/src/ggml-cuda/mmq-few.cu                 | 199 ++--
+ ggml/src/ggml-cuda/mmq-few.cu                 | 319 +++++--
+ ggml/src/ggml-cuda/mmq-few.cuh                |   5 +
  ggml/src/ggml-cuda/mmvf.cu                    |   6 +
- ggml/src/ggml-cuda/mmvq-ksplit-body.inc       | 377 ++++++++
+ ggml/src/ggml-cuda/mmvq-ksplit-body.inc       | 383 ++++++++
  ggml/src/ggml-cuda/mmvq-moe.cu                |  15 +
  ggml/src/ggml-cuda/mmvq-moe.cuh               |   1 +
  ggml/src/ggml-cuda/mmvq-rdna.cuh              |   1 +
  ggml/src/ggml-cuda/mmvq-wmma.cu               |  20 +
- ggml/src/ggml-cuda/mmvq.cu                    |  87 ++
+ ggml/src/ggml-cuda/mmvq.cu                    | 187 ++++
  ggml/src/ggml-cuda/mmvq.cuh                   |   4 +
  ggml/src/ggml-cuda/moe-weighted-reduction.cu  |  16 +-
  ggml/src/ggml-cuda/norm-gated.cu              | 234 +++++
@@ -143,6 +146,7 @@ censuses the selection.
  ggml/src/ggml-cuda/topk-moe.cuh               |  45 +
  ggml/src/ggml-cuda/unary.cu                   | 177 ++++
  ggml/src/ggml-cuda/unary.cuh                  |  37 +
+ ggml/src/ggml-cuda/vecdotq.cuh                |  65 ++
  ggml/src/ggml-cuda/wddm-mem.cu                | 276 ++++++
  ggml/src/ggml-hip/CMakeLists.txt              |   3 +
  ggml/src/ggml.c                               |  32 +
@@ -152,10 +156,11 @@ censuses the selection.
  src/llama-kv-region.cpp                       |  28 +
  src/models/qwen4exp.cpp                       | 418 ++++++++-
  tests/test-backend-ops/fusion.cpp             |   5 +
+ tests/test-backend-ops/gemm.cpp               |   6 +
  tests/test-fusion-gate-beta-multiseq.cpp      |   2 +
  tests/test-logits-width-probe.cpp             | 238 +++++
  tests/test-recurrent-state-depth.cpp          | 316 +++++++
- 88 files changed, 6449 insertions(+), 664 deletions(-)
+ 91 files changed, 6751 insertions(+), 664 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/gdn-norm-gate.cuh
  create mode 100644 ggml/src/ggml-cuda/mmvq-ksplit-body.inc
  create mode 100644 ggml/src/ggml-cuda/ssm-gate-beta-q8.cuh
@@ -686,7 +691,7 @@ index 6c46074a4..106c6bf1c 100644
              ggml_cuda_swap(dst_row[col], dst_row[ixj]);
          }
 diff --git a/ggml/src/ggml-cuda/common-context.cuh b/ggml/src/ggml-cuda/common-context.cuh
-index 171e8213a..877baf081 100644
+index 46e9c7e5d..e75d04e00 100644
 --- a/ggml/src/ggml-cuda/common-context.cuh
 +++ b/ggml/src/ggml-cuda/common-context.cuh
 @@ -238,6 +238,7 @@ struct ggml_cuda_graph_key {
@@ -705,7 +710,7 @@ index 171e8213a..877baf081 100644
          cudaEvent_t ev  = nullptr;
      };
      std::vector<splice_pin_slot> splice_pin_ring;
-@@ -549,14 +551,25 @@ struct ggml_backend_cuda_context {
+@@ -572,14 +574,25 @@ struct ggml_backend_cuda_context {
      int                 qk_pend_i     = -1;
      int                 qk_pend_j     = -1;
      // gemma4's plain V norm between the two chains, folded into the pair's V row write (ggml_cuda_qk_pair_vnorm_ok)
@@ -731,7 +736,7 @@ index 171e8213a..877baf081 100644
              CUDA_CHECK(cudaMemsetAsync(hc_q8_cnt, 0, GGML_CUDA_MAX_STREAMS*GGML_CUDA_HC_Q8_CNT*sizeof(int), stream()));
          }
          return hc_q8_cnt + curr_stream_no*GGML_CUDA_HC_Q8_CNT;
-@@ -566,6 +579,7 @@ struct ggml_backend_cuda_context {
+@@ -589,6 +602,7 @@ struct ggml_backend_cuda_context {
      // memset (as hc_down_done); the finisher resets each counter it completes
      unsigned int * hc_down_done_counters() {
          if (hc_down_done == nullptr) {
@@ -739,7 +744,7 @@ index 171e8213a..877baf081 100644
              CUDA_CHECK(cudaMemset(hc_down_done, 0, GGML_CUDA_MAX_STREAMS*GGML_CUDA_HC_DOWN_DONE*sizeof(unsigned int)));
              CUDA_CHECK(cudaDeviceSynchronize());
          }
-@@ -603,8 +617,10 @@ struct ggml_backend_cuda_context {
+@@ -626,8 +640,10 @@ struct ggml_backend_cuda_context {
      std::vector<q8_1_cache_entry> q8_1_cache;
      size_t q8_1_arena_pos = 0;
  
@@ -750,7 +755,7 @@ index 171e8213a..877baf081 100644
  
      // A node that writes a tensor whose root is a cached Q8_1 source (or aliases its data) makes the
      // cached rows stale: drop those entries.  Only entries that predate this node (index < old_count)
-@@ -649,6 +665,7 @@ struct ggml_backend_cuda_context {
+@@ -672,6 +688,7 @@ struct ggml_backend_cuda_context {
      // is valid until the next q8_1_cache_clear().
      // Canonical row layout of a (ne11, ne12, ne13) x (s11, s12, s13) activation: size-1 dims dropped, a dim merged
      // into the previous one when it continues it contiguously; out = (n, s) pairs, padded with (1, 0).
@@ -758,7 +763,7 @@ index 171e8213a..877baf081 100644
          const int64_t ne[3] = { ne11, ne12, ne13 };
          const int64_t st[3] = { s11, s12, s13 };
          int k = 0;
-@@ -668,6 +685,7 @@ struct ggml_backend_cuda_context {
+@@ -691,6 +708,7 @@ struct ggml_backend_cuda_context {
              out[2*k] = 1;
              out[2*k + 1] = 0;
          }
@@ -766,7 +771,7 @@ index 171e8213a..877baf081 100644
  
                            int64_t ne10, int64_t ne11, int64_t ne12, int64_t ne13,
          static const bool exact = getenv("GGML_CUDA_Q8_1_CACHE_EXACT") != nullptr;
-@@ -696,6 +714,7 @@ struct ggml_backend_cuda_context {
+@@ -719,6 +737,7 @@ struct ggml_backend_cuda_context {
              // Issue/TODO #42: go through the shared helper, not a bare cudaMalloc -- it yields the
              // lowest-priority MoE expert-cache arena on OOM instead of aborting the run (measured: this
              // exact allocation was the one that failed when the arena held the last free VRAM).
@@ -774,7 +779,7 @@ index 171e8213a..877baf081 100644
              if (q8_1_arena != nullptr) {
                  CUDA_CHECK(cudaMemcpy(new_arena, q8_1_arena, q8_1_arena_pos, cudaMemcpyDeviceToDevice));
                  // Captured CUDA/HIP graphs keep pointers into the old arena, and the multi-token graph that
-@@ -721,6 +740,7 @@ struct ggml_backend_cuda_context {
+@@ -744,6 +763,7 @@ struct ggml_backend_cuda_context {
      // this the kernel faults (MEMORY_APERTURE_VIOLATION) or silently reads reused memory.
      // Log the layout and return false so the caller aborts.  A pointer fully outside the
      // buffer is not this fault class (some buffer types keep the data elsewhere): let it run.
@@ -782,7 +787,7 @@ index 171e8213a..877baf081 100644
          if (src == nullptr || src_d == nullptr) {
              return true;
          }
-@@ -748,12 +768,15 @@ struct ggml_backend_cuda_context {
+@@ -771,12 +791,15 @@ struct ggml_backend_cuda_context {
              GGML_LOG_ERROR("%s: q8_1 source out of range (stale pointer?): tensor '%s' data=%p, root '%s' "
                           "data=%p, buffer=[%p, %p), bytes=%zu, ne=(%lld, %lld, %lld, %lld), "
                           "nb=(%llu, %llu, %llu, %llu)\n",
@@ -798,7 +803,7 @@ index 171e8213a..877baf081 100644
  
      std::unique_ptr<ggml_cuda_stream_context> concurrent_stream_context;
      std::unique_ptr<ggml_cuda_internal_async> internal_async;
-@@ -880,6 +903,7 @@ struct ggml_backend_cuda_context {
+@@ -903,6 +926,7 @@ struct ggml_backend_cuda_context {
              // (~762 MiB on the field GSQ config, more on a wide-ubatch config) and returns its bytes to
              // the arena on the prefill -> decode transition, exactly like the ring and the wide view.
              if (ggml_cuda_slab_active(device)) {
@@ -806,7 +811,7 @@ index 171e8213a..877baf081 100644
                  if (p != nullptr) {
                      if (fattn_stage[stream_no] != nullptr && !fattn_stage_slab[stream_no]) {
                          ggml_cuda_graph_mem_freed(device);   // captured graphs may read the old arena
-@@ -894,7 +918,13 @@ struct ggml_backend_cuda_context {
+@@ -917,7 +941,13 @@ struct ggml_backend_cuda_context {
                  // Fall through: a wide verify below the ring's arming gate (9..16 rows) or a prefill that
                  // ran before the narrow floor existed.  The raw allocation stays bounded by the G4 cap.
              }
@@ -820,7 +825,7 @@ index 171e8213a..877baf081 100644
              if (new_arena == nullptr) {
                  alloc_size = new_size;
                  // fit-slab-accounting revival (G4): bound this optional transient by the free VRAM it would
-@@ -903,6 +933,7 @@ struct ggml_backend_cuda_context {
+@@ -926,6 +956,7 @@ struct ggml_backend_cuda_context {
                          fattn_stage_oom_warned = true;
                      return nullptr;
                  if (cudaMalloc(&new_arena, new_size) != cudaSuccess) {
@@ -828,7 +833,7 @@ index 171e8213a..877baf081 100644
                      if (!fattn_stage_oom_warned) {
                          fattn_stage_oom_warned = true;
                          GGML_LOG_WARN("%s: not enough free device memory for a %zu MiB FA prefill staging "
-@@ -1071,6 +1102,7 @@ struct ggml_backend_cuda_context {
+@@ -1094,6 +1125,7 @@ struct ggml_backend_cuda_context {
      // reclaim (it only serves the arena's own range) -- the region's bump cursor is what makes the space reusable,
      // so the LAST release hands it back (`ggml_cuda_slab_transport_reset`).  Without that a server's second
      // prefill would find the region exhausted and silently stream from the host.
@@ -836,7 +841,7 @@ index 171e8213a..877baf081 100644
          GGML_ASSERT(slot >= 0 && slot < H2D_STAGE_SLOTS);
          if (h2d_stage[slot] == nullptr) {
              return;
-@@ -1086,6 +1118,7 @@ struct ggml_backend_cuda_context {
+@@ -1109,6 +1141,7 @@ struct ggml_backend_cuda_context {
          if (h2d_stage_total == 0) {
              ggml_cuda_slab_transport_reset(device);
          }
@@ -844,7 +849,7 @@ index 171e8213a..877baf081 100644
  
          GGML_ASSERT(slot >= 0 && slot < H2D_STAGE_SLOTS);
              const size_t old_size = h2d_stage_size[slot];
-@@ -1103,6 +1136,7 @@ struct ggml_backend_cuda_context {
+@@ -1126,6 +1159,7 @@ struct ggml_backend_cuda_context {
              if (!h2d_stage_slab[slot]) {
                  if (cap > 0) {
                      const size_t want = cap >= new_size ? cap : new_size;
@@ -852,7 +857,7 @@ index 171e8213a..877baf081 100644
                      if (p != nullptr) {
                          // F5 defect 2: a slot that MIGRATES into the slab must release the raw block it
                          // held.  The slab branch used to return before the cudaFree below, so the old block
-@@ -1165,17 +1199,25 @@ struct ggml_backend_cuda_context {
+@@ -1188,17 +1222,25 @@ struct ggml_backend_cuda_context {
                  h2d_stage[slot]      = nullptr;
                  h2d_stage_size[slot] = 0;
              }
@@ -878,7 +883,7 @@ index 171e8213a..877baf081 100644
          for (int s = 0; s < H2D_STAGE_SLOTS; ++s) {
              if (h2d_stage[s] != nullptr) {
                  if (!h2d_stage_slab[s]) {
-@@ -1202,6 +1244,7 @@ struct ggml_backend_cuda_context {
+@@ -1225,6 +1267,7 @@ struct ggml_backend_cuda_context {
          }
          h2d_stage_total = 0;
          ggml_cuda_slab_transport_reset(device);
@@ -886,7 +891,7 @@ index 171e8213a..877baf081 100644
  
      // Pinned host staging for a *gathered* upload (wip/tensor-split-expert-split): a split device's
      // slice is strided in the source weight, so it is gathered on the host into a pinned slot and then
-@@ -1219,9 +1262,13 @@ struct ggml_backend_cuda_context {
+@@ -1242,9 +1285,13 @@ struct ggml_backend_cuda_context {
                  CUDA_CHECK(cudaFreeHost(h2d_pin[slot]));
                  h2d_pin_size[slot] = 0;
              }
@@ -900,7 +905,7 @@ index 171e8213a..877baf081 100644
                  return nullptr;
              }
          }
-@@ -1241,7 +1288,9 @@ struct ggml_backend_cuda_context {
+@@ -1264,7 +1311,9 @@ struct ggml_backend_cuda_context {
              h2d_scratch_ptr  = nullptr;
              h2d_scratch_size = 0;
          }
@@ -910,7 +915,7 @@ index 171e8213a..877baf081 100644
              return nullptr;
          }
          h2d_scratch_ptr  = p;
-@@ -1332,6 +1381,7 @@ struct ggml_backend_cuda_context {
+@@ -1355,6 +1404,7 @@ struct ggml_backend_cuda_context {
      // `hc_live=0` can be told apart from an arm that never makes a copy at all.
      size_t pool_stack_hc_made = 0;
  
@@ -918,7 +923,7 @@ index 171e8213a..877baf081 100644
          while (!pool_stack.empty() && pool_stack.back().dead) {
              // A kill only frees the block when it is REALLY the pool's newest allocation.  `pool_stack` holds
              // the cached blocks and cannot see the plain `ggml_cuda_pool_alloc` temporaries of every caller, so
-@@ -1340,8 +1390,11 @@ struct ggml_backend_cuda_context {
+@@ -1363,8 +1413,11 @@ struct ggml_backend_cuda_context {
              // three plain blocks above it, and the clear at ITS exit would then free offset 0 below them -- the
              // r414 class again, measured on gfx1201 as TODO #444's `pool free OUT OF ORDER` abort.  A block that
              // is not the newest stays dead and is drained (top first) by `pool_stack_release_all` at graph end.
@@ -930,7 +935,7 @@ index 171e8213a..877baf081 100644
          if (obj == nullptr) {
              return;
          }
-@@ -1350,14 +1403,18 @@ struct ggml_backend_cuda_context {
+@@ -1373,14 +1426,18 @@ struct ggml_backend_cuda_context {
                  break;
              }
          pool_stack_pop_dead();
@@ -949,7 +954,7 @@ index 171e8213a..877baf081 100644
          static const bool on = [] {
              const char * e = getenv("GGML_CUDA_POOL_STACK_CENSUS");
              return e != nullptr && atoi(e) != 0;
-@@ -1376,6 +1433,7 @@ struct ggml_backend_cuda_context {
+@@ -1399,6 +1456,7 @@ struct ggml_backend_cuda_context {
              n[POOL_STACK_MMB], (double) b[POOL_STACK_MMB] / 1048576.0,
              n[POOL_STACK_BF16], (double) b[POOL_STACK_BF16] / 1048576.0);
          pool_stack_hc_made = 0;
@@ -957,7 +962,7 @@ index 171e8213a..877baf081 100644
  
      // Per-graph cache of the BF16 copy that the cuBLAS BF16 matmul makes of an F32 src1 (multi-token graphs).
      // The hc mixer feeds one normalized [hc_dim, T] tensor to two BF16 GEMMs (hc_down and the 4-wide hc_inject),
-@@ -1391,10 +1449,14 @@ struct ggml_backend_cuda_context {
+@@ -1414,10 +1472,14 @@ struct ggml_backend_cuda_context {
          std::unique_ptr<ggml_cuda_pool_alloc<nv_bfloat16>> buf;
      } bf16_src1_cache;
  
@@ -972,7 +977,7 @@ index 171e8213a..877baf081 100644
  
      // Make `root` (a view root, contiguous, n elements) the cached entry and return its BF16 buffer for the
      // caller to fill: the cuBLAS BF16 path converts into it, a fused producer (hc_combine_norm) writes it.
-@@ -1484,8 +1546,10 @@ struct ggml_cuda_wide_scratch {
+@@ -1507,8 +1569,10 @@ struct ggml_cuda_wide_scratch {
  
          n = n_;
          if (n > 0 && ggml_cuda_slab_wide_available(device)) {
@@ -1366,7 +1371,7 @@ index 0024a54bb..7cb4f2c9c 100644
  
  
 diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
-index 003091426..e598184b5 100644
+index 8fd19d49e..5b1f09161 100644
 --- a/ggml/src/ggml-cuda/fattn.cu
 +++ b/ggml/src/ggml-cuda/fattn.cu
 @@ -698,6 +698,7 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
@@ -1377,7 +1382,7 @@ index 003091426..e598184b5 100644
      int ncols2 = 1;
      if (cc == GGML_CUDA_CC_VOLTA || (amd_wmma_available(cc) && gqa_ratio % 2 == 0)) {
          while (gqa_ratio % (2*ncols2) == 0 && ncols2 < ncols2_max) {
-@@ -1727,12 +1728,16 @@ void ggml_cuda_fattn_new_graph_eval(ggml_backend_cuda_context & ctx) {
+@@ -1793,12 +1794,16 @@ uint32_t * ggml_cuda_fattn_kq_derived_reuse(ggml_backend_cuda_context & ctx, con
              s.fb_capture++;
              return nullptr;
          }
@@ -3385,7 +3390,7 @@ index 55bfc482f..d21d0c012 100644
          mmb_dq_iq4nl_bf16_kernel<<<(unsigned) ((n0 / 32 + 255) / 256), 256, 0, ctx.stream()>>>((const uint8_t *) w->src[0]->data, buf, n0 / 32);
          mmb_dq_iq4nl_bf16_kernel<<<(unsigned) ((n1 / 32 + 255) / 256), 256, 0, ctx.stream()>>>((const uint8_t *) w->src[1]->data, buf + n0, n1 / 32);
 diff --git a/ggml/src/ggml-cuda/mmq-few.cu b/ggml/src/ggml-cuda/mmq-few.cu
-index c13af5a26..0d5f3bfb7 100644
+index c13af5a26..2e0658b63 100644
 --- a/ggml/src/ggml-cuda/mmq-few.cu
 +++ b/ggml/src/ggml-cuda/mmq-few.cu
 @@ -3,6 +3,7 @@
@@ -3396,8 +3401,11 @@ index c13af5a26..0d5f3bfb7 100644
  #include "mmq-few.cuh"
  #include "convert.cuh"
  #include "cp-async.cuh"
-@@ -13,7 +14,7 @@
+@@ -11,9 +12,10 @@
+ #include "quantize.cuh"
+ #include "quantize-unpack.cuh"
  
++#include <climits>
  #include <type_traits>
  
 -// mul_mat_q_few for NVIDIA uses the int8 MMA fragment layout and cp.async, mul_mat_q_few_wmma for RDNA the WMMA layout. Not on MUSA.
@@ -3405,7 +3413,7 @@ index c13af5a26..0d5f3bfb7 100644
  #if !defined(GGML_USE_MUSA)
  
  using namespace ggml_cuda_mma;
-@@ -696,38 +697,6 @@ static __device__ __forceinline__ void mmq_few_vec_dot(const char * const (&x)[2
+@@ -696,38 +698,6 @@ static __device__ __forceinline__ void mmq_few_vec_dot(const char * const (&x)[2
      }
  }
  
@@ -3444,7 +3452,7 @@ index c13af5a26..0d5f3bfb7 100644
  #endif // defined(CP_ASYNC_AVAILABLE)
  
  // has_ids: MUL_MAT_ID, blockIdx.y is a pair of quantize_mmq_few_id_q8_1, its expert is the src0 channel and dst dims 1 and 2 are slot and token.
-@@ -736,6 +705,7 @@ template <ggml_type type, int ncg, int nmt, bool has_ids, bool fp4>
+@@ -736,6 +706,7 @@ template <ggml_type type, int ncg, int nmt, bool has_ids, bool fp4>
  __launch_bounds__(MMQ_FEW_NWARPS*ggml_cuda_get_physical_warp_size(), 1)
  static __global__ void mul_mat_q_few(
          const char * x, const int4 * y_ptr, const float * y_scale, const float * x_scale, void * dst,
@@ -3452,7 +3460,7 @@ index c13af5a26..0d5f3bfb7 100644
          const int nunits, const int nrows_x, const int ncols_dst, const int64_t stride_row_x, const int stride_col_dst,
          const int channel_ratio, const int64_t stride_channel_x, const int stride_channel_dst,
          const int sample_ratio, const int64_t stride_sample_x, const int stride_sample_dst, const bool x_is_constant, const int * pairs,
-@@ -790,6 +760,7 @@ static __global__ void mul_mat_q_few(
+@@ -790,6 +761,7 @@ static __global__ void mul_mat_q_few(
      } else {
          x   += int64_t(sample_dst/sample_ratio)*stride_sample_x + int64_t(channel_dst/channel_ratio)*stride_channel_x;
          offset_dst = int64_t(sample_dst)*stride_sample_dst + int64_t(channel_dst)*stride_channel_dst;
@@ -3460,7 +3468,7 @@ index c13af5a26..0d5f3bfb7 100644
      }
      const int4 * GGML_CUDA_RESTRICT y = y_ptr + (int64_t(sample_dst)*nchannels + channel_dst)*nunits*ncg*y_int4;
  
-@@ -970,7 +941,25 @@ static __global__ void mul_mat_q_few(
+@@ -970,7 +942,25 @@ static __global__ void mul_mat_q_few(
              __trap(); // the host code allows F32 and BF16 results only
  #pragma unroll
  #pragma unroll
@@ -3486,7 +3494,7 @@ index c13af5a26..0d5f3bfb7 100644
      }
  #else
      GGML_UNUSED_VARS(x, y_ptr, y_scale, x_scale, dst, nunits, nrows_x, ncols_dst, stride_row_x, stride_col_dst,
-@@ -1327,6 +1316,86 @@ static __global__ void mul_mat_q_few_wmma(
+@@ -1327,6 +1317,110 @@ static __global__ void mul_mat_q_few_wmma(
  #endif // defined(AMD_WMMA_AVAILABLE)
  }
  
@@ -3499,17 +3507,29 @@ index c13af5a26..0d5f3bfb7 100644
 +    return type == GGML_TYPE_Q6_K ? 6 : 9;
 +}
 +
++// Matrices of one launch: same type, row length and row stride, any number of rows. Blocks first_block[i] .. first_block[i+1]-1 compute matrix i.
++static constexpr int MMQ_FEW_MAX_PARTS = 3;
++struct mmq_few_wmma_parts {
++    const char * x[MMQ_FEW_MAX_PARTS];
++    float *      dst[MMQ_FEW_MAX_PARTS];
++    int          first_block[MMQ_FEW_MAX_PARTS]; // INT_MAX: unused
++    int          nrows[MMQ_FEW_MAX_PARTS];
++    int          stride_col_dst[MMQ_FEW_MAX_PARTS];
++};
++
 +// The warps split K in units of 256 values, a block has 16 src0 rows. half: at most 8 src1 columns.
-+template <ggml_type type, bool half>
++// multi: several matrices that read the same src1 in one launch, see mmq_few_wmma_parts.
++template <ggml_type type, bool half, bool multi = false>
 +#if defined(RDNA3_0) || defined(RDNA3_5) || defined(RDNA4)
 +__attribute__((amdgpu_waves_per_eu(1, mmq_few_wmma_wide_max_waves<type>())))
 +#endif
 +__launch_bounds__(MMQ_FEW_NWARPS*WARP_SIZE, 1)
 +static __global__ void mul_mat_q_few_wmma_wide(
 +        const char * x, const int4 * y_ptr, float * dst,
-+        const int nunits, const int nrows_x, const int ncols_dst, const int64_t stride_row_x, const int stride_col_dst,
++        const int nunits, int nrows_x, const int ncols_dst, const int64_t stride_row_x, int stride_col_dst,
 +        const int channel_ratio, const int64_t stride_channel_x, const int stride_channel_dst,
-+        const int sample_ratio, const int64_t stride_sample_x, const int stride_sample_dst) {
++        const int sample_ratio, const int64_t stride_sample_x, const int stride_sample_dst,
++        const mmq_few_wmma_parts parts) {
 +#if defined(AMD_WMMA_AVAILABLE)
 +    constexpr int nwarps    = MMQ_FEW_NWARPS;
 +    constexpr int warp_size = WARP_SIZE;
@@ -3518,7 +3538,19 @@ index c13af5a26..0d5f3bfb7 100644
 +
 +    extern __shared__ float buf_sum_mmq_few_wmma[];
 +
-+    const int row0        = blockIdx.x*MMQ_FEW_NROWS;
++    int block_x = blockIdx.x;
++    if constexpr (multi) {
++        const int ip = block_x >= parts.first_block[2] ? 2 : block_x >= parts.first_block[1] ? 1 : 0;
++        block_x       -= parts.first_block[ip];
++        x              = parts.x[ip];
++        dst            = parts.dst[ip];
++        nrows_x        = parts.nrows[ip];
++        stride_col_dst = parts.stride_col_dst[ip];
++    } else {
++        GGML_UNUSED(parts);
++    }
++
++    const int row0        = block_x*MMQ_FEW_NROWS;
 +    const int channel_dst = blockIdx.y;
 +    const int sample_dst  = blockIdx.z;
 +    const int nchannels   = gridDim.y;
@@ -3565,7 +3597,7 @@ index c13af5a26..0d5f3bfb7 100644
 +#else
 +    GGML_UNUSED_VARS(x, y_ptr, dst, nunits, nrows_x, ncols_dst, stride_row_x, stride_col_dst,
 +        channel_ratio, stride_channel_x, stride_channel_dst,
-+        sample_ratio, stride_sample_x, stride_sample_dst);
++        sample_ratio, stride_sample_x, stride_sample_dst, parts);
 +    NO_DEVICE_CODE;
 +#endif // defined(AMD_WMMA_AVAILABLE)
 +}
@@ -3573,7 +3605,7 @@ index c13af5a26..0d5f3bfb7 100644
  // ggml_is_constant (static in ggml.c) on the tensor that a view points to
  static bool mmq_few_is_constant(const ggml_tensor * src0) {
      const ggml_tensor * x_root = src0->view_src ? src0->view_src : src0;
-@@ -1353,12 +1422,11 @@ static void launch_mul_mat_q_few(const ggml_tensor * src0, const ggml_tensor * s
+@@ -1353,12 +1447,11 @@ static void launch_mul_mat_q_few(const ggml_tensor * src0, const ggml_tensor * s
      const dim3 block_nums((ne01 + nrows_blk - 1) / nrows_blk, has_ids ? npairs_max : ne12, ne13);
      const dim3 block_dims(warp_size, MMQ_FEW_NWARPS, 1);
      const ggml_cuda_kernel_launch_params params(block_nums, block_dims, nbytes_shared, stream);
@@ -3590,7 +3622,7 @@ index c13af5a26..0d5f3bfb7 100644
  }
  
  static int mmq_few_ncg(const int64_t ncols) {
-@@ -1410,7 +1478,7 @@ static void launch_mul_mat_q_few_switch_ncg(const ggml_tensor * src0, const ggml
+@@ -1410,7 +1503,7 @@ static void launch_mul_mat_q_few_switch_ncg(const ggml_tensor * src0, const ggml
      }
  }
  
@@ -3599,7 +3631,7 @@ index c13af5a26..0d5f3bfb7 100644
  static void launch_mul_mat_q_few_wmma(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
          const int4 * src1_q, cudaStream_t stream) {
      GGML_TENSOR_BINARY_OP_LOCALS;
-@@ -1420,11 +1488,19 @@ static void launch_mul_mat_q_few_wmma(const ggml_tensor * src0, const ggml_tenso
+@@ -1420,11 +1513,47 @@ static void launch_mul_mat_q_few_wmma(const ggml_tensor * src0, const ggml_tenso
      const dim3 block_nums((ne01 + MMQ_FEW_NROWS - 1) / MMQ_FEW_NROWS, ne12, ne13);
      const dim3 block_dims(WARP_SIZE, MMQ_FEW_NWARPS, 1);
      const ggml_cuda_kernel_launch_params params(block_nums, block_dims, MMQ_FEW_WMMA_NBYTES_SHARED, stream);
@@ -3613,7 +3645,7 @@ index c13af5a26..0d5f3bfb7 100644
 +            (const char *) src0->data, src1_q, (float *) dst->data,
 +            nunits, (int) ne01, (int) ne1, (int64_t) nb01, (int) (nb1/sizeof(float)),
 +            (int) (ne12/ne02), (int64_t) nb02, (int) (nb2/sizeof(float)),
-+            (int) (ne13/ne03), (int64_t) nb03, (int) (nb3/sizeof(float)));
++            (int) (ne13/ne03), (int64_t) nb03, (int) (nb3/sizeof(float)), mmq_few_wmma_parts{});
 +    } else {
 +        ggml_cuda_kernel_launch(mul_mat_q_few_wmma<type, half>, params,
 +            (const char *) src0->data, src1_q, (float *) dst->data,
@@ -3621,10 +3653,38 @@ index c13af5a26..0d5f3bfb7 100644
 +            (int) (ne12/ne02), (int64_t) nb02, (int) (nb2/sizeof(float)),
 +            (int) (ne13/ne03), (int64_t) nb03, (int) (nb3/sizeof(float)));
 +    }
++}
++
++// 9..16 src1 columns, see ggml_cuda_mul_mat_q_few_multi_supported
++template <ggml_type type>
++static void launch_mul_mat_q_few_wmma_multi(ggml_tensor * const * dst, const int n, const int4 * src1_q, cudaStream_t stream) {
++    const ggml_tensor * src0 = dst[0]->src[0];
++
++    mmq_few_wmma_parts parts = {};
++    int nblocks = 0;
++    for (int i = 0; i < MMQ_FEW_MAX_PARTS; ++i) {
++        if (i >= n) {
++            parts.first_block[i] = INT_MAX;
++            continue;
++        }
++        parts.x[i]              = (const char *) dst[i]->src[0]->data;
++        parts.dst[i]            = (float *) dst[i]->data;
++        parts.first_block[i]    = nblocks;
++        parts.nrows[i]          = (int) dst[i]->src[0]->ne[1];
++        parts.stride_col_dst[i] = (int) (dst[i]->nb[1]/sizeof(float));
++        nblocks += (parts.nrows[i] + MMQ_FEW_NROWS - 1) / MMQ_FEW_NROWS;
++    }
++
++    const ggml_cuda_kernel_launch_params params(dim3(nblocks, 1, 1), dim3(WARP_SIZE, MMQ_FEW_NWARPS, 1), MMQ_FEW_WMMA_NBYTES_SHARED, stream);
++    ggml_cuda_kernel_launch(mul_mat_q_few_wmma_wide<type, false, true>, params,
++        (const char *) nullptr, src1_q, (float *) nullptr,
++        (int) (src0->ne[0]/QK_K), 0, (int) dst[0]->ne[1], (int64_t) src0->nb[1], 0,
++        1, (int64_t) 0, 0,
++        1, (int64_t) 0, 0, parts);
  }
  
  template <ggml_type type>
-@@ -1432,6 +1508,16 @@ static void launch_mul_mat_q_few_wmma_switch_ncols(const ggml_tensor * src0, con
+@@ -1432,6 +1561,16 @@ static void launch_mul_mat_q_few_wmma_switch_ncols(const ggml_tensor * src0, con
          const int4 * src1_q, cudaStream_t stream) {
      if (src1->ne[1] <= MMQ_FEW_WMMA_NCOLS/2) {
          launch_mul_mat_q_few_wmma<type, true>(src0, src1, dst, src1_q, stream);
@@ -3641,7 +3701,7 @@ index c13af5a26..0d5f3bfb7 100644
      } else {
          launch_mul_mat_q_few_wmma<type, false>(src0, src1, dst, src1_q, stream);
      }
-@@ -1503,6 +1589,7 @@ static void ggml_cuda_mul_mat_q_few_wmma(ggml_backend_cuda_context & ctx, const
+@@ -1503,6 +1642,7 @@ static void ggml_cuda_mul_mat_q_few_wmma(ggml_backend_cuda_context & ctx, const
      }
  }
  
@@ -3649,7 +3709,7 @@ index c13af5a26..0d5f3bfb7 100644
  // NVFP4: whether src1 is 4-bit (the native FP4 MMA) or 8-bit.
  // 8-bit unless 4-bit is requested (GGML_CUDA_MMQ_PREC=q4 or by the graph): few-row batches are decode batches (one or more sequences,
  // draft tokens), whose precision should not depend on how many tokens are in the batch. 4-bit src1 changes the results much more.
-@@ -1518,18 +1605,12 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor
+@@ -1518,18 +1658,12 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor
      GGML_TENSOR_BINARY_OP_LOCALS;
  
      GGML_ASSERT(src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
@@ -3670,7 +3730,7 @@ index c13af5a26..0d5f3bfb7 100644
      // fusion: only the scale of an NVFP4 or F8_E4M3 src0
      const ggml_tensor * x_scale = fusion ? fusion->x_scale : nullptr;
      GGML_ASSERT(!fusion || (!ids && (src0->type == GGML_TYPE_NVFP4 || src0->type == GGML_TYPE_F8_E4M3) &&
-@@ -1544,6 +1625,11 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor
+@@ -1544,6 +1678,11 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor
      const int cc     = ggml_cuda_info().devices[ctx.device].cc;
      const bool fp4   = !ids && mmq_few_use_fp4(src0->type, fusion ? fusion->prec_src1 : ggml_prec_get_src(dst, 1), cc);
  
@@ -3682,7 +3742,7 @@ index c13af5a26..0d5f3bfb7 100644
  
      if (src0->type == GGML_TYPE_F8_E4M3) {
          GGML_ASSERT(!ids);
-@@ -1590,7 +1676,7 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor
+@@ -1590,7 +1729,7 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor
          src1_q.alloc(int64_t(npairs_max)*nunits*MMQ_FEW_Q8_1_INT4);
          quantize_mmq_few_id_q8_1_cuda(src1->data, src1->type, (const int32_t *) ids->data, src1_q.get(), pairs.get(), mmq_few_ds_layout(src0->type),
              ne00, nb11/nb10, nb12/nb10, ne11, ne02, n_expert_used, n_tokens, ids->nb[1]/sizeof(int32_t), npairs_max,
@@ -3691,7 +3751,7 @@ index c13af5a26..0d5f3bfb7 100644
      } else {
          GGML_ASSERT(ne11 <= MMQ_FEW_MAX_NCG*MMQ_FEW_NCOLS);
          GGML_ASSERT(ne12 % ne02 == 0 && ne13 % ne03 == 0);
-@@ -1644,7 +1730,12 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
+@@ -1644,7 +1783,12 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
  #endif // GGML_CUDA_FORCE_CUBLAS
  
      if (mmq_few_use_wmma(cc)) {
@@ -3705,6 +3765,98 @@ index c13af5a26..0d5f3bfb7 100644
      }
  
      // NVIDIA Ampere to Blackwell
+@@ -1762,6 +1906,63 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor *
+     return ggml_cuda_is_aligned(src0, x_alignment) && ggml_cuda_is_aligned(src1, 16);
+ }
+ 
++// MUL_MATs with the same src1 whose src0 have the same type and row length, 9..16 src1 columns, on RDNA3_0: one launch, src1 quantized once.
++// The rows are computed as in the separate launches, the results are identical.  GGML_CUDA_MMQ_FEW_MULTI=0: off, also off with
++// GGML_CUDA_RDNA_FEW_WAVES=0.  Presence-only census (GGML_CUDA_RDNA_FEW_WAVES_LOG=1): one INFO line per shape.
++// Whether dst can share a launch with first (dst == first: whether it can start one).
++bool ggml_cuda_mul_mat_q_few_multi_supported(const ggml_tensor * first, const ggml_tensor * dst, const int cc) {
++    static const bool on = [] { const char * e = getenv("GGML_CUDA_MMQ_FEW_MULTI"); return e == nullptr || atoi(e) != 0; }();
++    if (!on || !GGML_CUDA_CC_IS_RDNA3_0(cc) || !ggml_cuda_rdna3_0_few_waves()) {
++        return false;
++    }
++    const ggml_tensor * x = dst->src[0];
++    const ggml_tensor * y = dst->src[1];
++    if (y != first->src[1] || x->type != first->src[0]->type || x->ne[0] != first->src[0]->ne[0] || x->nb[1] != first->src[0]->nb[1]) {
++        return false;
++    }
++    if (x->ne[0] != y->ne[0] || x->ne[2] != 1 || x->ne[3] != 1 || y->ne[1] <= MMQ_FEW_WMMA_NCOLS/2 || y->ne[1] > MMQ_FEW_WMMA_NCOLS || y->ne[2] != 1 || y->ne[3] != 1) {
++        return false;
++    }
++    // the fused launch writes each matrix by row (contiguous rows) with dst->nb[1] as the column stride
++    if (dst->type != GGML_TYPE_F32 || dst->ne[0] != x->ne[1] || dst->ne[1] != y->ne[1] || dst->ne[2] != 1 || dst->ne[3] != 1 ||
++            dst->nb[0] != sizeof(float) || dst->nb[1] % sizeof(float) != 0) {
++        return false;
++    }
++    return (y->type == GGML_TYPE_F32 || y->type == GGML_TYPE_BF16) && ggml_cuda_should_use_mmq_few(x, y, nullptr, dst, cc);
++}
++
++void ggml_cuda_mul_mat_q_few_multi(ggml_backend_cuda_context & ctx, ggml_tensor * const * dst, const int n) {
++    GGML_ASSERT(n >= 2 && n <= GGML_CUDA_MMQ_FEW_MAX_MULTI);
++    static_assert(GGML_CUDA_MMQ_FEW_MAX_MULTI == MMQ_FEW_MAX_PARTS, "bad number of matrices");
++
++    const ggml_tensor * x = dst[0]->src[0];
++    const ggml_tensor * y = dst[0]->src[1];
++
++    if (ggml_cuda_rdna_few_waves_log()) {
++        static bool seen[GGML_TYPE_COUNT][MMQ_FEW_MAX_PARTS + 1][MMQ_FEW_WMMA_NCOLS + 1] = {};
++        const int ti = (int) x->type;
++        const int nc = (int) y->ne[1];
++        if (ti >= 0 && ti < GGML_TYPE_COUNT && n <= MMQ_FEW_MAX_PARTS && nc >= 0 && nc <= MMQ_FEW_WMMA_NCOLS && !seen[ti][n][nc]) {
++            seen[ti][n][nc] = true;
++            GGML_LOG_INFO("rdna-few-waves: mmq_few_multi type=%s n=%d ncols=%d\n", ggml_type_name(x->type), n, nc);
++        }
++    }
++
++    cudaStream_t stream = ctx.stream();
++
++    ggml_cuda_pool_alloc<int4> src1_q(ctx.pool(), x->ne[0]/QK_K*MMQ_FEW_WMMA_Q8_1_INT4);
++    quantize_mmq_few_wmma_q8_1_cuda(y->data, y->type, src1_q.get(), mmq_few_ds_layout(x->type), y->ne[0],
++        y->nb[1]/y->nb[0], y->nb[2]/y->nb[0], y->nb[3]/y->nb[0], y->ne[1], 1, 1, stream);
++
++    switch (x->type) {
++        case GGML_TYPE_Q4_K:   launch_mul_mat_q_few_wmma_multi<GGML_TYPE_Q4_K>  (dst, n, src1_q.get(), stream); break;
++        case GGML_TYPE_Q5_K:   launch_mul_mat_q_few_wmma_multi<GGML_TYPE_Q5_K>  (dst, n, src1_q.get(), stream); break;
++        case GGML_TYPE_Q6_K:   launch_mul_mat_q_few_wmma_multi<GGML_TYPE_Q6_K>  (dst, n, src1_q.get(), stream); break;
++        case GGML_TYPE_IQ4_NL: launch_mul_mat_q_few_wmma_multi<GGML_TYPE_IQ4_NL>(dst, n, src1_q.get(), stream); break;
++        default: GGML_ABORT("unsupported type for few-row MMQ with WMMA");
++    }
++}
++
+ #else // !defined(GGML_USE_MUSA)
+ 
+ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+@@ -1775,4 +1976,14 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor *
+     return false;
+ }
+ 
++bool ggml_cuda_mul_mat_q_few_multi_supported(const ggml_tensor * first, const ggml_tensor * dst, const int cc) {
++    GGML_UNUSED_VARS(first, dst, cc);
++    return false;
++}
++
++void ggml_cuda_mul_mat_q_few_multi(ggml_backend_cuda_context & ctx, ggml_tensor * const * dst, const int n) {
++    GGML_UNUSED_VARS(ctx, dst, n);
++    GGML_ABORT("fatal error");
++}
++
+ #endif // !defined(GGML_USE_MUSA)
+diff --git a/ggml/src/ggml-cuda/mmq-few.cuh b/ggml/src/ggml-cuda/mmq-few.cuh
+index c8c9a9a97..c107fee6e 100644
+--- a/ggml/src/ggml-cuda/mmq-few.cuh
++++ b/ggml/src/ggml-cuda/mmq-few.cuh
+@@ -10,3 +10,8 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor *
+ // fusion: only the scalar weight scale of an NVFP4 or F8_E4M3 src0 (x_scale) and the requested src1 precision of the MUL_MAT, applied in the write-back.
+ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+         const ggml_cuda_mm_fusion_args_host * fusion = nullptr);
++
++// neighboring MUL_MATs with the same src1 (gate and up, or Q, K and V) in one launch
++static constexpr int GGML_CUDA_MMQ_FEW_MAX_MULTI = 3;
++bool ggml_cuda_mul_mat_q_few_multi_supported(const ggml_tensor * first, const ggml_tensor * dst, int cc);
++void ggml_cuda_mul_mat_q_few_multi(ggml_backend_cuda_context & ctx, ggml_tensor * const * dst, int n);
 diff --git a/ggml/src/ggml-cuda/mmvf.cu b/ggml/src/ggml-cuda/mmvf.cu
 index 9d23df7b8..3330fbdd3 100644
 --- a/ggml/src/ggml-cuda/mmvf.cu
@@ -3739,10 +3891,10 @@ index 9d23df7b8..3330fbdd3 100644
      const ggml_tensor * x = mul->src[0] == sig ? mul->src[1] : mul->src[0];
 diff --git a/ggml/src/ggml-cuda/mmvq-ksplit-body.inc b/ggml/src/ggml-cuda/mmvq-ksplit-body.inc
 new file mode 100644
-index 000000000..d280aa37b
+index 000000000..02c50b4b7
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/mmvq-ksplit-body.inc
-@@ -0,0 +1,377 @@
+@@ -0,0 +1,383 @@
 +// The body of mul_mat_vec_q_ksplit (mmvq.cu), also the body of mul_mat_vec_q_ksplit_body for the mixed-type row
 +// concat.  It is included into both rather than having the kernel call the device function: inlined as a function,
 +// the body compiles differently in the multi-column kernels (gfx1201: fewer VGPRs, longer code), which cost 6-7 %
@@ -3943,8 +4095,14 @@ index 000000000..d280aa37b
 +        for (int j = 0; j < ncols_dst; ++j) {
 +#pragma unroll
 +            for (int i = 0; i < rows_per_cuda_block; ++i) {
++#ifdef MMVQ_KSPLIT_Y_X2_HALF
++                // vy_ptr holds block_q8_1x2_half, one per block_q8_1 (mul_mat_vec_q_ksplit_x2_half)
++                tmp[j][i] += vec_dot_q4_K_q8_1x2_half(
++                    vx, (const block_q8_1x2_half *) vy + j*stride_col_y + kby, kbx_offset + i*stride_row_x + kbx, kqs);
++#else
 +                tmp[j][i] += vec_dot_q_cuda(
 +                    vx, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
++#endif
 +                if constexpr (has_fusion) {
 +                    if (use_gate) {
 +                        tmp_gate[j][i] += vec_dot_q_cuda(
@@ -4329,10 +4487,10 @@ index feae8b8b3..fd8355f77 100644
      }
 +}
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index 4e62ee1b0..ad86323cb 100644
+index 4e62ee1b0..0ef849f48 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
-@@ -1375,6 +1375,50 @@ static __global__ void mul_mat_vec_q_ksplit(
+@@ -1375,6 +1375,150 @@ static __global__ void mul_mat_vec_q_ksplit(
  #include "mmvq-ksplit-body.inc"
  }
  
@@ -4380,10 +4538,110 @@ index 4e62ee1b0..ad86323cb 100644
 +    GGML_LOG_INFO("rdna-few-waves: mmvq_q4k_wide ncols=%d rows_per_block=%d max_waves=6\n", ncols_dst, rows_per_block);
 +}
 +
++// Q4_K on RDNA3_0 at 7 and 8 tokens, large matrices: mul_mat_vec_q_ksplit_wide with 4 rows per block and the activation as
++// block_q8_1x2_half (vecdotq.cuh).  From 7 tokens on the lanes run out of registers and compute the sums of the activation
++// again for every row; the records hold them, and what one dot product needs is adjacent.  Same operations in the same
++// order, the outputs are bit-identical.
++template <int ncols_dst>
++#if defined(RDNA3_0)
++__attribute__((amdgpu_waves_per_eu(1, 6)))
++#endif
++__launch_bounds__(ggml_cuda_get_physical_warp_size(), 1)
++static __global__ void mul_mat_vec_q_ksplit_x2_half(
++        const void * vx_ptr, const void * vy_ptr, float * dst_ptr,
++        const uint32_t ncols_x, const uint32_t stride_row_x, const uint32_t stride_col_y, uint32_t stride_col_dst) {
++#if defined(RDNA3_0)
++    constexpr ggml_type type = GGML_TYPE_Q4_K;
++    constexpr bool has_fusion = false, small_k = false, long_k = true, small_m = false, row_cat = false, gdn_epi = false;
++    constexpr int  rows_per_block = 4;
++    static_assert(calc_nwarps_weight(type, ncols_dst, get_device_table_id(), long_k, small_m) == 1, "the launcher uses one warp");
++    // one matrix: no ids, channels, samples
++    const ggml_cuda_mm_fusion_args_device fusion{};
++    const int32_t * ids_ptr = nullptr;
++    const uint3    nchannels_y = make_uint3(0, 0, 1), channel_ratio = nchannels_y, sample_ratio = nchannels_y;
++    const uint32_t stride_channel_x = 0, stride_channel_y = 0, stride_channel_dst = 0;
++    const uint32_t stride_sample_x  = 0, stride_sample_y  = 0, stride_sample_dst  = 0;
++    const uint32_t nrows_loop = 0;
++#define MMVQ_KSPLIT_Y_X2_HALF
++#include "mmvq-ksplit-body.inc"
++#undef MMVQ_KSPLIT_Y_X2_HALF
++#else
++    GGML_UNUSED_VARS(vx_ptr, vy_ptr, dst_ptr, ncols_x, stride_row_x, stride_col_y, stride_col_dst);
++    NO_DEVICE_CODE;
++#endif // defined(RDNA3_0)
++}
++
++// block_q8_1 -> block_q8_1x2_half, one pair of blocks per thread
++static __global__ void mmvq_q8_1_to_x2_half(const block_q8_1 * GGML_CUDA_RESTRICT y, block_q8_1x2_half * GGML_CUDA_RESTRICT r, const int npairs) {
++    const int ip = blockIdx.x*blockDim.x + threadIdx.x;
++    if (ip >= npairs) {
++        return;
++    }
++#pragma unroll
++    for (int h = 0; h < 2; ++h) {
++        block_q8_1x2_half * rh = r + 2*ip + h;
++#pragma unroll
++        for (int i = 0; i < 2; ++i) {
++            const block_q8_1 * b = y + 2*ip + i;
++            const int *        q = (const int *) b->qs + 2*h;
++            const float        d = __low2float(b->ds);
++            int sum = ggml_cuda_dp4a(0x01010101, q[0], 0);
++            sum     = ggml_cuda_dp4a(0x01010101, q[4], sum);
++            sum     = ggml_cuda_dp4a(0x01010101, q[1], sum);
++            sum     = ggml_cuda_dp4a(0x01010101, q[5], sum);
++            rh->qs[i][0] = q[0];
++            rh->qs[i][1] = q[1];
++            rh->qs[i][2] = q[4];
++            rh->qs[i][3] = q[5];
++            rh->d[i]     = d;
++            rh->dsum[i]  = d * (float) sum;
++        }
++    }
++}
++
++// GGML_CUDA_MMVQ_X2_HALF=0: off, also off with GGML_CUDA_RDNA_FEW_WAVES=0.  5 and 6 tokens and smaller matrices do not earn
++// back the repacking (~1.6 us per activation).
++static bool mmvq_use_x2_half(const ggml_tensor * src0, const ggml_tensor * src1, const int cc) {
++    static const bool on = [] { const char * e = getenv("GGML_CUDA_MMVQ_X2_HALF"); return e == nullptr || atoi(e) != 0; }();
++    if (!on || src0->type != GGML_TYPE_Q4_K || !GGML_CUDA_CC_IS_RDNA3_0(cc) || !ggml_cuda_rdna3_0_few_waves()) {
++        return false;
++    }
++    const int64_t ncols = src0->ne[0];
++    const int64_t nrows = src0->ne[1];
++    if (src0->ne[0] != src1->ne[0] || src0->nb[0] != ggml_type_size(src0->type) || src1->nb[0] != ggml_type_size(src1->type)) {
++        return false;
++    }
++    return src1->ne[1] >= 7 && src1->ne[1] <= 8 && src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
++        mmvq_q4k_wide_shape(ncols, nrows, (int) src1->ne[1]) && mmvq_q4k_wide_large(ncols, nrows) && nrows % 4 == 0 &&
++        ggml_cuda_rdna3_wave_stall_pad(dim3(nrows/4, 1, 1), dim3(32, 1, 1)) == 0;
++}
++
++static void mmvq_launch_x2_half(const ggml_tensor * src0, const void * y, const ggml_tensor * dst, const int64_t stride_col_y, cudaStream_t stream) {
++    const int64_t ncols_dst = dst->ne[1];
++    if (ggml_cuda_rdna_few_waves_log()) {
++        static bool seen[MMVQ_MAX_BATCH_SIZE + 1] = {};
++        if (!seen[ncols_dst]) {
++            seen[ncols_dst] = true;
++            GGML_LOG_INFO("rdna-few-waves: mmvq_q4k_x2_half ncols=%d rows_per_block=4 max_waves=6\n", (int) ncols_dst);
++        }
++    }
++    const auto launch = [&](auto n) {
++        ggml_cuda_kernel_launch(mul_mat_vec_q_ksplit_x2_half<decltype(n)::value>,
++            ggml_cuda_kernel_launch_params(dim3(src0->ne[1]/4, 1, 1), dim3(32, 1, 1), 0, stream),
++            (const void *) src0->data, y, (float *) dst->data, (uint32_t) src0->ne[0], (uint32_t) (src0->nb[1]/sizeof(block_q4_K)),
++            (uint32_t) stride_col_y, (uint32_t) (dst->nb[1]/sizeof(float)));
++    };
++    switch (ncols_dst) {
++        case 7: launch(std::integral_constant<int, 7>{}); break;
++        case 8: launch(std::integral_constant<int, 8>{}); break;
++        default: GGML_ABORT("fatal error");
++    }
++}
++
  // Mixed-type dense row concat (1 token, RDNA4; ggml_cuda_mmvq_cat2_ok): the row blocks of segment fusion.cat2_k run the body
  // of its own type (type_b, row stride fusion.cat2_stride_row), every other block the launch type's.  The type is chosen once
  // per block, so the RDNA4 decode grid loop (a block walking several row groups) is off for these launches.  Both types take the
-@@ -1562,6 +1606,49 @@ static void mul_mat_vec_q_switch_fusion_ksplit(
+@@ -1562,6 +1706,49 @@ static void mul_mat_vec_q_switch_fusion_ksplit(
          const uint32_t ids_stride, cudaStream_t stream, const uint32_t nrows_loop = 0) {
  
      const bool has_fusion = mmvq_has_fusion(fusion);
@@ -9494,6 +9752,82 @@ index 693539dca..fea6da1b2 100644
 +int ggml_cuda_scale_unary_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
 +void ggml_cuda_op_sigmoid_mul_add(ggml_backend_cuda_context & ctx, ggml_tensor * sig, ggml_tensor * mul, ggml_tensor * add);
 +int  ggml_cuda_sigmoid_mul_add_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
+diff --git a/ggml/src/ggml-cuda/vecdotq.cuh b/ggml/src/ggml-cuda/vecdotq.cuh
+index b7e749898..5778e8e2f 100644
+--- a/ggml/src/ggml-cuda/vecdotq.cuh
++++ b/ggml/src/ggml-cuda/vecdotq.cuh
+@@ -1133,6 +1133,71 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1_vdr4_dense(
+ }
+ #endif // defined(GGML_CUDA_Q4K_DENSE_VDR4) || defined(GGML_CUDA_Q4K_MOE_VDR4)
+ 
++// What one vec_dot_q4_K_q8_1_vdr4_dense call reads from the activation, in one place: 16 values of each of two
++// neighbouring block_q8_1 and, per block, the scale and the scale times the sum of these values.  Two records (the two
++// halves) replace two blocks.
++struct block_q8_1x2_half {
++    int   qs[2][4]; // of block i: ints h, h + 4, h + 1, h + 5, the order the weights are read in
++    float d[2];
++    float dsum[2];  // d * sum of the 16 values
++};
++static_assert(sizeof(block_q8_1x2_half) == 48, "wrong block_q8_1x2_half size");
++
++#if defined(GGML_CUDA_Q4K_DENSE_VDR4)
++// vec_dot_q4_K_q8_1_vdr4_dense with the activation from a record: the same operations in the same order, so the result
++// is bit-identical.  y: the record of block pair 0 of this weight block.
++static __device__ __forceinline__ float vec_dot_q4_K_q8_1x2_half(
++    const void * __restrict__ vbq, const block_q8_1x2_half * __restrict__ y, const int & kbx, const int & iqs) {
++
++    const block_q4_K * bq4_K = (const block_q4_K *) vbq + kbx;
++
++    const int bq8_offset = QR4_K * ((iqs/2) / (QI8_1/2));
++    const int i8 = (iqs/2) % 4;
++
++    const int * q4 = (const int *)(bq4_K->qs + 16 * bq8_offset + 4 * i8);
++    const int v[4] = { q4[0], q4[4], q4[1], q4[5] };
++
++    const uint16_t * scales = (const uint16_t *)bq4_K->scales;
++    const int j  = bq8_offset/2;
++    const int jm = j & 1;
++
++    const uint32_t s02 = scales[jm + 0] | ((uint32_t) scales[jm + 2] << 16);
++    const uint32_t s4  = scales[jm + 4];
++
++    const uint32_t scm_lo = s02 & 0x3f3f3f3f;
++    const uint32_t scm_hi = ((s4 | (s4 << 12)) & 0x0f0f0f0f) | ((s02 & 0xc0c0c0c0) >> 2);
++    const uint32_t scm    = j >= 2 ? scm_hi : scm_lo;
++
++    // three 16-byte loads
++    const int    * r  = (const int *) (y + bq8_offset + i8/2);
++    const int4     q0 = *(const int4 *) (r + 0);
++    const int4     q1 = *(const int4 *) (r + 4);
++    const float4   ds = *(const float4 *) (r + 8);
++    const int    q8[2][4] = { { q0.x, q0.z, q0.y, q0.w }, { q1.x, q1.z, q1.y, q1.w } };
++    const float  d[2]     = { ds.x, ds.y };
++    const float  dsum[2]  = { ds.z, ds.w };
++
++    float sumf_d = 0.0f;
++    float sumf_m = 0.0f;
++
++#pragma unroll
++    for (int i = 0; i < QR4_K; ++i) {
++        int dot1 = 0;
++#pragma unroll
++        for (int l = 0; l < 4; ++l) {
++            dot1 = ggml_cuda_dp4a((v[l] >> (4*i)) & 0x0F0F0F0F, q8[i][l], dot1);
++        }
++
++        sumf_d += d[i] * ggml_cuda_mul_small(dot1, (scm >> (8*i)) & 0xFF);
++        sumf_m += dsum[i] * (float) ((scm >> (8*i + 16)) & 0xFF);
++    }
++
++    const float2 dm4f = __half22float2(bq4_K->dm);
++
++    return dm4f.x*sumf_d - dm4f.y*sumf_m;
++}
++#endif // defined(GGML_CUDA_Q4K_DENSE_VDR4)
++
+ static __device__ __forceinline__ float vec_dot_q5_K_q8_1(
+     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+ 
 diff --git a/ggml/src/ggml-cuda/wddm-mem.cu b/ggml/src/ggml-cuda/wddm-mem.cu
 index c91562d66..15ec53823 100644
 --- a/ggml/src/ggml-cuda/wddm-mem.cu
@@ -10721,6 +11055,23 @@ index de80b662e..2b0dccded 100644
      test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_NVFP4,  GGML_GLU_OP_SWIGLU,       150,  6912, 256, false, 1, 1, false, false, true, true,  { 2, 3 }));
      // NVFP4 weight scale without gate/up: MMQ applies it in the write-back, the trailing bias add stays a separate node
      test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_NVFP4,  GGML_GLU_OP_SWIGLU,       150,  2560, 256, false, 1, 1, false, false, false, true, { 1, 1 }));
+diff --git a/tests/test-backend-ops/gemm.cpp b/tests/test-backend-ops/gemm.cpp
+index 057523e23..449b9130a 100644
+--- a/tests/test-backend-ops/gemm.cpp
++++ b/tests/test-backend-ops/gemm.cpp
+@@ -1409,6 +1409,12 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
+     test_cases.emplace_back(new test_mul_mat_pos(GGML_TYPE_Q4_K, GGML_TYPE_F32, 1000, 13, 4608, {1, 1}, {1, 1}));
+     test_cases.emplace_back(new test_mul_mat_pos(GGML_TYPE_Q5_K, GGML_TYPE_F32, 1000, 13, 4608, {1, 1}, {1, 1}));
+     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 6170, 13, 4608, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
++    // at least 48M weights: the RDNA3 kernels for large matrices at speculative verify widths (last one: rows not a multiple of 4)
++    for (int n : {1, 2, 6, 7, 8}) {
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 8192, n, 6144, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 6144, n, 8192, {1, 1}, {1, 1}));
++    }
++    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 8190, 8, 6144, {1, 1}, {1, 1}));
+     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 1000, 21, 4608, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
+     // CUDA few-row MMQ for MUL_MAT_ID: strided experts, more than 32 experts
+     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32,  16, 4, true,  72, 13, 2048, 80));
 diff --git a/tests/test-fusion-gate-beta-multiseq.cpp b/tests/test-fusion-gate-beta-multiseq.cpp
 index cd0254e2e..f51cc5336 100644
 --- a/tests/test-fusion-gate-beta-multiseq.cpp

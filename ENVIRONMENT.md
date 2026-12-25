@@ -290,7 +290,7 @@ tag and its switch are given together, the tag wins.  The table lives in `common
 | `tp-ffn-even` | `LLAMA_TP_FFN_EVEN=1` | the even FFN / shared-expert `-sm tensor` split (§4) |
 | `ar-p2p` | `GGML_CUDA_AR_P2P=1` | 2-device not-fused P2P push all-reduce (§6); bit-identical, falls back to the host ring by itself.  Census: one `P2P push all-reduce (GGML_CUDA_AR_P2P=1)` WARN at init |
 | `rdna35-single-token-fuse` | `GGML_CUDA_ENABLE_RDNA3_5_SINGLE_TOKEN_FUSIONS=1` | the qwen4exp weighted-down single-token MoE tail, RDNA3.5 only and shape-gated (§7.4).  **Not** decode/verify bit-identical (`GREEDY-PURITY.md` §25), so its oracle is that the greedy text MOVES against the default |
-| `fa-kq-blocks-reuse` | `GGML_CUDA_FA_KQ_BLOCKS_REUSE=1` | build the packed FA KV-group bitmap once per graph and share it across the attention layers (§7.4); bit-identical.  Census: `GGML_CUDA_FA_KQ_BLOCKS_CENSUS=1` prints `reuse=on ... reused=N` at teardown |
+| `fa-kq-blocks-reuse` | `GGML_CUDA_FA_KQ_BLOCKS_REUSE=1` | build the packed FA KV-group bitmap once per graph and share it across the attention layers (§7.4); bit-identical.  Census: `GGML_CUDA_FA_KQ_BLOCKS_CENSUS=1` prints the packed line `reuse=on ... reused=N` and the derived line `FA_KQ_DERIVED_CENSUS ...` (r640) at teardown |
 
 **A tag row is only for a switch that can be GRADED.**  The mechanism (the row sets the variable, nothing else) is
 shared and gated by `scripts/gate-ffn-even-split.sh`; what a row still owes is a non-vacuity instrument, because a
@@ -1774,6 +1774,15 @@ all-or-nothing Meta tensor-split query and fused-table decline), safety fallback
 ## 66. (pointer) RDNA few-waves matmul occupancy — a kill switch, not an end-user variable
 
 Catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §66: `GGML_CUDA_RDNA_FEW_WAVES` (unset/1 on; `0` restores the
-default-occupancy few-row WMMA and Q4_K MMVQ kernels) and `GGML_CUDA_RDNA_FEW_WAVES_LOG` (presence-only
-census).  The WMMA arm covers RDNA3_0/RDNA3_5/RDNA4; the Q4_K MMVQ 6-wave copy is RDNA3_0 only.  Both are
-bit-identical codegen changes, so `=0` is a diagnostic/A-B arm, never needed to run the delivery.
+default-occupancy few-row WMMA and Q4_K MMVQ kernels and also disables the r640 verify-step matmul arms in §67)
+and `GGML_CUDA_RDNA_FEW_WAVES_LOG` (presence-only census, now also printing `mmq_few_multi` and
+`mmvq_q4k_x2_half`).  The WMMA arm covers RDNA3_0/RDNA3_5/RDNA4; the Q4_K MMVQ 6-wave copy is RDNA3_0 only.
+Both are bit-identical codegen changes, so `=0` is a diagnostic/A-B arm, never needed to run the delivery.
+
+## 67. (pointer) RDNA verify-step savings and derived FA bitmap reuse — a kill switch, not an end-user variable
+
+Catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §67: `GGML_CUDA_MMQ_FEW_MULTI` (RDNA3_0 few-row WMMA multi-matmul
+launch), `GGML_CUDA_MMVQ_X2_HALF` (RDNA3_0 Q4_K MMVQ repacked activation at 7..8 columns) and
+`GGML_CUDA_FA_KQ_DERIVED_REUSE` (derived FA kq bitmap shared across layers on all arches).  All three are default
+on and bit-identical; `=0` is the diagnostic/A-B arm, also disabled by `GGML_CUDA_RDNA_FEW_WAVES=0` for the two
+matmul arms, and never needed to run the delivery.
