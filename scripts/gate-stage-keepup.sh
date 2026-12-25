@@ -97,8 +97,22 @@
 #          claim: the consume form changes no value.  A box whose fill is below the floor carves no region and
 #          cannot reach this arm: it is SKIPPED with that reason, never passed.
 #
+#   H. THE SLAB-INACTIVE HEADROOM CAP (r632, contributor PR #637).  On a non-slab transport the scheduler's
+#      pipeline depth is capped against live free VRAM minus the optional-allocation floor (the same 768 MiB
+#      default / GGML_CUDA_OPTIONAL_ALLOC_MIN_FREE_MIB ladder as `optional_alloc_within_free_cap`, auto-raised
+#      by GGML_CUDA_LOW_FREE_MIB / GGML_CUDA_MIN_FREE_MIB), degrading cleanly to 0 buffers (serial/gather) and
+#      re-enabling when headroom returns.  `GGML_CUDA_SLAB=0` + a partial expert cache reaches the non-slab
+#      pipeline without a Windows WDDM host; a high `GGML_CUDA_OPTIONAL_ALLOC_MIN_FREE_MIB` forces the cap:
+#        - the UNCAPPED arm must stage (pipeline census N host-weight split(s), depth > 0);
+#        - the CAPPED arm must print `pipeline staging depth capped ... -> 0` with `falling back to
+#          serial/gather path` and must NOT print the staging census;
+#        - `GGML_SCHED_PIPE_WDDM_CAP=0` must restore the legacy depth (no `capped` line, staging census present)
+#          and the optional floor still refuses the actual allocation (the pre-existing guard is still the
+#          allocation oracle);
+#        - all three arms must generate ONE text.
+#
 # USAGE
-#   scripts/gate-stage-keepup.sh            # GPU0 (or HIP_VISIBLE_DEVICES) for A-D, LAYER_DEV (0,2) for E,
+#   scripts/gate-stage-keepup.sh            # GPU0 (or HIP_VISIBLE_DEVICES) for A-D/H, LAYER_DEV (0,2) for E,
 #                                           # MIX_DEV (0,1) for F, G_DEV (0,2) for G
 #   DEV=1 scripts/gate-stage-keepup.sh      # the slow-link card: the arm A-D was written on
 #   MIX_DEV=0,2 scripts/gate-stage-keepup.sh  # a different mixed pair
@@ -109,7 +123,8 @@
 # A-D.  It needs ~40 GB of RAM for the pinned pool; a box that cannot hold it must skip this gate, not shrink
 # it.  Section E needs a host-expert MoE model on TWO devices and REFUSES (a FAIL, not a skip) without one:
 # `LAYER_MODEL` (default the Qwen3.6-35B-A3B UD-Q4_K_M file), `LAYER_DEV` (default `0,2`), `LAYER_CACHE_MIB`
-# (default 2048 -- a fully resident table is served in place and never staged).
+# (default 2048 -- a fully resident table is served in place and never staged).  Section H uses `H_MODEL`
+# (default `LAYER_MODEL`) on one device `H_DEV` (default 0) with `GGML_CUDA_SLAB=0`.
 set -uo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -143,6 +158,14 @@ G_MODEL=${G_MODEL:-$LAYER_MODEL}
 G_DEV=${G_DEV:-0,2}
 G_CACHE_MIB=${G_CACHE_MIB:-2048}
 G_NCMOE=${G_NCMOE:-40}
+# Section H's slab-inactive cap shape: one device, pinned host experts, a partial expert cache, slab disabled.
+H_MODEL=${H_MODEL:-$LAYER_MODEL}
+H_DEV=${H_DEV:-0}
+H_CTX=${H_CTX:-12288}
+H_UB=${H_UB:-2048}
+H_GEN=${H_GEN:-8}
+H_CACHE_MIB=${H_CACHE_MIB:-2048}
+H_FLOOR_MIB=${H_FLOOR_MIB:-30000}
 G_CTX=${G_CTX:-16384}
 G_UB=${G_UB:-4096}
 G_GEN=${G_GEN:-32}
@@ -154,7 +177,7 @@ NCMOE=${NCMOE:-47}
 # Which sections to run (`ABCD E F`, space or as one word).  A release runs all of them; the selector exists for a
 # box that cannot reach one (F is SKIPPED, never passed, on a homogeneous pair) and for a negative control on a
 # scratch build, where re-running A-E buys nothing.
-SECTIONS=${SECTIONS:-A B C D E F G}
+SECTIONS=${SECTIONS:-A B C D E F G H}
 want() { case " ${SECTIONS//,/ } " in *" $1 "*) return 0 ;; esac; return 1; }
 CTX=${CTX:-8192}
 UB=${UB:-2048}
@@ -240,6 +263,25 @@ run_layer_arm() {
     local trc=$?
     env HIP_VISIBLE_DEVICES="$LAYER_DEV" MOE_EXPERT_CACHE_MIB="$LAYER_CACHE_MIB" MOE_EXPERT_HEATMAP=0 \
         GGML_SCHED_PIPELINE_BUFS=3 "$@" timeout 600 "$CLI" "${common[@]}" -lv 4 > "$clog" 2>&1
+    local crc=$?
+    if [ $trc -ne 0 ] || [ $crc -ne 0 ]; then
+        say "  [$tag] llama-cli exit $trc/$crc (see $OUT/$tag.*.log)"
+    fi
+    printf '%s' "$tag"
+}
+
+# Section H's arm: the same two runs (text, then census) on the slab-inactive shape.
+run_cap_arm() {
+    local tag=$1; shift
+    local tlog="$OUT/$tag.text.log" clog="$OUT/$tag.log"
+    local common=(-m "$H_MODEL" --fit off -ngl 99 --n-cpu-moe 40 --host-experts pinned
+                  -c "$H_CTX" -b "$H_UB" -ub "$H_UB" -fa on -ctk q8_0 -ctv q8_0 -t 8
+                  -f "$PROMPT" -n "$H_GEN" --seed 42 --temp 0 --single-turn --no-display-prompt)
+    env HIP_VISIBLE_DEVICES="$H_DEV" GGML_CUDA_SLAB=0 MOE_EXPERT_CACHE_MIB="$H_CACHE_MIB" \
+        MOE_EXPERT_HEATMAP=0 "$@" timeout 300 "$CLI" "${common[@]}" > "$tlog" 2>&1
+    local trc=$?
+    env HIP_VISIBLE_DEVICES="$H_DEV" GGML_CUDA_SLAB=0 MOE_EXPERT_CACHE_MIB="$H_CACHE_MIB" \
+        MOE_EXPERT_HEATMAP=0 "$@" timeout 300 "$CLI" "${common[@]}" -lv 4 > "$clog" 2>&1
     local crc=$?
     if [ $trc -ne 0 ] || [ $crc -ne 0 ]; then
         say "  [$tag] llama-cli exit $trc/$crc (see $OUT/$tag.*.log)"
@@ -536,6 +578,59 @@ else
     fi
 fi
 fi   # SECTIONS: G
+
+if want H; then
+say ""
+say "--- H. the slab-inactive headroom cap degrades to serial/gather cleanly (r632 / PR #637)"
+if [ ! -s "$H_MODEL" ]; then
+    bad "no cap-arm model at $H_MODEL (set H_MODEL): a vacuous H is worse than none, so this REFUSES"
+else
+    H_OK=$(run_cap_arm h-uncapped)
+    H_CA=$(run_cap_arm h-capped GGML_CUDA_OPTIONAL_ALLOC_MIN_FREE_MIB="$H_FLOOR_MIB")
+    H_OF=$(run_cap_arm h-cap-off GGML_CUDA_OPTIONAL_ALLOC_MIN_FREE_MIB="$H_FLOOR_MIB" GGML_SCHED_PIPE_WDDM_CAP=0)
+    say "    model=$(basename "$H_MODEL")  device=$H_DEV  slab=0  cache=${H_CACHE_MIB} MiB  floor-arm=${H_FLOOR_MIB} MiB"
+    uh=$(sed -nE 's/.*pipeline staging: ([0-9]+) host-weight split\(s\), ([0-9]+) buffer\(s\).*/\1 \2/p' "$OUT/$H_OK.log" | head -1)
+    uh_n=${uh% *}; uh_d=${uh#* }
+    if [ -n "${uh_n:-}" ] && [ "${uh_n:-0}" -gt 0 ] && [ "${uh_d:-0}" -gt 0 ]; then
+        ok "the uncapped slab-inactive arm staged ($uh_n host-weight split(s), $uh_d buffer(s))"
+    else
+        bad "the uncapped slab-inactive arm did not stage (census '${uh:-missing}'): H would be vacuous"
+    fi
+    grep -q 'pipeline staging depth capped' "$OUT/$H_CA.log" \
+        && ok "the capped arm reports the depth cap" \
+        || bad "the capped arm did not print the depth cap"
+    grep -q 'falling back to serial/gather path' "$OUT/$H_CA.log" \
+        && ok "the capped arm names the serial/gather fallback" \
+        || bad "the capped arm did not name the serial/gather fallback"
+    if grep -q 'pipeline staging: [0-9].*host-weight split' "$OUT/$H_CA.log"; then
+        bad "the capped arm still printed a staging census (expected depth 0 / no staging ring)"
+    else
+        ok "the capped arm did not stage (depth 0)"
+    fi
+    if grep -q 'pipeline staging depth capped' "$OUT/$H_OF.log"; then
+        bad "GGML_SCHED_PIPE_WDDM_CAP=0 still capped the depth"
+    else
+        ok "GGML_SCHED_PIPE_WDDM_CAP=0 restores the legacy depth (no cap)"
+    fi
+    oh=$(sed -nE 's/.*pipeline staging: ([0-9]+) host-weight split\(s\), ([0-9]+) buffer\(s\).*/\1 \2/p' "$OUT/$H_OF.log" | head -1)
+    oh_n=${oh% *}; oh_d=${oh#* }
+    if [ -n "${oh_n:-}" ] && [ "${oh_n:-0}" -gt 0 ] && [ "${oh_d:-0}" -gt 0 ]; then
+        ok "the kill-switch arm keeps the legacy staging depth ($oh_n host-weight split(s), $oh_d buffer(s))"
+    else
+        bad "the kill-switch arm has no legacy staging census ('${oh:-missing}')"
+    fi
+    grep -q 'optional device allocation refused' "$OUT/$H_OF.log" \
+        && ok "the pre-existing optional-allocation floor still refused the over-headroom fill (kill-switch arm)" \
+        || bad "the kill-switch arm did not show the optional floor refusing the allocation"
+    h0=$(text_hash "$OUT/$H_OK.text.log"); hc=$(text_hash "$OUT/$H_CA.text.log"); ho=$(text_hash "$OUT/$H_OF.text.log")
+    say "    text: uncapped=$h0  capped=$hc  cap-off=$ho"
+    if [ -n "$h0" ] && [ "$h0" = "$hc" ] && [ "$h0" = "$ho" ]; then
+        ok "identical text across uncapped / capped / kill-switch (the depth decision changes no value)"
+    else
+        bad "the arms' text differs ($h0 / $hc / $ho): the depth cap changed a value"
+    fi
+fi
+fi   # SECTIONS: H
 
 say ""
 if [ $fail -eq 0 ]; then
