@@ -20,7 +20,7 @@ versus the previous hop's tree, or `MOVED` + the gate that sanctioned it.  `re-c
 | **HOP-6** | `e251ff1fd..4ad6576f7` | 15 | `bb419d95f` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-5 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `8041/8041` x3; MUL_MAT `3783/3783` x3; MUL_MAT_ID `1793/1793` x3; OUT_PROD `76/76` x3; DEPTH_MIX `44/44` x3; LOOP_CTRL `13/13` x3; PAD `39/39` x3; FILL `11/11` x3; width probe `RS=0` P=256/508 maxdiff 0; `gate-inkling-decode` PASS; `gate-lora-fusion` PASS; `gate-cublas-residency` functional PASS; `test-backend-sched` PASS; `test-chat`/`test-arg-parser`/`test-server-component` OK; `check-gen-docs` PASS; `check-shlib-symbols` 16/16; gpu-faults windowed clean; cross-arch fingon/halo PASS; evidence recorded on `bb419d95f` | **DONE** 2026-12-24 |
 | **HOP-7** | `4ad6576f7..50f577f42` | 15 | `8477eea28` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-6 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `8041/8041` x3; MUL_MAT `3783/3783` x3; MUL_MAT_ID `1793/1793` x3; ARGSORT `105/105` 1+3 dev; CUMSUM `21/21` 1+3 dev; IM2COL `115/115` x3; width probe `RS=0` P=256/508 maxdiff 0; `check-gen-docs` PASS; `check-shlib-symbols` 16/16; gpu-faults clean; cross-arch fingon/halo PASS; evidence recorded on `8477eea28` | **DONE** 2026-12-24 |
 | **HOP-8** | `50f577f42..8fc662071` | 15 (+1 carry fixup `aef23b1f6`) | `7b1187dce` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-7 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `8041/8041` x3; MUL_MAT `3785/3785` x3; MUL_MAT_ID `1793/1793` x3; width probe `RS=0` P=256/508 maxdiff 0; `gate-glu-inplace` PASS; `gate-embeddings` PASS (4/4); `gate-host-pool` 60/60 PASS (tsplit fixed); `test-alloc`/`test-backend-sched` PASS; `test-chat`/`test-arg-parser`/`test-server-component` OK; `check-gen-docs` PASS; `check-shlib-symbols` 16/16; gpu-faults clean; cross-arch fingon/halo PASS; evidence recorded on `7b1187dce` | **DONE** 2026-12-24 |
-| **HOP-9** | `8fc662071..2227b5a97` | 14 | – | – | – | – | – | – | **PENDING** |
+| **HOP-9** | `8fc662071..2227b5a97` | 14 (+1 carry fixup `7c67ccd36`) | `b2f9ff421` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-8 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `8041/8041` x3; MUL_MAT `3785/3785` x3; MUL_MAT_ID `1793/1793` x3; width probe `RS=0` P=256/508 maxdiff 0; `test-backend-sched`/`test-kv-cache` PASS; `test-chat`/`test-arg-parser`/`test-server-component` OK; `check-gen-docs` PASS; `check-shlib-symbols` 16/16; gpu-faults clean; cross-arch fingon/halo PASS; evidence recorded on `b2f9ff421` | **DONE** 2026-12-24 |
 | **HOP-10** | `2227b5a97..9c6a37dab` | 10 | – | – | – | – | – | – | **PENDING** (final re-cut) |
 
 ---
@@ -562,3 +562,63 @@ the block that last touches `common/arg.cpp`). Carry tip `d278188bb`, tree
 - **Cross-arch (carry bundled and built on both boxes, tree `7b1187dce`):** `fingon` (gfx1100) build rc 0 (10m57s),
   9B Q8_0 1-GPU greedy `aa6691ba9089` == prior reference; `halo` (gfx1151) build rc 0 (11m23s), 4B Q8_0 1-GPU greedy
   `1c5d32ac537d` == local gfx1201; both clean at `aef23b1f6`; evidence recorded cross-arch-fingon/halo.
+
+---
+
+## HOP-9 — FA ncols2 instance trim union, HGGC backend, GLM-5.4 model family, Vulkan Xe2/webgpu/OpenCL/DFlash (`8fc662071..2227b5a97`) — DONE 2026-12-24
+
+**Landed:** 14 upstream commits; carry tip `7e80773c7ac44a500f208c9c49c4beb4e4c19f4e`, tree
+`b2f9ff421fc0b25acd005af45837ca23bf8ad456`; +1 carry fixup `7c67ccd36` (completes the `mm.cu` union).
+
+**Conflicts and resolutions:**
+- **`3829b077c` — CUDA trim unused ncols2 FA instantiations (T-210):** union.  `fattn.cu`: kept the delivery's
+  GQA16-WMMA helpers and split-aware/RDNA4-GQA-stock ncols2 logic, added upstream's
+  `ggml_cuda_flash_attn_ext_mma_f16_ncols2_max()` and combined it (`gqa16_h128_prefill ? 16 :
+  ncols2_max(Q->ne[0])`), kept delivery's `divide_group`/`tensor_parallel` rule and adopted upstream's
+  `ncols2 == 2 && head == 80` gap remap to 1; `switch_ncols2` already auto-merged with upstream's constexpr
+  head restrictions plus delivery's case 16 GQA16 arm.  `fattn-mma-f16.cuh`: kept the delivery's
+  `EXTERN_DECL_FATTN_MMA_F16_HEADS` macro (all 49 pairs, every shape — a superset of upstream's trimmed
+  f16-f16 list).  `generate_cu_files.py`: upstream's new head-40/72/112/80/96 skips are gated to the
+  upstream-owned `GGML_TYPE_F16/F16` pair so the delivery's 48 added pair TUs keep every declared instance
+  (preserve.py FA instances 7742 unchanged); generator recomputes the tree byte-for-byte.  The 12 upstream
+  f16-f16 TUs carry upstream's trimmed DECLs; `fattn-tile.cuh` auto-merged with delivery lines preserved.
+- **`5f8595928` — HGGC backend (T-208):** only conflict was `ggml-cuda/mm.cu`, where upstream's two
+  `&& !defined(GGML_USE_HGGC)` guards target the `scale_alpha` device-scalar path that the delivery's
+  void-returning cuBLAS rewrite had already removed — kept the delivery's function (no delivery lines lost;
+  `mm.cu` net diff vs delivery is zero); all other 16 HGGC files (CMake, backend-reg, common*.cuh, mmq-config,
+  ssm-scan, sleep, vendors/hggc.h, ggml-hggc/CMakeLists.txt) auto-merged with delivery wiring/guards intact.
+  Carry fixup `7c67ccd36` completes the `mm.cu` conflict-marker removal (delivery-side resolution).
+- **`29bf7a1b2` — GLM-5.4 model family (T-208):** `src/llama-ext.h` kept delivery's
+  `llama_model_has_kv_indexer()` and added upstream's `llama_model_n_layer_offload()`.  `common/fit.cpp`
+  kept delivery's attendance-pool applicability block and unioned upstream's `hp_ngl_skip` formula with
+  delivery's `llama_model_n_layer_weights()` (covers both delivery loop models and upstream `layer_reuse`).
+  `src/llama-model.cpp`: kept delivery `dev_input`/layer placement and `resize(hparams.n_layer_all)`, added
+  upstream's `n_layer_offload` function and `llama_model_n_layer_offload`/`n_gpu_layers` wiring; delivery
+  `n_layer_weights()` now counts only non-`layer_reuse` slots so GLM_LOOP places physical weight layers
+  (extra trailing KV slots reuse their source layer/device).  All model-table/graph/loader rows and the
+  `glm-dsa.cpp`/`models.h`/`test-llama-archs` additions auto-merged.
+- **`1d113fe07` DFlash target-feature gather, `f8d1d48fd`/`d5805a310` OpenCL, `fe3744d11`/`b01ad2853` UI,
+  `0e0a8c2e4` Vulkan Intel Xe2 int8 coopmat, `3eb48dc7e` plamo2 n_rot, `7c3a2127f` webgpu in-place split
+  GLU, `76bce6dbf` chat Muse parser, `2227b5a97` Vulkan FA AMD driver:** auto-merged; delivery lines preserved.
+
+**Guards and semantic checks:**
+- `preserve.py --before 8fc662071 aef23b1f6 --after 2227b5a97 HEAD` — **PASS** LOST 0 (FA 7742, files 1218,
+  options 23, defines 219, env 672; 24 pre-existing dead tile instances).
+- T-74: delivery-only lines removed are only the 3 accounted re-expressions (`common/fit.cpp` `hp_ngl` line
+  unioned with upstream skip; `fattn.cu` `ncols2_max` unioned with upstream per-head cap; `llama-model.cpp`
+  `n_layer_weights` loop bound replaced by the `layer_reuse`-excluding bound); `mm.cu` conflict markers gone from
+  the tree.
+- build `~/bin/build-llama-rocm` (`all`) rc 0; `check-gen-docs.sh` PASS; `check-shlib-symbols.sh` 16/16.
+
+**Ladder (tree `b2f9ff421`):**
+- coherence `1c5d32ac537d` == HOP-8 (4B Q8_0 3-GPU tensor, no `-lv`);
+- `gate-prefill-logits.sh` **PASS** `0.000000 / 100.000 %` (canonical 27B Q8_0);
+- `FLASH_ATTN_EXT` **8041/8041** x3; `MUL_MAT` **3785/3785** x3; `MUL_MAT_ID` **1793/1793** x3;
+- `test-logits-width-probe RS=0` 4B Q8_0 **PASS** P=256 and P=508, worst maxdiff 0;
+- `test-backend-sched` PASS (3 devices); `test-kv-cache` PASS; `test-chat` OK; `test-arg-parser` OK;
+  `test-server-component` 83/587/0; `test-llama-archs` reaches the known pre-existing `gemma4` abort only;
+- `check-gpu-faults.sh --since '2026-12-24 20:30:00'` clean; evidence recorded on tree `b2f9ff421`.
+- **Cross-arch (carry bundled and built on both boxes, tree `b2f9ff421`):** `fingon` (gfx1100) build rc 0
+  (10m34s), 9B Q8_0 1-GPU greedy `aa6691ba9089` == prior reference; `halo` (gfx1151) build rc 0 (11m07s),
+  4B Q8_0 1-GPU greedy `1c5d32ac537d` == local gfx1201; both clean at `7e80773c7`; evidence recorded
+  cross-arch-fingon/halo.

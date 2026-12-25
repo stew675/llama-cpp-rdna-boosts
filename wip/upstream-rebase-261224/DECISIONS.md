@@ -64,6 +64,11 @@ The delivery keeps its sparse-tile FA gates and RDNA tuning (`TODO` #484).  This
 (`3829b077c` ncols2 trimming, `471dec17a`/`205...` Vulkan, `e4b54f391` soft-max sweep) are unioned with
 delivery FA instances preserved; measure only where an upstream hunk would replace a delivery path.
 
+**HOP-9 outcome (tree `b2f9ff421`, 2026-12-24).** `3829b077c` FA ncols2 trim unioned: upstream's
+`ncols2_max`/head-80 gap and trimmed f16-f16 TUs adopted; delivery's 48 typed-pair TUs keep every shape (generator
+trim gated to f16-f16; `preserve.py` FA instances 7742 unchanged), delivery's GQA16-WMMA/split-aware/RDNA4 rules
+kept; `FLASH_ATTN_EXT` 8041/8041 x3 and KLD `0.000000 / 100.000 %`.  `e4b54f391` soft-max sweep is HOP-10.
+
 ---
 
 ## Delta-specific rows (open only if a conflict reaches them)
@@ -127,6 +132,14 @@ backend target/arch-split wiring.  No feature retirement.  Run `test-llama-archs
 `test-arg-parser`, `check-shlib-symbols.sh`, `validate-set.sh` at the final re-cut.
 
 **Status:** CARRIED policy — no open question.
+
+**HOP-9 outcome (tree `b2f9ff421`, 2026-12-24).** `5f8595928` HGGC backend: additive rows/iface/CMake/backend-reg
+merged with delivery backend/arch-split wiring intact; the only conflict (`ggml-cuda/mm.cu`) was inapplicable
+upstream guards on the delivery's rewritten void cuBLAS impl, so the delivery side was kept (net `mm.cu` diff zero);
+`check-shlib-symbols.sh` 16/16.  `29bf7a1b2` GLM-5.4: model-arch rows/graph/quant/tests appended; delivery
+`llama_model_n_layer_weights` kept alongside upstream `llama_model_n_layer_offload`, and `n_layer_weights()`
+excludes `layer_reuse` trailing KV slots so GLM_LOOP places physical weight layers; `common/fit.cpp` uses it.
+No delivery enum shifted or arm retired; `test-llama-archs` reaches only the known pre-existing gemma4 abort.
 
 **HOP-8 outcome (tree `7b1187dce`, 2026-12-24).** `cc69a1f76` moved mtmd embeddings to `llama_batch_ext` across
 `common/common.{cpp,h}`, `common/speculative.cpp` and `tools/server/server-context.cpp` (server_media/mbatch
