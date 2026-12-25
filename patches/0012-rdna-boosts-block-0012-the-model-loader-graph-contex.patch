@@ -1,4 +1,4 @@
-From 1d856e6522f70db8039513b704a370427c1b68e3 Mon Sep 17 00:00:00 2001
+From e8fedcb675cac6c42c4e8930df36f503577585d3 Mon Sep 17 00:00:00 2001
 From: Stew Forster <ci@rdna-boosts.invalid>
 Date: Sun, 6 Dec 2026 22:37:43 -0600
 Subject: [PATCH 12/20] rdna-boosts: block 0012: the model/loader/graph/context
@@ -498,7 +498,7 @@ r638 (contributor PR #646, register @briansp2020): expand the DFlash-2 convoluti
  src/llama-memory.h                            |    29 +
  src/llama-mmap.cpp                            |    96 +-
  src/llama-mmap.h                              |    10 +
- src/llama-model-loader.cpp                    |   377 +-
+ src/llama-model-loader.cpp                    |   378 +-
  src/llama-model-loader.h                      |   313 +-
  src/llama-model.cpp                           |   346 +-
  src/llama-model.h                             |    90 +-
@@ -533,7 +533,7 @@ r638 (contributor PR #646, register @briansp2020): expand the DFlash-2 convoluti
  tests/test-sched-nosplit.cpp                  |   720 +
  tools/cli/cli.cpp                             |     6 +
  tools/completion/completion.cpp               |     8 +-
- 168 files changed, 45052 insertions(+), 1615 deletions(-)
+ 168 files changed, 45053 insertions(+), 1615 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/gdn-conv-body.inc
  create mode 100644 ggml/src/ggml-cuda/moe-host-pool-overflow-plan.h
  create mode 100644 ggml/src/ggml-cuda/moe-span-ring-plan.h
@@ -52773,7 +52773,7 @@ index 349a41d6c..1cde14dfe 100644
  
      static const bool SUPPORTED;
 diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
-index 343eb0c71..6178cc13e 100644
+index 343eb0c71..c71df075c 100644
 --- a/src/llama-model-loader.cpp
 +++ b/src/llama-model-loader.cpp
 @@ -15,6 +15,7 @@
@@ -52826,7 +52826,7 @@ index 343eb0c71..6178cc13e 100644
  
      this->check_tensors = check_tensors;
      this->no_alloc = no_alloc;
-@@ -1336,9 +1358,251 @@ ggml_backend_buffer_type_t llama_model_loader::lazy_read::buft() {
+@@ -1336,9 +1358,252 @@ ggml_backend_buffer_type_t llama_model_loader::lazy_read::buft() {
      return ggml_backend_dev_buffer_type(cpu_dev);
  }
  
@@ -52989,16 +52989,17 @@ index 343eb0c71..6178cc13e 100644
 +        return std::make_shared<llama_lazy_reader>(cfg);
 +    };
 +
-+    // --load-mode is the read authority for bounded misses too: only an
-+    // explicit `dio` uses the unbuffered handle; mmap/buffered/none/auto read
-+    // through the page-cache-backed path (the user accepted the page cache by
-+    // choosing that transport).  --lazy-size caps the managed row pool, not the
-+    // OS page cache; pair it with --load-mode dio for a hard read bound.
-+    // `auto` is narrowed accordingly for the manager: buffered page-cache
-+    // reads here, or the model mapping for unbounded mapped runs.
-+    const auto tr = loader_load_mode == LLAMA_LOAD_MODE_DIRECT_IO
-+        ? llama_lazy_reader::transport::direct
-+        : llama_lazy_reader::transport::buffered;
++    // --load-mode dio is the unbuffered handle for bulk load and for a bounded
++    // row pool (--lazy-size N > 0), where it gives the documented hard read
++    // bound.  An UNBOUNDED manager has no cap to defend: per-row O_DIRECT reads
++    // bypass the page cache and wreck random-access PLE gathers (issue #650,
++    // -45% prefill / -25% decode against r567 with the same --load-mode dio).
++    // Keep unbounded row reads buffered; every other load mode is buffered too.
++    const bool dio = loader_load_mode == LLAMA_LOAD_MODE_DIRECT_IO;
++    const auto tr_for = [&](size_t budget) {
++        return dio && budget > 0 ? llama_lazy_reader::transport::direct
++                                 : llama_lazy_reader::transport::buffered;
++    };
 +
 +    const size_t accepted = resolve_cap(t, name);
 +    bool mapped_unbounded = false;
@@ -53006,7 +53007,7 @@ index 343eb0c71..6178cc13e 100644
 +    std::shared_ptr<llama_lazy_reader> rd;
 +
 +    if (accepted > 0) {
-+        rd = make_reader(accepted, /*require_direct*/ false, tr, /*cap_prechecked*/ true);
++        rd = make_reader(accepted, /*require_direct*/ false, tr_for(accepted), /*cap_prechecked*/ true);
 +        if (rd->ready()) {
 +            reader = std::move(rd);
 +            used_manager = true;
@@ -53017,7 +53018,7 @@ index 343eb0c71..6178cc13e 100644
 +            if (mapped_transport) {
 +                mapped_unbounded = true;
 +            } else {
-+                rd = make_reader(0, false, tr, false);
++                rd = make_reader(0, false, tr_for(0), false);
 +                if (rd->ready()) {
 +                    reader = std::move(rd);
 +                    used_manager = true;
@@ -53032,7 +53033,7 @@ index 343eb0c71..6178cc13e 100644
 +        if (mapped_transport) {
 +            mapped_unbounded = true;
 +        } else {
-+            rd = make_reader(0, false, tr, false);
++            rd = make_reader(0, false, tr_for(0), false);
 +            if (rd->ready()) {
 +                reader = std::move(rd);
 +                used_manager = true;
@@ -53080,7 +53081,7 @@ index 343eb0c71..6178cc13e 100644
          return false;
      }
      switch (arch) {
-@@ -1353,10 +1617,10 @@ static bool arch_reads_ple_on_demand(enum llm_arch arch, const std::string & nam
+@@ -1353,10 +1618,10 @@ static bool arch_reads_ple_on_demand(enum llm_arch arch, const std::string & nam
      }
  }
  
@@ -53095,7 +53096,7 @@ index 343eb0c71..6178cc13e 100644
  size_t llama_model_loader::weights_resident_bytes(int n_layer_trunk, size_t * on_demand, size_t * on_device) const {
      // A tensor read on demand is NOT part of this load's footprint: its rows come from the read-only model
      // mapping, so its pages are reclaimable page cache (measured: ~0.6 GiB of a 10.7 GiB Qwen4 PLE shard
-@@ -1371,6 +1635,7 @@ size_t llama_model_loader::weights_resident_bytes(int n_layer_trunk, size_t * on
+@@ -1371,6 +1636,7 @@ size_t llama_model_loader::weights_resident_bytes(int n_layer_trunk, size_t * on
      // 121 GiB resident + 13 GiB swap (2026-10-19).
      const enum llm_arch arch = get_arch();
      bool head_is_skipped = false;
@@ -53103,7 +53104,7 @@ index 343eb0c71..6178cc13e 100644
          for (const auto & kv : weights_map) {
              const int il = host_expert_layer_of(kv.first);
              if (il >= 0 && il < n_layer_trunk) {
-@@ -1382,6 +1647,11 @@ size_t llama_model_loader::weights_resident_bytes(int n_layer_trunk, size_t * on
+@@ -1382,6 +1648,11 @@ size_t llama_model_loader::weights_resident_bytes(int n_layer_trunk, size_t * on
      size_t resident  = 0;
      size_t reclaim   = 0;
      size_t device    = 0;
@@ -53115,7 +53116,7 @@ index 343eb0c71..6178cc13e 100644
      for (const auto & kv : weights_map) {
          const ggml_tensor * t = kv.second.tensor;
          if (t == nullptr) {
-@@ -1392,6 +1662,22 @@ size_t llama_model_loader::weights_resident_bytes(int n_layer_trunk, size_t * on
+@@ -1392,6 +1663,22 @@ size_t llama_model_loader::weights_resident_bytes(int n_layer_trunk, size_t * on
              continue;
          }
          const size_t nbytes = ggml_nbytes(t);
@@ -53138,7 +53139,7 @@ index 343eb0c71..6178cc13e 100644
          resident += keep;
          reclaim  += nbytes - keep;
          // issue #439: the part of the RESIDENT total that goes to a GPU device's own pool.  Asked of the
-@@ -1404,6 +1690,17 @@ size_t llama_model_loader::weights_resident_bytes(int n_layer_trunk, size_t * on
+@@ -1404,6 +1691,17 @@ size_t llama_model_loader::weights_resident_bytes(int n_layer_trunk, size_t * on
              device += keep;
          }
      }
@@ -53156,7 +53157,7 @@ index 343eb0c71..6178cc13e 100644
      if (on_demand != nullptr) {
          *on_demand = reclaim;
      }
-@@ -1413,10 +1710,6 @@ size_t llama_model_loader::weights_resident_bytes(int n_layer_trunk, size_t * on
+@@ -1413,10 +1711,6 @@ size_t llama_model_loader::weights_resident_bytes(int n_layer_trunk, size_t * on
      return resident;
  }
  
@@ -53167,7 +53168,7 @@ index 343eb0c71..6178cc13e 100644
  // wip/fit-slab-accounting: account a host-resident MoE expert tensor's bytes per REAL device, so the
  // fit's G1/G2 reservation and the post-prefill drop/rearm cover every device.  Under `-sm tensor` the
  // layer's device is the Meta wrapper and the tensor is split across its simple devices, so distribute the
-@@ -1431,16 +1724,12 @@ size_t llama_model_loader::weights_resident_bytes(int n_layer_trunk, size_t * on
+@@ -1431,16 +1725,12 @@ size_t llama_model_loader::weights_resident_bytes(int n_layer_trunk, size_t * on
  // buffer type on a GPU layer), and skip it entirely when there is no device at all -- a CPU-only
  // model has no device to reserve a staging ring or expert-cache arena on, and inserting a null key
  // made `llama_context` abort in `ggml_backend_dev_memory`.
@@ -53187,7 +53188,7 @@ index 343eb0c71..6178cc13e 100644
      // Only a routed EXPERT BANK is accounted.  The name filter above also matches the per-expert
      // side tensors some arches carry -- gemma4's `ffn_down_exps.scale` is 128 x F32 = 512 B per layer,
      // i.e. 30 x 512 B = 15360 B of a 23.1 GiB host-expert set.  The expert cache only ever registers a
-@@ -1448,10 +1737,9 @@ size_t llama_model_loader::weights_resident_bytes(int n_layer_trunk, size_t * on
+@@ -1448,10 +1738,9 @@ size_t llama_model_loader::weights_resident_bytes(int n_layer_trunk, size_t * on
      // unsatisfiable by exactly that residue: no arena was ever sized and gemma4 paid a full per-op
      // expert upload with zero residency (TODO #77).  A bank has an expert axis; a scale/bias vector has
      // `ne[2] == 1`.
@@ -53199,7 +53200,7 @@ index 343eb0c71..6178cc13e 100644
      ggml_backend_dev_t buft_dev = ggml_backend_buft_get_device(buft);
      ggml_backend_dev_t layer_dev = (buft_list_layer != nullptr && !buft_list_layer->empty())
                                   ? buft_list_layer->front().first : buft_dev;
-@@ -1490,7 +1778,8 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1490,7 +1779,8 @@ struct ggml_tensor * llama_model_loader::create_tensor(
          const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
          const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
      // set below, before buft_for_tensor() runs
@@ -53209,7 +53210,7 @@ index 343eb0c71..6178cc13e 100644
  
      auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
          const ctx_key key { buft, is_lazy };
-@@ -1548,10 +1837,11 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1548,10 +1838,11 @@ struct ggml_tensor * llama_model_loader::create_tensor(
          }
  
          // skip unused tensors
@@ -53223,7 +53224,7 @@ index 343eb0c71..6178cc13e 100644
  
              size_data -= nbytes;
              n_created++;
-@@ -1647,7 +1937,6 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1647,7 +1938,6 @@ struct ggml_tensor * llama_model_loader::create_tensor(
          const buft_list_t * buft_list;
          switch (info.layer) {
              case LLM_TENSOR_LAYER_INPUT:
@@ -53231,7 +53232,7 @@ index 343eb0c71..6178cc13e 100644
                  // the per-layer token embedding is a huge table that the model gathers on the host
                  // (qwen4exp/gemma build_inp_ple), so it must stay host-resident even when the rest
                  // of the input layer is offloaded with LLAMA_DEVICE_INPUT=1; give it the CPU list.
-@@ -1691,11 +1980,15 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1691,11 +1981,15 @@ struct ggml_tensor * llama_model_loader::create_tensor(
          }
  
          // check overrides
@@ -53249,7 +53250,7 @@ index 343eb0c71..6178cc13e 100644
                      if (n_cpu_moe_from_end > 0 && overrides->buft == ggml_backend_cpu_buffer_type() &&
                              std::string(overrides->pattern).rfind("blk\\.", 0) == 0) {
                          continue;
-@@ -1733,8 +2026,6 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1733,8 +2027,6 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                          continue;
                      }
                      if (overrides->buft == ggml_backend_cpu_buffer_type()) {
@@ -53258,7 +53259,7 @@ index 343eb0c71..6178cc13e 100644
                          // Host-resident MoE experts: a device's host buffer type carries that device, and
                          // the scheduler places the consumers of its tensors there.  Picking the device-0
                          // host buffer for every layer would route every expert op to device 0 under
-@@ -1843,7 +2134,8 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1843,7 +2135,8 @@ struct ggml_tensor * llama_model_loader::create_tensor(
          // scheduler's per-op H2D from pageable memory also faults/stalls on ROCm 7.14.  Pinning the
          // expert set costs non-swappable RAM but is the only safe host master on RDNA.
          auto * buft_dev = ggml_backend_buft_get_device(buft);
@@ -53268,7 +53269,7 @@ index 343eb0c71..6178cc13e 100644
              auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
              if (!cpu_dev) {
                  throw std::runtime_error("no CPU backend found");
-@@ -1869,7 +2161,12 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1869,7 +2162,12 @@ struct ggml_tensor * llama_model_loader::create_tensor(
      };
  
      if (files.empty()) {
@@ -53282,7 +53283,7 @@ index 343eb0c71..6178cc13e 100644
              return nullptr;
          }
          ggml_type type = GGML_TYPE_F32;
-@@ -1905,7 +2202,6 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1905,7 +2203,6 @@ struct ggml_tensor * llama_model_loader::create_tensor(
          ggml_set_name(&t_meta, tn.str().c_str());
  
          ggml_backend_buffer_type_t buft = buft_for_tensor(&t_meta);
@@ -53290,7 +53291,7 @@ index 343eb0c71..6178cc13e 100644
          if (buft == nullptr) { // e.g. TENSOR_SKIP
              return nullptr;
          }
-@@ -1925,10 +2221,26 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1925,10 +2222,26 @@ struct ggml_tensor * llama_model_loader::create_tensor(
          return NULL;
      }
  
@@ -53319,7 +53320,7 @@ index 343eb0c71..6178cc13e 100644
          if (!arch_reads_ple_on_demand(get_arch(), tn.str())) {
              LLAMA_LOG_WARN("%s: tensor %s (size = %zu MiB) is marked TENSOR_READ_LAZY but the resident-weight "
                             "arithmetic does not know this arch's table, so its whole size is counted against the "
-@@ -2413,6 +2725,7 @@ bool llama_model_loader::load_all_data(
+@@ -2413,6 +2726,7 @@ bool llama_model_loader::load_all_data(
  
          const bool from_mapping = (use_mmap || lazy.has(cur) ||
                                     (host_expert_master_mapped() && host_expert_is_hole(store_name))) &&

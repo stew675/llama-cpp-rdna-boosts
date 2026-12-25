@@ -203180,7 +203180,7 @@ index 6f2645ead..1cde14dfe 100644
  
  private:
 diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
-index 43d001b4d..6178cc13e 100644
+index 43d001b4d..c71df075c 100644
 --- a/src/llama-model-loader.cpp
 +++ b/src/llama-model-loader.cpp
 @@ -10,10 +10,82 @@
@@ -203464,7 +203464,7 @@ index 43d001b4d..6178cc13e 100644
  
      this->check_tensors = check_tensors;
      this->no_alloc = no_alloc;
-@@ -1189,39 +1358,428 @@ ggml_backend_buffer_type_t llama_model_loader::lazy_read::buft() {
+@@ -1189,39 +1358,429 @@ ggml_backend_buffer_type_t llama_model_loader::lazy_read::buft() {
      return ggml_backend_dev_buffer_type(cpu_dev);
  }
  
@@ -203632,16 +203632,17 @@ index 43d001b4d..6178cc13e 100644
 +        return std::make_shared<llama_lazy_reader>(cfg);
 +    };
 +
-+    // --load-mode is the read authority for bounded misses too: only an
-+    // explicit `dio` uses the unbuffered handle; mmap/buffered/none/auto read
-+    // through the page-cache-backed path (the user accepted the page cache by
-+    // choosing that transport).  --lazy-size caps the managed row pool, not the
-+    // OS page cache; pair it with --load-mode dio for a hard read bound.
-+    // `auto` is narrowed accordingly for the manager: buffered page-cache
-+    // reads here, or the model mapping for unbounded mapped runs.
-+    const auto tr = loader_load_mode == LLAMA_LOAD_MODE_DIRECT_IO
-+        ? llama_lazy_reader::transport::direct
-+        : llama_lazy_reader::transport::buffered;
++    // --load-mode dio is the unbuffered handle for bulk load and for a bounded
++    // row pool (--lazy-size N > 0), where it gives the documented hard read
++    // bound.  An UNBOUNDED manager has no cap to defend: per-row O_DIRECT reads
++    // bypass the page cache and wreck random-access PLE gathers (issue #650,
++    // -45% prefill / -25% decode against r567 with the same --load-mode dio).
++    // Keep unbounded row reads buffered; every other load mode is buffered too.
++    const bool dio = loader_load_mode == LLAMA_LOAD_MODE_DIRECT_IO;
++    const auto tr_for = [&](size_t budget) {
++        return dio && budget > 0 ? llama_lazy_reader::transport::direct
++                                 : llama_lazy_reader::transport::buffered;
++    };
 +
 +    const size_t accepted = resolve_cap(t, name);
 +    bool mapped_unbounded = false;
@@ -203649,7 +203650,7 @@ index 43d001b4d..6178cc13e 100644
 +    std::shared_ptr<llama_lazy_reader> rd;
 +
 +    if (accepted > 0) {
-+        rd = make_reader(accepted, /*require_direct*/ false, tr, /*cap_prechecked*/ true);
++        rd = make_reader(accepted, /*require_direct*/ false, tr_for(accepted), /*cap_prechecked*/ true);
 +        if (rd->ready()) {
 +            reader = std::move(rd);
 +            used_manager = true;
@@ -203660,7 +203661,7 @@ index 43d001b4d..6178cc13e 100644
 +            if (mapped_transport) {
 +                mapped_unbounded = true;
 +            } else {
-+                rd = make_reader(0, false, tr, false);
++                rd = make_reader(0, false, tr_for(0), false);
 +                if (rd->ready()) {
 +                    reader = std::move(rd);
 +                    used_manager = true;
@@ -203675,7 +203676,7 @@ index 43d001b4d..6178cc13e 100644
 +        if (mapped_transport) {
 +            mapped_unbounded = true;
 +        } else {
-+            rd = make_reader(0, false, tr, false);
++            rd = make_reader(0, false, tr_for(0), false);
 +            if (rd->ready()) {
 +                reader = std::move(rd);
 +                used_manager = true;
@@ -203684,8 +203685,11 @@ index 43d001b4d..6178cc13e 100644
 +                        __func__, path.c_str(), lazy_reader_status_name(rd->status()));
 +            }
 +        }
-+    }
-+
+     }
+ 
+-    if (!llama_mmap::SUPPORTED) {
+-        LLAMA_LOG_WARN("%s: mmap is not available, so tensor %s (size = %zu MiB) is loaded into RAM in full\n",
+-                __func__, name.c_str(), ggml_nbytes(t)/1024/1024);
 +    if (used_manager) {
 +        pool_bytes = reader->budget();
 +        // exclude the manager-owned table from the load-time WILLNEED prefetch
@@ -203705,15 +203709,12 @@ index 43d001b4d..6178cc13e 100644
 +        mapping_tensors.insert(name);
 +        ranges[w->idx].emplace_back(w->offs, w->offs + ggml_nbytes(t));
 +        return result::mapping;
-     }
++    }
 +    // Unbounded non-mapped reader could not be opened, or no transport path:
 +    // fall through to the ordinary tensor load path (the warnings above say why).
 +    return result::none;
 +}
- 
--    if (!llama_mmap::SUPPORTED) {
--        LLAMA_LOG_WARN("%s: mmap is not available, so tensor %s (size = %zu MiB) is loaded into RAM in full\n",
--                __func__, name.c_str(), ggml_nbytes(t)/1024/1024);
++
 +// The per-layer token embedding table (the PLE / Engram gather target) an arch reads ON DEMAND, i.e.
 +// `src/models/<arch>.cpp` creates it with TENSOR_READ_LAZY.  A NAME is not enough to decide it: gemma3n
 +// builds the same `per_layer_token_embd.weight` as a whole resident table (gemma3n.cpp passes no flag),
@@ -203910,7 +203911,7 @@ index 43d001b4d..6178cc13e 100644
  
      auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
          const ctx_key key { buft, is_lazy };
-@@ -1279,9 +1837,11 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1279,9 +1838,11 @@ struct ggml_tensor * llama_model_loader::create_tensor(
          }
  
          // skip unused tensors
@@ -203924,7 +203925,7 @@ index 43d001b4d..6178cc13e 100644
  
              size_data -= nbytes;
              n_created++;
-@@ -1377,7 +1937,10 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1377,7 +1938,10 @@ struct ggml_tensor * llama_model_loader::create_tensor(
          const buft_list_t * buft_list;
          switch (info.layer) {
              case LLM_TENSOR_LAYER_INPUT:
@@ -203936,7 +203937,7 @@ index 43d001b4d..6178cc13e 100644
                  break;
              case LLM_TENSOR_LAYER_OUTPUT:
                  buft_list = buft_list_output;
-@@ -1392,15 +1955,118 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1392,15 +1956,118 @@ struct ggml_tensor * llama_model_loader::create_tensor(
  
          ggml_backend_buffer_type_t buft = nullptr;
  
@@ -204059,7 +204060,7 @@ index 43d001b4d..6178cc13e 100644
                          if (use_mmap) {
                              static std::once_flag once;
                              std::call_once(once, [] {
-@@ -1420,6 +2086,40 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1420,6 +2087,40 @@ struct ggml_tensor * llama_model_loader::create_tensor(
              }
          }
  
@@ -204100,7 +204101,7 @@ index 43d001b4d..6178cc13e 100644
          if (!buft) {
              buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list);
              if (!buft) {
-@@ -1428,8 +2128,14 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1428,8 +2129,14 @@ struct ggml_tensor * llama_model_loader::create_tensor(
          }
  
          // avoid using a host buffer when using mmap
@@ -204116,7 +204117,7 @@ index 43d001b4d..6178cc13e 100644
              auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
              if (!cpu_dev) {
                  throw std::runtime_error("no CPU backend found");
-@@ -1455,7 +2161,12 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1455,7 +2162,12 @@ struct ggml_tensor * llama_model_loader::create_tensor(
      };
  
      if (files.empty()) {
@@ -204130,7 +204131,7 @@ index 43d001b4d..6178cc13e 100644
              return nullptr;
          }
          ggml_type type = GGML_TYPE_F32;
-@@ -1491,7 +2202,13 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1491,7 +2203,13 @@ struct ggml_tensor * llama_model_loader::create_tensor(
          ggml_set_name(&t_meta, tn.str().c_str());
  
          ggml_backend_buffer_type_t buft = buft_for_tensor(&t_meta);
@@ -204145,7 +204146,7 @@ index 43d001b4d..6178cc13e 100644
          ggml_context * ctx = ctx_for_buft(buft);
          ggml_tensor * ret = ggml_dup_tensor(ctx, &t_meta);
          ggml_set_name(ret, tn.str().c_str());
-@@ -1504,9 +2221,32 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1504,9 +2222,32 @@ struct ggml_tensor * llama_model_loader::create_tensor(
          return NULL;
      }
  
@@ -204180,7 +204181,7 @@ index 43d001b4d..6178cc13e 100644
      }
  
      ggml_tensor t_meta = *cur;
-@@ -1529,6 +2269,10 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1529,6 +2270,10 @@ struct ggml_tensor * llama_model_loader::create_tensor(
      if (buft == nullptr) {
          return nullptr;
      }
@@ -204191,7 +204192,7 @@ index 43d001b4d..6178cc13e 100644
  
      ggml_context * ctx = ctx_for_buft(buft);
  
-@@ -1595,9 +2339,24 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
+@@ -1595,9 +2340,24 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
      }
  }
  
@@ -204218,7 +204219,7 @@ index 43d001b4d..6178cc13e 100644
          mappings.reserve(files.size());
          mmaps_used.reserve(files.size());
          for (uint32_t idx = 0; idx < files.size(); idx++) {
-@@ -1614,11 +2373,14 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
+@@ -1614,11 +2374,14 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
                  }
              }
  
@@ -204235,7 +204236,7 @@ index 43d001b4d..6178cc13e 100644
              if (mlock_mmaps) {
                  std::unique_ptr<llama_mlock> mlock_mmap(new llama_mlock());
                  mlock_mmap->init(mapping->addr());
-@@ -1634,6 +2396,13 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
+@@ -1634,6 +2397,13 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
      }
  }
  
@@ -204249,7 +204250,7 @@ index 43d001b4d..6178cc13e 100644
  using mapping_ranges = std::vector<llama_model_loader::mapping_range>;
  
  // merge a list of [first, last) ranges into a sorted, non-overlapping list
-@@ -1751,10 +2520,21 @@ bool llama_model_loader::load_all_data(
+@@ -1751,10 +2521,21 @@ bool llama_model_loader::load_all_data(
      }
      GGML_ASSERT(size_data != 0 && "call init_mappings() first");
  
@@ -204273,7 +204274,7 @@ index 43d001b4d..6178cc13e 100644
      constexpr size_t n_buffers = 4;
  
      size_t alignment = 1;
-@@ -1762,8 +2542,17 @@ bool llama_model_loader::load_all_data(
+@@ -1762,8 +2543,17 @@ bool llama_model_loader::load_all_data(
          alignment = std::max(file->read_alignment(), alignment);
      }
  
@@ -204293,7 +204294,7 @@ index 43d001b4d..6178cc13e 100644
  
      std::vector<ggml_backend_buffer_t> host_buffers;
      std::vector<ggml_backend_event_t> events;
-@@ -1773,6 +2562,11 @@ bool llama_model_loader::load_all_data(
+@@ -1773,6 +2563,11 @@ bool llama_model_loader::load_all_data(
          if (use_mmap || check_tensors) {
              return nullptr;
          }
@@ -204305,7 +204306,7 @@ index 43d001b4d..6178cc13e 100644
          // When not using mmaped io use async uploads from pinned memory to GPU memory.
          // First determine if the backend supports the necessary features for async uploads.
          auto * buf = bufs.empty() ? nullptr : bufs[0];
-@@ -1789,6 +2583,21 @@ bool llama_model_loader::load_all_data(
+@@ -1789,6 +2584,21 @@ bool llama_model_loader::load_all_data(
              return nullptr;
          }
  
@@ -204327,7 +204328,7 @@ index 43d001b4d..6178cc13e 100644
          if (buft != ggml_backend_dev_buffer_type(dev)) {
              LLAMA_LOG_DEBUG("%s: buffer type %s is not the default buffer type for device %s for async uploads\n", func,
                  ggml_backend_buft_name(buft), ggml_backend_dev_name(dev));
-@@ -1804,6 +2613,21 @@ bool llama_model_loader::load_all_data(
+@@ -1804,6 +2614,21 @@ bool llama_model_loader::load_all_data(
          }
  
          auto * host_buft = ggml_backend_dev_host_buffer_type(dev);
@@ -204349,7 +204350,7 @@ index 43d001b4d..6178cc13e 100644
          if (!host_buft) {
              LLAMA_LOG_DEBUG("%s: no host buffer type found for device %s\n", func,
                  ggml_backend_dev_name(dev));
-@@ -1812,16 +2636,16 @@ bool llama_model_loader::load_all_data(
+@@ -1812,16 +2637,16 @@ bool llama_model_loader::load_all_data(
  
          // If the backend is supported, create pinned memory buffers and events for synchronisation.
          for (size_t idx = 0; idx < n_buffers; ++idx) {
@@ -204370,7 +204371,7 @@ index 43d001b4d..6178cc13e 100644
  
              auto * event = ggml_backend_event_new(dev);
              if (!event) {
-@@ -1871,6 +2695,8 @@ bool llama_model_loader::load_all_data(
+@@ -1871,6 +2696,8 @@ bool llama_model_loader::load_all_data(
      // staging buffer for non-host buffers without async uploads, reused because a fresh allocation per tensor page faults on every load
      // allocated from the CPU buffer type, which uses vm_allocate on Apple platforms, so freeing it returns its pages to the OS right away
      ggml_backend_buffer_ptr read_buf;
@@ -204379,7 +204380,7 @@ index 43d001b4d..6178cc13e 100644
      for (struct ggml_tensor * cur : tensors) {
          const auto * weight = get_weight(ggml_get_name(cur));
          if (weight == nullptr) {
-@@ -1886,7 +2712,20 @@ bool llama_model_loader::load_all_data(
+@@ -1886,7 +2713,20 @@ bool llama_model_loader::load_all_data(
  
          size_t n_size = ggml_nbytes(cur);
  
@@ -204401,7 +204402,7 @@ index 43d001b4d..6178cc13e 100644
  
          if (from_mapping) {
              const auto & mapping = mappings.at(weight->idx);
-@@ -1915,21 +2754,70 @@ bool llama_model_loader::load_all_data(
+@@ -1915,21 +2755,70 @@ bool llama_model_loader::load_all_data(
                  // locking a lazy tensor would fault all of it in, which is what lazy avoids
                  if (lmlocks && !lazy.has(cur)) {
                      const auto & lmlock = lmlocks->at(weight->idx);
@@ -204477,7 +204478,7 @@ index 43d001b4d..6178cc13e 100644
                  if (check_tensors) {
                      validation_result.emplace_back(std::async(std::launch::async, [cur, n_size] {
                          return std::make_pair(cur, ggml_validate_row_data(cur->type, cur->data, n_size));
-@@ -1998,16 +2886,36 @@ bool llama_model_loader::load_all_data(
+@@ -1998,16 +2887,36 @@ bool llama_model_loader::load_all_data(
                      const size_t buf_size       = read_size + align - 1;
  
                      // tensors come biggest-first: shrink the buffer when it gets too large, so peak memory stays close to one tensor
@@ -204522,7 +204523,7 @@ index 43d001b4d..6178cc13e 100644
                      file->seek(aligned_offset, SEEK_SET);
                      file->read_raw_unsafe(read_dst, read_size);
  
-@@ -2020,9 +2928,34 @@ bool llama_model_loader::load_all_data(
+@@ -2020,9 +2929,34 @@ bool llama_model_loader::load_all_data(
              }
          }
  
@@ -204557,7 +204558,7 @@ index 43d001b4d..6178cc13e 100644
      // free temporary resources used for async uploads
      for (auto * event : events) {
          ggml_backend_event_synchronize(event);
-@@ -2051,11 +2984,20 @@ bool llama_model_loader::load_all_data(
+@@ -2051,11 +2985,20 @@ bool llama_model_loader::load_all_data(
          // unmap offloaded tensors and metadata
          if (use_mmap) {
              for (uint32_t idx = 0; idx < mappings.size(); idx++) {

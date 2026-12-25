@@ -1154,7 +1154,7 @@ had it, plus `test-backend-ops` at the affected op (`MUL_MAT -p type_a=q5_K`, `F
 
 ## 19. Host-read transport (block 12) — which transport serves a per-expert host read
 
-**Unified PLE manager (block `0012`, r581):** `--load-mode` is the sole transport authority — `dio` = unbuffered, every other mode = buffered page-cache reads, unbounded mapped = the model mapping.  There is no adaptive `map -> file -> dio` ladder in the manager; the ladder and its rows below are the host-expert pool's.
+**Unified PLE manager (block `0012`, r581; amended r639, issue #650):** `--load-mode` is the sole transport authority — `dio` = unbuffered for bulk load and for a BOUNDED row pool (`--lazy-size N > 0`); an unbounded manager (default) uses buffered page-cache reads even under `dio`; every other mode = buffered page-cache reads, unbounded mapped = the model mapping.  There is no adaptive `map -> file -> dio` ladder in the manager; the ladder and its rows below are the host-expert pool's.
 
 | variable | default | class | what it does |
 |---|---|---|---|

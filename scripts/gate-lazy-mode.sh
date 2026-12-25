@@ -10,7 +10,8 @@
 #     on           --lazy-mode on                        unbounded mapped transport
 #     bounded      --lazy-mode on --lazy-size 64         bounded row pool (budget 67108864 B)
 #     buffered     --lazy-mode on --load-mode buffered   unbounded buffered manager
-#     dio          --lazy-mode on --load-mode dio        unbounded unbuffered manager
+#     dio          --lazy-mode on --load-mode dio        unbounded buffered manager (unbounded has no hard bound to defend)
+#     dio_bounded  --lazy-mode on --load-mode dio --lazy-size 64  bounded unbuffered manager (hard read bound)
 #     cap-decline  --lazy-mode on --lazy-size 200000     headroom decline -> unbounded mapped, warned
 #     precedence   LLAMA_LAZY_SIZE_MIB=200 + --lazy-size 64  CLI wins, budget 67108864 B
 #     noprefetch   LLAMA_PLE_NOPREFETCH=1 --lazy-mode on --lazy-size 64  prefetch/drop census 0, text same
@@ -118,6 +119,7 @@ run_model() {
         "bounded::--lazy-mode on --lazy-size 64" \
         "buffered::--lazy-mode on --load-mode buffered" \
         "dio::--lazy-mode on --load-mode dio" \
+        "dio_bounded::--lazy-mode on --load-mode dio --lazy-size 64" \
         "cap_decline::--lazy-mode on --lazy-size 200000" \
         "precedence:LLAMA_LAZY_SIZE_MIB=200:--lazy-mode on --lazy-size 64" \
         "noprefetch:LLAMA_PLE_NOPREFETCH=1:--lazy-mode on --lazy-size 64" \
@@ -129,7 +131,7 @@ run_model() {
         H[$tag]="$HASH"
     done
     # text identity against off
-    for tag in auto auto_below on bounded buffered dio cap_decline precedence noprefetch pageable; do
+    for tag in auto auto_below on bounded buffered dio dio_bounded cap_decline precedence noprefetch pageable; do
         hard
         if eq "${H[$tag]}" "${H[off]}"; then ok "$name text $tag == off"; else fail "$name text $tag != off (${H[$tag]} vs ${H[off]})"; fi
     done
@@ -143,7 +145,9 @@ run_model() {
     hard; if manager_line "$base/bounded" | grep -q 'bounded.*transport buffered'; then ok "$name bounded: bounded buffered"; else fail "$name bounded: loader line $(manager_line "$base/bounded")"; fi
     hard; if gt0 "$(census_val "$base/bounded" 4)"; then ok "$name bounded: prefetched > 0 (non-vacuous)"; else fail "$name bounded: prefetched=0 (vacuous)"; fi
     hard; if manager_line "$base/buffered" | grep -q 'unbounded, budget unbounded, transport buffered'; then ok "$name buffered: unbounded buffered"; else fail "$name buffered: $(manager_line "$base/buffered")"; fi
-    hard; if manager_line "$base/dio" | grep -q 'unbounded, budget unbounded, transport unbuffered'; then ok "$name dio: unbounded unbuffered"; else fail "$name dio: $(manager_line "$base/dio")"; fi
+    hard; if manager_line "$base/dio" | grep -q 'unbounded, budget unbounded, transport buffered'; then ok "$name dio: unbounded buffered (issue #650)"; else fail "$name dio: $(manager_line "$base/dio")"; fi
+    hard; if manager_line "$base/dio_bounded" | grep -q 'bounded.*transport unbuffered'; then ok "$name dio-bounded: bounded unbuffered"; else fail "$name dio_bounded: $(manager_line "$base/dio_bounded")"; fi
+    hard; if eq "$(census_val "$base/dio_bounded" 9)" "67108864"; then ok "$name dio-bounded: budget 67108864"; else fail "$name dio_bounded: budget $(census_val "$base/dio_bounded" 9)"; fi
     hard; if grep -q 'DECLINED.*exceeds 90% of available host memory' "$base/cap_decline/census.txt"; then ok "$name cap-decline: warned"; else fail "$name cap_decline: no headroom decline warning"; fi
     hard; if manager_line "$base/cap_decline" | grep -q 'unbounded, mapped transport'; then ok "$name cap-decline: fell back to unbounded mapped"; else fail "$name cap_decline: no unbounded mapped fallback"; fi
     hard; if eq "$(census_val "$base/precedence" 9)" "67108864"; then ok "$name precedence: CLI --lazy-size 64 wins over env 200"; else fail "$name precedence: budget $(census_val "$base/precedence" 9)"; fi
