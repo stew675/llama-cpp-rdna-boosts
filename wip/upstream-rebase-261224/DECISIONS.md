@@ -58,6 +58,13 @@ after the delivery server chat params, `--prompt-hints` (`LLAMA_ARG_PROMPT_HINTS
 delivery chat/CLI/server admission and tool-text protection kept, `check-gen-docs.sh` PASS, `test-chat`,
 `test-arg-parser`, `test-server-component` PASS.  No server scheduling site was displaced.
 
+**HOP-10 outcome (tree `f7b4958eb`, 2026-12-24).** `aa23e8815` server embeddings pool span API auto-merged across
+`llama-ext.h`, `llama-graph.h`, `server-common.{cpp,h}`, `server-context.cpp` and `server-task.h`; the delivery's
+admission/full-stop/parking sites were untouched (`gate-kv-admit.sh` PASS, `gate-park-idle-slots.sh` PASS), as was
+the `n_embd_out_impl` row-width contract (`gate-embeddings.sh` 4/4 PASS, `test-server-component` 83/587/0).  No
+scheduling site was displaced; the new `pool_groups`/`pool_unit` path itself is owed a targeted Python/unit arm
+(`TODO` #500).
+
 ### D407 — Sparse-tile FA / RDNA tuning
 
 The delivery keeps its sparse-tile FA gates and RDNA tuning (`TODO` #484).  This delta's FA commits
@@ -67,7 +74,14 @@ delivery FA instances preserved; measure only where an upstream hunk would repla
 **HOP-9 outcome (tree `b2f9ff421`, 2026-12-24).** `3829b077c` FA ncols2 trim unioned: upstream's
 `ncols2_max`/head-80 gap and trimmed f16-f16 TUs adopted; delivery's 48 typed-pair TUs keep every shape (generator
 trim gated to f16-f16; `preserve.py` FA instances 7742 unchanged), delivery's GQA16-WMMA/split-aware/RDNA4 rules
-kept; `FLASH_ATTN_EXT` 8041/8041 x3 and KLD `0.000000 / 100.000 %`.  `e4b54f391` soft-max sweep is HOP-10.
+kept; `FLASH_ATTN_EXT` 8041/8041 x3 and KLD `0.000000 / 100.000 %`.
+
+**HOP-10 outcome (tree `f7b4958eb`, 2026-12-24).** `e4b54f391` soft-max sweep fusion touched only the CPU
+backend (`ggml-cpu/ggml-cpu.c`, `ggml-cpu/ops.cpp`, plus two T5 f16-mask perf cases in
+`tests/test-backend-ops/attention.cpp`); no delivery CUDA FA/attention dispatch or instance was touched.
+`6530e17ae` Vulkan large-head cap only added an Adreno test case, unioned with the delivery mixed-K/V FA loop.
+`FLASH_ATTN_EXT` 8042/8042 x3, `SOFT_MAX` 241/241 x3, canonical prefill KLD `0.000000 / 100.000 %`, coherence
+`1c5d32ac537d`.  No delivery arm removed; D407 remains a record of the union.
 
 ---
 
@@ -163,3 +177,26 @@ upstream's APIs around them.  Run `gate-embeddings.sh`, server gates and `test-s
 with the delivery `n_embd_out_impl` row width and server admission/parking intact; `gate-embeddings.sh` PASS 4/4
 (Qwen4-35B-A3B Q8_0 width 2048 vs declared 8192, control 4B 2560), `test-server-component` 83/587/0.  No delivery
 mechanism was displaced; `aa23e8815` (HOP-10) remains the next touch of this area.
+
+**HOP-10 outcome (tree `f7b4958eb`, 2026-12-24).** `aa23e8815` (server embeddings pool span API) auto-merged;
+`send_embedding` still sizes rows from `llama_get_embeddings_n_embd()` with the declared-width fallback and the
+new `pool_groups` path reuses that `n_embd_out`, so the delivery row-width contract holds
+(`gate-embeddings.sh` PASS 4/4).  `LLAMA_MAX_POOL_SPANS` moved to `llama-ext.h`, `server-task.h` gained
+the `pool` span/groups fields, and delivery server admission/parking stayed intact (`gate-kv-admit.sh` PASS,
+`gate-park-idle-slots.sh` PASS).  No delivery mechanism displaced; targeted `pool_groups` validation filed as
+`TODO` #500.
+
+### HOP-10 outcome — `38eff1303` host-resident MoE mmap prefetch skip and open follow-ups (tree `f7b4958eb`, 2026-12-24)
+
+`38eff1303` (T-211) auto-merged in `src/llama-model.cpp`: the loader now scans `ml.ctx_map` for host-buffer
+`exps.weight` tensors and disables the whole-file startup mmap prefetch when MoE routed experts are host-resident,
+so cold experts are not faulted in before the cache initializes.  The delivery host-resident MoE / `-lme` /
+`--host-experts` placement and the loader's mmap/validation path are unchanged; `gate-host-pool.sh` 60/60 PASS
+and `gate-host-read-transport.sh` 30/30 PASS (`bcff534f778e`).  `gate-uma-experts.sh` is the APU GTT-store gate
+and could not run on discrete local gfx1201; `halo` is gfx1151 APU and is recorded as `TODO` #499.  All other
+HOP-10 commits auto-merged with delivery lines preserved (T-74 16 shared files, 0 new missing delivery lines;
+`preserve.py` PASS LOST 0).  No new maintainer ruling was needed for the carry; the final re-cut / `main` merge /
+release `r629` is an **OPEN approval gate** (`AGENTS.md` rules 12/13/14; tracked as `TODO` #497), not a D5xx
+implementation decision.  Additional forwarded issues: pre-existing gemma4 prune null-buffer abort in
+`test-llama-archs` (`TODO` #498, `LLAMA_KQ_MASK_DERIVED=0` passes 10/10; distinct from the known 3-GPU crash);
+`pool_groups` unit test (`TODO` #500).

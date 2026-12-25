@@ -21,7 +21,7 @@ versus the previous hop's tree, or `MOVED` + the gate that sanctioned it.  `re-c
 | **HOP-7** | `4ad6576f7..50f577f42` | 15 | `8477eea28` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-6 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `8041/8041` x3; MUL_MAT `3783/3783` x3; MUL_MAT_ID `1793/1793` x3; ARGSORT `105/105` 1+3 dev; CUMSUM `21/21` 1+3 dev; IM2COL `115/115` x3; width probe `RS=0` P=256/508 maxdiff 0; `check-gen-docs` PASS; `check-shlib-symbols` 16/16; gpu-faults clean; cross-arch fingon/halo PASS; evidence recorded on `8477eea28` | **DONE** 2026-12-24 |
 | **HOP-8** | `50f577f42..8fc662071` | 15 (+1 carry fixup `aef23b1f6`) | `7b1187dce` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-7 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `8041/8041` x3; MUL_MAT `3785/3785` x3; MUL_MAT_ID `1793/1793` x3; width probe `RS=0` P=256/508 maxdiff 0; `gate-glu-inplace` PASS; `gate-embeddings` PASS (4/4); `gate-host-pool` 60/60 PASS (tsplit fixed); `test-alloc`/`test-backend-sched` PASS; `test-chat`/`test-arg-parser`/`test-server-component` OK; `check-gen-docs` PASS; `check-shlib-symbols` 16/16; gpu-faults clean; cross-arch fingon/halo PASS; evidence recorded on `7b1187dce` | **DONE** 2026-12-24 |
 | **HOP-9** | `8fc662071..2227b5a97` | 14 (+1 carry fixup `7c67ccd36`) | `b2f9ff421` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-8 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `8041/8041` x3; MUL_MAT `3785/3785` x3; MUL_MAT_ID `1793/1793` x3; width probe `RS=0` P=256/508 maxdiff 0; `test-backend-sched`/`test-kv-cache` PASS; `test-chat`/`test-arg-parser`/`test-server-component` OK; `check-gen-docs` PASS; `check-shlib-symbols` 16/16; gpu-faults clean; cross-arch fingon/halo PASS; evidence recorded on `b2f9ff421` | **DONE** 2026-12-24 |
-| **HOP-10** | `2227b5a97..9c6a37dab` | 10 | – | – | – | – | – | – | **PENDING** (final re-cut) |
+| **HOP-10** | `2227b5a97..9c6a37dab` | 10 | `f7b4958eb` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-9 | – (no re-cut; final re-cut pending approval) | KLD `0.000000 / 100.000 %`; FA `8042/8042` x3; MUL_MAT `3785/3785` x3; MUL_MAT_ID `1793/1793` x3; SOFT_MAX `241/241` x3; width probe `RS=0` P=256/508 maxdiff 0; `gate-embeddings` 4/4; `gate-host-pool` 60/60; `gate-host-read-transport` 30/30; `gate-kv-admit` PASS; `gate-park-idle-slots` PASS; `test-backend-sched`/`test-kv-cache`/`test-alloc`/`test-unicode` PASS; `test-chat`/`test-arg-parser`/`test-server-component` OK; `check-gen-docs` PASS; `check-shlib-symbols` 16/16; gpu-faults clean; cross-arch fingon/halo PASS; evidence recorded on `f7b4958eb` | **DONE** 2026-12-24 (final re-cut/release awaiting maintainer approval) |
 
 ---
 
@@ -622,3 +622,74 @@ the block that last touches `common/arg.cpp`). Carry tip `d278188bb`, tree
   (10m34s), 9B Q8_0 1-GPU greedy `aa6691ba9089` == prior reference; `halo` (gfx1151) build rc 0 (11m07s),
   4B Q8_0 1-GPU greedy `1c5d32ac537d` == local gfx1201; both clean at `7e80773c7`; evidence recorded
   cross-arch-fingon/halo.
+
+---
+
+## HOP-10 — soft_max sweep fusion, host-resident MoE mmap prefetch skip, server embeddings pool span API (`2227b5a97..9c6a37dab`) — DONE 2026-12-24
+
+**Landed:** 10 upstream commits; carry tip `e28e73ca6f993679acecdb28617b81765d7a5f30`, tree
+`f7b4958ebb9bc15328dc0fa6a525715943ec60ee`.  No carry fixups; every commit of the range is on
+`rebase-261224/carry` with its `-x` trailer.
+
+**Conflicts and resolutions:**
+- **`6530e17ae` (Vulkan large-head scalar attention cap) — `tests/test-backend-ops/attention.cpp`:** union — kept
+  the delivery's mixed-K/V FA test loop (q8_0 K with q4_0/q5_1 V, GQA 4/6, nb 1/3/8/32) and appended upstream's
+  Adreno 830 partial-prefill case (`hsk=hsv=256, nh=2, nr23={4,1}, kv=9216, nb=55, F16/F16, {0,2,1,3}`).
+- **`e4b54f391` (fuse soft_max sweeps) — CPU backend only** (`ggml/src/ggml-cpu/ggml-cpu.c`,
+  `ggml/src/ggml-cpu/ops.cpp`, plus two T5 f16-mask perf cases in `attention.cpp`): auto-merged; no CUDA delivery
+  FA/attention dispatch or instances touched.  `SOFT_MAX` op matrix 241/241 x3; canonical prefill KLD unchanged.
+- **`38eff1303` (skip startup mmap prefetch when MoE experts are host-resident, T-211) — `src/llama-model.cpp`:**
+  auto-merged.  Added the `has_host_exps` scan over `ml.ctx_map` (`ggml_backend_buft_is_host` + `exps.weight`
+  name) and made `prefetch` false when a host-resident expert tensor is present; delivery host-resident MoE /
+  `-lme` / `--host-experts` placement, loader residency and mmap path kept.  `gate-host-pool.sh` 60/60;
+  `gate-host-read-transport.sh` 30 passed / 0 failed (mmap/buffered/dio/auto + mlock-hole, one text
+  `bcff534f778e`).  `gate-uma-experts.sh` is the APU GTT-store arm and was not run locally on discrete gfx1201;
+  follow-up on `halo` (gfx1151 APU) filed as `TODO` #499.
+- **`aa23e8815` (server embeddings pool span API, T-207 / D405 / D406 / D504):** auto-merged across
+  `src/llama-ext.h`, `src/llama-graph.h`, `tools/server/server-common.{cpp,h}`, `server-context.cpp`,
+  `server-task.h` and `tools/server/README.md`.  Delivery `n_embd_out_impl` row-width contract kept
+  (`send_embedding` still sizes rows from `llama_get_embeddings_n_embd()` with declared-width fallback, and the
+  new pool_groups path uses that same width); delivery server admission/full-stop/parking untouched;
+  `gate-embeddings.sh` PASS 4/4, `gate-kv-admit.sh` PASS, `gate-park-idle-slots.sh` PASS,
+  `test-server-component` 83/587/0.  New `pool_groups`/`pool_unit` API validation gap filed as `TODO` #500.
+- Other commits (`47bde17ba` webgpu cpy_tensor, `e859fd9f5` vocab/pre-tokenizer tests, `2dea8bdc5` Vulkan
+  device-local, `2f0d9de96` mtmd pixtral, `8d72c26b8` mtmd phonon, `9c6a37dab` Haiku build) auto-merged; delivery
+  lines preserved (`test-unicode` rc 0, `check-shlib-symbols` 16/16).
+
+**Guards and semantic checks:**
+- `preserve.py --before 2227b5a97 7e80773c7 --after 9c6a37dab HEAD` — **PASS** LOST 0 (FA 7742, files 1218,
+  options 23, defines 219, env 672; 24 pre-existing dead tile instances).
+- T-74: 16 shared files both sides touched; 0 new delivery `+` lines missing from the HOP-9 carry tree; all
+  upstream added lines present.  No conflict markers in any carried file.
+- build `~/bin/build-llama-rocm` (`all`) rc 0; `check-gen-docs.sh` PASS (arg.cpp untouched);
+  `check-shlib-symbols.sh` 16/16; no carry fixups needed.
+
+**Ladder (tree `f7b4958eb`):**
+- coherence `1c5d32ac537d` == HOP-9 (4B Q8_0 3-GPU tensor, seed 42, no `-lv`);
+- `gate-prefill-logits.sh` **PASS** `0.000000 / 100.000 %` (canonical 27B Q8_0);
+- `FLASH_ATTN_EXT` **8042/8042** x3; `MUL_MAT` **3785/3785** x3; `MUL_MAT_ID` **1793/1793** x3;
+  `SOFT_MAX` **241/241** x3 (incl. upstream T5 f16-mask perf cases);
+- `test-logits-width-probe RS=0` 4B Q8_0 **PASS** P=256 and P=508, worst maxdiff 0;
+- `gate-embeddings.sh` **PASS 4/4** (`EMBD_MODEL` Qwen4-35B-A3B Q8_0, `DEVICES=0,1`: 12 x 2048, one-token 2048,
+  mean 2048, control 4B 12 x 2560);
+- `gate-host-pool.sh` **60/60 PASS** (all arms text `83d058e8af9c`, tsplit/tsplitnosink build a real pool);
+- `gate-host-read-transport.sh` **30 passed, 0 failed** (all texts `bcff534f778e`);
+- `gate-kv-admit.sh` **PASS**; `gate-park-idle-slots.sh` **PASS** (park == lazyoff, 8 park / 6 unpark moves traced);
+- `test-backend-sched` rc 0 (3 devices); `test-kv-cache` rc 0; `test-arg-parser` OK; `test-chat` OK;
+  `test-server-component` 83 tests / 587 assertions / 0 failures; `test-alloc` rc 0; `test-unicode` rc 0;
+- `test-llama-archs` reaches only the known pre-existing `gemma4` abort (`llm_graph_input_gemma4_prune::set_input`
+  `full->buffer` host-mask assert); confirmed `LLAMA_KQ_MASK_DERIVED=0` makes `-a gemma4` pass 10/10 — pre-existing
+  re-entry of closed `TODO` #384 / `INVARIANTS.md` r485 item 4, distinct from any 3-GPU crash; newly filed `TODO` #498;
+- `check-gpu-faults.sh --since '2026-12-24 21:30:00'` clean; evidence recorded on tree `f7b4958eb` for coherence,
+  gate-prefill-logits, flash-attn-ext, test-backend-ops-mul-mat, test-backend-ops-mul-mat-id,
+  test-backend-ops-soft-max, test-logits-width-probe, gate-embeddings, gate-host-pool, gate-host-read-transport,
+  gate-kv-admit, gate-park-idle-slots, test-backend-sched, test-kv-cache, test-arg-parser, test-chat,
+  test-server-component, test-alloc, test-unicode, check-gen-docs, check-shlib-symbols, check-gpu-faults,
+  cross-arch-fingon, cross-arch-halo.
+- **Cross-arch (carry bundled and built on both boxes, tree `f7b4958eb`):** `fingon` (gfx1100) build rc 0, 9B Q8_0
+  1-GPU greedy `aa6691ba9089` == prior reference; `halo` (gfx1151 APU) build rc 0, 4B Q8_0 1-GPU greedy
+  `1c5d32ac537d` == local gfx1201; both clean at `e28e73ca6`; evidence recorded cross-arch-fingon/halo.
+
+**Next:** final re-cut and release are **pending explicit maintainer approval** (`AGENTS.md` rules 12/13/14).
+Campaign follow-ups filed in `TODO.md`: #497 final re-cut/release r629, #498 gemma4 prune null-buffer abort,
+#499 `gate-uma-experts.sh` on halo (gfx1151 APU), #500 `pool_groups` server unit test.

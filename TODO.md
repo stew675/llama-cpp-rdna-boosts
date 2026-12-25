@@ -31,7 +31,7 @@ still means the same subject after that item is closed and removed from this fil
 
 ## The open list
 
-**Next free handle: `#497`** — take this number for a new row and increment this line.  It is a bookmark, not an
+**Next free handle: `#501`** — take this number for a new row and increment this line.  It is a bookmark, not an
 item: it has no row and no detail section, and the number is a real handle the moment a row takes it.
 
 | # | subject | kind | status |
@@ -41,6 +41,10 @@ item: it has no row and no detail section, and the number is a real handle the m
 | **472** | native FP8 E4M3 for RDNA4: an FP8 weight type (`GGML_TYPE_F8_E4M3`) plus its WMMA GEMM, the activation staging, `GET_ROWS` and the HF conversion path | parked project (feature) (`wip/fp8-support/`) | **PARKED** — builds and is RDNA4-gated, gate 2 fails (0.69x Q8_0); nothing in `patches/` — §472 |
 | **495** | evaluate a lossy 8-bit wire for mixed-architecture all-reduce (`q8ce` equivalent for the `mixedce`/`multi-ar` mixed path) or record it as an accepted limitation | feature decision / mixed-arch all-reduce | **OPEN (deferred on mixed-pair hardware)** — reporter suggested enabling q8ce on multi-arch all-reduce; the mixed domain currently runs `multi-ar` or `mixedce` with bf16 (or `GGML_CUDA_AR_MIXED_CE_WIRE=fp32`), and `GGML_CUDA_ALLREDUCE` arms are refused there; assessment 2026-12-22: mixedce fallback cannot host q8 without new generic backend ops, a module-only q8 port needs mixed-pair validation; keep exact-wire for now, and develop/validate the module-side q8 wire later when the 7900 XTX (gfx1100) is moved into the single-R9700 box for a real mixed pair (not now) — §495 |
 | **496** | extend the r621 RDNA3.5 MXFP4/k-quant/FFN-activation optimizations to RDNA3 and RDNA4, using r621 as the guide | follow-up optimization sequence | **OPEN** — r621 landed the RDNA3.5-scoped exact dense k-quant INT8-WMMA path, routed MXFP4 exact path and fused FFN activation/Q8_1 cache; port and validate each layer on RDNA3_0/RDNA4 against each arch's OWN stock baseline first — §496 |
+| **497** | complete `upstream-rebase-261224` promotion: final re-cut, release r629, fork refresh, container verification | release / re-cut follow-up | **OPEN (awaiting maintainer approval)** — HOP-0..HOP-10 carried and gated at tree `f7b4958eb`; do not re-cut/merge/tag/push until approved — §497 |
+| **498** | pre-existing gemma4 prune `copy_mask` null-buffer abort in `test-llama-archs` (reachable via the derived-kq-mask path) | correctness / pre-existing issue | **OPEN** — `test-llama-archs -a gemma4` aborts at `gemma4.cpp:654`; `LLAMA_KQ_MASK_DERIVED=0` passes 10/10; re-entry of closed #384 / `INVARIANTS.md` r485 item 4; not the known 3-GPU crash — §498 |
+| **499** | validate `gate-uma-experts.sh` on `halo` (gfx1151 APU) for the HOP-10/loader-prefetch change | validation gap / hardware-specific | **OPEN (waiting on APU box)** — local gfx1201 is discrete; `38eff1303` skips startup mmap prefetch when MoE experts are host-resident; the GTT-store gate is the APU-specific arm — §499 |
+| **500** | validate the new server `pool_groups` / `pool_unit` embeddings API with the added Python unit test or an equivalent end-to-end arm | test coverage / server | **OPEN** — `aa23e8815` auto-merged; `gate-embeddings.sh` covers only the `n_embd_out_impl` row-width contract — §500 |
 
 **Two allocation mistakes are on the record, and both are left in place because renumbering would break the dated
 records** (the commit messages that cite them are immutable).  The r187-r189 sessions allocated `#190`-`#196` (and
@@ -275,6 +279,113 @@ needed or authorized by this item: fold each arch's changes into the existing la
 
 **Record.**  `TODO.md` #496 (filed on the maintainer's request 2026-12-24); r621 record `WORKLOG.md` 261224.001;
 `~/MXFP4.md` §8 and §11; `patches/README.md` 261224.001; `INVARIANTS.md` r621.
+
+---
+
+### 497. Complete `upstream-rebase-261224` promotion: final re-cut, release r629, fork refresh, container verification
+
+**What the row is.**  HOP-0 through HOP-10 of `wip/upstream-rebase-261224/` are DONE at carry tip
+`e28e73ca6f993679acecdb28617b81765d7a5f30`, tree `f7b4958ebb9bc15328dc0fa6a525715943ec60ee`, built on pinned
+upstream `9c6a37dab`.  The delivery release is still `v20-6a72ead81-r628` (base `6a72ead81`, tip `a2671bea9`);
+the campaign branch `rebase-261224` is not merged to `main`.  **Do not start the re-cut, merge, tag or push
+without explicit maintainer approval** (`AGENTS.md` rules 12/13/14; `PROCEDURE.md` §6).
+
+**If approved, the sequence is:**
+1. Final re-cut from pristine `9c6a37dab` into `rebase-261224/set`; `set` tree must equal carry tree
+   `f7b4958eb`.  Fold the documented carry fixups into their owning blocks: HOP-5 `4f6d051da`, `4583de793`,
+   `--prompt-hints`; HOP-2 `d278188bb` generated docs + HOP-5/HOP-6 generated-doc touches into the last OFFICIAL
+   block touching `common/arg.cpp` (never `0300`); HOP-8 `aef23b1f6`; HOP-9 `n_layer_weights`/`fit.cpp`/
+   `llama_model_n_layer_offload`; HOP-10 has no carry fixups.  Keep block count 21 default = 20 official
+   (`0000`-`0019`) + temporary `0300`; no block renumber/retirement without approval.
+2. Regenerate with `scripts/make-patches.sh`, `scripts/make-release.sh` (derive `.base`/`.tree`/`.tip`), then
+   `validate-set.sh`, `check-rung-file-sets.py`, `check-credit.sh`, `check-gen-docs.sh`,
+   `check-offline-tests.sh`, `check-windows-paths.sh`, `check-windows-portability.sh`,
+   `check-macro-brace-init.py`, numeric policy check (validate-set check 14).
+3. Release ladder on the final tree per `MANIFESTS.md`; next revision from numeric tag suffix (`r628` -> `r629`),
+   tag `v20-9c6a37dab-r629`, GitHub Release, personal fork refresh only (`rdna-boosts` on
+   `git@github.com:stew675/llama.cpp.git`), container verification after the radiance worker reports.
+4. Update records (`patches/README.md`, `MANIFESTS.md`/`BASELINE.md` headers, `WORKLOG.md`, campaign LEDGER/HANDOFF/
+   DECISIONS), merge `rebase-261224` to `main` as approved, and record every final-tree gate PASS with
+   `scripts/gate-evidence.sh`.
+
+**Re-entry/owner:** maintainer approval decides whether to proceed with the re-cut and release.
+
+**Record.**  `TODO.md` #497 (filed on the maintainer's request 2026-12-24); `WORKLOG.md` 261224.026;
+`wip/upstream-rebase-261224/{HANDOFF,LEDGER,DECISIONS}.md`.
+
+---
+
+### 498. Pre-existing gemma4 prune `copy_mask` null-buffer abort in `test-llama-archs`
+
+**What the row is.**  `test-llama-archs -a gemma4` (and the default `test-llama-archs` run, first at the gemma4
+fixture) aborts at `src/models/gemma4.cpp:654` in `llm_graph_input_gemma4_prune::set_input`:
+`GGML_ASSERT(full->buffer && ggml_backend_buffer_is_host(full->buffer))`.  `copy_mask` guards `out->buffer` but
+not `full->buffer`; the delivery's derived-kq-mask path can leave the packed mask unallocated when nothing else
+consumes it.  This is the exact re-entry condition of closed `TODO` #384 / `INVARIANTS.md` r485 item 4 (the r365
+co-batched Gemma4 shape no longer reproduced, but the null-buffer state does exist on this synthetic fixture).
+`LLAMA_KQ_MASK_DERIVED=0 ./build-rocm/bin/test-llama-archs -a gemma4` passes **10/10** on the HOP-10 tree,
+confirming the mechanism.
+
+**Why it is not the known 3-GPU crash.**  This is a CPU/fixture graph path (`test-llama-archs`, default CPU
+backend) and is a `full->buffer == nullptr` host-mask assert in an upstream-owned model file; it is not a
+3-GPU/multi-device split crash.  It has been reached in every hop of the rebase campaign, including HOP-0/r628.
+
+**Next action (requires a decision).**  Choose between: (a) guard `full->buffer` in `gemma4.cpp`'s `copy_mask` like
+upstream's `llm_graph_input_attn_kv_unified::set_input` (touches an upstream-owned/unowned file -> new re-base
+surface), (b) make the delivery's derived-kq-mask path allocate/keep the packed mask when gemma4's prune reader
+needs it, or (c) restrict the derived path for this shape (e.g. a named predicate/hook rather than changing the
+default).  Add the selected fix plus a `test-llama-archs -a gemma4` arm (and, if default changes, a KLD/text check
+per the usual prefill rule).
+
+**Re-entry:** every release's `test-llama-archs` run currently stops at gemma4; fix only with maintainer approval
+because `src/models/gemma4.cpp` is outside the delivery's owned block files (`INVARIANTS.md` r485 item 4).
+
+**Record.**  `TODO.md` #498 (filed on the maintainer's request 2026-12-24); `WORKLOG.md` 261224.026;
+`INVARIANTS.md` r485 item 4; closed `TODO` #384 (`archive/worklog/WORKLOG-20261211.md`).
+
+---
+
+### 499. Validate `gate-uma-experts.sh` on `halo` (gfx1151 APU) for the HOP-10/loader-prefetch change
+
+**What the row is.**  HOP-10 `38eff1303` skips startup mmap prefetch when MoE routed experts are host-resident
+(`has_host_exps` over host-buffer `exps.weight` tensors in `src/llama-model.cpp`).  On local gfx1201 (discrete)
+the applicable gates passed (`gate-host-pool.sh` 60/60, `gate-host-read-transport.sh` 30/30), but
+`gate-uma-experts.sh` is the APU GTT-store gate and its header says the discrete host pool is unreachable there.
+`halo` is a gfx1151 APU and is the correct validation box for the APU/GTT-store interaction with the new prefetch
+predicate.
+
+**Next action.**  On `halo` at the HOP-10 or final re-cut tree, run `gate-uma-experts.sh` with its required models
+(its default `MODEL` exists; the default `MODEL_LAZY` path is absent there — point `MODEL_LAZY` at the available
+Qwen4-35B-A3B UD-Q4_K_M shard or supply the expected file; `--quick`/`--no-ram` exist for a short pass, though the
+release claim should use the full gate).  Record the PASS against the final tree with `scripts/gate-evidence.sh`.
+If `38eff1303`'s prefetch skip changes any GTT-store behavior on the APU, fix in a follow-up with `gate-host-pool.sh`
+and `gate-prefill-logits.sh` as appropriate.
+
+**Re-entry:** an APU validation window on `halo` (`gfx1151`).
+
+**Record.**  `TODO.md` #499 (filed on the maintainer's request 2026-12-24); `WORKLOG.md` 261224.026;
+`wip/upstream-rebase-261224/LEDGER.md` HOP-10; `scripts/gate-uma-experts.sh` header.
+
+---
+
+### 500. Validate new server `pool_groups` / `pool_unit` embeddings API
+
+**What the row is.**  HOP-10 `aa23e8815` added the server embeddings pool span API (`pool_groups`, `pool_unit`,
+`tokens_byte_offsets`, `parse_pool_groups`, `LLAMA_MAX_POOL_SPANS`, `task.pool` span/groups, new
+`tools/server/tests/unit/test_embedding.py`).  It auto-merged with the delivery `n_embd_out_impl` row-width
+contract and server admission/parking kept (`gate-embeddings.sh` 4/4, `test-server-component` 83/587/0,
+`gate-kv-admit.sh` PASS, `gate-park-idle-slots.sh` PASS), but the new Python unit test / `pool_groups` HTTP path
+itself was not run in the HOP-10 ladder.
+
+**Next action.**  Run `tools/server/tests/unit/test_embedding.py` (with the server test harness / build path) or a
+targeted `/embedding` request exercising `pool_groups` with `token` and `byte` units, mean/cls/last pooling, the
+64-span cap and an invalid-range 400 on the final re-cut tree; record the result as evidence.  No delivery code
+change is expected unless the test exposes an interaction with the row-width or admission paths.
+
+**Re-entry:** final re-cut test run / any server embedding change.
+
+**Record.**  `TODO.md` #500 (filed on the maintainer's request 2026-12-24); `WORKLOG.md` 261224.026;
+`wip/upstream-rebase-261224/LEDGER.md` HOP-10.
 
 ---
 
