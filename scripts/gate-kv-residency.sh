@@ -52,6 +52,11 @@
 #     sstale_ref   `LLAMA_KV_STAGE=0`: the in-place spill reference (both requests)
 #     sstale_res   default (+ DEBUG/VERIFY): both requests must equal sstale_ref, the 2nd prompt really wrote
 #                  the spill, and the census must show staged N>0, faults 0, bad 0
+#   Window restore across the VRAM limit (r631, PR #634): a saved ~24k-token slot (`PROMPT_RESTORE`, 4B,
+#   `-c 32768 --kv-window 8192`, q8_0 KV) restored into a fresh windowed server while a ctypes HIP holder
+#   leaves only `RESTORE_RESERVE_MIB` (64) MiB free.  Before r631 `state_read_data` wrote every restored
+#   cell into new VRAM (14 refused writes here); the restored prefix must serve as a cache hit and equal a
+#   no-window fresh prefill (`rref`/`rrestore`, `RESTORE_PORT` 8099).
 #   MODEL_STAGE_SERVER (default the reporter's Qwen3.8-27B IQ3_S) is used so the decode stage engages at this
 #   depth; on gfx1100-1103 the stage-reachability pin below applies to these arms too.
 #   On RDNA3_0 (gfx1100-1103) the stage is unreachable with the default env: decode uses the TILE kernel
@@ -160,6 +165,13 @@
 #                arms; the reporter's model, whose decode stage engages at ~10k tokens)
 #   SSTALE_PORT  the port the two-request stage arms' llama-server listens on (default 8098)
 #   PROMPT_STAGE default: prompts/long-context-70k.txt (the stage arms need a depth past the 4 MiB map unit)
+#   PROMPT_RESTORE default: prompts/long-context-70k.txt sliced to 100000 B by the window-restore arms
+#                (the slice is ~24k tokens on the 4B, so a 32k context holds it and the 8192-cell window
+#                is crossed by ~3x; the restore arm's saved state is ~583 MiB under KEEPOUT)
+#   RESTORE_RESERVE_MIB default 64: free VRAM the holder leaves for the restore arm.  The pre-fix build maps
+#                the whole restored extent in VRAM (~137 MiB beyond the committed window) and is refused;
+#                the fixed build slides the window first and needs no new VRAM.
+#   RESTORE_PORT default 8099
 #   MODEL_POOL   default: /llm/models/Qwen3.8/Flash-Next/GSQ-IQ3_XXS/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
 #   DRAFT_POOL   default: its mtp-...-shared-Q8_0.gguf sidecar (the same directory)
 #   PROMPT_WIN   default: prompts/prose-rdna-boosts.txt   (5 246 tokens: must stay BELOW W=8192)
@@ -216,6 +228,7 @@
 set -uo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+. "$REPO_DIR/scripts/rocmlib.sh"
 LLAMA_CLI="${LLAMA_CLI:-$HOME/llama.cpp/build-rocm/bin/llama-cli}"
 LLAMA_SERVER="${LLAMA_SERVER:-$(dirname "$LLAMA_CLI")/llama-server}"
 LLAMA_FIT="${LLAMA_FIT:-$(dirname "$LLAMA_CLI")/llama-fit-params}"
@@ -226,6 +239,7 @@ MODEL_POOL="${MODEL_POOL:-/llm/models/Qwen3.8/Flash-Next/GSQ-IQ3_XXS/Qwen3.8-Fla
 DRAFT_POOL="${DRAFT_POOL:-$(dirname "$MODEL_POOL")/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf}"
 PROMPT_WIN="${PROMPT_WIN:-$REPO_DIR/prompts/prose-rdna-boosts.txt}"
 PROMPT_STAGE="${PROMPT_STAGE:-$REPO_DIR/prompts/long-context-70k.txt}"
+PROMPT_RESTORE="${PROMPT_RESTORE:-$REPO_DIR/prompts/long-context-70k.txt}"
 PROMPT_POOL="${PROMPT_POOL:-$REPO_DIR/prompts/kld-corpus-35b-in-domain.txt}"
 NGEN="${NGEN:-64}"
 CTX_WIN="${CTX_WIN:-16384}"
@@ -265,6 +279,7 @@ if [ "$DO_WINDOW" = 1 ]; then
     [ -f "$MODEL_STAGE" ]  || { echo "error: no stage model at $MODEL_STAGE (set MODEL_STAGE)" >&2; exit 2; }
     [ -f "$MODEL_STAGE_SERVER" ] || { echo "error: no two-request stage model at $MODEL_STAGE_SERVER (set MODEL_STAGE_SERVER)" >&2; exit 2; }
     [ -f "$PROMPT_STAGE" ] || { echo "error: no stage prompt at $PROMPT_STAGE" >&2; exit 2; }
+    [ -f "$PROMPT_RESTORE" ] || { echo "error: no restore prompt at $PROMPT_RESTORE" >&2; exit 2; }
 fi
 if [ "$DO_POOL" = 1 ] || [ "$DO_MULTI" = 1 ]; then
     [ -f "$MODEL_POOL" ]  || { echo "error: no model at $MODEL_POOL" >&2; exit 2; }
@@ -641,6 +656,178 @@ else
     esac
 fi
 
+# ===== window restore across the VRAM limit (r631, PR #634) =============================================
+# A slot restore (`state_read_data`) writes a saved sequence whose extent is far past the resident window.
+# Before r631 the spill boundary was only advanced by a batch's apply(), so the restore wrote every restored
+# cell into new VRAM: at the VRAM limit `grow_for` refuses those writes (a GPU fault guard) and the restored
+# sequence continues with cells unwritten.  The arm saves a ~24k-token slot in one server, restores it in a
+# fresh one while a holder leaves only RESTORE_RESERVE_MIB of VRAM free, and requires zero refused writes plus
+# the restored prefix to answer byte-identically to a no-window reference.  The holder is a tiny ctypes HIP
+# process (the same allocation pressure the reporter's two deep slots create on a full card).
+restore_holder_py() {
+    cat > "$KEEPOUT/vram_hold.py" <<'PY'
+import ctypes, os, sys, time
+reserve_mib = int(sys.argv[1])
+libdir = os.environ.get("ROCM_HIP_LIB", "")
+cands = []
+if libdir:
+    cands.append(os.path.join(libdir, "libamdhip64.so"))
+cands += ["libamdhip64.so", "/opt/rocm-10.2.0-gfx120X/lib/libamdhip64.so",
+          "/opt/rocm-10.1.0-gfx120X/lib/libamdhip64.so"]
+lib = None
+for c in cands:
+    try:
+        lib = ctypes.CDLL(c)
+        break
+    except OSError:
+        pass
+if lib is None:
+    print("HOLD_FAIL no libamdhip64"); sys.exit(2)
+if lib.hipInit(0) != 0 or lib.hipSetDevice(0) != 0:
+    print("HOLD_FAIL init"); sys.exit(2)
+free = ctypes.c_size_t(); total = ctypes.c_size_t()
+if lib.hipMemGetInfo(ctypes.byref(free), ctypes.byref(total)) != 0:
+    print("HOLD_FAIL info"); sys.exit(2)
+free_mib = free.value // (1024*1024)
+want_mib = max(0, free_mib - reserve_mib)
+ptr = ctypes.c_void_p()
+rc = lib.hipMalloc(ctypes.byref(ptr), ctypes.c_size_t(want_mib * 1024 * 1024))
+if rc != 0 or want_mib == 0:
+    print("HOLD_FAIL malloc rc=%d want=%d free=%d" % (rc, want_mib, free_mib)); sys.exit(1)
+lib.hipMemset(ptr, ctypes.c_int(0), ctypes.c_size_t(want_mib * 1024 * 1024))
+print("HOLD free_mib=%d held_mib=%d" % (free_mib, want_mib), flush=True)
+time.sleep(7200)
+PY
+}
+restore_holder_start() {   # restore_holder_start <out>
+    local out="$1"
+    HIP_VISIBLE_DEVICES="${RUN_DEVS:-0}" ROCM_HIP_LIB="$(rocm_libdir "$LLAMA_SERVER")" \
+        setsid timeout 900 python3 "$KEEPOUT/vram_hold.py" "${RESTORE_RESERVE_MIB:-64}" >"$out" 2>&1 &
+    echo $!
+}
+restore_server_start() {   # restore_server_start <log> <slotdir> <extra...>
+    local log="$1" slots="$2"
+    shift 2
+    HIP_VISIBLE_DEVICES="${RUN_DEVS:-0}" ROCBLAS_USE_HIPBLASLT=0 MOE_EXPERT_HEATMAP=load \
+        setsid timeout 900 "$LLAMA_SERVER" \
+        -m "$MODEL_WIN" -ngl 99 -fit off -c 32768 --kv-window 8192 \
+        -ctk q8_0 -ctv q8_0 -fa on -b 2048 -ub 512 -np 1 --cache-ram 0 \
+        --slot-save-path "$slots" --port "${RESTORE_PORT:-8099}" --host 127.0.0.1 -lv 4 "$@" >"$log" 2>&1 &
+    echo $!
+}
+restore_wait_ready() {
+    local i
+    for i in $(seq 1 180); do
+        curl -sf -m 2 "http://127.0.0.1:${RESTORE_PORT:-8099}/health" >/dev/null 2>&1 && return 0
+        sleep 1
+    done
+    return 1
+}
+restore_stop() {   # restore_stop <pid>
+    local pid="$1" worker i
+    worker=$(pgrep -P "$pid" | head -1)
+    if [ -n "$worker" ]; then kill -TERM "$worker" 2>/dev/null; else kill -TERM -"$pid" 2>/dev/null; fi
+    for i in $(seq 1 20); do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
+    kill -TERM -"$pid" 2>/dev/null
+    for i in $(seq 1 10); do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
+    kill -9 -"$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+}
+restore_req_prompt() {   # restore_req_prompt <port> <path> <suffix|none|warm> <out>
+    python3 - "$1" "$2" "$3" "$4" <<'PY'
+import hashlib, json, sys, urllib.request
+port, path, suffix, out = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+prompt = open(path, encoding="utf-8").read()
+if suffix == "warm":
+    prompt = "The capital of France is"
+elif suffix != "none":
+    prompt = prompt + open(suffix, encoding="utf-8").read()
+payload = {"prompt": prompt, "n_predict": 16 if suffix != "warm" else 1, "temperature": 0,
+           "top_k": 1, "cache_prompt": suffix != "warm", "id_slot": 0}
+req = urllib.request.Request("http://127.0.0.1:%s/completion" % port,
+        data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"})
+r = json.load(urllib.request.urlopen(req, timeout=900))
+line = "prompt_n=%d sha=%s content=%s" % (
+        r["timings"]["prompt_n"], hashlib.sha256(r["content"].encode()).hexdigest()[:12],
+        json.dumps(r["content"][:120]))
+open(out, "w", encoding="utf-8").write(line + "\n")
+print(line)
+PY
+}
+restore_req_action() {   # restore_req_action <port> <path> <filename> <out>
+    python3 - "$1" "$2" "$3" "$4" <<'PY'
+import json, sys, urllib.request
+port, path, fn, out = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+payload = {"filename": fn} if fn else {}
+req = urllib.request.Request("http://127.0.0.1:%s%s" % (port, path),
+        data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"})
+r = json.load(urllib.request.urlopen(req, timeout=900))
+open(out, "w", encoding="utf-8").write(json.dumps(r) + "\n")
+print(json.dumps(r)[:300])
+PY
+}
+restore_arm() {
+    local slots="$KEEPOUT/restore-slots"
+    local prompt="$KEEPOUT/pr634-prompt.txt"
+    local suffix="$KEEPOUT/pr634-suffix.txt"
+    local port="${RESTORE_PORT:-8099}"
+    mkdir -p "$slots"
+    rm -f "$slots/state.bin"
+    head -c 100000 "$PROMPT_RESTORE" > "$prompt"
+    printf '\n\nQuestion: What is the first article about? Reply in one short sentence.' > "$suffix"
+
+    if [ "$REUSE" = 1 ]; then
+        [ -s "$KEEPOUT/rrestore.out" ] || { fail "rrestore: no result to re-grade"; return 1; }
+        return 0
+    fi
+    if curl -sf -m 2 "http://127.0.0.1:$port/health" >/dev/null 2>&1; then
+        fail "rrestore: port $port already answers -- another server is running"; return 1
+    fi
+    restore_holder_py
+    : > "$KEEPOUT/rrestore.err"; : > "$KEEPOUT/rrestore-save.err"
+
+    # reference: the same long prompt + suffix in a fresh no-window server (greedy 16 tokens)
+    local rpid
+    rpid=$(restore_server_start "$KEEPOUT/rref.err" "$slots" --kv-window 0)
+    restore_wait_ready || { restore_stop "$rpid"; fail "rref: server did not come up"; return 1; }
+    restore_req_prompt "$port" "$prompt" "$suffix" "$KEEPOUT/rref.out" >/dev/null || {
+        restore_stop "$rpid"; fail "rref: /completion failed"; return 1; }
+    restore_stop "$rpid"
+
+    # save the long prompt's state from a windowed server
+    rpid=$(restore_server_start "$KEEPOUT/rrestore-save.err" "$slots")
+    restore_wait_ready || { restore_stop "$rpid"; fail "rrestore: save server did not come up"; return 1; }
+    restore_req_prompt "$port" "$prompt" "none" "$KEEPOUT/rrestore-save.out" >/dev/null || {
+        restore_stop "$rpid"; fail "rrestore: save prompt failed"; return 1; }
+    restore_req_action "$port" "/slots/0?action=save" "state.bin" "$KEEPOUT/rrestore-save-act.json" >/dev/null || {
+        restore_stop "$rpid"; fail "rrestore: slot save failed"; return 1; }
+    restore_stop "$rpid"
+
+    # fresh windowed server, warmed so compute buffers exist, then restore under VRAM pressure
+    rpid=$(restore_server_start "$KEEPOUT/rrestore.err" "$slots")
+    restore_wait_ready || { restore_stop "$rpid"; fail "rrestore: restore server did not come up"; return 1; }
+    restore_req_prompt "$port" "$prompt" "warm" "$KEEPOUT/rrestore-warm.out" >/dev/null || {
+        restore_stop "$rpid"; fail "rrestore: warmup failed"; return 1; }
+    restore_req_action "$port" "/slots/0?action=erase" "" "$KEEPOUT/rrestore-erase.json" >/dev/null || true
+
+    local hold_out="$KEEPOUT/rrestore-hold.out" hpid i
+    hpid=$(restore_holder_start "$hold_out")
+    for i in $(seq 1 60); do grep -q '^HOLD' "$hold_out" 2>/dev/null && break; sleep 0.5; done
+
+    local rr=0
+    restore_req_action "$port" "/slots/0?action=restore" "state.bin" "$KEEPOUT/rrestore-act.json" >/dev/null || rr=1
+    if [ "$rr" = 0 ]; then
+        restore_req_prompt "$port" "$prompt" "$suffix" "$KEEPOUT/rrestore.out" >/dev/null || rr=1
+    fi
+    kill -TERM -"$hpid" 2>/dev/null
+    kill -TERM "$hpid" 2>/dev/null
+    wait "$hpid" 2>/dev/null
+    restore_stop "$rpid"
+    if [ "$rr" != 0 ]; then
+        fail "rrestore: restore or post-restore request failed (see $KEEPOUT/rrestore.err)"; return 1
+    fi
+    return 0
+}
+
 # ===== the window ========================================================================================
 if [ "$DO_WINDOW" = 1 ]; then
     echo "-- window arms (4B, -c $CTX_WIN f16 KV, a $NGEN-token run below W=8192)"
@@ -699,6 +886,36 @@ if [ "$DO_WINDOW" = 1 ]; then
     # has no such excuse (r217).
     info "window prompt rate (info, not asserted): wref $(prompt_ts wref) / wres $(prompt_ts wres) / wspill $(prompt_ts wspill) t/s"
 fi
+
+    # window restore across the VRAM limit (r631, PR #634)
+    echo "-- window restore arms (4B, -c 32768, --kv-window 8192, q8_0 KV, a ~24k-token slot restore under ${RESTORE_RESERVE_MIB:-64} MiB free VRAM)"
+    restore_arm
+    HREF_R=$(sed -nE 's/.*sha=([0-9a-f]+).*/\1/p' "$KEEPOUT/rref.out" 2>/dev/null)
+    HRES_R=$(sed -nE 's/.*sha=([0-9a-f]+).*/\1/p' "$KEEPOUT/rrestore.out" 2>/dev/null)
+    TOK_REF=$(sed -nE 's/prompt_n=([0-9]+).*/\1/p' "$KEEPOUT/rref.out" 2>/dev/null)
+    TOK_RES=$(sed -nE 's/prompt_n=([0-9]+).*/\1/p' "$KEEPOUT/rrestore.out" 2>/dev/null)
+    HOLD_MIB=$(sed -nE 's/.*held_mib=([0-9]+).*/\1/p' "$KEEPOUT/rrestore-hold.out" 2>/dev/null)
+    N_RESTORED=$(sed -nE 's/.*"n_restored": *([0-9]+).*/\1/p' "$KEEPOUT/rrestore-act.json" 2>/dev/null)
+    info "restore arm: held ${HOLD_MIB:-0} MiB | restored ${N_RESTORED:-0} tokens | ref ${TOK_REF:-?} tok $HREF_R | restored ${TOK_RES:-?} tok $HRES_R"
+    [ -n "${HOLD_MIB:-}" ] && [ "${HOLD_MIB:-0}" -ge 1024 ] 2>/dev/null \
+        && pass "the restore arm really filled the card (holder held ${HOLD_MIB} MiB)" \
+        || fail "the restore arm's VRAM holder held '${HOLD_MIB:-0}' MiB (< 1024): the pressure arm is vacuous"
+    [ -n "${N_RESTORED:-}" ] && [ "${N_RESTORED:-0}" -ge 16384 ] 2>/dev/null \
+        && pass "the restored state crosses the 8192-cell window (${N_RESTORED} tokens restored)" \
+        || fail "the restored state is '${N_RESTORED:-0}' tokens (want >= 16384, past the 8192-cell window)"
+    [ "$(count rrestore 'WINDOWED KV ENABLED')" = 1 ] && pass "rrestore enabled the window once" \
+        || fail "rrestore 'WINDOWED KV ENABLED' count = $(count rrestore 'WINDOWED KV ENABLED') (want 1)"
+    [ "$(count rrestore 'refusing the access')" = 0 ] && [ "$(count rrestore 'could not be committed')" = 0 ] \
+        && [ "$(count rrestore 'outside the KV region')" = 0 ] && [ "$(count rrestore 'refusing to flip')" = 0 ] \
+        && pass "rrestore restored the state under ${RESTORE_RESERVE_MIB:-64} MiB free VRAM with 0 refused writes" \
+        || fail "rrestore logged refused writes at the VRAM limit: $(count rrestore 'refusing the access') refused, $(count rrestore 'could not be committed') map failures (see $KEEPOUT/rrestore.err)"
+    [ -n "${TOK_REF:-}" ] && [ "${TOK_REF:-0}" -ge 16384 ] 2>/dev/null \
+        && [ -n "${TOK_RES:-}" ] && [ "${TOK_RES:-999999}" -le 512 ] 2>/dev/null \
+        && pass "the restored slot served the prompt as a cache hit (ref ${TOK_REF} prompt tokens, restored request evaluated only ${TOK_RES})" \
+        || fail "restored slot did not reuse the restored state (ref prompt_n ${TOK_REF:-?}, restored prompt_n ${TOK_RES:-?})"
+    [ -n "$HREF_R" ] && [ "$HREF_R" = "$HRES_R" ] \
+        && pass "rrestore text == rref ($HREF_R): the restored KV is byte-equivalent to a fresh prefill" \
+        || fail "rrestore text != rref: '$HRES_R' vs '$HREF_R'"
 
 # ===== the stage (block 0014: the window's spilled-prefix fill) ===========================================
 if [ "$DO_WINDOW" = 1 ]; then
