@@ -44,6 +44,16 @@
 #                   engine line and `staged N of M` with N > 0, and the text must equal sref
 #     ship          `LLAMA_KV_STAGE_HSA=0`: restores the HIP `copy_stream()` fill path; no HSA line, the
 #                   stage still stages N > 0, and the text must equal sref (the kill switch is real)
+#   Stage across TWO REQUESTS (r630, issue #635): a second long prompt re-prefills cells the previous request
+#   left spilled, and the stage mirror must not serve the previous request's bytes.  The first request leaves
+#   the spill boundary at ~8 MiB; the second prompt overwrites the spilled cells and asks a question whose
+#   answer differs between the two prompts.  A stale mirror answers the first prompt's code (the pre-fix
+#   behaviour).  One llama-server per arm, two /completion POSTs with `cache_prompt: false`:
+#     sstale_ref   `LLAMA_KV_STAGE=0`: the in-place spill reference (both requests)
+#     sstale_res   default (+ DEBUG/VERIFY): both requests must equal sstale_ref, the 2nd prompt really wrote
+#                  the spill, and the census must show staged N>0, faults 0, bad 0
+#   MODEL_STAGE_SERVER (default the reporter's Qwen3.8-27B IQ3_S) is used so the decode stage engages at this
+#   depth; on gfx1100-1103 the stage-reachability pin below applies to these arms too.
 #   On RDNA3_0 (gfx1100-1103) the stage is unreachable with the default env: decode uses the TILE kernel
 #   (which ignores the overlapped stage) and prefill uses MMA_F16 with an F16 arena copy (`use_native=false`,
 #   `prefill_stages = !RDNA3_5`).  The three stage arms therefore pin the existing cap
@@ -146,6 +156,9 @@
 #   LLAMA_FIT    binary for the placement-hint arms (default: llama-fit-params beside LLAMA_CLI)
 #   MODEL_WIN    default: /llm/models/Qwen3.5/4B/Q8_0/Qwen3.5-4B-Q8_0.gguf
 #   MODEL_STAGE  default: /llm/models/Qwen3.6/35B-A3B/Q4_K_M/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf (the stage arms)
+#   MODEL_STAGE_SERVER default: /llm/models/Qwen3.8/27B/IQ3_S/Qwen3.8-27B-UD-IQ3_S.gguf (the two-request stage
+#                arms; the reporter's model, whose decode stage engages at ~10k tokens)
+#   SSTALE_PORT  the port the two-request stage arms' llama-server listens on (default 8098)
 #   PROMPT_STAGE default: prompts/long-context-70k.txt (the stage arms need a depth past the 4 MiB map unit)
 #   MODEL_POOL   default: /llm/models/Qwen3.8/Flash-Next/GSQ-IQ3_XXS/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
 #   DRAFT_POOL   default: its mtp-...-shared-Q8_0.gguf sidecar (the same directory)
@@ -208,6 +221,7 @@ LLAMA_SERVER="${LLAMA_SERVER:-$(dirname "$LLAMA_CLI")/llama-server}"
 LLAMA_FIT="${LLAMA_FIT:-$(dirname "$LLAMA_CLI")/llama-fit-params}"
 MODEL_WIN="${MODEL_WIN:-/llm/models/Qwen3.5/4B/Q8_0/Qwen3.5-4B-Q8_0.gguf}"
 MODEL_STAGE="${MODEL_STAGE:-/llm/models/Qwen3.6/35B-A3B/Q4_K_M/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf}"
+MODEL_STAGE_SERVER="${MODEL_STAGE_SERVER:-/llm/models/Qwen3.8/27B/IQ3_S/Qwen3.8-27B-UD-IQ3_S.gguf}"
 MODEL_POOL="${MODEL_POOL:-/llm/models/Qwen3.8/Flash-Next/GSQ-IQ3_XXS/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf}"
 DRAFT_POOL="${DRAFT_POOL:-$(dirname "$MODEL_POOL")/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf}"
 PROMPT_WIN="${PROMPT_WIN:-$REPO_DIR/prompts/prose-rdna-boosts.txt}"
@@ -249,7 +263,8 @@ GATE_SINCE_TS="$(date -d '-1 second' '+%Y-%m-%d %H:%M:%S' 2>/dev/null || true)"
 [ -f "$PROMPT_WIN" ]     || { echo "error: no prompt at $PROMPT_WIN" >&2; exit 2; }
 if [ "$DO_WINDOW" = 1 ]; then
     [ -f "$MODEL_STAGE" ]  || { echo "error: no stage model at $MODEL_STAGE (set MODEL_STAGE)" >&2; exit 2; }
-    [ -f "$PROMPT_STAGE" ] || { echo "error: no stage prompt at $PROMPT_STAGE (set PROMPT_STAGE)" >&2; exit 2; }
+    [ -f "$MODEL_STAGE_SERVER" ] || { echo "error: no two-request stage model at $MODEL_STAGE_SERVER (set MODEL_STAGE_SERVER)" >&2; exit 2; }
+    [ -f "$PROMPT_STAGE" ] || { echo "error: no stage prompt at $PROMPT_STAGE" >&2; exit 2; }
 fi
 if [ "$DO_POOL" = 1 ] || [ "$DO_MULTI" = 1 ]; then
     [ -f "$MODEL_POOL" ]  || { echo "error: no model at $MODEL_POOL" >&2; exit 2; }
@@ -390,6 +405,78 @@ PY
 pstale_line() { sed -n "${2}p" "$KEEPOUT/$1.out" 2>/dev/null; }
 pstale_hash() { pstale_line "$1" "$2" | sed -nE 's/.*sha=//p'; }
 pstale_tok()  { pstale_line "$1" "$2" | sed -nE 's/prompt_n=([0-9]+).*/\1/p'; }
+
+# sstale_prompt <path> <seed> <secret>: two distinct ~10k-token prompts with a secret near the start and a
+# question at the end.  The second prompt overwrites cells the first left spilled; the stale-mirror answer
+# names the first prompt's secret.
+sstale_prompt() {
+    python3 - "$1" "$2" "$3" <<'PY'
+import random, sys
+out, seed, secret = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+R = random.Random(seed)
+A = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango".split()
+B = "measured observed recorded reported logged flagged checked verified inspected calibrated tested".split()
+C = "north south east west upper lower inner outer primary secondary spare auxiliary".split()
+lines = ["Note: the code for the lighthouse is %s. Remember it." % secret]
+for i in range(260):
+    lines.append("Entry %d: the %s %s at station %d was %s by crew %d on day %d, reading %.2f." % (
+        i, R.choice(C), R.choice(A), R.randrange(9000), R.choice(B), R.randrange(97),
+        R.randrange(365), R.random()*500))
+lines.append("Question: what is the code for the lighthouse? Reply with only the code.")
+open(out, "w", encoding="utf-8").write("\n".join(lines) + "\n")
+PY
+}
+# sstale_arm <arm> [VAR=VAL ...]: one llama-server, the two distinct prompts, graceful stop with the worker
+# signalled once so the KV stage teardown census is printed (the launcher forks the worker; a group TERM can
+# reach it twice and skip the destructor).
+sstale_arm() {
+    local arm=$1
+    shift
+    local out="$KEEPOUT/$arm.out" err="$KEEPOUT/$arm.err"
+    if [ "$REUSE" = 1 ]; then
+        [ -s "$out" ] || { fail "$arm: no result to re-grade at $out"; return 1; }
+        return 0
+    fi
+    local port="${SSTALE_PORT:-8098}"
+    if curl -sf -m 2 "http://127.0.0.1:$port/health" >/dev/null 2>&1; then
+        fail "$arm: port $port already answers -- another server is running"; return 1
+    fi
+    : > "$out"
+    HIP_VISIBLE_DEVICES="${RUN_DEVS:-0}" ROCBLAS_USE_HIPBLASLT=0 MOE_EXPERT_HEATMAP=load \
+        env "$@" setsid timeout 2400 "$LLAMA_SERVER" \
+        -m "$MODEL_STAGE_SERVER" -ngl 99 -fit off -c 32768 --kv-window 2048 \
+        -ctk q8_0 -ctv q8_0 -fa on -b 2048 -ub 512 -lv 4 \
+        --port "$port" --host 127.0.0.1 >"$err" 2>&1 &
+    local pid=$!
+    local ready=0 i
+    for i in $(seq 1 300); do
+        curl -sf -m 2 "http://127.0.0.1:$port/health" >/dev/null 2>&1 && { ready=1; break; }
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 2
+    done
+    if [ "$ready" != 1 ]; then
+        kill -TERM -"$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+        fail "$arm: llama-server never became ready (see $err)"; return 1
+    fi
+    local rc=0
+    for p in "$KEEPOUT/sstale-p1.txt" "$KEEPOUT/sstale-p2.txt"; do
+        pstale_req "$port" "$p" >>"$out" 2>>"$err" || rc=1
+    done
+    local worker
+    worker=$(pgrep -P "$pid" | head -1)
+    if [ -n "$worker" ]; then
+        kill -TERM "$worker" 2>/dev/null
+    else
+        kill -TERM -"$pid" 2>/dev/null
+    fi
+    for i in $(seq 1 30); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+    kill -TERM -"$pid" 2>/dev/null
+    for i in $(seq 1 10); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+    kill -9 -"$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+    [ "$rc" = 0 ] && return 0
+    fail "$arm: a /completion request failed (see $err)"
+    return 1
+}
 # pstale_arm <arm> <on|off> [VAR=VAL ...]: one llama-server, the two requests, then a graceful stop so the
 # teardown writes LLAMA_KV_POOL_STATS (`bad` is only in the stats line; the KVPOOL_BAD printfs flush at exit).
 pstale_arm() {
@@ -665,6 +752,47 @@ if [ "$DO_WINDOW" = 1 ]; then
     [ "$(count ship 'KV stage copies on HSA SDMA engine')" = 0 ] \
         && pass "ship (LLAMA_KV_STAGE_HSA=0) did not use the HSA copy engine" \
         || fail "ship initialised the HSA copy engine despite LLAMA_KV_STAGE_HSA=0"
+
+    # ===== the stage across TWO REQUESTS (r630, issue #635) ============================================
+    echo "-- stage across two requests ($(basename "$MODEL_STAGE_SERVER"), q8_0 KV, --kv-window 2048, two ~10k-token prompts)"
+    if [ "$REUSE" != 1 ]; then
+        sstale_prompt "$KEEPOUT/sstale-p1.txt" 1234 cedar-41 \
+            || { fail "could not generate sstale prompt 1"; exit 1; }
+        sstale_prompt "$KEEPOUT/sstale-p2.txt" 9876 willow-57 \
+            || { fail "could not generate sstale prompt 2"; exit 1; }
+    fi
+    sstale_arm sstale_ref LLAMA_KV_STAGE=0 "${STAGE_FORCE_ENV[@]}" || exit 1
+    sstale_arm sstale_res LLAMA_KV_STAGE_DEBUG=1 LLAMA_KV_STAGE_VERIFY=1 "${STAGE_FORCE_ENV[@]}" || exit 1
+    HREF1=$(pstale_hash sstale_ref 1); HREF2=$(pstale_hash sstale_ref 2)
+    HRES1=$(pstale_hash sstale_res 1); HRES2=$(pstale_hash sstale_res 2)
+    T1=$(pstale_tok sstale_res 1); T2=$(pstale_tok sstale_res 2)
+    info "request 1 (fresh prompt)  : ref $HREF1 | stage $HRES1 ($T1 tokens)"
+    info "request 2 (overwrites spill): ref $HREF2 | stage $HRES2 ($T2 tokens)"
+    if [ "${T1:-0}" -ge 4096 ] 2>/dev/null && [ "${T2:-0}" -ge 4096 ] 2>/dev/null; then
+        pass "both prompts are past the 2048-cell window ($T1 then $T2 tokens): the spill is real"
+    else
+        fail "the two-request stage shape is too short ('$T1' then '$T2' tokens); the spill arm would be vacuous"
+    fi
+    [ -n "$HREF1" ] && [ "$HREF1" = "$HRES1" ] \
+        && pass "sstale_res request 1 == sstale_ref ($HREF1)" \
+        || fail "sstale_res request 1 differs from sstale_ref: '$HRES1' vs '$HREF1'"
+    [ -n "$HREF2" ] && [ "$HREF2" = "$HRES2" ] \
+        && pass "sstale_res request 2 == sstale_ref (the second prompt is not answered from the first prompt's mirror)" \
+        || fail "sstale_res request 2 != sstale_ref: '$HRES2' vs '$HREF2' -- the stage served the previous prompt's spilled cells"
+    [ -n "$HREF1" ] && [ -n "$HREF2" ] && [ "$HREF1" != "$HREF2" ] \
+        && pass "the two prompts have different answers ($HREF1 vs $HREF2): a stale mirror is visible" \
+        || fail "both prompts read the same answer '$HREF1' -- the arm cannot see a stale mirror"
+    if grep -qE 'KV stage RING:.*staged [1-9][0-9]* of' "$KEEPOUT/sstale_res.err"; then
+        pass "sstale_res engaged the stage during the two-request run (staged N>0)"
+    else
+        fail "sstale_res never staged a slot (the two-request stage arm is vacuous; see $KEEPOUT/sstale_res.err)"
+    fi
+    grep -qE 'KV stage RING:.*faults 0' "$KEEPOUT/sstale_res.err" \
+        && pass "sstale_res reported 0 stage faults" \
+        || fail "sstale_res reported a stage fault"
+    grep -qE 'KV stage MIRROR:.*bad 0' "$KEEPOUT/sstale_res.err" \
+        && pass "sstale_res verify oracle reads bad 0" \
+        || fail "sstale_res verify oracle reported bad bytes (or no mirror)"
 fi
 
 # ===== the pool ==========================================================================================
