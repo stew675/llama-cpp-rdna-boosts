@@ -1,0 +1,162 @@
+From 7f36a64247d0c5a994f9b1963ddc3c2bc427966d Mon Sep 17 00:00:00 2001
+From: Radu0120 <74659438+Radu0120@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 15:01:30 +0100
+Subject: [PATCH 2/3] ggml-cuda : build the derived FA bitmap once per mask
+
+The bitmap of flash_attn_kq_derived_blocks depends only on the three compact
+mask tensors, which all layers with the same mask share.  The first layer of a
+graph evaluation builds it, the others read it.  Same words: bit-identical.
+
+GGML_CUDA_FA_KQ_DERIVED_REUSE=0: off.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/common-context.cuh | 14 ++++++++
+ ggml/src/ggml-cuda/fattn-common.cuh   | 31 ++++++++++++-----
+ ggml/src/ggml-cuda/fattn.cu           | 49 +++++++++++++++++++++++++--
+ 3 files changed, 83 insertions(+), 11 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/common-context.cuh b/ggml/src/ggml-cuda/common-context.cuh
+index 74ee9684b..4ef870447 100644
+--- a/ggml/src/ggml-cuda/common-context.cuh
++++ b/ggml/src/ggml-cuda/common-context.cuh
+@@ -639,6 +639,20 @@ struct ggml_backend_cuda_context {
+         uint64_t            fb_capture = 0;       // the buffer does not exist and this is a graph capture
+         uint64_t            fb_nomem   = 0;       // the 64 KiB buffer could not be allocated
+     } fattn_kq;
++    // The same for the derived mask (ggml_cuda_fattn_kq_derived_reuse): one slot per mask of the graph (e.g. full and sliding window).
++    struct fattn_kq_derived_state {
++        static constexpr int    n_slots    = 4;
++        static constexpr size_t slot_words = 1024;   // 32768 groups of 256 KV cells
++        struct {
++            uint64_t     eval      = 0;              // the evaluation (fattn_kq.n_eval) the slot was last built in
++            const void * data[3]   = {};             // cell_pos, tok_lo, tok_hi
++            int64_t      n_kv      = 0;
++            int64_t      n_tps     = 0;
++            cudaStream_t stream    = nullptr;
++        } slots[n_slots];
++        uint32_t * buf   = nullptr;                  // allocated on first use, never while a graph is captured
++        bool       nomem = false;
++    } fattn_kq_derived;
+     // MoE down + weighted reduction fold (ggml_cuda_mwr_fold_mark): armed at the down MUL_MAT_ID for its mmvq launch, which
+     // then also writes the reduction; the reduction fusion at (mwr_done_graph, mwr_done_idx) launches nothing.
+     const ggml_tensor * mwr_fold_experts = nullptr;
+diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
+index 9501f0424..0b2518b5f 100644
+--- a/ggml/src/ggml-cuda/fattn-common.cuh
++++ b/ggml/src/ggml-cuda/fattn-common.cuh
+@@ -55,6 +55,12 @@ static inline bool ggml_cuda_fattn_kq_block_skip_enabled() {
+ uint32_t * ggml_cuda_fattn_kq_blocks_reuse(ggml_backend_cuda_context & ctx, const ggml_tensor * mask, const int64_t key[8],
+                                            size_t n_words, cudaStream_t stream, bool & built);
+ 
++// The derived mask's bitmap (flash_attn_kq_derived_blocks) depends only on the three compact tensors, which all attention layers
++// with the same mask share: the first layer of a graph evaluation builds it, the others read it.  Same words, so bit-identical.
++// Returns the buffer (built: the caller must build it) or nullptr: build into the pool.  GGML_CUDA_FA_KQ_DERIVED_REUSE=0: off.
++uint32_t * ggml_cuda_fattn_kq_derived_reuse(ggml_backend_cuda_context & ctx, const ggml_tensor * cell_pos, const ggml_tensor * tok_lo,
++                                            const ggml_tensor * tok_hi, size_t n_words, cudaStream_t stream, bool & built);
++
+ // Fully-masked KV-group skip in the decode/verify band (GGML_CUDA_FA_BAND_SKIP=0: off).  With a
+ // unified KV cache a sequence's attention covers every cell up to its last one, including the other
+ // slots' cells, which are -INF for this sequence; the band (n_q <= 8) used to read all of them on
+@@ -2042,16 +2048,23 @@ void launch_fattn(
+         // The batch-wide visibility window is derived inside the kernel: `tok_lo`/`tok_hi` here are
+         // device tensors (the scheduler copies the host graph inputs), so they must not be
+         // dereferenced on the host (issue #53).
+-        kq_blocks.alloc(n_words);
+-        ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(
+-            dim3(n_blocks, 1, 1), dim3(FATTN_KQ_BLOCK_THREADS, 1, 1), 0, main_stream);
+-        ggml_cuda_kernel_launch(flash_attn_kq_derived_blocks, launch_params,
+-            (const int *) cell_pos->data,
+-            (const int *) tok_lo->data, (const int *) tok_hi->data, (int) Q->ne[1],
+-            kq_blocks.ptr, (int) n_kv, n_groups);
+-        CUDA_CHECK(cudaGetLastError());
++        bool built = true;
++        uint32_t * blocks = ggml_cuda_fattn_kq_derived_reuse(ctx, cell_pos, tok_lo, tok_hi, n_words, main_stream, built);
++        if (blocks == nullptr) {
++            kq_blocks.alloc(n_words);
++            blocks = kq_blocks.ptr;
++        }
++        if (built) {
++            ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(
++                dim3(n_blocks, 1, 1), dim3(FATTN_KQ_BLOCK_THREADS, 1, 1), 0, main_stream);
++            ggml_cuda_kernel_launch(flash_attn_kq_derived_blocks, launch_params,
++                (const int *) cell_pos->data,
++                (const int *) tok_lo->data, (const int *) tok_hi->data, (int) Q->ne[1],
++                blocks, (int) n_kv, n_groups);
++            CUDA_CHECK(cudaGetLastError());
++        }
+ 
+-        kq_blocks_arg = kq_blocks.ptr;
++        kq_blocks_arg = blocks;
+     } else if (kq_block_skip_packed) {
+         // The packed bitmap classifies the mask's own columns, which are the compacted cells of the
+         // kv_rows form when it is in use (the kernel's iter_k follows the same count): `K->ne[1]` is
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index 6fe477a8c..3cf529eab 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -1903,9 +1903,50 @@ static bool fattn_kq_blocks_reuse_on() {
+ static constexpr size_t FATTN_KQ_BLOCKS_REUSE_WORDS = 16384;
+ 
+ void ggml_cuda_fattn_new_graph_eval(ggml_backend_cuda_context & ctx) {
+-    if (fattn_kq_blocks_reuse_on()) {
+-        ++ctx.fattn_kq.n_eval;
++    ++ctx.fattn_kq.n_eval;
++}
++
++uint32_t * ggml_cuda_fattn_kq_derived_reuse(ggml_backend_cuda_context & ctx, const ggml_tensor * cell_pos, const ggml_tensor * tok_lo,
++                                            const ggml_tensor * tok_hi, const size_t n_words, cudaStream_t stream, bool & built) {
++    static const bool on = [] { const char * e = getenv("GGML_CUDA_FA_KQ_DERIVED_REUSE"); return e == nullptr || atoi(e) != 0; }();
++    built = true;
++    auto & s = ctx.fattn_kq_derived;
++    const uint64_t eval = ctx.fattn_kq.n_eval;
++    if (!on || eval == 0 || n_words > s.slot_words) {
++        return nullptr;
++    }
++    if (s.buf == nullptr) {
++        // one fixed buffer: a captured graph keeps its address
++        if (s.nomem || ctx.capturing) {
++            return nullptr;
++        }
++        if (ggml_cuda_device_malloc((void **) &s.buf, s.n_slots*s.slot_words*sizeof(uint32_t), ctx.device) != cudaSuccess) {
++            (void) cudaGetLastError();
++            s.buf   = nullptr;
++            s.nomem = true;
++            return nullptr;
++        }
++    }
++    for (int i = 0; i < s.n_slots; ++i) {
++        auto & slot = s.slots[i];
++        if (slot.eval != eval) {
++            // the slots of this evaluation are filled in order, so there is no match behind the first free one
++            slot.eval    = eval;
++            slot.data[0] = cell_pos->data;
++            slot.data[1] = tok_lo->data;
++            slot.data[2] = tok_hi->data;
++            slot.n_kv    = cell_pos->ne[0];
++            slot.n_tps   = tok_lo->ne[0];
++            slot.stream  = stream;
++            return s.buf + i*s.slot_words;
++        }
++        if (slot.data[0] == cell_pos->data && slot.data[1] == tok_lo->data && slot.data[2] == tok_hi->data &&
++                slot.n_kv == cell_pos->ne[0] && slot.n_tps == tok_lo->ne[0] && slot.stream == stream) {
++            built = false;
++            return s.buf + i*s.slot_words;
++        }
+     }
++    return nullptr;
+ }
+ 
+ uint32_t * ggml_cuda_fattn_kq_blocks_reuse(ggml_backend_cuda_context & ctx, const ggml_tensor * mask, const int64_t key[8],
+@@ -1981,4 +2022,8 @@ void ggml_cuda_fattn_kq_blocks_free(ggml_backend_cuda_context & ctx) {
+         CUDA_CHECK(cudaFree(s.buf));
+         s.buf = nullptr;
+     }
++    if (ctx.fattn_kq_derived.buf != nullptr) {
++        CUDA_CHECK(cudaFree(ctx.fattn_kq_derived.buf));
++        ctx.fattn_kq_derived.buf = nullptr;
++    }
+ }
+-- 
+2.54.0.windows.1
+
