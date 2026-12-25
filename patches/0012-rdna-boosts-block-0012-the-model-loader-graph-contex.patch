@@ -1,4 +1,4 @@
-From bb55ccb517fbbd358305a117db67855ba542b774 Mon Sep 17 00:00:00 2001
+From cd95b72a1c71e9de54ff3124606182ef25b60973 Mon Sep 17 00:00:00 2001
 From: Stew Forster <ci@rdna-boosts.invalid>
 Date: Sun, 6 Dec 2026 22:37:43 -0600
 Subject: [PATCH 12/20] rdna-boosts: block 0012: the model/loader/graph/context
@@ -352,6 +352,16 @@ and uses the uncached pool-scratch Q8_1 path, so transient `src1_slice`/`dst_sli
 never registered.  `q8_1_cache_entry` also resolves and stores its root tensor and root data at
 insertion time, so `q8_1_cache_invalidate_written` never dereferences a cached tensor pointer
 that may since have gone out of scope.
+
+r641 (issue #641, register @DanoPTT): size the slab H2D transport unit from the largest host-expert
+SPLIT SET (one routed table, or a same-layer up+gate pair when `GGML_SCHED_PREFILL_MOE_MERGE` is on).
+The prefill split merge put both tables in one scheduler split while the unit still covered only the
+largest single table, so the merged pipeline buffer exceeded the transport region's per-slot capacity;
+slot 0 overgrew the region and slot 1 was refused, falling back to the serial whole-table upload.
+`llama_model::max_host_expert_split_bytes()` sums the per-device slices of `ffn_gate_exps` +
+`ffn_up_exps` per layer (respecting the meta split rule and the merge kill switch); the context adds
+one 2048 B tail reserve per staged input (two for a merged pair).  `GGML_SCHED_PREFILL_MOE_MERGE=0`
+keeps the legacy single-table sizing.
 ---
  common/common.cpp                             |   439 +-
  common/common.h                               |    28 +-
@@ -452,7 +462,7 @@ that may since have gone out of scope.
  src/llama-batch.h                             |    11 +-
  src/llama-context-mask.cpp                    |     4 +
  src/llama-context-seams.cpp                   |    99 +
- src/llama-context.cpp                         |  1125 +-
+ src/llama-context.cpp                         |  1133 +-
  src/llama-context.h                           |   138 +-
  src/llama-cparams.h                           |    19 +
  src/llama-expert-gtt.cpp                      |     3 +
@@ -488,8 +498,8 @@ that may since have gone out of scope.
  src/llama-mmap.h                              |    10 +
  src/llama-model-loader.cpp                    |   377 +-
  src/llama-model-loader.h                      |   313 +-
- src/llama-model.cpp                           |   300 +-
- src/llama-model.h                             |    84 +-
+ src/llama-model.cpp                           |   346 +-
+ src/llama-model.h                             |    90 +-
  src/llama-mtp-vocab-plan.h                    |   355 +
  src/llama-quant.cpp                           |    20 +-
  src/llama-sampler.cpp                         |   108 +-
@@ -521,7 +531,7 @@ that may since have gone out of scope.
  tests/test-sched-nosplit.cpp                  |   720 +
  tools/cli/cli.cpp                             |     6 +
  tools/completion/completion.cpp               |     8 +-
- 168 files changed, 44990 insertions(+), 1615 deletions(-)
+ 168 files changed, 45050 insertions(+), 1615 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/gdn-conv-body.inc
  create mode 100644 ggml/src/ggml-cuda/moe-host-pool-overflow-plan.h
  create mode 100644 ggml/src/ggml-cuda/moe-span-ring-plan.h
@@ -42823,7 +42833,7 @@ index dd2d25213..18e0c299b 100644
 +        return (uint32_t) band;
  }
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index f742023e4..04b855c7a 100644
+index f742023e4..1cd8b7342 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -25,6 +25,7 @@
@@ -42842,7 +42852,7 @@ index f742023e4..04b855c7a 100644
  
  // issue #238: does this batch carry a non-degenerate 2-D (M-RoPE) position?  Only an embedding entry (an
  // image/audio chunk, i.e. no token id) can: the batch allocator expands a text entry to [p, p, p, 0], so a
-@@ -570,10 +572,936 @@ llama_context::llama_context(
+@@ -570,10 +572,944 @@ llama_context::llama_context(
      // MTP uses the embd input for the hidden state
      balloc(std::make_unique<llama_batch_allocr>(model.hparams.n_pos_per_embd(),
                  llm_arch_supports_mixed_batch(model.arch) && params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT)) {
@@ -43622,10 +43632,13 @@ index f742023e4..04b855c7a 100644
 +            // has grown that fallback is refused by the optional-allocation cap -- a large prefill after a decode
 +            // then streams at ~half speed (measured 1462 -> 755 t/s on Qwen3.8-Flash-Next IQ4_NL `-ncmoe 46`).
 +            // `llama_model::max_host_expert_slice_bytes` and `ggml_backend_meta_stage_input` share the rule.
-+            size_t slice = 0, n_slots = 0;
++            size_t slice = 0, split_bytes = 0, n_slots = 0;
 +            if (slab_enabled) {
++                const char * merge_env = getenv("GGML_SCHED_PREFILL_MOE_MERGE");
++                const bool merge_up_gate = merge_env == nullptr || merge_env[0] == '\0' || atoi(merge_env) != 0;
 +                slice = model.max_host_expert_slice_bytes();
-+                if (slice > 0) {
++                split_bytes = model.max_host_expert_split_bytes(merge_up_gate);
++                if (split_bytes > 0) {
 +                    n_slots = ggml_backend_dev_slab_stage_slots(stage_dev);
 +                    if (n_slots == 0) {
 +                        n_slots = 8;
@@ -43647,25 +43660,28 @@ index f742023e4..04b855c7a 100644
 +                    // set): the DEPTH is chosen from the expert-cache RESIDENCY once the arena settles
 +                    // (`ggml_backend_cuda_transport_bufs`), and the backend derives the request as `unit x depth`.
 +                    // Deciding the depth here as well would be a second, earlier answer to the same question.
-+                    // The UNIT is the largest host expert TENSOR (per device), because that is what a
-+                    // scheduler split actually carries: a split's staged set is the host-weight inputs of ONE
-+                    // routed role, so it is exactly one table (an input is a whole merged tensor when the model
-+                    // merges roles).  A per-LAYER sum of the roles over-states it by 2.5-3x -- measured: 122B
-+                    // 1686 vs 630 MiB, 35B-A3B 816 vs 272, Flash-Next GSQ 1137 vs 450 -- and the over-statement
-+                    // is paid by the ARENA for the whole prefill (the wide view is placed above the region).
-+                    // A shape whose several role-tensors DO share one split exceeds the per-buffer capacity and
-+                    // gets the audible refusal (`h2d_stage_buffer`) plus the serial upload for that split, which
-+                    // is correct and reports itself.
-+                    size_t unit = slice;
++                    // The UNIT is the largest host expert SPLIT SET (per device): one routed table, or the
++                    // same-layer up+gate pair the prefill MoE merge keeps in one split (issue #641).  A
++                    // per-LAYER sum of all roles over-states it by 2.5-3x -- measured: 122B 1686 vs 630 MiB,
++                    // 35B-A3B 816 vs 272, Flash-Next GSQ 1137 vs 450 -- and the over-statement is paid by the
++                    // ARENA for the whole prefill (the wide view is placed above the region).  The merged pair
++                    // is the one multi-role split the scheduler creates, and sizing the unit from the largest
++                    // single table made its buffer exceed the per-slot capacity (issue #641: Flash-Next 850 MiB
++                    // merged vs 576 MiB slot -> first slot overgrows the region, the second is refused, serial
++                    // whole-table uploads).  Pair-aware sizing keeps the merged split staged and fused.
++                    size_t unit = split_bytes;
 +                    // A model with a host-expert map but no per-device slice (a fully mirrored map) has nothing to
 +                    // stage.  This must NOT `return` -- this is a CONSTRUCTOR body, so it would abandon the rest of
 +                    // it (the draft vocabulary, the scheduler reserve, the output buffers) and leave a half-built
 +                    // context behind.  Skip the transport sizing only.
 +                    if (unit > 0) {
 +                        // Reserve headroom matching H2D_STAGE_TAIL_RESERVE (quantized MATRIX_ROW_PADDING tail
-+                        // + 256-byte pipeline packing alignment + h2d_stage_buffer slack) so slab stage slots
-+                        // always accept padded alloc_bytes without refusal.
-+                        unit += 2048;
++                        // + 256-byte pipeline packing alignment + h2d_stage_buffer slack) per staged input, so
++                        // slab stage slots always accept padded alloc_bytes without refusal.  A merged up+gate
++                        // split carries two inputs and needs two tails.
++                        const size_t n_inputs = split_bytes > slice ? 2 : 1;
++                        const size_t tail_reserve = 2048 * n_inputs;
++                        unit += tail_reserve;
 +                        size_t vram_cap = (size_t) -1;
 +                        for (const auto & kv : model.moe_host_expert_bytes) {
 +                            size_t free_b = 0, total_b = 0;
@@ -43681,11 +43697,13 @@ index f742023e4..04b855c7a 100644
 +                        // depth (hence the region's size) is decided later, from the arena.
 +                        const std::string cap_str = vram_cap == (size_t) -1 ? std::string("n/a")
 +                                                                           : std::to_string(vram_cap >> 20) + " MiB";
-+                        LLAMA_LOG_INFO("%s: transport buffer: %zu MiB (the largest host expert tensor per device, "
-+                                "%zu MiB + 2048 B -- one split input), VRAM/4 cap %s; the DEPTH is chosen from the "
-+                                "expert-cache residency once the arena settles (provisional: %zu buffer(s) of %zu MiB "
-+                                "= %zu MiB)\n",
-+                                __func__, unit >> 20, slice >> 20,
++                        LLAMA_LOG_INFO("%s: transport buffer: %zu MiB (the largest host expert split set per "
++                                "device: %zu MiB single table%s, + %zu B -- %s), VRAM/4 cap %s; the DEPTH is chosen "
++                                "from the expert-cache residency once the arena settles (provisional: %zu "
++                                "buffer(s) of %zu MiB = %zu MiB)\n",
++                                __func__, unit >> 20, split_bytes >> 20,
++                                split_bytes > slice ? " or merged up+gate pair" : "", tail_reserve,
++                                split_bytes > slice ? "one merged split input set" : "one split input",
 +                                cap_str.c_str(), n_slots, unit >> 20, (unit * n_slots) >> 20);
 +                    }
 +                }
@@ -43779,7 +43797,7 @@ index f742023e4..04b855c7a 100644
  llama_context::~llama_context() {
      meta_slot_pairs().release(meta_slot_pair);
      meta_slot_pair = -1;
-@@ -637,14 +1565,11 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
+@@ -637,14 +1573,11 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
              return;
          }
  
@@ -43794,7 +43812,7 @@ index f742023e4..04b855c7a 100644
              // the probe graph could not be built or does not fit the scheduler's per-tensor tables.  Nothing
              // was verified, so the fused op is disabled (its unfused path is the reference); the reserve
              // that follows this probe reports the model's own graph as a hard failure if that does not fit
-@@ -670,11 +1595,11 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
+@@ -670,11 +1603,11 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
  
              // TODO: make this descriptor-specific; model.dev_layer() preserves the current behavior,
              // but is still wrong for cases like --no-kv-offload.
@@ -43807,7 +43825,7 @@ index f742023e4..04b855c7a 100644
  
              // ACCEL devices run ops of the CPU layers
              const bool is_cpu_accel = device_fused && device_layer &&
-@@ -691,6 +1616,7 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
+@@ -691,6 +1624,7 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
                  device_mismatch = true;
                  break;
              }
@@ -43815,7 +43833,7 @@ index f742023e4..04b855c7a 100644
              const auto device_fused_type = ggml_backend_dev_type(device_fused);
  
              if (probe.require_gpu && device_fused_type != GGML_BACKEND_DEVICE_TYPE_GPU &&
-@@ -755,7 +1681,6 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
+@@ -755,7 +1689,6 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
              }
          } else {
              enabled = true;
@@ -43823,7 +43841,7 @@ index f742023e4..04b855c7a 100644
              if (verified_by_query) {
                  // the marker is what the gate greps for: "enabled" is only claimed here after the
                  // acting device was asked about the op itself (ggml_backend_dev_supports_op), never
-@@ -2493,7 +3418,6 @@ bool llama_context::set_adapter_cvec(
+@@ -2493,7 +3426,6 @@ bool llama_context::set_adapter_cvec(
      return res;
  }
  
@@ -43831,7 +43849,7 @@ index f742023e4..04b855c7a 100644
      // OPEN 2: how much wider than the last settled narrow layout the live work region must be before the
      // compute reserve is dropped and re-reserved.  A material difference only -- the narrow layout varies a
      // little between a 1-token decode and an `n_rs_seq + 1`-token verify pass, and dropping for that would
-@@ -2508,7 +3432,6 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
+@@ -2508,7 +3440,6 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
          return nullptr;
      }
  
@@ -43839,7 +43857,7 @@ index f742023e4..04b855c7a 100644
      // TODO #42 (OPEN 1): release the wide-prefill compute layout at the prefill -> decode transition so
      // the MoE expert-cache arena can be sized large.  ON by default for every tool now that the
      // movable-boundary slab can reclaim a wide layout later (the boundary move evicts only the arena
-@@ -2798,7 +3721,6 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
+@@ -2798,7 +3729,6 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
  
      // the new graph parameters
      // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
@@ -43847,7 +43865,7 @@ index f742023e4..04b855c7a 100644
      const auto gparams = graph_params(res, ubatch, mctx, gtype, lane);
  
      // halo-hybrid: the graph-reuse state is tracked per lane (lane 0 in gf_res_prev_active, lane 1 in its own)
-@@ -2820,20 +3742,24 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
+@@ -2820,20 +3750,24 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
          cparams.pipeline_parallel && ubatch.n_tokens > 65 && !pipeline_prefill_reuse;
  
      // the graph is no longer allocated if a context that shares the compute buffers reallocated them
@@ -43876,7 +43894,7 @@ index f742023e4..04b855c7a 100644
          ggml_backend_sched_reset(lane_sched(lane));
          ggml_backend_sched_set_eval_callback(lane_sched(lane), cparams.cb_eval, cparams.cb_eval_user_data);
  
-@@ -2854,7 +3780,6 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
+@@ -2854,7 +3788,6 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
              return nullptr;
          }
  
@@ -43884,7 +43902,7 @@ index f742023e4..04b855c7a 100644
          // wip/moe-verify-fusions (narrow-2): route the MTP draft context's compute allocation to the
          // slab's pinned narrow-2 region (the reserve-time toggle in `graph_reserve` does not cover the
          // first `alloc_graph`).  A draft that shares its parent's compute buffers uses the shared pool
-@@ -2874,6 +3799,7 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
+@@ -2874,6 +3807,7 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
                  ggml_backend_dev_slab_compute_plain(d.dev, false);
              }
          }
@@ -43892,7 +43910,7 @@ index f742023e4..04b855c7a 100644
              LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
              // a failed allocation can free the compute buffer, and a new one at the same address does not hold the MoE cache banks
              if (moe_cache) {
-@@ -2883,7 +3809,6 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
+@@ -2883,7 +3817,6 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
              return nullptr;
          }
  
@@ -43900,7 +43918,7 @@ index f742023e4..04b855c7a 100644
          act = res;
      }
  
-@@ -2903,15 +3828,25 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
+@@ -2903,15 +3836,25 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
          if (ubatch.has_embd() && cparams.embeddings_input_dev) {
              ggml_backend_sched_synchronize(sched.get());
          }
@@ -43927,7 +43945,7 @@ index f742023e4..04b855c7a 100644
      auto * res = prepare_ubatch(ubatch, gtype, mctx, ret, 0);
      if (!res) {
          return nullptr;
-@@ -3214,7 +4149,52 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
+@@ -3214,7 +4157,52 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
  
  // LLAMA_MTP_TAIL_READBACK=0: disable the prompt-tail readback skip on both halves (this ubatch's nextn copy and
  // the MTP hook's early return, which is what stops llama_get_embeddings_nextn() from draining the backends).
@@ -43980,7 +43998,7 @@ index f742023e4..04b855c7a 100644
      struct sched_alt_restore {
          llama_context * ctx;
          ~sched_alt_restore() { ctx->sched_alt_select(false); }
-@@ -3398,6 +4378,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -3398,6 +4386,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
  
      // unified PLE manager read-ahead: predict this batch's rows and start fetching
      // them under the ubatches' compute (a no-op for models without a managed table).
@@ -43989,7 +44007,7 @@ index f742023e4..04b855c7a 100644
      while (true) {
          mctx = memory->init_batch(*balloc, n_ubatch_eff, embd_all);
          if (!mctx) {
-@@ -3459,6 +4441,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -3459,6 +4449,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
      // the MTP hook's early return, which is what stops llama_get_embeddings_nextn() from draining the backends).  That
      // is the pre-r118 behaviour with LLAMA_MTP_INGEST_TAIL still set.  Bisect/debug kill-switch; the skip is on by
      // default, and without LLAMA_MTP_INGEST_TAIL no row's threshold is above 0, so it cannot trigger.
@@ -43999,7 +44017,7 @@ index f742023e4..04b855c7a 100644
      auto sync_readback = [&](ggml_tensor * t, ggml_backend_sched_t sched_x) {
          if (t == nullptr) {
              return;
-@@ -3672,6 +4657,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -3672,6 +4665,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
              // ingested row although its own position is below the threshold.  The scan runs only when the nextn rows
              // are extracted at all, so a decode without them (every non-MTP run) is untouched.
              bool nextn_unneeded = false;
@@ -44011,7 +44029,7 @@ index f742023e4..04b855c7a 100644
                  if (nextn_unneeded) {
                      // the host row bookkeeping below is kept: embd_batch_idxs must stay aligned with the dense unmasked
                      // host rows, or output_reorder()'s nextn permutation would place a later ub's rows wrongly
-@@ -3953,7 +4943,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -3953,7 +4951,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
              // ingested row although its own position is below the threshold.  The scan runs only when the nextn rows
              // are extracted at all, so a decode without them (every non-MTP run) is untouched.
              bool nextn_unneeded = false;
@@ -44023,7 +44041,7 @@ index f742023e4..04b855c7a 100644
                  if (nextn_unneeded) {
                      // the host row bookkeeping below is kept: embd_batch_idxs must stay aligned with the dense unmasked
                      // host rows, or output_reorder()'s nextn permutation would place a later ubatch's rows wrongly
-@@ -4588,6 +5582,19 @@ ggml_cgraph * llama_context::graph_reserve(
+@@ -4588,6 +5590,19 @@ ggml_cgraph * llama_context::graph_reserve(
      auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type), lane);
  
      // Keep the worst-case reserve graph at the full-row nextn tail so the reserved compute buffer is unchanged.
@@ -44043,7 +44061,7 @@ index f742023e4..04b855c7a 100644
      if (packed_kq_mask) {
          gparams.cparams.kq_mask_derived = false;
      }
-@@ -4683,6 +5690,28 @@ llm_graph_params llama_context::graph_params(
+@@ -4683,6 +5698,28 @@ llm_graph_params llama_context::graph_params(
                            llm_graph_type   gtype) const {
                            llm_graph_type   gtype,
      sched_build = lane_sched(lane);
@@ -44072,7 +44090,7 @@ index f742023e4..04b855c7a 100644
      return {
          /*.model       =*/ &model,
          /*.cparams     =*/ cparams,
-@@ -4885,15 +5914,35 @@ uint64_t llama_state_seq_compat_id(const llama_context * ctx) {
+@@ -4885,15 +5922,35 @@ uint64_t llama_state_seq_compat_id(const llama_context * ctx) {
      add(cparams.ctx_type);
      add(cparams.n_rs_seq);
      add(cparams.causal_attn);
@@ -44115,7 +44133,7 @@ index f742023e4..04b855c7a 100644
          add(rp.n_rot);
          add(rp.n_offs);
          add(rp.type);
-@@ -4905,6 +5954,22 @@ uint64_t llama_state_seq_compat_id(const llama_context * ctx) {
+@@ -4905,6 +5962,22 @@ uint64_t llama_state_seq_compat_id(const llama_context * ctx) {
          add(rp.beta_fast);
          add(rp.beta_slow);
          io.write_string(rp.factors ? ggml_get_name(rp.factors) : "");
@@ -44138,7 +44156,7 @@ index f742023e4..04b855c7a 100644
      }
  
      if (const auto * memory = ctx->get_memory()) {
-@@ -4939,6 +6004,19 @@ private:
+@@ -4939,6 +6012,19 @@ private:
      size_t size_written = 0;
  };
  
@@ -44158,7 +44176,7 @@ index f742023e4..04b855c7a 100644
  static size_t llama_state_async_max_bytes() {
      static const size_t max_bytes = [] {
          const char * e = getenv("LLAMA_STATE_ASYNC_MAX_MIB");
-@@ -7263,6 +8341,7 @@ llama_context_params llama_context_default_params() {
+@@ -7263,6 +8349,7 @@ llama_context_params llama_context_default_params() {
          /*.n_ubatch                    =*/ 512,
          /*.n_seq_max                   =*/ 1,
          /*.n_rs_seq                    =*/ 0,
@@ -44166,7 +44184,7 @@ index f742023e4..04b855c7a 100644
          /*.n_outputs_max               =*/ 0,
          /*.n_outputs_max_per_seq       =*/ 1,
          /*.n_threads                   =*/ GGML_DEFAULT_N_THREADS, // TODO: better default
-@@ -7640,6 +8719,8 @@ bool llama_uses_kv_rows(const llama_context * ctx) {
+@@ -7640,6 +8727,8 @@ bool llama_uses_kv_rows(const llama_context * ctx) {
      return ctx->uses_kv_rows();
  }
  
@@ -53741,7 +53759,7 @@ index 6236ebf36..702af74e2 100644
      void unmap_weight(const llama_tensor_weight & w) const;
  
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index e918dbf35..e358c03f8 100644
+index e918dbf35..c8e549804 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
 @@ -7,6 +7,7 @@
@@ -54228,7 +54246,60 @@ index e918dbf35..e358c03f8 100644
  size_t llama_model::max_host_weight_tensor_bytes() const {
      size_t max_bytes = 0;
      for (const auto & [ctx, bufs] : pimpl->ctxs_bufs) {
-@@ -3680,22 +3831,32 @@ std::shared_ptr<const llama_mtp_draft_vocab> llama_model::mtp_draft_vocab_get(in
+@@ -3181,6 +3332,52 @@ size_t llama_model::max_host_expert_slice_bytes() const {
+     return max_slice;
+ }
+ 
++size_t llama_model::max_host_expert_split_bytes(bool merge_up_gate) const {
++    // issue #641: at prefill width the scheduler merges a same-layer routed up+gate pair into one split so the
++    // backend's pair fusion can fire (`GGML_SCHED_PREFILL_MOE_MERGE`).  That split stages BOTH tables into one
++    // pipeline buffer, so the transport unit must cover their per-device slice sum as well as the largest single
++    // table.  A model that already fuses gate+up into `ffn_gate_up_exps` has one table and needs no pair sum.
++    size_t max_bytes = max_host_expert_slice_bytes();
++    if (!merge_up_gate) {
++        return max_bytes;
++    }
++    const size_t n_devs = get_split_state_ud.n_devices;
++    const bool   split  = n_devs > 1 && n_devs <= GGML_BACKEND_META_MAX_DEVICES && get_split_state_ud.model != nullptr;
++    const auto host_expert_weight = [](const ggml_tensor * t) {
++        if (t == nullptr || t->buffer == nullptr || !ggml_backend_buffer_is_host(t->buffer)) {
++            return false;
++        }
++        if (ggml_backend_buffer_get_usage(t->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
++            return false;
++        }
++        return std::string(t->name).find("exps") != std::string::npos;
++    };
++    for (const auto & layer : layers) {
++        const ggml_tensor * gate = layer.ffn_gate_exps;
++        const ggml_tensor * up   = layer.ffn_up_exps;
++        if (!host_expert_weight(gate) || !host_expert_weight(up)) {
++            continue;
++        }
++        if (split) {
++            const ggml_backend_meta_split_state ss_gate = llama_meta_device_get_split_state(gate, const_cast<void *>(static_cast<const void *>(&get_split_state_ud)));
++            const ggml_backend_meta_split_state ss_up   = llama_meta_device_get_split_state(up,   const_cast<void *>(static_cast<const void *>(&get_split_state_ud)));
++            for (size_t d = 0; d < n_devs; d++) {
++                const size_t b = ggml_backend_meta_split_dev_bytes(gate, &ss_gate, n_devs, d) +
++                                 ggml_backend_meta_split_dev_bytes(up,   &ss_up,   n_devs, d);
++                if (b > max_bytes) {
++                    max_bytes = b;
++                }
++            }
++        } else {
++            const size_t b = ggml_nbytes(gate) + ggml_nbytes(up);
++            if (b > max_bytes) {
++                max_bytes = b;
++            }
++        }
++    }
++    return max_bytes;
++}
++
+ // TODO #124: keep this in step with the split-state callback's own MIRRORED rule for `cache_k_*`/`cache_v_*`
+ // (`llama_meta_device_get_split_state`, above): HRM_TEXT replicates every cache tensor, and dsv4
+ // (DEEPSEEK4/41, or DFLASH with the hyper-connection state) mirrors the KV cache and its state tensors.
+@@ -3680,22 +3877,32 @@ std::shared_ptr<const llama_mtp_draft_vocab> llama_model::mtp_draft_vocab_get(in
  
      const ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(out->buffer);
  
@@ -54261,7 +54332,7 @@ index e918dbf35..e358c03f8 100644
          ggml_backend_tensor_get(d2t, map.data(), 0, map.size() * sizeof(int64_t));
          for (int64_t r = 0; r < n_keep; ++r) {
              ids.push_back(map[(size_t) r]);
-@@ -3705,10 +3866,50 @@ std::shared_ptr<const llama_mtp_draft_vocab> llama_model::mtp_draft_vocab_get(in
+@@ -3705,10 +3912,50 @@ std::shared_ptr<const llama_mtp_draft_vocab> llama_model::mtp_draft_vocab_get(in
              LLAMA_LOG_WARN("%s: mtp_draft_vocab = %d declined on a d2t-trimmed head: %s\n", __func__, n_keep, why.c_str());
              return nullptr;
          }
@@ -54312,7 +54383,7 @@ index e918dbf35..e358c03f8 100644
      const int64_t n_sel = (int64_t) ids.size();
      if (n_sel >= n_rows) {
          return nullptr;
-@@ -3719,6 +3920,34 @@ std::shared_ptr<const llama_mtp_draft_vocab> llama_model::mtp_draft_vocab_get(in
+@@ -3719,6 +3966,34 @@ std::shared_ptr<const llama_mtp_draft_vocab> llama_model::mtp_draft_vocab_get(in
      // its rows over the whole vocabulary (one run per token), so above a handful of runs gather them
      // in ONE ggml_backend_tensor_get_n: the CUDA/HIP buffer path enqueues every row copy on one stream
      // and synchronises once instead of paying a host round-trip for every row.
@@ -54347,7 +54418,7 @@ index e918dbf35..e358c03f8 100644
      auto res = std::make_shared<llama_mtp_draft_vocab>();
      res->n_keep     = n_keep;
      res->src        = out;
-@@ -3743,8 +3972,11 @@ std::shared_ptr<const llama_mtp_draft_vocab> llama_model::mtp_draft_vocab_get(in
+@@ -3743,8 +4018,11 @@ std::shared_ptr<const llama_mtp_draft_vocab> llama_model::mtp_draft_vocab_get(in
      ggml_backend_tensor_set(res->head, host.data(), 0, host.size());
      ggml_backend_tensor_set(res->ids, ids.data(), 0, ids.size() * sizeof(int64_t));
  
@@ -54359,7 +54430,7 @@ index e918dbf35..e358c03f8 100644
      cache[key] = res;
      return res;
  }
-@@ -4160,6 +4392,8 @@ llama_model_params llama_model_default_params() {
+@@ -4160,6 +4438,8 @@ llama_model_params llama_model_default_params() {
          /*.split_mode                  =*/ LLAMA_SPLIT_MODE_LAYER,
          /*.load_mode                   =*/ LLAMA_LOAD_MODE_AUTO,
          /*.lazy_mode                   =*/ LLAMA_LAZY_MODE_AUTO,
@@ -54369,7 +54440,7 @@ index e918dbf35..e358c03f8 100644
          /*.host_experts_limit_gib      =*/ -1,
          /*.main_gpu                    =*/ 0,
 diff --git a/src/llama-model.h b/src/llama-model.h
-index 61f2624c2..efd03578b 100644
+index 61f2624c2..c31983a95 100644
 --- a/src/llama-model.h
 +++ b/src/llama-model.h
 @@ -7,6 +7,7 @@
@@ -54468,7 +54539,18 @@ index 61f2624c2..efd03578b 100644
      size_t max_host_weight_tensor_bytes() const;
  
      // issue #164: the largest per-device slice of a host-resident expert table (see
-@@ -1074,11 +1116,36 @@ struct llama_model {
+@@ -1069,16 +1111,47 @@ struct llama_model {
+     // buffer has to hold, and the split is not necessarily even (it is granularity-rounded).
+     size_t max_host_expert_slice_bytes() const;
+ 
++    // issue #641: the largest host-expert set one scheduler split stages per device.  That is either one
++    // routed table (max_host_expert_slice_bytes) or, when `merge_up_gate` is on (`GGML_SCHED_PREFILL_MOE_MERGE`),
++    // a same-layer up+gate pair that the prefill split merge puts in one split; summing the two tables'
++    // per-device slices is what keeps the transport region's per-slot capacity able to hold the merged buffer.
++    size_t max_host_expert_split_bytes(bool merge_up_gate) const;
++
+     // TODO #124: true when a tensor split MIRRORS this model's KV cache on every device instead of sharding
+     // it along the KV-head axis -- the same rule the split-state callback applies to `cache_k_*`/`cache_v_*`
      // (dsv4-in-DFLASH / DEEPSEEK4 / DEEPSEEK41, and HRM_TEXT which mirrors every cache tensor).  A mirrored
      // cache costs `n_devices x` per resident cell, so the windowed KV declines it rather than booking a
      // pinned spill it cannot honour.
@@ -54505,7 +54587,7 @@ index 61f2624c2..efd03578b 100644
  
      ggml_backend_dev_t dev_layer(int il) const;
      ggml_backend_dev_t dev_output() const;
-@@ -1094,6 +1161,11 @@ struct llama_model {
+@@ -1094,6 +1167,11 @@ struct llama_model {
  
      // same, for the keys of the lightning indexer
      virtual llama_rope_params get_rope_params_indexer(const llama_cparams & cparams, int il) const;
@@ -54517,7 +54599,7 @@ index 61f2624c2..efd03578b 100644
  
      // the YaRN attention factor before the ggml cancellation and rope_attn_factor multiplier
      // models override it to interpret legacy GGUF rope.scaling.* keys
-@@ -1139,6 +1211,14 @@ struct llama_model {
+@@ -1139,6 +1217,14 @@ struct llama_model {
      virtual void load_arch_tensors(llama_model_loader & ml) = 0;
      virtual std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const = 0;
  
