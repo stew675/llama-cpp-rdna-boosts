@@ -1,0 +1,409 @@
+From 4cb1fa50df2f8250e9f21eff04691c998c62d0b2 Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Fri, 25 Dec 2026 00:51:58 -0800
+Subject: [PATCH 2/2] cuda: one launch for a DFlash-2 draft convolution
+
+The dynamic convolution of a DFlash-2 draft layer ran as CONT, REPEAT, ADD and per tap CONT, PAD, MUL, ADD: small kernels of
+1-2 us, each with a launch gap of 3-4 us, for 20 convolutions per draft step. The chain is now one kernel with the same
+operations in the same order, each rounded, so the result is bit-identical.
+
+- The graph builder expands the input of the convolution first, so its nodes are consecutive.
+- The graph optimizer keeps the coefficients allocated until the output is written.
+
+7900 XTX, Muse Glimmer 1.5 30B Q4_K_XL with its DFlash-2 draft, ms per verify step, off -> on (order off on on off):
+8K tokens 31.15 -> 30.79, 20K 31.57 -> 31.06, two slots at 30K 54.13 -> 53.41 and 49.44 -> 48.77. Same text and acceptance.
+
+On by default on RDNA3_0 only; GGML_CUDA_FUSE_DFLASH_CONV=1 for every device, 0 for off.
+---
+ ggml/src/ggml-cuda/dflash-conv.cu        | 293 +++++++++++++++++++++++
+ ggml/src/ggml-cuda/dflash-conv.cuh       |  12 +
+ ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu |   5 +
+ ggml/src/ggml-cuda/ggml-cuda.cu          |   9 +
+ src/models/dflash2.cpp                   |   2 +
+ 5 files changed, 321 insertions(+)
+ create mode 100644 ggml/src/ggml-cuda/dflash-conv.cu
+ create mode 100644 ggml/src/ggml-cuda/dflash-conv.cuh
+
+diff --git a/ggml/src/ggml-cuda/dflash-conv.cu b/ggml/src/ggml-cuda/dflash-conv.cu
+new file mode 100644
+index 0000000000..fee3ce1141
+--- /dev/null
++++ b/ggml/src/ggml-cuda/dflash-conv.cu
+@@ -0,0 +1,293 @@
++#include "dflash-conv.cuh"
++
++#include "ggml-impl.h"
++#include "common-launch.cuh"
++
++#include <cstdlib>
++
++static constexpr int DFC_MAX_TAPS  = 4;
++static constexpr int DFC_MAX_BLOCK = 16;
++
++// One thread owns one hidden dim of one block of T tokens. It reads all its inputs before it writes, so dst may be hidden.
++// The operations and their order are those of the separate ops, rounding after each one.
++static __global__ void dflash_conv_kernel(
++        const float * coeff, const int64_t c_tap, const int64_t c_tok, const float * base, const int64_t b_tap,
++        const float * hidden, float * dst, const int n_embd, const int group, const int T, const int n_taps) {
++#ifdef __clang__
++#pragma clang fp contract(off)
++#endif
++    const int d = blockIdx.x * blockDim.x + threadIdx.x;
++    if (d >= n_embd) {
++        return;
++    }
++    const int     g  = d / group;
++    const int64_t t0 = (int64_t) blockIdx.y * T;
++
++    float v[DFC_MAX_BLOCK];
++    for (int t = 0; t < T; ++t) {
++        v[t] = hidden[(t0 + t) * n_embd + d];
++    }
++    float b[DFC_MAX_TAPS];
++    for (int k = 0; k < n_taps; ++k) {
++        b[k] = base[k * b_tap + d];
++    }
++    for (int t = 0; t < T; ++t) {
++        float r = 0.0f;
++        for (int k = 0; k < n_taps; ++k) {
++            const float w    = coeff[(t0 + t) * c_tok + k * c_tap + g] + b[k];
++            const float term = w * (t >= k ? v[t - k] : 0.0f);
++            r = k == 0 ? term : r + term;
++        }
++        dst[(t0 + t) * n_embd + d] = r;
++    }
++}
++
++static bool dfc_noop(const ggml_tensor * t) {
++    return t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE;
++}
++
++// the tensor behind reshapes (same elements, same order)
++static const ggml_tensor * dfc_unreshape(const ggml_tensor * t) {
++    while (t != nullptr && t->op == GGML_OP_RESHAPE) {
++        t = t->src[0];
++    }
++    return t;
++}
++
++// t starts offs bytes into x (graph structure only: the graph optimizer runs before the allocation)
++static bool dfc_starts_at(const ggml_tensor * t, const ggml_tensor * x, const size_t offs) {
++    const ggml_tensor * tr = t->view_src ? t->view_src : t;
++    const ggml_tensor * xr = x->view_src ? x->view_src : x;
++    return tr == xr && (t->view_src ? t->view_offs : 0) == (x->view_src ? x->view_offs : 0) + offs;
++}
++
++static bool dfc_overlap(const char * a, const size_t na, const char * b, const size_t nb) {
++    return a < b + nb && b < a + na;
++}
++
++struct dfc_match {
++    const ggml_tensor * coeff;  // view [groups, taps, tokens]
++    const ggml_tensor * base;   // [n_embd / groups, groups, taps]
++    const ggml_tensor * hidden;
++    ggml_tensor *       dst;
++    int64_t             n_embd, block, n_blocks, n_taps;
++};
++
++static bool dfc_match_chain(const ggml_cgraph * cgraph, const int i, const int last, dfc_match & m) {
++    const ggml_tensor * nodes[4 + 4 * DFC_MAX_TAPS];
++    int                 n = 0;
++
++    // terms, last tap first
++    const ggml_tensor * terms[DFC_MAX_TAPS];
++    int                 n_taps = 0;
++    for (const ggml_tensor * t = cgraph->nodes[last]; ; t = t->src[0]) {
++        if (t == nullptr || t->type != GGML_TYPE_F32 || n_taps == DFC_MAX_TAPS) {
++            return false;
++        }
++        nodes[n++] = t;
++        if (t->op == GGML_OP_MUL) {
++            terms[n_taps++] = t;
++            break;
++        }
++        if (t->op != GGML_OP_ADD || t->src[1]->op != GGML_OP_MUL || !ggml_are_same_shape(t->src[0], t->src[1])) {
++            return false;
++        }
++        terms[n_taps++] = t->src[1];
++        nodes[n++]      = t->src[1];
++    }
++
++    const ggml_tensor * weight = nullptr;
++    const ggml_tensor * hidden = nullptr;
++    for (int k = 0; k < n_taps; ++k) {
++        const ggml_tensor * term = terms[n_taps - 1 - k];
++        const ggml_tensor * ct   = dfc_unreshape(term->src[0]);
++        if (term->src[1] == nullptr || !ggml_are_same_shape(term->src[0], term->src[1]) || ct->op != GGML_OP_CONT ||
++            ct->src[0]->op != GGML_OP_VIEW) {
++            return false;
++        }
++        const ggml_tensor * vw = ct->src[0];
++        const ggml_tensor * wa = vw->src[0];
++        if (k == 0) {
++            weight = wa;
++        }
++        // the weights of tap k: [group, groups, 1, tokens]
++        if (wa != weight || wa->op != GGML_OP_ADD || wa->type != GGML_TYPE_F32 || !ggml_is_contiguous(wa) ||
++            vw->ne[0] != wa->ne[0] || vw->ne[1] != wa->ne[1] || vw->ne[2] != 1 || vw->ne[3] != wa->ne[3] ||
++            vw->nb[1] != wa->nb[1] || vw->nb[3] != wa->nb[3] ||
++            !dfc_starts_at(vw, wa, k * wa->nb[2])) {
++            return false;
++        }
++        nodes[n++] = ct;
++
++        const ggml_tensor * val = dfc_unreshape(term->src[1]);
++        if (k == 0) {
++            hidden     = val;
++            m.n_embd   = term->ne[0];
++            if (!ggml_is_contiguous(val) || val->type != GGML_TYPE_F32 || ggml_nelements(val) != ggml_nelements(term)) {
++                return false;
++            }
++            continue;
++        }
++        // hidden moved k tokens to the right in every block
++        if (val->op != GGML_OP_PAD || val->src[0]->op != GGML_OP_VIEW || dfc_unreshape(val->src[0]->src[0]) != hidden) {
++            return false;
++        }
++        const ggml_tensor * pv = val->src[0];
++        for (int p = 0; p < 9; ++p) {
++            if (ggml_get_op_params_i32(val, p) != (p == 2 ? k : 0)) {
++                return false;
++            }
++        }
++        if (k == 1) {
++            m.block    = val->ne[1];
++            m.n_blocks = val->ne[2];
++        }
++        if (val->ne[0] != m.n_embd || val->ne[1] != m.block || val->ne[2] != m.n_blocks || val->ne[3] != 1 ||
++            pv->ne[0] != m.n_embd || pv->ne[1] != m.block - k || !dfc_starts_at(pv, hidden, 0) ||
++            pv->nb[0] != sizeof(float) || pv->nb[1] != m.n_embd * sizeof(float) || pv->nb[2] != m.block * pv->nb[1]) {
++            return false;
++        }
++        nodes[n++] = val;
++    }
++    if (n_taps < 2 || m.block > DFC_MAX_BLOCK || m.block * m.n_blocks != terms[0]->ne[1] || terms[0]->ne[2] != 1 ||
++        terms[0]->ne[3] != 1) {
++        return false;
++    }
++    nodes[n++] = weight;
++
++    // weight = REPEAT(CONT(coeff view)) + base
++    const ggml_tensor * rep  = weight->src[0];
++    const ggml_tensor * base = weight->src[1];
++    if (rep->op != GGML_OP_REPEAT || !ggml_are_same_shape(rep, weight) || base->type != GGML_TYPE_F32 || !ggml_is_contiguous(base) ||
++        base->ne[0] != weight->ne[0] || base->ne[1] != weight->ne[1] || base->ne[2] != weight->ne[2] || base->ne[3] != 1) {
++        return false;
++    }
++    nodes[n++] = rep;
++    const ggml_tensor * rs = rep->src[0];
++    const ggml_tensor * c0 = dfc_unreshape(rs);
++    if (c0 != cgraph->nodes[i] || rs->ne[0] != 1 || rs->ne[1] != weight->ne[1] || rs->ne[2] != weight->ne[2] ||
++        rs->ne[3] != weight->ne[3]) {
++        return false;
++    }
++    nodes[n++] = c0;
++    const ggml_tensor * cv = c0->src[0];
++    if (cv->type != GGML_TYPE_F32 || cv->nb[0] != sizeof(float) || cv->ne[0] != weight->ne[1] || cv->ne[1] != weight->ne[2] ||
++        cv->ne[2] != weight->ne[3] || cv->ne[3] != 1 || weight->ne[2] < n_taps || weight->ne[3] != terms[0]->ne[1] ||
++        weight->ne[0] * weight->ne[1] != m.n_embd) {
++        return false;
++    }
++
++    // the window holds nothing but the chain and views, and nothing outside reads an intermediate
++    const auto in_chain = [&](const ggml_tensor * t) {
++        for (int k = 0; k < n; ++k) {
++            if (nodes[k] == t) {
++                return true;
++            }
++        }
++        return false;
++    };
++    for (int j = i; j < last; ++j) {
++        const ggml_tensor * t    = cgraph->nodes[j];
++        const ggml_tensor * root = t;
++        while (dfc_noop(root) && root->src[0] != nullptr) {
++            root = root->src[0];
++        }
++        if (!dfc_noop(t) && !in_chain(t)) {
++            return false;
++        }
++        if (!in_chain(root)) {
++            continue; // a view of an input
++        }
++        if (t->flags & GGML_TENSOR_FLAG_OUTPUT) {
++            return false;
++        }
++        int uses = 0;
++        for (int l = j + 1; l <= last; ++l) {
++            for (int s = 0; s < GGML_MAX_SRC; ++s) {
++                uses += cgraph->nodes[l]->src[s] == t;
++            }
++        }
++        if (uses != ggml_node_get_use_count(cgraph, j)) {
++            return false;
++        }
++    }
++    int found = 0;
++    for (int j = i; j <= last; ++j) {
++        found += in_chain(cgraph->nodes[j]);
++    }
++    if (found != n) {
++        return false; // part of the chain ran before node i
++    }
++
++    m.coeff  = cv;
++    m.base   = base;
++    m.hidden = hidden;
++    m.dst    = cgraph->nodes[last];
++    m.n_taps = n_taps;
++    return true;
++}
++
++// index of the last node of the chain that starts at node i, or -1
++static int dfc_find(const ggml_cgraph * cgraph, const int i, const int device, dfc_match & m) {
++    // unset: RDNA3_0 only, 1: every device, 0: off
++    static const int mode = [] {
++        const char * e = getenv("GGML_CUDA_FUSE_DFLASH_CONV");
++        return e == nullptr ? -1 : atoi(e);
++    }();
++    if (mode == 0 || (mode < 0 && !GGML_CUDA_CC_IS_RDNA3_0(ggml_cuda_info().devices[device].cc))) {
++        return -1;
++    }
++    // cheap reject: the CONT of a view feeds a RESHAPE
++    const ggml_tensor * c0 = cgraph->nodes[i];
++    if (c0->op != GGML_OP_CONT || c0->type != GGML_TYPE_F32 || c0->src[0]->op != GGML_OP_VIEW || i + 1 >= cgraph->n_nodes ||
++        cgraph->nodes[i + 1]->op != GGML_OP_RESHAPE || cgraph->nodes[i + 1]->src[0] != c0) {
++        return -1;
++    }
++    // the sum of a prefix of the taps has a reader outside its window, so only the last ADD matches
++    for (int j = i + 1; j < cgraph->n_nodes && j < i + 16 * DFC_MAX_TAPS; ++j) {
++        m = {};
++        if (cgraph->nodes[j]->op == GGML_OP_ADD && dfc_match_chain(cgraph, i, j, m)) {
++            return j;
++        }
++    }
++    return -1;
++}
++
++int ggml_cuda_dflash_conv_match(const ggml_cgraph * cgraph, const int i, const int device, ggml_tensor ** coeff, ggml_tensor ** dst) {
++    dfc_match m    = {};
++    const int last = dfc_find(cgraph, i, device, m);
++    if (last < 0) {
++        return 0;
++    }
++    *coeff = m.coeff->view_src;
++    *dst   = m.dst;
++    return last - i + 1;
++}
++
++int ggml_cuda_dflash_conv_try_fuse(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, const int i) {
++    dfc_match m    = {};
++    const int last = dfc_find(cgraph, i, ctx.device, m);
++    if (last < 0) {
++        return 0;
++    }
++    const char * hidden = (const char *) m.hidden->data;
++    const char * dst    = (const char *) m.dst->data;
++    const size_t n_dst  = ggml_nbytes(m.dst);
++    const bool   clash  = (hidden != dst && dfc_overlap(hidden, n_dst, dst, n_dst)) ||
++                          dfc_overlap((const char *) m.coeff->data, ggml_nbytes(m.coeff), dst, n_dst);
++    static const bool trace = getenv("GGML_CUDA_FUSE_TRACE") != nullptr;
++    if (trace) {
++        GGML_LOG_WARN("FUSE_TRACE DFLASH_CONV %s taps %d block %d x %d nodes %d%s\n", m.dst->name, (int) m.n_taps, (int) m.block,
++                      (int) m.n_blocks, last - i + 1, clash ? " declined: dst overlaps an input" : "");
++    }
++    if (clash) {
++        return 0;
++    }
++
++    dflash_conv_kernel<<<dim3((unsigned) ((m.n_embd + 255) / 256), (unsigned) m.n_blocks, 1), 256, 0, ctx.stream()>>>(
++        (const float *) m.coeff->data, m.coeff->nb[1] / sizeof(float), m.coeff->nb[2] / sizeof(float),
++        (const float *) m.base->data, m.n_embd, (const float *) hidden, (float *) m.dst->data,
++        (int) m.n_embd, (int) (m.n_embd / m.coeff->ne[0]), (int) m.block, (int) m.n_taps);
++    CUDA_CHECK(cudaGetLastError());
++    return last - i;
++}
+diff --git a/ggml/src/ggml-cuda/dflash-conv.cuh b/ggml/src/ggml-cuda/dflash-conv.cuh
+new file mode 100644
+index 0000000000..a7e0ba3a7c
+--- /dev/null
++++ b/ggml/src/ggml-cuda/dflash-conv.cuh
+@@ -0,0 +1,12 @@
++#pragma once
++
++#include "common-context.cuh"
++
++// The dynamic convolution of a DFlash-2 draft layer (build_dflash2_conv) in one launch:
++//   dst[t] = sum over taps k of (coeff[k][t] per group + base[k]) * hidden[t - k], hidden before the block start = 0
++// CONT(coeff view) at node i ... ADD. Returns the number of nodes to skip after i, 0 if the chain is not at i.
++int ggml_cuda_dflash_conv_try_fuse(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i);
++
++// The same match for the graph optimizer: number of nodes, the tensor that holds the coefficients and the output. The
++// coefficients must stay allocated until the output, or the allocator may put it on top of them and the fusion declines.
++int ggml_cuda_dflash_conv_match(const ggml_cgraph * cgraph, int i, int device, ggml_tensor ** coeff, ggml_tensor ** dst);
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+index 8cb478a68e..7f623f0b23 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+@@ -113,6 +113,8 @@
+ #include <set>
+ #include <memory>
+ #include <mutex>
++#include "dflash-conv.cuh"
++
+ #include <cstdarg>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -5873,6 +5875,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+     // the Inkling 2 chain fusions (short conv, depth mix, loop controller, l2 clip, situ) -- re-homed from
+     // upstream's fusion.cu, which this delivery does not carry (block 10 owns the one dispatcher).  Placed
+     // behind the delivery's ordering-critical early-outs above, as upstream places it behind its own.
++    if (int n = ggml_cuda_dflash_conv_try_fuse(*cuda_ctx, cgraph, i)) {
++        return n;
++    }
+     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
+         return n;
+     }
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index b8559d4341..2ea10d75d7 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -151,6 +151,7 @@
+ #endif
+ #include "multi-ar-dynlib.h"
+ #include "ggml-cuda-try-fuse.cuh"
++#include "dflash-conv.cuh"
+ #include "ggml-cuda-vmm.h"
+ #include "ggml-cuda-vmm-region.h"
+ #include "ggml-cuda-moe-cache-hooks.cuh"
+@@ -14460,6 +14461,14 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+     static const bool disable_fusion = [] { const char * e = getenv("GGML_CUDA_DISABLE_FUSION"); return e != nullptr && std::atoi(e); }();
+ 
+     if (!disable_fusion) {
++        for (int i = 0; i < cgraph->n_nodes; ++i) {
++            ggml_tensor * coeff = nullptr;
++            ggml_tensor * dst   = nullptr;
++            if (const int n = ggml_cuda_dflash_conv_match(cgraph, i, cuda_ctx->device, &coeff, &dst)) {
++                params->add_alloc_dep(params->user_data, coeff, dst);
++                i += n - 1;
++            }
++        }
+         // Keep the external/read inputs of the Inkling 2 depth-mix (mix()) and loop-controller fusions alive until the
+         // fused output.  Upstream's view-parent in-place reuse (866dc60a3) lets the allocator hand a source that the
+         // unfused graph releases at the window's first node to the fused output, which makes that fusion's own range
+diff --git a/src/models/dflash2.cpp b/src/models/dflash2.cpp
+index 32e9c78b52..c327c7e00e 100644
+--- a/src/models/dflash2.cpp
++++ b/src/models/dflash2.cpp
+@@ -70,6 +70,8 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
+ 
+     const int64_t block_size = n_tokens / n_blocks;
+     ggml_context * ctx0 = g.ctx0;
++    // the input first, so that the nodes of the convolution are consecutive and a backend can fuse them
++    ggml_build_forward_expand(g.gf, hidden);
+     // ggml_cont copies even when the tensor is already contiguous
+     if (!ggml_is_contiguous(hidden) || hidden->ne[1] != n_tokens) {
+         hidden = ggml_cont_2d(ctx0, hidden, hidden_size, n_tokens);
+-- 
+2.53.0
+
