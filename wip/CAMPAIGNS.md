@@ -1,3 +1,11 @@
+> **ARCHIVED (2026-12-25, r638): PR #646 RDNA3_0 head-128 GQA-16 q8_0 attention + DFlash-2 conv fusion promoted to `archive/work/`** --
+> contributor PR #646 (`@briansp2020` `register`) was folded by line ownership into existing blocks `0004` + `0012` + `0014` + `0016`
+> in `v20-9c6a37dab-r638` (tree `e479d8147877c2fb2f0be05aff11dc3ea8a1fc11`, derived tip `c03e3458a`).  Review adaptations:
+> packed-mask finite F16 bias added, fixed 96-part decode key partition for width purity, DFlash-2 matcher rewritten for the
+> post-#35371 direct-view graph, KV-staging exclusion.  The submission dir is preserved under
+> `archive/work/pr-646-rdna3-gqa16-attn-dflash-conv-r630/`; record `WORKLOG.md` 261225.017, `INVARIANTS.md` r638,
+> `benchmarks/2026-12-25-pr646-rdna3-gqa16-attn-dflash-conv.md`.
+
 > **ARCHIVED (2026-12-24, r623): PR #624 script-balanced multilingual `--spec-draft-mtp-vocab` subset promoted to `archive/work/`** --
 > contributor PR #624 (`@zhq445078388` `register`) was folded by line ownership into existing blocks `0012` + `0013` + `0017` + `0019`
 > in `v20-6a72ead81-r623` (tree `099216eaa4720b28f0ccb8eb922aa979c7df0688`, derived tip `197522eae`).  The submission

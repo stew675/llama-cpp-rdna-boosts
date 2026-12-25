@@ -1,4 +1,4 @@
-From cd95b72a1c71e9de54ff3124606182ef25b60973 Mon Sep 17 00:00:00 2001
+From 1d856e6522f70db8039513b704a370427c1b68e3 Mon Sep 17 00:00:00 2001
 From: Stew Forster <ci@rdna-boosts.invalid>
 Date: Sun, 6 Dec 2026 22:37:43 -0600
 Subject: [PATCH 12/20] rdna-boosts: block 0012: the model/loader/graph/context
@@ -362,6 +362,8 @@ slot 0 overgrew the region and slot 1 was refused, falling back to the serial wh
 `ffn_up_exps` per layer (respecting the meta split rule and the merge kill switch); the context adds
 one 2048 B tail reserve per staged input (two for a merged pair).  `GGML_SCHED_PREFILL_MOE_MERGE=0`
 keeps the legacy single-table sizing.
+
+r638 (contributor PR #646, register @briansp2020): expand the DFlash-2 convolution's hidden input first in build_dflash2_conv so the dynamic convolution nodes are consecutive for the backend fusion (node order only, every backend).
 ---
  common/common.cpp                             |   439 +-
  common/common.h                               |    28 +-
@@ -511,7 +513,7 @@ keeps the legacy single-table sizing.
  src/models/clef2.cpp                          |    49 +-
  src/models/delta-net-base.cpp                 |   132 +-
  src/models/dflash.cpp                         |   231 +
- src/models/dflash2.cpp                        |    20 +-
+ src/models/dflash2.cpp                        |    22 +-
  src/models/gemma4-assistant.cpp               |    16 +-
  src/models/models.h                           |   259 +-
  src/models/nemochonk.cpp                      |    21 +-
@@ -531,7 +533,7 @@ keeps the legacy single-table sizing.
  tests/test-sched-nosplit.cpp                  |   720 +
  tools/cli/cli.cpp                             |     6 +
  tools/completion/completion.cpp               |     8 +-
- 168 files changed, 45050 insertions(+), 1615 deletions(-)
+ 168 files changed, 45052 insertions(+), 1615 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/gdn-conv-body.inc
  create mode 100644 ggml/src/ggml-cuda/moe-host-pool-overflow-plan.h
  create mode 100644 ggml/src/ggml-cuda/moe-span-ring-plan.h
@@ -56595,7 +56597,7 @@ index 3dcd91c33..b23df1035 100644
  
  // DFlash decoder, dual-mode by batch type:
 diff --git a/src/models/dflash2.cpp b/src/models/dflash2.cpp
-index 66cb1c179..f9f556aba 100644
+index 66cb1c179..954e1b334 100644
 --- a/src/models/dflash2.cpp
 +++ b/src/models/dflash2.cpp
 @@ -1,6 +1,7 @@
@@ -56606,7 +56608,16 @@ index 66cb1c179..f9f556aba 100644
  
  void llama_model_dflash::load_tensors_dflash2() {
      LLAMA_LOAD_LOCALS;
-@@ -134,8 +135,23 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
+@@ -69,6 +70,8 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
+ 
+     const int64_t block_size = n_tokens / n_blocks;
+     ggml_context * ctx0 = g.ctx0;
++    // the input first, so that the nodes of the convolution are consecutive and a backend can fuse them
++    ggml_build_forward_expand(g.gf, hidden);
+     // ggml_cont copies even when the tensor is already contiguous
+     if (!ggml_is_contiguous(hidden) || hidden->ne[1] != n_tokens) {
+         hidden = ggml_cont_2d(ctx0, hidden, hidden_size, n_tokens);
+@@ -134,8 +137,23 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
      const int64_t block_size = std::min<int64_t>(tokens_per_block, hparams.dflash_block_size);
      const int64_t row_used   = top_k + top_k * top_k;
  

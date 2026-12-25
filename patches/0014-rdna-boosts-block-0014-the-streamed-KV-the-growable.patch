@@ -1,4 +1,4 @@
-From 9052eb6a8e0d371272185f2e471468396c4ef004 Mon Sep 17 00:00:00 2001
+From 6c3c6161ca7ce152a48c62533a1920fa75ab217d Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:54 -0600
 Subject: [PATCH 14/20] rdna-boosts: block 0014: the streamed KV: the growable
@@ -78,6 +78,8 @@ device cuMemCreate fails, then retakes it after the hold is released; the reserv
 windowed region on the device.  The mirror fill starts no higher than the segment's valid prefix, and the
 LLAMA_KV_REGION_DEBUG grow line also logs a slide whose mapped total did not change (a pre-committed flip
 changes mapped_host only).  No new env var, option, define or block.
+
+r638 (contributor PR #646, register @briansp2020): ggml_cuda_kv_is_windowed() reports whether a K/V data pointer belongs to a windowed KV region (the RDNA3_0 GQA-16 attention kernel reads K/V directly and declines such regions).
 ---
  common/CMakeLists.txt                         |    3 +
  common/common.cpp                             |  392 +-
@@ -89,13 +91,13 @@ changes mapped_host only).  No new env var, option, define or block.
  common/speculative.cpp                        |  380 +-
  .../speculative-simple/speculative-simple.cpp |    8 +-
  ggml/cmake/common.cmake                       |    1 +
- ggml/src/ggml-cuda/common-context.cuh         |   30 +
+ ggml/src/ggml-cuda/common-context.cuh         |   31 +
  ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh   |    3 +
  ggml/src/ggml-cuda/fattn-vec.cuh              |    2 +
  ggml/src/ggml-cuda/fattn.cu                   |   52 +-
  ggml/src/ggml-cuda/ggml-cuda-vmm-region.cu    |  155 +-
  ggml/src/ggml-cuda/ggml-cuda-vmm-region.h     |    7 +
- ggml/src/ggml-cuda/ggml-cuda.cu               | 5663 ++++++++++++++---
+ ggml/src/ggml-cuda/ggml-cuda.cu               | 5670 ++++++++++++++---
  ggml/src/ggml-cuda/kv-pool.cu                 |    5 +
  .../template-instances/generate_cu_files.py   |   50 +-
  ggml/src/ggml-hip/CMakeLists.txt              |   10 +
@@ -120,7 +122,7 @@ changes mapped_host only).  No new env var, option, define or block.
  tests/test-recurrent-state-depth.cpp          |    1 +
  tests/test-spec-type-exclusion.cpp            |   83 +
  tests/test-speculative-adaptive.cpp           |  235 +
- 41 files changed, 9903 insertions(+), 984 deletions(-)
+ 41 files changed, 9912 insertions(+), 983 deletions(-)
  create mode 100644 common/fit-draft-balance.h
  create mode 100644 tests/test-fit-draft-balance.cpp
 
@@ -3958,10 +3960,10 @@ index d7f79f501..ad7f13734 100644
              message(FATAL_ERROR "FlashAttention: no tile instance TU for ${COMBINATION}")
          endif()
 diff --git a/ggml/src/ggml-cuda/common-context.cuh b/ggml/src/ggml-cuda/common-context.cuh
-index 25885273e..fe7be9fe4 100644
+index 25885273e..233d01fc8 100644
 --- a/ggml/src/ggml-cuda/common-context.cuh
 +++ b/ggml/src/ggml-cuda/common-context.cuh
-@@ -124,11 +124,32 @@ void     ggml_cuda_graph_mem_freed(int device);
+@@ -124,11 +124,33 @@ void     ggml_cuda_graph_mem_freed(int device);
  //               KV layer (the §2.2 protocol).
  //   capture_close() -- see the definition: ROCm refuses a capture whose forked copy stream was never
  //               RE-JOINED, and the last fill's reader is the next step.
@@ -3970,6 +3972,7 @@ index 25885273e..fe7be9fe4 100644
 +        int64_t n_kv_rows, const char ** k_stage, const char ** v_stage, int * n_stage);
 +void ggml_cuda_kv_stage_end(ggml_backend_cuda_context & cuda_ctx);
 +bool ggml_cuda_kv_stage_graphs_declined();
++bool ggml_cuda_kv_is_windowed(const void * data);
 +void ggml_cuda_kv_stage_capture_begin(ggml_backend_cuda_context * cuda_ctx);
 +void ggml_cuda_kv_stage_capture_close(ggml_backend_cuda_context * cuda_ctx);
 +
@@ -3994,7 +3997,7 @@ index 25885273e..fe7be9fe4 100644
      virtual bool set_wide_routing(bool /*on*/) { return true; }
  };
  
-@@ -1706,12 +1727,17 @@ struct ggml_backend_cuda_context {
+@@ -1706,12 +1728,17 @@ struct ggml_backend_cuda_context {
      // `obj` is the host-side wrapper the `del` callback destroys; `dev` is the DEVICE buffer inside it, which is
      // what the pool's LIFO is about (the two are different address spaces -- handing the wrapper to the pool would
      // compare a heap pointer against a device VA and defer every release).
@@ -4012,7 +4015,7 @@ index 25885273e..fe7be9fe4 100644
          while (!pool_stack.empty() && pool_stack.back().dead) {
              // A kill only frees the block when it is REALLY the pool's newest allocation.  `pool_stack` holds
              // the cached blocks and cannot see the plain `ggml_cuda_pool_alloc` temporaries of every caller, so
-@@ -1720,6 +1746,9 @@ struct ggml_backend_cuda_context {
+@@ -1720,6 +1747,9 @@ struct ggml_backend_cuda_context {
              // three plain blocks above it, and the clear at ITS exit would then free offset 0 below them -- the
              // r414 class again, measured on gfx1201 as TODO #444's `pool free OUT OF ORDER` abort.  A block that
              // is not the newest stays dead and is drained (top first) by `pool_stack_release_all` at graph end.
@@ -4022,7 +4025,7 @@ index 25885273e..fe7be9fe4 100644
              pool_stack.back().del(pool_stack.back().obj);
              pool_stack.pop_back();
          }
-@@ -1825,6 +1854,7 @@ struct ggml_backend_cuda_context {
+@@ -1825,6 +1855,7 @@ struct ggml_backend_cuda_context {
          }
          bf16_src1_cache_clear();
          auto * buf = new ggml_cuda_pool_alloc<nv_bfloat16>(pool(), n);
@@ -4357,7 +4360,7 @@ index 1667e6b6a..63b85ad05 100644
  //
  // This is what makes a *windowed* KV possible without touching a kernel: one VA reservation, the resident
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 7f7cceb9e..17f201970 100644
+index 7f7cceb9e..144f73222 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -4,6 +4,11 @@
@@ -4517,7 +4520,7 @@ index 7f7cceb9e..17f201970 100644
              };
          }
          ggml_backend_cuda_buffer_type_initialized = true;
-@@ -3176,1077 +3243,4803 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
+@@ -3176,1077 +3243,4812 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
      return &ggml_backend_cuda_buffer_types[device];
  }
  
@@ -6355,21 +6358,11 @@ index 7f7cceb9e..17f201970 100644
 -static __device__ __forceinline__ float ggml_cuda_ce_fwht_step(float v, int lane) {
 -    const float o = ggml_cuda_ce_xor<m>(v);
 -    return (lane & m) ? (o - v) : (v + o);
--}
 +    ggml_cuda_kv_stage_operand e;
 +    if (!resolve(k_data, e)) {
 +        return false;
 +    }
- 
--// One normalized 32-point Walsh-Hadamard transform, five butterflies.  Its own inverse: each step is an
--// involution that doubles the value, and 2^5/32 = 1.
--static __device__ __forceinline__ float ggml_cuda_ce_fwht32(float v, int lane) {
--    v = ggml_cuda_ce_fwht_step<1>(v, lane);
--    v = ggml_cuda_ce_fwht_step<2>(v, lane);
--    v = ggml_cuda_ce_fwht_step<4>(v, lane);
--    v = ggml_cuda_ce_fwht_step<8>(v, lane);
--    v = ggml_cuda_ce_fwht_step<16>(v, lane);
--    return v * 0.17677669529663687f; // 1/sqrt(32)
++
 +    // The layer registry is PER REGION (see ggml_cuda_kv_stage_cache_key): under a tensor split each child has
 +    // its own region, its own ring and therefore its own layer order and per-layer pointers.
 +    ggml_cuda_kv_stage_cache & c = g_kv_stage_caches[{ cache, e.ctx }];
@@ -6402,15 +6395,15 @@ index 7f7cceb9e..17f201970 100644
 +    return true;
  }
  
--// Quantize the 32 values held by one lane group into one q8_0 block, with the scale rounded to fp16
--// FIRST so that the dequantize side of the same block sees exactly the scale the quantize side used.
--static __device__ __forceinline__ void ggml_cuda_ce_q8_store(float v, block_q8_0 * __restrict__ dst, int lane) {
--    const float     amax = warp_reduce_max<32>(fabsf(v));
--    const ggml_half dh   = __float2half(amax / 127.0f);
--    const float     d    = __half2float(dh);
--    dst->qs[lane] = d > 0.0f ? (int8_t) max(-127, min(127, __float2int_rn(v / d))) : (int8_t) 0;
--    if (lane == 0) {
--        dst->d = dh;
+-// One normalized 32-point Walsh-Hadamard transform, five butterflies.  Its own inverse: each step is an
+-// involution that doubles the value, and 2^5/32 = 1.
+-static __device__ __forceinline__ float ggml_cuda_ce_fwht32(float v, int lane) {
+-    v = ggml_cuda_ce_fwht_step<1>(v, lane);
+-    v = ggml_cuda_ce_fwht_step<2>(v, lane);
+-    v = ggml_cuda_ce_fwht_step<4>(v, lane);
+-    v = ggml_cuda_ce_fwht_step<8>(v, lane);
+-    v = ggml_cuda_ce_fwht_step<16>(v, lane);
+-    return v * 0.17677669529663687f; // 1/sqrt(32)
 +// The declare hook.  A plain (per-device region) cache is one call; a TENSOR SPLIT is a Meta KV whose children are
 +// the per-device regions, and there the model-side pointer is the Meta VA, which lands in no child region.  The
 +// per-child pointers do resolve (measured 2026-12-04: the launcher's own `begin` pointer lands in the child region
@@ -6463,17 +6456,19 @@ index 7f7cceb9e..17f201970 100644
 +        warned_split = true;
 +        GGML_LOG_INFO("%s: the KV stage is declined under a row-split KV (an all-reduce is active): the "
 +                      "windowed KV reads its spill in place, which is the faster transport here\n", __func__);
-     }
++    }
 +    return false;
  }
  
--// phase 0: fp32 -> q8_0 of the rotated block
--static __global__ void ggml_cuda_ce_q8_quant(const float * __restrict__ x, block_q8_0 * __restrict__ y,
--                                             int64_t nblocks) {
--    const int     lane = threadIdx.x % 32;
--    for (int64_t b = (int64_t) blockIdx.x * GGML_CUDA_CE_Q8_GROUPS + threadIdx.x / 32; b < nblocks;
--         b += (int64_t) gridDim.x * GGML_CUDA_CE_Q8_GROUPS) {
--        ggml_cuda_ce_q8_store(ggml_cuda_ce_fwht32(x[b * QK8_0 + lane], lane), &y[b], lane);
+-// Quantize the 32 values held by one lane group into one q8_0 block, with the scale rounded to fp16
+-// FIRST so that the dequantize side of the same block sees exactly the scale the quantize side used.
+-static __device__ __forceinline__ void ggml_cuda_ce_q8_store(float v, block_q8_0 * __restrict__ dst, int lane) {
+-    const float     amax = warp_reduce_max<32>(fabsf(v));
+-    const ggml_half dh   = __float2half(amax / 127.0f);
+-    const float     d    = __half2float(dh);
+-    dst->qs[lane] = d > 0.0f ? (int8_t) max(-127, min(127, __float2int_rn(v / d))) : (int8_t) 0;
+-    if (lane == 0) {
+-        dst->d = dh;
 +// wip/adaptive-kv-stream-comparison S3 (a DIAGNOSTIC, default off): WHY `begin` declined.  The census counts the
 +// refusals that reach the ring, not the silent ones before it, so a prefill arm that stages nothing had no
 +// readable reason.  One line per distinct reason under `GGML_CUDA_FA_STAGE_PROBE`, capped.
@@ -6492,6 +6487,22 @@ index 7f7cceb9e..17f201970 100644
 +        seen[n_seen++] = why;
 +        GGML_LOG_INFO("%s: KV stage begin declined: %s\n", __func__, why);
      }
+ }
+ 
+-// phase 0: fp32 -> q8_0 of the rotated block
+-static __global__ void ggml_cuda_ce_q8_quant(const float * __restrict__ x, block_q8_0 * __restrict__ y,
+-                                             int64_t nblocks) {
+-    const int     lane = threadIdx.x % 32;
+-    for (int64_t b = (int64_t) blockIdx.x * GGML_CUDA_CE_Q8_GROUPS + threadIdx.x / 32; b < nblocks;
+-         b += (int64_t) gridDim.x * GGML_CUDA_CE_Q8_GROUPS) {
+-        ggml_cuda_ce_q8_store(ggml_cuda_ce_fwht32(x[b * QK8_0 + lane], lane), &y[b], lane);
++// true when the K or V view at data belongs to a KV region that keeps only its newest cells in VRAM
++bool ggml_cuda_kv_is_windowed(const void * data) {
++    if (!g_kv_stage_any.load(std::memory_order_relaxed)) {
++        return false;
+     }
++    std::lock_guard<std::mutex> lock(g_kv_stage_mutex);
++    return g_kv_stage_ops.count(data) != 0;
  }
  
 -// phase 1b: own fp32 chunk (may be null = this rank holds no contribution) + every peer's dequantized
@@ -6851,12 +6862,12 @@ index 7f7cceb9e..17f201970 100644
 +    ggml_cuda_kv_stage_ring * r = p.bctx->kv_ring;
 +    if (r == nullptr || r->disabled) {
 +        return;
-     }
++    }
 +    ggml_cuda_set_device(cuda_ctx.device);
 +    if (!ggml_cuda_kv_stage_ring_init(r, cuda_ctx.device)) {
 +        r->disabled = true;   // no events: nothing to record, nothing to fill
 +        return;
-+    }
+     }
 +    // The kernel that reads the slot is now ENQUEUED on the compute stream: record that, so the copy stream can
 +    // wait on it before it overwrites the slot.  With two slots the next fill targets the OTHER one, whose last
 +    // reader was the previous FA layer -- so the fill has two layers of slack, and nothing waits on the copy
@@ -10206,7 +10217,7 @@ index 7f7cceb9e..17f201970 100644
  static void * ggml_backend_cuda_comm_init(ggml_backend_t * backends, size_t n_backends) {
      for (size_t i = 0; i < n_backends; i++) {
          if (!ggml_backend_is_cuda(backends[i])) {
-@@ -6898,6 +10691,7 @@ static bool ggml_backend_cuda_device_supports_buft(ggml_backend_dev_t dev, ggml_
+@@ -6898,6 +10700,7 @@ static bool ggml_backend_cuda_device_supports_buft(ggml_backend_dev_t dev, ggml_
          // this device's split and `MUL_MAT_ID` reads it in place.  Not a host buft on purpose: a host buft would
          // make the table a scheduler INPUT and re-upload the expert bank on every ubatch.
          (ggml_backend_buft_is_cuda_gtt_store(buft) && buft->device == dev) ||
@@ -10214,7 +10225,7 @@ index 7f7cceb9e..17f201970 100644
  }
  
  static int64_t get_op_batch_size(const ggml_tensor * op) {
-@@ -6915,6 +10709,15 @@ static int64_t get_op_batch_size(const ggml_tensor * op) {
+@@ -6915,6 +10718,15 @@ static int64_t get_op_batch_size(const ggml_tensor * op) {
      }
  }
  
@@ -10230,7 +10241,7 @@ index 7f7cceb9e..17f201970 100644
  static bool ggml_backend_buft_is_cuda_host_expert(ggml_backend_buffer_type_t buft) {
      // r307: the pageable model mapping behind the pool (`ROCm_HostMap`) is the second half of the tier.  It is
      // recognised by its name because `ggml_backend_buft_is_cuda_host()` above is the PINNED type's identity, and
-@@ -7936,8 +11739,90 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
+@@ -7936,8 +11748,90 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
      GGML_UNUSED(reg);
  }
  
