@@ -16,6 +16,14 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261225.008 (r633) -- release actions: tag/push, fork refresh; container publish on the radiance worker owed
+
+**Release actions.**  Release commit `465c75b6eafb62a14b9d11479b0b9f7126127fee` on `main` tagged annotated `v20-9c6a37dab-r633` (`git ls-remote origin refs/tags/v20-9c6a37dab-r633` -> `2164b7a1f7fa5ca7ff96945184808e3eafe80202`, tag object for `465c75b6`) and pushed to `origin main` + tag (`origin/main` -> `465c75b6`).  `scripts/fork-refresh.sh --push --yes`: strict 21/21 apply at base `9c6a37dab`, tree `07cd7a97e32c7e92e18aa5bcc6c72382027f9385` match, applied tip `f725d04d9` == `release.json.tip`, force-with-lease push to `git@github.com:stew675/llama.cpp.git` (`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` confirms `f725d04d9e624e19d5e267cc25afe2e12611b9fc`).
+
+**PR reply.**  Contributor PR #636 answered with the verification, broader-arch findings, adaptations and release pointers and closed as completed (integrated, not merged).
+
+**Containers (owed).**  `scripts/build-containers.sh --verify-only` immediately after the tag reported `3 missing, 0 stale, 0 module-coverage, 0 unverifiable, 3/6 present` for `v20-9c6a37dab-r633` (missing `full-rocm-10.2-v20-9c6a37dab-r633`, `rocm-10.2-v20-9c6a37dab-r633` and module coverage; moving tags still on digest `854a444ff9e0`).  The off-host radiance worker (`scripts/container-watch.sh`) builds them from the pushed tag; re-run `--verify-only` after the worker reports.
+
 ## 261225.007 (r633) -- PR #636 integrated (blocks `0001` + `0007`): RDNA few-waves matmul occupancy for RDNA3/3.5/4, Q4_K MMVQ kept RDNA3_0-only; release `v20-9c6a37dab-r633` prepared
 
 **Assessment (contributor PR #636, `@Radu0120`, base r628).**  The mechanism is sound: `amdgpu_waves_per_eu` changes only VGPR/occupancy codegen, the arithmetic is unchanged, and both submitted patches applied cleanly to r632.  Reproduced on Linux ROCm 10.2 gfx1100 (`fingon`): Glimmer 1.5 30B Q4_K_XL `llama-bench -p 1,2,4,6,8,9,12,16`: pp2..pp8 +3.4/+3.2/+8.1/+10.8 % and pp9/12/16 +16.5/+15.3/+15.3 %; width probe P=4096 ub=512 KV=iq4_nl on/off identical arm hashes; `MUL_MAT` q4_K/q5_K/q6_K/iq4_nl on/off all pass; Glimmer + DFlash2 `--spec-draft-n-max 15` greedy text and acceptance identical on/off (`918 chars sha=9c7d38614880`, acceptance `1.00000 (89/89)`, mean len 15.83).
