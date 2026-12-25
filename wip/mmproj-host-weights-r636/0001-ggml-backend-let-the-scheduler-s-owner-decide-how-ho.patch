@@ -1,0 +1,97 @@
+From 332cc582c9904b71b1c9c2efe3f22042f8b9676a Mon Sep 17 00:00:00 2001
+From: Radu0120 <74659438+Radu0120@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 16:15:52 +0100
+Subject: [PATCH 1/2] ggml-backend: let the scheduler's owner decide how host
+ weights are used
+
+Two settings for a scheduler whose graphs have no routed experts:
+
+- set_stage_min_tokens: the staging width gate. By default it is calibrated
+  from the link with a 512 MiB probe, and on Windows that memory stays
+  occupied after the free (issue #97).
+- set_offload_all: run ops with host weights on the device at any batch
+  size. By default ops with fewer than 32 rows are computed on the CPU,
+  which mixes two devices in one graph and changes the rounding.
+
+Both are off by default.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ ggml/include/ggml-backend.h |  9 +++++++++
+ ggml/src/ggml-backend.cpp   | 19 ++++++++++++++++++-
+ 2 files changed, 27 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
+index 897f7f485..a90fa466d 100644
+--- a/ggml/include/ggml-backend.h
++++ b/ggml/include/ggml-backend.h
+@@ -664,6 +664,15 @@ GGML_API bool                 ggml_backend_event_elapsed_time(ggml_backend_event
+     // Set a callback to be called when the compute buffers of a graph are being reallocated
+     GGML_API void                 ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data);
+ 
++    // Set the batch width from which host weights are staged (uploaded ahead of the split that reads them)
++    // 0 (default): calibrated from the link. The calibration allocates a 512 MiB probe, which Windows does not give back
++    // An explicit GGML_SCHED_STAGE_MIN_TOKENS wins over both
++    GGML_API void                 ggml_backend_sched_set_stage_min_tokens(ggml_backend_sched_t sched, int64_t n_tokens);
++
++    // Run every supported op with host weights on the device, also below the backend's minimum batch size (default: false)
++    // Needs op_offload. For graphs that must not mix devices, where a small batch would otherwise be computed on the CPU
++    GGML_API void                 ggml_backend_sched_set_offload_all(ggml_backend_sched_t sched, bool offload_all);
++
+     //
+     // Meta backend
+     //
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 7be6aff1f..715a671c0 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -1648,6 +1648,9 @@ struct ggml_backend_sched_moe_ns {
+ #define GGML_SCHED_PIPE_SPLITS 512
+ 
+ struct ggml_backend_sched {
++    int64_t stage_min_tokens; // the staging width gate set by the owner, 0: calibrate it from the link
++    bool    offload_all;      // set by the owner: ops with host weights run on the device at any batch size
++
+     bool is_reset; // true if the scheduler has been reset since the last graph split
+     bool is_alloc;
+ 
+@@ -1997,7 +2000,8 @@ static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, st
+                         if (src_buft_dev != nullptr && bdev != src_buft_dev && !meta_dev_contains(bdev, src_buft_dev)) {
+                             continue;
+                         }
+-                        if (ggml_backend_supports_op(sched->backends[b], tensor) && ggml_backend_offload_op(sched->backends[b], tensor)) {
++                        if (ggml_backend_supports_op(sched->backends[b], tensor) &&
++                            (sched->offload_all || ggml_backend_offload_op(sched->backends[b], tensor))) {
+                             SET_CAUSE(tensor, "1.off");
+                             return b;
+                         }
+@@ -4150,6 +4154,9 @@ static int64_t sched_stage_min_tokens(ggml_backend_sched_t sched) {
+     if (e != nullptr) {
+         return (int64_t) atoll(e);
+     }
++    if (sched->stage_min_tokens > 0) {
++        return sched->stage_min_tokens;   // no calibration: its probe holds 512 MiB of VRAM on Windows (issue #97)
++    }
+     static int64_t calibrated = -1;
+     if (calibrated < 0) {
+         float bw = 0.0f;
+@@ -6358,6 +6365,16 @@ void ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_ba
+     sched->callback_realloc_user_data = user_data;
+ }
+ 
++void ggml_backend_sched_set_stage_min_tokens(ggml_backend_sched_t sched, int64_t n_tokens) {
++    GGML_ASSERT(sched);
++    sched->stage_min_tokens = n_tokens;
++}
++
++void ggml_backend_sched_set_offload_all(ggml_backend_sched_t sched, bool offload_all) {
++    GGML_ASSERT(sched);
++    sched->offload_all = offload_all;
++}
++
+ int ggml_backend_sched_get_n_splits(ggml_backend_sched_t sched) {
+     GGML_ASSERT(sched);
+     return sched->n_splits;
+-- 
+2.54.0.windows.1
+
