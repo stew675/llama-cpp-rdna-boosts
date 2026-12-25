@@ -16,6 +16,14 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261225.024 (r641) -- release actions: tag/push, fork refresh, PR #647 answered and closed; container publish on the radiance worker owed
+
+**Release actions.**  Release commit `a1c04eb44884166de7b518d06be1975201fdd862` on `main` tagged annotated `v20-9c6a37dab-r641` (`git ls-remote origin refs/tags/v20-9c6a37dab-r641` -> `662e941ba7e80e3749c520e8d2733d3885206bff`) and pushed to `origin main` + tag.  `scripts/fork-refresh.sh --push --yes`: strict 21/21 apply at base `9c6a37dab`, tree `e442d7e0471545b9507a96eae3b81db015035fbd` match, applied tip `5d8b508e0` == `release.json.tip`, force-with-lease push to `git@github.com:stew675/llama.cpp.git`; `gh api repos/stew675/llama.cpp/branches/rdna-boosts` confirms tip `5d8b508e0c3c43024c0a6efc925c47a464ed70ae` and tree `e442d7e0471545b9507a96eae3b81db015035fbd`.
+
+**PR reply.**  Contributor PR #647 answered with the assessment, adaptations and release pointers (integrated, not merged) and closed as completed.
+
+**Containers (owed).**  `scripts/build-containers.sh --verify-only` immediately after the tag reported `3 missing, 0 stale, 0 module-coverage, 0 unverifiable, 3/6 present` for `v20-9c6a37dab-r641` (missing `full-rocm-10.2-v20-9c6a37dab-r641`, `rocm-10.2-v20-9c6a37dab-r641` and module coverage; moving tags still present on digest `da04135cb72b`).  The off-host radiance worker (`scripts/container-watch.sh`) builds them from the pushed tag; re-run `--verify-only` after the worker reports.
+
 ## 261225.023 (r641) -- PR #647 integrated (blocks `0012` + `0018`): `--mmproj-host-weights` keeps the multimodal projector's large weights in host memory while the GPU encodes; release `v20-9c6a37dab-r641` prepared
 
 **Assessment (contributor PR #647, `@Radu0120`, base r636).**  Two commits, sound and exact: (1) generic scheduler-owner controls
