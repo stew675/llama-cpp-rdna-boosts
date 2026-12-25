@@ -1,0 +1,54 @@
+From 71e74a93fad48c9c0df36674f672d545f4aa30ab Mon Sep 17 00:00:00 2001
+From: Radu0120 <74659438+Radu0120@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 21:34:29 +0100
+Subject: [PATCH 2/2] tests: head size 128, GQA 16 attention over iq4_nl K/V
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ tests/test-backend-ops/attention.cpp | 29 ++++++++++++++++++----------
+ 1 file changed, 19 insertions(+), 10 deletions(-)
+
+diff --git a/tests/test-backend-ops/attention.cpp b/tests/test-backend-ops/attention.cpp
+index 3fe8e9742..cb67c7ca6 100644
+--- a/tests/test-backend-ops/attention.cpp
++++ b/tests/test-backend-ops/attention.cpp
+@@ -1874,17 +1874,26 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+         }
+     }
+ 
+-    // RDNA3_0 dedicated head-128 GQA-16 q8_0 prefill path (Q >= 192): a packed mask with finite
++    // RDNA3_0 dedicated head-128 GQA-16 q8_0 / iq4_nl prefill path (Q >= 192): a packed mask with finite
+     // biases and a fully-masked interior run, and the derived mask form with a hole.
+-    for (int64_t kv : {512, 2048}) {
+-        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, kv, 256, true, false, 0, 0, GGML_PREC_F32,
+-                            GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 0, 0, 1, false, false, false, true));
+-        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, kv, 256, false, false, 0, 0, GGML_PREC_F32,
+-                            GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 0, 0, 1, false, true, true, false));
+-    }
+-    // Multi-stream decode/verify on the same path (stream offsets in Q/K/V/dst).
+-    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 2}, 512, 8, true, false, 0, 0, GGML_PREC_F32,
+-                        GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
++    for (ggml_type type_KV : {GGML_TYPE_Q8_0, GGML_TYPE_IQ4_NL}) {
++        for (int64_t kv : {512, 2048}) {
++            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, kv, 256, true, false, 0, 0, GGML_PREC_F32,
++                                type_KV, type_KV, {0, 1, 2, 3}, true, false, 0, 0, 1, false, false, false, true));
++            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, kv, 256, false, false, 0, 0, GGML_PREC_F32,
++                                type_KV, type_KV, {0, 1, 2, 3}, true, false, 0, 0, 1, false, true, true, false));
++        }
++        // Multi-stream decode/verify on the same path (stream offsets in Q/K/V/dst).
++        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 2}, 512, 8, true, false, 0, 0, GGML_PREC_F32,
++                            type_KV, type_KV));
++    }
++    // iq4_nl decode/verify widths, packed and derived mask, in the memory layout of the KV cache.
++    for (int nb : {1, 4, 8}) {
++        for (bool derived : {false, true}) {
++            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 1024, nb, true, false, 0, 0, GGML_PREC_F32,
++                                GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_NL, {0, 2, 1, 3}, true, false, 0, 0, 1, false, derived));
++        }
++    }
+ 
+     // Small head sizes can need fewer threads than the default scalar Vulkan workgroup.
+     for (int h : {8, 16}) {
+-- 
+2.54.0.windows.1
+
