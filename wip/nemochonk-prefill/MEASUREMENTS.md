@@ -587,3 +587,224 @@ slower than the dense score kernel; the saving is the eliminated full-row radix 
   299K +9.1 % pinned) and the memory/arena recovery is the major STEP 2 win.  Filter-kernel overhead vs
   dense (~6 %) and sample pass (~1 %) are the remaining micro-tuning targets (larger key tile / fewer
   barriers), not correctness.
+
+## 9. STEP 3 — expert batching / prompt-pass amortisation (2026-12-25)
+
+**Status:** STEP 3 measurement-first survey complete and the low-risk staging/prompt-pass fixes are
+implemented on the WIP branch; the layer-major multi-chunk prompt-pass prototype was **not warranted** by the
+profile (see §9.4).  WIP code is on `~/llama.cpp` branch `wip/nemochonk-prefill` at commit `b27a1145a`
+(base `311bdb4a0`, built in `build-rocm`).  Only `ggml/src/ggml-backend.cpp` moved.  Nothing is in
+`patches/`, no delivery default or `TODO.md` item changed.  New default-off WIP switch
+`LLAMA_NEMOCHONK_STEP3` (bitmask, default 0): bit 0 = stage the first wide graph instead of the
+compute-stream gather; bit 1 = short decode-band tail gather fallback when the cache take-over declines.
+Census: `LLAMA_NEMOCHONK_STEP3_CENSUS=1`, `-lv 4`.
+
+### 9.1 Measurement-first: what STEP 3 actually costs on this model/box
+
+**Caveat on the census sweep:** the first census sweep set `LLAMA_NEMOCHONK_INDEXER_TOPK_CENSUS=1`, which
+calls `cudaStreamSynchronize` + a D2H copy per indexer call (`lightning-indexer-topk.cu`); its wall times are
+therefore inflated and are **not** performance numbers.  Only its allocator/staging byte lines are used
+below; all timing was re-run clean (no indexer census env) with `llama-bench` / `llama-cli`.
+
+**Ubatch sweep (clean, `llama-bench -p P -n 0 -ngl 99 -ncmoe 40 --host-experts auto -fa on -ctk q8_0
+-ctv q8_0 -b <b> -ub <UB> -r 1`, S3+I1; `-b = 8192` up to UB 8192 and `-b = UB` above, `-o md`; logs
+`results/step3-bench-{pp8192,pp32768}-ub*-pin-S3-I1.log` and `step3-bench-default-*`):**
+
+| prompt | `-ub 2048` | `-ub 4096` | `-ub 8192` | `-ub 12288` | `-ub 16384` |
+|---|---:|---:|---:|---:|---:|
+| 8K pinned (`ROCBLAS_USE_HIPBLASLT=0 MOE_EXPERT_HEATMAP=load`) | 1392.67 | 1521.20 | **1536.55** | 1532.61 | 1529.91 |
+| 32K pinned | 1323.85 | 1412.91 | **1493.26** | 1482.95 | 1437.09 |
+| 8K default (no pin) | — | — | 3208.12 | 3342.24 | 3323.14 |
+| 32K default | 2031.15 | 2750.90 | 3161.73 | 3190.02 | 2862.56 |
+| 64K default | — | — | **2906.44** | 2837.37 | 2644.61 |
+
+- At 8K/32K pinned and 32K/64K default the warm sweet spot is **`-ub 8192`**; 12288 is within noise at 32K
+  and **slower at 64K** (-2.4 %); 16384 regresses 32K default (-9.5 %) and 64K default (-9.0 %), and the
+  production-default 32K/64K ub16384 arms print the allocator warning
+  `auto arena 4105.5 / 3927.0 MiB is below the floor (8225.3 MiB ...)`.  **`-ub 16384` is not safe with the
+  default arena**; 12288 at 32K pinned reaches compute buffer 6628 MiB / arena 15708 MiB (still above the
+  8.2 GiB floor at 32K, but its 299K compute budget was not accepted without a dedicated 299K check).
+- 8K prompt (8192 tokens) with `-b 12288/16384` only changes `n_batch` wrapping (the prompt is still one
+  8192-token ubatch); the small difference there is run noise.
+
+**Ubatch memory / staging census** (`llama-cli -f prompt -n 0 -lv 4`, no text arm; logs
+`results/step3-census-pp*-pin-S3-I1.log`; the `device gather` column is the pre-STEP-3 first-chunk gather;
+staging fills are `prefill fills: ok=` and host bytes are the full-table `BULK` copies):
+
+| prompt | ub | compute buffer | auto arena | staged fills (`56` = one chunk) | host copies | gather calls |
+|---|---:|---:|---:|---:|---:|---:|
+| 8K | 2048 | 1898.08 MiB | 20616.8 MiB | 168 (3 chunks) | 137088.0 MiB | 56 |
+| 8K | 4096 | 2896.92 MiB | 19545.8 MiB | 56 (1 chunk) | 45696.0 MiB | 56 |
+| 8K | 8192 | 3996.99 MiB | 18474.8 MiB | 0 | 0 | 56 |
+| 8K | 12288 | 4496.40 MiB | 17939.2 MiB | 0 | 0 | 56 |
+| 8K | 16384 | 4496.40 MiB | 17939.2 MiB | 0 | 0 | 56 |
+| 32K | 2048 | 2003.68 MiB | 20349.0 MiB | 840 (15 chunks) | 444111.2 MiB | 56 |
+| 32K | 4096 | 3108.12 MiB | 19278.0 MiB | 392 (7 chunks) | 319872.0 MiB | 56 |
+| 32K | 8192 | 4419.39 MiB | 17850.0 MiB | 168 (3 chunks) | 137088.0 MiB | 56 |
+| 32K | 12288 | 6628.26 MiB | 15708.0 MiB | 112 (2 chunks) | 91392.0 MiB | 56 |
+| 32K | 16384 | 8837.13 MiB | 13476.8 MiB | 56 (1 chunk) | 36845.9 MiB | 56 |
+
+One full host-expert set is **45 696 MiB = 44.6 GiB** (56 tables × 512 experts × 1.59 MiB): every staged
+chunk moves it again.  At 32K/ub8192 that is 137 GiB in 3 staged chunks; at 299K/ub8192 it is 37 chunks ×
+45 696 MiB = 1.69 TiB (`prefill fills: ok=2072 ... host_copies=1690752.0 MiB` in the STEP-3 299K log).
+
+**Existing staging transport knobs at 32K pinned / ub8192** (all `llama-bench -r 1`, logs
+`results/step3-stage-*-pp32768-ub8192-pin-S3-I1.log`):
+
+| arm | tok/s | reading |
+|---|---:|---|
+| default | 1498.47 | auto `stage_bulk_form` |
+| `MOE_HOST_POOL_STAGE_BULK=2` (hybrid, default merge floor) | 1494.22 | within noise |
+| `MOE_HOST_POOL_STAGE_BULK=2 MOE_HOST_POOL_STAGE_MERGE_FLOOR=0` | 1491.37 | within noise |
+| `MOE_HOST_POOL_STAGE_BULK=1` | 1467.75 | same auto bulk form, run spread |
+| `MOE_HOST_POOL_STAGE_BULK=0` (two-tier kernel) | 1280.05 | -14.6 % |
+| `GGML_SCHED_DEVGATHER=1` (force gather every chunk) | 1393.22 | -7.0 % |
+
+- The staging transport is materially better than the gather/two-tier arms; the warm measured pass pays the
+  host copy behind compute (pipeline hides it at ub8192), so the per-chunk copy volume is not the wall
+  bottleneck once the ubatch is wide.
+- **Auto-form flip-flop:** `stage_bulk_form()` switches bulk/hybrid at a calibrated 50 GB/s link, and this
+  box calibrates between **49.8 and 55.2 GB/s** run to run (the logs show both forms on identical
+  configs).  Both forms are within ~2 % at 32K; hybrid does move fewer host bytes.  This is environmental
+  variance, not a STEP 3 win; a later promotion should pin/damp the threshold or state it explicitly.
+
+**Pinned 32K kernel traces (clean, no census env):**
+`~/.cache/rdna-boosts/nemochonk-prefill/profiles/32k-ub{8192,12288}-pin-step3/`.
+At `-ub 8192` the prompt phase (24.0 s wall, 22.8 s kernel busy) breaks down as: dense exact-order BF16
+`mmb_bf16_exact_kernel` **12 955.6 ms (64.6 % of kernel time; this is the `ROCBLAS_USE_HIPBLASLT=0` pin,
+not the production default)**, routed experts + MoE FFN **3762.6 ms (16.5 %)**, GDP recurrent
+**1682.7 ms (7.4 %)**, host-expert staging kernels **1175.0 ms (5.1 % : 600.9 ms gather first chunk +
+571.3 ms 934 tiny stage kernels in the short checkpoint chunk)**, indexer **817.5 ms (3.6 %)**, attention
+FA + sparse mask **581.4 ms (2.5 %)**, other dense ~50 ms.  At `-ub 12288` staging kernels fall to
+**685.6 ms (3.1 %: 682.9 ms gather + no short-tail burst because the checkpoint split does not land on a
+14-token chunk at that batch width)**, routed experts to 3443.3 ms (-8.5 %), GDP/attention/indexer flat,
+so the warm difference is ≈ -0.7 % (12288 has slightly worse 32K pinned warm throughput) while the fresh
+single-process difference is +4.4 % (see §9.3).
+
+**The two fixed overheads STEP 3 actually targeted:**
+1. **First wide graph is forced to gather.**  `sched_stage_exposure_decides()` returns false whenever
+   `!sched->pipe_wide_prev`, so the very first wide chunk after load runs the compute-stream
+   `moe_cache_gather_kernel` over the whole used host set (**600–683 ms serialised on compute**), even
+   though the slab transport region is already carved and the 2-buffer pipeline could hide the fill
+   behind the splits.  This is paid on every fresh process (llama-cli / one-shot server request).
+2. **Short decode-band chunk/tail fallback.**  llama-cli/server context checkpoints split the prompt into
+   short chunks (`checkpoint_offsets = {4 + n_ubatch, 4}`; e.g. 32K = 3×8192 + **14** + 8188 + **4**).
+   A ≤ band (16-token) chunk takes the decode path; where a table is stood down (prefill compute-buffer
+   eviction), `moe_cache_update_host` declines and the scheduler copies the used experts in one
+   `set_tensor_async` run per used run: the 32K pinned trace shows **934 `moe_cache_stage_kernel` launches
+   in 758 ms** and `scheduler pageable-master fallback: 934 ranges, 1693.0 MiB`, costing ~1.1 s for the
+   14-token chunk.  At ub16384 the same tail grows to 1572 ranges / 2963.5 MiB (more stood-down tables).
+
+### 9.2 Implementation (WIP `LLAMA_NEMOCHONK_STEP3`, default off)
+
+`ggml/src/ggml-backend.cpp` only:
+- `bit 0 (1)` — `sched_stage_exposure_decides()` lets the first wide graph evaluate the exposure rule
+  instead of returning "gather" solely because `pipe_wide_prev` is false.  With a carved region and
+  exposure > the form threshold it selects STAGE; the 2-buffer pipeline fills buffer 0 then overlaps
+  the rest with the split compute.  Logs `STEP3 stage-first: ... -> STAGE`.
+- `bit 1 (2)` — in `ggml_backend_sched_copy_input()`, if `moe_cache_update` declines, try the device
+  `moe_cache_gather` hook before the per-used-run copy when the ids tensor is on-device.  Same stream as
+  `update_host` (its arena fills are ordered), one gather kernel per table, no id readback fragmentation.
+  Logs `STEP3 tail-gather: n_tok=... n_used=... n_expert=... table=... rows/expert=...`.
+- `LLAMA_NEMOCHONK_STEP3_CENSUS=1` also prints `STEP3 pass census: n_tok=... staged_tables=...
+  host_bytes=... n_used=... n_expert=... rows_per_expert=...` per staged graph (one per pass).
+- Default mode 0 is a no-op: no new allocations, no change to any arithmetic or dispatch; the delivery
+  default is unchanged.
+
+**Non-vacuity census (`32K`, ub8192, STEP3=3, `-lv 4`, log
+`results/step3-switch-pp32768-ub8192-mode3-census.log`):**
+```
+STEP3 stage-first: first wide graph n_tok=8192 exposed=32463.1 MiB us/tok=83.7 vs 38.0 -> STAGE
+STEP3 pass census: n_tok=8192 staged_tables=56 host_bytes=45696.0 MiB n_used=10 n_expert=512 rows_per_expert=160.00
+... (three 8192 passes + the 8188 pass)
+STEP3 tail-gather: n_tok=14 n_used=10 n_expert=512 table=816.0 MiB rows/expert=0.27   (17 tables)
+device gather: 17 calls (17 pool-backed, 0 by the used-expert bitmap)
+prefill fills: ok=224 ... host_copies=131356.9 MiB ... BULK 224 calls ...
+```
+All 4 wide passes now stage (baseline only staged 3; the first was the 56-call gather), and the 17
+stood-down table tail-gathers replace the 934-range/758 ms fallback.
+
+### 9.3 Oracles and results
+
+All fresh-process arms use `llama-cli -f prompts/prompt-<P>.txt -n 0 --no-display-prompt --single-turn
+-ngl 99 -ncmoe 40 --host-experts auto -fa on -ctk q8_0 -ctv q8_0 -b 8192 -ub 8192`, pinned
+`MOE_EXPERT_HEATMAP=load ROCBLAS_USE_HIPBLASLT=0`, S3+I1, `MOE_HOST_POOL_STAGE_BULK=1` for the isolated
+A/B (no `LLAMA_NEMOCHONK_*_CENSUS`).  Logs `results/step3-ab-*`, `step3-iso-*`, `step3-fresh-*`.
+
+| prompt | mode 0 (baseline) | mode 3 (both bits) | delta | log |
+|---|---:|---:|---:|---|
+| 8K fresh pinned (2 reps) | 1312.95 tok/s | 1407.75 tok/s | **+7.2 %** | `step3-ab-pp8192-ub8192-r{1,2}-*-bulk1.log` |
+| 32K fresh pinned (2 reps) | 1359.85 tok/s | 1419.70 tok/s | **+4.4 %** | `step3-ab-pp32768-ub8192-r{1,2}-*-bulk1.log` |
+| 64K fresh pinned | 1326.9 tok/s | 1362.1 tok/s | **+2.7 %** | `step3-fresh-pp65536-mode{0,3}-pin.log` |
+| 131K fresh pinned | 1241.7 tok/s | 1252.5 tok/s | **+0.9 %** | `step3-fresh-pp131072-mode{0,3}-pin.log` |
+
+**Bit isolation (fresh pinned, `bulk1`):**
+
+| prompt | mode 0 | mode 1 (stage-first) | mode 2 (tail-gather) | mode 3 |
+|---|---:|---:|---:|---:|
+| 8K | 1311.3 | **1403.1** (+7.0 %) | 1313.7 (+0.2 %, inert: no stood-down table) | 1404.2 |
+| 32K | 1357.3 | **1379.7** (+1.7 %) | **1392.1** (+2.6 %) | **1417.7** (+4.5 %) |
+
+The fixed saving is ~0.9–1.1 s per fresh prompt (0.6–0.7 s first-chunk gather + ~0.3–0.7 s tail), so the
+percentage shrinks with context length; at 299K it is below 1 % of a ~4:48 prompt.
+
+**Warm aligned `llama-bench` (no tail, warmup primes `pipe_wide_prev` — expected unchanged):**
+pinned 32K mode3 `1488.84` vs baseline `1498.47` (-0.6 % run spread), pinned 64K mode3 `1427.46` vs
+baseline `1431.91` (-0.3 %).  `llama-bench -p 32782` (14-token tail but no checkpoint split) read
+`1419.63 -> 1421.85` (flat: the warm measured pass re-uses the decoded graph state, and the no-checkpoint
+tail does not land on the stood-down table set the same way); the fresh llama-cli tail arm is the one
+that exercises the checkpoint split.
+
+**299K milestone (`llama-cli -f prompt-299008.txt -n 0 -c 300032 -ub 8192 -lv 4`, pinned, S3+I1,
+mode 3, no indexer census sync; log `results/step3-299k-mode3-lv4-pin.log`):**
+- prompt eval **287.91 s / 299 022 tokens = 1038.60 tok/s** (4:47.9; STEP 2 log with the indexer census
+  sync was 291.73 s / 1025.01 tok/s = 4:59.7);
+- startup `ROCm0` compute buffer reserve **8995.39 MiB** (unchanged from STEP 2), auto arena **11959.5
+  MiB** (> the 8225.3 MiB floor, **no `below the floor` warning**); final
+  **`GPU arena_resident 18018.9 MiB`**;
+- `prefill fills: ok=2072 (=37 chunks × 56 tables) host_copies=1690752.0 MiB` (the first chunk is now
+  staged instead of gathered; the 4110-token checkpoint split chunk is staged too; no fallback warning).
+
+**Correctness oracles (all green):**
+- 8K same-seed greedy text (prompt-8192, `-n 20 --seed 42 --temp 0`, pinned, S3+I1, mode 3):
+  `117 chars sha=77e8cc853f26` — identical to STEP 2 (`results/step3-8k-text-mode3.log`).
+- Final-token logits (`tools/logits-dump` + `tools/compare-logits.py`), mode 3 vs the STEP 2 dumps:
+  8K `mean_KLD=0.000000 same_top1=True maxabs=0.000000` (`step3-logits-8192-ub8192.bin`), 32K
+  `0.000000 / True / 0.000000` (`step3-logits-32768-ub8192.bin`) — **bit-identical**.
+- 32K prefill-logit KLD gate vs the existing base (`scripts/gate-prefill-logits.sh --model <model>
+  --base ~/.cache/rdna-boosts/nemochonk-prefill/kld-32768-ub8192.kld --ctx 32768 --chunks 1 --ub 8192
+  --kv q8_0 --pin "MOE_EXPERT_HEATMAP=load,ROCBLAS_USE_HIPBLASLT=0" --candidate-env
+  "LLAMA_NEMOCHONK_SPARSE_TOPK=3 LLAMA_NEMOCHONK_INDEXER_TOPK=1 LLAMA_NEMOCHONK_STEP3=3"
+  --extra "-ncmoe 40 --host-experts auto"`): **mean KLD 0.000570, same-top-p 98.968 % PASS**
+  (`results/step3-kld-32768-gate.log`), identical to STEP 2; GPU fault check clean.
+- MTP verify: 8K prompt, `-n 20 --seed 42 --temp 0`, plain `--spec-type none` vs
+  `--model-draft mtp-...Q8_0.gguf --spec-type draft-mtp --spec-draft-n-max 3 --spec-draft-p-min 0.05`,
+  mode 0 and mode 3 all read `117 chars sha=77e8cc853f26` (`results/step3-mtp-8k-mode{0,3}-{none,draft}.log`)
+  — draft verify does not move the text, and mode 3 leaves it unchanged.
+- Memory/arena at 8K/32K is byte-identical to the baseline (same compute buffer / auto arena table in
+  §9.1); no new allocation in either mode.
+
+### 9.4 Findings / open points
+
+- **STEP 3 exit criterion (a) is met** for the low-risk direction: the profile shows host staging is
+  hidden behind compute at `-ub 8192` (kernel staging share 5.1 % pinned / ~10 % unpinned, mostly the
+  first-chunk gather and the short-tail burst), and wider ubatches do not buy a warm win (12288 flat/-
+  2.4 % at 64K; 16384 regresses and drops the production-default arena below its floor at 32K/64K).
+- **A layer-major multi-chunk prompt-pass prototype is not warranted on this evidence.**  Its expected
+  upside is the remaining host-copy volume and rows/expert: at ub8192 the copies are already hidden and
+  the 32K forced-ub12288/16384 arms show only ~0-1 % warm gain (or a regression) once the fixed
+  first-chunk/tail overhead is removed.  Against that it needs K-chunk activation storage (hundreds of
+  MiB), chunk-sequential KV/GDP state ordering, and a new graph runner in `llama_context`; the measured
+  ceiling is below the risk/effort of STEP 4 (RDNA4 MXFP4 grouped kernel) and STEP 5 (GDP rectangular
+  state), which own 16.5 % + 7.4 % of the pinned kernel time (and more of the production default).
+- **Auto staging-form threshold (`50 GB/s`) sits on this box's calibration noise** (49.8–55.2 GB/s), so
+  runs flip between `BULK=1` and `BULK=2`; both are within ~2 % warm at 32K, but the host bytes /
+  staging-kernel mix changes.  If these staging paths are ever promoted, record the calibrated link and
+  pin the form for A/Bs; do not compare two fresh runs without checking which form the log chose.
+- **The short-tail fallback (`bit 1`) runs in the decode-band path after `moe_cache_update` declines.**
+  It is exercised here by 17 stood-down tables at the 32K 14-token checkpoint chunk; logits/KLD/text/MTP
+  are exact.  Before any promotion it still owes the host-pool / MTP / 3-device gates and a decode-arm
+  timing check (the default-off switch keeps it out of the current delivery).
+- **Measurement note for future STEP 3 work:** `llama-bench -p P` warm reps have no checkpoint short
+  chunks and prime `pipe_wide_prev`, so they do not show either fix; use `llama-cli -f prompt` (fresh) or
+  a non-multiple `-p` / server prompt split to see the fixed ~1 s per-prompt overhead.

@@ -1,0 +1,151 @@
+From b27a1145abdd942024bba64633227a0e09a97eae Mon Sep 17 00:00:00 2001
+From: Stew Forster <ci@rdna-boosts.invalid>
+Date: Fri, 25 Dec 2026 17:20:44 -0600
+Subject: [PATCH] wip/nemochonk-prefill: STEP 3 first-chunk staging +
+ short-tail gather fallback (WIP, default off)
+
+---
+ ggml/src/ggml-backend.cpp | 99 ++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 98 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 7be6aff1f..b5c0c0491 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -3361,6 +3361,32 @@ static constexpr int64_t SCHED_STAGE_CAPTURE_SAFE_TOKENS = 32;
+ static bool sched_stage_is_host_weight(const struct ggml_tensor * input);
+ static bool sched_stage_exposure_decides(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split,
+                                          ggml_backend_t backend);
++
++// WIP NemoChonk prefill campaign (STEP 3): default-off staging/prompt-pass switches.
++//   bit 0 (1): allow the staging pipeline on the FIRST wide graph (no prior wide graph to measure a
++//              gather from); the slab transport region is already carved, so the first chunk stages
++//              instead of serialising the whole host expert set through the compute-stream gather.
++//   bit 1 (2): when a short chunk/tail inside the decode/verify band declines the cache take-over,
++//              serve it with the device gather (one kernel per table) instead of the scheduler's
++//              per-used-run pageable fallback (hundreds of tiny copies), before the normal copy.
++// Census: LLAMA_NEMOCHONK_STEP3_CENSUS=1 prints the per-pass staged tables/bytes/rows-per-expert
++// and the per-table tail-gather census.  Never enabled by the delivery default.
++static int ggml_backend_sched_step3_mode(void) {
++    static const int mode = [] {
++        const char * e = getenv("LLAMA_NEMOCHONK_STEP3");
++        return (e != nullptr && e[0] != '\0') ? atoi(e) : 0;
++    }();
++    return mode;
++}
++
++static bool ggml_backend_sched_step3_census(void) {
++    static const bool on = [] {
++        const char * e = getenv("LLAMA_NEMOCHONK_STEP3_CENSUS");
++        return e != nullptr && e[0] != '\0' && atoi(e) != 0;
++    }();
++    return on;
++}
++
+ static bool sched_input_gatherable(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split,
+                                    const struct ggml_tensor * input, const struct ggml_tensor * input_cpy);
+ static int64_t sched_stage_min_tokens(ggml_backend_sched_t sched);
+@@ -4004,7 +4030,8 @@ static bool sched_stage_exposure_decides(ggml_backend_sched_t sched, struct ggml
+     if (tok <= 0 || host_bytes <= covered) {
+         return false;   // fully resident (or nothing to read): the gather fetches nothing
+     }
+-    if (!sched->pipe_wide_prev) {
++    const bool step3_first_stage = !sched->pipe_wide_prev && (ggml_backend_sched_step3_mode() & 1) != 0;
++    if (!sched->pipe_wide_prev && !step3_first_stage) {
+         return false;   // the first wide ubatch has nothing to overlap the fill with: gather this one
+     }
+     const double exposed = (double) (host_bytes - covered);
+@@ -4053,6 +4080,16 @@ static bool sched_stage_exposure_decides(ggml_backend_sched_t sched, struct ggml
+     //                         and the form-calibrated exposure decides.
+     const bool stage = measured ? (ratio <= fill_ratio && (ratio <= 1.0 || us_per_tok >= thr_form))
+                                 : (us_per_tok >= thr_form);
++    if (step3_first_stage && ggml_backend_sched_step3_census()) {
++        static bool logged = false;
++        if (!logged) {
++            logged = true;
++            GGML_LOG_INFO("%s: STEP3 stage-first: first wide graph n_tok=%lld exposed=%.1f MiB "
++                          "us/tok=%.1f vs %.1f -> %s (no prior gather measurement)\n",
++                          __func__, (long long) tok, exposed / (1024.0 * 1024.0), us_per_tok, thr_form,
++                          stage ? "STAGE" : "gather");
++        }
++    }
+     // The decision is INFO, not gated on `GGML_SCHED_STAGE_SELECT_DEBUG` (issue #388: the reporter's first run
+     // could not read it because the line needed the debug variable, and a transport decision nobody can see is
+     // not auditable).  One line per wide graph, capped so a long prefill cannot flood the log.
+@@ -4684,6 +4721,32 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+                     // full-tensor expert copy below is skipped for this input.
+                     return false;
+                 }
++                // WIP STEP 3: a short chunk/tail whose take-over declined (a stood-down table, or a
++                // residency state the decode remap cannot express) used to fall through to the
++                // per-used-run copy below -- hundreds of tiny pageable/D2D ranges per ubatch.  Serve it
++                // with the device gather: one kernel per table, routing read on the device, no id host
++                // readback and no run fragmentation.  Same stream as update_host, so the arena state it
++                // just touched is ordered.
++                if ((ggml_backend_sched_step3_mode() & 2) != 0 &&
++                    ids_tensor->buffer != NULL && !ggml_backend_buffer_is_host(ids_tensor->buffer) &&
++                    split_backend->iface.moe_cache_gather != NULL &&
++                    split_backend->iface.moe_cache_gather(split_backend, input, input_cpy, ids_tensor, 0, -1)) {
++                    if (ggml_backend_sched_step3_census()) {
++                        static int64_t n_logged = 0;
++                        if (n_logged++ < 64) {
++                            const int64_t n_tok = ids_tensor->ne[1];
++                            const int64_t n_used = ids_tensor->ne[0];
++                            const int64_t n_exp = input->ne[2] > 0 ? input->ne[2] : 1;
++                            GGML_LOG_INFO("%s: STEP3 tail-gather: n_tok=%lld n_used=%lld n_expert=%lld "
++                                          "table=%.1f MiB rows/expert=%.2f\n",
++                                          __func__, (long long) n_tok, (long long) n_used,
++                                          (long long) n_exp, (double) ggml_nbytes(input) / (1024.0*1024.0),
++                                          (double) (n_tok * n_used) / (double) n_exp);
++                        }
++                    }
++                    sched->tr_gathered_cur = true;
++                    return false;
++                }
+             }
+ 
+             // wip/apu-expert-gtt P5: PREFILL STREAMING.  The backend's own store may already hold some of these
+@@ -5089,6 +5152,40 @@ static void ggml_backend_sched_pipe_begin(ggml_backend_sched_t sched) {
+                 }
+             }
+         }
++        if (ggml_backend_sched_step3_census() && sched->pipe_n_host > 0) {
++            int n_tables = 0;
++            size_t host_bytes = 0;
++            int64_t n_tok = 0, n_used = 0, n_expert = 0;
++            for (int h = 0; h < sched->pipe_n_host; h++) {
++                const struct ggml_backend_sched_split * sp = &sched->splits[sched->pipe_host[h]];
++                const int64_t tok = sched_stage_batch_tokens(sp);
++                if (tok > n_tok) { n_tok = tok; }
++                for (int i = 0; i < sp->n_inputs; i++) {
++                    const struct ggml_tensor * input = sp->inputs[i].tensor;
++                    if (!sched_stage_is_host_weight(input)) {
++                        continue;
++                    }
++                    n_tables++;
++                    host_bytes += ggml_nbytes(input);
++                    if (n_used == 0) {
++                        for (int ni = 0; ni < sp->graph.n_nodes; ni++) {
++                            const struct ggml_tensor * nd = sp->graph.nodes[ni];
++                            if (nd != NULL && nd->op == GGML_OP_MUL_MAT_ID && nd->src[2] != NULL &&
++                                nd->src[0] != NULL && nd->src[2]->ne[0] > 0 && nd->src[0]->ne[2] > 0) {
++                                n_used = nd->src[2]->ne[0];
++                                n_expert = nd->src[0]->ne[2];
++                                break;
++                            }
++                        }
++                    }
++                }
++            }
++            GGML_LOG_INFO("%s: STEP3 pass census: n_tok=%lld staged_tables=%d host_bytes=%.1f MiB "
++                          "n_used=%lld n_expert=%lld rows_per_expert=%.2f\n",
++                          __func__, (long long) n_tok, n_tables, (double) host_bytes / (1024.0*1024.0),
++                          (long long) n_used, (long long) n_expert,
++                          (n_used > 0 && n_expert > 0) ? (double) (n_tok * n_used) / (double) n_expert : 0.0);
++        }
+         const bool pipe_size_grew = graph_max > sched->pipe_size;
+         if (pipe_size_grew) {
+             sched->pipe_size = graph_max;
+-- 
+2.56.1
+
