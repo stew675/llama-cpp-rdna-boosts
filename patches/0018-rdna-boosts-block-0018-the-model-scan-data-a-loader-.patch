@@ -1,4 +1,4 @@
-From 95f92c0407ffd1df4001d9c1aaf4db87f6b5978d Mon Sep 17 00:00:00 2001
+From 860488a275ddbf7658630a5773da5e23ef7133ee Mon Sep 17 00:00:00 2001
 From: overdoingism <overdoingism@users.noreply.github.com>
 Date: Mon, 7 Dec 2026 16:42:27 +0800
 Subject: [PATCH 18/20] rdna-boosts: block 0018: the model scan: data a loader
@@ -116,7 +116,7 @@ Reported-by: DanoPTT <petrik@mms-softec.sk>
  include/llama.h                      |   2 +
  src/llama-model-loader.h             |   1 +
  src/llama-quant.cpp                  |   2 +-
- src/llama.cpp                        |   3 +-
+ src/llama.cpp                        |   6 +-
  tests/CMakeLists.txt                 |   1 +
  tests/test-model-scan.cpp            | 573 +++++++++++++++++++++++
  tools/cli/README.md                  |   8 +-
@@ -129,7 +129,7 @@ Reported-by: DanoPTT <petrik@mms-softec.sk>
  tools/mtmd/mtmd.h                    |   3 +
  tools/server/README.md               |   8 +-
  tools/tts/tts.cpp                    |   2 +-
- 25 files changed, 1839 insertions(+), 36 deletions(-)
+ 25 files changed, 1842 insertions(+), 36 deletions(-)
  create mode 100644 tests/test-model-scan.cpp
 
 diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
@@ -145,7 +145,7 @@ index 517d3f8c0..f2187e28b 100644
  if (LLAMA_LLGUIDANCE)
      include(ExternalProject)
 diff --git a/common/arg.cpp b/common/arg.cpp
-index 43e5367f5..784b6e18d 100644
+index 841132bed..212a06c02 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
 @@ -14,6 +14,7 @@
@@ -156,7 +156,7 @@ index 43e5367f5..784b6e18d 100644
  #include <cinttypes>
  #include <climits>
  #include <cmath>
-@@ -3330,6 +3331,45 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -3379,6 +3380,45 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.fit_params_min_ctx = value;
          }
      ).set_env("LLAMA_ARG_FIT_CTX"));
@@ -202,7 +202,7 @@ index 43e5367f5..784b6e18d 100644
      add_opt(common_arg(
          {"--check-tensors"},
          string_format("check model tensor data for invalid values (default: %s)", params.check_tensors ? "true" : "false"),
-@@ -4605,9 +4645,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -4667,9 +4707,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
          string_format(
              "KV cache data type for K for the draft model\n"
              "allowed values: %s\n"
@@ -215,7 +215,7 @@ index 43e5367f5..784b6e18d 100644
          ),
          [](common_params & params, const std::string & value) {
 diff --git a/common/chat.cpp b/common/chat.cpp
-index cd6be44b0..59a31a8dc 100644
+index 7e2073d4c..88fa65259 100644
 --- a/common/chat.cpp
 +++ b/common/chat.cpp
 @@ -17,7 +17,12 @@
@@ -239,7 +239,7 @@ index cd6be44b0..59a31a8dc 100644
  #include <sstream>
  #include <stdexcept>
  #include <string>
-@@ -773,7 +779,7 @@ bool common_chat_verify_template(const std::string & tmpl, bool use_jinja) {
+@@ -789,7 +795,7 @@ bool common_chat_verify_template(const std::string & tmpl, bool use_jinja) {
              msg.role    = "user";
              msg.content = "test";
  
@@ -248,7 +248,7 @@ index cd6be44b0..59a31a8dc 100644
  
              common_chat_templates_inputs inputs;
              inputs.messages = { msg };
-@@ -1012,10 +1018,568 @@ std::string common_chat_templates_source(const struct common_chat_templates * tm
+@@ -1057,10 +1063,568 @@ std::string common_chat_templates_source(const struct common_chat_templates * tm
      return tmpls->template_default->source();
  }
  
@@ -818,7 +818,7 @@ index cd6be44b0..59a31a8dc 100644
      std::string default_template_src;
      std::string template_tool_use_src;
  
-@@ -1129,9 +1693,116 @@ common_chat_templates_ptr common_chat_templates_init(const struct llama_model *
+@@ -1174,9 +1738,116 @@ common_chat_templates_ptr common_chat_templates_init(const struct llama_model *
              }
          }
      }
@@ -936,7 +936,7 @@ index cd6be44b0..59a31a8dc 100644
  
  const char * common_chat_format_name(common_chat_format format) {
 diff --git a/common/chat.h b/common/chat.h
-index e4e4aaf54..afc82f0cb 100644
+index 159c828d2..9c141d9bf 100644
 --- a/common/chat.h
 +++ b/common/chat.h
 @@ -13,6 +13,7 @@
@@ -944,10 +944,10 @@ index e4e4aaf54..afc82f0cb 100644
  #include <functional>
  #include <map>
 +#include <stdexcept>
+ #include <memory>
  #include <string>
  #include <vector>
- 
-@@ -397,10 +398,59 @@ struct common_chat_templates_deleter {
+@@ -412,10 +413,59 @@ struct common_chat_templates_deleter {
  
  typedef std::unique_ptr<struct common_chat_templates, common_chat_templates_deleter> common_chat_templates_ptr;
  
@@ -1009,10 +1009,10 @@ index e4e4aaf54..afc82f0cb 100644
  // override special tokens for testing
  void        common_chat_templates_set_specials(struct common_chat_templates * tmpls, common_peg_tokens specials);
 diff --git a/common/common.cpp b/common/common.cpp
-index 2d05279f4..8d99cbe9b 100644
+index 4031f73ba..94f7aac9d 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
-@@ -2753,6 +2753,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+@@ -2809,6 +2809,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
      }
      mparams.tensor_split    = params.tensor_split;
      mparams.check_tensors   = params.check_tensors;
@@ -1020,7 +1020,7 @@ index 2d05279f4..8d99cbe9b 100644
      mparams.use_extra_bufts = !params.no_extra_bufts;
      mparams.no_host         = params.no_host;
  
-@@ -2773,7 +2774,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+@@ -2829,7 +2830,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
      mparams.progress_callback           = params.load_progress_callback;
      mparams.progress_callback_user_data = params.load_progress_callback_user_data;
      mparams.no_alloc                    = params.no_alloc;
@@ -1030,7 +1030,7 @@ index 2d05279f4..8d99cbe9b 100644
  
      return mparams;
 diff --git a/common/common.h b/common/common.h
-index 8f0a31cd4..af9cad023 100644
+index 78cce0726..47b80630d 100644
 --- a/common/common.h
 +++ b/common/common.h
 @@ -749,6 +749,9 @@ struct common_params {
@@ -1509,7 +1509,7 @@ index 84e145b0a..512c2607d 100644
  
  void gguf_free(struct gguf_context * ctx) {
 diff --git a/include/llama.h b/include/llama.h
-index 65c814d89..b386adbbd 100644
+index 2da08ba4f..7b62fb475 100644
 --- a/include/llama.h
 +++ b/include/llama.h
 @@ -416,6 +416,8 @@ extern "C" {
@@ -1534,10 +1534,10 @@ index 702af74e2..210e0c159 100644
          bool load_mtp,
          bool allow_nextn_cpu_offload,
 diff --git a/src/llama-quant.cpp b/src/llama-quant.cpp
-index 8ba792f4b..c271cb453 100644
+index 751f444ab..d78f3f364 100644
 --- a/src/llama-quant.cpp
 +++ b/src/llama-quant.cpp
-@@ -3431,7 +3431,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
+@@ -3435,7 +3435,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
      const llama_model_kv_override * kv_overrides = params->kv_overrides;
      std::vector<std::string> splits = {};
      llama_model_loader ml(/*metadata*/ nullptr, /*set_tensor_data*/ nullptr, /*set_tensor_data_ud*/ nullptr,
@@ -1547,10 +1547,29 @@ index 8ba792f4b..c271cb453 100644
  
      auto mparams = llama_model_default_params();
 diff --git a/src/llama.cpp b/src/llama.cpp
-index 809dc698d..b28abd988 100644
+index 6c1527cbf..0169f4df6 100644
 --- a/src/llama.cpp
 +++ b/src/llama.cpp
-@@ -433,9 +433,8 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
+@@ -188,8 +188,10 @@ int64_t llama_time_us(void) {
+ // An integrated device whose description carries NO AMD arch token is left alone: this delivery's scope is RDNA
+ // (`AGENTS.md` -> *Scope policy*), so a non-AMD integrated device is not its to judge and breaking one would be a
+ // scope violation.  The rule bites only on an IDENTIFIED AMD integrated arch the delivery does not validate.
++static bool llama_igpu_arch_validated(const char * description) {
+     static const char * const validated[] = { "(gfx1151)", nullptr };   // the APU architectures this delivery validates
+         return true;   // not an AMD arch token this rule can judge: out of scope, never refused
++    for (int i = 0; validated[i] != nullptr; ++i) {
+         if (std::strstr(description, validated[i]) != nullptr) {
+             return true;
+     }
+@@ -210,6 +212,7 @@ static bool llama_tensor_split_igpu_rank_ok(ggml_backend_dev_t * devs, size_t n_
+             continue;   // a validated APU is a split rank like any other; nothing below applies to it
+         }
+         if (allow) {
++            LLAMA_LOG_WARN("%s: rank %zu (%s) of this row split is an INTEGRATED device (%s) that this "
+                     "delivery does not validate as a split rank, and LLAMA_TENSOR_SPLIT_ALLOW_INTEGRATED is set: "
+                     "running it anyway.  This shape faults in a split prefill on the record this guard exists for "
+                     "(`mul_mat_q`, HSA_STATUS_ERROR_MEMORY_FAULT); `-sm layer` avoids the split copies.\n",
+@@ -425,9 +428,8 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
          }
  
          llama_model_loader ml(metadata, set_tensor_data, set_tensor_data_ud, fname, splits, file, params.load_mode,
@@ -2153,7 +2172,7 @@ index 000000000..994971109
 +    return 0;
 +}
 diff --git a/tools/cli/README.md b/tools/cli/README.md
-index 979bb8c81..8afdb3e38 100644
+index 91b7eec6b..16bfb93e5 100644
 --- a/tools/cli/README.md
 +++ b/tools/cli/README.md
 @@ -66,10 +66,9 @@
@@ -2480,7 +2499,7 @@ index 52c694553..a597df118 100644
  
  MTMD_API const char * mtmd_default_marker(void);
 diff --git a/tools/server/README.md b/tools/server/README.md
-index d6877c3f0..1bbfe2378 100644
+index 1618cb6e2..e2de16b29 100644
 --- a/tools/server/README.md
 +++ b/tools/server/README.md
 @@ -83,10 +83,9 @@ For the full list of features, please refer to [server's changelog](https://gith

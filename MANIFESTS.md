@@ -10,9 +10,10 @@ current delivery.
 
 ## Current delivery
 
-**Current release: `release.json.release`** (r535 at the time of writing) — base from `release.json`
-(`8e821c729`, the 2026-12-06 upstream snapshot), canonical tip `release.json.tip`, tree `release.json.tree`.
-The **re-base** is `v18-8e821c729-r450` (the 2026-12-06 snapshot); the `v18-81a22ceb7-r400` cut was the previous one,
+**Current release: `release.json.release`** (`v20-9c6a37dab-r629`) — base `9c6a37dab` (the 2026-12-24 upstream
+snapshot; 143 commits from `6a72ead81` across 10 hops), canonical tip `6e4e396d6`, tree
+`f7b4958ebb9bc15328dc0fa6a525715943ec60ee`; the previous release was `v20-6a72ead81-r628`.
+The **re-base** is `v20-9c6a37dab-r629`; the `v20-6a72ead81-r628` cut was the previous one,
 the first release after the r383 **layer** restructure, whose MTP gate is
 [`benchmarks/2026-12-01-r400-mtp-4axis.md`](benchmarks/2026-12-01-r400-mtp-4axis.md).  Since then the base has not
 moved: r401-r410 are amendments and deliveries on that tree, and each release's own record is the top of
@@ -22,17 +23,17 @@ moved: r401-r410 are amendments and deliveries on that tree, and each release's 
 `release.json.base`, canonical chain `release.json.tip` / `.tree` (`release.json.n_default` is the apply
 count; `release.json.n_blocks` is the **official** count that names the `v<N>` tag).  Block 17 is the
 TQ1_0 / TQ2_0 (ternary) GPU path from r356 — the number was the two-arm server's until it was withdrawn at
-r352, and that server is frozen in `archive/work/prefill-decode-arms/artifact-r382/`.  There are **no optional artifacts at r535** (`optional/` is empty): `0100` (two-lane prefill) was promoted
+r352, and that server is frozen in `archive/work/prefill-decode-arms/artifact-r382/`.  There are **no optional artifacts at r629** (`optional/` is empty): `0100` (two-lane prefill) was promoted
 to official block `0019` and archived at `archive/work/two-lane-prefill/`.  `--include-optional` still
 applies any future `optional/*/01xx-*.patch` in numeric order (the checkout is then not the release tree).
 `scripts/validate-set.sh` is green (checksums and recorded counts, then the strict default apply on a
 fresh tarball (21/21, strict), tree equality, a conflict-marker/subject scan of every block tree, the optional artifacts
-(0 at r535; any present are applied strictly and tree-checked), the Windows portability lint of the files the set adds — issue
+(0 at r629; any present are applied strictly and tree-checked), the Windows portability lint of the files the set adds — issue
 #231 — then the **file-set reconciliation** of every block against the release it replaces, `TODO` #358,
 which is what catches a re-base that landed fewer files than the patch it replaces carried — checks 1-9).
 The optional **build** is not in CI: `scripts/gate-optional-build.sh` (gate 47) compiles the cumulative
 optional-applied tree on a GPU box, once per release while artifacts exist (issue #371); with `optional/`
-empty at r535 it prints SKIP and builds nothing.
+empty at r629 it prints SKIP and builds nothing.
 **The two-arm server (block 17 until r352) is WITHDRAWN from the delivery** and is frozen in
 `archive/work/prefill-decode-arms/artifact-r382/` as **an artifact that is never applied** (it was in `wip/` from
 r383 to r503 for reading order only, because its r382 cut no longer applies to the layer tree — six files

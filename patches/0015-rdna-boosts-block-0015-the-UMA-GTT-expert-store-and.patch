@@ -1,48 +1,38 @@
-From 74c41bdcf81711f4f718bee7eb976a17d43de7bd Mon Sep 17 00:00:00 2001
+From 48cfe4e9b3da66edab2698f6f0753fd3fea67d13 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:55 -0600
 Subject: [PATCH 15/20] rdna-boosts: block 0015: the UMA GTT expert store and
 
 ---
- ggml/src/ggml-cuda/ggml-cuda.cu   |  23 +
+ ggml/src/ggml-cuda/ggml-cuda.cu   |  20 +
  src/llama-expert-gtt.cpp          | 768 ++++++++++++++++++++++++++++++
  src/llama-expert-tier.cpp         | 168 +++++++
  tools/llama-bench/llama-bench.cpp |   5 +
- 4 files changed, 964 insertions(+)
+ 4 files changed, 961 insertions(+)
 
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 5f9760620..7a922ae16 100644
+index 87e8df9df..4c27db5fc 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -208,6 +208,10 @@ int ggml_cuda_get_device() {
-     // `warp_size` of 0, i.e. a zero-width block dimension and `ROCm error: invalid configuration argument` on
+@@ -209,6 +209,9 @@ int ggml_cuda_get_device() {
      // the first kernel launch).
      static std::once_flag unresolved_warned;
-+    std::call_once(unresolved_warned, [physical]() {
+     std::call_once(unresolved_warned, [physical]() {
 +        GGML_LOG_WARN("ggml_cuda_get_device: current " GGML_CUDA_NAME " device %d is not served by this "
 +                      "backend library; answering with device 0 of this library's table\n", physical);
 +    });
      return 0;
  }
  
-@@ -6984,6 +6988,8 @@ static bool ggml_backend_cuda_comm_allreduce_ce(ggml_backend_cuda_comm_context *
- // IN: a foreign rank's producer is on a stream this library cannot enqueue to, so it is ordered through that rank's
- // public event -- recorded on ITS stream by its own backend, then waited here.  A rank we CAN enqueue to needs none
- // of this: our launch is simply later in its stream.
-+static bool ggml_backend_cuda_comm_allreduce_multi_ar(ggml_backend_cuda_comm_context * comm_ctx,
-+                                                      struct ggml_tensor ** tensors) {
-     if (comm_ctx == nullptr || comm_ctx->mar == nullptr || comm_ctx->mar_failed) {
-         return false;
-     }
-@@ -7060,6 +7066,7 @@ static bool ggml_backend_cuda_comm_allreduce_ce(ggml_backend_cuda_comm_context *
-         return false;
-     }
-     return true;
-+}
+@@ -369,6 +372,7 @@ static void ggml_cuda_low_free_warn(int device, size_t size, size_t free_b, size
+                   "another client's buffers to make room costs this run PCIe time.  Lower -c / -ub / -ngl or "
+                   "use a smaller quant; GGML_CUDA_MIN_FREE_MIB=<MiB> turns this into a deterministic refusal "
+                   "first.  (Diagnostic only -- silence it with GGML_CUDA_LOW_FREE_MIB=0.)\n",
++                  __func__, device, free_b / 1024.0 / 1024.0, total_b / 1024.0 / 1024.0, size / 1024.0 / 1024.0);
+ }
  
- // The SEQUENCE-PARALLEL slice forms, served by the module (TODO #464).  Same rank streams, same event brackets as the
- // all-reduce above (`ggml_cuda_mar_launch`), because the ordering argument does not depend on which collective a rank
-@@ -10561,6 +10568,21 @@ static size_t ggml_backend_cuda_device_gtt_store_lockable(ggml_backend_dev_t dev
+ // One-shot report for a device allocation the driver refused after the MoE-arena yield above it has already
+@@ -11277,6 +11281,21 @@ static size_t ggml_backend_cuda_device_gtt_store_lockable(ggml_backend_dev_t dev
  // their own would drop the over-commit guard that stops a >RAM load (measured 2026-10-19: 121 GiB resident +
  // 13 GiB swap on a 123 GiB box), so an integrated device answers FALSE there -- byte for byte today's
  // arithmetic.
@@ -64,7 +54,7 @@ index 5f9760620..7a922ae16 100644
  static void ggml_backend_cuda_device_gtt_store_report(ggml_backend_dev_t dev, size_t filled_bytes,
          int n_tables, int64_t n_slots) {
      const ggml_backend_cuda_device_context * dev_ctx = (const ggml_backend_cuda_device_context *) dev->context;
-@@ -10744,6 +10766,7 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
+@@ -11460,6 +11479,7 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
      /* .gtt_store_arena           = */ ggml_backend_cuda_device_gtt_store_arena,
      /* .gtt_store_free_bytes      = */ ggml_backend_cuda_device_gtt_store_free_bytes,
      /* .gtt_store_arena_min       = */ ggml_backend_cuda_device_gtt_store_arena_min,
@@ -1042,7 +1032,7 @@ index 1c3957385..d6c14590f 100644
      // record the tail bound before any early return: `get_tensor`'s `-ncmoe` rule reads it, and a
      // shared-pool device refuses the placement altogether (issue #420)
 diff --git a/tools/llama-bench/llama-bench.cpp b/tools/llama-bench/llama-bench.cpp
-index 45f15b18b..29b379551 100644
+index 7cf32bfa1..95149b972 100644
 --- a/tools/llama-bench/llama-bench.cpp
 +++ b/tools/llama-bench/llama-bench.cpp
 @@ -287,6 +287,11 @@ static const char * lazy_mode_str(llama_lazy_mode mode) {

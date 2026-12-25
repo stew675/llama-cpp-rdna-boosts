@@ -31,8 +31,7 @@ that layer plus whatever foundational infrastructure that feature needs.  Two co
 longer carries exactly the lines it carried between r383 and r438.  **The content is unchanged** -- the applied set's
 tree is byte-identical -- and each move is a decision row in [`FILE-SET-RETIREMENTS.tsv`](FILE-SET-RETIREMENTS.tsv)
 (124 rows for the r438 -> r439 transition, naming where every moved line went).  The rung syntax gate is
-`scripts/check-block-syntax.py` (ratchet **76**, was 422) and the blocks' closure reads **11** inversions against a
-ratchet of 32.
+`scripts/check-block-syntax.py` (ratchet **76**, was 422; the r629 re-base reads **74**) and the blocks' closure reads **9** inversions against a ratchet of 32.
 
 The blocks are applied in filename order: the 20 official `0000`-`0019`, then the temporary `0300`.  **There are
 no optional artifacts at r535** — `0100` was promoted to official block `0019` and archived at
@@ -53,6 +52,10 @@ equivalent is `git am patches/00[0-9][0-9]-*.patch patches/03[0-9][0-9]-*.patch`
 tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (the two-arm server is frozen in
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
+
+### 261224.026 re-base amendment (r629, upstream snapshot `9c6a37dab`): re-cut onto 2026-12-24 upstream, delivery layers preserved
+
+**What changed.**  Re-based the r628 delivery set onto upstream **`9c6a37dab`** (2026-12-24 snapshot; 143 commits from `6a72ead81` across 10 hops, `wip/upstream-rebase-261224/` moved to `archive/work/upstream-rebase-261224/`).  At L4 the upstream tree must stay ahead of the delivery: 20 official layer blocks `0000`-`0019` plus temporary `0300` (21 default patches, 0 optional; `v20-9c6a37dab-r629`).  Final tree `f7b4958ebb9bc15328dc0fa6a525715943ec60ee`, derived tip `6e4e396d6`.  The upstream delta's absorbed material (`mm-small-k.{cu,cuh}` + `MM_SMALL_K_MAX_K/M`, upstream `GGML_CUDA_ALLREDUCE`) is recorded in `patches/FILE-SET-RETIREMENTS.tsv`; re-cut line ownership deferred three heavily-merged TUs (`mmq.cu`, `mmq.cuh`, `mm.cu`) to the completing layer block for syntax closure and updated the closure allow register.  The layer content, block count and option/environment surfaces are otherwise unchanged; the delivery carry fixups (HOP-5 Q8_1 cache invalidation, graph-opt env read, `--prompt-hints`; HOP-8 split-copy naming; HOP-9 `n_layer_weights`/`n_layer_offload`; generated docs) are folded into their owning blocks.  Details: `WORKLOG.md` 261224.026/.027 and `archive/work/upstream-rebase-261224/`.
 
 ### 261224.015 amendment (r628, contributor PR #629, register @zhq445078388): non-identity MoE gate+up+GLU decode fusion with independent `gate_ids` (`0000` + `0006` + `0008` + `0011`)
 

@@ -8,9 +8,8 @@ named risks), `PROCEDURE.md` (one-hop manual), `TRAPS.md` (binding, especially ย
 Campaign open; **HOP-0 through HOP-10 are DONE** (2026-12-24).  Delivery release still
 **`v20-6a72ead81-r628`** (base `6a72ead81`, tip `a2671bea9`, tree `523331c40f47e59252ccacf4182fab4dba511169`).
 Pinned upstream snapshot is **`9c6a37dab`** (143 commits ahead, all 10 hops carried).  The carry tree is
-complete and green; **the next action is a STOP-AND-ASK**: explicit maintainer approval is required before the
-final re-cut, `main` merge, release, tag or push (`AGENTS.md` rules 12/13/14; `PROCEDURE.md` ยง6).  The immediate
-promotion plan is tracked as `TODO.md` #497.
+complete and green; the **final re-cut + release `v20-9c6a37dab-r629` is DONE** (2026-12-24).  The campaign
+record is archived at `archive/work/upstream-rebase-261224/`; open follow-ups are `TODO` #498-#500.
 
 | | |
 |---|---|

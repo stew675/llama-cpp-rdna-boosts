@@ -693,3 +693,19 @@ the block that last touches `common/arg.cpp`). Carry tip `d278188bb`, tree
 **Next:** final re-cut and release are **pending explicit maintainer approval** (`AGENTS.md` rules 12/13/14).
 Campaign follow-ups filed in `TODO.md`: #497 final re-cut/release r629, #498 gemma4 prune null-buffer abort,
 #499 `gate-uma-experts.sh` on halo (gfx1151 APU), #500 `pool_groups` server unit test.
+
+---
+
+## FINAL RE-CUT + RELEASE — DONE 2026-12-24 (`v20-9c6a37dab-r629`)
+
+Final re-cut on pristine `9c6a37dab` from carry tree `f7b4958ebb9bc15328dc0fa6a525715943ec60ee`; set tip
+`6e4e396d6a3b353719392f0a483e7716def2efea`, tree `f7b4958eb` == carry; 21 default blocks (20 official
+`0000`-`0019` + temporary `0300`), 0 optional; `release.json` written by `make-release.sh` (base `9c6a37dab`,
+base_tree `adb5ffc094e0cb394ce5addc6984a266781c65a4`, tip `6e4e396d6`, tree `f7b4958eb`).  `validate-set.sh`
+PASS (strict 21/21, syntax 74 within ratchet 76, closure 9 within ratchet 32, rung 0 unexplained, credit 0 debt,
+hub churn code-only, numeric policy OK); `check-gen-docs.sh`, `check-offline-tests.sh` (4 exempt),
+`check-credit.sh`, `check-rung-file-sets.py`, `check-shlib-symbols.sh` 16/16 and `preserve.py` (LOST 0, FA 7742)
+PASS.  All HOP-10/op/cross-arch gates recorded on tree `f7b4958eb`; tag `v20-9c6a37dab-r629` cut on `main` and
+pushed; personal fork `rdna-boosts` refreshed; issue #633 answered and closed; campaign moved to
+`archive/work/upstream-rebase-261224/`; `TODO` #497 closed.  Open: #498, #499, #500; container verify after the
+radiance worker reports.

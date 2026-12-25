@@ -1,4 +1,4 @@
-From d82f3ca9c76913df24784a49695b7f2933b4102f Mon Sep 17 00:00:00 2001
+From 9a6159f8e536d95c6aebece7df31946871d0e0db Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:56 -0600
 Subject: [PATCH 17/20] rdna-boosts: block 0017: the CLI/args surface, the two
@@ -26,7 +26,7 @@ CONTRIBUTORS.md.
 r623 (contributor PR #624, @zhq445078388): --spec-draft-mtp-vocab help text describes the
 script-balanced subset and the LLAMA_MTP_VOCAB_BALANCED=0 legacy prefix arm.
 ---
- common/arg.cpp                       | 502 +++++++++++++++++++++++++--
+ common/arg.cpp                       | 500 +++++++++++++++++++++++++--
  common/arg.h                         |   1 +
  common/preset.cpp                    |  96 ++++-
  common/preset.h                      |   4 +
@@ -35,19 +35,19 @@ script-balanced subset and the LLAMA_MTP_VOCAB_BALANCED=0 legacy prefix arm.
  docs/speculative.md                  |  57 ++-
  tests/CMakeLists.txt                 |   1 +
  tests/test-preset.cpp                | 100 ++++++
- tools/cli/README.md                  |  26 +-
+ tools/cli/README.md                  |  23 +-
  tools/completion/README.md           |  16 +-
  tools/imatrix/imatrix.cpp            |   2 +-
  tools/llama-bench/llama-bench.cpp    | 108 +++++-
- tools/server/README.md               |  18 +
+ tools/server/README.md               |  17 +
  tools/server/server-models-sched.cpp |   1 +
  tools/server/server-models.cpp       |  32 ++
  tools/server/server-models.h         |   3 +
- 17 files changed, 920 insertions(+), 53 deletions(-)
+ 17 files changed, 915 insertions(+), 52 deletions(-)
  create mode 100644 tests/test-preset.cpp
 
 diff --git a/common/arg.cpp b/common/arg.cpp
-index ff1ae264a..43e5367f5 100644
+index 60bb26ea9..841132bed 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
 @@ -349,9 +349,7 @@ common_models_handler common_models_handler_init(const common_params & params, l
@@ -61,7 +61,7 @@ index ff1ae264a..43e5367f5 100644
  
      const bool spec_type_draft_dflash = std::find(params.speculative.types.begin(),
                                             params.speculative.types.end(),
-@@ -1382,6 +1380,56 @@ static std::vector<std::string> parse_csv_row(const std::string& input) {
+@@ -1424,6 +1422,56 @@ static std::vector<std::string> parse_csv_row(const std::string& input) {
      return fields;
  }
  
@@ -118,7 +118,7 @@ index ff1ae264a..43e5367f5 100644
  // skip optimization here to reduce compile time, especially with ASan
  #if defined(__clang__)
  __attribute__((optnone))
-@@ -1464,6 +1512,27 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -1506,6 +1554,27 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              exit(0);
          }
      ));
@@ -146,7 +146,7 @@ index ff1ae264a..43e5367f5 100644
      add_opt(common_arg(
          {"--completion-bash"},
          "print source-able bash completion script for llama.cpp",
-@@ -1760,6 +1829,72 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -1802,6 +1871,72 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.kv_unified = value;
          }
      ).set_env("LLAMA_ARG_KV_UNIFIED").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_PERPLEXITY, LLAMA_EXAMPLE_BATCHED, LLAMA_EXAMPLE_BENCH, LLAMA_EXAMPLE_PARALLEL, LLAMA_EXAMPLE_SPECULATIVE}));
@@ -217,9 +217,9 @@ index ff1ae264a..43e5367f5 100644
 +        }
 +    ).set_env("LLAMA_ARG_KV_REGION_POOL"));
      add_opt(common_arg(
-         {"--cache-idle-slots"},
-         {"--no-cache-idle-slots"},
-@@ -2478,6 +2613,24 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+         {"--kv-offload-dir"}, "DIR",
+         "keep the K/V of sparse attention layers in a file in DIR, mapped to host memory (errors on unsupported models; Linux and macOS only, default: off)",
+@@ -2527,6 +2662,24 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
          }
      ).set_env("LLAMA_ARG_NO_HOST"));
      add_opt(common_arg(
@@ -244,7 +244,7 @@ index ff1ae264a..43e5367f5 100644
      add_opt(common_arg(
          {"-ctk", "--cache-type-k"}, "TYPE",
          string_format(
-@@ -2611,6 +2764,22 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -2660,6 +2813,22 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
          }
      ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_CONT_BATCHING"));
      add_opt(common_arg(
@@ -267,7 +267,7 @@ index ff1ae264a..43e5367f5 100644
      add_opt(common_arg(
          {"-mm", "--mmproj"}, "FILE",
          "path to a multimodal projector file. see tools/mtmd/README.md\n"
-@@ -2732,7 +2901,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -2781,7 +2950,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
          "- mmap: memory-map model (if mmap disabled, slower load but may reduce pageouts if not using mlock)\n"
          "- mlock: force system to keep model in RAM rather than swapping or compressing\n"
          "- mmap+mlock: mmap + force system to keep model in RAM rather than swapping or compressing\n"
@@ -282,7 +282,7 @@ index ff1ae264a..43e5367f5 100644
          [](common_params & params, const std::string & value) {
              /**/ if (value == "auto")       { params.load_mode = LLAMA_LOAD_MODE_AUTO;       }
              else if (value == "none")       { params.load_mode = LLAMA_LOAD_MODE_NONE;       }
-@@ -2740,17 +2915,146 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -2789,17 +2964,146 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              else if (value == "mlock")      { params.load_mode = LLAMA_LOAD_MODE_MLOCK;      }
              else if (value == "mmap+mlock") { params.load_mode = LLAMA_LOAD_MODE_MMAP_MLOCK; }
              else if (value == "dio")        { params.load_mode = LLAMA_LOAD_MODE_DIRECT_IO;  }
@@ -432,7 +432,7 @@ index ff1ae264a..43e5367f5 100644
          [](common_params & params, const std::string & value) {
              /**/ if (value == "on")   { params.lazy_mode = LLAMA_LAZY_MODE_ON;   }
              else if (value == "auto") { params.lazy_mode = LLAMA_LAZY_MODE_AUTO; }
-@@ -2758,6 +3062,29 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -2807,6 +3111,29 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              else { throw std::invalid_argument("invalid value"); }
          }
      ).set_env("LLAMA_ARG_LAZY_MODE"));
@@ -462,7 +462,7 @@ index ff1ae264a..43e5367f5 100644
      add_opt(common_arg(
          {"--numa"}, "TYPE",
          "attempt optimizations that help on some NUMA systems\n"
-@@ -2804,33 +3131,40 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -2853,33 +3180,40 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
      ).set_env("LLAMA_ARG_CPU_MOE"));
      add_opt(common_arg(
          {"-ncmoe", "--n-cpu-moe"}, "N",
@@ -509,7 +509,7 @@ index ff1ae264a..43e5367f5 100644
              params.moe_cache_fit_keep.cpu_share = true;
          }
      ).set_env("LLAMA_ARG_MOE_CACHE_CPU_SHARE"));
-@@ -2872,12 +3206,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -2921,12 +3255,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
          }
      ).set_env("LLAMA_ARG_N_GPU_LAYERS"));
      add_opt(common_arg(
@@ -528,7 +528,7 @@ index ff1ae264a..43e5367f5 100644
          [](common_params & params, const std::string & value) {
              if (value == "none") {
                  params.split_mode = LLAMA_SPLIT_MODE_NONE;
-@@ -4270,9 +4608,11 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -4332,9 +4670,11 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              "(default: %s)",
              get_all_kv_cache_types().c_str(),
              ggml_type_name(params.speculative.draft.cache_type_k)
@@ -541,7 +541,7 @@ index ff1ae264a..43e5367f5 100644
          }
      ).set_env("LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_K"));
      add_opt(common_arg(
-@@ -4280,12 +4620,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -4342,12 +4682,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
          string_format(
              "KV cache data type for V for the draft model\n"
              "allowed values: %s\n"
@@ -559,7 +559,7 @@ index ff1ae264a..43e5367f5 100644
          }
      ).set_env("LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_V"));
      add_opt(common_arg(
-@@ -4303,25 +4644,51 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -4365,25 +4706,51 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
      ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_CPU_MOE"));
      add_opt(common_arg(
          {"--spec-draft-n-cpu-moe", "--spec-draft-ncmoe", "-ncmoed", "--n-cpu-moe-draft"}, "N",
@@ -613,7 +613,7 @@ index ff1ae264a..43e5367f5 100644
      add_opt(common_arg(
          {"--spec-draft-n-min"}, "N",
          string_format("minimum number of draft tokens to use for speculative decoding (default: %d)", params.speculative.draft.n_min),
-@@ -4339,6 +4706,59 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -4401,6 +4768,59 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.speculative.draft.n_ubatch = value;
          }
      ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_UBATCH"));
@@ -673,7 +673,7 @@ index ff1ae264a..43e5367f5 100644
      add_opt(common_arg(
          {"--spec-synth-len"}, "L",
          "target mean synthetic acceptance length, including the target token (benchmarking only)",
-@@ -4453,7 +4873,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -4515,7 +4935,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
          [](common_params & params, const std::string & value) {
              const auto types_str = string_split<std::string>(value, ',');
              auto types = common_speculative_types_from_names(types_str);
@@ -692,7 +692,7 @@ index ff1ae264a..43e5367f5 100644
          }
      ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_TYPE"));
      add_opt(common_arg(
-@@ -4486,6 +4916,26 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -4548,6 +4978,24 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.speculative.ngram_mod.n_match = value;
          }
      ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
@@ -714,12 +714,10 @@ index ff1ae264a..43e5367f5 100644
 +                throw std::invalid_argument("ngram-v2 n-max must be between 0 and 1024 inclusive");
 +            }
 +            params.speculative.ngram_v2.n_max = value;
-+        }
-+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+         }
+     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
  
-     add_opt(common_arg(
-         {"--spec-ngram-simple-size-n"}, "N",
-@@ -4976,6 +5426,12 @@ void common_params_add_preset_options(std::vector<common_arg> & args) {
+@@ -5040,6 +5488,12 @@ void common_params_add_preset_options(std::vector<common_arg> & args) {
          [](common_params &, const std::string &) { /* unused */ }
      ).set_env(COMMON_ARG_PRESET_DEDUP_CACHE_MODELS).set_preset_only());
  
@@ -918,10 +916,10 @@ index e03d186f1..9833c68ea 100644
  
      // apply preset options to common_params
 diff --git a/docs/build.md b/docs/build.md
-index aec0fbd23..1e4a5864f 100644
+index 0bd67990e..ffde23de1 100644
 --- a/docs/build.md
 +++ b/docs/build.md
-@@ -337,7 +337,7 @@ The following compilation options are also available to tweak performance:
+@@ -342,7 +342,7 @@ The following compilation options are also available to tweak performance:
  |-------------------------------|------------------------|---------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
  | GGML_CUDA_FORCE_MMQ           | Boolean                | false   | Force the use of custom matrix multiplication kernels for quantized models instead of FP16 cuBLAS even if there is no int8 tensor core implementation available (affects V100, CDNA and RDNA3+). MMQ kernels are enabled by default on GPUs with int8 tensor core support. With MMQ force enabled, speed for large batch sizes will be worse but VRAM consumption will be lower. |
  | GGML_CUDA_FORCE_CUBLAS        | Boolean                | false   | Force the use of FP16 cuBLAS instead of custom matrix multiplication kernels for quantized models. There may be issues with numerical overflows (except for V100, CDNA and RDNA4 which use FP32 compute type by default) and memory use will be higher. Prompt processing may become faster on recent datacenter GPUs (the custom kernels were tuned primarily for RTX 3000/4000).   |
@@ -1175,7 +1173,7 @@ index 000000000..11ef9f8c4
 +    return 0;
 +}
 diff --git a/tools/cli/README.md b/tools/cli/README.md
-index 8627ef378..979bb8c81 100644
+index 8627ef378..91b7eec6b 100644
 --- a/tools/cli/README.md
 +++ b/tools/cli/README.md
 @@ -13,6 +13,7 @@
@@ -1236,7 +1234,7 @@ index 8627ef378..979bb8c81 100644
  
  
  ### Sampling params
-@@ -199,10 +205,14 @@
+@@ -199,10 +205,13 @@
  | `--spec-draft-poll-batch, --poll-batch-draft <0\|1>` | Use polling to wait for draft model work (default: --poll-draft) |
  | `--spec-draft-override-tensor, -otd, --override-tensor-draft <tensor name pattern>=<buffer type>,...` | override tensor buffer type for draft model |
  | `--spec-draft-cpu-moe, -cmoed, --cpu-moe-draft` | keep all Mixture of Experts (MoE) weights in the CPU for the draft model<br/>(env: LLAMA_ARG_SPEC_DRAFT_CPU_MOE) |
@@ -1244,7 +1242,6 @@ index 8627ef378..979bb8c81 100644
 -| `--spec-draft-n-max N` | number of tokens to draft for speculative decoding (default: 3)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_MAX) |
 +| `--spec-draft-n-cpu-moe, --spec-draft-ncmoe, -ncmoed, --n-cpu-moe-draft N` | keep the Mixture of Experts (MoE) weights of the LAST N trunk layers in the CPU for the draft model<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_CPU_MOE) |
 +| `--spec-draft-n-max N` | number of tokens to draft for speculative decoding (default: 3, max: 15)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_MAX) |
-+| `--spec-draft-mtp-vocab N` | MTP drafts only: score the draft with the LM-head rows of token ids < N plus the control/user-defined ids, then scatter into the full-vocabulary row of -inf (default: 0 = the full head; a file that carries a d2t table already trims its own head). Only the DRAFT changes - the target still verifies the full vocabulary, so it can lose a proposal but never accept a different token. It pays when N * n_devices < the head's row count (measured +1.4% on the dense 27B at 2 devices, -2.2% at 3), so the default is off. A request whose recent text is 1/8 or more outside the subset drafts with the full head instead, latched for that request (LLAMA_MTP_VOCAB_FALLBACK=0: off).<br/>(env: LLAMA_ARG_SPEC_DRAFT_MTP_VOCAB) |
  | `--spec-draft-n-min N` | minimum number of draft tokens to use for speculative decoding (default: 0)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_MIN) |
  | `--spec-draft-n-ubatch N` | physical maximum batch size of the draft context, use a smaller value to spare VRAM (default: 0 - same as --n-ubatch)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_UBATCH) |
 +| `--spec-draft-kv-window [auto\|N]` | MTP only: the draft context's own KV window, in cells per sequence -- 'auto', '0' (a full `-c` draft cache, the DEFAULT), or N cells (default: 0).  The draft context carries a KV of its own, sized `-c` (one draft layer: 256 MiB of a 27B at `-c 65536`, 1 GiB at `-c 262144`), although the drafter only reads its recent prefix; a window makes it a ring instead.  This is an APPROXIMATION the target verifies: a truncated draft is a slower run, never a wrong answer.  'auto' is THE CAP OR NOTHING -- 65536 cells, or no window at all when 65536 would not leave a batch of room below every sequence's own context.  OFF by default since r247: a window the request outgrows costs draft acceptance AND a per-step cost past the ring wrap (measured -9.7 % of MTP decode on a tensor split at 105k tokens; benchmarks/mtp-draft-window-depth.md), so 'auto' and N are a conscious opt-in.  Formerly the LLAMA_SPEC_DRAFT_WINDOW env var<br/>(env: LLAMA_ARG_SPEC_DRAFT_KV_WINDOW) |
@@ -1253,15 +1250,6 @@ index 8627ef378..979bb8c81 100644
  | `--spec-synth-len L` | target mean synthetic acceptance length, including the target token (benchmarking only)<br/>(env: LLAMA_ARG_SPEC_SYNTH_LEN) |
  | `--spec-synth-rates P0,P1,...` | comma-separated unconditional per-position synthetic acceptance probabilities (benchmarking only)<br/>(env: LLAMA_ARG_SPEC_SYNTH_RATES) |
  | `--spec-draft-p-split, --draft-p-split P` | speculative decoding split probability (default: 0.10)<br/>(env: LLAMA_ARG_SPEC_DRAFT_P_SPLIT) |
-@@ -212,7 +222,7 @@
- | `--spec-draft-device, -devd, --device-draft <dev1,dev2,..>` | comma-separated list of devices to use for offloading the draft model (none = don't offload, default: follows --device)<br/>use --list-devices to see a list of available devices |
- | `--spec-draft-ngl, -ngld, --gpu-layers-draft, --n-gpu-layers-draft N` | max. number of draft model layers to store in VRAM, either an exact number, 'auto', or 'all' (default: auto)<br/>(env: LLAMA_ARG_N_GPU_LAYERS_DRAFT) |
- | `--spec-draft-model, -md, --model-draft FNAME` | draft model for speculative decoding (default: unused)<br/>(env: LLAMA_ARG_SPEC_DRAFT_MODEL) |
--| `--spec-type none,draft-simple,draft-eagle3,draft-mtp,draft-dflash,draft-dspark,draft-dflash2,draft-lilicorr,ngram-simple,ngram-map-k,ngram-map-k4v,ngram-mod,ngram-cache` | comma-separated list of types of speculative decoding to use (default: none)<br/><br/>(env: LLAMA_ARG_SPEC_TYPE) |
-+| `--spec-type none,draft-simple,draft-eagle3,draft-mtp,draft-mtp-adaptive,draft-dflash,draft-dspark,draft-dflash2,draft-lilicorr,ngram-simple,ngram-map-k,ngram-map-k4v,ngram-mod,ngram-cache` | comma-separated list of types of speculative decoding to use (default: none)<br/><br/>(env: LLAMA_ARG_SPEC_TYPE) |
- | `--spec-ngram-mod-n-min N` | minimum number of ngram tokens to use for ngram-based speculative decoding (default: 48) |
- | `--spec-ngram-mod-n-max N` | maximum number of ngram tokens to use for ngram-based speculative decoding (default: 64) |
- | `--spec-ngram-mod-n-match N` | ngram-mod lookup length (default: 24) |
 diff --git a/tools/completion/README.md b/tools/completion/README.md
 index 3fc8b9777..218a3d2ad 100644
 --- a/tools/completion/README.md
@@ -1325,10 +1313,10 @@ index 3fc8b9777..218a3d2ad 100644
  
  ### Sampling params
 diff --git a/tools/imatrix/imatrix.cpp b/tools/imatrix/imatrix.cpp
-index 1fee9e227..ace060c0b 100644
+index 446e00fa4..308ab5ca9 100644
 --- a/tools/imatrix/imatrix.cpp
 +++ b/tools/imatrix/imatrix.cpp
-@@ -2463,7 +2463,7 @@ int main(int argc, char ** argv) {
+@@ -2470,7 +2470,7 @@ int main(int argc, char ** argv) {
          if (params.load_mode != LLAMA_LOAD_MODE_NONE && params.load_mode != LLAMA_LOAD_MODE_AUTO) {
              LOG_WRN("%s: --dkl-probe loads the model without mmap, ignoring --load-mode\n", __func__);
          }
@@ -1338,7 +1326,7 @@ index 1fee9e227..ace060c0b 100644
          }
          params.load_mode = LLAMA_LOAD_MODE_NONE;
 diff --git a/tools/llama-bench/llama-bench.cpp b/tools/llama-bench/llama-bench.cpp
-index 29b379551..844054a9f 100644
+index 95149b972..c63b302d1 100644
 --- a/tools/llama-bench/llama-bench.cpp
 +++ b/tools/llama-bench/llama-bench.cpp
 @@ -266,6 +266,7 @@ static const char * split_mode_str(llama_split_mode mode) {
@@ -1692,18 +1680,10 @@ index 29b379551..844054a9f 100644
          fields.emplace_back("test");
          fields.emplace_back("t/s");
 diff --git a/tools/server/README.md b/tools/server/README.md
-index d37a1770a..d6877c3f0 100644
+index f61bd8f84..1618cb6e2 100644
 --- a/tools/server/README.md
 +++ b/tools/server/README.md
-@@ -282,6 +282,7 @@ For the full list of features, please refer to [server's changelog](https://gith
- | `--spec-draft-cpu-moe, -cmoed, --cpu-moe-draft` | keep all Mixture of Experts (MoE) weights in the CPU for the draft model<br/>(env: LLAMA_ARG_SPEC_DRAFT_CPU_MOE) |
- | `--spec-draft-n-cpu-moe, --spec-draft-ncmoe, -ncmoed, --n-cpu-moe-draft N` | keep the Mixture of Experts (MoE) weights of the LAST N trunk layers in the CPU for the draft model<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_CPU_MOE) |
- | `--spec-draft-n-max N` | number of tokens to draft for speculative decoding (default: 3, max: 15)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_MAX) |
-+| `--spec-draft-mtp-vocab N` | MTP drafts only: score the draft with the LM-head rows of token ids < N plus the control/user-defined ids, then scatter into the full-vocabulary row of -inf (default: 0 = the full head; a file that carries a d2t table already trims its own head). Only the DRAFT changes - the target still verifies the full vocabulary, so it can lose a proposal but never accept a different token. It pays when N * n_devices < the head's row count (measured +1.4% on the dense 27B at 2 devices, -2.2% at 3), so the default is off. A request whose recent text is 1/8 or more outside the subset drafts with the full head instead, latched for that request (LLAMA_MTP_VOCAB_FALLBACK=0: off).<br/>(env: LLAMA_ARG_SPEC_DRAFT_MTP_VOCAB) |
- | `--spec-draft-n-min N` | minimum number of draft tokens to use for speculative decoding (default: 0)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_MIN) |
- | `--spec-draft-n-ubatch N` | physical maximum batch size of the draft context, use a smaller value to spare VRAM (default: 0 - same as --n-ubatch)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_UBATCH) |
- | `--spec-draft-kv-window [auto\|N]` | MTP only: the draft context's own KV window, in cells per sequence -- 'auto', '0' (a full `-c` draft cache, the DEFAULT), or N cells (default: 0).  The draft context carries a KV of its own, sized `-c` (one draft layer: 256 MiB of a 27B at `-c 65536`, 1 GiB at `-c 262144`), although the drafter only reads its recent prefix; a window makes it a ring instead.  This is an APPROXIMATION the target verifies: a truncated draft is a slower run, never a wrong answer.  'auto' is THE CAP OR NOTHING -- 65536 cells, or no window at all when 65536 would not leave a batch of room below every sequence's own context.  OFF by default since r247: a window the request outgrows costs draft acceptance AND a per-step cost past the ring wrap (measured -9.7 % of MTP decode on a tensor split at 105k tokens; benchmarks/mtp-draft-window-depth.md), so 'auto' and N are a conscious opt-in.  Formerly the LLAMA_SPEC_DRAFT_WINDOW env var<br/>(env: LLAMA_ARG_SPEC_DRAFT_KV_WINDOW) |
-@@ -2288,6 +2289,23 @@ We also offer additional options that are exclusive to presets (these aren't tre
+@@ -2315,6 +2315,23 @@ We also offer additional options that are exclusive to presets (these aren't tre
  - `load-on-startup` (boolean): Controls whether the model loads automatically when the server starts. Only applies at startup: if the model list is reloaded later (for example after editing the preset file), a newly added model is listed but not loaded
  - `stop-timeout` (int, seconds): After requested unload, wait for this many seconds before forcing termination (default: 10)
  - `dedup-cache-models` (boolean): When the preset uses `hf-repo` pointing to a model that is already downloaded, hide the corresponding cached model entry from `GET /models` (the preset entry remains visible). Set it in the `[*]` section to apply to all presets.
@@ -1728,7 +1708,7 @@ index d37a1770a..d6877c3f0 100644
  ### Routing requests
  
 diff --git a/tools/server/server-models-sched.cpp b/tools/server/server-models-sched.cpp
-index 0fb18d425..a8998e774 100644
+index 7792d4d4c..d0a5cc757 100644
 --- a/tools/server/server-models-sched.cpp
 +++ b/tools/server/server-models-sched.cpp
 @@ -430,6 +430,7 @@ void server_models_sched::measure_next() {
@@ -1740,10 +1720,10 @@ index 0fb18d425..a8998e774 100644
          child_env.push_back(std::string(SERVER_ENV_CHILD_ROLE) + "=" + server_role_type_to_str(SERVER_ROLE_MEASURE));
  
 diff --git a/tools/server/server-models.cpp b/tools/server/server-models.cpp
-index 65a41f0d1..0c1928fde 100644
+index 40a317910..5f12ce8d7 100644
 --- a/tools/server/server-models.cpp
 +++ b/tools/server/server-models.cpp
-@@ -698,6 +698,22 @@ static void set_child_env(std::vector<std::string> & env, const std::string & ke
+@@ -700,6 +700,22 @@ static void set_child_env(std::vector<std::string> & env, const std::string & ke
      env.push_back(key + "=" + value);
  }
  
@@ -1766,7 +1746,7 @@ index 65a41f0d1..0c1928fde 100644
  // where the unfinished downloads are remembered, inside the model cache
  static std::string unfinished_downloads_path() {
      return hf_cache::get_cache_path() + "/unfinished-downloads.json";
-@@ -909,6 +925,19 @@ void server_models::load_models() {
+@@ -911,6 +927,19 @@ void server_models::load_models() {
          preset.merge(base_preset);
      }
  
@@ -1786,7 +1766,7 @@ index 65a41f0d1..0c1928fde 100644
      }
  
      auto get_source = [&](const std::string & name) {
-@@ -1379,6 +1408,9 @@ void server_models::load(const std::string & name, const load_options & opts) {
+@@ -1381,6 +1410,9 @@ void server_models::load(const std::string & name, const load_options & opts) {
  
          std::vector<std::string> child_args = inst.meta.args; // copy
          std::vector<std::string> child_env  = base_env; // copy
@@ -1797,7 +1777,7 @@ index 65a41f0d1..0c1928fde 100644
              const size_t eq = kv.find('=');
              set_child_env(child_env, kv.substr(0, eq), eq == std::string::npos ? "" : kv.substr(eq + 1));
 diff --git a/tools/server/server-models.h b/tools/server/server-models.h
-index f352fae42..be46966a9 100644
+index 7e9442abb..32bf0a024 100644
 --- a/tools/server/server-models.h
 +++ b/tools/server/server-models.h
 @@ -125,6 +125,9 @@ struct server_model_meta {
