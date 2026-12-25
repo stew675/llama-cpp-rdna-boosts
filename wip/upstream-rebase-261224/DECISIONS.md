@@ -107,7 +107,15 @@ Inkling 2 decode fusions (`depth_mix_pre_f32`, loop controller, FILL/PAD) and `g
 `OUT_PROD` only with an op-level/four-axis A/B and keep both arms if measured.  Do not replace the delivery
 `depth_mix_pre_f32` without that measurement.
 
-**Status:** OPEN (measurement rule) — keep delivery default.
+**HOP-6 outcome (tree `bb419d95f`, 2026-12-24).** Upstream's `OUT_PROD` depth-mix form is unioned without
+replacing the delivery kernel: `depth_mix_pre_f32` stays the default on RDNA3_0/3_5/4 (`GGML_CUDA_DEPTH_MIX_PRE`,
+census 27 unique shapes in `gate-inkling-decode`), adapted to write upstream's `[n, Q, T]` destination layout
+with the same arithmetic; the delivered `loop_ctrl` kernels keep the generalized `[n,T]`/`[1,n,T]` view strides
+and the `GGML_CUDA_LOOP_CTRL_MSG_VIEW` knob/census is retained on upstream's new `[n,1,T]`-view matcher.  The
+upstream matcher changes were ported into `ggml-cuda-try-fuse.cu` (`ggml_cuda_match_depth_mix` OUT_PROD form;
+new view branch in `ggml_cuda_try_fuse_loop_ctrl`; old legacy `CONT(VIEW)` path kept).  Op-level oracle
+`test-backend-ops -o DEPTH_MIX/LOOP_CTRL/PAD/FILL` green vs CPU; one greedy text across all switches; no delivery
+arm removed.  No maintainer ruling needed; D502 remains a record of the union.
 
 ### D503 — HGGC backend / GLM-5.4 / new model families (HOP-8/9)
 

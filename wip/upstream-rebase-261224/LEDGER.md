@@ -17,7 +17,7 @@ versus the previous hop's tree, or `MOVED` + the gate that sanctioned it.  `re-c
 | **HOP-3** | `8fc9d4a59..eab7ba7ff` | 15 | `8dfe9676d` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-2 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `8023/8023` x3; `gate-gdn-epi` PASS; `gate-fused-probe-splits` PASS; `SSM_CONV` 77/77 x3; gpu-faults clean; evidence recorded on `8dfe9676d` | **DONE** 2026-12-24 |
 | **HOP-4** | `eab7ba7ff..869eb9625` | 15 (+1 carry fixup) | `628b532e0` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-3 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `8023/8023` x3; MUL_MAT `3275/3275` x3; MUL_MAT_ID `1793/1793` x3; width probe `RS=0` P=256/508 maxdiff 0; `gate-gdn-epi` PASS (`GPU_MERGED=0,1,2`); `gate-meta-slot` PASS; `gate-tq` 18/18; `SSM_CONV` 77/77 + `SSM_CONV_STATE` 22/22 + `GDN_PROLOGUE` 12/12 x3; `check-shlib-symbols` 16/16; `check-gen-docs` PASS; gpu-faults clean; evidence recorded on `628b532e0` | **DONE** 2026-12-24 |
 | **HOP-5** | `869eb9625..e251ff1fd` | 14 (+2 carry fixups) | `9fcf52809` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-4 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `8028/8028` x3; MUL_MAT `3275/3275` x3; MUL_MAT_ID `1793/1793` x3; width probe `RS=0` P=256/508 maxdiff 0; `test-backend-sched` PASS; `gate-lora-fusion` PASS; `test-chat`/`test-arg-parser`/`test-server-component` OK; `check-gen-docs` PASS; `check-shlib-symbols` 16/16; gpu-faults clean; cross-arch fingon/halo PASS; evidence recorded on `9fcf52809` | **DONE** 2026-12-24 |
-| **HOP-6** | `e251ff1fd..4ad6576f7` | 15 | – | – | – | – | – | – | **PENDING** |
+| **HOP-6** | `e251ff1fd..4ad6576f7` | 15 | `bb419d95f` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-5 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `8041/8041` x3; MUL_MAT `3783/3783` x3; MUL_MAT_ID `1793/1793` x3; OUT_PROD `76/76` x3; DEPTH_MIX `44/44` x3; LOOP_CTRL `13/13` x3; PAD `39/39` x3; FILL `11/11` x3; width probe `RS=0` P=256/508 maxdiff 0; `gate-inkling-decode` PASS; `gate-lora-fusion` PASS; `gate-cublas-residency` functional PASS; `test-backend-sched` PASS; `test-chat`/`test-arg-parser`/`test-server-component` OK; `check-gen-docs` PASS; `check-shlib-symbols` 16/16; gpu-faults windowed clean; cross-arch fingon/halo PASS; evidence recorded on `bb419d95f` | **DONE** 2026-12-24 |
 | **HOP-7** | `4ad6576f7..50f577f42` | 15 | – | – | – | – | – | – | **PENDING** |
 | **HOP-8** | `50f577f42..8fc662071` | 15 | – | – | – | – | – | – | **PENDING** |
 | **HOP-9** | `8fc662071..2227b5a97` | 14 | – | – | – | – | – | – | **PENDING** |
@@ -373,3 +373,81 @@ the block that last touches `common/arg.cpp`). Carry tip `d278188bb`, tree
 - **Cross-arch (carry bundled and built on both boxes, tree `9fcf52809`):** `fingon` (gfx1100) build rc 0, 9B Q8_0
   1-GPU greedy `aa6691ba9089` (matches HOP-4 reference); `halo` (gfx1151) build rc 0, 4B Q8_0 1-GPU greedy
   `1c5d32ac537d` == local gfx1201; both clean at `4583de793`; evidence recorded cross-arch-fingon/halo.
+
+---
+
+## HOP-6 — Vulkan FP8 KV FA, inkling OUT_PROD depth mix, UE4M3/F8_E4M3 HIP decode, cuBLAS guards (`e251ff1fd..4ad6576f7`) — DONE 2026-12-24
+
+**Landed:** 15 upstream commits; carry tip `2205175074fcbfde49c24a15a3257aa94e8c68d9`, tree
+`bb419d95fb8f672a520a834271192bc78c63a719`.  No carry fixups beyond the range.
+
+**Conflicts and resolutions:**
+- **`20ec61bb6` (Vulkan FP8 KV FA + native fp8) — `tests/test-backend-ops/common.h`:** union — kept the
+  delivery's `ggml-ext.h` / `ggml-hc.h` / `ggml-qsa.h` includes and declaration, added upstream's
+  `../backend-feature.h` (and the new file); `common.cpp` drops the old definition now inline in the header.
+- **`107750a25` (Vulkan small-K mul_mat) — `tests/test-backend-ops/gemm.cpp`:** union — kept the delivery's
+  routed-expert `MUL_MAT_ID` perf cases and appended upstream's hyper-connection stream-mix perf cases; all
+  upstream eval cases (incl. the small-K sweep) merged around the delivery cases.
+- **`cbe12fcef` (inkling OUT_PROD depth mix, D502) — `ggml/src/ggml-cuda/inkling2.cu` (modify/delete of the
+  delivery-moved matcher block) + port into `ggml-cuda-try-fuse.cu`:** union.  The delivery keeps its Inkling 2
+  decode fusions and kernels: `depth_mix_pre_f32` (bit-identical preloading kernel, default on RDNA3_0/3_5/4,
+  `GGML_CUDA_DEPTH_MIX_PRE`) now writes upstream's `[n, Q, T]` contiguous destination layout (same arithmetic,
+  index re-expressed), and the delivered `loop_ctrl` kernels keep the generalized `loop_ctrl_strides`
+  `[n,T]`/`[1,n,T]` view support (superset of upstream's simplification).  Upstream's matcher changes are
+  ported into `ggml-cuda-try-fuse.cu`: `ggml_cuda_match_depth_mix` matches the new
+  `... TRANSPOSE -> OUT_PROD` form (`dst` [n,Q,T], mm1 src-scale checks); `ggml_cuda_try_fuse_loop_ctrl`
+  gains upstream's `[n,1,T]`-view branch (gated by the delivery `GGML_CUDA_LOOP_CTRL_MSG_VIEW` knob, emitting
+  the delivery `FUSE_TRACE LOOP_CTRL_MSG_VIEW` census; the old `CONT(VIEW)` legacy path stays alongside); the
+  upstream matcher block was not resurrected into `inkling2.cu` (`<<<<<<<` was ours-empty, removed verbatim).
+  `src/models/inkling2.cpp`, `models.h`, `inkling2-loop.cpp`, `llama-context.cpp`/`llama-cparams.h`/
+  `llama-graph.h` (new `LLM_FUSED_OP_OUT_PROD` probe/field), `ggml-sycl`, Vulkan `out_prod` tests auto-merged.
+  Model `mix()` emits `OUT_PROD` under the fused-op probe and the fallback `mul_mat(cont(transpose(states)),
+  scores)` both produce the new `[n, Q, T]` shape; the delivery `depth_mix_pre_f32` arm is the default and the
+  census fires (27 unique shapes) while all switch arms read one text `a66a65c1beb9`.
+- **`5c9cd370b` (UE4M3/F8_E4M3 HIP decode):** `common-float.cuh` only; delivery BF16/type paths untouched;
+  auto-merged; op matrix (`MUL_MAT` 3783/3783, `FLASH_ATTN_EXT` 8041/8041) and KLD `0.000000 / 100.000 %`
+  green, cross-arch arms green.
+- **`9fe57f753` (server id_slot range check):** auto-merged; removed the wrap in `get_slot_by_id`; delivery
+  server admission/parking and the `slot == nullptr` -> `Invalid slot ID` error paths kept; `test-server-component`
+  83/587/0, `test-arg-parser`, `test-chat` PASS.
+- **`00756dea4` + `4ad6576f7` (cuBLAS misaligned batched / OUT_PROD guards):** auto-merged; delivery `mm.cu`
+  fused/MMB dispatch and residency knobs untouched; `gate-cublas-residency` functional checks all PASS (default
+  workspace 8 MiB / rocBLAS 8 MiB, saving 72 MiB, one text `f0c0aad09d78`, encode 0.84 %); its whole-boot
+  kernel scan flagged pre-existing 2026-12-23 07:57 journal entries, windowed `check-gpu-faults --since` clean.
+- **`0c43cd025`, `0267e56da`, `20ec61bb6`, `107750a25`, `cde32d6b5`, `e2bf721db`, `b580dc116`, `c3fb67248`,
+  `147ebbd51`, `15dd768f9`:** auto-merged (llama-bench UTF-8, gguf-hash null check, Vulkan/OpenCL/OpenVINO);
+  delivery lines preserved per T-74.
+
+**Guards and semantic checks:**
+- `preserve.py --before e251ff1fd 4583de793 --after 4ad6576f7 HEAD` — **PASS** LOST 0 (FA 7742, files 1218,
+  options 23, defines 219, env 672; 24 pre-existing dead tile instances).
+- T-74 per-line: delivery `+` lines preserved verbatim for every hop-touched file except the accounted
+  re-expressions: `inkling2.cu` 1 line (old `[Q,n,T]` dst index -> `[n,Q,T]`), `try-fuse.cu` 12 lines (old
+  depth-mix matcher lines and the pre-view loop_ctrl dispatch guard, re-expressed by upstream's new graph
+  form); `flash_attn_cm1.comp` 1 line was the pre-existing HOP-5 re-expression; the other 37 `try-fuse.cu`
+  pre-existing re-expressions are unchanged from HOP-5.
+- build `~/bin/build-llama-rocm` (`all`) rc 0; `check-shlib-symbols.sh` 16/16; `check-gen-docs.sh` PASS
+  (arg.cpp not touched by this range).
+
+**Ladder (tree `bb419d95f`):**
+- coherence `1c5d32ac537d` == HOP-5 (4B Q8_0 3-GPU tensor, no `-lv`);
+- `gate-prefill-logits.sh` **PASS** `0.000000 / 100.000 %` (canonical 27B Q8_0);
+- `FLASH_ATTN_EXT` **8041/8041** x3; `MUL_MAT` **3783/3783** x3; `MUL_MAT_ID` **1793/1793** x3;
+  `OUT_PROD` **76/76** x3; `DEPTH_MIX` **44/44** x3; `LOOP_CTRL` **13/13** x3; `PAD` **39/39** x3; `FILL` **11/11** x3;
+- `test-logits-width-probe RS=0` 4B Q8_0 **PASS** P=256 and P=508, worst maxdiff 0;
+- `gate-inkling-decode.sh` **PASS** (text `a66a65c1beb9` across all switches; `DEPTH_MIX_PRE` 27,
+  `LOOP_CTRL_MSG_VIEW` 3, `FILL_PAD` 1; control inert; DEPTH_MIX/LOOP_CTRL/PAD/FILL vs CPU green);
+- `gate-lora-fusion.sh` **PASS** (decode `faad90258a16`/`fe967e92321a`, prefill `984e0da01c40`/`942ef687096b`);
+- `gate-cublas-residency.sh` **functional PASS** (Qwen4-35B-A3B Q8_0 2 devices; workspace 8/8, saving 72 MiB,
+  text `f0c0aad09d78`, encode 0.84 %; whole-boot journal scan hit pre-existing 2026-12-23 entries only);
+- `test-backend-sched` **PASS** (3 devices); `test-chat` OK; `test-arg-parser` OK; `test-server-component`
+  83 tests / 587 assertions / 0 failures; `check-gen-docs` PASS; `check-shlib-symbols` 16/16;
+- `check-gpu-faults.sh --since '2026-12-24 00:00'` clean; evidence recorded on tree `bb419d95f` for coherence,
+  gate-prefill-logits, flash-attn-ext, test-backend-ops-mul-mat, test-backend-ops-mul-mat-id,
+  test-backend-ops-out-prod, test-backend-ops-depth-mix, test-backend-ops-loop-ctrl, test-backend-ops-pad,
+  test-backend-ops-fill, test-logits-width-probe, gate-inkling-decode, gate-lora-fusion, gate-cublas-residency,
+  test-backend-sched, test-chat, test-arg-parser, test-server-component, check-gen-docs, check-shlib-symbols,
+  check-gpu-faults, cross-arch-fingon, cross-arch-halo.
+- **Cross-arch (carry bundled and built on both boxes, tree `bb419d95f`):** `fingon` (gfx1100) build rc 0, 9B Q8_0
+  1-GPU greedy `aa6691ba9089` (matches HOP-5 reference); `halo` (gfx1151) build rc 0, 4B Q8_0 1-GPU greedy
+  `1c5d32ac537d` == local gfx1201; both clean at `220517507`; evidence recorded cross-arch-fingon/halo.
