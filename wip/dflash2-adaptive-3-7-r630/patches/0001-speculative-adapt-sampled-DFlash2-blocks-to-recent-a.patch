@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Marvin Johanning <email@marvinjohanning.de>
+Date: Sun, 20 Dec 2026 06:05:06 +0100
+Subject: [PATCH] speculative: adapt sampled DFlash2 blocks to recent
+ acceptance
+
+Choose three or seven guesses before sampling, resetting each sequence on a new request. Keep the existing policy unless explicitly enabled.
+---
+ common/speculative.cpp | 26 +++++++++++++++++++++++++-
+ 1 file changed, 25 insertions(+), 1 deletion(-)
+
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index d84a68d0e..5f4b8df10 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1919,6 +1919,21 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+     // probabilistic drafting: one generator per sequence and the seed it was last seeded with (-1: reseed)
+     std::vector<std::mt19937> dflash2_rng;
+     std::vector<int64_t>      dflash2_seed;
++    // Depth is chosen before sampling the next block, never from that block's draws.
++    std::vector<int> depth_score;
++    const bool dynamic_depth = [] {
++        const char * value = getenv("LLAMA_DFLASH2_ADAPTIVE");
++        return value && std::strcmp(value, "1") == 0;
++    }();
++    bool logged_depth[2] = {};
++
++    void accept(llama_seq_id id, uint16_t n, bool other) override {
++        if (!dynamic_depth || other || id < 0 || (size_t) id >= depth_score.size()) {
++            return;
++        }
++        int & score = depth_score[id];
++        score = std::clamp(score + (n >= 3 ? 2 : n <= 1 ? -1 : 0), 0, 6);
++    }
+ 
+     common_speculative_impl_draft_dflash2(const common_params_speculative & params, uint32_t n_seq)
+         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)
+@@ -1926,6 +1941,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+         selector_top_k = llama_model_dflash_selector_top_k(llama_get_model(this->params.ctx_dft));
+         dflash2_rng.resize(n_seq);
+         dflash2_seed.assign(n_seq, -1);
++        depth_score.resize(n_seq);
+ 
+         // DFlash2 reads its selector lattice from h_nextn and never consumes raw logits
+         init({
+@@ -1940,6 +1956,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+         if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
+             // reseed per request rather than per round, or two identical requests differ
+             dflash2_seed[seq_id] = -1;
++            depth_score[seq_id] = 0;
+         }
+ 
+         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
+@@ -1965,7 +1982,14 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+ 
+             const int32_t n = (int32_t) dp.pos0;
+ 
+-            const int32_t n_draft = params.n_max;
++            const bool adapt = dynamic_depth && params.probabilistic && params.n_max == 7 &&
++                               dp.result_q && dp.temp > 0.0f && std::isfinite(dp.temp);
++            const bool shorten = adapt && depth_score[seq_id] < 3;
++            const int32_t n_draft = shorten ? 3 : params.n_max;
++            if (adapt && !logged_depth[shorten]) {
++                LOG_INF("DFlash2 adaptive: using draft depth %d\n", n_draft);
++                logged_depth[shorten] = true;
++            }
+             const int32_t n_block_tokens = n_draft + 1;
+             i_block_beg[seq_id] = batch.size();
+             n_block    [seq_id] = n_block_tokens;
