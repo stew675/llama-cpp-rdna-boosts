@@ -1,4 +1,4 @@
-From fb27ae7c351b0dbce7bdff4721a11d9693f2387e Mon Sep 17 00:00:00 2001
+From dab19ce97d7af2f07f4de74c718f1159602702c5 Mon Sep 17 00:00:00 2001
 From: Radu0120 <74659438+Radu0120@users.noreply.github.com>
 Date: Fri, 25 Dec 2026 15:01:30 +0100
 Subject: [PATCH 3/3] ggml-cuda : repacked activations for Q4_K MMVQ at 7 and 8
@@ -26,10 +26,10 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
  5 files changed, 197 insertions(+), 3 deletions(-)
 
 diff --git a/ggml/src/ggml-cuda/common-context.cuh b/ggml/src/ggml-cuda/common-context.cuh
-index 4ef870447..bda414403 100644
+index 647eaef47..2a383780a 100644
 --- a/ggml/src/ggml-cuda/common-context.cuh
 +++ b/ggml/src/ggml-cuda/common-context.cuh
-@@ -600,6 +600,7 @@ struct ggml_backend_cuda_context {
+@@ -604,6 +604,7 @@ struct ggml_backend_cuda_context {
          int64_t s13 = 0;
          size_t offset = 0;
          size_t size   = 0;
@@ -55,12 +55,12 @@ index 4ef870447..bda414403 100644
                  continue;
              }
              bool same;
-@@ -888,7 +889,7 @@ struct ggml_backend_cuda_context {
-             q8_1_arena_size = new_size;
+@@ -893,7 +894,7 @@ struct ggml_backend_cuda_context {
+             src1_root = src1_root->view_src;
          }
-         void * data = q8_1_arena + q8_1_arena_pos;
--        q8_1_cache.push_back({ src1, src1->data, stream_no, ne10, ne11, ne12, ne13, s11, s12, s13, q8_1_arena_pos, size });
-+        q8_1_cache.push_back({ src1, src1->data, stream_no, ne10, ne11, ne12, ne13, s11, s12, s13, q8_1_arena_pos, size, layout });
+         q8_1_cache.push_back({ src1, src1_root, src1->data, src1_root->data, stream_no, ne10, ne11, ne12, ne13,
+-                               s11, s12, s13, q8_1_arena_pos, size });
++                               s11, s12, s13, q8_1_arena_pos, size, layout });
          q8_1_arena_pos += size;
          return data;
      }
@@ -84,7 +84,7 @@ index 00fe8a12a..f549fdbf1 100644
                      if (use_gate) {
                          tmp_gate[j][i] += vec_dot_q_cuda(
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index 7f9c6bfb2..1247dd519 100644
+index 70c126e3c..2beae7885 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
 @@ -1380,6 +1380,103 @@ static void mmvq_q4k_wide_trace(const int ncols_dst, const int rows_per_block) {
@@ -191,12 +191,12 @@ index 7f9c6bfb2..1247dd519 100644
  // Mixed-type dense row concat (1 token, RDNA4; ggml_cuda_mmvq_cat2_ok): the row blocks of segment fusion.cat2_k run the body
  // of its own type (type_b, row stride fusion.cat2_stride_row), every other block the launch type's.  The type is chosen once
  // per block, so the RDNA4 decode grid loop (a block walking several row groups) is off for these launches.  Both types take the
-@@ -2903,6 +3000,25 @@ void ggml_cuda_mul_mat_vec_q(
+@@ -2913,6 +3010,25 @@ void ggml_cuda_mul_mat_vec_q(
  
      const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
  
 +    // 7 and 8 tokens, large Q4_K matrix on RDNA3_0: the activation in the order the kernel reads it, repacked once per graph
-+    if (!ids && fusion == nullptr && dst->type == GGML_TYPE_F32 && mmvq_use_x2_half(src0, src1, ggml_cuda_info().devices[ctx.device].cc)) {
++    if (allow_q8_1_cache && !ids && fusion == nullptr && dst->type == GGML_TYPE_F32 && mmvq_use_x2_half(src0, src1, ggml_cuda_info().devices[ctx.device].cc)) {
 +        const ggml_tensor * src1_key = src1;
 +        while (src1_key->view_src != nullptr && src1->data == src1_key->data) {
 +            src1_key = src1_key->view_src;

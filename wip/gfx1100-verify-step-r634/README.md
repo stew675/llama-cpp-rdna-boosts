@@ -1,6 +1,8 @@
 Follow-up to #636, from the same search for a faster verify step with Muse Glimmer 1.5 on a 7900 XTX. Three small changes that together save 3-7 % of a decode step from 7 tokens on. All outputs are bit-identical.
 
-Three commits on stock r634 (release `v20-9c6a37dab-r634`, `rdna-boosts-all.patch` sha256 `a374f293`, tree `54ca39da`). They apply with `git am`, and each one also applies and compiles without the others.
+**Rebased on r637.** r636 changed the q8_1 cache entry, so 0003 no longer applied. It also follows the new `allow_q8_1_cache` rule now and never caches a temporary input. 0001 and 0002 have the same content as before. Checked again on r637 with Glimmer: all logits identical off against on at 4, 7, 8, 9 and 16 tokens (depth 1000 and 8000), 7 and 8 tokens -7 to -9 %, `MUL_MAT` q4_K, q5_K and iq4_nl 399/399.
+
+Three commits on stock r637 (release `v20-9c6a37dab-r637`, tree `ffbbd6f1`, with the patches `ce88bc3a`). They apply with `git am` in this order. The measurements below are from r633, before the rebase.
 
 | | commit | tokens | switch, `=0` is off | +/- |
 |---|---|---|---|---|
@@ -44,7 +46,6 @@ So this is a much smaller step than #636. The essay gains nothing because its dr
 - The existing kernels keep their machine code. Compared with a stock r633 build, the only differences are addresses of lookup tables, line numbers and path lengths in `NO_DEVICE_CODE`, and the offset of one kernel argument in the wide few-row kernels.
 
 **Things to know.**
-- I measured on r633. r634 does not touch any of these files, and they are the same in both versions of the patch, but I have not built r634 itself.
 - `test-backend-ops` had no Q4_K case big enough for 0003, or for the 48M rule from #636, so 0003 adds 11. It cannot reach the merged launch of 0001, because that needs two matmuls in one graph. For 0001 the evidence is the logits and the text.
 - 0003 is limited to where it pays. The repacking costs about 1.6 us per activation, and in a standalone test up to 6 tokens and the smaller matrices did not earn that back.
 - With `GGML_CUDA_RDNA_FEW_WAVES_LOG=1`, large matrices at 7 and 8 tokens now print `mmvq_q4k_x2_half` instead of `mmvq_q4k_wide`. Gate 80 should still find its line, but I have not run it.
