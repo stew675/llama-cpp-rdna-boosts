@@ -128,6 +128,14 @@ backend target/arch-split wiring.  No feature retirement.  Run `test-llama-archs
 
 **Status:** CARRIED policy — no open question.
 
+**HOP-8 outcome (tree `7b1187dce`, 2026-12-24).** `cc69a1f76` moved mtmd embeddings to `llama_batch_ext` across
+`common/common.{cpp,h}`, `common/speculative.cpp` and `tools/server/server-context.cpp` (server_media/mbatch
+`embd_source`, `add_media`/`transfer`/`mtmd_helper_decode_batch_chunk`); the delivery `n_embd_out_impl`/
+graph-produced row-width contract (`gate-embeddings.sh` PASS 4/4) and server admission/parking were untouched
+auto-merges.  `fea8bb72b` GLU in place was unioned with the delivery `GGML_GLU_INPLACE` rule as priority (T-209);
+`gate-glu-inplace.sh` PASS (saving 149.60 MiB / 25.7 %, ON==OFF text).  No delivery arm removed and no maintainer
+ruling was needed.
+
 ### D504 — Embeddings server pool span API and `llama_batch_ext` mtmd move (HOP-8/10)
 
 **Context.** `cc69a1f76` moves mtmd embeddings to `llama_batch_ext`; `aa23e8815` adds an embeddings pool span API
@@ -137,3 +145,8 @@ across `llama-ext.h`, `llama-graph.*`, `server-common.*`, `server-context.cpp`, 
 upstream's APIs around them.  Run `gate-embeddings.sh`, server gates and `test-server-component`.
 
 **Status:** CARRIED policy — no open question.
+
+**HOP-8 outcome (tree `7b1187dce`, 2026-12-24).** `cc69a1f76` (mtmd embeddings -> `llama_batch_ext`) auto-merged
+with the delivery `n_embd_out_impl` row width and server admission/parking intact; `gate-embeddings.sh` PASS 4/4
+(Qwen4-35B-A3B Q8_0 width 2048 vs declared 8192, control 4B 2560), `test-server-component` 83/587/0.  No delivery
+mechanism was displaced; `aa23e8815` (HOP-10) remains the next touch of this area.
