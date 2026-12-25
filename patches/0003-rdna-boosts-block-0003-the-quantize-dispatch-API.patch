@@ -1,4 +1,4 @@
-From 58638e4bf2b283f19a076e84ff3c372c8a83933e Mon Sep 17 00:00:00 2001
+From 97a1392ff737508ef94d2852a1a43a1b32fc4398 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:45 -0600
 Subject: [PATCH 03/20] rdna-boosts: block 0003: the quantize/dispatch API:
@@ -93,7 +93,7 @@ r625 (contributor PR #630, @briansp2020, register in CONTRIBUTORS.md): gfx1100 (
  ggml/src/ggml-cuda/common-rdna-host.cuh       |   8 +
  ggml/src/ggml-cuda/cpy-batch.cu               |   7 +
  ggml/src/ggml-cuda/dequantize.cuh             |  63 ++
- ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh   |  47 ++
+ ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh   |  46 ++
  ggml/src/ggml-cuda/fusion-predicates.cuh      |  39 ++
  ggml/src/ggml-cuda/fwht.cu                    |  16 +-
  ggml/src/ggml-cuda/fwht.cuh                   |   8 +
@@ -139,7 +139,7 @@ r625 (contributor PR #630, @briansp2020, register in CONTRIBUTORS.md): gfx1100 (
  tests/test-backend-ops/gemm.cpp               |   5 +
  tests/test-fp8.cpp                            |   5 +-
  tools/server/server-common.h                  |   5 +
- 60 files changed, 3802 insertions(+), 177 deletions(-)
+ 60 files changed, 3801 insertions(+), 177 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/fusion-predicates.cuh
  create mode 100644 ggml/src/ggml-cuda/mmvq-rdna-params.cuh
  create mode 100644 ggml/src/ggml-cuda/mmvq-rdna.cuh
@@ -1255,7 +1255,7 @@ index dce478d62..77e6dec35 100644
 +#endif // V_DOT2_F32_BF16_AVAILABLE
 +}
 diff --git a/ggml/src/ggml-cuda/common-rdna-host.cuh b/ggml/src/ggml-cuda/common-rdna-host.cuh
-index 3b8614ab7..cde18e1b2 100644
+index e30bb04e0..733b95abb 100644
 --- a/ggml/src/ggml-cuda/common-rdna-host.cuh
 +++ b/ggml/src/ggml-cuda/common-rdna-host.cuh
 @@ -125,6 +125,7 @@ static inline int ggml_cuda_rdna3_wave_stall_pad(const dim3 & grid, const dim3 &
@@ -1391,10 +1391,10 @@ index a7e6fbfd1..7ee59fc94 100644
  static __device__ __forceinline__ void dequantize_mxfp4(const void * vx, const int64_t ibs, dst_t * yy, const int tid) {
  
 diff --git a/ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh b/ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh
-index fe2d3c17e..2e836c785 100644
+index fe2d3c17e..e43d8bf97 100644
 --- a/ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh
 +++ b/ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh
-@@ -1,5 +1,52 @@
+@@ -1,5 +1,51 @@
 +    const int blocks_per_wave = nsm * max_blocks_per_sm;
 +    const auto pick_parallel_blocks = [&](const int limit) {
 +        int pb = std::min(max_blocks_per_sm, limit);
@@ -1446,7 +1446,6 @@ index fe2d3c17e..2e836c785 100644
 +    GGML_UNUSED(bias);
 +
 +    // Skip unused kernel variants for faster compilation:
-+
 diff --git a/ggml/src/ggml-cuda/fusion-predicates.cuh b/ggml/src/ggml-cuda/fusion-predicates.cuh
 new file mode 100644
 index 000000000..e812822f1
@@ -4634,14 +4633,13 @@ index 5c5727d5d..ffa998bca 100644
      int8_t qs[QK8_1_MMQ];
  };
 diff --git a/ggml/src/ggml-cuda/quantize-unpack.cuh b/ggml/src/ggml-cuda/quantize-unpack.cuh
-index b71851b43..2f9a09816 100644
+index b71851b43..956f364a6 100644
 --- a/ggml/src/ggml-cuda/quantize-unpack.cuh
 +++ b/ggml/src/ggml-cuda/quantize-unpack.cuh
-@@ -3,6 +3,17 @@
- #include "common-math.cuh"
+@@ -4,6 +4,17 @@
  
  #include <cstdint>
-+ 
+ 
 +// Scale multiply for the k-quant and i-quant mmvq dot products. The operands are small (|dp4a sums| < 2^19,
 +// scales/mins <= 6 bits), so the 24-bit multiply is exact. On AMD it is full rate, where the 32-bit
 +// v_mul_lo_u32 the compiler otherwise emits is quarter rate; NVIDIA keeps the plain multiply.
@@ -4652,9 +4650,10 @@ index b71851b43..2f9a09816 100644
 +    return a * b;
 +#endif
 +}
- 
++
  static __device__ __forceinline__ int get_int_b1(const void * x, const int & i32) {
      const uint8_t * x8 = (const uint8_t *) x;
+ 
 @@ -103,6 +114,28 @@ static __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
      return s * 0x01010101;
  }

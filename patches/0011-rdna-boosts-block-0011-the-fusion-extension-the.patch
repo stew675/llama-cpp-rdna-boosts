@@ -1,4 +1,4 @@
-From bf54871d3aa10945691b9a6f64d5d165b08667f1 Mon Sep 17 00:00:00 2001
+From 96a79c2d4f3f864dae2a347bec212e70f9b18a11 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:51 -0600
 Subject: [PATCH 11/20] rdna-boosts: block 0011: the fusion extension: the
@@ -33,7 +33,7 @@ r550 (follow-up): the independent pair fusions in this block (gate+up pair, RMS_
 r640 (contributor PR #644, register @Radu0120): `ggml_cuda_mmq_few_multi_try_fuse()` dispatches neighbouring dense MUL_MATs sharing src1 at 9..16 columns to one few-row WMMA launch (block 0007), only when each node is a weight-buffer MUL_MAT the few-row kernel takes, not scaled/MMB, and with no output/input range overlap (`ggml_cuda_check_fusion_memory_ranges`); exact (same rows/order).
 ---
  ggml/src/ggml-cuda/common-context.cuh     |   71 +-
- ggml/src/ggml-cuda/common-rdna-host.cuh   |   98 +-
+ ggml/src/ggml-cuda/common-rdna-host.cuh   |   97 +-
  ggml/src/ggml-cuda/fusion.cuh             |   42 -
  ggml/src/ggml-cuda/gdn-conv-store.cu      |    1 +
  ggml/src/ggml-cuda/ggml-cuda-gdn-arms.cu  |    3 +
@@ -52,7 +52,7 @@ r640 (contributor PR #644, register @Radu0120): `ggml_cuda_mmq_few_multi_try_fus
  ggml/src/ggml-cuda/rope.cu                |  136 +-
  ggml/src/ggml-cuda/rope.cuh               |    1 +
  tests/test-fusion-gate-beta-multiseq.cpp  |  289 ++
- 20 files changed, 7369 insertions(+), 964 deletions(-)
+ 20 files changed, 7369 insertions(+), 963 deletions(-)
  delete mode 100644 ggml/src/ggml-cuda/fusion.cuh
 
 diff --git a/ggml/src/ggml-cuda/common-context.cuh b/ggml/src/ggml-cuda/common-context.cuh
@@ -205,7 +205,7 @@ index e75d04e00..82f48e543 100644
  struct ggml_cuda_wide_scratch {
      ggml_cuda_pool_alloc<T> pool;
 diff --git a/ggml/src/ggml-cuda/common-rdna-host.cuh b/ggml/src/ggml-cuda/common-rdna-host.cuh
-index cde18e1b2..b33b8b932 100644
+index 733b95abb..b33b8b932 100644
 --- a/ggml/src/ggml-cuda/common-rdna-host.cuh
 +++ b/ggml/src/ggml-cuda/common-rdna-host.cuh
 @@ -123,6 +123,51 @@ static inline int ggml_cuda_rdna3_wave_stall_pad(const dim3 & grid, const dim3 &
@@ -260,7 +260,7 @@ index cde18e1b2..b33b8b932 100644
  // BF16 src1 cache (GGML_CUDA_BF16_SRC1_CACHE=0: off), shared by the MMB / HC producers.
  static inline bool ggml_cuda_bf16_src1_cache_on() {
      static const bool on = [] { const char * e = getenv("GGML_CUDA_BF16_SRC1_CACHE"); return e == nullptr || atoi(e) != 0; }();
-@@ -180,49 +225,20 @@ static inline bool ggml_cuda_mm_scaled(const struct ggml_tensor * t) {
+@@ -180,48 +225,20 @@ static inline bool ggml_cuda_mm_scaled(const struct ggml_tensor * t) {
  //     not instantiated here) -- those pairs keep the class decline.
  // src[3+i] (the INPUT scale) is not part of this: no backend applies it (the CPU reference applies src[2+i]
  // only), so both the fused and the plain chain ignore it.
@@ -321,7 +321,6 @@ index cde18e1b2..b33b8b932 100644
 +    return t->op == GGML_OP_MUL_MAT_ID && s->ne[0] == t->src[0]->ne[2] &&
 +           s->ne[1] == 1 && s->ne[2] == 1 && s->ne[3] == 1;
  }
--
 diff --git a/ggml/src/ggml-cuda/fusion.cuh b/ggml/src/ggml-cuda/fusion.cuh
 deleted file mode 100644
 index f0c50471d..000000000

@@ -1,4 +1,4 @@
-From 5c8567c4ea6e5c53896b4cc838125d6faefc0d0c Mon Sep 17 00:00:00 2001
+From 563b8baf03d3344d6a8c0cdeddfeb0405311f7dd Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:54 -0600
 Subject: [PATCH 14/20] rdna-boosts: block 0014: the streamed KV: the growable
@@ -108,7 +108,7 @@ r638 (contributor PR #646, register @briansp2020): ggml_cuda_kv_is_windowed() re
  src/llama-kv-cache.cpp                        |   44 +-
  src/llama-kv-cache.h                          |   25 +-
  src/llama-kv-park.cpp                         |    5 +
- src/llama-kv-region.cpp                       |  757 +++
+ src/llama-kv-region.cpp                       |  758 +++
  src/llama-kv-region.h                         |   49 +
  src/llama-memory-hybrid-idx.cpp               |   41 +
  src/llama-memory-hybrid.cpp                   |    5 +
@@ -122,7 +122,7 @@ r638 (contributor PR #646, register @briansp2020): ggml_cuda_kv_is_windowed() re
  tests/test-recurrent-state-depth.cpp          |    1 +
  tests/test-spec-type-exclusion.cpp            |   83 +
  tests/test-speculative-adaptive.cpp           |  235 +
- 41 files changed, 9912 insertions(+), 983 deletions(-)
+ 41 files changed, 9913 insertions(+), 983 deletions(-)
  create mode 100644 common/fit-draft-balance.h
  create mode 100644 tests/test-fit-draft-balance.cpp
 
@@ -11190,7 +11190,7 @@ index 3febc3715..aa79567f7 100644
      // wip/kv-residency (TODO #118): a park MOVES cells, and park_bound() is the top of the CACHE -- above the cell
      // watermark a growable/windowed region has mapped.  The move is `ggml_backend_tensor_copy` (the copy engine),
 diff --git a/src/llama-kv-region.cpp b/src/llama-kv-region.cpp
-index a38f870b6..7d45ce967 100644
+index ae1a7afbb..7d45ce967 100644
 --- a/src/llama-kv-region.cpp
 +++ b/src/llama-kv-region.cpp
 @@ -1,4 +1,21 @@
@@ -11705,7 +11705,7 @@ index a38f870b6..7d45ce967 100644
 +
  bool llama_kv_cache::has_kv_pool() const {
 +    return kv_pool_page != 0;
- }
++}
 +
 +
 +
@@ -11722,7 +11722,7 @@ index a38f870b6..7d45ce967 100644
 +            ggml_row_size(t->type, n_embd_gqa),
 +            ggml_row_size(t->type, n_embd_gqa*n_cells),
 +            0);
-+}
+ }
 +
  ggml_tensor * llama_kv_cache::get_k_pool(ggml_context * ctx, int32_t il) const {
 +    const int32_t ikv = map_layer_ids.at(il);
@@ -11790,7 +11790,7 @@ index a38f870b6..7d45ce967 100644
 +
  ggml_tensor * llama_kv_cache_context::build_kv_pool_drop(ggml_context * ctx, ggml_tensor * wids, int32_t il) const {
 +    return kv->build_kv_pool_drop(ctx, wids, il);
-+}
+ }
 +
 +//
 +// the KV cache's constructor splices, its placement accounting, the ring placement and the spill boundary
@@ -11870,7 +11870,7 @@ index a38f870b6..7d45ce967 100644
 +    }
 +
 +    return ctx_kv;
- }
++}
 +
 +
 +// the compact pool + page table + per-device counter block of one layer (patch-restructure T5: moved out of
@@ -11901,12 +11901,12 @@ index a38f870b6..7d45ce967 100644
 +                    ctr_d = pc.second;
                      break;
 +                }
-             }
++            }
 +            if (ctr_d == nullptr) {
 +                ctr_d = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 12 + (int64_t) kv_pool_n_pages + 256);
 +                ggml_format_name(ctr_d, "kvpool_%sctr_%s", name_tag, ggml_backend_dev_name(dev_layer));
 +                pool_ctrs.emplace_back(dev_layer, ctr_d);
-+            }
+             }
 +            pl.ctr = ctr_d;
 +        }
 +    }
@@ -12157,10 +12157,11 @@ index a38f870b6..7d45ce967 100644
      return true;
  }
  
-@@ -782,3 +1528,14 @@ bool llama_kv_cache::find_slot_ring(const llama_ubatch & ubatch, llama_seq_id se
+@@ -781,3 +1527,15 @@ bool llama_kv_cache::find_slot_ring(const llama_ubatch & ubatch, llama_seq_id se
+ // accounting follow the cells that EXIST, never the graph's padded extent -- issue #314 F7).  patch-restructure
  // T5, moved VERBATIM; T7: the context's derived-mask forwards (block 05) left for `llama-kv-mask.cpp`.
  //
- 
++
 +uint32_t llama_kv_cache::get_n_kv_used(const slot_info & sinfo) const {
 +    // the cells that actually exist, with no padding: the windowed KV's spill boundary and the pinned-RAM
 +    // accounting follow this, never the graph's padded extent (issue #314 F7)

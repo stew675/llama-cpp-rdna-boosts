@@ -1,4 +1,4 @@
-From 06803e424a47752608b86cd4206f819220800334 Mon Sep 17 00:00:00 2001
+From dbf7e5197eb59f318a3f680ce87e4510876bac6a Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:46 -0600
 Subject: [PATCH 04/20] rdna-boosts: block 0004: the FA family: tile/mma/band,
@@ -32,8 +32,8 @@ r640 (contributor PR #644, register @Radu0120): reuse the derived FA kq bitmap a
  ggml/src/ggml-cuda/fattn-qsa3.cu              |  889 +++++++++++++
  ggml/src/ggml-cuda/fattn-rdna-policy.cu       |  626 +++++++++
  ggml/src/ggml-cuda/fattn-rdna-policy.cuh      |   13 +
- ggml/src/ggml-cuda/fattn-rdna.cuh             |   28 +
- ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh   | 1159 +++++++++++++++++
+ ggml/src/ggml-cuda/fattn-rdna.cuh             |   29 +
+ ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh   | 1160 +++++++++++++++++
  ggml/src/ggml-cuda/fattn-tile.cu              |  173 +--
  ggml/src/ggml-cuda/fattn-vec-quant.cuh        |   76 ++
  ggml/src/ggml-cuda/fattn-vec.cuh              |   19 +-
@@ -1197,7 +1197,7 @@ r640 (contributor PR #644, register @Radu0120): reuse the derived FA kq bitmap a
  src/llama-kv-cache.h                          |   13 +
  src/llama-kv-mask.cpp                         |  265 ++++
  tests/test-backend-ops/attention.cpp          |   33 +-
- 1177 files changed, 17568 insertions(+), 468 deletions(-)
+ 1177 files changed, 17570 insertions(+), 468 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/fattn-prefill-rdna4.cu
  create mode 100644 ggml/src/ggml-cuda/fattn-prefill-rdna4.cuh
  create mode 100644 ggml/src/ggml-cuda/mmvq-moe.cu
@@ -5397,13 +5397,14 @@ index de9834a5f..0fea35bf0 100644
 +bool      ggml_cuda_fattn_band_fetch_ahead_enabled();
 +bool      ggml_cuda_fattn_band_wmma_applies(const int cc, const ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cuda/fattn-rdna.cuh b/ggml/src/ggml-cuda/fattn-rdna.cuh
-index 0f166411f..9ed230eaf 100644
+index 4298b5916..9ed230eaf 100644
 --- a/ggml/src/ggml-cuda/fattn-rdna.cuh
 +++ b/ggml/src/ggml-cuda/fattn-rdna.cuh
-@@ -31,3 +31,31 @@
+@@ -30,3 +30,32 @@
+ // ggml_cuda_flash_attn_ext_get_alloc_size agree, and both ask the predicates in fattn-rdna-policy.cu,
  // so they cannot disagree.  Everything else (other quantized types, mixed K/V types, tile layouts the
  // kernels cannot chunk, builds without fast FP16) keeps the existing conversion.
- 
++
 +static constexpr int GGML_CUDA_FA_Q8_CHUNK = 8; // elements staged per 16-byte shared-memory chunk
 +
 +// The staging source of one K/V operand, as the launcher and the kernel agree on it: either the
@@ -5433,7 +5434,7 @@ index 0f166411f..9ed230eaf 100644
 +    return FATTN_KV_NATIVE_NONE;
 +}
 diff --git a/ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh b/ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh
-index 2e836c785..0024a54bb 100644
+index e43d8bf97..0024a54bb 100644
 --- a/ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh
 +++ b/ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh
 @@ -1,3 +1,28 @@
@@ -5465,7 +5466,7 @@ index 2e836c785..0024a54bb 100644
      const int blocks_per_wave = nsm * max_blocks_per_sm;
      const auto pick_parallel_blocks = [&](const int limit) {
          int pb = std::min(max_blocks_per_sm, limit);
-@@ -27,26 +52,1160 @@
+@@ -27,25 +52,1160 @@
  }
  
  // Function that performs a single iteration in for the KQ matrix multiplication:
@@ -6085,7 +6086,7 @@ index 2e836c785..0024a54bb 100644
      GGML_UNUSED(bias);
  
      // Skip unused kernel variants for faster compilation:
- 
++
 +    if ((use_logit_softcap && !(DV == 128 || DV == 256 || DV == 512))) {
 +            max_bias, m0, m1, n_head_log2, logit_softcap, derived,
 +            ne00, ne01, ne02, ne03,
