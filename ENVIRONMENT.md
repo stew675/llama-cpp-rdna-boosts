@@ -222,6 +222,9 @@ device path that ships by default, and its only switch is the kill-switch `LLAMA
 The DFlash/DFlash2 cumulative-probability draft cut (`LLAMA_DFLASH_P_CUM` / `LLAMA_DFLASH2_P_CUM`, default `0.3`
 on a single device and `-sm layer`, `0` under a Meta tensor split) is also default-on where beneficial; its
 rows and the tensor-split default live in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §3.
+The adaptive sampled-DFlash2 draft depth (`LLAMA_DFLASH2_ADAPTIVE`, default on on a single device and `-sm layer`,
+depths 3/7 at `--spec-draft-n-max 7`, default off under a Meta tensor split, `=0` kill switch) is the same shape; its row and
+the tensor-split default live in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §3.
 The hybrid n-gram + MTP arbiter (`LLAMA_SPEC_HYBRID_ARBITER`, default on when both families are in `--spec-type`,
 `=0` kill switch) is also default-on where beneficial; its row lives in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §3.
 The ngram-mod share of the recurrent rollback window (`need_n_rs_seq()` covers ngram-mod drafts up to the
