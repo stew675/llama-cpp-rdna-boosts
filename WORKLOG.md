@@ -16,6 +16,14 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261225.039 (campaign `wip/nemochonk-prefill`) -- NemoChonk prefill campaign seeded on new branch; baseline, P1 sparse attention, P2 filtered indexer, P3 expert batching, P4 MXFP4 expert kernel, P5 GDP, P6/P7 overhead and closeout
+
+**Campaign seeded.** Created branch `wip/nemochonk-prefill` from `main` and added a self-contained WIP campaign under `wip/nemochonk-prefill/` (`README.md`, `PLAN.md`, `HANDOVER.md`), with a row in `wip/CAMPAIGNS.md`.  No `patches/` artifact, option, default or release file changed; this is docs/WIP only, so no delivery gate is owed.
+
+**Baseline recorded from local R9700 / ROCm 10.2 measurements on the Q8_K_XL model** (54 GiB: 47.92 GB MXFP4 routed experts, BF16/F32 dense trunk; 28 MoE layers, 32 GDP layers, 8 DSA/MQA layers top_k 2048): `pp8192` 1,919 t/s at `-ub 2048` -> **2,789 t/s** at `-ub 8192`; `pp32768` 1,748 -> **2,480 t/s**; `ROCBLAS_USE_HIPBLASLT=0` pin drops `pp8192 -ub 8192` to 1,412 t/s (393 dense BF16 tensors / 7.9 GiB on the exact-order FP32-FMA path; `GGML_CUDA_MMB_BF16_LEGACY=1` 2,728 t/s is lossy diagnostic only); `GGML_CUDA_GDN_CHUNKED=0` 1,341 and `GGML_CUDA_GDN_CHUNKED_BF16=0` 1,271; `GGML_CUDA_DISABLE_MMQ_ROUTED=1` 1,409.  Long-context 131K/297K baseline and per-op profile are STEP 0.
+
+**Plan priorities.** P0 baseline/instruments/censuses (no code); P1 true sparse top-k attention (stop dense `[n_kv,T]` mask + dense FA over all KV cells; `kv_rows` currently excluded for NemoChonk); P2 exact filtered indexer + ordered top-k (stop full `[n_kv,T]` score rows); P3 expert batching / large-ub or layer-major prompt-pass amortisation + copy overlap; P4 RDNA4 tiled MXFP4 grouped expert kernel (exact MMB MXFP4 is RDNA3.5-only); P5 GDP rectangular state/fused projections/conv/Householder-3 chunk; P6 remaining dense/shared/wide-residual overhead; P7 long-context residency tuning and closeout.  Independent work only; no external engine source code used or referenced.  Record: `wip/nemochonk-prefill/{README,PLAN,HANDOVER}.md`.
+
 ## 261225.038 (r646) -- local Podman cleanup: prune stale external buildah working containers and their pinned intermediate images
 
 **Context.**  `main` was fast-forwarded from `0c6b6600` to r646 (`d507e253`) before this change.  The manual
