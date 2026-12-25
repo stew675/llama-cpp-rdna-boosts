@@ -1,4 +1,4 @@
-From 61bad42eb8b3bd61c31b38e9f8cf39b85647bd83 Mon Sep 17 00:00:00 2001
+From 2e96e116febcf750f27c2051295f9b6f03a88209 Mon Sep 17 00:00:00 2001
 From: overdoingism <overdoingism@users.noreply.github.com>
 Date: Mon, 7 Dec 2026 16:42:27 +0800
 Subject: [PATCH 18/20] rdna-boosts: block 0018: the model scan: data a loader
@@ -103,13 +103,23 @@ keeps the pre-flight form of the same rules.
 
 Assisted-by: Claude Opus 5.5
 Reported-by: DanoPTT <petrik@mms-softec.sk>
+
+r641 (contributor PR #647, @Radu0120): --mmproj-host-weights (LLAMA_ARG_MMPROJ_HOST_WEIGHTS)
+keeps the multimodal projector's large weights (>= 256 KiB) in the device's pinned host
+buffer type while the encoder still runs on the GPU; the scheduler uploads them through its
+staging pipeline.  Off by default; --no-mmproj-host-weights disables it.  Norms and biases
+stay on the device so layer norms remain fused, and the encoder scheduler sets a 64-token
+staging gate and offload_all so a small batch stays on the GPU.  Wired in llama-server,
+llama-mtmd-cli, llama-mtmd-debug and llama-tts; host weights count as system memory in
+mtmd_get_memory_usage.  Generated docs regenerated.
 ---
  common/CMakeLists.txt                |   1 +
- common/arg.cpp                       |  45 +-
+ common/arg.cpp                       |  55 ++-
  common/chat.cpp                      | 675 ++++++++++++++++++++++++++-
  common/chat.h                        |  52 ++-
  common/common.cpp                    |   3 +-
- common/common.h                      |  10 +
+ common/common.h                      |  11 +
+ docs/multimodal.md                   |   2 +
  examples/diffusion/diffusion-cli.cpp |   6 +-
  ggml/include/gguf.h                  |  28 ++
  ggml/src/gguf.cpp                    | 305 +++++++++++-
@@ -119,17 +129,21 @@ Reported-by: DanoPTT <petrik@mms-softec.sk>
  src/llama.cpp                        |   6 +-
  tests/CMakeLists.txt                 |   1 +
  tests/test-model-scan.cpp            | 573 +++++++++++++++++++++++
- tools/cli/README.md                  |   8 +-
+ tools/cli/README.md                  |   9 +-
  tools/completion/README.md           |   8 +-
  tools/completion/completion.cpp      |   2 +-
- tools/mtmd/mtmd-cli.cpp              |   3 +-
- tools/mtmd/mtmd-model.cpp            | 129 ++++-
- tools/mtmd/mtmd-model.h              |   3 +
- tools/mtmd/mtmd.cpp                  |   2 +
- tools/mtmd/mtmd.h                    |   3 +
- tools/server/README.md               |   8 +-
- tools/tts/tts.cpp                    |   2 +-
- 25 files changed, 1842 insertions(+), 36 deletions(-)
+ tools/mtmd/debug/mtmd-debug.cpp      |   1 +
+ tools/mtmd/mtmd-cli.cpp              |   4 +-
+ tools/mtmd/mtmd-model.cpp            | 184 +++++++-
+ tools/mtmd/mtmd-model.h              |   5 +
+ tools/mtmd/mtmd-subcontext.cpp       |  11 +-
+ tools/mtmd/mtmd-subcontext.h         |   5 +-
+ tools/mtmd/mtmd.cpp                  |  18 +-
+ tools/mtmd/mtmd.h                    |   7 +
+ tools/server/README.md               |   9 +-
+ tools/server/server-context.cpp      |   1 +
+ tools/tts/tts.cpp                    |   3 +-
+ 30 files changed, 1943 insertions(+), 47 deletions(-)
  create mode 100644 tests/test-model-scan.cpp
 
 diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
@@ -145,7 +159,7 @@ index 517d3f8c0..f2187e28b 100644
  if (LLAMA_LLGUIDANCE)
      include(ExternalProject)
 diff --git a/common/arg.cpp b/common/arg.cpp
-index dd3c0d60a..c5ce25c9d 100644
+index dd3c0d60a..34fc08d40 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
 @@ -14,6 +14,7 @@
@@ -156,7 +170,24 @@ index dd3c0d60a..c5ce25c9d 100644
  #include <cinttypes>
  #include <climits>
  #include <cmath>
-@@ -3381,6 +3382,45 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -2861,6 +2862,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.mmproj_use_gpu = value;
+         }
+     ).set_examples(mmproj_examples).set_env("LLAMA_ARG_MMPROJ_OFFLOAD"));
++    add_opt(common_arg(
++        {"--mmproj-host-weights"},
++        {"--no-mmproj-host-weights"},
++        string_format("keep the multimodal projector's weights in host memory and upload them while the GPU encodes: "
++                      "less VRAM, slightly slower than a full offload; no effect without GPU offloading (default: %s)",
++                      params.mmproj_host_weights ? "enabled" : "disabled"),
++        [](common_params & params, bool value) {
++            params.mmproj_host_weights = value;
++        }
++    ).set_examples(mmproj_examples).set_env("LLAMA_ARG_MMPROJ_HOST_WEIGHTS"));
+     add_opt(common_arg(
+         // note: "-mmdev" must sort after "--rpc" in the preset map, else RPC devices are not registered yet
+         {"-mmdev", "--mmproj-device"}, "DEVICE",
+@@ -3381,6 +3392,45 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.fit_params_min_ctx = value;
          }
      ).set_env("LLAMA_ARG_FIT_CTX"));
@@ -202,7 +233,7 @@ index dd3c0d60a..c5ce25c9d 100644
      add_opt(common_arg(
          {"--check-tensors"},
          string_format("check model tensor data for invalid values (default: %s)", params.check_tensors ? "true" : "false"),
-@@ -4669,9 +4709,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -4669,9 +4719,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
          string_format(
              "KV cache data type for K for the draft model\n"
              "allowed values: %s\n"
@@ -1030,7 +1061,7 @@ index ef4c0a5b1..c26c81234 100644
  
      return mparams;
 diff --git a/common/common.h b/common/common.h
-index 78cce0726..47b80630d 100644
+index 78cce0726..6af0d2e73 100644
 --- a/common/common.h
 +++ b/common/common.h
 @@ -749,6 +749,9 @@ struct common_params {
@@ -1057,6 +1088,27 @@ index 78cce0726..47b80630d 100644
      int32_t kv_region_pool = 0;
  
      // `--kv-window`: the RESIDENT WINDOW (block 15 Goal A) -- how much of the attention KV stays in VRAM, in
+@@ -797,6 +807,7 @@ struct common_params {
+     struct common_params_model mmproj;
+     bool mmproj_use_gpu = true;                 // use GPU for multimodal model
+     ggml_backend_dev_t mmproj_device = nullptr; // GPU device to use for multimodal model
++    bool mmproj_host_weights = false;           // keep the multimodal model's weights in host memory, compute on the GPU
+     bool no_mmproj = false;                     // explicitly disable multimodal model
+     std::vector<std::string> image;             // path to image file(s) ; TODO: change the name to "media"
+     int image_min_tokens = -1;
+diff --git a/docs/multimodal.md b/docs/multimodal.md
+index 76065aac4..bf4fa4ef9 100644
+--- a/docs/multimodal.md
++++ b/docs/multimodal.md
+@@ -16,6 +16,8 @@ To enable it, you can use one of the 2 methods below:
+ 
+ By default, multimodal projector will be offloaded to GPU. To disable this, add `--no-mmproj-offload`
+ 
++To save VRAM without encoding on the CPU, add `--mmproj-host-weights`: the projector's weights stay in system memory and are uploaded while the GPU encodes. This helps with large projectors; with a small one the extra buffers can cost more VRAM than the weights.
++
+ For example:
+ 
+ ```sh
 diff --git a/examples/diffusion/diffusion-cli.cpp b/examples/diffusion/diffusion-cli.cpp
 index c64611356..d4b2fb7f3 100644
 --- a/examples/diffusion/diffusion-cli.cpp
@@ -2172,7 +2224,7 @@ index 000000000..994971109
 +    return 0;
 +}
 diff --git a/tools/cli/README.md b/tools/cli/README.md
-index 91b7eec6b..16bfb93e5 100644
+index 91b7eec6b..7c428b136 100644
 --- a/tools/cli/README.md
 +++ b/tools/cli/README.md
 @@ -66,10 +66,9 @@
@@ -2198,6 +2250,14 @@ index 91b7eec6b..16bfb93e5 100644
  | `--check-tensors` | check model tensor data for invalid values (default: false) |
  | `--override-kv KEY=TYPE:VALUE,...` | advanced option to override model metadata by key. to specify multiple overrides, either use comma-separated values.<br/>types: int, float, bool, str. example: --override-kv tokenizer.ggml.add_bos_token=bool:false,tokenizer.ggml.add_eos_token=bool:false |
  | `--op-offload, --no-op-offload` | whether to offload host tensor operations to device (default: true) |
+@@ -170,6 +172,7 @@
+ | `-mmu, --mmproj-url URL` | URL to a multimodal projector file. see tools/mtmd/README.md<br/>(env: LLAMA_ARG_MMPROJ_URL) |
+ | `--mmproj-auto, --no-mmproj, --no-mmproj-auto` | whether to use multimodal projector file (if available), useful when using -hf (default: enabled)<br/>(env: LLAMA_ARG_MMPROJ_AUTO) |
+ | `--mmproj-offload, --no-mmproj-offload` | whether to enable GPU offloading for multimodal projector (default: enabled)<br/>(env: LLAMA_ARG_MMPROJ_OFFLOAD) |
++| `--mmproj-host-weights, --no-mmproj-host-weights` | keep the multimodal projector's weights in host memory and upload them while the GPU encodes: less VRAM, slightly slower than a full offload; no effect without GPU offloading (default: disabled)<br/>(env: LLAMA_ARG_MMPROJ_HOST_WEIGHTS) |
+ | `-mmdev, --mmproj-device DEVICE` | device to use for multimodal projector (none = don't offload, default: follows --device)<br/>use --list-devices to see a list of available devices<br/>(env: MTMD_BACKEND_DEVICE) |
+ | `--image, --audio, --video FILE` | path to an image, audio, or video file. use with multimodal models, use comma-separated values for multiple files |
+ | `--image-min-tokens N` | minimum number of tokens each image can take, only used by vision models with dynamic resolution (default: read from model)<br/>(env: LLAMA_ARG_IMAGE_MIN_TOKENS) |
 diff --git a/tools/completion/README.md b/tools/completion/README.md
 index 218a3d2ad..b8bacdb10 100644
 --- a/tools/completion/README.md
@@ -2238,8 +2298,20 @@ index 705dbf87e..cfb120538 100644
  
      // start measuring performance timings from here
      llama_perf_context_reset(ctx);
+diff --git a/tools/mtmd/debug/mtmd-debug.cpp b/tools/mtmd/debug/mtmd-debug.cpp
+index 894ad7d6f..979dc8429 100644
+--- a/tools/mtmd/debug/mtmd-debug.cpp
++++ b/tools/mtmd/debug/mtmd-debug.cpp
+@@ -85,6 +85,7 @@ int main(int argc, char ** argv) {
+         mtmd_context_params mparams = mtmd_context_params_default();
+         mparams.use_gpu          = params.mmproj_use_gpu;
+         mparams.device           = params.mmproj_device;
++        mparams.host_weights     = params.mmproj_host_weights;
+         mparams.print_timings    = true;
+         mparams.n_threads        = params.cpuparams.n_threads;
+         mparams.flash_attn_type  = params.flash_attn_type;
 diff --git a/tools/mtmd/mtmd-cli.cpp b/tools/mtmd/mtmd-cli.cpp
-index 80a973cab..8ccc8d89c 100644
+index 80a973cab..c612f914d 100644
 --- a/tools/mtmd/mtmd-cli.cpp
 +++ b/tools/mtmd/mtmd-cli.cpp
 @@ -140,7 +140,7 @@ struct mtmd_cli_context {
@@ -2251,7 +2323,14 @@ index 80a973cab..8ccc8d89c 100644
          use_jinja = params.use_jinja;
          chat_history.clear();
          LOG_INF("%s: chat template example:\n%s\n", __func__, common_chat_format_example(tmpls.get(), params.use_jinja, params.default_template_kwargs).c_str());
-@@ -168,6 +168,7 @@ struct mtmd_cli_context {
+@@ -162,12 +162,14 @@ struct mtmd_cli_context {
+         mtmd_context_params mparams = mtmd_context_params_default();
+         mparams.use_gpu          = params.mmproj_use_gpu;
+         mparams.device           = params.mmproj_device;
++        mparams.host_weights     = params.mmproj_host_weights;
+         mparams.print_timings    = true;
+         mparams.n_threads        = params.cpuparams.n_threads;
+         mparams.flash_attn_type  = params.flash_attn_type;
          mparams.warmup           = params.warmup;
          mparams.image_min_tokens = params.image_min_tokens;
          mparams.image_max_tokens = params.image_max_tokens;
@@ -2260,7 +2339,7 @@ index 80a973cab..8ccc8d89c 100644
              // non-causal models need the whole image in one ubatch
              const int n_ubatch = llama_n_ubatch(lctx);
 diff --git a/tools/mtmd/mtmd-model.cpp b/tools/mtmd/mtmd-model.cpp
-index d770d2495..8d09dc7de 100644
+index d770d2495..599d686d3 100644
 --- a/tools/mtmd/mtmd-model.cpp
 +++ b/tools/mtmd/mtmd-model.cpp
 @@ -24,6 +24,100 @@
@@ -2383,25 +2462,99 @@ index d770d2495..8d09dc7de 100644
          if (!ctx_gguf.get()) {
              throw std::runtime_error(mtmd_format("%s: failed to load mmproj model from %s. Does this file exist?\n", __func__, fname));
          }
-@@ -4738,11 +4833,14 @@ struct mtmd_model_loader {
+@@ -1584,8 +1679,16 @@ struct mtmd_model_loader {
+         }
+     }
+ 
+-    void load_tensors(mtmd_model & model, ggml_backend_buffer_type_t buft, bool no_alloc) {
++    void load_tensors(mtmd_model & model, ggml_backend_buffer_type_t buft, ggml_backend_buffer_type_t buft_host, bool no_alloc) {
+         auto & hparams = model.hparams;
++
++        // with buft_host only the matrices are worth moving: norms and biases stay on the device, they are tiny, and an
++        // upload in the middle of a layer norm would keep the backend from fusing it
++        constexpr size_t host_weight_min_bytes = 256 * 1024;
++        auto in_host = [&](const ggml_tensor * t) {
++            return buft_host != nullptr && ggml_nbytes(t) >= host_weight_min_bytes;
++        };
++
+         std::map<std::string, size_t> tensor_offset;
+         std::vector<ggml_tensor *> tensors_to_load;
+ 
+@@ -1633,8 +1736,11 @@ struct mtmd_model_loader {
+                 ggml_set_name(data_tensor, cur->name);
+                 loaded_tensor_names.insert(name);
+                 cur = data_tensor;
+-                // add to weight memory counter
+-                model.mem_weights[ggml_backend_buft_get_device(buft)] += ggml_nbytes(cur);
++                // add to weight memory counter (a GPU's host buffer type names the GPU, but occupies system memory)
++                ggml_backend_dev_t dev = in_host(cur)
++                    ? ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)
++                    : ggml_backend_buft_get_device(buft);
++                model.mem_weights[dev] += ggml_nbytes(cur);
+             }
+             return cur;
+         };
+@@ -4738,11 +4844,44 @@ struct mtmd_model_loader {
                  total_data_size += ggml_nbytes(t);
              }
  
 -            // alloc memory and offload data
 -            model.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(model.ctx_data.get(), buft));
+-            ggml_backend_buffer_set_usage(model.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 +            // alloc memory and offload data (CPU weights: map the file when possible, see mtmd_map_cpu_weights)
 +            const bool mapped = !no_alloc && mtmd_map_cpu_weights(model, buft, fname, tensor_offset);
++            if (!mapped && buft_host) {
++                const size_t align = ggml_backend_buft_get_alignment(buft_host);
++                size_t size = 0;
++                size_t n_host = 0;
++                for (ggml_tensor * t = ggml_get_first_tensor(model.ctx_data.get()); t; t = ggml_get_next_tensor(model.ctx_data.get(), t)) {
++                    if (in_host(t)) {
++                        size += GGML_PAD(ggml_backend_buft_get_alloc_size(buft_host, t), align);
++                        n_host++;
++                    }
++                }
++                if (size > 0) {
++                    model.host_weights_buf.reset(ggml_backend_buft_alloc_buffer(buft_host, size));
++                    if (!model.host_weights_buf) {
++                        throw std::runtime_error(mtmd_format("%s: failed to allocate %zu bytes of host memory\n", __func__, size));
++                    }
++                    ggml_backend_buffer_set_usage(model.host_weights_buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++                    ggml_tallocr alloc = ggml_tallocr_new(model.host_weights_buf.get());
++                    for (ggml_tensor * t = ggml_get_first_tensor(model.ctx_data.get()); t; t = ggml_get_next_tensor(model.ctx_data.get(), t)) {
++                        if (in_host(t)) {
++                            ggml_tallocr_alloc(&alloc, t);
++                        }
++                    }
++                    LOG_INF("%s: %s: %.2f MiB in %zu large weight tensors kept in %s (uploaded by the scheduler)\n",
++                            __func__, fname.c_str(), size / 1024.0 / 1024.0, n_host,
++                            ggml_backend_buft_name(buft_host));
++                }
++            }
 +            if (!mapped) {
 +                model.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(model.ctx_data.get(), buft));
 +            }
-             ggml_backend_buffer_set_usage(model.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++            if (model.buf) {
++                // a model whose tensors are all large has no device-side buffer
++                ggml_backend_buffer_set_usage(model.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++            }
              // read the weight from file
 -            if (!no_alloc) {
 +            if (!no_alloc && !mapped) {
                  size_t data_loaded = 0;
                  for (auto & t : tensors_to_load) {
                      ggml_tensor * cur = ggml_get_tensor(model.ctx_data.get(), t->name);
-@@ -4773,6 +4871,12 @@ struct mtmd_model_loader {
+@@ -4755,8 +4894,8 @@ struct mtmd_model_loader {
+                         throw std::runtime_error(mtmd_format("%s: failed to seek for tensor %s\n", __func__, t->name));
+                     }
+                     size_t num_bytes = ggml_nbytes(cur);
+-                    if (ggml_backend_buft_is_host(buft)) {
+-                        // for the CPU and Metal backend, we can read directly into the tensor
++                    if (ggml_backend_buffer_is_host(cur->buffer)) {
++                        // for the CPU and Metal backend, and the pinned host buffer, we can read directly into the tensor
+                         fin.read(reinterpret_cast<char *>(cur->data), num_bytes);
+                     } else {
+                         // read into a temporary buffer first, then copy to device memory
+@@ -4773,6 +4912,12 @@ struct mtmd_model_loader {
                      }
                  }
                  LOG_DBG("%s: loaded %zu tensors from %s\n", __func__, tensors_to_load.size(), fname.c_str());
@@ -2414,7 +2567,7 @@ index d770d2495..8d09dc7de 100644
              } else {
                  LOG_DBG("%s: no_alloc is set, skipping tensor data loading (%zu tensors)\n", __func__, tensors_to_load.size());
              }
-@@ -4939,7 +5043,20 @@ mtmd_models mtmd_model_load(const char * fname, const mtmd_model_params & params
+@@ -4939,14 +5084,27 @@ mtmd_models mtmd_model_load(const char * fname, const mtmd_model_params & params
      mtmd_model_loader loader(fname,
          /* skip_tensors */ false,
          params.progress_callback,
@@ -2436,8 +2589,16 @@ index d770d2495..8d09dc7de 100644
  
      auto load = [&](mtmd_modality modality) {
          auto model = std::make_unique<mtmd_model>();
+         model->hparams.custom_image_min_tokens = params.image_min_tokens;
+         model->hparams.custom_image_max_tokens = params.image_max_tokens;
+         loader.load_hparams(*model, modality);
+-        loader.load_tensors(*model, buft, params.no_alloc);
++        loader.load_tensors(*model, buft, params.buft_host, params.no_alloc);
+         const std::string & def = model->hparams.gen_default_voice;
+         if (!def.empty() && model->gen_voices.find(def) == model->gen_voices.end()) {
+             throw std::runtime_error(mtmd_format("%s: default voice \"%s\" is not a predefined voice\n", __func__, def.c_str()));
 diff --git a/tools/mtmd/mtmd-model.h b/tools/mtmd/mtmd-model.h
-index 7dcec8577..14212d156 100644
+index 7dcec8577..8464d6639 100644
 --- a/tools/mtmd/mtmd-model.h
 +++ b/tools/mtmd/mtmd-model.h
 @@ -7,6 +7,7 @@
@@ -2448,35 +2609,86 @@ index 7dcec8577..14212d156 100644
  #include <vector>
  #include <unordered_set>
  #include <cstdint>
-@@ -1283,6 +1284,7 @@ struct mtmd_model {
+@@ -1283,8 +1284,10 @@ struct mtmd_model {
      bool flash_attn_auto = true; // false: MTMD_FLASH_ATTN_TYPE_AUTO resolves to disabled
  
      // weights
 +    std::shared_ptr<void>   data_map; // the file mapping `buf` points into (CPU weights); declared first, freed last
      ggml_context_ptr        ctx_data;
      ggml_backend_buffer_ptr buf;
++    ggml_backend_buffer_ptr host_weights_buf; // the large weights, if they are kept in host memory
      std::map<ggml_backend_dev_t, size_t> mem_weights;
-@@ -1727,6 +1729,7 @@ struct mtmd_model_params {
+ 
+     // embeddings
+@@ -1727,6 +1730,8 @@ struct mtmd_model_params {
      int32_t image_min_tokens = -1;
      int32_t image_max_tokens = -1;
      bool no_alloc = false; // only create the tensors, do not read their data
 +    bool model_scan = false; // scan the mmproj file for data its loader never reads (gguf_init_from_file_scan, --model-scan)
++    ggml_backend_buffer_type_t buft_host = nullptr; // keep the large weights here instead of in the buft of mtmd_model_load
      mtmd_progress_callback progress_callback = nullptr;
      void * progress_callback_user_data = nullptr;
  };
+diff --git a/tools/mtmd/mtmd-subcontext.cpp b/tools/mtmd/mtmd-subcontext.cpp
+index bd63da1ea..987df68a3 100644
+--- a/tools/mtmd/mtmd-subcontext.cpp
++++ b/tools/mtmd/mtmd-subcontext.cpp
+@@ -68,7 +68,8 @@ ggml_backend_dev_t mtmd_select_device(bool use_gpu, ggml_backend_dev_t device) {
+ }
+ 
+ mtmd_backends::mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_nodes,
+-                             ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data) {
++                             ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data,
++                             bool host_weights) {
+     threadpool = mtmd_threadpool_init(n_threads);
+ 
+     backend_cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+@@ -104,6 +105,14 @@ mtmd_backends::mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_n
+     bufts.push_back(ggml_backend_get_default_buffer_type(backend_cpu));
+ 
+     sched.reset(ggml_backend_sched_new(ptrs.data(), bufts.data(), ptrs.size(), max_nodes, false, true));
++    if (host_weights) {
++        // The encoder graph has no routed experts, so its staging width gate needs no link calibration (and
++        // the 512 MiB calibration probe is never allocated -- Windows does not give that memory back, issue #97).
++        ggml_backend_sched_set_stage_min_tokens(sched.get(), 64);
++        // Some host weights are multiplied with only a few rows (e.g. audio relative positions); they belong on
++        // the device too, so the encoder never mixes CPU and GPU rounding.
++        ggml_backend_sched_set_offload_all(sched.get(), true);
++    }
+     ggml_backend_sched_set_realloc_callback(sched.get(), [](ggml_backend_sched_t, ggml_cgraph *, bool backend_ids_changed, bool graph_size_changed, void * user_data) {
+         if (!backend_ids_changed && !graph_size_changed) {
+             static_cast<mtmd_backends *>(user_data)->n_reallocs_unexpected++;
+diff --git a/tools/mtmd/mtmd-subcontext.h b/tools/mtmd/mtmd-subcontext.h
+index cf3a7a336..6da7ab159 100644
+--- a/tools/mtmd/mtmd-subcontext.h
++++ b/tools/mtmd/mtmd-subcontext.h
+@@ -66,9 +66,10 @@ struct mtmd_backends {
+     // the reserve splits the graph in place, so the graph to allocate is built again after it
+     ggml_cgraph * alloc_graph(const std::function<ggml_cgraph * ()> & build);
+ 
+-    // device nullptr means CPU
++    // device nullptr means CPU; host_weights: the model's large weights live in the device's host buffer type
+     mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_nodes,
+-                  ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data);
++                  ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data,
++                  bool host_weights);
+     ~mtmd_backends();
+ 
+     std::map<ggml_backend_dev_t, size_t> get_mem_compute() const;
 diff --git a/tools/mtmd/mtmd.cpp b/tools/mtmd/mtmd.cpp
-index 29ab39e11..cea743efd 100644
+index 29ab39e11..c0ff73517 100644
 --- a/tools/mtmd/mtmd.cpp
 +++ b/tools/mtmd/mtmd.cpp
-@@ -620,6 +620,7 @@ mtmd_context_params mtmd_context_params_default() {
+@@ -620,6 +620,8 @@ mtmd_context_params mtmd_context_params_default() {
          /* batch_max_tokens  */ 1024,
          /* progress_callback */ nullptr,
          /* progress_callback_user_data */ nullptr,
 +        /* model_scan        */ false,
++        /* host_weights      */ false,
      };
      return params;
  }
-@@ -955,6 +956,7 @@ struct mtmd_context {
+@@ -955,10 +957,23 @@ struct mtmd_context {
          model_params.no_alloc                    = no_alloc;
          model_params.progress_callback           = ctx_params.progress_callback;
          model_params.progress_callback_user_data = ctx_params.progress_callback_user_data;
@@ -2484,22 +2696,52 @@ index 29ab39e11..cea743efd 100644
  
          ggml_backend_buffer_type_t buft = device
              ? ggml_backend_dev_buffer_type(device)
+             : ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
++        if (device && ctx_params.host_weights) {
++            // pinned host memory: the scheduler uploads the weights while the device computes
++            model_params.buft_host = ggml_backend_dev_host_buffer_type(device);
++            if (!model_params.buft_host) {
++                LOG_WRN("%s: %s has no host buffer type, the projector weights stay in device memory\n", __func__, ggml_backend_dev_name(device));
++            } else {
++                const bool integrated = ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_IGPU;
++                LOG_INF("%s: host weights enabled on %s (%s): %s\n", __func__, ggml_backend_dev_name(device),
++                        integrated ? "integrated" : "discrete",
++                        integrated ? "the device reads the host buffer directly" : "the scheduler uploads host-weight splits");
++            }
++        }
+         models = mtmd_model_load(mmproj_fname, model_params, buft);
+ 
+         // soprano and pocket-tts without voice cloning have no encoder
+@@ -975,7 +990,8 @@ struct mtmd_context {
+ 
+         // no_alloc only measures memory, nothing is computed
+         backends = std::make_unique<mtmd_backends>(device, no_alloc ? 1 : ctx_params.n_threads, max_nodes,
+-                                                   ctx_params.cb_eval, ctx_params.cb_eval_user_data);
++                                                   ctx_params.cb_eval, ctx_params.cb_eval_user_data,
++                                                   model_params.buft_host != nullptr);
+ 
+         // like llama_context::sched_reserve(), each warmup reserves its graph on the shared scheduler
+         mtmd_subctx_params sctx_params {
 diff --git a/tools/mtmd/mtmd.h b/tools/mtmd/mtmd.h
-index 52c694553..a597df118 100644
+index 52c694553..cb712b626 100644
 --- a/tools/mtmd/mtmd.h
 +++ b/tools/mtmd/mtmd.h
-@@ -134,6 +134,9 @@ struct mtmd_context_params {
+@@ -134,6 +134,13 @@ struct mtmd_context_params {
      // If it returns false, model loading is immediately aborted.
      mtmd_progress_callback progress_callback;
      void * progress_callback_user_data;
 +
 +    // scan the mmproj file for data its loader never reads (gguf_init_from_file_scan) and refuse to load it if it has any (default off)
 +    bool model_scan;
++
++    // keep the weights in the device's host buffer type, the scheduler uploads them while the device computes
++    // no effect without a GPU device (default off)
++    bool host_weights;
  };
  
  MTMD_API const char * mtmd_default_marker(void);
 diff --git a/tools/server/README.md b/tools/server/README.md
-index 1618cb6e2..e2de16b29 100644
+index 1618cb6e2..7ef730edf 100644
 --- a/tools/server/README.md
 +++ b/tools/server/README.md
 @@ -83,10 +83,9 @@ For the full list of features, please refer to [server's changelog](https://gith
@@ -2525,11 +2767,39 @@ index 1618cb6e2..e2de16b29 100644
  | `--check-tensors` | check model tensor data for invalid values (default: false) |
  | `--override-kv KEY=TYPE:VALUE,...` | advanced option to override model metadata by key. to specify multiple overrides, either use comma-separated values.<br/>types: int, float, bool, str. example: --override-kv tokenizer.ggml.add_bos_token=bool:false,tokenizer.ggml.add_eos_token=bool:false |
  | `--op-offload, --no-op-offload` | whether to offload host tensor operations to device (default: true) |
+@@ -193,6 +195,7 @@ For the full list of features, please refer to [server's changelog](https://gith
+ | `-mmu, --mmproj-url URL` | URL to a multimodal projector file. see tools/mtmd/README.md<br/>(env: LLAMA_ARG_MMPROJ_URL) |
+ | `--mmproj-auto, --no-mmproj, --no-mmproj-auto` | whether to use multimodal projector file (if available), useful when using -hf (default: enabled)<br/>(env: LLAMA_ARG_MMPROJ_AUTO) |
+ | `--mmproj-offload, --no-mmproj-offload` | whether to enable GPU offloading for multimodal projector (default: enabled)<br/>(env: LLAMA_ARG_MMPROJ_OFFLOAD) |
++| `--mmproj-host-weights, --no-mmproj-host-weights` | keep the multimodal projector's weights in host memory and upload them while the GPU encodes: less VRAM, slightly slower than a full offload; no effect without GPU offloading (default: disabled)<br/>(env: LLAMA_ARG_MMPROJ_HOST_WEIGHTS) |
+ | `-mmdev, --mmproj-device DEVICE` | device to use for multimodal projector (none = don't offload, default: follows --device)<br/>use --list-devices to see a list of available devices<br/>(env: MTMD_BACKEND_DEVICE) |
+ | `--image-min-tokens N` | minimum number of tokens each image can take, only used by vision models with dynamic resolution (default: read from model)<br/>(env: LLAMA_ARG_IMAGE_MIN_TOKENS) |
+ | `--image-max-tokens N` | maximum number of tokens each image can take, only used by vision models with dynamic resolution (default: read from model)<br/>(env: LLAMA_ARG_IMAGE_MAX_TOKENS) |
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index a1ee6d1a9..321992256 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1729,6 +1729,7 @@ private:
+         if (has_mmproj) {
+             mparams.use_gpu          = params_base.mmproj_use_gpu;
+             mparams.device           = params_base.mmproj_device;
++            mparams.host_weights     = params_base.mmproj_host_weights;
+             mparams.print_timings    = false;
+             mparams.n_threads        = params_base.cpuparams.n_threads;
+             mparams.flash_attn_type  = params_base.flash_attn_type;
 diff --git a/tools/tts/tts.cpp b/tools/tts/tts.cpp
-index 238cc828b..0fa0c5018 100644
+index 238cc828b..e1ad7af0a 100644
 --- a/tools/tts/tts.cpp
 +++ b/tools/tts/tts.cpp
-@@ -135,7 +135,7 @@ int main(int argc, char ** argv) {
+@@ -88,6 +88,7 @@ int main(int argc, char ** argv) {
+     mtmd_context_params mtmd_params = mtmd_context_params_default();
+     mtmd_params.use_gpu   = params.mmproj_use_gpu;
+     mtmd_params.device    = params.mmproj_device;
++    mtmd_params.host_weights = params.mmproj_host_weights;
+     mtmd_params.n_threads = params.cpuparams.n_threads;
+     mtmd::context_ptr mctx(mtmd_init_from_file(params.mmproj.path.c_str(), model, mtmd_params));
+     if (!mctx) {
+@@ -135,7 +136,7 @@ int main(int argc, char ** argv) {
      }
  
      // a model with a "tts" chat template (e.g. LFM3-Audio) speaks the prompt rendered from it

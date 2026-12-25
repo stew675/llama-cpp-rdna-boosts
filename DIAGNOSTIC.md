@@ -3058,3 +3058,12 @@ presence-only censuses are the non-vacuity oracle and `=0` is the kill switch / 
 | `GGML_CUDA_FA_KQ_DERIVED_REUSE` | unset / `1` = on | **kill-switch** | `0` restores the per-layer build of the derived FA kq bitmap (single-sequence prefill, all arches; block `0004`).  The bitmap is built once per mask per graph evaluation into one of four 4 KiB context slots (16 KiB total, allocated on first use, never during capture; keyed by evaluation, the three compact mask tensors, their shapes and the stream).  Census under `GGML_CUDA_FA_KQ_BLOCKS_CENSUS=1`: `FA_KQ_DERIVED_CENSUS dev=.. reuse=on|off calls=.. built=.. reused=.. declined off=.. noeval=.. size=.. capture=.. nomem=.. full=..` at teardown, calls counted in both arms. |
 
 **Gate.**  `scripts/gate-rdna-verify-step.sh` (gate 85): W16 census (`mmq_few_wmma`; gfx1100 `mmq_few_multi`, other arches inert) and W8 census (gfx1100 `mmvq_q4k_x2_half`, other arches inert), per-switch controls and `GGML_CUDA_RDNA_FEW_WAVES=0` silent; derived census on/off; `MUL_MAT q4_K` and `FLASH_ATTN_EXT -p derived=1` default/off; width probe P=4096 ub=512 KV=iq4_nl on/off identical `arm=` hashes; DFlash2 `n_max 15` greedy text identical default vs all three off; GPU journal clean.  Numeric register rows `r640-mmq-few-multi`, `r640-mmvq-x2-half`, `r640-fa-kq-derived-reuse`.
+
+
+## 68. (pointer) multimodal-projector host weights -- an end-user option, not a diagnostic
+
+The block `0018` `--mmproj-host-weights` / `LLAMA_ARG_MMPROJ_HOST_WEIGHTS` option is catalogued in
+[`ENVIRONMENT.md`](ENVIRONMENT.md) §68.  The two scheduler-owner controls it uses
+(`ggml_backend_sched_set_stage_min_tokens` and `ggml_backend_sched_set_offload_all`, block `0012`) are API only and
+have no environment variable.  The `-lv 4` census, mechanism and gate 86 (`scripts/gate-mmproj-host-weights.sh`) are
+recorded in `patches/README.md` 261225.023, `benchmarks/2026-12-25-pr647-mmproj-host-weights.md` and `INVARIANTS.md` r641.

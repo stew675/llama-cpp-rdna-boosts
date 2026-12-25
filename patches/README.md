@@ -53,6 +53,41 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261225.023 amendment (r641, contributor PR #647, register @Radu0120): multimodal-projector host weights (`--mmproj-host-weights`, blocks `0012` + `0018`)
+
+**What it carries.** Contributor PR #647 (`@Radu0120`, Windows 7900 XTX, base r636) adds two scheduler-owner controls
+in block `0012`: `ggml_backend_sched_set_stage_min_tokens` (per-scheduler staging width gate, so the encoder avoids the
+512 MiB link-calibration probe that Windows does not return, issue #97) and `ggml_backend_sched_set_offload_all`
+(run supported ops with host weights on the device at any batch size, so small audio/image batches never mix CPU and
+GPU rounding). Block `0018` adds `--mmproj-host-weights` / `LLAMA_ARG_MMPROJ_HOST_WEIGHTS` (`--no-mmproj-host-weights`
+off form) and `mtmd_context_params.host_weights`: projector weight tensors >= 256 KiB move to the device's pinned host
+buffer type (`ggml_backend_dev_host_buffer_type`), norms and biases stay on the device so layer norms remain fused,
+and the encoder scheduler gets a 64-token staging gate plus `offload_all` only when host weights are active. On a
+discrete GPU the scheduler stages the host-weight splits through its existing pipeline; on an integrated GPU the
+backend reads the host buffer directly. Host weights count as system memory in `mtmd_get_memory_usage`. Wired in
+`llama-server`, `llama-mtmd-cli`, `llama-mtmd-debug` and `llama-tts`; `-lv 4` logs
+`load_tensors: ... <N> MiB in <K> large weight tensors kept in <...Host> (uploaded by the scheduler)` and
+`mtmd_context: host weights enabled on ... (integrated|discrete): ...`. Off by default because full GPU offload is
+faster when VRAM is available and a tiny projector's upload buffers can cost more VRAM than its weights; with
+`--no-mmproj-offload` it is a no-op.
+
+**Placement / adaptations.** No block added, renumbered or retired. Block `0012` carries `ggml-backend.{h,cpp}` (the
+layer owning the scheduler staging/offload machinery); block `0018` carries `common/{common.h,arg.cpp}`,
+`docs/multimodal.md`, `tools/mtmd/{mtmd.cpp,mtmd.h,mtmd-model.cpp,mtmd-model.h,mtmd-subcontext.cpp,mtmd-subcontext.h}`,
+`tools/mtmd/mtmd-cli.cpp`, `tools/mtmd/debug/mtmd-debug.cpp`, `tools/tts/tts.cpp`, `tools/server/server-context.cpp`
+and the regenerated `tools/{cli,server}/README.md`. Adaptations: scheduler settings gated on host weights (inert
+default path); `model.buf` null guard when every tensor is large; `mtmd-debug`/`tts` wired (the submission covered
+only server and mtmd-cli); host memory accounting; the two `-lv 4` census lines and the device-class line added; the
+submission's Windows ROCm 10.3a arms remain theirs. Closure 9 within ratchet 32; block syntax 74 within 76; rung
+0 unexplained / 2 new options.
+
+**Gate and records.** Added gate **86** `scripts/gate-mmproj-host-weights.sh` (text identity across default/host
+flag/explicit-off/env/CPU-inert arms; host load census >= 50 % of the mmproj file; discrete staging vs integrated
+direct-read path; `llama-server` host-weights startup arm; GPU journal). `WORKLOG.md` 261225.023; `INVARIANTS.md`
+r641; `CONTRIBUTORS.md` (`@Radu0120`, PR #647, `register`); `ENVIRONMENT.md`/`DIAGNOSTIC.md` §68; `MANIFESTS.md`
+gate 86; `scripts/README.md`; `benchmarks/2026-12-25-pr647-mmproj-host-weights.md`;
+`archive/work/pr-647-mmproj-host-weights-r636/`.
+
 ### 261225.021 amendment (r640, contributor PR #644, register @Radu0120): RDNA3_0 verify-step savings and derived FA kq bitmap reuse (`0004` + `0007` + `0011` + `0012`)
 
 **What it carries.** Contributor PR #644 (`@Radu0120`, rebased on r637), three bit-identical default-on savings. (1) `GGML_CUDA_MMQ_FEW_MULTI` (RDNA3_0; `=0` off, also off with `GGML_CUDA_RDNA_FEW_WAVES=0`): neighbouring dense MUL_MATs sharing src1 at 9..16 columns run as one wide few-row WMMA launch, src1 quantized once (`mmq-few.cu`/`mmq-few.cuh` in `0007`, try-fuse hook in `0011`). (2) `GGML_CUDA_MMVQ_X2_HALF` (RDNA3_0; same switches): Q4_K MMVQ at 7..8 columns on large matrices repacks the activation once per graph into `block_q8_1x2_half` records and runs a 1-warp 4-rows/block ksplit kernel (`vecdotq.cuh`/`mmvq.cu`/`mmvq-ksplit-body.inc` in `0007`, dispatch and Q8_1 cache `layout` in `0012`); `tests/test-backend-ops/gemm.cpp` gains 11 large-matrix Q4_K cases. (3) `GGML_CUDA_FA_KQ_DERIVED_REUSE` (all arches; `=0` off): the derived FA kq bitmap is built once per mask per graph evaluation into one of four 4 KiB context slots and shared by the layers (`fattn.cu`/`fattn-common.cuh`/`common-context.cuh` in `0004`). Added presence-only censuses: `GGML_CUDA_RDNA_FEW_WAVES_LOG=1` also prints `rdna-few-waves: mmq_few_multi ...` and `mmvq_q4k_x2_half ...`; `GGML_CUDA_FA_KQ_BLOCKS_CENSUS=1` also prints `FA_KQ_DERIVED_CENSUS ...` with calls counted in both arms.

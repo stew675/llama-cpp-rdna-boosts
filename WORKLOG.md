@@ -16,6 +16,50 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261225.023 (r641) -- PR #647 integrated (blocks `0012` + `0018`): `--mmproj-host-weights` keeps the multimodal projector's large weights in host memory while the GPU encodes; release `v20-9c6a37dab-r641` prepared
+
+**Assessment (contributor PR #647, `@Radu0120`, base r636).**  Two commits, sound and exact: (1) generic scheduler-owner controls
+`ggml_backend_sched_set_stage_min_tokens` (skips the 512 MiB link-calibration probe, which Windows does not return, issue #97)
+and `ggml_backend_sched_set_offload_all` (keeps supported host-weight ops on the device at any batch size, so small encoder
+batches do not mix CPU/GPU rounding); (2) `--mmproj-host-weights` / `LLAMA_ARG_MMPROJ_HOST_WEIGHTS` (`--no-mmproj-host-weights`
+off form; `host_weights` in `mtmd_context_params`): projector weight tensors >= 256 KiB go to the device's pinned host buffer
+type (`ggml_backend_dev_host_buffer_type`), norms/biases stay on the device so layer norms remain fused, and host weights count
+as system memory in `mtmd_get_memory_usage`.  Off by default: full GPU offload is faster when VRAM is available and a small
+projector's upload buffers can cost more VRAM than its weights; with `--no-mmproj-offload` the flag is a no-op.
+
+**Adaptations.** (1) Scheduler settings are applied only when host weights are active (the submission set them unconditionally
+in `mtmd_backends`), so the default path is provably inert. (2) `model.buf` is null-guarded when every projector tensor is large.
+(3) Wired `tools/mtmd/debug/mtmd-debug.cpp` and `tools/tts/tts.cpp` in addition to `tools/server/server-context.cpp` and
+`tools/mtmd/mtmd-cli.cpp` (TTS is in `mmproj_examples`). (4) Two `-lv 4` censuses added: `load_tensors: ... <N> MiB in <K> large
+weight tensors kept in <...Host> (uploaded by the scheduler)` and `mtmd_context: host weights enabled on ... (integrated|discrete):
+...`; host weights counted under the CPU device in `mem_weights`; read path checks `ggml_backend_buffer_is_host(cur->buffer)`.
+(5) Renamed the private `mtmd_model::buf_host` to `host_weights_buf` to keep block closure at 9 inversions (the name collided
+with earlier-block locals/params). (6) Regenerated `tools/{cli,server}/README.md`, added `docs/multimodal.md` text, docs
+`ENVIRONMENT.md`/`DIAGNOSTIC.md` §68, gate **86** `scripts/gate-mmproj-host-weights.sh`; no numeric register row (opt-in and
+exact relocation). The submission's Windows ROCm 10.3a / 7900 XTX arms remain theirs; the noted `gemma4.cpp:654` unrelated abort
+was not evaluated here.
+
+**Placement / gate / records.** No block added, renumbered or retired. Block `0012` carries `ggml/include/ggml-backend.h` +
+`ggml/src/ggml-backend.cpp`; block `0018` carries `common/{common.h,arg.cpp}`, `docs/multimodal.md`, `tools/mtmd/*`,
+`tools/mtmd/debug/mtmd-debug.cpp`, `tools/tts/tts.cpp`, `tools/server/server-context.cpp` and generated docs. Closure 9 within
+ratchet 32; block syntax 74 within 76; rung 0 unexplained / 2 new options; hub churn code-only on `ggml/include/ggml-backend.h`
+(22 tokens) and `common/common.h` (5 tokens), predicted dirty-object sum 343. `CONTRIBUTORS.md` (`@Radu0120`, PR #647,
+`register`); `patches/README.md` 261225.023; `INVARIANTS.md` r641; `MANIFESTS.md` gate 86; `scripts/README.md`;
+`benchmarks/2026-12-25-pr647-mmproj-host-weights.md`; `archive/work/pr-647-mmproj-host-weights-r636/` (submission preserved,
+`RESOLUTION.md`).
+
+**Validation (tree `e442d7e0471545b9507a96eae3b81db015035fbd`, derived tip `5d8b508e0`, release `v20-9c6a37dab-r641`).**
+`scripts/validate-set.sh` PASS (strict 21/21 fresh-tarball apply, tree match, checksums/counts, closure 9 within ratchet 32,
+syntax 74 within 76, rung 0 unexplained / 2 new, hub churn code-only on `ggml-backend.h`/`common.h`, numeric policy, credit 0
+debt, Windows/macro-brace/system-header/hygiene clean); whole-set `all` build rc 0 on gfx1201 / ROCm 10.2; `check-gen-docs.sh`
+PASS; `check-shlib-symbols.sh` 16/16; `check-offline-tests.sh` PASS (4 environment-exempt); canonical `gate-prefill-logits.sh`
+**0.000000 / 100.000 %** (base PPL unchanged); gate **86** `scripts/gate-mmproj-host-weights.sh` PASS on gfx1201 (Qwen3.5-4B Q8_0 +
+mmproj-F16: `640.00 MiB in 101` large tensors, text `3eafbf033c41`), gfx1100 (`fingon`, Qwen3.8-27B Q4_K_M + mmproj-F16: `883.05
+MiB in 113`, text `dbe591bcbc7f`) and gfx1151 (`halo`, Qwen3.6-35B-A3B Q4_K_M + mmproj-F16: `856.05 MiB in 113`, text
+`03568950baad`; integrated GPU reads the host buffer directly); default/host/explicit-off/env/CPU-inert arms read one greedy
+text, server `/health` arm passes, GPU journal clean; cross-arch builds rc 0. `--no-faults` was used on the remote gate runs; the
+local gate arm checked the journal clean.
+
 ## 261225.022 (r640) -- release actions: tag/push, fork refresh, PR #644 answered and closed; container publish on the radiance worker owed
 
 **Release actions.**  Release commit `6d3f100275100de0af24e9b54d50cc481540e6d8` on `main` tagged annotated `v20-9c6a37dab-r640` (`git ls-remote origin refs/tags/v20-9c6a37dab-r640` -> `6aef9ce6a843fcaf88a36aecb9441c4d1d778abf`) and pushed to `origin main` + tag.  `scripts/fork-refresh.sh --push --yes`: strict 21/21 apply at base `9c6a37dab`, tree `29558b77bd7032a38f22fb6b9913974f3274fecf` match, applied tip `a419d6869` == `release.json.tip`, force-with-lease push to `git@github.com:stew675/llama.cpp.git`; `gh api repos/stew675/llama.cpp/branches/rdna-boosts` confirms tip `a419d6869b0022e28e3acf2a6ba21617bb79d19e` and tree `29558b77bd7032a38f22fb6b9913974f3274fecf`.

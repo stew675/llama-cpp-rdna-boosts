@@ -1,3 +1,13 @@
+> **ARCHIVED (2026-12-25, r641): PR #647 multimodal-projector host weights promoted to `archive/work/`** --
+> contributor PR #647 (`@Radu0120` `register`) was folded into existing blocks `0012` (scheduler-owner staging gate
+> and `offload_all` controls) + `0018` (`--mmproj-host-weights` / `LLAMA_ARG_MMPROJ_HOST_WEIGHTS`, mtmd loader and
+> wiring) in `v20-9c6a37dab-r641` (tree `e442d7e0471545b9507a96eae3b81db015035fbd`, derived tip `5d8b508e0`).  An
+> opt-in option (off by default; `--no-mmproj-offload` no-op) keeping projector weights >= 256 KiB in pinned host
+> memory while the encoder runs on the GPU.  Review adaptations: scheduler settings gated on host weights, null
+> `model.buf` guard, `mtmd-debug`/`tts` wiring, load/device-class censuses, host memory accounting, generated docs.
+> The submission dir is preserved under `archive/work/pr-647-mmproj-host-weights-r636/`; record `WORKLOG.md`
+> 261225.023, `INVARIANTS.md` r641, `benchmarks/2026-12-25-pr647-mmproj-host-weights.md`.
+
 > **ARCHIVED (2026-12-25, r638): PR #646 RDNA3_0 head-128 GQA-16 q8_0 attention + DFlash-2 conv fusion promoted to `archive/work/`** --
 > contributor PR #646 (`@briansp2020` `register`) was folded by line ownership into existing blocks `0004` + `0012` + `0014` + `0016`
 > in `v20-9c6a37dab-r638` (tree `e479d8147877c2fb2f0be05aff11dc3ea8a1fc11`, derived tip `c03e3458a`).  Review adaptations:

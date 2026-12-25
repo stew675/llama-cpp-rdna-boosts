@@ -1786,3 +1786,10 @@ launch), `GGML_CUDA_MMVQ_X2_HALF` (RDNA3_0 Q4_K MMVQ repacked activation at 7..8
 `GGML_CUDA_FA_KQ_DERIVED_REUSE` (derived FA kq bitmap shared across layers on all arches).  All three are default
 on and bit-identical; `=0` is the diagnostic/A-B arm, also disabled by `GGML_CUDA_RDNA_FEW_WAVES=0` for the two
 matmul arms, and never needed to run the delivery.
+
+
+## 68. Multimodal-projector host weights (`--mmproj-host-weights`, block `0018`, r641)
+
+| variable | default | class | what it does |
+|---|---|---|---|
+| `LLAMA_ARG_MMPROJ_HOST_WEIGHTS` / `--mmproj-host-weights`, `--no-mmproj-host-weights` | off | option | Keep the multimodal projector's large weight tensors (>= 256 KiB) in the device's pinned host buffer type (`ggml_backend_dev_host_buffer_type`) while the encoder still runs on the GPU. On a discrete GPU the scheduler uploads them through its staging pipeline; on an integrated GPU the device reads the host buffer directly. Norms and biases stay on the device, so layer norms remain fused. Off by default because a full GPU offload is faster when VRAM is available and a small projector's upload buffers can cost more VRAM than its weights; with `--no-mmproj-offload` it is a no-op. `-lv 4` logs `load_tensors: ... <N> MiB in <K> large weight tensors kept in <...Host> (uploaded by the scheduler)` and `mtmd_context: host weights enabled on ... (integrated|discrete): ...`. Gate: `scripts/gate-mmproj-host-weights.sh` (gate 86); mechanism and records in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §68 and `patches/README.md` 261225.023. |
