@@ -2277,3 +2277,113 @@ the 131K pair shows the expected +2.25 %.
   fold into the latent-up GEMM's epilogue with beta=1), and the large routed MXFP4 / attention / hc
   structures.
 - **No delivery action taken**: all switches default 0; delivery default unchanged; no TODO/block change.
+
+## 22. Rebase onto r655 and full re-validation (2026-12-26)
+
+**State before new work.** Delivery `origin/main` moved r646 -> **r655** while the campaign was paused:
+release **`v20-9c6a37dab-r655`**, fork base **`9c6a37dab`** unchanged, delivery tip **`b03bdd0ac`**, delivery tree
+**`de2ca0be3fd4a010c9e234e7c6e64129886b31a2`**, `n_blocks=20` + `n_default=21` (+ `n_temporary=1`).  Since r646
+the delivery integrated r647 (issue #655), r648 (PR #657 CPU-miss pool hardening), r649 (issue #659 HIP
+ccache depfiles), r650 (PR #658 opt-in RDNA3 iq4_nl attention), r651 (issue #662), r652 (issue #663), r653
+(PR #660), r654 (PR #661) and r655 (`TODO` #496: dense exact k-quant, routed MXFP4 and fused FFN-activation
+extended to RDNA3_0/RDNA4; RDNA4 keeps routed MXFP4 on stock MMQ).  This is a delivery release only; no
+campaign artifact moved into `patches/`, no delivery default changed, no `TODO.md` item opened/changed, no
+block proposed.
+
+**Delivery branch rebase.** `wip/nemochonk-prefill` was rebased onto `origin/main` (`75abc0d7`, r655).  The
+only conflict was `WORKLOG.md`: the 2026-12-26 roll-over had already moved the 2026-12-25 entries to
+`archive/worklog/WORKLOG-20261225.md`, so the campaign seed entry `261225.039` was moved with them (top of
+the 2026-12-25 day file) and the day-index row updated `38 -> 39` entries (`261225.001-261225.039`); the
+delivery's current-day `WORKLOG.md` entries are untouched.  `.gitignore`'s two campaign tool-binary ignores
+stay.  No other record conflict.
+
+**Fork re-cut (`~/llama.cpp`).** A clean `wip/nemochonk-prefill` branch was cut at base `9c6a37dab` and the
+new delivery set applied strictly with `scripts/apply-all.sh` (21/21 `git am`): applied tip `b03bdd0ac`, tree
+`de2ca0be3fd4a010c9e234e7c6e64129886b31a2` == `release.json`.  Campaign patches `0001`-`0019` were then
+re-applied with `git am -3`.  Only `0004` (STEP 4) needed a semantic merge against r655:
+- r655 extended the fused FFN-activation chain (`mmb_ffn_act_q8_1_impl` and
+  `ggml_cuda_ffn_act_f32_try_fuse`) to RDNA3 (including RDNA3_0) and RDNA4 as default-on, where r646 admitted
+  only RDNA3_5 and STEP 4 bit 1 (`LLAMA_NEMOCHONK_MXFP4_EXPERT` bit 2) had narrowed the WIP RDNA4 arm.  The
+  merge keeps r655's `RDNA3 || RDNA4` admission (the WIP bit 1 condition is now subsumed by the delivery
+  default and is not removed from the bitmask).
+- r655's `ggml_cuda_mmb_supported_mmid` removed the RDNA3_5-only MXFP4 restriction while keeping RDNA3 as the
+  default routed MMB arch and RDNA4 on stock MMQ.  The merge keeps r655's `mmb_wtype_ok`/`mmb_routed_flag`
+  RDNA3 predicate (no stale RDNA3_5-only MXFP4 gate) and retains STEP 4's default-off `nmx_rdna4` bypass for
+  `LLAMA_NEMOCHONK_MXFP4_EXPERT` bit 0 on RDNA4, including `t_min = nmx_rdna4 ? 64 : mmb_min_t()`.
+No WIP mechanism was dropped; the other 18 patches applied with offsets only.  Rebased WIP commits
+(`b03bdd0ac..5402d8124`): `1236b8c05` STEP1, `3aabcd979` STEP2, `064bc6718` STEP3, `bfa5a28f5` STEP4,
+`34be9ddec` STEP4b, `3a3c86fa4` STEP5 bit0, `a40126a44` STEP5 bit1, `32ccb481e` STEP5 bit2, `275c908ce`
+STEP6 bit0, `b4117b639` bit1, `373a28cf5` bit2, `6b0e38771` bit3, `c733f1d42` derived mask, `961d260f3` bits
+4+5, `486efdb02` bit6, `9176e5884` bit7, `8f7a57293` bits8+10, `87559e762` bits9+11, `5402d8124` bit12.
+New tip **`5402d8124`**, tree **`790d8352f8c000a17706ef5b013adcba779b9bcc`**.  Required targets built rc 0
+(`ggml llama-cli llama-bench llama-perplexity test-recurrent-state-depth -j 14`; the known
+`test-backend-ops` `GGML_OP_COUNT == 110/111` static-assert caveat is unchanged).
+
+**Recommended configuration unchanged:** `LLAMA_NEMOCHONK_SPARSE_TOPK=3 LLAMA_NEMOCHONK_INDEXER_TOPK=1
+LLAMA_NEMOCHONK_STEP3=3 LLAMA_NEMOCHONK_MXFP4_EXPERT=3 LLAMA_NEMOCHONK_STEP5=5 LLAMA_NEMOCHONK_STEP6=8191
+LLAMA_NEMOCHONK_DERIVED_MASK=1` (all switches default-off in the delivery).
+
+**Oracles (all exact/green on the r655 base):**
+- Pinned 8K greedy text **`117 chars sha=77e8cc853f26`**
+  (`results/step22-r655-8k-text-pin.log`); production-default 8K text **`110 chars sha=c9756d944848`**
+  (`results/step22-r655-8k-text-prod.log`).
+- Final-token logits vs the §21 dumps (`tools/logits-dump` + `tools/compare-logits.py`, pinned, `-c 12288`/
+  `-c 33792`): 8K and 32K both **`mean_KLD=0.000000 same_top1=True maxabs=0.000000`**
+  (`results/step22-r655-logits-{8192,32768}.{bin,log,cmp}`).
+- 32K prefill-logit KLD gate against the existing r646 base
+  `~/.cache/rdna-boosts/nemochonk-prefill/kld-32768-ub8192.kld`: **mean KLD 0.000570 / same-top-p 98.968 %
+  PASS**, GPU journal clean (`results/step22-r655-kld-32768-gate.log`).  The unchanged result confirms the
+  r655 delivery changes did not move NemoChonk arithmetic on this point; the base artifact stays valid.
+- MTP 8K pinned: `--spec-type none` and `--spec-type draft-mtp --spec-draft-n-max 3
+  --spec-draft-p-min 0.05` both **`117 chars sha=77e8cc853f26`**
+  (`results/step22-r655-mtp-8k-{none,draft}.log`).
+- `test-recurrent-state-depth` (model, pinned): **`PASS: total failures = 0`**
+  (`results/step22-r655-rs-depth-model.log`).
+- 299K pinned (`-c 300032 -ub 8192 -lv 4`, `results/step22-r655-299k-lv4-pin.log`): `sched_reserve` ROCm0
+  compute buffer **4420.72 MiB** + ROCm_Host **491.09 MiB** unchanged; `auto cache preflight` floor
+  **8225.3 MiB**, final `GPU arena_resident` **17502.6 MiB** > floor, prompt eval **1225.7 tok/s** (vs §21
+  1228.9, baseline 1116.79 = +9.8 %).
+- Decode unchanged (`llama-bench -p 0 -n 1024 -ub 512 -r 1`, shipping default, interleaved; no WIP
+  switches 46.86/46.97 t/s (median 46.92) vs full WIP 46.97/47.03 t/s (median 47.00), +0.17 % within noise;
+  `results/step22-r655-decode1024-{base,wip}-e{1,2}.log`).
+- Non-vacuity censuses (`-lv 4`, 8K pinned, `results/step22-r655-8k-census.log`): `NEMOCHONK_STEP6
+  conv_front_fused C=16896 T=8188 nh=24 r=3 nv=64 qk_blocks=12 v_blocks=9 snaps=1`; `NEMOCHONK_STEP5
+  qkv_direct_store M=3072,9216,4608 dst_rows=16896 tokens=8188`; `sparse FA census ... mask=0.0 MiB
+  derived=1`; `filter_opt ktile_bound=1 k_tile_skipped=68864/135168 (50.9%) k_half_predequant=1`;
+  `gdn_scan_bv32 nv=64 S_v=128 blocks=48 threads=256`; `kkt_stage_k hg=1 H=24 n_tokens=26 chunks=1`;
+  `TAIL_PREFILL dev=0 calls=32 bf16_writes=32`; `ffn_act_bf16 k=24576`; `gdn_front_b128 ... nthreads=128`;
+  `PREFILL_NORM write_read_norm=71 read_norm=29 bf16_writes=100`; `split-after-down prefetch: 28 ...
+  graph has 86 splits`; `STEP6_CENSUS dev=0 mode=8191 act_q8_xsplit=1 producers=28 consumers=28 pending=0
+  buf=359.8 MiB`.
+
+**Performance (shipping default, hipBLASLt enabled, `-b 8192 -ub 8192 --host-experts auto`, interleaved
+same binary, all include `DERIVED_MASK=1`):**
+| prompt | repeats | STEP6=4095 (tok/s) | STEP6=8191 (tok/s) | median delta |
+|---|---:|---:|---:|---:|
+| 32K | 2 pairs (r=2) | 4346.69 / 4412.68 | 4449.69 / 4573.27 | **4379.7 -> 4511.5 (+3.01 %)** |
+| 64K | 6 pairs (r=1) | 3962.67 / 3959.71 / 3976.76 / 3914.96 / 3925.85 / 3964.47 | 3949.34 / 4043.80 / 3946.81 / 4037.63 / 4003.95 / 3915.14 | **3961.2 -> 3976.6 (flat; +0.39 % within run noise)** |
+| 131K | 2 pairs (r=1) | 3250.82 / 3240.67 | 3276.16 / 3327.85 | **3245.7 -> 3302.0 (+1.73 %)** |
+The bit-12 delta reproduces §21 (+2.48 % at 32K, +2.25 % at 131K); absolute values differ by ~0.5-1.5 %
+between sessions and are consistent with the pre-rebase numbers within run noise.
+
+**Paired 32K kernel profiles on r655** (`profiles/32k-prod-step22-base-s4095-r655` and
+`32k-prod-step22-convfront-s8191-r655`, `prompt-32768.txt`, rocprofv3 `--kernel-trace`):
+| profile | arm | total kernel | conv+front |
+|---|---|---:|---:|
+| `32k-prod-step22-base-s4095-r655` | STEP6=4095 | 7362.1 ms | 586.3 ms (`gdn_conv_direct` 260.1 + `nc_gdn_front` 326.2) |
+| `32k-prod-step22-convfront-s8191-r655` | STEP6=8191 | **7164.4 ms (-197.7 ms, -2.69 %)** | **371.6 ms** (`conv_front_qk` 256.4 + `conv_front_v` 115.2) |
+Other kernels are within run noise (mmb_routed_exact 1082.7/1084.8 ms, Cijk top kernels 660.4/669.3 ms,
+filter 589.7/592.8 ms, FA 526.1/526.7 ms, hc_read 450.3/443.3, scan 270.9/271.8, kkt 169.0/177.0), and
+the total matches §21's paired 7362.0 -> 7173.4 ms within ~0.1 %.
+
+**Findings.**
+- r655's RDNA3/RDNA4 extensions did not move NemoChonk arithmetic: text anchors, 8K/32K logits and the
+  32K KLD point are identical to r646.  The one semantic merge (`0004`) preserves both r655's new default
+  paths and the default-off WIP RDNA4 MXFP4/FFN-act routes; no WIP change was dropped.
+- Open points from §21 stand: the +580.8 MiB 299K compute-buffer growth from bit 12's alloc deps (arena
+  17502.6 MiB > 8225.3 MiB floor), the noisy 64K A/B, and the 131K indexer candidate distribution is still
+  unmeasured.
+- WIP backups re-exported on the r655 base: `patches/0001`-`0019` and
+  `patches/nemochonk-prefill-step1-6-net.patch` (`b03bdd0ac..5402d8124`); the old r646 net diff is kept as
+  `patches/nemochonk-prefill-step1-6-r646-net.patch`, and the r637 net diff remains.
+- **No delivery action taken**: switches remain default 0, delivery default unchanged, no TODO/block change.

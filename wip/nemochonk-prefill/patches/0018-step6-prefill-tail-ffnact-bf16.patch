@@ -1,8 +1,8 @@
-From b3f54e0416294d7935e652726b7345f34787cad0 Mon Sep 17 00:00:00 2001
+From 87559e7621b13085ae0fd24f84cde9650b8f750c Mon Sep 17 00:00:00 2001
 From: Stew Forster <ci@rdna-boosts.invalid>
 Date: Sat, 26 Dec 2026 11:41:50 -0600
-Subject: [PATCH] wip/nemochonk-prefill: STEP 6 bits 9 and 11 -- prefill GDN
- tail fusion + FFN activation BF16 producer (WIP, default off)
+Subject: [PATCH 18/19] wip/nemochonk-prefill: STEP 6 bits 9 and 11 -- prefill
+ GDN tail fusion + FFN activation BF16 producer (WIP, default off)
 
 Bit 9 (512): fuse the NemoChonk GDN prefill tail (CONT(last-step view) -> SILU(z) -> MUL -> RMS_NORM -> MUL(norm weight)) into one warp-per-row kernel reading the strided GDN view directly and writing the F32 output plus its RNE BF16 src1-cache copy (same expressions/reduction tree as the unfused chain; removes cpy_scalar + unary_gated + rms_norm + weight mul + wo convert, tail 131.7 -> 43.5 ms at 32K).
 
@@ -16,10 +16,10 @@ Bit 11 (2048): let the FFN activation kernel (ffn_act_f32) write the RNE BF16 co
  5 files changed, 222 insertions(+), 6 deletions(-)
 
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
-index 7e34b855f..87d72e2a9 100644
+index 632309fb1..3ad0e6b81 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
-@@ -2562,7 +2562,32 @@ static int ggml_cuda_ffn_act_f32_try_fuse(ggml_backend_cuda_context * cuda_ctx,
+@@ -2560,7 +2560,32 @@ static int ggml_cuda_ffn_act_f32_try_fuse(ggml_backend_cuda_context * cuda_ctx,
              return 4;
          }
      }
@@ -53,7 +53,7 @@ index 7e34b855f..87d72e2a9 100644
      return 4;
  }
  
-@@ -6223,6 +6248,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+@@ -6221,6 +6246,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
      if (const int n_nc_tail = ggml_cuda_nc_gdn_tail_try_fuse(cuda_ctx, cgraph, i)) {
          return n_nc_tail;
      }
@@ -276,7 +276,7 @@ index 145591ccc..f2bbd2195 100644
  int  ggml_cuda_l2_norm_pair_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
  
 diff --git a/ggml/src/ggml-cuda/unary.cu b/ggml/src/ggml-cuda/unary.cu
-index 2d924586b..6af503ea8 100644
+index cd2b143a3..22f3c3458 100644
 --- a/ggml/src/ggml-cuda/unary.cu
 +++ b/ggml/src/ggml-cuda/unary.cu
 @@ -1449,7 +1449,8 @@ void ggml_cuda_ffn_act_q8_1(ggml_backend_cuda_context & ctx, const ggml_tensor *

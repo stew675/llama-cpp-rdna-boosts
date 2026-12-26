@@ -1,7 +1,7 @@
-From fb2137072cac9a655513ed3a46b11a3ea16f4462 Mon Sep 17 00:00:00 2001
+From 5402d8124f59646ac44bb28a48c5944c14f30736 Mon Sep 17 00:00:00 2001
 From: Stew Forster <ci@rdna-boosts.invalid>
 Date: Sat, 26 Dec 2026 12:47:46 -0600
-Subject: [PATCH] wip/nemochonk-prefill: STEP 6 bit 12 -- fused NemoChonk
+Subject: [PATCH 19/19] wip/nemochonk-prefill: STEP 6 bit 12 -- fused NemoChonk
  prefill GDN conv + front (WIP, default off)
 
 Bit 12 (4096) of LLAMA_NEMOCHONK_STEP6: fuse the NemoChonk GDN prefill conv+silu with the following front chain (RMS_NORM/SCALE/PAD q, RMS_NORM/SCALE k, PAD value, PAD gate) into one q/k kernel (one warp per 128-channel head row, 4 channels per lane) plus one v kernel (one warp per 64-channel value row, 2 channels per lane).  The conv arithmetic is the direct kernel's (same taps/order/silu, same state snapshot writes) and the front's is nc_gdn_front_kernel's (same warp butterfly, 4-warp sum order, mean/rsqrtf/scale, zero pads); the square is kept rounded with an asm barrier before the butterfly so the compiler cannot contract it into the first add.  The 67.6 KB/token F32 conv+silu output is never materialised or re-read.  Struct-only hold helper keeps x_root/state/gate alive until the last front node so the early-written outputs cannot alias them.  Census: NEMOCHONK_STEP6 conv_front_fused C=16896 T=... nh=24 r=3 nv=64 qk_blocks=12 v_blocks=9 snaps=1.  Exact: 8K/32K logits 0.000000, pinned/prod 8K text anchors, KLD 0.000570/98.968% PASS, MTP and rs-depth PASS; 32K paired profile conv+front 584.7 -> 371.7 ms (-213 ms), total kernel -188.7 ms (-2.56%), 32K bench +2.48%, 131K +2.25%, 299K reserve ROCm0 4420.72 MiB + host 491.09 MiB, arena 17473.9 MiB > floor.
@@ -471,10 +471,10 @@ index eec94f18a..fb48af20c 100644
  void ggml_cuda_gdn_conv_write_tail(ggml_backend_cuda_context & ctx, const ggml_cuda_gdn_conv_match & m);
  struct gdn_conv_norm_args;
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index e16de34c5..831930aae 100644
+index 00bdbc6e2..b0ede6569 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -14042,6 +14042,21 @@ static void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx
+@@ -14058,6 +14058,21 @@ static void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx
                          params->add_alloc_dep(params->user_data, gm.conv_out, until);
                          params->add_alloc_dep(params->user_data, cgraph->nodes[i], until);
                      }

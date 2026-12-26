@@ -5,24 +5,24 @@ This is a self-contained WIP campaign. Read `README.md`, `PLAN.md`, the newest s
 `MEASUREMENTS.md` and `patches/README.md` before changing anything. Do not use or reference any external
 engine source code; this is an independent implementation on the llama.cpp delivery tree.
 
-## Current state (2026-12-26, after §21)
+## Current state (2026-12-26, after §22)
 
 - **Delivery repo** (`~/llama-cpp-rdna-boosts`): branch `wip/nemochonk-prefill` rebased onto `origin/main`
-  r646 (`fc7ccb01`; release `v20-9c6a37dab-r646`, base `9c6a37dab`, delivery tip `980a905a3`, tree
-  `6cc48f23d5198bdef67a78c743e401f9415978cf`).  Nothing is in the delivery `patches/`, no delivery
+  r655 (`75abc0d7`; release `v20-9c6a37dab-r655`, base `9c6a37dab`, delivery tip `b03bdd0ac`, tree
+  `de2ca0be3fd4a010c9e234e7c6e64129886b31a2`).  Nothing is in the delivery `patches/`, no delivery
   default changed, no `TODO.md` item opened/changed, no block proposed.  All campaign records are under
-  `wip/nemochonk-prefill/`.
-- **Fork checkout** (`~/llama.cpp`): branch `wip/nemochonk-prefill`, tip **`fb2137072`** (tree
-  **`bd0dae3613ae67d2a9a58c33a3cc4221f9c6d5ca`**), delivery tree base **`980a905a3`** (applied from base
+  `wip/nemochonk-prefill/`.  The merge plan for the validated subset is reported and awaits the
+  maintainer's approval; the campaign stays OPEN.
+- **Fork checkout** (`~/llama.cpp`): branch `wip/nemochonk-prefill`, tip **`5402d8124`** (tree
+  **`790d8352f8c000a17706ef5b013adcba779b9bcc`**), delivery tree base **`b03bdd0ac`** (applied from base
   commit `9c6a37dab`).  `build-rocm` is built at that tip (targets: `ggml llama-cli llama-bench
   llama-perplexity test-recurrent-state-depth -j 14`).  Never push `~/llama.cpp` to upstream.
-- **WIP code backups** (`wip/nemochonk-prefill/patches/`): `0001`-`0019` (`git format-patch`) plus the net
-  diff `nemochonk-prefill-step1-6-net.patch` (`980a905a3..fb2137072`); the r637 net diff stays as
+- **WIP code backups** (`wip/nemochonk-prefill/patches/`): `0001`-`0019` re-exported on the r655 base
+  (`git format-patch`) plus the net diff `nemochonk-prefill-step1-6-net.patch`
+  (`b03bdd0ac..5402d8124`); the r646 net diff is kept as
+  `nemochonk-prefill-step1-6-r646-net.patch` and the r637 net diff as
   `nemochonk-prefill-step1-6-r637-net.patch`.  `0014` = STEP 6 bits 4+5, `0015` = bit 6, `0016` = bit 7,
-  `0017` = bits 8+10 (BV=32 rectangular GDN scan + KKT K LDS staging, `bb287e204`), `0018` = bits 9+11
-  (prefill GDN tail fusion + FFN-activation BF16 producer, `b3f54e041`), `0019` = bit 12 (fused NemoChonk
-  prefill GDN conv + front, `fb2137072`).  `patches/README.md` has the full
-  map.
+  `0017` = bits 8+10, `0018` = bits 9+11, `0019` = bit 12.  `patches/README.md` has the full map.
 - **Recommended WIP configuration (shipping default):**
   ```
   LLAMA_NEMOCHONK_SPARSE_TOPK=3
@@ -36,14 +36,17 @@ engine source code; this is an independent implementation on the llama.cpp deliv
   All switches remain default-off in the delivery.
 - **Shipping-default headline (hipBLASLt enabled, `-b 8192 -ub 8192 --host-experts auto`, interleaved
   same binary, all include DERIVED_MASK=1):**
-  - **§21 `STEP6=8191` vs `4095` 32K:** 4438.13/4440.91 -> 4503.57/4595.53 tok/s (median
-    **4439.5 -> 4549.6**, **+2.48 %**); 131K 3256.92/3170.10 -> 3265.58/3305.87 (median
-    **3213.5 -> 3285.7**, **+2.25 %**); 64K flat within run noise across 6 interleaved pairs
-    (3958.5 vs 3957.9, per-pair -0.7 %..+3.1 %).
-  - **§21 kernel deltas at 32K (paired profiles, same binary):** conv+front 584.7 -> 371.7 ms
-    (**-213.0 ms**; `gdn_conv_direct` 260.6 + `nc_gdn_front` 324.1 -> `conv_front_qk` 256.3 +
-    `conv_front_v` 115.4), total kernel **7362.0 -> 7173.4 ms (-188.7 ms, -2.56 %)**.  Profiles
-    `profiles/32k-prod-step21-base-s64095-r646/` and `profiles/32k-prod-step21-convfront-s68191-r646/`.
+  - **§22 `STEP6=8191` vs `4095` (r655 re-validation):** 32K 4346.69/4412.68 -> 4449.69/4573.27 tok/s
+    (median **4379.7 -> 4511.5**, **+3.01 %**); 131K 3250.82/3240.67 -> 3276.16/3327.85 (median
+    **3245.7 -> 3302.0**, **+1.73 %**); 64K flat within run noise across 6 interleaved pairs
+    (3961.2 vs 3976.6, +0.39 %).
+  - **§22 kernel deltas at 32K (paired profiles, same binary):** conv+front 586.3 -> 371.6 ms
+    (**-214.7 ms**; `gdn_conv_direct` 260.1 + `nc_gdn_front` 326.2 -> `conv_front_qk` 256.4 +
+    `conv_front_v` 115.2), total kernel **7362.1 -> 7164.4 ms (-197.7 ms, -2.69 %)**.  Profiles
+    `profiles/32k-prod-step22-base-s4095-r655/` and `profiles/32k-prod-step22-convfront-s8191-r655/`.
+  - **§21 (r646 session, for comparison):** `STEP6=8191` vs `4095` 32K median **4439.5 -> 4549.6
+    (+2.48 %)**, 131K **3213.5 -> 3285.7 (+2.25 %)**, 64K flat; paired 32K profile 7362.0 -> 7173.4 ms
+    (-2.56 %).
   - **§20 retained:** `STEP6=4095` vs `255` 32K 4360.0 -> 4465.1 (+2.41 %), 64K 3864.3 -> 3907.1
     (+1.11 %), 131K 3222.5 -> 3254.9 (+1.01 %); tail fusion 132.4 -> 43.5 ms, BV=32 scan
     316.9 -> 270.6 ms, KKT staging ~199.6 -> 170.9 ms, FFN-act BF16 producer net -48.6 ms; bit 6
@@ -57,23 +60,21 @@ engine source code; this is an independent implementation on the llama.cpp deliv
   use it for deterministic text/logits/KLD/MTP/rollback, not as the headline throughput).  The pinned dense
   path does not convert F32 src1 to BF16, so the BF16-copy producers are unused there (F32 outputs are
   always still written).
-- **Latest oracles (STEP6=8191 + DERIVED_MASK=1, all green):** pinned 8K text `117 chars
+- **Latest oracles on r655 (§22, STEP6=8191 + DERIVED_MASK=1, all green):** pinned 8K text `117 chars
   sha=77e8cc853f26`; production-default 8K text `110 chars sha=c9756d944848`; final-token logits 8K/32K
-  `mean_KLD=0.000000 same_top1=True maxabs=0.000000` vs the §20 dumps (new dumps
-  `results/step21-convfront-logits-{8192,32768}.bin`); 32K prefill-logit KLD gate **0.000570 /
-  98.968 % PASS** against the r646 base `~/.cache/rdna-boosts/nemochonk-prefill/kld-32768-ub8192.kld`;
-  MTP 8K plain == draft-mtp (`sha=77e8cc853f26`); `test-recurrent-state-depth` PASS (`total failures =
-  0`); 299K pinned `sched_reserve` ROCm0 compute buffer **4420.72 MiB** (+580.8 MiB vs §20, the alloc
-  deps holding `x_root` through the front outputs) + ROCm_Host **491.09 MiB**, final `arena_resident`
-  **17473.9 MiB** > 8225.3 MiB floor, prompt eval **1228.9 tok/s** (vs 1116.79 baseline +10.0 %);
-  decode unchanged (38.12 vs 38.49 t/s); census `NEMOCHONK_STEP6 conv_front_fused C=16896 T=8188
-  nh=24 r=3 nv=64 qk_blocks=12 v_blocks=9 snaps=1`, `gdn_scan_bv32 nv=64 S_v=128 blocks=48
-  threads=256`, `TAIL_PREFILL calls=32 bf16_writes=32`, `ffn_act_bf16 k=24576`,
-  `kkt_stage_k hg=1 H=24 n_tokens=26 chunks=1`, `filter_opt ktile_bound=1
-  k_tile_skipped=68864/135168 (50.9%) k_half_predequant=1`, `split-after-down prefetch: 28
-  down-table split(s) closed ... graph has 86 splits`, `sparse FA census ... mask=0.0 MiB derived=1`,
-  `gdn_front_b128 ... nthreads=128`, `producers=28 consumers=28 pending=0 buf=359.8 MiB`,
-  `PREFILL_NORM write_read_norm=71 read_norm=29 bf16_writes=100`.
+  `mean_KLD=0.000000 same_top1=True maxabs=0.000000` vs the §21 dumps (new dumps
+  `results/step22-r655-logits-{8192,32768}.bin`); 32K prefill-logit KLD gate **0.000570 / 98.968 %
+  PASS** against the r646 base `~/.cache/rdna-boosts/nemochonk-prefill/kld-32768-ub8192.kld`; MTP 8K
+  plain == draft-mtp (`sha=77e8cc853f26`); `test-recurrent-state-depth` PASS (`total failures = 0`);
+  299K pinned `sched_reserve` ROCm0 compute buffer **4420.72 MiB** + ROCm_Host **491.09 MiB**, final
+  `arena_resident` **17502.6 MiB** > 8225.3 MiB floor, prompt eval **1225.7 tok/s** (vs 1116.79
+  baseline +9.8 %); decode unchanged (`-n 1024`: base 46.86/46.97 vs WIP 46.97/47.03 t/s); censuses
+  unchanged (`conv_front_fused C=16896 T=8188 nh=24 r=3 nv=64 qk_blocks=12 v_blocks=9 snaps=1`,
+  `sparse FA census ... mask=0.0 MiB derived=1`, `gdn_scan_bv32 nv=64 S_v=128 blocks=48 threads=256`,
+  `kkt_stage_k hg=1 H=24 n_tokens=26 chunks=1`, `TAIL_PREFILL calls=32 bf16_writes=32`,
+  `ffn_act_bf16 k=24576`, `filter_opt ktile_bound=1 k_tile_skipped=68864/135168 (50.9%)
+  k_half_predequant=1`, `split-after-down prefetch: 28 ... graph has 86 splits`,
+  `gdn_front_b128 ... nthreads=128`, `PREFILL_NORM write_read_norm=71 read_norm=29 bf16_writes=100`).
 - **Model / box:** `/llm/models/NemoChonk/Nano-95B-A7B-Preview/Q8_K_XL/`
   `NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00001-of-00002.gguf` (+ `-00002`, MTP head
   `mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`); one R9700 gfx1201, `build-rocm`, ROCm 10.2.
@@ -104,11 +105,11 @@ engine source code; this is an independent implementation on the llama.cpp deliv
   width); tuning BV of the scan alone further (P/sA staging dominates).
 - **STEP 7** residency / long-context tuning / closeout: open.
 
-## Biggest fish now (32K shipping default, ~7.17 s kernel, post-§21 profile)
+## Biggest fish now (32K shipping default, ~7.16 s kernel, post-§22 r655 profile)
 
-Profile: `~/.cache/rdna-boosts/nemochonk-prefill/profiles/32k-prod-step21-convfront-s68191-r646/` (real
-`prompt-32768.txt`, rocprofv3 kernel trace, **7173.4 ms**; paired base
-`profiles/32k-prod-step21-base-s64095-r646/` 7362.0 ms; run-to-run profile variance is ~1 %).
+Profile: `~/.cache/rdna-boosts/nemochonk-prefill/profiles/32k-prod-step22-convfront-s8191-r655/` (real
+`prompt-32768.txt`, rocprofv3 kernel trace, **7164.4 ms**; paired base
+`profiles/32k-prod-step22-base-s4095-r655/` 7362.1 ms; run-to-run profile variance is ~1 %).
 
 | bucket | ms | % |
 |---|---:|---:|
@@ -135,11 +136,11 @@ still reads the padded width), or further scan BV tuning (P/sA staging dominates
 
 1. `wip/nemochonk-prefill/README.md` — scope, model/box, rules, priority summary.
 2. `wip/nemochonk-prefill/PLAN.md` — STEP 0–7 plan with oracles/exit criteria.
-3. `wip/nemochonk-prefill/MEASUREMENTS.md` — §21 is the newest state (STEP 6 bit 12: fused
-   NemoChonk prefill GDN conv + front); §20 is bits 8-11; §19 is bits 4-7;
-   §18 is the derived causal kq mask (`LLAMA_NEMOCHONK_DERIVED_MASK=1`); §17 is bit 3; §16 is bits 1/2;
-   §15 is the r646 rebase and re-validation; §14 is bit 0; §13 is STEP 5c and the shipping-default
-   re-assessment.
+3. `wip/nemochonk-prefill/MEASUREMENTS.md` — §22 is the newest state (r655 rebase and full
+   re-validation, including the §21 bit-12 result); §21 is STEP 6 bit 12 (fused NemoChonk prefill GDN
+   conv + front); §20 is bits 8-11; §19 is bits 4-7; §18 is the derived causal kq mask
+   (`LLAMA_NEMOCHONK_DERIVED_MASK=1`); §17 is bit 3; §16 is bits 1/2; §15 is the r646 rebase and
+   re-validation; §14 is bit 0; §13 is STEP 5c and the shipping-default re-assessment.
 4. `wip/nemochonk-prefill/patches/README.md` — WIP commit/patch map.
 5. `AGENTS.md` — delivery policy (WIP rules, default-on policy, report findings before delivery changes,
    no new TODO/block without maintainer approval; `llama-cli --single-turn`, `timeout`,
@@ -167,29 +168,32 @@ still reads the padded width), or further scan BV tuning (P/sA staging dominates
 
 > Continue the NemoChonk prefill campaign in `~/llama-cpp-rdna-boosts` on branch `wip/nemochonk-prefill`.
 > Read first in this order: `wip/nemochonk-prefill/README.md`, `wip/nemochonk-prefill/PLAN.md`,
-> `wip/nemochonk-prefill/HANDOVER.md`, the newest sections of `MEASUREMENTS.md` (§20-§21), and
+> `wip/nemochonk-prefill/HANDOVER.md`, the newest sections of `MEASUREMENTS.md` (§20-§22), and
 > `wip/nemochonk-prefill/patches/README.md`.
 >
-> Current state: delivery repo `wip/nemochonk-prefill` is rebased on r646 (`origin/main` fc7ccb01,
-> release `v20-9c6a37dab-r646`, base `9c6a37dab`, delivery tip `980a905a3`, tree
-> `6cc48f23d5198bdef67a78c743e401f9415978cf`) and pushed; nothing in delivery `patches/`, no delivery
-> default or TODO change. `~/llama.cpp` is on `wip/nemochonk-prefill` at commit `fb2137072` (tree
-> `bd0dae3613ae67d2a9a58c33a3cc4221f9c6d5ca`, `build-rocm` built); never push `~/llama.cpp` upstream. WIP
-> backups are `patches/0001`–`0019` plus `nemochonk-prefill-step1-6-net.patch` (`980a905a3..fb2137072`);
-> the r637 net diff is `nemochonk-prefill-step1-6-r637-net.patch`. Recommended WIP config:
+> Current state: delivery repo `wip/nemochonk-prefill` is rebased on r655 (`origin/main` 75abc0d7,
+> release `v20-9c6a37dab-r655`, base `9c6a37dab`, delivery tip `b03bdd0ac`, tree
+> `de2ca0be3fd4a010c9e234e7c6e64129886b31a2`) and pushed; nothing in delivery `patches/`, no delivery
+> default or TODO change; the promotion plan is awaiting maintainer approval. `~/llama.cpp` is on
+> `wip/nemochonk-prefill` at commit `5402d8124` (tree
+> `790d8352f8c000a17706ef5b013adcba779b9bcc`, `build-rocm` built); never push `~/llama.cpp` upstream.
+> WIP backups are `patches/0001`–`0019` plus `nemochonk-prefill-step1-6-net.patch`
+> (`b03bdd0ac..5402d8124`); the r646 net diff is `nemochonk-prefill-step1-6-r646-net.patch` and the r637
+> net diff `nemochonk-prefill-step1-6-r637-net.patch`. Recommended WIP config:
 > `LLAMA_NEMOCHONK_SPARSE_TOPK=3 LLAMA_NEMOCHONK_INDEXER_TOPK=1 LLAMA_NEMOCHONK_STEP3=3
 > LLAMA_NEMOCHONK_MXFP4_EXPERT=3 LLAMA_NEMOCHONK_STEP5=5 LLAMA_NEMOCHONK_STEP6=8191
 > LLAMA_NEMOCHONK_DERIVED_MASK=1` (all switches default off in delivery; STEP6 bits 0-3, bit4 filter
 > K-tile bound, bit5 filter K pre-dequant, bit6 split-after-down, bit7 narrow RDNA4 rms_norm, bit8 BV=32
 > rectangular scan, bit9 prefill GDN tail fusion, bit10 KKT K staging, bit11 FFN-act BF16 producer, bit12
 > fused GDP conv+front; DERIVED_MASK derived causal kq mask + 2 % host compute margin). Final
-> shipping-default 32K 4549.6 tok/s (+2.48 % vs STEP6=4095 4439.5 in the paired §21 session); 131K
-> 3285.7 (+2.25 %), 64K flat within run noise (6 pairs); pinned 299K 1228.9 vs 1116.8 tok/s (+10.0 %).
-> The r646 KLD base is unchanged.
+> shipping-default 32K 4379.7 -> 4511.5 tok/s (+3.01 % vs STEP6=4095), 131K 3245.7 -> 3302.0 (+1.73 %),
+> 64K flat within run noise (6 pairs); paired 32K profile 7362.1 -> 7164.4 ms (-2.69 %, conv+front
+> 586.3 -> 371.6 ms); pinned 299K 1225.7 vs 1116.8 tok/s (+9.8 %). The r646 KLD base is unchanged
+> (0.000570 / 98.968 % PASS).
 >
 > Re-assess the biggest fish on the **shipping default (hipBLASLt enabled)** using
-> `profiles/32k-prod-step21-convfront-s68191-r646/` (7173 ms kernel; paired base
-> `profiles/32k-prod-step21-base-s64095-r646/` 7362 ms) and `MEASUREMENTS.md` §21, then attack the top
+> `profiles/32k-prod-step22-convfront-s8191-r655/` (7164 ms kernel; paired base
+> `profiles/32k-prod-step22-base-s4095-r655/` 7362 ms) and `MEASUREMENTS.md` §21-§22, then attack the top
 > item(s) measurement-first (candidates: indexer cap_cols/radix/sample, ffn_act F32 store elision, MoE
 > output add `k_bin_bcast` folded into the latent-up GEMM epilogue, routed MXFP4/dense, attention, hc
 > norm).  Do not redo: in-place Q8_1 into the SQR buffer (the up output aliases it), the up-epilogue
@@ -200,14 +204,14 @@ still reads the padded width), or further scan BV tuning (P/sA staging dominates
 >
 > Oracles to honor: pinned 8K same-seed text `sha=77e8cc853f26`; production-default 8K text
 > `sha=c9756d944848`; final-token logits via `tools/logits-dump` + `tools/compare-logits.py` vs dumps
-> in `results/` (latest §21 dumps `results/step21-convfront-logits-{8192,32768}.bin`; §20 dumps also
-> work); 32K prefill-logit KLD gate against the r646 base
+> in `results/` (latest §22 dumps `results/step22-r655-logits-{8192,32768}.bin`; §21 dumps also work);
+> 32K prefill-logit KLD gate against the r646 base
 > `~/.cache/rdna-boosts/nemochonk-prefill/kld-32768-ub8192.kld` (mean KLD <= 0.005, same-top-p >= 98 %;
 > current 0.000570 / 98.968 %); MTP 8K plain `--spec-type none` vs `draft-mtp` (`--spec-draft-n-max 3
 > --spec-draft-p-min 0.05`) must match; `test-recurrent-state-depth` with the model and
 > `-ngl 99 -ncmoe 40 --host-experts auto -fa on -ctk q8_0 -ctv q8_0 -b 8192 -ub 8192 -c 4096` must PASS;
 > 299K pinned `sched_reserve` ROCm0 compute buffer 4420.72 MiB + ROCm_Host 491.09 MiB and final arena
-> 17473.9 MiB > 8225.3 MiB floor; non-vacuity censuses (`NEMOCHONK_STEP6 conv_front_fused`, `sparse FA
+> 17502.6 MiB > 8225.3 MiB floor; non-vacuity censuses (`NEMOCHONK_STEP6 conv_front_fused`, `sparse FA
 > census ... mask=0.0 MiB derived=1`, `gdn_scan_bv32`, `TAIL_PREFILL`, `ffn_act_bf16`, `kkt_stage_k`);
 > 32K/64K/131K shipping-default perf (and pinned where useful), decode unaffected.
 >
@@ -218,7 +222,7 @@ still reads the padded width), or further scan BV tuning (P/sA staging dominates
 > `~/.cache/rdna-boosts/nemochonk-prefill/`; build targets `ggml llama-cli llama-bench llama-perplexity
 > test-recurrent-state-depth` (`test-backend-ops` has the known GGML_OP_COUNT static-assert caveat).
 >
-> Record commands/results in a new dated section of `MEASUREMENTS.md` (§21+), back up new WIP commits into
+> Record commands/results in a new dated section of `MEASUREMENTS.md` (§22+), back up new WIP commits into
 > `wip/nemochonk-prefill/patches/` (0020+ and a new net diff), update `patches/README.md`, then commit and
 > push the delivery repo `wip/nemochonk-prefill` branch. Report findings/open questions before any
 > delivery-affecting change; do not add/modify delivery `patches/` or `TODO.md` without maintainer approval.

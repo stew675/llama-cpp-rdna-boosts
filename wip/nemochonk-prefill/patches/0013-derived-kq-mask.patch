@@ -1,8 +1,8 @@
-From 8a80aefdb6f3dd1473ad323cf1376c2fe9f8fc46 Mon Sep 17 00:00:00 2001
+From c733f1d42b34286ab718a3e1eaadd19d4c0267d0 Mon Sep 17 00:00:00 2001
 From: Stew Forster <ci@rdna-boosts.invalid>
 Date: Sat, 26 Dec 2026 09:36:00 -0600
-Subject: [PATCH] wip/nemochonk-prefill: derived causal kq mask for the sparse
- direct path (WIP, default off)
+Subject: [PATCH 13/19] wip/nemochonk-prefill: derived causal kq mask for the
+ sparse direct path (WIP, default off)
 
 LLAMA_NEMOCHONK_DERIVED_MASK=1 with SPARSE_TOPK=3 + INDEXER_TOPK=1: the packed [n_kv, n_tokens] kq mask is replaced by the derived per-cell visibility state (cell_pos/tok_lo/tok_hi) for the indexer top-k, the sparse union+membership builder and flash attention. The packed mask has no consumers, so it is never allocated, CPU-filled, copied to the GPU or read from host memory. The indexer top-k op gains optional derived sources and a detach API; the sparse from-topk kernel evaluates the causal predicate from positions; the FA membership loader prefers the membership bytes over the derived dense path; and the CUDA host buffer type gets a 2% compute margin under the same switch so n_kv-growing host inputs do not reallocate the pinned host compute buffer every ubatch. Exact: pinned 8K text sha 77e8cc853f26, prod 8K sha c9756d944848, 8K/32K logits 0.000000, KLD 0.000570/98.968% PASS, MTP/rs-depth PASS. 299K pinned prompt eval 1214.2 t/s vs 1116.8. Shipping default 32K median +2.5% (4101.7 -> 4205.0), 64K +3.2%, 131K +4.7%.
 ---
@@ -286,10 +286,10 @@ index 77943a284..412ed1a90 100644
  #endif // !defined(GGML_USE_MUSA)
  }
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 17e101b83..e16de34c5 100644
+index f504fcd17..00bdbc6e2 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -10690,6 +10690,24 @@ static size_t ggml_backend_cuda_host_buffer_type_get_max_size(ggml_backend_buffe
+@@ -10694,6 +10694,24 @@ static size_t ggml_backend_cuda_host_buffer_type_get_max_size(ggml_backend_buffe
      return 4ull*1024*1024*1024;
  }
  
@@ -314,7 +314,7 @@ index 17e101b83..e16de34c5 100644
  // Per-device pinned host buffer types.  A buffer type's `device` is the device the scheduler places
  // the consumers of its tensors on, so a single device-0 host buffer type routes every host-resident
  // MoE expert (MUL_MAT_ID) op to device 0 under `-sm layer`, leaving the other GPUs idle on the expert
-@@ -10715,6 +10733,7 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type_dev(int dev
+@@ -10719,6 +10737,7 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type_dev(int dev
                  /* .get_alloc_size      = */ ggml_backend_cpu_buffer_type()->iface.get_alloc_size,
                  /* .get_alloc_size_n    = */ NULL,
                  /* .is_host             = */ ggml_backend_cpu_buffer_type()->iface.is_host,

@@ -1,8 +1,8 @@
-From d096ecce0c76170b7058a0c70b674c5ae4da6f0e Mon Sep 17 00:00:00 2001
+From 6b0e387711bec3b21c18672562b286dc346cec28 Mon Sep 17 00:00:00 2001
 From: Stew Forster <ci@rdna-boosts.invalid>
 Date: Sat, 26 Dec 2026 08:20:42 -0600
-Subject: [PATCH] wip/nemochonk-prefill: STEP 6 bit 3 -- fuse hc read/write +
- RMS_NORM + BF16 src1 copy (WIP, default off)
+Subject: [PATCH 12/19] wip/nemochonk-prefill: STEP 6 bit 3 -- fuse hc
+ read/write + RMS_NORM + BF16 src1 copy (WIP, default off)
 
 LLAMA_NEMOCHONK_STEP6 bit 3 (=8): NemoChonk prefill read (tiny-K MUL_MAT) and the hyper-connection write in front of it, RESHAPE, RMS_NORM and norm-weight MUL run as one kernel (norm.cu nmx_hc_read_norm_prefill_f32), writing the norm F32 output and its RNE BF16 copy into the bf16_src1_cache for the following BF16 GEMMs. The intermediate read output is never materialised and the F32->BF16 converter kernel is skipped. Arithmetic is rms_norm_f32's scalar path plus the hc_write_f32 / mul_mat_tiny_k_f32<3> FMA chains, so it is bit-identical. Census LLAMA_NEMOCHONK_STEP6_CENSUS=1 prints NEMOCHONK_STEP6_PREFILL_NORM write_read_norm/read_norm/bf16_writes at exit. Guarded to prefill rows >= 64 so decode/verify is untouched. 32K profile kernel time 7822.7 -> 7584.6 ms (-238.1 ms, -3.04%), dispatches 19713 -> 18859; 8K/32K logits 0.000000 identical; text/KLD/MTP/rs-depth/299K all green.
 ---
@@ -12,10 +12,10 @@ LLAMA_NEMOCHONK_STEP6 bit 3 (=8): NemoChonk prefill read (tiny-K MUL_MAT) and th
  3 files changed, 279 insertions(+), 1 deletion(-)
 
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
-index 693d7ae68..7e34b855f 100644
+index 4aaf0df6a..632309fb1 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
-@@ -5689,7 +5689,11 @@ static int ggml_cuda_hc_write_read_norm_try_fuse(ggml_backend_cuda_context * cud
+@@ -5687,7 +5687,11 @@ static int ggml_cuda_hc_write_read_norm_try_fuse(ggml_backend_cuda_context * cud
      }
      const ggml_cuda_hc_write_args wr = { B, A, add };
      const int n = ggml_cuda_hc_read_norm_q8_1_try_fuse(*cuda_ctx, cgraph, i + 3, &wr);
@@ -28,7 +28,7 @@ index 693d7ae68..7e34b855f 100644
  }
  
  static int ggml_cuda_hc_write_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
-@@ -6210,6 +6214,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+@@ -6208,6 +6212,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
      if (const int n_hc_read = ggml_cuda_hc_read_norm_q8_1_try_fuse(*cuda_ctx, cgraph, i)) {
          return n_hc_read;
      }

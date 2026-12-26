@@ -1,7 +1,7 @@
-From 2be2bb5a9b2d14e7348e98e442c98353dadf8a86 Mon Sep 17 00:00:00 2001
+From 486efdb02ef1eff271be52da368ab39c395e0e49 Mon Sep 17 00:00:00 2001
 From: Stew Forster <ci@rdna-boosts.invalid>
 Date: Sat, 26 Dec 2026 10:37:10 -0600
-Subject: [PATCH 15/16] wip/nemochonk-prefill: STEP 6 bit 6 -- close the
+Subject: [PATCH 15/19] wip/nemochonk-prefill: STEP 6 bit 6 -- close the
  prefill split after each routed down projection (WIP, default off)
 
 LLAMA_NEMOCHONK_STEP6 bit 6 (64): in ggml_backend_sched_split_graph a prefill routed host-weight down projection (MUL_MAT_ID, K > N, width above the decode band) ends its split so the staging pipeline's free event fires before the tail (weighted reduction, shared expert, next layer attention/GDP) runs; the next down-table fill then overlaps that long tail instead of only the short up split. With the forced boundary a split with no input still opens a new split at the next host-weight op so the next up table does not merge into the tail. Census: 'split-after-down prefetch: 28 down-table split(s) closed after the routed op; graph has 86 splits'. Exact (speculative split-only change): text/logits 0.000000, MTP/rs-depth PASS, KLD PASS. Shipping default 32K 4234.7 -> 4346.4 tok/s (+2.6%), 64K +4.0%, 131K +1.7%; 299K pinned 1207.6 vs 1116.8 baseline (+8.1%), reserve unchanged 3839.92/491.09 MiB, arena 17524.9 MiB > 8225.3 floor.
@@ -10,7 +10,7 @@ LLAMA_NEMOCHONK_STEP6 bit 6 (64): in ggml_backend_sched_split_graph a prefill ro
  1 file changed, 48 insertions(+), 2 deletions(-)
 
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
-index ea34886c8..121b89a4f 100644
+index 03dd46aa0..ac11fd751 100644
 --- a/ggml/src/ggml-backend.cpp
 +++ b/ggml/src/ggml-backend.cpp
 @@ -2147,6 +2147,8 @@ static int64_t sched_moe_cache_band(ggml_backend_t backend) {
@@ -22,7 +22,7 @@ index ea34886c8..121b89a4f 100644
  // wip/moe-expert-cache: a second consumer of an expert table this split already stages gets a split of
  // its own (see the split loop in `ggml_backend_sched_split_graph`).  Fold (r96, PR #186): default on.
  // `GGML_SCHED_MOE_DUP_SPLIT=0` restores the pre-r96 merged split, for A/B and bisection.
-@@ -2577,6 +2579,10 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+@@ -2594,6 +2596,10 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
          // Used to keep the gate/up/down (and the GLU between them) of ONE layer in one split - see the
          // `need_new_split` suppression below.
          int cur_moe_layer = -1;
@@ -33,7 +33,7 @@ index ea34886c8..121b89a4f 100644
          // A decode-band routed op whose host expert table the backend serves from an identity arena reads that
          // arena with the raw routing ids, so the scheduler's input_cpy carries nothing and the per-layer split
          // boundary it forces buys nothing.  Such a weight is left OUT of the split inputs: the op keeps the host
-@@ -2622,17 +2628,32 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+@@ -2639,17 +2645,32 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
  
              GGML_ASSERT(node_backend_id != -1); // all nodes should be assigned by now, this can happen if there is no CPU fallback
  
@@ -68,7 +68,7 @@ index ea34886c8..121b89a4f 100644
                  for (int j = 0; j < GGML_MAX_SRC; j++) {
                      struct ggml_tensor * src = node->src[j];
                      if (src == NULL) {
-@@ -2750,6 +2771,9 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+@@ -2779,6 +2800,9 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
  
              if (node_backend_id != cur_backend_id || need_new_split) {
                  split->i_end = i;
@@ -78,7 +78,7 @@ index ea34886c8..121b89a4f 100644
                  i_split++;
                  if (i_split >= sched->splits_capacity) {
                      int old_cap = sched->splits_capacity;
-@@ -2881,9 +2905,19 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+@@ -2910,9 +2934,19 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                      node->src[j] = tensor_id_copy(src_id, cur_backend_id, sched->cur_copy);
                  }
              }
@@ -98,7 +98,7 @@ index ea34886c8..121b89a4f 100644
          if (sched->moe_ns_n > 0) {
              static int logged_ns = -1, logged_splits = -1;
              if (logged_ns != sched->moe_ns_n || logged_splits != sched->n_splits) {
-@@ -3391,6 +3425,18 @@ static bool ggml_backend_sched_step3_census(void) {
+@@ -3420,6 +3454,18 @@ static bool ggml_backend_sched_step3_census(void) {
      return on;
  }
  

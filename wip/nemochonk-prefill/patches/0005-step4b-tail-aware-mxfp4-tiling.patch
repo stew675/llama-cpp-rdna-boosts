@@ -1,7 +1,7 @@
-From 0a71c1f85731aeed2c4581ca506814f5e53bae86 Mon Sep 17 00:00:00 2001
+From 34be9ddec788eaa3ac3f3a91d3f412a0905e1797 Mon Sep 17 00:00:00 2001
 From: Stew Forster <ci@rdna-boosts.invalid>
 Date: Fri, 25 Dec 2026 19:11:52 -0600
-Subject: [PATCH] wip/nemochonk-prefill: STEP 4b tail-aware MXFP4 grouped
+Subject: [PATCH 05/19] wip/nemochonk-prefill: STEP 4b tail-aware MXFP4 grouped
  tiling (WIP, default off)
 
 Add tail-aware/grouped BN tiling to the RDNA4 MXFP4 routed-expert kernel behind
@@ -17,7 +17,7 @@ tiling class.  Nothing enabled by default; delivery default unchanged.
  2 files changed, 209 insertions(+), 22 deletions(-)
 
 diff --git a/ggml/src/ggml-cuda/mmb.cu b/ggml/src/ggml-cuda/mmb.cu
-index fb69b4db2..649e76c24 100644
+index 8b5928a10..e737b9374 100644
 --- a/ggml/src/ggml-cuda/mmb.cu
 +++ b/ggml/src/ggml-cuda/mmb.cu
 @@ -1589,6 +1589,92 @@ __global__ void mmb_build_desc2(const int32_t * __restrict__ bounds, uint32_t *
@@ -122,7 +122,7 @@ index fb69b4db2..649e76c24 100644
  };
  struct mmb_fp8_act_entry {
      const ggml_tensor * root;
-@@ -4132,7 +4220,8 @@ static_assert(sizeof(block_q8_0) == 34 && offsetof(block_q8_0, d) == 0 && offset
+@@ -4134,7 +4222,8 @@ static_assert(sizeof(block_q8_0) == 34 && offsetof(block_q8_0, d) == 0 && offset
  // Scales stored coalesced as float2 S[kb64 * T + t] = {d_block0, d_block1} for BK=64 tiles.
  __launch_bounds__(256)
  __global__ void mmb_q80_quant_act_kernel(
@@ -132,7 +132,7 @@ index fb69b4db2..649e76c24 100644
      const int tid = threadIdx.x;
      const int r_loc = tid >> 4;
      const int c_loc = tid & 15;
-@@ -4169,11 +4258,13 @@ __global__ void mmb_q80_quant_act_kernel(
+@@ -4171,11 +4260,13 @@ __global__ void mmb_q80_quant_act_kernel(
                        | ((uint32_t)(uint8_t) q1 << 8)
                        | ((uint32_t)(uint8_t) q2 << 16)
                        | ((uint32_t)(uint8_t) q3 << 24);
@@ -148,7 +148,7 @@ index fb69b4db2..649e76c24 100644
      }
  }
  
-@@ -6589,9 +6680,10 @@ __global__ void mmb_routed_exact_gemm_kernel(
+@@ -6592,9 +6683,10 @@ __global__ void mmb_routed_exact_gemm_kernel(
          float * __restrict__ D, uint16_t * __restrict__ Dh, const bool store_f32,
          const int M, const int K, const int nrows_x,
          const uint8_t  * __restrict__ W_arena = nullptr, const int32_t * __restrict__ prs = nullptr, const int prs_slots = 0,
@@ -161,7 +161,7 @@ index fb69b4db2..649e76c24 100644
      static_assert(WTYPE == 0 || WTYPE == 1 || WTYPE == 2, "supported routed exact weight types");
      constexpr int BK = 64, LD = BK + 8;
      constexpr int WN_COLS = BN / 2;
-@@ -6609,7 +6701,9 @@ __global__ void mmb_routed_exact_gemm_kernel(
+@@ -6612,7 +6704,9 @@ __global__ void mmb_routed_exact_gemm_kernel(
      const uint32_t dsc = desc[blockIdx.y];
      if (dsc == UINT32_MAX) return;   // uniform across the block
      const int e = dsc & 0xffff, jt = dsc >> 16;
@@ -172,7 +172,7 @@ index fb69b4db2..649e76c24 100644
      const int cnt = min(bounds[e + 1] - r0, BN);
      if (cnt <= 0) return;
      const int m0 = blockIdx.x * BM;
-@@ -6634,7 +6728,9 @@ __global__ void mmb_routed_exact_gemm_kernel(
+@@ -6637,7 +6731,9 @@ __global__ void mmb_routed_exact_gemm_kernel(
          ? (W_arena + (size_t) slot * expert_bytes)
          : (W + (size_t) e * expert_bytes);
      const uint8_t * w_row_ptr = W_e + (size_t)row_m * w_row_bytes;
@@ -183,7 +183,7 @@ index fb69b4db2..649e76c24 100644
  
      v8f acc[2][TN];
  #pragma unroll
-@@ -7101,7 +7197,9 @@ static void mmb_routed_exact_gemm_launch(const ggml_tensor * w, cudaStream_t str
+@@ -7104,7 +7200,9 @@ static void mmb_routed_exact_gemm_launch(const ggml_tensor * w, cudaStream_t str
          const uint32_t * desc_big, const uint32_t * desc_small, float * D, uint16_t * Dh, const bool store_f32,
          const int M, const int K, const int nrows_x, const int nbig_max, const int nsmall_max, const int dev,
          const uint8_t * W_arena = nullptr, const int32_t * prs = nullptr, const int prs_slots = 0,
@@ -194,7 +194,7 @@ index fb69b4db2..649e76c24 100644
      dim3 gbig((M + 127) / 128, nbig_max), gsmall((M + 63) / 64, nsmall_max);
      if (w->type == GGML_TYPE_IQ4_NL) {
          if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
-@@ -7115,12 +7213,29 @@ static void mmb_routed_exact_gemm_launch(const ggml_tensor * w, cudaStream_t str
+@@ -7118,12 +7216,29 @@ static void mmb_routed_exact_gemm_launch(const ggml_tensor * w, cudaStream_t str
              g_mmb_routed_exact_census[dev].mxfp4_gemm_big.fetch_add(1, std::memory_order_relaxed);
              g_mmb_routed_exact_census[dev].mxfp4_gemm_small.fetch_add(1, std::memory_order_relaxed);
          }
@@ -229,7 +229,7 @@ index fb69b4db2..649e76c24 100644
          }
      } else {
          if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
-@@ -8644,11 +8759,35 @@ void ggml_cuda_mul_mat_id_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor
+@@ -8643,11 +8758,35 @@ void ggml_cuda_mul_mat_id_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor
          if (nmx_act) cr.nmx_act_fused.fetch_add(1, std::memory_order_relaxed);
      }
  
@@ -266,7 +266,7 @@ index fb69b4db2..649e76c24 100644
  #endif
      ggml_cuda_pool_alloc<int32_t> ids_src1(ctx.pool(), n_rows);
      ggml_cuda_pool_alloc<int32_t> ids_dst(ctx.pool(), n_rows);
-@@ -8663,16 +8802,49 @@ void ggml_cuda_mul_mat_id_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor
+@@ -8662,16 +8801,49 @@ void ggml_cuda_mul_mat_id_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor
      // unwritten (a NaN on a skipped output row; test-backend-ops MUL_MAT_ID skip=1).
      ggml_tensor * out_t = nmx_act ? act_dst : dst;
      ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec.get(), bounds.get(),
@@ -319,7 +319,7 @@ index fb69b4db2..649e76c24 100644
  
      const uint8_t * W = (const uint8_t *) src0->data; float * D = (float *) out_t->data; const size_t eb = (size_t) src0->nb[2];
      uint16_t * Dh = (!nmx_act && mmb_down16_flag() && ggml_cuda_mmb_is_bf16_only(dst)) ? (uint16_t *) dst->data : nullptr;
-@@ -8682,9 +8854,10 @@ void ggml_cuda_mul_mat_id_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor
+@@ -8681,9 +8853,10 @@ void ggml_cuda_mul_mat_id_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor
      if (l1_prs != nullptr && !moe_cache_get_prefill_l1(src0, dev, &l1_arena, &l1_prs, &l1_slots, nullptr, /*count_hit=*/false)) {
          l1_arena = nullptr; l1_prs = nullptr; l1_slots = 0;
      }
@@ -332,7 +332,7 @@ index fb69b4db2..649e76c24 100644
      CUDA_CHECK(cudaGetLastError());
  #endif
  }
-@@ -9362,13 +9535,14 @@ void ggml_cuda_mmb_fp8_log_census(int device) {
+@@ -9361,13 +9534,14 @@ void ggml_cuda_mmb_fp8_log_census(int device) {
                      "NEMOCHONK_MXFP4_EXPERT_CENSUS dev=%d mode=%d path=exact_int8_wmma "
                      "weights=mxfp4_packed_lds_int8 act=q8_1_per32 calls=%llu tokens=%llu slots=%llu "
                      "experts=%llu avg_rows_per_expert=%.2f big_launches=%llu small_launches=%llu "
