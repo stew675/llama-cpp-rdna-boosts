@@ -3111,3 +3111,59 @@ pins the default-off inertness, the opt-in mechanism/census, the auto-oracle sta
 The r648 hardening also adds `-lv 4` census counters (`graph_invalidations=...`,
 `l2_fence_fallbacks=...`, `gpu_fallbacks=...`) and logs `moe_cpu_pool: dev N oracle ...` / `graph
 invalidated (...)` lines; those are diagnostics only and need no knob.
+
+## 70. NemoChonk prefill promotion — default-on kill switches, A/B arms and retained censuses (blocks `0000`/`0004`/`0005`/`0006`/`0007`/`0010`/`0012`/`0016`, r656)
+
+The NemoChonk prefill campaign subset promoted from `wip/nemochonk-prefill/` into `v20-9c6a37dab-r656` ships
+**default ON behind named `FEATURE=0` kill switches** (a feature is on when the variable is unset/empty/non-zero;
+`0` restores the pre-promotion path).  No switch is needed to run the delivery; `LLAMA_NEMOCHONK_SPARSE_ATTN=0`
+(with `LLAMA_NEMOCHONK_FILTERED_INDEXER=0`) restores the pre-promotion dense attention/indexer family (the
+`family-switch` numeric row `r656-nemochonk-sparse-attn`, `GREEDY-PURITY.md` §132), and every other promoted
+mechanism is bit-identical (`exact`, 0.000000 / 100.000 %).  The old WIP bitmask switches
+(`LLAMA_NEMOCHONK_SPARSE_TOPK`, `LLAMA_NEMOCHONK_INDEXER_TOPK`, `LLAMA_NEMOCHONK_STEP5`, `LLAMA_NEMOCHONK_STEP6`,
+`LLAMA_NEMOCHONK_MXFP4_EXPERT`) are retired and unread; some inline campaign comments still say "WIP/default off"
+but the shipped defaults are the ones in this table.  Retained diagnostics are listed after the kill switches.
+
+| variable | default | class | what it does |
+|---|---|---|---|
+| `LLAMA_NEMOCHONK_SPARSE_ATTN` | unset / `1` = on | **kill-switch** | `0` restores the pre-promotion dense attention path for NemoChonk DSA/MQA layers instead of the direct sparse top-k attention path (block `0004`/`0012`).  Family switch: dense greedy text differs on a near-tie (`113 chars sha=08925572e725` vs sparse `117 chars sha=77e8cc853f26`).  `LLAMA_NEMOCHONK_FILTERED_INDEXER=0` restores the dense indexer score path too. |
+| `LLAMA_NEMOCHONK_FILTERED_INDEXER` | unset / `1` = on | **kill-switch** | `0` restores the pre-promotion dense lightning-indexer path (full score rows) instead of the filtered/streamed indexer + exact top-k op (blocks `0010`/`0012`). |
+| `LLAMA_NEMOCHONK_STEP3` | unset / `3` = on | **kill-switch** | `0` disables the NemoChonk prompt-pass staging fixes (block `0012` scheduler: stage-first decision, per-pass staging/gather selection, tail chunk gather).  Any non-zero value (or unset) keeps mode 3.  Census line under `LLAMA_NEMOCHONK_STEP3_CENSUS=1`. |
+| `GGML_CUDA_MMB_ROUTED_RDNA4` | unset / `1` = on | **kill-switch** | `0` restores stock routed MMQ for MXFP4 on RDNA4; the default runs the exact grouped INT8-WMMA routed-expert path with tail-aware tiling (`BN=128/96/64/32`, block `0006`).  Census under `LLAMA_NEMOCHONK_MXFP4_EXPERT_CENSUS=1`. |
+| `GGML_CUDA_FUSE_GDN_FRONT_PREFILL` | unset / `1` = on | **kill-switch** | `0` disables the NemoChonk GDN front fold at prefill widths (block `0016` matcher over the `0005` front kernels).  Census under `LLAMA_NEMOCHONK_STEP5_CENSUS=1` (`gdn_front_fold`). |
+| `GGML_CUDA_GDN_QKV_DIRECT` | unset / `1` = on | **kill-switch** | `0` disables the q/k/v direct-store concat fusion at prefill widths (block `0016`).  Census under `LLAMA_NEMOCHONK_STEP5_CENSUS=1` (`qkv_direct_store`). |
+| `GGML_CUDA_MMB_ACT_Q8_XSPLIT` | unset / `1` = on | **kill-switch** | `0` disables the cross-split routed-activation Q8_1 cache hand-off (the up+activation split producer writes the Q8_1 cache the next split's down `MUL_MAT_ID` consumes; block `0006`/`0016`).  Census under `LLAMA_NEMOCHONK_STEP6_CENSUS=1` (`act_q8_xsplit`). |
+| `LLAMA_NEMOCHONK_INDEXER_MASK_SKIP` | unset / `1` = on | **kill-switch** | `0` disables the indexer masked-key skip (whole 64-key tiles whose mask is `-INFINITY` are skipped; block `0010`).  Census under `LLAMA_NEMOCHONK_INDEXER_TOPK_CENSUS=1` (`mask_skipped=...`). |
+| `GGML_CUDA_GDN_FRONT_128T` | unset / `1` = on | **kill-switch** | `0` restores the 256-thread `nc_gdn_front_kernel<256>` front form; the default runs the 128-thread `nc_gdn_front_kernel<128>` form at `ncols == 128 && nh*r <= 128` (same four-warp reduction order, block `0007`/`0016`).  Census `NEMOCHONK_STEP6 gdn_front_b128 ... nthreads=128` under `LLAMA_NEMOCHONK_STEP6_CENSUS=1`. |
+| `GGML_CUDA_FUSE_HC_PREFILL_NORM` | unset / `1` = on | **kill-switch** | `0` disables the NemoChonk prefill hyper-connection read/write + RMS_NORM + BF16 src1 fusion (block `0007`).  Census `NEMOCHONK_STEP6_PREFILL_NORM ...` under `LLAMA_NEMOCHONK_STEP6_CENSUS=1`. |
+| `LLAMA_NEMOCHONK_DERIVED_MASK` | unset / `1` = on | **kill-switch** | `0` restores the packed dense `[n_kv, T]` kq mask (and the pre-promotion host compute-buffer margin): the default uses the derived causal kq visibility state for the indexer top-k, sparse union/membership and FA, and adds the 2 % host compute-buffer margin (blocks `0012`/`0016`).  Census `sparse FA census ... mask=0.0 MiB derived=1` vs off `mask=131.9 MiB derived=0`. |
+| `LLAMA_NEMOCHONK_INDEXER_FILTER_OPT` | unset / `1` = on | **kill-switch** | `0` disables both STEP 6 bits 4+5: the indexer filter K-tile bound from the derived visibility window and the once-per-call `half2` pre-dequant of the indexer K cache (block `0010`).  Census `filter_opt ktile_bound=1 ... k_half_predequant=1`. |
+| `GGML_SCHED_SPLIT_AFTER_DOWN` | unset / `1` = on | **kill-switch** | `0` disables the split-after-down staging prefetch (a prefill routed host-weight down projection closes its scheduler split right after the op so the next down-table fill overlaps the tail; block `0012`).  `-lv 4` line `split-after-down prefetch: 28 down-table split(s) closed after the routed op; graph has 86 splits`. |
+| `GGML_CUDA_RMS_NORM_NARROW` | unset / `1` = on | **kill-switch** | `0` disables the one-warp narrow RDNA4 `rms_norm_f32<32,4,false>` for `ncols <= 128` (block `0007`). |
+| `GGML_CUDA_GDN_SCAN_BV32` | unset / `1` = on | **kill-switch** | `0` restores the previous scan width; the default launches the RDNA4 BF16 chunked-GDN scan templated with `BV=32` when the real value width is 64 (`v_valid` rectangular form, block `0005`).  Census `NEMOCHONK_STEP6 gdn_scan_bv32 nv=64 S_v=128 blocks=48 threads=256`. |
+| `GGML_CUDA_GDN_TAIL_PREFILL` | unset / `1` = on | **kill-switch** | `0` disables the NemoChonk GDN prefill tail fusion (block `0007` `nc_gdn_tail_prefill_kernel`).  Census `NEMOCHONK_STEP6_TAIL_PREFILL dev=0 calls=... bf16_writes=...`. |
+| `GGML_CUDA_GDN_KKT_STAGE_K` | unset / `1` = on | **kill-switch** | `0` disables staging the KKT gram kernel's K rows in BF16 LDS (block `0005`).  Census `NEMOCHONK_STEP6 kkt_stage_k hg=1 H=24 ...`. |
+| `GGML_CUDA_FFN_ACT_BF16_PRODUCER` | unset / `1` = on | **kill-switch** | `0` disables the `ffn_act_f32` RNE BF16 producer copy into `bf16_src1_cache` when feeding a dense BF16 GEMM (block `0016`).  Census `NEMOCHONK_STEP6 ffn_act_bf16 k=24576`. |
+| `GGML_CUDA_GDN_CONV_FRONT_FUSE` | unset / `1` = on | **kill-switch** | `0` restores the direct GDN prefill conv + separate front kernels; the default runs the fused `nc_gdn_conv_front_{qk,v}_kernel` pair and never writes the 67.6 KB/token F32 `mixed` conv+silu output (block `0005`, held `x_root` alloc deps).  Census `NEMOCHONK_STEP6 conv_front_fused C=16896 T=8188 ...`. |
+
+Retained campaign diagnostics and censuses (never needed to run the delivery; the census lines are `-lv 4` INFO
+and several sync per call/row so they are not timing arms):
+
+| variable | default | class | what it does |
+|---|---|---|---|
+| `LLAMA_NEMOCHONK_SPARSE_TOPK_CENSUS` | unset | census | Presence/`1` prints the sparse FA census once per shape including union-row stats (`sparse FA census: n_kv=... n_tokens=... union_total=... union_mean=... mask=... derived=...`).  Also printed (without union stats) when `LLAMA_NEMOCHONK_STEP6_CENSUS` asks for it. |
+| `LLAMA_NEMOCHONK_INDEXER_TOPK_CENSUS` | unset | census | Presence/`1` prints the filtered indexer per-call census (`indexer-topk census: n_kv=... rows=... cand_mean/max... mask_skipped=...` and `filter_opt ...`), synchronising the stream. |
+| `LLAMA_NEMOCHONK_INDEXER_TOPK_FALLBACK` | unset | test hook | Presence/`1` forces the dense full-score fallback path inside `ggml_cuda_lightning_indexer_topk`, the non-vacuity control that shows the filtered path really changed (`stats.forced`).  Never a timing arm. |
+| `LLAMA_NEMOCHONK_INDEXER_TOPK_DEBUG` | unset | diagnostic | With the indexer census on, prints per-row candidate counts/flags for the debug window (bounded print count); syncs, never a timing arm. |
+| `LLAMA_NEMOCHONK_STEP3_CENSUS` | unset | census | Presence/`1` prints the per-pass staging decision/census (`STEP3 stage-first ...`, `STEP3 pass census: n_tok=... staged_tables=... host_bytes=... rows_per_expert=...`) and tail-gather lines. |
+| `LLAMA_NEMOCHONK_STEP5_CENSUS` | unset | census | Presence/`1` prints the GDN front-fold and qkv direct-store censuses (`NEMOCHONK_STEP5 gdn_front_fold ...`, `qkv_direct_store ...`, `gdn_rect_scan ...`). |
+| `LLAMA_NEMOCHONK_STEP6_CENSUS` | unset | census | Presence/`1` prints the STEP 6 aggregator (`NEMOCHONK_STEP6_CENSUS dev=.. mode=.. act_q8_xsplit=.. producers=.. consumers=.. buf=..`) and enables the STEP 6 feature censuses (`conv_front_fused`, `gdn_scan_bv32`, `kkt_stage_k`, `TAIL_PREFILL`, `PREFILL_NORM`, `ffn_act_bf16`, `gdn_front_b128`, `sparse FA census`). |
+| `LLAMA_NEMOCHONK_MXFP4_EXPERT_CENSUS` | unset | census | Presence/`1` prints the routed MXFP4 grouped-path census (`NEMOCHONK_MXFP4_EXPERT_CENSUS dev=.. mode=.. path=.. calls=.. tokens=.. slots=.. experts=.. tiling=tail_32_64_96_128`), absent when `GGML_CUDA_MMB_ROUTED_RDNA4=0`. |
+| `LLAMA_NEMOCHONK_MXFP4_EXPERT_DEBUG` | unset | diagnostic | Per-call row-count distribution (`NMX_ROWS ... buckets[...]`); `cudaStreamSynchronize` per call, never a timing arm. |
+| `LLAMA_NEMOCHONK_CONV_FRONT_DEBUG` | unset | diagnostic | Prints the first conv+front matcher decline reasons (device/stream, struct shape, deferred state gather, null data, output not COMPUTE, output overlaps input). |
+
+**Numeric policy.**  `scripts/numeric-defaults.tsv` carries one `family-switch` row (`r656-nemochonk-sparse-attn`,
+base PPL 6.5213, control PPL 6.5258, candidate 0.000589 / 98.852 %, same-kernel ub4096 control 0.000558 / 98.999 %,
+`GREEDY-PURITY.md` §132/§46) and 17 `exact` rows, one per remaining promoted default-on mechanism.
+**Gate evidence:** `wip/nemochonk-prefill/MEASUREMENTS.md` §22-§23,
+`benchmarks/2026-12-26-nemochonk-prefill-promotion.md`, `WORKLOG.md` 261226.024.

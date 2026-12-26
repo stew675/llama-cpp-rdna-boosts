@@ -31,7 +31,7 @@ that layer plus whatever foundational infrastructure that feature needs.  Two co
 longer carries exactly the lines it carried between r383 and r438.  **The content is unchanged** -- the applied set's
 tree is byte-identical -- and each move is a decision row in [`FILE-SET-RETIREMENTS.tsv`](FILE-SET-RETIREMENTS.tsv)
 (124 rows for the r438 -> r439 transition, naming where every moved line went).  The rung syntax gate is
-`scripts/check-block-syntax.py` (ratchet **76**, was 422; the r629 re-base reads **74**) and the blocks' closure reads **9** inversions against a ratchet of 32.
+`scripts/check-block-syntax.py` (ratchet **76**, was 422; the r629 re-base read **74** and the r656 NemoChonk promotion re-cut reads **73**) and the blocks' closure reads **17** inversions against a ratchet of 32 (9 at r655; the r656 re-cut's ownership changes add 8 pre-existing delivery-name inversions, all listed by `scripts/check-block-closure.py`, none a new NemoChonk symbol -- ratchet left at 32 per policy).
 
 The blocks are applied in filename order: the 20 official `0000`-`0019`, then the temporary `0300`.  **There are
 no optional artifacts at r535** — `0100` was promoted to official block `0019` and archived at
@@ -52,6 +52,24 @@ equivalent is `git am patches/00[0-9][0-9]-*.patch patches/03[0-9][0-9]-*.patch`
 tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (the two-arm server is frozen in
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
+
+### 261226.024 amendment (r656, no external contribution): NemoChonk prefill campaign subset promoted from `wip/nemochonk-prefill/` — sparse attention, filtered indexer, RDNA4 MXFP4 grouped experts, GDN/STEP 6 folds, derived kq mask and staging fixes (`0000` + `0004` + `0005` + `0006` + `0007` + `0010` + `0012` + `0016`)
+
+**What it carries.**  The maintainer-approved promotion of the validated NemoChonk prefill campaign subset (STEP 1-6 bits 0-12 + the derived causal kq mask; the refuted STEP 4 bits 2/3 and STEP 5 bit 1 are NOT promoted; the campaign stays OPEN).  No new block, no renumbering, no new CLI option and no `TODO.md` change; the feature code is folded into the existing LAYER blocks by line ownership, and the promoted chain is 21 proper commits from `9c6a37dab` (final tree `a597a4b88d26eccda3db9ce0f240b45127350ee9`, derived tip `73de104ef`, release `v20-9c6a37dab-r656`):
+* **block `0000`** — shared op/interface layer: `GGML_OP_LIGHTNING_INDEXER_TOPK` in `ggml.h`, the delivery-only declarations moved to `ggml-ext.h` (`ggml_flash_attn_ext_set_sparse_topk`, `ggml_lightning_indexer_top_k`, `ggml_lightning_indexer_top_k_set_config`, `ggml_lightning_indexer_top_k_add_kq_derived` and the `GGML_FA_EXT_SRC_SPARSE_TOPK` / `GGML_IDX_TOPK_SRC_KQ_DERIVED_*` slots), `ggml.c` op/params plumbing, RPC protocol patch version 13 / assert 111, CPU dispatch entry, Meta split handler for the new op, and the `test-backend-ops` op count 111 / group mapping.
+* **block `0004`** — the FA family carries the direct sparse top-k attention path (`ggml_cuda_flash_attn_ext_sparse_from_topk` in `fattn.cu`, `fattn-common.cuh`, `fattn-mma-f16.cuh`), the sparse FA census, and the MQA sparse op test case.
+* **block `0005`** — the GDN family carries the fused NemoChonk prefill conv + front kernels/matcher (`gdn-conv.cu`/`gdn-conv.cuh`, `nc_gdn_conv_front_{qk,v}_kernel`, alloc deps holding `x_root`/state/gate through the gate PAD), the `BV=32` rectangular BF16 chunked-GDN scan and the KKT K-row LDS staging (`gated_delta_net_chunked_bf16.cu`).
+* **block `0006`** — the MoE family carries the RDNA4 exact MXFP4 grouped routed-expert path with tail-aware tiling (`mmb.cu`/`mmb.cuh`: `BN=128/96/64/32`, `GGML_CUDA_MMB_ROUTED_RDNA4=0` restores stock routed MMQ), the cross-split routed-activation Q8_1 producer/consumer cache and the `ggml_cuda_nemochonk_step6_mode()` helper naming every default-on STEP 6 kill switch.
+* **block `0007`** — the small-kernels block carries the prefill hc read/write + RMS_NORM + BF16 src1 fusion (`nmx_hc_read_norm_prefill_f32`), the 128-thread GDN front form (`unary.cu`), the narrow RDNA4 `rms_norm_f32` one-warp form, the GDN prefill tail fusion (`norm.cu`) and the top-k helper changes.
+* **block `0010`** — the indexer family carries the new `lightning-indexer-topk.cu`/`.cuh` filtered/streamed indexer + exact top-k op (candidate/sample/bound/top-k, masked-key skip, K-tile bound, once-per-call half2 pre-dequant, exact top-k tie rule), its CPU reference/op dispatch (`ggml-cpu/ops.cpp`/`ggml-cpu.c`), and the NemoChonk model wiring of the filtered-indexer switch.
+* **block `0012`** — the model/loader/graph/context seams carry the `LLAMA_NEMOCHONK_SPARSE_ATTN` / `LLAMA_NEMOCHONK_FILTERED_INDEXER` switches and defaults, the `LLAMA_NEMOCHONK_DERIVED_MASK` derived causal kq visibility state (`cell_pos`/`tok_lo`/`tok_hi`) and its 2 % host compute-buffer margin, the `LLAMA_NEMOCHONK_STEP3` staging fixes, and `GGML_SCHED_SPLIT_AFTER_DOWN` in the scheduler split pass.
+* **block `0016`** — the server/fusion block carries the prefill GDN front fold, the q|k|v direct-store concat matcher, the `ffn_act_f32` BF16 producer copy and the shared-mode fuse lines.
+
+**Defaults and numeric policy.**  Every promoted beneficial mechanism is **default ON** behind its own named `FEATURE=0` kill switch (`DIAGNOSTIC.md` §70; `ENVIRONMENT.md` §70 pointer): `LLAMA_NEMOCHONK_SPARSE_ATTN`, `LLAMA_NEMOCHONK_FILTERED_INDEXER`, `LLAMA_NEMOCHONK_STEP3`, `GGML_CUDA_MMB_ROUTED_RDNA4`, `GGML_CUDA_FUSE_GDN_FRONT_PREFILL`, `GGML_CUDA_GDN_QKV_DIRECT`, `GGML_CUDA_MMB_ACT_Q8_XSPLIT`, `LLAMA_NEMOCHONK_INDEXER_MASK_SKIP`, `GGML_CUDA_GDN_FRONT_128T`, `GGML_CUDA_FUSE_HC_PREFILL_NORM`, `LLAMA_NEMOCHONK_DERIVED_MASK`, `LLAMA_NEMOCHONK_INDEXER_FILTER_OPT`, `GGML_SCHED_SPLIT_AFTER_DOWN`, `GGML_CUDA_RMS_NORM_NARROW`, `GGML_CUDA_GDN_SCAN_BV32`, `GGML_CUDA_GDN_TAIL_PREFILL`, `GGML_CUDA_GDN_KKT_STAGE_K`, `GGML_CUDA_FFN_ACT_BF16_PRODUCER`, `GGML_CUDA_GDN_CONV_FRONT_FUSE`.  The sparse-attention/filtered-indexer path is the one `family-switch` (`scripts/numeric-defaults.tsv` row `r656-nemochonk-sparse-attn`, `GREEDY-PURITY.md` §132/§46: confident 8K point base PPL 6.5213, control PPL 6.5258, candidate 0.000589 / 98.852 %, ub4096 control 0.000558 / 98.999 %, PASS; 32K KLD vs dense r646 base 0.000570 / 98.968 %, base PPL 6.2072); every other promoted mechanism is an `exact` row (0.000000 / 100.000 % or a bit-identical 8K kill-switch text arm, all `117 chars sha=77e8cc853f26`; the dense fallback reads `113 chars sha=08925572e725`).  The retained campaign censuses/diagnostics are catalogued in `DIAGNOSTIC.md` §70.  Old WIP bitmask names are retired/unread.
+
+**Re-cut facts.**  `patches/FILE-SET-RETIREMENTS.tsv` gains 4 rows scoped to `v20-9c6a37dab-r655`: three `env` LOSS rows for block `0012` (`LLAMA_GRAPH_REUSE_DISABLE`, `LLAMA_KV_ROWS_DISABLE`, `LLAMA_MOE_RANDOM_ROUTING` are retained upstream base context lines, not lost) and one `file` SHRUNK row for block `0003` `ggml/src/ggml-cuda/ggml-cuda.cu` (line ownership re-derived by the re-cut, block `0003` adds 8 lines where it previously added 26, same final content).  Block closure reads 17 within ratchet 32 (8 pre-existing delivery-name inversions from line-ownership shifts: `GGML_ENV_STR` in `0000`<-`0001` x2, `sched_pipe_choose_bufs` `0000`<-`0019`, `batch_has_pos_2d` `0000`<-`0001`, `ggml_backend_dev_implements_kq_derived` `0000`<-`0013`, `ggml_backend_dev_moe_cache_preflight` `0008`<-`0013`, `ggml_cuda_low_free_warn` `0012`<-`0015`; no new NemoChonk symbol is an inversion and the ratchet is NOT raised); block syntax 73 within 76; hub-header churn OK (5 hub headers carry real code changes, declarations moved to `ggml-ext.h`).  Cross-backend consistency included: CPU reference `ggml_compute_forward_lightning_indexer_topk`, RPC protocol 13/assert 111, Meta split handler, `test-backend-ops` count/group, and `ggml-ext.h` includes in CPU/CUDA files.
+
+**Evidence (tree `a597a4b88d26eccda3db9ce0f240b45127350ee9`, derived tip `73de104ef`, release `v20-9c6a37dab-r656`).**  `scripts/validate-set.sh` PASS (strict 21/21, tree match, closure 17 within 32, block syntax 73 within 76, rung 0 unexplained / 4 allowed rows, hub churn OK, credit 0 debt, numeric register 62 rows); `check-gen-docs.sh` PASS; `check-credit.sh` PASS; `check-rung-file-sets.py` PASS; `check-block-syntax.py` 73; `check-block-closure.py` 17; `check-hub-header-churn.py` OK; `check-offline-tests.sh` PASS (see `WORKLOG.md` 261226.024 for the run record); pinned 8K greedy text `117 chars sha=77e8cc853f26`, production-default 8K `110 chars sha=c9756d944848`; 8K/32K final-token logits vs §22 dumps `mean_KLD=0.000000 same_top1=True maxabs=0.000000`; 32K prefill-logit KLD `0.000570 / 98.968 % PASS` vs r646 base; family-switch 8K gate PASS (`0.000589 / 98.852 %`, control `0.000558 / 98.999 %`); MTP 8K plain == draft-mtp `77e8cc853f26`; `test-recurrent-state-depth` PASS (`total failures = 0`); 299K pinned `sched_reserve` ROCm0 compute buffer `4420.72 MiB` (+580.8 MiB held `x_root` from the conv+front alloc deps) + ROCm_Host `491.09 MiB`, auto-cache floor `8225.3 MiB`, final arena `17502.6 MiB` > floor, prompt eval `1222.9 tok/s` vs baseline `1116.79` (+9.5 %); decode `-n 1024` `47.04/47.08 tok/s` unchanged; shipping-default `llama-bench` 32K `4588.58 ± 13.27`, 64K `3941.25`, 131K `3216.28` tok/s (single-run session sanity, consistent with §22's 4511.5 / 3976.6 / 3302.0 within run-to-run spread); all 19 promoted kill switches individually restore the anchor (exact ones `77e8cc853f26`, sparse off `08925572e725`) and the all-off census run prints zero promoted census lines; key censuses fire on the default (`conv_front_fused`, `sparse FA ... mask=0.0 MiB derived=1`, `gdn_scan_bv32`, `kkt_stage_k`, `TAIL_PREFILL`, `ffn_act_bf16`, `PREFILL_NORM`, `gdn_front_b128`, `filter_opt`, `split-after-down`, `STEP5 qkv_direct_store`, `STEP3 pass census`, `MXFP4_EXPERT tiling=tail_32_64_96_128`).  The unreachable refuted STEP 4 arms (compact-order `compact_x`/`row_map` path and fixed-tiling mode bit 16/32 branches; `ggml_cuda_nemochonk_mxfp4_expert_mode()` returns only 0/1) remain compiled in `mmb.cu`/`mmb.cuh` as historically documented dead code -- no env can reach them; removing them is deferred so the validated tree stays byte-identical.  Campaign record: `wip/nemochonk-prefill/README.md`, `HANDOVER.md`, `MEASUREMENTS.md` §23 (campaign stays OPEN for STEP 6 leftovers and STEP 7); `benchmarks/2026-12-26-nemochonk-prefill-promotion.md`; `WORKLOG.md` 261226.024; `INVARIANTS.md` r656; `GREEDY-PURITY.md` §132; `DIAGNOSTIC.md`/`ENVIRONMENT.md` §70; `scripts/numeric-defaults.tsv` rows `r656-nemochonk-*`; `CONTRIBUTORS.md` unchanged (independent internal work, no new external credit).
 
 ### 261226.022 amendment (r655, TODO #496): r621's dense k-quant, routed MXFP4 and FFN-activation optimizations extended to RDNA3_0 and RDNA4 (`0006` + `0012` + `0016`)
 
@@ -3928,6 +3946,8 @@ code (the purity rules behind it are `GREEDY-PURITY.md` §N); **Gate** is the ch
 
 ### `0000` — F0 · the foundational iface
 
+**r656 NemoChonk prefill promotion.**  Carries the shared interface for the promoted NemoChonk prefill subset: `GGML_OP_LIGHTNING_INDEXER_TOPK` (the one enum line kept in `ggml.h`), the delivery-only declarations/defines moved to `ggml-ext.h` (`ggml_flash_attn_ext_set_sparse_topk`, `ggml_lightning_indexer_top_k`, `_set_config`, `_add_kq_derived`, `GGML_FA_EXT_SRC_SPARSE_TOPK`, `GGML_IDX_TOPK_SRC_KQ_DERIVED_*`), the `ggml.c` op/params plumbing, RPC protocol patch version 13 / assert 111, the CPU dispatch entry and Meta split handler for the new op, and `test-backend-ops` `GGML_OP_COUNT == 111` / group mapping.  Details and evidence: 261226.024 amendment above.
+
 **r573 amendment (contributor PR #566, @zhq445078388).** Adds `ggml_backend_meta_stage_tensor_alloc_size()` and raises the `llama_context` slab transport unit headroom to 2048 B (with its log line) for quantized `MATRIX_ROW_PADDING` tails; see `INVARIANTS.md` r573.
 
 **r571 amendment (issue #571) -- delivery-only API declarations leave `ggml.h`; compile warnings fixed.**  The delivery-only constructors/setters moved verbatim to the four narrow headers `ggml-meta.h`, `ggml-ext.h`, `ggml-hc.h`, `ggml-qsa.h` (none included by `ggml.h`; added to `GGML_PUBLIC_HEADERS`), with call-site includes and warning fixes in `mm.cu`/`ggml.c`/`llama-context.cpp`/`test-backend-ops.cpp`/`test-llama-archs.cpp`.
@@ -4524,6 +4544,8 @@ the 256 x 8192 hc-up launch 20.7 -> 3.9 us on gfx1100, tg128 102.9 -> 112.8 (+9.
 **r525 (contributor PR #514, @zhq445078388): `ggml_cuda_ar_large_kernel` and its ring/wait/reduce helpers.**  The full-duplex large-tensor kernel body lands at this rung's complete add-kernel anchor; its dispatch is in block `0002`.  Fences precede the block barrier and the warp-leader broadcast uses the Wave64-safe `ggml_cuda_shfl`; `INVARIANTS.md` r525.
 
 ### `0004` — F3 · the FA family
+
+**r656 NemoChonk prefill promotion.**  Carries the direct sparse top-k attention path for NemoChonk DSA/MQA layers (`ggml_cuda_flash_attn_ext_sparse_from_topk` in `fattn.cu`, `fattn-common.cuh`, `fattn-mma-f16.cuh`), its `LLAMA_NEMOCHONK_SPARSE_TOPK_CENSUS` census and the head-256 MQA sparse op test case.  The default-on switch is `LLAMA_NEMOCHONK_SPARSE_ATTN` (kill switch `=0` restores dense attention; family-switch row `r656-nemochonk-sparse-attn`, `GREEDY-PURITY.md` §132).  Details and evidence: 261226.024 amendment above.
 *+19902 / −730 · 1152 files · absorbed r382 05 (80 %), 03 (2 %)*
 
 **r450 — the `VKQ_C` bound is `DVp`, and that is the `% 16 == 8` head defect (`TODO` #446, `DECISIONS.md` D209).**  The
@@ -4670,6 +4692,8 @@ and **25/25** under `GGML_CUDA_QSA3=0`, so the eight packed cases really ran.  `
 **r527 (contributor PR #520, @zhq445078388):** the mixed-K/V FA host-stage query and band predicate recognise a compiled mixed pair.  `ggml_cuda_fattn_kv_pair_native_host()` returns true for a compiled K=q8_0 / V=q4_0|q5_1 pair (no F16 staging arena reserved by `--fit`), and `ggml_cuda_fattn_band_wmma_applies()` carries the compiled-pair guard matching `ggml_cuda_flash_attn_ext_supported()`; the scratch-allocation half is in block `0016`.  `INVARIANTS.md` r527.
 
 ### `0005` — F3 · the GDN family
+
+**r656 NemoChonk prefill promotion.**  Carries the fused NemoChonk prefill GDN conv + front kernels and matcher (`gdn-conv.cu`/`gdn-conv.cuh`: `nc_gdn_conv_front_{qk,v}_kernel`, the compute-time span-overlap check and the alloc deps that hold `x_root`/state/gate until the gate PAD; kill switch `GGML_CUDA_GDN_CONV_FRONT_FUSE=0`), the `BV=32` rectangular BF16 chunked-GDN scan (`GGML_CUDA_GDN_SCAN_BV32=0`) and the KKT K-row LDS staging (`GGML_CUDA_GDN_KKT_STAGE_K=0`) in `gated_delta_net_chunked_bf16.cu`.  Exact rows `r656-nemochonk-gdn-conv-front` / `-gdn-scan-bv32` / `-gdn-kkt-stage-k`; details and evidence: 261226.024 amendment above.
 *+4260 / −19 · 19 files · absorbed r382 03 (84 %), 12 (6 %)*
 
 | lines | file | what it is |
@@ -4720,6 +4744,8 @@ dropped**: it measured at ~6 % of this kernel's gain (~0.06 % of a prefill) and 
 **Credit** [@overdoingism](https://github.com/overdoingism) — PR #480 (the wave-form prefill kernel), `register`.
 
 ### `0006` — F3 · the MoE family
+
+**r656 NemoChonk prefill promotion.**  Carries the RDNA4 exact MXFP4 grouped routed-expert path with tail-aware tiling (`mmb.cu`/`mmb.cuh`: `mmb_build_desc_tail`, `mmb_routed_exact_gemm_kernel` BN=128/96/64/32, `GGML_CUDA_MMB_ROUTED_RDNA4=0` restores stock routed MMQ on RDNA4; census `NEMOCHONK_MXFP4_EXPERT_CENSUS`), the cross-split routed-activation Q8_1 producer/consumer cache (`GGML_CUDA_MMB_ACT_Q8_XSPLIT=0`), and the `ggml_cuda_nemochonk_step6_mode()` helper that maps each default-on STEP 6 kill switch to its bit.  Exact rows `r656-nemochonk-mxfp4-rdna4` / `-act-q8-xsplit`; the unreachable refuted STEP 4 compact/fixed-tiling dead code remains compiled and documented as unreachable.  Details and evidence: 261226.024 amendment above.
 *+5171 / −71 · 23 files · absorbed r382 06 (78 %), 08 (9 %)*
 
 | lines | file | what it is |
@@ -4911,6 +4937,8 @@ down epilogue's rounding), @noctrex (the RDNA3_0 routed stand-down, issue #385).
 description.
 
 ### `0007` — F3 · the small kernels
+
+**r656 NemoChonk prefill promotion.**  Carries the prefill hyper-connection read/write + RMS_NORM + BF16 src1 fusion (`nmx_hc_read_norm_prefill_f32`, kill switch `GGML_CUDA_FUSE_HC_PREFILL_NORM=0`), the 128-thread GDN front form in `unary.cu` (`GGML_CUDA_GDN_FRONT_128T=0` restores the 256-thread form), the narrow RDNA4 `rms_norm_f32` one-warp form (`GGML_CUDA_RMS_NORM_NARROW=0`), the prefill GDN tail fusion (`nc_gdn_tail_prefill_kernel` in `norm.cu`, `GGML_CUDA_GDN_TAIL_PREFILL=0`) and the top-k helper changes.  Exact rows `r656-nemochonk-hc-prefill-norm` / `-gdn-front-128t` / `-rms-narrow` / `-gdn-tail-prefill`; details and evidence: 261226.024 amendment above.
 
 **r573 amendment (contributor PR #566, @zhq445078388).** `stage_gather` requests the ring slot as `total + tail_zero` so a quantized device slice's `MATRIX_ROW_PADDING` tail fits.
 
@@ -5139,6 +5167,8 @@ non-TQ neutrality hash) plus `gate-lora-fusion.sh` and `gate-prefill-logits.sh` 
 **Credit** @overdoingism — `author`.
 
 ### `0010` — F3 · the qwen4exp family
+
+**r656 NemoChonk prefill promotion.**  Carries the new `ggml/src/ggml-cuda/lightning-indexer-topk.cu`/`.cuh`: the filtered/streamed lightning indexer + exact top-k op (`ggml_cuda_lightning_indexer_topk` / `_supported`, `li_topk_filter_kernel`, candidate/sample/bound/top-k, masked-key skip under `LLAMA_NEMOCHONK_INDEXER_MASK_SKIP=0`, K-tile bound + half2 pre-dequant under `LLAMA_NEMOCHONK_INDEXER_FILTER_OPT=0`, exact top-k tie rule), its CPU reference and dispatch (`ggml-cpu/ops.cpp`/`ggml-cpu.c`), and the NemoChonk model wiring of `LLAMA_NEMOCHONK_FILTERED_INDEXER`.  Exact rows `r656-nemochonk-indexer-mask-skip` / `-indexer-filter-opt` (the filtered-indexer family itself is part of the `r656-nemochonk-sparse-attn` family-switch row).  Details and evidence: 261226.024 amendment above.
 *+5973 / −69 · 16 files · absorbed r382 11 (43 %), 12 (26 %)*
 
 | lines | file | what it is |
@@ -5419,6 +5449,8 @@ GDN launch produces (`ggml_cuda_gdn_ng_arm` / `_skip`) and accepts the merged qk
 `DIAGNOSTIC.md` §49.
 
 ### `0012` — F5 · the model/loader/graph/context seams
+
+**r656 NemoChonk prefill promotion.**  Carries the promoted NemoChonk switches/defaults (`LLAMA_NEMOCHONK_SPARSE_ATTN`, `LLAMA_NEMOCHONK_FILTERED_INDEXER`, `LLAMA_NEMOCHONK_STEP3`, `LLAMA_NEMOCHONK_DERIVED_MASK`), the derived causal kq visibility state (`cell_pos`/`tok_lo`/`tok_hi`) and its 2 % host compute-buffer margin, the prompt-pass STEP 3 staging fixes in the scheduler (`LLAMA_NEMOCHONK_STEP3_CENSUS`), and `GGML_SCHED_SPLIT_AFTER_DOWN` closing a prefill split after a routed host-weight down projection.  The sparse/filtered-indexer family is the `r656-nemochonk-sparse-attn` `family-switch`; the other rows are exact (`r656-nemochonk-step3-staging`, `-derived-kq-mask`, `-split-after-down`).  Details and evidence: 261226.024 amendment above.
 
 **r584 amendment (issue #592):** `llm_graph_input_kq_derived::can_reuse()` resolves the recorded subcache
 (MAIN/BASE/SWA) through iSWA, hybrid-iSWA and DSA-iSWA wrappers, so a derived-mask graph on an iSWA model reuses
@@ -6146,6 +6178,8 @@ since r436 the `devpool*` pair on a faked ceiling), `gate-host-pool.sh` (discret
 arithmetic and the kill switch's ordering, issue #435), @dolmario (the Windows/WDDM pool accounting, issue #439).
 
 ### `0016` — F6 · the server
+
+**r656 NemoChonk prefill promotion.**  Carries the prefill GDN front-fold matcher (`GGML_CUDA_FUSE_GDN_FRONT_PREFILL=0`), the q|k|v direct-store concat matcher (`GGML_CUDA_GDN_QKV_DIRECT=0`), the `ffn_act_f32` RNE BF16 producer copy into `bf16_src1_cache` (`GGML_CUDA_FFN_ACT_BF16_PRODUCER=0`), and the STEP 5/STEP 6 census lines in the fusion pass.  Exact rows `r656-nemochonk-gdn-front-prefill` / `-gdn-qkv-direct` / `-ffn-act-bf16`; details and evidence: 261226.024 amendment above.
 
 **r573 amendment (contributor PR #566, @zhq445078388).** `stage_chunk` carries `tail_zero` (`alloc_bytes - copy_bytes`) so the Meta transport zeroes a quantized slice's row-padding tail on the copy stream.
 

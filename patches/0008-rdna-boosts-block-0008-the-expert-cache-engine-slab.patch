@@ -1,4 +1,4 @@
-From dee69486ab5cd3302bc4244aad38f9c5c1851f94 Mon Sep 17 00:00:00 2001
+From 654602f62dd936cbf2cd2a7ac6b6e56a3fbe781c Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:49 -0600
 Subject: [PATCH 08/20] rdna-boosts: block 0008: the expert-cache engine: slab
@@ -24,13 +24,13 @@ Co-authored-by: yikuaier <445078388@qq.com>
  ggml/cmake/common.cmake                       |    1 +
  ggml/include/ggml-backend.h                   |   24 +
  ggml/src/ggml-backend-impl.h                  |   62 +
- ggml/src/ggml-backend-meta.cpp                |  163 +-
- ggml/src/ggml-backend.cpp                     |   24 +
+ ggml/src/ggml-backend-meta.cpp                |   32 +-
+ ggml/src/ggml-backend.cpp                     |   40 +
  ggml/src/ggml-cpu/ggml-cpu.cpp                |    9 +
  ggml/src/ggml-cuda/CMakeLists.txt             |    1 +
  ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh   |    1 +
  .../ggml-cuda/ggml-cuda-moe-cache-hooks.cu    |   21 +
- ggml/src/ggml-cuda/ggml-cuda.cu               |  302 +
+ ggml/src/ggml-cuda/ggml-cuda.cu               |  276 +
  ggml/src/ggml-cuda/gtt-expert-store.cu        |  538 ++
  ggml/src/ggml-cuda/gtt-expert-store.cuh       |   58 +
  ggml/src/ggml-cuda/mmvq-moe.cu                |    3 +
@@ -49,7 +49,7 @@ Co-authored-by: yikuaier <445078388@qq.com>
  tests/CMakeLists.txt                          |    1 +
  tests/test-moe-cache-plan.cpp                 | 1109 +++
  tools/llama-bench/llama-bench.cpp             |    1 +
- 28 files changed, 10591 insertions(+), 2 deletions(-)
+ 28 files changed, 10451 insertions(+), 1 deletion(-)
  create mode 100644 ggml/src/ggml-cuda/moe-arena-fit-plan.h
  create mode 100644 ggml/src/ggml-cuda/moe-expert-cache-plan.h
  create mode 100644 ggml/src/ggml-cuda/moe-glu-fuse.h
@@ -233,7 +233,7 @@ index f20caaaf4..44ffc887d 100644
  
          // block 0019 (two-lane-prefill): milliseconds between two event records (a first, b second),
 diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
-index fd5a25801..c6353fd12 100644
+index 22003f257..4b25cb8e9 100644
 --- a/ggml/src/ggml-backend-meta.cpp
 +++ b/ggml/src/ggml-backend-meta.cpp
 @@ -32,6 +32,9 @@
@@ -276,15 +276,7 @@ index fd5a25801..c6353fd12 100644
      /* .gtt_store_open                 = */ nullptr,
      /* .gtt_store_report               = */ nullptr,
      /* .gtt_store_lockable             = */ nullptr,
-@@ -414,7 +422,6 @@ size_t ggml_backend_meta_dev_n_devs(ggml_backend_dev_t meta_dev) {
-     return meta_dev_ctx->simple_devs.size();
- }
- 
--static ggml_backend_dev_t ggml_backend_meta_dev_simple_dev(ggml_backend_dev_t meta_dev, size_t index) {
- ggml_backend_dev_t ggml_backend_meta_dev_simple_dev(ggml_backend_dev_t meta_dev, size_t index) {
-     GGML_ASSERT(ggml_backend_dev_is_meta(meta_dev));
-     const ggml_backend_meta_device_context * meta_dev_ctx = (const ggml_backend_meta_device_context *) meta_dev->context;
-@@ -1194,12 +1201,19 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+@@ -1193,12 +1201,19 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
          // consumed elementwise and carries its own value on the backend that produced it, so an elementwise
          // op simply follows the other operand's split.
          if (src_ss[0].axis >= 0 && src_ss[0].axis < GGML_MAX_DIMS &&
@@ -305,182 +297,7 @@ index fd5a25801..c6353fd12 100644
          if (src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_PER_DEVICE && tensor->src[0] != nullptr &&
                  ggml_can_repeat(tensor->src[1], tensor->src[0])) {
              return src_ss[0];
-@@ -3431,17 +3445,91 @@ struct ggml_backend_meta_context {
-     std::string                 name;
-     std::vector<backend_config> backend_configs;
-     ggml_context_ptr            ctx;
-+    // Stable metadata-only per-device descriptors for collapsed host expert masters.  Keyed by the host
-+    // master pointer; the descriptor POINTER must not change across Meta graph rebuilds, because the
-+    // per-device graph-capture property compare includes the child node's `src[]` pointer identity.
-+    std::unordered_map<const ggml_tensor *, std::vector<ggml_tensor *>> ns_desc_cache;
-+    std::vector<std::unique_ptr<ggml_tensor>>                           ns_desc_storage;
-+    // Cached tensor-split geometry of every collapsed host master (the model callback is regex-heavy; the
-+    // scheduler re-asks the no-split hook before EVERY compute, so deriving it per token is far too costly).
-+    std::unordered_map<const ggml_tensor *, std::vector<ggml_backend_meta_moe_geom>> ns_geom_cache;
-     std::vector<ggml_cgraph *>  cgraphs_aux;
-     std::vector<ggml_tensor *>  nodes_aux;
-+    // ALL_GATHER collectives: the node to run after each subgraph (or -1) and the scratch destination
-+    // views the copies write through, one per (source device, destination device) pair
-+    std::vector<int>            gather_nodes;
-+    std::vector<ggml_tensor *>  gather_views;
-     size_t                      n_reduce_steps;
-     int                         max_nnodes    = 0;
-     size_t                      max_tmp_size  = 0;
-     size_t                      max_subgraphs = 0;
-     size_t                      n_subgraphs   = 0;
-     uint64_t                    uid           = 0;
-+    // the scheduler's eval-callback flag, stashed by graph_optimize and replayed into the child
-+    // backends' per-device marking pass (graph_compute) so a callback-split graph stands the F32
-+    // elision down exactly as the single-backend path does
-+    bool                        opt_has_eval_callback = false;
-+
-+    // Issue #308: a segmented (fused) tensor upload that took the ASYNC arm may have queued a zero guard
-+    // PAST the requested range (the `copy_experts` MMQ pad, see the comment on the arm below).  The loader's
-+    // chunked upload can then hand the NEXT chunk -- whose first bytes are real weight data -- to the
-+    // SYNCHRONOUS splice, and a synchronous write is not ordered against copies already queued on a device
-+    // stream: a late guard zeroes those bytes, so two loads of the same file produce different weights (each
-+    // load internally deterministic, the fingerprint differing between loads).  This flag means "an async
-+    // segmented upload may still be in flight on a model/weights buffer"; the synchronous arm drains it
-+    // first, which also restores the intended ordering (guard first, real bytes after).
-+    bool                        seg_upload_async_pending = false;
-+    size_t                      seg_upload_drain_count = 0;
-+
-+    // op-offload H2D staging for the tensor split (issue #50 WIP).  The scheduler's own staging path
-+    // assumes one destination and an event on the split backend's device; under -sm tensor one logical
-+    // upload is spliced across N devices and the split's consumers read the per-device "simple"
-+    // tensors, so the meta backend owns the lifecycle: `stage_input` lands each device's chunk in that
-+    // device's own ring on its auxiliary copy stream (overlapping the previous split's compute), and
-+    // `graph_compute` waits for those copies, points the simple tensors at the slots and frees them
-+    // once the child graphs are launched.
-+    struct stage_chunk {
-+        ggml_backend_t backend   = nullptr; // the simple backend that owns the slot
-+        size_t         device    = 0;
-+        void *         slot      = nullptr; // that backend's ring slot for this upload
-+        size_t         size      = 0;       // bytes per block (gather) or of the whole copy
-+        size_t         tail_zero = 0;       // backend row-padding tail to zero after payload (alloc - copy)
-+        size_t         src       = 0;       // offset into the host source (0 for a MIRRORED split)
-+        size_t         stride    = 0;       // host-source stride between blocks (gather only)
-+        size_t         n_copies  = 0;       // number of blocks to gather (0 = plain contiguous upload)
-+        void *         orig      = nullptr; // the simple tensor's data, restored after the launch
-+        bool           view      = false;   // the expert cache serves this slot in place (TODO #388)
-+    };
-+    struct stage_entry {
-+        ggml_tensor * tensor = nullptr;   // the split input (a tensor of this backend)
-+        ggml_tensor * master = nullptr;   // the host weight it was staged from (the cache's table key)
-+        int            slot   = 0;
-+        std::vector<stage_chunk> chunks;  // one per device that holds part of the upload
-+    };
-+    std::vector<stage_entry> stage_pending; // staged by `stage_input`, drained by `graph_compute`
-+    int   stage_slot_next = 0;
-+    int   stage_n_slots   = 3;              // the transport's buffer count, read from the devices (see the ctor)
-+    std::vector<std::vector<ggml_backend_event_t>> stage_done_ev; // [device][slot], upload complete
-+    std::vector<std::vector<ggml_backend_event_t>> stage_free_ev; // [device][slot], slot reusable
- 
-     void *                               comm_ctx       = nullptr;
-     ggml_backend_comm_allreduce_tensor_t comm_allreduce = nullptr;
-+    // sequence parallelism (TOKEN_SCATTER / token-axis ALL_GATHER); null = the generic paths in graph_compute
-+    ggml_backend_comm_reduce_scatter_tensor_t comm_reduce_scatter = nullptr;
-+    ggml_backend_comm_all_gather_tensor_t     comm_all_gather     = nullptr;
-+    // WDDM (Windows) only: submits every rank's queued launches before the caller can block on one of them.
-+    ggml_backend_comm_flush_t comm_flush                          = nullptr;
-+    // per subgraph: the TOKEN_SCATTER node whose reduce-scatter replaces the subgraph's all-reduce (or -1);
-+    // per subgraph: the node index to AllReduce at the end of the subgraph (or -1 if none / replaced by scatter);
-+    // per compute graph: delayed-PARTIAL intermediates and reduce-scatter sources that stay unreduced;
-+    // per node: 1 = that node is filled by a collective and left out of the per-device subgraphs
-+    std::vector<int>            scatter_nodes;
-+    std::vector<int>            reduce_nodes;
-+    std::vector<int>            unreduced_nodes;
-+    // sequence parallelism: executed-form totals of this backend and the set of forms already reported
-+    int64_t                     seqpar_exec_total[5] = { 0, 0, 0, 0, 0 };
-+    unsigned                    seqpar_forms_logged = 0;
-+    std::vector<char>           collective_node;
- 
-     ggml_backend_meta_context(ggml_backend_dev_t meta_dev, const char * params) {
-         const size_t n_devs = ggml_backend_meta_dev_n_devs(meta_dev);
-@@ -3461,12 +3549,54 @@ struct ggml_backend_meta_context {
-         }
-         name += ")";
- 
-+        // op-offload H2D staging (issue #50 WIP): the ring depth must be the SAME number the slab sizes the
-+        // transport region from, because a slot that does not fit makes the WHOLE input decline
-+        // (`ggml_backend_meta_stage_input` reserves every device's slot before it uploads anything, so a partial
-+        // ring is never used).  It is read from the devices this split wraps through the generic
-+        // `slab_stage_slots` hook -- the one number the scheduler's pipeline depth and the slab's region also
-+        // follow -- so the three cannot drift.  The staging path re-reads it per upload as well, because the
-+        // residency rule that can LOWER it runs after this backend exists.
-+        {
-+            stage_n_slots = 3;
-+            for (size_t j = 0; j < n_devs && j < simple_backends.size(); j++) {
-+                const int v = ggml_backend_meta_dev_bufs(simple_backends[j]);
-+                if (v > 0 && v < stage_n_slots) {
-+                    stage_n_slots = v;   // the minimum: every device stages into its own ring
-+                }
-+            }
-+            if (stage_n_slots < 1) {
-+                stage_n_slots = 1;
-+            }
-+            if (stage_n_slots > 16) {
-+                stage_n_slots = 16;
-+            }
-+            stage_done_ev.resize(n_devs);
-+            stage_free_ev.resize(n_devs);
-+            for (size_t j = 0; j < n_devs; j++) {
-+                stage_done_ev[j].resize(stage_n_slots, nullptr);
-+                stage_free_ev[j].resize(stage_n_slots, nullptr);
-+            }
-+        }
-+
-+        // The comm layer (an all-reduce / reduce-scatter domain) is supplied by ONE backend library, and it
-+        // decides whether it can serve THIS split.  A split whose devices come from several per-arch variant
-+        // libraries is served when that library can place every rank (it resolves a foreign rank through the
-+        // public device properties and runs the collective on a stream it owns) -- issue #453: the r453 cut
-+        // refused such a split outright and took the generic per-device path, which measured 16x slower than the
-+        // fat library it replaced, so a mixed pair lost the point of `-sm tensor`.  Anything the library cannot
-+        // serve (a non-HIP backend, a device it cannot address) makes the init return null, and then the generic
-+        // per-device all-reduce runs: correct, slow, and said so once.
-         if (n_devs > 1) {
-+            ggml_backend_reg_t comm_reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(simple_backends[0]));
-             ggml_backend_comm_init_t comm_init = (ggml_backend_comm_init_t) ggml_backend_reg_get_proc_address(
-                 ggml_backend_dev_backend_reg(ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_init");
-+                comm_reg, "ggml_backend_comm_init");
-             if (comm_init != nullptr) {
-                 comm_ctx = comm_init(simple_backends.data(), simple_backends.size());
-             }
-+            if (comm_ctx == nullptr) {
-+                GGML_LOG_INFO("%s: no comm domain for this %zu-device split -- the all-reduce uses the generic "
-+                              "per-device path\n", __func__, n_devs);
-             }
-         }
-         if (comm_ctx != nullptr) {
-@@ -3474,6 +3604,15 @@ struct ggml_backend_meta_context {
-                 ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
-                     ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_allreduce_tensor");
-             GGML_ASSERT(comm_allreduce != nullptr);
-+            comm_reduce_scatter = (ggml_backend_comm_reduce_scatter_tensor_t)
-+                ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
-+                    ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_reduce_scatter_tensor");
-+            comm_all_gather = (ggml_backend_comm_all_gather_tensor_t)
-+                ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
-+                    ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_all_gather_tensor");
-+            comm_flush = (ggml_backend_comm_flush_t)
-+                ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
-+                    ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_flush");
-         }
-     }
- 
-@@ -3484,6 +3623,11 @@ struct ggml_backend_meta_context {
-             GGML_ASSERT(comm_free != nullptr);
-             comm_free(comm_ctx);
-         }
-+        for (size_t j = 0; j < stage_done_ev.size(); j++) {
-+            for (size_t s = 0; s < stage_done_ev[j].size(); s++) {
-+                ggml_backend_event_free(stage_done_ev[j][s]);
-+                ggml_backend_event_free(stage_free_ev[j][s]);
-+            }
-         }
-         for (auto & bc : backend_configs) {
-             ggml_backend_free(bc.backend);
-@@ -4994,7 +5138,10 @@ static bool ggml_backend_meta_moe_cache_register(ggml_backend_t backend, const s
+@@ -5139,7 +5154,10 @@ static bool ggml_backend_meta_moe_cache_register(ggml_backend_t backend, const s
  static bool ggml_backend_meta_moe_cache_pending(ggml_backend_t backend) {
      const size_t n_backends = ggml_backend_meta_n_backends(backend);
          ggml_backend_t simple_backend = ggml_backend_meta_simple_backend(backend, j);
@@ -491,7 +308,7 @@ index fd5a25801..c6353fd12 100644
      return false;
  }
  
-@@ -5019,6 +5166,10 @@ static bool ggml_backend_meta_moe_cache_take_over(ggml_backend_t backend, const
+@@ -5164,6 +5182,10 @@ static bool ggml_backend_meta_moe_cache_take_over(ggml_backend_t backend, const
      bool all = true;
          ggml_backend_t simple_backend = ggml_backend_meta_simple_backend(backend, j);
          ggml_tensor *  simple_tensor  = ggml_backend_meta_buffer_simple_tensor(weight_cpy, j);
@@ -502,7 +319,7 @@ index fd5a25801..c6353fd12 100644
      return all;
  }
  
-@@ -5104,7 +5255,11 @@ static void ggml_backend_meta_moe_cache_residency(ggml_backend_t backend, int64_
+@@ -5249,7 +5271,11 @@ static void ggml_backend_meta_moe_cache_residency(ggml_backend_t backend, int64_
      if (gather_read != nullptr) { *gather_read = 0; }
      int64_t cov = 0, all = 0, rd = 0;
          ggml_backend_t simple = ggml_backend_meta_simple_backend(backend, j);
@@ -514,7 +331,7 @@ index fd5a25801..c6353fd12 100644
          cov += c;
          all += h;
          rd  += r;
-@@ -5243,14 +5398,18 @@ static const ggml_backend_i ggml_backend_meta_i = {
+@@ -5388,14 +5414,18 @@ static const ggml_backend_i ggml_backend_meta_i = {
      /* .stage_input             = */ ggml_backend_meta_stage_input,
      /* .graph_optimize          = */ ggml_backend_meta_graph_optimize,
      /* .moe_cache_update        = */ ggml_backend_meta_moe_cache_update,
@@ -534,66 +351,71 @@ index fd5a25801..c6353fd12 100644
  
  bool ggml_backend_is_meta(ggml_backend_t backend) {
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
-index d9034a48a..32c5b5b95 100644
+index fa71359d1..415e3bb8e 100644
 --- a/ggml/src/ggml-backend.cpp
 +++ b/ggml/src/ggml-backend.cpp
-@@ -284,7 +284,9 @@ bool ggml_backend_dev_moe_cache_preflight(ggml_backend_dev_t dev, size_t host_ex
+@@ -279,6 +279,9 @@ ggml_backend_dev_t ggml_backend_buft_get_device(ggml_backend_buffer_type_t buft)
      if (dev == nullptr || dev->iface.moe_cache_preflight == nullptr) {
          return false;   // backend has no MoE expert cache
      }
 +    return dev->iface.moe_cache_preflight(dev, host_expert_bytes, aux_reserve_bytes, max_host_table_bytes);
- }
++}
 +
  void ggml_backend_dev_moe_cache_set_reserve(ggml_backend_dev_t dev, size_t bytes) {
      // WIP r42 (TODO #42): see ggml_backend_dev_moe_cache_preflight.
      if (dev == nullptr || dev->iface.moe_cache_set_reserve == nullptr) {
-@@ -305,8 +307,11 @@ void ggml_backend_dev_moe_cache_forget(ggml_backend_dev_t dev) {
+@@ -297,6 +300,13 @@ void ggml_backend_dev_moe_cache_forget(ggml_backend_dev_t dev) {
+ 
+ // wip/host-expert-tier: the persisted per-expert heat prior, for the loader's pinned-master placement.
  // A backend that does not answer leaves `moe_heat_score` at -1, and the caller keeps its own tensor order.
- void ggml_backend_dev_moe_cache_set_host_pool_budget(ggml_backend_dev_t dev, size_t bytes, bool explicit_abs) {
-     if (dev == nullptr || dev->iface.moe_cache_set_host_pool_budget == nullptr) {
++void ggml_backend_dev_moe_cache_set_host_pool_budget(ggml_backend_dev_t dev, size_t bytes, bool explicit_abs) {
++    if (dev == nullptr || dev->iface.moe_cache_set_host_pool_budget == nullptr) {
 +        return;
-     }
++    }
 +    dev->iface.moe_cache_set_host_pool_budget(dev, bytes, explicit_abs);
- }
++}
 +
  void ggml_backend_dev_moe_heat_open(ggml_backend_dev_t dev, const char * model_path) {
      if (dev == nullptr || dev->iface.moe_heat_open == nullptr) {
          return;
-@@ -323,8 +328,12 @@ int64_t ggml_backend_dev_moe_heat_score(ggml_backend_dev_t dev, int layer, const
- 
- void ggml_backend_dev_moe_cache_set_host_fill_mode(ggml_backend_dev_t dev, int direct) {
-     if (dev == nullptr || dev->iface.moe_cache_set_host_fill_mode == nullptr) {
-+        return;
-     }
-+    dev->iface.moe_cache_set_host_fill_mode(dev, direct);
+@@ -311,6 +321,14 @@ int64_t ggml_backend_dev_moe_heat_score(ggml_backend_dev_t dev, int layer, const
+     return dev->iface.moe_heat_score(dev, layer, name, n_experts, host_bytes);
  }
+ 
++void ggml_backend_dev_moe_cache_set_host_fill_mode(ggml_backend_dev_t dev, int direct) {
++    if (dev == nullptr || dev->iface.moe_cache_set_host_fill_mode == nullptr) {
++        return;
++    }
++    dev->iface.moe_cache_set_host_fill_mode(dev, direct);
++}
 +
 +// wip/apu-expert-gtt P2: the GTT expert store (see ggml-backend-impl.h for the contract).
  ggml_backend_buffer_type_t ggml_backend_dev_gtt_store_open(ggml_backend_dev_t dev, size_t extent_bytes, const char * source) {
      if (dev == nullptr || dev->iface.gtt_store_open == nullptr) {
          return nullptr;
-@@ -394,13 +403,20 @@ int ggml_backend_dev_moe_cache_band(ggml_backend_dev_t dev) {
+@@ -379,7 +397,21 @@ int ggml_backend_dev_moe_cache_band(ggml_backend_dev_t dev) {
+     return dev->iface.moe_cache_band(dev);
  }
  
- bool ggml_backend_dev_moe_cache_rearm(ggml_backend_dev_t dev) {
-+    // OPEN 2 (TODO #42): re-arm the expert-cache arena after a compute-buffer drop returned the VRAM.
-     if (dev == nullptr || dev->iface.moe_cache_rearm == nullptr) {
++bool ggml_backend_dev_moe_cache_rearm(ggml_backend_dev_t dev) {
+     // OPEN 2 (TODO #42): re-arm the expert-cache arena after a compute-buffer drop returned the VRAM.
++    if (dev == nullptr || dev->iface.moe_cache_rearm == nullptr) {
 +        return false;
-     }
++    }
 +    return dev->iface.moe_cache_rearm(dev);
- }
++}
 +
- void ggml_backend_dev_moe_cache_set_host_pool(ggml_backend_dev_t dev, bool on) {
-     if (dev == nullptr || dev->iface.moe_cache_set_host_pool == nullptr) {
++void ggml_backend_dev_moe_cache_set_host_pool(ggml_backend_dev_t dev, bool on) {
++    if (dev == nullptr || dev->iface.moe_cache_set_host_pool == nullptr) {
 +        return;
-     }
++    }
 +    dev->iface.moe_cache_set_host_pool(dev, on);
- }
++}
 +
- void ggml_backend_dev_moe_cache_set_host_source(ggml_backend_dev_t dev, const void * tensor_data, const char * path, size_t offs, int n_experts, size_t host_bytes, size_t total_bytes) {
      if (dev == nullptr || dev->iface.moe_cache_set_host_source == nullptr) {
          return;
-@@ -3120,7 +3136,11 @@ static int sched_pipe_choose_bufs(ggml_backend_sched_t sched, const char ** sour
+     }
+@@ -2310,7 +2342,11 @@ static int sched_pipe_free_vram_tier(size_t min_free, bool mem_known) {
  static int64_t sched_gather_read(ggml_backend_sched_t sched) {
      int64_t total = -1;
      for (int b = 0; b < sched->n_backends; b++) {
@@ -605,7 +427,7 @@ index d9034a48a..32c5b5b95 100644
          total = (total < 0 ? 0 : total) + r;
      }
      return total;
-@@ -3369,6 +3389,7 @@ static bool sched_stage_exposure_decides(ggml_backend_sched_t sched, struct ggml
+@@ -2559,6 +2595,7 @@ static bool sched_stage_exposure_decides(ggml_backend_sched_t sched, struct ggml
          return false;
      }
      int64_t covered = 0, host_bytes = 0, gather_read = -1;
@@ -613,7 +435,7 @@ index d9034a48a..32c5b5b95 100644
      GGML_UNUSED(gather_read);
      const int64_t tok = tok_g;
      const double exposed = (double) (host_bytes - covered);
-@@ -4248,7 +4269,10 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -3442,7 +3479,10 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
  // `-sm tensor` arm.  With the pre-pass the arena arms before the first ubatch, so the very first pass already
  // stages `1 - residency` of the bytes.
      bool pending = false;
@@ -760,7 +582,7 @@ index a2c72b0a2..ab91f6df3 100644
      ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
      ggml_cuda_set_device(ctx->device);   // issue #294: the scheduler leaves another split's device current
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 5e5d32701..203d5877e 100644
+index 9fe9ea803..ef73e5fb8 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -45,6 +45,7 @@
@@ -779,7 +601,7 @@ index 5e5d32701..203d5877e 100644
  
  #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
  #include "ggml-backend-dl.h"
-@@ -395,6 +397,7 @@ cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device) {
+@@ -400,6 +402,7 @@ cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device) {
      } else {
          err = cudaMalloc(ptr, size);
      }
@@ -787,7 +609,7 @@ index 5e5d32701..203d5877e 100644
          (void) cudaGetLastError();
          // OPEN 2 slab: with the movable-boundary slab the arena's physical is MAPPED INTO the slab, so
          // freeing a table returns its bytes to the slab's free list -- never to the driver -- and ROCm
-@@ -408,6 +411,7 @@ cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device) {
+@@ -413,6 +416,7 @@ cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device) {
          // let a device whose slab failed to initialise enter that loop even though every table is
          // slab-backed.)
          if (ggml_cuda_slab_enabled()) {
@@ -795,7 +617,7 @@ index 5e5d32701..203d5877e 100644
              return err;
          }
          // WIP r42 (TODO #42) fail-soft policy at the ONE choke point every device allocation can share.
-@@ -419,8 +423,12 @@ cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device) {
+@@ -424,8 +428,12 @@ cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device) {
          // losing game; the policy belongs here.  Every allocator that already has its own recovery (the
          // workspace pool flushes its cached blocks) keeps it -- this simply adds the arena to the pool of
          // things that can be given back.  Nothing changes when the cache is off.
@@ -808,35 +630,9 @@ index 5e5d32701..203d5877e 100644
          if (size >= ((size_t) 16 << 20)) {
                  ggml_cuda_free_min_sample(device, fb);
                  (void) cudaGetLastError();
-@@ -2627,17 +2635,39 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_bac
- static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer_usage(ggml_backend_buffer_type_t buft, size_t size, enum ggml_backend_buffer_usage usage) {
-     ggml_backend_cuda_buffer_type_context * buft_ctx = (ggml_backend_cuda_buffer_type_context *)buft->context;
- 
-+    if (usage == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
-+        // OPEN 2: the movable-boundary slab.  The compute buffer is a VIEW of the slab's work region: its
-+        // base is the slab base (so a growing layout keeps its tensor addresses) and its REPORTED size is
-+        // the boundary (so growth inside the region does not look like a realloc to the graph allocator).
-+        // Growing past the boundary moves the split -- evicting the arena tables in the taken chunks -- and
-+        // HIP is NOT called at runtime.
-+        if (ggml_cuda_slab_enabled() && ggml_cuda_slab_compute_enabled()) {
-             ggml_cuda_set_device(buft_ctx->device);
-                 GGML_LOG_INFO("%s: compute buffer %.2f MiB from the slab work region (boundary %.2f MiB) on device %d\n",
-                               buft_ctx->device);
+@@ -2638,11 +2646,13 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer_usage(gg
                  ggml_backend_cuda_buffer_context * ctx = new ggml_backend_cuda_buffer_context(buft_ctx->device, dev_ptr);
                  ctx->slab_view     = true;
-+            if (ggml_cuda_slab_cache_unusable(buft_ctx->device)) {
-+                moe_cache_disable_streaming("the movable-boundary slab cannot hold the work buffers plus the "
-+                                            "minimum MoE cache on this device (MOE_EXPERT_CACHE_MIB / "
-+                                            "GGML_CUDA_SLAB_MIN_ARENA_MIB set the floor); lower "
-+                                            "GGML_CUDA_SLAB_RESERVE_MIB if the reserve is too large");
-+            } else if (ggml_cuda_slab_configured() && ggml_cuda_slab_declined(buft_ctx->device)) {
-+                // Issue #136 (item F): the slab was armed for a host-expert model but could not be CREATED on
-+                // this device at all (VMM unavailable, bad chunk geometry, cudaMemGetInfo failure, or too
-+                // little free VRAM for the reserve).  Nothing was committed (`!inited`; the single
-+                // mid-init failure frees its VA), so streaming is safe -- but never silently build a raw
-+                // arena.  This is the earliest point the answer exists and is before any cache-consulting
-+                // graph, which is what makes the disable safe (see `moe_cache_disable_streaming`).  If it
-+                // is somehow too late, that would be an inconsistent run: refuse to continue.
                  const char * why = ggml_cuda_slab_decline_reason(buft_ctx->device);
 +                if (moe_cache_is_sized()) {
                      GGML_ABORT("%s: device %d: the movable-boundary slab was armed but could not be created "
@@ -845,23 +641,10 @@ index 5e5d32701..203d5877e 100644
                                 "reproduction at https://github.com/stew675/llama-cpp-rdna-boosts/issues\n",
                                 __func__, buft_ctx->device, why != nullptr ? why : "unknown reason");
 +                }
-                 static bool warned[GGML_CUDA_MAX_DEVICES] = {};
-                 if (!warned[buft_ctx->device]) {
-                     warned[buft_ctx->device] = true;
-@@ -2651,6 +2681,12 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer_usage(gg
-                                    "https://github.com/stew675/llama-cpp-rdna-boosts/issues\n",
-                                    __func__, buft_ctx->device, why != nullptr ? why : "unknown reason");
-                 }
-+                moe_cache_disable_streaming("the movable-boundary slab was armed but could not be created on "
-+                                            "this device");
-+            }
-+        }
-+    }
-+
  }
  
  static size_t ggml_backend_cuda_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
-@@ -5284,6 +5320,10 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -4624,6 +4634,10 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
      }
  }
  
@@ -872,7 +655,7 @@ index 5e5d32701..203d5877e 100644
  // graph_optimize with the MMVQ group reorder, which GGML_CUDA_DISABLE_FUSION=1 turns off
  static void ggml_backend_cuda_graph_optimize_mmvq_groups(ggml_backend_t backend, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
      ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
-@@ -5316,7 +5356,27 @@ static const ggml_backend_i ggml_backend_cuda_interface = {
+@@ -4656,7 +4670,27 @@ static const ggml_backend_i ggml_backend_cuda_interface = {
      /* .graph_compute           = */ ggml_backend_cuda_graph_compute,
      /* .event_record            = */ ggml_backend_cuda_event_record,
      /* .event_wait              = */ ggml_backend_cuda_event_wait,
@@ -900,7 +683,7 @@ index 5e5d32701..203d5877e 100644
  struct ggml_backend_cuda_guid_holder {
      ggml_guid g = { 0x2c, 0xdd, 0xe8, 0x1c, 0x65, 0xb3, 0x65, 0x73, 0x6a, 0x12, 0x88, 0x61, 0x1c, 0xc9, 0xdc, 0x25 };
  
-@@ -6255,6 +6315,32 @@ static bool ggml_backend_cuda_device_offload_op(ggml_backend_dev_t dev, const gg
+@@ -5595,6 +5629,32 @@ static bool ggml_backend_cuda_device_offload_op(ggml_backend_dev_t dev, const gg
      // consumer can read the compact arena.  ONLY within the decode band: above it the cache is not
      // involved, and forcing offload there took the >8-token batched decode off its normal path
      // (measured: `llama-batched-bench -npl 16` 137 -> 52 t/s with the cache merely enabled).
@@ -933,7 +716,7 @@ index 5e5d32701..203d5877e 100644
      if (ggml_cuda_moe_host_offload() && op->op == GGML_OP_MUL_MAT_ID) {
          const ggml_tensor * w = op->src[0];
          if (w != nullptr && w->buffer != nullptr && ggml_backend_buft_is_cuda_host_expert(w->buffer->buft)) {
-@@ -6612,39 +6698,234 @@ void ggml_cuda_moe_transport_decide(int64_t arena_bytes, int64_t host_total_byte
+@@ -5952,39 +6012,234 @@ void ggml_cuda_moe_transport_decide(int64_t arena_bytes, int64_t host_total_byte
  
  static bool ggml_backend_cuda_device_moe_cache_preflight(ggml_backend_dev_t dev, size_t host_expert_bytes, size_t aux_reserve_bytes, size_t max_host_table_bytes) {
      ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *) dev->context;
@@ -1168,7 +951,7 @@ index 5e5d32701..203d5877e 100644
  static size_t ggml_backend_cuda_device_slab_work_size(ggml_backend_dev_t dev) {
      // OPEN 2 (TODO #42): the movable-boundary slab WORK region's current size (the boundary), or 0 when this
      // device has no slab.  `llama_context` compares it against the narrow size it last settled on to decide
-@@ -6777,6 +7058,10 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
+@@ -6117,6 +6372,10 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
      /* .event_new               = */ ggml_backend_cuda_device_event_new,
      /* .event_free              = */ ggml_backend_cuda_device_event_free,
      /* .event_synchronize       = */ ggml_backend_cuda_device_event_synchronize,
@@ -1179,7 +962,7 @@ index 5e5d32701..203d5877e 100644
      /* .slab_work_size          = */ ggml_backend_cuda_device_slab_work_size,
      /* .slab_headroom_bytes     = */ ggml_backend_cuda_device_slab_headroom_bytes,
      /* .slab_stage_set           = */ ggml_backend_cuda_device_slab_stage_set,
-@@ -6784,16 +7069,26 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
+@@ -6124,16 +6383,26 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
      /* .slab_reserve_wide       = */ ggml_backend_cuda_device_slab_reserve_wide,
      /* .slab_narrow2_floor      = */ ggml_backend_cuda_device_slab_narrow2_floor,
      /* .slab_compute_narrow2    = */ ggml_backend_cuda_device_slab_compute_narrow2,
@@ -1206,7 +989,7 @@ index 5e5d32701..203d5877e 100644
  };
  
  // backend reg
-@@ -7041,6 +7336,12 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
+@@ -6382,6 +6651,12 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
      }
  
      // wip/moe-expert-cache Phase 1a: parse the env, allocate/report the arena (no-op if disabled).
@@ -1219,7 +1002,7 @@ index 5e5d32701..203d5877e 100644
          static bool vmm_st_done = false;
          if (!vmm_st_done) {
              vmm_st_done = true;
-@@ -7050,6 +7351,7 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
+@@ -6391,6 +6666,7 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
                  (void) ggml_cuda_vmm_region_selftest(device);
              }
          }

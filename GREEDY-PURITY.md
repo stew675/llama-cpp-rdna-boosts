@@ -4324,3 +4324,58 @@ non-RDNA3_0 arch.  The gate-84 contract is default-off inertness (default iq4_nl
 Record: `WORKLOG.md` 261226.010; `benchmarks/2026-12-26-pr658-rdna3-gqa16-iq4nl.md`; `INVARIANTS.md` r650;
 `ENVIRONMENT.md` §8; `HIGH-SPEED.md`; `scripts/numeric-defaults.tsv` rows `r650-pp-attn-rdna3-iq4nl` /
 `r650-dec-attn-rdna3-iq4nl`; `patches/README.md` 261226.010.
+
+
+## 132 (r656, release r656, blocks `0000`/`0004`/`0005`/`0006`/`0007`/`0010`/`0012`/`0016`) — the NemoChonk sparse top-k attention + filtered indexer path is a family switch; judged by §46 at a confident point, all other promoted mechanisms are exact
+
+**Claim.**  The promoted NemoChonk prefill subset replaces NemoChonk's dense `[n_kv, T]` kq mask + dense FA
+over all keys and the dense lightning-indexer score rows with a direct sparse top-k attention path, a
+filtered/streamed indexer + exact top-k op, and a derived causal kq visibility state (blocks `0004`, `0010`,
+`0012`, `0000`).  That is a **different reduction family** (sparse union/list attention vs dense attention over
+a mask), not an arithmetic tweak inside one family: the 8K pinned greedy text differs on a near-tie (`113 chars
+sha=08925572e725` dense vs `117 chars sha=77e8cc853f26` sparse), and the 32K prefill logits move at the
+rounding-class level (`0.000570 / 98.968 %` against the r646 dense base, base PPL `6.2072`).  Every other
+promoted mechanism (`LLAMA_NEMOCHONK_STEP3`, RDNA4 MXFP4 grouped experts + tail tiling, the GDN front / qkv /
+conv+front folds, STEP 6 graph/norm/indexer/GDN folds, the derived kq mask, `GGML_SCHED_SPLIT_AFTER_DOWN`) is
+bit-identical (`exact` rows in `scripts/numeric-defaults.tsv`): each kill switch restores `117 chars
+sha=77e8cc853f26` at 8K, and the full promoted chain reads `mean_KLD=0.000000 same_top1=True
+maxabs=0.000000` on the 8K/32K final-token logits against the §22 dumps.
+
+**§46 record — confident point (`gate-prefill-logits.sh --family-switch`, gfx1201 / ROCm 10.2).**
+Command (base arm dense: `LLAMA_NEMOCHONK_SPARSE_ATTN=0 LLAMA_NEMOCHONK_FILTERED_INDEXER=0`; candidate
+default; pinned `MOE_EXPERT_HEATMAP=load ROCBLAS_USE_HIPBLASLT=0`; wikitext-2-raw):
+
+```
+gate-prefill-logits.sh --record --family-switch \
+  --ab "LLAMA_NEMOCHONK_SPARSE_ATTN=0 LLAMA_NEMOCHONK_FILTERED_INDEXER=0" \
+  --model /llm/models/NemoChonk/Nano-95B-A7B-Preview/Q8_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00001-of-00002.gguf \
+  --base-dir ~/.cache/rdna-boosts/nemochonk-prefill --kv q8_0 --ctx 8192 --chunks 1 \
+  --ub 8192 --control-ub 4096 --extra "-ncmoe 40 --host-experts auto" \
+  --pin "MOE_EXPERT_HEATMAP=load ROCBLAS_USE_HIPBLASLT=0"
+```
+
+| point | base PPL | candidate (sparse default) | same-kernel control (`-ub 4096`, dense) |
+|---|---:|---|---|
+| wikitext, `-c 8192 --chunks 1 -ub 8192`, gfx1201 | **6.5213** | **0.000589 / 98.852 %** | 0.000558 / 98.999 % (control PPL **6.5258**) |
+
+The candidate meets the absolute limits (`mean KLD <= 0.005`, `same top p >= 98.0 %`) and the gate prints
+`PASS`; the control is the same-kernel ubatch reordering floor and is the same order (the candidate is within
+`0.000031` KLD / `0.147 pp` top-p of it, and both are far inside the limits).  The canonical 32K point against
+the pre-existing r646 dense base `~/.cache/rdna-boosts/nemochonk-prefill/kld-32768-ub8192.kld` reads
+**0.000570 / 98.968 % PASS** (base PPL 6.2072, `step23-promote-kld-32768-gate.log`).  The dense fallback
+`LLAMA_NEMOCHONK_SPARSE_ATTN=0` reads `113 chars sha=08925572e725` at the 8K pinned anchor vs sparse `117 chars
+sha=77e8cc853f26` (the family switch is visible in text and non-vacuous).
+
+**Rule.**  The sparse-attention/filtered-indexer path is a default-on `family-switch` row
+(`r656-nemochonk-sparse-attn`) with the `=0` kill switches; the §46 protocol at a confident point (base PPL
+<= 10, same-kernel ubatch control, numeric base/control PPL) and the canonical prefill-logit gate are both
+required on any change to it.  Its sub-steps keep their exact oracles (exact top-k set identity, the derived
+mask 0.000000 logits, the op-level `FLASH_ATTN_EXT`/indexer tests) and every other promoted mechanism remains
+`exact` (0.000000 / 100.000 % or a bit-identical kill-switch text arm); the register must not be reclassified
+without that evidence.
+
+Record: `WORKLOG.md` 261226.024; `benchmarks/2026-12-26-nemochonk-prefill-promotion.md`;
+`wip/nemochonk-prefill/MEASUREMENTS.md` §22-§23; `INVARIANTS.md` r656;
+`scripts/numeric-defaults.tsv` row `r656-nemochonk-sparse-attn` + 17 exact rows;
+`wip/nemochonk-prefill/results/step23-promote-familyswitch-8k.log`,
+`step23-promote-kld-32768-gate.log`; `patches/README.md` 261226.024; `DIAGNOSTIC.md` §70.
