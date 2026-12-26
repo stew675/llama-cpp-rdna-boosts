@@ -1,3 +1,15 @@
+> **ARCHIVED (2026-12-25, r642): PR #645 CPU-miss MoE expert pool landed opt-in DEFAULT OFF** --
+> contributor PR #645 (`@zhq445078388` `register`) was folded into blocks `0001` + `0012` + `0016` in
+> `v20-9c6a37dab-r642` (tree `963235beaf1575c7381f72df42a633e616219c54`, derived tip `66a9fa776`).
+> It implements the `wip/moe-cpu-overlap/` direction as an opt-in arm (`MOE_CPU_MISS_POOL`; unset/0 =
+> OFF): default-off inertness, explicit-share activation, census and GPU journal are gated by gate 87
+> `scripts/gate-moe-cpu-pool.sh`.  Active CPU/GPU arithmetic is intentionally not greedy-identical
+> (`GREEDY-PURITY.md` §130); the auto-calibration policy, graph/fault/doorbell concurrency, host-pool
+> lifetime and the campaign's long-context/acceptance items remain follow-up work documented in
+> `archive/work/pr-645-moe-cpu-miss-pool-r635/RESOLUTION.md`.  The submission dir is preserved under
+> that path; record `WORKLOG.md` 261225.026, `INVARIANTS.md` r642,
+> `benchmarks/2026-12-25-pr645-moe-cpu-miss-pool.md`.
+
 > **ARCHIVED (2026-12-25, r641): PR #647 multimodal-projector host weights promoted to `archive/work/`** --
 > contributor PR #647 (`@Radu0120` `register`) was folded into existing blocks `0012` (scheduler-owner staging gate
 > and `offload_all` controls) + `0018` (`--mmproj-host-weights` / `LLAMA_ARG_MMPROJ_HOST_WEIGHTS`, mtmd loader and

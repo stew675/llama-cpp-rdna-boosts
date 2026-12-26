@@ -53,6 +53,37 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261225.026 amendment (r642, contributor PR #645, register @zhq445078388): opt-in CPU-miss MoE expert pool (`MOE_CPU_MISS_POOL`, blocks `0001` + `0012` + `0016`)
+
+**What it carries.** Contributor PR #645 (`@zhq445078388`, base r635) adds a CPU-miss MoE expert
+pool: new pure-C++17 planner/worker/AVX2+scalar quantized dot kernels (`moe-cpu-pool-plan.h`,
+`moe-cpu-pool-kernels.h`, `moe-cpu-pool.{h,cu}`) and offline host unit test `tests/test-moe-cpu-pool.cpp`
+(block `0001`); per-table `cpu_ids` delegation, GPU-side `devremap` L2-miss partitioning, fused
+`glu_q8`/`red_dst` delegation on `n_tok=1`, mapped-doorbell publish/wait hooks and telemetry census in
+`moe-expert-cache.{cu,h}` and `mmvq-moe.cu` (block `0012`); and the `ggml-cuda.cu` graph-pass
+lifecycle hooks (block `0016`).  The pool uses a `< 64 KiB` mapped host doorbell page and supports
+Q4_K, Q6_K, Q8_0, IQ3_S and IQ2_S.
+
+**Default and adaptations.** The feature ships **opt-in, default OFF** (`MOE_CPU_MISS_POOL` unset/`0`
+is inert; `auto`/`1` enables): active CPU accumulation differs from the GPU kernels, so greedy purity
+is intentionally not guaranteed while active (`GREEDY-PURITY.md` §130), and the PR's automatic
+calibration has documented gaps (freezes during prefill, ignores wait latency, timing-dependent;
+see `archive/work/pr-645-moe-cpu-miss-pool-r635/RESOLUTION.md`).  The dead `moe_cpu_pool_arena_active`
+helper was removed and `cv_work_`/`workers_`/`worker_loop` renamed to keep closure at 9.  No block
+added, renumbered or retired; closure 9 within ratchet 32; rung 0 unexplained / 6 new env mentions.
+`benchmarks/2026-12-25-pr645-moe-cpu-miss-pool.md` records the r642 findings: on real text (Qwen3.6
+35B Q4_K_M, 1 GiB arena, 1024 tokens) active = 44.9 vs off 36.9 t/s (+21.7 %) with different greedy
+text; 2/4/8 GiB arenas neutral; synthetic random-token runs regressed -26 % and were timing-dependent;
+opt-in prefill-logit KLD 0.001368 / 98.413 % at base PPL 7.7226.
+
+**Gate and records.** Added gate **87** `scripts/gate-moe-cpu-pool.sh` (default and `=0` arms silent
+with one greedy hash; opt-in explicit-share arm arms, runs batches/jobs > 0 with zero
+timeouts/overflows, exits 0 with non-empty text; GPU journal clean). `WORKLOG.md` 261225.026;
+`INVARIANTS.md` r642; `ENVIRONMENT.md`/`DIAGNOSTIC.md` §69; `MANIFESTS.md` gate 87;
+`scripts/README.md`; `CONTRIBUTORS.md` (`@zhq445078388`, PR #645, `register`);
+`scripts/numeric-defaults.tsv` `r642-moe-cpu-miss-pool`; `benchmarks/2026-12-25-pr645-moe-cpu-miss-pool.md`;
+`archive/work/pr-645-moe-cpu-miss-pool-r635/`.
+
 ### 261225.023 amendment (r641, contributor PR #647, register @Radu0120): multimodal-projector host weights (`--mmproj-host-weights`, blocks `0012` + `0018`)
 
 **What it carries.** Contributor PR #647 (`@Radu0120`, Windows 7900 XTX, base r636) adds two scheduler-owner controls

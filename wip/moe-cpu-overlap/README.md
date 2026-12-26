@@ -1,6 +1,19 @@
 # Overlapping the CPU expert pool with the GPU (the Strata shape)
 
-**Status: OPEN / scoping (2026-10-05).** Maintainer: yes, keen — Strata demonstrates it works. The
+**Status: OPEN / scoping (2026-10-05); implementation landed as an OPT-IN arm at r642 (2026-12-25).**
+**Update 2026-12-25 (r642):** contributor PR #645 implements this campaign's per-op CPU-miss pool
+overlay as an opt-in feature, **default OFF** (`MOE_CPU_MISS_POOL`; `auto`/`1` enables), folded into
+blocks `0001` + `0012` + `0016` with gate 87.  It is useful on real-text high-miss shapes (1024-token
+Qwen3.6 35B Q4_K_M, 1 GiB arena: 44.9 vs 36.9 t/s) and neutral when the arena covers the active set,
+but the auto policy is not yet robust and active CPU/GPU arithmetic intentionally breaks greedy purity
+(`GREEDY-PURITY.md` §130).  **Remaining work** (see `archive/work/pr-645-moe-cpu-miss-pool-r635/RESOLUTION.md`):
+a benefit oracle for auto (periodic CPU/GPU sampling or startup CPU benchmark plus GPU-time threshold;
+never freeze a share from prefill; include wait latency), graph-capture + fault fallback, per-stream
+doorbell reentrancy, host-pool slot lifetime fencing, and the campaign milestones O0-O4 still open
+below (the prefill-side role, long-horizon coherence at 32K/128K, acceptance/two-slot purity, upstream
+applicability).  Do not propose default-on until those land.
+
+**Original scoping (2026-10-05).** Maintainer: yes, keen — Strata demonstrates it works. The
 previous statement that it "cannot be done effectively" was about the shape we tried (an interleaved
 CPU branch inside llama.cpp's serial scheduler). Strata does not use that shape; it has a custom
 pipeline that runs the CPU miss compute *beside* the GPU resident compute. This note scopes doing that

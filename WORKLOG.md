@@ -16,6 +16,74 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261225.026 (r642) -- PR #645 integrated (blocks `0001` + `0012` + `0016`): CPU-miss MoE expert pool lands OPT-IN, DEFAULT OFF; release `v20-9c6a37dab-r642` prepared
+
+**Assessment (contributor PR #645, `@zhq445078388`, base r635).**  A real new mechanism: pure-C++17
+planner/lock-free worker ring/AVX2+scalar quantized dot kernels (`moe-cpu-pool-plan.h`,
+`moe-cpu-pool-kernels.h`, `moe-cpu-pool.{h,cu}`), a `< 64 KiB` mapped host doorbell page, per-table
+`cpu_ids` delegation in the expert cache, GPU-side `devremap` L2-miss partitioning, fused
+`glu_q8`/`red_dst` delegation on `n_tok=1`, and an online PCIe/CPU calibrator; unit test
+`tests/test-moe-cpu-pool.cpp`.  Patches applied cleanly to the r642 tree and built on Linux gfx1201.
+Measured on gfx1201 / ROCm 10.2, Qwen3.6-35B-A3B UD-Q4_K_M, `-ncmoe 40`, 1024 MiB arena, 1024-token
+greedy `prompts/code-python.txt`: `MOE_CPU_MISS_POOL=0` 36.9 t/s TG / 3915 chars
+`sha=f319c7f8056b`; opt-in active 44.9 t/s (+21.7 %) / 3805 chars `sha=a3ca4c8b15f5` (greedy
+divergence accepted while active).  Arena sweep on the same text: 2/4/8 GiB neutral (45.6/45.6,
+57.9/57.8, 76.2/75.5 t/s).  **Findings:** (1) active CPU/GPU arithmetic is intentionally not
+greedy-identical — opt-in prefill-logit point ctx128/chunks4/ub8 vs off reads KLD 0.001368 / 98.413 %
+(base PPL 7.7226); (2) the auto calibrator is not promotion-safe: it can consume all 4 update windows
+during prefill while `avg_rows > batch_dma_max_rows` blocks the DMA stand-down, then freezes a bad
+share; it measures batch CPU GB/s not wall-step latency; the host dispatcher parks in `wait_for(5 ms)`
+while the GPU spin-waits; synthetic random-token `llama-bench -p 512 -n 1024` regressed -26 %
+(off ~50 vs auto 36.8 t/s) and repeated identically with `-v` read 57.9 vs 36.8 (updates 3 vs 1);
+explicit `pcie_frac` 0.95 -> 52.1, 0.80 -> 33.2, 0.20 -> 36.8, 0.0 -> 36.8; (3) code-audit risks
+recorded in `INVARIANTS.md` r642: captured graphs bake `pcie_frac`/masks with no invalidation on
+dormancy/stand-down/fault, a timeout/fault zeroes delegated rows in the current token, one doorbell
+page per device is not reentrant across streams/contexts, CPU host-pool reads are not fenced against
+pool eviction.  **Maintainer decision (2026-12-25):** accept the mechanism as an **opt-in, default
+OFF** implementation of the `wip/moe-cpu-overlap/` direction; greedy purity is intentionally not
+guaranteed while active; invite the submitter to pursue the auto-policy oracle (periodic CPU/GPU
+sampling or startup CPU benchmark with a GPU-time threshold) and the remaining campaign/graph/fault
+work in follow-up PRs.
+
+**Adaptations / placement.**  No block added, renumbered or retired.  Block `0001` carries the new
+files + `tests/test-moe-cpu-pool.cpp`/`tests/CMakeLists.txt`; block `0012` carries the
+`moe-expert-cache.{cu,h}` and `mmvq-moe.cu` wiring (the r642 engine layer); block `0016` carries the
+`ggml-cuda.cu` graph-pass lifecycle hooks.  Default changed to OFF in `moe_cpu_pool_parse_config`
+(unset/`0` inert; `auto`/`1` enables); removed the unused `moe_cpu_pool_arena_active` helper and
+renamed `cv_work_`/`workers_`/`worker_loop` to keep closure at 9; added a GCC `fp-contract=off` pragma
+around the kernels (the CPU-only GCC build failed the test's AVX2-vs-scalar 0-ULP assertion until
+contraction matched clang).  Closure 9 within ratchet 32; block syntax 74 within 76; rung 0
+unexplained / 13 new; hub churn 0; numeric register 31 rows; credit 233 rows / 0 debt.
+
+**Gate / records.**  Gate **87** `scripts/gate-moe-cpu-pool.sh`: default and `MOE_CPU_MISS_POOL=0`
+arms silent and one greedy hash; opt-in `MOE_CPU_MISS_POOL=auto MOE_CPU_MISS_POOL_PCIE_FRAC=0.2`
+arms, runs batches/jobs > 0 with `gpu_timeouts=0 gpu_overflows=0`, exits 0 with non-empty text
+(divergence expected), GPU journal clean; discrete-GPU only (dormant on APU/GTT).  Records:
+`patches/README.md` 261225.026; `INVARIANTS.md` r642; `GREEDY-PURITY.md` §130;
+`ENVIRONMENT.md`/`DIAGNOSTIC.md` §69; `MANIFESTS.md` gate 87; `scripts/README.md`;
+`CONTRIBUTORS.md` (`@zhq445078388`, PR #645, `register`); `scripts/numeric-defaults.tsv`
+`r642-moe-cpu-miss-pool` (opt-in, KLD 0.001368 / 98.413 %, base PPL 7.7226);
+`benchmarks/2026-12-25-pr645-moe-cpu-miss-pool.md`;
+`archive/work/pr-645-moe-cpu-miss-pool-r635/` (`README.md`, patches, `RESOLUTION.md`);
+`wip/CAMPAIGNS.md` + `wip/moe-cpu-overlap/README.md` status/remaining-work update.
+
+**Validation (tree `963235beaf1575c7381f72df42a633e616219c54`, derived tip `66a9fa776`, release
+`v20-9c6a37dab-r642`).** `scripts/validate-set.sh` PASS (strict 21/21 fresh-tarball apply, tree
+match, checksums/counts, closure 9 within ratchet 32, syntax 74 within 76, rung 0 unexplained,
+hub churn 0, numeric policy OK, credit 0 debt, Windows/macro-brace/system-header/tree-hygiene
+clean); whole-set `all` build rc 0 on gfx1201 / ROCm 10.2; `test-moe-cpu-pool` PASS; gate **87**
+PASS on gfx1201 (default/off silent hash `e378db26a5fb`; opt-in armed, batches/jobs > 0,
+timeouts/overflows 0) and on gfx1100 (`fingon`: default/off `0cc705e2ff62`, opt-in armed and
+`e378db26a5fb` — divergence expected); `check-gen-docs.sh` PASS; `check-shlib-symbols.sh` 16/16;
+`check-offline-tests.sh` PASS (4 environment-exempt); canonical `gate-prefill-logits.sh`
+**0.000000 / 100.000 %**; opt-in prefill-logit A/B 0.001368 / 98.413 %; coherence Qwen3.5-4B Q8_0
+100 chars `1c5d32ac537d` on 1 GPU and 3-GPU `-sm tensor`; cross-arch: gfx1100 (`fingon`) build rc 0,
+gate 87 PASS, coherence 9B Q8_0 101 chars `aa6691ba9089`; gfx1151 (`halo`, APU) build rc 0,
+`test-moe-cpu-pool` PASS, coherence 4B 100 chars `1c5d32ac537d` (gate 87 is discrete-only: the pool
+is dormant on the integrated/GTT arena, halo has no `UD-Q4_K_M` file).  GPU journal clean over the
+local gate 87 arms.  *(Note: one parallel gate-87 + prefill-logit run on gfx1201 aborted the gate's
+explicit-off arm under GPU contention; re-run alone PASS; gates are never run in parallel.)*
+
 ## 261225.025 (r642, untagged) -- whitespace cleanup of apply warnings across blocks 0000/0001/0003/0006/0012; release `v20-9c6a37dab-r642` prepared for the next PR (no tag)
 
 **What changed.**  Removed the trailing-whitespace and new-blank-line-at-EOF additions that made `git am` warn in five older blocks: `common-rdna-dev.cuh`, `fattn-rdna.cuh`, `gated_delta_net_chunked_bf16.cu`, `ggml-cuda-instrument.cuh` (0000); `common-rdna-host.cuh`, `ggml-cuda-instrument.cuh` (0001); `fattn-tile-gqa6-fold.cuh`, `quantize-unpack.cuh` (0003); `topk-moe.cu` (0006); `src/llama-kv-region.cpp` (0012).  The intermediate rungs were cleaned in place; the final tree differs from r641 only by the trailing space removed from one blank line in `ggml/src/ggml-cuda/quantize-unpack.cuh`.  The PR #647 added lines introduced none of these warnings.

@@ -4256,3 +4256,31 @@ patch arms disagreed there).  Recall (the ngram-mod-heavy prompt) reads one text
 
 Record: `WORKLOG.md` 261224.007; `benchmarks/2026-12-24-pr626-ngram-mod-rollback.md`; `INVARIANTS.md` r624;
 `DIAGNOSTIC.md` §3; `patches/README.md` 261224.007.
+
+
+## 130 (r642, contributor PR #645, blocks `0001`/`0012`/`0016`) — a CPU-miss MoE expert pool mixes CPU and GPU arithmetic: greedy purity is intentionally not guaranteed while active; the feature is opt-in default OFF
+
+**Claim.**  Host-expert MoE misses can be split between GPU PCIe/L2 fills and an AVX2/scalar CPU
+worker pool using a `< 64 KiB` mapped doorbell page, GPU-side `devremap` partitioning, and fused
+`glu_q8`/`red_dst` delegation.  On gfx1201 / ROCm 10.2, Qwen3.6-35B-A3B UD-Q4_K_M, 1 GiB arena,
+1024-token greedy `prompts/code-python.txt` generation: `MOE_CPU_MISS_POOL=0` read 36.9 t/s and
+3915 chars `sha=f319c7f8056b`; the active pool read 44.9 t/s (+21.7 %) and 3805 chars
+`sha=a3ca4c8b15f5`.  The KLD point (`gate-prefill-logits.sh` with the opt-in arm, ctx 128, ub 8,
+base PPL 7.7226) reads mean KLD **0.001368 / 98.413 % same-top-p** — within rounding limits, but the
+active arithmetic is not bit-identical to the GPU path.
+
+**Rule.**  Mixing CPU and GPU accumulation for routed experts is a numeric arm, not an exact
+optimisation: no greedy-hash identity is required or claimed **while the pool is active**, and the
+feature ships **opt-in, default OFF** (`MOE_CPU_MISS_POOL` unset/`0` is inert; gate 87 proves the
+default and explicit-off arms are byte-identical and silent).  Any future proposal to make it
+default-on must first fix the auto policy (see `archive/work/pr-645-moe-cpu-miss-pool-r635/RESOLUTION.md`),
+add a default-on numeric register row, and pass the prefill-logit and acceptance/coherence gates.
+
+**Numbers.**  Opt-in arm with explicit `MOE_CPU_MISS_POOL_PCIE_FRAC=0.2`: batches/jobs > 0,
+`gpu_timeouts=0`, `gpu_overflows=0`, `l2_ram=99.7%`; default and `=0` arms print no `moe_cpu_pool:`
+census and both read `e378db26a5fb` at the gate's 32-token arm.  Known auto-policy and
+graph/fault/concurrency gaps are recorded in `INVARIANTS.md` r642.
+
+Record: `WORKLOG.md` 261225.026; `benchmarks/2026-12-25-pr645-moe-cpu-miss-pool.md`;
+`archive/work/pr-645-moe-cpu-miss-pool-r635/`; `ENVIRONMENT.md`/`DIAGNOSTIC.md` §69;
+`scripts/gate-moe-cpu-pool.sh` (gate 87); `scripts/numeric-defaults.tsv` `r642-moe-cpu-miss-pool`.

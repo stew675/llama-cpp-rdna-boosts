@@ -3067,3 +3067,12 @@ The block `0018` `--mmproj-host-weights` / `LLAMA_ARG_MMPROJ_HOST_WEIGHTS` optio
 (`ggml_backend_sched_set_stage_min_tokens` and `ggml_backend_sched_set_offload_all`, block `0012`) are API only and
 have no environment variable.  The `-lv 4` census, mechanism and gate 86 (`scripts/gate-mmproj-host-weights.sh`) are
 recorded in `patches/README.md` 261225.023, `benchmarks/2026-12-25-pr647-mmproj-host-weights.md` and `INVARIANTS.md` r641.
+
+
+## 69. (pointer) CPU-miss MoE expert pool -- opt-in, default OFF, not a default-on diagnostic
+
+The CPU-miss MoE expert pool (`MOE_CPU_MISS_POOL` and its tuning variables, blocks `0001`/`0012`/`0016`,
+r642, contributor PR #645) ships **default OFF**, so it has no default-on kill switch; the mode switch
+and all tuning values are catalogued in [`ENVIRONMENT.md`](ENVIRONMENT.md) §69.  It is an opt-in arm
+whose active CPU/GPU arithmetic is intentionally not greedy-identical (`GREEDY-PURITY.md` §130); gate 87
+`scripts/gate-moe-cpu-pool.sh` pins the default-off inertness and the opt-in mechanism/census.

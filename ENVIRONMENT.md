@@ -1793,3 +1793,24 @@ matmul arms, and never needed to run the delivery.
 | variable | default | class | what it does |
 |---|---|---|---|
 | `LLAMA_ARG_MMPROJ_HOST_WEIGHTS` / `--mmproj-host-weights`, `--no-mmproj-host-weights` | off | option | Keep the multimodal projector's large weight tensors (>= 256 KiB) in the device's pinned host buffer type (`ggml_backend_dev_host_buffer_type`) while the encoder still runs on the GPU. On a discrete GPU the scheduler uploads them through its staging pipeline; on an integrated GPU the device reads the host buffer directly. Norms and biases stay on the device, so layer norms remain fused. Off by default because a full GPU offload is faster when VRAM is available and a small projector's upload buffers can cost more VRAM than its weights; with `--no-mmproj-offload` it is a no-op. `-lv 4` logs `load_tensors: ... <N> MiB in <K> large weight tensors kept in <...Host> (uploaded by the scheduler)` and `mtmd_context: host weights enabled on ... (integrated|discrete): ...`. Gate: `scripts/gate-mmproj-host-weights.sh` (gate 86); mechanism and records in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §68 and `patches/README.md` 261225.023. |
+
+## 69. CPU-miss MoE expert pool (`MOE_CPU_MISS_POOL`, blocks `0001`/`0012`/`0016`, r642; **opt-in, default OFF**)
+
+Contributor PR #645 (`@zhq445078388`, `register`).  An AVX2/scalar host worker pool computes a share
+of host-expert MoE misses through a `< 64 KiB` mapped doorbell page while the GPU computes the
+resident/hit experts; supported quant types are Q4_K, Q6_K, Q8_0, IQ3_S and IQ2_S.  **Default OFF**
+(unset or `0`): the feature is inert unless enabled.  When active, the CPU kernels use their own
+arithmetic, so **greedy purity is not guaranteed while active** (`GREEDY-PURITY.md` §130).  Its
+automatic PCIe/CPU calibration is experimental and known to be workload-shape sensitive — pin a share
+with `MOE_CPU_MISS_POOL_PCIE_FRAC` for controlled A/B use.  The pool is discrete-GPU only and stays
+dormant on unified/GTT arenas, 100% VRAM residency, `>= 99%` runtime hit rate over `>= 1000`
+accesses, and low Windows commit headroom.  Gate: `scripts/gate-moe-cpu-pool.sh` (gate 87).
+
+| variable | default | class | what it does |
+|---|---|---|---|
+| `MOE_CPU_MISS_POOL` | **off** | **opt-in** | Mode: unset/`0`/`off`/`false`/`no` = off (inert); `auto`/`default` = active on overflow with auto-calibration and runtime dormancy; `1`/`on`/`true`/`yes` = force ON on overflow (still dormant at 100% VRAM).  Any non-zero integer is force ON; any other non-zero number is ignored.  The `-lv 4` census lines are `moe_cpu_pool: dev N armed (...)` and `moe_cpu_pool: batches=... jobs=... weight_read=... time=... (...) l2_ram=... l2_only=... pcie_frac_updates=... gpu_timeouts=... gpu_overflows=... avx2=...`. |
+| `MOE_CPU_MISS_POOL_PCIE_FRAC` | auto-calibrated (initial ~0.15-0.25) | tuning | Explicit PCIe DMA share in `[0.0, 1.0]` (clamped); setting it disables auto-calibration.  `1.0` = DMA-only (feature dormant); `0.0` = CPU for all eligible misses.  Requires `MOE_CPU_MISS_POOL` enabled. |
+| `MOE_CPU_MISS_POOL_THREADS` | `min(12, max(1, cores - 1))` | tuning | CPU worker threads (1..256; explicit values above 12 are allowed). |
+| `MOE_CPU_MISS_POOL_MIN_COMMIT_MIB` | `2048` | tuning | Minimum pageable-RAM commit headroom floor in MiB (the Windows `GlobalMemoryStatusEx` guard; unknown/`-1` on POSIX leaves it inactive).  `0` disables the guard. |
+| `MOE_CPU_MISS_POOL_L2_ONLY` | `1` | tuning | Delegate only misses already resident in the pinned L2/host pool (avoids pageable/NVMe page faults); `0` allows host-master reads. |
+| `MOE_CPU_MISS_POOL_DEVREMAP` | `1` | tuning | GPU-side `devremap` deterministic L2-miss partitioning; `0` disables the GPU-side partition (the eager host partition still applies). |

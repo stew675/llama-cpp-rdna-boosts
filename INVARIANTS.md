@@ -8346,3 +8346,37 @@ Record: `WORKLOG.md` 261223.017; `patches/README.md` 261223.017; `DIAGNOSTIC.md`
 1. **The scheduler-owner controls and the projector option are default-inert and bit-identical.**  `ggml_backend_sched_set_stage_min_tokens` sets a per-scheduler staging gate (the mtmd encoder uses 64, avoiding the 512 MiB link-calibration probe that Windows does not return, issue #97); `GGML_SCHED_STAGE_MIN_TOKENS` still wins over both.  `ggml_backend_sched_set_offload_all` lets supported ops with host weights run on the device at any batch size, so the encoder never falls back to the CPU for a few-row op and changes rounding.  `--mmproj-host-weights` puts projector tensors >= 256 KiB in `ggml_backend_dev_host_buffer_type` while norms/biases stay on the device (fusing is preserved); on a discrete GPU the scheduler stages host-weight splits through its pipeline, on an integrated GPU the device reads the host buffer directly (`supports_buft` returns true for its own host type there).  Off by default (full GPU offload is faster when VRAM is available; upload buffers can exceed a tiny projector's weights); `--no-mmproj-host-weights` / `=0` is the off form, and `--no-mmproj-offload` makes it a no-op.  The flag is wired through `common_params::mmproj_host_weights` to `mtmd_context_params::host_weights` in `llama-server`, `llama-mtmd-cli`, `llama-mtmd-debug` and `llama-tts`; host weights are counted as system memory in `mtmd_get_memory_usage`.  `-lv 4` census: `load_tensors: ... <N> MiB in <K> large weight tensors kept in <...Host> (uploaded by the scheduler)` and `mtmd_context: host weights enabled on ... (integrated|discrete): ...`.
 2. **Measured on Linux ROCm 10.2 (contributor's Windows ROCm 10.3a / 7900 XTX arms remain theirs).**  Gate **86** `scripts/gate-mmproj-host-weights.sh` PASS on all three boxes with one greedy text across default / `--mmproj-host-weights` / `--no-mmproj-host-weights` / `LLAMA_ARG_MMPROJ_HOST_WEIGHTS=1` and CPU no-op pair: gfx1201 Qwen3.5-4B Q8_0 + mmproj-F16 `640.00 MiB in 101 large tensors` (text `3eafbf033c41`), gfx1100 (`fingon`) Qwen3.8-27B Q4_K_M + mmproj-F16 `883.05 MiB in 113` (text `dbe591bcbc7f`), gfx1151 (`halo`) Qwen3.6-35B-A3B Q4_K_M + mmproj-F16 `856.05 MiB in 113` (text `03568950baad`, integrated direct host-buffer read, no split staging).  The `-lv 4` host line and device-class line are the non-vacuity oracle; the default/off arms allocate no host buffer and stage no host-weight split, and the CPU arm stays on the CPU backend.  `llama-server --mmproj-host-weights -lv 4` reaches `/health` and logs the host load census plus the mtmd GPU context and memory measurement.
 3. **Placement.**  Blocks `0012` (`ggml-backend.{h,cpp}`: scheduler stage/offload controls) and `0018` (`common/{arg,common}.h+cpp`, `docs/multimodal.md`, `tools/mtmd/*`, `tools/mtmd/debug/mtmd-debug.cpp`, `tools/tts/tts.cpp`, `tools/server/server-context.cpp`, generated `tools/{cli,server}/README.md`).  No block added, renumbered or retired; closure 9 within ratchet 32; block syntax 74 within 76; hub-header churn code-only on `ggml/include/ggml-backend.h` (22 tokens) and `common/common.h` (5 tokens).  Record: `WORKLOG.md` 261225.023; `patches/README.md` 261225.023; `benchmarks/2026-12-25-pr647-mmproj-host-weights.md`; `archive/work/pr-647-mmproj-host-weights-r636/`.
+
+
+## r642 (2026-12-25, contributor PR #645, @zhq445078388, release r642) -- CPU-miss MoE expert pool lands opt-in default OFF; active CPU/GPU arithmetic is not greedy-identical and the auto policy is still experimental
+
+1. **The feature is opt-in, default OFF, and inert by default.**  `MOE_CPU_MISS_POOL` unset/`0`
+   leaves `moe_cpu_pool_any_active()` false, allocates no mapped doorbell page/threads and prints no
+   `moe_cpu_pool:` census; gate 87 `scripts/gate-moe-cpu-pool.sh` checks the default and explicit-off
+   arms are silent and read one greedy hash (`e378db26a5fb` at 32 tokens), while the opt-in arm
+   (`MOE_CPU_MISS_POOL=auto MOE_CPU_MISS_POOL_PCIE_FRAC=0.2`) arms, runs batches/jobs > 0 with
+   `gpu_timeouts=0 gpu_overflows=0` and completes.  Main-tree default was changed from the PR's
+   `auto` to OFF; the dead `moe_cpu_pool_arena_active` helper was removed and two generic member
+   names renamed to keep block closure at 9.
+2. **Active arithmetic mixes CPU AVX2/scalar and GPU kernels, so greedy purity is intentionally
+   not guaranteed while active.**  Measured on gfx1201 / ROCm 10.2, Qwen3.6-35B-A3B UD-Q4_K_M,
+   `-ncmoe 40`, 1024 MiB arena, 1024-token greedy `prompts/code-python.txt`: off 36.9 t/s / 3915
+   chars `sha=f319c7f8056b`; active 44.9 t/s (+21.7 %) / 3805 chars `sha=a3ca4c8b15f5`.  Prefill
+   KLD point (ctx 128 chunks 4 ub 8, base PPL 7.7226): 0.001368 / 98.413 %.  The maintainer's
+   decision (2026-12-25) is to accept this trade while opt-in; `GREEDY-PURITY.md` §130 and register
+   row `r642-moe-cpu-miss-pool`.
+3. **Measured behaviour is shape/workload dependent.**  Real-text 1024-token generation: 1 GiB
+   arena +21.7 % TG; 2/4/8 GiB arenas neutral (45.6/45.6, 57.9/57.8, 76.2/75.5 t/s), consistent with
+   the 99 % hit-rate dormancy.  Synthetic random-token `llama-bench -p 512 -n 1024` at 1 GiB:
+   off ~50 t/s, auto 36.8 t/s (-26 %); explicit `pcie_frac` 0.95 -> 52.1, 0.80 -> 33.2, 0.20 ->
+   36.8, 0.0 -> 36.8; same command repeated with `-v` read 57.9 once and 36.8 next (updates 3 vs 1).
+4. **Known gaps owed before any default-on proposal** (recorded in
+   `archive/work/pr-645-moe-cpu-miss-pool-r635/RESOLUTION.md`): the auto calibrator burns its 4
+   update budget during prefill windows blocked by `avg_rows > batch_dma_max_rows`, then freezes a
+   bad share; it measures batch CPU GB/s not wall-step latency; the host dispatcher parks in
+   `wait_for(5 ms)` while the GPU spin-waits; captured graphs bake `pcie_frac`/masks and are not
+   invalidated by runtime dormancy/stand-down/fault; timeout/fault leaves delegated rows zeroed in
+   the current token; one doorbell page per device is not reentrant across streams/contexts; CPU
+   reads of host-pool slots are not fenced against pool eviction.  The contributor is invited to
+   pursue the auto-policy oracle (periodic CPU/GPU sampling or startup CPU benchmark plus GPU-time
+   threshold) and the campaign's remaining items in `wip/moe-cpu-overlap/`.
