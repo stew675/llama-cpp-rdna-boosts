@@ -4,26 +4,28 @@
 `patches/`, no delivery default is changed, no block is proposed, and no `TODO.md` handle is taken.  This
 directory is the campaign record; `PLAN.md` is the work plan and `HANDOVER.md` is the start-here handover.
 
-**Current state (2026-12-26, after `MEASUREMENTS.md` §20):** rebased onto the r646 delivery tree
+**Current state (2026-12-26, after `MEASUREMENTS.md` §21):** rebased onto the r646 delivery tree
 (`v20-9c6a37dab-r646`, base `9c6a37dab`, delivery tip `980a905a3`, tree
-`6cc48f23d5198bdef67a78c743e401f9415978cf`).  WIP branch tip **`b3f54e041`** (tree
-`bd34c2eb60bec44921959e64e920ed09d4d88418`, `build-rocm` built); recommended WIP configuration
+`6cc48f23d5198bdef67a78c743e401f9415978cf`).  WIP branch tip **`fb2137072`** (tree
+`bd0dae3613ae67d2a9a58c33a3cc4221f9c6d5ca`, `build-rocm` built); recommended WIP configuration
 `LLAMA_NEMOCHONK_SPARSE_TOPK=3 LLAMA_NEMOCHONK_INDEXER_TOPK=1 LLAMA_NEMOCHONK_STEP3=3
-LLAMA_NEMOCHONK_MXFP4_EXPERT=3 LLAMA_NEMOCHONK_STEP5=5 LLAMA_NEMOCHONK_STEP6=4095
+LLAMA_NEMOCHONK_MXFP4_EXPERT=3 LLAMA_NEMOCHONK_STEP5=5 LLAMA_NEMOCHONK_STEP6=8191
 LLAMA_NEMOCHONK_DERIVED_MASK=1` (all switches default-off in the delivery).  STEP 6 carries bits 0-3
 (routed activation + Q8_1 cache, indexer masked-key skip, GDN front 128-thread fold, prefill hc
 read/write + RMS_NORM + BF16 src1 fusion), **§18** adds the derived causal kq mask switch
 `LLAMA_NEMOCHONK_DERIVED_MASK=1`, **§19** adds bits 4-7 (filter K-tile bound, filter K `half2`
-pre-dequant, split-after-down staging prefetch, one-warp narrow RDNA4 `rms_norm`), and **§20** adds
-bits 8-11: BV=32 rectangular GDN scan, KKT K LDS staging, prefill GDN tail fusion (the largest single
-win, tail 132 -> 43 ms at 32K) and the FFN-activation BF16 src1-cache producer.  Shipping-default 32K
-with the final set: **4465.1 tok/s** median (STEP6=255 4360.0, +2.41 %); 64K **3907.1** (+1.11 %),
-131K **3254.9** (+1.01 %); pinned 299K **1216.4** vs 1116.8 tok/s (+8.9 %) with `ROCm0`/host compute
-reserve 3839.92/491.09 MiB and arena 17524.9 MiB > 8225.3 MiB floor.  All oracles are exact and green
-(§20): pinned 8K text `77e8cc853f26`, production-default 8K `c9756d944848`, 8K/32K logits 0.000000,
-32K KLD 0.000570 / 98.968 % PASS, MTP and rs-depth PASS, decode unchanged.  Remaining overhead
-(routed MXFP4 GEMMs, dense hipBLASLt, GDP front/conv, indexer filter/radix, attention, hc norm) is the
-main next target — see §20 and `HANDOVER.md`.
+pre-dequant, split-after-down staging prefetch, one-warp narrow RDNA4 `rms_norm`), **§20** adds bits
+8-11 (BV=32 rectangular GDN scan, KKT K LDS staging, prefill GDN tail fusion 132 -> 43 ms at 32K, and
+the FFN-activation BF16 src1-cache producer), and **§21** adds bit 12: the fused NemoChonk prefill GDN
+conv + front (removes the 67.6 KB/token F32 `mixed` round-trip; conv+front 584.7 -> 371.7 ms at 32K).
+Shipping-default 32K with the final set: **4549.6 tok/s** median (+2.48 % vs STEP6=4095 4439.5 in the
+paired §21 session); 131K **3285.7** (+2.25 %), 64K flat within run noise (6 pairs); pinned 299K
+**1228.9** vs 1116.8 tok/s (+10.0 %) with `ROCm0`/host compute reserve 4420.72/491.09 MiB and arena
+17473.9 MiB > 8225.3 MiB floor (compute +580.8 MiB vs §20 from the alloc deps holding `x_root`).  All
+oracles are exact and green (§21): pinned 8K text `77e8cc853f26`, production-default 8K
+`c9756d944848`, 8K/32K logits 0.000000, 32K KLD 0.000570 / 98.968 % PASS, MTP and rs-depth PASS,
+decode unchanged.  Remaining overhead (routed MXFP4 GEMMs, dense hipBLASLt, indexer filter/radix,
+attention, hc norm, GDP scan/kkt) is the main next target — see §21 and `HANDOVER.md`.
 ## Goal
 
 Close the large prefill gap for Mistral 5 NemoChonk (`nemochonk` architecture) on RDNA4 (`gfx1201`) in

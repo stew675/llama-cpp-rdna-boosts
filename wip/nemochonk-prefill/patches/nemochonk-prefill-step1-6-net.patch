@@ -1912,6 +1912,465 @@ index c0d646c62..199c968a4 100644
  }
  
  #endif // GGML_USE_HIP && __HIP_PLATFORM_AMD__
+diff --git a/ggml/src/ggml-cuda/gdn-conv.cu b/ggml/src/ggml-cuda/gdn-conv.cu
+index d532a1a73..6a85f941b 100644
+--- a/ggml/src/ggml-cuda/gdn-conv.cu
++++ b/ggml/src/ggml-cuda/gdn-conv.cu
+@@ -15,6 +15,7 @@
+ #include <set>
+ #include <utility>
+ #include "common-rdna-host.cuh"
++#include "graph.cuh"               // ggml_cuda_stream_context (concurrent_events)
+ 
+ // The direct kernel is bit-identical to the CONCAT+SSM_CONV+SILU reference: same 4-tap reduction
+ // order, same silu, and `gdn_concat_tail` still materializes the snapshot tail.
+@@ -578,6 +579,421 @@ void ggml_cuda_gdn_conv_direct(ggml_backend_cuda_context & ctx, const ggml_cuda_
+     CUDA_CHECK(cudaGetLastError());
+ }
+ 
++// ============================================================================================
++// WIP NemoChonk prefill campaign (STEP 6 bit 12 = LLAMA_NEMOCHONK_STEP6 & 4096): fuse the NemoChonk
++// GDN prefill conv (+silu) with the front chain that follows it in the graph
++//   RMS_NORM(part q) -> SCALE -> PAD, RMS_NORM(part k) -> SCALE, PAD(value), PAD(gate)
++// into ONE launch per kernel (q+k rows, v rows) that reads x (q|k|v) once, l2-norms the q/k 128-wide
++// head rows and gate-pads, writing q/k/v/g outputs directly, and never materialises or re-reads the
++// 67.6 KB/token F32 conv+silu output `mixed`.  The conv arithmetic is the direct conv's (same taps,
++// order, silu; same state snapshot writes), and the front's is nc_gdn_front_kernel's (same per-warp
++// butterfly, same 4-warp sum order (s0+s2)+(s1+s3), same mean / rsqrtf / scale expressions, same
++// zero pads).  Default off.
++// ============================================================================================
++static bool nmx_step6_conv_front_on() {
++    static const bool on = [] {
++        const char * e = getenv("LLAMA_NEMOCHONK_STEP6");
++        return e != nullptr && e[0] != '\0' && (atoi(e) & 4096) != 0;
++    }();
++    return on;
++}
++static bool nmx_step6_conv_front_census() {
++    static const bool on = [] {
++        const char * e = getenv("LLAMA_NEMOCHONK_STEP6_CENSUS");
++        return e != nullptr && e[0] != '\0' && atoi(e) != 0;
++    }();
++    return on;
++}
++
++struct nc_gdn_conv_front_match {
++    int idx[7];
++    int last_idx;
++    const ggml_tensor * q;
++    const ggml_tensor * k;
++    const ggml_tensor * v;
++    const ggml_tensor * g;
++    const ggml_tensor * g_root;
++    ggml_tensor * q_out;
++    ggml_tensor * k_out;
++    ggml_tensor * v_out;
++    ggml_tensor * g_out;
++    float eps_q, sq, eps_k, sk;
++    int64_t d, nh, r, nv, nt;
++};
++
++// Structure only (no data pointers): the conv match's SILU output is consumed solely by the NemoChonk front
++// chain that follows it (only view/noop nodes between), and that chain has the exact part/pad geometry.
++static bool nc_gdn_conv_front_struct(const ggml_cgraph * cgraph, const ggml_cuda_gdn_conv_match & gm, nc_gdn_conv_front_match & f) {
++    if (!gm.silu || !gm.snap || gm.n_snap < 1 || gm.from_win || gm.row_cache != nullptr || gm.tail_n != 0) return false;
++    if (gm.T <= 16 || gm.T > 65535 || gm.C % 256 != 0) return false;
++    const int conv_idx = gm.conv_idx;
++    if (conv_idx < 0 || conv_idx + 1 >= cgraph->n_nodes || cgraph->nodes[conv_idx + 1] != gm.conv_out) return false;
++    const ggml_op want[7] = { GGML_OP_RMS_NORM, GGML_OP_SCALE, GGML_OP_PAD, GGML_OP_RMS_NORM, GGML_OP_SCALE, GGML_OP_PAD, GGML_OP_PAD };
++    int idx[7];
++    int n = 0;
++    for (int j = conv_idx + 2; j < cgraph->n_nodes && n < 7; ++j) {
++        const ggml_tensor * t = cgraph->nodes[j];
++        if (ggml_cuda_is_view_or_noop(t)) continue;
++        if (t->op != want[n]) return false;
++        idx[n++] = j;
++    }
++    if (n < 7) return false;
++    const ggml_tensor * rq = cgraph->nodes[idx[0]];
++    const ggml_tensor * sq = cgraph->nodes[idx[1]];
++    ggml_tensor *       pq = cgraph->nodes[idx[2]];
++    const ggml_tensor * rk = cgraph->nodes[idx[3]];
++    ggml_tensor *       sk = cgraph->nodes[idx[4]];
++    ggml_tensor *       pv = cgraph->nodes[idx[5]];
++    ggml_tensor *       pg = cgraph->nodes[idx[6]];
++    const ggml_tensor * q = rq->src[0];
++    const ggml_tensor * k = rk->src[0];
++    const ggml_tensor * v = pv->src[0];
++    const ggml_tensor * g = pg->src[0];
++    const auto f32c = [](const ggml_tensor * t) { return t != nullptr && t->type == GGML_TYPE_F32 && ggml_is_contiguous(t); };
++    const auto pads = [](const ggml_tensor * p, int lp0, int rp0, int lp1, int rp1, int lp2, int rp2) {
++        const int32_t * o = (const int32_t *) p->op_params;
++        return o[0] == lp0 && o[1] == rp0 && o[2] == lp1 && o[3] == rp1 && o[4] == lp2 && o[5] == rp2 && o[6] == 0 && o[7] == 0 && o[8] == 0;
++    };
++    const auto is_conv_view = [&](const ggml_tensor * t) {
++        return t != nullptr && t->op == GGML_OP_VIEW && t->view_src == gm.conv_out && t->type == GGML_TYPE_F32 &&
++               t->nb[0] == sizeof(float) && t->nb[3] == (size_t) gm.C * sizeof(float);
++    };
++    if (!is_conv_view(q) || !is_conv_view(k) || !is_conv_view(v)) return false;
++    if (g == nullptr || g->type != GGML_TYPE_F32 || !ggml_is_contiguous(g)) return false;
++    const int64_t d  = q->ne[0];
++    const int64_t nh = q->ne[1];
++    const int64_t r  = k->ne[2];
++    const int64_t nt = q->ne[3];
++    const int64_t nv = v->ne[0];
++    if (d != 128 || nh < 1 || r < 1 || nt != gm.T || nv != 64) return false;
++    if (q->ne[2] != 1 || k->ne[0] != d || k->ne[1] != nh || k->ne[3] != nt ||
++            v->ne[1] != nh || v->ne[2] != r || v->ne[3] != nt) return false;
++    if (q->view_offs != 0 || q->nb[1] != (size_t) d * sizeof(float) || q->nb[2] != (size_t) d * nh * sizeof(float)) return false;
++    if (k->view_offs != (size_t) nh * d * sizeof(float) || k->nb[1] != (size_t) d * sizeof(float) ||
++            k->nb[2] != (size_t) d * nh * sizeof(float)) return false;
++    if (v->view_offs != (size_t) nh * d * (1 + r) * sizeof(float) || v->nb[1] != (size_t) nv * sizeof(float) ||
++            v->nb[2] != (size_t) nv * nh * sizeof(float)) return false;
++    if (gm.C != nh * d + r * nh * d + r * nh * nv) return false;
++    if (!f32c(rq) || !f32c(rk) || !f32c(sq) || rq->src[0] != q || rk->src[0] != k) return false;
++    if (sq->src[0] != rq || sk->src[0] != rk) return false;
++    if (ggml_get_op_params_f32(sq, 1) != 0.0f || ggml_get_op_params_f32(sk, 1) != 0.0f) return false;
++    if (!f32c(pq) || pq->src[0] != sq || pq->ne[0] != d || pq->ne[1] != nh || pq->ne[2] != r || pq->ne[3] != nt ||
++            !pads(pq, 0, 0, 0, 0, (int) r - 1, 0)) return false;
++    if (!f32c(sk) || sk->ne[0] != d || sk->ne[1] != nh || sk->ne[2] != r || sk->ne[3] != nt) return false;
++    if (!f32c(pv) || pv->src[0] != v || pv->ne[0] != d || pv->ne[1] != nh || pv->ne[2] != r || pv->ne[3] != nt ||
++            !pads(pv, 0, (int) (d - nv), 0, 0, 0, 0)) return false;
++    if (!f32c(pg) || pg->src[0] != g || pg->ne[0] != nh || pg->ne[1] != r || pg->ne[2] != nt || ggml_nelements(pg) != nh * r * nt ||
++            !pads(pg, 0, 0, 0, (int) r - 1, 0, 0)) return false;
++    if (g->ne[0] != nh || g->ne[1] != 1 || g->ne[2] != nt || ggml_nelements(g) != nh * nt) return false;
++    const int outs[4] = { idx[2], idx[4], idx[5], idx[6] };
++    if (!ggml_can_fuse_subgraph_ext(cgraph, idx, 7, want, outs, 4)) return false;
++    // the conv + silu output must have no consumer outside the consumed range
++    const int last = idx[6];
++    for (int j = 0; j < cgraph->n_nodes; ++j) {
++        if (j >= conv_idx && j <= last) continue;
++        const ggml_tensor * t = cgraph->nodes[j];
++        for (int s = 0; s < GGML_MAX_SRC && t->src[s]; ++s) {
++            const ggml_tensor * rt = t->src[s];
++            while (rt->view_src != nullptr) rt = rt->view_src;
++            if (rt == gm.conv_out) return false;
++        }
++    }
++    // the gate input is ready at the conv: its root is produced before the conv node
++    const ggml_tensor * gr = g;
++    while (gr->view_src != nullptr) gr = gr->view_src;
++    bool g_ready = false;
++    for (int j = 0; j < conv_idx; ++j) if (cgraph->nodes[j] == gr) { g_ready = true; break; }
++    if (!g_ready) return false;
++    f.idx[0] = idx[0]; f.idx[1] = idx[1]; f.idx[2] = idx[2]; f.idx[3] = idx[3]; f.idx[4] = idx[4]; f.idx[5] = idx[5]; f.idx[6] = idx[6];
++    f.last_idx = last;
++    f.q = q; f.k = k; f.v = v; f.g = g; f.g_root = gr;
++    f.q_out = pq; f.k_out = sk; f.v_out = pv; f.g_out = pg;
++    memcpy(&f.eps_q, rq->op_params, sizeof(float));
++    memcpy(&f.eps_k, rk->op_params, sizeof(float));
++    f.sq = ggml_get_op_params_f32(sq, 0);
++    f.sk = ggml_get_op_params_f32(sk, 0);
++    f.d = d; f.nh = nh; f.r = r; f.nv = nv; f.nt = nt;
++    return true;
++}
++
++// q / k rows: one warp per 128-channel head row (lane l holds channels l, l+32, l+64, l+96)
++static __global__ void __launch_bounds__(256) nc_gdn_conv_front_qk_kernel(
++        const float * state, const float * __restrict__ x, const float * __restrict__ w, const int C, const int T,
++        const gdn_conv_snap_args snap, const int nh, const int r, const int64_t xs,
++        const float * __restrict__ gate, const int64_t g_s2,
++        const float eps_q, const float sq, const float eps_k, const float sk,
++        float * __restrict__ q_out, float * __restrict__ k_out, float * __restrict__ g_out) {
++    constexpr int NG = 4;
++    const int lane = threadIdx.x % WARP_SIZE;
++    const int warp = threadIdx.x / WARP_SIZE;
++    const int row  = blockIdx.x * (256 / WARP_SIZE) + warp;
++    const int nq = nh, nk = nh * r;
++    if (row >= nq + nk) return;
++    const bool is_q = row < nq;
++    const int j = is_q ? row : row - nq;
++    const int h = is_q ? j : (j % nh);
++    const int s = is_q ? 0 : (j / nh);
++    const int64_t c0 = is_q ? (int64_t) h * 128
++                            : (int64_t) nh * 128 + (int64_t) s * nh * 128 + (int64_t) h * 128;
++    const int t0 = blockIdx.y * 128;
++    float wr[NG][4], xw[NG][4], sr[NG][3];
++    int64_t c[NG];
++#pragma unroll
++    for (int gi = 0; gi < NG; ++gi) {
++        c[gi] = c0 + lane + 32 * gi;
++#pragma unroll
++        for (int k = 0; k < 4; ++k) wr[gi][k] = w[c[gi] * 4 + k];
++#pragma unroll
++        for (int k = 0; k < 3; ++k) sr[gi][k] = 0.0f;
++        if (t0 < 3) {
++#pragma unroll
++            for (int k = 0; k < 3; ++k) sr[gi][k] = state[c[gi] * 3 + k];
++        }
++    }
++    if (blockIdx.y == 0 && snap.n > 0) {
++#pragma unroll
++        for (int gi = 0; gi < NG; ++gi) {
++            for (int a = 0; a < snap.n; ++a) {
++#pragma unroll
++                for (int k = 0; k < 3; ++k) {
++                    const int jp = snap.col[a] + k;
++                    snap.dst[a][c[gi] * 3 + k] = (jp < 3) ? sr[gi][jp] : x[(size_t) (jp - 3) * xs + c[gi]];
++                }
++            }
++        }
++    }
++#pragma unroll
++    for (int gi = 0; gi < NG; ++gi) {
++#pragma unroll
++        for (int k = 0; k < 4; ++k) {
++            const int jp = t0 + k;
++            xw[gi][k] = (jp < 3) ? sr[gi][jp] : x[(size_t) (jp - 3) * xs + c[gi]];
++        }
++    }
++    const int tend = min(T, t0 + 128);
++    for (int t = t0; t < tend; ++t) {
++        float yv[NG];
++#pragma unroll
++        for (int gi = 0; gi < NG; ++gi) {
++            float sumf = 0.0f;
++#pragma unroll
++            for (int k = 0; k < 4; ++k) sumf += xw[gi][k] * wr[gi][k];
++            const float b = 0.0f;
++            sumf += b;
++            yv[gi] = ggml_cuda_op_silu_single(sumf);
++        }
++        float ss[NG];
++#pragma unroll
++        for (int gi = 0; gi < NG; ++gi) {
++            float tmp = 0.0f;
++            tmp += yv[gi] * yv[gi];
++            // keep the square rounded before the warp butterfly: the front kernel's norm takes the
++            // rounded square into block_reduce (the compiler contracted it into the first add here)
++            asm volatile("" : "+v"(tmp));
++            ss[gi] = warp_reduce_sum(tmp);
++        }
++        const float red   = ((ss[0] + ss[2]) + (ss[1] + ss[3]));
++        const float mean  = red / 128.0f;
++        const float scale = rsqrtf(mean + (is_q ? eps_q : eps_k));
++        const int64_t tok = (int64_t) t * r * nh * 128;
++        if (is_q) {
++#pragma unroll
++            for (int gi = 0; gi < NG; ++gi) {
++                const int i = lane + 32 * gi;
++                const float o = sq * (scale * yv[gi]);
++                for (int st = 0; st < r - 1; ++st) {
++                    q_out[tok + (int64_t) st * nh * 128 + (int64_t) h * 128 + i] = 0.0f;
++                }
++                q_out[tok + (int64_t) (r - 1) * nh * 128 + (int64_t) h * 128 + i] = o;
++            }
++            if (row == 0) {
++                for (int i = lane; i < nh * r; i += 32) {
++                    const int gh = i % nh;
++                    const int gs = i / nh;
++                    g_out[(int64_t) t * nh * r + i] = gs == 0 ? gate[(int64_t) t * g_s2 + gh] : 0.0f;
++                }
++            }
++        } else {
++#pragma unroll
++            for (int gi = 0; gi < NG; ++gi) {
++                const int i = lane + 32 * gi;
++                k_out[tok + (int64_t) s * nh * 128 + (int64_t) h * 128 + i] = sk * (scale * yv[gi]);
++            }
++        }
++#pragma unroll
++        for (int gi = 0; gi < NG; ++gi) {
++            xw[gi][0] = xw[gi][1]; xw[gi][1] = xw[gi][2]; xw[gi][2] = xw[gi][3];
++            const int jp = t + 4;
++            xw[gi][3] = (jp < 3) ? sr[gi][jp] : ((jp - 3) < T ? x[(size_t) (jp - 3) * xs + c[gi]] : 0.0f);
++        }
++    }
++}
++
++// v rows: one warp per 64-channel value row (lane l holds channels l and l+32); the padded 64..127 columns are zero
++static __global__ void __launch_bounds__(256) nc_gdn_conv_front_v_kernel(
++        const float * state, const float * __restrict__ x, const float * __restrict__ w, const int C, const int T,
++        const gdn_conv_snap_args snap, const int nh, const int r, const int nv, const int64_t xs,
++        float * __restrict__ v_out) {
++    constexpr int NG = 2;
++    const int lane = threadIdx.x % WARP_SIZE;
++    const int warp = threadIdx.x / WARP_SIZE;
++    const int row  = blockIdx.x * (256 / WARP_SIZE) + warp;
++    if (row >= nh * r) return;
++    const int h = row % nh;
++    const int s = row / nh;
++    const int64_t c0 = (int64_t) nh * 128 * (1 + r) + (int64_t) s * nh * nv + (int64_t) h * nv;
++    const int t0 = blockIdx.y * 128;
++    float wr[NG][4], xw[NG][4], sr[NG][3];
++    int64_t c[NG];
++#pragma unroll
++    for (int gi = 0; gi < NG; ++gi) {
++        c[gi] = c0 + lane + 32 * gi;
++#pragma unroll
++        for (int k = 0; k < 4; ++k) wr[gi][k] = w[c[gi] * 4 + k];
++#pragma unroll
++        for (int k = 0; k < 3; ++k) sr[gi][k] = 0.0f;
++        if (t0 < 3) {
++#pragma unroll
++            for (int k = 0; k < 3; ++k) sr[gi][k] = state[c[gi] * 3 + k];
++        }
++    }
++    if (blockIdx.y == 0 && snap.n > 0) {
++#pragma unroll
++        for (int gi = 0; gi < NG; ++gi) {
++            for (int a = 0; a < snap.n; ++a) {
++#pragma unroll
++                for (int k = 0; k < 3; ++k) {
++                    const int jp = snap.col[a] + k;
++                    snap.dst[a][c[gi] * 3 + k] = (jp < 3) ? sr[gi][jp] : x[(size_t) (jp - 3) * xs + c[gi]];
++                }
++            }
++        }
++    }
++#pragma unroll
++    for (int gi = 0; gi < NG; ++gi) {
++#pragma unroll
++        for (int k = 0; k < 4; ++k) {
++            const int jp = t0 + k;
++            xw[gi][k] = (jp < 3) ? sr[gi][jp] : x[(size_t) (jp - 3) * xs + c[gi]];
++        }
++    }
++    const int tend = min(T, t0 + 128);
++    for (int t = t0; t < tend; ++t) {
++        float yv[NG];
++#pragma unroll
++        for (int gi = 0; gi < NG; ++gi) {
++            float sumf = 0.0f;
++#pragma unroll
++            for (int k = 0; k < 4; ++k) sumf += xw[gi][k] * wr[gi][k];
++            const float b = 0.0f;
++            sumf += b;
++            yv[gi] = ggml_cuda_op_silu_single(sumf);
++        }
++        const int64_t tok = (int64_t) t * r * nh * 128;
++#pragma unroll
++        for (int gi = 0; gi < NG; ++gi) {
++            const int i = lane + 32 * gi;
++            v_out[tok + (int64_t) s * nh * 128 + (int64_t) h * 128 + i] = yv[gi];
++            v_out[tok + (int64_t) s * nh * 128 + (int64_t) h * 128 + nv + i] = 0.0f;
++        }
++#pragma unroll
++        for (int gi = 0; gi < NG; ++gi) {
++            xw[gi][0] = xw[gi][1]; xw[gi][1] = xw[gi][2]; xw[gi][2] = xw[gi][3];
++            const int jp = t + 4;
++            xw[gi][3] = (jp < 3) ? sr[gi][jp] : ((jp - 3) < T ? x[(size_t) (jp - 3) * xs + c[gi]] : 0.0f);
++        }
++    }
++}
++
++static void nc_gdn_conv_front_launch(ggml_backend_cuda_context & ctx, const ggml_cuda_gdn_conv_match & m, const nc_gdn_conv_front_match & f) {
++    gdn_conv_snap_args snap{};
++    snap.n = m.n_snap;
++    for (int a = 0; a < m.n_snap; ++a) { snap.dst[a] = (float *) m.snap_dst[a]->data; snap.col[a] = m.snap_col[a]; }
++    const int nh = (int) f.nh, r = (int) f.r, nv = (int) f.nv, T = (int) m.T;
++    const unsigned gy = (unsigned) ((T + 127) / 128);
++    const dim3 grid_qk((unsigned) ((nh + nh * r + 7) / 8), gy);
++    const dim3 grid_v((unsigned) ((nh * r + 7) / 8), gy);
++    nc_gdn_conv_front_qk_kernel<<<grid_qk, 256, 0, ctx.stream()>>>(
++        (const float *) m.state->data, (const float *) m.x->data, (const float *) m.w->data, (int) m.C, T, snap,
++        nh, r, m.xs, (const float *) f.g->data, (int64_t) (f.g->nb[2] / sizeof(float)),
++        f.eps_q, f.sq, f.eps_k, f.sk,
++        (float *) f.q_out->data, (float *) f.k_out->data, (float *) f.g_out->data);
++    nc_gdn_conv_front_v_kernel<<<grid_v, 256, 0, ctx.stream()>>>(
++        (const float *) m.state->data, (const float *) m.x->data, (const float *) m.w->data, (int) m.C, T, snap,
++        nh, r, nv, m.xs, (float *) f.v_out->data);
++    CUDA_CHECK(cudaGetLastError());
++    if (nmx_step6_conv_front_census()) {
++        static int logged = 0;
++        if (__atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) == 0) {
++            GGML_LOG_INFO("NEMOCHONK_STEP6 conv_front_fused C=%lld T=%lld nh=%lld r=%lld nv=%lld qk_blocks=%lld v_blocks=%lld snaps=%d\n",
++                (long long) m.C, (long long) m.T, (long long) nh, (long long) r, (long long) nv,
++                (long long) grid_qk.x, (long long) grid_v.x, m.n_snap);
++        }
++    }
++}
++
++static int ggml_cuda_nc_gdn_conv_front_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i,
++        const ggml_cuda_gdn_conv_match & gm) {
++    static const bool dbg = [] { const char * e = getenv("LLAMA_NEMOCHONK_CONV_FRONT_DEBUG"); return e != nullptr && atoi(e) != 0; }();
++    static int declined = 0;
++    if (!nmx_step6_conv_front_on() || gm.conv_idx != i) return 0;
++    const int cc = ggml_cuda_info().devices[ctx.device].cc;
++    if (!GGML_CUDA_CC_IS_RDNA4(cc) || ggml_cuda_info().devices[ctx.device].warp_size != 32 ||
++            ggml_cuda_rms_norm_vec() || !ctx.stream_context().concurrent_events.empty()) {
++        if (dbg && declined++ == 0) GGML_LOG_INFO("NEMOCHONK_STEP6 conv_front decline: device/stream\n");
++        return 0;
++    }
++    nc_gdn_conv_front_match f;
++    if (!nc_gdn_conv_front_struct(cgraph, gm, f)) {
++        if (dbg && declined++ == 0) GGML_LOG_INFO("NEMOCHONK_STEP6 conv_front decline: struct T=%lld snap=%d n_snap=%d conv_idx=%d\n",
++            (long long) gm.T, (int) gm.snap, gm.n_snap, gm.conv_idx);
++        return 0;
++    }
++    {
++        const ggml_tensor * root = gm.state;
++        while (root->view_src != nullptr) root = root->view_src;
++        if (std::find(ctx.gdn_deferred_gathers.begin(), ctx.gdn_deferred_gathers.end(), root) != ctx.gdn_deferred_gathers.end()) {
++            if (dbg && declined++ == 0) GGML_LOG_INFO("NEMOCHONK_STEP6 conv_front decline: deferred state gather\n");
++            return 0;
++        }
++    }
++    if (f.q_out->data == nullptr || f.k_out->data == nullptr || f.v_out->data == nullptr || f.g_out->data == nullptr ||
++            f.g_root->data == nullptr) {
++        if (dbg && declined++ == 0) GGML_LOG_INFO("NEMOCHONK_STEP6 conv_front decline: null data\n");
++        return 0;
++    }
++    if (!(f.q_out->flags & GGML_TENSOR_FLAG_COMPUTE) || !(f.k_out->flags & GGML_TENSOR_FLAG_COMPUTE) ||
++            !(f.v_out->flags & GGML_TENSOR_FLAG_COMPUTE) || !(f.g_out->flags & GGML_TENSOR_FLAG_COMPUTE)) {
++        if (dbg && declined++ == 0) GGML_LOG_INFO("NEMOCHONK_STEP6 conv_front decline: output not COMPUTE\n");
++        return 0;
++    }
++    const ggml_tensor * outs[4] = { f.q_out, f.k_out, f.v_out, f.g_out };
++    for (int a = 0; a < 4; ++a) {
++        for (int b = a + 1; b < 4; ++b) if (gdn_conv_overlap(outs[a], outs[b])) return 0;
++        for (const ggml_tensor * src : { gm.x, gm.state, gm.w, f.g_root, f.g }) {
++            if (src != nullptr && gdn_conv_overlap(outs[a], src)) {
++                if (dbg && declined++ == 0) GGML_LOG_INFO("NEMOCHONK_STEP6 conv_front decline: output overlaps input (%s)\n", outs[a]->name);
++                return 0;
++            }
++        }
++        for (int s = 0; s < gm.n_snap; ++s) if (gdn_conv_overlap(outs[a], gm.snap_dst[s])) return 0;
++    }
++    nc_gdn_conv_front_launch(ctx, gm, f);
++    return f.last_idx - i;
++}
++
++// Before allocation: the last front node (the gate PAD) when the fused conv+front can apply, nullptr otherwise.
++// Keeping the conv's inputs and the gate input alive until it stops the allocator placing the front outputs over them.
++ggml_tensor * ggml_cuda_nc_gdn_conv_front_hold_until(const ggml_cgraph * cgraph, const ggml_cuda_gdn_conv_match & m,
++                                                     const ggml_tensor ** g_root) {
++    if (!nmx_step6_conv_front_on()) return nullptr;
++    if (!GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) return nullptr;
++    nc_gdn_conv_front_match f;
++    if (!nc_gdn_conv_front_struct(cgraph, m, f)) return nullptr;
++    if (g_root != nullptr) *g_root = f.g_root;
++    return cgraph->nodes[f.last_idx];
++}
++
+ // GGML_CUDA_FUSE_GDN_CONV_GATE_BETA=0: the conv + merged gate / beta one launch off (run time and graph_optimize alike)
+ static bool gdn_conv_gate_beta_on() {
+     static const bool on = [] { const char * e = getenv("GGML_CUDA_FUSE_GDN_CONV_GATE_BETA"); return e == nullptr || atoi(e) != 0; }();
+@@ -2010,6 +2426,9 @@ int ggml_cuda_gdn_conv_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgra
+         return 1;
+     }
+     if (node->op == GGML_OP_SSM_CONV && ggml_cuda_gdn_conv_match_at_conv(cgraph, i, gm)) {
++        if (const int n_nc_cf = ggml_cuda_nc_gdn_conv_front_try(ctx, cgraph, i, gm)) {
++            return n_nc_cf;
++        }
+         gdn_conv_norm_args na;
+         const int last = gdn_conv_norm_match(cgraph, gm, na, &ctx);
+         if (last > 0) {
+diff --git a/ggml/src/ggml-cuda/gdn-conv.cuh b/ggml/src/ggml-cuda/gdn-conv.cuh
+index eec94f18a..fb48af20c 100644
+--- a/ggml/src/ggml-cuda/gdn-conv.cuh
++++ b/ggml/src/ggml-cuda/gdn-conv.cuh
+@@ -42,6 +42,10 @@ bool ggml_cuda_gdn_conv_pattern_at_concat(const ggml_cgraph * cgraph, int i, ggm
+ // the pattern, and at one token also the q / k norm pair the decode fold needs (structure only): the delivery owns the chain
+ bool ggml_cuda_gdn_conv_claims_at_concat(const ggml_cgraph * cgraph, int i, ggml_cuda_gdn_conv_match & m);
+ ggml_tensor * ggml_cuda_gdn_conv_norm_hold_until(const ggml_cgraph * cgraph, const ggml_cuda_gdn_conv_match & m);
++// WIP STEP 6 bit 12: structure-only hold target (last front node) for the fused NemoChonk prefill conv + front
++// (ggml_cuda_nc_gdn_conv_front_try); nullptr when the fusion cannot apply.  g_root: the gate input's view root.
++ggml_tensor * ggml_cuda_nc_gdn_conv_front_hold_until(const ggml_cgraph * cgraph, const ggml_cuda_gdn_conv_match & m,
++                                                     const ggml_tensor ** g_root = nullptr);
+ bool ggml_cuda_gdn_conv_match_at_conv(const ggml_cgraph * cgraph, int j, ggml_cuda_gdn_conv_match & m);
+ void ggml_cuda_gdn_conv_write_tail(ggml_backend_cuda_context & ctx, const ggml_cuda_gdn_conv_match & m);
+ struct gdn_conv_norm_args;
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
 index 19a26b138..87d72e2a9 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
@@ -2302,7 +2761,7 @@ index 19a26b138..87d72e2a9 100644
          return n_cont_gate;
      }
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index acd7f41bd..e16de34c5 100644
+index acd7f41bd..831930aae 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -108,6 +108,7 @@
@@ -2366,7 +2825,29 @@ index acd7f41bd..e16de34c5 100644
              GGML_ASSERT(cuda_ctx->gdn_tail_pending == nullptr && "a skipped GDN conv tail store was never written");
              GGML_ASSERT(cuda_ctx->gdn_row_rec.g1 == nullptr && "a recorded replay-row GDN conv was never launched");
              GGML_ASSERT(cuda_ctx->gdn_grb_rec.cont == nullptr && "a deferred GDN pending-input gather batch was never launched");
-@@ -16299,6 +16325,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -14016,6 +14042,21 @@ static void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx
+                         params->add_alloc_dep(params->user_data, gm.conv_out, until);
+                         params->add_alloc_dep(params->user_data, cgraph->nodes[i], until);
+                     }
++                    // WIP STEP 6 bit 12: the fused NemoChonk prefill conv + front writes the front's outputs at the
++                    // conv node, holding the conv inputs and the gate input alive until the last front node
++                    {
++                        const ggml_tensor * nc_cf_g = nullptr;
++                        if (ggml_tensor * until = ggml_cuda_nc_gdn_conv_front_hold_until(cgraph, gm, &nc_cf_g)) {
++                            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gm.x_root), until);
++                            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gm.state), until);
++                            if (gm.state_win) {
++                                params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gm.state_win), until);
++                            }
++                            if (nc_cf_g) {
++                                params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(nc_cf_g), until);
++                            }
++                        }
++                    }
+                 }
+                 continue;
+             }
+@@ -16299,6 +16340,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
              return true;
          case GGML_OP_LIGHTNING_INDEXER:
              return ggml_cuda_lightning_indexer_supported(dev_ctx->device, op);
