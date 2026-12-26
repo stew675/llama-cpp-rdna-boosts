@@ -2494,3 +2494,27 @@ A/B is noisy and the 131K indexer candidate distribution is still unmeasured.  (
 family-switch row (`r656-nemochonk-sparse-attn`, `GREEDY-PURITY.md` §132/§46) + 17 exact rows added.  Record:
 `WORKLOG.md` 261226.024; `INVARIANTS.md` r656; `GREEDY-PURITY.md` §132; `benchmarks/2026-12-26-nemochonk-prefill-promotion.md`;
 `patches/README.md` 261226.024; `DIAGNOSTIC.md`/`ENVIRONMENT.md` §70.
+
+
+## 24. Release actions and post-promotion campaign cleanup (2026-12-26)
+
+Release **`v20-9c6a37dab-r656`** was merged, tagged and published by `WORKLOG.md` 261226.025: merge commit
+`f046b583` on `main` (parents `75abc0d7` + `e6cb8a6c`), annotated tag `v20-9c6a37dab-r656` (tag object
+`6c03892a`), main/tag pushed to `origin`; whole-set `all` build rc 0 at tree
+`a597a4b88d26eccda3db9ce0f240b45127350ee9`; `scripts/fork-refresh.sh --push --yes` re-cut the personal fork's
+`rdna-boosts` branch at base `9c6a37dab`, tree `a597...`, tip `73de104ef` == `release.json.tip` (pushed
+`b03bdd0ac -> 73de104ef`; `gh api` confirms sha `73de104ef...`, tree `a597...`).  `scripts/build-containers.sh
+--verify-only` immediately after the tag reported 3 missing / 0 stale / 0 module-coverage / 3/6 present (the
+release-tagged `full-rocm-10.2` / `rocm-10.2` tags and module coverage missing; the moving tags still carried
+the previous release) — the off-host `radiance` worker builds them from the pushed tag, so container publish is
+owed/verify after the worker reports, the same state as r655.
+
+**Campaign directory cleanup.**  Now that the promoted code lives in the delivery, the historical WIP backup
+directory `wip/nemochonk-prefill/patches/` (29 files, 2.3 MB, r655-base WIP cuts) and the spent
+`PROMPT-rebase-and-promote.md` were removed from the campaign directory.  They remain recoverable from git
+history (campaign commits `5402d8124` / `24202254`, branch `backup/nemochonk-r655-wip`; the delivery's own
+`patches/` carries the promoted code).  What remains in the campaign directory is the documentation/evidence of
+what was done (`README.md`, `HANDOVER.md`, `MEASUREMENTS.md` §§1-24, `results/` logs and logit dumps,
+`benchmarks/2026-12-26-nemochonk-prefill-promotion.md`) and the material for the remaining work (`PLAN.md`,
+`HANDOVER.md`, `prompts/`, `tools/`).  The campaign stays **OPEN** for STEP 6 leftovers + STEP 7; no archive
+move, no stub.

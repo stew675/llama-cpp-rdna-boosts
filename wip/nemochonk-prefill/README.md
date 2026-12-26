@@ -1,34 +1,28 @@
 # NemoChonk prefill campaign — long-context prompt reading for llama.cpp on RDNA4
 
-**Status: OPEN — validated subset promoted into the delivery (`v20-9c6a37dab-r656`, 2026-12-26); remaining
-STEP 6 leftovers + STEP 7 stay in this campaign.**  The promoted code now lives in the delivery blocks
-(`0000`/`0004`/`0005`/`0006`/`0007`/`0010`/`0012`/`0016`) with named default-ON kill switches; the campaign's
-WIP backups under `patches/` are **historical cuts** (nothing here is applied automatically), no block is
-proposed, and no `TODO.md` handle is taken.  This directory is the campaign record; `PLAN.md` is the work plan
-and `HANDOVER.md` is the start-here handover.  See `MEASUREMENTS.md` §23 for the promotion record.
+**Status: OPEN — validated subset promoted and released in `v20-9c6a37dab-r656` (2026-12-26); remaining STEP 6
+leftovers + STEP 7 stay in this campaign.**  The promoted subset (STEP 1-3, STEP 4/4b, STEP 5 bits 0+2, STEP 6
+bits 0-12, derived causal kq mask; refuted STEP 4 bits 2/3 and STEP 5 bit 1 excluded) now lives in the delivery
+blocks `0000`/`0004`/`0005`/`0006`/`0007`/`0010`/`0012`/`0016`, default ON behind named `FEATURE=0` kill
+switches (`DIAGNOSTIC.md`/`ENVIRONMENT.md` §70, `scripts/numeric-defaults.tsv` rows `r656-nemochonk-*`); release
+`v20-9c6a37dab-r656` (base `9c6a37dab`, derived tip `73de104ef`, tree
+`a597a4b88d26eccda3db9ce0f240b45127350ee9`, main commit `f046b583`) is tagged/pushed and the personal fork's
+`rdna-boosts` branch is refreshed (`73de104ef`).  No block is proposed and no `TODO.md` handle is taken.
 
-**Current state (2026-12-26, after `MEASUREMENTS.md` §22):** rebased onto the r655 delivery tree
-(`v20-9c6a37dab-r655`, base `9c6a37dab`, delivery tip `b03bdd0ac`, tree
-`de2ca0be3fd4a010c9e234e7c6e64129886b31a2`).  WIP branch tip **`5402d8124`** (tree
-`790d8352f8c000a17706ef5b013adcba779b9bcc`, `build-rocm` built); recommended WIP configuration
-`LLAMA_NEMOCHONK_SPARSE_TOPK=3 LLAMA_NEMOCHONK_INDEXER_TOPK=1 LLAMA_NEMOCHONK_STEP3=3
-LLAMA_NEMOCHONK_MXFP4_EXPERT=3 LLAMA_NEMOCHONK_STEP5=5 LLAMA_NEMOCHONK_STEP6=8191
-LLAMA_NEMOCHONK_DERIVED_MASK=1` (all switches default-off in the delivery).  STEP 6 carries bits 0-12
-(routed activation + Q8_1 cache, indexer masked-key skip, GDN front 128-thread fold, prefill hc
-read/write + RMS_NORM + BF16 src1 fusion, derived causal kq mask, filter K-tile bound/pre-dequant,
-split-after-down prefetch, narrow RDNA4 `rms_norm`, BV=32 rectangular scan, KKT K LDS staging, prefill
-GDN tail fusion, FFN-act BF16 producer, fused prefill GDN conv + front).  All oracles are exact and
-green on the r655 base (§22): pinned 8K text `77e8cc853f26`, production-default 8K `c9756d944848`,
-8K/32K logits 0.000000, 32K KLD 0.000570 / 98.968 % PASS against the r646 base, MTP and rs-depth PASS,
-decode unchanged, 299K pinned compute buffer 4420.72 MiB + host 491.09 MiB and arena 17502.6 MiB >
-8225.3 MiB floor.  Shipping-default bit-12 delta reproduces §21: 32K **4379.7 -> 4511.5** tok/s
-(+3.01 %), 131K **3245.7 -> 3302.0** (+1.73 %), 64K flat within run noise (6 pairs); paired 32K kernel
-profile 7362.1 -> 7164.4 ms (-2.69 %, conv+front 586.3 -> 371.6 ms).  **Promotion status:** the validated subset (STEP 1-3, STEP 4/4b, STEP 5 bits 0+2, STEP 6 bits 0-12,
-derived causal kq mask; refuted STEP 4 bits 2/3 and STEP 5 bit 1 excluded) was promoted into the delivery as
-`v20-9c6a37dab-r656` (release `v20-9c6a37dab-r656`, base `9c6a37dab`, derived tip `73de104ef`, tree
-`a597a4b88d26eccda3db9ce0f240b45127350ee9`; see `MEASUREMENTS.md` §23) and is default ON behind named
-kill switches (`DIAGNOSTIC.md`/`ENVIRONMENT.md` §70).  The campaign stays OPEN for the remaining STEP 6/STEP 7
-work; the WIP backups are historical.
+**What this directory holds now (post-promotion):** the documentation and evidence of what was done
+(`README.md`, `HANDOVER.md`, `MEASUREMENTS.md` §§1-24, `results/`, and the delivery record
+`benchmarks/2026-12-26-nemochonk-prefill-promotion.md`) plus the material for the remaining work (`PLAN.md`,
+`HANDOVER.md`, `prompts/`, `tools/`).  The historical WIP backup patch directory and the spent promotion prompt
+were removed at release — nothing here is applied automatically and the promoted code lives in the delivery;
+the old WIP cuts are recoverable from git history at commits `5402d8124` / `24202254`.
+
+**Latest historical validation (§22, r655 base):** pinned 8K text `77e8cc853f26`, production-default 8K
+`c9756d944848`, 8K/32K logits 0.000000, 32K KLD 0.000570 / 98.968 % PASS against the r646 base, MTP and
+rs-depth PASS, decode unchanged, 299K pinned compute buffer 4420.72 MiB + host 491.09 MiB and arena 17502.6
+MiB > 8225.3 MiB floor; 32K 4379.7 -> 4511.5 tok/s (+3.01 % vs STEP6=4095), 131K 3245.7 -> 3302.0 (+1.73 %),
+64K flat; paired 32K kernel profile 7362.1 -> 7164.4 ms (-2.69 %, conv+front 586.3 -> 371.6 ms).  The release
+promotion and post-release record are `MEASUREMENTS.md` §23-§24.
+
 ## Goal
 
 Close the large prefill gap for Mistral 5 NemoChonk (`nemochonk` architecture) on RDNA4 (`gfx1201`) in
