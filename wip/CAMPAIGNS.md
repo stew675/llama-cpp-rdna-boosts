@@ -1,3 +1,14 @@
+> **ARCHIVED (2026-12-26, r654): PR #661 Q8_1 cache offset-view key walk landed in blocks `0000` + `0012`** --
+> contributor PR #661 (`@overdoingism` `register`) was merged into `main` (`00e2d5d8`) for the formal
+> merged-PR acknowledgement, then folded by line ownership into existing blocks `0000` (six of seven sites plus
+> the new `MUL_MAT_OFFSET_VIEWS` op case) and `0012` (the RDNA3_0 `x2_half` site) in `v20-9c6a37dab-r654`
+> (tree `0141444df7d464456b47c98cbd132e0107782031`, derived tip `e5ee0d7c2`).  The walk now compares with the
+> next tensor before stepping, so an offset view is keyed on itself instead of its parent; gate 82 gains the
+> offset-view arm and `GREEDY-PURITY.md` §55 carries the corrected expression.  The submission dir is preserved
+> (no stub) under `archive/work/pr-661-q8-1-key-offset-view-r647/`; record `WORKLOG.md` 261226.018,
+> `INVARIANTS.md` r654, `patches/README.md` 261226.018,
+> `benchmarks/2026-12-26-pr661-q8-1-key-offset-view.md`.
+
 > **ARCHIVED (2026-12-26, r653): PR #660 fused-op probe fixes landed in block `0012`** --
 > contributor PR #660 (`@overdoingism` `register`) was merged into `main` (`b62af57f`) for the formal
 > merged-PR acknowledgement, then folded into existing block `0012` in `v20-9c6a37dab-r653`

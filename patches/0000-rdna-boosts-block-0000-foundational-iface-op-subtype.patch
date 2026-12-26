@@ -1,4 +1,4 @@
-From 0e9befb7e4d1609e5ae84b06c39bb07580c06a0c Mon Sep 17 00:00:00 2001
+From dc42dfe45dde1e395bd48f1980763c686bfe9ddf Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:43 -0600
 Subject: [PATCH 00/20] rdna-boosts: block 0000: foundational iface: op/subtype
@@ -83,6 +83,8 @@ not mark a node (including every LLAMA_SEQPAR=0 graph) is unchanged.  ENVIRONMEN
 r573 (contributor PR #566, @zhq445078388, register in CONTRIBUTORS.md): H2D stage ring-slot tail padding.  llama_context's slab transport unit reserves 2048 B (was 512 B) to cover quantized MATRIX_ROW_PADDING tails, 256-byte pipeline packing alignment and h2d_stage_buffer's internal slack; the Meta staging path queries the target device buffer type's get_alloc_size via ggml_backend_meta_stage_tensor_alloc_size so a reused ring slot's tail is sized and zeroed.
 
 r625 (contributor PR #630, @briansp2020, register in CONTRIBUTORS.md): the verify-width dense row concat also takes RDNA3_0 Q8_0 (2..4 tokens).  It is gated by GGML_CUDA_MMVQ_ROW_CONCAT_VERIFY and the Q8_0 arm GGML_CUDA_MMVQ_ROW_CONCAT_VERIFY_Q8; every segment must share the type, K, row stride and row count, and each segment's own launch must take the concatenated launch's small_m and rows-per-block configuration (`calc_rows_per_block_weight`), while a concatenated grid in gfx1100's second dispatch-stall band [2*slots-32, 2*slots] is left as two launches.  Each row keeps its own unchanged dot product: bit-identical (width probe P=2048 identical; server MTP-2 1024-token text `a73ba20d92e3` / `abe86d7d5261` and acceptance 381/568 / 397/554 identical).  The existing GGML_CUDA_GDN_EPI_LOG `row_concat_verify:` line is the census.  Measured gfx1100 Qwen4-35B-A3B UD-Q4_K_XL MTP-2 (12 interleaved loads): the verify-width rows-per-block rule +1.7 %, this row concat +0.9..1.0 %, total +2.8 % sky / +2.6 % hash table.
+
+r654 (contributor PR #661, register @overdoingism): the Q8_1 activation cache's view-key walk stops at the first pointer change.  The loop compared `src1->data` with the key it already stood on (`src1` itself on the first turn), so it always took one step and an offset view was keyed on its parent; two views of one tensor with the same row layout then shared one entry and the second MUL_MAT computed with the first's rows.  The condition now compares with the next tensor (`src1_key->view_src->data`) in this block's six sites (mmvq.cu x4, unary.cu x2); offset-free views keep sharing the root's entry.  Added `test-backend-ops` case `MUL_MAT_OFFSET_VIEWS` (two offset views of one parent in one graph; Q4_K/Q5_K/Q8_0; 1/2/4/8 rows).
 ---
  common/arg.cpp                                |    5 +
  common/chat.cpp                               |    2 +
@@ -239,7 +241,7 @@ r625 (contributor PR #630, @briansp2020, register in CONTRIBUTORS.md): the verif
  tests/test-backend-ops/common.cpp             |   76 +-
  tests/test-backend-ops/common.h               |    5 +-
  tests/test-backend-ops/fusion.cpp             |  429 +-
- tests/test-backend-ops/gemm.cpp               |  144 +-
+ tests/test-backend-ops/gemm.cpp               |  197 +-
  tests/test-backend-ops/main.cpp               |    6 +-
  tests/test-backend-ops/other.cpp              |  350 +-
  tests/test-backend-ops/recurrent.cpp          |  136 +-
@@ -263,7 +265,7 @@ r625 (contributor PR #630, @briansp2020, register in CONTRIBUTORS.md): the verif
  tools/server/server-slot-sched.cpp            |  239 +-
  tools/server/server-slot-sched.h              |    8 +
  .../tests/unit/test_kv_keep_only_active.py    |   21 +
- 179 files changed, 25306 insertions(+), 6827 deletions(-)
+ 179 files changed, 25359 insertions(+), 6827 deletions(-)
  create mode 100644 ggml/include/ggml-ext.h
  create mode 100644 ggml/include/ggml-hc.h
  create mode 100644 ggml/include/ggml-meta.h
@@ -21204,7 +21206,7 @@ index 000000000..ed00d5c7d
 +#define WMMA(sa, a, sb, b, c) __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(sa, a, sb, b, c, false)
 +#define WMMA(sa, a, sb, b, c) (c)
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index 1c40c7e36..8ea4f2928 100644
+index 1c40c7e36..f8555d947 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
 @@ -5,16 +5,50 @@
@@ -23498,7 +23500,7 @@ index 1c40c7e36..8ea4f2928 100644
 +        // root's data pointer, but the buffer is filled from this tensor's pointer, so only
 +        // offset-free views may take the root's entry.
 +        const ggml_tensor * src1_key = src1;
-+        while (src1_key->view_src != nullptr && src1->data == src1_key->data) {
++        while (src1_key->view_src != nullptr && src1->data == src1_key->view_src->data) {
 +            src1_key = src1_key->view_src;
 +        }
 +        const int64_t src1_s11 = src1->nb[1] / ts_src1;
@@ -23577,7 +23579,7 @@ index 1c40c7e36..8ea4f2928 100644
 +    const int64_t ne10_padded = GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING);
 +    const size_t src1_q8_1_size = src1->ne[3]*src1->ne[2] * src1->ne[1]*ne10_padded * sizeof(block_q8_1)/QK8_1;
 +    const ggml_tensor * src1_key = src1;
-+    while (src1_key->view_src != nullptr && src1->data == src1_key->data) {
++    while (src1_key->view_src != nullptr && src1->data == src1_key->view_src->data) {
 +        src1_key = src1_key->view_src;
 +    }
 +    const int64_t src1_s11 = src1->nb[1] / ts_src1;
@@ -23825,7 +23827,7 @@ index 1c40c7e36..8ea4f2928 100644
 +    const int64_t ne10_padded = GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING);
 +    const size_t src1_q8_1_size = src1->ne[3]*src1->ne[2] * src1->ne[1]*ne10_padded * sizeof(block_q8_1)/QK8_1;
 +    const ggml_tensor * src1_key = src1;
-+    while (src1_key->view_src != nullptr && src1->data == src1_key->data) {
++    while (src1_key->view_src != nullptr && src1->data == src1_key->view_src->data) {
 +        src1_key = src1_key->view_src;
 +    }
 +    const int64_t src1_s11 = src1->nb[1] / ts_src1;
@@ -24012,7 +24014,7 @@ index 1c40c7e36..8ea4f2928 100644
 +    const int64_t ne10_padded = GGML_PAD(swiglu->ne[0], MATRIX_ROW_PADDING);
 +    const size_t q8_1_size = swiglu->ne[3]*swiglu->ne[2] * swiglu->ne[1]*ne10_padded * sizeof(block_q8_1)/QK8_1;
 +    const ggml_tensor * src1_key = swiglu;
-+    while (src1_key->view_src != nullptr && swiglu->data == src1_key->data) {
++    while (src1_key->view_src != nullptr && swiglu->data == src1_key->view_src->data) {
 +        src1_key = src1_key->view_src;
 +    }
 +    const int64_t s11 = swiglu->nb[1] / ts_src1;
@@ -25701,7 +25703,7 @@ index 9504406b0..2a9fe45d0 100644
      bool sigmoid{};
      bool sqrt_softplus{};
 diff --git a/ggml/src/ggml-cuda/unary.cu b/ggml/src/ggml-cuda/unary.cu
-index e6c6e1ebc..9b1549355 100644
+index e6c6e1ebc..a4b8f9b24 100644
 --- a/ggml/src/ggml-cuda/unary.cu
 +++ b/ggml/src/ggml-cuda/unary.cu
 @@ -1,7 +1,21 @@
@@ -26143,7 +26145,7 @@ index e6c6e1ebc..9b1549355 100644
 +    const ggml_tensor * src1_key = src1;
 +    // The cache identity is the root's data pointer, but the buffer is filled from this
 +    // tensor's pointer, so only offset-free views may take the root's entry.
-+    while (src1_key->view_src != nullptr && src1->data == src1_key->data) {
++    while (src1_key->view_src != nullptr && src1->data == src1_key->view_src->data) {
 +        src1_key = src1_key->view_src;
 +    }
 +
@@ -26250,7 +26252,7 @@ index e6c6e1ebc..9b1549355 100644
 +            const ggml_tensor * a_key = a;
 +            // The cache identity is the root's data pointer, but the buffer is filled from this
 +            // tensor's pointer, so only offset-free views may take the root's entry.
-+            while (a_key->view_src != nullptr && a->data == a_key->data) {
++            while (a_key->view_src != nullptr && a->data == a_key->view_src->data) {
 +                a_key = a_key->view_src;
 +            }
 +            const int64_t ne10_padded = GGML_PAD(a->ne[0], MATRIX_ROW_PADDING);
@@ -38991,10 +38993,77 @@ index 2234cd45e..d70619e2d 100644
                  test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, type_b, 32, 4, false, 1792, bs, 2048, 1));
              }
 diff --git a/tests/test-backend-ops/gemm.cpp b/tests/test-backend-ops/gemm.cpp
-index c4ae98f33..a3dbdb662 100644
+index c4ae98f33..ad08fa976 100644
 --- a/tests/test-backend-ops/gemm.cpp
 +++ b/tests/test-backend-ops/gemm.cpp
-@@ -1150,6 +1150,13 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
+@@ -51,6 +51,52 @@ struct test_mul_mat_reorder_then_big_batch : public test_case {
+     }
+ };
+
++// Two MUL_MATs of one quantized weight on two views of one tensor that differ only in their offset.  A backend that
++// caches the quantized activation must not give the second product the rows of the first.
++struct test_mul_mat_offset_views : public test_case {
++    const ggml_type type;
++    const int64_t   n;   // rows of each view
++    const int64_t   o1;  // first row of each view
++    const int64_t   o2;
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "MUL_MAT_OFFSET_VIEWS";
++    }
++
++    test_group group(ggml_tensor *) override { return TEST_GROUP_GEMM; }
++
++    // the cache lives for one graph, so both products have to run in the same one
++    bool run_whole_graph() override { return true; }
++
++    std::string vars() override {
++        return VARS_TO_STR4(type, n, o1, o2);
++    }
++
++    test_mul_mat_offset_views(ggml_type type = GGML_TYPE_Q4_K, int64_t n = 1, int64_t o1 = 0, int64_t o2 = 8)
++        : type(type), n(n), o1(o1), o2(o2) {}
++
++    double max_nmse_err() override {
++        return 5e-4; // same as test_mul_mat
++    }
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * w = ggml_new_tensor_2d(ctx, type, 1024, 256);
++        ggml_set_name(w, "w");
++
++        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1024, 32);
++        ggml_set_name(x, "x");
++        x = ggml_scale(ctx, x, 1.0f); // a computed parent, as in a model graph
++
++        ggml_tensor * mm1 = ggml_mul_mat(ctx, w, ggml_view_2d(ctx, x, 1024, n, x->nb[1], o1*x->nb[1]));
++        ggml_tensor * mm2 = ggml_mul_mat(ctx, w, ggml_view_2d(ctx, x, 1024, n, x->nb[1], o2*x->nb[1]));
++
++        ggml_tensor * out = ggml_concat(ctx, mm1, mm2, 1);
++        ggml_set_name(out, "out");
++        return out;
++    }
++};
++
+ // GGML_OP_MUL_MAT
+ struct test_mul_mat : public test_case {
+     // lives in gemm.cpp, its fused cases too
+@@ -985,6 +1031,13 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
+         test_cases.emplace_back(new test_mul_mat_reorder_then_big_batch(type, 128));
+     }
+
++    for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q8_0}) {
++        for (int64_t n : {1, 2, 4, 8}) {
++            test_cases.emplace_back(new test_mul_mat_offset_views(type, n, 0, 8));
++            test_cases.emplace_back(new test_mul_mat_offset_views(type, n, 8, 16));
++        }
++    }
++
+     // FWHT tests
+     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F32, 128, 1, 128));
+     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F32, 64, 1, 64));
+@@ -1150,6 +1203,13 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
      test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 128, 128, false, 8192, 1, 5120)); // Llama-4-Maverick-17B-128E-PAB-Q8_0
      test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8192, 1, 5120, {128, 1}, {1, 1}));
      test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8192, 512, 5120, {128, 1}, {1, 1}));
@@ -39008,7 +39077,7 @@ index c4ae98f33..a3dbdb662 100644
  #endif
  
      for (ggml_type type_a : all_types) {
-@@ -1176,6 +1183,19 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
+@@ -1176,6 +1236,19 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
          }
      }
  
@@ -39028,7 +39097,7 @@ index c4ae98f33..a3dbdb662 100644
      // The SYCL backend picks between one and two output rows per subgroup by row count when there
      // are two destination columns (Q4_K_MMVQ_ROW_PAIR_MIN_NROWS in ggml-sycl/mmvq.cpp). Cover both
      // sides of that boundary, including an odd row count above it for the row-pair tail.
-@@ -1275,6 +1295,33 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
+@@ -1275,6 +1348,33 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
      test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 16, 1048577, 3, {1, 1}, {1, 1}));
      test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 32, 509, 2112, {1, 1}, {1, 1}));
      test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 32, 509, 2112, {1, 1}, {1, 1}));
@@ -39062,7 +39131,7 @@ index c4ae98f33..a3dbdb662 100644
  
      // few src1 rows (speculative verify): odd m, a single K block, long K, every tile width, broadcast batches
      for (int64_t n : {2, 3, 5, 8, 9, 13, 16}) {
-@@ -1424,6 +1471,11 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
+@@ -1424,6 +1524,11 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
      }
      test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 8, 2, false, 72, 16, 2304));
      test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 4, 4, false, 72, 16, 2304, 80, false, false, 2));
@@ -39074,7 +39143,7 @@ index c4ae98f33..a3dbdb662 100644
  
  #if 0
      {
-@@ -1863,7 +1915,11 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
+@@ -1863,7 +1968,11 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
      test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_TQ1_0, GGML_TYPE_F32, 28, 10, false, 1024, 1, 4096));
      test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_TQ1_0, GGML_TYPE_F32, 128, 8, false, 1024, 1, 2048));
  
@@ -39087,7 +39156,7 @@ index c4ae98f33..a3dbdb662 100644
      for (ggml_type ta : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
          for (int n : {9, 16, 33, 64}) {
              test_cases.emplace_back(new test_mul_mat_id_dup(ta, GGML_TYPE_F32, 28, 10, false, 1024, n, 256));
-@@ -1874,6 +1930,7 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
+@@ -1874,6 +1983,7 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
          test_cases.emplace_back(new test_mul_mat_id_dup(ta, GGML_TYPE_F32, 1025, 10, false, 64, 33, 256, 0, true));
          test_cases.emplace_back(new test_mul_mat_id_dup(ta, GGML_TYPE_F32, 2050, 10, true, 64, 33, 256));
      }
@@ -39095,7 +39164,7 @@ index c4ae98f33..a3dbdb662 100644
  
      for (ggml_type type_a : all_types) {
          test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 4, 2, false, 64, 16, 3*ggml_blck_size(type_a)));
-@@ -1952,6 +2009,16 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
+@@ -1952,6 +2062,16 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
              test_cases.emplace_back(new test_mul_mat_id_skip_all(type_a, GGML_TYPE_F32, 8, 4, false, 96, n, 512, 0, false, true));
          }
      }
@@ -39112,7 +39181,7 @@ index c4ae98f33..a3dbdb662 100644
      // BF16 src1, CUDA takes MMVF for these
      for (int n : {1, 2, 8}) {
          test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_BF16, GGML_TYPE_BF16, 8, 4, false, 96, n, 512, 0, false, true));
-@@ -2049,6 +2116,11 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
+@@ -2049,6 +2169,11 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
          test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32,  GGML_TYPE_F32, 3, n, 1, {1, 1}, {1, 1})); // write
      }
  
@@ -39124,7 +39193,7 @@ index c4ae98f33..a3dbdb662 100644
      // hyper-connection stream mixes: 3 streams, 3072 features, 512 tokens
      test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 1, 3072*512, 3, {1, 1}, {1, 1}));
      test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 3, 3072*512, 3, {1, 1}, {1, 1}));
-@@ -2111,6 +2183,30 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
+@@ -2111,6 +2236,30 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
          }
      }
  
@@ -39155,7 +39224,7 @@ index c4ae98f33..a3dbdb662 100644
      test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F8_E4M3, GGML_TYPE_BF16, 128, 8, false, 768, 64, 2048));
      test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 128, 8, false, 768, 64, 2048));
      test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 128, 8, false, 768, 512, 2048));
-@@ -2118,16 +2214,16 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
+@@ -2118,16 +2267,16 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
      test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3, GGML_TYPE_BF16, 768, 512, 2048, {1, 1}, {1, 1}));
  
      // qwen3-30b-a3b
@@ -39176,7 +39245,7 @@ index c4ae98f33..a3dbdb662 100644
              for (ggml_type type_b : {GGML_TYPE_F32}) {
                  test_cases.emplace_back(new test_mul_mat_id(type_a, type_b, 32, 4, false, 1792, bs, 2048));
              }
-@@ -2142,4 +2238,42 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
+@@ -2142,4 +2291,42 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
              }
          }
      }

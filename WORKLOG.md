@@ -16,6 +16,55 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261226.018 (r654) -- contributor PR #661 integrated (blocks `0000` + `0012`): the Q8_1 cache's view-key walk stops at the first pointer change; release v20-9c6a37dab-r654 prepared
+
+**Submission.**  GitHub PR #661 (`@overdoingism`, register) follows up PR #218 (r132): the Q8_1 activation cache's
+view-key walk compares `src1->data` with the key it already stands on (`src1` itself on the first turn), so the
+condition is always true and the walk always takes one step.  An offset view is therefore keyed on its parent (the
+root) although `quantize_row_q8_1_cuda` fills the arena from the view's own pointer; two offset views of one parent
+with the same canonical row layout share one entry and the second `MUL_MAT` computes with the first's rows.  The PR
+fixes all seven sites by comparing with the next tensor (`src1_key->view_src->data`: five in `mmvq.cu`, two in
+`unary.cu`), adds `test-backend-ops` case `MUL_MAT_OFFSET_VIEWS` (one weight times two offset views of one computed
+parent in one graph; Q4_K/Q5_K/Q8_0; 1/2/4/8 rows; offsets 0/8 and 8/16), and notes that `GREEDY-PURITY.md` §55 has
+the old expression.  No new env var, CLI option, `#define` or arithmetic change.
+
+**Assessment (accuracy of claims).** Both the defect and the fix are as described.  On gfx1201 / ROCm 10.2:
+`test-backend-ops -o MUL_MAT_OFFSET_VIEWS` read **0/24** on the r653 tree and **24/24** with the fix; the new test
+is well-formed (`--check-groups` 40637/40637), `test-backend-ops -o MUL_MAT` is 3796/3796, and the canonical
+prefill-logit point is **0.000000 / 100.000 %** with unchanged coherence.  As the submitter says, no model in the
+fleet was found to deliver an offset view as a `MUL_MAT` `src1`, so this is a latent correctness repair with no
+visible text symptom today; the op case is the oracle.  The one site the submitter could not test (the RDNA3_0-only
+`mmvq.cu` `x2_half` repacked Q4_K activation, added by PR #644) carries the identical one-line condition and was
+folded into block `0012`; the gfx1100 and gfx1151 whole-set builds both pass the new case.
+
+**Integration.**  The PR branch was merged into `main` first (`00e2d5d8`) for the formal merged-PR acknowledgement,
+then the rebased diff was folded by line ownership into existing blocks (no block added, renumbered or retired):
+block `0000` carries six of the seven sites (`mmvq.cu` x4, `unary.cu` x2) and the new `test-backend-ops` case; block
+`0012` carries the `mmvq.cu` `x2_half` site.  Both block commit messages gained the r654 PR #661 note.  Gate **82**
+`scripts/gate-q8-1-cache-lifetime.sh` gained the offset-view arm (`test-backend-ops -o MUL_MAT_OFFSET_VIEWS`,
+`TEST_BACKEND_OPS` override); `GREEDY-PURITY.md` §55 carries the corrected rule expression; the submission
+directory was moved whole to `archive/work/pr-661-q8-1-key-offset-view-r647/` with `RESOLUTION.md` (no stub) and
+`wip/CAMPAIGNS.md` archived note.
+
+**Validation (tree `0141444df7d464456b47c98cbd132e0107782031`, derived tip `e5ee0d7c2`, release
+`v20-9c6a37dab-r654`).**  `scripts/validate-set.sh` PASS (strict 21/21 fresh-tarball apply, tree match,
+checksums/counts, closure 9 within ratchet 32, block syntax 74 within 76, hub churn 0, rung 0 unexplained / 0 moved /
+0 new, credit 0 debt); whole-set `all` build rc 0 on gfx1201, gfx1100 (`fingon`) and gfx1151 (`halo`);
+`test-backend-ops -o MUL_MAT_OFFSET_VIEWS` **24/24** on all three arches (pre-fix 0/24 on gfx1201), `-o MUL_MAT`
+3796/3796 and `--check-groups` 40637/40637; gate **82** PASS including the offset-view arm (Qwen4-35B-A3B Q8_0 as
+the model present on this box: PPL `3.7064 +/- 0.39011`, two fresh CLI starts `c5ab6d894de5`, GPU journal clean);
+canonical `gate-prefill-logits.sh` **0.000000 / 100.000 %** (Qwen3.8-27B Q8_0, GPU journal clean); coherence
+Qwen3.5-4B Q8_0 `111 chars sha=7e6229b260f6` on 1 GPU and 3-GPU `-sm tensor`; gfx1100 (`fingon`) 9B `116 chars
+sha=0fcee4c7c9cb`; gfx1151 (`halo`) 4B `111 chars sha=7e6229b260f6`; `check-offline-tests.sh` PASS (4
+environment-exempt); `check-gen-docs.sh` PASS; `check-shlib-symbols.sh` 16/16; `check-windows-portability.sh` and
+`check-windows-paths.sh` PASS; `build-containers.sh --check-module` covers all eleven image architectures.
+
+**Records.** `patches/README.md` 261226.018; `INVARIANTS.md` r654; `CONTRIBUTORS.md` PR #661; `GREEDY-PURITY.md`
+§55 corrected; `scripts/gate-q8-1-cache-lifetime.sh` + `scripts/README.md` + `MANIFESTS.md` gate 82;
+`benchmarks/2026-12-26-pr661-q8-1-key-offset-view.md`; `archive/work/pr-661-q8-1-key-offset-view-r647/`;
+`wip/CAMPAIGNS.md`.  Release `v20-9c6a37dab-r654` prepared: `release.json` tree
+`0141444df7d464456b47c98cbd132e0107782031`, tip `e5ee0d7c2`.
+
 ## 261226.017 (r653) -- release actions: PR #660 merged/answered, release tagged, fork refreshed; container publish owed
 
 **Release actions.**  Integration commit `74dfbf6c` on `main` tagged annotated `v20-9c6a37dab-r653` (`git ls-remote origin refs/tags/v20-9c6a37dab-r653` -> `07002a3d9ea6eddaa0b38c767e84b34712c8c179`) and pushed to `origin main` + tag.  `scripts/fork-refresh.sh --push --yes`: strict 21/21 apply at base `9c6a37dab`, tree `e7c9736c7d2ef6f0f177712317d8572eb8104676` match, applied tip `4a2123bae` == `release.json.tip`; force-with-lease push to `git@github.com:stew675/llama.cpp.git`; `gh api repos/stew675/llama.cpp/branches/rdna-boosts` confirms sha `4a2123bae43f46d18bdb3fd1512261daf0d35411` and tree `e7c9736c7d2ef6f0f177712317d8572eb8104676`.

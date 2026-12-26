@@ -24,6 +24,15 @@ gamut; the **v1** record (curl + `/completion`) is preserved for history.
 > clean-apply build; depth-16384 3-GPU hybrid 38.71 t/s unpinned) and the
 > benchy depth-16384 protocol in `wip/HANDOFF.md`.
 
+## 2026-12-26 — PR #661 Q8_1 cache offset-view key walk (r654)
+
+**`WORKLOG.md` 261226.018** + [`2026-12-26-pr661-q8-1-key-offset-view.md`](2026-12-26-pr661-q8-1-key-offset-view.md) —
+two offset views of one parent shared a Q8_1 cache entry because the view-key walk compared with the key it
+already stood on (`src1_key == src1` on the first turn) and always overshot one step.  The new
+`test-backend-ops` case `MUL_MAT_OFFSET_VIEWS` reads **0/24** pre-fix and **24/24** post-fix; `MUL_MAT` 3796/3796;
+canonical prefill-logit 0.000000 / 100.000 %; coherence unchanged on gfx1201/gfx1100/gfx1151.  Latent
+correctness repair: no fleet model was found with an offset view as `MUL_MAT` `src1`.
+
 ## 2026-12-25 — PR #645 CPU-miss MoE expert pool assessment (r642, opt-in default OFF)
 
 **`WORKLOG.md` 261225.026/.027** + [`2026-12-25-pr645-moe-cpu-miss-pool.md`](2026-12-25-pr645-moe-cpu-miss-pool.md) —

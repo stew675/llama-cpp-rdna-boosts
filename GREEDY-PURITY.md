@@ -1456,9 +1456,10 @@ activation.  It also leaves the entry's stored pointer valid after the view's co
 reallocated (graph replay / pool reuse), so the quantize kernel can read a stale pointer — a GPU fault
 (`HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION` on the reporter's RDNA2 decode) or silent stale reads.
 
-**Rule.**  A key walk that crosses a view stops at the **first pointer change**:
-`while (key->view_src && src->data == key->data) key = key->view_src;`.  Offset-free views keep sharing the
-root's entry (the common case, unchanged); an offset view gets its own entry.  Before every
+**Rule.**  A key walk that crosses a view stops at the **first pointer change**, comparing with the NEXT
+tensor before stepping (r654 corrected the earlier expression, which compared with the key it already stood on
+and always overshot one step): `while (key->view_src && src->data == key->view_src->data) key = key->view_src;`.
+Offset-free views keep sharing the root's entry (the common case, unchanged); an offset view gets its own entry.  Before every
 `quantize_row_q8_1_cuda` / fused gated-Q8_1 launch, `q8_1_src_range_ok()` checks the source's read extent
 against the root buffer's allocation and **aborts with the layout logged** rather than launching: a source
 that has moved inside its buffer is a stale-pointer defect, not a tuning matter.  A new site that fills the

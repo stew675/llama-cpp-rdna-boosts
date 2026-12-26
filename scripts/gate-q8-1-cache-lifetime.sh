@@ -22,6 +22,9 @@
 #                PPL = ...` line, and log no `q8_1 source out of range` / abort / signal death.
 #   cli 2x       two fresh same-seed greedy llama-cli starts with the same offload/flags must exit 0,
 #                generate non-empty identical text, and not fault.
+#   offset views `test-backend-ops -o MUL_MAT_OFFSET_VIEWS` must pass every case (r654, PR #661): two
+#                MUL_MATs of one quantized weight on two offset views of one parent in one graph must
+#                not share a cache entry (pre-fix 0/24).
 #   faults       the GPU journal over the run window is clean (--no-faults skips).
 #
 #   The PRE-FIX build fails the perplexity arm with exit 139 (SIGSEGV) on this shape.  A missing
@@ -29,7 +32,8 @@
 #
 # Usage: ./gate-q8-1-cache-lifetime.sh [--no-faults] [--keep]
 # Env:   LLAMA_PPL (default ~/llama.cpp/build-rocm/bin/llama-perplexity),
-#        LLAMA_CLI (default ~/llama.cpp/build-rocm/bin/llama-cli), BIN, MODEL, MODEL_ALT,
+#        LLAMA_CLI (default ~/llama.cpp/build-rocm/bin/llama-cli), BIN,
+#        TEST_BACKEND_OPS (default $BIN/test-backend-ops), MODEL, MODEL_ALT,
 #        PPL_FILE (default /llm/models/wikitext-2-raw/wiki.test.raw), GPU (default 0), NGEN (24),
 #        EXTRA_ARGS, KEEPOUT, TIMEOUT.
 # Exit:  0 = PASS, 1 = FAIL, 2 = prerequisite.
@@ -38,6 +42,7 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LLAMA_CLI="${LLAMA_CLI:-$HOME/llama.cpp/build-rocm/bin/llama-cli}"
 BIN="${BIN:-$(dirname "$LLAMA_CLI")}"
 LLAMA_PPL="${LLAMA_PPL:-$BIN/llama-perplexity}"
+TBO="${TEST_BACKEND_OPS:-$BIN/test-backend-ops}"
 MODEL="${MODEL:-/llm/models/Qwen4/35B-A3B/GSQ-RCO-IQ3_XXS/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf}"
 MODEL_ALT="${MODEL_ALT:-$MODEL}"
 PPL_FILE="${PPL_FILE:-/llm/models/wikitext-2-raw/wiki.test.raw}"
@@ -58,6 +63,7 @@ done
 die() { echo "ERROR: $*" >&2; exit 2; }
 [ -x "$LLAMA_CLI" ] || die "no llama-cli at $LLAMA_CLI"
 [ -x "$LLAMA_PPL" ] || die "no llama-perplexity at $LLAMA_PPL"
+[ -x "$TBO" ] || die "no test-backend-ops at $TBO"
 [ -f "$MODEL" ] || die "no model at $MODEL"
 [ -f "$MODEL_ALT" ] || die "no model at $MODEL_ALT"
 [ -f "$PPL_FILE" ] || die "no perplexity corpus at $PPL_FILE"
@@ -128,6 +134,17 @@ if [ -n "$H_A" ] && [ "$H_A" = "$H_B" ]; then
     pass "two fresh cli starts read one greedy hash ($H_A)"
 else
     fail "two fresh cli starts differ or generated no text"
+fi
+
+echo "-- offset-view key walk arm (test-backend-ops MUL_MAT_OFFSET_VIEWS)"
+env HIP_VISIBLE_DEVICES="$GPU" HSA_DISABLE_COREDUMP_ON_EXCEPTION=1 \
+    timeout "$TIMEOUT" "$TBO" -o MUL_MAT_OFFSET_VIEWS > "$TMP/offset.log" 2>&1
+RC=$?
+OFFSET_SUMMARY="$(grep -Eo '[0-9]+/[0-9]+ tests passed' "$TMP/offset.log" | head -1 || true)"
+if [ "$RC" -eq 0 ] && [ -n "$OFFSET_SUMMARY" ]; then
+    pass "offset-view key walk arm: $OFFSET_SUMMARY"
+else
+    fail "offset-view key walk arm failed (rc $RC; pre-r654 0/24)"
 fi
 
 if [ "$FAULTS" = 1 ] && [ -x "$REPO_DIR/scripts/check-gpu-faults.sh" ]; then
