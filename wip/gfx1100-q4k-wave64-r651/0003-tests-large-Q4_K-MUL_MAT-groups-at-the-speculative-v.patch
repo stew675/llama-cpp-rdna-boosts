@@ -1,0 +1,80 @@
+From 24e07ad76a9679a70fc15b5a4b0c8cbcc46eb0ce Mon Sep 17 00:00:00 2001
+From: Radu0120 <74659438+Radu0120@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 18:03:23 +0100
+Subject: [PATCH 3/4] tests: large Q4_K MUL_MAT groups at the speculative
+ verify widths
+
+---
+ tests/test-backend-ops/fusion.cpp | 19 ++++++++++++-------
+ 1 file changed, 12 insertions(+), 7 deletions(-)
+
+diff --git a/tests/test-backend-ops/fusion.cpp b/tests/test-backend-ops/fusion.cpp
+index 110f3ed8c..ab5eeceb7 100644
+--- a/tests/test-backend-ops/fusion.cpp
++++ b/tests/test-backend-ops/fusion.cpp
+@@ -2921,10 +2921,11 @@ struct test_mul_mat_group : public test_case {
+     const bool        other_src1; // the last MUL_MAT reads another src1
+     const bool        view_mid;   // the middle MUL_MAT reads a view of a wider weight, so its row stride differs from the others
+     const std::string tail;       // "swiglu": the last two feed a SWIGLU (gate/up fusion), "bias": the last one feeds a bias ADD (bias fusion)
++    const int64_t     row_scale;  // multiplies the weight rows, for the kernels that only take large matrices
+     std::vector<ggml_tensor *> outs;
+ 
+-    test_mul_mat_group(std::vector<ggml_type> types, int64_t k, int64_t n, bool other_src1 = false, bool view_mid = false, std::string tail = "none")
+-        : types(std::move(types)), k(k), n(n), other_src1(other_src1), view_mid(view_mid), tail(std::move(tail)) {
++    test_mul_mat_group(std::vector<ggml_type> types, int64_t k, int64_t n, bool other_src1 = false, bool view_mid = false, std::string tail = "none", int64_t row_scale = 1)
++        : types(std::move(types)), k(k), n(n), other_src1(other_src1), view_mid(view_mid), tail(std::move(tail)), row_scale(row_scale) {
+         GGML_ASSERT(this->types.size() >= 2 && this->types.size() <= std::size(rows));
+         GGML_ASSERT(!view_mid || (this->types.size() >= 3 && !other_src1));
+     }
+@@ -2934,7 +2935,7 @@ struct test_mul_mat_group : public test_case {
+         for (size_t i = 0; i < types.size(); ++i) {
+             ts += (i > 0 ? "," : "") + std::string(ggml_type_name(types[i]));
+         }
+-        return "types=[" + ts + "]," + VARS_TO_STR5(k, n, other_src1, view_mid, tail);
++        return "types=[" + ts + "]," + VARS_TO_STR6(k, n, other_src1, view_mid, tail, row_scale);
+     }
+ 
+     std::string op_desc(ggml_tensor *) override { return "MUL_MAT_GROUP"; }
+@@ -2949,8 +2950,8 @@ struct test_mul_mat_group : public test_case {
+         const size_t nm = types.size();
+         ggml_tensor * w_view = nullptr;
+         if (view_mid) {
+-            ggml_tensor * wide = ggml_new_tensor_2d(ctx, types[nm/2], k + ggml_blck_size(types[nm/2]), rows[nm/2]);
+-            w_view = ggml_view_2d(ctx, wide, k, rows[nm/2], wide->nb[1], 0);
++            ggml_tensor * wide = ggml_new_tensor_2d(ctx, types[nm/2], k + ggml_blck_size(types[nm/2]), rows[nm/2]*row_scale);
++            w_view = ggml_view_2d(ctx, wide, k, rows[nm/2]*row_scale, wide->nb[1], 0);
+             // the VIEW node goes first so that the MUL_MATs stay consecutive nodes
+             if (mode == MODE_TEST) {
+                 ggml_build_forward_expand(gf, w_view);
+@@ -2959,7 +2960,7 @@ struct test_mul_mat_group : public test_case {
+         outs.clear();
+         for (size_t i = 0; i < nm; ++i) {
+             ggml_tensor * src1 = other_src1 && i == nm - 1 ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n) : x;
+-            ggml_tensor * w    = w_view && i == nm/2 ? w_view : ggml_new_tensor_2d(ctx, types[i], k, rows[i]);
++            ggml_tensor * w    = w_view && i == nm/2 ? w_view : ggml_new_tensor_2d(ctx, types[i], k, rows[i]*row_scale);
+             outs.push_back(ggml_mul_mat(ctx, w, src1));
+             // expanded one at a time so that the MUL_MATs are consecutive nodes
+             if (mode == MODE_TEST) {
+@@ -2972,7 +2973,7 @@ struct test_mul_mat_group : public test_case {
+             outs.resize(nm - 2);
+             outs.push_back(out);
+         } else if (tail == "bias") {
+-            outs.back() = ggml_add(ctx, outs.back(), ggml_new_tensor_2d(ctx, GGML_TYPE_F32, rows[nm - 1], n));
++            outs.back() = ggml_add(ctx, outs.back(), ggml_new_tensor_2d(ctx, GGML_TYPE_F32, rows[nm - 1]*row_scale, n));
+         }
+         return outs.back();
+     }
+@@ -5140,6 +5141,10 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
+     test_cases.emplace_back(new test_mul_mat_group(std::vector<ggml_type>(2, GGML_TYPE_Q8_0), 1024, 1, true));
+     test_cases.emplace_back(new test_mul_mat_group(std::vector<ggml_type>(3, GGML_TYPE_Q8_0), 1024, 1, true));
+     test_cases.emplace_back(new test_mul_mat_group({ GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0 }, 1024, 9));
++    // large Q4_K matrices at the speculative verify widths: the RDNA3_0 wave64 and few-row kernels, several matrices in one launch
++    for (int n : {3, 4, 6, 8, 9, 16}) {
++        test_cases.emplace_back(new test_mul_mat_group(std::vector<ggml_type>(3, GGML_TYPE_Q4_K), 6656, n, false, false, "none", 16));
++    }
+     // a gate/up pair (64 rows each) in front of a SWIGLU and a MUL_MAT in front of its bias ADD stay out of the group, only the values are checked
+     test_cases.emplace_back(new test_mul_mat_group({ GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q4_K }, 1024, 1,
+         false, false, "swiglu"));
+-- 
+2.54.0.windows.1
+
