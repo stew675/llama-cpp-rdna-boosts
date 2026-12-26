@@ -38,6 +38,8 @@
 #     the arithmetic in its refusal.
 #   * `mib-both`: an explicit `MOE_EXPERT_CACHE_MIB` wins over the command line (per-device budget = the env
 #     value, and BOTH notices are printed), text T0.
+#   * `nkvo` (issue #655): `--moe-cache-mib` with `--no-kv-offload` must run (exit 0), translate, keep the arena
+#     ON and print no abort.  `--no-kv-offload` changes the kernels, so this arm does not compare text to T0.
 #   * `decline-auto` / `fallback-small` (section G): with the slab forced to decline, the AUTO budget keeps
 #     the #136 streaming fallback (cache disabled, no raw arena), while an EXPLICIT small budget falls back
 #     to the plain no-slab path and STILL gets its bounded raw-arena cache (the issue #640 tight-VRAM path).
@@ -332,6 +334,27 @@ if [ "$(text_hash B-share0)" = "${T0:-x}" ] && [ "$(text_hash B-share1)" = "${T0
     pass "B11 --moe-cache-cpu-share 0 and 1.0 both read the default text (accepted and ignored)"
 else
     fail "B11 a --moe-cache-cpu-share arm moved the text"
+fi
+
+# nkvo: issue #655 -- --no-kv-offload with --moe-cache-mib > 0 must not abort.  The delivery arena serves
+# the cache (upstream llama_moe_cache is dormant); the scheduler split fix is covered by test-sched-nosplit.
+run_arm B-nkvo-census "$DEVICES" "" --moe-cache-mib "$TOTAL_MIB" --no-kv-offload -lv 4
+run_arm B-nkvo "$DEVICES" "" --moe-cache-mib "$TOTAL_MIB" --no-kv-offload
+if [ "$(rc_of B-nkvo-census)" = "0" ] \
+        && grep -q "MOE_EXPERT_CACHE_MIB_TOTAL: $TOTAL_MIB MiB total -> $TOTAL_MIB MiB on 1 device(s)" \
+            "$WORK/B-nkvo-census.log" \
+        && grep -qE "device [0-9]+: tables=[1-9][0-9]* .*\(budget $TOTAL_MIB MiB/device\)" \
+            "$WORK/B-nkvo-census.log" \
+        && ! grep -q "GGML_ASSERT\|GGML_ABORT\|selected in the same split" "$WORK/B-nkvo-census.log"; then
+    pass "B12 --moe-cache-mib with --no-kv-offload runs, translates and keeps the arena ON (issue #655)"
+else
+    fail "B12 --moe-cache-mib with --no-kv-offload failed or disabled the arena (exit $(rc_of B-nkvo-census))"
+    info "$(grep -o "MOE_EXPERT_CACHE_MIB_TOTAL:.*\|device [0-9]*: tables=.*\|GGML_ASSERT\|GGML_ABORT" "$WORK/B-nkvo-census.log" | tail -3)"
+fi
+if [ "$(rc_of B-nkvo)" = "0" ] && [ -n "$(text_hash B-nkvo)" ]; then
+    pass "B13 the --no-kv-offload command shape exits 0 and generates text"
+else
+    fail "B13 the --no-kv-offload command shape failed (exit $(rc_of B-nkvo))"
 fi
 
 # -----------------------------------------------------------------------------------------------------------
