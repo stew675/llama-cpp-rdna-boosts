@@ -1906,7 +1906,7 @@ reallocation and fill).
   `SPARSE_TOPK=3` arm: it added ~5.1 GiB of GPU + ~4.7 GiB of host compute buffer at the 299K reserve and
   forced a pinned-host reallocation plus GPU drain at every ubatch (measured 77–228 ms per prefill chunk
   in the 32K graph-build debug).  The derived mask removes both allocations and all per-ubatch mask fill
-  work while remaining bit-identical (0.000000 logits, 0 BF16-copy / MTP / rs-depth regressions).
+  work while remaining bit-identical (0.000000 logits, MTP and rs-depth PASS).
 - The 2% host compute-buffer margin is gated on the same WIP switch; without it the n_kv-growing
   `cell_pos` tensor still reallocates the whole ~480 MiB pinned host buffer each ubatch (~120–150 ms gap
   in the profile).  With it, the 32K shipping-default profile drops from 8878 to 8217 ms span.
