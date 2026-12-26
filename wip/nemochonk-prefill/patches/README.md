@@ -9,15 +9,19 @@ by `scripts/apply-all.sh`.
   - `311bdb4a0` — STEP 2 filtered/streamed indexer + exact top-k (switch `LLAMA_NEMOCHONK_INDEXER_TOPK`, default 0)
   - `b27a1145a` — STEP 3 staging/prompt-pass fixes (switch `LLAMA_NEMOCHONK_STEP3` bitmask, default 0; census `LLAMA_NEMOCHONK_STEP3_CENSUS=1`)
   - `34824f106` — STEP 4 RDNA4 MXFP4 grouped expert path (switch `LLAMA_NEMOCHONK_MXFP4_EXPERT` bitmask, default 0; census `LLAMA_NEMOCHONK_MXFP4_EXPERT_CENSUS=1`)
+  - `bd83c0476` — STEP 4b tail-aware MXFP4 grouped tiling (bit 0 now uses mixed BN=128/96/64/32 tiling; bit 4 `16` restores the STEP 4 fixed tiling for A/B; bit 5 `32` compact-order activation gather comparison arm, refuted; census now reports `tiling=`; `LLAMA_NEMOCHONK_MXFP4_EXPERT_DEBUG=1` prints per-call row distributions)
 
 Files:
 - `0001-step1-sparse-topk-attention.patch` — STEP 1 commit (`git format-patch`).
 - `0002-step2-filtered-indexer-topk.patch` — STEP 2 commit (`git format-patch`).
 - `0003-step3-staging-prompt-pass.patch` — STEP 3 commit (`git format-patch`).
 - `0004-step4-rdna4-mxfp4-grouped-expert.patch` — STEP 4 commit (`git format-patch`).
+- `0005-step4b-tail-aware-mxfp4-tiling.patch` — STEP 4b commit (`git format-patch`).
 - `nemochonk-prefill-step1-2-net.patch` — combined net diff `795825b6c..311bdb4a0`.
 - `nemochonk-prefill-step1-3-net.patch` — combined net diff `795825b6c..b27a1145a`.
 - `nemochonk-prefill-step1-4-net.patch` — combined net diff `795825b6c..34824f106`.
+- `nemochonk-prefill-step1-4b-net.patch` — combined net diff `795825b6c..bd83c0476`.
 
 Apply on a clean checkout at `795825b6c` with `git am` (or `git apply` for the net diff).  All switches
-remain default-off; the delivery default is unchanged.
+remain default-off; the delivery default is unchanged.  The 8K anchor with the best WIP configuration
+(`SPARSE_TOPK=3 INDEXER_TOPK=1 STEP3=3 MXFP4_EXPERT=3`) is `sha=77e8cc853f26`.

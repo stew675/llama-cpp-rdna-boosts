@@ -985,3 +985,154 @@ switch/fusion comparison):
   change, no block proposed.  Before any promotion: re-run the full release gates on the release
   tree, record the 3-device / host-pool / MTP gates and the B300/131K perf, and resolve the down
   tiling loss.
+
+## 11. STEP 4b — tail-aware MXFP4 grouped tiling and down-projection fix (2026-12-25)
+
+**Status:** STEP 4b implemented and measured on the WIP branch; nothing in `patches/`, no delivery
+default or `TODO.md` change, no block proposed.  WIP code is on `~/llama.cpp` branch
+`wip/nemochonk-prefill` at commit `bd83c0476` (base `34824f106`, amended for the row-distribution
+debug helper; built in `build-rocm`).  Files moved: `ggml/src/ggml-cuda/mmb.cu`, `mmb.cuh`.
+
+`LLAMA_NEMOCHONK_MXFP4_EXPERT` remains a default-off bitmask; the bit-0 grouped path now uses
+tail-aware tiling by default.  New bits: `16` restores the STEP 4 fixed BN=128/32 tiling as the
+A/B control; `32` enables the compact-order Q8_1 activation gather comparison arm (refuted, below).
+The recommended WIP configuration is unchanged at `LLAMA_NEMOCHONK_SPARSE_TOPK=3
+LLAMA_NEMOCHONK_INDEXER_TOPK=1 LLAMA_NEMOCHONK_STEP3=3 LLAMA_NEMOCHONK_MXFP4_EXPERT=3`.
+Diagnostic added: `LLAMA_NEMOCHONK_MXFP4_EXPERT_DEBUG=1` prints one `NMX_ROWS` per-call row-count
+distribution line (syncs per call; never a timing arm).  The normal `_CENSUS=1` line now also reports
+`tiling=tail_32_64_96_128` or `fixed_128_32`.
+
+### 11.1 Measurement-first: what the down projection actually costs
+
+Re-running the STEP 4 `mmid-bench` with `--ids random` (balanced pseudo-random routing, added as
+`--ids round|contig|random`; default `round` preserves the STEP 4 table) exposed that the old
+round-robin benchmark is pathological for the gather: expert `e` gets rows `r ≡ e (mod 512)`, so
+source rows are exactly 512 flat rows apart (`2 MiB` per row for K=4096).  At T=8192/12288 (all
+buffers exact MiB multiples) that aliases cache/DRAM sets: T=8192 read `15.8 ms` down 160, while
+`T=8193` (one extra token) read `9.5 ms`.  It also counts the down activation Q8_1 quantise inside
+the op time (~3.4 ms of the 8.9 ms at 160 rows), which the up projection does not pay (its
+activation is only `T×768×4` vs down `10×T×4096×4` = 1280 MiB).
+
+Model distribution (`NMX_ROWS` debug, 8K prompt, one 8188-token chunk, 28 MoE layers, up and down
+share the routing; `min=0 max=6900 avg=159.92` over 512 experts, buckets `<32 / 32-63 / 64-95 /
+96-127 / 128-191 / 192-255 / >=256`): **46.2 % / 11.0 % / 8.1 % / 5.9 % / 8.2 % / 5.2 % /
+15.3 %** of expert slots.  The model is heavily skewed toward tiny experts, despite the 160-slot
+average; a fixed BN=128 tile therefore over-computes most experts.  Log
+`results/step4b-8k-rows-debug.log`.
+
+Op-level baseline (`tools/mmid-bench -s both --rows 32,64,128,160,240 -iters 10 --ids random`,
+512 experts, n_used=10, F32 activation; logs `results/step4b-mmid-random-mode*.log`):
+
+| shape | rows/exp | mode 0 MMQ | grouped + tail (mode 1) | grouped fixed (mode 17) | compact gather (mode 33) |
+|---|---:|---:|---:|---:|---:|
+| up M=4096 K=768 | 32 | 2.915 ms | 2.182 ms | 3.396 ms | 2.175 ms |
+| up | 64 | 3.696 | 2.989 | 3.801 | 2.998 |
+| up | 128 | 7.149 | 4.621 | 4.577 | 4.637 |
+| up | 160 | 8.005 | 6.550 | 7.383 | 6.565 |
+| up | 240 | 10.434 | 8.753 | 8.740 | 8.796 |
+| down M=768 K=4096 | 32 | 2.624 | 2.766 | 3.464 | 2.636 |
+| down | 64 | 3.993 | 3.586 | 4.109 | 3.622 |
+| down | 128 | 7.825 | 5.885 | 5.774 | 6.206 |
+| down | 160 | 8.541 | 8.576 | 8.879 | 8.965 |
+| down | 240 | 11.850 | 10.723 | 10.683 | 12.100 |
+
+(Mode 1 is bit 0 grouped + tail tiling; mode 17 is bit 0 + bit 4 legacy fixed tiling; mode 33 is bit
+0 + bit 5 compact gather.  The activation-fusion bit 1 is inert in the op harness, so mode 3 has the
+same op figures as mode 1.)  With model-like routing the STEP 4 fixed grouped kernel already won at
+240 rows and lost mainly at 160; tail tiling brings down 160 to parity with MMQ (`8.576` vs
+`8.541` ms) and keeps the 64/128/240 wins (+10 %/+25 %/+10 %), while up improves at every shape
+(tail tiling splits the 128..255 padded second tile and the tiny-expert tiles).  Supplementary
+single-band points (`--ids random`): down 48 `3.850 -> 2.976`, 80 `4.502 -> 4.254`, 96 `5.001 ->
+4.942`, 144 `8.778 -> 7.932`, 192 `9.540 -> 9.461` ms (fixed -> tail).  Down 32 rows remains ~5 %
+slower than MMQ (`2.766` vs `2.624`; tiny-expert shape).
+
+### 11.2 Implementation
+
+- **Tail-aware descriptor builder** `mmb_build_desc_tail`: for `cnt <= 128`, one tile of the smallest
+  class in `{32, 64, 96, 128}` that covers the expert; for `cnt > 128`, `cnt/128` full BN=128 tiles
+  plus a BN=64 or BN=32 tail when `rem <= 64`, else one more BN=128 (a 96-row *tail* measured 3.3 %
+  slower than a padded 128 at 224 rows, so BN=96 is single-tile only).  The descriptor high 16 bits
+  carry the tile's row offset in 32-row units, and the kernel takes an `off_unit` argument (old
+  callers pass 0 and keep `jt * BN`).  New kernel geometries: `<128,96,2>`, `<128,64,2>`,
+  `<128,32,2>`; the existing `<64,32,2>` stays for the legacy fixed mode.  The arithmetic and
+  per-32 Q8_1 x MXFP4 INT8-WMMA chain are unchanged.
+- **Legacy control** bit 16 selects the STEP 4 `mmb_build_desc2` fixed BN=128/32 tiling.
+- **Compact activation gather** bit 32: the ids helper runs with `write_inverse=true`, the Q8_1
+  quantiser writes each source row directly to its expert-compact row (`row_map`), and the GEMM
+  reads contiguous compact rows (`compact_x`).  Correct but refuted on performance (down 128/160/240
+  `6.206 / 8.965 / 12.100` ms vs `5.885 / 8.576 / 10.723`): scattering the quantiser's row writes
+  costs more than the contiguous GEMM reads save.  Kept only as a comparison arm.
+- **Non-vacuity:** kernel trace on `mmid-bench --rows 48,80,160` shows all four geometries launched
+  (`<128,128>`, `<128,96>`, `<128,64>`, `<128,32>`; log
+  `results/step4b-mmid-tail-kernels.log`); model census `tiling=tail_32_64_96_128` below.
+
+### 11.3 Oracles (all green)
+
+- **Op correctness** (`mmid-bench --check --ids random`, mode 3, rows 32..240, log
+  `results/step4b-mmid-check-mode3.log`): GPU vs CPU NMSE `3.46e-8 .. 3.53e-8` (maxabs `0.34..0.77`),
+  the same tolerance band as STEP 4.  `test-backend-ops` MXFP4 under mode 3: **134/134**
+  `MUL_MAT_ID` (`results/step4b-test-mmid-mxfp4-mode3.log`) and **99/99** `MUL_MAT`
+  (`step4b-test-mmat-mxfp4-mode3.log`).
+- **8K same-seed greedy text** (pinned, S3+I1+STEP3=3+MXFP4=3): `117 chars sha=77e8cc853f26`
+  (`results/step4b-8k-text-mode3.log`) — identical to STEP 2/3/4.
+- **Final-token logits** (`tools/logits-dump` + `compare-logits.py`, pinned): vs STEP 4/earlier dumps
+  8K `mean_KLD=0.000000 same_top1=True maxabs=0.000000`, 32K `0.000000 / True / 0.000000`, 64K
+  `0.000000 / True / 0.000000` (`step4b-logits-{8192,32768,65536}-mode3.bin`; logits logs alongside).
+- **32K prefill-logit KLD gate** (existing base `kld-32768-ub8192.kld`): **mean KLD 0.000570,
+  same-top-p 98.968 % PASS** (`results/step4b-kld-32768-gate.log`), GPU fault check clean.
+- **MTP verify** (8K prompt, mode 3): plain `--spec-type none` and draft-mtp
+  (`-md mtp-NemoChonk-...Q8_0.gguf --spec-type draft-mtp --spec-draft-n-max 3 --spec-draft-p-min
+  0.05`) both `117 chars sha=77e8cc853f26` (`step4b-mtp-8k-mode3-{none,draft}.log`).
+- **Census** (`-lv 4`, 8K, mode 3, `LLAMA_NEMOCHONK_MXFP4_EXPERT_CENSUS=1`, log
+  `results/step4b-8k-census-mode3.log`):
+  `NEMOCHONK_MXFP4_EXPERT_CENSUS dev=0 mode=3 path=exact_int8_wmma weights=mxfp4_packed_lds_int8
+  act=q8_1_per32 calls=56 tokens=458528 slots=4585280 experts=28672 avg_rows_per_expert=159.92
+  big_launches=56 small_launches=56 act_fused=0 tiling=tail_32_64_96_128`.
+- **Decode** (`llama-bench -p 0 -n 32 -ub 512`, pinned): mode 0 `36.42 t/s` vs mode 3 `36.26 t/s`
+  (within noise; the grouped path is prefill-only, `T>=64`).
+
+### 11.4 Performance and memory
+
+All `llama-bench` arms use `-p P -n 0 -ngl 99 -ncmoe 40 --host-experts auto -fa on -ctk q8_0
+-ctv q8_0 -b 8192 -ub 8192 -o md`, pinned `MOE_EXPERT_HEATMAP=load ROCBLAS_USE_HIPBLASLT=0
+MOE_HOST_POOL_STAGE_BULK=1`, S3+I1+STEP3=3+MXFP4=3 unless noted:
+
+| prompt | STEP 4 (fixed) | STEP 4b (tail) | delta | log |
+|---|---:|---:|---:|---|
+| 32K pinned, r=2 | 1541.45 ± 0.34 (mode 19 fixed) | **1548.22 ± 4.53** | +0.44 % | `step4b-bench-pp32768-ub8192-pin-mode{3,19}-r2.log` |
+| 32K pinned, r=1 | 1541.25 (STEP 4 record) | 1540.88 | flat | `step4b-bench-pp32768-ub8192-pin-mode3.log` |
+| 64K pinned, r=1 | 1472.55 (STEP 4 record) | **1475.26** | +0.18 % | `step4b-bench-pp65536-ub8192-pin-mode3.log` |
+| 131K pinned, r=1 | — (new pinned point) | **1365.20** | — | `step4b-bench-pp131072-ub8192-pin-mode3.log` |
+
+(The model-level delta is small because the routed MXFP4 kernel is ~6.5 % of pinned kernel time
+at 32K; the op-level tail win is 10-25 % of that kernel and is diluted across the rest of the
+model.  The op-level table above is the primary evidence for the tiling fix.)
+
+**299K milestone** (`llama-cli -f prompt-299008.txt -n 0 -c 300032 -ub 8192 -lv 4`, pinned, mode 3;
+`results/step4b-299k-mode3-lv4-pin.log`): prompt eval **280.31 s / 299 022 tokens = 1066.77 tok/s**
+(STEP 4 mode 3 `1057.9`, STEP 3 mode 3 `1038.6`); startup `ROCm0` compute buffer reserve
+**8995.39 MiB** (unchanged), startup auto arena **11959.5 MiB** above the **8225.3 MiB** floor
+(26.2 % residency, no `below the floor` warning); final **`GPU arena_resident 18018.9 MiB`**;
+`prefill fills: ok=2072 host_copies=1690752.0 MiB` (same staging set/bytes as STEP 3/4).
+
+### 11.5 Findings / open points
+
+- **The STEP 4 "down loses at 160/240" finding was partly a microbenchmark artifact and partly the
+  down activation quantise being counted in the op time.**  Under model-like random routing the
+  fixed grouped kernel already won at 240 (+9 %), and the remaining real loss was 160 rows
+  (padded 2×128) plus tiny experts (fixed BN=128 on 46 % of model expert slots that have <32 rows).
+  Tail-aware tiling closes 160 to MMQ parity and wins 48..240; only the 32-row shape is still ~5 %
+  behind MMQ.
+- **Compact-order activation gather is refuted** (bit 32, kept for comparison): the scattered Q8_1
+  quantiser writes cost more than contiguous GEMM reads save (down 160 `8.58 -> 8.97 ms`).
+- **Down activation quantise is now the dominant remaining down cost** (~3.4 ms of 8.9 ms at 160
+  rows, 38 %).  A future lever is fusing the Q8_1 quantisation into the up+activation producer or
+  carrying the cache across the split boundary (still blocked by the per-split cache clear; see
+  §10.4); reducing weight dequant passes would need a larger-BN tile that does not fit the current
+  register budget (224 VGPR at BN=128).
+- **No delivery action taken**: all switches default off, delivery default unchanged, no `TODO`
+  change, no block proposed.  WIP backup is `patches/0005-step4b-tail-aware-mxfp4-tiling.patch`
+  (commit `bd83c0476`) and `patches/nemochonk-prefill-step1-4b-net.patch`.
+- **Next:** STEP 5 GDP/recurrent prefill (profile `GATED_DELTA_NET`/`gdn_conv_direct`/`pad_f32`/
+  `gdn_bf16_scan`/l2 norm + six projections at 32K pinned, rectangular `128×64` state, fused
+  stacked projection and/or fused conv+SiLU, with a non-vacuity census and the same oracles).
