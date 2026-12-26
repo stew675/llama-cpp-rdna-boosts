@@ -1,8 +1,16 @@
 # NemoChonk prefill campaign — long-context prompt reading for llama.cpp on RDNA4
 
-**Status: OPEN — scoping + implementation campaign, seeded 2026-12-25.**  Nothing here is in `patches/`,
-nothing is applied to any checkout, no block is proposed, and no `TODO.md` handle is taken.  This directory is
-the campaign record; `PLAN.md` is the work plan and `HANDOVER.md` is the start-here handover.
+**Status: OPEN — scoping + implementation campaign, seeded 2026-12-25.**  Nothing here is in delivery
+`patches/`, no delivery default is changed, no block is proposed, and no `TODO.md` handle is taken.  This
+directory is the campaign record; `PLAN.md` is the work plan and `HANDOVER.md` is the start-here handover.
+
+**Current state (2026-12-25, after `MEASUREMENTS.md` §13):** WIP branch tip `318b72de4` (`build-rocm`
+built); recommended WIP configuration `LLAMA_NEMOCHONK_SPARSE_TOPK=3 LLAMA_NEMOCHONK_INDEXER_TOPK=1
+LLAMA_NEMOCHONK_STEP3=3 LLAMA_NEMOCHONK_MXFP4_EXPERT=3 LLAMA_NEMOCHONK_STEP5=5` (all switch default-off
+in the delivery).  Shipping-default prefill is **3668 tok/s at 32K, 3282 at 64K, 2764 at 131K** (+25 % /
++48 % over the STEP 0 baseline at 32K/131K); the pinned oracle arm is 1588 / 1514 / 1398 tok/s.  STEPs 0–5
+are recorded; STEP 6 (remaining shipping-default graph overhead) is the main next target — see §13.5 and
+`HANDOVER.md`.
 
 ## Goal
 
