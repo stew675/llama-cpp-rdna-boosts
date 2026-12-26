@@ -111,7 +111,7 @@ static bool run_mmid(ggml_backend_t backend, const shape & s, int E, int n_used,
 }
 
 static void usage(const char * prog) {
-    printf("usage: %s [-s up|down|both] [--rows R ...] [-E 512] [-nused 10] [-type f32|bf16] [-iters 5] [--check]\n", prog);
+    printf("usage: %s [-s up|down|both] [--rows R ...] [-E 512] [-nused 10] [-type f32|bf16] [-iters 5] [--check] [--ids round|contig|random]\n", prog);
 }
 
 int main(int argc, char ** argv) {
@@ -120,6 +120,7 @@ int main(int argc, char ** argv) {
     ggml_type type_b = GGML_TYPE_F32;
     int iters = 5;
     bool check = false;
+    int ids_mode = 0; // 0 = round-robin (STEP 4 baseline), 1 = contiguous, 2 = balanced pseudo-random
     std::vector<int> rows_list = {32, 64, 128, 160, 240};
 
     for (int i = 1; i < argc; ++i) {
@@ -147,6 +148,12 @@ int main(int argc, char ** argv) {
             type_b = (v == "bf16") ? GGML_TYPE_BF16 : GGML_TYPE_F32;
         } else if (arg == "-iters") {
             iters = atoi(need("-iters"));
+        } else if (arg == "--ids") {
+            const std::string v = need("--ids");
+            if (v == "round") ids_mode = 0;
+            else if (v == "contig") ids_mode = 1;
+            else if (v == "random") ids_mode = 2;
+            else { fprintf(stderr, "unknown --ids %s\n", v.c_str()); return 2; }
         } else if (arg == "--check") {
             check = true;
         } else {
@@ -191,10 +198,25 @@ int main(int argc, char ** argv) {
                 for (size_t j = 0; j < b_elems; ++j) bdata_bf16[j] = ggml_fp32_to_bf16(rngf()).bits;
             }
             std::vector<int32_t> ids_data((size_t) n_used * T);
-            for (int t = 0; t < T; ++t) {
-                for (int j = 0; j < n_used; ++j) {
-                    ids_data[(size_t) t * n_used + j] = (t * n_used + j) % E;
+            if (ids_mode == 0) {
+                for (int t = 0; t < T; ++t)
+                    for (int j = 0; j < n_used; ++j)
+                        ids_data[(size_t) t * n_used + j] = (t * n_used + j) % E;
+            } else if (ids_mode == 1) {
+                // contiguous per-expert row blocks (unrealistically perfect locality control)
+                const int R = (int) (((int64_t) T * n_used + E - 1) / E);
+                for (int r = 0; r < T * n_used; ++r) ids_data[(size_t) r] = std::min(E - 1, r / std::max(1, R));
+            } else {
+                // balanced pseudo-random routing (model-like): shuffle a balanced expert multiset
+                std::vector<int32_t> pool((size_t) T * n_used);
+                for (int r = 0; r < T * n_used; ++r) pool[r] = r % E;
+                uint32_t st = 0x9e3779b9u ^ (uint32_t) T;
+                for (int r = (int) pool.size() - 1; r > 0; --r) {
+                    st = st * 1664525u + 1013904223u;
+                    int k = (int) ((st >> 8) % (uint32_t) (r + 1));
+                    std::swap(pool[r], pool[k]);
                 }
+                for (int r = 0; r < T * n_used; ++r) ids_data[(size_t) r] = pool[r];
             }
 
             std::vector<float> gpu_out;
