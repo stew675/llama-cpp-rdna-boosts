@@ -56635,10 +56635,10 @@ index 000000000..a5511bc96
 +const struct ggml_cuda_moe_cache_ops * ggml_cuda_moe_cache_ops(void);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-slab.cu b/ggml/src/ggml-cuda/ggml-cuda-slab.cu
 new file mode 100644
-index 000000000..f48dedbcf
+index 000000000..d2b914eb9
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/ggml-cuda-slab.cu
-@@ -0,0 +1,2704 @@
+@@ -0,0 +1,2719 @@
 +#include "common-context.cuh"
 +// Movable-boundary slab (OPEN 2 / r42): the per-device VMM reserve + work/arena boundary move.
 +// Split out of ggml-cuda.cu (an upstream hub); the API is declared in ggml-cuda-vmm.h.
@@ -56936,6 +56936,9 @@ index 000000000..f48dedbcf
 +                                                //  boundary may shrink to (see `work_alloc`)
 +    bool                     cache_unusable = false; // the slab was declined because `work + min arena`
 +                                                //  does not fit: the cache must stream instead
++    bool                     fit_failed = false; // the slab could not be CREATED because the reserve
++                                                //  plus chunks (or the work buffer) did not fit: an AUTO
++                                                //  budget may fall back to the plain no-slab arena
 +    // Issue #136 (item F): the slab was armed/wanted for this device but could not be CREATED at all.
 +    // `decline_reason` is a static-lifetime string for the diagnostic.  Either decline means the cache
 +    // must stream; it must never fall back to a raw arena (the pre-slab crash mode).
@@ -56961,8 +56964,9 @@ index 000000000..f48dedbcf
 +// context and only for models that actually have host-resident expert weights; the env var alone can no
 +// longer switch it on for a dense model.  `GGML_CUDA_SLAB=0` still kills it outright.
 +static bool g_slab_armed = false;
-+// issue #640: an explicit small cache budget whose slab could not fit fell back to the plain (no-slab)
-+// raw-arena path.  Latched so a later preflight cannot re-arm the slab under the live arena.
++// issue #640 / #663: a slab that could not fit an explicit small cache budget, or could not be created at all
++// for an AUTO budget on a memory shortfall (`fit_failed`), fell back to the plain (no-slab) raw-arena path.
++// Latched so a later preflight cannot re-arm the slab under the live arena.
 +static bool g_slab_plain_fallback = false;
 +
 +// wip/moe-verify-fusions: when false, COMPUTE buffers bypass the slab (raw cudaMalloc from the slab
@@ -57747,6 +57751,15 @@ index 000000000..f48dedbcf
 +    return g_slabs[device].cache_unusable;
 +}
 +
++// The slab could not be CREATED because the reserve + two chunks (or the work buffer after the reserve)
++// did not fit -- a memory shortfall, not a capability/configuration refusal.  An AUTO-budget run may then
++// fall back to the plain no-slab arena instead of disabling the cache; `cache_unusable` (work + minimum
++// arena does not fit) stays the #136 streaming case.
++bool ggml_cuda_slab_fit_failed(int device) {
++    std::lock_guard<std::mutex> lock(g_slab_mutex);
++    return g_slabs[device].fit_failed;
++}
++
 +// Issue #136 (item F): the slab was armed for a host-expert model but could not be created on this device.
 +bool ggml_cuda_slab_declined(int device) {
 +    std::lock_guard<std::mutex> lock(g_slab_mutex);
@@ -58015,6 +58028,7 @@ index 000000000..f48dedbcf
 +        // rather than the reason string alone (see `ggml_cuda_slab_report_fit`).
 +        ggml_cuda_slab_report_fit(device, free_b, total_b, /*avail*/ 0, /*w*/ 0, /*min_arena*/ 0, /*stage*/ 0);
 +        s.declined       = true;
++        s.fit_failed     = true;
 +        s.decline_reason = "there is not enough free VRAM for the slab reserve plus two chunks";
 +        return false;
 +    }
@@ -58075,6 +58089,7 @@ index 000000000..f48dedbcf
 +    if (w == 0 || w + s.chunk > want) {
 +        ggml_cuda_slab_report_fit(device, free_b, total_b, want, w, /*min_arena*/ 0, /*stage*/ 0);
 +        s.declined       = true;
++        s.fit_failed     = true;
 +        s.decline_reason = "the estimated work buffer does not fit after the reserve";
 +        return false;
 +    }
@@ -59280,7 +59295,7 @@ index 000000000..f48dedbcf
 +    extern bool g_comm_host_experts;
 +    g_comm_host_experts = true;
 +    if (g_slab_plain_fallback) {
-+        return;   // explicit small-budget fallback took the plain path; never re-arm under it
++        return;   // the plain-path fallback (explicit small or AUTO fit failure) took it; never re-arm
 +    }
 +    g_slab_armed = true;
 +}
@@ -68422,10 +68437,10 @@ index 000000000..79eebeecc
 +bool   ggml_cuda_vmm_region_selftest(int device);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-vmm.h b/ggml/src/ggml-cuda/ggml-cuda-vmm.h
 new file mode 100644
-index 000000000..4f974fbbc
+index 000000000..c0e3c2d3c
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/ggml-cuda-vmm.h
-@@ -0,0 +1,170 @@
+@@ -0,0 +1,173 @@
 +#pragma once
 +
 +#include <stddef.h>
@@ -68474,6 +68489,9 @@ index 000000000..4f974fbbc
 +// reserve).  Distinguished from `cache_unusable`, which means "creatable, but work + minimum arena do not
 +// fit".  `ggml_cuda_slab_decline_reason` is a static-lifetime string for the diagnostic.
 +bool   ggml_cuda_slab_declined  (int device);
++// The decline was a memory shortfall (reserve + chunks, or the work buffer, did not fit): an AUTO budget may
++// fall back to the plain no-slab arena instead of disabling the cache.  `cache_unusable` stays streaming.
++bool   ggml_cuda_slab_fit_failed(int device);
 +const char * ggml_cuda_slab_decline_reason(int device);
 +// The hard cache floor, in MiB (`GGML_CUDA_SLAB_MIN_ARENA_MIB`, default 2048; an explicit cache budget
 +// below that floors the slab at the budget instead, issue #640).
@@ -68597,7 +68615,7 @@ index 000000000..4f974fbbc
 +void   ggml_cuda_slab_reserve_wide(int device, size_t bytes);
 +size_t ggml_cuda_slab_seed_floor(int device);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 760a7d954..9cfbd3002 100644
+index 760a7d954..0fef1bd52 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -1,11 +1,22 @@
@@ -71437,7 +71455,7 @@ index 760a7d954..9cfbd3002 100644
          (void)cudaGetLastError();
          GGML_LOG_ERROR("%s: allocating %.2f MiB on device %d: cudaMalloc failed: %s\n", __func__, size / 1024.0 / 1024.0, buft_ctx->device, cudaGetErrorString(err));
          return nullptr;
-@@ -1465,6 +3612,125 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_bac
+@@ -1465,6 +3612,129 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_bac
      return ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, size);
  }
  
@@ -71525,16 +71543,20 @@ index 760a7d954..9cfbd3002 100644
 +                               "reproduction at https://github.com/stew675/llama-cpp-rdna-boosts/issues\n",
 +                               __func__, buft_ctx->device, why != nullptr ? why : "unknown reason");
 +                }
-+                if (moe_cache_explicit_small_budget() && ggml_cuda_slab_plain_fallback_begin()) {
++                const bool explicit_small = moe_cache_explicit_small_budget();
++                if ((explicit_small || ggml_cuda_slab_fit_failed(buft_ctx->device)) &&
++                    ggml_cuda_slab_plain_fallback_begin()) {
 +                    static bool warned_fb = false;
 +                    if (!warned_fb) {
 +                        warned_fb = true;
-+                        GGML_LOG_WARN("%s: device %d: the movable-boundary slab could not be created for the "
-+                                      "explicit small MoE cache budget (%s); falling back to the plain "
-+                                      "(no-slab) path with a bounded raw-arena cache.  Set GGML_CUDA_SLAB=0 "
-+                                      "to make this choice explicit, or raise --kv-window / free VRAM to "
-+                                      "keep the slab and its staging ring.\n",
-+                                      __func__, buft_ctx->device, why != nullptr ? why : "unknown reason");
++                        GGML_LOG_WARN("%s: device %d: the movable-boundary slab could not be created%s (%s); "
++                                      "falling back to the plain (no-slab) path with the %s expert-cache arena.  "
++                                      "Set GGML_CUDA_SLAB=0 to make this choice explicit, or raise --kv-window / "
++                                      "free VRAM to keep the slab and its staging ring.\n",
++                                      __func__, buft_ctx->device,
++                                      explicit_small ? " for the explicit small MoE cache budget" : "",
++                                      why != nullptr ? why : "unknown reason",
++                                      explicit_small ? "bounded raw" : "automatic raw");
 +                    }
 +                } else {
 +                    static bool warned[GGML_CUDA_MAX_DEVICES] = {};
@@ -71563,7 +71585,7 @@ index 760a7d954..9cfbd3002 100644
  static size_t ggml_backend_cuda_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
      return 128;
  
-@@ -1490,8 +3756,8 @@ static size_t ggml_backend_cuda_buffer_type_get_alloc_size(ggml_backend_buffer_t
+@@ -1490,8 +3760,8 @@ static size_t ggml_backend_cuda_buffer_type_get_alloc_size(ggml_backend_buffer_t
      return size;
  }
  
@@ -71574,7 +71596,7 @@ index 760a7d954..9cfbd3002 100644
      /* .alloc_buffer        = */ ggml_backend_cuda_buffer_type_alloc_buffer,
      /* .alloc_buffer_n      = */ NULL,
      /* .get_alignment       = */ ggml_backend_cuda_buffer_type_get_alignment,
-@@ -1499,6 +3765,9 @@ static const ggml_backend_buffer_type_i ggml_backend_cuda_buffer_type_interface
+@@ -1499,6 +3769,9 @@ static const ggml_backend_buffer_type_i ggml_backend_cuda_buffer_type_interface
      /* .get_alloc_size      = */ ggml_backend_cuda_buffer_type_get_alloc_size,
      /* .get_alloc_size_n    = */ NULL,
      /* .is_host             = */ NULL,
@@ -71584,7 +71606,7 @@ index 760a7d954..9cfbd3002 100644
  };
  
  ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
-@@ -1515,10 +3784,28 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
+@@ -1515,10 +3788,28 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
  
      if (!ggml_backend_cuda_buffer_type_initialized) {
          for (int i = 0; i < ggml_backend_cuda_get_device_count(); i++) {
@@ -71615,7 +71637,7 @@ index 760a7d954..9cfbd3002 100644
              };
          }
          ggml_backend_cuda_buffer_type_initialized = true;
-@@ -1527,603 +3814,7695 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
+@@ -1527,603 +3818,7695 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
      return &ggml_backend_cuda_buffer_types[device];
  }
  
@@ -79803,7 +79825,7 @@ index 760a7d954..9cfbd3002 100644
              break;
          case GGML_OP_GLU:
              switch (ggml_get_glu_op(dst)) {
-@@ -2300,6 +11679,22 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
+@@ -2300,6 +11683,22 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
          case GGML_OP_FLASH_ATTN_EXT:
              ggml_cuda_flash_attn_ext(ctx, dst);
              break;
@@ -79826,7 +79848,7 @@ index 760a7d954..9cfbd3002 100644
          case GGML_OP_CROSS_ENTROPY_LOSS:
              ggml_cuda_cross_entropy_loss(ctx, dst);
              break;
-@@ -2324,6 +11719,12 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
+@@ -2324,6 +11723,12 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
          case GGML_OP_DSV4_HC_POST:
              ggml_cuda_op_dsv4_hc_post(ctx, dst);
              break;
@@ -79839,7 +79861,7 @@ index 760a7d954..9cfbd3002 100644
          case GGML_OP_RWKV_WKV7:
              ggml_cuda_op_rwkv_wkv7(ctx, dst);
              break;
-@@ -2356,729 +11757,3345 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
+@@ -2356,729 +11761,3345 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
                  return false;
              }
              break;
@@ -83738,7 +83760,7 @@ index 760a7d954..9cfbd3002 100644
      ggml_cuda_stream_context & stream_context = cuda_ctx->stream_context();
      stream_context.reset();
  
-@@ -3174,6 +15191,8 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -3174,6 +15195,8 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
              }
  
              GGML_ASSERT(nodes_per_branch.size() == (size_t) count);
@@ -83747,7 +83769,7 @@ index 760a7d954..9cfbd3002 100644
  
              //find the join point
              const ggml_tensor * join_node = nullptr;
-@@ -3227,11 +15246,33 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -3227,11 +15250,33 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                  concurrent_event.join_node = join_node;
  
                  for (size_t branch_idx = 0; branch_idx < nodes_per_branch.size(); branch_idx++) {
@@ -83782,7 +83804,7 @@ index 760a7d954..9cfbd3002 100644
                  int fork_node_idx = node_indices[root_node];
                  int join_node_idx = node_indices[join_node];
  
-@@ -3304,6 +15345,16 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -3304,6 +15349,16 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
      }
  }
  
@@ -83799,7 +83821,7 @@ index 760a7d954..9cfbd3002 100644
  // graph_optimize with the MMVQ group reorder, which GGML_CUDA_DISABLE_FUSION=1 turns off
  static void ggml_backend_cuda_graph_optimize_mmvq_groups(ggml_backend_t backend, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
      ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
-@@ -3336,12 +15387,64 @@ static const ggml_backend_i ggml_backend_cuda_interface = {
+@@ -3336,12 +15391,64 @@ static const ggml_backend_i ggml_backend_cuda_interface = {
      /* .graph_compute           = */ ggml_backend_cuda_graph_compute,
      /* .event_record            = */ ggml_backend_cuda_event_record,
      /* .event_wait              = */ ggml_backend_cuda_event_wait,
@@ -83866,7 +83888,7 @@ index 760a7d954..9cfbd3002 100644
  }
  
  bool ggml_backend_is_cuda(ggml_backend_t backend) {
-@@ -3362,6 +15465,14 @@ static std::string ggml_cuda_device_description(int device) {
+@@ -3362,6 +15469,14 @@ static std::string ggml_cuda_device_description(int device) {
          description += " (dev p" + std::to_string(info.devices[device].physical_device) +
                         "/v" + std::to_string(info.devices[device].virtual_index) + ")";
      }
@@ -83881,7 +83903,7 @@ index 760a7d954..9cfbd3002 100644
      return description;
  }
  
-@@ -3602,11 +15713,18 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_device_get_buffer_type(ggml_
+@@ -3602,11 +15717,18 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_device_get_buffer_type(ggml_
  }
  
  static ggml_backend_buffer_type_t ggml_backend_cuda_device_get_host_buffer_type(ggml_backend_dev_t dev) {
@@ -83902,7 +83924,7 @@ index 760a7d954..9cfbd3002 100644
  static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
      ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
  
-@@ -3681,32 +15799,26 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -3681,32 +15803,26 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                  if (a->nb[0] != ggml_element_size(a) || b->nb[0] != ggml_element_size(b)) {
                      return false; // TODO this could in principle be implemented though currently there is no use case.
                  }
@@ -83940,7 +83962,7 @@ index 760a7d954..9cfbd3002 100644
                          /*mul_mat_id =*/ true);
                  if (prec_src1 == GGML_PREC_F32 && !fp8_id_mmvf && (op->op == GGML_OP_MUL_MAT_ID || !f32_src1_ok || a->type != GGML_TYPE_F32)) {
                      return false;
-@@ -3767,6 +15879,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -3767,6 +15883,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
              return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32;
          case GGML_OP_GET_ROWS:
              {
@@ -83950,7 +83972,7 @@ index 760a7d954..9cfbd3002 100644
                  switch (op->src[0]->type) {
                      case GGML_TYPE_F16:
                      case GGML_TYPE_F32:
-@@ -3795,6 +15910,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -3795,6 +15914,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                      case GGML_TYPE_IQ4_XS:
                          return true;
                      case GGML_TYPE_IQ4_NL:
@@ -83960,7 +83982,7 @@ index 760a7d954..9cfbd3002 100644
                      case GGML_TYPE_MXFP4:
                      case GGML_TYPE_TQ1_0:
                      case GGML_TYPE_TQ2_0:
-@@ -3896,6 +16014,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -3896,6 +16018,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
              }
          case GGML_OP_DUP:
                  return true;
@@ -83971,7 +83993,7 @@ index 760a7d954..9cfbd3002 100644
          case GGML_OP_ARGMAX:
              return op->src[0]->type == GGML_TYPE_F32 && op->src[0]->ne[0] <= INT32_MAX - 1024;
          case GGML_OP_COUNT_EQUAL:
-@@ -4126,16 +16248,61 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -4126,16 +16252,61 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
              return (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_BF16) &&
                  op->src[0]->type == op->type && op->src[1]->type == op->type && op->src[2]->type == op->type &&
                  (op->src[3] == nullptr || op->src[3]->type == op->type);
@@ -84036,7 +84058,7 @@ index 760a7d954..9cfbd3002 100644
          case GGML_OP_TRI:
              return true;
          case GGML_OP_DIAG:
-@@ -4155,67 +16322,988 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -4155,67 +16326,988 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
              return true;
  #endif // defined(GGML_USE_HIP) || defined(GGML_USE_MUSA) || defined(GGML_USE_HGGC)
  
@@ -85062,7 +85084,7 @@ index 760a7d954..9cfbd3002 100644
  }
  
  static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
-@@ -4234,6 +17322,40 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
+@@ -4234,6 +17326,40 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
      /* .event_new               = */ ggml_backend_cuda_device_event_new,
      /* .event_free              = */ ggml_backend_cuda_device_event_free,
      /* .event_synchronize       = */ ggml_backend_cuda_device_event_synchronize,
@@ -85103,7 +85125,7 @@ index 760a7d954..9cfbd3002 100644
  };
  
  // backend reg
-@@ -4324,22 +17446,173 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
+@@ -4324,22 +17450,173 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
      GGML_UNUSED(reg);
  }
  
@@ -85277,7 +85299,7 @@ index 760a7d954..9cfbd3002 100644
      if (strcmp(name, "ggml_backend_register_host_buffer") == 0) {
          return (void *)ggml_backend_cuda_register_host_buffer;
      }
-@@ -4375,11 +17648,36 @@ ggml_backend_reg_t ggml_backend_cuda_reg() {
+@@ -4375,11 +17652,36 @@ ggml_backend_reg_t ggml_backend_cuda_reg() {
              const bool virtual_devices = info.device_count > info.physical_device_count;
  
              for (int i = 0; i < info.device_count; i++) {
@@ -85315,7 +85337,7 @@ index 760a7d954..9cfbd3002 100644
                  dev_ctx->description = ggml_cuda_device_description(i);
  
                  char pci_bus_id[32] = {};
-@@ -4427,6 +17725,24 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
+@@ -4427,6 +17729,24 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
          return nullptr;
      }
  
@@ -85340,7 +85362,7 @@ index 760a7d954..9cfbd3002 100644
      ggml_backend_t cuda_backend = new ggml_backend {
          /* .guid    = */ ggml_backend_cuda_guid(),
          /* .iface   = */ ggml_backend_cuda_interface,
-@@ -4437,4 +17753,21 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
+@@ -4437,4 +17757,21 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
      return cuda_backend;
  }
  
@@ -131812,10 +131834,10 @@ index 000000000..f91dcc1f5
 +}
 diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
 new file mode 100644
-index 000000000..fb0894d87
+index 000000000..fb469a3dd
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
-@@ -0,0 +1,25638 @@
+@@ -0,0 +1,25660 @@
 +#include "common-context.cuh"
 +// wip/moe-expert-cache — Phase 1a foundation.  See moe-expert-cache.h for the contract.
 +
@@ -145058,8 +145080,24 @@ index 000000000..fb0894d87
 +        std::lock_guard<std::mutex> lock(g_mutex);
 +        ensure_env();
 +    }
-+    if (!g_enabled) {
-+        return false;
++    bool recheck_disabled = false;
++    {
++        std::lock_guard<std::mutex> lock(g_mutex);
++        if (!g_enabled) {
++            // A previous AUTO preflight may have declined on a pessimistic aux estimate: the model-load
++            // call can only use the flat LLAMA_MOE_CACHE_AUX_RESERVE_MIB_DEFAULT, while the embedded MTP
++            // head's derived reserve is known only to the `common` call that follows.  Re-arm for the
++            // smaller (better-informed) aux so a decline it reached does not survive; an operator or
++            // shared-pool disable never sets g_preflight_disabled and stays off.  Require a STRICTLY
++            // smaller aux and leave g_preflight_aux at the declining value so another device in the SAME
++            // preflight sweep (same aux) cannot re-enable a cache that sweep declined.
++            if (!g_preflight_disabled || aux_reserve_bytes >= g_preflight_aux) {
++                return false;
++            }
++            g_enabled            = true;
++            g_preflight_disabled = false;
++            recheck_disabled     = true;
++        }
 +    }
 +    // wip/apu-expert-gtt P3: the GTT store IS this run's arena, so the integrated-device guard below does not
 +    // apply.  That guard exists because a VRAM arena on a shared pool would only copy bytes the device can
@@ -145178,11 +145216,17 @@ index 000000000..fb0894d87
 +    // DECLINED even for a smaller aux: a windowed MTP draft (--spec-draft-kv-window) derives a much
 +    // smaller reserve than the flat constant the load-time call can only use, so that call is the
 +    // pessimistic one, and a decline it reached must not survive the real number.
-+    if (g_preflight_done && aux_reserve_bytes <= g_preflight_aux && g_enabled) {
++    if (g_preflight_done && aux_reserve_bytes <= g_preflight_aux && g_enabled && !recheck_disabled) {
 +        return g_enabled;   // latch while the cache is on: the call with the largest aux so far decides
 +    }
 +    g_preflight_done = true;
-+    g_preflight_aux = std::max(g_preflight_aux, aux_reserve_bytes);
++    if (recheck_disabled) {
++        // The accepting smaller aux replaces the pessimistic estimate that declined, so a later call
++        // between the real derived reserve and the old flat placeholder can still decline this run.
++        g_preflight_aux = aux_reserve_bytes;
++    } else {
++        g_preflight_aux = std::max(g_preflight_aux, aux_reserve_bytes);
++    }
 +    size_t free_b = 0, total_b = 0;
 +    device_guard dg(device);
 +    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
