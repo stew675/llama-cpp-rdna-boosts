@@ -1,4 +1,4 @@
-From 34824f1063e7f27e0e9e739d52ac4a71168d6876 Mon Sep 17 00:00:00 2001
+From d58864d2abcf94ff0fb3adb3ee4fd12030f8bd62 Mon Sep 17 00:00:00 2001
 From: Stew Forster <ci@rdna-boosts.invalid>
 Date: Fri, 25 Dec 2026 18:45:49 -0600
 Subject: [PATCH] wip/nemochonk-prefill: STEP 4 RDNA4 MXFP4 grouped expert path
@@ -16,10 +16,10 @@ Default-off WIP switch LLAMA_NEMOCHONK_MXFP4_EXPERT (bitmask, 0 = current MMQ pa
  7 files changed, 249 insertions(+), 30 deletions(-)
 
 diff --git a/ggml/src/ggml-cuda/common-context.cuh b/ggml/src/ggml-cuda/common-context.cuh
-index fe7be9fe4..73bd305f2 100644
+index b490ebc9c..e44afd9cd 100644
 --- a/ggml/src/ggml-cuda/common-context.cuh
 +++ b/ggml/src/ggml-cuda/common-context.cuh
-@@ -720,6 +720,14 @@ struct ggml_backend_cuda_context {
+@@ -747,6 +747,14 @@ struct ggml_backend_cuda_context {
      // launcher when the next matmul over its output takes the mmvq path; the GLU launcher then also writes that
      // matmul's Q8_1 activation into the quantize cache.  Reset on every try_fuse call, so they never outlive the node.
      const ggml_tensor * glu_q8_1_node = nullptr;
@@ -35,10 +35,10 @@ index fe7be9fe4..73bd305f2 100644
      const ggml_tensor * gdn_norm_pending = nullptr;
      int                 gdn_norm_gate_at = -1;   // the gate node that computes it
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
-index 8cb478a68..539c96ff4 100644
+index 19a26b138..b4f0a7ae0 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
-@@ -2430,7 +2430,8 @@ static int ggml_cuda_ffn_act_f32_try_fuse(ggml_backend_cuda_context * cuda_ctx,
+@@ -2432,7 +2432,8 @@ static int ggml_cuda_ffn_act_f32_try_fuse(ggml_backend_cuda_context * cuda_ctx,
      static const bool fuse = [] { const char * e = getenv("GGML_CUDA_FFN_ACT_F32"); return e == nullptr || atoi(e) != 0; }();
      const ggml_tensor * s1 = cgraph->nodes[i];
      const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
@@ -48,7 +48,7 @@ index 8cb478a68..539c96ff4 100644
          return 0;
      }
      const ggml_tensor * th = cgraph->nodes[i + 1];
-@@ -5763,7 +5764,93 @@ bool ggml_cuda_fusion_reorder_mul_mat_vec_q(ggml_backend_cuda_context * cuda_ctx
+@@ -5807,7 +5808,93 @@ bool ggml_cuda_fusion_reorder_mul_mat_vec_q(ggml_backend_cuda_context * cuda_ctx
      return grouped;
  }
  
@@ -439,7 +439,7 @@ index 19401ada6..af2b6e7ff 100644
  // wip/slab-transient-absorption (step 2b-2): release THIS context's activation cache and producer-slot
  // buffers at the END of a compute.  They are per-graph anyway (`ggml_cuda_mmb_begin_graph` frees the cache
 diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
-index c30eda2a3..e5595a3fa 100644
+index a8034e79d..96b72cdf1 100644
 --- a/ggml/src/ggml-cuda/mmq.cu
 +++ b/ggml/src/ggml-cuda/mmq.cu
 @@ -238,6 +238,20 @@ static void ggml_cuda_mmq_select_J(const ggml_type type, const bool fallback, co

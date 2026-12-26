@@ -1,0 +1,89 @@
+From 24db374678b97ecb436eac1a89cc8fc364725681 Mon Sep 17 00:00:00 2001
+From: Stew Forster <ci@rdna-boosts.invalid>
+Date: Sat, 26 Dec 2026 07:37:17 -0600
+Subject: [PATCH] wip/nemochonk-prefill: STEP 6 bit 2 -- 128-thread block for
+ the GDN front fold norm (WIP, default off)
+
+---
+ ggml/src/ggml-cuda/unary.cu | 53 ++++++++++++++++++++++++++++++-------
+ 1 file changed, 43 insertions(+), 10 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/unary.cu b/ggml/src/ggml-cuda/unary.cu
+index e0b64f600..2d924586b 100644
+--- a/ggml/src/ggml-cuda/unary.cu
++++ b/ggml/src/ggml-cuda/unary.cu
+@@ -1500,6 +1500,7 @@ void ggml_cuda_nc_gdn_tail_q8_1(ggml_backend_cuda_context & ctx, const ggml_tens
+ // padded to r steps (step 0 the gate, the rest 0).  The pads are copies of zeros and values, as pad_f32 writes them.
+ // Verify width (T tokens): blockIdx.y = token t; the input views' token strides q_s3 / k_s3 / v_s3 and the gate's g_s2,
+ // the contiguous outputs offset by one token's rows (q / k / v: r*nh*ncols, gate: nh*r).
++template <int NTHREADS>
+ static __global__ void nc_gdn_front_kernel(
+         const float * q, const int64_t q_s1, const int64_t q_s3,
+         const float * k, const int64_t k_s1, const int64_t k_s2, const int64_t k_s3,
+@@ -1531,7 +1532,7 @@ static __global__ void nc_gdn_front_kernel(
+     const float * x = is_q ? q + h*q_s1 : k + h*k_s1 + s*k_s2;
+     const float xi  = tid < ncols ? x[tid] : 0.0f;
+     float tmp = tid < ncols ? gdn_ng_sq(xi) : 0.0f;
+-    tmp = block_reduce<block_reduce_method::SUM, 256>(tmp, s_sum);
++    tmp = block_reduce<block_reduce_method::SUM, NTHREADS>(tmp, s_sum);
+     const float mean  = tmp / ncols;
+     const float scale = rsqrtf(mean + (is_q ? eps_q : eps_k));
+     if (tid < ncols) {
+@@ -1564,13 +1565,45 @@ void ggml_cuda_nc_gdn_front(ggml_backend_cuda_context & ctx, const ggml_tensor *
+     if (log && (nt > 1 ? n_launch_v : n_launch).fetch_add(1) == 0) {
+         fprintf(stderr, "nc_gdn_front: %d heads x %d, %d steps, value %d, %d tokens\n", nh, ncols, r, (int) v->ne[0], nt);
+     }
+-    const ggml_cuda_kernel_launch_params lp(dim3(nh + nh*r, nt), (dim3) 256, 32*sizeof(float), ctx.stream());
+-    ggml_cuda_kernel_launch(nc_gdn_front_kernel, lp,
+-        (const float *) q->data, (int64_t) (q->nb[1] / sizeof(float)), (int64_t) (q->nb[3] / sizeof(float)),
+-        (const float *) k->data, (int64_t) (k->nb[1] / sizeof(float)), (int64_t) (k->nb[2] / sizeof(float)),
+-        (int64_t) (k->nb[3] / sizeof(float)),
+-        (const float *) v->data, (int64_t) (v->nb[1] / sizeof(float)), (int64_t) (v->nb[2] / sizeof(float)),
+-        (int64_t) (v->nb[3] / sizeof(float)), (int) v->ne[0],
+-        (const float *) g->data, (int64_t) (g->nb[2] / sizeof(float)), nh, r, ncols, eps_q, sq, eps_k, sk,
+-        (float *) q_out->data, (float *) k_out->data, (float *) v_out->data, (float *) g_out->data);
++    // WIP STEP 6 bit 2: the fold's rows are ncols = 128 wide, so the 256-thread norm block left half its
++    // threads idle.  A 128-thread block reduces the same four warp sums in the same order (warps 4..7 of the
++    // 256 form are the zero sentinel), so the result is bit-identical; only where the gate row fits.
++    static const bool step6_128 = [] {
++        const char * e = getenv("LLAMA_NEMOCHONK_STEP6");
++        return e != nullptr && e[0] != '\0' && (atoi(e) & 4) != 0;
++    }();
++    const bool use128 = step6_128 && ncols == 128 && nh*r <= 128;
++    if (use128) {
++        static const bool census = [] {
++            const char * e = getenv("LLAMA_NEMOCHONK_STEP6_CENSUS");
++            return e != nullptr && e[0] != '\0' && atoi(e) != 0;
++        }();
++        if (census) {
++            static bool logged = false;
++            if (!logged) {
++                logged = true;
++                GGML_LOG_INFO("NEMOCHONK_STEP6 gdn_front_b128 nt=%d heads=%d steps=%d ncols=%d nthreads=128\n",
++                    nt, nh, r, ncols);
++            }
++        }
++        const ggml_cuda_kernel_launch_params lp(dim3(nh + nh*r, nt), (dim3) 128, 32*sizeof(float), ctx.stream());
++        ggml_cuda_kernel_launch(nc_gdn_front_kernel<128>, lp,
++            (const float *) q->data, (int64_t) (q->nb[1] / sizeof(float)), (int64_t) (q->nb[3] / sizeof(float)),
++            (const float *) k->data, (int64_t) (k->nb[1] / sizeof(float)), (int64_t) (k->nb[2] / sizeof(float)),
++            (int64_t) (k->nb[3] / sizeof(float)),
++            (const float *) v->data, (int64_t) (v->nb[1] / sizeof(float)), (int64_t) (v->nb[2] / sizeof(float)),
++            (int64_t) (v->nb[3] / sizeof(float)), (int) v->ne[0],
++            (const float *) g->data, (int64_t) (g->nb[2] / sizeof(float)), nh, r, ncols, eps_q, sq, eps_k, sk,
++            (float *) q_out->data, (float *) k_out->data, (float *) v_out->data, (float *) g_out->data);
++    } else {
++        const ggml_cuda_kernel_launch_params lp(dim3(nh + nh*r, nt), (dim3) 256, 32*sizeof(float), ctx.stream());
++        ggml_cuda_kernel_launch(nc_gdn_front_kernel<256>, lp,
++            (const float *) q->data, (int64_t) (q->nb[1] / sizeof(float)), (int64_t) (q->nb[3] / sizeof(float)),
++            (const float *) k->data, (int64_t) (k->nb[1] / sizeof(float)), (int64_t) (k->nb[2] / sizeof(float)),
++            (int64_t) (k->nb[3] / sizeof(float)),
++            (const float *) v->data, (int64_t) (v->nb[1] / sizeof(float)), (int64_t) (v->nb[2] / sizeof(float)),
++            (int64_t) (v->nb[3] / sizeof(float)), (int) v->ne[0],
++            (const float *) g->data, (int64_t) (g->nb[2] / sizeof(float)), nh, r, ncols, eps_q, sq, eps_k, sk,
++            (float *) q_out->data, (float *) k_out->data, (float *) v_out->data, (float *) g_out->data);
++    }
+ }
+-- 
+2.56.1
+
