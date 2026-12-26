@@ -4,19 +4,21 @@
 `patches/`, no delivery default is changed, no block is proposed, and no `TODO.md` handle is taken.  This
 directory is the campaign record; `PLAN.md` is the work plan and `HANDOVER.md` is the start-here handover.
 
-**Current state (2026-12-26, after `MEASUREMENTS.md` §16):** rebased onto the r646 delivery tree
+**Current state (2026-12-26, after `MEASUREMENTS.md` §17):** rebased onto the r646 delivery tree
 (`v20-9c6a37dab-r646`, base `9c6a37dab`, delivery tip `980a905a3`, tree
-`6cc48f23d5198bdef67a78c743e401f9415978cf`).  WIP branch tip **`24db37467`** (`build-rocm` built);
+`6cc48f23d5198bdef67a78c743e401f9415978cf`).  WIP branch tip **`d096ecce0`** (tree
+`25f1156e737c2d96417dc1abcb2efce7aa564647`, `build-rocm` built);
 recommended WIP configuration `LLAMA_NEMOCHONK_SPARSE_TOPK=3 LLAMA_NEMOCHONK_INDEXER_TOPK=1
-LLAMA_NEMOCHONK_STEP3=3 LLAMA_NEMOCHONK_MXFP4_EXPERT=3 LLAMA_NEMOCHONK_STEP5=5 LLAMA_NEMOCHONK_STEP6=7`
+LLAMA_NEMOCHONK_STEP3=3 LLAMA_NEMOCHONK_MXFP4_EXPERT=3 LLAMA_NEMOCHONK_STEP5=5 LLAMA_NEMOCHONK_STEP6=15`
 (all switch default-off in the delivery).  STEP 6 now carries bit 0 (fused routed activation + cross-split
-Q8_1 cache), bit 1 (indexer masked-key skip, exact; 32K filter kernel -12.1 %) and bit 2 (GDN front
-128-thread fold, exact; 32K front kernel -20.0 %).  Clean interleaved 32K shipping-default median is
-**3978.8 tok/s** at STEP6=7 vs **3908.4** at STEP6=1 (**+1.80 %**); 64K/131K are positive-or-neutral within
-run noise.  The r646 KLD base was re-recorded from a clean build and is byte-identical to the r637 base;
-all oracles are green (§15–§16).  Remaining STEP 6 overhead (routed MXFP4 GEMMs, dense hipBLASLt, GDP
-non-matmul, indexer, attention, `hc_write_f32`, staging overlap) is the main next target — see §16 and
-`HANDOVER.md`.
+Q8_1 cache), bit 1 (indexer masked-key skip, exact; 32K filter kernel -12.1 %), bit 2 (GDN front
+128-thread fold, exact; 32K front kernel -20.0 %) and bit 3 (exact prefill hc read/write + RMS_NORM +
+BF16 src1 copy fusion; 32K kernel -238 ms / -3.04 %, 32K shipping-default +2.79 %, 8K/32K logits
+0.000000).  Clean interleaved 32K shipping-default median is **4092.6 tok/s** at STEP6=15 vs **3981.5**
+at STEP6=7 (**+2.79 %**); 64K/131K are positive.  The r646 KLD base was re-recorded from a clean build
+and is byte-identical to the r637 base; all oracles are green (§15–§17).  Remaining overhead (routed MXFP4
+GEMMs, dense hipBLASLt, GDP non-matmul, indexer, attention, staging overlap) is the main next target —
+see §17 and `HANDOVER.md`.
 
 ## Goal
 

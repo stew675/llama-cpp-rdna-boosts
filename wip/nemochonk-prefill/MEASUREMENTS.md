@@ -1715,3 +1715,95 @@ The 32K profile (`profiles/32k-prod-step6b12-r646/`) confirms the 128-thread ker
   attention 0.53 s, `hc_write_f32` 0.39 s, norm/convert ~0.48 s.  The next candidates are attention parity with
   the union list, scan occupancy, and staging/split-B overlap.
 - **No delivery action taken**: all switches default 0; delivery default unchanged; no TODO/block change.
+
+## 17. STEP 6 bit 3 — prefill hc read/write + RMS_NORM + BF16 src1 fusion (2026-12-26)
+
+**Status:** WIP only, default-off behind a new bit (bit 3 = `8`) of the existing
+`LLAMA_NEMOCHONK_STEP6` switch; nothing in delivery `patches/`, no delivery default change, no
+`TODO.md` change, no block proposed.  (The oracle/perf logs were recorded with the working-tree
+build whose embedded id was still `24db37467`; `build-rocm` was rebuilt at `d096ecce0` after the
+commit and the source is identical.)  Recommended WIP configuration is now
+`LLAMA_NEMOCHONK_SPARSE_TOPK=3 LLAMA_NEMOCHONK_INDEXER_TOPK=1 LLAMA_NEMOCHONK_STEP3=3
+LLAMA_NEMOCHONK_MXFP4_EXPERT=3 LLAMA_NEMOCHONK_STEP5=5 LLAMA_NEMOCHONK_STEP6=15` (bits 0-3).
+New WIP commit and backup:
+- `d096ecce0` -> `patches/0012-step6-norm-bf16-fusion.patch`: **STEP6 bit 3** (`& 8`),
+  `ggml/src/ggml-cuda/norm.cu` (new kernel `nmx_hc_read_norm_prefill_f32<WITH_WRITE>` and matcher
+  `ggml_cuda_hc_read_norm_prefill_try_fuse`), `norm.cuh`, `ggml-cuda-try-fuse.cu`.  The NemoChonk
+  prefill tiny-K hyper-connection read (`MUL_MAT` K=3/M=1) **and**, when it directly follows one,
+  the hyper-connection write (`B`, `A`, `ADD`) + `RESHAPE` + `RMS_NORM` + `MUL(norm weight)` now run
+  as one kernel per token row (1024-thread block, scalar `rms_norm_f32` column order).  The kernel
+  writes the norm `MUL` output F32 **and** its RNE BF16 copy into the existing per-graph
+  `bf16_src1_cache`, so the following cuBLAS/rocBLAS BF16 GEMMs skip their F32->BF16 conversion
+  kernel; the intermediate read output, the RMS_NORM output and (for the write path) the read
+  output are never materialised.  Matched only on RDNA4, `tiny_k_mode()==1`, scalar rms (vec off),
+  `ncols` 1024..4096, `nrows >= 64` (decode/verify band untouched), with strict disjointness of
+  the written outputs from every input.  Bit-identical: read/write FMA chains are the
+  `mul_mat_tiny_k_f32<3>` / `hc_write_f32` expressions, the norm is `rms_norm_f32`'s scalar path,
+  and the BF16 copy is `norm_f2bf`.
+- Census: `LLAMA_NEMOCHONK_STEP6_CENSUS=1` prints an atexit line
+  `NEMOCHONK_STEP6_PREFILL_NORM dev=0 write_read_norm=... read_norm=... bf16_writes=...`; no syncs
+  or counters on timing arms otherwise.
+- `patches/nemochonk-prefill-step1-6-net.patch` is now the net diff `980a905a3..d096ecce0`; the
+  r637 net diff stays as `nemochonk-prefill-step1-6-r637-net.patch`.  `0001`-`0011` were verified
+  at the previous cut; `0012` is the commit on top of `24db37467` and reverse-applies cleanly.
+
+**Census / BF16-copy oracle.**
+- 8K pinned, `STEP6=15`, `STEP6_CENSUS=1`, `-lv 4` (`results/step6b3-8k-census-probe.log`):
+  `NEMOCHONK_STEP6_PREFILL_NORM dev=0 write_read_norm=72 read_norm=29 bf16_writes=101`
+  (the 72 write+read+norm and 29 standalone reads are the 101 per-ubatch reads;
+  `gdn_front_b128` and the `mmb` 28/28 census lines still print).
+- Direct BF16-copy check on the shipping default (`GGML_CUDA_DISABLE_GRAPHS=1
+  GGML_CUDA_BF16_PRODUCER=2`, 8K prompt, `results/step6b3-bf16verify-prod-8k.log`):
+  `BF16_PRODUCER verify: attn_norm-0 n=25153536 mismatches 0 (hits 1, total mismatches 0)`.
+  (The pinned exact-order dense path does not convert F32 src1 to BF16, so no verify line there
+  and no conversions to save on that arm.)
+
+**Oracles (STEP6=15, all green):**
+- Pinned 8K text **`117 chars sha=77e8cc853f26`** (`step6b3-8k-text-pin.log`);
+  production-default 8K **`110 chars sha=c9756d944848`** (`step6b3-8k-text-prod.log`).
+- 8K/32K logits vs the STEP6=7 dumps: both
+  `mean_KLD=0.000000 same_top1=True maxabs=0.000000` (`step6b3-logits-{8192,32768}.cmp`) —
+  bit-identical.
+- 32K prefill-logit KLD gate against the r646 base: **0.000570 / 98.968 % PASS**, GPU journal
+  clean (`step6b3-kld-32768-gate.log`).
+- MTP 8K plain `--spec-type none` and `draft-mtp` both `117 chars sha=77e8cc853f26`
+  (`step6b3-mtp-8k-{none,draft}.log`); `test-recurrent-state-depth` **PASS: total failures = 0**
+  (`step6b3-rs-depth-model.log`).
+- 299K pinned (`-c 300032 -ub 8192`, `-lv 4`, `results/step6b3-299k-lv4-pin.log`): compute buffer
+  reserve **8995.39 MiB** unchanged, final `arena_resident` **18136.9 MiB** > 8225.3 MiB floor,
+  prompt eval **1116.8 tok/s**.
+
+**Performance (shipping default, hipBLASLt enabled, `-b 8192 -ub 8192`).**
+- 32K clean 4-pair interleaved shipping-default (orders alternated, r=2, logs
+  `step6b3-bench-pp32768-prod-s6{7,15}-e{1..4}.log`):
+  STEP6=7 `3990.07 / 3986.39 / 3976.58 / 3922.22` (median **3981.5**);
+  STEP6=15 `3970.87 / 4092.02 / 4093.21 / 4096.04` (median **4092.6**, **+2.79 %**).
+  Three of four pairs are clean (+2.65 / +2.93 / +4.43 %); the first pair is the clock-ramped
+  anomaly (3970.87 vs 3990.07, -0.5 %).
+- 64K 2 pairs (r=2): STEP6=7 `3543.80 / 3467.34`, STEP6=15 `3545.20 / 3632.57` (+0.04 % and
+  +4.76 %; positive).  131K 2 pairs (r=1): STEP6=7 `2939.91 / 2946.59`, STEP6=15
+  `3004.78 / 3008.79` (+2.2 % and +2.1 %, clean).
+- Decode unchanged path (`nrows < 64` guard): `llama-bench -p 0 -n 32 -ub 512 -r 2` STEP6=7
+  `39.40 ± 3.42` vs STEP6=15 `38.35 ± 3.88` (within run noise; both `step6b3-decode-prod-s6{7,15}.log`).
+- 32K kernel profile (`profiles/32k-prod-step6b3-r646/`, SQLite `trace_results.db`, real
+  `prompt-32768.txt`, shipping default): total kernel **7822.7 -> 7584.6 ms (-238.1 ms, -3.04 %)**,
+  dispatches **19713 -> 18859 (-854)**.  New kernel
+  `nmx_hc_read_norm_prefill_f32<true>` 288 calls 430.4 ms + `<false>` 116 calls 89.3 ms = 519.7 ms;
+  removed/replaced: `hc_write_f32<3>` 393.2 -> 0.6 ms (the big write calls are fused),
+  `rms_norm_f32<float,1024>` 192.7 -> 2.0 ms, `mul_mat_tiny_k_f32<3>` 78.1 -> 0.3 ms,
+  `convert_unary_cont_vec4<float,__hip_bfloat16>` 192.5 -> 87.1 ms (400 of the 404 norm conversions
+  gone; the remaining are other widths).  Routed MXFP4 (1476 ms), dense hipBLASLt `Cijk_*`
+  (1667 ms), indexer filter (637 ms), attention (528 ms), GDP (front 317 + scan 309 + conv 253 +
+  kkt 181 ms) are unchanged.  Prompt eval in the profile run 3630.9 tok/s vs 3523.5 in the
+  `step6b12` profile.
+
+**Findings / open points.**
+- The fusion removes ~240 ms of 32K shipping-default kernel time and is bit-identical
+  (0.000000 logits, 0 BF16-copy mismatches); it is the largest single exact prefill win since
+  STEP 6 bit 0 and lifts STEP6=7 → 15 by ~+2.8 % at 32K.
+- The remaining conversion kernels (~87 ms at 32K) are other activation widths (4096 / 12288 /
+  1536 / 768); the remaining `rms_norm_f32<256>` (~100 ms, 480 calls) is a separate norm family
+  (not the hc read norm).  Next candidates remain routed MXFP4, dense hipBLASLt, indexer filter,
+  GDP conv/scan/kkt, attention and staging overlap.
+- **No delivery action taken**: all switches default 0; delivery default unchanged; no TODO/block
+  change.

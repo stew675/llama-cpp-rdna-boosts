@@ -1153,7 +1153,7 @@ index c0d646c62..f4dc1e686 100644
  
  #endif // GGML_USE_HIP && __HIP_PLATFORM_AMD__
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
-index 19a26b138..693d7ae68 100644
+index 19a26b138..7e34b855f 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
 @@ -2256,6 +2256,24 @@ static bool nc_gdn_verify_ok(const ggml_backend_cuda_context * cuda_ctx, const i
@@ -1260,7 +1260,20 @@ index 19a26b138..693d7ae68 100644
      ggml_cuda_ffn_act_f32(*cuda_ctx, x, act_scale, act_softcap, sq);
      return 4;
  }
-@@ -5807,7 +5871,221 @@ bool ggml_cuda_fusion_reorder_mul_mat_vec_q(ggml_backend_cuda_context * cuda_ctx
+@@ -5625,7 +5689,11 @@ static int ggml_cuda_hc_write_read_norm_try_fuse(ggml_backend_cuda_context * cud
+     }
+     const ggml_cuda_hc_write_args wr = { B, A, add };
+     const int n = ggml_cuda_hc_read_norm_q8_1_try_fuse(*cuda_ctx, cgraph, i + 3, &wr);
+-    return n ? n + 3 : 0;
++    if (n) {
++        return n + 3;
++    }
++    const int n_pf = ggml_cuda_hc_read_norm_prefill_try_fuse(*cuda_ctx, cgraph, i + 3, &wr);
++    return n_pf ? n_pf + 3 : 0;
+ }
+ 
+ static int ggml_cuda_hc_write_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+@@ -5807,7 +5875,221 @@ bool ggml_cuda_fusion_reorder_mul_mat_vec_q(ggml_backend_cuda_context * cuda_ctx
      return grouped;
  }
  
@@ -1482,6 +1495,16 @@ index 19a26b138..693d7ae68 100644
  
      // a GET_ROWS batch left to a conv launch (ctx.gdn_grb_rec): at its CONT the conv fold copies it or launches it ahead of
      // the conv; if the fold never ran there (the CONT was skipped by another fusion, or conv fusion is off) it launches here,
+@@ -5932,6 +6214,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+     if (const int n_hc_read = ggml_cuda_hc_read_norm_q8_1_try_fuse(*cuda_ctx, cgraph, i)) {
+         return n_hc_read;
+     }
++    if (const int n_hc_read_pf = ggml_cuda_hc_read_norm_prefill_try_fuse(*cuda_ctx, cgraph, i)) {
++        return n_hc_read_pf;
++    }
+     if (const int n_nc_front = ggml_cuda_nc_gdn_front_try_fuse(cuda_ctx, cgraph, i)) {
+         return n_nc_front;
+     }
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
 index acd7f41bd..17e101b83 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
@@ -3566,6 +3589,306 @@ index ec9482f57..76f88707a 100644
          !routed_disabled;
      if (use_compact_routed) {
          const int max_descriptors = (args.ncols_dst + J - 1) / J + n_experts_ids;
+diff --git a/ggml/src/ggml-cuda/norm.cu b/ggml/src/ggml-cuda/norm.cu
+index 868e7226f..ba0dce539 100644
+--- a/ggml/src/ggml-cuda/norm.cu
++++ b/ggml/src/ggml-cuda/norm.cu
+@@ -12,6 +12,7 @@
+ #include "mm.cuh"
+ #include <atomic>
+ #include <cstdint>
++#include <cstdlib>
+ #include <set>
+ #include <string>
+ #include "common-rdna-host.cuh"
+@@ -2193,6 +2194,272 @@ int ggml_cuda_hc_read_norm_q8_1_try_fuse(ggml_backend_cuda_context & ctx, const
+     }
+     return 3;
+ }
++// WIP STEP 6 bit 3 (LLAMA_NEMOCHONK_STEP6 & 8): NemoChonk prefill read (+ optional hyper-connection
++// write) + RMS_NORM + MUL as one kernel, writing the norm output F32 and the RNE BF16 copy the
++// following cuBLAS/rocBLAS BF16 GEMM reads (bf16_src1_cache), so the intermediate read output is
++// never materialised and the F32->BF16 converter kernel is skipped.  Arithmetic is rms_norm_f32's
++// scalar path (block 1024, per-thread column loop) plus hc_write_f32's / mul_mat_tiny_k_f32<3>'s
++// FMA chains, so the output is bit-identical to the unfused chain.
++static bool nmx_step6_prefill_norm_on() {
++    static const bool on = [] {
++        const char * e = getenv("LLAMA_NEMOCHONK_STEP6");
++        return e != nullptr && e[0] != '\0' && (atoi(e) & 8) != 0;
++    }();
++    return on;
++}
++
++static bool nmx_step6_prefill_norm_census_on() {
++    static const bool on = [] {
++        const char * e = getenv("LLAMA_NEMOCHONK_STEP6_CENSUS");
++        return e != nullptr && e[0] != '\0' && atoi(e) != 0;
++    }();
++    return on;
++}
++
++static std::atomic<long long> g_nmx_pf_wr[GGML_CUDA_MAX_DEVICES], g_nmx_pf_rd[GGML_CUDA_MAX_DEVICES], g_nmx_pf_bf[GGML_CUDA_MAX_DEVICES];
++
++static void nmx_step6_prefill_norm_report() {
++    if (!nmx_step6_prefill_norm_census_on()) {
++        return;
++    }
++    for (int d = 0; d < ggml_cuda_info().device_count; ++d) {
++        if (g_nmx_pf_wr[d].load() || g_nmx_pf_rd[d].load() || g_nmx_pf_bf[d].load()) {
++            GGML_LOG_INFO("NEMOCHONK_STEP6_PREFILL_NORM dev=%d write_read_norm=%lld read_norm=%lld bf16_writes=%lld\n",
++                d, (long long) g_nmx_pf_wr[d].load(), (long long) g_nmx_pf_rd[d].load(), (long long) g_nmx_pf_bf[d].load());
++        }
++    }
++}
++
++static void nmx_step6_prefill_norm_census_init() {
++    static const bool armed = [] {
++        if (nmx_step6_prefill_norm_census_on()) {
++            atexit(nmx_step6_prefill_norm_report);
++        }
++        return true;
++    }();
++    (void) armed;
++}
++
++static bool nmx_prefill_ranges_disjoint(const ggml_tensor * a, const ggml_tensor * b) {
++    if (a == nullptr || b == nullptr || a->data == nullptr || b->data == nullptr || a->buffer == nullptr || b->buffer == nullptr) {
++        return false;
++    }
++    const char * a0 = (const char *) a->data;
++    const char * b0 = (const char *) b->data;
++    const char * a1 = a0 + ggml_backend_buft_get_alloc_size(a->buffer->buft, a);
++    const char * b1 = b0 + ggml_backend_buft_get_alloc_size(b->buffer->buft, b);
++    return !(a0 < b1 && b0 < a1);
++}
++
++template <bool WITH_WRITE>
++static __global__ void __launch_bounds__(1024, 1) nmx_hc_read_norm_prefill_f32(
++        const float * __restrict__ ww, const int64_t sw,
++        const float * __restrict__ u, const int64_t su,
++        const float * __restrict__ mix, const int64_t smix,
++        const float * __restrict__ so_old, const int64_t ss,
++        float * __restrict__ out, const int64_t so, const bool b_first,
++        const float * __restrict__ w,
++        const float * __restrict__ s, const int64_t s11,
++        const float * __restrict__ mul,
++        float * __restrict__ dst, uint16_t * __restrict__ dst16,
++        const int ncols, const float eps) {
++    const int row = blockIdx.x;
++    const int tid = threadIdx.x;
++    const int64_t n0 = (int64_t) row * ncols;
++    float * dst_row = dst + n0;
++    uint16_t * d16_row = dst16 != nullptr ? dst16 + n0 : nullptr;
++
++    float xi_reg[4];
++    float tmp = 0.0f;
++    int ci = 0;
++    for (int col = tid; col < ncols; col += 1024, ++ci) {
++        const int64_t n = n0 + col;
++        float acc = 0.0f;
++        if constexpr (WITH_WRITE) {
++            float sk[3];
++#pragma unroll
++            for (int k = 0; k < 3; ++k) {
++                sk[k] = so_old[n*ss + k];
++            }
++            const float un = u[n*su];
++            float o[3];
++#pragma unroll
++            for (int m = 0; m < 3; ++m) {
++                const float b = fmaf(ww[m*sw], un, 0.0f);
++                float a = 0.0f;
++#pragma unroll
++                for (int k = 0; k < 3; ++k) {
++                    a = fmaf(mix[m*smix + k], sk[k], a);
++                }
++                o[m] = b_first ? __fadd_rn(b, a) : __fadd_rn(a, b);
++                out[n*so + m] = o[m];
++            }
++#pragma unroll
++            for (int k = 0; k < 3; ++k) {
++                acc = fmaf(w[k], o[k], acc);
++            }
++        } else {
++            const float * sr = s + n * s11;
++#pragma unroll
++            for (int k = 0; k < 3; ++k) {
++                acc = fmaf(w[k], sr[k], acc);
++            }
++        }
++        xi_reg[ci] = acc;
++        tmp += acc * acc;
++    }
++
++    extern __shared__ float s_sum[];
++    tmp = block_reduce<block_reduce_method::SUM, 1024>(tmp, s_sum);
++
++    const float mean  = tmp / ncols;
++    const float scale = rsqrtf(mean + eps);
++
++    int co = 0;
++    for (int col = tid; col < ncols; col += 1024, ++co) {
++        const float v = scale * xi_reg[co] * mul[col];
++        dst_row[col] = v;
++        if (d16_row != nullptr) {
++            d16_row[col] = norm_f2bf(v);
++        }
++    }
++}
++
++int ggml_cuda_hc_read_norm_prefill_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i,
++                                            const ggml_cuda_hc_write_args * wr) {
++    if (!nmx_step6_prefill_norm_on() || i + 3 >= cgraph->n_nodes ||
++            ggml_cuda_tiny_k_mode() != 1 || !ctx.stream_context().concurrent_events.empty() ||
++            !GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx.device].cc) ||
++            ggml_cuda_rms_norm_vec()) {
++        return 0;
++    }
++    const ggml_tensor * C = cgraph->nodes[i];
++    if (C->op != GGML_OP_MUL_MAT) {
++        return 0;
++    }
++    const ggml_tensor * w = C->src[0];
++    const ggml_tensor * s = C->src[1];
++    if (!ggml_cuda_mul_mat_tiny_k_ok(w, s, C) || w->ne[0] != 3 || w->ne[1] != 1 || !ggml_is_contiguous(w) ||
++            w->type != GGML_TYPE_F32 || !ggml_is_contiguous(C) || C->type != GGML_TYPE_F32) {
++        return 0;
++    }
++    const ggml_tensor * r    = cgraph->nodes[i + 1];
++    const ggml_tensor * norm = cgraph->nodes[i + 2];
++    const ggml_tensor * mul  = cgraph->nodes[i + 3];
++    if (r->op != GGML_OP_RESHAPE || r->src[0] != C || norm->op != GGML_OP_RMS_NORM || norm->src[0] != r ||
++            !(norm->flags & GGML_TENSOR_FLAG_COMPUTE) || !(mul->flags & GGML_TENSOR_FLAG_COMPUTE) ||
++            mul->op != GGML_OP_MUL) {
++        return 0;
++    }
++    if (ggml_node_get_use_count(cgraph, i) != 1 || ggml_node_get_use_count(cgraph, i + 1) != 1 ||
++            ggml_node_get_use_count(cgraph, i + 2) != 1 ||
++            (C->flags & GGML_TENSOR_FLAG_OUTPUT) || (r->flags & GGML_TENSOR_FLAG_OUTPUT) ||
++            (norm->flags & GGML_TENSOR_FLAG_OUTPUT)) {
++        return 0;
++    }
++    const ggml_tensor * weight = nullptr;
++    if (mul->src[0] == norm) {
++        weight = mul->src[1];
++    } else if (mul->src[1] == norm) {
++        weight = mul->src[0];
++    } else {
++        return 0;
++    }
++    const int64_t ncols = r->ne[0];
++    const int64_t nrows = r->ne[1];
++    if (weight == nullptr || weight->type != GGML_TYPE_F32 || !ggml_is_contiguous(weight) || weight->ne[1] != 1 ||
++            weight->ne[2] != 1 || weight->ne[3] != 1 || ggml_nelements(weight) != ncols ||
++            mul->type != GGML_TYPE_F32 || !ggml_is_contiguous(mul) || !ggml_are_same_shape(mul, r) ||
++            r->type != GGML_TYPE_F32 || !ggml_is_contiguous(r) || r->ne[2] != 1 || r->ne[3] != 1 ||
++            C->ne[0] != 1 || C->ne[1] != ncols*nrows || r->data != C->data ||
++            ncols < 1024 || ncols > 4096 || nrows < 64) {
++        return 0;
++    }
++    if (wr == nullptr) {
++        if (s->type != GGML_TYPE_F32 || !ggml_is_contiguous(s) || s->ne[0] != 3 || s->ne[1] != ncols*nrows) {
++            return 0;
++        }
++        for (const ggml_tensor * t : { s, w, weight }) {
++            if (!nmx_prefill_ranges_disjoint(mul, t)) {
++                return 0;
++            }
++        }
++    } else {
++        const ggml_tensor * add = wr->add;
++        if (s != add || add->ne[0] != 3 || add->nb[1] != 3*sizeof(float) ||
++                !ggml_is_contiguous(add) || add->ne[1] != ncols*nrows || ggml_nelements(add) != 3*ncols*nrows) {
++            return 0;
++        }
++        const ggml_tensor * ins[]  = { wr->B->src[0], wr->B->src[1], wr->A->src[0], wr->A->src[1], w, weight };
++        const ggml_tensor * outs[] = { add, mul };
++        for (const ggml_tensor * o : outs) {
++            for (const ggml_tensor * t : ins) {
++                if (!nmx_prefill_ranges_disjoint(o, t)) {
++                    return 0;
++                }
++            }
++        }
++        if (!nmx_prefill_ranges_disjoint(add, mul) || !ggml_is_contiguous(wr->B->src[0]) ||
++                !ggml_is_contiguous(wr->B->src[1]) || !ggml_is_contiguous(wr->A->src[0]) ||
++                !ggml_is_contiguous(wr->A->src[1])) {
++            return 0;
++        }
++    }
++    float eps;
++    memcpy(&eps, norm->op_params, sizeof(float));
++    GGML_ASSERT(eps >= 0.0f);
++
++    uint16_t * dst16 = nullptr;
++    if (ggml_cuda_bf16_producer_mode() != 0 && ggml_cuda_bf16_src1_cache_on() && mul->view_src == nullptr) {
++        dst16 = (uint16_t *) ctx.bf16_src1_cache_put(mul, ggml_nelements(mul));
++    }
++    nmx_step6_prefill_norm_census_init();
++
++    const int64_t s11 = s->nb[1] / sizeof(float);
++    const dim3 blocks_num((unsigned) nrows, 1, 1);
++    const dim3 block_dims(1024, 1, 1);
++    const ggml_cuda_kernel_launch_params lp = { blocks_num, block_dims, 32 * sizeof(float), ctx.stream() };
++    if (wr != nullptr) {
++        const ggml_tensor * B = wr->B;
++        const ggml_tensor * A = wr->A;
++        const bool b_first = wr->add->src[0] == B;
++        ggml_cuda_kernel_launch(nmx_hc_read_norm_prefill_f32<true>, lp,
++            (const float *) B->src[0]->data, (int64_t) (B->src[0]->nb[1] / sizeof(float)),
++            (const float *) B->src[1]->data, (int64_t) (B->src[1]->nb[1] / sizeof(float)),
++            (const float *) A->src[0]->data, (int64_t) (A->src[0]->nb[1] / sizeof(float)),
++            (const float *) A->src[1]->data, (int64_t) (A->src[1]->nb[1] / sizeof(float)),
++            (float *) wr->add->data, (int64_t) (wr->add->nb[1] / sizeof(float)), b_first,
++            (const float *) w->data,
++            (const float *) s->data, s11,
++            (const float *) weight->data,
++            (float *) mul->data, dst16, (int) ncols, eps);
++        if (nmx_step6_prefill_norm_census_on() && ctx.device >= 0 && ctx.device < GGML_CUDA_MAX_DEVICES) {
++            g_nmx_pf_wr[ctx.device].fetch_add(1, std::memory_order_relaxed);
++            if (dst16 != nullptr) {
++                g_nmx_pf_bf[ctx.device].fetch_add(1, std::memory_order_relaxed);
++            }
++        }
++    } else {
++        ggml_cuda_kernel_launch(nmx_hc_read_norm_prefill_f32<false>, lp,
++            (const float *) nullptr, (int64_t) 0,
++            (const float *) nullptr, (int64_t) 0,
++            (const float *) nullptr, (int64_t) 0,
++            (const float *) nullptr, (int64_t) 0,
++            (float *) nullptr, (int64_t) 0, false,
++            (const float *) w->data,
++            (const float *) s->data, s11,
++            (const float *) weight->data,
++            (float *) mul->data, dst16, (int) ncols, eps);
++        if (nmx_step6_prefill_norm_census_on() && ctx.device >= 0 && ctx.device < GGML_CUDA_MAX_DEVICES) {
++            g_nmx_pf_rd[ctx.device].fetch_add(1, std::memory_order_relaxed);
++            if (dst16 != nullptr) {
++                g_nmx_pf_bf[ctx.device].fetch_add(1, std::memory_order_relaxed);
++            }
++        }
++    }
++    return 3;
++}
++
+ // Pair of L2 norms over two views of the same tensor (the SSM conv output q/k slices).  The view
+ // source is an external compute tensor, so the subgraph helper cannot express the pattern.
+ // Returns 2 when fused.  GGML_CUDA_DISABLE_L2_NORM_PAIR=1 turns it off.
+diff --git a/ggml/src/ggml-cuda/norm.cuh b/ggml/src/ggml-cuda/norm.cuh
+index 876f8e8da..145591ccc 100644
+--- a/ggml/src/ggml-cuda/norm.cuh
++++ b/ggml/src/ggml-cuda/norm.cuh
+@@ -75,6 +75,10 @@ struct ggml_cuda_hc_write_args {
+ };
+ int  ggml_cuda_hc_read_norm_q8_1_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i,
+                                           const ggml_cuda_hc_write_args * wr = nullptr);
++// WIP STEP 6 bit 3: NemoChonk prefill read (+ optional hyper-connection write) + RMS_NORM + MUL
++// in one kernel, writing the norm F32 output and its BF16 src1-cache copy.
++int  ggml_cuda_hc_read_norm_prefill_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i,
++                                             const ggml_cuda_hc_write_args * wr = nullptr);
+ 
+ int  ggml_cuda_l2_norm_pair_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
+ 
 diff --git a/ggml/src/ggml-cuda/top-k.cu b/ggml/src/ggml-cuda/top-k.cu
 index e72ba2efd..ecc15d98c 100644
 --- a/ggml/src/ggml-cuda/top-k.cu
