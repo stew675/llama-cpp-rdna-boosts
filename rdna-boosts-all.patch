@@ -131812,10 +131812,10 @@ index 000000000..f91dcc1f5
 +}
 diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
 new file mode 100644
-index 000000000..6c587eb55
+index 000000000..fb0894d87
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
-@@ -0,0 +1,25561 @@
+@@ -0,0 +1,25638 @@
 +#include "common-context.cuh"
 +// wip/moe-expert-cache — Phase 1a foundation.  See moe-expert-cache.h for the contract.
 +
@@ -132804,9 +132804,31 @@ index 000000000..6c587eb55
 +        return -1;
 +    }
 +    const int id = it->second;
++    // Validate the alias against the TENSOR'S own layer, not the op node's: a looped model
++    // (inkling2_loop) reuses a physical layer's weights under a virtual cache slot, so the op node
++    // names slot 34 while the table and its aliased weight tensor are physical layer 16.  Using the
++    // op layer here refused every looped-layer alias on the prefill/consumer path (repair_copy then
++    // re-filled the whole table from the host every ubatch).  A stale alias from pointer reuse across
++    // layers still names the NEW layer on the key tensor, so the layer guard remains exact.
++    int check_layer = layer;
++    if (key != nullptr && key->name != nullptr) {
++        const char * blk = strstr(key->name, "blk.");
++        int key_layer = -1;
++        if (blk != nullptr) {
++            key_layer = atoi(blk + 4);
++        } else {
++            const char * dash = strrchr(key->name, '-');
++            if (dash != nullptr && dash[1] != '\0') {
++                key_layer = atoi(dash + 1);
++            }
++        }
++        if (key_layer >= 0) {
++            check_layer = key_layer;
++        }
++    }
 +    if (id < 0 || id >= (int) g_tables.size() ||
 +        (device >= 0 && g_tables[id].device != device) ||
-+        (layer >= 0 && g_tables[id].layer >= 0 && g_tables[id].layer != layer) ||
++        (check_layer >= 0 && g_tables[id].layer >= 0 && g_tables[id].layer != check_layer) ||
 +        (g_alias_role_check && !sem_role_matches(key != nullptr ? key->name : nullptr, g_tables[id].sem))) {
 +        if (g_alias_stale++ == 0 || (g_alias_stale % 10000) == 0) {
 +            // Warn on the first, then every 10000th: the guard is doing its job either way, but the
@@ -143877,7 +143899,21 @@ index 000000000..6c587eb55
 +        layer_full[i] = -1;
 +    }
 +    const bool noncliff_on = moe_cache_noncliff_enabled();
-+    const bool identity_pref_drop_ok = moe_cache_identity_pref() && (!noncliff_on || moe_cache_identity_pref_env() == 1);
++    bool has_need_full = false;
++    for (const table_t & t : g_tables) {
++        if (!t.allocated && t.need_full && !table_pinned_head(t)) {
++            has_need_full = true;
++            break;
++        }
++    }
++    // Mixed type-pinned models (issue #662): a need_full layer cannot take a partial slot count, so
++    // the non-cliff planner has to hold its full bytes back from the eligible layers.  When those
++    // pinned layers dominate a small arena that shrinks every eligible layer to a partial remap path,
++    // which is far slower than keeping the eligible layers at full identity.  Let the identity
++    // placement pass decide the eligible layers' shape when type-pinned layers are present too; a
++    // non-cliff plan still runs whenever that pass cannot reach an identity placement.
++    const bool identity_pref_drop_ok = moe_cache_identity_pref() &&
++        (!noncliff_on || moe_cache_identity_pref_env() == 1 || has_need_full);
 +    if (identity_pref_drop_ok && max_dev >= 0) {
 +        for (const table_t & t : g_tables) {
 +            if (t.allocated || t.layer < 0 || t.layer >= 512 || t.device < 0) {
@@ -144132,8 +144168,40 @@ index 000000000..6c587eb55
 +                          g_sizing_plan_pct - g_sizing_uni_pct);
 +        }
 +    }
++    bool noncliff_flex_first = false;
++    bool flex_any_short = false;
++    {
++        int flex_layers = 0;
++        for (int layer = 0; layer < 512; ++layer) {
++            if (layer_pinned_head(layer) || layer_need_full[layer] || layer_slots[layer] < 0) {
++                continue;
++            }
++            int n_exp = -1;
++            for (const table_t & t : g_tables) {
++                if (t.allocated || t.layer != layer || t.need_full || table_pinned_head(t)) {
++                    continue;
++                }
++                if (n_exp < 0 || t.n_experts < n_exp) n_exp = t.n_experts;
++            }
++            if (n_exp <= 0) {
++                continue;
++            }
++            flex_layers++;
++            if (layer_slots[layer] < n_exp) {
++                flex_any_short = true;
++            }
++        }
++        // Eligible layers are the ones the identity/non-cliff plan sized first; place them before the
++        // type-pinned layers so a kept pinned table cannot take the slab range their plan reserved
++        // (issue #662).
++        if (flex_layers > 0 && has_need_full && (identity_mode || !flex_any_short)) {
++            noncliff_flex_first = true;
++        }
++    }
 +    // Defense-in-depth non-cliff allocation when SIZING did not run and identity drop-to-0 was suppressed.
-+    if (!identity_mode && !g_sizing_applied && noncliff_on && g_slots_hint <= 0 && max_dev >= 0) {
++    // Skip it when every eligible layer is already at its full slot count (issue #662): with type-pinned
++    // layers present the planner's pinned-byte reservation could only shrink an already-identity set.
++    if (!identity_mode && !g_sizing_applied && noncliff_on && g_slots_hint <= 0 && max_dev >= 0 && flex_any_short) {
 +        const int n_dev_plan = max_dev + 1;
 +        std::vector<int64_t> dev_budget_nc((size_t) n_dev_plan, 0);
 +        std::vector<int64_t> slab_unit_nc((size_t) n_dev_plan, 0);
@@ -144244,7 +144312,7 @@ index 000000000..6c587eb55
 +        for (const auto & kv : by_layer) {
 +            layer_order.push_back(kv.first);
 +        }
-+        if (g_heat_on) {
++        if (g_heat_on || noncliff_flex_first) {
 +            std::map<int, uint64_t> layer_heat;
 +            for (const auto & kv : by_layer) {
 +                uint64_t s = 0;
@@ -144257,10 +144325,19 @@ index 000000000..6c587eb55
 +                layer_heat[kv.first] = s;
 +            }
 +            std::stable_sort(layer_order.begin(), layer_order.end(), [&](int a, int b) {
-+                const uint64_t ha = layer_heat[a];
-+                const uint64_t hb = layer_heat[b];
-+                if (ha != hb) {
-+                    return ha > hb;
++                if (noncliff_flex_first) {
++                    const bool ap = a >= 0 && a < 512 && layer_need_full[a];
++                    const bool bp = b >= 0 && b < 512 && layer_need_full[b];
++                    if (ap != bp) {
++                        return !ap;
++                    }
++                }
++                if (g_heat_on) {
++                    const uint64_t ha = layer_heat[a];
++                    const uint64_t hb = layer_heat[b];
++                    if (ha != hb) {
++                        return ha > hb;
++                    }
 +                }
 +                return a < b;   // deterministic tie-break
 +            });
