@@ -16,6 +16,37 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261226.003 (r647) -- issue #653 follow-up: the host-expert cache configuration reviewed for `@zbldr` on 16 GiB gfx1100
+
+**Context.**  Issue #653 was fixed in r643 (blocks `0008` + `0012`); `@zbldr`'s follow-up on r646 reported the
+remaining short_512 gap to the same-binary `ClassLRU` control (`98.53` vs `102.97 t/s`) with
+`-ncmoe 7 --host-experts pinned --moe-cache-mib 576` and a 192k `q4_0` KV cache.  The maintainer's reply suggested
+letting the adaptive cache manage the whole host expert set (`-ncmoe 40`, a larger or default arena, and a lower
+`-lme`) instead of forcing 33 layers resident on the card.
+
+**Measured (gfx1100 / fingon, 16 GiB emulated with `gpu-ballast --leave-free 15.8`, ROCm 10.2, tree
+`f3ffc2bed752b86f349fdb62783ee812a1e8bea8` / r647, Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS, `llama-server`, 192k `q4_0` KV,
+`draft-mtp n_max=3`, `MOE_EXPERT_HEATMAP=load`, 1024-token warm generation then 5x 512-token sustained decode,
+plus two 58.7k-token prefill + 256-token decode requests).**  Host expert set 11548 MiB; at `-ncmoe 40` the auto
+arena is 7849 MiB (68.0 % residency) and `-lme auto` resolves to the full host mirror (h=1.0000, 10648 MiB pinned
+because 12 full-VRAM tables are skipped by the overflow-only pool).  Sustained short decode: baseline
+`-ncmoe 7 --host-experts pinned --moe-cache-mib 576` 155.1 / 154.6 t/s; `-ncmoe 40 -lme auto` 159.5 / 159.6;
+`-ncmoe 40 -lme auto` + `MOE_EXPERT_CACHE_SIZE_AT_PRIME=0` **162.7** (arena 9292.5 MiB, 80.5 % residency, long 64k
+decode 127.3 vs baseline 126.2).  `-ncmoe 40` `-lme` sweep: 4 GiB 144.3, 6 GiB 149.5, 8 GiB 150.3, 10 GiB 155.2,
+12 GiB 158.6, mirror 159.0, with host-pool L2 hit 0.9344 / 0.9705 / 0.9863 / 0.9983 / 1.0000 / 1.0000 - every
+miss below 12 GiB fell through to the pageable mapping.  `-ncmoe 40 --host-experts pinned` (whole-tensor master)
+153.2; `-ncmoe 40 -lme auto --moe-cache-mib 576` 55.5 (explicit small arena starves the cache); `-ncmoe 28 / 32 /
+36 -lme auto` 155.3 / 156.6 / 157.4, so keeping layers resident helps only cold-start and loses slightly sustained
+once the cache is warm.  `-ncmoe 0 --kv-window` shrank the KV but OOM'd in the long prefill on this 16 GiB budget
+(not a recommended configuration here).
+
+**Recommendation and reply.**  For this 16 GiB shape: drop `--host-experts pinned` and `--moe-cache-mib`, use
+`-ncmoe 40 -lme auto` (or `-lme 12` / `-lme mirror` to force the full host pin), optionally add
+`MOE_EXPERT_CACHE_SIZE_AT_PRIME=0` to recover the withheld slab reserve.  Added the table to
+[`COMMUNITY-CONFIG.md`](COMMUNITY-CONFIG.md).  Reply posted without em dashes (issue remained closed):
+https://github.com/stew675/llama-cpp-rdna-boosts/issues/653#issuecomment-8094043381  Docs-only change: no block,
+patch set, `release.json` or release changed.
+
 ## 261226.001 (r647) -- issue #655 fixed (block `0012`): a host-weight `GET_ROWS` lookup starts its own split when its index tensor is computed in the current split (`--no-kv-offload` + MoE cache lookup)
 
 **Issue.** GitHub issue #655 (`@rdnaboostuser`, RX 9070 XT `gfx1201`, reported on r484 tip `fe9b742e5`): combining

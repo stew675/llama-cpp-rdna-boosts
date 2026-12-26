@@ -208,6 +208,41 @@ long-claimed "2-4x gather prefill win" was the corruption.  Full record: `archiv
 The prefill is PCIe-bound (~11-12 GB/s effective); the realistic target is a >= 131072-token context
 with a q8_0 KV cache, and `-b 4096 -ub 4096` (1018) is the sweet spot on this box.
 
+## Qwen4-35B-A3B on a 16 GiB card: let the host-expert cache manage the whole set (issue #653 follow-up)
+
+Measured on one gfx1100 (16 GiB emulated with `wip/bench-56gb/gpu-ballast --leave-free 15.8`), ROCm 10.2,
+Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS, `llama-server`, 192k `q4_0` KV, `draft-mtp n_max=3`,
+`MOE_EXPERT_HEATMAP=load`: 1024-token warm generation, then five 512-token sustained decode requests (short), and
+separately two 58.7k-token prefill + 256-token decode requests (long).  The model's host expert set is
+11548 MiB; at `-ncmoe 40` the auto arena is 7849 MiB (68.0 % residency) and the default per-expert pool mirrors
+the whole host set (h=1.0000, 10648 MiB pinned; 12 full-VRAM tables are skipped by the overflow-only pool).
+
+| config | short sustained tg (t/s) | 64k tg (t/s, 2nd pass) | note |
+|---|---:|---:|---|
+| `-ncmoe 7 --host-experts pinned --moe-cache-mib 576` | 155.1 / 154.6 | 126.2 | old forced-resident shape; slab declines |
+| **`-ncmoe 40 -lme auto`** | **159.5 / 159.6** | 123.2 | default per-expert pool, full host mirror |
+| **`-ncmoe 40 -lme auto` + `MOE_EXPERT_CACHE_SIZE_AT_PRIME=0`** | **162.7** | **127.3** | arena 9292.5 MiB (80.5 %), reclaims the 1472 MiB withheld reserve |
+| `-ncmoe 40 -lme 12` | 158.6 | | resolves to full host mirror (h=1.0000) |
+| `-ncmoe 40 -lme mirror` | 159.0 | | explicit full host mirror |
+| `-ncmoe 40 -lme 10` | 155.2 | | L2 hit h=0.9983 |
+| `-ncmoe 40 -lme 8` | 150.3 | | L2 hit h=0.9863 |
+| `-ncmoe 40 -lme 6` | 149.5 | | L2 hit h=0.9705; combined arena+host ~121 % but misses still go pageable |
+| `-ncmoe 40 -lme 4` | 144.3 | | L2 hit h=0.9344 |
+| `-ncmoe 40 --host-experts pinned` | 153.2 | | whole-tensor master, slower than the default pool |
+| `-ncmoe 40 -lme auto --moe-cache-mib 576` | 55.5 | | an explicit tiny arena cap starves the cache |
+| `-ncmoe 28 -lme auto` | 155.3 | | keeps 12 layers resident on the card |
+| `-ncmoe 32 -lme auto` | 156.6 | | keeps 8 layers resident on the card |
+| `-ncmoe 36 -lme auto` | 157.4 | | keeps 4 layers resident on the card |
+
+**Recommendation:** for a model whose host expert set fits in RAM, set `-ncmoe` to all MoE layers
+(`-ncmoe 40` here), leave `-lme` at `auto` (or force `-lme mirror` / `-lme 12`), drop the deprecated
+`--host-experts pinned`, and do not cap the arena with a tiny `--moe-cache-mib`.  The host pool hit rate tracked
+`-lme` nearly linearly and every L2 miss below the full pin fell through to the pageable mapping, costing 3-6 %
+sustained even when nominal arena + host bytes exceeded 120 %.  `MOE_EXPERT_CACHE_SIZE_AT_PRIME=0` is an optional
+one-time first-request sizing trade that recovers the withheld slab reserve.  `-ncmoe 28`/`32`/`36` slightly help
+cold start but lose a little once the warm cache is measured.  (`-ncmoe 0 --kv-window 8192` fit the short requests
+but OOM'd in the 58.7k prefill on this 16 GiB budget.)
+
 ## Adding a speculator to a host-expert config: the draft reserve comes out of the expert arena
 
 A speculator (`--spec-type draft-mtp`, or a `-md` draft) creates its context **after** the slab, so the slab holds
