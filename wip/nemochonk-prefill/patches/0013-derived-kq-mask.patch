@@ -1,0 +1,805 @@
+From 8a80aefdb6f3dd1473ad323cf1376c2fe9f8fc46 Mon Sep 17 00:00:00 2001
+From: Stew Forster <ci@rdna-boosts.invalid>
+Date: Sat, 26 Dec 2026 09:36:00 -0600
+Subject: [PATCH] wip/nemochonk-prefill: derived causal kq mask for the sparse
+ direct path (WIP, default off)
+
+LLAMA_NEMOCHONK_DERIVED_MASK=1 with SPARSE_TOPK=3 + INDEXER_TOPK=1: the packed [n_kv, n_tokens] kq mask is replaced by the derived per-cell visibility state (cell_pos/tok_lo/tok_hi) for the indexer top-k, the sparse union+membership builder and flash attention. The packed mask has no consumers, so it is never allocated, CPU-filled, copied to the GPU or read from host memory. The indexer top-k op gains optional derived sources and a detach API; the sparse from-topk kernel evaluates the causal predicate from positions; the FA membership loader prefers the membership bytes over the derived dense path; and the CUDA host buffer type gets a 2% compute margin under the same switch so n_kv-growing host inputs do not reallocate the pinned host compute buffer every ubatch. Exact: pinned 8K text sha 77e8cc853f26, prod 8K sha c9756d944848, 8K/32K logits 0.000000, KLD 0.000570/98.968% PASS, MTP/rs-depth PASS. 299K pinned prompt eval 1214.2 t/s vs 1116.8. Shipping default 32K median +2.5% (4101.7 -> 4205.0), 64K +3.2%, 131K +4.7%.
+---
+ ggml/include/ggml.h                          |  14 ++
+ ggml/src/ggml-cpu/ops.cpp                    |  31 +++-
+ ggml/src/ggml-cuda/fattn-common.cuh          |  11 +-
+ ggml/src/ggml-cuda/fattn-mma-f16.cuh         |   2 +-
+ ggml/src/ggml-cuda/fattn.cu                  |  39 +++--
+ ggml/src/ggml-cuda/ggml-cuda.cu              |  19 +++
+ ggml/src/ggml-cuda/lightning-indexer-topk.cu | 148 +++++++++++++++----
+ ggml/src/ggml.c                              |  16 ++
+ src/llama-graph.cpp                          |  21 ++-
+ src/llama-graph.h                            |   4 +
+ src/models/nemochonk.cpp                     |  10 ++
+ 11 files changed, 263 insertions(+), 52 deletions(-)
+
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index 3319a6715..96bb0c804 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -64,6 +64,11 @@
+ #define GGML_FA_EXT_SRC_KQ_DERIVED_TOK_HI  10
+ // WIP NemoChonk prefill campaign (STEP 1B): direct top_k -> sparse union+membership compaction
+ #define GGML_FA_EXT_SRC_SPARSE_TOPK        11
++// WIP NemoChonk prefill campaign (derived kq mask for the fused indexer top-k): extra sources on
++// GGML_OP_LIGHTNING_INDEXER_TOPK (src[3] is the packed mask, or null when these replace it)
++#define GGML_IDX_TOPK_SRC_KQ_DERIVED_CELL_POS 4
++#define GGML_IDX_TOPK_SRC_KQ_DERIVED_TOK_LO   5
++#define GGML_IDX_TOPK_SRC_KQ_DERIVED_TOK_HI   6
+ #define GGML_MAX_SRC            12
+ 
+ #ifdef __cplusplus
+@@ -2610,6 +2615,15 @@ extern "C" {
+             int32_t              sample_margin,
+             int32_t              cand_cap);
+ 
++    // WIP NemoChonk prefill campaign (derived kq mask): replace the packed mask with the compact
++    // per-cell visibility state (cell_pos [n_kv], tok_lo/tok_hi [n_tokens]) used by the FA derived
++    // mask.  Detaches the packed mask (src[3] = nullptr) so it is not materialised.
++    GGML_API void ggml_lightning_indexer_top_k_add_kq_derived(
++            struct ggml_tensor * a,
++            struct ggml_tensor * cell_pos,
++            struct ggml_tensor * tok_lo,
++            struct ggml_tensor * tok_hi);
++
+     // DeepSeek V4 hyper-connections (ref. https://arxiv.org/pdf/2512.24880)
+     // In short these operations are replacements for the original residual connection (x = transformer(x) + x)
+     // using a richer representation through streams.
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index 262f9c1ab..fd724ae81 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -13278,12 +13278,23 @@ void ggml_compute_forward_lightning_indexer_topk(
+     const ggml_tensor * q = dst->src[0];
+     const ggml_tensor * k = dst->src[1];
+     const ggml_tensor * w = dst->src[2]; // weights
+-    const ggml_tensor * m = dst->src[3]; // mask
++    const ggml_tensor * m = dst->src[3]; // mask (null when the derived visibility replaces it)
++    const ggml_tensor * cp_t  = dst->src[GGML_IDX_TOPK_SRC_KQ_DERIVED_CELL_POS];
++    const ggml_tensor * lo_t  = dst->src[GGML_IDX_TOPK_SRC_KQ_DERIVED_TOK_LO];
++    const ggml_tensor * hi_t  = dst->src[GGML_IDX_TOPK_SRC_KQ_DERIVED_TOK_HI];
++    const bool derived = cp_t != nullptr;
+ 
+     GGML_ASSERT(dst->type == GGML_TYPE_I32);
+     GGML_ASSERT(   q->type == GGML_TYPE_F32);
+     GGML_ASSERT(   w->type == GGML_TYPE_F32);
+-    GGML_ASSERT(   m->type == GGML_TYPE_F16);
++    if (derived) {
++        GGML_ASSERT(lo_t != nullptr && hi_t != nullptr);
++        GGML_ASSERT(cp_t->type == GGML_TYPE_I32 && lo_t->type == GGML_TYPE_I32 && hi_t->type == GGML_TYPE_I32);
++        GGML_ASSERT(cp_t->ne[1] == 1 && lo_t->ne[1] == 1 && hi_t->ne[1] == 1);
++        GGML_ASSERT(cp_t->ne[0] == k->ne[2] && lo_t->ne[0] == q->ne[2] && hi_t->ne[0] == q->ne[2]);
++    } else {
++        GGML_ASSERT(   m->type == GGML_TYPE_F16);
++    }
+ 
+     GGML_TENSOR_LOCALS(int64_t, neq,  q, ne)
+     GGML_TENSOR_LOCALS(size_t,  nbq,  q, nb)
+@@ -13303,6 +13314,7 @@ void ggml_compute_forward_lightning_indexer_topk(
+     const int     n_stream = (int) neq3;
+     const int     n_kv     = (int) nek2;
+     const int64_t nrows    = (int64_t) n_tokens * n_stream;
++    GGML_ASSERT(!derived || n_stream == 1);
+ 
+     ggml_to_float_t const k_to_float = ggml_get_type_traits(k->type)->to_float;
+     GGML_ASSERT((k->type == GGML_TYPE_F32 || k_to_float) && "lightning indexer topk: unsupported K-type");
+@@ -13319,7 +13331,11 @@ void ggml_compute_forward_lightning_indexer_topk(
+         GGML_ASSERT(scores != nullptr && idx != nullptr);
+ 
+         const float * w_row = (const float *) ((const char *) w->data + (size_t)t*nbw1 + (size_t)s*nbw3);
+-        const ggml_fp16_t * m_row = (const ggml_fp16_t *) ((const char *) m->data + (size_t)t*nbm1 + (size_t)(s % nem3)*nbm3);
++        const ggml_fp16_t * m_row = derived ? nullptr :
++            (const ggml_fp16_t *) ((const char *) m->data + (size_t)t*nbm1 + (size_t)(s % nem3)*nbm3);
++        const int32_t * cp_row = derived ? (const int32_t *) cp_t->data : nullptr;
++        const int32_t lo_vis = derived ? ((const int32_t *) lo_t->data)[t] : 0;
++        const int32_t hi_vis = derived ? ((const int32_t *) hi_t->data)[t] : 0;
+         for (int ik = 0; ik < n_kv; ++ik) {
+             const char * k_row = (const char *) k->data + (size_t)ik*nbk2 + (size_t)s*nbk3;
+             const float * kf;
+@@ -13336,7 +13352,14 @@ void ggml_compute_forward_lightning_indexer_topk(
+                 ggml_vec_dot_f32(n_embd, &qk, 0, q_row, 0, kf, 0, 1);
+                 score += MAX(qk, 0.0f) * w_row[h];
+             }
+-            scores[ik] = score + GGML_CPU_FP16_TO_FP32(m_row[ik]);
++            float mval;
++            if (derived) {
++                const int32_t p = cp_row[ik];
++                mval = (p != INT32_MIN && p >= lo_vis && p <= hi_vis) ? 0.0f : -INFINITY;
++            } else {
++                mval = GGML_CPU_FP16_TO_FP32(m_row[ik]);
++            }
++            scores[ik] = score + mval;
+             idx[ik] = ik;
+         }
+         const auto cmp = [scores](int a, int b) {
+diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
+index 246695a3f..e2b87d3cd 100644
+--- a/ggml/src/ggml-cuda/fattn-common.cuh
++++ b/ggml/src/ggml-cuda/fattn-common.cuh
+@@ -1288,6 +1288,7 @@ void ggml_cuda_flash_attn_ext_compact_mask(
+ // per-query membership bytes straight from the top_k indices and the base kq mask (no dense mask).
+ void ggml_cuda_flash_attn_ext_sparse_from_topk(
+         const ggml_tensor * top_k, const ggml_tensor * mask,
++        const ggml_tensor * cell_pos, const ggml_tensor * tok_lo, const ggml_tensor * tok_hi,
+         int32_t * indices, int32_t * counts, uint8_t * membership, uint8_t * cell_membership,
+         int32_t n_tokens, int32_t n_kv, int32_t n_top, int32_t ncols1,
+         int32_t n_kv_max, int32_t n_lists, cudaStream_t stream);
+@@ -1884,16 +1885,17 @@ void launch_fattn(
+     int32_t n_kv_max = 0;
+     size_t  n_lists  = 0;
+     if (use_sparse) {
+-        GGML_ASSERT(mask != nullptr);
++        GGML_ASSERT(mask != nullptr || cell_pos != nullptr);
+         const int32_t n_kv_max_query = ggml_get_op_params_i32(KQV, 4);
+         GGML_ASSERT(n_kv_max_query > 0);
+         n_kv_max = std::min<int64_t>(K->ne[1], int64_t(ncols1)*n_kv_max_query);
+ 
+-        n_lists = size_t((Q->ne[1] + ncols1 - 1) / ncols1) * mask->ne[3];
++        const int64_t n_sparse_streams = mask ? mask->ne[3] : (cell_pos ? cell_pos->ne[1] : 1);
++        n_lists = size_t((Q->ne[1] + ncols1 - 1) / ncols1) * n_sparse_streams;
+ 
+         KV_max.alloc(size_t(n_kv_max)*n_lists + n_lists);
+         if (sparse_topk) {
+-            GGML_ASSERT(mask->ne[3] == 1 && Q->ne[3] == 1);
++            GGML_ASSERT(n_sparse_streams == 1 && Q->ne[3] == 1);
+             const size_t n_mem = size_t(n_kv_max)*n_lists;
+             sparse_membership.alloc((n_mem + sizeof(int) - 1)/sizeof(int));
+             uint8_t * cell_mem = nullptr;
+@@ -1903,12 +1905,13 @@ void launch_fattn(
+                 sparse_cell_mem.alloc((n_cell_bytes + sizeof(int) - 1)/sizeof(int));
+                 cell_mem = reinterpret_cast<uint8_t *>(sparse_cell_mem.ptr);
+             }
+-            ggml_cuda_flash_attn_ext_sparse_from_topk(sparse_topk, mask, KV_max.ptr,
++            ggml_cuda_flash_attn_ext_sparse_from_topk(sparse_topk, mask, cell_pos, tok_lo, tok_hi, KV_max.ptr,
+                     KV_max.ptr + size_t(n_kv_max)*n_lists, reinterpret_cast<uint8_t *>(sparse_membership.ptr),
+                     cell_mem,
+                     int32_t(Q->ne[1]), int32_t(K->ne[1]), int32_t(sparse_topk->ne[0]), int32_t(ncols1),
+                     int32_t(n_kv_max), int32_t(n_lists), main_stream);
+         } else {
++            GGML_ASSERT(mask != nullptr);
+             ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists, Q->ne[1], ncols1, n_kv_max, main_stream);
+         }
+         ggml_cuda_flash_attn_ext_sparse_census(KQV, Q, K, mask, n_kv_max, int32_t(n_lists), ncols1, ncols2,
+diff --git a/ggml/src/ggml-cuda/fattn-mma-f16.cuh b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+index 9dd5f684c..0f6562592 100644
+--- a/ggml/src/ggml-cuda/fattn-mma-f16.cuh
++++ b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+@@ -926,7 +926,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
+     // mask for every row, the derived path must not re-read cell_pos for every row.
+     // nbatch_fa is a multiple of 32 and <= 256 (static_assert on the config table), so the even `i`
+     // never makes `i + 1` leave the tile and no tail handling is needed.
+-    if (derived.cell_pos != nullptr) {
++    if (derived.cell_pos != nullptr && sparse_membership == nullptr) {
+ #pragma unroll
+         for (int i0 = 0; i0 < nbatch_fa; i0 += 2*warp_size) {
+             const int i = i0 + 2*threadIdx.x;
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index 77943a284..412ed1a90 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -469,10 +469,11 @@ void ggml_cuda_flash_attn_ext_sparse_census(
+         seen[n_seen++] = key;
+     }
+ 
+-    const double mask_mib = (double) ggml_nbytes(mask) / 1048576.0;
++    const double mask_mib = mask ? (double) ggml_nbytes(mask) / 1048576.0 : 0.0;
++    const int derived = KQV->src[GGML_FA_EXT_SRC_KQ_DERIVED_CELL_POS] != nullptr ? 1 : 0;
+     if (!census) {
+-        GGML_LOG_INFO("sparse FA census: n_kv=%lld n_tokens=%lld top_k=%d n_kv_max=%d ncols1=%d ncols2=%d lists=%d mask=%.1f MiB (union rows: LLAMA_NEMOCHONK_SPARSE_TOPK_CENSUS=1)\n",
+-                (long long) n_kv, (long long) n_tokens, top_k, n_kv_max, ncols1, ncols2, n_lists, mask_mib);
++        GGML_LOG_INFO("sparse FA census: n_kv=%lld n_tokens=%lld top_k=%d n_kv_max=%d ncols1=%d ncols2=%d lists=%d mask=%.1f MiB derived=%d (union rows: LLAMA_NEMOCHONK_SPARSE_TOPK_CENSUS=1)\n",
++                (long long) n_kv, (long long) n_tokens, top_k, n_kv_max, ncols1, ncols2, n_lists, mask_mib, derived);
+         return;
+     }
+ 
+@@ -497,10 +498,10 @@ void ggml_cuda_flash_attn_ext_sparse_census(
+     const double kv_scan_mib = double(union_total) * double(Q->ne[0] + K->ne[0]) * 2.0 / 1048576.0;
+     GGML_LOG_INFO("sparse FA census: n_kv=%lld n_tokens=%lld top_k=%d n_kv_max=%d ncols1=%d ncols2=%d lists=%d "
+             "union_total=%lld union_mean=%.1f union_max=%d union_min=%d over_cap=%lld dense_rows=%lld row_frac=%.4f "
+-            "mask=%.1f MiB sparse_kv_scan=%.1f MiB\n",
++            "mask=%.1f MiB derived=%d sparse_kv_scan=%.1f MiB\n",
+             (long long) n_kv, (long long) n_tokens, top_k, n_kv_max, ncols1, ncols2, n_lists,
+             (long long) union_total, union_mean, union_max, union_min, (long long) over_cap,
+-            (long long) dense_rows, row_frac, mask_mib, kv_scan_mib);
++            (long long) dense_rows, row_frac, mask_mib, derived, kv_scan_mib);
+ }
+ 
+ // WIP NemoChonk prefill campaign (STEP 1B direct): build the sparse union list + per-query
+@@ -514,6 +515,7 @@ void ggml_cuda_flash_attn_ext_sparse_census(
+ static __global__ void flash_attn_topk_to_sparse_indices_kernel(
+         const int32_t * __restrict__ topk, const int64_t topk_stride,
+         const uint16_t * __restrict__ mask, const int64_t mask_stride,
++        const int32_t * __restrict__ cell_pos, const int32_t * __restrict__ tok_lo, const int32_t * __restrict__ tok_hi,
+         int32_t * __restrict__ indices, int32_t * __restrict__ counts, uint8_t * __restrict__ membership,
+         uint8_t * __restrict__ cell_membership, const int32_t cell_stride,
+         const int32_t n_tokens, const int32_t n_kv, const int32_t n_top,
+@@ -531,6 +533,10 @@ static __global__ void flash_attn_topk_to_sparse_indices_kernel(
+ 
+     auto is_visible = [&](const int t, const int32_t cell) -> bool {
+         if (cell < 0 || cell >= n_kv) return false;
++        if (cell_pos != nullptr) {
++            const int32_t p = cell_pos[cell];
++            return p != INT32_MIN && p >= tok_lo[t] && p <= tok_hi[t];
++        }
+         const uint16_t bits = mask[int64_t(t)*mask_stride + cell];
+         return (bits & 0x7C00u) != 0x7C00u; // finite (not -inf/NaN)
+     };
+@@ -653,11 +659,13 @@ static __global__ void flash_attn_topk_to_sparse_indices_kernel(
+ 
+ void ggml_cuda_flash_attn_ext_sparse_from_topk(
+         const ggml_tensor * top_k, const ggml_tensor * mask,
++        const ggml_tensor * cell_pos, const ggml_tensor * tok_lo, const ggml_tensor * tok_hi,
+         int32_t * indices, int32_t * counts, uint8_t * membership, uint8_t * cell_membership,
+         int32_t n_tokens, int32_t n_kv, int32_t n_top, int32_t ncols1,
+         int32_t n_kv_max, int32_t n_lists, cudaStream_t stream) {
+     GGML_ASSERT(top_k->type == GGML_TYPE_I32);
+-    GGML_ASSERT(mask->type == GGML_TYPE_F16);
++    const bool derived = cell_pos != nullptr;
++    GGML_ASSERT(derived ? (tok_lo != nullptr && tok_hi != nullptr) : (mask != nullptr && mask->type == GGML_TYPE_F16));
+     GGML_ASSERT(ncols1 == 8 || ncols1 == 1);
+     const bool use_bitset = n_kv <= 32768;
+     const int32_t cell_stride = use_bitset ? 0 : ((n_kv + 3) & ~3);
+@@ -666,7 +674,11 @@ void ggml_cuda_flash_attn_ext_sparse_from_topk(
+             dim3(n_lists, 1, 1), dim3(256, 1, 1), shared_bytes, stream);
+     ggml_cuda_kernel_launch(flash_attn_topk_to_sparse_indices_kernel, launch_params,
+             (const int32_t *) top_k->data, int64_t(top_k->nb[1] / sizeof(int32_t)),
+-            (const uint16_t *) mask->data, int64_t(mask->nb[1] / sizeof(uint16_t)),
++            derived ? nullptr : (const uint16_t *) mask->data,
++            derived ? 0 : int64_t(mask->nb[1] / sizeof(uint16_t)),
++            derived ? (const int32_t *) cell_pos->data : nullptr,
++            derived ? (const int32_t *) tok_lo->data : nullptr,
++            derived ? (const int32_t *) tok_hi->data : nullptr,
+             indices, counts, membership, cell_membership, cell_stride,
+             n_tokens, n_kv, n_top, ncols1, n_kv_max, use_bitset);
+     CUDA_CHECK(cudaGetLastError());
+@@ -813,6 +825,16 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
+ 
+     const int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
+ 
++    // WIP NemoChonk derived kq mask: the packed mask may be absent while the compact per-cell state
++    // supplies the same visibility predicate (and the sparse from-topk membership is built from it).
++    const ggml_tensor * cell_pos = dst->src[GGML_FA_EXT_SRC_KQ_DERIVED_CELL_POS];
++    const ggml_tensor * tok_lo   = dst->src[GGML_FA_EXT_SRC_KQ_DERIVED_TOK_LO];
++    const ggml_tensor * tok_hi   = dst->src[GGML_FA_EXT_SRC_KQ_DERIVED_TOK_HI];
++    const bool has_derived = cell_pos != nullptr && tok_lo != nullptr && tok_hi != nullptr;
++    const bool mask_shape_ok = mask != nullptr
++        ? (mask->ne[0] == K->ne[1] && mask->ne[1] >= Q->ne[1] && mask->ne[2] == 1)
++        : (has_derived && cell_pos->ne[0] == K->ne[1] && cell_pos->ne[1] >= 1 && tok_lo->ne[0] == Q->ne[1] && tok_hi->ne[0] == Q->ne[1]);
++
+     // WIP NemoChonk prefill campaign (STEP 1A): permit the existing sparse-compaction MMA instance
+     // (DKQ=256, DV=256, ncols1=8, ncols2=8) on RDNA4 WMMA for prefill width only.  The decode/verify
+     // band (Q->ne[1] <= 8) keeps its dense width-pure path.
+@@ -824,8 +846,7 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
+ 
+     return (((GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc)) || amd_mfma_available(cc)) ||
+             rdna4_wmma_prefill_sparse) && dst->src[5] == nullptr &&
+-        mask != nullptr && n_kv_max > 0 && max_bias == 0.0f && logit_softcap == 0.0f &&
+-        mask->ne[0] == K->ne[1] && mask->ne[1] >= Q->ne[1] && mask->ne[2] == 1 &&
++        (mask != nullptr || has_derived) && mask_shape_ok && n_kv_max > 0 && max_bias == 0.0f && logit_softcap == 0.0f &&
+         K->ne[1] >= std::max<int64_t>(4096, GGML_CUDA_CC_IS_NVIDIA(cc) ? 2*n_gather : 2LL*n_kv_max);
+ #endif // !defined(GGML_USE_MUSA)
+ }
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 17e101b83..e16de34c5 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -10690,6 +10690,24 @@ static size_t ggml_backend_cuda_host_buffer_type_get_max_size(ggml_backend_buffe
+     return 4ull*1024*1024*1024;
+ }
+ 
++// WIP NemoChonk prefill campaign (derived kq mask): the host compute buffer holds small graph inputs
++// whose width grows with n_kv (the derived cell_pos/tok arrays), so without slack every prefill
++// ubatch grows the whole pinned buffer (cudaMallocHost of hundreds of MiB) and drains the GPU first.
++// A small percentage of slack absorbs that growth for the whole prefill.  Off unless the WIP switch
++// is set, so the delivery default's allocation sizes are unchanged.
++static size_t ggml_backend_cuda_host_buffer_type_get_compute_margin_pct(ggml_backend_buffer_type_t buft) {
++    GGML_UNUSED(buft);
++#if defined(GGML_USE_HIP)
++    static const size_t margin_pct = [] {
++        const char * e = getenv("LLAMA_NEMOCHONK_DERIVED_MASK");
++        return (e != NULL && e[0] != '\0' && atoi(e) != 0) ? (size_t) 2 : (size_t) 0;
++    }();
++    return margin_pct;
++#else
++    return 0;
++#endif
++}
++
+ // Per-device pinned host buffer types.  A buffer type's `device` is the device the scheduler places
+ // the consumers of its tensors on, so a single device-0 host buffer type routes every host-resident
+ // MoE expert (MUL_MAT_ID) op to device 0 under `-sm layer`, leaving the other GPUs idle on the expert
+@@ -10715,6 +10733,7 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type_dev(int dev
+                 /* .get_alloc_size      = */ ggml_backend_cpu_buffer_type()->iface.get_alloc_size,
+                 /* .get_alloc_size_n    = */ NULL,
+                 /* .is_host             = */ ggml_backend_cpu_buffer_type()->iface.is_host,
++                /* .get_compute_margin_pct = */ ggml_backend_cuda_host_buffer_type_get_compute_margin_pct,
+             },
+             /* .device   = */ ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), device),
+             /* .context  = */ &dev_ids[device],
+diff --git a/ggml/src/ggml-cuda/lightning-indexer-topk.cu b/ggml/src/ggml-cuda/lightning-indexer-topk.cu
+index 750ba8ff7..7db0983aa 100644
+--- a/ggml/src/ggml-cuda/lightning-indexer-topk.cu
++++ b/ggml/src/ggml-cuda/lightning-indexer-topk.cu
+@@ -94,10 +94,18 @@ static __device__ __forceinline__ void li_load_k_half2(
+     }
+ }
+ 
++// WIP NemoChonk derived kq mask: visibility of key i_kv for a query token whose derived window is
++// [lo, hi] (cell_pos == INT32_MIN marks an empty/foreign cell).  Matches the packed F16 mask value
++// (0.0f finite / -INFINITY masked) without materialising the [n_kv, n_tokens] mask.
++static __device__ __forceinline__ bool li_vis(const int * cp, int lo, int hi, int i_kv) {
++    const int p = cp[i_kv];
++    return p != INT32_MIN && p >= lo && p <= hi;
++}
++
+ // Exact copy of the tile kernel's per-key score arithmetic for one staged key (half2 row).
+ static __device__ __forceinline__ float li_score_shared_single(
+         const half2 * k_row, const float2 * q_row, const float * w_row,
+-        const half * m_row, int i_kv) {
++        const half * m_row, const int * cp, int lo, int hi, int i_kv) {
+     float qk[LI_TOPK_HEAD] = { 0.0f, 0.0f, 0.0f, 0.0f };
+ #pragma unroll
+     for (int c = 0; c < LI_TOPK_EMBD_H2; ++c) {
+@@ -114,14 +122,15 @@ static __device__ __forceinline__ float li_score_shared_single(
+     for (int h = 0; h < LI_TOPK_HEAD; ++h) {
+         score += fmaxf(qk[h], 0.0f) * w_row[h];
+     }
+-    return score + __half2float(m_row[i_kv]);
++    const float mval = cp ? (li_vis(cp, lo, hi, i_kv) ? 0.0f : -INFINITY) : __half2float(m_row[i_kv]);
++    return score + mval;
+ }
+ 
+ // Same arithmetic for a key read directly from the cache (fallback path).
+ template <ggml_type TYPE_K>
+ static __device__ __forceinline__ float li_score_global_single(
+         const char * k_row, const float2 * q_row, const float * w_row,
+-        const half * m_row, int i_kv) {
++        const half * m_row, const int * cp, int lo, int hi, int i_kv) {
+     float qk[LI_TOPK_HEAD] = { 0.0f, 0.0f, 0.0f, 0.0f };
+ #pragma unroll
+     for (int c4 = 0; c4 < LI_TOPK_EMBD / 4; ++c4) {
+@@ -145,7 +154,8 @@ static __device__ __forceinline__ float li_score_global_single(
+     for (int h = 0; h < LI_TOPK_HEAD; ++h) {
+         score += fmaxf(qk[h], 0.0f) * w_row[h];
+     }
+-    return score + __half2float(m_row[i_kv]);
++    const float mval = cp ? (li_vis(cp, lo, hi, i_kv) ? 0.0f : -INFINITY) : __half2float(m_row[i_kv]);
++    return score + mval;
+ }
+ 
+ // phase 1 - sample every sample_stride-th key for a tile of 8 tokens and write the sampled scores.
+@@ -155,6 +165,9 @@ static __global__ void li_topk_sample_kernel(
+         const char  * __restrict__ K,
+         const float * __restrict__ W,
+         const half  * __restrict__ M,
++        const int   * __restrict__ CP,
++        const int   * __restrict__ LO,
++        const int   * __restrict__ HI,
+         float * __restrict__ sample_scores,
+         int n_batch, int n_kv, int n_samp, int sample_stride,
+         int t0, int nt, int stream, int nem3,
+@@ -195,7 +208,10 @@ static __global__ void li_topk_sample_kernel(
+     const int row = row_base + warp;
+     const int gt  = t0 + row;
+     const bool valid = row < nt && gt < n_batch;
+-    const half * m_row = valid ? (const half *) ((const char *) M + (size_t)gt*nbm1 + (size_t)(stream % nem3)*nbm3) : nullptr;
++    const half * m_row = (valid && CP == nullptr) ? (const half *) ((const char *) M + (size_t)gt*nbm1 + (size_t)(stream % nem3)*nbm3) : nullptr;
++    const int * cp_row = valid ? CP : nullptr;
++    const int lo_vis = (valid && LO) ? LO[gt] : 0;
++    const int hi_vis = (valid && HI) ? HI[gt] : 0;
+ 
+     for (int p0 = 0; p0 < n_samp; p0 += LI_TOPK_SAMPLE_BATCH) {
+         for (int i = tid; i < LI_TOPK_SAMPLE_BATCH * (LI_TOPK_EMBD/4); i += LI_TOPK_THREADS) {
+@@ -239,12 +255,14 @@ static __global__ void li_topk_sample_kernel(
+             if (i_kv0 >= 0) {
+                 float sc = 0.0f;
+                 for (int h = 0; h < LI_TOPK_HEAD; ++h) sc += fmaxf(qk0[h], 0.0f) * w_row[h];
+-                sample_scores[(size_t)row * n_samp + p0_lane] = sc + __half2float(m_row[i_kv0]);
++                const float m0 = cp_row ? (li_vis(cp_row, lo_vis, hi_vis, i_kv0) ? 0.0f : -INFINITY) : __half2float(m_row[i_kv0]);
++                sample_scores[(size_t)row * n_samp + p0_lane] = sc + m0;
+             }
+             if (i_kv1 >= 0) {
+                 float sc = 0.0f;
+                 for (int h = 0; h < LI_TOPK_HEAD; ++h) sc += fmaxf(qk1[h], 0.0f) * w_row[h];
+-                sample_scores[(size_t)row * n_samp + p1_lane] = sc + __half2float(m_row[i_kv1]);
++                const float m1 = cp_row ? (li_vis(cp_row, lo_vis, hi_vis, i_kv1) ? 0.0f : -INFINITY) : __half2float(m_row[i_kv1]);
++                sample_scores[(size_t)row * n_samp + p1_lane] = sc + m1;
+             }
+         }
+         __syncthreads();
+@@ -305,6 +323,9 @@ static __global__ void li_topk_filter_kernel(
+         const char  * __restrict__ K,
+         const float * __restrict__ W,
+         const half  * __restrict__ M,
++        const int   * __restrict__ CP,
++        const int   * __restrict__ LO,
++        const int   * __restrict__ HI,
+         const uint32_t * __restrict__ thr_key,
+         float * __restrict__ cand_scores,
+         int   * __restrict__ cand_idx,
+@@ -350,7 +371,10 @@ static __global__ void li_topk_filter_kernel(
+     const int row = row_base + warp;
+     const int gt  = t0 + row;
+     const bool valid = row < nt && gt < n_batch;
+-    const half * m_row = valid ? (const half *) ((const char *) M + (size_t)gt*nbm1 + (size_t)(stream % nem3)*nbm3) : nullptr;
++    const half * m_row = (valid && CP == nullptr) ? (const half *) ((const char *) M + (size_t)gt*nbm1 + (size_t)(stream % nem3)*nbm3) : nullptr;
++    const int * cp_row = valid ? CP : nullptr;
++    const int lo_vis = (valid && LO) ? LO[gt] : 0;
++    const int hi_vis = (valid && HI) ? HI[gt] : 0;
+     const uint32_t thr = valid ? thr_key[row] : li_topk_ordered(-INFINITY);
+     const bool thr_is_neginf = valid && (thr == li_topk_ordered(-INFINITY));
+     const float2 * q_row = &q_shared[warp][0][0];
+@@ -378,8 +402,10 @@ static __global__ void li_topk_filter_kernel(
+             const int i1 = start_kv + kl + LI_TOPK_KEY_LANES;
+             const bool v0 = i0 < n_kv;
+             const bool v1 = i1 < n_kv;
+-            const float mf0 = v0 ? __half2float(m_row[i0]) : 0.0f;
+-            const float mf1 = v1 ? __half2float(m_row[i1]) : 0.0f;
++            const float mf0 = v0 ? (cp_row ? (li_vis(cp_row, lo_vis, hi_vis, i0) ? 0.0f : -INFINITY)
++                                             : __half2float(m_row[i0])) : 0.0f;
++            const float mf1 = v1 ? (cp_row ? (li_vis(cp_row, lo_vis, hi_vis, i1) ? 0.0f : -INFINITY)
++                                             : __half2float(m_row[i1])) : 0.0f;
+             const bool act0 = v0 && (!mask_skip || mf0 != -INFINITY);
+             const bool act1 = v1 && (!mask_skip || mf1 != -INFINITY);
+             const int warp_act = !mask_skip || ggml_cuda_any(act0 || act1);
+@@ -501,6 +527,9 @@ static __global__ void li_topk_special_fill_kernel(
+         const int * __restrict__ row_count,
+         const int * __restrict__ row_flag,
+         const half * __restrict__ M,
++        const int * __restrict__ CP,
++        const int * __restrict__ LO,
++        const int * __restrict__ HI,
+         int * __restrict__ dst,
+         int top_k, int cap_cols, int n_kv, int t0, int nt, int stream, int nem3,
+         size_t nbm1, size_t nbm3, size_t dst_nb1, size_t dst_nb3) {
+@@ -513,7 +542,11 @@ static __global__ void li_topk_special_fill_kernel(
+     const int need  = top_k - count;
+     const int * idx_row = cand_idx + (size_t)row * cap_cols;
+     int * dst_row = (int *) ((char *) dst + (size_t)stream*dst_nb3 + (size_t)(t0 + row)*dst_nb1);
+-    const half * m_row = (const half *) ((const char *) M + (size_t)(t0 + row)*nbm1 + (size_t)(stream % nem3)*nbm3);
++    const int gt = t0 + row;
++    const half * m_row = CP ? nullptr : (const half *) ((const char *) M + (size_t)gt*nbm1 + (size_t)(stream % nem3)*nbm3);
++    const int * cp_row = CP;
++    const int lo_vis = CP ? LO[gt] : 0;
++    const int hi_vis = CP ? HI[gt] : 0;
+ 
+     for (int j = tid; j < count; j += blockDim.x) {
+         dst_row[j] = idx_row[j];
+@@ -530,7 +563,7 @@ static __global__ void li_topk_special_fill_kernel(
+         const int col = col0 + tid;
+         bool neg_inf = false;
+         if (col < n_kv) {
+-            neg_inf = (__half2float(m_row[col]) == -INFINITY);
++            neg_inf = cp_row ? !li_vis(cp_row, lo_vis, hi_vis, col) : (__half2float(m_row[col]) == -INFINITY);
+         }
+         const ggml_cuda_thread_mask_t bm = ggml_cuda_ballot(neg_inf);
+         const int pre = ggml_cuda_popc(bm & ((((ggml_cuda_thread_mask_t) 1) << lane) - 1));
+@@ -565,6 +598,9 @@ static __global__ void li_topk_fallback_kernel(
+         const char  * __restrict__ K,
+         const float * __restrict__ W,
+         const half  * __restrict__ M,
++        const int   * __restrict__ CP,
++        const int   * __restrict__ LO,
++        const int   * __restrict__ HI,
+         int * __restrict__ dst,
+         const int * __restrict__ row_flag,
+         int force_all,
+@@ -617,7 +653,10 @@ static __global__ void li_topk_fallback_kernel(
+     }
+     __syncthreads();
+ 
+-    const half * m_row = (const half *) ((const char *) M + (size_t)gt*nbm1 + (size_t)(stream % nem3)*nbm3);
++    const half * m_row = CP ? nullptr : (const half *) ((const char *) M + (size_t)gt*nbm1 + (size_t)(stream % nem3)*nbm3);
++    const int * cp_row = CP;
++    const int lo_vis = CP ? LO[gt] : 0;
++    const int hi_vis = CP ? HI[gt] : 0;
+ 
+     for (int shift = 24; shift >= 0; shift -= 8) {
+         for (int i = tid; i < 256; i += blockDim.x) {
+@@ -629,7 +668,7 @@ static __global__ void li_topk_fallback_kernel(
+         for (int i_kv = tid; i_kv < n_kv; i_kv += blockDim.x) {
+             const float sc = li_score_global_single<TYPE_K>(
+                     (const char *) K + (size_t)i_kv*nbk2 + (size_t)stream*nbk3,
+-                    &q_s[0][0], w_s, m_row, i_kv);
++                    &q_s[0][0], w_s, m_row, cp_row, lo_vis, hi_vis, i_kv);
+             const uint32_t key = li_topk_ordered(sc);
+             if ((key & pmask) == prefix) {
+                 atomicAdd(&hist[(key >> shift) & 255], 1);
+@@ -664,7 +703,7 @@ static __global__ void li_topk_fallback_kernel(
+         if (col < n_kv) {
+             const float sc = li_score_global_single<TYPE_K>(
+                     (const char *) K + (size_t)col*nbk2 + (size_t)stream*nbk3,
+-                    &q_s[0][0], w_s, m_row, col);
++                    &q_s[0][0], w_s, m_row, cp_row, lo_vis, hi_vis, col);
+             const uint32_t key = li_topk_ordered(sc);
+             g = key > threshold ? 1 : 0;
+             e = key == threshold ? 1 : 0;
+@@ -813,6 +852,10 @@ static void li_topk_launch_typed(ggml_backend_cuda_context & ctx, ggml_tensor *
+     const ggml_tensor * k = dst->src[1];
+     const ggml_tensor * w = dst->src[2];
+     const ggml_tensor * m = dst->src[3];
++    const ggml_tensor * cp_t = dst->src[GGML_IDX_TOPK_SRC_KQ_DERIVED_CELL_POS];
++    const ggml_tensor * lo_t = dst->src[GGML_IDX_TOPK_SRC_KQ_DERIVED_TOK_LO];
++    const ggml_tensor * hi_t = dst->src[GGML_IDX_TOPK_SRC_KQ_DERIVED_TOK_HI];
++    const bool derived = cp_t != nullptr;
+     cudaStream_t stream = ctx.stream();
+     ggml_cuda_pool & pool = ctx.pool();
+ 
+@@ -824,7 +867,14 @@ static void li_topk_launch_typed(ggml_backend_cuda_context & ctx, ggml_tensor *
+     const int n_batch  = q->ne[2];
+     const int n_stream = q->ne[3];
+     const int n_kv     = k->ne[2];
+-    const int nem3     = m->ne[3];
++    const int nem3     = derived ? 1 : (int) m->ne[3];
++    if (derived) {
++        GGML_ASSERT(lo_t != nullptr && hi_t != nullptr);
++        GGML_ASSERT(q->ne[3] == 1 && k->ne[3] == 1);
++        GGML_ASSERT(cp_t->ne[0] == n_kv && cp_t->ne[1] == 1);
++        GGML_ASSERT(lo_t->ne[0] == n_batch && lo_t->ne[1] == 1);
++        GGML_ASSERT(hi_t->ne[0] == n_batch && hi_t->ne[1] == 1);
++    }
+ 
+     const int S = sample_stride_cfg > 0 ? sample_stride_cfg : 16;
+     const int base_r = (top_k + S - 1) / S;
+@@ -868,7 +918,12 @@ static void li_topk_launch_typed(ggml_backend_cuda_context & ctx, ggml_tensor *
+     const float * q_d = (const float *) q->data;
+     const char  * k_d = (const char  *) k->data;
+     const float * w_d = (const float *) w->data;
+-    const half  * m_d = (const half  *) m->data;
++    const half  * m_d = derived ? nullptr : (const half  *) m->data;
++    const int   * cp_d = derived ? (const int *) cp_t->data : nullptr;
++    const int   * lo_d = derived ? (const int *) lo_t->data : nullptr;
++    const int   * hi_d = derived ? (const int *) hi_t->data : nullptr;
++    const size_t  m_nb1 = derived ? 0 : m->nb[1];
++    const size_t  m_nb3 = derived ? 0 : m->nb[3];
+     int         * dst_d = (int *) dst->data;
+ 
+     li_topk_stats stats;
+@@ -880,12 +935,12 @@ static void li_topk_launch_typed(ggml_backend_cuda_context & ctx, ggml_tensor *
+ 
+             if (!force_fallback) {
+                 li_topk_sample_kernel<TYPE_K><<<tgrid, dim3(32, LI_TOPK_WARPS), 0, stream>>>(
+-                        q_d, k_d, w_d, m_d, sample_scores,
++                        q_d, k_d, w_d, m_d, cp_d, lo_d, hi_d, sample_scores,
+                         n_batch, n_kv, n_samp, S, t0, nt, s, nem3,
+                         q->nb[1], q->nb[2], q->nb[3],
+                         k->nb[2], k->nb[3],
+                         w->nb[1], w->nb[3],
+-                        m->nb[1], m->nb[3]);
++                        m_nb1, m_nb3);
+                 CUDA_CHECK(cudaGetLastError());
+ 
+                 const int use_idx = (r < n_samp) ? 1 : 0;
+@@ -897,13 +952,13 @@ static void li_topk_launch_typed(ggml_backend_cuda_context & ctx, ggml_tensor *
+                 CUDA_CHECK(cudaGetLastError());
+ 
+                 li_topk_filter_kernel<TYPE_K><<<tgrid, dim3(32, LI_TOPK_WARPS), 0, stream>>>(
+-                        q_d, k_d, w_d, m_d, thr_key, cand_scores, cand_idx, row_count, row_flag,
++                        q_d, k_d, w_d, m_d, cp_d, lo_d, hi_d, thr_key, cand_scores, cand_idx, row_count, row_flag,
+                         mask_skip ? 1 : 0, mask_skip_counter,
+                         n_batch, n_kv, top_k, cap, cap_cols, t0, nt, s, nem3,
+                         q->nb[1], q->nb[2], q->nb[3],
+                         k->nb[2], k->nb[3],
+                         w->nb[1], w->nb[3],
+-                        m->nb[1], m->nb[3]);
++                        m_nb1, m_nb3);
+                 CUDA_CHECK(cudaGetLastError());
+ 
+                 ggml_cuda_op_top_k_f32_radix(pool, cand_scores, cand_pos, cap_cols, nt, top_k, stream);
+@@ -913,19 +968,19 @@ static void li_topk_launch_typed(ggml_backend_cuda_context & ctx, ggml_tensor *
+                 CUDA_CHECK(cudaGetLastError());
+ 
+                 li_topk_special_fill_kernel<<<nt, 256, 0, stream>>>(
+-                        cand_idx, row_count, row_flag, m_d, dst_d,
++                        cand_idx, row_count, row_flag, m_d, cp_d, lo_d, hi_d, dst_d,
+                         top_k, cap_cols, n_kv, t0, nt, s, nem3,
+-                        m->nb[1], m->nb[3], dst->nb[1], dst->nb[3]);
++                        m_nb1, m_nb3, dst->nb[1], dst->nb[3]);
+                 CUDA_CHECK(cudaGetLastError());
+             }
+ 
+             li_topk_fallback_kernel<TYPE_K><<<nt, 256, 0, stream>>>(
+-                    q_d, k_d, w_d, m_d, dst_d, row_flag, force_fallback ? 1 : 0,
++                    q_d, k_d, w_d, m_d, cp_d, lo_d, hi_d, dst_d, row_flag, force_fallback ? 1 : 0,
+                     n_batch, n_kv, top_k, t0, nt, s, nem3,
+                     q->nb[1], q->nb[2], q->nb[3],
+                     k->nb[2], k->nb[3],
+                     w->nb[1], w->nb[3],
+-                    m->nb[1], m->nb[3],
++                    m_nb1, m_nb3,
+                     dst->nb[1], dst->nb[3]);
+             CUDA_CHECK(cudaGetLastError());
+ 
+@@ -1008,7 +1063,12 @@ void ggml_cuda_lightning_indexer_topk(ggml_backend_cuda_context & ctx, ggml_tens
+ 
+ bool ggml_cuda_lightning_indexer_topk_supported(int device, const ggml_tensor * dst) {
+     GGML_UNUSED(device);
+-    if (dst->src[0] == nullptr || dst->src[1] == nullptr || dst->src[2] == nullptr || dst->src[3] == nullptr) {
++    const ggml_tensor * cp = dst->src[GGML_IDX_TOPK_SRC_KQ_DERIVED_CELL_POS];
++    const ggml_tensor * lo = dst->src[GGML_IDX_TOPK_SRC_KQ_DERIVED_TOK_LO];
++    const ggml_tensor * hi = dst->src[GGML_IDX_TOPK_SRC_KQ_DERIVED_TOK_HI];
++    const bool derived = cp != nullptr;
++    if (dst->src[0] == nullptr || dst->src[1] == nullptr || dst->src[2] == nullptr ||
++            (dst->src[3] == nullptr && !derived)) {
+         return false;
+     }
+     const ggml_tensor * q = dst->src[0];
+@@ -1016,21 +1076,47 @@ bool ggml_cuda_lightning_indexer_topk_supported(int device, const ggml_tensor *
+     const ggml_tensor * w = dst->src[2];
+     const ggml_tensor * m = dst->src[3];
+ 
+-    if (q->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 || m->type != GGML_TYPE_F16 || dst->type != GGML_TYPE_I32) {
++    if (q->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_I32) {
++        return false;
++    }
++    if (!derived && m->type != GGML_TYPE_F16) {
+         return false;
+     }
+     if (q->ne[0] != LI_TOPK_EMBD || q->ne[1] != LI_TOPK_HEAD || k->ne[0] != LI_TOPK_EMBD || k->ne[1] != 1) {
+         return false;
+     }
+     if (q->ne[2] < 1 || q->ne[2] > INT_MAX || q->ne[3] < 1 || q->ne[3] > INT_MAX ||
+-            k->ne[2] < 1 || k->ne[2] > INT_MAX || m->ne[3] < 1 || q->ne[3] % m->ne[3] != 0) {
++            k->ne[2] < 1 || k->ne[2] > INT_MAX ||
++            (!derived && (m->ne[3] < 1 || q->ne[3] % m->ne[3] != 0))) {
+         return false;
+     }
+     if (q->ne[3] != k->ne[3] || q->ne[3] != w->ne[3] ||
+-            w->ne[0] != LI_TOPK_HEAD || w->ne[1] != q->ne[2] || w->ne[2] != 1 ||
+-            m->ne[0] != k->ne[2] || m->ne[1] != q->ne[2] || m->ne[2] != 1) {
++            w->ne[0] != LI_TOPK_HEAD || w->ne[1] != q->ne[2] || w->ne[2] != 1) {
+         return false;
+     }
++    if (derived) {
++        if (lo == nullptr || hi == nullptr || dst->src[3] != nullptr) {
++            return false;
++        }
++        if (q->ne[3] != 1 || k->ne[3] != 1) {
++            return false;
++        }
++        if (cp->type != GGML_TYPE_I32 || lo->type != GGML_TYPE_I32 || hi->type != GGML_TYPE_I32) {
++            return false;
++        }
++        if (cp->ne[0] != k->ne[2] || cp->ne[1] != 1 || cp->nb[0] != sizeof(int) ||
++                lo->ne[0] != q->ne[2] || lo->ne[1] != 1 || lo->nb[0] != sizeof(int) ||
++                hi->ne[0] != q->ne[2] || hi->ne[1] != 1 || hi->nb[0] != sizeof(int)) {
++            return false;
++        }
++    } else {
++        if (m->ne[0] != k->ne[2] || m->ne[1] != q->ne[2] || m->ne[2] != 1) {
++            return false;
++        }
++        if (m->nb[0] != sizeof(half)) {
++            return false;
++        }
++    }
+     const int top_k = ggml_get_op_params_i32(dst, 0);
+     if (top_k <= 0 || top_k > k->ne[2]) {
+         return false;
+@@ -1038,7 +1124,7 @@ bool ggml_cuda_lightning_indexer_topk_supported(int device, const ggml_tensor *
+     if (dst->ne[0] != top_k || dst->ne[1] != q->ne[2] || dst->ne[2] != 1 || dst->ne[3] != q->ne[3]) {
+         return false;
+     }
+-    if (q->nb[0] != sizeof(float) || w->nb[0] != sizeof(float) || m->nb[0] != sizeof(half) ||
++    if (q->nb[0] != sizeof(float) || w->nb[0] != sizeof(float) ||
+             k->nb[0] != (size_t) ggml_type_size(k->type) || dst->nb[0] != sizeof(int)) {
+         return false;
+     }
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index b70dfeeb3..c7a89d96b 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -7415,6 +7415,22 @@ void ggml_lightning_indexer_top_k_set_config(
+     ggml_set_op_params_i32(a, 3, cand_cap);
+ }
+ 
++void ggml_lightning_indexer_top_k_add_kq_derived(
++        struct ggml_tensor * a,
++        struct ggml_tensor * cell_pos,
++        struct ggml_tensor * tok_lo,
++        struct ggml_tensor * tok_hi) {
++    GGML_ASSERT(a->op == GGML_OP_LIGHTNING_INDEXER_TOPK);
++    GGML_ASSERT(cell_pos != NULL && tok_lo != NULL && tok_hi != NULL);
++    GGML_ASSERT(a->src[GGML_IDX_TOPK_SRC_KQ_DERIVED_CELL_POS] == NULL);
++    GGML_ASSERT(a->src[3] != NULL && a->src[3]->type == GGML_TYPE_F16);
++    // detach the packed mask: the derived state replaces it, so it is never allocated or filled
++    a->src[3] = NULL;
++    a->src[GGML_IDX_TOPK_SRC_KQ_DERIVED_CELL_POS] = cell_pos;
++    a->src[GGML_IDX_TOPK_SRC_KQ_DERIVED_TOK_LO]   = tok_lo;
++    a->src[GGML_IDX_TOPK_SRC_KQ_DERIVED_TOK_HI]   = tok_hi;
++}
++
+ // ggml_dsv4_hc_comb
+ 
+ struct ggml_tensor * ggml_dsv4_hc_comb(
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 752833a05..6bce7b596 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -3617,8 +3617,11 @@ ggml_tensor * llm_graph_context::build_attn_mha(
+         // never be keyed to it; keeping the lookup unguarded would make it reach a mask-less node.)
+         // WIP STEP 1B direct: the base kq mask is only a shape oracle for the packed sparse
+         // membership form, so do not let the derived-mask substitution remove it (it would also
+-        // null the mask the sparse launcher's shape checks read).
+-        const auto it = (bias == nullptr && sparse_topk == nullptr) ? kq_derived.find(kq_mask) : kq_derived.end();
++        // null the mask the sparse launcher's shape checks read).  WIP derived-mask switch: when
++        // enabled, the sparse form consumes the derived visibility instead and the packed mask is
++        // detached (the indexer top-k is built with the same state, see nemochonk.cpp).
++        const auto it = (bias == nullptr && (sparse_topk == nullptr || llama_nemochonk_derived_mask_enabled()))
++            ? kq_derived.find(kq_mask) : kq_derived.end();
+         if (it != kq_derived.end()) {
+             kq_derived_cur = it->second;
+             kq_mask = nullptr;
+@@ -3895,7 +3898,7 @@ static void build_attn_scale_kv_inputs(
+ // WIP NemoChonk prefill campaign (STEP 1): default-off switch.  0 = dense top-k mask (reference),
+ // 1 = 1A sparse-compaction MMA over the dense mask (n_kv_max = top_k), 2 = 1B no-dense-top-k-mask
+ // kv_rows + compact-mask form.  Read once (issue #273's getenv audit); the delivery default is OFF.
+-static int llama_nemochonk_sparse_topk_mode() {
++int llama_nemochonk_sparse_topk_mode() {
+     static const int mode = [] {
+         const char * e = getenv("LLAMA_NEMOCHONK_SPARSE_TOPK");
+         return (e != nullptr && e[0] != '\0') ? atoi(e) : 0;
+@@ -3903,6 +3906,18 @@ static int llama_nemochonk_sparse_topk_mode() {
+     return mode;
+ }
+ 
++// WIP NemoChonk prefill campaign (derived kq mask): default-off switch.  When enabled with the
++// sparse direct form (mode 3) and the fused indexer top-k, the packed [n_kv, n_tokens] kq mask is
++// replaced by the delivery's derived per-cell visibility state, so the mask is never materialised,
++// filled per ubatch, or read from host memory.
++bool llama_nemochonk_derived_mask_enabled() {
++    static const bool on = [] {
++        const char * e = getenv("LLAMA_NEMOCHONK_DERIVED_MASK");
++        return e != nullptr && e[0] != '\0' && atoi(e) != 0;
++    }();
++    return on;
++}
++
+ ggml_tensor * llm_graph_context::build_attn(
+         llm_graph_input_attn_kv * inp,
+         ggml_tensor * wo,
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 21a84c848..31a214538 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -1231,6 +1231,10 @@ struct llm_graph_moe_cache_slots {
+     ggml_tensor * cpu_ids; // [n_expert_used, n_tokens] misses computed from the host experts, -1 for the other experts, or nullptr
+ };
+ 
++// WIP NemoChonk prefill campaign (derived kq mask for the sparse direct path): default-off switch.
++bool llama_nemochonk_derived_mask_enabled();
++int  llama_nemochonk_sparse_topk_mode();
++
+ // V3: the compact inputs that replace a packed kq mask in the flash attention op
+ struct llm_graph_kq_derived {
+     ggml_tensor * cell_pos = nullptr;
+diff --git a/src/models/nemochonk.cpp b/src/models/nemochonk.cpp
+index a121d4b0c..109a19c74 100644
+--- a/src/models/nemochonk.cpp
++++ b/src/models/nemochonk.cpp
+@@ -390,6 +390,16 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_top_k(llm_graph_input_
+         // WIP STEP 2: filtered/streamed indexer + exact top-k.  No full [n_kv, n_tokens] score tensor.
+         auto * indices = ggml_lightning_indexer_top_k(ctx0, q, keys, weights, mask_f16,
+                 (int) hparams.indexer_top_k);
++        // WIP derived kq mask: when the sparse direct form owns the derived visibility state, feed it
++        // to the indexer too and detach the packed mask (no consumer -> never allocated/filled/read).
++        if (llama_nemochonk_derived_mask_enabled() && llama_nemochonk_sparse_topk_mode() == 3 &&
++                mask->type == GGML_TYPE_F16 && mask->ne[3] == 1 && streams == 1) {
++            const auto it = kq_derived.find(mask);
++            if (it != kq_derived.end() && it->second.cell_pos != nullptr) {
++                ggml_lightning_indexer_top_k_add_kq_derived(indices,
++                        it->second.cell_pos, it->second.tok_lo, it->second.tok_hi);
++            }
++        }
+         cb(indices, "indexer_top_k", il);
+         return indices;
+     }
+-- 
+2.56.1
+

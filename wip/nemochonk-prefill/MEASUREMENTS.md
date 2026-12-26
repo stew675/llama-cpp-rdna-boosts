@@ -1807,3 +1807,111 @@ New WIP commit and backup:
   GDP conv/scan/kkt, attention and staging overlap.
 - **No delivery action taken**: all switches default 0; delivery default unchanged; no TODO/block
   change.
+
+
+## 18. Derived causal kq mask for the sparse direct path (2026-12-26)
+
+**Status:** WIP only, default-off behind a new dedicated switch `LLAMA_NEMOCHONK_DERIVED_MASK=1` (not a
+`LLAMA_NEMOCHONK_STEP6` bit; the recommended WIP configuration adds it to the `STEP6=15` set).  Nothing in
+delivery `patches/`, no delivery default change, no `TODO.md` change, no block proposed.  New WIP commit and
+backup:
+- `8a80aefdb` -> `patches/0013-derived-kq-mask.patch` (tree `1f6e658b56f9e9b776c592fb9bc8e841acd0197a`):
+  **derived causal kq mask for the sparse direct path**.  Before this change the base kq mask
+  `[n_kv, n_tokens]` F16 (~132 MiB per 8K chunk, ~4.9 GiB at the 299K reserve) was still materialised as a
+  graph input, CPU-filled by `fill_mask` every ubatch, duplicated into the GPU compute buffer, and read by
+  the indexer filter/sparse builder — even in `SPARSE_TOPK=3` (which had only removed the *top-k* mask).
+  With `DERIVED_MASK=1` the delivery's existing derived visibility state (`llm_graph_input_kq_derived`:
+  `cell_pos [n_kv]`, `tok_lo/tok_hi [n_tokens]`) replaces the packed mask for:
+
+  1. the fused indexer top-k (`GGML_OP_LIGHTNING_INDEXER_TOPK` gains optional derived sources
+     `src[4..6]` and `ggml_lightning_indexer_top_k_add_kq_derived()` detaches `src[3]` so the packed mask
+     has no consumer and is never allocated).  The CUDA filter/sample/special-fill/fallback kernels and
+     the CPU reference evaluate the same causal predicate `cell_pos[c] != INT32_MIN && tok_lo[t] <=
+     cell_pos[c] <= tok_hi[t]` (0.0f finite vs `-INFINITY`) instead of reading the packed F16 mask.
+  2. the sparse union/membership builder (`flash_attn_topk_to_sparse_indices_kernel` in `fattn.cu`):
+     `is_visible()` uses the derived positions when `mask == nullptr`.
+  3. flash attention itself: `build_attn_mha()` allows the existing derived-mask substitution when
+     `sparse_topk != nullptr` (the derived switch), and `flash_attn_ext_f16_load_mask()` prefers the
+     sparse membership bytes over the derived dense branch so the union list is still honoured.
+  4. `ggml_backend_cuda_host_buffer_type` gets a 2% COMPUTE-buffer margin while the switch is on, so the
+     n_kv-growing host inputs (`cell_pos` 32 KiB/chunk) do not reallocate the whole pinned host compute
+     buffer (`cudaMallocHost` of ~490 MiB) and drain the GPU at every ubatch.
+
+  The derived path is taken only when `kq_mask_derivable()` accepts the ubatch (single-sequence prefill
+  `n_tokens > 8`, `n_kv % 256 == 0`, no Alibi/SWA, etc.); non-derivable tail chunks and decode/verify
+  widths fall back to the packed mask unchanged, so every arithmetic path is the same predicate as the
+  packed mask (bit-identical).
+- `patches/nemochonk-prefill-step1-6-net.patch` is now the net diff `980a905a3..8a80aefdb`; `0012` is
+  still the previous commit (`d096ecce0`).
+
+**Census / non-vacuity.**
+- 8K pinned, `DERIVED_MASK=1`, `SPARSE_TOPK_CENSUS=1`, `INDEXER_TOPK_CENSUS=1`, `-lv 4`
+  (`results/step18-derived-8k-census.log`):
+  `resolve_fused_ops: derived kq mask flash attention enabled`;
+  `indexer-topk census: ... mask_skipped=35273984 (51.0% of key scores)` (identical to the packed-mask
+  arm); `sparse FA census: n_kv=8448 n_tokens=8188 ... mask=0.0 MiB derived=1` (mask bytes avoided;
+  `mask_skipped` was 51.0 % with both representations).
+- 32K shipping default `-lv 4` (`results/step18-derived-32k-lv4.log`): every chunk logs
+  `sparse FA census ... mask=0.0 MiB derived=1`; the only `ROCm_Host` reallocation is the cold startup
+  `0.06 -> 0.12 MiB` and the prefill->decode drop `0.12 -> 0.49 MiB` (no 128 MiB/chunk growth; with the
+  host margin `sched_reserve: ROCm_Host compute buffer size = 490.05 MiB`, no per-chunk reallocation).
+- 32K kernel profile (`profiles/32k-prod-step6b4-derived-margin-r646/`, SQLite `trace_results.db`):
+  total kernel **7566.6 ms** (vs 7584.6 ms baseline; `li_topk_filter` 637.5 ms and `flash_attn_ext_f16`
+  525.0 ms are essentially unchanged, as expected — the win is the removed dense mask and its CPU/host
+  traffic, not a kernel rewrite).  Profile prompt eval **3966 tok/s** vs 3630.9 baseline; profiled idle
+  gaps fell 1446 -> 801 ms (the profiler inflates CPU-side gaps; the real shipping-default deltas below
+  are smaller than the profile run suggests).
+
+**Oracles (all green, `DERIVED_MASK=1`):**
+- Pinned 8K same-seed greedy text `117 chars sha=77e8cc853f26` (`results/step18-derived-8k-text-pin.log`);
+  production-default 8K text `110 chars sha=c9756d944848`
+  (`results/step18-derived-8k-text-prod.log`).
+- Final-token logits vs the STEP 6 bit 3 dumps (`tools/logits-dump` + `tools/compare-logits.py`, pinned,
+  `-c 12288` / `-c 33792`): 8K and 32K both `mean_KLD=0.000000 same_top1=True maxabs=0.000000`
+  (`results/step18-derived-logits-{8192,32768}.{bin,log,cmp}`).
+- 32K prefill-logit KLD gate against the r646 base (`gate-prefill-logits.sh --base
+  ~/.cache/rdna-boosts/nemochonk-prefill/kld-32768-ub8192.kld --ctx 32768 --chunks 1 --ub 8192 --kv q8_0
+  --pin "MOE_EXPERT_HEATMAP=load,ROCBLAS_USE_HIPBLASLT=0" --candidate-env "... DERIVED_MASK=1"
+  --extra "-ncmoe 40 --host-experts auto"`): **mean KLD 0.000570 / same-top-p 98.968 % PASS**, GPU
+  journal clean (`results/step18-derived-kld-32768-gate.log`).
+- MTP 8K (pinned): `--spec-type none` and `--spec-type draft-mtp --spec-draft-n-max 3
+  --spec-draft-p-min 0.05` both `117 chars sha=77e8cc853f26`
+  (`results/step18-derived-mtp-8k-{none,draft}.log`).
+- `test-recurrent-state-depth` (model, `-ngl 99 -ncmoe 40 --host-experts auto -fa on -ctk q8_0 -ctv q8_0
+  -b 8192 -ub 8192 -c 4096`, pinned): **PASS: total failures = 0**
+  (`results/step18-derived-rs-depth-model.log`).
+- 299K pinned (`-c 300032 -ub 8192`, `-lv 4`, `results/step18-derived-299k-lv4-pin.log`):
+  `sched_reserve` **ROCm0 compute buffer 3839.92 MiB** and **ROCm_Host compute buffer 491.09 MiB**
+  (down from 8995.39 / 5168.25 MiB: the dense mask and its GPU copy are gone); final
+  `GPU arena_resident 17661.9 MiB` > 8225.3 MiB floor; prompt eval **1214.15 tok/s** (267.75 s /
+  299 022 tokens) vs **1116.79 tok/s** baseline = **+8.7 %**.
+- Decode unaffected (`llama-bench -p 0 -n 32 -ub 512 -r 2`, shipping default, `tg32`):
+  `DERIVED_MASK=0` `38.74 ± 3.93` vs `1` `38.57 ± 3.58` t/s (noise).
+
+**Performance (shipping default, hipBLASLt enabled, `-b 8192 -ub 8192`, `DERIVED_MASK=0` vs `1`
+interleaved, same binary; commands include all recommended WIP env plus `-ncmoe 40 --host-experts auto
+-fa on -ctk q8_0 -ctv q8_0`):**
+| prompt | repeats | DERIVED_MASK=0 (tok/s) | DERIVED_MASK=1 (tok/s) | median delta |
+|---|---:|---:|---:|---:|
+| 32K | 2 pairs (4 runs, r=2) | 4105.69 / 4097.66 | 4206.20 / 4203.84 | 4101.7 -> 4205.0 (**+2.52 %**) |
+| 64K | 2 pairs (4 runs, r=1) | 3625.03 / 3618.61 | 3738.58 / 3735.35 | 3621.8 -> 3737.0 (**+3.18 %**) |
+| 131K | 2 pairs (4 runs, r=1) | 3006.41 / 2920.21 | 3099.98 / 3107.32 | 2963.3 -> 3103.7 (**+4.74 %**) |
+
+The pinned 299K point above adds **+8.7 %** (1214.2 vs 1116.8 tok/s).  The 131K/299K gains grow with
+context because the removed dense mask scales as `n_kv * n_tokens` (and with it the per-chunk host/GPU
+reallocation and fill).
+
+**Findings / open points.**
+- The dense base kq mask was still the largest remaining non-kernel cost at long context in the
+  `SPARSE_TOPK=3` arm: it added ~5.1 GiB of GPU + ~4.7 GiB of host compute buffer at the 299K reserve and
+  forced a pinned-host reallocation plus GPU drain at every ubatch (measured 77–228 ms per prefill chunk
+  in the 32K graph-build debug).  The derived mask removes both allocations and all per-ubatch mask fill
+  work while remaining bit-identical (0.000000 logits, 0 BF16-copy / MTP / rs-depth regressions).
+- The 2% host compute-buffer margin is gated on the same WIP switch; without it the n_kv-growing
+  `cell_pos` tensor still reallocates the whole ~480 MiB pinned host buffer each ubatch (~120–150 ms gap
+  in the profile).  With it, the 32K shipping-default profile drops from 8878 to 8217 ms span.
+- The indexer filter kernel (637 ms at 32K) is unchanged and still loads every K tile for every query
+  block; now that the derived `tok_hi` / `cell_pos` are available, a future exact optimization could bound
+  the filter's K loop to each block's visible key range (or widen the shared-K query tile) — not attempted
+  here.
+- **No delivery action taken**: all switches default 0; delivery default unchanged; no TODO/block change.
