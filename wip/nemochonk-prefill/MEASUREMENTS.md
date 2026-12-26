@@ -2032,3 +2032,124 @@ binary; all include DERIVED_MASK=1):**
   remain the large blocks; do not redo the refuted items (in-place Q8_1 into SQR, split-A up-epilogue
   fusion, pipeline depth 3, stacked GDP GEMM, rectangular scan alone, front-fold zero-pad elision alone).
 - **No delivery action taken**: all switches default 0; delivery default unchanged; no TODO/block change.
+
+## 20. STEP 6 bits 8-11 -- BV=32 rectangular scan, KKT K staging, prefill GDN tail fusion, FFN-act BF16 producer (2026-12-26)
+
+**Status:** WIP only, all four new bits default-off under the existing `LLAMA_NEMOCHONK_STEP6`
+bitmask; nothing in delivery `patches/`, no delivery default change, no `TODO.md` change, no block
+proposed.  Recommended WIP configuration is now `LLAMA_NEMOCHONK_SPARSE_TOPK=3
+LLAMA_NEMOCHONK_INDEXER_TOPK=1 LLAMA_NEMOCHONK_STEP3=3 LLAMA_NEMOCHONK_MXFP4_EXPERT=3
+LLAMA_NEMOCHONK_STEP5=5 LLAMA_NEMOCHONK_STEP6=4095 LLAMA_NEMOCHONK_DERIVED_MASK=1` (bits 0-11).
+New WIP commits and backups (`~/llama.cpp` branch `wip/nemochonk-prefill`, base delivery tree
+`980a905a3`, new tip **`b3f54e041`**, tree
+**`bd34c2eb60bec44921959e64e920ed09d4d88418`**):
+- `bb287e204` -> `patches/0017-step6-gdn-scan32-kkt-stage.patch`: **STEP6 bit 8 (`256`)** in
+  `ggml/src/ggml-cuda/gated_delta_net_chunked_bf16.cu` (+ `src/models/nemochonk.cpp`): the RDNA4 BF16
+  chunked-GDN scan is templated on its per-block v width `BV`, and the prefill path launches the
+  `BV=32` form when the real value width is 64 (`v_valid < VD`, `% 32 == 0`).  With rectangular
+  `v_valid=64`, grid = 2 v-blocks x 24 heads = **48 blocks** (same occupancy as the padded 64-wide
+  launch) each doing half the v work: per-block v tiles 1 instead of 2, state v tiles 1 instead of 2
+  (2 k x 1 v per wave), and the P key-token tiling stays its own 2 tiles per wave.  Every output
+  element's WMMA k-reduction order is unchanged.  The model's op param 3 (`v_real`) is now set when
+  bit 8 is on too, so the bit is self-contained.  Also **STEP6 bit 10 (`1024`)**: the KKT gram
+  kernel stages the chunk's K rows once into a BF16 LDS buffer with `gdn_f2bf4` (the same conversion
+  `gdn_fragGo32` uses) and reads its 10 upper-tile operands from LDS instead of re-reading/converting
+  K from global per tile (previously ~5x the block's K bytes).  Both exact.
+- `b3f54e041` -> `patches/0018-step6-prefill-tail-ffnact-bf16.patch`: **STEP6 bit 9 (`512`)** in
+  `ggml/src/ggml-cuda/norm.cu` / `norm.cuh` / `ggml-cuda-try-fuse.cu`: NemoChonk GDN prefill tail
+  fusion.  The unfused chain `CONT(last-step view of GDN out) -> SILU(z) -> MUL -> RESHAPE ->
+  RMS_NORM(v=64 per head) -> RESHAPE -> MUL(norm weight)` is one warp-per-(head,token) kernel that
+  reads the strided GDN view and `z` directly, computes the same `silu(z)*o`, the narrow
+  `rms_norm<32,4>` reduction tree (`(p0+p2)+(p1+p3)`) and `(scale*x)*w`, and writes the F32 output plus
+  its RNE BF16 copy into `bf16_src1_cache` for the following dense `wo` GEMM.  This removes the
+  `cpy_scalar` cont, `unary_gated_op`, `rms_norm_f32<32,4>`, weight `k_bin_bcast` mul and the `wo`
+  F32->BF16 convert.  **STEP6 bit 11 (`2048`)** in `unary.cu` / `unary.cuh` / `ggml-cuda-try-fuse.cu`:
+  when the FFN activation (`ffn_act_f32`) output feeds a dense BF16 GEMM directly, the same kernel
+  also writes its RNE BF16 copy into `bf16_src1_cache` (F32 output still written), so the GEMM skips
+  its converter pass.  Both exact.
+- `patches/nemochonk-prefill-step1-6-net.patch` is now the net diff `980a905a3..b3f54e041`; `0001`-`0016`
+  remain the earlier WIP backups.
+
+**Census / non-vacuity.**  8K pinned, `STEP6=4095`, `STEP6_CENSUS=1`, `STEP3_CENSUS=1`,
+`INDEXER_TOPK_CENSUS=1`, `SPARSE_TOPK_CENSUS=1`, `-lv 4` (`results/step20-all-8k-census.log`):
+- `NEMOCHONK_STEP6 gdn_scan_bv32 nv=64 S_v=128 blocks=48 threads=256`;
+  `NEMOCHONK_STEP6 kkt_stage_k hg=1 H=24 n_tokens=26 chunks=1` (first call; the main chunks take the
+  same launch);
+- `NEMOCHONK_STEP6_TAIL_PREFILL dev=0 calls=32 bf16_writes=32`;
+  `NEMOCHONK_STEP6 ffn_act_bf16 k=24576`;
+- `NEMOCHONK_STEP6_PREFILL_NORM dev=0 write_read_norm=71 read_norm=29 bf16_writes=100`;
+- `NEMOCHONK_STEP6_CENSUS dev=0 mode=4095 act_q8_xsplit=1 producers=28 consumers=28 pending=0
+  written=10075.1 MiB buf=359.8 MiB (quantiser kernels skipped=28)`;
+- `split-after-down prefetch: 28 down-table split(s) closed ... graph has 86 splits`;
+- `filter_opt ktile_bound=1 k_tile_skipped=68864/135168 (50.9 % of block k-tiles) k_half_predequant=1`;
+  `sparse FA census ... mask=0.0 MiB derived=1`.
+
+**Oracles (STEP6=4095 + DERIVED_MASK=1, all exact/green):**
+- Pinned 8K text **`117 chars sha=77e8cc853f26`**
+  (`results/step20-all-8k-text-pin-s64095.log`); production-default 8K text **`110 chars
+  sha=c9756d944848`** (`results/step20-ffnact-8k-text-prod-s64095.log`).
+- Final-token logits vs the §19 dumps (`tools/logits-dump` + `tools/compare-logits.py`, pinned): 8K and
+  32K both `mean_KLD=0.000000 same_top1=True maxabs=0.000000`
+  (`results/step20-all-logits-{8192,32768}.bin`; compare logs `results/step20-all-logits-{8192,32768}.log`).
+- 32K prefill-logit KLD gate against the r646 base: **mean KLD 0.000570 / same-top-p 98.968 % PASS**,
+  GPU journal clean (`results/step20-all-kld-32768-gate.log`).
+- MTP 8K pinned: `--spec-type none` and `--spec-type draft-mtp --spec-draft-n-max 3
+  --spec-draft-p-min 0.05` both `117 chars sha=77e8cc853f26`
+  (`results/step20-all-mtp-8k-{none,draft}.log`).
+- `test-recurrent-state-depth` (model, pinned): **PASS: total failures = 0**
+  (`results/step20-all-rs-depth-model.log`).
+- 299K pinned (`-c 300032 -ub 8192 -lv 4`, `results/step20-all-299k-lv4-pin.log`): `sched_reserve`
+  ROCm0 compute buffer **3839.92 MiB** + ROCm_Host **491.09 MiB** unchanged; final `arena_resident`
+  **17524.9 MiB** > 8225.3 MiB floor; prompt eval **1216.4 tok/s** (vs 1116.79 baseline +8.9 %; §19
+  1207.58 within noise).
+- Decode unaffected (`llama-bench -p 0 -n 32 -ub 512 -r 2`, shipping default): `STEP6=255` 38.82 vs
+  `4095` 38.64 t/s (noise).
+
+**Kernel profiles at 32K shipping default (rocprofv3 `--kernel-trace`, `prompt-32768.txt`,
+`~/.cache/rdna-boosts/nemochonk-prefill/profiles/`):**
+| profile | arm | total kernel | isolated kernel deltas |
+|---|---|---:|---|
+| `32k-prod-step19-s6255-r646` | §19 baseline (bits 0-7) | 7611.3 ms | scan 316.9, kkt 200.5; tail chain 132.4 (cpy 67.5 + unary 29.1 + rms 11.5 + mul 17.8 + wo convert 6.5) |
+| `32k-prod-step20-bv32-s6511-r646` | bits 0-8 (`511`) | 7605.4 ms | **scan 316.9 -> 270.6 ms (-46.3 ms)** |
+| `32k-prod-step20-tail-s6767-r646` | bits 0-7 + 9 (`767`) | 7376.9 ms | **tail -> 43.5 ms (-88.9 ms incl. -9 ms wo convert)**; kkt 184.5 |
+| `32k-prod-step20-all-s62047-r646` | bits 0-10 (`2047`) | 7331.6 ms | scan 269.2; **kkt 170.9 (-13.6 to -30 ms)**; tail 43.5 |
+| `32k-prod-step20-all-s64095-r646` | bits 0-11 (`4095`, final) | 7245.3 ms | **convert_unary 86.7 -> 23.5 (-63.2 ms) with ffn_act_f32 71.1 -> 85.7 (+14.7 ms) = -48.6 ms net**; scan 267.5; kkt 169.5; tail 43.5 |
+
+**Performance (shipping default, hipBLASLt enabled, `-b 8192 -ub 8192 --host-experts auto`,
+interleaved same binary, all include DERIVED_MASK=1):**
+| prompt | repeats | STEP6=255 (tok/s) | STEP6=4095 (tok/s) | median delta |
+|---|---:|---:|---:|---:|
+| 32K | 2 pairs (r=2) | 4341.14 / 4378.93 | 4494.96 / 4435.33 | **4360.0 -> 4465.1 (+2.41 %)** |
+| 64K | 2 pairs (r=1) | 3887.28 / 3841.28 | 3911.80 / 3902.45 | **3864.3 -> 3907.1 (+1.11 %)** |
+| 131K | 2 pairs (r=1) | 3228.23 / 3216.67 | 3274.61 / 3235.11 | **3222.5 -> 3254.9 (+1.01 %)** |
+
+**Findings / next points.**
+- **Prefill GDN tail fusion is the largest single win of the four** (-88.9 ms at 32K): the old chain
+  wrote and read the 50 MB F32 GDN output three times through `cpy_scalar` / `unary_gated` / `rms_norm`
+  / `k_bin_bcast` and then converted to BF16; the fused one-warp kernel reads the strided last-step
+  view directly and emits F32 + BF16 once.  Writing the BF16 src1-cache copy also removed the `wo`
+  converter (128 calls).  The cache's RNE bits were verified indirectly by the production-default 8K
+  text hash and 32K KLD PASS; `GGML_CUDA_BF16_PRODUCER=2` verification runs clean.
+- **FFN-activation BF16 producer (bit 11)** removes 63.2 ms of `convert_unary` for +14.7 ms of write
+  in `ffn_act_f32` (net -48.6 ms).  It covers both the shared-expert 4096-wide and dense 12288-wide
+  activations; 32 remaining `convert_unary` calls (~23.5 ms) are the `fwht` -> BF16 path in the DSA
+  layers.
+- **BV=32 rectangular scan (bit 8)** recovers only 46.3 ms rather than the ~150 ms a pure v-work
+  halving suggested: the scan is dominated by the per-wave P/QK staging and barriers shared by both
+  v-blocks and fixed per chunk.  Reducing that would need computing P/sA once per head (e.g. in the
+  KKT/gram pass) or a wider block schedule; do not expect another large win from tuning BV alone.
+- **KKT K staging (bit 10)** is a modest ~14 ms: the kernel is latency/barrier bound rather than
+  purely global-bandwidth bound after the staging.  The KKT grid already saturates the 64 CUs.
+- **Remaining 32K buckets (final profile `32k-prod-step20-all-s64095-r646`, 7245 ms kernel):**
+  routed MXFP4/MoE ~2.0 s (`mmb_routed_exact` ~1.4 s, `mmb_ffn_act_q8_1` 341 ms at ~555 GB/s,
+  `mul_mat_vec_q_moe` 150 ms, weighted reduction 57 ms), dense hipBLASLt `Cijk` ~1.7 s, GDP
+  front+conv ~583 ms (at bandwidth peak), indexer filter 581 ms (~45 TFLOP/s FP32 peak) + radix/sample
+  ~150 ms, attention FA 520 ms, hc read/norm 531 ms, scan 268 ms, kkt 169 ms, GDP tail fused 43 ms.
+  Next structural candidates: fused GDP conv + front (eliminate the 67 KB/token F32 `mixed`
+  round-trip; estimated ~200-300 ms but complex), GDP conv+front traffic, indexer side kernels
+  (`cap_cols` 6144 -> e.g. 5120; 32K cand_max observed 4625, 131K untested), or a `ffn_act_f32`
+  BF16-only path when its F32 output has no other consumer (would save the remaining F32 write).
+- **Do not redo:** the previously refuted items (in-place Q8_1 into SQR, split-A up-epilogue fusion,
+  pipeline depth 3, stacked GDP GEMM, rectangular scan alone, front-fold zero-pad elision alone).
+- **No delivery action taken**: all switches default 0; delivery default unchanged; no TODO/block
+  change.
