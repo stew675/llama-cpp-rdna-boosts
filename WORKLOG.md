@@ -16,6 +16,14 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261226.019 (r654) -- release actions: PR #661 merged/answered, release tagged, fork refreshed; container publish owed
+
+**Release actions.**  Integration commit `81118869` on `main` tagged annotated `v20-9c6a37dab-r654` (`git ls-remote origin refs/tags/v20-9c6a37dab-r654` -> `260f625b22d530607f4ac537ea931296314176ca`, commit `811188697b8014f42fcdf40479f0d49b0224ec63`) and pushed to `origin main` + tag.  `scripts/fork-refresh.sh --push --yes`: strict 21/21 apply at base `9c6a37dab`, tree `0141444df7d464456b47c98cbd132e0107782031` match, applied tip `e5ee0d7c2` == `release.json.tip`; force-with-lease push to `git@github.com:stew675/llama.cpp.git`; `gh api repos/stew675/llama.cpp/branches/rdna-boosts` confirms sha `e5ee0d7c238f1a5ffb8eb6fd69e9cf46f6c09f26` and tree `0141444df7d464456b47c98cbd132e0107782031`.
+
+**PR reply.**  PR #661 merged and answered with the integration summary and validation results: https://github.com/stew675/llama-cpp-rdna-boosts/pull/661#issuecomment-8100340160 (reply posted without em dashes).
+
+**Containers (owed).**  `scripts/build-containers.sh --verify-only` immediately after the tag reported `3 missing, 0 stale, 0 module-coverage, 0 unverifiable, 3/6 present` for `v20-9c6a37dab-r654` (missing `full-rocm-10.2-v20-9c6a37dab-r654`, `rocm-10.2-v20-9c6a37dab-r654` and module coverage); the off-host radiance worker (`scripts/container-watch.sh`) builds them from the pushed tag.  Re-run `--verify-only` after the worker reports.
+
 ## 261226.018 (r654) -- contributor PR #661 integrated (blocks `0000` + `0012`): the Q8_1 cache's view-key walk stops at the first pointer change; release v20-9c6a37dab-r654 prepared
 
 **Submission.**  GitHub PR #661 (`@overdoingism`, register) follows up PR #218 (r132): the Q8_1 activation cache's
