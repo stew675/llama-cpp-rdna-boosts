@@ -16,6 +16,28 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261226.023 (r655) -- release actions: release v20-9c6a37dab-r655 tagged/pushed, fork refreshed; container publish owed
+
+**Release actions.**  Integration commit `5afa1ed2` on `main` tagged annotated `v20-9c6a37dab-r655`
+(`git ls-remote origin refs/tags/v20-9c6a37dab-r655` -> `e4c8bb3f2310a042547a194b0c4d8a62b558f140`, commit
+`5afa1ed2` = integration commit) and pushed to `origin main` + tag.  `scripts/fork-refresh.sh --push --yes`:
+strict 21/21 apply at base `9c6a37dab`, tree `de2ca0be3fd4a010c9e234e7c6e64129886b31a2` match, applied tip
+`b03bdd0ac` == `release.json.tip`; force-with-lease push to `git@github.com:stew675/llama.cpp.git`;
+`gh api repos/stew675/llama.cpp/branches/rdna-boosts` confirms sha
+`b03bdd0ac78a467cf9ff80b401f9d00e303f2bf2` and tree `de2ca0be3fd4a010c9e234e7c6e64129886b31a2`.
+
+**Gate checks on the final tree.**  `scripts/check-shlib-symbols.sh` 16/16 resolved (85 stale sonames skipped);
+`check-gen-docs.sh` PASS at `b03bdd0ac`; `check-windows-portability.sh` and `check-windows-paths.sh` PASS;
+`check-system-headers.py` and `check-macro-brace-init.py` clean; `check-offline-tests.sh` PASS (4
+environment-exempt); `scripts/validate-set.sh` PASS; full `test-backend-ops` and per-arch gates recorded in
+261226.022.
+
+**Containers (owed).**  `scripts/build-containers.sh --verify-only` immediately after the tag reported `3
+missing, 0 stale, 0 module-coverage, 0 unverifiable, 3/6 present` for `v20-9c6a37dab-r655` (missing
+`full-rocm-10.2-v20-9c6a37dab-r655`, `rocm-10.2-v20-9c6a37dab-r655` and module coverage); the off-host
+radiance worker (`scripts/container-watch.sh`) builds them from the pushed tag.  Re-run `--verify-only` after
+the worker reports.
+
 ## 261226.022 (r655) -- TODO #496 retired: r621's dense exact k-quant, routed MXFP4 and fused FFN-activation optimizations extended to RDNA3_0 and RDNA4
 
 **What changed (blocks `0006` + `0012` + `0016`, no new block, no new env var/option).**  Dense exact per-32
