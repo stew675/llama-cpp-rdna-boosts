@@ -16,7 +16,7 @@ using them in production.
 ## Copy-paste one-liner
 
 ```bash
-export GGML_CUDA_ALLREDUCE=q8ce LLAMA_SEQPAR_GATHER_BF16=1 GGML_CUDA_MMB_BF16_LEGACY=1 GGML_CUDA_MMB_FP8=1 GGML_CUDA_MOE_KQ_F16=1 GGML_CUDA_MOE_KQ_F16_IQ=1 GGML_CUDA_MMB_HC16=1
+export GGML_CUDA_ALLREDUCE=q8ce LLAMA_SEQPAR_GATHER_BF16=1 GGML_CUDA_MMB_BF16_LEGACY=1 GGML_CUDA_MMB_FP8=1 GGML_CUDA_MOE_KQ_F16=1 GGML_CUDA_MOE_KQ_F16_IQ=1 GGML_CUDA_MMB_HC16=1 GGML_CUDA_ATTN_RDNA3_IQ4NL=1
 ```
 
 Every variable is architecture- and model-gated, so the same line is safe on every supported box: the RDNA4-only
@@ -58,6 +58,7 @@ also a win at `-ub 256` on the measured dense models: `+19.8 %` `Q8_0`, `+29.4 %
 | `GGML_CUDA_MOE_KQ_F16=1` | Legacy f16 WMMA for routed Q4_K/Q5_K/Q6_K experts: faster prefill, lossy. |
 | `GGML_CUDA_MOE_KQ_F16_IQ=1` | Legacy f16 WMMA for routed IQ experts: much faster prefill, lossy. |
 | `GGML_CUDA_MMB_HC16=1` | RDNA3_5 hyper-connection BF16 side copies: faster long-prompt prefill, lossy, inert elsewhere. |
+| `GGML_CUDA_ATTN_RDNA3_IQ4NL=1` | RDNA3_0 head-128 GQA-16 attention over `iq4_nl` K/V: ~+7-16 % prefill and less time per 4-token step at depth on Muse Glimmer 1.5 30B Q4_K with an `iq4_nl` cache (7900 XTX, contributor measurement), **lossy** (mean KLD ~0.011 / same-top-p ~95 % vs the generic kernel; decoded text can move), inert on other arches and on other cache types. Only relevant with `-ctk iq4_nl -ctv iq4_nl`. |
 
 The lossy switches above mainly buy **prefill** speed; the delivery's default-on decode paths are already at full
 speed (the routed-expert f16 kernels also serve decode where their shapes match).  Decode is not traded by the

@@ -1,3 +1,15 @@
+> **ARCHIVED (2026-12-26, r650): PR #658 RDNA3_0 head-128 GQA-16 attention for iq4_nl K/V landed as opt-in DEFAULT OFF** --
+> contributor PR #658 (`@Radu0120` `register`) was merged into `main` for the formal merged-PR acknowledgement
+> (`1194421c`), then adapted and folded into existing block `0016` in `v20-9c6a37dab-r650`
+> (tree `25f593e5d5885204cd6e305477eaa4ca7798f058`, derived tip `bcc335615`).  The iq4_nl K/V extension of the
+> r638 head-128 GQA-16 WMMA kernel is **opt-in, default OFF** (`GGML_CUDA_ATTN_RDNA3_IQ4NL=1`) because its
+> reproduced gfx1100 points move logits past the 0.005 / 98.0 % fidelity limits (prefill 0.011273 / 95.601 %,
+> decode 0.010155 / 94.608 %); documented in `HIGH-SPEED.md`, numeric rows `r650-pp-attn-rdna3-iq4nl` /
+> `r650-dec-attn-rdna3-iq4nl` (`opt-in`, `reported`).  Gate 84 gained the default-off/opt-in/other-arch arms.
+> The submission dir is preserved (no stub) under `archive/work/pr-658-gfx1100-head128-iq4nl-r641/`; record
+> `WORKLOG.md` 261226.010, `INVARIANTS.md` r650, `patches/README.md` 261226.010,
+> `benchmarks/2026-12-26-pr658-rdna3-gqa16-iq4nl.md`.
+
 > **ARCHIVED (2026-12-25, r645): PR #649 exact INT8-WMMA routed Q5_0 / Q8_0 promoted to `archive/work/`** --
 > contributor PR #649 (`@zhq445078388` `register`) was folded into existing blocks `0006` + `0012` + `0013`
 > in `v20-9c6a37dab-r645`.  Default ON on RDNA4 (`GGML_CUDA_MOE_KQ_I8_Q50_Q80=0` kill switch); exact-integer

@@ -17,11 +17,16 @@
 #     conv census    `GGML_CUDA_FUSE_TRACE=1` default logs `FUSE_TRACE DFLASH_CONV`; `GGML_CUDA_FUSE_DFLASH_CONV=0` logs none
 #     greedy text    plain == draft-dflash2 default == draft-dflash2 `GGML_CUDA_FUSE_DFLASH_CONV=0` (one hash)
 #     width probe    test-logits-width-probe KV=q8_0 P=4096 ub=512 PASS (flat + boundary; width purity)
+#     iq4_nl opt-in  `GGML_CUDA_ATTN_RDNA3_IQ4NL` defaults OFF: the width probe KV=iq4_nl passes on both
+#                    the off and the opt-in arm, and the opt-in arm's hashes differ (proves it reached the
+#                    kernel); `test-backend-ops -o FLASH_ATTN_EXT -p iq4_nl` passes with the opt-in on;
+#                    the default iq4_nl greedy text equals `GGML_CUDA_PP_ATTN_RDNA3=0`.
 #     op matrix      test-backend-ops -o FLASH_ATTN_EXT passes (includes the finite-mask-bias, derived and
-#                    multi-stream cases added in r638)
+#                    multi-stream cases added in r638, and the iq4_nl cases added in r650)
 #     switches       `GGML_CUDA_PP_ATTN_RDNA3=0` and `GGML_CUDA_DEC_ATTN_RDNA3=0` exits 0
 #   other arch:
-#     inert          default == `GGML_CUDA_PP_ATTN_RDNA3=0` == `GGML_CUDA_DEC_ATTN_RDNA3=0` greedy text
+#     inert          default == `GGML_CUDA_PP_ATTN_RDNA3=0` == `GGML_CUDA_DEC_ATTN_RDNA3=0` greedy text,
+#                    and the iq4_nl greedy text is untouched by `GGML_CUDA_ATTN_RDNA3_IQ4NL=1`
 #     conv opt-in    default trace logs no conv line; `GGML_CUDA_FUSE_DFLASH_CONV=1` logs one and reads the same text
 #   every arm exits 0 and the GPU journal is clean (`--no-faults` skips)
 #
@@ -74,6 +79,12 @@ plain_arm() { # out [env...]
         -m "$MODEL" -ngl 99 -c 2048 -b 512 -ub 256 -fa on -ctk q8_0 -ctv q8_0 \
         -p "$PROMPT_TEXT" -n "$NGEN" --seed 42 --temp 0 --no-display-prompt --single-turn > "$out" 2>&1
 }
+iq4_arm() { # out [env...]
+    local out="$1"; shift
+    env HIP_VISIBLE_DEVICES="$GPU" ROCBLAS_USE_HIPBLASLT=0 "$@" timeout 300 "$LLAMA_CLI" \
+        -m "$MODEL" -ngl 99 -c 2048 -b 512 -ub 256 -fa on -ctk iq4_nl -ctv iq4_nl \
+        -p "$PROMPT_TEXT" -n "$NGEN" --seed 42 --temp 0 --no-display-prompt --single-turn > "$out" 2>&1
+}
 draft_arm() { # out [env...]
     local out="$1"; shift
     env HIP_VISIBLE_DEVICES="$GPU" ROCBLAS_USE_HIPBLASLT=0 "$@" timeout 300 "$LLAMA_CLI" \
@@ -123,6 +134,48 @@ if [ "$ARCH" = "gfx1100" ]; then
         fail "width probe FAIL"
     fi
 
+    echo "-- iq4_nl opt-in (GGML_CUDA_ATTN_RDNA3_IQ4NL, default OFF)"
+    if env HIP_VISIBLE_DEVICES="$GPU" KV=iq4_nl timeout 600 "$BIN/test-logits-width-probe" "$MODEL" "$PROMPT" 4096 512 > "$TMP/probe-iq4-off.log" 2>&1 \
+            && grep -q '^width_purity=PASS' "$TMP/probe-iq4-off.log"; then
+        pass "iq4_nl width probe PASS with the opt-in off (default)"
+    else
+        fail "iq4_nl width probe FAIL with the opt-in off"
+    fi
+    if env HIP_VISIBLE_DEVICES="$GPU" KV=iq4_nl GGML_CUDA_ATTN_RDNA3_IQ4NL=1 timeout 600 "$BIN/test-logits-width-probe" "$MODEL" "$PROMPT" 4096 512 > "$TMP/probe-iq4-on.log" 2>&1 \
+            && grep -q '^width_purity=PASS' "$TMP/probe-iq4-on.log"; then
+        pass "iq4_nl width probe PASS with GGML_CUDA_ATTN_RDNA3_IQ4NL=1"
+    else
+        fail "iq4_nl width probe FAIL with GGML_CUDA_ATTN_RDNA3_IQ4NL=1"
+    fi
+    if ! cmp -s <(grep '^arm=.*hash=' "$TMP/probe-iq4-off.log") <(grep '^arm=.*hash=' "$TMP/probe-iq4-on.log"); then
+        pass "iq4_nl opt-in reaches the kernel (width-probe arm hashes move)"
+    else
+        fail "iq4_nl opt-in arm hashes are identical to the off arm (vacuous)"
+    fi
+    iq4_arm "$TMP/iq4-off.log" || fail "iq4_nl default arm exit"
+    iq4_arm "$TMP/iq4-pp-off.log" GGML_CUDA_PP_ATTN_RDNA3=0 || fail "iq4_nl PP_ATTN_RDNA3=0 arm exit"
+    iq4_arm "$TMP/iq4-on.log" GGML_CUDA_ATTN_RDNA3_IQ4NL=1 || fail "iq4_nl opt-in arm exit"
+    H_I0="$(hash_of "$TMP/iq4-off.log")"
+    H_IK="$(hash_of "$TMP/iq4-pp-off.log")"
+    H_I1="$(hash_of "$TMP/iq4-on.log")"
+    echo "    iq4_nl text hashes: default=$H_I0 pp-off=$H_IK opt-in=$H_I1"
+    if [ -n "$H_I0" ] && [ "$H_I0" = "$H_IK" ]; then
+        pass "iq4_nl default is inert (equals GGML_CUDA_PP_ATTN_RDNA3=0)"
+    else
+        fail "iq4_nl default differs from GGML_CUDA_PP_ATTN_RDNA3=0"
+    fi
+    if [ -n "$H_I1" ]; then
+        pass "iq4_nl opt-in arm exits 0 with generated text ($H_I1)"
+    else
+        fail "iq4_nl opt-in arm produced no text"
+    fi
+    if env HIP_VISIBLE_DEVICES="$GPU" GGML_CUDA_ATTN_RDNA3_IQ4NL=1 timeout 1200 "$BIN/test-backend-ops" test -o FLASH_ATTN_EXT -p iq4_nl > "$TMP/op-iq4-on.log" 2>&1 \
+            && grep -q 'tests passed' "$TMP/op-iq4-on.log" && ! grep -q 'ERR =' "$TMP/op-iq4-on.log"; then
+        pass "FLASH_ATTN_EXT iq4_nl op matrix with the opt-in on"
+    else
+        fail "FLASH_ATTN_EXT iq4_nl op matrix with the opt-in on"
+    fi
+
     echo "-- FLASH_ATTN_EXT op matrix"
     if env HIP_VISIBLE_DEVICES="$GPU" timeout 1200 "$BIN/test-backend-ops" test -o FLASH_ATTN_EXT > "$TMP/op.log" 2>&1 \
             && grep -q 'tests passed' "$TMP/op.log" && ! grep -q 'ERR =' "$TMP/op.log"; then
@@ -141,14 +194,23 @@ else
     plain_arm "$TMP/plain.log" || fail "plain arm exit"
     draft_arm "$TMP/draft-conv-on.log" GGML_CUDA_FUSE_DFLASH_CONV=1 || fail "draft conv-on arm exit"
     draft_arm "$TMP/draft-pp-off.log" GGML_CUDA_PP_ATTN_RDNA3=0 GGML_CUDA_DEC_ATTN_RDNA3=0 || fail "attention-off arm exit"
+    iq4_arm "$TMP/iq4-off.log" || fail "other-arch iq4_nl default arm exit"
+    iq4_arm "$TMP/iq4-on.log" GGML_CUDA_ATTN_RDNA3_IQ4NL=1 || fail "other-arch iq4_nl opt-in arm exit"
     H_P="$(hash_of "$TMP/plain.log")"
     H_D="$(hash_of "$TMP/draft-conv-on.log")"
     H_O="$(hash_of "$TMP/draft-pp-off.log")"
-    echo "    text hashes: plain=$H_P conv-on=$H_D attn-off=$H_O"
+    H_I0="$(hash_of "$TMP/iq4-off.log")"
+    H_I1="$(hash_of "$TMP/iq4-on.log")"
+    echo "    text hashes: plain=$H_P conv-on=$H_D attn-off=$H_O iq4-off=$H_I0 iq4-on=$H_I1"
     if [ -n "$H_D" ] && [ "$H_P" = "$H_D" ] && [ "$H_D" = "$H_O" ]; then
         pass "non-RDNA3_0: attention switches inert and conv=1 bit-identical ($H_D)"
     else
         fail "non-RDNA3_0 neutrality differs or is empty"
+    fi
+    if [ -n "$H_I0" ] && [ "$H_I0" = "$H_I1" ]; then
+        pass "non-RDNA3_0: iq4_nl opt-in is inert ($H_I0)"
+    else
+        fail "non-RDNA3_0: iq4_nl opt-in moved the text or is empty"
     fi
 fi
 

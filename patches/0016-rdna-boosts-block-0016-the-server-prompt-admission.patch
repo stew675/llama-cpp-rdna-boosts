@@ -1,4 +1,4 @@
-From 70a14958728f0698e533b0749c31ee927cac70b2 Mon Sep 17 00:00:00 2001
+From 115999a99da0d497b9b90b78717d7cf21c1161b0 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:55 -0600
 Subject: [PATCH 16/20] rdna-boosts: block 0016: the server: prompt admission,
@@ -248,6 +248,8 @@ and launch paths (a no-op while the feature is default OFF).
 r648 (contributor PR #657, register @zhq445078388): the graph-pass guard scans MUL_MAT_ID token width
 once per pass while the opt-in CPU-miss pool is active and passes it to moe_cpu_pool_pass_begin, whose
 wall-step auto-policy oracle uses decode-band passes only (still a no-op while the feature is default OFF).
+
+r650 (contributor PR #658, register @Radu0120): the RDNA3_0 head-128 GQA-16 attention kernel also reads iq4_nl K/V (same type on both) with the in-register v_perm_b32 codebook loader; opt-in default OFF behind GGML_CUDA_ATTN_RDNA3_IQ4NL=1 because the arm moves logits past the 0.005/98.0 fidelity limits (prefill 0.011273 / 95.601 %, decode 0.010155 / 94.608 % on gfx1100); tests/test-backend-ops/attention.cpp gains the iq4_nl prefill/multi-stream/decode-width cases.
 ---
  common/fit.cpp                                |    7 +
  ggml/cmake/common.cmake                       |   35 +-
@@ -260,7 +262,7 @@ wall-step auto-policy oracle uses decode-band passes only (still a no-op while t
  ggml/src/ggml-cuda/allreduce.cuh              |  204 +
  ggml/src/ggml-cuda/dflash-conv.cu             |  302 +
  ggml/src/ggml-cuda/dflash-conv.cuh            |   12 +
- ggml/src/ggml-cuda/fattn-prefill-rdna3.cu     |  543 ++
+ ggml/src/ggml-cuda/fattn-prefill-rdna3.cu     |  604 ++
  ggml/src/ggml-cuda/fattn-prefill-rdna3.cuh    |   12 +
  ggml/src/ggml-cuda/fattn-rdna-policy.cu       |    5 +
  ggml/src/ggml-cuda/fattn-rdna.cuh             |    6 +
@@ -298,7 +300,7 @@ wall-step auto-policy oracle uses decode-band passes only (still a no-op while t
  src/llama-memory.h                            |    2 +
  src/models/qwen4exp.cpp                       |   17 +-
  tests/test-backend-meta-plan.cpp              |  708 ++
- tests/test-backend-ops/attention.cpp          |   12 +
+ tests/test-backend-ops/attention.cpp          |   21 +
  tests/test-recurrent-state-depth.cpp          |  330 +
  tests/test-server-component.cpp               |  204 +
  tools/server/README.md                        |   24 +-
@@ -311,7 +313,7 @@ wall-step auto-policy oracle uses decode-band passes only (still a no-op while t
  tools/server/server-slot-sched.h              |   61 +
  tools/server/server-task.h                    |    9 +-
  .../tests/unit/test_kv_keep_only_active.py    |   47 +-
- 62 files changed, 14189 insertions(+), 618 deletions(-)
+ 62 files changed, 14259 insertions(+), 618 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/allreduce-module.h
  create mode 100644 ggml/src/ggml-cuda/dflash-conv.cu
  create mode 100644 ggml/src/ggml-cuda/dflash-conv.cuh
@@ -3282,11 +3284,12 @@ index 000000000..4e0308521
 +int ggml_cuda_dflash_conv_match(const ggml_cgraph * cgraph, int i, int device, ggml_tensor ** coeff, ggml_tensor ** dst);
 diff --git a/ggml/src/ggml-cuda/fattn-prefill-rdna3.cu b/ggml/src/ggml-cuda/fattn-prefill-rdna3.cu
 new file mode 100644
-index 000000000..c121b9d60
+index 000000000..1b44f2bef
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/fattn-prefill-rdna3.cu
-@@ -0,0 +1,543 @@
-+// Attention for head size 128, GQA 16, on RDNA3_0 WMMA (gfx1100), over q8_0 K and V: prefill, decode and verify batches.
+@@ -0,0 +1,604 @@
++// Attention for head size 128, GQA 16, on RDNA3_0 WMMA (gfx1100), over q8_0 or (opt-in
++// GGML_CUDA_ATTN_RDNA3_IQ4NL=1, lossy) iq4_nl K and V: prefill, decode and verify batches.
 +//
 +// Same idea as fattn-prefill-rdna4.cu (the score product is transposed, S^T = K Q^T, so that the softmax result is
 +// already laid out for O^T += V^T P^T), with the gfx11 operand layout and a simpler row grouping:
@@ -3392,82 +3395,128 @@ index 000000000..c121b9d60
 +    out[3] = __builtin_bit_cast(uint32_t, (p3_h2(u1, 0x0c030c02u) - off) * d2);
 +}
 +
-+// The quants of one tile held by a thread: K pieces (8 dims of a key), V pieces (8 dims of a key pair).
-+template <int NT> struct p3_raw {
-+    static constexpr int KN = P3_TILE * (P3_D / 8);       // K pieces of a tile
-+    static constexpr int VN = (P3_TILE / 2) * (P3_D / 8); // V pieces of a tile
-+    static constexpr int KP = (KN + NT - 1) / NT;
-+    static constexpr int VP = (VN + NT - 1) / NT;
-+    uint2 kq[KP];
-+    uint2 vq[VP][2];
++// How a K or V row is read. A unit is what one load brings in: ND dims, in groups of 8 that go to different places of the row.
++template <ggml_type T> struct p3_src;
++
++template <> struct p3_src<GGML_TYPE_Q8_0> {
++    typedef uint2 raw;
++    static constexpr int ND = 8;
++    static __device__ __forceinline__ int group(const int u, const int) { return u; }
++    static __device__ __forceinline__ raw load(const char * row, const int u) { return p3_ld8(row + (34 * (u / 4) + 2 + 8 * (u % 4))); }
++    static __device__ __forceinline__ void expand(const raw q, const char * row, const int u, uint32_t out[1][4]) {
++        p3_q8(q, *(const p3_u16_a2 *) (row + 34 * (u / 4)), out[0]);
++    }
 +};
 +
-+template <int NT>
-+static __device__ __forceinline__ void p3_load(p3_raw<NT> & r, const int tid, const char * Kt, const int64_t k_nb1,
-+        const char * Vt, const int64_t v_nb1) {
++// 8 bytes hold 8 values of the first half of a block (low nibbles) and 8 of the second half
++template <> struct p3_src<GGML_TYPE_IQ4_NL> {
++    typedef uint2 raw;
++    static constexpr int ND = 16;
++    static __device__ __forceinline__ int group(const int u, const int j) { return 4 * (u / 2) + u % 2 + 2 * j; }
++    static __device__ __forceinline__ raw load(const char * row, const int u) { return p3_ld8(row + (18 * (u / 2) + 2 + 8 * (u % 2))); }
++    // 4 codes to the bytes kvalues_iq4nl + 128
++    static __device__ __forceinline__ uint32_t look(const uint32_t q) {
++        const uint32_t q7  = q & 0x07070707u;
++        const uint32_t vlo = __builtin_amdgcn_perm(0x766A5D4Fu, 0x3F2D1801u, q7);
++        const uint32_t vhi = __builtin_amdgcn_perm(0xF1D9C5B5u, 0xA6998D81u, q7);
++        return __builtin_amdgcn_perm(vhi, vlo, 0x03020100u | ((q & 0x08080808u) >> 1));
++    }
++    static __device__ __forceinline__ void expand(const raw q, const char * row, const int u, uint32_t out[2][4]) {
++        const uint16_t d = *(const p3_u16_a2 *) (row + 18 * (u / 2));
 +#pragma unroll
-+    for (int j = 0; j < p3_raw<NT>::KP; ++j) {
++        for (int j = 0; j < 2; ++j) {
++            // p3_q8 takes signed quants
++            p3_q8(make_uint2(look(q.x >> (4 * j)) ^ 0x80808080u, look(q.y >> (4 * j)) ^ 0x80808080u), d, out[j]);
++        }
++    }
++};
++
++// The units of one tile held by a thread: K units of one key, V units of a key pair.
++template <int NT, ggml_type T> struct p3_raw {
++    typedef p3_src<T> src;
++    static constexpr int NU = P3_D / src::ND;          // units of a row
++    static constexpr int NG = src::ND / 8;             // groups of 8 dims in a unit
++    static constexpr int KN = P3_TILE * NU;            // K units of a tile
++    static constexpr int VN = (P3_TILE / 2) * NU;      // V unit pairs of a tile
++    static constexpr int KP = (KN + NT - 1) / NT;
++    static constexpr int VP = (VN + NT - 1) / NT;
++    typename src::raw kq[KP];
++    typename src::raw vq[VP][2];
++};
++
++template <int NT, ggml_type T>
++static __device__ __forceinline__ void p3_load(p3_raw<NT, T> & r, const int tid, const char * Kt, const int64_t k_nb1,
++        const char * Vt, const int64_t v_nb1) {
++    typedef p3_raw<NT, T> R;
++#pragma unroll
++    for (int j = 0; j < R::KP; ++j) {
 +        const int i = tid + j * NT;
-+        r.kq[j] = make_uint2(0, 0);
-+        if (i < p3_raw<NT>::KN) {
-+            const int key = i / (P3_D / 8), p = i % (P3_D / 8);
-+            r.kq[j] = p3_ld8(Kt + (key * (int) k_nb1 + 34 * (p / 4) + 2 + 8 * (p % 4)));
++        r.kq[j] = {};
++        if (i < R::KN) {
++            r.kq[j] = R::src::load(Kt + (i / R::NU) * (int) k_nb1, i % R::NU);
 +        }
 +    }
 +#pragma unroll
-+    for (int j = 0; j < p3_raw<NT>::VP; ++j) {
++    for (int j = 0; j < R::VP; ++j) {
 +        const int i = tid + j * NT;
 +#pragma unroll
 +        for (int e = 0; e < 2; ++e) {
-+            r.vq[j][e] = make_uint2(0, 0);
-+            if (i < p3_raw<NT>::VN) {
-+                const int kp = i % (P3_TILE / 2), g = i / (P3_TILE / 2); // g: 8 dims
-+                r.vq[j][e] = p3_ld8(Vt + ((2 * kp + e) * (int) v_nb1 + 34 * (g / 4) + 2 + 8 * (g % 4)));
++            r.vq[j][e] = {};
++            if (i < R::VN) {
++                r.vq[j][e] = R::src::load(Vt + (2 * (i % (P3_TILE / 2)) + e) * (int) v_nb1, i / (P3_TILE / 2));
 +            }
 +        }
 +    }
 +}
 +
 +// The scales are read here, from cache lines the prefetch brought in.
-+template <int NT>
-+static __device__ __forceinline__ void p3_store(const p3_raw<NT> & r, const int tid, const char * Kt, const int64_t k_nb1,
++template <int NT, ggml_type T>
++static __device__ __forceinline__ void p3_store(const p3_raw<NT, T> & r, const int tid, const char * Kt, const int64_t k_nb1,
 +        const char * Vt, const int64_t v_nb1, _Float16 * sK, _Float16 * sV) {
++    typedef p3_raw<NT, T> R;
 +#pragma unroll
-+    for (int j = 0; j < p3_raw<NT>::KP; ++j) {
++    for (int j = 0; j < R::KP; ++j) {
 +        const int i = tid + j * NT;
-+        if (i < p3_raw<NT>::KN) {
-+            const int key = i / (P3_D / 8), p = i % (P3_D / 8);
-+            uint32_t k4[4];
-+            p3_q8(r.kq[j], *(const p3_u16_a2 *) (Kt + (key * (int) k_nb1 + 34 * (p / 4))), k4);
-+            *(uint4 *) (sK + key * P3_KSTR + 8 * p) = make_uint4(k4[0], k4[1], k4[2], k4[3]);
++        if (i < R::KN) {
++            const int key = i / R::NU, u = i % R::NU;
++            uint32_t k4[R::NG][4];
++            R::src::expand(r.kq[j], Kt + key * (int) k_nb1, u, k4);
++#pragma unroll
++            for (int n = 0; n < R::NG; ++n) {
++                *(uint4 *) (sK + key * P3_KSTR + 8 * R::src::group(u, n)) = make_uint4(k4[n][0], k4[n][1], k4[n][2], k4[n][3]);
++            }
 +        }
 +    }
 +#pragma unroll
-+    for (int j = 0; j < p3_raw<NT>::VP; ++j) {
++    for (int j = 0; j < R::VP; ++j) {
 +        const int i = tid + j * NT;
-+        if (i < p3_raw<NT>::VN) {
-+            const int kp = i % (P3_TILE / 2), g = i / (P3_TILE / 2);
-+            uint32_t pk[2][4];
++        if (i < R::VN) {
++            const int kp = i % (P3_TILE / 2), u = i / (P3_TILE / 2);
++            uint32_t pk[2][R::NG][4];
 +#pragma unroll
 +            for (int e = 0; e < 2; ++e) {
-+                p3_q8(r.vq[j][e], *(const p3_u16_a2 *) (Vt + ((2 * kp + e) * (int) v_nb1 + 34 * (g / 4))), pk[e]);
++                R::src::expand(r.vq[j][e], Vt + (2 * kp + e) * (int) v_nb1, u, pk[e]);
 +            }
 +            // transposed: dim rows, a key pair per dword
 +#pragma unroll
-+            for (int x = 0; x < 4; ++x) {
-+                *(uint32_t *) (sV + (8 * g + 2 * x    ) * P3_VSTR + 2 * kp) = __builtin_amdgcn_perm(pk[1][x], pk[0][x], 0x05040100u);
-+                *(uint32_t *) (sV + (8 * g + 2 * x + 1) * P3_VSTR + 2 * kp) = __builtin_amdgcn_perm(pk[1][x], pk[0][x], 0x07060302u);
++            for (int n = 0; n < R::NG; ++n) {
++                const int g = R::src::group(u, n);
++#pragma unroll
++                for (int x = 0; x < 4; ++x) {
++                    *(uint32_t *) (sV + (8 * g + 2 * x    ) * P3_VSTR + 2 * kp) = __builtin_amdgcn_perm(pk[1][n][x], pk[0][n][x], 0x05040100u);
++                    *(uint32_t *) (sV + (8 * g + 2 * x + 1) * P3_VSTR + 2 * kp) = __builtin_amdgcn_perm(pk[1][n][x], pk[0][n][x], 0x07060302u);
++                }
 +            }
 +        }
 +    }
 +}
 +#endif // P3_RDNA3
 +
-+// Q: f32, token t head h at Q + t * q_nb1 + h * q_nb2 (bytes). K, V: q8_0 rows of P3_D, key k of KV head g at
++// Q: f32, token t head h at Q + t * q_nb1 + h * q_nb2 (bytes). K, V: T_KV rows of P3_D, key k of KV head g at
 +// K + k * k_nb1 + g * k_nb2 (bytes). n_kv is a multiple of P3_TILE. blockIdx.z is stream * n_parts + part.
 +// !SPLIT: n_parts = 1, dst f32 [n_stream][n_q][n_heads][P3_D]. Otherwise dst gets the unnormalized sums [n_stream][n_q][n_heads][part][P3_D]
 +// and meta their maximum logit and sum of weights, the input of flash_attn_combine_results.
-+template <int NW, int WAVES_PER_EU, bool PACKED, bool SPLIT>
++template <ggml_type T_KV, int NW, int WAVES_PER_EU, bool PACKED, bool SPLIT>
 +__launch_bounds__(NW * 32, WAVES_PER_EU)
 +static __global__ void p3_attn(
 +        const char * __restrict__ Q, const int64_t q_nb1, const int64_t q_nb2, const int64_t q_nb3,
@@ -3511,8 +3560,8 @@ index 000000000..c121b9d60
 +    }
 +    const uint16_t * mrow = PACKED ? (const uint16_t *) (mask + (int64_t) stream * m_nb3 + (int64_t) (live ? qtok : 0) * m_nb1) : nullptr;
 +
-+    p3_raw<NT> raw;
-+    p3_load<NT>(raw, tid, Kh + (int64_t) kv_beg * k_nb1, k_nb1, Vh + (int64_t) kv_beg * v_nb1, v_nb1);
++    p3_raw<NT, T_KV> raw;
++    p3_load<NT, T_KV>(raw, tid, Kh + (int64_t) kv_beg * k_nb1, k_nb1, Vh + (int64_t) kv_beg * v_nb1, v_nb1);
 +
 +    // Q fragments: dims 16 * g + 0..15 of head c, in base-2 logit units
 +    p3_uint8 qf[P3_ND];
@@ -3542,7 +3591,7 @@ index 000000000..c121b9d60
 +    for (int kv0 = kv_beg; kv0 < kv_end; kv0 += kv_step) {
 +        const char * Kt = Kh + (int64_t) kv0 * k_nb1;
 +        const char * Vt = Vh + (int64_t) kv0 * v_nb1;
-+        p3_store<NT>(raw, tid, Kt, k_nb1, Vt, v_nb1, sK, sV);
++        p3_store<NT, T_KV>(raw, tid, Kt, k_nb1, Vt, v_nb1, sK, sV);
 +        // the keys of the tile this wave's token sees, and the additive mask bias of each key (log-2 units)
 +        bool  see;
 +        float m_bias;
@@ -3559,7 +3608,7 @@ index 000000000..c121b9d60
 +        p3_lds_barrier();
 +        // the next tile's loads are in flight during this tile's math
 +        if (kv0 + kv_step < n_kv) {
-+            p3_load<NT>(raw, tid, Kt + (int64_t) kv_step * k_nb1, k_nb1, Vt + (int64_t) kv_step * v_nb1, v_nb1);
++            p3_load<NT, T_KV>(raw, tid, Kt + (int64_t) kv_step * k_nb1, k_nb1, Vt + (int64_t) kv_step * v_nb1, v_nb1);
 +        }
 +
 +#pragma unroll
@@ -3726,7 +3775,12 @@ index 000000000..c121b9d60
 +    if (max_bias != 0.0f || logit_softcap != 0.0f) {
 +        return false;
 +    }
-+    if (Q->type != GGML_TYPE_F32 || K->type != GGML_TYPE_Q8_0 || V->type != GGML_TYPE_Q8_0 || dst->type != GGML_TYPE_F32) {
++    static const bool iq4nl = [] {
++        const char * e = getenv("GGML_CUDA_ATTN_RDNA3_IQ4NL");
++        return e != nullptr && atoi(e) != 0;
++    }();
++    if (Q->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || K->type != V->type ||
++        (K->type != GGML_TYPE_Q8_0 && !(iq4nl && K->type == GGML_TYPE_IQ4_NL))) {
 +        return false;
 +    }
 +    if (Q->ne[0] != P3_D || K->ne[0] != P3_D || V->ne[0] != P3_D || K->ne[2] == 0 || Q->ne[2] != P3_GQA * K->ne[2] ||
@@ -3750,15 +3804,15 @@ index 000000000..c121b9d60
 +    if (ggml_cuda_kv_is_windowed(K->data) || ggml_cuda_kv_is_windowed(V->data)) {
 +        return false;
 +    }
-+    // float4 loads of Q; 2-byte aligned loads of the q8_0 rows
++    // float4 loads of Q; 2-byte aligned loads of the K and V rows
 +    return (uintptr_t) Q->data % 16 == 0 && Q->nb[1] % 16 == 0 && Q->nb[2] % 16 == 0 && Q->nb[3] % 16 == 0 &&
 +        (uintptr_t) K->data % 2 == 0 && K->nb[1] % 2 == 0 && K->nb[2] % 2 == 0 &&
 +        (uintptr_t) V->data % 2 == 0 && V->nb[1] % 2 == 0 && V->nb[2] % 2 == 0 &&
 +        K->nb[1] * P3_TILE <= INT32_MAX && V->nb[1] * P3_TILE <= INT32_MAX;
 +}
 +
-+template <int NW, int WAVES_PER_EU, bool SPLIT>
-+static void p3_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, float * out, float2 * meta, const int n_parts) {
++template <ggml_type T_KV, int NW, int WAVES_PER_EU, bool SPLIT>
++static void p3_launch_t(ggml_backend_cuda_context & ctx, ggml_tensor * dst, float * out, float2 * meta, const int n_parts) {
 +    const ggml_tensor * Q        = dst->src[0];
 +    const ggml_tensor * K        = dst->src[1];
 +    const ggml_tensor * V        = dst->src[2];
@@ -3783,9 +3837,18 @@ index 000000000..c121b9d60
 +        CUDA_CHECK(cudaGetLastError());
 +    };
 +    if (cell_pos) {
-+        launch(p3_attn<NW, WAVES_PER_EU, false, SPLIT>);
++        launch(p3_attn<T_KV, NW, WAVES_PER_EU, false, SPLIT>);
 +    } else {
-+        launch(p3_attn<NW, WAVES_PER_EU, true, SPLIT>);
++        launch(p3_attn<T_KV, NW, WAVES_PER_EU, true, SPLIT>);
++    }
++}
++
++template <int NW, int WAVES_PER_EU, bool SPLIT>
++static void p3_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, float * out, float2 * meta, const int n_parts) {
++    switch (dst->src[1]->type) {
++        case GGML_TYPE_Q8_0:   p3_launch_t<GGML_TYPE_Q8_0,   NW, WAVES_PER_EU, SPLIT>(ctx, dst, out, meta, n_parts); break;
++        case GGML_TYPE_IQ4_NL: p3_launch_t<GGML_TYPE_IQ4_NL, NW, WAVES_PER_EU, SPLIT>(ctx, dst, out, meta, n_parts); break;
++        default: GGML_ABORT("fatal error");
 +    }
 +}
 +
@@ -18071,24 +18134,33 @@ index 9bb47aa74..4c503f07e 100644
      for (const auto & r : results) {
          n_ok += r.ok ? 1 : 0;
 diff --git a/tests/test-backend-ops/attention.cpp b/tests/test-backend-ops/attention.cpp
-index d85005b13..3fe8e9742 100644
+index d85005b13..cb67c7ca6 100644
 --- a/tests/test-backend-ops/attention.cpp
 +++ b/tests/test-backend-ops/attention.cpp
-@@ -1874,6 +1874,18 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+@@ -1874,6 +1874,27 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
          }
      }
  
-+    // RDNA3_0 dedicated head-128 GQA-16 q8_0 prefill path (Q >= 192): a packed mask with finite
++    // RDNA3_0 dedicated head-128 GQA-16 q8_0 / iq4_nl prefill path (Q >= 192): a packed mask with finite
 +    // biases and a fully-masked interior run, and the derived mask form with a hole.
-+    for (int64_t kv : {512, 2048}) {
-+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, kv, 256, true, false, 0, 0, GGML_PREC_F32,
-+                            GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 0, 0, 1, false, false, false, true));
-+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, kv, 256, false, false, 0, 0, GGML_PREC_F32,
-+                            GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 0, 0, 1, false, true, true, false));
++    for (ggml_type type_KV : {GGML_TYPE_Q8_0, GGML_TYPE_IQ4_NL}) {
++        for (int64_t kv : {512, 2048}) {
++            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, kv, 256, true, false, 0, 0, GGML_PREC_F32,
++                                type_KV, type_KV, {0, 1, 2, 3}, true, false, 0, 0, 1, false, false, false, true));
++            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, kv, 256, false, false, 0, 0, GGML_PREC_F32,
++                                type_KV, type_KV, {0, 1, 2, 3}, true, false, 0, 0, 1, false, true, true, false));
++        }
++        // Multi-stream decode/verify on the same path (stream offsets in Q/K/V/dst).
++        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 2}, 512, 8, true, false, 0, 0, GGML_PREC_F32,
++                            type_KV, type_KV));
 +    }
-+    // Multi-stream decode/verify on the same path (stream offsets in Q/K/V/dst).
-+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 2}, 512, 8, true, false, 0, 0, GGML_PREC_F32,
-+                        GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
++    // iq4_nl decode/verify widths, packed and derived mask, in the memory layout of the KV cache.
++    for (int nb : {1, 4, 8}) {
++        for (bool derived : {false, true}) {
++            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 1024, nb, true, false, 0, 0, GGML_PREC_F32,
++                                GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_NL, {0, 2, 1, 3}, true, false, 0, 0, 1, false, derived));
++        }
++    }
 +
      // Small head sizes can need fewer threads than the default scalar Vulkan workgroup.
      for (int h : {8, 16}) {

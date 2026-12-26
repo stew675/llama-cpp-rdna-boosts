@@ -4297,3 +4297,29 @@ and `benchmarks/2026-12-26-pr657-moe-cpu-overlap-hardening.md`; `archive/work/pr
 and `archive/work/pr-657-moe-cpu-overlap-hardening-r646/`; `ENVIRONMENT.md`/`DIAGNOSTIC.md` §69;
 `scripts/gate-moe-cpu-pool.sh` (gate 87); `scripts/numeric-defaults.tsv` `r642-moe-cpu-miss-pool`;
 `INVARIANTS.md` r642/r648.
+
+
+## 131 (r650, contributor PR #658, block `0016`) — the RDNA3_0 head-128 GQA-16 attention over `iq4_nl` K/V is a lossy numerical arm; ship it opt-in default OFF
+
+**Claim.**  The r638 RDNA3_0 WMMA attention kernel can also read `iq4_nl` K/V (same type on both sides)
+through an in-register `v_perm_b32` codebook lookup (entries biased +128, the PR #619 idiom).  On gfx1100
+(`fingon`, Linux / ROCm 10.2, Glimmer 1.5 30B UD-Q4_K_XL, `--kv iq4_nl`, default off vs
+`GGML_CUDA_ATTN_RDNA3_IQ4NL=1`): prefill `--ctx 2048 --chunks 8 --ub 1024` mean KLD **0.011273** /
+same-top-p **95.601 %** (base PPL 5.4199); decode `--ctx 512 --chunks 8 --ub 8` mean KLD **0.010155** /
+**94.608 %** (base PPL 7.6501).  The contributor's r641 Windows arm read 0.01332 / 95.82 % prefill and
+0.01408 / 95.20 % decode, with a same-kernel ubatch control at 0.01290 / 95.86 % -- the iq4_nl cache-type
+reordering class, not a loader defect.  Width purity holds (P=4096 ub=512 flat + boundary PASS, maxdiff 0)
+and `test-backend-ops -o FLASH_ATTN_EXT -p iq4_nl` reads 398/398 with the opt-in on.
+
+**Rule.**  A default-on path whose recorded reaching point exceeds 0.005 mean KLD or falls below 98.0 %
+same-top-p is not default-on without an explicit maintainer exception (§126); here the maintainer's
+decision (2026-12-26) is to keep it **opt-in, default OFF** (`GGML_CUDA_ATTN_RDNA3_IQ4NL=1`, value-gated;
+unset/`0` is the generic dispatch) and document it in `HIGH-SPEED.md` as a speed-for-fidelity mechanism.
+The q8_0 arm of the kernel stays default ON; the existing `GGML_CUDA_PP_ATTN_RDNA3` /
+`GGML_CUDA_DEC_ATTN_RDNA3` kill switches still disable the whole kernel, and the opt-in is inert on every
+non-RDNA3_0 arch.  The gate-84 contract is default-off inertness (default iq4_nl text ==
+`GGML_CUDA_PP_ATTN_RDNA3=0`), opt-in width purity/non-vacuous moved hashes and the filtered op matrix.
+
+Record: `WORKLOG.md` 261226.010; `benchmarks/2026-12-26-pr658-rdna3-gqa16-iq4nl.md`; `INVARIANTS.md` r650;
+`ENVIRONMENT.md` §8; `HIGH-SPEED.md`; `scripts/numeric-defaults.tsv` rows `r650-pp-attn-rdna3-iq4nl` /
+`r650-dec-attn-rdna3-iq4nl`; `patches/README.md` 261226.010.
