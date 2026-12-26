@@ -5,18 +5,20 @@ This is a self-contained WIP campaign. Read `README.md`, `PLAN.md`, the newest s
 `MEASUREMENTS.md` and `patches/README.md` before changing anything. Do not use or reference any external
 engine source code; this is an independent implementation on the llama.cpp delivery tree.
 
-## Current state (2026-12-25, after §13)
+## Current state (2026-12-25, after §14)
 
 - **Delivery repo** (`~/llama-cpp-rdna-boosts`): branch `wip/nemochonk-prefill` (pushed; `main` untouched).
   Nothing is in the delivery `patches/`, no delivery default changed, no `TODO.md` item opened/changed, no
   block proposed. All campaign records are under `wip/nemochonk-prefill/`.
-- **Fork checkout** (`~/llama.cpp`): branch `wip/nemochonk-prefill`, tip **`318b72de4`**, base deliveries
+- **Fork checkout** (`~/llama.cpp`): branch `wip/nemochonk-prefill`, tip **`1f6f8988e`**, base deliveries
   `795825b6c`; `build-rocm` is built at that tip. Never push `~/llama.cpp` to upstream; the only permitted
   fork remote is the personal fork (`git@github.com:stew675/llama.cpp.git`) and only for a release refresh.
-- **WIP code backups** (`wip/nemochonk-prefill/patches/`): commits `0001`–`0008` (`git format-patch`) plus
-  net diffs, latest `nemochonk-prefill-step1-5c-net.patch` (`795825b6c..318b72de4`). `0007` is the STEP 5
-  rectangular scan (refuted/neutral, bit 1), `0008` is the STEP 5 q|k|v direct-store fusion (win, bit 2).
-  `patches/README.md` has the full map.
+- **WIP code backups** (`wip/nemochonk-prefill/patches/`): commits `0001`–`0009` (`git format-patch`) plus
+  net diffs, latest `nemochonk-prefill-step1-6-net.patch` (`795825b6c..1f6f8988e`). `0007` is the STEP 5
+  rectangular scan (refuted/neutral, bit 1), `0008` is the STEP 5 q|k|v direct-store fusion (win, bit 2),
+  `0009` is the STEP 6 bit 0 fused routed activation + cross-split Q8_1 cache (win, bit 0).
+  `patches/README.md` has the full map.  `0001`–`0009` applied sequentially reproduce the tip tree
+  `e5b8e28c7056ebbcf1f68e5d0320e4c0f04c983b`.
 - **Recommended WIP configuration (shipping default):**
   ```
   LLAMA_NEMOCHONK_SPARSE_TOPK=3
@@ -24,21 +26,27 @@ engine source code; this is an independent implementation on the llama.cpp deliv
   LLAMA_NEMOCHONK_STEP3=3
   LLAMA_NEMOCHONK_MXFP4_EXPERT=3
   LLAMA_NEMOCHONK_STEP5=5        # bit 0 front fold + bit 2 qkv direct-store; bit 1 is neutral/omitted
+  LLAMA_NEMOCHONK_STEP6=1        # bit 0 fused routed activation + cross-split Q8_1 cache
   ```
   All switches remain default-off in the delivery.
-- **Shipping-default headline (hipBLASLt enabled, `-ub 8192 -r 1`):**
-  - 32K: **3668.2 tok/s** (3 repeats 3665–3671), STEP 0 baseline 2936.17 (+25 %)
-  - 64K: **3282.26 tok/s**; 131K: **2763.68 tok/s** (STEP 0 baseline 1867.92, +48 %)
-  - the qkv direct-store fusion alone gave +4.19 % / +3.56 % / +3.20 % at 32K / 64K / 131K over STEP5=3.
+- **Shipping-default headline (hipBLASLt enabled, `-ub 8192`, same-session STEP6=0/1 pairs):**
+  - 8K: 4067/4059/4029 → 4236/4225/4210 tok/s (r=2 ×3, **+4.3 %**)
+  - 32K: 3745/3754/3758 → 3911/3901/3790 (median **3901.2**, **+3.9 %** median; one noisy repeat)
+  - 64K: 3356/3362 → 3477/3474 (**+3.5 %**); 131K: 2816/2812 → 2901/2894 (**+3.0 %**)
+  - 32K kernel profile **8.072 s** vs STEP 5c 8.545 s (-473 ms, -5.5 %); the down quantiser kernel and
+    the F32 activation round trip are gone.
+  - Note the box runs ~2 % faster than the earlier STEP 5c session (same-session STEP6=0 32K ≈ 3752 vs the
+    3668 record); judge deltas only within one session's interleaved pairs.
 - **Pinned comparison / oracle arm** (`ROCBLAS_USE_HIPBLASLT=0 MOE_EXPERT_HEATMAP=load`): 32K **1588.18**,
   64K **1514.03**, 131K **1398.42** tok/s (the pin forces the exact-order dense BF16 path; use it for
   deterministic text/logits/KLD/MTP/rollback, not as the headline throughput).
-- **Latest oracles (STEP5=5, all green):** pinned 8K text `117 chars sha=77e8cc853f26`; production-default 8K
-  text off/on bit 2 both `110 chars sha=c9756d944848`; final-token logits 8K/32K `mean_KLD=0.000000
-  same_top1=True maxabs=0.000000` vs STEP 5 bit-0 dumps; 32K prefill-logit KLD gate **0.000570 / 98.968 %
-  PASS** (existing base `~/.cache/rdna-boosts/nemochonk-prefill/kld-32768-ub8192.kld`); MTP 8K plain ==
-  draft-mtp; `test-recurrent-state-depth` PASS (`total failures = 0`); 299K startup reserve **8995.39 MiB**
-  unchanged, final arena **18076.3 MiB** > floor 8225.3 MiB.
+- **Latest oracles (STEP6=1, all green):** pinned 8K text `117 chars sha=77e8cc853f26`; production-default 8K
+  text `110 chars sha=c9756d944848`; final-token logits 8K/32K `mean_KLD=0.000000 same_top1=True
+  maxabs=0.000000` vs STEP 5c dumps; 32K prefill-logit KLD gate **0.000570 / 98.968 % PASS** (existing base
+  `~/.cache/rdna-boosts/nemochonk-prefill/kld-32768-ub8192.kld`); MTP 8K plain == draft-mtp
+  (`sha=77e8cc853f26`); `test-recurrent-state-depth` PASS (`total failures = 0`); census 8K
+  `producers=28 consumers=28 pending=0 skipped=28 buf=359.8 MiB`; 299K startup reserve **8995.39 MiB**
+  unchanged, final arena **18222.9 MiB** > floor 8225.3 MiB, prompt eval 1098.0 tok/s.
 - **Model / box:** `/llm/models/NemoChonk/Nano-95B-A7B-Preview/Q8_K_XL/`
   `NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00001-of-00002.gguf` (+ `-00002`, MTP head
   `mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`); one R9700 gfx1201, `build-rocm`, ROCm 10.2.
@@ -52,39 +60,43 @@ engine source code; this is an independent implementation on the llama.cpp deliv
 - **STEP 4 / 4b** RDNA4 MXFP4 grouped expert + tail-aware tiling: done (`MXFP4_EXPERT=3`; §§10–11).
 - **STEP 5** GDP/recurrent: front fold bit 0 and qkv direct-store bit 2 landed; rectangular scan bit 1
   refuted; stacked six-projection GEMM refuted by per-shape measurement; §12 and §13.
-- **STEP 6** remaining shipping-default graph overhead: **open — this is the main next target.**
+- **STEP 6** remaining shipping-default graph overhead: **bit 0 landed** (fused routed activation +
+  cross-split Q8_1 cache, `STEP6=1`; §14).  Remaining STEP 6 items open: staging overlap / split-A
+  coverage, GDP non-matmul, indexer, attention, norm/convert, `hc_write_f32` — §14.5.  Refuted / do not
+  redo: writing the Q8_1 cache in place into the SQR tensor (the up output aliases it); the STEP 4
+  up-epilogue `MXFP4_EXPERT=8` fusion in split A is mostly absorbed by staging exposure (neutral on
+  llama-bench, ~+2–3 % on real text); `GGML_SCHED_PIPELINE_BUFS=3` (arena shrinks, noisy +1–2 %).
 - **STEP 7** residency / long-context tuning / closeout: open.
 
-## Biggest fish now (32K shipping default, 8.545 s kernel, post-fusion profile)
+## Biggest fish now (32K shipping default, 8.072 s kernel, post-STEP6-bit0 profile)
 
-Profile: `~/.cache/rdna-boosts/nemochonk-prefill/profiles/32k-prod-step5c-qkv/`.
+Profile: `~/.cache/rdna-boosts/nemochonk-prefill/profiles/32k-prod-step6-xsplit/` (real `prompt-32768.txt`).
 
 | bucket | ms | % |
 |---|---:|---:|
-| routed MXFP4/MoE (`mmb_routed_exact`, quant-act, MoE kernels) | 1964.6 | 23.0 |
-| dense hipBLASLt (`Cijk_…`, incl. ~870 ms GDP 6 projections) | 1654.7 | 19.4 |
-| GDP front fold + conv + scan + kkt | 1158.5 | 13.6 |
-| indexer (`li_topk_*`) | 826.0 | 9.7 |
-| `ffn_act_f32_kernel` | 631.5 | 7.4 |
-| attention FA | 578.2 | 6.8 |
-| norm/convert/RMS misc | 481.0 | 5.6 |
-| `hc_write_f32<3>` | 398.5 | 4.7 |
-| other | 777.8 | 9.1 |
-| remaining small `concat_cont` | 37.9 | 0.4 |
-| host-expert staging | 36.1 | 0.4 |
+| routed MXFP4/MoE (`mmb_routed_exact` 1463.8, up-input quant 3.6, `moe_weighted_reduction`, `mul_mat_vec_q_moe` tails) | ~1800 | ~22.3 |
+| dense hipBLASLt (`Cijk_…`, incl. ~870 ms GDP 6 projections) | ~1650 | ~20.4 |
+| GDP front fold + conv + scan + kkt (`nc_gdn_front` 399.2, scan 306.9, conv 254.0, kkt 171.4) | 1131.5 | 14.0 |
+| indexer (`li_topk_*`) | 728.6+ | 9.0 |
+| attention FA | 544.0 | 6.7 |
+| shared/dense activation `ffn_act_f32_kernel` (routed gone) | 69.2 | 0.9 |
+| norm/convert/RMS misc | ~480 | 5.9 |
+| `hc_write_f32<3>` | ~385 | 4.8 |
+| other / staging | ~1000 | ~12 |
 
-Reaching 5000 tok/s at 32K means cutting ~2.4 s from this kernel. **Re-assess the biggest fish every
+Reaching 5000 tok/s at 32K means cutting ~2.0 s more from this kernel. **Re-assess the biggest fish every
 session and judge perf on the shipping default first**, keeping the pinned arm for determinism oracles.
-Near-term candidates: routed MXFP4 / activation quantisation / `ffn_act_f32` traffic (29 % combined), GDP
-`nc_gdn_front` (396 ms) + conv/scan/kkt, indexer 826 ms, attention 578 ms, `hc_write_f32` (399 ms) and the
-unfired/adapted HC read+norm fusion, norm/convert 481 ms. Do not redo the refuted pinned-heavy items
-(stacked GDP GEMM, rectangular scan).
+Near-term candidates: staging/split-A overlap (the 816 MiB down-table H2D stage is 16.4 ms vs the 10 ms up
+split; the exposed staging is ~0.7–1.2 s at 32K), GDP `nc_gdn_front` + conv/scan/kkt, indexer, attention,
+`hc_write_f32`, norm/convert.  Do not redo the refuted items (stacked GDP GEMM, rectangular scan,
+in-place Q8_1 into the SQR buffer, up-epilogue fusion in split A, pipeline depth 3).
 
 ## Reading order
 
 1. `wip/nemochonk-prefill/README.md` — scope, model/box, rules, priority summary.
 2. `wip/nemochonk-prefill/PLAN.md` — STEP 0–7 plan with oracles/exit criteria.
-3. `wip/nemochonk-prefill/MEASUREMENTS.md` — §13 is the newest state; §§11–12 are STEP 4b/5 history.
+3. `wip/nemochonk-prefill/MEASUREMENTS.md` — §14 is the newest state (STEP 6 bit 0); §13 is STEP 5c and
+   the shipping-default re-assessment; §§11–12 are STEP 4b/5 history.
 4. `wip/nemochonk-prefill/patches/README.md` — WIP commit/patch map.
 5. `AGENTS.md` — delivery policy (WIP rules, default-on policy, report findings before delivery changes,
    no new TODO/block without maintainer approval; `llama-cli --single-turn`, `timeout`,
@@ -112,20 +124,22 @@ unfired/adapted HC read+norm fusion, norm/convert 481 ms. Do not redo the refute
 
 > Continue the NemoChonk prefill campaign in `~/llama-cpp-rdna-boosts` on branch `wip/nemochonk-prefill`.
 > Read first in this order: `wip/nemochonk-prefill/README.md`, `wip/nemochonk-prefill/PLAN.md`,
-> `wip/nemochonk-prefill/HANDOVER.md`, the newest section of `MEASUREMENTS.md` (§13), and
+> `wip/nemochonk-prefill/HANDOVER.md`, the newest section of `MEASUREMENTS.md` (§14), and
 > `wip/nemochonk-prefill/patches/README.md`.
 >
 > Current state: delivery repo `wip/nemochonk-prefill` is pushed; nothing in delivery `patches/`, no delivery
-> default or TODO change. `~/llama.cpp` is on `wip/nemochonk-prefill` at commit `318b72de4` (`build-rocm`
-> built); never push `~/llama.cpp` upstream. WIP backups are `patches/0001`–`0008` plus
-> `nemochonk-prefill-step1-5c-net.patch`. Recommended WIP config: `LLAMA_NEMOCHONK_SPARSE_TOPK=3
+> default or TODO change. `~/llama.cpp` is on `wip/nemochonk-prefill` at commit `1f6f8988e` (`build-rocm`
+> built); never push `~/llama.cpp` upstream. WIP backups are `patches/0001`–`0009` plus
+> `nemochonk-prefill-step1-6-net.patch`. Recommended WIP config: `LLAMA_NEMOCHONK_SPARSE_TOPK=3
 > LLAMA_NEMOCHONK_INDEXER_TOPK=1 LLAMA_NEMOCHONK_STEP3=3 LLAMA_NEMOCHONK_MXFP4_EXPERT=3
-> LLAMA_NEMOCHONK_STEP5=5` (all switches default off in delivery).
+> LLAMA_NEMOCHONK_STEP5=5 LLAMA_NEMOCHONK_STEP6=1` (all switches default off in delivery). Shipping-default
+> prefill is 3901 tok/s median at 32K, 3476 at 64K, 2898 at 131K.
 >
-> Re-assess the biggest fish on the **shipping default (hipBLASLt enabled)** using the post-fusion 32K
-> profile in `profiles/32k-prod-step5c-qkv/` and the bucket table in `MEASUREMENTS.md` §13.5, then attack
-> the top item(s) measurement-first (candidates: routed MXFP4 / activation quant / `ffn_act_f32`, GDP
-> `nc_gdn_front` + conv/scan/kkt, indexer, attention, `hc_write_f32`/HC read+norm fusion, norm/convert).
+> Re-assess the biggest fish on the **shipping default (hipBLASLt enabled)** using the post-STEP6 32K
+> profile in `profiles/32k-prod-step6-xsplit/` and `MEASUREMENTS.md` §14.5, then attack the top item(s)
+> measurement-first (candidates: staging/split-A overlap, GDP `nc_gdn_front` + conv/scan/kkt, indexer,
+> attention, `hc_write_f32`, norm/convert).  Do not redo: in-place Q8_1 into the SQR buffer (the up output
+> aliases it), the up-epilogue fusion in split A (absorbed by staging exposure), pipeline depth 3.
 > Keep the pinned arm (`MOE_EXPERT_HEATMAP=load ROCBLAS_USE_HIPBLASLT=0`) for determinism oracles only.
 >
 > Oracles to honor: pinned 8K same-seed text `sha=77e8cc853f26`; production-default 8K text
@@ -145,7 +159,7 @@ unfired/adapted HC read+norm fusion, norm/convert 481 ms. Do not redo the refute
 > `~/.cache/rdna-boosts/nemochonk-prefill/`; build targets `ggml llama-cli llama-bench llama-perplexity`
 > (`test-backend-ops` has the known GGML_OP_COUNT static-assert caveat).
 >
-> Record commands/results in a new dated section of `MEASUREMENTS.md` (§14+), back up new WIP commits into
-> `wip/nemochonk-prefill/patches/` (0009+ and a new net diff), update `patches/README.md`, then commit and
+> Record commands/results in a new dated section of `MEASUREMENTS.md` (§15+), back up new WIP commits into
+> `wip/nemochonk-prefill/patches/` (0010+ and a new net diff), update `patches/README.md`, then commit and
 > push the delivery repo `wip/nemochonk-prefill` branch. Report findings/open questions before any
 > delivery-affecting change; do not add/modify delivery `patches/` or `TODO.md` without maintainer approval.
