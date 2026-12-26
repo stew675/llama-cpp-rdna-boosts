@@ -1,0 +1,272 @@
+From 8e400c4fafaa3d3b995c6bad5a8af00a59647c22 Mon Sep 17 00:00:00 2001
+From: Stew Forster <ci@rdna-boosts.invalid>
+Date: Sat, 26 Dec 2026 07:37:17 -0600
+Subject: [PATCH] wip/nemochonk-prefill: STEP 6 bit 1 -- skip causally-masked
+ keys in the indexer filter (WIP, default off)
+
+---
+ ggml/src/ggml-cuda/lightning-indexer-topk.cu | 156 ++++++++++++-------
+ 1 file changed, 101 insertions(+), 55 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/lightning-indexer-topk.cu b/ggml/src/ggml-cuda/lightning-indexer-topk.cu
+index 4ee16b52e..750ba8ff7 100644
+--- a/ggml/src/ggml-cuda/lightning-indexer-topk.cu
++++ b/ggml/src/ggml-cuda/lightning-indexer-topk.cu
+@@ -310,6 +310,7 @@ static __global__ void li_topk_filter_kernel(
+         int   * __restrict__ cand_idx,
+         int   * __restrict__ row_count,
+         int   * __restrict__ row_flag,
++        int mask_skip, unsigned long long * __restrict__ mask_skip_counter,
+         int n_batch, int n_kv, int top_k, int cap, int cap_cols,
+         int t0, int nt, int stream, int nem3,
+         size_t nbq1, size_t nbq2, size_t nbq3,
+@@ -355,6 +356,7 @@ static __global__ void li_topk_filter_kernel(
+     const float2 * q_row = &q_shared[warp][0][0];
+     const float *  w_row = &w_shared[warp][0];
+     int cnt = 0;
++    unsigned long long skipped_local = 0;
+ 
+     for (int start_kv = 0; start_kv < n_kv; start_kv += LI_TOPK_KV_TILE) {
+         for (int i = tid; i < LI_TOPK_KV_TILE * (LI_TOPK_EMBD/4); i += LI_TOPK_THREADS) {
+@@ -372,75 +374,91 @@ static __global__ void li_topk_filter_kernel(
+         __syncthreads();
+         if (valid) {
+             const int kl = lane;
+-            float qk0[LI_TOPK_HEAD] = { 0.0f, 0.0f, 0.0f, 0.0f };
+-            float qk1[LI_TOPK_HEAD] = { 0.0f, 0.0f, 0.0f, 0.0f };
+-#pragma unroll 8
+-            for (int c = 0; c < LI_TOPK_EMBD_H2; ++c) {
+-                const float2 k0 = __half22float2(k_shared[kl][c]);
+-                const float2 k1 = __half22float2(k_shared[kl + LI_TOPK_KEY_LANES][c]);
+-#pragma unroll
+-                for (int h = 0; h < LI_TOPK_HEAD; ++h) {
+-                    const float2 qv = q_row[h*LI_TOPK_EMBD_H2 + c];
+-                    qk0[h] = fmaf(k0.x, qv.x, qk0[h]);
+-                    qk0[h] = fmaf(k0.y, qv.y, qk0[h]);
+-                    qk1[h] = fmaf(k1.x, qv.x, qk1[h]);
+-                    qk1[h] = fmaf(k1.y, qv.y, qk1[h]);
+-                }
+-            }
+             const int i0 = start_kv + kl;
+             const int i1 = start_kv + kl + LI_TOPK_KEY_LANES;
+             const bool v0 = i0 < n_kv;
+             const bool v1 = i1 < n_kv;
+-            float sc0 = 0.0f, sc1 = 0.0f;
++            const float mf0 = v0 ? __half2float(m_row[i0]) : 0.0f;
++            const float mf1 = v1 ? __half2float(m_row[i1]) : 0.0f;
++            const bool act0 = v0 && (!mask_skip || mf0 != -INFINITY);
++            const bool act1 = v1 && (!mask_skip || mf1 != -INFINITY);
++            const int warp_act = !mask_skip || ggml_cuda_any(act0 || act1);
++            if (!warp_act) {
++                if (lane == 0) {
++                    const int tile_keys = (n_kv - start_kv < LI_TOPK_KV_TILE) ? (n_kv - start_kv) : LI_TOPK_KV_TILE;
++                    skipped_local += (unsigned long long) tile_keys;
++                }
++            } else {
++                float qk0[LI_TOPK_HEAD] = { 0.0f, 0.0f, 0.0f, 0.0f };
++                float qk1[LI_TOPK_HEAD] = { 0.0f, 0.0f, 0.0f, 0.0f };
++#pragma unroll 8
++                for (int c = 0; c < LI_TOPK_EMBD_H2; ++c) {
++                    const float2 k0 = __half22float2(k_shared[kl][c]);
++                    const float2 k1 = __half22float2(k_shared[kl + LI_TOPK_KEY_LANES][c]);
+ #pragma unroll
+-            for (int h = 0; h < LI_TOPK_HEAD; ++h) {
+-                sc0 += fmaxf(qk0[h], 0.0f) * w_row[h];
+-                sc1 += fmaxf(qk1[h], 0.0f) * w_row[h];
+-            }
+-            if (v0) sc0 += __half2float(m_row[i0]);
+-            if (v1) sc1 += __half2float(m_row[i1]);
++                    for (int h = 0; h < LI_TOPK_HEAD; ++h) {
++                        const float2 qv = q_row[h*LI_TOPK_EMBD_H2 + c];
++                        qk0[h] = fmaf(k0.x, qv.x, qk0[h]);
++                        qk0[h] = fmaf(k0.y, qv.y, qk0[h]);
++                        qk1[h] = fmaf(k1.x, qv.x, qk1[h]);
++                        qk1[h] = fmaf(k1.y, qv.y, qk1[h]);
++                    }
++                }
++                float sc0 = 0.0f, sc1 = 0.0f;
++#pragma unroll
++                for (int h = 0; h < LI_TOPK_HEAD; ++h) {
++                    sc0 += fmaxf(qk0[h], 0.0f) * w_row[h];
++                    sc1 += fmaxf(qk1[h], 0.0f) * w_row[h];
++                }
++                if (v0) sc0 += mf0;
++                if (v1) sc1 += mf1;
+ 
+-            bool keep0 = false, keep1 = false;
+-            if (v0) {
+-                const uint32_t k0 = li_topk_ordered(sc0);
+-                keep0 = thr_is_neginf ? (k0 > thr) : (k0 >= thr);
+-            }
+-            if (v1) {
+-                const uint32_t k1 = li_topk_ordered(sc1);
+-                keep1 = thr_is_neginf ? (k1 > thr) : (k1 >= thr);
+-            }
++                bool keep0 = false, keep1 = false;
++                if (act0) {
++                    const uint32_t k0 = li_topk_ordered(sc0);
++                    keep0 = thr_is_neginf ? (k0 > thr) : (k0 >= thr);
++                }
++                if (act1) {
++                    const uint32_t k1 = li_topk_ordered(sc1);
++                    keep1 = thr_is_neginf ? (k1 > thr) : (k1 >= thr);
++                }
+ 
+-            // ascending key order: keys 0..31 first, then 32..63
+-            {
+-                const ggml_cuda_thread_mask_t bm = ggml_cuda_ballot(keep0);
+-                const int prefix = ggml_cuda_popc(bm & ((((ggml_cuda_thread_mask_t) 1) << lane) - 1));
+-                const int total  = ggml_cuda_popc(bm);
+-                if (keep0) {
+-                    const int pos = cnt + prefix;
+-                    if (pos < cap) {
+-                        cand_scores[(size_t)row * cap_cols + pos] = sc0;
+-                        cand_idx[(size_t)row * cap_cols + pos] = i0;
++                // ascending key order: keys 0..31 first, then 32..63
++                {
++                    const ggml_cuda_thread_mask_t bm = ggml_cuda_ballot(keep0);
++                    const int prefix = ggml_cuda_popc(bm & ((((ggml_cuda_thread_mask_t) 1) << lane) - 1));
++                    const int total  = ggml_cuda_popc(bm);
++                    if (keep0) {
++                        const int pos = cnt + prefix;
++                        if (pos < cap) {
++                            cand_scores[(size_t)row * cap_cols + pos] = sc0;
++                            cand_idx[(size_t)row * cap_cols + pos] = i0;
++                        }
+                     }
++                    cnt += total;
+                 }
+-                cnt += total;
+-            }
+-            {
+-                const ggml_cuda_thread_mask_t bm = ggml_cuda_ballot(keep1);
+-                const int prefix = ggml_cuda_popc(bm & ((((ggml_cuda_thread_mask_t) 1) << lane) - 1));
+-                const int total  = ggml_cuda_popc(bm);
+-                if (keep1) {
+-                    const int pos = cnt + prefix;
+-                    if (pos < cap) {
+-                        cand_scores[(size_t)row * cap_cols + pos] = sc1;
+-                        cand_idx[(size_t)row * cap_cols + pos] = i1;
++                {
++                    const ggml_cuda_thread_mask_t bm = ggml_cuda_ballot(keep1);
++                    const int prefix = ggml_cuda_popc(bm & ((((ggml_cuda_thread_mask_t) 1) << lane) - 1));
++                    const int total  = ggml_cuda_popc(bm);
++                    if (keep1) {
++                        const int pos = cnt + prefix;
++                        if (pos < cap) {
++                            cand_scores[(size_t)row * cap_cols + pos] = sc1;
++                            cand_idx[(size_t)row * cap_cols + pos] = i1;
++                        }
+                     }
++                    cnt += total;
+                 }
+-                cnt += total;
+             }
+         }
+         __syncthreads();
+     }
+ 
++    if (valid && lane == 0 && mask_skip_counter != nullptr && skipped_local > 0) {
++        atomicAdd(mask_skip_counter, skipped_local);
++    }
++
+     if (valid) {
+         const int flag = (cnt > cap) ? LI_TOPK_FLAG_OVERFLOW :
+                          (thr_is_neginf ? (cnt < top_k ? LI_TOPK_FLAG_SPECIAL : LI_TOPK_FLAG_VALID)
+@@ -704,6 +722,15 @@ static bool li_topk_force_fallback() {
+     return v;
+ }
+ 
++// WIP STEP 6 bit 1: skip scoring keys whose mask is -INFINITY (causally masked).
++static bool li_topk_mask_skip_enabled() {
++    static const bool v = [] {
++        const char * e = getenv("LLAMA_NEMOCHONK_STEP6");
++        return e != nullptr && e[0] != '\0' && (atoi(e) & 2) != 0;
++    }();
++    return v;
++}
++
+ struct li_topk_stats {
+     int64_t rows = 0;
+     int64_t cand_sum = 0;
+@@ -714,6 +741,7 @@ struct li_topk_stats {
+     int64_t overflow = 0;
+     int64_t special = 0;
+     int64_t forced = 0;
++    unsigned long long mask_skipped = 0;
+ };
+ 
+ static void li_topk_census_report(
+@@ -763,14 +791,19 @@ static void li_topk_census_report(
+     GGML_LOG_INFO("indexer-topk census: n_kv=%d n_tokens=%d streams=%d top_k=%d stride=%d n_samp=%d sample_rank=%d "
+             "cap=%d cap_cols=%d stats_available=%d\n",
+             n_kv, n_batch, n_stream, top_k, sample_stride, n_samp, r, cap, cap_cols, (st != nullptr && st->rows > 0) ? 1 : 0);
++    const unsigned long long total_pairs = (unsigned long long) n_kv * (unsigned long long) n_batch * (unsigned long long) n_stream;
++    const unsigned long long skipped_pairs = st ? st->mask_skipped : 0ULL;
++    const double skip_pct = total_pairs > 0 ? 100.0 * double(skipped_pairs) / double(total_pairs) : 0.0;
+     GGML_LOG_INFO("indexer-topk census: rows=%lld cand_mean=%.1f cand_min=%d cand_max=%d valid=%lld underflow=%lld "
+-            "overflow=%lld special=%lld forced=%lld full_score=%.1f MiB candidate_scratch=%.1f MiB avoided=%.1f MiB\n",
++            "overflow=%lld special=%lld forced=%lld full_score=%.1f MiB candidate_scratch=%.1f MiB avoided=%.1f MiB "
++            "mask_skipped=%llu (%.1f%% of key scores)\n",
+             (long long)(st ? st->rows : 0), cm_mean,
+             (st && st->cand_min != INT_MAX) ? st->cand_min : 0, st ? st->cand_max : 0,
+             (long long)(st ? st->valid : 0), (long long)(st ? st->underflow : 0),
+             (long long)(st ? st->overflow : 0), (long long)(st ? st->special : 0),
+             (long long)(st ? st->forced : 0),
+-            full_mib, red_mib, full_mib - red_mib);
++            full_mib, red_mib, full_mib - red_mib,
++            skipped_pairs, skip_pct);
+     (void) dst;
+ }
+ 
+@@ -807,6 +840,7 @@ static void li_topk_launch_typed(ggml_backend_cuda_context & ctx, ggml_tensor *
+     const int max_rows = chunk_t;
+     const bool force_fallback = li_topk_force_fallback();
+     const bool census = li_topk_env_census() != nullptr;
++    const bool mask_skip = li_topk_mask_skip_enabled();
+ 
+     ggml_cuda_pool_alloc<float>    sample_scores_alloc(pool, (size_t)max_rows * n_samp);
+     ggml_cuda_pool_alloc<int>      sample_idx_alloc(pool, (size_t)max_rows * r);
+@@ -816,6 +850,7 @@ static void li_topk_launch_typed(ggml_backend_cuda_context & ctx, ggml_tensor *
+     ggml_cuda_pool_alloc<int>      cand_pos_alloc(pool, (size_t)max_rows * top_k);
+     ggml_cuda_pool_alloc<int>      row_count_alloc(pool, max_rows);
+     ggml_cuda_pool_alloc<int>      row_flag_alloc(pool, max_rows);
++    ggml_cuda_pool_alloc<unsigned long long> mask_skip_alloc(pool, 1);
+ 
+     float    * sample_scores = sample_scores_alloc.get();
+     int      * sample_idx    = sample_idx_alloc.get();
+@@ -825,6 +860,10 @@ static void li_topk_launch_typed(ggml_backend_cuda_context & ctx, ggml_tensor *
+     int      * cand_pos      = cand_pos_alloc.get();
+     int      * row_count     = row_count_alloc.get();
+     int      * row_flag      = row_flag_alloc.get();
++    unsigned long long * mask_skip_counter = census ? mask_skip_alloc.get() : nullptr;
++    if (census) {
++        CUDA_CHECK(cudaMemsetAsync(mask_skip_counter, 0, sizeof(unsigned long long), stream));
++    }
+ 
+     const float * q_d = (const float *) q->data;
+     const char  * k_d = (const char  *) k->data;
+@@ -859,6 +898,7 @@ static void li_topk_launch_typed(ggml_backend_cuda_context & ctx, ggml_tensor *
+ 
+                 li_topk_filter_kernel<TYPE_K><<<tgrid, dim3(32, LI_TOPK_WARPS), 0, stream>>>(
+                         q_d, k_d, w_d, m_d, thr_key, cand_scores, cand_idx, row_count, row_flag,
++                        mask_skip ? 1 : 0, mask_skip_counter,
+                         n_batch, n_kv, top_k, cap, cap_cols, t0, nt, s, nem3,
+                         q->nb[1], q->nb[2], q->nb[3],
+                         k->nb[2], k->nb[3],
+@@ -934,6 +974,12 @@ static void li_topk_launch_typed(ggml_backend_cuda_context & ctx, ggml_tensor *
+         }
+     }
+ 
++    if (census) {
++        unsigned long long h_skip = 0;
++        CUDA_CHECK(cudaMemcpy(&h_skip, mask_skip_counter, sizeof(h_skip), cudaMemcpyDeviceToHost));
++        stats.mask_skipped = h_skip;
++    }
++
+     li_topk_census_report(dst, n_kv, n_batch, n_stream, top_k, n_samp, S, r, cap, cap_cols,
+             max_rows, force_fallback, census ? &stats : nullptr);
+ }
+-- 
+2.56.1
+

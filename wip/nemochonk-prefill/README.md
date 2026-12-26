@@ -4,14 +4,19 @@
 `patches/`, no delivery default is changed, no block is proposed, and no `TODO.md` handle is taken.  This
 directory is the campaign record; `PLAN.md` is the work plan and `HANDOVER.md` is the start-here handover.
 
-**Current state (2026-12-25, after `MEASUREMENTS.md` §14):** WIP branch tip `1f6f8988e` (`build-rocm`
-built); recommended WIP configuration `LLAMA_NEMOCHONK_SPARSE_TOPK=3 LLAMA_NEMOCHONK_INDEXER_TOPK=1
-LLAMA_NEMOCHONK_STEP3=3 LLAMA_NEMOCHONK_MXFP4_EXPERT=3 LLAMA_NEMOCHONK_STEP5=5 LLAMA_NEMOCHONK_STEP6=1`
-(all switch default-off in the delivery).  Shipping-default prefill is **3901 tok/s (median) at 32K,
-3476 at 64K, 2898 at 131K** (+3.9 % / +3.5 % / +3.0 % over STEP6=0 in the same session); the pinned oracle
-arm is 1588 / 1514 / 1398 tok/s.  STEPs 0–5 plus STEP 6 bit 0 (fused routed activation + cross-split Q8_1
-cache) are recorded; remaining STEP 6 overhead (GDP non-matmul, indexer, attention, staging overlap) is the
-main next target — see §14.5 and `HANDOVER.md`.
+**Current state (2026-12-26, after `MEASUREMENTS.md` §16):** rebased onto the r646 delivery tree
+(`v20-9c6a37dab-r646`, base `9c6a37dab`, delivery tip `980a905a3`, tree
+`6cc48f23d5198bdef67a78c743e401f9415978cf`).  WIP branch tip **`24db37467`** (`build-rocm` built);
+recommended WIP configuration `LLAMA_NEMOCHONK_SPARSE_TOPK=3 LLAMA_NEMOCHONK_INDEXER_TOPK=1
+LLAMA_NEMOCHONK_STEP3=3 LLAMA_NEMOCHONK_MXFP4_EXPERT=3 LLAMA_NEMOCHONK_STEP5=5 LLAMA_NEMOCHONK_STEP6=7`
+(all switch default-off in the delivery).  STEP 6 now carries bit 0 (fused routed activation + cross-split
+Q8_1 cache), bit 1 (indexer masked-key skip, exact; 32K filter kernel -12.1 %) and bit 2 (GDN front
+128-thread fold, exact; 32K front kernel -20.0 %).  Clean interleaved 32K shipping-default median is
+**3978.8 tok/s** at STEP6=7 vs **3908.4** at STEP6=1 (**+1.80 %**); 64K/131K are positive-or-neutral within
+run noise.  The r646 KLD base was re-recorded from a clean build and is byte-identical to the r637 base;
+all oracles are green (§15–§16).  Remaining STEP 6 overhead (routed MXFP4 GEMMs, dense hipBLASLt, GDP
+non-matmul, indexer, attention, `hc_write_f32`, staging overlap) is the main next target — see §16 and
+`HANDOVER.md`.
 
 ## Goal
 

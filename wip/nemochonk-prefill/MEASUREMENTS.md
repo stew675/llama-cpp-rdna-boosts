@@ -1575,3 +1575,143 @@ attention 544.0, `nc_gdn_front` 399.2, `gdn_bf16_scan` 306.9 unchanged.  Prompt 
   up-input 0.004 s, norm/convert ~0.48 s, `hc_write_f32` ~0.40 s.
 - **No delivery action taken**: switch default 0, delivery default unchanged, no `TODO` change, no block
   proposed.
+
+## 15. Rebase onto r646 and full re-validation (2026-12-26)
+
+**State before new work.** Delivery `origin/main` moved r637 -> r646 while the campaign was paused:
+release `v20-9c6a37dab-r646`, fork base **`9c6a37dab`** unchanged, fork tip **`980a905a3`**, delivery tree
+**`6cc48f23d5198bdef67a78c743e401f9415978cf`** (base tree `adb5ffc094e0cb394ce5addc6984a266781c65a4`).
+The delivery branch `wip/nemochonk-prefill` was rebased onto `origin/main` (`fc7ccb01`); the only conflict was
+`WORKLOG.md` (upstream had taken `261225.017`..`.038`): all upstream entries were kept and the campaign seed
+entry was renumbered `261225.039`. No delivery patch, `TODO.md`, `AGENTS.md` or default changed; `.gitignore`
+keeps the tools-binary ignore rows. The branch was force-pushed with lease to
+`origin/wip/nemochonk-prefill` (only that branch).
+
+In `~/llama.cpp`, the new delivery tree was rebuilt with `scripts/apply-all.sh` (strict `git am`): applied tip
+`980a905a3`, tree `6cc48f23d5198bdef67a78c743e401f9415978cf` == `release.json`. The campaign 0001-0009 were then
+re-applied with `git am -3` on a fresh local `wip/nemochonk-prefill` branch cut from that tree. 0001 needed one
+manual resolution in `ggml/src/ggml-cuda/fattn-mma-f16.cuh` because r644 changed the derived mask to a
+per-sequence `derived.for_sequence(...)` and added the packed-block argument: the resolution keeps both
+`derived_seq` and STEP 1B's `membership_tile`, passes `derived_seq` to every process_tile call and appends
+`1, membership_tile`. Rebased commits: `c7395fa99` (STEP 1), `46aaca953` (STEP 2), `fbe6cf9c5` (STEP 3),
+`d58864d2a` (STEP 4), `0a71c1f85` (STEP 4b), `9022cbacd` (STEP 5 bit0), `a2cbdaf58` (STEP 5 bit1),
+`b7faaf4dd` (STEP 5 bit2), `ecac4b895` (STEP 6 bit0); tip tree
+`3a5ab6e857e6b914a52d409266abec075a4319e3`. `~/bin/build-llama-rocm`'s `all` target stops only on the known
+`tests/test-backend-ops/common.h: GGML_OP_COUNT == 110` static assert (STEP 2 op makes it 111); the required
+targets (`ggml llama-cli llama-bench llama-perplexity test-recurrent-state-depth`) built rc 0.
+
+**KLD base re-recorded on r646.** The old 32K base (`build=795825b6c`) was kept as
+`~/.cache/rdna-boosts/nemochonk-prefill/kld-32768-ub8192-r637.kld{,.meta}`. A clean checkout of `rdna-boosts`
+at `980a905a3` was built and `gate-prefill-logits.sh --record --ctx 32768 --chunks 1 --ub 8192 --kv q8_0
+--pin "MOE_EXPERT_HEATMAP=load,ROCBLAS_USE_HIPBLASLT=0" --extra "-ncmoe 40 --host-experts auto"` wrote the new
+base (`build=980a905a3`, base PPL **6.2072**, sha256
+`41d8b4ac9231006edc76a7c10c961f21cca0d9de8828d68296d3d496a2ee9ada`; `step6-r646-kld-base-record.log`). That hash
+is byte-identical to the r637 base, so the r646 delivery default is logit-identical on this point; the candidate
+gate with STEP6=1 read **0.000570 / 98.968 % PASS** (`step6-r646-kld-32768-gate.log`; logits 8K/32K vs the
+existing STEP 6 dumps also read `0.000000 / True / 0.000000`).
+
+**Re-validated oracles on the rebased STEP6=1 build (all green):**
+- Pinned 8K text **`117 chars sha=77e8cc853f26`** (`step6-r646-8k-text-pin.log`); production-default 8K text
+  **`110 chars sha=c9756d944848`** (`step6-r646-8k-text-prod.log`).
+- Final-token logits vs `step6-logits-{8192,32768}.bin`: both `mean_KLD=0.000000 same_top1=True maxabs=0.000000`
+  (`step6-r646-logits-{8192,32768}.{bin,log,cmp}`).
+- 32K KLD gate **0.000570 / 98.968 % PASS**, GPU journal clean.
+- MTP 8K plain `--spec-type none` and `draft-mtp` both `117 chars sha=77e8cc853f26`
+  (`step6-r646-mtp-8k-{none,draft}.log`).
+- `test-recurrent-state-depth` **PASS: total failures = 0** (`step6-r646-rs-depth-model.log`).
+- STEP 6 census 8K (`STEP6_CENSUS=1`, `-lv 4`): `producers=28 consumers=28 pending=0 written=10075.1 MiB
+  buf=359.8 MiB (quantiser kernels skipped=28)` (`step6-r646-8k-census.log`).
+- 299K pinned (`-c 300032 -ub 8192`, `-lv 4`): startup **8995.39 MiB**, final `arena_resident` **18222.9 MiB**
+  > 8225.3 MiB floor, prompt eval **1100.5 tok/s** (`step6-r646-299k-lv4-pin.log`).
+- 32K shipping-default profile (`profiles/32k-prod-step6-xsplit-r646/`, `prompt-32768.txt`, rocprofv3):
+  total kernel **7891.1 ms**, 19492 dispatches; `li_topk_filter_kernel` 726.9, `nc_gdn_front_kernel` 396.1,
+  `mmb_routed_exact` variants 1403.6, `flash_attn_ext_f16` 528.2, `hc_write_f32<3>` 401.4,
+  `mmb_ffn_act_q8_1` 364.1, `gdn_bf16_scan_cuda` 305.0, `gdn_conv_direct` 253.1, `gdn_bf16_kkt` 171.6.
+- Shipping-default baseline (STEP6=1, `llama-bench -b 8192 -ub 8192`): 8K **4224.53**; 32K **3917.43**
+  (second run 3816.84, noisy); 64K **3491.51 / 3406.63**; 131K **2849.95** tok/s
+  (`step6-r646-bench-*.log`). The box is ~1-3 % noisier than the r637 session; judge deltas only from
+  interleaved pairs in one stretch.
+
+### 15.1 Rebase findings
+
+- The r646 delivery changes did not move arithmetic on this model at the 32K KLD point (new base byte-identical
+  to the r637 base) and did not move the text anchors or 8K/32K logits.
+- 0001 remains the only patch needing a semantic merge against r644; the merged membership form builds and its
+  oracles are exact.
+- **No delivery action taken**: switches remain default 0; delivery default unchanged; no TODO/block change.
+
+## 16. STEP 6 bits 1 and 2 — indexer masked-key skip + GDN front 128-thread fold (2026-12-26)
+
+**Status:** WIP only, both default-off behind new bits of the existing `LLAMA_NEMOCHONK_STEP6` switch; nothing
+in delivery `patches/`, no delivery default change, no `TODO.md` change, no block proposed.  Recommended WIP
+configuration is now `LLAMA_NEMOCHONK_STEP6=7` (bit0 routed activation + Q8_1 xsplit cache, bit1 indexer masked-key
+skip, bit2 GDN front 128-thread form).  New commits and backups:
+- `8e400c4fa` -> `patches/0010-step6-indexer-mask-skip.patch`: **STEP6 bit 1** (`& 2`),
+  `ggml/src/ggml-cuda/lightning-indexer-topk.cu`.  In `li_topk_filter_kernel` the 64-key tile's mask values are
+  read before the dot product; a warp whose row has every key in the tile at `-INFINITY` skips the entire
+  4-head dot/activation/ballot work for that tile.  Exact because a masked key's score is `-INFINITY` and it is
+  never kept (the `LI_TOPK_FLAG_SPECIAL` fill still selects the lowest-column `-inf` keys from the mask).  Under
+  `LLAMA_NEMOCHONK_INDEXER_TOPK_CENSUS=1` a per-warp device counter reports `mask_skipped=<keys> (<pct> of key
+  scores)` in the census line; no syncs/counters are active on timing arms (`mask_skip_counter` is null unless
+  census is on).
+- `24db37467` -> `patches/0011-step6-gdn-front-128t.patch`: **STEP6 bit 2** (`& 4`),
+  `ggml/src/ggml-cuda/unary.cu`.  `nc_gdn_front_kernel` is templated on block size; when `ncols == 128` and
+  `nh*r <= 128` the fold launches **128 threads instead of 256** (all columns active; the 256-thread form left
+  warps 4..7 on the zero sentinel).  The 128-thread `block_reduce<SUM,128>` sums the same four warp sums in the
+  same order, so the result is bit-identical.  `LLAMA_NEMOCHONK_STEP6_CENSUS=1` prints
+  `NEMOCHONK_STEP6 gdn_front_b128 nt=... heads=24 steps=3 ncols=128 nthreads=128` when the path runs.
+- `patches/nemochonk-prefill-step1-6-net.patch` is now the r646-base net diff `980a905a3..24db37467`; the r637
+  net diff is preserved as `nemochonk-prefill-step1-6-r637-net.patch`.  `0001`-`0011` verified to apply strictly
+  and sequentially on `980a905a3` and reproduce tip tree
+  **`db4574c98ab8b6db8a651c228ff0b2e2945f186a`**.
+
+**Census / non-vacuity.** 8K pinned, `STEP6=7`, `STEP6_CENSUS=1`, `INDEXER_TOPK_CENSUS=1`, `-lv 4`
+(`results/step6b12-8k-census.log`):
+- `indexer-topk census: ... mask_skipped=35273984 (51.0% of key scores)` on the first 8188-token chunk (32K
+  chunks: 49.6 / 24.8 / 16.5 / 13.0 %, ~20 % of all key scores at 32K); 8K second 4-token chunk 768 (2.3 %).
+- `NEMOCHONK_STEP6 gdn_front_b128 nt=2 heads=24 steps=3 ncols=128 nthreads=128`.
+- `NEMOCHONK_STEP6_CENSUS dev=0 mode=7 act_q8_xsplit=1 producers=28 consumers=28 pending=0 written=10075.1 MiB
+  buf=359.8 MiB (quantiser kernels skipped=28)`.
+The 32K profile (`profiles/32k-prod-step6b12-r646/`) confirms the 128-thread kernel on the 8192-token chunks
+(`nc_gdn_front_kernel<128>`, Workgroup_Size_X 128).
+
+**Oracles (STEP6=7, all green):**
+- Pinned 8K text **`117 chars sha=77e8cc853f26`** (`step6b2-8k-text-pin.log`); production-default 8K
+  **`110 chars sha=c9756d944848`** (`step6b2-8k-text-prod.log`).
+- 8K/32K logits vs the r646 base dumps: both `mean_KLD=0.000000 same_top1=True maxabs=0.000000`
+  (`step6b2-logits-{8192,32768}.cmp`).
+- 32K prefill-logit KLD gate against the re-recorded r646 base: **0.000570 / 98.968 % PASS**, GPU journal
+  clean (`step6-r646-kld-32768-gate-s67.log`).
+- MTP 8K plain and `draft-mtp` both `117 chars sha=77e8cc853f26`
+  (`step6b12-mtp-8k-{none,draft}.log`); `test-recurrent-state-depth` **PASS: total failures = 0**
+  (`step6b12-rs-depth-model.log`).
+- 299K pinned: reserve **8995.39 MiB** unchanged, `arena_resident` **18222.9 MiB** > 8225.3 MiB floor, prompt
+  eval **1104.5 tok/s** (`step6b12-299k-lv4-pin.log`).
+
+**Performance (shipping default, hipBLASLt enabled, `-b 8192 -ub 8192`).**
+- 32K clean 4-pair interleaved (order alternated 7/1, 1/7, 7/1, 1/7; r=2, logs
+  `step6b12-bench2-pp32768-prod-s6{1,7}-e*.log`): STEP6=1 `3909.20 / 3907.66 / 3914.06 / 3907.44` (median
+  **3908.4**); STEP6=7 `3990.95 / 3981.61 / 3871.79 / 3975.92` (median **3978.8**, **+1.80 %**; one low repeat).
+  The isolated component pairs earlier in the session: STEP6=1 -> 3 median 3913.9 -> 3949.1 (+0.90 %);
+  STEP6=3 -> 7 median 3965.8 -> 3984.1 (+0.46 %).
+- 8K 2 pairs: STEP6=1 `4110.01 / 4232.23`, STEP6=7 `4315.10 / 4316.51` (median +3.5 %, but the first arm looks
+  clock-ramped; r646 baseline 4224.53); 64K 3 pairs: STEP6=1 `3487.49 / 3497.81 / 3488.48` (median 3488.5) vs
+  STEP6=7 `3560.69 / 3575.39 / 3482.94` (median 3560.7, +2.1 % but the reversed pair is a tie 3488 vs 3483);
+  131K 2 pairs: STEP6=1 `2912.75 / 2908.50` vs STEP6=7 `2899.93 / 2953.45` (median +0.55 %, within noise).  Only
+  the 32K 4-pair result is clean; treat 64K/131K as positive-or-neutral within run variance.
+- 32K profile (`profiles/32k-prod-step6b12-r646/`): total kernel **7822.7 ms** (vs 7891.1 r646 STEP6=1
+  profile); `li_topk_filter_kernel` **726.9 -> 638.6 ms (-88.3 ms, -12.1 %)**, `nc_gdn_front_kernel`
+  **396.1 -> 316.9 ms (-79.2 ms, -20.0 %)**.  Routed exact GEMMs in that trace sum 1475 ms (vs 1404; staging
+  variance) and the prompt-eval footer is 3523.5 tok/s (single profile run).
+
+**Findings / next points.**
+- Both bits are exact and cheap; the indexer bit is the bigger single kernel removal (~2 % of the 32K kernel
+  sum) and the front 128-thread form removes 20 % of `nc_gdn_front` with no arithmetic change.  Combined clean
+  32K win **+1.80 %**.
+- The remaining front-fold zero-pad write traffic (q step zeros, v column zeros) is NOT safe to elide without
+  also changing the sequential GDN tail/decode path, which still reads the padded width; it was not attempted.
+- Profile after the change still ranks routed MXFP4 GEMMs (~1.48 s), dense hipBLASLt (~1.4 s), GDP non-matmul
+  (`front` 0.32 s + `conv` 0.25 s + `scan` 0.31 s + `kkt` 0.17 s), indexer (`filter` 0.64 s + radix ~0.1 s),
+  attention 0.53 s, `hc_write_f32` 0.39 s, norm/convert ~0.48 s.  The next candidates are attention parity with
+  the union list, scan occupancy, and staging/split-B overlap.
+- **No delivery action taken**: all switches default 0; delivery default unchanged; no TODO/block change.
