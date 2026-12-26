@@ -1273,3 +1273,175 @@ share under the pin, not separated per tensor in the trace).
 - **Recommended WIP configuration now:** `LLAMA_NEMOCHONK_SPARSE_TOPK=3
 LLAMA_NEMOCHONK_INDEXER_TOPK=1 LLAMA_NEMOCHONK_STEP3=3 LLAMA_NEMOCHONK_MXFP4_EXPERT=3
 LLAMA_NEMOCHONK_STEP5=1` (STEP5 bit 0 on; all switches default off in the delivery).
+
+## 13. STEP 5b/5c — rectangular scan, qkv direct-store fusion, and shipping-default re-assessment (2026-12-25)
+
+**Status:** WIP only; nothing in `patches/`, no delivery default or `TODO.md` change, no block proposed.
+`~/llama.cpp` branch `wip/nemochonk-prefill` is at `318b72de4`, on top of `b6a8609e1`:
+- `20c0c0d3d` — STEP 5 bit 1: rectangular GDN scan (`LLAMA_NEMOCHONK_STEP5 & 2`), exact but
+  **perf-neutral/refuted** at 32K pinned (the padded scan block ran in parallel on idle CUs, so removing
+  it does not shorten the per-block sequential chunk loop).
+- `318b72de4` — STEP 5 bit 2: q|k|v direct-store through the two CONCAT nodes
+  (`LLAMA_NEMOCHONK_STEP5 & 4`), bit-identical and a real win: **+4.2 % 32K, +3.6 % 64K, +3.2 % 131K
+  shipping default** (pinned +1.7 % / +1.5 % / +1.3 %).
+
+**Recommended WIP configuration:** `LLAMA_NEMOCHONK_SPARSE_TOPK=3 LLAMA_NEMOCHONK_INDEXER_TOPK=1
+LLAMA_NEMOCHONK_STEP3=3 LLAMA_NEMOCHONK_MXFP4_EXPERT=3 LLAMA_NEMOCHONK_STEP5=5` (bits 0+2; bit 1
+omitted as neutral).  All switches remain default off in the delivery.  Backups:
+`patches/0007-step5-rect-scan.patch`, `patches/0008-step5-qkv-direct-store.patch`,
+`patches/nemochonk-prefill-step1-5c-net.patch` (`795825b6c..318b72de4`).
+
+### 13.1 Re-assessment: shipping default (hipBLASLt) vs the determinism pin
+
+The pin (`ROCBLAS_USE_HIPBLASLT=0 MOE_EXPERT_HEATMAP=load`) is the oracle harness (deterministic text,
+exact logits dumps, KLD base, MTP and rollback), but it forces the exact-order FP32-FMA dense BF16
+path (~16.8 TFLOP/s) that is 62.8 % of pinned kernel time.  The shipping default uses hipBLASLt and
+is the right headline arm.  Fresh-process shipping-default measurements on the WIP tree
+(`llama-bench -p P -n 0 -ngl 99 -ncmoe 40 --host-experts auto -fa on -ctk q8_0 -ctv q8_0 -b 8192
+-ub 8192 -r 1 -o md`, no `ROCBLAS_USE_HIPBLASLT` pin; logs `results/step5b-prod-*.log`,
+`results/step5c-qkd-pp*-prod-*.log`):
+
+| arm | 32K | 64K | 131K |
+|---|---:|---:|---:|
+| STEP 0 production baseline (no WIP) | 2936.17 | — | 1867.92 |
+| WIP (STEP5=3, before bit 2) | **3520.9** (3 repeats: 3520.87/3523.05/3517.01) | 3169.56 | 2678.05 |
+| WIP + qkv direct store (STEP5=5) | **3668.2** (3 repeats: 3668.23/3670.63/3665.08) | **3282.26** | **2763.68** |
+| delta from qkv direct store | **+4.19 %** | **+3.56 %** | **+3.20 %** |
+
+So 32K shipping default is ~3668 tok/s (+25 % over the STEP 0 baseline) and 131K ~2764 (+48 %),
+not the pinned ~1588.  Shipping-default 32K kernel profile (`rocprofv3`, prompt-32768, WIP config):
+`~/.cache/rdna-boosts/nemochonk-prefill/profiles/32k-prod-step5b-wip/` (8.828 s kernel, before bit 2)
+and `profiles/32k-prod-step5c-qkv/` (8.545 s, after bit 2):
+
+| bucket (32K production default, STEP5=5) | ms | % of 8.545 s |
+|---|---:|---:|
+| routed MXFP4/MoE (`mmb_routed_exact`, quant-act, MoE kernels) | 1964.6 | 23.0 |
+| dense hipBLASLt (`Cijk_…`, incl. ~870 ms GDP 6 projections) | 1654.7 | 19.4 |
+| GDP front fold + conv + scan + kkt | 1158.5 | 13.6 |
+| indexer (`li_topk_*`) | 826.0 | 9.7 |
+| `ffn_act_f32_kernel` | 631.5 | 7.4 |
+| attention FA | 578.2 | 6.8 |
+| norm/convert/RMS misc | 481.0 | 5.6 |
+| `hc_write_f32<3>` | 398.5 | 4.7 |
+| other | 777.8 | 9.1 |
+| `concat_cont` (remaining small concats) | 37.9 | 0.4 |
+| host-expert staging | 36.1 | 0.4 |
+
+The qkv fusion reduced `concat_cont` from 437.6 ms to 37.9 ms (total kernel 8827.6 -> 8544.9 ms) and
+removed the large `q|k|v` copy kernels.  Biggest remaining shipping-default items are the routed MXFP4
+path (23 %), dense hipBLASLt (19 %, mostly not GDP: the six GDP projections are ~0.87 s = ~10 % of
+total), GDP non-matmul (13.6 %), indexer (9.7 %), `ffn_act_f32` (7.4 %) and attention (6.8 %).
+
+### 13.2 Six GDP input projections: per-shape time and stacked-GEMM refutation
+
+At 32K, the six projections are `attn_q` (wq M=3072 K=3072), `attn_k` (wk M=9216 K=3072),
+`attn_v` (wv M=4608 K=3072), `attn_gate` (wg M=1536 K=3072), `ssm_alpha` (M=24 K=3072) and
+`ssm_beta` (M=72 K=3072), 4 ubatches x 32 GDP layers.  Per-shape time decomposed from the two 32K
+traces (grid x/y + kernel variant identify M/T; kernel time is linear in M*K):
+
+| projection | shape (M x K) | pinned ms (32K) | production default ms (32K) |
+|---|---:|---:|---:|
+| wq (`attn_q`) | 3072 x 3072 | 1181.6 | ~155 |
+| wk (`attn_k`) | 9216 x 3072 | 3544.6 | 421.3 |
+| wv (`attn_v`) | 4608 x 3072 | 1762.6 | 210.0 |
+| wg (`attn_gate`) | 1536 x 3072 | 593.9 | 77.6 |
+| ssm_alpha | 24 x 3072 (gsu3) | 43.6 | ~0.4 (in M<=128 grid) |
+| ssm_beta | 72 x 3072 | 59.9 | ~8.8 (in M<=128 grid) |
+| **sum (incl. alpha/beta)** | | **7186 ms (34.7 % of pinned kernel)** | **~873 ms (9.9 % of prod kernel)** |
+
+All three large BF16 shapes run at the same ~16.75 TFLOP/s in the pinned exact kernel (e.g. wk
+464 GFLOP / 27.69 ms) and at hipBLASLt tensor-core rate in production.  A simple stacked six-projection
+GEMM is **refuted as a lever**: the concatenated M=18528 matrix has the same total FLOPs, the same
+tile count (sum ceil(M_i/64) = 291 vs ceil(18528/64) = 290) and the same weight/activation traffic in
+the pinned exact kernel and in hipBLASLt, so it saves only 5 launches/layer (~640 launches at 32K, a
+few ms).  The small projections are only ~9 ms in production.  Not implemented; no win to gate.
+
+### 13.3 STEP 5 bit 1 — rectangular GDN scan (implemented, exact, perf-neutral)
+
+`src/models/nemochonk.cpp` writes the real value width `v=64` into GATED_DELTA_NET op param 3 when
+bit 1 is set; `gated_delta_net.cu` passes it to `ggml_cuda_op_gated_delta_net_chunked_bf16`, whose scan
+launch uses `v_valid=64` (1 v-block instead of 2) and zeroes the padded state rows `[64,128)` so the
+square state copy is unchanged.  `LLAMA_NEMOCHONK_STEP5_CENSUS=1` prints
+`NEMOCHONK_STEP5 gdn_rect_scan nv=64 Sv=128 scan_blocks=1 padded_blocks=2` (census log
+`results/step5b-rect-8k-census.log`).
+
+**Oracles (STEP5=3 vs STEP5=1, pinned):** 8K text `117 chars sha=77e8cc853f26`
+(`results/step5b-rect-8k-text.log`); 8K/32K logits `mean_KLD=0.000000 same_top1=True maxabs=0.000000`
+vs `step5-logits-*` (`step5b-logits-{8192,32768}.bin`).
+
+**Performance at 32K pinned** (`llama-bench -p 32768 ... -r 1 -o md`, logs
+`results/step5b-rect-pp32768-s5*.log`): STEP5=1 (fold) 1560.64; STEP5=2 (rect scan only) 1546.16
+(= baseline 1546.15); STEP5=3 (both) 1563.01.  Removing the padded scan block does not shorten the
+kernel because the remaining per-block chunk loop is unchanged and both blocks ran concurrently on
+idle CUs — measured refuted, kept default off for reference.  No delivery action.
+
+### 13.4 STEP 5 bit 2 — q|k|v direct-store concat fusion (implemented, exact, win)
+
+`build_gdp` builds `concat(concat(wq, wk), wv)` with two `CONCAT` nodes.  The graph matcher in
+`ggml-cuda-try-fuse.cu` recognizes the BF16 three-projection chain (same F32 activation, M multiples
+of 64, T > 64, consecutive CONCAT nodes, single-use outputs, no C2 overlap with activation/weights)
+and records, for each projection, the destination pointer/row offset and leading dimension in the
+concatenated layout.  The two `CONCAT` nodes are skipped (return 1 at the first — they are verified
+consecutive), and each GEMM writes straight into the concat tensor:
+- `mm.cu` cublas path (shipping default): uses the override pointer and `ldc = concat rows` on the
+direct-F32 BF16 hipBLASLt path;
+- `mmb.cu` exact-order BF16 kernel (pinned): the kernel takes a `dld` leading-dimension argument and
+  writes `D[t*dld + m]`.
+Rows keep their own dot product and accumulation order, so the result is the exact concat output.
+New switch bit `LLAMA_NEMOCHONK_STEP5 & 4`; census `LLAMA_NEMOCHONK_STEP5_CENSUS=1`
+(`NEMOCHONK_STEP5 qkv_direct_store M=3072,9216,4608 dst_rows=16896 tokens=8188`, logs
+`results/step5c-qkvdirect-8k-census.log` pinned and `step5c-qkvdirect-8k-census-prod.log` production).
+
+**Oracles (STEP5=5):**
+- Pinned 8K text: `117 chars sha=77e8cc853f26` (`results/step5c-qkvdirect-8k-text-pin.log`);
+  production-default 8K text with bit 2 off/on: both `110 chars sha=c9756d944848`
+  (`step5c-qkvdirect-8k-text-prod-s5{3,7}.log`).
+- Pinned logits vs STEP 5 bit-0 dumps: 8K/32K `mean_KLD=0.000000 same_top1=True maxabs=0.000000`
+  (`results/step5c-logits-{8192,32768}.bin`).
+- 32K prefill-logit KLD gate (`kld-32768-ub8192.kld`): **mean KLD 0.000570, same-top-p 98.968 %
+  PASS**, GPU faults clean (`results/step5c-kld-32768-gate.log`).
+- MTP 8K plain `--spec-type none` and `draft-mtp` (`--spec-draft-n-max 3 --spec-draft-p-min 0.05`):
+  both `117 chars sha=77e8cc853f26` (`step5c-mtp-8k-{none,draft}.log`).
+- `test-recurrent-state-depth` (model, `-ngl 99 -ncmoe 40 --host-experts auto -fa on -ctk q8_0
+  -ctv q8_0 -b 8192 -ub 8192 -c 4096`): **PASS: total failures = 0**
+  (`results/step5c-rs-depth-model.log`).
+- 299K (`llama-cli -f prompt-299008.txt -n 0 -c 300032 -ub 8192 -lv 4`, pinned, STEP5=5):
+  `results/step5c-299k-lv4-pin.log` — prompt eval **1072.3 tok/s** (within run noise of 1074.54),
+  startup reserve **8995.39 MiB** unchanged, startup arena **11959.5 MiB**, final
+  `GPU arena_resident` **18076.3 MiB** > 8225.3 MiB floor, `prefill fills: host_copies=1690752.0 MiB`.
+
+**Performance** (`llama-bench -p P -n 0 ... -b 8192 -ub 8192 -r 1 -o md`):
+
+| arm | 32K | 64K | 131K |
+|---|---:|---:|---:|
+| pinned, STEP5=1 (bit 0 only) | 1561.15 | 1492.30 (STEP 5 record) | 1379.90 (STEP 5 record) |
+| pinned, STEP5=5 (bits 0+2) | **1588.18** (+1.73 %) | **1514.03** (+1.46 %) | **1398.42** (+1.34 %) |
+| shipping default, STEP5=3 (bits 0+1) | 3520.9 (3 repeats) | 3169.56 | 2678.05 |
+| shipping default, STEP5=5 (bits 0+2) | **3668.2** (+4.19 %) | **3282.26** (+3.56 %) | **2763.68** (+3.20 %) |
+
+Logs: `results/step5c-qkv-pp32768-*.log`, `results/step5c-qkd-pp{65536,131072}-{prod,pin}-*.log`;
+post-fusion 32K shipping-default trace `profiles/32k-prod-step5c-qkv/` confirms `concat_cont` dropped
+from 437.6 ms to 37.9 ms and total kernel time 8827.6 -> 8544.9 ms.
+
+### 13.5 Findings / open points
+
+- **Shipping-default headline is now the right measure.**  The pin stays the oracle harness, but perf
+decisions (and future STEP 5/6 work) should be judged on hipBLASLt default; the pinned dense-exact
+share made GDP projections look 3.5x more important than they are in production.
+- **qkv direct-store is a clean exact +3-4 % shipping-default win** (and +1.3-1.7 % pinned) with no
+memory delta: it removes the two `CONCAT` copy kernels (q/k/v row copies) without changing GEMM
+kernels or numerics.  All oracles green.
+- **Rectangular scan is refuted at model level** (exact but neutral); the padded scan block was free in
+wall time because it ran in parallel on idle CUs.  Kept as default-off bit 1 for reference.
+- **Stacked six-projection GEMM is refuted** as a simple lever (same FLOPs/tiles/traffic, tiny launch
+saving; small-M projections ~9 ms production).  A shared-activation multi-weight kernel would be a
+larger design, not a stacked GEMM.
+- **Next biggest fish in shipping default (32K, 8.545 s kernel):** routed MXFP4/MoE 1.96 s (23 %),
+dense hipBLASLt 1.65 s (19 %, incl. ~0.87 s GDP projections), GDP front/conv/scan/kkt 1.16 s
+(13.6 %, mostly `nc_gdn_front` 0.40 s + scan 0.31 s + conv 0.25 s + kkt 0.17 s), indexer 0.83 s
+(9.7 %), `ffn_act_f32` 0.63 s (7.4 %), attention 0.58 s (6.8 %), norm/convert 0.48 s (5.6 %),
+`hc_write_f32` 0.40 s (4.7 %).  The 32K target of 5000 tok/s needs ~2.4 s removed; the next
+candidates are the routed MXFP4 path / activation-quant fusion, `ffn_act_f32` traffic, and the
+front-fold/conv kernels rather than more pinned dense work.
+- **No delivery action taken**: switches default 0, delivery default unchanged, no `TODO` change, no
+block proposed.
