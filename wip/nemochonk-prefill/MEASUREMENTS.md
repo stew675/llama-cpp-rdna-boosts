@@ -2231,7 +2231,12 @@ INDEXER_TOPK_CENSUS=1 SPARSE_TOPK_CENSUS=1 STEP5_CENSUS=1`, `-lv 4`
   **ROCm_Host 491.09 MiB** unchanged; final `arena_resident` **17473.9 MiB** > 8225.3 MiB floor
   (§20 17524.9); prompt eval **1228.9 tok/s** (vs §20 1216.4, baseline 1116.79 = **+10.0 %**).
 - Decode unaffected (`llama-bench -p 0 -n 32 -ub 512 -r 2`, shipping default): `STEP6=4095` 38.12 vs
-  `8191` 38.49 t/s (noise).
+  `8191` 38.49 t/s (noise).  Follow-up with `-p 0 -n 1024 -ub 512 -r 1`, shipping default, 2
+  interleaved runs per arm (results/step21-decode1024-*.log): no WIP switches 46.93/46.79 (median
+  46.86), `STEP6=4095` 46.94/47.03 (46.99), `STEP6=8191` 47.04/47.04 (47.04) t/s -- all within 0.4 %
+  (run spread), no decode regression.  Structurally bit 12 cannot touch decode: the matcher requires
+  `T > 16` (decode T=1 and MTP verify T=2..4 decline to the unchanged `gdn_conv_direct` +
+  `nc_gdn_front` path), and the graph_optimize alloc-dep helper returns nullptr for `T <= 16`.
 
 **Kernel profiles at 32K shipping default (paired, same binary, rocprofv3 `--kernel-trace`,
 `prompt-32768.txt`, `~/.cache/rdna-boosts/nemochonk-prefill/profiles/`):**
