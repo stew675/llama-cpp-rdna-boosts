@@ -16,6 +16,53 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261225.031 (r644) -- PR #648 integrated (blocks `0000` + `0004` + `0007` + `0012`): V3 derived KQ mask for non-unified multi-stream KV caches; release `v20-9c6a37dab-r644` prepared
+
+**Assessment (contributor PR #648, `@zhq445078388`, base r635).**  Sound, exact mechanism: non-unified
+multi-stream KV caches (`-np > 1` without `--kv-unified`) previously forced V3 derived KQ masks off
+(`n_stream == 1`), keeping the dense `n_kv x n_tps` F16 kq mask in the compute reserve (e.g. the
+submission's 131K `-np 2` 712.87 -> 431.84 MiB on gfx1201).  The PR derives one compact
+`cell_pos`/`tok_lo`/`tok_hi` descriptor per stream, selects it in the MMA/tile FA kernels with
+`kq_derived_t::for_sequence()` and a per-stream kq-block bitmap, and gates the predicate on the active
+contiguous `sinfo` stream range matching `get_n_stream()`, equal tokens per stream with `n_tps > 8`,
+one sequence per stream in increasing stream order and degenerate 2-D ext.  `LLAMA_KQ_MASK_DERIVED_MULTISTREAM`
+(default ON, `=0` kill switch) restores the old gate everywhere; the `DENSE_ONLY` causal adjustment
+matches the packed fill.  The submission's Windows R9700 arms remain theirs.
+
+**Adaptations / placement.**  Combined with r640 PR #644's derived-bitmap reuse (the PR was cut on
+r635): the reuse key now carries `n_streams`/`n_d_streams` and the total per-stream word count; the
+FA launch uses grid `(n_blocks, n_streams, 1)` and a per-stream kernel bitmap.  Folded by layer/line
+ownership into existing blocks `0000` (FA kernel/header/inline predicate helper), `0004` (reuse
+state/function, GQA-6 fold, RDNA4 prefill guard), `0007` (`ggml_flash_attn_ext_add_kq_derived`
+stream-dimension asserts) and `0012` (llama-kv-mask predicate/fill, graph/context/resolve wiring,
+standalone host test + CMake entry); no block added, renumbered or retired.  Registered
+`tests/test-kq-derived-multistream.cpp` in `tests/CMakeLists.txt` (closing the submission's `F-6`);
+kept `F-1` small `n_tps <= 8` slack fallback, `F-2` pre-existing DSpark/DFlash `block_uniform` SWA
+gap (draft-quality only) and `F-4` 1D CPU derived reference as documented limitations.  Added gate
+**89** `scripts/gate-kq-mask-derived-multistream.sh`, `DIAGNOSTIC.md` §8 row, numeric register row
+`r644-kq-derived-multistream`, `CONTRIBUTORS.md` (`@zhq445078388`, PR #648, `register`), benchmark
+record `benchmarks/2026-12-25-pr648-kq-derived-multistream.md`, archived submission
+`archive/work/pr-648-kq-mask-derived-multistream-r635/` (`RESOLUTION.md`), `patches/README.md` 261225.031
+and `INVARIANTS.md` r644.
+
+**Validation (tree `9fb31398b55bbca427550f899860226bde93f4b8`, derived tip `a20a3e4ed`, release
+`v20-9c6a37dab-r644`).**  `scripts/validate-set.sh` PASS (strict 21/21 fresh-tarball apply, tree match,
+checksums/counts, closure 9 within ratchet 32, syntax 74 within 76, rung 0 unexplained / 3 new, hub churn
+code-only on `common-context.cuh`/`fattn-common.cuh`/`fattn-mma-f16.cuh`, Windows/macro-brace/system-header/
+hygiene clean, numeric register 32 rows, credit 235 rows / 0 debt); whole-set `all` build rc 0 on
+gfx1201 / ROCm 10.2; `gate-prefill-logits.sh --record --ab "LLAMA_KQ_MASK_DERIVED_MULTISTREAM=0"
+--model Qwen3.5-4B-Q8_0 --ctx 128 --chunks 4 --ub 128 --extra "-np 2"` **-0.000001 / 100.000 %**
+(base PPL 11.0015); canonical `gate-prefill-logits.sh` **0.000000 / 100.000 %** (base PPL unchanged);
+`test-backend-ops -o FLASH_ATTN_EXT` **8047/8047 PASS** and `-p derived=1` PASS; gate **89** **PASS**
+(host oracle + falsify; server `-np 2 --no-kv-unified -c 4096 -ub 512` default resolves multi-stream
+derived, kill switch logs the old multi-stream disable, ROCm0 compute buffer **56.16 vs 58.34 MiB**, two
+concurrent same-seed greedy completions byte-identical, GPU journal clean); gate **85** **PASS** on
+gfx1201 (derived reuse census `FA_KQ_DERIVED_CENSUS calls=8 built=1 reused=7` with reuse key extended,
+kill switch declines every call, `MUL_MAT q4_K` and derived `FLASH_ATTN_EXT` op matrix both arms, width
+probe identical hashes, DFlash `9c7d38614880` identical); `check-shlib-symbols.sh` 16/16 PASS;
+`check-gen-docs.sh` PASS; `check-offline-tests.sh` PASS (4 environment-exempt); `check-credit.sh` PASS;
+coherence Qwen3.5-4B Q8_0 1-GPU and 3-GPU `-sm tensor` `100 chars sha=1c5d32ac537d`.
+
 ## 261225.030 (r643) -- validation, release actions (tag/push, fork refresh), issue #653 reply/close; container publish on the radiance worker owed
 
 **Validation (tree `cd2f2eeb625f57f1f9899ff8e5d1bfd5172f1122`, derived tip `13c40ae26`, release `v20-9c6a37dab-r643`).** `scripts/validate-set.sh` **PASS** (strict 21/21 fresh-tarball apply, tree match, closure 9 within ratchet 32, block syntax 74 within 76, rung 0 unexplained, hub churn 0, numeric policy 31 rows, credit 0 debt); whole-set `all` build rc 0 on gfx1201 / ROCm 10.2; `scripts/gate-moe-devremap-partial.sh` (gate **88**) PASS on gfx1201 (`16c01822b96f`, `submirror_hits=43 submirror_repairs=443 submirror_fallbacks=0`, all four arms one hash) and gfx1100 (`fingon`, `ed72c371ab6f`, `submirror_repairs=440`); `scripts/gate-host-pool.sh` **60/60 PASS** (`ref 156 chars sha=83d058e8af9c`); `scripts/gate-moe-residency-repro.sh --quick` **PASS** (claim 4/4 + rows-host 4/4 `86b796d314e3`, pressure/trigger agree, `evictions=9152`, acceptance `0.68836`); `scripts/gate-moe-promise.sh --seq-only` **PASS** (`broken=0 repaired=0 stale=2598`, S1/S2 29/29 tokens byte-identical); canonical `scripts/gate-prefill-logits.sh` **0.000000 / 100.000 %** (base PPL unchanged); `scripts/check-shlib-symbols.sh` 16/16; `scripts/check-gen-docs.sh` PASS; `scripts/check-credit.sh` PASS (65 handles / 234 rows / 0 debt). Cross-arch: gfx1100 (`fingon`) fix build + gate 88 PASS and draft 158.2/160.7 t/s vs pre-fix 154.1; gfx1151 (`halo`) whole-set `all` build rc 0, coherence 4B Q8_0 400 chars `sha=fc101fa708d3`. `scripts/check-offline-tests.sh`: all delivery-required tests passed; `test-download-model` failed on a HuggingFace download timeout (300 s) and its dependents `test-llama-context-model`/`test-thread-safety` were Not Run; the four environment-exempt tests (git-lfs/jinja2/torch) remain reported as exempt -- the three failures are network/environment, not a policy mismatch.

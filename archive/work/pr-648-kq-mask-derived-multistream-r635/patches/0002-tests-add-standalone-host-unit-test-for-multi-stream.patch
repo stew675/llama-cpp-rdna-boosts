@@ -1,0 +1,649 @@
+From 26bd4cc2cc25aa93f4ada076786d9fb0104be4bf Mon Sep 17 00:00:00 2001
+From: yikuaier <445078388@qq.com>
+Date: Sat, 26 Dec 2026 00:09:02 +0800
+Subject: [PATCH 2/2] tests: add standalone host unit test for multi-stream
+ derived KQ mask
+
+---
+ tests/test-kq-derived-multistream.cpp | 629 ++++++++++++++++++++++++++
+ 1 file changed, 629 insertions(+)
+ create mode 100644 tests/test-kq-derived-multistream.cpp
+
+diff --git a/tests/test-kq-derived-multistream.cpp b/tests/test-kq-derived-multistream.cpp
+new file mode 100644
+index 000000000..615dd9e1a
+--- /dev/null
++++ b/tests/test-kq-derived-multistream.cpp
+@@ -0,0 +1,629 @@
++#if defined(_MSC_VER) && !defined(_CRT_SECURE_NO_WARNINGS)
++#define _CRT_SECURE_NO_WARNINGS
++#endif
++
++#include <algorithm>
++#include <climits>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <vector>
++
++namespace {
++
++constexpr int32_t KQ_STRIDE = 256;
++
++enum swa_type_t {
++    SWA_NONE     = 0,
++    SWA_STANDARD = 1,
++    SWA_CHUNKED  = 2,
++};
++
++enum non_causal_type_t {
++    NON_CAUSAL_ALL        = 0,
++    NON_CAUSAL_SWA_ONLY   = 1,
++    NON_CAUSAL_SWA_FULL   = 2,
++    NON_CAUSAL_DENSE_ONLY = 3,
++};
++
++struct cell_t {
++    bool    empty = true;
++    int32_t seq   = -1;
++    int32_t pos   = 0;
++    int32_t ext_x = 0;
++    int32_t ext_y = 0;
++};
++
++struct slot_info_t {
++    uint32_t s0 = 0;
++    uint32_t s1 = 0;
++};
++
++struct ubatch_t {
++    bool                  equal_seqs = true;
++    bool                  pos_2d     = false;
++    uint32_t              n_tokens   = 0;
++    uint32_t              n_seqs_unq = 0;
++    std::vector<int32_t>  seq_id_unq;
++    std::vector<int32_t>  n_seq_id;
++    std::vector<int32_t>  tok_seq;
++    std::vector<int32_t>  pos; // size n_tokens (1D) or 3*n_tokens (2D)
++};
++
++struct cache_sim_t {
++    uint32_t                          n_stream        = 1;
++    uint32_t                          n_kv            = 512;
++    uint32_t                          n_swa           = 0;
++    swa_type_t                        swa_type        = SWA_NONE;
++    non_causal_type_t                 non_causal_type = NON_CAUSAL_ALL;
++    bool                              use_alibi       = false;
++    std::vector<uint32_t>             seq_to_stream;
++    std::vector<std::vector<cell_t>>  v_cells;
++};
++
++static bool env_multistream_enabled(int override_flag) {
++    if (override_flag >= 0) {
++        return override_flag != 0;
++    }
++    const char * e = std::getenv("LLAMA_KQ_MASK_DERIVED_MULTISTREAM");
++    return e == nullptr || std::atoi(e) != 0;
++}
++
++static bool is_masked_swa(uint32_t n_swa, swa_type_t swa_type, int32_t p0, int32_t p1) {
++    switch (swa_type) {
++        case SWA_STANDARD:
++            return p1 - p0 >= (int32_t) n_swa;
++        case SWA_CHUNKED: {
++            const int32_t lo = (p1 / (int32_t) n_swa) * (int32_t) n_swa;
++            return p0 < lo;
++        }
++        default:
++            return false;
++    }
++}
++
++static bool kq_mask_derivable_sim(
++        const cache_sim_t & cache,
++        const ubatch_t & ubatch,
++        const slot_info_t * sinfo,
++        int multistream_override) {
++    if (cache.use_alibi) {
++        return false;
++    }
++
++    if (cache.n_stream > 1) {
++        if (!env_multistream_enabled(multistream_override)) {
++            return false;
++        }
++        const uint32_t ns = ubatch.n_seqs_unq;
++        if (ns == 0 || !ubatch.equal_seqs || ubatch.n_tokens % ns != 0) {
++            return false;
++        }
++        if (sinfo != nullptr) {
++            const uint32_t ns_kv = sinfo->s1 - sinfo->s0 + 1;
++            if (ns_kv != ns) {
++                return false;
++            }
++        }
++        const uint32_t n_tps = ubatch.n_tokens / ns;
++        if (n_tps <= 8) {
++            return false;
++        }
++        uint32_t s0_expected = 0;
++        for (uint32_t s = 0; s < ns; ++s) {
++            const int32_t seq_s = ubatch.seq_id_unq[s];
++            if (seq_s < 0 || (size_t) seq_s >= cache.seq_to_stream.size()) {
++                return false;
++            }
++            const uint32_t strm = cache.seq_to_stream[(size_t) seq_s];
++            if (strm >= cache.n_stream) {
++                return false;
++            }
++            if (s == 0) {
++                s0_expected = sinfo != nullptr ? sinfo->s0 : strm;
++            }
++            if (strm != s0_expected + s) {
++                return false;
++            }
++            for (uint32_t ii = 0; ii < n_tps; ++ii) {
++                const uint32_t i = s * n_tps + ii;
++                if (ubatch.n_seq_id[i] != 1 || ubatch.tok_seq[i] != seq_s) {
++                    return false;
++                }
++            }
++        }
++        if (ubatch.pos_2d) {
++            for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
++                const int32_t p = ubatch.pos[i];
++                if (p != ubatch.pos[i + ubatch.n_tokens] ||
++                    p != ubatch.pos[i + 2 * ubatch.n_tokens]) {
++                    return false;
++                }
++            }
++            for (uint32_t s = 0; s < ns; ++s) {
++                const int32_t seq_s = ubatch.seq_id_unq[s];
++                const auto & cells = cache.v_cells[cache.seq_to_stream[(size_t) seq_s]];
++                for (size_t j = 0; j < cells.size(); ++j) {
++                    if (cells[j].empty || cells[j].seq != seq_s) {
++                        continue;
++                    }
++                    if (cells[j].ext_x != cells[j].ext_y || cells[j].ext_x != cells[j].pos) {
++                        return false;
++                    }
++                }
++            }
++        }
++        return true;
++    }
++
++    if (ubatch.n_tokens <= 8) {
++        return false;
++    }
++    return true;
++}
++
++static bool adjust_causal(const cache_sim_t & cache, bool causal_attn) {
++    if (!causal_attn && cache.non_causal_type == NON_CAUSAL_SWA_ONLY) {
++        causal_attn = cache.swa_type == SWA_NONE;
++    }
++    if (!causal_attn && cache.non_causal_type == NON_CAUSAL_DENSE_ONLY) {
++        causal_attn = cache.swa_type != SWA_NONE;
++    }
++    return causal_attn;
++}
++
++static void build_dense_reference(
++        const cache_sim_t & cache,
++        const ubatch_t & ubatch,
++        bool causal_attn,
++        std::vector<uint8_t> & out_vis) {
++    const uint32_t ns    = ubatch.n_seqs_unq;
++    const uint32_t n_tps = ubatch.n_tokens / ns;
++    const uint32_t n_kv  = cache.n_kv;
++    const bool causal    = adjust_causal(cache, causal_attn);
++    const bool swa       = cache.swa_type != SWA_NONE;
++    const bool swa_full  = !causal && cache.non_causal_type == NON_CAUSAL_SWA_FULL;
++
++    std::vector<int32_t> seq_pos_min(cache.seq_to_stream.size(), INT32_MAX);
++    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
++        const int32_t sid = ubatch.tok_seq[i];
++        seq_pos_min[(size_t) sid] = std::min(seq_pos_min[(size_t) sid], ubatch.pos[i]);
++    }
++
++    out_vis.assign((size_t) ns * n_tps * n_kv, 0);
++    for (uint32_t s = 0; s < ns; ++s) {
++        for (uint32_t ii = 0; ii < n_tps; ++ii) {
++            const uint32_t i   = s * n_tps + ii;
++            const int32_t sid  = ubatch.tok_seq[i];
++            const int32_t p1   = ubatch.pos[i];
++            const auto & cells = cache.v_cells[cache.seq_to_stream[(size_t) sid]];
++            for (uint32_t j = 0; j < n_kv; ++j) {
++                if (cells[j].empty || cells[j].seq != sid) {
++                    continue;
++                }
++                const int32_t p0 = cells[j].pos;
++                if (causal && p0 > p1) {
++                    continue;
++                }
++                if (swa) {
++                    const bool in_span = swa_full && p0 >= seq_pos_min[(size_t) sid];
++                    if (!in_span && is_masked_swa(cache.n_swa, cache.swa_type, p0, p1)) {
++                        continue;
++                    }
++                }
++                out_vis[((size_t) s * n_tps + ii) * n_kv + j] = 1;
++            }
++        }
++    }
++}
++
++static void build_derived_tensors(
++        const cache_sim_t & cache,
++        const ubatch_t & ubatch,
++        bool causal_attn,
++        std::vector<int32_t> & cell_pos,
++        std::vector<int32_t> & tok_lo,
++        std::vector<int32_t> & tok_hi) {
++    const uint32_t ns    = ubatch.n_seqs_unq;
++    const uint32_t n_tps = ubatch.n_tokens / ns;
++    const uint32_t n_kv  = cache.n_kv;
++    const bool causal    = adjust_causal(cache, causal_attn);
++    const bool swa       = cache.swa_type != SWA_NONE;
++    const bool swa_full  = !causal && cache.non_causal_type == NON_CAUSAL_SWA_FULL;
++
++    std::vector<int32_t> seq_pos_min(cache.seq_to_stream.size(), INT32_MAX);
++    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
++        const int32_t sid = ubatch.tok_seq[i];
++        seq_pos_min[(size_t) sid] = std::min(seq_pos_min[(size_t) sid], ubatch.pos[i]);
++    }
++
++    cell_pos.assign((size_t) ns * n_kv, INT32_MIN);
++    tok_lo.assign((size_t) ns * n_tps, 0);
++    tok_hi.assign((size_t) ns * n_tps, 0);
++
++    for (uint32_t s = 0; s < ns; ++s) {
++        const int32_t sid  = ubatch.tok_seq[s * n_tps];
++        const auto & cells = cache.v_cells[cache.seq_to_stream[(size_t) sid]];
++
++        int32_t * cp_s = cell_pos.data() + (size_t) s * n_kv;
++        int32_t * lo_s = tok_lo.data()   + (size_t) s * n_tps;
++        int32_t * hi_s = tok_hi.data()   + (size_t) s * n_tps;
++
++        for (uint32_t j = 0; j < n_kv; ++j) {
++            const bool own = !cells[j].empty && cells[j].seq == sid;
++            cp_s[j] = own ? cells[j].pos : INT32_MIN;
++        }
++
++        for (uint32_t ii = 0; ii < n_tps; ++ii) {
++            const uint32_t i = s * n_tps + ii;
++            const int32_t p1 = ubatch.pos[i];
++            const int32_t hi = causal ? p1 : INT32_MAX;
++
++            int32_t lo = 0;
++            if (swa) {
++                switch (cache.swa_type) {
++                    case SWA_STANDARD:
++                        lo = p1 - (int32_t) cache.n_swa + 1;
++                        break;
++                    case SWA_CHUNKED:
++                        lo = (p1 / (int32_t) cache.n_swa) * (int32_t) cache.n_swa;
++                        break;
++                    default:
++                        lo = 0;
++                        break;
++                }
++                if (swa_full) {
++                    lo = std::min(lo, seq_pos_min[(size_t) sid]);
++                }
++            }
++            if (lo < 0) {
++                lo = 0;
++            }
++            lo_s[ii] = lo;
++            hi_s[ii] = hi;
++        }
++    }
++}
++
++static bool eval_derived_equivalence(
++        const cache_sim_t & cache,
++        const ubatch_t & ubatch,
++        bool causal_attn,
++        bool inject_stride_bug,
++        const char * label) {
++    std::vector<uint8_t> ref_vis;
++    build_dense_reference(cache, ubatch, causal_attn, ref_vis);
++
++    std::vector<int32_t> cell_pos;
++    std::vector<int32_t> tok_lo;
++    std::vector<int32_t> tok_hi;
++    build_derived_tensors(cache, ubatch, causal_attn, cell_pos, tok_lo, tok_hi);
++
++    const uint32_t ns    = ubatch.n_seqs_unq;
++    const uint32_t n_tps = ubatch.n_tokens / ns;
++    const uint32_t n_kv  = cache.n_kv;
++
++    for (uint32_t s = 0; s < ns; ++s) {
++        // Falsify mode injects a missing stream stride bug on stream >= 1.
++        const size_t cp_off = (inject_stride_bug && s >= 1) ? 0 : (size_t) s * n_kv;
++        const size_t t_off  = (size_t) s * n_tps;
++
++        for (uint32_t ii = 0; ii < n_tps; ++ii) {
++            const int32_t lo = tok_lo[t_off + ii];
++            const int32_t hi = tok_hi[t_off + ii];
++            for (uint32_t j = 0; j < n_kv; ++j) {
++                const int32_t p = cell_pos[cp_off + j];
++                const uint8_t got = (p != INT32_MIN && p >= lo && p <= hi) ? 1 : 0;
++                const uint8_t exp = ref_vis[((size_t) s * n_tps + ii) * n_kv + j];
++                if (got != exp) {
++                    std::fprintf(stderr,
++                        "FAIL [%s]: s=%u ii=%u j=%u got=%u exp=%u (p=%d lo=%d hi=%d)\n",
++                        label, s, ii, j, (unsigned) got, (unsigned) exp, p, lo, hi);
++                    return false;
++                }
++            }
++        }
++    }
++    return true;
++}
++
++static void build_derived_blocks_oracle(
++        const std::vector<int32_t> & cell_pos,
++        const std::vector<int32_t> & tok_lo,
++        const std::vector<int32_t> & tok_hi,
++        uint32_t n_streams,
++        uint32_t n_kv,
++        uint32_t n_tps,
++        std::vector<uint32_t> & blocks) {
++    const uint32_t n_groups = (n_kv + KQ_STRIDE - 1) / KQ_STRIDE;
++    const uint32_t n_words  = (n_groups + 31) / 32;
++    blocks.assign((size_t) n_streams * n_words, 0u);
++
++    for (uint32_t s = 0; s < n_streams; ++s) {
++        const int32_t * cp_s = cell_pos.data() + (size_t) s * n_kv;
++        const int32_t * lo_s = tok_lo.data()   + (size_t) s * n_tps;
++        const int32_t * hi_s = tok_hi.data()   + (size_t) s * n_tps;
++        uint32_t * blk_s     = blocks.data()   + (size_t) s * n_words;
++
++        int32_t lo_min = INT32_MAX;
++        int32_t hi_max = INT32_MIN;
++        for (uint32_t ii = 0; ii < n_tps; ++ii) {
++            lo_min = std::min(lo_min, lo_s[ii]);
++            hi_max = std::max(hi_max, hi_s[ii]);
++        }
++
++        for (uint32_t g = 0; g < n_groups; ++g) {
++            const uint32_t j0 = g * KQ_STRIDE;
++            const uint32_t j1 = std::min(n_kv, j0 + KQ_STRIDE);
++            bool skip = true;
++            for (uint32_t j = j0; j < j1; ++j) {
++                const int32_t p = cp_s[j];
++                if (p != INT32_MIN && p >= lo_min && p <= hi_max) {
++                    skip = false;
++                    break;
++                }
++            }
++            if (skip) {
++                blk_s[g >> 5] |= 1u << (g & 31);
++            }
++        }
++    }
++}
++
++static cache_sim_t make_cache(uint32_t n_stream, uint32_t n_kv) {
++    cache_sim_t c;
++    c.n_stream = n_stream;
++    c.n_kv     = n_kv;
++    c.seq_to_stream.resize(n_stream);
++    c.v_cells.resize(n_stream);
++    for (uint32_t s = 0; s < n_stream; ++s) {
++        c.seq_to_stream[s] = s;
++        c.v_cells[s].resize(n_kv);
++    }
++    return c;
++}
++
++static void populate_asymmetric_streams(cache_sim_t & cache) {
++    // Give each stream a distinct history length, interleaved empty cells, and foreign seq entries.
++    for (uint32_t s = 0; s < cache.n_stream; ++s) {
++        auto & cells = cache.v_cells[s];
++        const uint32_t hist = 32 + s * 47;
++        for (uint32_t j = 0; j < cache.n_kv; ++j) {
++            cells[j] = cell_t{};
++            if (j < hist) {
++                if ((j % 7) == (s % 7)) {
++                    cells[j].empty = true;
++                } else if ((j % 11) == 3) {
++                    cells[j].empty = false;
++                    cells[j].seq   = (int32_t) ((s + 1) % std::max<uint32_t>(2, cache.n_stream));
++                    cells[j].pos   = (int32_t) j;
++                    cells[j].ext_x = cells[j].pos;
++                    cells[j].ext_y = cells[j].pos;
++                } else {
++                    cells[j].empty = false;
++                    cells[j].seq   = (int32_t) s;
++                    cells[j].pos   = (int32_t) (j + s * 13);
++                    cells[j].ext_x = cells[j].pos;
++                    cells[j].ext_y = cells[j].pos;
++                }
++            }
++        }
++    }
++}
++
++static ubatch_t make_ubatch(
++        const std::vector<int32_t> & seqs,
++        uint32_t n_tps,
++        const std::vector<int32_t> & base_pos,
++        bool pos_2d = false) {
++    ubatch_t u;
++    u.equal_seqs = true;
++    u.pos_2d     = pos_2d;
++    u.n_seqs_unq = (uint32_t) seqs.size();
++    u.n_tokens   = u.n_seqs_unq * n_tps;
++    u.seq_id_unq = seqs;
++    u.n_seq_id.assign(u.n_tokens, 1);
++    u.tok_seq.resize(u.n_tokens);
++    u.pos.resize(pos_2d ? (size_t) 3 * u.n_tokens : (size_t) u.n_tokens, 0);
++
++    for (uint32_t s = 0; s < u.n_seqs_unq; ++s) {
++        for (uint32_t ii = 0; ii < n_tps; ++ii) {
++            const uint32_t i = s * n_tps + ii;
++            u.tok_seq[i] = seqs[s];
++            const int32_t p = base_pos[s] + (int32_t) ii;
++            u.pos[i] = p;
++            if (pos_2d) {
++                u.pos[i + u.n_tokens]     = p;
++                u.pos[i + 2 * u.n_tokens] = p;
++            }
++        }
++    }
++    return u;
++}
++
++} // namespace
++
++int main(int argc, char ** argv) {
++    bool falsify = false;
++    for (int i = 1; i < argc; ++i) {
++        if (std::strcmp(argv[i], "--falsify") == 0) {
++            falsify = true;
++        }
++    }
++
++    // 1. Cell-by-cell equivalence across n_stream = 1, 2, 4 and masking modes.
++    const uint32_t stream_counts[3] = { 1, 2, 4 };
++    struct mode_cfg_t {
++        const char *      name;
++        bool              causal;
++        swa_type_t        swa;
++        uint32_t          n_swa;
++        non_causal_type_t nc_type;
++    };
++    const mode_cfg_t modes[] = {
++        { "causal_dense",       true,  SWA_NONE,     0,  NON_CAUSAL_ALL        },
++        { "noncausal_dense",    false, SWA_NONE,     0,  NON_CAUSAL_ALL        },
++        { "causal_swa_std",     true,  SWA_STANDARD, 32, NON_CAUSAL_ALL        },
++        { "causal_swa_chunk",   true,  SWA_CHUNKED,  32, NON_CAUSAL_ALL        },
++        { "nc_swa_only_dense",  false, SWA_NONE,     0,  NON_CAUSAL_SWA_ONLY   },
++        { "nc_swa_only_swa",    false, SWA_STANDARD, 32, NON_CAUSAL_SWA_ONLY   },
++        { "nc_swa_full",        false, SWA_STANDARD, 32, NON_CAUSAL_SWA_FULL   },
++        { "nc_dense_only_swa",  false, SWA_STANDARD, 32, NON_CAUSAL_DENSE_ONLY },
++    };
++
++    for (uint32_t n_stream : stream_counts) {
++        cache_sim_t cache = make_cache(n_stream, 512);
++        populate_asymmetric_streams(cache);
++
++        std::vector<int32_t> seqs(n_stream);
++        std::vector<int32_t> base_pos(n_stream);
++        for (uint32_t s = 0; s < n_stream; ++s) {
++            seqs[s]     = (int32_t) s;
++            base_pos[s] = (int32_t) (20 + s * 40);
++        }
++        ubatch_t ub = make_ubatch(seqs, 16, base_pos);
++        slot_info_t sinfo = { 0, n_stream - 1 };
++
++        if (!kq_mask_derivable_sim(cache, ub, &sinfo, 1)) {
++            std::fprintf(stderr, "FAIL: expected derivable for n_stream=%u\n", n_stream);
++            return 1;
++        }
++
++        for (const auto & m : modes) {
++            cache.swa_type        = m.swa;
++            cache.n_swa           = m.n_swa;
++            cache.non_causal_type = m.nc_type;
++
++            if (!eval_derived_equivalence(cache, ub, m.causal, falsify, m.name)) {
++                return 1;
++            }
++        }
++    }
++
++    // 2. Single active slot on a multi-stream cache (ns = 1, s0 = 0 and s0 = 1).
++    {
++        cache_sim_t cache = make_cache(2, 512);
++        populate_asymmetric_streams(cache);
++
++        for (uint32_t active = 0; active < 2; ++active) {
++            ubatch_t ub = make_ubatch({ (int32_t) active }, 16, { (int32_t) (25 + active * 30) });
++            slot_info_t sinfo = { active, active };
++            if (!kq_mask_derivable_sim(cache, ub, &sinfo, 1)) {
++                std::fprintf(stderr, "FAIL: single active slot %u on n_stream=2 should be derivable\n", active);
++                return 1;
++            }
++            if (!eval_derived_equivalence(cache, ub, true, false, "single_active_slot")) {
++                return 1;
++            }
++        }
++    }
++
++    // 3. M-RoPE degenerate (accept) vs non-degenerate in stream 1 only (must reject).
++    {
++        cache_sim_t cache = make_cache(2, 512);
++        populate_asymmetric_streams(cache);
++        ubatch_t ub = make_ubatch({ 0, 1 }, 16, { 10, 40 }, true);
++        slot_info_t sinfo = { 0, 1 };
++
++        if (!kq_mask_derivable_sim(cache, ub, &sinfo, 1)) {
++            std::fprintf(stderr, "FAIL: degenerate M-RoPE multi-stream should be accepted\n");
++            return 1;
++        }
++
++        // Corrupt ext_x on one owned cell in stream 1 only.
++        for (auto & cell : cache.v_cells[1]) {
++            if (!cell.empty && cell.seq == 1) {
++                cell.ext_x = cell.pos + 5;
++                break;
++            }
++        }
++        if (kq_mask_derivable_sim(cache, ub, &sinfo, 1)) {
++            std::fprintf(stderr, "FAIL: non-degenerate M-RoPE in stream 1 must be rejected\n");
++            return 1;
++        }
++    }
++
++    // 4. Non-contiguous stream gap (s0 = 0, s1 = 2, ns = 3 != n_seqs_unq = 2 -> must reject).
++    {
++        cache_sim_t cache = make_cache(3, 512);
++        populate_asymmetric_streams(cache);
++        ubatch_t ub = make_ubatch({ 0, 2 }, 16, { 10, 50 });
++        slot_info_t sinfo = { 0, 2 };
++
++        if (kq_mask_derivable_sim(cache, ub, &sinfo, 1)) {
++            std::fprintf(stderr, "FAIL: non-contiguous stream gap must be rejected\n");
++            return 1;
++        }
++    }
++
++    // 5. Per-stream n_tps <= 8 threshold must reject.
++    {
++        cache_sim_t cache = make_cache(2, 512);
++        populate_asymmetric_streams(cache);
++        ubatch_t ub = make_ubatch({ 0, 1 }, 8, { 10, 40 });
++        slot_info_t sinfo = { 0, 1 };
++
++        if (kq_mask_derivable_sim(cache, ub, &sinfo, 1)) {
++            std::fprintf(stderr, "FAIL: n_tps == 8 must be rejected\n");
++            return 1;
++        }
++    }
++
++    // 6. LLAMA_KQ_MASK_DERIVED_MULTISTREAM=0 kill switch must reject all n_stream > 1.
++    {
++        cache_sim_t cache = make_cache(2, 512);
++        populate_asymmetric_streams(cache);
++        ubatch_t ub_multi  = make_ubatch({ 0, 1 }, 16, { 10, 40 });
++        ubatch_t ub_single = make_ubatch({ 0 },    16, { 10 });
++        slot_info_t sinfo_multi  = { 0, 1 };
++        slot_info_t sinfo_single = { 0, 0 };
++
++        if (kq_mask_derivable_sim(cache, ub_multi, &sinfo_multi, 0)) {
++            std::fprintf(stderr, "FAIL: kill switch=0 must reject multi-slot on n_stream=2\n");
++            return 1;
++        }
++        if (kq_mask_derivable_sim(cache, ub_single, &sinfo_single, 0)) {
++            std::fprintf(stderr, "FAIL: kill switch=0 must reject single-slot on n_stream=2\n");
++            return 1;
++        }
++    }
++
++    // 7. Per-stream flash_attn_kq_derived_blocks bitmap oracle.
++    // Group 1 (cells 256..511) is invisible in stream 0 (all empty) and visible in stream 1.
++    {
++        cache_sim_t cache = make_cache(2, 512);
++        // Stream 0: only group 0 (cells 0..31) populated.
++        for (uint32_t j = 0; j < 32; ++j) {
++            cache.v_cells[0][j] = { false, 0, (int32_t) j, (int32_t) j, (int32_t) j };
++        }
++        // Stream 1: group 0 empty, group 1 (cells 256..287) populated with positions 0..31.
++        for (uint32_t j = 0; j < 32; ++j) {
++            cache.v_cells[1][256 + j] = { false, 1, (int32_t) j, (int32_t) j, (int32_t) j };
++        }
++
++        ubatch_t ub = make_ubatch({ 0, 1 }, 16, { 16, 16 });
++        std::vector<int32_t> cell_pos, tok_lo, tok_hi;
++        build_derived_tensors(cache, ub, true, cell_pos, tok_lo, tok_hi);
++
++        std::vector<uint32_t> blocks;
++        build_derived_blocks_oracle(cell_pos, tok_lo, tok_hi, 2, 512, 16, blocks);
++
++        // n_groups = 2, n_words = 1 per stream.
++        const bool s0_g0_skip = ((blocks[0] >> 0) & 1u) != 0;
++        const bool s0_g1_skip = ((blocks[0] >> 1) & 1u) != 0;
++        const bool s1_g0_skip = ((blocks[1] >> 0) & 1u) != 0;
++        const bool s1_g1_skip = ((blocks[1] >> 1) & 1u) != 0;
++
++        if (s0_g0_skip || !s0_g1_skip || !s1_g0_skip || s1_g1_skip) {
++            std::fprintf(stderr,
++                "FAIL: per-stream kq_blocks bitmap mismatch (s0=%u/%u s1=%u/%u)\n",
++                (unsigned) s0_g0_skip, (unsigned) s0_g1_skip,
++                (unsigned) s1_g0_skip, (unsigned) s1_g1_skip);
++            return 1;
++        }
++    }
++
++    std::printf("PASS: test-kq-derived-multistream\n");
++    return 0;
++}
+-- 
+2.55.0.windows.5
+

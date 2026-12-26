@@ -1,4 +1,4 @@
-From 1679f9b4d8615c1205f7c436e02a9b787dc88cbc Mon Sep 17 00:00:00 2001
+From 7f4d9e9b76d5f6aef5756b6dacecfd63aa55f1c1 Mon Sep 17 00:00:00 2001
 From: Stew Forster <ci@rdna-boosts.invalid>
 Date: Sun, 6 Dec 2026 22:37:43 -0600
 Subject: [PATCH 12/20] rdna-boosts: block 0012: the model/loader/graph/context
@@ -474,25 +474,25 @@ glu_q8/red_dst delegation on n_tok=1, mapped doorbell publish/wait hooks, and th
  src/llama-arch.cpp                            |    29 +-
  src/llama-batch.cpp                           |    69 +-
  src/llama-batch.h                             |    11 +-
- src/llama-context-mask.cpp                    |     4 +
+ src/llama-context-mask.cpp                    |     7 +
  src/llama-context-seams.cpp                   |    99 +
- src/llama-context.cpp                         |  1133 +-
+ src/llama-context.cpp                         |  1164 +-
  src/llama-context.h                           |   138 +-
  src/llama-cparams.h                           |    19 +
  src/llama-expert-gtt.cpp                      |     3 +
  src/llama-expert-tier.cpp                     |    35 +
  src/llama-ext.h                               |   183 +
  src/llama-grammar.cpp                         |     6 +-
- src/llama-graph.cpp                           |   517 +-
+ src/llama-graph.cpp                           |   522 +-
  src/llama-graph.h                             |   110 +-
  src/llama-kv-cache-dsa.cpp                    |     2 +-
  src/llama-kv-cache-dsv4.cpp                   |     2 +-
  src/llama-kv-cache-iswa.cpp                   |     2 +
  src/llama-kv-cache-iswa.h                     |     3 +
  src/llama-kv-cache.cpp                        |   237 +-
- src/llama-kv-cache.h                          |   185 +-
+ src/llama-kv-cache.h                          |   189 +-
  src/llama-kv-cells.h                          |    98 +
- src/llama-kv-mask.cpp                         |    25 +
+ src/llama-kv-mask.cpp                         |   224 +-
  src/llama-kv-park.cpp                         |   614 +
  src/llama-kv-region.cpp                       |   717 +
  src/llama-kv-region.h                         |    19 +
@@ -531,9 +531,10 @@ glu_q8/red_dst delegation on n_tok=1, mapped doorbell publish/wait hooks, and th
  src/models/nemochonk.cpp                      |    21 +-
  src/models/qwen4exp.cpp                       |  2964 ++-
  src/models/step35.cpp                         |    16 +-
- tests/CMakeLists.txt                          |     9 +-
+ tests/CMakeLists.txt                          |    11 +-
  tests/test-backend-meta-plan.cpp              |   185 +
  tests/test-fusion-gate-beta-multiseq.cpp      |    28 +
+ tests/test-kq-derived-multistream.cpp         |   629 +
  tests/test-kv-cache.cpp                       |     8 +-
  tests/test-lazy-reader.cpp                    |   437 +
  tests/test-llama-archs.cpp                    |   166 +-
@@ -545,7 +546,7 @@ glu_q8/red_dst delegation on n_tok=1, mapped doorbell publish/wait hooks, and th
  tests/test-sched-nosplit.cpp                  |   720 +
  tools/cli/cli.cpp                             |     6 +
  tools/completion/completion.cpp               |     8 +-
- 168 files changed, 45789 insertions(+), 1709 deletions(-)
+ 169 files changed, 46623 insertions(+), 1748 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/gdn-conv-body.inc
  create mode 100644 ggml/src/ggml-cuda/moe-host-pool-overflow-plan.h
  create mode 100644 ggml/src/ggml-cuda/moe-span-ring-plan.h
@@ -557,6 +558,7 @@ glu_q8/red_dst delegation on n_tok=1, mapped doorbell publish/wait hooks, and th
  create mode 100644 src/llama-lazy-reader.h
  create mode 100644 src/llama-mtp-vocab-plan.h
  create mode 100644 src/llama-state-pipe.cpp
+ create mode 100644 tests/test-kq-derived-multistream.cpp
  create mode 100644 tests/test-qsa-multiseq-purity.cpp
  create mode 100644 tests/test-sched-moe-merge-plan.cpp
  create mode 100644 tests/test-sched-nosplit.cpp
@@ -5268,7 +5270,7 @@ index 106c6bf1c..3caa01f0c 100644
      // expert index; the plain bitonic network without this step is not stable, so an
      // address-dependent fusion decision used to change the routed top-k).
 diff --git a/ggml/src/ggml-cuda/common-context.cuh b/ggml/src/ggml-cuda/common-context.cuh
-index 82f48e543..577aa8fad 100644
+index bfc6cf6fa..baf4e068a 100644
 --- a/ggml/src/ggml-cuda/common-context.cuh
 +++ b/ggml/src/ggml-cuda/common-context.cuh
 @@ -230,6 +230,7 @@ struct ggml_cuda_graph_key {
@@ -5406,7 +5408,7 @@ index 82f48e543..577aa8fad 100644
      };
      char * q8_1_arena = nullptr;
      size_t q8_1_arena_size = 0;
-@@ -717,12 +788,8 @@ struct ggml_backend_cuda_context {
+@@ -719,12 +790,8 @@ struct ggml_backend_cuda_context {
          for (size_t i = 0; i < q8_1_cache.size(); ++i) {
              const auto & e = q8_1_cache[i];
              if (i < old_count) {
@@ -5421,7 +5423,7 @@ index 82f48e543..577aa8fad 100644
                      continue; // stale: written by this node
                  }
              }
-@@ -758,12 +825,18 @@ struct ggml_backend_cuda_context {
+@@ -760,12 +827,18 @@ struct ggml_backend_cuda_context {
          }
      }
  
@@ -5441,7 +5443,7 @@ index 82f48e543..577aa8fad 100644
                  continue;
              }
              bool same;
-@@ -780,6 +853,7 @@ struct ggml_backend_cuda_context {
+@@ -782,6 +855,7 @@ struct ggml_backend_cuda_context {
              }
          }
          found = false;
@@ -5449,7 +5451,7 @@ index 82f48e543..577aa8fad 100644
              const size_t new_size = std::max(size_t(1) << 25, 2*(q8_1_arena_pos + size)); // 32 MiB min
              char * new_arena = nullptr;
              // Issue/TODO #42: go through the shared helper, not a bare cudaMalloc -- it yields the
-@@ -801,8 +875,17 @@ struct ggml_backend_cuda_context {
+@@ -803,8 +877,17 @@ struct ggml_backend_cuda_context {
              }
              q8_1_arena = new_arena;
              q8_1_arena_size = new_size;
@@ -5467,7 +5469,7 @@ index 82f48e543..577aa8fad 100644
  
      // Stale-source-pointer guard for the on-the-fly Q8_1 quantize / fused-write launches: the
      // source read range (the tensor's own ne/nb extent) must lie within the root tensor's
-@@ -834,7 +917,10 @@ struct ggml_backend_cuda_context {
+@@ -836,7 +919,10 @@ struct ggml_backend_cuda_context {
          if (src->ne[0] <= 0 || src->ne[1] <= 0 || src->ne[2] <= 0 || src->ne[3] <= 0) {
              return true;
          }
@@ -5478,7 +5480,7 @@ index 82f48e543..577aa8fad 100644
          if (p + bytes > base + bsize) {
              GGML_LOG_ERROR("%s: q8_1 source out of range (stale pointer?): tensor '%s' data=%p, root '%s' "
                           "data=%p, buffer=[%p, %p), bytes=%zu, ne=(%lld, %lld, %lld, %lld), "
-@@ -884,8 +970,13 @@ struct ggml_backend_cuda_context {
+@@ -886,8 +972,13 @@ struct ggml_backend_cuda_context {
      // <= 8-row band such an op STAGES, so it must not try to grow the arena from inside a capture: it
      // reads the K/V cache natively for that call instead -- the same arithmetic and the same tokens,
      // just without the once-per-ubatch F16 copy.
@@ -5492,7 +5494,7 @@ index 82f48e543..577aa8fad 100644
          for (int i = 0; i < GGML_CUDA_MAX_STREAMS; ++i) {
              if (fattn_stage_slab[i]) {
                  continue;
-@@ -893,6 +984,7 @@ struct ggml_backend_cuda_context {
+@@ -895,6 +986,7 @@ struct ggml_backend_cuda_context {
              total += fattn_stage_size[i];
          }
          return total;
@@ -5500,7 +5502,7 @@ index 82f48e543..577aa8fad 100644
  
      // Try to make the per-stream staging arena hold at least `size` bytes.  Returns the arena
      // (possibly larger than requested) on success, or nullptr when the device has no room for the
-@@ -917,6 +1009,7 @@ struct ggml_backend_cuda_context {
+@@ -919,6 +1011,7 @@ struct ggml_backend_cuda_context {
      // the plain growth step still runs if it is refused or its cudaMalloc fails -- an oversized (or
      // unbounded) hint can never cost more than the pre-change path.  GGML_CUDA_FA_STAGE_PREALLOC=0
      // disables the hint (A/B and bisection).
@@ -5508,7 +5510,7 @@ index 82f48e543..577aa8fad 100644
          GGML_ASSERT(stream_no >= 0 && stream_no < GGML_CUDA_MAX_STREAMS);
          // wip/slab-transient-absorption: a slab-backed arena is only valid for the wide-phase generation
          // it was allocated in.  The region is released (and the generation bumped) at the prefill ->
-@@ -933,6 +1026,7 @@ struct ggml_backend_cuda_context {
+@@ -935,6 +1028,7 @@ struct ggml_backend_cuda_context {
                            "with a native-capable K/V cache); the staging arena is not grown from inside a "
                            "capture, so this call reads the K/V cache natively\n", __func__, device);
          }
@@ -5516,7 +5518,7 @@ index 82f48e543..577aa8fad 100644
              if (capturing) {
                  // A capture cannot grow this arena (see `capturing` above).  Return nullptr so the caller
                  // takes the native K/V read for this op; do NOT latch the OOM warning -- free VRAM was
-@@ -960,20 +1054,30 @@ struct ggml_backend_cuda_context {
+@@ -962,20 +1056,30 @@ struct ggml_backend_cuda_context {
              // growth aims for at most 4x the request that just arrived, never above the hint: a short
              // prompt stays at the 16 MiB floor and a deep one climbs to the hint in <= 3 steps, which
              // bounds the WDDM ladder stranding of issue #138 to ~1/3 of the final arena instead of 5x.
@@ -5547,7 +5549,7 @@ index 82f48e543..577aa8fad 100644
                  void * p = ggml_cuda_slab_wide_aux_alloc(device, want, &gen);
                  if (p != nullptr) {
                      if (fattn_stage[stream_no] != nullptr && !fattn_stage_slab[stream_no]) {
-@@ -982,6 +1086,7 @@ struct ggml_backend_cuda_context {
+@@ -984,6 +1088,7 @@ struct ggml_backend_cuda_context {
                      }
                      fattn_stage[stream_no]          = (char *) p;
                      fattn_stage_size[stream_no]     = want;
@@ -5555,7 +5557,7 @@ index 82f48e543..577aa8fad 100644
                      fattn_stage_slab_gen[stream_no] = gen;
                      log_stage(want, true);
                      return p;
-@@ -990,19 +1095,31 @@ struct ggml_backend_cuda_context {
+@@ -992,19 +1097,31 @@ struct ggml_backend_cuda_context {
                  // ran before the narrow floor existed.  The raw allocation stays bounded by the G4 cap.
              }
              if (want > new_size) {
@@ -5587,7 +5589,7 @@ index 82f48e543..577aa8fad 100644
                  if (cudaMalloc(&new_arena, new_size) != cudaSuccess) {
                      (void) cudaGetLastError(); // clear the sticky error
                      if (!fattn_stage_oom_warned) {
-@@ -1025,7 +1142,9 @@ struct ggml_backend_cuda_context {
+@@ -1027,7 +1144,9 @@ struct ggml_backend_cuda_context {
              fattn_stage[stream_no]      = new_arena;
              fattn_stage_size[stream_no] = alloc_size;
              log_stage(alloc_size, false);
@@ -5597,7 +5599,7 @@ index 82f48e543..577aa8fad 100644
  
      // Op-offload H2D staging transport (issue #50 WIP).  Whole-tensor host->device uploads of offloaded
      // weights are issued on a dedicated copy stream (stream 1) into a small ring of device slots, so
-@@ -1041,7 +1160,9 @@ struct ggml_backend_cuda_context {
+@@ -1043,7 +1162,9 @@ struct ggml_backend_cuda_context {
      size_t h2d_stage_max_req               = 0;
  
      // Bytes the ring currently holds (for llama_get_memory_breakdown / --fit diagnostics).
@@ -5607,7 +5609,7 @@ index 82f48e543..577aa8fad 100644
  
      // Reserve headroom per staged slot for quantized MATRIX_ROW_PADDING tails (<= 584 B),
      // 256-byte pipeline entry packing alignment, and h2d_stage_buffer's internal slack.
-@@ -1052,15 +1173,19 @@ struct ggml_backend_cuda_context {
+@@ -1054,15 +1175,19 @@ struct ggml_backend_cuda_context {
      // cannot exceed it, and `max_table` can be a 27 GiB MERGED host tensor, so the uncapped bound would be a
      // number nothing could ever allocate.  Used by the --fit / no-alloc bound -- the region lives outside the
      // compute-graph reserve -- so this keeps the --fit term, the region request and the buffers in agreement.
@@ -5627,7 +5629,7 @@ index 82f48e543..577aa8fad 100644
          if (max_table == 0) {
              return 0;
          }
-@@ -1079,11 +1204,16 @@ struct ggml_backend_cuda_context {
+@@ -1081,11 +1206,16 @@ struct ggml_backend_cuda_context {
          // proportional to a real table (the context's VRAM/4 cap); a staged request larger than a slot falls back
          // to cudaMalloc, the pre-change path.  An explicit `GGML_SCHED_STAGE_MAX_MB` still wins; 6144 MiB is the
          // fallback for a consumer that never auto-sizes.
@@ -5644,7 +5646,7 @@ index 82f48e543..577aa8fad 100644
  
      // The STAGE depth: how many buffer-sized slots this backend keeps.  It is the transport PIPELINE's buffer
      // count (`ggml_backend_cuda_transport_bufs`), read at USE time: the decision lands after the scheduler and the
-@@ -1099,9 +1229,14 @@ struct ggml_backend_cuda_context {
+@@ -1101,9 +1231,14 @@ struct ggml_backend_cuda_context {
      }
  
      // Explicit budget from GGML_SCHED_STAGE_MAX_MB (MiB), or 0 when unset (auto-sized).
@@ -5659,7 +5661,7 @@ index 82f48e543..577aa8fad 100644
  
      // fit-slab-accounting revival (G4, issue #117): optional raw device allocations -- the op-offload
      // H2D staging transport and the FA prefill staging arena -- live OUTSIDE both the compute-graph reserve
-@@ -1125,14 +1260,106 @@ struct ggml_backend_cuda_context {
+@@ -1127,14 +1262,106 @@ struct ggml_backend_cuda_context {
          return n;
      }
  
@@ -5766,7 +5768,7 @@ index 82f48e543..577aa8fad 100644
          if (!warned) {
              warned = true;
              GGML_LOG_WARN("optional device allocation refused: %.0f MiB total against %.0f MiB free "
-@@ -1141,6 +1368,7 @@ struct ggml_backend_cuda_context {
+@@ -1143,6 +1370,7 @@ struct ggml_backend_cuda_context {
                            (double) new_total / (1024 * 1024), (double) free_b / (1024 * 1024), pct);
          }
          return false;
@@ -5774,7 +5776,7 @@ index 82f48e543..577aa8fad 100644
  
      // Total device budget for the staging ring.  GGML_SCHED_STAGE_MAX_MB (MiB) bounds it explicitly
      // (A/B and VRAM control).  When it is unset the budget is **auto-sized so the full ring can hold
-@@ -1149,21 +1377,38 @@ struct ggml_backend_cuda_context {
+@@ -1151,21 +1379,38 @@ struct ggml_backend_cuda_context {
      // (issue #93: qwen4exp `-ncmoe`, whose tables are 450 MiB, silently lost the ring).  A growth past
      // the budget returns null and the scheduler falls back; a failed cudaMalloc is still handled, so
      // this cannot turn a load into an OOM the explicit path would have avoided.
@@ -5813,7 +5815,7 @@ index 82f48e543..577aa8fad 100644
  
      // wip/flash-next-prefill: drop a slot's memory back to wherever it came from.  Called by the scheduler when a
      // graph carries no host-weight staging at all (decode-only), i.e. at the prefill -> decode transition, so the
-@@ -1191,7 +1436,9 @@ struct ggml_backend_cuda_context {
+@@ -1193,7 +1438,9 @@ struct ggml_backend_cuda_context {
          }
      }
  
@@ -5823,7 +5825,7 @@ index 82f48e543..577aa8fad 100644
              const size_t old_size = h2d_stage_size[slot];
              const size_t new_size = size + 512;
              if (new_size > h2d_stage_max_req) {
-@@ -1205,6 +1452,12 @@ struct ggml_backend_cuda_context {
+@@ -1207,6 +1454,12 @@ struct ggml_backend_cuda_context {
              // the slab (a growing layout does not free/realloc it, so no captured graph is invalidated) and
              // it does not draw on the free VRAM the G4 cap protects.
              if (!h2d_stage_slab[slot]) {
@@ -5836,7 +5838,7 @@ index 82f48e543..577aa8fad 100644
                  if (cap > 0) {
                      const size_t want = cap >= new_size ? cap : new_size;
                      void * p = ggml_cuda_slab_arena_alloc_transient(device, want);
-@@ -1212,7 +1465,10 @@ struct ggml_backend_cuda_context {
+@@ -1214,7 +1467,10 @@ struct ggml_backend_cuda_context {
                          // F5 defect 2: a slot that MIGRATES into the slab must release the raw block it
                          // held.  The slab branch used to return before the cudaFree below, so the old block
                          // was neither freed nor counted (h2d_stage_total still subtracted `old_size`).
@@ -5847,7 +5849,7 @@ index 82f48e543..577aa8fad 100644
                          h2d_stage[slot]      = p;
                          h2d_stage_size[slot] = want;
                          h2d_stage_total     += want - old_size;
-@@ -1229,8 +1485,12 @@ struct ggml_backend_cuda_context {
+@@ -1231,8 +1487,12 @@ struct ggml_backend_cuda_context {
              //     state, so reaching this line means a path that did not ask (an A/B arm, a Meta split);
              //   * a buffer is genuinely wider than the region's per-slot capacity (`region / depth`), i.e. the
              //     carved region and the pipeline's depth disagree -- `GGML_SCHED_PIPELINE_BUFS` is the depth.
@@ -5860,7 +5862,7 @@ index 82f48e543..577aa8fad 100644
                      if (reg == 0) {
                          GGML_LOG_WARN("%s: device %d: no transport region is carved for this pass, so a %zu MiB "
                                        "pipeline buffer cannot be staged and the split takes the serial whole-table "
-@@ -1251,11 +1511,15 @@ struct ggml_backend_cuda_context {
+@@ -1253,11 +1513,15 @@ struct ggml_backend_cuda_context {
                                        (double) reg / 1048576.0,
                                        (int) ggml_backend_cuda_context::h2d_stage_slots());
                      }
@@ -5876,7 +5878,7 @@ index 82f48e543..577aa8fad 100644
              if (h2d_stage_slab[slot]) {
                  // A slab slot cannot hold `new_size` (the hole is sized for `max_table`): drop the slab
                  // view and fall through to cudaMalloc.  The hole block is not reclaimable, so it is left
-@@ -1278,6 +1542,7 @@ struct ggml_backend_cuda_context {
+@@ -1280,6 +1544,7 @@ struct ggml_backend_cuda_context {
              h2d_stage[slot]      = p;
              h2d_stage_size[slot] = new_size;
              h2d_stage_total     += new_size - old_size;
@@ -5884,7 +5886,7 @@ index 82f48e543..577aa8fad 100644
          if (h2d_stage_slab[slot]) {
              // wip/slab-ring-region: the stage region is reserved only while the WIDE view is (the boundary is
              // above the narrow floor).  If it is not, this slot's VA belongs to the arena and must not be
-@@ -1287,6 +1552,7 @@ struct ggml_backend_cuda_context {
+@@ -1289,6 +1554,7 @@ struct ggml_backend_cuda_context {
              }
          }
          return h2d_stage[slot];
@@ -5892,7 +5894,7 @@ index 82f48e543..577aa8fad 100644
  
      void h2d_stage_free() {
          for (int s = 0; s < H2D_STAGE_SLOTS; ++s) {
-@@ -1325,18 +1591,26 @@ struct ggml_backend_cuda_context {
+@@ -1327,18 +1593,26 @@ struct ggml_backend_cuda_context {
      // slice is strided in the source weight, so it is gathered on the host into a pinned slot and then
      // 1-D H2D'd on the copy stream.  A pageable buffer would make that copy block the host (so it could
      // not be queued); the per-slot event guards reuse until the copy that read it has completed.
@@ -5919,7 +5921,7 @@ index 82f48e543..577aa8fad 100644
          if (h2d_pin_ev[slot] == nullptr) {
              if (cudaEventCreateWithFlags(&h2d_pin_ev[slot], cudaEventDisableTiming) != cudaSuccess) {
                  (void) cudaGetLastError();
-@@ -1344,6 +1618,7 @@ struct ggml_backend_cuda_context {
+@@ -1346,6 +1620,7 @@ struct ggml_backend_cuda_context {
              }
          }
          return h2d_pin[slot];
@@ -5927,7 +5929,7 @@ index 82f48e543..577aa8fad 100644
  
      // wip/tensor-split-expert-split: one per-device scratch for the *whole range* H2D that a
      // fine-grained split gather stages through.  `ffn_down_exps` splits on the innermost dim, so its
-@@ -1353,7 +1628,16 @@ struct ggml_backend_cuda_context {
+@@ -1355,7 +1630,16 @@ struct ggml_backend_cuda_context {
      // fit falls back to the plain spliced path.
      void * h2d_scratch_ptr  = nullptr;
      size_t h2d_scratch_size = 0;
@@ -5944,7 +5946,7 @@ index 82f48e543..577aa8fad 100644
          if (h2d_scratch_ptr != nullptr) {
              CUDA_CHECK(cudaFree(h2d_scratch_ptr));
              h2d_scratch_ptr  = nullptr;
-@@ -1365,7 +1649,9 @@ struct ggml_backend_cuda_context {
+@@ -1367,7 +1651,9 @@ struct ggml_backend_cuda_context {
              return nullptr;
          }
          h2d_scratch_ptr  = p;
@@ -5954,7 +5956,7 @@ index 82f48e543..577aa8fad 100644
  
      cudaStream_t copy_stream() { return stream(device, GGML_CUDA_STREAM_COPY_BASE); }
  
-@@ -1466,14 +1752,18 @@ struct ggml_backend_cuda_context {
+@@ -1468,14 +1754,18 @@ struct ggml_backend_cuda_context {
          if (obj == nullptr) {
              return;
          }
@@ -5973,7 +5975,7 @@ index 82f48e543..577aa8fad 100644
          pool_stack.clear();
      }
      bool pool_stack_empty() const { return pool_stack.empty(); }
-@@ -1490,10 +1780,20 @@ struct ggml_backend_cuda_context {
+@@ -1492,10 +1782,20 @@ struct ggml_backend_cuda_context {
          if (!on) {
              return;
          }
@@ -5994,7 +5996,7 @@ index 82f48e543..577aa8fad 100644
          GGML_LOG_WARN("POOL_STACK_CENSUS dev=%d live=%zu dead=%zu/%.1f bytes=%.1f MiB | "
                        "hc=%zu/%.1f made=%zu mmb=%zu/%.1f bf16=%zu/%.1f\n",
              device, live, dead, (double) dead_bytes / 1048576.0, (double) bytes / 1048576.0,
-@@ -1521,6 +1821,7 @@ struct ggml_backend_cuda_context {
+@@ -1523,6 +1823,7 @@ struct ggml_backend_cuda_context {
          delete (ggml_cuda_pool_alloc<nv_bfloat16> *) p;
      }
      void bf16_src1_cache_clear() {
@@ -6002,7 +6004,7 @@ index 82f48e543..577aa8fad 100644
          bf16_src1_cache.src1 = nullptr;
          bf16_src1_cache.data = nullptr;
          bf16_src1_cache.cap  = 0;
-@@ -1617,13 +1918,19 @@ template<typename T>
+@@ -1619,13 +1920,19 @@ template<typename T>
  struct ggml_cuda_wide_scratch {
      ggml_cuda_pool_alloc<T> pool;
      T *    ptr    = nullptr;
@@ -6022,7 +6024,7 @@ index 82f48e543..577aa8fad 100644
              void * p = ggml_cuda_slab_wide_aux_alloc(device, n * sizeof(T), &gen);
              if (p != nullptr) {
                  ptr  = (T *) p;
-@@ -1636,6 +1943,7 @@ struct ggml_cuda_wide_scratch {
+@@ -1638,6 +1945,7 @@ struct ggml_cuda_wide_scratch {
              ptr = pool.get();
          }
          return ptr;
@@ -7010,7 +7012,7 @@ index 9ed230eaf..73aa79cfb 100644
      FATTN_KV_NATIVE_BF16 = 2, // raw bf16 rows, converted to F16 while staging the tiles (block 15, opt-in)
      FATTN_KV_NATIVE_Q4_0 = 3, // raw q4_0 rows, dequantized while staging the tiles (V4 analogue, default)
 diff --git a/ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh b/ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh
-index f26ea2180..79d76e923 100644
+index 214996b73..5d078ed83 100644
 --- a/ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh
 +++ b/ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh
 @@ -629,12 +629,15 @@ static __device__ __forceinline__ void flash_attn_tile_gqa6_fold_iter(
@@ -7072,8 +7074,8 @@ index f26ea2180..79d76e923 100644
          NO_DEVICE_CODE;
          return;
      }
-@@ -720,13 +741,16 @@ static __global__ void flash_attn_tile_gqa6_fold(
-     }
+@@ -721,13 +742,16 @@ static __global__ void flash_attn_tile_gqa6_fold(
+     derived = derived.for_sequence(sequence, ne11, ne01.z, ne33);
  
      const int col_Q_0 = blockIdx.x * ncols1_eff; // Index of the first Q column for this CUDA block to work on.
 +    const float2 * Q_f2 = Q + s03*sequence + s02* head0;
@@ -7089,7 +7091,7 @@ index f26ea2180..79d76e923 100644
          kv_native_self,
          kv_native_self,
      };
-@@ -736,6 +760,8 @@ static __global__ void flash_attn_tile_gqa6_fold(
+@@ -737,6 +761,8 @@ static __global__ void flash_attn_tile_gqa6_fold(
      // BYTES for K/V (the launcher takes T_KV_stride = char; see fattn-tile.cuh).
      const int stride_K2   = s11 / int(sizeof(T_KV));
      const int stride_V2   = s21 / int(sizeof(T_KV));
@@ -7098,7 +7100,7 @@ index f26ea2180..79d76e923 100644
      const float slope = ncols2 == 1 ? get_alibi_slope(max_bias, head0, n_head_log2, m0, m1) : 1.0f;
  
      constexpr int cpy_nb = ggml_cuda_get_max_cpy_bytes();
-@@ -848,7 +874,12 @@ static __global__ void flash_attn_tile_gqa6_fold(
+@@ -849,7 +875,12 @@ static __global__ void flash_attn_tile_gqa6_fold(
          for (int i0 = 0; i0 < DKQp; i0 += np*warp_size*cpy_ne_D) {
              if (i0 + np*warp_size*cpy_ne_D <= DKQ || i0 + (threadIdx.y % np)*(warp_size*cpy_ne_D) + threadIdx.x*cpy_ne_D < DKQ) {
                  __align__(16) float tmp_f[cpy_ne_D] = {0.0f};
@@ -7111,7 +7113,7 @@ index f26ea2180..79d76e923 100644
  #pragma unroll
                  for (int i1 = 0; i1 < cpy_ne_D; ++i1) {
                      tmp_f[i1] *= scale;
-@@ -1120,9 +1151,14 @@ static __global__ void flash_attn_tile_gqa6_fold(
+@@ -1126,9 +1157,14 @@ static __global__ void flash_attn_tile_gqa6_fold(
          }
      }
  #else
@@ -7127,7 +7129,7 @@ index f26ea2180..79d76e923 100644
  #endif // FLASH_ATTN_AVAILABLE
  }
 diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
-index 47716e414..1b7aed6ef 100644
+index 419c2036c..66e9daf84 100644
 --- a/ggml/src/ggml-cuda/fattn.cu
 +++ b/ggml/src/ggml-cuda/fattn.cu
 @@ -112,6 +112,7 @@ DECL_FATTN_MASK(64);
@@ -7263,7 +7265,7 @@ index 47716e414..1b7aed6ef 100644
  void ggml_cuda_fattn_new_graph_eval(ggml_backend_cuda_context & ctx) {
      ++ctx.fattn_kq.n_eval;
  }
-@@ -1772,6 +1761,8 @@ uint32_t * ggml_cuda_fattn_kq_derived_reuse(ggml_backend_cuda_context & ctx, con
+@@ -1776,6 +1765,8 @@ uint32_t * ggml_cuda_fattn_kq_derived_reuse(ggml_backend_cuda_context & ctx, con
      return nullptr;
  }
  
@@ -7272,7 +7274,7 @@ index 47716e414..1b7aed6ef 100644
      built = true;
      auto & s = ctx.fattn_kq;
      // The call is counted in BOTH arms: with the switch off the census would otherwise read all zeros, i.e. an arm
-@@ -1822,6 +1813,7 @@ uint32_t * ggml_cuda_fattn_kq_derived_reuse(ggml_backend_cuda_context & ctx, con
+@@ -1826,6 +1817,7 @@ uint32_t * ggml_cuda_fattn_kq_derived_reuse(ggml_backend_cuda_context & ctx, con
      memcpy(s.key, key, sizeof(s.key));
      s.built++;
      return s.buf;
@@ -42986,10 +42988,10 @@ index 767f79ef8..b40f79f72 100644
          if (MASK_ENABLE && (!USE_MASK_OPT || (mask_opt_bits != MASK_OPT_ALL_ZERO && mask_opt_bits != MASK_OPT_ALL_NEG_INF))) {
              if (tid < Bc && col_live[tid] == 0) {
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index 230923c05..1d4a2e35a 100644
+index be1ac8cfb..9d6c34dca 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
-@@ -5942,6 +5942,7 @@ struct ggml_tensor * ggml_flash_attn_qsa(
+@@ -5949,6 +5949,7 @@ struct ggml_tensor * ggml_flash_attn_qsa(
          GGML_ASSERT(cell_vis->type == GGML_TYPE_I32 && q_vis->type == GGML_TYPE_I32);
          // [n_kv, n_col, n_stream]: n_col is the number of distinct sequences of the ubatch (issue #445;
          // 1 for the single-sequence case, where the layout is the pre-#445 [n_kv, n_stream])
@@ -42997,7 +42999,7 @@ index 230923c05..1d4a2e35a 100644
          GGML_ASSERT(q_vis->ne[0]    == q->ne[1] && q_vis->ne[1]    == q->ne[3]);
      }
  
-@@ -5986,6 +5987,8 @@ void ggml_flash_attn_qsa_set_packed(
+@@ -5993,6 +5994,8 @@ void ggml_flash_attn_qsa_set_packed(
  
      const struct ggml_tensor * k = a->src[1];   // permuted [D, n_kv, n_head_kv]
      GGML_ASSERT(packed_keys->type   == GGML_TYPE_F16 || packed_keys->type   == GGML_TYPE_BF16 || packed_keys->type   == GGML_TYPE_Q8_0);
@@ -43006,7 +43008,7 @@ index 230923c05..1d4a2e35a 100644
      GGML_ASSERT(ggml_is_contiguous(packed_keys) && ggml_is_contiguous(packed_values));
      // the natural view swaps k's dims 1 and 2: [D, n_head_kv, n_kv]
      GGML_ASSERT(packed_keys->ne[0]   == k->ne[0] && packed_keys->ne[1]   == k->ne[2] && packed_keys->ne[2]   == k->ne[1] && packed_keys->ne[3]   == 1);
-@@ -5996,6 +5999,23 @@ void ggml_flash_attn_qsa_set_packed(
+@@ -6003,6 +6006,23 @@ void ggml_flash_attn_qsa_set_packed(
  }
  
  // issue #445: the per-token cell column of the derived visibility (cell_vis is [n_kv, n_col, n_stream])
@@ -43030,7 +43032,7 @@ index 230923c05..1d4a2e35a 100644
  void ggml_flash_attn_qsa_set_kv_idx(
          struct ggml_tensor * a,
          struct ggml_tensor * kv_idx) {
-@@ -6140,6 +6160,7 @@ struct ggml_tensor * ggml_indexer_top_k(
+@@ -6147,6 +6167,7 @@ struct ggml_tensor * ggml_indexer_top_k(
          GGML_ASSERT(q_pos != NULL && cell_pos->type == GGML_TYPE_I32 && q_pos->type == GGML_TYPE_I32);
          GGML_ASSERT(cell_pos->ne[0] == cell_blk->ne[0]);
          // [n_kv, n_col, n_stream]: one cell column per distinct sequence of the ubatch (issue #445)
@@ -43038,7 +43040,7 @@ index 230923c05..1d4a2e35a 100644
          GGML_ASSERT(q_pos->ne[0] == score->ne[1]);
          GGML_ASSERT(q_pos->ne[1] == score->ne[2]);
      }
-@@ -6177,6 +6198,22 @@ struct ggml_tensor * ggml_indexer_top_k(
+@@ -6184,6 +6205,22 @@ struct ggml_tensor * ggml_indexer_top_k(
  }
  
  // issue #445: the per-token cell_pos column of a batch with more than one sequence
@@ -43061,7 +43063,7 @@ index 230923c05..1d4a2e35a 100644
  bool ggml_indexer_key_type_supported(enum ggml_type type) {
      switch (type) {
          case GGML_TYPE_F32:
-@@ -6202,6 +6239,7 @@ struct ggml_tensor * ggml_indexer_score(
+@@ -6209,6 +6246,7 @@ struct ggml_tensor * ggml_indexer_score(
          struct ggml_tensor  * q,
          struct ggml_tensor  * w,
          struct ggml_tensor  * bias,
@@ -43069,7 +43071,7 @@ index 230923c05..1d4a2e35a 100644
          int                   r,
          float                 eps,
          int                   n_dims,
-@@ -6221,11 +6259,16 @@ struct ggml_tensor * ggml_indexer_score(
+@@ -6228,11 +6266,16 @@ struct ggml_tensor * ggml_indexer_score(
      GGML_ASSERT(blk_pos->type  == GGML_TYPE_I32);
      GGML_ASSERT(q->type        == GGML_TYPE_F32);
      GGML_ASSERT(w->type        == GGML_TYPE_F32);
@@ -43086,7 +43088,7 @@ index 230923c05..1d4a2e35a 100644
      GGML_ASSERT(q->ne[2] == k->ne[2]);
      // derived-cache path: both or neither; the pool must match the block geometry and the
      // range leaf must carry 2*n_stream per-stream limits
-@@ -6239,6 +6282,8 @@ struct ggml_tensor * ggml_indexer_score(
+@@ -6246,6 +6289,8 @@ struct ggml_tensor * ggml_indexer_score(
      const int64_t n_blocks = blk_cells->ne[0] / r;
  
      // the fused path serves the decode/verify band (n_tps <= 8 query tokens per stream)
@@ -43095,7 +43097,7 @@ index 230923c05..1d4a2e35a 100644
      result->op     = GGML_OP_INDEXER_SCORE;
      result->src[0] = k;
      result->src[1] = blk_cells;
-@@ -6265,6 +6310,8 @@ struct ggml_tensor * ggml_indexer_score(
+@@ -6272,6 +6317,8 @@ struct ggml_tensor * ggml_indexer_score(
      ggml_set_op_params_i32(result, 12, sections[2]);
      ggml_set_op_params_i32(result, 13, sections[3]);
      ggml_set_op_params_f32(result, 14, eps);
@@ -43104,7 +43106,7 @@ index 230923c05..1d4a2e35a 100644
      return result;
  }
  
-@@ -6299,6 +6346,7 @@ struct ggml_tensor * ggml_indexer_fill(
+@@ -6306,6 +6353,7 @@ struct ggml_tensor * ggml_indexer_fill(
      GGML_ASSERT(blk_cells->ne[0] % r == 0);
      GGML_ASSERT(k->ne[0] == w->ne[0]);
      GGML_ASSERT(n_dims <= k->ne[0] && n_dims % 2 == 0);
@@ -43731,7 +43733,7 @@ index 0c7fcf672..a9f6a3701 100644
  private:
      void clear();
 diff --git a/src/llama-context-mask.cpp b/src/llama-context-mask.cpp
-index 828766c12..83ef78d3f 100644
+index 828766c12..6b7bfe179 100644
 --- a/src/llama-context-mask.cpp
 +++ b/src/llama-context-mask.cpp
 @@ -5,6 +5,7 @@
@@ -43742,12 +43744,16 @@ index 828766c12..83ef78d3f 100644
  
  #include "llama-context.h"
  
-@@ -48,6 +49,9 @@ bool llama_context::kq_mask_packed_reachable() const {
+@@ -47,7 +48,13 @@ bool llama_context::kq_mask_packed_reachable() const {
+     // range, llama_kv_cache::kq_mask_derivable_seqs); a batch they cannot serve latches `kq_mask_multiseq_seen` in
      // decode() and re-reserves once.  Without the multi-sequence form (LLAMA_KQ_MASK_DERIVED_MULTISEQ=0, or a memory
      // it does not cover) such batches take the packed mask.
++    const bool multi_enabled = cparams.kv_unified
++            ? llama_kv_cache::kq_mask_derived_multiseq_enabled()
++            : llama_kv_cache::kq_mask_derived_multistream_enabled();
      const bool multiseq_packed = cparams.n_seq_max > 1 &&
 +            (kq_mask_multiseq_seen || !cparams.kq_mask_derived || kq_mask_kvs().empty() ||
-+             !llama_kv_cache::kq_mask_derived_multiseq_enabled());
++             !multi_enabled);
 +
      if (model.hparams.n_pos_per_embd() > 1) {
          // 2-D (M-RoPE) positions.  Only a caller that can submit them (a multimodal projector) needs the
@@ -43865,7 +43871,7 @@ index dd2d25213..18e0c299b 100644
 +        return (uint32_t) band;
  }
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index f742023e4..1cd8b7342 100644
+index 63f3dacbf..4fa18193d 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -25,6 +25,7 @@
@@ -44574,8 +44580,8 @@ index f742023e4..1cd8b7342 100644
 +                (!memory || memory->n_layers_in_file() == 0)) {
 +            throw std::runtime_error(std::string("kv_offload_dir is not supported for ") + llm_arch_name(model.arch));
 +        }
-     }
- 
++    }
++
 +    // init backends
 +    if (!hparams.vocab_only) {
 +        LLAMA_LOG_DEBUG("%s: enumerating backends\n", __func__);
@@ -44818,8 +44824,8 @@ index f742023e4..1cd8b7342 100644
 +        for (int i = 0; i < n_vocab; ++i) {
 +            sampling.token_ids_full_vocab[i] = i;
 +        }
-+    }
-+
+     }
+ 
 +    // registered last, so that a constructor that throws leaves no dangling child in the parent
 +    if (sched_child) {
 +        ctx_parent->ctx_children.push_back(this);
@@ -44873,7 +44879,49 @@ index f742023e4..1cd8b7342 100644
              if (verified_by_query) {
                  // the marker is what the gate greps for: "enabled" is only claimed here after the
                  // acting device was asked about the op itself (ggml_backend_dev_supports_op), never
-@@ -2493,7 +3426,6 @@ bool llama_context::set_adapter_cvec(
+@@ -801,25 +1734,26 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
+ 
+     // note: after the flash attention probe, so that cparams.flash_attn is already resolved
+     if (cparams.auto_kq_mask_derived) {
+-        // The derived form needs a single KV stream: llama_kv_cache::kq_mask_derivable() rejects a
+-        // multi-stream cache.  That is `n_seq_max > 1` without kv_unified for the plain cache, and
+-        // always `n_seq_max > 1` for the dsv4 caches (deepseek4 and deepseek41), which keep
+-        // per-sequence streams even in unified mode (llama_kv_cache_dsv4 pins
+-        // unified_raw/unified_compressed to false).  Do not run the probe there - it forces a
+-        // single-sequence graph, and on a multi-stream cache that is a shape the cache-layout-driven
+-        // attention builders reject (dsv4's lightning indexer ties its query stream count to the
+-        // cache K's ne[3] while its mask uses the plan's stream count, so mask->ne[1] != q->ne[2]
+-        // and ggml_lightning_indexer asserts; V4.1's indexer asserts the same way, issue #300).
+-        // Derived is dead in that configuration anyway, so skipping the probe loses nothing.
+-        const bool multi_stream = n_seqs > 1 && (!cparams.kv_unified ||
+-                model.arch == LLM_ARCH_DEEPSEEK4 || model.arch == LLM_ARCH_DEEPSEEK41);
+-
+-        if (multi_stream) {
++        // dsv4 caches keep per-sequence streams even in unified mode and tie the lightning indexer
++        // query stream count to cache K ne[3]; keep them disabled for multi-sequence caches.
++        const bool dsv4_multi = n_seqs > 1 &&
++                (model.arch == LLM_ARCH_DEEPSEEK4 || model.arch == LLM_ARCH_DEEPSEEK41);
++        const bool multi_stream_cache = n_seqs > 1 && !cparams.kv_unified;
++        const bool multi_stream_disabled = dsv4_multi ||
++                (multi_stream_cache && !llama_kv_cache::kq_mask_derived_multistream_enabled());
++
++        if (multi_stream_disabled) {
+             LLAMA_LOG_INFO("%s: derived kq mask disabled (multi-stream KV cache)\n", func);
+             cparams.kq_mask_derived = false;
+         } else {
+             LLAMA_LOG_INFO("%s: resolving derived kq mask support:\n", func);
+-            resolve(llm_fused_op_kq_derived_probe, cparams.kq_mask_derived);
++            if (multi_stream_cache) {
++                llm_fused_op_probe probe = llm_fused_op_kq_derived_probe;
++                probe.n_seqs = n_seqs;
++                resolve(probe, cparams.kq_mask_derived);
++            } else {
++                resolve(llm_fused_op_kq_derived_probe, cparams.kq_mask_derived);
++            }
+         }
+         cparams.auto_kq_mask_derived = false;
+     }
+@@ -2493,7 +3427,6 @@ bool llama_context::set_adapter_cvec(
      return res;
  }
  
@@ -44881,7 +44929,7 @@ index f742023e4..1cd8b7342 100644
      // OPEN 2: how much wider than the last settled narrow layout the live work region must be before the
      // compute reserve is dropped and re-reserved.  A material difference only -- the narrow layout varies a
      // little between a 1-token decode and an `n_rs_seq + 1`-token verify pass, and dropping for that would
-@@ -2508,7 +3440,6 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
+@@ -2508,7 +3441,6 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
          return nullptr;
      }
  
@@ -44889,7 +44937,7 @@ index f742023e4..1cd8b7342 100644
      // TODO #42 (OPEN 1): release the wide-prefill compute layout at the prefill -> decode transition so
      // the MoE expert-cache arena can be sized large.  ON by default for every tool now that the
      // movable-boundary slab can reclaim a wide layout later (the boundary move evicts only the arena
-@@ -2798,7 +3729,6 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
+@@ -2798,7 +3730,6 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
  
      // the new graph parameters
      // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
@@ -44897,7 +44945,7 @@ index f742023e4..1cd8b7342 100644
      const auto gparams = graph_params(res, ubatch, mctx, gtype, lane);
  
      // halo-hybrid: the graph-reuse state is tracked per lane (lane 0 in gf_res_prev_active, lane 1 in its own)
-@@ -2820,20 +3750,24 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
+@@ -2820,20 +3751,24 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
          cparams.pipeline_parallel && ubatch.n_tokens > 65 && !pipeline_prefill_reuse;
  
      // the graph is no longer allocated if a context that shares the compute buffers reallocated them
@@ -44926,7 +44974,7 @@ index f742023e4..1cd8b7342 100644
          ggml_backend_sched_reset(lane_sched(lane));
          ggml_backend_sched_set_eval_callback(lane_sched(lane), cparams.cb_eval, cparams.cb_eval_user_data);
  
-@@ -2854,7 +3788,6 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
+@@ -2854,7 +3789,6 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
              return nullptr;
          }
  
@@ -44934,7 +44982,7 @@ index f742023e4..1cd8b7342 100644
          // wip/moe-verify-fusions (narrow-2): route the MTP draft context's compute allocation to the
          // slab's pinned narrow-2 region (the reserve-time toggle in `graph_reserve` does not cover the
          // first `alloc_graph`).  A draft that shares its parent's compute buffers uses the shared pool
-@@ -2874,6 +3807,7 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
+@@ -2874,6 +3808,7 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
                  ggml_backend_dev_slab_compute_plain(d.dev, false);
              }
          }
@@ -44942,7 +44990,7 @@ index f742023e4..1cd8b7342 100644
              LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
              // a failed allocation can free the compute buffer, and a new one at the same address does not hold the MoE cache banks
              if (moe_cache) {
-@@ -2883,7 +3817,6 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
+@@ -2883,7 +3818,6 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
              return nullptr;
          }
  
@@ -44950,7 +44998,7 @@ index f742023e4..1cd8b7342 100644
          act = res;
      }
  
-@@ -2903,15 +3836,25 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
+@@ -2903,15 +3837,25 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
          if (ubatch.has_embd() && cparams.embeddings_input_dev) {
              ggml_backend_sched_synchronize(sched.get());
          }
@@ -44977,7 +45025,7 @@ index f742023e4..1cd8b7342 100644
      auto * res = prepare_ubatch(ubatch, gtype, mctx, ret, 0);
      if (!res) {
          return nullptr;
-@@ -3214,7 +4157,52 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
+@@ -3214,7 +4158,52 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
  
  // LLAMA_MTP_TAIL_READBACK=0: disable the prompt-tail readback skip on both halves (this ubatch's nextn copy and
  // the MTP hook's early return, which is what stops llama_get_embeddings_nextn() from draining the backends).
@@ -45030,7 +45078,7 @@ index f742023e4..1cd8b7342 100644
      struct sched_alt_restore {
          llama_context * ctx;
          ~sched_alt_restore() { ctx->sched_alt_select(false); }
-@@ -3398,6 +4386,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -3401,6 +4390,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
  
      // unified PLE manager read-ahead: predict this batch's rows and start fetching
      // them under the ubatches' compute (a no-op for models without a managed table).
@@ -45039,7 +45087,7 @@ index f742023e4..1cd8b7342 100644
      while (true) {
          mctx = memory->init_batch(*balloc, n_ubatch_eff, embd_all);
          if (!mctx) {
-@@ -3459,6 +4449,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -3462,6 +4453,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
      // the MTP hook's early return, which is what stops llama_get_embeddings_nextn() from draining the backends).  That
      // is the pre-r118 behaviour with LLAMA_MTP_INGEST_TAIL still set.  Bisect/debug kill-switch; the skip is on by
      // default, and without LLAMA_MTP_INGEST_TAIL no row's threshold is above 0, so it cannot trigger.
@@ -45049,7 +45097,7 @@ index f742023e4..1cd8b7342 100644
      auto sync_readback = [&](ggml_tensor * t, ggml_backend_sched_t sched_x) {
          if (t == nullptr) {
              return;
-@@ -3672,6 +4665,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -3675,6 +4669,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
              // ingested row although its own position is below the threshold.  The scan runs only when the nextn rows
              // are extracted at all, so a decode without them (every non-MTP run) is untouched.
              bool nextn_unneeded = false;
@@ -45061,7 +45109,7 @@ index f742023e4..1cd8b7342 100644
                  if (nextn_unneeded) {
                      // the host row bookkeeping below is kept: embd_batch_idxs must stay aligned with the dense unmasked
                      // host rows, or output_reorder()'s nextn permutation would place a later ub's rows wrongly
-@@ -3953,7 +4951,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -3956,7 +4955,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
              // ingested row although its own position is below the threshold.  The scan runs only when the nextn rows
              // are extracted at all, so a decode without them (every non-MTP run) is untouched.
              bool nextn_unneeded = false;
@@ -45073,7 +45121,7 @@ index f742023e4..1cd8b7342 100644
                  if (nextn_unneeded) {
                      // the host row bookkeeping below is kept: embd_batch_idxs must stay aligned with the dense unmasked
                      // host rows, or output_reorder()'s nextn permutation would place a later ubatch's rows wrongly
-@@ -4588,6 +5590,19 @@ ggml_cgraph * llama_context::graph_reserve(
+@@ -4591,6 +5594,19 @@ ggml_cgraph * llama_context::graph_reserve(
      auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type), lane);
  
      // Keep the worst-case reserve graph at the full-row nextn tail so the reserved compute buffer is unchanged.
@@ -45093,7 +45141,7 @@ index f742023e4..1cd8b7342 100644
      if (packed_kq_mask) {
          gparams.cparams.kq_mask_derived = false;
      }
-@@ -4683,6 +5698,28 @@ llm_graph_params llama_context::graph_params(
+@@ -4686,6 +5702,28 @@ llm_graph_params llama_context::graph_params(
                            llm_graph_type   gtype) const {
                            llm_graph_type   gtype,
      sched_build = lane_sched(lane);
@@ -45122,7 +45170,7 @@ index f742023e4..1cd8b7342 100644
      return {
          /*.model       =*/ &model,
          /*.cparams     =*/ cparams,
-@@ -4885,15 +5922,35 @@ uint64_t llama_state_seq_compat_id(const llama_context * ctx) {
+@@ -4888,15 +5926,35 @@ uint64_t llama_state_seq_compat_id(const llama_context * ctx) {
      add(cparams.ctx_type);
      add(cparams.n_rs_seq);
      add(cparams.causal_attn);
@@ -45165,7 +45213,7 @@ index f742023e4..1cd8b7342 100644
          add(rp.n_rot);
          add(rp.n_offs);
          add(rp.type);
-@@ -4905,6 +5962,22 @@ uint64_t llama_state_seq_compat_id(const llama_context * ctx) {
+@@ -4908,6 +5966,22 @@ uint64_t llama_state_seq_compat_id(const llama_context * ctx) {
          add(rp.beta_fast);
          add(rp.beta_slow);
          io.write_string(rp.factors ? ggml_get_name(rp.factors) : "");
@@ -45188,7 +45236,7 @@ index f742023e4..1cd8b7342 100644
      }
  
      if (const auto * memory = ctx->get_memory()) {
-@@ -4939,6 +6012,19 @@ private:
+@@ -4942,6 +6016,19 @@ private:
      size_t size_written = 0;
  };
  
@@ -45208,7 +45256,7 @@ index f742023e4..1cd8b7342 100644
  static size_t llama_state_async_max_bytes() {
      static const size_t max_bytes = [] {
          const char * e = getenv("LLAMA_STATE_ASYNC_MAX_MIB");
-@@ -7263,6 +8349,7 @@ llama_context_params llama_context_default_params() {
+@@ -7266,6 +8353,7 @@ llama_context_params llama_context_default_params() {
          /*.n_ubatch                    =*/ 512,
          /*.n_seq_max                   =*/ 1,
          /*.n_rs_seq                    =*/ 0,
@@ -45216,7 +45264,7 @@ index f742023e4..1cd8b7342 100644
          /*.n_outputs_max               =*/ 0,
          /*.n_outputs_max_per_seq       =*/ 1,
          /*.n_threads                   =*/ GGML_DEFAULT_N_THREADS, // TODO: better default
-@@ -7640,6 +8727,8 @@ bool llama_uses_kv_rows(const llama_context * ctx) {
+@@ -7643,6 +8731,8 @@ bool llama_uses_kv_rows(const llama_context * ctx) {
      return ctx->uses_kv_rows();
  }
  
@@ -45927,7 +45975,7 @@ index feda32622..f5edf3136 100644
  
                  if (*pos != '}') {
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index e4f698def..10839938c 100644
+index e4f698def..1de9a8e38 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -7,6 +7,8 @@
@@ -46045,7 +46093,7 @@ index e4f698def..10839938c 100644
      const auto n_kv     = mctx->get_n_kv();
      const auto n_tokens = ubatch.n_tokens;
      const auto n_stream = cparams.kv_unified ? 1 : ubatch.n_seqs_unq;
-@@ -43,9 +128,83 @@ static ggml_tensor * build_attn_inp_kq_mask(
+@@ -43,9 +128,88 @@ static ggml_tensor * build_attn_inp_kq_mask(
      // flash attention and the lightning indexer require an f16 mask
      const auto type = (cparams.flash_attn || force_f16) ? GGML_TYPE_F16 : GGML_TYPE_F32;
  
@@ -46060,8 +46108,11 @@ index e4f698def..10839938c 100644
 +    // instead of this mask.  The mask itself is still created and still filled whenever anything else
 +    // consumes it - only when it ends up with no consumer at all does the allocator leave it
 +    // unallocated (no VRAM, no host copy, no per-ubatch fill).
++    const bool derived_stream_ok = n_stream == 1 ||
++            (llama_kv_cache::kq_mask_derived_multistream_enabled() &&
++             n_stream == mctx->get_n_stream() && n_tokens % n_stream == 0);
 +    if (allow_derived && cparams.kq_mask_derived && cparams.flash_attn &&
-+            n_stream == 1 && n_kv % LLM_KQ_MASK_DERIVED_KV_STRIDE == 0 && mctx->kq_mask_derivable(ubatch)) {
++            derived_stream_ok && n_kv % LLM_KQ_MASK_DERIVED_KV_STRIDE == 0 && mctx->kq_mask_derivable(ubatch)) {
 +        auto inp = std::make_unique<llm_graph_input_kq_derived>(hparams, cparams, mctx,
 +                kq_derived_subcache_of(this->mctx, mctx));
 +
@@ -46118,12 +46169,14 @@ index e4f698def..10839938c 100644
 +
 +    const auto n_tokens = params.ubatch.n_tokens;
 +    const auto n_stream = params.cparams.kv_unified ? 1 : params.ubatch.n_seqs_unq;
++    const bool multi_ok = llama_kv_cache::kq_mask_derived_multistream_enabled();
 +
 +    bool res = true;
 +
 +    res &= cell_pos != nullptr && cell_pos->ne[0] == (int64_t) mctx->get_n_kv();
-+    res &= n_stream == 1 && cell_pos->ne[1] == n_stream;
++    res &= (n_stream == 1 || multi_ok) && n_stream == mctx->get_n_stream() && cell_pos->ne[1] == n_stream;
 +    res &= tok_lo != nullptr && tok_hi != nullptr;
++    res &= tok_lo->ne[1] == n_stream && tok_hi->ne[1] == n_stream;
 +    res &= n_tokens%n_stream == 0 && tok_lo->ne[0] == n_tokens/n_stream && tok_hi->ne[0] == n_tokens/n_stream;
 +
 +    // the derived form has to stay applicable for the new batch - the same predicate that decided
@@ -46132,7 +46185,7 @@ index e4f698def..10839938c 100644
  
      return res;
  }
-@@ -102,11 +261,11 @@ static bool can_reuse_attn_mask(
+@@ -102,11 +266,11 @@ static bool can_reuse_attn_mask(
  }
  
  // KQ mask over the cell lists of kv_rows, or over the whole cache if kv_rows is not used
@@ -46147,7 +46200,7 @@ index e4f698def..10839938c 100644
      llm_attn_mask attn_mask;
  
      attn_mask.n_kv = mctx->get_n_kv();
-@@ -115,15 +274,15 @@ static llm_attn_mask build_attn_inp_attn_mask(
+@@ -115,15 +279,15 @@ static llm_attn_mask build_attn_inp_attn_mask(
  
      if (n_kv_rows == 0) {
          attn_mask.rows = nullptr;
@@ -46166,7 +46219,7 @@ index e4f698def..10839938c 100644
          ggml_set_input(attn_mask.raw);
          ggml_set_name(attn_mask.raw, "attn_inp_kq_mask");
      }
-@@ -572,23 +731,45 @@ void llm_graph_input_cls::set_input(const llama_ubatch * ubatch) {
+@@ -572,23 +736,45 @@ void llm_graph_input_cls::set_input(const llama_ubatch * ubatch) {
      }
  }
  
@@ -46222,7 +46275,7 @@ index e4f698def..10839938c 100644
      set_input_rep(mctx, ubatch);
  }
  
-@@ -788,6 +969,8 @@ bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
+@@ -788,6 +974,8 @@ bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
  void llm_graph_input_attn_k::set_input(const llama_ubatch * ubatch) {
      mctx->set_input_k_idxs(self_k_idxs, ubatch);
  
@@ -46231,7 +46284,7 @@ index e4f698def..10839938c 100644
      mctx->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
  }
  
-@@ -1224,7 +1407,7 @@ static void dsv4_build_comp_inputs(
+@@ -1224,7 +1412,7 @@ static void dsv4_build_comp_inputs(
          GGML_ASSERT(n_stream > 0);
          GGML_ASSERT(n_tokens%n_stream == 0);
  
@@ -46240,7 +46293,7 @@ index e4f698def..10839938c 100644
          ggml_set_input(inp.kq_mask);
          ggml_set_name(inp.kq_mask, (std::string("dsv4_") + name + "_kq_mask").c_str());
      }
-@@ -1324,20 +1507,13 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
+@@ -1324,20 +1512,13 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
      mctx->get_attn()->set_input_k_idxs(inp_attn->self_k_idxs, ubatch);
      mctx->get_attn()->set_input_v_idxs(inp_attn->self_v_idxs, ubatch);
  
@@ -46265,7 +46318,7 @@ index e4f698def..10839938c 100644
  
      inp_rs->set_input_rep(mctx->get_recr(), ubatch);
  }
-@@ -1376,17 +1552,9 @@ void llm_graph_input_mem_hybrid_k::set_input(const llama_ubatch * ubatch) {
+@@ -1376,17 +1557,9 @@ void llm_graph_input_mem_hybrid_k::set_input(const llama_ubatch * ubatch) {
          mctx->get_attn()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
      }
  
@@ -46285,7 +46338,7 @@ index e4f698def..10839938c 100644
  
      inp_rs->set_input_rep(mctx->get_recr(), ubatch);
  }
-@@ -1436,17 +1604,9 @@ void llm_graph_input_mem_hybrid_iswa::set_input(const llama_ubatch * ubatch) {
+@@ -1436,17 +1609,9 @@ void llm_graph_input_mem_hybrid_iswa::set_input(const llama_ubatch * ubatch) {
          attn_ctx->get_swa()->set_input_attn_mask(inp_attn->self_attn_mask_swa, ubatch, cparams.causal_attn);
      }
  
@@ -46305,7 +46358,7 @@ index e4f698def..10839938c 100644
  
      inp_rs->set_input_rep(mctx->get_recr(), ubatch);
  }
-@@ -1518,17 +1678,7 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
+@@ -1518,17 +1683,7 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
          attn_ctx->get_swa()->set_input_relative_pos(self_rel_pos_swa, ubatch, extent_swa);
      }
  
@@ -46324,7 +46377,7 @@ index e4f698def..10839938c 100644
  
      inp_rs->set_input_rep(mctx->get_recr(), ubatch);
  }
-@@ -1619,8 +1769,12 @@ bool llm_graph_input_sampling::can_reuse(const llm_graph_params & params) {
+@@ -1619,8 +1774,12 @@ bool llm_graph_input_sampling::can_reuse(const llm_graph_params & params) {
  llm_graph_result::llm_graph_result(int64_t max_nodes) : max_nodes(max_nodes) {
      reset();
  
@@ -46339,7 +46392,7 @@ index e4f698def..10839938c 100644
  }
  
  int64_t llm_graph_result::get_max_nodes() const {
-@@ -1817,6 +1971,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
+@@ -1817,6 +1976,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
      h_nextn_src      (params.h_nextn_src),
      w_scales         (params.w_scales),
      samplers         (params.samplers),
@@ -46347,7 +46400,7 @@ index e4f698def..10839938c 100644
      cb_func          (params.cb),
      res              (params.res),
      ctx0             (res->get_ctx()),
-@@ -3416,13 +3571,40 @@ ggml_tensor * llm_graph_context::build_attn_mha(
+@@ -3416,13 +3576,40 @@ ggml_tensor * llm_graph_context::build_attn_mha(
              v = ggml_cast(ctx0, v, GGML_TYPE_F16);
          }
  
@@ -46388,7 +46441,7 @@ index e4f698def..10839938c 100644
          }
  
          ggml_flash_attn_ext_set_bias(cur, bias, bias_idxs);
-@@ -3625,12 +3807,8 @@ ggml_tensor * llm_graph_context::build_attn(
+@@ -3625,12 +3812,8 @@ ggml_tensor * llm_graph_context::build_attn(
      return cur;
  }
  
@@ -46403,7 +46456,7 @@ index e4f698def..10839938c 100644
  
      auto inp = std::make_unique<llm_graph_input_attn_kv>(hparams, cparams, mctx_cur);
  
-@@ -3640,7 +3818,7 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
+@@ -3640,7 +3823,7 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
          inp->self_k_idxs = mctx_cur->build_input_k_idxs(ctx0, ubatch);
          inp->self_v_idxs = mctx_cur->build_input_v_idxs(ctx0, ubatch);
  
@@ -46412,7 +46465,7 @@ index e4f698def..10839938c 100644
      }
  
      inp->self_k_rot = mctx_cur->get_k_rot();
-@@ -3652,7 +3830,7 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
+@@ -3652,7 +3835,7 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
  llm_graph_input_attn_kv * llm_graph_context::build_attn_inp_kv() const {
      const auto * mctx_cur = static_cast<const llama_kv_cache_context *>(mctx);
  
@@ -46421,7 +46474,7 @@ index e4f698def..10839938c 100644
  
      return (llm_graph_input_attn_kv *) res->add_input(std::move(inp));
  }
-@@ -3762,6 +3940,13 @@ ggml_tensor * llm_graph_context::build_attn(
+@@ -3762,6 +3945,13 @@ ggml_tensor * llm_graph_context::build_attn(
              ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
              ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
          }
@@ -46435,7 +46488,7 @@ index e4f698def..10839938c 100644
      }
  
      auto * kq_mask = mask ? mask : inp->self_attn_mask.raw;
-@@ -3785,12 +3970,8 @@ ggml_tensor * llm_graph_context::build_attn(
+@@ -3785,12 +3975,8 @@ ggml_tensor * llm_graph_context::build_attn(
      return cur;
  }
  
@@ -46450,7 +46503,7 @@ index e4f698def..10839938c 100644
  
      auto inp = std::make_unique<llm_graph_input_attn_k>(hparams, cparams, mctx_cur);
  
-@@ -3799,7 +3980,7 @@ static std::unique_ptr<llm_graph_input_attn_k> build_attn_inp_k_impl(
+@@ -3799,7 +3985,7 @@ static std::unique_ptr<llm_graph_input_attn_k> build_attn_inp_k_impl(
  
          inp->self_k_idxs = mctx_cur->build_input_k_idxs(ctx0, ubatch);
  
@@ -46459,7 +46512,7 @@ index e4f698def..10839938c 100644
      }
  
      return inp;
-@@ -3808,7 +3989,7 @@ static std::unique_ptr<llm_graph_input_attn_k> build_attn_inp_k_impl(
+@@ -3808,7 +3994,7 @@ static std::unique_ptr<llm_graph_input_attn_k> build_attn_inp_k_impl(
  llm_graph_input_attn_k * llm_graph_context::build_attn_inp_k() const {
      const auto * mctx_cur = static_cast<const llama_kv_cache_context *>(mctx);
  
@@ -46468,7 +46521,7 @@ index e4f698def..10839938c 100644
  
      return (llm_graph_input_attn_k *) res->add_input(std::move(inp));
  }
-@@ -4043,7 +4224,9 @@ static ggml_tensor * build_attn_iswa_impl(
+@@ -4043,7 +4229,9 @@ static ggml_tensor * build_attn_iswa_impl(
  
      // these nodes are added to the graph together so that they are not reordered
      // by doing so, the number of splits in the graph is reduced
@@ -46478,7 +46531,7 @@ index e4f698def..10839938c 100644
      if (v_cur) {
          ggml_build_forward_expand(gf, v_cur);
      }
-@@ -4052,10 +4235,6 @@ static ggml_tensor * build_attn_iswa_impl(
+@@ -4052,10 +4240,6 @@ static ggml_tensor * build_attn_iswa_impl(
          ggml_build_forward_expand(gf, k_cur);
      }
  
@@ -46489,7 +46542,7 @@ index e4f698def..10839938c 100644
      // whole seq fits into batch in training mode
      const bool use_kv_cur = cparams.training && k_cur && v_cur;
      if (use_kv_cur) {
-@@ -4248,25 +4427,23 @@ ggml_tensor * llm_graph_context::build_attn(
+@@ -4248,25 +4432,23 @@ ggml_tensor * llm_graph_context::build_attn(
      return cur;
  }
  
@@ -46521,7 +46574,7 @@ index e4f698def..10839938c 100644
  
          inp->self_k_rot_lid = mctx_cur->get_lid()->get_k_rot();
      }
-@@ -4277,7 +4454,7 @@ static std::unique_ptr<llm_graph_input_attn_k_dsa> build_attn_inp_k_dsa_impl(
+@@ -4277,7 +4459,7 @@ static std::unique_ptr<llm_graph_input_attn_k_dsa> build_attn_inp_k_dsa_impl(
  llm_graph_input_attn_k_dsa * llm_graph_context::build_attn_inp_k_dsa() const {
      const auto * mctx_cur = static_cast<const llama_kv_cache_dsa_context *>(mctx);
  
@@ -46530,7 +46583,7 @@ index e4f698def..10839938c 100644
  
      return (llm_graph_input_attn_k_dsa *) res->add_input(std::move(inp));
  }
-@@ -4285,14 +4462,14 @@ llm_graph_input_attn_k_dsa * llm_graph_context::build_attn_inp_k_dsa() const {
+@@ -4285,14 +4467,14 @@ llm_graph_input_attn_k_dsa * llm_graph_context::build_attn_inp_k_dsa() const {
  llm_graph_input_attn_k_dsa_iswa * llm_graph_context::build_attn_inp_k_dsa_iswa() const {
      const auto * mctx_cur = static_cast<const llama_kv_cache_dsa_iswa_context *>(mctx);
  
@@ -46547,7 +46600,7 @@ index e4f698def..10839938c 100644
  
      auto inp = std::make_unique<llm_graph_input_attn_k_dsa_iswa>(std::move(inp_dsa), std::move(inp_swa), mctx_cur);
  
-@@ -4313,7 +4490,7 @@ llm_graph_input_attn_kv_msa * llm_graph_context::build_attn_inp_kv_msa(bool msa_
+@@ -4313,7 +4495,7 @@ llm_graph_input_attn_kv_msa * llm_graph_context::build_attn_inp_kv_msa(bool msa_
          inp->self_k_idxs = mctx_base->build_input_k_idxs(ctx0, ubatch);
          inp->self_v_idxs = mctx_base->build_input_v_idxs(ctx0, ubatch);
  
@@ -46556,7 +46609,7 @@ index e4f698def..10839938c 100644
      }
  
      inp->self_k_rot = mctx_base->get_k_rot();
-@@ -4338,7 +4515,7 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
+@@ -4338,7 +4520,7 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
          inp->self_k_idxs = mctx_cur->get_base()->build_input_k_idxs(ctx0, ubatch);
          inp->self_v_idxs = mctx_cur->get_base()->build_input_v_idxs(ctx0, ubatch);
  
@@ -46565,7 +46618,7 @@ index e4f698def..10839938c 100644
      }
  
      {
-@@ -4347,7 +4524,7 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
+@@ -4347,7 +4529,7 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
          inp->self_k_idxs_swa = mctx_cur->get_swa()->build_input_k_idxs(ctx0, ubatch);
          inp->self_v_idxs_swa = mctx_cur->get_swa()->build_input_v_idxs(ctx0, ubatch);
  
@@ -46574,7 +46627,7 @@ index e4f698def..10839938c 100644
      }
  
      inp->self_k_rot = mctx_cur->get_base()->get_k_rot();
-@@ -4367,7 +4544,7 @@ llm_graph_input_attn_k_iswa * llm_graph_context::build_attn_inp_k_iswa() const {
+@@ -4367,7 +4549,7 @@ llm_graph_input_attn_k_iswa * llm_graph_context::build_attn_inp_k_iswa() const {
      {
          inp->self_k_idxs = mctx_cur->get_base()->build_input_k_idxs(ctx0, ubatch);
  
@@ -46583,7 +46636,7 @@ index e4f698def..10839938c 100644
      }
  
      {
-@@ -4375,7 +4552,7 @@ llm_graph_input_attn_k_iswa * llm_graph_context::build_attn_inp_k_iswa() const {
+@@ -4375,7 +4557,7 @@ llm_graph_input_attn_k_iswa * llm_graph_context::build_attn_inp_k_iswa() const {
  
          inp->self_k_idxs_swa = mctx_cur->get_swa()->build_input_k_idxs(ctx0, ubatch);
  
@@ -46592,7 +46645,7 @@ index e4f698def..10839938c 100644
      }
  
      inp->self_k_rot = mctx_cur->get_base()->get_k_rot();
-@@ -4428,10 +4605,22 @@ ggml_tensor * llm_graph_context::build_rs(
+@@ -4428,10 +4610,22 @@ ggml_tensor * llm_graph_context::build_rs(
      GGML_UNUSED(rs_size);
      ggml_tensor * states = ggml_reshape_2d(ctx0, s, state_size, s->ne[1]);
  
@@ -46617,7 +46670,7 @@ index e4f698def..10839938c 100644
  
      // copy states
      // NOTE: assuming the copy destinations are ALL contained between rs_head and rs_head + n_rs
-@@ -4449,22 +4638,27 @@ ggml_tensor * llm_graph_context::build_rs(
+@@ -4449,22 +4643,27 @@ ggml_tensor * llm_graph_context::build_rs(
          output_states = ggml_view_2d(ctx0, states_all, state_size, n_seqs, states_all->nb[1], 0);
      } else {
          // move the gathered states into their cells, the readers then read them from the cache
@@ -46654,7 +46707,7 @@ index e4f698def..10839938c 100644
  
      return output_states;
  }
-@@ -4483,11 +4677,19 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
+@@ -4483,11 +4682,19 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
  
      inp->s_copy = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_rs);
      ggml_set_input(inp->s_copy);
@@ -46674,7 +46727,7 @@ index e4f698def..10839938c 100644
  
      inp->head = mctx_cur->get_head();
      inp->rs_z = mctx_cur->get_rs_z();
-@@ -4551,9 +4753,26 @@ ggml_tensor * llm_graph_context::build_rs(
+@@ -4551,9 +4758,26 @@ ggml_tensor * llm_graph_context::build_rs(
      // state: it still holds the n_rs - n_seqs extra states and copies no state of a single sequence ubatch
      ggml_tensor * state_copy = get_state_rows ? inp->s_copy_tail : from_cache ? inp->s_copy_rows : inp->s_copy;
  
@@ -46702,7 +46755,7 @@ index e4f698def..10839938c 100644
  }
  
  void llm_graph_context::build_conv_state_store(
-@@ -4662,7 +4881,7 @@ llm_graph_input_mem_hybrid * llm_graph_context::build_inp_mem_hybrid() const {
+@@ -4662,7 +4886,7 @@ llm_graph_input_mem_hybrid * llm_graph_context::build_inp_mem_hybrid() const {
      const auto * mctx_cur = static_cast<const llama_memory_hybrid_context *>(mctx);
  
      auto inp_rs   = build_rs_inp_impl     (ctx0, ubatch, hparams, cparams, mctx_cur->get_recr());
@@ -46711,7 +46764,7 @@ index e4f698def..10839938c 100644
  
      auto inp = std::make_unique<llm_graph_input_mem_hybrid>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur);
  
-@@ -4673,7 +4892,7 @@ llm_graph_input_mem_hybrid_k * llm_graph_context::build_inp_mem_hybrid_k() const
+@@ -4673,7 +4897,7 @@ llm_graph_input_mem_hybrid_k * llm_graph_context::build_inp_mem_hybrid_k() const
      const auto * mctx_cur = static_cast<const llama_memory_hybrid_context *>(mctx);
  
      auto inp_rs   = build_rs_inp_impl     (ctx0, ubatch, hparams, cparams, mctx_cur->get_recr());
@@ -46720,7 +46773,7 @@ index e4f698def..10839938c 100644
  
      auto inp = std::make_unique<llm_graph_input_mem_hybrid_k>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur);
  
-@@ -4694,14 +4913,14 @@ llm_graph_input_mem_hybrid_iswa * llm_graph_context::build_inp_mem_hybrid_iswa()
+@@ -4694,14 +4918,14 @@ llm_graph_input_mem_hybrid_iswa * llm_graph_context::build_inp_mem_hybrid_iswa()
          inp_attn->self_k_idxs = attn_ctx->get_base()->build_input_k_idxs(ctx0, ubatch);
          inp_attn->self_v_idxs = attn_ctx->get_base()->build_input_v_idxs(ctx0, ubatch);
  
@@ -46737,7 +46790,7 @@ index e4f698def..10839938c 100644
      }
  
      inp_attn->self_k_rot = attn_ctx->get_base()->get_k_rot();
-@@ -4731,14 +4950,14 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
+@@ -4731,14 +4955,14 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
          inp_attn->self_k_idxs = attn_ctx->get_base()->build_input_k_idxs(ctx0, ubatch);
          inp_attn->self_v_idxs = attn_ctx->get_base()->build_input_v_idxs(ctx0, ubatch);
  
@@ -46754,7 +46807,7 @@ index e4f698def..10839938c 100644
      }
  
      inp_attn->self_k_rot = attn_ctx->get_base()->get_k_rot();
-@@ -4945,6 +5164,18 @@ void llm_graph_context::build_layer_inp_dev() const {
+@@ -4945,6 +5169,18 @@ void llm_graph_context::build_layer_inp_dev() const {
      inp->idxs = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_tokens);
      ggml_set_input(inp->idxs);
  
@@ -46773,7 +46826,7 @@ index e4f698def..10839938c 100644
      // row layout: [layer_0 | layer_1 | ...] in ascending layer id order
      int64_t col = 0;
      for (size_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
-@@ -4956,9 +5187,25 @@ void llm_graph_context::build_layer_inp_dev() const {
+@@ -4956,9 +5192,25 @@ void llm_graph_context::build_layer_inp_dev() const {
          GGML_ASSERT(src != nullptr && "layer input tensor is null");
          GGML_ASSERT(src->ne[0] == n_embd);
  
@@ -46799,7 +46852,7 @@ index e4f698def..10839938c 100644
      }
      GGML_ASSERT(col*n_embd == layer_inp_dev->ne[0]);
  
-@@ -4967,19 +5214,39 @@ void llm_graph_context::build_layer_inp_dev() const {
+@@ -4967,19 +5219,39 @@ void llm_graph_context::build_layer_inp_dev() const {
  
  void llm_graph_context::build_h_nextn_dev() const {
      ggml_tensor * src = res->t_h_nextn;
@@ -47537,19 +47590,19 @@ index ecd186b10..4edd0fee8 100644
      return true;
  }
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index 5854370cc..357deae98 100644
+index ac6904c84..a327c9343 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
-@@ -5,6 +5,8 @@
- #include "llama-kv-cells.h"
+@@ -6,6 +6,8 @@
  #include "llama-memory.h"
  
+ #include <cstdlib>
 +#include <functional>
 +#include <map>
  #include <memory>
  #include <set>
  #include <unordered_map>
-@@ -119,11 +121,29 @@ public:
+@@ -120,11 +122,29 @@ public:
                   const char *   name_tag = "",
          // lightning indexer keys are rotated with the indexer RoPE parameters
                         bool   is_indexer = false,
@@ -47580,7 +47633,7 @@ index 5854370cc..357deae98 100644
  
      // the K/V of layer il are in the file-backed host buffer
      bool layer_in_file(int32_t il) const { return kv_file_layers.count(il) > 0; }
-@@ -148,9 +168,42 @@ public:
+@@ -149,9 +169,42 @@ public:
  
      void clear(bool data) override;
  
@@ -47623,7 +47676,7 @@ index 5854370cc..357deae98 100644
      void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) override;
      void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) override;
  
-@@ -158,6 +211,12 @@ public:
+@@ -159,6 +212,12 @@ public:
      llama_pos seq_pos_max(llama_seq_id seq_id) const override;
  
      std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
@@ -47636,7 +47689,7 @@ index 5854370cc..357deae98 100644
  
      uint32_t n_layers_in_file() const override;
  
-@@ -173,7 +232,22 @@ public:
+@@ -174,7 +233,22 @@ public:
      uint32_t get_size()     const;
      uint32_t get_n_seq_max() const;
      uint32_t get_n_stream() const;
@@ -47659,7 +47712,7 @@ index 5854370cc..357deae98 100644
      bool kv_pool_serves(uint32_t n_rows) const;
      // the compact pool's K/V views (same 4-D layout as get_k/get_v, over the pool's cells)
      ggml_tensor * get_k_pool(ggml_context * ctx, int32_t il) const;
-@@ -214,10 +288,10 @@ public:
+@@ -215,10 +289,10 @@ public:
      // graph_build API
      //
  
@@ -47671,7 +47724,7 @@ index 5854370cc..357deae98 100644
  
      // attention over the cells of each sequence of the ubatch instead of the whole cache (see ggml_flash_attn_ext_rows)
      // the ubatch splits into n_slices groups of tokens with one sequence each
-@@ -253,6 +327,12 @@ public:
+@@ -254,6 +328,12 @@ public:
      // if cont == true, then the slot must be continuous
      // return empty slot_info on failure
      slot_info find_slot(const llama_ubatch & ubatch, bool cont) const;
@@ -47684,27 +47737,30 @@ index 5854370cc..357deae98 100644
  
      // emplace the ubatch context into slot: [sinfo.idxs[0...ubatch.n_tokens - 1]]
      void apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch);
-@@ -267,6 +347,8 @@ public:
-     std::vector<ggml_tensor *> get_k_rot() const;
-     std::vector<ggml_tensor *> get_v_rot() const;
+@@ -277,7 +357,8 @@ public:
+         return enabled;
+     }
  
+-
 +    // llama_memory_i: the graph entries (nodes + leafs) the Hadamard rotation adds to every graph
 +    uint32_t graph_extra_entries() const override;
  
      void set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
      void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
-@@ -285,6 +367,10 @@ public:
+@@ -296,7 +377,11 @@ public:
      void set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
              const llama_ubatch * ubatch, const slot_info & sinfo, uint32_t kpool, uint32_t n_kv) const;
      void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
+-    bool kq_mask_derivable(const llama_ubatch & ubatch) const;
 +
 +    // V3 derived kq mask: true when the packed mask for this batch can be replaced by the compact
 +    // per-cell state (see set_input_kq_derived).  The predicate is exactly the shape the phase-1
 +    // host oracle proved bit-exact against the packed fill - extend it only with new coverage.
-     bool kq_mask_derivable(const llama_ubatch & ubatch) const;
++    bool kq_mask_derivable(const llama_ubatch & ubatch, const slot_info * sinfo = nullptr) const;
  
      // the derived kq mask over several sequences (LLAMA_KQ_MASK_DERIVED_MULTISEQ, on unless 0): each sequence of the
-@@ -293,7 +379,11 @@ public:
+     // batch gets its own position range, so it needs every cell to carry at most one of `seqs` and every position below
+@@ -304,7 +389,11 @@ public:
      static bool kq_mask_derived_multiseq_enabled();
      // a batch of several sequences takes the derived form only above this many tokens: the multi-slot verify batches below
      // it (2 x 6, 4 x 6, 2 x 16 rows) keep the packed mask, whose few MiB the reserve covers, and the per-ubatch checks
@@ -47716,7 +47772,7 @@ index 5854370cc..357deae98 100644
  
      // true if llama_kv_cell_ext holds information that has to survive a state save/restore
      bool has_cell_ext() const;
-@@ -336,9 +426,21 @@ private:
+@@ -347,9 +436,21 @@ private:
      const uint32_t n_seq_max = 1;
      const uint32_t n_stream  = 1;
  
@@ -47738,7 +47794,7 @@ index 5854370cc..357deae98 100644
  
      const bool is_indexer = false;
  
-@@ -378,6 +480,61 @@ private:
+@@ -389,6 +490,61 @@ private:
      // ggml contexts for the KV cache along with the allocated backend buffers:
      llama_memory_bufs ctxs_bufs;
  
@@ -47800,7 +47856,7 @@ index 5854370cc..357deae98 100644
      // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())
      // note: this is not part of the KV state and it's only used to speed-up the find_slot() method
      std::vector<uint32_t> v_heads;
-@@ -396,10 +553,27 @@ private:
+@@ -407,10 +563,27 @@ private:
      stream_copy_info sc_info;
  
      std::vector<kv_layer> layers;
@@ -47828,18 +47884,20 @@ index 5854370cc..357deae98 100644
  
      // model layer id -> KV cache layer id
      std::unordered_map<int32_t, int32_t> map_layer_ids;
-@@ -482,6 +656,10 @@ public:
+@@ -492,7 +665,12 @@ public:
+ 
      uint32_t get_n_kv() const;
      uint32_t get_n_kv_rows() const;
- 
++    uint32_t get_n_stream() const;
++
 +    // wip/kv-residency (TODO #118) B2: see llama_kv_cache::is_streaming
 +    bool is_streaming(uint32_t n_kv_asked) const;
-+
+ 
 +    // wip/adaptive-kv-stream-comparison: this cache is windowed, so its spill can be staged (§2.5)
      bool has_kv_pool() const;
      // the K/V views of the compact pool (same 4-D layout as get_k/get_v, n_kv = the pool's cells)
      ggml_tensor * get_k_pool(ggml_context * ctx, int32_t il) const;
-@@ -535,6 +713,9 @@ public:
+@@ -546,6 +724,9 @@ public:
  
      // V3 derived kq mask - see llama_kv_cache::kq_mask_derivable
      bool kq_mask_derivable(const llama_ubatch & ubatch) const;
@@ -48072,14 +48130,37 @@ index a24609436..776b94d38 100644
      // this way seq_pos[s].begin() and seq_pos[s].rbegin() give us the min/max positions currently in the cache
      // and upper_bound() on a position finds the nearest cell of the sequence in logarithmic time
 diff --git a/src/llama-kv-mask.cpp b/src/llama-kv-mask.cpp
-index c0e0d0f11..4ed5c8493 100644
+index c0e0d0f11..80f60dc51 100644
 --- a/src/llama-kv-mask.cpp
 +++ b/src/llama-kv-mask.cpp
-@@ -58,13 +58,17 @@ bool llama_kv_cache::kq_mask_derived_multiseq_enabled() {
+@@ -58,13 +58,40 @@ bool llama_kv_cache::kq_mask_derived_multiseq_enabled() {
  }
  
  bool llama_kv_cache::kq_mask_derivable_seqs(const llama_seq_id * seqs, uint32_t n_seqs, llama_pos pos_max) const {
-+    if (!kq_mask_derived_multiseq_enabled() || n_stream != 1 || n_seqs > LLAMA_MAX_SEQ || pos_max >= KQ_DERIVED_SEQ_STRIDE) {
++    if (n_stream > 1) {
++        if (!kq_mask_derived_multistream_enabled() || n_seqs == 0 || n_seqs > n_stream) {
++            return false;
++        }
++        uint32_t s0 = n_stream;
++        uint32_t s1 = 0;
++        std::vector<uint8_t> seen_stream(n_stream, 0);
++        for (uint32_t k = 0; k < n_seqs; ++k) {
++            if (seqs[k] < 0 || (size_t) seqs[k] >= seq_to_stream.size()) {
++                return false;
++            }
++            const uint32_t strm = seq_to_stream[seqs[k]];
++            if (strm >= n_stream || seen_stream[strm]) {
++                return false;
++            }
++            seen_stream[strm] = 1;
++            s0 = std::min(s0, strm);
++            s1 = std::max(s1, strm);
++        }
++        // streams must form a contiguous range [s0, s1] matching get_k() slice width
++        return (s1 - s0 + 1) == n_seqs;
++    }
++
++    if (!kq_mask_derived_multiseq_enabled() || n_seqs > LLAMA_MAX_SEQ || pos_max >= KQ_DERIVED_SEQ_STRIDE) {
          return false;
 +    }
  
@@ -48093,7 +48174,104 @@ index c0e0d0f11..4ed5c8493 100644
          in_batch.set(seqs[k]);
      }
  
-@@ -119,7 +123,9 @@ bool llama_kv_cache::kq_mask_derivable(const llama_ubatch & ubatch) const {
+@@ -84,19 +111,88 @@ bool llama_kv_cache::kq_mask_derivable_seqs(const llama_seq_id * seqs, uint32_t
+     return true;
+ }
+ 
+-bool llama_kv_cache::kq_mask_derivable(const llama_ubatch & ubatch) const {
++bool llama_kv_cache::kq_mask_derivable(const llama_ubatch & ubatch, const slot_info * sinfo) const {
+     // alibi writes a distance into the mask, that is a value, not a predicate
+     if (hparams.use_alibi) {
+         return false;
+     }
+ 
+-    // a single KV stream too: build_attn_mha derives the attention stream count from the KV tensor
+-    // (k->ne[3] == the cache's n_stream), so a multi-stream cache (n_seq_max > 1 without kv_unified)
+-    // cannot use the derived form even when the ubatch holds a single sequence.  Without this the
+-    // derived tok_lo is built for one stream while Q is reshaped for n_seq_max streams and the
+-    // shape assert in ggml_flash_attn_ext_add_kq_derived fires at context creation.
+-    if (n_stream != 1) {
+-        return false;
++    if (n_stream > 1) {
++        if (!kq_mask_derived_multistream_enabled()) {
++            return false;
++        }
++
++        const uint32_t ns = ubatch.n_seqs_unq;
++        if (ns == 0 || !ubatch.equal_seqs() || ubatch.n_tokens % ns != 0) {
++            return false;
++        }
++
++        // build_attn_mha derives attention stream count from k->ne[3] == sinfo.s1 - sinfo.s0 + 1
++        if (sinfo != nullptr) {
++            const uint32_t ns_kv = sinfo->s1 - sinfo->s0 + 1;
++            if (ns_kv != ns) {
++                return false;
++            }
++        }
++
++        const uint32_t n_tps = ubatch.n_tokens / ns;
++        // per-stream query length must exceed vec/decode threshold
++        if (n_tps <= 8) {
++            return false;
++        }
++
++        uint32_t s0_expected = 0;
++        for (uint32_t s = 0; s < ns; ++s) {
++            const llama_seq_id seq_s = ubatch.seq_id_unq[s];
++            if (seq_s < 0 || (size_t) seq_s >= seq_to_stream.size()) {
++                return false;
++            }
++            const uint32_t strm = seq_to_stream[seq_s];
++            if (strm >= n_stream) {
++                return false;
++            }
++            if (s == 0) {
++                s0_expected = sinfo != nullptr ? sinfo->s0 : strm;
++            }
++            if (strm != s0_expected + s) {
++                return false;
++            }
++            for (uint32_t ii = 0; ii < n_tps; ++ii) {
++                const uint32_t i = s*n_tps + ii;
++                if (ubatch.n_seq_id[i] != 1 || ubatch.seq_id[i] == nullptr || ubatch.seq_id[i][0] != seq_s) {
++                    return false;
++                }
++            }
++        }
++
++        if (ubatch.is_pos_2d()) {
++            for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
++                const llama_pos p = ubatch.pos[i];
++
++                if (p != ubatch.pos[i + ubatch.n_tokens    ] ||
++                    p != ubatch.pos[i + 2*ubatch.n_tokens]) {
++                    return false;
++                }
++            }
++
++            for (uint32_t s = 0; s < ns; ++s) {
++                const llama_seq_id seq_s = ubatch.seq_id_unq[s];
++                const auto & cells = v_cells.at(seq_to_stream[seq_s]);
++
++                for (uint32_t j = 0; j < cells.size(); ++j) {
++                    if (cells.is_empty(j) || !cells.seq_has(j, seq_s)) {
++                        continue;
++                    }
++
++                    const auto & e = cells.ext_get(j);
++                    if (e.x != e.y || e.x != cells.pos_get(j)) {
++                        return false;
++                    }
++                }
++            }
++        }
++
++        return true;
+     }
+ 
+     // prefill-shaped batches only: below this the packed mask is a few hundred KiB, the launcher may
+@@ -119,7 +215,9 @@ bool llama_kv_cache::kq_mask_derivable(const llama_ubatch & ubatch) const {
              }
              pos_max = std::max(pos_max, ubatch.pos[i]);
          }
@@ -48103,7 +48281,7 @@ index c0e0d0f11..4ed5c8493 100644
      }
  
      // M-RoPE: the derived form carries no 2-D ext clause, so it is only usable while the positions
-@@ -141,6 +147,7 @@ bool llama_kv_cache::kq_mask_derivable(const llama_ubatch & ubatch) const {
+@@ -141,6 +239,7 @@ bool llama_kv_cache::kq_mask_derivable(const llama_ubatch & ubatch) const {
              in_batch.set(ubatch.seq_id_unq[k]);
          }
  
@@ -48111,7 +48289,7 @@ index c0e0d0f11..4ed5c8493 100644
              if (cells.is_empty(j) || (cells.seq_get_all(j) & in_batch).none()) {
                  continue;
              }
-@@ -150,6 +157,7 @@ bool llama_kv_cache::kq_mask_derivable(const llama_ubatch & ubatch) const {
+@@ -150,6 +249,7 @@ bool llama_kv_cache::kq_mask_derivable(const llama_ubatch & ubatch) const {
              if (e.x != e.y || e.x != cells.pos_get(j)) {
                  return false;
              }
@@ -48119,8 +48297,38 @@ index c0e0d0f11..4ed5c8493 100644
      }
  
      return true;
-@@ -186,8 +194,15 @@ void llama_kv_cache::set_input_kq_derived(
+@@ -162,32 +262,31 @@ void llama_kv_cache::set_input_kq_derived(
+     GGML_ASSERT(ggml_backend_buffer_is_host(tok_lo->buffer));
+     GGML_ASSERT(ggml_backend_buffer_is_host(tok_hi->buffer));
+ 
+-    const int64_t n_kv     = cell_pos->ne[0];
++    const int64_t n_kv       = cell_pos->ne[0];
+     const int64_t n_stream_l = cell_pos->ne[1];
+-    const int64_t n_tps    = tok_lo->ne[0];
++    const int64_t n_tps      = tok_lo->ne[0];
+ 
+     GGML_ASSERT(tok_hi->ne[0] == n_tps && tok_lo->ne[1] == n_stream_l && tok_hi->ne[1] == n_stream_l);
+     GGML_ASSERT(n_tps*n_stream_l == (int64_t) ubatch->n_tokens);
+ 
+-    // the derived form is only created for the shape kq_mask_derivable() accepts; the asserts above
+-    // and here keep the fill aligned with the packed fill in set_input_kq_mask
+-    GGML_ASSERT(n_stream_l == 1);
+-
+-    // several sequences: sequence k of the ubatch lives in [k*KQ_DERIVED_SEQ_STRIDE, (k + 1)*KQ_DERIVED_SEQ_STRIDE)
+-    // (see kq_mask_derivable_seqs); one sequence keeps offset 0 and the unbounded non-causal window
+-    const bool multi_seq = ubatch->n_seqs_unq > 1;
+-    auto seq_offset = [&](llama_seq_id s) -> int32_t {
+-        return multi_seq ? ubatch->seq_idx[s]*KQ_DERIVED_SEQ_STRIDE : 0;
+-    };
+-
+-    // see llama_non_causal_type - same adjustment as set_input_kq_mask
++    // see llama_non_causal_type - same adjustment as set_input_attn_mask
+     if (!causal_attn && hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_SWA_ONLY) {
+         causal_attn = swa_type == LLAMA_SWA_TYPE_NONE;
      }
++    if (!causal_attn && hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_DENSE_ONLY) {
++        causal_attn = swa_type != LLAMA_SWA_TYPE_NONE;
++    }
  
      // the min position in the batch for each sequence
 +    llama_pos seq_pos_min[LLAMA_MAX_SEQ];
@@ -48135,7 +48343,77 @@ index c0e0d0f11..4ed5c8493 100644
      const bool swa = swa_type != LLAMA_SWA_TYPE_NONE;
      const bool swa_full = !causal_attn && hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_SWA_FULL;
  
-@@ -240,6 +255,7 @@ void llama_kv_cache::set_input_kq_derived(
+@@ -195,6 +294,69 @@ void llama_kv_cache::set_input_kq_derived(
+     int32_t * tok_lo_data   = (int32_t *) tok_lo->data;
+     int32_t * tok_hi_data   = (int32_t *) tok_hi->data;
+ 
++    if (n_stream > 1) {
++        GGML_ASSERT(n_stream_l >= 1 && n_stream_l == (int64_t) ubatch->n_seqs_unq);
++
++        for (int64_t s = 0; s < n_stream_l; ++s) {
++            const llama_seq_id seq_id = ubatch->seq_id[s*n_tps][0];
++            const auto & cells = v_cells.at(seq_to_stream[seq_id]);
++
++            int32_t * cp_s = cell_pos_data + s*n_kv;
++            int32_t * lo_s = tok_lo_data   + s*n_tps;
++            int32_t * hi_s = tok_hi_data   + s*n_tps;
++
++            for (int64_t j = 0; j < n_kv; ++j) {
++                const bool own = !cells.is_empty((uint32_t) j) && cells.seq_has((uint32_t) j, seq_id);
++
++                cp_s[j] = own ? (int32_t) cells.pos_get((uint32_t) j) : INT32_MIN;
++            }
++
++            for (int64_t ii = 0; ii < n_tps; ++ii) {
++                const int64_t i = s*n_tps + ii;
++                const llama_pos p1 = ubatch->pos[i];
++                const llama_pos hi = causal_attn ? p1 : INT32_MAX;
++
++                llama_pos lo = 0;
++                if (swa) {
++                    switch (swa_type) {
++                        case LLAMA_SWA_TYPE_STANDARD:
++                            lo = p1 - (llama_pos) n_swa + 1;
++                            break;
++                        case LLAMA_SWA_TYPE_CHUNKED:
++                            lo = (p1/(llama_pos) n_swa)*(llama_pos) n_swa;
++                            break;
++                        default:
++                            lo = 0;
++                            break;
++                    }
++
++                    if (swa_full) {
++                        lo = std::min(lo, seq_pos_min[seq_id]);
++                    }
++                }
++
++                if (lo < 0) {
++                    lo = 0;
++                }
++
++                lo_s[ii] = (int32_t) lo;
++                hi_s[ii] = (int32_t) hi;
++            }
++        }
++        return;
++    }
++
++    // the derived form is only created for the shape kq_mask_derivable() accepts; the asserts above
++    // and here keep the fill aligned with the packed fill in set_input_kq_mask
++    GGML_ASSERT(n_stream_l == 1);
++
++    // several sequences: sequence k of the ubatch lives in [k*KQ_DERIVED_SEQ_STRIDE, (k + 1)*KQ_DERIVED_SEQ_STRIDE)
++    // (see kq_mask_derivable_seqs); one sequence keeps offset 0 and the unbounded non-causal window
++    const bool multi_seq = ubatch->n_seqs_unq > 1;
++    auto seq_offset = [&](llama_seq_id s) -> int32_t {
++        return multi_seq ? ubatch->seq_idx[s]*KQ_DERIVED_SEQ_STRIDE : 0;
++    };
++
+     // per-cell positions (INT32_MIN = never visible)
+     if (!multi_seq) {
+         const llama_seq_id seq_id = ubatch->seq_id[0][0];
+@@ -240,6 +402,7 @@ void llama_kv_cache::set_input_kq_derived(
  
                llama_pos lo   = 0;
  
@@ -48143,7 +48421,7 @@ index c0e0d0f11..4ed5c8493 100644
              switch (swa_type) {
                  case LLAMA_SWA_TYPE_STANDARD:
                      lo = p1 - (llama_pos) n_swa + 1;
-@@ -254,6 +270,11 @@ void llama_kv_cache::set_input_kq_derived(
+@@ -254,6 +417,11 @@ void llama_kv_cache::set_input_kq_derived(
  
              // LLAMA_NON_CAUSAL_TYPE_SWA_FULL keeps every cell at or after the batch's first position
              // of this sequence, i.e. a union of two ranges - the floor lowers to seq_pos_min
@@ -48155,12 +48433,20 @@ index c0e0d0f11..4ed5c8493 100644
          if (lo < 0) {
              lo = 0;
          }
-@@ -264,6 +285,10 @@ void llama_kv_cache::set_input_kq_derived(
+@@ -264,6 +432,18 @@ void llama_kv_cache::set_input_kq_derived(
  }
  // ==============================================================================================
  
++uint32_t llama_kv_cache_context::get_n_stream() const {
++    if (!sinfos.empty() && i_cur < sinfos.size()) {
++        return sinfos[i_cur].s1 - sinfos[i_cur].s0 + 1;
++    }
++    return kv->get_n_stream();
++}
++
 +bool llama_kv_cache_context::kq_mask_derivable(const llama_ubatch & ubatch) const {
-+    return kv->kq_mask_derivable(ubatch);
++    const llama_kv_cache::slot_info * sinfo = (!sinfos.empty() && i_cur < sinfos.size()) ? &sinfos[i_cur] : nullptr;
++    return kv->kq_mask_derivable(ubatch, sinfo);
 +}
 +
  void llama_kv_cache_context::set_input_kq_derived(
@@ -61937,10 +62223,10 @@ index b2692d6a7..87d2b6ee7 100644
  
          layer.wqkv_gate = create_tensor(tn(LLM_TENSOR_ATTN_GATE, "weight", i), {n_embd, n_head_l}, TENSOR_NOT_REQUIRED);
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 384dcd240..ef0edc903 100644
+index 384dcd240..077a97842 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -182,6 +182,9 @@ set(LLAMA_CONTEXT_TEST_SRC
+@@ -182,13 +182,21 @@ set(LLAMA_CONTEXT_TEST_SRC
  llama_build(${LLAMA_CONTEXT_TEST_SRC})
  llama_build(test-recurrent-state-depth.cpp)
  llama_build(test-logits-width-probe.cpp)
@@ -61950,7 +62236,9 @@ index 384dcd240..ef0edc903 100644
  # multi-sequence gate/beta fusion regression (issue #204): no model needed, skips without a CUDA device
  llama_build_and_test(test-fusion-gate-beta-multiseq.cpp LINK ggml)
  llama_build_and_test(test-fa-causal.cpp LINK ggml LABEL "main behavior backend")
-@@ -189,6 +192,9 @@ llama_build_and_test(test-fa-causal.cpp LINK ggml LABEL "main behavior backend")
++# multi-stream V3 derived KQ mask host oracle (PR #648): CPU-only, no model/GPU needed.
++llama_build_and_test(test-kq-derived-multistream.cpp LABEL "main behavior")
+ # Phase 1 Pageable-RAM AVX2/scalar CPU-miss expert pool planner, exact kernels, and concurrency
  # tests (MOE_CPU_MISS_POOL, opt-in default OFF; PR #645): CPU-only, Release-active, no model/GPU needed.
  llama_build_and_test(test-moe-cpu-pool.cpp LABEL "main behavior")
  llama_build_and_test(test-moe-cache-plan.cpp LABEL "main behavior")
@@ -61960,7 +62248,7 @@ index 384dcd240..ef0edc903 100644
  
  if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
      # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
-@@ -271,7 +277,7 @@ llama_test(
+@@ -271,7 +279,7 @@ llama_test(
      test-llama-archs
      NAME test-generate-models
      LABEL "main behavior backend"
@@ -61969,7 +62257,7 @@ index 384dcd240..ef0edc903 100644
  )
  set_tests_properties(test-generate-models PROPERTIES
      FIXTURES_SETUP generate-models
-@@ -498,6 +504,7 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
+@@ -498,6 +506,7 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
      llama_build_and_test(test-alloc.cpp  LABEL "behavior backend"  LINK ggml)
      llama_build_and_test(test-backend-tensor.cpp LINK ggml)
      llama_build_and_test(test-backend-meta-plan.cpp LINK ggml)
@@ -62448,6 +62736,641 @@ index 1d43e59c8..69c0e1420 100644
              };
              compare(a.gate, b.gate);
              compare(a.beta, b.beta);
+diff --git a/tests/test-kq-derived-multistream.cpp b/tests/test-kq-derived-multistream.cpp
+new file mode 100644
+index 000000000..615dd9e1a
+--- /dev/null
++++ b/tests/test-kq-derived-multistream.cpp
+@@ -0,0 +1,629 @@
++#if defined(_MSC_VER) && !defined(_CRT_SECURE_NO_WARNINGS)
++#define _CRT_SECURE_NO_WARNINGS
++#endif
++
++#include <algorithm>
++#include <climits>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <vector>
++
++namespace {
++
++constexpr int32_t KQ_STRIDE = 256;
++
++enum swa_type_t {
++    SWA_NONE     = 0,
++    SWA_STANDARD = 1,
++    SWA_CHUNKED  = 2,
++};
++
++enum non_causal_type_t {
++    NON_CAUSAL_ALL        = 0,
++    NON_CAUSAL_SWA_ONLY   = 1,
++    NON_CAUSAL_SWA_FULL   = 2,
++    NON_CAUSAL_DENSE_ONLY = 3,
++};
++
++struct cell_t {
++    bool    empty = true;
++    int32_t seq   = -1;
++    int32_t pos   = 0;
++    int32_t ext_x = 0;
++    int32_t ext_y = 0;
++};
++
++struct slot_info_t {
++    uint32_t s0 = 0;
++    uint32_t s1 = 0;
++};
++
++struct ubatch_t {
++    bool                  equal_seqs = true;
++    bool                  pos_2d     = false;
++    uint32_t              n_tokens   = 0;
++    uint32_t              n_seqs_unq = 0;
++    std::vector<int32_t>  seq_id_unq;
++    std::vector<int32_t>  n_seq_id;
++    std::vector<int32_t>  tok_seq;
++    std::vector<int32_t>  pos; // size n_tokens (1D) or 3*n_tokens (2D)
++};
++
++struct cache_sim_t {
++    uint32_t                          n_stream        = 1;
++    uint32_t                          n_kv            = 512;
++    uint32_t                          n_swa           = 0;
++    swa_type_t                        swa_type        = SWA_NONE;
++    non_causal_type_t                 non_causal_type = NON_CAUSAL_ALL;
++    bool                              use_alibi       = false;
++    std::vector<uint32_t>             seq_to_stream;
++    std::vector<std::vector<cell_t>>  v_cells;
++};
++
++static bool env_multistream_enabled(int override_flag) {
++    if (override_flag >= 0) {
++        return override_flag != 0;
++    }
++    const char * e = std::getenv("LLAMA_KQ_MASK_DERIVED_MULTISTREAM");
++    return e == nullptr || std::atoi(e) != 0;
++}
++
++static bool is_masked_swa(uint32_t n_swa, swa_type_t swa_type, int32_t p0, int32_t p1) {
++    switch (swa_type) {
++        case SWA_STANDARD:
++            return p1 - p0 >= (int32_t) n_swa;
++        case SWA_CHUNKED: {
++            const int32_t lo = (p1 / (int32_t) n_swa) * (int32_t) n_swa;
++            return p0 < lo;
++        }
++        default:
++            return false;
++    }
++}
++
++static bool kq_mask_derivable_sim(
++        const cache_sim_t & cache,
++        const ubatch_t & ubatch,
++        const slot_info_t * sinfo,
++        int multistream_override) {
++    if (cache.use_alibi) {
++        return false;
++    }
++
++    if (cache.n_stream > 1) {
++        if (!env_multistream_enabled(multistream_override)) {
++            return false;
++        }
++        const uint32_t ns = ubatch.n_seqs_unq;
++        if (ns == 0 || !ubatch.equal_seqs || ubatch.n_tokens % ns != 0) {
++            return false;
++        }
++        if (sinfo != nullptr) {
++            const uint32_t ns_kv = sinfo->s1 - sinfo->s0 + 1;
++            if (ns_kv != ns) {
++                return false;
++            }
++        }
++        const uint32_t n_tps = ubatch.n_tokens / ns;
++        if (n_tps <= 8) {
++            return false;
++        }
++        uint32_t s0_expected = 0;
++        for (uint32_t s = 0; s < ns; ++s) {
++            const int32_t seq_s = ubatch.seq_id_unq[s];
++            if (seq_s < 0 || (size_t) seq_s >= cache.seq_to_stream.size()) {
++                return false;
++            }
++            const uint32_t strm = cache.seq_to_stream[(size_t) seq_s];
++            if (strm >= cache.n_stream) {
++                return false;
++            }
++            if (s == 0) {
++                s0_expected = sinfo != nullptr ? sinfo->s0 : strm;
++            }
++            if (strm != s0_expected + s) {
++                return false;
++            }
++            for (uint32_t ii = 0; ii < n_tps; ++ii) {
++                const uint32_t i = s * n_tps + ii;
++                if (ubatch.n_seq_id[i] != 1 || ubatch.tok_seq[i] != seq_s) {
++                    return false;
++                }
++            }
++        }
++        if (ubatch.pos_2d) {
++            for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
++                const int32_t p = ubatch.pos[i];
++                if (p != ubatch.pos[i + ubatch.n_tokens] ||
++                    p != ubatch.pos[i + 2 * ubatch.n_tokens]) {
++                    return false;
++                }
++            }
++            for (uint32_t s = 0; s < ns; ++s) {
++                const int32_t seq_s = ubatch.seq_id_unq[s];
++                const auto & cells = cache.v_cells[cache.seq_to_stream[(size_t) seq_s]];
++                for (size_t j = 0; j < cells.size(); ++j) {
++                    if (cells[j].empty || cells[j].seq != seq_s) {
++                        continue;
++                    }
++                    if (cells[j].ext_x != cells[j].ext_y || cells[j].ext_x != cells[j].pos) {
++                        return false;
++                    }
++                }
++            }
++        }
++        return true;
++    }
++
++    if (ubatch.n_tokens <= 8) {
++        return false;
++    }
++    return true;
++}
++
++static bool adjust_causal(const cache_sim_t & cache, bool causal_attn) {
++    if (!causal_attn && cache.non_causal_type == NON_CAUSAL_SWA_ONLY) {
++        causal_attn = cache.swa_type == SWA_NONE;
++    }
++    if (!causal_attn && cache.non_causal_type == NON_CAUSAL_DENSE_ONLY) {
++        causal_attn = cache.swa_type != SWA_NONE;
++    }
++    return causal_attn;
++}
++
++static void build_dense_reference(
++        const cache_sim_t & cache,
++        const ubatch_t & ubatch,
++        bool causal_attn,
++        std::vector<uint8_t> & out_vis) {
++    const uint32_t ns    = ubatch.n_seqs_unq;
++    const uint32_t n_tps = ubatch.n_tokens / ns;
++    const uint32_t n_kv  = cache.n_kv;
++    const bool causal    = adjust_causal(cache, causal_attn);
++    const bool swa       = cache.swa_type != SWA_NONE;
++    const bool swa_full  = !causal && cache.non_causal_type == NON_CAUSAL_SWA_FULL;
++
++    std::vector<int32_t> seq_pos_min(cache.seq_to_stream.size(), INT32_MAX);
++    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
++        const int32_t sid = ubatch.tok_seq[i];
++        seq_pos_min[(size_t) sid] = std::min(seq_pos_min[(size_t) sid], ubatch.pos[i]);
++    }
++
++    out_vis.assign((size_t) ns * n_tps * n_kv, 0);
++    for (uint32_t s = 0; s < ns; ++s) {
++        for (uint32_t ii = 0; ii < n_tps; ++ii) {
++            const uint32_t i   = s * n_tps + ii;
++            const int32_t sid  = ubatch.tok_seq[i];
++            const int32_t p1   = ubatch.pos[i];
++            const auto & cells = cache.v_cells[cache.seq_to_stream[(size_t) sid]];
++            for (uint32_t j = 0; j < n_kv; ++j) {
++                if (cells[j].empty || cells[j].seq != sid) {
++                    continue;
++                }
++                const int32_t p0 = cells[j].pos;
++                if (causal && p0 > p1) {
++                    continue;
++                }
++                if (swa) {
++                    const bool in_span = swa_full && p0 >= seq_pos_min[(size_t) sid];
++                    if (!in_span && is_masked_swa(cache.n_swa, cache.swa_type, p0, p1)) {
++                        continue;
++                    }
++                }
++                out_vis[((size_t) s * n_tps + ii) * n_kv + j] = 1;
++            }
++        }
++    }
++}
++
++static void build_derived_tensors(
++        const cache_sim_t & cache,
++        const ubatch_t & ubatch,
++        bool causal_attn,
++        std::vector<int32_t> & cell_pos,
++        std::vector<int32_t> & tok_lo,
++        std::vector<int32_t> & tok_hi) {
++    const uint32_t ns    = ubatch.n_seqs_unq;
++    const uint32_t n_tps = ubatch.n_tokens / ns;
++    const uint32_t n_kv  = cache.n_kv;
++    const bool causal    = adjust_causal(cache, causal_attn);
++    const bool swa       = cache.swa_type != SWA_NONE;
++    const bool swa_full  = !causal && cache.non_causal_type == NON_CAUSAL_SWA_FULL;
++
++    std::vector<int32_t> seq_pos_min(cache.seq_to_stream.size(), INT32_MAX);
++    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
++        const int32_t sid = ubatch.tok_seq[i];
++        seq_pos_min[(size_t) sid] = std::min(seq_pos_min[(size_t) sid], ubatch.pos[i]);
++    }
++
++    cell_pos.assign((size_t) ns * n_kv, INT32_MIN);
++    tok_lo.assign((size_t) ns * n_tps, 0);
++    tok_hi.assign((size_t) ns * n_tps, 0);
++
++    for (uint32_t s = 0; s < ns; ++s) {
++        const int32_t sid  = ubatch.tok_seq[s * n_tps];
++        const auto & cells = cache.v_cells[cache.seq_to_stream[(size_t) sid]];
++
++        int32_t * cp_s = cell_pos.data() + (size_t) s * n_kv;
++        int32_t * lo_s = tok_lo.data()   + (size_t) s * n_tps;
++        int32_t * hi_s = tok_hi.data()   + (size_t) s * n_tps;
++
++        for (uint32_t j = 0; j < n_kv; ++j) {
++            const bool own = !cells[j].empty && cells[j].seq == sid;
++            cp_s[j] = own ? cells[j].pos : INT32_MIN;
++        }
++
++        for (uint32_t ii = 0; ii < n_tps; ++ii) {
++            const uint32_t i = s * n_tps + ii;
++            const int32_t p1 = ubatch.pos[i];
++            const int32_t hi = causal ? p1 : INT32_MAX;
++
++            int32_t lo = 0;
++            if (swa) {
++                switch (cache.swa_type) {
++                    case SWA_STANDARD:
++                        lo = p1 - (int32_t) cache.n_swa + 1;
++                        break;
++                    case SWA_CHUNKED:
++                        lo = (p1 / (int32_t) cache.n_swa) * (int32_t) cache.n_swa;
++                        break;
++                    default:
++                        lo = 0;
++                        break;
++                }
++                if (swa_full) {
++                    lo = std::min(lo, seq_pos_min[(size_t) sid]);
++                }
++            }
++            if (lo < 0) {
++                lo = 0;
++            }
++            lo_s[ii] = lo;
++            hi_s[ii] = hi;
++        }
++    }
++}
++
++static bool eval_derived_equivalence(
++        const cache_sim_t & cache,
++        const ubatch_t & ubatch,
++        bool causal_attn,
++        bool inject_stride_bug,
++        const char * label) {
++    std::vector<uint8_t> ref_vis;
++    build_dense_reference(cache, ubatch, causal_attn, ref_vis);
++
++    std::vector<int32_t> cell_pos;
++    std::vector<int32_t> tok_lo;
++    std::vector<int32_t> tok_hi;
++    build_derived_tensors(cache, ubatch, causal_attn, cell_pos, tok_lo, tok_hi);
++
++    const uint32_t ns    = ubatch.n_seqs_unq;
++    const uint32_t n_tps = ubatch.n_tokens / ns;
++    const uint32_t n_kv  = cache.n_kv;
++
++    for (uint32_t s = 0; s < ns; ++s) {
++        // Falsify mode injects a missing stream stride bug on stream >= 1.
++        const size_t cp_off = (inject_stride_bug && s >= 1) ? 0 : (size_t) s * n_kv;
++        const size_t t_off  = (size_t) s * n_tps;
++
++        for (uint32_t ii = 0; ii < n_tps; ++ii) {
++            const int32_t lo = tok_lo[t_off + ii];
++            const int32_t hi = tok_hi[t_off + ii];
++            for (uint32_t j = 0; j < n_kv; ++j) {
++                const int32_t p = cell_pos[cp_off + j];
++                const uint8_t got = (p != INT32_MIN && p >= lo && p <= hi) ? 1 : 0;
++                const uint8_t exp = ref_vis[((size_t) s * n_tps + ii) * n_kv + j];
++                if (got != exp) {
++                    std::fprintf(stderr,
++                        "FAIL [%s]: s=%u ii=%u j=%u got=%u exp=%u (p=%d lo=%d hi=%d)\n",
++                        label, s, ii, j, (unsigned) got, (unsigned) exp, p, lo, hi);
++                    return false;
++                }
++            }
++        }
++    }
++    return true;
++}
++
++static void build_derived_blocks_oracle(
++        const std::vector<int32_t> & cell_pos,
++        const std::vector<int32_t> & tok_lo,
++        const std::vector<int32_t> & tok_hi,
++        uint32_t n_streams,
++        uint32_t n_kv,
++        uint32_t n_tps,
++        std::vector<uint32_t> & blocks) {
++    const uint32_t n_groups = (n_kv + KQ_STRIDE - 1) / KQ_STRIDE;
++    const uint32_t n_words  = (n_groups + 31) / 32;
++    blocks.assign((size_t) n_streams * n_words, 0u);
++
++    for (uint32_t s = 0; s < n_streams; ++s) {
++        const int32_t * cp_s = cell_pos.data() + (size_t) s * n_kv;
++        const int32_t * lo_s = tok_lo.data()   + (size_t) s * n_tps;
++        const int32_t * hi_s = tok_hi.data()   + (size_t) s * n_tps;
++        uint32_t * blk_s     = blocks.data()   + (size_t) s * n_words;
++
++        int32_t lo_min = INT32_MAX;
++        int32_t hi_max = INT32_MIN;
++        for (uint32_t ii = 0; ii < n_tps; ++ii) {
++            lo_min = std::min(lo_min, lo_s[ii]);
++            hi_max = std::max(hi_max, hi_s[ii]);
++        }
++
++        for (uint32_t g = 0; g < n_groups; ++g) {
++            const uint32_t j0 = g * KQ_STRIDE;
++            const uint32_t j1 = std::min(n_kv, j0 + KQ_STRIDE);
++            bool skip = true;
++            for (uint32_t j = j0; j < j1; ++j) {
++                const int32_t p = cp_s[j];
++                if (p != INT32_MIN && p >= lo_min && p <= hi_max) {
++                    skip = false;
++                    break;
++                }
++            }
++            if (skip) {
++                blk_s[g >> 5] |= 1u << (g & 31);
++            }
++        }
++    }
++}
++
++static cache_sim_t make_cache(uint32_t n_stream, uint32_t n_kv) {
++    cache_sim_t c;
++    c.n_stream = n_stream;
++    c.n_kv     = n_kv;
++    c.seq_to_stream.resize(n_stream);
++    c.v_cells.resize(n_stream);
++    for (uint32_t s = 0; s < n_stream; ++s) {
++        c.seq_to_stream[s] = s;
++        c.v_cells[s].resize(n_kv);
++    }
++    return c;
++}
++
++static void populate_asymmetric_streams(cache_sim_t & cache) {
++    // Give each stream a distinct history length, interleaved empty cells, and foreign seq entries.
++    for (uint32_t s = 0; s < cache.n_stream; ++s) {
++        auto & cells = cache.v_cells[s];
++        const uint32_t hist = 32 + s * 47;
++        for (uint32_t j = 0; j < cache.n_kv; ++j) {
++            cells[j] = cell_t{};
++            if (j < hist) {
++                if ((j % 7) == (s % 7)) {
++                    cells[j].empty = true;
++                } else if ((j % 11) == 3) {
++                    cells[j].empty = false;
++                    cells[j].seq   = (int32_t) ((s + 1) % std::max<uint32_t>(2, cache.n_stream));
++                    cells[j].pos   = (int32_t) j;
++                    cells[j].ext_x = cells[j].pos;
++                    cells[j].ext_y = cells[j].pos;
++                } else {
++                    cells[j].empty = false;
++                    cells[j].seq   = (int32_t) s;
++                    cells[j].pos   = (int32_t) (j + s * 13);
++                    cells[j].ext_x = cells[j].pos;
++                    cells[j].ext_y = cells[j].pos;
++                }
++            }
++        }
++    }
++}
++
++static ubatch_t make_ubatch(
++        const std::vector<int32_t> & seqs,
++        uint32_t n_tps,
++        const std::vector<int32_t> & base_pos,
++        bool pos_2d = false) {
++    ubatch_t u;
++    u.equal_seqs = true;
++    u.pos_2d     = pos_2d;
++    u.n_seqs_unq = (uint32_t) seqs.size();
++    u.n_tokens   = u.n_seqs_unq * n_tps;
++    u.seq_id_unq = seqs;
++    u.n_seq_id.assign(u.n_tokens, 1);
++    u.tok_seq.resize(u.n_tokens);
++    u.pos.resize(pos_2d ? (size_t) 3 * u.n_tokens : (size_t) u.n_tokens, 0);
++
++    for (uint32_t s = 0; s < u.n_seqs_unq; ++s) {
++        for (uint32_t ii = 0; ii < n_tps; ++ii) {
++            const uint32_t i = s * n_tps + ii;
++            u.tok_seq[i] = seqs[s];
++            const int32_t p = base_pos[s] + (int32_t) ii;
++            u.pos[i] = p;
++            if (pos_2d) {
++                u.pos[i + u.n_tokens]     = p;
++                u.pos[i + 2 * u.n_tokens] = p;
++            }
++        }
++    }
++    return u;
++}
++
++} // namespace
++
++int main(int argc, char ** argv) {
++    bool falsify = false;
++    for (int i = 1; i < argc; ++i) {
++        if (std::strcmp(argv[i], "--falsify") == 0) {
++            falsify = true;
++        }
++    }
++
++    // 1. Cell-by-cell equivalence across n_stream = 1, 2, 4 and masking modes.
++    const uint32_t stream_counts[3] = { 1, 2, 4 };
++    struct mode_cfg_t {
++        const char *      name;
++        bool              causal;
++        swa_type_t        swa;
++        uint32_t          n_swa;
++        non_causal_type_t nc_type;
++    };
++    const mode_cfg_t modes[] = {
++        { "causal_dense",       true,  SWA_NONE,     0,  NON_CAUSAL_ALL        },
++        { "noncausal_dense",    false, SWA_NONE,     0,  NON_CAUSAL_ALL        },
++        { "causal_swa_std",     true,  SWA_STANDARD, 32, NON_CAUSAL_ALL        },
++        { "causal_swa_chunk",   true,  SWA_CHUNKED,  32, NON_CAUSAL_ALL        },
++        { "nc_swa_only_dense",  false, SWA_NONE,     0,  NON_CAUSAL_SWA_ONLY   },
++        { "nc_swa_only_swa",    false, SWA_STANDARD, 32, NON_CAUSAL_SWA_ONLY   },
++        { "nc_swa_full",        false, SWA_STANDARD, 32, NON_CAUSAL_SWA_FULL   },
++        { "nc_dense_only_swa",  false, SWA_STANDARD, 32, NON_CAUSAL_DENSE_ONLY },
++    };
++
++    for (uint32_t n_stream : stream_counts) {
++        cache_sim_t cache = make_cache(n_stream, 512);
++        populate_asymmetric_streams(cache);
++
++        std::vector<int32_t> seqs(n_stream);
++        std::vector<int32_t> base_pos(n_stream);
++        for (uint32_t s = 0; s < n_stream; ++s) {
++            seqs[s]     = (int32_t) s;
++            base_pos[s] = (int32_t) (20 + s * 40);
++        }
++        ubatch_t ub = make_ubatch(seqs, 16, base_pos);
++        slot_info_t sinfo = { 0, n_stream - 1 };
++
++        if (!kq_mask_derivable_sim(cache, ub, &sinfo, 1)) {
++            std::fprintf(stderr, "FAIL: expected derivable for n_stream=%u\n", n_stream);
++            return 1;
++        }
++
++        for (const auto & m : modes) {
++            cache.swa_type        = m.swa;
++            cache.n_swa           = m.n_swa;
++            cache.non_causal_type = m.nc_type;
++
++            if (!eval_derived_equivalence(cache, ub, m.causal, falsify, m.name)) {
++                return 1;
++            }
++        }
++    }
++
++    // 2. Single active slot on a multi-stream cache (ns = 1, s0 = 0 and s0 = 1).
++    {
++        cache_sim_t cache = make_cache(2, 512);
++        populate_asymmetric_streams(cache);
++
++        for (uint32_t active = 0; active < 2; ++active) {
++            ubatch_t ub = make_ubatch({ (int32_t) active }, 16, { (int32_t) (25 + active * 30) });
++            slot_info_t sinfo = { active, active };
++            if (!kq_mask_derivable_sim(cache, ub, &sinfo, 1)) {
++                std::fprintf(stderr, "FAIL: single active slot %u on n_stream=2 should be derivable\n", active);
++                return 1;
++            }
++            if (!eval_derived_equivalence(cache, ub, true, false, "single_active_slot")) {
++                return 1;
++            }
++        }
++    }
++
++    // 3. M-RoPE degenerate (accept) vs non-degenerate in stream 1 only (must reject).
++    {
++        cache_sim_t cache = make_cache(2, 512);
++        populate_asymmetric_streams(cache);
++        ubatch_t ub = make_ubatch({ 0, 1 }, 16, { 10, 40 }, true);
++        slot_info_t sinfo = { 0, 1 };
++
++        if (!kq_mask_derivable_sim(cache, ub, &sinfo, 1)) {
++            std::fprintf(stderr, "FAIL: degenerate M-RoPE multi-stream should be accepted\n");
++            return 1;
++        }
++
++        // Corrupt ext_x on one owned cell in stream 1 only.
++        for (auto & cell : cache.v_cells[1]) {
++            if (!cell.empty && cell.seq == 1) {
++                cell.ext_x = cell.pos + 5;
++                break;
++            }
++        }
++        if (kq_mask_derivable_sim(cache, ub, &sinfo, 1)) {
++            std::fprintf(stderr, "FAIL: non-degenerate M-RoPE in stream 1 must be rejected\n");
++            return 1;
++        }
++    }
++
++    // 4. Non-contiguous stream gap (s0 = 0, s1 = 2, ns = 3 != n_seqs_unq = 2 -> must reject).
++    {
++        cache_sim_t cache = make_cache(3, 512);
++        populate_asymmetric_streams(cache);
++        ubatch_t ub = make_ubatch({ 0, 2 }, 16, { 10, 50 });
++        slot_info_t sinfo = { 0, 2 };
++
++        if (kq_mask_derivable_sim(cache, ub, &sinfo, 1)) {
++            std::fprintf(stderr, "FAIL: non-contiguous stream gap must be rejected\n");
++            return 1;
++        }
++    }
++
++    // 5. Per-stream n_tps <= 8 threshold must reject.
++    {
++        cache_sim_t cache = make_cache(2, 512);
++        populate_asymmetric_streams(cache);
++        ubatch_t ub = make_ubatch({ 0, 1 }, 8, { 10, 40 });
++        slot_info_t sinfo = { 0, 1 };
++
++        if (kq_mask_derivable_sim(cache, ub, &sinfo, 1)) {
++            std::fprintf(stderr, "FAIL: n_tps == 8 must be rejected\n");
++            return 1;
++        }
++    }
++
++    // 6. LLAMA_KQ_MASK_DERIVED_MULTISTREAM=0 kill switch must reject all n_stream > 1.
++    {
++        cache_sim_t cache = make_cache(2, 512);
++        populate_asymmetric_streams(cache);
++        ubatch_t ub_multi  = make_ubatch({ 0, 1 }, 16, { 10, 40 });
++        ubatch_t ub_single = make_ubatch({ 0 },    16, { 10 });
++        slot_info_t sinfo_multi  = { 0, 1 };
++        slot_info_t sinfo_single = { 0, 0 };
++
++        if (kq_mask_derivable_sim(cache, ub_multi, &sinfo_multi, 0)) {
++            std::fprintf(stderr, "FAIL: kill switch=0 must reject multi-slot on n_stream=2\n");
++            return 1;
++        }
++        if (kq_mask_derivable_sim(cache, ub_single, &sinfo_single, 0)) {
++            std::fprintf(stderr, "FAIL: kill switch=0 must reject single-slot on n_stream=2\n");
++            return 1;
++        }
++    }
++
++    // 7. Per-stream flash_attn_kq_derived_blocks bitmap oracle.
++    // Group 1 (cells 256..511) is invisible in stream 0 (all empty) and visible in stream 1.
++    {
++        cache_sim_t cache = make_cache(2, 512);
++        // Stream 0: only group 0 (cells 0..31) populated.
++        for (uint32_t j = 0; j < 32; ++j) {
++            cache.v_cells[0][j] = { false, 0, (int32_t) j, (int32_t) j, (int32_t) j };
++        }
++        // Stream 1: group 0 empty, group 1 (cells 256..287) populated with positions 0..31.
++        for (uint32_t j = 0; j < 32; ++j) {
++            cache.v_cells[1][256 + j] = { false, 1, (int32_t) j, (int32_t) j, (int32_t) j };
++        }
++
++        ubatch_t ub = make_ubatch({ 0, 1 }, 16, { 16, 16 });
++        std::vector<int32_t> cell_pos, tok_lo, tok_hi;
++        build_derived_tensors(cache, ub, true, cell_pos, tok_lo, tok_hi);
++
++        std::vector<uint32_t> blocks;
++        build_derived_blocks_oracle(cell_pos, tok_lo, tok_hi, 2, 512, 16, blocks);
++
++        // n_groups = 2, n_words = 1 per stream.
++        const bool s0_g0_skip = ((blocks[0] >> 0) & 1u) != 0;
++        const bool s0_g1_skip = ((blocks[0] >> 1) & 1u) != 0;
++        const bool s1_g0_skip = ((blocks[1] >> 0) & 1u) != 0;
++        const bool s1_g1_skip = ((blocks[1] >> 1) & 1u) != 0;
++
++        if (s0_g0_skip || !s0_g1_skip || !s1_g0_skip || s1_g1_skip) {
++            std::fprintf(stderr,
++                "FAIL: per-stream kq_blocks bitmap mismatch (s0=%u/%u s1=%u/%u)\n",
++                (unsigned) s0_g0_skip, (unsigned) s0_g1_skip,
++                (unsigned) s1_g0_skip, (unsigned) s1_g1_skip);
++            return 1;
++        }
++    }
++
++    std::printf("PASS: test-kq-derived-multistream\n");
++    return 0;
++}
 diff --git a/tests/test-kv-cache.cpp b/tests/test-kv-cache.cpp
 index dcaa2bc59..7984c0eb0 100644
 --- a/tests/test-kv-cache.cpp

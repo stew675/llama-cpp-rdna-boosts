@@ -1,3 +1,11 @@
+> **ARCHIVED (2026-12-25, r644): PR #648 V3 derived KQ mask for non-unified multi-stream KV caches promoted to `archive/work/`** --
+> contributor PR #648 (`@zhq445078388` `register`) was folded into existing blocks `0000` + `0004` + `0007` + `0012`
+> in `v20-9c6a37dab-r644` (tree `9fb31398b55bbca427550f899860226bde93f4b8`, derived tip `a20a3e4ed`).
+> Default ON (`LLAMA_KQ_MASK_DERIVED_MULTISTREAM=0` kill switch); exact derived per-stream mask, gate 89
+> `scripts/gate-kq-mask-derived-multistream.sh`, numeric row `r644-kq-derived-multistream`.  The submission dir is
+> preserved (no stub) under `archive/work/pr-648-kq-mask-derived-multistream-r635/`; record `WORKLOG.md` 261225.031,
+> `INVARIANTS.md` r644, `patches/README.md` 261225.031, `benchmarks/2026-12-25-pr648-kq-derived-multistream.md`.
+
 > **ARCHIVED (2026-12-25, r642): PR #645 CPU-miss MoE expert pool landed opt-in DEFAULT OFF** --
 > contributor PR #645 (`@zhq445078388` `register`) was folded into blocks `0001` + `0012` + `0016` in
 > `v20-9c6a37dab-r642` (tree `963235beaf1575c7381f72df42a633e616219c54`, derived tip `66a9fa776`).
