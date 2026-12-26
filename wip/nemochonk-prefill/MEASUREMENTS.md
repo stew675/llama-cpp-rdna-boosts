@@ -1136,3 +1136,140 @@ model.  The op-level table above is the primary evidence for the tiling fix.)
 - **Next:** STEP 5 GDP/recurrent prefill (profile `GATED_DELTA_NET`/`gdn_conv_direct`/`pad_f32`/
   `gdn_bf16_scan`/l2 norm + six projections at 32K pinned, rectangular `128×64` state, fused
   stacked projection and/or fused conv+SiLU, with a non-vacuity census and the same oracles).
+
+## 12. STEP 5 — GDP / recurrent prefill (measurement-first + prefill front fold) (2026-12-25)
+
+**Status:** STEP 5 measurement-first profile is recorded and the first measured GDP fusion is
+implemented and gated on the WIP branch; the rectangular `128×64` state and fused stacked projection
+are **quantified but not implemented** (open levers below).  Nothing is in `patches/`, no delivery
+default or `TODO.md` change, no block proposed.  WIP code is on `~/llama.cpp` branch
+`wip/nemochonk-prefill` at commit `b6a8609e1` (base `bd83c0476`, built in `build-rocm`); only
+`ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu` moved.  New default-off WIP switch
+`LLAMA_NEMOCHONK_STEP5` (bitmask, default 0): bit 0 extends the existing NemoChonk GDN front fold
+(`nc_gdn_front_kernel` / `ggml_cuda_nc_gdn_front_try_fuse`: q/k l2 norms + q/k/value/gate pads in
+one launch) from the 1..4-token decode/verify band to prefill widths (`nt > 4`) on RDNA4.  Census:
+`LLAMA_NEMOCHONK_STEP5_CENSUS=1` (prints `NEMOCHONK_STEP5 gdn_front_fold ... form=prefill` once per
+unique token count, `-lv 4`).
+
+### 12.1 Measurement-first: GDP/recurrent share at 32K pinned
+
+Profile source: `~/.cache/rdna-boosts/nemochonk-prefill/profiles/32k-ub8192-pin-step4-mode3/`
+(32K prompt, 8192 ubatch, pinned, S3+I1+STEP3=3+MXFP4=3; total kernel time `20 722.8 ms`).  Kernel
+times (launches in parentheses):
+
+| GDP / recurrent op | ms | % kernel | launches | reading |
+|---|---:|---:|---:|---|
+| q/k l2 norms (`rms_norm_f32<256,...,true>` q and k, `build_gdn_l2_norm`) | 368.4 | 1.78 | 320 | 2 norms x 32 GDP layers x 5 chunks (4 full + tail) |
+| `gdn_conv_direct_kernel<true,128,...>` (conv + **fused SiLU** + snapshot) | 294.4 | 1.42 | 256 | `apply_silu=true` proves conv+SiLU is already fused in the delivery |
+| `pad_f32` (q pad, g pad, value pad `dv=64→d=128`) | 253.7 | 1.22 | 480 | 3 pads x 32 layers x 5 chunks |
+| `gdn_bf16_scan_cuda` (chunked recurrence) | 290.1 | 1.40 | 160 | 32 layers x 5 chunks; state `S_v=128` (half padded) |
+| `gdn_bf16_kkt_cuda<1>` (chunk KKT inverse) | 172.4 | 0.83 | 160 | depends on K/gate/beta, not the padded v-width |
+| `unary_gated_op_kernel<op_silu>` (z gate) | 28.5 | 0.14 | 256 | separate gated SiLU on the output |
+| `gated_delta_net_cuda` (sequential fallback/tail) | 2.8 | 0.01 | 256 | small share; chunked path serves the bulk |
+| `add_softplus_mul_bcast_f32` + sigmoid | 1.6 | 0.01 | 1024 | tiny |
+
+Sum of the named GDP/recurrent kernels ≈ `1 412 ms` of `20 723 ms` = **6.8 %** of kernel time (the
+STEP 3 baseline quote was 7.4 % before the later kernel mix), matching the trace.  Log
+`results/analyze_profiles.py` can reproduce the split.
+
+**Six separate input projections** (`build_gdp`: `wq`, `wk`, `wv`, `wg`, `ssm_alpha`, `ssm_beta`):
+shapes `[3072,3072]`, `[3072,9216]`, `[3072,4608]`, `[3072,1536]`, `[3072,24]`, `[3072,72]` = 18 528
+output columns over `K=3072`, so `2·3072·18528 = 113.8 MFLOP/token/layer`; over 32 GDP layers and
+32 768 tokens that is **≈119.4 TFLOP** at 32K.  Under the pinned exact-order path these are nodes
+inside the `mmb_bf16_exact_kernel` aggregate (`13 017 ms`, 62.8 % of kernel time, 1 440 launches for
+all dense BF16 GEMMs; 192 of those launches per 8K chunk are the GDP projections, ~53 % by launch
+count, not by bytes).  The rocprof kernel trace carries no per-tensor marker, so an exact per-node
+split is not claimed; the six projections are 6 launches per GDP layer (192 per full chunk) and a
+stacked/fused projection would remove 5 launches/layer and improve M-reuse but is not implemented.
+
+**Existing GDP switch A/B at 32K pinned** (`llama-bench -p 32768 -n 0 ... -ub 8192 -r 1`, pinned,
+S3+I1+STEP3=3+MXFP4=3; logs `results/step5-gdn-*.log`):
+
+| arm | tok/s | delta | reading |
+|---|---:|---:|---|
+| base | 1548.77 | — | BF16 chunked path + conv+SiLU fusion active |
+| `GGML_CUDA_GDN_CHUNKED=0` | 1461.63 | -5.6 % | FP32 chunked vs sequential: chunked is worth ~5.6 % |
+| `GGML_CUDA_GDN_CHUNKED_BF16=0` | 1375.19 | -11.2 % | BF16 chunked path worth ~11.2 % |
+| `GGML_CUDA_GDN_TAIL=0` | 1543.11 | -0.4 % | sequential tail choice is flat at 32K |
+| `GGML_CUDA_DISABLE_CONV_FUSION=1` | 1542.83 | -0.4 % | conv+SiLU fusion is active and slightly positive |
+
+**Padded `dv=64→d=128` state cost:** `pad_f32` (253.7 ms) includes the value pad writing 64 real
+columns + 64 zero columns per head-step; `gdn_bf16_scan_cuda` (290.1 ms) scans `S_v=128` even though
+only 64 value rows carry state.  Halving the value dimension would remove roughly half of the value
+pad writes (~100-130 ms) and ~30-40 % of the scan kernel (~100-150 ms), i.e. ~1-1.5 % of pinned
+kernel time — a worthwhile next step but a chunked-GDN kernel shape change, not done here.
+
+### 12.2 Implementation (WIP `LLAMA_NEMOCHONK_STEP5` bit 0)
+
+The delivery already contains the NemoChonk GDN front fold for 1-token decode and 2..4-token MTP
+verify (`nc_gdn_front_kernel`, `GGML_CUDA_NC_GDN_VERIFY`): it fuses `RMS_NORM(q)->SCALE->PAD`,
+`RMS_NORM(k)->SCALE`, `PAD(value, d-v)`, `PAD(gate)` into one launch, writing the padded q, k, v and
+gate outputs with the same arithmetic (same block reduction, eps, scale, pads).  Its matcher
+declined `nt > 4` (`nc_gdn_verify_ok`).  STEP 5 bit 0 adds a default-off path in
+`ggml_cuda_nc_gdn_front_try_fuse` allowing `nt > 4` on RDNA4 when
+`LLAMA_NEMOCHONK_STEP5 & 1` is set, plus the `LLAMA_NEMOCHONK_STEP5_CENSUS` first-shape log line.
+The kernel itself already grids `(nh + nh*r, nt)`, so no kernel arithmetic changed.  A conv+q/k
+norm fold via `gdn_conv_norm_pair` was attempted and left out: NemoChonk places the q `PAD` node
+between q's `SCALE` and k's `RMS_NORM`, and the conv fusion's contiguous node skip would elide that
+needed pad; the front fold consumes the exact 7-node chain including the pads and works.
+
+### 12.3 Oracles (all green, final tree at `b6a8609e1`)
+
+- **Census** (`-lv 4`, 8K prompt, `LLAMA_NEMOCHONK_STEP5=1
+  LLAMA_NEMOCHONK_STEP5_CENSUS=1`, log `results/step5-gdnfront-8k-census.log`):
+  `NEMOCHONK_STEP5 gdn_front_fold nt=14 heads=24 steps=3 value=64 form=prefill` and
+  `NEMOCHONK_STEP5 gdn_front_fold nt=8188 heads=24 steps=3 value=64 form=prefill` — both the short
+  checkpoint tail and the full prefill chunk hit the fold.
+- **8K same-seed greedy text** (pinned, S3+I1+STEP3=3+MXFP4=3+STEP5=1):
+  `117 chars sha=77e8cc853f26` (`results/step5-gdnfront-8k-text.log`) — identical to STEP 2/3/4b.
+- **Final-token logits** (`tools/logits-dump` + `compare-logits.py`, pinned, STEP5=1 vs STEP 4b):
+  8K `mean_KLD=0.000000 same_top1=True maxabs=0.000000`, 32K `0.000000 / True / 0.000000`
+  (`results/step5-logits-{8192,32768}.bin`).
+- **32K prefill-logit KLD gate** (existing base `kld-32768-ub8192.kld`, candidate env adds
+  `LLAMA_NEMOCHONK_STEP5=1`): **mean KLD 0.000570, same-top-p 98.968 % PASS**
+  (`results/step5-kld-32768-gate.log`), GPU fault check clean.
+- **MTP verify** (8K prompt, plain `--spec-type none` vs
+  `-md mtp-...Q8_0.gguf --spec-type draft-mtp --spec-draft-n-max 3 --spec-draft-p-min 0.05`, STEP5=1):
+  both `117 chars sha=77e8cc853f26` (`step5-mtp-8k-{none,draft}.log`).  The verify fold itself is
+  the pre-existing 2..4-token path (unchanged by STEP5 bit 0).
+- **Recurrent rollback / state depth** (`test-recurrent-state-depth -m <model> -ngl 99 -ncmoe 40
+  --host-experts auto -fa on -ctk q8_0 -ctv q8_0 -b 8192 -ub 8192 -c 4096`, STEP5=1):
+  **PASS: total failures = 0** (log `results/step5-rs-depth-model.log`), including the moved-cell
+  Phase C depths 2/4/8.
+- **Decode** unaffected (the new gate is `nt > 4` only; verify/decode widths stay on the existing
+  fold path and the MTP/rollback arms above are exact).
+
+### 12.4 Performance and memory
+
+`llama-bench` arms same as §11 (`-p P -n 0 -ngl 99 -ncmoe 40 --host-experts auto -fa on -ctk q8_0
+-ctv q8_0 -b 8192 -ub 8192 -o md`, pinned, S3+I1+STEP3=3+MXFP4=3, with/without `STEP5=1`):
+
+| prompt | base (STEP 4b) | + STEP5=1 | delta | log |
+|---|---:|---:|---:|---|
+| 32K pinned r1 | 1546.15 | **1562.95** (final tree; earlier 1560.27) | +0.9..1.1 % | `step5-gdnfront-base-pp32768-ub8192-pin.log`, `step5-gdnfront-s5-final-pp32768-ub8192-pin.log` |
+| 64K pinned r1 | 1475.26 (STEP 4b) | **1492.30** | +1.16 % | `step5-gdnfront-pp65536-ub8192-pin.log` |
+| 131K pinned r1 | 1365.20 (STEP 4b) | **1379.90** | +1.08 % | `step5-gdnfront-pp131072-ub8192-pin.log` |
+
+**299K milestone** (`llama-cli -f prompt-299008.txt -n 0 -c 300032 -ub 8192 -lv 4`, pinned,
+S3+I1+STEP3=3+MXFP4=3+STEP5=1; `results/step5-299k-gdnfront-lv4-pin.log`): prompt eval
+**278.28 s / 299 022 tokens = 1074.54 tok/s** (STEP 4b 1066.77, STEP 4 1057.9); startup
+`ROCm0` compute buffer reserve **8995.39 MiB** (unchanged), final `GPU arena_resident`
+**18018.9 MiB**, `prefill fills: ok=2072 host_copies=1690752.0 MiB` — no memory/arena change.
+
+### 12.5 Findings / open points
+
+- **The front fold is a clean ~+1 % pinned win with bit-identical arithmetic** (0.000000 logits,
+same KLD gate, same text, MTP and rollback exact).  It removes the separate q/k l2 norm and
+q/k/value/gate pad launches (≈620 ms of the 20.7 s pinned kernel trace at 32K) and replaces them
+with one kernel.
+- **Conv+SiLU is already fused** in the delivery (`gdn_conv_direct_kernel<true,128,...>`), so there
+is no extra conv+SiLU win to take; the remaining fused-GDP levers are the rectangular `128×64`
+state (scan + value pad, estimated ~1-1.5 % pinned) and a stacked six-projection GEMM (large dense
+share under the pin, not separated per tensor in the trace).
+- **No delivery action taken**: `LLAMA_NEMOCHONK_STEP5` is default 0, delivery default unchanged, no
+`TODO` change, no block proposed.  WIP backup is
+`patches/0006-step5-gdn-front-prefill.patch` (commit `b6a8609e1`) and
+`patches/nemochonk-prefill-step1-5-net.patch`.
+- **Recommended WIP configuration now:** `LLAMA_NEMOCHONK_SPARSE_TOPK=3
+LLAMA_NEMOCHONK_INDEXER_TOPK=1 LLAMA_NEMOCHONK_STEP3=3 LLAMA_NEMOCHONK_MXFP4_EXPERT=3
+LLAMA_NEMOCHONK_STEP5=1` (STEP5 bit 0 on; all switches default off in the delivery).
