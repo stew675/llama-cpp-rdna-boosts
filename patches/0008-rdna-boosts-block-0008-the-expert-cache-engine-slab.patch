@@ -1,4 +1,4 @@
-From 0a1112b87415391d4cdde3782e6b54d82b11d719 Mon Sep 17 00:00:00 2001
+From 35b895f65ed5bf26361b0def0966e7da0a5c2fae Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:49 -0600
 Subject: [PATCH 08/20] rdna-boosts: block 0008: the expert-cache engine: slab
@@ -36,7 +36,7 @@ Co-authored-by: yikuaier <445078388@qq.com>
  ggml/src/ggml-cuda/mmvq-moe.cu                |    3 +
  ggml/src/ggml-cuda/moe-arena-fit-plan.h       |  368 +
  ggml/src/ggml-cuda/moe-expert-cache-plan.h    | 1091 +++
- ggml/src/ggml-cuda/moe-expert-cache.cu        | 6322 +++++++++++++++++
+ ggml/src/ggml-cuda/moe-expert-cache.cu        | 6339 +++++++++++++++++
  ggml/src/ggml-cuda/moe-expert-cache.h         |  331 +
  ggml/src/ggml-cuda/moe-glu-fuse.h             |   85 +
  ggml/src/ggml-cuda/topk-moe.cu                |    1 +
@@ -49,7 +49,7 @@ Co-authored-by: yikuaier <445078388@qq.com>
  tests/CMakeLists.txt                          |    1 +
  tests/test-moe-cache-plan.cpp                 | 1109 +++
  tools/llama-bench/llama-bench.cpp             |    1 +
- 28 files changed, 10574 insertions(+), 2 deletions(-)
+ 28 files changed, 10591 insertions(+), 2 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/moe-arena-fit-plan.h
  create mode 100644 ggml/src/ggml-cuda/moe-expert-cache-plan.h
  create mode 100644 ggml/src/ggml-cuda/moe-glu-fuse.h
@@ -3363,10 +3363,10 @@ index 000000000..f91dcc1f5
 +    return res;
 +}
 diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
-index 752ca4569..c452e074d 100644
+index 752ca4569..87ed293c3 100644
 --- a/ggml/src/ggml-cuda/moe-expert-cache.cu
 +++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
-@@ -1,13 +1,6335 @@
+@@ -1,13 +1,6352 @@
 +#include "common-context.cuh"
 +// wip/moe-expert-cache — Phase 1a foundation.  See moe-expert-cache.h for the contract.
 +
@@ -8384,18 +8384,35 @@ index 752ca4569..c452e074d 100644
 +    return table_cold_ok(t) || t.dr_pool_ok;
 +}
 +
-+// Sub-mirror hit fast path: when neither a pinned master nor a covering host pool exists, still allow
-+// single-block GPU remap (<= 256 routed pairs) using L1 (+ L2 pool slots when geometry matches) and a
-+// -1 miss sentinel.  On miss the host falls back to the eager path before any GEMM executes.
++// A PARTIAL pinned master (`table_cold_ok` but not every expert resident) cannot use the async mirror map:
++// that map encodes every non-resident expert as a cold id one call BEFORE the residency policy sees the
++// current routing, so an admission-rejected miss is read in place from the pinned host over PCIe inside the
++// MoE kernel -- and in a multi-token verify batch every token warp reads the same host expert.  Route it
++// through the sub-mirror miss/repair path instead: the miss sentinel is detected on the CURRENT routing and
++// the repair runs before the GEMM, so the cold read happens at most once for the first touch and an admitted
++// expert is in its arena slot before the op that needs it (issue #653).
++static bool devremap_pinned_partial_repair_locked(const table_t & t) {
++    return table_cold_ok(t) && t.slots < t.n_experts;
++}
++
++static bool devremap_submirror_job_locked(const table_t & t) {
++    return !devremap_cold_ok_locked(t) || devremap_pinned_partial_repair_locked(t);
++}
++
++// Sub-mirror hit fast path: when neither a pinned master nor a covering host pool exists (or the master is
++// pinned but PARTIAL, see above), still allow single-block GPU remap (<= 256 routed pairs) using L1
++// (+ L2 pool slots when geometry matches) and a -1 miss sentinel.  On miss the host repairs from the
++// current routing before any GEMM executes, or falls back to the eager path on a bad id / timeout.
 +static bool devremap_submirror_ok_locked(const table_t & t, int64_t n_used, int64_t n_tok) {
-+    return g_devremap_submirror && !devremap_cold_ok_locked(t) &&
++    return g_devremap_submirror && devremap_submirror_job_locked(t) &&
 +           n_used * n_tok <= 256 && t.slots >= (int) (n_used * n_tok);
 +}
 +
 +// Constant for a table and shape once the cache is sized (a graph replay needs a constant take-over decision).
 +static bool devremap_ok_locked(const table_t & t, int64_t n_used, int64_t n_tok, int device) {
 +    return g_sized && !t.dr_failed && !t.fill_failed &&
-+           (devremap_cold_ok_locked(t) || devremap_submirror_ok_locked(t, n_used, n_tok)) &&
++           ((devremap_cold_ok_locked(t) && !devremap_pinned_partial_repair_locked(t)) ||
++            devremap_submirror_ok_locked(t, n_used, n_tok)) &&
 +           t.n_slices == 0 && !t.identity &&
 +           !t.need_full &&   // issue #471: the map it builds encodes cold ids this table's type cannot resolve
 +           t.arena != nullptr && t.slots > 0 && t.device == device && t.n_experts > 0 &&

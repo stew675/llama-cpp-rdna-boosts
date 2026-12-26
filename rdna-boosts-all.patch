@@ -129285,10 +129285,10 @@ index 000000000..f91dcc1f5
 +}
 diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
 new file mode 100644
-index 000000000..fcd0bd06b
+index 000000000..d25013cdc
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
-@@ -0,0 +1,25263 @@
+@@ -0,0 +1,25286 @@
 +#include "common-context.cuh"
 +// wip/moe-expert-cache — Phase 1a foundation.  See moe-expert-cache.h for the contract.
 +
@@ -151487,18 +151487,35 @@ index 000000000..fcd0bd06b
 +    return table_cold_ok(t) || t.dr_pool_ok;
 +}
 +
-+// Sub-mirror hit fast path: when neither a pinned master nor a covering host pool exists, still allow
-+// single-block GPU remap (<= 256 routed pairs) using L1 (+ L2 pool slots when geometry matches) and a
-+// -1 miss sentinel.  On miss the host falls back to the eager path before any GEMM executes.
++// A PARTIAL pinned master (`table_cold_ok` but not every expert resident) cannot use the async mirror map:
++// that map encodes every non-resident expert as a cold id one call BEFORE the residency policy sees the
++// current routing, so an admission-rejected miss is read in place from the pinned host over PCIe inside the
++// MoE kernel -- and in a multi-token verify batch every token warp reads the same host expert.  Route it
++// through the sub-mirror miss/repair path instead: the miss sentinel is detected on the CURRENT routing and
++// the repair runs before the GEMM, so the cold read happens at most once for the first touch and an admitted
++// expert is in its arena slot before the op that needs it (issue #653).
++static bool devremap_pinned_partial_repair_locked(const table_t & t) {
++    return table_cold_ok(t) && t.slots < t.n_experts;
++}
++
++static bool devremap_submirror_job_locked(const table_t & t) {
++    return !devremap_cold_ok_locked(t) || devremap_pinned_partial_repair_locked(t);
++}
++
++// Sub-mirror hit fast path: when neither a pinned master nor a covering host pool exists (or the master is
++// pinned but PARTIAL, see above), still allow single-block GPU remap (<= 256 routed pairs) using L1
++// (+ L2 pool slots when geometry matches) and a -1 miss sentinel.  On miss the host repairs from the
++// current routing before any GEMM executes, or falls back to the eager path on a bad id / timeout.
 +static bool devremap_submirror_ok_locked(const table_t & t, int64_t n_used, int64_t n_tok) {
-+    return g_devremap_submirror && !devremap_cold_ok_locked(t) &&
++    return g_devremap_submirror && devremap_submirror_job_locked(t) &&
 +           n_used * n_tok <= 256 && t.slots >= (int) (n_used * n_tok);
 +}
 +
 +// Constant for a table and shape once the cache is sized (a graph replay needs a constant take-over decision).
 +static bool devremap_ok_locked(const table_t & t, int64_t n_used, int64_t n_tok, int device) {
 +    return g_sized && !t.dr_failed && !t.fill_failed &&
-+           (devremap_cold_ok_locked(t) || devremap_submirror_ok_locked(t, n_used, n_tok)) &&
++           ((devremap_cold_ok_locked(t) && !devremap_pinned_partial_repair_locked(t)) ||
++            devremap_submirror_ok_locked(t, n_used, n_tok)) &&
 +           t.n_slices == 0 && !t.identity &&
 +           !t.need_full &&   // issue #471: the map it builds encodes cold ids this table's type cannot resolve
 +           t.arena != nullptr && t.slots > 0 && t.device == device && t.n_experts > 0 &&
@@ -151579,7 +151596,7 @@ index 000000000..fcd0bd06b
 +        }
 +    }
 +    // 2. The device map, re-uploaded only after a residency change.
-+    const bool submirror = !devremap_cold_ok_locked(t);
++    const bool submirror = devremap_submirror_job_locked(t);
 +    host_pool_t * sm_pool = nullptr;
 +    const void * cur_pool_ptr = nullptr;
 +    uint64_t     cur_pool_gen = 0;
@@ -151827,6 +151844,12 @@ index 000000000..fcd0bd06b
 +                pool_cold_touch_and_fence_locked(u, e, ps, stream);
 +                remap[(size_t) i] = n_res_slots + ps;
 +                g_cold_reaches++;
++            } else if (table_cold_ok(u) && e >= 0 && e < u.n_experts) {
++                // A partial pinned master's admission-rejected miss is still representable: the kernel reads
++                // expert `e` in place from the pinned host alias (cold id = n_res_slots + e).  The policy ran
++                // on the CURRENT routing above, so an admitted miss was filled into its slot before this loop.
++                remap[(size_t) i] = n_res_slots + e;
++                g_cold_reaches++;
 +            } else {
 +                all_mapped = false;
 +                break;
@@ -151921,7 +151944,7 @@ index 000000000..fcd0bd06b
 +    };
 +    const int64_t n  = n_used * n_tok;
 +    const int64_t s1 = (int64_t) (ids->nb[1] / sizeof(int32_t));
-+    const bool submirror = !devremap_cold_ok_locked(t);
++    const bool submirror = devremap_submirror_job_locked(t);
 +    const auto publish = [&](bool kernel_wrote_cpu) {
 +        if (id < 0 || id >= (int) g_tables.size()) {
 +            return false;
@@ -152073,7 +152096,7 @@ index 000000000..fcd0bd06b
 +    if (g_devremap_batch && t.layer >= 0) {
 +        for (int k = 0; k < (int) g_tables.size() && n_jobs < MOE_DEVREMAP_MAX_JOBS; k++) {
 +            table_t & u = g_tables[k];
-+            const bool u_sub = !devremap_cold_ok_locked(u);
++            const bool u_sub = devremap_submirror_job_locked(u);
 +            if (k == id || u.layer != t.layer || u.device != device || u.n_experts != t.n_experts ||
 +                u_sub != submirror || u.dr_last_ids != ids->data || u.dr_last_stream != stream ||
 +                !devremap_ok_locked(u, n_used, n_tok, device)) {
