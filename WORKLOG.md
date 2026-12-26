@@ -16,6 +16,10 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261226.006 (r648) -- PR #657 default-on follow-up split agreed with the submitter
+
+Posted a follow-up comment on PR #657 splitting the remaining default-on work between the Linux-side validation the delivery repo can run (128K/32K coherence on gfx1201/gfx1100, full gate 87/release ladder, two-slot/server concurrency, `-sm layer`/`-sm tensor` matrix including the short-run oracle amortization, MTP acceptance parity, prefill-side role, and the default-on policy/gate/numeric-record change) and the Windows-side validation the submitter can run on their 2x R9700 (fault-injection 0-ULP, 32K coherence, `IQ3_S` MTP parity, `-np 4`, `-sm layer`/`-sm tensor`, MSVC host tests, short-run amortization, and any code-change follow-up).  Results to be combined on the PR before the default-on promotion decision.  Comment: https://github.com/stew675/llama-cpp-rdna-boosts/pull/657#issuecomment-8095716005.  Docs-only change: no block, patch set or release changed.
+
 ## 261226.005 (r648) -- release actions: PR #657 accepted/integrated, release tagged, fork refreshed; container publish on the radiance worker owed
 
 **PR response and close.** PR #657 (`@zhq445078388`) accepted and integrated into blocks `0001`/`0012`/`0016` as `v20-9c6a37dab-r648`; summary comment posted with the validation record and the remaining default-on checklist (`wip/moe-cpu-overlap/README.md`), and the PR closed as completed:

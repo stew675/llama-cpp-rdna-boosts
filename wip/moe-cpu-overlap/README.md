@@ -46,7 +46,7 @@ fallback on timeout/fault) into blocks `0001`/`0012`/`0016`; the feature remains
 
 ## Before promoting to default on (remaining after r648)
 
-The feature stays **opt-in, default OFF** until the items below are landed and validated.  Already done at
+The feature stays **opt-in, default OFF** until the items below are landed and validated.  The Linux-side validation items are handled here; the Windows-side re-validation is with the submitter (ownership split recorded on PR #657: https://github.com/stew675/llama-cpp-rdna-boosts/pull/657#issuecomment-8095716005), and the results combine before the default-on decision.  Already done at
 r648 (PR #657, blocks `0001`/`0012`/`0016`): wall-step ABBA auto oracle + startup micro-bench, graph-capture
 invalidation, 4-slot per-stream doorbell pool with single-slot fault isolation, Dekker host-pool eviction
 fencing + deferred async-D2H promotion + multi-GPU shared-pool lifetime guard, 0-ULP GPU fallback on
