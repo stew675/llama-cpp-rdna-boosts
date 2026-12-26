@@ -16,6 +16,27 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261225.037 (r646) -- release actions: tag/push, fork refresh, PR #651 answered and closed; container publish on the radiance worker owed
+
+**Release actions.**  Release commit `188ed7f3` on `main` tagged annotated `v20-9c6a37dab-r646`
+(`git ls-remote origin refs/tags/v20-9c6a37dab-r646` -> `84fe5069dd7eb6232fedbe7157575d27192f480e`)
+and pushed to `origin main` + tag.  `scripts/fork-refresh.sh --push --yes`: strict 21/21 apply at base
+`9c6a37dab`, tree `6cc48f23d5198bdef67a78c743e401f9415978cf` match, applied tip `980a905a3` ==
+`release.json.tip`; force-with-lease push to `git@github.com:stew675/llama.cpp.git`; `gh api
+repos/stew675/llama.cpp/branches/rdna-boosts` confirms tip
+`980a905a383c93b2d935a4969fe62cf16c3f335d` and tree
+`6cc48f23d5198bdef67a78c743e401f9415978cf`.
+
+**PR reply.**  Contributor PR #651 answered with the assessment, integration adaptations, Linux
+validation and release pointers, and closed as completed (integrated, not merged):
+https://github.com/stew675/llama-cpp-rdna-boosts/pull/651#issuecomment-8083983463
+
+**Containers (owed).**  `scripts/build-containers.sh --verify-only` immediately after the tag reported
+`3 missing, 0 stale, 0 module-coverage, 0 unverifiable, 3/6 present` for `v20-9c6a37dab-r646` (missing
+`full-rocm-10.2-v20-9c6a37dab-r646`, `rocm-10.2-v20-9c6a37dab-r646` and module coverage; moving tags
+still on digest `a2a6852bb596`).  The off-host radiance worker (`scripts/container-watch.sh`) builds
+them from the pushed tag; re-run `--verify-only` after the worker reports.
+
 ## 261225.036 (r646) -- PR #651 integrated (blocks `0007` + `0011` + `0013`): RDNA4 router + shared-expert-down co-launch extended to Q5_0/IQ4_NL down, BF16 routers and T=1..4; release `v20-9c6a37dab-r646` prepared
 
 **Assessment (contributor PR #651, `@zhq445078388`, base r635).**  Sound, exact extension of the RDNA4
