@@ -42,7 +42,6 @@ item: it has no row and no detail section, and the number is a real handle the m
 | **495** | evaluate a lossy 8-bit wire for mixed-architecture all-reduce (`q8ce` equivalent for the `mixedce`/`multi-ar` mixed path) or record it as an accepted limitation | feature decision / mixed-arch all-reduce | **OPEN (deferred on mixed-pair hardware)** — reporter suggested enabling q8ce on multi-arch all-reduce; the mixed domain currently runs `multi-ar` or `mixedce` with bf16 (or `GGML_CUDA_AR_MIXED_CE_WIRE=fp32`), and `GGML_CUDA_ALLREDUCE` arms are refused there; assessment 2026-12-22: mixedce fallback cannot host q8 without new generic backend ops, a module-only q8 port needs mixed-pair validation; keep exact-wire for now, and develop/validate the module-side q8 wire later when the 7900 XTX (gfx1100) is moved into the single-R9700 box for a real mixed pair (not now) — §495 |
 | **496** | extend the r621 RDNA3.5 MXFP4/k-quant/FFN-activation optimizations to RDNA3 and RDNA4, using r621 as the guide | follow-up optimization sequence | **OPEN** — r621 landed the RDNA3.5-scoped exact dense k-quant INT8-WMMA path, routed MXFP4 exact path and fused FFN activation/Q8_1 cache; port and validate each layer on RDNA3_0/RDNA4 against each arch's OWN stock baseline first — §496 |
 | **499** | validate `gate-uma-experts.sh` on `halo` (gfx1151 APU) for the HOP-10/loader-prefetch change | validation gap / hardware-specific | **OPEN (waiting on APU box)** — local gfx1201 is discrete; `38eff1303` skips startup mmap prefetch when MoE experts are host-resident; the GTT-store gate is the APU-specific arm — §499 |
-| **500** | validate the new server `pool_groups` / `pool_unit` embeddings API with the added Python unit test or an equivalent end-to-end arm | test coverage / server | **OPEN** — `aa23e8815` auto-merged; `gate-embeddings.sh` covers only the `n_embd_out_impl` row-width contract — §500 |
 | **501** | Linux-side validation of the CPU-miss MoE expert pool before default-on promotion (PR #657 follow-up) | validation / feature default-on promotion | **OPEN** — `MOE_CPU_MISS_POOL` is opt-in default OFF at r648; Linux-side matrix (128K coherence, two-slot/server concurrency, `-sm layer`/`-sm tensor`, MTP parity, prefill role, default-on records/gate) is ours to run; Windows arms stay with the submitter; combine results before the default flip — §501 |
 
 **Two allocation mistakes are on the record, and both are left in place because renumbering would break the dated
@@ -301,27 +300,6 @@ and `gate-prefill-logits.sh` as appropriate.
 
 **Record.**  `TODO.md` #499 (filed on the maintainer's request 2026-12-24); `WORKLOG.md` 261224.026;
 `wip/upstream-rebase-261224/LEDGER.md` HOP-10; `scripts/gate-uma-experts.sh` header.
-
----
-
-### 500. Validate new server `pool_groups` / `pool_unit` embeddings API
-
-**What the row is.**  HOP-10 `aa23e8815` added the server embeddings pool span API (`pool_groups`, `pool_unit`,
-`tokens_byte_offsets`, `parse_pool_groups`, `LLAMA_MAX_POOL_SPANS`, `task.pool` span/groups, new
-`tools/server/tests/unit/test_embedding.py`).  It auto-merged with the delivery `n_embd_out_impl` row-width
-contract and server admission/parking kept (`gate-embeddings.sh` 4/4, `test-server-component` 83/587/0,
-`gate-kv-admit.sh` PASS, `gate-park-idle-slots.sh` PASS), but the new Python unit test / `pool_groups` HTTP path
-itself was not run in the HOP-10 ladder.
-
-**Next action.**  Run `tools/server/tests/unit/test_embedding.py` (with the server test harness / build path) or a
-targeted `/embedding` request exercising `pool_groups` with `token` and `byte` units, mean/cls/last pooling, the
-64-span cap and an invalid-range 400 on the final re-cut tree; record the result as evidence.  No delivery code
-change is expected unless the test exposes an interaction with the row-width or admission paths.
-
-**Re-entry:** final re-cut test run / any server embedding change.
-
-**Record.**  `TODO.md` #500 (filed on the maintainer's request 2026-12-24); `WORKLOG.md` 261224.026;
-`wip/upstream-rebase-261224/LEDGER.md` HOP-10.
 
 ---
 

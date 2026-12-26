@@ -24,6 +24,13 @@ gamut; the **v1** record (curl + `/completion`) is preserved for history.
 > clean-apply build; depth-16384 3-GPU hybrid 38.71 t/s unpinned) and the
 > benchy depth-16384 protocol in `wip/HANDOFF.md`.
 
+## 2026-12-26 — server `pool_groups` / `pool_unit` embeddings API validation (r654, TODO #500)
+
+**`WORKLOG.md` 261226.020** + [`2026-12-26-r654-pool-groups-server-test.md`](2026-12-26-r654-pool-groups-server-test.md) —
+the upstream `tools/server/tests/unit/test_embedding.py` module read **54/54 PASS** on the final r654 tree
+(gfx1201 / ROCm 10.2), including all 18 `pool_groups` / `pool_unit` cases (mean/cls/last pooling, token and byte
+units, 64-span cap, 12 invalid-range/request refusals).  No delivery code change was needed; TODO #500 retired.
+
 ## 2026-12-26 — PR #661 Q8_1 cache offset-view key walk (r654)
 
 **`WORKLOG.md` 261226.018** + [`2026-12-26-pr661-q8-1-key-offset-view.md`](2026-12-26-pr661-q8-1-key-offset-view.md) —
