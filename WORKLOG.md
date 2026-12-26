@@ -16,6 +16,26 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261225.032 (r644) -- release actions: tag/push, fork refresh, PR #648 answered and closed; container publish on the radiance worker owed
+
+**Release actions.**  Release commit `913d2209` on `main` tagged annotated `v20-9c6a37dab-r644`
+(`git ls-remote origin refs/tags/v20-9c6a37dab-r644` -> `ae35029a7390182bd331901d4ec4102098ce1248`) and
+pushed to `origin main` + tag.  `scripts/fork-refresh.sh --push --yes`: strict 21/21 apply at base
+`9c6a37dab`, tree `9fb31398b55bbca427550f899860226bde93f4b8` match, applied tip `a20a3e4ed` ==
+`release.json.tip`; force-with-lease push to `git@github.com:stew675/llama.cpp.git`; `gh api
+repos/stew675/llama.cpp/branches/rdna-boosts` confirms tip `a20a3e4edc739d31f848e33670e9df171e172ae4`
+and tree `9fb31398b55bbca427550f899860226bde93f4b8`.
+
+**PR reply.**  Contributor PR #648 answered with the assessment, integration adaptations, Linux
+validation and release pointers, and closed as completed (integrated, not merged):
+https://github.com/stew675/llama-cpp-rdna-boosts/pull/648#issuecomment-8081798064
+
+**Containers (owed).**  `scripts/build-containers.sh --verify-only` immediately after the tag reported
+`3 missing, 0 stale, 0 module-coverage, 0 unverifiable, 3/6 present` for `v20-9c6a37dab-r644` (missing
+`full-rocm-10.2-v20-9c6a37dab-r644`, `rocm-10.2-v20-9c6a37dab-r644` and module coverage; moving tags
+still on digest `a2a6852bb596`).  The off-host radiance worker (`scripts/container-watch.sh`) builds
+them from the pushed tag; re-run `--verify-only` after the worker reports.
+
 ## 261225.031 (r644) -- PR #648 integrated (blocks `0000` + `0004` + `0007` + `0012`): V3 derived KQ mask for non-unified multi-stream KV caches; release `v20-9c6a37dab-r644` prepared
 
 **Assessment (contributor PR #648, `@zhq445078388`, base r635).**  Sound, exact mechanism: non-unified
