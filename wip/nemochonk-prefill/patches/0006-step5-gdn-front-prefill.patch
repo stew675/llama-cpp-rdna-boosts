@@ -1,0 +1,78 @@
+From b6a8609e1d356dd2e51f49db9ad90021bedab274 Mon Sep 17 00:00:00 2001
+From: Stew Forster <ci@rdna-boosts.invalid>
+Date: Fri, 25 Dec 2026 19:59:37 -0600
+Subject: [PATCH] wip/nemochonk-prefill: STEP 5 extend NemoChonk GDN front fold
+ to prefill (WIP, default off)
+
+Add default-off WIP switch LLAMA_NEMOCHONK_STEP5 (bitmask): bit 0 lets the existing
+NemoChonk GDN front fold (q/k l2 norms + q/k/value/gate pad, nc_gdn_front_kernel)
+run at prefill widths (nt > 4) on RDNA4 instead of only the 1..4 token decode/verify
+band, and adds a one-line non-vacuity census under LLAMA_NEMOCHONK_STEP5_CENSUS=1.
+Bit-identical logits/KLD/text; ~+1% 32K/64K/131K pinned prefill.  Nothing enabled
+by default; delivery default unchanged.
+---
+ ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu | 33 +++++++++++++++++++++++-
+ 1 file changed, 32 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+index 539c96ff4..0f1cd4644 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+@@ -2254,6 +2254,24 @@ static bool nc_gdn_verify_ok(const ggml_backend_cuda_context * cuda_ctx, const i
+     return nt == 1 || (on && nt >= 2 && nt <= 4 && GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[cuda_ctx->device].cc));
+ }
+ 
++// WIP STEP 5: extend the NemoChonk GDN front fold (q/k l2 norm pair + q/k/value/gate pad) to prefill
++// widths (nt > 4).  Default off; bit 0 of LLAMA_NEMOCHONK_STEP5 enables it.  RDNA4 only, as the
++// verify-width fold; census LLAMA_NEMOCHONK_STEP5_CENSUS=1 prints the folded shape once.
++static bool nmx_step5_gdn_front_prefill() {
++    static const bool on = [] {
++        const char * e = getenv("LLAMA_NEMOCHONK_STEP5");
++        return e != nullptr && e[0] != '\0' && (atoi(e) & 1) != 0;
++    }();
++    return on;
++}
++static bool nmx_step5_census() {
++    static const bool on = [] {
++        const char * e = getenv("LLAMA_NEMOCHONK_STEP5_CENSUS");
++        return e != nullptr && e[0] != '\0' && atoi(e) != 0;
++    }();
++    return on;
++}
++
+ // NemoChonk GDN front at one token: RMS_NORM(q view) -> SCALE -> PAD(steps before), RMS_NORM(k view) -> SCALE,
+ // PAD(value view, columns after), PAD(gate, steps after) -- views / no-ops only in between -- as one launch
+ // (unary.cu nc_gdn_front_kernel).  The norms take the dispatch's 256-thread scalar form (vec / RDNA2 narrow decline), the
+@@ -2305,8 +2323,10 @@ static int ggml_cuda_nc_gdn_front_try_fuse(ggml_backend_cuda_context * cuda_ctx,
+     const int64_t nh = q->ne[1];
+     const int64_t r  = k->ne[2];
+     const int64_t nt = q->ne[3];   // tokens: 1 at decode, 2..4 at MTP verify (nc_gdn_verify_ok)
++    const bool step5_nt = nt > 4 && nmx_step5_gdn_front_prefill() &&
++        GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[cuda_ctx->device].cc);
+     if (!f32(q) || !f32(k) || !f32(v) || !f32c(g) || q->nb[0] != sizeof(float) || k->nb[0] != sizeof(float) || v->nb[0] != sizeof(float) ||
+-            !nc_gdn_verify_ok(cuda_ctx, nt) ||
++            !(nc_gdn_verify_ok(cuda_ctx, nt) || step5_nt) ||
+             d != 128 || q->ne[2] != 1 || k->ne[0] != d || k->ne[1] != nh || k->ne[3] != nt || r < 1 ||
+             v->ne[0] > d || v->ne[1] != nh || v->ne[2] != r || v->ne[3] != nt || g->ne[0] != nh || ggml_nelements(g) != nh*nt ||
+             q->nb[1] % sizeof(float) || k->nb[1] % sizeof(float) || k->nb[2] % sizeof(float) || v->nb[1] % sizeof(float) ||
+@@ -2345,6 +2365,17 @@ static int ggml_cuda_nc_gdn_front_try_fuse(ggml_backend_cuda_context * cuda_ctx,
+     float eps_q, eps_k;
+     memcpy(&eps_q, rq->op_params, sizeof(float));
+     memcpy(&eps_k, rk->op_params, sizeof(float));
++    if (step5_nt && nmx_step5_census()) {
++        static int64_t seen_nt[8] = {0};
++        static int nseen = 0;
++        bool seen = false;
++        for (int k = 0; k < nseen; ++k) if (seen_nt[k] == nt) { seen = true; break; }
++        if (!seen && nseen < 8) {
++            seen_nt[nseen++] = nt;
++            GGML_LOG_INFO("NEMOCHONK_STEP5 gdn_front_fold nt=%lld heads=%lld steps=%lld value=%lld form=prefill\n",
++                (long long) nt, (long long) nh, (long long) r, (long long) v->ne[0]);
++        }
++    }
+     ggml_cuda_nc_gdn_front(*cuda_ctx, q, k, v, g, eps_q, ggml_get_op_params_f32(sq, 0), eps_k, ggml_get_op_params_f32(sk, 0),
+                            pq, sk, pv, pg);
+     return idx[6] - i;
+-- 
+2.56.1
+
