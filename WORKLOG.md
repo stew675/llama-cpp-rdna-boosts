@@ -45,6 +45,25 @@ weight copied into the lookup's split.
 
 **Records.** `patches/README.md` 261226.001; `INVARIANTS.md` r647; `CONTRIBUTORS.md` (`@rdnaboostuser`, issue #655, `register`); `scripts/gate-moe-cache-cli.sh` B12/B13 + `scripts/README.md`/`MANIFESTS.md` gate 68; `WORKLOG.md` (2026-12-25 rolled to `archive/worklog/WORKLOG-20261225.md`); block `0012`, no block added, renumbered or retired.
 
+## 261226.002 (r647) -- release actions: tag/push, fork refresh, issue #655 answered and closed; container publish on the radiance worker owed
+
+**Release actions.**  Release commit `72372b61` on `main` tagged annotated `v20-9c6a37dab-r647`
+(`git ls-remote origin refs/tags/v20-9c6a37dab-r647` -> `931e9e968a122841e14ff4f9cbeaea1f3d927a23`) and
+pushed to `origin main` + tag.  `scripts/fork-refresh.sh --push --yes`: strict 21/21 apply at base `9c6a37dab`,
+tree `f3ffc2bed752b86f349fdb62783ee812a1e8bea8` match, applied tip `7f526c10c` == `release.json.tip`; force-with-lease
+push to `git@github.com:stew675/llama.cpp.git`; `gh api repos/stew675/llama.cpp/branches/rdna-boosts` confirms tip
+`7f526c10c550509148d9146dd40f456127682c42` and tree `f3ffc2bed752b86f349fdb62783ee812a1e8bea8`.
+
+**Issue reply.**  Issue #655 answered with the root cause, scheduler split fix, r507 translation note, validation and
+update guidance (no em dashes), and closed as completed:
+https://github.com/stew675/llama-cpp-rdna-boosts/issues/655#issuecomment-8093094858
+
+**Containers (owed).**  `scripts/build-containers.sh --verify-only` immediately after the tag reported
+`3 missing, 0 stale, 0 module-coverage, 0 unverifiable, 3/6 present` for `v20-9c6a37dab-r647` (missing
+`full-rocm-10.2-v20-9c6a37dab-r647`, `rocm-10.2-v20-9c6a37dab-r647` and module coverage; moving tags still on
+digest `6e721c31ccb3`).  The off-host radiance worker (`scripts/container-watch.sh`) builds them from the pushed
+tag; re-run `--verify-only` after the worker reports.
+
 ## Archive index — days before today
 
 | day | entries | ids | file |
