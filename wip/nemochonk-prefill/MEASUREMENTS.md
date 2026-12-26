@@ -1445,3 +1445,133 @@ candidates are the routed MXFP4 path / activation-quant fusion, `ffn_act_f32` tr
 front-fold/conv kernels rather than more pinned dense work.
 - **No delivery action taken**: switches default 0, delivery default unchanged, no `TODO` change, no
 block proposed.
+
+## 14. STEP 6 — remaining shipping-default graph overhead: fused routed activation + cross-split Q8_1 cache (2026-12-25)
+
+**Status:** WIP only; nothing in delivery `patches/`, no delivery default or `TODO.md` change, no block
+proposed.  `~/llama.cpp` branch `wip/nemochonk-prefill` is at **`1f6f8988e`** on top of `318b72de4`.
+New default-off switch `LLAMA_NEMOCHONK_STEP6` (bitmask, default 0):
+- **bit 0 (`1`)**: fused routed-MoE activation + per-32 Q8_1 activation cache produced by ONE kernel in the
+  up+activation split and consumed by the routed down `MUL_MAT_ID` in the NEXT split, which skips its own
+  `mmb_q80_quant_act_kernel` quantiser and does not materialise the F32 activation.  Requires
+  `LLAMA_NEMOCHONK_MXFP4_EXPERT` bit 0 (grouped MXFP4 routed path), RDNA4, T >= 64, the single-down-op host
+  offload (`GGML_OP_OFFLOAD_MIN_BATCH` default 32) and a non-captured stream 0 arm.
+Census: `LLAMA_NEMOCHONK_STEP6_CENSUS=1` (context teardown):
+`NEMOCHONK_STEP6_CENSUS dev=0 mode=1 act_q8_xsplit=1 producers=28 consumers=28 pending=0 written=10075.1 MiB buf=359.8 MiB (quantiser kernels skipped=28)`.
+Backups: `patches/0009-step6-act-q8-xsplit.patch` (commit `1f6f8988e`) and
+`patches/nemochonk-prefill-step1-6-net.patch` (`795825b6c..1f6f8988e`).  Verified 0001–0009 apply
+sequentially on a clean `795825b6c` worktree and reproduce the tip tree (`e5b8e28c7056ebbcf1f68e5d0320e4c0f04c983b`).
+
+### 14.1 Re-assessment at the post-fusion profile and what was attacked
+
+The 32K shipping-default profile (`profiles/32k-prod-step5c-qkv/`, 8544.9 ms kernel) has the routed MoE
+block split across the scheduler's host-expert staging splits: the up `MUL_MAT_ID` + activation chain end
+split A, and the down `MUL_MAT_ID` (heat + quant + down GEMM + weighted reduction + shared expert + next
+layer's attention/GDP) is split B.  The activation (562 ms at 32K) + down quantiser (355 ms) are both
+memory-bound passes over the 1.34 GB F32 activation tensor: 4.94 ms (read up F32, write F32) + 3.10 ms
+(read F32, write q8 + scales) per layer-chunk.  A single fused kernel that reads the up output and writes
+the Q8_1 cache (1.34 GB read + 0.42 GB write) is identical arithmetic to the two passes and removes the
+F32 round trip and the quantiser.
+
+Two facts drive the implementation:
+- **The F32 up output and the activation/SQR tensor are aliased by the graph allocator** (`x->data ==
+  sq->data`): the 5-op activation chain is in-place element-wise, so writing the Q8_1 cache into the SQR
+  tensor's own buffer corrupts not-yet-read F32 values (measured: run-to-run nondeterminism at ~0.05 mean
+  abs logit difference; a per-slice kernel self-test on a copy matched, proving the kernel itself is
+  bit-identical and the alias was the fault).  The Q8_1 cache therefore lives in a persistent per-context
+  device buffer (raw `cudaMalloc`, 360 MiB at `-ub 8192`, freed in `mmb_fp8_release_all`), reused by every
+  layer/ubatch on the stream; the F32 activation is never written, and the consumer aborts on a miss
+  instead of quantising stale bytes.
+- **The up split is shorter than the down-table stage it covers** (`16.4 ms` copy vs `10.1 ms` compute), so
+  removing compute from split A alone (e.g. the STEP 4 up-epilogue fusion, `MXFP4_EXPERT=11`) is mostly
+  absorbed by staging exposure and is near-neutral on the uniform llama-bench prompt while giving ~+3 % on
+  the real-text prompt; the down quantiser lives in the long split B, so its removal is not absorbed.
+
+### 14.2 Implementation
+
+- `ggml/src/ggml-cuda/mmb.cu`: `mmb_step6_q8_*` registry + persistent buffer; producer
+  `mmb_ffn_act_q8_1_xsplit_impl` reuses the existing `mmb_ffn_act_q8_1_kernel<false>` (write_dst=false)
+  reading the up F32 output and writing Y (rows*K bytes) + float2 scales (after `align256(rows*K)`) into the
+  persistent buffer; `mmb_q80_i8_activation` consumes the entry before its normal cache lookup.  Census
+  counters printed in `ggml_cuda_mmb_fp8_log_census`.
+- `ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu`: in `ggml_cuda_ffn_act_f32_try_fuse`, when the chain is at the
+  end of its split (`mm == nullptr`), the input is the grouped MXFP4 routed up `MUL_MAT_ID`
+  (`ggml_cuda_mmb_supported_mmid` true), the switch bit is on and no later node of the split reads the SQR
+  tensor, call the cross-split producer and skip the 5 chain nodes (return 4).  Non-MXFP4/dense/shared chains
+  and `STEP6=0` keep the existing paths (shared/dense activation still `ffn_act_f32`).
+- `ggml/src/ggml-cuda/mmb.cuh`: `LLAMA_NEMOCHONK_STEP6` / `_CENSUS` readers and the producer declaration.
+- Bit-identical: kernel arithmetic matches `ffn_act_f32_kernel` + `mmb_q80_quant_act_kernel` exactly
+  (verified on random tensors and on the real model's activation slices for every producer call).
+
+### 14.3 Oracles (all green; recommended WIP config + `LLAMA_NEMOCHONK_STEP6=1`)
+
+Configuration: `LLAMA_NEMOCHONK_SPARSE_TOPK=3 LLAMA_NEMOCHONK_INDEXER_TOPK=1 LLAMA_NEMOCHONK_STEP3=3
+LLAMA_NEMOCHONK_MXFP4_EXPERT=3 LLAMA_NEMOCHONK_STEP5=5 LLAMA_NEMOCHONK_STEP6=1`.
+- **8K same-seed greedy text** (`prompt-8192.txt`, `-n 20 --seed 42 --temp 0`, pinned
+  `MOE_EXPERT_HEATMAP=load ROCBLAS_USE_HIPBLASLT=0`): `117 chars sha=77e8cc853f26`
+  (`results/step6-8k-text-pin.log`); production default: `110 chars sha=c9756d944848`
+  (`results/step6-8k-text-prod.log`).  Both equal the STEP 5 anchors.
+- **Final-token logits** (`tools/logits-dump` + `tools/compare-logits.py`, pinned, `-c 12288`/`-c 33792`):
+  8K and 32K vs STEP 5c dumps `mean_KLD=0.000000 same_top1=True maxabs=0.000000`
+  (`results/step6-logits-{8192,32768}.bin`, `.log`).
+- **32K prefill-logit KLD gate** (`gate-prefill-logits.sh --base ~/.cache/rdna-boosts/nemochonk-prefill/kld-32768-ub8192.kld --ctx 32768 --chunks 1 --ub 8192 --kv q8_0 --pin "MOE_EXPERT_HEATMAP=load,ROCBLAS_USE_HIPBLASLT=0" --candidate-env "<config above>" --extra "-ncmoe 40 --host-experts auto"`):
+  **mean KLD 0.000570, same-top-p 98.968 % PASS**, GPU faults clean (`results/step6-kld-32768-gate.log`).
+- **MTP verify** (`-md mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`, 8K prompt, pinned):
+  `--spec-type none` and `--spec-type draft-mtp --spec-draft-n-max 3 --spec-draft-p-min 0.05` both
+  `117 chars sha=77e8cc853f26` (`results/step6-mtp-8k-{none,draft}.log`).
+- **Recurrent-state-depth** (`test-recurrent-state-depth -m <model> -ngl 99 -ncmoe 40 --host-experts auto
+  -fa on -ctk q8_0 -ctv q8_0 -b 8192 -ub 8192 -c 4096`, pinned): **PASS: total failures = 0**
+  (`results/step6-rs-depth-model.log`).
+- **Census (non-vacuity)** (`-lv 4`, `LLAMA_NEMOCHONK_STEP6_CENSUS=1`, 8K pinned,
+  `results/step6-8k-census.log`): above line — 28 producers / 28 consumers, 0 pending, 28 quantiser
+  kernels skipped, persistent buffer 359.8 MiB.
+- **299K arena floor** (`llama-cli -f prompt-299008.txt -n 0 -c 300032 -ub 8192 -lv 4`, pinned,
+  `results/step6-299k-lv4-pin.log`): prompt eval **1098.0 tok/s** (STEP 5c: 1072.3); startup `ROCm0`
+  compute buffer reserve **8995.39 MiB** unchanged; final `GPU arena_resident` **18222.9 MiB** above the
+  **8225.3 MiB** floor, no below-the-floor warning; census 1036 producers / 1036 consumers, pending=0,
+  buf=360.0 MiB, 367932.3 MiB written, 1036 quantiser kernels skipped.
+
+### 14.4 Performance (shipping default, hipBLASLt enabled)
+
+`llama-bench -p P -n 0 -ngl 99 -ncmoe 40 --host-experts auto -fa on -ctk q8_0 -ctv q8_0 -b 8192 -ub 8192
+-r R -o md` (no `ROCBLAS_USE_HIPBLASLT` pin), same WIP config, `STEP6=0` vs `1` interleaved; logs
+`results/step6-bench-pp*-prod-s60{0,1}-r*.log`:
+
+| prompt | repeats | STEP6=0 (tok/s) | STEP6=1 (tok/s) | delta |
+|---|---|---|---|---|
+| 8K | r=2 ×3 | 4067.05 / 4058.85 / 4028.59 | 4236.33 / 4224.90 / 4210.43 | **+4.3 %** |
+| 32K | r=2 ×3 | 3745.13 / 3753.75 / 3758.44 | 3911.21 / 3901.17 / 3790.05 | **+3.9 %** median (mean +3.1 %, one noisy repeat) |
+| 64K | r=2 ×2 | 3355.84 / 3362.10 | 3477.30 / 3474.34 | **+3.5 %** |
+| 131K | r=1 ×2 | 2816.43 / 2811.57 | 2901.28 / 2894.37 | **+3.0 %** |
+
+Decode (unaffected, T=1 never reaches the fused path): `llama-bench -p 0 -n 32 -ub 512 -r 2`:
+STEP6=0 `38.90 ± 3.42` vs STEP6=1 `39.46 ± 4.00` (`results/step6-decode-prod-s60{0,1}.log`).
+
+Kernel profile at 32K shipping default (`profiles/32k-prod-step6-xsplit/`, real `prompt-32768.txt`,
+rocprofv3 `--kernel-trace`): total kernel **8071.8 ms** vs STEP 5c 8544.9 ms (**-473.1 ms, -5.5 %**);
+`ffn_act_f32_kernel` 631.5 → 69.2 ms (routed 562 ms gone; shared/dense activations remain);
+`mmb_q80_quant_act_kernel` 358.7 → 3.6 ms (down quantiser 355 ms gone; up-input quant 112 calls remains);
+`mmb_routed_exact_gemm_kernel` 1377.6 → 1463.8 ms (routing/staging variance); indexer 728.6,
+attention 544.0, `nc_gdn_front` 399.2, `gdn_bf16_scan` 306.9 unchanged.  Prompt eval in that run
+3475.8 tok/s vs STEP 5c profile run 3224.2 (+7.8 %, profiler run).
+
+### 14.5 Findings / open points
+
+- **The cross-split Q8_1 hand-off is a clean exact +3–4 % shipping-default win** (32K/64K/131K) and it
+  removes 473 ms of kernel time at 32K; the 360 MiB persistent buffer does not move the 299K reserve and
+  leaves the arena well above the floor.
+- **Do not write the Q8_1 cache into the SQR tensor's buffer**: the graph allocator aliases the routed up
+  output (`x`) with the activation/SQR tensor (in-place elementwise chain), so an in-place cache corrupts
+  unread F32 values nondeterministically.  The persistent per-context buffer is the correct home.
+- **Staging coverage bounds split A**: the down expert table's H2D stage (816 MiB / ~50 GB/s = 16.4 ms)
+  overlaps split A (up GEMM + activation), so compute removed from split A (e.g. STEP 4's up-epilogue
+  `MXFP4_EXPERT=8`/mode 11: kernel -593 ms at 32K, wall +0.8 % on llama-bench / ~+2-3 % on real text) is
+  largely absorbed; work in the long split B (down quantiser, GDP, attention, indexer) shows directly.
+  `GGML_SCHED_PIPELINE_BUFS=3` did not recover it (arena shrinks 16664 → 15848 MiB, more misses; noisy
+  +1-2 %).  Deeper overlap or smaller down-table staging is the remaining STEP 6/7 lever on this shape.
+- Remaining biggest shipping-default kernel items after this step (32K, 8.07 s): routed MXFP4 GEMMs
+  1.46 s, dense hipBLASLt ~1.5 s, GDP non-matmul ~1.16 s (`nc_gdn_front` 0.40 s, scan 0.31 s, conv 0.25 s,
+  kkt 0.17 s), indexer 0.73 s, attention 0.54 s, shared/dense activation 0.07 s + `mmb_q80_quant_act`
+  up-input 0.004 s, norm/convert ~0.48 s, `hc_write_f32` ~0.40 s.
+- **No delivery action taken**: switch default 0, delivery default unchanged, no `TODO` change, no block
+  proposed.

@@ -1,0 +1,348 @@
+From 1f6f8988ea523f3c1d383cf1263fb50c48b0ffe5 Mon Sep 17 00:00:00 2001
+From: Stew Forster <ci@rdna-boosts.invalid>
+Date: Fri, 25 Dec 2026 23:12:06 -0600
+Subject: [PATCH] wip/nemochonk-prefill: STEP 6 bit 0 fused routed activation +
+ cross-split Q8_1 cache (WIP, default off)
+
+---
+ ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu |  32 ++++
+ ggml/src/ggml-cuda/mmb.cu                | 203 +++++++++++++++++++++++
+ ggml/src/ggml-cuda/mmb.cuh               |  23 +++
+ 3 files changed, 258 insertions(+)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+index b3a8f86fd..f85c96b6d 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+@@ -2528,6 +2528,38 @@ static int ggml_cuda_ffn_act_f32_try_fuse(ggml_backend_cuda_context * cuda_ctx,
+     if (mm != nullptr && ggml_cuda_mmb_ffn_act_q8_1(*cuda_ctx, x, act_scale, act_softcap, sq, mm, need_dst)) {
+         return 4;
+     }
++    // WIP STEP 6 bit 0: routed-MoE activation at the END of its split (the routed down MUL_MAT_ID is
++    // the first node of the NEXT split, so no matmul is adjacent here).  When the activation input is
++    // the grouped MXFP4 routed up projection, produce the Q8_1 cache into the persistent cross-split
++    // buffer (no F32 activation written) and skip the 5 chain nodes; the next split's routed down
++    // MUL_MAT_ID consumes the cache instead of running its own quantiser kernel.  Requires
++    // LLAMA_NEMOCHONK_MXFP4_EXPERT bit 0 (grouped routed path), RDNA4, T >= 64 and the single-down-op
++    // host offload (GGML_OP_OFFLOAD_MIN_BATCH default 32).  Bit-identical.
++    const int step6 = ggml_cuda_nemochonk_step6_mode();
++    if (mm == nullptr && (step6 & 1) != 0 && (ggml_cuda_nemochonk_mxfp4_expert_mode() & 1) != 0 &&
++            !cuda_ctx->capturing && cuda_ctx->curr_stream_no == 0 &&
++            cuda_ctx->stream_context().concurrent_events.empty() &&
++            x->op == GGML_OP_MUL_MAT_ID && x->src[0] != nullptr && x->src[1] != nullptr && x->src[2] != nullptr &&
++            x->src[0]->type == GGML_TYPE_MXFP4 &&
++            GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[cuda_ctx->device].cc) &&
++            ggml_cuda_info().devices[cuda_ctx->device].warp_size == 32 &&
++            ggml_cuda_mmb_supported_mmid(x->src[0], x->src[1], x->src[2], x)) {
++        // no other node of this split may read the SQR tensor: this path never writes its F32 data
++        bool sq_read_later = false;
++        for (int j = i + 5; j < cgraph->n_nodes && !sq_read_later; ++j) {
++            const ggml_tensor * t = cgraph->nodes[j];
++            for (int s = 0; s < GGML_MAX_SRC; ++s) {
++                const ggml_tensor * r = t->src[s];
++                if (!r) continue;
++                while (r->view_src) r = r->view_src;
++                if (r == sq) { sq_read_later = true; break; }
++            }
++        }
++        if (!sq_read_later &&
++                ggml_cuda_mmb_ffn_act_q8_1_xsplit(*cuda_ctx, x, act_scale, act_softcap, sq)) {
++            return 4;
++        }
++    }
+     ggml_cuda_ffn_act_f32(*cuda_ctx, x, act_scale, act_softcap, sq);
+     return 4;
+ }
+diff --git a/ggml/src/ggml-cuda/mmb.cu b/ggml/src/ggml-cuda/mmb.cu
+index ec7907c2c..45b59dfab 100644
+--- a/ggml/src/ggml-cuda/mmb.cu
++++ b/ggml/src/ggml-cuda/mmb.cu
+@@ -2032,6 +2032,28 @@ static void mmb_fp8_invalidate_tensor(ggml_backend_cuda_context & ctx, const ggm
+     mmb_fp8_invalidate_data(ctx, t->data, mmb_tensor_span_bytes(t));
+ }
+ 
++struct mmb_step6_q8_entry {
++    const ggml_backend_cuda_context * ctx;
++    const ggml_tensor * root;
++    const void * data;
++    size_t data_bytes;
++    int K;
++    int T;
++    const uint8_t * Y;
++    const float2 * S;
++};
++struct mmb_step6_q8_buf {
++    const ggml_backend_cuda_context * ctx;
++    uint8_t * ptr;
++    size_t cap;
++};
++static std::mutex g_mmb_step6_mtx;
++static std::vector<mmb_step6_q8_entry> g_mmb_step6_q8;
++static std::vector<mmb_step6_q8_buf> g_mmb_step6_bufs;
++static std::atomic<uint64_t> g_mmb_step6_producers[GGML_CUDA_MAX_DEVICES];
++static std::atomic<uint64_t> g_mmb_step6_consumers[GGML_CUDA_MAX_DEVICES];
++static std::atomic<uint64_t> g_mmb_step6_bytes[GGML_CUDA_MAX_DEVICES];
++
+ static void mmb_fp8_release_all() {
+     std::unordered_map<const ggml_backend_cuda_context *, std::unordered_map<int, std::vector<mmb_fp8_act_entry>>> act_local;
+     std::unordered_map<mmb_fp8_wscale_key, mmb_fp8_wscale_val, mmb_fp8_wscale_key_hash> ws_local;
+@@ -2058,6 +2080,19 @@ static void mmb_fp8_release_all() {
+             (void) cudaFree(kv.second.sw);
+         }
+     }
++    // WIP STEP 6 bit 0: the cross-split Q8_1 activation buffers are raw cudaMalloc, one per context.
++    std::vector<mmb_step6_q8_buf> step6_bufs;
++    {
++        std::lock_guard<std::mutex> lk(g_mmb_step6_mtx);
++        step6_bufs.swap(g_mmb_step6_bufs);
++        g_mmb_step6_q8.clear();
++    }
++    for (const auto & b : step6_bufs) {
++        if (b.ptr) {
++            if (b.ctx != nullptr) (void) cudaSetDevice(ggml_cuda_get_physical_device(b.ctx->device));
++            (void) cudaFree(b.ptr);
++        }
++    }
+     if (prev_dev >= 0) (void) cudaSetDevice(prev_dev);
+ }
+ 
+@@ -3640,6 +3675,75 @@ static void mmb_fp8_act_commit(
+     g_mmb_fp8_act_nonempty.store(true, std::memory_order_release);
+ }
+ 
++// WIP NEMOCHONK STEP 6 bit 0: cross-split hand-off of a routed-MoE activation that the up+activation
++// split produced directly as a Q8_1 activation cache (Y + float2 per-32 scales).  The F32 activation
++// is never materialised: the routed down MUL_MAT_ID in the NEXT split of the same graph consumes the
++// cache here instead of running its own quantiser kernel (mmb_q80_i8_activation).  The cache lives in
++// a per-context persistent device buffer (raw cudaMalloc, freed in mmb_fp8_release_all) because the
++// per-split pool stack releases every block at the split boundary; it is reused by every layer/ubatch
++// on the graph's stream (producer -> consumer -> next layer's producer, all stream-ordered).  The
++// registry entry only maps an activation tensor to its cache layout, so no graph tensor is modified
++// and a consumer miss aborts instead of silently quantising sample data.
++
++// Persistent per-context cache buffer for the cross-split Q8_1 hand-off (grows only when a wider
++// ubatch needs more, with the stream drained before the old buffer is freed).
++static uint8_t * mmb_step6_q8_acquire_buf(ggml_backend_cuda_context & ctx, const size_t bytes) {
++    std::lock_guard<std::mutex> lk(g_mmb_step6_mtx);
++    for (auto & b : g_mmb_step6_bufs) {
++        if (b.ctx == &ctx) {
++            if (b.cap >= bytes) return b.ptr;
++            CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
++            if (b.ptr) { (void) cudaFree(b.ptr); }
++            b.ptr = nullptr;
++            b.cap = 0;
++            uint8_t * np = nullptr;
++            if (cudaMalloc(&np, bytes) != cudaSuccess) return nullptr;
++            b.ptr = np;
++            b.cap = bytes;
++            return np;
++        }
++    }
++    uint8_t * np = nullptr;
++    if (cudaMalloc(&np, bytes) != cudaSuccess) return nullptr;
++    g_mmb_step6_bufs.push_back({ &ctx, np, bytes });
++    return np;
++}
++
++// Consume the cross-split Q8_1 cache produced for this activation tensor (if any).
++static std::pair<const uint8_t *, const float2 *> mmb_step6_q8_take(
++        ggml_backend_cuda_context & ctx, const ggml_tensor * root, const void * data,
++        const size_t data_bytes, const int K, const int T, bool * hit) {
++    *hit = false;
++    std::lock_guard<std::mutex> lk(g_mmb_step6_mtx);
++    for (size_t i = 0; i < g_mmb_step6_q8.size(); ++i) {
++        const auto & e = g_mmb_step6_q8[i];
++        if (e.ctx == &ctx && e.root == root && e.data == data && e.data_bytes == data_bytes &&
++                e.K == K && e.T == T) {
++            const uint8_t * Y = e.Y;
++            const float2 * S = e.S;
++            g_mmb_step6_q8.erase(g_mmb_step6_q8.begin() + i);
++            if (ctx.device >= 0 && ctx.device < GGML_CUDA_MAX_DEVICES) {
++                g_mmb_step6_consumers[ctx.device].fetch_add(1, std::memory_order_relaxed);
++            }
++            *hit = true;
++            return { Y, S };
++        }
++    }
++    // A miss on an activation the producer already published is a broken pairing: its F32 data
++    // was never written, so quantising it would silently read stale compute-buffer bytes.
++    const uintptr_t dlo = reinterpret_cast<uintptr_t>(data);
++    const uintptr_t dhi = (data_bytes <= UINTPTR_MAX - dlo) ? (dlo + data_bytes) : UINTPTR_MAX;
++    for (const auto & e : g_mmb_step6_q8) {
++        if (e.ctx != &ctx || e.data == nullptr) continue;
++        const uintptr_t elo = reinterpret_cast<uintptr_t>(e.data);
++        const uintptr_t ehi = (e.data_bytes <= UINTPTR_MAX - elo) ? (elo + e.data_bytes) : UINTPTR_MAX;
++        if (dlo < ehi && elo < dhi) {
++            GGML_ABORT("NemoChonk STEP6: cross-split Q8_1 activation cache miss for a published tensor");
++        }
++    }
++    return { nullptr, nullptr };
++}
++
+ static std::pair<const uint8_t *, const float *> mmb_fp8_activation(
+         ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const int K, const int T, cudaStream_t stream) {
+     const ggml_tensor * root = mmb_fp8_act_root(src1);
+@@ -4849,6 +4953,15 @@ static std::pair<const uint8_t *, const float2 *> mmb_q80_i8_activation(
+     const size_t scale_off = (x_bytes + 255u) & ~(size_t) 255u;
+     const size_t n_pairs = (size_t) (K >> 6) * (size_t) T;
+     const size_t total_bytes = scale_off + n_pairs * sizeof(float2);
++    {
++        // WIP STEP 6 bit 0: an activation the previous split published as Q8_1 is served here
++        // without a quantiser kernel or a per-split pool buffer.
++        bool hit_xsplit = false;
++        const auto xsplit = mmb_step6_q8_take(ctx, root, src1->data, src1_bytes, K, T, &hit_xsplit);
++        if (hit_xsplit) {
++            return xsplit;
++        }
++    }
+     const mmb_fp8_act_slot slot = mmb_fp8_act_acquire(
+         ctx, root, src1->data, src1_bytes, K, T, MMB_ACT_Q8_1_PER32, scale_off, total_bytes);
+     if (slot.hit) {
+@@ -5402,6 +5515,63 @@ bool mmb_ffn_act_q8_1_impl(ggml_backend_cuda_context & ctx, const ggml_tensor *
+     }
+     return true;
+ }
++
++// WIP STEP 6 bit 0: activation + per-32 Q8_1 quantiser as ONE kernel writing the Q8_1 cache into
++// the persistent cross-split buffer (Y at offset 0, float2 scales after align256(rows*K)); the F32
++// activation is not materialised.  Bit-identical to ffn_act_f32_kernel followed by
++// mmb_q80_quant_act_kernel.  Publishes the layout for mmb_q80_i8_activation in the next split.
++static bool mmb_ffn_act_q8_1_xsplit_impl(ggml_backend_cuda_context & ctx, const ggml_tensor * x,
++        const float scale, const float softcap, ggml_tensor * dst) {
++    if (!x || !dst || x->data == nullptr || dst->data == nullptr) return false;
++    if (x->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) return false;
++    if (!ggml_is_contiguous(x) || !ggml_is_contiguous(dst)) return false;
++    const int64_t k = ggml_nelements(dst);
++    if (k <= 0 || ggml_nelements(x) != k) return false;
++    const int64_t K64 = dst->ne[0];
++    if (K64 <= 0 || (K64 % 64) != 0 || K64 > INT_MAX) return false;
++    const int64_t rows64 = k / K64;
++    if (rows64 <= 0 || rows64 > INT_MAX) return false;
++    const int K = (int) K64;
++    const int rows = (int) rows64;
++    const size_t x_bytes = (size_t) rows * (size_t) K;
++    const size_t scale_off = (x_bytes + 255u) & ~(size_t) 255u;
++    const size_t n_pairs = (size_t) (K >> 6) * (size_t) rows;
++    const size_t total_bytes = scale_off + n_pairs * sizeof(float2);
++
++    uint8_t * base = mmb_step6_q8_acquire_buf(ctx, total_bytes);
++    if (base == nullptr) return false;
++    uint8_t * Y = base;
++    float2 *  S = reinterpret_cast<float2 *>(base + scale_off);
++    cudaStream_t stream = ctx.stream();
++    const dim3 grid(K >> 6, (rows + 7) / 8);
++    mmb_ffn_act_q8_1_kernel<false><<<grid, 256, 0, stream>>>((const float *) x->data, scale, softcap,
++        nullptr, Y, (uint2 *) S, rows, K, /*write_dst=*/false);
++    CUDA_CHECK(cudaGetLastError());
++
++    const ggml_tensor * root = mmb_fp8_act_root(dst);
++    const size_t data_bytes = (size_t) rows * (size_t) K * sizeof(float);
++    {
++        std::lock_guard<std::mutex> lk(g_mmb_step6_mtx);
++        for (auto & e : g_mmb_step6_q8) {
++            if (e.ctx == &ctx && e.root == root && e.data == dst->data && e.data_bytes == data_bytes &&
++                    e.K == K && e.T == rows) {
++                e.Y = Y;
++                e.S = S;
++                if (ctx.device >= 0 && ctx.device < GGML_CUDA_MAX_DEVICES) {
++                    g_mmb_step6_producers[ctx.device].fetch_add(1, std::memory_order_relaxed);
++                    g_mmb_step6_bytes[ctx.device].fetch_add((uint64_t) total_bytes, std::memory_order_relaxed);
++                }
++                return true;
++            }
++        }
++        g_mmb_step6_q8.push_back({ &ctx, root, dst->data, data_bytes, K, rows, Y, S });
++    }
++    if (ctx.device >= 0 && ctx.device < GGML_CUDA_MAX_DEVICES) {
++        g_mmb_step6_producers[ctx.device].fetch_add(1, std::memory_order_relaxed);
++        g_mmb_step6_bytes[ctx.device].fetch_add((uint64_t) total_bytes, std::memory_order_relaxed);
++    }
++    return true;
++}
+ #endif // GGML_USE_HIP
+ 
+ static_assert(sizeof(block_iq4_nl) == 18 && offsetof(block_iq4_nl, d) == 0 && offsetof(block_iq4_nl, qs) == 2,
+@@ -8005,6 +8175,17 @@ bool ggml_cuda_mmb_ffn_act_q8_1(ggml_backend_cuda_context & ctx, const ggml_tens
+ #endif
+ }
+ 
++// WIP STEP 6 bit 0: routed activation + cross-split Q8_1 cache producer (see mmb_ffn_act_q8_1_xsplit_impl).
++bool ggml_cuda_mmb_ffn_act_q8_1_xsplit(ggml_backend_cuda_context & ctx, const ggml_tensor * x,
++        const float scale, const float softcap, ggml_tensor * dst) {
++#if defined(GGML_USE_HIP)
++    return mmb_ffn_act_q8_1_xsplit_impl(ctx, x, scale, softcap, dst);
++#else
++    GGML_UNUSED(ctx); GGML_UNUSED(x); GGML_UNUSED(scale); GGML_UNUSED(softcap); GGML_UNUSED(dst);
++    return false;
++#endif
++}
++
+ const uint16_t * ggml_cuda_mmb_cache_lookup(const ggml_tensor * t) {
+     const ggml_tensor * root = mmb_root(t);
+     for (auto & e : mmb_state().slots) if (e.buf && e.root == root && e.data == t->data) return e.buf->get();
+@@ -9462,6 +9643,28 @@ void ggml_cuda_mmb_fp8_log_census(int device) {
+                 (unsigned long long) i8e, (unsigned long long) wt[0], (unsigned long long) wt[1], (unsigned long long) wt[2]);
+         }
+     }
++    if (ggml_cuda_nemochonk_step6_census()) {
++        const uint64_t sp = g_mmb_step6_producers[device].exchange(0, std::memory_order_relaxed);
++        const uint64_t sc = g_mmb_step6_consumers[device].exchange(0, std::memory_order_relaxed);
++        const uint64_t sb = g_mmb_step6_bytes[device].exchange(0, std::memory_order_relaxed);
++        size_t pending = 0, buf_mib = 0;
++        {
++            std::lock_guard<std::mutex> lk(g_mmb_step6_mtx);
++            for (const auto & e : g_mmb_step6_q8) {
++                if (e.ctx != nullptr && e.ctx->device == device) pending++;
++            }
++            for (const auto & b : g_mmb_step6_bufs) {
++                if (b.ctx != nullptr && b.ctx->device == device) buf_mib += b.cap;
++            }
++        }
++        if (sp > 0 || sc > 0) {
++            fprintf(stderr,
++                    "NEMOCHONK_STEP6_CENSUS dev=%d mode=%d act_q8_xsplit=1 producers=%llu consumers=%llu "
++                    "pending=%zu written=%.1f MiB buf=%.1f MiB (quantiser kernels skipped=%llu)\n",
++                    device, ggml_cuda_nemochonk_step6_mode(), (unsigned long long) sp, (unsigned long long) sc,
++                    pending, (double) sb / 1048576.0, (double) buf_mib / 1048576.0, (unsigned long long) sc);
++        }
++    }
+     auto & c = g_mmb_fp8_census[device];
+     const uint64_t dq4 = c.dense_q4k.exchange(0, std::memory_order_relaxed);
+     const uint64_t dq5 = c.dense_q5k.exchange(0, std::memory_order_relaxed);
+diff --git a/ggml/src/ggml-cuda/mmb.cuh b/ggml/src/ggml-cuda/mmb.cuh
+index d1ea9fe81..4da1903c2 100644
+--- a/ggml/src/ggml-cuda/mmb.cuh
++++ b/ggml/src/ggml-cuda/mmb.cuh
+@@ -36,6 +36,29 @@ inline bool ggml_cuda_nemochonk_mxfp4_expert_census() {
+     }();
+     return on;
+ }
++// WIP NemoChonk prefill campaign (STEP 6): remaining NemoChonk graph overhead, default off.
++// bit 0 (1): fused routed-MoE activation + Q8_1 activation cache written into a persistent
++//            per-context cross-split buffer (the F32 activation is never materialised); the next
++//            split's routed down MUL_MAT_ID consumes the cache instead of running its own
++//            quantiser kernel.  Requires LLAMA_NEMOCHONK_MXFP4_EXPERT bit 0 (grouped MXFP4 routed
++//            path) on RDNA4, T >= 64 (the grouped path's t_min, where the host offload keeps the
++//            routed expert op on one down MUL_MAT_ID).  Census: LLAMA_NEMOCHONK_STEP6_CENSUS=1.
++inline int ggml_cuda_nemochonk_step6_mode() {
++    static const int mode = [] {
++        const char * e = getenv("LLAMA_NEMOCHONK_STEP6");
++        return (e != nullptr && e[0] != '\0') ? atoi(e) : 0;
++    }();
++    return mode;
++}
++inline bool ggml_cuda_nemochonk_step6_census() {
++    static const bool on = [] {
++        const char * e = getenv("LLAMA_NEMOCHONK_STEP6_CENSUS");
++        return e != nullptr && e[0] != '\0' && atoi(e) != 0;
++    }();
++    return on;
++}
++bool ggml_cuda_mmb_ffn_act_q8_1_xsplit(ggml_backend_cuda_context & ctx, const ggml_tensor * x,
++                                       float scale, float softcap, ggml_tensor * dst);
+ // MMB: dequant-to-BF16 WMMA GEMM path for IQ4_NL weights on gfx1151 (RDNA3.5). Env-gated: LLAMA_MMB=1, LLAMA_MMB_MIN_T (default 512).
+ bool ggml_cuda_mmb_supported_mm  (const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int device = -1, bool capturing = false);
+ bool ggml_cuda_mmb_supported_mmid(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst);
+-- 
+2.56.1
+
