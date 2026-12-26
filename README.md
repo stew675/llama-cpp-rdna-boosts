@@ -324,6 +324,9 @@ HIP_VISIBLE_DEVICES=0,1,2 ./build/bin/llama-cli -m <model> -ngl 99 -sm tensor -m
 > `CXX` equivalents): the FA template instances are the build's critical path, so an unchanged rebuild drops
 > from minutes to seconds (282 s -> 4.2 s measured on gfx1201).  It replays the compiler's own objects, so
 > the code is identical; any header change (e.g. `fattn-mma-f16.cuh`) invalidates the whole FA group.
+> Also set `CCACHE_DEPEND=1` (and `CCACHE_NAMESPACE=rdna-boosts-hip-depend`, or run `ccache -C` once):
+> ccache's default preprocessed fallback hashes only the host pass of a HIP file, so a device-only edit can
+> replay a stale object silently (issue #659).  See `BUILDING.md` for the reasoning.
 >
 > **Do not use `git apply` on the concatenated series** — it silently drops hunks (30 files / 2483 lines vs the
 > correct 35 / 6094, verified 2026-08-29). `git am` (or `scripts/apply-all.sh`) is the required flow.>

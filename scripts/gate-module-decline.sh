@@ -56,6 +56,9 @@ say()  { printf '%s\n' "$*"; }
 
 hipcxx="$ROCM/lib/llvm/bin/clang"
 isystem="-isystem$ROCM/include"
+# Depend mode + namespace: see scripts/scratch-tree.sh (issue #659).
+export CCACHE_DEPEND="${CCACHE_DEPEND:-1}"
+export CCACHE_NAMESPACE="${CCACHE_NAMESPACE:-rdna-boosts-hip-depend}"
 
 build_module() { # $1 = build dir, $2 = arch list
     local dir="$1" archs="$2"

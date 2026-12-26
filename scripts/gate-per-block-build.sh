@@ -232,6 +232,9 @@ fi
 
 CCACHE_LAUNCHERS=()
 if [ "${CCACHE:-1}" != 0 ] && command -v ccache >/dev/null 2>&1; then
+    # Depend mode + namespace: see scripts/scratch-tree.sh (issue #659).
+    export CCACHE_DEPEND="${CCACHE_DEPEND:-1}"
+    export CCACHE_NAMESPACE="${CCACHE_NAMESPACE:-rdna-boosts-hip-depend}"
     CCACHE_LAUNCHERS=(-DCMAKE_HIP_COMPILER_LAUNCHER=ccache
                       -DCMAKE_C_COMPILER_LAUNCHER=ccache
                       -DCMAKE_CXX_COMPILER_LAUNCHER=ccache)

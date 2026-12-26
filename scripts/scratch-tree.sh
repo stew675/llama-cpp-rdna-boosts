@@ -88,6 +88,10 @@ git -C "$FORK" rev-parse --git-dir >/dev/null 2>&1 || { echo "ERROR: $FORK is no
 ISYSTEM="-isystem$ROCM_DIR/include"
 CCACHE_LAUNCHERS=()
 if [ "$CCACHE_ON" != 0 ] && command -v ccache >/dev/null 2>&1; then
+    # Depend mode hashes the -MD dependency files (cmake emits them for HIP since
+    # issue #659); the namespace isolates any pre-change direct-mode entries.
+    export CCACHE_DEPEND="${CCACHE_DEPEND:-1}"
+    export CCACHE_NAMESPACE="${CCACHE_NAMESPACE:-rdna-boosts-hip-depend}"
     CCACHE_LAUNCHERS=(-DCMAKE_HIP_COMPILER_LAUNCHER=ccache
                       -DCMAKE_C_COMPILER_LAUNCHER=ccache
                       -DCMAKE_CXX_COMPILER_LAUNCHER=ccache)

@@ -30,6 +30,8 @@ the options and the behaviour are the same.
 ## Shape A — one library, any number of cards of one architecture
 
 ```bash
+export CCACHE_DEPEND=1
+export CCACHE_NAMESPACE=rdna-boosts-hip-depend   # isolates the cache once from pre-issue-659 entries
 cmake -B build -DGGML_HIP=ON \
     -DGGML_HIP_RCCL=ON \
     -DAMDGPU_TARGETS=gfx1201 \
@@ -58,7 +60,13 @@ arm and uses the slower form.
 the same flag (issue #610).
 
 **The ccache launchers.** The flash-attention template instances are the critical path of the build. A rebuild with
-no change drops from minutes to seconds. ccache replays the object files, so the code is the same.
+no change drops from minutes to seconds. ccache replays the object files, so the code is the same. Set
+`CCACHE_DEPEND=1` (as above): clang's `-E` for a HIP file prints only the host pass, so ccache's default
+preprocessed fallback can replay a stale object after a device-only edit, with no warning (issue #659).
+Depend mode hashes the `-MD` dependency file instead; the delivery's CMake emits it for HIP. If your cache
+predates that setting, either use the namespace above (the scripts and the container do) or run `ccache -C`
+once. One residual gap remains: a header included only inside a device-only `#if` is not in the host
+dependency file; the current tree has no such include.
 
 **KV cache pairs.** A source build compiles the seven diagonal `GGML_CUDA_FA_QUANTS` pairs. Your `-ctk`/`-ctv`
 choice is thus read natively. `CONTAINERS.md` -> *Flash-attention KV-cache quantisation* lists the pairs.
@@ -79,6 +87,8 @@ image shipped a module for the wrong architectures because a command held a hard
 is missing.
 
 ```bash
+export CCACHE_DEPEND=1
+export CCACHE_NAMESPACE=rdna-boosts-hip-depend   # isolates the cache once from pre-issue-659 entries
 ARCHES="gfx1201 gfx1100"          # your cards, space separated.  EVERY list below comes from this line
 FIRST="${ARCHES%% *}"             # the card that hosts the run; its library also builds the executables
 OTHER=()                          # the rest -- empty for a one-card system, never a duplicate of FIRST

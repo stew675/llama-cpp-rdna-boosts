@@ -1,4 +1,4 @@
-From 4f0629a98fca157259313eb2a9aa48bb233a5acc Mon Sep 17 00:00:00 2001
+From 83d66fe7eb1f9b5ea5dab06f2069c885eebc7bf6 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:44 -0600
 Subject: [PATCH 01/20] rdna-boosts: block 0001: CUDA backend scaffolding:
@@ -156,7 +156,7 @@ Still opt-in, default OFF (MOE_CPU_MISS_POOL unset/0).
  ggml/src/ggml-cuda/vendors/hip.h              |   17 +
  ggml/src/ggml-cuda/vendors/musa.h             |    1 +
  ggml/src/ggml-cuda/wddm-mem.cu                |  245 ++
- ggml/src/ggml-hip/CMakeLists.txt              |  109 +
+ ggml/src/ggml-hip/CMakeLists.txt              |  120 +
  ggml/src/ggml-hip/arch-probe.cpp              |   91 +
  include/llama.h                               |    2 +
  src/llama-context.cpp                         |    9 +
@@ -167,7 +167,7 @@ Still opt-in, default OFF (MOE_CPU_MISS_POOL unset/0).
  tests/CMakeLists.txt                          |    3 +
  tests/test-moe-cpu-pool.cpp                   | 3842 +++++++++++++++++
  tools/server/server-context.cpp               |   14 +-
- 106 files changed, 20970 insertions(+), 208 deletions(-)
+ 106 files changed, 20981 insertions(+), 208 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/cpy-batch.cu
  create mode 100644 ggml/src/ggml-cuda/cpy-batch.cuh
  create mode 100644 ggml/src/ggml-cuda/fattn-qsa.cu
@@ -19482,10 +19482,28 @@ index 000000000..c91562d66
 +
 +#endif // defined(GGML_USE_HIP) && defined(_WIN32)
 diff --git a/ggml/src/ggml-hip/CMakeLists.txt b/ggml/src/ggml-hip/CMakeLists.txt
-index cb397d4ed..b82516f21 100644
+index cb397d4ed..9d928a80e 100644
 --- a/ggml/src/ggml-hip/CMakeLists.txt
 +++ b/ggml/src/ggml-hip/CMakeLists.txt
-@@ -69,6 +69,43 @@ list(APPEND GGML_SOURCES_ROCM ${SRCS})
+@@ -41,6 +41,17 @@ else()
+     endif()
+     cmake_minimum_required(VERSION 3.21)
+     enable_language(HIP)
++    # CMake's Linux Clang-HIP module does not opt into compiler-generated dependency
++    # files (the Windows module does), so HIP compile rules pass no -MD/-MF and
++    # ccache's depend mode has no depfile to hash: it falls back to the host-only -E
++    # stream, and a device-only edit can hit a stale object (issue #659).  Turn on
++    # compiler depfiles for HIP; CMake supplies CMAKE_DEPFILE_FLAGS_HIP (-MD/-MT/-MF).
++    if (NOT DEFINED CMAKE_HIP_DEPENDS_USE_COMPILER)
++        set(CMAKE_HIP_DEPENDS_USE_COMPILER TRUE)
++    endif()
++    if (NOT DEFINED CMAKE_HIP_DEPFILE_FORMAT)
++        set(CMAKE_HIP_DEPFILE_FORMAT gcc)
++    endif()
+ endif()
+ 
+ find_package(hip     REQUIRED)
+@@ -69,6 +80,43 @@ list(APPEND GGML_SOURCES_ROCM ${SRCS})
  ggml_cuda_fattn_instances(${CMAKE_CURRENT_SOURCE_DIR}/../ggml-cuda SRCS)
  list(APPEND GGML_SOURCES_ROCM ${SRCS})
  
@@ -19529,7 +19547,7 @@ index cb397d4ed..b82516f21 100644
  ggml_add_backend_library(ggml-hip
                           ${GGML_HEADERS_ROCM}
                           ${GGML_SOURCES_ROCM}
-@@ -76,6 +113,45 @@ ggml_add_backend_library(ggml-hip
+@@ -76,6 +124,45 @@ ggml_add_backend_library(ggml-hip
  
  target_compile_options(ggml-hip PRIVATE "-include" "${CMAKE_CURRENT_SOURCE_DIR}/../ggml-cuda/device-pass.h")
  
@@ -19575,7 +19593,7 @@ index cb397d4ed..b82516f21 100644
  
  # TODO: do not use CUDA definitions for HIP
  if (NOT GGML_BACKEND_DL)
-@@ -83,6 +159,13 @@ if (NOT GGML_BACKEND_DL)
+@@ -83,6 +170,13 @@ if (NOT GGML_BACKEND_DL)
  endif()
  
  add_compile_definitions(GGML_USE_HIP)
@@ -19589,7 +19607,7 @@ index cb397d4ed..b82516f21 100644
  
  if (GGML_CUDA_FORCE_MMQ)
      add_compile_definitions(GGML_CUDA_FORCE_MMQ)
-@@ -104,6 +187,24 @@ if (GGML_HIP_NO_VMM)
+@@ -104,6 +198,24 @@ if (GGML_HIP_NO_VMM)
      add_compile_definitions(GGML_HIP_NO_VMM)
  endif()
  
@@ -19614,7 +19632,7 @@ index cb397d4ed..b82516f21 100644
  if (GGML_HIP_RCCL)
      add_compile_definitions(GGML_USE_NCCL) # RCCL has the same interface as NCCL.
  endif()
-@@ -112,6 +213,14 @@ if (GGML_HIP_EXPORT_METRICS)
+@@ -112,6 +224,14 @@ if (GGML_HIP_EXPORT_METRICS)
      set(CMAKE_HIP_FLAGS "${CMAKE_HIP_FLAGS} -Rpass-analysis=kernel-resource-usage --save-temps")
  endif()
  

@@ -16,6 +16,16 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261226.008 (r649) -- issue #659 fixed (block `0001` + build scripts/docs): HIP compiler depfiles and ccache depend mode prevent stale device-only objects
+
+**Issue.** GitHub issue #659 (`@overdoingism`): ccache's default direct mode falls back to hashing `clang -E`; for a HIP file `-E` emits only the host pass, so an edit inside `#ifdef __HIP_DEVICE_COMPILE__` or an architecture `#if` that keeps the line count produced a preprocessed hit and replayed the pre-change object with no diagnostic. Reproduced on this box with ccache 4.13.6 / ROCm 10.2.0 clang: default and `CCACHE_NODIRECT=1` returned the old object, `CCACHE_DEPEND=1` the new one.
+
+**Root cause beyond the report.** The reporter expected CMake to pass `-MD` (issue: "CMake passes it"), but this tree's CMake 4.3 Linux `Clang-HIP.cmake` omits `CMAKE_HIP_DEPENDS_USE_COMPILER`/`CMAKE_HIP_DEPFILE_FORMAT` (the Windows module sets both), so HIP compile rules passed no `-MD/-MF` and `CCACHE_DEPEND=1` still fell back to the host-only preprocessed stream (reproduced through CMake: stale object). The same omission meant CMake's own `depend.make` did not list the force-included `device-pass.h`.
+
+**Fix.** Block `0001` (`ggml/src/ggml-hip/CMakeLists.txt`) opts HIP into compiler depfiles (`CMAKE_HIP_DEPENDS_USE_COMPILER=TRUE`, `CMAKE_HIP_DEPFILE_FORMAT=gcc`; CMake supplies `-MD -MT <DEP_TARGET> -MF <DEP_FILE>`). `.devops/rdna-rocm.Dockerfile`, `BUILDING.md`, `README.md`, `CONTAINERS.md`, `scripts/scratch-tree.sh`, `scripts/gate-per-block-build.sh`, `scripts/build-containers.sh`, `scripts/gate-module-decline.sh` and the local `~/bin/build-llama-rocm-*` scripts set `CCACHE_DEPEND=1`; the scripts and Dockerfile also set `CCACHE_NAMESPACE=rdna-boosts-hip-depend`, isolating pre-change direct-mode entries (manual builds can instead run `ccache -C` once, as documented in `BUILDING.md`). Residual gap documented: a header included only inside a device-only `#if` is absent from the host depfile; the current tree was searched and has no such include. No block added, renumbered or retired; no runtime code, arithmetic, env var or CLI option changed.
+
+**Verification (tree `2aa30695e2aa474c2a3563559fce95b4c72285db`, derived tip `dfdd91d67`, release `v20-9c6a37dab-r649`).** Repro on ccache 4.13.6 (default/nodirect stale, depend fresh); through CMake pre-fix stale, post-fix fresh; every HIP rule in `build-rocm` now carries `-MD/-MT/-MF`; a real device-only edit in `moe-cpu-pool.cu` (`__builtin_amdgcn_s_sleep(16)` -> `(17)`) rebuilds the object (`0eb41689...` -> `d865089a...`) and reverting restores the original byte-for-byte (`0eb41689...`). Whole-set `all` build rc 0 (warm cache with namespace); further release validation and release actions in `261226.009`.
+
 ## 261226.007 (r648) -- TODO #501 filed for the Linux-side CPU-miss pool default-on validation
 
 Filed `TODO.md` #501 (next free handle advanced to `#502`) to track our Linux-side validation scope for the

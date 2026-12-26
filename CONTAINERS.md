@@ -571,7 +571,12 @@ smoke build — the published image uses the Dockerfile's full RDNA set
 compiles with `-DCMAKE_{HIP,C,CXX}_COMPILER_LAUNCHER=ccache`, mirroring
 `~/bin/build-llama-rocm`.  The cache lives in a `/root/.ccache` build
 cache-mount, so it is never an image layer and does not change the published
-images.  Measured single-arch (`gfx1201`, `light`): a cold compile is ~10 min;
+images.  The Dockerfile sets `CCACHE_DEPEND=1` and
+`CCACHE_NAMESPACE=rdna-boosts-hip-depend`: clang's `-E` for HIP prints only the
+host pass, so ccache's default preprocessed fallback could replay an old object
+after a device-only edit (issue #659); depend mode hashes the `-MD` depfile that
+the delivery's CMake now emits for HIP, and the namespace isolates old store
+entries.  Measured single-arch (`gfx1201`, `light`): a cold compile is ~10 min;
 a `--no-cache` rebuild replays from ccache in **~1m28s** (835/836 direct hits).
 A release whose sources mostly match the previous one therefore recompiles only
 the delta.  One eleven-architecture object set is ~18.6 GiB (~20.0 GB), so `CCACHE_MAXSIZE=20G`

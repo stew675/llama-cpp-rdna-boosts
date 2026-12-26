@@ -477,6 +477,9 @@ check_module() {
     [ -n "$arch_list" ] || die "no ROCM_DOCKER_ARCH in $DOCKERFILE and no --arch given"
     command -v ccache >/dev/null 2>&1 && ccache_flags=(
         -DCMAKE_HIP_COMPILER_LAUNCHER=ccache -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
+    # Depend mode + namespace: see scripts/scratch-tree.sh (issue #659).
+    export CCACHE_DEPEND="${CCACHE_DEPEND:-1}"
+    export CCACHE_NAMESPACE="${CCACHE_NAMESPACE:-rdna-boosts-hip-depend}"
     # The tree's headers must come before /usr/include, exactly as ~/bin/build-llama-rocm does it: Fedora keeps a
     # complete ROCm 7.1 install there, clang injects its own --hip-path/include AFTER it, and 7.1's amd_hip_bf16.h
     # calls __ocml_* intrinsics that a 10.2 clang no longer declares -- the module then fails to compile for gfx1030

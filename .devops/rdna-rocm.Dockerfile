@@ -143,8 +143,16 @@ ENV AMDGPU_TARGETS=${ROCM_DOCKER_ARCH}
 # cache, so 20G left the store pinned at 99.9 % full and evicting on every miss; it could hold only the
 # release that had just filled it.  80G keeps several tree sets resident, so a superseded tag's entries are
 # still there when the next tag differs only in a few files.
+#
+# DEPEND MODE (issue #659): clang's `-E` for HIP prints only the host pass, so
+# ccache's preprocessed fallback can replay an old object after a device-only
+# edit with no diagnostic.  CCACHE_DEPEND=1 hashes the compiler's -MD depfile
+# instead; CMake emits it for HIP since block 0001 (Linux Clang-HIP otherwise
+# omits compiler depfiles).  The namespace isolates this store from any
+# pre-change direct-mode entries so the first build after the switch is clean.
 ARG CCACHE_VERSION=4.12.3
-ENV CCACHE_DIR=/root/.ccache CCACHE_MAXSIZE=80G
+ENV CCACHE_DIR=/root/.ccache CCACHE_MAXSIZE=80G \
+    CCACHE_DEPEND=1 CCACHE_NAMESPACE=rdna-boosts-hip-depend
 
 RUN apt-get update \
     && apt-get install -y \
