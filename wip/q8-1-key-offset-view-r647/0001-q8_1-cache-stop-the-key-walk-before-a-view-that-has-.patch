@@ -1,0 +1,93 @@
+From 6d1d0ea36d4dc4aa8ad0368e2c19cf0b8cfc25a4 Mon Sep 17 00:00:00 2001
+From: overdoingism <overdoingism@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 03:24:14 +0800
+Subject: [PATCH 1/2] q8_1 cache: stop the key walk before a view that has an
+ offset
+
+The walk compared src1->data with the data of the key it already stood on, which is src1 itself on the first turn, so it
+always took one step: a view with an offset was keyed on its parent.  Two such views of one tensor with the same row layout
+then share one entry, and the second MUL_MAT computes with the rows of the first.  Compare with the next tensor instead.
+Views without an offset still share the entry of their root.
+
+Follow-up to PR #218 (blocks 08 and 10, GREEDY-PURITY 55).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/mmvq.cu  | 10 +++++-----
+ ggml/src/ggml-cuda/unary.cu |  4 ++--
+ 2 files changed, 7 insertions(+), 7 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 7f8c39beb4..9ce33e14b1 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -3013,7 +3013,7 @@ void ggml_cuda_mul_mat_vec_q(
+         // root's data pointer, but the buffer is filled from this tensor's pointer, so only
+         // offset-free views may take the root's entry.
+         const ggml_tensor * src1_key = src1;
+-        while (src1_key->view_src != nullptr && src1->data == src1_key->data) {
++        while (src1_key->view_src != nullptr && src1->data == src1_key->view_src->data) {
+             src1_key = src1_key->view_src;
+         }
+         const int64_t src1_s11 = src1->nb[1] / ts_src1;
+@@ -3065,7 +3065,7 @@ void ggml_cuda_mul_mat_vec_q(
+     if (allow_q8_1_cache && !ids && fusion == nullptr && dst->type == GGML_TYPE_F32 && dst->ne[1] == src1->ne[1] &&
+             mmvq_use_x2_half(src0, src1, ggml_cuda_info().devices[ctx.device].cc)) {
+         const ggml_tensor * src1_key = src1;
+-        while (src1_key->view_src != nullptr && src1->data == src1_key->data) {
++        while (src1_key->view_src != nullptr && src1->data == src1_key->view_src->data) {
+             src1_key = src1_key->view_src;
+         }
+         const int64_t nblocks = ne11*s11;
+@@ -3136,7 +3136,7 @@ void ggml_cuda_op_ssm_gate_beta(
+     const int64_t ne10_padded = GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING);
+     const size_t src1_q8_1_size = src1->ne[3]*src1->ne[2] * src1->ne[1]*ne10_padded * sizeof(block_q8_1)/QK8_1;
+     const ggml_tensor * src1_key = src1;
+-    while (src1_key->view_src != nullptr && src1->data == src1_key->data) {
++    while (src1_key->view_src != nullptr && src1->data == src1_key->view_src->data) {
+         src1_key = src1_key->view_src;
+     }
+     const int64_t src1_s11 = src1->nb[1] / ts_src1;
+@@ -3384,7 +3384,7 @@ void ggml_cuda_op_ssm_conv_l2_gatebeta(
+     const int64_t ne10_padded = GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING);
+     const size_t src1_q8_1_size = src1->ne[3]*src1->ne[2] * src1->ne[1]*ne10_padded * sizeof(block_q8_1)/QK8_1;
+     const ggml_tensor * src1_key = src1;
+-    while (src1_key->view_src != nullptr && src1->data == src1_key->data) {
++    while (src1_key->view_src != nullptr && src1->data == src1_key->view_src->data) {
+         src1_key = src1_key->view_src;
+     }
+     const int64_t src1_s11 = src1->nb[1] / ts_src1;
+@@ -3571,7 +3571,7 @@ void ggml_cuda_op_shexp_down_gate(
+     const int64_t ne10_padded = GGML_PAD(swiglu->ne[0], MATRIX_ROW_PADDING);
+     const size_t q8_1_size = swiglu->ne[3]*swiglu->ne[2] * swiglu->ne[1]*ne10_padded * sizeof(block_q8_1)/QK8_1;
+     const ggml_tensor * src1_key = swiglu;
+-    while (src1_key->view_src != nullptr && swiglu->data == src1_key->data) {
++    while (src1_key->view_src != nullptr && swiglu->data == src1_key->view_src->data) {
+         src1_key = src1_key->view_src;
+     }
+     const int64_t s11 = swiglu->nb[1] / ts_src1;
+diff --git a/ggml/src/ggml-cuda/unary.cu b/ggml/src/ggml-cuda/unary.cu
+index e0b64f6006..6244756622 100644
+--- a/ggml/src/ggml-cuda/unary.cu
++++ b/ggml/src/ggml-cuda/unary.cu
+@@ -644,7 +644,7 @@ void * ggml_cuda_mm_q8_1_entry(ggml_backend_cuda_context & ctx, const ggml_tenso
+     const ggml_tensor * src1_key = src1;
+     // The cache identity is the root's data pointer, but the buffer is filled from this
+     // tensor's pointer, so only offset-free views may take the root's entry.
+-    while (src1_key->view_src != nullptr && src1->data == src1_key->data) {
++    while (src1_key->view_src != nullptr && src1->data == src1_key->view_src->data) {
+         src1_key = src1_key->view_src;
+     }
+ 
+@@ -803,7 +803,7 @@ void ggml_cuda_op_unary_gated(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+             const ggml_tensor * a_key = a;
+             // The cache identity is the root's data pointer, but the buffer is filled from this
+             // tensor's pointer, so only offset-free views may take the root's entry.
+-            while (a_key->view_src != nullptr && a->data == a_key->data) {
++            while (a_key->view_src != nullptr && a->data == a_key->view_src->data) {
+                 a_key = a_key->view_src;
+             }
+             const int64_t ne10_padded = GGML_PAD(a->ne[0], MATRIX_ROW_PADDING);
+-- 
+2.43.0
+

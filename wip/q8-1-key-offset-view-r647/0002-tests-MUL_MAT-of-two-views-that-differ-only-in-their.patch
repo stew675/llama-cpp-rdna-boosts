@@ -1,0 +1,85 @@
+From 412154e01bbfaf108704fc8f0eea4f7ccdd39e0c Mon Sep 17 00:00:00 2001
+From: overdoingism <overdoingism@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 03:23:54 +0800
+Subject: [PATCH 2/2] tests: MUL_MAT of two views that differ only in their
+ offset, in one graph
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ tests/test-backend-ops/gemm.cpp | 53 +++++++++++++++++++++++++++++++++
+ 1 file changed, 53 insertions(+)
+
+diff --git a/tests/test-backend-ops/gemm.cpp b/tests/test-backend-ops/gemm.cpp
+index ff5e81934d..f87c1263bf 100644
+--- a/tests/test-backend-ops/gemm.cpp
++++ b/tests/test-backend-ops/gemm.cpp
+@@ -51,6 +51,52 @@ struct test_mul_mat_reorder_then_big_batch : public test_case {
+     }
+ };
+ 
++// Two MUL_MATs of one quantized weight on two views of one tensor that differ only in their offset.  A backend that
++// caches the quantized activation must not give the second product the rows of the first.
++struct test_mul_mat_offset_views : public test_case {
++    const ggml_type type;
++    const int64_t   n;   // rows of each view
++    const int64_t   o1;  // first row of each view
++    const int64_t   o2;
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "MUL_MAT_OFFSET_VIEWS";
++    }
++
++    test_group group(ggml_tensor *) override { return TEST_GROUP_GEMM; }
++
++    // the cache lives for one graph, so both products have to run in the same one
++    bool run_whole_graph() override { return true; }
++
++    std::string vars() override {
++        return VARS_TO_STR4(type, n, o1, o2);
++    }
++
++    test_mul_mat_offset_views(ggml_type type = GGML_TYPE_Q4_K, int64_t n = 1, int64_t o1 = 0, int64_t o2 = 8)
++        : type(type), n(n), o1(o1), o2(o2) {}
++
++    double max_nmse_err() override {
++        return 5e-4; // same as test_mul_mat
++    }
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * w = ggml_new_tensor_2d(ctx, type, 1024, 256);
++        ggml_set_name(w, "w");
++
++        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1024, 32);
++        ggml_set_name(x, "x");
++        x = ggml_scale(ctx, x, 1.0f); // a computed parent, as in a model graph
++
++        ggml_tensor * mm1 = ggml_mul_mat(ctx, w, ggml_view_2d(ctx, x, 1024, n, x->nb[1], o1*x->nb[1]));
++        ggml_tensor * mm2 = ggml_mul_mat(ctx, w, ggml_view_2d(ctx, x, 1024, n, x->nb[1], o2*x->nb[1]));
++
++        ggml_tensor * out = ggml_concat(ctx, mm1, mm2, 1);
++        ggml_set_name(out, "out");
++        return out;
++    }
++};
++
+ // GGML_OP_MUL_MAT
+ struct test_mul_mat : public test_case {
+     // lives in gemm.cpp, its fused cases too
+@@ -990,6 +1036,13 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
+         test_cases.emplace_back(new test_mul_mat_reorder_then_big_batch(type, 128));
+     }
+ 
++    for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q8_0}) {
++        for (int64_t n : {1, 2, 4, 8}) {
++            test_cases.emplace_back(new test_mul_mat_offset_views(type, n, 0, 8));
++            test_cases.emplace_back(new test_mul_mat_offset_views(type, n, 8, 16));
++        }
++    }
++
+     // FWHT tests
+     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F32, 128, 1, 128));
+     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F32, 64, 1, 64));
+-- 
+2.43.0
+
