@@ -5,35 +5,40 @@ This is a self-contained WIP campaign. Read `README.md`, `PLAN.md`, the newest s
 `MEASUREMENTS.md` and `patches/README.md` before changing anything. Do not use or reference any external
 engine source code; this is an independent implementation on the llama.cpp delivery tree.
 
-## Current state (2026-12-26, after §22)
+## Current state (2026-12-26, after §23 — promotion landed in r656)
 
-- **Delivery repo** (`~/llama-cpp-rdna-boosts`): branch `wip/nemochonk-prefill` rebased onto `origin/main`
-  r655 (`75abc0d7`; release `v20-9c6a37dab-r655`, base `9c6a37dab`, delivery tip `b03bdd0ac`, tree
-  `de2ca0be3fd4a010c9e234e7c6e64129886b31a2`).  Nothing is in the delivery `patches/`, no delivery
-  default changed, no `TODO.md` item opened/changed, no block proposed.  All campaign records are under
-  `wip/nemochonk-prefill/`.  The merge plan for the validated subset is reported and awaits the
-  maintainer's approval; the campaign stays OPEN.
-- **Fork checkout** (`~/llama.cpp`): branch `wip/nemochonk-prefill`, tip **`5402d8124`** (tree
-  **`790d8352f8c000a17706ef5b013adcba779b9bcc`**), delivery tree base **`b03bdd0ac`** (applied from base
-  commit `9c6a37dab`).  `build-rocm` is built at that tip (targets: `ggml llama-cli llama-bench
-  llama-perplexity test-recurrent-state-depth -j 14`).  Never push `~/llama.cpp` to upstream.
-- **WIP code backups** (`wip/nemochonk-prefill/patches/`): `0001`-`0019` re-exported on the r655 base
-  (`git format-patch`) plus the net diff `nemochonk-prefill-step1-6-net.patch`
-  (`b03bdd0ac..5402d8124`); the r646 net diff is kept as
-  `nemochonk-prefill-step1-6-r646-net.patch` and the r637 net diff as
-  `nemochonk-prefill-step1-6-r637-net.patch`.  `0014` = STEP 6 bits 4+5, `0015` = bit 6, `0016` = bit 7,
-  `0017` = bits 8+10, `0018` = bits 9+11, `0019` = bit 12.  `patches/README.md` has the full map.
-- **Recommended WIP configuration (shipping default):**
+- **Delivery repo** (`~/llama-cpp-rdna-boosts`): branch `wip/nemochonk-prefill` carries the promotion commit
+  on top of r655.  The promoted subset is in the delivery as release **`v20-9c6a37dab-r656`** (base
+  `9c6a37dab`, derived tip `73de104ef`, tree `a597a4b88d26eccda3db9ce0f240b45127350ee9`, 20 official + 1
+  temporary = 21 default blocks, no new block, no new CLI option, no `TODO.md` change).  All promoted
+  mechanisms are **default ON** with named `FEATURE=0` kill switches (`DIAGNOSTIC.md`/`ENVIRONMENT.md` §70;
+  numeric register `scripts/numeric-defaults.tsv` rows `r656-nemochonk-*`): the old WIP bitmask configuration
+  above is RETIRED/unread in the delivery (the promoted chain is the same code with named switches, all
+  default on).  Campaign records stay under `wip/nemochonk-prefill/`; the campaign stays OPEN for the remaining
+  STEP 6 leftovers + STEP 7.
+- **Fork checkout** (`~/llama.cpp`): `promote/nemochonk-r655` **`342a1c9a4`** and `promote-temp-chain`
+  **`97dfba761`**, both tree `a597a4b88d26eccda3db9ce0f240b45127350ee9` (the promoted tree); `build-rocm` is
+  built at that tree (targets include `llama-cli`, `llama-bench`, `llama-perplexity`,
+  `test-recurrent-state-depth`, `test-backend-ops`, `llama-gen-docs`).  Never push `~/llama.cpp` to upstream.
+  Campaign WIP backup remains branch `backup/nemochonk-r655-wip` **`5402d8124`** (r655 base) and
+  `backup/nemochonk-prefill-r646` `fb2137072`.
+- **WIP code backups** (`wip/nemochonk-prefill/patches/`): `0001`-`0019` and
+  `nemochonk-prefill-step1-6-net.patch` (`b03bdd0ac..5402d8124`) are **historical WIP backups** now that the
+  promoted subset lives in the delivery (`0001`-`0019` are on the r655 base, not the r656 delivery tree; do not
+  apply them to the delivery).  `0014` = STEP 6 bits 4+5, `0015` = bit 6, `0016` = bit 7, `0017` = bits 8+10,
+  `0018` = bits 9+11, `0019` = bit 12.  `patches/README.md` has the full map and the promotion note.
+- **Promoted defaults (delivery r656; all ON unless `=0`):**
   ```
-  LLAMA_NEMOCHONK_SPARSE_TOPK=3
-  LLAMA_NEMOCHONK_INDEXER_TOPK=1
-  LLAMA_NEMOCHONK_STEP3=3
-  LLAMA_NEMOCHONK_MXFP4_EXPERT=3
-  LLAMA_NEMOCHONK_STEP5=5        # bit 0 front fold + bit 2 qkv direct-store; bit 1 neutral/omitted
-  LLAMA_NEMOCHONK_STEP6=8191     # bits 0-7 + bit 8 BV=32 scan + bit 9 prefill GDN tail + bit 10 KKT K staging + bit 11 FFN-act BF16 producer + bit 12 fused GDP conv+front
-  LLAMA_NEMOCHONK_DERIVED_MASK=1 # derived causal kq mask for the sparse direct path + 2 % host compute margin (§18)
+  LLAMA_NEMOCHONK_SPARSE_ATTN, LLAMA_NEMOCHONK_FILTERED_INDEXER, LLAMA_NEMOCHONK_STEP3,
+  GGML_CUDA_MMB_ROUTED_RDNA4, GGML_CUDA_FUSE_GDN_FRONT_PREFILL, GGML_CUDA_GDN_QKV_DIRECT,
+  GGML_CUDA_MMB_ACT_Q8_XSPLIT, LLAMA_NEMOCHONK_INDEXER_MASK_SKIP, GGML_CUDA_GDN_FRONT_128T,
+  GGML_CUDA_FUSE_HC_PREFILL_NORM, LLAMA_NEMOCHONK_DERIVED_MASK, LLAMA_NEMOCHONK_INDEXER_FILTER_OPT,
+  GGML_SCHED_SPLIT_AFTER_DOWN, GGML_CUDA_RMS_NORM_NARROW, GGML_CUDA_GDN_SCAN_BV32,
+  GGML_CUDA_GDN_TAIL_PREFILL, GGML_CUDA_GDN_KKT_STAGE_K, GGML_CUDA_FFN_ACT_BF16_PRODUCER,
+  GGML_CUDA_GDN_CONV_FRONT_FUSE
   ```
-  All switches remain default-off in the delivery.
+  Refuted STEP 4 bits 2/3 and STEP 5 bit 1 are NOT promoted (recorded in the WIP backups / §10-§12/§14-§22);
+  unreachable STEP 4 compact/fixed-tiling dead code remains compiled and documented as unreachable.
 - **Shipping-default headline (hipBLASLt enabled, `-b 8192 -ub 8192 --host-experts auto`, interleaved
   same binary, all include DERIVED_MASK=1):**
   - **§22 `STEP6=8191` vs `4095` (r655 re-validation):** 32K 4346.69/4412.68 -> 4449.69/4573.27 tok/s

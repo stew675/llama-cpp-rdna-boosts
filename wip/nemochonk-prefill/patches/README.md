@@ -1,7 +1,15 @@
 # NemoChonk prefill campaign — WIP patch backup
 
-These are **campaign backups**, not delivery blocks: nothing here is in `patches/` and none is applied
-by `scripts/apply-all.sh`.
+**HISTORICAL WIP BACKUPS since r656 (2026-12-26).**  The validated campaign subset (STEP 1-3, STEP 4/4b,
+STEP 5 bits 0+2, STEP 6 bits 0-12, derived causal kq mask) has been promoted into the delivery as
+`v20-9c6a37dab-r656` (tree `a597a4b88d26eccda3db9ce0f240b45127350ee9`, derived tip `73de104ef`; blocks
+`0000`/`0004`/`0005`/`0006`/`0007`/`0010`/`0012`/`0016`, named default-ON kill switches, see
+`MEASUREMENTS.md` §23 and `DIAGNOSTIC.md` §70).  The files below are the campaign's **historical WIP cuts** on
+the r655 base; do **not** apply them on top of the r656 delivery tree (the code already lives there).  The
+refuted arms (STEP 4 bits 2/3, STEP 5 bit 1) remain recorded here and were intentionally NOT promoted; the
+campaign stays OPEN for STEP 6 leftovers + STEP 7.
+
+These are **campaign backups**, not delivery blocks: none is applied by `scripts/apply-all.sh`.
 
 - Fork base: `~/llama.cpp` delivery tree commit **`b03bdd0ac`** (`rdna-boosts`, release
   `v20-9c6a37dab-r655`, tree `de2ca0be3fd4a010c9e234e7c6e64129886b31a2`), applied from the delivery base

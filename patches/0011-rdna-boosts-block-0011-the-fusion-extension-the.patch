@@ -1,4 +1,4 @@
-From 6b4a4cadd7d0e0cc664b389c9d338b03ae923075 Mon Sep 17 00:00:00 2001
+From 1dfd9e0be499d05ac5016307cc4de05b256fd27d Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:51 -0600
 Subject: [PATCH 11/20] rdna-boosts: block 0011: the fusion extension: the
@@ -37,7 +37,7 @@ r640 (contributor PR #644, register @Radu0120): `ggml_cuda_mmq_few_multi_try_fus
  ggml/src/ggml-cuda/fusion.cuh             |   42 -
  ggml/src/ggml-cuda/gdn-conv-store.cu      |    1 +
  ggml/src/ggml-cuda/ggml-cuda-gdn-arms.cu  |    3 +
- ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu  | 5350 +++++++++++++++++++++
+ ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu  | 5346 +++++++++++++++++++++
  ggml/src/ggml-cuda/ggml-cuda-try-fuse.cuh |   28 +
  ggml/src/ggml-cuda/ggml-cuda.cu           |    8 +
  ggml/src/ggml-cuda/inkling2.cu            |  936 +---
@@ -47,8 +47,8 @@ r640 (contributor PR #644, register @Radu0120): `ggml_cuda_mmq_few_multi_try_fus
  ggml/src/ggml-cuda/mmvf.cu                |   74 +-
  ggml/src/ggml-cuda/mmvq.cu                |  446 +-
  ggml/src/ggml-cuda/mmvq.cuh               |   44 +
- ggml/src/ggml-cuda/norm.cu                |  846 ++++
- ggml/src/ggml-cuda/norm.cuh               |   14 +
+ ggml/src/ggml-cuda/norm.cu                |  849 ++++
+ ggml/src/ggml-cuda/norm.cuh               |   15 +
  ggml/src/ggml-cuda/rope.cu                |  136 +-
  ggml/src/ggml-cuda/rope.cuh               |    1 +
  tests/test-fusion-gate-beta-multiseq.cpp  |  289 ++
@@ -58,7 +58,7 @@ r640 (contributor PR #644, register @Radu0120): `ggml_cuda_mmq_few_multi_try_fus
  create mode 100644 tests/test-router-shexp-plan.cpp
 
 diff --git a/ggml/src/ggml-cuda/common-context.cuh b/ggml/src/ggml-cuda/common-context.cuh
-index 6f1443447..bfc6cf6fa 100644
+index 85ef7b074..65e89b873 100644
 --- a/ggml/src/ggml-cuda/common-context.cuh
 +++ b/ggml/src/ggml-cuda/common-context.cuh
 @@ -352,10 +352,38 @@ bool ggml_cuda_fusion_disabled();
@@ -154,7 +154,7 @@ index 6f1443447..bfc6cf6fa 100644
      unsigned int * hc_down_done_counters() {
          if (hc_down_done == nullptr) {
              CUDA_CHECK(ggml_cuda_device_malloc((void **) &hc_down_done, GGML_CUDA_MAX_STREAMS*GGML_CUDA_HC_DOWN_DONE*sizeof(unsigned int), device));
-@@ -620,6 +659,15 @@ struct ggml_backend_cuda_context {
+@@ -635,6 +674,15 @@ struct ggml_backend_cuda_context {
      int                 gdn_norm_gate_at = -1;   // the gate node that computes it
      // GDN output gated norm produced by the GDN launch (ggml_cuda_gdn_ng_*): the armed request, and once a launch took
      // it, the norm node and the gate node the try-fuse skips
@@ -170,7 +170,7 @@ index 6f1443447..bfc6cf6fa 100644
      uint64_t            gdn_norm_gate_census[3] = {};
      // census (GGML_CUDA_TQ_CENSUS=1, logged when the context is freed): TQ1_0 / TQ2_0 weights, [0] MUL_MAT through the
      // small-batch kernel, [1] MUL_MAT through the MMA kernel, [2] GET_ROWS, [3] decode launches of the vec kernel, [4] the
-@@ -1346,15 +1394,12 @@ struct ggml_backend_cuda_context {
+@@ -1352,15 +1400,12 @@ struct ggml_backend_cuda_context {
  #if (defined(GGML_USE_HIP) && HIP_VERSION >= 70000000) || (!defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC) && (CUBLAS_VER_MAJOR > 11 || (CUBLAS_VER_MAJOR == 11 && CUBLAS_VER_MINOR >= 2)))
              if (cublas_workspace_sizes[device] == 0) {
  #if defined(GGML_USE_HIP)
@@ -186,7 +186,7 @@ index 6f1443447..bfc6cf6fa 100644
              if (cublas_workspace_sizes[device] != 0) {
                  CUDA_CHECK(cudaMalloc(&cublas_workspaces[device][curr_stream_no], cublas_workspace_sizes[device]));
                  CUBLAS_CHECK(cublasSetWorkspace(cublas_handles[device][curr_stream_no], cublas_workspaces[device][curr_stream_no], cublas_workspace_sizes[device]));
-@@ -1557,9 +1602,19 @@ bool ggml_cuda_mul_mat_takes_mmq(ggml_backend_cuda_context & ctx, const ggml_ten
+@@ -1563,9 +1608,19 @@ bool ggml_cuda_mul_mat_takes_mmq(ggml_backend_cuda_context & ctx, const ggml_ten
  // Upstream gate+up+GLU / shared-expert matcher predicate (defined in ggml-cuda.cu).
  // thread_scale: the caller's fused arm threads the pair's weight scales into its kernel, so a scaled pair may be
  // fused.  The caller that cannot (the shared-expert fusion, one launch over four lanes) leaves it false.
@@ -402,7 +402,7 @@ index 99f39aedc..9e96a4ef8 100644
          return 0;
      }
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
-index c92863fb6..25ae3ceac 100644
+index c92863fb6..1b2fac08a 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
 @@ -1,11 +1,244 @@
@@ -1274,7 +1274,7 @@ index c92863fb6..25ae3ceac 100644
      return true;
  }
  
-@@ -56,6 +871,4541 @@ bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int node_idx,
+@@ -56,6 +871,4537 @@ bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int node_idx,
  // plus op offload) is a leaf too, but it lives in the COMPUTE buffer, and the allocator's last-use rule is computed
  // on the UNFUSED graph: a fused window reads the copy before the later node that owns its output runs, so the
  // allocator may already have reused the copy's memory for that output (GitHub issue #287).
@@ -4552,10 +4552,6 @@ index c92863fb6..25ae3ceac 100644
 +// GGML_CUDA_TINY_K_MM=2) and of k_bin_bcast, so it runs only where the tiny-K kernel is on (mode 1).
 +// GGML_CUDA_HC_WRITE_FUSE=0: off.
 +int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
-+
-+    // a GET_ROWS batch left to a conv launch (ctx.gdn_grb_rec): at its CONT the conv fold copies it or launches it ahead of
-+    // the conv; if the fold never ran there (the CONT was skipped by another fusion, or conv fusion is off) it launches here,
-+    // before this node
 +    if (ggml_cuda_fusion_disabled()) {
 +        return 0;
 +    }
@@ -5867,7 +5863,7 @@ index 4dff7d382..7a13d1382 100644
 +// [TAG_CONVERT_SCRATCH] the rows of src1 as type, written by its producer in this evaluation, or nullptr
 +const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1, ggml_type type);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 48610d824..67f4d1a25 100644
+index a57086a79..3423373ba 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -46,11 +46,15 @@
@@ -5894,7 +5890,7 @@ index 48610d824..67f4d1a25 100644
  #include "ggml-cuda-vmm.h"
  #include "ggml-cuda-vmm-region.h"
  #include "ggml-cuda-moe-cache-hooks.cuh"
-@@ -6279,6 +6284,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -5586,6 +5591,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
              // only F32 is implemented, and rows must be contiguous (same as the CPU implementation)
              return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
                  op->src[0]->nb[0] == ggml_type_size(op->src[0]->type) && op->nb[0] == ggml_type_size(op->type);
@@ -7802,22 +7798,23 @@ index 6d5e5dba9..1d3744fd4 100644
  
  // GDN gate / beta epilogue kill switch (`GGML_CUDA_FUSE_GDN_EPI=0`).  It lives here, in F2, because F2 reads it too
 diff --git a/ggml/src/ggml-cuda/norm.cu b/ggml/src/ggml-cuda/norm.cu
-index e179166cf..3346abaf1 100644
+index 7dec75c57..09f04bb81 100644
 --- a/ggml/src/ggml-cuda/norm.cu
 +++ b/ggml/src/ggml-cuda/norm.cu
-@@ -9,7 +9,11 @@
+@@ -9,8 +9,12 @@
  #include "convert.cuh"
  #include "mmb.cuh"
  #include "mmvq.cuh"
 +#include "mm.cuh"
 +#include <atomic>
  #include <cstdint>
+ #include <cstdlib>
 +#include <set>
 +#include <string>
  #include "common-rdna-host.cuh"
+ #include "unary.cuh"               // ggml_cuda_op_silu_single (WIP STEP 6 bit 9 GDP tail)
  
- // RNE f32 -> bf16, bit-identical to mmb.cu's mmb_f2bf (used to emit the HC normalized stream's
-@@ -1340,6 +1344,129 @@ static __global__ void rms_norm_q8_1_f32(
+@@ -1351,6 +1355,129 @@ static __global__ void rms_norm_q8_1_f32(
  // read c[n] = sum_k w[k] * s[n*s11 + k] (mul_mat_tiny_k_f32<3> with M = 1: an fmaf chain from +0 over ascending k),
  // written out as the read's F32 output, then rms_norm_q8_1_f32<block_size, false> line for line (x read back from c).
  // One block per token row; the norm weight is one row.
@@ -7947,7 +7944,7 @@ index e179166cf..3346abaf1 100644
  static void rms_norm_q8_1_cuda(
          const float * x, float * dst, block_q8_1 * y, const float * mul,
          const int ncols, const int nrows, const int nchannels, const int nsamples,
-@@ -1838,11 +1965,40 @@ int ggml_cuda_add_rms_q8_1_try_fuse(ggml_backend_cuda_context & ctx, const ggml_
+@@ -1849,11 +1976,40 @@ int ggml_cuda_add_rms_q8_1_try_fuse(ggml_backend_cuda_context & ctx, const ggml_
  
  // RMS_NORM at node i is one of the two FFN input norms that graph_optimize moved behind gemma4's router norm
  // (ggml-cuda.cu, the norm hub reorder): RMS_NORM(h) SCALE MUL [RMS_NORM(h) MUL] then this one, h = its input.
@@ -7988,7 +7985,7 @@ index e179166cf..3346abaf1 100644
          const ggml_tensor * n = cgraph->nodes[j];
          const ggml_tensor * n_src1 = n->src[1];
          while (n_src1 != nullptr && n_src1->view_src != nullptr) {
-@@ -1853,7 +2009,168 @@ int ggml_cuda_add_rms_q8_1_try_fuse(ggml_backend_cuda_context & ctx, const ggml_
+@@ -1864,7 +2020,171 @@ int ggml_cuda_add_rms_q8_1_try_fuse(ggml_backend_cuda_context & ctx, const ggml_
              continue;
          }
          const bool mmid_single = n->op != GGML_OP_MUL_MAT_ID || n->ne[2] == 1;
@@ -8151,13 +8148,16 @@ index e179166cf..3346abaf1 100644
 +    }
 +    return 3;
 +}
-+// Pair of L2 norms over two views of the same tensor (the SSM conv output q/k slices).  The view
-+// source is an external compute tensor, so the subgraph helper cannot express the pattern.
-+// Returns 2 when fused.  GGML_CUDA_DISABLE_L2_NORM_PAIR=1 turns it off.
- int ggml_cuda_l2_norm_pair_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
-     static const bool disable_l2_norm_pair = [] { const char * e = getenv("GGML_CUDA_DISABLE_L2_NORM_PAIR"); return e != nullptr && std::atoi(e); }();
-     // The two views can be assigned to different concurrent branch streams (GGML_CUDA_GRAPH_OPT=1): decline.
-@@ -1999,3 +2316,532 @@ bool ggml_cuda_op_dsv4_hc_post_rms_fused(ggml_backend_cuda_context & ctx, ggml_t
++// WIP STEP 6 bit 3 (LLAMA_NEMOCHONK_STEP6 & 8): NemoChonk prefill read (+ optional hyper-connection
++// write) + RMS_NORM + MUL as one kernel, writing the norm output F32 and the RNE BF16 copy the
++// following cuBLAS/rocBLAS BF16 GEMM reads (bf16_src1_cache), so the intermediate read output is
++// never materialised and the F32->BF16 converter kernel is skipped.  Arithmetic is rms_norm_f32's
++// scalar path (block 1024, per-thread column loop) plus hc_write_f32's / mul_mat_tiny_k_f32<3>'s
++// FMA chains, so the output is bit-identical to the unfused chain.
+ static bool nmx_step6_prefill_norm_on() {
+     return (ggml_cuda_nemochonk_step6_mode() & 8) != 0;
+ }
+@@ -2444,3 +2764,532 @@ bool ggml_cuda_op_dsv4_hc_post_rms_fused(ggml_backend_cuda_context & ctx, ggml_t
  // the scalar wide form of rms_norm_f32 (same block size, same per-thread column order, same block_reduce, same expressions),
  // and y1 / y2 pass through an empty asm so the compiler cannot contract their products into the next add differently from
  // the separate launches, which read them from memory.  Bit-identical to those launches.  ncols <= 4*block_size.
@@ -8691,7 +8691,7 @@ index e179166cf..3346abaf1 100644
 +    return 9;
 +}
 diff --git a/ggml/src/ggml-cuda/norm.cuh b/ggml/src/ggml-cuda/norm.cuh
-index 16552c8df..876f8e8da 100644
+index cd725844f..f2bbd2195 100644
 --- a/ggml/src/ggml-cuda/norm.cuh
 +++ b/ggml/src/ggml-cuda/norm.cuh
 @@ -38,6 +38,12 @@ void ggml_cuda_op_rms_norm_scale_fused(ggml_backend_cuda_context & ctx, ggml_ten
@@ -8707,7 +8707,7 @@ index 16552c8df..876f8e8da 100644
  
  void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,
                                       ggml_tensor *               dst,
-@@ -62,6 +68,14 @@ int  ggml_cuda_norm_q8_1_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cg
+@@ -62,6 +68,15 @@ int  ggml_cuda_norm_q8_1_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cg
  // NemoChonk hc read (tiny-K MUL_MAT) + RESHAPE + the norm_q8_1 pair as one kernel; returns the extra nodes consumed
  // the NemoChonk hyper-connection write in front of the read (ggml_cuda_hc_write_read_norm_try_fuse, ggml-cuda-try-fuse.cu):
  // B = w x u, A = mix x s_old, add = B + A (or A + B), already matched there
@@ -8718,10 +8718,11 @@ index 16552c8df..876f8e8da 100644
 +};
 +int  ggml_cuda_hc_read_norm_q8_1_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i,
 +                                          const ggml_cuda_hc_write_args * wr = nullptr);
-+
- int  ggml_cuda_l2_norm_pair_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
- 
- // [MUL by w ->] L2_NORM -> SCALE [-> MUL by f], w broadcasts over the rows, f is one value per channel/sample
++// WIP STEP 6 bit 3: NemoChonk prefill read (+ optional hyper-connection write) + RMS_NORM + MUL
++// in one kernel, writing the norm F32 output and its BF16 src1-cache copy.
+ int  ggml_cuda_hc_read_norm_prefill_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i,
+                                              const ggml_cuda_hc_write_args * wr = nullptr);
+ // WIP STEP 6 bit 9: NemoChonk GDN prefill tail (CONT(view) + SILU/MUL + RMS_NORM + norm weight MUL)
 diff --git a/ggml/src/ggml-cuda/rope.cu b/ggml/src/ggml-cuda/rope.cu
 index 82b87b6f3..aaeb0973f 100644
 --- a/ggml/src/ggml-cuda/rope.cu

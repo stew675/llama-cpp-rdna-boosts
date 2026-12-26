@@ -2387,3 +2387,110 @@ the total matches §21's paired 7362.0 -> 7173.4 ms within ~0.1 %.
   `patches/nemochonk-prefill-step1-6-net.patch` (`b03bdd0ac..5402d8124`); the old r646 net diff is kept as
   `patches/nemochonk-prefill-step1-6-r646-net.patch`, and the r637 net diff remains.
 - **No delivery action taken**: switches remain default 0, delivery default unchanged, no TODO/block change.
+
+## 23. Promotion into the delivery — r656 (2026-12-26)
+
+**Status: campaign stays OPEN.**  The maintainer approved folding the validated campaign subset into the
+delivery; the promotion landed in release **`v20-9c6a37dab-r656`** (base `9c6a37dab`, derived tip
+`73de104ef`, tree `a597a4b88d26eccda3db9ce0f240b45127350ee9`, 20 official + 1 temporary = 21 default blocks,
+no new block, no renumbering, no new CLI option, no `TODO.md` item).  What landed is exactly **STEP 1, STEP 2,
+STEP 3, STEP 4/4b (grouped MXFP4 + tail tiling), STEP 5 bits 0+2 (front fold + qkv direct-store), STEP 6 bits
+0-12, and the derived causal kq mask (`LLAMA_NEMOCHONK_DERIVED_MASK`)**; the refuted **STEP 4 bits 2/3** and
+**STEP 5 bit 1** are NOT promoted and stay recorded only in the WIP backups/§10-§12/§14-§22.  Remaining STEP 6
+leftovers (indexer cap_cols/radix/sample, `ffn_act_f32` F32-store elision, MoE output add `k_bin_bcast`
+epilogue, routed MXFP4/down dense geometry, attention, hc norm) and **STEP 7** (long-context residency/prefetch,
+deep-context decode/MTP, final gate ladder) remain OPEN in this campaign (see `README.md`/`HANDOVER.md`).
+
+**Promoted chain and delivery artifacts.**
+- Promoted chain: `~/llama-recut7` branch `promoted` at **`35d73316a`** (21 proper commits from `9c6a37dab`,
+  final tree `a597a4b88d26eccda3db9ce0f240b45127350ee9`).  `scripts/make-patches.sh ~/llama-recut7 9c6a37dab
+  35d73316a` and `scripts/make-release.sh --fork ~/llama-recut7 --base 9c6a37dab --release
+  v20-9c6a37dab-r656` produced the current `patches/0000`-`0019` + `0300`, `rdna-boosts-all.patch` and
+  `release.json`.
+- `~/llama.cpp` (never pushed): `promote/nemochonk-r655` **`342a1c9a4`** and `promote-temp-chain`
+  **`97dfba761`**, both tree `a597a4b88d26eccda3db9ce0f240b45127350ee9`; `build-rocm` built at that tree.
+  Campaign WIP backup remains branch `backup/nemochonk-r655-wip` **`5402d8124`** (and `backup/nemochonk-prefill-r646`
+  `fb2137072`); `wip/nemochonk-prefill/patches/` are now **historical WIP backups** (the promoted code lives
+  in the delivery), kept for the record and the refuted arms.
+- Delivery block ownership: **`0000`** shared API/op surface (`GGML_OP_LIGHTNING_INDEXER_TOPK`, `ggml-ext.h`
+  declarations/defines, RPC protocol 13/assert 111, CPU dispatch/Meta split handler, test-op count);
+  **`0004`** sparse top-k attention path (`fattn.cu`/`fattn-common.cuh`/`fattn-mma-f16.cuh`, sparse census,
+  MQA sparse op case); **`0005`** fused prefill GDN conv+front, `BV=32` scan, KKT K staging (`gdn-conv.cu`,
+  `gated_delta_net_chunked_bf16.cu`); **`0006`** RDNA4 MXFP4 grouped routed experts + tail tiling, act Q8
+  xsplit cache, step6 mode helper (`mmb.cu`/`mmb.cuh`); **`0007`** prefill hc read/norm fusion, 128-thread
+  front, narrow rms_norm, GDN tail fusion, top-k helpers (`norm.cu`/`unary.cu`/`top-k.cu`); **`0010`** new
+  `lightning-indexer-topk.cu`/`.cuh`, CPU reference/dispatch, model wiring; **`0012`** switch defaults, derived
+  kq visibility state + 2 % host margin, STEP 3 staging, split-after-down (`llama-graph.cpp`,
+  `llama-context.cpp`, `ggml-backend.cpp`); **`0016`** fusion matchers (front fold, qkv direct-store, FFN-act
+  BF16 producer) in `ggml-cuda-try-fuse.cu`/`ggml-cuda.cu`.
+- Default-on switches are named (the old WIP bitmask names are retired/unread): `LLAMA_NEMOCHONK_SPARSE_ATTN`,
+  `LLAMA_NEMOCHONK_FILTERED_INDEXER`, `LLAMA_NEMOCHONK_STEP3`, `GGML_CUDA_MMB_ROUTED_RDNA4`,
+  `GGML_CUDA_FUSE_GDN_FRONT_PREFILL`, `GGML_CUDA_GDN_QKV_DIRECT`, `GGML_CUDA_MMB_ACT_Q8_XSPLIT`,
+  `LLAMA_NEMOCHONK_INDEXER_MASK_SKIP`, `GGML_CUDA_GDN_FRONT_128T`, `GGML_CUDA_FUSE_HC_PREFILL_NORM`,
+  `LLAMA_NEMOCHONK_DERIVED_MASK`, `LLAMA_NEMOCHONK_INDEXER_FILTER_OPT`, `GGML_SCHED_SPLIT_AFTER_DOWN`,
+  `GGML_CUDA_RMS_NORM_NARROW`, `GGML_CUDA_GDN_SCAN_BV32`, `GGML_CUDA_GDN_TAIL_PREFILL`,
+  `GGML_CUDA_GDN_KKT_STAGE_K`, `GGML_CUDA_FFN_ACT_BF16_PRODUCER`, `GGML_CUDA_GDN_CONV_FRONT_FUSE` (all default
+  ON, `=0` restores the pre-promotion path; `DIAGNOSTIC.md` §70, `ENVIRONMENT.md` §70 pointer).  Retained
+  diagnostics censuses unchanged (`SPARSE_TOPK_CENSUS`, `INDEXER_TOPK_CENSUS`, `INDEXER_TOPK_FALLBACK`,
+  `INDEXER_TOPK_DEBUG`, `STEP3_CENSUS`, `STEP5_CENSUS`, `STEP6_CENSUS`, `MXFP4_EXPERT_CENSUS`,
+  `MXFP4_EXPERT_DEBUG`, `CONV_FRONT_DEBUG`).
+- Re-cut records: `patches/FILE-SET-RETIREMENTS.tsv` 4 rows for `v20-9c6a37dab-r655` (3 block-`0012` `env`
+  LOSS rows that are retained upstream context lines, 1 block-`0003` `ggml-cuda.cu` SHRUNK line-ownership
+  re-derivation).  `check-block-closure` 17 within ratchet 32 (was 9; the 8 added are pre-existing
+  delivery-name inversions from line-ownership shifts, no new NemoChonk symbol; ratchet not raised);
+  `check-block-syntax` 73 (was 74, ratchet 76); hub-header churn OK (5 hub headers real code changes,
+  delivery-only declarations moved to `ggml-ext.h`).
+
+**Validation on the promoted default tree** (`~/llama.cpp` at `97dfba761`, logs
+`results/step23-promote-*`; pinned `HIP_VISIBLE_DEVICES=0 MOE_EXPERT_HEATMAP=load ROCBLAS_USE_HIPBLASLT=0`
+for deterministic arms, production default for perf):
+- Pinned 8K greedy text **`117 chars sha=77e8cc853f26`**; production-default 8K **`110 chars sha=c9756d944848`**.
+- 8K/32K final-token logits vs §22 dumps: **`mean_KLD=0.000000 same_top1=True maxabs=0.000000`**.
+- 32K prefill-logit KLD gate vs existing r646 base `~/.cache/rdna-boosts/nemochonk-prefill/kld-32768-ub8192.kld`:
+  **`0.000570 / 98.968 % PASS`** (base PPL 6.2072), GPU journal clean.
+- §46 family-switch gate on an affordable confident point (`--ctx 8192 --chunks 1 --ub 8192 --control-ub 4096`,
+  base arm `LLAMA_NEMOCHONK_SPARSE_ATTN=0 LLAMA_NEMOCHONK_FILTERED_INDEXER=0`, `--kv q8_0`, pinned, base dir
+  `~/.cache/rdna-boosts/nemochonk-prefill`): **PASS** — base PPL **6.5213**, control PPL **6.5258**, candidate
+  **0.000589 / 98.852 %**, same-kernel control **0.000558 / 98.999 %**, GPU journal clean.
+- MTP 8K pinned: `--spec-type none` and `--spec-type draft-mtp --spec-draft-n-max 3 --spec-draft-p-min 0.05`
+  (with `-md mtp-...Q8_0.gguf`) both **`117 chars sha=77e8cc853f26`**.
+- `test-recurrent-state-depth` (model, pinned): **`PASS: total failures = 0`**.
+- 299K pinned (`-c 300032 -ub 8192 -lv 4`): `sched_reserve` **ROCm0 compute buffer 4420.72 MiB** (+580.8 MiB
+  held `x_root` from the conv+front alloc deps) + **ROCm_Host 491.09 MiB**, auto-cache floor **8225.3 MiB**,
+  final `GPU arena_resident` **17502.6 MiB** > floor, prompt eval **1222.9 tok/s** (baseline 1116.79 =
+  **+9.5 %**).
+- Decode unchanged (`llama-bench -p 0 -n 1024 -ub 512 -r 1`, production default): **47.04 / 47.08 t/s**.
+- Shipping-default perf (`llama-bench -b 8192 -ub 8192 -n 0`, production default): 32K **4588.58 ± 13.27**
+  (2 reps), 64K **3941.25** (1 rep), 131K **3216.28** (1 rep) tok/s — consistent with §22's 4511.5 / 3976.6 /
+  3302.0 within the documented run-to-run spread.
+- Non-vacuity censuses (`-lv 4`, 8K pinned, retained census envs): `NEMOCHONK_STEP6 conv_front_fused C=16896
+  T=8188 nh=24 r=3 nv=64 qk_blocks=12 v_blocks=9 snaps=1`; `NEMOCHONK_STEP5 qkv_direct_store
+  M=3072,9216,4608 dst_rows=16896 tokens=8188`; `sparse FA census ... mask=0.0 MiB derived=1`; `filter_opt
+  ktile_bound=1 k_tile_skipped=68864/135168 (50.9%) k_half_predequant=1`; `gdn_scan_bv32 nv=64 S_v=128
+  blocks=48 threads=256`; `kkt_stage_k hg=1 H=24 n_tokens=26 chunks=1`; `TAIL_PREFILL dev=0 calls=32
+  bf16_writes=32`; `ffn_act_bf16 k=24576`; `gdn_front_b128 ... nthreads=128`; `PREFILL_NORM write_read_norm=71
+  read_norm=29 bf16_writes=100`; `split-after-down prefetch: 28 ... graph has 86 splits`; `STEP3 pass census:
+  n_tok=8188 staged_tables=56 host_bytes=45696.0 MiB rows_per_expert=159.92`; `NEMOCHONK_STEP6_CENSUS dev=0
+  mode=8191 ... producers=28 consumers=28`; `MXFP4_EXPERT_CENSUS dev=0 mode=1 path=exact_int8_wmma ...
+  tiling=tail_32_64_96_128`.
+- Kill switches: every promoted switch individually `=0` at 8K pinned restores **`117 chars
+  sha=77e8cc853f26`** for the 17 exact mechanisms and `LLAMA_NEMOCHONK_FILTERED_INDEXER=0`, and
+  `LLAMA_NEMOCHONK_SPARSE_ATTN=0` restores the dense family anchor **`113 chars sha=08925572e725`**; the all-off `-lv 4` census arm prints **0** promoted census
+  lines; key-census suppression checked (`ROUTED_RDNA4=0` -> no MXFP4 census, `DERIVED_MASK=0` ->
+  `mask=131.9 MiB derived=0`, `GDN_CONV_FRONT_FUSE=0` -> `mode=4095` no `conv_front_fused`, `SPARSE_ATTN=0`
+  -> no sparse FA census).
+- Delivery checks: `scripts/validate-set.sh` PASS (strict 21/21, tree `a597...`, 4 allowed rung rows, closure
+  17 within 32, syntax 73 within 76, hub churn OK, credit 0 debt, numeric register 62 rows);
+  `check-gen-docs.sh` PASS; `check-credit.sh` PASS; `check-rung-file-sets.py` PASS; `check-hub-header-churn.py`
+  OK; `check-numeric-policy.py` OK; `check-offline-tests.sh` PASS (`OFFLINE_TESTS=PASS`, 4 environment-exempt, 1 stale-cache refresh) (see `WORKLOG.md` 261226.024).
+
+**Findings / open items.**  (1) The unreachable refuted STEP 4 code (`compact_x`/`row_map`/mode bits 16+32;
+`ggml_cuda_nemochonk_mxfp4_expert_mode()` returns only 0/1) remains compiled in `mmb.cu`/`mmb.cuh`, documented
+as non-promoted/unreachable; stripping is deferred to keep the validated tree byte-identical.  (2) Several
+inline campaign comments still say "WIP ... default off"; the actual defaults are catalogued in
+`DIAGNOSTIC.md` §70 and `scripts/numeric-defaults.tsv` (no behavioural impact).  (3) The +580.8 MiB 299K
+compute-buffer growth from the conv+front alloc deps stands (arena 17502.6 MiB > 8225.3 MiB floor); the 64K
+A/B is noisy and the 131K indexer candidate distribution is still unmeasured.  (4) Numeric policy: one
+family-switch row (`r656-nemochonk-sparse-attn`, `GREEDY-PURITY.md` §132/§46) + 17 exact rows added.  Record:
+`WORKLOG.md` 261226.024; `INVARIANTS.md` r656; `GREEDY-PURITY.md` §132; `benchmarks/2026-12-26-nemochonk-prefill-promotion.md`;
+`patches/README.md` 261226.024; `DIAGNOSTIC.md`/`ENVIRONMENT.md` §70.

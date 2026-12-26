@@ -1838,3 +1838,17 @@ overflows.  Gate: `scripts/gate-moe-cpu-pool.sh` (gate 87).
 | `MOE_CPU_MISS_POOL_MIN_COMMIT_MIB` | `2048` | tuning | Minimum pageable-RAM commit headroom floor in MiB (the Windows `GlobalMemoryStatusEx` guard; unknown/`-1` on POSIX leaves it inactive).  `0` disables the guard. |
 | `MOE_CPU_MISS_POOL_L2_ONLY` | `1` | tuning | Delegate only misses already resident in the pinned L2/host pool (avoids pageable/NVMe page faults); `0` allows host-master reads. |
 | `MOE_CPU_MISS_POOL_DEVREMAP` | `1` | tuning | GPU-side `devremap` deterministic L2-miss partitioning; `0` disables the GPU-side partition (the eager host partition still applies). |
+
+## 70. (pointer) NemoChonk prefill promotion — default-on mechanisms and kill switches, not end-user variables
+
+The NemoChonk prefill campaign subset promoted into `v20-9c6a37dab-r656` (sparse top-k attention, filtered
+indexer, STEP 3 staging, RDNA4 MXFP4 grouped experts + tail tiling, GDN front/qkv/convc+front folds, STEP 6
+graph/staging/norm/indexer/GDN folds, derived causal kq mask, split-after-down, and the retained STEP 4/5/6
+diagnostic censuses) is catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §70.  Every beneficial mechanism is
+default ON with a named `FEATURE=0` kill switch (there is no opt-in to enable any of them); the sparse
+top-k attention + filtered indexer path is classified as a `family-switch` in
+[`scripts/numeric-defaults.tsv`](scripts/numeric-defaults.tsv) row `r656-nemochonk-sparse-attn`
+(`GREEDY-PURITY.md` §132, `GREEDY-PURITY.md` §46 protocol), and all other promoted mechanisms are bit-identical
+`exact` rows.  No end-user option or CLI flag was added; the old campaign WIP bitmask names
+(`LLAMA_NEMOCHONK_SPARSE_TOPK`, `LLAMA_NEMOCHONK_INDEXER_TOPK`, `LLAMA_NEMOCHONK_STEP5`,
+`LLAMA_NEMOCHONK_STEP6`, `LLAMA_NEMOCHONK_MXFP4_EXPERT`) are retired and no longer read by the delivery tree.

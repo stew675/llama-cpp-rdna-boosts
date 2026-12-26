@@ -1,8 +1,11 @@
 # NemoChonk prefill campaign — long-context prompt reading for llama.cpp on RDNA4
 
-**Status: OPEN — scoping + implementation campaign, seeded 2026-12-25.**  Nothing here is in delivery
-`patches/`, no delivery default is changed, no block is proposed, and no `TODO.md` handle is taken.  This
-directory is the campaign record; `PLAN.md` is the work plan and `HANDOVER.md` is the start-here handover.
+**Status: OPEN — validated subset promoted into the delivery (`v20-9c6a37dab-r656`, 2026-12-26); remaining
+STEP 6 leftovers + STEP 7 stay in this campaign.**  The promoted code now lives in the delivery blocks
+(`0000`/`0004`/`0005`/`0006`/`0007`/`0010`/`0012`/`0016`) with named default-ON kill switches; the campaign's
+WIP backups under `patches/` are **historical cuts** (nothing here is applied automatically), no block is
+proposed, and no `TODO.md` handle is taken.  This directory is the campaign record; `PLAN.md` is the work plan
+and `HANDOVER.md` is the start-here handover.  See `MEASUREMENTS.md` §23 for the promotion record.
 
 **Current state (2026-12-26, after `MEASUREMENTS.md` §22):** rebased onto the r655 delivery tree
 (`v20-9c6a37dab-r655`, base `9c6a37dab`, delivery tip `b03bdd0ac`, tree
@@ -20,9 +23,12 @@ green on the r655 base (§22): pinned 8K text `77e8cc853f26`, production-default
 decode unchanged, 299K pinned compute buffer 4420.72 MiB + host 491.09 MiB and arena 17502.6 MiB >
 8225.3 MiB floor.  Shipping-default bit-12 delta reproduces §21: 32K **4379.7 -> 4511.5** tok/s
 (+3.01 %), 131K **3245.7 -> 3302.0** (+1.73 %), 64K flat within run noise (6 pairs); paired 32K kernel
-profile 7362.1 -> 7164.4 ms (-2.69 %, conv+front 586.3 -> 371.6 ms).  **Promotion status:** the merge
-plan for the validated campaign subset is reported to the maintainer and awaits approval; nothing has
-been moved into delivery `patches/` and the campaign stays OPEN for the remaining STEP 6/STEP 7 work.
+profile 7362.1 -> 7164.4 ms (-2.69 %, conv+front 586.3 -> 371.6 ms).  **Promotion status:** the validated subset (STEP 1-3, STEP 4/4b, STEP 5 bits 0+2, STEP 6 bits 0-12,
+derived causal kq mask; refuted STEP 4 bits 2/3 and STEP 5 bit 1 excluded) was promoted into the delivery as
+`v20-9c6a37dab-r656` (release `v20-9c6a37dab-r656`, base `9c6a37dab`, derived tip `73de104ef`, tree
+`a597a4b88d26eccda3db9ce0f240b45127350ee9`; see `MEASUREMENTS.md` §23) and is default ON behind named
+kill switches (`DIAGNOSTIC.md`/`ENVIRONMENT.md` §70).  The campaign stays OPEN for the remaining STEP 6/STEP 7
+work; the WIP backups are historical.
 ## Goal
 
 Close the large prefill gap for Mistral 5 NemoChonk (`nemochonk` architecture) on RDNA4 (`gfx1201`) in

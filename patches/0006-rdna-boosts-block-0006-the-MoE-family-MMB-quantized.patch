@@ -1,4 +1,4 @@
-From 8be29fd1607440dd7f657853893946d4ff0e1ea8 Mon Sep 17 00:00:00 2001
+From 243736144872ad5afa24605ab091cb4b8997e000 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:47 -0600
 Subject: [PATCH 06/20] rdna-boosts: block 0006: the MoE family: MMB quantized
@@ -239,15 +239,15 @@ to RDNA3 and RDNA4.  No new block.
 
 r655: TODO #496 extension -- the dense exact per-32 Q4_K/Q5_K/Q6_K INT8-WMMA arm now serves RDNA3_0/RDNA3_5/RDNA4 and admits only where the arch's own ggml_cuda_should_use_mmq() keeps the stock dense path on MMQ (RDNA3_5 Q6_K T<=256, RDNA3_0 Q6_K T<=128, RDNA4 declines the Q4_K/Q6_K ne11>=1536 hipBLASLt route); the fused FFN activation/Q8_1 helper is enabled on gfx11/gfx12.
 ---
- ggml/src/ggml-backend-meta.cpp                |    5 +
- ggml/src/ggml-cuda/common-context.cuh         |    4 +
+ ggml/src/ggml-backend-meta.cpp                |    4 +
+ ggml/src/ggml-cuda/common-context.cuh         |   18 +
  ggml/src/ggml-cuda/ggml-cuda.cu               |   12 +
  ggml/src/ggml-cuda/hyperconn.cu               |    2 +
  ggml/src/ggml-cuda/mm.cuh                     |    4 +
- ggml/src/ggml-cuda/mmb.cu                     | 8584 +++++++++++++++++
- ggml/src/ggml-cuda/mmb.cuh                    |   38 +
+ ggml/src/ggml-cuda/mmb.cu                     | 9041 +++++++++++++++++
+ ggml/src/ggml-cuda/mmb.cuh                    |  102 +
  ggml/src/ggml-cuda/mmq-config.cuh             |    5 +
- ggml/src/ggml-cuda/mmq-moe-kq-f16.cu          | 5059 ++++++++++
+ ggml/src/ggml-cuda/mmq-moe-kq-f16.cu          | 5059 +++++++++
  ggml/src/ggml-cuda/mmq-moe-kq-f16.cuh         |   28 +
  ggml/src/ggml-cuda/mmq-moe-kq.cu              |  398 +
  ggml/src/ggml-cuda/mmq-moe-kq.cuh             |   40 +
@@ -267,7 +267,7 @@ r655: TODO #496 extension -- the dense exact per-32 Q4_K/Q5_K/Q6_K INT8-WMMA arm
  tests/test-backend-ops/fusion.cpp             |   22 +
  tests/test-backend-ops/gemm.cpp               |   38 +
  tests/test-moe-kq-i8-q50-q80.cpp              |  506 +
- 28 files changed, 16081 insertions(+), 37 deletions(-)
+ 28 files changed, 16615 insertions(+), 37 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/mmq-moe-kq-f16.cu
  create mode 100644 ggml/src/ggml-cuda/mmq-moe-kq-f16.cuh
  create mode 100644 ggml/src/ggml-cuda/mmq-moe-kq.cu
@@ -277,7 +277,7 @@ r655: TODO #496 extension -- the dense exact per-32 Q4_K/Q5_K/Q6_K INT8-WMMA arm
  create mode 100644 tests/test-moe-kq-i8-q50-q80.cpp
 
 diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
-index 33f35e3d9..6670b78a1 100644
+index 842962506..6cb75a99e 100644
 --- a/ggml/src/ggml-backend-meta.cpp
 +++ b/ggml/src/ggml-backend-meta.cpp
 @@ -5,6 +5,7 @@
@@ -288,26 +288,32 @@ index 33f35e3d9..6670b78a1 100644
  
  #include <algorithm>
  #include <cassert>
-@@ -178,6 +179,7 @@ static ggml_backend_event_t ggml_backend_meta_device_event_new(ggml_backend_dev_
-         if (simple_ev == nullptr) {
-             for (ggml_backend_event_t e : ev_ctx->simple_events) {
-                 ggml_backend_event_free(e);
-+            }
-             delete ev_ctx;
-             return nullptr;
-         }
-@@ -566,6 +568,9 @@ static size_t ggml_backend_meta_buffer_type_get_compute_margin_pct(ggml_backend_
-     return margin_pct == SIZE_MAX ? 0 : margin_pct;
+@@ -31,6 +32,7 @@
+ // Cache the *value*, not the getenv() pointer: the MSVC CRT returns a buffer that the next getenv()
+ // call overwrites, so a cached `const char *` can end up pointing at a different variable's value.
+ #define GGML_ENV_STR(name) ([]() -> const char * { \
++}())
+ 
+ struct ggml_backend_meta_device;
+ struct ggml_backend_meta_buffer_type;
+@@ -164,6 +166,7 @@ static void ggml_backend_meta_device_get_props(ggml_backend_dev_t dev, ggml_back
+ // chunked async-upload pipeline (`upload_backend`) engages under `-sm tensor`.  Without this the loader
+ // falls back to a pageable `read_buf` and issues a raw async H2D from anonymous memory, which the SDMA
+ // engine can read directly and fault on (ROCm 7.14, gfx1201) -- the `--load-mode none` startup fault.
++struct ggml_backend_meta_event_context {
+     std::vector<ggml_backend_event_t> simple_events;
+ };
+ 
+@@ -254,6 +257,7 @@ static bool ggml_backend_meta_device_offload_op(ggml_backend_dev_t dev, const gg
+         return false;
+     }
+     return std::all_of(meta_dev_ctx->simple_devs.begin(), meta_dev_ctx->simple_devs.end(),
++        [op](ggml_backend_dev_t simple_dev) { return ggml_backend_dev_offload_op(simple_dev, op); });
  }
  
-+static size_t ggml_backend_meta_buffer_type_get_compute_chunk_bytes(ggml_backend_buffer_type_t buft) {
-+    // Same conservative aggregation as the margin above: the one meta allocation is split across the
-+    // constituents, so use a chunk size only when every constituent agrees on one.
-     for (size_t i = 0; i < n_simple_bufts; i++) {
-         if (c == 0) {
-             return 0;
+ static bool ggml_backend_meta_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
 diff --git a/ggml/src/ggml-cuda/common-context.cuh b/ggml/src/ggml-cuda/common-context.cuh
-index 3927c4e87..ae5e14deb 100644
+index fa24cd339..74f6ada3e 100644
 --- a/ggml/src/ggml-cuda/common-context.cuh
 +++ b/ggml/src/ggml-cuda/common-context.cuh
 @@ -556,6 +556,9 @@ struct ggml_backend_cuda_context {
@@ -320,7 +326,28 @@ index 3927c4e87..ae5e14deb 100644
      int                 mwr_fold_idx     = -1;
      const ggml_cgraph * mwr_fold_graph   = nullptr;
      // The fold's two family decisions, taken by the layer that OWNS the reduction (ggml_cuda_mwr_exact()/_debug(), in
-@@ -620,6 +623,7 @@ struct ggml_backend_cuda_context {
+@@ -600,6 +603,20 @@ struct ggml_backend_cuda_context {
+     const ggml_tensor * glu_q8_1_node = nullptr;
+     // WIP STEP 4 (RDNA4 MXFP4 bit 3): the up MUL_MAT_ID fused with its Clamped-ReLU^2 chain.  Recorded at the up
+     // node, consumed by the matmul launcher, then the SCALE node skips the 5 chain nodes if the fused launch ran.
++    const ggml_tensor * nmx_up_act_up      = nullptr;
++    ggml_tensor *       nmx_up_act_out     = nullptr;
++    const ggml_tensor * nmx_up_act_s1      = nullptr;
++    float               nmx_up_act_scale   = 0.0f;
++    float               nmx_up_act_softcap = 0.0f;
++    bool                nmx_up_act_fused   = false;
++    // WIP STEP 5 bit 2: NemoChonk q|k|v projections write directly into the concat destination (the two CONCAT
++    // nodes are skipped).  Filled at the first projection node, read by the cublas / MMB exact launchers.
++    const ggml_tensor * nmx_cat_node[3] = {};
++    float *             nmx_cat_ptr[3]  = {};
++    int64_t             nmx_cat_ldc[3]  = {};
++    int                 nmx_cat_n       = 0;
++    const ggml_tensor * nmx_cat_skip1   = nullptr;
++    // GDN output norm (RMS_NORM + MUL) skipped at its node; the gate -> Q8_1 kernel computes it (ggml_cuda_gdn_norm_gate_*)
+     const ggml_tensor * gdn_norm_pending = nullptr;
+     int                 gdn_norm_gate_at = -1;   // the gate node that computes it
+     // GDN output gated norm produced by the GDN launch (ggml_cuda_gdn_ng_*): the armed request, and once a launch took
+@@ -621,6 +638,7 @@ struct ggml_backend_cuda_context {
      // pair: [5] taken, [6] declined (type, shape, expert count, a fusion, not RDNA4), [7] taken as the fused
      // {gate, up, SwiGLU} triple (GGML_CUDA_MOE_KQ_F16_GLU=0 turns that fusion off; the counter proves it ran, because
      // a bit-identical fusion is invisible to a text arm).  Host-side calls: a replayed graph adds nothing.
@@ -329,7 +356,7 @@ index 3927c4e87..ae5e14deb 100644
      std::vector<q8_1_cache_entry> q8_1_cache;
      size_t q8_1_arena_pos = 0;
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 52e3a8100..3155c8253 100644
+index d1d55b5ee..b05395ee3 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -1,5 +1,7 @@
@@ -348,7 +375,7 @@ index 52e3a8100..3155c8253 100644
  #include "ggml-cuda/cpy-batch.cuh"
  #include "ggml-cuda/mm.cuh"
  #include "ggml-cuda/mmvf.cuh"
-@@ -1554,9 +1557,13 @@ static std::atomic<int> ggml_cuda_lock_counter;
+@@ -1559,9 +1562,13 @@ static std::atomic<int> ggml_cuda_lock_counter;
  static void ggml_cuda_async_input_flush_done(int device, cudaStream_t stream);   // GGML_CUDA_ASYNC_INPUT_LAZY_DONE, below
  
  ggml_backend_cuda_context::~ggml_backend_cuda_context() {
@@ -362,7 +389,7 @@ index 52e3a8100..3155c8253 100644
      ggml_cuda_slab_log_stats(device, "context-exit");
  
      if (q8_1_arena != nullptr) {
-@@ -1598,6 +1605,10 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+@@ -1603,6 +1610,10 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
          }
      }
          // the routed-expert k-quant GEMM census (GGML_CUDA_MOE_KQ_CENSUS=1): see moe_kq_census in common.cuh
@@ -373,7 +400,7 @@ index 52e3a8100..3155c8253 100644
      h2d_stage_free();
  
      for (int i = 0; i < GGML_CUDA_MAX_STREAMS; ++i) {
-@@ -1816,6 +1827,7 @@ static void ggml_cuda_async_input_drain(int device);   // GGML_CUDA_ASYNC_INPUT_
+@@ -1821,6 +1832,7 @@ static void ggml_cuda_async_input_drain(int device);   // GGML_CUDA_ASYNC_INPUT_
  static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
      ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
      ggml_cuda_async_input_drain(ctx->device);   // a queued upload into this buffer must not run after it is freed
@@ -410,10 +437,10 @@ index 05081808d..5979ab7c2 100644
      // GGML_CUDA_MWR_EXACT=0: the fold's pre-r324 fma-contracted sum (the standalone kernels contract too, one knob)
      bool red_contract = false;
 diff --git a/ggml/src/ggml-cuda/mmb.cu b/ggml/src/ggml-cuda/mmb.cu
-index 808b62766..42f2109e1 100644
+index 808b62766..7b742a75b 100644
 --- a/ggml/src/ggml-cuda/mmb.cu
 +++ b/ggml/src/ggml-cuda/mmb.cu
-@@ -1,27 +1,7067 @@
+@@ -1,27 +1,7373 @@
 +#include "common-context.cuh"
 +#include "common-float.cuh"
 +#include "common.cuh"
@@ -1232,7 +1259,7 @@ index 808b62766..42f2109e1 100644
 +        arow[il/2]      = mmb_pack2(va[0], va[1]);
 +        arow[16 + il/2] = mmb_pack2(vb[0], vb[1]);
 +    }
- }
++}
 +
 +template <typename DRowFn>
 +__device__ __forceinline__ void mmb_store_tile(const v8f & acc, float * __restrict__ stg, float * __restrict__ D, uint16_t * __restrict__ Dh,
@@ -1260,7 +1287,7 @@ index 808b62766..42f2109e1 100644
 +        }
 +    }
 +    __syncthreads();
-+}
+ }
 +template <int BM, int BN, int WTM, int WTN, int WTYPE, bool TAIL, bool DBUF, bool DBUF2, typename XRowFn, typename DRowFn>
 +__device__ __forceinline__ void mmb_tile_gemm(const uint8_t * __restrict__ Wbase, const size_t wrow_bytes, const int a_rows,
 +        const uint16_t * __restrict__ Xh, const int K, XRowFn xrow, float * __restrict__ D, uint16_t * __restrict__ Dh, const bool store_f32, const int M, DRowFn drow, const int m0,
@@ -1398,7 +1425,7 @@ index 808b62766..42f2109e1 100644
 +__global__ void __launch_bounds__(BLOCK, 2)
 +mmb_bf16_exact_kernel(const uint16_t * __restrict__ W, const uint16_t * __restrict__ X,
 +                      float * __restrict__ D, uint16_t * __restrict__ Dh, const bool store_f32,
-+                      const int M, const int K, const int T) {
++                      const int M, const int K, const int T, const int64_t dld) {
 +    constexpr int BM = 64, MSTEP = BM / TM, TSTEP = BLOCK / MSTEP, BN = TSTEP * TN;
 +    constexpr int LD = BK + 8, VECS = BK / 8, ROWS_PER = BLOCK / VECS;
 +    static_assert(BK % 8 == 0 && BM % TM == 0 && MSTEP * TSTEP == BLOCK, "exact BF16 tile geometry");
@@ -1470,8 +1497,8 @@ index 808b62766..42f2109e1 100644
 +            const int t = t0 + ty + j * TSTEP;
 +            if (t < T) {
 +                const float v = acc[i][j];
-+                if (store_f32) D[(size_t) t * M + m] = v;
-+                if (Dh) Dh[(size_t) t * M + m] = mmb_f2bf(v);
++                if (store_f32) D[(size_t) t * dld + m] = v;
++                if (Dh) Dh[(size_t) t * dld + m] = mmb_f2bf(v);
 +            }
 +        }
 +    }
@@ -1804,6 +1831,92 @@ index 808b62766..42f2109e1 100644
 +    for (int jt = 0; jt < ts; ++jt) { const int idx = bs + jt; if (idx < nsmall_max) desc_small[idx] = (uint32_t)e | ((uint32_t)jt << 16); }
 +}
 +
++// WIP STEP 4b: tail-aware grouped tile descriptors for RDNA4 MXFP4.  An expert's rows are covered by
++// floor(cnt/128) full BN=128 tiles plus at most one tail tile of the smallest BN in {32,64,96,128}
++// that covers the remainder (so e.g. 160 rows = 128+32, 224 = 128+96, 192 = 128+64, 240 = 128+128).
++// The high 16 bits carry the tile's row offset within the expert in 32-row units (all BN are
++// multiples of 32); the kernel multiplies by off_unit=32.  Classes: BN128 -> desc_big, BN96 -> desc96,
++// BN64 -> desc64, BN32 -> desc_small (the existing BM=64/BN=32 kernel).
++__global__ void mmb_build_desc_tail(const int32_t * __restrict__ bounds,
++        uint32_t * __restrict__ d128, uint32_t * __restrict__ d96,
++        uint32_t * __restrict__ d64, uint32_t * __restrict__ d32,
++        const int E, const int n128_max, const int nmid_max) {
++    __shared__ int s[4][1024];
++    const int e = threadIdx.x;
++    for (int i = e; i < n128_max; i += blockDim.x) d128[i] = UINT32_MAX;
++    for (int i = e; i < nmid_max; i += blockDim.x) {
++        d96[i] = UINT32_MAX; d64[i] = UINT32_MAX; d32[i] = UINT32_MAX;
++    }
++    int n128 = 0, n96 = 0, n64 = 0, n32 = 0;
++    if (e < E) {
++        const int cnt = bounds[e + 1] - bounds[e];
++        if (cnt > 0) {
++            if (cnt <= 128) {
++                // single tile: smallest BN in {32,64,96,128} that covers the expert (BN96 wins on the
++                // 65..96 single-tile band; it is NOT used as a multi-tile tail -- see below).
++                if (cnt > 96)      { n128 = 1; }
++                else if (cnt > 64) { n96  = 1; }
++                else if (cnt > 32) { n64  = 1; }
++                else               { n32  = 1; }
++            } else {
++                n128 = cnt / 128;
++                const int rem = cnt % 128;
++                // multi-tile tails: 32/64-row tails pay off; a 96-row tail was measured slower than a
++                // padded 128 tile (224 rows dimm-bench: 128+96 3.3 % slower than 2x128).
++                if (rem > 64)      { n128 += 1; }
++                else if (rem > 32) { n64  = 1; }
++                else if (rem > 0)  { n32  = 1; }
++            }
++        }
++    }
++    s[0][e] = n128; s[1][e] = n96; s[2][e] = n64; s[3][e] = n32;
++    __syncthreads();
++    for (int c = 0; c < 4; ++c) {
++        for (int off = 1; off < 1024; off <<= 1) {
++            const int v = (e >= off) ? s[c][e - off] : 0;
++            __syncthreads();
++            s[c][e] += v;
++            __syncthreads();
++        }
++    }
++    const int b128 = s[0][e] - n128, b96 = s[1][e] - n96, b64 = s[2][e] - n64, b32 = s[3][e] - n32;
++    for (int k = 0; k < n128; ++k) {
++        const int idx = b128 + k;
++        if (idx < n128_max) d128[idx] = (uint32_t) e | ((uint32_t) (k * 4) << 16);   // 128 rows = 4 * 32 units
++    }
++    const uint32_t tail_off = (uint32_t) (n128 * 4) << 16;                            // after the full 128 tiles
++    if (n96 && b96 < nmid_max) d96[b96] = (uint32_t) e | tail_off;
++    if (n64 && b64 < nmid_max) d64[b64] = (uint32_t) e | tail_off;
++    if (n32 && b32 < nmid_max) d32[b32] = (uint32_t) e | tail_off;
++}
++
++// WIP STEP 4b diagnostic (LLAMA_NEMOCHONK_MXFP4_EXPERT_DEBUG=1, syncs per call; never a timing arm):
++// per-expert row-count distribution for this MUL_MAT_ID (bounds from the ids helper).  Buckets match
++// the grouped tile classes: <32, 32..63, 64..95, 96..127, 128..191, 192..255, >=256.
++__global__ void mmb_nmx_row_stats(const int32_t * __restrict__ bounds, const int E, unsigned long long * __restrict__ out) {
++    if (threadIdx.x != 0) return;
++    int mn = INT_MAX, mx = 0;
++    unsigned long long sum = 0;
++    for (int k = 0; k < 10; ++k) out[3 + k] = 0;
++    for (int e = 0; e < E; ++e) {
++        const int c = bounds[e + 1] - bounds[e];
++        if (c < mn) mn = c;
++        if (c > mx) mx = c;
++        sum += (unsigned long long) c;
++        if      (c < 32)  out[3] += 1;
++        else if (c < 64)  out[4] += 1;
++        else if (c < 96)  out[5] += 1;
++        else if (c < 128) out[6] += 1;
++        else if (c < 192) out[7] += 1;
++        else if (c < 256) out[8] += 1;
++        else              out[9] += 1;
++    }
++    out[0] = (unsigned long long) (mn == INT_MAX ? 0 : mn);
++    out[1] = (unsigned long long) mx;
++    out[2] = sum;
++    for (int k = 10; k < 16; ++k) out[k] = 0;
++}
++
 +static constexpr int MMB_SLOT_COUNT = 5;
 +// All state the MMB BF16-activation machinery needs for one backend context: the per-graph activation
 +// cache, the pinned producer slots, the BF16-only/copy marks and their lifetime.  It is per context
@@ -1858,6 +1971,8 @@ index 808b62766..42f2109e1 100644
 +    MMB_ACT_Q8_1_PER32 = 3,
 +    MMB_ACT_Q8_1_DS4   = 4,
 +    MMB_ACT_Q8_1_D4    = 5,
++    // WIP STEP 4b: Q8_1 per-32 activations written in expert-compact row order (row_map gathered).
++    MMB_ACT_Q8_1_PER32_COMPACT = 6,
 +};
 +struct mmb_fp8_act_entry {
 +    const ggml_tensor * root;
@@ -2016,6 +2131,12 @@ index 808b62766..42f2109e1 100644
 +    std::atomic<uint64_t> iq4xs_glu_small{0};
 +    std::atomic<uint64_t> mxfp4_gemm_big{0};
 +    std::atomic<uint64_t> mxfp4_gemm_small{0};
++    // WIP STEP 4 RDNA4 MXFP4 grouped-path census (calls / tokens / slots / experts).
++    std::atomic<uint64_t> nmx_calls{0};
++    std::atomic<uint64_t> nmx_tokens{0};
++    std::atomic<uint64_t> nmx_slots{0};
++    std::atomic<uint64_t> nmx_experts{0};
++    std::atomic<uint64_t> nmx_act_fused{0};
 +};
 +static mmb_routed_exact_census_t g_mmb_routed_exact_census[GGML_CUDA_MAX_DEVICES];
 +
@@ -2133,6 +2254,28 @@ index 808b62766..42f2109e1 100644
 +    mmb_fp8_invalidate_data(ctx, t->data, mmb_tensor_span_bytes(t));
 +}
 +
++struct mmb_step6_q8_entry {
++    const ggml_backend_cuda_context * ctx;
++    const ggml_tensor * root;
++    const void * data;
++    size_t data_bytes;
++    int K;
++    int T;
++    const uint8_t * Y;
++    const float2 * S;
++};
++struct mmb_step6_q8_buf {
++    const ggml_backend_cuda_context * ctx;
++    uint8_t * ptr;
++    size_t cap;
++};
++static std::mutex g_mmb_step6_mtx;
++static std::vector<mmb_step6_q8_entry> g_mmb_step6_q8;
++static std::vector<mmb_step6_q8_buf> g_mmb_step6_bufs;
++static std::atomic<uint64_t> g_mmb_step6_producers[GGML_CUDA_MAX_DEVICES];
++static std::atomic<uint64_t> g_mmb_step6_consumers[GGML_CUDA_MAX_DEVICES];
++static std::atomic<uint64_t> g_mmb_step6_bytes[GGML_CUDA_MAX_DEVICES];
++
 +static void mmb_fp8_release_all() {
 +    std::unordered_map<const ggml_backend_cuda_context *, std::unordered_map<int, std::vector<mmb_fp8_act_entry>>> act_local;
 +    std::unordered_map<mmb_fp8_wscale_key, mmb_fp8_wscale_val, mmb_fp8_wscale_key_hash> ws_local;
@@ -2157,6 +2300,19 @@ index 808b62766..42f2109e1 100644
 +        if (kv.second.sw) {
 +            (void) cudaSetDevice(ggml_cuda_get_physical_device(kv.first.device));
 +            (void) cudaFree(kv.second.sw);
++        }
++    }
++    // WIP STEP 6 bit 0: the cross-split Q8_1 activation buffers are raw cudaMalloc, one per context.
++    std::vector<mmb_step6_q8_buf> step6_bufs;
++    {
++        std::lock_guard<std::mutex> lk(g_mmb_step6_mtx);
++        step6_bufs.swap(g_mmb_step6_bufs);
++        g_mmb_step6_q8.clear();
++    }
++    for (const auto & b : step6_bufs) {
++        if (b.ptr) {
++            if (b.ctx != nullptr) (void) cudaSetDevice(ggml_cuda_get_physical_device(b.ctx->device));
++            (void) cudaFree(b.ptr);
 +        }
 +    }
 +    if (prev_dev >= 0) (void) cudaSetDevice(prev_dev);
@@ -3743,6 +3899,75 @@ index 808b62766..42f2109e1 100644
 +    g_mmb_fp8_act_nonempty.store(true, std::memory_order_release);
 +}
 +
++// WIP NEMOCHONK STEP 6 bit 0: cross-split hand-off of a routed-MoE activation that the up+activation
++// split produced directly as a Q8_1 activation cache (Y + float2 per-32 scales).  The F32 activation
++// is never materialised: the routed down MUL_MAT_ID in the NEXT split of the same graph consumes the
++// cache here instead of running its own quantiser kernel (mmb_q80_i8_activation).  The cache lives in
++// a per-context persistent device buffer (raw cudaMalloc, freed in mmb_fp8_release_all) because the
++// per-split pool stack releases every block at the split boundary; it is reused by every layer/ubatch
++// on the graph's stream (producer -> consumer -> next layer's producer, all stream-ordered).  The
++// registry entry only maps an activation tensor to its cache layout, so no graph tensor is modified
++// and a consumer miss aborts instead of silently quantising sample data.
++
++// Persistent per-context cache buffer for the cross-split Q8_1 hand-off (grows only when a wider
++// ubatch needs more, with the stream drained before the old buffer is freed).
++static uint8_t * mmb_step6_q8_acquire_buf(ggml_backend_cuda_context & ctx, const size_t bytes) {
++    std::lock_guard<std::mutex> lk(g_mmb_step6_mtx);
++    for (auto & b : g_mmb_step6_bufs) {
++        if (b.ctx == &ctx) {
++            if (b.cap >= bytes) return b.ptr;
++            CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
++            if (b.ptr) { (void) cudaFree(b.ptr); }
++            b.ptr = nullptr;
++            b.cap = 0;
++            uint8_t * np = nullptr;
++            if (cudaMalloc(&np, bytes) != cudaSuccess) return nullptr;
++            b.ptr = np;
++            b.cap = bytes;
++            return np;
++        }
++    }
++    uint8_t * np = nullptr;
++    if (cudaMalloc(&np, bytes) != cudaSuccess) return nullptr;
++    g_mmb_step6_bufs.push_back({ &ctx, np, bytes });
++    return np;
++}
++
++// Consume the cross-split Q8_1 cache produced for this activation tensor (if any).
++static std::pair<const uint8_t *, const float2 *> mmb_step6_q8_take(
++        ggml_backend_cuda_context & ctx, const ggml_tensor * root, const void * data,
++        const size_t data_bytes, const int K, const int T, bool * hit) {
++    *hit = false;
++    std::lock_guard<std::mutex> lk(g_mmb_step6_mtx);
++    for (size_t i = 0; i < g_mmb_step6_q8.size(); ++i) {
++        const auto & e = g_mmb_step6_q8[i];
++        if (e.ctx == &ctx && e.root == root && e.data == data && e.data_bytes == data_bytes &&
++                e.K == K && e.T == T) {
++            const uint8_t * Y = e.Y;
++            const float2 * S = e.S;
++            g_mmb_step6_q8.erase(g_mmb_step6_q8.begin() + i);
++            if (ctx.device >= 0 && ctx.device < GGML_CUDA_MAX_DEVICES) {
++                g_mmb_step6_consumers[ctx.device].fetch_add(1, std::memory_order_relaxed);
++            }
++            *hit = true;
++            return { Y, S };
++        }
++    }
++    // A miss on an activation the producer already published is a broken pairing: its F32 data
++    // was never written, so quantising it would silently read stale compute-buffer bytes.
++    const uintptr_t dlo = reinterpret_cast<uintptr_t>(data);
++    const uintptr_t dhi = (data_bytes <= UINTPTR_MAX - dlo) ? (dlo + data_bytes) : UINTPTR_MAX;
++    for (const auto & e : g_mmb_step6_q8) {
++        if (e.ctx != &ctx || e.data == nullptr) continue;
++        const uintptr_t elo = reinterpret_cast<uintptr_t>(e.data);
++        const uintptr_t ehi = (e.data_bytes <= UINTPTR_MAX - elo) ? (elo + e.data_bytes) : UINTPTR_MAX;
++        if (dlo < ehi && elo < dhi) {
++            GGML_ABORT("NemoChonk STEP6: cross-split Q8_1 activation cache miss for a published tensor");
++        }
++    }
++    return { nullptr, nullptr };
++}
++
 +static std::pair<const uint8_t *, const float *> mmb_fp8_activation(
 +        ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const int K, const int T, cudaStream_t stream) {
 +    const ggml_tensor * root = mmb_fp8_act_root(src1);
@@ -4323,7 +4548,8 @@ index 808b62766..42f2109e1 100644
 +// Scales stored coalesced as float2 S[kb64 * T + t] = {d_block0, d_block1} for BK=64 tiles.
 +__launch_bounds__(256)
 +__global__ void mmb_q80_quant_act_kernel(
-+        const float * __restrict__ X, uint8_t * __restrict__ Y, float2 * __restrict__ S, int T, int K) {
++        const float * __restrict__ X, uint8_t * __restrict__ Y, float2 * __restrict__ S, int T, int K,
++        const int32_t * __restrict__ row_map = nullptr) {
 +    const int tid = threadIdx.x;
 +    const int r_loc = tid >> 4;
 +    const int c_loc = tid & 15;
@@ -4360,11 +4586,13 @@ index 808b62766..42f2109e1 100644
 +                      | ((uint32_t)(uint8_t) q1 << 8)
 +                      | ((uint32_t)(uint8_t) q2 << 16)
 +                      | ((uint32_t)(uint8_t) q3 << 24);
-+    *reinterpret_cast<uint32_t *>(Y + (size_t) row * K + (size_t) kb64 * 64 + c_loc * 4) = pq;
++    // WIP STEP 4b: optional expert-compact row destination (row_map[orig_row] = compact row).
++    const int row_out = row_map != nullptr ? row_map[row] : row;
++    *reinterpret_cast<uint32_t *>(Y + (size_t) row_out * K + (size_t) kb64 * 64 + c_loc * 4) = pq;
 +
 +    const float d_hi = __shfl_xor(d, 8, 32);
 +    if (c_loc == 0) {
-+        S[(size_t) kb64 * T + row] = make_float2(d, d_hi);
++        S[(size_t) kb64 * T + row_out] = make_float2(d, d_hi);
 +    }
 +}
 +
@@ -4751,6 +4979,15 @@ index 808b62766..42f2109e1 100644
 +    const size_t scale_off = (x_bytes + 255u) & ~(size_t) 255u;
 +    const size_t n_pairs = (size_t) (K >> 6) * (size_t) T;
 +    const size_t total_bytes = scale_off + n_pairs * sizeof(float2);
++    {
++        // WIP STEP 6 bit 0: an activation the previous split published as Q8_1 is served here
++        // without a quantiser kernel or a per-split pool buffer.
++        bool hit_xsplit = false;
++        const auto xsplit = mmb_step6_q8_take(ctx, root, src1->data, src1_bytes, K, T, &hit_xsplit);
++        if (hit_xsplit) {
++            return xsplit;
++        }
++    }
 +    const mmb_fp8_act_slot slot = mmb_fp8_act_acquire(
 +        ctx, root, src1->data, src1_bytes, K, T, MMB_ACT_Q8_1_PER32, scale_off, total_bytes);
 +    if (slot.hit) {
@@ -5302,6 +5539,63 @@ index 808b62766..42f2109e1 100644
 +    CUDA_CHECK(cudaGetLastError());
 +    if (!slot.hit) {
 +        mmb_fp8_act_commit(ctx, root, a->data, src1_bytes, K, rows, kind, slot);
++    }
++    return true;
++}
++
++// WIP STEP 6 bit 0: activation + per-32 Q8_1 quantiser as ONE kernel writing the Q8_1 cache into
++// the persistent cross-split buffer (Y at offset 0, float2 scales after align256(rows*K)); the F32
++// activation is not materialised.  Bit-identical to ffn_act_f32_kernel followed by
++// mmb_q80_quant_act_kernel.  Publishes the layout for mmb_q80_i8_activation in the next split.
++static bool mmb_ffn_act_q8_1_xsplit_impl(ggml_backend_cuda_context & ctx, const ggml_tensor * x,
++        const float scale, const float softcap, ggml_tensor * dst) {
++    if (!x || !dst || x->data == nullptr || dst->data == nullptr) return false;
++    if (x->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) return false;
++    if (!ggml_is_contiguous(x) || !ggml_is_contiguous(dst)) return false;
++    const int64_t k = ggml_nelements(dst);
++    if (k <= 0 || ggml_nelements(x) != k) return false;
++    const int64_t K64 = dst->ne[0];
++    if (K64 <= 0 || (K64 % 64) != 0 || K64 > INT_MAX) return false;
++    const int64_t rows64 = k / K64;
++    if (rows64 <= 0 || rows64 > INT_MAX) return false;
++    const int K = (int) K64;
++    const int rows = (int) rows64;
++    const size_t x_bytes = (size_t) rows * (size_t) K;
++    const size_t scale_off = (x_bytes + 255u) & ~(size_t) 255u;
++    const size_t n_pairs = (size_t) (K >> 6) * (size_t) rows;
++    const size_t total_bytes = scale_off + n_pairs * sizeof(float2);
++
++    uint8_t * base = mmb_step6_q8_acquire_buf(ctx, total_bytes);
++    if (base == nullptr) return false;
++    uint8_t * Y = base;
++    float2 *  S = reinterpret_cast<float2 *>(base + scale_off);
++    cudaStream_t stream = ctx.stream();
++    const dim3 grid(K >> 6, (rows + 7) / 8);
++    mmb_ffn_act_q8_1_kernel<false><<<grid, 256, 0, stream>>>((const float *) x->data, scale, softcap,
++        nullptr, Y, (uint2 *) S, rows, K, /*write_dst=*/false);
++    CUDA_CHECK(cudaGetLastError());
++
++    const ggml_tensor * root = mmb_fp8_act_root(dst);
++    const size_t data_bytes = (size_t) rows * (size_t) K * sizeof(float);
++    {
++        std::lock_guard<std::mutex> lk(g_mmb_step6_mtx);
++        for (auto & e : g_mmb_step6_q8) {
++            if (e.ctx == &ctx && e.root == root && e.data == dst->data && e.data_bytes == data_bytes &&
++                    e.K == K && e.T == rows) {
++                e.Y = Y;
++                e.S = S;
++                if (ctx.device >= 0 && ctx.device < GGML_CUDA_MAX_DEVICES) {
++                    g_mmb_step6_producers[ctx.device].fetch_add(1, std::memory_order_relaxed);
++                    g_mmb_step6_bytes[ctx.device].fetch_add((uint64_t) total_bytes, std::memory_order_relaxed);
++                }
++                return true;
++            }
++        }
++        g_mmb_step6_q8.push_back({ &ctx, root, dst->data, data_bytes, K, rows, Y, S });
++    }
++    if (ctx.device >= 0 && ctx.device < GGML_CUDA_MAX_DEVICES) {
++        g_mmb_step6_producers[ctx.device].fetch_add(1, std::memory_order_relaxed);
++        g_mmb_step6_bytes[ctx.device].fetch_add((uint64_t) total_bytes, std::memory_order_relaxed);
 +    }
 +    return true;
 +}
@@ -6198,7 +6492,7 @@ index 808b62766..42f2109e1 100644
 +            a_dst[4 * g + il]  = make_uint2(mmb_iq3s_apply_signs(g1, sgn, 0), mmb_iq3s_apply_signs(g2, sgn, 4));
 +        }
 +    }
- }
++}
 +#endif
 +
 +// Exact per-32 Q8_1 x IQ3_S RDNA4 INT8-WMMA dense GEMM (BK=64 = 1/4 of 110B block_iq3_s, LD=72).
@@ -6573,7 +6867,7 @@ index 808b62766..42f2109e1 100644
 +// only these exact types; every other weight type keeps the stock routed MMQ path.  The descriptor
 +// layout is the MMB routed (expert, token-tile) one: big BN=128 / small BN=32 tiles.
 +
-+template <int BM, int BN, int WTYPE>
++template <int BM, int BN, int WTYPE, bool ACT = false>
 +__launch_bounds__(256, 2)
 +__global__ void mmb_routed_exact_gemm_kernel(
 +        const uint8_t  * __restrict__ W, const size_t expert_bytes,
@@ -6581,9 +6875,11 @@ index 808b62766..42f2109e1 100644
 +        const int32_t  * __restrict__ ids_src, const int32_t * __restrict__ ids_dst,
 +        const int32_t  * __restrict__ bounds, const uint32_t * __restrict__ desc,
 +        float * __restrict__ D, uint16_t * __restrict__ Dh, const bool store_f32,
-+        const uint8_t  * __restrict__ W_arena = nullptr, const int32_t * __restrict__ prs = nullptr, const int prs_slots = 0) {
++        const uint8_t  * __restrict__ W_arena = nullptr, const int32_t * __restrict__ prs = nullptr, const int prs_slots = 0,
++        const float act_scale = 0.0f, const float act_softcap = 0.0f, const int off_unit = 0,
++        const bool compact_x = false) {
 +#if defined(RDNA4) || defined(RDNA3)
-+    static_assert((BM == 128 && BN == 128) || (BM == 64 && BN == 64) || (BM == 64 && BN == 32), "supported routed exact tile geometries");
++    static_assert((BM == 128 && (BN == 128 || BN == 96 || BN == 64 || BN == 32)) || (BM == 64 && BN == 32), "supported routed exact tile geometries");
 +    static_assert(WTYPE == 0 || WTYPE == 1 || WTYPE == 2, "supported routed exact weight types");
 +    constexpr int BK = 64, LD = BK + 8;
 +    constexpr int WN_COLS = BN / 2;
@@ -6601,7 +6897,9 @@ index 808b62766..42f2109e1 100644
 +    const uint32_t dsc = desc[blockIdx.y];
 +    if (dsc == UINT32_MAX) return;   // uniform across the block
 +    const int e = dsc & 0xffff, jt = dsc >> 16;
-+    const int r0 = bounds[e] + jt * BN;
++    // WIP STEP 4b: tail-aware descriptors carry the row offset in 32-row units (off_unit == 32);
++    // every older caller leaves off_unit == 0 and keeps the original jt * BN addressing.
++    const int r0 = bounds[e] + jt * (off_unit > 0 ? off_unit : BN);
 +    const int cnt = min(bounds[e + 1] - r0, BN);
 +    if (cnt <= 0) return;
 +    const int m0 = blockIdx.x * BM;
@@ -6621,7 +6919,7 @@ index 808b62766..42f2109e1 100644
 +    const size_t w_row_bytes = WTYPE == 0 ? (size_t)(K / 32) * 18u
 +                            : WTYPE == 1 ? (size_t)(K / 256) * 136u
 +                                         : (size_t)(K / 32) * 17u;
-+    const int src_row = valid_x ? ids_src[r0 + r] : 0;
++    const int src_row = valid_x ? (compact_x ? (r0 + r) : ids_src[r0 + r]) : 0;
 +
 +    v8f acc[2][TN];
 +#pragma unroll
@@ -6813,7 +7111,12 @@ index 808b62766..42f2109e1 100644
 +                    for (int e = 0; e < 8; ++e) {
 +                        const int m = mb + MMB_I8_ACC_M(e, hi);
 +                        if (m < M) {
-+                            const float v = acc[im][in][e];
++                            float v = acc[im][in][e];
++                            if constexpr (ACT) {
++                                const float t = tanhf(act_scale * v) * act_softcap;
++                                const float r = fmaxf(t, 0.0f);
++                                v = r * r;
++                            }
 +                            if (store_f32) D[(size_t)dr * (size_t)M + m] = v;
 +                            if (Dh) Dh[(size_t)dr * (size_t)M + m] = mmb_f2bf(v);
 +                        }
@@ -7063,19 +7366,49 @@ index 808b62766..42f2109e1 100644
 +#endif
 +}
 +
++static void mmb_routed_exact_gemm_launch(const ggml_tensor * w, cudaStream_t stream,
 +        const uint8_t * W, const size_t eb, const uint8_t * X, const float2 * Sx,
 +        const int32_t * ids_src, const int32_t * ids_dst, const int32_t * bounds,
 +        const uint32_t * desc_big, const uint32_t * desc_small, float * D, uint16_t * Dh, const bool store_f32,
++        const uint8_t * W_arena = nullptr, const int32_t * prs = nullptr, const int prs_slots = 0,
++        const bool act = false, const float act_scale = 0.0f, const float act_softcap = 0.0f,
++        const uint32_t * desc96 = nullptr, const uint32_t * desc64 = nullptr, const uint32_t * desc32 = nullptr,
++        const bool tail = false, const int nmid_max = 0, const bool compact_x = false) {
 +    dim3 gbig((M + 127) / 128, nbig_max), gsmall((M + 63) / 64, nsmall_max);
 +        if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
 +            g_mmb_routed_exact_census[dev].iq4nl_gemm_big.fetch_add(1, std::memory_order_relaxed);
 +            g_mmb_routed_exact_census[dev].iq4nl_gemm_small.fetch_add(1, std::memory_order_relaxed);
++        }
++        if (tail) {
++            // WIP STEP 4b: BN=128 full tiles + BN=96 single-tile / BN=64 / BN=32 tails (all BM=128).
++            const dim3 gmid((M + 127) / 128, nmid_max);
++            const uint32_t * const d96 = desc96 != nullptr ? desc96 : desc_small;
++            const uint32_t * const d64 = desc64 != nullptr ? desc64 : desc_small;
++            const uint32_t * const d32 = desc32 != nullptr ? desc32 : desc_small;
++            if (act) {
++                mmb_routed_exact_gemm_kernel<128, 128, 2, true><<<gbig, 256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, act_scale, act_softcap, 32, compact_x);
++                mmb_routed_exact_gemm_kernel<128,  96, 2, true><<<gmid, 256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, d96,     D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, act_scale, act_softcap, 32, compact_x);
++                mmb_routed_exact_gemm_kernel<128,  64, 2, true><<<gmid, 256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, d64,     D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, act_scale, act_softcap, 32, compact_x);
++                mmb_routed_exact_gemm_kernel<128,  32, 2, true><<<gmid, 256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, d32,     D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, act_scale, act_softcap, 32, compact_x);
++            } else {
++                mmb_routed_exact_gemm_kernel<128, 128, 2><<<gbig, 256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, 0.0f, 0.0f, 32, compact_x);
++                mmb_routed_exact_gemm_kernel<128,  96, 2><<<gmid, 256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, d96,     D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, 0.0f, 0.0f, 32, compact_x);
++                mmb_routed_exact_gemm_kernel<128,  64, 2><<<gmid, 256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, d64,     D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, 0.0f, 0.0f, 32, compact_x);
++                mmb_routed_exact_gemm_kernel<128,  32, 2><<<gmid, 256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, d32,     D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, 0.0f, 0.0f, 32, compact_x);
++            }
++        } else if (act) {
++            mmb_routed_exact_gemm_kernel<128, 128, 2, true><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, act_scale, act_softcap, 0, compact_x);
++            mmb_routed_exact_gemm_kernel< 64,  32, 2, true><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, act_scale, act_softcap, 0, compact_x);
++        } else {
++            mmb_routed_exact_gemm_kernel<128, 128, 2><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, 0.0f, 0.0f, 0, compact_x);
++            mmb_routed_exact_gemm_kernel< 64,  32, 2><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, 0.0f, 0.0f, 0, compact_x);
 +        }
 +        if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
 +            g_mmb_routed_exact_census[dev].iq4xs_gemm_big.fetch_add(1, std::memory_order_relaxed);
 +            g_mmb_routed_exact_census[dev].iq4xs_gemm_small.fetch_add(1, std::memory_order_relaxed);
 +        }
 +    CUDA_CHECK(cudaGetLastError());
++}
 +
 +        const uint8_t * Wg, const uint8_t * Wu, const size_t eb, const uint8_t * X, const float2 * Sx,
 +        const int32_t * ids_src, const int32_t * ids_dst, const int32_t * bounds,
@@ -7228,7 +7561,7 @@ index 808b62766..42f2109e1 100644
 +    // TODO(S12): the routed/GLU thresholds, `tall_mode`, `tiny_m*`, `f32split_*` and `cache_max` are
 +    // still the gfx1151 values on every arch.  Give RDNA4 its own once they are measured per arch.
 +    return c;
-+}
+ }
 +
  static const mmb_arch_cfg & mmb_cfg() {
      /* Key the per-arch config to the cc of the device the kernel runs on, not the primary:
@@ -7481,7 +7814,7 @@ index 808b62766..42f2109e1 100644
  }
  int mmb_min_t() { return mmb_policy<int>([](int d) { const char * e = getenv("GGML_CUDA_MMB_MIN_T"); return e ? atoi(e) : mmb_cfg_for_device(d).min_t; }); }
  // F32 dense weights: historically DEFAULT OFF (the 2026-09-19 session-4 note); SUPERSEDED by the
-@@ -49,31 +7089,742 @@ int mmb_min_t() { return mmb_policy<int>([](int d) { const char * e = getenv("GG
+@@ -49,31 +7395,775 @@ int mmb_min_t() { return mmb_policy<int>([](int d) { const char * e = getenv("GG
  //
  // Modes: 0 = off (all rocBLAS), 1 = shape-aware (default), 2 = every F32 GEMM through MMB (the
  // pre-2026-09-19 behaviour, kept for A/B).
@@ -7762,6 +8095,17 @@ index 808b62766..42f2109e1 100644
 +#endif
 +}
 +
++// WIP STEP 6 bit 0: routed activation + cross-split Q8_1 cache producer (see mmb_ffn_act_q8_1_xsplit_impl).
++bool ggml_cuda_mmb_ffn_act_q8_1_xsplit(ggml_backend_cuda_context & ctx, const ggml_tensor * x,
++        const float scale, const float softcap, ggml_tensor * dst) {
++#if defined(GGML_USE_HIP)
++    return mmb_ffn_act_q8_1_xsplit_impl(ctx, x, scale, softcap, dst);
++#else
++    GGML_UNUSED(ctx); GGML_UNUSED(x); GGML_UNUSED(scale); GGML_UNUSED(softcap); GGML_UNUSED(dst);
++    return false;
++#endif
++}
++
 +const uint16_t * ggml_cuda_mmb_cache_lookup(const ggml_tensor * t) {
 +    const ggml_tensor * root = mmb_root(t);
 +    for (auto & e : mmb_state().slots) if (e.buf && e.root == root && e.data == t->data) return e.buf->get();
@@ -7871,11 +8215,11 @@ index 808b62766..42f2109e1 100644
 +    g_mmb_shadow.clear();
 +    g_mmb_shadow_pair.clear();
 +    g_mmb_shadow_bytes = 0;
-+}
+ }
 +uint16_t * ggml_cuda_mmb_cache_reserve(ggml_backend_cuda_context & ctx, const ggml_tensor * t, size_t n) {
 +    if (!mmb_enabled() || ggml_nrows(t) < mmb_min_t()) return nullptr;
 +    return ggml_cuda_mmb_slot_reserve(ctx, 0, t, n);
- }
++}
 +
 +// The qwen4exp HC down/inject "tall-M" tile (IQ4_NL, small M, long K) -- a model-specific path, not
 +// the generic dense GEMM, so it survives mmb_dense_flag() (see the note at that flag).
@@ -7975,11 +8319,22 @@ index 808b62766..42f2109e1 100644
  }
 +
  bool ggml_cuda_mmb_supported_mmid(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst) {
-+    if (!mmb_enabled() || !mmb_routed_flag() || !src0 || !src1 || !ids || !dst) return false;
-+    const bool wtype = mmb_wtype_ok(src0->type);
-+    if (!wtype || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32) return false;
++    if (!mmb_enabled() || !src0 || !src1 || !ids || !dst) return false;
 +    const int dev = ggml_cuda_get_device();
 +    const int cc = (dev >= 0 && dev < ggml_cuda_info().device_count) ? ggml_cuda_info().devices[dev].cc : 0;
++    // WIP STEP 4: default-off RDNA4 MXFP4 grouped exact path.  It bypasses the RDNA3-only routed
++    // predicate and the RDNA4 `mmb_routed_flag()=0` default, without changing any other type/arch.
++    const bool nmx_rdna4 = (ggml_cuda_nemochonk_mxfp4_expert_mode() & 1) != 0 &&
++        GGML_CUDA_CC_IS_RDNA4(cc) && src0->type == GGML_TYPE_MXFP4;
++    if (!nmx_rdna4) {
++        if (!mmb_routed_flag() || !mmb_wtype_ok(src0->type)) return false;
++        if (!GGML_CUDA_CC_IS_RDNA3(cc)) return false;
++        // The routed MMB path serves ONLY the exact per-32 INT8-WMMA types (IQ4_NL / IQ4_XS / MXFP4) on
++        // RDNA3/RDNA3_5.  Every other weight type keeps the stock routed MMQ path; the old divergent
++        // BF16-dequantising routed tile was removed once the exact path replaced it (r604, TODO #474).
++        if (src0->type != GGML_TYPE_IQ4_NL && src0->type != GGML_TYPE_IQ4_XS && src0->type != GGML_TYPE_MXFP4) return false;
++    }
++    if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32) return false;
 +    if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) return false;
 +    const int64_t K = src0->ne[0], M = src0->ne[1], E = src0->ne[2];
 +    if (src0->ne[3] != 1 || K % 64 != 0 || E < 1 || E > 1024) return false;
@@ -7989,7 +8344,8 @@ index 808b62766..42f2109e1 100644
 +    if (src1->ne[1] != 1 && src1->ne[1] != n_used) return false;
 +    if (dst->ne[0] != M || dst->ne[1] != n_used || dst->ne[2] != T || dst->ne[3] != 1) return false;
 +    if (ids->nb[0] != sizeof(int32_t) || ids->ne[2] != 1 || ids->ne[3] != 1) return false;
-+    if (T < mmb_min_t() || n_used > 64 || (T * n_used) >> 16 >= 1024) return false;   // tile index must fit in 16 bits per expert
++    const int64_t t_min = nmx_rdna4 ? 64 : mmb_min_t();
++    if (T < t_min || n_used > 64 || (T * n_used) >> 16 >= 1024) return false;   // tile index must fit in 16 bits per expert
 +    return true;
  }
 +
@@ -8111,12 +8467,22 @@ index 808b62766..42f2109e1 100644
 +        const int grid_large = ((M + 63) / 64) * ((T + 127) / 128);
 +        const bool large_tile = grid_large >= 3 * (nsm > 0 ? nsm : 1);
 +        if (lg) { static unsigned cnt = 0; if (cnt++ < 80) fprintf(stderr, "MMB_BF16_EXACT %s M=%d K=%d T=%d order=gsu1 tile=%s\n", src0->name, M, K, T, large_tile ? "64x128" : "64x64"); }
++        // WIP STEP 5 bit 2: direct store into the q|k|v concat destination when the graph matcher redirected this node
++        float * D_exact = D;
++        int64_t dld_exact = M;
++        for (int k = 0; k < ctx.nmx_cat_n; ++k) {
++            if (ctx.nmx_cat_node[k] == dst) {
++                D_exact = ctx.nmx_cat_ptr[k];
++                dld_exact = ctx.nmx_cat_ldc[k];
++                break;
++            }
++        }
 +        if (large_tile) {
 +            const dim3 gex((M + 63) / 64, (T + 127) / 128);
-+            mmb_bf16_exact_kernel<8, 8, 32, 128><<<gex, 128, 0, stream>>>((const uint16_t *) W, xhp, D, Dh, store_f32, M, K, T);
++            mmb_bf16_exact_kernel<8, 8, 32, 128><<<gex, 128, 0, stream>>>((const uint16_t *) W, xhp, D_exact, Dh, store_f32, M, K, T, dld_exact);
 +        } else {
 +            const dim3 gex((M + 63) / 64, (T + 63) / 64);
-+            mmb_bf16_exact_kernel<4, 4, 32, 256><<<gex, 256, 0, stream>>>((const uint16_t *) W, xhp, D, Dh, store_f32, M, K, T);
++            mmb_bf16_exact_kernel<4, 4, 32, 256><<<gex, 256, 0, stream>>>((const uint16_t *) W, xhp, D_exact, Dh, store_f32, M, K, T, dld_exact);
 +        }
 +        CUDA_CHECK(cudaGetLastError());
 +        return;
@@ -8224,7 +8590,7 @@ index 808b62766..42f2109e1 100644
  bool ggml_cuda_mmb_active() { return mmb_enabled(); }
  // NOTE (TODO #115): there is deliberately no type-only "would MMB take this weight" predicate here.
  // A fusion that stands down for MMB must ask ggml_cuda_mmb_supported_mm()/_supported_mmid(), the
-@@ -87,3 +7838,836 @@ bool ggml_cuda_mmb_res16() { return mmb_policy<int>([](int d) { const char * e =
+@@ -87,3 +8177,954 @@ bool ggml_cuda_mmb_res16() { return mmb_policy<int>([](int d) { const char * e =
  // Validated weight layouts for hc_gate_mix_kernel: 0=IQ4_NL, 1=Q8_0, 2=BF16.
  // F16 is deliberately excluded (converting F16 -> BF16 loses 3 mantissa bits);
  // Q5_K/Q5_0 are excluded (no real-model T >= 256 KLD validation; only seen on nextn layers).
@@ -8234,15 +8600,10 @@ index 808b62766..42f2109e1 100644
 +    }
 +    const int K = (int) w->ne[0], M = (int) w->ne[1], E = (int) dst->ne[0]; const int T = (int) ggml_nrows(dst);
 +        return false;
-+    // Legacy path (!gen_ok): exact r527 BF16 cache lookup on xn.
-+    // Generalized path: prefer live F32 xn over an incidental MMB cache entry (avoiding BF16 gate
-+    // truncation in XN_BF16=true), falling back to BF16 cache for bf16_only (HC16).
 +        return false;
-+    // Lower the prefill floor to 256 only on RDNA4, where the exact INT8 path (IQ4_NL/Q8_0) is
-+    // bit-identical to the dense chain; gfx11 keeps mmb_min_t() so its BF16 kernel never replaces
-+    // stock MMQ in the [256, 512) band.
 +    mmb_fp8_invalidate_tensor(ctx, dst);
 +    cudaStream_t stream = ctx.stream();
++        const void * l1_arena, const int32_t * l1_prs, int l1_slots,
 +    mmb_fp8_invalidate_tensor(ctx, dst);
 +    cudaStream_t stream = ctx.stream();
 +    const int K = (int) src0->ne[0], M = (int) src0->ne[1], E = (int) src0->ne[2];
@@ -8253,6 +8614,50 @@ index 808b62766..42f2109e1 100644
 +    const int cc = (dev >= 0 && dev < ggml_cuda_info().device_count) ? ggml_cuda_info().devices[dev].cc : 0;
 +    const bool exact_gfx11 = GGML_CUDA_CC_IS_RDNA3(cc) &&
 +        (src0->type == GGML_TYPE_IQ4_NL || src0->type == GGML_TYPE_IQ4_XS || src0->type == GGML_TYPE_MXFP4);
++    const bool nmx_rdna4 = (ggml_cuda_nemochonk_mxfp4_expert_mode() & 1) != 0 &&
++        GGML_CUDA_CC_IS_RDNA4(cc) && src0->type == GGML_TYPE_MXFP4;
++    const bool nmx_act = act_dst != nullptr;
++    if (nmx_act && !nmx_rdna4) return;
++    if (!exact_gfx11 && !nmx_rdna4) return;
++    if (nmx_rdna4 && dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
++        auto & cr = g_mmb_routed_exact_census[dev];
++        cr.nmx_calls.fetch_add(1, std::memory_order_relaxed);
++        cr.nmx_tokens.fetch_add((uint64_t) T, std::memory_order_relaxed);
++        cr.nmx_slots.fetch_add((uint64_t) n_rows, std::memory_order_relaxed);
++        cr.nmx_experts.fetch_add((uint64_t) E, std::memory_order_relaxed);
++        if (nmx_act) cr.nmx_act_fused.fetch_add(1, std::memory_order_relaxed);
++    }
++
++    // WIP STEP 4b: compact-order activation gather for the down projection (ne11 == n_used, 1:1 source
++    // rows).  The helper writes the inverse row map, the Q8_1 quantiser writes rows in expert-compact
++    // order, and the GEMM reads contiguous compact rows instead of scattered ids_src rows.
++    const bool compact_x = nmx_rdna4 && (ggml_cuda_nemochonk_mxfp4_expert_mode() & 32) != 0 &&
++                           ne11 == n_used && ne11 > 1 && n_rows_x == n_rows;
++    mmb_fp8_act_slot compact_slot {};
++    const uint8_t * act_x = nullptr;
++    const float2 * act_sx = nullptr;
++    size_t compact_scale_off = 0;
++    // The Q8_1 activation cache is a LONG-LIVED pool block (pushed on the pool stack and released
++    // at graph yield): take it BEFORE any plain pool allocation in this scope, or the VMM pool's
++    // LIFO accounting aborts when the plain temporaries are freed below it.
++#if defined(GGML_USE_HIP)
++    if (compact_x) {
++        const ggml_tensor * root = mmb_fp8_act_root(src1);
++        const size_t src1_bytes = (size_t) n_rows_x * (size_t) K * sizeof(float);
++        const size_t x_bytes = (size_t) n_rows_x * (size_t) K;
++        compact_scale_off = (x_bytes + 255u) & ~(size_t) 255u;
++        const size_t n_pairs = (size_t) (K >> 6) * (size_t) n_rows_x;
++        const size_t total_bytes = compact_scale_off + n_pairs * sizeof(float2);
++        compact_slot = mmb_fp8_act_acquire(ctx, root, src1->data, src1_bytes, K, n_rows_x,
++            MMB_ACT_Q8_1_PER32_COMPACT, compact_scale_off, total_bytes);
++        act_x = compact_slot.base;
++        act_sx = reinterpret_cast<const float2 *>(compact_slot.base + compact_scale_off);
++    } else {
++        const auto act = mmb_q80_i8_activation(ctx, src1, K, n_rows_x, stream);
++        act_x = act.first;
++        act_sx = act.second;
++    }
++#endif
 +    ggml_cuda_pool_alloc<int32_t> ids_src1(ctx.pool(), n_rows);
 +    ggml_cuda_pool_alloc<int32_t> ids_dst(ctx.pool(), n_rows);
 +    ggml_cuda_pool_alloc<int32_t> bounds(ctx.pool(), E + 1);
@@ -8264,22 +8669,60 @@ index 808b62766..42f2109e1 100644
 +    // Pass the real destination: the helper zeroes the rows of skipped slots (id -1), which the routed
 +    // tile kernels never write (there is no expert bucket for them).  Leaving dst null left those rows
 +    // unwritten (a NaN on a skipped output row; test-backend-ops MUL_MAT_ID skip=1).
++    ggml_tensor * out_t = nmx_act ? act_dst : dst;
 +    ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec.get(), bounds.get(),
-+        E, T, n_used, ne11, BN, si1, sis1, /*write_inverse=*/false,
-+        /*dst =*/ (float *) dst->data, (int) dst->ne[0],
-+        (int64_t) (dst->nb[1] / sizeof(float)), (int64_t) (dst->nb[2] / sizeof(float)), stream);
++        E, T, n_used, ne11, BN, si1, sis1, /*write_inverse=*/compact_x,
++        /*dst =*/ (float *) out_t->data, (int) out_t->ne[0],
++        (int64_t) (out_t->nb[1] / sizeof(float)), (int64_t) (out_t->nb[2] / sizeof(float)), stream);
++#if defined(GGML_USE_HIP)
++    if (compact_x && !compact_slot.hit) {
++        const dim3 qgrid(K >> 6, (n_rows_x + 15) / 16);
++        mmb_q80_quant_act_kernel<<<qgrid, 256, 0, stream>>>((const float *) src1->data, compact_slot.base,
++            reinterpret_cast<float2 *>(compact_slot.base + compact_scale_off), n_rows_x, K, ids_src1.get());
++        CUDA_CHECK(cudaGetLastError());
++        mmb_fp8_act_commit(ctx, mmb_fp8_act_root(src1), src1->data,
++            (size_t) n_rows_x * (size_t) K * sizeof(float), K, n_rows_x,
++            MMB_ACT_Q8_1_PER32_COMPACT, compact_slot);
++    }
++#endif
 +    const int BN_SMALL = 32;
 +    const int THRESH = mmb_routed_thresh();
 +    const int nbig_max   = n_rows / BN + E + 1;
 +    const int nsmall_max = E * ((THRESH + BN_SMALL - 1) / BN_SMALL) + 1;
++    // WIP STEP 4b: flexible tail-aware tiling is the default for the bit-0 grouped path; bit 4 (16)
++    // selects the old fixed BN=128/32 tiling as the A/B control.
++    const bool tail_tiles = nmx_rdna4 && (ggml_cuda_nemochonk_mxfp4_expert_mode() & 16) == 0;
++    const int nmid_max = E + 1;
 +    ggml_cuda_pool_alloc<uint32_t> desc_big(ctx.pool(), nbig_max);
-+    ggml_cuda_pool_alloc<uint32_t> desc_small(ctx.pool(), nsmall_max);
-+    mmb_build_desc2<<<1, 1024, 0, stream>>>(bounds.get(), desc_big.get(), desc_small.get(), E, nbig_max, nsmall_max, BN, BN_SMALL, THRESH);
++    ggml_cuda_pool_alloc<uint32_t> desc_small(ctx.pool(), tail_tiles ? nmid_max : nsmall_max);
++    ggml_cuda_pool_alloc<uint32_t> desc96(ctx.pool(), tail_tiles ? nmid_max : 1);
++    ggml_cuda_pool_alloc<uint32_t> desc64(ctx.pool(), tail_tiles ? nmid_max : 1);
++    if (tail_tiles) {
++        mmb_build_desc_tail<<<1, 1024, 0, stream>>>(bounds.get(), desc_big.get(), desc96.get(), desc64.get(), desc_small.get(), E, nbig_max, nmid_max);
++    } else {
++        mmb_build_desc2<<<1, 1024, 0, stream>>>(bounds.get(), desc_big.get(), desc_small.get(), E, nbig_max, nsmall_max, BN, BN_SMALL, THRESH);
++    }
++    if (ggml_cuda_nemochonk_mxfp4_expert_debug()) {
++        ggml_cuda_pool_alloc<unsigned long long> stats(ctx.pool(), 16);
++        cudaMemsetAsync(stats.get(), 0, 16 * sizeof(unsigned long long), stream);
++        mmb_nmx_row_stats<<<1, 32, 0, stream>>>(bounds.get(), E, stats.get());
++        unsigned long long h[16];
++        cudaMemcpyAsync(h, stats.get(), 16 * sizeof(unsigned long long), cudaMemcpyDeviceToHost, stream);
++        cudaStreamSynchronize(stream);
++        fprintf(stderr, "NMX_ROWS M=%d K=%d T=%d n_rows=%d E=%d min=%llu max=%llu avg=%.2f "
++                "buckets[<32,32-63,64-95,96-127,128-191,192-255,>=256]=%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
++                M, K, T, n_rows, E, h[0], h[1], E ? (double) h[2] / (double) E : 0.0,
++                h[3], h[4], h[5], h[6], h[7], h[8], h[9]);
++    }
 +
-+    uint16_t * Dh = (mmb_down16_flag() && ggml_cuda_mmb_is_bf16_only(dst)) ? (uint16_t *) dst->data : nullptr;
++    const uint8_t * W = (const uint8_t *) src0->data; float * D = (float *) out_t->data; const size_t eb = (size_t) src0->nb[2];
++    uint16_t * Dh = (!nmx_act && mmb_down16_flag() && ggml_cuda_mmb_is_bf16_only(dst)) ? (uint16_t *) dst->data : nullptr;
 +    const bool store_f32 = Dh == nullptr;
 +    if (Dh) { static unsigned hits = 0; if (mmb_dbg() && hits++ < 2) fprintf(stderr, "MMB_DOWN16 routed down BF16 in place: M=%d K=%d rows=%d\n", M, K, n_rows); }
 +#if defined(GGML_USE_HIP)
++    mmb_routed_exact_gemm_launch(src0, stream, W, eb, act_x, act_sx, ids_src1.get(), ids_dst.get(), bounds.get(),
++        (const uint8_t *) l1_arena, l1_prs, l1_slots, nmx_act, act_scale, act_softcap,
++        desc96.get(), desc64.get(), desc_small.get(), tail_tiles, nmid_max, compact_x);
 +    CUDA_CHECK(cudaGetLastError());
 +bool ggml_cuda_mmb_supported_glu(const ggml_tensor * gw, const ggml_tensor * uw, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * glu) {
 +    if (!mmb_enabled() || !mmb_routed_flag() || !mmb_glu() || !gw || !uw || !src1 || !ids || !glu) return false;
@@ -8821,6 +9264,28 @@ index 808b62766..42f2109e1 100644
 +void ggml_cuda_mmb_fp8_log_census(int device) {
 +#if defined(GGML_USE_HIP)
 +    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) return;
++    if (ggml_cuda_nemochonk_step6_census()) {
++        const uint64_t sp = g_mmb_step6_producers[device].exchange(0, std::memory_order_relaxed);
++        const uint64_t sc = g_mmb_step6_consumers[device].exchange(0, std::memory_order_relaxed);
++        const uint64_t sb = g_mmb_step6_bytes[device].exchange(0, std::memory_order_relaxed);
++        size_t pending = 0, buf_mib = 0;
++        {
++            std::lock_guard<std::mutex> lk(g_mmb_step6_mtx);
++            for (const auto & e : g_mmb_step6_q8) {
++                if (e.ctx != nullptr && e.ctx->device == device) pending++;
++            }
++            for (const auto & b : g_mmb_step6_bufs) {
++                if (b.ctx != nullptr && b.ctx->device == device) buf_mib += b.cap;
++            }
++        }
++        if (sp > 0 || sc > 0) {
++            fprintf(stderr,
++                    "NEMOCHONK_STEP6_CENSUS dev=%d mode=%d act_q8_xsplit=1 producers=%llu consumers=%llu "
++                    "pending=%zu written=%.1f MiB buf=%.1f MiB (quantiser kernels skipped=%llu)\n",
++                    device, ggml_cuda_nemochonk_step6_mode(), (unsigned long long) sp, (unsigned long long) sc,
++                    pending, (double) sb / 1048576.0, (double) buf_mib / 1048576.0, (unsigned long long) sc);
++        }
++    }
 +    auto & c = g_mmb_fp8_census[device];
 +    const uint64_t dq4 = c.dense_q4k.exchange(0, std::memory_order_relaxed);
 +    const uint64_t dq5 = c.dense_q5k.exchange(0, std::memory_order_relaxed);
@@ -8893,7 +9358,26 @@ index 808b62766..42f2109e1 100644
 +        const uint64_t ix_ps = cr.iq4xs_glu_small.exchange(0, std::memory_order_relaxed);
 +        const uint64_t mx_gb = cr.mxfp4_gemm_big.exchange(0, std::memory_order_relaxed);
 +        const uint64_t mx_gs = cr.mxfp4_gemm_small.exchange(0, std::memory_order_relaxed);
++        const uint64_t nmx_calls = cr.nmx_calls.exchange(0, std::memory_order_relaxed);
++        const uint64_t nmx_tokens = cr.nmx_tokens.exchange(0, std::memory_order_relaxed);
++        const uint64_t nmx_slots = cr.nmx_slots.exchange(0, std::memory_order_relaxed);
++        const uint64_t nmx_experts = cr.nmx_experts.exchange(0, std::memory_order_relaxed);
++        const uint64_t nmx_act_fused = cr.nmx_act_fused.exchange(0, std::memory_order_relaxed);
 +        const uint64_t rtot = in_gb + in_gs + in_pb + in_ps + ix_gb + ix_gs + ix_pb + ix_ps + mx_gb + mx_gs;
++        if (nmx_calls > 0 && ggml_cuda_nemochonk_mxfp4_expert_census()) {
++            fprintf(stderr,
++                    "NEMOCHONK_MXFP4_EXPERT_CENSUS dev=%d mode=%d path=exact_int8_wmma "
++                    "weights=mxfp4_packed_lds_int8 act=q8_1_per32 calls=%llu tokens=%llu slots=%llu "
++                    "experts=%llu avg_rows_per_expert=%.2f big_launches=%llu small_launches=%llu "
++                    "act_fused=%llu tiling=%s\n",
++                    device, ggml_cuda_nemochonk_mxfp4_expert_mode(),
++                    (unsigned long long) nmx_calls, (unsigned long long) nmx_tokens,
++                    (unsigned long long) nmx_slots, (unsigned long long) nmx_experts,
++                    nmx_experts ? (double) nmx_slots / (double) nmx_experts : 0.0,
++                    (unsigned long long) mx_gb, (unsigned long long) mx_gs,
++                    (unsigned long long) nmx_act_fused,
++                    (ggml_cuda_nemochonk_mxfp4_expert_mode() & 16) ? "fixed_128_32" : "tail_32_64_96_128");
++        }
 +        if (rtot > 0 && mmb_dbg()) {
 +            fprintf(stderr,
 +                    "MMB_ROUTED_EXACT_CENSUS dev=%d exact_per32=1 launches=%llu "
@@ -9062,13 +9546,76 @@ index 808b62766..42f2109e1 100644
 +#endif
 +}
 diff --git a/ggml/src/ggml-cuda/mmb.cuh b/ggml/src/ggml-cuda/mmb.cuh
-index 396a27b64..d5f99972a 100644
+index 396a27b64..18f9490a8 100644
 --- a/ggml/src/ggml-cuda/mmb.cuh
 +++ b/ggml/src/ggml-cuda/mmb.cuh
-@@ -1,9 +1,20 @@
+@@ -1,9 +1,84 @@
 +#pragma once
 +#include "common-context.cuh"
 +#include "common.cuh"
++
++// RDNA4 MXFP4 grouped exact routed-expert path (default ON; GGML_CUDA_MMB_ROUTED_RDNA4=0
++// restores stock routed MMQ on RDNA4).  The path uses tail-aware grouped tiling:
++// BN=128 full tiles, a BN=96 single-tile band (65..96 rows), and BN=64/32 tails.
++inline bool ggml_cuda_nemochonk_env_on(const char * name) {
++    const char * e = getenv(name);
++    return e == nullptr || e[0] == '\0' || atoi(e) != 0;
++}
++inline int ggml_cuda_nemochonk_mxfp4_expert_mode() {
++    static const int mode = [] {
++        return ggml_cuda_nemochonk_env_on("GGML_CUDA_MMB_ROUTED_RDNA4") ? 1 : 0;
++    }();
++    return mode;
++}
++inline bool ggml_cuda_nemochonk_mxfp4_expert_debug() {
++    static const bool on = [] {
++        const char * e = getenv("LLAMA_NEMOCHONK_MXFP4_EXPERT_DEBUG");
++        return e != nullptr && e[0] != '\0' && atoi(e) != 0;
++    }();
++    return on;
++}
++inline bool ggml_cuda_nemochonk_mxfp4_expert_census() {
++    static const bool on = [] {
++        const char * e = getenv("LLAMA_NEMOCHONK_MXFP4_EXPERT_CENSUS");
++        return e != nullptr && e[0] != '\0' && atoi(e) != 0;
++    }();
++    return on;
++}
++// NemoChonk prefill fusion kill switches.  Every bit is ON by default and a bit is cleared by
++// its named FEATURE=0 environment variable.  Bit meanings follow the campaign overview:
++//   1 xsplit Q8_1 activation cache, 2 indexer mask skip, 4 GDN front 128-thread fold,
++//   8 prefill hc read/write+RMS_NORM+BF16 src1, 16/32 indexer filter K-tile bound + half2 pre-dequant,
++//   64 split-after-down prefetch, 128 narrow RDNA4 rms_norm, 256 BV=32 GDN scan,
++//   512 prefill GDN tail fusion, 1024 KKT K LDS staging, 2048 FFN-act BF16 producer,
++//   4096 fused GDN conv + front.
++inline int ggml_cuda_nemochonk_step6_mode() {
++    static const int mode = [] {
++        int m = 0;
++        if (ggml_cuda_nemochonk_env_on("GGML_CUDA_MMB_ACT_Q8_XSPLIT"))          m |= 1;
++        if (ggml_cuda_nemochonk_env_on("LLAMA_NEMOCHONK_INDEXER_MASK_SKIP"))   m |= 2;
++        if (ggml_cuda_nemochonk_env_on("GGML_CUDA_GDN_FRONT_128T"))           m |= 4;
++        if (ggml_cuda_nemochonk_env_on("GGML_CUDA_FUSE_HC_PREFILL_NORM"))     m |= 8;
++        if (ggml_cuda_nemochonk_env_on("LLAMA_NEMOCHONK_INDEXER_FILTER_OPT")) m |= 16 | 32;
++        if (ggml_cuda_nemochonk_env_on("GGML_SCHED_SPLIT_AFTER_DOWN"))        m |= 64;
++        if (ggml_cuda_nemochonk_env_on("GGML_CUDA_RMS_NORM_NARROW"))          m |= 128;
++        if (ggml_cuda_nemochonk_env_on("GGML_CUDA_GDN_SCAN_BV32"))            m |= 256;
++        if (ggml_cuda_nemochonk_env_on("GGML_CUDA_GDN_TAIL_PREFILL"))         m |= 512;
++        if (ggml_cuda_nemochonk_env_on("GGML_CUDA_GDN_KKT_STAGE_K"))          m |= 1024;
++        if (ggml_cuda_nemochonk_env_on("GGML_CUDA_FFN_ACT_BF16_PRODUCER"))    m |= 2048;
++        if (ggml_cuda_nemochonk_env_on("GGML_CUDA_GDN_CONV_FRONT_FUSE"))      m |= 4096;
++        return m;
++    }();
++    return mode;
++}
++inline bool ggml_cuda_nemochonk_step6_census() {
++    static const bool on = [] {
++        const char * e = getenv("LLAMA_NEMOCHONK_STEP6_CENSUS");
++        return e != nullptr && e[0] != '\0' && atoi(e) != 0;
++    }();
++    return on;
++}
++bool ggml_cuda_mmb_ffn_act_q8_1_xsplit(ggml_backend_cuda_context & ctx, const ggml_tensor * x,
++                                       float scale, float softcap, ggml_tensor * dst);
 +// MMB: dequant-to-BF16 WMMA GEMM path for IQ4_NL weights on gfx1151 (RDNA3.5). Env-gated: LLAMA_MMB=1, LLAMA_MMB_MIN_T (default 512).
 +bool ggml_cuda_mmb_supported_mm  (const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int device = -1, bool capturing = false);
  bool ggml_cuda_mmb_supported_mmid(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst);
@@ -9082,11 +9629,12 @@ index 396a27b64..d5f99972a 100644
  bool ggml_cuda_mmb_reads_bf16_act(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);
  void ggml_cuda_mul_mat_mmb   (ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 +void ggml_cuda_mul_mat_id_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
-+                              const void * l1_arena = nullptr, const int32_t * l1_prs = nullptr, int l1_slots = 0);
++                              const void * l1_arena = nullptr, const int32_t * l1_prs = nullptr, int l1_slots = 0,
++                              ggml_tensor * act_dst = nullptr, float act_scale = 0.0f, float act_softcap = 0.0f);
  void ggml_cuda_mmb_begin_graph();
  // wip/slab-transient-absorption (step 2b-2): release THIS context's activation cache and producer-slot
  // buffers at the END of a compute.  They are per-graph anyway (`ggml_cuda_mmb_begin_graph` frees the cache
-@@ -12,7 +23,18 @@ void ggml_cuda_mmb_begin_graph();
+@@ -12,7 +87,18 @@ void ggml_cuda_mmb_begin_graph();
  // prefill -> decode drop, i.e. between graphs).  The shadow weights (raw cudaMalloc) are NOT touched.
  void ggml_cuda_mmb_yield_caches(const ggml_backend_cuda_context * ctx);
  // producers that can emit a BF16 copy of an F32 output register it here; returns the BF16 buffer to fill (n elements)
@@ -9105,7 +9653,7 @@ index 396a27b64..d5f99972a 100644
  void ggml_cuda_mmb_set_active_ctx(const ggml_backend_cuda_context * ctx);
  // per-context mark lifecycle: call optimize_begin(key) at the start of graph_optimize (it clears the
  // marks when a new graph starts) and compute_done() at the end of graph_compute
-@@ -24,6 +46,9 @@ bool ggml_cuda_mmb_is_bf16_only(const ggml_tensor * t);
+@@ -24,6 +110,9 @@ bool ggml_cuda_mmb_is_bf16_only(const ggml_tensor * t);
  // "also emit a BF16 copy" mark (the F32 output stays valid); set by the graph optimizer for MMB
  // dense GEMM activations, honoured by the fused rms_norm+mul, fused sigmoid+mul and dsv4_hc_pre.
  void ggml_cuda_mmb_mark_bf16_copy(const ggml_tensor * t);
@@ -9115,7 +9663,7 @@ index 396a27b64..d5f99972a 100644
  bool ggml_cuda_mmb_active();
  // A fusion that stands down for MMB must ask ggml_cuda_mmb_supported_mm()/_supported_mmid() (the top
  // of this header), i.e. the same predicate the dispatch uses -- never a weight-type-only test (TODO
-@@ -32,4 +57,17 @@ bool ggml_cuda_mmb_active();
+@@ -32,4 +121,17 @@ bool ggml_cuda_mmb_active();
  bool ggml_cuda_mmb_down16();
  bool ggml_cuda_mmb_res16();
  bool ggml_cuda_mmb_blk16();
