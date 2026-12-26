@@ -16,6 +16,67 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261225.036 (r646) -- PR #651 integrated (blocks `0007` + `0011` + `0013`): RDNA4 router + shared-expert-down co-launch extended to Q5_0/IQ4_NL down, BF16 routers and T=1..4; release `v20-9c6a37dab-r646` prepared
+
+**Assessment (contributor PR #651, `@zhq445078388`, base r635).**  Sound, exact extension of the RDNA4
+router + shared-expert-down co-launch (PR #608).  `GGML_CUDA_ROUTER_TOPK_SHEXP_DOWN` now admits
+`Q5_0`/`IQ4_NL` down weights, `BF16` routers and `T=1..4` token columns, strictly on `n_experts == 512`
+(256-expert models remain inert); one-warp down launches (`Q5_0`, `IQ4_NL`, long-K `Q8_0`) pack 8
+logical down blocks per 256-thread block (one per warp, barrier-free `if constexpr (nwarps > 1)` body
+with a per-warp block-bounds guard) and the combined grid takes one returning pad block when
+`ggml_cuda_grid_stall_pad()` fires.  New default-ON kill switch
+`GGML_CUDA_ROUTER_TOPK_SHEXP_DOWN_EXT=0` restores `{Q8_0 down, F32 router, T==4, 512 experts}`; the
+parent `_SHEXP_DOWN=0` / `ROUTER_TOPK=0` still stand the co-launch down.  The change is bit-identical
+(same kernels, one launch): the contributor's Windows 2x R9700 shadow comparator read `down 0, router 0`
+on all four new regimes and their arms remain theirs.
+
+**Placement / adaptations.**  Based on main after the upstream worker commit `0c6b6600` (builder
+system changes pulled in; `scripts/README.md` auto-merged, record ids shifted to `.036`/`.037`).  No
+block added, renumbered or retired: block `0007` carries the `mmvq-ksplit-body.inc` `nwarps == 1`
+`tid`/barrier changes; block `0011` carries `ggml-cuda-try-fuse.cu`'s extended matcher, `mmvq.cu`'s
+type-templated co-launch kernel / 1-warp packing / check mode / pad call, and the new
+`tests/test-router-shexp-plan.cpp`; block `0013` registers the test in `tests/CMakeLists.txt` beside
+`test-moe-kq` (the r645 CMake context was adapted).  `DIAGNOSTIC.md` §7.4 gains
+`GGML_CUDA_ROUTER_TOPK_SHEXP_DOWN_EXT` and the expanded `_SHEXP_DOWN` row; numeric register row
+`r646-router-shexp-ext` (exact, base PPL 4.2916); `scripts/gate-router-topk.sh` (gate **76**) extended
+with the Q4_K_XL legacy arm (`--n-cpu-moe 42`) and a GSQ-RCO-IQ3_S BF16/IQ4_NL/T=1..4 arm
+(`--n-cpu-moe 24`); `scripts/README.md` and `MANIFESTS.md` updated; submission archived under
+`archive/work/pr-651-router-shexp-ext-r635/` (+ `RESOLUTION.md`), benchmark record
+`benchmarks/2026-12-25-pr651-router-shexp-ext.md`, `CONTRIBUTORS.md` row (`@zhq445078388`, PR #651,
+`register`), `patches/README.md` 261225.036, `INVARIANTS.md` r646.
+
+**Validation (tree `6cc48f23d5198bdef67a78c743e401f9415978cf`, derived tip `980a905a3`, release
+`v20-9c6a37dab-r646`).**  `scripts/validate-set.sh` PASS (strict 21/21 fresh-tarball apply, tree match,
+checksums/counts, closure 9 within ratchet 32, block syntax 74 within 76, rung 0 unexplained / 1 new env
+`GGML_CUDA_ROUTER_TOPK_SHEXP_DOWN_EXT`, hub churn 0, numeric register 35 rows, credit 65 handles / 237
+rows / 0 debt, Windows/header/hygiene clean); whole-set `all` build rc 0 on gfx1201 / ROCm 10.2;
+`test-router-shexp-plan` PASS (5760 admission + 120 block-partition checks) and `--falsify` RC=1;
+hardware shadow comparator (`GGML_CUDA_ROUTER_TOPK_SHEXP_CHECK=1 GGML_CUDA_DISABLE_GRAPHS=1`) `down 0,
+router 0` on both devices for GSQ-RCO-IQ3_S (MTP-3 T=1..4 and No-MTP T=1) and Q4_K_XL (MTP-3 T=1..4),
+1000 co-launched / 0 declined; extended gate **76 PASS** (Qwen3.6 256-expert inert `80343937fde1`;
+Q4_K_XL default == `EXT=0` == `SHEXP_DOWN=0` == `ROUTER_TOPK=0` `f737928faaaa`; GSQ-RCO-IQ3_S default
+== `EXT=0` == `SHEXP_DOWN=0` == `ROUTER_TOPK=0` `6f4198bf28fe`, T=4/T=1 BF16 folds, extension
+co-launch fires by default and both switches stand it down, check 0 mismatched words per device; GPU
+journal clean); `gate-prefill-logits.sh` canonical **0.000000 / 100.000 %**; Qwen3.6 `--ub 4` A/B vs
+`GGML_CUDA_ROUTER_TOPK=0` **0.000000 / 100.000 %** (base PPL 5.1495); extension reaching point
+GSQ-RCO-IQ3_S 2 devices `-sm tensor -ncmoe 24` ctx128/chunks4/ub4 vs `EXT=0` **0.000000 / 100.000 %**
+(base PPL 4.2916); `gate-spec-purity.sh --no-probe --no-four-axis` PASS (q8_0 `7faa30b876f7` + bf16
+`9fde951db8b9`, 3-device tensor); MTP Protocol A on Qwen3.6 UD-Q4_K_M 1 GPU (`-n 3000`, bf16 KV,
+`draft-mtp n3`) `none == draft-mtp` all axes R `9274 87870767ff66`, P `6827 10f14bdc5bbc`,
+C `12881 46a0796cda57`, K `2173 b99f18798b64` (identical to r603); `llama-batched-bench -npl 1,4,8`
+rc 0; coherence 4B Q8_0 `111 chars sha=7e6229b260f6` (1 GPU and 3-GPU tensor), Qwen3.6 Q8_0 3-GPU
+layer `399 chars sha=d589ad909b67`; `gate-grid-stall-pad.sh` PASS (120 `router_topk_moe` pads, pad ==
+pad0, journal clean); `check-shlib-symbols.sh` 16/16; `check-gen-docs.sh` PASS; `check-offline-tests.sh`
+PASS (4 environment-exempt, new CTest included); `check-gpu-faults.sh` clean.  Performance on 2x R9700
+GSQ-RCO-IQ3_S `-sm tensor -ncmoe 24` MTP-3 n=128: default mean **62.73** vs `SHEXP_DOWN=0` **62.10**
+t/s (**+1.0 %**, 3 interleaved reps); `llama-bench` tg128 default 56.41/56.34 vs off 55.76/56.29
+(noisy positive); Q4_K_XL MTP-3 flat within noise (31.7/31.8 vs `EXT=0` 31.9/32.0).  Cross-arch:
+gfx1100 (`fingon`) whole-set `all` build rc 0 on tree `6cc48f23...`, host plan UT PASS/falsify,
+coherence 9B `116 chars sha=0fcee4c7c9cb` default == `EXT=0`; gfx1151 (`halo`) whole-set `all` build rc
+0, host plan UT PASS/falsify, coherence 4B `111 chars sha=7e6229b260f6` default == `EXT=0` (both
+arches inert).  The contributor's Q5_0 shared-expert-down model has no local equivalent file; their
+Windows arm remains theirs and local GSQ-RCO-IQ3_S/Q4_K_XL cover IQ4_NL/Q8_0 down and BF16/F32 routers.
+
 ## 261225.035 (r645) -- container-build worker fixes: immutable tag export, superseded-build abort, held `CI_LOCK`, private validation worktree, 80G ccache, pip retries
 
 **Diagnosis (radiance, 2026-12-25).**  Container builds were taking 2h10m-2h17m and the worker was five

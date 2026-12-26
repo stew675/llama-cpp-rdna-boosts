@@ -59258,10 +59258,10 @@ index 000000000..f48dedbcf
 +}
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
 new file mode 100644
-index 000000000..25d29a917
+index 000000000..19a26b138
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
-@@ -0,0 +1,7220 @@
+@@ -0,0 +1,7232 @@
 +#include "common-context.cuh"
 +// CUDA graph fusion dispatcher: the delivery's matchers and the one-line-per-concern try-fuse
 +// arms.  Split out of ggml-cuda.cu so an upstream change to the shared graph/evaluate path
@@ -65363,58 +65363,70 @@ index 000000000..25d29a917
 +        return n_swiglu_mmq_dense;
 +    }
 +
-+    // shexp down MUL_MAT + router MUL_MAT + topk-moe: the down rows as extra blocks of the router + topk launch (RDNA4,
-+    // Q8_0 down, 4 tokens, 512 experts, F32 router; GGML_CUDA_ROUTER_TOPK_SHEXP_DOWN default on, =0 off).  The down node
-+    // runs through its own dispatch with the router launch armed; a route that does not take it launches as it does
-+    // today and the router + topk launch follows.
-+    static const bool shexp_down_on = [] { const char * e = getenv("GGML_CUDA_ROUTER_TOPK_SHEXP_DOWN"); return e == nullptr || atoi(e) != 0; }();
++    // shexp down MUL_MAT + router MUL_MAT + topk-moe: the down rows as extra blocks of the router + topk launch (RDNA4;
++    // GGML_CUDA_ROUTER_TOPK_SHEXP_DOWN default on, =0 off; GGML_CUDA_ROUTER_TOPK_SHEXP_DOWN_EXT default on, =0 legacy
++    // Q8_0 + F32 + T==4 + 512 experts only).  The down node runs through its own dispatch with the router launch armed;
++    // a route that does not take it launches as it does today and the router + topk launch follows.
++    static const bool shexp_down_on  = [] { const char * e = getenv("GGML_CUDA_ROUTER_TOPK_SHEXP_DOWN"); return e == nullptr || atoi(e) != 0; }();
++    static const bool shexp_down_ext = [] { const char * e = getenv("GGML_CUDA_ROUTER_TOPK_SHEXP_DOWN_EXT"); return e == nullptr || atoi(e) != 0; }();
 +    // the compute stream only: the router + topk outputs are written on the down node's stream
 +    if (shexp_down_on && node->op == GGML_OP_MUL_MAT && i + 2 < cgraph->n_nodes && cuda_ctx->curr_stream_no == 0 &&
 +            GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[cuda_ctx->device].cc)) {
 +        ggml_tensor * router = cgraph->nodes[i + 1];
-+        if (router->op == GGML_OP_MUL_MAT && node->src[0]->type == GGML_TYPE_Q8_0 && node->ne[1] == 4 && ggml_nrows(node) == 4 &&
-+                router->ne[1] == 4 && router->src[0]->type == GGML_TYPE_F32 && router->src[0]->ne[1] == 512) {
-+            ggml_cuda_topk_moe_match m;
-+            const int n_topk = ggml_cuda_topk_moe_match_at(cgraph, i + 2, m);
-+            bool reads_down = false;
-+            for (int j = i + 1; n_topk && j <= i + 1 + n_topk && !reads_down; ++j) {
-+                for (int k = 0; k < GGML_MAX_SRC; ++k) {
-+                    const ggml_tensor * s = cgraph->nodes[j]->src[k];
-+                    if (s != nullptr && (s == node || s->view_src == node)) {
-+                        reads_down = true;
++        if (router->op == GGML_OP_MUL_MAT) {
++            const int64_t   n_tokens    = node->ne[1];
++            const ggml_type down_type   = node->src[0]->type;
++            const ggml_type router_type = router->src[0]->type;
++            const int64_t   n_experts   = router->src[0]->ne[1];
++            const bool down_type_ok   = down_type == GGML_TYPE_Q8_0 || (shexp_down_ext && (down_type == GGML_TYPE_Q5_0 || down_type == GGML_TYPE_IQ4_NL));
++            const bool router_type_ok = router_type == GGML_TYPE_F32 || (shexp_down_ext && router_type == GGML_TYPE_BF16);
++            const bool n_tokens_ok    = shexp_down_ext ? (n_tokens >= 1 && n_tokens <= 4) : (n_tokens == 4);
++            // Gate 76 (gate-router-topk.sh) requires the co-launch to stay inert on 256-expert models.
++            const bool n_experts_ok   = n_experts == 512;
++            if (down_type_ok && n_tokens_ok && ggml_nrows(node) == n_tokens &&
++                    router->ne[1] == n_tokens && router_type_ok && n_experts_ok) {
++                ggml_cuda_topk_moe_match m;
++                const int n_topk = ggml_cuda_topk_moe_match_at(cgraph, i + 2, m);
++                bool reads_down = false;
++                for (int j = i + 1; n_topk && j <= i + 1 + n_topk && !reads_down; ++j) {
++                    for (int k = 0; k < GGML_MAX_SRC; ++k) {
++                        const ggml_tensor * s = cgraph->nodes[j]->src[k];
++                        if (s != nullptr && (s == node || s->view_src == node)) {
++                            reads_down = true;
++                        }
 +                    }
 +                }
-+            }
-+            // the down output must not overlap anything the router + topk blocks read or write in the same launch
-+            const auto overlaps = [](const ggml_tensor * a, const ggml_tensor * b) {
-+                if (a == nullptr || b == nullptr || a->data == nullptr || b->data == nullptr) {
-+                    return false;
++                // the down output must not overlap anything the router + topk blocks read or write in the same launch
++                const auto overlaps = [](const ggml_tensor * a, const ggml_tensor * b) {
++                    if (a == nullptr || b == nullptr || a->data == nullptr || b->data == nullptr) {
++                        return false;
++                    }
++                    const char * a0 = (const char *) a->data; const char * a1 = a0 + ggml_nbytes(a);
++                    const char * b0 = (const char *) b->data; const char * b1 = b0 + ggml_nbytes(b);
++                    return a0 < b1 && b0 < a1;
++                };
++                const bool overlap = n_topk && (overlaps(node, router->src[0]) || overlaps(node, router->src[1]) ||
++                                                overlaps(node, m.logits) || overlaps(node, m.weights) || overlaps(node, m.ids));
++                if (n_topk && !reads_down && !overlap && ggml_cuda_router_topk_moe_ok(*cuda_ctx, router, m.logits, m.bias, m.args) &&
++                        ggml_nrows(m.logits) == n_tokens) {
++                    ggml_cuda_router_topk_launch L;
++                    ggml_cuda_router_topk_moe_prepare(*cuda_ctx, router, m.weights, m.ids, m.denom, m.scale, m.args, L);
++                    ggml_cuda_router_shexp_arm(node, &L);
++                    const bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
++                    const bool taken = ggml_cuda_router_shexp_taken();
++                    GGML_ASSERT(ok);
++                    if (!taken) {
++                        ggml_cuda_router_topk_moe_launch(*cuda_ctx, L);
++                    }
++                    // the per-device graph threads share these counters (log only)
++                    static std::atomic<int> n_taken{0}, n_declined{0};
++                    const int nt = taken ? ++n_taken : n_taken.load();
++                    const int nd = taken ? n_declined.load() : ++n_declined;
++                    if (getenv("GGML_CUDA_ROUTER_TOPK_LOG") != nullptr && (nt + nd == 1 || nt + nd == 1000)) {
++                        fprintf(stderr, "GGML_CUDA_ROUTER_TOPK_SHEXP_DOWN: %d co-launched, %d declined by the down dispatch\n", nt, nd);
++                    }
++                    return n_topk + 1;
 +                }
-+                const char * a0 = (const char *) a->data; const char * a1 = a0 + ggml_nbytes(a);
-+                const char * b0 = (const char *) b->data; const char * b1 = b0 + ggml_nbytes(b);
-+                return a0 < b1 && b0 < a1;
-+            };
-+            const bool overlap = n_topk && (overlaps(node, router->src[0]) || overlaps(node, router->src[1]) ||
-+                                            overlaps(node, m.logits) || overlaps(node, m.weights) || overlaps(node, m.ids));
-+            if (n_topk && !reads_down && !overlap && ggml_cuda_router_topk_moe_ok(*cuda_ctx, router, m.logits, m.bias, m.args) &&
-+                    ggml_nrows(m.logits) == 4) {
-+                ggml_cuda_router_topk_launch L;
-+                ggml_cuda_router_topk_moe_prepare(*cuda_ctx, router, m.weights, m.ids, m.denom, m.scale, m.args, L);
-+                ggml_cuda_router_shexp_arm(node, &L);
-+                const bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
-+                const bool taken = ggml_cuda_router_shexp_taken();
-+                GGML_ASSERT(ok);
-+                if (!taken) {
-+                    ggml_cuda_router_topk_moe_launch(*cuda_ctx, L);
-+                }
-+                // the per-device graph threads share these counters (log only)
-+                static std::atomic<int> n_taken{0}, n_declined{0};
-+                const int nt = taken ? ++n_taken : n_taken.load();
-+                const int nd = taken ? n_declined.load() : ++n_declined;
-+                if (getenv("GGML_CUDA_ROUTER_TOPK_LOG") != nullptr && (nt + nd == 1 || nt + nd == 1000)) {
-+                    fprintf(stderr, "GGML_CUDA_ROUTER_TOPK_SHEXP_DOWN: %d co-launched, %d declined by the down dispatch\n", nt, nd);
-+                }
-+                return n_topk + 1;
 +            }
 +        }
 +    }
@@ -116651,10 +116663,10 @@ index 9bb394b78..df92a5d26 100644
 +int64_t ggml_cuda_mmvf_block_size(int64_t ncols, int cc, int warp_size);
 diff --git a/ggml/src/ggml-cuda/mmvq-ksplit-body.inc b/ggml/src/ggml-cuda/mmvq-ksplit-body.inc
 new file mode 100644
-index 000000000..f549fdbf1
+index 000000000..53f817b2f
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/mmvq-ksplit-body.inc
-@@ -0,0 +1,474 @@
+@@ -0,0 +1,476 @@
 +// The body of mul_mat_vec_q_ksplit (mmvq.cu), also the body of mul_mat_vec_q_ksplit_body for the mixed-type row
 +// concat.  It is included into both rather than having the kernel call the device function: inlined as a function,
 +// the body compiles differently in the multi-column kernels (gfx1201: fewer VGPRs, longer code), which cost 6-7 %
@@ -116680,7 +116692,7 @@ index 000000000..f549fdbf1
 +
 +    constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
 +
-+    const     int tid = warp_size*threadIdx.y + threadIdx.x;
++    const     int tid = nwarps > 1 ? warp_size*threadIdx.y + threadIdx.x : threadIdx.x;
 +#if defined(RDNA4)
 +    __shared__ uint32_t iq3s_grid_sh[type == GGML_TYPE_IQ3_S ? 512 : 1];
 +    if constexpr (type == GGML_TYPE_IQ3_S) {
@@ -116967,23 +116979,25 @@ index 000000000..f549fdbf1
 +    __shared__ float tmp_shared[nwarps-1 > 0 ? nwarps-1 : 1][ncols_dst][rows_per_cuda_block][warp_size];
 +    [[maybe_unused]] __shared__ float tmp_shared_gate[(has_fusion && (nwarps-1 > 0)) ? nwarps-1 : 1][ncols_dst][rows_per_cuda_block][warp_size];
 +
-+    if (threadIdx.y > 0) {
++    if constexpr (nwarps > 1) {
++        if (threadIdx.y > 0) {
 +#pragma unroll
-+        for (int j = 0; j < ncols_dst; ++j) {
++            for (int j = 0; j < ncols_dst; ++j) {
 +#pragma unroll
-+            for (int i = 0; i < rows_per_cuda_block; ++i) {
-+                tmp_shared[threadIdx.y-1][j][i][threadIdx.x] = tmp[j][i];
-+                if constexpr (has_fusion) {
-+                    if (use_gate) {
-+                        tmp_shared_gate[threadIdx.y-1][j][i][threadIdx.x] = tmp_gate[j][i];
++                for (int i = 0; i < rows_per_cuda_block; ++i) {
++                    tmp_shared[threadIdx.y-1][j][i][threadIdx.x] = tmp[j][i];
++                    if constexpr (has_fusion) {
++                        if (use_gate) {
++                            tmp_shared_gate[threadIdx.y-1][j][i][threadIdx.x] = tmp_gate[j][i];
++                        }
 +                    }
 +                }
 +            }
 +        }
-+    }
-+    __syncthreads();
-+    if (threadIdx.y > 0) {
-+        return;
++        __syncthreads();
++        if (threadIdx.y > 0) {
++            return;
++        }
 +    }
 +
 +    dst += sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row0;
@@ -118742,7 +118756,7 @@ index 000000000..a78472231
 +// K-split kernel).  `GGML_CUDA_WMMA_MMVQ` is the contributor's environment alias and wins when it is set.
 +void ggml_cuda_mmvq_wmma_set_min_cols(int n);
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index 1c40c7e36..434942937 100644
+index 1c40c7e36..7f8c39beb 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
 @@ -5,16 +5,53 @@
@@ -119489,7 +119503,7 @@ index 1c40c7e36..434942937 100644
                      }
                  }
              }
-@@ -1063,322 +1144,787 @@ static __global__ void mul_mat_vec_q(
+@@ -1063,322 +1144,835 @@ static __global__ void mul_mat_vec_q(
          return;
      }
  
@@ -119917,8 +119931,7 @@ index 1c40c7e36..434942937 100644
          }
      }
 +}
- 
--    ggml_cuda_pdl_lc();
++
 +// GGML_CUDA_MMVQ_X2_HALF=0: off, also off with GGML_CUDA_RDNA_FEW_WAVES=0.  5 and 6 tokens and smaller matrices do not earn
 +// back the repacking (~1.6 us per activation).
 +static bool mmvq_use_x2_half(const ggml_tensor * src0, const ggml_tensor * src1, const int cc) {
@@ -119936,14 +119949,7 @@ index 1c40c7e36..434942937 100644
 +        ggml_cuda_rdna3_wave_stall_pad(dim3(nrows/4, 1, 1), dim3(32, 1, 1)) == 0;
 +}
  
--    // Warp-level reduction only - no shared memory needed
--#pragma unroll
--    for (int i = 0; i < c_rows_per_block; ++i) {
--        tmp[i] = i == 0 ? warp_reduce_sum<warp_size, true>(tmp[i]) : warp_reduce_sum<warp_size>(tmp[i]);
--        if constexpr (has_fusion) {
--            if (use_gate) {
--                tmp_gate[i] = i == 0 ? warp_reduce_sum<warp_size, true>(tmp_gate[i]) : warp_reduce_sum<warp_size>(tmp_gate[i]);
--            }
+-    ggml_cuda_pdl_lc();
 +static void mmvq_launch_x2_half(const ggml_tensor * src0, const void * y, const ggml_tensor * dst, const int64_t stride_col_y, cudaStream_t stream) {
 +    const int64_t ncols_dst = dst->ne[1];
 +    if (ggml_cuda_rdna_few_waves_log()) {
@@ -119951,8 +119957,8 @@ index 1c40c7e36..434942937 100644
 +        if (!seen[ncols_dst]) {
 +            seen[ncols_dst] = true;
 +            GGML_LOG_INFO("rdna-few-waves: mmvq_q4k_x2_half ncols=%d rows_per_block=4 max_waves=6\n", (int) ncols_dst);
-         }
-     }
++        }
++    }
 +    const auto launch = [&](auto n) {
 +        ggml_cuda_kernel_launch(mul_mat_vec_q_ksplit_x2_half<decltype(n)::value>,
 +            ggml_cuda_kernel_launch_params(dim3(src0->ne[1]/4, 1, 1), dim3(32, 1, 1), 0, stream),
@@ -119966,47 +119972,13 @@ index 1c40c7e36..434942937 100644
 +    }
 +}
  
--    // Write results
--    if (threadIdx.x < c_rows_per_block && (c_rows_per_block == 1 || uint32_t(row0 + threadIdx.x) < nrows_x)) {
--        float result = tmp[threadIdx.x];
+-    // Warp-level reduction only - no shared memory needed
+-#pragma unroll
+-    for (int i = 0; i < c_rows_per_block; ++i) {
+-        tmp[i] = i == 0 ? warp_reduce_sum<warp_size, true>(tmp[i]) : warp_reduce_sum<warp_size>(tmp[i]);
 -        if constexpr (has_fusion) {
--            const uint32_t bias_idx = channel_x*stride_channel_dst + row0 + threadIdx.x;
--
--            if constexpr (type == GGML_TYPE_NVFP4) {
--                if (x_scale) {
--                    result *= x_scale[channel_x];
--                }
--            }
--            if (x_bias) {
--                result += x_bias[bias_idx];
--            }
 -            if (use_gate) {
--                float gate_value = tmp_gate[threadIdx.x];
--                if constexpr (type == GGML_TYPE_NVFP4) {
--                    if (gate_scale) {
--                        gate_value *= gate_scale[channel_x];
--                    }
--                }
--                if (gate_bias) {
--                    gate_value += gate_bias[bias_idx];
--                }
--                switch (active_glu) {
--                    case GGML_GLU_OP_SWIGLU:
--                        result *= ggml_cuda_op_silu_single(gate_value);
--                        break;
--                    case GGML_GLU_OP_GEGLU:
--                        result *= ggml_cuda_op_gelu_single(gate_value);
--                        break;
--                    case GGML_GLU_OP_SWIGLU_OAI:
--                        result = ggml_cuda_op_swiglu_oai_single(gate_value, result);
--                        break;
--                    case GGML_GLU_OP_SWIGLU_CLAMP:
--                        result = ggml_cuda_op_swiglu_clamp_single(gate_value, result, glu_limit);
--                        break;
--                    default:
--                        result = result * gate_value;
--                        break;
--                }
+-                tmp_gate[i] = i == 0 ? warp_reduce_sum<warp_size, true>(tmp_gate[i]) : warp_reduce_sum<warp_size>(tmp_gate[i]);
 -            }
 +// Mixed-type dense row concat (1 token, RDNA4; ggml_cuda_mmvq_cat2_ok): the row blocks of segment fusion.cat2_k run the body
 +// of its own type (type_b, row stride fusion.cat2_stride_row), every other block the launch type's.  The type is chosen once
@@ -120037,7 +120009,6 @@ index 1c40c7e36..434942937 100644
 +        } else {
 +            mul_mat_vec_q_ksplit_body<type, 1, false, false, false, rpb, long_k, small_m, true>(vx_ptr, vy_ptr, ids_ptr, fusion, dst_ptr, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst, channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, nrows_loop);
          }
--        dst[channel_dst*stride_channel_dst + token_idx*stride_col_dst + row0 + threadIdx.x] = ggml_cuda_cast<dst_t>(result);
 +    } else {
 +        GGML_UNUSED_VARS(vx_ptr, vy_ptr, ids_ptr, fusion, dst_ptr, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
 +                         channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio, stride_sample_x,
@@ -120045,16 +120016,12 @@ index 1c40c7e36..434942937 100644
 +        NO_DEVICE_CODE;
      }
 +}
- 
--    if constexpr (!has_fusion) {
--        GGML_UNUSED_VARS(use_gate, tmp_gate, vgate, x_bias, gate_bias, active_glu, glu_limit, x_scale, gate_scale);
--    } else if constexpr (type != GGML_TYPE_NVFP4) {
--        GGML_UNUSED_VARS(x_scale, gate_scale);
-+// Verify-width shared-expert down projection run as extra blocks of the router + topk launch (RDNA4, Q8_0, 4 tokens,
-+// 512 experts, F32 router; ggml_cuda_router_shexp_down_try_fuse): blocks [0, blk_off) run topk_moe_cuda's body, the
-+// rest the down launch's ksplit body with its own block index.  Neither half waits for the other (the down rows do not
-+// read the router's output and the router's last-block counter counts router blocks only), and each block computes
-+// exactly what it computes in its own launch.
++
++// Shared-expert down projection run as extra blocks of the router + topk launch (RDNA4, Q8_0/Q5_0/IQ4_NL down,
++// 1..4 tokens, 512 experts, F32/BF16 router; ggml_cuda_router_shexp_down_try_fuse): blocks [0, blk_off) run
++// topk_moe_cuda's body, the rest the down launch's ksplit body with its own block index.  When the down type uses
++// 1-warp blocks (Q5_0, IQ4_NL, long-K Q8_0), 8 logical down blocks pack into one 256-thread block (one per warp).
++// Neither half waits for the other, and each block/warp computes exactly what it computes in its own launch.
 +template <ggml_type type, int ncols_dst, bool small_k, bool halve_iters, int rows_per_block, bool long_k, bool small_m>
 +static __device__ __forceinline__ void mul_mat_vec_q_ksplit_body_off(
 +        const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion, float * dst_ptr,
@@ -120062,14 +120029,28 @@ index 1c40c7e36..434942937 100644
 +        uint32_t stride_col_dst, const uint3 channel_ratio, const uint32_t stride_channel_x,
 +        const uint32_t stride_channel_y, const uint32_t stride_channel_dst, const uint3 sample_ratio,
 +        const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst,
-+        const uint32_t ids_stride, const uint32_t nrows_loop, const uint32_t blk_off) {
++        const uint32_t ids_stride, const uint32_t nrows_loop, const uint32_t down_blk_x) {
 +    constexpr bool has_fusion = false, row_cat = false, gdn_epi = false;
-+#define MMVQ_KSPLIT_BLOCK_X (blockIdx.x - blk_off)
++#define MMVQ_KSPLIT_BLOCK_X (down_blk_x)
 +#include "mmvq-ksplit-body.inc"
 +#undef MMVQ_KSPLIT_BLOCK_X
 +}
-+
-+template <ggml_type type, int ncols_dst, bool small_k, bool halve_iters, int rows_per_block, bool long_k, bool small_m, int n_experts>
+ 
+-    // Write results
+-    if (threadIdx.x < c_rows_per_block && (c_rows_per_block == 1 || uint32_t(row0 + threadIdx.x) < nrows_x)) {
+-        float result = tmp[threadIdx.x];
+-        if constexpr (has_fusion) {
+-            const uint32_t bias_idx = channel_x*stride_channel_dst + row0 + threadIdx.x;
++template <typename T> struct router_shexp_type_tag { using type = T; };
+ 
+-            if constexpr (type == GGML_TYPE_NVFP4) {
+-                if (x_scale) {
+-                    result *= x_scale[channel_x];
+-                }
+-            }
+-            if (x_bias) {
+-                result += x_bias[bias_idx];
++template <ggml_type type, int ncols_dst, bool small_k, bool halve_iters, int rows_per_block, bool long_k, bool small_m, int n_experts, typename r_T>
 +__launch_bounds__(TOPK_MOE_ROWS_PER_BLOCK*WARP_SIZE, 1)
 +static __global__ void mul_mat_vec_q_ksplit_router_topk(
 +        const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion, float * dst_ptr,
@@ -120079,28 +120060,79 @@ index 1c40c7e36..434942937 100644
 +        const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst,
 +        const uint32_t ids_stride, const uint32_t nrows_loop,
 +        const float * r_logits, float * r_weights, int32_t * r_ids, const int r_n_expert_used, const float r_clamp_val,
-+        const float r_scale_val, const topk_moe_config r_config, const float * r_x, const float * r_y, const int r_ncols2,
-+        const int64_t r_stride_row, int * r_cnt, const uint32_t blk_off) {
-+    // the down and router blocks share the 256-thread block (the launcher checks block_dims; other widths never launch this)
-+    if constexpr (calc_nwarps_weight(type, ncols_dst, get_device_table_id(), long_k, small_m) != TOPK_MOE_ROWS_PER_BLOCK) {
++        const float r_scale_val, const topk_moe_config r_config, const r_T * r_x, const float * r_y, const int r_ncols2,
++        const int64_t r_stride_row, int * r_cnt, const uint32_t blk_off, const uint32_t down_blocks) {
++    if constexpr (get_device_table_id() != MMVQ_PARAMETERS_RDNA4) {
++        GGML_UNUSED_VARS(vx_ptr, vy_ptr, ids_ptr, fusion, dst_ptr, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
++                         channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio, stride_sample_x,
++                         stride_sample_y, stride_sample_dst, ids_stride, nrows_loop,
++                         r_logits, r_weights, r_ids, r_n_expert_used, r_clamp_val, r_scale_val, r_config,
++                         r_x, r_y, r_ncols2, r_stride_row, r_cnt, blk_off, down_blocks);
 +        NO_DEVICE_CODE;
 +        return;
 +    } else {
-+    if (blockIdx.x < blk_off) {
-+        topk_moe_cuda_body<n_experts, false, true, float, ncols_dst>(r_logits, r_weights, r_ids, nullptr, ncols_dst,
-+            r_n_expert_used, r_clamp_val, r_scale_val, r_config, r_x, r_y, r_ncols2, r_stride_row, r_cnt);
-+        return;
-+    }
-+    mul_mat_vec_q_ksplit_body_off<type, ncols_dst, small_k, halve_iters, rows_per_block, long_k, small_m>(
-+        vx_ptr, vy_ptr, ids_ptr, fusion, dst_ptr, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
-+        channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio, stride_sample_x,
-+        stride_sample_y, stride_sample_dst, ids_stride, nrows_loop, blk_off);
++        constexpr int nwarps = calc_nwarps_weight(type, ncols_dst, get_device_table_id(), long_k, small_m);
++        static_assert(!mmvq_decode_grid_loop_type(type), "router_topk co-launch: row-loop types are not supported");
++        if constexpr (nwarps != TOPK_MOE_ROWS_PER_BLOCK && nwarps != 1) {
++            GGML_UNUSED_VARS(vx_ptr, vy_ptr, ids_ptr, fusion, dst_ptr, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
++                             channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio, stride_sample_x,
++                             stride_sample_y, stride_sample_dst, ids_stride, nrows_loop,
++                             r_logits, r_weights, r_ids, r_n_expert_used, r_clamp_val, r_scale_val, r_config,
++                             r_x, r_y, r_ncols2, r_stride_row, r_cnt, blk_off, down_blocks);
++            NO_DEVICE_CODE;
++            return;
++        } else {
++            if (blockIdx.x < blk_off) {
++                topk_moe_cuda_body<n_experts, false, true, r_T, ncols_dst>(r_logits, r_weights, r_ids, nullptr, ncols_dst,
++                    r_n_expert_used, r_clamp_val, r_scale_val, r_config, r_x, r_y, r_ncols2, r_stride_row, r_cnt);
++                return;
+             }
+-            if (use_gate) {
+-                float gate_value = tmp_gate[threadIdx.x];
+-                if constexpr (type == GGML_TYPE_NVFP4) {
+-                    if (gate_scale) {
+-                        gate_value *= gate_scale[channel_x];
+-                    }
+-                }
+-                if (gate_bias) {
+-                    gate_value += gate_bias[bias_idx];
+-                }
+-                switch (active_glu) {
+-                    case GGML_GLU_OP_SWIGLU:
+-                        result *= ggml_cuda_op_silu_single(gate_value);
+-                        break;
+-                    case GGML_GLU_OP_GEGLU:
+-                        result *= ggml_cuda_op_gelu_single(gate_value);
+-                        break;
+-                    case GGML_GLU_OP_SWIGLU_OAI:
+-                        result = ggml_cuda_op_swiglu_oai_single(gate_value, result);
+-                        break;
+-                    case GGML_GLU_OP_SWIGLU_CLAMP:
+-                        result = ggml_cuda_op_swiglu_clamp_single(gate_value, result, glu_limit);
+-                        break;
+-                    default:
+-                        result = result * gate_value;
+-                        break;
+-                }
++            const uint32_t down_blk_x = (nwarps == 1)
++                ? (blockIdx.x - blk_off) * TOPK_MOE_ROWS_PER_BLOCK + threadIdx.y
++                : (blockIdx.x - blk_off);
++            if (down_blk_x >= down_blocks) {
++                return;
+             }
++            mul_mat_vec_q_ksplit_body_off<type, ncols_dst, small_k, halve_iters, rows_per_block, long_k, small_m>(
++                vx_ptr, vy_ptr, ids_ptr, fusion, dst_ptr, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
++                channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio, stride_sample_x,
++                stride_sample_y, stride_sample_dst, ids_stride, nrows_loop, down_blk_x);
+         }
+-        dst[channel_dst*stride_channel_dst + token_idx*stride_col_dst + row0 + threadIdx.x] = ggml_cuda_cast<dst_t>(result);
      }
- }
++}
  
--static bool mmvq_has_fusion(const ggml_cuda_mm_fusion_args_device & fusion) {
--    return fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
--           fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
+-    if constexpr (!has_fusion) {
+-        GGML_UNUSED_VARS(use_gate, tmp_gate, vgate, x_bias, gate_bias, active_glu, glu_limit, x_scale, gate_scale);
+-    } else if constexpr (type != GGML_TYPE_NVFP4) {
+-        GGML_UNUSED_VARS(x_scale, gate_scale);
 +// The router + topk launch the next down projection may take (set by ggml_cuda_router_shexp_down_try_fuse around that
 +// down node's own dispatch; .consumed tells it the down node launched both).
 +struct ggml_cuda_router_shexp_request {
@@ -120121,8 +120153,8 @@ index 1c40c7e36..434942937 100644
 +    const size_t i = (size_t) blockIdx.x*blockDim.x + threadIdx.x;
 +    if (i < n && a[i] != b[i]) {
 +        atomicAdd(bad, 1u);
-+    }
-+}
+     }
+ }
 +struct router_shexp_check_state {
 +    void * snap = nullptr; size_t snap_size = 0; unsigned int * bad = nullptr;
 +    long long calls = 0, bad_down = 0, bad_router = 0;
@@ -120139,6 +120171,15 @@ index 1c40c7e36..434942937 100644
 +    CUDA_CHECK(cudaMemcpyAsync(&h, c.bad, sizeof(unsigned int), cudaMemcpyDeviceToHost, stream));
 +    CUDA_CHECK(cudaStreamSynchronize(stream));
 +    return h;
++}
+ 
+-static bool mmvq_has_fusion(const ggml_cuda_mm_fusion_args_device & fusion) {
+-    return fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
+-           fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
++void ggml_cuda_router_shexp_arm(const ggml_tensor * down, const ggml_cuda_router_topk_launch * L) {
++    ggml_cuda_router_shexp_req.dst      = (const float *) down->data;
++    ggml_cuda_router_shexp_req.L        = L;
++    ggml_cuda_router_shexp_req.consumed = false;
  }
  
 -template <ggml_type type>
@@ -120155,18 +120196,13 @@ index 1c40c7e36..434942937 100644
 -    const dim3 block_nums(nblocks_rows, nchannels_dst + (fusion.shared_up != nullptr));
 -    const dim3 block_dims(warp_size, ncols_dst);
 -    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
-+void ggml_cuda_router_shexp_arm(const ggml_tensor * down, const ggml_cuda_router_topk_launch * L) {
-+    ggml_cuda_router_shexp_req.dst      = (const float *) down->data;
-+    ggml_cuda_router_shexp_req.L        = L;
-+    ggml_cuda_router_shexp_req.consumed = false;
-+}
- 
--    const bool has_fusion = mmvq_has_fusion(fusion);
 +bool ggml_cuda_router_shexp_taken() {
 +    const bool taken = ggml_cuda_router_shexp_req.consumed;
 +    ggml_cuda_router_shexp_req = {};
 +    return taken;
 +}
+ 
+-    const bool has_fusion = mmvq_has_fusion(fusion);
  
 -    const auto launch = [&](auto kernel, auto * dst_d) {
 -        ggml_cuda_kernel_launch(kernel, launch_params,
@@ -120175,13 +120211,6 @@ index 1c40c7e36..434942937 100644
 -            stride_channel_x, stride_channel_y, stride_channel_dst,
 -            ncols_dst, ids_stride);
 -    };
- 
--    switch (type_dst) {
--        case GGML_TYPE_F32:
--            if (has_fusion) {
--                launch(mul_mat_vec_q_moe<type, rows_per_block, true,  GGML_TYPE_F32>, (float *) dst);
--            } else {
--                launch(mul_mat_vec_q_moe<type, rows_per_block, false, GGML_TYPE_F32>, (float *) dst);
 +template<ggml_type type, bool weight_rule = false>
 +static std::pair<dim3, dim3> calc_launch_params(
 +        const int ncols_dst, const int nrows_x, const int nchannels_dst, const int nsamples_or_ntokens,
@@ -120193,7 +120222,13 @@ index 1c40c7e36..434942937 100644
 +    const dim3 block_dims(warp_size, nwarps, 1);
 +    return {block_nums, block_dims};
 +}
-+
+ 
+-    switch (type_dst) {
+-        case GGML_TYPE_F32:
+-            if (has_fusion) {
+-                launch(mul_mat_vec_q_moe<type, rows_per_block, true,  GGML_TYPE_F32>, (float *) dst);
+-            } else {
+-                launch(mul_mat_vec_q_moe<type, rows_per_block, false, GGML_TYPE_F32>, (float *) dst);
 +static bool mmvq_has_fusion(const ggml_cuda_mm_fusion_args_device & fusion) {
 +    return fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
 +           fusion.x_scale != nullptr || fusion.gate_scale != nullptr || fusion.x_scale_channel_dst ||
@@ -120264,8 +120299,6 @@ index 1c40c7e36..434942937 100644
 -        case GGML_TYPE_BF16:
 -            if (has_fusion) {
 -                launch(mul_mat_vec_q_moe<type, rows_per_block, true,  GGML_TYPE_BF16>, (nv_bfloat16 *) dst);
--            } else {
--                launch(mul_mat_vec_q_moe<type, rows_per_block, false, GGML_TYPE_BF16>, (nv_bfloat16 *) dst);
 +        }
 +    }
 +    if (fusion.gdn_gate_seg >= 0) {
@@ -120300,10 +120333,7 @@ index 1c40c7e36..434942937 100644
 +                    }
 +                }
 +                GGML_ABORT("mixed-type row concat: unsupported type pair");
-             }
--            break;
--        default:
--            GGML_ABORT("fatal error");
++            }
 +            ggml_cuda_kernel_launch(mul_mat_vec_q_ksplit<type, c_ncols_dst, false, small_k, halve_iters, rows_per_block, long_k, small_m, true>, launch_params,
 +                 vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
 +                 channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
@@ -120337,78 +120367,106 @@ index 1c40c7e36..434942937 100644
 +
 +    GGML_ASSERT(!has_fusion && "fusion only supported for ncols_dst=1");
 +
-+    if constexpr (type == GGML_TYPE_Q8_0 && c_ncols_dst == 4) {
++    if constexpr ((type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q5_0 || type == GGML_TYPE_IQ4_NL) &&
++                  c_ncols_dst >= 1 && c_ncols_dst <= 4 && !small_k && !halve_iters && !small_m) {
 +        // the shexp down projection with the router + topk launch it precedes (ggml_cuda_router_shexp_down_try_fuse)
++        static const bool shexp_down_ext = [] { const char * e = getenv("GGML_CUDA_ROUTER_TOPK_SHEXP_DOWN_EXT"); return e == nullptr || atoi(e) != 0; }();
 +        const ggml_cuda_router_topk_launch * L = ggml_cuda_router_shexp_req.L;
++        const bool down_nwarps_ok = block_dims.y == TOPK_MOE_ROWS_PER_BLOCK || (shexp_down_ext && block_dims.y == 1);
++        const bool router_type_ok = L != nullptr && (L->x_type == GGML_TYPE_F32 || (shexp_down_ext && L->x_type == GGML_TYPE_BF16));
++        // Gate 76 (gate-router-topk.sh) requires the co-launch to stay inert on 256-expert models.
++        const bool n_experts_ok   = L != nullptr && L->n_experts == 512;
 +        if (L != nullptr && !ggml_cuda_router_shexp_req.consumed && dst == ggml_cuda_router_shexp_req.dst && ids == nullptr &&
 +                nbytes_shared == 0 && block_nums.y == 1 && block_nums.z == 1 && block_dims.x == WARP_SIZE &&
-+                block_dims.y == TOPK_MOE_ROWS_PER_BLOCK && block_dims.z == 1 &&
-+                L->n_experts == 512 && L->x_type == GGML_TYPE_F32 && L->n_tokens == c_ncols_dst &&
-+                !ggml_cuda_grid_stall_pad(dim3(L->grid_x + block_nums.x, 1, 1), block_dims, nullptr, 1, /*quiet =*/ true)) {
-+            const dim3 grid(L->grid_x + block_nums.x, 1, 1);
-+            const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(grid, block_dims, 0, stream);
-+            ggml_cuda_kernel_launch(mul_mat_vec_q_ksplit_router_topk<type, c_ncols_dst, small_k, halve_iters, rows_per_block, long_k, small_m, 512>, lp,
-+                vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
-+                channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
-+                sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, nrows_loop,
-+                L->logits, L->weights, L->ids, L->n_expert_used, L->clamp_val, L->scale_val, L->config,
-+                (const float *) L->x, L->y, L->ncols2, L->stride_row, L->cnt, L->grid_x);
-+            if (ggml_cuda_router_shexp_check_on()) {
-+#if defined(GGML_USE_HIP)
-+                hipStreamCaptureStatus cs = hipStreamCaptureStatusNone;
-+                CUDA_CHECK(hipStreamIsCapturing(stream, &cs));
-+                const bool capturing = cs != hipStreamCaptureStatusNone;
-+#else
-+                cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
-+                CUDA_CHECK(cudaStreamIsCapturing(stream, &cs));
-+                const bool capturing = cs != cudaStreamCaptureStatusNone;
-+#endif
-+                if (capturing) {
-+                    GGML_ABORT("GGML_CUDA_ROUTER_TOPK_SHEXP_CHECK needs GGML_CUDA_DISABLE_GRAPHS=1");
-+                }
-+                int dev = 0;
-+                CUDA_CHECK(cudaGetDevice(&dev));
-+                router_shexp_check_state & c = g_router_shexp_chk[dev];
-+                const size_t b_dst = (size_t) stride_col_dst * c_ncols_dst * sizeof(float);
-+                const size_t b_log = (size_t) L->n_experts * L->n_tokens * sizeof(float);
-+                const size_t b_w   = (size_t) L->n_expert_used * L->n_tokens * sizeof(float);
-+                const size_t b_ids = (size_t) L->n_experts * L->n_tokens * sizeof(int32_t);
-+                const size_t need  = b_dst + b_log + b_w + b_ids;
-+                if (c.snap_size < need) {
-+                    CUDA_CHECK(cudaStreamSynchronize(stream));
-+                    if (c.snap != nullptr) {
-+                        CUDA_CHECK(cudaFree(c.snap));
-+                    }
-+                    CUDA_CHECK(cudaMalloc(&c.snap, need));
-+                    c.snap_size = need;
-+                    if (c.bad == nullptr) {
-+                        CUDA_CHECK(cudaMalloc(&c.bad, sizeof(unsigned int)));
-+                    }
-+                }
-+                router_shexp_snapshot(c, 0, dst, b_dst, stream);
-+                router_shexp_snapshot(c, b_dst, L->logits, b_log, stream);
-+                router_shexp_snapshot(c, b_dst + b_log, L->weights, b_w, stream);
-+                router_shexp_snapshot(c, b_dst + b_log + b_w, L->ids, b_ids, stream);
-+                const ggml_cuda_kernel_launch_params lp1 = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
-+                ggml_cuda_kernel_launch(mul_mat_vec_q_ksplit<type, c_ncols_dst, false, small_k, halve_iters, rows_per_block, long_k, small_m>, lp1,
++                down_nwarps_ok && block_dims.z == 1 &&
++                n_experts_ok && router_type_ok && L->n_tokens == c_ncols_dst) {
++            const dim3 co_block_dims(WARP_SIZE, TOPK_MOE_ROWS_PER_BLOCK, 1);
++            const uint32_t down_blocks = block_nums.x;
++            const uint32_t grid_down   = (block_dims.y == 1)
++                ? (down_blocks + TOPK_MOE_ROWS_PER_BLOCK - 1) / TOPK_MOE_ROWS_PER_BLOCK
++                : down_blocks;
++            dim3 grid(L->grid_x + grid_down, 1, 1);
++            if (ggml_cuda_grid_stall_pad(grid, co_block_dims, "router_shexp_down")) {
++                grid.x++;
++            }
++            const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(grid, co_block_dims, 0, stream);
++            constexpr bool eff_long_k = (type == GGML_TYPE_Q8_0) ? long_k : false;
++            const auto run_co = [&](auto ne_c, auto r_tag) {
++                constexpr int NE = decltype(ne_c)::value;
++                using r_T = typename decltype(r_tag)::type;
++                ggml_cuda_kernel_launch(
++                    mul_mat_vec_q_ksplit_router_topk<type, c_ncols_dst, small_k, halve_iters, rows_per_block, eff_long_k, false, NE, r_T>, lp,
 +                    vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
 +                    channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
-+                    sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, nrows_loop);
-+                const ggml_cuda_kernel_launch_params lp2 = ggml_cuda_kernel_launch_params(dim3(L->grid_x, 1, 1),
-+                    dim3(WARP_SIZE, TOPK_MOE_ROWS_PER_BLOCK, 1), 0, stream);
-+                ggml_cuda_kernel_launch(topk_moe_cuda<512, false, true, float, c_ncols_dst>, lp2,
-+                    L->logits, L->weights, L->ids, (float *) nullptr, c_ncols_dst, L->n_expert_used, L->clamp_val, L->scale_val,
-+                    L->config, (const float *) L->x, L->y, L->ncols2, L->stride_row, L->cnt);
-+                const unsigned int bd = router_shexp_compare(c, 0, dst, b_dst, stream);
-+                const unsigned int br = router_shexp_compare(c, b_dst, L->logits, b_log, stream) +
-+                                        router_shexp_compare(c, b_dst + b_log, L->weights, b_w, stream) +
-+                                        router_shexp_compare(c, b_dst + b_log + b_w, L->ids, b_ids, stream);
-+                c.calls++; c.bad_down += bd; c.bad_router += br;
-+                if (c.calls == 1 || c.calls % 1000 == 0 || bd || br) {
-+                    fprintf(stderr, "GGML_CUDA_ROUTER_TOPK_SHEXP_CHECK dev %d: %lld calls, mismatched words: down %lld, router %lld%s\n",
-+                            dev, c.calls, c.bad_down, c.bad_router, (bd || br) ? "  <-- THIS CALL" : "");
++                    sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, nrows_loop,
++                    L->logits, L->weights, L->ids, L->n_expert_used, L->clamp_val, L->scale_val, L->config,
++                    (const r_T *) L->x, L->y, L->ncols2, L->stride_row, L->cnt, L->grid_x, down_blocks);
++                if (ggml_cuda_router_shexp_check_on()) {
++#if defined(GGML_USE_HIP)
++                    hipStreamCaptureStatus cs = hipStreamCaptureStatusNone;
++                    CUDA_CHECK(hipStreamIsCapturing(stream, &cs));
++                    const bool capturing = cs != hipStreamCaptureStatusNone;
++#else
++                    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
++                    CUDA_CHECK(cudaStreamIsCapturing(stream, &cs));
++                    const bool capturing = cs != cudaStreamCaptureStatusNone;
++#endif
++                    if (capturing) {
++                        GGML_ABORT("GGML_CUDA_ROUTER_TOPK_SHEXP_CHECK needs GGML_CUDA_DISABLE_GRAPHS=1");
++                    }
++                    int dev = 0;
++                    CUDA_CHECK(cudaGetDevice(&dev));
++                    router_shexp_check_state & c = g_router_shexp_chk[dev];
++                    const size_t b_dst = (size_t) stride_col_dst * c_ncols_dst * sizeof(float);
++                    const size_t b_log = (size_t) L->n_experts * L->n_tokens * sizeof(float);
++                    const size_t b_w   = (size_t) L->n_expert_used * L->n_tokens * sizeof(float);
++                    const size_t b_ids = (size_t) L->n_experts * L->n_tokens * sizeof(int32_t);
++                    const size_t need  = b_dst + b_log + b_w + b_ids;
++                    if (c.snap_size < need) {
++                        CUDA_CHECK(cudaStreamSynchronize(stream));
++                        if (c.snap != nullptr) {
++                            CUDA_CHECK(cudaFree(c.snap));
++                        }
++                        CUDA_CHECK(cudaMalloc(&c.snap, need));
++                        c.snap_size = need;
++                        if (c.bad == nullptr) {
++                            CUDA_CHECK(cudaMalloc(&c.bad, sizeof(unsigned int)));
++                        }
++                    }
++                    router_shexp_snapshot(c, 0, dst, b_dst, stream);
++                    router_shexp_snapshot(c, b_dst, L->logits, b_log, stream);
++                    router_shexp_snapshot(c, b_dst + b_log, L->weights, b_w, stream);
++                    router_shexp_snapshot(c, b_dst + b_log + b_w, L->ids, b_ids, stream);
++                    const ggml_cuda_kernel_launch_params lp1 = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
++                    ggml_cuda_kernel_launch(mul_mat_vec_q_ksplit<type, c_ncols_dst, false, small_k, halve_iters, rows_per_block, long_k, small_m>, lp1,
++                        vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
++                        channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
++                        sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, nrows_loop);
++                    const ggml_cuda_kernel_launch_params lp2 = ggml_cuda_kernel_launch_params(dim3(L->grid_x, 1, 1),
++                        dim3(WARP_SIZE, TOPK_MOE_ROWS_PER_BLOCK, 1), 0, stream);
++                    ggml_cuda_kernel_launch(topk_moe_cuda<NE, false, true, r_T, c_ncols_dst>, lp2,
++                        L->logits, L->weights, L->ids, (float *) nullptr, c_ncols_dst, L->n_expert_used, L->clamp_val, L->scale_val,
++                        L->config, (const r_T *) L->x, L->y, L->ncols2, L->stride_row, L->cnt);
++                    const unsigned int bd = router_shexp_compare(c, 0, dst, b_dst, stream);
++                    const unsigned int br = router_shexp_compare(c, b_dst, L->logits, b_log, stream) +
++                                            router_shexp_compare(c, b_dst + b_log, L->weights, b_w, stream) +
++                                            router_shexp_compare(c, b_dst + b_log + b_w, L->ids, b_ids, stream);
++                    c.calls++; c.bad_down += bd; c.bad_router += br;
++                    if (c.calls == 1 || c.calls % 1000 == 0 || bd || br) {
++                        fprintf(stderr, "GGML_CUDA_ROUTER_TOPK_SHEXP_CHECK dev %d: %lld calls, mismatched words: down %lld, router %lld%s\n",
++                                dev, c.calls, c.bad_down, c.bad_router, (bd || br) ? "  <-- THIS CALL" : "");
++                    }
 +                }
-+            }
++            };
++            if (L->x_type == GGML_TYPE_BF16) {
++                run_co(std::integral_constant<int, 512>{}, router_shexp_type_tag<nv_bfloat16>{});
+             } else {
+-                launch(mul_mat_vec_q_moe<type, rows_per_block, false, GGML_TYPE_BF16>, (nv_bfloat16 *) dst);
++                run_co(std::integral_constant<int, 512>{}, router_shexp_type_tag<float>{});
+             }
+-            break;
+-        default:
+-            GGML_ABORT("fatal error");
 +            ggml_cuda_router_shexp_req.consumed = true;
 +            return;
 +        }
@@ -120507,7 +120565,7 @@ index 1c40c7e36..434942937 100644
          bool       use    = nwarps > 1 && blocks_per_row_x <= nwarps * blocks_per_iter_1warp;
  
          constexpr std::array<ggml_type, 2> iq_slow_turing = {
-@@ -1399,10 +1945,11 @@ static std::pair<bool, bool> mmvq_flags_ncols_dst_1(const int cc, const mmvq_par
+@@ -1399,10 +1993,11 @@ static std::pair<bool, bool> mmvq_flags_ncols_dst_1(const int cc, const mmvq_par
          const bool is_nvidia_pascal_older = GGML_CUDA_CC_IS_NVIDIA(cc) && cc < GGML_CUDA_CC_VOLTA;
  
          if (is_nvidia_turing_plus) {
@@ -120521,7 +120579,7 @@ index 1c40c7e36..434942937 100644
                  (is_nvidia_pascal_older && std::find(slow_pascal.begin(), slow_pascal.end(), type) != slow_pascal.end()) ||
                  GGML_CUDA_CC_IS_RDNA(cc)) {
              use = false;
-@@ -1433,103 +1980,358 @@ static std::pair<bool, bool> mmvq_flags_ncols_dst_1(const int cc, const mmvq_par
+@@ -1433,103 +2028,358 @@ static std::pair<bool, bool> mmvq_flags_ncols_dst_1(const int cc, const mmvq_par
          return idle * 8 <= iters_wide * 2;
      };
  
@@ -120964,7 +121022,7 @@ index 1c40c7e36..434942937 100644
          const int stride_row_x, const int stride_col_y, const int stride_col_dst,
          const int nchannels_x, const int nchannels_y, const int nchannels_dst,
          const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
-@@ -1538,151 +2340,151 @@ static void mul_mat_vec_q_switch_type(
+@@ -1538,151 +2388,151 @@ static void mul_mat_vec_q_switch_type(
      switch (type_x) {
          case GGML_TYPE_Q1_0:
              mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_Q1_0>
@@ -121141,7 +121199,7 @@ index 1c40c7e36..434942937 100644
                   nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
                   nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
              break;
-@@ -1691,6 +2493,82 @@ static void mul_mat_vec_q_switch_type(
+@@ -1691,6 +2541,82 @@ static void mul_mat_vec_q_switch_type(
      }
  }
  
@@ -121224,7 +121282,7 @@ index 1c40c7e36..434942937 100644
  // [TAG_CONVERT_SCRATCH] the q8_1 rows of src1 for MMVQ: the ones its producer wrote, else src1 quantized into src1_q8_1
  static const void * mmvq_get_src1_q8_1(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, ggml_cuda_pool_alloc<char> & src1_q8_1, cudaStream_t stream) {
      if (const void * src1_q8_1_d = ggml_cuda_convert_lookup(ctx, src1, GGML_TYPE_Q8_1)) {
-@@ -1704,9 +2582,6 @@ static const void * mmvq_get_src1_q8_1(ggml_backend_cuda_context & ctx, const gg
+@@ -1704,9 +2630,6 @@ static const void * mmvq_get_src1_q8_1(ggml_backend_cuda_context & ctx, const gg
      return src1_q8_1.get();
  }
  
@@ -121234,7 +121292,7 @@ index 1c40c7e36..434942937 100644
  template <ggml_type type, int c_ncols_dst, bool small_k = false>
  static void mul_mat_vec_q_group_launch(
          mmvq_group_args args, const void * vy, const int ncols_x, const int stride_col_y,
-@@ -1724,8 +2599,8 @@ static void mul_mat_vec_q_group_launch(
+@@ -1724,8 +2647,8 @@ static void mul_mat_vec_q_group_launch(
      const ggml_cuda_kernel_launch_params launch_params(block_nums, block_dims, 0, stream);
      // x, dst and their strides come from args, a group has no ids, fusion, channels or samples
      const uint3 one = init_fastdiv_values(1);
@@ -121245,7 +121303,7 @@ index 1c40c7e36..434942937 100644
          one, 0u, 0u, 0u, one, 0u, 0u, 0u, 0u, args);
  }
  
-@@ -1852,14 +2727,15 @@ bool ggml_cuda_mul_mat_vec_q_group_supports_type(const ggml_type type) {
+@@ -1852,14 +2775,15 @@ bool ggml_cuda_mul_mat_vec_q_group_supports_type(const ggml_type type) {
  
  void ggml_cuda_mul_mat_vec_q(
          ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
@@ -121263,7 +121321,7 @@ index 1c40c7e36..434942937 100644
  
      const size_t ts_src0 = ggml_type_size(src0->type);
      const size_t ts_src1 = ggml_type_size(src1->type);
-@@ -1870,20 +2746,25 @@ void ggml_cuda_mul_mat_vec_q(
+@@ -1870,20 +2794,25 @@ void ggml_cuda_mul_mat_vec_q(
      GGML_ASSERT(        nb0        == ts_dst);
      GGML_ASSERT(!ids || ids->nb[0] == ggml_type_size(ids->type));
  
@@ -121294,7 +121352,7 @@ index 1c40c7e36..434942937 100644
  
          if (fusion->shared_up) {
              GGML_ASSERT(ids && fusion->gate && fusion->shared_gate && fusion->shared_dst);
-@@ -1894,26 +2775,33 @@ void ggml_cuda_mul_mat_vec_q(
+@@ -1894,26 +2823,33 @@ void ggml_cuda_mul_mat_vec_q(
              GGML_ASSERT(ggml_is_contiguous(fusion->shared_up) && ggml_is_contiguous(fusion->shared_gate));
              GGML_ASSERT(fusion->shared_up->ne[0] == ne00 && fusion->shared_up->ne[1] == ne01);
              GGML_ASSERT(fusion->shared_up->nb[1] == nb01 && ggml_is_matrix(fusion->shared_up));
@@ -121335,7 +121393,7 @@ index 1c40c7e36..434942937 100644
          }
          if (fusion->gate_bias) {
              GGML_ASSERT(fusion->gate_bias->type == GGML_TYPE_F32);
-@@ -1924,9 +2812,23 @@ void ggml_cuda_mul_mat_vec_q(
+@@ -1924,9 +2860,23 @@ void ggml_cuda_mul_mat_vec_q(
          if (fusion->x_scale) {
              GGML_ASSERT(fusion->x_scale->type == GGML_TYPE_F32);
              GGML_ASSERT(ggml_is_contiguous(fusion->x_scale));
@@ -121360,7 +121418,7 @@ index 1c40c7e36..434942937 100644
          if (fusion->gate_scale) {
              GGML_ASSERT(fusion->gate_scale->type == GGML_TYPE_F32);
              GGML_ASSERT(ggml_is_contiguous(fusion->gate_scale));
-@@ -1935,10 +2837,114 @@ void ggml_cuda_mul_mat_vec_q(
+@@ -1935,10 +2885,114 @@ void ggml_cuda_mul_mat_vec_q(
          }
          fusion_local.glu_op = fusion->glu_op;
          fusion_local.glu_limit = fusion->glu_limit;
@@ -121436,10 +121494,8 @@ index 1c40c7e36..434942937 100644
 +            fusion_local.gdn_gate_seg = fusion->gdn_gate_seg;
 +            fusion_local.gdn_beta_seg = fusion->gdn_beta_seg;
 +        }
-     }
- 
--    // If src0 is a temporary compute buffer, clear any potential padding.
--    if (ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
++    }
++
 +    // MoE down + weighted reduction fold, armed by ggml_cuda_mwr_fold_mark for this MUL_MAT_ID
 +    if (ids && ctx.mwr_fold_experts == dst && ggml_cuda_mwr_fold_serve_ok(ctx, dst) &&
 +            fusion_local.gate == nullptr && fusion_local.shared_up == nullptr &&
@@ -121466,9 +121522,11 @@ index 1c40c7e36..434942937 100644
 +                ctx.mwr_fold_wscale == nullptr ? "none" : (ctx.mwr_fold_wscale_per_expert ? "per-expert" : "per-tensor"));
 +        ctx.mwr_done_graph = ctx.mwr_fold_graph;
 +        ctx.mwr_done_idx   = ctx.mwr_fold_idx;
-+    }
+     }
 +    ctx.mwr_fold_experts = nullptr;
-+
+ 
+-    // If src0 is a temporary compute buffer, clear any potential padding.
+-    if (ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
 +    // If src0 is a temporary compute buffer, clear any potential padding.  A redirected expert
 +    // table (wip/moe-expert-cache) carries no buffer; its compact arena has no padding to clear,
 +    // and `ggml_nbytes(src0)` would describe the full expert count, so the memset below would run
@@ -121477,7 +121535,7 @@ index 1c40c7e36..434942937 100644
          const size_t size_data  = ggml_nbytes(src0);
          const size_t size_alloc = ggml_backend_buffer_get_alloc_size(src0->buffer, src0);
          if (size_alloc > size_data) {
-@@ -1949,8 +2955,41 @@ void ggml_cuda_mul_mat_vec_q(
+@@ -1949,8 +3003,41 @@ void ggml_cuda_mul_mat_vec_q(
      }
  
      const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
@@ -121521,7 +121579,7 @@ index 1c40c7e36..434942937 100644
  
      const int64_t s01 = src0->nb[1] / ts_src0;
      const int64_t s11 = ne10_padded / QK8_1;
-@@ -1974,13 +3013,600 @@ void ggml_cuda_mul_mat_vec_q(
+@@ -1974,13 +3061,600 @@ void ggml_cuda_mul_mat_vec_q(
  
      const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
  
@@ -122124,7 +122182,7 @@ index 1c40c7e36..434942937 100644
  void ggml_cuda_op_mul_mat_vec_q(
      ggml_backend_cuda_context & ctx,
      const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, const char * src0_dd_i, const float * src1_ddf_i,
-@@ -2006,8 +3632,1312 @@ void ggml_cuda_op_mul_mat_vec_q(
+@@ -2006,8 +3680,1312 @@ void ggml_cuda_op_mul_mat_vec_q(
  
      ggml_cuda_mm_fusion_args_device fusion_local{};
      mul_mat_vec_q_switch_type(
@@ -220395,10 +220453,10 @@ index b2692d6a7..87d2b6ee7 100644
  
          layer.wqkv_gate = create_tensor(tn(LLM_TENSOR_ATTN_GATE, "weight", i), {n_embd, n_head_l}, TENSOR_NOT_REQUIRED);
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 3c61e1c06..ac6534590 100644
+index 3c61e1c06..6fe984c3b 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -180,6 +180,30 @@ set(LLAMA_CONTEXT_TEST_SRC
+@@ -180,6 +180,33 @@ set(LLAMA_CONTEXT_TEST_SRC
      llama-context/test-util.cpp
  )
  llama_build(${LLAMA_CONTEXT_TEST_SRC})
@@ -220426,10 +220484,13 @@ index 3c61e1c06..ac6534590 100644
 +llama_build_and_test(test-mtp-helpers.cpp LABEL "main behavior")
 +# RDNA4 exact INT8-WMMA Q5_0 / Q8_0 routed-expert unpacking and dot/SwiGLU oracle: CPU-only, no model/GPU needed.
 +llama_build_and_test(test-moe-kq-i8-q50-q80.cpp LABEL "main behavior")
++# RDNA4 GGML_CUDA_ROUTER_TOPK_SHEXP_DOWN admission & block partitioning plan:
++# CPU-only, no model/GPU needed (keeps 256-expert models inert per gate-router-topk.sh).
++llama_build_and_test(test-router-shexp-plan.cpp LABEL "main behavior")
  
  if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
      # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
-@@ -192,6 +216,13 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+@@ -192,6 +219,13 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
      llama_build_and_test(test-batch-alloc.cpp  LABEL behavior  LINK llama)
      llama_build_and_test(test-kv-cache.cpp LABEL behavior)
      target_include_directories(test-kv-cache PRIVATE ${PROJECT_SOURCE_DIR}/src)
@@ -220443,7 +220504,7 @@ index 3c61e1c06..ac6534590 100644
      llama_build_and_test(test-chat.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
      target_include_directories(test-chat PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
      target_link_libraries(test-chat PRIVATE server-context)
-@@ -230,6 +261,11 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+@@ -230,6 +264,11 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
  endif()
  
  llama_build(test-llama-archs.cpp)
@@ -220455,7 +220516,7 @@ index 3c61e1c06..ac6534590 100644
  if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
      llama_build(test-fp8.cpp)
      set(FP8_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-fp8")
-@@ -257,7 +293,7 @@ llama_test(
+@@ -257,7 +296,7 @@ llama_test(
      test-llama-archs
      NAME test-generate-models
      LABEL "main behavior backend"
@@ -220464,7 +220525,7 @@ index 3c61e1c06..ac6534590 100644
  )
  set_tests_properties(test-generate-models PROPERTIES
      FIXTURES_SETUP generate-models
-@@ -295,6 +331,28 @@ set_tests_properties(test-llama-context PROPERTIES
+@@ -295,6 +334,28 @@ set_tests_properties(test-llama-context PROPERTIES
      ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1"
  )
  
@@ -220493,7 +220554,7 @@ index 3c61e1c06..ac6534590 100644
  llama_build(test-fusion.cpp)
  
  llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp  LABEL behavior)
-@@ -315,6 +373,7 @@ llama_test_cmd(python3
+@@ -315,6 +376,7 @@ llama_test_cmd(python3
  llama_build_and_test(test-json-schema.cpp  LABEL behavior)
  llama_build_and_test(test-chat-auto-parser.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
  llama_build_and_test(test-chat-template.cpp  LABEL behavior)
@@ -220501,7 +220562,7 @@ index 3c61e1c06..ac6534590 100644
  # debug tool for chat template differential analysis (not registered as a test, run it manually)
  llama_build(test-chat-analysis.cpp)
  llama_build_and_test(test-log.cpp  LABEL behavior)
-@@ -356,6 +415,9 @@ llama_build_and_test(test-thread-safety.cpp  LABEL "main backend"  ARGS -m "${MO
+@@ -356,6 +418,9 @@ llama_build_and_test(test-thread-safety.cpp  LABEL "main backend"  ARGS -m "${MO
  set_tests_properties(test-thread-safety PROPERTIES FIXTURES_REQUIRED test-download-model)
  
  llama_build_and_test(test-arg-parser.cpp  LABEL behavior)
@@ -220511,7 +220572,7 @@ index 3c61e1c06..ac6534590 100644
  llama_build_and_test(test-quantize-target.cpp  LABEL quantize  LINK llama)
  llama_build_and_test(test-model-resolution.cpp  LABEL behavior)
  # the test serves its repos from an httplib server, and the library links it privately
-@@ -459,6 +521,8 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
+@@ -459,6 +524,8 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
      llama_build_and_test(test-gguf.cpp  LABEL behavior  LINK ggml)
      llama_build_and_test(test-alloc.cpp  LABEL "behavior backend"  LINK ggml)
      llama_build_and_test(test-backend-tensor.cpp LINK ggml)
@@ -233312,6 +233373,316 @@ index 000000000..6fed678e0
 +
 +    fprintf(stderr, "\n%s: total failures = %d\n", n_fail ? "FAIL" : "PASS", n_fail);
 +    return n_fail ? 2 : 0;
++}
+diff --git a/tests/test-router-shexp-plan.cpp b/tests/test-router-shexp-plan.cpp
+new file mode 100644
+index 000000000..c1bd78c59
+--- /dev/null
++++ b/tests/test-router-shexp-plan.cpp
+@@ -0,0 +1,304 @@
++// Standalone host unit test for RDNA4 GGML_CUDA_ROUTER_TOPK_SHEXP_DOWN admission & block partitioning.
++// Compiles cleanly with:
++//   MSVC:  cl /std:c++17 /W4 /WX /EHsc tests/test-router-shexp-plan.cpp
++//   Clang: clang++ -std=c++17 -Wall -Wextra -Werror tests/test-router-shexp-plan.cpp -o test-router-shexp-plan
++
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <vector>
++
++namespace {
++
++constexpr uint32_t kWarpSize            = 32;
++constexpr uint32_t kTopkMoeRowsPerBlock = 8;
++
++enum class DownType {
++    Q8_0,
++    Q5_0,
++    IQ4_NL,
++    Q4_K,
++};
++
++enum class RouterType {
++    F32,
++    BF16,
++    F16,
++};
++
++struct AdmissionQuery {
++    bool       shexp_down_on;
++    bool       shexp_down_ext;
++    bool       is_rdna4;
++    DownType   down_type;
++    RouterType router_type;
++    int        n_tokens;
++    int        n_experts;
++    bool       reads_down;
++    bool       overlap;
++};
++
++struct BlockPlan {
++    uint32_t blk_off;         // [0, blk_off) run router + topk
++    uint32_t down_blocks;     // logical down blocks (standalone grid.x)
++    uint32_t grid_down;       // physical down blocks in co-launch
++    uint32_t total_grid_x;    // combined launch grid.x (including optional stall pad)
++    uint32_t co_block_warps;  // always kTopkMoeRowsPerBlock (8 warps = 256 threads)
++    bool     pack_warps;      // true when down uses nwarps == 1
++};
++
++// Mirrors ggml_cuda_grid_stall_pad on RDNA4 (common-context.cuh)
++bool grid_stall_pad_rdna4(uint32_t nblk, uint32_t nthr) {
++    if (nblk == 0) {
++        return false;
++    }
++    const uint64_t total_threads = static_cast<uint64_t>(nblk) * static_cast<uint64_t>(nthr);
++    if (nblk % 256u != 0u && total_threads % 65536u != 0u) {
++        return false;
++    }
++    const uint64_t nblk_pad = static_cast<uint64_t>(nblk) + 1u;
++    if (nblk_pad % 256u == 0u || (nblk_pad * static_cast<uint64_t>(nthr)) % 65536u == 0u) {
++        return false;
++    }
++    return true;
++}
++
++// Mirrors the matcher in ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
++bool router_shexp_admit(const AdmissionQuery & q, bool falsify_bug) {
++    if (!q.shexp_down_on || !q.is_rdna4) {
++        return false;
++    }
++    const bool ext = falsify_bug ? true : q.shexp_down_ext;
++    const bool down_type_ok =
++        q.down_type == DownType::Q8_0 ||
++        (ext && (q.down_type == DownType::Q5_0 || q.down_type == DownType::IQ4_NL));
++    const bool router_type_ok =
++        q.router_type == RouterType::F32 ||
++        (ext && q.router_type == RouterType::BF16);
++    const bool n_tokens_ok = ext
++        ? (q.n_tokens >= 1 && q.n_tokens <= 4)
++        : (q.n_tokens == 4);
++    const bool n_experts_ok = q.n_experts == 512;
++    if (!down_type_ok || !router_type_ok || !n_tokens_ok || !n_experts_ok) {
++        return false;
++    }
++    if (!falsify_bug && q.reads_down) {
++        return false;
++    }
++    if (q.overlap) {
++        return false;
++    }
++    return true;
++}
++
++// Independent reference oracle for admission
++bool expected_admit(const AdmissionQuery & q) {
++    if (!q.shexp_down_on || !q.is_rdna4 || q.reads_down || q.overlap) {
++        return false;
++    }
++    if (!q.shexp_down_ext) {
++        return q.down_type == DownType::Q8_0 &&
++               q.router_type == RouterType::F32 &&
++               q.n_tokens == 4 &&
++               q.n_experts == 512;
++    }
++    const bool dt = (q.down_type == DownType::Q8_0 ||
++                     q.down_type == DownType::Q5_0 ||
++                     q.down_type == DownType::IQ4_NL);
++    const bool rt = (q.router_type == RouterType::F32 ||
++                     q.router_type == RouterType::BF16);
++    const bool nt = (q.n_tokens >= 1 && q.n_tokens <= 4);
++    const bool ne = (q.n_experts == 512);
++    return dt && rt && nt && ne;
++}
++
++// Mirrors ggml_cuda_router_topk_moe_prepare + mul_mat_vec_q_switch_fusion_ksplit
++BlockPlan plan_blocks(uint32_t n_experts, uint32_t down_blocks, uint32_t down_nwarps) {
++    const uint32_t co_threads = kWarpSize * kTopkMoeRowsPerBlock;
++    uint32_t router_grid_x = n_experts;
++    if (grid_stall_pad_rdna4(router_grid_x, co_threads)) {
++        router_grid_x++;
++    }
++    const bool pack = (down_nwarps == 1u);
++    const uint32_t grid_down = pack
++        ? (down_blocks + kTopkMoeRowsPerBlock - 1u) / kTopkMoeRowsPerBlock
++        : down_blocks;
++    uint32_t total = router_grid_x + grid_down;
++    if (grid_stall_pad_rdna4(total, co_threads)) {
++        total++;
++    }
++    return BlockPlan {
++        router_grid_x,
++        down_blocks,
++        grid_down,
++        total,
++        kTopkMoeRowsPerBlock,
++        pack,
++    };
++}
++
++int run_admission_matrix(bool falsify) {
++    const DownType   down_types[]   = { DownType::Q8_0, DownType::Q5_0, DownType::IQ4_NL, DownType::Q4_K };
++    const RouterType router_types[] = { RouterType::F32, RouterType::BF16, RouterType::F16 };
++    const int        tokens[]       = { 1, 2, 3, 4, 5 };
++    const int        experts[]      = { 512, 256, 128 };
++    const bool       bools[]        = { false, true };
++
++    int checked = 0;
++    int failures = 0;
++
++    for (bool shexp_on : bools) {
++        for (bool ext : bools) {
++            for (bool rdna4 : bools) {
++                for (DownType dt : down_types) {
++                    for (RouterType rt : router_types) {
++                        for (int T : tokens) {
++                            for (int ne : experts) {
++                                for (bool reads_down : bools) {
++                                    for (bool overlap : bools) {
++                                        const AdmissionQuery q {
++                                            shexp_on, ext, rdna4, dt, rt, T, ne, reads_down, overlap
++                                        };
++                                        const bool got = router_shexp_admit(q, falsify);
++                                        const bool exp = expected_admit(q);
++                                        checked++;
++                                        if (got != exp) {
++                                            if (failures < 8) {
++                                                std::fprintf(stderr,
++                                                    "FAIL admission: on=%d ext=%d rdna4=%d dt=%d rt=%d T=%d ne=%d reads_down=%d overlap=%d got=%d exp=%d\n",
++                                                    static_cast<int>(shexp_on), static_cast<int>(ext),
++                                                    static_cast<int>(rdna4), static_cast<int>(dt),
++                                                    static_cast<int>(rt), T, ne,
++                                                    static_cast<int>(reads_down), static_cast<int>(overlap),
++                                                    static_cast<int>(got), static_cast<int>(exp));
++                                            }
++                                            failures++;
++                                        }
++                                    }
++                                }
++                            }
++                        }
++                    }
++                }
++            }
++        }
++    }
++
++    std::printf("admission matrix: checked=%d failures=%d\n", checked, failures);
++    return failures;
++}
++
++int run_block_partition_checks() {
++    const uint32_t experts_list[] = { 512u };
++    const uint32_t nwarps_list[]  = { 8u, 1u };
++    // Representative down_blocks covering multiples of 8, non-multiples of 8, and combined grid-stall triggers
++    // (e.g. blk_off=513 + grid_down=255 -> 768 triggers stall pad; blk_off=257 + grid_down=255 -> 512 triggers stall pad)
++    const uint32_t down_blocks_list[] = { 1u, 7u, 8u, 9u, 64u, 65u, 255u, 256u, 512u, 513u, 1024u, 2039u, 2040u, 2048u, 2049u };
++
++    int checked = 0;
++    int failures = 0;
++
++    for (uint32_t ne : experts_list) {
++        for (uint32_t nw : nwarps_list) {
++            for (uint32_t db : down_blocks_list) {
++                for (int T = 1; T <= 4; ++T) {
++                    (void) T;
++                    const BlockPlan p = plan_blocks(ne, db, nw);
++                    checked++;
++
++                    // Router blocks are strictly [0, blk_off); down blocks start at blk_off
++                    if (p.blk_off < ne) {
++                        std::fprintf(stderr, "FAIL partition: blk_off %u < n_experts %u\n", p.blk_off, ne);
++                        failures++;
++                        continue;
++                    }
++                    if (p.total_grid_x < p.blk_off + p.grid_down) {
++                        std::fprintf(stderr, "FAIL partition: total_grid_x %u < blk_off %u + grid_down %u\n",
++                                     p.total_grid_x, p.blk_off, p.grid_down);
++                        failures++;
++                        continue;
++                    }
++                    if (p.co_block_warps != kTopkMoeRowsPerBlock) {
++                        std::fprintf(stderr, "FAIL partition: co_block_warps %u != %u\n",
++                                     p.co_block_warps, kTopkMoeRowsPerBlock);
++                        failures++;
++                        continue;
++                    }
++                    // Combined grid must never land on a stall multiple
++                    if (grid_stall_pad_rdna4(p.total_grid_x, kWarpSize * p.co_block_warps)) {
++                        std::fprintf(stderr, "FAIL partition: combined total_grid_x %u still hits stall multiple\n",
++                                     p.total_grid_x);
++                        failures++;
++                        continue;
++                    }
++
++                    // Verify exact 1-to-1 coverage of router blocks [0, ne) and logical down blocks [0, db)
++                    std::vector<uint32_t> router_hits(ne, 0u);
++                    std::vector<uint32_t> down_hits(db, 0u);
++
++                    for (uint32_t bx = 0; bx < p.total_grid_x; ++bx) {
++                        if (bx < p.blk_off) {
++                            if (bx < ne) {
++                                router_hits[bx]++;
++                            }
++                        } else if (p.pack_warps) {
++                            for (uint32_t ty = 0; ty < kTopkMoeRowsPerBlock; ++ty) {
++                                const uint32_t logical_blk = (bx - p.blk_off) * kTopkMoeRowsPerBlock + ty;
++                                if (logical_blk < p.down_blocks) {
++                                    down_hits[logical_blk]++;
++                                }
++                            }
++                        } else {
++                            const uint32_t logical_blk = bx - p.blk_off;
++                            if (logical_blk < p.down_blocks) {
++                                down_hits[logical_blk]++;
++                            }
++                        }
++                    }
++
++                    for (uint32_t e = 0; e < ne; ++e) {
++                        if (router_hits[e] != 1u) {
++                            std::fprintf(stderr, "FAIL router coverage: ne=%u e=%u hits=%u\n", ne, e, router_hits[e]);
++                            failures++;
++                            break;
++                        }
++                    }
++                    for (uint32_t b = 0; b < db; ++b) {
++                        if (down_hits[b] != 1u) {
++                            std::fprintf(stderr, "FAIL down coverage: nw=%u db=%u b=%u hits=%u\n", nw, db, b, down_hits[b]);
++                            failures++;
++                            break;
++                        }
++                    }
++                }
++            }
++        }
++    }
++
++    std::printf("block partitioning: checked=%d failures=%d\n", checked, failures);
++    return failures;
++}
++
++} // namespace
++
++int main(int argc, char ** argv) {
++    bool falsify = false;
++    for (int i = 1; i < argc; ++i) {
++        if (std::strcmp(argv[i], "--falsify") == 0) {
++            falsify = true;
++        }
++    }
++
++    int failures = 0;
++    failures += run_admission_matrix(falsify);
++    failures += run_block_partition_checks();
++
++    if (failures != 0) {
++        std::fprintf(stderr, "test-router-shexp-plan: FAILED (%d failures, falsify=%d)\n",
++                     failures, static_cast<int>(falsify));
++        return 1;
++    }
++    std::printf("test-router-shexp-plan: PASS\n");
++    return 0;
 +}
 diff --git a/tests/test-sched-moe-merge-plan.cpp b/tests/test-sched-moe-merge-plan.cpp
 new file mode 100644

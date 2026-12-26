@@ -1,4 +1,4 @@
-From 901a1da83c3296f0549ed8cb5b53318f381f7baf Mon Sep 17 00:00:00 2001
+From 91d5cc4d10b5bc8c915fc35c34e11f11a4fdb57d Mon Sep 17 00:00:00 2001
 From: Stew Forster <ci@rdna-boosts.invalid>
 Date: Sun, 6 Dec 2026 22:37:43 -0600
 Subject: [PATCH 12/20] rdna-boosts: block 0012: the model/loader/graph/context
@@ -11478,7 +11478,7 @@ index f83047e7b..a1673d6c9 100644
  
  // Undo a previous arm.  The MoE preflight runs at MODEL LOAD (universal, aux 0) and again from `common`
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
-index d14385b19..28dcbfa9c 100644
+index 25ae3ceac..d6a9c728e 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
 @@ -504,6 +504,7 @@ bool ggml_cuda_gdn_state_gather_deferrable(const ggml_cgraph * cgraph, int node_
@@ -12416,7 +12416,7 @@ index d14385b19..28dcbfa9c 100644
      if (const int n_norm_rows = ggml_cuda_norm_rows_try_fuse(*cuda_ctx, cgraph, i)) {
          return n_norm_rows;
      }
-@@ -4425,6 +4842,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+@@ -4437,6 +4854,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
      {
          ggml_cuda_topk_moe_match m;
          if (const int n_topk = ggml_cuda_topk_moe_match_at(cgraph, i, m)) {
@@ -12424,7 +12424,7 @@ index d14385b19..28dcbfa9c 100644
              return n_topk - 1;
          }
      }
-@@ -5194,6 +5612,10 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+@@ -5206,6 +5624,10 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                      const int outs[2] = { i, g };
                      const ggml_tensor * gamma = mul->src[0] == rms ? mul->src[1] : mul->src[0];
                      auto span = [](const ggml_tensor * t) {
@@ -12435,7 +12435,7 @@ index d14385b19..28dcbfa9c 100644
                          return s;
                      };
                      auto overlap = [span](const ggml_tensor * a, const ggml_tensor * b) {
-@@ -5267,11 +5689,50 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+@@ -5279,11 +5701,50 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
          return 1;
      }
  
@@ -19930,13 +19930,13 @@ index a27c0a656..0f976f57d 100644
      // for MUL_MAT_ID - blockIdx.y = n_expert_used, blockIdx.z = ncols_dst (tokens)
      const int channel_dst = blockIdx.y;
 diff --git a/ggml/src/ggml-cuda/mmvq-ksplit-body.inc b/ggml/src/ggml-cuda/mmvq-ksplit-body.inc
-index 02c50b4b7..f549fdbf1 100644
+index 607656fb4..53f817b2f 100644
 --- a/ggml/src/ggml-cuda/mmvq-ksplit-body.inc
 +++ b/ggml/src/ggml-cuda/mmvq-ksplit-body.inc
 @@ -24,6 +24,20 @@
      constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
  
-     const     int tid = warp_size*threadIdx.y + threadIdx.x;
+     const     int tid = nwarps > 1 ? warp_size*threadIdx.y + threadIdx.x : threadIdx.x;
 +#if defined(RDNA4)
 +    __shared__ uint32_t iq3s_grid_sh[type == GGML_TYPE_IQ3_S ? 512 : 1];
 +    if constexpr (type == GGML_TYPE_IQ3_S) {
@@ -20325,10 +20325,10 @@ index c519beb53..3e5b70786 100644
  
  // The dense dispatch (mmvq.cu) instantiates the surrounding per-type switch, so every
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index d34da0229..434942937 100644
+index 945101df5..7f8c39beb 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
-@@ -2727,7 +2727,7 @@ bool ggml_cuda_mul_mat_vec_q_group_supports_type(const ggml_type type) {
+@@ -2775,7 +2775,7 @@ bool ggml_cuda_mul_mat_vec_q_group_supports_type(const ggml_type type) {
  
  void ggml_cuda_mul_mat_vec_q(
          ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
@@ -20337,7 +20337,7 @@ index d34da0229..434942937 100644
      GGML_ASSERT(        src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
      GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
      GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
-@@ -2735,6 +2735,7 @@ void ggml_cuda_mul_mat_vec_q(
+@@ -2783,6 +2783,7 @@ void ggml_cuda_mul_mat_vec_q(
      GGML_TENSOR_BINARY_OP_LOCALS;
  
      cudaStream_t stream = ctx.stream();
@@ -20345,7 +20345,7 @@ index d34da0229..434942937 100644
  
      const size_t ts_src0 = ggml_type_size(src0->type);
      const size_t ts_src1 = ggml_type_size(src1->type);
-@@ -2839,7 +2840,7 @@ void ggml_cuda_mul_mat_vec_q(
+@@ -2887,7 +2888,7 @@ void ggml_cuda_mul_mat_vec_q(
          // 1-token fused gate/up + GLU: publish the GLU output's Q8_1 (the down projection's input) from the kernel, so the
          // down MUL_MAT_ID finds it in the quantize cache and skips its quantize_q8_1 launch.  GGML_CUDA_MOE_GLU_Q8=0: off.
          static const bool glu_q8_on = [] { const char * e = getenv("GGML_CUDA_MOE_GLU_Q8"); return e == nullptr || atoi(e) != 0; }();
@@ -20354,7 +20354,7 @@ index d34da0229..434942937 100644
                  dst->ne[2] == 1 && dst->ne[3] == 1 && dst->ne[0] % QK8_1 == 0 &&
                  ggml_is_contiguous(dst) && dst->ne[1]*(dst->ne[0]/QK8_1) <= GGML_CUDA_MOE_GLU_Q8_CNT) {
              const int64_t ne0_padded = GGML_PAD(dst->ne[0], MATRIX_ROW_PADDING);
-@@ -2970,14 +2971,23 @@ void ggml_cuda_mul_mat_vec_q(
+@@ -3018,14 +3019,23 @@ void ggml_cuda_mul_mat_vec_q(
          const int64_t src1_s11 = src1->nb[1] / ts_src1;
          const int64_t src1_s12 = src1->nb[2] / ts_src1;
          const int64_t src1_s13 = src1->nb[3] / ts_src1;
@@ -20382,7 +20382,7 @@ index d34da0229..434942937 100644
          }
      }
  
-@@ -3003,6 +3013,27 @@ void ggml_cuda_mul_mat_vec_q(
+@@ -3051,6 +3061,27 @@ void ggml_cuda_mul_mat_vec_q(
  
      const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
  

@@ -1,4 +1,4 @@
-From da6c7e33d1e0d507c42bf58e198c6a13993901b4 Mon Sep 17 00:00:00 2001
+From 026ea222f2f609eafdb2ae471b2d39f43b0afcb6 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:48 -0600
 Subject: [PATCH 07/20] rdna-boosts: block 0007: the small kernels: norm,
@@ -110,7 +110,7 @@ r640 (contributor PR #644, register @Radu0120): RDNA3_0 verify-step matmul savin
  ggml/src/ggml-cuda/mmq-few.cu                 | 319 +++++--
  ggml/src/ggml-cuda/mmq-few.cuh                |   5 +
  ggml/src/ggml-cuda/mmvf.cu                    |   6 +
- ggml/src/ggml-cuda/mmvq-ksplit-body.inc       | 383 ++++++++
+ ggml/src/ggml-cuda/mmvq-ksplit-body.inc       | 385 ++++++++
  ggml/src/ggml-cuda/mmvq-moe.cu                |  15 +
  ggml/src/ggml-cuda/mmvq-moe.cuh               |   1 +
  ggml/src/ggml-cuda/mmvq-rdna.cuh              |   1 +
@@ -158,7 +158,7 @@ r640 (contributor PR #644, register @Radu0120): RDNA3_0 verify-step matmul savin
  tests/test-fusion-gate-beta-multiseq.cpp      |   2 +
  tests/test-logits-width-probe.cpp             | 238 +++++
  tests/test-recurrent-state-depth.cpp          | 316 +++++++
- 89 files changed, 6748 insertions(+), 664 deletions(-)
+ 89 files changed, 6750 insertions(+), 664 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/gdn-norm-gate.cuh
  create mode 100644 ggml/src/ggml-cuda/mmvq-ksplit-body.inc
  create mode 100644 ggml/src/ggml-cuda/ssm-gate-beta-q8.cuh
@@ -3889,10 +3889,10 @@ index 9d23df7b8..3330fbdd3 100644
      const ggml_tensor * x = mul->src[0] == sig ? mul->src[1] : mul->src[0];
 diff --git a/ggml/src/ggml-cuda/mmvq-ksplit-body.inc b/ggml/src/ggml-cuda/mmvq-ksplit-body.inc
 new file mode 100644
-index 000000000..02c50b4b7
+index 000000000..607656fb4
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/mmvq-ksplit-body.inc
-@@ -0,0 +1,383 @@
+@@ -0,0 +1,385 @@
 +// The body of mul_mat_vec_q_ksplit (mmvq.cu), also the body of mul_mat_vec_q_ksplit_body for the mixed-type row
 +// concat.  It is included into both rather than having the kernel call the device function: inlined as a function,
 +// the body compiles differently in the multi-column kernels (gfx1201: fewer VGPRs, longer code), which cost 6-7 %
@@ -3918,7 +3918,7 @@ index 000000000..02c50b4b7
 +
 +    constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
 +
-+    const     int tid = warp_size*threadIdx.y + threadIdx.x;
++    const     int tid = nwarps > 1 ? warp_size*threadIdx.y + threadIdx.x : threadIdx.x;
 +    constexpr bool row_loop = mmvq_decode_grid_loop_type(type) && ncols_dst == 1 && rows_per_cuda_block <= 2 && nwarps == 1;
 +    for (int row0_g = rows_per_cuda_block*(MMVQ_KSPLIT_BLOCK_X); ; row0_g += rows_per_cuda_block*gridDim.x) {
 +    if (nrows_loop != 0 && uint32_t(row0_g) >= nrows_loop) {
@@ -4114,23 +4114,25 @@ index 000000000..02c50b4b7
 +    __shared__ float tmp_shared[nwarps-1 > 0 ? nwarps-1 : 1][ncols_dst][rows_per_cuda_block][warp_size];
 +    [[maybe_unused]] __shared__ float tmp_shared_gate[(has_fusion && (nwarps-1 > 0)) ? nwarps-1 : 1][ncols_dst][rows_per_cuda_block][warp_size];
 +
-+    if (threadIdx.y > 0) {
++    if constexpr (nwarps > 1) {
++        if (threadIdx.y > 0) {
 +#pragma unroll
-+        for (int j = 0; j < ncols_dst; ++j) {
++            for (int j = 0; j < ncols_dst; ++j) {
 +#pragma unroll
-+            for (int i = 0; i < rows_per_cuda_block; ++i) {
-+                tmp_shared[threadIdx.y-1][j][i][threadIdx.x] = tmp[j][i];
-+                if constexpr (has_fusion) {
-+                    if (use_gate) {
-+                        tmp_shared_gate[threadIdx.y-1][j][i][threadIdx.x] = tmp_gate[j][i];
++                for (int i = 0; i < rows_per_cuda_block; ++i) {
++                    tmp_shared[threadIdx.y-1][j][i][threadIdx.x] = tmp[j][i];
++                    if constexpr (has_fusion) {
++                        if (use_gate) {
++                            tmp_shared_gate[threadIdx.y-1][j][i][threadIdx.x] = tmp_gate[j][i];
++                        }
 +                    }
 +                }
 +            }
 +        }
-+    }
-+    __syncthreads();
-+    if (threadIdx.y > 0) {
-+        return;
++        __syncthreads();
++        if (threadIdx.y > 0) {
++            return;
++        }
 +    }
 +
 +    dst += sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row0;
