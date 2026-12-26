@@ -16,6 +16,15 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261226.007 (r648) -- TODO #501 filed for the Linux-side CPU-miss pool default-on validation
+
+Filed `TODO.md` #501 (next free handle advanced to `#502`) to track our Linux-side validation scope for the
+CPU-miss MoE expert pool before default-on promotion: 128K/32K coherence, gate 87 + release ladder, two-slot
+and `-np 4` server concurrency, the full `-sm layer`/`-sm tensor` matrix including short-run oracle
+amortization, MTP acceptance parity, prefill-side role, and the default-on policy/gate/numeric-record change.
+The Windows-side arms stay with the submitter per the PR #657 split; results combine before the default flip.
+Docs-only change: no block, patch set or release changed.
+
 ## 261226.006 (r648) -- PR #657 default-on follow-up split agreed with the submitter
 
 Posted a follow-up comment on PR #657 splitting the remaining default-on work between the Linux-side validation the delivery repo can run (128K/32K coherence on gfx1201/gfx1100, full gate 87/release ladder, two-slot/server concurrency, `-sm layer`/`-sm tensor` matrix including the short-run oracle amortization, MTP acceptance parity, prefill-side role, and the default-on policy/gate/numeric-record change) and the Windows-side validation the submitter can run on their 2x R9700 (fault-injection 0-ULP, 32K coherence, `IQ3_S` MTP parity, `-np 4`, `-sm layer`/`-sm tensor`, MSVC host tests, short-run amortization, and any code-change follow-up).  Results to be combined on the PR before the default-on promotion decision.  Comment: https://github.com/stew675/llama-cpp-rdna-boosts/pull/657#issuecomment-8095716005.  Docs-only change: no block, patch set or release changed.
