@@ -808,3 +808,180 @@ mode 3, no indexer census sync; log `results/step3-299k-mode3-lv4-pin.log`):**
 - **Measurement note for future STEP 3 work:** `llama-bench -p P` warm reps have no checkpoint short
   chunks and prime `pipe_wide_prev`, so they do not show either fix; use `llama-cli -f prompt` (fresh) or
   a non-multiple `-p` / server prompt split to see the fixed ~1 s per-prompt overhead.
+
+## 10. STEP 4 — RDNA4 MXFP4 grouped expert path (2026-12-25)
+
+**Status:** STEP 4 measurement-first baseline and the first RDNA4 MXFP4 grouped-expert
+implementation are complete on the WIP branch; nothing is in `patches/`, no delivery default or
+`TODO.md` item changed.  WIP code is on `~/llama.cpp` branch `wip/nemochonk-prefill` at commit
+`34824f106` (base `b27a1145a`, built in `build-rocm`).  Files moved:
+`ggml/src/ggml-cuda/common-context.cuh`, `ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu`,
+`ggml/src/ggml-cuda/mm.cu`, `ggml/src/ggml-cuda/mmb.cu`, `ggml/src/ggml-cuda/mmb.cuh`,
+`ggml/src/ggml-cuda/mmq.cu`, `ggml/src/ggml-cuda/mmq.cuh`.
+
+Default-off WIP switch `LLAMA_NEMOCHONK_MXFP4_EXPERT` (bitmask, `0` = current MMQ path):
+- `1` (bit 0): enable the exact per-32 Q8_1 x MXFP4 INT8-WMMA grouped/tiled routed-expert
+  kernel (`mmb_routed_exact_gemm_kernel<128,128,2>` / `<64,32,2>`) on RDNA4 (`gfx12`).  This is
+  the existing gfx11 exact routed path activated for gfx12; its activation-cache pool-stack
+  acquisition was moved before the plain pool temporaries (the VMM pool's LIFO assertion aborted
+  otherwise).  Weights stay packed MXFP4, dequantised to int8 codes in registers/LDS with the
+  UE8M0 scale applied per 32-block; activations are the exact per-32 Q8_1 cache.
+- `2` (bit 1): RDNA4 Clamped-ReLU² (`SCALE->TANH->SCALE->RELU->SQR`) one-kernel fusion
+  (`ggml_cuda_ffn_act_f32_try_fuse`), plus the Q8_1 cache producer when the downstream MUL_MAT(_ID)
+  is in the same split.  Bit-identical to `softcap_f32` + `op_relu_sqr`.
+- `4` (bit 2): routed-compact MMQ MXFP4 comparison arm (`mul_mat_q_routed_compact`, exact MMQ
+  arithmetic, J bands for MXFP4).  Neutral; kept only as an A/B arm.
+- `8` (bit 3): optionally fuse the routed up MUL_MAT_ID epilogue with its Clamped-ReLU² chain
+  (writes the activated F32 result into the SQR tensor and skips the 5 chain nodes).  Bit-identical;
+  neutral at 32K; kept as an experimental arm.
+
+Census: `LLAMA_NEMOCHONK_MXFP4_EXPERT_CENSUS=1` (aggregated at context teardown, no per-call sync):
+`NEMOCHONK_MXFP4_EXPERT_CENSUS dev=0 mode=3 path=exact_int8_wmma weights=mxfp4_packed_lds_int8
+act=q8_1_per32 calls=224 tokens=1835008 slots=18350080 experts=114688 avg_rows_per_expert=160.00
+big_launches=224 small_launches=224 act_fused=0` (32K, 4 chunks x 28 MoE layers x up/down;
+`act_fused=28` in mode 11 at 8K).  The op-matrix run under mode 3 reports `calls=18 tokens=2322
+slots=5418 experts=120 avg_rows_per_expert=45.15`, proving the new path is exercised by
+`test-backend-ops`, not vacuous.
+
+### 10.1 Measurement-first: current routed-expert path and op-level baseline
+
+**Dispatch confirmation on gfx1201** (rocprofv3 on the new WIP harness
+`wip/nemochonk-prefill/tools/mmid-bench`, `~/.cache/rdna-boosts/nemochonk-prefill/profiles/step4-mmid-base/`):
+the current MXFP4 MUL_MAT_ID runs `mul_mat_q<(ggml_type)39 (MXFP4),80,...>` with 256 threads
+(32x8) and 192 VGPR; grid x up = 32 M-tiles (M=4096/128), down = 6 M-tiles (M=768/128),
+grid y = `ntj = min(T*n_used, ceil(T*n_used/J) + 512)` = 1536 at 160 rows/expert; source
+act is quantised by `quantize_mmq_q8_1` (`src1` F32 from the graph).  At 240 rows/expert the
+generic J chooser picks `mul_mat_q<MXFP4,128>` (1472 y-blocks).  MMB routed is not reached on
+RDNA4 by default (`mmb_routed_flag()` default 0 and the routed predicate is RDNA3/RDNA3_5-only),
+and the existing `prefill MoE fusions` census remains `mmb_glu=0/0 mmq_triple=0/0 pair=0/0
+swiglu_down=0/0`.
+
+**Op-level baseline** (`mmid-bench -type f32 -iters 5`, 512 experts, n_used=10, M/K as shown,
+round-robin routing so every expert receives ~R rows; GPU best-of-5, including the op's own
+activation quantise; logs `results/step4-mmid-bench-*.log`):
+
+| shape | rows/exp (T) | mode 0 MMQ tok/s (TFLOPS) | mode 1 grouped (TFLOPS) | mode 4 compact MMQ (TFLOPS) |
+|---|---:|---:|---:|---:|
+| up M=4096 K=768 | 32 (1639) | 33.29 | 32.56 | 32.88 |
+| up | 64 (3277) | 39.73 | **57.02** | 35.50 |
+| up | 128 (6554) | 42.05 | **79.24** | 42.08 |
+| up | 160 (8192) | 46.40 | **61.43** | 45.83 |
+| up | 240 (12288) | 49.52 | **78.17** | 48.89 |
+| down M=768 K=4096 | 32 | 39.45 | 29.76 | 37.51 |
+| down | 64 | 52.23 | 48.09 | 43.00 |
+| down | 128 | 52.96 | **61.86** | 53.22 |
+| down | 160 | **59.86** | 32.53 | 60.13 |
+| down | 240 | **62.09** | 26.79 | 62.20 |
+
+Interpretation: the grouped exact INT8-WMMA kernel is a large win on the up projection (`M=4096`,
+small K=768) once an expert has >=64 rows and on down at exactly one BN=128 tile (128 rows).  On
+down at 160/240 rows it loses badly: the fixed BN=128 tile splits 160 rows into 128+32 (2 tiles
+doing 256 columns of work and re-reading weights twice), while the generic MMQ chooser picks
+J=80/128; the grouped kernel's activation gather from original token-slot order also loses the
+row-streaming locality the compact quantise gives MMQ.  The model's real routing distribution is
+more skewed (small kernel `<64,32>` handles the low-count experts; trace below), so the grouped
+path still wins on the model; for promotion a shape- or tail-aware down tiling is needed.
+The compact-MMQ comparison arm (bit 2) is within noise of the current plain MMQ at every shape.
+
+A negative experiment was recorded and reverted: storing the Q8_1 int8 activation K-block-major
+`[kb64][row][64]` (`results/step4-mmid-bench-mode1t-f32.log`) made down 160/240 rows *slower*
+(29.26 / 45.90 ms vs 15.8 / 28.8 ms, kernel 26.8 ms vs 12.6 ms at 160) because the kernel lost the
+per-row sequential K stream (prefetch/first-touch locality); the activation cache remains the
+existing row-major per-32 Q8_1 layout.
+
+**Op-level correctness** (`mmid-bench --check`, GPU vs CPU backend at the real dimensions):
+up/rows32 NMSE `3.461e-8` maxabs `0.336`; up/rows160 NMSE `3.491e-8` maxabs `0.559`;
+down/rows32 NMSE `3.482e-8` maxabs `0.540`; down/rows160 NMSE `3.489e-8` maxabs `0.609`
+(logs `results/step4-mmid-check-{up,down}-mode3.log`; well inside the 5e-4 op-matrix tolerance).
+The existing `test-backend-ops` matrix (dynamically linked against the current WIP library) passes
+**134/134** `MUL_MAT_ID` MXFP4 cases and **99/99** `MUL_MAT` MXFP4 cases under mode 3
+(`results/step4-test-mmid-mxfp4-mode3.log`, `results/step4-test-mmat-mxfp4-mode3.log`, with the
+census above proving 18 calls hit the new path).  Against the existing GPU MMQ chain the arithmetic
+is bit-identical (model logits KLD 0.000000 below).
+
+### 10.2 Model oracles (mode 3 = grouped kernel + activation fusion; S3+I1+STEP3=3)
+
+- **8K same-seed greedy text** (`prompt-8192.txt`, `-n 20 --seed 42 --temp 0`, pinned
+  `MOE_EXPERT_HEATMAP=load ROCBLAS_USE_HIPBLASLT=0`): `117 chars sha=77e8cc853f26`
+  (`results/step4-8k-text-mode3.log`) — identical to STEP 2/3.
+- **Final-token logits** (`tools/logits-dump` + `tools/compare-logits.py`, pinned): mode 3 vs
+  STEP 3 dumps 8K `mean_KLD=0.000000 same_top1=True maxabs=0.000000`
+  (`step4-logits-8192-mode3.bin`), 32K `0.000000 / True / 0.000000`
+  (`step4-logits-32768-mode3.bin`).  Mode 11 (with up-epilogue fusion) 8K also 0.000000
+  (`step4-logits-8192-mode11.bin`).
+- **32K prefill-logit KLD gate** (existing base `~/.cache/rdna-boosts/nemochonk-prefill/kld-32768-ub8192.kld`):
+  **mean KLD 0.000570, same-top-p 98.968 % PASS** (`results/step4-kld-32768-gate.log`), identical
+  to STEP 1/2/3; GPU fault check clean.
+- **MTP verify** (`--model-draft mtp-...Q8_0.gguf --spec-type draft-mtp --spec-draft-n-max 3
+  --spec-draft-p-min 0.05`, 8K prompt, mode 3): plain `--spec-type none` and draft both read
+  `117 chars sha=77e8cc853f26` (`step4-mtp-8k-mode3-{none,draft}.log`).
+- **Decode** (`llama-bench -p 0 -n 32 -ub 512`, pinned): mode 0 `35.78 t/s` vs mode 3 `36.94 t/s`
+  (within run noise; the grouped path is gated to `T>=64`, decode/verify stay on MMVQ).
+
+### 10.3 Performance and memory
+
+**Warm aligned `llama-bench`** (`-p <P> -n 0 -ngl 99 -ncmoe 40 --host-experts auto -fa on
+-ctk q8_0 -ctv q8_0 -b 8192 -ub 8192 -r 1 -o md`; pinned arms include
+`MOE_EXPERT_HEATMAP=load ROCBLAS_USE_HIPBLASLT=0 MOE_HOST_POOL_STAGE_BULK=1`; logs
+`results/step4-bench-*.log`):
+
+| prompt | arm | mode 0 (MMQ) | mode 3 (STEP 4) | delta |
+|---|---|---:|---:|---:|
+| 32K pinned | warm bench | 1489.13 | **1541.25** | **+3.5 %** |
+| 64K pinned | warm bench | 1431.08 | **1472.55** | **+2.9 %** |
+| 131K production default | warm bench | 2491.98 | **2618.28** | **+5.1 %** |
+
+**Fresh `llama-cli` pinned prompt** (`-f prompt-<P>.txt -n 0 --no-display-prompt --single-turn`,
+same flags, S3+I1+STEP3=3, `MOE_HOST_POOL_STAGE_BULK=1`; logs `results/step4-ab2-*.log`):
+
+| prompt | mode 0 | mode 2 (fusion only) | mode 3 (grouped+fusion) | mode 11 (+epilogue) |
+|---|---:|---:|---:|---:|
+| 8K | 1407.8 t/s | 1422.6 t/s (+1.1 %) | **1444.0 t/s (+2.6 %)** | 1449.9 t/s (+3.0 %) |
+| 32K | 1419.9 t/s | 1449.4 t/s (+2.1 %) | **1469.1 t/s (+3.5 %)** | 1466.8 t/s (+3.3 %) |
+
+(The mode-2 fresh arms are from `results/step4-ab-pp*-mode2.log`; mode 0/3/11 from the final-build
+`step4-ab2-*` logs.  Mode 11's epilogue fusion is bit-identical but neutral, so mode 3 is the
+recommended WIP arm.)
+
+**Kernel trace (32K pinned, `-ub 8192`, mode 3)** —
+`~/.cache/rdna-boosts/nemochonk-prefill/profiles/32k-ub8192-pin-step4-mode3/` (total kernel
+20 722.8 ms; baseline STEP 3 trace 22 963.7 ms, noting the baseline trace predates the STEP 3
+switch/fusion comparison):
+- grouped kernel `mmb_routed_exact_gemm_kernel<128,128,2>` big 1263.1 ms + small `<64,32,2>` 135.5 ms
+  (versus baseline `mul_mat_q<MXFP4,80>` 1760.6 ms);
+- activation quantise `mmb_q80_quant_act_kernel` 351.8 ms (versus `quantize_mmq_q8_1` 560 ms);
+- routed/shared/dense activation `ffn_act_f32_kernel` 639.3 ms replacing `softcap_f32` 620.0 +
+  `op_relu_sqr` 600.4 ms;
+- dense exact-order BF16 `mmb_bf16_exact_kernel` remains 13 017.4 ms (62.8 %, the pinned dense
+  path — STEP 6 territory); indexer filter 722.9 ms; sparse attention 544.3 ms; GDP/staging unchanged.
+
+**299K milestone (mode 3, pinned `-lv 4`, `-c 300032 -ub 8192`, prompt-299008;
+`results/step4-299k-mode3-lv4-pin.log`):**
+- prompt eval **1057.9 tok/s** (STEP 3 mode 3: 1038.60 tok/s);
+- startup `ROCm0` compute buffer reserve **8995.39 MiB** (unchanged), startup expert-cache arena
+  **11 959.5 MiB** above the **8225.3 MiB** floor with **no `below the floor` warning**; final
+  **`GPU arena_resident 18018.9 MiB`**;
+- `prefill fills: ok=2072 host_copies=1690752.0 MiB` (same staging set/bytes as STEP 3; the
+  grouped path's Q8_1 cache buffer is the same size as the MMQ quantise buffer);
+- census: `calls=2072 tokens=16745008 slots=167450080 experts=1060864 avg_rows_per_expert=157.84`.
+
+### 10.4 Findings and open points
+
+- **The exact INT8-WMMA per-32 path is numerically exact** at op and model level (0.000000 logits,
+  0.000570 / 98.968 % KLD gate identical), so the BF16-dequant/WMMA variant was not pursued as the
+  default direction: it would be a family switch (BF16 activation precision) and doubles activation
+  bandwidth, while the packed MXFP4 -> int8 LDS dequant is exact and already faster than MMQ on the
+  up projection.  If a lossy BF16 arm is wanted for a future A/B, it would need its own KLD record.
+- **Down projection tiling is the main remaining weakness**: fixed BN=128 + per-token gather loses
+  at 160/240 rows/expert on uniform routing.  Next work should add a tail-aware/flexible token tile
+  (e.g., BN=64/96 bands, or mixed big+tail descriptors) and/or compact the activation gather; the
+  model-level win so far comes from up + activation fusion + skewed expert counts.
+- **The Q8_1 cache cannot be carried across the split boundary** between the up+activation split and
+  the down MUL_MAT_ID split (the backend clears per-compute caches at split end), so the down op
+  still runs its own `mmb_q80_quant_act_kernel` (351.8 ms at 32K).  Fusing the activation into the
+  down split (or the up epilogue) still owes a cross-split design; the up-epilogue bit (8) removes
+  the raw up output round-trip but its tanh epilogue cost was neutral at 32K.
+- **No delivery action taken**: all switches default off, delivery default unchanged, no `TODO`
+  change, no block proposed.  Before any promotion: re-run the full release gates on the release
+  tree, record the 3-device / host-pool / MTP gates and the B300/131K perf, and resolve the down
+  tiling loss.

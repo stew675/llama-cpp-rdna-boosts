@@ -1,0 +1,2917 @@
+diff --git a/ggml/include/ggml-rpc.h b/ggml/include/ggml-rpc.h
+index aa04103ee..66ac2c199 100644
+--- a/ggml/include/ggml-rpc.h
++++ b/ggml/include/ggml-rpc.h
+@@ -16,10 +16,10 @@ extern "C" {
+ // SIGMOID_BACK (re-base 261130, upstream ad50351f5) = 110.
+ // 12 (re-base 261130, D101 option A): GGML_MAX_SRC 10 -> 12, so `rpc_tensor.src[]` is two entries wider
+ // and the wire layout changes even though the op table does not -- a peer must refuse that too.
+-#define RPC_PROTO_PATCH_VERSION    12
++#define RPC_PROTO_PATCH_VERSION    13
+ 
+ #ifdef  __cplusplus
+-static_assert(GGML_OP_COUNT == 110, "GGML_OP_COUNT has changed - update RPC_PROTO_PATCH_VERSION");
++static_assert(GGML_OP_COUNT == 111, "GGML_OP_COUNT has changed - update RPC_PROTO_PATCH_VERSION");
+ #endif
+ 
+ #define GGML_RPC_MAX_SERVERS       16
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index 576a2608a..3319a6715 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -62,6 +62,8 @@
+ #define GGML_FA_EXT_SRC_KQ_DERIVED_CELL_POS 8
+ #define GGML_FA_EXT_SRC_KQ_DERIVED_TOK_LO   9
+ #define GGML_FA_EXT_SRC_KQ_DERIVED_TOK_HI  10
++// WIP NemoChonk prefill campaign (STEP 1B): direct top_k -> sparse union+membership compaction
++#define GGML_FA_EXT_SRC_SPARSE_TOPK        11
+ #define GGML_MAX_SRC            12
+ 
+ #ifdef __cplusplus
+@@ -432,6 +434,7 @@ extern "C" {
+         GGML_OP_SOLVE_TRI,
+         GGML_OP_GATED_DELTA_NET,
+         GGML_OP_LIGHTNING_INDEXER,
++        GGML_OP_LIGHTNING_INDEXER_TOPK,
+         GGML_OP_DSV4_HC_COMB,
+         GGML_OP_DSV4_HC_PRE,
+         GGML_OP_DSV4_HC_POST,
+@@ -2358,6 +2361,12 @@ extern "C" {
+             struct ggml_tensor * a,
+             int32_t              n_kv_max);
+ 
++    // WIP NemoChonk prefill campaign (STEP 1B): supply the top_k index tensor directly so the
++    // backend builds the sparse union + per-query membership without a dense [n_kv, T] mask.
++    GGML_API void ggml_flash_attn_ext_set_sparse_topk(
++            struct ggml_tensor * a,
++            struct ggml_tensor * top_k);
++
+     GGML_API void ggml_flash_attn_ext_set_sinks(
+             struct ggml_tensor * a,
+             struct ggml_tensor * sinks);
+@@ -2582,6 +2591,25 @@ extern "C" {
+             struct ggml_tensor  * weights,
+             struct ggml_tensor  * mask);
+ 
++    // WIP NemoChonk prefill campaign (STEP 2): filtered/streamed lightning indexer + exact top-k.
++    // Same inputs as ggml_lightning_indexer plus k; result [k, n_batch, 1, ne3] I32.  The full
++    // [n_kv, n_batch] F32 score matrix is never materialised by the candidate path.
++    GGML_API struct ggml_tensor * ggml_lightning_indexer_top_k(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * q,
++            struct ggml_tensor  * k,
++            struct ggml_tensor  * weights,
++            struct ggml_tensor  * mask,
++            int                   top_k);
++
++    // WIP STEP 2 harness/diagnostic configuration: sample stride, sample-rank margin (0 = auto) and
++    // candidate capacity per row (0 = auto).  These do not affect the model default.
++    GGML_API void ggml_lightning_indexer_top_k_set_config(
++            struct ggml_tensor * a,
++            int32_t              sample_stride,
++            int32_t              sample_margin,
++            int32_t              cand_cap);
++
+     // DeepSeek V4 hyper-connections (ref. https://arxiv.org/pdf/2512.24880)
+     // In short these operations are replacements for the original residual connection (x = transformer(x) + x)
+     // using a richer representation through streams.
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 7be6aff1f..b5c0c0491 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -3361,6 +3361,32 @@ static constexpr int64_t SCHED_STAGE_CAPTURE_SAFE_TOKENS = 32;
+ static bool sched_stage_is_host_weight(const struct ggml_tensor * input);
+ static bool sched_stage_exposure_decides(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split,
+                                          ggml_backend_t backend);
++
++// WIP NemoChonk prefill campaign (STEP 3): default-off staging/prompt-pass switches.
++//   bit 0 (1): allow the staging pipeline on the FIRST wide graph (no prior wide graph to measure a
++//              gather from); the slab transport region is already carved, so the first chunk stages
++//              instead of serialising the whole host expert set through the compute-stream gather.
++//   bit 1 (2): when a short chunk/tail inside the decode/verify band declines the cache take-over,
++//              serve it with the device gather (one kernel per table) instead of the scheduler's
++//              per-used-run pageable fallback (hundreds of tiny copies), before the normal copy.
++// Census: LLAMA_NEMOCHONK_STEP3_CENSUS=1 prints the per-pass staged tables/bytes/rows-per-expert
++// and the per-table tail-gather census.  Never enabled by the delivery default.
++static int ggml_backend_sched_step3_mode(void) {
++    static const int mode = [] {
++        const char * e = getenv("LLAMA_NEMOCHONK_STEP3");
++        return (e != nullptr && e[0] != '\0') ? atoi(e) : 0;
++    }();
++    return mode;
++}
++
++static bool ggml_backend_sched_step3_census(void) {
++    static const bool on = [] {
++        const char * e = getenv("LLAMA_NEMOCHONK_STEP3_CENSUS");
++        return e != nullptr && e[0] != '\0' && atoi(e) != 0;
++    }();
++    return on;
++}
++
+ static bool sched_input_gatherable(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split,
+                                    const struct ggml_tensor * input, const struct ggml_tensor * input_cpy);
+ static int64_t sched_stage_min_tokens(ggml_backend_sched_t sched);
+@@ -4004,7 +4030,8 @@ static bool sched_stage_exposure_decides(ggml_backend_sched_t sched, struct ggml
+     if (tok <= 0 || host_bytes <= covered) {
+         return false;   // fully resident (or nothing to read): the gather fetches nothing
+     }
+-    if (!sched->pipe_wide_prev) {
++    const bool step3_first_stage = !sched->pipe_wide_prev && (ggml_backend_sched_step3_mode() & 1) != 0;
++    if (!sched->pipe_wide_prev && !step3_first_stage) {
+         return false;   // the first wide ubatch has nothing to overlap the fill with: gather this one
+     }
+     const double exposed = (double) (host_bytes - covered);
+@@ -4053,6 +4080,16 @@ static bool sched_stage_exposure_decides(ggml_backend_sched_t sched, struct ggml
+     //                         and the form-calibrated exposure decides.
+     const bool stage = measured ? (ratio <= fill_ratio && (ratio <= 1.0 || us_per_tok >= thr_form))
+                                 : (us_per_tok >= thr_form);
++    if (step3_first_stage && ggml_backend_sched_step3_census()) {
++        static bool logged = false;
++        if (!logged) {
++            logged = true;
++            GGML_LOG_INFO("%s: STEP3 stage-first: first wide graph n_tok=%lld exposed=%.1f MiB "
++                          "us/tok=%.1f vs %.1f -> %s (no prior gather measurement)\n",
++                          __func__, (long long) tok, exposed / (1024.0 * 1024.0), us_per_tok, thr_form,
++                          stage ? "STAGE" : "gather");
++        }
++    }
+     // The decision is INFO, not gated on `GGML_SCHED_STAGE_SELECT_DEBUG` (issue #388: the reporter's first run
+     // could not read it because the line needed the debug variable, and a transport decision nobody can see is
+     // not auditable).  One line per wide graph, capped so a long prefill cannot flood the log.
+@@ -4684,6 +4721,32 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+                     // full-tensor expert copy below is skipped for this input.
+                     return false;
+                 }
++                // WIP STEP 3: a short chunk/tail whose take-over declined (a stood-down table, or a
++                // residency state the decode remap cannot express) used to fall through to the
++                // per-used-run copy below -- hundreds of tiny pageable/D2D ranges per ubatch.  Serve it
++                // with the device gather: one kernel per table, routing read on the device, no id host
++                // readback and no run fragmentation.  Same stream as update_host, so the arena state it
++                // just touched is ordered.
++                if ((ggml_backend_sched_step3_mode() & 2) != 0 &&
++                    ids_tensor->buffer != NULL && !ggml_backend_buffer_is_host(ids_tensor->buffer) &&
++                    split_backend->iface.moe_cache_gather != NULL &&
++                    split_backend->iface.moe_cache_gather(split_backend, input, input_cpy, ids_tensor, 0, -1)) {
++                    if (ggml_backend_sched_step3_census()) {
++                        static int64_t n_logged = 0;
++                        if (n_logged++ < 64) {
++                            const int64_t n_tok = ids_tensor->ne[1];
++                            const int64_t n_used = ids_tensor->ne[0];
++                            const int64_t n_exp = input->ne[2] > 0 ? input->ne[2] : 1;
++                            GGML_LOG_INFO("%s: STEP3 tail-gather: n_tok=%lld n_used=%lld n_expert=%lld "
++                                          "table=%.1f MiB rows/expert=%.2f\n",
++                                          __func__, (long long) n_tok, (long long) n_used,
++                                          (long long) n_exp, (double) ggml_nbytes(input) / (1024.0*1024.0),
++                                          (double) (n_tok * n_used) / (double) n_exp);
++                        }
++                    }
++                    sched->tr_gathered_cur = true;
++                    return false;
++                }
+             }
+ 
+             // wip/apu-expert-gtt P5: PREFILL STREAMING.  The backend's own store may already hold some of these
+@@ -5089,6 +5152,40 @@ static void ggml_backend_sched_pipe_begin(ggml_backend_sched_t sched) {
+                 }
+             }
+         }
++        if (ggml_backend_sched_step3_census() && sched->pipe_n_host > 0) {
++            int n_tables = 0;
++            size_t host_bytes = 0;
++            int64_t n_tok = 0, n_used = 0, n_expert = 0;
++            for (int h = 0; h < sched->pipe_n_host; h++) {
++                const struct ggml_backend_sched_split * sp = &sched->splits[sched->pipe_host[h]];
++                const int64_t tok = sched_stage_batch_tokens(sp);
++                if (tok > n_tok) { n_tok = tok; }
++                for (int i = 0; i < sp->n_inputs; i++) {
++                    const struct ggml_tensor * input = sp->inputs[i].tensor;
++                    if (!sched_stage_is_host_weight(input)) {
++                        continue;
++                    }
++                    n_tables++;
++                    host_bytes += ggml_nbytes(input);
++                    if (n_used == 0) {
++                        for (int ni = 0; ni < sp->graph.n_nodes; ni++) {
++                            const struct ggml_tensor * nd = sp->graph.nodes[ni];
++                            if (nd != NULL && nd->op == GGML_OP_MUL_MAT_ID && nd->src[2] != NULL &&
++                                nd->src[0] != NULL && nd->src[2]->ne[0] > 0 && nd->src[0]->ne[2] > 0) {
++                                n_used = nd->src[2]->ne[0];
++                                n_expert = nd->src[0]->ne[2];
++                                break;
++                            }
++                        }
++                    }
++                }
++            }
++            GGML_LOG_INFO("%s: STEP3 pass census: n_tok=%lld staged_tables=%d host_bytes=%.1f MiB "
++                          "n_used=%lld n_expert=%lld rows_per_expert=%.2f\n",
++                          __func__, (long long) n_tok, n_tables, (double) host_bytes / (1024.0*1024.0),
++                          (long long) n_used, (long long) n_expert,
++                          (n_used > 0 && n_expert > 0) ? (double) (n_tok * n_used) / (double) n_expert : 0.0);
++        }
+         const bool pipe_size_grew = graph_max > sched->pipe_size;
+         if (pipe_size_grew) {
+             sched->pipe_size = graph_max;
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index 421041aed..44d3b0129 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -2311,6 +2311,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
+             {
+                 ggml_compute_forward_lightning_indexer(params, tensor);
+             } break;
++        case GGML_OP_LIGHTNING_INDEXER_TOPK:
++            {
++                ggml_compute_forward_lightning_indexer_topk(params, tensor);
++            } break;
+         case GGML_OP_DSV4_HC_COMB:
+             {
+                 ggml_compute_forward_dsv4_hc_comb(params, tensor);
+@@ -2684,6 +2688,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
+         case GGML_OP_SSM_CONV:
+         case GGML_OP_SSM_SCAN:
+         case GGML_OP_LIGHTNING_INDEXER:
++        case GGML_OP_LIGHTNING_INDEXER_TOPK:
+             {
+                 n_tasks = n_threads;
+             } break;
+@@ -3302,6 +3307,7 @@ struct ggml_cplan ggml_graph_plan(
+                         GGML_ABORT("fatal error");
+                     }
+                 case GGML_OP_LIGHTNING_INDEXER:
++                case GGML_OP_LIGHTNING_INDEXER_TOPK:
+                     {
+                         // temp buffer for dequantizing lightning indexer keys
+                         const int64_t ne10 = node->src[1]->ne[0];
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index ab76996f0..262f9c1ab 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -16,6 +16,7 @@
+ #include "vec.h"
+ 
+ #include <algorithm>
++#include <vector>
+ #include <cfloat>
+ #include <cmath>
+ 
+@@ -13266,6 +13267,94 @@ void ggml_compute_forward_lightning_indexer(
+     }
+ }
+ 
++// ggml_compute_forward_lightning_indexer_topk (WIP NemoChonk STEP 2 CPU reference)
++// Exact reference for the fused filtered indexer + top-k op.  The GPU path avoids the full score
++// matrix; this CPU fallback computes one row at a time and selects the top-k with the same tie
++// rule as ggml_top_k (ties at the threshold pick the lowest column).
++void ggml_compute_forward_lightning_indexer_topk(
++        const ggml_compute_params * params,
++        ggml_tensor * dst) {
++
++    const ggml_tensor * q = dst->src[0];
++    const ggml_tensor * k = dst->src[1];
++    const ggml_tensor * w = dst->src[2]; // weights
++    const ggml_tensor * m = dst->src[3]; // mask
++
++    GGML_ASSERT(dst->type == GGML_TYPE_I32);
++    GGML_ASSERT(   q->type == GGML_TYPE_F32);
++    GGML_ASSERT(   w->type == GGML_TYPE_F32);
++    GGML_ASSERT(   m->type == GGML_TYPE_F16);
++
++    GGML_TENSOR_LOCALS(int64_t, neq,  q, ne)
++    GGML_TENSOR_LOCALS(size_t,  nbq,  q, nb)
++    GGML_TENSOR_LOCALS(int64_t, nek,  k, ne)
++    GGML_TENSOR_LOCALS(size_t,  nbk,  k, nb)
++    GGML_TENSOR_LOCALS(int64_t, new,  w, ne)
++    GGML_TENSOR_LOCALS(size_t,  nbw,  w, nb)
++    GGML_TENSOR_LOCALS(int64_t, nem,  m, ne)
++    GGML_TENSOR_LOCALS(size_t,  nbm,  m, nb)
++    GGML_TENSOR_LOCALS(int64_t, ne, dst, ne)
++    GGML_TENSOR_LOCALS(size_t,  nb, dst, nb)
++
++    const int64_t top_k    = ggml_get_op_params_i32(dst, 0);
++    const int     n_embd   = (int) neq0;
++    const int     n_head   = (int) neq1;
++    const int     n_tokens = (int) neq2;
++    const int     n_stream = (int) neq3;
++    const int     n_kv     = (int) nek2;
++    const int64_t nrows    = (int64_t) n_tokens * n_stream;
++
++    ggml_to_float_t const k_to_float = ggml_get_type_traits(k->type)->to_float;
++    GGML_ASSERT((k->type == GGML_TYPE_F32 || k_to_float) && "lightning indexer topk: unsupported K-type");
++
++    const int ith = params->ith;
++    const int nth = params->nth;
++
++    for (int64_t row = ith; row < nrows; row += nth) {
++        const int s = (int) (row / n_tokens);
++        const int t = (int) (row % n_tokens);
++        float * scores = (float *) malloc((size_t) n_kv * sizeof(float));
++        int   * idx    = (int   *) malloc((size_t) n_kv * sizeof(int));
++        std::vector<float> k_row_f32((size_t) n_embd);
++        GGML_ASSERT(scores != nullptr && idx != nullptr);
++
++        const float * w_row = (const float *) ((const char *) w->data + (size_t)t*nbw1 + (size_t)s*nbw3);
++        const ggml_fp16_t * m_row = (const ggml_fp16_t *) ((const char *) m->data + (size_t)t*nbm1 + (size_t)(s % nem3)*nbm3);
++        for (int ik = 0; ik < n_kv; ++ik) {
++            const char * k_row = (const char *) k->data + (size_t)ik*nbk2 + (size_t)s*nbk3;
++            const float * kf;
++            if (k_to_float) {
++                k_to_float(k_row, k_row_f32.data(), n_embd);
++                kf = k_row_f32.data();
++            } else {
++                kf = (const float *) k_row;
++            }
++            float score = 0.0f;
++            for (int h = 0; h < n_head; ++h) {
++                const float * q_row = (const float *) ((const char *) q->data + (size_t)h*nbq1 + (size_t)t*nbq2 + (size_t)s*nbq3);
++                float qk = 0.0f;
++                ggml_vec_dot_f32(n_embd, &qk, 0, q_row, 0, kf, 0, 1);
++                score += MAX(qk, 0.0f) * w_row[h];
++            }
++            scores[ik] = score + GGML_CPU_FP16_TO_FP32(m_row[ik]);
++            idx[ik] = ik;
++        }
++        const auto cmp = [scores](int a, int b) {
++            if (scores[a] != scores[b]) {
++                return scores[a] > scores[b];
++            }
++            return a < b;
++        };
++        std::partial_sort(idx, idx + top_k, idx + n_kv, cmp);
++        int * dst_row = (int *) ((char *) dst->data + (size_t)t*dst->nb[1] + (size_t)s*dst->nb[3]);
++        for (int64_t j = 0; j < top_k; ++j) {
++            dst_row[j] = idx[j];
++        }
++        free(scores);
++        free(idx);
++    }
++}
++
+ // ggml_compute_forward_hc_mix
+ 
+ // Fused hyper-connection mixer: grouped RMSNorm over each stream, the gamma
+diff --git a/ggml/src/ggml-cpu/ops.h b/ggml/src/ggml-cpu/ops.h
+index 47f05d05b..c92c11da9 100644
+--- a/ggml/src/ggml-cpu/ops.h
++++ b/ggml/src/ggml-cpu/ops.h
+@@ -106,6 +106,7 @@ void ggml_compute_forward_solve_tri(const struct ggml_compute_params * params, s
+ void ggml_compute_forward_gla(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_gated_delta_net(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_lightning_indexer(const struct ggml_compute_params * params, struct ggml_tensor * dst);
++void ggml_compute_forward_lightning_indexer_topk(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_dsv4_hc_comb(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_dsv4_hc_pre(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_dsv4_hc_post(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+diff --git a/ggml/src/ggml-cuda/common-context.cuh b/ggml/src/ggml-cuda/common-context.cuh
+index fe7be9fe4..73bd305f2 100644
+--- a/ggml/src/ggml-cuda/common-context.cuh
++++ b/ggml/src/ggml-cuda/common-context.cuh
+@@ -720,6 +720,14 @@ struct ggml_backend_cuda_context {
+     // launcher when the next matmul over its output takes the mmvq path; the GLU launcher then also writes that
+     // matmul's Q8_1 activation into the quantize cache.  Reset on every try_fuse call, so they never outlive the node.
+     const ggml_tensor * glu_q8_1_node = nullptr;
++    // WIP STEP 4 (RDNA4 MXFP4 bit 3): the up MUL_MAT_ID fused with its Clamped-ReLU^2 chain.  Recorded at the up
++    // node, consumed by the matmul launcher, then the SCALE node skips the 5 chain nodes if the fused launch ran.
++    const ggml_tensor * nmx_up_act_up      = nullptr;
++    ggml_tensor *       nmx_up_act_out     = nullptr;
++    const ggml_tensor * nmx_up_act_s1      = nullptr;
++    float               nmx_up_act_scale   = 0.0f;
++    float               nmx_up_act_softcap = 0.0f;
++    bool                nmx_up_act_fused   = false;
+     // GDN output norm (RMS_NORM + MUL) skipped at its node; the gate -> Q8_1 kernel computes it (ggml_cuda_gdn_norm_gate_*)
+     const ggml_tensor * gdn_norm_pending = nullptr;
+     int                 gdn_norm_gate_at = -1;   // the gate node that computes it
+diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
+index 9501f0424..c6b41edcc 100644
+--- a/ggml/src/ggml-cuda/fattn-common.cuh
++++ b/ggml/src/ggml-cuda/fattn-common.cuh
+@@ -1258,6 +1258,20 @@ static __global__ void flash_attn_kq_derived_blocks(
+ void ggml_cuda_flash_attn_ext_compact_mask(
+         const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream);
+ 
++// WIP NemoChonk prefill campaign (STEP 1B direct): build the sparse union indices + counts +
++// per-query membership bytes straight from the top_k indices and the base kq mask (no dense mask).
++void ggml_cuda_flash_attn_ext_sparse_from_topk(
++        const ggml_tensor * top_k, const ggml_tensor * mask,
++        int32_t * indices, int32_t * counts, uint8_t * membership, uint8_t * cell_membership,
++        int32_t n_tokens, int32_t n_kv, int32_t n_top, int32_t ncols1,
++        int32_t n_kv_max, int32_t n_lists, cudaStream_t stream);
++
++// WIP NemoChonk prefill campaign (STEP 1A): one-line non-vacuity census for the sparse-compaction FA arm.
++void ggml_cuda_flash_attn_ext_sparse_census(
++        const ggml_tensor * KQV, const ggml_tensor * Q, const ggml_tensor * K, const ggml_tensor * mask,
++        int32_t n_kv_max, int32_t n_lists, int32_t ncols1, int32_t ncols2,
++        const int32_t * counts, cudaStream_t stream);
++
+ template<int D, int ncols1, int ncols2> // D == head size
+ __launch_bounds__(D, 1)
+ static __global__ void flash_attn_stream_k_fixup_uniform(
+@@ -1569,6 +1583,7 @@ void launch_fattn(
+     const ggml_tensor * mask    = dst->src[3];
+     const ggml_tensor * sinks   = dst->src[4];
+     const ggml_tensor * kv_rows = dst->src[5];
++    const ggml_tensor * sparse_topk = dst->src[GGML_FA_EXT_SRC_SPARSE_TOPK];
+ 
+     const bool has_bias = ggml_flash_attn_ext_bias_is_indexed(dst);
+     const ggml_tensor * bias_table   = has_bias ? dst->src[6] : nullptr;
+@@ -1661,7 +1676,11 @@ void launch_fattn(
+     // gap growing with it (gfx1151 9B q8_0 pp16k 1405 vs 1410, pp20k 1359 vs 1369, pp32k 1253 vs
+     // 1266, pp65k 1043 vs 1059), so it keeps the native read at prefill too.
+     const bool prefill_stages = !GGML_CUDA_CC_IS_RDNA3_5(cc);
+-    const bool native_width = Q->ne[1] <= 8 || !prefill_stages;
++    // WIP NemoChonk prefill campaign (STEP 1B): the per-token kv_rows form has Q->ne[1] == 1 but
++    // Q->ne[3] == n_tokens streams, so it is a prefill, not the decode/verify band: stage K/V once
++    // instead of dequantizing the raw cache inside every token block.
++    const bool kv_rows_prefill = kv_rows != nullptr && Q->ne[3] > 8;
++    const bool native_width = (!kv_rows_prefill && Q->ne[1] <= 8) || !prefill_stages;
+ 
+     // A native-capable operand that stages takes its scratch from the per-context, per-stream arena
+     // rather than the generic CUDA pool.  The pool grows by exact fit and *retains* every distinct
+@@ -1810,6 +1829,8 @@ void launch_fattn(
+     // (KV_max, kq_blocks, then dst_tmp / dst_tmp_meta).  kq_blocks used to be declared last although it is
+     // allocated before dst_tmp_meta, which asserted in ggml_cuda_pool_vmm::free (issue #76).
+     ggml_cuda_pool_alloc<int>      KV_max(pool);
++    ggml_cuda_pool_alloc<int>      sparse_membership(pool);
++    ggml_cuda_pool_alloc<int>      sparse_cell_mem(pool);
+     ggml_cuda_pool_alloc<uint32_t> kq_blocks(pool);
+     ggml_cuda_pool_alloc<float>    dst_tmp(pool);
+     ggml_cuda_pool_alloc<float2>   dst_tmp_meta(pool);
+@@ -1843,7 +1864,27 @@ void launch_fattn(
+         n_lists = size_t((Q->ne[1] + ncols1 - 1) / ncols1) * mask->ne[3];
+ 
+         KV_max.alloc(size_t(n_kv_max)*n_lists + n_lists);
+-        ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists, Q->ne[1], ncols1, n_kv_max, main_stream);
++        if (sparse_topk) {
++            GGML_ASSERT(mask->ne[3] == 1 && Q->ne[3] == 1);
++            const size_t n_mem = size_t(n_kv_max)*n_lists;
++            sparse_membership.alloc((n_mem + sizeof(int) - 1)/sizeof(int));
++            uint8_t * cell_mem = nullptr;
++            if (K->ne[1] > 32768) {
++                const size_t cell_stride = (size_t(K->ne[1]) + 3) & ~size_t(3);
++                const size_t n_cell_bytes = cell_stride * n_lists;
++                sparse_cell_mem.alloc((n_cell_bytes + sizeof(int) - 1)/sizeof(int));
++                cell_mem = reinterpret_cast<uint8_t *>(sparse_cell_mem.ptr);
++            }
++            ggml_cuda_flash_attn_ext_sparse_from_topk(sparse_topk, mask, KV_max.ptr,
++                    KV_max.ptr + size_t(n_kv_max)*n_lists, reinterpret_cast<uint8_t *>(sparse_membership.ptr),
++                    cell_mem,
++                    int32_t(Q->ne[1]), int32_t(K->ne[1]), int32_t(sparse_topk->ne[0]), int32_t(ncols1),
++                    int32_t(n_kv_max), int32_t(n_lists), main_stream);
++        } else {
++            ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists, Q->ne[1], ncols1, n_kv_max, main_stream);
++        }
++        ggml_cuda_flash_attn_ext_sparse_census(KQV, Q, K, mask, n_kv_max, int32_t(n_lists), ncols1, ncols2,
++                KV_max.ptr + size_t(n_kv_max)*n_lists, main_stream);
+     }
+ 
+     // the kernel reads only the rows listed by kv_rows or by the sparse indices, and row 0 for the padding
+@@ -2552,6 +2593,8 @@ void launch_fattn(
+         ggml_cuda_kv_stage_begin(ctx, K->data, V_is_K_view ? K->data : V->data,
+                                  n_kv_cols, &kv_stage.K, &kv_stage.V, &kv_stage.n_rows);
+ 
++    const uint32_t * kq_blocks_launch = (use_sparse && sparse_topk) ?
++        reinterpret_cast<const uint32_t *>(sparse_membership.ptr) : kq_blocks_arg;
+     ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num, block_dim, nbytes_shared, main_stream);
+     ggml_cuda_kernel_launch(fattn_kernel, launch_params,
+         (const float2 *) Q->data,
+@@ -2562,7 +2605,7 @@ void launch_fattn(
+         sinks ? ((const float *) sinks->data) : nullptr,
+         kv_max_arg,
+         kv_rows ? (const int *) kv_rows->data : nullptr,
+-        kq_blocks_arg,
++        kq_blocks_launch,
+ 
+         !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, dst_tmp_meta.ptr,
+         scale, max_bias, m0, m1, n_head_log2, logit_softcap,
+diff --git a/ggml/src/ggml-cuda/fattn-mma-f16.cuh b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+index f72c7050d..078fee723 100644
+--- a/ggml/src/ggml-cuda/fattn-mma-f16.cuh
++++ b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+@@ -909,7 +909,8 @@ template<int ncols1, int nwarps, int nbatch_fa, bool use_cp_async, bool oob_chec
+ static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
+         const half * const __restrict__ mask_h, half * const __restrict__ tile_mask,
+         const int stride_mask, const int k_VKQ_0, const int i_sup, const int j0, const uint3 ne01,
+-        const int32_t * const __restrict__ indices, const kq_derived_t derived) {
++        const int32_t * const __restrict__ indices, const kq_derived_t derived,
++        const uint8_t * const __restrict__ sparse_membership = nullptr) {
+     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+ 
+     // V3 derived mask: nothing to load, compute 0 / -INFINITY per cell instead.  This is a runtime
+@@ -1000,7 +1001,16 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
+ 
+                 if constexpr (use_sparse) {
+                     const int32_t index = i < i_sup ? indices[k_VKQ_0 + i] : -1;
+-                    tile_mask[j_sram*(nbatch_fa + 8) + i] = index >= 0 ? mask_h[int64_t(j_vram)*stride_mask + index] : half(-INFINITY);
++                    if (sparse_membership != nullptr) {
++                        // WIP STEP 1B direct: the membership byte for this union entry carries one
++                        // bit per query of the tile; index < 0 marks the padding tail.
++                        const uint8_t mem = (i < i_sup && index >= 0 && j_sram < 8) ?
++                            sparse_membership[k_VKQ_0 + i] : 0;
++                        tile_mask[j_sram*(nbatch_fa + 8) + i] =
++                            (mem & (uint8_t(1u) << j_sram)) ? half(0.0f) : half(-INFINITY);
++                    } else {
++                        tile_mask[j_sram*(nbatch_fa + 8) + i] = index >= 0 ? mask_h[int64_t(j_vram)*stride_mask + index] : half(-INFINITY);
++                    }
+                 } else {
+                     tile_mask[j_sram*(nbatch_fa + 8) + i] = i < i_sup ? mask_h[int64_t(j_vram)*stride_mask + k_VKQ_0 + i] : half(0.0f);
+                 }
+@@ -1284,7 +1294,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
+         const int k_VKQ_sup, const kq_derived_t derived, const fattn_kv_native_t kv_native,
+         // RDNA4 band fetch-ahead (see flash_attn_ext_f16_band_depth): the caller's ring of fetched batches, which holds
+         // the first batches of this iteration when band_on, and the next iteration's kb0 (-1: none).
+-        void * const band_ring_v = nullptr, const bool band_on = false, const int band_kb0_next = -1) {
++        void * const band_ring_v = nullptr, const bool band_on = false, const int band_kb0_next = -1,
++        const uint8_t * const __restrict__ sparse_membership = nullptr) {
+ #if defined(VOLTA_MMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
+     constexpr int  warp_size       = ggml_cuda_get_physical_warp_size();
+     constexpr int  ncols           = ncols1 * ncols2;
+@@ -1378,7 +1389,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
+         constexpr bool use_cp_async = nstages == 1 && !use_sparse;
+         if (ncols2 > 1 || mask_h || derived.cell_pos != nullptr) {
+             flash_attn_ext_f16_load_mask<ncols1, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
+-                (mask_h, tile_mask, stride_mask, k_VKQ_0, k_VKQ_sup, jt*ncols1, ne01, indices, derived);
++                (mask_h, tile_mask, stride_mask, k_VKQ_0, k_VKQ_sup, jt*ncols1, ne01, indices, derived, sparse_membership);
+         }
+     }
+ 
+@@ -1822,7 +1833,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
+         if (!last_iter) {
+             if (ncols2 > 1 || mask_h || derived.cell_pos != nullptr) {
+                 flash_attn_ext_f16_load_mask<ncols1, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
+-                    (mask_h, tile_mask, stride_mask, k_VKQ_0 + nbatch_fa, k_VKQ_sup, jt*ncols1, ne01, nullptr, derived);
++                    (mask_h, tile_mask, stride_mask, k_VKQ_0 + nbatch_fa, k_VKQ_sup, jt*ncols1, ne01, nullptr, derived, sparse_membership);
+             }
+             if constexpr (bias_indexed) {
+                 flash_attn_ext_f16_load_bias_bins<ncols1, nwarps, nbatch_fa>(bias, tile_mask, k_VKQ_0 + nbatch_fa, jt*ncols1, ne01);
+@@ -2186,7 +2197,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+         float2 * const meta_kv, const int kv_start,
+         // > 1 only in the decode/verify band, where the block processes the KV iterations
+         // kb0_start, kb0_start + kb0_step, ... (< kb0_stop) and may own none of them.
+-        const int kb0_step = 1) {
++        const int kb0_step = 1,
++        const uint8_t * const __restrict__ sparse_membership = nullptr) {
+ #if defined(VOLTA_MMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
+     //In this kernel Q, K, V are matrices while i, j, k are matrix indices.
+ 
+@@ -2366,7 +2378,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+         constexpr int  k_VKQ_sup    = nbatch_fa;
+         if (ncols2 > 1 || mask_h || derived.cell_pos != nullptr) {
+             flash_attn_ext_f16_load_mask<ncols1, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
+-                (mask_h, tile_mask, stride_mask, kb0*nbatch_fa, k_VKQ_sup, jt*ncols1, ne01, nullptr, derived);
++                (mask_h, tile_mask, stride_mask, kb0*nbatch_fa, k_VKQ_sup, jt*ncols1, ne01, nullptr, derived, sparse_membership);
+         }
+         if constexpr (bias_indexed) {
+             flash_attn_ext_f16_load_bias_bins<ncols1, nwarps, nbatch_fa>(bias, tile_mask, kb0*nbatch_fa, jt*ncols1, ne01);
+@@ -2398,7 +2410,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+                      T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, band_fetch_ahead, band_wide>
+                     (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
+                      ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
+-                     KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, k_VKQ_sup, derived, kv_native);
++                     KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, k_VKQ_sup, derived, kv_native, nullptr, false, -1, sparse_membership);
+             }
+         } else {
+         for (; kb0 + kb0_step < kb0_stop; kb0 += kb0_step) {
+@@ -2409,7 +2421,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+                  T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, band_fetch_ahead, band_wide>
+                 (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
+                  ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
+-                 KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, k_VKQ_sup, derived, kv_native);
++                 KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, k_VKQ_sup, derived, kv_native, nullptr, false, -1, sparse_membership);
+         }
+         constexpr bool last_iter = true;
+         const     int  k_VKQ_sup = ne11 - kb0*nbatch_fa;
+@@ -2418,7 +2430,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+               T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, band_fetch_ahead, band_wide>
+             (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
+              ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
+-             KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, k_VKQ_sup, derived, kv_native);
++             KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, k_VKQ_sup, derived, kv_native, nullptr, false, -1, sparse_membership);
+         }
+     } else {
+         constexpr bool oob_check = false;
+@@ -2467,7 +2479,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+                      T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, band_fetch_ahead, band_wide>
+                     (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
+                      ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
+-                     KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, k_VKQ_sup, derived, kv_native, band_ring_v, band_q8, kb0_next < kb0_stop ? kb0_next : -1);
++                     KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, k_VKQ_sup, derived, kv_native, band_ring_v, band_q8, kb0_next < kb0_stop ? kb0_next : -1, sparse_membership);
+                 kb0 = kb0_next;
+             }
+           } else {
+@@ -2482,7 +2494,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+                      T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, band_fetch_ahead, band_wide>
+                     (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
+                      ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
+-                     KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, k_VKQ_sup, derived, kv_native, band_ring_v, band_q8, -1);
++                     KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, k_VKQ_sup, derived, kv_native, band_ring_v, band_q8, -1, sparse_membership);
+             }
+           }
+         } else {
+@@ -2495,7 +2507,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+                  T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, band_fetch_ahead, band_wide>
+                 (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
+                  ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
+-                 KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, k_VKQ_sup, derived, kv_native, band_ring_v, band_q8, kb0 + kb0_step);
++                 KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, k_VKQ_sup, derived, kv_native, band_ring_v, band_q8, kb0 + kb0_step, sparse_membership);
+         }
+         constexpr bool last_iter = true;
+         constexpr int  k_VKQ_sup = nbatch_fa;
+@@ -2504,7 +2516,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+              T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, band_fetch_ahead, band_wide>
+             (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
+              ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
+-             KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, k_VKQ_sup, derived, kv_native, band_ring_v, band_q8, -1);
++             KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, k_VKQ_sup, derived, kv_native, band_ring_v, band_q8, -1, sparse_membership);
+         }
+     }
+     } // kb0 < kb0_stop
+@@ -3000,6 +3012,15 @@ static __global__ void flash_attn_ext_f16(
+     // Fully-masked KV-group bitmap (issue #48): batch-wide on the derived path (mask == nullptr),
+     // per (stream, query tile) on the packed path.  See launch_fattn.
+     const uint32_t * GGML_CUDA_RESTRICT kq_blocks = kq_blocks_ptr;
++    // WIP STEP 1B direct: in the sparse packed-membership form the launcher passes the membership
++    // byte array through kq_blocks_ptr (there is no fully-masked group bitmap in that form).
++    const uint8_t * GGML_CUDA_RESTRICT sparse_membership_base = nullptr;
++    if constexpr (use_sparse) {
++        if (kq_blocks_ptr != nullptr) {
++            sparse_membership_base = reinterpret_cast<const uint8_t *>(kq_blocks_ptr);
++            kq_blocks = nullptr;
++        }
++    }
+     const int  * GGML_CUDA_RESTRICT KV_max        = KV_max_ptr;
+     float      * GGML_CUDA_RESTRICT dst            = dst_ptr;
+     float2     * GGML_CUDA_RESTRICT dst_meta       = dst_meta_ptr;
+@@ -3165,14 +3186,14 @@ static __global__ void flash_attn_ext_f16(
+                 flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, type_K, type_V, use_logit_softcap, bias_indexed, V_is_K_view, use_sparse, needs_fixup, is_fixup, band_fetch_ahead, band_wide>
+                     (Q_f2, K_h2, V_h2, mask_h, nullptr, kq_blocks_tile, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
+                      ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, head_bias, jt, zt_gqa,
+-                     kb0_start, kb0_stop, derived, kv_native, nullptr, 0, kb0_step);
++                     kb0_start, kb0_stop, derived, kv_native, nullptr, 0, kb0_step, nullptr);
+             } else {
+                 constexpr bool needs_fixup = false;
+                 constexpr bool is_fixup    = true;
+                 flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, type_K, type_V, use_logit_softcap, bias_indexed, V_is_K_view, use_sparse, needs_fixup, is_fixup, band_fetch_ahead, band_wide>
+                     (Q_f2, K_h2, V_h2, mask_h, nullptr, kq_blocks_tile, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
+                      ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, head_bias, jt, zt_gqa,
+-                     kb0_start, kb0_stop, derived, kv_native, nullptr, 0, kb0_step);
++                     kb0_start, kb0_stop, derived, kv_native, nullptr, 0, kb0_step, nullptr);
+             }
+             return;
+         }
+@@ -3229,6 +3250,8 @@ static __global__ void flash_attn_ext_f16(
+         const float * sinks_f = sinks ? (const float *) sinks + (bias_indexed && ncols2 > 1 ? z_KV*gqa_ratio : zt_Q) : nullptr;
+         const int32_t * indices = use_sparse ? sparse_indices + (int64_t(sequence % ne33)*iter_j + jt)*ne11 :
+                                   KV_rows_ptr ? KV_rows_ptr + int64_t(sequence)*ne11 : nullptr;
++        const uint8_t * membership_tile = (use_sparse && sparse_membership_base != nullptr) ?
++            sparse_membership_base + (int64_t(sequence % ne33)*iter_j + jt)*ne11 : nullptr;
+         const uint32_t * kq_blocks_tile = kq_blocks;
+         if (kq_blocks != nullptr && mask != nullptr) { // packed mask: per (Q stream, query tile)
+             const int kq_words_per_tile = ((ne11/FATTN_KQ_STRIDE) + 31)/32;
+@@ -3250,13 +3273,13 @@ static __global__ void flash_attn_ext_f16(
+             flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, type_K, type_V, use_logit_softcap, bias_indexed, V_is_K_view, use_sparse, needs_fixup, is_fixup, band_fetch_ahead, band_wide>
+                 (Q_f2, K_h2, V_h2, mask_h, indices, kq_blocks_tile, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
+                  ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, head_bias, jt, zt_gqa, kb0_start, kb0_stop, derived, kv_native,
+-                 meta_kv, kv_start);
++                 meta_kv, kv_start, 1, membership_tile);
+         } else {
+             constexpr bool needs_fixup = true; // CUDA block is missing the beginning of a tile.
+             flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, type_K, type_V, use_logit_softcap, bias_indexed, V_is_K_view, use_sparse, needs_fixup, is_fixup, band_fetch_ahead, band_wide>
+                 (Q_f2, K_h2, V_h2, mask_h, indices, kq_blocks_tile, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
+                  ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, head_bias, jt, zt_gqa, kb0_start, kb0_stop, derived, kv_native,
+-                 meta_kv, kv_start);
++                 meta_kv, kv_start, 1, membership_tile);
+         }
+ 
+         // The next process_tile call reuses the tile_Q buffer for its Q/K tiles, so all warps must
+@@ -3308,6 +3331,8 @@ static __global__ void flash_attn_ext_f16(
+     const float * sinks_f = sinks ? (const float *) sinks + (bias_indexed && ncols2 > 1 ? z_KV*gqa_ratio : zt_Q) : nullptr;
+     const int32_t * indices = use_sparse ? sparse_indices + (int64_t(sequence % ne33)*iter_j + jt)*ne11 :
+                               KV_rows_ptr ? KV_rows_ptr + int64_t(sequence)*ne11 : nullptr;
++    const uint8_t * membership_tile = (use_sparse && sparse_membership_base != nullptr) ?
++        sparse_membership_base + (int64_t(sequence % ne33)*iter_j + jt)*ne11 : nullptr;
+     const uint32_t * kq_blocks_tile = kq_blocks;
+     if (kq_blocks != nullptr && mask != nullptr) { // packed mask: per (Q stream, query tile)
+         const int kq_words_per_tile = ((ne11/FATTN_KQ_STRIDE) + 31)/32;
+@@ -3328,7 +3353,7 @@ static __global__ void flash_attn_ext_f16(
+     flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, type_K, type_V, use_logit_softcap, bias_indexed, V_is_K_view, use_sparse, needs_fixup, is_fixup, band_fetch_ahead, band_wide>
+         (Q_f2, K_h2, V_h2, mask_h, indices, kq_blocks_tile, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
+          ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, head_bias, jt, zt_gqa, kb0_start, kb0_stop, derived, kv_native,
+-         meta_kv, kv_start);
++         meta_kv, kv_start, 1, membership_tile);
+ #else
+     GGML_UNUSED_VARS(Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, KV_rows_ptr, dst_ptr, dst_meta_ptr, scale, kq_blocks_ptr,
+         max_bias, m0, m1, n_head_log2, logit_softcap,
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index 6fe477a8c..04e9e3c89 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -13,6 +13,7 @@
+ #include "ggml-ext.h"
+ 
+ #include <cstring>
++#include <vector>
+ 
+ // ---------------------------------------------------------------------------------------------
+ // install this family's row of the F1 seam table (patch-restructure T4; LAYER-MAP.md §5.1, FOUNDATIONS.md R3)
+@@ -434,6 +435,242 @@ static void launch_mask_to_sparse_indices(
+ }
+ #endif // !defined(GGML_USE_MUSA)
+ 
++// WIP NemoChonk prefill campaign (STEP 1A) non-vacuity census for the sparse-compaction FA arm.
++// Prints one line per distinct (n_kv, n_tokens, n_kv_max, ncols) shape.  The union-row statistics need
++// the compaction counts back on the host, which syncs the stream, so that part is gated on
++// LLAMA_NEMOCHONK_SPARSE_TOPK_CENSUS=1 (census arms only; timing arms keep the launch asynchronous).
++void ggml_cuda_flash_attn_ext_sparse_census(
++        const ggml_tensor * KQV, const ggml_tensor * Q, const ggml_tensor * K, const ggml_tensor * mask,
++        int32_t n_kv_max, int32_t n_lists, int32_t ncols1, int32_t ncols2,
++        const int32_t * counts, cudaStream_t stream) {
++    const int32_t top_k = ggml_get_op_params_i32(KQV, 4);
++    const int64_t n_kv = K->ne[1];
++    const int64_t n_tokens = Q->ne[1];
++    const bool census = [] {
++        const char * e = getenv("LLAMA_NEMOCHONK_SPARSE_TOPK_CENSUS");
++        return e != nullptr && e[0] != '\0' && atoi(e) != 0;
++    }();
++
++    struct key_t {
++        int64_t n_kv, n_tokens;
++        int32_t n_kv_max, ncols1, ncols2, n_lists;
++    };
++    static key_t seen[32];
++    static int n_seen = 0;
++    const key_t key = { n_kv, n_tokens, n_kv_max, ncols1, ncols2, n_lists };
++    for (int i = 0; i < n_seen; ++i) {
++        if (seen[i].n_kv == key.n_kv && seen[i].n_tokens == key.n_tokens && seen[i].n_kv_max == key.n_kv_max &&
++                seen[i].ncols1 == key.ncols1 && seen[i].ncols2 == key.ncols2 && seen[i].n_lists == key.n_lists) {
++            return;
++        }
++    }
++    if (n_seen < 32) {
++        seen[n_seen++] = key;
++    }
++
++    const double mask_mib = (double) ggml_nbytes(mask) / 1048576.0;
++    if (!census) {
++        GGML_LOG_INFO("sparse FA census: n_kv=%lld n_tokens=%lld top_k=%d n_kv_max=%d ncols1=%d ncols2=%d lists=%d mask=%.1f MiB (union rows: LLAMA_NEMOCHONK_SPARSE_TOPK_CENSUS=1)\n",
++                (long long) n_kv, (long long) n_tokens, top_k, n_kv_max, ncols1, ncols2, n_lists, mask_mib);
++        return;
++    }
++
++    CUDA_CHECK(cudaStreamSynchronize(stream));
++    std::vector<int32_t> host(static_cast<size_t>(n_lists));
++    CUDA_CHECK(cudaMemcpy(host.data(), counts, size_t(n_lists)*sizeof(int32_t), cudaMemcpyDeviceToHost));
++
++    int64_t union_total = 0;
++    int32_t union_max   = 0;
++    int32_t union_min   = n_kv_max;
++    int64_t over_cap    = 0;
++    for (int32_t i = 0; i < n_lists; ++i) {
++        const int32_t c = host[i];
++        union_total += c;
++        if (c > union_max) union_max = c;
++        if (c < union_min) union_min = c;
++        if (c > n_kv_max) over_cap++;
++    }
++    const int64_t dense_rows = n_kv * int64_t(n_lists);
++    const double union_mean = n_lists > 0 ? double(union_total) / double(n_lists) : 0.0;
++    const double row_frac = dense_rows > 0 ? double(union_total) / double(dense_rows) : 0.0;
++    const double kv_scan_mib = double(union_total) * double(Q->ne[0] + K->ne[0]) * 2.0 / 1048576.0;
++    GGML_LOG_INFO("sparse FA census: n_kv=%lld n_tokens=%lld top_k=%d n_kv_max=%d ncols1=%d ncols2=%d lists=%d "
++            "union_total=%lld union_mean=%.1f union_max=%d union_min=%d over_cap=%lld dense_rows=%lld row_frac=%.4f "
++            "mask=%.1f MiB sparse_kv_scan=%.1f MiB\n",
++            (long long) n_kv, (long long) n_tokens, top_k, n_kv_max, ncols1, ncols2, n_lists,
++            (long long) union_total, union_mean, union_max, union_min, (long long) over_cap,
++            (long long) dense_rows, row_frac, mask_mib, kv_scan_mib);
++}
++
++// WIP NemoChonk prefill campaign (STEP 1B direct): build the sparse union list + per-query
++// membership bytes from top_k and the base kq mask, without materialising a dense [n_kv, T] mask.
++//
++// One block per query-tile list (ncols1 consecutive query tokens).  Cells are emitted in ascending
++// order (the dense/1A accumulation order).  Shallow contexts (n_kv <= 32768) use a packed
++// 8-bit-per-cell membership bitset in shared memory; deeper contexts use a per-list byte plane in
++// the pool scratch (queries applied one at a time, each followed by a barrier, so no atomics are
++// needed and the cell scan stays ascending).
++static __global__ void flash_attn_topk_to_sparse_indices_kernel(
++        const int32_t * __restrict__ topk, const int64_t topk_stride,
++        const uint16_t * __restrict__ mask, const int64_t mask_stride,
++        int32_t * __restrict__ indices, int32_t * __restrict__ counts, uint8_t * __restrict__ membership,
++        uint8_t * __restrict__ cell_membership, const int32_t cell_stride,
++        const int32_t n_tokens, const int32_t n_kv, const int32_t n_top,
++        const int32_t ncols1, const int32_t n_kv_max, const bool use_bitset) {
++    constexpr int nthreads = 256;
++    extern __shared__ uint32_t sh[];
++    __shared__ int s_off[nthreads + 1];
++    __shared__ int s_count;
++
++    const int tid  = threadIdx.x;
++    const int list = blockIdx.x;
++    int32_t * out_idx = indices    + int64_t(list)*n_kv_max;
++    uint8_t * out_mem = membership + int64_t(list)*n_kv_max;
++    const int q0 = list * ncols1;
++
++    auto is_visible = [&](const int t, const int32_t cell) -> bool {
++        if (cell < 0 || cell >= n_kv) return false;
++        const uint16_t bits = mask[int64_t(t)*mask_stride + cell];
++        return (bits & 0x7C00u) != 0x7C00u; // finite (not -inf/NaN)
++    };
++
++    int count = 0;
++    if (use_bitset) {
++        const int n_words = (n_kv + 3) >> 2;
++        for (int w = tid; w < n_words; w += nthreads) {
++            sh[w] = 0;
++        }
++        __syncthreads();
++
++        for (int q = 0; q < ncols1; ++q) {
++            const int t = q0 + q;
++            if (t < n_tokens) {
++                const int32_t * picks = topk + int64_t(t)*topk_stride;
++                for (int j = tid; j < n_top; j += nthreads) {
++                    const int32_t cell = picks[j];
++                    if (!is_visible(t, cell)) continue;
++                    atomicOr(&sh[cell >> 2], 1u << (((cell & 3) * 8) + q));
++                }
++            }
++            __syncthreads();
++        }
++
++        const int chunk = (n_kv + nthreads - 1) / nthreads;
++        const int c0 = tid*chunk;
++        const int c1 = min(n_kv, c0 + chunk);
++        int cnt = 0;
++        for (int c = c0; c < c1; ++c) {
++            if ((sh[c >> 2] >> ((c & 3) * 8)) & 0xFFu) cnt++;
++        }
++        s_off[tid] = cnt;
++        __syncthreads();
++        if (tid == 0) {
++            int acc = 0;
++            for (int i = 0; i < nthreads; ++i) {
++                const int c = s_off[i];
++                s_off[i] = acc;
++                acc += c;
++            }
++            s_off[nthreads] = acc;
++        }
++        __syncthreads();
++        int pos = s_off[tid];
++        for (int c = c0; c < c1; ++c) {
++            const uint8_t m = uint8_t((sh[c >> 2] >> ((c & 3) * 8)) & 0xFFu);
++            if (m) {
++                out_idx[pos] = c;
++                out_mem[pos] = m;
++                pos++;
++            }
++        }
++        count = s_off[nthreads];
++    } else {
++        uint8_t * cell_mem = cell_membership + int64_t(list)*cell_stride;
++        const int n_words = cell_stride >> 2;
++        uint32_t * cell_words = reinterpret_cast<uint32_t *>(cell_mem);
++        for (int w = tid; w < n_words; w += nthreads) {
++            cell_words[w] = 0;
++        }
++        __syncthreads();
++
++        for (int q = 0; q < ncols1; ++q) {
++            const int t = q0 + q;
++            if (t < n_tokens) {
++                const int32_t * picks = topk + int64_t(t)*topk_stride;
++                const uint8_t bit = uint8_t(1u << q);
++                for (int j = tid; j < n_top; j += nthreads) {
++                    const int32_t cell = picks[j];
++                    if (!is_visible(t, cell)) continue;
++                    cell_mem[cell] |= bit;
++                }
++            }
++            __syncthreads();
++        }
++
++        const int chunk = (n_kv + nthreads - 1) / nthreads;
++        const int c0 = tid*chunk;
++        const int c1 = min(n_kv, c0 + chunk);
++        int cnt = 0;
++        for (int c = c0; c < c1; ++c) {
++            if (cell_mem[c]) cnt++;
++        }
++        s_off[tid] = cnt;
++        __syncthreads();
++        if (tid == 0) {
++            int acc = 0;
++            for (int i = 0; i < nthreads; ++i) {
++                const int c = s_off[i];
++                s_off[i] = acc;
++                acc += c;
++            }
++            s_off[nthreads] = acc;
++        }
++        __syncthreads();
++        int pos = s_off[tid];
++        for (int c = c0; c < c1; ++c) {
++            const uint8_t m = cell_mem[c];
++            if (m) {
++                out_idx[pos] = c;
++                out_mem[pos] = m;
++                pos++;
++            }
++        }
++        count = s_off[nthreads];
++    }
++
++    if (tid == 0) {
++        s_count = count;
++        counts[list] = count;
++    }
++    __syncthreads();
++    count = s_count;
++    for (int i = count + tid; i < n_kv_max; i += nthreads) {
++        out_idx[i] = -1;
++        out_mem[i] = 0;
++    }
++}
++
++void ggml_cuda_flash_attn_ext_sparse_from_topk(
++        const ggml_tensor * top_k, const ggml_tensor * mask,
++        int32_t * indices, int32_t * counts, uint8_t * membership, uint8_t * cell_membership,
++        int32_t n_tokens, int32_t n_kv, int32_t n_top, int32_t ncols1,
++        int32_t n_kv_max, int32_t n_lists, cudaStream_t stream) {
++    GGML_ASSERT(top_k->type == GGML_TYPE_I32);
++    GGML_ASSERT(mask->type == GGML_TYPE_F16);
++    GGML_ASSERT(ncols1 == 8 || ncols1 == 1);
++    const bool use_bitset = n_kv <= 32768;
++    const int32_t cell_stride = use_bitset ? 0 : ((n_kv + 3) & ~3);
++    const size_t shared_bytes = use_bitset ? 32768 : 0;
++    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(
++            dim3(n_lists, 1, 1), dim3(256, 1, 1), shared_bytes, stream);
++    ggml_cuda_kernel_launch(flash_attn_topk_to_sparse_indices_kernel, launch_params,
++            (const int32_t *) top_k->data, int64_t(top_k->nb[1] / sizeof(int32_t)),
++            (const uint16_t *) mask->data, int64_t(mask->nb[1] / sizeof(uint16_t)),
++            indices, counts, membership, cell_membership, cell_stride,
++            n_tokens, n_kv, n_top, ncols1, n_kv_max, use_bitset);
++    CUDA_CHECK(cudaGetLastError());
++}
++
+ void ggml_cuda_flash_attn_ext_compact_mask(
+         const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream) {
+ #ifdef GGML_USE_MUSA
+@@ -575,10 +812,17 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
+ 
+     const int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
+ 
++    // WIP NemoChonk prefill campaign (STEP 1A): permit the existing sparse-compaction MMA instance
++    // (DKQ=256, DV=256, ncols1=8, ncols2=8) on RDNA4 WMMA for prefill width only.  The decode/verify
++    // band (Q->ne[1] <= 8) keeps its dense width-pure path.
++    const bool rdna4_wmma_prefill_sparse = amd_wmma_available(cc) && GGML_CUDA_CC_IS_RDNA4(cc) &&
++        Q->ne[0] == 256 && V->ne[0] == 256 && ncols1 == 8 && ncols2 == 8 && Q->ne[1] > 8;
++
+     // the dense kernel handles up to 64/ncols2 queries per K/V pass, the single-query gather has to beat that
+     const int64_t n_gather = (ncols1 == 1 ? std::min<int64_t>(Q->ne[1], 64/ncols2) : ncols1) * (int64_t) n_kv_max;
+ 
+-    return ((GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc)) || amd_mfma_available(cc)) && dst->src[5] == nullptr &&
++    return (((GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc)) || amd_mfma_available(cc)) ||
++            rdna4_wmma_prefill_sparse) && dst->src[5] == nullptr &&
+         mask != nullptr && n_kv_max > 0 && max_bias == 0.0f && logit_softcap == 0.0f &&
+         mask->ne[0] == K->ne[1] && mask->ne[1] >= Q->ne[1] && mask->ne[2] == 1 &&
+         K->ne[1] >= std::max<int64_t>(4096, GGML_CUDA_CC_IS_NVIDIA(cc) ? 2*n_gather : 2LL*n_kv_max);
+@@ -1444,9 +1688,14 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+         if (mma_rows && mask) {
+             // the vec kernel reads quantized/bf16/f8 K/V in place, the MMA kernel would convert the whole cache to f16
+             // only for K/V pairs with a compiled vec kernel, the f16 fallback of the vec kernel also converts the whole cache
++            // WIP NemoChonk prefill campaign (STEP 1B): the vec rows kernel launches grid.z =
++            // Q->ne[2]*Q->ne[3]; a per-token rows list (n_stream = n_tokens) exceeds the 65535 grid.z
++            // limit at prefill width, so leave that form to the MMA kernel instead of crashing.
+             const bool vec_rows = n_kv % FATTN_KQ_STRIDE == 0 &&
+                 (K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) && K->type != GGML_TYPE_F32 && V->type != GGML_TYPE_F32 &&
+-                Q->ne[1] == 1 && logit_softcap == 0.0f && ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr;
++                Q->ne[1] == 1 && logit_softcap == 0.0f &&
++                Q->ne[2]*Q->ne[3] <= 65535 &&
++                ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr;
+             if (vec_rows) {
+                 return BEST_FATTN_KERNEL_VEC;
+             }
+@@ -1524,6 +1773,17 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+         return BEST_FATTN_KERNEL_MMA_F16;
+     }
+ 
++#ifdef GGML_USE_HIP
++    // WIP NemoChonk prefill campaign (STEP 1A): prefer the RDNA4 WMMA sparse MMA arm over the sparse tile
++    // arm below -- the tile sparse kernel requires an F16 pair, while this shape (head 256, q8_0/q8_0) would
++    // otherwise be selected as TILE and fall back to its dense tile kernel.
++    if (amd_wmma_available(cc) && GGML_CUDA_CC_IS_RDNA4(cc) &&
++            ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(int(Q->ne[0]), int(V->ne[0]), 8, 8) &&
++            ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 8, 8)) {
++        return BEST_FATTN_KERNEL_MMA_F16;
++    }
++#endif // GGML_USE_HIP
++
+ #ifdef GGML_USE_HIP
+     // upstream `9eb67f8fe` (#32741): sparse tile FA is dispatched on CDNA and RDNA2/3/4 as well as GCN.
+     // the sparse tile kernel needs ncols2 > 1, it also handles quantized K/V by converting them to f16
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+index 8cb478a68..539c96ff4 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+@@ -2430,7 +2430,8 @@ static int ggml_cuda_ffn_act_f32_try_fuse(ggml_backend_cuda_context * cuda_ctx,
+     static const bool fuse = [] { const char * e = getenv("GGML_CUDA_FFN_ACT_F32"); return e == nullptr || atoi(e) != 0; }();
+     const ggml_tensor * s1 = cgraph->nodes[i];
+     const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+-    if (!fuse || !GGML_CUDA_CC_IS_RDNA3_5(cc) || s1->op != GGML_OP_SCALE || i + 4 >= cgraph->n_nodes) {
++    const bool nmx_act_rdna4 = (ggml_cuda_nemochonk_mxfp4_expert_mode() & 2) != 0 && GGML_CUDA_CC_IS_RDNA4(cc);
++    if (!fuse || (!GGML_CUDA_CC_IS_RDNA3_5(cc) && !nmx_act_rdna4) || s1->op != GGML_OP_SCALE || i + 4 >= cgraph->n_nodes) {
+         return 0;
+     }
+     const ggml_tensor * th = cgraph->nodes[i + 1];
+@@ -5763,7 +5764,93 @@ bool ggml_cuda_fusion_reorder_mul_mat_vec_q(ggml_backend_cuda_context * cuda_ctx
+     return grouped;
+ }
+ 
++// WIP NemoChonk prefill campaign (STEP 4 bit 3): fuse the routed up MUL_MAT_ID with its adjacent
++// Clamped-ReLU^2 chain (SCALE -> TANH -> SCALE -> RELU -> SQR) into the grouped kernel's epilogue,
++// writing the activated F32 result straight into the SQR tensor and skipping the 5 chain nodes.
++// The intent is recorded at the matmul node and consumed by the launcher (which keeps the normal
++// expert-cache redirect / promise handling); the SCALE node then skips the chain iff the fused
++// launch really ran.  Bit-identical to ffn_act_f32_kernel's expression.
++static int ggml_cuda_nemochonk_up_act_try_fuse(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i) {
++    if (i == 0) {
++        cuda_ctx->nmx_up_act_up = nullptr; cuda_ctx->nmx_up_act_out = nullptr; cuda_ctx->nmx_up_act_s1 = nullptr;
++        cuda_ctx->nmx_up_act_fused = false;
++    }
++    if (cuda_ctx->nmx_up_act_s1 != nullptr) {
++        if (cgraph->nodes[i] == cuda_ctx->nmx_up_act_s1) {
++            const bool fused = cuda_ctx->nmx_up_act_fused;
++            cuda_ctx->nmx_up_act_up = nullptr; cuda_ctx->nmx_up_act_out = nullptr; cuda_ctx->nmx_up_act_s1 = nullptr;
++            cuda_ctx->nmx_up_act_fused = false;
++            return fused ? 4 : 0;
++        }
++        cuda_ctx->nmx_up_act_up = nullptr; cuda_ctx->nmx_up_act_out = nullptr; cuda_ctx->nmx_up_act_s1 = nullptr;
++        cuda_ctx->nmx_up_act_fused = false;
++    }
++    const int mode = ggml_cuda_nemochonk_mxfp4_expert_mode();
++    const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
++    if ((mode & 9) != 9 || !GGML_CUDA_CC_IS_RDNA4(cc) ||
++            ggml_cuda_info().devices[cuda_ctx->device].warp_size != 32 || i + 5 >= cgraph->n_nodes) {
++        return 0;
++    }
++    const ggml_tensor * up = cgraph->nodes[i];
++    if (!up || up->op != GGML_OP_MUL_MAT_ID || up->src[0] == nullptr || up->src[1] == nullptr || up->src[2] == nullptr) {
++        return 0;
++    }
++    if (!ggml_cuda_mmb_supported_mmid(up->src[0], up->src[1], up->src[2], up)) {
++        return 0;
++    }
++    const ggml_tensor * s1 = cgraph->nodes[i + 1];
++    const ggml_tensor * th = cgraph->nodes[i + 2];
++    const ggml_tensor * s2 = cgraph->nodes[i + 3];
++    const ggml_tensor * re = cgraph->nodes[i + 4];
++    ggml_tensor *       sq = cgraph->nodes[i + 5];
++    if (s1->op != GGML_OP_SCALE || s1->src[0] != up ||
++            th->op != GGML_OP_UNARY || ggml_get_unary_op(th) != GGML_UNARY_OP_TANH || th->src[0] != s1 ||
++            s2->op != GGML_OP_SCALE || s2->src[0] != th ||
++            re->op != GGML_OP_UNARY || ggml_get_unary_op(re) != GGML_UNARY_OP_RELU || re->src[0] != s2 ||
++            sq->op != GGML_OP_SQR || sq->src[0] != re ||
++            ggml_get_op_params_f32(s1, 1) != 0.0f || ggml_get_op_params_f32(s2, 1) != 0.0f) {
++        return 0;
++    }
++    const int64_t k = ggml_nelements(sq);
++    const auto f32c = [k](const ggml_tensor * t) {
++        return t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && ggml_nelements(t) == k;
++    };
++    if (!f32c(up) || !f32c(s1) || !f32c(th) || !f32c(s2) || !f32c(re) || !f32c(sq) ||
++            !ggml_are_same_shape(up, sq)) {
++        return 0;
++    }
++    const int idx[6] = { i, i + 1, i + 2, i + 3, i + 4, i + 5 };
++    const ggml_op ops[6] = { GGML_OP_MUL_MAT_ID, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SQR };
++    const int outs[1] = { i + 5 };
++    if (!ggml_can_fuse_subgraph_ext(cgraph, idx, 6, ops, outs, 1)) {
++        return 0;
++    }
++    const auto span = [](const ggml_tensor * t, uintptr_t & a0, uintptr_t & a1) {
++        a0 = (uintptr_t) t->data;
++        a1 = a0 + (t->ne[0] - 1)*t->nb[0] + (t->ne[1] - 1)*t->nb[1] + (t->ne[2] - 1)*t->nb[2] + (t->ne[3] - 1)*t->nb[3] + t->nb[0];
++    };
++    uintptr_t d0, d1;
++    span(sq, d0, d1);
++    for (const ggml_tensor * t : { up->src[0], up->src[1], up->src[2] }) {
++        uintptr_t a0, a1;
++        span(t, a0, a1);
++        if (a0 < d1 && d0 < a1) {
++            return 0;
++        }
++    }
++    cuda_ctx->nmx_up_act_up = up;
++    cuda_ctx->nmx_up_act_out = sq;
++    cuda_ctx->nmx_up_act_s1 = s1;
++    cuda_ctx->nmx_up_act_scale = ggml_get_op_params_f32(s1, 0);
++    cuda_ctx->nmx_up_act_softcap = ggml_get_op_params_f32(s2, 0);
++    cuda_ctx->nmx_up_act_fused = false;
++    return 0;
++}
++
+ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
++    if (const int n_nmx_up_act = ggml_cuda_nemochonk_up_act_try_fuse(cuda_ctx, cgraph, i)) {
++        return n_nmx_up_act;
++    }
+ 
+     // a GET_ROWS batch left to a conv launch (ctx.gdn_grb_rec): at its CONT the conv fold copies it or launches it ahead of
+     // the conv; if the fold never ran there (the CONT was skipped by another fusion, or conv fusion is off) it launches here,
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 95e3a3459..1f17341c4 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -107,6 +107,7 @@
+ #include "ggml-cuda/cumsum.cuh"
+ #include "ggml-cuda/fill.cuh"
+ #include "ggml-cuda/lightning-indexer.cuh"
++#include "ggml-cuda/lightning-indexer-topk.cuh"
+ #include "ggml-cuda/top-k-mask.cuh"
+ #include "ggml.h"
+ 
+@@ -11738,6 +11739,9 @@ bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tens
+         case GGML_OP_LIGHTNING_INDEXER:
+             ggml_cuda_lightning_indexer(ctx, dst);
+             break;
++        case GGML_OP_LIGHTNING_INDEXER_TOPK:
++            ggml_cuda_lightning_indexer_topk(ctx, dst);
++            break;
+         case GGML_OP_TOP_K_MASK:
+             ggml_cuda_op_top_k_mask(ctx, dst);
+             break;
+@@ -16272,6 +16276,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+             return true;
+         case GGML_OP_LIGHTNING_INDEXER:
+             return ggml_cuda_lightning_indexer_supported(dev_ctx->device, op);
++        case GGML_OP_LIGHTNING_INDEXER_TOPK:
++            return ggml_cuda_lightning_indexer_topk_supported(dev_ctx->device, op);
+         case GGML_OP_TOP_K_MASK:
+             return op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32;
+         case GGML_OP_CUSTOM:
+diff --git a/ggml/src/ggml-cuda/lightning-indexer-topk.cu b/ggml/src/ggml-cuda/lightning-indexer-topk.cu
+new file mode 100644
+index 000000000..4ee16b52e
+--- /dev/null
++++ b/ggml/src/ggml-cuda/lightning-indexer-topk.cu
+@@ -0,0 +1,1013 @@
++#include "common-launch.cuh"
++#include "common-arch.cuh"
++#include "common-context.cuh"
++#include "common-reduce.cuh"
++#include "common-math.cuh"
++#include "convert.cuh"
++#include "fattn-vec-quant.cuh"
++#include "lightning-indexer-topk.cuh"
++#include "top-k.cuh"
++
++#include <algorithm>
++#include <climits>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <vector>
++
++// WIP NemoChonk prefill campaign (STEP 2).
++//
++// The dense path scores every key for every query token into a [n_kv, n_tokens] F32 matrix and
++// then runs a radix top-k over the whole row.  This op keeps the exact same score arithmetic as
++// lightning_indexer_kernel_tile<8,64,128,4>, but streams the keys in 64-key tiles:
++//
++//   1. sample every S-th key and select the exact r-th largest sample score per row (r =
++//      ceil(top_k/S) + margin, the sampled lower bound);
++//   2. score every key once and append every key with ordered(score) >= ordered(bound) to a
++//      compact per-row candidate list, in ascending key order, into a capped buffer;
++//   3. run the existing radix top-k over only the candidate list (padded with -inf), then map
++//      candidate positions back to key indices;
++//   4. rows whose candidate list underflows (< top_k), overflows the cap, or is a threshold=-inf
++//      tie case take an exact streaming fallback (recomputing scores per radix pass, no full
++//      score matrix) or the deterministic -inf filler path.
++//
++// The filter condition is verified after the fact: if count >= top_k and count <= cap, then the
++// k-th selected score is >= bound, so every excluded key is strictly below it (ordered-key
++// comparison) and the selected set and tie order are identical to the dense top-k.  There is no
++// statistical assumption in the correctness argument; the sample rank only controls how often the
++// exact fallback is needed.
++
++#define LI_TOPK_EMBD        128
++#define LI_TOPK_HEAD        4
++#define LI_TOPK_EMBD_H2     (LI_TOPK_EMBD / 2)
++#define LI_TOPK_TOKENS      8
++#define LI_TOPK_WARPS       8
++#define LI_TOPK_THREADS     (32 * LI_TOPK_WARPS)
++#define LI_TOPK_KV_TILE     64
++#define LI_TOPK_KEY_LANES   32
++#define LI_TOPK_SAMPLE_BATCH 64
++#define LI_TOPK_CHUNK_ROWS  2048
++
++#define LI_TOPK_FLAG_VALID      0
++#define LI_TOPK_FLAG_UNDERFLOW  1
++#define LI_TOPK_FLAG_OVERFLOW   2
++#define LI_TOPK_FLAG_SPECIAL    3
++
++// top_k.cu's ordering: monotonically ascending uint32 for the top-k selection.
++static __device__ __forceinline__ uint32_t li_topk_ordered(float value) {
++    const uint32_t bits = __float_as_uint(value);
++    const uint32_t mask = (uint32_t) (-(int32_t) (bits >> 31)) | 0x80000000U;
++    return bits ^ mask;
++}
++
++// Stratified sample key: one key from every S-key block, with a per-block hashed offset so the
++// sample does not align with any positional period.  This keeps the sample an unbiased spatial
++// subset of the key range (the old fixed p*S stride could over-sample high-scoring positions on
++// real model data and trigger the exact fallback on ~1 % of rows).
++static __device__ __forceinline__ int li_topk_sample_key(int p, int S, int n_kv) {
++    const int base = p * S;
++    if (base >= n_kv) {
++        return -1;
++    }
++    const int len = (S < n_kv - base) ? S : (n_kv - base);
++    const uint32_t off = ((uint32_t) p * 2654435761u) % (uint32_t) S;
++    return base + (int) (off % (uint32_t) len);
++}
++
++template <ggml_type TYPE_K>
++static __device__ __forceinline__ void li_load_k_half2(
++        const char * k_row, int c4, half2 & lo, half2 & hi) {
++    if constexpr (TYPE_K == GGML_TYPE_F16) {
++        const half2 * p = (const half2 *) k_row;
++        lo = p[2*c4 + 0];
++        hi = p[2*c4 + 1];
++    } else if constexpr (TYPE_K == GGML_TYPE_F32) {
++        const float4 v = ((const float4 *) k_row)[c4];
++        lo = make_half2(v.x, v.y);
++        hi = make_half2(v.z, v.w);
++    } else {
++        constexpr dequantize_V_t dequantize_k = get_dequantize_V<TYPE_K, float, 4>();
++        float4 v;
++        dequantize_k(k_row, &v, c4 * 4);
++        lo = make_half2(v.x, v.y);
++        hi = make_half2(v.z, v.w);
++    }
++}
++
++// Exact copy of the tile kernel's per-key score arithmetic for one staged key (half2 row).
++static __device__ __forceinline__ float li_score_shared_single(
++        const half2 * k_row, const float2 * q_row, const float * w_row,
++        const half * m_row, int i_kv) {
++    float qk[LI_TOPK_HEAD] = { 0.0f, 0.0f, 0.0f, 0.0f };
++#pragma unroll
++    for (int c = 0; c < LI_TOPK_EMBD_H2; ++c) {
++        const float2 k_val = __half22float2(k_row[c]);
++#pragma unroll
++        for (int h = 0; h < LI_TOPK_HEAD; ++h) {
++            const float2 q_val = q_row[h*LI_TOPK_EMBD_H2 + c];
++            qk[h] = fmaf(k_val.x, q_val.x, qk[h]);
++            qk[h] = fmaf(k_val.y, q_val.y, qk[h]);
++        }
++    }
++    float score = 0.0f;
++#pragma unroll
++    for (int h = 0; h < LI_TOPK_HEAD; ++h) {
++        score += fmaxf(qk[h], 0.0f) * w_row[h];
++    }
++    return score + __half2float(m_row[i_kv]);
++}
++
++// Same arithmetic for a key read directly from the cache (fallback path).
++template <ggml_type TYPE_K>
++static __device__ __forceinline__ float li_score_global_single(
++        const char * k_row, const float2 * q_row, const float * w_row,
++        const half * m_row, int i_kv) {
++    float qk[LI_TOPK_HEAD] = { 0.0f, 0.0f, 0.0f, 0.0f };
++#pragma unroll
++    for (int c4 = 0; c4 < LI_TOPK_EMBD / 4; ++c4) {
++        half2 lo, hi;
++        li_load_k_half2<TYPE_K>(k_row, c4, lo, hi);
++        const float2 flo = __half22float2(lo);
++        const float2 fhi = __half22float2(hi);
++        const int c = 2*c4;
++#pragma unroll
++        for (int h = 0; h < LI_TOPK_HEAD; ++h) {
++            const float2 qlo = q_row[h*LI_TOPK_EMBD_H2 + c];
++            const float2 qhi = q_row[h*LI_TOPK_EMBD_H2 + c + 1];
++            qk[h] = fmaf(flo.x, qlo.x, qk[h]);
++            qk[h] = fmaf(flo.y, qlo.y, qk[h]);
++            qk[h] = fmaf(fhi.x, qhi.x, qk[h]);
++            qk[h] = fmaf(fhi.y, qhi.y, qk[h]);
++        }
++    }
++    float score = 0.0f;
++#pragma unroll
++    for (int h = 0; h < LI_TOPK_HEAD; ++h) {
++        score += fmaxf(qk[h], 0.0f) * w_row[h];
++    }
++    return score + __half2float(m_row[i_kv]);
++}
++
++// phase 1 - sample every sample_stride-th key for a tile of 8 tokens and write the sampled scores.
++template <ggml_type TYPE_K>
++static __global__ void li_topk_sample_kernel(
++        const float * __restrict__ Q,
++        const char  * __restrict__ K,
++        const float * __restrict__ W,
++        const half  * __restrict__ M,
++        float * __restrict__ sample_scores,
++        int n_batch, int n_kv, int n_samp, int sample_stride,
++        int t0, int nt, int stream, int nem3,
++        size_t nbq1, size_t nbq2, size_t nbq3,
++        size_t nbk2, size_t nbk3,
++        size_t nbw1, size_t nbw3,
++        size_t nbm1, size_t nbm3) {
++    const int tid  = threadIdx.y * 32 + threadIdx.x;
++    const int warp = threadIdx.y;
++    const int lane = threadIdx.x;
++    const int row_base = blockIdx.x * LI_TOPK_TOKENS;
++
++    __shared__ float2 q_shared[LI_TOPK_TOKENS][LI_TOPK_HEAD][LI_TOPK_EMBD_H2];
++    __shared__ float  w_shared[LI_TOPK_TOKENS][LI_TOPK_HEAD];
++    __shared__ half2  k_shared[LI_TOPK_SAMPLE_BATCH][LI_TOPK_EMBD_H2 + 1];
++
++    for (int i = tid; i < LI_TOPK_TOKENS * LI_TOPK_HEAD * (LI_TOPK_EMBD/4); i += LI_TOPK_THREADS) {
++        const int r  = i / (LI_TOPK_HEAD * (LI_TOPK_EMBD/4));
++        const int h  = (i / (LI_TOPK_EMBD/4)) % LI_TOPK_HEAD;
++        const int c4 = i % (LI_TOPK_EMBD/4);
++        const int gt = t0 + row_base + r;
++        float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++        if (gt < n_batch) {
++            v = *(const float4 *) ((const char *) Q + h*nbq1 + (size_t)gt*nbq2 + (size_t)stream*nbq3 + c4*sizeof(float4));
++        }
++        q_shared[r][h][2*c4 + 0] = make_float2(v.x, v.y);
++        q_shared[r][h][2*c4 + 1] = make_float2(v.z, v.w);
++    }
++    if (tid < LI_TOPK_TOKENS * LI_TOPK_HEAD) {
++        const int r = tid / LI_TOPK_HEAD;
++        const int h = tid % LI_TOPK_HEAD;
++        const int gt = t0 + row_base + r;
++        w_shared[r][h] = gt < n_batch ?
++            ((const float *) ((const char *) W + (size_t)gt*nbw1 + (size_t)stream*nbw3))[h] : 0.0f;
++    }
++    __syncthreads();
++
++    const int row = row_base + warp;
++    const int gt  = t0 + row;
++    const bool valid = row < nt && gt < n_batch;
++    const half * m_row = valid ? (const half *) ((const char *) M + (size_t)gt*nbm1 + (size_t)(stream % nem3)*nbm3) : nullptr;
++
++    for (int p0 = 0; p0 < n_samp; p0 += LI_TOPK_SAMPLE_BATCH) {
++        for (int i = tid; i < LI_TOPK_SAMPLE_BATCH * (LI_TOPK_EMBD/4); i += LI_TOPK_THREADS) {
++            const int qp = i / (LI_TOPK_EMBD/4);
++            const int c4 = i % (LI_TOPK_EMBD/4);
++            const int p  = p0 + qp;
++            half2 lo = make_half2(0.0f, 0.0f);
++            half2 hi = lo;
++            if (p < n_samp) {
++                const int i_kv = li_topk_sample_key(p, sample_stride, n_kv);
++                if (i_kv >= 0) {
++                    li_load_k_half2<TYPE_K>((const char *) K + (size_t)i_kv*nbk2 + (size_t)stream*nbk3, c4, lo, hi);
++                }
++            }
++            k_shared[qp][2*c4 + 0] = lo;
++            k_shared[qp][2*c4 + 1] = hi;
++        }
++        __syncthreads();
++        if (valid) {
++            const float2 * q_row = &q_shared[warp][0][0];
++            const float *  w_row = &w_shared[warp][0];
++            const int p0_lane = p0 + lane;
++            const int p1_lane = p0_lane + 32;
++            const int i_kv0 = p0_lane < n_samp ? li_topk_sample_key(p0_lane, sample_stride, n_kv) : -1;
++            const int i_kv1 = p1_lane < n_samp ? li_topk_sample_key(p1_lane, sample_stride, n_kv) : -1;
++            float qk0[LI_TOPK_HEAD] = { 0.0f, 0.0f, 0.0f, 0.0f };
++            float qk1[LI_TOPK_HEAD] = { 0.0f, 0.0f, 0.0f, 0.0f };
++#pragma unroll 8
++            for (int c = 0; c < LI_TOPK_EMBD_H2; ++c) {
++                const float2 k0 = __half22float2(k_shared[lane][c]);
++                const float2 k1 = __half22float2(k_shared[lane + 32][c]);
++#pragma unroll
++                for (int h = 0; h < LI_TOPK_HEAD; ++h) {
++                    const float2 qv = q_row[h*LI_TOPK_EMBD_H2 + c];
++                    qk0[h] = fmaf(k0.x, qv.x, qk0[h]);
++                    qk0[h] = fmaf(k0.y, qv.y, qk0[h]);
++                    qk1[h] = fmaf(k1.x, qv.x, qk1[h]);
++                    qk1[h] = fmaf(k1.y, qv.y, qk1[h]);
++                }
++            }
++            if (i_kv0 >= 0) {
++                float sc = 0.0f;
++                for (int h = 0; h < LI_TOPK_HEAD; ++h) sc += fmaxf(qk0[h], 0.0f) * w_row[h];
++                sample_scores[(size_t)row * n_samp + p0_lane] = sc + __half2float(m_row[i_kv0]);
++            }
++            if (i_kv1 >= 0) {
++                float sc = 0.0f;
++                for (int h = 0; h < LI_TOPK_HEAD; ++h) sc += fmaxf(qk1[h], 0.0f) * w_row[h];
++                sample_scores[(size_t)row * n_samp + p1_lane] = sc + __half2float(m_row[i_kv1]);
++            }
++        }
++        __syncthreads();
++    }
++    (void)warp;
++    (void)lane;
++}
++
++// phase 2 - the exact r-th largest sample score, as an ordered key (or -inf's key when r >= n_samp).
++static __global__ void li_topk_threshold_kernel(
++        const float * __restrict__ sample_scores,
++        const int   * __restrict__ sample_idx,
++        uint32_t    * __restrict__ thr_key,
++        int r, int n_samp, int use_idx) {
++    const int row = blockIdx.x;
++    const int tid = threadIdx.x;
++    if (!use_idx) {
++        if (tid == 0) {
++            thr_key[row] = li_topk_ordered(-INFINITY);
++        }
++        return;
++    }
++    uint32_t v = 0xFFFFFFFFu;
++    for (int j = tid; j < r; j += blockDim.x) {
++        const int idx = sample_idx[(size_t)row * r + j];
++        const float sc = sample_scores[(size_t)row * n_samp + idx];
++        const uint32_t k = li_topk_ordered(sc);
++        if (k < v) {
++            v = k;
++        }
++    }
++    for (int off = 16; off > 0; off <<= 1) {
++        const uint32_t o = __shfl_down(v, off);
++        if (o < v) {
++            v = o;
++        }
++    }
++    __shared__ uint32_t wmin[LI_TOPK_THREADS / 32];
++    if ((tid & 31) == 0) {
++        wmin[tid >> 5] = v;
++    }
++    __syncthreads();
++    if (tid == 0) {
++        uint32_t m = 0xFFFFFFFFu;
++        for (int w = 0; w < (int)(blockDim.x / 32); ++w) {
++            if (wmin[w] < m) {
++                m = wmin[w];
++            }
++        }
++        thr_key[row] = m;
++    }
++}
++
++// phase 3 - score every key once, append candidates >= bound in ascending key order.
++template <ggml_type TYPE_K>
++static __global__ void li_topk_filter_kernel(
++        const float * __restrict__ Q,
++        const char  * __restrict__ K,
++        const float * __restrict__ W,
++        const half  * __restrict__ M,
++        const uint32_t * __restrict__ thr_key,
++        float * __restrict__ cand_scores,
++        int   * __restrict__ cand_idx,
++        int   * __restrict__ row_count,
++        int   * __restrict__ row_flag,
++        int n_batch, int n_kv, int top_k, int cap, int cap_cols,
++        int t0, int nt, int stream, int nem3,
++        size_t nbq1, size_t nbq2, size_t nbq3,
++        size_t nbk2, size_t nbk3,
++        size_t nbw1, size_t nbw3,
++        size_t nbm1, size_t nbm3) {
++    const int tid  = threadIdx.y * 32 + threadIdx.x;
++    const int warp = threadIdx.y;
++    const int lane = threadIdx.x;
++    const int row_base = blockIdx.x * LI_TOPK_TOKENS;
++
++    __shared__ float2 q_shared[LI_TOPK_TOKENS][LI_TOPK_HEAD][LI_TOPK_EMBD_H2];
++    __shared__ float  w_shared[LI_TOPK_TOKENS][LI_TOPK_HEAD];
++    __shared__ half2  k_shared[LI_TOPK_KV_TILE][LI_TOPK_EMBD_H2 + 1];
++
++    for (int i = tid; i < LI_TOPK_TOKENS * LI_TOPK_HEAD * (LI_TOPK_EMBD/4); i += LI_TOPK_THREADS) {
++        const int r  = i / (LI_TOPK_HEAD * (LI_TOPK_EMBD/4));
++        const int h  = (i / (LI_TOPK_EMBD/4)) % LI_TOPK_HEAD;
++        const int c4 = i % (LI_TOPK_EMBD/4);
++        const int gt = t0 + row_base + r;
++        float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++        if (gt < n_batch) {
++            v = *(const float4 *) ((const char *) Q + h*nbq1 + (size_t)gt*nbq2 + (size_t)stream*nbq3 + c4*sizeof(float4));
++        }
++        q_shared[r][h][2*c4 + 0] = make_float2(v.x, v.y);
++        q_shared[r][h][2*c4 + 1] = make_float2(v.z, v.w);
++    }
++    if (tid < LI_TOPK_TOKENS * LI_TOPK_HEAD) {
++        const int r = tid / LI_TOPK_HEAD;
++        const int h = tid % LI_TOPK_HEAD;
++        const int gt = t0 + row_base + r;
++        w_shared[r][h] = gt < n_batch ?
++            ((const float *) ((const char *) W + (size_t)gt*nbw1 + (size_t)stream*nbw3))[h] : 0.0f;
++    }
++    __syncthreads();
++
++    const int row = row_base + warp;
++    const int gt  = t0 + row;
++    const bool valid = row < nt && gt < n_batch;
++    const half * m_row = valid ? (const half *) ((const char *) M + (size_t)gt*nbm1 + (size_t)(stream % nem3)*nbm3) : nullptr;
++    const uint32_t thr = valid ? thr_key[row] : li_topk_ordered(-INFINITY);
++    const bool thr_is_neginf = valid && (thr == li_topk_ordered(-INFINITY));
++    const float2 * q_row = &q_shared[warp][0][0];
++    const float *  w_row = &w_shared[warp][0];
++    int cnt = 0;
++
++    for (int start_kv = 0; start_kv < n_kv; start_kv += LI_TOPK_KV_TILE) {
++        for (int i = tid; i < LI_TOPK_KV_TILE * (LI_TOPK_EMBD/4); i += LI_TOPK_THREADS) {
++            const int rk = i / (LI_TOPK_EMBD/4);
++            const int c4 = i % (LI_TOPK_EMBD/4);
++            const int i_kv = start_kv + rk;
++            half2 lo = make_half2(0.0f, 0.0f);
++            half2 hi = lo;
++            if (i_kv < n_kv) {
++                li_load_k_half2<TYPE_K>((const char *) K + (size_t)i_kv*nbk2 + (size_t)stream*nbk3, c4, lo, hi);
++            }
++            k_shared[rk][2*c4 + 0] = lo;
++            k_shared[rk][2*c4 + 1] = hi;
++        }
++        __syncthreads();
++        if (valid) {
++            const int kl = lane;
++            float qk0[LI_TOPK_HEAD] = { 0.0f, 0.0f, 0.0f, 0.0f };
++            float qk1[LI_TOPK_HEAD] = { 0.0f, 0.0f, 0.0f, 0.0f };
++#pragma unroll 8
++            for (int c = 0; c < LI_TOPK_EMBD_H2; ++c) {
++                const float2 k0 = __half22float2(k_shared[kl][c]);
++                const float2 k1 = __half22float2(k_shared[kl + LI_TOPK_KEY_LANES][c]);
++#pragma unroll
++                for (int h = 0; h < LI_TOPK_HEAD; ++h) {
++                    const float2 qv = q_row[h*LI_TOPK_EMBD_H2 + c];
++                    qk0[h] = fmaf(k0.x, qv.x, qk0[h]);
++                    qk0[h] = fmaf(k0.y, qv.y, qk0[h]);
++                    qk1[h] = fmaf(k1.x, qv.x, qk1[h]);
++                    qk1[h] = fmaf(k1.y, qv.y, qk1[h]);
++                }
++            }
++            const int i0 = start_kv + kl;
++            const int i1 = start_kv + kl + LI_TOPK_KEY_LANES;
++            const bool v0 = i0 < n_kv;
++            const bool v1 = i1 < n_kv;
++            float sc0 = 0.0f, sc1 = 0.0f;
++#pragma unroll
++            for (int h = 0; h < LI_TOPK_HEAD; ++h) {
++                sc0 += fmaxf(qk0[h], 0.0f) * w_row[h];
++                sc1 += fmaxf(qk1[h], 0.0f) * w_row[h];
++            }
++            if (v0) sc0 += __half2float(m_row[i0]);
++            if (v1) sc1 += __half2float(m_row[i1]);
++
++            bool keep0 = false, keep1 = false;
++            if (v0) {
++                const uint32_t k0 = li_topk_ordered(sc0);
++                keep0 = thr_is_neginf ? (k0 > thr) : (k0 >= thr);
++            }
++            if (v1) {
++                const uint32_t k1 = li_topk_ordered(sc1);
++                keep1 = thr_is_neginf ? (k1 > thr) : (k1 >= thr);
++            }
++
++            // ascending key order: keys 0..31 first, then 32..63
++            {
++                const ggml_cuda_thread_mask_t bm = ggml_cuda_ballot(keep0);
++                const int prefix = ggml_cuda_popc(bm & ((((ggml_cuda_thread_mask_t) 1) << lane) - 1));
++                const int total  = ggml_cuda_popc(bm);
++                if (keep0) {
++                    const int pos = cnt + prefix;
++                    if (pos < cap) {
++                        cand_scores[(size_t)row * cap_cols + pos] = sc0;
++                        cand_idx[(size_t)row * cap_cols + pos] = i0;
++                    }
++                }
++                cnt += total;
++            }
++            {
++                const ggml_cuda_thread_mask_t bm = ggml_cuda_ballot(keep1);
++                const int prefix = ggml_cuda_popc(bm & ((((ggml_cuda_thread_mask_t) 1) << lane) - 1));
++                const int total  = ggml_cuda_popc(bm);
++                if (keep1) {
++                    const int pos = cnt + prefix;
++                    if (pos < cap) {
++                        cand_scores[(size_t)row * cap_cols + pos] = sc1;
++                        cand_idx[(size_t)row * cap_cols + pos] = i1;
++                    }
++                }
++                cnt += total;
++            }
++        }
++        __syncthreads();
++    }
++
++    if (valid) {
++        const int flag = (cnt > cap) ? LI_TOPK_FLAG_OVERFLOW :
++                         (thr_is_neginf ? (cnt < top_k ? LI_TOPK_FLAG_SPECIAL : LI_TOPK_FLAG_VALID)
++                                        : (cnt < top_k ? LI_TOPK_FLAG_UNDERFLOW : LI_TOPK_FLAG_VALID));
++        if (lane == 0) {
++            row_count[row] = cnt;
++            row_flag[row]  = flag;
++        }
++        const int filled = cnt < cap ? cnt : cap;
++        for (int p = filled + lane; p < cap_cols; p += 32) {
++            cand_scores[(size_t)row * cap_cols + p] = -INFINITY;
++        }
++    }
++}
++
++// phase 4 - map the top-k candidate positions back to key indices.
++static __global__ void li_topk_map_kernel(
++        const int * __restrict__ cand_pos,
++        const int * __restrict__ cand_idx,
++        int * __restrict__ dst,
++        int top_k, int cap_cols, int nt, int t0, int stream,
++        size_t dst_nb1, size_t dst_nb3) {
++    const int row = blockIdx.x;
++    if (row >= nt) {
++        return;
++    }
++    const int * pos_row = cand_pos + (size_t)row * top_k;
++    const int * idx_row = cand_idx + (size_t)row * cap_cols;
++    int * dst_row = (int *) ((char *) dst + (size_t)stream*dst_nb3 + (size_t)(t0 + row)*dst_nb1);
++    for (int j = threadIdx.x; j < top_k; j += blockDim.x) {
++        const int p = pos_row[j];
++        dst_row[j] = (p >= 0 && p < cap_cols) ? idx_row[p] : -1;
++    }
++}
++
++// exact tie fill for rows whose sampled bound was -inf and whose finite-key count is below top_k:
++// all finite keys are selected, then the lowest-column -inf keys fill the remaining slots.
++static __global__ void li_topk_special_fill_kernel(
++        const int * __restrict__ cand_idx,
++        const int * __restrict__ row_count,
++        const int * __restrict__ row_flag,
++        const half * __restrict__ M,
++        int * __restrict__ dst,
++        int top_k, int cap_cols, int n_kv, int t0, int nt, int stream, int nem3,
++        size_t nbm1, size_t nbm3, size_t dst_nb1, size_t dst_nb3) {
++    const int row = blockIdx.x;
++    if (row >= nt || row_flag[row] != LI_TOPK_FLAG_SPECIAL) {
++        return;
++    }
++    const int tid = threadIdx.x;
++    const int count = row_count[row];
++    const int need  = top_k - count;
++    const int * idx_row = cand_idx + (size_t)row * cap_cols;
++    int * dst_row = (int *) ((char *) dst + (size_t)stream*dst_nb3 + (size_t)(t0 + row)*dst_nb1);
++    const half * m_row = (const half *) ((const char *) M + (size_t)(t0 + row)*nbm1 + (size_t)(stream % nem3)*nbm3);
++
++    for (int j = tid; j < count; j += blockDim.x) {
++        dst_row[j] = idx_row[j];
++    }
++    if (need <= 0) {
++        return;
++    }
++
++    const int lane = tid & 31;
++    const int warp = tid >> 5;
++    __shared__ int wc[LI_TOPK_THREADS / 32];
++    int written = 0;
++    for (int col0 = 0; col0 < n_kv; col0 += LI_TOPK_THREADS) {
++        const int col = col0 + tid;
++        bool neg_inf = false;
++        if (col < n_kv) {
++            neg_inf = (__half2float(m_row[col]) == -INFINITY);
++        }
++        const ggml_cuda_thread_mask_t bm = ggml_cuda_ballot(neg_inf);
++        const int pre = ggml_cuda_popc(bm & ((((ggml_cuda_thread_mask_t) 1) << lane) - 1));
++        if (lane == 0) {
++            wc[warp] = ggml_cuda_popc(bm);
++        }
++        __syncthreads();
++        int base = 0, total = 0;
++        for (int w = 0; w < (int)(blockDim.x / 32); ++w) {
++            if (w < warp) base += wc[w];
++            total += wc[w];
++        }
++        if (neg_inf) {
++            const int pos = written + base + pre;
++            if (pos < need) {
++                dst_row[count + pos] = col;
++            }
++        }
++        written += total;
++        __syncthreads();
++        if (written >= need) {
++            break;
++        }
++    }
++}
++
++// phase 5 - exact streaming fallback for failed rows (and the forced-fallback test arm).  Computes
++// the same scores on the fly in four radix-select passes plus one ascending-column gather pass.
++template <ggml_type TYPE_K>
++static __global__ void li_topk_fallback_kernel(
++        const float * __restrict__ Q,
++        const char  * __restrict__ K,
++        const float * __restrict__ W,
++        const half  * __restrict__ M,
++        int * __restrict__ dst,
++        const int * __restrict__ row_flag,
++        int force_all,
++        int n_batch, int n_kv, int top_k,
++        int t0, int nt, int stream, int nem3,
++        size_t nbq1, size_t nbq2, size_t nbq3,
++        size_t nbk2, size_t nbk3,
++        size_t nbw1, size_t nbw3,
++        size_t nbm1, size_t nbm3,
++        size_t dst_nb1, size_t dst_nb3) {
++    const int row = blockIdx.x;
++    if (row >= nt) {
++        return;
++    }
++    if (!force_all) {
++        const int flag = row_flag[row];
++        if (flag != LI_TOPK_FLAG_UNDERFLOW && flag != LI_TOPK_FLAG_OVERFLOW) {
++            return;
++        }
++    }
++    const int tid = threadIdx.x;
++    const int gt = t0 + row;
++    if (gt >= n_batch) {
++        return;
++    }
++
++    __shared__ float2 q_s[LI_TOPK_HEAD][LI_TOPK_EMBD_H2];
++    __shared__ float  w_s[LI_TOPK_HEAD];
++    __shared__ int    hist[256];
++    __shared__ uint32_t s_prefix;
++    __shared__ uint32_t s_mask;
++    __shared__ int      s_rank;
++    __shared__ int      wg[LI_TOPK_THREADS / 32];
++    __shared__ int      we[LI_TOPK_THREADS / 32];
++
++    for (int i = tid; i < LI_TOPK_HEAD * (LI_TOPK_EMBD/4); i += blockDim.x) {
++        const int h  = i / (LI_TOPK_EMBD/4);
++        const int c4 = i % (LI_TOPK_EMBD/4);
++        const float4 v = *(const float4 *) ((const char *) Q + h*nbq1 + (size_t)gt*nbq2 + (size_t)stream*nbq3 + c4*sizeof(float4));
++        q_s[h][2*c4 + 0] = make_float2(v.x, v.y);
++        q_s[h][2*c4 + 1] = make_float2(v.z, v.w);
++    }
++    if (tid < LI_TOPK_HEAD) {
++        w_s[tid] = ((const float *) ((const char *) W + (size_t)gt*nbw1 + (size_t)stream*nbw3))[tid];
++    }
++    if (tid == 0) {
++        s_prefix = 0;
++        s_mask   = 0;
++        s_rank   = top_k;
++    }
++    __syncthreads();
++
++    const half * m_row = (const half *) ((const char *) M + (size_t)gt*nbm1 + (size_t)(stream % nem3)*nbm3);
++
++    for (int shift = 24; shift >= 0; shift -= 8) {
++        for (int i = tid; i < 256; i += blockDim.x) {
++            hist[i] = 0;
++        }
++        __syncthreads();
++        const uint32_t prefix = s_prefix;
++        const uint32_t pmask  = s_mask;
++        for (int i_kv = tid; i_kv < n_kv; i_kv += blockDim.x) {
++            const float sc = li_score_global_single<TYPE_K>(
++                    (const char *) K + (size_t)i_kv*nbk2 + (size_t)stream*nbk3,
++                    &q_s[0][0], w_s, m_row, i_kv);
++            const uint32_t key = li_topk_ordered(sc);
++            if ((key & pmask) == prefix) {
++                atomicAdd(&hist[(key >> shift) & 255], 1);
++            }
++        }
++        __syncthreads();
++        if (tid == 0) {
++            int bin  = 255;
++            int rank = s_rank;
++            while (bin > 0 && hist[bin] < rank) {
++                rank -= hist[bin--];
++            }
++            s_prefix = prefix | ((uint32_t) bin << shift);
++            s_mask   = pmask | ((uint32_t) 255 << shift);
++            s_rank   = rank;
++        }
++        __syncthreads();
++    }
++
++    const uint32_t threshold = s_prefix;
++    const int rank = s_rank;
++    const int greater_need = top_k - rank;
++    int * dst_row = (int *) ((char *) dst + (size_t)stream*dst_nb3 + (size_t)gt*dst_nb1);
++    const int lane = tid & 31;
++    const int warp = tid >> 5;
++    int g_base = 0;
++    int e_base = 0;
++
++    for (int col0 = 0; col0 < n_kv; col0 += blockDim.x) {
++        const int col = col0 + tid;
++        int g = 0, e = 0;
++        if (col < n_kv) {
++            const float sc = li_score_global_single<TYPE_K>(
++                    (const char *) K + (size_t)col*nbk2 + (size_t)stream*nbk3,
++                    &q_s[0][0], w_s, m_row, col);
++            const uint32_t key = li_topk_ordered(sc);
++            g = key > threshold ? 1 : 0;
++            e = key == threshold ? 1 : 0;
++        }
++        int wgi = g, wei = e;
++#pragma unroll
++        for (int off = 1; off < 32; off <<= 1) {
++            const int vg = __shfl_up(wgi, off);
++            const int ve = __shfl_up(wei, off);
++            if (lane >= off) {
++                wgi += vg;
++                wei += ve;
++            }
++        }
++        if (lane == 31) {
++            wg[warp] = wgi;
++            we[warp] = wei;
++        }
++        __syncthreads();
++        int addg = 0, adde = 0, totg = 0, tote = 0;
++        for (int w = 0; w < (int)(blockDim.x / 32); ++w) {
++            if (w < warp) {
++                addg += wg[w];
++                adde += we[w];
++            }
++            totg += wg[w];
++            tote += we[w];
++        }
++        const int gpos = g_base + addg + wgi - g;
++        const int epos = e_base + adde + wei - e;
++        if (g) {
++            dst_row[gpos] = col;
++        } else if (e && epos < rank) {
++            dst_row[greater_need + epos] = col;
++        }
++        g_base += totg;
++        e_base += tote;
++        __syncthreads();
++        if (g_base >= greater_need && e_base >= rank) {
++            break;
++        }
++    }
++}
++
++static const char * li_topk_env_census() {
++    const char * e = getenv("LLAMA_NEMOCHONK_INDEXER_TOPK_CENSUS");
++    return (e != nullptr && e[0] != '\0' && atoi(e) != 0) ? e : nullptr;
++}
++
++static bool li_topk_force_fallback() {
++    static const bool v = [] {
++        const char * e = getenv("LLAMA_NEMOCHONK_INDEXER_TOPK_FALLBACK");
++        return e != nullptr && e[0] != '\0' && atoi(e) != 0;
++    }();
++    return v;
++}
++
++struct li_topk_stats {
++    int64_t rows = 0;
++    int64_t cand_sum = 0;
++    int     cand_min = INT_MAX;
++    int     cand_max = 0;
++    int64_t valid = 0;
++    int64_t underflow = 0;
++    int64_t overflow = 0;
++    int64_t special = 0;
++    int64_t forced = 0;
++};
++
++static void li_topk_census_report(
++        const ggml_tensor * dst, int n_kv, int n_batch, int n_stream, int top_k,
++        int n_samp, int sample_stride, int r, int cap, int cap_cols,
++        size_t max_rows, bool force_fallback, const li_topk_stats * st) {
++    const char * census_env = li_topk_env_census();
++    if (census_env == nullptr && !force_fallback) {
++        // light non-vacuity line, once per distinct shape
++        struct key_t { int n_kv, n_batch, n_stream, top_k, sample_stride, n_samp, r, cap; };
++        static key_t seen[16];
++        static int n_seen = 0;
++        const key_t key = { n_kv, n_batch, n_stream, top_k, sample_stride, n_samp, r, cap };
++        for (int i = 0; i < n_seen; ++i) {
++            if (memcmp(&seen[i], &key, sizeof(key)) == 0) {
++                return;
++            }
++        }
++        if (n_seen < 16) {
++            seen[n_seen++] = key;
++        }
++        const double full_mib = double(n_kv) * double(n_batch) * double(n_stream) * 4.0 / 1048576.0;
++        const double red_mib = (double(max_rows) * (double(n_samp) + double(r) + 2.0*double(cap_cols) + double(top_k)) * 4.0) / 1048576.0;
++        GGML_LOG_INFO("indexer-topk: n_kv=%d n_tokens=%d streams=%d top_k=%d stride=%d n_samp=%d sample_rank=%d cap=%d "
++                "full_score=%.1f MiB candidate_scratch=%.1f MiB avoided=%.1f MiB "
++                "(device counts: LLAMA_NEMOCHONK_INDEXER_TOPK_CENSUS=1)\n",
++                n_kv, n_batch, n_stream, top_k, sample_stride, n_samp, r, cap,
++                full_mib, red_mib, full_mib - red_mib);
++        return;
++    }
++
++    struct key_t { int n_kv, n_batch, n_stream, top_k, sample_stride, n_samp, r, cap, forced; };
++    static key_t seen[16];
++    static int n_seen = 0;
++    const key_t key = { n_kv, n_batch, n_stream, top_k, sample_stride, n_samp, r, cap, force_fallback ? 1 : 0 };
++    for (int i = 0; i < n_seen; ++i) {
++        if (memcmp(&seen[i], &key, sizeof(key)) == 0) {
++            return;
++        }
++    }
++    if (n_seen < 16) {
++        seen[n_seen++] = key;
++    }
++    const double full_mib = double(n_kv) * double(n_batch) * double(n_stream) * 4.0 / 1048576.0;
++    const double red_mib = (double(max_rows) * (double(n_samp) + double(r) + 2.0*double(cap_cols) + double(top_k)) * 4.0) / 1048576.0;
++    const double cm_mean = st->rows > 0 ? double(st->cand_sum) / double(st->rows) : 0.0;
++    GGML_LOG_INFO("indexer-topk census: n_kv=%d n_tokens=%d streams=%d top_k=%d stride=%d n_samp=%d sample_rank=%d "
++            "cap=%d cap_cols=%d stats_available=%d\n",
++            n_kv, n_batch, n_stream, top_k, sample_stride, n_samp, r, cap, cap_cols, (st != nullptr && st->rows > 0) ? 1 : 0);
++    GGML_LOG_INFO("indexer-topk census: rows=%lld cand_mean=%.1f cand_min=%d cand_max=%d valid=%lld underflow=%lld "
++            "overflow=%lld special=%lld forced=%lld full_score=%.1f MiB candidate_scratch=%.1f MiB avoided=%.1f MiB\n",
++            (long long)(st ? st->rows : 0), cm_mean,
++            (st && st->cand_min != INT_MAX) ? st->cand_min : 0, st ? st->cand_max : 0,
++            (long long)(st ? st->valid : 0), (long long)(st ? st->underflow : 0),
++            (long long)(st ? st->overflow : 0), (long long)(st ? st->special : 0),
++            (long long)(st ? st->forced : 0),
++            full_mib, red_mib, full_mib - red_mib);
++    (void) dst;
++}
++
++template <ggml_type TYPE_K>
++static void li_topk_launch_typed(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const ggml_tensor * q = dst->src[0];
++    const ggml_tensor * k = dst->src[1];
++    const ggml_tensor * w = dst->src[2];
++    const ggml_tensor * m = dst->src[3];
++    cudaStream_t stream = ctx.stream();
++    ggml_cuda_pool & pool = ctx.pool();
++
++    const int top_k = ggml_get_op_params_i32(dst, 0);
++    const int sample_stride_cfg = ggml_get_op_params_i32(dst, 1);
++    const int sample_margin_cfg = ggml_get_op_params_i32(dst, 2);
++    const int cap_cfg = ggml_get_op_params_i32(dst, 3);
++
++    const int n_batch  = q->ne[2];
++    const int n_stream = q->ne[3];
++    const int n_kv     = k->ne[2];
++    const int nem3     = m->ne[3];
++
++    const int S = sample_stride_cfg > 0 ? sample_stride_cfg : 16;
++    const int base_r = (top_k + S - 1) / S;
++    const int margin = sample_margin_cfg > 0 ? sample_margin_cfg : std::max(8, base_r);
++    const int n_samp = (n_kv + S - 1) / S;
++    int r = base_r + margin;
++    if (r > n_samp) r = n_samp;
++    if (r < 1) r = 1;
++    int cap = cap_cfg > 0 ? std::min(n_kv, cap_cfg) : std::min(n_kv, 3 * top_k);
++    if (cap > n_kv) cap = n_kv;
++    const int cap_cols = std::max(cap, top_k);
++    const int chunk_t = std::min(n_batch, LI_TOPK_CHUNK_ROWS);
++    const int max_rows = chunk_t;
++    const bool force_fallback = li_topk_force_fallback();
++    const bool census = li_topk_env_census() != nullptr;
++
++    ggml_cuda_pool_alloc<float>    sample_scores_alloc(pool, (size_t)max_rows * n_samp);
++    ggml_cuda_pool_alloc<int>      sample_idx_alloc(pool, (size_t)max_rows * r);
++    ggml_cuda_pool_alloc<uint32_t> thr_alloc(pool, max_rows);
++    ggml_cuda_pool_alloc<float>    cand_scores_alloc(pool, (size_t)max_rows * cap_cols);
++    ggml_cuda_pool_alloc<int>      cand_idx_alloc(pool, (size_t)max_rows * cap_cols);
++    ggml_cuda_pool_alloc<int>      cand_pos_alloc(pool, (size_t)max_rows * top_k);
++    ggml_cuda_pool_alloc<int>      row_count_alloc(pool, max_rows);
++    ggml_cuda_pool_alloc<int>      row_flag_alloc(pool, max_rows);
++
++    float    * sample_scores = sample_scores_alloc.get();
++    int      * sample_idx    = sample_idx_alloc.get();
++    uint32_t * thr_key       = thr_alloc.get();
++    float    * cand_scores   = cand_scores_alloc.get();
++    int      * cand_idx      = cand_idx_alloc.get();
++    int      * cand_pos      = cand_pos_alloc.get();
++    int      * row_count     = row_count_alloc.get();
++    int      * row_flag      = row_flag_alloc.get();
++
++    const float * q_d = (const float *) q->data;
++    const char  * k_d = (const char  *) k->data;
++    const float * w_d = (const float *) w->data;
++    const half  * m_d = (const half  *) m->data;
++    int         * dst_d = (int *) dst->data;
++
++    li_topk_stats stats;
++
++    for (int s = 0; s < n_stream; ++s) {
++        for (int t0 = 0; t0 < n_batch; t0 += chunk_t) {
++            const int nt = std::min(chunk_t, n_batch - t0);
++            const dim3 tgrid((nt + LI_TOPK_TOKENS - 1) / LI_TOPK_TOKENS, 1, 1);
++
++            if (!force_fallback) {
++                li_topk_sample_kernel<TYPE_K><<<tgrid, dim3(32, LI_TOPK_WARPS), 0, stream>>>(
++                        q_d, k_d, w_d, m_d, sample_scores,
++                        n_batch, n_kv, n_samp, S, t0, nt, s, nem3,
++                        q->nb[1], q->nb[2], q->nb[3],
++                        k->nb[2], k->nb[3],
++                        w->nb[1], w->nb[3],
++                        m->nb[1], m->nb[3]);
++                CUDA_CHECK(cudaGetLastError());
++
++                const int use_idx = (r < n_samp) ? 1 : 0;
++                if (use_idx) {
++                    ggml_cuda_op_top_k_f32_radix(pool, sample_scores, sample_idx, n_samp, nt, r, stream);
++                }
++                li_topk_threshold_kernel<<<nt, 256, 0, stream>>>(
++                        sample_scores, sample_idx, thr_key, r, n_samp, use_idx);
++                CUDA_CHECK(cudaGetLastError());
++
++                li_topk_filter_kernel<TYPE_K><<<tgrid, dim3(32, LI_TOPK_WARPS), 0, stream>>>(
++                        q_d, k_d, w_d, m_d, thr_key, cand_scores, cand_idx, row_count, row_flag,
++                        n_batch, n_kv, top_k, cap, cap_cols, t0, nt, s, nem3,
++                        q->nb[1], q->nb[2], q->nb[3],
++                        k->nb[2], k->nb[3],
++                        w->nb[1], w->nb[3],
++                        m->nb[1], m->nb[3]);
++                CUDA_CHECK(cudaGetLastError());
++
++                ggml_cuda_op_top_k_f32_radix(pool, cand_scores, cand_pos, cap_cols, nt, top_k, stream);
++
++                li_topk_map_kernel<<<nt, 256, 0, stream>>>(
++                        cand_pos, cand_idx, dst_d, top_k, cap_cols, nt, t0, s, dst->nb[1], dst->nb[3]);
++                CUDA_CHECK(cudaGetLastError());
++
++                li_topk_special_fill_kernel<<<nt, 256, 0, stream>>>(
++                        cand_idx, row_count, row_flag, m_d, dst_d,
++                        top_k, cap_cols, n_kv, t0, nt, s, nem3,
++                        m->nb[1], m->nb[3], dst->nb[1], dst->nb[3]);
++                CUDA_CHECK(cudaGetLastError());
++            }
++
++            li_topk_fallback_kernel<TYPE_K><<<nt, 256, 0, stream>>>(
++                    q_d, k_d, w_d, m_d, dst_d, row_flag, force_fallback ? 1 : 0,
++                    n_batch, n_kv, top_k, t0, nt, s, nem3,
++                    q->nb[1], q->nb[2], q->nb[3],
++                    k->nb[2], k->nb[3],
++                    w->nb[1], w->nb[3],
++                    m->nb[1], m->nb[3],
++                    dst->nb[1], dst->nb[3]);
++            CUDA_CHECK(cudaGetLastError());
++
++            if (census) {
++                CUDA_CHECK(cudaStreamSynchronize(stream));
++                stats.rows += nt;
++                if (force_fallback) {
++                    stats.forced += nt;
++                } else {
++                    std::vector<int> hcnt(nt), hflg(nt);
++                    CUDA_CHECK(cudaMemcpy(hcnt.data(), row_count, (size_t)nt * sizeof(int), cudaMemcpyDeviceToHost));
++                    CUDA_CHECK(cudaMemcpy(hflg.data(), row_flag, (size_t)nt * sizeof(int), cudaMemcpyDeviceToHost));
++                    static const bool dbg_rows = [] {
++                        const char * e = getenv("LLAMA_NEMOCHONK_INDEXER_TOPK_DEBUG");
++                        return e != nullptr && e[0] != '\0' && atoi(e) != 0;
++                    }();
++                    static int dbg_printed = 0;
++                    for (int i = 0; i < nt; ++i) {
++                        stats.cand_sum += hcnt[i];
++                        if (hcnt[i] < stats.cand_min) stats.cand_min = hcnt[i];
++                        if (hcnt[i] > stats.cand_max) stats.cand_max = hcnt[i];
++                        switch (hflg[i]) {
++                            case LI_TOPK_FLAG_VALID:     stats.valid++; break;
++                            case LI_TOPK_FLAG_UNDERFLOW:
++                                stats.underflow++;
++                                if (dbg_rows && dbg_printed < 24) {
++                                    dbg_printed++;
++                                    fprintf(stderr, "li-debug underflow token=%d count=%d t0=%d nt=%d n_kv=%d s=%d\n",
++                                            t0 + i, hcnt[i], t0, nt, n_kv, s);
++                                }
++                                break;
++                            case LI_TOPK_FLAG_OVERFLOW:
++                                stats.overflow++;
++                                if (dbg_rows && dbg_printed < 24) {
++                                    dbg_printed++;
++                                    fprintf(stderr, "li-debug overflow token=%d count=%d t0=%d nt=%d n_kv=%d s=%d\n",
++                                            t0 + i, hcnt[i], t0, nt, n_kv, s);
++                                }
++                                break;
++                            case LI_TOPK_FLAG_SPECIAL:   stats.special++; break;
++                            default: break;
++                        }
++                    }
++                }
++            }
++        }
++    }
++
++    li_topk_census_report(dst, n_kv, n_batch, n_stream, top_k, n_samp, S, r, cap, cap_cols,
++            max_rows, force_fallback, census ? &stats : nullptr);
++}
++
++void ggml_cuda_lightning_indexer_topk(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const ggml_tensor * q = dst->src[0];
++    const ggml_tensor * k = dst->src[1];
++
++    GGML_ASSERT(q->type == GGML_TYPE_F32);
++    GGML_ASSERT(k->ne[0] == LI_TOPK_EMBD);
++    GGML_ASSERT(q->ne[1] == LI_TOPK_HEAD);
++
++    switch (k->type) {
++        case GGML_TYPE_F16:    li_topk_launch_typed<GGML_TYPE_F16   >(ctx, dst); break;
++        case GGML_TYPE_Q4_0:   li_topk_launch_typed<GGML_TYPE_Q4_0  >(ctx, dst); break;
++        case GGML_TYPE_Q4_1:   li_topk_launch_typed<GGML_TYPE_Q4_1  >(ctx, dst); break;
++        case GGML_TYPE_Q5_0:   li_topk_launch_typed<GGML_TYPE_Q5_0  >(ctx, dst); break;
++        case GGML_TYPE_Q5_1:   li_topk_launch_typed<GGML_TYPE_Q5_1  >(ctx, dst); break;
++        case GGML_TYPE_Q8_0:   li_topk_launch_typed<GGML_TYPE_Q8_0  >(ctx, dst); break;
++        case GGML_TYPE_F8_E4M3:li_topk_launch_typed<GGML_TYPE_F8_E4M3>(ctx, dst); break;
++        case GGML_TYPE_BF16:   li_topk_launch_typed<GGML_TYPE_BF16  >(ctx, dst); break;
++        case GGML_TYPE_F32:    li_topk_launch_typed<GGML_TYPE_F32   >(ctx, dst); break;
++        default: GGML_ABORT("lightning_indexer_top_k: unsupported key type");
++    }
++}
++
++bool ggml_cuda_lightning_indexer_topk_supported(int device, const ggml_tensor * dst) {
++    GGML_UNUSED(device);
++    if (dst->src[0] == nullptr || dst->src[1] == nullptr || dst->src[2] == nullptr || dst->src[3] == nullptr) {
++        return false;
++    }
++    const ggml_tensor * q = dst->src[0];
++    const ggml_tensor * k = dst->src[1];
++    const ggml_tensor * w = dst->src[2];
++    const ggml_tensor * m = dst->src[3];
++
++    if (q->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 || m->type != GGML_TYPE_F16 || dst->type != GGML_TYPE_I32) {
++        return false;
++    }
++    if (q->ne[0] != LI_TOPK_EMBD || q->ne[1] != LI_TOPK_HEAD || k->ne[0] != LI_TOPK_EMBD || k->ne[1] != 1) {
++        return false;
++    }
++    if (q->ne[2] < 1 || q->ne[2] > INT_MAX || q->ne[3] < 1 || q->ne[3] > INT_MAX ||
++            k->ne[2] < 1 || k->ne[2] > INT_MAX || m->ne[3] < 1 || q->ne[3] % m->ne[3] != 0) {
++        return false;
++    }
++    if (q->ne[3] != k->ne[3] || q->ne[3] != w->ne[3] ||
++            w->ne[0] != LI_TOPK_HEAD || w->ne[1] != q->ne[2] || w->ne[2] != 1 ||
++            m->ne[0] != k->ne[2] || m->ne[1] != q->ne[2] || m->ne[2] != 1) {
++        return false;
++    }
++    const int top_k = ggml_get_op_params_i32(dst, 0);
++    if (top_k <= 0 || top_k > k->ne[2]) {
++        return false;
++    }
++    if (dst->ne[0] != top_k || dst->ne[1] != q->ne[2] || dst->ne[2] != 1 || dst->ne[3] != q->ne[3]) {
++        return false;
++    }
++    if (q->nb[0] != sizeof(float) || w->nb[0] != sizeof(float) || m->nb[0] != sizeof(half) ||
++            k->nb[0] != (size_t) ggml_type_size(k->type) || dst->nb[0] != sizeof(int)) {
++        return false;
++    }
++    switch (k->type) {
++        case GGML_TYPE_F32:
++        case GGML_TYPE_BF16:
++        case GGML_TYPE_F16:
++        case GGML_TYPE_F8_E4M3:
++        case GGML_TYPE_Q8_0:
++        case GGML_TYPE_Q5_1:
++        case GGML_TYPE_Q5_0:
++        case GGML_TYPE_Q4_1:
++        case GGML_TYPE_Q4_0:
++            return true;
++        default:
++            return false;
++    }
++}
+diff --git a/ggml/src/ggml-cuda/lightning-indexer-topk.cuh b/ggml/src/ggml-cuda/lightning-indexer-topk.cuh
+new file mode 100644
+index 000000000..9b824d3c5
+--- /dev/null
++++ b/ggml/src/ggml-cuda/lightning-indexer-topk.cuh
+@@ -0,0 +1,7 @@
++#pragma once
++
++#include "common-context.cuh"
++
++// WIP NemoChonk prefill campaign (STEP 2): filtered/streamed lightning indexer + exact top-k.
++void ggml_cuda_lightning_indexer_topk(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
++bool ggml_cuda_lightning_indexer_topk_supported(int device, const ggml_tensor * dst);
+diff --git a/ggml/src/ggml-cuda/mm.cu b/ggml/src/ggml-cuda/mm.cu
+index 155152c3d..1ae1bd9dd 100644
+--- a/ggml/src/ggml-cuda/mm.cu
++++ b/ggml/src/ggml-cuda/mm.cu
+@@ -1537,7 +1537,15 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+                     moe_cache_materialize_prefill_l1(src0->data, ctx.device, ctx.stream());
+                 }
+             }
+-            ggml_cuda_mul_mat_id_mmb(ctx, src0, src1, ids, dst, l1_arena, l1_prs, l1_slots);
++            const bool nmx_act = ctx.nmx_up_act_up == dst && ctx.nmx_up_act_out != nullptr &&
++                (ggml_cuda_nemochonk_mxfp4_expert_mode() & 9) == 9;
++            if (nmx_act) {
++                ggml_cuda_mul_mat_id_mmb(ctx, src0, src1, ids, dst, l1_arena, l1_prs, l1_slots,
++                    ctx.nmx_up_act_out, ctx.nmx_up_act_scale, ctx.nmx_up_act_softcap);
++                ctx.nmx_up_act_fused = true;
++            } else {
++                ggml_cuda_mul_mat_id_mmb(ctx, src0, src1, ids, dst, l1_arena, l1_prs, l1_slots);
++            }
+             return false;
+         }
+ 
+diff --git a/ggml/src/ggml-cuda/mmb.cu b/ggml/src/ggml-cuda/mmb.cu
+index 14355c93e..fb69b4db2 100644
+--- a/ggml/src/ggml-cuda/mmb.cu
++++ b/ggml/src/ggml-cuda/mmb.cu
+@@ -1811,6 +1811,12 @@ struct mmb_routed_exact_census_t {
+     std::atomic<uint64_t> iq4xs_glu_small{0};
+     std::atomic<uint64_t> mxfp4_gemm_big{0};
+     std::atomic<uint64_t> mxfp4_gemm_small{0};
++    // WIP STEP 4 RDNA4 MXFP4 grouped-path census (calls / tokens / slots / experts).
++    std::atomic<uint64_t> nmx_calls{0};
++    std::atomic<uint64_t> nmx_tokens{0};
++    std::atomic<uint64_t> nmx_slots{0};
++    std::atomic<uint64_t> nmx_experts{0};
++    std::atomic<uint64_t> nmx_act_fused{0};
+ };
+ static mmb_routed_exact_census_t g_mmb_routed_exact_census[GGML_CUDA_MAX_DEVICES];
+ 
+@@ -5237,7 +5243,10 @@ bool mmb_ffn_act_q8_1_impl(ggml_backend_cuda_context & ctx, const ggml_tensor *
+     static const bool on = [] { const char * e = getenv("GGML_CUDA_MMB_FFN_ACT_Q8_1"); return e == nullptr || atoi(e) != 0; }();
+     if (!on || !x || !dst || !mm) return false;
+     const int dev = mmb_fp8_resolve_device(ctx.device);
+-    if (dev < 0 || !GGML_CUDA_CC_IS_RDNA3_5(ggml_cuda_info().devices[dev].cc)) return false;   // RDNA3.5 scope for now (TODO #496)
++    if (dev < 0) return false;
++    const int act_cc = ggml_cuda_info().devices[dev].cc;
++    const bool nmx_act_rdna4 = (ggml_cuda_nemochonk_mxfp4_expert_mode() & 2) != 0 && GGML_CUDA_CC_IS_RDNA4(act_cc);
++    if (!GGML_CUDA_CC_IS_RDNA3_5(act_cc) && !nmx_act_rdna4) return false;   // RDNA3.5 + WIP RDNA4 fusion
+     if (x->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) return false;
+     if (!ggml_is_contiguous(x) || !ggml_is_contiguous(dst)) return false;
+     if (mm->op != GGML_OP_MUL_MAT && mm->op != GGML_OP_MUL_MAT_ID) return false;
+@@ -6570,7 +6579,7 @@ static void mmb_dense_iq3s_i8_launch(ggml_backend_cuda_context & ctx, const ggml
+ // only these exact types; every other weight type keeps the stock routed MMQ path.  The descriptor
+ // layout is the MMB routed (expert, token-tile) one: big BN=128 / small BN=32 tiles.
+ 
+-template <int BM, int BN, int WTYPE>
++template <int BM, int BN, int WTYPE, bool ACT = false>
+ __launch_bounds__(256, 2)
+ __global__ void mmb_routed_exact_gemm_kernel(
+         const uint8_t  * __restrict__ W, const size_t expert_bytes,
+@@ -6579,7 +6588,8 @@ __global__ void mmb_routed_exact_gemm_kernel(
+         const int32_t  * __restrict__ bounds, const uint32_t * __restrict__ desc,
+         float * __restrict__ D, uint16_t * __restrict__ Dh, const bool store_f32,
+         const int M, const int K, const int nrows_x,
+-        const uint8_t  * __restrict__ W_arena = nullptr, const int32_t * __restrict__ prs = nullptr, const int prs_slots = 0) {
++        const uint8_t  * __restrict__ W_arena = nullptr, const int32_t * __restrict__ prs = nullptr, const int prs_slots = 0,
++        const float act_scale = 0.0f, const float act_softcap = 0.0f) {
+ #if defined(RDNA4) || defined(RDNA3)
+     static_assert((BM == 128 && BN == 128) || (BM == 64 && BN == 64) || (BM == 64 && BN == 32), "supported routed exact tile geometries");
+     static_assert(WTYPE == 0 || WTYPE == 1 || WTYPE == 2, "supported routed exact weight types");
+@@ -6816,7 +6826,12 @@ __global__ void mmb_routed_exact_gemm_kernel(
+                     for (int e = 0; e < 8; ++e) {
+                         const int m = mb + MMB_I8_ACC_M(e, hi);
+                         if (m < M) {
+-                            const float v = acc[im][in][e];
++                            float v = acc[im][in][e];
++                            if constexpr (ACT) {
++                                const float t = tanhf(act_scale * v) * act_softcap;
++                                const float r = fmaxf(t, 0.0f);
++                                v = r * r;
++                            }
+                             if (store_f32) D[(size_t)dr * (size_t)M + m] = v;
+                             if (Dh) Dh[(size_t)dr * (size_t)M + m] = mmb_f2bf(v);
+                         }
+@@ -7085,7 +7100,8 @@ static void mmb_routed_exact_gemm_launch(const ggml_tensor * w, cudaStream_t str
+         const int32_t * ids_src, const int32_t * ids_dst, const int32_t * bounds,
+         const uint32_t * desc_big, const uint32_t * desc_small, float * D, uint16_t * Dh, const bool store_f32,
+         const int M, const int K, const int nrows_x, const int nbig_max, const int nsmall_max, const int dev,
+-        const uint8_t * W_arena = nullptr, const int32_t * prs = nullptr, const int prs_slots = 0) {
++        const uint8_t * W_arena = nullptr, const int32_t * prs = nullptr, const int prs_slots = 0,
++        const bool act = false, const float act_scale = 0.0f, const float act_softcap = 0.0f) {
+     dim3 gbig((M + 127) / 128, nbig_max), gsmall((M + 63) / 64, nsmall_max);
+     if (w->type == GGML_TYPE_IQ4_NL) {
+         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
+@@ -7099,8 +7115,13 @@ static void mmb_routed_exact_gemm_launch(const ggml_tensor * w, cudaStream_t str
+             g_mmb_routed_exact_census[dev].mxfp4_gemm_big.fetch_add(1, std::memory_order_relaxed);
+             g_mmb_routed_exact_census[dev].mxfp4_gemm_small.fetch_add(1, std::memory_order_relaxed);
+         }
+-        mmb_routed_exact_gemm_kernel<128, 128, 2><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
+-        mmb_routed_exact_gemm_kernel< 64,  32, 2><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
++        if (act) {
++            mmb_routed_exact_gemm_kernel<128, 128, 2, true><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, act_scale, act_softcap);
++            mmb_routed_exact_gemm_kernel< 64,  32, 2, true><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, act_scale, act_softcap);
++        } else {
++            mmb_routed_exact_gemm_kernel<128, 128, 2><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
++            mmb_routed_exact_gemm_kernel< 64,  32, 2><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
++        }
+     } else {
+         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
+             g_mmb_routed_exact_census[dev].iq4xs_gemm_big.fetch_add(1, std::memory_order_relaxed);
+@@ -8127,17 +8148,23 @@ bool ggml_cuda_mmb_routed_weight_ok(int device, ggml_type wtype, int64_t K, int6
+ }
+ 
+ bool ggml_cuda_mmb_supported_mmid(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst) {
+-    if (!mmb_enabled() || !mmb_routed_flag() || !src0 || !src1 || !ids || !dst) return false;
+-    const bool wtype = mmb_wtype_ok(src0->type);
+-    if (!wtype || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32) return false;
++    if (!mmb_enabled() || !src0 || !src1 || !ids || !dst) return false;
+     const int dev = ggml_cuda_get_device();
+     const int cc = (dev >= 0 && dev < ggml_cuda_info().device_count) ? ggml_cuda_info().devices[dev].cc : 0;
+-    if (!GGML_CUDA_CC_IS_RDNA3(cc)) return false;
+-    // The routed MMB path serves ONLY the exact per-32 INT8-WMMA types (IQ4_NL / IQ4_XS / MXFP4) on
+-    // RDNA3/RDNA3_5.  Every other weight type keeps the stock routed MMQ path; the old divergent
+-    // BF16-dequantising routed tile was removed once the exact path replaced it (r604, TODO #474).
+-    if (src0->type != GGML_TYPE_IQ4_NL && src0->type != GGML_TYPE_IQ4_XS && src0->type != GGML_TYPE_MXFP4) return false;
+-    if (src0->type == GGML_TYPE_MXFP4 && !GGML_CUDA_CC_IS_RDNA3_5(cc)) return false;   // RDNA3.5 scope for now (TODO #496)
++    // WIP STEP 4: default-off RDNA4 MXFP4 grouped exact path.  It bypasses the RDNA3-only routed
++    // predicate and the RDNA4 `mmb_routed_flag()=0` default, without changing any other type/arch.
++    const bool nmx_rdna4 = (ggml_cuda_nemochonk_mxfp4_expert_mode() & 1) != 0 &&
++        GGML_CUDA_CC_IS_RDNA4(cc) && src0->type == GGML_TYPE_MXFP4;
++    if (!nmx_rdna4) {
++        if (!mmb_routed_flag() || !mmb_wtype_ok(src0->type)) return false;
++        if (!GGML_CUDA_CC_IS_RDNA3(cc)) return false;
++        // The routed MMB path serves ONLY the exact per-32 INT8-WMMA types (IQ4_NL / IQ4_XS / MXFP4) on
++        // RDNA3/RDNA3_5.  Every other weight type keeps the stock routed MMQ path; the old divergent
++        // BF16-dequantising routed tile was removed once the exact path replaced it (r604, TODO #474).
++        if (src0->type != GGML_TYPE_IQ4_NL && src0->type != GGML_TYPE_IQ4_XS && src0->type != GGML_TYPE_MXFP4) return false;
++        if (src0->type == GGML_TYPE_MXFP4 && !GGML_CUDA_CC_IS_RDNA3_5(cc)) return false;   // RDNA3.5 scope for now (TODO #496)
++    }
++    if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32) return false;
+     const uintptr_t amask = src0->type == GGML_TYPE_IQ4_XS ? 7u : src0->type == GGML_TYPE_MXFP4 ? 1u : 3u;
+     if (src0->data != nullptr && ((uintptr_t) src0->data & amask) != 0u) return false;
+     if (src0->type == GGML_TYPE_IQ4_XS && ((size_t) src0->nb[2] & 7u) != 0u) return false;
+@@ -8151,7 +8178,8 @@ bool ggml_cuda_mmb_supported_mmid(const ggml_tensor * src0, const ggml_tensor *
+     if (src1->ne[1] != 1 && src1->ne[1] != n_used) return false;
+     if (dst->ne[0] != M || dst->ne[1] != n_used || dst->ne[2] != T || dst->ne[3] != 1) return false;
+     if (ids->nb[0] != sizeof(int32_t) || ids->ne[2] != 1 || ids->ne[3] != 1) return false;
+-    if (T < mmb_min_t() || n_used > 64 || (T * n_used) >> 16 >= 1024) return false;   // tile index must fit in 16 bits per expert
++    const int64_t t_min = nmx_rdna4 ? 64 : mmb_min_t();
++    if (T < t_min || n_used > 64 || (T * n_used) >> 16 >= 1024) return false;   // tile index must fit in 16 bits per expert
+     return true;
+ }
+ 
+@@ -8590,7 +8618,8 @@ bool ggml_cuda_hc_gate_mix(ggml_backend_cuda_context & ctx, const ggml_tensor *
+ }
+ 
+ void ggml_cuda_mul_mat_id_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+-        const void * l1_arena, const int32_t * l1_prs, int l1_slots) {
++        const void * l1_arena, const int32_t * l1_prs, int l1_slots,
++        ggml_tensor * act_dst, float act_scale, float act_softcap) {
+     mmb_fp8_invalidate_tensor(ctx, dst);
+     cudaStream_t stream = ctx.stream();
+     const int K = (int) src0->ne[0], M = (int) src0->ne[1], E = (int) src0->ne[2];
+@@ -8601,8 +8630,26 @@ void ggml_cuda_mul_mat_id_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor
+     const int cc = (dev >= 0 && dev < ggml_cuda_info().device_count) ? ggml_cuda_info().devices[dev].cc : 0;
+     const bool exact_gfx11 = GGML_CUDA_CC_IS_RDNA3(cc) &&
+         (src0->type == GGML_TYPE_IQ4_NL || src0->type == GGML_TYPE_IQ4_XS || src0->type == GGML_TYPE_MXFP4);
+-    if (!exact_gfx11) return;
+-
++    const bool nmx_rdna4 = (ggml_cuda_nemochonk_mxfp4_expert_mode() & 1) != 0 &&
++        GGML_CUDA_CC_IS_RDNA4(cc) && src0->type == GGML_TYPE_MXFP4;
++    const bool nmx_act = act_dst != nullptr;
++    if (nmx_act && !nmx_rdna4) return;
++    if (!exact_gfx11 && !nmx_rdna4) return;
++    if (nmx_rdna4 && dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
++        auto & cr = g_mmb_routed_exact_census[dev];
++        cr.nmx_calls.fetch_add(1, std::memory_order_relaxed);
++        cr.nmx_tokens.fetch_add((uint64_t) T, std::memory_order_relaxed);
++        cr.nmx_slots.fetch_add((uint64_t) n_rows, std::memory_order_relaxed);
++        cr.nmx_experts.fetch_add((uint64_t) E, std::memory_order_relaxed);
++        if (nmx_act) cr.nmx_act_fused.fetch_add(1, std::memory_order_relaxed);
++    }
++
++    // The Q8_1 activation cache is a LONG-LIVED pool block (pushed on the pool stack and released
++    // at graph yield): take it BEFORE any plain pool allocation in this scope, or the VMM pool's
++    // LIFO accounting aborts when the plain temporaries are freed below it.
++#if defined(GGML_USE_HIP)
++    const auto act = mmb_q80_i8_activation(ctx, src1, K, n_rows_x, stream);
++#endif
+     ggml_cuda_pool_alloc<int32_t> ids_src1(ctx.pool(), n_rows);
+     ggml_cuda_pool_alloc<int32_t> ids_dst(ctx.pool(), n_rows);
+     ggml_cuda_pool_alloc<int32_t> bounds(ctx.pool(), E + 1);
+@@ -8614,10 +8661,11 @@ void ggml_cuda_mul_mat_id_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor
+     // Pass the real destination: the helper zeroes the rows of skipped slots (id -1), which the routed
+     // tile kernels never write (there is no expert bucket for them).  Leaving dst null left those rows
+     // unwritten (a NaN on a skipped output row; test-backend-ops MUL_MAT_ID skip=1).
++    ggml_tensor * out_t = nmx_act ? act_dst : dst;
+     ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec.get(), bounds.get(),
+         E, T, n_used, ne11, BN, si1, sis1, /*write_inverse=*/false,
+-        /*dst =*/ (float *) dst->data, (int) dst->ne[0],
+-        (int64_t) (dst->nb[1] / sizeof(float)), (int64_t) (dst->nb[2] / sizeof(float)), stream);
++        /*dst =*/ (float *) out_t->data, (int) out_t->ne[0],
++        (int64_t) (out_t->nb[1] / sizeof(float)), (int64_t) (out_t->nb[2] / sizeof(float)), stream);
+     const int BN_SMALL = 32;
+     const int THRESH = mmb_routed_thresh();
+     const int nbig_max   = n_rows / BN + E + 1;
+@@ -8626,18 +8674,17 @@ void ggml_cuda_mul_mat_id_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor
+     ggml_cuda_pool_alloc<uint32_t> desc_small(ctx.pool(), nsmall_max);
+     mmb_build_desc2<<<1, 1024, 0, stream>>>(bounds.get(), desc_big.get(), desc_small.get(), E, nbig_max, nsmall_max, BN, BN_SMALL, THRESH);
+ 
+-    const uint8_t * W = (const uint8_t *) src0->data; float * D = (float *) dst->data; const size_t eb = (size_t) src0->nb[2];
+-    uint16_t * Dh = (mmb_down16_flag() && ggml_cuda_mmb_is_bf16_only(dst)) ? (uint16_t *) dst->data : nullptr;
++    const uint8_t * W = (const uint8_t *) src0->data; float * D = (float *) out_t->data; const size_t eb = (size_t) src0->nb[2];
++    uint16_t * Dh = (!nmx_act && mmb_down16_flag() && ggml_cuda_mmb_is_bf16_only(dst)) ? (uint16_t *) dst->data : nullptr;
+     const bool store_f32 = Dh == nullptr;
+     if (Dh) { static unsigned hits = 0; if (mmb_dbg() && hits++ < 2) fprintf(stderr, "MMB_DOWN16 routed down BF16 in place: M=%d K=%d rows=%d\n", M, K, n_rows); }
+ #if defined(GGML_USE_HIP)
+-    const auto act = mmb_q80_i8_activation(ctx, src1, K, n_rows_x, stream);
+     if (l1_prs != nullptr && !moe_cache_get_prefill_l1(src0, dev, &l1_arena, &l1_prs, &l1_slots, nullptr, /*count_hit=*/false)) {
+         l1_arena = nullptr; l1_prs = nullptr; l1_slots = 0;
+     }
+     mmb_routed_exact_gemm_launch(src0, stream, W, eb, act.first, act.second, ids_src1.get(), ids_dst.get(), bounds.get(),
+         desc_big.get(), desc_small.get(), D, Dh, store_f32, M, K, n_rows_x, nbig_max, nsmall_max, dev,
+-        (const uint8_t *) l1_arena, l1_prs, l1_slots);
++        (const uint8_t *) l1_arena, l1_prs, l1_slots, nmx_act, act_scale, act_softcap);
+     CUDA_CHECK(cudaGetLastError());
+ #endif
+ }
+@@ -9304,7 +9351,25 @@ void ggml_cuda_mmb_fp8_log_census(int device) {
+         const uint64_t ix_ps = cr.iq4xs_glu_small.exchange(0, std::memory_order_relaxed);
+         const uint64_t mx_gb = cr.mxfp4_gemm_big.exchange(0, std::memory_order_relaxed);
+         const uint64_t mx_gs = cr.mxfp4_gemm_small.exchange(0, std::memory_order_relaxed);
++        const uint64_t nmx_calls = cr.nmx_calls.exchange(0, std::memory_order_relaxed);
++        const uint64_t nmx_tokens = cr.nmx_tokens.exchange(0, std::memory_order_relaxed);
++        const uint64_t nmx_slots = cr.nmx_slots.exchange(0, std::memory_order_relaxed);
++        const uint64_t nmx_experts = cr.nmx_experts.exchange(0, std::memory_order_relaxed);
++        const uint64_t nmx_act_fused = cr.nmx_act_fused.exchange(0, std::memory_order_relaxed);
+         const uint64_t rtot = in_gb + in_gs + in_pb + in_ps + ix_gb + ix_gs + ix_pb + ix_ps + mx_gb + mx_gs;
++        if (nmx_calls > 0 && ggml_cuda_nemochonk_mxfp4_expert_census()) {
++            fprintf(stderr,
++                    "NEMOCHONK_MXFP4_EXPERT_CENSUS dev=%d mode=%d path=exact_int8_wmma "
++                    "weights=mxfp4_packed_lds_int8 act=q8_1_per32 calls=%llu tokens=%llu slots=%llu "
++                    "experts=%llu avg_rows_per_expert=%.2f big_launches=%llu small_launches=%llu "
++                    "act_fused=%llu\n",
++                    device, ggml_cuda_nemochonk_mxfp4_expert_mode(),
++                    (unsigned long long) nmx_calls, (unsigned long long) nmx_tokens,
++                    (unsigned long long) nmx_slots, (unsigned long long) nmx_experts,
++                    nmx_experts ? (double) nmx_slots / (double) nmx_experts : 0.0,
++                    (unsigned long long) mx_gb, (unsigned long long) mx_gs,
++                    (unsigned long long) nmx_act_fused);
++        }
+         if (rtot > 0 && mmb_dbg()) {
+             fprintf(stderr,
+                     "MMB_ROUTED_EXACT_CENSUS dev=%d exact_per32=1 launches=%llu "
+diff --git a/ggml/src/ggml-cuda/mmb.cuh b/ggml/src/ggml-cuda/mmb.cuh
+index 19401ada6..af2b6e7ff 100644
+--- a/ggml/src/ggml-cuda/mmb.cuh
++++ b/ggml/src/ggml-cuda/mmb.cuh
+@@ -1,6 +1,28 @@
+ #pragma once
+ #include "common-context.cuh"
+ #include "common.cuh"
++
++// WIP NemoChonk prefill campaign (STEP 4): default-off RDNA4 MXFP4 grouped expert path.
++// bit 0 (1): route MXFP4 MUL_MAT_ID on RDNA4 to the exact per-32 Q8_1 x MXFP4 INT8-WMMA
++//            grouped/tiled routed kernel (the gfx11 exact routed path ported to gfx12).
++// bit 1 (2): fuse the Clamped-ReLU^2 activation chain (SCALE->TANH->SCALE->RELU->SQR) into one
++//            kernel on RDNA4 and feed the down-projection Q8_1 activation cache when bit 0 serves
++//            the routed op.  Bit-identical to the separate softcap_f32 + op_relu_sqr launches.
++// `LLAMA_NEMOCHONK_MXFP4_EXPERT=0` is the current MMQ path (and the delivery default).
++inline int ggml_cuda_nemochonk_mxfp4_expert_mode() {
++    static const int mode = [] {
++        const char * e = getenv("LLAMA_NEMOCHONK_MXFP4_EXPERT");
++        return (e != nullptr && e[0] != '\0') ? atoi(e) : 0;
++    }();
++    return mode;
++}
++inline bool ggml_cuda_nemochonk_mxfp4_expert_census() {
++    static const bool on = [] {
++        const char * e = getenv("LLAMA_NEMOCHONK_MXFP4_EXPERT_CENSUS");
++        return e != nullptr && e[0] != '\0' && atoi(e) != 0;
++    }();
++    return on;
++}
+ // MMB: dequant-to-BF16 WMMA GEMM path for IQ4_NL weights on gfx1151 (RDNA3.5). Env-gated: LLAMA_MMB=1, LLAMA_MMB_MIN_T (default 512).
+ bool ggml_cuda_mmb_supported_mm  (const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int device = -1, bool capturing = false);
+ bool ggml_cuda_mmb_supported_mmid(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst);
+@@ -14,7 +36,8 @@ bool ggml_cuda_mmb_routed_weight_ok(int device, ggml_type wtype, int64_t K, int6
+ bool ggml_cuda_mmb_reads_bf16_act(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);
+ void ggml_cuda_mul_mat_mmb   (ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+ void ggml_cuda_mul_mat_id_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+-                              const void * l1_arena = nullptr, const int32_t * l1_prs = nullptr, int l1_slots = 0);
++                              const void * l1_arena = nullptr, const int32_t * l1_prs = nullptr, int l1_slots = 0,
++                              ggml_tensor * act_dst = nullptr, float act_scale = 0.0f, float act_softcap = 0.0f);
+ void ggml_cuda_mmb_begin_graph();
+ // wip/slab-transient-absorption (step 2b-2): release THIS context's activation cache and producer-slot
+ // buffers at the END of a compute.  They are per-graph anyway (`ggml_cuda_mmb_begin_graph` frees the cache
+diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
+index c30eda2a3..e5595a3fa 100644
+--- a/ggml/src/ggml-cuda/mmq.cu
++++ b/ggml/src/ggml-cuda/mmq.cu
+@@ -238,6 +238,20 @@ static void ggml_cuda_mmq_select_J(const ggml_type type, const bool fallback, co
+             const int64_t rows_per_expert = (ncols_dst + nchannels_y - 1) / nchannels_y;
+             const bool use_j48_128e = mmq_rdna3_5_id_use_j48_128e(type, nchannels_y, rows_per_expert);
+             int J_rdna3_5 = use_j48_128e ? 48 : mmq_rdna3_5_id_get_J(type, rows_per_expert, GGML_CUDA_CC_IS_RDNA4(cc));
++            if (type == GGML_TYPE_MXFP4) {
++                // WIP STEP 4 bit 2: grouped routed-compact MXFP4 arm on RDNA4 (exact MMQ arithmetic).
++                if (GGML_CUDA_CC_IS_RDNA4(cc) && (mmq_nemochonk_mxfp4_expert_mode() & 4) != 0) {
++                    J_rdna3_5 = rows_per_expert <= 12 ? 16 :
++                                rows_per_expert <= 32 ? 32 :
++                                rows_per_expert <= 64 ? 64 :
++                                rows_per_expert <= 128 ? 128 :
++                                rows_per_expert <= 160 ? 80 :
++                                rows_per_expert <= 192 ? 96 :
++                                rows_per_expert <= 224 ? 112 : 128;
++                } else {
++                    J_rdna3_5 = 0;
++                }
++            }
+             // read once: this runs for every MUL_MAT(_ID) and getenv() is expensive on Windows
+             static const int q6_compact_j = [] {
+                 const char * env = getenv("GGML_Q6_COMPACT_J");
+diff --git a/ggml/src/ggml-cuda/mmq.cuh b/ggml/src/ggml-cuda/mmq.cuh
+index ec9482f57..76f88707a 100644
+--- a/ggml/src/ggml-cuda/mmq.cuh
++++ b/ggml/src/ggml-cuda/mmq.cuh
+@@ -1,5 +1,15 @@
+ #pragma once
+ 
++// WIP NemoChonk prefill campaign (STEP 4): mirror of the mmb.cuh mode helper for the MMQ-side
++// routed-compact MXFP4 arm (bit 2 = 4).  Reads LLAMA_NEMOCHONK_MXFP4_EXPERT once per TU.
++static inline int mmq_nemochonk_mxfp4_expert_mode() {
++    static const int mode = [] {
++        const char * e = getenv("LLAMA_NEMOCHONK_MXFP4_EXPERT");
++        return (e != nullptr && e[0] != '\0') ? atoi(e) : 0;
++    }();
++    return mode;
++}
++
+ #include "common-arch.cuh"
+ #include "common-context.cuh"
+ #include "common-fastdiv.cuh"
+@@ -1186,9 +1196,13 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
+     // it unreachable; expert_bounds is the other thing the compact kernel needs and only the delivery's
+     // helper emits it.
+     const int64_t n_experts_ids = args.nchannels_x;
++    const bool mxfp4_compact = type == GGML_TYPE_MXFP4 && GGML_CUDA_CC_IS_RDNA4(cc) &&
++        (mmq_nemochonk_mxfp4_expert_mode() & 4) != 0 &&
++        (J == 16 || J == 32 || J == 48 || J == 64 || J == 80 || J == 96 || J == 112 || J == 128);
+     const bool use_compact_routed = args.ids_dst != nullptr && args.expert_bounds != nullptr &&
+         mmq_rdna3_5_id_n_experts_ok(n_experts_ids) && mmq_routed_compact_arch_ok(cc) &&
+-        !has_gate && !ggml_cuda_mmq_get_stream_k(type, J, fallback, cc, prec_src1) && mmq_rdna3_5_id_use_compact(type, J, GGML_CUDA_CC_IS_RDNA4(cc)) &&
++        !has_gate && !ggml_cuda_mmq_get_stream_k(type, J, fallback, cc, prec_src1) &&
++        (mmq_rdna3_5_id_use_compact(type, J, GGML_CUDA_CC_IS_RDNA4(cc)) || mxfp4_compact) &&
+         !routed_disabled;
+     if (use_compact_routed) {
+         const int max_descriptors = (args.ncols_dst + J - 1) / J + n_experts_ids;
+diff --git a/ggml/src/ggml-cuda/top-k.cu b/ggml/src/ggml-cuda/top-k.cu
+index e72ba2efd..ecc15d98c 100644
+--- a/ggml/src/ggml-cuda/top-k.cu
++++ b/ggml/src/ggml-cuda/top-k.cu
+@@ -355,6 +355,19 @@ static void top_k_argsort_cuda(
+     }
+ }
+ 
++// WIP NemoChonk prefill campaign (STEP 2): expose the radix selection for the fused indexer-top-k
++// candidate path.  Same tie rule as ggml_cuda_op_top_k (ties at the threshold take the lowest
++// columns).
++void ggml_cuda_op_top_k_f32_radix(ggml_cuda_pool & pool,
++                                  const float   * src,
++                                  int           * dst,
++                                  int             ncols,
++                                  int64_t         nrows,
++                                  int             k,
++                                  cudaStream_t    stream) {
++    top_k_radix_cuda(pool, src, dst, ncols, nrows, k, stream);
++}
++
+ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     const ggml_tensor * src0   = dst->src[0];
+     const float *       src0_d = (const float *) src0->data;
+diff --git a/ggml/src/ggml-cuda/top-k.cuh b/ggml/src/ggml-cuda/top-k.cuh
+index ee31d9099..ac1f50dac 100644
+--- a/ggml/src/ggml-cuda/top-k.cuh
++++ b/ggml/src/ggml-cuda/top-k.cuh
+@@ -1,3 +1,12 @@
+ #include "common-context.cuh"
+ 
+ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
++
++// WIP NemoChonk prefill campaign (STEP 2): direct radix top-k over a caller-owned score matrix.
++void ggml_cuda_op_top_k_f32_radix(ggml_cuda_pool & pool,
++                                  const float   * src,
++                                  int           * dst,
++                                  int             ncols,
++                                  int64_t         nrows,
++                                  int             k,
++                                  cudaStream_t    stream);
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 4437139df..6064e24b3 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -1109,6 +1109,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+     "SOLVE_TRI",
+     "GATED_DELTA_NET",
+     "LIGHTNING_INDEXER",
++    "LIGHTNING_INDEXER_TOPK",
+     "DSV4_HC_COMB",
+     "DSV4_HC_PRE",
+     "DSV4_HC_POST",
+@@ -1143,7 +1144,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+     "SIGMOID_BACK",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 110, "GGML_OP_COUNT != 110");
++static_assert(GGML_OP_COUNT == 111, "GGML_OP_COUNT != 111");
+ 
+ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "none",
+@@ -1236,6 +1237,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "A X = B, A triangular, solve X",
+     "gated_delta_net(q, k, v, g, beta, s)",
+     "lightning_indexer(q, k, weights, mask)",
++    "lightning_indexer_top_k(q, k, weights, mask, k)",
+     "dsv4_hc_comb(mixes, scale, base)",
+     "dsv4_hc_pre(x, weights)",
+     "dsv4_hc_post(x, residual, post, comb)",
+@@ -1269,7 +1271,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "sigmoid_back(x)",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 110, "GGML_OP_COUNT != 110");
++static_assert(GGML_OP_COUNT == 111, "GGML_OP_COUNT != 111");
+ 
+ static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
+ 
+@@ -5760,6 +5762,20 @@ void ggml_flash_attn_ext_set_n_kv_max(
+     ggml_set_op_params_i32(a, 4, n_kv_max);
+ }
+ 
++// WIP NemoChonk prefill campaign (STEP 1B): direct sparse union from top_k.
++void ggml_flash_attn_ext_set_sparse_topk(
++        struct ggml_tensor * a,
++        struct ggml_tensor * top_k) {
++    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
++    if (!top_k) {
++        a->src[GGML_FA_EXT_SRC_SPARSE_TOPK] = NULL;
++        return;
++    }
++    GGML_ASSERT(top_k->type == GGML_TYPE_I32);
++    GGML_ASSERT(ggml_is_contiguous(top_k));
++    a->src[GGML_FA_EXT_SRC_SPARSE_TOPK] = top_k;
++}
++
+ // V3: kq mask derived from compact per-cell/per-token state (see ggml.h)
+ void ggml_flash_attn_ext_add_kq_derived(
+         struct ggml_tensor * a,
+@@ -7339,6 +7355,59 @@ struct ggml_tensor * ggml_lightning_indexer(
+     return result;
+ }
+ 
++// WIP NemoChonk prefill campaign (STEP 2): fused filtered lightning indexer + exact top-k.
++
++struct ggml_tensor * ggml_lightning_indexer_top_k(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * q,
++        struct ggml_tensor  * k,
++        struct ggml_tensor  * weights,
++        struct ggml_tensor  * mask,
++        int                   top_k) {
++
++    GGML_ASSERT(       q->type == GGML_TYPE_F32);
++    GGML_ASSERT( weights->type == GGML_TYPE_F32);
++    GGML_ASSERT(    mask->type == GGML_TYPE_F16);
++    GGML_ASSERT(      q->ne[0] == k->ne[0]);
++    GGML_ASSERT(   mask->ne[0] == k->ne[2]);
++    GGML_ASSERT(      q->ne[1] == weights->ne[0]);
++    GGML_ASSERT(      k->ne[1] == 1);
++    GGML_ASSERT(   mask->ne[1] == q->ne[2]);
++    GGML_ASSERT(      q->ne[2] == weights->ne[1]);
++    GGML_ASSERT(weights->ne[2] == 1);
++    GGML_ASSERT(   mask->ne[2] == 1);
++    GGML_ASSERT(      q->ne[3] == k->ne[3]);
++    GGML_ASSERT(      k->ne[3] == weights->ne[3]);
++    GGML_ASSERT(weights->ne[3] % mask->ne[3] == 0);
++    GGML_ASSERT(     top_k > 0 && top_k <= k->ne[2]);
++
++    int64_t ne[4] = { top_k, q->ne[2], 1, q->ne[3] };
++    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_I32, 4, ne);
++
++    result->op     = GGML_OP_LIGHTNING_INDEXER_TOPK;
++    result->src[0] = q;
++    result->src[1] = k;
++    result->src[2] = weights;
++    result->src[3] = mask;
++    ggml_set_op_params_i32(result, 0, top_k);
++    ggml_set_op_params_i32(result, 1, 16);  // sample stride
++    ggml_set_op_params_i32(result, 2, 0);   // sample-rank margin (0 = auto)
++    ggml_set_op_params_i32(result, 3, 0);   // candidate capacity (0 = auto)
++
++    return result;
++}
++
++void ggml_lightning_indexer_top_k_set_config(
++        struct ggml_tensor * a,
++        int32_t              sample_stride,
++        int32_t              sample_margin,
++        int32_t              cand_cap) {
++    GGML_ASSERT(a->op == GGML_OP_LIGHTNING_INDEXER_TOPK);
++    ggml_set_op_params_i32(a, 1, sample_stride);
++    ggml_set_op_params_i32(a, 2, sample_margin);
++    ggml_set_op_params_i32(a, 3, cand_cap);
++}
++
+ // ggml_dsv4_hc_comb
+ 
+ struct ggml_tensor * ggml_dsv4_hc_comb(
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 92af509b0..8a6467df5 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1097,6 +1097,32 @@ llama_context::llama_context(
+                                       "dense form (opt-in: LLAMA_KV_ROWS_DISABLE=0; INVARIANTS.md r359)");
+     }
+ 
++    // WIP NemoChonk prefill campaign (STEP 1): default-off sparse top-k prefill switch census.
++    {
++        const char * e = getenv("LLAMA_NEMOCHONK_SPARSE_TOPK");
++        const int sparse_topk = (e != nullptr && e[0] != '\0') ? atoi(e) : 0;
++        if (model.arch == LLM_ARCH_NEMOCHONK || sparse_topk != 0) {
++            const char * mode = sparse_topk == 1 ? "1A: sparse-compaction MMA over dense top-k mask" :
++                                sparse_topk == 2 ? "1B-rows: kv_rows + compact mask (no dense top-k mask)" :
++                                sparse_topk == 3 ? "1B-direct: top_k -> sparse union+membership MMA (no dense top-k mask)" :
++                                                   "OFF: dense top-k mask path";
++            LLAMA_LOG_INFO("%s: WIP NemoChonk sparse top-k prefill: %s (LLAMA_NEMOCHONK_SPARSE_TOPK=%d)\n",
++                    __func__, mode, sparse_topk);
++        }
++    }
++    // WIP NemoChonk prefill campaign (STEP 2): default-off filtered indexer/top-k switch census.
++    {
++        const char * e = getenv("LLAMA_NEMOCHONK_INDEXER_TOPK");
++        const int idx_topk = (e != nullptr && e[0] != '\0') ? atoi(e) : 0;
++        if (model.arch == LLM_ARCH_NEMOCHONK || idx_topk != 0) {
++            const char * mode = idx_topk == 1 ?
++                    "filtered/streamed sampled-bound candidates + exact top-k (no full score matrix)" :
++                    "OFF: dense lightning_indexer + full top_k score matrix";
++            LLAMA_LOG_INFO("%s: WIP NemoChonk filtered indexer/top-k: %s (LLAMA_NEMOCHONK_INDEXER_TOPK=%d)\n",
++                    __func__, mode, idx_topk);
++        }
++    }
++
+     // initialized later
+     cparams.pipeline_parallel = false;
+     cparams.training = false;
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 7688ca70a..50b32ce07 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -3552,7 +3552,8 @@ ggml_tensor * llm_graph_context::build_attn_mha(
+                float   kq_scale,
+                  int   il,
+          ggml_tensor * k_scale,
+-         ggml_tensor * v_scale) const {
++         ggml_tensor * v_scale,
++         ggml_tensor * sparse_topk) const {
+     const bool v_trans = v->nb[1] > v->nb[2];
+ 
+     // split the batch into streams if needed
+@@ -3609,7 +3610,10 @@ ggml_tensor * llm_graph_context::build_attn_mha(
+         // then registered as a plain FLASH_ATTN below, which is what it is.  (Before the indexed-bias
+         // port the bias was folded into a fresh mask node in build_attn(), so the derived form could
+         // never be keyed to it; keeping the lookup unguarded would make it reach a mask-less node.)
+-        const auto it = bias == nullptr ? kq_derived.find(kq_mask) : kq_derived.end();
++        // WIP STEP 1B direct: the base kq mask is only a shape oracle for the packed sparse
++        // membership form, so do not let the derived-mask substitution remove it (it would also
++        // null the mask the sparse launcher's shape checks read).
++        const auto it = (bias == nullptr && sparse_topk == nullptr) ? kq_derived.find(kq_mask) : kq_derived.end();
+         if (it != kq_derived.end()) {
+             kq_derived_cur = it->second;
+             kq_mask = nullptr;
+@@ -3636,6 +3640,10 @@ ggml_tensor * llm_graph_context::build_attn_mha(
+         ggml_flash_attn_ext_set_sinks(cur, sinks);
+         GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
+         ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
++        if (sparse_topk) {
++            GGML_ASSERT(!kv_rows);
++            ggml_flash_attn_ext_set_sparse_topk(cur, sparse_topk);
++        }
+         ggml_prec_set_acc(cur, GGML_PREC_F32);
+ 
+         if (v_mla) {
+@@ -3879,6 +3887,17 @@ static void build_attn_scale_kv_inputs(
+     }
+ }
+ 
++// WIP NemoChonk prefill campaign (STEP 1): default-off switch.  0 = dense top-k mask (reference),
++// 1 = 1A sparse-compaction MMA over the dense mask (n_kv_max = top_k), 2 = 1B no-dense-top-k-mask
++// kv_rows + compact-mask form.  Read once (issue #273's getenv audit); the delivery default is OFF.
++static int llama_nemochonk_sparse_topk_mode() {
++    static const int mode = [] {
++        const char * e = getenv("LLAMA_NEMOCHONK_SPARSE_TOPK");
++        return (e != nullptr && e[0] != '\0') ? atoi(e) : 0;
++    }();
++    return mode;
++}
++
+ ggml_tensor * llm_graph_context::build_attn(
+         llm_graph_input_attn_kv * inp,
+         ggml_tensor * wo,
+@@ -3895,6 +3914,9 @@ ggml_tensor * llm_graph_context::build_attn(
+         ggml_tensor * top_k) const {
+     GGML_ASSERT(v_mla == nullptr);
+ 
++    int64_t attn_n_kv_max = 0;
++    ggml_tensor * attn_sparse_topk = nullptr;
++
+     if (top_k) {
+         mask = mask ? mask : inp->self_attn_mask.raw;
+         if (cparams.training) {
+@@ -3953,8 +3975,31 @@ ggml_tensor * llm_graph_context::build_attn(
+                 // finish selection before cpy_k so store + gather stay in one CPU split
+                 ggml_build_forward_expand(gf, kv_rows);
+                 ggml_build_forward_expand(gf, mask);
++            } else if (llama_nemochonk_sparse_topk_mode() == 2 && k->ne[3] == 1 && mask && mask->ne[1] == n_tokens && mask->ne[3] == 1) {
++                // WIP STEP 1B: no dense [n_kv, T] top-k mask.  Row-list FA with the top_k cells sorted
++                // ascending per token and a compact [top_k, 1, 1, T] mask selected from the base kq mask.
++                kv_rows = build_rows_in_cell_order(ctx0, top_k, n_tokens);
++                ggml_tensor * sel_mask = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, mask, 1, mask->ne[0], n_tokens), kv_rows);
++                mask = ggml_cast(ctx0, ggml_reshape_4d(ctx0, sel_mask, n_top, 1, 1, n_tokens), GGML_TYPE_F16);
++
++                ggml_build_forward_expand(gf, kv_rows);
++                ggml_build_forward_expand(gf, mask);
++            } else if (llama_nemochonk_sparse_topk_mode() == 3 && mask && mask->ne[3] == 1 && mask->ne[1] == n_tokens) {
++                // WIP STEP 1B direct: no dense top-k mask.  Keep the base kq mask as the shape oracle
++                // and hand top_k to the backend, which builds the sparse union + membership itself.
++                attn_n_kv_max = n_top;
++                attn_sparse_topk = top_k;
+             } else {
+                 mask = build_top_k_mask(mask, top_k, il);
++                if (llama_nemochonk_sparse_topk_mode() == 1) {
++                    // WIP STEP 1A: let the FA chooser run the sparse-compaction kernel over this mask.
++                    // The dense mask is still materialised in 1A; the true no-dense-mask path is 1B.
++                    attn_n_kv_max = n_top;
++                } else if (llama_nemochonk_sparse_topk_mode() == 3) {
++                    // shape not eligible for the direct path; fall back to the dense mask. Also clear
++                    // the top_k source so the dense launcher path is taken.
++                    attn_sparse_topk = nullptr;
++                }
+             }
+         }
+ 
+@@ -3988,8 +4033,8 @@ ggml_tensor * llm_graph_context::build_attn(
+ 
+     auto * kq_mask = mask ? mask : inp->self_attn_mask.raw;
+ 
+-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
+-            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
++    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, attn_n_kv_max, kq_scale, il,
++            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il), attn_sparse_topk);
+     cb(cur, "kqv_out", il);
+ 
+     if (inp->self_v_rot[il]) {
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index d58b8f4a5..21a84c848 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -1508,7 +1508,8 @@ struct llm_graph_context {
+                   float   kq_scale,
+                     int   il,
+             ggml_tensor * k_scale = nullptr,
+-            ggml_tensor * v_scale = nullptr) const;
++            ggml_tensor * v_scale = nullptr,
++            ggml_tensor * sparse_topk = nullptr) const;
+ 
+     void build_attn_gather_file_kv(ggml_tensor *& k, ggml_tensor *& v, ggml_tensor *& kv_rows) const;
+ 
+diff --git a/src/models/nemochonk.cpp b/src/models/nemochonk.cpp
+index 7796d68f9..590311a14 100644
+--- a/src/models/nemochonk.cpp
++++ b/src/models/nemochonk.cpp
+@@ -345,6 +345,17 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tens
+     return ggml_add(ctx0, shared, build_lora_mm(l.ffn_latent_up, latent));
+ }
+ 
++// WIP NemoChonk prefill campaign (STEP 2): default-off filtered/streamed indexer + exact top-k
++// switch.  0 = dense ggml_lightning_indexer + ggml_top_k (reference); 1 = fused filtered op.
++// Never enabled by the delivery default.
++static int llama_nemochonk_indexer_topk_mode() {
++    static const int mode = [] {
++        const char * e = getenv("LLAMA_NEMOCHONK_INDEXER_TOPK");
++        return (e != nullptr && e[0] != '\0') ? atoi(e) : 0;
++    }();
++    return mode;
++}
++
+ ggml_tensor * llama_model_nemochonk::graph::build_indexer_top_k(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il) {
+     const auto & l = model.layers[il];
+     const auto * cache = static_cast<const llama_memory_hybrid_idx_context *>(inp->mctx)->get_idx();
+@@ -370,8 +381,19 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_top_k(llm_graph_input_
+     weights = ggml_reshape_4d(ctx0, weights, heads, tokens, 1, streams);
+ 
+     auto * mask = attn->self_attn_mask.raw;
+-    auto * scores = ggml_lightning_indexer(ctx0, q, keys, weights,
+-            mask->type == GGML_TYPE_F16 ? mask : ggml_cast(ctx0, mask, GGML_TYPE_F16));
++    auto * mask_f16 = mask->type == GGML_TYPE_F16 ? mask : ggml_cast(ctx0, mask, GGML_TYPE_F16);
++    // The STEP 2 arithmetic matches the dense generic tile kernel used for the quantized/BF16 key
++    // caches.  F16/F32 dense keys take the RDNA4 WMMA4 kernel on this tree (different rounding), so
++    // those key types stay on the dense reference path under the switch.
++    const bool indexer_topk_key_ok = keys->type != GGML_TYPE_F16 && keys->type != GGML_TYPE_F32;
++    if (llama_nemochonk_indexer_topk_mode() != 0 && indexer_topk_key_ok) {
++        // WIP STEP 2: filtered/streamed indexer + exact top-k.  No full [n_kv, n_tokens] score tensor.
++        auto * indices = ggml_lightning_indexer_top_k(ctx0, q, keys, weights, mask_f16,
++                (int) hparams.indexer_top_k);
++        cb(indices, "indexer_top_k", il);
++        return indices;
++    }
++    auto * scores = ggml_lightning_indexer(ctx0, q, keys, weights, mask_f16);
+     cb(scores, "indexer_score", il);
+     auto * indices = ggml_top_k(ctx0, scores, hparams.indexer_top_k);
+     cb(indices, "indexer_top_k", il);
+diff --git a/tests/test-backend-ops/attention.cpp b/tests/test-backend-ops/attention.cpp
+index d85005b13..69c9f9d73 100644
+--- a/tests/test-backend-ops/attention.cpp
++++ b/tests/test-backend-ops/attention.cpp
+@@ -2201,6 +2201,10 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 8192, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
+     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 1, {12, 2}, 8192, 67, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
+ 
++    // WIP NemoChonk prefill campaign (STEP 1) op-level shape: head 256, 16 Q heads per KV head,
++    // q8_0/q8_0, sparse top-k mask, prefill width (nb=16) and 8192 KV cells (the sparse-MQA shape).
++    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 1, {16, 1}, 8192, 16, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 2048));
++
+     // sparse mask + quantized cache
+     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, { 8, 1}, 4096,  1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 512));
+     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 512));
