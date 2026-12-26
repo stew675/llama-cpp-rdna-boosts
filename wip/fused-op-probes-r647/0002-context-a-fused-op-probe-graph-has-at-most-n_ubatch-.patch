@@ -1,0 +1,33 @@
+From d4b3592e78410df8a9b22d4483691b94f0b43401 Mon Sep 17 00:00:00 2001
+From: overdoingism <overdoingism@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 21:53:27 +0800
+Subject: [PATCH 2/2] context: a fused-op probe graph has at most n_ubatch
+ tokens a sequence
+
+The probe of the derived kq mask is a graph of 64 tokens a sequence whatever n_ubatch is.  With experts outside host memory
+upstream's MoE cache refuses a graph of more than 32 tokens, so the context failed at creation although it would never build one
+(test-llama-archs, deepseek2, "MoE cache, non-host").  With n_ubatch >= 64 nothing changes.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/llama-context.cpp | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 860b04a644..38f13b2c35 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1586,7 +1586,9 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
+         }
+ 
+         const uint32_t n_seqs_probe    = probe.n_seqs > 0 ? probe.n_seqs : n_seqs;
+-        const uint32_t n_tokens_probe  = probe.n_tokens_per_seq*n_seqs_probe;
++        // no sequence has more tokens in a graph than n_ubatch: with experts outside host memory the MoE cache takes a graph
++        // of at most 32 tokens, and the 64 tokens of the derived kq mask's probe failed the context there
++        const uint32_t n_tokens_probe  = std::min(probe.n_tokens_per_seq, cparams.n_ubatch)*n_seqs_probe;
+ 
+         auto * gf = graph_reserve(n_tokens_probe, n_seqs_probe, n_tokens_probe, mctx, true);
+         if (!gf) {
+-- 
+2.43.0
+
