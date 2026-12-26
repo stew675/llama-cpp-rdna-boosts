@@ -574,7 +574,9 @@ cache-mount, so it is never an image layer and does not change the published
 images.  Measured single-arch (`gfx1201`, `light`): a cold compile is ~10 min;
 a `--no-cache` rebuild replays from ccache in **~1m28s** (835/836 direct hits).
 A release whose sources mostly match the previous one therefore recompiles only
-the delta.  `podman system prune` clears the cache.
+the delta.  One eleven-architecture object set is ~18.6 GiB (~20.0 GB), so `CCACHE_MAXSIZE=20G`
+was pinned at 99.9 % and evicting on every miss; since 2026-12-25 it is **80G**, keeping several
+tree sets resident.  `podman system prune` clears the cache.
 
 ### Cleanup
 
@@ -650,10 +652,14 @@ checkout.  Then:
 # clone (or update) the delivery repo
 git clone https://github.com/stew675/llama-cpp-rdna-boosts.git
 
-# install the watcher OUTSIDE the checkout: it checks out release tags in the
-# repo, and bash reads a running script incrementally, so it must not replace
-# itself mid-run
+# install the watcher OUTSIDE the checkout: bash reads a running script
+# incrementally, so it must not replace itself mid-run.  The watcher exports each
+# release tag into a private directory and never checks out the shared checkout.
 install -m 755 ~/llama-cpp-rdna-boosts/scripts/container-watch.sh ~/bin/rdna-container-watch.sh
+
+# the worker's validation cron is also an installed copy, and the repo script is the
+# supported version (a stale copy kept the retired per-block ladder for months)
+install -m 755 ~/llama-cpp-rdna-boosts/scripts/validate-gpu.sh ~/bin/rdna-validate-gpu.sh
 
 # authorization (interactive, once).  A classic PAT needs write:packages (push)
 # and delete:packages (the prune); with a PAT, skip the refresh and use
@@ -678,8 +684,9 @@ The watcher fetches tags, takes the newest release tag (`v<blocks>-<base>-r<N>`)
 pin the block count, so a `v12-*` -> `v13-*` rename cannot make it go quiet (it did: r107/r108, fixed 2026-10-22)
 (not a version sort: the base SHA is in the tag name, so a re-base to a lower-sorting
 base would otherwise be missed), and if it differs from
-`~/.cache/rdna-containers/last-built`, checks it out and runs that tag's
-`scripts/build-containers.sh --push --prune`.  **It does not pass `--rocm`**: the ROCm line set is a property
+`~/.cache/rdna-containers/last-built`, exports that tag with `git archive` into a private
+`~/.cache/rdna-containers/src-<tag>.*` directory (removed when the run ends) and runs the exported
+`scripts/build-containers.sh --push --prune` there.  **It does not pass `--rocm`**: the ROCm line set is a property
 of the release, so it comes from the tag's own script (set `ROCM_LINES=...` in the environment only to
 override it deliberately).  That is not pedantry — the r366-lineage worker kept a 2026-11-06 copy of the
 watcher that hardcoded `--rocm "7.14.1 10.1"`, the delivery retired 10.1 on 2026-11-23 and made
@@ -687,13 +694,23 @@ watcher that hardcoded `--rocm "7.14.1 10.1"`, the delivery retired 10.1 on 2026
 image** (GitHub issue #364).  `--prune`
 removes the images just built plus dangling layers after a successful push, so the
 worker's disk stays bounded; the ROCm base images (~20 GB each) and the ccache
-store (bounded at `CCACHE_MAXSIZE=20G`) are deliberately kept.  A `flock` serialises
-builds; the log is `~/.cache/rdna-containers/build-<tag>.log`.  `FORCE_TAG=<tag>` and
-`BUILD_EXTRA=--no-cleanup` (or the other envs in the script header) override behaviour.
+store (bounded at `CCACHE_MAXSIZE=80G`, raised from 20G on 2026-12-25 because one eleven-arch
+object set is ~18.6 GiB / 20.0 GB and the store sat at 99.9 % full, evicting every prior release)
+are deliberately kept.  A `flock` serialises builds; the log is `~/.cache/rdna-containers/build-<tag>.log`.
+`FORCE_TAG=<tag>` and `BUILD_EXTRA=--no-cleanup` (or the other envs in the script header) override behaviour.
 
-**The watcher never refreshes the checkout, and both halves of that bite (r333).**  It runs from
-`~/bin/rdna-container-watch.sh`, leaves the delivery repo on a **detached HEAD at the tag it built**, and only ever
-runs `git fetch --tags`; `~/llama.cpp` is never fetched either.  So on a long-lived worker the local `main` rots
+**Superseded builds are aborted (2026-12-25, r645).**  Tags can arrive faster than a full 11-arch recompile
+(the r645 build was still running while r643/r644/r645 queued).  While a build runs, the watcher re-fetches tags
+every `SUPERSEDE_POLL` seconds (default 60) and, when a newer release tag exists, terminates the build's process
+group and logs `aborted <tag> (superseded by <newer>)` without counting a failure or filing an issue.
+`SUPERSEDE_ABORT=0` disables it; a `FORCE_TAG` build defaults to 0 so an explicit rebuild is not cancelled.
+
+**The watcher never checks out or refreshes the delivery checkout, and both halves of that bite (r333).**  It runs from
+`~/bin/rdna-container-watch.sh`, exports the tag into a private tree, and only ever
+runs `git fetch --tags`; `~/llama.cpp` is never fetched either.  This also keeps a concurrent release commit or
+validation checkout from mutating `release.json`/scripts mid-build: on 2026-12-25 the watcher had the shared checkout
+on r641 when another process switched it to `main` (the r642 prep commit), so `apply-all.sh` applied tree `109c8c1e`
+while `build-containers.sh` expected `e442d7e0` and r641 failed in 84 s.  So on a long-lived worker the local `main` rots
 (the `radiance` box was found on **`r249` — 41 revisions behind** while its watcher was healthy and reporting
 `up to date`), and `~/llama.cpp` never gains the new release tips, which makes `build-containers.sh` take the slow
 branch on **every** build (`reconstructing … from the <base> tarball + apply-all.sh` instead of borrowing a
@@ -704,17 +721,16 @@ builds a stale tree *and* runs a stale script.  Refresh them when you touch the 
 git -C ~/llama-cpp-rdna-boosts fetch origin && git -C ~/llama-cpp-rdna-boosts checkout main \
   && git -C ~/llama-cpp-rdna-boosts reset --hard origin/main
 git -C ~/llama.cpp fetch origin rdna-boosts      # so build-containers.sh can borrow the tip's worktree
-# and the watcher itself, which is a COPY in ~/bin: refresh it from the checkout too
+# and the watcher/validator are COPIES in ~/bin: refresh them from the checkout too
 install -m 0755 ~/llama-cpp-rdna-boosts/scripts/container-watch.sh ~/bin/rdna-container-watch.sh
+install -m 0755 ~/llama-cpp-rdna-boosts/scripts/validate-gpu.sh ~/bin/rdna-validate-gpu.sh
 ```
 
-That last line is not optional bookkeeping: `~/bin/rdna-container-watch.sh` is an installed **copy**, so a
-change to `scripts/container-watch.sh` reaches the worker only when it is re-installed.  The r354-r358 outage
-was exactly this staleness (a 2026-11-06 copy that pinned the retired ROCm 10.1, GitHub issue #364); the
-watcher no longer defaults the line set, so the class is gone, but re-install it whenever the script moves.
-
-(`git branch --show-current` is empty on a detached checkout, so "the worker is on `main`" is not something to
-assume — check it.)
+That last line is not optional bookkeeping: `~/bin/rdna-container-watch.sh` and `~/bin/rdna-validate-gpu.sh`
+are installed **copies**, so a change to the repo scripts reaches the worker only when it is re-installed.  The
+r354-r358 outage was exactly this staleness (a 2026-11-06 watcher copy that pinned the retired ROCm 10.1, GitHub
+issue #364); the watcher no longer defaults the line set, so the class is gone, but re-install both whenever
+the scripts move.
 
 **Failure handling (r138, 2026-10-25).**  Three things the unattended path must get right:
 
@@ -725,10 +741,10 @@ assume — check it.)
   stays broken, pinning the worker.  A successful build deletes the counter; to revive a
   given-up tag, remove the `failed-<tag>` file (or use `FORCE_TAG`).  A *new* tag is
   always attempted.
-* **A failed tag checkout aborts instead of building.**  `git checkout --force --detach
-  <tag>` is checked, and `HEAD` is verified to be that tag's commit.  Unchecked, a
-  checkout failure would build whatever tree was left behind and publish it under the
-  **new** tag — a wrong image, silently.
+* **A failed tag export aborts instead of building.**  The tag is resolved to its commit and
+exported with `git archive`; a missing/unresolvable tag or a failed export aborts before
+anything runs.  Unchecked, a stale tree could be built and published under the **new** tag —
+a wrong image, silently.
 * **Build logs are bounded.**  `KEEP_LOGS` (default **10**, one log is ~8 MB) prunes
   `build-*.log` after a successful build, so `~/.cache/rdna-containers` does not grow
   without bound (it had reached 67 logs / 768 MB).
@@ -776,7 +792,9 @@ smoke build; the watcher is only the unattended path.
 
 **A slow image build is not a wedged one, and host `ss` cannot tell you (r408, 2026-12-02).**  The python-tooling
 `RUN` (`pip install -r requirements.txt`) pulls a 190 MB `torch` wheel, and on a slow path it can sit at one log line
-for half an hour.  The build container has its **own network namespace**, so `ss -tnp` on the worker shows no socket
+for half an hour.  On 2026-12-25 (r642) a `files.pythonhosted.org` read timeout killed that RUN after 136m51s of
+image build, discarding a fully compiled image; the RUN now gives pip `--retries 10 --timeout 120` inside a bounded
+4-attempt outer retry loop.  The build container has its **own network namespace**, so `ss -tnp` on the worker shows no socket
 for the `pip` PID and the build looks stalled; sample the build process's own counters instead:
 
 ```bash

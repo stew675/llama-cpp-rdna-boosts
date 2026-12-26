@@ -99,8 +99,15 @@ _default_repo() {
     printf '%s' "$here"
 }
 REPO="${REPO:-$(_default_repo)}"
+ORIGIN_REPO="$REPO"
 LLAMA_REPO="${LLAMA_REPO:-$HOME/llama-ci}"
 STATE_DIR="${STATE_DIR:-$HOME/.cache/rdna-validate}"
+WORK_REPO=""
+cleanup_work_repo() {
+    [ -n "${WORK_REPO:-}" ] && [ -d "$WORK_REPO" ] || return 0
+    git -C "$ORIGIN_REPO" worktree remove --force "$WORK_REPO" >/dev/null 2>&1 || rm -rf "$WORK_REPO" 2>/dev/null || true
+}
+trap cleanup_work_repo EXIT
 JOBS="${JOBS:-$(nproc)}"
 SKIP_LADDER="${SKIP_LADDER:-0}"
 SKIP_OPTESTS="${SKIP_OPTESTS:-0}"
@@ -135,7 +142,7 @@ SKIP_GDN_WIDTH="${SKIP_GDN_WIDTH:-0}"
 # the blind-probe failure this gate exists to prevent), so keep this list GDN/hybrid models only.
 GDN_WIDTH_MODELS="${GDN_WIDTH_MODELS:-/llm/models/Qwen3.6/35B-A3B/Q4_K_M/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf \
 /llm/models/Qwen3.8/27B/Q4_K_M/Qwen3.8-27B-UD-Q4_K_M.gguf}"
-GDN_WIDTH_TEXT="${GDN_WIDTH_TEXT:-$REPO/prompts/prose-rdna-boosts.txt}"
+GDN_WIDTH_TEXT="${GDN_WIDTH_TEXT:-}"
 GDN_WIDTH_P="${GDN_WIDTH_P:-3584 4096}"
 GDN_WIDTH_RUNS="${GDN_WIDTH_RUNS:-3}"
 GDN_WIDTH_ALWAYS="${GDN_WIDTH_ALWAYS:-0}"
@@ -181,16 +188,19 @@ exec 9>"$STATE_DIR/.lock"
 if ! flock -n 9; then log "another validation run is in progress; skipping"; exit 0; fi
 
 # Never contend with a release image build: that is the worker's other, rarer job and it is
-# already slow on an APU.  The watcher holds this lock for the whole build+push.
-if [ -e "$CI_LOCK" ] && command -v flock >/dev/null; then
-    if ! flock -n "$CI_LOCK" true 2>/dev/null; then
-        log "a container build is running; skipping this pass"; exit 0
-    fi
+# already slow on an APU.  The watcher holds this lock for the whole build+push, and THIS script
+# must hold it for its whole run too: `flock -n "$CI_LOCK" true` releases immediately, so a
+# validation cron and the watcher starting in the same minute both ran and fought for all cores
+# (2026-12-25, r645).
+mkdir -p "$(dirname "$CI_LOCK")"
+exec 8>"$CI_LOCK"
+if ! flock -n 8; then
+    log "a container build is running; skipping this pass"; exit 0
 fi
 
-git -C "$REPO" rev-parse --git-dir >/dev/null 2>&1 || die "not a git checkout: $REPO (set REPO=)"
-cd "$REPO" || die "cannot enter $REPO"
-git fetch --quiet --tags origin || die "git fetch failed in $REPO"
+git -C "$ORIGIN_REPO" rev-parse --git-dir >/dev/null 2>&1 || die "not a git checkout: $ORIGIN_REPO (set REPO=)"
+cd "$ORIGIN_REPO" || die "cannot enter $ORIGIN_REPO"
+git fetch --quiet --tags origin || die "git fetch failed in $ORIGIN_REPO"
 
 if [ -z "$REV" ]; then
     REV="$(git rev-parse origin/main)"; REV_LABEL="origin/main"
@@ -240,10 +250,18 @@ fail() {
 }
 
 # --- 1. materialise the set ------------------------------------------------------------------
-# The delivery repo must be AT the rev under test before apply-all.sh runs, because apply-all
-# reads release.json from its own checkout (a stale checkout would apply the wrong set).
-git checkout --quiet --force --detach "$REV" || fail "cannot check out $short in $REPO"
-[ "$(git rev-parse HEAD)" = "$REV" ] || fail "HEAD is not $short after checkout"
+# Do NOT check out REV in the shared delivery repo: the release flow and the container watcher
+# also use it, and a concurrent checkout changed release.json mid-run (the r641 failure).
+# A private worktree at REV gives apply-all.sh and every gate script below the exact release
+# tree without touching $ORIGIN_REPO.
+git -C "$ORIGIN_REPO" worktree prune >/dev/null 2>&1 || true
+WORK_REPO="$RUN/delivery"
+git -C "$ORIGIN_REPO" worktree add --quiet --detach "$WORK_REPO" "$REV" \
+    || fail "cannot create delivery worktree at $short"
+[ "$(git -C "$WORK_REPO" rev-parse HEAD)" = "$REV" ] || fail "worktree HEAD is not $short"
+REPO="$WORK_REPO"
+cd "$REPO" || fail "cannot enter delivery worktree $REPO"
+[ -n "${GDN_WIDTH_TEXT:-}" ] || GDN_WIDTH_TEXT="$REPO/prompts/prose-rdna-boosts.txt"
 base="$(jq -r '.base'     release.json)"
 tree="$(jq -r '.tree'     release.json)"
 n_blocks="$(jq -r '.n_blocks' release.json)"

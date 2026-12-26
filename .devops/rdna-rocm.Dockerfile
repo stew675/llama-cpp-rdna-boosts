@@ -138,8 +138,13 @@ ENV AMDGPU_TARGETS=${ROCM_DOCKER_ARCH}
 # rate of THIS build, which is the number worth reading (a no-change rebuild is
 # ~99.9 % hits; a release that touches a common HIP header legitimately misses
 # every HIP TU).
+#
+# CCACHE_MAXSIZE is 80G, not 20G: one release's eleven-arch object set is ~18.6 GiB (~20.0 GB) of compressed
+# cache, so 20G left the store pinned at 99.9 % full and evicting on every miss; it could hold only the
+# release that had just filled it.  80G keeps several tree sets resident, so a superseded tag's entries are
+# still there when the next tag differs only in a few files.
 ARG CCACHE_VERSION=4.12.3
-ENV CCACHE_DIR=/root/.ccache CCACHE_MAXSIZE=20G
+ENV CCACHE_DIR=/root/.ccache CCACHE_MAXSIZE=80G
 
 RUN apt-get update \
     && apt-get install -y \
@@ -429,19 +434,33 @@ WORKDIR /app
 
 ENV LLAMA_ARG_HOST=0.0.0.0
 
-RUN apt-get update \
-    && apt-get install -y \
-    git \
-    python3-pip \
-    python3 \
-    python3-wheel \
-    && pip install --break-system-packages --upgrade setuptools \
-    && pip install --break-system-packages -r requirements.txt \
-    && apt autoremove -y \
-    && apt clean -y \
-    && rm -rf /tmp/* /var/tmp/* \
-    && find /var/cache/apt/archives /var/lib/apt/lists -not -name lock -type f -delete \
-    && find /var/cache -type f -delete
+# The Python tooling layer installs a ~190 MB torch wheel over the network; on 2026-12-25 (r642) a
+# `files.pythonhosted.org` read timeout failed the RUN after 136m51s of image build, discarding a fully
+# compiled image.  pip gets a longer socket timeout, more retries, and a bounded outer retry loop.
+RUN set -eu; \
+    apt-get update; \
+    apt-get install -y \
+        git \
+        python3-pip \
+        python3 \
+        python3-wheel; \
+    pip_retry() { \
+        for i in 1 2 3 4; do \
+            if pip install --break-system-packages --retries 10 --timeout 120 "$@"; then \
+                return 0; \
+            fi; \
+            echo "pip install failed (attempt $i/4); retrying in 10s" >&2; \
+            sleep 10; \
+        done; \
+        return 1; \
+    }; \
+    pip_retry --upgrade setuptools; \
+    pip_retry -r requirements.txt; \
+    apt autoremove -y; \
+    apt clean -y; \
+    rm -rf /tmp/* /var/tmp/*; \
+    find /var/cache/apt/archives /var/lib/apt/lists -not -name lock -type f -delete; \
+    find /var/cache -type f -delete
 
 # the server is the entrypoint (a `server` user's invocation is unchanged); every other tool, and upstream's
 # tools.sh dispatcher, are in /app -- override with `--entrypoint /app/llama-cli` (or `/app/tools.sh --convert`).

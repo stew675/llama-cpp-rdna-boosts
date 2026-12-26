@@ -16,6 +16,48 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261225.035 (r645) -- container-build worker fixes: immutable tag export, superseded-build abort, held `CI_LOCK`, private validation worktree, 80G ccache, pip retries
+
+**Diagnosis (radiance, 2026-12-25).**  Container builds were taking 2h10m-2h17m and the worker was five
+releases behind (`last-built` r640 while r645 was building).  `ccache` was working, not broken: builds whose
+tree barely moved hit 99.94-99.95 % (r632/r635/r639, 10-16 min); the long builds were 16.2-16.3 % hit
+(r636/r638/r640) or 4.9 % (r642) because a release changed hub headers (`fattn-mma-f16.cuh`, `fattn-common.cuh`,
+`fattn-tile.cuh`, `ggml.c`) and invalidated most of the ~3,654 compile calls.  The container cache was pinned at
+`20.0 / 20.0 GB (99.91 %)` (19 GB on disk, 65 cleanups in r640) because one eleven-arch object set is ~18.6 GiB,
+so it could retain only the last tree.  Four separate faults compounded it: (1) the watcher ran build scripts
+from the shared delivery checkout, so at 18:21 a concurrent checkout/pull to `main` changed `release.json` from
+r641's tree `e442d7e0` to the r642-prep tree `109c8c1e` mid-apply and r641 failed in 84 s; (2) the validation
+cron's `flock -n "$CI_LOCK" true` released the lock immediately, so at 21:00:01 validation and the 21:00:04
+container watcher both started and validation held all 16 cores for 40+ min (the installed `~/bin` validator was
+also a stale October copy still running the retired per-block ladder); (3) the watcher ran a superseded build to
+completion rather than picking up a newer tag (r642 burned 136m51s while r643-r645 queued); (4) r642 then failed in
+the final `full` stage on a `files.pythonhosted.org` `pip` read timeout after compiling the image.
+
+**Changes (no patch, `release.json` or tag change; no new release).**
+
+- `scripts/container-watch.sh`: resolve the tag to its commit and export it with `git archive` into a private
+  `$STATE_DIR/src-<tag>.*` tree (removed on exit / abort) and run that tree's `build-containers.sh`; it never
+  checks out the shared delivery repo.  While a build runs, re-fetch tags every `SUPERSEDE_POLL` s (default 60)
+  and abort the build's process group (`set -m`) as soon as a newer release tag exists, logging the supersede
+  without recording a failure or filing an issue (`SUPERSEDE_ABORT`, default 1; defaults to 0 for `FORCE_TAG`
+  unless set explicitly).  Updated the `--prune`/ccache comment.
+- `scripts/validate-gpu.sh`: hold the container watcher's `CI_LOCK` for the whole run (`exec 8>"$CI_LOCK"` +
+  `flock -n 8`) so a validation run and a container build cannot start in the same minute; materialise the rev in
+  a private `git worktree add --detach` under `$RUN/delivery` and run scripts/gates from it, leaving the shared
+  delivery checkout untouched (worktree removed by an EXIT trap).
+- `.devops/rdna-rocm.Dockerfile`: `CCACHE_MAXSIZE` 20G -> **80G** (several eleven-arch tree sets); the final
+  `full` stage's python install now uses `pip --retries 10 --timeout 120` inside a bounded 4-attempt retry loop.
+- `CONTAINERS.md` and `scripts/README.md`: current-state text for the export/abort behaviour, held validator
+  lock, private validator worktree, 80G cache and pip retries; added the `~/bin/rdna-validate-gpu.sh` reinstall
+  line beside the watcher copy.
+
+**Checks.**  `bash -n` on both edited scripts; Dockerfile `RUN` block `sh -n`; an isolated fake-repo/fake-remote
+watcher test verified the exported tree, abort-on-newer-tag (process group terminated, no `last-built`, no
+`failed-*`, no export left) and a normal success run; a private worktree at `origin/main` ran
+`check-rung-file-sets.py` clean (0 unexplained) and was removed; `git diff --check` clean.  No patch artifact
+changed, so `validate-set.sh`/release gates are not owed.  Refreshed the installed `~/bin/rdna-container-watch.sh`
+and `~/bin/rdna-validate-gpu.sh` copies on radiance so the next cron passes use the fixed scripts.
+
 ## 261225.034 (r645) -- release actions: tag/push, fork refresh, PR #649 answered and closed; container publish on the radiance worker owed
 
 **Release actions.**  Release commit `5d32b43e` on `main` tagged annotated `v20-9c6a37dab-r645`

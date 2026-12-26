@@ -8,8 +8,9 @@
 # `scripts/build-containers.sh --push` in the background (cron or a systemd timer).
 #
 # It fetches tags, finds the newest release tag (`v<blocks>-<base>-r<N>`) BY TAG
-# CREATION DATE, and if it differs from the last successfully pushed tag, checks that
-# tag out and runs the tag's own `scripts/build-containers.sh`.  The creation-date sort
+# CREATION DATE, and if it differs from the last successfully pushed tag, exports that
+# tag into a private directory (never checking out the shared delivery checkout) and
+# runs the exported `scripts/build-containers.sh`.  The creation-date sort
 # matters: a version sort (`-v:refname`) mis-orders tags across a re-base, because the
 # base SHA is part of the tag name (`v12-<base>-rN`) and the next base need not sort
 # higher.  The tag *pattern* must not pin the block count: the release id's `v<blocks>`
@@ -38,6 +39,10 @@
 #                 itself on the next successful build of the same tag.
 #   BUILD_TIMEOUT overall build+push timeout seconds (default 14400 = 4 h; a last-resort bound around
 #                 the tag's own script, which bounds each push itself).
+#   SUPERSEDE_ABORT  abort a running build when a newer release tag appears (default 1; when
+#                 FORCE_TAG is set the default is 0 so an explicit rebuild is not cancelled;
+#                 set SUPERSEDE_ABORT=1/0 to override either way).
+#   SUPERSEDE_POLL   seconds between tag checks while a build runs (default 60).
 #
 # THE FAILURE SIGNAL (GitHub issue #364): a failed tag used to be visible only in this script's own
 # watch.log.  From r354 to r358 every build died in 4 s, cron wrote "has failed 3 times; not retrying"
@@ -87,9 +92,19 @@ BUILD_TIMEOUT="${BUILD_TIMEOUT:-14400}"
 
 log() { echo "$(date -Is) $*"; }
 case "$BUILD_TIMEOUT" in ''|*[!0-9]*|0) log "ERROR: BUILD_TIMEOUT must be a positive integer (got: $BUILD_TIMEOUT)"; exit 2 ;; esac
+SUPERSEDE_ABORT="${SUPERSEDE_ABORT:-}"
+if [ -z "$SUPERSEDE_ABORT" ]; then
+    if [ -n "$FORCE_TAG" ]; then SUPERSEDE_ABORT=0; else SUPERSEDE_ABORT=1; fi
+fi
+case "$SUPERSEDE_ABORT" in 0|1) ;; *) log "ERROR: SUPERSEDE_ABORT must be 0 or 1 (got: $SUPERSEDE_ABORT)"; exit 2 ;; esac
+SUPERSEDE_POLL="${SUPERSEDE_POLL:-60}"
+case "$SUPERSEDE_POLL" in ''|*[!0-9]*|0) log "ERROR: SUPERSEDE_POLL must be a positive integer (got: $SUPERSEDE_POLL)"; exit 2 ;; esac
 
 [ -d "$RDNA_REPO/.git" ] || { log "ERROR: not a git checkout: $RDNA_REPO"; exit 1; }
 mkdir -p "$STATE_DIR"
+EXPORT_DIR=""
+cleanup_export() { [ -n "${EXPORT_DIR:-}" ] && rm -rf "$EXPORT_DIR" 2>/dev/null || true; }
+trap cleanup_export EXIT
 
 # One build at a time.
 exec 9>"$STATE_DIR/.lock"
@@ -285,25 +300,85 @@ fail() {
     exit 1
 }
 
-git fetch --quiet origin
-# A failed checkout must abort: without this the build would run against whatever tree
-# was left checked out and then publish it under the NEW tag -- a wrong image, silently.
-git checkout --quiet --force --detach "$tag" || fail "cannot check out $tag (tree left untouched)"
-want_rev="$(git rev-parse --verify -q "${tag}^{commit}")"
-have_rev="$(git rev-parse --verify -q HEAD)"
-[ "$want_rev" = "$have_rev" ] || fail "$tag resolves to $want_rev but HEAD is $have_rev"
+# Materialise the tag's own tree into a private export and run its scripts from there.
+# NEVER `git checkout` the shared delivery checkout: another process (the release flow or
+# the validation cron) may switch it mid-build.  That is how r641 applied r642's patches
+# under r641's release.json and failed its tree assertion (WORKLOG 261225.034).
+if ! git fetch --quiet --tags --force origin; then
+    fail "git fetch --tags --force origin failed"
+fi
+want_rev="$(git rev-parse --verify -q "${tag}^{commit}" || true)"
+[ -n "$want_rev" ] || fail "cannot resolve $tag to a commit"
+EXPORT_DIR="$(mktemp -d "$STATE_DIR/src-$tag.XXXXXX")" || fail "cannot create export dir for $tag"
+if ! git archive --format=tar "$want_rev" | tar -x -C "$EXPORT_DIR"; then
+    fail "cannot export $tag ($want_rev) to $EXPORT_DIR"
+fi
+[ -f "$EXPORT_DIR/scripts/build-containers.sh" ] || fail "exported $tag has no scripts/build-containers.sh"
+log "$tag exported at $want_rev to $EXPORT_DIR"
 
 # LLAMA_DIR is forwarded so build-containers.sh can borrow the canonical tip when
 # present; otherwise it reconstructs the tree from the base tarball + the patches.
 # --prune keeps the local disk bounded: after a successful push it removes the
 # images just built and any dangling build layers, but keeps the ROCm base images
-# and the ccache store (both bounded: ~20 GB/base and CCACHE_MAXSIZE=20G).  A
+# and the ccache store (both bounded: ~20 GB/base and CCACHE_MAXSIZE=80G).  A
 # failed push aborts before the prune (build-containers.sh is `set -e`), so a
 # broken image is left for inspection.
 # --force: `--src` is a DISPOSABLE materialized tree, so a stale one (a previous
 # release's tree) must never silently block a new release's build -- recreate it.
-if LLAMA_CPP_DIR="$LLAMA_DIR" timeout --signal=TERM --kill-after=60 "$BUILD_TIMEOUT" \
-       ./scripts/build-containers.sh "${ROCM_ARGS[@]}" --push --prune --force $BUILD_EXTRA >"$LOG" 2>&1; then
+#
+# `set -m` runs the background job in its own process group, so a superseded build can
+# terminate timeout, podman/buildah and every compiler as one tree.
+set -m
+build_args=(env "LLAMA_CPP_DIR=$LLAMA_DIR" timeout --signal=TERM --kill-after=60 "$BUILD_TIMEOUT"
+            ./scripts/build-containers.sh "${ROCM_ARGS[@]}" --push --prune --force)
+if [ -n "$BUILD_EXTRA" ]; then
+    # preserve the caller's intentional word splitting of BUILD_EXTRA
+    # shellcheck disable=SC2206
+    build_args+=( $BUILD_EXTRA )
+fi
+( cd "$EXPORT_DIR" && exec "${build_args[@]}" ) >"$LOG" 2>&1 &
+build_pid=$!
+set +m
+
+# Abort a long build as soon as a newer release tag exists: tags arrive faster than a
+# full 11-arch recompile, and finishing a superseded image only delays the current tip.
+aborted_by=""
+if [ "$SUPERSEDE_ABORT" = 1 ]; then
+    next_poll=$((SECONDS + SUPERSEDE_POLL))
+    while kill -0 "$build_pid" 2>/dev/null; do
+        sleep 5
+        kill -0 "$build_pid" 2>/dev/null || break
+        [ "$SECONDS" -ge "$next_poll" ] || continue
+        next_poll=$((SECONDS + SUPERSEDE_POLL))
+        if timeout 60 git fetch --quiet --tags --force origin >/dev/null 2>&1; then
+            newer="$(latest_release_tag)"
+            if [ -n "$newer" ] && [ "$newer" != "$tag" ]; then
+                aborted_by="$newer"
+                break
+            fi
+        fi
+    done
+fi
+
+if [ -n "$aborted_by" ]; then
+    log "new release $aborted_by superseded $tag during the build; aborting (log: $LOG)"
+    kill -TERM -- "-$build_pid" 2>/dev/null || kill -TERM "$build_pid" 2>/dev/null || true
+    for _ in $(seq 1 45); do
+        kill -0 -- "-$build_pid" 2>/dev/null || break
+        sleep 1
+    done
+    kill -KILL -- "-$build_pid" 2>/dev/null || true
+    wait "$build_pid" 2>/dev/null || true
+    cleanup_export
+    EXPORT_DIR=""
+    log "aborted $tag (superseded by $aborted_by); not counting it as a failure"
+    exit 0
+fi
+
+rc=0
+if wait "$build_pid"; then rc=0; else rc=$?; fi
+
+if [ "$rc" -eq 0 ]; then
     echo "$tag" > "$STATE_DIR/last-built"
     rm -f "$FAILED_FILE"
     # Keep the log directory bounded (one build log is ~8 MB).
@@ -319,7 +394,6 @@ if LLAMA_CPP_DIR="$LLAMA_DIR" timeout --signal=TERM --kill-after=60 "$BUILD_TIME
 $(tail -10 "$LOG" 2>/dev/null || echo '<no log>')
 \`\`\`"
 else
-    rc=$?
     tail -20 "$LOG" >&2 || true
     if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
         fail "$tag build/push exceeded BUILD_TIMEOUT=${BUILD_TIMEOUT}s (log: $LOG)"
