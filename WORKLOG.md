@@ -16,6 +16,16 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261226.005 (r648) -- release actions: PR #657 accepted/integrated, release tagged, fork refreshed; container publish on the radiance worker owed
+
+**PR response and close.** PR #657 (`@zhq445078388`) accepted and integrated into blocks `0001`/`0012`/`0016` as `v20-9c6a37dab-r648`; summary comment posted with the validation record and the remaining default-on checklist (`wip/moe-cpu-overlap/README.md`), and the PR closed as completed:
+https://github.com/stew675/llama-cpp-rdna-boosts/pull/657#issuecomment-8095636330
+
+**Release actions.** Integration commit `cff4da44` on `main` tagged annotated `v20-9c6a37dab-r648`
+(`git ls-remote origin refs/tags/v20-9c6a37dab-r648` -> `f63f7f19cfe060e5648efa44f56ecb3a532f17c2`) and pushed to `origin main` + tag.  `scripts/fork-refresh.sh --push --yes`: strict 21/21 apply at base `9c6a37dab`, tree `508e9488310edcfae0b9c97e51d5e534a04b7bef` match, applied tip `a2d3e5a0d` == `release.json.tip`; force-with-lease push to `git@github.com:stew675/llama.cpp.git`; `gh api repos/stew675/llama.cpp/branches/rdna-boosts` confirms sha `a2d3e5a0d8477051aead0be968837abd340e5464` and tree `508e9488310edcfae0b9c97e51d5e534a04b7bef`.
+
+**Containers (owed).** `scripts/build-containers.sh --verify-only` immediately after the tag reported `3 missing, 0 stale, 0 module-coverage, 0 unverifiable, 3/6 present` for `v20-9c6a37dab-r648` (missing `full-rocm-10.2-v20-9c6a37dab-r648`, `rocm-10.2-v20-9c6a37dab-r648` and module coverage).  The off-host radiance worker (`scripts/container-watch.sh`) builds them from the pushed tag; re-run `--verify-only` after the worker reports.
+
 ## 261226.004 (r648) -- contributor PR #657 integrated (blocks `0001` + `0012` + `0016`): CPU-miss MoE pool hardening -- wall-step ABBA auto oracle, graph/fault safety, per-stream doorbell, host-pool eviction fencing
 
 **Submission.** GitHub PR #657 (`@zhq445078388`, register) packages the invited follow-up hardening for PR #645's opt-in CPU-miss MoE expert pool (`wip/moe-cpu-overlap/README.md`, `archive/work/pr-645-moe-cpu-miss-pool-r635/RESOLUTION.md`) as three standalone patches cut against r646: `0001` wall-step ABBA auto-policy oracle + startup CPU micro-bench + Dekker wakeup + high-hit-rate stand-down, `0002` graph-capture invalidation + 4-slot per-stream doorbell pool + Dekker host-pool slot eviction fencing, `0003` true GPU fallback on timeout/invalid/overflow via a 16 B VRAM flag + shared lane resolver + fail-closed `mmvq-moe.cu` + `MOE_CPU_MISS_POOL_INJECT_FAULT`.  The series applied cleanly onto r647 (only `moe-expert-cache.cu` changed r646->r647, issue #653's partial-pinned sub-mirror repair, no overlap); no block added, renumbered or retired; no hub header touched; default stays `MOE_CPU_MISS_POOL` **opt-in, OFF**.

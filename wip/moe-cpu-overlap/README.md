@@ -11,6 +11,7 @@ fallback on timeout/fault) into blocks `0001`/`0012`/`0016`; the feature remains
 
 **Implementation status (r642, PR #645, `@zhq445078388`, register):**
 - PR: https://github.com/stew675/llama-cpp-rdna-boosts/pull/645 (integrated, not merged; closed completed).
+- Hardening PR: https://github.com/stew675/llama-cpp-rdna-boosts/pull/657 (integrated, closed completed; release `v20-9c6a37dab-r648`, tree `508e9488310edcfae0b9c97e51d5e534a04b7bef`, derived tip `a2d3e5a0d`).
 - Release: `v20-9c6a37dab-r642`, tree `963235beaf1575c7381f72df42a633e616219c54`, derived tip `66a9fa776`.
 - Blocks: `0001` (new `moe-cpu-pool-plan.h`, `moe-cpu-pool-kernels.h`, `moe-cpu-pool.{h,cu}`,
   `tests/test-moe-cpu-pool.cpp` + CMake), `0012` (`moe-expert-cache.{cu,h}`, `mmvq-moe.cu` wiring),
