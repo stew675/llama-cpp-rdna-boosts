@@ -1,0 +1,122 @@
+From 2be2bb5a9b2d14e7348e98e442c98353dadf8a86 Mon Sep 17 00:00:00 2001
+From: Stew Forster <ci@rdna-boosts.invalid>
+Date: Sat, 26 Dec 2026 10:37:10 -0600
+Subject: [PATCH 15/16] wip/nemochonk-prefill: STEP 6 bit 6 -- close the
+ prefill split after each routed down projection (WIP, default off)
+
+LLAMA_NEMOCHONK_STEP6 bit 6 (64): in ggml_backend_sched_split_graph a prefill routed host-weight down projection (MUL_MAT_ID, K > N, width above the decode band) ends its split so the staging pipeline's free event fires before the tail (weighted reduction, shared expert, next layer attention/GDP) runs; the next down-table fill then overlaps that long tail instead of only the short up split. With the forced boundary a split with no input still opens a new split at the next host-weight op so the next up table does not merge into the tail. Census: 'split-after-down prefetch: 28 down-table split(s) closed after the routed op; graph has 86 splits'. Exact (speculative split-only change): text/logits 0.000000, MTP/rs-depth PASS, KLD PASS. Shipping default 32K 4234.7 -> 4346.4 tok/s (+2.6%), 64K +4.0%, 131K +1.7%; 299K pinned 1207.6 vs 1116.8 baseline (+8.1%), reserve unchanged 3839.92/491.09 MiB, arena 17524.9 MiB > 8225.3 floor.
+---
+ ggml/src/ggml-backend.cpp | 50 +++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 48 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index ea34886c8..121b89a4f 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -2147,6 +2147,8 @@ static int64_t sched_moe_cache_band(ggml_backend_t backend) {
+     return backend->iface.moe_cache_band != NULL ? backend->iface.moe_cache_band(backend) : 8;
+ }
+ 
++static bool sched_split_after_moe_down(void);
++
+ // wip/moe-expert-cache: a second consumer of an expert table this split already stages gets a split of
+ // its own (see the split loop in `ggml_backend_sched_split_graph`).  Fold (r96, PR #186): default on.
+ // `GGML_SCHED_MOE_DUP_SPLIT=0` restores the pre-r96 merged split, for A/B and bisection.
+@@ -2577,6 +2579,10 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+         // Used to keep the gate/up/down (and the GLU between them) of ONE layer in one split - see the
+         // `need_new_split` suppression below.
+         int cur_moe_layer = -1;
++        // WIP STEP 6 bit 6: forced split boundary after a routed host-weight down projection.
++        const bool split_after_down = sched_split_after_moe_down();
++        bool force_split_after = false;
++        int n_down_splits = 0;
+         // A decode-band routed op whose host expert table the backend serves from an identity arena reads that
+         // arena with the raw routing ids, so the scheduler's input_cpy carries nothing and the per-layer split
+         // boundary it forces buys nothing.  Such a weight is left OUT of the split inputs: the op keeps the host
+@@ -2622,17 +2628,32 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+ 
+             GGML_ASSERT(node_backend_id != -1); // all nodes should be assigned by now, this can happen if there is no CPU fallback
+ 
++            // WIP STEP 6 bit 6: remember a routed host-weight down projection (K > N) before its src0 is
++            // replaced by the split's input copy below.  The split is closed after this node.
++            const bool is_down_host_mmid = split_after_down &&
++                    node->op == GGML_OP_MUL_MAT_ID && node->src[0] != NULL && node->src[1] != NULL &&
++                    node_backend_id < sched->n_backends - 1 &&
++                    ggml_backend_sched_is_host_weight(node->src[0]) &&
++                    node->src[0]->ne[0] > node->src[0]->ne[1] &&
++                    node->ne[2] > sched_moe_cache_band(sched->backends[node_backend_id]);
++
+             // check if we should start a new split based on the sources of the current node
+             // this also applies to a split without inputs, e.g. one that follows a split that only writes to a host buffer
+-            bool need_new_split = false;
++            bool need_new_split = force_split_after;
++            const bool forced_split = force_split_after;
++            force_split_after = false;
+             // `split->n_inputs > 0`, NOT upstream's `split_has_nodes`: the host-expert staging below is
+             // only valid for a split that already has an input copy to reuse (see the issue-#129 note
+             // further down), and upstream's broader test starts a new split one node earlier, which
+             // changes which split stages the weights.  Measured: with `split_has_nodes` the
+             // `MOE_EXPERT_CACHE_MIB=0` (streamed) arm of 35B-A3B Q8_0 reads different text from the
+             // arena arm, while r327 -- which has this condition -- reads one text on both.
++            // WIP STEP 6 bit 6: when a forced mid-split boundary leaves a split with no inputs, still
++            // start a new split at the next host-weight op (otherwise it would merge the next up table
++            // into the tail split).
+             int  next_moe_layer = -1;
+-            if (node_backend_id == cur_backend_id && split->n_inputs > 0) {
++            if (node_backend_id == cur_backend_id &&
++                    (split->n_inputs > 0 || (split_after_down && split->i_start < i))) {
+                 for (int j = 0; j < GGML_MAX_SRC; j++) {
+                     struct ggml_tensor * src = node->src[j];
+                     if (src == NULL) {
+@@ -2750,6 +2771,9 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+ 
+             if (node_backend_id != cur_backend_id || need_new_split) {
+                 split->i_end = i;
++                if (forced_split && split->i_end > split->i_start) {
++                    n_down_splits++;
++                }
+                 i_split++;
+                 if (i_split >= sched->splits_capacity) {
+                     int old_cap = sched->splits_capacity;
+@@ -2881,9 +2905,19 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+                     node->src[j] = tensor_id_copy(src_id, cur_backend_id, sched->cur_copy);
+                 }
+             }
++
++            // WIP STEP 6 bit 6: the routed down projection (host weight, K > N, prefill width) ends its
++            // split; the tail starts a new split so the pipeline can reuse the table buffer early.
++            if (is_down_host_mmid) {
++                force_split_after = true;
++            }
+         }
+         split->i_end = graph->n_nodes;
+         sched->n_splits = i_split + 1;
++        if (split_after_down && n_down_splits > 0) {
++            GGML_LOG_INFO("%s: split-after-down prefetch: %d down-table split(s) closed after the routed op; graph has %d splits\n",
++                          __func__, n_down_splits, sched->n_splits);
++        }
+         if (sched->moe_ns_n > 0) {
+             static int logged_ns = -1, logged_splits = -1;
+             if (logged_ns != sched->moe_ns_n || logged_splits != sched->n_splits) {
+@@ -3391,6 +3425,18 @@ static bool ggml_backend_sched_step3_census(void) {
+     return on;
+ }
+ 
++// WIP STEP 6 bit 6 (LLAMA_NEMOCHONK_STEP6 & 64): close a prefill split right after a routed host-weight
++// DOWN projection (K > N) so the staging pipeline's free event for that table fires before the rest of
++// the split (weighted reduction / shared expert / next layer attention/GDP) runs, letting the NEXT
++// down-table fill overlap that long tail instead of only the short up split.  Default off.
++static bool sched_split_after_moe_down(void) {
++    static const bool on = [] {
++        const char * e = getenv("LLAMA_NEMOCHONK_STEP6");
++        return e != nullptr && e[0] != '\0' && (atoi(e) & 64) != 0;
++    }();
++    return on;
++}
++
+ static bool sched_input_gatherable(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split,
+                                    const struct ggml_tensor * input, const struct ggml_tensor * input_cpy);
+ static int64_t sched_stage_min_tokens(ggml_backend_sched_t sched);
+-- 
+2.56.1
+

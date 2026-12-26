@@ -6,8 +6,8 @@ by `scripts/apply-all.sh`.
 - Fork base: `~/llama.cpp` delivery tree commit **`980a905a3`** (`rdna-boosts`, release
   `v20-9c6a37dab-r646`, tree `6cc48f23d5198bdef67a78c743e401f9415978cf`), applied from the delivery base
   commit `9c6a37dab` with `scripts/apply-all.sh` (strict `git am`).
-- WIP branch: `~/llama.cpp` `wip/nemochonk-prefill`, tip **`8a80aefdb`** (tree
-  **`1f6e658b56f9e9b776c592fb9bc8e841acd0197a`**), re-cut on the r646 delivery tree (the earlier r637
+- WIP branch: `~/llama.cpp` `wip/nemochonk-prefill`, tip **`c518b5df4`** (tree
+  **`fed0b7db6abec1c95a9ce048c09abc5ff09dcee0`**), re-cut on the r646 delivery tree (the earlier r637
   cut was `795825b6c..1f6f8988e`, preserved here as `nemochonk-prefill-step1-6-r637-net.patch`):
   - `c7395fa99` — STEP 1A/1B sparse top-k prefill (switch `LLAMA_NEMOCHONK_SPARSE_TOPK`, default 0)
   - `46aaca953` — STEP 2 filtered/streamed indexer + exact top-k (switch `LLAMA_NEMOCHONK_INDEXER_TOPK`, default 0)
@@ -22,6 +22,9 @@ by `scripts/apply-all.sh`.
   - `24db37467` — STEP 6 bit 2 GDN front 128-thread fold (`LLAMA_NEMOCHONK_STEP6` bit 2 = 4): `nc_gdn_front_kernel` runs a 128-thread block for the 128-column row (same reduction order, bit-identical); census `STEP6_CENSUS=1` prints `gdn_front_b128 ... nthreads=128`; 32K front kernel 396.1 -> 316.9 ms (-20.0 %)
   - `d096ecce0` — STEP 6 bit 3 prefill hc read/write + RMS_NORM + BF16 src1 fusion (`LLAMA_NEMOCHONK_STEP6` bit 3 = 8): `nmx_hc_read_norm_prefill_f32` fuses the tiny-K hyper-connection read (and the write in front of it) + RESHAPE + RMS_NORM + MUL, writes the norm F32 output and its RNE BF16 copy into `bf16_src1_cache` so the following BF16 GEMMs skip the converter; default off, prefill `nrows >= 64` only; census `STEP6_CENSUS=1` prints `NEMOCHONK_STEP6_PREFILL_NORM write_read_norm=72 read_norm=29 bf16_writes=101`; bit-identical (8K/32K logits 0.000000), 32K profile kernel 7822.7 -> 7584.6 ms (-3.04 %), shipping-default 32K median 3981.5 -> 4092.6 tok/s (+2.79 %)
   - `8a80aefdb` — derived causal kq mask for the sparse direct path (`LLAMA_NEMOCHONK_DERIVED_MASK=1`, default 0; with `SPARSE_TOPK=3` + `INDEXER_TOPK=1`): replaces the packed `[n_kv, n_tokens]` kq mask with the delivery derived visibility state (`cell_pos`/`tok_lo`/`tok_hi`) for the indexer top-k (new optional derived sources + detach API), the sparse union/membership builder and flash attention (membership preferred over derived dense); the packed mask has no consumers and is never allocated/filled/copied/read; adds a 2 % CUDA host compute-buffer margin under the same switch so n_kv-growing host inputs do not reallocate the pinned buffer each ubatch. Exact: pinned 8K sha `77e8cc853f26`, prod 8K `c9756d944848`, 8K/32K logits `0.000000`, KLD `0.000570 / 98.968 %` PASS; 299K pinned prompt eval 1116.8 -> 1214.2 tok/s (+8.7 %) and ROCm0/host compute reserve 8995.39/5168.25 -> 3839.92/491.09 MiB; shipping default 32K median 4101.7 -> 4205.0 (+2.52 %), 64K +3.18 %, 131K +4.74 %; census `sparse FA census ... mask=0.0 MiB derived=1`
+  - `5cb37f5e4` — STEP 6 bits 4+5 (`LLAMA_NEMOCHONK_STEP6` bit 4 = 16, bit 5 = 32): the derived-mask indexer filter bounds its 64-key K loop per 8-token block (`cell_pos` vs block `[lo_min, hi_max]`; a tile with no visible key skips K load/dequant/dot, barrier folded into the next tile decision), and dequantises the indexer K cache once per op call into a `half2` scratch used by the sample/filter kernels instead of re-dequantising per block; exact; census `filter_opt ktile_bound=1 k_tile_skipped=68864/135168 (50.9 %) k_half_predequant=1`; 32K filter kernel 653.7 -> 587.9 ms (-65.8 ms)
+  - `2be2bb5a9` — STEP 6 bit 6 (`64`) split-after-down staging prefetch in `ggml_backend_sched_split_graph`: a prefill routed host-weight down projection (MUL_MAT_ID, K > N) closes its split right after the op so the pipeline's free event fires before the long tail (weighted reduction/shared expert/next attention/GDP) and the next down-table fill overlaps that tail with the existing 2 buffers (no arena change); census `split-after-down prefetch: 28 down-table split(s) closed ... graph has 86 splits`; exact; shipping default 32K `STEP6=63 -> 127` 4224.5 -> 4346.4 tok/s (+2.9 %), 64K +3.4 %, 131K +1.6 %
+  - `c518b5df4` — STEP 6 bit 7 (`128`) one-warp narrow `rms_norm_f32<32,4,false>` on RDNA4 for `ncols <= 128` (same reduction tree, bit-identical); NemoChonk GDP post-norm is 64-wide and was launching 256-thread blocks; 32K `rms_norm_f32` family 107.7 -> 27.7 ms (-80.0 ms); exact (0.000000 logits, text/KLD/MTP/rs-depth PASS)
 - The rebased STEP 1 commit needed one semantic merge in `fattn-mma-f16.cuh` for r644's per-sequence
   derived mask (`derived.for_sequence(...)` + the packed-block argument); `derived_seq` and STEP 1B's
   `membership_tile` are both kept and `derived_seq` is passed to every `process_tile` call.
@@ -47,16 +50,19 @@ Files:
 - `nemochonk-prefill-step1-5-net.patch` — combined net diff `795825b6c..b6a8609e1` (r637 base, historical).
 - `nemochonk-prefill-step1-5c-net.patch` — combined net diff `795825b6c..318b72de4` (r637 base, historical).
 - `nemochonk-prefill-step1-6-r637-net.patch` — combined net diff `795825b6c..1f6f8988e` (r637 base, historical).
-- `nemochonk-prefill-step1-6-net.patch` — combined net diff `980a905a3..8a80aefdb` (r646 base, current).
+- `0014-step6-filter-bound-predequant.patch` — STEP 6 bits 4+5 indexer filter K-tile bound + K half2 pre-dequant (`git format-patch`, commit `5cb37f5e4`).
+- `0015-step6-split-after-down.patch` — STEP 6 bit 6 split-after-down staging prefetch (`git format-patch`, commit `2be2bb5a9`).
+- `0016-step6-narrow-rmsn4.patch` — STEP 6 bit 7 narrow RDNA4 rms_norm (`git format-patch`, commit `c518b5df4`).
+- `nemochonk-prefill-step1-6-net.patch` — combined net diff `980a905a3..c518b5df4` (r646 base, current).
 
-Apply on a clean checkout at `980a905a3` with `git am` on `0001`-`0013` (or `git apply` for the current
+Apply on a clean checkout at `980a905a3` with `git am` on `0001`-`0016` (or `git apply` for the current
 net diff).  All switches remain default-off; the delivery default is unchanged.  `0001`-`0011` were
-verified to reproduce `db4574c98ab8b6db8a651c228ff0b2e2945f186a`; `0012` is the next commit (`d096ecce0`)
-and `0013` is the current tip (`8a80aefdb`, tree `1f6e658b56f9e9b776c592fb9bc8e841acd0197a`).  The
-recommended WIP configuration is
+verified to reproduce `db4574c98ab8b6db8a651c228ff0b2e2945f186a`; `0012` is `d096ecce0`, `0013` is
+`8a80aefdb`, `0014`-`0016` are `5cb37f5e4` -> `2be2bb5a9` -> `c518b5df4` (current tip, tree
+`fed0b7db6abec1c95a9ce048c09abc5ff09dcee0`).  The recommended WIP configuration is
 `LLAMA_NEMOCHONK_SPARSE_TOPK=3 LLAMA_NEMOCHONK_INDEXER_TOPK=1 LLAMA_NEMOCHONK_STEP3=3
-LLAMA_NEMOCHONK_MXFP4_EXPERT=3 LLAMA_NEMOCHONK_STEP5=5 LLAMA_NEMOCHONK_STEP6=15
-LLAMA_NEMOCHONK_DERIVED_MASK=1`.  Shipping-default medians with the derived mask: 32K **4205.0 tok/s**
-vs 4101.7 without (+2.52 %), 64K **3737.0** vs 3621.8 (+3.18 %), 131K **3103.7** vs 2963.3 (+4.74 %);
-pinned 299K **1214.2** vs 1116.8 tok/s (+8.7 %).  Pinned 8K anchor is `sha=77e8cc853f26`,
-production-default 8K is `sha=c9756d944848`.
+LLAMA_NEMOCHONK_MXFP4_EXPERT=3 LLAMA_NEMOCHONK_STEP5=5 LLAMA_NEMOCHONK_STEP6=255
+LLAMA_NEMOCHONK_DERIVED_MASK=1` (bits 0-7).  Shipping-default 32K with the final set: **4387.7 tok/s**
+(+4.3 % vs §18 4205.0); 64K/131K measured for the bit 6 change 3855.1 (+3.4 %) / 3153.2 (+1.6 %);
+pinned 299K **1207.6** vs 1116.8 tok/s (+8.1 %); reserve 3839.92 + 491.09 MiB, arena 17524.9 MiB > floor.
+Pinned 8K anchor is `sha=77e8cc853f26`, production-default 8K is `sha=c9756d944848`.

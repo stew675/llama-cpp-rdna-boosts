@@ -90,10 +90,95 @@ index 576a2608a..96bb0c804 100644
      // In short these operations are replacements for the original residual connection (x = transformer(x) + x)
      // using a richer representation through streams.
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
-index 715a671c0..ea34886c8 100644
+index 715a671c0..121b89a4f 100644
 --- a/ggml/src/ggml-backend.cpp
 +++ b/ggml/src/ggml-backend.cpp
-@@ -3365,6 +3365,32 @@ static constexpr int64_t SCHED_STAGE_CAPTURE_SAFE_TOKENS = 32;
+@@ -2147,6 +2147,8 @@ static int64_t sched_moe_cache_band(ggml_backend_t backend) {
+     return backend->iface.moe_cache_band != NULL ? backend->iface.moe_cache_band(backend) : 8;
+ }
+ 
++static bool sched_split_after_moe_down(void);
++
+ // wip/moe-expert-cache: a second consumer of an expert table this split already stages gets a split of
+ // its own (see the split loop in `ggml_backend_sched_split_graph`).  Fold (r96, PR #186): default on.
+ // `GGML_SCHED_MOE_DUP_SPLIT=0` restores the pre-r96 merged split, for A/B and bisection.
+@@ -2577,6 +2579,10 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+         // Used to keep the gate/up/down (and the GLU between them) of ONE layer in one split - see the
+         // `need_new_split` suppression below.
+         int cur_moe_layer = -1;
++        // WIP STEP 6 bit 6: forced split boundary after a routed host-weight down projection.
++        const bool split_after_down = sched_split_after_moe_down();
++        bool force_split_after = false;
++        int n_down_splits = 0;
+         // A decode-band routed op whose host expert table the backend serves from an identity arena reads that
+         // arena with the raw routing ids, so the scheduler's input_cpy carries nothing and the per-layer split
+         // boundary it forces buys nothing.  Such a weight is left OUT of the split inputs: the op keeps the host
+@@ -2622,17 +2628,32 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+ 
+             GGML_ASSERT(node_backend_id != -1); // all nodes should be assigned by now, this can happen if there is no CPU fallback
+ 
++            // WIP STEP 6 bit 6: remember a routed host-weight down projection (K > N) before its src0 is
++            // replaced by the split's input copy below.  The split is closed after this node.
++            const bool is_down_host_mmid = split_after_down &&
++                    node->op == GGML_OP_MUL_MAT_ID && node->src[0] != NULL && node->src[1] != NULL &&
++                    node_backend_id < sched->n_backends - 1 &&
++                    ggml_backend_sched_is_host_weight(node->src[0]) &&
++                    node->src[0]->ne[0] > node->src[0]->ne[1] &&
++                    node->ne[2] > sched_moe_cache_band(sched->backends[node_backend_id]);
++
+             // check if we should start a new split based on the sources of the current node
+             // this also applies to a split without inputs, e.g. one that follows a split that only writes to a host buffer
+-            bool need_new_split = false;
++            bool need_new_split = force_split_after;
++            const bool forced_split = force_split_after;
++            force_split_after = false;
+             // `split->n_inputs > 0`, NOT upstream's `split_has_nodes`: the host-expert staging below is
+             // only valid for a split that already has an input copy to reuse (see the issue-#129 note
+             // further down), and upstream's broader test starts a new split one node earlier, which
+             // changes which split stages the weights.  Measured: with `split_has_nodes` the
+             // `MOE_EXPERT_CACHE_MIB=0` (streamed) arm of 35B-A3B Q8_0 reads different text from the
+             // arena arm, while r327 -- which has this condition -- reads one text on both.
++            // WIP STEP 6 bit 6: when a forced mid-split boundary leaves a split with no inputs, still
++            // start a new split at the next host-weight op (otherwise it would merge the next up table
++            // into the tail split).
+             int  next_moe_layer = -1;
+-            if (node_backend_id == cur_backend_id && split->n_inputs > 0) {
++            if (node_backend_id == cur_backend_id &&
++                    (split->n_inputs > 0 || (split_after_down && split->i_start < i))) {
+                 for (int j = 0; j < GGML_MAX_SRC; j++) {
+                     struct ggml_tensor * src = node->src[j];
+                     if (src == NULL) {
+@@ -2750,6 +2771,9 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+ 
+             if (node_backend_id != cur_backend_id || need_new_split) {
+                 split->i_end = i;
++                if (forced_split && split->i_end > split->i_start) {
++                    n_down_splits++;
++                }
+                 i_split++;
+                 if (i_split >= sched->splits_capacity) {
+                     int old_cap = sched->splits_capacity;
+@@ -2881,9 +2905,19 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+                     node->src[j] = tensor_id_copy(src_id, cur_backend_id, sched->cur_copy);
+                 }
+             }
++
++            // WIP STEP 6 bit 6: the routed down projection (host weight, K > N, prefill width) ends its
++            // split; the tail starts a new split so the pipeline can reuse the table buffer early.
++            if (is_down_host_mmid) {
++                force_split_after = true;
++            }
+         }
+         split->i_end = graph->n_nodes;
+         sched->n_splits = i_split + 1;
++        if (split_after_down && n_down_splits > 0) {
++            GGML_LOG_INFO("%s: split-after-down prefetch: %d down-table split(s) closed after the routed op; graph has %d splits\n",
++                          __func__, n_down_splits, sched->n_splits);
++        }
+         if (sched->moe_ns_n > 0) {
+             static int logged_ns = -1, logged_splits = -1;
+             if (logged_ns != sched->moe_ns_n || logged_splits != sched->n_splits) {
+@@ -3365,6 +3399,44 @@ static constexpr int64_t SCHED_STAGE_CAPTURE_SAFE_TOKENS = 32;
  static bool sched_stage_is_host_weight(const struct ggml_tensor * input);
  static bool sched_stage_exposure_decides(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split,
                                           ggml_backend_t backend);
@@ -123,10 +208,22 @@ index 715a671c0..ea34886c8 100644
 +    return on;
 +}
 +
++// WIP STEP 6 bit 6 (LLAMA_NEMOCHONK_STEP6 & 64): close a prefill split right after a routed host-weight
++// DOWN projection (K > N) so the staging pipeline's free event for that table fires before the rest of
++// the split (weighted reduction / shared expert / next layer attention/GDP) runs, letting the NEXT
++// down-table fill overlap that long tail instead of only the short up split.  Default off.
++static bool sched_split_after_moe_down(void) {
++    static const bool on = [] {
++        const char * e = getenv("LLAMA_NEMOCHONK_STEP6");
++        return e != nullptr && e[0] != '\0' && (atoi(e) & 64) != 0;
++    }();
++    return on;
++}
++
  static bool sched_input_gatherable(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split,
                                     const struct ggml_tensor * input, const struct ggml_tensor * input_cpy);
  static int64_t sched_stage_min_tokens(ggml_backend_sched_t sched);
-@@ -4008,7 +4034,8 @@ static bool sched_stage_exposure_decides(ggml_backend_sched_t sched, struct ggml
+@@ -4008,7 +4080,8 @@ static bool sched_stage_exposure_decides(ggml_backend_sched_t sched, struct ggml
      if (tok <= 0 || host_bytes <= covered) {
          return false;   // fully resident (or nothing to read): the gather fetches nothing
      }
@@ -136,7 +233,7 @@ index 715a671c0..ea34886c8 100644
          return false;   // the first wide ubatch has nothing to overlap the fill with: gather this one
      }
      const double exposed = (double) (host_bytes - covered);
-@@ -4057,6 +4084,16 @@ static bool sched_stage_exposure_decides(ggml_backend_sched_t sched, struct ggml
+@@ -4057,6 +4130,16 @@ static bool sched_stage_exposure_decides(ggml_backend_sched_t sched, struct ggml
      //                         and the form-calibrated exposure decides.
      const bool stage = measured ? (ratio <= fill_ratio && (ratio <= 1.0 || us_per_tok >= thr_form))
                                  : (us_per_tok >= thr_form);
@@ -153,7 +250,7 @@ index 715a671c0..ea34886c8 100644
      // The decision is INFO, not gated on `GGML_SCHED_STAGE_SELECT_DEBUG` (issue #388: the reporter's first run
      // could not read it because the line needed the debug variable, and a transport decision nobody can see is
      // not auditable).  One line per wide graph, capped so a long prefill cannot flood the log.
-@@ -4691,6 +4728,32 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+@@ -4691,6 +4774,32 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
                      // full-tensor expert copy below is skipped for this input.
                      return false;
                  }
@@ -186,7 +283,7 @@ index 715a671c0..ea34886c8 100644
              }
  
              // wip/apu-expert-gtt P5: PREFILL STREAMING.  The backend's own store may already hold some of these
-@@ -5096,6 +5159,40 @@ static void ggml_backend_sched_pipe_begin(ggml_backend_sched_t sched) {
+@@ -5096,6 +5205,40 @@ static void ggml_backend_sched_pipe_begin(ggml_backend_sched_t sched) {
                  }
              }
          }
@@ -1665,10 +1762,10 @@ index acd7f41bd..e16de34c5 100644
          case GGML_OP_CUSTOM:
 diff --git a/ggml/src/ggml-cuda/lightning-indexer-topk.cu b/ggml/src/ggml-cuda/lightning-indexer-topk.cu
 new file mode 100644
-index 000000000..7db0983aa
+index 000000000..ed70ade68
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/lightning-indexer-topk.cu
-@@ -0,0 +1,1145 @@
+@@ -0,0 +1,1296 @@
 +#include "common-launch.cuh"
 +#include "common-arch.cuh"
 +#include "common-context.cuh"
@@ -1765,6 +1862,27 @@ index 000000000..7db0983aa
 +    }
 +}
 +
++// WIP STEP 6 bit 5 (LLAMA_NEMOCHONK_STEP6 & 32): dequantise the indexer K cache once per op call
++// into a dense half2 scratch (row stride LI_TOPK_EMBD_H2) so the sample/filter kernels load K as a
++// plain half2 copy instead of re-running the quantised dequant per 8-token query block.
++template <ggml_type TYPE_K>
++static __global__ void li_topk_predequant_kernel(
++        const char * __restrict__ K,
++        half2 * __restrict__ K_half,
++        int n_kv, size_t nbk2, size_t nbk3, int stream) {
++    const int warp = threadIdx.x >> 5;
++    const int lane = threadIdx.x & 31;
++    const int i_kv = blockIdx.x * LI_TOPK_WARPS + warp;
++    if (i_kv >= n_kv) {
++        return;
++    }
++    half2 lo, hi;
++    li_load_k_half2<TYPE_K>((const char *) K + (size_t) i_kv * nbk2 + (size_t) stream * nbk3, lane, lo, hi);
++    half2 * dst = K_half + (size_t) i_kv * LI_TOPK_EMBD_H2;
++    dst[2*lane + 0] = lo;
++    dst[2*lane + 1] = hi;
++}
++
 +// WIP NemoChonk derived kq mask: visibility of key i_kv for a query token whose derived window is
 +// [lo, hi] (cell_pos == INT32_MIN marks an empty/foreign cell).  Matches the packed F16 mask value
 +// (0.0f finite / -INFINITY masked) without materialising the [n_kv, n_tokens] mask.
@@ -1834,6 +1952,7 @@ index 000000000..7db0983aa
 +static __global__ void li_topk_sample_kernel(
 +        const float * __restrict__ Q,
 +        const char  * __restrict__ K,
++        const half2 * __restrict__ K_half,
 +        const float * __restrict__ W,
 +        const half  * __restrict__ M,
 +        const int   * __restrict__ CP,
@@ -1894,7 +2013,13 @@ index 000000000..7db0983aa
 +            if (p < n_samp) {
 +                const int i_kv = li_topk_sample_key(p, sample_stride, n_kv);
 +                if (i_kv >= 0) {
-+                    li_load_k_half2<TYPE_K>((const char *) K + (size_t)i_kv*nbk2 + (size_t)stream*nbk3, c4, lo, hi);
++                    if (K_half != nullptr) {
++                        const half2 * kh = K_half + (size_t)i_kv * LI_TOPK_EMBD_H2;
++                        lo = kh[2*c4 + 0];
++                        hi = kh[2*c4 + 1];
++                    } else {
++                        li_load_k_half2<TYPE_K>((const char *) K + (size_t)i_kv*nbk2 + (size_t)stream*nbk3, c4, lo, hi);
++                    }
 +                }
 +            }
 +            k_shared[qp][2*c4 + 0] = lo;
@@ -1992,6 +2117,7 @@ index 000000000..7db0983aa
 +static __global__ void li_topk_filter_kernel(
 +        const float * __restrict__ Q,
 +        const char  * __restrict__ K,
++        const half2 * __restrict__ K_half,
 +        const float * __restrict__ W,
 +        const half  * __restrict__ M,
 +        const int   * __restrict__ CP,
@@ -2002,7 +2128,9 @@ index 000000000..7db0983aa
 +        int   * __restrict__ cand_idx,
 +        int   * __restrict__ row_count,
 +        int   * __restrict__ row_flag,
-+        int mask_skip, unsigned long long * __restrict__ mask_skip_counter,
++        int mask_skip, int ktile_bound,
++        unsigned long long * __restrict__ mask_skip_counter,
++        unsigned long long * __restrict__ block_skip_counter,
 +        int n_batch, int n_kv, int top_k, int cap, int cap_cols,
 +        int t0, int nt, int stream, int nem3,
 +        size_t nbq1, size_t nbq2, size_t nbq3,
@@ -2017,6 +2145,9 @@ index 000000000..7db0983aa
 +    __shared__ float2 q_shared[LI_TOPK_TOKENS][LI_TOPK_HEAD][LI_TOPK_EMBD_H2];
 +    __shared__ float  w_shared[LI_TOPK_TOKENS][LI_TOPK_HEAD];
 +    __shared__ half2  k_shared[LI_TOPK_KV_TILE][LI_TOPK_EMBD_H2 + 1];
++    __shared__ int    s_tile_need[2];
++    __shared__ int    s_lo_min;
++    __shared__ int    s_hi_max;
 +
 +    for (int i = tid; i < LI_TOPK_TOKENS * LI_TOPK_HEAD * (LI_TOPK_EMBD/4); i += LI_TOPK_THREADS) {
 +        const int r  = i / (LI_TOPK_HEAD * (LI_TOPK_EMBD/4));
@@ -2037,6 +2168,24 @@ index 000000000..7db0983aa
 +        w_shared[r][h] = gt < n_batch ?
 +            ((const float *) ((const char *) W + (size_t)gt*nbw1 + (size_t)stream*nbw3))[h] : 0.0f;
 +    }
++    if (tid == 0) {
++        int lmin = INT_MAX;
++        int hmax = INT_MIN;
++        if (ktile_bound) {
++            for (int r = 0; r < LI_TOPK_TOKENS; ++r) {
++                const int rr = row_base + r;
++                const int g = t0 + rr;
++                if (rr < nt && g < n_batch) {
++                    const int lo = LO[g];
++                    const int hi = HI[g];
++                    if (lo < lmin) lmin = lo;
++                    if (hi > hmax) hmax = hi;
++                }
++            }
++        }
++        s_lo_min = lmin;
++        s_hi_max = hmax;
++    }
 +    __syncthreads();
 +
 +    const int row = row_base + warp;
@@ -2046,6 +2195,8 @@ index 000000000..7db0983aa
 +    const int * cp_row = valid ? CP : nullptr;
 +    const int lo_vis = (valid && LO) ? LO[gt] : 0;
 +    const int hi_vis = (valid && HI) ? HI[gt] : 0;
++    const int lo_min = s_lo_min;
++    const int hi_max = s_hi_max;
 +    const uint32_t thr = valid ? thr_key[row] : li_topk_ordered(-INFINITY);
 +    const bool thr_is_neginf = valid && (thr == li_topk_ordered(-INFINITY));
 +    const float2 * q_row = &q_shared[warp][0][0];
@@ -2053,7 +2204,38 @@ index 000000000..7db0983aa
 +    int cnt = 0;
 +    unsigned long long skipped_local = 0;
 +
-+    for (int start_kv = 0; start_kv < n_kv; start_kv += LI_TOPK_KV_TILE) {
++    for (int start_kv = 0, tile_iter = 0; start_kv < n_kv; start_kv += LI_TOPK_KV_TILE, ++tile_iter) {
++        if (ktile_bound) {
++            const int slot = tile_iter & 1;
++            if (tid < 32) {
++                int need = 0;
++                const int i_kv0 = start_kv + lane;
++                const int i_kv1 = i_kv0 + 32;
++                if (i_kv0 < n_kv) {
++                    const int p = CP[i_kv0];
++                    if (p != INT32_MIN && p >= lo_min && p <= hi_max) need = 1;
++                }
++                if (i_kv1 < n_kv) {
++                    const int p = CP[i_kv1];
++                    if (p != INT32_MIN && p >= lo_min && p <= hi_max) need = 1;
++                }
++                const int any = ggml_cuda_any(need);
++                if (tid == 0) {
++                    s_tile_need[slot] = any;
++                }
++            }
++            __syncthreads();
++            if (!s_tile_need[slot]) {
++                if (valid && lane == 0) {
++                    const int tile_keys = (n_kv - start_kv < LI_TOPK_KV_TILE) ? (n_kv - start_kv) : LI_TOPK_KV_TILE;
++                    skipped_local += (unsigned long long) tile_keys;
++                }
++                if (tid == 0 && block_skip_counter != nullptr) {
++                    atomicAdd(block_skip_counter, 1ULL);
++                }
++                continue;
++            }
++        }
 +        for (int i = tid; i < LI_TOPK_KV_TILE * (LI_TOPK_EMBD/4); i += LI_TOPK_THREADS) {
 +            const int rk = i / (LI_TOPK_EMBD/4);
 +            const int c4 = i % (LI_TOPK_EMBD/4);
@@ -2061,7 +2243,13 @@ index 000000000..7db0983aa
 +            half2 lo = make_half2(0.0f, 0.0f);
 +            half2 hi = lo;
 +            if (i_kv < n_kv) {
-+                li_load_k_half2<TYPE_K>((const char *) K + (size_t)i_kv*nbk2 + (size_t)stream*nbk3, c4, lo, hi);
++                if (K_half != nullptr) {
++                    const half2 * kh = K_half + (size_t)i_kv * LI_TOPK_EMBD_H2;
++                    lo = kh[2*c4 + 0];
++                    hi = kh[2*c4 + 1];
++                } else {
++                    li_load_k_half2<TYPE_K>((const char *) K + (size_t)i_kv*nbk2 + (size_t)stream*nbk3, c4, lo, hi);
++                }
 +            }
 +            k_shared[rk][2*c4 + 0] = lo;
 +            k_shared[rk][2*c4 + 1] = hi;
@@ -2149,7 +2337,9 @@ index 000000000..7db0983aa
 +                }
 +            }
 +        }
-+        __syncthreads();
++        if (!ktile_bound) {
++            __syncthreads();
++        }
 +    }
 +
 +    if (valid && lane == 0 && mask_skip_counter != nullptr && skipped_local > 0) {
@@ -2441,6 +2631,25 @@ index 000000000..7db0983aa
 +    return v;
 +}
 +
++// WIP STEP 6 bit 4 (16): block-level K-tile bound from the derived visibility window (no K load or
++// dot for a tile no token of the block can see).  Requires the derived mask sources.
++static bool li_topk_ktile_bound_enabled() {
++    static const bool v = [] {
++        const char * e = getenv("LLAMA_NEMOCHONK_STEP6");
++        return e != nullptr && e[0] != '\0' && (atoi(e) & 16) != 0;
++    }();
++    return v;
++}
++
++// WIP STEP 6 bit 5 (32): dequantise K once per call into a half2 scratch for sample/filter.
++static bool li_topk_predequant_enabled() {
++    static const bool v = [] {
++        const char * e = getenv("LLAMA_NEMOCHONK_STEP6");
++        return e != nullptr && e[0] != '\0' && (atoi(e) & 32) != 0;
++    }();
++    return v;
++}
++
 +struct li_topk_stats {
 +    int64_t rows = 0;
 +    int64_t cand_sum = 0;
@@ -2452,6 +2661,10 @@ index 000000000..7db0983aa
 +    int64_t special = 0;
 +    int64_t forced = 0;
 +    unsigned long long mask_skipped = 0;
++    unsigned long long ktile_skipped = 0;
++    unsigned long long ktile_total = 0;
++    int ktile_bound = 0;
++    int k_half_predequant = 0;
 +};
 +
 +static void li_topk_census_report(
@@ -2514,6 +2727,11 @@ index 000000000..7db0983aa
 +            (long long)(st ? st->forced : 0),
 +            full_mib, red_mib, full_mib - red_mib,
 +            skipped_pairs, skip_pct);
++    if (st != nullptr && (st->ktile_bound || st->k_half_predequant)) {
++        const double tile_pct = st->ktile_total > 0 ? 100.0 * double(st->ktile_skipped) / double(st->ktile_total) : 0.0;
++        GGML_LOG_INFO("indexer-topk census: filter_opt ktile_bound=%d k_tile_skipped=%llu/%llu (%.1f%% of block k-tiles) k_half_predequant=%d\n",
++                st->ktile_bound, st->ktile_skipped, st->ktile_total, tile_pct, st->k_half_predequant);
++    }
 +    (void) dst;
 +}
 +
@@ -2562,6 +2780,8 @@ index 000000000..7db0983aa
 +    const bool force_fallback = li_topk_force_fallback();
 +    const bool census = li_topk_env_census() != nullptr;
 +    const bool mask_skip = li_topk_mask_skip_enabled();
++    const bool ktile_bound = derived && li_topk_ktile_bound_enabled();
++    const bool k_half_predequant = derived && li_topk_predequant_enabled() && (TYPE_K != GGML_TYPE_F16);
 +
 +    ggml_cuda_pool_alloc<float>    sample_scores_alloc(pool, (size_t)max_rows * n_samp);
 +    ggml_cuda_pool_alloc<int>      sample_idx_alloc(pool, (size_t)max_rows * r);
@@ -2572,6 +2792,11 @@ index 000000000..7db0983aa
 +    ggml_cuda_pool_alloc<int>      row_count_alloc(pool, max_rows);
 +    ggml_cuda_pool_alloc<int>      row_flag_alloc(pool, max_rows);
 +    ggml_cuda_pool_alloc<unsigned long long> mask_skip_alloc(pool, 1);
++    ggml_cuda_pool_alloc<unsigned long long> ktile_skip_alloc(pool, 1);
++    ggml_cuda_pool_alloc<half2> k_half_alloc(pool);
++    if (k_half_predequant) {
++        k_half_alloc.alloc((size_t) n_kv * LI_TOPK_EMBD_H2);
++    }
 +
 +    float    * sample_scores = sample_scores_alloc.get();
 +    int      * sample_idx    = sample_idx_alloc.get();
@@ -2582,8 +2807,13 @@ index 000000000..7db0983aa
 +    int      * row_count     = row_count_alloc.get();
 +    int      * row_flag      = row_flag_alloc.get();
 +    unsigned long long * mask_skip_counter = census ? mask_skip_alloc.get() : nullptr;
++    unsigned long long * ktile_skip_counter = (census && ktile_bound) ? ktile_skip_alloc.get() : nullptr;
++    half2 * k_half = k_half_predequant ? k_half_alloc.get() : nullptr;
 +    if (census) {
 +        CUDA_CHECK(cudaMemsetAsync(mask_skip_counter, 0, sizeof(unsigned long long), stream));
++        if (ktile_skip_counter != nullptr) {
++            CUDA_CHECK(cudaMemsetAsync(ktile_skip_counter, 0, sizeof(unsigned long long), stream));
++        }
 +    }
 +
 +    const float * q_d = (const float *) q->data;
@@ -2598,15 +2828,28 @@ index 000000000..7db0983aa
 +    int         * dst_d = (int *) dst->data;
 +
 +    li_topk_stats stats;
++    stats.ktile_bound = ktile_bound ? 1 : 0;
++    stats.k_half_predequant = k_half_predequant ? 1 : 0;
++
++    if (k_half_predequant) {
++        const dim3 tgrid_pdq((n_kv + LI_TOPK_WARPS - 1) / LI_TOPK_WARPS, 1, 1);
++        li_topk_predequant_kernel<TYPE_K><<<tgrid_pdq, 256, 0, stream>>>(
++                k_d, k_half, n_kv, k->nb[2], k->nb[3], 0);
++        CUDA_CHECK(cudaGetLastError());
++    }
 +
 +    for (int s = 0; s < n_stream; ++s) {
 +        for (int t0 = 0; t0 < n_batch; t0 += chunk_t) {
 +            const int nt = std::min(chunk_t, n_batch - t0);
 +            const dim3 tgrid((nt + LI_TOPK_TOKENS - 1) / LI_TOPK_TOKENS, 1, 1);
++            if (ktile_bound) {
++                stats.ktile_total += (unsigned long long) ((nt + LI_TOPK_TOKENS - 1) / LI_TOPK_TOKENS) *
++                                     (unsigned long long) ((n_kv + LI_TOPK_KV_TILE - 1) / LI_TOPK_KV_TILE);
++            }
 +
 +            if (!force_fallback) {
 +                li_topk_sample_kernel<TYPE_K><<<tgrid, dim3(32, LI_TOPK_WARPS), 0, stream>>>(
-+                        q_d, k_d, w_d, m_d, cp_d, lo_d, hi_d, sample_scores,
++                        q_d, k_d, k_half, w_d, m_d, cp_d, lo_d, hi_d, sample_scores,
 +                        n_batch, n_kv, n_samp, S, t0, nt, s, nem3,
 +                        q->nb[1], q->nb[2], q->nb[3],
 +                        k->nb[2], k->nb[3],
@@ -2623,8 +2866,8 @@ index 000000000..7db0983aa
 +                CUDA_CHECK(cudaGetLastError());
 +
 +                li_topk_filter_kernel<TYPE_K><<<tgrid, dim3(32, LI_TOPK_WARPS), 0, stream>>>(
-+                        q_d, k_d, w_d, m_d, cp_d, lo_d, hi_d, thr_key, cand_scores, cand_idx, row_count, row_flag,
-+                        mask_skip ? 1 : 0, mask_skip_counter,
++                        q_d, k_d, k_half, w_d, m_d, cp_d, lo_d, hi_d, thr_key, cand_scores, cand_idx, row_count, row_flag,
++                        mask_skip ? 1 : 0, ktile_bound ? 1 : 0, mask_skip_counter, ktile_skip_counter,
 +                        n_batch, n_kv, top_k, cap, cap_cols, t0, nt, s, nem3,
 +                        q->nb[1], q->nb[2], q->nb[3],
 +                        k->nb[2], k->nb[3],
@@ -2704,6 +2947,11 @@ index 000000000..7db0983aa
 +        unsigned long long h_skip = 0;
 +        CUDA_CHECK(cudaMemcpy(&h_skip, mask_skip_counter, sizeof(h_skip), cudaMemcpyDeviceToHost));
 +        stats.mask_skipped = h_skip;
++        if (ktile_skip_counter != nullptr) {
++            unsigned long long h_ktile = 0;
++            CUDA_CHECK(cudaMemcpy(&h_ktile, ktile_skip_counter, sizeof(h_ktile), cudaMemcpyDeviceToHost));
++            stats.ktile_skipped = h_ktile;
++        }
 +    }
 +
 +    li_topk_census_report(dst, n_kv, n_batch, n_stream, top_k, n_samp, S, r, cap, cap_cols,
@@ -3793,7 +4041,7 @@ index ec9482f57..76f88707a 100644
      if (use_compact_routed) {
          const int max_descriptors = (args.ncols_dst + J - 1) / J + n_experts_ids;
 diff --git a/ggml/src/ggml-cuda/norm.cu b/ggml/src/ggml-cuda/norm.cu
-index 868e7226f..ba0dce539 100644
+index 868e7226f..65b058a7c 100644
 --- a/ggml/src/ggml-cuda/norm.cu
 +++ b/ggml/src/ggml-cuda/norm.cu
 @@ -12,6 +12,7 @@
@@ -3804,7 +4052,66 @@ index 868e7226f..ba0dce539 100644
  #include <set>
  #include <string>
  #include "common-rdna-host.cuh"
-@@ -2193,6 +2194,272 @@ int ggml_cuda_hc_read_norm_q8_1_try_fuse(ggml_backend_cuda_context & ctx, const
+@@ -348,13 +349,13 @@ static __global__ void __launch_bounds__(block_size, 1) rms_norm_f32(const T *
+                     }
+                 }
+             }
+-#if defined(RDNA2)
++#if defined(RDNA2) || defined(RDNA4)
+             else if constexpr (vpt > 1) {
+                 float tmp = 0.0f;
+ 
+-                // RDNA2 ONLY: this whole branch is compiled in the RDNA2 device pass and nowhere else, so
+-                // no other arch can reach it even by accident (the host dispatch below is what arms it,
+-                // and that asks GGML_CUDA_CC_IS_RDNA2 at run time).  ncols <= vpt*WARP_SIZE is the caller's
++                // RDNA2 (default) and RDNA4 (WIP STEP 6 bit 7 only): this branch is compiled in the RDNA2 and
++                // RDNA4 device passes and nowhere else.  The host dispatch takes it on RDNA2 by default and on
++                // RDNA4 only under the WIP switch (never by accident).  ncols <= vpt*WARP_SIZE is the caller's
+                 // contract: the only launch that reaches here is RMS_NORM_LAUNCH(32, 4, false), and
+                 // rms_norm_f32_dispatch only takes it for ncols <= 128.
+                 //
+@@ -820,6 +821,16 @@ static void group_norm_f32_cuda(
+         } \
+     } while (0)
+ 
++// WIP STEP 6 bit 7 (LLAMA_NEMOCHONK_STEP6 & 128): allow the one-warp narrow rms_norm form on RDNA4
++// (same reduction tree as the 256-thread scalar launch, checked bit-identical by the campaign oracles).
++static bool nmx_rms_norm_narrow_rdna4() {
++    static const bool on = [] {
++        const char * e = getenv("LLAMA_NEMOCHONK_STEP6");
++        return e != nullptr && e[0] != '\0' && (atoi(e) & 128) != 0;
++    }();
++    return on;
++}
++
+ // returns false (and launches nothing) only with T_convert when the row does not take the vec path
+ template <bool do_multiply, bool do_add, bool do_scale, typename T_add = float, typename T_convert = void, typename T>
+ static bool rms_norm_f32_dispatch(
+@@ -843,9 +854,12 @@ static bool rms_norm_f32_dispatch(
+     // RDNA2 only (r334, PR #338 -> folded into block 08): the kernel specialization without the dst16
+     // branch, and the one-warp launch for ncols <= 128.  Every other arch takes exactly the launches it
+     // took before -- the narrow kernel branch is compiled only in the RDNA2 device pass, and this flag is
+-    // once per launch (the same device query the FA launchers make).  gfx1030 is the only arch the narrow
+-    // form was byte-compared on, so nothing else is allowed near it.
++    // once per launch (the same device query the FA launchers make).  gfx1030 is the arch the narrow
++    // form was byte-compared on; RDNA4 reaches it only under the WIP STEP 6 bit 7 switch, which the
++    // NemoChonk campaign verified bit-identical (0.000000 logits / same text / KLD pass).
+     const bool rdna2_plain = GGML_CUDA_CC_IS_RDNA2(ggml_cuda_info().devices[ggml_cuda_get_device()].cc);
++    const bool nmx_narrow4 = !rdna2_plain && nmx_rms_norm_narrow_rdna4() &&
++        GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ggml_cuda_get_device()].cc);
+ 
+     // dst is written at row * ncols, i.e. always at a multiple of ncols, so only its base needs checking here.
+     // `vec` is the float4 grouping ggml-org/llama.cpp#29720 introduced; it is opt-in (issue #229) so that the
+@@ -903,7 +917,7 @@ static bool rms_norm_f32_dispatch(
+         } else {
+             RMS_NORM_LAUNCH(1024, 1, false);
+         }
+-    } else if (rdna2_plain && ncols <= 128) {
++    } else if ((rdna2_plain || nmx_narrow4) && ncols <= 128) {
+         // one warp per row, same reduction tree as the 128- and 256-thread launches (see the kernel);
+         // GGML_CUDA_RMS_NORM_NARROW=0 is the A/B switch back to the 128-thread launch
+         static const bool narrow = [] {
+@@ -2193,6 +2207,272 @@ int ggml_cuda_hc_read_norm_q8_1_try_fuse(ggml_backend_cuda_context & ctx, const
      }
      return 3;
  }

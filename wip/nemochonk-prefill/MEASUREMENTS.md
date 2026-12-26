@@ -1915,3 +1915,120 @@ reallocation and fill).
   the filter's K loop to each block's visible key range (or widen the shared-K query tile) — not attempted
   here.
 - **No delivery action taken**: all switches default 0; delivery default unchanged; no TODO/block change.
+
+## 19. STEP 6 bits 4-7 -- indexer K bound/pre-dequant, split-after-down staging, narrow RDNA4 rms_norm (2026-12-26)
+
+**Status:** WIP only, all four new bits default-off under the existing `LLAMA_NEMOCHONK_STEP6` bitmask;
+nothing in delivery `patches/`, no delivery default change, no `TODO.md` change, no block proposed.
+Recommended WIP configuration is now `LLAMA_NEMOCHONK_SPARSE_TOPK=3 LLAMA_NEMOCHONK_INDEXER_TOPK=1
+LLAMA_NEMOCHONK_STEP3=3 LLAMA_NEMOCHONK_MXFP4_EXPERT=3 LLAMA_NEMOCHONK_STEP5=5
+LLAMA_NEMOCHONK_STEP6=255 LLAMA_NEMOCHONK_DERIVED_MASK=1` (bits 0-7).  New WIP commits and backups
+(`~/llama.cpp` branch `wip/nemochonk-prefill`, base delivery tree `980a905a3`, new tip **`c518b5df4`**, tree
+**`fed0b7db6abec1c95a9ce048c09abc5ff09dcee0`**):
+- `5cb37f5e4` -> `patches/0014-step6-filter-bound-predequant.patch`: **STEP6 bit 4
+  (`16`) + bit 5 (`32`)** in `ggml/src/ggml-cuda/lightning-indexer-topk.cu`.  Bit 4 bounds the derived-mask
+  filter's 64-key K loop per 8-token block: a tile whose 64 `cell_pos` entries contain no key inside the
+  block's `[lo_min, hi_max]` token window is skipped before the K load/dequant/dot (the decision barrier
+  also closes the previous tile's compute, so active tiles keep 2 barriers and skipped tiles pay 1); it
+  counts per-block tiles in the census.  Bit 5 dequantises the quantised indexer K cache once per op call
+  into a dense `half2` scratch (`n_kv x 64 half2`) consumed by the sample and filter kernels instead of
+  re-running the Q8_0 dequant conversion inside every 8-token query block.  Both are exact (same per-key
+  FMA/score order and candidate order).
+- `2be2bb5a9` -> `patches/0015-step6-split-after-down.patch`: **STEP6 bit 6
+  (`64`)** in `ggml/src/ggml-backend.cpp`.  In `ggml_backend_sched_split_graph`, a prefill routed host-weight
+  **down** projection (`MUL_MAT_ID`, host weight with `K > N`, width above the decode band) ends its split
+  right after the routed op, so the staging pipeline records the transport buffer's free event and issues
+  the next down-table fill before the long tail (weighted reduction / shared expert / next layer
+  attention/GDP) runs.  With two buffers the down-table H2D could previously only overlap the short
+  up+activation split and expose ~the excess every layer; the forced split overlaps the tail instead.  A
+  split created without inputs by the forced boundary still opens a new split at the next host-weight op so
+  the next up table does not merge into the tail.  No extra transport buffer/VRAM is taken.  Exact (split
+  boundary only).
+- `c518b5df4` -> `patches/0016-step6-narrow-rmsn4.patch`: **STEP6 bit 7
+  (`128`)** in `ggml/src/ggml-cuda/norm.cu`.  Permits the existing one-warp narrow `rms_norm_f32<32,4,false>`
+  form (same reduction tree as the 128/256-thread scalar launch) on RDNA4 for `ncols <= 128`, gated on the
+  bit.  NemoChonk's GDP post-norm runs at `ncols = 64` and was launching 256-thread blocks with 192 idle
+  threads (one block per 64-wide head-token row); the narrow form uses one warp with four columns per lane.
+  The narrow branch's compile guard was widened from `RDNA2` to `RDNA2 || RDNA4` (RDNA2 behaviour
+  unchanged; RDNA4 only reachable through the switch).
+- `patches/nemochonk-prefill-step1-6-net.patch` is now the net diff `980a905a3..c518b5df4`; `0001`-`0013`
+  remain the earlier WIP backups.
+
+**Census / non-vacuity.**  8K pinned, `STEP6=255`, `STEP3_CENSUS=1`, `STEP6_CENSUS=1`,
+`INDEXER_TOPK_CENSUS=1`, `-lv 4` (`results/step19-8k-census.log`):
+- `ggml_backend_sched_split_graph: split-after-down prefetch: 28 down-table split(s) closed after the
+  routed op; graph has 86 splits` (per chunk); `STEP3 pass census: n_tok=8188 staged_tables=56
+  host_bytes=45696.0 MiB n_used=10 n_expert=512 rows_per_expert=159.92`;
+- `indexer-topk census: rows=8188 cand_mean=2903.4 cand_min=15 cand_max=4291 valid=6155 underflow=0
+  overflow=0 special=2033 forced=0`;
+- `indexer-topk census: filter_opt ktile_bound=1 k_tile_skipped=68864/135168 (50.9% of block k-tiles)
+  k_half_predequant=1`;
+- `sparse FA census: n_kv=8448 n_tokens=8188 top_k=2048 n_kv_max=8448 ... mask=0.0 MiB derived=1`;
+- `NEMOCHONK_STEP6 gdn_front_b128 ... nthreads=128`; `NEMOCHONK_STEP6_CENSUS ... producers=28
+  consumers=28 pending=0 buf=359.8 MiB`; `NEMOCHONK_STEP6_PREFILL_NORM ... write_read_norm=71 read_norm=29
+  bf16_writes=100`.
+
+**Oracles (STEP6=255 + DERIVED_MASK=1, all exact/green):**
+- Pinned 8K text **`117 chars sha=77e8cc853f26`** (`results/step19-splitdown-8k-text-pin.log`);
+  production-default 8K text **`110 chars sha=c9756d944848`** (`results/step19-8k-text-prod.log`).
+- Final-token logits vs the §18 dumps (`tools/logits-dump` + `tools/compare-logits.py`, pinned): 8K and 32K
+  both `mean_KLD=0.000000 same_top1=True maxabs=0.000000`
+  (`results/step19-splitdown-narrow-logits-32768.cmp`, `results/step19-rmsnarrow-logits-8192.bin`).
+- 32K prefill-logit KLD gate against the r646 base: **mean KLD 0.000570 / same-top-p 98.968 % PASS**, GPU
+  journal clean (`results/step19-splitdown-narrow-kld-32768-gate.log`).
+- MTP 8K pinned: `--spec-type none` and `--spec-type draft-mtp --spec-draft-n-max 3
+  --spec-draft-p-min 0.05` both `117 chars sha=77e8cc853f26`
+  (`results/step19-mtp-8k-{none,draft}.log`).
+- `test-recurrent-state-depth` (model, pinned): **PASS: total failures = 0**
+  (`results/step19-rs-depth-model.log`).
+- 299K pinned (`-c 300032 -ub 8192 -lv 4`, `results/step19-299k-lv4-pin.log`): `sched_reserve` ROCm0
+  compute buffer **3839.92 MiB** + ROCm_Host **491.09 MiB** unchanged; final `arena_resident` **17524.9
+  MiB** > 8225.3 MiB floor; prompt eval **1207.58 tok/s** (vs 1116.79 baseline, +8.1 %; §18 ran
+  1214.15, within run noise).
+- Decode unaffected (`llama-bench -p 0 -n 32 -ub 512 -r 2`, shipping default): `STEP6=127` 39.24 vs `255`
+  38.60 t/s (noise).
+
+**Performance (shipping default, hipBLASLt enabled unless noted, `-b 8192 -ub 8192`, interleaved same
+binary; all include DERIVED_MASK=1):**
+| change / shape | repeats | arm A (tok/s) | arm B (tok/s) | median delta |
+|---|---:|---:|---:|---:|
+| bit 6 (split-after-down): 32K `STEP6=63` vs `127` | 2 pairs (r=2) | 4214.32 / 4234.67 | 4337.15 / 4355.68 | **4224.5 -> 4346.4 (+2.88 %)** |
+| bit 6: 64K `STEP6=63` vs `127` | 2 pairs (r=1) | 3682.09 / 3777.01 | 3848.31 / 3861.86 | **3729.6 -> 3855.1 (+3.37 %)** |
+| bit 6: 131K `STEP6=63` vs `127` | 2 pairs (r=1) | 3137.64 / 3066.79 | 3131.99 / 3174.32 | **3102.2 -> 3153.2 (+1.64 %)** |
+| bits 4+5 (filter): kernel profile 32K | 2 profiles | filter 653.67 ms (s6=15) | filter 587.92 ms (s6=63) | **-65.75 ms (-10.1 %)** |
+| bit 7 (narrow rms): 32K `STEP6=127` vs `255` | 2 pairs (r=2) | 4389.18 / 4200.22 (one noisy) | 4394.12 / 4381.28 | noisy tie on 32K; kernel profile isolates **-80.0 ms** |
+| final `STEP6=255` 32K | 2 runs | — | 4394.12 / 4381.28 | median **4387.7** (+4.3 % vs §18 4205.0) |
+
+- 32K kernel profile `profiles/32k-prod-step19-s663-r646` (bits 4+5): total **7549.7 ms**,
+  `li_topk_filter` 653.7 -> **587.9 ms**, `li_topk_sample` 53.8 -> **51.3 ms**, `li_topk_fallback`
+  variance 42.6/25.7 ms; the pre-dequant kernel itself is 0.46 ms/call-set.
+- 32K kernel profile `profiles/32k-prod-step19-s6127-r646` (through bit 6): kernel sum **7591.8 ms**
+  (`rms_norm_f32` 107.70 ms); split-after-down is a wall/overlap win, not a kernel-time change.
+- 32K kernel profile `profiles/32k-prod-step19-s6255-r646` (final bits 0-7): kernel sum **7611.3 ms**
+  (run variance); `rms_norm_f32` family **107.70 -> 27.69 ms** (`<256>` 104.0 -> 12.37 ms plus the new
+  `<32,4>` 11.52 ms) = **-80.0 ms (-1.05 %)**.
+- Ubatch check with the staging fix: `STEP6=127` 32K `-b/ub 8192` 4358.76 vs `-b/ub 12288` 4362.44
+  (tie): the earlier +2.8 % ub12288 advantage (from fewer staged copies) is gone once the down-table fill
+  is hidden, so the recommended shape stays `-b 8192 -ub 8192`.  `-ub 16384` still falls below the arena
+  floor (auto arena 3837.8 MiB) and regresses.
+
+**Findings / next points.**
+- **Split-after-down is the clean staging-overlap fix**: it recovers what depth-3 pipeline buffers were
+  tried for without shrinking the arena (stays 2 buffers, reserve/arena unchanged).  It is also why
+  ub12288 no longer helps.
+- **Narrow rms_norm is a pure kernel win** (bit-identical, -80 ms at 32K); the RDNA4 branch was already
+  compiled for RDNA2 and only needed the switch + verify.
+- **Filter optimisation is bounded by FP32 compute**: the filter kernel still runs the visible key dots
+  at ~45 TFLOP/s FP32 (near peak); bits 4+5 removed overhead (K loads/dequant), not the arithmetic.  The
+  remaining indexer side kernels are `top_k_radix` ~105 ms + `li_topk_sample` ~51 ms + fallback/map ~50 ms;
+  a smaller candidate cap (6144 -> e.g. 5120; observed max 4291 at 8K, overflow falls back exactly) is a
+  possible small follow-up.
+- **Front/conv are at VRAM bandwidth peak** (~577 GB/s front 345 ms, ~555 GB/s conv 276 ms); their
+  zero-pad traffic is the remaining structural waste (front q/v padded zeros) but eliding it alone is
+  unsafe while sequential GDN tail/decode reads the padded width (the earlier finding still holds).
+- **Next candidates**: GDP tail fusion (`unary_gated_op` 29 ms + narrow rms 28 ms + norm weight mul 18 ms
+  + BF16 convert share) and the 48-block `gdn_bf16_scan` occupancy (`profiles/32k-prod-step19-s6255-r646`:
+  scan 317 ms, kkt 200 ms); routed MXFP4 GEMMs (~1.43 s), dense hipBLASLt (~1.7 s) and attention (~530 ms)
+  remain the large blocks; do not redo the refuted items (in-place Q8_1 into SQR, split-A up-epilogue
+  fusion, pipeline depth 3, stacked GDP GEMM, rectangular scan alone, front-fold zero-pad elision alone).
+- **No delivery action taken**: all switches default 0; delivery default unchanged; no TODO/block change.

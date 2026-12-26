@@ -1,0 +1,337 @@
+From 5cb37f5e4f8290bf0a0a45a5434e3183d118a001 Mon Sep 17 00:00:00 2001
+From: Stew Forster <ci@rdna-boosts.invalid>
+Date: Sat, 26 Dec 2026 10:37:10 -0600
+Subject: [PATCH 14/16] wip/nemochonk-prefill: STEP 6 bits 4+5 -- derived
+ K-tile bound + pre-dequantised indexer K (WIP, default off)
+
+LLAMA_NEMOCHONK_STEP6 bit 4 (16): li_topk_filter_kernel closes the derived-causal K loop over 64-key tiles using the block's [lo_min, hi_max] union: a tile with no key visible to any token of the 8-token block skips the K load and dot (barrier folded into the next tile's decision barrier; non-vacuity census reports k_tile_skipped 50.9% at 8K).
+bit 5 (32): the indexer K cache is dequantised once per op call into a half2 scratch (row stride 64 half2) consumed by the sample and filter kernels instead of re-running the quantised dequant per 8-token block.
+Exact: pinned 8K text sha 77e8cc853f26, prod 8K c9756d944848, 8K/32K logits 0.000000, KLD 0.000570/98.968% PASS. 32K profile filter kernel 653.7 -> 587.9 ms.
+---
+ ggml/src/ggml-cuda/lightning-indexer-topk.cu | 167 ++++++++++++++++++-
+ 1 file changed, 159 insertions(+), 8 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/lightning-indexer-topk.cu b/ggml/src/ggml-cuda/lightning-indexer-topk.cu
+index 7db0983aa..ed70ade68 100644
+--- a/ggml/src/ggml-cuda/lightning-indexer-topk.cu
++++ b/ggml/src/ggml-cuda/lightning-indexer-topk.cu
+@@ -94,6 +94,27 @@ static __device__ __forceinline__ void li_load_k_half2(
+     }
+ }
+ 
++// WIP STEP 6 bit 5 (LLAMA_NEMOCHONK_STEP6 & 32): dequantise the indexer K cache once per op call
++// into a dense half2 scratch (row stride LI_TOPK_EMBD_H2) so the sample/filter kernels load K as a
++// plain half2 copy instead of re-running the quantised dequant per 8-token query block.
++template <ggml_type TYPE_K>
++static __global__ void li_topk_predequant_kernel(
++        const char * __restrict__ K,
++        half2 * __restrict__ K_half,
++        int n_kv, size_t nbk2, size_t nbk3, int stream) {
++    const int warp = threadIdx.x >> 5;
++    const int lane = threadIdx.x & 31;
++    const int i_kv = blockIdx.x * LI_TOPK_WARPS + warp;
++    if (i_kv >= n_kv) {
++        return;
++    }
++    half2 lo, hi;
++    li_load_k_half2<TYPE_K>((const char *) K + (size_t) i_kv * nbk2 + (size_t) stream * nbk3, lane, lo, hi);
++    half2 * dst = K_half + (size_t) i_kv * LI_TOPK_EMBD_H2;
++    dst[2*lane + 0] = lo;
++    dst[2*lane + 1] = hi;
++}
++
+ // WIP NemoChonk derived kq mask: visibility of key i_kv for a query token whose derived window is
+ // [lo, hi] (cell_pos == INT32_MIN marks an empty/foreign cell).  Matches the packed F16 mask value
+ // (0.0f finite / -INFINITY masked) without materialising the [n_kv, n_tokens] mask.
+@@ -163,6 +184,7 @@ template <ggml_type TYPE_K>
+ static __global__ void li_topk_sample_kernel(
+         const float * __restrict__ Q,
+         const char  * __restrict__ K,
++        const half2 * __restrict__ K_half,
+         const float * __restrict__ W,
+         const half  * __restrict__ M,
+         const int   * __restrict__ CP,
+@@ -223,7 +245,13 @@ static __global__ void li_topk_sample_kernel(
+             if (p < n_samp) {
+                 const int i_kv = li_topk_sample_key(p, sample_stride, n_kv);
+                 if (i_kv >= 0) {
+-                    li_load_k_half2<TYPE_K>((const char *) K + (size_t)i_kv*nbk2 + (size_t)stream*nbk3, c4, lo, hi);
++                    if (K_half != nullptr) {
++                        const half2 * kh = K_half + (size_t)i_kv * LI_TOPK_EMBD_H2;
++                        lo = kh[2*c4 + 0];
++                        hi = kh[2*c4 + 1];
++                    } else {
++                        li_load_k_half2<TYPE_K>((const char *) K + (size_t)i_kv*nbk2 + (size_t)stream*nbk3, c4, lo, hi);
++                    }
+                 }
+             }
+             k_shared[qp][2*c4 + 0] = lo;
+@@ -321,6 +349,7 @@ template <ggml_type TYPE_K>
+ static __global__ void li_topk_filter_kernel(
+         const float * __restrict__ Q,
+         const char  * __restrict__ K,
++        const half2 * __restrict__ K_half,
+         const float * __restrict__ W,
+         const half  * __restrict__ M,
+         const int   * __restrict__ CP,
+@@ -331,7 +360,9 @@ static __global__ void li_topk_filter_kernel(
+         int   * __restrict__ cand_idx,
+         int   * __restrict__ row_count,
+         int   * __restrict__ row_flag,
+-        int mask_skip, unsigned long long * __restrict__ mask_skip_counter,
++        int mask_skip, int ktile_bound,
++        unsigned long long * __restrict__ mask_skip_counter,
++        unsigned long long * __restrict__ block_skip_counter,
+         int n_batch, int n_kv, int top_k, int cap, int cap_cols,
+         int t0, int nt, int stream, int nem3,
+         size_t nbq1, size_t nbq2, size_t nbq3,
+@@ -346,6 +377,9 @@ static __global__ void li_topk_filter_kernel(
+     __shared__ float2 q_shared[LI_TOPK_TOKENS][LI_TOPK_HEAD][LI_TOPK_EMBD_H2];
+     __shared__ float  w_shared[LI_TOPK_TOKENS][LI_TOPK_HEAD];
+     __shared__ half2  k_shared[LI_TOPK_KV_TILE][LI_TOPK_EMBD_H2 + 1];
++    __shared__ int    s_tile_need[2];
++    __shared__ int    s_lo_min;
++    __shared__ int    s_hi_max;
+ 
+     for (int i = tid; i < LI_TOPK_TOKENS * LI_TOPK_HEAD * (LI_TOPK_EMBD/4); i += LI_TOPK_THREADS) {
+         const int r  = i / (LI_TOPK_HEAD * (LI_TOPK_EMBD/4));
+@@ -366,6 +400,24 @@ static __global__ void li_topk_filter_kernel(
+         w_shared[r][h] = gt < n_batch ?
+             ((const float *) ((const char *) W + (size_t)gt*nbw1 + (size_t)stream*nbw3))[h] : 0.0f;
+     }
++    if (tid == 0) {
++        int lmin = INT_MAX;
++        int hmax = INT_MIN;
++        if (ktile_bound) {
++            for (int r = 0; r < LI_TOPK_TOKENS; ++r) {
++                const int rr = row_base + r;
++                const int g = t0 + rr;
++                if (rr < nt && g < n_batch) {
++                    const int lo = LO[g];
++                    const int hi = HI[g];
++                    if (lo < lmin) lmin = lo;
++                    if (hi > hmax) hmax = hi;
++                }
++            }
++        }
++        s_lo_min = lmin;
++        s_hi_max = hmax;
++    }
+     __syncthreads();
+ 
+     const int row = row_base + warp;
+@@ -375,6 +427,8 @@ static __global__ void li_topk_filter_kernel(
+     const int * cp_row = valid ? CP : nullptr;
+     const int lo_vis = (valid && LO) ? LO[gt] : 0;
+     const int hi_vis = (valid && HI) ? HI[gt] : 0;
++    const int lo_min = s_lo_min;
++    const int hi_max = s_hi_max;
+     const uint32_t thr = valid ? thr_key[row] : li_topk_ordered(-INFINITY);
+     const bool thr_is_neginf = valid && (thr == li_topk_ordered(-INFINITY));
+     const float2 * q_row = &q_shared[warp][0][0];
+@@ -382,7 +436,38 @@ static __global__ void li_topk_filter_kernel(
+     int cnt = 0;
+     unsigned long long skipped_local = 0;
+ 
+-    for (int start_kv = 0; start_kv < n_kv; start_kv += LI_TOPK_KV_TILE) {
++    for (int start_kv = 0, tile_iter = 0; start_kv < n_kv; start_kv += LI_TOPK_KV_TILE, ++tile_iter) {
++        if (ktile_bound) {
++            const int slot = tile_iter & 1;
++            if (tid < 32) {
++                int need = 0;
++                const int i_kv0 = start_kv + lane;
++                const int i_kv1 = i_kv0 + 32;
++                if (i_kv0 < n_kv) {
++                    const int p = CP[i_kv0];
++                    if (p != INT32_MIN && p >= lo_min && p <= hi_max) need = 1;
++                }
++                if (i_kv1 < n_kv) {
++                    const int p = CP[i_kv1];
++                    if (p != INT32_MIN && p >= lo_min && p <= hi_max) need = 1;
++                }
++                const int any = ggml_cuda_any(need);
++                if (tid == 0) {
++                    s_tile_need[slot] = any;
++                }
++            }
++            __syncthreads();
++            if (!s_tile_need[slot]) {
++                if (valid && lane == 0) {
++                    const int tile_keys = (n_kv - start_kv < LI_TOPK_KV_TILE) ? (n_kv - start_kv) : LI_TOPK_KV_TILE;
++                    skipped_local += (unsigned long long) tile_keys;
++                }
++                if (tid == 0 && block_skip_counter != nullptr) {
++                    atomicAdd(block_skip_counter, 1ULL);
++                }
++                continue;
++            }
++        }
+         for (int i = tid; i < LI_TOPK_KV_TILE * (LI_TOPK_EMBD/4); i += LI_TOPK_THREADS) {
+             const int rk = i / (LI_TOPK_EMBD/4);
+             const int c4 = i % (LI_TOPK_EMBD/4);
+@@ -390,7 +475,13 @@ static __global__ void li_topk_filter_kernel(
+             half2 lo = make_half2(0.0f, 0.0f);
+             half2 hi = lo;
+             if (i_kv < n_kv) {
+-                li_load_k_half2<TYPE_K>((const char *) K + (size_t)i_kv*nbk2 + (size_t)stream*nbk3, c4, lo, hi);
++                if (K_half != nullptr) {
++                    const half2 * kh = K_half + (size_t)i_kv * LI_TOPK_EMBD_H2;
++                    lo = kh[2*c4 + 0];
++                    hi = kh[2*c4 + 1];
++                } else {
++                    li_load_k_half2<TYPE_K>((const char *) K + (size_t)i_kv*nbk2 + (size_t)stream*nbk3, c4, lo, hi);
++                }
+             }
+             k_shared[rk][2*c4 + 0] = lo;
+             k_shared[rk][2*c4 + 1] = hi;
+@@ -478,7 +569,9 @@ static __global__ void li_topk_filter_kernel(
+                 }
+             }
+         }
+-        __syncthreads();
++        if (!ktile_bound) {
++            __syncthreads();
++        }
+     }
+ 
+     if (valid && lane == 0 && mask_skip_counter != nullptr && skipped_local > 0) {
+@@ -770,6 +863,25 @@ static bool li_topk_mask_skip_enabled() {
+     return v;
+ }
+ 
++// WIP STEP 6 bit 4 (16): block-level K-tile bound from the derived visibility window (no K load or
++// dot for a tile no token of the block can see).  Requires the derived mask sources.
++static bool li_topk_ktile_bound_enabled() {
++    static const bool v = [] {
++        const char * e = getenv("LLAMA_NEMOCHONK_STEP6");
++        return e != nullptr && e[0] != '\0' && (atoi(e) & 16) != 0;
++    }();
++    return v;
++}
++
++// WIP STEP 6 bit 5 (32): dequantise K once per call into a half2 scratch for sample/filter.
++static bool li_topk_predequant_enabled() {
++    static const bool v = [] {
++        const char * e = getenv("LLAMA_NEMOCHONK_STEP6");
++        return e != nullptr && e[0] != '\0' && (atoi(e) & 32) != 0;
++    }();
++    return v;
++}
++
+ struct li_topk_stats {
+     int64_t rows = 0;
+     int64_t cand_sum = 0;
+@@ -781,6 +893,10 @@ struct li_topk_stats {
+     int64_t special = 0;
+     int64_t forced = 0;
+     unsigned long long mask_skipped = 0;
++    unsigned long long ktile_skipped = 0;
++    unsigned long long ktile_total = 0;
++    int ktile_bound = 0;
++    int k_half_predequant = 0;
+ };
+ 
+ static void li_topk_census_report(
+@@ -843,6 +959,11 @@ static void li_topk_census_report(
+             (long long)(st ? st->forced : 0),
+             full_mib, red_mib, full_mib - red_mib,
+             skipped_pairs, skip_pct);
++    if (st != nullptr && (st->ktile_bound || st->k_half_predequant)) {
++        const double tile_pct = st->ktile_total > 0 ? 100.0 * double(st->ktile_skipped) / double(st->ktile_total) : 0.0;
++        GGML_LOG_INFO("indexer-topk census: filter_opt ktile_bound=%d k_tile_skipped=%llu/%llu (%.1f%% of block k-tiles) k_half_predequant=%d\n",
++                st->ktile_bound, st->ktile_skipped, st->ktile_total, tile_pct, st->k_half_predequant);
++    }
+     (void) dst;
+ }
+ 
+@@ -891,6 +1012,8 @@ static void li_topk_launch_typed(ggml_backend_cuda_context & ctx, ggml_tensor *
+     const bool force_fallback = li_topk_force_fallback();
+     const bool census = li_topk_env_census() != nullptr;
+     const bool mask_skip = li_topk_mask_skip_enabled();
++    const bool ktile_bound = derived && li_topk_ktile_bound_enabled();
++    const bool k_half_predequant = derived && li_topk_predequant_enabled() && (TYPE_K != GGML_TYPE_F16);
+ 
+     ggml_cuda_pool_alloc<float>    sample_scores_alloc(pool, (size_t)max_rows * n_samp);
+     ggml_cuda_pool_alloc<int>      sample_idx_alloc(pool, (size_t)max_rows * r);
+@@ -901,6 +1024,11 @@ static void li_topk_launch_typed(ggml_backend_cuda_context & ctx, ggml_tensor *
+     ggml_cuda_pool_alloc<int>      row_count_alloc(pool, max_rows);
+     ggml_cuda_pool_alloc<int>      row_flag_alloc(pool, max_rows);
+     ggml_cuda_pool_alloc<unsigned long long> mask_skip_alloc(pool, 1);
++    ggml_cuda_pool_alloc<unsigned long long> ktile_skip_alloc(pool, 1);
++    ggml_cuda_pool_alloc<half2> k_half_alloc(pool);
++    if (k_half_predequant) {
++        k_half_alloc.alloc((size_t) n_kv * LI_TOPK_EMBD_H2);
++    }
+ 
+     float    * sample_scores = sample_scores_alloc.get();
+     int      * sample_idx    = sample_idx_alloc.get();
+@@ -911,8 +1039,13 @@ static void li_topk_launch_typed(ggml_backend_cuda_context & ctx, ggml_tensor *
+     int      * row_count     = row_count_alloc.get();
+     int      * row_flag      = row_flag_alloc.get();
+     unsigned long long * mask_skip_counter = census ? mask_skip_alloc.get() : nullptr;
++    unsigned long long * ktile_skip_counter = (census && ktile_bound) ? ktile_skip_alloc.get() : nullptr;
++    half2 * k_half = k_half_predequant ? k_half_alloc.get() : nullptr;
+     if (census) {
+         CUDA_CHECK(cudaMemsetAsync(mask_skip_counter, 0, sizeof(unsigned long long), stream));
++        if (ktile_skip_counter != nullptr) {
++            CUDA_CHECK(cudaMemsetAsync(ktile_skip_counter, 0, sizeof(unsigned long long), stream));
++        }
+     }
+ 
+     const float * q_d = (const float *) q->data;
+@@ -927,15 +1060,28 @@ static void li_topk_launch_typed(ggml_backend_cuda_context & ctx, ggml_tensor *
+     int         * dst_d = (int *) dst->data;
+ 
+     li_topk_stats stats;
++    stats.ktile_bound = ktile_bound ? 1 : 0;
++    stats.k_half_predequant = k_half_predequant ? 1 : 0;
++
++    if (k_half_predequant) {
++        const dim3 tgrid_pdq((n_kv + LI_TOPK_WARPS - 1) / LI_TOPK_WARPS, 1, 1);
++        li_topk_predequant_kernel<TYPE_K><<<tgrid_pdq, 256, 0, stream>>>(
++                k_d, k_half, n_kv, k->nb[2], k->nb[3], 0);
++        CUDA_CHECK(cudaGetLastError());
++    }
+ 
+     for (int s = 0; s < n_stream; ++s) {
+         for (int t0 = 0; t0 < n_batch; t0 += chunk_t) {
+             const int nt = std::min(chunk_t, n_batch - t0);
+             const dim3 tgrid((nt + LI_TOPK_TOKENS - 1) / LI_TOPK_TOKENS, 1, 1);
++            if (ktile_bound) {
++                stats.ktile_total += (unsigned long long) ((nt + LI_TOPK_TOKENS - 1) / LI_TOPK_TOKENS) *
++                                     (unsigned long long) ((n_kv + LI_TOPK_KV_TILE - 1) / LI_TOPK_KV_TILE);
++            }
+ 
+             if (!force_fallback) {
+                 li_topk_sample_kernel<TYPE_K><<<tgrid, dim3(32, LI_TOPK_WARPS), 0, stream>>>(
+-                        q_d, k_d, w_d, m_d, cp_d, lo_d, hi_d, sample_scores,
++                        q_d, k_d, k_half, w_d, m_d, cp_d, lo_d, hi_d, sample_scores,
+                         n_batch, n_kv, n_samp, S, t0, nt, s, nem3,
+                         q->nb[1], q->nb[2], q->nb[3],
+                         k->nb[2], k->nb[3],
+@@ -952,8 +1098,8 @@ static void li_topk_launch_typed(ggml_backend_cuda_context & ctx, ggml_tensor *
+                 CUDA_CHECK(cudaGetLastError());
+ 
+                 li_topk_filter_kernel<TYPE_K><<<tgrid, dim3(32, LI_TOPK_WARPS), 0, stream>>>(
+-                        q_d, k_d, w_d, m_d, cp_d, lo_d, hi_d, thr_key, cand_scores, cand_idx, row_count, row_flag,
+-                        mask_skip ? 1 : 0, mask_skip_counter,
++                        q_d, k_d, k_half, w_d, m_d, cp_d, lo_d, hi_d, thr_key, cand_scores, cand_idx, row_count, row_flag,
++                        mask_skip ? 1 : 0, ktile_bound ? 1 : 0, mask_skip_counter, ktile_skip_counter,
+                         n_batch, n_kv, top_k, cap, cap_cols, t0, nt, s, nem3,
+                         q->nb[1], q->nb[2], q->nb[3],
+                         k->nb[2], k->nb[3],
+@@ -1033,6 +1179,11 @@ static void li_topk_launch_typed(ggml_backend_cuda_context & ctx, ggml_tensor *
+         unsigned long long h_skip = 0;
+         CUDA_CHECK(cudaMemcpy(&h_skip, mask_skip_counter, sizeof(h_skip), cudaMemcpyDeviceToHost));
+         stats.mask_skipped = h_skip;
++        if (ktile_skip_counter != nullptr) {
++            unsigned long long h_ktile = 0;
++            CUDA_CHECK(cudaMemcpy(&h_ktile, ktile_skip_counter, sizeof(h_ktile), cudaMemcpyDeviceToHost));
++            stats.ktile_skipped = h_ktile;
++        }
+     }
+ 
+     li_topk_census_report(dst, n_kv, n_batch, n_stream, top_k, n_samp, S, r, cap, cap_cols,
+-- 
+2.56.1
+

@@ -4,27 +4,27 @@
 `patches/`, no delivery default is changed, no block is proposed, and no `TODO.md` handle is taken.  This
 directory is the campaign record; `PLAN.md` is the work plan and `HANDOVER.md` is the start-here handover.
 
-**Current state (2026-12-26, after `MEASUREMENTS.md` §18):** rebased onto the r646 delivery tree
+**Current state (2026-12-26, after `MEASUREMENTS.md` §19):** rebased onto the r646 delivery tree
 (`v20-9c6a37dab-r646`, base `9c6a37dab`, delivery tip `980a905a3`, tree
-`6cc48f23d5198bdef67a78c743e401f9415978cf`).  WIP branch tip **`8a80aefdb`** (tree
-`1f6e658b56f9e9b776c592fb9bc8e841acd0197a`, `build-rocm` built);
-recommended WIP configuration `LLAMA_NEMOCHONK_SPARSE_TOPK=3 LLAMA_NEMOCHONK_INDEXER_TOPK=1
-LLAMA_NEMOCHONK_STEP3=3 LLAMA_NEMOCHONK_MXFP4_EXPERT=3 LLAMA_NEMOCHONK_STEP5=5 LLAMA_NEMOCHONK_STEP6=15
-LLAMA_NEMOCHONK_DERIVED_MASK=1` (all switches default-off in the delivery).  STEP 6 carries bit 0
-(fused routed activation + cross-split Q8_1 cache), bit 1 (indexer masked-key skip, exact; 32K filter
-kernel -12.1 %), bit 2 (GDN front 128-thread fold, exact; 32K front kernel -20.0 %) and bit 3 (exact
-prefill hc read/write + RMS_NORM + BF16 src1 copy fusion; 32K kernel -238 ms / -3.04 %), and **§18**
-adds the derived causal kq mask switch `LLAMA_NEMOCHONK_DERIVED_MASK=1`: the packed `[n_kv, n_tokens]`
-kq mask is replaced by the derived per-cell visibility state for the indexer top-k, sparse union builder
-and flash attention (never allocated/filled/copied/read), plus a 2 % host compute-buffer margin so the
-n_kv-growing host inputs no longer reallocate the pinned buffer every ubatch.  Shipping-default medians
-with the derived mask: 32K **4205.0 tok/s** vs 4101.7 (+2.52 %), 64K **3737.0** vs 3621.8 (+3.18 %),
-131K **3103.7** vs 2963.3 (+4.74 %); pinned 299K **1214.2** vs 1116.8 tok/s (+8.7 %) with the dense
-mask's ~5.1 GiB GPU + ~4.7 GiB host compute buffer gone.  All oracles are exact and green (§15–§18):
-pinned 8K text `77e8cc853f26`, production-default 8K `c9756d944848`, 8K/32K logits 0.000000, 32K KLD
-0.000570 / 98.968 % PASS, MTP and rs-depth PASS.  Remaining overhead (routed MXFP4 GEMMs, dense
-hipBLASLt, GDP non-matmul, indexer filter, attention, staging overlap) is the main next target — see §18
-and `HANDOVER.md`.
+`6cc48f23d5198bdef67a78c743e401f9415978cf`).  WIP branch tip **`c518b5df4`** (tree
+`fed0b7db6abec1c95a9ce048c09abc5ff09dcee0`, `build-rocm` built); recommended WIP configuration
+`LLAMA_NEMOCHONK_SPARSE_TOPK=3 LLAMA_NEMOCHONK_INDEXER_TOPK=1 LLAMA_NEMOCHONK_STEP3=3
+LLAMA_NEMOCHONK_MXFP4_EXPERT=3 LLAMA_NEMOCHONK_STEP5=5 LLAMA_NEMOCHONK_STEP6=255
+LLAMA_NEMOCHONK_DERIVED_MASK=1` (all switches default-off in the delivery).  STEP 6 carries bits 0-3
+(routed activation + Q8_1 cache, indexer masked-key skip, GDN front 128-thread fold, prefill hc
+read/write + RMS_NORM + BF16 src1 fusion), **§18** adds the derived causal kq mask switch
+`LLAMA_NEMOCHONK_DERIVED_MASK=1` (packed `[n_kv, n_tokens]` kq mask replaced by derived visibility
+for indexer/sparse union/FA, plus the 2 % host compute-buffer margin), and **§19** adds STEP6 bit 4
+(derived K-tile bound for the indexer filter), bit 5 (K pre-dequantised to `half2` once per call),
+bit 6 (split-after-down staging prefetch, hiding the down-table H2D behind the long tail with the
+existing 2 buffers) and bit 7 (one-warp narrow RDNA4 `rms_norm` for `ncols <= 128`).  Shipping-default
+32K with the final set: **4387.7 tok/s** (+4.3 % vs §18 4205.0); bit 6 measured 64K **3855.1**
+(+3.4 %) and 131K **3153.2** (+1.6 %); pinned 299K **1207.6** vs 1116.8 tok/s (+8.1 %) with
+`ROCm0`/host compute reserve 3839.92/491.09 MiB and arena 17524.9 MiB > 8225.3 MiB floor.  All oracles
+are exact and green (§19): pinned 8K text `77e8cc853f26`, production-default 8K `c9756d944848`, 8K/32K
+logits 0.000000, 32K KLD 0.000570 / 98.968 % PASS, MTP and rs-depth PASS, decode unchanged.  Remaining
+overhead (routed MXFP4 GEMMs, dense hipBLASLt, GDP front/conv/scan/kkt, indexer arithmetic/radix,
+attention, remaining convert/shared act) is the main next target — see §19 and `HANDOVER.md`.
 
 ## Goal
 
