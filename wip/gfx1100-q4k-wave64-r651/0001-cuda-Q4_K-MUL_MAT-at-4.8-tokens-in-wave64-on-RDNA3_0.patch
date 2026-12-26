@@ -1,0 +1,484 @@
+From 72a68f0e3ee7d81194382aa2288ee1587bd6135f Mon Sep 17 00:00:00 2001
+From: Radu0120 <74659438+Radu0120@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 18:03:22 +0100
+Subject: [PATCH 1/4] cuda: Q4_K MUL_MAT at 4..8 tokens in wave64 on RDNA3_0
+
+Reading the weights costs the same for any token count, the maths does not:
+at 8 tokens it is as long as the read. Most of that loop is fp32 work, which
+wave64 issues in pairs. The results are bit-identical.
+
+- new kernel mmvq-w64-rdna3.cu, compiled with -mwavefrontsize64
+- the activation repacked in the order the lanes read it
+- GGML_CUDA_MMVQ_W64=0 turns it off, GGML_CUDA_MMVQ_W64_MIN sets the floor
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/mmvq-reduce.cuh   |  63 +++++++
+ ggml/src/ggml-cuda/mmvq-w64-rdna3.cu | 243 +++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/mmvq-w64.cuh      |  15 ++
+ ggml/src/ggml-cuda/mmvq.cu           |  79 +++------
+ ggml/src/ggml-hip/CMakeLists.txt     |   2 +
+ 5 files changed, 342 insertions(+), 60 deletions(-)
+ create mode 100644 ggml/src/ggml-cuda/mmvq-reduce.cuh
+ create mode 100644 ggml/src/ggml-cuda/mmvq-w64-rdna3.cu
+ create mode 100644 ggml/src/ggml-cuda/mmvq-w64.cuh
+
+diff --git a/ggml/src/ggml-cuda/mmvq-reduce.cuh b/ggml/src/ggml-cuda/mmvq-reduce.cuh
+new file mode 100644
+index 000000000..12be76af1
+--- /dev/null
++++ b/ggml/src/ggml-cuda/mmvq-reduce.cuh
+@@ -0,0 +1,63 @@
++#pragma once
++
++#include "common-reduce.cuh"
++
++// ---------------------------------------------------------------------------
++// Llama-Frankenstein R1 helpers: reduce n per-lane values (n <= width) so that every value ends up summed over
++// the whole warp, using the butterfly's pairing tree (offsets width/2 ... 1, own value + partner value).
++// Returns the sum held by this lane: value index lane / (width / pow2_ceil(n)); the padding values are zeros that
++// are only ever added to each other.
++static constexpr int ggml_cuda_lf_pow2_ceil(const int n) {
++    int p = 1;
++    while (p < n) {
++        p <<= 1;
++    }
++    return p;
++}
++
++static constexpr int ggml_cuda_lf_log2(const int n) {
++    int l = 0;
++    while ((1 << l) < n) {
++        ++l;
++    }
++    return l;
++}
++
++// One halving step: keep half of the values, exchange the other half with lane ^ offset. half and offset are
++// template constants so every index stays a compile-time constant (a runtime index turns v[] into selects).
++template <int half, int offset, int width, int p>
++static __device__ __forceinline__ void ggml_cuda_lf_halving_step(float (&v)[p], const int lane) {
++    const bool upper = (lane & offset) != 0;
++#pragma unroll
++    for (int k = 0; k < half; ++k) {
++        const float send = upper ? v[k]        : v[k + half];
++        const float keep = upper ? v[k + half] : v[k];
++        v[k] = keep + ggml_cuda_shfl_xor(send, offset, width);
++    }
++    if constexpr (half > 1) {
++        ggml_cuda_lf_halving_step<half/2, offset/2, width, p>(v, lane);
++    }
++}
++
++template <int offset, int width>
++static __device__ __forceinline__ float ggml_cuda_lf_butterfly_rest(float x) {
++    if constexpr (offset > 0) {
++        x += ggml_cuda_shfl_xor(x, offset, width);
++        return ggml_cuda_lf_butterfly_rest<offset/2, width>(x);
++    } else {
++        return x;
++    }
++}
++
++template <int n, int width>
++static __device__ __forceinline__ float ggml_cuda_lf_reduce_scatter(const float (&v_in)[n]) {
++    constexpr int p = ggml_cuda_lf_pow2_ceil(n);
++    static_assert(p >= 2 && p <= width, "2..width values");
++    float v[p];
++#pragma unroll
++    for (int k = 0; k < p; ++k) {
++        v[k] = k < n ? v_in[k] : 0.0f;
++    }
++    ggml_cuda_lf_halving_step<p/2, width/2, width, p>(v, threadIdx.x % width);
++    return ggml_cuda_lf_butterfly_rest<width/(2*p), width>(v[0]);
++}
+diff --git a/ggml/src/ggml-cuda/mmvq-w64-rdna3.cu b/ggml/src/ggml-cuda/mmvq-w64-rdna3.cu
+new file mode 100644
+index 000000000..e291e1dd5
+--- /dev/null
++++ b/ggml/src/ggml-cuda/mmvq-w64-rdna3.cu
+@@ -0,0 +1,243 @@
++// Q4_K MUL_MAT for a few tokens (the speculative verify widths) on RDNA3_0, compiled for wave64 (ggml-hip/CMakeLists.txt).
++//
++// Reading the weights costs the same for any number of tokens, the maths does not: at 8 tokens it is as long as the
++// read.  Only a third of the instructions of that loop are dot products, most of the others are fp32 operations, which RDNA3
++// issues in pairs: in wave32 only where the compiler finds a pair that fits the VOPD register rules (a few percent of them), in
++// wave64 always.  One wave64 is two 32-lane halves with two rows each.
++//
++// The results are bit-identical to mul_mat_vec_q_ksplit: every half does what one of its warps does, the same sums in the same
++// order.  Two products are formed differently, both exact in fp32: d*scale (11 and 6 significant bits) instead of
++// scale*dot (16 bits and 6 bits), so that it is an fp32 operation too.
++#include "common-arch.cuh"
++#include "common-context.cuh"
++#include "common-launch.cuh"
++#include "common-math.cuh"
++#include "common-rdna-host.cuh"
++#include "mmvq-reduce.cuh"
++#include "mmvq-w64.cuh"
++
++#include <type_traits>
++
++static constexpr int MMVQ_W64_ROWS = 2; // rows per 32-lane half
++
++// The activation: per 1024 values (one step of the loop) and token three int4[32], one element per lane.
++//   0, 1: the 16 values of block_q8_1 0 and 1 of the lane's pair of blocks, ints h, h + 1, h + 4, h + 5
++//   2:    d of the two blocks, then d times the sum of these values
++static constexpr int MMVQ_W64_Y_INT4 = 3*32;
++
++#if defined(RDNA3_0)
++// the plain conversion, not folded into every use of the value as v_fma_mix_f32, which has no paired form
++static __device__ __forceinline__ float mmvq_w64_half2float(const uint32_t h) {
++    float f;
++    asm("v_cvt_f32_f16_e64 %0, %1" : "=v"(f) : "v"(h));
++    return f;
++}
++#endif // defined(RDNA3_0)
++
++template <int ncols_dst>
++#if defined(RDNA3_0)
++__attribute__((amdgpu_waves_per_eu(1, 3))) // room for the registers, see mul_mat_vec_q_ksplit_wide
++#endif
++__launch_bounds__(64, 1)
++static __global__ void mul_mat_vec_q4_K_w64(
++        const char * GGML_CUDA_RESTRICT x, const char * GGML_CUDA_RESTRICT y, float * GGML_CUDA_RESTRICT dst,
++        const int nblocks, const uint32_t row_size, const int stride_col_dst) {
++#if defined(RDNA3_0)
++    constexpr int nrows = MMVQ_W64_ROWS;
++    const int lane = threadIdx.x % 32;
++    const int half = threadIdx.x / 32;
++    const int row0 = blockIdx.x*2*nrows; // of the wave
++
++    // a lane reads 32 values of every 4th block: pair j of sub-blocks, ints h, h + 1, h + 4, h + 5 of its 32 bytes
++    const int j  = (lane % 8) / 2;
++    const int jm = j % 2;
++    const uint32_t offset_qs = offsetof(block_q4_K, qs) + 32*j + 8*(lane % 2);
++    const uint32_t sel_02    = jm ? 0x07060302 : 0x05040100; // scales[jm + 0] | scales[jm + 2] << 16
++    const uint32_t sel_4     = jm ? 0x0c0c0302 : 0x0c0c0100; // scales[jm + 4]
++
++    // row pointers per wave and one 32-bit offset per lane keep the address arithmetic out of the loop
++    const char * xr[nrows];
++#pragma unroll
++    for (int i = 0; i < nrows; ++i) {
++        xr[i] = x + (int64_t) (row0 + i)*row_size;
++    }
++    uint32_t offset_x = (uint32_t) half*nrows*row_size + (lane/8)*sizeof(block_q4_K);
++    uint32_t offset_y = lane*sizeof(int4);
++
++    float tmp[ncols_dst][nrows] = {{0.0f}};
++
++    for (int kb = lane/8; kb < nblocks; kb += 4) {
++        // all loads of the step first, then the maths: left alone, the compiler waits for some of them before it issues the others
++        int4   q8[ncols_dst][2];
++        float4 ds[ncols_dst];
++        int4   head[nrows]; // dm and the scales
++        int2   q4[nrows][2];
++#pragma unroll
++        for (int c = 0; c < ncols_dst; ++c) {
++            const char * yc = y + c*MMVQ_W64_Y_INT4*sizeof(int4);
++            q8[c][0] = *(const int4 *)   (yc + offset_y);
++            q8[c][1] = *(const int4 *)   (yc + offset_y +   32*sizeof(int4));
++            ds[c]    = *(const float4 *) (yc + offset_y + 2*32*sizeof(int4));
++        }
++#pragma unroll
++        for (int i = 0; i < nrows; ++i) {
++            static_assert(offsetof(block_q4_K, dm) == 0 && offsetof(block_q4_K, scales) == 4, "unexpected block_q4_K layout");
++            head[i]  = *(const int4 *) (xr[i] + offset_x);
++            q4[i][0] = *(const int2 *) (xr[i] + (offset_x + offset_qs));
++            q4[i][1] = *(const int2 *) (xr[i] + (offset_x + offset_qs) + 16);
++        }
++
++        __builtin_amdgcn_sched_barrier(0); // nothing is scheduled across it
++
++        uint32_t w[nrows][2][4];
++        float scale[nrows][2], min[nrows][2], dw[nrows], mw[nrows];
++#pragma unroll
++        for (int i = 0; i < nrows; ++i) {
++            const uint32_t v[4] = { (uint32_t) q4[i][0].x, (uint32_t) q4[i][1].x, (uint32_t) q4[i][0].y, (uint32_t) q4[i][1].y };
++
++            // scales and mins of the sub-block pair as in vec_dot_q4_K_q8_1
++            const uint32_t s02 = __builtin_amdgcn_perm(head[i].z, head[i].y, sel_02);
++            const uint32_t s4  = __builtin_amdgcn_perm(0, head[i].w, sel_4);
++            const uint32_t scm = j >= 2 ? ((s4 | (s4 << 12)) & 0x0f0f0f0f) | ((s02 & 0xc0c0c0c0) >> 2) : s02 & 0x3f3f3f3f;
++
++#pragma unroll
++            for (int k = 0; k < 2; ++k) {
++                scale[i][k] = (float) ((scm >> (8*k +  0)) & 0xFF);
++                min[i][k]   = (float) ((scm >> (8*k + 16)) & 0xFF);
++#pragma unroll
++                for (int l = 0; l < 4; ++l) {
++                    w[i][k][l] = (v[l] >> (4*k)) & 0x0F0F0F0F;
++                }
++            }
++            dw[i] = mmvq_w64_half2float((uint32_t) head[i].x);
++            mw[i] = mmvq_w64_half2float((uint32_t) head[i].x >> 16);
++        }
++
++#pragma unroll
++        for (int c = 0; c < ncols_dst; ++c) {
++            const int    q[2][4] = { { q8[c][0].x, q8[c][0].z, q8[c][0].y, q8[c][0].w }, { q8[c][1].x, q8[c][1].z, q8[c][1].y, q8[c][1].w } };
++            const float  d[2]    = { ds[c].x, ds[c].y };
++            const float  dsum[2] = { ds[c].z, ds[c].w };
++
++#pragma unroll
++            for (int i = 0; i < nrows; ++i) {
++                float sumf_d = 0.0f;
++                float sumf_m = 0.0f;
++#pragma unroll
++                for (int k = 0; k < 2; ++k) {
++                    int dot = 0;
++#pragma unroll
++                    for (int l = 0; l < 4; ++l) {
++                        dot = ggml_cuda_dp4a(w[i][k][l], q[k][l], dot);
++                    }
++                    sumf_d = k == 0 ? (d[k]*scale[i][k])*(float) dot : __builtin_fmaf(d[k]*scale[i][k], (float) dot, sumf_d);
++                    sumf_m = k == 0 ? dsum[k]*min[i][k]              : __builtin_fmaf(dsum[k], min[i][k], sumf_m);
++                }
++                tmp[c][i] += dw[i]*sumf_d - mw[i]*sumf_m;
++            }
++        }
++
++        offset_x += 4*sizeof(block_q4_K);
++        offset_y += ncols_dst*MMVQ_W64_Y_INT4*sizeof(int4);
++    }
++
++    // as at the end of mul_mat_vec_q_ksplit, in each half
++    constexpr int nval = ncols_dst*nrows;
++    float v[nval];
++#pragma unroll
++    for (int i = 0; i < nval; ++i) {
++        v[i] = tmp[i / nrows][i % nrows];
++    }
++    const float sum = ggml_cuda_lf_reduce_scatter<nval, 32>(v);
++    constexpr int lanes = 32 / ggml_cuda_lf_pow2_ceil(nval); // lanes holding the same output
++    const int i = lane / lanes;
++    if (lane % lanes == 0 && i < nval) {
++        dst[(int64_t) (i / nrows)*stride_col_dst + row0 + half*nrows + i % nrows] = sum;
++    }
++#else
++    GGML_UNUSED_VARS(x, y, dst, nblocks, row_size, stride_col_dst);
++    NO_DEVICE_CODE;
++#endif // defined(RDNA3_0)
++}
++
++// one pair of block_q8_1 per thread
++static __global__ void mmvq_w64_q8_1_to_y(
++        const block_q8_1 * GGML_CUDA_RESTRICT q8_1, int4 * GGML_CUDA_RESTRICT y, const int npairs, const int ncols_dst, const int stride_col) {
++    const int ip = blockIdx.x*blockDim.x + threadIdx.x;
++    if (ip >= npairs) {
++        return;
++    }
++    const int c = blockIdx.y;
++#pragma unroll
++    for (int h = 0; h < 2; ++h) {
++        const int lane = (2*ip + h) % 32;
++        int4 * yl = y + (int64_t) ((2*ip + h)/32*ncols_dst + c)*MMVQ_W64_Y_INT4 + lane;
++        float ds[4];
++#pragma unroll
++        for (int k = 0; k < 2; ++k) {
++            const block_q8_1 * b = q8_1 + (int64_t) c*stride_col + 2*ip + k;
++            const int *        q = (const int *) b->qs + 2*h;
++            const float        d = __low2float(b->ds);
++            int sum = 0;
++#pragma unroll
++            for (int l = 0; l < 4; ++l) {
++                sum = ggml_cuda_dp4a(0x01010101, q[(l / 2)*4 + l % 2], sum);
++            }
++            yl[k*32]  = make_int4(q[0], q[1], q[4], q[5]);
++            ds[k]     = d;
++            ds[2 + k] = d*(float) sum;
++        }
++        yl[2*32] = make_int4(*(const int *) &ds[0], *(const int *) &ds[1], *(const int *) &ds[2], *(const int *) &ds[3]);
++    }
++}
++
++bool ggml_cuda_mmvq_w64_ok(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, const int cc) {
++#if defined(GGML_USE_HIP)
++    static const int min_tokens = [] {
++        const char * e = getenv("GGML_CUDA_MMVQ_W64");
++        const char * m = getenv("GGML_CUDA_MMVQ_W64_MIN");
++        return e != nullptr && atoi(e) == 0 ? INT_MAX : m != nullptr ? std::max(2, atoi(m)) : 4;
++    }();
++    if (src1->ne[1] < min_tokens || src1->ne[1] > 8 || src0->type != GGML_TYPE_Q4_K || !GGML_CUDA_CC_IS_RDNA3_0(cc)) {
++        return false;
++    }
++    constexpr int nrows = 2*MMVQ_W64_ROWS;
++    return ggml_is_matrix(src0) && ggml_is_matrix(src1) && ggml_is_matrix(dst) && src0->ne[0] == src1->ne[0] &&
++        dst->ne[0] == src0->ne[1] && dst->ne[1] == src1->ne[1] &&
++        src0->nb[0] == ggml_type_size(src0->type) && src1->nb[0] == ggml_type_size(src1->type) && dst->nb[0] == sizeof(float) &&
++        src0->ne[0] >= 4096 && src0->ne[0] <= (1 << 20) && src0->ne[1] >= 4096 && src0->ne[1] % nrows == 0 && src0->nb[1] < (1 << 28) &&
++        ggml_cuda_rdna3_wave_stall_pad(dim3(src0->ne[1]/nrows, 1, 1), dim3(64, 1, 1)) == 0;
++#else
++    GGML_UNUSED_VARS(src0, src1, dst, cc);
++    return false;
++#endif // defined(GGML_USE_HIP)
++}
++
++size_t ggml_cuda_mmvq_w64_y_size(const int64_t ncols, const int64_t ntokens) {
++    return (ncols + 1023)/1024*ntokens*MMVQ_W64_Y_INT4*sizeof(int4);
++}
++
++void ggml_cuda_mmvq_w64_y(const void * q8_1, void * y, const int64_t ncols, const int64_t ntokens, const int64_t stride_col, cudaStream_t stream) {
++    const int npairs = (int) (ncols/(2*QK8_1));
++    ggml_cuda_kernel_launch(mmvq_w64_q8_1_to_y, ggml_cuda_kernel_launch_params(dim3((npairs + 127)/128, ntokens, 1), dim3(128, 1, 1), 0, stream),
++        (const block_q8_1 *) q8_1, (int4 *) y, npairs, (int) ntokens, (int) stride_col);
++}
++
++void ggml_cuda_mmvq_w64(const ggml_tensor * src0, const void * y, const ggml_tensor * dst, cudaStream_t stream) {
++    const auto launch = [&](auto n) {
++        ggml_cuda_kernel_launch(mul_mat_vec_q4_K_w64<decltype(n)::value>,
++            ggml_cuda_kernel_launch_params(dim3(src0->ne[1]/(2*MMVQ_W64_ROWS), 1, 1), dim3(64, 1, 1), 0, stream),
++            (const char *) src0->data, (const char *) y, (float *) dst->data, (int) (src0->ne[0]/QK_K), (uint32_t) src0->nb[1],
++            (int) (dst->nb[1]/sizeof(float)));
++    };
++    switch (dst->ne[1]) {
++        case 2: launch(std::integral_constant<int, 2>{}); break;
++        case 3: launch(std::integral_constant<int, 3>{}); break;
++        case 4: launch(std::integral_constant<int, 4>{}); break;
++        case 5: launch(std::integral_constant<int, 5>{}); break;
++        case 6: launch(std::integral_constant<int, 6>{}); break;
++        case 7: launch(std::integral_constant<int, 7>{}); break;
++        case 8: launch(std::integral_constant<int, 8>{}); break;
++        default: GGML_ABORT("fatal error");
++    }
++}
+diff --git a/ggml/src/ggml-cuda/mmvq-w64.cuh b/ggml/src/ggml-cuda/mmvq-w64.cuh
+new file mode 100644
+index 000000000..f7d7bf298
+--- /dev/null
++++ b/ggml/src/ggml-cuda/mmvq-w64.cuh
+@@ -0,0 +1,15 @@
++#pragma once
++
++#include "common.cuh"
++
++// Q4_K MUL_MAT for a few tokens on RDNA3_0 (gfx11.0.x), in wave64 (mmvq-w64-rdna3.cu).
++
++// GGML_CUDA_MMVQ_W64=0: off. GGML_CUDA_MMVQ_W64_MIN: the fewest tokens it takes.
++bool ggml_cuda_mmvq_w64_ok(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int cc);
++
++// The activation in the order the kernel reads it: bytes, and block_q8_1 (stride_col blocks per token) -> that order.
++// In the q8_1 cache of the context (mmvq.cu) this is layout 2.
++size_t ggml_cuda_mmvq_w64_y_size(int64_t ncols, int64_t ntokens);
++void   ggml_cuda_mmvq_w64_y(const void * q8_1, void * y, int64_t ncols, int64_t ntokens, int64_t stride_col, cudaStream_t stream);
++
++void   ggml_cuda_mmvq_w64(const ggml_tensor * src0, const void * y, const ggml_tensor * dst, cudaStream_t stream);
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 7f8c39beb..ef958669c 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -5,6 +5,8 @@
+ #include "common-fastdiv.cuh"
+ #include "common-math.cuh"
+ #include "mmvq.cuh"
++#include "mmvq-reduce.cuh"
++#include "mmvq-w64.cuh"         // Q4_K verify widths on RDNA3_0 in wave64
+ #include "mmvq-wmma.cuh"        // the verify-band WMMA iu8 family (block 07, opt-in: --wmma-verify)
+ #include "graph.cuh"            // ggml_cuda_stream_context is defined there (the concurrent-region guard)
+ #include "gdn-conv.cuh"        // the ksplit body's GDN epilogue chain (block 10)
+@@ -1229,66 +1231,6 @@ static __global__ void mul_mat_vec_q(
+     }
+ }
+ 
+-// ---------------------------------------------------------------------------
+-// Llama-Frankenstein R1 helpers: reduce n per-lane values (n <= width) so that every value ends up summed over
+-// the whole warp, using the butterfly's pairing tree (offsets width/2 ... 1, own value + partner value).
+-// Returns the sum held by this lane: value index lane / (width / pow2_ceil(n)); the padding values are zeros that
+-// are only ever added to each other.
+-static constexpr int ggml_cuda_lf_pow2_ceil(const int n) {
+-    int p = 1;
+-    while (p < n) {
+-        p <<= 1;
+-    }
+-    return p;
+-}
+-
+-static constexpr int ggml_cuda_lf_log2(const int n) {
+-    int l = 0;
+-    while ((1 << l) < n) {
+-        ++l;
+-    }
+-    return l;
+-}
+-
+-// One halving step: keep half of the values, exchange the other half with lane ^ offset. half and offset are
+-// template constants so every index stays a compile-time constant (a runtime index turns v[] into selects).
+-template <int half, int offset, int width, int p>
+-static __device__ __forceinline__ void ggml_cuda_lf_halving_step(float (&v)[p], const int lane) {
+-    const bool upper = (lane & offset) != 0;
+-#pragma unroll
+-    for (int k = 0; k < half; ++k) {
+-        const float send = upper ? v[k]        : v[k + half];
+-        const float keep = upper ? v[k + half] : v[k];
+-        v[k] = keep + ggml_cuda_shfl_xor(send, offset, width);
+-    }
+-    if constexpr (half > 1) {
+-        ggml_cuda_lf_halving_step<half/2, offset/2, width, p>(v, lane);
+-    }
+-}
+-
+-template <int offset, int width>
+-static __device__ __forceinline__ float ggml_cuda_lf_butterfly_rest(float x) {
+-    if constexpr (offset > 0) {
+-        x += ggml_cuda_shfl_xor(x, offset, width);
+-        return ggml_cuda_lf_butterfly_rest<offset/2, width>(x);
+-    } else {
+-        return x;
+-    }
+-}
+-
+-template <int n, int width>
+-static __device__ __forceinline__ float ggml_cuda_lf_reduce_scatter(const float (&v_in)[n]) {
+-    constexpr int p = ggml_cuda_lf_pow2_ceil(n);
+-    static_assert(p >= 2 && p <= width, "2..width values");
+-    float v[p];
+-#pragma unroll
+-    for (int k = 0; k < p; ++k) {
+-        v[k] = k < n ? v_in[k] : 0.0f;
+-    }
+-    ggml_cuda_lf_halving_step<p/2, width/2, width, p>(v, threadIdx.x % width);
+-    return ggml_cuda_lf_butterfly_rest<width/(2*p), width>(v[0]);
+-}
+-
+ // ksplit variant of mul_mat_vec_q: the pre-block-13 K-split accumulation.
+ // Block 13's item-split kernel wins for ncols_dst == 1 short-K rows (MoE
+ // down/router) but its per-thread accumulator fan-out (tmp[ncols_dst][rpb])
+@@ -3061,6 +3003,23 @@ void ggml_cuda_mul_mat_vec_q(
+ 
+     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
+ 
++    // 4..8 tokens, Q4_K matrix on RDNA3_0: the wave64 kernel (mmvq-w64-rdna3.cu), the activation in its order once per graph
++    if (allow_q8_1_cache && !ids && fusion == nullptr && dst->type == GGML_TYPE_F32 &&
++            ggml_cuda_mmvq_w64_ok(src0, src1, dst, ggml_cuda_info().devices[ctx.device].cc)) {
++        const ggml_tensor * src1_key = src1;
++        while (src1_key->view_src != nullptr && src1->data == src1_key->data) {
++            src1_key = src1_key->view_src;
++        }
++        bool cached = false;
++        void * y = ctx.q8_1_cache_get(src1_key, ctx.curr_stream_no, ggml_cuda_mmvq_w64_y_size(ne10, ne11), ne10, ne11, ne12, ne13,
++                                      src1->nb[1]/ts_src1, src1->nb[2]/ts_src1, src1->nb[3]/ts_src1, cached, /*layout=*/ 2);
++        if (!cached) {
++            ggml_cuda_mmvq_w64_y(src1_q8_1, y, ne10, ne11, s11, stream);
++        }
++        ggml_cuda_mmvq_w64(src0, y, dst, stream);
++        return;
++    }
++
+     // 7 and 8 tokens, large Q4_K matrix on RDNA3_0: the activation in the order the kernel reads it, repacked once per graph
+     if (allow_q8_1_cache && !ids && fusion == nullptr && dst->type == GGML_TYPE_F32 && dst->ne[1] == src1->ne[1] &&
+             mmvq_use_x2_half(src0, src1, ggml_cuda_info().devices[ctx.device].cc)) {
+diff --git a/ggml/src/ggml-hip/CMakeLists.txt b/ggml/src/ggml-hip/CMakeLists.txt
+index 199165ef3..ed53a7f67 100644
+--- a/ggml/src/ggml-hip/CMakeLists.txt
++++ b/ggml/src/ggml-hip/CMakeLists.txt
+@@ -256,6 +256,8 @@ if (CXX_IS_HIPCC)
+ else()
+     set_source_files_properties(${GGML_SOURCES_ROCM} PROPERTIES LANGUAGE HIP)
+ endif()
++# the one file with wave64 kernels, see its head
++set_source_files_properties("../ggml-cuda/mmvq-w64-rdna3.cu" PROPERTIES COMPILE_OPTIONS "-mwavefrontsize64")
+ 
+ if (GGML_STATIC)
+     message(FATAL_ERROR "Static linking not supported for HIP/ROCm")
+-- 
+2.54.0.windows.1
+

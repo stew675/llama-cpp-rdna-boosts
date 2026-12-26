@@ -1,0 +1,78 @@
+From a30b47a8e11069902f5aea266c4450e540c2cfec Mon Sep 17 00:00:00 2001
+From: Radu0120 <74659438+Radu0120@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 18:03:23 +0100
+Subject: [PATCH 4/4] cuda: few-row WMMA MMQ on AMD: exact fma instead of the
+ int32 multiplication and the conversion
+
+The WMMA accumulator starts at the bits of 1.5*2^23, one fma then removes the offset and applies the 6 bit scale of Q4_K and Q5_K. Q6_K uses the 24 bit multiplication. The results are identical.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/mmq-few.cu | 29 ++++++++++++++++++++++++++---
+ 1 file changed, 26 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/mmq-few.cu b/ggml/src/ggml-cuda/mmq-few.cu
+index a52d7a930..29b19a960 100644
+--- a/ggml/src/ggml-cuda/mmq-few.cu
++++ b/ggml/src/ggml-cuda/mmq-few.cu
+@@ -1079,6 +1079,28 @@ static __device__ __forceinline__ void mmq_few_wmma(mmq_few_tile_c & C, const in
+     mma(C, A, B);
+ }
+ 
++// The WMMA accumulator starts at the bits of 1.5*2^23, so that its bits read as a float are 1.5*2^23 + C while |C| < 2^22.
++// One fma then removes the offset and multiplies with the scale. This is exactly float(C*ls) while C*ls needs at most 24 bits,
++// without the int32 multiplication (a quarter of the normal rate) and the conversion.
++static constexpr int   MMQ_FEW_WMMA_ACC_INIT = 0x4B400000;
++static constexpr float MMQ_FEW_WMMA_ACC_BIAS = 12582912.0f;
++
++static __device__ __forceinline__ void mmq_few_wmma_acc_init(mmq_few_tile_c & C) {
++#pragma unroll
++    for (int l = 0; l < mmq_few_tile_c::ne; ++l) {
++        C.x[l] = MMQ_FEW_WMMA_ACC_INIT;
++    }
++}
++
++static __device__ __forceinline__ float mmq_few_wmma_acc_scaled(const int c, const float ls) {
++    return __builtin_fmaf(__int_as_float(c), ls, -MMQ_FEW_WMMA_ACC_BIAS*ls);
++}
++
++// a*b for a that fits into 24 bits: v_mul_i32_i24 instead of the slow v_mul_lo_u32
++static __device__ __forceinline__ int mmq_few_wmma_mul24(const int a, const int b) {
++    return (int((unsigned int) a << 8) >> 8)*b;
++}
++
+ // vec_dot: one unit of 256 values of row l%16, x points to its data, y to the src1 fragments of the unit.
+ // The decoders write sub-block s of the row to b[8], the int32 at index i holds the values [4i, 4i + 4).
+ // One WMMA uses b + 4*hh + i0, with i0 = (4 - MMQ_FEW_WMMA_NE)*(l/16) the offset of the values of the lane.
+@@ -1122,16 +1144,17 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot_q45_K(const char * x
+                     b[i] |= ((qh[i] >> s) & 0x01010101) << 4;
+                 }
+             }
+-            const int   ls = (sc[s/4] >> (8*(s % 4))) & 0xFF;
++            const float ls = (sc[s/4] >> (8*(s % 4))) & 0xFF;
+             const float m  = (mn[s/4] >> (8*(s % 4))) & 0xFF;
+ 
+             const mmq_few_wmma_y yf = mmq_few_wmma_load_y<half>(y, s);
+             mmq_few_tile_c C;
++            mmq_few_wmma_acc_init(C);
+             mmq_few_wmma(C, yf.qs[0], b + i0 + 0);
+             mmq_few_wmma(C, yf.qs[1], b + i0 + 4);
+ #pragma unroll
+             for (int v = 0; v < mmq_few_wmma_nv<half>(); ++v) {
+-                sum_d[v] += mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_DS4>(yf, v) * float(C.x[v]*ls);
++                sum_d[v] += mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_DS4>(yf, v) * mmq_few_wmma_acc_scaled(C.x[v], ls);
+                 sum_m[v] += m * mmq_few_wmma_get_sum(yf, v);
+             }
+         }
+@@ -1179,7 +1202,7 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot_q6_K(const char * x,
+             mmq_few_wmma(C_hi, yf.qs[1], b + i0 + 4);
+ #pragma unroll
+             for (int v = 0; v < mmq_few_wmma_nv<half>(); ++v) {
+-                sum_d[v] += mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_D4>(yf, v) * float(C_lo.x[v]*sc_lo + C_hi.x[v]*sc_hi);
++                sum_d[v] += mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_D4>(yf, v) * float(mmq_few_wmma_mul24(C_lo.x[v], sc_lo) + mmq_few_wmma_mul24(C_hi.x[v], sc_hi));
+             }
+         }
+     }
+-- 
+2.54.0.windows.1
+
