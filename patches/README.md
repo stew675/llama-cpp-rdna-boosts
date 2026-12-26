@@ -53,6 +53,41 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261226.022 amendment (r655, TODO #496): r621's dense k-quant, routed MXFP4 and FFN-activation optimizations extended to RDNA3_0 and RDNA4 (`0006` + `0012` + `0016`)
+
+**What it carries.**  Internal follow-up to r621 (`WORKLOG.md` 261224.001), no external contribution, no new block,
+no renumbering, no new env var or option.  (1) **Dense exact k-quant INT8-WMMA** (`mmb_kquant_i8_supported_mm` in
+block `0006`): runtime scope `GGML_CUDA_CC_IS_RDNA3_5` -> `RDNA3 || RDNA4` (gfx11/gfx12; the RDNA4 8-byte
+`MMB_I8_FRAG_OFFSET(hi)=8*hi` / `MMB_I8_ACC_M(e,hi)=8*hi+e` shim already existed), and the fixed `Q6_K T <= 256`
+cap is replaced by `ggml_cuda_should_use_mmq(t, cc, T, 0)` so the arm is admitted only where the arch's **own**
+stock dense path is MMQ: RDNA3_5 Q6_K `T <= 256`, RDNA3_0 Q6_K `T <= 128` (`GGML_CUDA_Q6K_MMQ=1` extends only
+where that opt-in routes MMQ), RDNA4 declines its default Q4_K/Q6_K `ne11 >= 1536` hipBLASLt-BF16 route and
+runs there under `ROCBLAS_USE_HIPBLASLT=0` where stock is MMQ again; Q4_K/Q5_K on gfx11 stay exact at every
+width.  (2) **Routed MXFP4 exact INT8-WMMA** (block `0012`, `mmb_routed_weight_ok` / `ggml_cuda_mmb_supported_mmid`
+in `mmb.cu`): the RDNA3.5-only restriction is removed so `gfx1100` also takes WTYPE 2; the earlier
+`GGML_CUDA_CC_IS_RDNA3(cc)` gate keeps RDNA4 on its `routed=0` default / stock MMQ, and `mmq-moe-kq-f16.cu`
+is untouched (routed MXFP4 on RDNA4 is deliberately deferred; it was not added to that RDNA4 exact k-quant/IQ
+owner).  (3) **Fused FFN activation** (block `0006` `mmb_ffn_act_q8_1_impl` and block `0016`
+`ggml_cuda_ffn_act_f32_try_fuse` in `ggml-cuda-try-fuse.cu`): scope `GGML_CUDA_CC_IS_RDNA3_5` -> `RDNA3 || RDNA4`;
+the older RDNA4 decode-side `GGML_CUDA_FFN_ACT_Q8_1`/`ggml_cuda_ffn_act_q8_1_try_fuse` keeps its order and
+default.  Block commits `0006`/`0012`/`0016` carry the r655 note.
+
+**Evidence (tree `de2ca0be3fd4a010c9e234e7c6e64129886b31a2`, derived tip `b03bdd0ac`, release `v20-9c6a37dab-r655`).**
+Prefill-logit exact vs the kill switches (`ROCBLAS_USE_HIPBLASLT=0`): gfx1100 Q4_K_M vs
+`GGML_CUDA_MMB_KQUANT_I8=0` **-0.000011 / 100.000 %** (Q5_K point **-0.000012 / 100.000 %**, Q6_K `-ub 128`
+**0.000001 / 100.000 %**), routed MXFP4 NemoChonk MXFP4 `-ncmoe 32` vs `GGML_CUDA_MMB_ROUTED=0` **0.000000 /
+100.000 %** (gpt-oss-20B-MXFP4_MOE full-GPU **-0.000000 / 99.902 %**, one near-tie), FFN pair off **0.000000 /
+100.000 %**; gfx1201 Q4_K_M / Q5_K / Q6_K **-0.000000 / 100.000 %** (Q5_K **0.000001 / 100.000 %**) and
+NemoChonk UD-Q4_K_XL 3-device tensor FFN pair **-0.000000 / 100.000 %**.  Same-build `llama-bench` A/B pinned:
+gfx1100 `gpt-oss-20B-MXFP4_MOE` pp512/pp2048 **+25.7 % / +14.2 %**, Q4_K_M +0.1 % / +0.7 %; gfx1201 Q4_K_M
++1.3 % / +0.1 % (default RDNA4 large-T Q4_K/Q6_K keeps hipBLASLt).  `test-backend-ops` full `MUL_MAT`
+3796/3796 and `MUL_MAT_ID` 1805/1805 on gfx1100 and gfx1201, filtered Q4_K/Q5_K/Q6_K/MXFP4 matrices pass on
+gfx1100/gfx1201/gfx1151; coherence 4B `7e6229b260f6` (1 GPU / 3-GPU tensor, gfx1201; halo 4B), gfx1100 9B
+`0fcee4c7c9cb`.  Whole-set builds rc 0 on gfx1201/gfx1100/gfx1151; `validate-set.sh` PASS; `check-shlib-symbols.sh`,
+`check-gen-docs.sh`, `check-offline-tests.sh` and Windows/header lints PASS.  Records: `WORKLOG.md` 261226.022,
+`INVARIANTS.md` r655, `benchmarks/2026-12-26-r655-rdna3-rdna4-extensions.md`, `TODO.md` #496 retired, numeric rows
+`r655-*`.
+
 ### 261226.018 amendment (r654, contributor PR #661, register @overdoingism): the Q8_1 cache's view-key walk compares with the next tensor before stepping (`0000` + `0012`)
 
 **What it carries.**  The Q8_1 activation cache's view-key walk stops at the first pointer change, but the pre-r654 loop compared `src1->data` with the key it already stood on (`src1` itself on the first turn), so the condition was always true and the walk always took one step: an offset view was keyed on its parent (the root) while the arena was filled from the view's own pointer, and two offset views of one parent with the same row layout shared one entry (the second `MUL_MAT` computed with the first's rows).  All seven sites now compare with the next tensor (`while (src1_key->view_src != nullptr && src1->data == src1_key->view_src->data) src1_key = src1_key->view_src;`): block `0000` carries six (`mmvq.cu` x4, `unary.cu` x2) plus the new `test-backend-ops` case `test_mul_mat_offset_views` (`MUL_MAT_OFFSET_VIEWS`: two offset views of one computed parent in one graph, Q4_K/Q5_K/Q8_0, 1/2/4/8 rows, offsets 0/8 and 8/16); block `0012` carries the RDNA3_0-only `mmvq.cu` `x2_half` repacked-activation site.  Offset-free views keep sharing their root's entry.  No new block, env var, CLI option, `#define` or arithmetic change; no hub header touched.  `GREEDY-PURITY.md` §55's rule expression is corrected; gate 82 `scripts/gate-q8-1-cache-lifetime.sh` gains an offset-view arm (`test-backend-ops -o MUL_MAT_OFFSET_VIEWS`, `TEST_BACKEND_OPS` override).

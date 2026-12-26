@@ -16,6 +16,49 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261226.022 (r655) -- TODO #496 retired: r621's dense exact k-quant, routed MXFP4 and fused FFN-activation optimizations extended to RDNA3_0 and RDNA4
+
+**What changed (blocks `0006` + `0012` + `0016`, no new block, no new env var/option).**  Dense exact per-32
+Q4_K/Q5_K/Q6_K INT8-WMMA (`mmb_kquant_i8_supported_mm`, block `0006`) now serves
+`GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc)` and replaces the fixed `Q6_K T <= 256` cap with
+`ggml_cuda_should_use_mmq(t, cc, T, 0)` so it is admitted only where that arch's own stock dense route is MMQ
+(RDNA3_5 Q6_K `T <= 256`; RDNA3_0 Q6_K `T <= 128`, `GGML_CUDA_Q6K_MMQ=1` only where that opt-in routes MMQ;
+RDNA4 declines its default Q4_K/Q6_K `ne11 >= 1536` hipBLASLt-BF16 route and runs under
+`ROCBLAS_USE_HIPBLASLT=0` where stock is MMQ again; Q4_K/Q5_K on gfx11 stay MMQ at every width).  Routed MXFP4
+exact per-32 INT8-WMMA (block `0012`, `mmb_routed_weight_ok` / `ggml_cuda_mmb_supported_mmid` in `mmb.cu`) now
+runs on RDNA3_0 as well as RDNA3_5; RDNA4 keeps its `routed=0` default / stock MMQ and `mmq-moe-kq-f16.cu` is
+untouched (routed MXFP4 on RDNA4 deliberately deferred).  The fused FFN activation chain
+(`mmb_ffn_act_q8_1_impl` block `0006`, `ggml_cuda_ffn_act_f32_try_fuse` block `0016`) now accepts
+RDNA3_0/RDNA3_5/RDNA4; the older RDNA4 decode-side MMVQ `GGML_CUDA_FFN_ACT_Q8_1` fuse keeps its order and
+default.  Block commit messages carry the r655 note; docs `ENVIRONMENT.md` §10.10 / `DIAGNOSTIC.md` §10.11 /
+`patches/README.md` 261226.022 / `INVARIANTS.md` r655 / `scripts/numeric-defaults.tsv` (7 new exact rows, 44
+total) / `benchmarks/2026-12-26-r655-rdna3-rdna4-extensions.md`.
+
+**Validation (tree `de2ca0be3fd4a010c9e234e7c6e64129886b31a2`, derived tip `b03bdd0ac`, release
+`v20-9c6a37dab-r655`).**  Prefill-logit exact vs kill switches (pins `ROCBLAS_USE_HIPBLASLT=0`, and MoE
+`MOE_EXPERT_HEATMAP=load`): gfx1100 Qwen3.8-27B Q4_K_M `--ab "GGML_CUDA_MMB_KQUANT_I8=0"` **-0.000011 /
+100.000 %** (base PPL 5.8988); Qwen3.5-4B Q5_K requant **-0.000012 / 100.000 %** (8.7371); Q6_K requant at
+`-ub 128` **0.000001 / 100.000 %** (8.5580); NemoChonk MXFP4 `-ncmoe 32` vs `GGML_CUDA_MMB_ROUTED=0`
+**0.000000 / 100.000 %** (5.4410) and gpt-oss-20B-MXFP4_MOE full-GPU **-0.000000 / 99.902 %** (base PPL 445.9936,
+one near-tie); NemoChonk FFN pair off **0.000000 / 100.000 %** (5.4410).  gfx1201 Qwen3.8-27B Q4_K_M
+**-0.000000 / 100.000 %** (5.8688), Q5_K **0.000001 / 100.000 %** (5.8127), Q6_K **-0.000000 / 100.000 %**
+(5.7926), NemoChonk UD-Q4_K_XL 3-device tensor FFN pair off **-0.000000 / 100.000 %** (5.4504).  Same-build
+`llama-bench` A/B pinned: gfx1100 `gpt-oss-20B-MXFP4_MOE` pp512/pp2048 **+25.7 % / +14.2 %** (4499.89 -> 5657.00
+/ 5293.84 -> 6044.84), Q4_K_M `-b/-ub 2048` +0.1 % / +0.7 %; gfx1201 Q4_K_M +1.3 % / +0.1 % (default large-T
+RDNA4 keeps hipBLASLt); gfx1100 NemoChonk FFN +0.5 % (CPU-offload mask).  Full `test-backend-ops -o MUL_MAT`
+**3796/3796** and `-o MUL_MAT_ID` **1805/1805** on gfx1100 and gfx1201; filtered Q4_K/Q5_K/Q6_K matrices pass
+on gfx1100/gfx1201/gfx1151 (gfx1100 185/116/96, gfx1151 185/116/96; gfx1201 Q4_K 185, Q5_K 116, Q6_K 96) and
+`MUL_MAT_ID type_a=mxfp4` 134/134 on gfx1100/gfx1151; whole-set `all` builds rc 0 on gfx1201, gfx1100
+(`fingon`) and gfx1151 (`halo`); `scripts/validate-set.sh` PASS (strict 21/21, tree match, closure 9 within
+ratchet 32, block syntax 74 within 76, hub churn 0, numeric register 44 rows); coherence Qwen3.5-4B Q8_0
+`111 chars sha=7e6229b260f6` on gfx1201 1 GPU and 3-GPU tensor and on halo, gfx1100 9B `116 chars
+sha=0fcee4c7c9cb`; GPU journal clean.
+
+**Retirement.**  `TODO.md` #496 row and detail section removed (the three r621 layers now have their own
+arch-scoped validation on gfx1100/gfx1201 and the stock-MMQ admission rule those items required; no new TODO was
+filed, and the later MXFP4.md §8 items were not in this scope and are not carried as a stub).  Release
+`v20-9c6a37dab-r655` prepared for tag/push; detail `benchmarks/2026-12-26-r655-rdna3-rdna4-extensions.md`.
+
 ## 261226.021 (r654) -- TODO #499 retired: the full `gate-uma-experts.sh` passes 66/66 on `halo` (gfx1151 APU) on the final r654 tree
 
 **Validation.**  Ran `scripts/gate-uma-experts.sh --keep` (no `--quick`, no `--no-ram`) on `halo` (gfx1151 APU, ROCm 10.2.0-gfx1151, 123 GiB RAM) against the final r654 tree (`0141444df7d464456b47c98cbd132e0107782031`, binary commit `e5ee0d7c2`).  The default `MODEL` and `MODEL_RAM` were used; `MODEL_LAZY` was pointed at the available Qwen4-35B-A3B UD-Q4_K_M shard 1 (its shard 2 is the 10 986.6 MiB PLE table).  Result: **66 checks, 0 failures** (exit 0).  Every main arm's greedy text is `575 chars sha=4f29f1e4a4d6`, the `ram` arm `570 chars sha=4cc5ad1b40a4`, and the lazy arms `609 chars sha=66920ee6607b`.  The arena is non-vacuous (`120` tables, `6323` evictions, `0` arena releases, `4096.0 MiB` extent for an `18662.5 MiB` expert set); the budget/lock/shape arms, the issue #435 fit arithmetic (`21991.2 + 10986.6 == 32977.8 MiB`), the issue #439 device-pool ceilings, the fault/streaming/in-place/pfverify arms, the >RAM and no-`-lme` refusals all pass, and no arm logs a GPU fault, abort or assert.  The in-script `--kld` call was omitted: no delivery code changed and the r654 release already carries the canonical prefill-logit evidence on this tree.  No HOP-10 `38eff1303` prefetch interaction with the GTT store was found; no fix or release was needed.  Gate evidence recorded on tree `0141444df7d464456b47c98cbd132e0107782031` (`gate-uma-experts`, PASS, box `halo`).

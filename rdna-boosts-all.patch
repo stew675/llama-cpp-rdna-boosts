@@ -59360,10 +59360,10 @@ index 000000000..d2b914eb9
 +}
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
 new file mode 100644
-index 000000000..19a26b138
+index 000000000..c0f625d44
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
-@@ -0,0 +1,7232 @@
+@@ -0,0 +1,7231 @@
 +#include "common-context.cuh"
 +// CUDA graph fusion dispatcher: the delivery's matchers and the one-line-per-concern try-fuse
 +// arms.  Split out of ggml-cuda.cu so an upstream change to the shared graph/evaluate path
@@ -61791,14 +61791,13 @@ index 000000000..19a26b138
 +
 +// SCALE -> UNARY(TANH) -> SCALE -> UNARY(RELU) -> SQR (build_relu_clamp + LLM_FFN_RELU_SQR) as ONE F32
 +// kernel, and optionally the downstream matmul's Q8_1 activation cache, regardless of the SQR consumer.
-+// RDNA3.5-scoped for now (TODO #496 extends the sequence to RDNA3/RDNA4).  Bit-identical to the
-+// softcap_f32 and op_relu_sqr launches it replaces.  GGML_CUDA_FFN_ACT_F32=0: off.  Returns the extra
-+// nodes consumed.
++// RDNA3_0/RDNA3_5/RDNA4.  Bit-identical to the softcap_f32 and op_relu_sqr launches it replaces.
++// GGML_CUDA_FFN_ACT_F32=0: off.  Returns the extra nodes consumed.
 +static int ggml_cuda_ffn_act_f32_try_fuse(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i) {
 +    static const bool fuse = [] { const char * e = getenv("GGML_CUDA_FFN_ACT_F32"); return e == nullptr || atoi(e) != 0; }();
 +    const ggml_tensor * s1 = cgraph->nodes[i];
 +    const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
-+    if (!fuse || !GGML_CUDA_CC_IS_RDNA3_5(cc) || s1->op != GGML_OP_SCALE || i + 4 >= cgraph->n_nodes) {
++    if (!fuse || !(GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) || s1->op != GGML_OP_SCALE || i + 4 >= cgraph->n_nodes) {
 +        return 0;
 +    }
 +    const ggml_tensor * th = cgraph->nodes[i + 1];
@@ -96641,10 +96640,10 @@ index e3f98d3dc..1de9b5343 100644
 +int ggml_cuda_mul_mat_q_swiglu_dense_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
 diff --git a/ggml/src/ggml-cuda/mmb.cu b/ggml/src/ggml-cuda/mmb.cu
 new file mode 100644
-index 000000000..14355c93e
+index 000000000..e9fbb6018
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/mmb.cu
-@@ -0,0 +1,9474 @@
+@@ -0,0 +1,9476 @@
 +#include "common-context.cuh"
 +#include "common-float.cuh"
 +#include "common.cuh"
@@ -98701,9 +98700,9 @@ index 000000000..14355c93e
 +    static const int v = [] { const char * e = getenv("GGML_CUDA_MMB_IQ3S_I8_GLU"); return e ? atoi(e) : 1; }();
 +    return v != 0;
 +}
-+// Exact-integer dense k-quant path on gfx11, RDNA3.5-scoped for now (TODO #496 extends it to RDNA3/RDNA4):
++// Exact-integer dense k-quant path on gfx11/gfx12 (RDNA3_0, RDNA3_5, RDNA4):
 +// Q4_K / Q5_K / Q6_K through v_wmma_i32_16x16x16_iu8 with the same per-32 arithmetic as the WMMA MMQ arm
-+// (DS4 for Q4_K/Q5_K, D4 for Q6_K).  Default ON on RDNA3.5; GGML_CUDA_MMB_KQUANT_I8=0 is the kill switch.
++// (DS4 for Q4_K/Q5_K, D4 for Q6_K).  Default ON on RDNA3/RDNA4; GGML_CUDA_MMB_KQUANT_I8=0 is the kill switch.
 +static bool mmb_kquant_i8_enabled() {
 +    static const int v = [] { const char * e = getenv("GGML_CUDA_MMB_KQUANT_I8"); return e ? atoi(e) : 1; }();
 +    return v != 0;
@@ -98951,7 +98950,7 @@ index 000000000..14355c93e
 +#endif
 +}
 +
-+// Exact per-32 Q8_1 x Q4_K/Q5_K/Q6_K INT8-WMMA dense GEMM on RDNA3.5 (gfx11; TODO #496 extends to RDNA3/RDNA4).
++// Exact per-32 Q8_1 x Q4_K/Q5_K/Q6_K INT8-WMMA dense GEMM on RDNA3_0/RDNA3_5 (gfx11) and RDNA4 (gfx12).
 +// Arithmetic matches the WMMA MMQ arm: Q4_K/Q5_K use the DS4 activation layout with half2(d, sum)
 +// scales and (d*sc, -dmin*m) half2 weight scales; Q6_K uses the D4 float d layout with per-16
 +// int8 scales folded into (float)sc*d and one WMMA per 16 values.
@@ -98962,7 +98961,7 @@ index 000000000..14355c93e
 +    const int dev = mmb_fp8_resolve_device(device);
 +    if (dev < 0) return false;
 +    const int cc = ggml_cuda_info().devices[dev].cc;
-+    if (!GGML_CUDA_CC_IS_RDNA3_5(cc)) return false;    // RDNA3.5 scope for now (TODO #496); other arches keep stock paths
++    if (!(GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc))) return false;    // gfx11/gfx12 only; other arches keep stock paths
 +    const ggml_type t = src0->type;
 +    if (t != GGML_TYPE_Q4_K && t != GGML_TYPE_Q5_K && t != GGML_TYPE_Q6_K) return false;
 +    if (mmb_gfx11_generic_dense_optin(t)) return false;
@@ -98979,11 +98978,13 @@ index 000000000..14355c93e
 +    if (K < 256 || (K % 256) != 0 || M < 1) return false;
 +    if (src1->ne[0] != K || dst->ne[0] != M || ggml_nrows(dst) != T) return false;
 +    if (T < mmb_kquant_i8_min_t() || T > INT32_MAX / 4) return false;
-+    // Q6_K above 256 rows is NOT stock MMQ on RDNA3_5: ggml_cuda_should_use_mmq sends it to the
-+    // higher-precision dequant + rocBLAS path, and the per-32 INT8-WMMA arithmetic is a lossy family
-+    // switch there (measured at ub 2048: mean KLD 0.003378 / same-top-p 96.814 % on Q4_K_M, below
-+    // the 98 % default-on floor).  Stay exact: serve Q6_K only where MMQ is the stock path.
-+    if (t == GGML_TYPE_Q6_K && T > 256) return false;
++    // Serve only where the arch's OWN stock path is MMQ: above its cutoff (RDNA3_5 Q6_K > 256,
++    // RDNA3_0 Q6_K > 128, RDNA4 Q4_K/Q6_K >= 1536 unless hipBLASLt is pinned off) the stock path
++    // is the higher-precision dequant + rocBLAS/hipBLASLt family, and the per-32 INT8-WMMA
++    // arithmetic is a lossy family switch there (measured at ub 2048 on RDNA3_5: mean KLD 0.003378 /
++    // same-top-p 96.814 % on Q4_K_M, below the 98 % default-on floor).  Stay exact: decline wherever
++    // ggml_cuda_should_use_mmq() says the stock route is not MMQ.
++    if (!ggml_cuda_should_use_mmq(t, cc, T, 0)) return false;
 +    return true;
 +#else
 +    GGML_UNUSED(src0); GGML_UNUSED(src1); GGML_UNUSED(dst); GGML_UNUSED(device); GGML_UNUSED(capturing);
@@ -101806,7 +101807,7 @@ index 000000000..14355c93e
 +#endif // GGML_USE_HIP
 +#if defined(GGML_USE_HIP)
 +// Fused FFN activation + per-32 Q8_1 activation cache for the exact MMB down projections
-+// (dense q8_0/q5_0/iq4_nl/iq3_s, dense Q4_K/Q5_K/Q6_K and routed MXFP4/IQ4); RDNA3.5-scoped for now (TODO #496).  Reads the pre-activation up-GEMM output x,
++// (dense q8_0/q5_0/iq4_nl/iq3_s, dense Q4_K/Q5_K/Q6_K and routed MXFP4/IQ4); RDNA3/RDNA4.  Reads the pre-activation up-GEMM output x,
 +// writes the SQR F32 output dst (same arithmetic as ffn_act_f32_kernel) and the int8 Q8_1 cache
 +// (same arithmetic as mmb_q80_quant_act_kernel) that the downstream matmul's mmb_q80_i8_activation
 +// will hit.
@@ -101884,7 +101885,11 @@ index 000000000..14355c93e
 +    static const bool on = [] { const char * e = getenv("GGML_CUDA_MMB_FFN_ACT_Q8_1"); return e == nullptr || atoi(e) != 0; }();
 +    if (!on || !x || !dst || !mm) return false;
 +    const int dev = mmb_fp8_resolve_device(ctx.device);
-+    if (dev < 0 || !GGML_CUDA_CC_IS_RDNA3_5(ggml_cuda_info().devices[dev].cc)) return false;   // RDNA3.5 scope for now (TODO #496)
++    if (dev < 0) return false;
++    {
++        const int cc = ggml_cuda_info().devices[dev].cc;
++        if (!(GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc))) return false;   // gfx11/gfx12 only
++    }
 +    if (x->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) return false;
 +    if (!ggml_is_contiguous(x) || !ggml_is_contiguous(dst)) return false;
 +    if (mm->op != GGML_OP_MUL_MAT && mm->op != GGML_OP_MUL_MAT_ID) return false;
@@ -104749,9 +104754,6 @@ index 000000000..14355c93e
 +    if (wtype != GGML_TYPE_IQ4_NL && wtype != GGML_TYPE_IQ4_XS && wtype != GGML_TYPE_MXFP4) {
 +        return false;
 +    }
-+    if (wtype == GGML_TYPE_MXFP4 && !GGML_CUDA_CC_IS_RDNA3_5(cc)) {
-+        return false;   // MXFP4 routed exact path is RDNA3.5-scoped for now (TODO #496)
-+    }
 +    const uintptr_t amask = wtype == GGML_TYPE_IQ4_XS ? 7u : wtype == GGML_TYPE_MXFP4 ? 1u : 3u;
 +    if (arena_ptr != nullptr && ((uintptr_t) arena_ptr & amask) != 0u) {
 +        return false;
@@ -104784,7 +104786,6 @@ index 000000000..14355c93e
 +    // RDNA3/RDNA3_5.  Every other weight type keeps the stock routed MMQ path; the old divergent
 +    // BF16-dequantising routed tile was removed once the exact path replaced it (r604, TODO #474).
 +    if (src0->type != GGML_TYPE_IQ4_NL && src0->type != GGML_TYPE_IQ4_XS && src0->type != GGML_TYPE_MXFP4) return false;
-+    if (src0->type == GGML_TYPE_MXFP4 && !GGML_CUDA_CC_IS_RDNA3_5(cc)) return false;   // RDNA3.5 scope for now (TODO #496)
 +    const uintptr_t amask = src0->type == GGML_TYPE_IQ4_XS ? 7u : src0->type == GGML_TYPE_MXFP4 ? 1u : 3u;
 +    if (src0->data != nullptr && ((uintptr_t) src0->data & amask) != 0u) return false;
 +    if (src0->type == GGML_TYPE_IQ4_XS && ((size_t) src0->nb[2] & 7u) != 0u) return false;
@@ -226146,7 +226147,7 @@ index c4ae98f33..f87c1263b 100644
 @@ -51,6 +51,52 @@ struct test_mul_mat_reorder_then_big_batch : public test_case {
      }
  };
-
+ 
 +// Two MUL_MATs of one quantized weight on two views of one tensor that differ only in their offset.  A backend that
 +// caches the quantized activation must not give the second product the rows of the first.
 +struct test_mul_mat_offset_views : public test_case {
@@ -226211,7 +226212,7 @@ index c4ae98f33..f87c1263b 100644
 @@ -985,6 +1036,13 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
          test_cases.emplace_back(new test_mul_mat_reorder_then_big_batch(type, 128));
      }
-
+ 
 +    for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q8_0}) {
 +        for (int64_t n : {1, 2, 4, 8}) {
 +            test_cases.emplace_back(new test_mul_mat_offset_views(type, n, 0, 8));

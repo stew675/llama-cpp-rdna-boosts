@@ -1,4 +1,4 @@
-From a1d300820bb78fcca2ceab7ebd6e6e9d48134e12 Mon Sep 17 00:00:00 2001
+From 8be29fd1607440dd7f657853893946d4ff0e1ea8 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:47 -0600
 Subject: [PATCH 06/20] rdna-boosts: block 0006: the MoE family: MMB quantized
@@ -236,13 +236,15 @@ plus the unary.cu ffn_act_f32 kernel (same activation chain, skips the F32 outpu
 matmul is the sole data consumer; kill switches GGML_CUDA_MMB_FFN_ACT_Q8_1=0 and
 GGML_CUDA_FFN_ACT_F32=0).  Record WORKLOG.md 261224.001; TODO #496 tracks extending the same sequence
 to RDNA3 and RDNA4.  No new block.
+
+r655: TODO #496 extension -- the dense exact per-32 Q4_K/Q5_K/Q6_K INT8-WMMA arm now serves RDNA3_0/RDNA3_5/RDNA4 and admits only where the arch's own ggml_cuda_should_use_mmq() keeps the stock dense path on MMQ (RDNA3_5 Q6_K T<=256, RDNA3_0 Q6_K T<=128, RDNA4 declines the Q4_K/Q6_K ne11>=1536 hipBLASLt route); the fused FFN activation/Q8_1 helper is enabled on gfx11/gfx12.
 ---
  ggml/src/ggml-backend-meta.cpp                |    5 +
  ggml/src/ggml-cuda/common-context.cuh         |    4 +
  ggml/src/ggml-cuda/ggml-cuda.cu               |   12 +
  ggml/src/ggml-cuda/hyperconn.cu               |    2 +
  ggml/src/ggml-cuda/mm.cuh                     |    4 +
- ggml/src/ggml-cuda/mmb.cu                     | 8578 +++++++++++++++++
+ ggml/src/ggml-cuda/mmb.cu                     | 8584 +++++++++++++++++
  ggml/src/ggml-cuda/mmb.cuh                    |   38 +
  ggml/src/ggml-cuda/mmq-config.cuh             |    5 +
  ggml/src/ggml-cuda/mmq-moe-kq-f16.cu          | 5059 ++++++++++
@@ -265,7 +267,7 @@ to RDNA3 and RDNA4.  No new block.
  tests/test-backend-ops/fusion.cpp             |   22 +
  tests/test-backend-ops/gemm.cpp               |   38 +
  tests/test-moe-kq-i8-q50-q80.cpp              |  506 +
- 28 files changed, 16075 insertions(+), 37 deletions(-)
+ 28 files changed, 16081 insertions(+), 37 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/mmq-moe-kq-f16.cu
  create mode 100644 ggml/src/ggml-cuda/mmq-moe-kq-f16.cuh
  create mode 100644 ggml/src/ggml-cuda/mmq-moe-kq.cu
@@ -408,10 +410,10 @@ index 05081808d..5979ab7c2 100644
      // GGML_CUDA_MWR_EXACT=0: the fold's pre-r324 fma-contracted sum (the standalone kernels contract too, one knob)
      bool red_contract = false;
 diff --git a/ggml/src/ggml-cuda/mmb.cu b/ggml/src/ggml-cuda/mmb.cu
-index 808b62766..55bfc482f 100644
+index 808b62766..42f2109e1 100644
 --- a/ggml/src/ggml-cuda/mmb.cu
 +++ b/ggml/src/ggml-cuda/mmb.cu
-@@ -1,27 +1,7061 @@
+@@ -1,27 +1,7067 @@
 +#include "common-context.cuh"
 +#include "common-float.cuh"
 +#include "common.cuh"
@@ -2247,9 +2249,9 @@ index 808b62766..55bfc482f 100644
 +    static const int v = [] { const char * e = getenv("GGML_CUDA_MMB_IQ3S_I8_GLU"); return e ? atoi(e) : 1; }();
 +    return v != 0;
 +}
-+// Exact-integer dense k-quant path on gfx11, RDNA3.5-scoped for now (TODO #496 extends it to RDNA3/RDNA4):
++// Exact-integer dense k-quant path on gfx11/gfx12 (RDNA3_0, RDNA3_5, RDNA4):
 +// Q4_K / Q5_K / Q6_K through v_wmma_i32_16x16x16_iu8 with the same per-32 arithmetic as the WMMA MMQ arm
-+// (DS4 for Q4_K/Q5_K, D4 for Q6_K).  Default ON on RDNA3.5; GGML_CUDA_MMB_KQUANT_I8=0 is the kill switch.
++// (DS4 for Q4_K/Q5_K, D4 for Q6_K).  Default ON on RDNA3/RDNA4; GGML_CUDA_MMB_KQUANT_I8=0 is the kill switch.
 +static bool mmb_kquant_i8_enabled() {
 +    static const int v = [] { const char * e = getenv("GGML_CUDA_MMB_KQUANT_I8"); return e ? atoi(e) : 1; }();
 +    return v != 0;
@@ -2497,7 +2499,7 @@ index 808b62766..55bfc482f 100644
 +#endif
 +}
 +
-+// Exact per-32 Q8_1 x Q4_K/Q5_K/Q6_K INT8-WMMA dense GEMM on RDNA3.5 (gfx11; TODO #496 extends to RDNA3/RDNA4).
++// Exact per-32 Q8_1 x Q4_K/Q5_K/Q6_K INT8-WMMA dense GEMM on RDNA3_0/RDNA3_5 (gfx11) and RDNA4 (gfx12).
 +// Arithmetic matches the WMMA MMQ arm: Q4_K/Q5_K use the DS4 activation layout with half2(d, sum)
 +// scales and (d*sc, -dmin*m) half2 weight scales; Q6_K uses the D4 float d layout with per-16
 +// int8 scales folded into (float)sc*d and one WMMA per 16 values.
@@ -2508,7 +2510,7 @@ index 808b62766..55bfc482f 100644
 +    const int dev = mmb_fp8_resolve_device(device);
 +    if (dev < 0) return false;
 +    const int cc = ggml_cuda_info().devices[dev].cc;
-+    if (!GGML_CUDA_CC_IS_RDNA3_5(cc)) return false;    // RDNA3.5 scope for now (TODO #496); other arches keep stock paths
++    if (!(GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc))) return false;    // gfx11/gfx12 only; other arches keep stock paths
 +    const ggml_type t = src0->type;
 +    if (t != GGML_TYPE_Q4_K && t != GGML_TYPE_Q5_K && t != GGML_TYPE_Q6_K) return false;
 +    if (mmb_gfx11_generic_dense_optin(t)) return false;
@@ -2525,11 +2527,13 @@ index 808b62766..55bfc482f 100644
 +    if (K < 256 || (K % 256) != 0 || M < 1) return false;
 +    if (src1->ne[0] != K || dst->ne[0] != M || ggml_nrows(dst) != T) return false;
 +    if (T < mmb_kquant_i8_min_t() || T > INT32_MAX / 4) return false;
-+    // Q6_K above 256 rows is NOT stock MMQ on RDNA3_5: ggml_cuda_should_use_mmq sends it to the
-+    // higher-precision dequant + rocBLAS path, and the per-32 INT8-WMMA arithmetic is a lossy family
-+    // switch there (measured at ub 2048: mean KLD 0.003378 / same-top-p 96.814 % on Q4_K_M, below
-+    // the 98 % default-on floor).  Stay exact: serve Q6_K only where MMQ is the stock path.
-+    if (t == GGML_TYPE_Q6_K && T > 256) return false;
++    // Serve only where the arch's OWN stock path is MMQ: above its cutoff (RDNA3_5 Q6_K > 256,
++    // RDNA3_0 Q6_K > 128, RDNA4 Q4_K/Q6_K >= 1536 unless hipBLASLt is pinned off) the stock path
++    // is the higher-precision dequant + rocBLAS/hipBLASLt family, and the per-32 INT8-WMMA
++    // arithmetic is a lossy family switch there (measured at ub 2048 on RDNA3_5: mean KLD 0.003378 /
++    // same-top-p 96.814 % on Q4_K_M, below the 98 % default-on floor).  Stay exact: decline wherever
++    // ggml_cuda_should_use_mmq() says the stock route is not MMQ.
++    if (!ggml_cuda_should_use_mmq(t, cc, T, 0)) return false;
 +    return true;
 +#else
 +    GGML_UNUSED(src0); GGML_UNUSED(src1); GGML_UNUSED(dst); GGML_UNUSED(device); GGML_UNUSED(capturing);
@@ -5154,7 +5158,7 @@ index 808b62766..55bfc482f 100644
 +#endif // GGML_USE_HIP
 +#if defined(GGML_USE_HIP)
 +// Fused FFN activation + per-32 Q8_1 activation cache for the exact MMB down projections
-+// (dense q8_0/q5_0/iq4_nl/iq3_s, dense Q4_K/Q5_K/Q6_K and routed MXFP4/IQ4); RDNA3.5-scoped for now (TODO #496).  Reads the pre-activation up-GEMM output x,
++// (dense q8_0/q5_0/iq4_nl/iq3_s, dense Q4_K/Q5_K/Q6_K and routed MXFP4/IQ4); RDNA3/RDNA4.  Reads the pre-activation up-GEMM output x,
 +// writes the SQR F32 output dst (same arithmetic as ffn_act_f32_kernel) and the int8 Q8_1 cache
 +// (same arithmetic as mmb_q80_quant_act_kernel) that the downstream matmul's mmb_q80_i8_activation
 +// will hit.
@@ -5232,7 +5236,11 @@ index 808b62766..55bfc482f 100644
 +    static const bool on = [] { const char * e = getenv("GGML_CUDA_MMB_FFN_ACT_Q8_1"); return e == nullptr || atoi(e) != 0; }();
 +    if (!on || !x || !dst || !mm) return false;
 +    const int dev = mmb_fp8_resolve_device(ctx.device);
-+    if (dev < 0 || !GGML_CUDA_CC_IS_RDNA3_5(ggml_cuda_info().devices[dev].cc)) return false;   // RDNA3.5 scope for now (TODO #496)
++    if (dev < 0) return false;
++    {
++        const int cc = ggml_cuda_info().devices[dev].cc;
++        if (!(GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc))) return false;   // gfx11/gfx12 only
++    }
 +    if (x->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) return false;
 +    if (!ggml_is_contiguous(x) || !ggml_is_contiguous(dst)) return false;
 +    if (mm->op != GGML_OP_MUL_MAT && mm->op != GGML_OP_MUL_MAT_ID) return false;
@@ -7473,7 +7481,7 @@ index 808b62766..55bfc482f 100644
  }
  int mmb_min_t() { return mmb_policy<int>([](int d) { const char * e = getenv("GGML_CUDA_MMB_MIN_T"); return e ? atoi(e) : mmb_cfg_for_device(d).min_t; }); }
  // F32 dense weights: historically DEFAULT OFF (the 2026-09-19 session-4 note); SUPERSEDED by the
-@@ -49,31 +7083,742 @@ int mmb_min_t() { return mmb_policy<int>([](int d) { const char * e = getenv("GG
+@@ -49,31 +7089,742 @@ int mmb_min_t() { return mmb_policy<int>([](int d) { const char * e = getenv("GG
  //
  // Modes: 0 = off (all rocBLAS), 1 = shape-aware (default), 2 = every F32 GEMM through MMB (the
  // pre-2026-09-19 behaviour, kept for A/B).
@@ -8216,7 +8224,7 @@ index 808b62766..55bfc482f 100644
  bool ggml_cuda_mmb_active() { return mmb_enabled(); }
  // NOTE (TODO #115): there is deliberately no type-only "would MMB take this weight" predicate here.
  // A fusion that stands down for MMB must ask ggml_cuda_mmb_supported_mm()/_supported_mmid(), the
-@@ -87,3 +7832,836 @@ bool ggml_cuda_mmb_res16() { return mmb_policy<int>([](int d) { const char * e =
+@@ -87,3 +7838,836 @@ bool ggml_cuda_mmb_res16() { return mmb_policy<int>([](int d) { const char * e =
  // Validated weight layouts for hc_gate_mix_kernel: 0=IQ4_NL, 1=Q8_0, 2=BF16.
  // F16 is deliberately excluded (converting F16 -> BF16 loses 3 mantissa bits);
  // Q5_K/Q5_0 are excluded (no real-model T >= 256 KLD validation; only seen on nextn layers).

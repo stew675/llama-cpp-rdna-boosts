@@ -569,7 +569,7 @@ both weight classes) and `LLAMA_HC_MIX_PLANAR` (the planar output, both ops).  G
 | `GGML_QSA_TOPK_REGULAR` | **on** | kill-switch | `0` sends the QSA indexer top-k back to the cell-level block path.  The regular-layout fast path (one stream, derived visibility, a cache in position order) is validated by a device-side check kernel on every call; the fast path is bit-identical by construction and counts per BLOCK instead of per cell.  A cache that is not position-ordered DECLINES the check and takes the cell-level path, so the arm is inert rather than wrong there.  Gate `scripts/gate-qsa-topk-regular.sh`. |
 | `GGML_QSA_TOPK_REGULAR_LOG` | off | **diagnostic** | `1` prints one `indexer-topk regular: …` line on stderr per launch for the first 4, because the fast path's fallback is SILENT — a cache that stops being position-ordered takes the cell-level path and every text gate stays green while the whole win is gone.  The verdict is a device flag mirrored to mapped pinned memory by the check kernel itself (part of a captured graph, where a host sync is not legal), so the line reports the launch BEFORE it.  0 lines on a `TOPK_REGULAR=0` arm proves the census sensitive. |
 | `GGML_HIP_FA_TILE_GQA6_FOLD` | **on** | kill-switch | `0` stands the padded GQA-6 tile fold (block 05) down and takes the ordinary `ncols2 = 2` tile launcher, i.e. the pre-r376 kernel.  The fold places the six real query heads of a head-256/256 GQA-6 pair in ONE padded eight-column block (`ncols1 1, ncols2 8`), so a query row crosses a native q8_0 K/V cache once instead of three times; it is a separate kernel TU (the ordinary instantiations do not move at all) gated to `RDNA3_0` + a symmetric native q8_0 K/V pair + `n_q <= 8`.  It is **not** bit-identical by construction — the reduction grouping differs from the unfolded kernel, so it can move a greedy near-tie — and it moved none in any measured cell (gfx1100 and gfx1201: decode-width KLD 0.000000 / same-top-p 100.000 % in both arms and identical text).  The arm is proved by its one-shot INFO census at `-lv 4` (`padded GQA-6 tile fold ON`), which the gate requires at >= 1 and 0 in the kill-switch arm.  Gate: `scripts/gate-gqa6-fold.sh` (`MANIFESTS.md` gate 50). |
-| `GGML_CUDA_MMB_ROUTED` | `1` on RDNA3/RDNA3_5, `0` on RDNA4 | **kill-switch** (routed MMB) | On RDNA3/RDNA3_5 the routed MMB path is **exact** for `IQ4_NL` and `IQ4_XS` (`Q8_1 x IQ4_NL/IQ4_XS` per-32 INT8-WMMA GEMM + fused `gate+up+SwiGLU`, r558 / A7), and on **RDNA3.5 only** since r621 also exact per-32 for `MXFP4` (`mmb_routed_exact_gemm_kernel` WTYPE 2, doubled-E2M1 LUT, per-32 E8M0 weight scales); every other routed weight type stands down to stock MMQ.  RDNA4 has no routed MMB path (off; the old opt-in BF16 routed kernels were removed at r604, TODO #474) so `=1` is inert there.  `=0` restores stock routed MMQ on every arch (`MUL_MAT_ID` + fused GLU; the r557 skipped-slot zeroing contract is unchanged).  RDNA3/RDNA3_5 default `GGML_CUDA_MMB_ROUTED_THRESH`/`_GLU_THRESH` to **64**; census under `GGML_CUDA_MMB_LOG=1`: `MMB_ROUTED_EXACT_CENSUS ... exact_per32=1` (and `MMB_GLU fused` for the fused lane); the exact-fallback A7 point reads -0.000004 / 100.000 % vs `=0`.  The old BF16 routed arm was stood down on RDNA3_0 in r376 (issue #385) and removed at r604; at r559 the exact routed path is default ON there too (gfx1100 default `-0.000004 / 100.000 %` vs stock, `+7.2 / +7.5 %` pp2048/4096). |
+| `GGML_CUDA_MMB_ROUTED` | `1` on RDNA3/RDNA3_5, `0` on RDNA4 | **kill-switch** (routed MMB) | On RDNA3/RDNA3_5 the routed MMB path is **exact** for `IQ4_NL` and `IQ4_XS` (`Q8_1 x IQ4_NL/IQ4_XS` per-32 INT8-WMMA GEMM + fused `gate+up+SwiGLU`, r558 / A7), and since r621 (r655 on RDNA3_0) also exact per-32 for `MXFP4` (`mmb_routed_exact_gemm_kernel` WTYPE 2, doubled-E2M1 LUT, per-32 E8M0 weight scales); every other routed weight type stands down to stock MMQ.  RDNA4 has no routed MMB path (off; the old opt-in BF16 routed kernels were removed at r604, TODO #474) so `=1` is inert there.  `=0` restores stock routed MMQ on every arch (`MUL_MAT_ID` + fused GLU; the r557 skipped-slot zeroing contract is unchanged).  RDNA3/RDNA3_5 default `GGML_CUDA_MMB_ROUTED_THRESH`/`_GLU_THRESH` to **64**; census under `GGML_CUDA_MMB_LOG=1`: `MMB_ROUTED_EXACT_CENSUS ... exact_per32=1` (and `MMB_GLU fused` for the fused lane); the exact-fallback A7 point reads -0.000004 / 100.000 % vs `=0`.  The old BF16 routed arm was stood down on RDNA3_0 in r376 (issue #385) and removed at r604; at r559 the exact routed path is default ON there too (gfx1100 default `-0.000004 / 100.000 %` vs stock, `+7.2 / +7.5 %` pp2048/4096). |
 
 *The opt-in and tuning rows for this section are in [`ENVIRONMENT.md`](ENVIRONMENT.md) §8.*
 
@@ -974,17 +974,19 @@ completely silent.
 
 *The default-on and opt-in catalogue rows for this section are in [`ENVIRONMENT.md`](ENVIRONMENT.md) §10.9.*
 
-### 10.11 Dense exact k-quants, routed MXFP4 and fused FFN activation — RDNA3.5 kill-switch order, debug line and gate coverage (blocks `0006`/`0007`/`0012`/`0016`, r621)
+### 10.11 Dense exact k-quants, routed MXFP4 and fused FFN activation — RDNA3/RDNA4 kill-switch order, debug line and gate coverage (blocks `0006`/`0007`/`0012`/`0016`, r621/r655)
 
 **Kill-switch order.**  `GGML_CUDA_MMB_ROUTED=0` (or `GGML_CUDA_MMB=0`) restores stock routed MMQ for MXFP4
-experts; on RDNA3.5 it also disables the routed `MMB_ROUTED_EXACT_CENSUS` path.  For the FFN activation chain,
-`GGML_CUDA_MMB_FFN_ACT_Q8_1=0` drops the fused `Q8_1` helper and leaves `GGML_CUDA_FFN_ACT_F32=1` to run the
-F32-only fused kernel; `GGML_CUDA_FFN_ACT_F32=0` restores the separate softcap and ReLU/SQR launches (and
-`GGML_CUDA_DISABLE_FUSION=1` is the graph-wide fallback).  For the dense k-quant arm,
-`GGML_CUDA_MMB_KQUANT_I8=0` returns Q4_K/Q5_K/Q6_K to the stock path (`Q6_K` at `T > 256` is stock rocBLAS
-regardless; the arm declines above 256 so the default stays exact and does not take that family switch — measured
-mean KLD `0.003378` / same-top-p `96.814 %` on Q4_K_M at `-ub 2048`, below the 98 % floor).  `GGML_CUDA_MMB_KQUANT_I8_MIN_T`
-lowers/raises the dense arm's token floor (default 128; Q6_K remains capped at 256).
+experts; on RDNA3_0/RDNA3_5 it also disables the routed `MMB_ROUTED_EXACT_CENSUS` path (RDNA4 has no routed MMB
+path and stays on stock MMQ).  For the FFN activation chain, `GGML_CUDA_MMB_FFN_ACT_Q8_1=0` drops the fused
+`Q8_1` helper and leaves `GGML_CUDA_FFN_ACT_F32=1` to run the F32-only fused kernel; `GGML_CUDA_FFN_ACT_F32=0`
+restores the separate softcap and ReLU/SQR launches (and `GGML_CUDA_DISABLE_FUSION=1` is the graph-wide
+fallback).  On RDNA4 the older decode-side `GGML_CUDA_FFN_ACT_Q8_1` (MMVQ) matcher is separate and still first;
+the r621/r655 prefill matcher serves the remaining chain.  For the dense k-quant arm,
+`GGML_CUDA_MMB_KQUANT_I8=0` returns Q4_K/Q5_K/Q6_K to the stock path; the arm declines only where the arch's own
+`ggml_cuda_should_use_mmq()` keeps the stock path on MMQ (RDNA3_5 Q6_K `T > 256`, RDNA3_0 Q6_K `T > 128`, and
+RDNA4's default Q4_K/Q6_K `ne11 >= 1536` hipBLASLt-BF16 route all decline and keep the stock family), so the
+default stays exact.  `GGML_CUDA_MMB_KQUANT_I8_MIN_T` lowers/raises the dense arm's token floor (default 128).
 
 **Debug line (`GGML_CUDA_MMB_LOG=1`).**  The dense k-quant launcher prints up to 8 `MMB_KQUANT type=<type> M=<m>
 K=<k> T=<t>` lines per quant type (the first launches of each `QT` template), alongside the existing
@@ -995,7 +997,9 @@ with `FFN_ACT_F32=0` returns no fused line in a kernel trace.
 
 **Op and gate coverage.**  `tests/test-backend-ops -o MUL_MAT` filtered by `-p 'type_a=q[456]_K'` exercises the dense
 k-quant path (the `m=128,n=256,k=4096` shapes reach the `T=256` Q6_K boundary), and `MUL_MAT_ID` with MXFP4
-reaches WTYPE 2 on RDNA3.5.  The model-level oracle is `scripts/gate-prefill-logits.sh`:
+reaches WTYPE 2 on RDNA3_0/RDNA3_5 (RDNA4 keeps stock routed MMQ).  Full `-o MUL_MAT` 3796/3796 and `-o
+MUL_MAT_ID` 1805/1805 pass on both gfx1100 and gfx1201 in the r655 validation.  The model-level oracle is
+`scripts/gate-prefill-logits.sh`:
 
 * `--ab "GGML_CUDA_MMB_KQUANT_I8=0"` on `Qwen3.5-9B-Q6_K` at `--ctx 512 --chunks 8 --ub 256`:
   **0.000000 / 100.000 %** (exact vs stock MMQ; base PPL 8.4679, pins
@@ -1012,7 +1016,13 @@ reaches WTYPE 2 on RDNA3.5.  The model-level oracle is `scripts/gate-prefill-log
   `798 chars sha=b6b73e1f2ff6`, Q6_K `851 chars sha=7edaed14a553`.  `llama-bench` same-build A/B (`-b 2048 -ub 2048
   -p 512,2048 -n 128 -r 2`, pins): original MXFP4 pp512 `940.88 -> 1046.78` (+11.3 %), pp2048 `1044.65 -> 1203.04`
   (+15.2 %), tg128 `31.66 -> 31.79` (+0.4 %); Q4_K_M pp512 `894.83 -> 957.65` (+7.0 %), pp2048 `1016.97 -> 1113.85`
-  (+9.5 %), tg128 `41.35 -> 41.61` (+0.6 %).  RDNA3_0/RDNA4 are deliberately out of scope here (`TODO #496`).
+  (+9.5 %), tg128 `41.35 -> 41.61` (+0.6 %).  r655 added the RDNA3_0/RDNA4 points: gfx1100 Q4_K_M vs
+  `GGML_CUDA_MMB_KQUANT_I8=0` **-0.000011 / 100.000 %** (Q5_K **-0.000012**, Q6_K `-ub 128` **0.000001**),
+  routed MXFP4 on NemoChonk **0.000000 / 100.000 %** and gpt-oss-20B **-0.000000 / 99.902 %** (one near-tie),
+  FFN pair **0.000000 / 100.000 %**; gfx1201 Q4_K_M/Q5_K/Q6_K **-0.000000 / 100.000 %** (Q5_K `0.000001`) and
+  NemoChonk 3-device tensor FFN pair **-0.000000 / 100.000 %**.  Same-build gfx1100 routed `gpt-oss-20B-MXFP4_MOE`
+  pp512/pp2048 **+25.7 % / +14.2 %**; gfx1100 Q4_K_M +0.1 % / +0.7 %; gfx1201 Q4_K_M +1.3 % / +0.1 % (all
+  pinned `ROCBLAS_USE_HIPBLASLT=0`).
 
 ---
 
@@ -3010,7 +3020,7 @@ cap are the one behavioural change (NemoChonk under a tensor split).  The tuning
 | `GGML_CUDA_NC_GDN_FRONT` | unset / `1` = on | **kill-switch** | RDNA4 NemoChonk GDN front one-kernel fold (q/k l2 norms, scale, pads, gate pad); `0` off. |
 | `GGML_CUDA_NC_GDN_TAIL` | unset / `1` = on | **kill-switch** | RDNA4 NemoChonk GDN tail one-kernel fold (gated SILU, RMS norm, norm weight, Q8_1); `0` off. |
 | `GGML_CUDA_NC_GDN_VERIFY` | unset / `1` = on | **kill-switch** | RDNA4 GDN front/tail folds at the MTP verify width (2..4 tokens, also 2..4 concurrent one-token sequences); `0` keeps them one-token only. |
-| `GGML_CUDA_FFN_ACT_Q8_1` | unset / `1` = on | **kill-switch** | RDNA4 decode-side FFN activation chain (SCALE→TANH→SCALE→RELU→SQR) and the down projection's Q8_1 input in one kernel; `0` off.  The separate RDNA3.5 prefill-side `GGML_CUDA_MMB_FFN_ACT_Q8_1` / `GGML_CUDA_FFN_ACT_F32` are in §10.11. |
+| `GGML_CUDA_FFN_ACT_Q8_1` | unset / `1` = on | **kill-switch** | RDNA4 decode-side FFN activation chain (SCALE→TANH→SCALE→RELU→SQR) and the down projection's Q8_1 input in one kernel; `0` off.  The separate RDNA3/RDNA4 prefill-side `GGML_CUDA_MMB_FFN_ACT_Q8_1` / `GGML_CUDA_FFN_ACT_F32` are in §10.11. |
 | `GGML_CUDA_HC_READ_NORM` | unset / `1` = on | **kill-switch** | RDNA4 hyper-connection read folded into the following RMS norm + Q8_1 kernel; `0` off. |
 | `GGML_CUDA_HC_WRITE_READ_NORM` | unset / `1` = on | **kill-switch** | RDNA4 hyper-connection write + read + RMS norm + Q8_1 in one kernel; `0` off (also needs `GGML_CUDA_HC_WRITE_FUSE=1` and `GGML_CUDA_HC_READ_NORM=1`). |
 | `GGML_CUDA_MOE_RED_RPB` | unset = auto | **A/B / test** | RDNA4 MoE down + weighted-reduction rows per block: auto takes 4 rows/block when 8 leaves fewer than 32 blocks per multiprocessor, else 8; `2`/`4`/`8` force a value; `0` restores the pre-rule 8. |
