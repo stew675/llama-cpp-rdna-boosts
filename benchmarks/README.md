@@ -24,6 +24,17 @@ gamut; the **v1** record (curl + `/completion`) is preserved for history.
 > clean-apply build; depth-16384 3-GPU hybrid 38.71 t/s unpinned) and the
 > benchy depth-16384 protocol in `wip/HANDOFF.md`.
 
+## 2026-12-25 — PR #645 CPU-miss MoE expert pool assessment (r642, opt-in default OFF)
+
+**`WORKLOG.md` 261225.026/.027** + [`2026-12-25-pr645-moe-cpu-miss-pool.md`](2026-12-25-pr645-moe-cpu-miss-pool.md) —
+Qwen3.6-35B-A3B Q4_K_M, 1 GPU, `-ncmoe 40`, 1024 MiB arena, heat prior pinned: real-text 1024-token
+greedy generation off 36.9 t/s vs opt-in 44.9 t/s (+21.7 %) with different greedy text; 2/4/8 GiB arenas
+neutral; synthetic random-token `llama-bench -p 512 -n 1024` off ~50 vs auto 36.8 t/s (-26 %) and
+timing-dependent (57.9 vs 36.8 on repeat); opt-in prefill-logit KLD 0.001368 / 98.413 % (base PPL
+7.7226). Shipped opt-in default OFF with gate 87 `scripts/gate-moe-cpu-pool.sh`; campaign
+[`wip/moe-cpu-overlap/`](../wip/moe-cpu-overlap/README.md) reopened for the auto-policy, graph/fault,
+concurrency and long-context follow-ups.
+
 ## 2026-11-19 — a fusion's overlap test must test the buffers the kernel reads: the GDN conv + q/k norm fold on a deferred conv-state gather (r320, PR #316)
 
 **`WORKLOG.md` 261119.004** + [`2026-11-19-gdn-norm-deferred-gather.md`](2026-11-19-gdn-norm-deferred-gather.md) —

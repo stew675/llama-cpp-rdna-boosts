@@ -1,17 +1,37 @@
 # Overlapping the CPU expert pool with the GPU (the Strata shape)
 
-**Status: OPEN / scoping (2026-10-05); implementation landed as an OPT-IN arm at r642 (2026-12-25).**
-**Update 2026-12-25 (r642):** contributor PR #645 implements this campaign's per-op CPU-miss pool
-overlay as an opt-in feature, **default OFF** (`MOE_CPU_MISS_POOL`; `auto`/`1` enables), folded into
-blocks `0001` + `0012` + `0016` with gate 87.  It is useful on real-text high-miss shapes (1024-token
-Qwen3.6 35B Q4_K_M, 1 GiB arena: 44.9 vs 36.9 t/s) and neutral when the arena covers the active set,
-but the auto policy is not yet robust and active CPU/GPU arithmetic intentionally breaks greedy purity
-(`GREEDY-PURITY.md` §130).  **Remaining work** (see `archive/work/pr-645-moe-cpu-miss-pool-r635/RESOLUTION.md`):
-a benefit oracle for auto (periodic CPU/GPU sampling or startup CPU benchmark plus GPU-time threshold;
-never freeze a share from prefill; include wait latency), graph-capture + fault fallback, per-stream
-doorbell reentrancy, host-pool slot lifetime fencing, and the campaign milestones O0-O4 still open
-below (the prefill-side role, long-horizon coherence at 32K/128K, acceptance/two-slot purity, upstream
-applicability).  Do not propose default-on until those land.
+**Status: OPEN / ACTIVE (reopened by implementation at r642, 2026-12-25).**
+This campaign was retired on 2026-10-26 after the O0 measurement; the `wip/` copy was kept deliberately as
+the record.  **On 2026-12-25 (r642) contributor PR #645 landed an implementation of the CPU-miss pool
+overlay as an OPT-IN, DEFAULT-OFF arm**, so the campaign is active again for its remaining work (the
+original archived refutation is still at [`archive/work/moe-cpu-overlap/`](../archive/work/moe-cpu-overlap/RESOLUTION.md)).
+
+**Implementation status (r642, PR #645, `@zhq445078388`, register):**
+- PR: https://github.com/stew675/llama-cpp-rdna-boosts/pull/645 (integrated, not merged; closed completed).
+- Release: `v20-9c6a37dab-r642`, tree `963235beaf1575c7381f72df42a633e616219c54`, derived tip `66a9fa776`.
+- Blocks: `0001` (new `moe-cpu-pool-plan.h`, `moe-cpu-pool-kernels.h`, `moe-cpu-pool.{h,cu}`,
+  `tests/test-moe-cpu-pool.cpp` + CMake), `0012` (`moe-expert-cache.{cu,h}`, `mmvq-moe.cu` wiring),
+  `0016` (`ggml-cuda.cu` pass hooks).  No block added, renumbered or retired.
+- Switch: **`MOE_CPU_MISS_POOL` is opt-in, default OFF** (`auto`/`1` enables; `0`/unset inert).  Tuning
+  variables `MOE_CPU_MISS_POOL_PCIE_FRAC`, `_THREADS`, `_MIN_COMMIT_MIB`, `_L2_ONLY`, `_DEVREMAP` are in
+  [`ENVIRONMENT.md`](../ENVIRONMENT.md) §69 and [`DIAGNOSTIC.md`](../DIAGNOSTIC.md) §69.
+- Gate: **87** `scripts/gate-moe-cpu-pool.sh` (discrete-GPU only; default/off inertness + opt-in
+  armed/batches/jobs/timeouts/census).  Docs: `GREEDY-PURITY.md` §130, `INVARIANTS.md` r642,
+  `scripts/numeric-defaults.tsv` `r642-moe-cpu-miss-pool`, `MANIFESTS.md` gate 87, `patches/README.md`
+  261225.026, `WORKLOG.md` 261225.026/.027.
+- Assessment and evidence: [`benchmarks/2026-12-25-pr645-moe-cpu-miss-pool.md`](../benchmarks/2026-12-25-pr645-moe-cpu-miss-pool.md);
+  archived submission + `RESOLUTION.md`: [`archive/work/pr-645-moe-cpu-miss-pool-r635/`](../archive/work/pr-645-moe-cpu-miss-pool-r635/README.md).
+- Measured: real-text 1024-token greedy (`code-python`, Qwen3.6 35B Q4_K_M, 1 GiB arena, 1 GPU): opt-in
+  44.9 t/s vs off 36.9 t/s (+21.7 %) with different greedy text; 2/4/8 GiB arenas neutral; synthetic
+  random-token `llama-bench -p 512 -n 1024` regressed -26 % and was timing-dependent; opt-in prefill-logit
+  KLD 0.001368 / 98.413 % (base PPL 7.7226).  Active CPU/GPU arithmetic intentionally breaks greedy purity
+  while active (`GREEDY-PURITY.md` §130).
+- **Remaining work (campaign still open; invited from the submitter):** a benefit oracle for auto
+  (periodic CPU/GPU sampling or startup CPU benchmark with a GPU-time threshold; include wait latency;
+  never freeze from prefill), graph-capture invalidation + timeout/fault fallback, per-stream doorbell
+  reentrancy, host-pool slot lifetime fencing, the `-sm layer`/`-sm tensor` and server-concurrency
+  matrix, long-horizon coherence at 32K/128K, acceptance/two-slot purity, the prefill-side role, and
+  upstream applicability.  Do not propose default-on until those land.
 
 **Original scoping (2026-10-05).** Maintainer: yes, keen — Strata demonstrates it works. The
 previous statement that it "cannot be done effectively" was about the shape we tried (an interleaved
@@ -22,7 +42,10 @@ in the fork.
 Related: `archive/work/moe-cache-autosize/` (the other half), `archive/work/moe-expert-cache/WORKLOG.md`
 §"CPU-COMPUTES-THE-MISSES ARM" (the prior negative result), `archive/work/tensor-split-expert-split/README.md`
 §26 (the Strata read), `~Strata` `src/core/expert_source.cpp`, `src/program/generate.cpp`,
-`src/kernels/cpu/pool.cpp`.
+`src/kernels/cpu/pool.cpp`.  Current implementation: PR #645,
+[`archive/work/pr-645-moe-cpu-miss-pool-r635/`](../archive/work/pr-645-moe-cpu-miss-pool-r635/README.md),
+[`benchmarks/2026-12-25-pr645-moe-cpu-miss-pool.md`](../benchmarks/2026-12-25-pr645-moe-cpu-miss-pool.md),
+`scripts/gate-moe-cpu-pool.sh` (gate 87), [`ENVIRONMENT.md`](../ENVIRONMENT.md) §69.
 
 ## The prior result (why the first attempt failed)
 
@@ -102,26 +125,39 @@ negative, and its cost is structural.
   (Strata's 12 GB / 62 t/s case, <10 % resident), which are *less* interesting to this repo's RDNA4
   validation boxes. Frame the campaign accordingly: a 32 GiB card gains less than a 12 GiB card.
 
-## Milestones
+## Milestones (status after PR #645, r642)
 
-* **O0 — Re-measure the ceiling.** On gfx1201 + qwen4exp IQ3_XXS: how much of a 52 t/s token is GPU,
-  how much is the UVA cold read, how many cores are idle (`STRATA_DECODE_TIMING`-style split; our
-  equivalent is `GGML_CUDA_*` profiling / `nsys`). Decide whether the cold fraction is even the
-  bottleneck at 43 % residency. **Gate:** if the cold read is <20 % of the token, park this.
-* **O1 — Pick the shape** (1 vs 3) with a written design and a correctness argument. Prototype on one
-  dense-ish MoE model first if possible.
-* **O2 — Prototype** on a single GPU, `-sm layer`, default-off env kill switch.
-* **O3 — Gates**: acceptance, long-horizon coherence at 32K/128K q8_0, no `////`, the
-  `-sm layer`/`-sm tensor` matrix, CUDA-graph capture intact, and the `-ncmoe 0` oracles unchanged.
-* **O4 — Decide**: promote / park. Promotion needs a same-change kill switch and a re-validated
-  combination (WIP promotion rule).
+* **O0 — Re-measure the ceiling.** **Done, with the caveat that the answer is residency-dependent.** The
+  original 2026-10-26 measurement found cold traffic small at ~85 % residency; PR #645 re-measured at a
+  1 GiB arena / 41 % hit rate on real text, where the CPU path gave +21.7 % TG over 1024 tokens (off
+  36.9 -> opt-in 44.9 t/s) and was neutral at 2/4/8 GiB.  Synthetic random-token runs (off ~50 vs auto
+  36.8 t/s) showed the current auto heuristic can lose when it mispicks the share.
+* **O1 — Pick the shape.** **Chosen: option 2 (dedicated persistent CPU-miss pool + per-op mapping
+  overlay) in PR #645**, with the doorbell/publish/wait design rather than the fused multi-backend op
+  (option 1).  A written design/correctness argument is the PR README + RESOLUTION; the remaining
+  graph-capture/fault/doorbell-lifetime hazards are listed there.
+* **O2 — Prototype.** **Delivered opt-in, default OFF** at r642: `MOE_CPU_MISS_POOL` with a `< 64 KiB`
+  mapped doorbell, AVX2/scalar kernels, `devremap` L2-miss partition, fused `glu_q8`/`red_dst` delegation,
+  and an auto calibrator.  One GPU and `-sm layer` exercised on gfx1201/gfx1100.
+* **O3 — Gates.** **Partial.** Gate 87 pins default-off inertness and the opt-in mechanism/census on
+  gfx1201 and gfx1100; opt-in prefill-logit KLD 0.001368 / 98.413 %.  Still open: long-horizon coherence
+  at 32K/128K q8_0, no `////`, the full `-sm layer`/`-sm tensor` matrix, CUDA-graph capture integrity
+  under stand-down/fault, acceptance/two-slot purity, and the `-ncmoe 0` oracles.
+* **O4 — Decide.** **Opt-in land, not default-on** (maintainer decision 2026-12-25).  The feature is
+  useful in the right regime and is accepted as an opt-in implementation; default-on is deferred until
+  the auto policy, graph/fault safety, concurrency and campaign gates above land (a future block decision
+  would still be asked first).
 
-## Open questions
+## Open questions (updated r642)
 
-1. Can `ggml_backend_sched` overlap a CPU compute with a GPU compute at all today? (Read
-   `ggml_backend_sched_compute_splits` and the `GGML_SCHED_PRIO_*` handling.)
-2. Is a fused MoE op acceptable to the delivery's purity rules, or does the mix force it into a WIP-only
-   env-gated mode?
-3. Does the overlap help prefill (no — prefill uses every expert) or only decode?
-4. Upstream applicability: a generic "CPU computes MoE misses while the GPU runs" op is broadly useful
-   (any `-ncmoe`), so an `upstream/` copy is likely warranted.
+1. **Scheduler overlap:** the delivered PR #645 takes the per-op doorbell overlay route rather than a
+   scheduler change; a scheduler-level overlap (option 3) remains unexplored.
+2. **Purity:** active CPU/GPU arithmetic is intentionally not greedy-identical while the opt-in is
+   active, accepted and documented in `GREEDY-PURITY.md` §130; the shipped default is inert and
+   bit-identical.
+3. **Prefill:** the overlay's prefill-side role remains open (PR #645 mainly targets decode/host-expert
+   misses; prefill CPU jobs are capped by `max_jobs` and need measurement at long prompts).
+4. **Upstream applicability:** still open; a generic CPU-miss pool for `-ncmoe` remains a candidate
+   `upstream/` artifact once the opt-in policy matures.  Additional open items: auto-calibration oracle,
+   graph-capture/fault fallback, per-stream doorbell reentrancy, host-pool slot lifetime fencing,
+   32K/128K coherence and two-slot acceptance.

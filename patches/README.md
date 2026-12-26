@@ -82,7 +82,8 @@ timeouts/overflows, exits 0 with non-empty text; GPU journal clean). `WORKLOG.md
 `INVARIANTS.md` r642; `ENVIRONMENT.md`/`DIAGNOSTIC.md` §69; `MANIFESTS.md` gate 87;
 `scripts/README.md`; `CONTRIBUTORS.md` (`@zhq445078388`, PR #645, `register`);
 `scripts/numeric-defaults.tsv` `r642-moe-cpu-miss-pool`; `benchmarks/2026-12-25-pr645-moe-cpu-miss-pool.md`;
-`archive/work/pr-645-moe-cpu-miss-pool-r635/`.
+`archive/work/pr-645-moe-cpu-miss-pool-r635/`; campaign `wip/moe-cpu-overlap/` (reopened, implementation
+status and remaining work).
 
 ### 261225.023 amendment (r641, contributor PR #647, register @Radu0120): multimodal-projector host weights (`--mmproj-host-weights`, blocks `0012` + `0018`)
 

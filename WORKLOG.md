@@ -16,6 +16,18 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261225.028 (r642) -- link PR #645 implementation into the reopened `wip/moe-cpu-overlap/` campaign; docs-only update
+
+**What changed.**  The `wip/moe-cpu-overlap/` campaign is now linked as the active owner of PR #645's
+implementation and follow-up work: its `README.md` gains an implementation-status section with the PR,
+release tree/tip, blocks `0001`/`0012`/`0016`, `MOE_CPU_MISS_POOL` default-off switch, gate 87, docs
+§69, `GREEDY-PURITY.md` §130, numeric row, benchmark and archived submission links; milestones O0-O4 and
+the open questions are updated with what PR #645 covers and what remains open.  `wip/CAMPAIGNS.md`'s
+campaign row and the retired-campaign note record the reopening (the original refutation remains in
+`archive/work/moe-cpu-overlap/`), `DIAGNOSTIC.md` §1.2's stale "arm does not exist" sentence now points
+at `ENVIRONMENT.md` §69, `patches/README.md` links the campaign, and `benchmarks/README.md` gains the
+PR #645 assessment entry.  Docs-only change: no patch artifact, no release.json, no gate run owed.
+
 ## 261225.027 (r642) -- release actions: tag/push, fork refresh, PR #645 answered and closed; container publish on the radiance worker owed
 
 **Release actions.**  Release commit `a8a1a4c9` on `main` tagged annotated `v20-9c6a37dab-r642` (`git ls-remote origin refs/tags/v20-9c6a37dab-r642` -> `e8361b93b5bc39e35434899769f136acbb0acfc9`) and pushed to `origin main` + tag.  `scripts/fork-refresh.sh --push --yes`: strict 21/21 apply at base `9c6a37dab`, tree `963235beaf1575c7381f72df42a633e616219c54` match, applied tip `66a9fa776` == `release.json.tip`; `gh api repos/stew675/llama.cpp/branches/rdna-boosts` confirms tip `66a9fa776a64bd3c32e7421ff79d5cb597664277` and tree `963235beaf1575c7381f72df42a633e616219c54`.
