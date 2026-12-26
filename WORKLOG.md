@@ -16,6 +16,16 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261226.009 (r649) -- release actions: issue #659 validated/answered/closed, release tagged, fork refreshed; container publish owed
+
+**Validation.**  `scripts/validate-set.sh` PASS (strict 21/21, tree `2aa30695e2aa474c2a3563559fce95b4c72285db`, closure 9 within ratchet 32, block syntax 74 within 76, rung 0 unexplained / 0 moved / 0 new, hub churn 0, credit 66 handles / 240 rows / 0 debt, numeric register 35 rows); whole-set `all` build rc 0 on gfx1201 plus gfx1100 (`fingon`) and gfx1151 (`halo`) with `-MD` present on every HIP compile rule on all three boxes; `check-shlib-symbols.sh` 16/16; coherence Qwen3.5-4B Q8_0 `100 chars sha=1c5d32ac537d` on 1 GPU and 3-GPU tensor (same hash); canonical `gate-prefill-logits.sh` **0.000000 / 100.000 %** (base PPL unchanged, GPU journal clean); the ccache device-only edit/revert test in `261226.008` rebuilt fresh and restored the original object.  No runtime code, arithmetic, env var or CLI option changed; the only tree delta is block `0001`'s HIP CMake dependency flags.
+
+**Release actions.**  Release commit `4029ddfb` on `main` tagged annotated `v20-9c6a37dab-r649` (`git ls-remote origin refs/tags/v20-9c6a37dab-r649` -> `42ba26fe12d9f036d708fac38bb729ef7339f23e`) and pushed to `origin main` + tag.  `scripts/fork-refresh.sh --push --yes`: strict 21/21 apply at base `9c6a37dab`, tree `2aa30695e2aa474c2a3563559fce95b4c72285db` match, applied tip `dfdd91d67` == `release.json.tip`; force-with-lease push to `git@github.com:stew675/llama.cpp.git`; `gh api repos/stew675/llama.cpp/branches/rdna-boosts` confirms sha `dfdd91d67dbf8fc3e9bb544e12114641804f2e8f` and tree `2aa30695e2aa474c2a3563559fce95b4c72285db`.
+
+**Issue reply/close.**  Issue #659 answered with the reproduction, the CMake depfile root cause, the fix/update guidance (no em dashes) and closed as completed: https://github.com/stew675/llama-cpp-rdna-boosts/issues/659#issuecomment-8096297102
+
+**Containers (owed).**  `scripts/build-containers.sh --verify-only` immediately after the tag reported `3 missing, 0 stale, 0 module-coverage, 0 unverifiable, 3/6 present` for `v20-9c6a37dab-r649` (missing `full-rocm-10.2-v20-9c6a37dab-r649`, `rocm-10.2-v20-9c6a37dab-r649` and module coverage); the off-host radiance worker (`scripts/container-watch.sh`) builds them from the pushed tag.  Re-run `--verify-only` after the worker reports.
+
 ## 261226.008 (r649) -- issue #659 fixed (block `0001` + build scripts/docs): HIP compiler depfiles and ccache depend mode prevent stale device-only objects
 
 **Issue.** GitHub issue #659 (`@overdoingism`): ccache's default direct mode falls back to hashing `clang -E`; for a HIP file `-E` emits only the host pass, so an edit inside `#ifdef __HIP_DEVICE_COMPILE__` or an architecture `#if` that keeps the line count produced a preprocessed hit and replayed the pre-change object with no diagnostic. Reproduced on this box with ccache 4.13.6 / ROCm 10.2.0 clang: default and `CCACHE_NODIRECT=1` returned the old object, `CCACHE_DEPEND=1` the new one.
