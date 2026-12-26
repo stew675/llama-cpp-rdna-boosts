@@ -56,6 +56,12 @@
 #     (`PROBE_AUDIT` below).  A change to a model builder, to a descriptor, or to a `cparams.fused_*`
 #     default that moves a verdict fails here.  This is the cheap arm: no model load, one arch per arm,
 #     ~2-5 s each, and it covers every arch that builds these ops.
+#   * (r653, PR #660) a resolve_fused_ops() regression fixture beyond the audit table: `gemma4` with
+#     KV-shared layers keeps the packed kq mask (with the derived mask the packed one is unallocated and
+#     llm_graph_input_gemma4_prune aborts, TODO #498).  It runs when the fixture ladder runs and must log
+#     the disabled reason.  (The PR's second change, the probe graph capped at n_ubatch tokens a sequence,
+#     is exercised by `test-llama-archs -a deepseek2` on the discrete boxes; that fixture's non-host
+#     model buffer is not portable to the APU, so it is not a gate row here.)
 #   * **(r359, issue #365) the DELIVERY DEFAULT takes the DENSE form**: the `default` arm sets no env at all
 #     and must log `K/V rows attention: dense form` and never a rows-form claim.  The upstream form became
 #     opt-in (`LLAMA_KV_ROWS_DISABLE=0`) after it measured 17-59 % of decode at 90k depth on gfx1201 and
@@ -172,6 +178,7 @@ MTP=1
 FIXTURE=1
 FIXTURE_ONLY=0
 FIXTURE_ARCHS="qwen4exp deepseek4 deepseek41 glm5-next kimi-k31 deepseek32 dots3note glm-dsa mistral-large4"
+REGRESSION_ARCHS="gemma4"
 while [ $# -gt 0 ]; do
     case "$1" in
         --log)          [ $# -ge 2 ] || { echo "--log needs a file" >&2; exit 2; }; LOG_ONLY+=("$2"); shift 2 ;;
@@ -422,11 +429,30 @@ if [ "$FIXTURE" = 1 ]; then
         run_fixture "$arch"
     done
     echo
+    echo "==> resolve_fused_ops regression fixtures (r653, PR #660): $REGRESSION_ARCHS"
+    for arch in $REGRESSION_ARCHS; do
+        reglog="$KEEPOUT/regress-$arch.log"
+        HIP_VISIBLE_DEVICES="$DEVS" timeout 900 "$TEST_ARCHS" -a "$arch" -v 4 > "$reglog" 2>&1
+        rc=$?
+        if [ "$rc" -ne 0 ]; then
+            fail "regress/$arch: test-llama-archs exited $rc (see $reglog)"
+        elif ! grep -q "Summary: all" "$reglog"; then
+            fail "regress/$arch: no test summary -- the fixture did not run (see $reglog)"
+        elif grep -qE "GGML_ASSERT|terminate called|Segmentation fault|Aborted" "$reglog"; then
+            fail "regress/$arch: the process aborted (see $reglog)"
+        elif [ "$arch" = gemma4 ] && ! grep -q "derived kq mask disabled (Gemma 4 reads the packed mask on the host to prune KV-shared layers)" "$reglog"; then
+            fail "regress/gemma4: the derived-mask disable line was not logged -- the fixture did not reach the KV-shared shape (see $reglog)"
+        else
+            pass "regress/$arch: test-llama-archs passed without the resolve_fused_ops probe regression"
+        fi
+    done
+    echo
 fi
 
 if [ "$FIXTURE_ONLY" = 1 ]; then
     if [ "$FAULTS" = 1 ] && [ -x "$REPO_DIR/scripts/check-gpu-faults.sh" ]; then
         flogs=(); for arch in $FIXTURE_ARCHS; do flogs+=(--log "$KEEPOUT/fixture-$arch.log"); done
+        for arch in $REGRESSION_ARCHS; do flogs+=(--log "$KEEPOUT/regress-$arch.log"); done
         if "$REPO_DIR/scripts/check-gpu-faults.sh" ${GATE_SINCE_TS:+--since "$GATE_SINCE_TS"} "${flogs[@]}" > "$KEEPOUT/faults.log" 2>&1; then
             pass "no GPU faults in the kernel journal over the fixture ladder"
         else

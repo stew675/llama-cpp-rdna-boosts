@@ -1,3 +1,13 @@
+> **ARCHIVED (2026-12-26, r653): PR #660 fused-op probe fixes landed in block `0012`** --
+> contributor PR #660 (`@overdoingism` `register`) was merged into `main` (`b62af57f`) for the formal
+> merged-PR acknowledgement, then folded into existing block `0012` in `v20-9c6a37dab-r653`
+> (tree `e7c9736c7d2ef6f0f177712317d8572eb8104676`, derived tip `4a2123bae`): Gemma 4 with KV-shared
+> layers keeps the packed kq mask (TODO #498 retired, option c), and a fused-op probe graph is capped at
+> `n_ubatch` tokens a sequence (fixes `test-llama-archs -a deepseek2`'s MoE-cache non-host row).  The
+> submission dir is preserved (no stub) under `archive/work/pr-660-fused-op-probes-r647/`; record
+> `WORKLOG.md` 261226.016, `INVARIANTS.md` r653, `patches/README.md` 261226.016,
+> `benchmarks/2026-12-26-pr660-fused-op-probes.md`.
+
 > **ARCHIVED (2026-12-26, r650): PR #658 RDNA3_0 head-128 GQA-16 attention for iq4_nl K/V landed as opt-in DEFAULT OFF** --
 > contributor PR #658 (`@Radu0120` `register`) was merged into `main` for the formal merged-PR acknowledgement
 > (`1194421c`), then adapted and folded into existing block `0016` in `v20-9c6a37dab-r650`

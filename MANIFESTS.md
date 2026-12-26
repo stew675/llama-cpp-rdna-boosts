@@ -2096,7 +2096,9 @@ Dated validation records, the retired block-structure churn and the pre-V2.0 per
     pins them and the default derives them.  The class-wide instrument is the **fixture ladder**:
     `test-llama-archs -a <arch> -v 4` per arch (`qwen4exp deepseek4 deepseek41 glm5-next kimi-k31 deepseek32 dots3note
     glm-dsa mistral-large4`; ~2.4 s each, no model load, a real context so `resolve_fused_ops()` runs) asserting the
-    recorded per-(arch, probe) `obs`/`query` table `PROBE_AUDIT`; `--fixture-only` runs just that.  Plus: a bare
+    recorded per-(arch, probe) `obs`/`query` table `PROBE_AUDIT`; `--fixture-only` runs just that.  Since r653 (PR #660)
+    the fixture run also carries the `gemma4` regression arm (a `test-llama-archs -a gemma4` run that must not abort and
+    must log the derived-mask disable, TODO #498).  Plus: a bare
     `fused <probe> enabled` FAILS for `DSV4 HC pre`/`comb`/`post` and `fused top-k mask` (each must carry its verdict
     marker), `DSV4_HC_POST` is pinned on any arm that builds a Meta device (it is `meta_split_active`-gated), and
     `splits` is bounded by the LAYOUT (`SPLITS_MAX`, 1 single-device/tensor and NGPU+1 on a layer split -- the output

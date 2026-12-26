@@ -1,4 +1,4 @@
-From 59a49e0f51c0b51fc227b02413195149d84d4392 Mon Sep 17 00:00:00 2001
+From a17609d673c1cb73213ef4cce502b528a741f006 Mon Sep 17 00:00:00 2001
 From: Stew Forster <ci@rdna-boosts.invalid>
 Date: Sun, 6 Dec 2026 22:37:43 -0600
 Subject: [PATCH 12/20] rdna-boosts: block 0012: the model/loader/graph/context
@@ -405,6 +405,16 @@ re-evaluates (the pessimistic auto floor no longer survives).  When the slab can
 its reserve plus two chunks (or the work buffer) do not fit, an AUTO budget now falls back to the plain
 no-slab automatic arena instead of disabling the expert cache; `cache_unusable` (work + minimum arena
 does not fit) keeps the issue #136 streaming fallback.
+
+r653 (contributor PR #660, register @overdoingism): Gemma 4 with KV-shared layers keeps the
+packed kq mask (TODO #498, option c): llm_graph_input_gemma4_prune::set_input reads the packed
+mask on the host to prune token rows before the first shared layer, and with the derived mask the
+packed mask has no consumer and is never allocated, which aborts at gemma4.cpp's assert
+(test-llama-archs -a gemma4, llama-bench, llama-cli --ctx-checkpoints 0).  resolve_fused_ops()
+now disables the derived mask for gemma4 when 0 < n_layer_kv_from_start < n_layer and logs the
+reason.  A fused-op probe graph is also capped at n_ubatch tokens a sequence: the derived kq mask
+probe asked for 64 tokens even when n_ubatch was smaller, which exceeded upstream's MoE-cache
+32-token limit and failed context creation (test-llama-archs -a deepseek2, "MoE cache, non-host").
 ---
  common/common.cpp                             |   439 +-
  common/common.h                               |    28 +-
@@ -505,7 +515,7 @@ does not fit) keeps the issue #136 streaming fallback.
  src/llama-batch.h                             |    11 +-
  src/llama-context-mask.cpp                    |     7 +
  src/llama-context-seams.cpp                   |    99 +
- src/llama-context.cpp                         |  1164 +-
+ src/llama-context.cpp                         |  1176 +-
  src/llama-context.h                           |   138 +-
  src/llama-cparams.h                           |    19 +
  src/llama-expert-gtt.cpp                      |     3 +
@@ -575,7 +585,7 @@ does not fit) keeps the issue #136 streaming fallback.
  tests/test-sched-nosplit.cpp                  |   788 +
  tools/cli/cli.cpp                             |     6 +
  tools/completion/completion.cpp               |     8 +-
- 169 files changed, 47472 insertions(+), 1896 deletions(-)
+ 169 files changed, 47483 insertions(+), 1897 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/gdn-conv-body.inc
  create mode 100644 ggml/src/ggml-cuda/moe-host-pool-overflow-plan.h
  create mode 100644 ggml/src/ggml-cuda/moe-span-ring-plan.h
@@ -44888,7 +44898,7 @@ index dd2d25213..18e0c299b 100644
 +        return (uint32_t) band;
  }
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 63f3dacbf..4fa18193d 100644
+index 63f3dacbf..befbc694f 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -25,6 +25,7 @@
@@ -45195,8 +45205,8 @@ index 63f3dacbf..4fa18193d 100644
 +        }
 +        cparams.flash_attn = flash_attn_other;
 +        cparams.auto_fa    = false;
-+    }
-+
+     }
+ 
 +    cparams.kq_mask_derived = true;
 +    cparams.auto_kq_mask_derived = true;
 +    {
@@ -45841,8 +45851,8 @@ index 63f3dacbf..4fa18193d 100644
 +        for (int i = 0; i < n_vocab; ++i) {
 +            sampling.token_ids_full_vocab[i] = i;
 +        }
-     }
- 
++    }
++
 +    // registered last, so that a constructor that throws leaves no dangling child in the parent
 +    if (sched_child) {
 +        ctx_parent->ctx_children.push_back(this);
@@ -45852,13 +45862,16 @@ index 63f3dacbf..4fa18193d 100644
  llama_context::~llama_context() {
      meta_slot_pairs().release(meta_slot_pair);
      meta_slot_pair = -1;
-@@ -637,14 +1573,11 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
+@@ -637,14 +1573,13 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
              return;
          }
  
 -        const uint32_t n_tokens_probe = probe.n_tokens_per_seq*n_seqs;
          const uint32_t n_seqs_probe    = probe.n_seqs > 0 ? probe.n_seqs : n_seqs;
-         const uint32_t n_tokens_probe  = probe.n_tokens_per_seq*n_seqs_probe;
+-        const uint32_t n_tokens_probe  = probe.n_tokens_per_seq*n_seqs_probe;
++        // no sequence has more tokens in a graph than n_ubatch: with experts outside host memory the MoE cache takes a graph
++        // of at most 32 tokens, and the 64 tokens of the derived kq mask's probe failed the context there
++        const uint32_t n_tokens_probe  = std::min(probe.n_tokens_per_seq, cparams.n_ubatch)*n_seqs_probe;
  
 -        auto * gf = graph_reserve(n_tokens_probe, n_seqs, n_tokens_probe, mctx, true);
          auto * gf = graph_reserve(n_tokens_probe, n_seqs_probe, n_tokens_probe, mctx, true);
@@ -45867,7 +45880,7 @@ index 63f3dacbf..4fa18193d 100644
              // the probe graph could not be built or does not fit the scheduler's per-tensor tables.  Nothing
              // was verified, so the fused op is disabled (its unfused path is the reference); the reserve
              // that follows this probe reports the model's own graph as a hard failure if that does not fit
-@@ -670,11 +1603,11 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
+@@ -670,11 +1605,11 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
  
              // TODO: make this descriptor-specific; model.dev_layer() preserves the current behavior,
              // but is still wrong for cases like --no-kv-offload.
@@ -45880,7 +45893,7 @@ index 63f3dacbf..4fa18193d 100644
  
              // ACCEL devices run ops of the CPU layers
              const bool is_cpu_accel = device_fused && device_layer &&
-@@ -691,6 +1624,7 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
+@@ -691,6 +1626,7 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
                  device_mismatch = true;
                  break;
              }
@@ -45888,7 +45901,7 @@ index 63f3dacbf..4fa18193d 100644
              const auto device_fused_type = ggml_backend_dev_type(device_fused);
  
              if (probe.require_gpu && device_fused_type != GGML_BACKEND_DEVICE_TYPE_GPU &&
-@@ -755,7 +1689,6 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
+@@ -755,7 +1691,6 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
              }
          } else {
              enabled = true;
@@ -45896,7 +45909,7 @@ index 63f3dacbf..4fa18193d 100644
              if (verified_by_query) {
                  // the marker is what the gate greps for: "enabled" is only claimed here after the
                  // acting device was asked about the op itself (ggml_backend_dev_supports_op), never
-@@ -801,25 +1734,26 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
+@@ -801,25 +1736,34 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
  
      // note: after the flash attention probe, so that cparams.flash_attn is already resolved
      if (cparams.auto_kq_mask_derived) {
@@ -45921,8 +45934,16 @@ index 63f3dacbf..4fa18193d 100644
 +        const bool multi_stream_cache = n_seqs > 1 && !cparams.kv_unified;
 +        const bool multi_stream_disabled = dsv4_multi ||
 +                (multi_stream_cache && !llama_kv_cache::kq_mask_derived_multistream_enabled());
++        // Gemma 4 with KV-shared layers prunes the token rows before its first KV-shared layer and reads the packed
++        // mask on the host to do it (llm_graph_input_gemma4_prune, upstream #32342).  With the derived form the packed
++        // mask has no consumer in the graph and is never allocated, so that read asserts.  Keep the packed mask there.
++        const bool host_reads_mask = model.arch == LLM_ARCH_GEMMA4 &&
++                model.hparams.n_layer_kv_from_start > 0 && (uint32_t) model.hparams.n_layer_kv_from_start < model.hparams.n_layer();
 +
-+        if (multi_stream_disabled) {
++        if (host_reads_mask) {
++            LLAMA_LOG_INFO("%s: derived kq mask disabled (Gemma 4 reads the packed mask on the host to prune KV-shared layers)\n", func);
++            cparams.kq_mask_derived = false;
++        } else if (multi_stream_disabled) {
              LLAMA_LOG_INFO("%s: derived kq mask disabled (multi-stream KV cache)\n", func);
              cparams.kq_mask_derived = false;
          } else {
@@ -45938,7 +45959,7 @@ index 63f3dacbf..4fa18193d 100644
          }
          cparams.auto_kq_mask_derived = false;
      }
-@@ -2493,7 +3427,6 @@ bool llama_context::set_adapter_cvec(
+@@ -2493,7 +3437,6 @@ bool llama_context::set_adapter_cvec(
      return res;
  }
  
@@ -45946,7 +45967,7 @@ index 63f3dacbf..4fa18193d 100644
      // OPEN 2: how much wider than the last settled narrow layout the live work region must be before the
      // compute reserve is dropped and re-reserved.  A material difference only -- the narrow layout varies a
      // little between a 1-token decode and an `n_rs_seq + 1`-token verify pass, and dropping for that would
-@@ -2508,7 +3441,6 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
+@@ -2508,7 +3451,6 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
          return nullptr;
      }
  
@@ -45954,7 +45975,7 @@ index 63f3dacbf..4fa18193d 100644
      // TODO #42 (OPEN 1): release the wide-prefill compute layout at the prefill -> decode transition so
      // the MoE expert-cache arena can be sized large.  ON by default for every tool now that the
      // movable-boundary slab can reclaim a wide layout later (the boundary move evicts only the arena
-@@ -2798,7 +3730,6 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
+@@ -2798,7 +3740,6 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
  
      // the new graph parameters
      // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
@@ -45962,7 +45983,7 @@ index 63f3dacbf..4fa18193d 100644
      const auto gparams = graph_params(res, ubatch, mctx, gtype, lane);
  
      // halo-hybrid: the graph-reuse state is tracked per lane (lane 0 in gf_res_prev_active, lane 1 in its own)
-@@ -2820,20 +3751,24 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
+@@ -2820,20 +3761,24 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
          cparams.pipeline_parallel && ubatch.n_tokens > 65 && !pipeline_prefill_reuse;
  
      // the graph is no longer allocated if a context that shares the compute buffers reallocated them
@@ -45991,7 +46012,7 @@ index 63f3dacbf..4fa18193d 100644
          ggml_backend_sched_reset(lane_sched(lane));
          ggml_backend_sched_set_eval_callback(lane_sched(lane), cparams.cb_eval, cparams.cb_eval_user_data);
  
-@@ -2854,7 +3789,6 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
+@@ -2854,7 +3799,6 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
              return nullptr;
          }
  
@@ -45999,7 +46020,7 @@ index 63f3dacbf..4fa18193d 100644
          // wip/moe-verify-fusions (narrow-2): route the MTP draft context's compute allocation to the
          // slab's pinned narrow-2 region (the reserve-time toggle in `graph_reserve` does not cover the
          // first `alloc_graph`).  A draft that shares its parent's compute buffers uses the shared pool
-@@ -2874,6 +3808,7 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
+@@ -2874,6 +3818,7 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
                  ggml_backend_dev_slab_compute_plain(d.dev, false);
              }
          }
@@ -46007,7 +46028,7 @@ index 63f3dacbf..4fa18193d 100644
              LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
              // a failed allocation can free the compute buffer, and a new one at the same address does not hold the MoE cache banks
              if (moe_cache) {
-@@ -2883,7 +3818,6 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
+@@ -2883,7 +3828,6 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
              return nullptr;
          }
  
@@ -46015,7 +46036,7 @@ index 63f3dacbf..4fa18193d 100644
          act = res;
      }
  
-@@ -2903,15 +3837,25 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
+@@ -2903,15 +3847,25 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
          if (ubatch.has_embd() && cparams.embeddings_input_dev) {
              ggml_backend_sched_synchronize(sched.get());
          }
@@ -46042,7 +46063,7 @@ index 63f3dacbf..4fa18193d 100644
      auto * res = prepare_ubatch(ubatch, gtype, mctx, ret, 0);
      if (!res) {
          return nullptr;
-@@ -3214,7 +4158,52 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
+@@ -3214,7 +4168,52 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
  
  // LLAMA_MTP_TAIL_READBACK=0: disable the prompt-tail readback skip on both halves (this ubatch's nextn copy and
  // the MTP hook's early return, which is what stops llama_get_embeddings_nextn() from draining the backends).
@@ -46095,7 +46116,7 @@ index 63f3dacbf..4fa18193d 100644
      struct sched_alt_restore {
          llama_context * ctx;
          ~sched_alt_restore() { ctx->sched_alt_select(false); }
-@@ -3401,6 +4390,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -3401,6 +4400,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
  
      // unified PLE manager read-ahead: predict this batch's rows and start fetching
      // them under the ubatches' compute (a no-op for models without a managed table).
@@ -46104,7 +46125,7 @@ index 63f3dacbf..4fa18193d 100644
      while (true) {
          mctx = memory->init_batch(*balloc, n_ubatch_eff, embd_all);
          if (!mctx) {
-@@ -3462,6 +4453,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -3462,6 +4463,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
      // the MTP hook's early return, which is what stops llama_get_embeddings_nextn() from draining the backends).  That
      // is the pre-r118 behaviour with LLAMA_MTP_INGEST_TAIL still set.  Bisect/debug kill-switch; the skip is on by
      // default, and without LLAMA_MTP_INGEST_TAIL no row's threshold is above 0, so it cannot trigger.
@@ -46114,7 +46135,7 @@ index 63f3dacbf..4fa18193d 100644
      auto sync_readback = [&](ggml_tensor * t, ggml_backend_sched_t sched_x) {
          if (t == nullptr) {
              return;
-@@ -3675,6 +4669,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -3675,6 +4679,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
              // ingested row although its own position is below the threshold.  The scan runs only when the nextn rows
              // are extracted at all, so a decode without them (every non-MTP run) is untouched.
              bool nextn_unneeded = false;
@@ -46126,7 +46147,7 @@ index 63f3dacbf..4fa18193d 100644
                  if (nextn_unneeded) {
                      // the host row bookkeeping below is kept: embd_batch_idxs must stay aligned with the dense unmasked
                      // host rows, or output_reorder()'s nextn permutation would place a later ub's rows wrongly
-@@ -3956,7 +4955,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -3956,7 +4965,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
              // ingested row although its own position is below the threshold.  The scan runs only when the nextn rows
              // are extracted at all, so a decode without them (every non-MTP run) is untouched.
              bool nextn_unneeded = false;
@@ -46138,7 +46159,7 @@ index 63f3dacbf..4fa18193d 100644
                  if (nextn_unneeded) {
                      // the host row bookkeeping below is kept: embd_batch_idxs must stay aligned with the dense unmasked
                      // host rows, or output_reorder()'s nextn permutation would place a later ubatch's rows wrongly
-@@ -4591,6 +5594,19 @@ ggml_cgraph * llama_context::graph_reserve(
+@@ -4591,6 +5604,19 @@ ggml_cgraph * llama_context::graph_reserve(
      auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type), lane);
  
      // Keep the worst-case reserve graph at the full-row nextn tail so the reserved compute buffer is unchanged.
@@ -46158,7 +46179,7 @@ index 63f3dacbf..4fa18193d 100644
      if (packed_kq_mask) {
          gparams.cparams.kq_mask_derived = false;
      }
-@@ -4686,6 +5702,28 @@ llm_graph_params llama_context::graph_params(
+@@ -4686,6 +5712,28 @@ llm_graph_params llama_context::graph_params(
                            llm_graph_type   gtype) const {
                            llm_graph_type   gtype,
      sched_build = lane_sched(lane);
@@ -46187,7 +46208,7 @@ index 63f3dacbf..4fa18193d 100644
      return {
          /*.model       =*/ &model,
          /*.cparams     =*/ cparams,
-@@ -4888,15 +5926,35 @@ uint64_t llama_state_seq_compat_id(const llama_context * ctx) {
+@@ -4888,15 +5936,35 @@ uint64_t llama_state_seq_compat_id(const llama_context * ctx) {
      add(cparams.ctx_type);
      add(cparams.n_rs_seq);
      add(cparams.causal_attn);
@@ -46230,7 +46251,7 @@ index 63f3dacbf..4fa18193d 100644
          add(rp.n_rot);
          add(rp.n_offs);
          add(rp.type);
-@@ -4908,6 +5966,22 @@ uint64_t llama_state_seq_compat_id(const llama_context * ctx) {
+@@ -4908,6 +5976,22 @@ uint64_t llama_state_seq_compat_id(const llama_context * ctx) {
          add(rp.beta_fast);
          add(rp.beta_slow);
          io.write_string(rp.factors ? ggml_get_name(rp.factors) : "");
@@ -46253,7 +46274,7 @@ index 63f3dacbf..4fa18193d 100644
      }
  
      if (const auto * memory = ctx->get_memory()) {
-@@ -4942,6 +6016,19 @@ private:
+@@ -4942,6 +6026,19 @@ private:
      size_t size_written = 0;
  };
  
@@ -46273,7 +46294,7 @@ index 63f3dacbf..4fa18193d 100644
  static size_t llama_state_async_max_bytes() {
      static const size_t max_bytes = [] {
          const char * e = getenv("LLAMA_STATE_ASYNC_MAX_MIB");
-@@ -7266,6 +8353,7 @@ llama_context_params llama_context_default_params() {
+@@ -7266,6 +8363,7 @@ llama_context_params llama_context_default_params() {
          /*.n_ubatch                    =*/ 512,
          /*.n_seq_max                   =*/ 1,
          /*.n_rs_seq                    =*/ 0,
@@ -46281,7 +46302,7 @@ index 63f3dacbf..4fa18193d 100644
          /*.n_outputs_max               =*/ 0,
          /*.n_outputs_max_per_seq       =*/ 1,
          /*.n_threads                   =*/ GGML_DEFAULT_N_THREADS, // TODO: better default
-@@ -7643,6 +8731,8 @@ bool llama_uses_kv_rows(const llama_context * ctx) {
+@@ -7643,6 +8741,8 @@ bool llama_uses_kv_rows(const llama_context * ctx) {
      return ctx->uses_kv_rows();
  }
  

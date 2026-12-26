@@ -41,7 +41,6 @@ item: it has no row and no detail section, and the number is a real handle the m
 | **472** | native FP8 E4M3 for RDNA4: an FP8 weight type (`GGML_TYPE_F8_E4M3`) plus its WMMA GEMM, the activation staging, `GET_ROWS` and the HF conversion path | parked project (feature) (`wip/fp8-support/`) | **PARKED** — builds and is RDNA4-gated, gate 2 fails (0.69x Q8_0); nothing in `patches/` — §472 |
 | **495** | evaluate a lossy 8-bit wire for mixed-architecture all-reduce (`q8ce` equivalent for the `mixedce`/`multi-ar` mixed path) or record it as an accepted limitation | feature decision / mixed-arch all-reduce | **OPEN (deferred on mixed-pair hardware)** — reporter suggested enabling q8ce on multi-arch all-reduce; the mixed domain currently runs `multi-ar` or `mixedce` with bf16 (or `GGML_CUDA_AR_MIXED_CE_WIRE=fp32`), and `GGML_CUDA_ALLREDUCE` arms are refused there; assessment 2026-12-22: mixedce fallback cannot host q8 without new generic backend ops, a module-only q8 port needs mixed-pair validation; keep exact-wire for now, and develop/validate the module-side q8 wire later when the 7900 XTX (gfx1100) is moved into the single-R9700 box for a real mixed pair (not now) — §495 |
 | **496** | extend the r621 RDNA3.5 MXFP4/k-quant/FFN-activation optimizations to RDNA3 and RDNA4, using r621 as the guide | follow-up optimization sequence | **OPEN** — r621 landed the RDNA3.5-scoped exact dense k-quant INT8-WMMA path, routed MXFP4 exact path and fused FFN activation/Q8_1 cache; port and validate each layer on RDNA3_0/RDNA4 against each arch's OWN stock baseline first — §496 |
-| **498** | pre-existing gemma4 prune `copy_mask` null-buffer abort in `test-llama-archs` (reachable via the derived-kq-mask path) | correctness / pre-existing issue | **OPEN** — `test-llama-archs -a gemma4` aborts at `gemma4.cpp:654`; `LLAMA_KQ_MASK_DERIVED=0` passes 10/10; re-entry of closed #384 / `INVARIANTS.md` r485 item 4; not the known 3-GPU crash — §498 |
 | **499** | validate `gate-uma-experts.sh` on `halo` (gfx1151 APU) for the HOP-10/loader-prefetch change | validation gap / hardware-specific | **OPEN (waiting on APU box)** — local gfx1201 is discrete; `38eff1303` skips startup mmap prefetch when MoE experts are host-resident; the GTT-store gate is the APU-specific arm — §499 |
 | **500** | validate the new server `pool_groups` / `pool_unit` embeddings API with the added Python unit test or an equivalent end-to-end arm | test coverage / server | **OPEN** — `aa23e8815` auto-merged; `gate-embeddings.sh` covers only the `n_embd_out_impl` row-width contract — §500 |
 | **501** | Linux-side validation of the CPU-miss MoE expert pool before default-on promotion (PR #657 follow-up) | validation / feature default-on promotion | **OPEN** — `MOE_CPU_MISS_POOL` is opt-in default OFF at r648; Linux-side matrix (128K coherence, two-slot/server concurrency, `-sm layer`/`-sm tensor`, MTP parity, prefill role, default-on records/gate) is ours to run; Windows arms stay with the submitter; combine results before the default flip — §501 |
@@ -279,36 +278,6 @@ needed or authorized by this item: fold each arch's changes into the existing la
 
 **Record.**  `TODO.md` #496 (filed on the maintainer's request 2026-12-24); r621 record `WORKLOG.md` 261224.001;
 `~/MXFP4.md` §8 and §11; `patches/README.md` 261224.001; `INVARIANTS.md` r621.
-
----
-
-### 498. Pre-existing gemma4 prune `copy_mask` null-buffer abort in `test-llama-archs`
-
-**What the row is.**  `test-llama-archs -a gemma4` (and the default `test-llama-archs` run, first at the gemma4
-fixture) aborts at `src/models/gemma4.cpp:654` in `llm_graph_input_gemma4_prune::set_input`:
-`GGML_ASSERT(full->buffer && ggml_backend_buffer_is_host(full->buffer))`.  `copy_mask` guards `out->buffer` but
-not `full->buffer`; the delivery's derived-kq-mask path can leave the packed mask unallocated when nothing else
-consumes it.  This is the exact re-entry condition of closed `TODO` #384 / `INVARIANTS.md` r485 item 4 (the r365
-co-batched Gemma4 shape no longer reproduced, but the null-buffer state does exist on this synthetic fixture).
-`LLAMA_KQ_MASK_DERIVED=0 ./build-rocm/bin/test-llama-archs -a gemma4` passes **10/10** on the HOP-10 tree,
-confirming the mechanism.
-
-**Why it is not the known 3-GPU crash.**  This is a CPU/fixture graph path (`test-llama-archs`, default CPU
-backend) and is a `full->buffer == nullptr` host-mask assert in an upstream-owned model file; it is not a
-3-GPU/multi-device split crash.  It has been reached in every hop of the rebase campaign, including HOP-0/r628.
-
-**Next action (requires a decision).**  Choose between: (a) guard `full->buffer` in `gemma4.cpp`'s `copy_mask` like
-upstream's `llm_graph_input_attn_kv_unified::set_input` (touches an upstream-owned/unowned file -> new re-base
-surface), (b) make the delivery's derived-kq-mask path allocate/keep the packed mask when gemma4's prune reader
-needs it, or (c) restrict the derived path for this shape (e.g. a named predicate/hook rather than changing the
-default).  Add the selected fix plus a `test-llama-archs -a gemma4` arm (and, if default changes, a KLD/text check
-per the usual prefill rule).
-
-**Re-entry:** every release's `test-llama-archs` run currently stops at gemma4; fix only with maintainer approval
-because `src/models/gemma4.cpp` is outside the delivery's owned block files (`INVARIANTS.md` r485 item 4).
-
-**Record.**  `TODO.md` #498 (filed on the maintainer's request 2026-12-24); `WORKLOG.md` 261224.026;
-`INVARIANTS.md` r485 item 4; closed `TODO` #384 (`archive/worklog/WORKLOG-20261211.md`).
 
 ---
 
