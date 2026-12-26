@@ -3087,7 +3087,17 @@ recorded in `patches/README.md` 261225.023, `benchmarks/2026-12-25-pr647-mmproj-
 ## 69. (pointer) CPU-miss MoE expert pool -- opt-in, default OFF, not a default-on diagnostic
 
 The CPU-miss MoE expert pool (`MOE_CPU_MISS_POOL` and its tuning variables, blocks `0001`/`0012`/`0016`,
-r642, contributor PR #645) ships **default OFF**, so it has no default-on kill switch; the mode switch
-and all tuning values are catalogued in [`ENVIRONMENT.md`](ENVIRONMENT.md) §69.  It is an opt-in arm
-whose active CPU/GPU arithmetic is intentionally not greedy-identical (`GREEDY-PURITY.md` §130); gate 87
-`scripts/gate-moe-cpu-pool.sh` pins the default-off inertness and the opt-in mechanism/census.
+r642, contributor PR #645; hardening PR #657 at r648) ships **default OFF**, so it has no default-on
+kill switch; the mode switch and all tuning values are catalogued in
+[`ENVIRONMENT.md`](ENVIRONMENT.md) §69.  It is an opt-in arm whose active CPU/GPU arithmetic is
+intentionally not greedy-identical (`GREEDY-PURITY.md` §130); gate 87 `scripts/gate-moe-cpu-pool.sh`
+pins the default-off inertness, the opt-in mechanism/census, the auto-oracle startup bench and the
+0-ULP GPU fallback.  One diagnostic test hook lives here:
+
+| variable | default | class | what it does |
+|---|---|---|---|
+| `MOE_CPU_MISS_POOL_INJECT_FAULT` | unset (`none`) | diagnostic | Test-only fault injection for the true GPU fallback arms: `timeout` skips the first host `done_seq` publish and shortens the wait spin cap (`status=6`), `invalid` forces the first host request invalid (`status=1`), `overflow` forces a publish-time overflow (`status=4`).  Each makes the delegated rows recompute on the GPU (0-ULP vs off) and counts `gpu_fallbacks=N`; `0`/`none`/`off`/`false`/`no`/unrecognized is inert.  Requires `MOE_CPU_MISS_POOL` enabled; gate 87 exercises all three. |
+
+The r648 hardening also adds `-lv 4` census counters (`graph_invalidations=...`,
+`l2_fence_fallbacks=...`, `gpu_fallbacks=...`) and logs `moe_cpu_pool: dev N oracle ...` / `graph
+invalidated (...)` lines; those are diagnostics only and need no knob.

@@ -1,10 +1,13 @@
 # Overlapping the CPU expert pool with the GPU (the Strata shape)
 
-**Status: OPEN / ACTIVE (reopened by implementation at r642, 2026-12-25).**
+**Status: OPEN / ACTIVE (reopened by implementation at r642, 2026-12-25; hardened at r648, 2026-12-26).**
 This campaign was retired on 2026-10-26 after the O0 measurement; the `wip/` copy was kept deliberately as
 the record.  **On 2026-12-25 (r642) contributor PR #645 landed an implementation of the CPU-miss pool
 overlay as an OPT-IN, DEFAULT-OFF arm**, so the campaign is active again for its remaining work (the
 original archived refutation is still at [`archive/work/moe-cpu-overlap/`](../archive/work/moe-cpu-overlap/RESOLUTION.md)).
+**On 2026-12-26 (r648) contributor PR #657 landed the invited hardening** (wall-step ABBA auto-policy
+oracle, graph-capture invalidation, per-stream doorbell pool, host-pool eviction fencing, true GPU
+fallback on timeout/fault) into blocks `0001`/`0012`/`0016`; the feature remains opt-in, default OFF.
 
 **Implementation status (r642, PR #645, `@zhq445078388`, register):**
 - PR: https://github.com/stew675/llama-cpp-rdna-boosts/pull/645 (integrated, not merged; closed completed).
@@ -26,12 +29,89 @@ original archived refutation is still at [`archive/work/moe-cpu-overlap/`](../ar
   random-token `llama-bench -p 512 -n 1024` regressed -26 % and was timing-dependent; opt-in prefill-logit
   KLD 0.001368 / 98.413 % (base PPL 7.7226).  Active CPU/GPU arithmetic intentionally breaks greedy purity
   while active (`GREEDY-PURITY.md` §130).
-- **Remaining work (campaign still open; invited from the submitter):** a benefit oracle for auto
-  (periodic CPU/GPU sampling or startup CPU benchmark with a GPU-time threshold; include wait latency;
-  never freeze from prefill), graph-capture invalidation + timeout/fault fallback, per-stream doorbell
-  reentrancy, host-pool slot lifetime fencing, the `-sm layer`/`-sm tensor` and server-concurrency
-  matrix, long-horizon coherence at 32K/128K, acceptance/two-slot purity, the prefill-side role, and
-  upstream applicability.  Do not propose default-on until those land.
+- **Hardening landed at r648 (PR #657, `@zhq445078388`, register; blocks `0001`/`0012`/`0016`):**
+  wall-step `us_per_pass` ABBA auto-policy oracle + 48 MiB startup CPU micro-bench (decode-only
+  calibrator, live mapped `pcie_q16`, high-hit-rate stand-down); graph-capture invalidation on
+  `STEADY_DMA_ONLY` enter/exit, dormancy, fault and teardown; 4-slot per-stream doorbell pool with
+  single-slot fault isolation; Dekker host-pool slot eviction fencing + deferred async-D2H promotion +
+  multi-GPU shared-pool lifetime guard; true GPU fallback (0-ULP) on timeout/invalid/overflow via a
+  16 B VRAM flag + shared lane resolver + fail-closed `mmvq-moe.cu`; diagnostic
+  `MOE_CPU_MISS_POOL_INJECT_FAULT`.  Gate 87 extended (`auto` oracle arm + `timeout`/`invalid`/
+  `overflow` 0-ULP arms); Linux gfx1201 validated (unit 12/12 + falsify, gate 87 PASS, gate-host-pool
+  56/56, gate 88 PASS, 3-arch compile rc 0).  Records:
+  [`archive/work/pr-657-moe-cpu-overlap-hardening-r646/`](../archive/work/pr-657-moe-cpu-overlap-hardening-r646/RESOLUTION.md),
+  `benchmarks/2026-12-26-pr657-moe-cpu-overlap-hardening.md`, `INVARIANTS.md` r648.
+- **Remaining work (campaign still open):** see the default-on checklist below.
+
+## Before promoting to default on (remaining after r648)
+
+The feature stays **opt-in, default OFF** until the items below are landed and validated.  Already done at
+r648 (PR #657, blocks `0001`/`0012`/`0016`): wall-step ABBA auto oracle + startup micro-bench, graph-capture
+invalidation, 4-slot per-stream doorbell pool with single-slot fault isolation, Dekker host-pool eviction
+fencing + deferred async-D2H promotion + multi-GPU shared-pool lifetime guard, 0-ULP GPU fallback on
+timeout/invalid/overflow, `MOE_CPU_MISS_POOL_INJECT_FAULT`; unit `test-moe-cpu-pool` 12/12 + falsify; gate 87
+PASS on gfx1201 (all new auto/fault arms) and gfx1100 (`fingon`); gfx1151 (`halo`) build + unit + 4B
+coherence + APU-dormant check; 3-arch compile rc 0; canonical prefill-logit 0.000000 / 100.000 %; default
+path coherence 4B `7e6229b260f6` and `gate-host-pool` 56/56 / gate 88 PASS / gate-moe-promise PASS /
+gate-moe-residency-repro --quick PASS / gate-mwr-exact PASS.
+
+### Gate and policy items
+- [ ] Decide the default-on mode and API surface: unset/`auto` meaning active-on-overflow (with which
+  initial share/oracle behaviour), keep `MOE_CPU_MISS_POOL=0` as the kill switch, and keep
+  `MOE_CPU_MISS_POOL=1` force semantics documented; update `moe_cpu_pool_parse_config()` and
+  `ENVIRONMENT.md`/`DIAGNOSTIC.md` §69 in the same change.
+- [ ] Add the default-on number record per `AGENTS.md` *Default-on numeric policy*: a
+  `scripts/numeric-defaults.tsv` row (class and recorded base/control PPL, mean KLD, same-top-p, gate
+  command) for the opt-in-to-default arithmetic point (the r642 opt-in point is 0.001368 / 98.413 %,
+  base PPL 7.7226; re-record at the default-on reaching point) and the matching `GREEDY-PURITY.md` §130 /
+  `INVARIANTS.md` update.
+- [ ] Extend gate 87 for the default-on contract: unset must arm/run (or the chosen default mode must be
+  observable), `MOE_CPU_MISS_POOL=0` must remain the inert kill switch with one hash, and keep the explicit
+  `MOE_CPU_MISS_POOL_PCIE_FRAC=0.2` deterministic arm plus the auto-oracle and all three fault-injection
+  arms.  Default-off inertness assertions become default-on armed assertions in the same change.
+- [ ] Run the full release gate ladder on the default-on tree: whole-set `all` build, `validate-set.sh`,
+  `check-shlib-symbols.sh`, `check-gen-docs.sh`, `check-offline-tests.sh`, `gate-prefill-logits.sh`
+  canonical + reaching point, coherence, MTP adaptive four-axis Protocol A + `llama-batched-bench
+  -npl 1,4,8`, `gate-host-pool.sh`, `gate-moe-promise.sh`, `gate-moe-residency-repro.sh --quick`,
+  `gate-mwr-exact.sh`, and cross-arch builds/coherence on gfx1201/gfx1100/gfx1151.
+
+### Correctness and runtime matrix items
+- [ ] **Long-horizon 128K coherence** (and 32K) on Linux gfx1201 and gfx1100 with `MOE_CPU_MISS_POOL=auto`
+  on a host-expert MoE shape (`-ncmoe`, `q8_0` KV), checking coherent output / no garble, `gpu_timeouts=0`,
+  `gpu_overflows=0`, `gpu_fallbacks=0` on healthy tokens, and the `-lv 4` census (`graph_invalidations`,
+  `l2_fence_fallbacks`); the contributor's 32K `q8_0` arm remains theirs.
+- [ ] **Two-slot acceptance purity and server concurrency on Linux**: sequential two-slot server arms (one
+  slot parked/prefilled while the other decodes) and `llama-server -np 4` concurrency on 1 GPU and 2+ GPUs
+  with `MOE_CPU_MISS_POOL=auto`; do not use a co-batched two-slot text diff as the oracle
+  (`GREEDY-PURITY.md` §38/§82); include the contributor's Windows 11 2x R9700 `-np 4` / 2-device results
+  as theirs.
+- [ ] **Full `-sm layer` / `-sm tensor` acceptance matrix on Linux** at 1, 2 and 3 devices, short (~256
+  token) and long decode: confirm no regression from probe/ABBA amortization on short runs (the
+  contributor's r648 arm read -10.8 % on 2x `-sm tensor` 256-token decode before backing off cleanly;
+  measure whether that is acceptable under default-on or whether the oracle warmup/backoff needs a
+  short-run guard), and confirm `MOE_CPU_MISS_POOL=0` reproduces the pre-default tree.
+- [ ] **MTP / speculative acceptance parity** with `MOE_CPU_MISS_POOL=auto` (draft acceptance counts/mean
+  length and exact text parity versus `MOE_CPU_MISS_POOL=0`) on the embedded-MTP shape and a sidecar MTP
+  head, at 1 and 2+ devices; active CPU/GPU arithmetic is not greedy-identical, so parity must be measured
+  on the default-on arm, not assumed.
+- [ ] **Prefill-side role**: measure the CPU pool at long prompts with default-on (currently prefill CPU
+  jobs are capped by `max_jobs` and the oracle excludes prefill windows from calibration); decide and
+  document whether prefill delegation needs a separate policy/cap or should stay as-is, and confirm no
+  prefill-logit regression on the default-on path.
+- [ ] **Cross-arch/Tier confirmation**: gfx1100 (`fingon`) gate 87 done at r648; repeat the default-on
+  gate 87 and a coherence arm there on the default-on tree, add a gfx1151 (`halo`) default-on dormant check
+  (the APU/GTT arena must stay dormant with no `moe_cpu_pool:` census), and keep the 3-arch compile.
+- [ ] **Windows arms re-validation**: the contributor's Windows 11 / 2x R9700 matrix (4/4 fault-injection
+  0-ULP, 32K `q8_0` coherence, `IQ3_S` MTP acceptance parity, `-np 4`, `-sm layer` / `-sm tensor`,
+  MSVC host tests) should be re-run against the default-on tree, with the Linux validation recorded here.
+
+### Decision and records
+- [ ] Confirm with the maintainer that the default-on promotion is wanted (a default flip is a delivery
+  decision, not a gate outcome), then land the default change in the existing blocks `0001`/`0012`/`0016`
+  (no new block needed) with `WORKLOG.md`, `patches/README.md`, `INVARIANTS.md`, `ENVIRONMENT.md` §69,
+  `GREEDY-PURITY.md` §130, `MANIFESTS.md` gate 87, benchmark record and contributor credit updated together.
+- [ ] Optional upstream applicability artifact (`upstream/`) once the default-on policy is settled: the
+  generic CPU-miss pool for `-ncmoe` is a candidate upstream PR; revisit after the campaign gates above.
 
 **Original scoping (2026-10-05).** Maintainer: yes, keen — Strata demonstrates it works. The
 previous statement that it "cannot be done effectively" was about the shape we tried (an interleaved

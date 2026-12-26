@@ -1,0 +1,1627 @@
+From 972bf78e602f4097e94f3a176a647ac9bfe634de Mon Sep 17 00:00:00 2001
+From: zhanghaoqiu <zhq445078388@local>
+Date: Sat, 26 Dec 2026 16:52:24 +0800
+Subject: [PATCH 3/3] moe-cpu-pool: true GPU fallback on timeout/fault with
+ VRAM flag and fault-injection self-test
+
+---
+ ggml/src/ggml-cuda/mmvq-moe.cu         | 244 ++++++++++++++++--
+ ggml/src/ggml-cuda/moe-cpu-pool-plan.h | 188 +++++++++++++-
+ ggml/src/ggml-cuda/moe-cpu-pool.cu     | 274 ++++++++++++++++++--
+ ggml/src/ggml-cuda/moe-cpu-pool.h      |  25 ++
+ ggml/src/ggml-cuda/moe-expert-cache.cu |  49 +++-
+ tests/test-moe-cpu-pool.cpp            | 331 +++++++++++++++++++++++++
+ 6 files changed, 1069 insertions(+), 42 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/mmvq-moe.cu b/ggml/src/ggml-cuda/mmvq-moe.cu
+index 3e5b70786..56d8df5a3 100644
+--- a/ggml/src/ggml-cuda/mmvq-moe.cu
++++ b/ggml/src/ggml-cuda/mmvq-moe.cu
+@@ -84,12 +84,42 @@ static __global__ void mul_mat_vec_q_moe(
+         const void * cold_base, const uint32_t n_res_cold,
+         const uint32_t cold_channel_stride, const uint32_t cold_row_stride,
+         const void * cold_gate_base, const uint32_t cold_gate_n_res,
+-        const uint32_t cold_gate_channel_stride, const uint32_t cold_gate_row_stride) {
++        const uint32_t cold_gate_channel_stride, const uint32_t cold_gate_row_stride,
++        const int32_t * __restrict__ cpu_up_ids,
++        const int32_t * __restrict__ cpu_gate_ids,
++        const uint32_t cpu_ids_stride,
++        const uint32_t * __restrict__ cpu_fb_flag) {
+     const void    * GGML_CUDA_RESTRICT vx  = vx_ptr;
+     const void    * GGML_CUDA_RESTRICT vy  = vy_ptr;
+     const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
+     float         * GGML_CUDA_RESTRICT dst = dst_ptr;
+ 
++    // wip/moe-cpu-overlap B2 R2 (P3-1): conditional GPU true fallback mode. Primary launches pass
++    // cpu_fb_flag == nullptr and take zero extra work; fallback launches read the device-local VRAM
++    // flag ONCE per block with threadIdx.x == 0 (plain cached load) and broadcast it via __shared__
++    // (zero PCIe traffic, zero system-scope atomics; wait_acc_kernel wrote the flag earlier on the
++    // same stream so GPU stream ordering guarantees coherence). Healthy passes (flag == 0) return
++    // immediately. Only the CPU-miss-pool qtypes can ever receive a non-null flag, so every other
++    // type compiles the fallback branch out completely (zero extra code for those instantiations).
++    constexpr bool kCpuPoolType = type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K ||
++                                  type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ3_S ||
++                                  type == GGML_TYPE_IQ2_S;
++    bool fb_active = false;
++    if constexpr (kCpuPoolType) {
++        if (cpu_fb_flag != nullptr) {
++            __shared__ uint32_t s_fb_flag;
++            if (threadIdx.x == 0 && threadIdx.y == 0) {
++                s_fb_flag = *cpu_fb_flag;
++            }
++            __syncthreads();
++            if (s_fb_flag == 0u) {
++                return;
++            }
++            fb_active = true;
++        }
++    }
++    const bool fb_mode = kCpuPoolType && fb_active;
++
+     constexpr int qk  = ggml_cuda_type_traits<type>::qk;
+     constexpr int qi  = ggml_cuda_type_traits<type>::qi;
+     constexpr int vdr = get_vdr_mmvq(type, true);
+@@ -149,6 +179,91 @@ static __global__ void mul_mat_vec_q_moe(
+     const int rows_valid = rows_left < c_rows_per_block ? rows_left : c_rows_per_block;
+ 
+     ggml_cuda_pdl_sync();
++
++    // wip/moe-cpu-overlap B2: resolved per-lane weight table geometry for both the normal remap path
++    // and the fault/timeout GPU true fallback path.
++    const void *   vx_use               = nullptr;
++    uint32_t       channel_x            = 0u;
++    uint32_t       stride_channel_x_use = 0u;
++    uint32_t       stride_row_x_use     = 0u;
++    const void *   vgate_use            = nullptr;
++    uint32_t       gate_channel_x       = 0u;
++    uint32_t       gate_channel_x_st    = 0u;
++    uint32_t       gate_row_x_st        = 0u;
++    uint32_t       bias_channel_up      = 0u;
++    uint32_t       bias_channel_gate    = 0u;
++
++    if (fb_mode) {
++        // wip/moe-cpu-overlap B2 R2 (P0-1/P2-3): only lanes delegated to the CPU pool (cpu_ids
++        // entry >= 0 on either side) are recomputed on GPU. Lanes with negative entries on both
++        // sides were already computed by the primary launch: return without touching dst,
++        // fusion.red_cnt or fusion.glu_q8_cnt. Lane resolution is shared with the unit tests via
++        // moe_cpu_fallback_resolve_glu_lane() in moe-cpu-pool-plan.h.
++        if (shared_expert) {
++            return;   // shared lane was already computed by the primary launch
++        }
++        if (cpu_up_ids == nullptr || cold_base == nullptr) {
++            return;
++        }
++        if constexpr (has_fusion) {
++            if (use_gate && cold_gate_base == nullptr) {
++                return;
++            }
++        }
++        const int32_t enc_up = cpu_up_ids[channel_dst + token_idx * cpu_ids_stride];
++        int32_t enc_gate        = -1;
++        int32_t primary_up_id   = -1;
++        int32_t primary_gate_id = -1;
++        if constexpr (has_fusion) {
++            if (use_gate) {
++                if (cpu_gate_ids == nullptr) {
++                    return;
++                }
++                enc_gate = cpu_gate_ids[channel_dst + token_idx * cpu_ids_stride];
++                if (enc_up >= 0 && enc_gate < 0) {
++                    // Gate was not masked to -1: read its primary remapped id (>= 0).
++                    primary_gate_id = ((const int32_t *) fusion.gate_ids)[channel_dst + token_idx * fusion.gate_ids_stride];
++                }
++            }
++        }
++        if constexpr (has_fusion) {
++            if (use_gate && enc_up < 0 && enc_gate >= 0) {
++                // Up was not masked to -1: read its primary remapped id (>= 0).
++                primary_up_id = ids[channel_dst + token_idx * ids_stride];
++            }
++        }
++        moe_cpu_fallback_lane_in lin{};
++        lin.enc_up             = enc_up;
++        lin.enc_gate           = enc_gate;
++        lin.use_gate           = false;
++        if constexpr (has_fusion) {
++            lin.use_gate = use_gate;
++        }
++        lin.primary_up_id      = primary_up_id;
++        lin.primary_gate_id    = primary_gate_id;
++        lin.has_cold_base      = (cold_base != nullptr);
++        lin.has_cold_gate_base = (cold_gate_base != nullptr);
++        lin.n_res_cold         = n_res_cold;
++        lin.cold_gate_n_res    = cold_gate_n_res;
++        const moe_cpu_fallback_lane_out lo = moe_cpu_fallback_resolve_glu_lane(lin);
++        if (!lo.active) {
++            return;
++        }
++        vx_use               = lo.up_cold ? cold_base : vx;
++        channel_x            = lo.up_idx;
++        stride_channel_x_use = lo.up_cold ? cold_channel_stride : stride_channel_x;
++        stride_row_x_use     = (lo.up_cold && cold_row_stride != 0) ? cold_row_stride : stride_row_x;
++        bias_channel_up      = lo.up_bias_idx;
++        if constexpr (has_fusion) {
++            if (use_gate) {
++                vgate_use         = lo.gate_cold ? cold_gate_base : vgate;
++                gate_channel_x    = lo.gate_idx;
++                gate_channel_x_st = lo.gate_cold ? cold_gate_channel_stride : stride_channel_x;
++                gate_row_x_st     = (lo.gate_cold && cold_gate_row_stride != 0) ? cold_gate_row_stride : stride_row_x;
++                bias_channel_gate = lo.gate_bias_idx;
++            }
++        }
++    } else {
+     // The shared-expert lane reads its own table at channel 0; its routing id is not in `ids`,
+     // so the cache slot lookup and the UVA cold seam apply to the routed lanes only.
+     const int32_t raw_id = shared_expert ? 0 : ids[channel_dst + token_idx * ids_stride];
+@@ -190,18 +305,23 @@ static __global__ void mul_mat_vec_q_moe(
+     // uses the host pitch.  The default (cold_base == nullptr, n_res_cold == 0) leaves the resident-only
+     // 1a contract untouched.
+     const bool     cold      = !shared_expert && cold_base != nullptr && channel_x_raw >= n_res_cold;
+-    const void *   vx_use    = cold ? cold_base : vx;
+-    const uint32_t channel_x = shared_expert ? 0u : (cold ? (channel_x_raw - n_res_cold) : channel_x_raw);
+-    const uint32_t stride_channel_x_use = cold ? cold_channel_stride : stride_channel_x;
+-    const uint32_t stride_row_x_use     = (cold && cold_row_stride != 0) ? cold_row_stride : stride_row_x;
++    vx_use                  = cold ? cold_base : vx;
++    channel_x               = shared_expert ? 0u : (cold ? (channel_x_raw - n_res_cold) : channel_x_raw);
++    stride_channel_x_use    = cold ? cold_channel_stride : stride_channel_x;
++    stride_row_x_use        = (cold && cold_row_stride != 0) ? cold_row_stride : stride_row_x;
++    bias_channel_up         = channel_x;
+     // The fused gate lane is a separate expert table with its own remapped id, slot count, and host
+     // geometry, so resolve it independently of the up lane.
+     const uint32_t gate_channel_x_raw = (uint32_t) raw_gate_id;
+     const bool     gate_cold        = !shared_expert && cold_gate_base != nullptr && gate_channel_x_raw >= cold_gate_n_res;
+-    const void *   vgate_use        = gate_cold ? cold_gate_base : vgate;
+-    const uint32_t gate_channel_x   = shared_expert ? 0u : (gate_cold ? (gate_channel_x_raw - cold_gate_n_res) : gate_channel_x_raw);
+-    const uint32_t gate_channel_x_st = gate_cold ? cold_gate_channel_stride : stride_channel_x;
+-    const uint32_t gate_row_x_st     = (gate_cold && cold_gate_row_stride != 0) ? cold_gate_row_stride : stride_row_x;
++    vgate_use         = gate_cold ? cold_gate_base : vgate;
++    gate_channel_x    = shared_expert ? 0u : (gate_cold ? (gate_channel_x_raw - cold_gate_n_res) : gate_channel_x_raw);
++    gate_channel_x_st = gate_cold ? cold_gate_channel_stride : stride_channel_x;
++    gate_row_x_st     = (gate_cold && cold_gate_row_stride != 0) ? cold_gate_row_stride : stride_row_x;
++    if constexpr (has_fusion) {
++        bias_channel_gate = bias_channel_up;
++    }
++    }
+     const uint32_t channel_y = fastmodulo(channel_dst, nchannels_y);
+ 
+     const block_q8_1 * y = ((const block_q8_1 *) vy) + channel_y*stride_channel_y + token_idx*stride_col_y;
+@@ -308,7 +428,8 @@ static __global__ void mul_mat_vec_q_moe(
+     if (threadIdx.x < c_rows_per_block && (c_rows_per_block == 1 || uint32_t(row0 + threadIdx.x) < nrows_x)) {
+         float result = tmp[threadIdx.x];
+         if constexpr (has_fusion) {
+-            const uint32_t bias_idx = channel_x*stride_channel_dst + row0 + threadIdx.x;
++            const uint32_t bias_idx = bias_channel_up*stride_channel_dst + row0 + threadIdx.x;
++            const uint32_t bias_idx_gate = bias_channel_gate*stride_channel_dst + row0 + threadIdx.x;
+ 
+             if constexpr (type == GGML_TYPE_NVFP4) {
+                 if (x_scale) {
+@@ -329,7 +450,7 @@ static __global__ void mul_mat_vec_q_moe(
+                     }
+                 }
+                 if (gate_bias) {
+-                    gate_value += gate_bias[bias_idx];
++                    gate_value += gate_bias[bias_idx_gate];
+                 }
+                 switch (active_glu) {
+                     case GGML_GLU_OP_SWIGLU:
+@@ -355,8 +476,10 @@ static __global__ void mul_mat_vec_q_moe(
+ 
+     // MoE down + weighted reduction (fusion.red_dst, 1 token, no shared lane): each expert lane of a row block counts in; the
+     // last one sums the block's rows over the experts as moe_weighted_reduction does (same order, same expression).
++    // B2 fallback mode skips the red_cnt barrier here (non-delegated lanes returned early); the host
++    // launches moe_cpu_pool_fallback_red_dst right after a fallback launch instead.
+     if constexpr (has_fusion) {
+-        if (warp_size == 32 && fusion.red_dst != nullptr && !shared_expert) {
++        if (!fb_mode && warp_size == 32 && fusion.red_dst != nullptr && !shared_expert) {
+             mul_mat_vec_q_moe_red_dst_step(fusion, dst, stride_channel_dst, nchannels_dst, row0, rows_valid);
+         }
+     }
+@@ -410,7 +533,8 @@ static __global__ void mul_mat_vec_q_moe(
+     }
+ 
+     if constexpr (!has_fusion) {
+-        GGML_UNUSED_VARS(use_gate, tmp_gate, vgate, x_bias, gate_bias, active_glu, glu_limit, x_scale, gate_scale);
++        GGML_UNUSED_VARS(use_gate, tmp_gate, vgate, x_bias, gate_bias, active_glu, glu_limit, x_scale, gate_scale,
++                         bias_channel_up, bias_channel_gate);
+     } else if constexpr (type != GGML_TYPE_NVFP4) {
+         GGML_UNUSED_VARS(x_scale, gate_scale);
+     }
+@@ -532,16 +656,25 @@ void mul_mat_vec_q_moe_launch(
+     ggml_cuda_mm_fusion_args_device fusion_k = fusion;
+     fusion_k.moe_rows_abreast = rows_abreast_on && GGML_CUDA_CC_IS_RDNA2(ggml_cuda_info().devices[dev].cc);
+ 
+-    const auto launch = [&](auto rpb_c, auto fusion_c) {
++    const auto launch_raw = [&](auto rpb_c, auto fusion_c,
++                                const void * vx_a, const void * vy_a, const int32_t * ids_a,
++                                const ggml_cuda_mm_fusion_args_device & fus_a,
++                                const uint32_t ids_stride_a,
++                                const int32_t * cpu_up_ids_a, const int32_t * cpu_gate_ids_a,
++                                const uint32_t cpu_ids_stride_a, const uint32_t * fb_flag_a) {
+         constexpr int  RPB   = decltype(rpb_c)::value;
+         constexpr bool CFUSE = decltype(fusion_c)::value;
+         ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, RPB, CFUSE>, launch_params,
+-            vx, vy, ids, fusion_k, dst, ncols_x, nchannels_y, nrows_x,
++            vx_a, vy_a, ids_a, fus_a, dst, ncols_x, nchannels_y, nrows_x,
+             stride_row_x, stride_col_y, stride_col_dst,
+             stride_channel_x, stride_channel_y, stride_channel_dst,
+-            ncols_dst, ids_stride, nchannels_dst,
++            ncols_dst, ids_stride_a, nchannels_dst,
+             cold_base, (uint32_t) n_res_cold, cold_channel_stride, cold_row_stride,
+-            cold_gate_base, (uint32_t) cold_gate_n_res, cold_gate_channel_stride, cold_gate_row_stride);
++            cold_gate_base, (uint32_t) cold_gate_n_res, cold_gate_channel_stride, cold_gate_row_stride,
++            cpu_up_ids_a, cpu_gate_ids_a, cpu_ids_stride_a, fb_flag_a);
++    };
++    const auto launch = [&](auto rpb_c, auto fusion_c) {
++        launch_raw(rpb_c, fusion_c, vx, vy, ids, fusion_k, ids_stride, nullptr, nullptr, 0u, nullptr);
+     };
+     const auto launch_rpb = [&](auto rpb_c) {
+         if (has_fusion) {
+@@ -554,6 +687,8 @@ void mul_mat_vec_q_moe_launch(
+     // mul_mat_vec_q_moe with the 1-block mapped-memory publish and wait-and-accumulate kernels so
+     // host AVX2/scalar workers compute CPU-delegated misses concurrently with GPU VRAM-hit experts.
+     moe_cpu_pool_launch_ctx cpu_lctx{};
++    const int32_t * cpu_fb_up_ids   = nullptr;
++    const int32_t * cpu_fb_gate_ids = nullptr;
+     if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0 ||
+                   type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ2_S) {
+         if (moe_cpu_pool_any_active() && moe_cache_enabled()) {
+@@ -566,7 +701,32 @@ void mul_mat_vec_q_moe_launch(
+             const bool have_up   = moe_cache_get_cpu_pool_table(vx, &up_desc);
+             const bool have_gate = expect_glu && moe_cache_get_cpu_pool_table(fusion.gate, &gate_desc);
+             if ((have_up && up_desc.active) || (have_gate && gate_desc.active)) {
+-                if (!have_up) {
++                // wip/moe-cpu-overlap B2: delegate an op only when every delegated lane has a true GPU
++                // fallback source (cold_base for the up table and, when fused, the gate table, plus the
++                // cpu_ids buffers the conditional fallback decode reads).
++                const bool can_gpu_fallback = (cold_base != nullptr) &&
++                                              (!expect_glu || cold_gate_base != nullptr);
++                const bool have_fb_ids = have_up && up_desc.cpu_ids_dev != nullptr &&
++                                         (!expect_glu || (have_gate && gate_desc.cpu_ids_dev != nullptr));
++                if (!can_gpu_fallback || !have_fb_ids) {
++                    // wip/moe-cpu-overlap B2 R2 (P1-1): this can only fire after remap masking; skipping
++                    // publish/wait here would leave delegated -1 rows at 0.0f. Fail closed: mark the
++                    // device faulted (graph invalidation) so subsequent passes run pure GPU.
++                    const int fdev = (have_up && up_desc.device >= 0)
++                            ? up_desc.device
++                            : ((have_gate && gate_desc.device >= 0) ? gate_desc.device : ggml_cuda_get_device());
++                    static bool warned_no_fallback = false;
++                    if (!warned_no_fallback) {
++                        warned_no_fallback = true;
++                        GGML_LOG_ERROR("moe_cpu_pool: fail-closed on MoE op: GPU fallback unavailable after "
++                                       "remap masking (cold_base=%s, cold_gate_base=%s, cpu_ids=%s); "
++                                       "marking device fault\n",
++                                       cold_base != nullptr ? "ok" : "null",
++                                       (!expect_glu || cold_gate_base != nullptr) ? "ok" : "null",
++                                       have_fb_ids ? "ok" : "missing");
++                    }
++                    moe_cpu_pool_mark_device_fault(fdev, "delegated MoE op lacks GPU fallback cold_base/cpu_ids");
++                } else if (!have_up) {
+                     moe_cpu_pool_mark_device_fault(gate_desc.device, "fused GLU active gate without up_desc");
+                 } else {
+                     cpu_lctx = moe_cpu_pool_publish(
+@@ -585,6 +745,10 @@ void mul_mat_vec_q_moe_launch(
+                             fusion.glu_op,
+                             fusion.glu_limit,
+                             (void *) stream);
++                    if (cpu_lctx.active) {
++                        cpu_fb_up_ids   = up_desc.cpu_ids_dev;
++                        cpu_fb_gate_ids = expect_glu ? gate_desc.cpu_ids_dev : nullptr;
++                    }
+                 }
+             }
+         }
+@@ -624,6 +788,50 @@ void mul_mat_vec_q_moe_launch(
+                     stride_col_dst,
+                     cpu_fargs,
+                     (void *) stream);
++
++            // wip/moe-cpu-overlap B2 R2 (P0-1): keep the primary remapped ids / fusion.gate_ids on the
++            // fallback launch too so an asymmetric lane (one side enc < 0) resolves its VRAM/cold
++            // slot via the exact primary rule; the CPU-pool entries arrive in the separate cpu_* ids
++            // parameters. wait_acc_kernel wrote the VRAM fallback flag; healthy passes return inside
++            // the kernel on s_fb_flag == 0.
++            const uint32_t * fb_flag = cpu_lctx.fallback_flag_dev;
++            if (fb_flag != nullptr && cpu_fb_up_ids != nullptr) {
++                const uint32_t cpu_ids_stride_fb = (uint32_t) nchannels_dst;
++                const auto launch_fb = [&](auto rpb_c, auto fusion_c) {
++                    launch_raw(rpb_c, fusion_c, vx, vy, ids, fusion_k, ids_stride,
++                               cpu_fb_up_ids, cpu_fb_gate_ids, cpu_ids_stride_fb, fb_flag);
++                };
++                const auto launch_fb_rpb = [&](auto rpb_c) {
++                    if (has_fusion) {
++                        launch_fb(rpb_c, std::true_type{});
++                    } else {
++                        launch_fb(rpb_c, std::false_type{});
++                    }
++                };
++                switch (rpb) {
++                    case 2:  launch_fb_rpb(std::integral_constant<int, 2>{});  break;
++                    case 4:  launch_fb_rpb(std::integral_constant<int, 4>{});  break;
++                    case 8:  launch_fb_rpb(std::integral_constant<int, 8>{});  break;
++                    default: launch_fb_rpb(std::integral_constant<int, 2>{});  break;
++                }
++                if (fusion.red_dst != nullptr && ncols_dst == 1u) {
++                    moe_cpu_pool_fallback_red_dst(
++                            fb_flag,
++                            fusion.red_dst,
++                            dst,
++                            fusion.red_w,
++                            fusion.red_scale,
++                            fusion.red_wscale,
++                            fusion.red_ids,
++                            fusion.red_ids_stride,
++                            fusion.red_wscale_per_expert,
++                            fusion.red_contract,
++                            nrows_x,
++                            (uint32_t) nchannels_dst,
++                            stride_channel_dst,
++                            (void *) stream);
++                }
++            }
+         }
+     }
+ }
+diff --git a/ggml/src/ggml-cuda/moe-cpu-pool-plan.h b/ggml/src/ggml-cuda/moe-cpu-pool-plan.h
+index 8e67339c6..47c71be3b 100644
+--- a/ggml/src/ggml-cuda/moe-cpu-pool-plan.h
++++ b/ggml/src/ggml-cuda/moe-cpu-pool-plan.h
+@@ -16,6 +16,14 @@
+ #include <cstring>
+ #include <new>
+ 
++// Host+device annotation for the shared B2 fallback lane-resolution helper (empty in pure C++
++// unit-test translation units; defined for HIP/CUDA compilation).
++#if defined(__HIP__) || defined(__CUDACC__)
++#define MOE_CPU_POOL_HD __host__ __device__
++#else
++#define MOE_CPU_POOL_HD
++#endif
++
+ // Supported quant type tags (kept decoupled from ggml.h for pure-C++ tests;
+ // moe-cpu-pool.cu static_asserts/maps ggml_type <-> moe_cpu_qtype).
+ enum moe_cpu_qtype : int {
+@@ -33,6 +41,15 @@ enum moe_cpu_pool_mode : int {
+     MOE_CPU_POOL_FORCE = 2,  // MOE_CPU_MISS_POOL=1: force ON on overflow (still dormant at 100% VRAM)
+ };
+ 
++// wip/moe-cpu-overlap B2: diagnostic fault-injection hook (MOE_CPU_MISS_POOL_INJECT_FAULT).
++// Default NONE (unset / "0" / "none" / any unrecognized value): completely inert.
++enum moe_cpu_pool_inject_fault : int {
++    MOE_CPU_INJECT_NONE     = 0,
++    MOE_CPU_INJECT_TIMEOUT  = 1,  // host skips done_seq on first request + short wait spins -> status 6
++    MOE_CPU_INJECT_INVALID  = 2,  // host forces req_valid = false on first request -> status 1
++    MOE_CPU_INJECT_OVERFLOW = 3,  // publish_kernel forces status 4 (overflow, n_jobs = 0) on first non-empty request
++};
++
+ // Fixed per-device mapped doorbell control page geometry: strictly < 64 KiB (57.0 KiB total).
+ static constexpr uint32_t MOE_CPU_POOL_MAX_JOBS       = 16u;
+ static constexpr uint32_t MOE_CPU_POOL_X_BUF_BYTES    = 24576u;  // 24 KiB (682 block_q8_1)
+@@ -69,6 +86,149 @@ static inline int32_t moe_cpu_id_pool_slot(int32_t v) noexcept {
+     return moe_cpu_id_has_pool(v) ? ((v >> MOE_CPU_ID_POOL_SHIFT) & MOE_CPU_ID_POOL_MASK) : -1;
+ }
+ 
++// wip/moe-cpu-overlap B2: decode a CPU-delegated (enc >= 0) routing entry for GPU true fallback.
++// - Pool-encoded ids (MOE_CPU_ID_POOL_BIT set) index the L2 pool cold base by their pool slot.
++// - Raw ids (pool bit clear) index the pinned host-master cold base by the raw expert id.
++// The per-expert x_bias / gate_bias index is always the RAW expert id (never the pool slot).
++struct moe_cpu_fallback_decode {
++    int32_t raw_expert = -1;
++    int32_t cold_idx   = -1;
++    bool    is_pool    = false;
++};
++
++static MOE_CPU_POOL_HD inline moe_cpu_fallback_decode moe_cpu_fallback_decode_id(int32_t enc) noexcept {
++    moe_cpu_fallback_decode d{};
++    if (enc < 0) {
++        return d;
++    }
++    d.raw_expert = enc & MOE_CPU_ID_RAW_MASK;
++    d.is_pool    = (enc & MOE_CPU_ID_POOL_BIT) != 0;
++    d.cold_idx   = d.is_pool ? ((enc >> MOE_CPU_ID_POOL_SHIFT) & MOE_CPU_ID_POOL_MASK) : d.raw_expert;
++    return d;
++}
++
++// wip/moe-cpu-overlap B2 R2 (P0-1/P2-3): shared host+device fused-GLU lane resolver used by
++// mul_mat_vec_q_moe's fallback branch and the Release unit tests. Given the two CPU-pool encoded
++// entries (enc_*) and the primary remapped ids (primary_*), resolve for each side whether it reads
++// the cold base (pool slot or raw host-master expert) or the primary VRAM arena slot, plus the raw
++// expert index for x_bias / gate_bias:
++//   - enc >= 0              -> delegated: cold read, cold idx = pool slot (POOL_BIT) or raw expert.
++//   - enc <  0, partner>=0  -> not delegated: use the primary remapped id with the EXACT primary
++//                             rule (cold iff cold_base != nullptr && id >= n_res_cold, else arena
++//                             slot id); bias index = partner's raw expert.
++//   - both < 0 (or gate off and up < 0) -> inactive: lane was already computed by primary launch.
++struct moe_cpu_fallback_lane_in {
++    int32_t  enc_up           = -1;
++    int32_t  enc_gate         = -1;
++    bool     use_gate         = false;
++    int32_t  primary_up_id    = -1;
++    int32_t  primary_gate_id  = -1;
++    bool     has_cold_base    = false;
++    bool     has_cold_gate_base = false;
++    uint32_t n_res_cold       = 0u;
++    uint32_t cold_gate_n_res  = 0u;
++};
++
++struct moe_cpu_fallback_lane_out {
++    bool     active        = false;
++    bool     up_cold       = false;
++    uint32_t up_idx        = 0u;
++    uint32_t up_bias_idx   = 0u;
++    bool     gate_cold     = false;
++    uint32_t gate_idx      = 0u;
++    uint32_t gate_bias_idx = 0u;
++};
++
++static MOE_CPU_POOL_HD inline moe_cpu_fallback_lane_out moe_cpu_fallback_resolve_glu_lane(
++        const moe_cpu_fallback_lane_in & in) noexcept {
++    moe_cpu_fallback_lane_out out{};
++    if (in.enc_up < 0 && (!in.use_gate || in.enc_gate < 0)) {
++        return out;   // skipped: already computed by the primary launch
++    }
++    // Up side.
++    if (in.enc_up >= 0) {
++        const moe_cpu_fallback_decode d = moe_cpu_fallback_decode_id(in.enc_up);
++        out.up_cold     = true;
++        out.up_idx      = (uint32_t) d.cold_idx;
++        out.up_bias_idx = (uint32_t) d.raw_expert;
++    } else {
++        // up was not masked to -1: read its primary remapped id (VRAM slot or cold id).
++        if (in.primary_up_id < 0) {
++            return out;   // defensive: invariant violation -> skip lane instead of wrapping
++        }
++        const uint32_t pid     = (uint32_t) in.primary_up_id;
++        const bool     up_cold = in.has_cold_base && pid >= in.n_res_cold;
++        out.up_cold     = up_cold;
++        out.up_idx      = up_cold ? (pid - in.n_res_cold) : pid;
++        out.up_bias_idx = (uint32_t) (in.enc_gate & MOE_CPU_ID_RAW_MASK);
++    }
++    // Gate side (fused GLU only).
++    if (in.use_gate) {
++        if (in.enc_gate >= 0) {
++            const moe_cpu_fallback_decode d = moe_cpu_fallback_decode_id(in.enc_gate);
++            out.gate_cold     = true;
++            out.gate_idx      = (uint32_t) d.cold_idx;
++            out.gate_bias_idx = (uint32_t) d.raw_expert;
++        } else {
++            // gate was not masked to -1: read its primary remapped id.
++            if (in.primary_gate_id < 0) {
++                return out;   // defensive: invariant violation -> skip lane instead of wrapping
++            }
++            const uint32_t pid       = (uint32_t) in.primary_gate_id;
++            const bool     gate_cold = in.has_cold_gate_base && pid >= in.cold_gate_n_res;
++            out.gate_cold     = gate_cold;
++            out.gate_idx      = gate_cold ? (pid - in.cold_gate_n_res) : pid;
++            out.gate_bias_idx = (uint32_t) (in.enc_up & MOE_CPU_ID_RAW_MASK);
++        }
++    }
++    out.active = true;
++    return out;
++}
++
++// wip/moe-cpu-overlap B2: pure state-machine mirrors of the device-side fallback flag logic.
++// publish_kernel: abort clears; any fault/failed_flag sets fallback_needed iff a delegated lane exists
++// (covers n_jobs == 0 publish-time faults such as overflow/mismatch/reentrancy); healthy stays 0.
++static inline uint32_t moe_cpu_fallback_publish_flag(
++        bool abort_flag,
++        bool failed_flag,
++        bool fault_event,
++        bool has_delegated) noexcept {
++    if (abort_flag) {
++        return 0u;
++    }
++    if (failed_flag || fault_event) {
++        return has_delegated ? 1u : 0u;
++    }
++    return 0u;
++}
++
++struct moe_cpu_fallback_wait_decision {
++    uint32_t fallback_needed = 0u;
++    bool     count_fallback  = false;
++};
++
++// wait_acc_kernel: healthy (s_ready) stays 0; abort stays 0; otherwise timeout (status 6),
++// host invalid request (status 1) and publish fault/overflow with n_jobs == 0 all latch 1 and
++// count one gpu fallback for the op. For n_jobs == 0 with failed_flag, publish_kernel's
++// fallback_needed word decides (P2-1): op 2 in a faulted captured graph with ZERO delegated lanes
++// keeps publish_fallback_flag == 0 and therefore neither triggers fallback nor inflates gpu_fallbacks.
++static inline moe_cpu_fallback_wait_decision moe_cpu_fallback_wait_decide(
++        bool     abort_flag,
++        bool     s_ready,
++        uint32_t n_jobs,
++        bool     failed_flag,
++        bool     publish_fallback_flag) noexcept {
++    moe_cpu_fallback_wait_decision d{};
++    if (s_ready || abort_flag) {
++        return d;
++    }
++    if (n_jobs > 0u || (failed_flag && publish_fallback_flag)) {
++        d.fallback_needed = 1u;
++        d.count_fallback  = true;
++    }
++    return d;
++}
++
+ // Resolve fused GLU doorbell job IDs from independent up/gate cpu_ids entries.
+ // Preserves each side's own L2 pool slot when present; falls back to plain raw id when only
+ // the partner delegated (so up never reads gate's pool slot and vice versa). Returns false
+@@ -105,6 +265,7 @@ struct moe_cpu_pool_config {
+     int64_t           min_commit_mib     = 2048;   // pageable-RAM commit headroom floor (2 GiB)
+     bool              l2_only            = true;   // MOE_CPU_MISS_POOL_L2_ONLY (default ON: avoid NVMe page faults)
+     bool              devremap           = true;   // MOE_CPU_MISS_POOL_DEVREMAP (default ON: GPU devremap L2-miss split)
++    moe_cpu_pool_inject_fault inject_fault = MOE_CPU_INJECT_NONE; // MOE_CPU_MISS_POOL_INJECT_FAULT (diagnostic, default OFF)
+ };
+ 
+ struct moe_cpu_pool_thresholds {
+@@ -185,6 +346,29 @@ static inline bool moe_cpu_pool_ieq(const char * a, const char * b) noexcept {
+     return moe_cpu_pool_ieq_n(a, std::strlen(a), b);
+ }
+ 
++static inline moe_cpu_pool_inject_fault moe_cpu_pool_parse_inject_fault(const char * env) noexcept {
++    if (env == nullptr) {
++        return MOE_CPU_INJECT_NONE;
++    }
++    const char * s = nullptr;
++    size_t       n = 0;
++    moe_cpu_pool_trim_span(env, &s, &n);
++    if (n == 0 || moe_cpu_pool_ieq_n(s, n, "0") || moe_cpu_pool_ieq_n(s, n, "none") ||
++        moe_cpu_pool_ieq_n(s, n, "off") || moe_cpu_pool_ieq_n(s, n, "false") || moe_cpu_pool_ieq_n(s, n, "no")) {
++        return MOE_CPU_INJECT_NONE;
++    }
++    if (moe_cpu_pool_ieq_n(s, n, "timeout")) {
++        return MOE_CPU_INJECT_TIMEOUT;
++    }
++    if (moe_cpu_pool_ieq_n(s, n, "invalid")) {
++        return MOE_CPU_INJECT_INVALID;
++    }
++    if (moe_cpu_pool_ieq_n(s, n, "overflow")) {
++        return MOE_CPU_INJECT_OVERFLOW;
++    }
++    return MOE_CPU_INJECT_NONE;
++}
++
+ static inline double moe_cpu_pool_clamp01(double v) noexcept {
+     if (!(v >= 0.0)) {
+         return 0.0;
+@@ -217,12 +401,14 @@ static inline moe_cpu_pool_config moe_cpu_pool_parse_config(
+         const char * env_min_commit_mib,
+         int          detected_cores,
+         const char * env_l2_only = nullptr,
+-        const char * env_devremap = nullptr) noexcept {
++        const char * env_devremap = nullptr,
++        const char * env_inject_fault = nullptr) noexcept {
+     moe_cpu_pool_config cfg{};
+     cfg.mode     = MOE_CPU_POOL_OFF;
+     cfg.threads  = moe_cpu_pool_default_threads(detected_cores);
+     cfg.l2_only  = true;
+     cfg.devremap = true;
++    cfg.inject_fault = moe_cpu_pool_parse_inject_fault(env_inject_fault);
+ 
+     if (env_enable != nullptr) {
+         const char * s = nullptr;
+diff --git a/ggml/src/ggml-cuda/moe-cpu-pool.cu b/ggml/src/ggml-cuda/moe-cpu-pool.cu
+index ccc97b3c8..c70974fdb 100644
+--- a/ggml/src/ggml-cuda/moe-cpu-pool.cu
++++ b/ggml/src/ggml-cuda/moe-cpu-pool.cu
+@@ -76,7 +76,9 @@ struct alignas(64) moe_cpu_doorbell_page {
+     uint32_t gpu_timeouts;
+     uint32_t gpu_overflows;
+     uint32_t live_pcie_q16;
+-    uint32_t _pad1[9];
++    uint32_t fallback_needed;   // B2: 1 -> conditional GPU fallback recomputes delegated rows
++    uint32_t gpu_fallbacks;     // B2: count of ops that executed the true GPU fallback path
++    uint32_t _pad1[7];
+ 
+     // Job descriptors (512 B)
+     moe_cpu_doorbell_job jobs[MOE_CPU_POOL_MAX_JOBS];
+@@ -93,11 +95,11 @@ static_assert(sizeof(moe_cpu_doorbell_page) < 65536u,  "doorbell page must stay
+ // Device Kernels: 1-Block Publish & 1-Block Wait-and-Accumulate (HIP-Graph Capturable)
+ // =================================================================================================
+ 
+-static __device__ __forceinline__ uint32_t moe_cpu_dev_load_acquire_sys(uint32_t * ptr) {
++static __device__ __forceinline__ uint32_t moe_cpu_dev_load_acquire_sys(const uint32_t * ptr) {
+ #if defined(GGML_USE_HIP)
+-    return __hip_atomic_load(ptr, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
++    return __hip_atomic_load(const_cast<uint32_t *>(ptr), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+ #else
+-    return atomicAdd(ptr, 0u);
++    return atomicAdd(const_cast<uint32_t *>(ptr), 0u);
+ #endif
+ }
+ 
+@@ -138,7 +140,8 @@ static __global__ void moe_cpu_pool_publish_kernel(
+         const uint32_t                       stride_col_y_bytes,
+         const uint32_t                       x_row_bytes,
+         const uint32_t                       nrows_x,
+-        const uint32_t                       max_jobs) {
++        const uint32_t                       max_jobs,
++        const uint32_t                       inject_overflow) {
+     __shared__ moe_cpu_doorbell_job s_jobs[MOE_CPU_POOL_MAX_JOBS];
+     __shared__ uint64_t             s_x_src_off[MOE_CPU_POOL_MAX_JOBS];
+     __shared__ uint32_t             s_n_jobs;
+@@ -147,14 +150,43 @@ static __global__ void moe_cpu_pool_publish_kernel(
+     if (threadIdx.x == 0) {
+         s_n_jobs   = 0u;
+         s_n_uniq_x = 0u;
++        page->fallback_needed = 0u;
+ 
+-        if (moe_cpu_dev_load_acquire_sys(&page->abort_flag) != 0u ||
+-            moe_cpu_dev_load_acquire_sys(&page->failed_flag) != 0u) {
++        if (moe_cpu_dev_load_acquire_sys(&page->abort_flag) != 0u) {
++            page->n_jobs = 0u;
++            page->fallback_needed = 0u;
++            __threadfence_system();
++        } else if (moe_cpu_dev_load_acquire_sys(&page->failed_flag) != 0u) {
++            // Prior op in the same captured graph faulted: n_jobs stays 0 (no host request), but if
++            // any lane is delegated (>= 0) the fallback kernel must still recompute it on GPU.
++            const uint32_t total = n_used * n_tok;
++            bool any_delegated = false;
++            for (uint32_t idx = 0u; idx < total; ++idx) {
++                const int32_t ue = up_cpu_ids   != nullptr ? up_cpu_ids[idx]   : -1;
++                const int32_t ge = gate_cpu_ids != nullptr ? gate_cpu_ids[idx] : -1;
++                if (ue >= 0 || ge >= 0) {
++                    any_delegated = true;
++                    break;
++                }
++            }
++            page->fallback_needed = any_delegated ? 1u : 0u;
++            __threadfence_system();
+             page->n_jobs = 0u;
+         } else if (page->gpu_seq != 0u &&
+                    (int32_t) (moe_cpu_dev_load_acquire_sys(&page->done_seq) - page->gpu_seq) < 0) {
+             // Host dispatcher is still executing a prior request (e.g. after timeout): fail closed
+             // without overwriting jobs/x_buf/out_buf.
++            const uint32_t total = n_used * n_tok;
++            bool any_delegated = false;
++            for (uint32_t idx = 0u; idx < total; ++idx) {
++                const int32_t ue = up_cpu_ids   != nullptr ? up_cpu_ids[idx]   : -1;
++                const int32_t ge = gate_cpu_ids != nullptr ? gate_cpu_ids[idx] : -1;
++                if (ue >= 0 || ge >= 0) {
++                    any_delegated = true;
++                    break;
++                }
++            }
++            page->fallback_needed = any_delegated ? 1u : 0u;
+             page->status = 2u;
+             __threadfence_system();
+             moe_cpu_dev_store_release_sys(&page->failed_flag, 1u);
+@@ -182,6 +214,13 @@ static __global__ void moe_cpu_pool_publish_kernel(
+                     fault_code = 3u;
+                     break;
+                 }
++                if (inject_overflow != 0u) {
++                    // Diagnostic MOE_CPU_MISS_POOL_INJECT_FAULT=overflow: force a publish-time overflow
++                    // (status 4, n_jobs = 0) on the first non-empty request to exercise Case 2.
++                    fault      = true;
++                    fault_code = 4u;
++                    break;
++                }
+                 if (nj >= cap || out_o + nrows_x > MOE_CPU_POOL_OUT_BUF_FLOATS) {
+                     fault      = true;
+                     fault_code = 4u;
+@@ -226,6 +265,7 @@ static __global__ void moe_cpu_pool_publish_kernel(
+             if (fault) {
+                 page->gpu_overflows = page->gpu_overflows + 1u;
+                 page->status        = fault_code;
++                page->fallback_needed = 1u;
+                 __threadfence_system();
+                 moe_cpu_dev_store_release_sys(&page->failed_flag, 1u);
+                 __threadfence_system();
+@@ -242,6 +282,7 @@ static __global__ void moe_cpu_pool_publish_kernel(
+     if (nj == 0u) {
+         if (threadIdx.x == 0) {
+             page->n_jobs = 0u;
++            __threadfence_system();
+         }
+         return;
+     }
+@@ -293,7 +334,8 @@ static __global__ void moe_cpu_pool_wait_acc_kernel(
+         const uint32_t                       stride_channel_dst,
+         const uint32_t                       stride_col_dst,
+         const moe_cpu_pool_fusion_args       fargs,
+-        const uint32_t                       max_spins) {
++        const uint32_t                       max_spins,
++        uint32_t * __restrict__              fb_flag_vram) {
+     __shared__ moe_cpu_doorbell_job s_jobs[MOE_CPU_POOL_MAX_JOBS];
+     __shared__ uint32_t             s_n_jobs;
+     __shared__ uint32_t             s_ready;
+@@ -332,9 +374,36 @@ static __global__ void moe_cpu_pool_wait_acc_kernel(
+                 __nanosleep(128);
+ #endif
+             }
+-            if (s_ready != 0u) {
+-                __threadfence_system();
+-            }
++        }
++        // wip/moe-cpu-overlap B2: latch/clear the per-op GPU true fallback flag and count each op that
++        // actually executed the fallback path. abort_flag cancels everything (teardown); healthy
++        // s_ready clears; timeout / host invalid request / publish fault or overflow (even n_jobs == 0)
++        // latches fallback_needed = 1 so the conditional fallback launch recomputes delegated rows.
++        // For n_jobs == 0 with failed_flag, publish_kernel's fallback_needed word decides (P2-1): an op
++        // with zero delegated lanes in a faulted graph keeps 0 (no fallback launch, no counter bump).
++        // Mirrors moe_cpu_fallback_wait_decide() in moe-cpu-pool-plan.h.
++        const uint32_t abort_now  = moe_cpu_dev_load_acquire_sys(&page->abort_flag);
++        const uint32_t failed_now = moe_cpu_dev_load_acquire_sys(&page->failed_flag);
++        bool fb_need = (abort_now == 0u) && (s_ready == 0u) && (nj > 0u);
++        if (!fb_need && abort_now == 0u && s_ready == 0u && failed_now != 0u) {
++            fb_need = (moe_cpu_dev_load_acquire_sys(&page->fallback_needed) != 0u);
++        }
++        if (s_ready != 0u) {
++            page->fallback_needed = 0u;
++            __threadfence_system();
++        } else if (fb_need) {
++            page->gpu_fallbacks = page->gpu_fallbacks + 1u;
++            __threadfence_system();
++            moe_cpu_dev_store_release_sys(&page->fallback_needed, 1u);
++        } else {
++            page->fallback_needed = 0u;
++            __threadfence_system();
++        }
++        // B2 R2 (P3-1): single 4-byte write to the device-local VRAM flag word. Same-stream kernel
++        // ordering makes it visible to the fallback mul_mat_vec_q_moe / fallback_red_dst launches
++        // with ZERO PCIe traffic; the host-mapped word above stays for host/diagnostic visibility.
++        if (fb_flag_vram != nullptr) {
++            *fb_flag_vram = fb_need ? 1u : 0u;
+         }
+     }
+     __syncthreads();
+@@ -443,6 +512,69 @@ static __global__ void moe_cpu_pool_wait_acc_kernel(
+     }
+ }
+ 
++// wip/moe-cpu-overlap B2: 1-block conditional MoE down + weighted-reduction recompute for the
++// GPU true fallback path (red_dst fusion, 1 token). Reads *fallback_flag first: healthy passes
++// (flag == 0) return immediately; when fallback_needed == 1 it re-sums dst over all channels into
++// red_dst using the exact same expression/order as wait_acc_kernel's red_dst block.
++__launch_bounds__(256, 1)
++static __global__ void moe_cpu_pool_fallback_red_dst_kernel(
++        const uint32_t * __restrict__ fallback_flag,
++        float * __restrict__          red_dst,
++        const float * __restrict__    dst,
++        const float * __restrict__    red_w,
++        const float * __restrict__    red_scale,
++        const float * __restrict__    red_wscale,
++        const int32_t * __restrict__  red_ids,
++        const uint32_t                red_ids_stride,
++        const uint32_t                red_wscale_per_expert,
++        const uint32_t                red_contract,
++        const uint32_t                nrows_x,
++        const uint32_t                nchannels_dst,
++        const uint32_t                stride_channel_dst) {
++    // B2 R2 (P3-1): single cached VRAM load by thread 0 + shared broadcast (zero PCIe traffic,
++    // zero system-scope atomics; same-stream ordering after wait_acc_kernel guarantees coherence).
++    __shared__ uint32_t s_fb_flag;
++    if (threadIdx.x == 0) {
++        s_fb_flag = *fallback_flag;
++    }
++    __syncthreads();
++    if (s_fb_flag == 0u) {
++        return;
++    }
++    const float   s0       = red_scale != nullptr ? red_scale[0] : 1.0f;
++    const float * ws_e     = red_wscale;
++    const bool    ws_by_id = red_wscale_per_expert != 0u;
++    auto wscale_at = [&](uint32_t e) -> float {
++        if (ws_e == nullptr) {
++            return 1.0f;
++        }
++        if (!ws_by_id) {
++            return ws_e[0];
++        }
++        const int32_t id = red_ids[(size_t) e * (size_t) red_ids_stride];
++        return id >= 0 ? ws_e[id] : 1.0f;
++    };
++
++    for (uint32_t r = threadIdx.x; r < nrows_x; r += 256u) {
++        if (red_contract == 0u) {
++#pragma clang fp contract(off)
++            float sum = ((dst[r] * wscale_at(0u)) * s0) * red_w[0];
++            for (uint32_t e = 1u; e < nchannels_dst; ++e) {
++                const float s = red_scale != nullptr ? red_scale[e] : 1.0f;
++                sum += ((dst[(size_t) e * (size_t) stride_channel_dst + r] * wscale_at(e)) * s) * red_w[e];
++            }
++            red_dst[r] = sum;
++        } else {
++            float sum = ((dst[r] * wscale_at(0u)) * s0) * red_w[0];
++            for (uint32_t e = 1u; e < nchannels_dst; ++e) {
++                const float s = red_scale != nullptr ? red_scale[e] : 1.0f;
++                sum += ((dst[(size_t) e * (size_t) stride_channel_dst + r] * wscale_at(e)) * s) * red_w[e];
++            }
++            red_dst[r] = sum;
++        }
++    }
++}
++
+ // =================================================================================================
+ // Host-Side Per-Device Dispatcher, Shared Worker Pool, Registration & Teardown
+ // =================================================================================================
+@@ -568,6 +700,7 @@ struct moe_cpu_dev_state {
+     std::atomic<bool>       standdown_pending{false};
+     std::atomic<bool>       dormant_logged{false};
+     std::atomic<bool>       fault_logged{false};
++    std::atomic<bool>       inject_fired{false};
+     std::atomic<bool>       dispatcher_stop{false};
+     std::atomic<bool>       dispatcher_started{false};
+     std::atomic<bool>       dispatcher_sleeping{false};
+@@ -575,6 +708,10 @@ struct moe_cpu_dev_state {
+     std::atomic<int64_t>    hot_until_ns{0};
+     std::atomic<uint64_t>   wake_epoch{0};
+     std::atomic<uint32_t>   live_pcie_q16_shadow{65536u};
++    // wip/moe-cpu-overlap B2 R2 (P3-1): per-device 16-byte device-local VRAM array of per-stream
++    // fallback flags (kMaxStreamSlots * uint32_t), allocated zeroed at arming and freed after GPU
++    // sync in release_and_teardown_device. Never touched over PCIe by device kernels.
++    uint32_t *              fb_flags_vram = nullptr;
+ 
+     moe_cpu_pool_calibrator        calibrator;
+     moe_cpu_pool_wallstep_oracle   oracle;
+@@ -589,6 +726,7 @@ struct moe_cpu_dev_state {
+     std::atomic<int64_t>    stat_pcie_updates{0};
+     std::atomic<int64_t>    stat_gpu_timeouts{0};
+     std::atomic<int64_t>    stat_gpu_overflows{0};
++    std::atomic<int64_t>    stat_gpu_fallbacks{0};
+     std::atomic<int64_t>    stat_route_hits{0};
+     std::atomic<int64_t>    stat_route_accesses{0};
+     std::mutex              recent_route_mu;
+@@ -922,7 +1060,8 @@ static const moe_cpu_pool_config & get_env_config() {
+                 std::getenv("MOE_CPU_MISS_POOL_MIN_COMMIT_MIB"),
+                 cores,
+                 std::getenv("MOE_CPU_MISS_POOL_L2_ONLY"),
+-                std::getenv("MOE_CPU_MISS_POOL_DEVREMAP"));
++                std::getenv("MOE_CPU_MISS_POOL_DEVREMAP"),
++                std::getenv("MOE_CPU_MISS_POOL_INJECT_FAULT"));
+     }();
+     return cfg;
+ }
+@@ -981,6 +1120,13 @@ static void execute_doorbell_request(int dev, moe_cpu_dev_state & st, int si, ui
+                      desc.up_host != nullptr && desc.nrows_x > 0 && x_row_bytes > 0u &&
+                      x_row_bytes <= MOE_CPU_POOL_X_BUF_BYTES;
+ 
++    // wip/moe-cpu-overlap B2: diagnostic MOE_CPU_MISS_POOL_INJECT_FAULT=invalid forces the first
++    // request to fail closed on the host (status = 1, failed_flag = 1) to verify GPU true fallback.
++    if (get_env_config().inject_fault == MOE_CPU_INJECT_INVALID &&
++        !st.inject_fired.exchange(true, std::memory_order_acq_rel)) {
++        req_valid = false;
++    }
++
+     moe_cpu_gemv_task tasks[MOE_CPU_POOL_MAX_JOBS];
+     int     n_tasks          = 0;
+     int64_t expert_bytes     = 0;
+@@ -1130,6 +1276,13 @@ static void execute_doorbell_request(int dev, moe_cpu_dev_state & st, int si, ui
+     }
+ 
+     const auto t0 = std::chrono::steady_clock::now();
++    // wip/moe-cpu-overlap B2: diagnostic MOE_CPU_MISS_POOL_INJECT_FAULT=timeout consumes the first
++    // valid request WITHOUT publishing done_seq so wait_acc_kernel hits a real status = 6 timeout
++    // (paired with shortened spins on the host side) and triggers GPU true fallback.
++    if (get_env_config().inject_fault == MOE_CPU_INJECT_TIMEOUT &&
++        !st.inject_fired.exchange(true, std::memory_order_acq_rel)) {
++        return;
++    }
+     g_worker_pool_ref().run_batch(tasks, n_tasks, use_avx2_runtime());
+     const auto t1 = std::chrono::steady_clock::now();
+ 
+@@ -1324,6 +1477,28 @@ static bool ensure_device_ready_locked(int dev, moe_cpu_dev_state & st, int work
+         return true;
+     }
+ 
++    if (st.fb_flags_vram == nullptr) {
++        int prev_dev = -1;
++        const bool had_dev = (cudaGetDevice(&prev_dev) == cudaSuccess);
++        (void) cudaSetDevice(ggml_cuda_get_physical_device(dev));
++        uint32_t * fb = nullptr;
++        const cudaError_t ferr = cudaMalloc((void **) &fb, (size_t) kMaxStreamSlots * sizeof(uint32_t));
++        if (ferr == cudaSuccess && fb != nullptr) {
++            if (cudaMemset(fb, 0, (size_t) kMaxStreamSlots * sizeof(uint32_t)) == cudaSuccess) {
++                st.fb_flags_vram = fb;
++            } else {
++                (void) cudaGetLastError();
++                (void) cudaFree(fb);
++            }
++        } else {
++            (void) cudaGetLastError();
++        }
++        if (had_dev) { (void) cudaSetDevice(prev_dev); }
++        if (st.fb_flags_vram == nullptr) {
++            return false;
++        }
++    }
++
+     if (st.n_stream_slots.load(std::memory_order_acquire) == 0) {
+         // Slot 0 is allocated eagerly at arming: single-stream runs allocate exactly ONE doorbell page
+         // (57984 B), preserving Gate 87 and zero extra pinned RAM for sequential workloads. It stays
+@@ -1384,6 +1559,7 @@ static void release_and_teardown_device(int dev) {
+     moe_cpu_dev_state & st = g_devs_ptr()[dev];
+     std::thread to_join;
+     moe_cpu_doorbell_page * pages_to_free[kMaxStreamSlots] = {};
++    uint32_t * fb_flags_to_free = nullptr;
+     int n_pages_to_free = 0;
+     bool was_active = false;
+ 
+@@ -1411,6 +1587,7 @@ static void release_and_teardown_device(int dev) {
+                 __atomic_store_n(&page->abort_flag, 1u, __ATOMIC_RELEASE);
+                 st.stat_gpu_timeouts.fetch_add((int64_t) page->gpu_timeouts, std::memory_order_relaxed);
+                 st.stat_gpu_overflows.fetch_add((int64_t) page->gpu_overflows, std::memory_order_relaxed);
++                st.stat_gpu_fallbacks.fetch_add((int64_t) __atomic_load_n(&page->gpu_fallbacks, __ATOMIC_RELAXED), std::memory_order_relaxed);
+             }
+         }
+ 
+@@ -1443,11 +1620,14 @@ static void release_and_teardown_device(int dev) {
+         }
+         st.slot_table.reset();   // clears stream keys and bound = false for every slot
+         st.n_stream_slots.store(0, std::memory_order_release);
++        fb_flags_to_free = st.fb_flags_vram;
++        st.fb_flags_vram = nullptr;
+         st.ops.clear();
+         st.calibrator.reset();
+         st.oracle.reset();
+         st.dispatcher_sleeping.store(false, std::memory_order_release);
+         st.fault_logged.store(false, std::memory_order_relaxed);
++        st.inject_fired.store(false, std::memory_order_release);
+         st.dormant_logged.store(false, std::memory_order_relaxed);
+         st.dormant_pending.store(false, std::memory_order_release);
+         st.standdown_pending.store(false, std::memory_order_release);
+@@ -1458,6 +1638,7 @@ static void release_and_teardown_device(int dev) {
+         st.stat_pcie_updates.store(0, std::memory_order_relaxed);
+         st.stat_gpu_timeouts.store(0, std::memory_order_relaxed);
+         st.stat_gpu_overflows.store(0, std::memory_order_relaxed);
++        st.stat_gpu_fallbacks.store(0, std::memory_order_relaxed);
+         st.stat_route_hits.store(0, std::memory_order_relaxed);
+         st.stat_route_accesses.store(0, std::memory_order_relaxed);
+         {
+@@ -1472,16 +1653,19 @@ static void release_and_teardown_device(int dev) {
+         st.stat_graph_invalidations.store(0, std::memory_order_relaxed);
+     }
+ 
+-    if (n_pages_to_free > 0) {
++    if (n_pages_to_free > 0 || fb_flags_to_free != nullptr) {
+         int prev_dev = -1;
+         const bool had_dev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+         (void) cudaSetDevice(ggml_cuda_get_physical_device(dev));
+-        // Synchronize the GPU BEFORE freeing any mapped doorbell page so no in-flight
+-        // publish/wait_acc kernel can ever dereference freed mapped host memory.
++        // Synchronize the GPU BEFORE freeing any mapped doorbell page or the 16-byte VRAM fallback
++        // flag array so no in-flight publish/wait_acc/fallback kernel can ever dereference them.
+         (void) cudaDeviceSynchronize();
+         for (int i = 0; i < n_pages_to_free; ++i) {
+             (void) cudaFreeHost(pages_to_free[i]);
+         }
++        if (fb_flags_to_free != nullptr) {
++            (void) cudaFree(fb_flags_to_free);
++        }
+         (void) cudaGetLastError();
+         if (had_dev) {
+             (void) cudaSetDevice(prev_dev);
+@@ -1779,6 +1963,7 @@ bool moe_cpu_pool_configure_device(
+ 
+     const bool was_active = st.active.load(std::memory_order_acquire);
+     st.fault_logged.store(false, std::memory_order_relaxed);
++    st.inject_fired.store(false, std::memory_order_release);
+     st.dormant_logged.store(false, std::memory_order_relaxed);
+     st.dormant_pending.store(false, std::memory_order_release);
+     st.standdown_pending.store(false, std::memory_order_release);
+@@ -2024,14 +2209,18 @@ moe_cpu_pool_launch_ctx moe_cpu_pool_publish(
+ 
+     int si = -1;
+     moe_cpu_doorbell_page * page_dev = nullptr;
++    const uint32_t * fb_flag_vram = nullptr;
+     {
+         std::lock_guard<std::mutex> lk(st.mu);
+         si = resolve_usable_stream_slot_locked(dev, st, stream, /*allow_alloc=*/true);
+         if (si >= 0) {
+             page_dev = st.slots[si].page_dev_atomic.load(std::memory_order_acquire);
++            if (st.fb_flags_vram != nullptr) {
++                fb_flag_vram = &st.fb_flags_vram[si];
++            }
+         }
+     }
+-    if (si < 0 || page_dev == nullptr) {
++    if (si < 0 || page_dev == nullptr || fb_flag_vram == nullptr) {
+         return lctx;   // faulted stream slot or > 4 concurrent streams: fail soft to pure GPU
+     }
+ 
+@@ -2114,6 +2303,7 @@ moe_cpu_pool_launch_ctx moe_cpu_pool_publish(
+ 
+     const uint32_t stride_ch_y_bytes  = stride_channel_y_blocks * (uint32_t) sizeof(block_q8_1);
+     const uint32_t stride_col_y_bytes = stride_col_y_blocks     * (uint32_t) sizeof(block_q8_1);
++    const uint32_t inject_overflow = (get_env_config().inject_fault == MOE_CPU_INJECT_OVERFLOW) ? 1u : 0u;
+ 
+     moe_cpu_pool_publish_kernel<<<1, 256, 0, s>>>(
+             page_dev,
+@@ -2129,7 +2319,8 @@ moe_cpu_pool_launch_ctx moe_cpu_pool_publish(
+             stride_col_y_bytes,
+             x_row_bytes,
+             nrows_x,
+-            (uint32_t) max_jobs);
++            (uint32_t) max_jobs,
++            inject_overflow);
+ 
+     if (!capturing && st.live_pcie_q16_shadow.load(std::memory_order_acquire) < 65536u) {
+         // Keep dispatcher hot and flush WDDM user-mode command buffer immediately (Pitfall P12).
+@@ -2144,6 +2335,7 @@ moe_cpu_pool_launch_ctx moe_cpu_pool_publish(
+     lctx.op_id        = op_id;
+     lctx.capturing    = capturing;
+     lctx.doorbell_dev = (void *) page_dev;
++    lctx.fallback_flag_dev = fb_flag_vram;
+     return lctx;
+ }
+ 
+@@ -2168,7 +2360,9 @@ void moe_cpu_pool_wait_and_accumulate(
+     const cudaStream_t s = (cudaStream_t) stream;
+     // Bounded spin cap: RDNA s_sleep(16) pauses 16 * 64 = 1024 scalar cycles (~0.35-0.5 us at 2-3 GHz),
+     // so 1,000,000 spins bounds wait time to ~350-500 ms (safely below Windows WDDM 2000 ms TDR).
++    // B2 diagnostic timeout injection shortens the cap to 4096 spins (~1.5-2 ms) on the host side.
+     constexpr uint32_t kMaxGpuSpins = 1000000u;
++    const uint32_t max_spins = (get_env_config().inject_fault == MOE_CPU_INJECT_TIMEOUT) ? 4096u : kMaxGpuSpins;
+ 
+     moe_cpu_pool_wait_acc_kernel<<<1, 256, 0, s>>>(
+             page_dev,
+@@ -2181,7 +2375,43 @@ void moe_cpu_pool_wait_and_accumulate(
+             stride_channel_dst,
+             stride_col_dst,
+             fargs,
+-            kMaxGpuSpins);
++            max_spins,
++            const_cast<uint32_t *>(lctx.fallback_flag_dev));
++}
++
++void moe_cpu_pool_fallback_red_dst(
++        const uint32_t * fallback_flag_dev,
++        float *          red_dst,
++        const float *    dst,
++        const float *    red_w,
++        const float *    red_scale,
++        const float *    red_wscale,
++        const int32_t *  red_ids,
++        uint32_t         red_ids_stride,
++        bool             red_wscale_per_expert,
++        bool             red_contract,
++        uint32_t         nrows_x,
++        uint32_t         nchannels_dst,
++        uint32_t         stride_channel_dst,
++        void *           stream) {
++    if (fallback_flag_dev == nullptr || red_dst == nullptr || dst == nullptr || red_w == nullptr ||
++        nrows_x == 0u || nchannels_dst == 0u || stream == nullptr) {
++        return;
++    }
++    moe_cpu_pool_fallback_red_dst_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(
++            fallback_flag_dev,
++            red_dst,
++            dst,
++            red_w,
++            red_scale,
++            red_wscale,
++            red_ids,
++            red_ids_stride,
++            red_wscale_per_expert ? 1u : 0u,
++            red_contract ? 1u : 0u,
++            nrows_x,
++            nchannels_dst,
++            stride_channel_dst);
+ }
+ 
+ void moe_cpu_pool_abort_waits(int device) {
+@@ -2217,6 +2447,7 @@ void moe_cpu_pool_report() {
+     int64_t tot_updates    = 0;
+     int64_t tot_timeouts   = 0;
+     int64_t tot_overflows  = 0;
++    int64_t tot_gpu_fb     = 0;
+     int64_t tot_l2_reads   = 0;
+     int64_t tot_host_reads = 0;
+     int64_t tot_fallbacks  = 0;
+@@ -2229,6 +2460,7 @@ void moe_cpu_pool_report() {
+         tot_updates    += devs[d].stat_pcie_updates.load(std::memory_order_relaxed);
+         tot_timeouts   += devs[d].stat_gpu_timeouts.load(std::memory_order_relaxed);
+         tot_overflows  += devs[d].stat_gpu_overflows.load(std::memory_order_relaxed);
++        tot_gpu_fb     += devs[d].stat_gpu_fallbacks.load(std::memory_order_relaxed);
+         tot_l2_reads   += devs[d].stat_l2_reads.load(std::memory_order_relaxed);
+         tot_host_reads += devs[d].stat_host_reads.load(std::memory_order_relaxed);
+         tot_fallbacks  += devs[d].stat_l2_fence_fallbacks.load(std::memory_order_relaxed);
+@@ -2239,10 +2471,11 @@ void moe_cpu_pool_report() {
+             if (page != nullptr) {
+                 tot_timeouts  += (int64_t) page->gpu_timeouts;
+                 tot_overflows += (int64_t) page->gpu_overflows;
++                tot_gpu_fb    += (int64_t) __atomic_load_n(&page->gpu_fallbacks, __ATOMIC_RELAXED);
+             }
+         }
+     }
+-    if (tot_jobs <= 0 && tot_timeouts <= 0 && tot_overflows <= 0) {
++    if (tot_jobs <= 0 && tot_timeouts <= 0 && tot_overflows <= 0 && tot_gpu_fb <= 0) {
+         return;
+     }
+     const double  mib       = (double) tot_bytes / (1024.0 * 1024.0);
+@@ -2262,4 +2495,7 @@ void moe_cpu_pool_report() {
+         GGML_LOG_INFO("moe_cpu_pool: l2_fence_fallbacks=%lld graph_invalidations=%lld\n",
+                       (long long) tot_fallbacks, (long long) tot_invalid);
+     }
++    if (tot_gpu_fb > 0) {
++        GGML_LOG_INFO("moe_cpu_pool: gpu_fallbacks=%lld\n", (long long) tot_gpu_fb);
++    }
+ }
+diff --git a/ggml/src/ggml-cuda/moe-cpu-pool.h b/ggml/src/ggml-cuda/moe-cpu-pool.h
+index e88ea6538..61fcffbd3 100644
+--- a/ggml/src/ggml-cuda/moe-cpu-pool.h
++++ b/ggml/src/ggml-cuda/moe-cpu-pool.h
+@@ -51,6 +51,11 @@ struct moe_cpu_pool_launch_ctx {
+     uint32_t op_id        = 0;
+     bool     capturing    = false;
+     void *   doorbell_dev = nullptr; // device-visible mapped doorbell page of `slot_idx`
++    // wip/moe-cpu-overlap B2: device-local VRAM pointer to this stream's 4-byte fallback flag word
++    // (`st.fb_flags_vram[slot_idx]`). wait_acc_kernel writes it once per op; the conditional GPU
++    // fallback launch of mul_mat_vec_q_moe and moe_cpu_pool_fallback_red_dst read it with a single
++    // thread-0 cached VRAM load broadcast via shared memory (zero PCIe traffic, zero system atomics).
++    const uint32_t * fallback_flag_dev = nullptr;
+ };
+ 
+ struct moe_cpu_pool_fusion_args {
+@@ -184,6 +189,26 @@ void moe_cpu_pool_wait_and_accumulate(
+         const moe_cpu_pool_fusion_args & fargs,
+         void *                           stream);
+ 
++// wip/moe-cpu-overlap B2: 1-block conditional MoE down + weighted-reduction recompute for the
++// timeout/fault GPU fallback path (launched right after the conditional fallback mul_mat_vec_q_moe
++// when fusion.red_dst != nullptr && n_tok == 1). Returns immediately when *fallback_flag_dev == 0;
++// otherwise re-sums dst[0..nchannels_dst-1] with the exact wait_acc_kernel red_dst formula.
++void moe_cpu_pool_fallback_red_dst(
++        const uint32_t * fallback_flag_dev,
++        float *          red_dst,
++        const float *    dst,
++        const float *    red_w,
++        const float *    red_scale,
++        const float *    red_wscale,
++        const int32_t *  red_ids,
++        uint32_t         red_ids_stride,
++        bool             red_wscale_per_expert,
++        bool             red_contract,
++        uint32_t         nrows_x,
++        uint32_t         nchannels_dst,
++        uint32_t         stride_channel_dst,
++        void *           stream);
++
+ // Phase 1 of teardown (call BEFORE GPU device synchronize): sets mapped `abort_flag = 1` so any
+ // in-flight `wait_acc_kernel` exits immediately as cancelled without reading `out_buf` or freeing
+ // the mapped doorbell page before the GPU is idle.
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
+index 8f313515b..6c587eb55 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.cu
++++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
+@@ -2041,6 +2041,21 @@ static host_pool_t * table_pool_peek_locked(table_t & t) {
+     return (it != g_host_pools.end() && !it->second.failed) ? &it->second : nullptr;
+ }
+ 
++// wip/moe-cpu-overlap B2: true iff the GPU consumer of this table can resolve a cold expert read
++// (i.e. `moe_cache_get_cold(arena, ...)` in mmvq-moe.cu returns cold_base != nullptr): either a
++// pinned host-master alias (raw expert indexing) or the L2 host-pool device alias (pool slot).
++// B2 R2 (P2-2): non-allocating predicate (table_pool_peek_locked, never creates a pool) and aligned
++// with table_cold_ok's !g_gtt_arena rule for the host-master branch.
++static bool table_gpu_cold_ready_locked(table_t & t) {
++    if (!g_enabled || !g_cold_uva || t.arena == nullptr || t.slots <= 0) {
++        return false;
++    }
++    if (t.host_dev == nullptr && pool_cold_geometry_ok(t, table_pool_peek_locked(t))) {
++        return true;
++    }
++    return !g_gtt_arena && t.host_dev != nullptr && t.cold_safe && t.n_slices == 0;
++}
++
+ static bool pool_covers_table(table_t & t) {
+     if (t.host_dev != nullptr) {
+         return false;   // a pinned master serves its own cold ids; the pool is for a pageable master
+@@ -12792,6 +12807,18 @@ static bool cpu_pool_partition_table_locked(
+         }
+         return false;
+     }
++    // wip/moe-cpu-overlap B2: never delegate rows on a table whose cold source the GPU cannot read
++    // (otherwise the timeout/fault GPU true fallback has no `cold_base` and the row stays 0.0f).
++    if (!table_gpu_cold_ready_locked(t)) {
++        static bool warned_no_cold_source = false;
++        if (!warned_no_cold_source) {
++            warned_no_cold_source = true;
++            GGML_LOG_WARN("moe_cpu_pool: declining CPU-miss delegation for layer=%d role=%s: no GPU cold "
++                          "source (cold_base unavailable) for true GPU fallback\n",
++                          t.layer, t.role.c_str());
++        }
++        return false;
++    }
+     std::vector<int32_t> raw_v((size_t) n, -1);
+     std::vector<int32_t> vram_v((size_t) n, -1);
+     std::vector<int32_t> cold_v((size_t) n, -1);
+@@ -12811,7 +12838,11 @@ static bool cpu_pool_partition_table_locked(
+             }
+         }
+     }
+-    const bool ram_only = moe_cpu_pool_l2_only() && !table_cold_ok(t);
++    // B2: on a pool-backed table (host master is pageable / not GPU-readable by raw expert id) only
++    // pool-resident cold misses may be delegated, so every delegated row has a resolvable GPU cold
++    // source; a pinned host-master table keeps the MOE_CPU_MISS_POOL_L2_ONLY policy.
++    const bool host_cold_ok = t.host_dev != nullptr && t.cold_safe && t.n_slices == 0;
++    const bool ram_only = moe_cpu_pool_l2_only() ? !table_cold_ok(t) : !host_cold_ok;
+     const moe_cpu_pool_partition_result pr = moe_cpu_pool_partition_misses(
+             raw_v.data(), vram_v.data(), cold_v.data(), (int) n,
+             /*cpu_enabled=*/true, qt, pcie_frac, max_cpu, tmp_gpu.data(), cpu_ids_out.data(),
+@@ -23008,8 +23039,8 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
+         jobs.cpu_is_pool[j]  = 0;
+         cpu_kernel_wrote[j]  = false;
+         if (cpu_capture_on && u.cpu_ids_dev != nullptr && u.cpu_ids_cap >= n &&
+-            moe_cpu_pool_device_active(u.device) && !u.identity && u.host != nullptr &&
+-            u.n_slices == 0 && u.slots > 0) {
++            moe_cpu_pool_device_active(u.device) && table_gpu_cold_ready_locked(u) &&
++            !u.identity && u.host != nullptr && u.n_slices == 0 && u.slots > 0) {
+             const moe_cpu_qtype qt = moe_cpu_pool_qtype_from_ggml(u.wtype);
+             if (moe_cpu_pool_qtype_supported(qt)) {
+                 const int    max_cpu   = cpu_pool_table_max_jobs_locked(u, n_tok);
+@@ -23274,7 +23305,7 @@ bool moe_cache_get_cold(const void * arena, void ** cold_base, int64_t * n_res,
+                 return true;
+             }
+         }
+-        if (t.arena != arena || t.slots <= 0 || t.host_dev == nullptr || !t.cold_safe || t.n_slices > 0) {
++        if (t.arena != arena || t.slots <= 0 || t.host_dev == nullptr || !t.cold_safe || t.n_slices > 0 || g_gtt_arena) {
+             continue;
+         }
+         // Fold in this device's slice offset so the kernel never needs to know the tensor-split
+@@ -24245,6 +24276,16 @@ bool moe_cache_redirect_fused(const ggml_tensor * op, const ggml_tensor * src0,
+         const bool up_cpu_on   = !ut.identity && ut.cpu_ids_dev != nullptr && moe_cpu_pool_device_active(ut.device);
+         const bool gate_cpu_on = !gt.identity && gt.cpu_ids_dev != nullptr && moe_cpu_pool_device_active(gt.device);
+         if (up_cpu_on || gate_cpu_on) {
++            // wip/moe-cpu-overlap B2: a fused launch may only delegate when BOTH lanes share the
++            // CPU-pool state and both have a GPU-readable cold source; otherwise stand down to the
++            // unfused per-op chain so each lane computes independently (and can truly fall back).
++            if (up_cpu_on != gate_cpu_on) {
++                return false;
++            }
++            if (!table_gpu_cold_ready_locked(g_tables[(size_t) up_id]) ||
++                !table_gpu_cold_ready_locked(g_tables[(size_t) gate_id])) {
++                return false;
++            }
+             const bool up_host_ok   = ut.host != nullptr && ut.n_slices == 0 &&
+                                       moe_cpu_pool_qtype_supported(moe_cpu_pool_qtype_from_ggml(ut.wtype));
+             const bool gate_host_ok = gt.host != nullptr && gt.n_slices == 0 &&
+diff --git a/tests/test-moe-cpu-pool.cpp b/tests/test-moe-cpu-pool.cpp
+index c5357e725..0e581e159 100644
+--- a/tests/test-moe-cpu-pool.cpp
++++ b/tests/test-moe-cpu-pool.cpp
+@@ -3334,6 +3334,335 @@ static void test_graph_capture_invalidation_triggers() {
+     std::printf("[PASS] test_graph_capture_invalidation_triggers (ENTER/EXIT steady_DMA_ONLY only; intra-ABBA toggles = 0 invalidation)\n");
+ }
+ 
++// =================================================================================================
++// Test 10 (wip/moe-cpu-overlap Patch 3): Diagnostic Fault-Injection Env Parsing (B2)
++// =================================================================================================
++
++static void test_fault_injection_env_parsing() {
++    // MOE_CPU_MISS_POOL_INJECT_FAULT: default OFF/unset and unrecognized values map to NONE.
++    CHECK(moe_cpu_pool_parse_inject_fault(nullptr) == MOE_CPU_INJECT_NONE);
++    CHECK(moe_cpu_pool_parse_inject_fault("") == MOE_CPU_INJECT_NONE);
++    CHECK(moe_cpu_pool_parse_inject_fault("   ") == MOE_CPU_INJECT_NONE);
++    CHECK(moe_cpu_pool_parse_inject_fault("0") == MOE_CPU_INJECT_NONE);
++    CHECK(moe_cpu_pool_parse_inject_fault("none") == MOE_CPU_INJECT_NONE);
++    CHECK(moe_cpu_pool_parse_inject_fault("NONE") == MOE_CPU_INJECT_NONE);
++    CHECK(moe_cpu_pool_parse_inject_fault("off") == MOE_CPU_INJECT_NONE);
++    CHECK(moe_cpu_pool_parse_inject_fault("false") == MOE_CPU_INJECT_NONE);
++    CHECK(moe_cpu_pool_parse_inject_fault("no") == MOE_CPU_INJECT_NONE);
++    CHECK(moe_cpu_pool_parse_inject_fault("timeout") == MOE_CPU_INJECT_TIMEOUT);
++    CHECK(moe_cpu_pool_parse_inject_fault("TIMEOUT") == MOE_CPU_INJECT_TIMEOUT);
++    CHECK(moe_cpu_pool_parse_inject_fault("  Timeout  ") == MOE_CPU_INJECT_TIMEOUT);
++    CHECK(moe_cpu_pool_parse_inject_fault("invalid") == MOE_CPU_INJECT_INVALID);
++    CHECK(moe_cpu_pool_parse_inject_fault(" INVALID ") == MOE_CPU_INJECT_INVALID);
++    CHECK(moe_cpu_pool_parse_inject_fault("overflow") == MOE_CPU_INJECT_OVERFLOW);
++    CHECK(moe_cpu_pool_parse_inject_fault("Overflow") == MOE_CPU_INJECT_OVERFLOW);
++    CHECK(moe_cpu_pool_parse_inject_fault("bogus") == MOE_CPU_INJECT_NONE);
++    CHECK(moe_cpu_pool_parse_inject_fault("1") == MOE_CPU_INJECT_NONE);
++    CHECK(moe_cpu_pool_parse_inject_fault("timeouts") == MOE_CPU_INJECT_NONE);
++    CHECK(moe_cpu_pool_parse_inject_fault("overflowing") == MOE_CPU_INJECT_NONE);
++
++    // moe_cpu_pool_parse_config: default nullptr stays NONE; explicit env value flows into cfg.
++    const moe_cpu_pool_config c_def = moe_cpu_pool_parse_config("1", "0.25", "4", "2048", 8);
++    CHECK(c_def.mode == MOE_CPU_POOL_FORCE);
++    CHECK(c_def.inject_fault == MOE_CPU_INJECT_NONE);
++    const moe_cpu_pool_config c_to = moe_cpu_pool_parse_config("1", "0.25", "4", "2048", 8, "1", "1", "timeout");
++    CHECK(c_to.mode == MOE_CPU_POOL_FORCE && c_to.inject_fault == MOE_CPU_INJECT_TIMEOUT);
++    const moe_cpu_pool_config c_in = moe_cpu_pool_parse_config(nullptr, nullptr, nullptr, nullptr, 8, nullptr, nullptr, "invalid");
++    CHECK(c_in.mode == MOE_CPU_POOL_OFF && c_in.inject_fault == MOE_CPU_INJECT_INVALID);
++    const moe_cpu_pool_config c_ov = moe_cpu_pool_parse_config("auto", nullptr, nullptr, nullptr, 8, nullptr, nullptr, "overflow");
++    CHECK(c_ov.mode == MOE_CPU_POOL_AUTO && c_ov.inject_fault == MOE_CPU_INJECT_OVERFLOW);
++
++    std::printf("[PASS] test_fault_injection_env_parsing (timeout/invalid/overflow exact; unset/0/none/invalid -> NONE)\n");
++}
++
++// =================================================================================================
++// Test 11 (wip/moe-cpu-overlap Patch 3): Fallback Flag & Decode State Machine (B2)
++// =================================================================================================
++
++static void test_fallback_flag_and_decode_state_machine() {
++    // publish_kernel fallback_needed decision (covers Case 2: publish fault/overflow with n_jobs == 0).
++    CHECK(moe_cpu_fallback_publish_flag(/*abort=*/true,  /*failed=*/false, /*fault=*/false, /*deleg=*/true)  == 0u);
++    CHECK(moe_cpu_fallback_publish_flag(/*abort=*/true,  /*failed=*/true,  /*fault=*/true,  /*deleg=*/true)  == 0u);
++    CHECK(moe_cpu_fallback_publish_flag(/*abort=*/false, /*failed=*/false, /*fault=*/false, /*deleg=*/true)  == 0u);
++    CHECK(moe_cpu_fallback_publish_flag(/*abort=*/false, /*failed=*/false, /*fault=*/false, /*deleg=*/false) == 0u);
++    CHECK(moe_cpu_fallback_publish_flag(/*abort=*/false, /*failed=*/true,  /*fault=*/false, /*deleg=*/true)  == 1u);
++    CHECK(moe_cpu_fallback_publish_flag(/*abort=*/false, /*failed=*/true,  /*fault=*/false, /*deleg=*/false) == 0u);
++    CHECK(moe_cpu_fallback_publish_flag(/*abort=*/false, /*failed=*/false, /*fault=*/true,  /*deleg=*/true)  == 1u);
++    CHECK(moe_cpu_fallback_publish_flag(/*abort=*/false, /*failed=*/false, /*fault=*/true,  /*deleg=*/false) == 0u);
++
++    // wait_acc_kernel fallback decision + gpu_fallbacks increment (once per faulted op).
++    // 5th arg = publish_kernel's fallback_needed word (P2-1: decides the n_jobs == 0 && failed case).
++    {
++        const auto d_ok = moe_cpu_fallback_wait_decide(/*abort=*/false, /*s_ready=*/true, /*nj=*/6u, /*failed=*/false, /*pub_fb=*/false);
++        CHECK(d_ok.fallback_needed == 0u && !d_ok.count_fallback);
++        const auto d_ok_failed = moe_cpu_fallback_wait_decide(false, true, 6u, true, true);
++        CHECK(d_ok_failed.fallback_needed == 0u && !d_ok_failed.count_fallback);
++        const auto d_abort = moe_cpu_fallback_wait_decide(true, false, 6u, true, true);
++        CHECK(d_abort.fallback_needed == 0u && !d_abort.count_fallback);
++        const auto d_abort_empty = moe_cpu_fallback_wait_decide(true, false, 0u, false, false);
++        CHECK(d_abort_empty.fallback_needed == 0u && !d_abort_empty.count_fallback);
++        const auto d_timeout = moe_cpu_fallback_wait_decide(false, false, 6u, true, false);    // status 6 timeout
++        CHECK(d_timeout.fallback_needed == 1u && d_timeout.count_fallback);
++        const auto d_invalid = moe_cpu_fallback_wait_decide(false, false, 3u, true, false);    // status 1 host invalid
++        CHECK(d_invalid.fallback_needed == 1u && d_invalid.count_fallback);
++        const auto d_overflow = moe_cpu_fallback_wait_decide(false, false, 0u, true, true);    // status 4/5, n_jobs == 0, publish set flag
++        CHECK(d_overflow.fallback_needed == 1u && d_overflow.count_fallback);
++        // P2-1 Case 2b/2c: faulted graph, n_jobs == 0, publish scanned ZERO delegated lanes -> no fallback/count.
++        const auto d_faulted_empty = moe_cpu_fallback_wait_decide(false, false, 0u, true, false);
++        CHECK(d_faulted_empty.fallback_needed == 0u && !d_faulted_empty.count_fallback);
++        const auto d_reentrancy_empty = moe_cpu_fallback_wait_decide(false, false, 0u, true, false);
++        CHECK(d_reentrancy_empty.fallback_needed == 0u && !d_reentrancy_empty.count_fallback);
++        const auto d_healthy_empty = moe_cpu_fallback_wait_decide(false, false, 0u, false, false);
++        CHECK(d_healthy_empty.fallback_needed == 0u && !d_healthy_empty.count_fallback);
++        uint32_t gpu_fallbacks = 0;
++        // 3 faulted ops with delegated lanes (timeout / invalid / overflow) + 1 faulted empty op (no count).
++        for (int op = 0; op < 4; ++op) {
++            const bool nj_pos = (op == 0 || op == 1);
++            const bool pub_fb = (op == 2);
++            const auto d = moe_cpu_fallback_wait_decide(false, false, nj_pos ? 4u : 0u, true, pub_fb);
++            if (d.count_fallback) {
++                ++gpu_fallbacks;
++            }
++        }
++        CHECK(gpu_fallbacks == 3u);
++    }
++
++    // MOE_CPU_ID_POOL_BIT pool-slot vs raw-expert decode for cold_base vs x_bias indexing.
++    {
++        const auto d_neg = moe_cpu_fallback_decode_id(-1);
++        CHECK(d_neg.raw_expert == -1 && d_neg.cold_idx == -1 && !d_neg.is_pool);
++        const auto d_raw = moe_cpu_fallback_decode_id(37);
++        CHECK(!d_raw.is_pool && d_raw.raw_expert == 37 && d_raw.cold_idx == 37);
++        const auto d_raw_max = moe_cpu_fallback_decode_id(MOE_CPU_ID_RAW_MASK);
++        CHECK(!d_raw_max.is_pool && d_raw_max.raw_expert == MOE_CPU_ID_RAW_MASK && d_raw_max.cold_idx == MOE_CPU_ID_RAW_MASK);
++        const int32_t enc_pool0 = moe_cpu_id_encode_pool(37, 0);
++        CHECK((enc_pool0 & MOE_CPU_ID_POOL_BIT) != 0);
++        const auto d_pool0 = moe_cpu_fallback_decode_id(enc_pool0);
++        CHECK(d_pool0.is_pool && d_pool0.raw_expert == 37 && d_pool0.cold_idx == 0);
++        const int32_t enc_pool_hi = moe_cpu_id_encode_pool(MOE_CPU_ID_RAW_MASK, MOE_CPU_ID_POOL_MASK);
++        const auto d_pool_hi = moe_cpu_fallback_decode_id(enc_pool_hi);
++        CHECK(d_pool_hi.is_pool && d_pool_hi.raw_expert == MOE_CPU_ID_RAW_MASK && d_pool_hi.cold_idx == MOE_CPU_ID_POOL_MASK);
++        // Fused GLU pair: same raw expert with different pool slots per table -> cold_base index is each
++        // side's own pool slot, while x_bias / gate_bias index stays the raw expert on both sides.
++        const int32_t enc_up   = moe_cpu_id_encode_pool(123, 4);
++        const int32_t enc_gate = moe_cpu_id_encode_pool(123, 900);
++        const auto du = moe_cpu_fallback_decode_id(enc_up);
++        const auto dg = moe_cpu_fallback_decode_id(enc_gate);
++        CHECK(du.is_pool && dg.is_pool);
++        CHECK(du.raw_expert == 123 && dg.raw_expert == 123);
++        CHECK(du.cold_idx == 4 && dg.cold_idx == 900);
++        CHECK(du.raw_expert == moe_cpu_id_raw_expert(enc_up));
++        CHECK(du.cold_idx == moe_cpu_id_pool_slot(enc_up));
++        CHECK(dg.raw_expert == moe_cpu_id_raw_expert(enc_gate));
++        CHECK(dg.cold_idx == moe_cpu_id_pool_slot(enc_gate));
++        // Raw host-master encoding: cold_base index == raw expert == bias index.
++        const auto dh = moe_cpu_fallback_decode_id(123);
++        CHECK(!dh.is_pool && dh.raw_expert == 123 && dh.cold_idx == 123 && dh.cold_idx == moe_cpu_id_raw_expert(123));
++    }
++
++    // wip/moe-cpu-overlap B2 R2 (P0-1/P2-3): shared fused-GLU fallback lane resolver across ALL
++    // combinations (symmetric pool+pool, asymmetric VRAM-up + pool-gate, pool-up + VRAM-gate,
++    // asymmetric cold-up + pool-gate, both < 0 skip, gate-off, raw host-master).
++    {
++        moe_cpu_fallback_lane_in in{};
++        moe_cpu_fallback_lane_out out{};
++
++        // (1) Symmetric pool+pool delegation (each side uses its own pool slot; bias = raw expert).
++        in = moe_cpu_fallback_lane_in{};
++        in.enc_up = moe_cpu_id_encode_pool(10, 3);
++        in.enc_gate = moe_cpu_id_encode_pool(10, 7);
++        in.use_gate = true;
++        in.has_cold_base = true;
++        in.has_cold_gate_base = true;
++        in.n_res_cold = 8u;
++        in.cold_gate_n_res = 8u;
++        out = moe_cpu_fallback_resolve_glu_lane(in);
++        CHECK(out.active && out.up_cold && out.gate_cold);
++        CHECK(out.up_idx == 3u && out.up_bias_idx == 10u);
++        CHECK(out.gate_idx == 7u && out.gate_bias_idx == 10u);
++
++        // (2) Asymmetric VRAM-up (primary slot 4) + pool-gate (pool slot 5, raw expert 15).
++        in = moe_cpu_fallback_lane_in{};
++        in.enc_up = -1;
++        in.enc_gate = moe_cpu_id_encode_pool(15, 5);
++        in.use_gate = true;
++        in.primary_up_id = 4;
++        in.has_cold_base = true;
++        in.has_cold_gate_base = true;
++        in.n_res_cold = 8u;
++        in.cold_gate_n_res = 8u;
++        out = moe_cpu_fallback_resolve_glu_lane(in);
++        CHECK(out.active);
++        CHECK(!out.up_cold && out.up_idx == 4u && out.up_bias_idx == 15u);
++        CHECK(out.gate_cold && out.gate_idx == 5u && out.gate_bias_idx == 15u);
++
++        // (3) Asymmetric pool-up (pool slot 6, raw expert 21) + VRAM-gate (primary slot 2).
++        in = moe_cpu_fallback_lane_in{};
++        in.enc_up = moe_cpu_id_encode_pool(21, 6);
++        in.enc_gate = -1;
++        in.use_gate = true;
++        in.primary_gate_id = 2;
++        in.has_cold_base = true;
++        in.has_cold_gate_base = true;
++        in.n_res_cold = 8u;
++        in.cold_gate_n_res = 8u;
++        out = moe_cpu_fallback_resolve_glu_lane(in);
++        CHECK(out.active);
++        CHECK(out.up_cold && out.up_idx == 6u && out.up_bias_idx == 21u);
++        CHECK(!out.gate_cold && out.gate_idx == 2u && out.gate_bias_idx == 21u);
++
++        // (4) Asymmetric cold-pool-up (primary_up_id = n_res_cold + pool slot 9) + pool-gate slot 4.
++        in = moe_cpu_fallback_lane_in{};
++        in.enc_up = -1;
++        in.enc_gate = moe_cpu_id_encode_pool(30, 4);
++        in.use_gate = true;
++        in.primary_up_id = 8 + 9;
++        in.has_cold_base = true;
++        in.has_cold_gate_base = true;
++        in.n_res_cold = 8u;
++        in.cold_gate_n_res = 8u;
++        out = moe_cpu_fallback_resolve_glu_lane(in);
++        CHECK(out.active);
++        CHECK(out.up_cold && out.up_idx == 9u && out.up_bias_idx == 30u);
++        CHECK(out.gate_cold && out.gate_idx == 4u && out.gate_bias_idx == 30u);
++
++        // (4b) Primary cold/VRAM boundary on the non-delegated up side: id == n_res_cold -> cold slot 0;
++        //      id == n_res_cold - 1 -> VRAM slot 7; has_cold_base false -> always VRAM slot (no subtract).
++        in = moe_cpu_fallback_lane_in{};
++        in.enc_up = -1;
++        in.enc_gate = moe_cpu_id_encode_pool(31, 1);
++        in.use_gate = true;
++        in.primary_up_id = 8;
++        in.has_cold_base = true;
++        in.has_cold_gate_base = true;
++        in.n_res_cold = 8u;
++        in.cold_gate_n_res = 8u;
++        out = moe_cpu_fallback_resolve_glu_lane(in);
++        CHECK(out.active && out.up_cold && out.up_idx == 0u && out.up_bias_idx == 31u);
++        in.primary_up_id = 7;
++        out = moe_cpu_fallback_resolve_glu_lane(in);
++        CHECK(out.active && !out.up_cold && out.up_idx == 7u && out.up_bias_idx == 31u);
++        in.primary_up_id = 12;
++        in.has_cold_base = false;
++        out = moe_cpu_fallback_resolve_glu_lane(in);
++        CHECK(out.active && !out.up_cold && out.up_idx == 12u && out.up_bias_idx == 31u);
++
++        // (4c) Asymmetric cold gate primary id (gate not delegated, primary_gate_id = n_res_gate + 3).
++        in = moe_cpu_fallback_lane_in{};
++        in.enc_up = moe_cpu_id_encode_pool(40, 2);
++        in.enc_gate = -1;
++        in.use_gate = true;
++        in.primary_gate_id = 5 + 3;
++        in.has_cold_base = true;
++        in.has_cold_gate_base = true;
++        in.n_res_cold = 8u;
++        in.cold_gate_n_res = 5u;
++        out = moe_cpu_fallback_resolve_glu_lane(in);
++        CHECK(out.active);
++        CHECK(out.up_cold && out.up_idx == 2u && out.up_bias_idx == 40u);
++        CHECK(out.gate_cold && out.gate_idx == 3u && out.gate_bias_idx == 40u);
++        in.primary_gate_id = 4;   // < cold_gate_n_res -> VRAM slot 4
++        out = moe_cpu_fallback_resolve_glu_lane(in);
++        CHECK(out.active && !out.gate_cold && out.gate_idx == 4u && out.gate_bias_idx == 40u);
++
++        // (5) Both sides < 0 -> skip lane (already computed by primary launch; no OOB touches).
++        in = moe_cpu_fallback_lane_in{};
++        in.enc_up = -1;
++        in.enc_gate = -1;
++        in.use_gate = true;
++        out = moe_cpu_fallback_resolve_glu_lane(in);
++        CHECK(!out.active);
++        // Gate off with enc_up < 0 -> skip; enc_gate is ignored when use_gate == false.
++        in.enc_gate = moe_cpu_id_encode_pool(50, 3);
++        in.use_gate = false;
++        out = moe_cpu_fallback_resolve_glu_lane(in);
++        CHECK(!out.active);
++
++        // (6) Non-fused single-table delegation (raw host-master expert 33).
++        in = moe_cpu_fallback_lane_in{};
++        in.enc_up = 33;
++        in.use_gate = false;
++        out = moe_cpu_fallback_resolve_glu_lane(in);
++        CHECK(out.active && out.up_cold && out.up_idx == 33u && out.up_bias_idx == 33u);
++        CHECK(!out.gate_cold && out.gate_idx == 0u && out.gate_bias_idx == 0u);
++
++        // (7) Symmetric raw host-master fusion (both sides raw expert 123 -> cold idx 123, bias 123).
++        in = moe_cpu_fallback_lane_in{};
++        in.enc_up = 123;
++        in.enc_gate = 123;
++        in.use_gate = true;
++        in.has_cold_base = true;
++        in.has_cold_gate_base = true;
++        in.n_res_cold = 8u;
++        in.cold_gate_n_res = 8u;
++        out = moe_cpu_fallback_resolve_glu_lane(in);
++        CHECK(out.active && out.up_cold && out.gate_cold);
++        CHECK(out.up_idx == 123u && out.up_bias_idx == 123u);
++        CHECK(out.gate_idx == 123u && out.gate_bias_idx == 123u);
++
++        // (8) P0-1 pool-backed asymmetric guard: raw expert id must NEVER be used as a pool cold index
++        //     when the side is not delegated (uses primary id instead) nor for bias on the delegated side.
++        in = moe_cpu_fallback_lane_in{};
++        in.enc_up = -1;
++        in.enc_gate = moe_cpu_id_encode_pool(30000, 1);   // raw expert << n_experts; pool slot 1
++        in.use_gate = true;
++        in.primary_up_id = 8 + 1;                          // primary up cold id (pool slot 1)
++        in.has_cold_base = true;
++        in.has_cold_gate_base = true;
++        in.n_res_cold = 8u;
++        in.cold_gate_n_res = 8u;
++        out = moe_cpu_fallback_resolve_glu_lane(in);
++        CHECK(out.active);
++        CHECK(out.up_cold && out.up_idx == 1u && out.up_bias_idx == 30000u);
++        CHECK(out.gate_cold && out.gate_idx == 1u && out.gate_bias_idx == 30000u);
++        in.primary_up_id = 3;                              // VRAM slot 3 (not cold)
++        out = moe_cpu_fallback_resolve_glu_lane(in);
++        CHECK(out.active && !out.up_cold && out.up_idx == 3u && out.up_bias_idx == 30000u);
++
++        // (9) P2-2 negative primary-id defensive guards: a negative non-delegated primary id must
++        //     skip the lane (active == false) instead of wrapping to 0xFFFFFFFFu and reading OOB.
++        in = moe_cpu_fallback_lane_in{};
++        in.enc_up = -1;
++        in.enc_gate = moe_cpu_id_encode_pool(15, 5);
++        in.use_gate = true;
++        in.primary_up_id = -1;
++        in.has_cold_base = true;
++        in.has_cold_gate_base = true;
++        in.n_res_cold = 8u;
++        in.cold_gate_n_res = 8u;
++        out = moe_cpu_fallback_resolve_glu_lane(in);
++        CHECK(!out.active);
++        in.primary_up_id = -7;
++        out = moe_cpu_fallback_resolve_glu_lane(in);
++        CHECK(!out.active);
++
++        in = moe_cpu_fallback_lane_in{};
++        in.enc_up = moe_cpu_id_encode_pool(21, 6);
++        in.enc_gate = -1;
++        in.use_gate = true;
++        in.primary_gate_id = -1;
++        in.has_cold_base = true;
++        in.has_cold_gate_base = true;
++        in.n_res_cold = 8u;
++        in.cold_gate_n_res = 8u;
++        out = moe_cpu_fallback_resolve_glu_lane(in);
++        CHECK(!out.active);
++        in.primary_gate_id = -3;
++        out = moe_cpu_fallback_resolve_glu_lane(in);
++        CHECK(!out.active);
++
++        // Non-fused negative primary id also skips.
++        in = moe_cpu_fallback_lane_in{};
++        in.enc_up = -1;
++        in.use_gate = false;
++        in.primary_up_id = -1;
++        out = moe_cpu_fallback_resolve_glu_lane(in);
++        CHECK(!out.active);
++    }
++
++    std::printf("[PASS] test_fallback_flag_and_decode_state_machine (timeout/invalid/overflow->flag+count + P2-1 empty-op, pool vs raw decode, GLU lane resolve all combos + negative-id guards)\n");
++}
++
+ // =================================================================================================
+ // Optional --bench: In-RAM 64 MiB Weight Buffer Throughput Probe (Q4_K & IQ3_S)
+ // =================================================================================================
+@@ -3503,6 +3832,8 @@ int main(int argc, char ** argv) {
+     test_per_stream_doorbell_pool();
+     test_host_pool_slot_dekker_fence();
+     test_graph_capture_invalidation_triggers();
++    test_fault_injection_env_parsing();
++    test_fallback_flag_and_decode_state_machine();
+     std::printf("ALL MOE CPU POOL TESTS PASSED\n");
+     if (bench) {
+         run_in_ram_benchmark();

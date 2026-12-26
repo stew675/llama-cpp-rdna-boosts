@@ -1,0 +1,2348 @@
+From 61a9017e41952e4b201ae09eb3cef31341bc2b22 Mon Sep 17 00:00:00 2001
+From: zhanghaoqiu <zhq445078388@local>
+Date: Sat, 26 Dec 2026 16:52:24 +0800
+Subject: [PATCH 1/3] moe-cpu-pool: wall-step ABBA auto-policy oracle, Dekker
+ wakeup, and high-hit-rate stand-down
+
+---
+ ggml/src/ggml-cuda/ggml-cuda.cu        |  14 +-
+ ggml/src/ggml-cuda/moe-cpu-pool-plan.h | 773 ++++++++++++++++++++++++-
+ ggml/src/ggml-cuda/moe-cpu-pool.cu     | 314 ++++++++--
+ ggml/src/ggml-cuda/moe-cpu-pool.h      |  10 +-
+ ggml/src/ggml-cuda/moe-expert-cache.cu |  49 +-
+ tests/test-moe-cpu-pool.cpp            | 708 ++++++++++++++++++++++
+ 6 files changed, 1792 insertions(+), 76 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index acd7f41bd..9cfbd3002 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -13654,7 +13654,19 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+         const ggml_cgraph * cgraph;
+         void * stream;
+         moe_cache_pass_guard(int d, const ggml_cgraph * cg, void * s) : device(d), cgraph(cg), stream(s) {
+-            moe_cpu_pool_pass_begin(device, stream);
++            int pass_mmi_ntok = 0;
++            if (moe_cpu_pool_any_active() && cg != nullptr) {
++                for (int i = 0; i < cg->n_nodes; ++i) {
++                    const ggml_tensor * node = cg->nodes[i];
++                    if (node != nullptr && node->op == GGML_OP_MUL_MAT_ID) {
++                        const int nt = (int) node->ne[2];
++                        if (nt > pass_mmi_ntok) {
++                            pass_mmi_ntok = nt;
++                        }
++                    }
++                }
++            }
++            moe_cpu_pool_pass_begin(device, stream, pass_mmi_ntok);
+         }
+         ~moe_cache_pass_guard() {
+             (void) moe_cache_pass_end(device, cgraph, stream);
+diff --git a/ggml/src/ggml-cuda/moe-cpu-pool-plan.h b/ggml/src/ggml-cuda/moe-cpu-pool-plan.h
+index 3e399a1ba..58c71d099 100644
+--- a/ggml/src/ggml-cuda/moe-cpu-pool-plan.h
++++ b/ggml/src/ggml-cuda/moe-cpu-pool-plan.h
+@@ -8,11 +8,13 @@
+ 
+ #include <algorithm>
+ #include <cctype>
++#include <chrono>
+ #include <cmath>
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstdlib>
+ #include <cstring>
++#include <new>
+ 
+ // Supported quant type tags (kept decoupled from ggml.h for pure-C++ tests;
+ // moe-cpu-pool.cu static_asserts/maps ggml_type <-> moe_cpu_qtype).
+@@ -124,6 +126,7 @@ struct moe_cpu_pool_activation_input {
+     double                  runtime_hit_rate    = 1.0;  // observed L1 hit rate in [0.0, 1.0]
+     int64_t                 runtime_accesses    = 0;    // total L1 accesses observed
+     double                  link_gbs            = 0.0;  // measured H2D link bandwidth (GB/s; 0 = unprobed)
++    double                  cpu_bench_gbs       = 0.0;  // measured startup CPU micro-bench GB/s (0 = unmeasured)
+     int64_t                 commit_headroom_bytes = -1; // OS available pageable commit bytes (-1 = unknown)
+     bool                    discrete_gpu        = true; // false on unified APU / GTT arena
+     bool                    gtt_arena           = false;
+@@ -457,7 +460,9 @@ static inline moe_cpu_pool_activation_plan moe_cpu_pool_plan_activation(
+     p.enabled        = true;
+     p.self_calibrate = true;
+     if (in.link_gbs > 0.0) {
+-        const double r_est = std::min(65.0, std::max(4.0, 3.5 * (double) p.worker_threads));
++        const double r_est = (in.cpu_bench_gbs > 0.0)
++            ? in.cpu_bench_gbs
++            : std::min(65.0, std::max(4.0, 3.5 * (double) p.worker_threads));
+         p.initial_pcie_frac = moe_cpu_pool_pcie_share(
+                 in.link_gbs, r_est, in.thr.share_floor, in.thr.share_ceiling);
+     } else {
+@@ -533,26 +538,35 @@ public:
+     int    updates()           const noexcept { return updates_; }
+ 
+     // Record one completed CPU-miss batch (elapsed microseconds, expert weight bytes read, job count, n_tok).
+-    // Returns updated pcie_frac in [0.0, 1.0] if the split changed by >= 0.025, or -1.0 if unchanged.
++    // Returns updated pcie_frac in [0.0, 1.0] if the split changed by >= 0.095 (or DMA won), or -1.0 if unchanged.
++    // Prefill windows (active_rows > thr_.batch_dma_max_rows) are strictly excluded so prefill never
++    // pollutes decode bandwidth calibration or consumes update budget.
+     double observe(double elapsed_us, double expert_bytes, int64_t jobs, int active_rows = 1) noexcept {
+         if (!calib_on_ || jobs <= 0 || !(elapsed_us > 0.0) || !(expert_bytes > 0.0)) {
+             return -1.0;
+         }
++        const int eff_rows = active_rows > 0 ? active_rows : 1;
++        if (eff_rows > thr_.batch_dma_max_rows) {
++            return -1.0;
++        }
+         acc_us_      += elapsed_us;
+         acc_bytes_   += expert_bytes;
+         acc_jobs_    += jobs;
+-        acc_rows_    += (active_rows > 0 ? active_rows : 1);
++        acc_rows_    += eff_rows;
+         acc_windows_ += 1;
+ 
+-        const int need_win  = (updates_ == 0) ? 12 : 32;
+-        const int need_jobs = (updates_ == 0) ? 48 : 128;
++        const int need_win  = (updates_ == 0) ? 12 : 64;
++        const int need_jobs = (updates_ == 0) ? 48 : 256;
+         if (acc_windows_ < need_win || acc_jobs_ < need_jobs) {
+             return -1.0;
+         }
+ 
+-        const double avg_rows = (double) acc_rows_ / (double) acc_windows_;
+-        const double cpu_gbs  = (acc_bytes_ / (acc_us_ * 1e-6)) / 1e9;
+-        last_cpu_gbs_         = cpu_gbs;
++        const double avg_rows    = (double) acc_rows_ / (double) acc_windows_;
++        const double raw_cpu_gbs = (acc_bytes_ / (acc_us_ * 1e-6)) / 1e9;
++        const double cpu_gbs     = (last_cpu_gbs_ > 0.0)
++            ? (0.7 * last_cpu_gbs_ + 0.3 * raw_cpu_gbs)
++            : raw_cpu_gbs;
++        last_cpu_gbs_ = cpu_gbs;
+ 
+         acc_us_      = 0.0;
+         acc_bytes_   = 0.0;
+@@ -563,9 +577,7 @@ public:
+         if (!(link_gbs_ > 0.0) || !(cpu_gbs > 0.0)) {
+             return -1.0;
+         }
+-        if (++updates_ >= 4) {
+-            calib_on_ = false;
+-        }
++        ++updates_;
+ 
+         const bool link_beats_cpu = (link_gbs_ >= thr_.fast_link_gbs)
+             ? (link_gbs_ >= thr_.fast_link_ratio * cpu_gbs && (cpu_gbs < 18.0 || link_gbs_ >= 1.35 * cpu_gbs))
+@@ -575,19 +587,21 @@ public:
+                                    avg_rows <= (double) thr_.batch_dma_max_rows &&
+                                    link_beats_cpu;
+ 
+-        double next_frac = cur_pcie_frac_;
++        const double prev = cur_pcie_frac_;
+         if (fast_dma_wins) {
+-            next_frac = 1.0;
+-            calib_on_ = false;
+-            dma_won_  = true;
+-            enabled_  = false;
+-        } else {
+-            next_frac = moe_cpu_pool_pcie_share(link_gbs_, cpu_gbs, thr_.share_floor, thr_.share_ceiling);
++            cur_pcie_frac_ = 1.0;
++            calib_on_      = false;
++            dma_won_       = true;
++            enabled_       = false;
++            return prev < 1.0 ? 1.0 : -1.0;
+         }
+ 
+-        const double prev = cur_pcie_frac_;
+-        cur_pcie_frac_    = next_frac;
+-        return std::fabs(next_frac - prev) >= 0.025 ? next_frac : -1.0;
++        const double next_frac = moe_cpu_pool_pcie_share(link_gbs_, cpu_gbs, thr_.share_floor, thr_.share_ceiling);
++        if (std::fabs(next_frac - prev) >= 0.095) {
++            cur_pcie_frac_ = next_frac;
++            return next_frac;
++        }
++        return -1.0;
+     }
+ 
+ private:
+@@ -868,3 +882,720 @@ static inline bool moe_cpu_pool_should_commit_partition_plan(
+         int  n_cpu_misses) noexcept {
+     return device_active_after_observe && !device_faulted && n_cpu_misses > 0;
+ }
++
++// =================================================================================================
++// Startup Micro CPU Benchmark & End-to-End Wall-Step ABBA Benefit Oracle (Pure C++17)
++// =================================================================================================
++
++// Pure-C++17 startup micro CPU benchmark helper (shared by moe-cpu-pool.cu and unit tests).
++// Synthesizes an L3-evicting scratch weight buffer (~48 MiB across 4 synthetic tasks) using
++// byte pattern 0x24 (0x2424 = normal positive IEEE-754 fp16 ~0.01617, zero NaN/Inf/subnormals in
++// Q4_K/Q6_K/Q8_0/IQ3_S/IQ2_S/Q8_1), runs 1 warmup + n_iters timed batches on `pool`, returns
++// median measured GB/s, and frees all scratch buffers immediately (zero persistent RAM footprint).
++template <typename GemvTaskT, typename WorkerPoolT, typename RowBytesFn>
++static inline double moe_cpu_pool_micro_bench_gbs(
++        WorkerPoolT & pool,
++        moe_cpu_qtype qtype,
++        int           ncols_x,
++        bool          use_avx2,
++        RowBytesFn    row_bytes_fn,
++        size_t        target_bytes = (size_t) (48u << 20),
++        int           n_iters      = 2) noexcept {
++    if (!moe_cpu_pool_qtype_supported(qtype)) {
++        return 0.0;
++    }
++    int cols = ncols_x;
++    if (cols < 256) {
++        cols = 2048;
++    } else {
++        cols = (cols / 256) * 256;
++        if (cols < 256) {
++            cols = 256;
++        } else if (cols > 8192) {
++            cols = 8192;
++        }
++    }
++    const size_t row_b = row_bytes_fn(qtype, cols);
++    if (row_b == 0) {
++        return 0.0;
++    }
++    constexpr int    kBenchTasks    = 4;
++    constexpr size_t kMaxBenchBytes = (size_t) (52u << 20);
++    if (target_bytes < (size_t) (1u << 20)) {
++        target_bytes = (size_t) (1u << 20);
++    } else if (target_bytes > kMaxBenchBytes) {
++        target_bytes = kMaxBenchBytes;
++    }
++    size_t rows_per_task = target_bytes / ((size_t) kBenchTasks * row_b);
++    rows_per_task = ((rows_per_task + 63u) / 64u) * 64u;
++    const size_t max_rows = (kMaxBenchBytes / ((size_t) kBenchTasks * row_b) / 64u) * 64u;
++    if (rows_per_task < 64u) {
++        rows_per_task = 64u;
++    } else if (max_rows >= 64u && rows_per_task > max_rows) {
++        rows_per_task = max_rows;
++    }
++
++    const size_t task_bytes  = rows_per_task * row_b;
++    const size_t total_bytes = (size_t) kBenchTasks * task_bytes;
++    const size_t x_bytes     = (size_t) (cols / (int) MOE_CPU_POOL_QK8_1) * (size_t) MOE_CPU_POOL_Q8_1_BYTES;
++    const size_t out_floats  = (size_t) kBenchTasks * rows_per_task;
++
++    uint8_t * w_buf   = new (std::nothrow) uint8_t[total_bytes];
++    uint8_t * x_buf   = new (std::nothrow) uint8_t[x_bytes];
++    float *   out_buf = new (std::nothrow) float[out_floats];
++    if (w_buf == nullptr || x_buf == nullptr || out_buf == nullptr) {
++        delete[] w_buf;
++        delete[] x_buf;
++        delete[] out_buf;
++        return 0.0;
++    }
++
++    std::memset(w_buf, 0x24, total_bytes);
++    std::memset(x_buf, 0x24, x_bytes);
++    std::memset(out_buf, 0, out_floats * sizeof(float));
++
++    GemvTaskT tasks[kBenchTasks]{};
++    for (int t = 0; t < kBenchTasks; ++t) {
++        tasks[t].qtype           = qtype;
++        tasks[t].up_base         = w_buf + (size_t) t * task_bytes;
++        tasks[t].up_row_stride   = row_b;
++        tasks[t].gate_base       = nullptr;
++        tasks[t].gate_row_stride = 0;
++        tasks[t].x_q8_1          = x_buf;
++        tasks[t].out             = out_buf + (size_t) t * rows_per_task;
++        tasks[t].ncols_x         = cols;
++        tasks[t].nrows_x         = (int) rows_per_task;
++    }
++
++    const int iters = (n_iters < 1) ? 1 : (n_iters > 7 ? 7 : n_iters);
++    double samples[7]{};
++    try {
++        // 1 warmup batch faults scratch pages into RAM and wakes helper threads.
++        pool.run_batch(tasks, kBenchTasks, use_avx2);
++
++        for (int it = 0; it < iters; ++it) {
++            const auto t0 = std::chrono::steady_clock::now();
++            pool.run_batch(tasks, kBenchTasks, use_avx2);
++            const auto t1 = std::chrono::steady_clock::now();
++            const double us = std::chrono::duration<double, std::micro>(t1 - t0).count();
++            samples[it] = (us > 0.0) ? ((double) total_bytes / (us * 1e3)) : 0.0;
++        }
++    } catch (...) {
++        delete[] w_buf;
++        delete[] x_buf;
++        delete[] out_buf;
++        return 0.0;
++    }
++
++    delete[] w_buf;
++    delete[] x_buf;
++    delete[] out_buf;
++
++    std::sort(samples, samples + iters);
++    if ((iters & 1) != 0) {
++        return samples[iters / 2];
++    }
++    return 0.5 * (samples[iters / 2 - 1] + samples[iters / 2]);
++}
++
++enum moe_cpu_pool_oracle_state : int {
++    MOE_CPU_ORACLE_DISABLED        = 0,
++    MOE_CPU_ORACLE_WARMUP          = 1,
++    MOE_CPU_ORACLE_PROBE_ABBA      = 2,
++    MOE_CPU_ORACLE_STEADY_ACTIVE   = 3,
++    MOE_CPU_ORACLE_STEADY_DMA_ONLY = 4,
++    MOE_CPU_ORACLE_REPROBE_DMA     = 5,
++    MOE_CPU_ORACLE_REPROBE_CPU     = 6,
++};
++
++struct moe_cpu_pool_oracle_params {
++    int    warmup_min_passes        = 4;
++    double warmup_min_wall_us       = 400000.0;    // 400 ms post-prefill warmup
++    int    discard_min_passes       = 2;
++    double discard_min_wall_us      = 60000.0;     // 60 ms
++    int    block_min_passes         = 8;
++    double block_min_wall_us        = 250000.0;    // 250 ms per mini-block (500 ms per arm)
++    int    reprobe_min_passes       = 256;
++    double reprobe_min_wall_us      = 30000000.0;  // 30 s active decode cooldown
++    double baseline_min_wall_us     = 500000.0;    // 500 ms rolling steady baseline
++    int    reprobe_measure_passes   = 8;
++    double reprobe_measure_wall_us  = 300000.0;    // 300 ms reprobe measurement
++    double max_step_us              = 500000.0;    // 500 ms outlier / turn-pause cap
++    double abba_win_ratio           = 0.97;        // >= 3.0% speedup to activate
++    double abba_drift_max_ratio     = 1.25;        // retry ABBA once if avg_a1 > 1.25 * avg_a2
++    double reprobe_standdown_ratio  = 0.985;       // stand down if speedup < 1.5%
++    double reprobe_reactivate_ratio = 0.95;        // >= 5.0% speedup hysteresis to reactivate
++    double high_hit_standdown_rate  = 0.95;        // immediate stand-down when recent hit_rate >= 95%
++    double high_hit_reactivate_rate = 0.92;        // skip CPU reprobe when recent hit_rate >= 92%
++    double slow_cpu_link_ratio      = 0.85;        // skip CPU reprobe when cpu_bench < 0.85 * link
++    double backoff_max_cand_frac    = 0.70;        // try one backoff ABBA if initial cand < 0.70
++    double backoff_floor_frac       = 0.50;
++    double backoff_ceil_frac        = 0.85;
++};
++
++struct moe_cpu_pool_oracle_decision {
++    bool                      changed            = false;
++    bool                      decided            = false;
++    bool                      is_reprobe         = false;
++    bool                      is_backoff         = false;
++    bool                      high_hit_standdown = false;
++    bool                      drift_retry        = false;
++    uint32_t                  live_pcie_q16      = 65536u;
++    double                    avg_gpu_us         = 0.0;
++    double                    avg_cpu_us         = 0.0;
++    double                    avg_a1_us          = 0.0;
++    double                    avg_a2_us          = 0.0;
++    double                    recent_hit_rate    = -1.0;
++    int64_t                   gpu_passes         = 0;
++    int64_t                   cpu_passes         = 0;
++    double                    cand_pcie_frac     = 0.25;
++    moe_cpu_pool_oracle_state state              = MOE_CPU_ORACLE_DISABLED;
++};
++
++static inline double cpu_oracle_clamp_cand_frac(double f) noexcept {
++    if (!(f >= 0.10)) {
++        return 0.10;
++    }
++    return f > 0.90 ? 0.90 : f;
++}
++
++// Time-windowed end-to-end wall-step ABBA benefit oracle for AUTO mode (pure C++17, zero allocations).
++// Sums valid inter-pass decode intervals `dt_us = t_begin[k] - t_begin[k-1]` over wall-clock windows
++// to measure true mean `us_per_pass = total_wall_us / measured_passes` across both single-split (S=1)
++// and multi-split async graphs (e.g. S=42). Strictly ignores non-MoE passes (ntok <= 0), prefill passes
++// (ntok > max_decode_rows, which also reset the inter-pass timer), and turn boundaries (> max_step_us).
++class moe_cpu_pool_wallstep_oracle {
++public:
++    static constexpr int kAbbaBlocks = 4;  // A1, B1, B2, A2
++
++    void configure(bool                       enable,
++                   double                     cand_pcie_frac,
++                   int                        max_decode_rows = 4,
++                   double                     cpu_bench_gbs   = 0.0,
++                   double                     link_gbs        = 0.0,
++                   moe_cpu_pool_oracle_params params          = {}) noexcept {
++        reset();
++        params_          = params;
++        max_decode_rows_ = max_decode_rows > 0 ? max_decode_rows : 4;
++        cpu_bench_gbs_   = cpu_bench_gbs > 0.0 ? cpu_bench_gbs : 0.0;
++        link_gbs_        = link_gbs > 0.0 ? link_gbs : 0.0;
++        if (!enable) {
++            return;
++        }
++        enabled_        = true;
++        cand_pcie_frac_ = cpu_oracle_clamp_cand_frac(cand_pcie_frac);
++        cand_q16_       = moe_cpu_pool_pcie_frac_to_q16(cand_pcie_frac_);
++        state_          = MOE_CPU_ORACLE_WARMUP;
++        live_pcie_q16_  = cand_q16_;
++    }
++
++    void reset() noexcept {
++        enabled_             = false;
++        state_               = MOE_CPU_ORACLE_DISABLED;
++        params_              = {};
++        max_decode_rows_     = 4;
++        cpu_bench_gbs_       = 0.0;
++        link_gbs_            = 0.0;
++        cand_pcie_frac_      = 0.25;
++        cand_q16_            = 16384u;
++        live_pcie_q16_       = 65536u;
++        backoff_tried_       = false;
++        drift_retry_used_    = false;
++        has_last_decode_ts_  = false;
++        last_decode_ns_      = 0;
++        warmup_passes_       = 0;
++        warmup_wall_us_      = 0.0;
++        abba_block_          = 0;
++        in_discard_          = false;
++        discard_passes_      = 0;
++        discard_wall_us_     = 0.0;
++        block_passes_        = 0;
++        block_wall_us_       = 0.0;
++        a_passes_            = 0;
++        a_wall_us_           = 0.0;
++        a1_passes_           = 0;
++        a1_wall_us_          = 0.0;
++        a2_passes_           = 0;
++        a2_wall_us_          = 0.0;
++        b_passes_            = 0;
++        b_wall_us_           = 0.0;
++        steady_passes_       = 0;
++        steady_wall_us_      = 0.0;
++        cur_win_passes_      = 0;
++        cur_win_wall_us_     = 0.0;
++        prev_win_passes_     = 0;
++        prev_win_wall_us_    = 0.0;
++        baseline_passes_     = 0;
++        baseline_wall_us_    = 0.0;
++        baseline_avg_us_     = 0.0;
++        reprobe_passes_      = 0;
++        reprobe_wall_us_     = 0.0;
++        last_avg_gpu_us_     = 0.0;
++        last_avg_cpu_us_     = 0.0;
++        decisions_           = 0;
++        reprobes_            = 0;
++    }
++
++    void set_link_gbs(double gbs) noexcept {
++        if (gbs > 0.0) {
++            link_gbs_ = gbs;
++        }
++    }
++
++    bool                      enabled()           const noexcept { return enabled_; }
++    moe_cpu_pool_oracle_state state()             const noexcept { return state_; }
++    uint32_t                  live_pcie_q16()     const noexcept { return live_pcie_q16_; }
++    double                    current_pcie_frac() const noexcept { return (double) live_pcie_q16_ / 65536.0; }
++    double                    cand_pcie_frac()    const noexcept { return cand_pcie_frac_; }
++    double                    last_avg_gpu_us()   const noexcept { return last_avg_gpu_us_; }
++    double                    last_avg_cpu_us()   const noexcept { return last_avg_cpu_us_; }
++    int                       decisions()         const noexcept { return decisions_; }
++    int                       reprobes()          const noexcept { return reprobes_; }
++    bool                      backoff_tried()     const noexcept { return backoff_tried_; }
++    bool                      drift_retry_used()  const noexcept { return drift_retry_used_; }
++
++    // Optional decode-only calibrator refinement of candidate share while in STEADY_ACTIVE.
++    // Returns true iff live_pcie_q16 changed.
++    bool set_cand_pcie_frac(double frac) noexcept {
++        if (!enabled_) {
++            return false;
++        }
++        const double clamped = cpu_oracle_clamp_cand_frac(frac);
++        const uint32_t next_q16 = moe_cpu_pool_pcie_frac_to_q16(clamped);
++        cand_pcie_frac_ = clamped;
++        cand_q16_       = next_q16;
++        if (state_ == MOE_CPU_ORACLE_STEADY_ACTIVE && live_pcie_q16_ != next_q16) {
++            live_pcie_q16_ = next_q16;
++            return true;
++        }
++        return false;
++    }
++
++    moe_cpu_pool_oracle_decision observe_pass(
++            int64_t now_ns,
++            int     pass_mmi_ntok,
++            double  recent_hit_rate = -1.0) noexcept {
++        moe_cpu_pool_oracle_decision out{};
++        out.live_pcie_q16   = live_pcie_q16_;
++        out.cand_pcie_frac  = cand_pcie_frac_;
++        out.recent_hit_rate = recent_hit_rate;
++        out.state           = state_;
++
++        if (!enabled_) {
++            return out;
++        }
++        // Non-MoE split (e.g. lm_head / norm): ignore without breaking inter-pass timer.
++        if (pass_mmi_ntok <= 0) {
++            return out;
++        }
++        // Prefill pass: strictly excluded AND resets inter-pass timer so prefill duration never
++        // contaminates the next decode step's dt_us.
++        if (pass_mmi_ntok > max_decode_rows_) {
++            has_last_decode_ts_ = false;
++            return out;
++        }
++
++        const uint32_t prev_q16 = live_pcie_q16_;
++
++        // High-hit-rate stand-down gate everywhere in AUTO mode (negative = < 2048 samples yet).
++        if (recent_hit_rate >= params_.high_hit_standdown_rate &&
++            state_ != MOE_CPU_ORACLE_STEADY_DMA_ONLY &&
++            state_ != MOE_CPU_ORACLE_DISABLED) {
++            has_last_decode_ts_ = true;
++            last_decode_ns_     = now_ns;
++            stand_down_high_hit(prev_q16, recent_hit_rate, out);
++            return out;
++        }
++
++        if (!has_last_decode_ts_) {
++            has_last_decode_ts_ = true;
++            last_decode_ns_     = now_ns;
++            return out;
++        }
++        const int64_t diff_ns = now_ns - last_decode_ns_;
++        last_decode_ns_       = now_ns;
++        const double dt_us    = (double) diff_ns * 1e-3;
++        if (!(dt_us > 0.0) || dt_us > params_.max_step_us) {
++            return out;
++        }
++
++        double measured_cand_frac = cand_pcie_frac_;
++
++        switch (state_) {
++            case MOE_CPU_ORACLE_WARMUP: {
++                ++warmup_passes_;
++                warmup_wall_us_ += dt_us;
++                if (warmup_passes_ >= params_.warmup_min_passes &&
++                    warmup_wall_us_ >= params_.warmup_min_wall_us) {
++                    start_abba_probe(/*need_initial_discard=*/true);
++                }
++                break;
++            }
++            case MOE_CPU_ORACLE_PROBE_ABBA: {
++                if (in_discard_) {
++                    ++discard_passes_;
++                    discard_wall_us_ += dt_us;
++                    if (discard_passes_ >= params_.discard_min_passes &&
++                        discard_wall_us_ >= params_.discard_min_wall_us) {
++                        in_discard_ = false;
++                    }
++                    break;
++                }
++                // Blocks: 0 = A1 (DMA), 1 = B1 (CPU), 2 = B2 (CPU), 3 = A2 (DMA).
++                const bool is_a_block = (abba_block_ == 0 || abba_block_ == 3);
++                ++block_passes_;
++                block_wall_us_ += dt_us;
++                if (is_a_block) {
++                    ++a_passes_;
++                    a_wall_us_ += dt_us;
++                    if (abba_block_ == 0) {
++                        ++a1_passes_;
++                        a1_wall_us_ += dt_us;
++                    } else {
++                        ++a2_passes_;
++                        a2_wall_us_ += dt_us;
++                    }
++                } else {
++                    ++b_passes_;
++                    b_wall_us_ += dt_us;
++                }
++                if (block_passes_ >= params_.block_min_passes &&
++                    block_wall_us_ >= params_.block_min_wall_us) {
++                    block_passes_  = 0;
++                    block_wall_us_ = 0.0;
++                    ++abba_block_;
++                    if (abba_block_ < kAbbaBlocks) {
++                        const bool next_is_a = (abba_block_ == 0 || abba_block_ == 3);
++                        if (next_is_a != is_a_block) {
++                            live_pcie_q16_   = next_is_a ? 65536u : cand_q16_;
++                            in_discard_      = true;
++                            discard_passes_  = 0;
++                            discard_wall_us_ = 0.0;
++                        }
++                    } else {
++                        const double avg_a1  = (a1_passes_ > 0) ? (a1_wall_us_ / (double) a1_passes_) : 0.0;
++                        const double avg_a2  = (a2_passes_ > 0) ? (a2_wall_us_ / (double) a2_passes_) : 0.0;
++                        const double avg_gpu = (a_passes_ > 0) ? (a_wall_us_ / (double) a_passes_) : 0.0;
++                        const double avg_cpu = (b_passes_ > 0) ? (b_wall_us_ / (double) b_passes_) : 0.0;
++
++                        if (!drift_retry_used_ && avg_a1 > 0.0 && avg_a2 > 0.0 &&
++                            avg_a1 > avg_a2 * params_.abba_drift_max_ratio) {
++                            drift_retry_used_ = true;
++                            out.drift_retry   = true;
++                            out.avg_a1_us     = avg_a1;
++                            out.avg_a2_us     = avg_a2;
++                            out.avg_gpu_us    = avg_gpu;
++                            out.avg_cpu_us    = avg_cpu;
++                            out.gpu_passes    = a_passes_;
++                            out.cpu_passes    = b_passes_;
++                            start_abba_probe(/*need_initial_discard=*/false);
++                            break;
++                        }
++
++                        last_avg_gpu_us_     = avg_gpu;
++                        last_avg_cpu_us_     = avg_cpu;
++                        ++decisions_;
++
++                        out.decided    = true;
++                        out.is_reprobe = false;
++                        out.avg_a1_us  = avg_a1;
++                        out.avg_a2_us  = avg_a2;
++                        out.avg_gpu_us = avg_gpu;
++                        out.avg_cpu_us = avg_cpu;
++                        out.gpu_passes = a_passes_;
++                        out.cpu_passes = b_passes_;
++
++                        if (avg_gpu > 0.0 && avg_cpu > 0.0 && avg_cpu <= avg_gpu * params_.abba_win_ratio) {
++                            state_         = MOE_CPU_ORACLE_STEADY_ACTIVE;
++                            live_pcie_q16_ = cand_q16_;
++                            reset_steady_window();
++                        } else if (!backoff_tried_ && cand_pcie_frac_ < params_.backoff_max_cand_frac) {
++                            // One conservative backoff candidate quantized to 0.05 step.
++                            double cand2 = std::round(0.5 * (cand_pcie_frac_ + 1.0) * 20.0) / 20.0;
++                            if (cand2 < params_.backoff_floor_frac) {
++                                cand2 = params_.backoff_floor_frac;
++                            } else if (cand2 > params_.backoff_ceil_frac) {
++                                cand2 = params_.backoff_ceil_frac;
++                            }
++                            backoff_tried_  = true;
++                            cand_pcie_frac_ = cand2;
++                            cand_q16_       = moe_cpu_pool_pcie_frac_to_q16(cand_pcie_frac_);
++                            out.is_backoff  = true;
++                            start_abba_probe(/*need_initial_discard=*/false);
++                        } else {
++                            state_         = MOE_CPU_ORACLE_STEADY_DMA_ONLY;
++                            live_pcie_q16_ = 65536u;
++                            reset_steady_window();
++                        }
++                    }
++                }
++                break;
++            }
++            case MOE_CPU_ORACLE_STEADY_ACTIVE: {
++                push_steady_sample(dt_us);
++                if (steady_passes_ >= params_.reprobe_min_passes &&
++                    steady_wall_us_ >= params_.reprobe_min_wall_us) {
++                    if (capture_steady_baseline()) {
++                        state_           = MOE_CPU_ORACLE_REPROBE_DMA;
++                        in_discard_      = true;
++                        discard_passes_  = 0;
++                        discard_wall_us_ = 0.0;
++                        reprobe_passes_  = 0;
++                        reprobe_wall_us_ = 0.0;
++                        live_pcie_q16_   = 65536u;
++                        ++reprobes_;
++                    }
++                }
++                break;
++            }
++            case MOE_CPU_ORACLE_STEADY_DMA_ONLY: {
++                push_steady_sample(dt_us);
++                if (steady_passes_ >= params_.reprobe_min_passes &&
++                    steady_wall_us_ >= params_.reprobe_min_wall_us) {
++                    const bool suppress_hit = (recent_hit_rate >= params_.high_hit_reactivate_rate);
++                    const bool suppress_slow_cpu = (cpu_bench_gbs_ > 0.0 && link_gbs_ > 0.0 &&
++                                                    cpu_bench_gbs_ < link_gbs_ * params_.slow_cpu_link_ratio);
++                    if (!suppress_hit && !suppress_slow_cpu && capture_steady_baseline()) {
++                        state_           = MOE_CPU_ORACLE_REPROBE_CPU;
++                        in_discard_      = true;
++                        discard_passes_  = 0;
++                        discard_wall_us_ = 0.0;
++                        reprobe_passes_  = 0;
++                        reprobe_wall_us_ = 0.0;
++                        live_pcie_q16_   = cand_q16_;
++                        ++reprobes_;
++                    } else {
++                        steady_passes_  = 0;
++                        steady_wall_us_ = 0.0;
++                    }
++                }
++                break;
++            }
++            case MOE_CPU_ORACLE_REPROBE_DMA: {
++                if (in_discard_) {
++                    ++discard_passes_;
++                    discard_wall_us_ += dt_us;
++                    if (discard_passes_ >= params_.discard_min_passes &&
++                        discard_wall_us_ >= params_.discard_min_wall_us) {
++                        in_discard_ = false;
++                    }
++                    break;
++                }
++                ++reprobe_passes_;
++                reprobe_wall_us_ += dt_us;
++                if (reprobe_passes_ >= params_.reprobe_measure_passes &&
++                    reprobe_wall_us_ >= params_.reprobe_measure_wall_us) {
++                    const double avg_gpu = reprobe_wall_us_ / (double) reprobe_passes_;
++                    const double avg_cpu = baseline_avg_us_;
++                    last_avg_gpu_us_     = avg_gpu;
++                    last_avg_cpu_us_     = avg_cpu;
++                    ++decisions_;
++
++                    if (avg_gpu > 0.0 && avg_cpu > avg_gpu * params_.reprobe_standdown_ratio) {
++                        state_         = MOE_CPU_ORACLE_STEADY_DMA_ONLY;
++                        live_pcie_q16_ = 65536u;
++                    } else {
++                        state_         = MOE_CPU_ORACLE_STEADY_ACTIVE;
++                        live_pcie_q16_ = cand_q16_;
++                    }
++                    reset_steady_window();
++
++                    out.decided    = true;
++                    out.is_reprobe = true;
++                    out.avg_gpu_us = avg_gpu;
++                    out.avg_cpu_us = avg_cpu;
++                    out.gpu_passes = reprobe_passes_;
++                    out.cpu_passes = baseline_passes_;
++                }
++                break;
++            }
++            case MOE_CPU_ORACLE_REPROBE_CPU: {
++                if (in_discard_) {
++                    ++discard_passes_;
++                    discard_wall_us_ += dt_us;
++                    if (discard_passes_ >= params_.discard_min_passes &&
++                        discard_wall_us_ >= params_.discard_min_wall_us) {
++                        in_discard_ = false;
++                    }
++                    break;
++                }
++                ++reprobe_passes_;
++                reprobe_wall_us_ += dt_us;
++                if (reprobe_passes_ >= params_.reprobe_measure_passes &&
++                    reprobe_wall_us_ >= params_.reprobe_measure_wall_us) {
++                    const double avg_gpu = baseline_avg_us_;
++                    const double avg_cpu = reprobe_wall_us_ / (double) reprobe_passes_;
++                    last_avg_gpu_us_     = avg_gpu;
++                    last_avg_cpu_us_     = avg_cpu;
++                    ++decisions_;
++
++                    if (avg_gpu > 0.0 && avg_cpu > 0.0 && avg_cpu <= avg_gpu * params_.reprobe_reactivate_ratio) {
++                        state_         = MOE_CPU_ORACLE_STEADY_ACTIVE;
++                        live_pcie_q16_ = cand_q16_;
++                    } else {
++                        state_         = MOE_CPU_ORACLE_STEADY_DMA_ONLY;
++                        live_pcie_q16_ = 65536u;
++                    }
++                    reset_steady_window();
++
++                    out.decided    = true;
++                    out.is_reprobe = true;
++                    out.avg_gpu_us = avg_gpu;
++                    out.avg_cpu_us = avg_cpu;
++                    out.gpu_passes = baseline_passes_;
++                    out.cpu_passes = reprobe_passes_;
++                }
++                break;
++            }
++            case MOE_CPU_ORACLE_DISABLED:
++            default:
++                break;
++        }
++
++        out.changed        = (live_pcie_q16_ != prev_q16);
++        out.live_pcie_q16  = live_pcie_q16_;
++        out.cand_pcie_frac = out.decided ? measured_cand_frac : cand_pcie_frac_;
++        out.state          = state_;
++        return out;
++    }
++
++private:
++    void stand_down_high_hit(uint32_t prev_q16, double recent_hit_rate, moe_cpu_pool_oracle_decision & out) noexcept {
++        state_           = MOE_CPU_ORACLE_STEADY_DMA_ONLY;
++        live_pcie_q16_   = 65536u;
++        warmup_passes_   = 0;
++        warmup_wall_us_  = 0.0;
++        abba_block_      = 0;
++        in_discard_      = false;
++        discard_passes_  = 0;
++        discard_wall_us_ = 0.0;
++        block_passes_    = 0;
++        block_wall_us_   = 0.0;
++        a_passes_        = 0;
++        a_wall_us_       = 0.0;
++        a1_passes_       = 0;
++        a1_wall_us_      = 0.0;
++        a2_passes_       = 0;
++        a2_wall_us_      = 0.0;
++        b_passes_        = 0;
++        b_wall_us_       = 0.0;
++        reprobe_passes_  = 0;
++        reprobe_wall_us_ = 0.0;
++        reset_steady_window();
++
++        out.changed            = (live_pcie_q16_ != prev_q16);
++        out.high_hit_standdown = true;
++        out.recent_hit_rate    = recent_hit_rate;
++        out.live_pcie_q16      = live_pcie_q16_;
++        out.cand_pcie_frac     = cand_pcie_frac_;
++        out.state              = state_;
++    }
++
++    void start_abba_probe(bool need_initial_discard) noexcept {
++        state_           = MOE_CPU_ORACLE_PROBE_ABBA;
++        abba_block_      = 0;  // A1 (DMA-only)
++        in_discard_      = need_initial_discard;
++        discard_passes_  = 0;
++        discard_wall_us_ = 0.0;
++        block_passes_    = 0;
++        block_wall_us_   = 0.0;
++        a_passes_        = 0;
++        a_wall_us_       = 0.0;
++        a1_passes_       = 0;
++        a1_wall_us_      = 0.0;
++        a2_passes_       = 0;
++        a2_wall_us_      = 0.0;
++        b_passes_        = 0;
++        b_wall_us_       = 0.0;
++        live_pcie_q16_   = 65536u;
++    }
++
++    void reset_steady_window() noexcept {
++        steady_passes_    = 0;
++        steady_wall_us_   = 0.0;
++        cur_win_passes_   = 0;
++        cur_win_wall_us_  = 0.0;
++        prev_win_passes_  = 0;
++        prev_win_wall_us_ = 0.0;
++    }
++
++    void push_steady_sample(double dt_us) noexcept {
++        ++steady_passes_;
++        steady_wall_us_ += dt_us;
++        ++cur_win_passes_;
++        cur_win_wall_us_ += dt_us;
++        if (cur_win_wall_us_ >= params_.baseline_min_wall_us &&
++            cur_win_passes_ >= params_.block_min_passes) {
++            prev_win_passes_  = cur_win_passes_;
++            prev_win_wall_us_ = cur_win_wall_us_;
++            cur_win_passes_   = 0;
++            cur_win_wall_us_  = 0.0;
++        }
++    }
++
++    bool capture_steady_baseline() noexcept {
++        int64_t bp = cur_win_passes_;
++        double  bw = cur_win_wall_us_;
++        if (bw < params_.baseline_min_wall_us || bp < params_.block_min_passes) {
++            bp += prev_win_passes_;
++            bw += prev_win_wall_us_;
++        }
++        if (bp <= 0 || bw < params_.baseline_min_wall_us) {
++            return false;
++        }
++        baseline_passes_  = bp;
++        baseline_wall_us_ = bw;
++        baseline_avg_us_  = bw / (double) bp;
++        return true;
++    }
++
++    bool                       enabled_            = false;
++    moe_cpu_pool_oracle_state  state_              = MOE_CPU_ORACLE_DISABLED;
++    moe_cpu_pool_oracle_params params_{};
++    int                        max_decode_rows_    = 4;
++    double                     cpu_bench_gbs_      = 0.0;
++    double                     link_gbs_           = 0.0;
++    double                     cand_pcie_frac_     = 0.25;
++    uint32_t                   cand_q16_           = 16384u;
++    uint32_t                   live_pcie_q16_      = 65536u;
++    bool                       backoff_tried_      = false;
++    bool                       drift_retry_used_   = false;
++
++    bool                       has_last_decode_ts_ = false;
++    int64_t                    last_decode_ns_     = 0;
++
++    int64_t                    warmup_passes_      = 0;
++    double                     warmup_wall_us_     = 0.0;
++    int                        abba_block_         = 0;
++    bool                       in_discard_         = false;
++    int64_t                    discard_passes_     = 0;
++    double                     discard_wall_us_    = 0.0;
++    int64_t                    block_passes_       = 0;
++    double                     block_wall_us_      = 0.0;
++    int64_t                    a_passes_           = 0;
++    double                     a_wall_us_          = 0.0;
++    int64_t                    a1_passes_          = 0;
++    double                     a1_wall_us_         = 0.0;
++    int64_t                    a2_passes_          = 0;
++    double                     a2_wall_us_         = 0.0;
++    int64_t                    b_passes_           = 0;
++    double                     b_wall_us_          = 0.0;
++
++    int64_t                    steady_passes_      = 0;
++    double                     steady_wall_us_     = 0.0;
++    int64_t                    cur_win_passes_     = 0;
++    double                     cur_win_wall_us_    = 0.0;
++    int64_t                    prev_win_passes_    = 0;
++    double                     prev_win_wall_us_   = 0.0;
++    int64_t                    baseline_passes_    = 0;
++    double                     baseline_wall_us_   = 0.0;
++    double                     baseline_avg_us_    = 0.0;
++
++    int64_t                    reprobe_passes_     = 0;
++    double                     reprobe_wall_us_    = 0.0;
++
++    double                     last_avg_gpu_us_    = 0.0;
++    double                     last_avg_cpu_us_    = 0.0;
++    int                        decisions_          = 0;
++    int                        reprobes_           = 0;
++};
+diff --git a/ggml/src/ggml-cuda/moe-cpu-pool.cu b/ggml/src/ggml-cuda/moe-cpu-pool.cu
+index a7ccbfceb..d300cfe87 100644
+--- a/ggml/src/ggml-cuda/moe-cpu-pool.cu
++++ b/ggml/src/ggml-cuda/moe-cpu-pool.cu
+@@ -68,14 +68,15 @@ struct alignas(64) moe_cpu_doorbell_page {
+     uint32_t dev_id;
+     uint32_t _pad0[8];
+ 
+-    // Cache line 1 (64 B): Host/GPU completion, abort & fail-closed fault header
++    // Cache line 1 (64 B): Host/GPU completion, abort, live pcie_q16 & fail-closed fault header
+     uint32_t done_seq;
+     uint32_t abort_flag;
+     uint32_t failed_flag;
+     uint32_t status;
+     uint32_t gpu_timeouts;
+     uint32_t gpu_overflows;
+-    uint32_t _pad1[10];
++    uint32_t live_pcie_q16;
++    uint32_t _pad1[9];
+ 
+     // Job descriptors (512 B)
+     moe_cpu_doorbell_job jobs[MOE_CPU_POOL_MAX_JOBS];
+@@ -543,20 +544,25 @@ struct moe_cpu_dev_state {
+     moe_cpu_doorbell_page *                page_host = nullptr;
+     moe_cpu_doorbell_page *                page_dev  = nullptr;
+     std::atomic<moe_cpu_doorbell_page *>   page_host_atomic{nullptr};
++    std::atomic<moe_cpu_doorbell_page *>   page_dev_atomic{nullptr};
+ 
+     std::atomic<bool>       active{false};
++    std::atomic<bool>       oracle_active{false};
+     std::atomic<bool>       dormant_pending{false};
+     std::atomic<bool>       standdown_pending{false};
+     std::atomic<bool>       dormant_logged{false};
+     std::atomic<bool>       fault_logged{false};
+     std::atomic<bool>       dispatcher_stop{false};
+     std::atomic<bool>       dispatcher_started{false};
++    std::atomic<bool>       dispatcher_sleeping{false};
+     std::atomic<int>        active_passes{0};
+     std::atomic<int64_t>    hot_until_ns{0};
+     std::atomic<uint64_t>   wake_epoch{0};
++    std::atomic<uint32_t>   live_pcie_q16_shadow{65536u};
+ 
+-    uint32_t                last_seen_seq = 0u;
+-    moe_cpu_pool_calibrator calibrator;
++    uint32_t                       last_seen_seq = 0u;
++    moe_cpu_pool_calibrator        calibrator;
++    moe_cpu_pool_wallstep_oracle   oracle;
+ 
+     std::vector<moe_cpu_op_desc> ops;
+ 
+@@ -570,6 +576,10 @@ struct moe_cpu_dev_state {
+     std::atomic<int64_t>    stat_gpu_overflows{0};
+     std::atomic<int64_t>    stat_route_hits{0};
+     std::atomic<int64_t>    stat_route_accesses{0};
++    std::mutex              recent_route_mu;
++    int64_t                 recent_route_hits{0};
++    int64_t                 recent_route_accesses{0};
++    double                  last_recent_hit_rate{-1.0};
+     std::atomic<int64_t>    stat_l2_reads{0};
+     std::atomic<int64_t>    stat_host_reads{0};
+ };
+@@ -591,12 +601,25 @@ static std::atomic<int> g_active_dev_count{0};
+ static std::mutex       g_init_mu;
+ static bool             g_atexit_registered = false;
+ 
++static constexpr int64_t kHotWindowMs = 50;
++
++struct cpu_oracle_bench_cache_entry {
++    moe_cpu_qtype qtype   = MOE_CPU_QTYPE_UNSUPPORTED;
++    int           threads = 0;
++    int           ncols   = 0;
++    double        gbs     = 0.0;
++};
++static std::vector<cpu_oracle_bench_cache_entry> & g_bench_cache_ref() {
++    static std::vector<cpu_oracle_bench_cache_entry> * p = new std::vector<cpu_oracle_bench_cache_entry>();
++    return *p;
++}
++
+ static inline int64_t steady_now_ns() noexcept {
+     return std::chrono::duration_cast<std::chrono::nanoseconds>(
+             std::chrono::steady_clock::now().time_since_epoch()).count();
+ }
+ 
+-static inline void extend_hot_window(moe_cpu_dev_state & st, int64_t ms = 5) noexcept {
++static inline void extend_hot_window(moe_cpu_dev_state & st, int64_t ms = kHotWindowMs) noexcept {
+     const int64_t deadline = steady_now_ns() + ms * 1000000LL;
+     int64_t cur = st.hot_until_ns.load(std::memory_order_relaxed);
+     while (cur < deadline &&
+@@ -605,10 +628,33 @@ static inline void extend_hot_window(moe_cpu_dev_state & st, int64_t ms = 5) noe
+     }
+ }
+ 
++// Dekker seq_cst lock-free fast-path wakeup: eliminates both the lost-wakeup race on wake_cv
++// and the 5 ms OS sleep jitter during active decode bursts.
++static inline void notify_dispatcher_hot(moe_cpu_dev_state & st, int64_t hot_ms = kHotWindowMs) noexcept {
++    extend_hot_window(st, hot_ms);
++    st.wake_epoch.fetch_add(1u, std::memory_order_seq_cst);
++    if (st.dispatcher_sleeping.load(std::memory_order_seq_cst)) {
++        std::lock_guard<std::mutex> lk(st.mu);
++        st.wake_cv.notify_one();
++    }
++}
++
++static inline void store_live_pcie_q16(moe_cpu_dev_state & st, uint32_t q16) noexcept {
++    const uint32_t clamped = q16 >= 65536u ? 65536u : q16;
++    st.live_pcie_q16_shadow.store(clamped, std::memory_order_release);
++    moe_cpu_doorbell_page * page = st.page_host_atomic.load(std::memory_order_acquire);
++    if (page != nullptr) {
++        std::atomic_thread_fence(std::memory_order_release);
++        __atomic_store_n(&page->live_pcie_q16, clamped, __ATOMIC_RELEASE);
++    }
++}
++
+ static void deactivate_device_atomic(moe_cpu_dev_state & st) noexcept {
+     st.hot_until_ns.store(0, std::memory_order_release);
+     st.dormant_pending.store(false, std::memory_order_release);
+     st.standdown_pending.store(false, std::memory_order_release);
++    st.oracle_active.store(false, std::memory_order_release);
++    store_live_pcie_q16(st, 65536u);
+     if (st.active.exchange(false, std::memory_order_acq_rel)) {
+         // Strictly 1-to-1 paired with `if (!st.active.exchange(true)) fetch_add(1)`;
+         // never issue a separate store(0) clamp that could clobber a concurrent arm.
+@@ -643,6 +689,7 @@ static void win32_atexit_abort_only() noexcept {
+         st.wake_epoch.fetch_add(1u, std::memory_order_release);
+         moe_cpu_doorbell_page * page = st.page_host_atomic.load(std::memory_order_acquire);
+         if (page != nullptr) {
++            __atomic_store_n(&page->live_pcie_q16, 65536u, __ATOMIC_RELEASE);
+             __atomic_store_n(&page->abort_flag, 1u, __ATOMIC_RELEASE);
+         }
+     }
+@@ -820,6 +867,8 @@ static void execute_doorbell_request(int dev, moe_cpu_dev_state & st, uint32_t s
+     st.stat_host_reads.fetch_add(host_reads, std::memory_order_relaxed);
+ 
+     // Update online pcie_frac calibrator with actual token count (active_rows).
++    // When the AUTO wall-step oracle is active, it is the single authority for live_pcie_q16 and
++    // DMA-only stand-down; calibrator only refines cand_pcie_frac while in STEADY_ACTIVE.
+     bool dma_won_standdown = false;
+     if (n_tasks > 0 && expert_bytes > 0) {
+         std::lock_guard<std::mutex> lk(st.mu);
+@@ -827,6 +876,7 @@ static void execute_doorbell_request(int dev, moe_cpu_dev_state & st, uint32_t s
+             const double live_gbs = (double) ggml_cuda_device_h2d_gbps(dev);
+             if (live_gbs > 0.0) {
+                 st.calibrator.set_link_gbs(live_gbs);
++                st.oracle.set_link_gbs(live_gbs);
+             }
+         }
+         const double next = st.calibrator.observe((double) (us > 0 ? us : 1),
+@@ -834,11 +884,23 @@ static void execute_doorbell_request(int dev, moe_cpu_dev_state & st, uint32_t s
+                                                   n_tasks,
+                                                   active_rows);
+         if (next >= 0.0) {
+-            st.stat_pcie_updates.fetch_add(1, std::memory_order_relaxed);
+-            dma_won_standdown = st.calibrator.dma_won();
+-            GGML_LOG_INFO("moe_cpu_pool: dev %d calibrated pcie_frac=%.2f (cpu=%.1f GB/s, link=%.1f GB/s%s)\n",
+-                          dev, next, st.calibrator.last_cpu_gbs(), st.calibrator.link_gbs(),
+-                          dma_won_standdown ? ", DMA-only -> deferring stand-down to pass end" : "");
++            if (st.oracle.enabled()) {
++                if (st.oracle.state() == MOE_CPU_ORACLE_STEADY_ACTIVE &&
++                    st.oracle.set_cand_pcie_frac(next)) {
++                    store_live_pcie_q16(st, st.oracle.live_pcie_q16());
++                    st.stat_pcie_updates.fetch_add(1, std::memory_order_relaxed);
++                    GGML_LOG_INFO("moe_cpu_pool: dev %d refined steady pcie_frac=%.2f (cpu=%.1f GB/s, link=%.1f GB/s)\n",
++                                  dev, st.oracle.cand_pcie_frac(),
++                                  st.calibrator.last_cpu_gbs(), st.calibrator.link_gbs());
++                }
++            } else {
++                st.stat_pcie_updates.fetch_add(1, std::memory_order_relaxed);
++                dma_won_standdown = st.calibrator.dma_won();
++                store_live_pcie_q16(st, moe_cpu_pool_pcie_frac_to_q16(next));
++                GGML_LOG_INFO("moe_cpu_pool: dev %d calibrated pcie_frac=%.2f (cpu=%.1f GB/s, link=%.1f GB/s%s)\n",
++                              dev, next, st.calibrator.last_cpu_gbs(), st.calibrator.link_gbs(),
++                              dma_won_standdown ? ", DMA-only -> deferring stand-down to pass end" : "");
++            }
+         }
+     }
+     if (dma_won_standdown) {
+@@ -854,8 +916,9 @@ static void execute_doorbell_request(int dev, moe_cpu_dev_state & st, uint32_t s
+         st.active.load(std::memory_order_acquire) &&
+         !st.dormant_pending.load(std::memory_order_acquire) &&
+         !st.standdown_pending.load(std::memory_order_acquire) &&
++        st.live_pcie_q16_shadow.load(std::memory_order_acquire) < 65536u &&
+         !check_device_faulted_atomic(st, dev)) {
+-        extend_hot_window(st, 5);
++        extend_hot_window(st, kHotWindowMs);
+     }
+ }
+ 
+@@ -868,10 +931,12 @@ static void dispatcher_loop(int dev) {
+         moe_cpu_doorbell_page * page = st.page_host;
+         if (page == nullptr) {
+             std::unique_lock<std::mutex> lk(st.mu);
++            st.dispatcher_sleeping.store(true, std::memory_order_seq_cst);
+             st.wake_cv.wait(lk, [&]() {
+                 return st.dispatcher_stop.load(std::memory_order_acquire) ||
+                        st.active_passes.load(std::memory_order_acquire) > 0;
+             });
++            st.dispatcher_sleeping.store(false, std::memory_order_seq_cst);
+             continue;
+         }
+ 
+@@ -885,7 +950,7 @@ static void dispatcher_loop(int dev) {
+         const bool hot = st.active_passes.load(std::memory_order_acquire) > 0 ||
+                          steady_now_ns() < st.hot_until_ns.load(std::memory_order_acquire);
+         if (hot) {
+-            // Active graph pass or hot decode window: brief low-latency poll then yield.
++            // Active graph pass or 50 ms hot decode window: low-latency poll then yield (zero 5 ms sleep).
+             bool got = false;
+             for (int s = 0; s < 512; ++s) {
+                 host_cpu_pause();
+@@ -904,16 +969,21 @@ static void dispatcher_loop(int dev) {
+                 std::this_thread::yield();
+             }
+         } else {
+-            // Idle between turns: park on condition variable (0% CPU).
++            // Idle between turns: Dekker seq_cst parking protocol (0% CPU, zero lost wakeups).
+             const uint64_t seen_wake = st.wake_epoch.load(std::memory_order_acquire);
+             std::unique_lock<std::mutex> lk(st.mu);
+-            st.wake_cv.wait_for(lk, std::chrono::milliseconds(5), [&]() {
++            st.dispatcher_sleeping.store(true, std::memory_order_seq_cst);
++            auto wake_pred = [&]() {
+                 return st.dispatcher_stop.load(std::memory_order_acquire) ||
+                        st.active_passes.load(std::memory_order_acquire) > 0 ||
+                        steady_now_ns() < st.hot_until_ns.load(std::memory_order_acquire) ||
+-                       st.wake_epoch.load(std::memory_order_acquire) != seen_wake ||
++                       st.wake_epoch.load(std::memory_order_seq_cst) != seen_wake ||
+                        __atomic_load_n(&page->req_seq, __ATOMIC_ACQUIRE) != st.last_seen_seq;
+-            });
++            };
++            if (!wake_pred()) {
++                st.wake_cv.wait_for(lk, std::chrono::milliseconds(5), wake_pred);
++            }
++            st.dispatcher_sleeping.store(false, std::memory_order_seq_cst);
+         }
+     }
+ }
+@@ -945,10 +1015,13 @@ static bool ensure_device_ready_locked(int dev, moe_cpu_dev_state & st, int work
+             if (had_dev) { (void) cudaSetDevice(prev_dev); }
+             return false;
+         }
+-        st.page_host     = (moe_cpu_doorbell_page *) h;
+-        st.page_dev      = (moe_cpu_doorbell_page *) d;
+-        st.page_host->dev_id = (uint32_t) dev;
++        st.page_host               = (moe_cpu_doorbell_page *) h;
++        st.page_dev                = (moe_cpu_doorbell_page *) d;
++        st.page_host->dev_id       = (uint32_t) dev;
++        st.page_host->live_pcie_q16 = 65536u;
++        st.live_pcie_q16_shadow.store(65536u, std::memory_order_release);
+         st.page_host_atomic.store(st.page_host, std::memory_order_release);
++        st.page_dev_atomic.store(st.page_dev, std::memory_order_release);
+         st.last_seen_seq = 0u;
+     }
+ 
+@@ -1003,25 +1076,28 @@ static void release_and_teardown_device(int dev) {
+     {
+         std::lock_guard<std::mutex> lk(st.mu);
+         was_active = st.active.exchange(false, std::memory_order_acq_rel);
++        st.oracle_active.store(false, std::memory_order_release);
+         st.dormant_pending.store(false, std::memory_order_release);
+         st.standdown_pending.store(false, std::memory_order_release);
+         st.active_passes.store(0, std::memory_order_release);
+         st.hot_until_ns.store(0, std::memory_order_release);
++        st.live_pcie_q16_shadow.store(65536u, std::memory_order_release);
+ 
+         // Release any in-flight GPU wait kernel via abort_flag (NEVER bump done_seq).
+         if (st.page_host != nullptr) {
++            __atomic_store_n(&st.page_host->live_pcie_q16, 65536u, __ATOMIC_RELEASE);
+             __atomic_store_n(&st.page_host->abort_flag, 1u, __ATOMIC_RELEASE);
+             st.stat_gpu_timeouts.fetch_add((int64_t) st.page_host->gpu_timeouts, std::memory_order_relaxed);
+             st.stat_gpu_overflows.fetch_add((int64_t) st.page_host->gpu_overflows, std::memory_order_relaxed);
+         }
+ 
+-        st.dispatcher_stop.store(true, std::memory_order_release);
+-        st.wake_epoch.fetch_add(1u, std::memory_order_release);
++        st.dispatcher_stop.store(true, std::memory_order_seq_cst);
++        st.wake_epoch.fetch_add(1u, std::memory_order_seq_cst);
+         if (st.dispatcher_started.exchange(false, std::memory_order_acq_rel)) {
+             to_join = std::move(st.dispatcher);
+         }
++        st.wake_cv.notify_all();
+     }
+-    st.wake_cv.notify_all();
+ 
+     if (to_join.joinable()) {
+         to_join.join();
+@@ -1031,10 +1107,13 @@ static void release_and_teardown_device(int dev) {
+         std::lock_guard<std::mutex> lk(st.mu);
+         page_to_free = st.page_host;
+         st.page_host_atomic.store(nullptr, std::memory_order_release);
++        st.page_dev_atomic.store(nullptr, std::memory_order_release);
+         st.page_host = nullptr;
+         st.page_dev  = nullptr;
+         st.ops.clear();
+         st.calibrator.reset();
++        st.oracle.reset();
++        st.dispatcher_sleeping.store(false, std::memory_order_release);
+         st.last_seen_seq = 0u;
+         st.fault_logged.store(false, std::memory_order_relaxed);
+         st.dormant_logged.store(false, std::memory_order_relaxed);
+@@ -1049,6 +1128,12 @@ static void release_and_teardown_device(int dev) {
+         st.stat_gpu_overflows.store(0, std::memory_order_relaxed);
+         st.stat_route_hits.store(0, std::memory_order_relaxed);
+         st.stat_route_accesses.store(0, std::memory_order_relaxed);
++        {
++            std::lock_guard<std::mutex> rlk(st.recent_route_mu);
++            st.recent_route_hits     = 0;
++            st.recent_route_accesses = 0;
++            st.last_recent_hit_rate  = -1.0;
++        }
+         st.stat_l2_reads.store(0, std::memory_order_relaxed);
+         st.stat_host_reads.store(0, std::memory_order_relaxed);
+     }
+@@ -1123,11 +1208,46 @@ double moe_cpu_pool_get_pcie_frac(int device) {
+     if (!moe_cpu_pool_device_active(device)) {
+         return 1.0;
+     }
+-    std::lock_guard<std::mutex> lk(st.mu);
+-    if (!st.calibrator.enabled()) {
++    const uint32_t q16 = st.live_pcie_q16_shadow.load(std::memory_order_acquire);
++    if (q16 >= 65536u) {
+         return 1.0;
+     }
+-    return st.calibrator.current_pcie_frac();
++    return (double) q16 / 65536.0;
++}
++
++const uint32_t * moe_cpu_pool_pcie_q16_dev_ptr(int device) {
++    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
++        return nullptr;
++    }
++    if (!moe_cpu_pool_device_active(device)) {
++        return nullptr;
++    }
++    moe_cpu_doorbell_page * page_dev = g_devs_ptr()[device].page_dev_atomic.load(std::memory_order_acquire);
++    return page_dev != nullptr ? &page_dev->live_pcie_q16 : nullptr;
++}
++
++static constexpr int64_t kRecentHitWindowMinSamples = 2048;
++static constexpr int64_t kRecentHitWindowRollAt     = 4096;
++
++static double get_recent_hit_rate(moe_cpu_dev_state & st) noexcept {
++    double recent_rate = -1.0;
++    {
++        std::lock_guard<std::mutex> rlk(st.recent_route_mu);
++        if (st.recent_route_accesses >= kRecentHitWindowMinSamples) {
++            recent_rate = (double) st.recent_route_hits / (double) st.recent_route_accesses;
++        } else if (st.last_recent_hit_rate >= 0.0) {
++            recent_rate = st.last_recent_hit_rate;
++        }
++    }
++    if (recent_rate >= 0.0) {
++        return moe_cpu_pool_clamp01(recent_rate);
++    }
++    const int64_t acc = st.stat_route_accesses.load(std::memory_order_relaxed);
++    if (acc >= kRecentHitWindowMinSamples) {
++        const int64_t hits = st.stat_route_hits.load(std::memory_order_relaxed);
++        return moe_cpu_pool_clamp01((double) hits / (double) acc);
++    }
++    return -1.0;
+ }
+ 
+ bool moe_cpu_pool_observe_routing_hits(int device, int64_t vram_hits, int64_t total_accesses) {
+@@ -1141,6 +1261,17 @@ bool moe_cpu_pool_observe_routing_hits(int device, int64_t vram_hits, int64_t to
+     if (total_accesses > 0) {
+         const int64_t hits = st.stat_route_hits.fetch_add(vram_hits, std::memory_order_relaxed) + vram_hits;
+         const int64_t acc  = st.stat_route_accesses.fetch_add(total_accesses, std::memory_order_relaxed) + total_accesses;
++        {
++            std::lock_guard<std::mutex> rlk(st.recent_route_mu);
++            st.recent_route_hits     += vram_hits;
++            st.recent_route_accesses += total_accesses;
++            if (st.recent_route_accesses >= kRecentHitWindowRollAt) {
++                st.last_recent_hit_rate = moe_cpu_pool_clamp01(
++                        (double) st.recent_route_hits / (double) st.recent_route_accesses);
++                st.recent_route_hits     = 0;
++                st.recent_route_accesses = 0;
++            }
++        }
+ 
+         const moe_cpu_pool_config & cfg = get_env_config();
+         const moe_cpu_pool_thresholds thr{};
+@@ -1180,7 +1311,8 @@ bool moe_cpu_pool_configure_device(
+         int64_t   commit_headroom_bytes,
+         bool      discrete_gpu,
+         bool      gtt_arena,
+-        ggml_type sample_qtype) {
++        ggml_type sample_qtype,
++        int       sample_ncols_x) {
+     if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+         return false;
+     }
+@@ -1197,22 +1329,73 @@ bool moe_cpu_pool_configure_device(
+     in.gtt_arena             = gtt_arena;
+     in.qtype                 = moe_cpu_pool_qtype_from_ggml(sample_qtype);
+ 
+-    const moe_cpu_pool_activation_plan plan = moe_cpu_pool_plan_activation(in);
++    moe_cpu_pool_activation_plan plan = moe_cpu_pool_plan_activation(in);
+     moe_cpu_dev_state & st = g_devs_ptr()[device];
+ 
+     if (plan.dormant || !plan.enabled) {
+-        // Stay completely dormant: zero threads created, zero mapped pages allocated.
++        // Stay completely dormant: zero threads created, zero micro-bench, zero mapped pages allocated.
+         deactivate_device_atomic(st);
+         return false;
+     }
+ 
++    // Run startup pure-CPU micro-bench once per (qtype, worker_threads, ncols) when self_calibrate is on.
++    double bench_gbs = 0.0;
++    if (plan.self_calibrate) {
++        const int bench_cols = (sample_ncols_x >= 256)
++            ? std::min(8192, (sample_ncols_x / 256) * 256)
++            : 2048;
++        bool found_cached = false;
++        {
++            std::lock_guard<std::mutex> ilk(g_init_mu);
++            for (const auto & e : g_bench_cache_ref()) {
++                if (e.qtype == in.qtype && e.threads == plan.worker_threads && e.ncols == bench_cols) {
++                    bench_gbs    = e.gbs;
++                    found_cached = true;
++                    break;
++                }
++            }
++        }
++        if (!found_cached) {
++            g_worker_pool_ref().configure_threads(plan.worker_threads);
++            bench_gbs = moe_cpu_pool_micro_bench_gbs<moe_cpu_gemv_task>(
++                    g_worker_pool_ref(), in.qtype, bench_cols, use_avx2_runtime(),
++                    moe_cpu_row_bytes_for_qtype);
++            if (bench_gbs > 0.0) {
++                std::lock_guard<std::mutex> ilk(g_init_mu);
++                g_bench_cache_ref().push_back({ in.qtype, plan.worker_threads, bench_cols, bench_gbs });
++            }
++        }
++        if (bench_gbs > 0.0) {
++            in.cpu_bench_gbs = bench_gbs;
++            plan             = moe_cpu_pool_plan_activation(in);
++        }
++    }
++
++    const bool use_oracle = (cfg.mode == MOE_CPU_POOL_AUTO && !cfg.pcie_frac_explicit);
++
+     std::lock_guard<std::mutex> lk(st.mu);
+     if (!ensure_device_ready_locked(device, st, plan.worker_threads)) {
+         GGML_LOG_WARN("moe_cpu_pool: dev %d failed to allocate <64 KiB mapped doorbell page; staying dormant\n",
+                       device);
+         return false;
+     }
+-    st.calibrator.configure(plan, link_gbs, cfg.mode == MOE_CPU_POOL_FORCE);
++
++    const bool was_active = st.active.load(std::memory_order_acquire);
++    if (!was_active) {
++        // When the AUTO wall-step oracle is active, calibrator runs with force_cpu_on=true so
++        // only the wall-step oracle decides DMA-only stand-down (single authority).
++        st.calibrator.configure(plan, link_gbs, /*force_cpu_on=*/(cfg.mode == MOE_CPU_POOL_FORCE || use_oracle));
++        st.oracle.configure(use_oracle, plan.initial_pcie_frac, in.thr.batch_dma_max_rows, bench_gbs, link_gbs);
++        st.oracle_active.store(use_oracle, std::memory_order_release);
++        const uint32_t init_q16 = use_oracle
++            ? st.oracle.live_pcie_q16()
++            : moe_cpu_pool_pcie_frac_to_q16(plan.initial_pcie_frac);
++        store_live_pcie_q16(st, init_q16);
++    } else if (link_gbs > 0.0) {
++        st.calibrator.set_link_gbs(link_gbs);
++        st.oracle.set_link_gbs(link_gbs);
++    }
++
+     st.fault_logged.store(false, std::memory_order_relaxed);
+     st.dormant_logged.store(false, std::memory_order_relaxed);
+     st.dormant_pending.store(false, std::memory_order_release);
+@@ -1223,15 +1406,20 @@ bool moe_cpu_pool_configure_device(
+     }
+     if (!st.active.exchange(true, std::memory_order_acq_rel)) {
+         g_active_dev_count.fetch_add(1, std::memory_order_acq_rel);
++        const double init_frac = use_oracle ? st.oracle.cand_pcie_frac() : plan.initial_pcie_frac;
++        if (plan.self_calibrate && bench_gbs > 0.0) {
++            GGML_LOG_INFO("moe_cpu_pool: dev %d cpu_bench=%.1f GB/s (qtype=%d, threads=%d, link=%.1f GB/s) -> init pcie_frac=%.2f\n",
++                          device, bench_gbs, (int) in.qtype, plan.worker_threads, link_gbs, init_frac);
++        }
+         GGML_LOG_INFO("moe_cpu_pool: dev %d armed (%s, threads=%d, pcie_frac=%.2f, l2_only=%s, avx2=%s, doorbell=%zu B)\n",
+-                      device, plan.reason, plan.worker_threads, plan.initial_pcie_frac,
++                      device, plan.reason, plan.worker_threads, init_frac,
+                       cfg.l2_only ? "on" : "off", use_avx2_runtime() ? "yes" : "scalar",
+                       sizeof(moe_cpu_doorbell_page));
+     }
+     return true;
+ }
+ 
+-void moe_cpu_pool_pass_begin(int device, void * stream) {
++void moe_cpu_pool_pass_begin(int device, void * stream, int pass_mmi_ntok) {
+     (void) stream;
+     if (!moe_cpu_pool_any_active() || device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+         return;
+@@ -1240,10 +1428,50 @@ void moe_cpu_pool_pass_begin(int device, void * stream) {
+     if (!st.active.load(std::memory_order_acquire) || check_device_faulted_atomic(st, device)) {
+         return;
+     }
+-    extend_hot_window(st, 5);
+-    st.active_passes.fetch_add(1, std::memory_order_acq_rel);
+-    st.wake_epoch.fetch_add(1u, std::memory_order_release);
+-    st.wake_cv.notify_one();
++
++    if (st.oracle_active.load(std::memory_order_acquire)) {
++        const int64_t now_ns = steady_now_ns();
++        const double  r_rate = get_recent_hit_rate(st);
++        moe_cpu_pool_oracle_decision dec{};
++        {
++            std::lock_guard<std::mutex> lk(st.mu);
++            if (st.oracle.enabled()) {
++                dec = st.oracle.observe_pass(now_ns, pass_mmi_ntok, r_rate);
++                if (dec.changed) {
++                    store_live_pcie_q16(st, dec.live_pcie_q16);
++                    st.stat_pcie_updates.fetch_add(1, std::memory_order_relaxed);
++                }
++            }
++        }
++        if (dec.high_hit_standdown) {
++            GGML_LOG_INFO("moe_cpu_pool: dev %d oracle high hit_rate=%.2f%% >= 95%% -> STEADY_DMA_ONLY\n",
++                          device, dec.recent_hit_rate * 100.0);
++        } else if (dec.drift_retry) {
++            GGML_LOG_INFO("moe_cpu_pool: dev %d oracle ABBA warmup-ramp drift: "
++                          "a1=%.3f ms/pass a2=%.3f ms/pass -> retry once\n",
++                          device, dec.avg_a1_us * 1e-3, dec.avg_a2_us * 1e-3);
++        } else if (dec.decided) {
++            const double gpu_ms = dec.avg_gpu_us * 1e-3;
++            const double cpu_ms = dec.avg_cpu_us * 1e-3;
++            const double pct    = (dec.avg_cpu_us > 0.0)
++                ? ((dec.avg_gpu_us / dec.avg_cpu_us - 1.0) * 100.0)
++                : 0.0;
++            const char * outcome = (dec.state == MOE_CPU_ORACLE_STEADY_ACTIVE)
++                ? "STEADY_ACTIVE"
++                : (dec.is_backoff ? "BACKOFF_ABBA" : "STEADY_DMA_ONLY");
++            GGML_LOG_INFO("moe_cpu_pool: dev %d oracle %s wall-step: gpu=%.3f ms/pass (%lld passes) "
++                          "cpu(frac=%.2f)=%.3f ms/pass (%lld passes) (%+.1f%%) -> %s\n",
++                          device, dec.is_reprobe ? "reprobe" : "ABBA",
++                          gpu_ms, (long long) dec.gpu_passes,
++                          dec.cand_pcie_frac, cpu_ms, (long long) dec.cpu_passes,
++                          pct, outcome);
++        }
++    }
++
++    if (st.live_pcie_q16_shadow.load(std::memory_order_acquire) < 65536u) {
++        st.active_passes.fetch_add(1, std::memory_order_acq_rel);
++        notify_dispatcher_hot(st, kHotWindowMs);
++    }
+ }
+ 
+ void moe_cpu_pool_pass_after_graph_launch(int device, void * stream) {
+@@ -1254,11 +1482,11 @@ void moe_cpu_pool_pass_after_graph_launch(int device, void * stream) {
+     if (!st.active.load(std::memory_order_acquire)) {
+         return;
+     }
+-    extend_hot_window(st, 5);
+-    st.wake_epoch.fetch_add(1u, std::memory_order_release);
+-    st.wake_cv.notify_one();
+-    if (stream != nullptr) {
+-        wddm_flush_stream((cudaStream_t) stream);
++    if (st.live_pcie_q16_shadow.load(std::memory_order_acquire) < 65536u) {
++        notify_dispatcher_hot(st, kHotWindowMs);
++        if (stream != nullptr) {
++            wddm_flush_stream((cudaStream_t) stream);
++        }
+     }
+ }
+ 
+@@ -1452,11 +1680,9 @@ moe_cpu_pool_launch_ctx moe_cpu_pool_publish(
+             nrows_x,
+             (uint32_t) max_jobs);
+ 
+-    if (!capturing) {
++    if (!capturing && st.live_pcie_q16_shadow.load(std::memory_order_acquire) < 65536u) {
+         // Keep dispatcher hot and flush WDDM user-mode command buffer immediately (Pitfall P12).
+-        extend_hot_window(st, 5);
+-        st.wake_epoch.fetch_add(1u, std::memory_order_release);
+-        st.wake_cv.notify_one();
++        notify_dispatcher_hot(st, kHotWindowMs);
+         wddm_flush_stream(s);
+     }
+ 
+diff --git a/ggml/src/ggml-cuda/moe-cpu-pool.h b/ggml/src/ggml-cuda/moe-cpu-pool.h
+index a07168afe..6639dbac1 100644
+--- a/ggml/src/ggml-cuda/moe-cpu-pool.h
++++ b/ggml/src/ggml-cuda/moe-cpu-pool.h
+@@ -84,6 +84,11 @@ bool moe_cpu_pool_device_faulted(int device);
+ // Current dynamic pcie_frac [0.0, 1.0] for `device` (returns 1.0 if dormant/inactive).
+ double moe_cpu_pool_get_pcie_frac(int device);
+ 
++// Device-visible mapped pointer to live_pcie_q16 ([0..65536]) in the <64 KiB doorbell page
++// when `device` is armed & active, or nullptr otherwise. Allows captured HIP/CUDA graphs to
++// switch dynamically between CPU+GPU and DMA-only (65536u) with zero graph recapture.
++const uint32_t * moe_cpu_pool_pcie_q16_dev_ptr(int device);
++
+ // Evaluate activation policy for `device` after arena sizing or residency change.
+ // Never spawns threads or allocates mapped memory when dormant (e.g. 100%-VRAM / hit_rate >= 99%).
+ bool moe_cpu_pool_configure_device(
+@@ -96,11 +101,12 @@ bool moe_cpu_pool_configure_device(
+         int64_t   commit_headroom_bytes,
+         bool      discrete_gpu,
+         bool      gtt_arena,
+-        ggml_type sample_qtype);
++        ggml_type sample_qtype,
++        int       sample_ncols_x = 0);
+ 
+ // Graph-pass lifecycle hooks (called by moe_cache_pass_guard in ggml-cuda.cu).
+ // Lock-free single atomic load no-op when dormant.
+-void moe_cpu_pool_pass_begin(int device, void * stream);
++void moe_cpu_pool_pass_begin(int device, void * stream, int pass_mmi_ntok = 0);
+ void moe_cpu_pool_pass_after_graph_launch(int device, void * stream);
+ void moe_cpu_pool_pass_end(int device, void * stream);
+ 
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
+index d25013cdc..6fda3f52f 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.cu
++++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
+@@ -12509,6 +12509,7 @@ void alloc_all_locked() {
+             int64_t   tot_s = 0;
+             int64_t   tot_e = 0;
+             ggml_type sample_qt = GGML_TYPE_COUNT;
++            int       sample_ncols_x = 0;
+             for (const table_t & t : g_tables) {
+                 if (t.device != d || t.n_experts <= 0) {
+                     continue;
+@@ -12522,6 +12523,9 @@ void alloc_all_locked() {
+                         if (sample_qt == GGML_TYPE_COUNT) {
+                             sample_qt = t.wtype;
+                         }
++                        if (sample_ncols_x == 0 && t.ne0 > 0) {
++                            sample_ncols_x = (int) t.ne0;
++                        }
+                     }
+                 }
+             }
+@@ -12537,7 +12541,7 @@ void alloc_all_locked() {
+             }
+             const bool armed = moe_cpu_pool_configure_device(
+                     d, n_ovf, res_frac, /*runtime_hit_rate=*/res_frac, /*runtime_accesses=*/0,
+-                    link_gbs, commit_avail, discrete, g_gtt_arena, sample_qt);
++                    link_gbs, commit_avail, discrete, g_gtt_arena, sample_qt, sample_ncols_x);
+             if (armed) {
+                 // Pre-allocate cpu_ids_dev (initialized to all -1) once at sizing so HIP-Graph
+                 // capture sees a constant active state and stable device pointer across all replays.
+@@ -12609,6 +12613,20 @@ static bool cpu_pool_partition_table_locked(
+     const int    max_cpu   = cpu_pool_table_max_jobs_locked(t, n_tok);
+     const double pcie_frac = moe_cpu_pool_get_pcie_frac(t.device);
+     if (max_cpu <= 0 || pcie_frac >= 1.0) {
++        int64_t vram_hits = 0;
++        int64_t route_acc = 0;
++        for (int64_t i = 0; i < n; ++i) {
++            const int32_t e = raw_ids[i];
++            if (e >= 0 && e < t.n_experts) {
++                ++route_acc;
++                if (t.expert_slot.find(e) != t.expert_slot.end()) {
++                    ++vram_hits;
++                }
++            }
++        }
++        if (route_acc > 0) {
++            (void) moe_cpu_pool_observe_routing_hits(t.device, vram_hits, route_acc);
++        }
+         return false;
+     }
+     std::vector<int32_t> raw_v((size_t) n, -1);
+@@ -21953,10 +21971,19 @@ struct moe_devremap_jobs {
+     int32_t *       cpu_ids[MOE_DEVREMAP_MAX_JOBS];      // u.cpu_ids_dev when CPU-pool active on u, else nullptr
+     int32_t         vram_slots[MOE_DEVREMAP_MAX_JOBS];   // u.slots
+     int32_t         cpu_max_jobs[MOE_DEVREMAP_MAX_JOBS]; // max_cpu (already halved for non-down GLU pair lanes)
+-    uint32_t        cpu_pcie_q16[MOE_DEVREMAP_MAX_JOBS]; // fixed-point pcie_frac in [0..65536] (0=100% CPU, 65536=0% CPU)
++    uint32_t        cpu_pcie_q16[MOE_DEVREMAP_MAX_JOBS]; // fallback fixed-point pcie_frac in [0..65536]
++    const uint32_t * cpu_pcie_q16_dev;                   // live coherent mapped live_pcie_q16 (nullptr => use cpu_pcie_q16[j])
+     uint8_t         cpu_is_pool[MOE_DEVREMAP_MAX_JOBS];  // 1 when L2 pool-backed (ps = slot - vram_slots), 0 when pinned host master
+ };
+ 
++static __device__ __forceinline__ uint32_t moe_devremap_load_u32_sys(const uint32_t * ptr) {
++#if defined(GGML_USE_HIP)
++    return __hip_atomic_load(const_cast<uint32_t *>(ptr), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
++#else
++    return atomicAdd(const_cast<uint32_t *>(ptr), 0u);
++#endif
++}
++
+ static __device__ __forceinline__ int moe_devremap_target_cpu_from_q16(int n_cold, int max_cpu, uint32_t pcie_q16) {
+     if (n_cold <= 0 || max_cpu <= 0 || pcie_q16 >= 65536u) {
+         return 0;
+@@ -22023,9 +22050,13 @@ static __global__ void moe_cache_remap_kernel(const int32_t * __restrict__ ids,
+     if (do_cpu) {
+         __syncthreads();
+         if (threadIdx.x == 0) {
+-            const int32_t vram_slots = jobs.vram_slots[j];
+-            const bool    clean      = (s_flags & (MOE_DEVREMAP_MISS_BIT | MOE_DEVREMAP_BAD_BIT)) == 0;
+-            if (clean) {
++            const int32_t  vram_slots = jobs.vram_slots[j];
++            const bool     clean      = (s_flags & (MOE_DEVREMAP_MISS_BIT | MOE_DEVREMAP_BAD_BIT)) == 0;
++            const uint32_t raw_q16    = (jobs.cpu_pcie_q16_dev != nullptr)
++                ? moe_devremap_load_u32_sys(jobs.cpu_pcie_q16_dev)
++                : jobs.cpu_pcie_q16[j];
++            const uint32_t live_q16   = raw_q16 > 65536u ? 65536u : raw_q16;
++            if (clean && live_q16 < 65536u) {
+                 int n_cold = 0;
+                 for (int k = 0; k < n; ++k) {
+                     if (s_slot[k] >= vram_slots) {
+@@ -22033,7 +22064,7 @@ static __global__ void moe_cache_remap_kernel(const int32_t * __restrict__ ids,
+                     }
+                 }
+                 const int  target_cpu = moe_devremap_target_cpu_from_q16(
+-                        n_cold, jobs.cpu_max_jobs[j], jobs.cpu_pcie_q16[j]);
++                        n_cold, jobs.cpu_max_jobs[j], live_q16);
+                 const bool is_pool = jobs.cpu_is_pool[j] != 0;
+                 int taken = 0;
+                 for (int k = 0; k < n; ++k) {
+@@ -22768,8 +22799,10 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
+     int               job_id[MOE_DEVREMAP_MAX_JOBS];
+     bool              cpu_kernel_wrote[MOE_DEVREMAP_MAX_JOBS] = {};
+     int               n_jobs = 0;
+-    const bool        use_flag = n <= 256;
++    const bool        use_flag        = n <= 256;
+     const bool        devremap_cpu_on = use_flag && moe_cpu_pool_devremap_enabled();
++    const uint32_t *  live_q16_dev    = devremap_cpu_on ? moe_cpu_pool_pcie_q16_dev_ptr(device) : nullptr;
++    jobs.cpu_pcie_q16_dev             = live_q16_dev;
+     const auto add_job = [&](table_t & u, int uid) {
+         const int j = n_jobs;
+         jobs.map[j]          = u.dr_map_dev;
+@@ -22788,7 +22821,7 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
+             if (moe_cpu_pool_qtype_supported(qt)) {
+                 const int    max_cpu   = cpu_pool_table_max_jobs_locked(u, n_tok);
+                 const double pcie_frac = moe_cpu_pool_get_pcie_frac(u.device);
+-                if (max_cpu > 0 && pcie_frac < 1.0) {
++                if (max_cpu > 0 && (live_q16_dev != nullptr || pcie_frac < 1.0)) {
+                     jobs.cpu_ids[j]      = u.cpu_ids_dev;
+                     jobs.vram_slots[j]   = u.slots;
+                     jobs.cpu_max_jobs[j] = max_cpu;
+diff --git a/tests/test-moe-cpu-pool.cpp b/tests/test-moe-cpu-pool.cpp
+index bfed78cd9..1e5d1c91f 100644
+--- a/tests/test-moe-cpu-pool.cpp
++++ b/tests/test-moe-cpu-pool.cpp
+@@ -38,11 +38,13 @@ static_assert(MOE_CPU_POOL_COMPILED_AVX2 == 1,
+ #include <atomic>
+ #include <chrono>
+ #include <cmath>
++#include <condition_variable>
+ #include <cstdint>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+ #include <limits>
++#include <mutex>
+ #include <random>
+ #include <thread>
+ #include <vector>
+@@ -1816,6 +1818,708 @@ static void test_mock_doorbell_and_pool() {
+     std::printf("[PASS] test_mock_doorbell_and_pool (%d iters x 2 mock devices + 2000x hot ring stress + 200x sleep/wake + single-tile fast-path + teardown/restart)\n", kIter);
+ }
+ 
++// =================================================================================================
++// Test 4: Patch 1 - Prefill Exclusion, Wall-Step ABBA Oracle, Micro-Bench & Dekker Wakeup Stress
++// =================================================================================================
++
++static void test_prefill_exclusion_and_unbounded_calib() {
++    moe_cpu_pool_activation_plan plan{};
++    plan.dormant           = false;
++    plan.enabled           = true;
++    plan.self_calibrate    = true;
++    plan.initial_pcie_frac = 0.25;
++    plan.worker_threads    = 12;
++
++    moe_cpu_pool_calibrator cal;
++    cal.configure(plan, /*link_gbs=*/28.0, /*force_cpu_on=*/false);
++
++    // 1. Prefill exclusion: 100 prefill windows (active_rows=512 > 4) must not increment updates_,
++    //    must not disable calibration, and must not trigger dma_won.
++    for (int w = 0; w < 100; ++w) {
++        const double u = cal.observe(/*elapsed_us=*/2000.0, /*expert_bytes=*/8.0e6, /*jobs=*/4, /*active_rows=*/512);
++        CHECK(u < 0.0);
++    }
++    CHECK(cal.updates() == 0);
++    CHECK(cal.calibrating());
++    CHECK(!cal.dma_won());
++    CHECK(cal.enabled());
++    CHECK(std::fabs(cal.current_pcie_frac() - 0.25) < 1e-9);
++
++    // 2. Subsequent decode windows immediately use the untouched first-window budget (12 windows).
++    for (int w = 0; w < 12; ++w) {
++        (void) cal.observe(/*elapsed_us=*/160.0, /*expert_bytes=*/8.0e6, /*jobs=*/4, /*active_rows=*/1);
++    }
++    CHECK(cal.updates() == 1);
++    CHECK(cal.calibrating());
++    CHECK(!cal.dma_won());
++
++    // 3. No permanent freeze at updates_ >= 4: feed 5 more 64-window decode epochs (total 6 updates),
++    //    and verify EMA smoothing + 0.095 hysteresis suppress noisy single-step 0.05 oscillation.
++    for (int ep = 0; ep < 5; ++ep) {
++        for (int w = 0; w < 64; ++w) {
++            const double u = cal.observe(/*elapsed_us=*/160.0, /*expert_bytes=*/8.0e6, /*jobs=*/4, /*active_rows=*/1);
++            CHECK(u < 0.0);  // steady bandwidth -> 0 noisy pcie_frac updates
++        }
++    }
++    CHECK(cal.updates() == 6);
++    CHECK(cal.calibrating());
++    CHECK(!cal.dma_won());
++    CHECK(std::fabs(cal.last_cpu_gbs() - 50.0) < 1e-6);
++
++    // Single noisy slow epoch (20 GB/s) is EMA-smoothed (0.7*50 + 0.3*20 = 41 GB/s) and absorbed by hysteresis.
++    double noisy_u = -1.0;
++    for (int w = 0; w < 64; ++w) {
++        const double u = cal.observe(/*elapsed_us=*/400.0, /*expert_bytes=*/8.0e6, /*jobs=*/4, /*active_rows=*/1);
++        if (u >= 0.0) {
++            noisy_u = u;
++        }
++    }
++    CHECK(cal.updates() == 7);
++    CHECK(std::fabs(cal.last_cpu_gbs() - 41.0) < 1e-6);
++    CHECK(noisy_u < 0.0);
++
++    std::printf("[PASS] test_prefill_exclusion_and_unbounded_calib (100x prefill excluded + 64-win EMA + 0.095 hysteresis)\n");
++}
++
++static void test_wallstep_abba_oracle() {
++    auto step_sim = [](moe_cpu_pool_wallstep_oracle & oracle,
++                       int64_t & now_ns,
++                       double gpu_us,
++                       double cpu_us,
++                       int ntok,
++                       double hit_rate) -> moe_cpu_pool_oracle_decision {
++        const bool is_dma = (oracle.live_pcie_q16() >= 65536u);
++        const double dt_us = is_dma ? gpu_us : cpu_us;
++        now_ns += (int64_t) std::llround(dt_us * 1000.0);
++        return oracle.observe_pass(now_ns, ntok, hit_rate);
++    };
++
++    // Case 1: Single-split CPU wins (A = 33000 us vs B = 23000 us) with interspersed prefill (ntok=512),
++    // non-MoE passes (ntok=0), and turn pauses (800 ms).
++    {
++        moe_cpu_pool_wallstep_oracle oracle;
++        oracle.configure(/*enable=*/true, /*cand_pcie_frac=*/0.25, /*max_decode_rows=*/4);
++        CHECK(oracle.enabled());
++        CHECK(oracle.state() == MOE_CPU_ORACLE_WARMUP);
++        CHECK(oracle.live_pcie_q16() < 65536u);
++
++        int64_t now_ns = 1000000000LL;
++        auto d0 = oracle.observe_pass(now_ns, 1, 0.80);
++        CHECK(!d0.decided);
++
++        int n_decided = 0;
++        for (int step = 0; step < 160 && oracle.state() != MOE_CPU_ORACLE_STEADY_ACTIVE; ++step) {
++            if (step == 3 || step == 19 || step == 41) {
++                now_ns += 250000LL * 1000LL;  // 250 ms prefill
++                const auto dp = oracle.observe_pass(now_ns, 512, 0.80);
++                CHECK(!dp.decided && !dp.changed);
++                now_ns += 120000LL * 1000LL;
++                const auto da = oracle.observe_pass(now_ns, 1, 0.80);
++                CHECK(!da.decided && !da.changed);
++            }
++            if (step == 10 || step == 33) {
++                now_ns += 800000LL * 1000LL;  // 800 ms turn pause
++                const auto do_out = oracle.observe_pass(now_ns, 1, 0.80);
++                CHECK(!do_out.decided && !do_out.changed);
++            }
++            if ((step % 5) == 2) {
++                const auto dnm = oracle.observe_pass(now_ns + 500000LL, 0, 0.80);
++                CHECK(!dnm.decided && !dnm.changed);
++            }
++            const auto dec = step_sim(oracle, now_ns, /*gpu_us=*/33000.0, /*cpu_us=*/23000.0, 1, 0.80);
++            if (dec.decided) {
++                ++n_decided;
++                CHECK(dec.gpu_passes >= 16 && dec.cpu_passes >= 16);
++            }
++        }
++        CHECK(n_decided == 1);
++        CHECK(oracle.state() == MOE_CPU_ORACLE_STEADY_ACTIVE);
++        CHECK(oracle.live_pcie_q16() == moe_cpu_pool_pcie_frac_to_q16(0.25));
++        CHECK(std::fabs(oracle.last_avg_gpu_us() - 33000.0) < 1.0);
++        CHECK(std::fabs(oracle.last_avg_cpu_us() - 23000.0) < 1.0);
++
++        // Candidate refinement in STEADY_ACTIVE updates live_pcie_q16 and clamps to [0.10, 0.90].
++        CHECK(oracle.set_cand_pcie_frac(0.40));
++        CHECK(oracle.live_pcie_q16() == moe_cpu_pool_pcie_frac_to_q16(0.40));
++        CHECK(oracle.set_cand_pcie_frac(0.02));
++        CHECK(std::fabs(oracle.cand_pcie_frac() - 0.10) < 1e-9);
++        CHECK(oracle.set_cand_pcie_frac(0.99));
++        CHECK(std::fabs(oracle.cand_pcie_frac() - 0.90) < 1e-9);
++    }
++
++    // Case 2: GPU/PCIe wins (A = 20000 us vs B = 27000 us) -> initial ABBA triggers 1 backoff ABBA
++    // (cand 0.25 -> 0.65), which also loses -> cleanly stands down to STEADY_DMA_ONLY.
++    {
++        moe_cpu_pool_wallstep_oracle oracle;
++        oracle.configure(/*enable=*/true, /*cand_pcie_frac=*/0.25, /*max_decode_rows=*/4);
++        int64_t now_ns = 1000000000LL;
++        (void) oracle.observe_pass(now_ns, 1, 0.70);
++
++        int n_decided = 0;
++        bool saw_backoff = false;
++        for (int step = 0; step < 280 && oracle.state() != MOE_CPU_ORACLE_STEADY_DMA_ONLY; ++step) {
++            const auto dec = step_sim(oracle, now_ns, /*gpu_us=*/20000.0, /*cpu_us=*/27000.0, 1, 0.70);
++            if (dec.decided) {
++                ++n_decided;
++                CHECK(!dec.is_reprobe);
++                if (dec.is_backoff) {
++                    saw_backoff = true;
++                    CHECK(dec.state == MOE_CPU_ORACLE_PROBE_ABBA);
++                }
++            }
++        }
++        CHECK(saw_backoff);
++        CHECK(n_decided == 2);
++        CHECK(oracle.backoff_tried());
++        CHECK(oracle.state() == MOE_CPU_ORACLE_STEADY_DMA_ONLY);
++        CHECK(oracle.live_pcie_q16() == 65536u);
++    }
++
++    // Case 3: Neutral / within noise (A = 20000 us vs B = 19800 us, +1% < 3% margin) at cand=0.75
++    // (>= 0.70 so no backoff) -> STEADY_DMA_ONLY in 1 ABBA.
++    {
++        moe_cpu_pool_wallstep_oracle oracle;
++        oracle.configure(/*enable=*/true, /*cand_pcie_frac=*/0.75, /*max_decode_rows=*/4);
++        int64_t now_ns = 1000000000LL;
++        (void) oracle.observe_pass(now_ns, 1, 0.85);
++
++        bool saw_decision = false;
++        for (int step = 0; step < 160; ++step) {
++            const auto dec = step_sim(oracle, now_ns, /*gpu_us=*/20000.0, /*cpu_us=*/19800.0, 1, 0.85);
++            if (dec.decided) {
++                saw_decision = true;
++                CHECK(!dec.is_backoff);
++                CHECK(dec.state == MOE_CPU_ORACLE_STEADY_DMA_ONLY);
++                CHECK(dec.live_pcie_q16 == 65536u);
++                break;
++            }
++        }
++        CHECK(saw_decision);
++        CHECK(!oracle.backoff_tried());
++        CHECK(oracle.state() == MOE_CPU_ORACLE_STEADY_DMA_ONLY);
++        CHECK(oracle.live_pcie_q16() == 65536u);
++    }
++
++    // Case 4: Time-windowed periodic re-probe (>= 256 passes && >= 30 s) & hysteresis
++    // (CPU-wins -> GPU-wins stand-down -> weak +2.5% stays DMA-only -> strong >= 5% reactivates cleanly).
++    {
++        moe_cpu_pool_wallstep_oracle oracle;
++        oracle.configure(/*enable=*/true, /*cand_pcie_frac=*/0.25, /*max_decode_rows=*/4);
++        int64_t now_ns = 1000000000LL;
++        (void) oracle.observe_pass(now_ns, 1, 0.80);
++
++        for (int step = 0; step < 160 && oracle.state() != MOE_CPU_ORACLE_STEADY_ACTIVE; ++step) {
++            (void) step_sim(oracle, now_ns, 33000.0, 23000.0, 1, 0.80);
++        }
++        CHECK(oracle.state() == MOE_CPU_ORACLE_STEADY_ACTIVE);
++        CHECK(oracle.decisions() == 1);
++
++        // Workload shifts: GPU now beats CPU (A=20ms, B=24ms). 30s / 24ms = 1250 passes + reprobe.
++        bool stood_down = false;
++        for (int step = 0; step < 1600; ++step) {
++            const auto dec = step_sim(oracle, now_ns, 20000.0, 24000.0, 1, 0.80);
++            if (dec.decided) {
++                CHECK(dec.is_reprobe);
++                CHECK(dec.state == MOE_CPU_ORACLE_STEADY_DMA_ONLY);
++                CHECK(dec.live_pcie_q16 == 65536u);
++                stood_down = true;
++                break;
++            }
++        }
++        CHECK(stood_down);
++        CHECK(oracle.state() == MOE_CPU_ORACLE_STEADY_DMA_ONLY);
++        CHECK(oracle.decisions() == 2);
++
++        // CPU is only +2.5% faster (A=20000 vs B=19500, below 5% hysteresis) -> stays DMA-only.
++        bool saw_weak_reprobe = false;
++        for (int step = 0; step < 1800; ++step) {
++            const auto dec = step_sim(oracle, now_ns, 20000.0, 19500.0, 1, 0.80);
++            if (dec.decided) {
++                CHECK(dec.is_reprobe);
++                CHECK(dec.state == MOE_CPU_ORACLE_STEADY_DMA_ONLY);
++                CHECK(dec.live_pcie_q16 == 65536u);
++                saw_weak_reprobe = true;
++                break;
++            }
++        }
++        CHECK(saw_weak_reprobe);
++        CHECK(oracle.state() == MOE_CPU_ORACLE_STEADY_DMA_ONLY);
++        CHECK(oracle.decisions() == 3);
++
++        // Strong CPU win (A=30000 vs B=25000 -> +20% >= 5% hysteresis) -> cleanly re-activates.
++        bool reactivated = false;
++        for (int step = 0; step < 1300; ++step) {
++            const auto dec = step_sim(oracle, now_ns, 30000.0, 25000.0, 1, 0.80);
++            if (dec.decided) {
++                CHECK(dec.is_reprobe);
++                CHECK(dec.state == MOE_CPU_ORACLE_STEADY_ACTIVE);
++                CHECK(dec.live_pcie_q16 < 65536u);
++                reactivated = true;
++                break;
++            }
++        }
++        CHECK(reactivated);
++        CHECK(oracle.state() == MOE_CPU_ORACLE_STEADY_ACTIVE);
++        CHECK(oracle.live_pcie_q16() == moe_cpu_pool_pcie_frac_to_q16(0.25));
++        CHECK(oracle.decisions() == 4);
++    }
++
++    // Case 5: Disabled oracle (explicit PCIE_FRAC or OFF/FORCE) is strictly inert.
++    {
++        moe_cpu_pool_wallstep_oracle oracle;
++        oracle.configure(/*enable=*/false, /*cand_pcie_frac=*/0.20, /*max_decode_rows=*/4);
++        CHECK(!oracle.enabled());
++        CHECK(oracle.state() == MOE_CPU_ORACLE_DISABLED);
++        const auto dec = oracle.observe_pass(1000000000LL, 1, 0.50);
++        CHECK(!dec.changed && !dec.decided);
++    }
++
++    // Case 6: Multi-split (splits=42 / 40 MoE passes per token) synthetic simulation.
++    // Each token has 39 x 30 us async host submits + 1 x 32000 us sync stall on Arm A (~829 us/pass)
++    // vs 39 x 30 us + 1 x 22500 us on Arm B (~592 us/pass, +40.1% speedup).
++    // Proves time-windowed mean us/pass is immune to 30 us intra-token launch noise.
++    {
++        moe_cpu_pool_wallstep_oracle oracle;
++        oracle.configure(/*enable=*/true, /*cand_pcie_frac=*/0.25, /*max_decode_rows=*/4);
++        int64_t now_ns = 1000000000LL;
++        (void) oracle.observe_pass(now_ns, 1, 0.55);
++
++        bool decided = false;
++        for (int pass = 0; pass < 4000 && !decided; ++pass) {
++            const bool is_dma  = (oracle.live_pcie_q16() >= 65536u);
++            const bool is_sync = ((pass % 40) == 39);
++            const double dt_us = is_sync ? (is_dma ? 32000.0 : 22500.0) : 30.0;
++            now_ns += (int64_t) std::llround(dt_us * 1000.0);
++            const auto dec = oracle.observe_pass(now_ns, 1, 0.55);
++            if (dec.decided) {
++                decided = true;
++                CHECK(!dec.is_reprobe && !dec.is_backoff);
++                CHECK(dec.state == MOE_CPU_ORACLE_STEADY_ACTIVE);
++                CHECK(dec.live_pcie_q16 == moe_cpu_pool_pcie_frac_to_q16(0.25));
++                // True means: A = 33170/40 = 829.25 us/pass, B = 23670/40 = 591.75 us/pass.
++                CHECK(dec.avg_gpu_us > 700.0 && dec.avg_gpu_us < 950.0);
++                CHECK(dec.avg_cpu_us > 500.0 && dec.avg_cpu_us < 700.0);
++                CHECK(dec.avg_cpu_us < dec.avg_gpu_us * 0.80);
++            }
++        }
++        CHECK(decided);
++        CHECK(oracle.state() == MOE_CPU_ORACLE_STEADY_ACTIVE);
++    }
++
++    // Case 7: Backoff candidate (P2-2) test.
++    // Arm B1 at cand=0.15 overloads CPU (28 ms vs 20 ms GPU), triggering automatic backoff cand2=0.60
++    // which beats GPU (17 ms vs 20 ms) -> enters STEADY_ACTIVE at 0.60.
++    {
++        moe_cpu_pool_wallstep_oracle oracle;
++        oracle.configure(/*enable=*/true, /*cand_pcie_frac=*/0.15, /*max_decode_rows=*/4);
++        int64_t now_ns = 1000000000LL;
++        (void) oracle.observe_pass(now_ns, 1, 0.70);
++
++        bool saw_backoff = false;
++        bool activated   = false;
++        for (int step = 0; step < 300 && !activated; ++step) {
++            const uint32_t q16 = oracle.live_pcie_q16();
++            double dt_us = 20000.0;  // Arm A (GPU DMA)
++            if (q16 < 65536u) {
++                const double frac = (double) q16 / 65536.0;
++                dt_us = (frac < 0.40) ? 28000.0 : 17000.0;
++            }
++            now_ns += (int64_t) std::llround(dt_us * 1000.0);
++            const auto dec = oracle.observe_pass(now_ns, 1, 0.70);
++            if (dec.decided) {
++                if (dec.is_backoff) {
++                    saw_backoff = true;
++                    CHECK(std::fabs(dec.cand_pcie_frac - 0.15) < 1e-6);
++                    CHECK(std::fabs(oracle.cand_pcie_frac() - 0.60) < 1e-6);
++                    CHECK(dec.state == MOE_CPU_ORACLE_PROBE_ABBA);
++                } else if (dec.state == MOE_CPU_ORACLE_STEADY_ACTIVE) {
++                    activated = true;
++                    CHECK(std::fabs(dec.cand_pcie_frac - 0.60) < 1e-6);
++                    CHECK(dec.live_pcie_q16 == moe_cpu_pool_pcie_frac_to_q16(0.60));
++                }
++            }
++        }
++        CHECK(saw_backoff);
++        CHECK(activated);
++        CHECK(oracle.backoff_tried());
++        CHECK(oracle.state() == MOE_CPU_ORACLE_STEADY_ACTIVE);
++        CHECK(oracle.live_pcie_q16() == moe_cpu_pool_pcie_frac_to_q16(0.60));
++    }
++
++    // Case 8: High-residency (hit_rate=0.985) & slow-CPU (cpu_bench < 0.85 * link) reprobe suppression.
++    {
++        // 8a. High residency (hit_rate = 0.985 >= 0.95): immediate stand-down, zero reprobes over > 40s.
++        moe_cpu_pool_wallstep_oracle o_hit;
++        o_hit.configure(/*enable=*/true, /*cand_pcie_frac=*/0.75, /*max_decode_rows=*/4, 40.0, 28.0);
++        int64_t now_ns = 1000000000LL;
++        const auto d_init = o_hit.observe_pass(now_ns, 1, 0.985);
++        CHECK(d_init.high_hit_standdown);
++        CHECK(o_hit.state() == MOE_CPU_ORACLE_STEADY_DMA_ONLY);
++        CHECK(o_hit.live_pcie_q16() == 65536u);
++        const int d_before = o_hit.decisions();
++        for (int step = 0; step < 2000; ++step) {
++            const auto dec = step_sim(o_hit, now_ns, 25000.0, 15000.0, 1, 0.985);
++            CHECK(!dec.decided);
++            CHECK(o_hit.state() == MOE_CPU_ORACLE_STEADY_DMA_ONLY);
++            CHECK(o_hit.live_pcie_q16() == 65536u);
++        }
++        CHECK(o_hit.reprobes() == 0);
++        CHECK(o_hit.decisions() == d_before);
++
++        // 8b. Slow CPU (cpu_bench=12.0 < 0.85 * link=28.0 = 23.8), even at low hit_rate=0.60: zero reprobes.
++        moe_cpu_pool_wallstep_oracle o_slow;
++        o_slow.configure(/*enable=*/true, /*cand_pcie_frac=*/0.75, /*max_decode_rows=*/4, 12.0, 28.0);
++        now_ns = 1000000000LL;
++        (void) o_slow.observe_pass(now_ns, 1, 0.60);
++        for (int step = 0; step < 160 && o_slow.state() != MOE_CPU_ORACLE_STEADY_DMA_ONLY; ++step) {
++            (void) step_sim(o_slow, now_ns, 20000.0, 25000.0, 1, 0.60);
++        }
++        CHECK(o_slow.state() == MOE_CPU_ORACLE_STEADY_DMA_ONLY);
++        const int ds_before = o_slow.decisions();
++        for (int step = 0; step < 2000; ++step) {
++            const auto dec = step_sim(o_slow, now_ns, 25000.0, 15000.0, 1, 0.60);
++            CHECK(!dec.decided);
++            CHECK(o_slow.state() == MOE_CPU_ORACLE_STEADY_DMA_ONLY);
++            CHECK(o_slow.live_pcie_q16() == 65536u);
++        }
++        CHECK(o_slow.reprobes() == 0);
++        CHECK(o_slow.decisions() == ds_before);
++    }
++
++    // Case 9: High-hit-rate (0.984) immediate stand-down from WARMUP, PROBE_ABBA, and STEADY_ACTIVE,
++    // negative sample sentinel (-1.0) immunity, 0.93 hysteresis lock, and 0.80 re-activation.
++    {
++        // 9a. Negative sentinel (-1.0) never stands down during WARMUP.
++        moe_cpu_pool_wallstep_oracle o_neg;
++        o_neg.configure(/*enable=*/true, /*cand_pcie_frac=*/0.25, /*max_decode_rows=*/4);
++        int64_t now_ns = 1000000000LL;
++        const auto d_neg = o_neg.observe_pass(now_ns, 1, -1.0);
++        CHECK(!d_neg.high_hit_standdown);
++        CHECK(o_neg.state() == MOE_CPU_ORACLE_WARMUP);
++        CHECK(o_neg.live_pcie_q16() < 65536u);
++
++        // 9b. From WARMUP -> immediate STEADY_DMA_ONLY on 0.984.
++        const auto d_wu = o_neg.observe_pass(now_ns + 20000000LL, 1, 0.984);
++        CHECK(d_wu.high_hit_standdown && d_wu.changed);
++        CHECK(o_neg.state() == MOE_CPU_ORACLE_STEADY_DMA_ONLY);
++        CHECK(o_neg.live_pcie_q16() == 65536u);
++
++        // 9c. From PROBE_ABBA -> immediate STEADY_DMA_ONLY on 0.984.
++        moe_cpu_pool_wallstep_oracle o_abba;
++        o_abba.configure(/*enable=*/true, /*cand_pcie_frac=*/0.25, /*max_decode_rows=*/4);
++        now_ns = 1000000000LL;
++        (void) o_abba.observe_pass(now_ns, 1, 0.70);
++        for (int step = 0; step < 60 && o_abba.state() != MOE_CPU_ORACLE_PROBE_ABBA; ++step) {
++            (void) step_sim(o_abba, now_ns, 20000.0, 20000.0, 1, 0.70);
++        }
++        CHECK(o_abba.state() == MOE_CPU_ORACLE_PROBE_ABBA);
++        now_ns += 20000000LL;
++        const auto d_pa = o_abba.observe_pass(now_ns, 1, 0.984);
++        CHECK(d_pa.high_hit_standdown);
++        CHECK(o_abba.state() == MOE_CPU_ORACLE_STEADY_DMA_ONLY);
++        CHECK(o_abba.live_pcie_q16() == 65536u);
++
++        // 9d. From STEADY_ACTIVE -> immediate STEADY_DMA_ONLY on 0.984, 0 active batches after,
++        // hysteresis at 0.93 (> 30 s, 0 reprobes), then REPROBE_CPU re-activation at 0.80.
++        moe_cpu_pool_wallstep_oracle o_act;
++        o_act.configure(/*enable=*/true, /*cand_pcie_frac=*/0.25, /*max_decode_rows=*/4);
++        now_ns = 1000000000LL;
++        (void) o_act.observe_pass(now_ns, 1, 0.70);
++        for (int step = 0; step < 160 && o_act.state() != MOE_CPU_ORACLE_STEADY_ACTIVE; ++step) {
++            (void) step_sim(o_act, now_ns, 33000.0, 23000.0, 1, 0.70);
++        }
++        CHECK(o_act.state() == MOE_CPU_ORACLE_STEADY_ACTIVE);
++        CHECK(o_act.live_pcie_q16() < 65536u);
++
++        now_ns += 23000000LL;
++        const auto d_sd = o_act.observe_pass(now_ns, 1, 0.984);
++        CHECK(d_sd.high_hit_standdown && d_sd.changed);
++        CHECK(o_act.state() == MOE_CPU_ORACLE_STEADY_DMA_ONLY);
++        CHECK(o_act.live_pcie_q16() == 65536u);
++
++        int active_batches = 0;
++        for (int step = 0; step < 100; ++step) {
++            (void) step_sim(o_act, now_ns, 20000.0, 10000.0, 1, 0.984);
++            if (o_act.live_pcie_q16() < 65536u) {
++                ++active_batches;
++            }
++        }
++        CHECK(active_batches == 0);
++
++        // Hysteresis: hit_rate drops to 0.93 (>= 0.92 floor) -> stays STEADY_DMA_ONLY for > 40 s.
++        const int r_before = o_act.reprobes();
++        for (int step = 0; step < 1700; ++step) {
++            const auto dec = step_sim(o_act, now_ns, 25000.0, 15000.0, 1, 0.93);
++            CHECK(!dec.decided);
++            CHECK(o_act.state() == MOE_CPU_ORACLE_STEADY_DMA_ONLY);
++            CHECK(o_act.live_pcie_q16() == 65536u);
++        }
++        CHECK(o_act.reprobes() == r_before);
++
++        // Hit rate drops to 0.80 (< 0.92) with strong CPU win -> REPROBE_CPU re-activates cleanly.
++        bool reactivated = false;
++        for (int step = 0; step < 1400; ++step) {
++            const auto dec = step_sim(o_act, now_ns, 30000.0, 20000.0, 1, 0.80);
++            if (dec.decided) {
++                CHECK(dec.is_reprobe);
++                CHECK(dec.state == MOE_CPU_ORACLE_STEADY_ACTIVE);
++                CHECK(dec.live_pcie_q16 < 65536u);
++                reactivated = true;
++                break;
++            }
++        }
++        CHECK(reactivated);
++        CHECK(o_act.reprobes() == r_before + 1);
++        CHECK(o_act.state() == MOE_CPU_ORACLE_STEADY_ACTIVE);
++    }
++
++    // Case 10: A1/A2 warmup-ramp drift rejection & 1-shot retry cap.
++    // Pass 1 (ramping): A1 = 800 us/pass, B1 = B2 = 530 us/pass, A2 = 340 us/pass.
++    //   Naive avg(A1, A2) = 570 us vs B = 530 us would false-positive (+7.5% -> STEADY_ACTIVE),
++    //   but A1 / A2 = 2.35x > 1.25x triggers one clean retry!
++    // Pass 2 (settled): A1 = A2 = 340 us/pass, B1 = B2 = 400 us/pass -> STEADY_DMA_ONLY.
++    {
++        moe_cpu_pool_wallstep_oracle oracle;
++        oracle.configure(/*enable=*/true, /*cand_pcie_frac=*/0.75, /*max_decode_rows=*/4);
++        int64_t now_ns = 1000000000LL;
++        (void) oracle.observe_pass(now_ns, 1, 0.80);
++
++        int  drift_retries = 0;
++        int  decided_count = 0;
++        bool in_retry      = false;
++        int  a_block_idx   = 0;  // tracks first A vs second A within each ABBA
++        uint32_t prev_q16  = oracle.live_pcie_q16();
++        bool saw_b_in_abba = false;
++
++        for (int pass = 0; pass < 12000 && oracle.state() != MOE_CPU_ORACLE_STEADY_DMA_ONLY; ++pass) {
++            const auto st_now = oracle.state();
++            const uint32_t q16 = oracle.live_pcie_q16();
++            if (st_now == MOE_CPU_ORACLE_PROBE_ABBA && prev_q16 != q16 && q16 < 65536u) {
++                saw_b_in_abba = true;
++            } else if (st_now == MOE_CPU_ORACLE_PROBE_ABBA && prev_q16 != q16 && q16 >= 65536u && saw_b_in_abba) {
++                a_block_idx = 1;  // A2 phase
++            }
++            prev_q16 = q16;
++
++            double dt_us = 340.0;
++            if (st_now == MOE_CPU_ORACLE_WARMUP) {
++                dt_us = 800.0;
++            } else if (st_now == MOE_CPU_ORACLE_PROBE_ABBA) {
++                if (!in_retry) {
++                    if (q16 >= 65536u) {
++                        dt_us = (a_block_idx == 0) ? 800.0 : 340.0;
++                    } else {
++                        dt_us = 530.0;
++                    }
++                } else {
++                    dt_us = (q16 >= 65536u) ? 340.0 : 400.0;
++                }
++            }
++            now_ns += (int64_t) std::llround(dt_us * 1000.0);
++            const auto dec = oracle.observe_pass(now_ns, 1, 0.80);
++            if (dec.drift_retry) {
++                ++drift_retries;
++                CHECK(!dec.decided);
++                CHECK(dec.avg_a1_us > 750.0 && dec.avg_a1_us < 850.0);
++                CHECK(dec.avg_a2_us > 320.0 && dec.avg_a2_us < 360.0);
++                CHECK(dec.state == MOE_CPU_ORACLE_PROBE_ABBA);
++                in_retry      = true;
++                a_block_idx   = 0;
++                saw_b_in_abba = false;
++                prev_q16      = dec.live_pcie_q16;
++            }
++            if (dec.decided) {
++                ++decided_count;
++                CHECK(in_retry);
++                CHECK(dec.state == MOE_CPU_ORACLE_STEADY_DMA_ONLY);
++                CHECK(dec.live_pcie_q16 == 65536u);
++            }
++        }
++        CHECK(drift_retries == 1);
++        CHECK(decided_count == 1);
++        CHECK(oracle.drift_retry_used());
++        CHECK(oracle.state() == MOE_CPU_ORACLE_STEADY_DMA_ONLY);
++        CHECK(oracle.live_pcie_q16() == 65536u);
++
++        // 10b. Verify retry cap is strictly bounded to 1 (second drifting ABBA decides without looping).
++        moe_cpu_pool_wallstep_oracle o_cap;
++        o_cap.configure(/*enable=*/true, /*cand_pcie_frac=*/0.75, /*max_decode_rows=*/4);
++        now_ns = 1000000000LL;
++        (void) o_cap.observe_pass(now_ns, 1, 0.80);
++        int cap_retries = 0;
++        int cap_decided = 0;
++        a_block_idx = 0;
++        saw_b_in_abba = false;
++        prev_q16 = o_cap.live_pcie_q16();
++        for (int pass = 0; pass < 15000 && cap_decided == 0; ++pass) {
++            const auto st_now = o_cap.state();
++            const uint32_t q16 = o_cap.live_pcie_q16();
++            if (st_now == MOE_CPU_ORACLE_PROBE_ABBA && prev_q16 != q16 && q16 < 65536u) {
++                saw_b_in_abba = true;
++            } else if (st_now == MOE_CPU_ORACLE_PROBE_ABBA && prev_q16 != q16 && q16 >= 65536u && saw_b_in_abba) {
++                a_block_idx = 1;
++            }
++            prev_q16 = q16;
++            const double dt_us = (q16 >= 65536u) ? ((a_block_idx == 0) ? 800.0 : 340.0) : 530.0;
++            now_ns += (int64_t) std::llround(dt_us * 1000.0);
++            const auto dec = o_cap.observe_pass(now_ns, 1, 0.80);
++            if (dec.drift_retry) {
++                ++cap_retries;
++                a_block_idx = 0;
++                saw_b_in_abba = false;
++                prev_q16 = dec.live_pcie_q16;
++            }
++            if (dec.decided) {
++                ++cap_decided;
++            }
++        }
++        CHECK(cap_retries == 1);
++        CHECK(cap_decided == 1);
++    }
++
++    std::printf("[PASS] test_wallstep_abba_oracle (time-windowed ABBA + splits=42 + P2-2 backoff + hit/drift/slow-CPU guards)\n");
++}
++
++static void test_startup_micro_bench() {
++    const bool use_avx2 = moe_cpu_host_has_avx2_fma();
++    const unsigned hc   = std::thread::hardware_concurrency();
++    const int n_threads = (hc >= 4u) ? 4 : (hc > 0u ? (int) hc : 1);
++
++    moe_cpu_worker_pool pool;
++    pool.configure_threads(n_threads);
++
++    const moe_cpu_qtype qtypes[] = {
++        MOE_CPU_QTYPE_Q4_K,
++        MOE_CPU_QTYPE_Q6_K,
++        MOE_CPU_QTYPE_Q8_0,
++        MOE_CPU_QTYPE_IQ3_S,
++        MOE_CPU_QTYPE_IQ2_S,
++    };
++
++    for (moe_cpu_qtype qt : qtypes) {
++        const auto t0  = std::chrono::steady_clock::now();
++        const double gbs = moe_cpu_pool_micro_bench_gbs<moe_cpu_gemv_task>(
++                pool, qt, /*ncols_x=*/2048, use_avx2, moe_cpu_row_bytes_for_qtype);
++        const auto t1  = std::chrono::steady_clock::now();
++        const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
++        CHECK(std::isfinite(gbs) && gbs > 0.0);
++        CHECK(ms < 500.0);
++    }
++
++    // Unsupported quant returns 0.0 cleanly.
++    CHECK(moe_cpu_pool_micro_bench_gbs<moe_cpu_gemv_task>(
++            pool, MOE_CPU_QTYPE_UNSUPPORTED, 2048, use_avx2, moe_cpu_row_bytes_for_qtype) == 0.0);
++
++    // Planner incorporates measured cpu_bench_gbs instead of blind 3.5*threads heuristic.
++    {
++        moe_cpu_pool_activation_input in{};
++        in.cfg                   = moe_cpu_pool_parse_config("auto", nullptr, nullptr, nullptr, 16);
++        in.n_overflow_tables     = 32;
++        in.vram_residency_frac   = 0.50;
++        in.link_gbs              = 20.0;
++        in.commit_headroom_bytes = (int64_t) 16 << 30;
++        in.qtype                 = MOE_CPU_QTYPE_Q4_K;
++
++        in.cpu_bench_gbs = 50.0;
++        const auto p_fast = moe_cpu_pool_plan_activation(in);
++        in.cpu_bench_gbs = 5.0;
++        const auto p_slow = moe_cpu_pool_plan_activation(in);
++        CHECK(p_fast.enabled && p_slow.enabled);
++        CHECK(p_fast.initial_pcie_frac < p_slow.initial_pcie_frac);
++    }
++
++    pool.shutdown();
++    std::printf("[PASS] test_startup_micro_bench (all 5 quants 48 MiB L3-evicting < 500 ms, finite positive GB/s, planner integration)\n");
++}
++
++static void test_dekker_wakeup_stress() {
++    // Stress-test the exact Dekker seq_cst parking/wakeup protocol used by moe-cpu-pool.cu
++    // dispatcher_loop() and notify_dispatcher_hot() across 500 rapid sleep/wake cycles.
++    // Using a 100 ms fallback wait_for makes any single lost wakeup immediately visible as a
++    // >= 100 ms stall.
++    struct dekker_test_state {
++        std::mutex              mu;
++        std::condition_variable wake_cv;
++        std::atomic<bool>       stop{false};
++        std::atomic<bool>       dispatcher_sleeping{false};
++        std::atomic<uint64_t>   wake_epoch{0};
++        std::atomic<uint64_t>   req_seq{0};
++        std::atomic<uint64_t>   done_seq{0};
++    };
++
++    dekker_test_state st;
++    constexpr uint64_t kCycles = 500u;
++
++    std::thread consumer([&]() {
++        uint64_t last_seen = 0u;
++        for (;;) {
++            if (st.stop.load(std::memory_order_acquire)) {
++                return;
++            }
++            const uint64_t r = st.req_seq.load(std::memory_order_acquire);
++            if (r != last_seen) {
++                last_seen = r;
++                st.done_seq.store(r, std::memory_order_release);
++                continue;
++            }
++            const uint64_t seen_wake = st.wake_epoch.load(std::memory_order_acquire);
++            std::unique_lock<std::mutex> lk(st.mu);
++            st.dispatcher_sleeping.store(true, std::memory_order_seq_cst);
++            auto pred = [&]() {
++                return st.stop.load(std::memory_order_acquire) ||
++                       st.wake_epoch.load(std::memory_order_seq_cst) != seen_wake ||
++                       st.req_seq.load(std::memory_order_acquire) != last_seen;
++            };
++            if (!pred()) {
++                st.wake_cv.wait_for(lk, std::chrono::milliseconds(100), pred);
++            }
++            st.dispatcher_sleeping.store(false, std::memory_order_seq_cst);
++        }
++    });
++
++    double max_wake_ms = 0.0;
++    double sum_wake_ms = 0.0;
++    for (uint64_t c = 1u; c <= kCycles; ++c) {
++        // On alternating cycles, wait until consumer enters sleeping state to exercise the parked
++        // path; on the other cycles, race right against the sleep transition to hammer Dekker.
++        if ((c & 1u) == 0u) {
++            for (int w = 0; w < 2000 && !st.dispatcher_sleeping.load(std::memory_order_acquire); ++w) {
++                std::this_thread::yield();
++            }
++        }
++        const auto t0 = std::chrono::steady_clock::now();
++        st.req_seq.store(c, std::memory_order_release);
++        st.wake_epoch.fetch_add(1u, std::memory_order_seq_cst);
++        if (st.dispatcher_sleeping.load(std::memory_order_seq_cst)) {
++            std::lock_guard<std::mutex> lk(st.mu);
++            st.wake_cv.notify_one();
++        }
++        while (st.done_seq.load(std::memory_order_acquire) < c) {
++            std::this_thread::yield();
++        }
++        const auto t1 = std::chrono::steady_clock::now();
++        const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
++        if (ms > max_wake_ms) {
++            max_wake_ms = ms;
++        }
++        sum_wake_ms += ms;
++    }
++
++    {
++        std::lock_guard<std::mutex> lk(st.mu);
++        st.stop.store(true, std::memory_order_seq_cst);
++        st.wake_epoch.fetch_add(1u, std::memory_order_seq_cst);
++        st.wake_cv.notify_all();
++    }
++    consumer.join();
++
++    CHECK(st.done_seq.load() == kCycles);
++    CHECK(max_wake_ms < 50.0);
++    CHECK((sum_wake_ms / (double) kCycles) < 2.0);
++    std::printf("[PASS] test_dekker_wakeup_stress (%llu cycles, avg=%.3f ms, max=%.3f ms, 0 lost wakeups)\n",
++                (unsigned long long) kCycles, sum_wake_ms / (double) kCycles, max_wake_ms);
++}
++
+ // =================================================================================================
+ // Optional --bench: In-RAM 64 MiB Weight Buffer Throughput Probe (Q4_K & IQ3_S)
+ // =================================================================================================
+@@ -1978,6 +2682,10 @@ int main(int argc, char ** argv) {
+     test_planner_and_calibrator();
+     test_quant_exactness(falsify);
+     test_mock_doorbell_and_pool();
++    test_prefill_exclusion_and_unbounded_calib();
++    test_wallstep_abba_oracle();
++    test_startup_micro_bench();
++    test_dekker_wakeup_stress();
+     std::printf("ALL MOE CPU POOL TESTS PASSED\n");
+     if (bench) {
+         run_in_ram_benchmark();

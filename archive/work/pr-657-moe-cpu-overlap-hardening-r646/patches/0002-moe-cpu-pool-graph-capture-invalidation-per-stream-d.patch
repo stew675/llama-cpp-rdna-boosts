@@ -1,0 +1,2799 @@
+From 7bca60fc03bd52f4fd3b63b15ca5e55a5dd077f4 Mon Sep 17 00:00:00 2001
+From: zhanghaoqiu <zhq445078388@local>
+Date: Sat, 26 Dec 2026 16:52:24 +0800
+Subject: [PATCH 2/3] moe-cpu-pool: graph-capture invalidation, per-stream
+ doorbell pool, and host-pool eviction fencing
+
+---
+ ggml/src/ggml-cuda/moe-cpu-pool-plan.h |  91 +++
+ ggml/src/ggml-cuda/moe-cpu-pool.cu     | 781 ++++++++++++++++++-----
+ ggml/src/ggml-cuda/moe-cpu-pool.h      |  44 +-
+ ggml/src/ggml-cuda/moe-expert-cache.cu | 253 +++++++-
+ tests/test-moe-cpu-pool.cpp            | 817 +++++++++++++++++++++++++
+ 5 files changed, 1792 insertions(+), 194 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/moe-cpu-pool-plan.h b/ggml/src/ggml-cuda/moe-cpu-pool-plan.h
+index 58c71d099..8e67339c6 100644
+--- a/ggml/src/ggml-cuda/moe-cpu-pool-plan.h
++++ b/ggml/src/ggml-cuda/moe-cpu-pool-plan.h
+@@ -1008,6 +1008,97 @@ enum moe_cpu_pool_oracle_state : int {
+     MOE_CPU_ORACLE_REPROBE_CPU     = 6,
+ };
+ 
++// wip/moe-cpu-overlap B1: capture-relevant graph topology transitions driven by the oracle.
++// Only crossing the STEADY_DMA_ONLY boundary changes whether captured graphs contain publish/wait
++// nodes and mapped PCIe atomic reads; intra-ABBA A <-> B toggles must never recapture graphs.
++enum moe_cpu_pool_graph_event : int {
++    MOE_CPU_GRAPH_EVENT_NONE            = 0,
++    MOE_CPU_GRAPH_EVENT_ENTER_STEADY_DMA = 1,
++    MOE_CPU_GRAPH_EVENT_EXIT_STEADY_DMA  = 2,
++};
++
++static inline moe_cpu_pool_graph_event moe_cpu_pool_oracle_graph_event(
++        moe_cpu_pool_oracle_state prev_state,
++        moe_cpu_pool_oracle_state new_state) noexcept {
++    if (prev_state == MOE_CPU_ORACLE_STEADY_DMA_ONLY && new_state != MOE_CPU_ORACLE_STEADY_DMA_ONLY) {
++        return MOE_CPU_GRAPH_EVENT_EXIT_STEADY_DMA;
++    }
++    if (prev_state != MOE_CPU_ORACLE_STEADY_DMA_ONLY && new_state == MOE_CPU_ORACLE_STEADY_DMA_ONLY) {
++        return MOE_CPU_GRAPH_EVENT_ENTER_STEADY_DMA;
++    }
++    return MOE_CPU_GRAPH_EVENT_NONE;
++}
++
++// wip/moe-cpu-overlap B3 (P1-2): pure per-stream doorbell slot binding state machine.
++// Slot 0 is allocated unbound (`bound = false`) at device arming; `stream == nullptr` is a real
++// stream key (CUDA default stream) and is bound exactly like any non-null stream pointer.
++// Lookup order:
++//   1) bound slot whose `stream == s` (works identically for nullptr and non-null pointers)
++//   2) first unbound slot gets bound to `s`
++//   3) if allow_alloc and capacity remains: returns slot_idx == n_slots with need_alloc = true
++//      (caller allocates the mapped page, then calls commit_alloc)
++//   4) otherwise slot_idx = -1 (fail-soft overflow: > kMaxSlots concurrent streams run pure GPU).
++template <int kMaxSlots>
++struct moe_cpu_pool_stream_slot_table {
++    void * stream[kMaxSlots] = {};
++    bool   bound[kMaxSlots]  = {};
++    int    n_slots           = 0;
++
++    void reset() noexcept {
++        for (int i = 0; i < kMaxSlots; ++i) {
++            stream[i] = nullptr;
++            bound[i]  = false;
++        }
++        n_slots = 0;
++    }
++
++    // Register the next slot (must be slot index n_slots). Arming slot 0 passes is_bound=false.
++    bool add_slot(void * s, bool is_bound) noexcept {
++        if (n_slots < 0 || n_slots >= kMaxSlots) {
++            return false;
++        }
++        stream[n_slots] = s;
++        bound[n_slots]  = is_bound;
++        ++n_slots;
++        return true;
++    }
++
++    void find_or_bind(void * s, bool allow_alloc, int & slot_idx, bool & need_alloc) noexcept {
++        need_alloc = false;
++        for (int i = 0; i < n_slots; ++i) {
++            if (bound[i] && stream[i] == s) {
++                slot_idx = i;
++                return;
++            }
++        }
++        for (int i = 0; i < n_slots; ++i) {
++            if (!bound[i]) {
++                bound[i]  = true;
++                stream[i] = s;
++                slot_idx  = i;
++                return;
++            }
++        }
++        if (!allow_alloc || n_slots >= kMaxSlots) {
++            slot_idx = -1;
++            return;
++        }
++        slot_idx   = n_slots;
++        need_alloc = true;
++    }
++
++    // Finalize step (3): register the freshly allocated slot bound to `s`.
++    bool commit_alloc(int slot_idx, void * s) noexcept {
++        if (slot_idx != n_slots || slot_idx < 0 || slot_idx >= kMaxSlots) {
++            return false;
++        }
++        stream[slot_idx] = s;
++        bound[slot_idx]  = true;
++        n_slots          = slot_idx + 1;
++        return true;
++    }
++};
++
+ struct moe_cpu_pool_oracle_params {
+     int    warmup_min_passes        = 4;
+     double warmup_min_wall_us       = 400000.0;    // 400 ms post-prefill warmup
+diff --git a/ggml/src/ggml-cuda/moe-cpu-pool.cu b/ggml/src/ggml-cuda/moe-cpu-pool.cu
+index d300cfe87..ccc97b3c8 100644
+--- a/ggml/src/ggml-cuda/moe-cpu-pool.cu
++++ b/ggml/src/ggml-cuda/moe-cpu-pool.cu
+@@ -534,6 +534,22 @@ struct moe_cpu_op_desc {
+     moe_cpu_glu_op glu_op               = MOE_CPU_GLU_NONE;
+     float          glu_limit            = 0.0f;
+     bool           is_glu               = false;
++    moe_cpu_pool_slot_fence up_pool_fence{};
++    moe_cpu_pool_slot_fence gate_pool_fence{};
++};
++
++static constexpr int kMaxStreamSlots = 4;
++
++// wip/moe-cpu-overlap B3: per-stream private doorbell slot page state. Stream-key binding lives
++// in `moe_cpu_pool_stream_slot_table` (moe-cpu-pool-plan.h) with an explicit `bound` flag so
++// `stream == nullptr` (CUDA default stream) never collides with or steals an unbound slot.
++struct moe_cpu_stream_slot {
++    moe_cpu_doorbell_page *                page_host     = nullptr;
++    moe_cpu_doorbell_page *                page_dev      = nullptr;
++    std::atomic<moe_cpu_doorbell_page *>   page_host_atomic{nullptr};
++    std::atomic<moe_cpu_doorbell_page *>   page_dev_atomic{nullptr};
++    std::atomic<bool>                      faulted{false};
++    uint32_t                               last_seen_seq = 0u;     // dispatcher-thread only
+ };
+ 
+ struct moe_cpu_dev_state {
+@@ -541,13 +557,13 @@ struct moe_cpu_dev_state {
+     std::condition_variable wake_cv;
+     std::thread             dispatcher;
+ 
+-    moe_cpu_doorbell_page *                page_host = nullptr;
+-    moe_cpu_doorbell_page *                page_dev  = nullptr;
+-    std::atomic<moe_cpu_doorbell_page *>   page_host_atomic{nullptr};
+-    std::atomic<moe_cpu_doorbell_page *>   page_dev_atomic{nullptr};
++    moe_cpu_pool_stream_slot_table<kMaxStreamSlots> slot_table;
++    moe_cpu_stream_slot                    slots[kMaxStreamSlots];
++    std::atomic<int>                       n_stream_slots{0};
+ 
+     std::atomic<bool>       active{false};
+     std::atomic<bool>       oracle_active{false};
++    std::atomic<bool>       oracle_steady_dma_only{false};
+     std::atomic<bool>       dormant_pending{false};
+     std::atomic<bool>       standdown_pending{false};
+     std::atomic<bool>       dormant_logged{false};
+@@ -560,7 +576,6 @@ struct moe_cpu_dev_state {
+     std::atomic<uint64_t>   wake_epoch{0};
+     std::atomic<uint32_t>   live_pcie_q16_shadow{65536u};
+ 
+-    uint32_t                       last_seen_seq = 0u;
+     moe_cpu_pool_calibrator        calibrator;
+     moe_cpu_pool_wallstep_oracle   oracle;
+ 
+@@ -582,6 +597,8 @@ struct moe_cpu_dev_state {
+     double                  last_recent_hit_rate{-1.0};
+     std::atomic<int64_t>    stat_l2_reads{0};
+     std::atomic<int64_t>    stat_host_reads{0};
++    std::atomic<int64_t>    stat_l2_fence_fallbacks{0};
++    std::atomic<int64_t>    stat_graph_invalidations{0};
+ };
+ 
+ // Immortal singletons avoid running std::thread::~thread() / join() under the Windows DLL
+@@ -639,38 +656,232 @@ static inline void notify_dispatcher_hot(moe_cpu_dev_state & st, int64_t hot_ms
+     }
+ }
+ 
+-static inline void store_live_pcie_q16(moe_cpu_dev_state & st, uint32_t q16) noexcept {
++// wip/moe-cpu-overlap P2-2: serialize live_pcie_q16 broadcasts with slot fault latching. Caller
++// holds st.mu (shared with fault_stream_slot's marking block), so a faulted slot can never be
++// reverted below 65536u by a concurrent broadcast.
++static inline void store_live_pcie_q16_locked(moe_cpu_dev_state & st, uint32_t q16) noexcept {
+     const uint32_t clamped = q16 >= 65536u ? 65536u : q16;
+     st.live_pcie_q16_shadow.store(clamped, std::memory_order_release);
+-    moe_cpu_doorbell_page * page = st.page_host_atomic.load(std::memory_order_acquire);
+-    if (page != nullptr) {
+-        std::atomic_thread_fence(std::memory_order_release);
+-        __atomic_store_n(&page->live_pcie_q16, clamped, __ATOMIC_RELEASE);
++    const int n = st.slot_table.n_slots;
++    for (int si = 0; si < n; ++si) {
++        if (st.slots[si].faulted.load(std::memory_order_acquire)) {
++            continue;   // faulted slots stay locked at 65536u (DMA-only)
++        }
++        moe_cpu_doorbell_page * page = st.slots[si].page_host_atomic.load(std::memory_order_acquire);
++        if (page != nullptr) {
++            std::atomic_thread_fence(std::memory_order_release);
++            __atomic_store_n(&page->live_pcie_q16, clamped, __ATOMIC_RELEASE);
++        }
++    }
++}
++
++static inline void store_live_pcie_q16(moe_cpu_dev_state & st, uint32_t q16) noexcept {
++    std::lock_guard<std::mutex> lk(st.mu);
++    store_live_pcie_q16_locked(st, q16);
++}
++
++// wip/moe-cpu-overlap B1: record a capture-relevant topology change and invalidate captured graphs
++// so the next launch recaptures without stale publish/wait nodes or stale cpu_ids wiring.
++static void invalidate_device_graph(moe_cpu_dev_state & st, int dev, const char * reason) noexcept {
++    st.stat_graph_invalidations.fetch_add(1, std::memory_order_relaxed);
++    const int64_t total = st.stat_graph_invalidations.load(std::memory_order_relaxed);
++    GGML_LOG_INFO("moe_cpu_pool: dev %d graph invalidated (%s); graph_invalidations=%lld\n",
++                  dev, reason != nullptr ? reason : "topology_change", (long long) total);
++    ggml_cuda_graph_mem_freed(dev);
++}
++
++// wip/moe-cpu-overlap B3: allocate a mapped < 64 KiB doorbell page into `st.slots[si]` under st.mu.
++// Does not touch the stream-slot binding table or n_stream_slots (caller commits binding/count).
++static bool alloc_stream_slot_page_locked(int dev, moe_cpu_dev_state & st, int si) {
++    if (si < 0 || si >= kMaxStreamSlots) {
++        return false;
++    }
++    int prev_dev = -1;
++    const bool had_dev = (cudaGetDevice(&prev_dev) == cudaSuccess);
++    (void) cudaSetDevice(ggml_cuda_get_physical_device(dev));
++    void * h = nullptr;
++    void * d = nullptr;
++    const cudaError_t aerr = cudaHostAlloc(&h, sizeof(moe_cpu_doorbell_page),
++                                           cudaHostAllocMapped | cudaHostAllocPortable);
++    if (aerr != cudaSuccess || h == nullptr) {
++        (void) cudaGetLastError();
++        if (had_dev) { (void) cudaSetDevice(prev_dev); }
++        return false;
++    }
++    std::memset(h, 0, sizeof(moe_cpu_doorbell_page));
++    const cudaError_t gerr = cudaHostGetDevicePointer(&d, h, 0);
++    if (gerr != cudaSuccess || d == nullptr) {
++        (void) cudaGetLastError();
++        (void) cudaFreeHost(h);
++        if (had_dev) { (void) cudaSetDevice(prev_dev); }
++        return false;
++    }
++    moe_cpu_doorbell_page * ph = (moe_cpu_doorbell_page *) h;
++    moe_cpu_doorbell_page * pd = (moe_cpu_doorbell_page *) d;
++    const uint32_t init_q16 = st.live_pcie_q16_shadow.load(std::memory_order_acquire);
++    ph->dev_id        = (uint32_t) dev;
++    ph->live_pcie_q16 = init_q16;
++    moe_cpu_stream_slot & slot = st.slots[si];
++    slot.page_host   = ph;
++    slot.page_dev    = pd;
++    slot.page_host_atomic.store(ph, std::memory_order_release);
++    slot.page_dev_atomic.store(pd, std::memory_order_release);
++    slot.faulted.store(false, std::memory_order_release);
++    slot.last_seen_seq = 0u;
++    if (had_dev) { (void) cudaSetDevice(prev_dev); }
++    return true;
++}
++
++// Caller holds st.mu. Returns the slot index bound to `stream` via the pure binding table in
++// moe-cpu-pool-plan.h (explicit `bound` flag: `nullptr` is a real stream key). Lazily allocates a
++// new slot page up to kMaxStreamSlots; returns -1 on fail-soft overflow (> 4 streams) or OOM.
++static int find_or_bind_stream_slot_locked(int dev, moe_cpu_dev_state & st, void * stream, bool allow_alloc) {
++    int si = -1;
++    bool need_alloc = false;
++    st.slot_table.find_or_bind(stream, allow_alloc, si, need_alloc);
++    if (si < 0) {
++        return -1;   // fail-soft: > 4 concurrent streams run pure GPU (never steal a live slot)
++    }
++    if (need_alloc) {
++        if (!alloc_stream_slot_page_locked(dev, st, si)) {
++            return -1;
++        }
++        if (!st.slot_table.commit_alloc(si, stream)) {
++            return -1;
++        }
++        st.n_stream_slots.store(st.slot_table.n_slots, std::memory_order_release);
++    }
++    return si;
++}
++
++// Caller holds st.mu. Returns a healthy (non-faulted) slot index for `stream`, or -1 if the stream
++// overflowed the 4-slot pool or its own slot faulted (isolated per stream).
++static int resolve_usable_stream_slot_locked(int dev, moe_cpu_dev_state & st, void * stream, bool allow_alloc) {
++    const int si = find_or_bind_stream_slot_locked(dev, st, stream, allow_alloc);
++    if (si < 0) {
++        return -1;
++    }
++    if (st.slots[si].faulted.load(std::memory_order_acquire)) {
++        return -1;
+     }
++    if (st.slots[si].page_dev_atomic.load(std::memory_order_acquire) == nullptr) {
++        return -1;
++    }
++    return si;
+ }
+ 
+-static void deactivate_device_atomic(moe_cpu_dev_state & st) noexcept {
++static void deactivate_device_atomic(moe_cpu_dev_state & st, int dev) noexcept {
+     st.hot_until_ns.store(0, std::memory_order_release);
+     st.dormant_pending.store(false, std::memory_order_release);
+     st.standdown_pending.store(false, std::memory_order_release);
+     st.oracle_active.store(false, std::memory_order_release);
++    st.oracle_steady_dma_only.store(false, std::memory_order_release);
+     store_live_pcie_q16(st, 65536u);
+     if (st.active.exchange(false, std::memory_order_acq_rel)) {
+         // Strictly 1-to-1 paired with `if (!st.active.exchange(true)) fetch_add(1)`;
+         // never issue a separate store(0) clamp that could clobber a concurrent arm.
+         g_active_dev_count.fetch_sub(1, std::memory_order_acq_rel);
++        invalidate_device_graph(st, dev, "deactivate");
++    }
++}
++
++// wip/moe-cpu-overlap B3/P2-2/P3-4: isolate ONE faulted stream slot without clobbering sibling
++// streams. Fault latching + live_pcie_q16=65536u happen under st.mu (serialized against
++// store_live_pcie_q16_locked), logs once per slot (never suppressed by another slot's fault),
++// invalidates captured graphs, and deactivates the device only when no healthy slot remains.
++// `only_if_failed_flag`: true when polling a GPU-written failed_flag (leaves non-faulted slots alone).
++static void fault_stream_slot(moe_cpu_dev_state & st, int dev, int si, bool only_if_failed_flag = false) noexcept {
++    if (si < 0 || si >= kMaxStreamSlots) {
++        return;
++    }
++    bool     first    = false;
++    bool     had_page = false;
++    uint32_t st_status = 0u, st_to = 0u, st_ov = 0u;
++    {
++        std::lock_guard<std::mutex> lk(st.mu);
++        moe_cpu_stream_slot & slot = st.slots[si];
++        if (slot.faulted.load(std::memory_order_acquire)) {
++            return;
++        }
++        moe_cpu_doorbell_page * page = slot.page_host_atomic.load(std::memory_order_acquire);
++        if (only_if_failed_flag) {
++            if (page == nullptr || __atomic_load_n(&page->failed_flag, __ATOMIC_ACQUIRE) == 0u) {
++                return;
++            }
++        } else if (page != nullptr) {
++            __atomic_store_n(&page->failed_flag, 1u, __ATOMIC_RELEASE);
++        }
++        if (page != nullptr) {
++            __atomic_store_n(&page->live_pcie_q16, 65536u, __ATOMIC_RELEASE);
++            had_page  = true;
++            st_status = page->status;
++            st_to     = page->gpu_timeouts;
++            st_ov     = page->gpu_overflows;
++        }
++        slot.faulted.store(true, std::memory_order_release);
++        first = true;
++    }
++    if (!first) {
++        return;
++    }
++    if (had_page) {
++        GGML_LOG_ERROR("moe_cpu_pool: dev %d slot %d doorbell failed_flag=1 "
++                       "(status=%u timeouts=%u overflows=%u); isolating faulty stream slot\n",
++                       dev, si, st_status, st_to, st_ov);
++    } else {
++        GGML_LOG_ERROR("moe_cpu_pool: dev %d slot %d fault; isolating faulty stream slot\n", dev, si);
++    }
++    invalidate_device_graph(st, dev, "slot_fault");
++    bool any_healthy = false;
++    {
++        std::lock_guard<std::mutex> lk(st.mu);
++        const int n = st.slot_table.n_slots;
++        for (int i = 0; i < n; ++i) {
++            if (!st.slots[i].faulted.load(std::memory_order_acquire)) {
++                any_healthy = true;
++                break;
++            }
++        }
++    }
++    if (!any_healthy && st.active.load(std::memory_order_acquire)) {
++        deactivate_device_atomic(st, dev);
+     }
+ }
+ 
++// Returns true when the device has no healthy stream slot left (fully faulted / deactivated).
+ static bool check_device_faulted_atomic(moe_cpu_dev_state & st, int dev) noexcept {
+-    moe_cpu_doorbell_page * page = st.page_host_atomic.load(std::memory_order_acquire);
+-    if (page != nullptr && __atomic_load_n(&page->failed_flag, __ATOMIC_ACQUIRE) != 0u) {
+-        if (!st.fault_logged.exchange(true, std::memory_order_acq_rel)) {
+-            GGML_LOG_ERROR("moe_cpu_pool: dev %d doorbell failed_flag=1 "
+-                           "(status=%u timeouts=%u overflows=%u); disabling CPU-miss pool on this device\n",
+-                           dev, page->status, page->gpu_timeouts, page->gpu_overflows);
+-        }
+-        deactivate_device_atomic(st);
++    const int n = st.n_stream_slots.load(std::memory_order_acquire);
++    if (n <= 0) {
++        return false;
++    }
++    bool any_faulted = false;
++    for (int si = 0; si < n; ++si) {
++        if (st.slots[si].faulted.load(std::memory_order_acquire)) {
++            any_faulted = true;
++            continue;
++        }
++        moe_cpu_doorbell_page * page = st.slots[si].page_host_atomic.load(std::memory_order_acquire);
++        if (page != nullptr && __atomic_load_n(&page->failed_flag, __ATOMIC_ACQUIRE) != 0u) {
++            fault_stream_slot(st, dev, si, /*only_if_failed_flag=*/true);
++            if (st.slots[si].faulted.load(std::memory_order_acquire)) {
++                any_faulted = true;
++            }
++        }
++    }
++    if (!any_faulted) {
++        return false;
++    }
++    bool any_healthy = false;
++    for (int si = 0; si < n; ++si) {
++        if (!st.slots[si].faulted.load(std::memory_order_acquire)) {
++            any_healthy = true;
++            break;
++        }
++    }
++    if (!any_healthy) {
++        if (st.active.load(std::memory_order_acquire)) {
++            deactivate_device_atomic(st, dev);
++        }
+         return true;
+     }
+     return false;
+@@ -687,10 +898,13 @@ static void win32_atexit_abort_only() noexcept {
+         st.hot_until_ns.store(0, std::memory_order_release);
+         st.dispatcher_stop.store(true, std::memory_order_release);
+         st.wake_epoch.fetch_add(1u, std::memory_order_release);
+-        moe_cpu_doorbell_page * page = st.page_host_atomic.load(std::memory_order_acquire);
+-        if (page != nullptr) {
+-            __atomic_store_n(&page->live_pcie_q16, 65536u, __ATOMIC_RELEASE);
+-            __atomic_store_n(&page->abort_flag, 1u, __ATOMIC_RELEASE);
++        const int n = st.n_stream_slots.load(std::memory_order_acquire);
++        for (int si = 0; si < n; ++si) {
++            moe_cpu_doorbell_page * page = st.slots[si].page_host_atomic.load(std::memory_order_acquire);
++            if (page != nullptr) {
++                __atomic_store_n(&page->live_pcie_q16, 65536u, __ATOMIC_RELEASE);
++                __atomic_store_n(&page->abort_flag, 1u, __ATOMIC_RELEASE);
++            }
+         }
+     }
+     g_active_dev_count.store(0, std::memory_order_release);
+@@ -718,8 +932,30 @@ static bool use_avx2_runtime() noexcept {
+     return avx2;
+ }
+ 
+-static void execute_doorbell_request(int dev, moe_cpu_dev_state & st, uint32_t seq) {
+-    moe_cpu_doorbell_page * page = st.page_host;
++// wip/moe-cpu-overlap B4: stack-local RAII list of pinned host-pool slot reader counters.
++// Every pin taken before a CPU read stays held until run_batch() has finished reading the slot bytes.
++struct moe_cpu_pool_slot_pins {
++    std::atomic<uint32_t> * counters[2 * MOE_CPU_POOL_MAX_JOBS];
++    int                     n = 0;
++
++    ~moe_cpu_pool_slot_pins() {
++        for (int i = 0; i < n; ++i) {
++            counters[i]->fetch_sub(1u, std::memory_order_release);
++        }
++    }
++
++    void add(std::atomic<uint32_t> * c) noexcept {
++        if (n < (int) (sizeof(counters) / sizeof(counters[0]))) {
++            counters[n++] = c;
++        }
++    }
++};
++
++static void execute_doorbell_request(int dev, moe_cpu_dev_state & st, int si, uint32_t seq) {
++    if (si < 0 || si >= kMaxStreamSlots) {
++        return;
++    }
++    moe_cpu_doorbell_page * page = st.slots[si].page_host_atomic.load(std::memory_order_acquire);
+     if (page == nullptr) {
+         return;
+     }
+@@ -746,10 +982,12 @@ static void execute_doorbell_request(int dev, moe_cpu_dev_state & st, uint32_t s
+                      x_row_bytes <= MOE_CPU_POOL_X_BUF_BYTES;
+ 
+     moe_cpu_gemv_task tasks[MOE_CPU_POOL_MAX_JOBS];
+-    int     n_tasks      = 0;
+-    int64_t expert_bytes = 0;
+-    int64_t l2_reads     = 0;
+-    int64_t host_reads   = 0;
++    int     n_tasks          = 0;
++    int64_t expert_bytes     = 0;
++    int64_t l2_reads         = 0;
++    int64_t host_reads       = 0;
++    int64_t fence_fallbacks  = 0;
++    moe_cpu_pool_slot_pins pins{};
+ 
+     if (req_valid) {
+         const size_t row_b = moe_cpu_row_bytes_for_qtype(desc.qtype, desc.ncols_x);
+@@ -759,14 +997,14 @@ static void execute_doorbell_request(int dev, moe_cpu_dev_state & st, uint32_t s
+         if (req_valid && desc.up_pool_base != nullptr) {
+             const size_t up_span = desc.up_src_off + (size_t) (desc.nrows_x - 1) * desc.up_row_stride + row_b;
+             if (desc.up_pool_slots <= 0 || desc.up_pool_host_bytes < desc.up_host_bytes ||
+-                up_span > desc.up_pool_host_bytes) {
++                up_span > desc.up_pool_host_bytes || up_span > desc.up_host_bytes) {
+                 req_valid = false;
+             }
+         }
+         if (req_valid && desc.is_glu && desc.gate_pool_base != nullptr) {
+             const size_t gt_span = desc.gate_src_off + (size_t) (desc.nrows_x - 1) * desc.gate_row_stride + row_b;
+             if (desc.gate_pool_slots <= 0 || desc.gate_pool_host_bytes < desc.gate_host_bytes ||
+-                gt_span > desc.gate_pool_host_bytes) {
++                gt_span > desc.gate_pool_host_bytes || gt_span > desc.gate_host_bytes) {
+                 req_valid = false;
+             }
+         }
+@@ -784,9 +1022,29 @@ static void execute_doorbell_request(int dev, moe_cpu_dev_state & st, uint32_t s
+                     req_valid = false;
+                     break;
+                 }
+-                up_ptr = (const uint8_t *) desc.up_pool_base +
+-                         (size_t) up_ps * desc.up_pool_host_bytes + desc.up_src_off;
+-                ++l2_reads;
++                // B4 Dekker seq_cst pin -> verify raw expert -> fall back to host master on mismatch.
++                bool use_l2 = true;
++                const moe_cpu_pool_slot_fence & uf = desc.up_pool_fence;
++                if (uf.cpu_readers != nullptr && uf.slot_expert != nullptr && up_ps < uf.n_slots) {
++                    uf.cpu_readers[up_ps].fetch_add(1u, std::memory_order_seq_cst);
++                    if (uf.slot_expert[up_ps].load(std::memory_order_seq_cst) == up_raw) {
++                        pins.add(&uf.cpu_readers[up_ps]);
++                    } else {
++                        // Slot was evicted/reassigned between devremap and CPU execution: fail safe.
++                        uf.cpu_readers[up_ps].fetch_sub(1u, std::memory_order_release);
++                        ++fence_fallbacks;
++                        use_l2 = false;
++                    }
++                }
++                if (use_l2) {
++                    up_ptr = (const uint8_t *) desc.up_pool_base +
++                             (size_t) up_ps * desc.up_pool_host_bytes + desc.up_src_off;
++                    ++l2_reads;
++                } else {
++                    up_ptr = (const uint8_t *) desc.up_host +
++                             (size_t) up_raw * desc.up_host_bytes + desc.up_src_off;
++                    ++host_reads;
++                }
+             } else {
+                 up_ptr = (const uint8_t *) desc.up_host +
+                          (size_t) up_raw * desc.up_host_bytes + desc.up_src_off;
+@@ -806,9 +1064,27 @@ static void execute_doorbell_request(int dev, moe_cpu_dev_state & st, uint32_t s
+                         req_valid = false;
+                         break;
+                     }
+-                    gate_ptr = (const uint8_t *) desc.gate_pool_base +
+-                               (size_t) gate_ps * desc.gate_pool_host_bytes + desc.gate_src_off;
+-                    ++l2_reads;
++                    bool use_l2 = true;
++                    const moe_cpu_pool_slot_fence & gf = desc.gate_pool_fence;
++                    if (gf.cpu_readers != nullptr && gf.slot_expert != nullptr && gate_ps < gf.n_slots) {
++                        gf.cpu_readers[gate_ps].fetch_add(1u, std::memory_order_seq_cst);
++                        if (gf.slot_expert[gate_ps].load(std::memory_order_seq_cst) == gate_raw) {
++                            pins.add(&gf.cpu_readers[gate_ps]);
++                        } else {
++                            gf.cpu_readers[gate_ps].fetch_sub(1u, std::memory_order_release);
++                            ++fence_fallbacks;
++                            use_l2 = false;
++                        }
++                    }
++                    if (use_l2) {
++                        gate_ptr = (const uint8_t *) desc.gate_pool_base +
++                                   (size_t) gate_ps * desc.gate_pool_host_bytes + desc.gate_src_off;
++                        ++l2_reads;
++                    } else {
++                        gate_ptr = (const uint8_t *) desc.gate_host +
++                                   (size_t) gate_raw * desc.gate_host_bytes + desc.gate_src_off;
++                        ++host_reads;
++                    }
+                 } else {
+                     gate_ptr = (const uint8_t *) desc.gate_host +
+                                (size_t) gate_raw * desc.gate_host_bytes + desc.gate_src_off;
+@@ -840,17 +1116,16 @@ static void execute_doorbell_request(int dev, moe_cpu_dev_state & st, uint32_t s
+     }
+ 
+     if (!req_valid || n_tasks != (int) n_jobs) {
+-        // Fail closed: mark failed_flag = 1 and DO NOT publish done_seq as ready so wait_acc_kernel
+-        // never copies stale out_buf values into dst.
++        // Fail closed: mark failed_flag = 1 on THIS stream slot only and DO NOT publish done_seq as
++        // ready so wait_acc_kernel never copies stale out_buf values into dst. Sibling streams keep
++        // their own doorbell pages and stay healthy.
+         page->status = 1u;
+         std::atomic_thread_fence(std::memory_order_release);
+         __atomic_store_n(&page->failed_flag, 1u, __ATOMIC_RELEASE);
+-        if (!st.fault_logged.exchange(true, std::memory_order_acq_rel)) {
+-            GGML_LOG_ERROR("moe_cpu_pool: dev %d invalid doorbell request seq=%u op_id=%u n_jobs=%u; "
+-                           "failing closed and disabling CPU-miss pool on this device\n",
+-                           dev, seq, op_id, n_jobs);
+-        }
+-        deactivate_device_atomic(st);
++        GGML_LOG_ERROR("moe_cpu_pool: dev %d slot %d invalid doorbell request seq=%u op_id=%u n_jobs=%u; "
++                       "failing closed and isolating this stream slot\n",
++                       dev, si, seq, op_id, n_jobs);
++        fault_stream_slot(st, dev, si);
+         return;
+     }
+ 
+@@ -865,6 +1140,9 @@ static void execute_doorbell_request(int dev, moe_cpu_dev_state & st, uint32_t s
+     st.stat_us.fetch_add(us > 0 ? us : 1, std::memory_order_relaxed);
+     st.stat_l2_reads.fetch_add(l2_reads, std::memory_order_relaxed);
+     st.stat_host_reads.fetch_add(host_reads, std::memory_order_relaxed);
++    if (fence_fallbacks > 0) {
++        st.stat_l2_fence_fallbacks.fetch_add(fence_fallbacks, std::memory_order_relaxed);
++    }
+ 
+     // Update online pcie_frac calibrator with actual token count (active_rows).
+     // When the AUTO wall-step oracle is active, it is the single authority for live_pcie_q16 and
+@@ -887,7 +1165,7 @@ static void execute_doorbell_request(int dev, moe_cpu_dev_state & st, uint32_t s
+             if (st.oracle.enabled()) {
+                 if (st.oracle.state() == MOE_CPU_ORACLE_STEADY_ACTIVE &&
+                     st.oracle.set_cand_pcie_frac(next)) {
+-                    store_live_pcie_q16(st, st.oracle.live_pcie_q16());
++                    store_live_pcie_q16_locked(st, st.oracle.live_pcie_q16());
+                     st.stat_pcie_updates.fetch_add(1, std::memory_order_relaxed);
+                     GGML_LOG_INFO("moe_cpu_pool: dev %d refined steady pcie_frac=%.2f (cpu=%.1f GB/s, link=%.1f GB/s)\n",
+                                   dev, st.oracle.cand_pcie_frac(),
+@@ -896,7 +1174,7 @@ static void execute_doorbell_request(int dev, moe_cpu_dev_state & st, uint32_t s
+             } else {
+                 st.stat_pcie_updates.fetch_add(1, std::memory_order_relaxed);
+                 dma_won_standdown = st.calibrator.dma_won();
+-                store_live_pcie_q16(st, moe_cpu_pool_pcie_frac_to_q16(next));
++                store_live_pcie_q16_locked(st, moe_cpu_pool_pcie_frac_to_q16(next));
+                 GGML_LOG_INFO("moe_cpu_pool: dev %d calibrated pcie_frac=%.2f (cpu=%.1f GB/s, link=%.1f GB/s%s)\n",
+                               dev, next, st.calibrator.last_cpu_gbs(), st.calibrator.link_gbs(),
+                               dma_won_standdown ? ", DMA-only -> deferring stand-down to pass end" : "");
+@@ -922,28 +1200,52 @@ static void execute_doorbell_request(int dev, moe_cpu_dev_state & st, uint32_t s
+     }
+ }
+ 
++// wip/moe-cpu-overlap B3: poll all allocated per-stream doorbell slots round-robin. Each request is
++// executed against the page of the slot that raised `req_seq`; faults isolate only that slot.
+ static void dispatcher_loop(int dev) {
+     moe_cpu_dev_state & st = g_devs_ptr()[dev];
++    int rr = 0;
+     for (;;) {
+         if (st.dispatcher_stop.load(std::memory_order_acquire)) {
+             return;
+         }
+-        moe_cpu_doorbell_page * page = st.page_host;
+-        if (page == nullptr) {
++        int n_slots = st.n_stream_slots.load(std::memory_order_acquire);
++        if (n_slots <= 0) {
+             std::unique_lock<std::mutex> lk(st.mu);
+             st.dispatcher_sleeping.store(true, std::memory_order_seq_cst);
+             st.wake_cv.wait(lk, [&]() {
+                 return st.dispatcher_stop.load(std::memory_order_acquire) ||
+-                       st.active_passes.load(std::memory_order_acquire) > 0;
++                       st.active_passes.load(std::memory_order_acquire) > 0 ||
++                       st.n_stream_slots.load(std::memory_order_acquire) > 0;
+             });
+             st.dispatcher_sleeping.store(false, std::memory_order_seq_cst);
+             continue;
+         }
++        if (n_slots > kMaxStreamSlots) {
++            n_slots = kMaxStreamSlots;
++        }
+ 
+-        const uint32_t cur_seq = __atomic_load_n(&page->req_seq, __ATOMIC_ACQUIRE);
+-        if (cur_seq != st.last_seen_seq) {
+-            st.last_seen_seq = cur_seq;
+-            execute_doorbell_request(dev, st, cur_seq);
++        bool handled = false;
++        for (int k = 0; k < n_slots; ++k) {
++            const int si = (rr + k) % n_slots;
++            moe_cpu_stream_slot & slot = st.slots[si];
++            if (slot.faulted.load(std::memory_order_acquire)) {
++                continue;
++            }
++            moe_cpu_doorbell_page * page = slot.page_host_atomic.load(std::memory_order_acquire);
++            if (page == nullptr) {
++                continue;
++            }
++            const uint32_t cur_seq = __atomic_load_n(&page->req_seq, __ATOMIC_ACQUIRE);
++            if (cur_seq != slot.last_seen_seq) {
++                slot.last_seen_seq = cur_seq;
++                rr = (si + 1) % n_slots;
++                execute_doorbell_request(dev, st, si, cur_seq);
++                handled = true;
++                break;
++            }
++        }
++        if (handled) {
+             continue;
+         }
+ 
+@@ -954,11 +1256,26 @@ static void dispatcher_loop(int dev) {
+             bool got = false;
+             for (int s = 0; s < 512; ++s) {
+                 host_cpu_pause();
+-                const uint32_t next_seq = __atomic_load_n(&page->req_seq, __ATOMIC_ACQUIRE);
+-                if (next_seq != st.last_seen_seq) {
+-                    st.last_seen_seq = next_seq;
+-                    execute_doorbell_request(dev, st, next_seq);
+-                    got = true;
++                for (int k = 0; k < n_slots; ++k) {
++                    const int si = (rr + k) % n_slots;
++                    moe_cpu_stream_slot & slot = st.slots[si];
++                    if (slot.faulted.load(std::memory_order_acquire)) {
++                        continue;
++                    }
++                    moe_cpu_doorbell_page * page = slot.page_host_atomic.load(std::memory_order_acquire);
++                    if (page == nullptr) {
++                        continue;
++                    }
++                    const uint32_t next_seq = __atomic_load_n(&page->req_seq, __ATOMIC_ACQUIRE);
++                    if (next_seq != slot.last_seen_seq) {
++                        slot.last_seen_seq = next_seq;
++                        rr = (si + 1) % n_slots;
++                        execute_doorbell_request(dev, st, si, next_seq);
++                        got = true;
++                        break;
++                    }
++                }
++                if (got) {
+                     break;
+                 }
+                 if (st.dispatcher_stop.load(std::memory_order_acquire)) {
+@@ -974,11 +1291,24 @@ static void dispatcher_loop(int dev) {
+             std::unique_lock<std::mutex> lk(st.mu);
+             st.dispatcher_sleeping.store(true, std::memory_order_seq_cst);
+             auto wake_pred = [&]() {
+-                return st.dispatcher_stop.load(std::memory_order_acquire) ||
+-                       st.active_passes.load(std::memory_order_acquire) > 0 ||
+-                       steady_now_ns() < st.hot_until_ns.load(std::memory_order_acquire) ||
+-                       st.wake_epoch.load(std::memory_order_seq_cst) != seen_wake ||
+-                       __atomic_load_n(&page->req_seq, __ATOMIC_ACQUIRE) != st.last_seen_seq;
++                if (st.dispatcher_stop.load(std::memory_order_acquire) ||
++                    st.active_passes.load(std::memory_order_acquire) > 0 ||
++                    steady_now_ns() < st.hot_until_ns.load(std::memory_order_acquire) ||
++                    st.wake_epoch.load(std::memory_order_seq_cst) != seen_wake) {
++                    return true;
++                }
++                const int ns = st.n_stream_slots.load(std::memory_order_acquire);
++                for (int si = 0; si < ns; ++si) {
++                    if (st.slots[si].faulted.load(std::memory_order_acquire)) {
++                        continue;
++                    }
++                    moe_cpu_doorbell_page * page = st.slots[si].page_host_atomic.load(std::memory_order_acquire);
++                    if (page != nullptr &&
++                        __atomic_load_n(&page->req_seq, __ATOMIC_ACQUIRE) != st.slots[si].last_seen_seq) {
++                        return true;
++                    }
++                }
++                return false;
+             };
+             if (!wake_pred()) {
+                 st.wake_cv.wait_for(lk, std::chrono::milliseconds(5), wake_pred);
+@@ -989,44 +1319,24 @@ static void dispatcher_loop(int dev) {
+ }
+ 
+ static bool ensure_device_ready_locked(int dev, moe_cpu_dev_state & st, int worker_threads) {
+-    if (st.page_host != nullptr && st.dispatcher_started.load(std::memory_order_acquire)) {
++    if (st.n_stream_slots.load(std::memory_order_acquire) > 0 &&
++        st.dispatcher_started.load(std::memory_order_acquire)) {
+         return true;
+     }
+ 
+-    int prev_dev = -1;
+-    const bool had_dev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+-    (void) cudaSetDevice(ggml_cuda_get_physical_device(dev));
+-
+-    if (st.page_host == nullptr) {
+-        void * h = nullptr;
+-        void * d = nullptr;
+-        const cudaError_t aerr = cudaHostAlloc(&h, sizeof(moe_cpu_doorbell_page),
+-                                               cudaHostAllocMapped | cudaHostAllocPortable);
+-        if (aerr != cudaSuccess || h == nullptr) {
+-            (void) cudaGetLastError();
+-            if (had_dev) { (void) cudaSetDevice(prev_dev); }
++    if (st.n_stream_slots.load(std::memory_order_acquire) == 0) {
++        // Slot 0 is allocated eagerly at arming: single-stream runs allocate exactly ONE doorbell page
++        // (57984 B), preserving Gate 87 and zero extra pinned RAM for sequential workloads. It stays
++        // UNBOUND (`bound = false`) until a real stream (including nullptr default stream) claims it.
++        st.live_pcie_q16_shadow.store(65536u, std::memory_order_release);
++        st.slot_table.reset();
++        if (!alloc_stream_slot_page_locked(dev, st, 0)) {
+             return false;
+         }
+-        std::memset(h, 0, sizeof(moe_cpu_doorbell_page));
+-        const cudaError_t gerr = cudaHostGetDevicePointer(&d, h, 0);
+-        if (gerr != cudaSuccess || d == nullptr) {
+-            (void) cudaGetLastError();
+-            (void) cudaFreeHost(h);
+-            if (had_dev) { (void) cudaSetDevice(prev_dev); }
++        if (!st.slot_table.add_slot(nullptr, /*is_bound=*/false)) {
+             return false;
+         }
+-        st.page_host               = (moe_cpu_doorbell_page *) h;
+-        st.page_dev                = (moe_cpu_doorbell_page *) d;
+-        st.page_host->dev_id       = (uint32_t) dev;
+-        st.page_host->live_pcie_q16 = 65536u;
+-        st.live_pcie_q16_shadow.store(65536u, std::memory_order_release);
+-        st.page_host_atomic.store(st.page_host, std::memory_order_release);
+-        st.page_dev_atomic.store(st.page_dev, std::memory_order_release);
+-        st.last_seen_seq = 0u;
+-    }
+-
+-    if (had_dev) {
+-        (void) cudaSetDevice(prev_dev);
++        st.n_stream_slots.store(st.slot_table.n_slots, std::memory_order_release);
+     }
+ 
+     g_worker_pool_ref().configure_threads(worker_threads);
+@@ -1056,11 +1366,14 @@ static void abort_device_waits(int dev) noexcept {
+         return;
+     }
+     moe_cpu_dev_state & st = g_devs_ptr()[dev];
+-    moe_cpu_doorbell_page * page = st.page_host_atomic.load(std::memory_order_acquire);
+-    if (page != nullptr) {
+-        // Set abort_flag ONLY; NEVER bump done_seq to a "ready" value so wait_acc_kernel exits
+-        // strictly as cancelled (s_ready = 0) and never copies uncomputed out_buf into dst.
+-        __atomic_store_n(&page->abort_flag, 1u, __ATOMIC_RELEASE);
++    const int n = st.n_stream_slots.load(std::memory_order_acquire);
++    for (int si = 0; si < n; ++si) {
++        moe_cpu_doorbell_page * page = st.slots[si].page_host_atomic.load(std::memory_order_acquire);
++        if (page != nullptr) {
++            // Set abort_flag ONLY; NEVER bump done_seq to a "ready" value so wait_acc_kernel exits
++            // strictly as cancelled (s_ready = 0) and never copies uncomputed out_buf into dst.
++            __atomic_store_n(&page->abort_flag, 1u, __ATOMIC_RELEASE);
++        }
+     }
+ }
+ 
+@@ -1070,25 +1383,35 @@ static void release_and_teardown_device(int dev) {
+     }
+     moe_cpu_dev_state & st = g_devs_ptr()[dev];
+     std::thread to_join;
+-    moe_cpu_doorbell_page * page_to_free = nullptr;
++    moe_cpu_doorbell_page * pages_to_free[kMaxStreamSlots] = {};
++    int n_pages_to_free = 0;
+     bool was_active = false;
+ 
+     {
+         std::lock_guard<std::mutex> lk(st.mu);
+         was_active = st.active.exchange(false, std::memory_order_acq_rel);
++        const int n_slots = st.n_stream_slots.load(std::memory_order_acquire);
++        if (was_active || n_slots > 0) {
++            // wip/moe-cpu-overlap B1: teardown changes capture topology (doorbell pages go away).
++            invalidate_device_graph(st, dev, "teardown");
++        }
+         st.oracle_active.store(false, std::memory_order_release);
++        st.oracle_steady_dma_only.store(false, std::memory_order_release);
+         st.dormant_pending.store(false, std::memory_order_release);
+         st.standdown_pending.store(false, std::memory_order_release);
+         st.active_passes.store(0, std::memory_order_release);
+         st.hot_until_ns.store(0, std::memory_order_release);
+         st.live_pcie_q16_shadow.store(65536u, std::memory_order_release);
+ 
+-        // Release any in-flight GPU wait kernel via abort_flag (NEVER bump done_seq).
+-        if (st.page_host != nullptr) {
+-            __atomic_store_n(&st.page_host->live_pcie_q16, 65536u, __ATOMIC_RELEASE);
+-            __atomic_store_n(&st.page_host->abort_flag, 1u, __ATOMIC_RELEASE);
+-            st.stat_gpu_timeouts.fetch_add((int64_t) st.page_host->gpu_timeouts, std::memory_order_relaxed);
+-            st.stat_gpu_overflows.fetch_add((int64_t) st.page_host->gpu_overflows, std::memory_order_relaxed);
++        // Release any in-flight GPU wait kernels via abort_flag (NEVER bump done_seq).
++        for (int si = 0; si < n_slots; ++si) {
++            moe_cpu_doorbell_page * page = st.slots[si].page_host_atomic.load(std::memory_order_acquire);
++            if (page != nullptr) {
++                __atomic_store_n(&page->live_pcie_q16, 65536u, __ATOMIC_RELEASE);
++                __atomic_store_n(&page->abort_flag, 1u, __ATOMIC_RELEASE);
++                st.stat_gpu_timeouts.fetch_add((int64_t) page->gpu_timeouts, std::memory_order_relaxed);
++                st.stat_gpu_overflows.fetch_add((int64_t) page->gpu_overflows, std::memory_order_relaxed);
++            }
+         }
+ 
+         st.dispatcher_stop.store(true, std::memory_order_seq_cst);
+@@ -1105,16 +1428,25 @@ static void release_and_teardown_device(int dev) {
+ 
+     {
+         std::lock_guard<std::mutex> lk(st.mu);
+-        page_to_free = st.page_host;
+-        st.page_host_atomic.store(nullptr, std::memory_order_release);
+-        st.page_dev_atomic.store(nullptr, std::memory_order_release);
+-        st.page_host = nullptr;
+-        st.page_dev  = nullptr;
++        const int n_slots = st.n_stream_slots.load(std::memory_order_acquire);
++        for (int si = 0; si < n_slots && si < kMaxStreamSlots; ++si) {
++            moe_cpu_stream_slot & slot = st.slots[si];
++            if (slot.page_host != nullptr) {
++                pages_to_free[n_pages_to_free++] = slot.page_host;
++            }
++            slot.page_host_atomic.store(nullptr, std::memory_order_release);
++            slot.page_dev_atomic.store(nullptr, std::memory_order_release);
++            slot.page_host     = nullptr;
++            slot.page_dev      = nullptr;
++            slot.faulted.store(false, std::memory_order_release);
++            slot.last_seen_seq = 0u;
++        }
++        st.slot_table.reset();   // clears stream keys and bound = false for every slot
++        st.n_stream_slots.store(0, std::memory_order_release);
+         st.ops.clear();
+         st.calibrator.reset();
+         st.oracle.reset();
+         st.dispatcher_sleeping.store(false, std::memory_order_release);
+-        st.last_seen_seq = 0u;
+         st.fault_logged.store(false, std::memory_order_relaxed);
+         st.dormant_logged.store(false, std::memory_order_relaxed);
+         st.dormant_pending.store(false, std::memory_order_release);
+@@ -1136,16 +1468,20 @@ static void release_and_teardown_device(int dev) {
+         }
+         st.stat_l2_reads.store(0, std::memory_order_relaxed);
+         st.stat_host_reads.store(0, std::memory_order_relaxed);
++        st.stat_l2_fence_fallbacks.store(0, std::memory_order_relaxed);
++        st.stat_graph_invalidations.store(0, std::memory_order_relaxed);
+     }
+ 
+-    if (page_to_free != nullptr) {
++    if (n_pages_to_free > 0) {
+         int prev_dev = -1;
+         const bool had_dev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+         (void) cudaSetDevice(ggml_cuda_get_physical_device(dev));
+-        // Synchronize the GPU BEFORE freeing the mapped doorbell page so no in-flight
++        // Synchronize the GPU BEFORE freeing any mapped doorbell page so no in-flight
+         // publish/wait_acc kernel can ever dereference freed mapped host memory.
+         (void) cudaDeviceSynchronize();
+-        (void) cudaFreeHost(page_to_free);
++        for (int i = 0; i < n_pages_to_free; ++i) {
++            (void) cudaFreeHost(pages_to_free[i]);
++        }
+         (void) cudaGetLastError();
+         if (had_dev) {
+             (void) cudaSetDevice(prev_dev);
+@@ -1183,7 +1519,18 @@ bool moe_cpu_pool_device_faulted(int device) {
+     if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+         return false;
+     }
+-    return check_device_faulted_atomic(g_devs_ptr()[device], device);
++    moe_cpu_dev_state & st = g_devs_ptr()[device];
++    (void) check_device_faulted_atomic(st, device);
++    const int n = st.n_stream_slots.load(std::memory_order_acquire);
++    if (n <= 0) {
++        return false;
++    }
++    for (int si = 0; si < n; ++si) {
++        if (st.slots[si].faulted.load(std::memory_order_acquire)) {
++            return true;
++        }
++    }
++    return false;
+ }
+ 
+ bool moe_cpu_pool_device_active(int device) {
+@@ -1215,17 +1562,57 @@ double moe_cpu_pool_get_pcie_frac(int device) {
+     return (double) q16 / 65536.0;
+ }
+ 
+-const uint32_t * moe_cpu_pool_pcie_q16_dev_ptr(int device) {
++const uint32_t * moe_cpu_pool_pcie_q16_dev_ptr(int device, void * stream) {
+     if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+         return nullptr;
+     }
+-    if (!moe_cpu_pool_device_active(device)) {
++    moe_cpu_dev_state & st = g_devs_ptr()[device];
++    // P2-1/P3-4: nullptr whenever inactive, settled in STEADY_DMA_ONLY, or the stream has no usable
++    // (non-faulted, non-overflow) slot; page_dev_atomic is loaded under st.mu.
++    if (!st.active.load(std::memory_order_acquire) ||
++        st.oracle_steady_dma_only.load(std::memory_order_acquire) ||
++        check_device_faulted_atomic(st, device)) {
+         return nullptr;
+     }
+-    moe_cpu_doorbell_page * page_dev = g_devs_ptr()[device].page_dev_atomic.load(std::memory_order_acquire);
++    std::lock_guard<std::mutex> lk(st.mu);
++    const int si = resolve_usable_stream_slot_locked(device, st, stream, /*allow_alloc=*/true);
++    if (si < 0) {
++        return nullptr;
++    }
++    moe_cpu_doorbell_page * page_dev = st.slots[si].page_dev_atomic.load(std::memory_order_acquire);
+     return page_dev != nullptr ? &page_dev->live_pcie_q16 : nullptr;
+ }
+ 
++bool moe_cpu_pool_stream_ready(int device, void * stream) {
++    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
++        return false;
++    }
++    moe_cpu_dev_state & st = g_devs_ptr()[device];
++    if (!st.active.load(std::memory_order_acquire) || check_device_faulted_atomic(st, device)) {
++        return false;
++    }
++    std::lock_guard<std::mutex> lk(st.mu);
++    return resolve_usable_stream_slot_locked(device, st, stream, /*allow_alloc=*/true) >= 0;
++}
++
++bool moe_cpu_pool_stream_active_for_capture(int device, void * stream) {
++    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
++        return false;
++    }
++    moe_cpu_dev_state & st = g_devs_ptr()[device];
++    if (st.oracle_steady_dma_only.load(std::memory_order_acquire)) {
++        return false;   // B1: STEADY_DMA_ONLY graphs capture zero CPU-pool nodes / mapped atomic reads
++    }
++    return moe_cpu_pool_stream_ready(device, stream);
++}
++
++bool moe_cpu_pool_steady_dma_only(int device) {
++    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
++        return false;
++    }
++    return g_devs_ptr()[device].oracle_steady_dma_only.load(std::memory_order_acquire);
++}
++
+ static constexpr int64_t kRecentHitWindowMinSamples = 2048;
+ static constexpr int64_t kRecentHitWindowRollAt     = 4096;
+ 
+@@ -1290,15 +1677,25 @@ void moe_cpu_pool_mark_device_fault(int device, const char * reason) {
+         return;
+     }
+     moe_cpu_dev_state & st = g_devs_ptr()[device];
+-    moe_cpu_doorbell_page * page = st.page_host_atomic.load(std::memory_order_acquire);
+-    if (page != nullptr) {
+-        __atomic_store_n(&page->failed_flag, 1u, __ATOMIC_RELEASE);
++    {
++        // P2-2: fault latch + live_pcie_q16=65536u under st.mu (serialized with broadcasts).
++        std::lock_guard<std::mutex> lk(st.mu);
++        const int n = st.slot_table.n_slots;
++        for (int si = 0; si < n; ++si) {
++            moe_cpu_stream_slot & slot = st.slots[si];
++            moe_cpu_doorbell_page * page = slot.page_host_atomic.load(std::memory_order_acquire);
++            if (page != nullptr) {
++                __atomic_store_n(&page->live_pcie_q16, 65536u, __ATOMIC_RELEASE);
++                __atomic_store_n(&page->failed_flag, 1u, __ATOMIC_RELEASE);
++            }
++            slot.faulted.store(true, std::memory_order_release);
++        }
+     }
+     if (!st.fault_logged.exchange(true, std::memory_order_acq_rel)) {
+         GGML_LOG_ERROR("moe_cpu_pool: dev %d fail-closed fault (%s); disabling CPU-miss pool on this device\n",
+                        device, reason != nullptr ? reason : "unknown");
+     }
+-    deactivate_device_atomic(st);
++    deactivate_device_atomic(st, device);
+ }
+ 
+ bool moe_cpu_pool_configure_device(
+@@ -1334,7 +1731,7 @@ bool moe_cpu_pool_configure_device(
+ 
+     if (plan.dormant || !plan.enabled) {
+         // Stay completely dormant: zero threads created, zero micro-bench, zero mapped pages allocated.
+-        deactivate_device_atomic(st);
++        deactivate_device_atomic(st, device);
+         return false;
+     }
+ 
+@@ -1381,28 +1778,41 @@ bool moe_cpu_pool_configure_device(
+     }
+ 
+     const bool was_active = st.active.load(std::memory_order_acquire);
++    st.fault_logged.store(false, std::memory_order_relaxed);
++    st.dormant_logged.store(false, std::memory_order_relaxed);
++    st.dormant_pending.store(false, std::memory_order_release);
++    st.standdown_pending.store(false, std::memory_order_release);
++    {
++        // P3-2: clean (re-)arm clears abort/failed flags AND per-slot fault isolation BEFORE the
++        // live_pcie_q16 broadcast, so a previously faulted slot receives the fresh init value.
++        const int n_slots = st.n_stream_slots.load(std::memory_order_acquire);
++        for (int si = 0; si < n_slots; ++si) {
++            moe_cpu_doorbell_page * page = st.slots[si].page_host_atomic.load(std::memory_order_acquire);
++            if (page != nullptr) {
++                __atomic_store_n(&page->abort_flag, 0u, __ATOMIC_RELEASE);
++                __atomic_store_n(&page->failed_flag, 0u, __ATOMIC_RELEASE);
++            }
++            st.slots[si].faulted.store(false, std::memory_order_release);
++        }
++    }
+     if (!was_active) {
+         // When the AUTO wall-step oracle is active, calibrator runs with force_cpu_on=true so
+         // only the wall-step oracle decides DMA-only stand-down (single authority).
+         st.calibrator.configure(plan, link_gbs, /*force_cpu_on=*/(cfg.mode == MOE_CPU_POOL_FORCE || use_oracle));
+         st.oracle.configure(use_oracle, plan.initial_pcie_frac, in.thr.batch_dma_max_rows, bench_gbs, link_gbs);
+         st.oracle_active.store(use_oracle, std::memory_order_release);
++        st.oracle_steady_dma_only.store(false, std::memory_order_release);
+         const uint32_t init_q16 = use_oracle
+             ? st.oracle.live_pcie_q16()
+             : moe_cpu_pool_pcie_frac_to_q16(plan.initial_pcie_frac);
+-        store_live_pcie_q16(st, init_q16);
+-    } else if (link_gbs > 0.0) {
+-        st.calibrator.set_link_gbs(link_gbs);
+-        st.oracle.set_link_gbs(link_gbs);
+-    }
+-
+-    st.fault_logged.store(false, std::memory_order_relaxed);
+-    st.dormant_logged.store(false, std::memory_order_relaxed);
+-    st.dormant_pending.store(false, std::memory_order_release);
+-    st.standdown_pending.store(false, std::memory_order_release);
+-    if (st.page_host != nullptr) {
+-        __atomic_store_n(&st.page_host->abort_flag, 0u, __ATOMIC_RELEASE);
+-        __atomic_store_n(&st.page_host->failed_flag, 0u, __ATOMIC_RELEASE);
++        store_live_pcie_q16_locked(st, init_q16);
++    } else {
++        if (link_gbs > 0.0) {
++            st.calibrator.set_link_gbs(link_gbs);
++            st.oracle.set_link_gbs(link_gbs);
++        }
++        // Re-sync live_pcie_q16 on any slot just cleared from fault isolation.
++        store_live_pcie_q16_locked(st, st.live_pcie_q16_shadow.load(std::memory_order_acquire));
+     }
+     if (!st.active.exchange(true, std::memory_order_acq_rel)) {
+         g_active_dev_count.fetch_add(1, std::memory_order_acq_rel);
+@@ -1436,9 +1846,26 @@ void moe_cpu_pool_pass_begin(int device, void * stream, int pass_mmi_ntok) {
+         {
+             std::lock_guard<std::mutex> lk(st.mu);
+             if (st.oracle.enabled()) {
++                const moe_cpu_pool_oracle_state prev_state = st.oracle.state();
+                 dec = st.oracle.observe_pass(now_ns, pass_mmi_ntok, r_rate);
+-                if (dec.changed) {
+-                    store_live_pcie_q16(st, dec.live_pcie_q16);
++                const moe_cpu_pool_graph_event gev =
++                        moe_cpu_pool_oracle_graph_event(prev_state, st.oracle.state());
++                if (gev == MOE_CPU_GRAPH_EVENT_ENTER_STEADY_DMA) {
++                    // B1: settled DMA-only -> recapture WITHOUT publish/wait nodes and WITHOUT mapped
++                    // PCIe atomic reads in moe_cache_remap_kernel.
++                    st.oracle_steady_dma_only.store(true, std::memory_order_release);
++                    store_live_pcie_q16_locked(st, 65536u);
++                    st.stat_pcie_updates.fetch_add(1, std::memory_order_relaxed);
++                    invalidate_device_graph(st, device, "oracle_enter_steady_dma_only");
++                } else if (gev == MOE_CPU_GRAPH_EVENT_EXIT_STEADY_DMA) {
++                    // B1: leaving STEADY_DMA_ONLY (e.g. REPROBE_CPU) -> recapture WITH CPU pool re-wired.
++                    st.oracle_steady_dma_only.store(false, std::memory_order_release);
++                    store_live_pcie_q16_locked(st, dec.live_pcie_q16);
++                    st.stat_pcie_updates.fetch_add(1, std::memory_order_relaxed);
++                    invalidate_device_graph(st, device, "oracle_exit_steady_dma_only");
++                } else if (dec.changed) {
++                    // Intra-ABBA A <-> B toggles only move mapped live_pcie_q16: zero recapture.
++                    store_live_pcie_q16_locked(st, dec.live_pcie_q16);
+                     st.stat_pcie_updates.fetch_add(1, std::memory_order_relaxed);
+                 }
+             }
+@@ -1506,7 +1933,7 @@ void moe_cpu_pool_pass_end(int device, void * stream) {
+         const int64_t acc  = st.stat_route_accesses.load(std::memory_order_relaxed);
+         const moe_cpu_pool_thresholds thr{};
+         const double hit_rate = (acc > 0) ? ((double) hits / (double) acc) : 0.0;
+-        deactivate_device_atomic(st);
++        deactivate_device_atomic(st, device);
+         if (!st.dormant_logged.exchange(true, std::memory_order_acq_rel)) {
+             GGML_LOG_INFO("moe_cpu_pool: dev %d entering runtime dormancy "
+                           "(hit_rate=%.2f%% >= %.0f%% over %lld accesses)\n",
+@@ -1514,7 +1941,7 @@ void moe_cpu_pool_pass_end(int device, void * stream) {
+         }
+     }
+     if (st.standdown_pending.exchange(false, std::memory_order_acq_rel)) {
+-        deactivate_device_atomic(st);
++        deactivate_device_atomic(st, device);
+     }
+     (void) check_device_faulted_atomic(st, device);
+ }
+@@ -1542,8 +1969,8 @@ moe_cpu_pool_launch_ctx moe_cpu_pool_publish(
+     }
+     moe_cpu_dev_state & st = g_devs_ptr()[dev];
+     if (!st.active.load(std::memory_order_acquire) || check_device_faulted_atomic(st, dev) ||
+-        st.page_dev == nullptr) {
+-        return lctx;
++        st.oracle_steady_dma_only.load(std::memory_order_acquire)) {
++        return lctx;   // B1: STEADY_DMA_ONLY graphs carry zero publish/wait nodes and zero mapped atomics
+     }
+ 
+     const moe_cpu_qtype qt = moe_cpu_pool_qtype_from_ggml(up_desc.wtype);
+@@ -1591,6 +2018,22 @@ moe_cpu_pool_launch_ctx moe_cpu_pool_publish(
+     const size_t gt_pool_host_bytes = is_glu ? gate_desc->pool_host_bytes : 0;
+     const int    gt_pool_slots      = is_glu ? gate_desc->pool_slots : 0;
+     const moe_cpu_glu_op mapped_glu = is_glu ? map_ggml_glu(glu_op) : MOE_CPU_GLU_NONE;
++    const moe_cpu_pool_slot_fence up_fence = up_desc.up_pool_fence;
++    const moe_cpu_pool_slot_fence gt_fence = (is_glu && gate_desc != nullptr) ? gate_desc->up_pool_fence
++                                                                              : moe_cpu_pool_slot_fence{};
++
++    int si = -1;
++    moe_cpu_doorbell_page * page_dev = nullptr;
++    {
++        std::lock_guard<std::mutex> lk(st.mu);
++        si = resolve_usable_stream_slot_locked(dev, st, stream, /*allow_alloc=*/true);
++        if (si >= 0) {
++            page_dev = st.slots[si].page_dev_atomic.load(std::memory_order_acquire);
++        }
++    }
++    if (si < 0 || page_dev == nullptr) {
++        return lctx;   // faulted stream slot or > 4 concurrent streams: fail soft to pure GPU
++    }
+ 
+     uint32_t op_id = 0u;
+     {
+@@ -1616,6 +2059,12 @@ moe_cpu_pool_launch_ctx moe_cpu_pool_publish(
+                 d.up_pool_slots == up_desc.pool_slots &&
+                 d.gate_n_experts == gt_n_experts &&
+                 d.gate_pool_slots == gt_pool_slots &&
++                d.up_pool_fence.cpu_readers == up_fence.cpu_readers &&
++                d.up_pool_fence.slot_expert == up_fence.slot_expert &&
++                d.up_pool_fence.n_slots == up_fence.n_slots &&
++                d.gate_pool_fence.cpu_readers == gt_fence.cpu_readers &&
++                d.gate_pool_fence.slot_expert == gt_fence.slot_expert &&
++                d.gate_pool_fence.n_slots == gt_fence.n_slots &&
+                 d.qtype == qt &&
+                 d.ncols_x == (int) ncols_x &&
+                 d.nrows_x == (int) nrows_x &&
+@@ -1647,6 +2096,8 @@ moe_cpu_pool_launch_ctx moe_cpu_pool_publish(
+             nd.up_pool_slots        = up_desc.pool_slots;
+             nd.gate_n_experts       = gt_n_experts;
+             nd.gate_pool_slots      = gt_pool_slots;
++            nd.up_pool_fence        = up_fence;
++            nd.gate_pool_fence      = gt_fence;
+             nd.qtype                = qt;
+             nd.ncols_x              = (int) ncols_x;
+             nd.nrows_x              = (int) nrows_x;
+@@ -1665,7 +2116,7 @@ moe_cpu_pool_launch_ctx moe_cpu_pool_publish(
+     const uint32_t stride_col_y_bytes = stride_col_y_blocks     * (uint32_t) sizeof(block_q8_1);
+ 
+     moe_cpu_pool_publish_kernel<<<1, 256, 0, s>>>(
+-            st.page_dev,
++            page_dev,
+             op_id,
+             is_glu ? 1u : 0u,
+             up_desc.cpu_ids_dev,
+@@ -1686,11 +2137,13 @@ moe_cpu_pool_launch_ctx moe_cpu_pool_publish(
+         wddm_flush_stream(s);
+     }
+ 
+-    lctx.active    = true;
+-    lctx.is_glu    = is_glu;
+-    lctx.device    = dev;
+-    lctx.op_id     = op_id;
+-    lctx.capturing = capturing;
++    lctx.active       = true;
++    lctx.is_glu       = is_glu;
++    lctx.device       = dev;
++    lctx.slot_idx     = si;
++    lctx.op_id        = op_id;
++    lctx.capturing    = capturing;
++    lctx.doorbell_dev = (void *) page_dev;
+     return lctx;
+ }
+ 
+@@ -1708,20 +2161,17 @@ void moe_cpu_pool_wait_and_accumulate(
+         const moe_cpu_pool_fusion_args & fargs,
+         void *                           stream) {
+     if (!lctx.active || lctx.device < 0 || lctx.device >= GGML_CUDA_MAX_DEVICES ||
+-        dst == nullptr || stream == nullptr) {
+-        return;
+-    }
+-    moe_cpu_dev_state & st = g_devs_ptr()[lctx.device];
+-    if (st.page_dev == nullptr) {
++        lctx.doorbell_dev == nullptr || dst == nullptr || stream == nullptr) {
+         return;
+     }
++    moe_cpu_doorbell_page * page_dev = (moe_cpu_doorbell_page *) lctx.doorbell_dev;
+     const cudaStream_t s = (cudaStream_t) stream;
+     // Bounded spin cap: RDNA s_sleep(16) pauses 16 * 64 = 1024 scalar cycles (~0.35-0.5 us at 2-3 GHz),
+     // so 1,000,000 spins bounds wait time to ~350-500 ms (safely below Windows WDDM 2000 ms TDR).
+     constexpr uint32_t kMaxGpuSpins = 1000000u;
+ 
+     moe_cpu_pool_wait_acc_kernel<<<1, 256, 0, s>>>(
+-            st.page_dev,
++            page_dev,
+             dst,
+             lctx.is_glu ? nullptr : x_bias,
+             (!lctx.is_glu && x_scale_channel_dst) ? x_scale : nullptr,
+@@ -1769,6 +2219,8 @@ void moe_cpu_pool_report() {
+     int64_t tot_overflows  = 0;
+     int64_t tot_l2_reads   = 0;
+     int64_t tot_host_reads = 0;
++    int64_t tot_fallbacks  = 0;
++    int64_t tot_invalid    = 0;
+     for (int d = 0; d < GGML_CUDA_MAX_DEVICES; ++d) {
+         tot_batches    += devs[d].stat_batches.load(std::memory_order_relaxed);
+         tot_jobs       += devs[d].stat_jobs.load(std::memory_order_relaxed);
+@@ -1779,10 +2231,15 @@ void moe_cpu_pool_report() {
+         tot_overflows  += devs[d].stat_gpu_overflows.load(std::memory_order_relaxed);
+         tot_l2_reads   += devs[d].stat_l2_reads.load(std::memory_order_relaxed);
+         tot_host_reads += devs[d].stat_host_reads.load(std::memory_order_relaxed);
+-        moe_cpu_doorbell_page * page = devs[d].page_host_atomic.load(std::memory_order_acquire);
+-        if (page != nullptr) {
+-            tot_timeouts  += (int64_t) page->gpu_timeouts;
+-            tot_overflows += (int64_t) page->gpu_overflows;
++        tot_fallbacks  += devs[d].stat_l2_fence_fallbacks.load(std::memory_order_relaxed);
++        tot_invalid    += devs[d].stat_graph_invalidations.load(std::memory_order_relaxed);
++        const int n_slots = devs[d].n_stream_slots.load(std::memory_order_acquire);
++        for (int si = 0; si < n_slots; ++si) {
++            moe_cpu_doorbell_page * page = devs[d].slots[si].page_host_atomic.load(std::memory_order_acquire);
++            if (page != nullptr) {
++                tot_timeouts  += (int64_t) page->gpu_timeouts;
++                tot_overflows += (int64_t) page->gpu_overflows;
++            }
+         }
+     }
+     if (tot_jobs <= 0 && tot_timeouts <= 0 && tot_overflows <= 0) {
+@@ -1801,4 +2258,8 @@ void moe_cpu_pool_report() {
+                   get_env_config().l2_only ? "on" : "off",
+                   (long long) tot_updates, (long long) tot_timeouts, (long long) tot_overflows,
+                   use_avx2_runtime() ? "yes" : "scalar");
++    if (tot_fallbacks > 0 || tot_invalid > 0) {
++        GGML_LOG_INFO("moe_cpu_pool: l2_fence_fallbacks=%lld graph_invalidations=%lld\n",
++                      (long long) tot_fallbacks, (long long) tot_invalid);
++    }
+ }
+diff --git a/ggml/src/ggml-cuda/moe-cpu-pool.h b/ggml/src/ggml-cuda/moe-cpu-pool.h
+index 6639dbac1..e88ea6538 100644
+--- a/ggml/src/ggml-cuda/moe-cpu-pool.h
++++ b/ggml/src/ggml-cuda/moe-cpu-pool.h
+@@ -9,9 +9,20 @@
+ #include "ggml.h"
+ #include "moe-cpu-pool-plan.h"
+ 
++#include <atomic>
+ #include <cstddef>
+ #include <cstdint>
+ 
++// wip/moe-cpu-overlap B4: host-pool slot eviction fence view. The host pool publishes the raw expert
++// id of every CPU-readable L2 slot in `slot_expert[s]` (release, -1 when not CPU-safe). CPU readers
++// pin `cpu_readers[s]` (seq_cst), verify `slot_expert[s] == raw` (seq_cst), and unpin when done;
++// eviction first stores `slot_expert[s] = -1` (seq_cst) and only overwrites when `cpu_readers[s] == 0`.
++struct moe_cpu_pool_slot_fence {
++    std::atomic<uint32_t> * cpu_readers = nullptr; // [n_slots] active CPU reader refcount
++    std::atomic<int32_t>  * slot_expert = nullptr; // [n_slots] published raw expert id when live, else -1
++    int                     n_slots     = 0;
++};
++
+ struct moe_cpu_pool_table_desc {
+     const void *    arena           = nullptr;
+     const void *    host            = nullptr;
+@@ -27,14 +38,19 @@ struct moe_cpu_pool_table_desc {
+     ggml_type       wtype           = GGML_TYPE_COUNT;
+     bool            layout_ok       = false;
+     bool            active          = false;
++    // Fence view for THIS table's L2 host-pool slots (if pool-backed); a gate_desc passed to
++    // moe_cpu_pool_publish carries the gate table's fence in the same up_pool_fence field.
++    moe_cpu_pool_slot_fence up_pool_fence{};
+ };
+ 
+ struct moe_cpu_pool_launch_ctx {
+-    bool     active    = false;
+-    bool     is_glu    = false;
+-    int      device    = -1;
+-    uint32_t op_id     = 0;
+-    bool     capturing = false;
++    bool     active       = false;
++    bool     is_glu       = false;
++    int      device       = -1;
++    int      slot_idx     = -1;    // per-stream doorbell slot bound to this launch
++    uint32_t op_id        = 0;
++    bool     capturing    = false;
++    void *   doorbell_dev = nullptr; // device-visible mapped doorbell page of `slot_idx`
+ };
+ 
+ struct moe_cpu_pool_fusion_args {
+@@ -85,9 +101,21 @@ bool moe_cpu_pool_device_faulted(int device);
+ double moe_cpu_pool_get_pcie_frac(int device);
+ 
+ // Device-visible mapped pointer to live_pcie_q16 ([0..65536]) in the <64 KiB doorbell page
+-// when `device` is armed & active, or nullptr otherwise. Allows captured HIP/CUDA graphs to
+-// switch dynamically between CPU+GPU and DMA-only (65536u) with zero graph recapture.
+-const uint32_t * moe_cpu_pool_pcie_q16_dev_ptr(int device);
++// bound to `stream` when `device` is armed & active, or nullptr otherwise. Allows captured HIP/CUDA
++// graphs to switch dynamically between CPU+GPU and DMA-only (65536u) with zero graph recapture.
++const uint32_t * moe_cpu_pool_pcie_q16_dev_ptr(int device, void * stream = nullptr);
++
++// wip/moe-cpu-overlap B3: true iff `stream` maps to a healthy (non-faulted) per-stream doorbell slot
++// (lazily allocated up to 4 streams; a 5th concurrent stream fails soft to pure GPU and returns false).
++bool moe_cpu_pool_stream_ready(int device, void * stream);
++
++// wip/moe-cpu-overlap B1/B3: true iff captured graphs for `stream` may wire CPU-pool publish/wait nodes
++// and cpu_ids_dev. False in STEADY_DMA_ONLY (so recaptured graphs carry zero mapped PCIe atomic reads)
++// and for faulted / overflow streams.
++bool moe_cpu_pool_stream_active_for_capture(int device, void * stream);
++
++// wip/moe-cpu-overlap B1: true iff `device`'s AUTO oracle is currently settled in STEADY_DMA_ONLY.
++bool moe_cpu_pool_steady_dma_only(int device);
+ 
+ // Evaluate activation policy for `device` after arena sizing or residency change.
+ // Never spawns threads or allocates mapped memory when dormant (e.g. 100%-VRAM / hit_rate >= 99%).
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
+index 6fda3f52f..8f313515b 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.cu
++++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
+@@ -27,6 +27,7 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <map>
++#include <memory>
+ #include <stdint.h>
+ #if !defined(_WIN32)
+ #include <dirent.h>
+@@ -598,6 +599,12 @@ struct host_pool_t {
+     size_t      align       = 4096;
+     std::vector<int32_t>                 slot_expert;   // slot -> expert, -1 empty
+     std::unordered_map<int32_t, int32_t> expert_slot;
++    // wip/moe-cpu-overlap B4: host-pool slot eviction fence arrays shared lock-free with the CPU
++    // pool dispatcher (execute_doorbell_request). `fence_slot_expert[s]` publishes the raw expert id
++    // when slot `s` is CPU-readable (release), else -1; `cpu_readers[s]` counts pinned CPU readers.
++    // Eviction must store -1 (seq_cst) then observe cpu_readers == 0 (seq_cst) before overwriting bytes.
++    std::unique_ptr<std::atomic<uint32_t>[]> cpu_readers;
++    std::unique_ptr<std::atomic<int32_t>[]>  fence_slot_expert;
+     // Lifecycle per slot (TODO #87): 0 = free (never filled, or handed over and retired),
+     // 1 = resident, 2 = retiring (a bulk seed copied it into the arena wholesale, so it is freed once every
+     // in-flight copy drains).  There is no reserved/background state: the demand path fills and hands over
+@@ -1947,6 +1954,7 @@ static bool g_pool_cold = true;
+ static bool g_pool_cold_multidev = true;
+ static host_pool_t * table_pool_locked(table_t & t);
+ static int64_t pool_ram_cap_locked();   // wip/host-pool-speed W3: the RAM_PCT ceiling, measured once
++static void pool_slot_cpu_try_promote_fence_locked(host_pool_t & p, int s);
+ // The ONE predicate both the host-side cold decision (`pool_cold_slot_locked`) and the kernel-side cold
+ // description (`moe_cache_get_cold`) must agree on: if they disagree, the host emits a cold id that the kernel
+ // resolves from a different base, i.e. a silently wrong matmul.
+@@ -1982,7 +1990,12 @@ static int pool_cold_slot_locked(table_t & t, int32_t expert) {
+         return -1;
+     }
+     const int ps = it->second;
+-    return ps >= 0 && ps < p->slots && p->slot_state[(size_t) ps] == 1 ? ps : -1;
++    if (ps >= 0 && ps < p->slots && p->slot_state[(size_t) ps] == 1) {
++        // wip/moe-cpu-overlap P1-1: lazily promote a deferred D2H demote fence once the copy drained.
++        pool_slot_cpu_try_promote_fence_locked(*p, ps);
++        return ps;
++    }
++    return -1;
+ }
+ 
+ // wip/host-expert-eager-push (r210): can this table express EVERY expert as a remap id, i.e. is a
+@@ -4903,6 +4916,12 @@ static host_pool_t * table_pool_locked(table_t & t) {
+             p.src_host    = t.host;
+             p.slot_expert.assign((size_t) slots, -1);
+             p.slot_state.assign((size_t) slots, 0);
++            p.cpu_readers.reset(new std::atomic<uint32_t>[(size_t) slots]);
++            p.fence_slot_expert.reset(new std::atomic<int32_t>[(size_t) slots]);
++            for (int s = 0; s < slots; s++) {
++                p.cpu_readers[(size_t) s].store(0u, std::memory_order_relaxed);
++                p.fence_slot_expert[(size_t) s].store(-1, std::memory_order_relaxed);
++            }
+             p.slot_demoted.assign((size_t) slots, 0);
+             p.last.assign((size_t) t.n_experts, 0);
+             p.slot_ev.assign((size_t) slots * GGML_CUDA_MAX_DEVICES, nullptr);   // lazily created per device
+@@ -4967,11 +4986,58 @@ static host_pool_t * table_pool_locked(table_t & t) {
+     return res.first->second.failed ? nullptr : &res.first->second;
+ }
+ 
++// wip/moe-cpu-overlap B4: Dekker seq_cst interlock with execute_doorbell_request's CPU reader pin.
++// `pool_slot_cpu_unpublish_locked` first stores -1 (seq_cst) to block any NEW CPU pin, then loads
++// cpu_readers (seq_cst): returns previous published raw expert id (>= 0) when quiescent (safe to
++// overwrite), or -2 when a CPU reader is active (fence restored to prev; slot MUST NOT be overwritten).
++static int32_t pool_slot_cpu_unpublish_locked(host_pool_t & p, int s) {
++    if (p.fence_slot_expert == nullptr || s < 0 || s >= p.slots) {
++        return -1;
++    }
++    const int32_t prev = p.fence_slot_expert[(size_t) s].load(std::memory_order_relaxed);
++    p.fence_slot_expert[(size_t) s].store(-1, std::memory_order_seq_cst);
++    if (p.cpu_readers != nullptr && p.cpu_readers[(size_t) s].load(std::memory_order_seq_cst) != 0u) {
++        if (prev >= 0) {
++            p.fence_slot_expert[(size_t) s].store(prev, std::memory_order_release);
++        }
++        return -2;
++    }
++    return prev;
++}
++
++static void pool_slot_cpu_republish_locked(host_pool_t & p, int s, int32_t prev) {
++    if (p.fence_slot_expert != nullptr && s >= 0 && s < p.slots && prev >= 0) {
++        p.fence_slot_expert[(size_t) s].store(prev, std::memory_order_release);
++    }
++}
++
++static bool pool_slot_cpu_readers_busy(const host_pool_t & p, int s) {
++    return p.cpu_readers != nullptr && s >= 0 && s < p.slots &&
++           p.cpu_readers[(size_t) s].load(std::memory_order_seq_cst) != 0u;
++}
++
++static void pool_slot_cpu_clear_fence(host_pool_t & p, int s) {
++    if (p.fence_slot_expert != nullptr && s >= 0 && s < p.slots) {
++        p.fence_slot_expert[(size_t) s].store(-1, std::memory_order_seq_cst);
++    }
++}
++
++static void pool_slot_cpu_publish_fence(host_pool_t & p, int s, int32_t expert) {
++    if (p.fence_slot_expert != nullptr && s >= 0 && s < p.slots) {
++        p.fence_slot_expert[(size_t) s].store(expert, std::memory_order_release);
++    }
++}
++
+ // Non-blocking drain check across all devices for one host-pool slot.  Every caller that frees or
+ // overwrites a live/retiring pool slot must observe all recorded per-device `slot_ev` events drained
+ // first, because a process-wide pool slot can be read asynchronously by another stream or another device.
++// wip/moe-cpu-overlap B4: also refuses while any CPU-pool reader holds a Dekker pin on this slot.
+ // Caller holds `g_mutex`.
+ static bool pool_slot_drained_locked(const host_pool_t & p, int s) {
++    if (p.cpu_readers != nullptr && s >= 0 && s < p.slots &&
++        p.cpu_readers[(size_t) s].load(std::memory_order_seq_cst) != 0u) {
++        return false;
++    }
+     for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
+         const size_t idx = (size_t) s * GGML_CUDA_MAX_DEVICES + (size_t) d;
+         if (idx >= p.slot_ev.size() || p.slot_ev[idx] == nullptr) {
+@@ -4990,6 +5056,30 @@ static bool pool_slot_drained_locked(const host_pool_t & p, int s) {
+     return true;
+ }
+ 
++// wip/moe-cpu-overlap P1-1: async D2H demotes assign the live slot with publish_cpu_fence=false, so
++// fence_slot_expert stays -1 while the GPU->host DMA is still in flight. Once the slot's copy events
++// (and any transient readers) are drained, publish the raw expert id (release) so CPU readers start
++// hitting L2 with zero torn reads and zero stalls.
++static void pool_slot_cpu_try_promote_fence_locked(host_pool_t & p, int s) {
++    if (p.fence_slot_expert == nullptr || s < 0 || s >= p.slots) {
++        return;
++    }
++    if (p.fence_slot_expert[(size_t) s].load(std::memory_order_relaxed) >= 0) {
++        return;
++    }
++    if (p.slot_state[(size_t) s] != 1) {
++        return;
++    }
++    const int32_t e = p.slot_expert[(size_t) s];
++    if (e < 0) {
++        return;
++    }
++    if (!pool_slot_drained_locked(p, s)) {
++        return;
++    }
++    p.fence_slot_expert[(size_t) s].store(e, std::memory_order_release);
++}
++
+ // ADDITIVE lifecycle: free every pool slot whose arena copy has drained.  The pool holds the experts the
+ // arena does NOT, so once a block has been copied into the arena its pool entry is dead weight.  Slots
+ // still in transit (state 2) are skipped; non-blocking.  Caller holds `g_mutex`.
+@@ -4998,6 +5088,11 @@ static void pool_reap_locked(host_pool_t & p) {
+         pool_sink_reap_partials_locked(p);
+     }
+     for (int s = 0; s < p.slots; s++) {
++        if (p.slot_state[(size_t) s] == 1) {
++            // P1-1: promote any deferred async-D2H CPU fence once its copy has drained.
++            pool_slot_cpu_try_promote_fence_locked(p, s);
++            continue;
++        }
+         if (p.slot_state[(size_t) s] != 2) {
+             continue;
+         }
+@@ -5011,6 +5106,7 @@ static void pool_reap_locked(host_pool_t & p) {
+                 p.expert_slot.erase(it);
+             }
+         }
++        pool_slot_cpu_clear_fence(p, s);
+         p.slot_expert[(size_t) s] = -1;
+         p.slot_state[(size_t) s]  = 0;
+         p.gen++;
+@@ -5186,6 +5282,13 @@ static char * pool_peek_locked(host_pool_t & p, int expert, int * out_slot) {
+ // events are destroyed and the lazily opened source file is closed.  The map entry itself is erased by
+ // the caller (`g_host_pools` is the leaked container, not the entries).
+ static void pool_free_locked(host_pool_t & p) {
++    // wip/moe-cpu-overlap B4: unpublish every slot for CPU readers before tearing the pool down.
++    // Caller has already stopped the CPU-pool dispatcher and synchronized the devices.
++    if (p.fence_slot_expert != nullptr) {
++        for (int s = 0; s < p.slots; s++) {
++            p.fence_slot_expert[(size_t) s].store(-1, std::memory_order_seq_cst);
++        }
++    }
+     for (size_t idx = 0; idx < p.slot_ev.size(); idx++) {
+         cudaEvent_t ev = p.slot_ev[idx];
+         if (ev != nullptr) {
+@@ -5311,7 +5414,7 @@ static int pool_free_slot_locked(host_pool_t & p, int keep_free = 0, bool do_rea
+     // run) and it slowed the batched arms measurably at npl 8 while changing no decision at all.
+     if (keep_free <= 0) {
+         for (int s = 0; s < p.slots; s++) {
+-            if (p.slot_expert[(size_t) s] < 0) {
++            if (p.slot_expert[(size_t) s] < 0 && !pool_slot_cpu_readers_busy(p, s)) {
+                 return s;
+             }
+         }
+@@ -5319,7 +5422,7 @@ static int pool_free_slot_locked(host_pool_t & p, int keep_free = 0, bool do_rea
+     }
+     int n_free = 0;
+     for (int s = 0; s < p.slots; s++) {
+-        if (p.slot_expert[(size_t) s] < 0 && ++n_free > keep_free) {
++        if (p.slot_expert[(size_t) s] < 0 && !pool_slot_cpu_readers_busy(p, s) && ++n_free > keep_free) {
+             return s;   // more than `keep_free` spare: this one is usable
+         }
+     }
+@@ -5335,10 +5438,13 @@ static int pool_free_slot_locked(host_pool_t & p, int keep_free = 0, bool do_rea
+ // another expert's bytes under eviction, so this is the only place that may mutate the pair (it was a
+ // separate `check_invariant()` helper before; keeping the mutation in one function is what made the checker
+ // dead code).
+-static void pool_slot_assign_locked(host_pool_t & p, int slot, int32_t expert) {
++static void pool_slot_assign_locked(host_pool_t & p, int slot, int32_t expert, bool publish_cpu_fence = true) {
+     if (slot < 0 || slot >= p.slots || expert < 0) {
+         return;
+     }
++    // wip/moe-cpu-overlap B4: block any new CPU pin before mutating slot content/occupancy; callers
++    // that overwrite a live slot already quiesced CPU readers via pool_slot_cpu_unpublish_locked().
++    pool_slot_cpu_clear_fence(p, slot);
+     const int32_t old = p.slot_expert[(size_t) slot];
+     if (old >= 0) {
+         const auto it = p.expert_slot.find(old);
+@@ -5367,6 +5473,11 @@ static void pool_slot_assign_locked(host_pool_t & p, int slot, int32_t expert) {
+             pe.abandoned = true;
+         }
+     }
++    // wip/moe-cpu-overlap B4/P1-1: publish raw expert id to CPU-pool readers (release after data
++    // visible). Async D2H demotes pass publish_cpu_fence=false and promote lazily after drain.
++    if (publish_cpu_fence) {
++        pool_slot_cpu_publish_fence(p, slot, expert);
++    }
+ }
+ 
+ #ifndef MOE_CACHE_STREAM_CAPTURING_DEFINED
+@@ -5804,6 +5915,7 @@ static void pool_sink_reap_partials_locked(host_pool_t & p) {
+         }
+         const int s_free = pe.slot;
+         if (s_free >= 0 && s_free < p.slots && p.slot_state[(size_t) s_free] == 3) {
++            pool_slot_cpu_clear_fence(p, s_free);
+             p.slot_expert[(size_t) s_free] = -1;
+             p.slot_state[(size_t) s_free]  = 0;
+             pool_sink_clear_slot_meta(p, s_free);
+@@ -6070,6 +6182,7 @@ static bool pool_mirror_bulk_fill_locked(host_pool_t & p, const table_t & t) {
+         p.slot_expert[(size_t) e] = e;
+         p.expert_slot[e]          = e;
+         p.slot_state[(size_t) e]  = 1;
++        pool_slot_cpu_publish_fence(p, e, e);
+         p.last[(size_t) e]        = ++p.clock;
+         p.fills++;
+     }
+@@ -6348,8 +6461,17 @@ static void pool_rerank_from_heat_locked(table_t & t) {
+     int freed = 0;
+     for (int sl = 0; sl < pool->slots; sl++) {
+         const int32_t e = pool->slot_expert[(size_t) sl];
+-        if (e < 0 || pool->slot_state[(size_t) sl] != 1 || keep.count(e) != 0 ||
+-            !pool_slot_drained_locked(*pool, sl)) {
++        if (e < 0 || pool->slot_state[(size_t) sl] != 1 || keep.count(e) != 0) {
++            continue;
++        }
++        // wip/moe-cpu-overlap B4: Dekker unpublish (seq_cst) then re-confirm readers == 0; a busy
++        // CPU reader keeps the slot live (victim skipped, fence restored after re-confirming drain).
++        if (pool_slot_cpu_readers_busy(*pool, sl)) {
++            continue;
++        }
++        const int32_t prev_fence = pool_slot_cpu_unpublish_locked(*pool, sl);
++        if (prev_fence == -2 || !pool_slot_drained_locked(*pool, sl)) {
++            pool_slot_cpu_republish_locked(*pool, sl, prev_fence);
+             continue;
+         }
+         pool->expert_slot.erase(e);
+@@ -7114,6 +7236,7 @@ static void pool_sink_demote_split_locked(table_t & t, host_pool_t & p, int32_t
+         return wm;
+     };
+     auto bind_partial = [&](int idx, int slot_id) {
++        pool_slot_cpu_clear_fence(p, slot_id);
+         p.slot_expert[(size_t) slot_id] = victim;
+         p.slot_state[(size_t) slot_id]  = 3;
+         pool_sink_clear_slot_meta(p, slot_id, /*clear_demoted*/ true);
+@@ -7207,6 +7330,9 @@ static void pool_sink_demote_split_locked(table_t & t, host_pool_t & p, int32_t
+                         !pool_slot_drained_locked(p, s2)) {
+                         continue;
+                     }
++                    if (pool_slot_cpu_readers_busy(p, s2)) {
++                        continue;   // wip/moe-cpu-overlap B4: pinned by a CPU-pool reader
++                    }
+                     const int64_t l2 = e2 < (int32_t) p.last.size() ? p.last[(size_t) e2] : 0;
+                     bool in_all = false;
+                     if (n_arena_tbls > 0 && t.expert_slot.find(e2) != t.expert_slot.end()) {
+@@ -7264,18 +7390,28 @@ static void pool_sink_demote_split_locked(table_t & t, host_pool_t & p, int32_t
+                         evict_s = best_lru_cold >= 0 ? best_lru_cold : best_lru_dem;
+                         evict_is_lru = (evict_s >= 0);
+                     }
+-                    if (evict_s >= 0 && pool_fence_cold_streams_on_slot_locked(p, evict_s, dev)) {
+-                        const int32_t old_e = p.slot_expert[(size_t) evict_s];
+-                        if (old_e >= 0) {
+-                            const auto oit = p.expert_slot.find(old_e);
+-                            if (oit != p.expert_slot.end() && oit->second == evict_s) {
+-                                p.expert_slot.erase(oit);
++                    if (evict_s >= 0) {
++                        // wip/moe-cpu-overlap B4: Dekker unpublish (seq_cst) -> readers == 0 -> drain.
++                        // A busy CPU reader or still-draining GPU copy skips this victim (fence restored).
++                        const int32_t prev_fence = pool_slot_cpu_unpublish_locked(p, evict_s);
++                        if (prev_fence == -2 || !pool_slot_drained_locked(p, evict_s) ||
++                            !pool_fence_cold_streams_on_slot_locked(p, evict_s, dev)) {
++                            pool_slot_cpu_republish_locked(p, evict_s, prev_fence);
++                            evict_s = -1;
++                            evict_is_lru = false;
++                        } else {
++                            const int32_t old_e = p.slot_expert[(size_t) evict_s];
++                            if (old_e >= 0) {
++                                const auto oit = p.expert_slot.find(old_e);
++                                if (oit != p.expert_slot.end() && oit->second == evict_s) {
++                                    p.expert_slot.erase(oit);
++                                }
+                             }
++                            p.gen++;
++                            s_sink = evict_s;
++                            g_sink_evicted++;
++                            if (evict_is_lru) { g_sink_split_lru_evicted++; }
+                         }
+-                        p.gen++;
+-                        s_sink = evict_s;
+-                        g_sink_evicted++;
+-                        if (evict_is_lru) { g_sink_split_lru_evicted++; }
+                     }
+                 }
+             }
+@@ -7334,6 +7470,7 @@ static void pool_sink_demote_split_locked(table_t & t, host_pool_t & p, int32_t
+                        pool_slot_drained_locked(p, s_sink),
+                        pool_cold_streams_drained_locked(p, p.sink_dev_mask),
+                        pool_sink_partial_post_compute_drained_locked(p, pe))) {
++            pool_slot_cpu_clear_fence(p, s_sink);
+             p.slot_expert[(size_t) s_sink] = -1;
+             p.slot_state[(size_t) s_sink]  = 0;
+             pool_sink_clear_slot_meta(p, s_sink);
+@@ -7361,7 +7498,9 @@ static void pool_sink_demote_split_locked(table_t & t, host_pool_t & p, int32_t
+     }
+ 
+     pe = {};
+-    pool_slot_assign_locked(p, s_sink, victim);
++    // P1-1: D2H slices were queued asynchronously; keep fence_slot_expert == -1 until drained
++    // (pool_slot_cpu_try_promote_fence_locked publishes the live expert later).
++    pool_slot_assign_locked(p, s_sink, victim, /*publish_cpu_fence=*/false);
+     pool_sink_sync_table_counts_locked(p);
+     if ((int) p.slot_demoted.size() == p.slots) {
+         p.slot_demoted[(size_t) s_sink] = 1;
+@@ -7838,6 +7977,7 @@ static int decode_pool_try_reserve_slot_locked(host_pool_t & p, const table_t &
+         p.slot_expert[(size_t) slot] >= 0 || !pool_slot_drained_locked(p, slot)) {
+         return -1;
+     }
++    pool_slot_cpu_clear_fence(p, slot);
+     p.slot_expert[(size_t) slot] = expert;
+     p.slot_state[(size_t) slot]  = 4;   // in-flight parallel decode L2 fill
+     p.gen++;
+@@ -8052,6 +8192,7 @@ static void decode_prefetch_release_entry_locked(decode_prefetch_entry_t & e, in
+                 p.base + (size_t) e.pool_slot * p.host_bytes == e.buf_host &&
+                 p.slot_state[(size_t) e.pool_slot] == 4 &&
+                 p.slot_expert[(size_t) e.pool_slot] == e.expert) {
++                pool_slot_cpu_clear_fence(p, e.pool_slot);
+                 p.slot_expert[(size_t) e.pool_slot] = -1;
+                 p.slot_state[(size_t) e.pool_slot]  = 0;
+                 p.gen++;
+@@ -8401,6 +8542,9 @@ static void expert_src_done(table_t & t, host_pool_t * pool, const expert_src_t
+             (void) cudaEventRecord(ev, st);
+         }
+         if (retire && src.pool_slot < (int) pool->slot_state.size()) {
++            // wip/moe-cpu-overlap B4: block NEW CPU pins (seq_cst) before retiring; already-pinned
++            // readers drain naturally and pool_reap_locked waits for cpu_readers == 0 before reuse.
++            pool_slot_cpu_clear_fence(*pool, src.pool_slot);
+             pool->slot_state[(size_t) src.pool_slot] = 2;
+             pool->gen++;
+         }
+@@ -8954,6 +9098,9 @@ moe_cache_alias access_locked(table_t & t, int32_t expert, void * stream,
+                         if (!pool_slot_drained_locked(*pool, s2)) {
+                             continue;
+                         }
++                        if (pool_slot_cpu_readers_busy(*pool, s2)) {
++                            continue;   // wip/moe-cpu-overlap B4: pinned by a CPU-pool reader
++                        }
+                         const int32_t l2 = e2 < (int32_t) pool->last.size() ? (int32_t) pool->last[(size_t) e2] : 0;
+                         if (best < 0 || l2 < best_last) {
+                             best = s2;
+@@ -8967,6 +9114,17 @@ moe_cache_alias access_locked(table_t & t, int32_t expert, void * stream,
+                         g_sink_decl_noslot++;
+                     }
+                 }
++                int32_t prev_fence = -1;
++                if (s_sink >= 0) {
++                    // wip/moe-cpu-overlap B4: Dekker unpublish (seq_cst) then re-confirm readers == 0 and
++                    // drained before overwriting slot bytes; a busy CPU reader declines this demote.
++                    prev_fence = pool_slot_cpu_unpublish_locked(*pool, s_sink);
++                    if (prev_fence == -2 || !pool_slot_drained_locked(*pool, s_sink)) {
++                        pool_slot_cpu_republish_locked(*pool, s_sink, prev_fence);
++                        g_sink_decl_noslot++;
++                        s_sink = -1;
++                    }
++                }
+                 if (s_sink >= 0) {
+                     // `MOE_HOST_POOL_SINK_FAULT` short-circuits the copy into the SAME failure branch a real
+                     // copy error takes: the demote is declined, nothing is published, the op proceeds.
+@@ -8977,13 +9135,17 @@ moe_cache_alias access_locked(table_t & t, int32_t expert, void * stream,
+                         if (!pool_sink_fault()) {
+                             (void) cudaGetLastError();
+                         }
++                        // P3-1: nothing was overwritten on a failed/skipped async copy; restore fence.
++                        pool_slot_cpu_republish_locked(*pool, s_sink, prev_fence);
+                         g_sink_decl_copy++;
+                     } else {
+                         cudaEvent_t ev = pool_slot_event(*pool, s_sink, t.device >= 0 ? t.device : 0);
+                     if (ev != nullptr) {
+                             (void) cudaEventRecord(ev, (cudaStream_t) stream);
+                         }
+-                        pool_slot_assign_locked(*pool, s_sink, victim);
++                        // P1-1: D2H copy is still in flight; publish_cpu_fence=false keeps
++                        // fence_slot_expert == -1 until pool_slot_drained_locked() succeeds.
++                        pool_slot_assign_locked(*pool, s_sink, victim, /*publish_cpu_fence=*/false);
+                         if ((int) pool->slot_demoted.size() == pool->slots) {
+                             pool->slot_demoted[(size_t) s_sink] = 1;
+                         }
+@@ -12598,6 +12760,7 @@ static bool cpu_pool_partition_table_locked(
+         const int32_t *        raw_ids,
+         int64_t                n_used,
+         int64_t                n_tok,
++        void *                 stream,
+         std::vector<int32_t> & cpu_ids_out,
+         int *                  n_cpu_misses_out) {
+     *n_cpu_misses_out = 0;
+@@ -12612,7 +12775,7 @@ static bool cpu_pool_partition_table_locked(
+     }
+     const int    max_cpu   = cpu_pool_table_max_jobs_locked(t, n_tok);
+     const double pcie_frac = moe_cpu_pool_get_pcie_frac(t.device);
+-    if (max_cpu <= 0 || pcie_frac >= 1.0) {
++    if (max_cpu <= 0 || pcie_frac >= 1.0 || !moe_cpu_pool_stream_ready(t.device, stream)) {
+         int64_t vram_hits = 0;
+         int64_t route_acc = 0;
+         for (int64_t i = 0; i < n; ++i) {
+@@ -13906,7 +14069,20 @@ void moe_cache_forget_all(int device) {
+     }
+     split_cold_free_locked(device, &dead_hosts, device < 0 || drop.size() == g_tables.size());
+     // The host pool is keyed by the master and holds PINNED memory: it must not outlive the model either.
++    // P1-3: on multi-GPU per-device teardown, a shared host_pool_t may still be referenced by a
++    // surviving peer device's table (!dropped[i]); only free/erase it on the LAST referring device
++    // teardown so peer dispatchers never dereference freed fence arrays / pool_base.
+     for (const void * h : dead_hosts) {
++        bool still_referenced = false;
++        for (size_t i = 0; i < g_tables.size(); i++) {
++            if (!dropped[i] && g_tables[i].host == h) {
++                still_referenced = true;
++                break;
++            }
++        }
++        if (still_referenced) {
++            continue;
++        }
+         const auto it = g_host_pools.find(h);
+         if (it != g_host_pools.end()) {
+             pool_free_locked(it->second);
+@@ -19107,6 +19283,7 @@ static int pool_fill_batch_locked(host_pool_t & p, const int32_t * want, int n)
+         if (slot < 0) {
+             break;
+         }
++        pool_slot_cpu_clear_fence(p, slot);
+         p.slot_expert[(size_t) slot] = e;
+         p.slot_state[(size_t) slot]  = 0;
+         p.gen++;
+@@ -19124,6 +19301,7 @@ static int pool_fill_batch_locked(host_pool_t & p, const int32_t * want, int n)
+         for (size_t i = 0; i < jobs.size(); i++) {
+             const int slot = slots[i];
+             if (!jobs[i].ok) {
++                pool_slot_cpu_clear_fence(p, slot);
+                 p.slot_expert[(size_t) slot] = -1;   // release the reservation: the serial loop retries it
+                 continue;
+             }
+@@ -20999,6 +21177,7 @@ static void decode_run_access_waves(std::unique_lock<std::mutex> & lock, int dev
+             if (ps >= 0) {
+                 const int idx_seen = pool_cand_seen++;
+                 if (!pool_probe_skipped && pool_probe_off >= 0 && idx_seen == pool_probe_off) {
++                    pool_slot_cpu_clear_fence(*pool, ps);
+                     pool->slot_expert[(size_t) ps] = -1;
+                     pool->slot_state[(size_t) ps]  = 0;
+                     pool->gen++;
+@@ -21006,6 +21185,7 @@ static void decode_run_access_waves(std::unique_lock<std::mutex> & lock, int dev
+                     continue;
+                 }
+                 if (!pool_base_skipped && pool_base_off >= 0 && idx_seen == pool_base_off) {
++                    pool_slot_cpu_clear_fence(*pool, ps);
+                     pool->slot_expert[(size_t) ps] = -1;
+                     pool->slot_state[(size_t) ps]  = 0;
+                     pool->gen++;
+@@ -21802,7 +21982,7 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
+             }
+         }
+         cpu_pool_used_here = cpu_pool_partition_table_locked(
+-                t, raw_flat.data(), n_used, n_tok, cpu_ids_plan, &cpu_pool_n_misses);
++                t, raw_flat.data(), n_used, n_tok, stream, cpu_ids_plan, &cpu_pool_n_misses);
+     }
+ 
+     std::vector<int32_t> gpu_used;
+@@ -21867,7 +22047,8 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
+         remap_post.resize((size_t) n_used * n_tok);
+     }
+     const int n_res_slots = t_post.slots;
+-    const bool cpu_still_active = cpu_pool_used_here && moe_cpu_pool_device_active(t_post.device);
++    const bool cpu_still_active = cpu_pool_used_here && moe_cpu_pool_device_active(t_post.device) &&
++                                  moe_cpu_pool_stream_ready(t_post.device, stream);
+     int n_active_cpu_misses = 0;
+     for (int64_t tok = 0; tok < n_tok; tok++) {
+         for (int64_t j = 0; j < n_used; j++) {
+@@ -22362,6 +22543,8 @@ static bool devremap_prep_locked(table_t & t, void * stream) {
+                 for (int ps = 0; ps < sm_pool->slots && ps < (int) sm_pool->slot_expert.size(); ps++) {
+                     const int32_t e = sm_pool->slot_expert[(size_t) ps];
+                     if (e >= 0 && e < t.n_experts && sm_pool->slot_state[(size_t) ps] == 1) {
++                        // P1-1: promote any deferred async-D2H CPU fence once its copy has drained.
++                        pool_slot_cpu_try_promote_fence_locked(*sm_pool, ps);
+                         t.dr_map_host[e] = t.slots + ps;
+                     }
+                 }
+@@ -22395,6 +22578,8 @@ static bool devremap_prep_locked(table_t & t, void * stream) {
+                 for (int ps = 0; ps < pool->slots && ps < (int) pool->slot_expert.size(); ps++) {
+                     const int32_t e = pool->slot_expert[(size_t) ps];
+                     if (e >= 0 && e < t.n_experts && pool->slot_state[(size_t) ps] == 1) {
++                        // P1-1: promote any deferred async-D2H CPU fence once its copy has drained.
++                        pool_slot_cpu_try_promote_fence_locked(*pool, ps);
+                         t.dr_map_host[e] = t.slots + ps;
+                         n_cold++;
+                     }
+@@ -22492,7 +22677,7 @@ static void devremap_submirror_repair_batch(std::unique_lock<std::mutex> & lock,
+         decay_call_locked(u, n_used);
+         if (u.cpu_ids_dev != nullptr && moe_cpu_pool_device_active(u.device)) {
+             cpu_used[j] = cpu_pool_partition_table_locked(
+-                    u, lag_snap[j].data(), n_used, n_tok, cpu_plan[j], &cpu_n_miss[j]);
++                    u, lag_snap[j].data(), n_used, n_tok, stream, cpu_plan[j], &cpu_n_miss[j]);
+         }
+         std::vector<int32_t> gpu_lag;
+         const std::vector<int32_t> * lag_for_gpu = &lag_snap[j];
+@@ -22554,7 +22739,8 @@ static void devremap_submirror_repair_batch(std::unique_lock<std::mutex> & lock,
+             remap.resize((size_t) n);
+         }
+         const int n_res_slots = u.slots;
+-        const bool cpu_still_active = cpu_used[j] && moe_cpu_pool_device_active(u.device);
++        const bool cpu_still_active = cpu_used[j] && moe_cpu_pool_device_active(u.device) &&
++                                      moe_cpu_pool_stream_ready(u.device, stream);
+         int n_active_cpu_misses = 0;
+         bool all_mapped = true;
+         for (int64_t i = 0; i < n; i++) {
+@@ -22801,7 +22987,14 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
+     int               n_jobs = 0;
+     const bool        use_flag        = n <= 256;
+     const bool        devremap_cpu_on = use_flag && moe_cpu_pool_devremap_enabled();
+-    const uint32_t *  live_q16_dev    = devremap_cpu_on ? moe_cpu_pool_pcie_q16_dev_ptr(device) : nullptr;
++    // wip/moe-cpu-overlap B1/B3: wire cpu_ids only when this stream has a healthy doorbell slot AND
++    // the AUTO oracle is not settled in STEADY_DMA_ONLY (recaptured graphs then issue zero mapped
++    // PCIe atomic reads in moe_cache_remap_kernel). Intra-ABBA A <-> B toggles keep the wiring so
++    // live_pcie_q16 switches with zero graph recapture.
++    const bool        cpu_capture_on  = devremap_cpu_on &&
++                                        moe_cpu_pool_stream_active_for_capture(device, stream);
++    const uint32_t *  live_q16_dev    = cpu_capture_on
++                                        ? moe_cpu_pool_pcie_q16_dev_ptr(device, stream) : nullptr;
+     jobs.cpu_pcie_q16_dev             = live_q16_dev;
+     const auto add_job = [&](table_t & u, int uid) {
+         const int j = n_jobs;
+@@ -22814,14 +23007,16 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
+         jobs.cpu_pcie_q16[j] = 65536u;
+         jobs.cpu_is_pool[j]  = 0;
+         cpu_kernel_wrote[j]  = false;
+-        if (devremap_cpu_on && u.cpu_ids_dev != nullptr && u.cpu_ids_cap >= n &&
++        if (cpu_capture_on && u.cpu_ids_dev != nullptr && u.cpu_ids_cap >= n &&
+             moe_cpu_pool_device_active(u.device) && !u.identity && u.host != nullptr &&
+             u.n_slices == 0 && u.slots > 0) {
+             const moe_cpu_qtype qt = moe_cpu_pool_qtype_from_ggml(u.wtype);
+             if (moe_cpu_pool_qtype_supported(qt)) {
+                 const int    max_cpu   = cpu_pool_table_max_jobs_locked(u, n_tok);
+                 const double pcie_frac = moe_cpu_pool_get_pcie_frac(u.device);
+-                if (max_cpu > 0 && (live_q16_dev != nullptr || pcie_frac < 1.0)) {
++                // P2-1: mask experts to CPU strictly when this stream has a live mapped doorbell page
++                // (live_q16_dev != nullptr); never fall back to static pcie_frac < 1.0 masking here.
++                if (max_cpu > 0 && live_q16_dev != nullptr) {
+                     jobs.cpu_ids[j]      = u.cpu_ids_dev;
+                     jobs.vram_slots[j]   = u.slots;
+                     jobs.cpu_max_jobs[j] = max_cpu;
+@@ -23119,15 +23314,21 @@ bool moe_cache_get_cpu_pool_table(const void * arena, struct moe_cpu_pool_table_
+         out->pool_slots      = 0;
+         out->device          = t.device;
+         out->wtype           = t.wtype;
++        out->up_pool_fence   = moe_cpu_pool_slot_fence{};
+         host_pool_t * p = table_pool_peek_locked(t);
+         if (pool_cold_geometry_ok(t, p) && p->base != nullptr && p->slots > 0) {
+             out->pool_base       = p->base;
+             out->pool_host_bytes = p->host_bytes;
+             out->pool_slots      = p->slots;
++            // wip/moe-cpu-overlap B4: share the Dekker slot eviction fence arrays with the CPU pool.
++            out->up_pool_fence.cpu_readers = p->cpu_readers.get();
++            out->up_pool_fence.slot_expert = p->fence_slot_expert.get();
++            out->up_pool_fence.n_slots     = p->slots;
+         }
+         out->layout_ok   = (t.n_slices == 0 && t.host != nullptr);
+         out->active      = !t.identity && out->layout_ok &&
+                            t.cpu_ids_dev != nullptr && moe_cpu_pool_device_active(t.device) &&
++                           !moe_cpu_pool_steady_dma_only(t.device) &&
+                            moe_cpu_pool_qtype_supported(moe_cpu_pool_qtype_from_ggml(t.wtype));
+         return true;
+     }
+diff --git a/tests/test-moe-cpu-pool.cpp b/tests/test-moe-cpu-pool.cpp
+index 1e5d1c91f..c5357e725 100644
+--- a/tests/test-moe-cpu-pool.cpp
++++ b/tests/test-moe-cpu-pool.cpp
+@@ -2520,6 +2520,820 @@ static void test_dekker_wakeup_stress() {
+                 (unsigned long long) kCycles, sum_wake_ms / (double) kCycles, max_wake_ms);
+ }
+ 
++// =================================================================================================
++// Test 6 (wip/moe-cpu-overlap Patch 2): Per-Stream Doorbell Pool Isolation (B3)
++// =================================================================================================
++
++static void test_per_stream_doorbell_pool() {
++    // Mirrors moe-cpu-pool.cu's per-stream doorbell slot pool (kMaxStreamSlots = 4, slot 0 allocated
++    // at arming, slots 1..3 lazily bound): 4 concurrent mock streams complete with independent seq
++    // numbers & payloads; a 5th stream fails soft to pure GPU; faulting stream 1 isolates ONLY slot 1.
++    constexpr int kRows = 128;
++    constexpr int kCols = 512;
++    constexpr int kMaxStreamSlots = 4;
++    constexpr int kIter = 64;
++    const size_t row_b = moe_cpu_row_bytes_for_qtype(MOE_CPU_QTYPE_Q4_K, kCols);
++
++    std::mt19937 rng(0xB3B3C0DEu);
++    std::uniform_int_distribution<int> dist_u8(0, 255);
++    std::uniform_int_distribution<int> dist_i8(-127, 127);
++
++    std::vector<uint8_t> weights((size_t) kRows * row_b);
++    for (size_t i = 0; i < weights.size(); ++i) { weights[i] = (uint8_t) dist_u8(rng); }
++    for (int r = 0; r < kRows; ++r) {
++        for (int b = 0; b < kCols / 256; ++b) {
++            auto * blk = (moe_cpu_block_q4_K *) (weights.data() + (size_t) r * row_b + (size_t) b * sizeof(moe_cpu_block_q4_K));
++            blk->d    = f32_to_f16(0.03f);
++            blk->dmin = f32_to_f16(0.01f);
++        }
++    }
++
++    // Distinct activation payload per stream so any cross-stream clobber is immediately detected.
++    std::vector<std::vector<moe_cpu_block_q8_1>> x_streams(5);
++    std::vector<std::vector<float>> ref_out(5, std::vector<float>((size_t) kRows, 0.0f));
++    for (int sid = 0; sid < 5; ++sid) {
++        x_streams[sid].resize((size_t) (kCols / 32));
++        for (size_t b = 0; b < x_streams[sid].size(); ++b) {
++            auto & yb = x_streams[sid][b];
++            yb.d = f32_to_f16(0.0625f * (float) (sid + 1) * ((b & 1u) != 0u ? -1.0f : 1.0f));
++            yb.s = (uint16_t) (sid * 13);
++            for (int k = 0; k < 32; ++k) {
++                yb.qs[k] = (int8_t) dist_i8(rng);
++            }
++        }
++        moe_cpu_gemv_rows(MOE_CPU_QTYPE_Q4_K, weights.data(), row_b, x_streams[sid].data(), kCols,
++                          ref_out[sid].data(), 0, kRows, false);
++    }
++    CHECK(float_ulp_diff(ref_out[0][0], ref_out[1][0]) != 0u || float_ulp_diff(ref_out[0][3], ref_out[1][3]) != 0u);
++
++    // P1-2/P2-3: drive the REAL inline binding helper from moe-cpu-pool-plan.h with explicit `bound`.
++    // Order A: Stream A (0x100) binds unbound slot 0, then nullptr must NOT collide -> slot 1.
++    {
++        moe_cpu_pool_stream_slot_table<kMaxStreamSlots> t;
++        CHECK(t.add_slot(nullptr, /*is_bound=*/false));
++        int si = -2;
++        bool need = false;
++        t.find_or_bind((void *) (uintptr_t) 0x100, /*allow_alloc=*/true, si, need);
++        CHECK(si == 0 && !need && t.bound[0] && t.stream[0] == (void *) (uintptr_t) 0x100);
++        t.find_or_bind(nullptr, true, si, need);
++        CHECK(si == 1 && need);   // nullptr is a real stream key: no collision with Stream A
++        CHECK(t.commit_alloc(si, nullptr));
++        CHECK(t.bound[1] && t.stream[1] == nullptr && t.n_slots == 2);
++        t.find_or_bind((void *) (uintptr_t) 0x100, true, si, need);
++        CHECK(si == 0 && !need);
++        t.find_or_bind(nullptr, true, si, need);
++        CHECK(si == 1 && !need);
++    }
++    // Order B: nullptr binds slot 0 (bound=true), then Stream A must NOT steal slot 0 -> slot 1.
++    {
++        moe_cpu_pool_stream_slot_table<kMaxStreamSlots> t;
++        CHECK(t.add_slot(nullptr, /*is_bound=*/false));
++        int si = -2;
++        bool need = false;
++        t.find_or_bind(nullptr, true, si, need);
++        CHECK(si == 0 && !need && t.bound[0] && t.stream[0] == nullptr);
++        t.find_or_bind((void *) (uintptr_t) 0x100, true, si, need);
++        CHECK(si == 1 && need);   // Stream A must not steal slot 0 from nullptr
++        CHECK(t.commit_alloc(si, (void *) (uintptr_t) 0x100));
++        CHECK(t.bound[1] && t.stream[1] == (void *) (uintptr_t) 0x100);
++        t.find_or_bind(nullptr, true, si, need);
++        CHECK(si == 0 && !need);
++        t.find_or_bind((void *) (uintptr_t) 0x100, true, si, need);
++        CHECK(si == 1 && !need);
++        void * extra[3] = { (void *) (uintptr_t) 0x200, (void *) (uintptr_t) 0x300, (void *) (uintptr_t) 0x400 };
++        for (int k = 0; k < 2; ++k) {
++            t.find_or_bind(extra[k], true, si, need);
++            CHECK(si == 2 + k && need);
++            CHECK(t.commit_alloc(si, extra[k]));
++        }
++        t.find_or_bind(extra[2], true, si, need);
++        CHECK(si == -1 && !need);   // 5th concurrent stream fail-soft
++        CHECK(t.n_slots == kMaxStreamSlots);
++        t.reset();
++        CHECK(t.n_slots == 0 && !t.bound[0] && t.stream[0] == nullptr);
++    }
++
++    struct mock_stream_slot {
++        std::vector<moe_cpu_block_q8_1> x;
++        std::vector<float>       out;
++        std::atomic<uint32_t>    req_seq{0};
++        std::atomic<uint32_t>    done_seq{0};
++        std::atomic<bool>        faulted{false};
++        uint32_t                 last_seen = 0;
++        uint32_t                 live_pcie_q16 = 65536u;
++    };
++    mock_stream_slot slots[kMaxStreamSlots];
++    std::mutex bind_mu;
++    moe_cpu_pool_stream_slot_table<kMaxStreamSlots> slot_table;
++    CHECK(slot_table.add_slot(nullptr, /*is_bound=*/false));   // armed slot 0, unbound
++    bool slot_ready[kMaxStreamSlots] = {};
++    int slot_of_sid[5] = { -1, -1, -1, -1, -1 };
++    std::atomic<int> n_slots{1};   // slot 0 allocated at device arming (single-stream doorbell)
++    std::atomic<uint32_t> live_pcie_shadow{65536u};
++    std::atomic<int> graph_invalidations{0};
++    std::atomic<uint64_t> served_requests{0};
++    std::atomic<bool> stop{false};
++    std::atomic<int> rr{0};
++
++    auto stream_key_of = [](int sid) -> void * {
++        return (void *) (uintptr_t) (0x100u * (uintptr_t) (sid + 1));
++    };
++    auto sid_of_slot = [&](int si) -> int {
++        for (int sid = 0; sid < 4; ++sid) {
++            if (slot_of_sid[sid] == si) {
++                return sid;
++            }
++        }
++        return -1;
++    };
++    auto find_or_bind = [&](int sid, bool allow_alloc) -> int {
++        std::lock_guard<std::mutex> blk(bind_mu);
++        void * key = stream_key_of(sid);
++        int si = -1;
++        bool need_alloc = false;
++        slot_table.find_or_bind(key, allow_alloc, si, need_alloc);
++        if (si < 0) {
++            return -1;   // fail-soft overflow (> 4 concurrent streams) -> pure GPU
++        }
++        if (need_alloc) {
++            if (si >= kMaxStreamSlots || !slot_table.commit_alloc(si, key)) {
++                return -1;
++            }
++        }
++        if (!slot_ready[si]) {
++            slots[si].faulted.store(false, std::memory_order_release);
++            slots[si].req_seq.store(0u, std::memory_order_release);
++            slots[si].done_seq.store(0u, std::memory_order_release);
++            slots[si].last_seen     = 0u;
++            slots[si].live_pcie_q16 = live_pcie_shadow.load(std::memory_order_acquire);
++            slots[si].x   = x_streams[sid];
++            slots[si].out.assign((size_t) kRows, 0.0f);
++            slot_ready[si] = true;
++            n_slots.store(slot_table.n_slots, std::memory_order_release);
++        }
++        slot_of_sid[sid] = si;
++        return si;
++    };
++    auto mock_publish = [&](int sid) -> int {
++        const int si = find_or_bind(sid, /*allow_alloc=*/true);
++        if (si < 0) {
++            return -1;
++        }
++        if (slots[si].faulted.load(std::memory_order_acquire)) {
++            return -1;   // faulted slot -> inactive launch ctx (wait_and_accumulate no-op)
++        }
++        return si;
++    };
++    auto broadcast_pcie_q16 = [&](uint32_t q16) {
++        live_pcie_shadow.store(q16, std::memory_order_release);
++        const int ns = n_slots.load(std::memory_order_acquire);
++        for (int i = 0; i < ns; ++i) {
++            if (!slots[i].faulted.load(std::memory_order_acquire)) {
++                slots[i].live_pcie_q16 = q16;
++            }
++        }
++    };
++    auto fault_slot = [&](int si) {
++        slots[si].live_pcie_q16 = 65536u;
++        slots[si].faulted.store(true, std::memory_order_release);
++        graph_invalidations.fetch_add(1, std::memory_order_relaxed);
++    };
++
++    moe_cpu_worker_pool pool;
++    pool.configure_threads(4);
++    const bool use_avx2 = moe_cpu_host_has_avx2_fma();
++
++    std::thread dispatcher([&]() {
++        while (!stop.load(std::memory_order_acquire)) {
++            const int ns = n_slots.load(std::memory_order_acquire);
++            bool handled = false;
++            for (int k = 0; k < ns; ++k) {
++                const int si = (rr.load(std::memory_order_relaxed) + k) % ns;
++                if (slots[si].faulted.load(std::memory_order_acquire)) {
++                    continue;
++                }
++                const uint32_t rq = slots[si].req_seq.load(std::memory_order_acquire);
++                if (rq == slots[si].last_seen) {
++                    continue;
++                }
++                slots[si].last_seen = rq;
++                moe_cpu_gemv_task tk{};
++                tk.qtype         = MOE_CPU_QTYPE_Q4_K;
++                tk.up_base       = weights.data();
++                tk.up_row_stride = row_b;
++                tk.x_q8_1        = slots[si].x.data();
++                tk.out           = slots[si].out.data();
++                tk.ncols_x       = kCols;
++                tk.nrows_x       = kRows;
++                pool.run_batch(&tk, 1, use_avx2);
++                slots[si].done_seq.store(rq, std::memory_order_release);
++                rr.store((si + 1) % ns, std::memory_order_relaxed);
++                served_requests.fetch_add(1u, std::memory_order_relaxed);
++                handled = true;
++                break;
++            }
++            if (!handled) {
++                std::this_thread::yield();
++            }
++        }
++    });
++
++    // Phase 1: 4 concurrent streams, independent seq numbers and payloads.
++    broadcast_pcie_q16(20000u);
++    std::atomic<int> phase_errors{0};
++    // Stream 0 binds the unbound arming slot 0; streams 1..3 lazily bind/allocate slots 1..3.
++    CHECK(mock_publish(0) == 0);
++    {
++        std::thread producers[4];
++        for (int sid = 0; sid < 4; ++sid) {
++            producers[sid] = std::thread([&, sid]() {
++                const int si = mock_publish(sid);
++                if (si < 0) {
++                    phase_errors.fetch_add(1);
++                    return;
++                }
++                for (uint32_t it = 1u; it <= (uint32_t) kIter; ++it) {
++                    std::fill(slots[si].out.begin(), slots[si].out.end(), 0.0f);
++                    slots[si].req_seq.store(it, std::memory_order_release);
++                    while (slots[si].done_seq.load(std::memory_order_acquire) != it) {
++                        std::this_thread::yield();
++                    }
++                    for (int r = 0; r < kRows; ++r) {
++                        if (float_ulp_diff(slots[si].out[(size_t) r], ref_out[sid][(size_t) r]) != 0u) {
++                            phase_errors.fetch_add(1);
++                            break;
++                        }
++                    }
++                }
++            });
++        }
++        for (int sid = 0; sid < 4; ++sid) {
++            producers[sid].join();
++        }
++    }
++    CHECK(phase_errors.load() == 0);
++    CHECK(n_slots.load() == 4);
++    CHECK(slot_of_sid[0] == 0);
++    bool slot_seen[kMaxStreamSlots] = {};
++    for (int sid = 0; sid < 4; ++sid) {
++        const int si = slot_of_sid[sid];
++        CHECK(si >= 0 && si < kMaxStreamSlots);
++        CHECK(!slot_seen[si]);
++        slot_seen[si] = true;
++        CHECK(slot_table.bound[si] && slot_table.stream[si] == stream_key_of(sid));
++        CHECK(slots[si].last_seen == (uint32_t) kIter);
++    }
++    CHECK(served_requests.load() == (uint64_t) (4 * kIter));
++
++    // Phase 2: 5th concurrent stream must fail soft (no slot stolen, device not faulted).
++    CHECK(find_or_bind(4, /*allow_alloc=*/true) == -1);
++    CHECK(mock_publish(4) == -1);
++    CHECK(n_slots.load() == 4);
++    CHECK(!slots[0].faulted.load() && !slots[1].faulted.load() && !slots[2].faulted.load() && !slots[3].faulted.load());
++    {
++        const int si = mock_publish(0);
++        CHECK(si == 0);
++        std::fill(slots[si].out.begin(), slots[si].out.end(), 0.0f);
++        slots[si].req_seq.store((uint32_t) kIter + 1u, std::memory_order_release);
++        while (slots[si].done_seq.load(std::memory_order_acquire) != (uint32_t) kIter + 1u) {
++            std::this_thread::yield();
++        }
++        for (int r = 0; r < kRows; ++r) {
++            CHECK(float_ulp_diff(slots[si].out[(size_t) r], ref_out[0][(size_t) r]) == 0u);
++        }
++    }
++
++    // Phase 3: fault whichever stream owns slot 1 -> ONLY slot 1 isolated; the other 3 streams stay
++    // healthy and bit-exact.
++    const int faulted_sid = sid_of_slot(1);
++    CHECK(faulted_sid >= 0);
++    int healthy_sids[3];
++    {
++        int h = 0;
++        for (int sid = 0; sid < 4; ++sid) {
++            if (sid != faulted_sid) {
++                healthy_sids[h++] = sid;
++            }
++        }
++        CHECK(h == 3);
++    }
++    broadcast_pcie_q16(20000u);
++    fault_slot(1);
++    CHECK(slots[1].live_pcie_q16 == 65536u);
++    CHECK(slots[0].live_pcie_q16 == 20000u);
++    CHECK(slots[2].live_pcie_q16 == 20000u);
++    CHECK(slots[3].live_pcie_q16 == 20000u);
++    CHECK(graph_invalidations.load() == 1);
++    CHECK(mock_publish(faulted_sid) == -1);   // faulted stream publishes inactive ctx (wait no-op)
++    CHECK(mock_publish(4) == -1);             // overflow still fail-soft
++    broadcast_pcie_q16(18000u);               // broadcast must NOT touch the faulted slot 1
++    CHECK(slots[1].live_pcie_q16 == 65536u);
++    CHECK(slots[0].live_pcie_q16 == 18000u && slots[2].live_pcie_q16 == 18000u && slots[3].live_pcie_q16 == 18000u);
++
++    const uint64_t served_before = served_requests.load();
++    {
++        std::thread producers[3];
++        for (int k = 0; k < 3; ++k) {
++            const int sid = healthy_sids[k];
++            producers[k] = std::thread([&, sid]() {
++                const int si = mock_publish(sid);
++                if (si < 0 || si != slot_of_sid[sid] || si == 1) {
++                    phase_errors.fetch_add(1);
++                    return;
++                }
++                for (uint32_t it = (uint32_t) kIter + 2u; it < (uint32_t) kIter + 2u + 32u; ++it) {
++                    std::fill(slots[si].out.begin(), slots[si].out.end(), 0.0f);
++                    slots[si].req_seq.store(it, std::memory_order_release);
++                    while (slots[si].done_seq.load(std::memory_order_acquire) != it) {
++                        std::this_thread::yield();
++                    }
++                    for (int r = 0; r < kRows; ++r) {
++                        if (float_ulp_diff(slots[si].out[(size_t) r], ref_out[sid][(size_t) r]) != 0u) {
++                            phase_errors.fetch_add(1);
++                            break;
++                        }
++                    }
++                }
++            });
++        }
++        for (int k = 0; k < 3; ++k) {
++            producers[k].join();
++        }
++    }
++    CHECK(phase_errors.load() == 0);
++    CHECK(served_requests.load() == served_before + 3u * 32u);
++    CHECK(graph_invalidations.load() == 1);
++    // Dispatcher must ignore the faulted slot even if its req_seq advances.
++    const uint32_t done1_before = slots[1].done_seq.load(std::memory_order_acquire);
++    slots[1].req_seq.store(9999u, std::memory_order_release);
++    std::this_thread::sleep_for(std::chrono::milliseconds(10));
++    CHECK(slots[1].done_seq.load(std::memory_order_acquire) == done1_before);
++
++    stop.store(true, std::memory_order_release);
++    dispatcher.join();
++    pool.shutdown();
++    std::printf("[PASS] test_per_stream_doorbell_pool (4 streams x %d iters isolated + 5th fail-soft + slot-1 fault isolation)\n", kIter);
++}
++
++// =================================================================================================
++// Test 7 (wip/moe-cpu-overlap Patch 2): Host-Pool Slot Dekker Eviction Fence Stress (B4)
++// =================================================================================================
++
++static void test_host_pool_slot_dekker_fence() {
++    // Mirrors host_pool_t's cpu_readers / fence_slot_expert Dekker seq_cst protocol shared by
++    // moe-expert-cache.cu (evictor) and moe-cpu-pool.cu execute_doorbell_request (reader pin):
++    // writer stores slot_expert = -1 (seq_cst) then requires cpu_readers == 0 (seq_cst) before
++    // overwriting slot bytes; reader fetch_add(seq_cst) then verifies slot_expert == raw (seq_cst),
++    // else falls back to the host master. Assert 0 corrupted reads, 0 leaked pins, fallbacks > 0.
++    constexpr int kSlots = 8;
++    constexpr int kExperts = 64;
++    constexpr int kExpertBytes = 4096;
++    constexpr int kReaderThreads = 4;
++    constexpr int kReaderIters = 10000;
++    constexpr int kEvictIters = 3000;
++
++    auto fnv1a = [](const uint8_t * p, size_t n) -> uint32_t {
++        uint32_t h = 2166136261u;
++        for (size_t i = 0; i < n; ++i) {
++            h ^= (uint32_t) p[i];
++            h *= 16777619u;
++        }
++        return h;
++    };
++
++    std::vector<uint8_t> host_master((size_t) kExperts * kExpertBytes);
++    uint32_t host_sum[kExperts] = {};
++    for (int e = 0; e < kExperts; ++e) {
++        uint8_t * p = host_master.data() + (size_t) e * kExpertBytes;
++        for (int b = 0; b < kExpertBytes; ++b) {
++            p[b] = (uint8_t) ((e * 131 + b * 17 + (b >> 5)) & 0xFF);
++        }
++        host_sum[e] = fnv1a(p, (size_t) kExpertBytes);
++    }
++    for (int e = 1; e < kExperts; ++e) {
++        CHECK(host_sum[e] != host_sum[e - 1]);
++    }
++
++    std::vector<uint8_t> slot_bytes((size_t) kSlots * kExpertBytes, 0xEEu);
++    std::atomic<uint32_t> cpu_readers[kSlots];
++    std::atomic<int32_t>  fence_slot_expert[kSlots];
++    for (int s = 0; s < kSlots; ++s) {
++        cpu_readers[s].store(0u, std::memory_order_relaxed);
++        fence_slot_expert[s].store(-1, std::memory_order_relaxed);
++    }
++
++    auto unpublish = [&](int s) -> int32_t {
++        const int32_t prev = fence_slot_expert[s].load(std::memory_order_relaxed);
++        fence_slot_expert[s].store(-1, std::memory_order_seq_cst);
++        if (cpu_readers[s].load(std::memory_order_seq_cst) != 0u) {
++            if (prev >= 0) {
++                fence_slot_expert[s].store(prev, std::memory_order_release);
++            }
++            return -2;
++        }
++        return prev;
++    };
++
++    // Deterministic Dekker interlock checks.
++    std::memcpy(slot_bytes.data(), host_master.data() + (size_t) 5 * kExpertBytes, (size_t) kExpertBytes);
++    fence_slot_expert[0].store(5, std::memory_order_release);
++    cpu_readers[0].fetch_add(1u, std::memory_order_seq_cst);
++    CHECK(fence_slot_expert[0].load(std::memory_order_seq_cst) == 5);
++    CHECK(fnv1a(slot_bytes.data(), (size_t) kExpertBytes) == host_sum[5]);
++    CHECK(unpublish(0) == -2);   // busy CPU reader blocks eviction
++    CHECK(fence_slot_expert[0].load(std::memory_order_seq_cst) == 5);   // fence restored
++    CHECK(fnv1a(slot_bytes.data(), (size_t) kExpertBytes) == host_sum[5]);
++    cpu_readers[0].fetch_sub(1u, std::memory_order_release);
++    CHECK(cpu_readers[0].load(std::memory_order_seq_cst) == 0u);
++    CHECK(unpublish(0) == 5);    // quiescent slot may be evicted
++    CHECK(fence_slot_expert[0].load(std::memory_order_seq_cst) == -1);
++    std::memset(slot_bytes.data(), 0xEE, (size_t) kExpertBytes);
++    std::memcpy(slot_bytes.data(), host_master.data() + (size_t) 9 * kExpertBytes, (size_t) kExpertBytes);
++    fence_slot_expert[0].store(9, std::memory_order_release);
++    // Stale remap (raw=5) pins slot 0 now holding expert 9 -> fallback to host master.
++    cpu_readers[0].fetch_add(1u, std::memory_order_seq_cst);
++    CHECK(fence_slot_expert[0].load(std::memory_order_seq_cst) != 5);
++    cpu_readers[0].fetch_sub(1u, std::memory_order_release);
++    CHECK(fnv1a(host_master.data() + (size_t) 5 * kExpertBytes, (size_t) kExpertBytes) == host_sum[5]);
++    // Fresh remap (raw=9) pins slot 0 -> checksum matches.
++    cpu_readers[0].fetch_add(1u, std::memory_order_seq_cst);
++    CHECK(fence_slot_expert[0].load(std::memory_order_seq_cst) == 9);
++    CHECK(fnv1a(slot_bytes.data(), (size_t) kExpertBytes) == host_sum[9]);
++    cpu_readers[0].fetch_sub(1u, std::memory_order_release);
++
++    // P1-1/P2-3 regression: delayed CPU fence publication for async D2H demotes.
++    // Live slot 2 holds expert 7; eviction unpublishes the fence (-1). A simulated in-flight async
++    // D2H demote leaves TORN bytes and assigns expert 12 with publish_cpu_fence=false (fence stays
++    // -1). CPU reader raw=12 must fall back to host master (zero torn read); while `drained` is
++    // false lazy promotion must not publish; once drained, promotion publishes fence=12 and the next
++    // CPU reader hits L2 cleanly.
++    {
++        const int s = 2;
++        uint8_t * sb = slot_bytes.data() + (size_t) s * kExpertBytes;
++        std::memcpy(sb, host_master.data() + (size_t) 7 * kExpertBytes, (size_t) kExpertBytes);
++        fence_slot_expert[s].store(7, std::memory_order_release);
++        CHECK(unpublish(s) == 7);   // live slot 2 evicted for the async demote
++        CHECK(fence_slot_expert[s].load(std::memory_order_seq_cst) == -1);
++        // Async D2H DMA still in flight: torn half-old/half-poisoned slot bytes.
++        std::memcpy(sb, host_master.data() + (size_t) 12 * kExpertBytes, (size_t) (kExpertBytes / 2));
++        std::memset(sb + kExpertBytes / 2, 0xDD, (size_t) (kExpertBytes / 2));
++        CHECK(fnv1a(sb, (size_t) kExpertBytes) != host_sum[12]);
++        CHECK(fnv1a(host_master.data() + (size_t) 12 * kExpertBytes, (size_t) kExpertBytes) == host_sum[12]);
++        bool drained = false;
++        auto try_promote = [&](int slot_i, int32_t live_expert, bool live_state) -> bool {
++            if (!live_state) {
++                return false;   // mirrors slot_state != 1 check
++            }
++            if (fence_slot_expert[slot_i].load(std::memory_order_relaxed) >= 0) {
++                return false;   // already published
++            }
++            if (!drained) {
++                return false;   // copy events not drained yet
++            }
++            fence_slot_expert[slot_i].store(live_expert, std::memory_order_release);
++            return true;
++        };
++        // Assign live with publish_cpu_fence=false: fence stays -1; CPU reader for raw=12 falls back.
++        cpu_readers[s].fetch_add(1u, std::memory_order_seq_cst);
++        CHECK(fence_slot_expert[s].load(std::memory_order_seq_cst) == -1);
++        cpu_readers[s].fetch_sub(1u, std::memory_order_release);
++        CHECK(!try_promote(s, 12, /*live_state=*/true));   // NOT drained yet -> stays -1
++        CHECK(fence_slot_expert[s].load(std::memory_order_seq_cst) == -1);
++        CHECK(!try_promote(s, 12, /*live_state=*/false));  // non-live state never promotes
++        // D2H DMA completes: bytes now match host_master[12], slot_ev drained == true.
++        std::memcpy(sb, host_master.data() + (size_t) 12 * kExpertBytes, (size_t) kExpertBytes);
++        drained = true;
++        CHECK(try_promote(s, 12, /*live_state=*/true));
++        CHECK(fence_slot_expert[s].load(std::memory_order_seq_cst) == 12);
++        // Subsequent CPU reader hits L2 cleanly (checksum matches host master).
++        cpu_readers[s].fetch_add(1u, std::memory_order_seq_cst);
++        CHECK(fence_slot_expert[s].load(std::memory_order_seq_cst) == 12);
++        CHECK(fnv1a(sb, (size_t) kExpertBytes) == host_sum[12]);
++        cpu_readers[s].fetch_sub(1u, std::memory_order_release);
++        // Restore slot 2 to the empty default state for the stress phase.
++        fence_slot_expert[s].store(-1, std::memory_order_seq_cst);
++        std::memset(sb, 0xEE, (size_t) kExpertBytes);
++    }
++
++    std::atomic<int> corrupted{0};
++    std::atomic<int> matches{0};
++    std::atomic<int> fallbacks{0};
++    std::atomic<int> poisons{0};
++    std::atomic<int> busy_evictions{0};
++    std::atomic<int> unpublish_seen{0};
++    std::atomic<bool> evictor_done{false};
++
++    // Evictor: repeatedly unpublish -> poison -> reassign new expert -> publish (release).
++    std::thread evictor([&]() {
++        for (int it = 0; it < kEvictIters; ++it) {
++            const int s = it % kSlots;
++            const int32_t prev = unpublish(s);
++            if (prev == -2) {
++                busy_evictions.fetch_add(1, std::memory_order_relaxed);
++                std::this_thread::yield();
++                continue;
++            }
++            uint8_t * dst = slot_bytes.data() + (size_t) s * kExpertBytes;
++            std::memset(dst, 0xEE, (size_t) kExpertBytes);
++            // Widen the unpublish->publish window so readers observe -1 and exercise host fallback,
++            // while the unpublish() Dekker check already guaranteed no reader still reads old bytes.
++            if ((it & 3) == 0) {
++                std::this_thread::yield();
++            }
++            const int e = (it * 7 + 3) % kExperts;
++            std::memcpy(dst, host_master.data() + (size_t) e * kExpertBytes, (size_t) kExpertBytes);
++            fence_slot_expert[s].store(e, std::memory_order_release);
++            poisons.fetch_add(1, std::memory_order_relaxed);
++        }
++        evictor_done.store(true, std::memory_order_release);
++    });
++
++    // 4 CPU reader threads: pin -> verify fence -> checksum slot (or host fallback) -> unpin.
++    std::thread readers[kReaderThreads];
++    for (int tid = 0; tid < kReaderThreads; ++tid) {
++        readers[tid] = std::thread([&, tid]() {
++            uint32_t x = 0x9E3779B9u ^ (uint32_t) (tid * 0x45D9F3Bu + 1u);
++            int local_corrupt = 0;
++            int local_match   = 0;
++            int local_fallback = 0;
++            for (int it = 0; it < kReaderIters; ++it) {
++                x ^= x << 13; x ^= x >> 17; x ^= x << 5;
++                const int s = (int) (x % (uint32_t) kSlots);
++                int32_t raw = 0;
++                if ((x & 1u) != 0u) {
++                    raw = fence_slot_expert[s].load(std::memory_order_relaxed);   // likely match
++                }
++                if (raw < 0) {
++                    raw = (int32_t) ((x >> 8) % (uint32_t) kExperts);             // forced mismatch
++                }
++                if ((it & 7) == 0) {
++                    const int32_t other = fence_slot_expert[s].load(std::memory_order_relaxed);
++                    if (other >= 0 && other != raw && ((x >> 16) & 1u) != 0u) {
++                        raw = other;
++                    }
++                }
++                if (raw < 0 || raw >= kExperts) {
++                    raw = (int32_t) ((x >> 8) % (uint32_t) kExperts);
++                }
++                cpu_readers[s].fetch_add(1u, std::memory_order_seq_cst);
++                for (int spin = 0; spin < 8; ++spin) {
++                    std::atomic_signal_fence(std::memory_order_seq_cst);
++                }
++                if (fence_slot_expert[s].load(std::memory_order_seq_cst) == raw) {
++                    ++local_match;
++                    const uint8_t * src = slot_bytes.data() + (size_t) s * kExpertBytes;
++                    if (fnv1a(src, (size_t) kExpertBytes) != host_sum[raw]) {
++                        ++local_corrupt;
++                    }
++                } else {
++                    ++local_fallback;
++                    if (fence_slot_expert[s].load(std::memory_order_relaxed) < 0) {
++                        unpublish_seen.fetch_add(1, std::memory_order_relaxed);
++                    }
++                    const uint8_t * hsrc = host_master.data() + (size_t) raw * kExpertBytes;
++                    if (fnv1a(hsrc, (size_t) kExpertBytes) != host_sum[raw]) {
++                        ++local_corrupt;
++                    }
++                }
++                cpu_readers[s].fetch_sub(1u, std::memory_order_release);
++            }
++            corrupted.fetch_add(local_corrupt, std::memory_order_relaxed);
++            matches.fetch_add(local_match, std::memory_order_relaxed);
++            fallbacks.fetch_add(local_fallback, std::memory_order_relaxed);
++        });
++    }
++    evictor.join();
++    for (int tid = 0; tid < kReaderThreads; ++tid) {
++        readers[tid].join();
++    }
++    CHECK(evictor_done.load());
++    CHECK(corrupted.load() == 0);
++    CHECK(fallbacks.load() > 0);
++    CHECK(poisons.load() > 0);
++    CHECK(poisons.load() + busy_evictions.load() == kEvictIters);
++    CHECK(matches.load() > 0);
++    for (int s = 0; s < kSlots; ++s) {
++        CHECK(cpu_readers[s].load(std::memory_order_seq_cst) == 0u);   // zero leaked pins
++    }
++    std::printf("[PASS] test_host_pool_slot_dekker_fence (%d evictions, %d reader iters: 0 corrupted, 0 leaked pins, "
++                "matches=%d fallbacks=%d busy=%d)\n",
++                kEvictIters, kReaderThreads * kReaderIters, matches.load(), fallbacks.load(), busy_evictions.load());
++}
++
++// =================================================================================================
++// Test 8 (wip/moe-cpu-overlap Patch 2): Graph-Capture Invalidation Triggers (B1)
++// =================================================================================================
++
++static void test_graph_capture_invalidation_triggers() {
++    // Drives the real moe_cpu_pool_wallstep_oracle and the production transition classifier
++    // moe_cpu_pool_oracle_graph_event(): only crossing the STEADY_DMA_ONLY boundary invalidates
++    // captured graphs; intra-ABBA A <-> B toggles and REPROBE_DMA never do.
++    CHECK(moe_cpu_pool_oracle_graph_event(MOE_CPU_ORACLE_DISABLED, MOE_CPU_ORACLE_DISABLED) == MOE_CPU_GRAPH_EVENT_NONE);
++    CHECK(moe_cpu_pool_oracle_graph_event(MOE_CPU_ORACLE_WARMUP, MOE_CPU_ORACLE_PROBE_ABBA) == MOE_CPU_GRAPH_EVENT_NONE);
++    CHECK(moe_cpu_pool_oracle_graph_event(MOE_CPU_ORACLE_PROBE_ABBA, MOE_CPU_ORACLE_STEADY_ACTIVE) == MOE_CPU_GRAPH_EVENT_NONE);
++    CHECK(moe_cpu_pool_oracle_graph_event(MOE_CPU_ORACLE_PROBE_ABBA, MOE_CPU_ORACLE_STEADY_DMA_ONLY) == MOE_CPU_GRAPH_EVENT_ENTER_STEADY_DMA);
++    CHECK(moe_cpu_pool_oracle_graph_event(MOE_CPU_ORACLE_STEADY_ACTIVE, MOE_CPU_ORACLE_STEADY_DMA_ONLY) == MOE_CPU_GRAPH_EVENT_ENTER_STEADY_DMA);
++    CHECK(moe_cpu_pool_oracle_graph_event(MOE_CPU_ORACLE_STEADY_DMA_ONLY, MOE_CPU_ORACLE_REPROBE_CPU) == MOE_CPU_GRAPH_EVENT_EXIT_STEADY_DMA);
++    CHECK(moe_cpu_pool_oracle_graph_event(MOE_CPU_ORACLE_STEADY_DMA_ONLY, MOE_CPU_ORACLE_STEADY_DMA_ONLY) == MOE_CPU_GRAPH_EVENT_NONE);
++    CHECK(moe_cpu_pool_oracle_graph_event(MOE_CPU_ORACLE_STEADY_ACTIVE, MOE_CPU_ORACLE_REPROBE_DMA) == MOE_CPU_GRAPH_EVENT_NONE);
++    CHECK(moe_cpu_pool_oracle_graph_event(MOE_CPU_ORACLE_REPROBE_DMA, MOE_CPU_ORACLE_STEADY_DMA_ONLY) == MOE_CPU_GRAPH_EVENT_ENTER_STEADY_DMA);
++    CHECK(moe_cpu_pool_oracle_graph_event(MOE_CPU_ORACLE_REPROBE_CPU, MOE_CPU_ORACLE_STEADY_ACTIVE) == MOE_CPU_GRAPH_EVENT_NONE);
++
++    struct graph_event_tracker {
++        int invalidations = 0;
++        int enter_events  = 0;
++        int exit_events   = 0;
++        int abba_toggles  = 0;
++        bool steady_dma_flag = false;   // mirrors moe_cpu_dev_state::oracle_steady_dma_only
++        bool steady_dma_plateau_violation = false;
++
++        moe_cpu_pool_oracle_decision step(moe_cpu_pool_wallstep_oracle & o, int64_t & now_ns,
++                                          double gpu_us, double cpu_us, double hit_rate) {
++            const moe_cpu_pool_oracle_state prev_state = o.state();
++            const uint32_t prev_q16 = o.live_pcie_q16();
++            const double dt_us = (prev_q16 >= 65536u) ? gpu_us : cpu_us;
++            now_ns += (int64_t) std::llround(dt_us * 1000.0);
++            const auto dec = o.observe_pass(now_ns, 1, hit_rate);
++            const moe_cpu_pool_oracle_state new_state = o.state();
++            const moe_cpu_pool_graph_event gev = moe_cpu_pool_oracle_graph_event(prev_state, new_state);
++            if (gev == MOE_CPU_GRAPH_EVENT_ENTER_STEADY_DMA) {
++                steady_dma_flag = true;
++                ++enter_events;
++                ++invalidations;
++            } else if (gev == MOE_CPU_GRAPH_EVENT_EXIT_STEADY_DMA) {
++                steady_dma_flag = false;
++                ++exit_events;
++                ++invalidations;
++            }
++            if (prev_state == MOE_CPU_ORACLE_PROBE_ABBA && new_state == MOE_CPU_ORACLE_PROBE_ABBA &&
++                prev_q16 != o.live_pcie_q16()) {
++                ++abba_toggles;
++            }
++            // Non-tautological invariant: the event-tracked capture flag must equal
++            // (state == STEADY_DMA_ONLY) after every pass, and while set live_pcie_q16 is 65536u.
++            if (steady_dma_flag != (new_state == MOE_CPU_ORACLE_STEADY_DMA_ONLY)) {
++                steady_dma_plateau_violation = true;
++            }
++            if (steady_dma_flag && o.live_pcie_q16() != 65536u) {
++                steady_dma_plateau_violation = true;
++            }
++            return dec;
++        }
++    };
++
++    // Case A: GPU wins ABBA -> STEADY_DMA_ONLY via full ABBA. Intra-ABBA A <-> B toggles must
++    // produce ZERO invalidations; exactly ONE ENTER event fires on the decision pass.
++    {
++        moe_cpu_pool_wallstep_oracle o;
++        o.configure(/*enable=*/true, /*cand_pcie_frac=*/0.80, /*max_decode_rows=*/4);
++        int64_t now = 1000000000LL;
++        (void) o.observe_pass(now, 1, 0.60);
++        graph_event_tracker tr;
++        int decided_count = 0;
++        for (int step = 0; step < 240 && o.state() != MOE_CPU_ORACLE_STEADY_DMA_ONLY; ++step) {
++            const auto dec = tr.step(o, now, /*gpu_us=*/20000.0, /*cpu_us=*/26000.0, 0.60);
++            if (dec.decided) {
++                ++decided_count;
++            }
++        }
++        CHECK(decided_count == 1);
++        CHECK(o.state() == MOE_CPU_ORACLE_STEADY_DMA_ONLY);
++        CHECK(o.live_pcie_q16() == 65536u);
++        CHECK(tr.abba_toggles >= 2);    // A1 -> B1 and B2 -> A2 toggled mapped q16 without recapture
++        CHECK(tr.enter_events == 1);
++        CHECK(tr.exit_events == 0);
++        CHECK(tr.invalidations == 1);
++        CHECK(!tr.steady_dma_plateau_violation);
++        const int inv_before = tr.invalidations;
++        for (int step = 0; step < 400; ++step) {
++            (void) tr.step(o, now, 20000.0, 26000.0, 0.60);
++        }
++        CHECK(o.state() == MOE_CPU_ORACLE_STEADY_DMA_ONLY);
++        CHECK(tr.invalidations == inv_before);
++    }
++
++    // Case B: CPU wins -> STEADY_ACTIVE (0 invalidations); REPROBE_DMA cooldown entry toggles
++    // live_pcie_q16 to 65536 WITHOUT invalidation; high-hit stand-down -> exactly ONE ENTER;
++    // REPROBE_CPU exit -> exactly ONE EXIT; reprobe finishing -> STEADY_ACTIVE (no extra event).
++    {
++        moe_cpu_pool_wallstep_oracle o;
++        o.configure(/*enable=*/true, /*cand_pcie_frac=*/0.25, /*max_decode_rows=*/4);
++        int64_t now = 1000000000LL;
++        (void) o.observe_pass(now, 1, 0.70);
++        graph_event_tracker tr;
++        for (int step = 0; step < 200 && o.state() != MOE_CPU_ORACLE_STEADY_ACTIVE; ++step) {
++            (void) tr.step(o, now, /*gpu_us=*/33000.0, /*cpu_us=*/23000.0, 0.70);
++        }
++        CHECK(o.state() == MOE_CPU_ORACLE_STEADY_ACTIVE);
++        CHECK(o.live_pcie_q16() < 65536u);
++        CHECK(tr.invalidations == 0);
++        CHECK(tr.enter_events == 0 && tr.exit_events == 0);
++
++        bool saw_reprobe_dma = false;
++        for (int step = 0; step < 4000 && !saw_reprobe_dma; ++step) {
++            (void) tr.step(o, now, 33000.0, 23000.0, 0.70);
++            if (o.state() == MOE_CPU_ORACLE_REPROBE_DMA) {
++                saw_reprobe_dma = true;
++            }
++        }
++        CHECK(saw_reprobe_dma);
++        CHECK(o.live_pcie_q16() == 65536u);
++        CHECK(tr.invalidations == 0);   // REPROBE_DMA is NOT STEADY_DMA_ONLY: cpu_ids stay wired
++        for (int step = 0; step < 2000 && o.state() == MOE_CPU_ORACLE_REPROBE_DMA; ++step) {
++            (void) tr.step(o, now, 33000.0, 23000.0, 0.70);
++        }
++        CHECK(o.state() == MOE_CPU_ORACLE_STEADY_ACTIVE);
++        CHECK(tr.invalidations == 0);
++
++        // High-hit-rate stand-down -> STEADY_DMA_ONLY: single ENTER / single invalidation.
++        const auto d_sd = tr.step(o, now, 33000.0, 23000.0, 0.984);
++        CHECK(d_sd.high_hit_standdown);
++        CHECK(o.state() == MOE_CPU_ORACLE_STEADY_DMA_ONLY);
++        CHECK(o.live_pcie_q16() == 65536u);
++        CHECK(tr.enter_events == 1);
++        CHECK(tr.exit_events == 0);
++        CHECK(tr.invalidations == 1);
++
++        // Steady DMA-only plateau with high hit rate: zero new invalidations.
++        for (int step = 0; step < 1200; ++step) {
++            (void) tr.step(o, now, 25000.0, 15000.0, 0.984);
++            CHECK(o.state() == MOE_CPU_ORACLE_STEADY_DMA_ONLY);
++        }
++        CHECK(tr.invalidations == 1);
++
++        // Hysteresis at 0.93 (>= 0.92 floor): stays STEADY_DMA_ONLY, zero EXIT events over > 40 s.
++        const int reprobes_before = o.reprobes();
++        for (int step = 0; step < 1700; ++step) {
++            (void) tr.step(o, now, 25000.0, 15000.0, 0.93);
++            CHECK(o.state() == MOE_CPU_ORACLE_STEADY_DMA_ONLY);
++        }
++        CHECK(o.reprobes() == reprobes_before);
++        CHECK(tr.invalidations == 1);
++
++        // Hit rate drops to 0.80: STEADY_DMA_ONLY -> REPROBE_CPU transition is the single EXIT event.
++        bool saw_reprobe_cpu = false;
++        for (int step = 0; step < 1400 && !saw_reprobe_cpu; ++step) {
++            (void) tr.step(o, now, 30000.0, 20000.0, 0.80);
++            if (o.state() == MOE_CPU_ORACLE_REPROBE_CPU) {
++                saw_reprobe_cpu = true;
++            }
++        }
++        CHECK(saw_reprobe_cpu);
++        CHECK(o.live_pcie_q16() < 65536u);
++        CHECK(tr.exit_events == 1);
++        CHECK(tr.invalidations == 2);
++
++        // Reprobe CPU measurement finishes -> STEADY_ACTIVE: no additional invalidation.
++        bool reactivated = false;
++        for (int step = 0; step < 400; ++step) {
++            const auto dec = tr.step(o, now, 30000.0, 20000.0, 0.80);
++            if (dec.decided) {
++                CHECK(dec.is_reprobe);
++                CHECK(dec.state == MOE_CPU_ORACLE_STEADY_ACTIVE);
++                CHECK(dec.live_pcie_q16 < 65536u);
++                reactivated = true;
++                break;
++            }
++        }
++        CHECK(reactivated);
++        CHECK(o.state() == MOE_CPU_ORACLE_STEADY_ACTIVE);
++        CHECK(tr.exit_events == 1);
++        CHECK(tr.invalidations == 2);
++        CHECK(!tr.steady_dma_plateau_violation);
++    }
++
++    // Case C: ABBA settling to STEADY_DMA_ONLY after REPROBE_CPU also fires exactly one ENTER.
++    {
++        moe_cpu_pool_wallstep_oracle o;
++        o.configure(/*enable=*/true, /*cand_pcie_frac=*/0.25, /*max_decode_rows=*/4);
++        int64_t now = 1000000000LL;
++        (void) o.observe_pass(now, 1, 0.60);
++        graph_event_tracker tr;
++        // Initial high-hit stand-down: ENTER #1.
++        (void) tr.step(o, now, 20000.0, 25000.0, 0.984);
++        CHECK(o.state() == MOE_CPU_ORACLE_STEADY_DMA_ONLY);
++        // Drop hit rate -> REPROBE_CPU: EXIT #1.
++        bool saw_rc = false;
++        for (int step = 0; step < 1800 && !saw_rc; ++step) {
++            (void) tr.step(o, now, 20000.0, 25000.0, 0.80);
++            if (o.state() == MOE_CPU_ORACLE_REPROBE_CPU) {
++                saw_rc = true;
++            }
++        }
++        CHECK(saw_rc);
++        // CPU is slower during REPROBE_CPU -> oracle falls back to STEADY_DMA_ONLY: ENTER #2.
++        for (int step = 0; step < 400 && o.state() == MOE_CPU_ORACLE_REPROBE_CPU; ++step) {
++            (void) tr.step(o, now, 20000.0, 26000.0, 0.80);
++        }
++        CHECK(o.state() == MOE_CPU_ORACLE_STEADY_DMA_ONLY);
++        CHECK(tr.enter_events == 2);
++        CHECK(tr.exit_events == 1);
++        CHECK(tr.invalidations == 3);
++    }
++
++    std::printf("[PASS] test_graph_capture_invalidation_triggers (ENTER/EXIT steady_DMA_ONLY only; intra-ABBA toggles = 0 invalidation)\n");
++}
++
+ // =================================================================================================
+ // Optional --bench: In-RAM 64 MiB Weight Buffer Throughput Probe (Q4_K & IQ3_S)
+ // =================================================================================================
+@@ -2686,6 +3500,9 @@ int main(int argc, char ** argv) {
+     test_wallstep_abba_oracle();
+     test_startup_micro_bench();
+     test_dekker_wakeup_stress();
++    test_per_stream_doorbell_pool();
++    test_host_pool_slot_dekker_fence();
++    test_graph_capture_invalidation_triggers();
+     std::printf("ALL MOE CPU POOL TESTS PASSED\n");
+     if (bench) {
+         run_in_ram_benchmark();

@@ -33,6 +33,12 @@
 #                        with B > 0, J > 0, gpu_timeouts=0, gpu_overflows=0
 #   HARD opt-in text     exits 0 and prints a non-empty generated text (its hash is
 #                        reported; divergence from off is EXPECTED and not a failure)
+#   HARD auto oracle     `MOE_CPU_MISS_POOL=auto` (no explicit PCIE_FRAC) arms, runs the
+#                        startup CPU micro-bench and prints no doorbell fault (PR #657)
+#   HARD fault fallback  `MOE_CPU_MISS_POOL_INJECT_FAULT=timeout|invalid|overflow` with
+#                        explicit PCIE_FRAC=0.2 must log `gpu_fallbacks=N>0`, the matching
+#                        `status=6|1|4` line, and read the SAME greedy hash as the default/off
+#                        arm (true GPU fallback recomputes delegated rows 0-ULP; PR #657)
 #   HARD                 every arm exits 0; GPU journal clean (`--no-faults` skips)
 #
 # Usage: ./gate-moe-cpu-pool.sh [--no-faults] [--keep]
@@ -111,11 +117,40 @@ need 'moe_cpu_pool: batches=[1-9][0-9]* jobs=[1-9][0-9]* .*gpu_timeouts=0 gpu_ov
 forbid 'failed_flag=1|invalid doorbell request|fail-closed fault' on_c "opt-in arm has no doorbell fault"
 need 'moe_cpu_pool: batches=' on_c "opt-in arm prints the exit census"
 
+# --- auto-oracle (no explicit share) and fault-injection arms (PR #657 hardening) ----------
+run_arm auto_c "-lv 4" MOE_CPU_MISS_POOL=auto
+[ $? -eq 0 ] || fail "auto-oracle census arm exit"
+need 'moe_cpu_pool: dev [0-9]+ armed' auto_c "auto-oracle arm reports armed"
+need 'cpu_bench=[0-9]+\.[0-9]+ GB/s' auto_c "auto-oracle startup CPU micro-bench ran"
+forbid 'failed_flag=1|invalid doorbell request|fail-closed fault' auto_c "auto-oracle arm has no doorbell fault"
+
+run_arm inj_t_c "-lv 4" MOE_CPU_MISS_POOL=auto MOE_CPU_MISS_POOL_PCIE_FRAC=0.2 MOE_CPU_MISS_POOL_INJECT_FAULT=timeout
+[ $? -eq 0 ] || fail "fault-injection timeout census arm exit"
+need 'status=6' inj_t_c "timeout injection reports status=6"
+need 'moe_cpu_pool: gpu_fallbacks=[1-9][0-9]*' inj_t_c "timeout injection runs the GPU fallback"
+
+run_arm inj_i_c "-lv 4" MOE_CPU_MISS_POOL=auto MOE_CPU_MISS_POOL_PCIE_FRAC=0.2 MOE_CPU_MISS_POOL_INJECT_FAULT=invalid
+[ $? -eq 0 ] || fail "fault-injection invalid census arm exit"
+need 'status=1' inj_i_c "invalid injection reports status=1"
+need 'moe_cpu_pool: gpu_fallbacks=[1-9][0-9]*' inj_i_c "invalid injection runs the GPU fallback"
+
+run_arm inj_o_c "-lv 4" MOE_CPU_MISS_POOL=auto MOE_CPU_MISS_POOL_PCIE_FRAC=0.2 MOE_CPU_MISS_POOL_INJECT_FAULT=overflow
+[ $? -eq 0 ] || fail "fault-injection overflow census arm exit"
+need 'status=4' inj_o_c "overflow injection reports status=4"
+need 'moe_cpu_pool: gpu_fallbacks=[1-9][0-9]*' inj_o_c "overflow injection runs the GPU fallback"
+
 # --- text arms (no -lv) --------------------------------------------------------------------
 run_arm def ""; [ $? -eq 0 ] || fail "default text arm exit"
 run_arm off "" MOE_CPU_MISS_POOL=0; [ $? -eq 0 ] || fail "explicit-off text arm exit"
 run_arm on "" MOE_CPU_MISS_POOL=auto MOE_CPU_MISS_POOL_PCIE_FRAC=0.2; [ $? -eq 0 ] || fail "opt-in text arm exit"
+run_arm inj_t "" MOE_CPU_MISS_POOL=auto MOE_CPU_MISS_POOL_PCIE_FRAC=0.2 MOE_CPU_MISS_POOL_INJECT_FAULT=timeout
+[ $? -eq 0 ] || fail "fault-injection timeout text arm exit"
+run_arm inj_i "" MOE_CPU_MISS_POOL=auto MOE_CPU_MISS_POOL_PCIE_FRAC=0.2 MOE_CPU_MISS_POOL_INJECT_FAULT=invalid
+[ $? -eq 0 ] || fail "fault-injection invalid text arm exit"
+run_arm inj_o "" MOE_CPU_MISS_POOL=auto MOE_CPU_MISS_POOL_PCIE_FRAC=0.2 MOE_CPU_MISS_POOL_INJECT_FAULT=overflow
+[ $? -eq 0 ] || fail "fault-injection overflow text arm exit"
 H_DEF=$(hash_of def); H_OFF=$(hash_of off); H_ON=$(hash_of on)
+H_IT=$(hash_of inj_t); H_II=$(hash_of inj_i); H_IO=$(hash_of inj_o)
 echo "    hashes: default=$H_DEF off=$H_OFF opt-in=$H_ON"
 if [ -n "$H_DEF" ] && [ "$H_DEF" = "$H_OFF" ]; then
     pass "default == explicit-off greedy hash ($H_DEF)"
@@ -130,11 +165,21 @@ fi
 if [ -n "$H_ON" ] && [ "$H_ON" != "$H_OFF" ]; then
     echo "    NOTE: opt-in greedy text differs from off (expected: CPU/GPU arithmetic differs while active)"
 fi
+for pair in "timeout:$H_IT" "invalid:$H_II" "overflow:$H_IO"; do
+    name="${pair%%:*}"; h="${pair#*:}"
+    if [ -n "$h" ] && [ "$h" = "$H_OFF" ]; then
+        pass "fault-injection $name greedy hash == off (true GPU fallback is 0-ULP)"
+    else
+        fail "fault-injection $name greedy text differs from off (H_OFF=$H_OFF got=$h)"
+    fi
+done
 
 if [ "$FAULTS" = 1 ] && [ -x "$REPO_DIR/scripts/check-gpu-faults.sh" ]; then
     if "$REPO_DIR/scripts/check-gpu-faults.sh" --since "$SINCE" \
             --log "$TMP/def_c.log" --log "$TMP/off_c.log" --log "$TMP/on_c.log" \
-            --log "$TMP/def.log" --log "$TMP/off.log" --log "$TMP/on.log" >/dev/null 2>&1; then
+            --log "$TMP/auto_c.log" --log "$TMP/inj_t_c.log" --log "$TMP/inj_i_c.log" --log "$TMP/inj_o_c.log" \
+            --log "$TMP/def.log" --log "$TMP/off.log" --log "$TMP/on.log" \
+            --log "$TMP/inj_t.log" --log "$TMP/inj_i.log" --log "$TMP/inj_o.log" >/dev/null 2>&1; then
         pass "GPU journal clean"
     else
         fail "GPU faults (run scripts/check-gpu-faults.sh for detail)"
