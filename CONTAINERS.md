@@ -581,13 +581,26 @@ tree sets resident.  `podman system prune` clears the cache.
 ### Cleanup
 
 After a successful push, pass `--prune` to remove the locally built
-`ghcr.io/...` images and dangling build layers while **keeping the ROCm base
-images and the ccache store** — re-pulling the ~20 GB base images on every
-release is the waste a bare `podman system prune -a` causes:
+`ghcr.io/...` images, stale buildah working containers and the unused
+intermediate images they pin, while **keeping the ROCm base images and the
+ccache store** — re-pulling the ~20 GB base images on every release is the
+waste a bare `podman system prune -a` causes:
 
 ```bash
 ./scripts/build-containers.sh --push --prune
 ```
+
+`podman image prune -f` alone is not enough: every `podman build` leaves ~22
+external buildah working containers (`podman ps -a --external`, names ending
+`-working-container`), and those containers pin the old build-stage images so
+the prune skips them.  By 2026-12-25 the worker had accumulated 107 stale
+working containers and 86 old images (~44 GiB).  `scripts/cleanup-podman.py`
+runs in `--prune` (Podman only) after the tagged images are untagged: it skips
+if another podman/buildah build is active, removes the stale external
+`-working-container` containers, then removes every unused untagged image
+child-before-parent with `podman rmi -i` (never `-f`), keeping every tagged
+image, every image a remaining container references, and the ccache store.
+`--dry-run` prints the plan without removing anything.
 
 ### Registry cleanup (GHCR)
 

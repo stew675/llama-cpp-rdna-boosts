@@ -606,9 +606,12 @@ else
 fi
 all_tags | sed 's/^/    /'
 
-# Optional local cleanup: drop the images we just built and any dangling build
-# layers, but keep the (expensive) base images and the ccache store so the next
-# build does not re-pull or recompile from cold.
+# Optional local cleanup: drop the images we just built, stale buildah working
+# containers and their pinned intermediate images, but keep the (expensive) base
+# images and the ccache store so the next build does not re-pull or recompile
+# from cold.  `podman image prune -f` alone cannot remove the intermediates:
+# every build leaves external buildah working containers behind, and they pin
+# the old build-stage images (2026-12-25: 107 stale containers / ~44 GiB).
 if [ "$PRUNE" -eq 1 ]; then
     echo
     echo "==> pruning locally built images for $IMAGE (base images + ccache store kept)"
@@ -616,6 +619,10 @@ if [ "$PRUNE" -eq 1 ]; then
     if [ -n "$imgs" ]; then
         # shellcheck disable=SC2086
         "$ENGINE" rmi -f $imgs
+    fi
+    if [ "$ENGINE" = podman ] && [ -f "$REPO_DIR/scripts/cleanup-podman.py" ]; then
+        python3 "$REPO_DIR/scripts/cleanup-podman.py" --engine "$ENGINE" \
+            || echo "WARNING: local podman cleanup failed; continuing" >&2
     fi
     "$ENGINE" image prune -f
 fi

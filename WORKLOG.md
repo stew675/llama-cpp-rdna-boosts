@@ -16,6 +16,36 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261225.038 (r646) -- local Podman cleanup: prune stale external buildah working containers and their pinned intermediate images
+
+**Context.**  `main` was fast-forwarded from `0c6b6600` to r646 (`d507e253`) before this change.  The manual
+cleanup on `radiance` (2026-12-25) removed 107 stale external buildah working containers (Nov/Dec) and 86 old
+images, reclaiming ~44 GiB (container overlay 181 GiB -> 137 GiB; `/home` available 518 -> 561 GiB).  The
+root cause was that every `podman build` leaves ~22 external buildah working containers behind
+(`podman ps -a --external`, names ending `-working-container[-N]`), which pin old build-stage images; plain
+`podman image prune -f` only removes untagged leaves and silently skipped those pinned intermediates, so the
+old `--prune` path appeared to succeed while disk grew.
+
+**Changes (no patch artifact or release change; the existing r646 tag predates this commit).**
+
+- New `scripts/cleanup-podman.py`: skips if another podman/buildah build is active (scans `/proc` for
+  `podman build`, `buildah bud|run|commit`, or `buildah-oci-runtime`); removes stale external
+  `-working-container` containers; removes every unused untagged image child-before-parent with `podman rmi -i`
+  (never `-f`), keeping tagged images and every image referenced by a remaining container.  `--dry-run`
+  prints the plan; cleanup errors are warnings (the push already succeeded); the base images and ccache store
+  are untouched.
+- `scripts/build-containers.sh`: `--prune` now calls `cleanup-podman.py` on Podman after untagging the built
+  `$IMAGE` tags and before the existing `image prune -f`; the prune comment names the stale-container leak.
+- `CONTAINERS.md` Cleanup section and `scripts/README.md` rows for `build-containers.sh` and
+  `cleanup-podman.py` updated.
+
+**Checks.**  `python3 -m py_compile scripts/cleanup-podman.py`, `bash -n scripts/build-containers.sh`;
+`cleanup-podman.py --dry-run` on the live host correctly skipped with the active r645 build running; a
+fake-engine test verified stale working containers are removed, non-working-container external containers
+are preserved along with their referenced images, tagged images and their dependency closure are kept, the
+leaf->parent removal order is used, and `--dry-run` issues no `rm`/`rmi`; `git diff --check` clean.  No patch
+or `release.json` change, so `validate-set.sh`/release gates are not owed and no new release is created.
+
 ## 261225.037 (r646) -- release actions: tag/push, fork refresh, PR #651 answered and closed; container publish on the radiance worker owed
 
 **Release actions.**  Release commit `188ed7f3` on `main` tagged annotated `v20-9c6a37dab-r646`
