@@ -8395,3 +8395,36 @@ Record: `WORKLOG.md` 261223.017; `patches/README.md` 261223.017; `DIAGNOSTIC.md`
 2. **Kill switch and fallback.**  `LLAMA_KQ_MASK_DERIVED_MULTISTREAM=0` restores the old gate in `resolve_fused_ops()`, `kq_mask_packed_reachable()`, `build_attn_inp_kq_mask()`, `can_reuse()`, `kq_mask_derivable_seqs()`, `kq_mask_derivable()` and `decode()`.  Batches the predicate cannot serve keep the packed mask.  The `n_tps <= 8` packed fallback still relies on the compute buffer's gallocr slack (same class as the single-stream decode fallback, `F-1`); the pre-existing DSpark/DFlash `block_uniform` SWA gap remains draft-quality-only (`F-2`); the CPU derived reference stays 1D because llama gates derived masks to CUDA/HIP (`F-4`).
 3. **Evidence (gfx1201 / ROCm 10.2).**  `gate-prefill-logits.sh --record --ab "LLAMA_KQ_MASK_DERIVED_MULTISTREAM=0" --model Qwen3.5-4B-Q8_0 --ctx 128 --chunks 4 --ub 128 --extra "-np 2"`: mean KLD **-0.000001** / same-top-p **100.000 %** (base PPL 11.0015).  `test-backend-ops -o FLASH_ATTN_EXT -p derived=1`: PASS (34/34).  Gate **89** `scripts/gate-kq-mask-derived-multistream.sh` PASS: host oracle PASS + `--falsify` rejected; server `-np 2 --no-kv-unified -c 4096 -ub 512` default resolves multi-stream derived while the kill switch logs the old multi-stream disable, ROCm0 compute buffer **56.16 vs 58.34 MiB**, two concurrent same-seed completions byte-identical default vs kill switch, GPU journal clean.  Coherence Qwen3.5-4B Q8_0 3-GPU `-sm tensor` `100 chars sha=1c5d32ac537d`.
 4. **Placement.**  Blocks `0000` (FA kernel/header/inline predicate helper), `0004` (derived reuse key/state, GQA-6 fold, RDNA4 prefill guard), `0007` (`ggml_flash_attn_ext_add_kq_derived` stream-dimension asserts), `0012` (llama-kv-mask predicate/fill, graph/context/resolve wiring, standalone host test + CMake entry); no block added, renumbered or retired.  Closure 9 within ratchet 32; syntax 74 within 76; hub-header churn code-only (`common-context.cuh`, `fattn-common.cuh`, `fattn-mma-f16.cuh`); new env `LLAMA_KQ_MASK_DERIVED_MULTISTREAM` documented in `DIAGNOSTIC.md`; gate 89 added; numeric row `r644-kq-derived-multistream`.
+
+
+## r645 (2026-12-25, contributor PR #649, @zhq445078388, release r645) -- exact INT8-WMMA routed Q5_0/Q8_0 experts join the RDNA4 INT8-WMMA code (default ON, bit-identical, `GGML_CUDA_MOE_KQ_I8_Q50_Q80=0` kill switch)
+
+1. **The exact-integer INT8-WMMA routed path covers Q5_0 and Q8_0 without a new numerics class.**  `mmq-moe-kq-f16.cu`'s
+   `mkqi_iq128_*` kernels (128-K step) gained `QT=9` (`Q5_0`, 22 B/block, signed 5-bit code + `qh`, 2-byte aligned odd/even
+   loads) and `QT=10` (`Q8_0`, 34 B/block) for standalone `MUL_MAT_ID` and the fused gate+up+SwiGLU triple at J=32/J=64.
+   The dequant emits the exact signed int8 codes (Q5_0 `(nib | (bit<<4)) - 16`, Q8_0 native int8) and the per-32 FP32
+   scale, and accumulates with the MMQ order `((float) iacc * ws) * yda`; it is bit-identical to stock routed MMQ on the
+   prefill-logit gate (mean KLD **0.000000 / 100.000 %** against both the pre-change r644 base and the same-binary
+   `GGML_CUDA_MOE_KQ_I8_Q50_Q80=0` arm on Qwen3.6-35B-A3B Q8_0 (3 devices `-sm layer`, ctx 512 / 4 chunks, base PPL
+   5.1403) and a Q5_0-quantised Ling 3.0 tiny (1 device, base PPL 13.1209), both pinned `ROCBLAS_USE_HIPBLASLT=0`).
+   Same-seed greedy text is identical (`d589ad909b67` Qwen3.6 Q8_0 3-GPU, `a033fe7a03f7` Ling Q5_0, unchanged from r644),
+   and MTP `none == draft-mtp == off` (`84b2eff89485`) with acceptance 0.71233.  The path is RDNA4-only (the kernels are
+   under `AMD_WMMA_AVAILABLE && RDNA4` and mmq.cu passes `GGML_CUDA_CC_IS_RDNA4(cc)`), inert on gfx1100/gfx1151, honours
+   `GGML_CUDA_MOE_KQ_F16_GLU=0` and `GGML_CUDA_MOE_KQ_F16_J64=0`, and is default ON behind `GGML_CUDA_MOE_KQ_I8_Q50_Q80=0`
+   (`DIAGNOSTIC.md` §53).
+2. **Non-vacuity and oracles.**  The `-lv 4` `MOE_KQ_CENSUS` counters show the new path serving every routed Q8_0/Q5_0
+   launch: Qwen3.6 Q8_0 prefill `f16=28/28/22 f16_declined=0 f16_glu=14/14/11` across 3 devices, `=0` gives
+   `f16=0 f16_declined=28/28/22 f16_glu=0`; Ling Q5_0 prefill `f16=44 f16_glu=22`, `F16_GLU=0` gives `f16_glu=0`.
+   `test-backend-ops -o MUL_MAT_ID` 1805/1805 and `-o MUL_MAT_FUSION` 2113/2113 pass (the PR added routed Q5_0/Q8_0 cases
+   at 8 experts / 4 used and the fused SwiGLU cases with and without skipped slots); the standalone CPU oracle
+   `test-moe-kq-i8-q50-q80` PASSes and `--falsify` exits 1.  `mkqf_weight_aligned` additionally requires `nb[1]`/`nb[2]`
+   to be multiples of `ggml_type_size` so the row stride is a whole number of blocks (the kernel indexes blocks by
+   `nb[1]/ts`); all valid contiguous weight tensors satisfy it, and a padded/strided view now declines to MMQ.
+3. **Measured win.**  `llama-bench -p 2048 -n 0 -r 3 -ub 512`: Ling Q5_0 1 GPU default **11065.38** vs `=0` 10171.04 t/s
+   (+8.8 %); Qwen3.6-35B-A3B Q8_0 3-GPU `-sm layer` default **4915.15** vs `=0` 4593.51 t/s (+7.0 %).  Decode is flat
+   (`llama-batched-bench -npl 1,4,8` TG 66.18/203.97/264.47 vs 66.38/204.75/265.77).  The contributor's mixed
+   Qwen3.8-Flash-Next Q4_K_M `+752` routed dispatches and 5/5 greedy parity (their Windows box) are consistent with this.
+4. **Placement.**  Blocks `0006` (kernel + `test-backend-ops` cases + host test source), `0012` (mmq.cu call-site
+   comments), `0013` (ctest registration); no block added, renumbered or retired, no hub header touched.  Records:
+   `WORKLOG.md` 261225.033, `patches/README.md` 261225.033, `benchmarks/2026-12-25-pr649-moe-kq-i8-q50-q80.md`,
+   `archive/work/pr-649-moe-kq-i8-q50-q80-r635/`.

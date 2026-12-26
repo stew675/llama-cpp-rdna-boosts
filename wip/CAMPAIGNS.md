@@ -1,3 +1,12 @@
+> **ARCHIVED (2026-12-25, r645): PR #649 exact INT8-WMMA routed Q5_0 / Q8_0 promoted to `archive/work/`** --
+> contributor PR #649 (`@zhq445078388` `register`) was folded into existing blocks `0006` + `0012` + `0013`
+> in `v20-9c6a37dab-r645`.  Default ON on RDNA4 (`GGML_CUDA_MOE_KQ_I8_Q50_Q80=0` kill switch); exact-integer
+> INT8-WMMA `MUL_MAT_ID` and fused gate+up+SwiGLU for Q5_0 (22 B/block) and Q8_0 (34 B/block), bit-identical
+> to stock MMQ (KLD 0.000000 / 100.000 %), host oracle `test-moe-kq-i8-q50-q80` and routed `test-backend-ops`
+> cases, numeric rows `r645-moe-kq-i8-q80`/`r645-moe-kq-i8-q50`.  The submission dir is preserved (no stub)
+> under `archive/work/pr-649-moe-kq-i8-q50-q80-r635/`; record `WORKLOG.md` 261225.033, `INVARIANTS.md` r645,
+> `patches/README.md` 261225.033, `benchmarks/2026-12-25-pr649-moe-kq-i8-q50-q80.md`.
+
 > **ARCHIVED (2026-12-25, r644): PR #648 V3 derived KQ mask for non-unified multi-stream KV caches promoted to `archive/work/`** --
 > contributor PR #648 (`@zhq445078388` `register`) was folded into existing blocks `0000` + `0004` + `0007` + `0012`
 > in `v20-9c6a37dab-r644` (tree `9fb31398b55bbca427550f899860226bde93f4b8`, derived tip `a20a3e4ed`).

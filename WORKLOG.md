@@ -16,6 +16,53 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261225.033 (r645) -- PR #649 integrated (blocks `0006` + `0012` + `0013`): exact INT8-WMMA routed Q5_0 / Q8_0 experts; release `v20-9c6a37dab-r645` prepared
+
+**Assessment (contributor PR #649, `@zhq445078388`, base r635).**  Sound, exact extension of the RDNA4
+exact INT8-WMMA routed-expert path (`mmq-moe-kq-f16.cu`): `Q5_0` (22 B/block, signed 5-bit code + `qh`,
+2-byte aligned odd/even loads) and `Q8_0` (34 B/block) join the 128-K `mkqi_iq128_*` kernels for
+standalone `MUL_MAT_ID` and the fused gate+up+SwiGLU triple at J=32/J=64.  The dequant emits exact signed
+int8 codes and the per-32 half scale, and accumulates in MMQ's order `((float) iacc * ws) * yda`; the Q5_0
+`qh` lane selection, odd-block 22/34 B offset arithmetic and Q8_0 scale indexing all match canonical ggml.
+`mkqf_weight_aligned` additionally requires `nb[1]`/`nb[2]` multiples of `ggml_type_size` (block-aligned row
+stride).  Default ON on RDNA4 behind `GGML_CUDA_MOE_KQ_I8_Q50_Q80=0` (also honours `GGML_CUDA_MOE_KQ_F16_GLU=0`
+and `GGML_CUDA_MOE_KQ_F16_J64=0`), inert on gfx1100/gfx1151 and non-HIP; no hub header touched.
+
+**Placement / adaptations.**  Patch applied cleanly on the r644 tree (`git apply --whitespace=error`).
+Folded into existing blocks, no block added/renumbered/retired: block `0006` carries the kernel, the routed
+`Q5_0`/`Q8_0` `test-backend-ops` cases (`gemm.cpp`, `fusion.cpp`: 8 experts / 4 used, broadcast and per-slot
+`src1`, skipped slots, J=32/J=64) and the standalone CPU host oracle `tests/test-moe-kq-i8-q50-q80.cpp`; block
+`0012` carries the `mmq.cu` call-site comment updates naming Q5_0/Q8_0; block `0013` registers the host test
+in `tests/CMakeLists.txt` beside `test-mtp-helpers` (where the submission placed it).  Added `DIAGNOSTIC.md`
+§53 row/bullet, `ENVIRONMENT.md` §53 pointer, `CONTRIBUTORS.md` row (`@zhq445078388`, PR #649, `register`),
+numeric rows `r645-moe-kq-i8-q80` / `r645-moe-kq-i8-q50` (exact), `MANIFESTS.md` per-block row,
+`patches/README.md` 261225.033, `INVARIANTS.md` r645, benchmark record
+`benchmarks/2026-12-25-pr649-moe-kq-i8-q50-q80.md` and archived submission
+`archive/work/pr-649-moe-kq-i8-q50-q80-r635/` (`RESOLUTION.md`).  The PR's Qwen3.8-Flash-Next Q4_K_M file is
+not local; reaching points were Qwen3.6-35B-A3B Q8_0 (all routed experts Q8_0) and a Q5_0 requant of Ling
+3.0 tiny (`llama-quantize --allow-requantize --pure ... Q5_0`, sha256 `d7b36ee4d365...b1ec291`) placed at
+`/llm/models/Ling/3.0-tiny/Q5_0/`.
+
+**Validation (tree `cd119120c10d797ff2220a0c9b42c5d0b7c74718`, derived tip `92a01033c`, release
+`v20-9c6a37dab-r645`).**  `scripts/validate-set.sh` PASS (strict 21/21 fresh-tarball apply, tree match,
+checksums/counts, closure 9 within ratchet 32, block syntax 74 within 76, rung 0 unexplained, hub churn 0,
+numeric register 34 rows, checks 10-14 clean); whole-set `all` build rc 0 on gfx1201 / ROCm 10.2;
+`test-moe-kq-i8-q50-q80` PASS and `--falsify` RC=1; `test-backend-ops -b ROCm0 -o MUL_MAT_ID` **1805/1805**
+and `-o MUL_MAT_FUSION` **2113/2113**; prefill-logit A/B against both the pre-change r644 base and the
+same-binary `GGML_CUDA_MOE_KQ_I8_Q50_Q80=0` arm **0.000000 / 100.000 %** on Qwen3.6-35B-A3B Q8_0 (3 devices
+`-sm layer`, ctx 512 / 4 chunks / ub 512, base PPL 5.1403) and Ling Q5_0 (1 device, base PPL 13.1209, pin
+`ROCBLAS_USE_HIPBLASLT=0`); canonical `gate-prefill-logits.sh` 0.000000 / 100.000 %; `MOE_KQ_CENSUS`
+non-vacuous and switch-suppressed (Qwen3.6 Q8_0 `f16=28/28/22 f16_declined=0 f16_glu=14/14/11` over 3 devices,
+`=0` `f16=0 f16_declined=28/28/22 f16_glu=0`; Ling Q5_0 `f16=44 f16_glu=22`, `F16_GLU=0` `f16_glu=0`);
+coherence unchanged from r644 (`d589ad909b67` Qwen3.6 Q8_0 3-GPU layer, `a033fe7a03f7` Ling Q5_0); MTP
+`none == draft-mtp == off` (`84b2eff89485`, acceptance 0.71233); `llama-batched-bench -npl 1,4,8` TG neutral;
+`llama-bench -p 2048 -n 0 -r 3 -ub 512` **+8.8 %** Ling Q5_0 (11065.38 vs 10171.04 t/s) and **+7.0 %**
+Qwen3.6 Q8_0 3-GPU layer (4915.15 vs 4593.51 t/s); `check-shlib-symbols.sh` 16/16; `check-gen-docs.sh` PASS;
+`check-credit.sh` PASS (65 handles / 236 rows / 0 debt); `check-offline-tests.sh` PASS (4 environment-exempt);
+cross-arch gfx1100 (`fingon`) whole-set `all` build rc 0, host oracle PASS/falsify, coherence 9B
+`9adcfd3b3464` default == `=0`; gfx1151 (`halo`) whole-set `all` build rc 0, host oracle PASS/falsify,
+coherence 4B `fc101fa708d3` default == `=0` (both arches inert).
+
 ## 261225.032 (r644) -- release actions: tag/push, fork refresh, PR #648 answered and closed; container publish on the radiance worker owed
 
 **Release actions.**  Release commit `913d2209` on `main` tagged annotated `v20-9c6a37dab-r644`

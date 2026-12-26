@@ -53,6 +53,14 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261225.033 amendment (r645, contributor PR #649, register @zhq445078388): exact INT8-WMMA routed Q5_0 / Q8_0 experts (`0006` + `0012` + `0013`)
+
+**What it carries.**  `mmq-moe-kq-f16.cu`'s exact-integer INT8-WMMA 128-K (`mkqi_iq128_*`) kernels are extended to `Q5_0` (`QT=9`, 22 B/block, signed 5-bit code + `qh`, 2-byte aligned odd/even loads) and `Q8_0` (`QT=10`, 34 B/block) for standalone `MUL_MAT_ID` and the fused gate+up+SwiGLU triple at J=32/J=64 (8 new instantiations).  The exact per-32 Q8_1 (D4) activation quantization, exact integer weight codes and the MMQ accumulation order `((float) iacc * ws) * yda` are unchanged, so the path is **bit-identical to stock routed MMQ** and RDNA4-only (`AMD_WMMA_AVAILABLE && RDNA4` + the `GGML_CUDA_CC_IS_RDNA4(cc)` eligibility flag).  Default ON behind `GGML_CUDA_MOE_KQ_I8_Q50_Q80=0`; also honours `GGML_CUDA_MOE_KQ_F16_GLU=0` and `GGML_CUDA_MOE_KQ_F16_J64=0`.  `mkqf_weight_aligned` additionally requires `nb[1]`/`nb[2]` to be multiples of `ggml_type_size` (block-aligned row stride).  Added routed `Q5_0`/`Q8_0` `test-backend-ops` cases (`gemm.cpp`, `fusion.cpp`) and the standalone host oracle `tests/test-moe-kq-i8-q50-q80.cpp` (PASS + `--falsify`).
+
+**Placement / adaptations.**  No block added, renumbered or retired; no hub header touched.  Block `0006` carries the kernel, op cases and host test source; block `0012` the `mmq.cu` call-site comments naming Q5_0/Q8_0; block `0013` the ctest registration beside `test-mtp-helpers` (where the submission placed it).  `DIAGNOSTIC.md` §53 row/bullet, `ENVIRONMENT.md` §53 pointer and numeric rows `r645-moe-kq-i8-q80` / `r645-moe-kq-i8-q50`.
+
+**Evidence (gfx1201 / ROCm 10.2).**  Host oracle PASS + `--falsify` RC=1; `test-backend-ops -o MUL_MAT_ID` **1805/1805** and `-o MUL_MAT_FUSION` **2113/2113**; prefill-logit A/B vs `GGML_CUDA_MOE_KQ_I8_Q50_Q80=0` **0.000000 / 100.000 %** on Qwen3.6-35B-A3B Q8_0 (3 devices `-sm layer`, ctx 512 / 4 chunks / ub 512, base PPL 5.1403; also identical to the pre-change r644 base) and on a Q5_0-quantised Ling 3.0 tiny (1 device, base PPL 13.1209), both pinned `ROCBLAS_USE_HIPBLASLT=0`; canonical prefill-logit 0.000000 / 100.000 %; census `f16`/`f16_glu` non-vacuous and switch-suppressed (`Qwen3.6 Q8_0 f16=28/28/22 f16_glu=14/14/11` vs off `f16=0 f16_declined=28/28/22 f16_glu=0`; `Ling Q5_0 f16=44 f16_glu=22`); coherence unchanged from r644 (`d589ad909b67` Qwen3.6 Q8_0 3-GPU, `a033fe7a03f7` Ling Q5_0); MTP `none == draft-mtp == off` (`84b2eff89485`, acceptance 0.71233); `llama-batched-bench -npl 1,4,8` TG neutral; `llama-bench -p 2048` **+8.8 %** Ling Q5_0 / **+7.0 %** Qwen3.6 Q8_0.  The submission's Windows/2x R9700 arms remain theirs.
+
 ### 261225.031 amendment (r644, contributor PR #648, register @zhq445078388): V3 derived KQ mask for non-unified multi-stream KV caches (`0000` + `0004` + `0007` + `0012`)
 
 **What it carries.**  Non-unified multi-stream KV caches (`-np > 1` without `--kv-unified`) no longer force the V3 derived kq mask off (`n_stream == 1` gate): the predicate accepts an active contiguous `sinfo` stream range matching `get_n_stream()`, equal tokens per stream with `n_tps > 8`, one sequence per stream, and degenerate 2-D ext; `cell_pos`/`tok_lo`/`tok_hi` carry a stream axis, the MMA/tile kernels read per-stream descriptors via `kq_derived_t::for_sequence()` and a per-stream kq-block bitmap, and the derived-bitmap reuse key includes `n_streams`/`n_d_streams` and total words.  `LLAMA_KQ_MASK_DERIVED_MULTISTREAM` (default ON) is the kill switch restoring the old gate everywhere; `set_input_kq_derived()` also applies the `LLAMA_NON_CAUSAL_TYPE_DENSE_ONLY` causal parity adjustment.  Chunked FA and the RDNA3/RDNA4 prefill fast paths decline multi-stream derived inputs.  Added the standalone host oracle `tests/test-kq-derived-multistream.cpp` (registered in ctest) and gate **89** `scripts/gate-kq-mask-derived-multistream.sh`.
@@ -4616,7 +4624,7 @@ dropped**: it measured at ~6 % of this kernel's gain (~0.06 % of a prefill) and 
 | lines | file | what it is |
 |---:|---|---|
 | 2628 | `ggml/src/ggml-cuda/mmb.cu` | the MMB quantized prefill GEMM (dense and routed, the BF16/NVFP4 weight arms) |
-| 4878 | `ggml/src/ggml-cuda/mmq-moe-kq-f16.cu` | the exact-integer k-quant (Q4_K/Q5_K/Q6_K, default-on since r565) and IQ/Q2_0 (default-on since r516) INT8-WMMA paths, plus the opt-in f16 k-quant/IQ arms |
+| 5059 | `ggml/src/ggml-cuda/mmq-moe-kq-f16.cu` | the exact-integer k-quant (Q4_K/Q5_K/Q6_K, default-on since r565), Q5_0/Q8_0 (default-on since r645) and IQ/Q2_0 (default-on since r516) INT8-WMMA paths, plus the opt-in f16 k-quant/IQ arms |
 | 393 | `ggml/src/ggml-cuda/mmq-moe-kq.cu` | the routed-expert k-quant GEMM in int8 (Q4_K / Q5_K, bit-identical) |
 | 38 | `ggml/src/ggml-cuda/mmq-moe-kq.cuh` | its args, its switch and its bit-for-bit checker |
 | 28 | `ggml/src/ggml-cuda/mmq-moe-kq-f16.cuh` | the early WMMA paths' entry point |
@@ -4704,8 +4712,8 @@ BF16 tile (0.015982 / 96.848 % recorded cost).  The routed MMB launchers now pas
 `GGML_CUDA_MOE_GLU_Q8`/`_SHARED_GLU_Q8`, `GGML_CUDA_MWR_EXACT`/`_FOLD_FIRST`, `GGML_CUDA_DISABLE_WEIGHTED_DOWN`,
 `GGML_Q6_COMPACT_J`; the routed-expert k-quant GEMMs' `GGML_CUDA_DISABLE_MOE_KQ_GEMM`, `GGML_CUDA_MOE_KQ_GEMM_CHECK`,
 `GGML_CUDA_MOE_KQ_CENSUS`, `GGML_CUDA_MOE_KQ_F16` (opt-in f16 k-quant arm, `=1`; unset/`=0` = default exact
-INT8-WMMA k-quant path), `GGML_CUDA_MOE_KQ_F16_GLU`, `GGML_CUDA_MOE_KQ_F16_IQ`, `GGML_CUDA_MOE_KQ_F16_J64` and
-`GGML_CUDA_MOE_KQ_I8_IQ` (`DIAGNOSTIC.md` §53,
+INT8-WMMA k-quant path), `GGML_CUDA_MOE_KQ_F16_GLU`, `GGML_CUDA_MOE_KQ_F16_IQ`, `GGML_CUDA_MOE_KQ_F16_J64`,
+`GGML_CUDA_MOE_KQ_I8_IQ` and `GGML_CUDA_MOE_KQ_I8_Q50_Q80` (`DIAGNOSTIC.md` §53,
 `ENVIRONMENT.md` §53).
 
 **Notes — the routed-expert k-quant GEMMs (r480, contributor PR #477, @overdoingism).**  Two kernels replace the

@@ -1607,7 +1607,7 @@ mixer, and its census field set is documented with the other kill switches and c
 Nothing in this section is needed to run the delivery: the feature is on by default, bit-identical, and the switch
 exists only to disable it for an A/B, a bisect or a report.
 
-## 53. (pointer) the routed-expert k-quant GEMMs, and the opt-in IQ/Q2_0 extension — diagnostics, not end-user variables
+## 53. (pointer) the routed-expert k-quant GEMMs, the Q5_0/Q8_0 extension, and the opt-in IQ/Q2_0 extension — diagnostics, not end-user variables
 
 The RDNA4 routed-expert GEMMs for Q4_K / Q5_K / Q6_K are now served by the **exact-int32 INT8-WMMA path** default
 ON since r565 (`mmq-moe-kq-f16.cu`): same Q8_1 quantization, integer weight codes and MMQ accumulation order, so it is
@@ -1629,7 +1629,14 @@ over the delivery's 0.005 / 98.0 % limit (MMQ keeps the IQ codes exact and quant
 rounds both the dequantized weight and the activation to f16).  With `GGML_CUDA_MOE_KQ_F16_IQ` unset the r505 arm
 never runs, and disabling all routed-expert WMMA takes `GGML_CUDA_DISABLE_MOE_KQ_GEMM=1` (k-quant exact path) and
 `GGML_CUDA_MOE_KQ_I8_IQ=0` (IQ/Q2_0 exact path); `GGML_CUDA_MOE_KQ_F16=0` is its default and does not disable the
-exact paths.  Their kill switches, the bit-for-bit checker and the census are documented in `DIAGNOSTIC.md` §53.
+exact paths.  Since r645 (contributor PR #649) the same exact-integer INT8-WMMA path also serves routed `Q5_0` and
+`Q8_0` experts (standalone `MUL_MAT_ID` and the fused gate+up+SwiGLU, J=32/J=64), bit-identical to stock MMQ
+(0.000000 / 100.000 % on Qwen3.6-35B-A3B Q8_0 and a Q5_0-quantised Ling 3.0 tiny) and a measured prefill win
+(+8.8 % pp2048 on the Ling Q5_0 file, +7.0 % pp2048 on Qwen3.6-35B-A3B Q8_0, decode flat).  It is on by default on
+RDNA4 behind its own kill switch `GGML_CUDA_MOE_KQ_I8_Q50_Q80=0` (and honours `GGML_CUDA_MOE_KQ_F16_GLU=0` /
+`GGML_CUDA_MOE_KQ_F16_J64=0`); with it set, disabling all routed-expert WMMA takes
+`GGML_CUDA_DISABLE_MOE_KQ_GEMM=1`, `GGML_CUDA_MOE_KQ_I8_IQ=0` and `GGML_CUDA_MOE_KQ_I8_Q50_Q80=0`.
+Their kill switches, the bit-for-bit checker and the census are documented in `DIAGNOSTIC.md` §53.
 Nothing in this section is needed to run the delivery.
 
 ## 54. (pointer) the RDNA4 dense K-quant large-batch route — a diagnostic, not an end-user variable
