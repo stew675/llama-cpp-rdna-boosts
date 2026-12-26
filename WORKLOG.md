@@ -16,6 +16,14 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261225.027 (r642) -- release actions: tag/push, fork refresh, PR #645 answered and closed; container publish on the radiance worker owed
+
+**Release actions.**  Release commit `a8a1a4c9` on `main` tagged annotated `v20-9c6a37dab-r642` (`git ls-remote origin refs/tags/v20-9c6a37dab-r642` -> `e8361b93b5bc39e35434899769f136acbb0acfc9`) and pushed to `origin main` + tag.  `scripts/fork-refresh.sh --push --yes`: strict 21/21 apply at base `9c6a37dab`, tree `963235beaf1575c7381f72df42a633e616219c54` match, applied tip `66a9fa776` == `release.json.tip`; `gh api repos/stew675/llama.cpp/branches/rdna-boosts` confirms tip `66a9fa776a64bd3c32e7421ff79d5cb597664277` and tree `963235beaf1575c7381f72df42a633e616219c54`.
+
+**PR reply.**  Contributor PR #645 answered with the detailed assessment (real-text win vs synthetic regression, auto-calibration findings, graph/fault/concurrency hazards, default-off decision, the requested auto-policy direction and remaining `wip/moe-cpu-overlap/` work) and closed as completed (integrated, not merged): https://github.com/stew675/llama-cpp-rdna-boosts/pull/645#issuecomment-8080015894
+
+**Containers (owed).**  `scripts/build-containers.sh --verify-only` immediately after the tag reported `3 missing, 0 stale, 0 module-coverage, 0 unverifiable, 3/6 present` for `v20-9c6a37dab-r642` (missing `full-rocm-10.2-v20-9c6a37dab-r642`, `rocm-10.2-v20-9c6a37dab-r642` and module coverage; moving tags still present on digest `a2a6852bb596`).  The off-host radiance worker (`scripts/container-watch.sh`) builds them from the pushed tag; re-run `--verify-only` after the worker reports.
+
 ## 261225.026 (r642) -- PR #645 integrated (blocks `0001` + `0012` + `0016`): CPU-miss MoE expert pool lands OPT-IN, DEFAULT OFF; release `v20-9c6a37dab-r642` prepared
 
 **Assessment (contributor PR #645, `@zhq445078388`, base r635).**  A real new mechanism: pure-C++17
