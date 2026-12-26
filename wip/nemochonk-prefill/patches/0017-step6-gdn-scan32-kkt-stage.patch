@@ -1,0 +1,653 @@
+From bb287e2049675e71deeebe256126d768ae4e3c99 Mon Sep 17 00:00:00 2001
+From: Stew Forster <ci@rdna-boosts.invalid>
+Date: Sat, 26 Dec 2026 11:41:50 -0600
+Subject: [PATCH] wip/nemochonk-prefill: STEP 6 bits 8 and 10 -- BV=32
+ rectangular GDN scan + KKT K LDS staging (WIP, default off)
+
+Bit 8 (256): template the RDNA4 BF16 chunked-GDN scan on its per-block v width and launch the BV=32 form when the real value width is 64 (rectangular v_valid, self-contained via the model's op-param 3): 2 v-blocks x 24 heads = 48 blocks each doing half the v work, same WMMA k-reduction order (bit-identical; gdn_bf16_scan 316.9 -> 269.2 ms at 32K).
+
+Bit 10 (1024): stage the chunk's K rows once in BF16 LDS for the KKT gram kernel (gdn_f2bf4, same conversion as gdn_fragGo32) instead of re-reading/converting K from global for each of the 10 upper tiles (kkt 199.6 -> 170.9 ms at 32K).
+---
+ .../ggml-cuda/gated_delta_net_chunked_bf16.cu | 279 ++++++++++++------
+ src/models/nemochonk.cpp                      |   6 +-
+ 2 files changed, 191 insertions(+), 94 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/gated_delta_net_chunked_bf16.cu b/ggml/src/ggml-cuda/gated_delta_net_chunked_bf16.cu
+index f4dc1e686..199c968a4 100644
+--- a/ggml/src/ggml-cuda/gated_delta_net_chunked_bf16.cu
++++ b/ggml/src/ggml-cuda/gated_delta_net_chunked_bf16.cu
+@@ -203,12 +203,18 @@ __device__ __forceinline__ gdn_v8f gdn_mma(gdn_v8bf a, gdn_v8bf b, gdn_v8f c) {
+ #define GDN_BF16_NTILE 10                  // upper-triangular tiles of a 4x4 tiling
+ #define GDN_BF16_MAXT ((GDN_BF16_NTILE + GDN_BF16_KKT_NW - 1) / GDN_BF16_KKT_NW)
+ 
++// WIP STEP 6 bit 10 (LLAMA_NEMOCHONK_STEP6 & 1024): stage the chunk's K rows in BF16 shared memory once so
++// the upper-triangle gram reads them from LDS instead of re-reading/converting them from global for every
++// one of the 10 tiles (each tile previously loaded two 16-row slices; 5x the block's K bytes).  The staging
++// conversion is gdn_f2bf4 (the same helper gdn_fragGo32 uses), so the gram bits are unchanged.
++template <bool STAGE_K>
+ struct gdn_bf16_kkt_smem {
+     unsigned short A[GDN_BF16_BT][GDN_BF16_AP];  // A on the way in, its inverse on the way out
+     unsigned short TMP[32][36];                  // one 32x32 intermediate, transposed
+     float gb[GDN_BF16_BT];                       // the chunk's raw gate
+     float gcs[GDN_BF16_BT];                      // chunk-local inclusive cumsum
+     float bt[GDN_BF16_BT];                       // beta
++    unsigned short K[STAGE_K ? GDN_BF16_BT : 1][STAGE_K ? GDN_BF16_KP : 1];
+ };
+ 
+ __device__ __forceinline__ void gdn_kkt_tile(int ti, int * mt, int * nt) {
+@@ -217,7 +223,7 @@ __device__ __forceinline__ void gdn_kkt_tile(int ti, int * mt, int * nt) {
+     *mt = m; *nt = n + m;
+ }
+ 
+-template <int HG_RATIO>
++template <int HG_RATIO, bool STAGE_K>
+ __global__ static void __launch_bounds__(GDN_BF16_KKT_NTHR)
+ gdn_bf16_kkt_cuda(
+         const float * __restrict__ k,       // [S_v, H_k, T, N] fp32
+@@ -227,7 +233,7 @@ gdn_bf16_kkt_cuda(
+         int64_t H, int64_t H_k, int64_t n_tokens, int64_t n_seqs,
+         int64_t sq1, int64_t sq2, int64_t sq3, int dbg)
+ {
+-    __shared__ gdn_bf16_kkt_smem s;
++    __shared__ gdn_bf16_kkt_smem<STAGE_K> s;
+     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+     const int lo = lane & 15, hi = lane >> 4;
+     const int c  = blockIdx.x;      // chunk
+@@ -244,6 +250,20 @@ gdn_bf16_kkt_cuda(
+     for (int i = tid; i < GDN_BF16_BT * GDN_BF16_AP / 8; i += GDN_BF16_KKT_NTHR)
+         ((uint4 *) &s.A[0][0])[i] = make_uint4(0, 0, 0, 0);
+ 
++    if constexpr (STAGE_K) {
++        constexpr int K4 = GDN_BF16_BT * GDN_BF16_KD / (GDN_BF16_KKT_NTHR * 4);
++#pragma unroll
++        for (int it = 0; it < K4; ++it) {
++            const int idx = it * GDN_BF16_KKT_NTHR + tid;
++            const int r   = idx >> 5;
++            const int c4  = idx & 31;
++            const int rc  = min(r, lim);
++            const float4 f = *(const float4 *) (kp + (int64_t) rc * krow + c4 * 4);
++            *(uint2 *) &s.K[r][c4 * 4] = gdn_f2bf4(f.x, f.y, f.z, f.w);
++        }
++        GDN_BAR();
++    }
++
+     // ---- the gram P[m][n] = sum_d K[mt*16+m][d] K[nt*16+n][d], upper tiles only -------------
+     gdn_v8f P[GDN_BF16_MAXT];
+ #pragma unroll
+@@ -253,13 +273,20 @@ gdn_bf16_kkt_cuda(
+         const int ti = warp + t * GDN_BF16_KKT_NW;
+         if (ti < GDN_BF16_NTILE) {
+             int mt, nt; gdn_kkt_tile(ti, &mt, &nt);
+-            // One 32-bit element offset per operand row, hoisted out of the k loop.
+-            const unsigned om = gdn_rowGo(krow, mt * 16, lim, lane);
+-            const unsigned on = gdn_rowGo(krow, nt * 16, lim, lane);
++            if constexpr (STAGE_K) {
++#pragma unroll
++                for (int sk = 0; sk < GDN_BF16_KD / 16; ++sk)
++                    P[t] = gdn_mma(gdn_frag(&s.K[0][0], GDN_BF16_KP, mt * 16, sk * 16, lane),
++                                   gdn_frag(&s.K[0][0], GDN_BF16_KP, nt * 16, sk * 16, lane), P[t]);
++            } else {
++                // One 32-bit element offset per operand row, hoisted out of the k loop.
++                const unsigned om = gdn_rowGo(krow, mt * 16, lim, lane);
++                const unsigned on = gdn_rowGo(krow, nt * 16, lim, lane);
+ #pragma unroll
+-            for (int sk = 0; sk < GDN_BF16_KD / 16; ++sk)
+-                P[t] = gdn_mma(gdn_fragGo32(kp, om + sk * 16),
+-                               gdn_fragGo32(kp, on + sk * 16), P[t]);
++                for (int sk = 0; sk < GDN_BF16_KD / 16; ++sk)
++                    P[t] = gdn_mma(gdn_fragGo32(kp, om + sk * 16),
++                                   gdn_fragGo32(kp, on + sk * 16), P[t]);
++            }
+         }
+     }
+ 
+@@ -408,12 +435,19 @@ gdn_bf16_kkt_cuda(
+ // chunk_scan (bf16): the recurrent state lives in WMMA accumulators across the whole chunk
+ // loop. grid (VD/BV, H, n_seqs); each block owns a BV=64-wide v slice of one v-head.
+ // ---------------------------------------------------------------------------------------------
++// WIP STEP 6 bit 8 (LLAMA_NEMOCHONK_STEP6 & 256): templated on the per-block v width BV.  BV=32
++// halves the v arithmetic per block when the real value width is 64 (the padded 64-column half is
++// not consumed), keeping the 48-block launch (2 v-blocks x 24 heads) instead of the 24-block
++// rectangular BV=64 launch; each v output element's WMMA k-reduction order is unchanged, so it is
++// bit-identical to the BV=64 path.  D is sized [BT] rows because it is first staged as [token][v]
++// (BT rows) and then overwritten as V' [v][token] (BV rows).
++template <int BV>
+ struct gdn_bf16_scan_smem {
+     unsigned short k[GDN_BF16_BT][GDN_BF16_KP];   // A: K / B: K^T for P = Q@K^T
+     unsigned short A[GDN_BF16_BT][GDN_BF16_AP];   // B-source for sA (written as [i][j])
+-    unsigned short S[GDN_BF16_BV][GDN_BF16_KP];   // B: state, V-major (matches FLA's [V,K])
+-    unsigned short W[GDN_BF16_BV][GDN_BF16_WP];   // B: W (transposed)
+-    unsigned short D[GDN_BF16_BV][GDN_BF16_AP];   // staged V as [token][v]; then V' as [v][token]
++    unsigned short S[BV][GDN_BF16_KP];            // B: state, V-major (matches FLA's [V,K])
++    unsigned short W[BV][GDN_BF16_WP];            // B: W (transposed)
++    unsigned short D[GDN_BF16_BT][GDN_BF16_AP];   // staged V as [token][v]; then V' as [v][token]
+     float ge[GDN_BF16_BT], gv[GDN_BF16_BT], rs[GDN_BF16_BT], bt[GDN_BF16_BT];
+     float gcs[GDN_BF16_BT];
+ };
+@@ -422,8 +456,8 @@ struct gdn_bf16_scan_smem {
+ #define GDN_BF16_PFV_T uint4
+ #define GDN_BF16_PFZERO make_uint4(0u, 0u, 0u, 0u)
+ #define GDN_BF16_NKB (GDN_BF16_BT * GDN_BF16_KD / (GDN_BF16_NTHR * GDN_BF16_PFW))
+-#define GDN_BF16_NVB (GDN_BF16_BT * GDN_BF16_BV / (GDN_BF16_NTHR * GDN_BF16_PFW))
+ 
++template <int BV>
+ __global__ static void __launch_bounds__(GDN_BF16_NTHR)
+ gdn_bf16_scan_cuda(
+         const float * __restrict__ q,       // [S_v, H_k, T, N] fp32
+@@ -441,12 +475,17 @@ gdn_bf16_scan_cuda(
+         const uint3 neqk1_magic, const uint3 rq3_magic,
+         float scale, int64_t state_seq_stride, int v_valid, int dbg)
+ {
+-    __shared__ gdn_bf16_scan_smem s;
++    __shared__ gdn_bf16_scan_smem<BV> s;
++    constexpr int NV  = BV / 32;         // v tiles per wave: 2 for BV=64, 1 for BV=32
++    constexpr int NPJ = 2;               // P key-token tiles per wave (BT is fixed at 64)
++    constexpr int SVT = BV / 32;         // state v tiles per wave
++    constexpr int SKT = 2;               // state k tiles per wave
++    constexpr int NST = SKT * SVT;
+     const int tid = threadIdx.x;
+     const int bv = blockIdx.x, h = blockIdx.y, nq = blockIdx.z;
+     const int w = tid >> 5, lane = tid & 31;
+     const int lo = lane & 15, hi = lane >> 4;
+-    const int v0 = bv * GDN_BF16_BV;
++    const int v0 = bv * BV;
+     const int nchunk = (int) ((n_tokens + GDN_BF16_BT - 1) / GDN_BF16_BT);
+ 
+     // llama.cpp GQA mapping: v-head h reads q/k from k-head h % H_k (and the seq index iq3)
+@@ -454,20 +493,21 @@ gdn_bf16_scan_cuda(
+     const int64_t iq3 = fastdiv((uint32_t) nq, rq3_magic);
+     const int64_t state_seq_base = (int64_t) nq * state_seq_stride + (int64_t) h * GDN_BF16_VD * GDN_BF16_KD;
+ 
+-    // wave tile mapping: [BT][BV] = 4x4 tile grid, 2 tiles/wave; state 2x2 over the 8x4 grid
+-    const int mt  = w >> 1, ntb = (w & 1) * 2;
+-    const int kt0 = (w >> 1) * 2, vt0 = (w & 1) * 2;
++    // wave tile mapping: [BT][BV] token x v tiles; P always covers the 4x4 token grid with two
++    // j tiles per wave (jt0), while the v side uses NV tiles per wave (vt0).
++    const int mt  = w >> 1, jt0 = (w & 1) * NPJ;
++    const int kt0 = (w >> 1) * 2, vt0 = (w & 1) * NV;
+ 
+     // ---- the state accumulator: C[m=k-dim][n=v], transposed so the writeback to s.S is
+     // ---- four packed 8-short stores instead of 32 scalar ds_store_b16 -----------------------
+-    gdn_v8f St[GDN_BF16_NST];
+-#define KT(t) (kt0 + (t) / GDN_BF16_SVT)
+-#define VT(t) (vt0 + (t) % GDN_BF16_SVT)
++    gdn_v8f St[NST];
++#define KT(t) (kt0 + (t) / SVT)
++#define VT(t) (vt0 + (t) % SVT)
+ #define SROW(t) ((size_t) (v0 + VT(t) * 16 + lo) * GDN_BF16_KD + KT(t) * 16 + 8 * hi)
+     {
+         const float * p = state_in + state_seq_base;
+ #pragma unroll
+-        for (int t = 0; t < GDN_BF16_NST; ++t) {
++        for (int t = 0; t < NST; ++t) {
+             const float4 a = *(const float4 *) (p + SROW(t));
+             const float4 b = *(const float4 *) (p + SROW(t) + 4);
+             St[t][0]=a.x; St[t][1]=a.y; St[t][2]=a.z; St[t][3]=a.w;
+@@ -476,7 +516,7 @@ gdn_bf16_scan_cuda(
+     }
+ #define SWRITE()                                                                                  \
+     do {                                                                                          \
+-        _Pragma("unroll") for (int t = 0; t < GDN_BF16_NST; ++t) {                                \
++        _Pragma("unroll") for (int t = 0; t < NST; ++t) {                                         \
+             unsigned short * sp = &s.S[VT(t) * 16 + lo][KT(t) * 16 + 8 * hi];                     \
+             *(uint2 *) sp       = gdn_f2bf4(St[t][0], St[t][1], St[t][2], St[t][3]);              \
+             *(uint2 *) (sp + 4) = gdn_f2bf4(St[t][4], St[t][5], St[t][6], St[t][7]);              \
+@@ -485,18 +525,19 @@ gdn_bf16_scan_cuda(
+     SWRITE();
+ 
+     // ---- staging indices: WAVE-UNIFORM rows + loop-invariant lane columns (r4d PFV=4) -------
++    constexpr int NVB = GDN_BF16_BT * BV / (GDN_BF16_NTHR * GDN_BF16_PFW);
+     const int wu = __builtin_amdgcn_readfirstlane(tid >> 5);
+-    const int kc = (tid * GDN_BF16_PFW) & (GDN_BF16_KD - 1), vc = (tid * GDN_BF16_PFW) & (GDN_BF16_BV - 1);
+-    const int kr0 = 2 * wu + ((tid >> 4) & 1), vr0 = 4 * wu + ((tid >> 3) & 3);
++    const int kc = (tid * GDN_BF16_PFW) & (GDN_BF16_KD - 1), vc = (tid * GDN_BF16_PFW) & (BV - 1);
++    const int kr0 = 2 * wu + ((tid >> 4) & 1), vr0 = tid / (BV / GDN_BF16_PFW);
+ #define GDN_BF16_KRU (2 * GDN_BF16_NW)
+-#define GDN_BF16_VRU (4 * GDN_BF16_NW)
+-    GDN_BF16_PFV_T kb[GDN_BF16_NKB], vb[GDN_BF16_NVB];
++#define GDN_BF16_VRU (GDN_BF16_NTHR * GDN_BF16_PFW / BV)
++    GDN_BF16_PFV_T kb[GDN_BF16_NKB], vb[NVB];
+     const unsigned krs = (unsigned) sq2, vrs = (unsigned) sv2;   // token strides (permuted-safe)
+-    unsigned koff0[GDN_BF16_NKB], voff0[GDN_BF16_NVB];
++    unsigned koff0[GDN_BF16_NKB], voff0[NVB];
+     {
+         _Pragma("unroll") for (int u = 0; u < GDN_BF16_NKB; ++u)
+             koff0[u] = (unsigned) (kr0 + GDN_BF16_KRU * u) * krs + (unsigned) kc;
+-        _Pragma("unroll") for (int u = 0; u < GDN_BF16_NVB; ++u)
++        _Pragma("unroll") for (int u = 0; u < NVB; ++u)
+             voff0[u] = (unsigned) (vr0 + GDN_BF16_VRU * u) * vrs + (unsigned) vc;
+     }
+     // the chunk-uniform half: clamp the row reads to the last real token
+@@ -513,7 +554,7 @@ gdn_bf16_scan_cuda(
+                 const float4 * pf = (const float4 *) (kb_ + koff);                                \
+                 kb[(u)] = make_uint4(gdn_f2bf2(pf[0].x, pf[0].y), gdn_f2bf2(pf[0].z, pf[0].w),    \
+                                      gdn_f2bf2(pf[1].x, pf[1].y), gdn_f2bf2(pf[1].z, pf[1].w));   \
+-            } else if ((u) - GDN_BF16_NKB < GDN_BF16_NVB) {                                       \
++            } else if ((u) - GDN_BF16_NKB < NVB) {                                                \
+                 const unsigned voff = min(voff0[(u) - GDN_BF16_NKB], vcl);                        \
+                 const float4 * pf = (const float4 *) (vb_ + voff);                                \
+                 vb[(u) - GDN_BF16_NKB] = make_uint4(gdn_f2bf2(pf[0].x, pf[0].y),                  \
+@@ -525,7 +566,7 @@ gdn_bf16_scan_cuda(
+ #define GDN_BF16_PREFETCH(CH)                                                                     \
+         do {                                                                                      \
+             GDN_BF16_PFBASE(CH)                                                                   \
+-            _Pragma("unroll") for (int u = 0; u < GDN_BF16_NKB + GDN_BF16_NVB; ++u)               \
++            _Pragma("unroll") for (int u = 0; u < GDN_BF16_NKB + NVB; ++u)                        \
+                 GDN_BF16_PFONE(u);                                                                \
+         } while (0)
+ #define GDN_BF16_PFSTORE(dst, val)                                                                \
+@@ -589,7 +630,7 @@ gdn_bf16_scan_cuda(
+         {
+             _Pragma("unroll") for (int u = 0; u < GDN_BF16_NKB; ++u)
+                 GDN_BF16_PFSTORE(&s.k[kr0 + GDN_BF16_KRU * u][kc], kb[u]);
+-            _Pragma("unroll") for (int u = 0; u < GDN_BF16_NVB; ++u)
++            _Pragma("unroll") for (int u = 0; u < NVB; ++u)
+                 GDN_BF16_PFSTORE(&s.D[vr0 + GDN_BF16_VRU * u][vc], vb[u]);
+         }
+         GDN_BAR();                                                   // (1)
+@@ -598,21 +639,25 @@ gdn_bf16_scan_cuda(
+         const float glast = s.ge[nval - 1];   // e^{g_last} (the state carry factor)
+ 
+         // ---- U = K@S, O^T = S@Q^T and P^T = K@Q^T share the q and k fragments --------------
+-        gdn_v8f O[GDN_BF16_NTV], u[GDN_BF16_NTV], p[GDN_BF16_NTV];
++        gdn_v8f O[NV], u[NV], p[NPJ];
+ #pragma unroll
+-        for (int i = 0; i < GDN_BF16_NTV; ++i) {
+-            O[i] = (gdn_v8f) {}; u[i] = (gdn_v8f) {}; p[i] = (gdn_v8f) {};
+-        }
++        for (int i = 0; i < NV; ++i) { O[i] = (gdn_v8f) {}; u[i] = (gdn_v8f) {}; }
++#pragma unroll
++        for (int i = 0; i < NPJ; ++i) p[i] = (gdn_v8f) {};
+         {
+             const char * sb = sbase;
+-            unsigned oSn[GDN_BF16_NTV], okn[GDN_BF16_NTV];
++            unsigned oSn[NV], okn[NPJ];
+             unsigned okm = GDN_ROWO(s.k, GDN_BF16_KP, mt * 16);
+             GDN_LDSOPAQUE(okm);
+ #pragma unroll
+-            for (int i = 0; i < GDN_BF16_NTV; ++i) {
+-                oSn[i] = GDN_ROWO(s.S, GDN_BF16_KP, (ntb + i) * 16);
+-                okn[i] = GDN_ROWO(s.k, GDN_BF16_KP, (ntb + i) * 16);
+-                GDN_LDSOPAQUE(oSn[i]); GDN_LDSOPAQUE(okn[i]);
++            for (int i = 0; i < NV; ++i) {
++                oSn[i] = GDN_ROWO(s.S, GDN_BF16_KP, (vt0 + i) * 16);
++                GDN_LDSOPAQUE(oSn[i]);
++            }
++#pragma unroll
++            for (int i = 0; i < NPJ; ++i) {
++                okn[i] = GDN_ROWO(s.k, GDN_BF16_KP, (jt0 + i) * 16);
++                GDN_LDSOPAQUE(okn[i]);
+             }
+ #define pSnf(i, ko) gdn_fragO(sb, oSn[i] + (ko) * 2u)
+ #define pkmf(ko)    gdn_fragO(sb, okm + (ko) * 2u)
+@@ -624,10 +669,13 @@ gdn_bf16_scan_cuda(
+                 const int ko = sk * 16;
+                 gdn_v8bf ak = pkmf(ko), aq = pqf(ko);
+ #pragma unroll
+-                for (int i = 0; i < GDN_BF16_NTV; ++i) {
++                for (int i = 0; i < NV; ++i) {
+                     gdn_v8bf b = pSnf(i, ko);
+                     u[i] = gdn_mma(ak, b, u[i]);                          // U: m = token
+                     O[i] = gdn_mma(b, aq, O[i]);                          // O^T: m = v
++                }
++#pragma unroll
++                for (int i = 0; i < NPJ; ++i) {
+                     p[i] = gdn_mma(pknf(i, ko), aq, p[i]);                // P^T: m = j
+                 }
+ 
+@@ -636,8 +684,8 @@ gdn_bf16_scan_cuda(
+ #pragma unroll
+             for (int i = 0; i < GDN_BF16_KD / (16 * 2); ++i) {
+                 __builtin_amdgcn_sched_group_barrier(0x020, 2 * 2, 0);    // VMEM q reads
+-                __builtin_amdgcn_sched_group_barrier(0x100, (1 + 2 * GDN_BF16_NTV) * 2, 0);  // LDS
+-                __builtin_amdgcn_sched_group_barrier(0x008, (3 * GDN_BF16_NTV) * 2, 0);      // WMMA
++                __builtin_amdgcn_sched_group_barrier(0x100, (1 + NV + NPJ) * 2, 0);  // LDS
++                __builtin_amdgcn_sched_group_barrier(0x008, (2 * NV + NPJ) * 2, 0);  // WMMA
+             }
+ #undef pSnf
+ #undef pkmf
+@@ -647,7 +695,7 @@ gdn_bf16_scan_cuda(
+         {
+             float g = scale * s.ge[mt * 16 + lo];   // token index is constant per lane
+ #pragma unroll
+-            for (int i = 0; i < GDN_BF16_NTV; ++i)
++            for (int i = 0; i < NV; ++i)
+ #pragma unroll
+                 for (int e = 0; e < 8; ++e) O[i][e] *= g;
+ 
+@@ -657,22 +705,22 @@ gdn_bf16_scan_cuda(
+         // ---- W = beta * (V - ge*U)  (beta folded here: (A*beta_col)@W == A@(beta_row*W)) ----
+         {
+ #pragma unroll
+-            for (int i = 0; i < GDN_BF16_NTV; ++i)
++            for (int i = 0; i < NV; ++i)
+ #pragma unroll
+                 for (int e = 0; e < 8; ++e) mxU = fmaxf(mxU, fabsf(u[i][e]));
+ 
+-            float wa[GDN_BF16_NTV][8];
++            float wa[NV][8];
+ #pragma unroll
+             for (int e = 0; e < 8; ++e) {           // beta / ge read once for both tiles
+                 const int tok = mt * 16 + 8 * hi + e;
+                 const float f = s.bt[tok], g = s.ge[tok];
+ #pragma unroll
+-                for (int i = 0; i < GDN_BF16_NTV; ++i)
+-                    wa[i][e] = f * (gdn_bf2f(s.D[tok][(ntb + i) * 16 + lo]) - g * u[i][e]);
++                for (int i = 0; i < NV; ++i)
++                    wa[i][e] = f * (gdn_bf2f(s.D[tok][(vt0 + i) * 16 + lo]) - g * u[i][e]);
+             }
+ #pragma unroll
+-            for (int i = 0; i < GDN_BF16_NTV; ++i) {
+-                unsigned short * wp = &s.W[(ntb + i) * 16 + lo][mt * 16 + 8 * hi];
++            for (int i = 0; i < NV; ++i) {
++                unsigned short * wp = &s.W[(vt0 + i) * 16 + lo][mt * 16 + 8 * hi];
+                 *(uint2 *) wp       = gdn_f2bf4(wa[i][0], wa[i][1], wa[i][2], wa[i][3]);
+                 *(uint2 *) (wp + 4) = gdn_f2bf4(wa[i][4], wa[i][5], wa[i][6], wa[i][7]);
+             }
+@@ -685,8 +733,8 @@ gdn_bf16_scan_cuda(
+             const int ii = mt * 16 + lo;            // now constant per lane
+             const float gi = s.gcs[ii];
+ #pragma unroll
+-            for (int i = 0; i < GDN_BF16_NTV; ++i) {
+-                const int j0 = (ntb + i) * 16 + 8 * hi;
++            for (int i = 0; i < NPJ; ++i) {
++                const int j0 = (jt0 + i) * 16 + 8 * hi;
+                 float a[8];
+ #pragma unroll
+                 for (int e = 0; e < 8; ++e) {
+@@ -701,15 +749,15 @@ gdn_bf16_scan_cuda(
+ 
+         // ---- V' = gv * (A @ W) -> D (transposed store is one contiguous pair of dwords) ----
+         {
+-            gdn_v8f d[GDN_BF16_NTV];
++            gdn_v8f d[NV];
+ #pragma unroll
+-            for (int i = 0; i < GDN_BF16_NTV; ++i) d[i] = (gdn_v8f) {};
++            for (int i = 0; i < NV; ++i) d[i] = (gdn_v8f) {};
+             const unsigned ao = gdn_rowGo((unsigned) ars, mt * 16, lim, lane);
+ #define paf(ko) gdn_fragGo(ag, ao + (ko))
+-            const unsigned short * pwn[GDN_BF16_NTV];
++            const unsigned short * pwn[NV];
+ #pragma unroll
+-            for (int i = 0; i < GDN_BF16_NTV; ++i)
+-                pwn[i] = gdn_rowP(&s.W[0][0], GDN_BF16_WP, (ntb + i) * 16, lane);
++            for (int i = 0; i < NV; ++i)
++                pwn[i] = gdn_rowP(&s.W[0][0], GDN_BF16_WP, (vt0 + i) * 16, lane);
+ #define pwnf(i, ko) gdn_fragP(pwn[i] + (ko))
+ #pragma unroll
+             for (int sk = 0; sk < GDN_BF16_BT / 16; ++sk) {
+@@ -717,21 +765,21 @@ gdn_bf16_scan_cuda(
+                 const int ko = sk * 16;
+                 gdn_v8bf a = paf(ko);
+ #pragma unroll
+-                for (int i = 0; i < GDN_BF16_NTV; ++i) d[i] = gdn_mma(a, pwnf(i, ko), d[i]);
++                for (int i = 0; i < NV; ++i) d[i] = gdn_mma(a, pwnf(i, ko), d[i]);
+             }
+ #pragma unroll
+             for (int i = 0; i < GDN_BF16_BT / (16 * 2); ++i) {
+                 __builtin_amdgcn_sched_group_barrier(0x020, 2 * 2, 0);   // A global reads
+-                __builtin_amdgcn_sched_group_barrier(0x100, GDN_BF16_NTV * 2, 0);
+-                __builtin_amdgcn_sched_group_barrier(0x008, GDN_BF16_NTV * 2, 0);
++                __builtin_amdgcn_sched_group_barrier(0x100, NV * 2, 0);
++                __builtin_amdgcn_sched_group_barrier(0x008, NV * 2, 0);
+             }
+             float gvv[8];
+ #pragma unroll
+             for (int e = 0; e < 8; ++e) gvv[e] = 1.0f;   // V' is stored RAW; the decay lives in
+                                                          // the sA (pair) and the state K scaling
+ #pragma unroll
+-            for (int i = 0; i < GDN_BF16_NTV; ++i) {
+-                unsigned short * dp = &s.D[(ntb + i) * 16 + lo][mt * 16 + 8 * hi];
++            for (int i = 0; i < NV; ++i) {
++                unsigned short * dp = &s.D[(vt0 + i) * 16 + lo][mt * 16 + 8 * hi];
+                 *(uint2 *) dp       = gdn_f2bf4(d[i][0] * gvv[0], d[i][1] * gvv[1],
+                                                 d[i][2] * gvv[2], d[i][3] * gvv[3]);
+                 *(uint2 *) (dp + 4) = gdn_f2bf4(d[i][4] * gvv[4], d[i][5] * gvv[5],
+@@ -746,10 +794,10 @@ gdn_bf16_scan_cuda(
+         // ---- O += sA @ V' ; store ------------------------------------------------------------
+         {
+             const unsigned short * pA = gdn_rowP(&s.A[0][0], GDN_BF16_AP, mt * 16, lane);
+-            const unsigned short * pdn[GDN_BF16_NTV];
++            const unsigned short * pdn[NV];
+ #pragma unroll
+-            for (int i = 0; i < GDN_BF16_NTV; ++i)
+-                pdn[i] = gdn_rowP(&s.D[0][0], GDN_BF16_AP, (ntb + i) * 16, lane);
++            for (int i = 0; i < NV; ++i)
++                pdn[i] = gdn_rowP(&s.D[0][0], GDN_BF16_AP, (vt0 + i) * 16, lane);
+ #define pAf(ko)     gdn_fragP(pA + (ko))
+ #define pdnf(i, ko) gdn_fragP(pdn[i] + (ko))
+ #pragma unroll
+@@ -758,13 +806,13 @@ gdn_bf16_scan_cuda(
+                 const int ko = sk * 16;
+                 gdn_v8bf b = pAf(ko);
+ #pragma unroll
+-                for (int i = 0; i < GDN_BF16_NTV; ++i) O[i] = gdn_mma(pdnf(i, ko), b, O[i]);
++                for (int i = 0; i < NV; ++i) O[i] = gdn_mma(pdnf(i, ko), b, O[i]);
+             }
+ 
+ #pragma unroll
+             for (int i = 0; i < GDN_BF16_BT / (16 * 2); ++i) {
+-                __builtin_amdgcn_sched_group_barrier(0x100, (1 + GDN_BF16_NTV) * 2, 0);
+-                __builtin_amdgcn_sched_group_barrier(0x008, GDN_BF16_NTV * 2, 0);
++                __builtin_amdgcn_sched_group_barrier(0x100, (1 + NV) * 2, 0);
++                __builtin_amdgcn_sched_group_barrier(0x008, NV * 2, 0);
+             }
+ #undef pAf
+ #undef pdnf
+@@ -774,8 +822,8 @@ gdn_bf16_scan_cuda(
+             if (tok < nval) {
+                 float * op = obase + (int64_t) tok * H * GDN_BF16_VD + v0;
+ #pragma unroll
+-                for (int i = 0; i < GDN_BF16_NTV; ++i) {
+-                    float * q2 = op + (ntb + i) * 16 + 8 * hi;
++                for (int i = 0; i < NV; ++i) {
++                    float * q2 = op + (vt0 + i) * 16 + 8 * hi;
+                     *(float4 *) q2       = make_float4(O[i][0], O[i][1], O[i][2], O[i][3]);
+                     *(float4 *) (q2 + 4) = make_float4(O[i][4], O[i][5], O[i][6], O[i][7]);
+                 }
+@@ -786,21 +834,21 @@ gdn_bf16_scan_cuda(
+         // ---- S' = e^{g_last} * S + V''^T @ K  (V'' carries the direct e^{g_last-g_t} decay) --
+         {
+ #pragma unroll
+-            for (int t = 0; t < GDN_BF16_NST; ++t)
++            for (int t = 0; t < NST; ++t)
+ #pragma unroll
+                 for (int e = 0; e < 8; ++e) St[t][e] *= glast;
+-            const unsigned short * pvn[GDN_BF16_SVT];
++            const unsigned short * pvn[SVT];
+ #pragma unroll
+-            for (int j = 0; j < GDN_BF16_SVT; ++j)
++            for (int j = 0; j < SVT; ++j)
+                 pvn[j] = gdn_rowP(&s.D[0][0], GDN_BF16_AP, (vt0 + j) * 16, lane);
+ #define pvnf(j, ko) gdn_fragP(pvn[j] + (ko))
+ #pragma unroll
+             for (int sk = 0; sk < GDN_BF16_BT / 16; ++sk) {
+-                gdn_v8bf bv[GDN_BF16_SVT];
++                gdn_v8bf bv[SVT];
+ #pragma unroll
+-                for (int j = 0; j < GDN_BF16_SVT; ++j) bv[j] = pvnf(j, sk * 16);
++                for (int j = 0; j < SVT; ++j) bv[j] = pvnf(j, sk * 16);
+ #pragma unroll
+-                for (int ki = 0; ki < GDN_BF16_SKT; ++ki) {
++                for (int ki = 0; ki < SKT; ++ki) {
+                     // K^T [k][t] with the DIRECT decay el[t] = e^{g_last-g_t} folded into the
+                     // operand (<= 1, no clamp): S' += sum_t el[t] * V'[t] * K[t]^T
+                     gdn_v8bf ak = gdn_fragT(&s.k[0][0], GDN_BF16_KP, (kt0 + ki) * 16, sk * 16, lane);
+@@ -821,15 +869,15 @@ gdn_bf16_scan_cuda(
+                         ak = au.f;
+                     }
+ #pragma unroll
+-                    for (int j = 0; j < GDN_BF16_SVT; ++j)
+-                        St[ki * GDN_BF16_SVT + j] = gdn_mma(ak, bv[j], St[ki * GDN_BF16_SVT + j]);
++                    for (int j = 0; j < SVT; ++j)
++                        St[ki * SVT + j] = gdn_mma(ak, bv[j], St[ki * SVT + j]);
+ 
+                 }
+             }
+ #pragma unroll
+             for (int i = 0; i < GDN_BF16_BT / 16; ++i) {
+-                __builtin_amdgcn_sched_group_barrier(0x100, (8 * GDN_BF16_SKT + GDN_BF16_SVT) * 1, 0);
+-                __builtin_amdgcn_sched_group_barrier(0x008, GDN_BF16_NST * 1, 0);
++                __builtin_amdgcn_sched_group_barrier(0x100, (8 * SKT + SVT) * 1, 0);
++                __builtin_amdgcn_sched_group_barrier(0x008, NST * 1, 0);
+             }
+ #undef pvnf
+         }
+@@ -844,7 +892,7 @@ gdn_bf16_scan_cuda(
+     {
+         float * p = state_out + state_seq_base;
+ #pragma unroll
+-        for (int t = 0; t < GDN_BF16_NST; ++t) {
++        for (int t = 0; t < NST; ++t) {
+             *(float4 *) (p + SROW(t))     = make_float4(St[t][0], St[t][1], St[t][2], St[t][3]);
+             *(float4 *) (p + SROW(t) + 4) = make_float4(St[t][4], St[t][5], St[t][6], St[t][7]);
+         }
+@@ -870,11 +918,12 @@ gdn_bf16_scan_cuda(
+ // No-op stub definitions: the gfx12 wmma intrinsic does not exist on older targets (issue #1).
+ // The runtime-cc dispatch never launches these on non-RDNA4 hardware; they exist only so the
+ // host-pass launch stubs in the launchers below link on every arch.
+-template <int HG_RATIO>
++template <int HG_RATIO, bool STAGE_K>
+ __global__ static void gdn_bf16_kkt_cuda(
+         const float * __restrict__ k, const float * __restrict__ g, const float * __restrict__ beta,
+         unsigned short * __restrict__ A_sc, int64_t H, int64_t H_k, int64_t n_tokens,
+         int64_t n_seqs, int64_t sq1, int64_t sq2, int64_t sq3, int dbg) {}
++template <int BV>
+ __global__ static void gdn_bf16_scan_cuda(
+         const float * __restrict__ q, const float * __restrict__ k, const float * __restrict__ v,
+         const float * __restrict__ g, const float * __restrict__ beta, const float * __restrict__ state_in,
+@@ -888,7 +937,7 @@ __global__ static void gdn_bf16_scan_cuda(
+ 
+ // ---------------------------------------------------------------------------------------------
+ 
+-template <int HG_RATIO>
++template <int HG_RATIO, bool STAGE_K>
+ static bool launch_gdn_bf16_kkt(
+         const float * k_d, const float * g_d, const float * b_d, unsigned short * A_sc,
+         int64_t H, int64_t H_k, int64_t n_tokens, int64_t n_seqs,
+@@ -897,10 +946,11 @@ static bool launch_gdn_bf16_kkt(
+     const dim3 grid((unsigned) n_chunks, (unsigned) H_k, (unsigned) n_seqs);
+     const dim3 block(GDN_BF16_KKT_NTHR);
+     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid, block, 0, stream);
+-    return ggml_cuda_kernel_launch_try(gdn_bf16_kkt_cuda<HG_RATIO>, launch_params,
++    return ggml_cuda_kernel_launch_try(gdn_bf16_kkt_cuda<HG_RATIO, STAGE_K>, launch_params,
+         k_d, g_d, b_d, A_sc, H, H_k, n_tokens, n_seqs, sq1, sq2, sq3, dbg);
+ }
+ 
++template <int BV>
+ static bool launch_gdn_bf16_scan(
+         const float * q_d, const float * k_d, const float * v_d,
+         const float * g_d, const float * b_d, const float * s_d,
+@@ -910,14 +960,14 @@ static bool launch_gdn_bf16_scan(
+         int64_t sv1, int64_t sv2, int64_t sv3,
+         int64_t neqk1, int64_t rq3,
+         float scale, int64_t state_seq_stride, int64_t v_valid, cudaStream_t stream, int dbg) {
+-    const int n_vblocks = (int) ((v_valid + GDN_BF16_BV - 1) / GDN_BF16_BV);
++    const int n_vblocks = (int) ((v_valid + BV - 1) / BV);
+     const dim3 grid((unsigned) n_vblocks, (unsigned) H, (unsigned) n_seqs);
+     const dim3 block(GDN_BF16_NTHR);
+     const uint3 neqk1_magic = init_fastdiv_values(neqk1);
+     const uint3 rq3_magic   = init_fastdiv_values(rq3);
+     const int v_valid_i = (int) v_valid;
+     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid, block, 0, stream);
+-    return ggml_cuda_kernel_launch_try(gdn_bf16_scan_cuda, launch_params,
++    return ggml_cuda_kernel_launch_try(gdn_bf16_scan_cuda<BV>, launch_params,
+         q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, A_sc,
+         H, H_k, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+         neqk1_magic, rq3_magic, scale, state_seq_stride, v_valid_i, dbg);
+@@ -998,15 +1048,37 @@ bool ggml_cuda_op_gated_delta_net_chunked_bf16(ggml_backend_cuda_context & ctx,
+ 
+     const int64_t hg_ratio = H / neqk1;
+     static const int dbg = getenv("GDN_DBG_P") != nullptr ? 1 : (getenv("GDN_DBG_ONES") != nullptr ? 2 : 0);
++    static const bool kkt_stage_k = [] {
++        const char * e = getenv("LLAMA_NEMOCHONK_STEP6");
++        return e != nullptr && e[0] != '\0' && (atoi(e) & 1024) != 0;
++    }();
++    if (kkt_stage_k) {
++        static const bool census = [] {
++            const char * e = getenv("LLAMA_NEMOCHONK_STEP6_CENSUS");
++            return e != nullptr && e[0] != '\0' && atoi(e) != 0;
++        }();
++        if (census) {
++            static bool logged = false;
++            if (!logged) {
++                logged = true;
++                GGML_LOG_INFO("NEMOCHONK_STEP6 kkt_stage_k hg=%lld H=%lld n_tokens=%lld chunks=%lld\n",
++                    (long long) hg_ratio, (long long) H, (long long) n_tokens, (long long) n_chunks);
++            }
++        }
++    }
++#define GDN_KKT_CASE(R) \
++    case R: if (!(kkt_stage_k ? launch_gdn_bf16_kkt<R, true>(k_d, g_d, b_d, A_sc.get(), H, neqk1, n_tokens, n_seqs, sq1, sq2, sq3, stream, dbg) \
++                             : launch_gdn_bf16_kkt<R, false>(k_d, g_d, b_d, A_sc.get(), H, neqk1, n_tokens, n_seqs, sq1, sq2, sq3, stream, dbg))) return false; break;
+     switch (hg_ratio) {
+-        case 1:  if (!launch_gdn_bf16_kkt<1>(k_d, g_d, b_d, A_sc.get(), H, neqk1, n_tokens, n_seqs, sq1, sq2, sq3, stream, dbg)) return false; break;
+-        case 2:  if (!launch_gdn_bf16_kkt<2>(k_d, g_d, b_d, A_sc.get(), H, neqk1, n_tokens, n_seqs, sq1, sq2, sq3, stream, dbg)) return false; break;
+-        case 3:  if (!launch_gdn_bf16_kkt<3>(k_d, g_d, b_d, A_sc.get(), H, neqk1, n_tokens, n_seqs, sq1, sq2, sq3, stream, dbg)) return false; break;
+-        case 4:  if (!launch_gdn_bf16_kkt<4>(k_d, g_d, b_d, A_sc.get(), H, neqk1, n_tokens, n_seqs, sq1, sq2, sq3, stream, dbg)) return false; break;
+-        case 6:  if (!launch_gdn_bf16_kkt<6>(k_d, g_d, b_d, A_sc.get(), H, neqk1, n_tokens, n_seqs, sq1, sq2, sq3, stream, dbg)) return false; break;
+-        case 8:  if (!launch_gdn_bf16_kkt<8>(k_d, g_d, b_d, A_sc.get(), H, neqk1, n_tokens, n_seqs, sq1, sq2, sq3, stream, dbg)) return false; break;
++        GDN_KKT_CASE(1)
++        GDN_KKT_CASE(2)
++        GDN_KKT_CASE(3)
++        GDN_KKT_CASE(4)
++        GDN_KKT_CASE(6)
++        GDN_KKT_CASE(8)
+         default: GGML_ABORT("gated_delta_net_chunked_bf16: unsupported GQA ratio");
+     }
++#undef GDN_KKT_CASE
+     static const bool dbg_a = getenv("GDN_DBG_A") != nullptr;
+     if (dbg_a) {
+         // temp debug: dump the first A matrix per (chunk, head) for the first seq
+@@ -1028,7 +1100,28 @@ bool ggml_cuda_op_gated_delta_net_chunked_bf16(ggml_backend_cuda_context & ctx,
+                            (long long) cc, (long long) hh, at(0, 0), at(1, 0), at(1, 1), at(63, 63));
+             }
+     }
+-    return launch_gdn_bf16_scan(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, A_sc.get(),
++    static const bool step6_bv32 = [] {
++        const char * e = getenv("LLAMA_NEMOCHONK_STEP6");
++        return e != nullptr && e[0] != '\0' && (atoi(e) & 256) != 0;
++    }();
++    if (step6_bv32 && v_valid < GDN_BF16_VD && v_valid % 32 == 0) {
++        static const bool census = [] {
++            const char * e = getenv("LLAMA_NEMOCHONK_STEP6_CENSUS");
++            return e != nullptr && e[0] != '\0' && atoi(e) != 0;
++        }();
++        if (census) {
++            static bool logged = false;
++            if (!logged) {
++                logged = true;
++                GGML_LOG_INFO("NEMOCHONK_STEP6 gdn_scan_bv32 nv=%lld S_v=%lld blocks=%lld threads=%d\n",
++                    (long long) v_valid, (long long) S_v, (long long) (v_valid / 32) * H * n_seqs, GDN_BF16_NTHR);
++            }
++        }
++        return launch_gdn_bf16_scan<32>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, A_sc.get(),
++            H, neqk1, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, neqk1, rq3,
++            scale, state_seq_stride, v_valid, stream, dbg);
++    }
++    return launch_gdn_bf16_scan<64>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, A_sc.get(),
+         H, neqk1, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, neqk1, rq3,
+         scale, state_seq_stride, v_valid, stream, dbg);
+ }
+diff --git a/src/models/nemochonk.cpp b/src/models/nemochonk.cpp
+index 109a19c74..091470e7b 100644
+--- a/src/models/nemochonk.cpp
++++ b/src/models/nemochonk.cpp
+@@ -491,9 +491,13 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
+             beta_4d, state, il);
+     // WIP STEP 5 bit 1: record the real value width (v=64; the op's v/state stay padded to d=128 for the
+     // square-state contract).  Default off; the backend only reads op param 3 when the bit is set.
++    // WIP STEP 6 bit 8 (256) implies the same real width so its BV=32 rectangular scan is self-contained.
+     static const bool step5_rect = [] {
+         const char * e = getenv("LLAMA_NEMOCHONK_STEP5");
+-        return e != nullptr && e[0] != '\0' && (atoi(e) & 2) != 0;
++        const bool b1 = e != nullptr && e[0] != '\0' && (atoi(e) & 2) != 0;
++        const char * s6 = getenv("LLAMA_NEMOCHONK_STEP6");
++        const bool b8 = s6 != nullptr && s6[0] != '\0' && (atoi(s6) & 256) != 0;
++        return b1 || b8;
+     }();
+     if (step5_rect && v < d) {
+         ggml_tensor * gdn = out;
+-- 
+2.56.1
+
