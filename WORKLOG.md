@@ -16,6 +16,26 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261225.034 (r645) -- release actions: tag/push, fork refresh, PR #649 answered and closed; container publish on the radiance worker owed
+
+**Release actions.**  Release commit `5d32b43e` on `main` tagged annotated `v20-9c6a37dab-r645`
+(`git ls-remote origin refs/tags/v20-9c6a37dab-r645` -> `56192b19008bd7522972de67f5f32e1b76d4f38f`) and
+pushed to `origin main` + tag.  `scripts/fork-refresh.sh --push --yes`: strict 21/21 apply at base
+`9c6a37dab`, tree `cd119120c10d797ff2220a0c9b42c5d0b7c74718` match, applied tip `92a01033c` ==
+`release.json.tip`; force-with-lease push to `git@github.com:stew675/llama.cpp.git`; `gh api
+repos/stew675/llama.cpp/branches/rdna-boosts` confirms tip `92a01033ca57fb8da4a283069c20b25530fda5dd`
+and tree `cd119120c10d797ff2220a0c9b42c5d0b7c74718`.
+
+**PR reply.**  Contributor PR #649 answered with the assessment, integration adaptations, Linux
+validation and release pointers, and closed as completed (integrated, not merged):
+https://github.com/stew675/llama-cpp-rdna-boosts/pull/649#issuecomment-8082501827
+
+**Containers (owed).**  `scripts/build-containers.sh --verify-only` immediately after the tag reported
+`3 missing, 0 stale, 0 module-coverage, 0 unverifiable, 3/6 present` for `v20-9c6a37dab-r645` (missing
+`full-rocm-10.2-v20-9c6a37dab-r645`, `rocm-10.2-v20-9c6a37dab-r645` and module coverage; moving tags
+still on digest `a2a6852bb596`).  The off-host radiance worker (`scripts/container-watch.sh`) builds
+them from the pushed tag; re-run `--verify-only` after the worker reports.
+
 ## 261225.033 (r645) -- PR #649 integrated (blocks `0006` + `0012` + `0013`): exact INT8-WMMA routed Q5_0 / Q8_0 experts; release `v20-9c6a37dab-r645` prepared
 
 **Assessment (contributor PR #649, `@zhq445078388`, base r635).**  Sound, exact extension of the RDNA4
