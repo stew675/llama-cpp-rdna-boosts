@@ -2153,3 +2153,122 @@ interleaved same binary, all include DERIVED_MASK=1):**
   pipeline depth 3, stacked GDP GEMM, rectangular scan alone, front-fold zero-pad elision alone).
 - **No delivery action taken**: all switches default 0; delivery default unchanged; no TODO/block
   change.
+
+## 21. STEP 6 bit 12 -- fused NemoChonk prefill GDN conv + front (2026-12-26)
+
+**Status:** WIP only, default-off behind the next `LLAMA_NEMOCHONK_STEP6` bit, **bit 12 (`4096`)**;
+nothing in delivery `patches/`, no delivery default change, no `TODO.md` change, no block proposed.
+Recommended WIP configuration is now `LLAMA_NEMOCHONK_SPARSE_TOPK=3 LLAMA_NEMOCHONK_INDEXER_TOPK=1
+LLAMA_NEMOCHONK_STEP3=3 LLAMA_NEMOCHONK_MXFP4_EXPERT=3 LLAMA_NEMOCHONK_STEP5=5
+LLAMA_NEMOCHONK_STEP6=8191 LLAMA_NEMOCHONK_DERIVED_MASK=1` (bits 0-12).
+New WIP commit and backup (`~/llama.cpp` branch `wip/nemochonk-prefill`, base delivery tree `980a905a3`,
+new tip **`fb2137072`**, tree **`bd0dae3613ae67d2a9a58c33a3cc4221f9c6d5ca`**):
+- `fb2137072` -> `patches/0019-step6-conv-front-fusion.patch`: **STEP6 bit 12 (`4096`)** in
+  `ggml/src/ggml-cuda/gdn-conv.cu`, `gdn-conv.cuh` and `ggml-cuda.cu`.  The NemoChonk GDN prefill conv
+  (`gdn_conv_direct_kernel<true,128,false,false,false>`) wrote the 67.6 KB/token F32 conv+SiLU output
+  `mixed`, and the front fold (`nc_gdn_front_kernel<128>`) then re-read it to l2-norm the q/k 128-wide
+  head rows and write the padded q/k/v/g outputs.  With bit 12 another matcher at the `SSM_CONV` node
+  recognises the SILU output's only consumers as the exact front chain
+  `RMS_NORM(q view) -> SCALE -> PAD(q), RMS_NORM(k view) -> SCALE, PAD(value), PAD(gate)` (same part
+  geometry as `build_gdp`: q channel `h*128+i`, k `3072 + s*3072 + h*128 + i`, v
+  `12288 + s*1536 + h*64 + i`, C = 16896) and runs two kernels that compute conv+SiLU and the front
+  together without writing or reading `mixed`:
+  - `nc_gdn_conv_front_qk_kernel`: one warp per 128-channel head row (24 q rows + 72 k rows, 12 blocks
+    of 8 warps), each lane holds 4 channels (`lane + 32*gi`), keeps the direct kernel's 4-tap sliding
+    window / silu / state snapshot writes, l2-norms per slot with the same warp butterfly and combines
+    the four warp sums with `((s0+s2)+(s1+s3))` (the lane-0 result of the reference 4-warp
+    `block_reduce<SUM,128>`), writes the z=0 q steps + q value, k, and the gate pad (row 0 warp).
+  - `nc_gdn_conv_front_v_kernel`: one warp per 64-channel value row (72 rows, 9 blocks), two channels
+    per lane, writes the value row plus its 64 padded zeros.
+  - graph_optimize alloc deps (`ggml_cuda_nc_gdn_conv_front_hold_until`) keep `x_root`, the conv state
+    and the gate root alive until the gate PAD so the four early-written outputs cannot alias the
+    conv inputs; the compute-time matcher re-checks the byte spans and declines on any overlap.
+  `patches/nemochonk-prefill-step1-6-net.patch` is now the net diff `980a905a3..fb2137072`.
+
+**Exactness finding (why the first version differed by 1 ULP).**  The first cut of the fused kernel
+differed from the reference chain by 1 ULP on ~3.4 % of q rows (and ~4.6 % of k rows) while the conv
+output was bit-identical (verified by writing `mixed` from the fused kernel and running the reference
+front on it: 0.000000 logits).  Root cause was not the reduction tree (host and GPU butterflies agreed
+on the same lane-0 sums) but **FMA contraction**: in the fused straight-line code the compiler folded
+`squared = yv*yv` into the first butterfly add (`v_fmac_f32 v3, v1, v1`), so the square was not rounded
+before the add, whereas the reference `block_reduce` kept `gdn_ng_sq`'s product rounded into a separate
+`v_mul_f32` (the ternary/shared-memory control flow prevented contraction there).  A single
+`asm volatile("" : "+v"(tmp));` after the square restores the reference bits (verified in a standalone
+probe: 0x3ec8573d symmetric lanes vs 0x3ec8573c for the contracted form); the 8K/32K logits then read
+0.000000 vs the §20 dumps.
+
+**Census / non-vacuity.**  8K pinned, `STEP6=8191`, `STEP6_CENSUS=1 STEP3_CENSUS=1
+INDEXER_TOPK_CENSUS=1 SPARSE_TOPK_CENSUS=1 STEP5_CENSUS=1`, `-lv 4`
+(`results/step21-convfront-8k-census.log`):
+- `NEMOCHONK_STEP6 conv_front_fused C=16896 T=8188 nh=24 r=3 nv=64 qk_blocks=12 v_blocks=9 snaps=1`
+  (fires once; the tiny-width 14/4-token graphs decline to the direct conv + front, which stay in
+  the profile at ~0.9 ms total);
+- `NEMOCHONK_STEP5 qkv_direct_store M=3072,9216,4608 dst_rows=16896 tokens=8188`;
+- all earlier censuses unchanged (`gdn_scan_bv32 nv=64 S_v=128 blocks=48 threads=256`,
+  `kkt_stage_k hg=1 H=24 n_tokens=26 chunks=1`, `TAIL_PREFILL calls=32 bf16_writes=32`,
+  `ffn_act_bf16 k=24576`, `PREFILL_NORM write_read_norm=71 read_norm=29 bf16_writes=100`,
+  `STEP6_CENSUS dev=0 mode=8191 ... producers=28 consumers=28 pending=0 buf=359.8 MiB`,
+  `filter_opt ktile_bound=1 k_tile_skipped=68864/135168 (50.9 %) k_half_predequant=1`,
+  `sparse FA census ... mask=0.0 MiB derived=1`).
+
+**Oracles (STEP6=8191 + DERIVED_MASK=1, all exact/green):**
+- Pinned 8K text **`117 chars sha=77e8cc853f26`**
+  (`results/step21-convfront-8k-text-pin.log`); production-default 8K text **`110 chars
+  sha=c9756d944848`** (`results/step21-convfront-8k-text-prod.log`).
+- Final-token logits vs the §20 dumps (`tools/logits-dump` + `tools/compare-logits.py`, pinned,
+  `-c 12288` / `-c 33792`): 8K and 32K both `mean_KLD=0.000000 same_top1=True maxabs=0.000000`
+  (`results/step21-convfront-logits-{8192,32768}.{bin,cmp}`).
+- 32K prefill-logit KLD gate against the r646 base: **mean KLD 0.000570 / same-top-p 98.968 % PASS**,
+  GPU journal clean (`results/step21-convfront-kld-32768-gate.log`).
+- MTP 8K pinned: `--spec-type none` and `--spec-type draft-mtp --spec-draft-n-max 3
+  --spec-draft-p-min 0.05` both `117 chars sha=77e8cc853f26`
+  (`results/step21-convfront-mtp-8k-{none,draft}.log`).
+- `test-recurrent-state-depth` (model, pinned): **PASS: total failures = 0**
+  (`results/step21-convfront-rs-depth-model.log`).
+- 299K pinned (`-c 300032 -ub 8192 -lv 4`, `results/step21-convfront-299k-lv4-pin.log`):
+  `sched_reserve` **ROCm0 compute buffer 4420.72 MiB** (+580.8 MiB vs §20's 3839.92 MiB -- the alloc
+  deps keep `x_root`'s 554 MiB alive through the front outputs, expected cost of the early writes) +
+  **ROCm_Host 491.09 MiB** unchanged; final `arena_resident` **17473.9 MiB** > 8225.3 MiB floor
+  (§20 17524.9); prompt eval **1228.9 tok/s** (vs §20 1216.4, baseline 1116.79 = **+10.0 %**).
+- Decode unaffected (`llama-bench -p 0 -n 32 -ub 512 -r 2`, shipping default): `STEP6=4095` 38.12 vs
+  `8191` 38.49 t/s (noise).
+
+**Kernel profiles at 32K shipping default (paired, same binary, rocprofv3 `--kernel-trace`,
+`prompt-32768.txt`, `~/.cache/rdna-boosts/nemochonk-prefill/profiles/`):**
+| profile | arm | total kernel | isolated conv+front |
+|---|---|---:|---:|
+| `32k-prod-step21-base-s64095-r646` | STEP6=4095 (bits 0-11) | 7362.0 ms | 584.7 ms (`gdn_conv_direct` 260.6 + `nc_gdn_front` 324.1) |
+| `32k-prod-step21-convfront-s68191-r646` | STEP6=8191 (bit 12) | 7173.4 ms | **371.7 ms** (`conv_front_qk` 256.3 + `conv_front_v` 115.4) = **-213.0 ms** |
+- total kernel **-188.7 ms (-2.56 %)**; the other kernels are within run noise (Cijk +5.9,
+  mmb_routed_exact +3.7, filter +2.6, hc_read +11.5, attention +0.2 ms).
+
+**Performance (shipping default, hipBLASLt enabled, `-b 8192 -ub 8192 --host-experts auto`,
+interleaved same binary, all include DERIVED_MASK=1):**
+| prompt | repeats | STEP6=4095 (tok/s) | STEP6=8191 (tok/s) | median delta |
+|---|---:|---:|---:|---:|
+| 32K | 2 pairs (r=2) | 4438.13 / 4440.91 | 4503.57 / 4595.53 | **4439.5 -> 4549.6 (+2.48 %)** |
+| 64K | 6 pairs (r=1) | 3956.77 / 3975.62 / 3913.81 / 3965.69 / 3948.59 / 3960.30 | 4009.26 / 3971.78 / 4035.66 / 3939.46 / 3944.07 / 3937.92 | **3958.5 -> 3957.9 (flat within run noise; per-pair -0.7 % .. +3.1 %)** |
+| 131K | 2 pairs (r=1) | 3256.92 / 3170.10 | 3265.58 / 3305.87 | **3213.5 -> 3285.7 (+2.25 %)** |
+The 32K kernel profile (-2.56 %) is the cleanest measurement (paired profiles on one binary); the 64K
+bench session was noisy (single-r runs spread 3914-4036) and was flat across 6 interleaved pairs, while
+the 131K pair shows the expected +2.25 %.
+
+**Findings / next points.**
+- The fused conv+front removes the 67.6 KB/token F32 `mixed` write+read (per 8192-token chunk: old
+  conv+front traffic ~2.57 GB -> 1.46 GB, -43 %): conv+front 584.7 -> 371.7 ms at 32K (-213 ms,
+  independently confirmed by the paired profiles).  The remaining 371.7 ms is at ~503 GB/s effective
+  (the old kernels ran at ~555 GB/s); the q/k norm butterfly and SiLU add compute pressure and the q
+  step-0/1 + v 64..127 zero pads are still 24 % of the traffic.
+- The 299K compute buffer grew 3839.92 -> 4420.72 MiB (+580.8 MiB, one `x_root` kept alive through the
+  front outputs by the alloc deps).  The arena still clears the 8225.3 MiB floor (17473.9 MiB) and
+  the reserve/arena is otherwise unchanged; an alternative would need the allocator to know the
+  outputs are written at the conv node (or separate buffers), not attempted here.
+- Remaining buckets unchanged (32K paired profile): routed MXFP4/MoE ~2.0 s, dense hipBLASLt ~1.76 s,
+  indexer filter 593 ms + radix/sample ~150 ms, attention 526 ms, hc read/norm 542 ms, scan 272 ms,
+  kkt 177 ms, tail 43 ms.  Next candidates: the indexer `cap_cols` (6144 vs 32K observed cand_max
+  4625, mean 3817 -- a smaller cap cuts the radix over ~38 % `-INF` padding; 131K candidate
+  distribution still unmeasured), the `ffn_act_f32` F32 store (~16 GB = ~29 ms of its 85.7 ms when its
+  F32 output has only the BF16-cache GEMM consumer), the MoE output add `k_bin_bcast` (67 ms, could
+  fold into the latent-up GEMM's epilogue with beta=1), and the large routed MXFP4 / attention / hc
+  structures.
+- **No delivery action taken**: all switches default 0; delivery default unchanged; no TODO/block change.
