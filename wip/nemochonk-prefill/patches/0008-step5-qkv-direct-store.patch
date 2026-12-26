@@ -1,0 +1,291 @@
+From 318b72de459abdbb3f76337be21d79372198f788 Mon Sep 17 00:00:00 2001
+From: Stew Forster <ci@rdna-boosts.invalid>
+Date: Fri, 25 Dec 2026 21:37:24 -0600
+Subject: [PATCH] wip/nemochonk-prefill: STEP 5 q|k|v direct-store concat
+ fusion (WIP, default off)
+
+Add bit 2 of LLAMA_NEMOCHONK_STEP5: match the NemoChonk GDN q/k/v BF16 projections and
+their two-step CONCAT(q,k)->CONCAT(...,v) chain, redirect each projection's store to the
+concat destination row offset with the concat leading dimension (cublas direct F32 path
+in mm.cu and the pinned exact-order BF16 kernel in mmb.cu), and skip both CONCAT nodes.
+Every row keeps its own dot product, so the output is bit-identical.  Census under
+LLAMA_NEMOCHONK_STEP5_CENSUS=1.  Shipping-default prefill: +4.2% 32K (3520.9->3668.2),
++3.6% 64K, +3.2% 131K; pinned +1.7% 32K, +1.5% 64K, +1.3% 131K.  Oracles green: text,
+0.000000 logits, KLD 0.000570/98.968%, MTP, rs-depth, 299K reserve/arena unchanged.
+---
+ ggml/src/ggml-cuda/common-context.cuh    |   7 ++
+ ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu | 128 +++++++++++++++++++++++
+ ggml/src/ggml-cuda/ggml-cuda.cu          |   3 +
+ ggml/src/ggml-cuda/mm.cu                 |  24 ++++-
+ ggml/src/ggml-cuda/mmb.cu                |  20 +++-
+ 5 files changed, 175 insertions(+), 7 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/common-context.cuh b/ggml/src/ggml-cuda/common-context.cuh
+index 73bd305f2..b6a76f837 100644
+--- a/ggml/src/ggml-cuda/common-context.cuh
++++ b/ggml/src/ggml-cuda/common-context.cuh
+@@ -728,6 +728,13 @@ struct ggml_backend_cuda_context {
+     float               nmx_up_act_scale   = 0.0f;
+     float               nmx_up_act_softcap = 0.0f;
+     bool                nmx_up_act_fused   = false;
++    // WIP STEP 5 bit 2: NemoChonk q|k|v projections write directly into the concat destination (the two CONCAT
++    // nodes are skipped).  Filled at the first projection node, read by the cublas / MMB exact launchers.
++    const ggml_tensor * nmx_cat_node[3] = {};
++    float *             nmx_cat_ptr[3]  = {};
++    int64_t             nmx_cat_ldc[3]  = {};
++    int                 nmx_cat_n       = 0;
++    const ggml_tensor * nmx_cat_skip1   = nullptr;
+     // GDN output norm (RMS_NORM + MUL) skipped at its node; the gate -> Q8_1 kernel computes it (ggml_cuda_gdn_norm_gate_*)
+     const ggml_tensor * gdn_norm_pending = nullptr;
+     int                 gdn_norm_gate_at = -1;   // the gate node that computes it
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+index 0f1cd4644..b3a8f86fd 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+@@ -5878,10 +5878,138 @@ static int ggml_cuda_nemochonk_up_act_try_fuse(ggml_backend_cuda_context * cuda_
+     return 0;
+ }
+ 
++// WIP STEP 5 bit 2: NemoChonk q|k|v GDN input projections write directly into the two-step CONCAT destination
++// (concat(q,k) -> concat(...,v)).  The three BF16 dense GEMMs keep their own kernels/arithmetic; only the store
++// address and leading dimension change to the concat layout, and the two CONCAT nodes are skipped.  Bit-identical
++// to the separate GEMMs plus CONCAT copies (every row's dot product is independent).  Default off; bit 2 (4) of
++// LLAMA_NEMOCHONK_STEP5.  Census LLAMA_NEMOCHONK_STEP5_CENSUS=1 prints the fused shape once.
++static bool nmx_step5_qkv_direct() {
++    static const bool on = [] {
++        const char * e = getenv("LLAMA_NEMOCHONK_STEP5");
++        return e != nullptr && e[0] != '\0' && (atoi(e) & 4) != 0;
++    }();
++    return on;
++}
++static bool nmx_qkv_mm_ok(const ggml_tensor * t, const ggml_tensor * x) {
++    if (t == nullptr || t->op != GGML_OP_MUL_MAT || t->src[0] == nullptr || t->src[1] != x) return false;
++    const ggml_tensor * w = t->src[0];
++    if (w->type != GGML_TYPE_BF16 || x->type != GGML_TYPE_F32 || t->type != GGML_TYPE_F32) return false;
++    if (!ggml_is_matrix(w) || !ggml_is_contiguous(w) || !ggml_is_contiguous_rows(x) || !ggml_is_contiguous(t)) return false;
++    if (t->ne[2] != 1 || t->ne[3] != 1 || x->ne[2] != 1 || x->ne[3] != 1) return false;
++    if (w->ne[0] != x->ne[0] || t->ne[0] != w->ne[1] || t->ne[1] != x->ne[1]) return false;
++    if (t->ne[0] <= 64 || t->ne[0] % 64 != 0 || t->ne[1] <= 64) return false;
++    if (w->buffer == nullptr || ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) return false;
++    if ((t->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) return false;
++    return true;
++}
++static int ggml_cuda_nemochonk_qkv_dst_try_fuse(ggml_backend_cuda_context * ctx, const ggml_cgraph * cgraph, int i) {
++    if (!nmx_step5_qkv_direct()) return 0;
++    const ggml_tensor * cur = cgraph->nodes[i];
++    if (ctx->nmx_cat_skip1 != nullptr && cur == ctx->nmx_cat_skip1) {
++        ctx->nmx_cat_skip1 = nullptr;
++        return 1;   // skip the first CONCAT and the second (verified consecutive by the matcher)
++    }
++    const int cc = ggml_cuda_info().devices[ctx->device].cc;
++    if (!GGML_CUDA_CC_IS_RDNA4(cc) || ggml_cuda_info().devices[ctx->device].warp_size != 32) return 0;
++    // the legacy BF16 WMMA dense kernel has no strided store; decline when it is the path that would run
++    static const bool legacy = [] { const char * e = getenv("GGML_CUDA_MMB_BF16_LEGACY"); return e != nullptr && e[0] != '\0' && atoi(e) != 0; }();
++    if (legacy) return 0;
++    if (cur->op != GGML_OP_MUL_MAT) return 0;
++
++    const int end = std::min(cgraph->n_nodes, i + 96);
++    int c1_idx = -1, c2_idx = -1;
++    const ggml_tensor * c1 = nullptr, * c2 = nullptr;
++    for (int j = i; j < end && c2_idx < 0; ++j) {
++        const ggml_tensor * t = cgraph->nodes[j];
++        if (t->op != GGML_OP_CONCAT || ggml_get_op_params_i32(t, 0) != 0 || t->type != GGML_TYPE_F32 ||
++                !ggml_is_contiguous(t) || t->ne[2] != 1 || t->ne[3] != 1) {
++            continue;
++        }
++        const ggml_tensor * sa = t->src[0];
++        const ggml_tensor * sb = t->src[1];
++        if (sa == nullptr || sb == nullptr) continue;
++        const bool a_cat = sa->op == GGML_OP_CONCAT && sa->type == GGML_TYPE_F32;
++        const bool b_cat = sb->op == GGML_OP_CONCAT && sb->type == GGML_TYPE_F32;
++        if (a_cat == b_cat) continue;
++        const ggml_tensor * inner = a_cat ? sa : sb;
++        if (j - 1 < i || cgraph->nodes[j - 1] != inner) continue;
++        if (inner->src[0] == nullptr || inner->src[1] == nullptr ||
++                inner->src[0]->op != GGML_OP_MUL_MAT || inner->src[1]->op != GGML_OP_MUL_MAT) {
++            continue;
++        }
++        c1 = inner; c2 = t; c1_idx = j - 1; c2_idx = j;
++    }
++    if (c2_idx < 0) return 0;
++
++    const ggml_tensor * pa = c1->src[0];
++    const ggml_tensor * pb = c1->src[1];
++    const ggml_tensor * pc = (c2->src[0] == c1) ? c2->src[1] : c2->src[0];
++    if (pa == pb || pa == pc || pb == pc) return 0;
++    const ggml_tensor * x = pa->src[1];
++    if (!nmx_qkv_mm_ok(pa, x) || !nmx_qkv_mm_ok(pb, x) || !nmx_qkv_mm_ok(pc, x)) return 0;
++    if (pa->src[1] != pb->src[1] || pa->src[1] != pc->src[1]) return 0;
++    if (pa->src[0]->ne[0] != pb->src[0]->ne[0] || pa->src[0]->ne[0] != pc->src[0]->ne[0]) return 0;
++    if (pa->ne[1] != pb->ne[1] || pa->ne[1] != pc->ne[1]) return 0;
++    if (c1->ne[0] != pa->ne[0] + pb->ne[0] || c2->ne[0] != c1->ne[0] + pc->ne[0] || c2->ne[1] != pa->ne[1]) return 0;
++    if (pa->src[0]->ne[1] != pa->ne[0] || pb->src[0]->ne[1] != pb->ne[0] || pc->src[0]->ne[1] != pc->ne[0]) return 0;
++
++    // locate the three projections' node indices in the scan window
++    int i0 = -1, i1 = -1, i2 = -1;
++    for (int j = i; j < end && (i0 < 0 || i1 < 0 || i2 < 0); ++j) {
++        const ggml_tensor * t = cgraph->nodes[j];
++        if (t == pa) i0 = j;
++        else if (t == pb) i1 = j;
++        else if (t == pc) i2 = j;
++    }
++    if (i0 < 0 || i1 < 0 || i2 < 0) return 0;
++    const int imin = std::min(i0, std::min(i1, i2));
++    const int imax = std::max(i0, std::max(i1, i2));
++    if (i != imin || imax >= c1_idx) return 0;
++    for (int idx : { i0, i1, i2, c1_idx }) {
++        if (ggml_node_get_use_count(cgraph, idx) != 1 || (cgraph->nodes[idx]->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) return 0;
++    }
++    if (c2->buffer == nullptr || x->buffer == nullptr ||
++            pa->src[0]->buffer == nullptr || pb->src[0]->buffer == nullptr || pc->src[0]->buffer == nullptr) return 0;
++    if (ggml_cuda_tensors_overlap(c2, x)) return 0;
++    if (ggml_cuda_tensors_overlap(c2, pa->src[0]) || ggml_cuda_tensors_overlap(c2, pb->src[0]) ||
++            ggml_cuda_tensors_overlap(c2, pc->src[0])) return 0;
++
++    // offsets in the final concat layout: concat(dim0) places src[0] at 0 and src[1] at src[0]->ne[0]
++    const int64_t c1_base = (c2->src[0] == c1) ? 0 : pc->ne[0];
++    const int64_t pa_off = c1_base + ((c1->src[0] == pa) ? 0 : pb->ne[0]);
++    const int64_t pb_off = c1_base + ((c1->src[0] == pb) ? 0 : pa->ne[0]);
++    const int64_t pc_off = (c2->src[0] == c1) ? c1->ne[0] : 0;
++
++    const ggml_tensor * nodes[3] = { pa, pb, pc };
++    const int64_t offs[3] = { pa_off, pb_off, pc_off };
++    for (int k = 0; k < 3; ++k) {
++        ctx->nmx_cat_node[k] = nodes[k];
++        ctx->nmx_cat_ptr[k]  = (float *) c2->data + offs[k];
++        ctx->nmx_cat_ldc[k]  = c2->ne[0];
++    }
++    ctx->nmx_cat_n = 3;
++    ctx->nmx_cat_skip1 = c1;
++    static const bool census = [] {
++        const char * e = getenv("LLAMA_NEMOCHONK_STEP5_CENSUS");
++        return e != nullptr && e[0] != '\0' && atoi(e) != 0;
++    }();
++    if (census) {
++        static int logged = 0;
++        if (__atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) == 0) {
++            GGML_LOG_INFO("NEMOCHONK_STEP5 qkv_direct_store M=%lld,%lld,%lld dst_rows=%lld tokens=%lld\n",
++                (long long) pa->ne[0], (long long) pb->ne[0], (long long) pc->ne[0], (long long) c2->ne[0], (long long) c2->ne[1]);
++        }
++    }
++    return 0;
++}
++
+ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+     if (const int n_nmx_up_act = ggml_cuda_nemochonk_up_act_try_fuse(cuda_ctx, cgraph, i)) {
+         return n_nmx_up_act;
+     }
++    if (const int n_nmx_qkv = ggml_cuda_nemochonk_qkv_dst_try_fuse(cuda_ctx, cgraph, i)) {
++        return n_nmx_qkv;
++    }
+ 
+     // a GET_ROWS batch left to a conv launch (ctx.gdn_grb_rec): at its CONT the conv fold copies it or launches it ahead of
+     // the conv; if the fold never ran there (the CONT was skipped by another fusion, or conv fusion is off) it launches here,
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 1f17341c4..e2e575f77 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -13254,6 +13254,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                 ~use_counts_reset_t() { c->use_counts_cur = nullptr; }
+             } use_counts_reset{cuda_ctx};
+             cuda_ctx->gdn_deferred_gathers.clear();
++            // WIP STEP 5 bit 2: reset the q|k|v direct-store destination overrides for this compute pass
++            cuda_ctx->nmx_cat_n     = 0;
++            cuda_ctx->nmx_cat_skip1 = nullptr;
+             GGML_ASSERT(cuda_ctx->gdn_tail_pending == nullptr && "a skipped GDN conv tail store was never written");
+             GGML_ASSERT(cuda_ctx->gdn_row_rec.g1 == nullptr && "a recorded replay-row GDN conv was never launched");
+             GGML_ASSERT(cuda_ctx->gdn_grb_rec.cont == nullptr && "a deferred GDN pending-input gather batch was never launched");
+diff --git a/ggml/src/ggml-cuda/mm.cu b/ggml/src/ggml-cuda/mm.cu
+index 1ae1bd9dd..c99441a76 100644
+--- a/ggml/src/ggml-cuda/mm.cu
++++ b/ggml/src/ggml-cuda/mm.cu
+@@ -148,7 +148,27 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+ 
+     GGML_TENSOR_BINARY_OP_LOCALS
+ 
+-    const int64_t ldc = nb1 / sizeof(float);
++    // WIP STEP 5 bit 2: a NemoChonk q|k|v projection may write straight into the concat destination at a row
++    // offset with the concat's leading dimension (the two CONCAT nodes are skipped by the graph matcher).
++    float * nmx_dst_ov = nullptr;
++    int64_t nmx_ldc_ov = 0;
++    for (int k = 0; k < ctx.nmx_cat_n; ++k) {
++        if (ctx.nmx_cat_node[k] == dst) {
++            nmx_dst_ov = ctx.nmx_cat_ptr[k];
++            nmx_ldc_ov = ctx.nmx_cat_ldc[k];
++            break;
++        }
++    }
++    bool nmx_direct = nmx_dst_ov != nullptr;
++    if (nmx_direct) {
++        const int cc0 = ggml_cuda_info().devices[ctx.device].cc;
++        const bool pref_f32 = compute_type == GGML_TYPE_F32 ||
++            (compute_type == GGML_TYPE_F16 && (cc0 == GGML_CUDA_CC_VOLTA || GGML_CUDA_CC_IS_RDNA4(cc0) || GGML_CUDA_CC_IS_CDNA(cc0))) ||
++            (compute_type == GGML_TYPE_BF16 && !GGML_CUDA_CC_IS_RDNA3(cc0) && !GGML_CUDA_CC_IS_RDNA4_M(cc0) && !GGML_CUDA_CC_IS_CDNA(cc0));
++        GGML_ASSERT(pref_f32 && "qkv direct-store needs the direct F32 GEMM output path");
++    }
++
++    const int64_t ldc = nmx_direct ? nmx_ldc_ov : nb1 / sizeof(float);
+     const int64_t ne_dst = ggml_nelements(dst);
+     cudaStream_t main_stream = ctx.stream();
+ #if defined(_WIN32) && defined(GGML_USE_HIP)
+@@ -170,7 +190,7 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+     int64_t s12 = nb12 / src1_ts;
+     int64_t s13 = nb13 / src1_ts;
+ 
+-    float * dst_ddf = (float *) dst->data;
++    float * dst_ddf = nmx_direct ? nmx_dst_ov : (float *) dst->data;
+ 
+     const cuda_t * src0_ptr = nullptr;
+     const cuda_t * src1_ptr = nullptr;
+diff --git a/ggml/src/ggml-cuda/mmb.cu b/ggml/src/ggml-cuda/mmb.cu
+index 649e76c24..ec7907c2c 100644
+--- a/ggml/src/ggml-cuda/mmb.cu
++++ b/ggml/src/ggml-cuda/mmb.cu
+@@ -1021,7 +1021,7 @@ template <int TM, int TN, int BK, int BLOCK>
+ __global__ void __launch_bounds__(BLOCK, 2)
+ mmb_bf16_exact_kernel(const uint16_t * __restrict__ W, const uint16_t * __restrict__ X,
+                       float * __restrict__ D, uint16_t * __restrict__ Dh, const bool store_f32,
+-                      const int M, const int K, const int T) {
++                      const int M, const int K, const int T, const int64_t dld) {
+     constexpr int BM = 64, MSTEP = BM / TM, TSTEP = BLOCK / MSTEP, BN = TSTEP * TN;
+     constexpr int LD = BK + 8, VECS = BK / 8, ROWS_PER = BLOCK / VECS;
+     static_assert(BK % 8 == 0 && BM % TM == 0 && MSTEP * TSTEP == BLOCK, "exact BF16 tile geometry");
+@@ -1093,8 +1093,8 @@ mmb_bf16_exact_kernel(const uint16_t * __restrict__ W, const uint16_t * __restri
+             const int t = t0 + ty + j * TSTEP;
+             if (t < T) {
+                 const float v = acc[i][j];
+-                if (store_f32) D[(size_t) t * M + m] = v;
+-                if (Dh) Dh[(size_t) t * M + m] = mmb_f2bf(v);
++                if (store_f32) D[(size_t) t * dld + m] = v;
++                if (Dh) Dh[(size_t) t * dld + m] = mmb_f2bf(v);
+             }
+         }
+     }
+@@ -8439,12 +8439,22 @@ void ggml_cuda_mul_mat_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor *
+         const int grid_large = ((M + 63) / 64) * ((T + 127) / 128);
+         const bool large_tile = grid_large >= 3 * (nsm > 0 ? nsm : 1);
+         if (lg) { static unsigned cnt = 0; if (cnt++ < 80) fprintf(stderr, "MMB_BF16_EXACT %s M=%d K=%d T=%d order=gsu1 tile=%s\n", src0->name, M, K, T, large_tile ? "64x128" : "64x64"); }
++        // WIP STEP 5 bit 2: direct store into the q|k|v concat destination when the graph matcher redirected this node
++        float * D_exact = D;
++        int64_t dld_exact = M;
++        for (int k = 0; k < ctx.nmx_cat_n; ++k) {
++            if (ctx.nmx_cat_node[k] == dst) {
++                D_exact = ctx.nmx_cat_ptr[k];
++                dld_exact = ctx.nmx_cat_ldc[k];
++                break;
++            }
++        }
+         if (large_tile) {
+             const dim3 gex((M + 63) / 64, (T + 127) / 128);
+-            mmb_bf16_exact_kernel<8, 8, 32, 128><<<gex, 128, 0, stream>>>((const uint16_t *) W, xhp, D, Dh, store_f32, M, K, T);
++            mmb_bf16_exact_kernel<8, 8, 32, 128><<<gex, 128, 0, stream>>>((const uint16_t *) W, xhp, D_exact, Dh, store_f32, M, K, T, dld_exact);
+         } else {
+             const dim3 gex((M + 63) / 64, (T + 63) / 64);
+-            mmb_bf16_exact_kernel<4, 4, 32, 256><<<gex, 256, 0, stream>>>((const uint16_t *) W, xhp, D, Dh, store_f32, M, K, T);
++            mmb_bf16_exact_kernel<4, 4, 32, 256><<<gex, 256, 0, stream>>>((const uint16_t *) W, xhp, D_exact, Dh, store_f32, M, K, T, dld_exact);
+         }
+         CUDA_CHECK(cudaGetLastError());
+         return;
+-- 
+2.56.1
+
