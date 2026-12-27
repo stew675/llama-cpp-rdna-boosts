@@ -1,4 +1,4 @@
-From 624aa330704c762624537389187dbc33ad3b5c81 Mon Sep 17 00:00:00 2001
+From 88cceaec085303c54d531afe9d4b3a61e7b17446 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:54 -0600
 Subject: [PATCH 14/20] rdna-boosts: block 0014: the streamed KV: the growable
@@ -84,11 +84,11 @@ r638 (contributor PR #646, register @briansp2020): ggml_cuda_kv_is_windowed() re
 r658 (block split for contributor PR #665): `cells_move()` also calls `kv_pool_invalidate()`, like `park_move()`.
 ---
  common/CMakeLists.txt                         |    3 +
- common/common.cpp                             |  392 +-
+ common/common.cpp                             |  451 +-
  common/common.h                               |  204 +-
  common/fit-draft-balance.h                    |  313 +
- common/fit.cpp                                | 1285 ++++-
- common/fit.h                                  |    7 +
+ common/fit.cpp                                | 1289 ++++-
+ common/fit.h                                  |   12 +
  common/sampling.cpp                           |  432 +-
  common/speculative.cpp                        |  380 +-
  .../speculative-simple/speculative-simple.cpp |    8 +-
@@ -119,12 +119,12 @@ r658 (block split for contributor PR #665): `cells_move()` also calls `kv_pool_i
  src/llama-memory.h                            |    6 +
  src/models/qwen4exp.cpp                       |   53 +-
  tests/CMakeLists.txt                          |    2 +
- tests/test-arg-parser.cpp                     |   39 +
+ tests/test-arg-parser.cpp                     |   56 +
  tests/test-fit-draft-balance.cpp              |   88 +
  tests/test-recurrent-state-depth.cpp          |    1 +
  tests/test-spec-type-exclusion.cpp            |   83 +
  tests/test-speculative-adaptive.cpp           |  235 +
- 41 files changed, 10006 insertions(+), 353 deletions(-)
+ 41 files changed, 10091 insertions(+), 353 deletions(-)
  create mode 100644 common/fit-draft-balance.h
  create mode 100644 tests/test-fit-draft-balance.cpp
 
@@ -143,18 +143,20 @@ index 592758d21..517d3f8c0 100644
      fit.h
      file-lock.cpp
 diff --git a/common/common.cpp b/common/common.cpp
-index d5637b183..ef4c0a5b1 100644
+index d5637b183..15ac7037b 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
-@@ -7,6 +7,7 @@
+@@ -6,7 +6,9 @@
+ #include "common.h"
  
  #include "../src/llama-ext.h"
++#include "../src/llama-mtp-vocab-plan.h"
  
 +#include "draft-reserve.h"
  #include "fit.h"
  #include "log.h"
  #include "llama.h"
-@@ -974,32 +975,106 @@ void common_set_env(const std::string & name, const std::string & value) {
+@@ -974,32 +976,106 @@ void common_set_env(const std::string & name, const std::string & value) {
  #endif
  }
  
@@ -261,7 +263,7 @@ index d5637b183..ef4c0a5b1 100644
  #if !defined(_WIN32)
  static std::filesystem::path get_home_directory() {
      std::filesystem::path home = common_get_env("HOME");
-@@ -1206,6 +1281,7 @@ struct common_init_result::impl {
+@@ -1206,6 +1282,7 @@ struct common_init_result::impl {
      common_threadpools threadpools;
  
      llama_model_ptr   model;
@@ -269,10 +271,58 @@ index d5637b183..ef4c0a5b1 100644
      llama_context_ptr context;
  
      std::vector<llama_adapter_lora_ptr> lora;
-@@ -1299,14 +1375,66 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
+@@ -1299,14 +1376,114 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
  
      return info;
  }
++
++// --spec-draft-mtp-vocab subset space (explicit N or auto): the second copy of the LM-head rows the
++// MTP context allocates AFTER the slab/model load.  A no_alloc fit probe never allocates it, so it is
++// estimated here from the same model-derived resolution the context uses and charged to --fit and the
++// slab's draft reserve.  per_device is one copy (mirrored on every Meta child under a tensor split);
++// total is the sum over the copies the allocation really creates.
++struct common_mtp_vocab_subset_info {
++    size_t  per_device = 0;
++    size_t  total      = 0;
++    int32_t n_resolved = 0;
++    int32_t n_sel      = 0;
++};
++
++static common_mtp_vocab_subset_info common_mtp_vocab_subset_for(const common_params & params,
++                                                                const llama_model * model_hint) {
++    common_mtp_vocab_subset_info out;
++    const int32_t requested = params.speculative.draft.mtp_vocab;
++    if (requested == 0 || !params.speculative.has_mtp()) {
++        return out;
++    }
++    const bool mtp_shared = params.speculative.draft.mparams.path.empty();
++    const llama_model * m = nullptr;
++    llama_model * probe = nullptr;
++    if (mtp_shared && model_hint != nullptr) {
++        m = model_hint;
++    } else {
++        common_params params_dft = common_base_params_to_speculative(params);
++        llama_model_params mparams_probe = common_model_params_to_llama(params_dft);
++        mparams_probe.no_alloc  = true;
++        mparams_probe.load_mode = LLAMA_LOAD_MODE_NONE;
++        probe = common_model_load(params_dft.model.get_paths(), mparams_probe);
++        m = probe;
++    }
++    if (m != nullptr) {
++        const int32_t n_dev = llama_model_n_devices_split(m);
++        llama_model_mtp_draft_vocab_estimate(m, requested, n_dev, mtp_shared,
++                &out.n_resolved, &out.n_sel, &out.per_device, &out.total);
++        LOG_INF("%s: --spec-draft-mtp-vocab %d%s: subset estimate %d rows (N=%d) = %.0f MiB per device, "
++                "%.0f MiB total over %d device(s) [head rows x bytes/row + I64 id table]\n", __func__,
++                requested, requested == LLAMA_MTP_VOCAB_AUTO ? " (auto)" : "",
++                out.n_sel, out.n_resolved, (double) out.per_device / 1048576.0,
++                (double) out.total / 1048576.0, n_dev);
++    }
++    if (probe != nullptr) {
++        llama_model_free(probe);
++    }
++    return out;
++}
 +
 +// The draft's post-slab footprint, derived from the draft's own GGUF (wip/slab-transient-absorption step 2).
 +// `--fit` MEASURES the draft per device, but that measurement cannot work for an MTP draft (its context
@@ -336,7 +386,7 @@ index d5637b183..ef4c0a5b1 100644
  }
  
  void common_moe_cache_fit(common_params & params) {
-@@ -1806,11 +1934,50 @@ void common_moe_cache_fit(common_params & params) {
+@@ -1806,11 +1983,52 @@ void common_moe_cache_fit(common_params & params) {
      }
  }
  
@@ -352,14 +402,14 @@ index d5637b183..ef4c0a5b1 100644
 +    COM_TRC("%s", "(for bugs during this step try to reproduce them with -fit off, or provide --verbose logs if the bug only occurs with -fit on)\n");
 +
 +    const common_draft_reserve draft_reserve = common_draft_reserve_derive(params);
-+
+ 
+-common_init_result::common_init_result(common_params & params, bool model_only) :
 +    // the draft context is created from the same base params and follows the main context, fit both together
 +    const bool has_draft = params.speculative.has_aux() && params.speculative.has_dft();
 +    const bool spec_mtp  = params.speculative.has_mtp();
 +
 +    common_params params_dft = common_base_params_to_speculative(params);
- 
--common_init_result::common_init_result(common_params & params, bool model_only) :
++
 +    auto mparams_dft = common_model_params_to_llama(params_dft);
 +    auto cparams_dft = common_context_params_to_llama(params_dft);
 +    if (spec_mtp) {
@@ -369,6 +419,7 @@ index d5637b183..ef4c0a5b1 100644
 +    cparams_dft.n_rs_seq = 0;
 +    cparams_dft.n_rs_seq_replay = 0; // the n-gram replay depth is the target's alone
 +
++    const common_mtp_vocab_subset_info mtp_subset = common_mtp_vocab_subset_for(params, nullptr);
 +    const common_fit_extra_model extra = {
 +        /*.paths_model    =*/ params_dft.model.get_paths(),
 +        /*.mparams        =*/ &mparams_dft,
@@ -376,6 +427,7 @@ index d5637b183..ef4c0a5b1 100644
 +        /*.shares_model   =*/ !has_draft, // an MTP context runs on the weights of the main model
 +        /*.shares_compute =*/ params.speculative.draft.ctx_paired,
 +        /*.reserve_bytes  =*/ draft_reserve.ok ? draft_reserve.total : 0,   // used when measuring fails
++        /*.subset_bytes   =*/ mtp_subset.total,
 +    };
 +
 +    common_fit_params(params.model.get_paths(), &mparams, &cparams,
@@ -391,7 +443,22 @@ index d5637b183..ef4c0a5b1 100644
      pimpl(new impl{}) {
      common_moe_cache_fit(params);
  
-@@ -2144,8 +2311,13 @@ common_init_result::common_init_result(common_params & params, bool model_only)
+@@ -1999,6 +2217,14 @@ common_init_result::common_init_result(common_params & params, bool model_only)
+                         draft_reserve.note.empty() ? "not derivable" : draft_reserve.note.c_str());
+             }
+         }
++        const common_mtp_vocab_subset_info mtp_subset = common_mtp_vocab_subset_for(params, model);
++        if (mtp_subset.per_device > 0) {
++            aux_bytes += mtp_subset.per_device;
++            LOG_INF("%s: the --spec-draft-mtp-vocab subset adds %.0f MiB per device (%.0f MiB total) to the "
++                    "slab's draft reserve (it is allocated after the slab)\n",
++                    __func__, (double) mtp_subset.per_device / 1048576.0,
++                    (double) mtp_subset.total / 1048576.0);
++        }
+         llama_model_moe_cache_preflight(model, aux_bytes);
+     }
+ 
+@@ -2144,8 +2370,13 @@ common_init_result::common_init_result(common_params & params, bool model_only)
  llama_model * common_init_result::model() {
      return pimpl->model.get();
  }
@@ -405,7 +472,7 @@ index d5637b183..ef4c0a5b1 100644
  }
  
  llama_context * common_init_result::context() {
-@@ -2177,25 +2349,159 @@ static void common_batch_set_zero_state(common_batch & batch, const llama_model
+@@ -2177,25 +2408,159 @@ static void common_batch_set_zero_state(common_batch & batch, const llama_model
      }
  }
  
@@ -567,7 +634,7 @@ index d5637b183..ef4c0a5b1 100644
  
      llama_model * model = res->model();
      if (model == NULL) {
-@@ -2430,7 +2736,14 @@ void common_memory::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, lla
+@@ -2430,7 +2795,14 @@ void common_memory::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, lla
  }
  
  bool common_memory::seq_park(llama_seq_id seq_id, bool park) const {
@@ -582,7 +649,7 @@ index d5637b183..ef4c0a5b1 100644
  bool common_memory::seq_compact(llama_seq_id seq_id) const {
      if (!ctx_tgt) {
          return false;
-@@ -2473,12 +2786,22 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
+@@ -2473,12 +2845,22 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
  // the bench tools load the model themselves and never call it.
  static void common_apply_backend_options(const common_params & params) {
      if (params.wmma_verify == 0) {
@@ -605,7 +672,7 @@ index d5637b183..ef4c0a5b1 100644
  
      if (!params.devices.empty()) {
          mparams.devices = params.devices.data();
-@@ -2491,7 +2814,19 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+@@ -2491,7 +2873,19 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
      mparams.lazy_mode = params.lazy_mode;
      mparams.lazy_size_mib      = params.lazy_size_mib;
      mparams.lazy_threshold_mib = params.lazy_threshold_mib;
@@ -625,7 +692,7 @@ index d5637b183..ef4c0a5b1 100644
      mparams.tensor_split    = params.tensor_split;
      mparams.check_tensors   = params.check_tensors;
      mparams.use_extra_bufts = !params.no_extra_bufts;
-@@ -2515,6 +2850,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+@@ -2515,6 +2909,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
      mparams.progress_callback_user_data = params.load_progress_callback_user_data;
      mparams.no_alloc                    = params.no_alloc;
      mparams.load_mtp                    = params.load_mtp || std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
@@ -633,7 +700,7 @@ index d5637b183..ef4c0a5b1 100644
  
      return mparams;
  }
-@@ -2532,21 +2868,53 @@ struct llama_model * common_model_load(const std::vector<std::string> & paths, c
+@@ -2532,21 +2927,53 @@ struct llama_model * common_model_load(const std::vector<std::string> & paths, c
      return llama_model_load_from_splits(c_paths.data(), c_paths.size(), mparams);
  }
  
@@ -687,7 +754,7 @@ index d5637b183..ef4c0a5b1 100644
      cparams.n_outputs_max     = std::max(params.n_outputs_max, 0);
      cparams.n_outputs_max_per_seq = std::max(params.n_outputs_max_per_seq, 0);
      cparams.n_batch           = params.n_batch;
-@@ -2573,6 +2941,16 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+@@ -2573,6 +3000,16 @@ struct llama_context_params common_context_params_to_llama(const common_params &
      cparams.op_offload        = !params.no_op_offload;
      cparams.swa_full          = params.swa_full;
      cparams.kv_unified        = params.kv_unified;
@@ -704,7 +771,7 @@ index d5637b183..ef4c0a5b1 100644
  
      cparams.type_k = params.cache_type_k;
      cparams.type_v = params.cache_type_v;
-@@ -2691,6 +3069,8 @@ std::vector<llama_token> common_tokenize(
+@@ -2691,6 +3128,8 @@ std::vector<llama_token> common_tokenize(
          result.resize(n_tokens);
      }
      return result;
@@ -1359,7 +1426,7 @@ index 000000000..343167165
 +    return res;
 +}
 diff --git a/common/fit.cpp b/common/fit.cpp
-index 67349a707..89bad1766 100644
+index 67349a707..c9f091722 100644
 --- a/common/fit.cpp
 +++ b/common/fit.cpp
 @@ -1,4 +1,5 @@
@@ -1725,7 +1792,7 @@ index 67349a707..89bad1766 100644
  
      common_memory_breakdown_print(ctx);
  
-@@ -281,11 +587,80 @@ common_device_memory_data_vec common_get_device_memory_data(
+@@ -281,11 +587,84 @@ common_device_memory_data_vec common_get_device_memory_data(
      return ret;
  }
  
@@ -1740,14 +1807,18 @@ index 67349a707..89bad1766 100644
 +// device.  `n_dev` devices therefore need the compute tier each, plus the split of the rest.  Returns the
 +// TOTAL over `n_dev` devices.
 +static int64_t fit_extra_reserve_total(const common_fit_extra_model * extra, size_t n_dev) {
-+    if (extra == nullptr || extra->reserve_bytes == 0) {
++    if (extra == nullptr) {
 +        return 0;
 +    }
 +    if (n_dev == 0) {
 +        n_dev = 1;
 +    }
++    const int64_t subset = (int64_t) extra->subset_bytes;
++    if (extra->reserve_bytes == 0) {
++        return subset;
++    }
 +    const int64_t per_dev = (int64_t) 1024 << 20;   // the estimator's compute + slack tier, rounded up
-+    return (int64_t) extra->reserve_bytes + (int64_t) (n_dev - 1) * per_dev;
++    return (int64_t) extra->reserve_bytes + (int64_t) (n_dev - 1) * per_dev + subset;
 +}
 +
 +
@@ -1806,7 +1877,7 @@ index 67349a707..89bad1766 100644
      typedef std::vector<llama_device_memory_data> dmds_t;
      const llama_model_params default_mparams = llama_model_default_params();
  
-@@ -302,6 +677,9 @@ static void common_params_fit_impl(
+@@ -302,6 +681,9 @@ static void common_params_fit_impl(
  
      dmds_t   dmds_extra;       // memory of the extra model, laid out on the devices of the main model
      uint32_t n_ctx_extra = 0;  // context that memory was measured at
@@ -1816,7 +1887,7 @@ index 67349a707..89bad1766 100644
  
      // the extra model competes for the same memory as the main model, add it to every measurement
      // its memory is measured again whenever the context it follows changes
-@@ -316,6 +694,8 @@ static void common_params_fit_impl(
+@@ -316,6 +698,8 @@ static void common_params_fit_impl(
              uint32_t nsk_extra = 0;
              uint32_t nct_extra = 0;
              uint32_t nex_extra = 0;
@@ -1825,7 +1896,7 @@ index 67349a707..89bad1766 100644
  
              extra->cparams->n_ctx = cparams->n_ctx;
  
-@@ -340,14 +720,59 @@ static void common_params_fit_impl(
+@@ -340,14 +724,59 @@ static void common_params_fit_impl(
                  cparams_extra.ctx_other = loaded_main.ctx.get();
  
                  measured = common_get_device_memory_data_impl(
@@ -1888,7 +1959,7 @@ index 67349a707..89bad1766 100644
  
              dmds_extra = dmds_t(devs.size() + 1);
              dmds_extra.back().mb = measured.back().mb;
-@@ -382,10 +807,30 @@ static void common_params_fit_impl(
+@@ -382,10 +811,30 @@ static void common_params_fit_impl(
          }
      };
  
@@ -1920,7 +1991,7 @@ index 67349a707..89bad1766 100644
  
      // saturate instead of overflowing, this also preserves the UINT32_MAX sentinel of n_ctx_min:
      const uint32_t n_ctx_max       = (uint32_t) std::min<uint64_t>(uint64_t(hp_nct)    * n_streams, UINT32_MAX);
-@@ -397,11 +842,26 @@ static void common_params_fit_impl(
+@@ -397,11 +846,26 @@ static void common_params_fit_impl(
          if (n_streams > 1) {
              LOG_TRC("%s: context size unset and KV cache not unified -> using %" PRIu32 " for %" PRIu32 " sequences:\n",
                  __func__, n_ctx_max, n_streams);
@@ -1948,7 +2019,7 @@ index 67349a707..89bad1766 100644
  
      const size_t nd = devs.size(); // number of devices
  
-@@ -411,7 +871,627 @@ static void common_params_fit_impl(
+@@ -411,7 +875,627 @@ static void common_params_fit_impl(
          margins.push_back(margins_s[0]);
      } else {
          for (size_t id = 0; id < nd; id++) {
@@ -2186,7 +2257,7 @@ index 67349a707..89bad1766 100644
 +            if (extra->shares_model) {
 +                model = 0; // the extra context runs on the main model's weights
 +            }
-+            return model + (int64_t) ntd * (ctx + comp);
++            return model + (int64_t) ntd * (ctx + comp) + (int64_t) extra->subset_bytes;
 +        };
 +
 +        int64_t used_total = estimate(dmds_full) + extra_estimate();
@@ -2577,7 +2648,7 @@ index 67349a707..89bad1766 100644
          }
      }
  
-@@ -489,6 +1569,87 @@ static void common_params_fit_impl(
+@@ -489,6 +1573,87 @@ static void common_params_fit_impl(
                  }
              }
              if (!changes_needed) {
@@ -2665,7 +2736,7 @@ index 67349a707..89bad1766 100644
                  LOG_TRC("%s: targets for free memory can be met on all devices, no changes needed\n", __func__);
                  return;
              }
-@@ -497,6 +1658,7 @@ static void common_params_fit_impl(
+@@ -497,6 +1662,7 @@ static void common_params_fit_impl(
  
      // step 2: try reducing memory use by reducing the context size
  
@@ -2673,7 +2744,7 @@ index 67349a707..89bad1766 100644
      {
          int64_t global_surplus = sum_projected_free;
          if (nd == 0) {
-@@ -507,6 +1669,7 @@ static void common_params_fit_impl(
+@@ -507,6 +1673,7 @@ static void common_params_fit_impl(
              }
          }
          if (global_surplus < 0) {
@@ -2681,7 +2752,7 @@ index 67349a707..89bad1766 100644
              if (nd <= 1) {
                  LOG_TRC("%s: cannot meet free memory target of %" PRId64 " MiB, need to reduce device memory by %" PRId64 " MiB\n",
                      __func__, margins[0]/MiB, -global_surplus/MiB);
-@@ -515,7 +1678,15 @@ static void common_params_fit_impl(
+@@ -515,7 +1682,15 @@ static void common_params_fit_impl(
                      "%s: cannot meet free memory targets on all devices, need to use %" PRId64 " MiB less in total\n",
                      __func__, -global_surplus/MiB);
              }
@@ -2698,7 +2769,7 @@ index 67349a707..89bad1766 100644
                  if (n_ctx_max > n_ctx_min_total) {
                      int64_t sum_used_target = sum_free;
                      if (nd == 0) {
-@@ -562,6 +1733,7 @@ static void common_params_fit_impl(
+@@ -562,6 +1737,7 @@ static void common_params_fit_impl(
                              LOG_TRC("%s: entire model can be fit by reducing context\n", __func__);
                              return;
                          }
@@ -2706,7 +2777,7 @@ index 67349a707..89bad1766 100644
                          LOG_TRC("%s: entire model should be fit across devices by reducing context\n", __func__);
                      } else {
                          const int64_t memory_reduction = sum_projected_used - sum_projected_used_min_ctx;
-@@ -578,6 +1750,56 @@ static void common_params_fit_impl(
+@@ -578,6 +1754,56 @@ static void common_params_fit_impl(
                  }
              } else {
                  LOG_TRC("%s: context size set by user to %" PRIu32 " -> no change\n", __func__, cparams->n_ctx);
@@ -2763,7 +2834,7 @@ index 67349a707..89bad1766 100644
              }
          }
      }
-@@ -752,6 +1974,22 @@ static void common_params_fit_impl(
+@@ -752,6 +1978,22 @@ static void common_params_fit_impl(
          return ret;
      };
  
@@ -2786,7 +2857,7 @@ index 67349a707..89bad1766 100644
      int64_t global_surplus_cpu_moe = 0;
      if (hp_nex > 0) {
          const static std::string pattern_moe_all = "blk\\.\\d+\\.ffn_(up|down|gate_up|gate)_(ch|)exps"; // matches all MoE tensors
-@@ -886,6 +2124,15 @@ static void common_params_fit_impl(
+@@ -886,6 +2128,15 @@ static void common_params_fit_impl(
      }
      assert(id_dense_start < nd);
  
@@ -2802,7 +2873,7 @@ index 67349a707..89bad1766 100644
      LOG_TRC("%s: converting dense-only layers to full layers and filling them front-to-back with overflow to next device/system memory:\n", __func__);
      for (size_t id = 0; id <= id_dense_start && id_dense_start < nd; id++) {
          std::vector<ngl_t> ngl_per_device_high = ngl_per_device;
-@@ -898,13 +2145,14 @@ static void common_params_fit_impl(
+@@ -898,13 +2149,14 @@ static void common_params_fit_impl(
          size_t id_dense_start_high = nd - 1;
          std::vector<int64_t> mem_high = get_memory_for_layers(__func__, ngl_per_device_high, overflow_bufts);
  
@@ -2821,7 +2892,7 @@ index 67349a707..89bad1766 100644
  
                  std::vector<ngl_t> ngl_per_device_test = ngl_per_device;
                  size_t id_dense_start_test = id_dense_start;
-@@ -922,7 +2170,7 @@ static void common_params_fit_impl(
+@@ -922,7 +2174,7 @@ static void common_params_fit_impl(
                  }
                  const std::vector<int64_t> mem_test = get_memory_for_layers(__func__, ngl_per_device_test, overflow_bufts);
  
@@ -2830,7 +2901,7 @@ index 67349a707..89bad1766 100644
                      ngl_per_device = ngl_per_device_test;
                      mem            = mem_test;
                      id_dense_start = id_dense_start_test;
-@@ -964,7 +2212,7 @@ static void common_params_fit_impl(
+@@ -964,7 +2216,7 @@ static void common_params_fit_impl(
              }
              LOG_TRC("%s: trying to fit one extra layer with overflow_type=LAYER_FRACTION_UP\n", __func__);
              std::vector<int64_t> mem_test = get_memory_for_layers(__func__, ngl_per_device_test, overflow_bufts_test);
@@ -2839,7 +2910,7 @@ index 67349a707..89bad1766 100644
                  ngl_per_device = ngl_per_device_test;
                  overflow_bufts = overflow_bufts_test;
                  mem            = mem_test;
-@@ -975,7 +2223,7 @@ static void common_params_fit_impl(
+@@ -975,7 +2227,7 @@ static void common_params_fit_impl(
                  ngl_per_device_test[id].overflow_type = LAYER_FRACTION_GATE;
                  LOG_TRC("%s: trying to fit one extra layer with overflow_type=LAYER_FRACTION_GATE\n", __func__);
                  mem_test = get_memory_for_layers(__func__, ngl_per_device_test, overflow_bufts_test);
@@ -2848,7 +2919,7 @@ index 67349a707..89bad1766 100644
                      ngl_per_device = ngl_per_device_test;
                      overflow_bufts = overflow_bufts_test;
                      mem            = mem_test;
-@@ -987,7 +2235,7 @@ static void common_params_fit_impl(
+@@ -987,7 +2239,7 @@ static void common_params_fit_impl(
                  ngl_per_device_test[id].overflow_type = LAYER_FRACTION_ATTN;
                  LOG_TRC("%s: trying to fit one extra layer with overflow_type=LAYER_FRACTION_ATTN\n", __func__);
                  mem_test = get_memory_for_layers(__func__, ngl_per_device_test, overflow_bufts_test);
@@ -2857,7 +2928,7 @@ index 67349a707..89bad1766 100644
                      ngl_per_device = ngl_per_device_test;
                      overflow_bufts = overflow_bufts_test;
                      mem            = mem_test;
-@@ -1027,11 +2275,14 @@ enum common_params_fit_status common_fit_params(
+@@ -1027,11 +2279,14 @@ enum common_params_fit_status common_fit_params(
          ggml_log_level log_level) {
      const int64_t t0_us = llama_time_us();
      common_params_fit_status status = COMMON_PARAMS_FIT_STATUS_SUCCESS;
@@ -2873,10 +2944,10 @@ index 67349a707..89bad1766 100644
      } catch (const std::runtime_error & e) {
          LOG_ERR("%s: encountered an error while trying to fit params to free device memory: %s\n", __func__, e.what());
 diff --git a/common/fit.h b/common/fit.h
-index 914a3c006..a4041ade4 100644
+index 914a3c006..1555bb538 100644
 --- a/common/fit.h
 +++ b/common/fit.h
-@@ -24,6 +24,13 @@ struct common_fit_extra_model {
+@@ -24,6 +24,18 @@ struct common_fit_extra_model {
      llama_context_params * cparams;
      bool shares_model;
      bool shares_compute;
@@ -2887,6 +2958,11 @@ index 914a3c006..a4041ade4 100644
 +    // draft's whole footprint then came out of the slab reserve and the outside cushion collapsed.
 +    // `draft-reserve.h` derives this value from the draft's own GGUF; 0 keeps the old behaviour.
 +    size_t reserve_bytes;
++    // MTP draft-vocabulary subset (`--spec-draft-mtp-vocab` N or auto): the head copy allocated when the
++    // MTP context is created, which the no_alloc fit probe never allocates.  Total across devices for
++    // this extra model; 0 when no subset will be built.  Charged to the fit estimate so a subset cannot
++    // silently come out of the outside cushion (the fit's per-device total includes it).
++    size_t subset_bytes;
  };
  
  // fits mparams and cparams to free device memory (assumes system memory is unlimited)
@@ -11915,10 +11991,34 @@ index 977b72dd1..4e396419f 100644
  # GGML_SCHED_PREFILL_MOE_MERGE=0 kill switch): CPU-only, no model/GPU needed.
  llama_build_and_test(test-sched-moe-merge-plan.cpp LABEL "main behavior")
 diff --git a/tests/test-arg-parser.cpp b/tests/test-arg-parser.cpp
-index f96898c98..851e005c9 100644
+index f96898c98..05eef2821 100644
 --- a/tests/test-arg-parser.cpp
 +++ b/tests/test-arg-parser.cpp
-@@ -418,6 +418,45 @@ static void test(void) {
+@@ -398,6 +398,23 @@ static void test(void) {
+     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_SPECULATIVE));
+     assert(params.speculative.draft.n_max == 123);
+ 
++    // --spec-draft-mtp-vocab accepts 0 (off; the default), an explicit N, and 'auto' (resolved from the
++    // model at load time, sentinel -1); anything else is rejected.
++    {
++        auto parse_vocab = [&](const char * value, int32_t expect) {
++            common_params p;
++            std::vector<std::string> a = {"binary_name", "-m", "model_file.gguf", "--spec-draft-mtp-vocab", value};
++            assert(true == common_params_parse(a.size(), list_str_to_char(a).data(), p, LLAMA_EXAMPLE_SPECULATIVE));
++            assert(p.speculative.draft.mtp_vocab == expect);
++        };
++        parse_vocab("0", 0);
++        parse_vocab("98304", 98304);
++        parse_vocab("auto", -1);
++        common_params p_bad;
++        std::vector<std::string> a_bad = {"binary_name", "-m", "model_file.gguf", "--spec-draft-mtp-vocab", "banana"};
++        assert(false == common_params_parse(a_bad.size(), list_str_to_char(a_bad).data(), p_bad, LLAMA_EXAMPLE_SPECULATIVE));
++    }
++
+     {
+         common_params synth_params;
+         argv = {"binary_name", "--spec-synth-len", "3.4"};
+@@ -418,6 +435,45 @@ static void test(void) {
          assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), synth_params, LLAMA_EXAMPLE_SERVER));
      }
  

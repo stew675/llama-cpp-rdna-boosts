@@ -1,4 +1,4 @@
-From 1f00869d35421c57a6b7789281a520e9a01ecb16 Mon Sep 17 00:00:00 2001
+From 770288adb5809924003e5f8b1a8c3d71efac440a Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:56 -0600
 Subject: [PATCH 17/20] rdna-boosts: block 0017: the CLI/args surface, the two
@@ -29,7 +29,7 @@ script-balanced subset and the LLAMA_MTP_VOCAB_BALANCED=0 legacy prefix arm.
 r634 (issue #640): `--moe-cache-mib` help text names the 64 MiB/device technical minimum and points at
 `--kv-window N` for tight VRAM instead of claiming a 2048 MiB/device refusal.
 ---
- common/arg.cpp                       | 502 +++++++++++++++++++++++++--
+ common/arg.cpp                       | 515 +++++++++++++++++++++++++--
  common/arg.h                         |   1 +
  common/preset.cpp                    |  96 ++++-
  common/preset.h                      |   4 +
@@ -46,11 +46,11 @@ r634 (issue #640): `--moe-cache-mib` help text names the 64 MiB/device technical
  tools/server/server-models-sched.cpp |   1 +
  tools/server/server-models.cpp       |  32 ++
  tools/server/server-models.h         |   3 +
- 17 files changed, 917 insertions(+), 52 deletions(-)
+ 17 files changed, 930 insertions(+), 52 deletions(-)
  create mode 100644 tests/test-preset.cpp
 
 diff --git a/common/arg.cpp b/common/arg.cpp
-index 60bb26ea9..dd3c0d60a 100644
+index 60bb26ea9..e2f0eff65 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
 @@ -349,9 +349,7 @@ common_models_handler common_models_handler_init(const common_params & params, l
@@ -564,7 +564,7 @@ index 60bb26ea9..dd3c0d60a 100644
          }
      ).set_env("LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_V"));
      add_opt(common_arg(
-@@ -4365,25 +4708,51 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -4365,25 +4708,64 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
      ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_CPU_MOE"));
      add_opt(common_arg(
          {"--spec-draft-n-cpu-moe", "--spec-draft-ncmoe", "-ncmoed", "--n-cpu-moe-draft"}, "N",
@@ -599,7 +599,7 @@ index 60bb26ea9..dd3c0d60a 100644
          }
      ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MAX"));
 +    add_opt(common_arg(
-+        {"--spec-draft-mtp-vocab"}, "N",
++        {"--spec-draft-mtp-vocab"}, "N|auto",
 +        string_format("MTP drafts only: score the draft with a script-balanced subset of up to N LM-head rows "
 +                      "(ASCII/Latin, CJK, and other scripts in merge order, plus control/user-defined/byte tokens; "
 +                      "LLAMA_MTP_VOCAB_BALANCED=0 selects the legacy token ids < N prefix), then scatter into the "
@@ -607,18 +607,31 @@ index 60bb26ea9..dd3c0d60a 100644
 +                      "already trims its own head). Only the DRAFT changes - the target still verifies the full "
 +                      "vocabulary, so it can lose a proposal but never accept a different token. It pays when "
 +                      "N * n_devices < the head's row count (measured +1.4%% on the dense 27B at 2 devices, "
-+                      "-2.2%% at 3), so the default is off. A request whose recent text is 1/8 or more outside the "
-+                      "subset drafts with the full head instead, latched for that request "
++                      "-2.2%% at 3), so the default is off. 'auto' resolves N from the model at load time "
++                      "(tokenizer script coverage, merge order and the head's row count/device count; a file "
++                      "with no paying candidate keeps its d2t trim or the full head, and explicit N still wins) "
++                      "and the resolved N is charged to the --fit estimate. A request whose recent text is 1/8 or "
++                      "more outside the subset drafts with the full head instead, latched for that request "
 +                      "(LLAMA_MTP_VOCAB_FALLBACK=0: off).",
 +                      params.speculative.draft.mtp_vocab),
-+        [](common_params & params, int value) {
-+            params.speculative.draft.mtp_vocab = std::max(0, value);
++        [](common_params & params, const std::string & value) {
++            if (is_autoy(value)) {
++                params.speculative.draft.mtp_vocab = -1;
++                return;
++            }
++            try {
++                params.speculative.draft.mtp_vocab = std::max(0, std::stoi(value));
++            } catch (...) {
++                throw std::invalid_argument(
++                    string_format("error: unknown value for --spec-draft-mtp-vocab: '%s' (expect N >= 0 or 'auto')\n",
++                        value.c_str()));
++            }
 +        }
 +    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_MTP_VOCAB"));
      add_opt(common_arg(
          {"--spec-draft-n-min"}, "N",
          string_format("minimum number of draft tokens to use for speculative decoding (default: %d)", params.speculative.draft.n_min),
-@@ -4401,6 +4770,59 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -4401,6 +4783,59 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.speculative.draft.n_ubatch = value;
          }
      ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_UBATCH"));
@@ -678,7 +691,7 @@ index 60bb26ea9..dd3c0d60a 100644
      add_opt(common_arg(
          {"--spec-synth-len"}, "L",
          "target mean synthetic acceptance length, including the target token (benchmarking only)",
-@@ -4515,7 +4937,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -4515,7 +4950,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
          [](common_params & params, const std::string & value) {
              const auto types_str = string_split<std::string>(value, ',');
              auto types = common_speculative_types_from_names(types_str);
@@ -697,7 +710,7 @@ index 60bb26ea9..dd3c0d60a 100644
          }
      ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_TYPE"));
      add_opt(common_arg(
-@@ -4548,6 +4980,24 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -4548,6 +4993,24 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.speculative.ngram_mod.n_match = value;
          }
      ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
@@ -722,7 +735,7 @@ index 60bb26ea9..dd3c0d60a 100644
          }
      ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
  
-@@ -5040,6 +5490,12 @@ void common_params_add_preset_options(std::vector<common_arg> & args) {
+@@ -5040,6 +5503,12 @@ void common_params_add_preset_options(std::vector<common_arg> & args) {
          [](common_params &, const std::string &) { /* unused */ }
      ).set_env(COMMON_ARG_PRESET_DEDUP_CACHE_MODELS).set_preset_only());
  

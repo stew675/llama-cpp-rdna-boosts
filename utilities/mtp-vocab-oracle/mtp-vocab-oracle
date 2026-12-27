@@ -1,0 +1,1416 @@
+#!/usr/bin/env python3
+"""mtp-vocab-oracle -- derive --spec-draft-mtp-vocab N (or `auto`) from a GGUF.
+
+Read-only analyser for the MTP draft-vocabulary subset (block 0013's
+`--spec-draft-mtp-vocab N`).  It reads the GGUF header, tensor table and
+tokenizer metadata directly -- no model load, no GPU, no execution -- and
+prints the measurements behind every verdict:
+
+  * the MTP LM head's tensor, row count, quant type, bytes per row and bytes
+    per device (the subset head is mirrored per device while the untrimmed
+    head is split, so a subset only pays when N * n_devices < head rows);
+  * the tokenizer's merge-order guard result (the runtime check that refuses
+    an untrimmed subset when token ids do not follow BPE merge order);
+  * the r623 script classification of every token (control/user-defined and
+    byte/single-byte fixed, ASCII/Latin, CJK, other, UNUSED skipped) and the
+    script coverage of every candidate N -- identical arithmetic to
+    src/llama-mtp-vocab-plan.h;
+  * for a `d2t`-trimmed head, the draft row count and the MAPPED token ids
+    read from the `d2t` tensor (N is a row count there, not a token-id
+    prefix), plus the mapped-prefix merge-rank check;
+  * candidate N values with coverage / fallback risk, subset MiB mirrored
+    per device, per-device MiB saved against the head it replaces, width-rule
+    feasibility and the recommendation for the requested device count.
+
+This is a report, not a fence.  It cannot measure token frequency from a
+GGUF alone: the coverage floors below are calibrated from the recorded
+r623/r464 Qwen-tokenizer measurements and are printed with every verdict.
+A file it cannot analyse gets UNKNOWN, never a guess.
+
+Not part of the delivery set (utilities/README.md): nothing here is in
+patches/, nothing here is applied by scripts/apply-all.sh, and nothing here
+is a release gate.
+
+Exit: 0 analysed (a recommendation or an explicit no-subset verdict),
+      3 UNKNOWN (missing tokenizer data, unknown head/quant, unreadable d2t,
+        no device count requested, unknown tokenizer model),
+      2 usage / IO error.
+"""
+
+from __future__ import annotations
+
+import argparse
+import bisect
+import json
+import mmap
+import os
+import re
+import struct
+import sys
+
+GGUF_MAGIC = b"GGUF"
+
+# ggml on-disk type id -> (name, blck_size, type_size).  Same table as
+# utilities/model-scan (taken from the delivery's ggml_type_*), so an unknown
+# id is UNKNOWN, never a guess.
+TYPES = {
+    0: ("f32", 1, 4), 1: ("f16", 1, 2), 2: ("q4_0", 32, 18), 3: ("q4_1", 32, 20),
+    6: ("q5_0", 32, 22), 7: ("q5_1", 32, 24), 8: ("q8_0", 32, 34), 9: ("q8_1", 32, 36),
+    10: ("q2_K", 256, 84), 11: ("q3_K", 256, 110), 12: ("q4_K", 256, 144), 13: ("q5_K", 256, 176),
+    14: ("q6_K", 256, 210), 15: ("q8_K", 256, 292), 16: ("iq2_xxs", 256, 66), 17: ("iq2_xs", 256, 74),
+    18: ("iq3_xxs", 256, 98), 19: ("iq1_s", 256, 50), 20: ("iq4_nl", 32, 18), 21: ("iq3_s", 256, 110),
+    22: ("iq2_s", 256, 82), 23: ("iq4_xs", 256, 136), 24: ("i8", 1, 1), 25: ("i16", 1, 2),
+    26: ("i32", 1, 4), 27: ("i64", 1, 8), 28: ("f64", 1, 8), 29: ("iq1_m", 256, 56), 30: ("bf16", 1, 2),
+    34: ("tq1_0", 256, 54), 35: ("tq2_0", 256, 66), 39: ("mxfp4", 32, 17), 40: ("nvfp4", 64, 36),
+    41: ("q1_0", 128, 18), 42: ("q2_0", 64, 18), 43: ("f8_e4m3", 1, 1),
+}
+
+# GGUF metadata value types.
+GGUF_UINT8, GGUF_INT8, GGUF_UINT16, GGUF_INT16 = 0, 1, 2, 3
+GGUF_UINT32, GGUF_INT32, GGUF_FLOAT32, GGUF_BOOL = 4, 5, 6, 7
+GGUF_STRING, GGUF_ARRAY, GGUF_UINT64, GGUF_INT64, GGUF_FLOAT64 = 8, 9, 10, 11, 12
+
+_FIXED = {
+    GGUF_UINT8: ("<B", 1), GGUF_INT8: ("<b", 1),
+    GGUF_UINT16: ("<H", 2), GGUF_INT16: ("<h", 2),
+    GGUF_UINT32: ("<I", 4), GGUF_INT32: ("<i", 4),
+    GGUF_FLOAT32: ("<f", 4), GGUF_BOOL: ("<?", 1),
+    GGUF_UINT64: ("<Q", 8), GGUF_INT64: ("<q", 8),
+    GGUF_FLOAT64: ("<d", 8),
+}
+
+SPLIT_RE = re.compile(r"^(?P<stem>.*)-(?P<idx>\d{5})-of-(?P<total>\d{5})\.gguf$")
+
+# llama_token_type ids as written in tokenizer.ggml.token_type.
+TT_UNDEFINED, TT_NORMAL, TT_UNKNOWN, TT_CONTROL = 0, 1, 2, 3
+TT_USER_DEFINED, TT_UNUSED, TT_BYTE = 4, 5, 6
+
+# The r623 planner's script classifier (src/llama-mtp-vocab-plan.h).
+def is_cjk(cp: int) -> bool:
+    return ((0x3000 <= cp <= 0x303F) or (0x3400 <= cp <= 0x4DBF) or
+            (0x4E00 <= cp <= 0x9FFF) or (0xF900 <= cp <= 0xFAFF) or
+            (0xFF00 <= cp <= 0xFFEF) or (0x20000 <= cp <= 0x2CEAF) or
+            (0x2CEB0 <= cp <= 0x2EBEF) or (0x30000 <= cp <= 0x3134F))
+
+
+def is_latin_or_ascii(cp: int) -> bool:
+    return cp <= 0x024F or (0x2000 <= cp <= 0x206F)
+
+
+def classify_piece_bytes(piece: bytes) -> str:
+    """LLAMA_MTP_SCRIPT_* of a decoded UTF-8 piece: ascii / cjk / other."""
+    if not piece:
+        return "other"
+    try:
+        text = piece.decode("utf-8", "strict")
+    except UnicodeDecodeError:
+        return "other"
+    if not text:
+        return "other"
+    has_cjk = False
+    has_other = False
+    for ch in text:
+        cp = ord(ch)
+        if is_cjk(cp):
+            has_cjk = True
+        elif not is_latin_or_ascii(cp):
+            has_other = True
+    if has_cjk:
+        return "cjk"
+    if has_other:
+        return "other"
+    return "ascii"
+
+
+# --- GPT-2 byte-level mapping (src/unicode.cpp unicode_byte_to_utf8_map) -------
+
+def _build_byte_maps():
+    cpt2byte = {}
+    for ch in range(0x21, 0x7F):
+        cpt2byte[ch] = ch
+    for ch in range(0xA1, 0xAD):
+        cpt2byte[ch] = ch
+    for ch in range(0xAE, 0x100):
+        cpt2byte[ch] = ch
+    n = 0
+    for ch in range(256):
+        if ch not in cpt2byte:
+            cpt2byte[256 + n] = ch
+            n += 1
+    byte2cpt = {v: k for k, v in cpt2byte.items()}
+    return cpt2byte, byte2cpt
+
+
+_CPT_TO_BYTE, _BYTE_TO_CPT = _build_byte_maps()
+
+
+def gpt2_decode_text(raw: bytes) -> bytes:
+    """llama_decode_text(): GPT-2 byte-level unicode -> raw bytes."""
+    try:
+        text = raw.decode("utf-8", "strict")
+    except UnicodeDecodeError:
+        text = raw.decode("utf-8", "replace")
+    out = bytearray()
+    for ch in text:
+        cp = ord(ch)
+        b = _CPT_TO_BYTE.get(cp)
+        if b is not None:
+            out.append(b)
+        else:
+            utf8 = ch.encode("utf-8")
+            out += b"[UNK_BYTE_0x" + b"".join(b"%02x" % x for x in utf8) + raw + b"]"
+    return bytes(out)
+
+
+_ESCAPE_WS_PRES = {"gemma4", "granite-embed-multi-311m", "mmbert", "sarvam-moe", "domyn-small"}
+_BPE_MODELS = {"gpt2", "gemma4", "hybriddna", "whitespace"}
+_SPM_MODELS = {"llama", "t5", "mamba", "baichuan", "starcoder", "refact", "bert", "nomic-bert", "jina-v1", "jina-v2"}
+
+
+def decode_token_piece(raw: bytes, ttype: int, tok_model: str, tok_pre: str):
+    """Approximate llama_vocab::token_to_piece(..., special=true) for the
+    token classes the planner reads.  Returns bytes, or None when the
+    tokenizer model is one this analyser cannot decode faithfully."""
+    if ttype == TT_BYTE:
+        m = re.fullmatch(rb"<0x([0-9a-fA-F]{2})>", raw)
+        if m:
+            return bytes([int(m.group(1), 16)])
+        return b"\x00"  # token_to_byte's fallback is not parsed here
+    if tok_model in _BPE_MODELS:
+        # llama_vocab.cpp forces tokenizer_pre = "gemma4" for tokenizer.ggml.model == "gemma4"
+        # (and that pre-type sets escape_whitespaces), even when the GGUF omits the pre key.
+        if tok_model == "gemma4" or tok_pre in _ESCAPE_WS_PRES:
+            try:
+                return raw.decode("utf-8", "strict").replace("\u2581", " ").encode("utf-8")
+            except UnicodeDecodeError:
+                return raw
+        return gpt2_decode_text(raw)
+    if tok_model in _SPM_MODELS:
+        try:
+            return raw.decode("utf-8", "strict").replace("\u2581", " ").encode("utf-8")
+        except UnicodeDecodeError:
+            return raw
+    return None
+
+
+def row_size(ttype: int, ne0: int):
+    if ttype not in TYPES:
+        return None
+    _, blck, tsize = TYPES[ttype]
+    if blck <= 0 or ne0 <= 0 or ne0 % blck != 0:
+        return None
+    return tsize * (ne0 // blck)
+
+
+# --- GGUF parser -----------------------------------------------------------------
+
+class ParseError(Exception):
+    pass
+
+
+class _Cursor:
+    """Read-only cursor over an mmap view."""
+
+    __slots__ = ("view", "pos", "size")
+
+    def __init__(self, view):
+        self.view = view
+        self.pos = 0
+        self.size = len(view)
+
+    def read(self, n: int) -> bytes:
+        if n < 0 or self.pos + n > self.size:
+            raise ParseError("unexpected end of file at byte %d (wanted %d)" % (self.pos, n))
+        b = self.view[self.pos:self.pos + n]
+        self.pos += n
+        return b
+
+    def skip(self, n: int):
+        if n < 0 or self.pos + n > self.size:
+            raise ParseError("unexpected end of file at byte %d (skip %d)" % (self.pos, n))
+        self.pos += n
+
+    def u32(self) -> int:
+        return struct.unpack("<I", self.read(4))[0]
+
+    def u64(self) -> int:
+        return struct.unpack("<Q", self.read(8))[0]
+
+    def string(self) -> bytes:
+        n = self.u64()
+        if n > 1 << 30:
+            raise ParseError("string length %d is unreasonable" % n)
+        return self.read(n)
+
+    def skip_string(self):
+        n = self.u64()
+        if n > 1 << 30:
+            raise ParseError("string length %d is unreasonable" % n)
+        self.skip(n)
+
+
+_WANTED_ARRAYS = {
+    "tokenizer.ggml.tokens",
+    "tokenizer.ggml.merges",
+    "tokenizer.ggml.token_type",
+}
+
+
+def _read_value(c: _Cursor, vtype: int, key: str):
+    if vtype in _FIXED:
+        fmt, size = _FIXED[vtype]
+        return struct.unpack(fmt, c.read(size))[0]
+    if vtype == GGUF_STRING:
+        return c.string()
+    if vtype == GGUF_ARRAY:
+        elem_type = c.u32()
+        n = c.u64()
+        if elem_type in _FIXED:
+            if key in _WANTED_ARRAYS:
+                fmt, size = _FIXED[elem_type]
+                if n > 1 << 28:
+                    raise ParseError("array %s length %d is unreasonable" % (key, n))
+                out = []
+                for _ in range(n):
+                    out.append(struct.unpack(fmt, c.read(size))[0])
+                return out
+            _, size = _FIXED[elem_type]
+            c.skip(n * size)
+            return None
+        if elem_type == GGUF_STRING:
+            if key in _WANTED_ARRAYS and key != "tokenizer.ggml.token_type":
+                if n > 1 << 26:
+                    raise ParseError("array %s length %d is unreasonable" % (key, n))
+                return [c.string() for _ in range(n)]
+            for _ in range(n):
+                c.skip_string()
+            return None
+        # array of arrays or other odd type: recursive skip
+        for _ in range(n):
+            _read_value(c, elem_type, "")
+        return None
+    raise ParseError("unknown GGUF value type %d for key %s" % (vtype, key))
+
+
+def parse_gguf_file(path: str) -> dict:
+    size = os.path.getsize(path)
+    if size == 0:
+        raise ParseError("empty file")
+    with open(path, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as view:
+        c = _Cursor(view)
+        if c.read(4) != GGUF_MAGIC:
+            raise ParseError("not a GGUF file: bad magic")
+        version = c.u32()
+        if version not in (2, 3):
+            raise ParseError("unsupported GGUF version %d (llama.cpp supports 2 and 3)" % version)
+        n_tensors = c.u64()
+        n_keys = c.u64()
+        if n_keys > size or n_tensors > size:
+            raise ParseError("header claims %d keys and %d tensors, more than the file can hold" %
+                             (n_keys, n_tensors))
+        meta = {}
+        for _ in range(n_keys):
+            key = c.string().decode("utf-8", "replace")
+            vtype = c.u32()
+            val = _read_value(c, vtype, key)
+            if val is not None:
+                meta[key] = val
+        tensors = []
+        for _ in range(n_tensors):
+            name = c.string().decode("utf-8", "replace")
+            nd = c.u32()
+            if nd > 8:
+                raise ParseError("tensor '%s' claims %d dimensions" % (name, nd))
+            dims = [c.u64() for _ in range(nd)]
+            ttype = c.u32()
+            offset = c.u64()
+            tensors.append({"name": name, "dims": dims, "type": ttype, "offset": offset})
+        info_end = c.pos
+        alignment = int(meta.get("general.alignment", 32) or 32)
+        if alignment <= 0 or (alignment & (alignment - 1)):
+            alignment = 32
+        data_start = ((info_end + alignment - 1) // alignment * alignment) if tensors else info_end
+        return {
+            "path": path,
+            "size": size,
+            "version": version,
+            "meta": meta,
+            "tensors": tensors,
+            "info_end": info_end,
+            "alignment": alignment,
+            "data_start": data_start,
+        }
+
+
+def discover_shards(path: str) -> tuple[list[str], list[str]]:
+    """Return (shards, warnings).  A split member expands to every sibling
+    shard present in its directory."""
+    base = os.path.basename(path)
+    m = SPLIT_RE.match(base)
+    if not m:
+        return [path], []
+    stem = m.group("stem")
+    total = int(m.group("total"))
+    dirn = os.path.dirname(os.path.abspath(path))
+    shards = []
+    warnings = []
+    for i in range(1, total + 1):
+        p = os.path.join(dirn, "%s-%05d-of-%05d.gguf" % (stem, i, total))
+        if os.path.isfile(p):
+            shards.append(p)
+        else:
+            warnings.append("split shard %d of %d is missing (%s); tensor data in it cannot be read" %
+                            (i, total, os.path.basename(p)))
+    return shards, warnings
+
+
+def load_model(path: str) -> dict:
+    shards, warnings = discover_shards(path)
+    parsed = []
+    for p in shards:
+        parsed.append(parse_gguf_file(p))
+    if not parsed:
+        raise ParseError("no GGUF shards found")
+    # metadata: prefer a shard that carries the tokenizer token table
+    meta = {}
+    meta_source = parsed[0]["path"]
+    for p in parsed:
+        if "tokenizer.ggml.tokens" in p["meta"]:
+            meta = p["meta"]
+            meta_source = p["path"]
+            break
+    else:
+        meta = parsed[0]["meta"]
+    tensors = {}
+    for p in parsed:
+        for t in p["tensors"]:
+            key = t["name"]
+            if key in tensors:
+                warnings.append("tensor '%s' appears in more than one shard; using the first" % key)
+                continue
+            entry = dict(t)
+            entry["shard"] = p["path"]
+            entry["data_start"] = p["data_start"]
+            entry["shard_size"] = p["size"]
+            tensors[key] = entry
+    return {"path": path, "shards": parsed, "meta": meta, "meta_source": meta_source,
+            "tensors": tensors, "warnings": warnings}
+
+
+# --- tokenizer + planner ---------------------------------------------------------
+
+CATS = ("special", "byte", "unused", "ascii", "cjk", "other")
+SCRIPT_CATS = ("ascii", "cjk", "other")
+
+
+def build_tokenizer(model: dict) -> dict:
+    meta = model["meta"]
+    info = {"ok": False, "reasons": [], "warnings": []}
+    tokens = meta.get("tokenizer.ggml.tokens")
+    if not isinstance(tokens, list) or not all(isinstance(t, (bytes, bytearray)) for t in tokens):
+        info["reasons"].append("tokenizer.ggml.tokens is missing or not a string array")
+        return info
+    n_vocab = len(tokens)
+    tok_model = meta.get("tokenizer.ggml.model")
+    tok_model = tok_model.decode("utf-8", "replace") if isinstance(tok_model, (bytes, bytearray)) else ""
+    tok_pre = meta.get("tokenizer.ggml.pre")
+    tok_pre = tok_pre.decode("utf-8", "replace") if isinstance(tok_pre, (bytes, bytearray)) else ""
+    tok_type = meta.get("tokenizer.ggml.token_type")
+    merges = meta.get("tokenizer.ggml.merges")
+    info.update({
+        "n_vocab": n_vocab,
+        "tok_model": tok_model,
+        "tok_pre": tok_pre,
+        "tokens": tokens,
+        "token_type": tok_type if isinstance(tok_type, list) else None,
+        "merges": merges if isinstance(merges, list) else None,
+        "tokens_meta": tokens,
+    })
+    if not tok_model:
+        info["reasons"].append("tokenizer.ggml.model is missing")
+        return info
+    if tok_type is None:
+        info["reasons"].append("tokenizer.ggml.token_type is missing; the r623 planner's "
+                               "control/byte/unused attributes cannot be reproduced exactly")
+        return info
+    if len(tok_type) < n_vocab:
+        info["reasons"].append("tokenizer.ggml.token_type has %d entries for %d tokens" %
+                               (len(tok_type), n_vocab))
+        return info
+    if tok_model not in _BPE_MODELS and tok_model not in _SPM_MODELS:
+        info["reasons"].append("tokenizer model '%s' is not one this analyser decodes" % tok_model)
+        return info
+
+    cat_lists = {c: [] for c in CATS}
+    categories = [None] * n_vocab
+    for t in range(n_vocab):
+        tt = int(tok_type[t])
+        raw = tokens[t]
+        if tt in (TT_CONTROL, TT_USER_DEFINED):
+            cat = "special"
+        elif tt == TT_UNUSED:
+            cat = "unused"
+        else:
+            piece = decode_token_piece(raw, tt, tok_model, tok_pre)
+            if piece is None:
+                info["reasons"].append("cannot decode token %d with tokenizer model '%s'" % (t, tok_model))
+                return info
+            if tt == TT_BYTE or len(piece) == 1:
+                cat = "byte"
+            elif len(piece) == 0:
+                cat = "other"
+            else:
+                cat = classify_piece_bytes(piece)
+        categories[t] = cat
+        cat_lists[cat].append(t)
+    info.update({"categories": categories, "cat_lists": cat_lists,
+                 "totals": {c: len(cat_lists[c]) for c in CATS}})
+
+    # token_to_id: llama.cpp fills it in id order, so the LAST duplicate wins.
+    token_to_id = {}
+    for i, raw in enumerate(tokens):
+        token_to_id[bytes(raw)] = i
+    info["token_to_id"] = token_to_id
+
+    # Global merge-order guard (mtp_draft_vocab_ids_follow_merge_order).
+    info["merge_guard"] = merge_order_guard(info)
+    info["ranks"] = None
+    info["rank_error"] = None
+    if tok_model in _BPE_MODELS and isinstance(merges, list) and merges:
+        ranks, why = build_merge_ranks(info)
+        if why:
+            info["rank_error"] = why
+        else:
+            info["ranks"] = ranks
+    info["ok"] = True
+    return info
+
+
+def build_merge_ranks(tok: dict):
+    """Mirror mtp_draft_vocab_ids_ranks_monotonic's rank table: each valid
+    merge-produced token gets rank = next_rank++ (first occurrence wins)."""
+    if tok["tok_model"] not in _BPE_MODELS:
+        return None, "the tokenizer is not BPE"
+    merges = tok.get("merges")
+    if not isinstance(merges, list):
+        return None, "the file carries no tokenizer.ggml.merges array"
+    n_vocab = tok["n_vocab"]
+    if len(merges) < n_vocab // 2:
+        return None, "the tokenizer has only %d merges for %d tokens" % (len(merges), n_vocab)
+    token_to_id = tok["token_to_id"]
+    rank = [-1] * n_vocab
+    next_rank = 0
+    for m in merges:
+        sp = bytes(m).find(b" ")
+        if sp < 0:
+            continue
+        word = bytes(m)[:sp] + bytes(m)[sp + 1:]
+        tid = token_to_id.get(word)
+        if tid is None or tid < 0 or tid >= n_vocab or rank[tid] >= 0:
+            continue
+        rank[tid] = next_rank
+        next_rank += 1
+    return rank, None
+
+
+def merge_order_guard(tok: dict) -> dict:
+    res = {"pass": False, "why": "", "merges": 0, "n_first": 0, "n_out_of_order": 0,
+           "n_vocab": tok.get("n_vocab", 0)}
+    if tok["tok_model"] not in _BPE_MODELS:
+        res["why"] = "the tokenizer is not BPE"
+        return res
+    merges = tok.get("merges")
+    if not isinstance(merges, list):
+        res["why"] = "the file carries no tokenizer.ggml.merges array"
+        return res
+    n_vocab = tok["n_vocab"]
+    res["merges"] = len(merges)
+    if len(merges) < n_vocab // 2:
+        res["why"] = "the tokenizer has only %d merges for %d tokens" % (len(merges), n_vocab)
+        return res
+    token_to_id = tok["token_to_id"]
+    seen = bytearray(n_vocab)
+    prev = -1
+    n_first = 0
+    n_ooo = 0
+    for m in merges:
+        sp = bytes(m).find(b" ")
+        if sp < 0:
+            continue
+        word = bytes(m)[:sp] + bytes(m)[sp + 1:]
+        tid = token_to_id.get(word)
+        if tid is None or tid < 0 or tid >= n_vocab or seen[tid]:
+            continue
+        seen[tid] = 1
+        n_first += 1
+        if prev >= 0 and tid < prev:
+            n_ooo += 1
+        prev = tid
+    res["n_first"] = n_first
+    res["n_out_of_order"] = n_ooo
+    if n_first < n_vocab // 2 or n_ooo > n_first // 100:
+        res["why"] = ("token ids do not follow BPE merge order (%d of %d merge-produced tokens out of order)" %
+                      (n_ooo, n_first))
+        return res
+    res["pass"] = True
+    res["why"] = "ids follow BPE merge order"
+    return res
+
+
+def ids_ranks_monotonic(tok: dict, ids: list[int]) -> tuple[bool, str, dict]:
+    ranks = tok.get("ranks")
+    if ranks is None:
+        return False, tok.get("rank_error") or "no merge ranks", {}
+    n_vocab = tok["n_vocab"]
+    prev = -1
+    n_cmp = 0
+    n_inv = 0
+    for tid in ids:
+        if tid < 0 or tid >= n_vocab:
+            return False, "a mapped id (%d) is outside the vocabulary" % tid, {}
+        r = ranks[tid]
+        if r < 0:
+            continue
+        n_cmp += 1
+        if prev >= 0 and r < prev:
+            n_inv += 1
+        prev = r
+    stats = {"n_cmp": n_cmp, "n_inv": n_inv, "n_ids": len(ids)}
+    if n_cmp < len(ids) // 2 or n_inv > n_cmp // 100:
+        return False, ("the mapped ids do not follow BPE merge order (%d of %d out of order)" %
+                       (n_inv, n_cmp)), stats
+    return True, "", stats
+
+
+def _legacy_counts(tok: dict, n_keep: int) -> dict:
+    n_vocab = tok["n_vocab"]
+    lists = tok["cat_lists"]
+    totals = tok["totals"]
+    if n_keep >= n_vocab:
+        counts = {c: totals[c] for c in CATS}
+        return {"counts": counts, "n_sel": n_vocab, "used": "all"}
+    counts = {}
+    for c in CATS:
+        if c == "unused":
+            counts[c] = bisect.bisect_left(lists[c], n_keep)
+        else:
+            counts[c] = bisect.bisect_left(lists[c], n_keep)
+    # special ids >= n_keep are appended on top of the prefix
+    special_above = len(lists["special"]) - bisect.bisect_left(lists["special"], n_keep)
+    counts["special"] += special_above
+    n_sel = n_keep + special_above
+    return {"counts": counts, "n_sel": n_sel, "used": "prefix"}
+
+
+def plan_counts(tok: dict, n_keep: int, balanced: bool, weights=(50, 45, 5)) -> dict:
+    """Exact counts of llama_mtp_vocab_build_plan without materialising ids."""
+    totals = tok["totals"]
+    if n_keep <= 0:
+        return {"counts": {c: 0 for c in CATS}, "n_sel": 0, "used": "empty"}
+    if n_keep >= tok["n_vocab"]:
+        return _legacy_counts(tok, n_keep)
+    w = [max(0, int(x)) for x in weights]
+    if (not balanced) or sum(w) <= 0:
+        return _legacy_counts(tok, n_keep)
+    if totals["cjk"] == 0:
+        r = _legacy_counts(tok, n_keep)
+        r["used"] = "prefix(no-cjk degrade)"
+        return r
+
+    budget = n_keep
+    n_special = min(totals["special"], budget)
+    budget -= n_special
+    n_byte = min(totals["byte"], budget)
+    budget -= n_byte
+    n_fixed = n_special + n_byte
+    sizes = [totals["ascii"], totals["cjk"], totals["other"]]
+    alloc = [0, 0, 0]
+    # water-filling, identical to llama_mtp_vocab_build_plan
+    while budget > 0:
+        w_sum = 0
+        for b in range(3):
+            if w[b] > 0 and alloc[b] < sizes[b]:
+                w_sum += w[b]
+        if w_sum <= 0:
+            break
+        given = 0
+        for b in range(3):
+            if w[b] <= 0 or alloc[b] >= sizes[b]:
+                continue
+            share = (budget * w[b]) // w_sum
+            avail = sizes[b] - alloc[b]
+            take = min(avail, max(0, share))
+            alloc[b] += take
+            given += take
+        if given == 0:
+            for b in range(3):
+                if budget > 0 and w[b] > 0 and alloc[b] < sizes[b]:
+                    alloc[b] += 1
+                    budget -= 1
+                    given += 1
+            continue
+        budget -= given
+    counts = {
+        "special": n_special,
+        "byte": n_byte,
+        "unused": 0,
+        "ascii": alloc[0],
+        "cjk": alloc[1],
+        "other": alloc[2],
+    }
+    n_sel = n_fixed + alloc[0] + alloc[1] + alloc[2]
+    return {"counts": counts, "n_sel": n_sel, "used": "balanced", "n_fixed": n_fixed}
+
+
+# --- head / d2t analysis ---------------------------------------------------------
+
+SUPPORTED_ARCHS = {"qwen35", "qwen35moe", "qwen4exp", "gemma4", "gemma4-assistant"}
+
+# Coverage floors used by the recommendation policy.  Calibrated to the
+# recorded r623/r464 measurements on the 248320-token Qwen tokenizer:
+#   N=98304 balanced -> ascii 35.0%, cjk 79.4%  (prose OOV 5.1%, zh 0/52)
+#   N=65536 balanced -> ascii 23.3%, cjk 52.8%  (prose last-64 8/64 = 12.5%,
+#                                                fallback trips; r623 note)
+ASCII_FLOOR = 0.30
+CJK_FLOOR = 0.75
+OTHER_ONLY_FLOOR = 0.75
+
+
+def _mib(nbytes: float) -> float:
+    return nbytes / 1048576.0
+
+
+def analyse_head(model: dict, tok_info: dict | None) -> dict:
+    meta = model["meta"]
+    tensors = model["tensors"]
+    arch_b = meta.get("general.architecture")
+    arch = arch_b.decode("utf-8", "replace") if isinstance(arch_b, (bytes, bytearray)) else ""
+    out = {
+        "arch": arch,
+        "supported_arch": arch in SUPPORTED_ARCHS,
+        "warnings": [],
+        "unknown": [],
+        "head": None,
+        "d2t": None,
+        "shared_head_head": [],
+        "nextn_layers": 0,
+        "has_nextn_tensors": False,
+    }
+    key_nl = "%s.nextn_predict_layers" % arch
+    nl = meta.get(key_nl)
+    if isinstance(nl, int):
+        out["nextn_layers"] = nl
+    out["shared_head_head"] = sorted(n for n in tensors
+                                     if n.endswith(".nextn.shared_head_head.weight"))
+    out["has_nextn_tensors"] = any(".nextn." in n for n in tensors)
+
+    # Which LM head does the MTP graph score with?  qwen35/qwen35moe/qwen4exp:
+    # output.weight if present else tied token_embd.weight; gemma4-assistant:
+    # its own tied token_embd.weight (llama_model_gemma4_assistant::load_arch_tensors).
+    if arch == "gemma4-assistant":
+        head_name = "token_embd.weight" if "token_embd.weight" in tensors else None
+        head_role = "tied token embedding (gemma4-assistant)"
+    else:
+        if "output.weight" in tensors:
+            head_name = "output.weight"
+            head_role = "output.weight"
+        elif "token_embd.weight" in tensors:
+            head_name = "token_embd.weight"
+            head_role = "tied token_embd.weight (no output.weight)"
+        else:
+            head_name = None
+            head_role = ""
+    if head_name is None:
+        out["unknown"].append("no LM head tensor (output.weight / token_embd.weight) found")
+        out["arch"] = arch
+        return out
+    t = tensors[head_name]
+    dims = t["dims"]
+    if len(dims) < 2 or dims[0] <= 0 or dims[1] <= 0:
+        out["unknown"].append("LM head tensor '%s' has unexpected shape %s" % (head_name, dims))
+        return out
+    ne0, rows = int(dims[0]), int(dims[1])
+    tname = TYPES.get(t["type"], ("type_id_%d" % t["type"], 0, 0))[0]
+    row_bytes = row_size(t["type"], ne0)
+    head = {
+        "name": head_name,
+        "role": head_role,
+        "dims": [int(d) for d in dims],
+        "n_embd": ne0,
+        "rows": rows,
+        "type_id": t["type"],
+        "type_name": tname,
+        "row_bytes": row_bytes,
+        "total_bytes": rows * row_bytes if row_bytes is not None else None,
+    }
+    out["head"] = head
+    if row_bytes is None:
+        out["unknown"].append("cannot size rows of LM head type %s (id %d) / width %d" %
+                              (tname, t["type"], ne0))
+
+    # d2t trim (upstream): head row i is draft token d2t[i]; the loader sets
+    # n_vocab_out = d2t->ne[0] so output runs rows == d2t rows.
+    d2t_entry = tensors.get("d2t")
+    if d2t_entry is not None:
+        ddims = d2t_entry["dims"]
+        d2t_rows = int(ddims[0]) if ddims else 0
+        d2t_info = {
+            "present": True,
+            "rows": d2t_rows,
+            "output_rows": rows,
+            "trimmed": bool(rows == d2t_rows and rows < (tok_info or {}).get("n_vocab", rows)),
+            "type_id": d2t_entry["type"],
+            "mapped": None,
+            "error": None,
+        }
+        if d2t_entry["type"] != 27:
+            d2t_info["error"] = "d2t tensor is not I64 (type id %s)" % d2t_entry["type"]
+        elif d2t_rows <= 0 or d2t_rows > 1 << 26:
+            d2t_info["error"] = "d2t tensor has an unreasonable row count %d" % d2t_rows
+        else:
+            start = d2t_entry["data_start"] + d2t_entry["offset"]
+            nbytes = d2t_rows * 8
+            if start + nbytes > d2t_entry["shard_size"]:
+                d2t_info["error"] = "d2t data range [%d,%d) is past the end of its shard" % (
+                    start, start + nbytes)
+            else:
+                with open(d2t_entry["shard"], "rb") as fh:
+                    fh.seek(start)
+                    raw = fh.read(nbytes)
+                if len(raw) != nbytes:
+                    d2t_info["error"] = "short read of the d2t tensor"
+                else:
+                    d2t_info["mapped"] = list(struct.unpack("<%dq" % d2t_rows, raw))
+        if not d2t_info["trimmed"] and d2t_info["error"] is None:
+            out["warnings"].append(
+                "d2t is present (%d rows) but the LM head has %d rows%s: the delivery's d2t_trimmed "
+                "arm requires d2t->ne[0] == output->ne[1] < n_vocab" %
+                (d2t_rows, rows, (" (vocab %d)" % tok_info["n_vocab"]) if tok_info else ""))
+        out["d2t"] = d2t_info
+    return out
+
+
+# --- candidate evaluation --------------------------------------------------------
+
+def _coverage(tok_info: dict, counts: dict) -> dict:
+    totals = tok_info["totals"]
+    cov = {}
+    for s in SCRIPT_CATS:
+        tot = totals[s]
+        got = counts.get(s, 0)
+        cov[s] = {"selected": got, "total": tot,
+                  "ratio": (got / tot) if tot > 0 else None}
+    cov["fixed"] = {"selected": counts.get("special", 0) + counts.get("byte", 0),
+                    "total": totals["special"] + totals["byte"]}
+    return cov
+
+
+def _risk_of(script: str, ratio):
+    if ratio is None:
+        return "n/a"
+    if script == "ascii":
+        if ratio >= 0.30:
+            return "LOW"
+        if ratio >= 0.25:
+            return "ELEVATED"
+        return "HIGH"
+    if script == "cjk":
+        if ratio >= 0.75:
+            return "LOW"
+        if ratio >= 0.55:
+            return "ELEVATED"
+        return "HIGH"
+    # other (kana, Hangul, Cyrillic, ...): the balanced planner deliberately
+    # gives this bucket 5 % -- r623 measured >39 % prompt OOV in both arms.
+    if ratio >= 0.75:
+        return "LOW"
+    if ratio >= 0.40:
+        return "ELEVATED"
+    return "HIGH"
+
+
+def _covers_ok(tok_info: dict, cov: dict, mode: str) -> tuple[bool, str]:
+    totals = tok_info["totals"]
+    have_primary = totals["ascii"] > 0 or totals["cjk"] > 0
+    reasons = []
+    ok = True
+    if totals["ascii"] > 0:
+        r = cov["ascii"]["ratio"]
+        if r is None or r < ASCII_FLOOR:
+            ok = False
+            reasons.append("ascii %.1f%% < %.0f%%" % ((r or 0) * 100, ASCII_FLOOR * 100))
+    if totals["cjk"] > 0 and mode == "balanced":
+        r = cov["cjk"]["ratio"]
+        if r is None or r < CJK_FLOOR:
+            ok = False
+            reasons.append("cjk %.1f%% < %.0f%%" % ((r or 0) * 100, CJK_FLOOR * 100))
+    if not have_primary and totals["other"] > 0:
+        r = cov["other"]["ratio"]
+        if r is None or r < OTHER_ONLY_FLOOR:
+            ok = False
+            reasons.append("other %.1f%% < %.0f%%" % ((r or 0) * 100, OTHER_ONLY_FLOOR * 100))
+    if not have_primary and totals["other"] == 0:
+        ok = False
+        reasons.append("no script bucket to cover")
+    return ok, "; ".join(reasons)
+
+
+def _target_candidates(effective_rows: int, explicit: list[int] | None) -> list[int]:
+    if explicit:
+        vals = sorted(set(int(x) for x in explicit if int(x) > 0))
+        return vals
+    if effective_rows <= 1:
+        return []
+    if effective_rows > 65536:
+        step = 8192
+    else:
+        step = max(1, effective_rows // 32)
+    vals = []
+    n = step
+    while n < effective_rows and len(vals) < 64:
+        vals.append(n)
+        n += step
+    return vals
+
+
+def evaluate_candidates(tok_info: dict, head_info: dict, mode: str, devices,
+                        override: list[int] | None, targets: list[int] | None = None) -> dict:
+    head = head_info["head"]
+    row_bytes = head["row_bytes"]
+    d2t = head_info.get("d2t")
+    d2t_trimmed = bool(d2t and d2t.get("trimmed"))
+    effective_rows = d2t["rows"] if d2t_trimmed else head["rows"]
+    targets_set = set(int(x) for x in (targets or []) if int(x) > 0)
+    # The candidates are generated against the head the graph scores with.
+    if override:
+        cand_vals = sorted(set(int(x) for x in override if int(x) > 0))
+    else:
+        cand_vals = _target_candidates(effective_rows, None)
+    for tv in sorted(targets_set):
+        if tv not in cand_vals:
+            cand_vals.append(tv)
+    cand_vals = sorted(cand_vals)
+    results = []
+    for n_keep in cand_vals:
+        entry = {"n_keep": n_keep, "target": n_keep in targets_set}
+        if d2t_trimmed:
+            mapped = d2t.get("mapped")
+            if mapped is None:
+                entry["error"] = d2t.get("error") or "d2t mapped ids unreadable"
+                entry["n_sel"] = n_keep
+                entry["counts"] = None
+                entry["coverage"] = None
+                entry["monotonic_ok"] = None
+                entry["monotonic_why"] = "d2t mapped ids unknown"
+                entry["used"] = "d2t"
+            else:
+                sel_ids = mapped[:n_keep]
+                counts = {c: 0 for c in CATS}
+                categories = tok_info["categories"] if tok_info and tok_info.get("ok") else None
+                out_of_vocab = 0
+                for tid in sel_ids:
+                    if categories is None:
+                        break
+                    if 0 <= tid < len(categories):
+                        counts[categories[tid]] += 1
+                    else:
+                        out_of_vocab += 1
+                entry["counts"] = counts if categories is not None else None
+                entry["n_sel"] = len(sel_ids)
+                entry["used"] = "d2t"
+                if categories is not None:
+                    entry["coverage"] = _coverage(tok_info, counts)
+                else:
+                    entry["coverage"] = None
+                mono_ok, mono_why, mono_stats = ids_ranks_monotonic(tok_info, sel_ids) if tok_info and tok_info.get("ok") else (False, "tokenizer analysis unavailable", {})
+                entry["monotonic_ok"] = mono_ok
+                entry["monotonic_why"] = mono_why
+                entry["monotonic_stats"] = mono_stats
+                entry["out_of_vocab"] = out_of_vocab
+        else:
+            plan = plan_counts(tok_info, n_keep, balanced=(mode == "balanced"))
+            entry["counts"] = plan["counts"]
+            entry["n_sel"] = plan["n_sel"]
+            entry["used"] = plan["used"]
+            entry["coverage"] = _coverage(tok_info, plan["counts"])
+            entry["monotonic_ok"] = None
+            entry["monotonic_why"] = ""
+        # coverage floors / risk
+        if entry["coverage"] is not None:
+            covers_ok, covers_why = _covers_ok(tok_info, entry["coverage"], mode)
+            entry["covers_ok"] = covers_ok
+            entry["covers_why"] = covers_why
+            entry["risk"] = {s: _risk_of(s, entry["coverage"][s]["ratio"]) for s in SCRIPT_CATS}
+            # overall risk over scripts the user may prompt in; other-script is
+            # reported separately because the r464 fallback is its designed path.
+            primary = [s for s in ("ascii", "cjk") if tok_info["totals"][s] > 0]
+            if not primary:
+                primary = ["other"]
+            order = {"LOW": 0, "ELEVATED": 1, "HIGH": 2, "n/a": -1}
+            entry["primary_risk"] = max((entry["risk"][s] for s in primary),
+                                        key=lambda x: order[x])
+            entry["other_risk"] = entry["risk"]["other"]
+        else:
+            entry["covers_ok"] = False
+            entry["covers_why"] = "coverage unknown"
+            entry["risk"] = {}
+            entry["primary_risk"] = "n/a"
+            entry["other_risk"] = "n/a"
+        # bytes
+        n_sel = entry["n_sel"] if entry.get("n_sel") is not None else n_keep
+        if row_bytes is not None:
+            subset_bytes = n_sel * row_bytes
+            head_bytes = effective_rows * row_bytes
+            entry["subset_bytes"] = subset_bytes
+            entry["subset_mib"] = _mib(subset_bytes)
+            entry["head_bytes"] = head_bytes
+            entry["head_mib"] = _mib(head_bytes)
+            if devices is not None:
+                share = head_bytes / devices
+                entry["head_share_mib"] = _mib(share)
+                entry["saved_mib"] = _mib(share - subset_bytes)
+                entry["saved_pct"] = ((share - subset_bytes) / share * 100.0) if share > 0 else None
+            else:
+                entry["head_share_mib"] = None
+                entry["saved_mib"] = None
+                entry["saved_pct"] = None
+            # largest device count that still satisfies the width rule on N
+            # and on the effective selected rows (N*n_dev < rows is the
+            # documented rule; n_sel*n_dev < rows is the conservative check).
+            max_dev_by_n = (effective_rows - 1) // n_keep if n_keep > 0 else 0
+            max_dev_by_sel = (effective_rows - 1) // n_sel if n_sel > 0 else 0
+            entry["max_devices"] = max(0, min(max_dev_by_n, max_dev_by_sel))
+        else:
+            entry["subset_bytes"] = None
+            entry["subset_mib"] = None
+            entry["head_bytes"] = None
+            entry["head_mib"] = None
+            entry["head_share_mib"] = None
+            entry["saved_mib"] = None
+            entry["saved_pct"] = None
+            entry["max_devices"] = None
+        entry["rows_ok"] = (n_keep > 0 and n_keep < effective_rows and n_sel < effective_rows)
+        if devices is not None:
+            entry["width_ok"] = bool(entry["rows_ok"] and
+                                     n_keep * devices < effective_rows and
+                                     n_sel * devices < effective_rows)
+        else:
+            entry["width_ok"] = None
+        results.append(entry)
+    return {
+        "head_rows_effective": effective_rows,
+        "d2t_trimmed": d2t_trimmed,
+        "candidates": results,
+        "mode": "d2t" if d2t_trimmed else ("balanced" if mode == "balanced" else "legacy"),
+    }
+
+
+def recommend(tok_info: dict, head_info: dict, eval_res: dict, devices, mode: str) -> dict:
+    rec = {
+        "verdict": "UNKNOWN",
+        "value": None,
+        "reason": "",
+        "selected": None,
+        "policy": {
+            "ascii_floor": ASCII_FLOOR,
+            "cjk_floor": CJK_FLOOR,
+            "other_only_floor": OTHER_ONLY_FLOOR,
+            "mode": eval_res["mode"],
+            "width_rule": "N * n_devices < head_rows (and n_sel * n_devices < head_rows, n_sel < head_rows)",
+        },
+    }
+    if devices is None:
+        rec["reason"] = "device count not supplied; pass --devices N (the subset head is mirrored per device)"
+        return rec
+    if not head_info.get("supported_arch"):
+        rec["verdict"] = "NO-SUBSET"
+        rec["reason"] = "--spec-draft-mtp-vocab is not supported for architecture '%s' (delivery ignores it)" % head_info.get("arch")
+        return rec
+    if head_info.get("arch") in ("gemma4", "gemma4-assistant"):
+        rec["verdict"] = "NO-SUBSET"
+        rec["reason"] = ("gemma4 MTP head: recorded cuts below ~245760 halve draft acceptance and the only "
+                         "lossless cut (245760) saves nothing (archive/work/spec-draft-mtp-vocab/README.md §3.3); "
+                         "pass an explicit N to override")
+        return rec
+    if head_info.get("shared_head_head"):
+        rec["verdict"] = "NO-SUBSET"
+        rec["reason"] = ("the MTP block carries its own %s; the delivery declines a subset built from the "
+                         "model head (INVARIANTS.md r447 item 4)" % ", ".join(head_info["shared_head_head"]))
+        return rec
+    if not (head_info.get("nextn_layers", 0) > 0 or head_info.get("has_nextn_tensors") or
+            head_info.get("arch") == "gemma4-assistant"):
+        rec["verdict"] = "NO-SUBSET"
+        rec["reason"] = ("no embedded MTP nextn head found (nextn_predict_layers=%d); the subset applies to "
+                         "an MTP draft context" % head_info.get("nextn_layers", 0))
+        return rec
+    if not eval_res["d2t_trimmed"]:
+        guard = tok_info.get("merge_guard") or {}
+        if not guard.get("pass"):
+            rec["verdict"] = "NO-SUBSET"
+            rec["reason"] = "the runtime merge-order guard rejects this tokenizer: %s" % (guard.get("why") or "unknown")
+            return rec
+    feasible = []
+    for c in eval_res["candidates"]:
+        if not c.get("rows_ok"):
+            continue
+        if c.get("width_ok") is not True:
+            continue
+        if not c.get("covers_ok"):
+            continue
+        if eval_res["d2t_trimmed"] and c.get("monotonic_ok") is not True:
+            continue
+        feasible.append(c)
+    if feasible:
+        chosen = min(feasible, key=lambda c: c["n_keep"])
+        rec["verdict"] = "RECOMMEND"
+        rec["value"] = chosen["n_keep"]
+        rec["selected"] = chosen
+        rec["reason"] = ("smallest feasible N clearing the script-coverage floors at %d device(s)" % devices)
+        return rec
+    # explain why not
+    feasible_width = [c for c in eval_res["candidates"] if c.get("rows_ok") and c.get("width_ok") is True]
+    if not feasible_width:
+        max_n = max((c["n_keep"] for c in eval_res["candidates"]
+                     if c.get("rows_ok") and c.get("n_keep", 0) * devices < eval_res["head_rows_effective"]),
+                    default=None)
+        rec["verdict"] = "NO-SUBSET"
+        rec["reason"] = ("no candidate satisfies the width rule (N * %d < %d rows) and row limits" %
+                         (devices, eval_res["head_rows_effective"]))
+        if max_n is not None:
+            rec["reason"] += "; largest width-feasible candidate in the grid: N=%d" % max_n
+        return rec
+    # no feasible candidate clears coverage floors
+    best = max(feasible_width, key=lambda c: (c.get("covers_ok", False), c["n_keep"]))
+    cov = best.get("coverage") or {}
+    parts = []
+    for s in SCRIPT_CATS:
+        if cov.get(s, {}).get("ratio") is not None:
+            parts.append("%s=%.1f%%" % (s, cov[s]["ratio"] * 100))
+    if eval_res["d2t_trimmed"] and best.get("monotonic_ok") is not True:
+        rec["verdict"] = "NO-SUBSET"
+        rec["reason"] = ("mapped ids fail the runtime merge-rank monotonic check (%s); an explicit N would be "
+                         "declined and the file's d2t trim used" % (best.get("monotonic_why") or "unknown"))
+        return rec
+    rec["verdict"] = "NO-SUBSET"
+    rec["reason"] = ("no width-feasible candidate clears the coverage floors at %d device(s): largest "
+                     "width-feasible N=%d has %s" % (devices, best["n_keep"], ", ".join(parts)))
+    return rec
+
+
+# --- rendering -------------------------------------------------------------------
+
+def build_report(args) -> tuple[dict, int]:
+    report = {"tool": "mtp-vocab-oracle", "path": os.path.abspath(args.model),
+              "verdict": "UNKNOWN", "exit": 3, "warnings": [], "unknown": []}
+    devices = args.devices
+    if devices is not None and devices < 1:
+        raise ValueError("--devices must be >= 1")
+    model = load_model(args.model)
+    report["warnings"] += model["warnings"]
+    report["shards"] = [os.path.abspath(p["path"]) for p in model["shards"]]
+    report["meta_source"] = os.path.abspath(model["meta_source"])
+    arch = model["meta"].get("general.architecture")
+    arch = arch.decode("utf-8", "replace") if isinstance(arch, (bytes, bytearray)) else ""
+    report["architecture"] = arch
+    report["device_count_requested"] = devices
+    report["mode_requested"] = args.mode
+
+    tok_info = build_tokenizer(model)
+    tok_out = None
+    if tok_info.get("ok"):
+        tok_out = {
+            "ok": True,
+            "n_vocab": tok_info["n_vocab"],
+            "model": tok_info["tok_model"],
+            "pre": tok_info["tok_pre"],
+            "totals": tok_info["totals"],
+            "merges": len(tok_info["merges"]) if isinstance(tok_info.get("merges"), list) else 0,
+            "merge_guard": tok_info["merge_guard"],
+        }
+    else:
+        tok_out = {"ok": False, "reasons": tok_info.get("reasons", [])}
+        report["unknown"] += tok_info.get("reasons", [])
+    report["tokenizer"] = tok_out
+
+    head_info = analyse_head(model, tok_info if tok_info.get("ok") else None)
+    report["supported_arch"] = head_info.get("supported_arch")
+    report["head"] = head_info.get("head")
+    report["d2t"] = head_info.get("d2t")
+    report["nextn_layers"] = head_info.get("nextn_layers")
+    report["has_nextn_tensors"] = head_info.get("has_nextn_tensors")
+    report["shared_head_head"] = head_info.get("shared_head_head")
+    report["warnings"] += head_info.get("warnings", [])
+    report["unknown"] += head_info.get("unknown", [])
+
+    d2t = head_info.get("d2t")
+    d2t_unknown = bool(d2t and d2t.get("trimmed") and d2t.get("mapped") is None)
+    if d2t_unknown:
+        report["unknown"].append("d2t mapped ids unreadable: %s" % (d2t.get("error") or "unknown"))
+
+    head_ok = bool(head_info.get("head") and head_info["head"].get("row_bytes") is not None)
+    tok_ok = bool(tok_info.get("ok"))
+    if report["unknown"]:
+        report["verdict"] = "UNKNOWN"
+        report["exit"] = 3
+        if tok_ok and head_ok and not d2t_unknown:
+            # tokenizer problem only: still show head facts, no candidates
+            pass
+        report["recommendation"] = {"verdict": "UNKNOWN",
+                                     "reason": "; ".join(report["unknown"])}
+        return report, 3
+    if not head_ok:
+        report["verdict"] = "UNKNOWN"
+        report["exit"] = 3
+        report["recommendation"] = {"verdict": "UNKNOWN", "reason": "LM head could not be sized"}
+        return report, 3
+
+    eval_res = evaluate_candidates(tok_info, head_info, args.mode, devices, args.candidates, args.target)
+    report["candidates"] = eval_res["candidates"]
+    report["head_rows_effective"] = eval_res["head_rows_effective"]
+    report["d2t_trimmed"] = eval_res["d2t_trimmed"]
+    report["mode_effective"] = eval_res["mode"]
+
+    # per-device head summary at the requested device count
+    head = head_info["head"]
+    row_bytes = head["row_bytes"]
+    if devices is not None:
+        share = head["rows"] * row_bytes / devices
+        report["head_summary"] = {
+            "rows": head["rows"],
+            "row_bytes": row_bytes,
+            "head_total_mib": _mib(head["rows"] * row_bytes),
+            "head_share_per_device_mib": _mib(share),
+            "devices": devices,
+        }
+    rec = recommend(tok_info, head_info, eval_res, devices, args.mode)
+    report["recommendation"] = rec
+    report["verdict"] = "ANALYSED"
+    report["exit"] = 0 if rec["verdict"] != "UNKNOWN" else 3
+    return report, report["exit"]
+
+
+def render_text(r: dict) -> str:
+    lines = []
+    lines.append("mtp-vocab-oracle -- %s" % r["path"])
+    lines.append("verdict: %s%s" % (r["verdict"], "" if r["exit"] == 0 else " (exit %d)" % r["exit"]))
+    lines.append("model: architecture=%s  shards=%d  meta_from=%s" %
+                 (r.get("architecture", "?"), len(r.get("shards", [])), r.get("meta_source", "?")))
+    for w in r.get("warnings", []):
+        lines.append("warning: %s" % w)
+    for u in r.get("unknown", []):
+        lines.append("unknown: %s" % u)
+    head = r.get("head")
+    if head:
+        lines.append("")
+        lines.append("LM head:")
+        lines.append("  tensor: %s (%s)" % (head["name"], head["role"]))
+        lines.append("  architecture: %s%s" % (r.get("architecture", "?"),
+                      "" if r.get("supported_arch") else "  [--spec-draft-mtp-vocab NOT supported]"))
+        lines.append("  shape: n_embd=%d rows=%d  quant=%s (type id %d)" %
+                     (head["n_embd"], head["rows"], head["type_name"], head["type_id"]))
+        if head.get("row_bytes") is not None:
+            lines.append("  bytes/row: %d  total head: %d bytes (%.2f MiB)" %
+                         (head["row_bytes"], head["total_bytes"], _mib(head["total_bytes"])))
+        else:
+            lines.append("  bytes/row: UNKNOWN (unknown quant type/width)")
+        lines.append("  MTP head: nextn_predict_layers=%s nextn_tensors=%s shared_head_head=%s" %
+                     (r.get("nextn_layers"), r.get("has_nextn_tensors"),
+                      ", ".join(r.get("shared_head_head") or []) or "none"))
+    else:
+        lines.append("LM head: UNKNOWN")
+    d2t = r.get("d2t")
+    if d2t:
+        lines.append("")
+        lines.append("d2t trim:")
+        lines.append("  d2t tensor: rows=%d  output rows=%d  trimmed=%s  type_id=%s" %
+                     (d2t["rows"], d2t["output_rows"], d2t["trimmed"], d2t["type_id"]))
+        if d2t.get("error"):
+            lines.append("  error: %s" % d2t["error"])
+        elif d2t.get("mapped") is not None:
+            mp = d2t["mapped"]
+            show = mp[:8]
+            tail = mp[-4:] if len(mp) > 8 else []
+            lines.append("  N is a DRAFT ROW COUNT on this file; row i maps to token id d2t[i]")
+            lines.append("  mapped ids (%d entries): first %s%s  (full list in --json; "
+                         "same as token-id prefix: %s)" %
+                         (len(mp), show, (" ... " + str(tail)) if tail else "",
+                          "NO" if mp != list(range(len(mp))) else "yes"))
+        elif d2t.get("trimmed"):
+            lines.append("  mapped ids: UNKNOWN")
+    tok = r.get("tokenizer")
+    if tok is not None:
+        lines.append("")
+        lines.append("Tokenizer:")
+        if not tok.get("ok"):
+            lines.append("  UNKNOWN: %s" % "; ".join(tok.get("reasons", [])))
+        else:
+            t = tok["totals"]
+            lines.append("  n_vocab=%d  model=%s  pre=%s  merges=%d" %
+                         (tok["n_vocab"], tok["model"], tok["pre"] or "-", tok["merges"]))
+            lines.append("  script buckets: ASCII/Latin=%d  cjk=%d  other=%d  fixed=%d "
+                         "(special=%d byte/single=%d)  unused=%d" %
+                         (t["ascii"], t["cjk"], t["other"], t["special"] + t["byte"],
+                          t["special"], t["byte"], t["unused"]))
+            g = tok["merge_guard"]
+            lines.append("  merge-order guard (untrimmed arm): %s -- %s (n_first=%d/%d, out_of_order=%d)" %
+                         ("PASS" if g["pass"] else "FAIL", g["why"],
+                          g["n_first"], g["n_vocab"], g["n_out_of_order"]))
+    else:
+        lines.append("Tokenizer: UNKNOWN")
+    if r.get("head_summary"):
+        hs = r["head_summary"]
+        lines.append("")
+        lines.append("Device count: %d (requested)" % hs["devices"])
+        lines.append("  width rule: subset pays when N * n_devices < head rows "
+                     "(and n_sel * n_devices < head rows)")
+        lines.append("  full head: %.2f MiB; per-device share if split: %.2f MiB/device" %
+                     (hs["head_total_mib"], hs["head_share_per_device_mib"]))
+    else:
+        lines.append("")
+        lines.append("Device count: UNKNOWN (no --devices given; the subset head is mirrored per device)")
+    if r.get("candidates"):
+        lines.append("")
+        lines.append("Coverage policy floors (calibrated r623/r464 on the 248320-token Qwen tokenizer):")
+        lines.append("  ascii >= %.0f%% (N=98304 balanced measured 35.0%% ascii, prose OOV 5.1%%; "
+                     "N=65536 23.3%%, prose last-64 12.5%% tripped fallback)" % (ASCII_FLOOR * 100))
+        lines.append("  cjk   >= %.0f%% balanced (N=98304 measured 79.4%%, Chinese OOV 0/52; "
+                     "N=65536 52.8%%)" % (CJK_FLOOR * 100))
+        lines.append("  other (kana/Hangul/Cyrillic) is deliberately 5% of the budget: fallback is its path")
+        lines.append("")
+        lines.append("Candidates (mode=%s):" % r.get("mode_effective"))
+        hdr = ("      N    rows   ascii%    cjk%  other%  risk(primary/other)  subset MiB/dev  "
+               "saved MiB/dev  width  merge  covers")
+        lines.append(hdr)
+        for c in r["candidates"]:
+            cov = c.get("coverage")
+            if cov:
+                def pct(s):
+                    rr = cov[s]["ratio"]
+                    return "%8.1f" % (rr * 100) if rr is not None else "     n/a"
+                ascii_s, cjk_s, other_s = pct("ascii"), pct("cjk"), pct("other")
+            else:
+                ascii_s = cjk_s = other_s = "     n/a"
+            if c.get("subset_mib") is not None:
+                sub_s = "%14.2f" % c["subset_mib"]
+            else:
+                sub_s = "%14s" % "UNKNOWN"
+            if c.get("saved_mib") is not None:
+                sav_s = "%13.2f" % c["saved_mib"]
+            else:
+                sav_s = "%13s" % "UNKNOWN"
+            width_s = "n/a" if c.get("width_ok") is None else ("PASS" if c["width_ok"] else "FAIL")
+            if c.get("monotonic_ok") is None:
+                merge_s = "-"
+            else:
+                merge_s = "PASS" if c["monotonic_ok"] else "FAIL"
+            covers_s = "PASS" if c.get("covers_ok") else "fail"
+            risk_s = "%s/%s" % (c.get("primary_risk", "?"), c.get("other_risk", "?"))
+            mark = "*" if c.get("target") else " "
+            lines.append("%s%6d %7d %s %s %s  %-20s %s %s %5s %6s  %s" %
+                         (mark, c["n_keep"], c.get("n_sel", c["n_keep"]),
+                          ascii_s, cjk_s, other_s, risk_s, sub_s, sav_s, width_s, merge_s, covers_s))
+            if c.get("error"):
+                lines.append("      error: %s" % c["error"])
+            if c.get("monotonic_ok") is False and c.get("monotonic_why"):
+                lines.append("      monotonic: %s" % c["monotonic_why"])
+        lines.append("  (* = --target entry; risk columns are coverage-calibrated proxies, "
+                     "not token-frequency measurements)")
+        lines.append("  candidate coverage counts with the selected rows' categories: "
+                     "printed in --json; the thresholds are the policy above")
+    rec = r.get("recommendation")
+    if rec:
+        lines.append("")
+        if rec.get("verdict") == "RECOMMEND":
+            sel = rec.get("selected") or {}
+            lines.append("Recommendation: --spec-draft-mtp-vocab %d  (%s)" %
+                         (rec["value"], rec.get("reason", "")))
+            if sel:
+                cov = sel.get("coverage") or {}
+                rs = []
+                for s in SCRIPT_CATS:
+                    if cov.get(s, {}).get("ratio") is not None:
+                        rs.append("%s=%d/%d (%.1f%%)" %
+                                  (s, cov[s]["selected"], cov[s]["total"], cov[s]["ratio"] * 100))
+                fixed = 0
+                if sel.get("counts"):
+                    fixed = sel["counts"].get("special", 0) + sel["counts"].get("byte", 0)
+                lines.append("  selection: N=%d cap -> %d rows selected (fixed=%d)  mode=%s" %
+                             (sel["n_keep"], sel.get("n_sel", sel["n_keep"]), fixed, sel.get("used", "?")))
+                lines.append("  coverage: %s" % "; ".join(rs))
+                if sel.get("subset_mib") is not None:
+                    lines.append("  memory: subset head %.2f MiB per device; full head split share %.2f MiB/device; "
+                                 "saved %.2f MiB/device (%s)" %
+                                 (sel["subset_mib"], sel.get("head_share_mib", 0.0) or 0.0,
+                                  sel.get("saved_mib", 0.0) or 0.0,
+                                  ("%.1f%%" % sel["saved_pct"]) if sel.get("saved_pct") is not None else "n/a"))
+                if r.get("d2t_trimmed"):
+                    lines.append("  d2t: N is a DRAFT ROW COUNT (rows 0..%d of the trimmed head), "
+                                 "not a token-id prefix" % (sel["n_keep"] - 1))
+                if sel.get("other_risk") == "HIGH":
+                    lines.append("  note: other-script prompts (kana/Hangul/Cyrillic) are expected to trip the "
+                                 "r464 per-request full-head fallback; that is the designed safety net")
+        else:
+            lines.append("Recommendation: %s -- %s" %
+                         (rec.get("verdict", "?"), rec.get("reason", "")))
+    return "\n".join(lines)
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(
+        prog="mtp-vocab-oracle",
+        description="Read-only analyser: derive --spec-draft-mtp-vocab N (auto) from a GGUF.",
+        add_help=True,
+    )
+    ap.add_argument("model", help="GGUF model path (a split member expands to its sibling shards)")
+    ap.add_argument("--devices", type=int, default=None,
+                    help="number of devices the draft context runs on (the subset head is mirrored per "
+                         "device; N * n_devices < head rows).  Omitted -> UNKNOWN device verdict.")
+    ap.add_argument("--mode", choices=("balanced", "legacy"), default="balanced",
+                    help="subset selector arm: balanced (delivery default, LLAMA_MTP_VOCAB_BALANCED=1) "
+                         "or legacy prefix (LLAMA_MTP_VOCAB_BALANCED=0)")
+    ap.add_argument("--candidates", default=None,
+                    help="comma-separated candidate N values (overrides the default grid; for tests)")
+    ap.add_argument("--target", action="append", type=int, default=[],
+                    help="explicit N to evaluate as well (repeatable; marked * in the table)")
+    ap.add_argument("--json", action="store_true", help="machine-readable output")
+    args = ap.parse_args(argv)
+    if not os.path.isfile(args.model):
+        sys.stderr.write("mtp-vocab-oracle: %s: not a file\n" % args.model)
+        return 2
+    explicit = None
+    if args.candidates is not None:
+        try:
+            explicit = [int(x.strip()) for x in args.candidates.split(",") if x.strip()]
+            if not explicit:
+                raise ValueError
+        except ValueError:
+            sys.stderr.write("mtp-vocab-oracle: --candidates must be comma-separated integers\n")
+            return 2
+    args.candidates = explicit
+    try:
+        report, code = build_report(args)
+    except (ParseError, OSError) as exc:
+        msg = "UNKNOWN: cannot parse %s: %s" % (args.model, exc) if isinstance(exc, ParseError) else str(exc)
+        if isinstance(exc, ParseError):
+            if args.json:
+                print(json.dumps({"tool": "mtp-vocab-oracle", "path": os.path.abspath(args.model),
+                                  "verdict": "UNKNOWN", "exit": 3, "error": str(exc)}, indent=2))
+            else:
+                print("mtp-vocab-oracle -- %s" % os.path.abspath(args.model))
+                print("verdict: UNKNOWN (exit 3)")
+                print(msg)
+            return 3
+        sys.stderr.write("mtp-vocab-oracle: %s\n" % exc)
+        return 2
+    except ValueError as exc:
+        sys.stderr.write("mtp-vocab-oracle: %s\n" % exc)
+        return 2
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        print(render_text(report))
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

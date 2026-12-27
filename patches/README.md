@@ -53,6 +53,74 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261227.022 amendment (r668, `wip/mtp-vocab-oracle` Phase 2): `--spec-draft-mtp-vocab auto`, model-derived resolution and `--fit`/slab subset charge (`0012` + `0013` + `0014` + `0017` + `0019`)
+
+**What it carries.**  `--spec-draft-mtp-vocab` accepts `auto` alongside `0` (off, unchanged and still the
+default when the option is omitted) and explicit `N` (still wins for A/B, bisection and compatibility).  `auto`
+is a model-derived resolution, not a magic integer:
+
+* **`src/llama-mtp-vocab-plan.h` (block `0012`).**  The r623 planner gets the model-free auto helpers
+  (`llama_mtp_vocab_build_token_stats`, `llama_mtp_vocab_counts_for_n_keep`,
+  `llama_mtp_vocab_auto_choose`): one pass over the vocabulary classifies the same control/user-defined,
+  byte/single-byte, ASCII/Latin, CJK, other and UNUSED buckets; the candidate grid is multiples of 8192 above
+  65,536 head rows (else head_rows/32, at most 64 entries); a candidate is picked only when
+  `N * n_devices < head_rows` **and** the selected-row limits `n_sel < head_rows` / `n_sel * n_devices <
+  head_rows` hold and the calibrated coverage floors clear (ASCII/Latin 30 %, CJK 75 % in balanced mode;
+  other-only vocabularies 75 %; the legacy prefix arm when `LLAMA_MTP_VOCAB_BALANCED=0` applies the ASCII
+  floor only).  It returns the smallest feasible N, or 0 for no subset.
+* **`src/llama-model.{h,cpp}`, `src/llama-context.cpp`, `src/llama-ext.h` (block `0012`).**
+  `llama_model::n_devices_split()` returns the physical device count the model is split across: for
+  `-sm tensor`/`relaxed-tensor` the Meta wrapper's children (`ggml_backend_meta_dev_n_devs`, because
+  `model.devices.size()` and `llama_model_n_devices()` are 1 there), otherwise `model.devices.size()`, and 1
+  for CPU-only.  `mtp_draft_vocab_auto_resolve()` applies the same arch / nextn / shared-head / merge-order
+  guards as the builder, refuses `auto` on `gemma4`/`gemma4-assistant` (recorded cuts below ~245760 halve
+  draft acceptance and 245760 saves nothing; explicit N still overrides), resolves the untrimmed head with
+  the planner above, and on a `d2t`-trimmed head
+  evaluates the mapped prefix as a draft-row count (width, ASCII/other coverage and the mapped-id merge-rank
+  check) before accepting it.  `mtp_draft_vocab_estimate()` (C API
+  `llama_model_mtp_draft_vocab_estimate`/`llama_model_n_devices_split`) computes the non-allocating subset
+  space estimate for `--fit`: `n_sel * (row_bytes + 8)` (head copy plus the I64 id table), mirrored on every
+  Meta child under a tensor split or one copy otherwise; a `no_alloc` fit probe cannot read the mapped
+  `d2t` table so auto there charges the width-bounded worst case.  The MTP context ctor logs the `-lv 4` auto
+  census (`mtp_draft_vocab auto -> N (...)` / `auto -> no subset (reason); leaving the file's d2t trim|the
+  full vocabulary`) and keeps the three-way arm line.  Explicit `N` wins, `0` is unchanged, and no paying
+  candidate leaves the file's `d2t` trim / full vocabulary in charge.
+* **`common/fit.{h,cpp}`, `common/common.cpp` (block `0014`).**  `common_fit_extra_model` gains
+  `subset_bytes`: `common_mtp_vocab_subset_for()` loads a `no_alloc` probe of the draft/target GGUF when the
+  option is non-zero, calls the estimate above and charges the total to `--fit`'s extra-model estimate (both
+  its measured path and the derived-reserve fallback) and the per-device copy to the slab's draft reserve, so
+  the subset (255 MiB head + 0.75 MiB ids at N=98304 on the 4B, 2 x 205 MiB total across 2 tensor devices on
+  Qwen4-35B-A3B Q8_0) no longer comes out of the outside cushion.  No new env var: `LLAMA_ARG_SPEC_DRAFT_MTP_VOCAB`
+  already carries the value.  `tests/test-arg-parser.cpp` covers `0`/`N`/`auto`/invalid parsing.
+* **`tests/test-mtp-vocab-plan.cpp` (block `0013`).**  Model-free auto oracle on the 248,320-token Qwen
+  bucket shape: **98304** at 1 and 2 devices, **0** at 3 (width/coverage rejected), **49152** in the legacy
+  arm, 0 for a 256-row head, and the balanced counts agreeing with the planner.
+* **`common/arg.cpp` (block `0017`) and `tools/{cli,server}/README.md` (block `0019`).**  Help/parse
+  accepts `N|auto` (string callback, `is_autoy` -> sentinel `-1`), documents the resolution policy and the
+  fit charge; generated docs regenerated (`tools/completion/README.md` unchanged).
+
+**Placement.**  No block added, renumbered or retired; no new env var, define or `TODO` item.  `0012` carries
+the planner/model/context/header lines, `0013` the planner test, `0014` the fit/slab charge and arg-parser
+case, `0017` the arg surface, `0019` the regenerated docs.  `ENVIRONMENT.md` §3 and `DIAGNOSTIC.md` §3 carry
+the `auto` value, census line and kill-switch interactions.
+
+**Validation (working tree `364d7b91410a0654af02ce933303a2a29085cca6`, derived tip `47a6ff439`, r668 prepared on the released r667 tree).**
+`test-mtp-vocab-plan` OK (auto Qwen-shaped 98304/98304/0, legacy 49152), `test-arg-parser` OK,
+`test-mtp-draft-vocab -m Qwen3.5-4B-Q8_0 -ngl 99` PASS (58 rows, 0 mismatches, max |diff| 0, legacy arm too);
+`common_mtp_vocab_subset_for` / `mtp_draft_vocab_auto_resolve` census on Qwen3.5-4B Q8_0 1 device: auto ->
+98304 (ascii 49009/140071 35.0 %, cjk 44106/55571 79.4 %), subset estimate 256 MiB (0.75 MiB ids included)
+charged to fit and slab, runtime subset 255.00 MiB; 3-device `-sm tensor`: auto -> no subset (width cap 82773
+below floors), full vocabulary; Qwen4-35B-A3B Q8_0 2-device `-sm tensor` (`-c 4096`): auto -> 98304, subset
+204.00 MiB/device, estimate 205 MiB/device / 410 MiB total, runtime subset built; 3-device `-sm tensor`: auto ->
+no subset, full vocabulary; generated `d2t` fixture (32,768 rows, offset 1000): auto -> no subset, leaves the
+file's d2t trim, explicit 16384 -> runtime subset 16,384 rows mapped through d2t; legacy
+`LLAMA_MTP_VOCAB_BALANCED=0` auto -> 49152 (49,185 prefix rows); explicit 65536 and 0 keep their pre-change
+census/log lines; same-seed greedy text Qwen3.5-4B Q8_0 1 GPU `none` == `auto` == explicit `98304` ==
+`auto`+`LLAMA_MTP_VOCAB_FALLBACK=0` = **280 chars sha=7386359e5dac**; **gemma4** real files (`Gemma4/26B-A4B/Q8_0` target + `mtp-gemma-4-26B-A4B-it.gguf` assistant): tokenizer buckets ascii=162041 / cjk=20950 / other=78764 / fixed=389 (analyser decoder fixed to the forced gemma4 whitespace-escape pre-type), auto refuses (pre-guard 81920 arm: acceptance 0.55401 (159/287) vs full head 0.61338 (165/269), 2-device `-sm layer`, 256-token prose) and leaves the full vocabulary; `check-gen-docs.sh` OK,
+`check-credit.sh` OK (66 handles, 252 rows, 0 debt), `check-offline-tests.sh` **PASS** (4 environment-exempt);
+`scripts/validate-set.sh` PASS (strict 21/21, tree 364d7b91, closure 17 within ratchet 32, block syntax 73 within 76, rung 0 unexplained, hub churn 2 code headers, credit 0 debt, numeric register 66 rows); whole-set `all` build rc 0
+at the release tree; no tag, release, push or container publish performed.  Record: `WORKLOG.md` 261227.022.
+
 ### 261227.017 amendment (r666, `wip/host-expert-coverage` steps 1-4 closed): cgroup-aware host-expert memory, the visible RESOLVED verdict + `/props` field, and the `-lme` budget explanation (`0016` + `0019`)
 
 **What it carries.**  Three remaining `host-expert-coverage` items, no default/kernel/text change on a box with

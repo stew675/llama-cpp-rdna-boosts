@@ -21,7 +21,7 @@ index 592758d21..f2187e28b 100644
  if (LLAMA_LLGUIDANCE)
      include(ExternalProject)
 diff --git a/common/arg.cpp b/common/arg.cpp
-index d2be50b65..b5b190090 100644
+index d2be50b65..161dd4a41 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
 @@ -14,6 +14,7 @@
@@ -643,7 +643,7 @@ index d2be50b65..b5b190090 100644
          }
      ).set_env("LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_V"));
      add_opt(common_arg(
-@@ -4362,25 +4780,51 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -4362,25 +4780,64 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
      ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_CPU_MOE"));
      add_opt(common_arg(
          {"--spec-draft-n-cpu-moe", "--spec-draft-ncmoe", "-ncmoed", "--n-cpu-moe-draft"}, "N",
@@ -678,7 +678,7 @@ index d2be50b65..b5b190090 100644
          }
      ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MAX"));
 +    add_opt(common_arg(
-+        {"--spec-draft-mtp-vocab"}, "N",
++        {"--spec-draft-mtp-vocab"}, "N|auto",
 +        string_format("MTP drafts only: score the draft with a script-balanced subset of up to N LM-head rows "
 +                      "(ASCII/Latin, CJK, and other scripts in merge order, plus control/user-defined/byte tokens; "
 +                      "LLAMA_MTP_VOCAB_BALANCED=0 selects the legacy token ids < N prefix), then scatter into the "
@@ -686,18 +686,31 @@ index d2be50b65..b5b190090 100644
 +                      "already trims its own head). Only the DRAFT changes - the target still verifies the full "
 +                      "vocabulary, so it can lose a proposal but never accept a different token. It pays when "
 +                      "N * n_devices < the head's row count (measured +1.4%% on the dense 27B at 2 devices, "
-+                      "-2.2%% at 3), so the default is off. A request whose recent text is 1/8 or more outside the "
-+                      "subset drafts with the full head instead, latched for that request "
++                      "-2.2%% at 3), so the default is off. 'auto' resolves N from the model at load time "
++                      "(tokenizer script coverage, merge order and the head's row count/device count; a file "
++                      "with no paying candidate keeps its d2t trim or the full head, and explicit N still wins) "
++                      "and the resolved N is charged to the --fit estimate. A request whose recent text is 1/8 or "
++                      "more outside the subset drafts with the full head instead, latched for that request "
 +                      "(LLAMA_MTP_VOCAB_FALLBACK=0: off).",
 +                      params.speculative.draft.mtp_vocab),
-+        [](common_params & params, int value) {
-+            params.speculative.draft.mtp_vocab = std::max(0, value);
++        [](common_params & params, const std::string & value) {
++            if (is_autoy(value)) {
++                params.speculative.draft.mtp_vocab = -1;
++                return;
++            }
++            try {
++                params.speculative.draft.mtp_vocab = std::max(0, std::stoi(value));
++            } catch (...) {
++                throw std::invalid_argument(
++                    string_format("error: unknown value for --spec-draft-mtp-vocab: '%s' (expect N >= 0 or 'auto')\n",
++                        value.c_str()));
++            }
 +        }
 +    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_MTP_VOCAB"));
      add_opt(common_arg(
          {"--spec-draft-n-min"}, "N",
          string_format("minimum number of draft tokens to use for speculative decoding (default: %d)", params.speculative.draft.n_min),
-@@ -4398,6 +4842,59 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -4398,6 +4855,59 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.speculative.draft.n_ubatch = value;
          }
      ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_UBATCH"));
@@ -757,7 +770,7 @@ index d2be50b65..b5b190090 100644
      add_opt(common_arg(
          {"--spec-synth-len"}, "L",
          "target mean synthetic acceptance length, including the target token (benchmarking only)",
-@@ -4512,7 +5009,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -4512,7 +5022,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
          [](common_params & params, const std::string & value) {
              const auto types_str = string_split<std::string>(value, ',');
              auto types = common_speculative_types_from_names(types_str);
@@ -776,7 +789,7 @@ index d2be50b65..b5b190090 100644
          }
      ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_TYPE"));
      add_opt(common_arg(
-@@ -4545,6 +5052,26 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -4545,6 +5065,26 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.speculative.ngram_mod.n_match = value;
          }
      ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
@@ -803,7 +816,7 @@ index d2be50b65..b5b190090 100644
  
      add_opt(common_arg(
          {"--spec-ngram-simple-size-n"}, "N",
-@@ -5035,6 +5562,12 @@ void common_params_add_preset_options(std::vector<common_arg> & args) {
+@@ -5035,6 +5575,12 @@ void common_params_add_preset_options(std::vector<common_arg> & args) {
          [](common_params &, const std::string &) { /* unused */ }
      ).set_env(COMMON_ARG_PRESET_DEDUP_CACHE_MODELS).set_preset_only());
  
@@ -1625,18 +1638,20 @@ index 159c828d2..9c141d9bf 100644
  // override special tokens for testing
  void        common_chat_templates_set_specials(struct common_chat_templates * tmpls, common_peg_tokens specials);
 diff --git a/common/common.cpp b/common/common.cpp
-index dd0685d86..3b5126e78 100644
+index dd0685d86..4530ab5e4 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
-@@ -7,6 +7,7 @@
+@@ -6,7 +6,9 @@
+ #include "common.h"
  
  #include "../src/llama-ext.h"
++#include "../src/llama-mtp-vocab-plan.h"
  
 +#include "draft-reserve.h"
  #include "fit.h"
  #include "log.h"
  #include "llama.h"
-@@ -974,6 +975,106 @@ void common_set_env(const std::string & name, const std::string & value) {
+@@ -974,6 +976,106 @@ void common_set_env(const std::string & name, const std::string & value) {
  #endif
  }
  
@@ -1743,7 +1758,7 @@ index dd0685d86..3b5126e78 100644
  #if !defined(_WIN32)
  static std::filesystem::path get_home_directory() {
      std::filesystem::path home = common_get_env("HOME");
-@@ -1180,6 +1281,7 @@ struct common_init_result::impl {
+@@ -1180,6 +1282,7 @@ struct common_init_result::impl {
      common_threadpools threadpools;
  
      llama_model_ptr   model;
@@ -1751,10 +1766,58 @@ index dd0685d86..3b5126e78 100644
      llama_context_ptr context;
  
      std::vector<llama_adapter_lora_ptr> lora;
-@@ -1274,6 +1376,67 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
+@@ -1274,6 +1377,115 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
      return info;
  }
  
++// --spec-draft-mtp-vocab subset space (explicit N or auto): the second copy of the LM-head rows the
++// MTP context allocates AFTER the slab/model load.  A no_alloc fit probe never allocates it, so it is
++// estimated here from the same model-derived resolution the context uses and charged to --fit and the
++// slab's draft reserve.  per_device is one copy (mirrored on every Meta child under a tensor split);
++// total is the sum over the copies the allocation really creates.
++struct common_mtp_vocab_subset_info {
++    size_t  per_device = 0;
++    size_t  total      = 0;
++    int32_t n_resolved = 0;
++    int32_t n_sel      = 0;
++};
++
++static common_mtp_vocab_subset_info common_mtp_vocab_subset_for(const common_params & params,
++                                                                const llama_model * model_hint) {
++    common_mtp_vocab_subset_info out;
++    const int32_t requested = params.speculative.draft.mtp_vocab;
++    if (requested == 0 || !params.speculative.has_mtp()) {
++        return out;
++    }
++    const bool mtp_shared = params.speculative.draft.mparams.path.empty();
++    const llama_model * m = nullptr;
++    llama_model * probe = nullptr;
++    if (mtp_shared && model_hint != nullptr) {
++        m = model_hint;
++    } else {
++        common_params params_dft = common_base_params_to_speculative(params);
++        llama_model_params mparams_probe = common_model_params_to_llama(params_dft);
++        mparams_probe.no_alloc  = true;
++        mparams_probe.load_mode = LLAMA_LOAD_MODE_NONE;
++        probe = common_model_load(params_dft.model.get_paths(), mparams_probe);
++        m = probe;
++    }
++    if (m != nullptr) {
++        const int32_t n_dev = llama_model_n_devices_split(m);
++        llama_model_mtp_draft_vocab_estimate(m, requested, n_dev, mtp_shared,
++                &out.n_resolved, &out.n_sel, &out.per_device, &out.total);
++        LOG_INF("%s: --spec-draft-mtp-vocab %d%s: subset estimate %d rows (N=%d) = %.0f MiB per device, "
++                "%.0f MiB total over %d device(s) [head rows x bytes/row + I64 id table]\n", __func__,
++                requested, requested == LLAMA_MTP_VOCAB_AUTO ? " (auto)" : "",
++                out.n_sel, out.n_resolved, (double) out.per_device / 1048576.0,
++                (double) out.total / 1048576.0, n_dev);
++    }
++    if (probe != nullptr) {
++        llama_model_free(probe);
++    }
++    return out;
++}
++
 +// The draft's post-slab footprint, derived from the draft's own GGUF (wip/slab-transient-absorption step 2).
 +// `--fit` MEASURES the draft per device, but that measurement cannot work for an MTP draft (its context
 +// requires `ctx_other`, which does not exist while fitting), so it silently fell back to zero and fit sized
@@ -1819,7 +1882,7 @@ index dd0685d86..3b5126e78 100644
  void common_moe_cache_fit(common_params & params) {
      if (!params.moe_cache_fit) {
          return;
-@@ -1749,6 +1912,26 @@ void common_moe_cache_fit(common_params & params) {
+@@ -1749,6 +1961,26 @@ void common_moe_cache_fit(common_params & params) {
                  "scripts/moe-cache-tune.py measures it (see docs/moe-cache.md)\n",
                  __func__, 100.0*std::min(part, 1.0), placement_user ? "weights" : "experts");
      }
@@ -1846,7 +1909,7 @@ index dd0685d86..3b5126e78 100644
  }
  
  void common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams) {
-@@ -1759,19 +1942,22 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
+@@ -1759,26 +1991,32 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
      COM_TRC("%s", "fitting params to device memory ...\n");
      COM_TRC("%s", "(for bugs during this step try to reproduce them with -fit off, or provide --verbose logs if the bug only occurs with -fit on)\n");
  
@@ -1871,17 +1934,19 @@ index dd0685d86..3b5126e78 100644
      cparams_dft.n_rs_seq = 0;
 +    cparams_dft.n_rs_seq_replay = 0; // the n-gram replay depth is the target's alone
  
++    const common_mtp_vocab_subset_info mtp_subset = common_mtp_vocab_subset_for(params, nullptr);
      const common_fit_extra_model extra = {
          /*.paths_model    =*/ params_dft.model.get_paths(),
-@@ -1779,6 +1965,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
+         /*.mparams        =*/ &mparams_dft,
          /*.cparams        =*/ &cparams_dft,
          /*.shares_model   =*/ !has_draft, // an MTP context runs on the weights of the main model
          /*.shares_compute =*/ params.speculative.draft.ctx_paired,
 +        /*.reserve_bytes  =*/ draft_reserve.ok ? draft_reserve.total : 0,   // used when measuring fails
++        /*.subset_bytes   =*/ mtp_subset.total,
      };
  
      common_fit_params(params.model.get_paths(), &mparams, &cparams,
-@@ -1790,7 +1977,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
+@@ -1790,7 +2028,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
          params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
  }
  
@@ -1890,7 +1955,7 @@ index dd0685d86..3b5126e78 100644
      pimpl(new impl{}) {
      common_moe_cache_fit(params);
  
-@@ -1805,7 +1992,6 @@ common_init_result::common_init_result(common_params & params, bool model_only)
+@@ -1805,7 +2043,6 @@ common_init_result::common_init_result(common_params & params, bool model_only)
      }
  
      pimpl->model.reset(model);
@@ -1898,7 +1963,7 @@ index dd0685d86..3b5126e78 100644
      if (model_only) {
          return;
      }
-@@ -1908,7 +2094,186 @@ common_init_result::common_init_result(common_params & params, bool model_only)
+@@ -1908,7 +2145,194 @@ common_init_result::common_init_result(common_params & params, bool model_only)
          cparams.n_samplers = pimpl->samplers_seq_config.size();
      }
  
@@ -1973,6 +2038,14 @@ index dd0685d86..3b5126e78 100644
 +                        LLAMA_MOE_CACHE_AUX_RESERVE_MIB_DEFAULT,
 +                        draft_reserve.note.empty() ? "not derivable" : draft_reserve.note.c_str());
 +            }
++        }
++        const common_mtp_vocab_subset_info mtp_subset = common_mtp_vocab_subset_for(params, model);
++        if (mtp_subset.per_device > 0) {
++            aux_bytes += mtp_subset.per_device;
++            LOG_INF("%s: the --spec-draft-mtp-vocab subset adds %.0f MiB per device (%.0f MiB total) to the "
++                    "slab's draft reserve (it is allocated after the slab)\n",
++                    __func__, (double) mtp_subset.per_device / 1048576.0,
++                    (double) mtp_subset.total / 1048576.0);
 +        }
 +        llama_model_moe_cache_preflight(model, aux_bytes);
 +    }
@@ -2085,7 +2158,7 @@ index dd0685d86..3b5126e78 100644
      if (lctx == NULL) {
          COM_ERR("failed to create context with model '%s'\n", params.model.path.c_str());
          return;
-@@ -1916,6 +2281,28 @@ common_init_result::common_init_result(common_params & params, bool model_only)
+@@ -1916,6 +2340,28 @@ common_init_result::common_init_result(common_params & params, bool model_only)
  
      pimpl->context.reset(lctx);
  
@@ -2114,7 +2187,7 @@ index dd0685d86..3b5126e78 100644
      set_process_priority(params.cpuparams.priority);
  
      pimpl->threadpools.init(lctx, params);
-@@ -1925,6 +2312,14 @@ llama_model * common_init_result::model() {
+@@ -1925,6 +2371,14 @@ llama_model * common_init_result::model() {
      return pimpl->model.get();
  }
  
@@ -2129,7 +2202,7 @@ index dd0685d86..3b5126e78 100644
  llama_context * common_init_result::context() {
      return pimpl->context.get();
  }
-@@ -1954,8 +2349,159 @@ static void common_batch_set_zero_state(common_batch & batch, const llama_model
+@@ -1954,8 +2408,159 @@ static void common_batch_set_zero_state(common_batch & batch, const llama_model
      }
  }
  
@@ -2291,7 +2364,7 @@ index dd0685d86..3b5126e78 100644
  
      llama_model * model = res->model();
      if (model == NULL) {
-@@ -2189,6 +2735,23 @@ void common_memory::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, lla
+@@ -2189,6 +2794,23 @@ void common_memory::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, lla
      }
  }
  
@@ -2315,7 +2388,7 @@ index dd0685d86..3b5126e78 100644
  void common_memory::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos delta) const {
      common_context_seq_add(ctx_tgt, seq_id, p0, p1, delta);
      if (ctx_dft) {
-@@ -2208,9 +2771,38 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
+@@ -2208,9 +2830,38 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
      llama_set_adapters_lora(ctx, loras.data(), loras.size(), scales.data());
  }
  
@@ -2354,7 +2427,7 @@ index dd0685d86..3b5126e78 100644
      if (!params.devices.empty()) {
          mparams.devices = params.devices.data();
      }
-@@ -2220,8 +2812,24 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+@@ -2220,8 +2871,24 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
      mparams.split_mode      = params.split_mode;
      mparams.load_mode       = params.load_mode;
      mparams.lazy_mode = params.lazy_mode;
@@ -2379,7 +2452,7 @@ index dd0685d86..3b5126e78 100644
      mparams.use_extra_bufts = !params.no_extra_bufts;
      mparams.no_host         = params.no_host;
  
-@@ -2242,7 +2850,8 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+@@ -2242,7 +2909,8 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
      mparams.progress_callback           = params.load_progress_callback;
      mparams.progress_callback_user_data = params.load_progress_callback_user_data;
      mparams.no_alloc                    = params.no_alloc;
@@ -2389,7 +2462,7 @@ index dd0685d86..3b5126e78 100644
  
      return mparams;
  }
-@@ -2260,12 +2869,53 @@ struct llama_model * common_model_load(const std::vector<std::string> & paths, c
+@@ -2260,12 +2928,53 @@ struct llama_model * common_model_load(const std::vector<std::string> & paths, c
      return llama_model_load_from_splits(c_paths.data(), c_paths.size(), mparams);
  }
  
@@ -2443,7 +2516,7 @@ index dd0685d86..3b5126e78 100644
      cparams.n_outputs_max     = std::max(params.n_outputs_max, 0);
      cparams.n_outputs_max_per_seq = std::max(params.n_outputs_max_per_seq, 0);
      cparams.n_batch           = params.n_batch;
-@@ -2292,6 +2942,18 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+@@ -2292,6 +3001,18 @@ struct llama_context_params common_context_params_to_llama(const common_params &
      cparams.op_offload        = !params.no_op_offload;
      cparams.swa_full          = params.swa_full;
      cparams.kv_unified        = params.kv_unified;
@@ -2462,7 +2535,7 @@ index dd0685d86..3b5126e78 100644
  
      cparams.type_k = params.cache_type_k;
      cparams.type_v = params.cache_type_v;
-@@ -2412,6 +3074,15 @@ std::vector<llama_token> common_tokenize(
+@@ -2412,6 +3133,15 @@ std::vector<llama_token> common_tokenize(
      return result;
  }
  
@@ -2478,7 +2551,7 @@ index dd0685d86..3b5126e78 100644
  std::string common_token_to_piece(const struct llama_context * ctx, llama_token token, bool special) {
      const llama_model * model = llama_get_model(ctx);
      const llama_vocab * vocab = llama_model_get_vocab(model);
-@@ -2918,7 +3589,9 @@ bool common_prompt_batch_decode(
+@@ -2918,7 +3648,9 @@ bool common_prompt_batch_decode(
                                 int & n_past,
                                 int   n_batch,
                    std::string_view   state_path,
@@ -2489,7 +2562,7 @@ index dd0685d86..3b5126e78 100644
      if (n_new == 0) {
          return true;
      }
-@@ -2954,6 +3627,56 @@ bool common_prompt_batch_decode(
+@@ -2954,6 +3686,56 @@ bool common_prompt_batch_decode(
          }
          n_past++;
      } else {
@@ -3688,7 +3761,7 @@ index 000000000..343167165
 +    return res;
 +}
 diff --git a/common/fit.cpp b/common/fit.cpp
-index 6fac51bdd..a234deebc 100644
+index 6fac51bdd..216cb32d7 100644
 --- a/common/fit.cpp
 +++ b/common/fit.cpp
 @@ -1,4 +1,5 @@
@@ -4057,7 +4130,7 @@ index 6fac51bdd..a234deebc 100644
      common_memory_breakdown_print(ctx);
  
      if (loaded != nullptr) {
-@@ -277,14 +587,85 @@ common_device_memory_data_vec common_get_device_memory_data(
+@@ -277,14 +587,89 @@ common_device_memory_data_vec common_get_device_memory_data(
      return ret;
  }
  
@@ -4072,14 +4145,18 @@ index 6fac51bdd..a234deebc 100644
 +// device.  `n_dev` devices therefore need the compute tier each, plus the split of the rest.  Returns the
 +// TOTAL over `n_dev` devices.
 +static int64_t fit_extra_reserve_total(const common_fit_extra_model * extra, size_t n_dev) {
-+    if (extra == nullptr || extra->reserve_bytes == 0) {
++    if (extra == nullptr) {
 +        return 0;
 +    }
 +    if (n_dev == 0) {
 +        n_dev = 1;
 +    }
++    const int64_t subset = (int64_t) extra->subset_bytes;
++    if (extra->reserve_bytes == 0) {
++        return subset;
++    }
 +    const int64_t per_dev = (int64_t) 1024 << 20;   // the estimator's compute + slack tier, rounded up
-+    return (int64_t) extra->reserve_bytes + (int64_t) (n_dev - 1) * per_dev;
++    return (int64_t) extra->reserve_bytes + (int64_t) (n_dev - 1) * per_dev + subset;
 +}
 +
 +
@@ -4146,7 +4223,7 @@ index 6fac51bdd..a234deebc 100644
      typedef std::vector<llama_device_memory_data> dmds_t;
      const llama_model_params default_mparams = llama_model_default_params();
  
-@@ -301,6 +682,9 @@ static void common_params_fit_impl(
+@@ -301,6 +686,9 @@ static void common_params_fit_impl(
  
      dmds_t   dmds_extra;       // memory of the extra model, laid out on the devices of the main model
      uint32_t n_ctx_extra = 0;  // context that memory was measured at
@@ -4156,7 +4233,7 @@ index 6fac51bdd..a234deebc 100644
  
      // the extra model competes for the same memory as the main model, add it to every measurement
      // its memory is measured again whenever the context it follows changes
-@@ -315,6 +699,8 @@ static void common_params_fit_impl(
+@@ -315,6 +703,8 @@ static void common_params_fit_impl(
              uint32_t nsk_extra = 0;
              uint32_t nct_extra = 0;
              uint32_t nex_extra = 0;
@@ -4165,7 +4242,7 @@ index 6fac51bdd..a234deebc 100644
  
              extra->cparams->n_ctx = cparams->n_ctx;
  
-@@ -339,14 +725,59 @@ static void common_params_fit_impl(
+@@ -339,14 +729,59 @@ static void common_params_fit_impl(
                  cparams_extra.ctx_other = loaded_main.ctx.get();
  
                  measured = common_get_device_memory_data_impl(
@@ -4228,7 +4305,7 @@ index 6fac51bdd..a234deebc 100644
  
              dmds_extra = dmds_t(devs.size() + 1);
              dmds_extra.back().mb = measured.back().mb;
-@@ -381,10 +812,30 @@ static void common_params_fit_impl(
+@@ -381,10 +816,30 @@ static void common_params_fit_impl(
          }
      };
  
@@ -4260,7 +4337,7 @@ index 6fac51bdd..a234deebc 100644
  
      // saturate instead of overflowing, this also preserves the UINT32_MAX sentinel of n_ctx_min:
      const uint32_t n_ctx_max       = (uint32_t) std::min<uint64_t>(uint64_t(hp_nct)    * n_streams, UINT32_MAX);
-@@ -396,11 +847,27 @@ static void common_params_fit_impl(
+@@ -396,11 +851,27 @@ static void common_params_fit_impl(
          if (n_streams > 1) {
              LOG_TRC("%s: context size unset and KV cache not unified -> using %" PRIu32 " for %" PRIu32 " sequences:\n",
                  __func__, n_ctx_max, n_streams);
@@ -4289,7 +4366,7 @@ index 6fac51bdd..a234deebc 100644
      const size_t nd = devs.size(); // number of devices
  
      std::vector<int64_t> margins; // this function uses int64_t rather than size_t for memory sizes to more conveniently handle deficits
-@@ -409,7 +876,631 @@ static void common_params_fit_impl(
+@@ -409,7 +880,631 @@ static void common_params_fit_impl(
          margins.push_back(margins_s[0]);
      } else {
          for (size_t id = 0; id < nd; id++) {
@@ -4528,7 +4605,7 @@ index 6fac51bdd..a234deebc 100644
 +            if (extra->shares_model) {
 +                model = 0; // the extra context runs on the main model's weights
 +            }
-+            return model + (int64_t) ntd * (ctx + comp);
++            return model + (int64_t) ntd * (ctx + comp) + (int64_t) extra->subset_bytes;
 +        };
 +
 +        int64_t used_total = estimate(dmds_full) + extra_estimate();
@@ -4922,7 +4999,7 @@ index 6fac51bdd..a234deebc 100644
          }
      }
  
-@@ -487,6 +1578,87 @@ static void common_params_fit_impl(
+@@ -487,6 +1582,87 @@ static void common_params_fit_impl(
                  }
              }
              if (!changes_needed) {
@@ -5010,7 +5087,7 @@ index 6fac51bdd..a234deebc 100644
                  LOG_TRC("%s: targets for free memory can be met on all devices, no changes needed\n", __func__);
                  return;
              }
-@@ -495,6 +1667,7 @@ static void common_params_fit_impl(
+@@ -495,6 +1671,7 @@ static void common_params_fit_impl(
  
      // step 2: try reducing memory use by reducing the context size
  
@@ -5018,7 +5095,7 @@ index 6fac51bdd..a234deebc 100644
      {
          int64_t global_surplus = sum_projected_free;
          if (nd == 0) {
-@@ -505,6 +1678,7 @@ static void common_params_fit_impl(
+@@ -505,6 +1682,7 @@ static void common_params_fit_impl(
              }
          }
          if (global_surplus < 0) {
@@ -5026,7 +5103,7 @@ index 6fac51bdd..a234deebc 100644
              if (nd <= 1) {
                  LOG_TRC("%s: cannot meet free memory target of %" PRId64 " MiB, need to reduce device memory by %" PRId64 " MiB\n",
                      __func__, margins[0]/MiB, -global_surplus/MiB);
-@@ -513,7 +1687,15 @@ static void common_params_fit_impl(
+@@ -513,7 +1691,15 @@ static void common_params_fit_impl(
                      "%s: cannot meet free memory targets on all devices, need to use %" PRId64 " MiB less in total\n",
                      __func__, -global_surplus/MiB);
              }
@@ -5043,7 +5120,7 @@ index 6fac51bdd..a234deebc 100644
                  if (n_ctx_max > n_ctx_min_total) {
                      int64_t sum_used_target = sum_free;
                      if (nd == 0) {
-@@ -560,6 +1742,7 @@ static void common_params_fit_impl(
+@@ -560,6 +1746,7 @@ static void common_params_fit_impl(
                              LOG_TRC("%s: entire model can be fit by reducing context\n", __func__);
                              return;
                          }
@@ -5051,7 +5128,7 @@ index 6fac51bdd..a234deebc 100644
                          LOG_TRC("%s: entire model should be fit across devices by reducing context\n", __func__);
                      } else {
                          const int64_t memory_reduction = sum_projected_used - sum_projected_used_min_ctx;
-@@ -576,6 +1759,56 @@ static void common_params_fit_impl(
+@@ -576,6 +1763,56 @@ static void common_params_fit_impl(
                  }
              } else {
                  LOG_TRC("%s: context size set by user to %" PRIu32 " -> no change\n", __func__, cparams->n_ctx);
@@ -5108,7 +5185,7 @@ index 6fac51bdd..a234deebc 100644
              }
          }
      }
-@@ -750,6 +1983,22 @@ static void common_params_fit_impl(
+@@ -750,6 +1987,22 @@ static void common_params_fit_impl(
          return ret;
      };
  
@@ -5131,7 +5208,7 @@ index 6fac51bdd..a234deebc 100644
      int64_t global_surplus_cpu_moe = 0;
      if (hp_nex > 0) {
          const static std::string pattern_moe_all = "blk\\.\\d+\\.ffn_(up|down|gate_up|gate)_(ch|)exps"; // matches all MoE tensors
-@@ -884,6 +2133,15 @@ static void common_params_fit_impl(
+@@ -884,6 +2137,15 @@ static void common_params_fit_impl(
      }
      assert(id_dense_start < nd);
  
@@ -5147,7 +5224,7 @@ index 6fac51bdd..a234deebc 100644
      LOG_TRC("%s: converting dense-only layers to full layers and filling them front-to-back with overflow to next device/system memory:\n", __func__);
      for (size_t id = 0; id <= id_dense_start && id_dense_start < nd; id++) {
          std::vector<ngl_t> ngl_per_device_high = ngl_per_device;
-@@ -896,13 +2154,14 @@ static void common_params_fit_impl(
+@@ -896,13 +2158,14 @@ static void common_params_fit_impl(
          size_t id_dense_start_high = nd - 1;
          std::vector<int64_t> mem_high = get_memory_for_layers(__func__, ngl_per_device_high, overflow_bufts);
  
@@ -5166,7 +5243,7 @@ index 6fac51bdd..a234deebc 100644
  
                  std::vector<ngl_t> ngl_per_device_test = ngl_per_device;
                  size_t id_dense_start_test = id_dense_start;
-@@ -920,7 +2179,7 @@ static void common_params_fit_impl(
+@@ -920,7 +2183,7 @@ static void common_params_fit_impl(
                  }
                  const std::vector<int64_t> mem_test = get_memory_for_layers(__func__, ngl_per_device_test, overflow_bufts);
  
@@ -5175,7 +5252,7 @@ index 6fac51bdd..a234deebc 100644
                      ngl_per_device = ngl_per_device_test;
                      mem            = mem_test;
                      id_dense_start = id_dense_start_test;
-@@ -962,7 +2221,7 @@ static void common_params_fit_impl(
+@@ -962,7 +2225,7 @@ static void common_params_fit_impl(
              }
              LOG_TRC("%s: trying to fit one extra layer with overflow_type=LAYER_FRACTION_UP\n", __func__);
              std::vector<int64_t> mem_test = get_memory_for_layers(__func__, ngl_per_device_test, overflow_bufts_test);
@@ -5184,7 +5261,7 @@ index 6fac51bdd..a234deebc 100644
                  ngl_per_device = ngl_per_device_test;
                  overflow_bufts = overflow_bufts_test;
                  mem            = mem_test;
-@@ -973,7 +2232,7 @@ static void common_params_fit_impl(
+@@ -973,7 +2236,7 @@ static void common_params_fit_impl(
                  ngl_per_device_test[id].overflow_type = LAYER_FRACTION_GATE;
                  LOG_TRC("%s: trying to fit one extra layer with overflow_type=LAYER_FRACTION_GATE\n", __func__);
                  mem_test = get_memory_for_layers(__func__, ngl_per_device_test, overflow_bufts_test);
@@ -5193,7 +5270,7 @@ index 6fac51bdd..a234deebc 100644
                      ngl_per_device = ngl_per_device_test;
                      overflow_bufts = overflow_bufts_test;
                      mem            = mem_test;
-@@ -985,7 +2244,7 @@ static void common_params_fit_impl(
+@@ -985,7 +2248,7 @@ static void common_params_fit_impl(
                  ngl_per_device_test[id].overflow_type = LAYER_FRACTION_ATTN;
                  LOG_TRC("%s: trying to fit one extra layer with overflow_type=LAYER_FRACTION_ATTN\n", __func__);
                  mem_test = get_memory_for_layers(__func__, ngl_per_device_test, overflow_bufts_test);
@@ -5202,7 +5279,7 @@ index 6fac51bdd..a234deebc 100644
                      ngl_per_device = ngl_per_device_test;
                      overflow_bufts = overflow_bufts_test;
                      mem            = mem_test;
-@@ -1025,11 +2284,14 @@ enum common_params_fit_status common_fit_params(
+@@ -1025,11 +2288,14 @@ enum common_params_fit_status common_fit_params(
          ggml_log_level log_level) {
      const int64_t t0_us = llama_time_us();
      common_params_fit_status status = COMMON_PARAMS_FIT_STATUS_SUCCESS;
@@ -5218,10 +5295,10 @@ index 6fac51bdd..a234deebc 100644
      } catch (const std::runtime_error & e) {
          LOG_ERR("%s: encountered an error while trying to fit params to free device memory: %s\n", __func__, e.what());
 diff --git a/common/fit.h b/common/fit.h
-index 914a3c006..a4041ade4 100644
+index 914a3c006..1555bb538 100644
 --- a/common/fit.h
 +++ b/common/fit.h
-@@ -24,6 +24,13 @@ struct common_fit_extra_model {
+@@ -24,6 +24,18 @@ struct common_fit_extra_model {
      llama_context_params * cparams;
      bool shares_model;
      bool shares_compute;
@@ -5232,6 +5309,11 @@ index 914a3c006..a4041ade4 100644
 +    // draft's whole footprint then came out of the slab reserve and the outside cushion collapsed.
 +    // `draft-reserve.h` derives this value from the draft's own GGUF; 0 keeps the old behaviour.
 +    size_t reserve_bytes;
++    // MTP draft-vocabulary subset (`--spec-draft-mtp-vocab` N or auto): the head copy allocated when the
++    // MTP context is created, which the no_alloc fit probe never allocates.  Total across devices for
++    // this extra model; 0 when no subset will be built.  Charged to the fit estimate so a subset cannot
++    // silently come out of the outside cushion (the fit's per-device total includes it).
++    size_t subset_bytes;
  };
  
  // fits mparams and cparams to free device memory (assumes system memory is unlimited)
@@ -198898,10 +198980,10 @@ index 000000000..28232a4a2
 +    return n_rollback;
 +}
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index d24aa1adb..81ba351ba 100644
+index d24aa1adb..9126d1477 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -1,32 +1,112 @@
+@@ -1,32 +1,113 @@
 +// Fold (r96, PR #189): std::find in llama_state_sync_all.
 +#include <algorithm>
 +#include <mutex>
@@ -198922,6 +199004,7 @@ index d24aa1adb..81ba351ba 100644
  #include "llama-mmap.h"
  #include "llama-model.h"
  #include "llama-moe-cache.h"
++#include "llama-mtp-vocab-plan.h"
  #include "llama-ext.h"
 +#include "llama-mtp-helpers.h"
  #include "llama-sampler.h"
@@ -199014,7 +199097,7 @@ index d24aa1adb..81ba351ba 100644
  // check that each folded weight in the graph gets its Hadamard transform, and each latent lookup gets the inverse
  // without this check, an arch that skips the transform helpers loads and computes wrong results
  static void llama_verify_hadamard_graph(
-@@ -124,6 +204,28 @@ struct llm_fused_op_probe {
+@@ -124,6 +205,28 @@ struct llm_fused_op_probe {
      llm_fused_op op;
      const char * name;
      uint32_t n_tokens_per_seq;
@@ -199043,7 +199126,7 @@ index d24aa1adb..81ba351ba 100644
  };
  
  static const llm_fused_op_probe llm_fused_op_flash_attn_probe = {
-@@ -132,36 +234,332 @@ static const llm_fused_op_probe llm_fused_op_flash_attn_probe = {
+@@ -132,36 +235,332 @@ static const llm_fused_op_probe llm_fused_op_flash_attn_probe = {
      /*.n_tokens_per_seq =*/ 1,
  };
  
@@ -199376,7 +199459,7 @@ index d24aa1adb..81ba351ba 100644
  static const llm_fused_op_probe llm_fused_op_conv_2d_dw_probe = {
      /*.op               =*/ LLM_FUSED_OP_CONV_2D_DW,
      /*.name             =*/ "direct depthwise conv",
-@@ -190,29 +588,135 @@ llama_context::llama_context(
+@@ -190,29 +589,135 @@ llama_context::llama_context(
      t_start_us = model.t_start_us;
      t_load_us  = model.t_load_us;
  
@@ -199516,7 +199599,7 @@ index d24aa1adb..81ba351ba 100644
      cparams.n_threads               = params.n_threads;
      cparams.n_threads_batch         = params.n_threads_batch;
      cparams.yarn_ext_factor         = params.yarn_ext_factor  >= 0.0f ? params.yarn_ext_factor  : hparams.yarn_ext_factor;
-@@ -224,6 +728,7 @@ llama_context::llama_context(
+@@ -224,6 +729,7 @@ llama_context::llama_context(
      cparams.embeddings_nextn        = false;
      cparams.embeddings_nextn_masked = false;
      cparams.offload_kqv             = params.offload_kqv;
@@ -199524,7 +199607,7 @@ index d24aa1adb..81ba351ba 100644
      cparams.no_perf                 = params.no_perf;
  
      // +1: id n_layer() taps the output of the last layer ("input" of the head)
-@@ -233,6 +738,11 @@ llama_context::llama_context(
+@@ -233,6 +739,11 @@ llama_context::llama_context(
      cparams.embeddings_nextn_dev      = false;
      cparams.ctx_state_src             = nullptr;
      embd_layer_inp.resize(hparams.n_layer() + 1);
@@ -199536,7 +199619,7 @@ index d24aa1adb..81ba351ba 100644
  
      cparams.ctx_type          = params.ctx_type;
      cparams.rope_scaling_type = params.rope_scaling_type;
-@@ -264,7 +774,7 @@ llama_context::llama_context(
+@@ -264,7 +775,7 @@ llama_context::llama_context(
          cparams.ctx_other = params.ctx_other;
      }
  
@@ -199545,7 +199628,7 @@ index d24aa1adb..81ba351ba 100644
          if (model.tok_embd == nullptr || model.output == nullptr) {
              if (params.ctx_other == nullptr) {
                  throw std::runtime_error(model.arch_name() + " requires ctx_other to be set (this warning is normal during memory fitting)");
-@@ -275,8 +785,8 @@ llama_context::llama_context(
+@@ -275,8 +786,8 @@ llama_context::llama_context(
              cparams.ctx_other = params.ctx_other;
          }
  
@@ -199556,7 +199639,7 @@ index d24aa1adb..81ba351ba 100644
              const auto & hparams_tgt = llama_get_model(params.ctx_other)->hparams;
  
              for (const auto id : model.target_layer_ids) {
-@@ -357,18 +867,111 @@ llama_context::llama_context(
+@@ -357,18 +868,111 @@ llama_context::llama_context(
          cparams.auto_fa    = false;
      }
  
@@ -199672,7 +199755,7 @@ index d24aa1adb..81ba351ba 100644
  
      // only the Inkling 2 depth mix uses it, skip the probe for the other models
      cparams.fused_out_prod = true;
-@@ -379,6 +982,19 @@ llama_context::llama_context(
+@@ -379,6 +983,19 @@ llama_context::llama_context(
  
      cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
  
@@ -199692,7 +199775,7 @@ index d24aa1adb..81ba351ba 100644
      cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
      cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
              cparams.n_outputs_max : std::min(params.n_outputs_max_per_seq, cparams.n_outputs_max);
-@@ -405,15 +1021,23 @@ llama_context::llama_context(
+@@ -405,15 +1022,23 @@ llama_context::llama_context(
      cparams.op_offload     = params.op_offload;
      cparams.kv_unified     = params.kv_unified;
      cparams.kv_quantized   = ggml_is_quantized(params.type_k) || ggml_is_quantized(params.type_v);
@@ -199718,7 +199801,7 @@ index d24aa1adb..81ba351ba 100644
  
      if (params.kv_offload_dir != nullptr && params.kv_offload_dir[0] != '\0') {
  #if !defined(__linux__) && !defined(__APPLE__)
-@@ -424,19 +1048,69 @@ llama_context::llama_context(
+@@ -424,19 +1049,69 @@ llama_context::llama_context(
      }
  
      // resolved after flash attention, see resolve_fused_ops()
@@ -199797,7 +199880,7 @@ index d24aa1adb..81ba351ba 100644
      }
  
      // initialized later
-@@ -594,7 +1268,13 @@ llama_context::llama_context(
+@@ -594,7 +1269,13 @@ llama_context::llama_context(
              /*.ctx_type  =*/ cparams.ctx_type,
              /*.mem_other =*/ llama_get_memory(cparams.ctx_other),
              /*.no_alloc  =*/ model.no_alloc(),
@@ -199811,7 +199894,7 @@ index d24aa1adb..81ba351ba 100644
  
          memory.reset(model.create_memory(params_mem, cparams));
  
-@@ -675,8 +1355,163 @@ llama_context::llama_context(
+@@ -675,8 +1356,184 @@ llama_context::llama_context(
              throw std::runtime_error("the experts that are not in host memory need a MoE cache (moe_cache_size > 0)");
          }
  
@@ -199915,7 +199998,26 @@ index d24aa1adb..81ba351ba 100644
 +        // the loader has already applied to the head), else the full vocabulary.  ONE arm runs per graph, and the
 +        // line below is what says which -- two arms can read identical text, so the census is the only oracle.
 +        if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
-+            const int32_t n_req = params.mtp_draft_vocab;
++            int32_t n_req = params.mtp_draft_vocab;
++            const bool auto_req = n_req == LLAMA_MTP_VOCAB_AUTO;
++            if (auto_req) {
++                const llama_model * hm = &model;
++                bool shared_head = false;
++                if (model.output == nullptr && !model.no_alloc() && cparams.ctx_other != nullptr) {
++                    hm = llama_get_model(cparams.ctx_other);
++                    shared_head = true;
++                }
++                const size_t n_devs = hm->n_devices_split();
++                std::string auto_why;
++                n_req = hm->mtp_draft_vocab_auto_resolve((int32_t) n_devs, shared_head, &auto_why);
++                if (n_req > 0) {
++                    LLAMA_LOG_INFO("%s: mtp_draft_vocab auto -> %d (%s)\n", __func__, n_req, auto_why.c_str());
++                } else {
++                    LLAMA_LOG_INFO("%s: mtp_draft_vocab auto -> no subset (%s); leaving %s\n", __func__,
++                            auto_why.c_str(), model.d2t ? "the file's d2t trim" : "the full vocabulary");
++                }
++                cparams.mtp_draft_vocab = n_req > 0 ? n_req : 0;
++            }
 +            if (n_req > 0) {
 +                mtp_draft = model.mtp_draft_vocab_get(n_req);
 +                if (mtp_draft == nullptr && model.output == nullptr && !model.no_alloc() && cparams.ctx_other != nullptr) {
@@ -199928,9 +200030,10 @@ index d24aa1adb..81ba351ba 100644
 +                }
 +                if (mtp_draft) {
 +                    cparams.mtp_draft_vocab = mtp_draft->n_keep;
-+                    LLAMA_LOG_INFO("%s: mtp_draft_vocab = %d (runtime subset of %lld rows%s)\n", __func__,
++                    LLAMA_LOG_INFO("%s: mtp_draft_vocab = %d (runtime subset of %lld rows%s%s)\n", __func__,
 +                            mtp_draft->n_keep, (long long) mtp_draft->head->ne[1],
-+                            mtp_draft->d2t_mapped ? ", mapped through the file's d2t table" : "");
++                            mtp_draft->d2t_mapped ? ", mapped through the file's d2t table" : "",
++                            auto_req ? ", auto" : "");
 +                } else if (model.d2t) {
 +                    LLAMA_LOG_WARN("%s: mtp_draft_vocab = %d declined; using the file's d2t draft-vocab trim\n",
 +                            __func__, n_req);
@@ -199942,7 +200045,8 @@ index d24aa1adb..81ba351ba 100644
 +                LLAMA_LOG_INFO("%s: mtp_draft_vocab: d2t draft-vocab trim (draft_vocab_size = %lld)\n", __func__,
 +                        (long long) model.d2t->ne[0]);
 +            } else {
-+                LLAMA_LOG_INFO("%s: mtp_draft_vocab: full vocabulary (no subset requested, no d2t)\n", __func__);
++                LLAMA_LOG_INFO("%s: mtp_draft_vocab: full vocabulary (%s, no d2t)\n", __func__,
++                        auto_req ? "auto selected no subset" : "no subset requested");
 +            }
 +        }
 +
@@ -199975,7 +200079,7 @@ index d24aa1adb..81ba351ba 100644
          if (!cparams.flash_attn) {
              if (ggml_is_quantized(params.type_v)) {
                  throw std::runtime_error("quantized V cache was requested, but this requires Flash Attention");
-@@ -701,6 +1536,20 @@ llama_context::llama_context(
+@@ -701,6 +1558,20 @@ llama_context::llama_context(
  }
  
  llama_context::~llama_context() {
@@ -199996,7 +200100,7 @@ index d24aa1adb..81ba351ba 100644
      // wait for any pending asynchronous copies into the output buffers before they are freed
      synchronize();
  
-@@ -726,6 +1575,12 @@ llama_context::~llama_context() {
+@@ -726,6 +1597,12 @@ llama_context::~llama_context() {
              if (size_exp == size_act) {
                  LLAMA_LOG_DEBUG("%s: %10s compute buffer size is %8.4f MiB, matches expectation of %8.4f MiB\n",
                      __func__, ggml_backend_buft_name(buft), size_act / (1024.0*1024.0), size_exp / (1024.0*1024.0));
@@ -200009,7 +200113,7 @@ index d24aa1adb..81ba351ba 100644
              } else if ((sched_child || !ctx_children.empty()) && size_act > size_exp) {
                  // shared compute buffers also fit the graphs of the parent or child contexts
                  LLAMA_LOG_DEBUG("%s: %10s compute buffer size is %8.4f MiB, shared with the parent or child contexts, expectation %8.4f MiB\n",
-@@ -746,19 +1601,31 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
+@@ -746,19 +1623,31 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
              return;
          }
  
@@ -200044,7 +200148,7 @@ index d24aa1adb..81ba351ba 100644
              GGML_ASSERT(node.il >= 0);
  
              ggml_backend_t backend_fused = ggml_backend_sched_get_tensor_backend(sched.get(), node.tensor);
-@@ -766,7 +1633,11 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
+@@ -766,7 +1655,11 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
  
              // TODO: make this descriptor-specific; model.dev_layer() preserves the current behavior,
              // but is still wrong for cases like --no-kv-offload.
@@ -200057,7 +200161,7 @@ index d24aa1adb..81ba351ba 100644
  
              // ACCEL devices run ops of the CPU layers
              const bool is_cpu_accel = device_fused && device_layer &&
-@@ -783,14 +1654,86 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
+@@ -783,14 +1676,86 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
                  device_mismatch = true;
                  break;
              }
@@ -200145,7 +200249,7 @@ index d24aa1adb..81ba351ba 100644
          }
      };
  
-@@ -819,6 +1762,46 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
+@@ -819,6 +1784,46 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
          cparams.auto_fkvr = false;
      }
  
@@ -200192,7 +200296,7 @@ index d24aa1adb..81ba351ba 100644
      if (cparams.auto_fhc) {
          LLAMA_LOG_INFO("%s: resolving fused DeepSeek V4 HC support:\n", func);
          resolve(llm_fused_op_dsv4_hc_pre_probe,  cparams.fused_dsv4_hc_pre);
-@@ -856,7 +1839,7 @@ static int llama_graph_n_input_tensors(ggml_cgraph * gf) {
+@@ -856,7 +1861,7 @@ static int llama_graph_n_input_tensors(ggml_cgraph * gf) {
          for (int j = 0; j < GGML_MAX_SRC; ++j) {
              ggml_tensor * src = node->src[j];
              if (!src) {
@@ -200201,7 +200305,7 @@ index d24aa1adb..81ba351ba 100644
              }
              if (src->flags & GGML_TENSOR_FLAG_INPUT) {
                  users[src].push_back(node);
-@@ -877,6 +1860,46 @@ static int llama_graph_n_input_tensors(ggml_cgraph * gf) {
+@@ -877,6 +1882,46 @@ static int llama_graph_n_input_tensors(ggml_cgraph * gf) {
      return (int) users.size();
  }
  
@@ -200248,7 +200352,7 @@ index d24aa1adb..81ba351ba 100644
  void llama_context::sched_new(const sched_params & params) {
      // reusing the scheduler avoids reallocating its buffers (incl. the compute buffers)
      if (sched && params.can_reuse(sched_params_cur)) {
-@@ -959,6 +1982,16 @@ bool llama_context::sched_shareable() const {
+@@ -959,6 +2004,16 @@ bool llama_context::sched_shareable() const {
          return false;
      }
  
@@ -200265,7 +200369,7 @@ index d24aa1adb..81ba351ba 100644
      {
          const char * env = getenv("LLAMA_SHARE_COMPUTE_BUFFERS");
          if (env && atoi(env) == 0) {
-@@ -1030,23 +2063,52 @@ void llama_context::sched_reserve() {
+@@ -1030,23 +2085,52 @@ void llama_context::sched_reserve() {
          return;
      }
  
@@ -200319,7 +200423,7 @@ index d24aa1adb..81ba351ba 100644
      gf_res_reserve->set_max_nodes(max_nodes);
      gf_res_reserve->reset();
      for (auto & res : gf_res_prev) {
-@@ -1073,9 +2135,9 @@ void llama_context::sched_reserve() {
+@@ -1073,9 +2157,9 @@ void llama_context::sched_reserve() {
      }
  
      // avoid reserving graphs with zero outputs - assume one output per sequence
@@ -200331,7 +200435,7 @@ index d24aa1adb..81ba351ba 100644
  
      // auto flash attention is resolved only in the first reserve, before anything is stored in the memory
      const bool fa_auto_disabled = resolve_fused_ops(mctx.get(), n_seqs);
-@@ -1116,11 +2178,13 @@ void llama_context::sched_reserve() {
+@@ -1116,11 +2200,13 @@ void llama_context::sched_reserve() {
      int n_input_tensors_tg = -1;
  
      const uint32_t n_outputs_pp = std::min(n_tokens, cparams.n_outputs_max);
@@ -200346,7 +200450,7 @@ index d24aa1adb..81ba351ba 100644
          if (!gf) {
              if (cparams.pipeline_parallel) {
                  LLAMA_LOG_WARN("%s: compute buffer allocation failed, retrying without pipeline parallelism\n", __func__);
-@@ -1130,7 +2194,8 @@ void llama_context::sched_reserve() {
+@@ -1130,7 +2216,8 @@ void llama_context::sched_reserve() {
                      /*.parallel   =*/ false,
                      /*.op_offload =*/ cparams.op_offload,
                  });
@@ -200356,7 +200460,7 @@ index d24aa1adb..81ba351ba 100644
              }
              if (!gf) {
                  throw std::runtime_error("failed to allocate compute pp buffers");
-@@ -1167,7 +2232,10 @@ void llama_context::sched_reserve() {
+@@ -1167,7 +2254,10 @@ void llama_context::sched_reserve() {
          n_splits_tg = n_splits_pp;
          n_nodes_tg  = n_nodes_pp;
      } else {
@@ -200368,7 +200472,7 @@ index d24aa1adb..81ba351ba 100644
          if (!gf) {
              throw std::runtime_error("failed to allocate compute tg buffers");
          }
-@@ -1176,6 +2244,12 @@ void llama_context::sched_reserve() {
+@@ -1176,6 +2266,12 @@ void llama_context::sched_reserve() {
          n_nodes_tg         = ggml_graph_n_nodes(gf);
          n_inputs_tg        = get_gf_res_reserve()->inputs.size();
          n_input_tensors_tg = this->n_input_tensors;
@@ -200381,7 +200485,7 @@ index d24aa1adb..81ba351ba 100644
      }
  
      // reserve again with pp graph to avoid ggml-alloc reallocations during inference
-@@ -1189,10 +2263,13 @@ void llama_context::sched_reserve() {
+@@ -1189,10 +2285,13 @@ void llama_context::sched_reserve() {
                  // [TAG_RESERVE_DIAG_DECAY]
                  // the `inp_diag_decay` tensor size scales with `n_seq_tokens^2` which
                  // makes `n_seqs == 1` use more memory for the compute graph compared to `n_seqs > 1`
@@ -200397,7 +200501,7 @@ index d24aa1adb..81ba351ba 100644
          };
  
          if (!gf) {
-@@ -1200,6 +2277,12 @@ void llama_context::sched_reserve() {
+@@ -1200,6 +2299,12 @@ void llama_context::sched_reserve() {
          }
      }
  
@@ -200410,7 +200514,7 @@ index d24aa1adb..81ba351ba 100644
      for (size_t i = 0; i < backend_ptrs.size(); ++i) {
          ggml_backend_t             backend = backend_ptrs[i];
          ggml_backend_buffer_type_t buft    = backend_buft[i];
-@@ -1213,27 +2296,146 @@ void llama_context::sched_reserve() {
+@@ -1213,18 +2318,121 @@ void llama_context::sched_reserve() {
          }
      }
  
@@ -200435,10 +200539,6 @@ index d24aa1adb..81ba351ba 100644
 -                __func__,
 -                diff ? format(" (pp bs=%d, tg bs=%d)", n_tokens, n_seqs).c_str() : "",
 -                val(n_nodes_pp, n_nodes_tg).c_str(),
--                val(n_splits_pp, n_splits_tg).c_str(),
--                val(n_inputs_pp, n_inputs_tg).c_str(),
--                val(n_input_tensors_pp, n_input_tensors_tg).c_str());
--    }
 +        const bool lanes_req = cparams.two_lane_prefill;
 +        int n_gpu = 0;
 +        for (auto & backend : backends) {
@@ -200544,11 +200644,10 @@ index d24aa1adb..81ba351ba 100644
 +                __func__,
 +                diff ? format(" (pp bs=%d, tg bs=%d)", n_tokens, n_seqs).c_str() : "",
 +                val(n_nodes_pp, n_nodes_tg).c_str(),
-+                val(n_splits_pp, n_splits_tg).c_str(),
-+                val(n_inputs_pp, n_inputs_tg).c_str(),
-+                val(n_input_tensors_pp, n_input_tensors_tg).c_str());
-+    }
- 
+                 val(n_splits_pp, n_splits_tg).c_str(),
+                 val(n_inputs_pp, n_inputs_tg).c_str(),
+                 val(n_input_tensors_pp, n_input_tensors_tg).c_str());
+@@ -1233,7 +2441,23 @@ void llama_context::sched_reserve() {
      const int64_t t_end_us = ggml_time_us();
  
      LLAMA_LOG_INFO("%s: reserve took %.2f ms, sched copies = %d\n",
@@ -200573,7 +200672,7 @@ index d24aa1adb..81ba351ba 100644
  }
  
  void llama_context::synchronize() {
-@@ -1242,6 +2444,10 @@ void llama_context::synchronize() {
+@@ -1242,6 +2466,10 @@ void llama_context::synchronize() {
      }
  
      ggml_backend_sched_synchronize(sched.get());
@@ -200584,7 +200683,7 @@ index d24aa1adb..81ba351ba 100644
  
      // FIXME: if multiple single tokens are evaluated without a synchronization,
      // the stats will be added to the prompt evaluation stats
-@@ -1298,6 +2504,10 @@ uint32_t llama_context::n_ubatch() const {
+@@ -1298,6 +2526,10 @@ uint32_t llama_context::n_ubatch() const {
      return cparams.n_ubatch;
  }
  
@@ -200595,7 +200694,7 @@ index d24aa1adb..81ba351ba 100644
  uint32_t llama_context::n_seq_max() const {
      return cparams.n_seq_max;
  }
-@@ -1345,6 +2555,7 @@ bool llama_context::memory_update(bool optimize) {
+@@ -1345,6 +2577,7 @@ bool llama_context::memory_update(bool optimize) {
              res->reset();
          }
          gf_res_prev_active = nullptr;
@@ -200603,7 +200702,7 @@ index d24aa1adb..81ba351ba 100644
  
          // the memory update graphs use the compute buffer without the MoE cache banks
          if (moe_cache) {
-@@ -1373,7 +2584,7 @@ bool llama_context::memory_update(bool optimize) {
+@@ -1373,7 +2606,7 @@ bool llama_context::memory_update(bool optimize) {
              sizes_prev.push_back(ggml_backend_sched_get_buffer_size(sched.get(), backend));
          }
  
@@ -200612,7 +200711,7 @@ index d24aa1adb..81ba351ba 100644
          if (!gf) {
              LLAMA_LOG_ERROR("%s: failed to reserve graph after the memory update\n", __func__);
          }
-@@ -1470,8 +2681,10 @@ float * llama_context::get_embeddings_ith(int32_t i) {
+@@ -1470,8 +2703,10 @@ float * llama_context::get_embeddings_ith(int32_t i) {
          }
  
          const int64_t j = output_resolve_row(i);
@@ -200625,7 +200724,7 @@ index d24aa1adb..81ba351ba 100644
      } catch (const std::exception & err) {
          LLAMA_LOG_ERROR("%s: invalid embeddings id %d, reason: %s\n", __func__, i, err.what());
  #ifndef NDEBUG
-@@ -1691,12 +2904,12 @@ size_t llama_context::get_sampled_probs_count(int32_t idx) {
+@@ -1691,12 +2926,12 @@ size_t llama_context::get_sampled_probs_count(int32_t idx) {
  
  
  void llama_context::attach_threadpool(
@@ -200642,7 +200741,7 @@ index d24aa1adb..81ba351ba 100644
  }
  
  void llama_context::detach_threadpool() {
-@@ -1713,11 +2926,11 @@ void llama_context::set_n_threads(int32_t n_threads, int32_t n_threads_batch) {
+@@ -1713,11 +2948,11 @@ void llama_context::set_n_threads(int32_t n_threads, int32_t n_threads_batch) {
      cparams.n_threads_batch = n_threads_batch;
  }
  
@@ -200657,7 +200756,7 @@ index d24aa1adb..81ba351ba 100644
  
      for (auto & backend : backends) {
          auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend.get()));
-@@ -1760,11 +2973,23 @@ void llama_context::set_embeddings_nextn(bool value, bool masked) {
+@@ -1760,11 +2995,23 @@ void llama_context::set_embeddings_nextn(bool value, bool masked) {
      }
  }
  
@@ -200681,7 +200780,7 @@ index d24aa1adb..81ba351ba 100644
      cparams.embeddings_layer_inp[lid] = enable;
  
      // note: without this reserve, the draft acceptance drops to zero. not sure why - this is unexpected
-@@ -1882,6 +3107,20 @@ void llama_context::layer_inp_dev_alloc() {
+@@ -1882,6 +3129,20 @@ void llama_context::layer_inp_dev_alloc() {
      layer_inp_dev = ggml_new_tensor_2d(ctx_layer_inp_dev.get(), GGML_TYPE_F32, n_layer_inp*model.hparams.n_embd, cparams.n_batch);
      ggml_set_name(layer_inp_dev, "layer_inp_dev");
  
@@ -200702,7 +200801,7 @@ index d24aa1adb..81ba351ba 100644
      layer_inp_dev_dev = model.dev_output();
      auto * buft = layer_inp_dev_dev ? ggml_backend_dev_buffer_type(layer_inp_dev_dev) : ggml_backend_cpu_buffer_type();
  
-@@ -1917,6 +3156,7 @@ bool llama_context::h_nextn_dev_alloc() {
+@@ -1917,6 +3178,7 @@ bool llama_context::h_nextn_dev_alloc() {
          buf_h_nextn_dev.reset();
          ctx_h_nextn_dev.reset();
          ev_h_nextn_written_recorded = false;
@@ -200710,7 +200809,7 @@ index d24aa1adb..81ba351ba 100644
          ev_h_nextn_read_recorded    = false;
      };
  
-@@ -1955,6 +3195,7 @@ bool llama_context::h_nextn_dev_alloc() {
+@@ -1955,6 +3217,7 @@ bool llama_context::h_nextn_dev_alloc() {
      if (!buf_h_nextn_dev) {
          return fail("failed to allocate the h_nextn device buffer");
      }
@@ -200718,7 +200817,7 @@ index d24aa1adb..81ba351ba 100644
  
      if (!ev_h_nextn_written) {
          ev_h_nextn_written.reset(ggml_backend_event_new(h_nextn_dev_dev));
-@@ -1991,10 +3232,13 @@ bool llama_context::get_h_nextn_rows(int64_t row0, int64_t n_rows, float * out)
+@@ -1991,10 +3254,13 @@ bool llama_context::get_h_nextn_rows(int64_t row0, int64_t n_rows, float * out)
      if (h_nextn_dev == nullptr || row0 < 0 || n_rows < 0 || row0 + n_rows > h_nextn_dev->ne[1]) {
          return false;
      }
@@ -200736,7 +200835,7 @@ index d24aa1adb..81ba351ba 100644
      }
      ggml_backend_tensor_get(h_nextn_dev, out, row0*h_nextn_dev->nb[1], n_rows*h_nextn_dev->nb[1]);
      return true;
-@@ -2007,199 +3251,1131 @@ bool llama_context::set_h_nextn_rows(int64_t row0, int64_t n_rows, const float *
+@@ -2007,199 +3273,1131 @@ bool llama_context::set_h_nextn_rows(int64_t row0, int64_t n_rows, const float *
      // a reader may still read these rows
      if (ev_h_nextn_read_recorded) {
          ggml_backend_event_synchronize(ev_h_nextn_read.get());
@@ -201187,6 +201286,10 @@ index d24aa1adb..81ba351ba 100644
 -                int32_t   il_start,
 -                int32_t   il_end) {
 -    LLAMA_LOG_DEBUG("%s: il_start = %d, il_end = %d\n", __func__, il_start, il_end);
+-
+-    bool res = cvec->apply(model, data, len, n_embd, il_start, il_end);
+-
+-    sched_need_reserve = true;
 +    struct launch_lane {
 +        mtp_greedy_lane * lane;
 +        ggml_backend_t    backend;
@@ -201196,7 +201299,7 @@ index d24aa1adb..81ba351ba 100644
 +    };
 +    launch_lane plan[MTP_GREEDY_MAX_LANES];
  
--    bool res = cvec->apply(model, data, len, n_embd, il_start, il_end);
+-    return res;
 +    for (size_t i = 0; i < n_spans; ++i) {
 +        const mtp_greedy_lane_span & span = spans[i];
 +        if (span.device < 0 || (size_t) span.device >= mtp_greedy_lanes.size()) {
@@ -201258,8 +201361,9 @@ index d24aa1adb..81ba351ba 100644
 +    }
 +    mtp_greedy_launched = true;
 +    return true;
-+}
-+
+ }
+ 
+-llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
 +// MTP-CHAIN Ph1 / P2-1: samplers were skipped for the fast greedy path but its launch did not run.
 +// Force the raw-logits readback and neutralize stale backend-sampling rows so CPU sampling never
 +// reads old data.  Returns true when the caller must read logits back (force_raw_logits).
@@ -201619,13 +201723,12 @@ index d24aa1adb..81ba351ba 100644
 +    LLAMA_LOG_DEBUG("%s: il_start = %d, il_end = %d\n", __func__, il_start, il_end);
 +
 +    bool res = cvec->apply(model, data, len, n_embd, il_start, il_end);
- 
-     sched_need_reserve = true;
- 
-     return res;
- }
- 
--llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
++
++    sched_need_reserve = true;
++
++    return res;
++}
++
 +    // OPEN 2: how much wider than the last settled narrow layout the live work region must be before the
 +    // compute reserve is dropped and re-reserved.  A material difference only -- the narrow layout varies a
 +    // little between a 1-token decode and an `n_rs_seq + 1`-token verify pass, and dropping for that would
@@ -201979,7 +202082,7 @@ index d24aa1adb..81ba351ba 100644
  
          //const auto t_start_us = ggml_time_us();
  
-@@ -2218,7 +4394,26 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -2218,7 +4416,26 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
              return nullptr;
          }
  
@@ -202007,7 +202110,7 @@ index d24aa1adb..81ba351ba 100644
              LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
              // a failed allocation can free the compute buffer, and a new one at the same address does not hold the MoE cache banks
              if (moe_cache) {
-@@ -2228,23 +4423,49 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -2228,23 +4445,49 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
              return nullptr;
          }
  
@@ -202059,7 +202162,7 @@ index d24aa1adb..81ba351ba 100644
      const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
      if (status != GGML_STATUS_SUCCESS) {
          LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
-@@ -2252,12 +4473,19 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -2252,12 +4495,19 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
          return nullptr;
      }
  
@@ -202079,7 +202182,7 @@ index d24aa1adb..81ba351ba 100644
      if (batch_inp.tokens.empty()) {
          LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
          return -1;
-@@ -2387,12 +4615,18 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
+@@ -2387,12 +4637,18 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
          switch (cparams.pooling_type) {
              case LLAMA_POOLING_TYPE_NONE:
                  {
@@ -202102,7 +202205,7 @@ index d24aa1adb..81ba351ba 100644
                  } break;
              case LLAMA_POOLING_TYPE_MEAN:
              case LLAMA_POOLING_TYPE_CLS:
-@@ -2405,11 +4639,13 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
+@@ -2405,11 +4661,13 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
                          const llama_seq_id seq_id  = ubatch.seq_id_unq[s];
                          const int32_t      seq_idx = ubatch.seq_idx[seq_id];
  
@@ -202121,7 +202224,7 @@ index d24aa1adb..81ba351ba 100644
                      }
                  } break;
              case LLAMA_POOLING_TYPE_RANK:
-@@ -2525,7 +4761,59 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
+@@ -2525,7 +4783,59 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
      return false; // all sequences use backend sampling
  }
  
@@ -202181,7 +202284,7 @@ index d24aa1adb..81ba351ba 100644
      if (!memory) {
          LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
          return encode(batch_inp);
-@@ -2549,7 +4837,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2549,7 +4859,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
      }
  
      const bool has_state_row = !batch_inp.tokens.empty() && batch_inp.tokens[0].state_row >= 0;
@@ -202190,7 +202293,7 @@ index d24aa1adb..81ba351ba 100644
          LLAMA_LOG_ERROR("%s: this context cannot read state rows (needs an MTP context and an h_nextn device buffer in ctx_state_src)\n", __func__);
          return -1;
      }
-@@ -2563,7 +4851,17 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2563,7 +4873,17 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
      const bool output_all   = cparams.embeddings;
      // non-causal attention needs the whole sequence in one ubatch
      const bool embd_all     = output_all || !cparams.causal_attn;
@@ -202209,7 +202312,7 @@ index d24aa1adb..81ba351ba 100644
  
      const uint32_t n_seq_max = cparams.kv_unified ? LLAMA_MAX_SEQ : cparams.n_seq_max;
  
-@@ -2658,6 +4956,29 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2658,6 +4978,29 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
      output_swaps.clear();
      embd_batch_idxs.clear();
  
@@ -202239,7 +202342,7 @@ index d24aa1adb..81ba351ba 100644
      sched_reserve();
  
      bool did_optimize = false;
-@@ -2667,8 +4988,32 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2667,8 +5010,32 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
  
      llama_memory_context_ptr mctx;
  
@@ -202273,7 +202376,7 @@ index d24aa1adb..81ba351ba 100644
          if (!mctx) {
              return -2;
          }
-@@ -2717,12 +5062,31 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2717,12 +5084,31 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
      };
  
      // start a new sampling transaction for this logical batch
@@ -202308,7 +202411,7 @@ index d24aa1adb..81ba351ba 100644
  
      // ordering for the layer input device buffer
      llama_context * inject_src     = has_embd_row ? cparams.ctx_other : nullptr;
-@@ -2743,21 +5107,274 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2743,21 +5129,274 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
      }
  
      // ordering for the h_nextn device buffer, as for the layer input buffer
@@ -202589,7 +202692,7 @@ index d24aa1adb..81ba351ba 100644
      do {
          const auto & ubatch = mctx->get_ubatch();
  
-@@ -2779,6 +5396,61 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2779,6 +5418,61 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
  
          ggml_status status;
  
@@ -202651,7 +202754,7 @@ index d24aa1adb..81ba351ba 100644
          const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
  
          if (!res) {
-@@ -2827,8 +5499,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2827,8 +5521,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
  
          auto * t_embd_span = cparams.embeddings && ubatch.span ? res->get_embd_span() : nullptr;
  
@@ -202667,7 +202770,7 @@ index d24aa1adb..81ba351ba 100644
              ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
              GGML_ASSERT(backend_res != nullptr);
              GGML_ASSERT(logits.data != nullptr);
-@@ -2852,15 +5530,16 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2852,15 +5552,16 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
              switch (cparams.pooling_type) {
                  case LLAMA_POOLING_TYPE_NONE:
                      {
@@ -202689,7 +202792,7 @@ index d24aa1adb..81ba351ba 100644
                          }
                      } break;
                  case LLAMA_POOLING_TYPE_MEAN:
-@@ -2870,16 +5549,16 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2870,16 +5571,16 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                          // extract sequence embeddings (cleared before processing each batch)
                          auto & embd_seq_out = embd_seq;
  
@@ -202711,7 +202814,7 @@ index d24aa1adb..81ba351ba 100644
                          }
                      } break;
                  case LLAMA_POOLING_TYPE_RANK:
-@@ -2905,32 +5584,50 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2905,32 +5606,50 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
          }
  
          // [TAG_EXTRACT_TARGET_EMBEDDINGS]
@@ -202774,7 +202877,7 @@ index d24aa1adb..81ba351ba 100644
              const auto & batch_idxs = ubatch.data->batch_idxs;
              embd_batch_idxs.insert(embd_batch_idxs.end(), batch_idxs.begin(), batch_idxs.end());
          }
-@@ -2946,8 +5643,16 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2946,8 +5665,16 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
          }
  
          n_outputs_prev += n_outputs;
@@ -202793,7 +202896,7 @@ index d24aa1adb..81ba351ba 100644
  
      if (layer_inp_dev && ev_layer_inp_written) {
          ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
-@@ -2955,6 +5660,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2955,6 +5682,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
      if (write_h_nextn) {
          ggml_backend_event_record(ev_h_nextn_written.get(), h_nextn_backend);
          ev_h_nextn_written_recorded = true;
@@ -202801,7 +202904,7 @@ index d24aa1adb..81ba351ba 100644
      }
      if (state_src) {
          if (state_backend) {
-@@ -3033,15 +5739,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -3033,15 +5761,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
  // output
  //
  
@@ -202819,7 +202922,7 @@ index d24aa1adb..81ba351ba 100644
      const auto n_embd_out   = hparams.n_embd_out();
      const auto n_embd_nextn = hparams.n_embd_nextn();
  
-@@ -3057,7 +5762,6 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
+@@ -3057,7 +5784,6 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
  
      size_t backend_float_count = 0;
      size_t backend_token_count = 0;
@@ -202827,7 +202930,7 @@ index d24aa1adb..81ba351ba 100644
  
      logits.size     = has_logits     ? n_vocab*n_outputs_max     : 0;
      embd.size       = has_embd       ? n_embd_out*n_outputs_max  : 0;
-@@ -3069,11 +5773,9 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
+@@ -3069,11 +5795,9 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
          embd_nextn.size = (size_t) n_embd_nextn * n_batch;
      }
  
@@ -202842,7 +202945,7 @@ index d24aa1adb..81ba351ba 100644
  
      // Allocate backend sampling output buffers if there are backend samplers configured.
      const bool has_sampling = !sampling.samplers.empty();
-@@ -3089,8 +5791,8 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
+@@ -3089,8 +5813,8 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
  
      const size_t prev_size = buf_output ? ggml_backend_buffer_get_size(buf_output.get()) : 0;
      const size_t new_size  =
@@ -202853,7 +202956,7 @@ index d24aa1adb..81ba351ba 100644
  
      // alloc only when more than the current capacity is required
      // TODO: also consider shrinking the buffer
-@@ -3107,18 +5809,9 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
+@@ -3107,18 +5831,9 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
              logits.data = nullptr;
              embd.data = nullptr;
              embd_nextn.data = nullptr;
@@ -202873,7 +202976,7 @@ index d24aa1adb..81ba351ba 100644
          buf_output.reset(ggml_backend_buft_alloc_buffer(buft, new_size));
          if (buf_output == nullptr) {
              LLAMA_LOG_ERROR("%s: failed to allocate output buffer of size %.2f MiB\n", __func__, new_size / (1024.0 * 1024.0));
-@@ -3141,15 +5834,6 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
+@@ -3141,15 +5856,6 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
      embd_nextn = has_embd_nextn ? buffer_view<float>{(float *) (base + offset), embd_nextn.size} : buffer_view<float>{nullptr, 0};
      offset += embd_nextn.size * sizeof(float);
  
@@ -202889,7 +202992,7 @@ index d24aa1adb..81ba351ba 100644
      if (has_sampling) {
          sampling.logits = {(float *) (base + offset), (size_t)(n_vocab*n_outputs_max)};
          offset += sampling.logits.size * sizeof(float);
-@@ -3196,11 +5880,88 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
+@@ -3196,11 +5902,88 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
      return n_outputs_max;
  }
  
@@ -202981,7 +203084,7 @@ index d24aa1adb..81ba351ba 100644
      for (uint32_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
          if (!cparams.embeddings_layer_inp[il]) {
              continue;
-@@ -3223,7 +5984,7 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
+@@ -3223,7 +6006,7 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
          const size_t dst_offset = token_offset * row_floats;
          GGML_ASSERT(dst_offset + nfloats <= embd_layer_inp[il].size);
  
@@ -202990,7 +203093,7 @@ index d24aa1adb..81ba351ba 100644
          GGML_ASSERT(backend != nullptr);
          // Tensor-split backends require a zero source offset.
          ggml_backend_tensor_get_async(backend, t, embd_layer_inp[il].data + dst_offset, 0, nbytes);
-@@ -3249,8 +6010,9 @@ void llama_context::output_reorder() {
+@@ -3249,8 +6032,9 @@ void llama_context::output_reorder() {
          }
  
          if (embd.size > 0) {
@@ -203002,7 +203105,7 @@ index d24aa1adb..81ba351ba 100644
              }
          }
  
-@@ -3342,6 +6104,13 @@ uint32_t llama_context::graph_max_nodes() const {
+@@ -3342,6 +6126,13 @@ uint32_t llama_context::graph_max_nodes() const {
          res += llama_sampler_backend_n_nodes(sampler) * cparams.n_outputs_max_per_seq;
      }
  
@@ -203016,7 +203119,7 @@ index d24aa1adb..81ba351ba 100644
      if (cparams.training) {
          res *= 4;
      }
-@@ -3349,12 +6118,31 @@ uint32_t llama_context::graph_max_nodes() const {
+@@ -3349,12 +6140,31 @@ uint32_t llama_context::graph_max_nodes() const {
      return res;
  }
  
@@ -203052,7 +203155,7 @@ index d24aa1adb..81ba351ba 100644
  }
  
  // pack sampler outputs into as few sequences as possible before using sequences without samplers
-@@ -3415,42 +6203,80 @@ static void ubatch_prepare_reserve(
+@@ -3415,42 +6225,80 @@ static void ubatch_prepare_reserve(
  }
  
  ggml_cgraph * llama_context::graph_reserve(
@@ -203143,7 +203246,7 @@ index d24aa1adb..81ba351ba 100644
      // check the graph before scheduling: cross-backend copies break the producer chain that the check follows
      if (!hadamard_verified && gf && (!model.hdmd.rot.empty() || !model.hdmd.inv.empty())) {
          llama_verify_hadamard_graph(gf, model.hdmd.rot, model.hdmd.inv, moe_cache.get());
-@@ -3473,18 +6299,44 @@ ggml_cgraph * llama_context::graph_reserve(
+@@ -3473,18 +6321,44 @@ ggml_cgraph * llama_context::graph_reserve(
      // initialize scheduler with the specified graph
      if (split_only) {
          if (sizes) {
@@ -203197,7 +203300,7 @@ index d24aa1adb..81ba351ba 100644
      }
  
      return gf;
-@@ -3494,13 +6346,39 @@ llm_graph_params llama_context::graph_params(
+@@ -3494,13 +6368,39 @@ llm_graph_params llama_context::graph_params(
                          llm_graph_result * res,
                        const llama_ubatch & ubatch,
              const llama_memory_context_i * mctx,
@@ -203239,7 +203342,7 @@ index d24aa1adb..81ba351ba 100644
          /*.backend_cpu =*/ backend_cpu,
          /*.cvec        =*/ cvec.get(),
          /*.loras       =*/ loras.get(),
-@@ -3509,10 +6387,15 @@ llm_graph_params llama_context::graph_params(
+@@ -3509,10 +6409,15 @@ llm_graph_params llama_context::graph_params(
          /*.moe_cache   =*/ moe_cache.get(),
          /*.layer_inp_dev =*/ layer_inp_dev,
          /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
@@ -203258,7 +203361,7 @@ index d24aa1adb..81ba351ba 100644
          /*.n_outputs   =*/ n_outputs,
          /*.cb          =*/ graph_get_cb(),
          /*.res         =*/ res,
-@@ -3541,6 +6424,11 @@ void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph
+@@ -3541,6 +6446,11 @@ void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph
  ggml_status llama_context::graph_compute(
              ggml_cgraph * gf,
                     bool   batched) {
@@ -203270,7 +203373,7 @@ index d24aa1adb..81ba351ba 100644
      int n_threads        = batched ? cparams.n_threads_batch : cparams.n_threads;
      ggml_threadpool_t tp = batched ? threadpool_batch        : threadpool;
  
-@@ -3560,7 +6448,14 @@ ggml_status llama_context::graph_compute(
+@@ -3560,7 +6470,14 @@ ggml_status llama_context::graph_compute(
          set_n_threads_fn.second(set_n_threads_fn.first, n_threads);
      }
  
@@ -203286,7 +203389,7 @@ index d24aa1adb..81ba351ba 100644
  
      auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
      if (status != GGML_STATUS_SUCCESS) {
-@@ -3577,97 +6472,44 @@ ggml_status llama_context::graph_compute(
+@@ -3577,97 +6494,44 @@ ggml_status llama_context::graph_compute(
      return status;
  }
  
@@ -203415,7 +203518,7 @@ index d24aa1adb..81ba351ba 100644
  }
  
  llm_graph_cb llama_context::graph_get_cb() const {
-@@ -3688,7 +6530,7 @@ llm_graph_cb llama_context::graph_get_cb() const {
+@@ -3688,7 +6552,7 @@ llm_graph_cb llama_context::graph_get_cb() const {
                  for (const auto & backend : backends) {
                      if (ggml_backend_get_device(backend.get()) == dev_layer) {
                          if (ggml_backend_supports_op(backend.get(), cur)) {
@@ -203424,7 +203527,7 @@ index d24aa1adb..81ba351ba 100644
                          }
                      }
                  }
-@@ -3736,15 +6578,36 @@ uint64_t llama_state_seq_compat_id(const llama_context * ctx) {
+@@ -3736,15 +6600,36 @@ uint64_t llama_state_seq_compat_id(const llama_context * ctx) {
      add(cparams.ctx_type);
      add(cparams.n_rs_seq);
      add(cparams.causal_attn);
@@ -203468,7 +203571,7 @@ index d24aa1adb..81ba351ba 100644
          add(rp.n_rot);
          add(rp.n_offs);
          add(rp.type);
-@@ -3756,46 +6619,887 @@ uint64_t llama_state_seq_compat_id(const llama_context * ctx) {
+@@ -3756,46 +6641,887 @@ uint64_t llama_state_seq_compat_id(const llama_context * ctx) {
          add(rp.beta_fast);
          add(rp.beta_slow);
          io.write_string(rp.factors ? ggml_get_name(rp.factors) : "");
@@ -204384,7 +204487,7 @@ index d24aa1adb..81ba351ba 100644
          if (winfos.empty()) {
              return;
          }
-@@ -3860,13 +7564,257 @@ private:
+@@ -3860,13 +7586,257 @@ private:
          size_t offset;
      };
      std::vector<write_info> winfos;
@@ -204643,7 +204746,7 @@ index d24aa1adb..81ba351ba 100644
          if (rinfos.empty()) {
              return;
          }
-@@ -3924,6 +7872,7 @@ public:
+@@ -3924,6 +7894,7 @@ public:
  private:
      const uint8_t * ptr;
      const uint8_t * base_ptr;
@@ -204651,7 +204754,7 @@ index d24aa1adb..81ba351ba 100644
      size_t buf_size = 0;
      size_t size_read = 0;
  
-@@ -3988,7 +7937,8 @@ private:
+@@ -3988,7 +7959,8 @@ private:
  
  class llama_io_write_device : public llama_io_write_i {
  public:
@@ -204661,7 +204764,7 @@ index d24aa1adb..81ba351ba 100644
      }
  
      ~llama_io_write_device() {
-@@ -4078,9 +8028,30 @@ public:
+@@ -4078,9 +8050,30 @@ public:
                  }
              }
  
@@ -204695,7 +204798,7 @@ index d24aa1adb..81ba351ba 100644
          }
      }
  
-@@ -4117,11 +8088,13 @@ private:
+@@ -4117,11 +8110,13 @@ private:
      std::vector<write_info> winfos;
  
      llama_memory_buffers & mbufs;
@@ -204710,7 +204813,7 @@ index d24aa1adb..81ba351ba 100644
      }
  
      ~llama_io_read_device() {
-@@ -4177,10 +8150,16 @@ public:
+@@ -4177,10 +8172,16 @@ public:
                  }
  
                  if (same_chunking) {
@@ -204731,7 +204834,7 @@ index d24aa1adb..81ba351ba 100644
                      continue;
                  }
              }
-@@ -4189,6 +8168,12 @@ public:
+@@ -4189,6 +8190,12 @@ public:
              // with a byte cursor. Write and read enumerate the same logical data in the same order but may chunk
              // it differently (even with an equal number of tensors), so copy across tensor boundaries rather than
              // 1:1 by index.
@@ -204744,7 +204847,7 @@ index d24aa1adb..81ba351ba 100644
              const size_t total = mbuf_cur.total_size;
  
              ggml_init_params params_scratch = {
-@@ -4198,6 +8183,9 @@ public:
+@@ -4198,6 +8205,9 @@ public:
              };
              ggml_context * ctx_scratch = ggml_init(params_scratch);
  
@@ -204754,7 +204857,7 @@ index d24aa1adb..81ba351ba 100644
              size_t src_pos  = 0;
              size_t dst_pos  = 0;
              size_t src_j    = 0;
-@@ -4205,11 +8193,6 @@ public:
+@@ -4205,11 +8215,6 @@ public:
              size_t src_base = 0;
              size_t dst_base = 0;
  
@@ -204766,7 +204869,7 @@ index d24aa1adb..81ba351ba 100644
              while (src_pos < total) {
                  const auto & src_t = mbuf_cur.cpy[src_j];
                  const auto & dst_t = mbuf.org[dst_i];
-@@ -4222,16 +8205,21 @@ public:
+@@ -4222,16 +8227,21 @@ public:
  
                  const size_t n_copy = std::min(src_size - src_off, dst_size - dst_off);
  
@@ -204797,7 +204900,7 @@ index d24aa1adb..81ba351ba 100644
  
                  src_pos += n_copy;
                  dst_pos += n_copy;
-@@ -4255,7 +8243,27 @@ public:
+@@ -4255,7 +8265,27 @@ public:
                  GGML_ASSERT(ggml_nbytes(mbuf.org[i]) == 0);
              }
  
@@ -204826,7 +204929,7 @@ index d24aa1adb..81ba351ba 100644
  
              ggml_free(ctx_scratch);
          }
-@@ -4301,6 +8309,7 @@ private:
+@@ -4301,6 +8331,7 @@ private:
      std::vector<read_info> rinfos;
  
      const llama_memory_buffers & mbufs;
@@ -204834,7 +204937,7 @@ index d24aa1adb..81ba351ba 100644
  };
  
  size_t llama_context::state_get_size() {
-@@ -4314,7 +8323,7 @@ size_t llama_context::state_get_size() {
+@@ -4314,7 +8345,7 @@ size_t llama_context::state_get_size() {
  }
  
  size_t llama_context::state_get_data(uint8_t * dst, size_t size) {
@@ -204843,7 +204946,7 @@ index d24aa1adb..81ba351ba 100644
      try {
          return state_write_data(io);
      } catch (const std::exception & err) {
-@@ -4324,7 +8333,7 @@ size_t llama_context::state_get_data(uint8_t * dst, size_t size) {
+@@ -4324,7 +8355,7 @@ size_t llama_context::state_get_data(uint8_t * dst, size_t size) {
  }
  
  size_t llama_context::state_set_data(const uint8_t * src, size_t size) {
@@ -204852,7 +204955,7 @@ index d24aa1adb..81ba351ba 100644
      try {
          return state_read_data(io);
      } catch (const std::exception & err) {
-@@ -4352,9 +8361,9 @@ size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_fl
+@@ -4352,9 +8383,9 @@ size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_fl
  size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags) {
      std::unique_ptr<llama_io_write_i> io;
      if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
@@ -204864,7 +204967,7 @@ index d24aa1adb..81ba351ba 100644
      }
  
      try {
-@@ -4369,7 +8378,9 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
+@@ -4369,7 +8400,9 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
  }
  
  size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags) {
@@ -204875,7 +204978,7 @@ index d24aa1adb..81ba351ba 100644
  
      try {
          if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
-@@ -4388,7 +8399,7 @@ size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * sr
+@@ -4388,7 +8421,7 @@ size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * sr
                  throw std::runtime_error(format("no device state stored for seq_id %d", seq_id_read));
              }
  
@@ -204884,7 +204987,7 @@ index d24aa1adb..81ba351ba 100644
          }
  
          uint32_t magic_read;
-@@ -4634,6 +8645,59 @@ void llama_context::perf_reset() {
+@@ -4634,6 +8667,59 @@ void llama_context::perf_reset() {
      // note: the reallocation counters are not reset - they track the lifetime totals for this context
  }
  
@@ -204944,7 +205047,7 @@ index d24aa1adb..81ba351ba 100644
  llama_memory_breakdown llama_context::memory_breakdown() const {
      std::map<ggml_backend_buffer_type_t, llama_memory_breakdown_data> ret;
      for (const auto & [buft, size] : model.memory_breakdown()) {
-@@ -4644,23 +8708,40 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
+@@ -4644,23 +8730,40 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
              ret[buft].context += size;
          }
      }
@@ -204987,7 +205090,7 @@ index d24aa1adb..81ba351ba 100644
          }
      }
      return ret;
-@@ -4694,12 +8775,12 @@ static void llama_set_param(struct ggml_tensor * tensor, llama_opt_param_filter
+@@ -4694,12 +8797,12 @@ static void llama_set_param(struct ggml_tensor * tensor, llama_opt_param_filter
      ggml_set_param(tensor);
  }
  
@@ -205004,7 +205107,7 @@ index d24aa1adb..81ba351ba 100644
      GGML_ASSERT(n_batch                    % n_ubatch == 0);
  
      if (cparams.flash_attn) {
-@@ -4729,22 +8810,22 @@ void llama_context::opt_init(struct llama_model * model, struct llama_opt_params
+@@ -4729,22 +8832,22 @@ void llama_context::opt_init(struct llama_model * model, struct llama_opt_params
      void * param_filter_ud              = lopt_params.param_filter_ud;
  
    //llama_set_param(model->tok_embd,        param_filter, param_filter_ud); // FIXME
@@ -205043,7 +205146,7 @@ index d24aa1adb..81ba351ba 100644
          for (size_t i = 0; i < sizeof(layer)/sizeof(struct ggml_tensor *); ++i) {
              llama_set_param(reinterpret_cast<struct ggml_tensor **>(&layer)[i], param_filter, param_filter_ud);
          }
-@@ -4818,12 +8899,15 @@ void llama_context::opt_epoch_iter(
+@@ -4818,12 +8921,15 @@ void llama_context::opt_epoch_iter(
                  break;
              }
  
@@ -205060,7 +205163,7 @@ index d24aa1adb..81ba351ba 100644
              res->reset();
  
              auto * gf = model.build_graph(gparams);
-@@ -4854,7 +8938,6 @@ void llama_context::opt_epoch_iter(
+@@ -4854,7 +8960,6 @@ void llama_context::opt_epoch_iter(
                      ggml_backend_tensor_set(labels, &onef, (pos_ubatch*labels->ne[0] + labels_sparse[ilabel])*sizeof(float), sizeof(float));
                  }
              }
@@ -205068,7 +205171,7 @@ index d24aa1adb..81ba351ba 100644
              ggml_opt_eval(opt_ctx, result);
              if (callback) {
                  callback(train, opt_ctx, dataset, result, idata_in_loop + (pos_ctx + pos_batch)/n_ubatch + 1, ndata_in_loop, t_loop_start);
-@@ -4923,10 +9006,12 @@ llama_context_params llama_context_default_params() {
+@@ -4923,10 +9028,12 @@ llama_context_params llama_context_default_params() {
          /*.n_ubatch                    =*/ 512,
          /*.n_seq_max                   =*/ 1,
          /*.n_rs_seq                    =*/ 0,
@@ -205081,7 +205184,7 @@ index d24aa1adb..81ba351ba 100644
          /*.ctx_type                    =*/ LLAMA_CONTEXT_TYPE_DEFAULT,
          /*.rope_scaling_type           =*/ LLAMA_ROPE_SCALING_TYPE_UNSPECIFIED,
          /*.pooling_type                =*/ LLAMA_POOLING_TYPE_UNSPECIFIED,
-@@ -4954,14 +9039,96 @@ llama_context_params llama_context_default_params() {
+@@ -4954,14 +9061,96 @@ llama_context_params llama_context_default_params() {
          /*.op_offload                  =*/ true,
          /*.swa_full                    =*/ true,
          /*.kv_unified                  =*/ false,
@@ -205178,7 +205281,7 @@ index d24aa1adb..81ba351ba 100644
  llama_context * llama_init_from_model(
                   llama_model * model,
          llama_context_params   params) {
-@@ -4985,7 +9152,7 @@ llama_context * llama_init_from_model(
+@@ -4985,7 +9174,7 @@ llama_context * llama_init_from_model(
          params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
      }
  
@@ -205187,7 +205290,7 @@ index d24aa1adb..81ba351ba 100644
          if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO) {
              LLAMA_LOG_INFO("%s: enabling flash_attn since it is required for SPLIT_MODE_TENSOR\n", __func__);
              params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
-@@ -4997,10 +9164,73 @@ llama_context * llama_init_from_model(
+@@ -4997,10 +9186,73 @@ llama_context * llama_init_from_model(
          if (model->get_split_state_ud.n_devices == 1) {
              LLAMA_LOG_WARN("%s: SPLIT_MODE_TENSOR being used for a single device is not recommended\n", __func__);
          }
@@ -205263,7 +205366,7 @@ index d24aa1adb..81ba351ba 100644
          return nullptr;
      }
  
-@@ -5103,7 +9333,16 @@ llama_context * llama_init_from_model(
+@@ -5103,7 +9355,16 @@ llama_context * llama_init_from_model(
  
          return ctx;
      } catch (const std::exception & err) {
@@ -205281,7 +205384,7 @@ index d24aa1adb..81ba351ba 100644
      }
  
      return nullptr;
-@@ -5129,6 +9368,10 @@ uint32_t llama_n_ubatch(const llama_context * ctx) {
+@@ -5129,6 +9390,10 @@ uint32_t llama_n_ubatch(const llama_context * ctx) {
      return ctx->n_ubatch();
  }
  
@@ -205292,7 +205395,7 @@ index d24aa1adb..81ba351ba 100644
  uint32_t llama_n_seq_max(const llama_context * ctx) {
      return ctx->n_seq_max();
  }
-@@ -5141,6 +9384,10 @@ bool llama_uses_kv_rows(const llama_context * ctx) {
+@@ -5141,6 +9406,10 @@ bool llama_uses_kv_rows(const llama_context * ctx) {
      return ctx->uses_kv_rows();
  }
  
@@ -205303,7 +205406,7 @@ index d24aa1adb..81ba351ba 100644
  const llama_model * llama_get_model(const llama_context * ctx) {
      return &ctx->get_model();
  }
-@@ -5218,6 +9465,17 @@ float * llama_get_embeddings(llama_context * ctx) {
+@@ -5218,6 +9487,17 @@ float * llama_get_embeddings(llama_context * ctx) {
      return ctx->get_embeddings();
  }
  
@@ -205321,7 +205424,7 @@ index d24aa1adb..81ba351ba 100644
  float * llama_get_embeddings_ith(llama_context * ctx, int32_t i) {
      ctx->synchronize();
  
-@@ -5230,6 +9488,10 @@ float * llama_get_embeddings_seq(llama_context * ctx, llama_seq_id seq_id) {
+@@ -5230,6 +9510,10 @@ float * llama_get_embeddings_seq(llama_context * ctx, llama_seq_id seq_id) {
      return ctx->get_embeddings_seq(seq_id);
  }
  
@@ -205332,7 +205435,7 @@ index d24aa1adb..81ba351ba 100644
  uint32_t llama_n_spans_max(const llama_context * ctx) {
      return llm_graph_n_spans_max(ctx->get_cparams());
  }
-@@ -5260,6 +9522,38 @@ bool llama_set_ctx_state_src(llama_context * ctx, llama_context * ctx_src) {
+@@ -5260,6 +9544,38 @@ bool llama_set_ctx_state_src(llama_context * ctx, llama_context * ctx_src) {
      return ctx->set_ctx_state_src(ctx_src);
  }
  
@@ -205371,7 +205474,7 @@ index d24aa1adb..81ba351ba 100644
  bool llama_set_embeddings_layer_inp_attn(llama_context * ctx, bool value) {
      return ctx->set_embeddings_layer_inp_attn(value);
  }
-@@ -5280,6 +9574,14 @@ void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
+@@ -5280,6 +9596,14 @@ void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
      ctx->set_nextn_layer_offset(offset);
  }
  
@@ -205386,7 +205489,7 @@ index d24aa1adb..81ba351ba 100644
  llama_memory_t llama_get_memory(const struct llama_context * ctx) {
      if (!ctx) {
          return nullptr;
-@@ -5704,6 +10006,22 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
+@@ -5704,6 +10028,22 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
      return ctx->memory_breakdown();
  }
  
@@ -207490,7 +207593,7 @@ index 000000000..e2fccc18b
 +                                               : "the pinned host master (ROCm_Host)");
 +}
 diff --git a/src/llama-ext.h b/src/llama-ext.h
-index 3df9d7411..aee36373f 100644
+index 3df9d7411..49dfdb220 100644
 --- a/src/llama-ext.h
 +++ b/src/llama-ext.h
 @@ -10,6 +10,7 @@
@@ -207501,10 +207604,24 @@ index 3df9d7411..aee36373f 100644
  #include <vector>
  
  //
-@@ -48,6 +49,11 @@ LLAMA_API bool llama_arch_supports_save(llm_arch arch);
+@@ -48,6 +49,25 @@ LLAMA_API bool llama_arch_supports_save(llm_arch arch);
  
  LLAMA_API bool llama_uses_kv_rows(const struct llama_context * ctx);
  
++// MTP draft-vocabulary auto resolution / fit estimate (block 0012; --spec-draft-mtp-vocab auto).
++// n_devices is the physical split count (llama_model_n_devices_split), not devices.size() (which is
++// 1 for the Meta wrapper of a tensor split).
++LLAMA_API int32_t llama_model_n_devices_split(const struct llama_model * model);
++LLAMA_API void llama_model_mtp_draft_vocab_estimate(
++        const struct llama_model * model,
++        int32_t requested_n,          // 0 off, >0 explicit N, -1 auto
++        int32_t n_devices,
++        bool shared_target_head,
++        int32_t * n_resolved,
++        int32_t * n_sel,
++        size_t * per_device_bytes,
++        size_t * total_bytes);
++
 +// true when the context's rollback window is also a hard draft cap (today only NemoChonk under tensor split):
 +// drafts longer than llama_n_rs_seq() would take the checkpoint path, which is not exact for NemoChonk, so the
 +// server caps every draft (including ngram-mod) at llama_n_rs_seq() when this is true.
@@ -207513,7 +207630,7 @@ index 3df9d7411..aee36373f 100644
  // Make the layer inputs enabled with llama_set_embeddings_layer_inp() read the input of the layer's attention
  // instead of the layer input. Returns false if the model has no such tap (only hyper-connection models do).
  LLAMA_API bool llama_set_embeddings_layer_inp_attn(struct llama_context * ctx, bool value);
-@@ -62,6 +68,16 @@ LLAMA_API struct ggml_cgraph * llama_graph_reserve(
+@@ -62,6 +82,16 @@ LLAMA_API struct ggml_cgraph * llama_graph_reserve(
  // Get the default ggml_type for a given ftype.
  LLAMA_API ggml_type llama_ftype_get_default_type(llama_ftype ftype);
  
@@ -207530,7 +207647,7 @@ index 3df9d7411..aee36373f 100644
  struct quantize_state_impl;
  
  LLAMA_API quantize_state_impl * llama_quant_init(
-@@ -137,6 +153,13 @@ using llama_memory_breakdown = std::map<ggml_backend_buffer_type_t, llama_memory
+@@ -137,6 +167,13 @@ using llama_memory_breakdown = std::map<ggml_backend_buffer_type_t, llama_memory
  LLAMA_API int32_t llama_model_n_expert (const struct llama_model * model);
  LLAMA_API int32_t llama_model_n_devices(const struct llama_model * model);
  
@@ -207544,7 +207661,7 @@ index 3df9d7411..aee36373f 100644
  // Number of weight layers for device placement, including NextN and excluding extra KV slots.
  LLAMA_API uint32_t llama_model_n_layer_offload(const struct llama_model * model);
  
-@@ -145,6 +168,17 @@ LLAMA_API size_t llama_model_lazy_size(const struct llama_model * model);
+@@ -145,6 +182,17 @@ LLAMA_API size_t llama_model_lazy_size(const struct llama_model * model);
  
  LLAMA_API ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int i);
  
@@ -207562,7 +207679,7 @@ index 3df9d7411..aee36373f 100644
  LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx);
  
  // RAM that the system can give without swapping: MemAvailable, or less under a cgroup memory limit, 0 if unknown
-@@ -174,9 +208,34 @@ LLAMA_API llama_test_moe_cache_borrow_info llama_test_get_moe_cache_borrow_info(
+@@ -174,9 +222,34 @@ LLAMA_API llama_test_moe_cache_borrow_info llama_test_get_moe_cache_borrow_info(
  
  LLAMA_API std::vector<ggml_tensor *> llama_memory_get_tensors(const llama_memory_t mem);
  
@@ -207597,7 +207714,7 @@ index 3df9d7411..aee36373f 100644
  // sequence state layout and RoPE settings, independent of the tokens in the context
  // callers must also check the model weights and adapters
  LLAMA_API uint64_t llama_state_seq_compat_id(const llama_context * ctx);
-@@ -185,6 +244,25 @@ LLAMA_API uint64_t llama_state_seq_compat_id(const llama_context * ctx);
+@@ -185,6 +258,25 @@ LLAMA_API uint64_t llama_state_seq_compat_id(const llama_context * ctx);
  // Useful for testing purposes.
  LLAMA_API void llama_model_set_attn_rot(struct llama_model * model, bool value);
  
@@ -207623,7 +207740,7 @@ index 3df9d7411..aee36373f 100644
  // span id of an entry, 0 (default) = no span
  // a span is one run of entries in one sequence, a batch with spans must fit in one ubatch
  // with mean, cls or last pooling, each span is pooled instead of each sequence
-@@ -210,6 +288,13 @@ LLAMA_API bool llama_batch_ext_set_pool_span_type(struct llama_batch_ext * batch
+@@ -210,6 +302,13 @@ LLAMA_API bool llama_batch_ext_set_pool_span_type(struct llama_batch_ext * batch
  // n_embd_out pooled values, or 1 score for an option span of a decision head
  LLAMA_API float * llama_get_embeddings_pool_span(struct llama_context * ctx, int32_t span);
  
@@ -207637,7 +207754,7 @@ index 3df9d7411..aee36373f 100644
  // max spans accepted in one ubatch: 64 when pooling, 1024 for decision heads
  LLAMA_API uint32_t llama_n_spans_max(const struct llama_context * ctx);
  
-@@ -226,10 +311,49 @@ LLAMA_API const char * llama_model_decision_label(const struct llama_model * mod
+@@ -226,10 +325,49 @@ LLAMA_API const char * llama_model_decision_label(const struct llama_model * mod
  // Calibration table of a decision model ("<arch>.decision.calibration.<name>"): raw, calibrated, raw, calibrated, ...; empty if none
  LLAMA_API std::vector<float> llama_model_decision_calibration(const struct llama_model * model, const char * name);
  
@@ -207687,7 +207804,7 @@ index 3df9d7411..aee36373f 100644
  // retrieves the whole token embedding matrix in F32 format (n_embd * n_vocab)
  // returns total number of elements or 0 on error
  // if out is nullptr, returns the number of tokens without writing to out
-@@ -250,3 +374,98 @@ LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
+@@ -250,3 +388,98 @@ LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
  
  // each sequence is paired with an unconditional one at n_seq_max / 2 + seq_id, in a unified KV cache
  LLAMA_API bool llama_model_classifier_free_guidance(const struct llama_model * model);
@@ -219379,7 +219496,7 @@ index 4fce1ea67..210e0c159 100644
      void unmap_weight(const llama_tensor_weight & w) const;
  
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 126434876..4d566c7dd 100644
+index 126434876..e9100db06 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
 @@ -7,6 +7,7 @@
@@ -219966,8 +220083,7 @@ index 126434876..4d566c7dd 100644
 +    for (int ip = 0; ip <= n_layer_place; ++ip) {
 +        dev_place[ip] = get_place_buft_list(ip);
 +    }
- 
--    // assign the repeating layers to the devices according to the splits
++
 +    // assign the input layer.  Default: the upstream host placement.  On a discrete multi-GPU box
 +    // the input embedding then lives in host memory and the scheduler peels a CPU split off every
 +    // graph; the 0029 single-thread heuristic keeps that split from spinning the OpenMP pool, and
@@ -219983,7 +220099,8 @@ index 126434876..4d566c7dd 100644
 +    } else {
 +        pimpl->dev_input = { cpu_dev, &pimpl->cpu_buft_list };
 +    }
-+
+ 
+-    // assign the repeating layers to the devices according to the splits
 +    // assign the repeating layers to the devices according to the splits, each cache slot with the
 +    // placement unit whose weights it reads (see `layer_weights()`)
      pimpl->dev_layer.resize(hparams.n_layer_all);
@@ -220251,7 +220368,22 @@ index 126434876..4d566c7dd 100644
          }
  
          if ((hadamard_version == 2) != hdmd.tied_output) {
-@@ -2713,9 +3266,129 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() con
+@@ -2664,6 +3217,14 @@ size_t llama_model::n_devices() const {
+     return devices.size();
+ }
+ 
++size_t llama_model::n_devices_split() const {
++    if (devices.size() == 1 && devices[0].is_meta) {
++        const size_t n = ggml_backend_meta_dev_n_devs(devices[0].dev);
++        return n > 0 ? n : 1;
++    }
++    return devices.empty() ? 1 : devices.size();
++}
++
+ const float * llama_model::tensor_split() const {
+     return params.tensor_split;
+ }
+@@ -2713,9 +3274,129 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() con
              }
          }
      }
@@ -220381,7 +220513,7 @@ index 126434876..4d566c7dd 100644
  size_t llama_model::lazy_size() const {
      return pimpl->lazy_size;
  }
-@@ -2951,6 +3624,21 @@ void llama_model::print_info() const {
+@@ -2951,6 +3632,21 @@ void llama_model::print_info() const {
      vocab.print_info();
  }
  
@@ -220403,7 +220535,7 @@ index 126434876..4d566c7dd 100644
  ggml_backend_dev_t llama_model::dev_layer(int il) const {
      return pimpl->dev_layer.at(il).dev;
  }
-@@ -3055,6 +3743,290 @@ llama_rope_params llama_model::get_rope_params_indexer(const llama_cparams & cpa
+@@ -3055,6 +3751,597 @@ llama_rope_params llama_model::get_rope_params_indexer(const llama_cparams & cpa
      return res;
  }
  
@@ -220691,10 +220823,317 @@ index 126434876..4d566c7dd 100644
 +    return res;
 +}
 +
++int32_t llama_model::mtp_draft_vocab_auto_resolve(int32_t n_devices, bool shared_target_head, std::string * why) const {
++    auto fail = [&](const std::string & msg) -> int32_t {
++        if (why) {
++            *why = msg;
++        }
++        return 0;
++    };
++    const ggml_tensor * out = output;
++    if (out == nullptr) {
++        return fail("no LM head");
++    }
++    if (n_devices < 1) {
++        n_devices = 1;
++    }
++    const bool own_head_always = arch == LLM_ARCH_GEMMA4_ASSISTANT;
++    if (arch != LLM_ARCH_QWEN35 && arch != LLM_ARCH_QWEN35MOE && arch != LLM_ARCH_QWEN4EXP &&
++            arch != LLM_ARCH_GEMMA4 && !own_head_always) {
++        return fail("--spec-draft-mtp-vocab is not supported for this model");
++    }
++    if (arch == LLM_ARCH_GEMMA4 || arch == LLM_ARCH_GEMMA4_ASSISTANT) {
++        // measured on gemma4-26B-A4B (archive/work/spec-draft-mtp-vocab/README.md §3.3): any cut below
++        // ~245760 halves draft acceptance and the only lossless cut saves nothing; the coverage floors
++        // calibrated on the Qwen tokenizer would pick a paying-looking N here and regress.  Explicit N
++        // still wins for a measured arm.
++        return fail("gemma4 MTP head: recorded cuts below ~245760 halve draft acceptance and the only "
++                "lossless cut (245760) saves nothing; pass an explicit N to override");
++    }
++    if (!own_head_always && !shared_target_head && (hparams.n_layer_nextn == 0 ||
++            layers[hparams.n_layer()].nextn.shared_head_head != nullptr)) {
++        return fail("the model's MTP head is not the model LM head");
++    }
++    const int n_vocab = (int) vocab.n_tokens();
++    if (n_vocab <= 0) {
++        return fail("the vocabulary is empty");
++    }
++    const bool d2t_trimmed = d2t != nullptr && out->ne[1] > 0 && d2t->ne[0] == out->ne[1] && out->ne[1] < n_vocab;
++    const int64_t n_rows = out->ne[1];
++    if (n_rows <= 1) {
++        return fail("the LM head has too few rows");
++    }
++    const char * e_bal = getenv("LLAMA_MTP_VOCAB_BALANCED");
++    const bool use_balanced = (e_bal == nullptr || atoi(e_bal) != 0);
++    llama_mtp_vocab_plan_params plan_params;
++    plan_params.balanced = use_balanced;
++
++    char stack_buf[256];
++    std::string tmp_piece;
++    auto get_info = [&](int32_t t) -> llama_mtp_vocab_token_info {
++        const int attr = (int) vocab.token_get_attr(t);
++        llama_mtp_vocab_token_info info;
++        info.is_special = (attr & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED)) != 0;
++        info.is_byte    = (attr & LLAMA_TOKEN_ATTR_BYTE) != 0;
++        info.is_unused  = (attr & LLAMA_TOKEN_ATTR_UNUSED) != 0;
++        if (!info.is_special && !info.is_unused) {
++            int32_t len = vocab.token_to_piece(t, stack_buf, (int32_t) sizeof(stack_buf), 0, /*special=*/ true);
++            if (len < 0) {
++                tmp_piece.resize((size_t) (-len));
++                len = vocab.token_to_piece(t, tmp_piece.data(), (int32_t) tmp_piece.size(), 0, /*special=*/ true);
++                if (len > 0) {
++                    info.piece = std::string_view(tmp_piece.data(), (size_t) len);
++                }
++            } else if (len > 0) {
++                info.piece = std::string_view(stack_buf, (size_t) len);
++            }
++        }
++        return info;
++    };
++
++    if (d2t_trimmed) {
++        if (d2t->data == nullptr) {
++            return fail("the d2t table is not allocated, cannot grade the mapped prefix");
++        }
++        std::vector<int64_t> mapped((size_t) n_rows);
++        ggml_backend_tensor_get(d2t, mapped.data(), 0, mapped.size() * sizeof(int64_t));
++        const llama_mtp_vocab_token_stats st = llama_mtp_vocab_build_token_stats(n_vocab, get_info);
++        // d2t arm: table order is fixed, so the prefix law is the ASCII/Latin floor (the CJK floor is
++        // a balanced-planner property), matching utilities/mtp-vocab-oracle.
++        const int32_t step = n_rows > 65536 ? 8192 : std::max<int32_t>(1, (int32_t) (n_rows / 32));
++        int32_t n_cand = 0;
++        for (int64_t n_keep = step; n_keep < n_rows && n_cand < 64; n_keep += step, ++n_cand) {
++            if ((int64_t) n_keep * n_devices >= n_rows) {
++                continue;
++            }
++            int32_t cnt_ascii = 0, cnt_cjk = 0, cnt_other = 0;
++            for (int64_t j = 0; j < n_keep; ++j) {
++                const int64_t id = mapped[(size_t) j];
++                if (id < 0 || id >= st.n_vocab) {
++                    continue;
++                }
++                const uint8_t cat = st.cat[(size_t) id];
++                if (cat == LLAMA_MTP_CAT_ASCII) {
++                    cnt_ascii++;
++                } else if (cat == LLAMA_MTP_CAT_CJK) {
++                    cnt_cjk++;
++                } else if (cat == LLAMA_MTP_CAT_OTHER) {
++                    cnt_other++;
++                }
++            }
++            bool ok = true;
++            const bool have_prim = st.n_ascii > 0 || st.n_cjk > 0;
++            if (st.n_ascii > 0 && (int64_t) cnt_ascii * 100 < (int64_t) st.n_ascii * LLAMA_MTP_VOCAB_AUTO_ASCII_PCT) {
++                ok = false;
++            }
++            if (!have_prim && st.n_other > 0 &&
++                    (int64_t) cnt_other * 100 < (int64_t) st.n_other * LLAMA_MTP_VOCAB_AUTO_OTHER_PCT) {
++                ok = false;
++            }
++            if (!have_prim && st.n_other == 0) {
++                ok = false;
++            }
++            if (ok) {
++                std::vector<int64_t> ids(mapped.begin(), mapped.begin() + (ptrdiff_t) n_keep);
++                std::string mono_why;
++                if (!mtp_draft_vocab_ids_ranks_monotonic(vocab, ids, mono_why)) {
++                    ok = false;
++                }
++            }
++            if (!ok) {
++                continue;
++            }
++            if (why) {
++                *why = format("d2t-mapped prefix N=%lld clears width, coverage and merge-rank checks",
++                        (long long) n_keep);
++            }
++            LLAMA_LOG_INFO("%s: mtp_draft_vocab auto: d2t-trimmed head, N = %lld draft rows, mapped "
++                    "ascii %d/%d, cjk %d/%d, other %d/%d; n_devices %d, rows %lld -> width %lld * %d < %lld\n",
++                    __func__, (long long) n_keep, cnt_ascii, st.n_ascii, cnt_cjk, st.n_cjk, cnt_other, st.n_other,
++                    n_devices, (long long) n_rows, (long long) n_keep, n_devices, (long long) n_rows);
++            return (int32_t) n_keep;
++        }
++        return fail("no width-feasible d2t mapped prefix clears the coverage/merge-rank floors");
++    }
++
++    std::string guard_why;
++    if (!mtp_draft_vocab_ids_follow_merge_order(vocab, guard_why)) {
++        return fail(guard_why);
++    }
++    llama_mtp_vocab_auto_stats ast;
++    const int32_t chosen = llama_mtp_vocab_auto_choose(n_vocab, (int32_t) n_rows, n_devices, get_info, plan_params, &ast);
++    if (chosen <= 0) {
++        if (ast.rejected_coverage) {
++            return fail(format("no width-feasible candidate clears the script-coverage floors "
++                    "(head %lld rows, %d device(s))", (long long) n_rows, n_devices));
++        }
++        if (ast.rejected_width) {
++            return fail(format("no candidate satisfies the width/row rule (head %lld rows, %d device(s))",
++                    (long long) n_rows, n_devices));
++        }
++        return fail("no candidate in the auto grid");
++    }
++    if (why) {
++        *why = format("N=%d clears the coverage floors (ascii %d/%d %.1f%%, cjk %d/%d %.1f%%) at %d device(s)",
++                chosen, ast.n_ascii, ast.total_ascii,
++                ast.total_ascii > 0 ? 100.0 * ast.n_ascii / ast.total_ascii : 0.0,
++                ast.n_cjk, ast.total_cjk,
++                ast.total_cjk > 0 ? 100.0 * ast.n_cjk / ast.total_cjk : 0.0, n_devices);
++    }
++    LLAMA_LOG_INFO("%s: mtp_draft_vocab auto: resolved to %d (%s): ascii %d/%d (%.1f%%), cjk %d/%d "
++            "(%.1f%%), other %d/%d (%.1f%%); head %lld rows, n_devices %d, width %d * %d < %lld\n",
++            __func__, chosen, ast.used_balanced ? "balanced" : "prefix",
++            ast.n_ascii, ast.total_ascii,
++            ast.total_ascii > 0 ? 100.0 * ast.n_ascii / ast.total_ascii : 0.0,
++            ast.n_cjk, ast.total_cjk,
++            ast.total_cjk > 0 ? 100.0 * ast.n_cjk / ast.total_cjk : 0.0,
++            ast.n_other, ast.total_other,
++            ast.total_other > 0 ? 100.0 * ast.n_other / ast.total_other : 0.0,
++            (long long) n_rows, n_devices, chosen, n_devices, (long long) n_rows);
++    return chosen;
++}
++
++void llama_model::mtp_draft_vocab_estimate(int32_t requested_n, int32_t n_devices, bool shared_target_head,
++        int32_t * n_resolved, int32_t * n_sel, size_t * per_device_bytes, size_t * total_bytes) const {
++    if (n_resolved) *n_resolved = 0;
++    if (n_sel) *n_sel = 0;
++    if (per_device_bytes) *per_device_bytes = 0;
++    if (total_bytes) *total_bytes = 0;
++    if (requested_n == 0 || output == nullptr) {
++        return;
++    }
++    if (n_devices < 1) {
++        n_devices = 1;
++    }
++    const int n_vocab = (int) vocab.n_tokens();
++    const int64_t n_rows = output->ne[1];
++    const int64_t row_bytes = output->nb[1];
++    if (n_vocab <= 0 || n_rows <= 1 || row_bytes <= 0) {
++        return;
++    }
++    const bool own_head_always = arch == LLM_ARCH_GEMMA4_ASSISTANT;
++    if (arch != LLM_ARCH_QWEN35 && arch != LLM_ARCH_QWEN35MOE && arch != LLM_ARCH_QWEN4EXP &&
++            arch != LLM_ARCH_GEMMA4 && !own_head_always) {
++        return;
++    }
++    if (!own_head_always && !shared_target_head && (hparams.n_layer_nextn == 0 ||
++            layers[hparams.n_layer()].nextn.shared_head_head != nullptr)) {
++        return;
++    }
++    const bool d2t_trimmed = d2t != nullptr && output->ne[1] > 0 && d2t->ne[0] == output->ne[1] && output->ne[1] < n_vocab;
++    const auto copy_count = [&]() -> int32_t {
++        const auto sm = split_mode();
++        if ((sm == LLAMA_SPLIT_MODE_TENSOR || sm == LLAMA_SPLIT_MODE_RELAXED_TENSOR) && n_devices > 1) {
++            return n_devices;
++        }
++        return 1;
++    };
++    const int64_t per_row = row_bytes + (int64_t) sizeof(int64_t);
++    int32_t resolved = 0;
++    int32_t sel = 0;
++
++    if (requested_n == LLAMA_MTP_VOCAB_AUTO) {
++        if (d2t_trimmed) {
++            if (d2t != nullptr && d2t->data != nullptr) {
++                resolved = mtp_draft_vocab_auto_resolve(n_devices, shared_target_head, nullptr);
++                sel = resolved > 0 ? resolved : 0;
++            } else {
++                // a no_alloc fit probe cannot read the mapped table; charge the worst-case subset
++                // (bounded by the width rule: per-device rows <= (n_rows - 1) / n_devices)
++                const int64_t max_sel = (n_rows - 1) / n_devices;
++                if (per_device_bytes) *per_device_bytes = (size_t) (max_sel * per_row);
++                if (total_bytes) *total_bytes = (size_t) (max_sel * per_row * copy_count());
++                if (n_sel) *n_sel = (int32_t) max_sel;
++                return;
++            }
++        } else {
++            resolved = mtp_draft_vocab_auto_resolve(n_devices, shared_target_head, nullptr);
++            if (resolved > 0) {
++                char stack_buf[256];
++                std::string tmp_piece;
++                auto get_info = [&](int32_t t) -> llama_mtp_vocab_token_info {
++                    const int attr = (int) vocab.token_get_attr(t);
++                    llama_mtp_vocab_token_info info;
++                    info.is_special = (attr & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED)) != 0;
++                    info.is_byte    = (attr & LLAMA_TOKEN_ATTR_BYTE) != 0;
++                    info.is_unused  = (attr & LLAMA_TOKEN_ATTR_UNUSED) != 0;
++                    if (!info.is_special && !info.is_unused) {
++                        int32_t len = vocab.token_to_piece(t, stack_buf, (int32_t) sizeof(stack_buf), 0, /*special=*/ true);
++                        if (len < 0) {
++                            tmp_piece.resize((size_t) (-len));
++                            len = vocab.token_to_piece(t, tmp_piece.data(), (int32_t) tmp_piece.size(), 0, /*special=*/ true);
++                            if (len > 0) {
++                                info.piece = std::string_view(tmp_piece.data(), (size_t) len);
++                            }
++                        } else if (len > 0) {
++                            info.piece = std::string_view(stack_buf, (size_t) len);
++                        }
++                    }
++                    return info;
++                };
++                const char * e_bal = getenv("LLAMA_MTP_VOCAB_BALANCED");
++                llama_mtp_vocab_plan_params plan_params;
++                plan_params.balanced = (e_bal == nullptr || atoi(e_bal) != 0);
++                const llama_mtp_vocab_token_stats st = llama_mtp_vocab_build_token_stats(n_vocab, get_info);
++                const llama_mtp_vocab_plan_counts c = llama_mtp_vocab_counts_for_n_keep(st, resolved, plan_params);
++                sel = c.n_sel;
++            }
++        }
++    } else if (requested_n > 0) {
++        if (requested_n >= n_rows) {
++            return; // the runtime builder declines it, so it allocates nothing
++        }
++        resolved = requested_n;
++        if (d2t_trimmed) {
++            sel = requested_n;
++        } else {
++            char stack_buf[256];
++            std::string tmp_piece;
++            auto get_info = [&](int32_t t) -> llama_mtp_vocab_token_info {
++                const int attr = (int) vocab.token_get_attr(t);
++                llama_mtp_vocab_token_info info;
++                info.is_special = (attr & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED)) != 0;
++                info.is_byte    = (attr & (LLAMA_TOKEN_ATTR_BYTE)) != 0;
++                info.is_unused  = (attr & (LLAMA_TOKEN_ATTR_UNUSED)) != 0;
++                if (!info.is_special && !info.is_unused) {
++                    int32_t len = vocab.token_to_piece(t, stack_buf, (int32_t) sizeof(stack_buf), 0, /*special=*/ true);
++                    if (len < 0) {
++                        tmp_piece.resize((size_t) (-len));
++                        len = vocab.token_to_piece(t, tmp_piece.data(), (int32_t) tmp_piece.size(), 0, /*special=*/ true);
++                        if (len > 0) {
++                            info.piece = std::string_view(tmp_piece.data(), (size_t) len);
++                        }
++                    } else if (len > 0) {
++                        info.piece = std::string_view(stack_buf, (size_t) len);
++                    }
++                }
++                return info;
++            };
++            const char * e_bal = getenv("LLAMA_MTP_VOCAB_BALANCED");
++            llama_mtp_vocab_plan_params plan_params;
++            plan_params.balanced = (e_bal == nullptr || atoi(e_bal) != 0);
++            const llama_mtp_vocab_token_stats st = llama_mtp_vocab_build_token_stats(n_vocab, get_info);
++            const llama_mtp_vocab_plan_counts c = llama_mtp_vocab_counts_for_n_keep(st, requested_n, plan_params);
++            sel = c.n_sel;
++            if (sel >= n_rows) {
++                return;
++            }
++        }
++    }
++    if (resolved <= 0 || sel <= 0) {
++        return;
++    }
++    const int64_t per_dev = (int64_t) sel * per_row;
++    if (n_resolved) *n_resolved = resolved;
++    if (n_sel) *n_sel = sel;
++    if (per_device_bytes) *per_device_bytes = (size_t) per_dev;
++    if (total_bytes) *total_bytes = (size_t) (per_dev * copy_count());
++}
++
  float llama_model::get_yarn_attn_factor(const llama_cparams & cparams) const {
      auto get_mscale = [](float scale, float mscale) {
          return scale <= 1.0f ? 1.0f : (0.1f * mscale * logf(scale) + 1.0f);
-@@ -3108,6 +4080,85 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int i
+@@ -3108,6 +4395,85 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int i
      return layers[il].rope_short;
  }
  
@@ -220780,7 +221219,7 @@ index 126434876..4d566c7dd 100644
  llama_memory_i * llama_model::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
      if (llm_arch_is_recurrent(arch)) {
          return new llama_memory_recurrent(
-@@ -3145,6 +4196,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -3145,6 +4511,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
              /* recurrent_rs_size */ std::max((uint32_t) 1, cparams.n_seq_max),
              /* n_seq_max         */ cparams.n_seq_max,
              /* n_rs_seq          */ cparams.n_rs_seq,
@@ -220788,7 +221227,7 @@ index 126434876..4d566c7dd 100644
              /* offload           */ cparams.offload_kqv,
              /* unified           */ cparams.kv_unified,
              /* filter_attn       */ std::move(layers.attn),
-@@ -3180,6 +4232,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -3180,6 +4547,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
              /* filter_attn       */ std::move(layers.attn),
              /* filter_recr       */ std::move(layers.recr),
              /* filter_idx        */ std::move(layers.idx),
@@ -220797,7 +221236,7 @@ index 126434876..4d566c7dd 100644
              /* attn_mmap_dir     */ cparams.kv_offload_dir.empty() ? nullptr : cparams.kv_offload_dir.c_str(),
              /* filter_attn_mmap  */ std::move(filter_attn_mmap));
      }
-@@ -3202,7 +4256,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -3202,7 +4571,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
          /* offload           */ cparams.offload_kqv,
          /* unified           */ cparams.kv_unified,
          /* filter_attn       */ std::move(layers.attn),
@@ -220808,7 +221247,7 @@ index 126434876..4d566c7dd 100644
  }
  
  llama_model::memory_layers llama_model::get_memory_layers(const llama_memory_params & /*params*/, const llama_cparams & /*cparams*/) const {
-@@ -3245,6 +4301,69 @@ llama_memory_i * llama_model::create_memory_attn(const llama_memory_params & par
+@@ -3245,6 +4616,69 @@ llama_memory_i * llama_model::create_memory_attn(const llama_memory_params & par
  
      GGML_ASSERT(!hparams.is_swa_any());
  
@@ -220878,7 +221317,7 @@ index 126434876..4d566c7dd 100644
      return new llama_kv_cache(
              *this,
              params.no_alloc,
-@@ -3254,14 +4373,20 @@ llama_memory_i * llama_model::create_memory_attn(const llama_memory_params & par
+@@ -3254,14 +4688,20 @@ llama_memory_i * llama_model::create_memory_attn(const llama_memory_params & par
              !cparams.flash_attn,
              cparams.offload_kqv,
              cparams.kv_unified,
@@ -220903,7 +221342,7 @@ index 126434876..4d566c7dd 100644
  }
  
  llama_model::memory_layers llama_model::get_memory_layers_trunk() const {
-@@ -3313,7 +4438,12 @@ llama_model_params llama_model_default_params() {
+@@ -3313,7 +4753,12 @@ llama_model_params llama_model_default_params() {
          /*.split_mode                  =*/ LLAMA_SPLIT_MODE_LAYER,
          /*.load_mode                   =*/ LLAMA_LOAD_MODE_AUTO,
          /*.lazy_mode                   =*/ LLAMA_LAZY_MODE_AUTO,
@@ -220916,7 +221355,7 @@ index 126434876..4d566c7dd 100644
          /*.tensor_split                =*/ nullptr,
          /*.progress_callback           =*/ nullptr,
          /*.progress_callback_user_data =*/ nullptr,
-@@ -3324,6 +4454,8 @@ llama_model_params llama_model_default_params() {
+@@ -3324,6 +4769,8 @@ llama_model_params llama_model_default_params() {
          /*.no_host                     =*/ false,
          /*.no_alloc                    =*/ false,
          /*.load_mtp                    =*/ false,
@@ -220925,7 +221364,7 @@ index 126434876..4d566c7dd 100644
      };
  
      return result;
-@@ -3334,6 +4466,12 @@ const llama_vocab * llama_model_get_vocab(const llama_model * model) {
+@@ -3334,6 +4781,12 @@ const llama_vocab * llama_model_get_vocab(const llama_model * model) {
  }
  
  void llama_model_free(llama_model * model) {
@@ -220938,7 +221377,7 @@ index 126434876..4d566c7dd 100644
      delete model;
  }
  
-@@ -3361,6 +4499,10 @@ int32_t llama_model_n_layer(const llama_model * model) {
+@@ -3361,6 +4814,10 @@ int32_t llama_model_n_layer(const llama_model * model) {
      return model->hparams.n_layer();
  }
  
@@ -220949,7 +221388,7 @@ index 126434876..4d566c7dd 100644
  uint32_t llama_model_n_layer_offload(const llama_model * model) {
      return model->hparams.n_layer_all - model->layer_reuse.size();
  }
-@@ -3369,14 +4511,6 @@ int32_t llama_model_n_layer_nextn(const llama_model * model) {
+@@ -3369,14 +4826,6 @@ int32_t llama_model_n_layer_nextn(const llama_model * model) {
      return model->hparams.n_layer_nextn;
  }
  
@@ -220964,7 +221403,7 @@ index 126434876..4d566c7dd 100644
  llama_dflash_variant llama_model_dflash_variant(const llama_model * model) {
      const auto * dflash = dynamic_cast<const llama_model_dflash *>(model);
      if (dflash == nullptr) {
-@@ -3414,6 +4548,17 @@ int32_t llama_model_n_swa(const llama_model * model) {
+@@ -3414,6 +4863,17 @@ int32_t llama_model_n_swa(const llama_model * model) {
      return model->hparams.n_swa;
  }
  
@@ -220982,7 +221421,7 @@ index 126434876..4d566c7dd 100644
  uint32_t llama_model_n_cls_out(const struct llama_model * model) {
      return model->hparams.n_cls_out;
  }
-@@ -3821,10 +4966,159 @@ const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_te
+@@ -3821,10 +5281,159 @@ const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_te
      return model->tensors_by_name;
  }
  
@@ -221142,7 +221581,32 @@ index 126434876..4d566c7dd 100644
  size_t llama_model_lazy_size(const struct llama_model * model) {
      return model->lazy_size();
  }
-@@ -3982,6 +5276,14 @@ static void llama_tensor_rows_to_f32(const ggml_tensor * tensor, int64_t row0, i
+@@ -3833,6 +5442,24 @@ int32_t llama_model_n_devices(const struct llama_model * model) {
+     return (int32_t)model->devices.size();
+ }
+ 
++int32_t llama_model_n_devices_split(const struct llama_model * model) {
++    return model != nullptr ? (int32_t) model->n_devices_split() : 1;
++}
++
++void llama_model_mtp_draft_vocab_estimate(const struct llama_model * model, int32_t requested_n,
++        int32_t n_devices, bool shared_target_head, int32_t * n_resolved, int32_t * n_sel,
++        size_t * per_device_bytes, size_t * total_bytes) {
++    if (model == nullptr) {
++        if (n_resolved) *n_resolved = 0;
++        if (n_sel) *n_sel = 0;
++        if (per_device_bytes) *per_device_bytes = 0;
++        if (total_bytes) *total_bytes = 0;
++        return;
++    }
++    model->mtp_draft_vocab_estimate(requested_n, n_devices, shared_target_head,
++            n_resolved, n_sel, per_device_bytes, total_bytes);
++}
++
+ ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int i) {
+     if (i < 0 || i >= (int)model->devices.size()) {
+         return nullptr;
+@@ -3982,6 +5609,14 @@ static void llama_tensor_rows_to_f32(const ggml_tensor * tensor, int64_t row0, i
      }
  }
  
@@ -221157,7 +221621,7 @@ index 126434876..4d566c7dd 100644
  uint32_t llama_model_get_tok_embd(const struct llama_model * model, float * out) {
      if (model->vocab.n_tokens() == 0 || model->tok_embd == nullptr) {
          return 0;
-@@ -4024,6 +5326,102 @@ uint32_t llama_model_get_tok_embd_rows(const struct llama_model * model, const l
+@@ -4024,6 +5659,102 @@ uint32_t llama_model_get_tok_embd_rows(const struct llama_model * model, const l
      return n_tokens * (uint32_t) tensor->ne[0];
  }
  
@@ -221261,7 +221725,7 @@ index 126434876..4d566c7dd 100644
      std::vector<ggml_tensor *> res;
      for (const auto & [tname, tensor] : model->tensors_by_name) {
 diff --git a/src/llama-model.h b/src/llama-model.h
-index ec15ae71f..c31983a95 100644
+index ec15ae71f..93bd98dfb 100644
 --- a/src/llama-model.h
 +++ b/src/llama-model.h
 @@ -7,6 +7,7 @@
@@ -221351,7 +221815,19 @@ index ec15ae71f..c31983a95 100644
      // for keeping track of associated LoRA adapters
      std::unordered_set<llama_adapter_lora *> loras;
  
-@@ -1059,11 +1100,59 @@ struct llama_model {
+@@ -1046,6 +1087,11 @@ struct llama_model {
+     size_t size() const; // file size
+     size_t n_tensors() const;
+     size_t n_devices() const;
++    // physical device count the model is split across: a tensor / relaxed-tensor split wraps the
++    // physical devices in one Meta device (devices.size() == 1) and records their count in
++    // get_split_state_ud.n_devices; a layer / row / none split lists the physical devices directly.
++    // CPU-only (empty devices) counts as 1.
++    size_t n_devices_split() const;
+     const float * tensor_split() const;
+ 
+     uint32_t n_gpu_layers() const;
+@@ -1059,11 +1105,59 @@ struct llama_model {
      // part of the host memory in memory_breakdown that is read on demand from the mapped file, whatever the load mode
      size_t lazy_size() const;
  
@@ -221411,7 +221887,7 @@ index ec15ae71f..c31983a95 100644
      ggml_backend_dev_t dev_layer(int il) const;
      ggml_backend_dev_t dev_output() const;
  
-@@ -1078,6 +1167,11 @@ struct llama_model {
+@@ -1078,6 +1172,22 @@ struct llama_model {
  
      // same, for the keys of the lightning indexer
      virtual llama_rope_params get_rope_params_indexer(const llama_cparams & cparams, int il) const;
@@ -221420,10 +221896,21 @@ index ec15ae71f..c31983a95 100644
 +    // shared_target_head = true: this model is the target of a shared-NextN sidecar whose MTP graph borrows this
 +    // output as its LM head - the consumer is that sidecar's graph, so the model's own MTP-block checks are skipped
 +    std::shared_ptr<const llama_mtp_draft_vocab> mtp_draft_vocab_get(int32_t n_keep, bool shared_target_head = false) const;
++    // Resolve `--spec-draft-mtp-vocab auto` (LLAMA_MTP_VOCAB_AUTO) from the model: the smallest
++    // width-feasible N clearing the r623/r464 script-coverage floors, or 0 for "no subset" (d2t/full
++    // vocabulary stays in charge).  `n_devices` is the physical split count (n_devices_split()).
++    // Does not allocate; works on a no_alloc probe model for the untrimmed head (a d2t head needs its
++    // table allocated to grade the mapped prefix, and returns 0 with `why` when it is unavailable).
++    int32_t mtp_draft_vocab_auto_resolve(int32_t n_devices, bool shared_target_head = false, std::string * why = nullptr) const;
++    // Non-allocating space estimate for the subset head the requested option (0 / explicit N / AUTO)
++    // will allocate when the MTP context is created.  Used by --fit and the slab draft reserve.
++    void mtp_draft_vocab_estimate(int32_t requested_n, int32_t n_devices, bool shared_target_head,
++                                  int32_t * n_resolved, int32_t * n_sel,
++                                  size_t * per_device_bytes, size_t * total_bytes) const;
  
      // the YaRN attention factor before the ggml cancellation and rope_attn_factor multiplier
      // models override it to interpret legacy GGUF rope.scaling.* keys
-@@ -1123,6 +1217,15 @@ struct llama_model {
+@@ -1123,6 +1233,15 @@ struct llama_model {
      virtual void load_arch_tensors(llama_model_loader & ml) = 0;
      virtual std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const = 0;
  
@@ -221717,10 +222204,10 @@ index 000000000..e6a28e1fe
 +}
 diff --git a/src/llama-mtp-vocab-plan.h b/src/llama-mtp-vocab-plan.h
 new file mode 100644
-index 000000000..be4e14fba
+index 000000000..19d7cec74
 --- /dev/null
 +++ b/src/llama-mtp-vocab-plan.h
-@@ -0,0 +1,355 @@
+@@ -0,0 +1,630 @@
 +#pragma once
 +
 +// Standalone, dependency-free planner for `--spec-draft-mtp-vocab N`.
@@ -222075,6 +222562,281 @@ index 000000000..be4e14fba
 +        *stats_out = stats;
 +    }
 +    return ids;
++}
++
++// ------------------------------------------------------------------------------------------------
++// `--spec-draft-mtp-vocab auto`: model-derived resolution over the same planner.
++//
++// The policy mirrors utilities/mtp-vocab-oracle (the read-only analyser validated on the campaign
++// models): candidate grid, the r623 script-bucket counts and 50/45/5 water-fill (or the legacy
++// prefix rule when balanced=false / LLAMA_MTP_VOCAB_BALANCED=0), calibrated coverage floors
++// (ASCII/Latin 30 %, CJK 75 % in balanced mode -- see r623/r464), and the width rule
++// N * n_devices < head_rows plus the runtime row limits (n_sel < head_rows and n_sel * n_devices
++// < head_rows).  It returns the smallest feasible N clearing the floors, or 0 for "no subset"
++// (the caller then leaves the file's d2t trim / full vocabulary in charge).
++// ------------------------------------------------------------------------------------------------
++
++inline constexpr int32_t LLAMA_MTP_VOCAB_AUTO = -1;
++
++inline constexpr int32_t LLAMA_MTP_VOCAB_AUTO_ASCII_PCT = 30;
++inline constexpr int32_t LLAMA_MTP_VOCAB_AUTO_CJK_PCT   = 75;
++inline constexpr int32_t LLAMA_MTP_VOCAB_AUTO_OTHER_PCT = 75;
++
++enum llama_mtp_vocab_cat : uint8_t {
++    LLAMA_MTP_CAT_SPECIAL = 0,
++    LLAMA_MTP_CAT_BYTE    = 1,
++    LLAMA_MTP_CAT_UNUSED  = 2,
++    LLAMA_MTP_CAT_ASCII   = 3,
++    LLAMA_MTP_CAT_CJK     = 4,
++    LLAMA_MTP_CAT_OTHER   = 5,
++};
++
++struct llama_mtp_vocab_token_stats {
++    int32_t n_vocab  = 0;
++    int32_t n_special = 0;
++    int32_t n_byte    = 0;
++    int32_t n_unused  = 0;
++    int32_t n_ascii   = 0;
++    int32_t n_cjk     = 0;
++    int32_t n_other   = 0;
++    std::vector<int32_t> ids_special;
++    std::vector<int32_t> ids_byte;
++    std::vector<int32_t> ids_unused;
++    std::vector<int32_t> ids_ascii;
++    std::vector<int32_t> ids_cjk;
++    std::vector<int32_t> ids_other;
++    std::vector<uint8_t> cat;
++};
++
++struct llama_mtp_vocab_plan_counts {
++    int32_t n_sel   = 0;
++    int32_t n_fixed = 0;
++    int32_t n_special = 0;
++    int32_t n_byte    = 0;
++    int32_t n_ascii   = 0;
++    int32_t n_cjk     = 0;
++    int32_t n_other   = 0;
++    bool    used_balanced = false;
++};
++
++struct llama_mtp_vocab_auto_stats {
++    int32_t n_keep = 0;
++    int32_t n_sel  = 0;
++    int32_t n_ascii = 0;
++    int32_t n_cjk   = 0;
++    int32_t n_other = 0;
++    int32_t total_ascii = 0;
++    int32_t total_cjk   = 0;
++    int32_t total_other = 0;
++    bool    used_balanced = false;
++    bool    rejected_width = false;
++    bool    rejected_coverage = false;
++};
++
++// One pass over the vocabulary: the same classification the planner uses.
++template <typename TokenInfoFn>
++inline llama_mtp_vocab_token_stats llama_mtp_vocab_build_token_stats(int32_t n_vocab, TokenInfoFn && get_info) {
++    llama_mtp_vocab_token_stats st;
++    st.n_vocab = n_vocab > 0 ? n_vocab : 0;
++    st.cat.assign((size_t) st.n_vocab, LLAMA_MTP_CAT_OTHER);
++    for (int32_t t = 0; t < st.n_vocab; ++t) {
++        const llama_mtp_vocab_token_info info = get_info(t);
++        uint8_t cat = LLAMA_MTP_CAT_OTHER;
++        if (info.is_special) {
++            cat = LLAMA_MTP_CAT_SPECIAL;
++            st.ids_special.push_back(t);
++            st.n_special++;
++        } else if (info.is_unused) {
++            cat = LLAMA_MTP_CAT_UNUSED;
++            st.ids_unused.push_back(t);
++            st.n_unused++;
++        } else if (info.is_byte || info.piece.size() == 1) {
++            cat = LLAMA_MTP_CAT_BYTE;
++            st.ids_byte.push_back(t);
++            st.n_byte++;
++        } else {
++            const llama_mtp_vocab_script sc = llama_mtp_vocab_classify_utf8(info.piece);
++            if (sc == LLAMA_MTP_SCRIPT_ASCII) {
++                cat = LLAMA_MTP_CAT_ASCII;
++                st.ids_ascii.push_back(t);
++                st.n_ascii++;
++            } else if (sc == LLAMA_MTP_SCRIPT_CJK) {
++                cat = LLAMA_MTP_CAT_CJK;
++                st.ids_cjk.push_back(t);
++                st.n_cjk++;
++            } else {
++                cat = LLAMA_MTP_CAT_OTHER;
++                st.ids_other.push_back(t);
++                st.n_other++;
++            }
++        }
++        st.cat[(size_t) t] = cat;
++    }
++    return st;
++}
++
++inline llama_mtp_vocab_plan_counts llama_mtp_vocab_counts_for_n_keep(
++        const llama_mtp_vocab_token_stats & st, int32_t n_keep,
++        const llama_mtp_vocab_plan_params & params = {}) {
++    llama_mtp_vocab_plan_counts r;
++    const int32_t n_vocab = st.n_vocab;
++    if (n_keep <= 0 || n_vocab <= 0) {
++        return r;
++    }
++    if (n_keep >= n_vocab) {
++        r.n_sel = n_vocab;
++        r.n_special = st.n_special;
++        r.n_byte    = st.n_byte;
++        r.n_ascii   = st.n_ascii;
++        r.n_cjk     = st.n_cjk;
++        r.n_other   = st.n_other;
++        r.n_fixed   = st.n_special + st.n_byte;
++        r.used_balanced = false;
++        return r;
++    }
++
++    const int32_t weights[3] = {
++        params.w_ascii > 0 ? params.w_ascii : 0,
++        params.w_cjk   > 0 ? params.w_cjk   : 0,
++        params.w_other > 0 ? params.w_other : 0,
++    };
++    const bool have_weights = (weights[0] + weights[1] + weights[2]) > 0;
++    const bool use_balanced = params.balanced && have_weights && st.n_cjk > 0;
++
++    if (!use_balanced) {
++        auto below = [](const std::vector<int32_t> & ids, int32_t n) -> int32_t {
++            return (int32_t) (std::lower_bound(ids.begin(), ids.end(), n) - ids.begin());
++        };
++        const int32_t special_below = below(st.ids_special, n_keep);
++        r.n_special = st.n_special; // prefix specials + specials appended past the prefix
++        r.n_byte    = below(st.ids_byte, n_keep);
++        r.n_ascii   = below(st.ids_ascii, n_keep);
++        r.n_cjk     = below(st.ids_cjk, n_keep);
++        r.n_other   = below(st.ids_other, n_keep);
++        r.n_fixed   = r.n_special + r.n_byte;
++        r.n_sel     = n_keep + (st.n_special - special_below);
++        r.used_balanced = false;
++        return r;
++    }
++
++    int32_t budget = n_keep;
++    const int32_t take_special = std::min(st.n_special, budget);
++    budget -= take_special;
++    const int32_t take_byte = std::min(st.n_byte, budget);
++    budget -= take_byte;
++
++    const int32_t sizes[3] = { st.n_ascii, st.n_cjk, st.n_other };
++    int32_t alloc[3] = { 0, 0, 0 };
++    while (budget > 0) {
++        int64_t w_sum = 0;
++        for (int b = 0; b < 3; ++b) {
++            if (weights[b] > 0 && alloc[b] < sizes[b]) {
++                w_sum += weights[b];
++            }
++        }
++        if (w_sum <= 0) {
++            break;
++        }
++        int32_t given = 0;
++        for (int b = 0; b < 3; ++b) {
++            if (weights[b] <= 0 || alloc[b] >= sizes[b]) {
++                continue;
++            }
++            const int64_t share = (static_cast<int64_t>(budget) * weights[b]) / w_sum;
++            const int32_t avail = sizes[b] - alloc[b];
++            const int32_t take = std::min(avail, (int32_t) std::min<int64_t>(avail, share < 0 ? 0 : share));
++            alloc[b] += take;
++            given += take;
++        }
++        if (given == 0) {
++            for (int b = 0; b < 3 && budget > 0; ++b) {
++                if (weights[b] > 0 && alloc[b] < sizes[b]) {
++                    alloc[b] += 1;
++                    budget -= 1;
++                    given += 1;
++                }
++            }
++            continue;
++        }
++        budget -= given;
++    }
++    r.n_special = take_special;
++    r.n_byte    = take_byte;
++    r.n_fixed   = take_special + take_byte;
++    r.n_ascii   = alloc[0];
++    r.n_cjk     = alloc[1];
++    r.n_other   = alloc[2];
++    r.n_sel     = r.n_fixed + alloc[0] + alloc[1] + alloc[2];
++    r.used_balanced = true;
++    return r;
++}
++
++template <typename TokenInfoFn>
++inline int32_t llama_mtp_vocab_auto_choose(
++        int32_t n_vocab, int32_t n_rows, int32_t n_devices,
++        TokenInfoFn && get_info,
++        const llama_mtp_vocab_plan_params & params = {},
++        llama_mtp_vocab_auto_stats * stats_out = nullptr) {
++    llama_mtp_vocab_auto_stats stats;
++    const llama_mtp_vocab_token_stats st = llama_mtp_vocab_build_token_stats(n_vocab, get_info);
++    stats.total_ascii = st.n_ascii;
++    stats.total_cjk   = st.n_cjk;
++    stats.total_other = st.n_other;
++    auto finish = [&](int32_t n) -> int32_t {
++        if (stats_out) {
++            *stats_out = stats;
++        }
++        return n;
++    };
++    if (st.n_vocab <= 0 || n_rows <= 1) {
++        return finish(0);
++    }
++    if (n_devices < 1) {
++        n_devices = 1;
++    }
++    const int32_t step = n_rows > 65536 ? 8192 : std::max(1, n_rows / 32);
++    int32_t n_cand = 0;
++    for (int32_t n_keep = step; n_keep < n_rows && n_cand < 64; n_keep += step, ++n_cand) {
++        const llama_mtp_vocab_plan_counts c = llama_mtp_vocab_counts_for_n_keep(st, n_keep, params);
++        if (c.n_sel <= 0 || n_keep >= n_rows || c.n_sel >= n_rows ||
++                (int64_t) n_keep * n_devices >= n_rows ||
++                (int64_t) c.n_sel * n_devices >= n_rows) {
++            stats.rejected_width = true;
++            continue;
++        }
++        bool ok = true;
++        const bool have_ascii_or_cjk = st.n_ascii > 0 || st.n_cjk > 0;
++        if (st.n_ascii > 0) {
++            if ((int64_t) c.n_ascii * 100 < (int64_t) st.n_ascii * LLAMA_MTP_VOCAB_AUTO_ASCII_PCT) {
++                ok = false;
++            }
++        }
++        if (st.n_cjk > 0 && params.balanced && (params.w_cjk > 0)) {
++            if ((int64_t) c.n_cjk * 100 < (int64_t) st.n_cjk * LLAMA_MTP_VOCAB_AUTO_CJK_PCT) {
++                ok = false;
++            }
++        }
++        if (!have_ascii_or_cjk && st.n_other > 0) {
++            if ((int64_t) c.n_other * 100 < (int64_t) st.n_other * LLAMA_MTP_VOCAB_AUTO_OTHER_PCT) {
++                ok = false;
++            }
++        }
++        if (!have_ascii_or_cjk && st.n_other == 0) {
++            ok = false;
++        }
++        if (!ok) {
++            stats.rejected_coverage = true;
++            continue;
++        }
++        stats.n_keep  = n_keep;
++        stats.n_sel   = c.n_sel;
++        stats.n_ascii = c.n_ascii;
++        stats.n_cjk   = c.n_cjk;
++        stats.n_other = c.n_other;
++        stats.used_balanced = c.used_balanced;
++        return finish(n_keep);
++    }
++    return finish(0);
 +}
 diff --git a/src/llama-quant.cpp b/src/llama-quant.cpp
 index 49a86facb..d78f3f364 100644
@@ -229323,10 +230085,34 @@ index a7746ec7f..d88db9281 100644
      run("test_buft_alloc_buffer_n_multi_buffer", test_buft_alloc_buffer_n_multi_buffer);
      run("test_buft_alloc_buffer_n_zero_size", test_buft_alloc_buffer_n_zero_size);
 diff --git a/tests/test-arg-parser.cpp b/tests/test-arg-parser.cpp
-index f96898c98..851e005c9 100644
+index f96898c98..05eef2821 100644
 --- a/tests/test-arg-parser.cpp
 +++ b/tests/test-arg-parser.cpp
-@@ -418,6 +418,45 @@ static void test(void) {
+@@ -398,6 +398,23 @@ static void test(void) {
+     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_SPECULATIVE));
+     assert(params.speculative.draft.n_max == 123);
+ 
++    // --spec-draft-mtp-vocab accepts 0 (off; the default), an explicit N, and 'auto' (resolved from the
++    // model at load time, sentinel -1); anything else is rejected.
++    {
++        auto parse_vocab = [&](const char * value, int32_t expect) {
++            common_params p;
++            std::vector<std::string> a = {"binary_name", "-m", "model_file.gguf", "--spec-draft-mtp-vocab", value};
++            assert(true == common_params_parse(a.size(), list_str_to_char(a).data(), p, LLAMA_EXAMPLE_SPECULATIVE));
++            assert(p.speculative.draft.mtp_vocab == expect);
++        };
++        parse_vocab("0", 0);
++        parse_vocab("98304", 98304);
++        parse_vocab("auto", -1);
++        common_params p_bad;
++        std::vector<std::string> a_bad = {"binary_name", "-m", "model_file.gguf", "--spec-draft-mtp-vocab", "banana"};
++        assert(false == common_params_parse(a_bad.size(), list_str_to_char(a_bad).data(), p_bad, LLAMA_EXAMPLE_SPECULATIVE));
++    }
++
+     {
+         common_params synth_params;
+         argv = {"binary_name", "--spec-synth-len", "3.4"};
+@@ -418,6 +435,45 @@ static void test(void) {
          assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), synth_params, LLAMA_EXAMPLE_SERVER));
      }
  
@@ -242670,10 +243456,10 @@ index 000000000..a3aaa8115
 +}
 diff --git a/tests/test-mtp-vocab-plan.cpp b/tests/test-mtp-vocab-plan.cpp
 new file mode 100644
-index 000000000..cd53483e9
+index 000000000..f08408089
 --- /dev/null
 +++ b/tests/test-mtp-vocab-plan.cpp
-@@ -0,0 +1,227 @@
+@@ -0,0 +1,274 @@
 +// Deterministic CPU-only unit test for src/llama-mtp-vocab-plan.h.
 +// The planner is the pure selector behind `--spec-draft-mtp-vocab N` on an untrimmed head:
 +// script-balanced by default (ASCII/Latin 50 %, CJK 45 %, other 5 % after fixed special and
@@ -242878,6 +243664,52 @@ index 000000000..cd53483e9
 +    }
 +}
 +
++static void test_auto_choose() {
++    // Qwen 248320-token shape: 140071 ASCII, 55571 CJK, 52146 other, 33 special, 256 byte, 243 unused.
++    // Auto must resolve 98304 at 1 and 2 devices and no subset at 3 (width cap + coverage floors).
++    auto qwen_info = [](int32_t t) -> llama_mtp_vocab_token_info {
++        llama_mtp_vocab_token_info info;
++        if (t < 140071) {
++            info.piece = "abc";
++        } else if (t < 140071 + 55571) {
++            info.piece = "\xE4\xB8\xAD";
++        } else if (t < 140071 + 55571 + 52146) {
++            info.piece = "\xD0\x9F";
++        } else if (t < 140071 + 55571 + 52146 + 33) {
++            info.is_special = true;
++        } else if (t < 140071 + 55571 + 52146 + 33 + 256) {
++            info.is_byte = true;
++            info.piece = "x";
++        } else {
++            info.is_unused = true;
++        }
++        return info;
++    };
++    const int32_t n_vocab = 140071 + 55571 + 52146 + 33 + 256 + 243;
++    CHECK(n_vocab == 248320);
++    llama_mtp_vocab_auto_stats st;
++    CHECK(llama_mtp_vocab_auto_choose(n_vocab, n_vocab, 1, qwen_info, {}, &st) == 98304);
++    CHECK(st.n_sel == 98304);
++    CHECK(st.total_ascii == 140071 && st.total_cjk == 55571 && st.total_other == 52146);
++    CHECK(st.n_ascii == 49009 && st.n_cjk == 44106 && st.n_other == 4900);
++    CHECK(st.used_balanced);
++    CHECK(llama_mtp_vocab_auto_choose(n_vocab, n_vocab, 2, qwen_info, {}, &st) == 98304);
++    CHECK(llama_mtp_vocab_auto_choose(n_vocab, n_vocab, 3, qwen_info, {}, &st) == 0);
++    CHECK(st.rejected_coverage);
++    // Legacy arm (LLAMA_MTP_VOCAB_BALANCED=0): prefix cannot reach the high-id CJK bucket, so only
++    // the ASCII floor applies; the first grid candidate covering 30 % of ASCII is 49152.
++    llama_mtp_vocab_plan_params legacy;
++    legacy.balanced = false;
++    CHECK(llama_mtp_vocab_auto_choose(n_vocab, n_vocab, 1, qwen_info, legacy, &st) == 49152);
++    CHECK(!st.used_balanced);
++    // A tiny head has no candidate clearing the floors.
++    CHECK(llama_mtp_vocab_auto_choose(n_vocab, 256, 1, qwen_info, {}, &st) == 0);
++    // The counter helper agrees with the planner counts for an explicit N.
++    const llama_mtp_vocab_token_stats tst = llama_mtp_vocab_build_token_stats(n_vocab, qwen_info);
++    const llama_mtp_vocab_plan_counts c = llama_mtp_vocab_counts_for_n_keep(tst, 98304);
++    CHECK(c.n_sel == 98304 && c.n_ascii == 49009 && c.n_cjk == 44106 && c.n_other == 4900);
++}
++
 +static void test_no_cjk_degrades(const std::vector<synth_token> & toks) {
 +    // No-CJK vocabulary: balanced must equal the legacy oracle exactly, with used_balanced = false.
 +    llama_mtp_vocab_plan_stats st;
@@ -242894,6 +243726,7 @@ index 000000000..cd53483e9
 +
 +    test_legacy_and_edges(toks);
 +    test_balanced(toks);
++    test_auto_choose();
 +    test_no_cjk_degrades(toks_asc);
 +
 +    if (g_fail == 0) {
@@ -245829,7 +246662,7 @@ index 000000000..a5ae0bc64
 +    return 0;
 +}
 diff --git a/tools/cli/README.md b/tools/cli/README.md
-index 8627ef378..92f3dd30c 100644
+index 8627ef378..274a62ca9 100644
 --- a/tools/cli/README.md
 +++ b/tools/cli/README.md
 @@ -13,6 +13,7 @@
@@ -245922,7 +246755,7 @@ index 8627ef378..92f3dd30c 100644
 -| `--spec-draft-n-max N` | number of tokens to draft for speculative decoding (default: 3)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_MAX) |
 +| `--spec-draft-n-cpu-moe, --spec-draft-ncmoe, -ncmoed, --n-cpu-moe-draft N` | keep the Mixture of Experts (MoE) weights of the LAST N trunk layers in the CPU for the draft model<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_CPU_MOE) |
 +| `--spec-draft-n-max N` | number of tokens to draft for speculative decoding (default: 3, max: 15)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_MAX) |
-+| `--spec-draft-mtp-vocab N` | MTP drafts only: score the draft with a script-balanced subset of up to N LM-head rows (ASCII/Latin, CJK, and other scripts in merge order, plus control/user-defined/byte tokens; LLAMA_MTP_VOCAB_BALANCED=0 selects the legacy token ids < N prefix), then scatter into the full-vocabulary row of -inf (default: 0 = the full head; a file that carries a d2t table already trims its own head). Only the DRAFT changes - the target still verifies the full vocabulary, so it can lose a proposal but never accept a different token. It pays when N * n_devices < the head's row count (measured +1.4% on the dense 27B at 2 devices, -2.2% at 3), so the default is off. A request whose recent text is 1/8 or more outside the subset drafts with the full head instead, latched for that request (LLAMA_MTP_VOCAB_FALLBACK=0: off).<br/>(env: LLAMA_ARG_SPEC_DRAFT_MTP_VOCAB) |
++| `--spec-draft-mtp-vocab N\|auto` | MTP drafts only: score the draft with a script-balanced subset of up to N LM-head rows (ASCII/Latin, CJK, and other scripts in merge order, plus control/user-defined/byte tokens; LLAMA_MTP_VOCAB_BALANCED=0 selects the legacy token ids < N prefix), then scatter into the full-vocabulary row of -inf (default: 0 = the full head; a file that carries a d2t table already trims its own head). Only the DRAFT changes - the target still verifies the full vocabulary, so it can lose a proposal but never accept a different token. It pays when N * n_devices < the head's row count (measured +1.4% on the dense 27B at 2 devices, -2.2% at 3), so the default is off. 'auto' resolves N from the model at load time (tokenizer script coverage, merge order and the head's row count/device count; a file with no paying candidate keeps its d2t trim or the full head, and explicit N still wins) and the resolved N is charged to the --fit estimate. A request whose recent text is 1/8 or more outside the subset drafts with the full head instead, latched for that request (LLAMA_MTP_VOCAB_FALLBACK=0: off).<br/>(env: LLAMA_ARG_SPEC_DRAFT_MTP_VOCAB) |
  | `--spec-draft-n-min N` | minimum number of draft tokens to use for speculative decoding (default: 0)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_MIN) |
  | `--spec-draft-n-ubatch N` | physical maximum batch size of the draft context, use a smaller value to spare VRAM (default: 0 - same as --n-ubatch)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_UBATCH) |
 +| `--spec-draft-kv-window [auto\|N]` | MTP only: the draft context's own KV window, in cells per sequence -- 'auto', '0' (a full `-c` draft cache, the DEFAULT), or N cells (default: 0).  The draft context carries a KV of its own, sized `-c` (one draft layer: 256 MiB of a 27B at `-c 65536`, 1 GiB at `-c 262144`), although the drafter only reads its recent prefix; a window makes it a ring instead.  This is an APPROXIMATION the target verifies: a truncated draft is a slower run, never a wrong answer.  'auto' is THE CAP OR NOTHING -- 65536 cells, or no window at all when 65536 would not leave a batch of room below every sequence's own context.  OFF by default since r247: a window the request outgrows costs draft acceptance AND a per-step cost past the ring wrap (measured -9.7 % of MTP decode on a tensor split at 105k tokens; benchmarks/mtp-draft-window-depth.md), so 'auto' and N are a conscious opt-in.  Formerly the LLAMA_SPEC_DRAFT_WINDOW env var<br/>(env: LLAMA_ARG_SPEC_DRAFT_KV_WINDOW) |
@@ -246920,7 +247753,7 @@ index 52c694553..cb712b626 100644
  
  MTMD_API const char * mtmd_default_marker(void);
 diff --git a/tools/server/README.md b/tools/server/README.md
-index 8d6cf53b3..ee47b1c8a 100644
+index 8d6cf53b3..f8a185d5c 100644
 --- a/tools/server/README.md
 +++ b/tools/server/README.md
 @@ -34,6 +34,7 @@ For the full list of features, please refer to [server's changelog](https://gith
@@ -247017,7 +247850,7 @@ index 8d6cf53b3..ee47b1c8a 100644
 -| `--spec-draft-n-max N` | number of tokens to draft for speculative decoding (default: 3)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_MAX) |
 +| `--spec-draft-n-cpu-moe, --spec-draft-ncmoe, -ncmoed, --n-cpu-moe-draft N` | keep the Mixture of Experts (MoE) weights of the LAST N trunk layers in the CPU for the draft model<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_CPU_MOE) |
 +| `--spec-draft-n-max N` | number of tokens to draft for speculative decoding (default: 3, max: 15)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_MAX) |
-+| `--spec-draft-mtp-vocab N` | MTP drafts only: score the draft with a script-balanced subset of up to N LM-head rows (ASCII/Latin, CJK, and other scripts in merge order, plus control/user-defined/byte tokens; LLAMA_MTP_VOCAB_BALANCED=0 selects the legacy token ids < N prefix), then scatter into the full-vocabulary row of -inf (default: 0 = the full head; a file that carries a d2t table already trims its own head). Only the DRAFT changes - the target still verifies the full vocabulary, so it can lose a proposal but never accept a different token. It pays when N * n_devices < the head's row count (measured +1.4% on the dense 27B at 2 devices, -2.2% at 3), so the default is off. A request whose recent text is 1/8 or more outside the subset drafts with the full head instead, latched for that request (LLAMA_MTP_VOCAB_FALLBACK=0: off).<br/>(env: LLAMA_ARG_SPEC_DRAFT_MTP_VOCAB) |
++| `--spec-draft-mtp-vocab N\|auto` | MTP drafts only: score the draft with a script-balanced subset of up to N LM-head rows (ASCII/Latin, CJK, and other scripts in merge order, plus control/user-defined/byte tokens; LLAMA_MTP_VOCAB_BALANCED=0 selects the legacy token ids < N prefix), then scatter into the full-vocabulary row of -inf (default: 0 = the full head; a file that carries a d2t table already trims its own head). Only the DRAFT changes - the target still verifies the full vocabulary, so it can lose a proposal but never accept a different token. It pays when N * n_devices < the head's row count (measured +1.4% on the dense 27B at 2 devices, -2.2% at 3), so the default is off. 'auto' resolves N from the model at load time (tokenizer script coverage, merge order and the head's row count/device count; a file with no paying candidate keeps its d2t trim or the full head, and explicit N still wins) and the resolved N is charged to the --fit estimate. A request whose recent text is 1/8 or more outside the subset drafts with the full head instead, latched for that request (LLAMA_MTP_VOCAB_FALLBACK=0: off).<br/>(env: LLAMA_ARG_SPEC_DRAFT_MTP_VOCAB) |
  | `--spec-draft-n-min N` | minimum number of draft tokens to use for speculative decoding (default: 0)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_MIN) |
  | `--spec-draft-n-ubatch N` | physical maximum batch size of the draft context, use a smaller value to spare VRAM (default: 0 - same as --n-ubatch)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_UBATCH) |
 +| `--spec-draft-kv-window [auto\|N]` | MTP only: the draft context's own KV window, in cells per sequence -- 'auto', '0' (a full `-c` draft cache, the DEFAULT), or N cells (default: 0).  The draft context carries a KV of its own, sized `-c` (one draft layer: 256 MiB of a 27B at `-c 65536`, 1 GiB at `-c 262144`), although the drafter only reads its recent prefix; a window makes it a ring instead.  This is an APPROXIMATION the target verifies: a truncated draft is a slower run, never a wrong answer.  'auto' is THE CAP OR NOTHING -- 65536 cells, or no window at all when 65536 would not leave a batch of room below every sequence's own context.  OFF by default since r247: a window the request outgrows costs draft acceptance AND a per-step cost past the ring wrap (measured -9.7 % of MTP decode on a tensor split at 105k tokens; benchmarks/mtp-draft-window-depth.md), so 'auto' and N are a conscious opt-in.  Formerly the LLAMA_SPEC_DRAFT_WINDOW env var<br/>(env: LLAMA_ARG_SPEC_DRAFT_KV_WINDOW) |

@@ -1,10 +1,17 @@
 # mtp-vocab-oracle -- pick `--spec-draft-mtp-vocab N` from the MODEL, not from a guess
 
-**Status: OPEN (opened r464, 2026-12-09).**  Nothing here is in the delivery: `wip/` is never applied, nothing in this
-directory reaches `patches/`, no gate covers it, and a promotion is a maintainer decision (`AGENTS.md` -> *WIP and
-promotion rules*).  There is no open `TODO.md` handle for this campaign: the earlier `#461` citation was
-wrong — `#461` belonged to the closed `mixed-split-boundary` campaign.  A `TODO.md` row needs the
-maintainer's approval first.
+**Status: OPEN (opened r464, 2026-12-09) — Phase 1 (the standalone analyser) is COMPLETE and Phase 2 (the
+load-time `auto` hook) LANDED in existing layer blocks at r667 (prepared locally, not tagged); the full
+four-axis / r464-matrix evidence is still owed before a default-on or close/archive decision.**  Nothing here is in
+the delivery: `wip/` is never applied, nothing in this directory reaches `patches/`, no gate covers it, and a
+promotion is a maintainer decision (`AGENTS.md` -> *WIP and promotion rules*).  There is no open `TODO.md`
+handle for this campaign: the earlier `#461` citation was wrong — `#461` belonged to the closed
+`mixed-split-boundary` campaign.  A `TODO.md` row needs the maintainer's approval first.
+
+**Phase 1 record:** [`RESULTS.md`](RESULTS.md) — tool, commands, measured recommendations and the Phase 2
+proposal/questions.  The analyser is
+[`utilities/mtp-vocab-oracle/`](../../utilities/mtp-vocab-oracle/README.md) (read-only, no root, no model load;
+self-test with `./selftest.py [--real-models]`).
 
 ## What it is
 
@@ -23,11 +30,12 @@ The oracle would analyse the model at load time and answer `N` itself:
 
 ## First steps
 
-1. A `utilities/` analyser first (a tool that measures and reports, changes nothing -- `utilities/README.md`): read the
-   GGUF, print the candidate `N` values with the acceptance risk each carries, the head MiB they save per device, and
-   the script coverage of the ids they include.  A tool is not a block and needs no approval to exist.
-2. Only then the load-time hook: a `llama_context_params` default derived from the model, with the explicit flag still
-   winning.  That is a block amendment and is asked first.
+1. **DONE (2026-12-27):** the `utilities/mtp-vocab-oracle/` read-only analyser — reads the GGUF, prints the LM head
+   (rows/quant/bytes per row), the tokenizer merge-order guard and script buckets, `d2t` mapped ids, candidate `N`
+   values with coverage/fallback risk and per-device MiB saved, the width rule, and the recommendation for
+   `--devices N` (or `UNKNOWN`).  Validated on Qwen4-35B-A3B Q8_0 (N=98304 at 1/2 devices, no subset at 3),
+   Qwen3.8-27B Q8_0 and Qwen3.5-4B Q8_0, plus the generated `d2t` fixture; see `RESULTS.md`.
+2. **DONE (approved, 2026-12-27):** the load-time `--spec-draft-mtp-vocab auto` hook landed in blocks `0012` + `0013` + `0014` + `0017` + `0019`: `auto` is an opt-in value (default `0` unchanged, explicit `N` wins), resolves the model-derived N with `n_devices_split()` as the physical split count, preserves `d2t`/full fallback and the balanced/fallback kill switches, and charges the subset to `--fit` and the slab reserve.  Record: `RESULTS.md` -> *Phase 2 landed*, `WORKLOG.md` 261227.020, `INVARIANTS.md` r667.  The full four-axis / r464 matrix / cross-arch evidence is still owed; the real gemma4 26B-A4B pair is checked (auto refuses gemma4, explicit N overrides).  Ask before closing/archiving the campaign.
 
 ## Acceptance criteria (before any promotion)
 
