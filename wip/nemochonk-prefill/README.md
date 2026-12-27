@@ -66,6 +66,19 @@ the last 8192 tokens (`--spec-draft-kv-window 8192` / `LLAMA_MTP_INGEST_TAIL=819
 KV-parallel filtered indexer.  New prompt `prompts/prompt-261000.txt` (261,091 tok); details in
 `MEASUREMENTS.md` §31.
 
+**2026-12-27 continuation 3 (§32):** the depth decode cost was the r657 **dense attention over all KV at
+  decode/verify width** (1.85 ms/token at 131K plain; 3.20 ms/token at MTP-3 verify width), not just the
+dense indexer (~1.01 ms/token).  New WIP branch `~/llama.cpp` `wip/nemochonk-indexer-r665` (`710f774b5`,
+three files) restores a decode-width fused lightning indexer (warp-cooperative score/filter, parallel merge,
+4-bit ballot sorted select) and routes `n_tokens <= 8` through the existing `kv_rows` compact-mask sparse
+attention form, skipping the argsort when the fused sorted select supplies sorted rows.  Switches:
+`LLAMA_NEMOCHONK_DECODE_INDEXER=0`, `LLAMA_NEMOCHONK_DECODE_SPARSE=0`.  Q4_K_XL production A/B at `-n 512`:
+131K plain **59.2 vs 54.9** (+7.8 %), 131K MTP-3 **63.1 vs 52.6** (+20.0 %), 262K plain **56.4 vs 47.8**
+(+18.0 %), 262K MTP-3 **61.4 vs 42.1** (+45.8 %); indexer fused == dense reference (59.2 vs 59.1 plain,
+63.1 vs 62.9 MTP); short decode/text unchanged.  Op oracle, 8K anchors, 131K pinned text and 8K/32K
+prefill logits all green; nothing promoted (decode sparse rows attention needs a numeric family-switch
+record + maintainer decision).  Details `MEASUREMENTS.md` §32.
+
 **Post-promotion fix (§25, r657):** the r656 filtered indexer collapsed at decode width (one block per layer scanning all KV; 65K decode 19.6 t/s) and decode skipped the top-k mask; block `0012` now uses the fused indexer only at `tokens >= 64` and the dense top-k mask fallback at `n_tokens <= 8` (65K decode 64.4 t/s, 131K 57.1 t/s, plain == MTP-3, prefill logits 0.000000/100.000 % vs r656).  The campaign stays OPEN for STEP 6 leftovers + STEP 7.  **Latest historical validation (§22, r655 base):** pinned 8K text `77e8cc853f26`, production-default 8K
 `c9756d944848`, 8K/32K logits 0.000000, 32K KLD 0.000570 / 98.968 % PASS against the r646 base, MTP and
 rs-depth PASS, decode unchanged, 299K pinned compute buffer 4420.72 MiB + host 491.09 MiB and arena 17502.6

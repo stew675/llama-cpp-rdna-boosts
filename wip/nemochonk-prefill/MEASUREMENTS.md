@@ -3074,3 +3074,131 @@ Reading the code on the r665 tree (`src/models/nemochonk.cpp`):
   n=512; 79.0 with `--spec-draft-n-start 3`) and recovers the deep-context loss (56.4 at 131K, 47.5 at
   262K vs fixed MTP-3 52.5/42.4).  The server `runme` uses fixed `draft-mtp --spec-draft-n-max 3`, which
   loses 8.4 % vs plain at 262K on this box.
+
+## 32. Decode-width lightning indexer + sparse attention fix (WIP, 2026-12-27)
+
+### 32.1 Baseline profile: what was actually slow at depth
+
+Delivery r665 (`f610b2f7c`), Q4_K_XL `-lme mirror -b/-ub 8192 -c 262144`, plain decode at 131K with
+`prompt-131072.txt`, `-n 512`, rocprofv3 `--kernel-trace` (`profiles/q4kxl-131k-plain-decode-r665/`,
+decode-only tail after the last prefill `mmb`/`Cijk` event, 512 tokens): **7961.9 ms kernel = 15.55 ms/token**
+(footer ~52.8 t/s; the difference is host/copy gaps outside the kernel trace).
+
+| bucket | ms/token | % kernel |
+|---|---:|---:|
+| dense Q8_0 MMVQ (`mul_mat_vec_q_ksplit`) | 7.73 | 49.7 |
+| routed MXFP4 MMVQ (`mul_mat_vec_q_moe`) | 3.11 | 20.0 |
+| **dense attention `flash_attn_tile<256,256,1,8,...>` over all n_kv** | **1.85** | **11.9** |
+| dense indexer score `lightning_indexer_kernel_vec` | 0.43 | 2.7 |
+| generic `top_k_radix` (init+hist+select+gather) | 0.58 | 3.7 |
+| `top_k_mask_kernel` | 0.04 | 0.2 |
+| other (GDP, hc, MoE, copy, etc.) | 1.81 | 11.7 |
+
+The dense indexer path (`ggml_lightning_indexer` score + generic `ggml_top_k`) is ~1.01 ms/token; the
+**dense attention over the whole KV cache at decode/verify width** is the larger depth cost (1.85 ms/token
+plain, and at MTP-3 verify width the same kernel costs ~3.20 ms/accepted token in the 131K MTP-3 profile
+`profiles/q4kxl-131k-mtp3-decode-r665/`: 817.9 ms of `flash_attn_tile` over 256 accepted tokens).  That was
+the r657 fallback: the direct sparse form has no q8_0 kernel at `n_tokens <= 8` (RDNA4 sparse MMA needs
+`ncols >= 16`), so `build_attn` built a dense `[n_kv, n_tokens]` top-k mask and ran dense attention, while
+the fused filtered indexer had been disabled below 64 tokens because its token-row grid collapsed to one
+block scanning the cache serially (r657 §25).  The fused indexer itself still uses the exact tile/filter
+arithmetic; the dense decode fallback was the thing making depth expensive.
+
+### 32.2 WIP implementation (`wip/nemochonk-indexer-r665`, commit `710f774b5`)
+
+Branch cut from delivery `rdna-boosts` r665 (`f610b2f7c`), three files:
+`ggml/src/ggml-cuda/lightning-indexer-topk.cu`, `src/llama-graph.cpp`, `src/models/nemochonk.cpp`.
+`~/llama.cpp` was returned to `rdna-boosts` r665 and rebuilt after testing; the WIP commit is on the
+separate branch.  Two independent default-on WIP kill switches:
+
+- **`LLAMA_NEMOCHONK_DECODE_INDEXER`** (default 1, `=0` restores the dense reference indexer at decode
+  width): enables the fused `ggml_lightning_indexer_top_k` op for `tokens <= 7` (tokens = n_tokens/streams;
+  `tokens == 8` keeps the dense reference tile arithmetic).  New decode-width phases:
+  * **sample**: one block per (64-sample batch, row), warp-cooperative arithmetic identical to
+    `lightning_indexer_kernel_vec` (float4 K dequant, 8 keys/warp, `warp_reduce_sum` per head, relu*weight);
+  * **filter**: one block per (64-key tile, row), same arithmetic; writes a candidate list per tile in
+    ascending key order (cap = 64/tile) and its count (`part_scores`/`part_idx`/`part_count`);
+  * **merge**: one block per row, parallel block prefix scan (per-thread contiguous tasks + warp shfl scan)
+    concatenates the tile lists in ascending tile order into the existing `cand_scores`/`cand_idx` buffers;
+  * **select**: one block per row, 4-bit ballot radix histogram + ascending-column gather writes the
+    `top_k` key indices directly to `dst` in ascending key order for VALID rows (ties take the lowest
+    candidate columns, matching `top_k_radix`); a tiny `sort_invalid` kernel sorts only rare
+    SPECIAL/UNDERFLOW/OVERFLOW rows so the output is always ascending;
+  * the sample threshold uses the existing multi-block `ggml_cuda_op_top_k_f32_radix` + threshold kernel;
+    the candidate top-k uses the new sorted select kernel (no `map` kernel in the decode path).
+- **`LLAMA_NEMOCHONK_DECODE_SPARSE`** (default 1, `=0` restores the r657 dense top-k mask + dense FA
+  fallback): at `n_tokens <= 8` `build_attn` now takes the existing **`kv_rows` + compact mask** form
+  (`build_rows_in_cell_order` / selected base mask) so attention reads only the `top_k` selected cells.
+  When the fused decode indexer is active (and key type is not F16/F32, top_k is a power of two <= 4096,
+  `tokens <= 7`), the op output is already sorted, so the graph uses `ggml_reshape_2d(top_k)` directly and
+  **skips the 2048-element `k_argsort_f32_i32`** (which cost 0.30 ms/token at 131K); the dense-reference
+  decode indexer path still runs the argsort.
+
+Both switches are WIP-only; no delivery patch, `DIAGNOSTIC.md`/`ENVIRONMENT.md`, `TODO.md` or
+`numeric-defaults.tsv` change.  The sparse rows form is the same numeric class as the r656 sparse
+attention `family-switch` row (prefill); enabling it at decode width will need a decode-width numeric
+record and maintainer decision at promotion.
+
+### 32.3 Oracles / correctness on the WIP build
+
+- **Op-level indexer oracle**: `tools/indexer-topk-oracle` + a temporary decode-arithmetic extension
+  (`~/.cache/rdna-boosts/nemochonk-prefill/tools/indexer-oracle-wip.cpp`, adding random q/k/w Q8_0 cases at
+  n_tokens 1/4/8) both **ALL PASS** vs the dense `ggml_lightning_indexer` + `ggml_top_k` reference
+  (including mask-only tie/overflow/special cases, 131K/300K n_kv, cap override).
+- **Greedy text anchors (pinned `MOE_EXPERT_HEATMAP=load ROCBLAS_USE_HIPBLASLT=0`)**:
+  * Q8_K_XL 8K plain default == kill0 == MTP-3 = **`117 chars sha=77e8cc853f26`**;
+  * Q4_K_XL 8K plain default == MTP-3 = **`110 chars sha=c9756d944848`**;
+  * Q4_K_XL short prompt `-n 512`: default plain 62.6 t/s == kill0, text **`593 chars sha=6ef84c3c8334`**
+    (MTP-3 default 73.1 t/s, same text);
+  * Q4_K_XL 131K pinned `-n 64`: default == kill0 = **`329 chars sha=271c568b23d5`**; at `-n 512`
+    unpinned default == indexeroff (`efaa7f631349` plain, `f493353e8e60` MTP-3), showing the fused
+    indexer path produces the same output as the dense reference; the text differs from the dense-attention
+    kill0 arm as expected for the sparse-attention family switch (pinned 64-token prefix matches).
+- **Prefill logits**: `tools/logits-dump` + `tools/compare-logits.py` vs the r656 promotion dumps
+  (`results/step23-promote-logits-{8192,32768}.bin`), Q8_K_XL pinned, `-c 12288`/`-c 33792`:
+  8K and 32K both **`mean_KLD=0.000000 same_top1=True maxabs=0.000000`**
+  (`results/wip-r665-idx6-logits-{8192,32768}.{bin,cmp,log}`) — prefill arithmetic is untouched.
+- Owed before any promotion: `gate-prefill-logits.sh` KLD point, `test-recurrent-state-depth`, `gate-tpq`/
+  pool gates if folded with the host-pool WIP, a decode-width numeric family-switch record for the sparse
+  rows attention (the KLD gate is a prefill point and does not reach decode width), and `validate-set.sh`
+  on the promoted tree.
+
+### 32.4 Performance A/B (Q4_K_XL, `-lme mirror`, `-b/-ub 8192 -c 262144`, `-n 512`, production default)
+
+Host-pool partial-repair WIP is NOT in this branch (delivery host path); production arms have no
+`ROCBLAS_USE_HIPBLASLT` pin, `MOE_EXPERT_HEATMAP=load`, one fresh process per arm, sequential.  Logs
+`results/wip-r665-idx*`; `indexeroff` = `DECODE_INDEXER=0` with sparse attention still on; `kill0` =
+`DECODE_INDEXER=0 DECODE_SPARSE=0` (delivery r665 behavior).
+
+| arm | 131K plain | 131K MTP-3 | 262K plain | 262K MTP-3 |
+|---|---:|---:|---:|---:|
+| kill0 (r665 fallback) | 54.9 | 52.6 | 47.8 | 42.1 |
+| indexeroff (dense indexer + sparse attn) | 59.1 | 62.9 | — | — |
+| **WIP default (fused indexer + sparse attn)** | **59.2** (+7.8 %) | **63.1** (+20.0 %) | **56.4** (+18.0 %) | **61.4** (+45.8 %) |
+
+Prompt processing is unchanged within noise (`~3.2k tok/s` at 131K, `~2.0-2.3k` at 262K); short-prompt
+decode is unchanged (62.6 plain, ~73 MTP-3, same text).  The decode-only profile with the new path
+(`profiles/q4kxl-131k-plain-decode-idx10-r665/`) shows dense `flash_attn_tile` replaced by
+`flash_attn_ext_vec<256,1>` at **0.103 ms/token** (from 1.85 ms/token, ~18x less), and the graph argsort
+relief removes the 0.30 ms/token `k_argsort`; the decode-width indexer itself is at parity with the dense
+reference path (default 59.2 vs indexeroff 59.1 plain; 63.1 vs 62.9 MTP-3), so the depth gain is the
+attention fix plus the recovered lightning-indexer decode path.  At 262K plain decode is now nearly
+depth-flat vs 131K (56.4 vs 59.2), and MTP-3 at 262K (61.4) is now **32 % faster than plain (56.4)** and
+**+46 % over the r665 fallback**, reversing the §31 depth regression.
+
+### 32.5 Findings / next
+
+- The r657 "decode cliff" fix had traded the serial fused indexer for a **dense attention over all KV** at
+  decode/verify width; that was the dominant depth cost and the MTP verify-width multiplier.  The fix is
+  two-part: a decode-width fused indexer that no longer collapses (warp-cooperative score/filter, parallel
+  merge, sorted select) and routing decode/verify width through the existing `kv_rows` sparse attention
+  form.  The two switches make each part independently A/B-able.
+- Fused decode indexer is exact (op oracle + pinned text + default == indexeroff) and at parity with the
+  dense reference; further headroom is in the sample-threshold/candidate-select launches (external
+  multi-block radix is used for the sample threshold; single-block ballot select costs ~0.3 ms/token in
+  total but buys the sorted output that removes the 0.30 ms/token argsort, so the net is a win).  Next
+  candidates: combine `part_scores`/`part_idx` into one candidate struct to halve merge traffic, try a
+  multi-block decode select without extra launches, and re-test together with the host-pool partial-repair
+  WIP once the maintainer decides on that promotion.
+- Do not regress the anchors: Q8_K_XL `77e8cc853f26`, Q4_K_XL/MXFP4 `c9756d944848`, short
+  `6ef84c3c8334` / `bf979aeb58c4`, 8K/32K logits `0.000000`, 131K pinned `271c568b23d5`.

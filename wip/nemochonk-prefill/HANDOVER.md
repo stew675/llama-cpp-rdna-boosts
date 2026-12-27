@@ -6,6 +6,39 @@ The directory name is historical: prefill is STEP 0-7 in `PLAN.md`, decode/FP4 a
 `MEASUREMENTS.md` before changing anything.  Do not use or reference any external engine source code; this is an
 independent implementation on the llama.cpp delivery tree.
 
+## 2026-12-27 continuation addendum 3 — decode-width lightning indexer + sparse attention fix (§32)
+
+- **WIP branch / state.** New branch `~/llama.cpp` **`wip/nemochonk-indexer-r665`** at **`710f774b5`**
+  (cut from delivery `rdna-boosts` r665 `f610b2f7c`; three files:
+  `ggml/src/ggml-cuda/lightning-indexer-topk.cu`, `src/llama-graph.cpp`, `src/models/nemochonk.cpp`).
+  `~/llama.cpp` is back on `rdna-boosts` r665 with `build-rocm` rebuilt there.  Two default-on WIP kill
+  switches: **`LLAMA_NEMOCHONK_DECODE_INDEXER=0`** (restore dense reference indexer below 64 tokens) and
+  **`LLAMA_NEMOCHONK_DECODE_SPARSE=0`** (restore r657 dense top-k mask + dense FA at n_tokens <= 8).
+  Nothing promoted; no delivery patch/TODO/DIAGNOSTIC/ENVIRONMENT change.
+- **What was actually slow (§32.1).** r665 plain 131K decode profile: dense **`flash_attn_tile` over all n_kv
+  = 1.85 ms/token (11.9 %)** was the depth cost (MTP-3 verify width: 3.20 ms/accepted token), while the
+  dense indexer path was ~1.01 ms/token (score 0.43 + radix top-k 0.58).  r657 had disabled the fused
+  filtered indexer below 64 tokens (token-row grid collapsed to one block) and fallen back to a dense
+  top-k mask + dense attention because the RDNA4 sparse MMA needs ncols >= 16.
+- **Fix (§32.2).** Decode-width (tokens <= 7) fused indexer path in `lightning-indexer-topk.cu`:
+  warp-cooperative score/filter arithmetic identical to `lightning_indexer_kernel_vec`, one block per
+  64-key tile/row, per-tile candidate lists + parallel block-scan merge, 4-bit ballot radix select emitting
+  sorted `top_k` for VALID rows (rare invalid rows sorted by a guard kernel), external multi-block radix
+  for the sample threshold.  `build_attn` routes `n_tokens <= 8` to the existing `kv_rows` + compact-mask
+  sparse attention form; when the fused sorted select is active the graph skips the 2048-element argsort.
+- **Measured wins (§32.4, Q4_K_XL `-lme mirror -c 262144 -n 512`, production default):**
+  131K plain **59.2 vs 54.9** (+7.8 %), 131K MTP-3 **63.1 vs 52.6** (+20.0 %), 262K plain **56.4 vs
+  47.8** (+18.0 %), 262K MTP-3 **61.4 vs 42.1** (+45.8 %).  Indexer-only parity: default 59.2 vs
+  indexeroff 59.1 plain / 63.1 vs 62.9 MTP-3; short decode unchanged (62.6, text `6ef84c3c8334`).
+  Attention profile: dense 1.85 -> `flash_attn_ext_vec` 0.103 ms/token.
+- **Oracles green (§32.3):** op oracle ALL PASS (+ temp random Q8_0 decode cases), Q8_K_XL 8K
+  `77e8cc853f26`, Q4_K_XL 8K `c9756d944848` plain/MTP, 131K pinned `-n 64` default == kill0
+  `271c568b23d5`, 8K/32K prefill logits vs r656 dumps `0.000000` (`results/wip-r665-idx6-logits-*`).
+  Owed before promotion: KLD gate, rs-depth, decode-width numeric family-switch record (sparse rows
+  attention changes decode arithmetic; the prefill KLD point does not reach it), `validate-set.sh`, and a
+  maintainer decision.  Do **not** promote without review; the host-pool partial-repair WIP decision from
+  §31 is still separate and open.
+
 ## 2026-12-27 continuation addendum 2 — r665 refresh, WIP validation, deep-context decode/MTP (§31)
 
 - **Delivery / fork state.** `origin/main` advanced to **r665** (`806e185a`, release
@@ -239,10 +272,17 @@ Profile: `~/.cache/rdna-boosts/nemochonk-prefill/profiles/32k-prod-step22-convfr
 > Read first: `wip/nemochonk-prefill/README.md`, `wip/nemochonk-prefill/HANDOVER.md` (top addenda 2 and 1),
 > `MEASUREMENTS.md` §31, §30, §27-§29, and (as needed) §21-§24; `PLAN.md`; `FP4-LEADS.md`.
 > `~/llama.cpp` is on delivery `rdna-boosts` at r665 (`f610b2f7c`, tree `0fe53d25…`) with `build-rocm` built
-> there.  WIP host-pool partial-repair branch `wip/nemochonk-decode-r665` (`7a5c3201b`, from `99b5a5cf9`) is
-> unpromoted and needs the maintainer's decision (short-prompt Q4_K_XL mirror plain 64.1 / MTP-3 79.4 at
-> n=512, anchors preserved; potential block `0008`+`0012` amendment).  `wip/nemochonk-decode` (`78b161d82`,
-> refuted FP4-L1) must not be applied.
+> there.  Unpromoted WIP branches: `wip/nemochonk-decode-r665` (`7a5c3201b`, host-pool partial-repair) and
+> `wip/nemochonk-indexer-r665` (`710f774b5`, decode-width fused lightning indexer + kv_rows sparse decode
+> attention, switches `LLAMA_NEMOCHONK_DECODE_INDEXER=0` / `LLAMA_NEMOCHONK_DECODE_SPARSE=0`; §32; 131K
+> plain 59.2 vs 54.9, 262K MTP-3 61.4 vs 42.1).  Both need the maintainer's decision; the indexer/WIP
+> changes decode arithmetic via the sparse rows attention and needs a numeric family-switch record too.
+> `wip/nemochonk-decode` (`78b161d82`, refuted FP4-L1) must not be applied.
+>
+> Established in §32: the depth cost was dense attention over all KV at decode/verify width (1.85 ms/token
+> plain, 3.20 MTP-3 at 131K), not only the dense indexer (~1.01 ms/token).  The decode-width fused indexer
+> is exact and at parity with the dense reference (59.2 vs 59.1 plain, 63.1 vs 62.9 MTP-3); sparse rows
+> attention removes the depth drop (262K plain 56.4 vs 47.8, MTP-3 61.4 vs 42.1).
 >
 > Established in §31: deep-context decode/MTP at `-n 512` on Q4_K_XL `-lme mirror -c 262144` reads 65K plain
 > 56.2 / MTP-3 63.2, 131K plain 52.8 / MTP-3 52.5 / MTP-1 56.8 / adaptive 56.4, 262K plain 46.3 / MTP-3 42.4
@@ -252,8 +292,10 @@ Profile: `~/.cache/rdna-boosts/nemochonk-prefill/profiles/32k-prod-step22-convfr
 > `tokens < 64`), multiplied by verify width 4 on 8 DSA layers; limiting the draft context to 8192 does not fix
 > generation (only ingest tail improves prompt speed).  Do not measure depth with `-n 64` (warm-up skewed).
 >
-> Remaining work: STEP 6 leftovers (now including a decode-width KV-parallel filtered indexer candidate),
-> STEP 7 residency/deep-context tuning/final gate ladder, and the maintainer decision on the host-pool WIP.
+> Remaining work: decide on/validate the §32 indexer+sparse-decode WIP (owed: KLD gate, rs-depth,
+> decode-width numeric family-switch record, cross-arch build, validate-set.sh on a promoted tree) and the
+> §31 host-pool WIP; further indexer headroom (combined part struct, multi-block decode select); STEP 6
+> leftovers + STEP 7 residency/deep-context tuning/final gate ladder.
 > `FP4-L1` is refuted; `FP4-L2/L3` only if expert overlap justifies it.  Do not redo the refuted items in
 > `HANDOVER.md`.  Honour anchors (pinned 8K `77e8cc853f26`, production 8K `c9756d944848`, Q4_K_XL/MXFP4 short
 > text hashes, 8K/32K logits 0.000000, 32K KLD 0.000570 / 98.968 % PASS, MTP plain == draft-mtp, rs-depth,
