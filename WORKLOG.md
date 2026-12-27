@@ -16,6 +16,32 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261227.014 (r665) -- release actions: release v20-9c6a37dab-r665 tagged/pushed, fork rdna-boosts refreshed, PR #670 answered; container publish owed
+
+**Release actions.**  Integration commit `4102added68feee709b861d0952bfdb66aa5a8b6` on `main` tagged annotated
+**`v20-9c6a37dab-r665`** (tag object `c3ea89db5db77b8f78ee04744d5134d049233926`) and pushed to `origin main` + tag
+(`git ls-remote origin refs/heads/main refs/tags/v20-9c6a37dab-r665` -> `4102adde` / `c3ea89db`).  PR #670 was
+merged into `main` first (`33e16984`, GitHub PR state MERGED with that merge commit) for the formal merged-PR
+acknowledgement.  `scripts/fork-refresh.sh --push --yes`: strict 21/21 apply at base `9c6a37dab`, tree
+`0fe53d25116996fc944bab6c54f8cc39840997c0` match, applied tip `f610b2f7c` == `release.json.tip`; force-with-lease
+push to `git@github.com:stew675/llama.cpp.git` (`rdna-boosts` `1bc750ab7 -> f610b2f7c`); `gh api
+repos/stew675/llama.cpp/branches/rdna-boosts` confirms sha `f610b2f7c19caba37df3e3ba039da24a54fdf5b1` and tree
+`0fe53d25116996fc944bab6c54f8cc39840997c0`.  `~/llama.cpp` left on branch `rdna-boosts` at `f610b2f7c` with
+`build-rocm` built at that tree (whole-set `all` rc 0); gfx1100 (`fingon`) and gfx1151 (`halo`) applied the release
+tree, whole-set builds rc 0 and coherence `0fcee4c7c9cb` / `7e6229b260f6`.  Container `--check-module --force` (11
+arches) and all release gates/evidence recorded on tree `0fe53d2511...` in the integration entry.
+
+**PR reply.**  PR #670 answered with the integration summary (block `0016` fold, new `keepfull` gate-62 arm,
+validation and accepted LRU tradeoff): https://github.com/stew675/llama-cpp-rdna-boosts/pull/670#issuecomment-8123632071
+(reply posted without em dashes).
+
+**Containers (owed).**  `scripts/build-containers.sh --verify-only` immediately after the tag reported `3 missing,
+0 stale, 0 module-coverage, 0 unverifiable, 3/6 present` for `v20-9c6a37dab-r665` (present `full-rocm-10.2`,
+`full-rocm-10.2-9c6a37dab`, `rocm-10.2` and `latest` at old sha `122e31bb4cf2`; missing
+`full-rocm-10.2-v20-9c6a37dab-r665`, `rocm-10.2-v20-9c6a37dab-r665` and module coverage of the release-tagged full
+image); the off-host `radiance` worker (`scripts/container-watch.sh`) builds and pushes them from the tag.  Re-run
+`--verify-only` after the worker reports.
+
 ## 261227.013 (r665) -- contributor PR #670 integrated (block `0016`): a restored prompt kept in the prompt cache is the last to be evicted; release v20-9c6a37dab-r665 prepared
 
 **Integration.**  PR #670 (`@briansp2020`, `register`) was merged into `main` (`33e16984`) for the formal merged-PR
