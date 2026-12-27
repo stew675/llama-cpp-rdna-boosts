@@ -1,4 +1,4 @@
-From fed7444d0f8b22519780fded2e6a295b91bf0389 Mon Sep 17 00:00:00 2001
+From 79b956210ffc9bab97e585292ce5b53f6876ffc8 Mon Sep 17 00:00:00 2001
 From: stew675 <stew675@users.noreply.github.com>
 Date: Tue, 15 Dec 2026 09:03:03 -0600
 Subject: [PATCH 19/20] rdna-boosts: block 0019: two-lane prefill for a
@@ -79,24 +79,27 @@ default vs kill-switch arms).
  common/arg.cpp                     |   21 +
  common/common.cpp                  |    2 +
  common/common.h                    |   10 +
- ggml/include/ggml-backend.h        |   33 +
- ggml/src/ggml-backend-impl.h       |    1 +
- ggml/src/ggml-backend-meta.cpp     |    2 +
- ggml/src/ggml-backend.cpp          | 2029 +++++++++++++++++++++++++++-
- ggml/src/ggml-cpu/ggml-cpu.cpp     |    2 +
- ggml/src/ggml-cuda/ggml-cuda.cu    |   50 +-
- ggml/src/ggml-rpc/ggml-rpc.cpp     |    2 +
+ ggml/include/ggml-backend.h        |   41 +
+ ggml/src/ggml-backend-impl.h       |    9 +
+ ggml/src/ggml-backend-meta.cpp     |    3 +
+ ggml/src/ggml-backend.cpp          | 2038 +++++++++++++++++++++++++++-
+ ggml/src/ggml-cpu/ggml-cpu.cpp     |    3 +
+ ggml/src/ggml-cuda/ggml-cuda.cu    |   58 +-
+ ggml/src/ggml-rpc/ggml-rpc.cpp     |    3 +
  include/llama.h                    |   12 +
  src/llama-context.cpp              |    1 +
  src/llama-context.h                |   46 +-
  src/llama-cparams.h                |    2 +
+ src/llama-ext.h                    |   17 +
+ src/llama-model.cpp                |   36 +
  src/llama.cpp                      |    2 +
  tests/test-server-component.cpp    |    7 +
  tools/cli/README.md                |   12 +-
  tools/completion/README.md         |    7 +-
  tools/server/README.md             |   12 +-
+ tools/server/server-context.cpp    |   39 +-
  tools/server/server-slot-sched.cpp |    1 +
- 20 files changed, 2192 insertions(+), 62 deletions(-)
+ 23 files changed, 2317 insertions(+), 65 deletions(-)
 
 diff --git a/common/arg.cpp b/common/arg.cpp
 index 34fc08d40..7cf587188 100644
@@ -172,10 +175,25 @@ index 6af0d2e73..db1527ffe 100644
  
      bool input_prefix_bos  = false; // prefix BOS to user inputs, preceding input_prefix
 diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
-index 2c1173f62..bc757194d 100644
+index 2c1173f62..47e24d64c 100644
 --- a/ggml/include/ggml-backend.h
 +++ b/ggml/include/ggml-backend.h
-@@ -325,6 +325,7 @@ extern "C" {
+@@ -93,6 +93,14 @@ extern "C" {
+     // r212: tell the host pool how the model was loaded (1 = O_DIRECT) so its fills can mirror it.
+     GGML_API void                  ggml_backend_dev_moe_cache_set_host_fill_mode(ggml_backend_dev_t dev, int direct);
+ 
++    // wip/host-expert-coverage step 3: the RESOLVED host-expert pool verdict, for the server's /props
++    // field.  `state` is MIRROR / NEAR-MIRROR / COMPLEMENT when the pool was laid out, or NONE when no
++    // host pool was built; `fill_mode` is the effective fill transport (buffered page-cache arm or
++    // O_DIRECT).  Returns false only when this backend has no host pool to answer for.
++    GGML_API bool                  ggml_backend_dev_moe_cache_host_pool_verdict(ggml_backend_dev_t dev,
++                                        char * state, size_t state_len, int * slots, int * n_experts,
++                                        double * coverage_pct, char * fill_mode, size_t fill_len);
++
+     // wip/apu-expert-gtt P2: the GTT EXPERT STORE -- a UMA-only resident expert tier.  `open` accepts (or
+     // refuses) a budget of `extent_bytes` and answers the DEVICE buffer type to place the resident MoE expert
+     // tables in, or NULL when this device offers no GTT store (a discrete device, `MOE_EXPERT_GTT=0`, or a platform
+@@ -325,6 +333,7 @@ extern "C" {
      GGML_API void                 ggml_backend_event_wait(ggml_backend_t backend, ggml_backend_event_t event);
  // elapsed milliseconds between two event records (a first, b second); negative when b was recorded before a.
  // Both events must have completed before the query.  Backend-provided; same backend family required.
@@ -183,7 +201,7 @@ index 2c1173f62..bc757194d 100644
  
      //
      // Backend device
-@@ -390,6 +391,12 @@ extern "C" {
+@@ -390,6 +399,12 @@ extern "C" {
      GGML_API ggml_backend_buffer_type_t    ggml_backend_dev_host_buffer_type(ggml_backend_dev_t device);
      GGML_API ggml_backend_buffer_t         ggml_backend_dev_buffer_from_host_ptr(ggml_backend_dev_t device, void * ptr, size_t size, size_t max_tensor_size);
  
@@ -196,7 +214,7 @@ index 2c1173f62..bc757194d 100644
      GGML_API ggml_backend_buffer_type_t    ggml_backend_dev_moe_host_master_buft(ggml_backend_dev_t device);
  
      // Wrap an existing host pointer (for example a range of the read-only model mapping) in a buffer of
-@@ -630,6 +637,17 @@ extern "C" {
+@@ -630,6 +645,17 @@ extern "C" {
      // The two lanes may share persistent state (KV / recurrent caches): the submission is admitted only when the
      // lanes have the same split structure or leave no cache hazards (GGML_SCHED_PAIR_DEBUG=1 logs the decision);
      // otherwise the graphs run one after the other, still correct, just without overlap.
@@ -214,7 +232,7 @@ index 2c1173f62..bc757194d 100644
      GGML_API void                 ggml_backend_sched_synchronize(ggml_backend_sched_t sched);
  
      // Reset all assignments and allocators - must be called before changing the node backends or allocating a new graph.
-@@ -672,6 +690,21 @@ extern "C" {
+@@ -672,6 +698,21 @@ extern "C" {
          GGML_BACKEND_SPLIT_AXIS_PARTIAL  = 11, // each backend has a partial sum
          GGML_BACKEND_SPLIT_AXIS_NONE     = 98, // the entire data is on a single device, effectively running without parallelization
  
@@ -237,32 +255,41 @@ index 2c1173f62..bc757194d 100644
          // for internal bookkeeping only:
          GGML_BACKEND_SPLIT_AXIS_UNKNOWN = 99,
 diff --git a/ggml/src/ggml-backend-impl.h b/ggml/src/ggml-backend-impl.h
-index 2013b17c6..c4b2dd4c6 100644
+index 2013b17c6..5bb00f8e8 100644
 --- a/ggml/src/ggml-backend-impl.h
 +++ b/ggml/src/ggml-backend-impl.h
-@@ -752,6 +752,7 @@ extern "C" {
+@@ -752,6 +752,15 @@ extern "C" {
          // only used by GGML_SCHED_PAIR_DEBUG diagnostics.  APPENDED at the very end for the positional-
          // initializer reason above; zero-initialized for backends that do not answer (the elapsed-time debug
          // output is then simply skipped).
 +        bool    (*event_elapsed_time)(ggml_backend_dev_t dev_a, ggml_backend_dev_t dev_b, ggml_backend_event_t a, ggml_backend_event_t b, double * ms);
++
++        // wip/host-expert-coverage step 3: the RESOLVED host-expert pool verdict for the server's /props
++        // field (state MIRROR / NEAR-MIRROR / COMPLEMENT / NONE, slots/n_experts/coverage and the effective
++        // fill mode).  APPENDED at the very end for the positional-initializer reason above;
++        // zero-initialized for backends that have no host pool to answer for.
++        bool (*moe_cache_host_pool_verdict)(ggml_backend_dev_t dev, char * state, size_t state_len,
++                                            int * slots, int * n_experts, double * coverage_pct,
++                                            char * fill_mode, size_t fill_len);
      };
  
  
 diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
-index cda795bc4..fe40e79df 100644
+index cda795bc4..ab5d1955f 100644
 --- a/ggml/src/ggml-backend-meta.cpp
 +++ b/ggml/src/ggml-backend-meta.cpp
-@@ -415,6 +415,8 @@ static const ggml_backend_device_i ggml_backend_meta_device_iface = {
+@@ -415,6 +415,9 @@ static const ggml_backend_device_i ggml_backend_meta_device_iface = {
      /* .gtt_store_arena                = */ nullptr,
      /* .gtt_store_free_bytes           = */ nullptr,
      /* .gtt_store_arena_min            = */ nullptr,
 +    /* .mem_pool_separate              = */ nullptr,
 +    /* .event_elapsed_time             = */ nullptr,
++    /* .moe_cache_host_pool_verdict    = */ nullptr,
  };
  
  bool ggml_backend_dev_is_meta(ggml_backend_dev_t dev) {
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
-index bd89f439d..2f4f64e25 100644
+index bd89f439d..5495e722b 100644
 --- a/ggml/src/ggml-backend.cpp
 +++ b/ggml/src/ggml-backend.cpp
 @@ -43,7 +43,10 @@
@@ -284,7 +311,23 @@ index bd89f439d..2f4f64e25 100644
  
  size_t ggml_backend_buft_get_compute_chunk_bytes(ggml_backend_buffer_type_t buft) {
      GGML_ASSERT(buft);
-@@ -1362,6 +1366,14 @@ void ggml_backend_event_wait(ggml_backend_t backend, ggml_backend_event_t event)
+@@ -336,6 +340,15 @@ void ggml_backend_dev_moe_cache_set_host_fill_mode(ggml_backend_dev_t dev, int d
+     dev->iface.moe_cache_set_host_fill_mode(dev, direct);
+ }
+ 
++bool ggml_backend_dev_moe_cache_host_pool_verdict(ggml_backend_dev_t dev, char * state, size_t state_len,
++        int * slots, int * n_experts, double * coverage_pct, char * fill_mode, size_t fill_len) {
++    if (dev == nullptr || dev->iface.moe_cache_host_pool_verdict == nullptr) {
++        return false;
++    }
++    return dev->iface.moe_cache_host_pool_verdict(dev, state, state_len, slots, n_experts, coverage_pct,
++                                                  fill_mode, fill_len);
++}
++
+ // wip/apu-expert-gtt P2: the GTT expert store (see ggml-backend-impl.h for the contract).
+ ggml_backend_buffer_type_t ggml_backend_dev_gtt_store_open(ggml_backend_dev_t dev, size_t extent_bytes, const char * source) {
+     if (dev == nullptr || dev->iface.gtt_store_open == nullptr) {
+@@ -1362,6 +1375,14 @@ void ggml_backend_event_wait(ggml_backend_t backend, ggml_backend_event_t event)
  // elapsed milliseconds between two event records (a first, b second); negative when b was recorded before
  // a.  Both events must have completed before the query.  Backend-provided (device iface hook); the
  // two events must come from the same backend family.
@@ -299,7 +342,7 @@ index bd89f439d..2f4f64e25 100644
  static void ggml_backend_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * cgraph, struct ggml_backend_graph_optimize_params * params) {
      GGML_ASSERT(backend);
      if (backend->iface.graph_optimize != NULL) {
-@@ -1593,8 +1605,14 @@ struct ggml_backend_sched_split {
+@@ -1593,8 +1614,14 @@ struct ggml_backend_sched_split {
      int n_inputs;
      int inputs_capacity;
      // per input: event recorded on the producer backend after an eager copy of this input (NULL: copy lazily)
@@ -314,7 +357,7 @@ index bd89f439d..2f4f64e25 100644
      bool stage_ok;
      // the token count of a split that holds a tiny-K (hyper-connection) matmul, from sched_graph_n_tokens; -1: none
      // (sched_stage_batch_tokens keeps its first-node read)
-@@ -1627,6 +1645,8 @@ struct ggml_backend_sched_moe_ns {
+@@ -1627,6 +1654,8 @@ struct ggml_backend_sched_moe_ns {
  // MoE layers x roles that do not fuse): the deepest shapes measured are Flash-Next at 144 (48 layers x 3) and
  // 122B-A10B at 120.  A shape past the cap loses the pipeline for its TAIL -- those splits take the serial upload, the
  // unstaged path this transport exists to replace -- which is why filling it warns once instead of being silent.
@@ -323,7 +366,7 @@ index bd89f439d..2f4f64e25 100644
  struct ggml_backend_sched {
      int64_t stage_min_tokens; // the staging width gate set by the owner, 0: calibrate it from the link
      bool    offload_all;      // set by the owner: ops with host weights run on the device at any batch size
-@@ -1645,6 +1665,7 @@ struct ggml_backend_sched {
+@@ -1645,6 +1674,7 @@ struct ggml_backend_sched {
      int                 * hv_tensor_backend_ids;   // [hash_set.size]
      struct ggml_tensor ** hv_tensor_copies;        // [hash_set.size][n_backends][n_copies]
      bool                * hv_tensor_requires_copy; // [hash_set.size] decides if input needs to be copied to each split
@@ -331,7 +374,7 @@ index bd89f439d..2f4f64e25 100644
  
      int * node_backend_ids; // [graph_size]
      int * leaf_backend_ids; // [graph_size]
-@@ -1665,6 +1686,10 @@ struct ggml_backend_sched {
+@@ -1665,6 +1695,10 @@ struct ggml_backend_sched {
      int cur_copy;
      int next_copy;
      ggml_backend_event_t events[GGML_SCHED_MAX_BACKENDS][GGML_SCHED_MAX_COPIES];
@@ -342,7 +385,7 @@ index bd89f439d..2f4f64e25 100644
      ggml_backend_event_t copy_events[GGML_SCHED_MAX_BACKENDS][GGML_SCHED_COPY_EVENTS];
      int copy_event_next[GGML_SCHED_MAX_BACKENDS];
      int copy_event_used[GGML_SCHED_MAX_BACKENDS];
-@@ -1672,6 +1697,10 @@ struct ggml_backend_sched {
+@@ -1672,6 +1706,10 @@ struct ggml_backend_sched {
      // block 0019 (two-lane-prefill): copy graph inputs that live in host memory to the split backend with a
      // stream-ordered async copy instead of a host wait + synchronous copy (ggml_backend_sched_set_async_inputs);
      // the caller guarantees the host data is not modified before the graph has been computed
@@ -353,7 +396,7 @@ index bd89f439d..2f4f64e25 100644
      struct ggml_tensor ** graph_inputs;
      int n_graph_inputs;
      int graph_inputs_capacity;
-@@ -1691,13 +1720,30 @@ struct ggml_backend_sched {
+@@ -1691,13 +1729,30 @@ struct ggml_backend_sched {
      size_t context_buffer_size;
  
      bool op_offload;
@@ -384,7 +427,7 @@ index bd89f439d..2f4f64e25 100644
      bool    pipe_wide_prev;                        // a wide graph has already been executed
      bool    pipe_wide_cur;                         // ... and this one is wide
      // issue #368: the MEASURED alternative to the exposure model.  `tr_gather_bpt` is the largest host-bytes-per-token
-@@ -1774,8 +1820,17 @@ static void ggml_backend_sched_split_inputs_grow(struct ggml_backend_sched_split
+@@ -1774,8 +1829,17 @@ static void ggml_backend_sched_split_inputs_grow(struct ggml_backend_sched_split
          GGML_LOG_ERROR("%s: failed to allocate %zu bytes\n", __func__, new_cap * sizeof(struct ggml_backend_sched_split_input));
          GGML_ABORT("failed to grow split inputs container");
      }
@@ -402,7 +445,7 @@ index bd89f439d..2f4f64e25 100644
  }
  
  static struct ggml_tensor * ggml_backend_sched_split_input_copy(ggml_backend_sched_t sched, const struct ggml_backend_sched_split * split, int i) {
-@@ -2196,8 +2251,1047 @@ static void sched_moe_nosplit_push(ggml_backend_sched_t sched, struct ggml_tenso
+@@ -2196,8 +2260,1047 @@ static void sched_moe_nosplit_push(ggml_backend_sched_t sched, struct ggml_tenso
      sched->moe_ns[sched->moe_ns_n++] = { node, node->src[0], bid, true };
  }
  
@@ -1452,7 +1495,7 @@ index bd89f439d..2f4f64e25 100644
  
  static void ggml_backend_sched_on_realloc(ggml_backend_sched_t sched, bool backend_ids_changed, bool graph_size_changed) {
      if (sched->callback_realloc != NULL) {
-@@ -2259,12 +3353,26 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
+@@ -2259,12 +3362,26 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
              ggml_backend_sched_on_realloc(sched, backend_ids_changed, graph_size_changed);
          }
  
@@ -1482,7 +1525,7 @@ index bd89f439d..2f4f64e25 100644
              const enum ggml_backend_dev_type dev_type = ggml_backend_dev_type(ggml_backend_get_device(sched->backends[i]));
              if (dev_type == GGML_BACKEND_DEVICE_TYPE_META) {
                  multi_device = true;
-@@ -2272,7 +3380,6 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
+@@ -2272,7 +3389,6 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
                  n_async_devices++;
              }
          }
@@ -1490,7 +1533,7 @@ index bd89f439d..2f4f64e25 100644
          // Only when a buffer must actually be grown is a full synchronization needed regardless,
          // because the re-allocation moves the addresses of tensors that an in-flight graph may still
          // be using.
-@@ -2280,9 +3387,9 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
+@@ -2280,9 +3396,9 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
                  sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids);
          const size_t size_prev = shared ? ggml_backend_sched_get_buffers_size(sched) : 0;
  
@@ -1503,7 +1546,7 @@ index bd89f439d..2f4f64e25 100644
              for (int i = 0; i < sched->n_backends; i++) {
                  ggml_backend_synchronize(sched->backends[i]);
              }
-@@ -2305,7 +3412,6 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
+@@ -2305,7 +3421,6 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
      return true;
  }
  
@@ -1511,7 +1554,7 @@ index bd89f439d..2f4f64e25 100644
  static ggml_backend_event_t sched_stage_ev(ggml_backend_sched_t sched, int backend_id, int slot, bool done) {
      struct ggml_backend_event ** pev = done
          ? &sched->stage_done_ev[backend_id][slot]
-@@ -2405,7 +3511,66 @@ static bool sched_pipe_on(void) {
+@@ -2405,7 +3520,66 @@ static bool sched_pipe_on(void) {
  // W2-PIPE: cap non-slab (e.g. Windows WDDM) pipeline staging depth against live free VRAM headroom
  // so the staging ring does not over-commit into the WDDM paging zone.
  // Kill switch: GGML_SCHED_PIPE_WDDM_CAP=0 restores exact legacy free-VRAM tier behavior (default ON).
@@ -1578,7 +1621,7 @@ index bd89f439d..2f4f64e25 100644
          ggml_backend_dev_t dev = ggml_backend_get_device(sched->backends[b]);
          if (dev == NULL) {
              continue;
-@@ -2418,8 +3583,22 @@ static bool sched_pipe_on(void) {
+@@ -2418,8 +3592,22 @@ static bool sched_pipe_on(void) {
          }
          size_t fr = 0, tot = 0;
          ggml_backend_dev_memory(dev, &fr, &tot);
@@ -1601,7 +1644,7 @@ index bd89f439d..2f4f64e25 100644
      if (min_free <= 14 * GiB)        { return 1; }
      if (min_free <= 24 * GiB)        { return 2; }
      return 3;
-@@ -2428,6 +3607,33 @@ static int sched_pipe_free_vram_tier(size_t min_free, bool mem_known) {
+@@ -2428,6 +3616,33 @@ static int sched_pipe_free_vram_tier(size_t min_free, bool mem_known) {
  // Pure headroom cap for slab-inactive (e.g. Windows WDDM) staging rings:
  // returns the maximum buffer count in [0, legacy_depth] that fits in (min_free - floor_bytes)
  // without over-committing beyond live free VRAM headroom.
@@ -1635,7 +1678,7 @@ index bd89f439d..2f4f64e25 100644
      int slab_depth = 0;   // the MINIMUM across staged devices: on a split every device must own a slot
      int hook_depth = 0;   // ... and the same figure from any backend, slab-backed or not (for the fallback)
      for (int b = 0; b < sched->n_backends; b++) {
-@@ -2454,9 +3660,46 @@ static int sched_pipe_free_vram_tier(size_t min_free, bool mem_known) {
+@@ -2454,9 +3669,46 @@ static int sched_pipe_free_vram_tier(size_t min_free, bool mem_known) {
      }
      // No slab-backed transport: the buffers are plain `cudaMalloc` slots, so free VRAM still caps them -- but a
      // user override (already in `hook_depth`) wins when it is the smaller of the two.
@@ -1682,7 +1725,7 @@ index bd89f439d..2f4f64e25 100644
  static size_t sched_stage_tensor_alloc_size(ggml_backend_t backend, const struct ggml_tensor * tensor) {
      const size_t nbytes = ggml_nbytes(tensor);
      if (backend == NULL || tensor == NULL) {
-@@ -3222,9 +4465,22 @@ static bool sched_async_large_host_input(void) {
+@@ -3222,9 +4474,22 @@ static bool sched_async_large_host_input(void) {
  // Per-scheduler state of the split loop, kept outside the loop so two schedulers can interleave their splits
  // (ggml_backend_sched_graph_compute_async_pair).  The ids readback cache: consecutive expert inputs of one
  // split, e.g. a merged gate/up pair, share the routing ids.
@@ -1705,7 +1748,7 @@ index bd89f439d..2f4f64e25 100644
  static ggml_backend_event_t ggml_backend_sched_next_copy_event(ggml_backend_sched_t sched, int backend_id) {
      ggml_backend_event_t & ev = sched->copy_events[backend_id][sched->copy_event_next[backend_id]];
      sched->copy_event_next[backend_id] = (sched->copy_event_next[backend_id] + 1) % GGML_SCHED_COPY_EVENTS;
-@@ -3251,11 +4507,21 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+@@ -3251,11 +4516,21 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
      // producer's queue); only order this backend after that copy and skip the lazy one.  The `bool` contract is
      // D103's: nothing here read host memory, so no pending host read is reported.  The slot is found by TENSOR
      // because the delivery passes the tensor rather than its index (D103); the patch's base passed `input_id`.
@@ -1728,7 +1771,7 @@ index bd89f439d..2f4f64e25 100644
          for (int i = 0; i < sched->n_prefetched; i++) {
              if (sched->prefetched[i] == input) {
                  ggml_backend_event_synchronize(sched->prefetch_events[sched->prefetch_backend_id]);
-@@ -3264,7 +4530,6 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+@@ -3264,7 +4539,6 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
          }
      }
  
@@ -1736,7 +1779,7 @@ index bd89f439d..2f4f64e25 100644
      auto & prev_ids_tensor = st.prev_ids_tensor;
      auto & ids             = st.ids;
      auto & used_ids        = st.used_ids;
-@@ -3282,16 +4547,27 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+@@ -3282,16 +4556,27 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
          return true;
      }
  
@@ -1771,7 +1814,7 @@ index bd89f439d..2f4f64e25 100644
      } else {
          // D103 (the `bool` contract): every path in this block reads a READ-ONLY host source -- the host expert
          // master or the model weights, never a per-ubatch host buffer -- so none of them reports a pending host
-@@ -3332,12 +4608,6 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+@@ -3332,12 +4617,6 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
              }
          }
  
@@ -1784,7 +1827,7 @@ index bd89f439d..2f4f64e25 100644
          // wait for the split backend to finish using the input before overwriting it.  exp37:
          // the meta backend has no event_record/event_wait, so this falls through to a FULL host
          // synchronize of both devices per expert upload, which keeps the host from running ahead.
-@@ -3353,10 +4623,6 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+@@ -3353,10 +4632,6 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
              }
          };
  
@@ -1795,7 +1838,7 @@ index bd89f439d..2f4f64e25 100644
          // when offloading MoE weights, we can reduce the amount of data copied by copying only the experts that are used
          // wip/moe-expert-cache: find THE `MUL_MAT_ID` consumer of this input copy, not just the
          // split's first node.  A cache-merged split holds the layer's routed gate/up/down
-@@ -3400,12 +4666,6 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+@@ -3400,12 +4675,6 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
              }
          }
  
@@ -1808,7 +1851,7 @@ index bd89f439d..2f4f64e25 100644
          // The routing may be computed by THIS split, in which case it is uninitialised when the
          // split's inputs are copied: with `-nkvo` the attention runs on the host, so the GPU split
          // that begins at its output also holds the router chain (the split pass only starts a new
-@@ -3430,6 +4690,8 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+@@ -3430,6 +4699,8 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
              }
          }
  
@@ -1817,7 +1860,7 @@ index bd89f439d..2f4f64e25 100644
              const int64_t n_expert   = node->op == GGML_OP_MUL_MAT_ID ? input->ne[2] : input->ne[1];
              const size_t expert_size = node->op == GGML_OP_MUL_MAT_ID ? input->nb[2] : input->nb[1];
  
-@@ -3636,7 +4898,6 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+@@ -3636,7 +4907,6 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
              }
              copy_experts(first_id, last_id);
          } else {
@@ -1825,7 +1868,7 @@ index bd89f439d..2f4f64e25 100644
              wait_before_overwrite();
              // upstream `llama_moe_cache` (`--moe-cache-mib`): its slot map is a host weight that a
              // GET_ROWS reads, so it lands here (it has no MUL_MAT_ID consumer).  The copy callback
-@@ -3719,7 +4980,6 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+@@ -3719,7 +4989,6 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
              }
              }
          }
@@ -1833,7 +1876,7 @@ index bd89f439d..2f4f64e25 100644
      }
      return false;
  }
-@@ -3727,6 +4987,7 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+@@ -3727,6 +4996,7 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
  // GGML_SCHED_PREFETCH_AFTER=0 restores the pre-r458 prefetch, which declined every next-split input the current
  // split produces and left it to copy_input's synchronous fallback.  The switch exists for a bisect/A-B arm (the
  // change is an ordering change in the scheduler's hottest path), not as a supported configuration.
@@ -1841,7 +1884,7 @@ index bd89f439d..2f4f64e25 100644
      static const bool enabled = [] {
          const char * e = GGML_ENV_STR("GGML_SCHED_PREFETCH_AFTER");
          return e == nullptr || atoi(e) != 0;
-@@ -3836,12 +5097,6 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
+@@ -3836,12 +5106,6 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
      }
  }
  
@@ -1854,7 +1897,7 @@ index bd89f439d..2f4f64e25 100644
  // MoE expert cache: give the cache its routed host-expert table set BEFORE the first split of this graph
  // computes.  Registration is geometry-only (no routing readback, no sync) and idempotent, so this is a
  // pointer lookup per host table while the cache is still unarmed and a no-op after.
-@@ -3865,8 +5120,6 @@ static void sched_moe_register_tables(ggml_backend_sched_t sched, struct ggml_ba
+@@ -3865,8 +5129,6 @@ static void sched_moe_register_tables(ggml_backend_sched_t sched, struct ggml_ba
      }
      for (int split_id = 0; split_id < sched->n_splits; split_id++) {
          struct ggml_backend_sched_split * split = &splits[split_id];
@@ -1863,7 +1906,7 @@ index bd89f439d..2f4f64e25 100644
          ggml_backend_t backend = sched->backends[split->backend_id];
          if (backend->iface.moe_cache_register == NULL) {
              continue;
-@@ -3903,6 +5156,21 @@ static void sched_moe_register_tables(ggml_backend_sched_t sched, struct ggml_ba
+@@ -3903,6 +5165,21 @@ static void sched_moe_register_tables(ggml_backend_sched_t sched, struct ggml_ba
  // input events are set by the eager copies at their producer and consumed (reset) by the consumer split; an
  // aborted compute can leave some set, and a reused graph would then wait on a stale event and skip its copy
  // - clear them at every compute entry
@@ -1885,7 +1928,7 @@ index bd89f439d..2f4f64e25 100644
  static void ggml_backend_sched_pipe_begin(ggml_backend_sched_t sched) {
      // no prefetch state may survive into another graph: a pass that queues copies without recording its event
      // (an aborted split) would otherwise leave a stale match for copy_input's wait below
-@@ -3934,6 +5202,7 @@ static void ggml_backend_sched_pipe_begin(ggml_backend_sched_t sched) {
+@@ -3934,6 +5211,7 @@ static void ggml_backend_sched_pipe_begin(ggml_backend_sched_t sched) {
  
      int64_t tr_tok = 0;   // the widest hosted set's token count, for the per-token normalisation
      for (int i = 0; i < sched->n_splits; i++) {
@@ -1893,7 +1936,7 @@ index bd89f439d..2f4f64e25 100644
          if (t > tr_tok) {
              tr_tok = t;
          }
-@@ -3969,11 +5238,17 @@ static void ggml_backend_sched_pipe_begin(ggml_backend_sched_t sched) {
+@@ -3969,11 +5247,17 @@ static void ggml_backend_sched_pipe_begin(ggml_backend_sched_t sched) {
          // The split list is per-graph state, so rebuild it from scratch.  The narrow release below is the only
          // other reset and it runs only while `pipe_held`; a refused `stage_buffer` leaves `pipe_held` false, and
          // the previous graph's split ids would then survive for a split of THIS graph to match.
@@ -1911,7 +1954,7 @@ index bd89f439d..2f4f64e25 100644
          if (ggml_backend_sched_step3_census() && sched->pipe_n_host > 0) {
              int n_tables = 0;
              size_t host_bytes = 0;
-@@ -4008,22 +5283,40 @@ static void ggml_backend_sched_pipe_begin(ggml_backend_sched_t sched) {
+@@ -4008,22 +5292,40 @@ static void ggml_backend_sched_pipe_begin(ggml_backend_sched_t sched) {
                            (long long) n_used, (long long) n_expert,
                            (n_used > 0 && n_expert > 0) ? (double) (n_tok * n_used) / (double) n_expert : 0.0);
          }
@@ -1952,7 +1995,7 @@ index bd89f439d..2f4f64e25 100644
                  bool all = true;
                  for (int bi = 0; bi < sched->n_backends; bi++) {
                      ggml_backend_t be_rel = sched->backends[bi];
-@@ -4054,6 +5347,12 @@ static void ggml_backend_sched_pipe_begin(ggml_backend_sched_t sched) {
+@@ -4054,6 +5356,12 @@ static void ggml_backend_sched_pipe_begin(ggml_backend_sched_t sched) {
                                        (long long) widest, (long long) sched_stage_min_tokens(sched));
                      }
                  }
@@ -1965,7 +2008,7 @@ index bd89f439d..2f4f64e25 100644
          for (int b = 0; b < GGML_SCHED_PIPE_MAX_BUFS; b++) {
              sched->pipe_n_ent[b] = 0;
          }
-@@ -4067,13 +5366,61 @@ static void ggml_backend_sched_pipe_begin(ggml_backend_sched_t sched) {
+@@ -4067,13 +5375,61 @@ static void ggml_backend_sched_pipe_begin(ggml_backend_sched_t sched) {
          const char * pipe_source = NULL;
          // The growth-while-held re-cap is part of the slab-inactive headroom cap (GGML_SCHED_PIPE_WDDM_CAP=0
          // restores the exact pre-patch behaviour: the depth was only re-derived while no buffer was held).
@@ -2027,7 +2070,7 @@ index bd89f439d..2f4f64e25 100644
                                (double) sched->pipe_size / (1024.0 * 1024.0),
                                pipe_source != NULL ? pipe_source : "kept from the previous graph");
              }
-@@ -4081,14 +5428,52 @@ static void ggml_backend_sched_pipe_begin(ggml_backend_sched_t sched) {
+@@ -4081,14 +5437,52 @@ static void ggml_backend_sched_pipe_begin(ggml_backend_sched_t sched) {
      }
  }
  
@@ -2084,7 +2127,7 @@ index bd89f439d..2f4f64e25 100644
              }
          }
  
-@@ -4098,7 +5483,7 @@ static void ggml_backend_sched_pipe_begin(ggml_backend_sched_t sched) {
+@@ -4098,7 +5492,7 @@ static void ggml_backend_sched_pipe_begin(ggml_backend_sched_t sched) {
          for (int input_id = 0; input_id < split->n_inputs; input_id++) {
              struct ggml_tensor * input = split->inputs[input_id].tensor;
              if (!ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
@@ -2093,7 +2136,7 @@ index bd89f439d..2f4f64e25 100644
              }
          }
          // the host data of async copies can be overwritten by later splits or by the user after this function returns
-@@ -4107,16 +5492,23 @@ static void ggml_backend_sched_pipe_begin(ggml_backend_sched_t sched) {
+@@ -4107,16 +5501,23 @@ static void ggml_backend_sched_pipe_begin(ggml_backend_sched_t sched) {
          }
          // after the copies above, which may read host memory reused by the copies of the next split
          // before the weights, whose copy callback may queue large uploads
@@ -2119,7 +2162,7 @@ index bd89f439d..2f4f64e25 100644
              if (ec != GGML_STATUS_SUCCESS) {
                  return ec;
              }
-@@ -4140,6 +5532,9 @@ static void ggml_backend_sched_pipe_begin(ggml_backend_sched_t sched) {
+@@ -4140,6 +5541,9 @@ static void ggml_backend_sched_pipe_begin(ggml_backend_sched_t sched) {
  
                  enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &gv);
                  if (ec != GGML_STATUS_SUCCESS) {
@@ -2129,7 +2172,7 @@ index bd89f439d..2f4f64e25 100644
                      return ec;
                  }
  
-@@ -4152,6 +5547,110 @@ static void ggml_backend_sched_pipe_begin(ggml_backend_sched_t sched) {
+@@ -4152,6 +5556,110 @@ static void ggml_backend_sched_pipe_begin(ggml_backend_sched_t sched) {
  
                  j0 = j1;
              }
@@ -2240,7 +2283,7 @@ index bd89f439d..2f4f64e25 100644
          }
  
          // record the event of this split
-@@ -4159,10 +5658,75 @@ static void ggml_backend_sched_pipe_begin(ggml_backend_sched_t sched) {
+@@ -4159,10 +5667,75 @@ static void ggml_backend_sched_pipe_begin(ggml_backend_sched_t sched) {
              ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
          }
  
@@ -2317,7 +2360,7 @@ index bd89f439d..2f4f64e25 100644
      return GGML_STATUS_SUCCESS;
  }
  
-@@ -4176,11 +5740,13 @@ static void ggml_backend_sched_set_graph_size(ggml_backend_sched_t sched, size_t
+@@ -4176,11 +5749,13 @@ static void ggml_backend_sched_set_graph_size(ggml_backend_sched_t sched, size_t
      int                 * backend_ids   = (int *) malloc(hash_set.size * sizeof(int));
      struct ggml_tensor ** copies        = (ggml_tensor **) malloc(hash_set.size * n_copies * sizeof(struct ggml_tensor *));
      bool                * requires_copy = (bool *) malloc(hash_set.size * sizeof(bool));
@@ -2332,7 +2375,7 @@ index bd89f439d..2f4f64e25 100644
  
      for (size_t i = 0; i < sched->hash_set.size; i++) {
          if (!ggml_bitset_get(sched->hash_set.used, i)) {
-@@ -4193,11 +5759,13 @@ static void ggml_backend_sched_set_graph_size(ggml_backend_sched_t sched, size_t
+@@ -4193,11 +5768,13 @@ static void ggml_backend_sched_set_graph_size(ggml_backend_sched_t sched, size_t
  
      ggml_hash_set_free(&sched->hash_set);
      free(sched->hv_tensor_backend_ids);
@@ -2346,7 +2389,7 @@ index bd89f439d..2f4f64e25 100644
      sched->hv_tensor_copies        = copies;
      sched->hv_tensor_requires_copy = requires_copy;
  
-@@ -4364,6 +5932,8 @@ ggml_backend_sched_t ggml_backend_sched_new(
+@@ -4364,6 +5941,8 @@ ggml_backend_sched_t ggml_backend_sched_new(
          sched->tr_tok_prev    = 0;
          sched->tr_gathered_cur = false;
          sched->tr_gathered_prev = false;
@@ -2355,7 +2398,7 @@ index bd89f439d..2f4f64e25 100644
          sched->pipe_n_buf    = sched_pipe_choose_bufs(sched, NULL);   // re-derived per graph (the arena lands later)
          sched->pipe_held     = false;
          for (int i = 0; i < GGML_SCHED_PIPE_MAX_BUFS; i++) {
-@@ -4446,10 +6016,12 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
+@@ -4446,10 +6025,12 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
      ggml_hash_set_free(&sched->hash_set);
      for (int i = 0; i < sched->splits_capacity; i++) {
          free(sched->splits[i].inputs);
@@ -2368,7 +2411,7 @@ index bd89f439d..2f4f64e25 100644
      free(sched->hv_tensor_copies);
      free(sched->hv_tensor_requires_copy);
      free(sched->node_backend_ids);
-@@ -4471,6 +6043,7 @@ void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
+@@ -4471,6 +6052,7 @@ void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
          memset(sched->hv_tensor_backend_ids,  -1, sched->hash_set.size * sizeof(sched->hv_tensor_backend_ids[0]));
          memset(sched->hv_tensor_copies,        0, sched->hash_set.size * sched->n_backends * sched->n_copies * sizeof(struct ggml_tensor *));
          memset(sched->hv_tensor_requires_copy, 0, sched->hash_set.size * sizeof(sched->hv_tensor_requires_copy[0]));
@@ -2376,7 +2419,7 @@ index bd89f439d..2f4f64e25 100644
          sched->is_reset = true;
      }
      sched->is_alloc = false;
-@@ -4596,12 +6169,360 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
+@@ -4596,12 +6178,360 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
  // that way, and every read of a must precede b's writes the same way. Per whole cache tensor (conservative).
  // Returns the number of violations, logging the first n_log. a_shift delays lane a's split indices (self-test:
  // a pair that is hazard-free in lockstep must show hazards when a is delayed one split).
@@ -2738,20 +2781,21 @@ index bd89f439d..2f4f64e25 100644
          sched->copy_event_used[i] = 0;
      }
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
-index 00a092c23..d00a66d0b 100644
+index 00a092c23..c49f47bd6 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.cpp
 +++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
-@@ -895,6 +895,8 @@ static const struct ggml_backend_device_i ggml_backend_cpu_device_i = {
+@@ -895,6 +895,9 @@ static const struct ggml_backend_device_i ggml_backend_cpu_device_i = {
      /* .gtt_store_arena           = */ nullptr,
      /* .gtt_store_free_bytes      = */ nullptr,
      /* .gtt_store_arena_min       = */ nullptr,
 +    /* .mem_pool_separate              = */ nullptr,
 +    /* .event_elapsed_time             = */ nullptr,
++    /* .moe_cache_host_pool_verdict    = */ nullptr,
  };
  
  // CPU backend - backend (reg)
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 04c90d0b7..894b21fa8 100644
+index 04c90d0b7..8d336da75 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -16234,12 +16234,20 @@ static ggml_backend_event_t ggml_backend_cuda_device_event_new(ggml_backend_dev_
@@ -2815,15 +2859,30 @@ index 04c90d0b7..894b21fa8 100644
  static size_t g_h2d_stage_cap_bytes = 0;
  static size_t g_stage_max_table    = 0;
  // wip/flash-next-prefill: ONE transport buffer's bytes, published by `llama_context` (`slab_set_stage_unit`).  The
-@@ -17113,6 +17153,7 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
+@@ -16773,6 +16813,13 @@ static void ggml_backend_cuda_device_moe_cache_set_host_fill_mode(ggml_backend_d
+     moe_cache_set_host_fill_mode(direct);
+ }
+ 
++static bool ggml_backend_cuda_device_moe_cache_host_pool_verdict(ggml_backend_dev_t dev,
++        char * state, size_t state_len, int * slots, int * n_experts, double * coverage_pct,
++        char * fill_mode, size_t fill_len) {
++    GGML_UNUSED(dev);
++    return moe_cache_host_pool_verdict(state, state_len, slots, n_experts, coverage_pct, fill_mode, fill_len);
++}
++
+ static void ggml_backend_cuda_device_moe_cache_set_host_pool_budget(ggml_backend_dev_t dev, size_t bytes,
+                                                                     bool explicit_abs) {
+     (void) dev;
+@@ -17113,6 +17160,8 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
      /* .gtt_store_free_bytes      = */ ggml_backend_cuda_device_gtt_store_free_bytes,
      /* .gtt_store_arena_min       = */ ggml_backend_cuda_device_gtt_store_arena_min,
      /* .mem_pool_separate         = */ ggml_backend_cuda_device_mem_pool_separate,
 +    /* .event_elapsed_time       = */ ggml_backend_cuda_device_event_elapsed_time,
++    /* .moe_cache_host_pool_verdict = */ ggml_backend_cuda_device_moe_cache_host_pool_verdict,
  };
  
  // backend reg
-@@ -17203,6 +17244,13 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
+@@ -17203,6 +17252,13 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
      GGML_UNUSED(reg);
  }
  
@@ -2838,15 +2897,16 @@ index 04c90d0b7..894b21fa8 100644
      for (int i = 0; i < ggml_backend_cuda_get_device_count(); i++) {
          if (ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), i) == dev) {
 diff --git a/ggml/src/ggml-rpc/ggml-rpc.cpp b/ggml/src/ggml-rpc/ggml-rpc.cpp
-index 3b8563221..e92ecd7b7 100644
+index 3b8563221..370b326ab 100644
 --- a/ggml/src/ggml-rpc/ggml-rpc.cpp
 +++ b/ggml/src/ggml-rpc/ggml-rpc.cpp
-@@ -3189,6 +3189,8 @@ static const struct ggml_backend_device_i ggml_backend_rpc_device_i = {
+@@ -3189,6 +3189,9 @@ static const struct ggml_backend_device_i ggml_backend_rpc_device_i = {
      /* .gtt_store_arena           = */ nullptr,
      /* .gtt_store_free_bytes      = */ nullptr,
      /* .gtt_store_arena_min       = */ nullptr,
 +    /* .mem_pool_separate              = */ nullptr,
 +    /* .event_elapsed_time             = */ nullptr,
++    /* .moe_cache_host_pool_verdict    = */ nullptr,
  };
  
  // backend reg interface
@@ -3045,6 +3105,78 @@ index b2f16cd9e..df9e52c5b 100644
      bool training;           // set by llama_opt_init()
      bool moe_random_routing; // benchmark only: random expert ids in the MoE GEMMs
  
+diff --git a/src/llama-ext.h b/src/llama-ext.h
+index 5be586fc1..aee36373f 100644
+--- a/src/llama-ext.h
++++ b/src/llama-ext.h
+@@ -452,3 +452,20 @@ LLAMA_API uint32_t llama_spec_draft_kv_cells(uint32_t n_ctx_seq, uint32_t n_ubat
+ // Did `--fit` hand a decision down?  Writes it to `cells` (0 = it decided no window is needed) and returns
+ // true, so a cache can tell "the fit decided the KV stays fully resident" from "nobody sized `auto`".
+ LLAMA_API bool llama_kv_region_resident_cells_decided(uint32_t * cells);
++
++//
++// wip/host-expert-coverage step 3: the RESOLVED host-expert pool verdict, for the server's /props field.
++// `state` is MIRROR / NEAR-MIRROR / COMPLEMENT (a host pool was laid out at that coverage) or NONE (no
++// host pool was built); `fill_mode` names the effective fill transport (buffered page-cache arm or
++// O_DIRECT).  Returns true when a device answered; the server renders NONE when no answer exists.
++//
++struct llama_host_expert_verdict {
++    std::string state;
++    std::string fill_mode;
++    int    slots        = 0;
++    int    n_experts    = 0;
++    double coverage_pct = 0.0;
++};
++
++LLAMA_API bool llama_model_host_expert_verdict(const struct llama_model * model,
++                                               struct llama_host_expert_verdict * out);
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index c8e549804..4d566c7dd 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -5021,6 +5021,42 @@ bool llama_moe_cache_stats(const llama_model * model, int64_t * hits, int64_t *
+     return false;
+ }
+ 
++bool llama_model_host_expert_verdict(const llama_model * model, llama_host_expert_verdict * out) {
++    if (model == nullptr || out == nullptr) {
++        return false;
++    }
++    auto ask = [&](ggml_backend_dev_t dev) -> bool {
++        char state[32]  = "";
++        char fill[96]   = "";
++        int  slots      = 0;
++        int  n_experts  = 0;
++        double cov      = 0.0;
++        if (!ggml_backend_dev_moe_cache_host_pool_verdict(dev, state, sizeof(state), &slots, &n_experts,
++                                                          &cov, fill, sizeof(fill))) {
++            return false;
++        }
++        out->state        = state;
++        out->fill_mode    = fill;
++        out->slots        = slots;
++        out->n_experts    = n_experts;
++        out->coverage_pct = cov;
++        return true;
++    };
++    // Prefer the devices that carry host-resident experts (the real devices; under -sm tensor the model's
++    // own device list is the Meta wrapper).
++    for (const auto & kv : model->moe_host_expert_bytes) {
++        if (kv.second > 0 && ask(kv.first)) {
++            return true;
++        }
++    }
++    for (size_t i = 0; i < model->devices.size(); i++) {
++        if (ask(llama_model_get_device(model, (uint32_t) i))) {
++            return true;
++        }
++    }
++    return false;
++}
++
+ int llama_model_moe_cache_band(const llama_model * model) {
+     if (model == nullptr) {
+         return 0;
 diff --git a/src/llama.cpp b/src/llama.cpp
 index 0169f4df6..030c557f5 100644
 --- a/src/llama.cpp
@@ -3223,6 +3355,84 @@ index 7ef730edf..ee47b1c8a 100644
  | `--spec-ngram-simple-size-n N` | ngram size N for ngram-simple speculative decoding, length of lookup n-gram (default: 12) |
  | `--spec-ngram-simple-size-m N` | ngram size M for ngram-simple speculative decoding, length of draft m-gram (default: 48) |
  | `--spec-ngram-simple-min-hits N` | minimum hits for ngram-simple speculative decoding (default: 1) |
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 321992256..484b2a489 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1199,6 +1199,10 @@ public:
+         return metrics;
+     }
+ 
++    const llama_model * get_model() const {
++        return ctx_tgt != nullptr ? llama_get_model(ctx_tgt) : nullptr;
++    }
++
+     void reset_metrics_bucket() {
+         metrics.reset_bucket();
+     }
+@@ -7520,7 +7524,33 @@ static json get_res_models(const server_context_meta & meta) {
+     };
+ }
+ 
+-static json get_res_props(const server_context_meta & meta, const common_params & params, bool is_sleeping) {
++// wip/host-expert-coverage step 3: the host-expert pool verdict as a /props field a client can read.  It
++// mirrors the operator-visible WARN line's MIRROR / NEAR-MIRROR / COMPLEMENT / NONE vocabulary and names
++// the effective fill mode (buffered page-cache arm or O_DIRECT).
++static json host_experts_props(const llama_model * model) {
++    llama_host_expert_verdict v;
++    json j = json::object();
++    if (model != nullptr && llama_model_host_expert_verdict(model, &v)) {
++        j["state"]        = v.state;
++        j["slots"]        = v.slots;
++        j["n_experts"]    = v.n_experts;
++        j["coverage_pct"] = v.coverage_pct;
++        j["fill_mode"]    = v.fill_mode;
++        j["verdict"]      = string_format("%s %d/%d (%.1f %%) fills: %s", v.state.c_str(), v.slots, v.n_experts,
++                                   v.coverage_pct, v.fill_mode.c_str());
++    } else {
++        j["state"]        = "NONE";
++        j["slots"]        = 0;
++        j["n_experts"]    = 0;
++        j["coverage_pct"] = 0.0;
++        j["fill_mode"]    = "";
++        j["verdict"]      = "NONE 0/0 (0.0 %) fills: ";
++    }
++    return j;
++}
++
++static json get_res_props(const server_context_meta & meta, const common_params & params, bool is_sleeping,
++                          const json & host_experts = json()) {
+     // note: do NOT use ctx_server here, otherwise it's not possible to use this during sleep
+ 
+     task_params tparams;
+@@ -7558,6 +7588,9 @@ static json get_res_props(const server_context_meta & meta, const common_params
+         { "is_sleeping",                 is_sleeping },
+         { "cors_proxy_enabled",          params.ui_mcp_proxy },
+     };
++    if (!host_experts.is_null()) {
++        props["host_experts"] = host_experts;
++    }
+ 
+     if (!params.server_connect_code.empty()) {
+         props["connect_code"] = params.server_connect_code;
+@@ -7758,7 +7791,7 @@ void server_routes::init_routes() {
+             std::unique_lock<std::mutex> lock(mutex_cache);
+             res->ok(cached_props);
+         } else {
+-            res->ok(get_res_props(*meta, params, false));
++            res->ok(get_res_props(*meta, params, false, host_experts_props(ctx_server.get_model())));
+         }
+         return res;
+     };
+@@ -9225,7 +9258,7 @@ void server_routes::update_cached_responses(bool is_sleeping) {
+ 
+     if (is_sleeping) {
+         cached_models  = get_res_models(*meta);
+-        cached_props   = get_res_props(*meta, params, true);
++        cached_props   = get_res_props(*meta, params, true, host_experts_props(ctx_server.get_model()));
+         cached_metrics = ctx_server.get_metrics();
+ 
+         should_reset_buckets = false;
 diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
 index b1c879a45..6b746229a 100644
 --- a/tools/server/server-slot-sched.cpp

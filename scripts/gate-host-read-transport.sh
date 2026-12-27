@@ -222,6 +222,13 @@ for a in refc filec dioc autowc; do
     check_has "$a: the -lme budget is honoured" "pinned tier: [0-9.]+ MiB held" "$DIR/$a.log"
 done
 check_has "dioc: the master is the model MAPPING, not a pinned copy" "ROCm_HostMap model buffer" "$DIR/dioc.log"
+# wip/host-expert-coverage step 3: the RESOLVED verdict line names the coverage state and the effective fill mode.
+check_has "refc: the RESOLVED verdict warns with the buffered fill mode" \
+    "host pool layout \\(RESOLVED, first table\\): (MIRROR|NEAR-MIRROR|COMPLEMENT) [0-9]+/[0-9]+ slots .*fills: buffered" "$DIR/refc.log"
+check_has "filec: the RESOLVED verdict names the buffered pread fill" \
+    "host pool layout \\(RESOLVED, first table\\): (MIRROR|NEAR-MIRROR|COMPLEMENT) [0-9]+/[0-9]+ slots .*fills: buffered \\(pread" "$DIR/filec.log"
+check_has "dioc: the RESOLVED verdict names O_DIRECT as the fill mode" \
+    "host pool layout \\(RESOLVED, first table\\): (MIRROR|NEAR-MIRROR|COMPLEMENT) [0-9]+/[0-9]+ slots .*fills: O_DIRECT" "$DIR/dioc.log"
 # HARD: the adaptive arm must be as FAST as the best pinned arm, end to end.  Grading it on one path's read
 # rate was wrong: the two read paths legitimately disagree (a fill is a first touch and favours `file`; the demand
 # read repeats and favours the mapping), so the outcome -- decode throughput on the same prompt -- is the only

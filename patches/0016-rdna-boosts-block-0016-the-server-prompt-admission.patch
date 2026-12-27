@@ -1,4 +1,4 @@
-From ed823a67baa52b8188c776457096c435bbedafc9 Mon Sep 17 00:00:00 2001
+From 048bb361eaa29145d21bf7bc74744dbb26a1eefd Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:55 -0600
 Subject: [PATCH 16/20] rdna-boosts: block 0016: the server: prompt admission,
@@ -302,8 +302,8 @@ again; an older conversation is evicted instead.  `tools/server/tests/unit/test_
  ggml/src/ggml-cuda/mmq.cuh                    |  690 +-
  ggml/src/ggml-cuda/mmvf.cu                    |    1 +
  ggml/src/ggml-cuda/mmvq-wmma.cu               |   12 +
- ggml/src/ggml-cuda/moe-expert-cache.cu        |   76 +
- ggml/src/ggml-cuda/moe-expert-cache.h         |    5 +
+ ggml/src/ggml-cuda/moe-expert-cache.cu        |  262 +-
+ ggml/src/ggml-cuda/moe-expert-cache.h         |   12 +
  ggml/src/ggml-cuda/multi-ar-dynlib.cu         |  113 +
  ggml/src/ggml-cuda/multi-ar-dynlib.h          |   36 +
  ggml/src/ggml-hip/CMakeLists.txt              |   57 +
@@ -312,7 +312,7 @@ again; an older conversation is evicted instead.  `tools/server/tests/unit/test_
  src/llama-context-seams.cpp                   |    6 +
  src/llama-context.h                           |   12 +
  src/llama-cparams.h                           |    5 +-
- src/llama-expert-tier.cpp                     |    1 +
+ src/llama-expert-tier.cpp                     |  134 +-
  src/llama-memory-hybrid-iswa.cpp              |    3 +-
  src/llama-memory-hybrid-iswa.h                |    3 +
  src/llama-memory-recurrent.cpp                |    2 +
@@ -332,7 +332,7 @@ again; an older conversation is evicted instead.  `tools/server/tests/unit/test_
  tools/server/server-slot-sched.h              |   61 +
  tools/server/server-task.h                    |    9 +-
  .../tests/unit/test_kv_keep_only_active.py    |  131 +-
- 63 files changed, 15376 insertions(+), 968 deletions(-)
+ 63 files changed, 15668 insertions(+), 1002 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/allreduce-module.h
  create mode 100644 ggml/src/ggml-cuda/allreduce-q8.cuh
  create mode 100644 ggml/src/ggml-cuda/dflash-conv.cu
@@ -17352,7 +17352,7 @@ index fd8355f77..fd9d17859 100644
          cur = nxt; s = sn;
      }
 diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
-index 9a669174b..fb469a3dd 100644
+index 9a669174b..43024925a 100644
 --- a/ggml/src/ggml-cuda/moe-expert-cache.cu
 +++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
 @@ -376,6 +376,7 @@ struct table_t {
@@ -17363,7 +17363,22 @@ index 9a669174b..fb469a3dd 100644
      void *       dr_last_stream = nullptr;   // only when both match, so a launch never touches another context's table
  
      // Prefill residency snapshot (PRS): a small device copy of
-@@ -1622,6 +1623,7 @@ std::string                         g_heat_path;
+@@ -841,6 +842,14 @@ int     g_pool_overflow_skipped_tables     = 0;
+ int64_t g_pool_planned_overflow_est       = 0;
+ bool    g_pool_planned_overflow_est_valid = false;
+ bool    g_pool_layout_reported            = false;
++// wip/host-expert-coverage step 3: the RESOLVED layout's verdict, kept for the /props field a client can
++// read.  Set once in `pool_report_layout_once_locked` (and reset with the run state).
++struct pool_layout_verdict_t {
++    bool valid     = false;
++    int  slots     = 0;
++    int  n_experts = 0;
++};
++static pool_layout_verdict_t g_pool_layout_verdict;
+ 
+ // L1 VRAM arena per-layer marginal-mass-per-byte slot sizing (default-on; MOE_EXPERT_CACHE_SIZING=0 = uniform)
+ // and eager decode/MTP cross-token routing dedup (opt-in; MOE_EXPERT_CACHE_DEDUP=1, 0 = raw per-entry loop).
+@@ -1622,6 +1631,7 @@ std::string                         g_heat_path;
  std::string                         g_heat_path_fallback;   // used when the model dir is read-only
  bool                                g_heat_path_set   = false;
  bool                                g_heat_write_ok   = false; // the chosen sidecar was probed writable
@@ -17371,7 +17386,186 @@ index 9a669174b..fb469a3dd 100644
  bool                                g_heat_dead       = false; // too many soft-fails: off for this session
  int                                 g_heat_fails      = 0;
  int                                 g_heat_max_fails  = 3;
-@@ -10017,6 +10019,7 @@ static void heat_map_open_locked(const char * model_path) {
+@@ -3059,48 +3069,83 @@ static int64_t pool_available_ram_bytes() {
+     // (container, systemd scope) the fit test asks about RAM this process may not use -- it answers "the set
+     // fits", the run lives in the mapping arm, and the mapping collapses (measured: 898 MiB/s of mapping
+     // fills in a 32G scope whose host reported ~57 GiB available).  Take the smaller of the two.
++    //
++    // wip/host-expert-coverage step 1: read the process's OWN cgroup v2 path and walk UP while a level is
++    // unlimited (`memory.max` = "max") -- a systemd scope or container can sit inside a limited parent, and
++    // reading only the leaf misses the parent's limit.  The loader's figure
++    // (`host_experts_available_bytes`, src/llama-expert-tier.cpp) uses the same walk.
+     {
+-        // The process's OWN cgroup, not the root: `/sys/fs/cgroup/memory.max` is the host's limit ("max"),
+-        // and reading it is what made the first version of this report "the set fits" inside a 32G scope.
+-        char path[512] = "";
++        char rel[512] = "";
+         FILE * cg = fopen("/proc/self/cgroup", "r");
+         if (cg != nullptr) {
+-            char line[512];
+-            while (fgets(line, sizeof(line), cg) != nullptr) {
+-                if (strncmp(line, "0::", 3) == 0) {              // cgroup v2: "0::<path>"
+-                    char * nl = strchr(line, '\n');
++            char cline[512];
++            while (fgets(cline, sizeof(cline), cg) != nullptr) {
++                if (strncmp(cline, "0::", 3) == 0) {              // cgroup v2: "0::<path>"
++                    char * nl = strchr(cline, '\n');
+                     if (nl != nullptr) {
+                         *nl = '\0';
+                     }
+-                    snprintf(path, sizeof(path), "/sys/fs/cgroup%s", line + 3);
++                    snprintf(rel, sizeof(rel), "%s", cline + 3);
+                     break;
+                 }
+             }
+             fclose(cg);
+         }
+-        char fmax[600], fcur[600];
+-        snprintf(fmax, sizeof(fmax), "%s/memory.max", path[0] != '\0' ? path : "/sys/fs/cgroup");
+-        snprintf(fcur, sizeof(fcur), "%s/memory.current", path[0] != '\0' ? path : "/sys/fs/cgroup");
+-        char line[256];
+-        int64_t lim = -1, cur = -1;
+-        FILE * g = fopen(fmax, "r");       // cgroup v2
+-        if (g != nullptr) {
+-            if (fgets(line, sizeof(line), g) != nullptr && strncmp(line, "max", 3) != 0) {
+-                lim = atoll(line);
+-            }
+-            fclose(g);
+-        }
+-        g = fopen(fcur, "r");
+-        if (g != nullptr) {
+-            if (fgets(line, sizeof(line), g) != nullptr) {
+-                cur = atoll(line);
+-            }
+-            fclose(g);
+-        }
+-        if (lim > 0 && cur >= 0) {
+-            const int64_t room = lim - cur;
+-            if (room > 0 && (avail < 0 || room < avail)) {
+-                avail = room;
++        if (rel[0] == '/' || rel[0] == '\0') {
++            char dir[768];
++            if (rel[0] == '\0' || strcmp(rel, "/") == 0) {
++                snprintf(dir, sizeof(dir), "/sys/fs/cgroup");
++            } else {
++                snprintf(dir, sizeof(dir), "/sys/fs/cgroup%s", rel);
++            }
++            const char * root = "/sys/fs/cgroup";
++            for (;;) {
++                char fmax[900], fcur[900];
++                snprintf(fmax, sizeof(fmax), "%s/memory.max", dir);
++                snprintf(fcur, sizeof(fcur), "%s/memory.current", dir);
++                char mline[128];
++                int64_t lim = -1, cur = -1;
++                FILE * g = fopen(fmax, "r");       // cgroup v2
++                if (g != nullptr) {
++                    if (fgets(mline, sizeof(mline), g) != nullptr && strncmp(mline, "max", 3) != 0) {
++                        char * end = nullptr;
++                        const long long v = strtoll(mline, &end, 10);
++                        if (end != mline && v >= 0) {
++                            lim = (int64_t) v;
++                        }
++                    }
++                    fclose(g);
++                }
++                if (lim >= 0) {
++                    g = fopen(fcur, "r");
++                    if (g != nullptr) {
++                        if (fgets(mline, sizeof(mline), g) != nullptr) {
++                            char * end = nullptr;
++                            const long long v = strtoll(mline, &end, 10);
++                            if (end != mline && v >= 0) {
++                                cur = (int64_t) v;
++                            }
++                        }
++                        fclose(g);
++                    }
++                    if (cur >= 0 && lim > cur) {
++                        const int64_t room = lim - cur;
++                        if (avail < 0 || room < avail) {
++                            avail = room;
++                        }
++                    }
++                }
++                if (strcmp(dir, root) == 0) {
++                    break;
++                }
++                char * slash = strrchr(dir, '/');
++                if (slash == nullptr || slash <= dir) {
++                    break;
++                }
++                *slash = '\0';
++                if (strlen(dir) < strlen(root)) {
++                    break;
++                }
+             }
+         }
+     }
+@@ -4149,6 +4194,24 @@ static int pool_clamp_slots_to_ram(int slots, size_t host_bytes, int64_t planned
+     return out;
+ }
+ 
++// The fill mode as the operator-facing verdict names it (wip/host-expert-coverage step 3): the effective
++// demand/fill transport, which `--load-mode` pinned or the adaptive ladder started on.  Caller holds `g_mutex`.
++static void pool_fill_mode_desc_locked(char * out, size_t n) {
++    if (out == nullptr || n == 0) {
++        return;
++    }
++    if (g_pool_tr_mode >= 0 || g_pool_tr_applied) {
++        switch (g_pool_transport) {
++            case POOL_TR_DIO:  snprintf(out, n, "O_DIRECT (page cache bypassed)"); break;
++            case POOL_TR_FILE: snprintf(out, n, "buffered (pread, page cache as L3)"); break;
++            case POOL_TR_MAP:
++            default:           snprintf(out, n, "buffered (page cache as L3)"); break;
++        }
++    } else {
++        snprintf(out, n, g_pool_dio ? "O_DIRECT (page cache bypassed)" : "buffered (page cache as L3)");
++    }
++}
++
+ // ONE line, once the layout is RESOLVED (i.e. after the RAM ceiling has had its say), naming what this run
+ // actually got.  The loader's `report_host_expert_placement` runs BEFORE a single pool exists, so it can only
+ // state the BUDGET it asked for -- it cannot know whether that budget became a mirror, a near-mirror or a
+@@ -4156,6 +4219,10 @@ static int pool_clamp_slots_to_ram(int slots, size_t host_bytes, int64_t planned
+ // 54 750 MiB set on a 91 GiB box, printed as MIRROR, then scaled to 95.3 % by `MOE_HOST_POOL_RAM_PCT` -- the one
+ // band where the arena exchange is ENGAGED and, on a `-sm tensor` split, can never demote).  This is the
+ // authoritative line, and it is WARN because a layout decision must not be INFO-only (issue #274).
++//
++// wip/host-expert-coverage step 3: this IS the one operator-visible verdict line -- it leads with the
++// MIRROR / NEAR-MIRROR / COMPLEMENT token and the coverage ratio and names the fill mode, so all of it is
++// visible without `-lv 4` (and mirrored in the server's /props `host_experts` field).
+ static void pool_report_layout_once_locked(const table_t & t, int slots, int64_t planned_pool) {
+     if (g_pool_layout_reported || slots <= 0 || t.n_experts <= 0) {
+         return;
+@@ -4164,9 +4231,15 @@ static void pool_report_layout_once_locked(const table_t & t, int slots, int64_t
+     const double cov    = 100.0 * (double) slots / (double) t.n_experts;
+     const bool   mirror = slots >= t.n_experts;
+     const bool   near_mirror = !mirror && (int64_t) (t.n_experts - slots) * 25 < (int64_t) t.n_experts;
++    const char * shape_token = mirror ? "MIRROR" : near_mirror ? "NEAR-MIRROR" : "COMPLEMENT";
+     const char * shape  = mirror ? "a MIRROR (every expert of the table is resident)"
+                         : near_mirror ? "a NEAR-MIRROR (coverage gap under 4 %)"
+                                  : "a COMPLEMENT of the arena (a sub-complement budget)";
++    g_pool_layout_verdict.valid     = true;
++    g_pool_layout_verdict.slots     = slots;
++    g_pool_layout_verdict.n_experts = t.n_experts;
++    char fill_mode[96];
++    pool_fill_mode_desc_locked(fill_mode, sizeof(fill_mode));
+     const char * exch   = !g_pool_sink     ? "the arena exchange is OFF (MOE_HOST_POOL_SINK=0)"
+                         : (mirror||near_mirror) ? "the arena exchange is INERT for it (no reserve, no demote)"
+                                            : "the arena exchange is ENGAGED for it";
+@@ -4202,8 +4275,9 @@ static void pool_report_layout_once_locked(const table_t & t, int slots, int64_t
+         snprintf(budget, sizeof(budget), "a derived budget of %.1f MiB (MOE_HOST_POOL_FRAC/COV of the host "
+                  "expert set), under the RAM ceiling", (double) planned_pool / (1024.0 * 1024.0));
+     }
+-    GGML_LOG_WARN("%s: host pool layout (RESOLVED, first table): %d/%d slots = %.1f %% coverage -> %s; %s.  "
+-                  "Budget: %s.\n", __func__, slots, t.n_experts, cov, shape, exch, budget);
++    GGML_LOG_WARN("%s: host pool layout (RESOLVED, first table): %s %d/%d slots (%.1f %% coverage) -> %s; %s; "
++                  "fills: %s.  Budget: %s.\n", __func__, shape_token, slots, t.n_experts, cov, shape, exch,
++                  fill_mode, budget);
+ }
+ 
+ // issue #556: the MES `SET_SHADER_DEBUGGER` op on a FRESH KFD process context is what keeps replayed CUDA
+@@ -10017,6 +10091,7 @@ static void heat_map_open_locked(const char * model_path) {
          g_heat_path     = std::string(env_dir) + "/" + base_name + ".moe-heatmap";
          g_heat_write_ok = access(env_dir, W_OK) == 0;
      } else if (g_heat_frozen) {
@@ -17379,7 +17573,7 @@ index 9a669174b..fb469a3dd 100644
          g_heat_write_ok = false;
      } else if (primary_readable && access(primary.c_str(), W_OK) != 0) {
          // A read-only heat map IS the freeze signal: load and seed from it, never overwrite it, and do
-@@ -13160,6 +13163,56 @@ bool moe_cache_ready() {
+@@ -13160,6 +13235,56 @@ bool moe_cache_ready() {
  // `moe_cache_repair_copy` inside the capture, whose transient bounce ring and per-call host copies cannot
  // be baked into a replayed graph.  Decline capture and let this pass run directly so the repair happens
  // outside a capture.  Only promises already broken count -- a healthy promise is honoured in place.
@@ -17436,7 +17630,7 @@ index 9a669174b..fb469a3dd 100644
  static bool moe_cache_shared_pool_device(int device) {
      if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
          return false;
-@@ -13494,6 +13547,8 @@ static bool residency_audit_locked(int device) {
+@@ -13494,6 +13619,8 @@ static bool residency_audit_locked(int device) {
          }
          all += (int64_t) t.n_experts * (int64_t) t.expert_bytes;
      }
@@ -17445,7 +17639,7 @@ index 9a669174b..fb469a3dd 100644
      if (cov != cov_m || all != all_m) {
          GGML_LOG_WARN("%s: dev=%d: the residency mirrors drifted from the table set (covered %.1f vs %.1f MiB, "
                        "host %.1f vs %.1f MiB) -- a `t.slots`/registration change is missing its accounting\n",
-@@ -13580,6 +13635,9 @@ int64_t moe_cache_resident_bytes(int device) {
+@@ -13580,6 +13707,9 @@ int64_t moe_cache_resident_bytes(int device) {
      if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
          return 0;
      }
@@ -17455,7 +17649,7 @@ index 9a669174b..fb469a3dd 100644
  bool moe_cache_residency(int device, int64_t * covered, int64_t * host, int64_t * gather_read) {
      if (gather_read != nullptr) {
          *gather_read = moe_cache_gather_read(device);
-@@ -13593,6 +13651,8 @@ bool moe_cache_residency(int device, int64_t * covered, int64_t * host, int64_t
+@@ -13593,6 +13723,8 @@ bool moe_cache_residency(int device, int64_t * covered, int64_t * host, int64_t
      // how many bytes come over the link in the steady state.  That capacity IS the device's resident expert bytes
      // (`g_arena_dev_bytes`, kept O(1) by `arena_bytes_delta`), so no second mirror is needed.  Lock-free -- see the
      // mirrors' comment.
@@ -17464,7 +17658,63 @@ index 9a669174b..fb469a3dd 100644
      if (covered != nullptr) { *covered = cov; }
      if (host != nullptr)    { *host    = all; }
      return all > 0;
-@@ -18975,6 +19035,7 @@ static void pf_read_submit(std::vector<pf_job_t> & jobs, std::atomic<int> & pend
+@@ -14260,6 +14392,7 @@ void moe_cache_forget_all(int device) {
+         g_pool_ram_used                    = 0;
+         g_pool_ram_scale                   = -1.0;
+         g_pool_layout_reported             = false;
++        g_pool_layout_verdict              = pool_layout_verdict_t{};
+     }
+     g_sizing_min_s         = 0;
+     g_sizing_med_s         = 0;
+@@ -15635,6 +15768,47 @@ bool moe_cache_host_pool_requested() {
+     return g_pool_requested;
+ }
+ 
++// wip/host-expert-coverage step 3: the RESOLVED host-pool verdict for the server's /props field.  Returns
++// true when the backend answered (state is MIRROR / NEAR-MIRROR / COMPLEMENT when a pool was laid out, or
++// NONE when no host pool was built); false only when the backend has no such hook.  The fill mode is read
++// live, so an adaptive `--load-mode auto` ladder reports the arm serving now.
++bool moe_cache_host_pool_verdict(char * state, size_t state_len, int * slots, int * n_experts,
++                                 double * coverage_pct, char * fill_mode, size_t fill_len) {
++    ensure_env();
++    std::lock_guard<std::mutex> lock(g_mutex);
++    if (state != nullptr && state_len > 0) {
++        state[0] = '\0';
++    }
++    if (fill_mode != nullptr && fill_len > 0) {
++        fill_mode[0] = '\0';
++    }
++    const bool valid = g_pool_layout_verdict.valid;
++    const int  sl    = valid ? g_pool_layout_verdict.slots     : 0;
++    const int  ne    = valid ? g_pool_layout_verdict.n_experts : 0;
++    if (slots != nullptr) {
++        *slots = sl;
++    }
++    if (n_experts != nullptr) {
++        *n_experts = ne;
++    }
++    if (coverage_pct != nullptr) {
++        *coverage_pct = ne > 0 ? 100.0 * (double) sl / (double) ne : 0.0;
++    }
++    if (state != nullptr && state_len > 0) {
++        const char * tok = !valid ? "NONE"
++                         : (sl >= ne ? "MIRROR"
++                         : ((int64_t) (ne - sl) * 25 < (int64_t) ne ? "NEAR-MIRROR" : "COMPLEMENT"));
++        snprintf(state, state_len, "%s", tok);
++    }
++    pool_fill_mode_desc_locked(fill_mode, fill_len);
++    return true;
++}
++
++bool moe_cache_host_pool_layout_reported() {
++    std::lock_guard<std::mutex> lock(g_mutex);
++    return g_pool_layout_reported;
++}
++
+ // wip/host-expert-tier: the persisted heat prior, opened by the model loader before it decides any
+ // host-expert placement.  `moe_cache_set_host_source` opens it too, but only when the first tensor's DATA
+ // is copied -- long after every buffer-type decision has been made, which would leave the pinned tier
+@@ -18975,6 +19149,7 @@ static void pf_read_submit(std::vector<pf_job_t> & jobs, std::atomic<int> & pend
  // Wait until `pending` reaches 0, working on the queue meanwhile (the caller is one of the readers).
  static void pf_read_wait(std::atomic<int> & pending) {
      pf_pool_t * P = pf_pool();
@@ -17472,7 +17722,7 @@ index 9a669174b..fb469a3dd 100644
          pf_job_t * job = nullptr;
          {
              std::lock_guard<std::mutex> lk(P->m);
-@@ -18988,6 +19049,7 @@ static void pf_read_wait(std::atomic<int> & pending) {
+@@ -18988,6 +19163,7 @@ static void pf_read_wait(std::atomic<int> & pending) {
              continue;
          }
          std::unique_lock<std::mutex> lk(P->m);
@@ -17480,7 +17730,7 @@ index 9a669174b..fb469a3dd 100644
              P->done.wait_for(lk, std::chrono::milliseconds(1));
          }
      }
-@@ -21819,6 +21881,7 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
+@@ -21819,6 +21995,7 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
      // `g_heat_prefill_ops` so a pre-prompt warmup pass does not consume the one-shot decision, and on the
      // pool so a run without `--host-experts pool` pays nothing.
      if (g_heat_on && g_pool_enabled && !g_pool_rank_done &&
@@ -17488,7 +17738,20 @@ index 9a669174b..fb469a3dd 100644
          g_pool_rank_done = true;
          pool_rank_from_prefill_locked();
      }
-@@ -25253,12 +25316,25 @@ static void report_locked() {
+@@ -24739,6 +24916,12 @@ static void report_locked() {
+                       (long long) g_gather_mask_calls, (long long) g_gather_fills);
+     }
+     if (g_pool_enabled) {
++        if (!g_pool_layout_reported) {
++            char fill_mode[96];
++            pool_fill_mode_desc_locked(fill_mode, sizeof(fill_mode));
++            GGML_LOG_WARN("%s: host pool layout (RESOLVED): NONE 0/0 slots (0.0 %% coverage) -- no host pool was "
++                          "built; fills: %s\n", __func__, fill_mode);
++        }
+         const int64_t p_slots  = g_report_snap.p_slots;
+         const int64_t p_hits   = g_report_snap.p_hits;
+         const int64_t p_misses = g_report_snap.p_misses;
+@@ -25253,12 +25436,25 @@ static void report_locked() {
          // One census op per (layer, role, device) table per token; integer division loses at most
          // (n_band_tables - 1) ops.  The denominator comes from the sizing snapshot, not from the live
          // table set (which the model teardown has already freed by the time this report runs).
@@ -17515,7 +17778,7 @@ index 9a669174b..fb469a3dd 100644
              GGML_LOG_INFO("%s: expert traffic per token: %.1f MiB/token = %.0f KiB/token (fills %.0f, cold %.0f)\n",
                            __func__, (double) bytes / 1048576.0 / (double) tokens,
 diff --git a/ggml/src/ggml-cuda/moe-expert-cache.h b/ggml/src/ggml-cuda/moe-expert-cache.h
-index 6e838c38b..e6c917de8 100644
+index 6e838c38b..4ad2bcec7 100644
 --- a/ggml/src/ggml-cuda/moe-expert-cache.h
 +++ b/ggml/src/ggml-cuda/moe-expert-cache.h
 @@ -222,6 +222,11 @@ bool moe_cache_ready();
@@ -17530,6 +17793,20 @@ index 6e838c38b..e6c917de8 100644
  bool moe_cache_has_tables();
  
  // True when preflight recorded per-device state or disabled the cache via the auto floor.
+@@ -310,6 +315,13 @@ void moe_cache_set_host_pool(bool on);
+ // never allocates.
+ bool moe_cache_host_pool_requested();
+ 
++// wip/host-expert-coverage step 3: the RESOLVED host-pool verdict (MIRROR / NEAR-MIRROR / COMPLEMENT /
++// NONE, slots/n_experts/coverage and the effective fill mode), for the device API and the server's
++// /props field.  Returns true when this backend answered.
++bool moe_cache_host_pool_verdict(char * state, size_t state_len, int * slots, int * n_experts,
++                                 double * coverage_pct, char * fill_mode, size_t fill_len);
++bool moe_cache_host_pool_layout_reported();
++
+ // wip/host-expert-tier: the persisted per-expert heat prior, exposed to the model loader so the pinned
+ // host-master tier can be filled in DESCENDING HOTNESS (the budget is usually smaller than the host
+ // expert set, and a pinned master is only worth its bytes for a tensor that is actually read).  The
 diff --git a/ggml/src/ggml-cuda/multi-ar-dynlib.cu b/ggml/src/ggml-cuda/multi-ar-dynlib.cu
 new file mode 100644
 index 000000000..265c01b3c
@@ -18606,7 +18883,7 @@ index 9568aff3c..b2f16cd9e 100644
  
      // The delivery's KV-placement options, from `llama_context_params` (first-class since r246, default OFF
 diff --git a/src/llama-expert-tier.cpp b/src/llama-expert-tier.cpp
-index d6c14590f..36d5373ab 100644
+index d6c14590f..e2fccc18b 100644
 --- a/src/llama-expert-tier.cpp
 +++ b/src/llama-expert-tier.cpp
 @@ -3,6 +3,7 @@
@@ -18617,6 +18894,181 @@ index d6c14590f..36d5373ab 100644
  //
  // These are `llama_model_loader` members, so the move costs no interface; the helpers they need came along, and
  // `host_experts_available_bytes` is also declared in `llama-model-loader.h` because `load_all_data`'s seam
+@@ -95,6 +96,96 @@ ggml_backend_buffer_type_t llama_model_loader::host_expert_buft(ggml_backend_dev
+ // in-place cold read.  Per-expert residency inside a table remains the pool's job (the fallback below).
+ // ---------------------------------------------------------------------------------------------
+ 
++// wip/host-expert-coverage step 1: MemAvailable is HOST-WIDE, so inside a memory cgroup (a container, a
++// systemd scope) it reports RAM this process may never use.  The pool side already had a version of this
++// check (`pool_available_ram_bytes` in ggml-cuda/moe-expert-cache.cu); the loader's own figure hosts the
++// placement plan and the GTT store plan and needed the same treatment.  Read the process's OWN cgroup v2
++// path from /proc/self/cgroup and walk up while a level is unlimited (`memory.max` = "max"), taking the
++// smallest numeric (memory.max - memory.current) headroom on the way.  A cgroup v1 shape (no `0::` line)
++// falls back to today's MemAvailable figure, and so does a box with no cgroup limit at all.
++#if defined(__linux__)
++static size_t host_experts_cgroup_headroom_bytes() {
++    char rel[512] = "";
++    FILE * cg = fopen("/proc/self/cgroup", "r");
++    if (cg != nullptr) {
++        char line[512];
++        while (fgets(line, sizeof(line), cg) != nullptr) {
++            if (strncmp(line, "0::", 3) == 0) {              // cgroup v2: "0::<path>"
++                char * nl = strchr(line, '\n');
++                if (nl != nullptr) {
++                    *nl = '\0';
++                }
++                snprintf(rel, sizeof(rel), "%s", line + 3);
++                break;
++            }
++        }
++        fclose(cg);
++    }
++    // No v2 entry (cgroup v1, or /proc/self/cgroup unavailable): the root has no v2 memory.max to read,
++    // and the caller keeps MemAvailable.
++    if (rel[0] == '\0' || rel[0] != '/') {
++        return 0;
++    }
++    char dir[768];
++    if (strcmp(rel, "/") == 0) {
++        snprintf(dir, sizeof(dir), "/sys/fs/cgroup");
++    } else {
++        snprintf(dir, sizeof(dir), "/sys/fs/cgroup%s", rel);
++    }
++    const char * root = "/sys/fs/cgroup";
++    size_t best = 0;
++    for (;;) {
++        char fmax[900], fcur[900];
++        snprintf(fmax, sizeof(fmax), "%s/memory.max", dir);
++        snprintf(fcur, sizeof(fcur), "%s/memory.current", dir);
++        char line[128];
++        long long lim = -1, cur = -1;
++        FILE * g = fopen(fmax, "r");
++        if (g != nullptr) {
++            if (fgets(line, sizeof(line), g) != nullptr && strncmp(line, "max", 3) != 0) {
++                char * end = nullptr;
++                const long long v = strtoll(line, &end, 10);
++                if (end != line && v >= 0) {
++                    lim = v;
++                }
++            }
++            fclose(g);
++        }
++        if (lim >= 0) {
++            g = fopen(fcur, "r");
++            if (g != nullptr) {
++                if (fgets(line, sizeof(line), g) != nullptr) {
++                    char * end = nullptr;
++                    const long long v = strtoll(line, &end, 10);
++                    if (end != line && v >= 0) {
++                        cur = v;
++                    }
++                }
++                fclose(g);
++            }
++            if (cur >= 0 && lim > cur) {
++                const size_t room = (size_t) (lim - cur);
++                if (best == 0 || room < best) {
++                    best = room;
++                }
++            }
++        }
++        if (strcmp(dir, root) == 0) {
++            break;
++        }
++        char * slash = strrchr(dir, '/');
++        if (slash == nullptr || slash <= dir) {
++            break;
++        }
++        *slash = '\0';
++        if (strlen(dir) < strlen(root)) {
++            break;
++        }
++    }
++    return best;
++}
++#endif
++
+ // MemAvailable, not MemFree: the pinned tier is allowed to sit on reclaimable page cache, and the kernel
+ // hands page cache over on demand.  Falls back to the CPU device's free memory on a platform without
+ // /proc/meminfo.  Returns 0 when nothing can be measured (the caller then refuses to guess).
+@@ -121,6 +212,14 @@ size_t host_experts_available_bytes() {
+             ggml_backend_dev_memory(cpu, &out, &total);
+         }
+     }
++#if defined(__linux__)
++    // A memory cgroup's limit is the contract the process runs under: pinned bytes cannot be reclaimed,
++    // so available = min(MemAvailable, memory.max - memory.current).  No cgroup limit -> unchanged.
++    const size_t cg_room = host_experts_cgroup_headroom_bytes();
++    if (cg_room > 0 && (out == 0 || cg_room < out)) {
++        out = cg_room;
++    }
++#endif
+     return out;
+ }
+ 
+@@ -320,6 +419,34 @@ void llama_model_loader::plan_host_expert_placement(int n_layer_trunk) {
+     }
+     const size_t auto_cap = avail > 0 ? avail * (size_t) frac / 100 : 0;
+     size_t cap = 0;
++    // wip/host-expert-coverage step 4: the parse-time guard in common/arg.cpp cannot know the host expert
++    // set's size (the loader owns the GGUF index).  Make the budget explanation the operator needs visible
++    // here, at WARN, for every explicit `-lme N`: the set size, the coverage that N buys, and the smaller N
++    // that would cover the whole set.  `avail` now includes the cgroup limit.
++    auto report_explicit_budget = [&](size_t budget) {
++        if (host_experts_limit_gib <= 0) {
++            return;
++        }
++        const size_t gib = 1024ull * 1024ull * 1024ull;
++        const long long set_gib_up = (long long) ((total + gib - 1) / gib);
++        const size_t covered = budget < total ? budget : total;
++        const double cov_pct = total > 0 ? 100.0 * (double) covered / (double) total : 0.0;
++        const double avail_mib = (double) avail / (1024.0 * 1024.0);
++        const double avail_gib = (double) avail / (double) gib;
++        char msg[640];
++        snprintf(msg, sizeof(msg),
++                 "-lme %lld (%.1f GiB) against a host expert set of %.1f MiB (%.2f GiB): would cover %.1f %% of "
++                 "the set%s; -lme %lld (%.1f GiB) would cover the whole set (a MIRROR).  Available memory: "
++                 "%.1f MiB (%.1f GiB)%s.",
++                 (long long) host_experts_limit_gib, (double) budget / (double) gib,
++                 (double) total / (1024.0 * 1024.0), (double) total / (double) gib,
++                 cov_pct, budget >= total ? " (the whole set)" : "",
++                 set_gib_up, (double) set_gib_up,
++                 avail_mib, avail_gib,
++                 avail > 0 && budget >= avail ? " -- NOT less than the available memory; the pin is still "
++                                                 "honoured in full, but an allocation may be refused" : "");
++        LLAMA_LOG_WARN("%s: host expert budget: %s\n", __func__, msg);
++    };
+     // `-lme N` with N below the host expert set spends the budget PER EXPERT (the pool), not per tensor: a
+     // whole-tensor pinned master is the wrong shape for a partial budget, because MoE routing is spread across
+     // every layer, so no single tensor is hot (measured: 8 064 MiB of pinned whole tensors = 505 prefill / 50
+@@ -360,6 +487,7 @@ void llama_model_loader::plan_host_expert_placement(int n_layer_trunk) {
+                             : (total <= auto_cap ? total
+                                                  : (auto_cap > 0 ? auto_cap : total));
+         host_experts_cap_bytes = budget;
++        report_explicit_budget(budget);
+         if (host_expert_master_mapped()) {
+             host_experts_pool_holes = true;
+             for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+@@ -397,7 +525,8 @@ void llama_model_loader::plan_host_expert_placement(int n_layer_trunk) {
+                      put(budget), put(total), how, not_applied);
+         } else {
+             snprintf(policy, sizeof(policy),
+-                     "auto -> a pinned per-EXPERT pool of %.1f MiB of %.1f MiB: %s%s", put(budget), put(total), how,
++                     "auto -> a pinned per-EXPERT pool of %.1f MiB of %.1f MiB (available %.1f MiB = %.1f GiB): "
++                     "%s%s", put(budget), put(total), put(avail), (double) avail / (1024.0 * 1024.0 * 1024.0), how,
+                      not_applied);
+         }
+         host_experts_policy = policy;
+@@ -430,6 +559,9 @@ void llama_model_loader::plan_host_expert_placement(int n_layer_trunk) {
+                  put(total), frac, put(auto_cap));
+     }
+     host_experts_policy = policy;
++    if (cap > 0) {
++        report_explicit_budget(cap);
++    }
+ 
+     if (cap == 0) {
+         // The not-fitting band: today's pool-backed master (pageable), which is the mode the pool exists for.
 diff --git a/src/llama-memory-hybrid-iswa.cpp b/src/llama-memory-hybrid-iswa.cpp
 index d2c4851ba..af53cd52a 100644
 --- a/src/llama-memory-hybrid-iswa.cpp

@@ -53,6 +53,54 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261227.017 amendment (r666, `wip/host-expert-coverage` steps 1-4 closed): cgroup-aware host-expert memory, the visible RESOLVED verdict + `/props` field, and the `-lme` budget explanation (`0016` + `0019`)
+
+**What it carries.**  Three remaining `host-expert-coverage` items, no default/kernel/text change on a box with
+no memory cgroup:
+
+* **cgroup-aware available memory (`0016`).**  `host_experts_available_bytes()` (`src/llama-expert-tier.cpp`)
+  now takes `min(MemAvailable, cgroup v2 memory.max - memory.current)`, reading `/proc/self/cgroup`'s `0::`
+  path and walking up unlimited ancestors (`memory.max` = `"max"`) so a leaf scope with a limited parent
+  still binds.  `pool_available_ram_bytes()` (`ggml/src/ggml-cuda/moe-expert-cache.cu`) uses the same
+  ancestor walk.  A cgroup v1 shape, a box with no limit, and every Windows path keep the pre-existing
+  figure; no-cgroup runs are unchanged.
+* **one visible verdict + `/props` (`0016` + `0019`).**  The RESOLVED pool WARN
+  (`pool_report_layout_once_locked`) now leads with the exact census vocabulary `MIRROR` / `NEAR-MIRROR` /
+  `COMPLEMENT`, the slot ratio and coverage, and the effective fill mode (`fills: buffered (page cache as
+  L3)` / `buffered (pread, page cache as L3)` / `O_DIRECT (page cache bypassed)`); a teardown WARN names
+  `NONE` when no pool was built.  The same verdict is a new device/llama API and `GET /props`
+  `host_experts` object (`state`, `slots`, `n_experts`, `coverage_pct`, `fill_mode`, `verdict`).
+* **explicit `-lme` guard explanation (`0016`).**  `plan_host_expert_placement()` emits one WARN for an
+  explicit `-lme N` naming the host-expert set size, the byte coverage `N` would buy, the smaller `-lme`
+  value that covers the whole set (a `MIRROR`), and the available (cgroup-aware) memory.  The parse-time
+  refusal in `common/arg.cpp` cannot know the set size; this completes the message on the loader path.
+
+**Placement.**  Block `0016` carries the pool/loader changes (`ggml/src/ggml-cuda/moe-expert-cache.{cu,h}`,
+`src/llama-expert-tier.cpp`); block `0019` carries the API/plumbing and `/props` change
+(`ggml/include/ggml-backend.h`, `ggml/src/ggml-backend-impl.h`, `ggml/src/ggml-backend.cpp`,
+`ggml/src/ggml-backend-meta.cpp`, `ggml/src/ggml-cpu/ggml-cpu.cpp`, `ggml/src/ggml-rpc/ggml-rpc.cpp`,
+`ggml/src/ggml-cuda/ggml-cuda.cu`, `src/llama-ext.h`, `src/llama-model.cpp`, `tools/server/server-context.cpp`) so
+no earlier block uses a later symbol (closure 17 unchanged) and the temporary `0300` replays cleanly.  No block
+added, renumbered or retired; no new env var, CLI option, `#define`, `TODO` item or numeric register row.
+
+**Evidence (tree `576beb2e6702cc0319e239996ce0a6bc8eeb6e52`, derived tip `fc82bdb10`, release `v20-9c6a37dab-r666`).**
+`scripts/validate-set.sh` PASS (strict 21/21, whitespace OK, closure 17 within ratchet 32, block syntax 73
+within 76, rung 0 unexplained / 0 new, hub churn 1 code header `ggml-backend.h` 34 tokens, credit 0 debt,
+numeric register 63 rows); `scripts/gate-host-pool.sh` **64/64** (new `visible` arm at `-lv 2`, verdict state/
+coverage/fill checks, `dio` `O_DIRECT`, `pin0` `NONE`; hash `83d058e8af9c`, KLD mixture 0.000000 / 100.000 %,
+GPU journal clean); `scripts/gate-host-read-transport.sh` **33/33** (verdict fill mode on `refc`/`filec`/`dioc`;
+text `bcff534f778e`); `scripts/check-shlib-symbols.sh` 16/16; whole-set `all` build rc 0.  56 GiB cgroup rig
+(`wip/bench-56gb/run.sh`, Flash-Next GSQ-RCO-IQ3_S 47 962.5 MiB host set): default auto reports **57 060.4 MiB
+= 55.7 GiB** available (host `MemAvailable` ~78 GiB), budget 45 648.3 MiB, `COMPLEMENT 488/512 (95.3 %)`;
+`-lme 52` prints set 46.84 GiB / 100.0 % / `-lme 47` / 55.9 GiB available and resolves `MIRROR 512/512`;
+`MOE_HOST_LIMIT_FRAC=90` resolves `NEAR-MIRROR 510/512` with a 1 024 MiB arena (the overflow-only planner left
+2 slots in VRAM).  **Finding:** with the shipped `MOE_HOST_LIMIT_FRAC=80`, 80 % of 55.8 GiB is 44.6 GiB < the
+46.84 GiB set, so `-lme auto` with the default still lands partial (95.3 %, not a mirror); a mirror needs
+`MOE_HOST_LIMIT_FRAC >= 86` or explicit `-lme 47`/`mirror`.  Server `/props` returned the `host_experts` object
+(COMPLEMENT 62/512, 12.109375 %, buffered fill) on an IQ4_NL run, and `MOE_HOST_POOL_PIN=0` printed the `NONE`
+verdict.  Records: `WORKLOG.md` 261227.017, `INVARIANTS.md` r666,
+`benchmarks/2026-12-27-host-expert-coverage-cgroup.md`, `archive/work/host-expert-coverage/`.
+
 ### 261227.013 amendment (r665, contributor PR #670, register @briansp2020): a restored prompt kept in the prompt cache is the last to be evicted (`0016`)
 
 **What it carries.**  The r666 keep path (`LLAMA_SERVER_CACHE_KEEP`, default on) kept the restored prompt-cache

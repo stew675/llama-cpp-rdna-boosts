@@ -24,6 +24,19 @@ gamut; the **v1** record (curl + `/completion`) is preserved for history.
 > clean-apply build; depth-16384 3-GPU hybrid 38.71 t/s unpinned) and the
 > benchy depth-16384 protocol in `wip/HANDOFF.md`.
 
+## 2026-12-27 — host-expert coverage: cgroup-aware loader figure, visible verdict, `/props`, `-lme` guard (r666)
+
+**`WORKLOG.md` 261227.017** + [`2026-12-27-host-expert-coverage-cgroup.md`](2026-12-27-host-expert-coverage-cgroup.md) —
+the 56 GiB cgroup rig (`wip/bench-56gb/run.sh`) now sizes the loader from **55.7-55.9 GiB** instead of the host's
+~78 GiB (`host_experts_available_bytes` and `pool_available_ram_bytes` walk cgroup v2 ancestors); the RESOLVED
+pool WARN leads with `MIRROR` / `NEAR-MIRROR` / `COMPLEMENT` + coverage + `fills: buffered`/`O_DIRECT` and is
+exposed in `/props` as `host_experts`; an explicit `-lme N` WARN names the set size, byte coverage, mirror value
+and available memory (`-lme 52` -> set 46.84 GiB, 100.0 %, `-lme 47`, 55.9 GiB available).  **Finding:** with the
+shipped `MOE_HOST_LIMIT_FRAC=80`, 80 % of 55.8 GiB is 44.6 GiB < the 46.84 GiB set, so `-lme auto` still lands
+partial (95.3 %, `COMPLEMENT 488/512`); a mirror needs `MOE_HOST_LIMIT_FRAC>=86` or `-lme 47`/`mirror`.
+`validate-set.sh` PASS; gate 21 `gate-host-pool.sh` 64/64 (`83d058e8af9c`); `gate-host-read-transport.sh` 33/33
+(`bcff534f778e`); `check-shlib-symbols.sh` 16/16; all build rc 0.
+
 ## 2026-12-27 — PR #670 restored prompt kept in the prompt cache is the last to be evicted (r665)
 
 **`WORKLOG.md` 261227.013** + [`2026-12-27-pr670-prompt-cache-keep-last.md`](2026-12-27-pr670-prompt-cache-keep-last.md) —

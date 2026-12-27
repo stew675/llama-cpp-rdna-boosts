@@ -1,7 +1,9 @@
 # wip/host-expert-coverage - the tier must be a MIRROR, and the operator must be able to see it
 
-**Status: OPEN - scoping note with a measured reproduction (2026-11-05).  Nothing implemented, nothing in
-`patches/`, nothing applied to the fork.**
+**Status: CLOSED (2026-12-27, r666) — all five §3 steps are landed in blocks `0016` + `0019` and verified; the
+campaign is archived at `archive/work/host-expert-coverage/`.  Final results and the one arithmetic finding are
+in §6 below (and `INVARIANTS.md` r666, `WORKLOG.md` 261227.017,
+`benchmarks/2026-12-27-host-expert-coverage-cgroup.md`).**
 
 **What this is.**  While reproducing `briansp2020`'s 56 GB-container numbers
 ([PR #267 comment](https://github.com/stew675/llama-cpp-rdna-boosts/pull/267#issuecomment-6644149816)) on the
@@ -161,3 +163,13 @@ note exists so step 3 does not ship a verdict line that omits the fill mode.
 | `ENVIRONMENT.md` | `MOE_HOST_LIMIT_FRAC`, `MOE_HOST_POOL_FRAC`, `MOE_HOST_POOL_RAM_PCT`, `MOE_HOST_POOL_DIO`, `MOE_HOST_POOL_ALLOC` |
 | `INVARIANTS.md` | the pool-is-a-layout rule, the r215 item 8 (first-build `MemAvailable`), the Windows `MemAvailable` note (r209) |
 | `patches/README.md` block 09 | what shipped: the tier's knobs and the env-kill-switch contract |
+
+## 6. Close-out (2026-12-27, r666)
+
+| §3 step | what shipped | where | evidence |
+|---|---|---|---|
+| 1. cgroup-aware available memory | `host_experts_available_bytes()` (`src/llama-expert-tier.cpp`) and `pool_available_ram_bytes()` (`ggml/src/ggml-cuda/moe-expert-cache.cu`) take `min(MemAvailable, cgroup v2 memory.max - memory.current)` walking up unlimited ancestors; no-cgroup/Windows unchanged | blocks `0016` | 56 GiB rig: placement reports **55.7–55.9 GiB** instead of host ~78 GiB; host `-lme auto` default 80 % = 44.6 GiB < 46.84 GiB set -> `COMPLEMENT 488/512 (95.3 %)`; `MOE_HOST_LIMIT_FRAC=90` covers the set (`NEAR-MIRROR 510/512` with a 1 024 MiB arena); explicit `-lme 52` -> `MIRROR 512/512`.  **Finding:** the default 80 % cannot mirror a 46.84 GiB set on a 56 GiB cgroup (needs >= 86 % or explicit `-lme 47`/`mirror`) — recorded in `INVARIANTS.md` r666 |
+| 2. explicit budget authoritative | shipped at r273 (`-lme N` / `MOE_HOST_POOL_MIB` honoured in full; `RAM_PCT` scales derived budgets only) | block `0016` | existing `gate-host-pool.sh` + this run |
+| 3. one visible verdict + `/props` | RESOLVED pool WARN now leads `MIRROR` / `NEAR-MIRROR` / `COMPLEMENT` slots/coverage + `fills: buffered (...)`/`O_DIRECT`; `NONE` teardown WARN; `GET /props` `host_experts` object | blocks `0016` + `0019` | `gate-host-pool.sh` 64/64 (new `visible` `-lv 2` arm, `dio` O_DIRECT, `pin0` NONE); `gate-host-read-transport.sh` 33/33 (three fill modes); `/props` measured `COMPLEMENT 62/512 (12.1 %) fills: buffered (page cache as L3)` |
+| 4. guard explains itself | `plan_host_expert_placement()` WARN for explicit `-lme N`: set size, byte coverage, mirror value, available memory | block `0016` | `-lme 52` on the rig: set 47 962.5 MiB (46.84 GiB), 100.0 %, `-lme 47`, available 57 191.2 MiB (55.9 GiB) |
+| 5. documentation | `ENVIRONMENT.md` §1.2.1/§20 rows + `-lme` row updated; `DIAGNOSTIC.md` untouched (no new switch) | docs | validation tree `576beb2e6702cc0319e239996ce0a6bc8eeb6e52` / release `v20-9c6a37dab-r666`; `validate-set.sh` PASS; whole-set build rc 0 |

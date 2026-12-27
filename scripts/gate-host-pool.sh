@@ -239,9 +239,12 @@ run_arm() {
     # r294: `--load-mode` IS the pool's demand transport, so an arm that wants O_DIRECT names the LOAD MODE
     # (`LM=dio`), not an env var.  Default: the delivered mmap.
     local lm=${LM:-mmap}
+    # `LV` overrides the log threshold (`-v` = all); the `visible` arm uses `-lv 2` to prove the verdict line
+    # is a WARN, visible without `-lv 4` (and without the INFO censuses this gate's other arms read).
+    local lvopt=${LV:--v}
     env "$@" HIP_VISIBLE_DEVICES="$GPU" ROCBLAS_USE_HIPBLASLT=0 MOE_HOST_LIMIT_FRAC="$LIMIT_FRAC" \
         MOE_EXPERT_HEATMAP="${HEATMAP:-load}" \
-        timeout 3600 "$LLAMA_CLI" -v -m "$MODEL" --fit off -ngl all --n-cpu-moe "$NCMOE" \
+        timeout 3600 "$LLAMA_CLI" $lvopt -m "$MODEL" --fit off -ngl all --n-cpu-moe "$NCMOE" \
         --load-mode "$lm" --lazy-mode on -c "$CTX" -np 1 -fa on -ctk q8_0 -ctv q8_0 \
         -b "$UB" -ub "$UB" -t 8 --jinja --spec-type none \
         -p "$PROMPT" -n "$NGEN" --temp 0 --seed 42 --single-turn --no-display-prompt \
@@ -376,6 +379,9 @@ kld_mixture() {
 
 # ---- the arms ---------------------------------------------------------------------------------------
 run_arm ref || exit 2
+# The operator-visible verdict line (wip/host-expert-coverage step 3): a WARN line naming the coverage state
+# and fill mode, at `-lv 2` (no `-lv 4`, and none of the INFO placement lines this gate's other arms use).
+LV="-lv 2" run_arm visible || exit 2
 # r431: the CACHE-OFF arm (`MOE_EXPERT_CACHE_MIB=0`, the documented kill switch).  With the cache on, the
 # take-over serves the routed op and the scheduler's whole-table upload never runs -- which is how the pipeline's
 # staged-repoint bug stayed invisible: with the cache OFF that upload runs, into a copy tensor the pipeline had
@@ -399,7 +405,7 @@ run_arm pin0    MOE_HOST_POOL_PIN=0          || exit 2
 run_arm_split tsplit        MOE_HOST_POOL_SINK=1 || exit 2
 run_arm_split tsplitnosink MOE_HOST_POOL_SINK=0 || exit 2
 
-for a in ref dio nodisk fail late sink sinkfail pinlate pin0 tsplit tsplitnosink qd1 bulkbuf cacheoff; do text_only "$a"; done
+for a in ref visible dio nodisk fail late sink sinkfail pinlate pin0 tsplit tsplitnosink qd1 bulkbuf cacheoff; do text_only "$a"; done
 
 REF_HASH="$(text_hash ref)"
 echo "==> text: ref $(text_hash ref)"
@@ -416,7 +422,7 @@ echo "==> text: ref $(text_hash ref)"
 # assertion is the wrong instrument for a mixed state while it is the right one for the WHOLESALE arms (which
 # are bit-exact and still FAIL here if they diverge).  The mixture's own requirement is the HARD logit check
 # below, plus the mixture being real (get_ok > 0, decline_all > 0, a pre-latch pool serving).
-for a in dio nodisk fail late sink sinkfail pinlate pin0 qd1 bulkbuf cacheoff; do
+for a in visible dio nodisk fail late sink sinkfail pinlate pin0 qd1 bulkbuf cacheoff; do
     hard
     if [ "$(text_hash "$a")" = "$REF_HASH" ] && [ -s "$KEEPOUT/$a/text.txt" ]; then
         ok "$a text == ref ($(text_hash "$a"))"
@@ -474,6 +480,31 @@ if [ "$FAULTS" -eq 1 ]; then
         fail "the KLD mixture run was not a mixture (no rolled-back fill / no pre-latch pool fill / no latch line); see $KEEPOUT/kld-compare.log"
         grep -m3 'FAILED fills\|built BEFORE the refusal\|MOE_HOST_POOL_PIN_FAULT' "$KEEPOUT/kld-compare.log" | sed 's/^/      /'
     fi
+fi
+
+# ---- HARD: the operator-visible verdict line + fill mode (wip/host-expert-coverage step 3) --------
+hard
+if grep -qE 'host pool layout \(RESOLVED, first table\): (MIRROR|NEAR-MIRROR|COMPLEMENT) [0-9]+/[0-9]+ slots \(.* coverage\) .*fills: buffered' \
+        "$KEEPOUT/visible/err.txt" && ! grep -q 'plan_host_expert_placement: host experts:' "$KEEPOUT/visible/err.txt"; then
+    ok "visible: the RESOLVED verdict WARN (state + coverage + buffered fill) is printed at -lv 2 without -lv 4"
+else
+    fail "visible: no RESOLVED verdict WARN at -lv 2 (or INFO lines leaked into the visible arm)"
+    grep -m3E 'host pool layout|plan_host_expert_placement: host experts:|host read transport' "$KEEPOUT/visible/err.txt" | sed 's/^/      /'
+fi
+hard
+if grep -qE 'host pool layout \(RESOLVED, first table\): (MIRROR|NEAR-MIRROR|COMPLEMENT) [0-9]+/[0-9]+ slots .*fills: O_DIRECT \(page cache bypassed\)' \
+        "$KEEPOUT/dio/err.txt"; then
+    ok "dio: the verdict line names O_DIRECT as the fill mode"
+else
+    fail "dio: the verdict line does not name O_DIRECT"
+    grep -m2 'host pool layout (RESOLVED' "$KEEPOUT/dio/err.txt" | sed 's/^/      /'
+fi
+hard
+if grep -qE 'host pool layout \(RESOLVED\): NONE 0/0 slots .*fills:' "$KEEPOUT/pin0/err.txt"; then
+    ok "pin0: with no pool built the verdict line names NONE (the third visible state)"
+else
+    fail "pin0: no NONE verdict line with the pinned tier closed"
+    grep -m2 'host pool layout' "$KEEPOUT/pin0/err.txt" | sed 's/^/      /'
 fi
 
 # ---- HARD: the PLACEMENT read queue (r277) ---------------------------------------------------

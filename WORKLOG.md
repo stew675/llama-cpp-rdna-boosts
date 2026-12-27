@@ -16,6 +16,54 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261227.017 (r666, `wip/host-expert-coverage` closed) -- cgroup-aware host-expert memory, the visible RESOLVED verdict + `/props` field, and the `-lme` budget explanation (`0016` + `0019`)
+
+**Scope.**  The remaining `host-expert-coverage` work (steps 1-4 in the campaign README) is landed in existing
+blocks `0016` + `0019`; the campaign directory is archived to [`archive/work/host-expert-coverage/`](archive/work/host-expert-coverage/README.md)
+with no stub.  No new env var, CLI option, `#define`, `TODO` item or numeric register row; no kernel or arithmetic
+change on a box with no memory cgroup.
+
+**What changed.**
+
+* **cgroup-aware available memory (`0016`).**  `host_experts_available_bytes()` (`src/llama-expert-tier.cpp`) and
+  `pool_available_ram_bytes()` (`ggml/src/ggml-cuda/moe-expert-cache.cu`) take
+  `min(MemAvailable, cgroup v2 memory.max - memory.current)`, walking up unlimited cgroup ancestors from the
+  process's own `/proc/self/cgroup` path; a cgroup v1 shape, a box with no limit and every Windows path keep
+  the previous figure.
+* **Visible verdict + `/props` (`0016` + `0019`).**  The RESOLVED pool WARN now leads with `MIRROR` /
+  `NEAR-MIRROR` / `COMPLEMENT`, `n/N slots (coverage %)` and `fills: buffered (page cache as L3)` /
+  `buffered (pread, page cache as L3)` / `O_DIRECT (page cache bypassed)`; a teardown WARN names `NONE`
+  when no pool was built.  The verdict is exposed in `GET /props` as `host_experts` (`state`, `slots`,
+  `n_experts`, `coverage_pct`, `fill_mode`, `verdict`) via a new device API + `llama-ext.h` wrapper.
+* **`-lme` guard explanation (`0016`).**  `plan_host_expert_placement()` emits one WARN for every explicit
+  `-lme N` naming the host expert set size, the byte coverage `N` would buy, the smaller `-lme` value that
+  covers the whole set (a `MIRROR`), and the cgroup-aware available memory; the parse-time check in
+  `common/arg.cpp` cannot know the set size.
+
+**Measured (56 GiB cgroup rig via `wip/bench-56gb/run.sh`, Flash-Next GSQ-RCO-IQ3_S 47 962.5 MiB set).**
+The placement line reports **57 060.4 MiB = 55.7 GiB** (default auto) and 57 191.2 MiB = 55.9 GiB (`-lme 52`)
+instead of the host's ~78 GiB.  Default `-lme auto` (`MOE_HOST_LIMIT_FRAC=80`) resolves
+`COMPLEMENT 488/512 slots (95.3 % coverage)` at budget 45 648.3 MiB; `MOE_HOST_LIMIT_FRAC=90` covers the set
+in bytes and resolves `NEAR-MIRROR 510/512` with the 1 024 MiB arena (2 slots left in VRAM); explicit `-lme 52`
+prints set 47 962.5 MiB (46.84 GiB) / 100.0 % / `-lme 47` / available 57 191.2 MiB (55.9 GiB) and resolves
+`MIRROR 512/512`.  Server `/props` returned `COMPLEMENT 62/512` (12.109375 %, buffered fill) on an IQ4_NL run and
+`MOE_HOST_POOL_PIN=0` printed the `NONE` verdict.  **Finding:** the campaign's acceptance phrase `-lme auto`
+mirrors on the 56 GiB rig is not reachable at the shipped `MOE_HOST_LIMIT_FRAC=80` default: 80 % of 55.8 GiB is
+44.6 GiB < the 46.84 GiB set, so the default lands partial (95.3 %); a mirror needs `MOE_HOST_LIMIT_FRAC >= 86`
+or explicit `-lme 47`/`mirror` (`INVARIANTS.md` r666).
+
+**Gates and records.**  `scripts/validate-set.sh` PASS (strict 21/21, tree
+`576beb2e6702cc0319e239996ce0a6bc8eeb6e52`, derived tip `fc82bdb10`, release `v20-9c6a37dab-r666`, whitespace OK,
+closure 17 within ratchet 32, block syntax 73 within 76, rung 0 unexplained / 0 new, hub churn 1 code header
+`ggml-backend.h` 34 tokens, credit 0 debt, numeric register 63 rows); `scripts/gate-host-pool.sh` **64/64**
+(new `visible` arm at `-lv 2` + verdict/fill/NONE checks; one greedy hash `83d058e8af9c`; KLD mixture
+0.000000 / 100.000 %; GPU journal clean); `scripts/gate-host-read-transport.sh` **33/33** (verdict fill mode on
+`refc`/`filec`/`dioc`; text `bcff534f778e`); `scripts/check-shlib-symbols.sh` 16/16; whole-set `all` build rc 0
+(ROCm 10.2, gfx1201).  Records: `INVARIANTS.md` r666, `patches/README.md` 261227.017, `ENVIRONMENT.md` §1.2.1/§20
+rows (and a new `-lme` row), `benchmarks/2026-12-27-host-expert-coverage-cgroup.md` + `benchmarks/README.md`,
+`scripts/README.md` gate rows, `archive/work/host-expert-coverage/README.md`, `wip/CAMPAIGNS.md` archive banner.
+No release tag, fork push or container publish was performed.
+
 ## 261227.016 -- `wip/` audit corrections: beta/prefill-decode-arms-v2 retraction recorded, `mtp-vocab-oracle` and `kv-residency-cleanup` stale records fixed
 
 **Scope.** Records only. No patch artifact changed (`patches/*.patch`, `rdna-boosts-all.patch`,
