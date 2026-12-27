@@ -3132,7 +3132,7 @@ invalidated (...)` lines; those are diagnostics only and need no knob.
 
 ## 70. NemoChonk prefill promotion — default-on kill switches, A/B arms and retained censuses (blocks `0000`/`0004`/`0005`/`0006`/`0007`/`0010`/`0012`/`0016`, r656)
 
-The NemoChonk prefill campaign subset promoted from `wip/nemochonk-prefill/` into `v20-9c6a37dab-r656` ships
+The NemoChonk prefill campaign subset promoted from `archive/work/nemochonk-prefill/` into `v20-9c6a37dab-r656` ships
 **default ON behind named `FEATURE=0` kill switches** (a feature is on when the variable is unset/empty/non-zero;
 `0` restores the pre-promotion path).  No switch is needed to run the delivery; `LLAMA_NEMOCHONK_SPARSE_ATTN=0`
 (with `LLAMA_NEMOCHONK_FILTERED_INDEXER=0`) restores the pre-promotion dense attention/indexer family (the
@@ -3183,12 +3183,12 @@ and several sync per call/row so they are not timing arms):
 **Numeric policy.**  `scripts/numeric-defaults.tsv` carries one `family-switch` row (`r656-nemochonk-sparse-attn`,
 base PPL 6.5213, control PPL 6.5258, candidate 0.000589 / 98.852 %, same-kernel ub4096 control 0.000558 / 98.999 %,
 `GREEDY-PURITY.md` §132/§46) and 17 `exact` rows, one per remaining promoted default-on mechanism.
-**Gate evidence:** `wip/nemochonk-prefill/MEASUREMENTS.md` §22-§23,
+**Gate evidence:** `archive/work/nemochonk-prefill/MEASUREMENTS.md` §22-§23,
 `benchmarks/2026-12-26-nemochonk-prefill-promotion.md`, `WORKLOG.md` 261226.024.
 
 ## 71. The r667 NemoChonk decode-width indexer + sparse attention and the covering host-pool partial repair (blocks `0008`/`0010`/`0012`, r667) — default-on kill switches and diagnostics
 
-Three default-on mechanisms promoted from `wip/nemochonk-prefill/` in `v20-9c6a37dab-r667`.  Each is **ON when its
+Three default-on mechanisms promoted from `archive/work/nemochonk-prefill/` in `v20-9c6a37dab-r667`.  Each is **ON when its
 variable is unset/empty/non-zero** (`0` restores the pre-r667 path); none is needed to run the delivery.
 
 | variable | default | class | what it does |
@@ -3205,4 +3205,4 @@ the indexer census under graph capture skips its host-side synchronise and print
 control PPL 6.5277, -0.000000 / 100.000 %), `r667-nemochonk-decode-indexer` (`exact`, ub=1 decode-width point, base PPL
 7.2137, 0.000000 / 100.000 %) and `r667-nemochonk-decode-sparse` (`family-switch`, same point, base PPL 7.2156,
 0.000509 / 98.876 %; `GREEDY-PURITY.md` §133).  Evidence: `benchmarks/2026-12-27-nemochonk-decode-promotion.md`,
-`wip/nemochonk-prefill/MEASUREMENTS.md` §30-§32, `WORKLOG.md` 261227.020.
+`archive/work/nemochonk-prefill/MEASUREMENTS.md` §30-§32, `WORKLOG.md` 261227.020.

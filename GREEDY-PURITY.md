@@ -4383,9 +4383,9 @@ mask 0.000000 logits, the op-level `FLASH_ATTN_EXT`/indexer tests) and every oth
 without that evidence.
 
 Record: `WORKLOG.md` 261226.024; `benchmarks/2026-12-26-nemochonk-prefill-promotion.md`;
-`wip/nemochonk-prefill/MEASUREMENTS.md` §22-§23; `INVARIANTS.md` r656;
+`archive/work/nemochonk-prefill/MEASUREMENTS.md` §22-§23; `INVARIANTS.md` r656;
 `scripts/numeric-defaults.tsv` row `r656-nemochonk-sparse-attn` + 17 exact rows;
-`wip/nemochonk-prefill/results/step23-promote-familyswitch-8k.log`,
+`archive/work/nemochonk-prefill/results/step23-promote-familyswitch-8k.log`,
 `step23-promote-kld-32768-gate.log`; `patches/README.md` 261226.024; `DIAGNOSTIC.md` §70.
 
 ## 133 (r667, release r667, blocks `0010` + `0012`) — the NemoChonk decode/verify-width sparse top-k attention is a kernel-family switch; the fused decode indexer and the covering host-pool partial repair are exact
@@ -4420,6 +4420,6 @@ pinned): 131K `-n 512` plain 57.2 vs 51.8 t/s (sparse on vs off), MTP-3 63.4 vs 
 
 **Record.**  `scripts/numeric-defaults.tsv` rows `r667-nemochonk-decode-sparse`,
 `r667-nemochonk-decode-indexer`, `r667-host-pool-partial-repair`; `INVARIANTS.md` r667; `DIAGNOSTIC.md` / `ENVIRONMENT.md`
-§71; `benchmarks/2026-12-27-nemochonk-decode-promotion.md`; `wip/nemochonk-prefill/MEASUREMENTS.md` §30-§32;
+§71; `benchmarks/2026-12-27-nemochonk-decode-promotion.md`; `archive/work/nemochonk-prefill/MEASUREMENTS.md` §30-§32;
 `WORKLOG.md` 261227.020; gates `scripts/gate-nemochonk-decode.sh` (91) and `scripts/gate-moe-devremap-partial.sh` (88,
 `pool-*` arms).

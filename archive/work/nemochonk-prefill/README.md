@@ -4,8 +4,16 @@
 (including the MXFP4 host-expert/CPU path and MTP verify width).  The prefill work is STEP 0-7 in `PLAN.md`;
 the decode/FP4 leads are in `FP4-LEADS.md`.
 
-**Status: OPEN — validated subset promoted and released in `v20-9c6a37dab-r656` (2026-12-26); remaining STEP 6
-leftovers + STEP 7 stay in this campaign.**  The promoted subset (STEP 1-3, STEP 4/4b, STEP 5 bits 0+2, STEP 6
+> **ARCHIVED (2026-12-27): this campaign is CLOSED and preserved as the record.**  Promoted and released: the
+> prefill subset in `v20-9c6a37dab-r656` (2026-12-26), the r657 decode-indexer fallback fix (block `0012`), and the
+> decode promotion in `v20-9c6a37dab-r667` (2026-12-27: covering host-pool partial repair, decode-width fused
+> lightning indexer, `kv_rows` sparse decode attention).  The remaining work (STEP 6 leftovers, STEP 7, unmeasured
+> FP4/decode leads L2-L6, r667 deep-context MTP follow-up) moved to the NEW campaign
+> [`wip/nemochonk-step6-step7/`](../../../wip/nemochonk-step6-step7/README.md).  See [`RESOLUTION.md`](RESOLUTION.md).
+> Nothing here is applied automatically; there is no stub in `wip/`.
+
+**Status (historical, as of the r656 close): OPEN — validated subset promoted and released in
+`v20-9c6a37dab-r656` (2026-12-26); remaining STEP 6 leftovers + STEP 7 stay in this campaign.**  The promoted subset (STEP 1-3, STEP 4/4b, STEP 5 bits 0+2, STEP 6
 bits 0-12, derived causal kq mask; refuted STEP 4 bits 2/3 and STEP 5 bit 1 excluded) now lives in the delivery
 blocks `0000`/`0004`/`0005`/`0006`/`0007`/`0010`/`0012`/`0016`, default ON behind named `FEATURE=0` kill
 switches (`DIAGNOSTIC.md`/`ENVIRONMENT.md` §70, `scripts/numeric-defaults.tsv` rows `r656-nemochonk-*`); release

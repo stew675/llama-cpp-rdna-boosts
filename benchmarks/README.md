@@ -51,7 +51,7 @@ partial (95.3 %, `COMPLEMENT 488/512`); a mirror needs `MOE_HOST_LIMIT_FRAC>=86`
 ## 2026-12-27 — NemoChonk decode-width fused indexer + sparse attention and the covering host-pool partial repair (r667)
 
 **`WORKLOG.md` 261227.020** + [`2026-12-27-nemochonk-decode-promotion.md`](2026-12-27-nemochonk-decode-promotion.md) —
-two default-on promotions from `wip/nemochonk-prefill/` in existing blocks (`0008`/`0010`/`0012`):
+two default-on promotions from `archive/work/nemochonk-prefill/` in existing blocks (`0008`/`0010`/`0012`):
 `MOE_HOST_POOL_PARTIAL_REPAIR` (partial covering host pools take the sub-mirror current-routing repair path; exact,
 -0.000000 / 100.000 % vs `=0`, NemoChonk UD-Q4_K_XL short MTP-3 79.3 vs 73.4 t/s) and
 `LLAMA_NEMOCHONK_DECODE_INDEXER` / `LLAMA_NEMOCHONK_DECODE_SPARSE` (decode-width warp-cooperative fused indexer,

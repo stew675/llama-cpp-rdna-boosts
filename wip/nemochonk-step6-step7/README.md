@@ -1,0 +1,54 @@
+# NemoChonk STEP 6 leftovers + STEP 7 campaign
+
+**Status: OPEN (opened 2026-12-27).**  This campaign carries the **remaining** NemoChonk work from the closed
+prefill/decode campaign archived at [`archive/work/nemochonk-prefill/`](../../archive/work/nemochonk-prefill/README.md)
+(see its [`RESOLUTION.md`](../../archive/work/nemochonk-prefill/RESOLUTION.md)).  Nothing is in `patches/` from
+this campaign yet and no `TODO.md` handle is taken.
+
+**What is already in the delivery (do not redo it).**  The delivery tree (`origin/main`, release
+`v20-9c6a37dab-r670`, base `9c6a37dab`) already carries the promoted parts of the old campaign:
+
+- `v20-9c6a37dab-r656` (blocks `0000`/`0004`/`0005`/`0006`/`0007`/`0010`/`0012`/`0016`): sparse top-k attention,
+  filtered/streamed indexer + exact top-k, STEP 3 staging fixes, RDNA4 exact MXFP4 grouped routed experts +
+  tail tiling, STEP 5 bits 0+2, STEP 6 bits 0-12, derived causal kq mask (+2 % host compute-buffer margin).  All
+  default ON behind named kill switches (`DIAGNOSTIC.md`/`ENVIRONMENT.md` §70, `scripts/numeric-defaults.tsv`
+  rows `r656-nemochonk-*`).  Refuted and excluded: STEP 4 bits 2/3, STEP 5 bit 1.
+- `v20-9c6a37dab-r657` (block `0012`): decode-width filtered-indexer collapse fix.
+- `v20-9c6a37dab-r667` (blocks `0008`/`0010`/`0012`): covering host-pool partial repair
+  (`MOE_HOST_POOL_PARTIAL_REPAIR`), decode-width fused lightning indexer (`LLAMA_NEMOCHONK_DECODE_INDEXER`),
+  decode/verify-width `kv_rows` sparse attention (`LLAMA_NEMOCHONK_DECODE_SPARSE`).  `DIAGNOSTIC.md`/`ENVIRONMENT.md`
+  §71, numeric rows `r667-*`, `GREEDY-PURITY.md` §133, gates 88 (`pool-*` arms) and 91
+  (`scripts/gate-nemochonk-decode.sh`).
+
+**What this campaign is for.**  The work the archived campaign did not finish:
+
+1. **STEP 6 leftovers** — the remaining NemoChonk graph/kernel overhead on the shipping-default profile
+   (shipping-default 32K profile ~7.16 s kernel): indexer side kernels, `ffn_act_f32` BF16-only path, MoE output
+   add `k_bin_bcast`, routed MXFP4/down dense geometry and tails, attention FA, hc norm, and PLAN STEP 6's listed
+   items (exact fast dense BF16 prefill, shared-expert/routed overlap, dense/wide-residual/HC fusions, router
+   `topk_moe` at prefill widths, wide residual/latent projections).
+2. **STEP 7** — long-context residency / prefetch / expert-cache interaction at large `-ub`, deep-context decode
+   and MTP tuning, the full long-context benchmark against the STEP 0 baseline, promotion preparation and closeout.
+3. **FP4/decode leads** `FP4-L2`..`FP4-L6` from `FP4-LEADS.md` (`FP4-L1` is **refuted** — do not retry it).
+4. **r667 follow-up** — re-measure deep-context MTP (`draft-mtp` fixed vs `draft-mtp-adaptive`, `-n >= 512` at
+   131K/262K) on the r667 tree, where the decode sparse attention changed the §31 trade-off, and decide the
+   server `runme` / recommendation (the old recommendation and the server's fixed MTP-3 predate r667).
+
+**Model / box.** One AMD Radeon AI PRO R9700 (`gfx1201`, 32 GiB), Ryzen 7 9800X3D, 93 GiB RAM, ROCm 10.2, idle box.
+Models under `/llm/models/NemoChonk/Nano-95B-A7B-Preview/`:
+`Q8_K_XL/` (BF16 dense, two shards), `Q4_K_XL/` (Q8_0 dense, two shards, MTP `mtp-...-Q8_0.gguf`), `MXFP4/`
+(single MXFP4 file + MXFP4 draft head).  Large artifacts live under `~/.cache/rdna-boosts/nemochonk-prefill/`,
+never `/tmp`.
+
+**Hygiene (same rules as the old campaign).** One GPU job at a time; `HIP_VISIBLE_DEVICES=0`; `timeout` on every
+run; no parallel benchmarks.  `llama-cli` text/hash arms take **no `-lv`**; census/mechanism arms take **`-lv 4`**
+(never `-lv 3`).  Fresh-process text/logits/KLD/MTP comparisons pin `MOE_EXPERT_HEATMAP=load
+ROCBLAS_USE_HIPBLASLT=0`; production-default perf arms have no `ROCBLAS_USE_HIPBLASLT` pin.  Deep-context timing
+must use `-n >= 512` (`n=64` was warm-up skewed).  Do not import external engine source.  Do not add/modify a
+delivery block or `TODO.md` item without the maintainer's approval; report findings before any delivery-affecting
+commit.  Never push `~/llama.cpp` upstream.
+
+**Where to start.** `HANDOVER.md` (current state, anchors, remaining work, continuation prompt),
+`PLAN.md` (STEP 6/7 plan with oracles and exit criteria), `FP4-LEADS.md` (L2-L6 + refuted L1), and the archived
+record `archive/work/nemochonk-prefill/MEASUREMENTS.md` §§21-§33.  `prompts/` and `tools/` are copies of the
+harness material needed to reproduce the archived measurements.

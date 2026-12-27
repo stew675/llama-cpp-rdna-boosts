@@ -16,6 +16,46 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261227.027 -- `wip/nemochonk-prefill/` campaign closed and archived; continuation campaign `wip/nemochonk-step6-step7/` opened; campaign branch merged to `main`
+
+**Scope.**  Campaign record and `wip/` housekeeping only; no delivery patch artifact changed (`patches/*.patch`,
+`rdna-boosts-all.patch`, `release.json`, `optional/*/*.patch` untouched), no block, env var, CLI option or
+`TODO.md` item added or closed.  `scripts/validate-set.sh` is not owed for this docs/`wip/` change; the active
+files the move touched were sanity-checked (`check-numeric-policy.py`, `check-credit.sh`, path grep).
+
+**Branch merge.**  `nemochunk-tuning` was rebased onto the current `origin/main` `a8d44f98` (r670, release
+`v20-9c6a37dab-r670`, base `9c6a37dab`, tree `f415707fb23657526116e97435e3bfabcad4edc9`, tip `c71283b2f`; the
+8 campaign docs commits replayed cleanly) and merged into `main` (fast-forward).
+
+**Archive.**  `wip/nemochonk-prefill/` moved whole to [`archive/work/nemochonk-prefill/`](archive/work/nemochonk-prefill/README.md)
+with a resolution record [`RESOLUTION.md`](archive/work/nemochonk-prefill/RESOLUTION.md) and an archived banner on
+its README/HANDOVER; no stub is left in `wip/`.  The resolution records what shipped from the campaign: `r656`
+prefill subset (`0000`/`0004`/`0005`/`0006`/`0007`/`0010`/`0012`/`0016`), the `r657` decode-indexer fallback fix,
+and the `r667` decode promotion (covering host-pool partial repair `0008`+`0012`, decode-width fused lightning
+indexer `0010`+`0012`, decode/verify-width `kv_rows` sparse attention `0012`), plus what was refuted (STEP 4 bits
+2/3, STEP 5 bit 1, `FP4-L1`).
+
+**Continuation campaign.**  New [`wip/nemochonk-step6-step7/`](wip/nemochonk-step6-step7/README.md) for the work
+the archived campaign did not finish: STEP 6 leftovers (32K shipping-default profile: indexer side kernels,
+`ffn_act_f32` BF16-only path, MoE output add `k_bin_bcast`, routed MXFP4/down tails, attention FA, hc norm, exact
+fast dense BF16, shared-expert/routed overlap, dense/HC/router/latent items), STEP 7 (residency at `-ctx 262144`
+large `-ub`, prefetch, full 131K/297K long-context benchmark vs the STEP 0 baseline, promotion prep/closeout), the
+`r667` deep-context MTP follow-up (fixed MTP-3 vs `draft-mtp-adaptive` at 131K/262K `-n 512`, server `runme`
+decision) and the unmeasured FP4/decode leads `FP4-L2`..`L6` (`FP4-L1` refuted).  It carries self-contained
+`README.md`, `HANDOVER.md` (delivery state at r670, anchors/oracles, hygiene, do-not-redo, continuation prompt),
+`PLAN.md` (STEP 6/7 plan + profile table + exit criteria), `FP4-LEADS.md`, and copies of the campaign harness
+`prompts/` (the 6 prompt files) and `tools/` (`compare-logits.py`, `indexer-topk-oracle.cpp`, `logits-dump.cpp`,
+`mmid-bench.cpp` + `mmid-bench`).
+
+**Path repoints (active references).**  The move repointed the active references that pointed at the old
+`wip/nemochonk-prefill/` location: `scripts/gate-nemochonk-decode.sh` prompt defaults (now
+`wip/nemochonk-step6-step7/prompts/`), `scripts/numeric-defaults.tsv` (`r656-nemochonk-*` command paths, now
+`wip/nemochonk-step6-step7/prompts/`; `--base-dir ~/.cache/rdna-boosts/nemochonk-prefill` is the cache dir and is
+unchanged), `DIAGNOSTIC.md` §70/§71, `patches/README.md`, `GREEDY-PURITY.md` §132/§133, `benchmarks/README.md`
+and the two dated Nemochonk benchmark records, `.gitignore` (new campaign tool binaries), and `wip/CAMPAIGNS.md`
+(archive banner + new campaign row, old row removed).  Dated records (`WORKLOG.md`, `INVARIANTS.md`) keep their
+historical `wip/nemochonk-prefill/` paths per the move rule.
+
 ## 261227.026 (r670) -- release actions: PR #671 merged/answered, release v20-9c6a37dab-r670 tagged/pushed, fork rdna-boosts refreshed, containers published and verified
 
 **Release actions.**  Integration commit `0183856f31c294537028f25943567ffbd631a718` on `main` tagged annotated **`v20-9c6a37dab-r670`** (tag object `1b182aa9db7d7eeb6e2f741fefacfe1f38b855ac`) and pushed to `origin main` + tag (`git ls-remote origin refs/heads/main refs/tags/v20-9c6a37dab-r670` -> `0183856f` / `1b182aa9`).  PR #671 was merged into `main` first (`1eee6680`) for the formal merged-PR acknowledgement.  `scripts/fork-refresh.sh --push --yes`: strict 21/21 apply at base `9c6a37dab`, tree `f415707fb23657526116e97435e3bfabcad4edc9` match, applied tip `c71283b2f` == `release.json.tip`; force-with-lease push to `git@github.com:stew675/llama.cpp.git` (`rdna-boosts` `d7fc204cc -> c71283b2f`); `gh api repos/stew675/llama.cpp/branches/rdna-boosts` confirms sha `c71283b2fecbb9d923357e711ce459d2fed61351` and tree `f415707fb23657526116e97435e3bfabcad4edc9`.  Gate evidence recorded for tree `f415707fb23657526116e97435e3bfabcad4edc9`: `validate-set`, `gate-park-idle-slots`, `gate-ckpt-reuse`, `gate-state-pipe`, `gate-prefill-logits`, `coherence`, `cross-arch-coherence`, `check-gen-docs`, `check-shlib-symbols`, `check-offline-tests`, `build-containers-check-module` and `gate-optional-build` PASS.  `~/llama.cpp` left on branch `rdna-boosts` at `c71283b2f` with `build-rocm` built at that tree (whole-set `all` rc 0); gfx1100 (`fingon`) and gfx1151 (`halo`) re-applied tree `f415707fb23657526116e97435e3bfabcad4edc9` via `scripts/apply-all.sh` (tip `c71283b2f`), whole-set builds rc 0, `test-kv-cache` rc 0 and coherence matched (9B `0fcee4c7c9cb`, 4B `7e6229b260f6`).

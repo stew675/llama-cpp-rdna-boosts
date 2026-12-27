@@ -3,7 +3,7 @@
 **Date:** 2026-12-26.  **Box:** one AMD Radeon AI PRO R9700 (`gfx1201`, 32 GiB), Ryzen 7 9800X3D, 93 GiB RAM,
 ROCm 10.2, `~/llama.cpp/build-rocm`.  **Model:** `/llm/models/NemoChonk/Nano-95B-A7B-Preview/Q8_K_XL/`
 `NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00001-of-00002.gguf` (+ `-00002-of-00002.gguf`, MTP head
-`mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`).  **Campaign:** `wip/nemochonk-prefill/` (stays OPEN).
+`mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`).  **Campaign:** `archive/work/nemochonk-prefill/` (stays OPEN).
 
 ## What landed
 
@@ -40,7 +40,7 @@ byte-identical.
 
 All deterministic arms pinned `HIP_VISIBLE_DEVICES=0 MOE_EXPERT_HEATMAP=load ROCBLAS_USE_HIPBLASLT=0`; perf arms
 are production default (no pin), one GPU job at a time, `timeout` on every run.  Logs under
-`wip/nemochonk-prefill/results/step23-promote-*.log`.
+`archive/work/nemochonk-prefill/results/step23-promote-*.log`.
 
 | check | result |
 |---|---|
@@ -90,8 +90,8 @@ changes; delivery-only declarations moved to `ggml-ext.h`); `scripts/check-numer
 The campaign is **not** archived: STEP 6 leftovers (`indexer cap_cols`/radix/sample, `ffn_act_f32` F32-store
 elision, MoE output add `k_bin_bcast` epilogue, routed MXFP4/down dense geometry, attention, hc norm) and STEP 7
 (long-context residency/prefetch, deep-context decode/MTP, final gate ladder) remain in
-`wip/nemochonk-prefill/` (`README.md`, `HANDOVER.md`, `MEASUREMENTS.md` §23).  The WIP backups under
-`wip/nemochonk-prefill/patches/` are historical campaign cuts now that the promoted code lives in the delivery;
+`archive/work/nemochonk-prefill/` (`README.md`, `HANDOVER.md`, `MEASUREMENTS.md` §23).  The WIP backups under
+`archive/work/nemochonk-prefill/patches/` are historical campaign cuts now that the promoted code lives in the delivery;
 the refuted arms (STEP 4 bits 2/3 and STEP 5 bit 1) stay recorded there and are not promoted.  Open points from
 §21/§22 stand: the +580.8 MiB 299K compute-buffer growth from the conv+front alloc deps (arena 17502.6 MiB >
 8225.3 MiB floor), the noisy 64K A/B, the 131K indexer candidate distribution, and the retained unreachable
