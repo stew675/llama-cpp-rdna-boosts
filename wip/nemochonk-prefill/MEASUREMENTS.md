@@ -2811,3 +2811,149 @@ mirror` for the server/prefill shape; the ~3-4 % shorter-ctx decode gain from `2
 also given (`-lv 4` logs `spec common_specu: adding speculative implementation 'draft-mtp'` with `n_max=3`).
 To measure plain decode you must omit `-md`; `--spec-type none` with `-md` still runs MTP (81.6 t/s in the
 "none" arm).  `n-max 3` remains the best short-prompt width; larger widths lose to draft overhead here.
+
+
+## 30. r664 rebase, Q4_K_XL pack baseline, and the pool-backed decode/MTP cold-map finding (2026-12-27)
+
+### 30.1 Rebase onto the r664 delivery (issue #669 fix) and fork state
+
+The delivery `origin/main` had advanced from `36bc612a` (r662) to `d8787639` (r664).  The campaign branch
+`nemochunk-tuning` was rebased onto `origin/main` and force-pushed with lease
+(`af3a0c25 -> 5e7ff486` for the pre-§30 docs; the new commits are on top of `d8787639`).  The r664 release
+(`v20-9c6a37dab-r664`, base `9c6a37dab`, tree `5387577617c48b9819f453cb226ede5f13277d10`, derived tip
+`1bc750ab7`) carries the issue #669 scheduler fixes: block `0012` requires the first wide graph to reach 2048
+tokens before staging (`LLAMA_NEMOCHONK_STEP3` bit 0), and block `0019`'s `GGML_SCHED_SPLIT_AFTER_DOWN`
+identifies the down table by the `ffn_down` name and is restricted to non-pool-backed (pinned) host masters.
+The only conflicts were in the campaign docs and were resolved by replay; no campaign artifact or delivery
+patch was touched by the rebase.  `~/llama.cpp` was already at `rdna-boosts` `1bc750ab7` with `build-rocm`
+built at the r664 tree; that build is the baseline for this section.
+
+### 30.2 New Q4_K_XL pack — identity, anchors and short-decode baseline
+
+The maintainer added `/llm/models/NemoChonk/Nano-95B-A7B-Preview/Q4_K_XL/`:
+- two shards `NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf`
+  (49,524,185,280 B) and `-00002-of-00002.gguf` (3,858,659,584 B);
+- MTP draft `mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf` (3,530,492,736 B), i.e. the Q8_0 head
+  (not the MXFP4 pack's MXFP4 draft head);
+- `mmproj-BF16.gguf` and the existing `.moe-heatmap` sidecar (all arms below pin `MOE_EXPERT_HEATMAP=load`).
+
+GGUF metadata: architecture `nemochonk`, 40 blocks, 512 experts / top-10, 1048 tensors across the two shards;
+tensor types **56 MXFP4** (the routed `ffn_{up,down}_exps` pairs; 44.5 GB + 3.4 GB), **394 Q8_0** (dense trunk;
+5.26 GB total), **598 F32** (541 + 57; no BF16 — the 80 `hc_*_mix` tensors are F32 here where the MXFP4 pack
+has BF16).  So it has the same routed-MXFP4 / dense-Q8_0 execution shape as the MXFP4 pack (with F32 rather
+than BF16 hc weights) and the Q8_0 MTP head of the Q8_K_XL pack.
+
+**8K text anchors** (`prompts/prompt-8192.txt`, `-n 20 --seed 42 --temp 0`, `-ngl 99 -ncmoe 40 -lme mirror
+-fa on -ctk q8_0 -ctv q8_0 -b 8192 -ub 8192 -c 16384 -lm dio`, logs `results/baseline-q4kxl-8k-text-*`):
+
+| arm | text | prompt t/s | generation t/s |
+|---|---|---:|---:|
+| plain, pinned (`MOE_EXPERT_HEATMAP=load ROCBLAS_USE_HIPBLASLT=0`) | `110 chars sha=c9756d944848` | 3865.8 | 44.8 |
+| plain, production default | `110 chars sha=c9756d944848` | 3876.0 | 45.0 |
+| MTP-3, pinned (`-md <Q8_0 draft> --spec-type draft-mtp --spec-draft-n-max 3 --spec-draft-p-min 0.05`) | `110 chars sha=c9756d944848` | 3353.8 | 54.1 |
+
+The anchor is the same `110 chars sha=c9756d944848` as the MXFP4 pack (both have dense Q8_0 trunk and the
+same routed weights; Q8_K_XL's pinned BF16-dense anchor `77e8cc853f26` does not apply here).
+
+**Short-prompt decode baseline** (`-p "Write three short sentences about the ocean." -n 128 --seed 42 --temp 0
+-b/-ub 4096 -c 4096`, pinned `MOE_EXPERT_HEATMAP=load`, logs `results/baseline-q4kxl-*`,
+`results/tune-Q4KXL-*`):
+
+| arm | plain Gen t/s | MTP-3 Gen t/s | text (both) |
+|---|---:|---:|---|
+| `-lme mirror` (production pool-backed shape) | 62.6 | 73.9 | `593 chars sha=6ef84c3c8334` |
+| `--host-experts pinned` (pinned master) | 65.0 | 81.6 | `593 chars sha=6ef84c3c8334` |
+
+`llama-bench -p 0 -n 128 -b 8192 -ub 512,8192 --host-experts pinned` (production default, heatmap loaded, r 2)
+read **66.00 ± 3.21** (`-ub 512`) / **70.92 ± 0.67** (`-ub 8192`) t/s (`results/baseline-q4kxl-decode-plain.log`);
+this is the pinned-master path because `llama-bench` has no `-lme` option.  For comparison the MXFP4 pack read
+63.73/68.75 in §27 and its short-prompt mirror/pinned arms are 61.0/73.5 and 61.6/81.3 on this tree.
+
+### 30.3 The production host tier is pool-backed, and its covering-pool decode/MTP path is slower
+
+On this box the non-deprecated host-expert tier resolves to a **pool-backed covering mirror**, not the
+pinned whole master: `-lme mirror`, `-lme auto` and `-lme 45` all log
+`plan_host_expert_placement ... a pinned per-EXPERT pool ... the whole host expert set`, `ROCm_Host model
+buffer size = 816.00 MiB` per table + `host pool layout ... a MIRROR (every expert resident)`, while the
+deprecated `--host-experts pinned` logs `host_experts_mode=PINNED -> whole host expert set 45696.0 MiB pinned`
+(`ROCm_Host model buffer 46512.00 MiB`).  Both arms allocate the same arena and read the same greedy text, but
+the pool-backed path is materially slower at the MTP verify width on both packs:
+
+| pack | shape | plain Gen t/s | MTP-3 Gen t/s | 8K MTP-3 text |
+|---|---|---:|---:|---|
+| MXFP4 | `-lme mirror` (auto/45 identical) | 61.0 | 73.4-73.5 (one early arm 68.1) | `c9756d944848` |
+| MXFP4 | `--host-experts pinned` | 61.6 | 81.2-81.3 | `c9756d944848` |
+| MXFP4 | mirror + `MOE_HOST_POOL_COLD=0` | 62.6 | 79.2 | `c9756d944848` |
+| MXFP4 | mirror + `MOE_HOST_POOL_H2D=1` | 61.0-61.6 | 73.3-73.5 | — |
+| MXFP4 | mirror + `MOE_EXPERT_CACHE_SIZE_AT_PRIME=0` | 61.0 | 68.3 | — |
+| MXFP4 | mirror + `GGML_SCHED_PIPELINE_BUFS=1/2` | 61.4-61.7 | — | — |
+| Q4_K_XL | `-lme mirror` | 62.6 | 73.9 | `6ef84c3c8334` |
+| Q4_K_XL | `--host-experts pinned` | 65.0 | 81.6 | `6ef84c3c8334` |
+
+The buffers/prime/H2D knobs are not the cause.  A paired `rocprofv3 --kernel-trace` run on the MXFP4
+short-prompt MTP-3 workload (`n=64`, profiles
+`~/.cache/rdna-boosts/nemochonk-prefill/profiles/nemochonk-mtp64-{pinned,mirror}-r664/`) shows the difference
+inside one kernel: `mul_mat_vec_q_moe<MXFP4,2,false>` (routed up) read **161.28 ms** pinned vs **304.86 ms**
+mirror over the same 1701 launches, while the decode kernels' call counts are identical; total kernel time
+838.61 ms pinned vs 952.45 ms mirror (profiled generation 69.5 vs 60.7 t/s).  The `moe_cache_gather_kernel`
+difference in that trace (144.5 pinned vs 61.2 mirror) is the short-prompt prefill staging, not decode.
+
+**Root cause.**  A covering host pool is a cold-capable partial table (`t.dr_pool_ok`, `slots < n_experts`),
+so `devremap_cold_ok_locked(t)` made it take the asynchronous mirror-map path.  In that path
+`devremap_prep_locked` seeds the device map with **the pool cold id for every non-resident expert**
+(`slots + pool_slot`), so `moe_cache_remap_kernel` never sees a `-1` miss sentinel and the current-routing
+sub-mirror repair never runs.  The MoE GEMM then reads a cold expert in place over PCIe from the pool's
+mapped host alias inside `mul_mat_vec_q_moe`; at the MTP verify width every token warp reads its cold expert
+that way.  The pinned partial master was fixed for exactly this in r643/issue #653 (`devremap_pinned_partial_
+repair_locked` routes it through the sub-mirror current-routing repair path), but `devremap_submirror_job_
+locked` only extended that to `table_cold_ok(t) && slots < n_experts`, not to a covering pool.  The teardown
+census confirms the split: pinned reads `device remap sub-mirror: hits=618 repairs=1902` and
+`cold_reaches=726`, while mirror reads no sub-mirror line and `cold_reaches=0`; eliminating the cold path with
+`MOE_HOST_POOL_COLD=0` also removes the slow in-GEMM cold reads (`colds=0`) and recovers most of the gap.
+
+### 30.4 WIP fix: covering-pool partial tables take the sub-mirror current-routing repair path
+
+Implemented as a WIP experiment on `~/llama.cpp` branch **`wip/nemochonk-decode-r664`**, commit
+**`99b5a5cf9`** (branched from `rdna-boosts` at r664 `1bc750ab7`; only
+`ggml/src/ggml-cuda/moe-expert-cache.cu` changed; delivery `patches/` untouched).  The change:
+- rename/generalise the partial-repair predicate to `devremap_partial_repair_locked(t)` =
+  `devremap_cold_ok_locked(t) && t.slots < t.n_experts` (pinned partial masters unchanged; covering pools
+  gated by the new WIP kill switch `MOE_HOST_POOL_PARTIAL_REPAIR`, default 1, `=0` restores the old async
+  cold map);
+- in `devremap_prep_locked`, when a cold-capable partial table is in the sub-mirror path do **not** seed its
+  map with the covering pool's cold ids — leave non-resident experts at `-1` so the remap kernel raises the
+  miss sentinel, the repair batch fills an admitted miss into the arena before the GEMM, and pass 2 still
+  emits the pool cold id for an admission-rejected expert.
+
+**Results** (same commands/pins/heatmap `load` as §30.2-30.3; rebuilt only `llama-cli`/`llama-bench`;
+`~/llama.cpp` then returned to `rdna-boosts` r664 and rebuilt; logs `results/wip2-*` / `results/wip3-*`):
+
+| pack | arm | plain Gen t/s | MTP-3 Gen t/s | text |
+|---|---|---:|---:|---|
+| MXFP4 | r664 baseline mirror | 61.0 | 73.5 | `591 chars sha=bf979aeb58c4` |
+| MXFP4 | WIP mirror default | **62.5** | **79.6** (+8.3 %) | `591 chars sha=bf979aeb58c4` |
+| MXFP4 | WIP mirror `MOE_HOST_POOL_PARTIAL_REPAIR=0` | — | 73.5 | — |
+| Q4_K_XL | r664 baseline mirror | 62.6 | 73.9 | `593 chars sha=6ef84c3c8334` |
+| Q4_K_XL | WIP mirror default | **64.0** | **79.5** (+7.6 %) | `593 chars sha=6ef84c3c8334` |
+| MXFP4 | pinned master (reference) | 61.6 | 81.3 | `591 chars sha=bf979aeb58c4` |
+| Q4_K_XL | pinned master (reference) | 65.0 | 81.6 | `593 chars sha=6ef84c3c8334` |
+
+Short-prompt plain == MTP-3 text on every WIP arm; the 8K pinned anchor is preserved:
+`wip2-mxfp4-8k-text-pin.log` and `wip3-mxfp4-8k-mtp-draft-pin.log` both read `110 chars sha=c9756d944848`,
+`wip2-q4kxl-8k-text-pin.log` reads `110 chars sha=c9756d944848`.  Existing `MOE_EXPERT_CACHE_ADMIT=0` on the
+WIP did not add anything (MXFP4 MTP-3 79.2, COLD=0 78.8, plain 62.5).  Non-vacuity census with `-lv 4`
+(`results/wip2-mirror-partialrepair-mtp3-lv4.log`): `device remap sub-mirror: submirror_hits=624
+submirror_repairs=1896 submirror_fallbacks=0 (hit=24.76 %, sync_free=100.00 %, timeouts=0)`,
+`cold_reaches=1028`, `expert access: hits=93,681 fills=7,141 colds=1,098 (hit=91.92 % fill=7.01 % cold=1.08 %)`
+— the repaired path is live, not a no-op.
+
+**Status / next.**  WIP only — no delivery patch, `INVARIANTS.md`, `TODO.md`, `DIAGNOSTIC.md` or `ENVIRONMENT.md`
+change, and nothing proposed for a block without maintainer review.  When promoted this is a line-ownership
+change in block `0012` (`moe-expert-cache.cu`, alongside the existing issue #653 partial-pinned repair), with a
+documented `MOE_HOST_POOL_PARTIAL_REPAIR=0` kill switch and an `exact`-class note (same bytes; text identity
+proven above; no arithmetic change); `gate-prefill-logits.sh` + the broader pool/multi-device gates should be
+run on the promoted tree.  The residual ~2 % MTP gap to the deprecated pinned master (79.6 vs 81.3 MXFP4;
+79.5 vs 81.6 Q4_K_XL) is the pool-backed fill path itself (`colds` still read from the pool alias / pool-slot
+lookup), not the cold-map scheduling defect; Q4_K_XL has the same profile and anchor as the MXFP4 pack for
+this class.  `~/llama.cpp` is back on `rdna-boosts` r664; the WIP commit is on the separate branch and
+`wip/nemochonk-decode` (`78b161d82`, refuted FP4-L1) remains untouched.

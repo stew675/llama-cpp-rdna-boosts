@@ -1,10 +1,12 @@
 # FP4 and decode leads for NemoChonk (investigation notes, 2026-12-27)
 
-**Status:** research notes only, with the first baseline measurements now in `MEASUREMENTS.md` §27 (2026-12-27:
-MXFP4-pack decode baseline, census confirming `MOE_CPU_MISS_POOL` does not arm on MXFP4, and plain/MTP decode
-kernel profiles). No code changes, no delivery patches touched. This file records ideas worth trying from an
-external-engine investigation (Caldera's FP4 handling, including its `mistral5` NemoChonk path), translated into
-delivery-tree work items and oracles.
+**Status:** research notes only, with the first baseline measurements in `MEASUREMENTS.md` §27-§30 (2026-12-27:
+MXFP4-pack and Q4_K_XL-pack decode baselines, the host-pool cold-map decode finding and its WIP fix in §30,
+census confirming `MOE_CPU_MISS_POOL` does not arm on MXFP4, and plain/MTP decode kernel profiles). No delivery
+patches touched; the host-pool decode WIP lives on `~/llama.cpp` branch `wip/nemochonk-decode-r664`
+(`99b5a5cf9`), separate from the refuted FP4-L1 branch `wip/nemochonk-decode` (`78b161d82`). This file records
+ideas worth trying from an external-engine investigation (Caldera's FP4 handling, including its `mistral5`
+NemoChonk path), translated into delivery-tree work items and oracles.
 
 **Rule 1 still applies:** do not copy, vendor, adapt or diff-apply another engine's source code. The
 provenance pointers below are for the investigation record only; any implementation must be written

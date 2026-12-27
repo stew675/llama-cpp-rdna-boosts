@@ -6,6 +6,40 @@ The directory name is historical: prefill is STEP 0-7 in `PLAN.md`, decode/FP4 a
 `MEASUREMENTS.md` before changing anything.  Do not use or reference any external engine source code; this is an
 independent implementation on the llama.cpp delivery tree.
 
+## 2026-12-27 continuation addendum — r664 rebase, Q4_K_XL pack and the host-pool cold-map WIP (§30)
+
+- **Rebase / fork state.** `nemochunk-tuning` was rebased onto `origin/main` `d8787639` (r664, delivery
+  `v20-9c6a37dab-r664`, base `9c6a37dab`, tree `5387577617c48b9819f453cb226ede5f13277d10`, tip `1bc750ab7`)
+  and force-pushed.  r664 carries issue #669's fix: block `0012` requires the first wide graph to reach 2048
+  tokens before STEP3 stage-first, and block `0019`'s `GGML_SCHED_SPLIT_AFTER_DOWN` uses the `ffn_down` name and
+  is restricted to non-pool-backed (pinned) host masters.  `~/llama.cpp` is on `rdna-boosts` `1bc750ab7` with
+  `build-rocm` built at r664.  The campaign branch after this session's docs commit is the continuation point.
+- **New Q4_K_XL pack** `/llm/models/NemoChonk/Nano-95B-A7B-Preview/Q4_K_XL/`: two shards
+  (`NemoChonk-...-UD-Q4_K_XL-00001/00002-of-00002.gguf`), MTP `mtp-...-Q8_0.gguf`; 1048 tensors, 56 MXFP4
+  routed, 394 Q8_0 dense, 598 F32 (F32 hc_*_mix, no BF16), same routed-MXFP4/dense-Q8_0 shape as the MXFP4
+  pack.  8K anchor `110 chars sha=c9756d944848` (pinned, default, MTP-3); short prompt plain 62.6 / MTP-3 73.9
+  on `-lme mirror`, 65.0 / 81.6 on deprecated `--host-experts pinned`, short text `593 chars sha=6ef84c3c8334`;
+  `llama-bench tg128` (pinned) 66.00 (`-ub 512`) / 70.92 (`-ub 8192`) t/s.  Heatmap sidecar exists; pin `load`.
+- **Decode finding (§30.3):** on this box `-lme mirror`, `-lme auto` and `-lme N` all resolve to a pool-backed
+  covering mirror, while only deprecated `--host-experts pinned` uses the pinned whole master.  The covering
+  pool's async cold map seeded non-resident experts with pool cold ids, suppressing the miss sentinel, so the
+  MoE GEMM read cold experts in place over PCIe: `mul_mat_vec_q_moe<MXFP4,2,false>` 161.3 ms pinned vs 304.9 ms
+  mirror (paired n=64 MTP trace), MTP-3 81.3 -> 73.5 t/s (MXFP4) and 81.6 -> 73.9 (Q4_K_XL).  `MOE_HOST_POOL_COLD=0`
+  bypasses it (79.2 t/s) but changes the admission policy; `MOE_HOST_POOL_H2D`/`BUFS`/`SIZE_AT_PRIME` are not it.
+- **WIP fix (§30.4):** branch `~/llama.cpp` **`wip/nemochonk-decode-r664`** commit **`99b5a5cf9`** (one file,
+  `ggml/src/ggml-cuda/moe-expert-cache.cu`; delivery patches untouched) extends the partial-pinned repair path
+  (issue #653) to partial covering pools and leaves their non-resident map entries at `-1` so the sub-mirror
+  repair runs on the current routing; `MOE_HOST_POOL_PARTIAL_REPAIR=0` restores the old path.  Mirror
+  short-prompt MXFP4 plain 61.0 -> 62.5, MTP-3 73.5 -> 79.6 (+8.3 %); Q4_K_XL plain 62.6 -> 64.0, MTP-3
+  73.9 -> 79.5 (+7.6 %); kill switch =0 reproduces 73.5; short and 8K pinned text anchors unchanged; `-lv 4`
+  census `submirror_hits=624 submirror_repairs=1896 fallbacks=0`.  Residual ~2 % vs pinned (79.6 vs 81.3) is the
+  pool fill path itself.  **Not promoted** — needs maintainer review; candidate is block `0012`
+  (`moe-expert-cache.cu`, exact class), with the new `MOE_HOST_POOL_PARTIAL_REPAIR` diagnostic row and the
+  `gate-prefill-logits.sh` + pool/multi-device gates on the promoted tree.
+- **Do not apply** `wip/nemochonk-decode` (`78b161d82`, refuted FP4-L1) — the new WIP branch is separate.
+- Result logs: `results/baseline-q4kxl-*`, `results/tune-{MXFP4,Q4KXL}-*`, `results/wip2-*`, `results/wip3-*`;
+  paired MTP traces `~/.cache/rdna-boosts/nemochonk-prefill/profiles/nemochonk-mtp64-{pinned,mirror}-r664/`.
+
 ## 2026-12-27 addendum — MXFP4 pack + decode baseline (§27)
 
 - **Second model pack:** `/llm/models/NemoChonk/Nano-95B-A7B-Preview/MXFP4/` (`NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf`,
@@ -34,7 +68,7 @@ independent implementation on the llama.cpp delivery tree.
   `GGML_SCHED_SPLIT_AFTER_DOWN=0`, `LLAMA_NEMOCHONK_STEP3=0` and `DISABLE_MMVQ_DENSE_BAND=1` are flat.
   MTP `n-max` 3 is best (2: 79.2, 3: 80.6, 4: 76.7, 5: 70.3 t/s).  **`-md` auto-enables draft-mtp even with
   `--spec-type none`**; omit `-md` for a plain arm.
-- `~/llama.cpp` is still on delivery branch `rdna-boosts` at `c0df3ced6` (r661) with `build-rocm` built there.
+- At the time of §27, `~/llama.cpp` was on delivery branch `rdna-boosts` at `c0df3ced6` (r661); it is now at `1bc750ab7` (r664) — see the continuation addendum above.
 
 ## Current state (2026-12-26, after r656 release)
 

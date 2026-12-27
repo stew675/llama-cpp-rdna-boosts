@@ -37,6 +37,19 @@ details, commands, anchors and gotchas are in `MEASUREMENTS.md` §27.  **FP4-L1 
 were removed at release — nothing here is applied automatically and the promoted code lives in the delivery;
 the old WIP cuts are recoverable from git history at commits `5402d8124` / `24202254`.
 
+**2026-12-27 continuation (§30):** the campaign branch was rebased onto delivery `origin/main` `d8787639`
+(r664, which carries the issue #669 STEP3 stage-first width floor and split-after-down fix) and pushed.
+The new `/llm/models/NemoChonk/Nano-95B-A7B-Preview/Q4_K_XL/` pack (56 MXFP4 routed + 394 Q8_0 dense + 598 F32,
+MTP Q8_0 head) has the same 8K anchor `110 chars sha=c9756d944848`; short-prompt decode reads 62.6 plain /
+73.9 MTP-3 on `-lme mirror` (65.0 / 81.6 on the deprecated pinned master), `tg128` 66.00 / 70.92 t/s
+(`-ub 512` / `8192`, pinned).  **Host-pool decode finding:** `-lme mirror`/`auto`/`N` are pool-backed covering
+mirrors; their async cold map made the routed up `mul_mat_vec_q_moe<MXFP4>` kernel ~1.9x slower at the MTP
+verify width (MXFP4 MTP-3 81.3 pinned vs 73.5 mirror).  A WIP fix on `~/llama.cpp` branch
+`wip/nemochonk-decode-r664` (`99b5a5cf9`) routes partial covering pools through the sub-mirror current-routing
+repair path (`MOE_HOST_POOL_PARTIAL_REPAIR=0` restores the old path): MXFP4 mirror plain 61.0 -> 62.5 and
+MTP-3 73.5 -> 79.6 (+8.3 %); Q4_K_XL mirror 62.6 -> 64.0 and MTP-3 73.9 -> 79.5 (+7.6 %); text/8K anchors
+unchanged.  It is WIP only — no delivery patch or `TODO.md` change; details in `MEASUREMENTS.md` §30.
+
 **Post-promotion fix (§25, r657):** the r656 filtered indexer collapsed at decode width (one block per layer scanning all KV; 65K decode 19.6 t/s) and decode skipped the top-k mask; block `0012` now uses the fused indexer only at `tokens >= 64` and the dense top-k mask fallback at `n_tokens <= 8` (65K decode 64.4 t/s, 131K 57.1 t/s, plain == MTP-3, prefill logits 0.000000/100.000 % vs r656).  The campaign stays OPEN for STEP 6 leftovers + STEP 7.  **Latest historical validation (§22, r655 base):** pinned 8K text `77e8cc853f26`, production-default 8K
 `c9756d944848`, 8K/32K logits 0.000000, 32K KLD 0.000570 / 98.968 % PASS against the r646 base, MTP and
 rs-depth PASS, decode unchanged, 299K pinned compute buffer 4420.72 MiB + host 491.09 MiB and arena 17502.6
