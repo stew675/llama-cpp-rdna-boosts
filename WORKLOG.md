@@ -16,6 +16,59 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261227.015 -- `wip/` audit: `fa-rdna3-head256-noncausal/` retired to `archive/work/` (already fixed in r588); the remaining campaigns classified
+
+**Scope.** Records only. No patch artifact changed (`patches/*.patch`, `rdna-boosts-all.patch`,
+`release.json`, `optional/*/*.patch` untouched), so `scripts/validate-set.sh` is not owed; `wip/` is never
+applied.
+
+**Archived.** `wip/fa-rdna3-head256-noncausal/` -> [`archive/work/fa-rdna3-head256-noncausal/`](archive/work/fa-rdna3-head256-noncausal/README.md)
+(README + `repro/` moved whole, no stub, `RESOLUTION.md` added).  The campaign was already **FIXED and
+released in r588** as block `0000`'s mask-selected diagonal scalar VKQ path + permanent
+`tests/test-fa-causal.cpp`; nothing remained open, and the separate gfx1151 reference-band issue is
+`TODO.md` #491.  `wip/CAMPAIGNS.md` loses the table row and gains an archive banner; the dated r588
+`INVARIANTS.md` record keeps its historical `wip/` path per the move rule.
+
+**Audit of the remaining 14 campaigns** (excluding `nemochonk-prefill/`, under another host's work):
+
+* **Mostly done, small remaining work:**
+  * `prefill-decode-arms-v2/` -- STEPs 0-16 landed/green (implementation + gate ladder complete); what is
+    left is a re-cut of the candidate against the current delivery tree and the maintainer's block-17
+    promotion decision.  `beta/` is empty and the last candidate cut is against r372; the CAMPAIGNS row's
+    "staged in beta/" wording and `beta/README.md`'s candidate links are stale.
+  * `host-expert-coverage/` -- steps 2-5 largely shipped (explicit `-lme` budget authoritative, cgroup-aware
+    pool ceiling, RESOLVED-layout WARN with coverage/shape, guard message/doc updates).  Remaining:
+    `host_experts_available_bytes()` (`src/llama-expert-tier.cpp`) still reads host-wide `/proc/meminfo`
+    only (not cgroup-aware), no `/props` field, and the fill mode is still INFO-only rather than on the
+    visible verdict line.
+  * `slab-draft-aux-reserve/` -- bug measured and four fix options costed; still unfixed in the shipped
+    tree (`ggml_cuda_slab_set_aux_reserve` remains last-preflight-wins).  Remaining: pick a fix, implement
+    it, run the listed gates.
+  * `bimodal-slab/` -- assessment complete and S (arena steady sizing) shipped at r292; remaining is the
+    §9 decisions (A/C/D) plus the disk/`DIO` tier (or partial-pool) arm.
+  * `vram-headroom-audit/` -- investigation complete; F2/F4 shipped at r496 (rocBLAS device memory + llama
+    workspace knobs); remaining F1 (512 MiB H2D calibration probe outside the slab) and the QSA3 scratch
+    decline/pool-growth fallback (§5d), plus the multi-device arm.
+  * `kv-residency-cleanup/` -- residency gate done, pool sizing closed by r247 (derived size, numeric
+    ignored), MTP draft windows (embedded and separate `-md` MTP head) supported; remaining is O1's go/no-go,
+    a window for a DFlash/separate non-MTP draft if still wanted, and the §2.5 close-out decisions.
+  * `bench-56gb/` -- the rig works; the "runs we still owe" matrix is incomplete (several rows reference
+    campaigns since closed/moot).
+* **Substantially open / untouched:** `host-memory-unification/`, `rdna4-decode-survey/`,
+  `mtp-vocab-oracle/`, `seqpar-gather-overlap/`, `glimmer-30b-rdna4-opt/`.
+* **Parked:** `fp8-support/` (`TODO` #472), `vram-resident-slots/` (`TODO` #112).
+
+**Findings (reported, not acted on):**
+1. `mtp-vocab-oracle/README.md` cites `TODO` #461, which is not in `TODO.md`; #461 was the
+   mixed-split-boundary `ce` single-exchange handle closed at r467/r468, so the campaign has stale/foreign
+   handle citations and no open TODO row.
+2. `beta/README.md` still links to `beta/prefill-decode-arms/` files that do not exist (the frozen artifact
+   lives at `archive/work/prefill-decode-arms/artifact-r382/`), and `wip/CAMPAIGNS.md`'s
+   `prefill-decode-arms-v2/` row still says a v2 candidate is staged in `beta/` although `beta/` is empty
+   and the last cut is against r372.
+3. `kv-residency-cleanup/README.md` §2.4 still describes a fixed pool size / asks for a size policy even
+   though r247 made the pool size derived and not a knob.
+
 ## 261227.014 (r665) -- release actions: release v20-9c6a37dab-r665 tagged/pushed, fork rdna-boosts refreshed, PR #670 answered; container publish owed
 
 **Release actions.**  Integration commit `4102added68feee709b861d0952bfdb66aa5a8b6` on `main` tagged annotated
