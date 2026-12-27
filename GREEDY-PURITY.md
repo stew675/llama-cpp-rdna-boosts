@@ -4273,10 +4273,11 @@ active arithmetic is not bit-identical to the GPU path.
 **Rule.**  Mixing CPU and GPU accumulation for routed experts is a numeric arm, not an exact
 optimisation: no greedy-hash identity is required or claimed **while the pool is active**, and the
 feature ships **opt-in, default OFF** (`MOE_CPU_MISS_POOL` unset/`0` is inert; gate 87 proves the
-default and explicit-off arms are byte-identical and silent).  Any future proposal to make it
-default-on must first pass the remaining campaign gates (128K coherence, two-slot purity, the full
-`-sm layer`/`-sm tensor` acceptance matrix; `wip/moe-cpu-overlap/README.md`), add a default-on numeric
-register row, and pass the prefill-logit and acceptance/coherence gates.
+default and explicit-off arms are byte-identical and silent).  The maintainer's decision (2026-12-27,
+r662) keeps it **opt-in default OFF permanently** even after the Linux validation matrix
+(`benchmarks/2026-12-27-todo501-moe-cpu-pool-linux-validation.md`, `INVARIANTS.md` r662): the active
+arithmetic is not bit-identical (greedy text and some MTP verify/plain arms move; reaching point
+0.001368 / 98.413 %, base PPL 7.7226), so the default-on promotion is declined.
 
 **r648 hardening (PR #657).**  The auto-policy, graph-capture/fault, per-stream doorbell and
 host-pool lifetime gaps recorded at r642 are addressed: `MOE_CPU_MISS_POOL=auto` now decides with a
@@ -4293,11 +4294,18 @@ feature is still opt-in, default OFF; `MOE_CPU_MISS_POOL_INJECT_FAULT` is the te
 census and both read `e378db26a5fb` at the gate's 32-token arm.  Known auto-policy and
 graph/fault/concurrency gaps are recorded in `INVARIANTS.md` r642.
 
-Record: `WORKLOG.md` 261225.026 and 261226.004; `benchmarks/2026-12-25-pr645-moe-cpu-miss-pool.md`
-and `benchmarks/2026-12-26-pr657-moe-cpu-overlap-hardening.md`; `archive/work/pr-645-moe-cpu-miss-pool-r635/`
-and `archive/work/pr-657-moe-cpu-overlap-hardening-r646/`; `ENVIRONMENT.md`/`DIAGNOSTIC.md` §69;
-`scripts/gate-moe-cpu-pool.sh` (gate 87); `scripts/numeric-defaults.tsv` `r642-moe-cpu-miss-pool`;
-`INVARIANTS.md` r642/r648.
+**r662 validation (2026-12-27).**  Linux matrix on gfx1201/gfx1100 + gfx1151 dormant check: 128K/32K
+coherence with `auto` coherent and fault-free; 1/2/3-device `-sm layer`/`-sm tensor` auto faster in every
+arm (no short-run guard needed); `gate-park-idle-slots` and `llama-server -np 4` clean; MTP acceptance
+healthy with embedded auto == off text; prefill 128K neutral; gate 87 + release ladder PASS.  The
+campaign and TODO #501 are retired; the feature remains opt-in default OFF.
+
+Record: `WORKLOG.md` 261225.026, 261226.004 and 261227.007; `benchmarks/2026-12-25-pr645-moe-cpu-miss-pool.md`,
+`benchmarks/2026-12-26-pr657-moe-cpu-overlap-hardening.md` and
+`benchmarks/2026-12-27-todo501-moe-cpu-pool-linux-validation.md`; `archive/work/pr-645-moe-cpu-miss-pool-r635/`,
+`archive/work/pr-657-moe-cpu-overlap-hardening-r646/` and `archive/work/moe-cpu-overlap-r662/`;
+`ENVIRONMENT.md`/`DIAGNOSTIC.md` §69; `scripts/gate-moe-cpu-pool.sh` (gate 87);
+`scripts/numeric-defaults.tsv` `r642-moe-cpu-miss-pool`; `INVARIANTS.md` r642/r648/r662.
 
 
 ## 131 (r650, contributor PR #658, block `0016`) — the RDNA3_0 head-128 GQA-16 attention over `iq4_nl` K/V is a lossy numerical arm; ship it opt-in default OFF

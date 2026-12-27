@@ -24,6 +24,16 @@ gamut; the **v1** record (curl + `/completion`) is preserved for history.
 > clean-apply build; depth-16384 3-GPU hybrid 38.71 t/s unpinned) and the
 > benchy depth-16384 protocol in `wip/HANDOFF.md`.
 
+## 2026-12-27 — TODO #501 CPU-miss MoE expert pool Linux validation; stays opt-in (r662)
+
+**`WORKLOG.md` 261227.007** + [`2026-12-27-todo501-moe-cpu-pool-linux-validation.md`](2026-12-27-todo501-moe-cpu-pool-linux-validation.md) —
+Linux validation matrix for the opt-in CPU-miss pool (128K/32K coherence on gfx1201/gfx1100, 1/2/3-device
+`-sm layer`/`-sm tensor` short/long decode, `-np 4` and parking server arms, MTP embedded/sidecar parity,
+prefill role, gate 87 + release ladder).  The mechanism is faster and fault-free when active, but CPU and
+GPU arithmetic are not bit-identical (reaching KLD 0.001368 / 98.413 %; active greedy/MTP text differs on
+some shapes), so the maintainer's decision is to keep **`MOE_CPU_MISS_POOL` permanently opt-in, default
+OFF**; no default-on promotion.
+
 ## 2026-12-27 — PR #667 few-row WMMA Q4_K/Q5_K scale multiply uses `ggml_cuda_mul_small` (r661)
 
 **`WORKLOG.md` 261227.005** + [`2026-12-27-pr667-few-row-wmma-mul24.md`](2026-12-27-pr667-few-row-wmma-mul24.md) —

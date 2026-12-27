@@ -40,7 +40,6 @@ item: it has no row and no detail section, and the number is a real handle the m
 | **441** | a `promote-patch.py` tool that executes a promotion re-cut's mechanics from a hand-written placement table | tooling / parked | **PARKED** — the placement judgement stays manual; two automation attempts failed on it — §441 |
 | **472** | native FP8 E4M3 for RDNA4: an FP8 weight type (`GGML_TYPE_F8_E4M3`) plus its WMMA GEMM, the activation staging, `GET_ROWS` and the HF conversion path | parked project (feature) (`wip/fp8-support/`) | **PARKED** — builds and is RDNA4-gated, gate 2 fails (0.69x Q8_0); nothing in `patches/` — §472 |
 | **495** | evaluate a lossy 8-bit wire for mixed-architecture all-reduce (`q8ce` equivalent for the `mixedce`/`multi-ar` mixed path) or record it as an accepted limitation | feature decision / mixed-arch all-reduce | **OPEN (deferred on mixed-pair hardware)** — reporter suggested enabling q8ce on multi-arch all-reduce; the mixed domain currently runs `multi-ar` or `mixedce` with bf16 (or `GGML_CUDA_AR_MIXED_CE_WIRE=fp32`), and `GGML_CUDA_ALLREDUCE` arms are refused there; assessment 2026-12-22: mixedce fallback cannot host q8 without new generic backend ops, a module-only q8 port needs mixed-pair validation; keep exact-wire for now, and develop/validate the module-side q8 wire later when the 7900 XTX (gfx1100) is moved into the single-R9700 box for a real mixed pair (not now) — §495 |
-| **501** | Linux-side validation of the CPU-miss MoE expert pool before default-on promotion (PR #657 follow-up) | validation / feature default-on promotion | **OPEN** — `MOE_CPU_MISS_POOL` is opt-in default OFF at r648; Linux-side matrix (128K coherence, two-slot/server concurrency, `-sm layer`/`-sm tensor`, MTP parity, prefill role, default-on records/gate) is ours to run; Windows arms stay with the submitter; combine results before the default flip — §501 |
 
 **Two allocation mistakes are on the record, and both are left in place because renumbering would break the dated
 records** (the commit messages that cite them are immutable).  The r187-r189 sessions allocated `#190`-`#196` (and
@@ -212,66 +211,6 @@ arm.
 discussion #600 (#discussioncomment-20628333); `benchmarks/2026-12-22-mixed-ar-wire-assessment.md`;
 `patches/0016` (mixed-architecture comm domain); `ENVIRONMENT.md` §6 / §46; `DIAGNOSTIC.md` §46; `WORKLOG.md`
 261222.014 / 261222.017 / 261222.018.
-
----
-
-### 501. Linux-side validation of the CPU-miss MoE expert pool before default-on promotion (PR #657 follow-up)
-
-**What the row is.**  PR #657 (`@zhq445078388`) landed the CPU-miss MoE pool hardening in release
-`v20-9c6a37dab-r648` (tree `508e9488310edcfae0b9c97e51d5e534a04b7bef`, derived tip `a2d3e5a0d`, blocks
-`0001`/`0012`/`0016`); `MOE_CPU_MISS_POOL` remains **opt-in, default OFF**.  The remaining work before a
-default-on promotion is split between the Linux-side validation we run here and the Windows-side
-re-validation the submitter runs on their 2x R9700; the split is recorded on PR #657
-(https://github.com/stew675/llama-cpp-rdna-boosts/pull/657#issuecomment-8095716005) and in
-`wip/moe-cpu-overlap/README.md` -> "Before promoting to default on (remaining after r648)".  This handle
-tracks **our Linux side**; the submitter's Windows arms are tracked by them and should be combined here
-before the default flip.
-
-**Our Linux-side scope (gfx1201 + gfx1100, gfx1151 APU dormant check).**
-1. 128K and 32K long-horizon coherence with `MOE_CPU_MISS_POOL=auto` on host-expert MoE shapes (`-ncmoe`,
-   `q8_0` KV): coherent output / no garble, `gpu_timeouts=0`, `gpu_overflows=0`, healthy
-   `gpu_fallbacks=0`, and the `-lv 4` census (`graph_invalidations`, `l2_fence_fallbacks`).
-2. Full gate 87 and release ladder (current r648 tree and the default-on candidate tree):
-   `test-moe-cpu-pool` + `--falsify`, 3-arch compile, `gate-host-pool.sh`,
-   `gate-moe-devremap-partial.sh`, `gate-moe-promise.sh`, `gate-moe-residency-repro.sh --quick`,
-   `gate-mwr-exact.sh`, `gate-prefill-logits.sh` (canonical and default-on reaching point),
-   `check-offline-tests.sh`, `check-shlib-symbols.sh`, `check-gen-docs.sh`.
-3. Two-slot acceptance purity and server concurrency on Linux: `llama-server -np 4` and sequential
-   two-slot arms (one slot parked/prefilled while the other decodes), 1 GPU and 2+ GPUs; use the
-   sequential two-slot arm as the text oracle and never a co-batched two-slot text diff
-   (`GREEDY-PURITY.md` §38/§82).
-4. Full `-sm layer` / `-sm tensor` acceptance matrix at 1, 2 and 3 devices, short (~256-token) and long
-   decode; specifically measure the 2x `-sm tensor` 256-token short-run probe amortization the submitter
-   reported at -10.8 % and decide whether default-on needs a short-run guard or the current warmup/backoff
-   is acceptable.
-5. MTP / speculative acceptance parity with `MOE_CPU_MISS_POOL=auto`: draft acceptance counts/mean length
-   and exact output parity versus `MOE_CPU_MISS_POOL=0` on embedded-MTP and sidecar-MTP shapes at 1 and
-   2+ devices.
-6. Prefill-side role: long-prompt CPU pool measurements with default-on, whether prefill delegation needs
-   its own cap/policy, and confirmation of no prefill-logit regression on the default-on path.
-7. Default-on policy and records once the combined Linux/Windows results are green: flip the default in
-   `moe_cpu_pool_parse_config()`, extend gate 87 for the default-on contract (unset arms/runs,
-   `MOE_CPU_MISS_POOL=0` remains the inert kill switch), add the default-on
-   `scripts/numeric-defaults.tsv` row and update `GREEDY-PURITY.md` §130 / `ENVIRONMENT.md` /
-   `DIAGNOSTIC.md` §69, then get the maintainer's default-on decision and cut the release.
-   The Windows-side counterpart (re-validation of 4/4 fault-injection 0-ULP, 32K coherence, `IQ3_S` MTP
-   parity, `-np 4`, `-sm layer`/`-sm tensor`, MSVC host tests, Windows long-horizon/two-slot checks and
-   `GGML_CUDA_SLAB=1` if available) stays with the submitter.
-
-**Next action.**  Run the Linux matrix and gate list on the current r648 tree / a default-on candidate
-tree as agreed on the PR, post the commands, hashes/census and faults to PR #657, and combine them with
-the submitter's Windows results before the default-on decision.  No default flip until both sides are
-green on the same tree and the maintainer signs off.
-
-**Re-entry:** a Linux validation window on gfx1201/gfx1100 (and gfx1151 dormant check), the submitter's
-Windows results on the same tree, or any code change suggested by the matrix.
-
-**Record.**  `TODO.md` #501 (filed on the maintainer's request 2026-12-26); `WORKLOG.md` 261226.004,
-261226.005, 261226.006; `wip/moe-cpu-overlap/README.md`; `INVARIANTS.md` r648;
-`benchmarks/2026-12-26-pr657-moe-cpu-overlap-hardening.md`; PR #657 follow-up comment
-https://github.com/stew675/llama-cpp-rdna-boosts/pull/657#issuecomment-8095716005.
-
----
 
 ---
 

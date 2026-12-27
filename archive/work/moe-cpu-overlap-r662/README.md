@@ -1,3 +1,11 @@
+**Status: CLOSED / ARCHIVED (r662, 2026-12-27).**  The Linux validation matrix for TODO #501 is
+complete and the maintainer's decision keeps `MOE_CPU_MISS_POOL` **permanently opt-in, default OFF**
+(CPU and GPU arithmetic are not bit-identical; reaching prefill-logit 0.001368 / 98.413 %, active
+greedy/MTP text differs on some shapes).  Full results:
+`benchmarks/2026-12-27-todo501-moe-cpu-pool-linux-validation.md`, `INVARIANTS.md` r662,
+`WORKLOG.md` 261227.007.  The earlier original-campaign refutation record stays in
+`archive/work/moe-cpu-overlap/`.
+
 # Overlapping the CPU expert pool with the GPU (the Strata shape)
 
 **Status: OPEN / ACTIVE (reopened by implementation at r642, 2026-12-25; hardened at r648, 2026-12-26).**

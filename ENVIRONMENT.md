@@ -1812,14 +1812,17 @@ matmul arms, and never needed to run the delivery.
 |---|---|---|---|
 | `LLAMA_ARG_MMPROJ_HOST_WEIGHTS` / `--mmproj-host-weights`, `--no-mmproj-host-weights` | off | option | Keep the multimodal projector's large weight tensors (>= 256 KiB) in the device's pinned host buffer type (`ggml_backend_dev_host_buffer_type`) while the encoder still runs on the GPU. On a discrete GPU the scheduler uploads them through its staging pipeline; on an integrated GPU the device reads the host buffer directly. Norms and biases stay on the device, so layer norms remain fused. Off by default because a full GPU offload is faster when VRAM is available and a small projector's upload buffers can cost more VRAM than its weights; with `--no-mmproj-offload` it is a no-op. `-lv 4` logs `load_tensors: ... <N> MiB in <K> large weight tensors kept in <...Host> (uploaded by the scheduler)` and `mtmd_context: host weights enabled on ... (integrated|discrete): ...`. Gate: `scripts/gate-mmproj-host-weights.sh` (gate 86); mechanism and records in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §68 and `patches/README.md` 261225.023. |
 
-## 69. CPU-miss MoE expert pool (`MOE_CPU_MISS_POOL`, blocks `0001`/`0012`/`0016`, r642 + hardening r648; **opt-in, default OFF**)
+## 69. CPU-miss MoE expert pool (`MOE_CPU_MISS_POOL`, blocks `0001`/`0012`/`0016`, r642 + hardening r648 + validation r662; **opt-in, default OFF**)
 
 Contributor PR #645 (`@zhq445078388`, `register`); hardening PR #657 (r648, `register`).  An
 AVX2/scalar host worker pool computes a share of host-expert MoE misses through a `< 64 KiB` mapped
 doorbell page while the GPU computes the resident/hit experts; supported quant types are Q4_K, Q6_K,
-Q8_0, IQ3_S and IQ2_S.  **Default OFF** (unset or `0`): the feature is inert unless enabled.  When
-active, the CPU kernels use their own arithmetic, so **greedy purity is not guaranteed while active**
-(`GREEDY-PURITY.md` §130).  `MOE_CPU_MISS_POOL=auto` uses a time-windowed `us_per_pass` ABBA wall-step
+Q8_0, IQ3_S and IQ2_S.  **Default OFF** (unset or `0`): the feature is inert unless enabled.  The
+maintainer's decision (2026-12-27) keeps it opt-in default OFF even after the Linux validation matrix
+(`benchmarks/2026-12-27-todo501-moe-cpu-pool-linux-validation.md`, `INVARIANTS.md` r662): when active,
+the CPU kernels use their own arithmetic, so **greedy purity is not guaranteed while active**
+(`GREEDY-PURITY.md` §130); the reaching prefill-logit point is 0.001368 / 98.413 % (base PPL 7.7226),
+not exact, and the active greedy/MTP text can differ from the GPU path.  `MOE_CPU_MISS_POOL=auto` uses a time-windowed `us_per_pass` ABBA wall-step
 oracle (startup CPU micro-bench, warmup/drift retry, one conservative backoff, periodic reprobe,
 high-hit-rate stand-down) and a live mapped `pcie_q16`; pin a share with
 `MOE_CPU_MISS_POOL_PCIE_FRAC` for controlled A/B use (this disables the oracle and startup bench).

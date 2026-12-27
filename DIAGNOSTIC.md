@@ -3095,15 +3095,16 @@ have no environment variable.  The `-lv 4` census, mechanism and gate 86 (`scrip
 recorded in `patches/README.md` 261225.023, `benchmarks/2026-12-25-pr647-mmproj-host-weights.md` and `INVARIANTS.md` r641.
 
 
-## 69. (pointer) CPU-miss MoE expert pool -- opt-in, default OFF, not a default-on diagnostic
+## 69. (pointer) CPU-miss MoE expert pool -- permanently opt-in, default OFF, not a default-on diagnostic
 
 The CPU-miss MoE expert pool (`MOE_CPU_MISS_POOL` and its tuning variables, blocks `0001`/`0012`/`0016`,
-r642, contributor PR #645; hardening PR #657 at r648) ships **default OFF**, so it has no default-on
-kill switch; the mode switch and all tuning values are catalogued in
-[`ENVIRONMENT.md`](ENVIRONMENT.md) §69.  It is an opt-in arm whose active CPU/GPU arithmetic is
-intentionally not greedy-identical (`GREEDY-PURITY.md` §130); gate 87 `scripts/gate-moe-cpu-pool.sh`
-pins the default-off inertness, the opt-in mechanism/census, the auto-oracle startup bench and the
-0-ULP GPU fallback.  One diagnostic test hook lives here:
+r642, contributor PR #645; hardening PR #657 at r648; permanent opt-in validated at r662) ships
+**default OFF**: the maintainer's decision (2026-12-27) declined the default-on promotion because the
+active CPU/GPU arithmetic is intentionally not greedy-identical (`GREEDY-PURITY.md` §130; reaching KLD
+0.001368 / 98.413 %, active text differs on some shapes; `INVARIANTS.md` r662).  The mode switch and
+all tuning values are catalogued in [`ENVIRONMENT.md`](ENVIRONMENT.md) §69.  Gate 87
+`scripts/gate-moe-cpu-pool.sh` pins the default-off inertness, the opt-in mechanism/census, the
+auto-oracle startup bench and the 0-ULP GPU fallback.  One diagnostic test hook lives here:
 
 | variable | default | class | what it does |
 |---|---|---|---|

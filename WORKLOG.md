@@ -16,6 +16,54 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261227.007 (r662) -- TODO #501 retired: CPU-miss MoE pool Linux validation complete; stays opt-in default OFF; release v20-9c6a37dab-r662 prepared
+
+**Decision.**  The maintainer's decision, 2026-12-27: the CPU-miss MoE expert pool (`MOE_CPU_MISS_POOL`,
+blocks `0001`/`0012`/`0016`) stays **opt-in, default OFF**; the default-on promotion is declined.  The
+Linux matrix showed the mechanism is sound, faster and fault-free when active, but CPU and GPU arithmetic
+are not bit-identical: active greedy text differs from the GPU path (gate 87 default/off `e378db26a5fb`
+vs opt-in `0cc705e2ff62` on gfx1100), the reaching prefill-logit point is **0.001368 / 98.413 %**
+(base PPL 7.7226, within limits but not exact), and the MTP verify/plain and auto/off texts can differ on
+some shapes.  No delivery patch changed; the default-on experiment was reverted before recut.
+
+**Linux validation (tree `d43af4a86194377214d2a031c43d3793df15eb6e`, derived tip `c0df3ced6`, release
+`v20-9c6a37dab-r662`; gfx1201 / ROCm 10.2 unless named).**  Full record:
+`benchmarks/2026-12-27-todo501-moe-cpu-pool-linux-validation.md`.
+- `test-moe-cpu-pool` 12/12 + `--falsify` RC=1; gate 87 PASS on gfx1201 (default/off `e378db26a5fb`,
+  opt-in armed, batches/jobs >0, timeouts/overflows 0, auto-oracle bench, all three fault arms 0-ULP,
+  journal clean) and gfx1100 (`fingon`, default/off `0cc705e2ff62`, opt-in `e378db26a5fb`); gfx1151
+  (`halo`) unit/falsify, 4B coherence `7e6229b260f6`, and 35B `auto` stays dormant (APU/GTT, no census).
+- `gate-host-pool.sh` 60/60 (`83d058e8af9c`), `gate-moe-devremap-partial.sh` PASS (`16c01822b96f`,
+  `submirror_repairs=445`), `gate-moe-promise.sh` PASS (`stale=2598`; fault `120/120`,
+  `c16ca3874bc2`), `gate-moe-residency-repro.sh --quick` PASS (`86b796d314e3`, acceptance `0.68836`),
+  `gate-mwr-exact.sh` PASS (`175fec3fe943`, scaled `6aa9a8265ab2`), canonical `gate-prefill-logits.sh`
+  **0.000000 / 100.000 %** (base PPL 5.9322), reaching point **0.001368 / 98.413 %** (base PPL 7.7226),
+  `check-offline-tests.sh` PASS (4 environment-exempt), `check-shlib-symbols.sh` 16/16,
+  `check-gen-docs.sh` PASS.
+- 32K/128K host-expert coherence with `auto` (q8_0 KV, Qwen3.6-35B-A3B UD-Q4_K_M, `-ncmoe 40`): gfx1201
+  32K 1282 chars `c09a5aea57a2` (2181 t/s prompt, 40.4 t/s gen), 128K 1286 chars `50e795eaf2b0`
+  (1644.5 / 38.9 t/s; off 1637.3 / 33.5 t/s); gfx1100 32K `8c1344310039`, 128K `986be89d8cc3`; all
+  coherent, `gpu_timeouts=0`, `gpu_overflows=0`, `graph_invalidations=1` (teardown), no
+  `l2_fence_fallbacks`, no GPU fault.
+- `-sm layer`/`-sm tensor` 1/2/3-device matrix, 256/1024-token decode: auto faster in every arm
+  (1 GPU +14.9/+15.4 %, 2 GPU layer +15.9/+19.3 %, 2 GPU tensor +6.4/+0.4 %, 3 GPU layer +5.0/+8.2 %,
+  3 GPU tensor Q8_0 +9.3/+3.6 %), all `gpu_timeouts=0 gpu_overflows=0`; no short-run guard owed.
+- Server: `gate-park-idle-slots.sh` PASS with auto on 1 GPU layer and 2 GPU tensor; `llama-server -np 4`
+  four concurrent requests on 1 GPU layer, 2 GPU tensor and 3 GPU layer all complete coherently with
+  `batches/jobs` and zero timeouts/overflows and clean journals (no co-batched text diff used).
+- MTP embedded (Qwen3.6 UD-Q4_K_M) auto == off text 1 GPU `e048d3e5a9c9` (50.81 vs 46.91 t/s,
+  acceptance 0.83871 vs 0.80717) and 2 GPU tensor `16fa4f15b3b8` (51.95 vs 50.51 t/s); sidecar
+  (Qwen4 Q4_K_M + Q4_0 head) auto 53.84 vs off 50.34 t/s (1 GPU) and 63.62 vs 59.44 (2 GPU tensor), text
+  moves on the active numeric arm as expected.  Prefill: 128K auto 71.34 s vs off 71.66 s (no regression);
+  no separate prefill cap needed.
+- Records: `TODO.md` #501 retired; `INVARIANTS.md` r662; `GREEDY-PURITY.md` §130; `ENVIRONMENT.md`/
+  `DIAGNOSTIC.md` §69; `MANIFESTS.md` gate 87 and `scripts/README.md`; `scripts/numeric-defaults.tsv`
+  `r642-moe-cpu-miss-pool`; `benchmarks/2026-12-27-todo501-moe-cpu-pool-linux-validation.md`;
+  campaign moved to `archive/work/moe-cpu-overlap-r662/`; `wip/CAMPAIGNS.md` entry moved to archived.
+
+**Release prepared.**  `release.json` names `v20-9c6a37dab-r662` with the unchanged patch set/tree
+`d43af4a86194377214d2a031c43d3793df15eb6e` / tip `c0df3ced6`.
+
 ## 261227.006 (r661) -- release actions: release v20-9c6a37dab-r661 tagged/pushed, PR #667 answered, fork rdna-boosts refreshed; container publish owed
 
 **Release actions.**  Integration commit `5be427d2ac1284fba80f040e6ef498851e9cf800` on `main` tagged annotated **`v20-9c6a37dab-r661`** (tag object `4c73f15a3e788e7f523f8f29aa8134b90fa9a2a7`) and pushed to `origin main` + tag (`git ls-remote origin refs/heads/main refs/tags/v20-9c6a37dab-r661` -> `5be427d2` / `4c73f15a`).  PR #667 was merged into `main` first (`faa9c55e`) for the formal merged-PR acknowledgement.  `scripts/fork-refresh.sh --push --yes`: strict 21/21 apply at base `9c6a37dab`, tree `d43af4a86194377214d2a031c43d3793df15eb6e` match, applied tip `c0df3ced6` == `release.json.tip`; force-with-lease push to `git@github.com:stew675/llama.cpp.git` (`rdna-boosts` `7b94f9c5d -> c0df3ced6`); `gh api repos/stew675/llama.cpp/branches/rdna-boosts` confirms sha `c0df3ced62c9164c6571fd169e9d494b7ed10131` and tree `d43af4a86194377214d2a031c43d3793df15eb6e`.  Gate evidence recorded for tree `d43af4a8...`: `gate-rdna-verify-step`, `gate-rdna-few-waves`, `gate-prefill-logits`, `check-gen-docs`, `check-shlib-symbols`, `check-offline-tests` and `build-containers-check-module` PASS.  `~/llama.cpp` left on branch `rdna-boosts` at `c0df3ced6` with `build-rocm` built at that tree (whole-set `all` rc 0); gfx1100 (`fingon`) and gfx1151 (`halo`) re-applied tree `d43af4a8...` via `scripts/apply-all.sh` (tip `c0df3ced6`), whole-set builds rc 0.
