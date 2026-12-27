@@ -50,6 +50,22 @@ repair path (`MOE_HOST_POOL_PARTIAL_REPAIR=0` restores the old path): MXFP4 mirr
 MTP-3 73.5 -> 79.6 (+8.3 %); Q4_K_XL mirror 62.6 -> 64.0 and MTP-3 73.9 -> 79.5 (+7.6 %); text/8K anchors
 unchanged.  It is WIP only — no delivery patch or `TODO.md` change; details in `MEASUREMENTS.md` §30.
 
+**2026-12-27 continuation 2 (§31):** the campaign branch was rebased onto r665 (`origin/main` `806e185a`,
+release `v20-9c6a37dab-r665`, tree `0fe53d25…`, tip `f610b2f7c`) and `~/llama.cpp` refreshed to that tree and
+rebuilt.  The §30.4 host-pool partial-repair WIP was re-cut onto r665 as `wip/nemochonk-decode-r665`
+(`7a5c3201b`) and reproduces its short-prompt gains (Q4_K_XL mirror plain 64.1 / MTP-3 79.4 at n=512;
+MXFP4 MTP-3 79.4; 8K pinned anchor `c9756d944848`); still unpromoted.  **Deep-context decode/MTP** on
+Q4_K_XL `-lme mirror -c 262144` at `-n 512` (n=64 was warm-up skewed): 65K plain 56.2 / MTP-3 63.2; 131K
+plain 52.8 / MTP-3 52.5 / MTP-1 56.8 / adaptive 56.4; 262K plain 46.3 / MTP-3 42.4 / MTP-1 47.6 / adaptive
+47.5 t/s, same greedy text per prompt.  Fixed MTP-3 loses 8.4 % at 262K; `draft-mtp-adaptive --spec-draft-n-max
+3 --spec-draft-n-min-adaptive 1` or MTP-1 recovers.  Both main DSA layers and the MTP draft use sparse
+top-2048 attention; the O(N) cost is the **indexer**, which at decode/verify width falls back to the dense
+reference scan (r657) and is multiplied by verify width 4 on the 8 DSA layers.  Limiting the draft context to
+the last 8192 tokens (`--spec-draft-kv-window 8192` / `LLAMA_MTP_INGEST_TAIL=8192`) does not fix generation
+(42.0-42.2 vs 42.4); ingest tail only recovers prompt speed (2003 -> 2230 t/s).  Next candidate: a decode-width
+KV-parallel filtered indexer.  New prompt `prompts/prompt-261000.txt` (261,091 tok); details in
+`MEASUREMENTS.md` §31.
+
 **Post-promotion fix (§25, r657):** the r656 filtered indexer collapsed at decode width (one block per layer scanning all KV; 65K decode 19.6 t/s) and decode skipped the top-k mask; block `0012` now uses the fused indexer only at `tokens >= 64` and the dense top-k mask fallback at `n_tokens <= 8` (65K decode 64.4 t/s, 131K 57.1 t/s, plain == MTP-3, prefill logits 0.000000/100.000 % vs r656).  The campaign stays OPEN for STEP 6 leftovers + STEP 7.  **Latest historical validation (§22, r655 base):** pinned 8K text `77e8cc853f26`, production-default 8K
 `c9756d944848`, 8K/32K logits 0.000000, 32K KLD 0.000570 / 98.968 % PASS against the r646 base, MTP and
 rs-depth PASS, decode unchanged, 299K pinned compute buffer 4420.72 MiB + host 491.09 MiB and arena 17502.6

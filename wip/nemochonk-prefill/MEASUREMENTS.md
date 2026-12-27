@@ -2959,3 +2959,118 @@ run on the promoted tree.  The residual ~2 % MTP gap to the deprecated pinned ma
 lookup), not the cold-map scheduling defect; Q4_K_XL has the same profile and anchor as the MXFP4 pack for
 this class.  `~/llama.cpp` is back on `rdna-boosts` r664; the WIP commit is on the separate branch and
 `wip/nemochonk-decode` (`78b161d82`, refuted FP4-L1) remains untouched.
+
+## 31. r665 refresh, host-pool WIP validation, and deep-context decode/MTP (2026-12-27)
+
+### 31.1 Delivery refresh and WIP branch state
+
+Delivery `origin/main` advanced from `d8787639` (r664) to `806e185a` (**r665**,
+`v20-9c6a37dab-r665`, same base `9c6a37dab`, tree `0fe53d25116996fc944bab6c54f8cc39840997c0`, tip
+`f610b2f7c`; r665 integrated PR #670 in block `0016` — a restored prompt kept in the prompt cache is the last
+to be evicted — plus the delivery-campaign audit follow-ups).  The campaign branch `nemochunk-tuning` was
+rebased onto `origin/main` `806e185a` (no conflicts) and fast-forwarded locally; nothing was pushed from this
+session yet.  `~/llama.cpp` was refreshed with `scripts/fork-refresh.sh --build --yes` (no `--push`) to
+`rdna-boosts` at `f610b2f7c`, tree matches `release.json`, and rebuilt (`build-rocm`).  `~/llama.cpp` was
+returned to `rdna-boosts` at r665 and rebuilt after the WIP validation below.
+
+The §30.4 partial-repair WIP was re-cut onto r665 as branch **`wip/nemochonk-decode-r665`** at **`7a5c3201b`**
+(cherry-pick of `99b5a5cf9`; only `ggml/src/ggml-cuda/moe-expert-cache.cu`, clean because r665 did not touch
+that file).  The old `wip/nemochonk-decode-r664` (`99b5a5cf9`) and the refuted `wip/nemochonk-decode`
+(`78b161d82`) remain untouched.  Validation on r665 (WIP default, `-lme mirror`, `MOE_EXPERT_HEATMAP=load`,
+short prompt `"Write three short sentences about the ocean."`, `-n 128`, logs `wip-r665-*`):
+
+| arm | Gen t/s | text |
+|---|---:|---|
+| Q4_K_XL plain mirror (n=128) | 63.9 | `593 chars sha=6ef84c3c8334` |
+| Q4_K_XL MTP-3 mirror (n=128) | 79.1 | `593 chars sha=6ef84c3c8334` |
+| MXFP4 MTP-3 mirror (n=128) | 79.4 | `591 chars sha=bf979aeb58c4` |
+| Q4_K_XL 8K pinned anchor | 52.2 (n=20) | `110 chars sha=c9756d944848` |
+| Q4_K_XL short plain (n=512) | 64.1 | `593 chars sha=6ef84c3c8334` |
+| Q4_K_XL short MTP-3 (n=512) | 79.4 | `593 chars sha=6ef84c3c8334` |
+
+So the §30.4 WIP results reproduce on r665: short-prompt MTP-3 ~79.4-79.6 vs the r664 baseline 73.5-73.9,
+anchors unchanged.  No delivery patch, `TODO.md`, `DIAGNOSTIC.md` or `ENVIRONMENT.md` change; promotion of
+the WIP fix is still a maintainer decision.
+
+Because the downstream depth work needed a prompt that leaves room for `-n 512` inside `-c 262144`, a new
+versioned prompt `prompts/prompt-261000.txt` was added: a byte-prefix of `prompt-299008.txt` (1,143,565 B,
+**261,091 tokens** via `llama-tokenize --show-count`, sha256
+`855486c9cc1dc4cbbd3bf0dda30397d478b3b1a60e8df67c62b0441ce9aacaa8`).  With the 14-token template wrapper it
+leaves ~1,039 cells for generation inside `-c 262144`.
+
+### 31.2 Deep-context decode vs MTP-3 on Q4_K_XL (production mirror shape)
+
+All arms: Q4_K_XL two-shard main + Q8_0 MTP draft, `HIP_VISIBLE_DEVICES=0`, `MOE_EXPERT_HEATMAP=load`
+(no `ROCBLAS_USE_HIPBLASLT` pin; production default), WIP partial-repair default on, `-ngl 99 -ncmoe 40
+-lme mirror --load-mode dio -fa on -ctk q8_0 -ctv q8_0 -b 8192 -ub 8192 -c 262144`, prompt files
+`prompt-65536.txt`, `prompt-131072.txt`, `prompt-261000.txt`, `-n 512 --seed 42 --temp 0 --single-turn`,
+one fresh process per arm, sequential.  Text/hash arms had no `-lv`; logs `results/wip-r665-deep512-*`.
+
+**Steady-state (`-n 512`) Generation t/s (prompt t/s in brackets):**
+
+| depth | plain | fixed MTP-3 | MTP-1 | adaptive n-min=1 (default start) | adaptive start=3 |
+|---|---:|---:|---:|---:|---:|
+| short prompt (n=512, `-c 4096`) | 64.1 | **79.4** | — | 75.6 | 79.0 |
+| 65K (`prompt-65536`, 65,536 tok) | 56.2 [3619] | **63.2** [3329] | — | — | — |
+| 131K (`prompt-131072`, 131,072 tok) | 52.8 [3185] | 52.5 [2815] | 56.8 [2829] | **56.4** [2743] | 55.7 [2835] |
+| 262K (`prompt-261000`, 261,091 tok) | 46.3 [2286] | 42.4 [2003] | **47.6** [2045] | 47.5 [2042] | 45.7 [2011] |
+
+Every arm at a given prompt produced the same greedy text hash: short `6ef84c3c8334`, 65K
+`5113b81eb329`, 131K `09e9ab7224e3`, 262K `8e2cac08f38f` (all 512-token texts except short = 593 chars;
+note the separate `prompt-262144.txt` n=512 run was truncated by the context limit and is discarded).
+MTP commands used `-md mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf --spec-type draft-mtp` (or
+`draft-mtp-adaptive`) `--spec-draft-n-max 3 --spec-draft-p-min 0.05`; `MTP-1` sets `--spec-draft-n-max 1`;
+adaptive adds `--spec-draft-n-min-adaptive 1` (and optionally `--spec-draft-n-start 3`).
+
+**The n=64 arms were misleading and are discarded** (earlier in the session at `-n 64` the 65K/131K
+MTP-3 arms read 51.0/43.2 vs plain 51.2/48.4, and a 131K `-lv 4` run with `-n 16` read acceptance 0.444).
+With `-n 512` the 65K MTP-3 arm wins (+12.5 %) and 131K MTP-3 is flat; the 65K/131K n=64 numbers were
+startup/warm-up skewed.  The 262K loss is real and reproduces at n=512.
+
+**Draft acceptance / adaptive behavior at 131K (`-lv 4`, `-n 512`):**
+- fixed MTP-3: acceptance **0.47930** (301 accepted / 628 generated), mean len **2.43**,
+  `#calls(b,g,a)=1 210 210`, `#gen drafts=210`, `#acc drafts=150`, `#acc rate/pos=(0.714, 0.443, 0.276)`;
+- adaptive (`--spec-draft-n-max 3 --spec-draft-n-min-adaptive 1`, default start): acceptance
+  **0.62150** (266/428), mean len **2.09** — it settled on a narrower draft depth, which is why it wins
+  at depth despite lower mean tokens per round.
+
+**Draft-context window / ingest-tail arms at 262K (`-n 512`):**
+
+| arm | Prompt t/s | Gen t/s | 262K text |
+|---|---:|---:|---|
+| plain | 2286.0 | 46.3 | `8e2cac08f38f` |
+| MTP-3 (default) | 2002.8 | 42.4 | `8e2cac08f38f` |
+| MTP-3 + `--spec-draft-kv-window 8192` | 2040.3 | 42.2 | `8e2cac08f38f` |
+| MTP-3 + `LLAMA_MTP_INGEST_TAIL=8192` | 2230.4 | 42.0 | `8e2cac08f38f` |
+| MTP-3 + both (`kv-window 8192` + `INGEST_TAIL=8192`) | 2225.8 | 42.0 | `8e2cac08f38f` |
+| plain + `MOE_HOST_POOL_PARTIAL_REPAIR=0` (single arm) | 2286.6 | 47.8 | `8e2cac08f38f` |
+
+The draft-side 8192-token window/ingest tail **does not fix the generation loss** (42.0-42.2 vs 42.4); the
+ingest tail only recovers prompt speed (2003 -> 2230 t/s, by not feeding the draft the skipped 261K prompt
+prefix — its documented purpose: the draft is lossy and the target verifies every token).  The single
+kill-switch deep plain arm (47.8 vs WIP 46.3) is within fresh-process noise and does not contradict the
+short-prompt WIP gain; a deep-context k-switch repeat was not run.
+
+### 31.3 Mechanism: where the depth cost is
+
+Reading the code on the r665 tree (`src/models/nemochonk.cpp`):
+- Both the main model's DSA/MQA layers and the MTP draft block call `build_mqa()` -> `build_indexer_top_k()`
+  + `build_attn(..., top_k)`.  So **the attention itself is sparse top-2048 on both paths; the MTP draft
+  head does not run a dense O(N) attention kernel.**
+- What *is* O(N) per query row is the **indexer**: at decode/verify width (`tokens < 64`) `build_indexer_top_k`
+  takes the dense reference path `ggml_lightning_indexer` + `ggml_top_k` (r657 deliberately disabled the
+  fused filtered indexer at narrow batches because it parallelises over token rows and collapses to one
+  serial block per layer at decode width).  The target verify batch of 4 query rows therefore pays ~4x the
+  indexer/FA query work on the 8 DSA layers while its dense/matvec weight work is weight-stationary; at
+  262K that exceeds MTP-3's acceptance benefit (mean accepted length 2.43), so wide verify loses to plain
+  (and to MTP-1/adaptive, which use width 2).  The draft's own 1-layer indexer over its KV is small and was
+  ruled out by the window/ingest-tail arms above.
+- Candidate next step (not implemented): a decode-width **KV-parallel filtered indexer** (chunk the keys
+  across blocks and reduce the top-k, instead of one block per token row) would attack both plain deep
+  decode (64 -> 56 -> 53 -> 46 t/s from short to 262K) and the verify-width multiplier.  This is a STEP 6/7
+  follow-up, alongside the existing indexer `cap_cols`/radix/sample leftovers.
+- Candidate operational tuning (no delivery change): `draft-mtp-adaptive --spec-draft-n-max 3
+  --spec-draft-n-min-adaptive 1` (default start) keeps most of the short-prompt MTP gain (75.6 vs 79.4 at
+  n=512; 79.0 with `--spec-draft-n-start 3`) and recovers the deep-context loss (56.4 at 131K, 47.5 at
+  262K vs fixed MTP-3 52.5/42.4).  The server `runme` uses fixed `draft-mtp --spec-draft-n-max 3`, which
+  loses 8.4 % vs plain at 262K on this box.

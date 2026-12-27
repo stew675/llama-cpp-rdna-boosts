@@ -6,6 +6,34 @@ The directory name is historical: prefill is STEP 0-7 in `PLAN.md`, decode/FP4 a
 `MEASUREMENTS.md` before changing anything.  Do not use or reference any external engine source code; this is an
 independent implementation on the llama.cpp delivery tree.
 
+## 2026-12-27 continuation addendum 2 — r665 refresh, WIP validation, deep-context decode/MTP (§31)
+
+- **Delivery / fork state.** `origin/main` advanced to **r665** (`806e185a`, release
+  `v20-9c6a37dab-r665`, tree `0fe53d25116996fc944bab6c54f8cc39840997c0`, tip `f610b2f7c`, same base
+  `9c6a37dab`; r665 carries PR #670 in block `0016` plus the campaign audit docs).  `nemochunk-tuning` was
+  rebased onto `806e185a` (no conflicts).  `~/llama.cpp` was refreshed with `scripts/fork-refresh.sh --build
+  --yes` to `rdna-boosts` `f610b2f7c` and rebuilt; it is back on `rdna-boosts` r665 with `build-rocm` at
+  that tree.  The §30.4 WIP was re-cut onto r665 as branch **`wip/nemochonk-decode-r665`** at **`7a5c3201b`**
+  (only `moe-expert-cache.cu`; cherry-pick of `99b5a5cf9`), and reproduces the short-prompt gains on r665
+  (Q4_K_XL mirror plain 63.9 / MTP-3 79.1 n=128, 64.1 / 79.4 n=512; MXFP4 MTP-3 79.4; 8K pinned anchor
+  `110 chars sha=c9756d944848`).  Nothing promoted; maintainer decision still pending.
+- **Deep-context decode/MTP (§31.2).** On Q4_K_XL `-lme mirror -c 262144 -b/-ub 8192` at **`-n 512`**
+  (n=64 was discarded as warm-up-skewed): 65K plain 56.2 / MTP-3 **63.2**; 131K plain 52.8 / MTP-3 52.5 /
+  MTP-1 **56.8** / adaptive **56.4**; 262K plain **46.3** / MTP-3 42.4 / MTP-1 **47.6** / adaptive **47.5**
+  (all same greedy text per prompt).  Fixed `draft-mtp --spec-draft-n-max 3` loses 8.4 % vs plain at 262K;
+  MTP-1 or `draft-mtp-adaptive --spec-draft-n-max 3 --spec-draft-n-min-adaptive 1` recovers it
+  (adaptive keeps a small short-prompt cost: 75.6 vs 79.4 at n=512, 79.0 with `--spec-draft-n-start 3`).
+- **Why (§31.3).** Both main DSA layers and the MTP draft block use sparse top-2048 attention; what is
+  O(N) per query row is the **indexer**, and at decode/verify width (`tokens < 64`) it has fallen back to
+  the dense reference `ggml_lightning_indexer` + `ggml_top_k` (r657).  Verify width 4 multiplies that
+  indexer/FA query work on 8 DSA layers, exceeding MTP-3's acceptance benefit at depth.  Limiting the
+  **draft** context to 8192 (`--spec-draft-kv-window 8192`, `LLAMA_MTP_INGEST_TAIL=8192`, or both) does NOT
+  fix generation (42.0-42.2 vs 42.4 at 262K); ingest tail only restores prompt speed (2003 -> 2230 t/s).
+  Candidate follow-up: a decode-width KV-parallel filtered indexer (chunk keys across blocks, reduce top-k)
+  to attack both plain deep decode and the verify-width multiplier.  New prompt file
+  `prompts/prompt-261000.txt` (261,091 tokens, prefix of `prompt-299008.txt`, sha256 `855486c9…`) added for
+  depth arms that leave room for `-n 512` inside `-c 262144`; logs `results/wip-r665-*`.
+
 ## 2026-12-27 continuation addendum — r664 rebase, Q4_K_XL pack and the host-pool cold-map WIP (§30)
 
 - **Rebase / fork state.** `nemochunk-tuning` was rebased onto `origin/main` `d8787639` (r664, delivery
@@ -205,30 +233,32 @@ Profile: `~/.cache/rdna-boosts/nemochonk-prefill/profiles/32k-prod-step22-convfr
 
 ## Continuation prompt for a fresh session
 
-> Continue the NemoChonk prefill campaign in `~/llama-cpp-rdna-boosts` (campaign directory
-> `wip/nemochonk-prefill/`, delivery `main` at `f046b583`, release `v20-9c6a37dab-r656`).
-> Read first: `wip/nemochonk-prefill/README.md`, `wip/nemochonk-prefill/PLAN.md`,
-> `wip/nemochonk-prefill/HANDOVER.md`, `wip/nemochonk-prefill/FP4-LEADS.md`, and `MEASUREMENTS.md` §21-§24
-> (then the earlier sections as needed).
-> The promoted subset (STEP 1-3, STEP 4/4b, STEP 5 bits 0+2, STEP 6 bits 0-12, derived kq mask) is default ON
-> in delivery blocks `0000`/`0004`/`0005`/`0006`/`0007`/`0010`/`0012`/`0016` with named `FEATURE=0` kill
-> switches (`DIAGNOSTIC.md`/`ENVIRONMENT.md` §70, `scripts/numeric-defaults.tsv` rows `r656-nemochonk-*`);
-> refuted STEP 4 bits 2/3 and STEP 5 bit 1 are excluded.  The campaign directory now holds the documentation,
-> evidence (`results/`), prompts and tools for the remaining work; the old WIP patch backups are in git history
-> (`5402d8124`/`24202254`), not on disk.
+> Continue the NemoChonk prefill + decode campaign in `~/llama-cpp-rdna-boosts` (campaign directory
+> `wip/nemochonk-prefill/`, campaign branch `nemochunk-tuning`, delivery `origin/main` at r665 `806e185a`,
+> release `v20-9c6a37dab-r665`).
+> Read first: `wip/nemochonk-prefill/README.md`, `wip/nemochonk-prefill/HANDOVER.md` (top addenda 2 and 1),
+> `MEASUREMENTS.md` §31, §30, §27-§29, and (as needed) §21-§24; `PLAN.md`; `FP4-LEADS.md`.
+> `~/llama.cpp` is on delivery `rdna-boosts` at r665 (`f610b2f7c`, tree `0fe53d25…`) with `build-rocm` built
+> there.  WIP host-pool partial-repair branch `wip/nemochonk-decode-r665` (`7a5c3201b`, from `99b5a5cf9`) is
+> unpromoted and needs the maintainer's decision (short-prompt Q4_K_XL mirror plain 64.1 / MTP-3 79.4 at
+> n=512, anchors preserved; potential block `0008`+`0012` amendment).  `wip/nemochonk-decode` (`78b161d82`,
+> refuted FP4-L1) must not be applied.
 >
-> Remaining work: STEP 6 leftovers and STEP 7 (see `HANDOVER.md` / `PLAN.md` / `MEASUREMENTS.md` §21-§22),
-> plus the new FP4/decode leads in `FP4-LEADS.md` (`FP4-L1`..`FP4-L6`; start with the baseline census and
-> `FP4-L1` MXFP4 in `MOE_CPU_MISS_POOL`):
-> re-assess the biggest fish on the **shipping default** using
-> `profiles/32k-prod-step22-convfront-s8191-r655/` (7164 ms kernel; paired base `7362 ms`), then attack the top
-> item(s) measurement-first (candidates: indexer cap_cols/radix/sample, ffn_act F32 store elision, MoE output
-> add `k_bin_bcast` folded into the latent-up GEMM epilogue, routed MXFP4/dense, attention, hc norm; STEP 7
-> residency/prefetch/deep-context tuning and the final gate ladder).  Do not redo the refuted items listed in
-> `HANDOVER.md`.  Keep the pinned arm for determinism oracles; honour the anchors in `HANDOVER.md` (pinned 8K
-> `77e8cc853f26`, production 8K `c9756d944848`, 8K/32K logits 0.000000, 32K KLD 0.000570 / 98.968 % PASS, MTP,
-> rs-depth, 299K reserve/arena floor, non-vacuity censuses).
+> Established in §31: deep-context decode/MTP at `-n 512` on Q4_K_XL `-lme mirror -c 262144` reads 65K plain
+> 56.2 / MTP-3 63.2, 131K plain 52.8 / MTP-3 52.5 / MTP-1 56.8 / adaptive 56.4, 262K plain 46.3 / MTP-3 42.4
+> / MTP-1 47.6 / adaptive 47.5 t/s, same greedy text per prompt.  Fixed `draft-mtp --spec-draft-n-max 3` loses
+> 8.4 % at 262K; `draft-mtp-adaptive --spec-draft-n-max 3 --spec-draft-n-min-adaptive 1` recovers it at a
+> small short-prompt cost.  The O(N) depth cost is the decode-width **indexer** (dense reference fallback at
+> `tokens < 64`), multiplied by verify width 4 on 8 DSA layers; limiting the draft context to 8192 does not fix
+> generation (only ingest tail improves prompt speed).  Do not measure depth with `-n 64` (warm-up skewed).
 >
-> Work on a fresh `~/llama.cpp` branch; never push `~/llama.cpp` upstream.  Record commands/results in a new
-> dated section of `MEASUREMENTS.md`; report findings/open questions before any delivery-affecting change; do
-> not add/modify delivery `patches/` or `TODO.md` without maintainer approval.
+> Remaining work: STEP 6 leftovers (now including a decode-width KV-parallel filtered indexer candidate),
+> STEP 7 residency/deep-context tuning/final gate ladder, and the maintainer decision on the host-pool WIP.
+> `FP4-L1` is refuted; `FP4-L2/L3` only if expert overlap justifies it.  Do not redo the refuted items in
+> `HANDOVER.md`.  Honour anchors (pinned 8K `77e8cc853f26`, production 8K `c9756d944848`, Q4_K_XL/MXFP4 short
+> text hashes, 8K/32K logits 0.000000, 32K KLD 0.000570 / 98.968 % PASS, MTP plain == draft-mtp, rs-depth,
+> 299K reserve/arena floor, non-vacuity censuses).
+>
+> Work on a separate `~/llama.cpp` branch; never push `~/llama.cpp` upstream.  Record commands/results in a
+> new dated section of `MEASUREMENTS.md`; report findings/open questions before any delivery-affecting change;
+> do not add/modify delivery `patches/` or `TODO.md` without maintainer approval.
