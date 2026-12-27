@@ -16,6 +16,27 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261227.021 (r667) -- release actions: release v20-9c6a37dab-r667 tagged/pushed, fork `rdna-boosts` refreshed, cross-arch builds/coherence; containers building (r666 superseded)
+
+**Release actions.**  Integration commit `9c25d42c9b24b23b01808a1b365fd4a54447f954` on `main` tagged annotated
+**`v20-9c6a37dab-r667`** (tag object `082ee5ee6b5a1a6cdccda2a6ea391c4e338c20ab`) and pushed to `origin`.
+`scripts/fork-refresh.sh --push --yes`: strict 21/21 apply at base `9c6a37dab`, tree
+`f4411e9b838023282f743e9da56e413d63f24a4a` match, applied tip `65e5a193c` == `release.json.tip`; force-with-lease
+push to `git@github.com:stew675/llama.cpp.git` (`rdna-boosts` `fc82bdb10 -> 65e5a193c`).
+
+**Cross-arch validation (r667 tree, remote boxes).**  `fingon` (gfx1100): delivery `origin/main` pulled, `fork-refresh
+--build` strict 21/21 apply at `9c6a37dab`, tree `f4411e9b...` match, whole-set build rc 0; coherence Qwen3.5-9B Q8_0
+`116 chars sha=0fcee4c7c9cb`.  `halo` (gfx1151): same apply/tree match, whole-set build rc 0; coherence 9B
+`116 chars sha=0fcee4c7c9cb`, 4B Q8_0 `111 chars sha=7e6229b260f6`.  Both match the previously recorded anchors.
+
+**Containers (owed).**  The off-host `radiance` watcher was still building the r666 images when the r667 tag was
+pushed: its log records `v20-9c6a37dab-r667 superseded v20-9c6a37dab-r666 during the build; aborting` (r666 build was
+at 94 %, aborted and not counted as a failure), so **r666 never published release-tagged images** (its tag exists;
+`--verify-only` for r666 would report the r666 per-tag tags missing -- the moving tags still carry sha256 `7179c5025540`
+from the previous published release).  The watcher picks up r667 on its next 10-minute tick; `scripts/build-containers.sh
+--verify-only` at tag time reports `3 missing, 0 stale, 0 module-coverage, 0 unverifiable, 3/6 present` for `v20-9c6a37dab-r667`.
+Re-run `--verify-only` after the worker reports the r667 push.
+
 ## 261227.020 (r667) -- NemoChonk decode-width fused lightning indexer + `kv_rows` sparse decode attention (`0010` + `0012`), and the covering host-pool partial repair (`0008` + `0012`); release v20-9c6a37dab-r667 prepared
 
 **Scope.**  Two validated `wip/nemochonk-prefill/` promotions folded into existing blocks (no block added, renumbered or
