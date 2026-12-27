@@ -16,6 +16,28 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261227.019 (r666) -- release actions: release v20-9c6a37dab-r666 tagged/pushed at `origin/main`, fork `rdna-boosts` refreshed; containers owed
+
+**Release actions.**  Annotated tag **`v20-9c6a37dab-r666`** (tag object `9f7f0719c427e77811e4ecd0c14dd7ce62e6a386`) on
+`origin/main` **`9e96e1bd`** (the maintainer's decision: the tag sits at `origin/main`, not the earlier `4869e398`
+release commit, so the non-delivery `wip/` audit follow-up commit is carried) and pushed to `origin`.
+`scripts/fork-refresh.sh --gates --push --yes`: strict 21/21 apply at base `9c6a37dab`, tree
+`576beb2e6702cc0319e239996ce0a6bc8eeb6e52` match, applied tip `fc82bdb10` == `release.json.tip`; force-with-lease
+push to `git@github.com:stew675/llama.cpp.git` (`rdna-boosts` `f610b2f7c -> fc82bdb10`).  `--gates`: shared-library
+symbol check 16/16; coherence 4B `111 chars sha=7e6229b260f6`; `gate-prefill-logits.sh` default arm mean KLD
+0.000017 / same-top-p 99.922 % against the ROCm 10.2 base (GPU journal clean).  `scripts/validate-set.sh` re-run
+PASS (strict 21/21, tree `576beb2e...`, rung 0, numeric register 63 rows).  Gate-evidence rows for tree
+`576beb2e6702cc0319e239996ce0a6bc8eeb6e52`: `check-shlib-symbols`, `coherence`, `gate-prefill-logits` PASS
+(recorded this session); the r666 preparation entry 261227.017's `gate-host-pool.sh` 64/64,
+`gate-host-read-transport.sh` 33/33 and whole-set `all` build rc 0 stand as the recorded evidence for that tree
+(not re-run here; the ledger carries no rows for the earlier r665 tree either).
+
+**Containers (owed).**  `scripts/build-containers.sh --verify-only` at release time: `3 missing, 0 stale, 0
+module-coverage, 0 unverifiable, 3/6 present` for `v20-9c6a37dab-r666` (present `full-rocm-10.2`,
+`full-rocm-10.2-9c6a37dab`, `rocm-10.2`, `latest` all at sha256 `7179c5025540`; missing
+`full-rocm-10.2-v20-9c6a37dab-r666`, `rocm-10.2-v20-9c6a37dab-r666` and the module grade).  The off-host
+`radiance` worker publishes them from the tag; re-run `--verify-only` after it reports.
+
 ## 261227.018 -- `wip/bench-56gb/` wrapped up and archived; ballast utilities moved to `utilities/ballast/`; r666 cgroup-rig and 93 GiB control results recorded
 
 **Scope.**  Docs, utilities and one tooling gate-script path update only.  No delivery patch artifact changed
