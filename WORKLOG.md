@@ -16,6 +16,27 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261227.008 (r662) -- release actions: release v20-9c6a37dab-r662 tagged/pushed, fork rdna-boosts confirmed; container publish owed
+
+**Release actions.**  Integration commit `a63d39834aa7a3dad545c347199c2fa889f00764` on `main` tagged
+annotated **`v20-9c6a37dab-r662`** (tag object `21927968d7dac551acdfbe564b604fa752122c9c`) and pushed
+to `origin main` + tag (`git ls-remote origin refs/heads/main refs/tags/v20-9c6a37dab-r662` ->
+`a63d3983` / `21927968`).  `scripts/fork-refresh.sh --push --yes`: strict 21/21 apply at base
+`9c6a37dab`, tree `d43af4a86194377214d2a031c43d3793df15eb6e` match, applied tip `c0df3ced6` ==
+`release.json.tip`; force-with-lease push to `git@github.com:stew675/llama.cpp.git` (`rdna-boosts`
+already at `c0df3ced6`, everything up-to-date); `gh api repos/stew675/llama.cpp/branches/rdna-boosts`
+confirms sha `c0df3ced62c9164c6571fd169e9d494b7ed10131`.  `~/llama.cpp` left on branch `rdna-boosts` at
+`c0df3ced6` (tree `d43af4a8...`) with `build-rocm` built at that tree; gfx1100 (`fingon`) and gfx1151
+(`halo`) carry the same tree/build from r661.  No patch artifact changed (release carries the TODO #501
+validation records and permanent opt-in decision, `release.json` release string only).
+
+**Containers (owed).**  `scripts/build-containers.sh --verify-only` immediately after the tag reported
+`3 missing, 0 stale, 0 module-coverage, 0 unverifiable, 3/6 present` for `v20-9c6a37dab-r662` (present
+`full-rocm-10.2` / `full-rocm-10.2-9c6a37dab` / `rocm-10.2` / `latest` at sha `b0e26970ddc2`; missing
+`full-rocm-10.2-v20-9c6a37dab-r662`, `rocm-10.2-v20-9c6a37dab-r662` and module coverage of the
+release-tagged full image); the off-host `radiance` worker (`scripts/container-watch.sh`) builds and
+pushes them from the tag.  Re-run `--verify-only` after the worker reports.
+
 ## 261227.007 (r662) -- TODO #501 retired: CPU-miss MoE pool Linux validation complete; stays opt-in default OFF; release v20-9c6a37dab-r662 prepared
 
 **Decision.**  The maintainer's decision, 2026-12-27: the CPU-miss MoE expert pool (`MOE_CPU_MISS_POOL`,
