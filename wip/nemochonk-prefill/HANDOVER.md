@@ -33,8 +33,10 @@ independent implementation on the llama.cpp delivery tree.
   short-prompt MXFP4 plain 61.0 -> 62.5, MTP-3 73.5 -> 79.6 (+8.3 %); Q4_K_XL plain 62.6 -> 64.0, MTP-3
   73.9 -> 79.5 (+7.6 %); kill switch =0 reproduces 73.5; short and 8K pinned text anchors unchanged; `-lv 4`
   census `submirror_hits=624 submirror_repairs=1896 fallbacks=0`.  Residual ~2 % vs pinned (79.6 vs 81.3) is the
-  pool fill path itself.  **Not promoted** — needs maintainer review; candidate is block `0012`
-  (`moe-expert-cache.cu`, exact class), with the new `MOE_HOST_POOL_PARTIAL_REPAIR` diagnostic row and the
+  pool fill path itself.  **Not promoted** — needs maintainer review; candidate spans blocks `0008`
+  (`devremap_partial_repair_locked` / `devremap_submirror_job_locked`, beside r643's partial-pinned predicate)
+  and `0012` (`devremap_prep_locked`'s map construction), exact class, with the new
+  `MOE_HOST_POOL_PARTIAL_REPAIR` diagnostic row and the
   `gate-prefill-logits.sh` + pool/multi-device gates on the promoted tree.
 - **Do not apply** `wip/nemochonk-decode` (`78b161d82`, refuted FP4-L1) — the new WIP branch is separate.
 - Result logs: `results/baseline-q4kxl-*`, `results/tune-{MXFP4,Q4KXL}-*`, `results/wip2-*`, `results/wip3-*`;

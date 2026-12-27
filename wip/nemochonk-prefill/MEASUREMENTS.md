@@ -2949,7 +2949,9 @@ submirror_repairs=1896 submirror_fallbacks=0 (hit=24.76 %, sync_free=100.00 %, t
 
 **Status / next.**  WIP only — no delivery patch, `INVARIANTS.md`, `TODO.md`, `DIAGNOSTIC.md` or `ENVIRONMENT.md`
 change, and nothing proposed for a block without maintainer review.  When promoted this is a line-ownership
-change in block `0012` (`moe-expert-cache.cu`, alongside the existing issue #653 partial-pinned repair), with a
+change across blocks `0008` (`devremap_partial_repair_locked()` / `devremap_submirror_job_locked()`, beside the
+r643 partial-pinned predicate) and `0012` (`devremap_prep_locked`'s map construction and the sibling batching),
+with a
 documented `MOE_HOST_POOL_PARTIAL_REPAIR=0` kill switch and an `exact`-class note (same bytes; text identity
 proven above; no arithmetic change); `gate-prefill-logits.sh` + the broader pool/multi-device gates should be
 run on the promoted tree.  The residual ~2 % MTP gap to the deprecated pinned master (79.6 vs 81.3 MXFP4;
