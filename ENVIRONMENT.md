@@ -1856,3 +1856,11 @@ top-k attention + filtered indexer path is classified as a `family-switch` in
 `exact` rows.  No end-user option or CLI flag was added; the old campaign WIP bitmask names
 (`LLAMA_NEMOCHONK_SPARSE_TOPK`, `LLAMA_NEMOCHONK_INDEXER_TOPK`, `LLAMA_NEMOCHONK_STEP5`,
 `LLAMA_NEMOCHONK_STEP6`, `LLAMA_NEMOCHONK_MXFP4_EXPERT`) are retired and no longer read by the delivery tree.
+
+## 71. (pointer) NemoChonk decode-width indexer + sparse attention and the covering host-pool partial repair — kill switches, not end-user variables
+
+The three default-on mechanisms promoted in `v20-9c6a37dab-r667` (`MOE_HOST_POOL_PARTIAL_REPAIR`,
+`LLAMA_NEMOCHONK_DECODE_INDEXER`, `LLAMA_NEMOCHONK_DECODE_SPARSE`) are kill switches and diagnostics, catalogued in
+[`DIAGNOSTIC.md`](DIAGNOSTIC.md) §71.  No end-user option, tuning value or CLI flag was added; every variable is ON
+when unset and `0` restores the pre-r667 path (`exact` rows `r667-host-pool-partial-repair`,
+`r667-nemochonk-decode-indexer`; `family-switch` row `r667-nemochonk-decode-sparse`, `GREEDY-PURITY.md` §133).

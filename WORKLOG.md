@@ -16,6 +16,56 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261227.020 (r667) -- NemoChonk decode-width fused lightning indexer + `kv_rows` sparse decode attention (`0010` + `0012`), and the covering host-pool partial repair (`0008` + `0012`); release v20-9c6a37dab-r667 prepared
+
+**Scope.**  Two validated `wip/nemochonk-prefill/` promotions folded into existing blocks (no block added, renumbered or
+removed; no CLI option, no `#define`, no new `TODO` item).  Both default ON with named kill switches; numeric rows:
+`r667-host-pool-partial-repair` (`exact`), `r667-nemochonk-decode-indexer` (`exact`), `r667-nemochonk-decode-sparse`
+(`family-switch`, `GREEDY-PURITY.md` §133).  `CONTRIBUTORS.md` unchanged (maintainer's own campaign work).
+
+**A. Covering host-pool partial repair (`0008` + `0012`, `MOE_HOST_POOL_PARTIAL_REPAIR` default 1).**
+`devremap_pinned_partial_repair_locked()` generalises to `devremap_partial_repair_locked(t)` (pinned partial masters
+unchanged; a covering host pool `-lme mirror` / `--host-experts pool` with device arena `slots < n_experts` joins it,
+gated by the new kill switch, `=0` restores the pre-r667 async cold map), `devremap_submirror_job_locked()` /
+`devremap_ok_locked()` call it (block `0008`), and `devremap_prep_locked()` stops seeding a cold-capable partial
+table's map with the covering pool's cold ids (non-resident entries stay `-1`; block `0012`).  Placement path only
+(same expert bytes), decode/verify-width only (sub-mirror pairs <= 256).  Measured: NemoChonk UD-Q4_K_XL `-lme mirror`
+short prompt MTP-3 **79.3** vs 73.4 t/s with `=0` (plain 63.9 vs 62.6; MXFP4 MTP-3 79.5); 8K anchor
+`110 chars sha=c9756d944848`; `gate-prefill-logits.sh --record --ab "MOE_HOST_POOL_PARTIAL_REPAIR=0" --family-switch`
+on NemoChonk Q8_K_XL `-ncmoe 40 -lme mirror` `--ctx 8192 --chunks 1 --ub 8192 --control-ub 4096`: base PPL 6.5231,
+control PPL 6.5277, candidate **-0.000000 / 100.000 %**.
+
+**B. Decode-width fused lightning indexer + sparse attention (`0010` + `0012`, `LLAMA_NEMOCHONK_DECODE_INDEXER` and
+`LLAMA_NEMOCHONK_DECODE_SPARSE`, both default 1).**  Block `0010`: `LI_TOPK_DECODE_MAX_TOKENS 7` and the decode-width
+warp-cooperative kernels (`li_topk_decode_{sample,filter,merge,select,sort_invalid}_kernel`), `li_topk_launch_typed()`
+selecting the path at `n_batch <= 7`; the CPU reference in `ggml-cpu/ops.cpp` now emits ascending key order at
+`q->ne[2] <= 7` (F1 review finding: the graph skips the rows argsort on the ascending-row contract, so every backend
+must honour it); the forced-fallback decode arm marks `row_flag` non-VALID; the indexer census skips its host-side
+sync under graph capture (`ctx.capturing`).  Block `0012`: `llama_nemochonk_decode_indexer_enabled()` widens
+`indexer_filtered_ok` to `tokens <= 7`; `build_attn()` routes `n_tokens <= 8` through the existing `kv_rows` +
+compact-mask sparse form (skipping the 2048-element argsort when the fused select already emitted ascending rows).
+Exactness/non-vacuity: decode-width ub=1 point `gate-prefill-logits.sh --record --ab "LLAMA_NEMOCHONK_DECODE_INDEXER=0"`
+(`--ctx 4096 --chunks 1 --ub 1`, 4096 scored tokens, `n_kv` past `top_k=2048`): base PPL 7.2137, **0.000000 / 100.000 %**;
+same point with `--ab "LLAMA_NEMOCHONK_DECODE_SPARSE=0"`: base PPL 7.2156, **0.000509 / 98.876 %** (inside 0.005 / 98.0 %;
+no same-kernel ubatch control exists at ub=1, recorded beside prefill row `r656-nemochonk-sparse-attn`); 131K `n=512`
+pinned plain default == noindexer `efaa7f631349`, nospares == bothoff `09e9ab7224e3` (!= default: near-tie family
+flip; MTP-3 default == noindexer `f493353e8e60`); 131K `n=64` anchor `271c568b23d5`, 8K `c9756d944848` /
+`77e8cc853f26`, short `6ef84c3c8334` / `bf979aeb58c4` all preserved; op oracle decode cases (`n_tokens` 1/4/8) ALL PASS.
+Performance (pinned, `-n 512`, Q4_K_XL): 131K plain 57.2 vs 51.8 t/s (sparse on/off), MTP-3 63.4 vs 52.3 t/s.
+
+**Gates and records.**  `scripts/validate-set.sh` PASS (strict 21/21, tree
+`f4411e9b838023282f743e9da56e413d63f24a4a`, derived tip `65e5a193c`, whitespace OK, closure 17 within ratchet 32, rung 0
+unexplained / 0 new, hub churn 0, credit 0 debt, numeric register 66 rows); `gate-moe-devremap-partial.sh` (gate 88,
+new `pool-*` arms) PASS 25 checks (`submirror_repairs=441`, `=0` no sub-mirror line, one hash `16c01822b96f`);
+`gate-nemochonk-decode.sh` (gate 91, new) PASS 23 checks; `gate-host-pool.sh` PASS (13 arms, one hash `8c39335bbceb`);
+`gate-moe-residency-repro.sh` PASS (8 runs one text `86b796d314e3`); canonical `gate-prefill-logits.sh` PASS
+(0.000017 / 99.922 %); `check-shlib-symbols.sh` 16/16; `test-recurrent-state-depth` PASS (Qwen3.5-4B-Q8_0, total
+failures 0); coherence 4B `7e6229b260f6`; evidence rows recorded for tree `f4411e9b...`.  Cross-arch builds/coherence
+recorded in the release-actions entry.  Records: `patches/README.md` (0008/0010/0012), `DIAGNOSTIC.md` / `ENVIRONMENT.md`
+§71, `scripts/numeric-defaults.tsv`, `INVARIANTS.md` r667, `GREEDY-PURITY.md` §133,
+`benchmarks/2026-12-27-nemochonk-decode-promotion.md` + `benchmarks/README.md`, `scripts/README.md` gate rows,
+`wip/nemochonk-prefill/tools/indexer-topk-oracle.cpp` decode cases.
+
 ## 261227.019 (r666) -- release actions: release v20-9c6a37dab-r666 tagged/pushed at `origin/main`, fork `rdna-boosts` refreshed; containers owed
 
 **Release actions.**  Annotated tag **`v20-9c6a37dab-r666`** (tag object `9f7f0719c427e77811e4ecd0c14dd7ce62e6a386`) on

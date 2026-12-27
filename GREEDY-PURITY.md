@@ -4387,3 +4387,39 @@ Record: `WORKLOG.md` 261226.024; `benchmarks/2026-12-26-nemochonk-prefill-promot
 `scripts/numeric-defaults.tsv` row `r656-nemochonk-sparse-attn` + 17 exact rows;
 `wip/nemochonk-prefill/results/step23-promote-familyswitch-8k.log`,
 `step23-promote-kld-32768-gate.log`; `patches/README.md` 261226.024; `DIAGNOSTIC.md` §70.
+
+## 133 (r667, release r667, blocks `0010` + `0012`) — the NemoChonk decode/verify-width sparse top-k attention is a kernel-family switch; the fused decode indexer and the covering host-pool partial repair are exact
+
+**Claim.**  At `n_tokens <= 8` the NemoChonk DSA/MQA layers now attend with the `kv_rows` + compact-mask sparse form
+over the `top_k` selected cells (`flash_attn_ext_vec`) instead of the r657 dense top-k mask + dense attention over
+the whole KV cache (`flash_attn_tile`).  The two forms do not share a reduction order (and the selected-cell set is
+the same top-`top_k` keys, but the masked dense kernel reduces every KV cell while the sparse kernel reduces the
+selected rows), so the change is a **family switch** in the §46 sense, not a bit-identical path.  The two other
+mechanisms promoted with it are exact: the decode-width fused lightning indexer (`LLAMA_NEMOCHONK_DECODE_INDEXER=0`
+restores the dense reference at `tokens <= 7`; the op oracle and a decode-width KLD point agree bit for bit) and the
+covering host-pool partial repair (`MOE_HOST_POOL_PARTIAL_REPAIR=0` restores the pre-r667 async cold map; a placement
+path change over the same expert bytes).
+
+**Rule.**  The decode-width sparse arm is an opt-out (`LLAMA_NEMOCHONK_DECODE_SPARSE=0`) default ON with a
+`family-switch` register row and this record; a near-tie greedy text difference is permitted and is not a purity
+regression, while the op-level indexer oracle, the pinned 8K / 131K `n=64` anchors and the absolute prefill-logit
+limits remain the hard checks.  Prefill width (`n_tokens > 8`) keeps the r656 sparse-direct family row
+(`§132`, `r656-nemochonk-sparse-attn`); no other mechanism moves.
+
+**Numbers.**  Decode-width numeric point (`gate-prefill-logits.sh --record --ab "LLAMA_NEMOCHONK_DECODE_SPARSE=0"`,
+NemoChonk Q8_K_XL `-ncmoe 40 -lme mirror`, `--kv q8_0 --ctx 4096 --chunks 1 --ub 1`, 4096 scored tokens, `n_kv` grows
+past `top_k = 2048` so the `n_tokens <= 8` branch is reached): base PPL **7.2156**, candidate mean KLD **0.000509** /
+same-top-p **98.876 %** -- inside the absolute 0.005 / 98.0 % limits.  There is no §46 same-kernel ubatch control at
+`ub = 1` (every ubatch is one token), so the point is recorded against the absolute limits beside the prefill family
+row (`r656-nemochonk-sparse-attn`: 0.000589 / 98.852 %, control 0.000558 / 98.999 %).  The same point with
+`LLAMA_NEMOCHONK_DECODE_INDEXER=0` reads **0.000000 / 100.000 %** (base PPL 7.2137) -- the exact leg.  Greedy text:
+131K `-n 512` pinned default `efaa7f631349` vs nospares `09e9ab7224e3` (nospares == bothoff; the near-tie flip), the
+131K `n=64` pinned anchor `271c568b23d5` identical across all four arms, short prompt `6ef84c3c8334` identical, 8K
+anchors `c9756d944848` / `77e8cc853f26` unchanged.  Throughput (Q4_K_XL `-lme mirror -b/-ub 8192 -c 262144`,
+pinned): 131K `-n 512` plain 57.2 vs 51.8 t/s (sparse on vs off), MTP-3 63.4 vs 52.3 t/s.
+
+**Record.**  `scripts/numeric-defaults.tsv` rows `r667-nemochonk-decode-sparse`,
+`r667-nemochonk-decode-indexer`, `r667-host-pool-partial-repair`; `INVARIANTS.md` r667; `DIAGNOSTIC.md` / `ENVIRONMENT.md`
+§71; `benchmarks/2026-12-27-nemochonk-decode-promotion.md`; `wip/nemochonk-prefill/MEASUREMENTS.md` §30-§32;
+`WORKLOG.md` 261227.020; gates `scripts/gate-nemochonk-decode.sh` (91) and `scripts/gate-moe-devremap-partial.sh` (88,
+`pool-*` arms).

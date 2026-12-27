@@ -1,4 +1,4 @@
-From 1f11660d1071253435aa759fad43f6d06f5cea6c Mon Sep 17 00:00:00 2001
+From 321a0cb964d6995f92f6db419ccbf8b357688fb7 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:51 -0600
 Subject: [PATCH 10/20] rdna-boosts: block 0010: the qwen4exp hyper-connection
@@ -94,7 +94,7 @@ Co-authored-by: yikuaier <445078388@qq.com>
  ggml/cmake/common.cmake                       |    6 +-
  ggml/src/ggml-backend-meta.cpp                |    1 +
  ggml/src/ggml-cpu/ggml-cpu.c                  |   11 +
- ggml/src/ggml-cpu/ops.cpp                     |  291 ++
+ ggml/src/ggml-cpu/ops.cpp                     |  297 ++
  ggml/src/ggml-cpu/ops.h                       |    2 +
  ggml/src/ggml-cuda/CMakeLists.txt             |    1 +
  ggml/src/ggml-cuda/dsv4-hc.cu                 |   81 +
@@ -110,7 +110,7 @@ Co-authored-by: yikuaier <445078388@qq.com>
  ggml/src/ggml-cuda/indexer-score.cuh          |   16 +
  ggml/src/ggml-cuda/indexer-topk.cu            | 1251 +++++++
  ggml/src/ggml-cuda/indexer-topk.cuh           |    6 +
- ggml/src/ggml-cuda/lightning-indexer-topk.cu  | 1294 +++++++
+ ggml/src/ggml-cuda/lightning-indexer-topk.cu  | 1920 ++++++++++
  ggml/src/ggml-cuda/lightning-indexer-topk.cuh |    7 +
  ggml/src/ggml-cuda/lightning-indexer.cu       |  192 +-
  ggml/src/ggml-cuda/mm.cuh                     |    2 +
@@ -122,7 +122,7 @@ Co-authored-by: yikuaier <445078388@qq.com>
  src/models/nemochonk.cpp                      |    5 +
  src/models/qwen4exp.cpp                       |  198 ++
  tools/llama-bench/llama-bench.cpp             |    4 +
- 31 files changed, 8690 insertions(+), 65 deletions(-)
+ 31 files changed, 9322 insertions(+), 65 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/lightning-indexer-topk.cu
  create mode 100644 ggml/src/ggml-cuda/lightning-indexer-topk.cuh
 
@@ -210,7 +210,7 @@ index b97395243..933d0e422 100644
                          // temp buffer for dequantizing lightning indexer keys
                          const int64_t ne10 = node->src[1]->ne[0];
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
-index e9851e7ce..8f8f5d597 100644
+index e9851e7ce..c615ef20c 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
 +++ b/ggml/src/ggml-cpu/ops.cpp
 @@ -12,10 +12,12 @@
@@ -238,7 +238,7 @@ index e9851e7ce..8f8f5d597 100644
          if (data[a] == data[b]) {
              return a < b;
          }
-@@ -13260,6 +13267,121 @@ void ggml_compute_forward_lightning_indexer(
+@@ -13260,6 +13267,127 @@ void ggml_compute_forward_lightning_indexer(
  // Exact reference for the fused filtered indexer + top-k op.  The GPU path avoids the full score
  // matrix; this CPU fallback computes one row at a time and selects the top-k with the same tie
  // rule as ggml_top_k (ties at the threshold pick the lowest column).
@@ -340,6 +340,12 @@ index e9851e7ce..8f8f5d597 100644
 +            return a < b;
 +        };
 +        std::partial_sort(idx, idx + top_k, idx + n_kv, cmp);
++        // Decode-width contract (matches the GPU decode path): at n_batch <= 7 the fused op
++        // emits the selected key indices in ascending order, which the NemoChonk graph relies
++        // on to skip the per-token kv_rows argsort.  Prefill widths keep the score order.
++        if (q->ne[2] <= 7) {
++            std::sort(idx, idx + top_k);
++        }
 +        int * dst_row = (int *) ((char *) dst->data + (size_t)t*dst->nb[1] + (size_t)s*dst->nb[3]);
 +        for (int64_t j = 0; j < top_k; ++j) {
 +            dst_row[j] = idx[j];
@@ -360,7 +366,7 @@ index e9851e7ce..8f8f5d597 100644
  static void ggml_compute_forward_hc_mix_f32(
          const ggml_compute_params * params,
          ggml_tensor * dst) {
-@@ -13275,6 +13397,7 @@ static void ggml_compute_forward_hc_mix_f32(
+@@ -13275,6 +13403,7 @@ static void ggml_compute_forward_hc_mix_f32(
      GGML_ASSERT(w_norm->type   == GGML_TYPE_F32);
      GGML_ASSERT(w_down->type   == GGML_TYPE_Q8_0 || w_down->type == GGML_TYPE_BF16);
      // a Q8_0 down may come with a Q6_K up (the CUDA mixer takes it too; all backends must be able to run the op)
@@ -368,7 +374,7 @@ index e9851e7ce..8f8f5d597 100644
      GGML_ASSERT(w_inject == nullptr || (w_down->type == GGML_TYPE_BF16
                                          ? w_inject->type == GGML_TYPE_BF16
                                          : (w_inject->type == GGML_TYPE_F32 || w_inject->type == GGML_TYPE_Q8_0)));
-@@ -13367,6 +13490,7 @@ static void ggml_compute_forward_hc_mix_f32(
+@@ -13367,6 +13496,7 @@ static void ggml_compute_forward_hc_mix_f32(
          }
  
          // gate = sigmoid(w_up^T lo)
@@ -376,7 +382,7 @@ index e9851e7ce..8f8f5d597 100644
              const ggml_bf16_t * wu = (const ggml_bf16_t *) w_up->data;
              for (int64_t r = 0; r < hc_dim; ++r) {
                  const ggml_bf16_t * wu_r = wu + (int64_t) r*hc_lr;
-@@ -13376,6 +13500,25 @@ static void ggml_compute_forward_hc_mix_f32(
+@@ -13376,6 +13506,25 @@ static void ggml_compute_forward_hc_mix_f32(
                  }
                  gate[r] = 1.0f / (1.0f + expf(-sum));
              }
@@ -402,7 +408,7 @@ index e9851e7ce..8f8f5d597 100644
              const block_q8_0 * wu = (const block_q8_0 *) w_up->data;
              for (int64_t r = 0; r < hc_dim; ++r) {
                  const block_q8_0 * wu_r = wu + r*(hc_lr/QK8_0);
-@@ -13392,6 +13535,7 @@ static void ggml_compute_forward_hc_mix_f32(
+@@ -13392,6 +13541,7 @@ static void ggml_compute_forward_hc_mix_f32(
                  }
                  gate[r] = 1.0f / (1.0f + expf(-sum));
              }
@@ -410,7 +416,7 @@ index e9851e7ce..8f8f5d597 100644
  
          // collapse the gated streams to the mean into the dst head
          for (int64_t j = 0; j < n_embd; ++j) {
-@@ -13660,3 +13804,150 @@ void ggml_compute_forward_indexer_topk(
+@@ -13660,3 +13810,150 @@ void ggml_compute_forward_indexer_topk(
  //   get_rows(K, blk_cells) -> mean over r -> rms_norm(eps) * W -> IMROPE(blk_pos)
  // into rows [from_s, lim_s) of dst (a view of the per-layer F32 pool), leaving
  // rows outside [from_s, lim_s) untouched.
@@ -7528,10 +7534,10 @@ index c0c1c2ed0..67e3bda11 100644
  bool ggml_cuda_indexer_top_k_supported(int device, const ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cuda/lightning-indexer-topk.cu b/ggml/src/ggml-cuda/lightning-indexer-topk.cu
 new file mode 100644
-index 000000000..1714476ef
+index 000000000..0634706e7
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/lightning-indexer-topk.cu
-@@ -0,0 +1,1294 @@
+@@ -0,0 +1,1920 @@
 +#include "common-launch.cuh"
 +#include "common-arch.cuh"
 +#include "common-context.cuh"
@@ -7582,6 +7588,7 @@ index 000000000..1714476ef
 +#define LI_TOPK_KEY_LANES   32
 +#define LI_TOPK_SAMPLE_BATCH 64
 +#define LI_TOPK_CHUNK_ROWS  2048
++#define LI_TOPK_DECODE_MAX_TOKENS 7
 +
 +#define LI_TOPK_FLAG_VALID      0
 +#define LI_TOPK_FLAG_UNDERFLOW  1
@@ -8128,6 +8135,555 @@ index 000000000..1714476ef
 +    }
 +}
 +
++// Decode-width (<= 7 rows) fused kernels.  They compute the score with the exact same warp-cooperative
++// arithmetic as lightning_indexer_kernel_vec (the dense reference at this width): each warp covers 8 keys,
++// each lane holds a float4 of the 128-dim K row, four heads are reduced with warp_reduce_sum and lane 0
++// applies relu * weight.  One block computes one 64-key tile for one token row; the filter then collects
++// that tile's candidates into a per-tile list, and a parallel-prefix merge concatenates the tiles in
++// ascending key order.  The selected set and tie order are therefore the dense reference's.
++template <ggml_type TYPE_K>
++static __global__ void li_topk_decode_sample_kernel(
++        const float * __restrict__ Q,
++        const char  * __restrict__ K,
++        const float * __restrict__ W,
++        const half  * __restrict__ M,
++        const int   * __restrict__ CP,
++        const int   * __restrict__ LO,
++        const int   * __restrict__ HI,
++        float * __restrict__ sample_scores,
++        int n_batch, int n_kv, int n_samp, int sample_stride,
++        int t0, int nt, int stream, int nem3,
++        size_t nbq1, size_t nbq2, size_t nbq3,
++        size_t nbk2, size_t nbk3,
++        size_t nbw1, size_t nbw3,
++        size_t nbm1, size_t nbm3) {
++    constexpr int WARPS_PER_BLOCK = 8;
++    constexpr int K_VECS_PER_WARP = 8;
++    constexpr int K_VECS_PER_BLOCK = WARPS_PER_BLOCK * K_VECS_PER_WARP;
++    const int i_warp = threadIdx.y;
++    const int i_lane = threadIdx.x;
++    const int tid = i_warp * 32 + i_lane;
++    const int row = blockIdx.y;
++    const int gt  = t0 + row;
++    if (row >= nt || gt >= n_batch) {
++        return;
++    }
++    const int start_kv = blockIdx.x * K_VECS_PER_BLOCK + i_warp * K_VECS_PER_WARP;
++    const char  * q_base = (const char  *) Q + (size_t) gt * nbq2 + (size_t) stream * nbq3;
++    const float * w_base = (const float *) ((const char *) W + (size_t) gt * nbw1 + (size_t) stream * nbw3);
++
++    float4 k_reg_f[K_VECS_PER_WARP];
++#pragma unroll
++    for (int k = 0; k < K_VECS_PER_WARP; ++k) {
++        const int p = start_kv + k;
++        const int i_kv = p < n_samp ? li_topk_sample_key(p, sample_stride, n_kv) : -1;
++        if (i_kv >= 0) {
++            const char * k_base = (const char *) K + (size_t) i_kv * nbk2 + (size_t) stream * nbk3;
++            if constexpr (TYPE_K == GGML_TYPE_F32) {
++                k_reg_f[k] = ((const float4 *) k_base)[i_lane];
++            } else {
++                constexpr dequantize_V_t dequantize_k = get_dequantize_V<TYPE_K, float, 4>();
++                dequantize_k(k_base, (float *) &k_reg_f[k], i_lane * 4);
++            }
++        } else {
++            k_reg_f[k] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++        }
++    }
++
++    float score_k[K_VECS_PER_WARP] = { 0.0f };
++    constexpr int N_HEAD_INNER = LI_TOPK_HEAD / 4;
++    for (int i_head_0 = 0; i_head_0 < LI_TOPK_HEAD; i_head_0 += N_HEAD_INNER) {
++        __shared__ float  w_shared[N_HEAD_INNER];
++        __shared__ float4 q_shared_f[N_HEAD_INNER][LI_TOPK_EMBD / 4];
++
++        if (tid < N_HEAD_INNER) {
++            w_shared[tid] = w_base[i_head_0 + tid];
++        }
++        constexpr int n_q = N_HEAD_INNER * (LI_TOPK_EMBD / 4);
++        for (int i_q = tid; i_q < n_q; i_q += 32 * WARPS_PER_BLOCK) {
++            const int i_head_inner = i_q / (LI_TOPK_EMBD / 4);
++            const int i_head = i_head_0 + i_head_inner;
++            const int i_embd = i_q % (LI_TOPK_EMBD / 4);
++            q_shared_f[i_head_inner][i_embd] = *(const float4 *) (q_base + (size_t) i_head * nbq1 + (size_t) i_embd * sizeof(float4));
++        }
++        __syncthreads();
++
++        for (int i_head_inner = 0; i_head_inner < N_HEAD_INNER; ++i_head_inner) {
++            const float w_val = w_shared[i_head_inner];
++            float qk[K_VECS_PER_WARP] = { 0.0f };
++            const float4 q_vec = q_shared_f[i_head_inner][i_lane];
++#pragma unroll
++            for (int k = 0; k < K_VECS_PER_WARP; ++k) {
++                ggml_cuda_mad(qk[k], q_vec.x, k_reg_f[k].x);
++                ggml_cuda_mad(qk[k], q_vec.y, k_reg_f[k].y);
++                ggml_cuda_mad(qk[k], q_vec.z, k_reg_f[k].z);
++                ggml_cuda_mad(qk[k], q_vec.w, k_reg_f[k].w);
++            }
++#pragma unroll
++            for (int k = 0; k < K_VECS_PER_WARP; ++k) {
++                float sum = warp_reduce_sum<WARP_SIZE, true>(qk[k]);
++                if (i_lane == 0) {
++                    sum = (sum > 0.0f) ? sum : 0.0f;
++                    score_k[k] += sum * w_val;
++                }
++            }
++        }
++        __syncthreads();
++    }
++
++    if (i_lane == 0) {
++        const half * m_row = CP == nullptr ? (const half *) ((const char *) M + (size_t) gt * nbm1 + (size_t) (stream % nem3) * nbm3) : nullptr;
++        const int lo_vis = LO ? LO[gt] : 0;
++        const int hi_vis = HI ? HI[gt] : 0;
++#pragma unroll
++        for (int k = 0; k < K_VECS_PER_WARP; ++k) {
++            const int p = start_kv + k;
++            if (p < n_samp) {
++                const int i_kv = li_topk_sample_key(p, sample_stride, n_kv);
++                if (i_kv >= 0) {
++                    const float mval = CP ? (li_vis(CP, lo_vis, hi_vis, i_kv) ? 0.0f : -INFINITY) : __half2float(m_row[i_kv]);
++                    sample_scores[(size_t) row * n_samp + p] = score_k[k] + mval;
++                }
++            }
++        }
++    }
++}
++
++template <ggml_type TYPE_K>
++static __global__ void li_topk_decode_filter_kernel(
++        const float * __restrict__ Q,
++        const char  * __restrict__ K,
++        const float * __restrict__ W,
++        const half  * __restrict__ M,
++        const int   * __restrict__ CP,
++        const int   * __restrict__ LO,
++        const int   * __restrict__ HI,
++        const uint32_t * __restrict__ thr_key,
++        float * __restrict__ part_scores,
++        int   * __restrict__ part_idx,
++        int   * __restrict__ part_count,
++        int mask_skip,
++        unsigned long long * __restrict__ mask_skip_counter,
++        int n_batch, int n_kv,
++        int t0, int nt, int stream, int nem3,
++        int n_tiles, int tile_cap,
++        size_t nbq1, size_t nbq2, size_t nbq3,
++        size_t nbk2, size_t nbk3,
++        size_t nbw1, size_t nbw3,
++        size_t nbm1, size_t nbm3) {
++    constexpr int WARPS_PER_BLOCK = 8;
++    constexpr int K_VECS_PER_WARP = 8;
++    constexpr int K_VECS_PER_BLOCK = WARPS_PER_BLOCK * K_VECS_PER_WARP;
++    const int i_warp = threadIdx.y;
++    const int i_lane = threadIdx.x;
++    const int tid = i_warp * 32 + i_lane;
++    const int row = blockIdx.y;
++    const int gt  = t0 + row;
++    if (row >= nt || gt >= n_batch) {
++        return;
++    }
++    const int tile = blockIdx.x;
++    const int start_kv = tile * K_VECS_PER_BLOCK;
++    const int warp_start = start_kv + i_warp * K_VECS_PER_WARP;
++    const char  * q_base = (const char  *) Q + (size_t) gt * nbq2 + (size_t) stream * nbq3;
++    const float * w_base = (const float *) ((const char *) W + (size_t) gt * nbw1 + (size_t) stream * nbw3);
++
++    float4 k_reg_f[K_VECS_PER_WARP];
++#pragma unroll
++    for (int k = 0; k < K_VECS_PER_WARP; ++k) {
++        const int i_kv = warp_start + k;
++        if (i_kv < n_kv) {
++            const char * k_base = (const char *) K + (size_t) i_kv * nbk2 + (size_t) stream * nbk3;
++            if constexpr (TYPE_K == GGML_TYPE_F32) {
++                k_reg_f[k] = ((const float4 *) k_base)[i_lane];
++            } else {
++                constexpr dequantize_V_t dequantize_k = get_dequantize_V<TYPE_K, float, 4>();
++                dequantize_k(k_base, (float *) &k_reg_f[k], i_lane * 4);
++            }
++        } else {
++            k_reg_f[k] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++        }
++    }
++
++    float score_k[K_VECS_PER_WARP] = { 0.0f };
++    constexpr int N_HEAD_INNER = LI_TOPK_HEAD / 4;
++    for (int i_head_0 = 0; i_head_0 < LI_TOPK_HEAD; i_head_0 += N_HEAD_INNER) {
++        __shared__ float  w_shared[N_HEAD_INNER];
++        __shared__ float4 q_shared_f[N_HEAD_INNER][LI_TOPK_EMBD / 4];
++        if (tid < N_HEAD_INNER) {
++            w_shared[tid] = w_base[i_head_0 + tid];
++        }
++        constexpr int n_q = N_HEAD_INNER * (LI_TOPK_EMBD / 4);
++        for (int i_q = tid; i_q < n_q; i_q += 32 * WARPS_PER_BLOCK) {
++            const int i_head_inner = i_q / (LI_TOPK_EMBD / 4);
++            const int i_head = i_head_0 + i_head_inner;
++            const int i_embd = i_q % (LI_TOPK_EMBD / 4);
++            q_shared_f[i_head_inner][i_embd] = *(const float4 *) (q_base + (size_t) i_head * nbq1 + (size_t) i_embd * sizeof(float4));
++        }
++        __syncthreads();
++        for (int i_head_inner = 0; i_head_inner < N_HEAD_INNER; ++i_head_inner) {
++            const float w_val = w_shared[i_head_inner];
++            float qk[K_VECS_PER_WARP] = { 0.0f };
++            const float4 q_vec = q_shared_f[i_head_inner][i_lane];
++#pragma unroll
++            for (int k = 0; k < K_VECS_PER_WARP; ++k) {
++                ggml_cuda_mad(qk[k], q_vec.x, k_reg_f[k].x);
++                ggml_cuda_mad(qk[k], q_vec.y, k_reg_f[k].y);
++                ggml_cuda_mad(qk[k], q_vec.z, k_reg_f[k].z);
++                ggml_cuda_mad(qk[k], q_vec.w, k_reg_f[k].w);
++            }
++#pragma unroll
++            for (int k = 0; k < K_VECS_PER_WARP; ++k) {
++                float sum = warp_reduce_sum<WARP_SIZE, true>(qk[k]);
++                if (i_lane == 0) {
++                    sum = (sum > 0.0f) ? sum : 0.0f;
++                    score_k[k] += sum * w_val;
++                }
++            }
++        }
++        __syncthreads();
++    }
++
++    __shared__ float s_scores[K_VECS_PER_BLOCK];
++    if (i_lane == 0) {
++#pragma unroll
++        for (int k = 0; k < K_VECS_PER_WARP; ++k) {
++            s_scores[i_warp * K_VECS_PER_WARP + k] = score_k[k];
++        }
++    }
++    __syncthreads();
++
++    if (i_warp == 0) {
++        const int lane = i_lane;
++        const uint32_t thr = thr_key[row];
++        const bool thr_is_neginf = (thr == li_topk_ordered(-INFINITY));
++        const half * m_row = (CP == nullptr) ? (const half *) ((const char *) M + (size_t) gt * nbm1 + (size_t) (stream % nem3) * nbm3) : nullptr;
++        const int * cp_row = CP;
++        const int lo_vis = LO ? LO[gt] : 0;
++        const int hi_vis = HI ? HI[gt] : 0;
++        const int i0 = start_kv + lane;
++        const int i1 = start_kv + lane + 32;
++        const bool v0 = i0 < n_kv;
++        const bool v1 = i1 < n_kv;
++        const float mf0 = v0 ? (cp_row ? (li_vis(cp_row, lo_vis, hi_vis, i0) ? 0.0f : -INFINITY) : __half2float(m_row[i0])) : 0.0f;
++        const float mf1 = v1 ? (cp_row ? (li_vis(cp_row, lo_vis, hi_vis, i1) ? 0.0f : -INFINITY) : __half2float(m_row[i1])) : 0.0f;
++        const float sc0 = s_scores[lane] + mf0;
++        const float sc1 = s_scores[lane + 32] + mf1;
++        const bool act0 = v0 && (!mask_skip || mf0 != -INFINITY);
++        const bool act1 = v1 && (!mask_skip || mf1 != -INFINITY);
++        bool keep0 = false, keep1 = false;
++        if (act0) {
++            const uint32_t k0 = li_topk_ordered(sc0);
++            keep0 = thr_is_neginf ? (k0 > thr) : (k0 >= thr);
++        }
++        if (act1) {
++            const uint32_t k1 = li_topk_ordered(sc1);
++            keep1 = thr_is_neginf ? (k1 > thr) : (k1 >= thr);
++        }
++        int cnt = 0;
++        const size_t base = ((size_t) row * n_tiles + tile) * tile_cap;
++        {
++            const ggml_cuda_thread_mask_t bm = ggml_cuda_ballot(keep0);
++            const int prefix = ggml_cuda_popc(bm & ((((ggml_cuda_thread_mask_t) 1) << lane) - 1));
++            const int total  = ggml_cuda_popc(bm);
++            if (keep0) {
++                const int pos = prefix;
++                if (pos < tile_cap) { part_scores[base + pos] = sc0; part_idx[base + pos] = i0; }
++            }
++            cnt += total;
++        }
++        {
++            const ggml_cuda_thread_mask_t bm = ggml_cuda_ballot(keep1);
++            const int prefix = ggml_cuda_popc(bm & ((((ggml_cuda_thread_mask_t) 1) << lane) - 1));
++            const int total  = ggml_cuda_popc(bm);
++            if (keep1) {
++                const int pos = cnt + prefix;
++                if (pos < tile_cap) { part_scores[base + pos] = sc1; part_idx[base + pos] = i1; }
++            }
++            cnt += total;
++        }
++        if (lane == 0) {
++            part_count[(size_t) row * n_tiles + tile] = cnt;
++        }
++        if (mask_skip_counter != nullptr && mask_skip) {
++            const int skipped = (int) (v0 && !act0) + (int) (v1 && !act1);
++            if (skipped > 0 && lane == 0) {
++                atomicAdd(mask_skip_counter, (unsigned long long) skipped);
++            }
++        }
++    }
++}
++
++// Parallel-prefix merge of the per-tile candidate lists.  The per-task prefix is built with a two-level
++// scan (one contiguous range per thread, then a 256-entry exclusive scan in shared memory) instead of the
++// serial thread-0 loop over every tile.
++static __global__ void li_topk_decode_merge_kernel(
++        const float * __restrict__ part_scores,
++        const int   * __restrict__ part_idx,
++        const int   * __restrict__ part_count,
++        const uint32_t * __restrict__ thr_key,
++        float * __restrict__ cand_scores,
++        int   * __restrict__ cand_idx,
++        int   * __restrict__ row_count,
++        int   * __restrict__ row_flag,
++        int n_tasks, int tile_cap, int top_k, int cap, int cap_cols, int nt) {
++    const int row = blockIdx.x;
++    if (row >= nt) {
++        return;
++    }
++    const int tid = threadIdx.x;
++    const int nthreads = blockDim.x;
++    const int lane = tid & 31;
++    const int warp = tid >> 5;
++    const int nwarps = nthreads >> 5;
++    __shared__ int wsum[32];
++    __shared__ int s_total;
++
++    const int per = (n_tasks + nthreads - 1) / nthreads;
++    const int c0 = tid * per;
++    const int c1 = (c0 + per < n_tasks) ? (c0 + per) : n_tasks;
++    int local = 0;
++    for (int c = c0; c < c1; ++c) {
++        local += part_count[(size_t) row * n_tasks + c];
++    }
++
++    // exclusive block scan of the per-thread sums (warp shfl + warp-sum scan)
++    int inc = local;
++    for (int off = 1; off < 32; off <<= 1) {
++        const int n = __shfl_up(inc, off);
++        if (lane >= off) {
++            inc += n;
++        }
++    }
++    if (lane == 31) {
++        wsum[warp] = inc;
++    }
++    __syncthreads();
++    if (warp == 0) {
++        int wv = lane < nwarps ? wsum[lane] : 0;
++        int wi = wv;
++        for (int off = 1; off < 32; off <<= 1) {
++            const int n = __shfl_up(wi, off);
++            if (lane >= off) {
++                wi += n;
++            }
++        }
++        if (lane < nwarps) {
++            wsum[lane] = wi;
++        }
++        if (lane == nwarps - 1) {
++            s_total = wi;
++        }
++    }
++    __syncthreads();
++
++    const int total  = s_total;
++    const int filled = total < cap ? total : cap;
++    int dst0 = (warp == 0 ? 0 : wsum[warp - 1]) + inc - local;
++    for (int c = c0; c < c1; ++c) {
++        if (dst0 >= filled) {
++            break;
++        }
++        const int n = part_count[(size_t) row * n_tasks + c];
++        const int take = (dst0 + n <= filled) ? n : (filled - dst0);
++        if (take > 0) {
++            const float * ps = part_scores + ((size_t) row * n_tasks + c) * tile_cap;
++            const int   * pi = part_idx    + ((size_t) row * n_tasks + c) * tile_cap;
++            float * cd = cand_scores + (size_t) row * cap_cols + dst0;
++            int   * ci = cand_idx    + (size_t) row * cap_cols + dst0;
++            for (int j = 0; j < take; ++j) {
++                cd[j] = ps[j];
++                ci[j] = pi[j];
++            }
++        }
++        dst0 += n;
++    }
++    for (int p = filled + tid; p < cap_cols; p += nthreads) {
++        cand_scores[(size_t) row * cap_cols + p] = -INFINITY;
++    }
++    if (tid == 0) {
++        const uint32_t thr = thr_key[row];
++        const bool thr_is_neginf = (thr == li_topk_ordered(-INFINITY));
++        const int flag = (total > cap) ? LI_TOPK_FLAG_OVERFLOW :
++                         (thr_is_neginf ? (total < top_k ? LI_TOPK_FLAG_SPECIAL : LI_TOPK_FLAG_VALID)
++                                        : (total < top_k ? LI_TOPK_FLAG_UNDERFLOW : LI_TOPK_FLAG_VALID));
++        row_count[row] = total;
++        row_flag[row]  = flag;
++    }
++}
++
++
++static __global__ void li_topk_decode_select_kernel(
++        const float * __restrict__ cand_scores,
++        const int   * __restrict__ cand_idx,
++        int * __restrict__ dst,
++        int top_k, int cap_cols, int t0, int nt, int stream,
++        size_t dst_nb1, size_t dst_nb3) {
++    const int row = blockIdx.x;
++    if (row >= nt) {
++        return;
++    }
++    const int tid = threadIdx.x;
++    const int lane = tid & 31;
++    const int warp = tid >> 5;
++    const int nwarps = blockDim.x >> 5;
++    const float * src = cand_scores + (size_t) row * cap_cols;
++    const int   * idx = cand_idx    + (size_t) row * cap_cols;
++
++    __shared__ int hist[32][16];
++    __shared__ int s_hist[16];
++    __shared__ uint32_t s_prefix;
++    __shared__ uint32_t s_mask;
++    __shared__ int s_rank;
++    __shared__ int wg[32];
++    __shared__ int we[32];
++    if (tid == 0) {
++        s_prefix = 0;
++        s_mask   = 0;
++        s_rank   = top_k;
++    }
++    __syncthreads();
++    for (int shift = 28; shift >= 0; shift -= 4) {
++        int my_sum = 0;
++        const uint32_t prefix = s_prefix;
++        const uint32_t pmask  = s_mask;
++        for (int base = warp * 32; base < cap_cols; base += nwarps * 32) {
++            const int col = base + lane;
++            bool active = false;
++            int mybin = 0;
++            if (col < cap_cols) {
++                const uint32_t key = li_topk_ordered(src[col]);
++                active = (key & pmask) == prefix;
++                mybin  = (int) ((key >> shift) & 15);
++            }
++#pragma unroll
++            for (int b = 0; b < 16; ++b) {
++                const ggml_cuda_thread_mask_t bm = ggml_cuda_ballot(active && mybin == b);
++                if (lane == b) {
++                    my_sum += ggml_cuda_popc(bm);
++                }
++            }
++        }
++        if (lane < 16) {
++            hist[warp][lane] = my_sum;
++        }
++        __syncthreads();
++        if (tid < 16) {
++            int sum = 0;
++            for (int w = 0; w < nwarps; ++w) {
++                sum += hist[w][tid];
++            }
++            s_hist[tid] = sum;
++        }
++        __syncthreads();
++        if (tid == 0) {
++            int bin  = 15;
++            int rank = s_rank;
++            while (bin > 0 && s_hist[bin] < rank) {
++                rank -= s_hist[bin--];
++            }
++            s_prefix = prefix | ((uint32_t) bin << shift);
++            s_mask   = pmask | ((uint32_t) 15 << shift);
++            s_rank   = rank;
++        }
++        __syncthreads();
++    }
++    const uint32_t threshold = s_prefix;
++    const int rank = s_rank;
++    int * dst_row = (int *) ((char *) dst + (size_t) stream * dst_nb3 + (size_t) (t0 + row) * dst_nb1);
++    int g_base = 0;
++    int e_base = 0;
++    for (int c0 = 0; c0 < cap_cols; c0 += blockDim.x) {
++        const int col = c0 + tid;
++        int g = 0, e = 0;
++        if (col < cap_cols) {
++            const uint32_t key = li_topk_ordered(src[col]);
++            g = key > threshold ? 1 : 0;
++            e = key == threshold ? 1 : 0;
++        }
++        int wgi = g, wei = e;
++#pragma unroll
++        for (int off = 1; off < 32; off <<= 1) {
++            const int vg = __shfl_up(wgi, off);
++            const int ve = __shfl_up(wei, off);
++            if (lane >= off) {
++                wgi += vg;
++                wei += ve;
++            }
++        }
++        if (lane == 31) {
++            wg[warp] = wgi;
++            we[warp] = wei;
++        }
++        __syncthreads();
++        int addg = 0, adde = 0, totg = 0, tote = 0;
++        for (int w = 0; w < nwarps; ++w) {
++            if (w < warp) {
++                addg += wg[w];
++                adde += we[w];
++            }
++            totg += wg[w];
++            tote += we[w];
++        }
++        const int gpos = g_base + addg + wgi - g;
++        const int epos = e_base + adde + wei - e;
++        const bool sel = g || (e && epos < rank);
++        if (sel) {
++            dst_row[gpos + (epos < rank ? epos : rank)] = idx[col];
++        }
++        g_base += totg;
++        e_base += tote;
++        __syncthreads();
++        if (g_base >= (top_k - rank) && e_base >= rank) {
++            break;
++        }
++    }
++}
++
++// Decode-width finalizer: VALID rows are already emitted in ascending key order by
++// li_topk_decode_select_kernel; a SPECIAL/UNDERFLOW/OVERFLOW row takes special_fill or fallback, whose
++// output order groups by score, so sort it ascending here before the graph skips the rows argsort.
++// Only the rare non-VALID rows do any work.
++static __global__ void li_topk_decode_sort_invalid_kernel(
++        int * __restrict__ dst,
++        const int * __restrict__ row_flag,
++        int top_k, int t0, int nt, int stream,
++        size_t dst_nb1, size_t dst_nb3) {
++    const int row = blockIdx.x;
++    if (row >= nt || row_flag[row] == LI_TOPK_FLAG_VALID) {
++        return;
++    }
++    if (top_k > 4096 || (top_k & (top_k - 1)) != 0) {
++        return;   // the graph only skips argsort when top_k is a power of two <= 4096
++    }
++    int * dst_row = (int *) ((char *) dst + (size_t) stream * dst_nb3 + (size_t) (t0 + row) * dst_nb1);
++    __shared__ int s[4096];
++    const int tid = threadIdx.x;
++    for (int i = tid; i < top_k; i += blockDim.x) {
++        s[i] = dst_row[i];
++    }
++    __syncthreads();
++    for (int k = 2; k <= top_k; k <<= 1) {
++        for (int j = k >> 1; j > 0; j >>= 1) {
++            for (int i = tid; i < top_k; i += blockDim.x) {
++                const int ixj = i ^ j;
++                if (ixj > i) {
++                    const bool up = (i & k) == 0;
++                    if ((s[i] > s[ixj]) == up) {
++                        const int t = s[i];
++                        s[i] = s[ixj];
++                        s[ixj] = t;
++                    }
++                }
++            }
++            __syncthreads();
++        }
++    }
++    for (int i = tid; i < top_k; i += blockDim.x) {
++        dst_row[i] = s[i];
++    }
++}
++
 +// phase 4 - map the top-k candidate positions back to key indices.
 +static __global__ void li_topk_map_kernel(
 +        const int * __restrict__ cand_pos,
@@ -8510,6 +9066,11 @@ index 000000000..1714476ef
 +    const ggml_tensor * hi_t = dst->src[GGML_IDX_TOPK_SRC_KQ_DERIVED_TOK_HI];
 +    const bool derived = cp_t != nullptr;
 +    cudaStream_t stream = ctx.stream();
++    // The census arms synchronise the stream and copy device counters to the host.  A captured
++    // decode graph refuses both ("operation not permitted when stream is capturing"), and the
++    // decode-width fused op now also runs inside a captured decode graph, so skip the host-side
++    // census under capture (the config line still prints, with stats_available=0).
++    const bool census_capturing = ctx.capturing;
 +    ggml_cuda_pool & pool = ctx.pool();
 +
 +    const int top_k = ggml_get_op_params_i32(dst, 0);
@@ -8542,10 +9103,17 @@ index 000000000..1714476ef
 +    const int chunk_t = std::min(n_batch, LI_TOPK_CHUNK_ROWS);
 +    const int max_rows = chunk_t;
 +    const bool force_fallback = li_topk_force_fallback();
-+    const bool census = li_topk_env_census() != nullptr;
++    const bool census = li_topk_env_census() != nullptr && !census_capturing;
 +    const bool mask_skip = li_topk_mask_skip_enabled();
-+    const bool ktile_bound = derived && li_topk_ktile_bound_enabled();
-+    const bool k_half_predequant = derived && li_topk_predequant_enabled() && (TYPE_K != GGML_TYPE_F16);
++    // Decode width (<= 7 token rows; at 8 the dense reference takes the tile arithmetic instead of vec):
++    // one task per 64-key tile, warp-cooperative score arithmetic matching lightning_indexer_kernel_vec,
++    // and a parallel merge over the per-tile candidate lists.
++    const bool decode_chunked = n_batch <= LI_TOPK_DECODE_MAX_TOKENS;
++    const bool ktile_bound = derived && li_topk_ktile_bound_enabled() && !decode_chunked;
++    const bool k_half_predequant = derived && li_topk_predequant_enabled() && (TYPE_K != GGML_TYPE_F16) && !decode_chunked;
++    const int d_chunk_keys = LI_TOPK_KV_TILE;
++    const int d_chunk_cap  = LI_TOPK_KV_TILE;
++    const int d_n_chunks   = (n_kv + LI_TOPK_KV_TILE - 1) / LI_TOPK_KV_TILE;
 +
 +    ggml_cuda_pool_alloc<float>    sample_scores_alloc(pool, (size_t)max_rows * n_samp);
 +    ggml_cuda_pool_alloc<int>      sample_idx_alloc(pool, (size_t)max_rows * r);
@@ -8558,8 +9126,16 @@ index 000000000..1714476ef
 +    ggml_cuda_pool_alloc<unsigned long long> mask_skip_alloc(pool, 1);
 +    ggml_cuda_pool_alloc<unsigned long long> ktile_skip_alloc(pool, 1);
 +    ggml_cuda_pool_alloc<half2> k_half_alloc(pool);
++    ggml_cuda_pool_alloc<float> part_scores_alloc(pool);
++    ggml_cuda_pool_alloc<int>   part_idx_alloc(pool);
++    ggml_cuda_pool_alloc<int>   part_count_alloc(pool);
 +    if (k_half_predequant) {
 +        k_half_alloc.alloc((size_t) n_kv * LI_TOPK_EMBD_H2);
++    }
++    if (decode_chunked) {
++        part_scores_alloc.alloc((size_t) max_rows * d_n_chunks * d_chunk_cap);
++        part_idx_alloc.alloc((size_t) max_rows * d_n_chunks * d_chunk_cap);
++        part_count_alloc.alloc((size_t) max_rows * d_n_chunks);
 +    }
 +
 +    float    * sample_scores = sample_scores_alloc.get();
@@ -8573,6 +9149,9 @@ index 000000000..1714476ef
 +    unsigned long long * mask_skip_counter = census ? mask_skip_alloc.get() : nullptr;
 +    unsigned long long * ktile_skip_counter = (census && ktile_bound) ? ktile_skip_alloc.get() : nullptr;
 +    half2 * k_half = k_half_predequant ? k_half_alloc.get() : nullptr;
++    float * part_scores = decode_chunked ? part_scores_alloc.get() : nullptr;
++    int   * part_idx    = decode_chunked ? part_idx_alloc.get() : nullptr;
++    int   * part_count  = decode_chunked ? part_count_alloc.get() : nullptr;
 +    if (census) {
 +        CUDA_CHECK(cudaMemsetAsync(mask_skip_counter, 0, sizeof(unsigned long long), stream));
 +        if (ktile_skip_counter != nullptr) {
@@ -8611,39 +9190,87 @@ index 000000000..1714476ef
 +                                     (unsigned long long) ((n_kv + LI_TOPK_KV_TILE - 1) / LI_TOPK_KV_TILE);
 +            }
 +
++            if (force_fallback && decode_chunked) {
++                // The forced-fallback arm skips the merge kernel that writes row_flag; mark the
++                // rows with an unknown (non-VALID, non-SPECIAL) flag so special_fill declines and
++                // the decode sort_invalid kernel still orders the fallback output ascending.
++                CUDA_CHECK(cudaMemsetAsync(row_flag, 0xFF, (size_t) nt * sizeof(int), stream));
++            }
++
 +            if (!force_fallback) {
-+                li_topk_sample_kernel<TYPE_K><<<tgrid, dim3(32, LI_TOPK_WARPS), 0, stream>>>(
-+                        q_d, k_d, k_half, w_d, m_d, cp_d, lo_d, hi_d, sample_scores,
-+                        n_batch, n_kv, n_samp, S, t0, nt, s, nem3,
-+                        q->nb[1], q->nb[2], q->nb[3],
-+                        k->nb[2], k->nb[3],
-+                        w->nb[1], w->nb[3],
-+                        m_nb1, m_nb3);
-+                CUDA_CHECK(cudaGetLastError());
-+
-+                const int use_idx = (r < n_samp) ? 1 : 0;
-+                if (use_idx) {
-+                    ggml_cuda_op_top_k_f32_radix(pool, sample_scores, sample_idx, n_samp, nt, r, stream);
++                if (decode_chunked) {
++                    const int n_samp_tiles = (n_samp + 64 - 1) / 64;
++                    li_topk_decode_sample_kernel<TYPE_K><<<dim3(n_samp_tiles, nt, 1), dim3(32, 8), 0, stream>>>(
++                            q_d, k_d, w_d, m_d, cp_d, lo_d, hi_d, sample_scores,
++                            n_batch, n_kv, n_samp, S, t0, nt, s, nem3,
++                            q->nb[1], q->nb[2], q->nb[3],
++                            k->nb[2], k->nb[3],
++                            w->nb[1], w->nb[3],
++                            m_nb1, m_nb3);
++                    CUDA_CHECK(cudaGetLastError());
++                } else {
++                    li_topk_sample_kernel<TYPE_K><<<tgrid, dim3(32, LI_TOPK_WARPS), 0, stream>>>(
++                            q_d, k_d, k_half, w_d, m_d, cp_d, lo_d, hi_d, sample_scores,
++                            n_batch, n_kv, n_samp, S, t0, nt, s, nem3,
++                            q->nb[1], q->nb[2], q->nb[3],
++                            k->nb[2], k->nb[3],
++                            w->nb[1], w->nb[3],
++                            m_nb1, m_nb3);
++                    CUDA_CHECK(cudaGetLastError());
 +                }
-+                li_topk_threshold_kernel<<<nt, 256, 0, stream>>>(
-+                        sample_scores, sample_idx, thr_key, r, n_samp, use_idx);
-+                CUDA_CHECK(cudaGetLastError());
 +
-+                li_topk_filter_kernel<TYPE_K><<<tgrid, dim3(32, LI_TOPK_WARPS), 0, stream>>>(
-+                        q_d, k_d, k_half, w_d, m_d, cp_d, lo_d, hi_d, thr_key, cand_scores, cand_idx, row_count, row_flag,
-+                        mask_skip ? 1 : 0, ktile_bound ? 1 : 0, mask_skip_counter, ktile_skip_counter,
-+                        n_batch, n_kv, top_k, cap, cap_cols, t0, nt, s, nem3,
-+                        q->nb[1], q->nb[2], q->nb[3],
-+                        k->nb[2], k->nb[3],
-+                        w->nb[1], w->nb[3],
-+                        m_nb1, m_nb3);
-+                CUDA_CHECK(cudaGetLastError());
++                {
++                    const int use_idx = (r < n_samp) ? 1 : 0;
++                    if (use_idx) {
++                        ggml_cuda_op_top_k_f32_radix(pool, sample_scores, sample_idx, n_samp, nt, r, stream);
++                    }
++                    li_topk_threshold_kernel<<<nt, 256, 0, stream>>>(
++                            sample_scores, sample_idx, thr_key, r, n_samp, use_idx);
++                    CUDA_CHECK(cudaGetLastError());
++                }
 +
-+                ggml_cuda_op_top_k_f32_radix(pool, cand_scores, cand_pos, cap_cols, nt, top_k, stream);
++                if (decode_chunked) {
++                    li_topk_decode_filter_kernel<TYPE_K><<<dim3(d_n_chunks, nt, 1), dim3(32, 8), 0, stream>>>(
++                            q_d, k_d, w_d, m_d, cp_d, lo_d, hi_d, thr_key,
++                            part_scores, part_idx, part_count,
++                            mask_skip ? 1 : 0, mask_skip_counter,
++                            n_batch, n_kv, t0, nt, s, nem3,
++                            d_n_chunks, d_chunk_cap,
++                            q->nb[1], q->nb[2], q->nb[3],
++                            k->nb[2], k->nb[3],
++                            w->nb[1], w->nb[3],
++                            m_nb1, m_nb3);
++                    CUDA_CHECK(cudaGetLastError());
 +
-+                li_topk_map_kernel<<<nt, 256, 0, stream>>>(
-+                        cand_pos, cand_idx, dst_d, top_k, cap_cols, nt, t0, s, dst->nb[1], dst->nb[3]);
-+                CUDA_CHECK(cudaGetLastError());
++                    li_topk_decode_merge_kernel<<<nt, 1024, 0, stream>>>(
++                            part_scores, part_idx, part_count, thr_key,
++                            cand_scores, cand_idx, row_count, row_flag,
++                            d_n_chunks, d_chunk_cap, top_k, cap, cap_cols, nt);
++                    CUDA_CHECK(cudaGetLastError());
++                } else {
++                    li_topk_filter_kernel<TYPE_K><<<tgrid, dim3(32, LI_TOPK_WARPS), 0, stream>>>(
++                            q_d, k_d, k_half, w_d, m_d, cp_d, lo_d, hi_d, thr_key, cand_scores, cand_idx, row_count, row_flag,
++                            mask_skip ? 1 : 0, ktile_bound ? 1 : 0, mask_skip_counter, ktile_skip_counter,
++                            n_batch, n_kv, top_k, cap, cap_cols, t0, nt, s, nem3,
++                            q->nb[1], q->nb[2], q->nb[3],
++                            k->nb[2], k->nb[3],
++                            w->nb[1], w->nb[3],
++                            m_nb1, m_nb3);
++                    CUDA_CHECK(cudaGetLastError());
++                }
++
++                if (decode_chunked) {
++                    li_topk_decode_select_kernel<<<nt, 1024, 0, stream>>>(
++                            cand_scores, cand_idx, dst_d, top_k, cap_cols, t0, nt, s,
++                            dst->nb[1], dst->nb[3]);
++                    CUDA_CHECK(cudaGetLastError());
++                } else {
++                    ggml_cuda_op_top_k_f32_radix(pool, cand_scores, cand_pos, cap_cols, nt, top_k, stream);
++
++                    li_topk_map_kernel<<<nt, 256, 0, stream>>>(
++                            cand_pos, cand_idx, dst_d, top_k, cap_cols, nt, t0, s, dst->nb[1], dst->nb[3]);
++                    CUDA_CHECK(cudaGetLastError());
++                }
 +
 +                li_topk_special_fill_kernel<<<nt, 256, 0, stream>>>(
 +                        cand_idx, row_count, row_flag, m_d, cp_d, lo_d, hi_d, dst_d,
@@ -8661,6 +9288,11 @@ index 000000000..1714476ef
 +                    m_nb1, m_nb3,
 +                    dst->nb[1], dst->nb[3]);
 +            CUDA_CHECK(cudaGetLastError());
++            if (decode_chunked) {
++                li_topk_decode_sort_invalid_kernel<<<nt, 1024, 0, stream>>>(
++                        dst_d, row_flag, top_k, t0, nt, s, dst->nb[1], dst->nb[3]);
++                CUDA_CHECK(cudaGetLastError());
++            }
 +
 +            if (census) {
 +                CUDA_CHECK(cudaStreamSynchronize(stream));

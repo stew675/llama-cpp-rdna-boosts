@@ -11,8 +11,11 @@
 #   -18..-22 % decode against the eager/ClassLRU baseline.  The fix routes a partial pinned master through the
 #   sub-mirror miss/repair path instead: the -1 miss sentinel is detected on the CURRENT routing, the policy
 #   runs on that routing, and admitted experts are in their arena slots before the GEMM (a rejected cold miss
-#   is still representable as `slots + expert`).  A covering host pool (`--host-experts pool`) keeps the
-#   asynchronous mirror path.
+#   is still representable as `slots + expert`).  Since r667 the same sub-mirror current-routing repair also
+#   covers a PARTIAL covering host pool (`-lme mirror` / `--host-experts pool`: the pool's host side covers
+#   the whole set, but the device arena's `slots < n_experts`), gated by `MOE_HOST_POOL_PARTIAL_REPAIR`
+#   (default 1, `=0` restores the pre-r667 asynchronous cold map that seeded pool cold ids for every
+#   non-resident expert).
 #
 # WHAT IT CHECKS  (every criterion HARD; 0 = PASS)
 #   * `default` (plain no-slab fallback: `GGML_CUDA_SLAB_MIN_ARENA_MIB=999999` + `--moe-cache-mib 576`,
@@ -26,6 +29,12 @@
 #     `device remap sub-mirror:` line) and the eager path serves the same greedy text.
 #   * `devremap-off` (`GGML_MOE_DEVREMAP=0`) and `cold-off` (`MOE_EXPERT_CACHE_COLD_UVA=0`): both read the
 #     SAME greedy text as `default` -- the fix is value-neutral (same expert bytes, different placement path).
+#   * `pool` arms (r667, covering host pool `-lme mirror` with the same partial arena 576 MiB on the same
+#     model: `pool-default-text` / `pool-default-census`): the `-lv 4` census shows the pool layout is a
+#     covering MIRROR and `device remap sub-mirror: ... submirror_repairs=K ...` with K > 0 and
+#     `submirror_fallbacks=0`; `pool-repair-off-census` (`MOE_HOST_POOL_PARTIAL_REPAIR=0`) prints NO
+#     `device remap sub-mirror:` line (the pre-r667 async cold map is restored); and `pool-default-text` /
+#     `pool-repair-off-text` read the SAME greedy text as `default` (value-neutral).
 #   * `prefix` (only when PREFIX_BIN is executable): the PRE-FIX binary on the same census arm must FAIL the
 #     mechanism criterion (no `submirror_repairs=K>0` for the partial pinned master).  A missing PREFIX_BIN is
 #     reported as INFO, not a vacuous PASS.
@@ -90,6 +99,24 @@ run_one() { # name bin envs lv
     printf '%s' "$log" > "$WORK/$name.path"
     return 0
 }
+run_pool() { # name bin envs lv  (covering host pool: -lme mirror instead of --host-experts pinned)
+    local name="$1" bin="$2" envs="$3" lv="$4"
+    shift 4
+    local log="$WORK/$name.log"
+    local -a lv_args=()
+    [ "$lv" = 4 ] && lv_args=(-lv 4)
+    # shellcheck disable=SC2086
+    env $envs HIP_VISIBLE_DEVICES="$GPU" MOE_EXPERT_HEATMAP=load ROCBLAS_USE_HIPBLASLT=0 \
+        GGML_CUDA_SLAB_MIN_ARENA_MIB=999999 HSA_DISABLE_COREDUMP_ON_EXCEPTION=1 \
+        timeout "$TIMEOUT" "$bin" -m "$MODEL" -c "$CTX" -ctk q4_0 -ctv q4_0 -fa on -ngl 99 \
+        -ncmoe "$NCMOE" -lme mirror -ub 512 -b 4096 --moe-cache-mib "$CACHE_MIB" \
+        --spec-type draft-mtp --spec-draft-n-max 3 --spec-draft-p-min 0.65 --spec-draft-n-ubatch 128 \
+        -p "$PROMPT_TEXT" -n "$NGEN" --seed 42 --temp 0 --single-turn --no-display-prompt -t 8 \
+        ${lv_args[@]} "$@" >"$log" 2>&1
+    printf '%s' "$?" > "$WORK/$name.rc"
+    printf '%s' "$log" > "$WORK/$name.path"
+    return 0
+}
 rc_of() { cat "$WORK/$1.rc"; }
 log_of() { cat "$WORK/$1.path"; }
 hash_of() {
@@ -145,6 +172,44 @@ for arm in submirror-off devremap-off cold-off; do
         fail "$arm exit $(rc_of "$arm")"
         continue
     fi
+    h="$(hash_of "$arm")"
+    if [ -n "$h" ] && [ "$h" = "$T_DEF" ]; then
+        pass "$arm text identical ($h)"
+    else
+        fail "$arm text moved ($h vs ${T_DEF:-none})"
+    fi
+done
+
+# ---- covering host pool partial table (r667: MOE_HOST_POOL_PARTIAL_REPAIR) ----
+run_pool pool-default-text      "$LLAMA_CLI" "" ""
+run_pool pool-default-census    "$LLAMA_CLI" "" 4
+run_pool pool-repair-off-text   "$LLAMA_CLI" "MOE_HOST_POOL_PARTIAL_REPAIR=0" ""
+run_pool pool-repair-off-census "$LLAMA_CLI" "MOE_HOST_POOL_PARTIAL_REPAIR=0" 4
+for arm in pool-default-text pool-default-census pool-repair-off-text pool-repair-off-census; do
+    if [ "$(rc_of "$arm")" = 0 ]; then pass "$arm exit 0"; else fail "$arm exit $(rc_of "$arm")"; fi
+    if grep -qE "GGML_ASSERT|terminate called|Segmentation fault|Aborted" "$(log_of "$arm")"; then
+        fail "$arm aborted (see $(log_of "$arm"))"
+    fi
+done
+PCLOG="$(log_of pool-default-census)"
+grep -qE "host pool layout .*MIRROR" "$PCLOG" && pass "covering host pool layout is a MIRROR" || fail "pool arm did not resolve a covering host pool"
+PSM_LINE="$(grep -E "device remap sub-mirror:" "$PCLOG" | tail -1 || true)"
+if printf '%s' "$PSM_LINE" | grep -qE "submirror_repairs=[1-9][0-9]*"; then
+    pass "partial covering pool uses current-routing sub-mirror repair ($(printf '%s' "$PSM_LINE" | sed -E 's/.*(submirror_hits=[0-9]+ submirror_repairs=[0-9]+ submirror_fallbacks=[0-9]+).*/\1/'))"
+else
+    fail "default did not repair the partial covering pool on the current routing (sub-mirror line: '${PSM_LINE:-none}')"
+fi
+if [ -n "$PSM_LINE" ] && printf '%s' "$PSM_LINE" | grep -qE "submirror_fallbacks=0 "; then
+    pass "covering pool: no sub-mirror fallbacks"
+else
+    fail "covering pool: sub-mirror fallbacks (line: '${PSM_LINE:-none}')"
+fi
+if grep -q "device remap sub-mirror:" "$(log_of pool-repair-off-census)"; then
+    fail "MOE_HOST_POOL_PARTIAL_REPAIR=0 did not suppress the sub-mirror path on the covering pool"
+else
+    pass "MOE_HOST_POOL_PARTIAL_REPAIR=0 restores the async cold map (no sub-mirror line)"
+fi
+for arm in pool-default-text pool-repair-off-text; do
     h="$(hash_of "$arm")"
     if [ -n "$h" ] && [ "$h" = "$T_DEF" ]; then
         pass "$arm text identical ($h)"

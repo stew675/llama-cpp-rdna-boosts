@@ -3178,3 +3178,24 @@ base PPL 6.5213, control PPL 6.5258, candidate 0.000589 / 98.852 %, same-kernel 
 `GREEDY-PURITY.md` §132/§46) and 17 `exact` rows, one per remaining promoted default-on mechanism.
 **Gate evidence:** `wip/nemochonk-prefill/MEASUREMENTS.md` §22-§23,
 `benchmarks/2026-12-26-nemochonk-prefill-promotion.md`, `WORKLOG.md` 261226.024.
+
+## 71. The r667 NemoChonk decode-width indexer + sparse attention and the covering host-pool partial repair (blocks `0008`/`0010`/`0012`, r667) — default-on kill switches and diagnostics
+
+Three default-on mechanisms promoted from `wip/nemochonk-prefill/` in `v20-9c6a37dab-r667`.  Each is **ON when its
+variable is unset/empty/non-zero** (`0` restores the pre-r667 path); none is needed to run the delivery.
+
+| variable | default | class | what it does |
+|---|---|---|---|
+| `MOE_HOST_POOL_PARTIAL_REPAIR` | unset / `1` = on | **kill-switch** | `0` restores the pre-r667 asynchronous cold map for a PARTIAL covering host pool (`-lme mirror` / `--host-experts pool`: the pool's host side covers the whole set while the device arena has `slots < n_experts`).  The default routes such a table through the sub-mirror current-routing miss/repair path (the issue #653 fix, extended from pinned partial masters to covering pools) and leaves non-resident map entries at `-1` so the repair runs on the CURRENT routing before the GEMM; `=0` seeds the pool cold ids for every non-resident expert as before (blocks `0008`/`0012`).  Placement path only, same expert bytes: `exact` row `r667-host-pool-partial-repair`.  `-lv 4` teardown `device remap sub-mirror: submirror_hits=... submirror_repairs=... submirror_fallbacks=0 (..., enabled=1)` is present on the default covering-pool arm and absent with `=0`.  Gate: `scripts/gate-moe-devremap-partial.sh` (gate 88, `pool-*` arms). |
+| `LLAMA_NEMOCHONK_DECODE_INDEXER` | unset / `1` = on | **kill-switch** | `0` restores the dense reference lightning indexer (`ggml_lightning_indexer` + `ggml_top_k`) at decode width (`tokens <= 7`).  The default runs the fused `ggml_lightning_indexer_top_k` decode path: warp-cooperative score/filter matching `lightning_indexer_kernel_vec`, one block per 64-key tile/row, parallel block-scan merge, 4-bit ballot sorted select (ascending key order for VALID rows; rare invalid rows sorted by a guard kernel); `tokens == 8` stays on the dense reference (block `0010` + the wiring in `0012`).  `exact` row `r667-nemochonk-decode-indexer`.  With `LLAMA_NEMOCHONK_INDEXER_TOPK_CENSUS=1` the decode-width `indexer-topk census: n_kv=... n_tokens=<=7` / `rows=` lines appear only on the default; take that census with `GGML_CUDA_DISABLE_GRAPHS=1` for decoded shapes (the census synchronises the stream and is skipped under graph capture).  Gate: `scripts/gate-nemochonk-decode.sh` (gate 91). |
+| `LLAMA_NEMOCHONK_DECODE_SPARSE` | unset / `1` = on | **kill-switch** | `0` restores the r657 dense `[n_kv, n_tokens]` top-k mask + dense attention fallback at `n_tokens <= 8`.  The default routes that width through the existing `kv_rows` + compact-mask sparse attention form (the attention reads only the `top_k` selected cells: `flash_attn_ext_vec` instead of `flash_attn_tile` over the whole cache), and when the fused decode indexer is active (and `top_k` is a power of two `<= 4096`, key type not F16/F32) it uses the already-ascending op output and skips the 2048-element rows `argsort` (block `0012`).  A kernel-family switch: `family-switch` row `r667-nemochonk-decode-sparse` (greedy text may differ on a near tie; the 131K `n=512` pinned arm flips, the pinned `n=64` prefix matches `271c568b23d5`).  Gate: `scripts/gate-nemochonk-decode.sh` (gate 91). |
+
+Diagnostics: the three kill switches are the only new variables.  The `LLAMA_NEMOCHONK_INDEXER_TOPK_FALLBACK=1` test
+hook (already in §70) now initialises the decode `row_flag` so a forced-fallback decode arm still emits ascending rows;
+the indexer census under graph capture skips its host-side synchronise and prints `stats_available=0` instead of aborting.
+
+**Numeric policy.**  `scripts/numeric-defaults.tsv` carries `r667-host-pool-partial-repair` (`exact`, base PPL 6.5231,
+control PPL 6.5277, -0.000000 / 100.000 %), `r667-nemochonk-decode-indexer` (`exact`, ub=1 decode-width point, base PPL
+7.2137, 0.000000 / 100.000 %) and `r667-nemochonk-decode-sparse` (`family-switch`, same point, base PPL 7.2156,
+0.000509 / 98.876 %; `GREEDY-PURITY.md` §133).  Evidence: `benchmarks/2026-12-27-nemochonk-decode-promotion.md`,
+`wip/nemochonk-prefill/MEASUREMENTS.md` §30-§32, `WORKLOG.md` 261227.020.

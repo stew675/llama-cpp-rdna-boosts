@@ -37,6 +37,18 @@ partial (95.3 %, `COMPLEMENT 488/512`); a mirror needs `MOE_HOST_LIMIT_FRAC>=86`
 `validate-set.sh` PASS; gate 21 `gate-host-pool.sh` 64/64 (`83d058e8af9c`); `gate-host-read-transport.sh` 33/33
 (`bcff534f778e`); `check-shlib-symbols.sh` 16/16; all build rc 0.
 
+## 2026-12-27 — NemoChonk decode-width fused indexer + sparse attention and the covering host-pool partial repair (r667)
+
+**`WORKLOG.md` 261227.020** + [`2026-12-27-nemochonk-decode-promotion.md`](2026-12-27-nemochonk-decode-promotion.md) —
+two default-on promotions from `wip/nemochonk-prefill/` in existing blocks (`0008`/`0010`/`0012`):
+`MOE_HOST_POOL_PARTIAL_REPAIR` (partial covering host pools take the sub-mirror current-routing repair path; exact,
+-0.000000 / 100.000 % vs `=0`, NemoChonk UD-Q4_K_XL short MTP-3 79.3 vs 73.4 t/s) and
+`LLAMA_NEMOCHONK_DECODE_INDEXER` / `LLAMA_NEMOCHONK_DECODE_SPARSE` (decode-width warp-cooperative fused indexer,
+exact 0.000000 / 100.000 % at a ub=1 decode-width point; `n_tokens <= 8` routed through the `kv_rows` + compact-mask
+sparse attention form, family switch 0.000509 / 98.876 %, 131K `n=512` pinned 57.2 vs 51.8 t/s plain and 63.4 vs
+52.3 MTP-3).  Anchors 8K `c9756d944848` / `77e8cc853f26`, short `6ef84c3c8334` / `bf979aeb58c4`, 131K `n=64`
+`271c568b23d5`; gates `gate-moe-devremap-partial.sh` (88, `pool-*` arms) and `gate-nemochonk-decode.sh` (91).
+
 ## 2026-12-27 — PR #670 restored prompt kept in the prompt cache is the last to be evicted (r665)
 
 **`WORKLOG.md` 261227.013** + [`2026-12-27-pr670-prompt-cache-keep-last.md`](2026-12-27-pr670-prompt-cache-keep-last.md) —

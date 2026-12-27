@@ -403,6 +403,30 @@ int main() {
         all_ok &= check_case(backend, "random-qkw-q8_0", in);
     }
 
+    // 11. r667 decode-width chunked path: random q/k/w Q8_0 at n_tokens 1, 4, 8 (tokens <= 7 take the
+    //     warp-cooperative decode sample/filter/merge/sorted-select path; n_tokens 8 is the dense tile).
+    for (int nt : { 1, 4, 8 }) {
+        case_inputs in = make_base(8192, nt, 2048, GGML_TYPE_Q8_0, false);
+        for (int t = 0; t < in.n_tokens; ++t) {
+            for (int col = 0; col < in.n_kv; ++col) {
+                in.mask[(size_t) t * in.n_kv + col] = (uint16_t) f16(col <= (t * 1000 + 100) ? 0.0f : -INFINITY);
+            }
+        }
+        for (size_t i = 0; i < in.k.size(); ++i) {
+            uint32_t h = (uint32_t) (i * 2654435761u + 12345u);
+            in.k[i] = (float) ((int) ((h >> 16) % 2001) - 1000) * 0.002f;
+        }
+        for (size_t i = 0; i < in.q.size(); ++i) {
+            uint32_t h = (uint32_t) (i * 2246822519u + 6789u);
+            in.q[i] = (float) ((int) ((h >> 16) % 2001) - 1000) * 0.002f;
+        }
+        for (size_t i = 0; i < in.w.size(); ++i) {
+            uint32_t h = (uint32_t) (i * 3266489917u + 111u);
+            in.w[i] = (float) ((int) ((h >> 16) % 2001) - 1000) * 0.002f;
+        }
+        all_ok &= check_case(backend, "random-qkw-q8_0-decode-" + std::to_string(nt), in);
+    }
+
     ggml_backend_free(backend);
     printf("%s\n", all_ok ? "ALL PASS" : "FAILURES");
     return all_ok ? 0 : 1;
