@@ -5,6 +5,12 @@ experiment, the implementation shape, the oracle and the exit criteria.  Start a
 kernel before its step's baseline and oracle are recorded.  All work is on a **separate `~/llama.cpp` branch**
 (for example `wip/nemochonk-prefill` in the fork checkout), never on the delivery branch.
 
+**Added 2026-12-27:** `FP4-LEADS.md` extends the campaign's FP4 work into decode/verify and the host-expert
+CPU path (`FP4-L1` MXFP4 in `MOE_CPU_MISS_POOL`, `FP4-L2` weight-stationary multi-token decode/verify,
+`FP4-L3` decode-width grouped NemoChonk chain, `FP4-L4` opt-in FP8-WMMA prompt arm, `FP4-L5` NVFP4
+planes/calibration, `FP4-L6` FP4 KV).  These are unmeasured leads; use that file for the work items, delivery
+file pointers, measurement order and oracles.  The STEP list below remains the prefill/campaign plan.
+
 Quick navigation: [STEP 0](#step-0--baseline-instruments-and-censuses) ·
 [STEP 1](#step-1--true-sparse-top-k-attention) ·
 [STEP 2](#step-2--filtered-indexer-and-ordered-top-k) ·

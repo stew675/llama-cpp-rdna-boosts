@@ -2536,3 +2536,30 @@ d131072 **57.1 t/s**; plain == MTP-3 8K pinned text `89 chars sha=d7202f8ede4d`;
 `v20-9c6a37dab-r657`, tree `8a2ff8c941a86ca008bf43b49a8503e7f63ff2be`, tip `ed9f71fc4`.  Campaign stays
 OPEN (STEP 6 leftovers + STEP 7 deep-context decode/MTP remain; the dense decode indexer/top-k/attention is
 the residual depth cost).  Detail: `benchmarks/2026-12-26-r657-nemochonk-decode-fix.md`.
+
+
+## 26. FP4 / decode investigation leads (2026-12-27, no measurements yet)
+
+Added `wip/nemochonk-prefill/FP4-LEADS.md` after an external-engine investigation of Caldera's FP4 handling
+(including its `mistral5` NemoChonk path).  This is research notes only: no code, no delivery patches, no
+measurements.  It records six leads (`FP4-L1`..`FP4-L6`) and the delivery file pointers/oracles for each:
+
+- **FP4-L1 (highest fit for this model/run):** add `MOE_CPU_QTYPE_MXFP4` to the opt-in `MOE_CPU_MISS_POOL`
+  with AVX2/AVX-VNNI/AVX-512 multi-token MXFP4 row kernels (Caldera's `mxfp4_avx2*`/`mxfp4_avx512`
+  kernels are bitwise equal per token to ggml's MXFP4 CPU dot).  Today the pool supports only Q4_K, Q6_K,
+  Q8_0, IQ3_S and IQ2_S, so the `-ncmoe 40 -lme mirror` NemoChonk shape (48 GB MXFP4 in pinned RAM, 32 GiB
+  card, MTP width 4) gets no CPU help on misses.
+- **FP4-L2:** weight-stationary multi-token MXFP4 MMVQ for the decode/verify band; current
+  `mul_mat_vec_q_moe` uses one warp per token column, duplicating weight load/decode across tokens.
+- **FP4-L3:** decode-width grouped NemoChonk MXFP4 up -> relu2 + Q8_1 -> down chain (the existing MMB
+  xsplit fusion only applies at `T >= 64`).
+- **FP4-L4:** opt-in lossy FP8-WMMA W4A8 prompt arm for MXFP4 (E2M1->E4M3 + UE8M0 scales); baseline remains
+  the delivery's exact INT8-WMMA grouped path.
+- **FP4-L5:** NVFP4 plane layout and calibrated weighted/GPTQ packing for future packs.
+- **FP4-L6:** FP4 KV cache later/optional.
+
+`FP4-LEADS.md` also lists the baseline census to collect first, the suggested measurement order (no GPU
+jobs in parallel), the campaign anchors/oracles to honour, and the negative lessons (no W4A4 decode, no
+native FP4 tensor core on gfx1201, do not copy Caldera's gfx1201 scalar MXFP4 prompt fallback or its
+different-pack benchmark numbers).  No `MEASUREMENTS.md` timing table exists for these leads yet; future
+sessions should add the measured section here after each arm.

@@ -1,4 +1,8 @@
-# NemoChonk prefill campaign — long-context prompt reading for llama.cpp on RDNA4
+# NemoChonk prefill campaign — long-context prompt reading and decode for llama.cpp on RDNA4
+
+**Scope note:** the directory name is historical; this campaign covers NemoChonk prefill **and** decode/verify
+(including the MXFP4 host-expert/CPU path and MTP verify width).  The prefill work is STEP 0-7 in `PLAN.md`;
+the decode/FP4 leads are in `FP4-LEADS.md`.
 
 **Status: OPEN — validated subset promoted and released in `v20-9c6a37dab-r656` (2026-12-26); remaining STEP 6
 leftovers + STEP 7 stay in this campaign.**  The promoted subset (STEP 1-3, STEP 4/4b, STEP 5 bits 0+2, STEP 6
@@ -12,7 +16,11 @@ switches (`DIAGNOSTIC.md`/`ENVIRONMENT.md` §70, `scripts/numeric-defaults.tsv` 
 **What this directory holds now (post-promotion):** the documentation and evidence of what was done
 (`README.md`, `HANDOVER.md`, `MEASUREMENTS.md` §§1-24, `results/`, and the delivery record
 `benchmarks/2026-12-26-nemochonk-prefill-promotion.md`) plus the material for the remaining work (`PLAN.md`,
-`HANDOVER.md`, `prompts/`, `tools/`).  The historical WIP backup patch directory and the spent promotion prompt
+`HANDOVER.md`, `FP4-LEADS.md`, `prompts/`, `tools/`).  **Added 2026-12-27:** `FP4-LEADS.md` records new
+FP4/decode and host-expert leads (CPU-miss MXFP4, weight-stationary multi-token verify, decode-width grouped
+expert chain, opt-in FP8-WMMA prompt arm, NVFP4 planes/calibration, FP4 KV), with delivery file pointers,
+proposed changes and validation/oracle notes.  These are research notes, not measurements yet, and the campaign rules
+(including Rule 1, independent implementation) still apply.  The historical WIP backup patch directory and the spent promotion prompt
 were removed at release — nothing here is applied automatically and the promoted code lives in the delivery;
 the old WIP cuts are recoverable from git history at commits `5402d8124` / `24202254`.
 
@@ -103,6 +111,12 @@ dependencies.
 | **P6** | STEP 6 | Remaining NemoChonk graph overhead: dense/shared-expert/wide-residual fusions, shared-expert overlap, exact fast BF16 dense path | moderate |
 | **P7** | STEP 7 | Residency / prefetch / expert cache interaction at large `-ub`; long-context tuning and final gate ladder | carries the gains into release-shaped arms |
 
+**Added 2026-12-27:** `FP4-LEADS.md` extends the FP4 work beyond prefill into decode/verify and the host-expert
+CPU path (`FP4-L1` MXFP4 in `MOE_CPU_MISS_POOL`, `FP4-L2` weight-stationary multi-token MXFP4 MMVQ,
+`FP4-L3` decode-width grouped NemoChonk FFN chain, `FP4-L4` opt-in FP8-WMMA prompt arm, `FP4-L5` NVFP4
+planes/calibrated packing, `FP4-L6` FP4 KV).  It is not yet measured; the measurement order and oracles are
+in that file.
+
 ## Rules for this campaign
 
 1. **Independent work.**  This campaign is designed from the model architecture, the delivery code and our
@@ -133,6 +147,8 @@ dependencies.
   oracles and exit criteria.
 - [`HANDOVER.md`](HANDOVER.md) — live handover for a fresh session: start here, with the first commands and the
   reading order.
+- [`FP4-LEADS.md`](FP4-LEADS.md) — FP4/decode and host-expert investigation leads (`FP4-L1`..`FP4-L6`), delivery
+  pointers, expected effects, measurement order and negative lessons (added 2026-12-27, no measurements yet).
 
 ## Definition of done (campaign level)
 

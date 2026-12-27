@@ -1,7 +1,8 @@
 # HANDOVER — start a fresh session here
 
-You are continuing the **NemoChonk prefill campaign** for `llama-cpp-rdna-boosts` on `gfx1201` (RDNA4).
-This is a self-contained campaign record.  Read `README.md`, `PLAN.md` and the newest sections of
+You are continuing the **NemoChonk prefill and decode campaign** for `llama-cpp-rdna-boosts` on `gfx1201` (RDNA4).
+The directory name is historical: prefill is STEP 0-7 in `PLAN.md`, decode/FP4 and host-expert leads are in
+`FP4-LEADS.md`.  This is a self-contained campaign record.  Read `README.md`, `PLAN.md` and the newest sections of
 `MEASUREMENTS.md` before changing anything.  Do not use or reference any external engine source code; this is an
 independent implementation on the llama.cpp delivery tree.
 
@@ -36,7 +37,7 @@ independent implementation on the llama.cpp delivery tree.
   may still exist locally; they are disposable.)
 - **What this campaign directory now holds:** documentation/evidence of what was done (`README.md`,
   `HANDOVER.md`, `MEASUREMENTS.md` §§1-24, `results/`, `benchmarks/2026-12-26-nemochonk-prefill-promotion.md`)
-  and material for the remaining work (`PLAN.md`, `HANDOVER.md`, `prompts/`, `tools/`).  The historical WIP
+  and material for the remaining work (`PLAN.md`, `HANDOVER.md`, `FP4-LEADS.md`, `prompts/`, `tools/`).  The historical WIP
   patch backups and the spent promotion prompt were removed at release; the old WIP cuts are recoverable from
   git history at commits `5402d8124` / `24202254` (campaign WIP branch `backup/nemochonk-r655-wip`).
 - **Release actions:** `WORKLOG.md` 261226.024 (promotion) and 261226.025 (merge/tag/push/fork refresh; container
@@ -52,6 +53,12 @@ independent implementation on the llama.cpp delivery tree.
   shipping default first.
 - **STEP 7:** long-context residency / prefetch / expert-cache interaction at large `-ub`, deep-context
   decode/MTP, long-context tuning and final gate ladder.
+- **FP4/decode leads (added 2026-12-27, no measurements yet):** see `FP4-LEADS.md` for `FP4-L1`..`FP4-L6`:
+  (L1) add MXFP4 to `MOE_CPU_MISS_POOL` (currently Q4_K/Q6_K/Q8_0/IQ3_S/IQ2_S only) with AVX2/VNNI/AVX-512
+  multi-token row kernels for the `-ncmoe 40 -lme mirror` host-expert shape; (L2) weight-stationary multi-token
+  MXFP4 MMVQ for the MTP width-4 verify band; (L3) decode-width grouped NemoChonk up -> relu2 + Q8_1 -> down
+  chain; (L4) opt-in FP8-WMMA W4A8 prompt arm; (L5) NVFP4 plane layout / calibrated rounding for future packs;
+  (L6) FP4 KV later.  L1 is the highest-priority fit for this model/run; treat all as leads, not validations.
 - **Open points carried from §21-§22:** the +580.8 MiB 299K compute-buffer growth from the conv+front alloc deps
   stands (arena 17502.6 MiB > 8225.3 MiB floor); 64K A/B is noisy; 131K indexer candidate distribution is still
   unmeasured; unreachable refuted STEP 4 compact/fixed-tiling dead code remains compiled in `mmb.cu`/`mmb.cuh`
@@ -109,8 +116,11 @@ Profile: `~/.cache/rdna-boosts/nemochonk-prefill/profiles/32k-prod-step22-convfr
 2. `wip/nemochonk-prefill/PLAN.md` — STEP 0–7 plan with oracles/exit criteria (remaining work = STEP 6
    leftovers + STEP 7).
 3. `wip/nemochonk-prefill/MEASUREMENTS.md` — §23-§24 are the promotion/release/cleanup records; §22 is the r655
-   full re-validation; §21 is STEP 6 bit 12; §§1-20 are the STEP 0-6 evidence.
-4. `AGENTS.md` — delivery policy (WIP rules, default-on policy, report findings before delivery changes, no new
+   full re-validation; §21 is STEP 6 bit 12; §§1-20 are the STEP 0-6 evidence; §26 points at the FP4/decode
+   investigation leads.
+4. `wip/nemochonk-prefill/FP4-LEADS.md` — FP4/decode and host-expert leads (`FP4-L1`..`FP4-L6`), with
+   delivery file pointers, proposed measurement order, oracles and negative lessons (no measurements yet).
+5. `AGENTS.md` — delivery policy (WIP rules, default-on policy, report findings before delivery changes, no new
    TODO/block without maintainer approval; `llama-cli --single-turn`, `timeout`, `HIP_VISIBLE_DEVICES=0`).
 
 ## Rules / hygiene reminder
@@ -132,7 +142,8 @@ Profile: `~/.cache/rdna-boosts/nemochonk-prefill/profiles/32k-prod-step22-convfr
 > Continue the NemoChonk prefill campaign in `~/llama-cpp-rdna-boosts` (campaign directory
 > `wip/nemochonk-prefill/`, delivery `main` at `f046b583`, release `v20-9c6a37dab-r656`).
 > Read first: `wip/nemochonk-prefill/README.md`, `wip/nemochonk-prefill/PLAN.md`,
-> `wip/nemochonk-prefill/HANDOVER.md`, and `MEASUREMENTS.md` §21-§24 (then the earlier sections as needed).
+> `wip/nemochonk-prefill/HANDOVER.md`, `wip/nemochonk-prefill/FP4-LEADS.md`, and `MEASUREMENTS.md` §21-§24
+> (then the earlier sections as needed).
 > The promoted subset (STEP 1-3, STEP 4/4b, STEP 5 bits 0+2, STEP 6 bits 0-12, derived kq mask) is default ON
 > in delivery blocks `0000`/`0004`/`0005`/`0006`/`0007`/`0010`/`0012`/`0016` with named `FEATURE=0` kill
 > switches (`DIAGNOSTIC.md`/`ENVIRONMENT.md` §70, `scripts/numeric-defaults.tsv` rows `r656-nemochonk-*`);
@@ -140,7 +151,9 @@ Profile: `~/.cache/rdna-boosts/nemochonk-prefill/profiles/32k-prod-step22-convfr
 > evidence (`results/`), prompts and tools for the remaining work; the old WIP patch backups are in git history
 > (`5402d8124`/`24202254`), not on disk.
 >
-> Remaining work: STEP 6 leftovers and STEP 7 (see `HANDOVER.md` / `PLAN.md` / `MEASUREMENTS.md` §21-§22):
+> Remaining work: STEP 6 leftovers and STEP 7 (see `HANDOVER.md` / `PLAN.md` / `MEASUREMENTS.md` §21-§22),
+> plus the new FP4/decode leads in `FP4-LEADS.md` (`FP4-L1`..`FP4-L6`; start with the baseline census and
+> `FP4-L1` MXFP4 in `MOE_CPU_MISS_POOL`):
 > re-assess the biggest fish on the **shipping default** using
 > `profiles/32k-prod-step22-convfront-s8191-r655/` (7164 ms kernel; paired base `7362 ms`), then attack the top
 > item(s) measurement-first (candidates: indexer cap_cols/radix/sample, ffn_act F32 store elision, MoE output
