@@ -6,6 +6,69 @@ The directory name is historical: prefill is STEP 0-7 in `PLAN.md`, decode/FP4 a
 `MEASUREMENTS.md` before changing anything.  Do not use or reference any external engine source code; this is an
 independent implementation on the llama.cpp delivery tree.
 
+## NEXT SESSION — PROMOTION SESSION (start here)
+
+Current delivery `origin/main` at handover is **`9e96e1bd`** (`r666 prepared`: `release.json` is
+`v20-9c6a37dab-r666`, base `9c6a37dab`, tree `576beb2e6702cc0319e239996ce0a6bc8eeb6e52`, tip
+`fc82bdb10`; r666 landed host-expert-coverage steps 1-4 in blocks `0016` + `0019`).  NOTE: on this box
+`refs/tags/v20-9c6a37dab-r666` was not yet present on `origin` at handover — `git fetch --tags` and inspect
+`git log --oneline origin/main` / `release.json` / tags first; coordinate with the maintainer whether r666
+release actions are still owed or a newer revision is the target.  The campaign branch `nemochunk-tuning`
+was rebased onto `9e96e1bd` during this handover; `~/llama.cpp` is on delivery `rdna-boosts` r665
+(`f610b2f7c`) and must be refreshed again to the target tree and rebuilt.
+
+**Goal:** take the two validated-but-unpromoted WIP items through the delivery promotion ladder and the
+normal release sequence back onto `main` (maintainer approval required for block edits, numeric decisions and
+the release commit/tag/push — report findings first, per `AGENTS.md`).
+
+1. **Sync first.** `git fetch origin --tags`; rebase `nemochunk-tuning` onto the latest `origin/main`; check
+   whether a newer release than r666 exists.  Refresh `~/llama.cpp` to the target release tree with
+   `scripts/fork-refresh.sh --build --yes` (no `--push`) and rebuild `build-rocm`; note r666 changed blocks
+   `0016` + `0019` (host-expert cgroup coverage), so re-check both WIP ports against the new tree.
+2. **Promotion candidates** (review both; decide/ask which are in scope):
+   - **A. Host-pool partial-repair fix** — `~/llama.cpp` branch **`wip/nemochonk-decode-r665`** commit
+     **`7a5c3201b`** (same one-file `moe-expert-cache.cu` change as `99b5a5cf9`): covering-pool partial
+     tables take the sub-mirror current-routing repair path, map entries left at `-1`; kill switch
+     `MOE_HOST_POOL_PARTIAL_REPAIR` (default 1, `=0` restores async cold map).  Ownership: blocks **0008**
+     (`devremap_partial_repair_locked` / `devremap_submirror_job_locked`, beside r643's partial-pinned
+     predicate) + **0012** (`devremap_prep_locked` map construction).  Class: **exact** (same bytes/text,
+     no arithmetic change).  Evidence §30/§31: Q4_K_XL mirror plain 64.1 / MTP-3 79.4 vs baseline 62.6/73.9;
+     MXFP4 62.5/79.6 vs 61.0/73.5; 8K anchors preserved.  Needs `DIAGNOSTIC.md`/`ENVIRONMENT.md` new
+     section row and `scripts/numeric-defaults.tsv` exact row; run `validate-set.sh`,
+     `gate-moe-devremap-partial.sh`, `gate-host-pool.sh`, `gate-moe-residency-repro.sh`,
+     `gate-prefill-logits.sh`, text/logit oracles, cross-arch builds.
+   - **B. Decode-width fused lightning indexer + `kv_rows` sparse decode attention** — branch
+     **`wip/nemochonk-indexer-r665`** commit **`710f774b5`** (`lightning-indexer-topk.cu`, `llama-graph.cpp`,
+     `nemochonk.cpp`): decode-width (`tokens <= 7`) warp-cooperative score/filter + parallel merge + sorted
+     select, and `n_tokens <= 8` routed through the existing `kv_rows` + compact-mask attention form,
+     skipping the 2048-element argsort when sorted rows are available.  Kill switches
+     `LLAMA_NEMOCHONK_DECODE_INDEXER=0` and `LLAMA_NEMOCHONK_DECODE_SPARSE=0` (both default 1).  Ownership
+     likely blocks **0010** (indexer op decode path / model wiring) + **0012** (`build_attn` decode sparse
+     branch + env helpers) — confirm line ownership against `patches/`.  Class: the fused indexer is
+     **exact**; the decode sparse rows attention is a **family-switch** numeric change (same class as the
+     existing r656 sparse-attention row) and needs a decode-width numeric record / `GREEDY-PURITY.md` §46
+     evidence (the existing 8K/32K KLD point is prefill and does not reach decode width), plus maintainer
+     decision and `scripts/numeric-defaults.tsv` update.  Evidence §32: 131K plain 59.2 vs 54.9 (+7.8 %),
+     131K MTP-3 63.1 vs 52.6 (+20 %), 262K plain 56.4 vs 47.8 (+18 %), 262K MTP-3 61.4 vs 42.1 (+45.8 %);
+     fused indexer parity with dense reference (59.2 vs 59.1, 63.1 vs 62.9); op oracle ALL PASS; anchors
+     `77e8cc853f26` / `c9756d944848` / `271c568b23d5`; prefill 8K/32K logits `0.000000`.  Owed:
+     `gate-prefill-logits.sh`, `test-recurrent-state-depth`, decode numeric record, cross-arch builds,
+     `validate-set.sh`, `check-offline-tests.sh` if any policy/option surface changes.
+3. **Promotion ladder / records.** Cut a clean canonical chain from the target `release.json.base` with
+   `scripts/apply-all.sh`; fold each approved change into its owning blocks (`git commit --amend`/re-cut — **ask
+   before adding/renumbering any block**); update `patches/README.md`, `DIAGNOSTIC.md`/`ENVIRONMENT.md` new
+   sections (same section numbers), `scripts/numeric-defaults.tsv`, `INVARIANTS.md`, `GREEDY-PURITY.md` (if
+   family-switch), `benchmarks/` dated record, `WORKLOG.md` entry, `CONTRIBUTORS.md` only if credit changes.
+   Regenerate with `scripts/make-patches.sh` / `scripts/make-release.sh`, then run `scripts/validate-set.sh` and
+   the named gates/evidence ledger (`scripts/gate-evidence.sh`), including gfx1100/gfx1151 cross-arch builds.
+4. **Release sequence.** Commit on `main`, tag the next revision (take the number from existing tags with
+   `git tag --list 'v*-r*' | sed 's/.*-r//' | sort -n | tail -1`, checking whether r666 itself still needs
+   tagging/pushing), push `main` + tag, run `scripts/fork-refresh.sh --push --yes` (personal fork ONLY — never
+   push `~/llama.cpp` upstream), let the off-host worker publish containers and verify with
+   `scripts/build-containers.sh --verify-only`; record release actions in `WORKLOG.md`.  Campaign remains
+   OPEN for STEP 6 leftovers + STEP 7 unless the maintainer closes it (then move to `archive/work/` and update
+   `wip/CAMPAIGNS.md`, no stub).
+
 ## 2026-12-27 continuation addendum 3 — decode-width lightning indexer + sparse attention fix (§32)
 
 - **WIP branch / state.** New branch `~/llama.cpp` **`wip/nemochonk-indexer-r665`** at **`710f774b5`**
