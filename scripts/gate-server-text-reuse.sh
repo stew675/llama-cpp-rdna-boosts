@@ -44,8 +44,9 @@
 #            abort in either arm (children cloned before the splice used to keep stale tokens/spans).
 #   HARD  7. MULTI-SLOT ISOLATION (2 slots, --no-kv-unified): after seeding slot 0 with split tokens
 #            and slot 1 with an unrelated prompt, the default arm splices only for auto/`id_slot:0`
-#            and NOT when pinned to slot 1 (which evaluates the full canonical prompt); concurrent
-#            requests on both slots complete.
+#            and NOT when pinned to slot 1 (which evaluates at least the full canonical tail -- the
+#            full prompt or a shared prompt-cache restore, since LLAMA_SERVER_CACHE_KEEP keeps the
+#            entry auto just restored); concurrent requests on both slots complete.
 #   HARD  8. UNIFIED 4-SLOT CONCURRENCY SMOKE: four concurrent requests (one split re-send, three
 #            other prompts) on `-np 4 --kv-unified` all answer HTTP 200 and the server stays alive,
 #            with no GGML_ASSERT / crash marker in its log.
@@ -545,12 +546,16 @@ else
 fi
 
 # 7. multi-slot isolation
+# pin to slot 1 must NOT text-reuse slot 0's cached tokens.  It may still restore a matching prompt-cache
+# entry from the shared cache (LLAMA_SERVER_CACHE_KEEP, default on, keeps the entry the auto request just
+# restored), so the isolated condition is "not a tail splice" (prompt_n > tail + 2) and no more than full.
 M_TAIL=$(jget "$ON/multislot.json" multislot.tail); M_FULL=$(jget "$ON/multislot.json" multislot.full)
 M_AUTO=$(jget "$ON/multislot.json" multislot.auto); M_PIN1=$(jget "$ON/multislot.json" multislot.pin1)
 M_PIN0=$(jget "$ON/multislot.json" multislot.pin0)
 if [ -n "$M_AUTO" ] && [ "$M_AUTO" -le $((M_TAIL + 2)) ] 2>/dev/null \
-   && [ "$M_PIN1" = "$M_FULL" ] && [ "$M_PIN0" -le $((M_TAIL + 2)) ] 2>/dev/null; then
-    pass "multi-slot: auto selects slot 0 and splices ($M_AUTO), pin to slot 1 keeps full canonical ($M_PIN1), pin to slot 0 splices ($M_PIN0)"
+   && [ -n "$M_PIN1" ] && [ "$M_PIN1" -gt $((M_TAIL + 2)) ] && [ "$M_PIN1" -le "$M_FULL" ] 2>/dev/null \
+   && [ "$M_PIN0" -le $((M_TAIL + 2)) ] 2>/dev/null; then
+    pass "multi-slot: auto selects slot 0 and splices ($M_AUTO), pin to slot 1 does not splice ($M_PIN1 of $M_FULL, a prompt-cache restore or full), pin to slot 0 splices ($M_PIN0)"
 else
     fail "multi-slot isolation wrong: auto=${M_AUTO:-?} pin1=${M_PIN1:-?} (full $M_FULL) pin0=${M_PIN0:-?} tail=$M_TAIL"
 fi

@@ -78,7 +78,7 @@ with `BLOCK_CLOSURE_STRICT=1` -- the acceptance form: **0 rows** at r383, allowl
 | `0013` | **F5/F6** | the MTP draft family: adaptive draft depth, the draft vocabulary subset, the draft reserve | gates `gate-moe-residency-repro.sh`, `gate-mtp-dev-rows.sh`, `gate-spec-*` |
 | `0014` | **F6** | the streamed KV: the growable region, the fixed-VRAM window, the attendance pool, the MTP draft ring | all three placements **opt-in, default OFF** since r247; `gate-kv-residency.sh` |
 | `0015` | **F6** | the UMA GTT expert store and the `-lme` host-expert budget | `gate-uma-experts.sh` (APU; since r434 its `lazyon`/`lazyoff` arms grade the fit arithmetic against the FILE, and its `off` arm the kill switch's ordering), `gate-host-pool.sh` (discrete) |
-| `0016` | **F6** | the server: prompt admission, the KV full stop, fair share/duty, idle-slot parking, the prompt-cache buffer pool, the cached-token splice for a re-tokenized re-sent turn, the disk prompt cache | `gate-prefill-fairness.sh`, `gate-prefill-duty.sh`, `gate-prefill-progress.sh` (gate 72), `gate-kv-admit.sh`, `gate-park-idle-slots.sh`, `gate-cache-ram.sh`, `gate-cache-disk.sh` (gate 73), `gate-server-text-reuse.sh` (gate 71) |
+| `0016` | **F6** | the server: prompt admission, the KV full stop, fair share/duty, idle-slot parking, the prompt-cache buffer pool and restored-prompt retention (`LLAMA_SERVER_CACHE_KEEP`), the cached-token splice for a re-tokenized re-sent turn, the disk prompt cache | `gate-prefill-fairness.sh`, `gate-prefill-duty.sh`, `gate-prefill-progress.sh` (gate 72), `gate-kv-admit.sh`, `gate-park-idle-slots.sh`, `gate-cache-ram.sh`, `gate-cache-disk.sh` (gate 73), `gate-server-text-reuse.sh` (gate 71) |
 | `0017` | **F6/F7** | the CLI/args surface, the two catalogues and the three generated docs | `check-gen-docs.sh` + `check-offline-tests.sh` |
 | `0018` | **F7** | the load-time model scan and the CPU multimodal-projector file mapping | `gate-model-scan.sh` (gate 64), `gate-mtmd-mmap.sh` (gate 69) |
 | `0019` | **F5/F6** | the two-lane prefill (`--two-lane-prefill` / `-tlp`, default off) | `gate-two-lane-prefill.sh` (gate 67) |
@@ -1613,12 +1613,17 @@ Run the GPU gates **alone**: two concurrent GPU jobs change the arena/band layou
     used to run while the entry was still in `states`, which made the pool drop big buffers it could have kept).
     It also prints the figure at `-lv 4`: `cache footprint: X MiB reserved = Y MiB in N state(s) + Z MiB spare in M
     buffer(s), limit L MiB`, plus a per-entry `S MiB of state, R MiB reserved` -- **neither line existed before, so
-    the cache was invisible at every verbosity**.  The gate drives three arms on the dense 4B shape (2 slots,
-    `--kv-unified`, `LLAMA_SERVER_LAZY_IDLE_SLOTS=0` so every idle slot is published to the cache): `limit`
-    (`--cache-ram 2048`), `evict` (`--cache-ram 1024`, the make-room path must fire) and `reuseoff`
-    (`LLAMA_SERVER_CACHE_REUSE=0`, the reporter's workaround, no pool at all).  HARD: the census exists, every
-    update reads `reserved <= limit`, every entry reserves at most 2x its state + 32 MiB, the pool and the
-    eviction path really ran, and no arm aborts.  A build without capacity accounting cannot pass: it has no
+    the cache was invisible at every verbosity**.  The gate drives five arms on the dense 4B shape (2 slots,
+    `--kv-unified`, `LLAMA_SERVER_LAZY_IDLE_SLOTS=0` so every idle slot is published to the cache for the
+    footprint arms): `limit` (`--cache-ram 2048`), `evict` (`--cache-ram 1024`, the make-room path must fire),
+    `reuseoff` (`LLAMA_SERVER_CACHE_REUSE=0`, the reporter's workaround, no pool at all), and the r666 keep
+    arms `keep` (default `LLAMA_SERVER_CACHE_KEEP`) / `keepoff` (`LLAMA_SERVER_CACHE_KEEP=0`): two requests on
+    one cached conversation, the second arriving while the first request's slot still runs, must restore
+    `>= 599` of 600 tokens and log `(entry kept)` with the default, and restore `0` with no kept line under the
+    kill switch.  HARD: the census exists, every update reads `reserved <= limit`, every entry reserves at most
+    2x its state + 32 MiB, the pool and the eviction path really ran (a spared buffer observed or a
+    `prompt cache spare buffer reused` `-lv 4` line, because with the kept entry the recycle and `take()` can
+    land in one save), both keep arms have the right `cache_n`, and no arm aborts.  A build without capacity accounting cannot pass: it has no
     census to bound, which is exactly the pre-fix state.  Measured r488 (gfx1201, 1 R9700): `limit` worst
     reserved **1423.2 of 2048 MiB** with 128 entry lines and 0 excess over 2x, `evict` **987.1 of 1024 MiB** with
     13 evictions, `reuseoff` **979.1 of 2048 MiB** with no spare buffer at all; the same traffic on the r487 build

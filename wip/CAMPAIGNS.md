@@ -1,3 +1,13 @@
+> **ARCHIVED (2026-12-27, r660): PR #666 restored-prompt prompt-cache keep landed in block `0016`** --
+> contributor PR #666 (`@briansp2020` `register`) was merged into `main` (`4fd34f19`) for the formal
+> merged-PR acknowledgement, then folded into existing block `0016` in `v20-9c6a37dab-r660` (tree
+> `dd3dec988ebb718113901efdf5326fbc885f6e81`, derived tip `7b94f9c5d`): a restored prompt-cache entry stays
+> in the cache at the front of the eviction list while its slot runs (`LLAMA_SERVER_CACHE_KEEP`, default on,
+> `=0` restores consume-on-restore).  Gate 62 gains `keep`/`keepoff` arms and the take() reuse census.  The
+> submission dir is preserved (no stub) under `archive/work/pr-666-prompt-cache-keep-restored-r657/`; record
+> `WORKLOG.md` 261227.003, `INVARIANTS.md` r660, `patches/README.md` 261227.003,
+> `benchmarks/2026-12-27-pr666-prompt-cache-keep.md`.
+
 > **ARCHIVED (2026-12-26, r654): PR #661 Q8_1 cache offset-view key walk landed in blocks `0000` + `0012`** --
 > contributor PR #661 (`@overdoingism` `register`) was merged into `main` (`00e2d5d8`) for the formal
 > merged-PR acknowledgement, then folded by line ownership into existing blocks `0000` (six of seven sites plus

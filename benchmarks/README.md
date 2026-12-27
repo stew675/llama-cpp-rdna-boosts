@@ -24,6 +24,16 @@ gamut; the **v1** record (curl + `/completion`) is preserved for history.
 > clean-apply build; depth-16384 3-GPU hybrid 38.71 t/s unpinned) and the
 > benchy depth-16384 protocol in `wip/HANDOFF.md`.
 
+## 2026-12-27 — PR #666 restored prompts stay in the prompt cache (r660)
+
+**`WORKLOG.md` 261227.003** + [`2026-12-27-pr666-prompt-cache-keep.md`](2026-12-27-pr666-prompt-cache-keep.md) —
+a restored prompt-cache entry stays in the cache at the front of the eviction list while its slot runs, so a
+second request on the same conversation restores the cached prefix (`keep`: 600 of 600 tokens, prompt_n 3 vs
+`keepoff`: 0, prompt_n 603 on the 4B gate arm).  Default on, `LLAMA_SERVER_CACHE_KEEP=0` restores consume-on-
+restore; gate 62 gains `keep` / `keepoff` arms.  `gate-cache-ram`, `gate-cache-disk` (18/18),
+`gate-park-idle-slots`, `gate-ckpt-reuse`, `gate-server-text-reuse` (20/20), `gate-kv-admit` and prefill-logit
+(-0.000000 / 100.000 %) PASS; coherence unchanged on gfx1201/gfx1100/gfx1151.
+
 ## 2026-12-26 — PR #665 unified-KV out-of-order bulk compaction (r658)
 
 **`WORKLOG.md` 261226.028** + [`2026-12-26-pr665-kv-park-bulk-move.md`](2026-12-26-pr665-kv-park-bulk-move.md) —
