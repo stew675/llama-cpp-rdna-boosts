@@ -53,6 +53,35 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261226.028 amendment (r658, contributor PR #665, register @briansp2020): unified-KV out-of-order compaction moves cells in bulk (`0012` + `0014`)
+
+**What it carries.**  Block `0012` (`src/llama-kv-park.cpp`, `src/llama-kv-cells.h`, `src/llama-kv-cache.h`,
+`tests/test-kv-cache.cpp`) adds `llama_kv_cache::cells_move()` -- reads each layer's K/V rows in coalesced
+ranges (read-ahead capped at 2x moved rows), reorders them in host memory and writes each tensor once -- and
+`llama_kv_cells::mv(src, dst)` for bulk cell metadata; `park_move()` uses `cells_move()` beyond 32 block copies;
+`seq_compact()` keeps block moves for an in-order layout within that budget, leaves leading in-place cells alone,
+and uses `cells_move()` for a non-monotonic or many-piece layout, removing the scratch cell and its full-cache
+refusal.  Block `0014` adds `cells_move()`'s `kv_pool_invalidate()` call beside `park_move()`'s (the attendance
+pool edge; closure stays 17 within ratchet 32).  `tests/test-kv-cache.cpp` gains the bulk-`mv` metadata case.
+No new block, env var, CLI option, `#define`, numeric register row or `TODO.md` change; block `0012`/`0014`
+commit messages carry the r658 note.
+
+**Evidence (tree `9fd90179aa796b766249b17c967f6945e35de01b`, derived tip `1458c6e73`, release `v20-9c6a37dab-r658`).**
+`scripts/validate-set.sh` PASS (strict 21/21, tree match, closure 17 within 32, block syntax 73 within 76, rung 0
+unexplained, hub churn 0, credit 0 debt, numeric 62 rows); whole-set `all` build rc 0 on gfx1201, gfx1100
+(`fingon`) and gfx1151 (`halo`); `gate-park-idle-slots.sh` PASS on 3-GPU tensor default (8 park / 6 unpark,
+post-concurrency compaction traced, E == lazyoff), 1-GPU tensor q8_0/27B and 2-GPU layer q8_0/27B, journal clean;
+`gate-ckpt-reuse.sh` PASS; `gate-state-pipe.sh` PASS; `gate-prefill-logits.sh` **-0.000000 / 100.000 %**
+(NemoChonk MXFP4 2-device tensor q8_0 `--ctx 512 --chunks 2 --ub 2048`, pinned, journal clean); coherence
+Qwen3.5-4B Q8_0 `111 chars sha=7e6229b260f6` (1 GPU and 3-GPU tensor), gfx1100 9B `116 chars sha=0fcee4c7c9cb`,
+gfx1151 4B `111 chars sha=7e6229b260f6`; `test-kv-cache` rc 0 on all three; `check-gen-docs.sh`,
+`check-shlib-symbols.sh` (16/16), `check-windows-paths.sh`, `check-windows-portability.sh`,
+`build-containers.sh --check-module` and `check-offline-tests.sh` PASS.  Local 5 260-cell 44-block compaction
+A/B: 1 GPU 0.266 -> 0.262 s, 2-GPU layer 0.315 -> 0.311 s, 2-GPU tensor 0.527 -> 0.339 s (32 kept).
+The initial gfx1151 failure was a stale-build artifact on `halo` (its build script predated r649's ccache
+depend-mode update); updating it and a clean rebuild passes.  Submission archived at
+`archive/work/pr-665-kv-park-bulk-move-r656/`.
+
 ### 261226.026 amendment (r657, no external contribution): NemoChonk deep-context decode cliff — fused filtered indexer limited to prefill widths + decode/verify dense top-k mask fallback (`0012`)
 
 **What it carries.**  Block `0012` only (`src/models/nemochonk.cpp` `build_indexer_top_k` and

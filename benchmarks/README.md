@@ -24,6 +24,15 @@ gamut; the **v1** record (curl + `/completion`) is preserved for history.
 > clean-apply build; depth-16384 3-GPU hybrid 38.71 t/s unpinned) and the
 > benchy depth-16384 protocol in `wip/HANDOFF.md`.
 
+## 2026-12-26 — PR #665 unified-KV out-of-order bulk compaction (r658)
+
+**`WORKLOG.md` 261226.028** + [`2026-12-26-pr665-kv-park-bulk-move.md`](2026-12-26-pr665-kv-park-bulk-move.md) —
+`cells_move()` reads each tensor's rows once, reorders them in host memory (read-ahead capped at 2x moved rows)
+and writes once; `seq_compact()`/`park_move()` use it beyond 32 block copies, and the old cell-by-cell scratch
+path is gone.  Local 44-block compaction A/B was neutral on 1 GPU / layer and 36 % faster on 2-GPU tensor;
+`gate-park-idle-slots.sh`, `gate-ckpt-reuse.sh`, `gate-state-pipe.sh` and prefill-logit (0.000000 / 100.000 %)
+PASS; coherence unchanged on gfx1201/gfx1100/gfx1151.
+
 ## 2026-12-26 — server `pool_groups` / `pool_unit` embeddings API validation (r654, TODO #500)
 
 **`WORKLOG.md` 261226.020** + [`2026-12-26-r654-pool-groups-server-test.md`](2026-12-26-r654-pool-groups-server-test.md) —

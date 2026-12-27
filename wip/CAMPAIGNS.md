@@ -1440,3 +1440,8 @@ here as a stub.  Follow-up open item: `TODO` #443 (`gate-arch-variants.sh` at th
 foreign gfx1100 library/gate owed).  See `WORKLOG.md` 261217.008-.011.
 
 **Closed (r629, 2026-12-24).**  `upstream-rebase-261224/` - the re-base of the r628 delivery onto the 2026-12-24 upstream snapshot `9c6a37dab` (143 commits, 10 hops) - was released as **`v20-9c6a37dab-r629`** and left `wip/`: the 21-block set (20 official `0000`-`0019` + temporary `0300`, 0 optional) was re-cut on `9c6a37dab`, tree `f7b4958ebb9bc15328dc0fa6a525715943ec60ee`, derived tip `6e4e396d6`; `validate-set.sh`, `check-gen-docs.sh`, `check-offline-tests.sh`, `check-credit.sh`, `check-rung-file-sets.py`, `check-shlib-symbols.sh` (16/16) and `preserve.py` (LOST 0, FA 7742) all PASS; the full HOP-10/op/cross-arch ladder is recorded on tree `f7b4958eb`; the personal fork `rdna-boosts` branch was re-cut and pushed; the campaign record moved whole to [`../archive/work/upstream-rebase-261224/`](../archive/work/upstream-rebase-261224/README.md) and is not kept here as a stub.  Follow-ups: `TODO` #498 (pre-existing gemma4 prune null-buffer abort), #499 (APU `gate-uma-experts.sh` on `halo`), #500 (`pool_groups` server unit test).  See `WORKLOG.md` 261224.017-.027.
+
+**Archived (r658, 2026-12-26).**  `pr-665-kv-park-bulk-move-r656/` — contributor PR #665 (base r656) — folded
+into blocks `0012` + `0014` (bulk `cells_move()`/`mv()` for out-of-order unified-KV compaction) and moved whole
+to [`../archive/work/pr-665-kv-park-bulk-move-r656/`](../archive/work/pr-665-kv-park-bulk-move-r656/RESOLUTION.md),
+no stub left.  See `WORKLOG.md` 261226.028.

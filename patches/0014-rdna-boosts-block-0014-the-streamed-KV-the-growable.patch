@@ -1,4 +1,4 @@
-From 49e21918563ad34e495132d8d977d7be482868f9 Mon Sep 17 00:00:00 2001
+From de3005818cc55044efb235acd81201f4cf53217a Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:54 -0600
 Subject: [PATCH 14/20] rdna-boosts: block 0014: the streamed KV: the growable
@@ -80,6 +80,8 @@ LLAMA_KV_REGION_DEBUG grow line also logs a slide whose mapped total did not cha
 changes mapped_host only).  No new env var, option, define or block.
 
 r638 (contributor PR #646, register @briansp2020): ggml_cuda_kv_is_windowed() reports whether a K/V data pointer belongs to a windowed KV region (the RDNA3_0 GQA-16 attention kernel reads K/V directly and declines such regions).
+
+r658 (block split for contributor PR #665): `cells_move()` also calls `kv_pool_invalidate()`, like `park_move()`.
 ---
  common/CMakeLists.txt                         |    3 +
  common/common.cpp                             |  392 +-
@@ -107,7 +109,7 @@ r638 (contributor PR #646, register @briansp2020): ggml_cuda_kv_is_windowed() re
  src/llama-graph.cpp                           |   13 +
  src/llama-kv-cache.cpp                        |   44 +-
  src/llama-kv-cache.h                          |   25 +-
- src/llama-kv-park.cpp                         |    5 +
+ src/llama-kv-park.cpp                         |    6 +
  src/llama-kv-region.cpp                       |  758 +++
  src/llama-kv-region.h                         |   49 +
  src/llama-memory-hybrid-idx.cpp               |   41 +
@@ -122,7 +124,7 @@ r638 (contributor PR #646, register @briansp2020): ggml_cuda_kv_is_windowed() re
  tests/test-recurrent-state-depth.cpp          |    1 +
  tests/test-spec-type-exclusion.cpp            |   83 +
  tests/test-speculative-adaptive.cpp           |  235 +
- 41 files changed, 9999 insertions(+), 353 deletions(-)
+ 41 files changed, 10000 insertions(+), 353 deletions(-)
  create mode 100644 common/fit-draft-balance.h
  create mode 100644 tests/test-fit-draft-balance.cpp
 
@@ -10440,7 +10442,7 @@ index 4edd0fee8..6e0aadefd 100644
      return true;
  }
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index a327c9343..bda56c82a 100644
+index 3c6bf8c20..10608c78a 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
 @@ -173,7 +173,7 @@ public:
@@ -10500,7 +10502,7 @@ index a327c9343..bda56c82a 100644
      std::map<llama_seq_id, std::pair<uint32_t, uint32_t>> parked;
  
      // the lowest parked cell, or the cache size
-@@ -671,6 +691,9 @@ public:
+@@ -674,6 +694,9 @@ public:
      bool is_streaming(uint32_t n_kv_asked) const;
  
      // wip/adaptive-kv-stream-comparison: this cache is windowed, so its spill can be staged (§2.5)
@@ -10511,10 +10513,18 @@ index a327c9343..bda56c82a 100644
      // the K/V views of the compact pool (same 4-D layout as get_k/get_v, n_kv = the pool's cells)
      ggml_tensor * get_k_pool(ggml_context * ctx, int32_t il) const;
 diff --git a/src/llama-kv-park.cpp b/src/llama-kv-park.cpp
-index 3febc3715..aa79567f7 100644
+index bece88405..edb2be1ec 100644
 --- a/src/llama-kv-park.cpp
 +++ b/src/llama-kv-park.cpp
-@@ -139,7 +139,10 @@ void llama_kv_cache::park_move(uint32_t src, uint32_t dst, uint32_t n) {
+@@ -160,6 +160,7 @@ void llama_kv_cache::cells_move(const std::vector<uint32_t> & src, uint32_t dst)
+ 
+     v_cells[0].mv(src, dst);
+ 
++    kv_pool_invalidate(); // as in park_move
+ }
+ 
+ void llama_kv_cache::park_move(uint32_t src, uint32_t dst, uint32_t n) {
+@@ -246,7 +247,10 @@ void llama_kv_cache::park_move(uint32_t src, uint32_t dst, uint32_t n) {
  
      // wip/kv-residency (TODO #118) B-A: a park moves cells in place (a copy, not a writer), so the pool's
      // residency claims no longer describe the mirror.
@@ -10525,7 +10535,7 @@ index 3febc3715..aa79567f7 100644
  static std::pair<uint32_t, uint32_t> llama_kv_cache_seq_run(const llama_kv_cells & cells, llama_seq_id seq_id);
  
  void llama_kv_cache::park_compact() {
-@@ -189,7 +192,9 @@ static std::pair<uint32_t, uint32_t> llama_kv_cache_seq_run(const llama_kv_cells
+@@ -296,7 +300,9 @@ static std::pair<uint32_t, uint32_t> llama_kv_cache_seq_run(const llama_kv_cells
  }
  
  bool llama_kv_cache::seq_park(llama_seq_id seq_id) {
