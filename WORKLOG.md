@@ -16,6 +16,61 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261227.018 -- `wip/bench-56gb/` wrapped up and archived; ballast utilities moved to `utilities/ballast/`; r666 cgroup-rig and 93 GiB control results recorded
+
+**Scope.**  Docs, utilities and one tooling gate-script path update only.  No delivery patch artifact changed
+(`patches/*.patch`, `rdna-boosts-all.patch`, `release.json`, `optional/*/*.patch` untouched), no block, env var,
+CLI option or `TODO.md` item was added or closed, and `scripts/validate-set.sh` is not owed for this docs/utilities
+change.  No tag, release, fork push or container publish was performed.
+
+**Utility relocation.**  `wip/bench-56gb/ballast.c` and `gpu-ballast.c` moved to [`utilities/ballast/`](utilities/ballast/README.md)
+(`git mv`; compiled binaries stay ignored, not committed).  New `utilities/ballast/README.md` documents both build
+commands, host ballast (`mlock`, fractional GiB, 31 / 32.4 GiB on the 93 GiB box for a 59 GiB field box), GPU
+ballast (`HIP_VISIBLE_DEVICES` / `-d`, fixed GiB or `--leave-free <GiB>`, eviction re-touch, SIGINT/SIGTERM free),
+the `RLIMIT_MEMLOCK`/sudo/systemd-scope caveats and the outside-the-target-scope rule.  `utilities/README.md` lists
+the tool; `scripts/gate-host-read-transport.sh`'s default `BALLAST` path and build hint now point at
+`utilities/ballast/`, and its `--with-starve` argument parsing now happens before the ballast setup block so the
+relocated path is actually reached (the block previously tested `WANT_SCOPE` before the flag was parsed).  Active
+references updated in `COMMUNITY-CONFIG.md`, `archive/work/bench-56gb/{README,RESULTS}.md`, `benchmarks/README.md`,
+`benchmarks/2026-12-27-host-expert-coverage-cgroup.md`, `patches/README.md` (path text only),
+`wip/kv-residency-cleanup/README.md`, `.gitignore`, and `wip/CAMPAIGNS.md`; dated historical records keep their
+historical `wip/bench-56gb` paths per the move rule.
+
+**Campaign close-out and archive.**  `wip/bench-56gb/` moved whole to
+[`archive/work/bench-56gb/`](archive/work/bench-56gb/README.md) with no stub.  README/RESULTS gained a close-out
+section and the `wip/CAMPAIGNS.md` table row was replaced by an archive banner.  r666 cgroup-rig results recorded
+from `runs/cov-auto`, `cov-auto90b` and `cov-lme52` (plus the extra 80 % `cov-auto90` log): the placement line
+reports **55.7-55.9 GiB** in the 56 GiB cgroup instead of the host's ~78 GiB; default `-lme auto` with
+`MOE_HOST_LIMIT_FRAC=80` still lands partial (45 648.3 MiB = 44.6 GiB < 46.84 GiB set, `COMPLEMENT 488/512`, 95.3 %);
+`MOE_HOST_LIMIT_FRAC=90` covers the set in bytes and resolves `NEAR-MIRROR 510/512` (2 slots in the 1 024 MiB arena);
+explicit `-lme 47` / `-lme 52` resolves `MIRROR 512/512`, and `-lme 52` prints the loader guard WARN naming set
+47 962.5 MiB (46.84 GiB), 100.0 % coverage, `-lme 47` mirror value and available 57 191.2 MiB (55.9 GiB).  Details:
+`benchmarks/2026-12-27-host-expert-coverage-cgroup.md` and `INVARIANTS.md` r666.
+
+**Owed-run audit.**  `-sm tensor` mirror rows closed/refuted (`host-expert-mirror` RESOLUTION, 2026-11-05); KV-pool
+32k/64k high-hit rows closed/moot (`kv-residency-cleanup` §2.4 closed at r247, derived size not a knob);
+`MOE_HOST_POOL_H2D` / `_ALLOC` rows closed (`host-expert-mirror` RESOLUTION: no transport movement); split-sweep
+`(47, auto)` and `(44, auto)` covered by the archived host-expert-parity crossover, while explicit paired arena
+`(40, 26)` / `(34, 32)` remain unmeasured (campaign closed at r224; expensive 200k-context sweep, needs a
+decision).  The **93 GiB control row** (no cgroup, no ballast) was run on 2026-12-27 as a placement/verdict control
+(`llama-cli`, Flash-Next GSQ-RCO-IQ3_S, 1 024 MiB arena, `MOE_EXPERT_HEATMAP=load`, `HIP_VISIBLE_DEVICES=0`,
+`ROCBLAS_USE_HIPBLASLT=0`): available **81 994.4 MiB = 80.1 GiB**, default auto budget the whole set 47 962.5 MiB,
+`MIRROR 512/512 slots (100.0 % coverage)`, fills buffered (log kept at
+`archive/work/bench-56gb/runs/93g-control/server.log`, ignored like the other run logs).  The **cold-page-cache
+mirror arm** was not run: it is a full ~4 min 56 GiB rig row on a tree/model that have moved since the 2026-11-05
+warm matrix, so it needs a methodology decision.  Both unmeasured arms are reported in the campaign README/RESULTS
+and left for the maintainer.
+
+**Verification.**  Both C utilities compile with their documented commands (`gcc -O2 -o ballast ballast.c`;
+`gcc -O2 -D__HIP_PLATFORM_AMD__ -I/opt/rocm/include -o gpu-ballast gpu-ballast.c -lamdhip64`), and `gpu-ballast --help`
+runs.  `bash -n scripts/gate-host-read-transport.sh` OK; default `BALLAST` resolves to the built
+`utilities/ballast/ballast` (executable), and `BALLAST=/nonexistent ./scripts/gate-host-read-transport.sh --with-starve`
+exits 2 with the relocated `utilities/ballast/ballast.c` build hint.  Full default gate mode was attempted but
+its 8 arms exceeded the 900 s bound (last arm still running, killed cleanly), so a bounded smoke was run with
+`NGEN=1`: **32 PASS / 1 FAIL**, the single failure being the decode-rate assertion (`0.0 t/s` from one generated
+token) — all text/transport/census/verdict/mlock assertions passed.  `scripts/check-credit.sh` PASS (66 handles,
+252 rows, 0 debt); `git diff --check` clean.
+
 ## 261227.017 (r666, `wip/host-expert-coverage` closed) -- cgroup-aware host-expert memory, the visible RESOLVED verdict + `/props` field, and the `-lme` budget explanation (`0016` + `0019`)
 
 **Scope.**  The remaining `host-expert-coverage` work (steps 1-4 in the campaign README) is landed in existing

@@ -210,7 +210,7 @@ with a q8_0 KV cache, and `-b 4096 -ub 4096` (1018) is the sweet spot on this bo
 
 ## Qwen4-35B-A3B on a 16 GiB card: let the host-expert cache manage the whole set (issue #653 follow-up)
 
-Measured on one gfx1100 (16 GiB emulated with `wip/bench-56gb/gpu-ballast --leave-free 15.8`), ROCm 10.2,
+Measured on one gfx1100 (16 GiB emulated with `utilities/ballast/gpu-ballast --leave-free 15.8`), ROCm 10.2,
 Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS, `llama-server`, 192k `q4_0` KV, `draft-mtp n_max=3`,
 `MOE_EXPERT_HEATMAP=load`: 1024-token warm generation, then five 512-token sustained decode requests (short), and
 separately two 58.7k-token prefill + 256-token decode requests (long).  The model's host expert set is

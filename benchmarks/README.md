@@ -27,7 +27,7 @@ gamut; the **v1** record (curl + `/completion`) is preserved for history.
 ## 2026-12-27 — host-expert coverage: cgroup-aware loader figure, visible verdict, `/props`, `-lme` guard (r666)
 
 **`WORKLOG.md` 261227.017** + [`2026-12-27-host-expert-coverage-cgroup.md`](2026-12-27-host-expert-coverage-cgroup.md) —
-the 56 GiB cgroup rig (`wip/bench-56gb/run.sh`) now sizes the loader from **55.7-55.9 GiB** instead of the host's
+the 56 GiB cgroup rig (`archive/work/bench-56gb/run.sh`) now sizes the loader from **55.7-55.9 GiB** instead of the host's
 ~78 GiB (`host_experts_available_bytes` and `pool_available_ram_bytes` walk cgroup v2 ancestors); the RESOLVED
 pool WARN leads with `MIRROR` / `NEAR-MIRROR` / `COMPLEMENT` + coverage + `fills: buffered`/`O_DIRECT` and is
 exposed in `/props` as `host_experts`; an explicit `-lme N` WARN names the set size, byte coverage, mirror value

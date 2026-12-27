@@ -11,11 +11,11 @@ same verdict is exposed in `GET /props` as `host_experts`; and an explicit `-lme
 naming the host-expert set size, the byte coverage `N` would buy, the smaller `N` that would cover the whole
 set, and the available memory.
 
-## 56 GiB cgroup rig (`wip/bench-56gb/run.sh`, model Flash-Next GSQ-RCO-IQ3_S, 47 962.5 MiB host set)
+## 56 GiB cgroup rig (`archive/work/bench-56gb/run.sh`, model Flash-Next GSQ-RCO-IQ3_S, 47 962.5 MiB host set)
 
 Launch: `llama-cli -m Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf --fit off -ngl all --n-cpu-moe 48
 --limit-host-experts auto --load-mode mmap --lazy-mode on -c 4096 -fa on -ctk q8_0 -ctv q8_0 -b 512 -ub 512
---spec-type none -n 1 -lv 4`, inside `wip/bench-56gb/run.sh`'s `MemoryMax=56G MemorySwapMax=0` scope,
+--spec-type none -n 1 -lv 4`, inside `archive/work/bench-56gb/run.sh`'s `MemoryMax=56G MemorySwapMax=0` scope,
 `MOE_EXPERT_CACHE_MIB=1024` (a small arena to imitate the rig's `-c 204800` shape), `MOE_EXPERT_HEATMAP=load`,
 `ROCBLAS_USE_HIPBLASLT=0`, `HIP_VISIBLE_DEVICES=0`.  Host `/proc/meminfo` `MemAvailable` at the same moment
 read ~78 GiB.

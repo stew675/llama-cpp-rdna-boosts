@@ -90,7 +90,7 @@ numeric register 63 rows); `scripts/gate-host-pool.sh` **64/64** (new `visible` 
 coverage/fill checks, `dio` `O_DIRECT`, `pin0` `NONE`; hash `83d058e8af9c`, KLD mixture 0.000000 / 100.000 %,
 GPU journal clean); `scripts/gate-host-read-transport.sh` **33/33** (verdict fill mode on `refc`/`filec`/`dioc`;
 text `bcff534f778e`); `scripts/check-shlib-symbols.sh` 16/16; whole-set `all` build rc 0.  56 GiB cgroup rig
-(`wip/bench-56gb/run.sh`, Flash-Next GSQ-RCO-IQ3_S 47 962.5 MiB host set): default auto reports **57 060.4 MiB
+(`archive/work/bench-56gb/run.sh`, Flash-Next GSQ-RCO-IQ3_S 47 962.5 MiB host set): default auto reports **57 060.4 MiB
 = 55.7 GiB** available (host `MemAvailable` ~78 GiB), budget 45 648.3 MiB, `COMPLEMENT 488/512 (95.3 %)`;
 `-lme 52` prints set 46.84 GiB / 100.0 % / `-lme 47` / 55.9 GiB available and resolves `MIRROR 512/512`;
 `MOE_HOST_LIMIT_FRAC=90` resolves `NEAR-MIRROR 510/512` with a 1 024 MiB arena (the overflow-only planner left

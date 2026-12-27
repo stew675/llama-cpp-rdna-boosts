@@ -145,7 +145,7 @@ ignored with a WARN.  So the old fixed-count policy question ("should a fixed ce
 top-k?") and its sizing-work steps are superseded; do not add a size knob back without a new arm and a
 maintainer decision.
 
-**Historical evidence for the derived size (2026-11-05, `wip/bench-56gb/`, 1 x R9700, host experts on a mirror
+**Historical evidence for the derived size (2026-11-05, `archive/work/bench-56gb/`, 1 x R9700, host experts on a mirror
 pool, `-c 204800`, `-ub 6144`, `-lv 4`).**  The measured explicit `--kv-region-pool 16384` (4 104 pages,
 204.4 MiB device pool, 12 full-attention layers on this model) is the same pool the derived size now selects:
 
@@ -158,8 +158,8 @@ pool, `-c 204800`, `-ub 6144`, `-lv 4`).**  The measured explicit `--kv-region-p
 * on this box the pool is a RAM-for-VRAM trade at a 4.3 % hit rate at 180k; it stays opt-in (`off` by
   default), inert when unset, and the derived size is the recorded policy.
 
-**Records for the cross-arm:** [`bench-56gb/RESULTS.md`](../bench-56gb/RESULTS.md) (rows A-E, K) and
-[`bench-56gb/README.md`](../bench-56gb/README.md) (the rig; it is the only way to reproduce a 200k context on a
+**Records for the cross-arm:** [`bench-56gb/RESULTS.md`](../../archive/work/bench-56gb/RESULTS.md) (rows A-E, K) and
+[`bench-56gb/README.md`](../../archive/work/bench-56gb/README.md) (the rig; it is the only way to reproduce a 200k context on a
 small box without a small box).
 
 ### 2.5 Close-outs — decide and record, no code

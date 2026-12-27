@@ -60,9 +60,9 @@ if [ ! -f "$PROMPT" ]; then
     printf 'Write a short story about a lighthouse keeper who finds a message in a bottle.\n' > "$PROMPT"
 fi
 STARVE_PROMPT=${STARVE_PROMPT:-$PWD/runs/abba/prompt_20k.txt}
-if [ ! -f "$STARVE_PROMPT" ] && [ -f "$REPO/wip/bench-56gb/prompt_50k.txt" ]; then
+if [ ! -f "$STARVE_PROMPT" ] && [ -f "$REPO/archive/work/bench-56gb/prompt_50k.txt" ]; then
     mkdir -p "$(dirname "$STARVE_PROMPT")"
-    head -c 100000 "$REPO/wip/bench-56gb/prompt_50k.txt" > "$STARVE_PROMPT"
+    head -c 100000 "$REPO/archive/work/bench-56gb/prompt_50k.txt" > "$STARVE_PROMPT"
 fi
 DIR=${DIR:-$PWD/runs/gate}
 NLIB=${NLIB:-8}          # -lme: a bounded pool, so both the fill and the demand paths are reached
@@ -72,23 +72,6 @@ SCOPE=${SCOPE:-32G}      # the cgroup that cannot cache the 46.84 GiB host set
 # A cgroup ALONE does not starve this box: the host has 91 GiB, and a memory.max on the process does not stop the
 # page cache from serving its reads (the ABBA matrix measured 32G as WARM until a ballast was added).  So the
 # starving arms also hold an mlocked ballast outside the scope, exactly as the rig does, and release it on exit.
-BALLAST_GIB=${BALLAST_GIB:-21}
-BALLAST=${BALLAST:-$(command -v ballast || echo "$REPO/wip/bench-56gb/ballast")}
-BALLAST_PID=""
-if [ "${WANT_SCOPE:-0}" = 1 ] && [ ! -x "$BALLAST" ]; then
-    echo "!! --with-starve needs an mlocked ballast: build it (cc -O2 -o ballast $REPO/wip/bench-56gb/ballast.c)" >&2
-    echo "   or point BALLAST= at one, or run without --with-starve." >&2
-    exit 2
-fi
-if [ "${WANT_SCOPE:-0}" = 1 ] && [ -x "$BALLAST" ]; then
-    if ! pgrep -x ballast > /dev/null; then
-        setsid "$BALLAST" "$BALLAST_GIB" > /dev/null 2>&1 &
-        BALLAST_PID=$!
-        sleep 12
-    fi
-    echo "    MemAvailable with the ballast: $(awk '/MemAvailable/{printf "%.1f GiB", $2/1048576}' /proc/meminfo)"
-    trap '[ -n "$BALLAST_PID" ] && kill -9 "$BALLAST_PID" 2>/dev/null' EXIT
-fi
 WANT_SCOPE=0
 for arg in "$@"; do
     case "$arg" in
@@ -97,6 +80,23 @@ for arg in "$@"; do
         *) echo "usage: $0 [--with-starve]" >&2; exit 2 ;;
     esac
 done
+BALLAST_GIB=${BALLAST_GIB:-21}
+BALLAST=${BALLAST:-$(command -v ballast || echo "$REPO/utilities/ballast/ballast")}
+BALLAST_PID=""
+if [ "$WANT_SCOPE" = 1 ] && [ ! -x "$BALLAST" ]; then
+    echo "!! --with-starve needs an mlocked ballast: build it (cc -O2 -o ballast $REPO/utilities/ballast/ballast.c)" >&2
+    echo "   or point BALLAST= at one, or run without --with-starve." >&2
+    exit 2
+fi
+if [ "$WANT_SCOPE" = 1 ] && [ -x "$BALLAST" ]; then
+    if ! pgrep -x ballast > /dev/null; then
+        setsid "$BALLAST" "$BALLAST_GIB" > /dev/null 2>&1 &
+        BALLAST_PID=$!
+        sleep 12
+    fi
+    echo "    MemAvailable with the ballast: $(awk '/MemAvailable/{printf "%.1f GiB", $2/1048576}' /proc/meminfo)"
+    trap '[ -n "$BALLAST_PID" ] && kill -9 "$BALLAST_PID" 2>/dev/null' EXIT
+fi
 mkdir -p "$DIR"
 PASS=0; FAIL=0
 ok()   { printf 'PASS  %s\n' "$*"; PASS=$((PASS+1)); }
