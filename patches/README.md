@@ -53,6 +53,52 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261227.013 amendment (r665, contributor PR #670, register @briansp2020): a restored prompt kept in the prompt cache is the last to be evicted (`0016`)
+
+**What it carries.**  The r666 keep path (`LLAMA_SERVER_CACHE_KEEP`, default on) kept the restored prompt-cache
+entry while its slot ran, but spliced it to the FRONT of `states` ("the first to be evicted").  With a full
+cache, `update_prompt_cache()` calls `prompt_cache->update()` right after the restore, and its
+`capacity() > limit_size` loop pops `states.front()` -- so the kept entry was evicted at once and a second
+request on the same conversation still re-processed the whole prompt.  `server_prompt_cache::load()` now splices
+the kept entry to `states.end()` (the last to be evicted): the update evicts the oldest other conversation and
+the kept entry serves the second request.  This is plain LRU order (a restored entry is the most recently used);
+the disclosed cost is that a full cache drops an older conversation instead of the just-restored clone, still
+bounded by `--cache-ram`.  `tools/server/tests/unit/test_kv_keep_only_active.py` gains
+`test_restored_prompt_stays_in_full_cache` (the contributor's own test, kept verbatim), and gate 62
+`scripts/gate-cache-ram.sh` gains the non-vacuous `keepfull` arm: default 4B at `-c 8192` (a 600-token state
+reserves ~170 MiB), `--cache-ram 400` holds two states and not three; three sequential 600-token prompts leave A
+and B cached, continuing A saves C (with A held out, two states fit) and restores A kept, then the update sees
+three states and must evict an older conversation (`cache size limit reached` must fire, second request
+`cache_n >= 599`).  The front splice passes `keep` (which has room) and FAILS `keepfull` (`cache_n=0`,
+`prompt_n=603`); the back splice PASSES (`cache_n=600`, `prompt_n=3`, 2 restores, 2 kept, 1 full-cache eviction).
+
+**Placement and records.**  Block `0016` lines only (`tools/server/server-slot-sched.cpp`, the keep comment and
+`splice`; `tools/server/tests/unit/test_kv_keep_only_active.py`); no block added, renumbered or retired; no new
+env var, CLI option, `#define`, arithmetic change or numeric register row (`LLAMA_SERVER_CACHE_KEEP=0` still
+turns the feature off).  `DIAGNOSTIC.md` §15's `LLAMA_SERVER_CACHE_KEEP` row now names the back-of-list order
+and the `keepfull` arm; `MANIFESTS.md` gate 62 and `scripts/README.md` carry the sixth arm.  `CONTRIBUTORS.md`
+PR #670 row (`register`); submission archived at `archive/work/pr-670-prompt-cache-keep-last-r662/` with
+`RESOLUTION.md`.  PR #670 was merged into `main` (`33e16984`) for the formal merged-PR acknowledgement, then the
+change was folded into block `0016` and its commit message carries the r665 note.  `patches/0016`..`0300` and
+`rdna-boosts-all.patch` regenerated; `release.json` derived (`v20-9c6a37dab-r665`, tree
+`0fe53d25116996fc944bab6c54f8cc39840997c0`, derived tip `f610b2f7c`).
+
+**Evidence (tree `0fe53d25116996fc944bab6c54f8cc39840997c0`, derived tip `f610b2f7c`, release `v20-9c6a37dab-r665`).**
+Pre-fix (r664 tree) reproduces: the new unit test FAILS (`second request cache_n=0`) and `keepfull` FAILS
+(`cache_n=0 prompt_n=603`).  Fixed: `test_kv_keep_only_active.py` 9/9 PASS, `keepfull` PASS (`cache_n=600
+prompt_n=3`, 2 rests / 2 kept / 1 full-cache eviction); gate 62 full PASS (6 arms: `limit` worst 2044.1/2048
+MiB, `evict` 870.0/1024 MiB with 30 evictions, `reuseoff` 2043.3/2048 MiB, `keep` `cache_n=600 prompt_n=3`,
+`keepoff` `cache_n=0 prompt_n=603`, journal clean); `gate-cache-disk` 18/18; `gate-park-idle-slots`,
+`gate-ckpt-reuse` (3 kept, 5 vs 8 created, A1-A4 identical), `gate-server-text-reuse` 20/20 and `gate-kv-admit`
+(10 restores) PASS; canonical `gate-prefill-logits` **0.000000 / 100.000 %** (Qwen3.8-27B Q8_0, journal clean);
+coherence Qwen3.5-4B Q8_0 `111 chars sha=7e6229b260f6` (1 GPU and 3-GPU tensor), gfx1100 9B `116 chars
+sha=0fcee4c7c9cb`, gfx1151 4B `111 chars sha=7e6229b260f6`; `validate-set.sh` PASS (strict 21/21, tree match,
+whitespace check 15, closure 17 within ratchet 32, block syntax 73 within 76, rung 0 unexplained, hub churn 0,
+credit 66 handles / 252 rows / 0 debt, numeric register 63 rows); whole-set `all` build rc 0 on gfx1201,
+gfx1100 (`fingon`) and gfx1151 (`halo`); `check-gen-docs`, `check-shlib-symbols` 16/16, `check-offline-tests`
+(4 environment-exempt), Windows/macro/system-header/tree-hygiene checks, `build-containers.sh --check-module`
+(11 arches) and `gate-optional-build` SKIP PASS.
+
 ### 261227.011 amendment (r664, GitHub issue #669, register @DanoPTT + @briansp2020): split-after-down and STEP3 stage-first no longer regress host-expert prefill (`0012` + `0019`)
 
 **What it carries.**  Two scheduler-only fixes for the r656 prefill switches, both exact:

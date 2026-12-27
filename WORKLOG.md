@@ -16,6 +16,60 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261227.013 (r665) -- contributor PR #670 integrated (block `0016`): a restored prompt kept in the prompt cache is the last to be evicted; release v20-9c6a37dab-r665 prepared
+
+**Integration.**  PR #670 (`@briansp2020`, `register`) was merged into `main` (`33e16984`) for the formal merged-PR
+acknowledgement, then folded into existing block `0016` in `v20-9c6a37dab-r665` (tree
+`0fe53d25116996fc944bab6c54f8cc39840997c0`, derived tip `f610b2f7c`).  `server_prompt_cache::load()`'s keep branch
+splices the restored entry to `states.end()` (the last to be evicted) instead of `states.begin()`: the r666 code
+put it first in line, so with a full cache the `update()` right after the restore popped it and a second request on
+the same conversation still re-processed the whole prompt.  An older conversation is now evicted instead; this is
+plain LRU order (the restored entry is the most recently used), bounded by `--cache-ram`.  The contributor's
+`test_restored_prompt_stays_in_full_cache` is added to `tools/server/tests/unit/test_kv_keep_only_active.py`; gate
+62 `scripts/gate-cache-ram.sh` gains a sixth arm, `keepfull` (default dense 4B, `-c 8192`, `--cache-ram 400`, three
+sequential 600-token prompts: the full-cache update must evict an older conversation and the second request must
+still restore the prefix).  No block added, renumbered or retired; no new env var, CLI option, `#define`,
+arithmetic change or numeric register row (`LLAMA_SERVER_CACHE_KEEP=0` unchanged).  Block `0016`'s commit message
+carries the r665 note; `patches/0016`..`0300` and `rdna-boosts-all.patch` regenerated; `release.json` derived.
+`DIAGNOSTIC.md` §15's `LLAMA_SERVER_CACHE_KEEP` row, `MANIFESTS.md` gate 62, `scripts/README.md`,
+`patches/README.md` 261227.013, `INVARIANTS.md` r665, `CONTRIBUTORS.md` PR #670, `benchmarks/2026-12-27-pr670-prompt-cache-keep-last.md`
+and `wip/CAMPAIGNS.md` updated; submission moved whole to `archive/work/pr-670-prompt-cache-keep-last-r662/` with
+`RESOLUTION.md` (no stub).
+
+**Assessment of the PR's claims.**  The defect and mechanism are exactly as described.  On gfx1201 / ROCm 10.2
+with the tiny unit model (4096 ctx, `--cache-ram 1`, prompts 700/800/500): pre-fix (r664) logs the full-cache
+eviction and reads second request `cache_n=0 prompt_n=603`; fixed reads `cache_n=700` with the stream at
+`cache_n=700 predicted_n=1000`, and `LLAMA_SERVER_CACHE_KEEP=0` restores consume-on-restore (`cache_n=0`, no kept
+line).  `pytest unit/test_kv_keep_only_active.py`: 9/9 PASS fixed; the new test alone FAILS pre-fix (1 failed / 8
+deselected).  On the real 4B shape, the new gate arm `keepfull` reads pre-fix 1 restore / 1 kept / 1 full-cache
+eviction / second request `cache_n=0 prompt_n=603` (FAIL) and fixed 2 restores / 2 kept / 1 full-cache eviction /
+`cache_n=600 prompt_n=3` (PASS).  The contributor's 2x R9700 Flash-Next table (64,375 tokens / 19.9 s vs 26 tokens
+/ 0.2 s) and their own pytest run remain theirs; the mechanism and the full-cache failure reproduce here, and the
+server path is architecture-independent.  Their tradeoff note (an older conversation is evicted instead of the
+kept clone when the cache is full) is the natural LRU order and stays bounded by `--cache-ram`; no blocker, no
+switch change.
+
+**Validation (tree `0fe53d25116996fc944bab6c54f8cc39840997c0`, derived tip `f610b2f7c`, release
+`v20-9c6a37dab-r665`).**  `scripts/validate-set.sh` PASS (strict 21/21 fresh-tarball apply, tree match, whitespace
+check 15, closure 17 within ratchet 32, block syntax 73 within 76, rung 0 unexplained, hub churn 0, credit 66
+handles / 252 rows / 0 debt, numeric register 63 rows); gate 62 `gate-cache-ram.sh` full PASS (6 arms: `limit`
+worst reserved 2044.1/2048 MiB, `evict` 870.0/1024 MiB with 30 evictions, `reuseoff` 2043.3/2048 MiB, `keep`
+`cache_n=600 prompt_n=3`, `keepoff` `cache_n=0 prompt_n=603`, `keepfull` 2 restores / 2 kept / 1 full-cache
+eviction / `cache_n=600 prompt_n=3`, journal clean); `gate-cache-disk.sh` PASS 18/18; `gate-park-idle-slots.sh`
+PASS (3-GPU tensor: 8 park / 6 unpark, post-concurrency compaction, E == lazyoff); `gate-ckpt-reuse.sh` PASS
+(3 restored kept, 5 vs 8 created, A1-A4 identical); `gate-server-text-reuse.sh` PASS 20/20 (multi-slot pin1 9 of
+3058, no splice); `gate-kv-admit.sh` PASS (10 prompt-cache restores); canonical `gate-prefill-logits.sh`
+**0.000000 / 100.000 %** (Qwen3.8-27B Q8_0, journal clean); whole-set `all` build rc 0 at the release tree on
+gfx1201, gfx1100 (`fingon`) and gfx1151 (`halo`); coherence Qwen3.5-4B Q8_0 `111 chars sha=7e6229b260f6` (1 GPU
+and 3-GPU `-sm tensor`), gfx1100 9B `116 chars sha=0fcee4c7c9cb`, gfx1151 4B `111 chars sha=7e6229b260f6`;
+`check-gen-docs.sh` PASS, `check-shlib-symbols.sh` 16/16, `check-offline-tests.sh` PASS (4 environment-exempt),
+`check-windows-paths.sh` (8183 paths), `check-windows-portability.sh` (1456 files), `check-macro-brace-init.py`,
+`check-tree-hygiene.sh`, `check-credit.sh` PASS, `build-containers.sh --check-module --force` (11 arches) and
+`gate-optional-build.sh` SKIP PASS.  Gate evidence recorded on tree `0fe53d25116996fc944bab6c54f8cc39840997c0` for
+`gate-cache-ram`, `gate-cache-disk`, `gate-park-idle-slots`, `gate-ckpt-reuse`, `gate-server-text-reuse`,
+`gate-kv-admit`, `gate-prefill-logits`, `check-gen-docs`, `check-shlib-symbols`, `check-offline-tests` and
+`build-containers-check-module`.
+
 ## 261227.012 (r664) -- release actions: release v20-9c6a37dab-r664 tagged/pushed, fork rdna-boosts refreshed, issue #669 answered and closed; container publish owed
 
 **Release actions.**  Integration commit `8b08f85ce439b5605d5ca04af608403978edeb8c` on `main` tagged annotated

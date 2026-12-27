@@ -248354,7 +248354,7 @@ index 2e3f628b9..0fe469de2 100644
      // returns immediately if not sleeping
      // the server then stays awake until the caller calls release_inflight()
 diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
-index 4c5b980d8..e6631ad5d 100644
+index 4c5b980d8..6b746229a 100644
 --- a/tools/server/server-slot-sched.cpp
 +++ b/tools/server/server-slot-sched.cpp
 @@ -6,12 +6,27 @@
@@ -248747,7 +248747,7 @@ index 4c5b980d8..e6631ad5d 100644
  size_t server_prompt_cache::n_tokens() const {
      size_t res = 0;
  
-@@ -661,6 +928,122 @@ size_t server_prompt_cache::n_tokens() const {
+@@ -661,6 +928,123 @@ size_t server_prompt_cache::n_tokens() const {
      return res;
  }
  
@@ -248761,9 +248761,10 @@ index 4c5b980d8..e6631ad5d 100644
 +
 +// A restored prompt stays in the prompt cache while its slot runs, so a second request on the same conversation
 +// that arrives before the first one ends (an agent that forks its history) restores it too instead of processing
-+// the whole prompt again.  The slot gets a clone; the entry stays at the front of the list (the first to be
-+// evicted) and the next save of the slot replaces it (alloc() drops the entries contained in the new prompt and
-+// reuses their buffers).  LLAMA_SERVER_CACHE_KEEP=0 restores the consume-on-restore behaviour.
++// the whole prompt again.  The slot gets a clone; the entry goes to the back of the list (the last to be evicted:
++// with a full cache, the update() after the restore would drop it from the front) and the next save of the slot
++// replaces it (alloc() drops the entries contained in the new prompt and reuses their buffers).
++// LLAMA_SERVER_CACHE_KEEP=0 restores the consume-on-restore behaviour.
 +static bool prompt_cache_keep() {
 +    static const bool v = [] {
 +        const char * e = getenv("LLAMA_SERVER_CACHE_KEEP");
@@ -248870,7 +248871,7 @@ index 4c5b980d8..e6631ad5d 100644
  server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft) {
      // first check if the current state is contained fully in the cache
      for (auto it = states.begin(); it != states.end(); ++it) {
-@@ -694,6 +1077,8 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
+@@ -694,6 +1078,8 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
          if (len == (int) it->prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
              SRV_TRC(" - removing obsolete cached prompt with length %d\n", len);
  
@@ -248879,7 +248880,7 @@ index 4c5b980d8..e6631ad5d 100644
              it = states.erase(it);
          } else {
              ++it;
-@@ -701,12 +1086,23 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
+@@ -701,12 +1087,23 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
      }
  
      if (limit_size > 0) {
@@ -248909,7 +248910,7 @@ index 4c5b980d8..e6631ad5d 100644
          }
      }
  
-@@ -715,8 +1111,8 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
+@@ -715,8 +1112,8 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
  
      // check if we can allocate enough memory for the new state
      try {
@@ -248920,7 +248921,7 @@ index 4c5b980d8..e6631ad5d 100644
      } catch (const std::bad_alloc & e) {
          SRV_ERR("failed to allocate memory for prompt cache state: %s\n", e.what());
  
-@@ -777,6 +1173,12 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
+@@ -777,6 +1174,12 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
              continue;
          }
  
@@ -248933,7 +248934,7 @@ index 4c5b980d8..e6631ad5d 100644
          const int lcp_cur = it->prompt.tokens.get_common_prefix(tokens_new);
  
          const float f_keep_cur = float(lcp_cur) / it->prompt.tokens.size();
-@@ -800,6 +1202,21 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
+@@ -800,6 +1203,21 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
      return it_best;
  }
  
@@ -248955,13 +248956,13 @@ index 4c5b980d8..e6631ad5d 100644
  bool server_prompt_cache::has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int32_t n_ctx_slot) const {
      int lcp = 0;
      float f_keep = -1.0f;
-@@ -872,10 +1289,27 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+@@ -872,10 +1290,27 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
              SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_FULL_RESTORE__\n");
          }
  
 +        if (prompt_cache_keep()) {
 +            prompt = it_best->prompt.clone();
-+            states.splice(states.begin(), states, it_best);
++            states.splice(states.end(), states, it_best);
 +
 +            SRV_TRC("slot %d: prompt cache restore took %.2f ms (entry kept)\n", id_slot, (ggml_time_us() - t_start) / 1000.0);
 +
@@ -248983,7 +248984,7 @@ index 4c5b980d8..e6631ad5d 100644
          SRV_TRC("slot %d: prompt cache restore took %.2f ms\n", id_slot, (ggml_time_us() - t_start) / 1000.0);
      }
  
-@@ -884,14 +1318,18 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+@@ -884,14 +1319,18 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
  
  void server_prompt_cache::update() {
      if (limit_size > 0) {
@@ -249005,7 +249006,7 @@ index 4c5b980d8..e6631ad5d 100644
      const float size_per_token = std::max<float>(1.0f, float(size()) / (std::max<size_t>(1, n_tokens())));
  
      // dynamically increase the token limit if it can fit in the memory limit
-@@ -899,8 +1337,8 @@ void server_prompt_cache::update() {
+@@ -899,8 +1338,8 @@ void server_prompt_cache::update() {
  
      if (limit_tokens > 0) {
          while (!states.empty() && n_tokens() > limit_tokens_cur) {
@@ -249016,7 +249017,7 @@ index 4c5b980d8..e6631ad5d 100644
  
              pop_oldest();
          }
-@@ -909,9 +1347,18 @@ void server_prompt_cache::update() {
+@@ -909,9 +1348,18 @@ void server_prompt_cache::update() {
      SRV_TRC(" - cache state: %zu prompts, %.3f MiB (limits: %.3f MiB, %zu tokens, %zu est)\n",
              states.size(), size() / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0), limit_tokens, limit_tokens_cur);
  
@@ -249037,7 +249038,7 @@ index 4c5b980d8..e6631ad5d 100644
      }
  }
  
-@@ -953,6 +1400,13 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
+@@ -953,6 +1401,13 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
  
      bool update_cache = false;
  
@@ -249051,7 +249052,7 @@ index 4c5b980d8..e6631ad5d 100644
      // a new request would take the cells that a paused request needs to resume, so it waits
      for (const auto & slot : slots) {
          if (slot.is_paused) {
-@@ -975,9 +1429,17 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
+@@ -975,9 +1430,17 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
          if (ret) {
              // a busy slot is returned untouched, the caller defers the task
              if (ret->is_processing) {
@@ -249070,7 +249071,7 @@ index 4c5b980d8..e6631ad5d 100644
              SLT_INF(*ret, "selected slot by id (%d)\n", task.id_slot);
          }
      }
-@@ -1056,19 +1518,20 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
+@@ -1056,19 +1519,20 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
      }
  
      if (ret == nullptr) {
@@ -249256,7 +249257,7 @@ index e32d2a877..cb1a5b5fb 100644
  
      void add_child(int id_parent, int id_child) {
 diff --git a/tools/server/tests/unit/test_kv_keep_only_active.py b/tools/server/tests/unit/test_kv_keep_only_active.py
-index d35509ff4..31d93aa1e 100644
+index d35509ff4..8408c5c97 100644
 --- a/tools/server/tests/unit/test_kv_keep_only_active.py
 +++ b/tools/server/tests/unit/test_kv_keep_only_active.py
 @@ -41,6 +41,8 @@ def create_server():
@@ -249369,7 +249370,7 @@ index d35509ff4..31d93aa1e 100644
      res = server.make_request("GET", "/slots")
      assert res.status_code == 200
      assert res.body[0].get("n_prompt_tokens", 0) > 0
-@@ -147,6 +185,49 @@ def test_restore_under_cache_pressure(n_slots, n_ctx, cache_ram, n_tokens_a, n_t
+@@ -147,6 +185,89 @@ def test_restore_under_cache_pressure(n_slots, n_ctx, cache_ram, n_tokens_a, n_t
          assert res.body["timings"]["prompt_n"] <= len(prompt) - n_cached
  
  
@@ -249416,10 +249417,50 @@ index d35509ff4..31d93aa1e 100644
 +        assert n_cached == 0
 +
 +
++# the same when the cache is full: restoring A saves the slot next to B, which exceeds the limit.  B has to go, not A
++def test_restored_prompt_stays_in_full_cache():
++    global server
++    server.n_ctx = 4096
++    server.cache_ram = 1
++    server.override_kv = "llama.context_length=int:4096"
++    server.start()
++    log = LogReader(server.log_path)
++
++    prompt_a = [10 + i % 200 for i in range(700)]
++    prompt_b = [300 + i % 200 for i in range(800)]
++    prompt_c = [50 + i % 150 for i in range(500)]
++
++    for prompt in (prompt_a, prompt_b, prompt_c):
++        res = server.make_request("POST", "/completion", data={"prompt": prompt, "id_slot": 0, "n_predict": 1})
++        assert res.status_code == 200
++    log.drain()
++
++    first = server.make_stream_request("POST", "/completion", data={
++        "prompt": prompt_a + [20, 21, 22],
++        "id_slot": 0,
++        "n_predict": 1000,
++        "ignore_eos": True,
++        "stream": True,
++    })
++    next(first)
++    assert "cache size limit reached, removing oldest entry" in log.drain()
++
++    res = server.make_request("POST", "/completion", data={"prompt": prompt_a + [30, 31, 32], "id_slot": 1, "n_predict": 1})
++    assert res.status_code == 200
++    n_cached = res.body["timings"]["cache_n"]
++
++    last = {}
++    for last in first:
++        pass
++    assert last["timings"]["cache_n"] >= len(prompt_a) - 1
++    assert last["timings"]["predicted_n"] == 1000
++    assert n_cached >= len(prompt_a) - 1
++
++
  def test_disabled_with_flag():
      global server
      server.no_cache_idle_slots = True
-@@ -174,6 +255,7 @@ def test_disabled_with_flag():
+@@ -174,6 +295,7 @@ def test_disabled_with_flag():
  
      server.stop()
      with open(server.log_path) as f:

@@ -36,7 +36,12 @@
 #           default on), so a second request on the same conversation that arrives while the first is still
 #           running restores the cached prefix (`cache_n >= prompt tokens - 1`) and the `-lv 4` line says
 #           `(entry kept)`; `LLAMA_SERVER_CACHE_KEEP=0` restores the old consume-on-restore behaviour
-#           (`cache_n == 0`, no kept line).  Without the kept entry the second request re-processes every token
+#           (`cache_n == 0`, no kept line).  Without the kept entry the second request re-processes every token.
+#   HARD  * the `keepfull` arm: the same restore with the cache FULL when the restore's `update()` runs.  The kept
+#           entry must be last in the eviction order (`states.end()`), so the limit drop evicts an older
+#           conversation rather than the entry that just served the restore; the second request must still
+#           restore the prefix.  A kept entry spliced to the front passes `keep` (cache had room) and fails this
+#           arm, which is the r665 full-cache defect (contributor PR #670).
 #   INFO  each arm's resident growth (RSS) and AnonHugePages beside the cache's own figures
 #
 # Usage:
@@ -290,6 +295,149 @@ PY
     return 0
 }
 
+# run_keep_full_arm <name>
+# Same conversation two-request shape as run_keep_arm, but sized so the cache is FULL at the update() that
+# follows the restore: on the default dense 4B model at -c 8192 a 600-token state reserves ~170 MiB, so
+# --cache-ram 400 holds two entries and not three.  Three sequential prompts leave A and B cached; the
+# request continuing A saves C (with A held out, two states fit) and restores A kept; the following
+# update() then sees three states and must evict the oldest OTHER entry, not A.  Writes
+# $KEEPOUT/<name>/{log.txt,probe.json}.
+run_keep_full_arm() {
+    local arm="$1"
+    local dir="$KEEPOUT/$arm"
+    mkdir -p "$dir"
+
+    env LD_LIBRARY_PATH="$(rocm_ld_library_path)" \
+        HIP_VISIBLE_DEVICES="$DEVS" \
+        "$LLAMA_SERVER" -m "$MODEL" \
+        -ngl 99 -c 8192 -np 2 --kv-unified --cache-ram 400 \
+        -ub 512 -b 1024 -t 8 --temp 0 --seed 42 --no-webui \
+        --host 127.0.0.1 --port "$PORT" -lv 4 > "$dir/log.txt" 2>&1 &
+    SRV_PID=$!
+
+    local up=0
+    for _ in $(seq 1 600); do
+        curl -sf "http://127.0.0.1:$PORT/health" >/dev/null 2>&1 && { up=1; break; }
+        kill -0 "$SRV_PID" 2>/dev/null || break
+        sleep 1
+    done
+    if [ "$up" -ne 1 ]; then
+        echo "FAIL  $arm: the server did not come up (see $dir/log.txt)"
+        tail -5 "$dir/log.txt" | sed 's/^/      /'
+        stop_arm
+        return 1
+    fi
+
+    python3 - "$PORT" "$dir/probe.json" <<'PY'
+import json, sys, urllib.request
+
+port, out_file = sys.argv[1], sys.argv[2]
+prompt_a = [10 + i % 200 for i in range(600)]
+prompt_b = [300 + i % 200 for i in range(600)]
+prompt_c = [50 + i % 150 for i in range(600)]
+
+def post(data, timeout=3600):
+    body = json.dumps(data).encode()
+    req = urllib.request.Request("http://127.0.0.1:%s/completion" % port, data=body,
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.status, json.load(r)
+
+res = {"errors": [], "statuses": [], "second_cache_n": None, "second_prompt_n": None,
+       "stream_cache_n": None}
+try:
+    # A, then B, then C on one slot: A and B end up in the prompt cache, C is the slot's live prompt
+    for pr in (prompt_a, prompt_b, prompt_c):
+        st, d = post({"prompt": pr, "n_predict": 1, "temperature": 0, "cache_prompt": True, "id_slot": 0})
+        res["statuses"].append(st)
+
+    body = json.dumps({
+        "prompt": prompt_a + [20, 21, 22], "n_predict": 256, "temperature": 0, "ignore_eos": True,
+        "cache_prompt": True, "id_slot": 0, "stream": True,
+    }).encode()
+    req = urllib.request.Request("http://127.0.0.1:%s/completion" % port, data=body,
+                                 headers={"Content-Type": "application/json"})
+    resp = urllib.request.urlopen(req, timeout=3600)
+    first = resp.readline()
+    if not first:
+        raise RuntimeError("empty streaming response")
+
+    st, second = post({"prompt": prompt_a + [30, 31, 32], "n_predict": 1, "temperature": 0,
+                       "cache_prompt": True, "id_slot": 1})
+    res["statuses"].append(st)
+    res["second_cache_n"] = second["timings"]["cache_n"]
+    res["second_prompt_n"] = second["timings"]["prompt_n"]
+
+    last_timings = None
+    while True:
+        line = resp.readline()
+        if not line:
+            break
+        if line.startswith(b"data: "):
+            try:
+                j = json.loads(line[6:])
+            except Exception:
+                continue
+            if "timings" in j:
+                last_timings = j["timings"]
+    if last_timings:
+        res["stream_cache_n"] = last_timings.get("cache_n")
+    resp.close()
+except Exception as e:
+    res["errors"].append(str(e))
+
+json.dump(res, open(out_file, "w"), indent=1)
+PY
+
+    stop_arm
+    return 0
+}
+
+# check_keep_full_arm <name>
+check_keep_full_arm() {
+    local arm="$1"
+    local dir="$KEEPOUT/$arm"
+    python3 - "$dir/log.txt" "$dir/probe.json" "$arm" <<'PY'
+import json, sys
+
+log_file, probe_file, arm = sys.argv[1], sys.argv[2], sys.argv[3]
+log = open(log_file, encoding="utf-8", errors="replace").read()
+probe = json.load(open(probe_file))
+fails = []
+
+if probe.get("errors"):
+    fails.append("%s: request failed: %s" % (arm, probe["errors"][0]))
+if any(st != 200 for st in probe.get("statuses", [])):
+    fails.append("%s: a request did not return 200: %s" % (arm, probe.get("statuses")))
+for bad in ("GGML_ASSERT", "Segmentation fault", "what():"):
+    if bad in log:
+        fails.append("%s: the server log has `%s`" % (arm, bad))
+        break
+
+n_restore = log.count("prompt cache restore took")
+n_kept = log.count("entry kept")
+n_full = log.count("cache size limit reached")
+if n_full < 1:
+    fails.append("%s: no `cache size limit reached` eviction -- the cache was not full at the update after restore, "
+                 "so this arm is vacuous (check --cache-ram 400 against the model's state size)" % arm)
+if n_restore < 1:
+    fails.append("%s: no prompt cache restore was logged -- the first request did not restore the cached prompt" % arm)
+if n_kept < 1:
+    fails.append("%s: no `(entry kept)` restore -- LLAMA_SERVER_CACHE_KEEP did not keep the entry" % arm)
+if probe.get("second_cache_n") is None or probe["second_cache_n"] < 599:
+    fails.append("%s: the second request restored only %s of 600 cached tokens -- the full-cache update evicted "
+                 "the kept entry instead of an older conversation" % (arm, probe.get("second_cache_n")))
+
+print("INFO  %s: %d restore(s), %d kept, %d full-cache eviction(s), second request cache_n=%s prompt_n=%s"
+      % (arm, n_restore, n_kept, n_full, probe.get("second_cache_n"), probe.get("second_prompt_n")))
+if fails:
+    for f in fails:
+        print("FAIL  " + f)
+    sys.exit(1)
+print("PASS  " + arm)
+PY
+}
+
 # check_keep_arm <name> <0|1 keep expected>
 check_keep_arm() {
     local arm="$1" keep="$2"
@@ -452,6 +600,10 @@ check_keep_arm keep 1 || rc=1
 echo "== arm keepoff: LLAMA_SERVER_CACHE_KEEP=0 (the kill switch restores consume-on-restore)"
 run_keep_arm keepoff 0 || rc=1
 check_keep_arm keepoff 0 || rc=1
+
+echo "== arm keepfull: default keep with the cache FULL at the restore's update() (evicts an older entry, not the kept one)"
+run_keep_full_arm keepfull || rc=1
+check_keep_full_arm keepfull || rc=1
 
 if [ "$rc" -eq 0 ] && [ "$FAULTS" -eq 1 ] && [ -x "$REPO_DIR/scripts/check-gpu-faults.sh" ]; then
     echo "== GPU fault scan"

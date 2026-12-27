@@ -24,6 +24,19 @@ gamut; the **v1** record (curl + `/completion`) is preserved for history.
 > clean-apply build; depth-16384 3-GPU hybrid 38.71 t/s unpinned) and the
 > benchy depth-16384 protocol in `wip/HANDOFF.md`.
 
+## 2026-12-27 — PR #670 restored prompt kept in the prompt cache is the last to be evicted (r665)
+
+**`WORKLOG.md` 261227.013** + [`2026-12-27-pr670-prompt-cache-keep-last.md`](2026-12-27-pr670-prompt-cache-keep-last.md) —
+the r666 keep path spliced the restored prompt-cache entry to the front of `states`, so with a full cache the
+`update()` right after the restore evicted it and a second request on the same conversation still re-processed
+the whole prompt.  `server_prompt_cache::load()` now splices it to `states.end()` (last to be evicted): an older
+conversation is evicted instead.  Pre-fix fails the contributor's new `test_restored_prompt_stays_in_full_cache`
+(second request `cache_n=0`) and the new gate-62 `keepfull` arm (`cache_n=0 prompt_n=603`); fixed passes both
+(pytest module 9/9; `keepfull` `cache_n=600 prompt_n=3`, 2 restores / 2 kept / 1 full-cache eviction; full 6-arm
+gate 62 PASS).  `gate-cache-disk`, `gate-park-idle-slots`, `gate-ckpt-reuse`, `gate-server-text-reuse` (20/20),
+`gate-kv-admit`, canonical prefill-logit (0.000000 / 100.000 %) PASS; coherence unchanged on
+gfx1201/gfx1100/gfx1151; strict 21/21 validate-set and whole-set builds rc 0 on all three arches.
+
 ## 2026-12-27 — issue #669 split-after-down and STEP3 stage-first fixes (r664)
 
 **`WORKLOG.md` 261227.011** + [`2026-12-27-issue669-split-after-down-step3.md`](2026-12-27-issue669-split-after-down-step3.md) —

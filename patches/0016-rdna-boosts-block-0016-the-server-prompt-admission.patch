@@ -1,4 +1,4 @@
-From ad4a95e0d1dc7913c5f88c8c0134c449ff297b7f Mon Sep 17 00:00:00 2001
+From ed823a67baa52b8188c776457096c435bbedafc9 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:55 -0600
 Subject: [PATCH 16/20] rdna-boosts: block 0016: the server: prompt admission,
@@ -262,6 +262,12 @@ buffer reused` line at -lv 4 (gate-cache-ram's pool census), and test_kv_keep_on
 second-request arm.
 
 r663 (TODO #495): ABI 3 adds the shared q8_0/Hadamard q8ce wire to the collective module (GGML_CUDA_ALLREDUCE=q8ce on a mixed split); the q8 kernels live in allreduce-q8.cuh with raw forms shared by the delivery and the module, and a mixed split without the module downgrades to mixedce's bf16 wire with a WARN.
+
+r665 (contributor PR #670, register @briansp2020): a restored prompt kept in the prompt cache is the LAST to be
+evicted (`states.end()`, not `states.begin()`).  With a full cache, the `update()` right after a restore dropped
+the kept entry from the front, so a second request on the same conversation still re-processed the whole prompt
+again; an older conversation is evicted instead.  `tools/server/tests/unit/test_kv_keep_only_active.py` gains
+`test_restored_prompt_stays_in_full_cache`.  `LLAMA_SERVER_CACHE_KEEP=0` still turns the feature off.
 ---
  common/fit.cpp                                |    7 +
  ggml/cmake/common.cmake                       |   35 +-
@@ -322,11 +328,11 @@ r663 (TODO #495): ABI 3 adds the shared q8_0/Hadamard q8ce wire to the collectiv
  tools/server/server-context.cpp               |  142 +-
  tools/server/server-queue.cpp                 |    9 +
  tools/server/server-queue.h                   |    3 +
- tools/server/server-slot-sched.cpp            |  279 +-
+ tools/server/server-slot-sched.cpp            |  280 +-
  tools/server/server-slot-sched.h              |   61 +
  tools/server/server-task.h                    |    9 +-
- .../tests/unit/test_kv_keep_only_active.py    |   91 +-
- 63 files changed, 15335 insertions(+), 968 deletions(-)
+ .../tests/unit/test_kv_keep_only_active.py    |  131 +-
+ 63 files changed, 15376 insertions(+), 968 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/allreduce-module.h
  create mode 100644 ggml/src/ggml-cuda/allreduce-q8.cuh
  create mode 100644 ggml/src/ggml-cuda/dflash-conv.cu
@@ -20855,7 +20861,7 @@ index a7caae981..0fe469de2 100644
      // if sleeping, request exiting sleep state and wait until it is done
      // returns immediately if not sleeping
 diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
-index 916c0c3a8..7c47e0838 100644
+index 916c0c3a8..b1c879a45 100644
 --- a/tools/server/server-slot-sched.cpp
 +++ b/tools/server/server-slot-sched.cpp
 @@ -6,12 +6,24 @@
@@ -21211,15 +21217,16 @@ index 916c0c3a8..7c47e0838 100644
  
      return hash_sha256_hex(buf.data(), buf.size()).substr(0, 16);
  }
-@@ -699,6 +935,19 @@ static bool prompt_cache_reuse() {
+@@ -699,6 +935,20 @@ static bool prompt_cache_reuse() {
      return v;
  }
  
 +// A restored prompt stays in the prompt cache while its slot runs, so a second request on the same conversation
 +// that arrives before the first one ends (an agent that forks its history) restores it too instead of processing
-+// the whole prompt again.  The slot gets a clone; the entry stays at the front of the list (the first to be
-+// evicted) and the next save of the slot replaces it (alloc() drops the entries contained in the new prompt and
-+// reuses their buffers).  LLAMA_SERVER_CACHE_KEEP=0 restores the consume-on-restore behaviour.
++// the whole prompt again.  The slot gets a clone; the entry goes to the back of the list (the last to be evicted:
++// with a full cache, the update() after the restore would drop it from the front) and the next save of the slot
++// replaces it (alloc() drops the entries contained in the new prompt and reuses their buffers).
++// LLAMA_SERVER_CACHE_KEEP=0 restores the consume-on-restore behaviour.
 +static bool prompt_cache_keep() {
 +    static const bool v = [] {
 +        const char * e = getenv("LLAMA_SERVER_CACHE_KEEP");
@@ -21231,7 +21238,7 @@ index 916c0c3a8..7c47e0838 100644
  // a new state buffer of a long context (GiBs) is faulted in by its zero fill, and in 4 KiB pages that fault in is most of
  // a prompt cache save: a 3.5 GiB slot state took 1.6-1.7 s to zero-fill on a 3900X, against ~0.4 s in 2 MiB pages
  // (transparent huge pages, madvise mode) and ~0.3 s for the state copy itself.  Measured on the 9950X3D, 3.47 GiB
-@@ -739,8 +988,11 @@ common_state_data server_prompt_cache::take(size_t n) {
+@@ -739,8 +989,11 @@ common_state_data server_prompt_cache::take(size_t n) {
      }
  
      if (best < spare.size()) {
@@ -21243,13 +21250,13 @@ index 916c0c3a8..7c47e0838 100644
      } else {
          // a fresh buffer of n bytes has to FIT.  No spare can serve this state, so they are memory the cache would hold
          // for nothing: drop the smallest until the new buffer is within the limit (issue #482)
-@@ -1036,6 +1288,15 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+@@ -1036,6 +1289,15 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
              SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_FULL_RESTORE__\n");
          }
  
 +        if (prompt_cache_keep()) {
 +            prompt = it_best->prompt.clone();
-+            states.splice(states.begin(), states, it_best);
++            states.splice(states.end(), states, it_best);
 +
 +            SRV_TRC("slot %d: prompt cache restore took %.2f ms (entry kept)\n", id_slot, (ggml_time_us() - t_start) / 1000.0);
 +
@@ -21414,7 +21421,7 @@ index e32d2a877..cb1a5b5fb 100644
  
      void add_child(int id_parent, int id_child) {
 diff --git a/tools/server/tests/unit/test_kv_keep_only_active.py b/tools/server/tests/unit/test_kv_keep_only_active.py
-index e4070bcaf..31d93aa1e 100644
+index e4070bcaf..8408c5c97 100644
 --- a/tools/server/tests/unit/test_kv_keep_only_active.py
 +++ b/tools/server/tests/unit/test_kv_keep_only_active.py
 @@ -41,6 +41,8 @@ def create_server():
@@ -21526,7 +21533,7 @@ index e4070bcaf..31d93aa1e 100644
      res = server.make_request("GET", "/slots")
      assert res.status_code == 200
      assert res.body[0].get("n_prompt_tokens", 0) > 0
-@@ -168,6 +185,49 @@ def test_restore_under_cache_pressure(n_slots, n_ctx, cache_ram, n_tokens_a, n_t
+@@ -168,6 +185,89 @@ def test_restore_under_cache_pressure(n_slots, n_ctx, cache_ram, n_tokens_a, n_t
          assert res.body["timings"]["prompt_n"] <= len(prompt) - n_cached
  
  
@@ -21573,10 +21580,50 @@ index e4070bcaf..31d93aa1e 100644
 +        assert n_cached == 0
 +
 +
++# the same when the cache is full: restoring A saves the slot next to B, which exceeds the limit.  B has to go, not A
++def test_restored_prompt_stays_in_full_cache():
++    global server
++    server.n_ctx = 4096
++    server.cache_ram = 1
++    server.override_kv = "llama.context_length=int:4096"
++    server.start()
++    log = LogReader(server.log_path)
++
++    prompt_a = [10 + i % 200 for i in range(700)]
++    prompt_b = [300 + i % 200 for i in range(800)]
++    prompt_c = [50 + i % 150 for i in range(500)]
++
++    for prompt in (prompt_a, prompt_b, prompt_c):
++        res = server.make_request("POST", "/completion", data={"prompt": prompt, "id_slot": 0, "n_predict": 1})
++        assert res.status_code == 200
++    log.drain()
++
++    first = server.make_stream_request("POST", "/completion", data={
++        "prompt": prompt_a + [20, 21, 22],
++        "id_slot": 0,
++        "n_predict": 1000,
++        "ignore_eos": True,
++        "stream": True,
++    })
++    next(first)
++    assert "cache size limit reached, removing oldest entry" in log.drain()
++
++    res = server.make_request("POST", "/completion", data={"prompt": prompt_a + [30, 31, 32], "id_slot": 1, "n_predict": 1})
++    assert res.status_code == 200
++    n_cached = res.body["timings"]["cache_n"]
++
++    last = {}
++    for last in first:
++        pass
++    assert last["timings"]["cache_n"] >= len(prompt_a) - 1
++    assert last["timings"]["predicted_n"] == 1000
++    assert n_cached >= len(prompt_a) - 1
++
++
  def test_disabled_with_flag():
      global server
      server.no_cache_idle_slots = True
-@@ -195,6 +255,7 @@ def test_disabled_with_flag():
+@@ -195,6 +295,7 @@ def test_disabled_with_flag():
  
      server.stop()
      with open(server.log_path) as f:

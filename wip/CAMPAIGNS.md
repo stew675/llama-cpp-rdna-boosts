@@ -1,3 +1,13 @@
+> **ARCHIVED (2026-12-27, r665): PR #670 prompt-cache kept entry is the last to be evicted landed in block `0016`** --
+> contributor PR #670 (`@briansp2020` `register`) was merged into `main` (`33e16984`) for the formal
+> merged-PR acknowledgement, then folded into existing block `0016` in `v20-9c6a37dab-r665` (tree
+> `0fe53d25116996fc944bab6c54f8cc39840997c0`, derived tip `f610b2f7c`): the kept prompt-cache entry is spliced to
+> `states.end()` (the last to be evicted) so the full-cache `update()` after a restore evicts an older
+> conversation instead of the entry that just served it; gate 62 gains the `keepfull` arm.  The submission dir is
+> preserved (no stub) under `archive/work/pr-670-prompt-cache-keep-last-r662/`; record `WORKLOG.md` 261227.013,
+> `INVARIANTS.md` r665, `patches/README.md` 261227.013, `CONTRIBUTORS.md` PR #670,
+> `benchmarks/2026-12-27-pr670-prompt-cache-keep-last.md`.
+
 > **ARCHIVED (2026-12-27, r662): `moe-cpu-overlap` Linux validation complete; stays permanently opt-in** --
 > TODO #501 retired; 128K/32K coherence, 1/2/3-device `-sm layer`/`-sm tensor`, server `-np 4`/parking,
 > embedded/sidecar MTP and prefill role validated; the maintainer's decision keeps `MOE_CPU_MISS_POOL`

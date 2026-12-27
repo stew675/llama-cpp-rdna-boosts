@@ -1613,17 +1613,21 @@ Run the GPU gates **alone**: two concurrent GPU jobs change the arena/band layou
     used to run while the entry was still in `states`, which made the pool drop big buffers it could have kept).
     It also prints the figure at `-lv 4`: `cache footprint: X MiB reserved = Y MiB in N state(s) + Z MiB spare in M
     buffer(s), limit L MiB`, plus a per-entry `S MiB of state, R MiB reserved` -- **neither line existed before, so
-    the cache was invisible at every verbosity**.  The gate drives five arms on the dense 4B shape (2 slots,
+    the cache was invisible at every verbosity**.  The gate drives six arms on the dense 4B shape (2 slots,
     `--kv-unified`, `LLAMA_SERVER_LAZY_IDLE_SLOTS=0` so every idle slot is published to the cache for the
     footprint arms): `limit` (`--cache-ram 2048`), `evict` (`--cache-ram 1024`, the make-room path must fire),
     `reuseoff` (`LLAMA_SERVER_CACHE_REUSE=0`, the reporter's workaround, no pool at all), and the r666 keep
     arms `keep` (default `LLAMA_SERVER_CACHE_KEEP`) / `keepoff` (`LLAMA_SERVER_CACHE_KEEP=0`): two requests on
     one cached conversation, the second arriving while the first request's slot still runs, must restore
     `>= 599` of 600 tokens and log `(entry kept)` with the default, and restore `0` with no kept line under the
-    kill switch.  HARD: the census exists, every update reads `reserved <= limit`, every entry reserves at most
-    2x its state + 32 MiB, the pool and the eviction path really ran (a spared buffer observed or a
-    `prompt cache spare buffer reused` `-lv 4` line, because with the kept entry the recycle and `take()` can
-    land in one save), both keep arms have the right `cache_n`, and no arm aborts.  A build without capacity accounting cannot pass: it has no
+    kill switch.  The r665 `keepfull` arm repeats that shape with the cache FULL at the restore's `update()`
+    (default 4B, `-c 8192`, `--cache-ram 400`, three sequential 600-token prompts): the limit drop must evict an
+    older conversation, not the kept entry (`cache size limit reached` must fire and the second request must
+    still restore `>= 599` tokens; a front-spliced kept entry fails this arm while passing `keep`).  HARD: the
+    census exists, every update reads `reserved <= limit`, every entry reserves at most 2x its state + 32 MiB,
+    the pool and the eviction path really ran (a spared buffer observed or a `prompt cache spare buffer reused`
+    `-lv 4` line, because with the kept entry the recycle and `take()` can land in one save), all three keep
+    arms have the right `cache_n` (and `keepfull` logs the full-cache eviction), and no arm aborts.  A build without capacity accounting cannot pass: it has no
     census to bound, which is exactly the pre-fix state.  Measured r488 (gfx1201, 1 R9700): `limit` worst
     reserved **1423.2 of 2048 MiB** with 128 entry lines and 0 excess over 2x, `evict` **987.1 of 1024 MiB** with
     13 evictions, `reuseoff` **979.1 of 2048 MiB** with no spare buffer at all; the same traffic on the r487 build
