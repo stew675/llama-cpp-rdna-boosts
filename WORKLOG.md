@@ -16,6 +16,38 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261226.026 (r657) -- NemoChonk deep-context decode cliff: filtered indexer narrowed to prefill widths + decode/verify dense top-k mask fallback (block `0012`)
+
+**What changed (block `0012` only, no new block/env var/option/numeric row/TODO).**  Two delivery-introduced
+defects from the r656 NemoChonk promotion (`src/models/nemochonk.cpp` `build_indexer_top_k`,
+`src/llama-graph.cpp` `build_attn`; both lines owned by block `0012`, not upstream base `9c6a37dab`):
+(1) the fused filtered indexer op launches `ceil(n_tokens/8)` blocks (8 tokens per block, one warp per row),
+so decode `n_tokens=1` ran one block per DSA layer serially over the whole KV cache (isolation at 65K:
+default 19.3 t/s vs `LLAMA_NEMOCHONK_FILTERED_INDEXER=0` 61.4 t/s).  The fused op now runs only for prefill
+widths `tokens >= 64`; narrow batches (decode/verify/short tails) use the dense reference indexer + generic
+`top_k`.  (2) `build_attn` set `sparse_topk` at every width, but the q8_0 dense tile fallback ignores it
+(RDNA4 sparse MMA requires `ncols >= 16`), so decode attended with the causal mask only.  The direct sparse
+path is now taken only for `n_tokens > 8`; decode/verify builds the existing dense top-k mask fallback and
+clears `attn_sparse_topk`.
+
+**Measurements (NemoChonk MXFP4, 2 x R9700 `-sm tensor`, q8_0 KV, `llama-bench -p 0 -n 64 -d N -r 1 -b/-ub 4096`).**
+Before -> after: d0 80.5 -> 84.3 t/s, d16384 41.1 -> 68.5 t/s, d65536 19.6 -> **64.4 t/s**, d131072 -> **57.1 t/s**.
+Plain == MTP-3 (`--spec-draft-n-max 3`) 8K pinned text `89 chars sha=d7202f8ede4d`; default == dense reference
+(`LLAMA_NEMOCHONK_SPARSE_ATTN=0`) same hash.  Prefill-logit point vs r656 base (MXFP4 2-device tensor,
+`--kv q8_0 --ctx 512 --chunks 2 --ub 2048`, pinned): **-0.000000 / 100.000 %** (1024 tokens, journal clean).
+Gate 74 `gate-nemochonk-tensor-split.sh` **PASS** (3-device Q8 plain/MTP `7237543b6dda`, rollback clamp;
+2-device Q4 default/all-off `7237543b6dda`, MTP-3 `7c30b7613866`, all censuses/kill switches; Q6_K MTP-3
+`d6b95785f1b4`; no GPU faults).  Server smoke with the exact `runme` flags (2-device tensor, 131K, unified KV,
+checkpoints, cache-ram 0) health ok + completion 8 tokens clean.  `validate-set.sh` PASS (strict 21/21, tree
+`8a2ff8c941a86ca008bf43b49a8503e7f63ff2be`, rung 0 unexplained / 4 allowed rows, closure 17 within 32, block
+syntax 73 within 76, hub churn OK, credit 0 debt, numeric register 62 rows); `check-rung-file-sets.py` 0
+unexplained; `check-gen-docs.sh`, `check-shlib-symbols.sh` (16/16), `check-windows-paths.sh`,
+`check-windows-portability.sh`, `check-credit.sh` PASS; coherence Qwen3.5-4B `100 chars sha=1c5d32ac537d`.
+Block `0012` commit message carries the r657 note.  Release `v20-9c6a37dab-r657` (base `9c6a37dab`, derived
+tip `ed9f71fc4`, tree `8a2ff8c941a86ca008bf43b49a8503e7f63ff2be`, 20+1 blocks).
+Records: `benchmarks/2026-12-26-r657-nemochonk-decode-fix.md`; `patches/README.md` 261226.026;
+`INVARIANTS.md` r657; `DIAGNOSTIC.md`/`ENVIRONMENT.md` §70; `wip/nemochonk-prefill/MEASUREMENTS.md` §25.
+
 ## 261226.025 (r656) -- release actions: release v20-9c6a37dab-r656 merged/tagged/pushed, fork refreshed; container publish owed; campaign directory trimmed to post-promotion record
 
 **Release actions.**  `wip/nemochonk-prefill` (tip `e6cb8a6c`, based on `origin/main` `75abc0d7` r655) was merged into `main` (`--no-ff`) as `f046b583` ("r656: NemoChonk prefill campaign subset promoted into the delivery (blocks 0000/0004/0005/0006/0007/0010/0012/0016); release v20-9c6a37dab-r656 prepared"), tagged annotated **`v20-9c6a37dab-r656`** (tag object `6c03892a`), and pushed to `origin main` + tag (`git ls-remote origin refs/heads/main refs/tags/v20-9c6a37dab-r656` -> `f046b583` / `6c03892a`; the tag-triggered `release.yml` packages the assets).  Whole-set `all` build on the shipped tree `a597a4b88d26eccda3db9ce0f240b45127350ee9` rc 0 (`~/bin/build-llama-rocm`).  `scripts/fork-refresh.sh --push --yes`: strict 21/21 apply at base `9c6a37dab`, tree `a597...` match, applied tip `73de104ef` == `release.json.tip`; force-with-lease push to `git@github.com:stew675/llama.cpp.git` (`rdna-boosts` `b03bdd0ac -> 73de104ef`); `gh api repos/stew675/llama.cpp/branches/rdna-boosts` confirms sha `73de104efb647b962e4527f971383ac5f4b68530` and tree `a597a4b88d26eccda3db9ce0f240b45127350ee9`.  The fork checkout `~/llama.cpp` is left on `rdna-boosts` at `73de104ef` with `build-rocm` built at that tree.

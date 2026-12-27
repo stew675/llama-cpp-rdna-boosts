@@ -16,7 +16,7 @@ switches (`DIAGNOSTIC.md`/`ENVIRONMENT.md` §70, `scripts/numeric-defaults.tsv` 
 were removed at release — nothing here is applied automatically and the promoted code lives in the delivery;
 the old WIP cuts are recoverable from git history at commits `5402d8124` / `24202254`.
 
-**Latest historical validation (§22, r655 base):** pinned 8K text `77e8cc853f26`, production-default 8K
+**Post-promotion fix (§25, r657):** the r656 filtered indexer collapsed at decode width (one block per layer scanning all KV; 65K decode 19.6 t/s) and decode skipped the top-k mask; block `0012` now uses the fused indexer only at `tokens >= 64` and the dense top-k mask fallback at `n_tokens <= 8` (65K decode 64.4 t/s, 131K 57.1 t/s, plain == MTP-3, prefill logits 0.000000/100.000 % vs r656).  The campaign stays OPEN for STEP 6 leftovers + STEP 7.  **Latest historical validation (§22, r655 base):** pinned 8K text `77e8cc853f26`, production-default 8K
 `c9756d944848`, 8K/32K logits 0.000000, 32K KLD 0.000570 / 98.968 % PASS against the r646 base, MTP and
 rs-depth PASS, decode unchanged, 299K pinned compute buffer 4420.72 MiB + host 491.09 MiB and arena 17502.6
 MiB > 8225.3 MiB floor; 32K 4379.7 -> 4511.5 tok/s (+3.01 % vs STEP6=4095), 131K 3245.7 -> 3302.0 (+1.73 %),

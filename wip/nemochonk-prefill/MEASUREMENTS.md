@@ -2518,3 +2518,21 @@ what was done (`README.md`, `HANDOVER.md`, `MEASUREMENTS.md` §§1-24, `results/
 `benchmarks/2026-12-26-nemochonk-prefill-promotion.md`) and the material for the remaining work (`PLAN.md`,
 `HANDOVER.md`, `prompts/`, `tools/`).  The campaign stays **OPEN** for STEP 6 leftovers + STEP 7; no archive
 move, no stub.
+
+
+## 25. Post-promotion r657 fix — deep-context decode cliff (filtered indexer decode width + decode top-k mask fallback)
+
+**Found after r656 promotion (2026-12-26), fixed in `v20-9c6a37dab-r657` (block `0012`).**  On the MXFP4
+model (`/llm/models/Qwen4/35B-A3B/MXFP4/...`) 2-device `-sm tensor`, `llama-bench -p 0 -n 64 -d 65536` read
+**19.6 t/s** (vs 80.5 at d0), while `LLAMA_NEMOCHONK_FILTERED_INDEXER=0` read **61.4 t/s**: the fused filtered
+indexer (`build_indexer_top_k`) launches `ceil(n_tokens/8)` blocks, so decode `n_tokens=1` ran one warp per
+layer scanning 65K keys serially.  The second defect: `build_attn` set `sparse_topk` at decode width, but the
+q8_0 tile fallback does not consume it (RDNA4 sparse MMA needs `ncols >= 16`), so decode attended with the
+causal mask alone; RDNA4 sparse MMA ncols1=1/2 prototypes are blocked by the AMD `ncols >= 16` guard and were
+not pursued.  Fix: fused indexer only for `tokens >= 64`; direct sparse attention only for `n_tokens > 8`, with
+the existing dense top-k mask fallback below that.  After: d0 **84.3**, d16384 **68.5**, d65536 **64.4**,
+d131072 **57.1 t/s**; plain == MTP-3 8K pinned text `89 chars sha=d7202f8ede4d`; prefill-logit vs r656 base
+**-0.000000 / 100.000 %**; gate 74 PASS (hashes `7237543b6dda` / `7c30b7613866` / `d6b95785f1b4`); release
+`v20-9c6a37dab-r657`, tree `8a2ff8c941a86ca008bf43b49a8503e7f63ff2be`, tip `ed9f71fc4`.  Campaign stays
+OPEN (STEP 6 leftovers + STEP 7 deep-context decode/MTP remain; the dense decode indexer/top-k/attention is
+the residual depth cost).  Detail: `benchmarks/2026-12-26-r657-nemochonk-decode-fix.md`.

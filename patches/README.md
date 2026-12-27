@@ -53,6 +53,38 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261226.026 amendment (r657, no external contribution): NemoChonk deep-context decode cliff — fused filtered indexer limited to prefill widths + decode/verify dense top-k mask fallback (`0012`)
+
+**What it carries.**  Block `0012` only (`src/models/nemochonk.cpp` `build_indexer_top_k` and
+`src/llama-graph.cpp` `build_attn`; both lines were introduced by the r656 NemoChonk promotion, not upstream
+`9c6a37dab`).  (1) `GGML_OP_LIGHTNING_INDEXER_TOPK` is used only for `tokens >= 64`; narrow batches (decode,
+MTP verify, short ubatch tails) take the dense reference `ggml_lightning_indexer` + `ggml_top_k` because the
+fused op's sample/filter grid (`ceil(n_tokens/8)` blocks, one warp per token) collapsed to one block per layer
+at decode, serially scanning the 65K KV cache (65K decode 19.3 t/s filtered vs 61.4 t/s dense reference; after
+the fix **64.4 t/s** at 65K, 131K **57.1 t/s**, vs 19.6 t/s at 65K before).  (2) `build_attn` takes the direct
+sparse top-k path only for `n_tokens > 8`; the decode/verify band (`n_tokens <= 8`, where the q8_0 KV cache
+dispatches to the dense tile kernel that cannot consume `sparse_topk`, and RDNA4 sparse MMA needs `ncols >= 16`)
+now builds the existing dense top-k mask fallback so the model's top-k selection is honoured.  No new block,
+renumbering, env var, CLI option, define, numeric register row or `TODO.md` change; block `0012` commit message
+carries the r657 note.  Re-cut facts unchanged: closure 17 within ratchet 32, block syntax 73 within 76, hub
+churn OK, rung reconciliation 0 unexplained (0 new files/defines/envs/options).
+
+**Evidence (tree `8a2ff8c941a86ca008bf43b49a8503e7f63ff2be`, derived tip `ed9f71fc4`, release
+`v20-9c6a37dab-r657`).**  `scripts/validate-set.sh` PASS (strict 21/21, tree match, rung 0 unexplained / 4
+allowed rows, closure 17 within 32, block syntax 73 within 76, hub churn OK, credit 0 debt, numeric register 62
+rows); `check-rung-file-sets.py` 0 unexplained; `check-gen-docs.sh`, `check-shlib-symbols.sh` (16/16),
+`check-windows-paths.sh`, `check-windows-portability.sh`, `check-credit.sh` PASS.  Prefill-logit vs the r656
+base on NemoChonk MXFP4 2-device `-sm tensor` (`--kv q8_0 --ctx 512 --chunks 2 --ub 2048`, pinned
+`MOE_EXPERT_HEATMAP=load ROCBLAS_USE_HIPBLASLT=0`): **mean KLD -0.000000 / same-top-p 100.000 %** (1024 tokens,
+journal clean).  Gate 74 `gate-nemochonk-tensor-split.sh` **PASS** (3-device UD-Q8_K_XL plain/MTP
+`sha=7237543b6dda` + rollback clamp; 2-device UD-Q4_K_XL default/all-off `sha=7237543b6dda`, MTP-3
+`sha=7c30b7613866`, all fold censuses and kill switches; Qwen3.8 Q6_K MTP-3 `sha=d6b95785f1b4`; no GPU
+faults).  Pinned 8K NemoChonk MXFP4 greedy text: default == dense reference (`SPARSE_ATTN=0`) == MTP-3
+(plain/MTP) `89 chars sha=d7202f8ede4d`.  Server smoke with the exact `runme` flags (2-device tensor, 131K,
+unified KV, checkpoints, cache-ram 0) healthy and clean; coherence Qwen3.5-4B `100 chars sha=1c5d32ac537d`;
+GPU journal clean.  Detail: `benchmarks/2026-12-26-r657-nemochonk-decode-fix.md`, `WORKLOG.md` 261226.026,
+`INVARIANTS.md` r657, `DIAGNOSTIC.md`/`ENVIRONMENT.md` §70, `wip/nemochonk-prefill/MEASUREMENTS.md` §25.
+
 ### 261226.024 amendment (r656, no external contribution): NemoChonk prefill campaign subset promoted from `wip/nemochonk-prefill/` — sparse attention, filtered indexer, RDNA4 MXFP4 grouped experts, GDN/STEP 6 folds, derived kq mask and staging fixes (`0000` + `0004` + `0005` + `0006` + `0007` + `0010` + `0012` + `0016`)
 
 **What it carries.**  The maintainer-approved promotion of the validated NemoChonk prefill campaign subset (STEP 1-6 bits 0-12 + the derived causal kq mask; the refuted STEP 4 bits 2/3 and STEP 5 bit 1 are NOT promoted; the campaign stays OPEN).  No new block, no renumbering, no new CLI option and no `TODO.md` change; the feature code is folded into the existing LAYER blocks by line ownership, and the promoted chain is 21 proper commits from `9c6a37dab` (final tree `a597a4b88d26eccda3db9ce0f240b45127350ee9`, derived tip `73de104ef`, release `v20-9c6a37dab-r656`):
