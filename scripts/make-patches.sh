@@ -123,6 +123,13 @@ case "$tip_subject" in
         exit 1 ;;
 esac
 
+# Refuse to export a series whose commits carry whitespace errors (trailing whitespace, space-before-tab,
+# a blank line at EOF): `git am` warns 'N lines add whitespace errors' at every consumer's apply, and a
+# warning is a defect in the set.  Check BEFORE overwriting patches/ so a failed check cannot leave a
+# half-written patch set.
+bash "$REPO_DIR/scripts/check-patch-whitespace.sh" "$FORK" "$BASELINE..$TIP_FULL" \
+    || { echo "ERROR: fix the whitespace above in the block commits, then re-cut." >&2; exit 1; }
+
 rm -f "$PATCHES"/[0-9][0-9][0-9][0-9]-*.patch
 git format-patch --start-number 0 "$BASELINE".."$TIP" -o "$PATCHES" >/dev/null
 
@@ -205,6 +212,8 @@ for spec in "${OPTIONAL_SPECS[@]}"; do
         dir="$(basename "$(dirname "$existing")")"
     fi
     [ -f "$REPO_DIR/optional/$dir/README.md" ] || { echo "ERROR: --optional $spec: optional/$dir/README.md is missing (one sub-directory per artifact, optional/README.md)" >&2; exit 1; }
+    bash "$REPO_DIR/scripts/check-patch-whitespace.sh" "$FORK" "$rev_full^..$rev_full" \
+        || { echo "ERROR: fix the whitespace above in $rev_full, then re-cut." >&2; exit 1; }
     # Stable artifact name: optional/<dir>/<block number>-<dir>.patch.  Keeping it independent of the
     # commit subject means a message edit does not silently rename the artifact (release.json keys the
     # optional map on the basename, and apply-all/validate glob 01xx-*.patch).

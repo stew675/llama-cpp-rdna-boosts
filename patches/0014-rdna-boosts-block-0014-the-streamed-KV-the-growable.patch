@@ -1,4 +1,4 @@
-From de3005818cc55044efb235acd81201f4cf53217a Mon Sep 17 00:00:00 2001
+From 11e51a04f3d5c11398215c0b4c00edab07cf0114 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:54 -0600
 Subject: [PATCH 14/20] rdna-boosts: block 0014: the streamed KV: the growable
@@ -93,7 +93,7 @@ r658 (block split for contributor PR #665): `cells_move()` also calls `kv_pool_i
  common/speculative.cpp                        |  380 +-
  .../speculative-simple/speculative-simple.cpp |    8 +-
  ggml/cmake/common.cmake                       |    1 +
- ggml/src/ggml-cuda/common-context.cuh         |   31 +
+ ggml/src/ggml-cuda/common-context.cuh         |   37 +
  ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh   |    3 +
  ggml/src/ggml-cuda/fattn-vec.cuh              |    2 +
  ggml/src/ggml-cuda/fattn.cu                   |   52 +-
@@ -124,7 +124,7 @@ r658 (block split for contributor PR #665): `cells_move()` also calls `kv_pool_i
  tests/test-recurrent-state-depth.cpp          |    1 +
  tests/test-spec-type-exclusion.cpp            |   83 +
  tests/test-speculative-adaptive.cpp           |  235 +
- 41 files changed, 10000 insertions(+), 353 deletions(-)
+ 41 files changed, 10006 insertions(+), 353 deletions(-)
  create mode 100644 common/fit-draft-balance.h
  create mode 100644 tests/test-fit-draft-balance.cpp
 
@@ -3962,7 +3962,7 @@ index d7f79f501..ad7f13734 100644
              message(FATAL_ERROR "FlashAttention: no tile instance TU for ${COMBINATION}")
          endif()
 diff --git a/ggml/src/ggml-cuda/common-context.cuh b/ggml/src/ggml-cuda/common-context.cuh
-index 3db299546..2dc13ce6e 100644
+index 3db299546..cd0adbaf9 100644
 --- a/ggml/src/ggml-cuda/common-context.cuh
 +++ b/ggml/src/ggml-cuda/common-context.cuh
 @@ -124,11 +124,33 @@ void     ggml_cuda_graph_mem_freed(int device);
@@ -3999,7 +3999,7 @@ index 3db299546..2dc13ce6e 100644
      virtual bool set_wide_routing(bool /*on*/) { return true; }
  };
  
-@@ -1747,12 +1769,17 @@ struct ggml_backend_cuda_context {
+@@ -1747,12 +1769,23 @@ struct ggml_backend_cuda_context {
      // `obj` is the host-side wrapper the `del` callback destroys; `dev` is the DEVICE buffer inside it, which is
      // what the pool's LIFO is about (the two are different address spaces -- handing the wrapper to the pool would
      // compare a heap pointer against a device VA and defer every release).
@@ -4009,15 +4009,21 @@ index 3db299546..2dc13ce6e 100644
      // `hc_live=0` can be told apart from an arm that never makes a copy at all.
      size_t pool_stack_hc_made = 0;
  
-+    void pool_stack_push(void * obj, void * dev, void (*del)(void *), size_t size, pool_stack_kind kind) {
-+        pool_stack.push_back({ obj, dev, del, size, (unsigned char) kind, false });
++    // `actual_size` is the allocation's ACTUAL size (`ggml_cuda_pool_alloc::actual_size`), never the
++    // requested byte count: the pool rounds each allocation up to its own extent (VMM to 128 B, legacy
++    // to its look-ahead, the wide band returns the request), `is_newest()` compares ptr + size against
++    // the pool top and `free()` subtracts actual_size.  A requested size that is not the pool's extent
++    // makes is_newest() fail, so a killed cache block never pops and dead allocations pile up until
++    // graph end (GitHub issue #668: odd prefill batches with the MMB k-quant activation cache).
++    void pool_stack_push(void * obj, void * dev, void (*del)(void *), size_t actual_size, pool_stack_kind kind) {
++        pool_stack.push_back({ obj, dev, del, actual_size, (unsigned char) kind, false });
 +    }
      void pool_stack_pop_dead() {
 +        ggml_cuda_pool & p = pool();
          while (!pool_stack.empty() && pool_stack.back().dead) {
              // A kill only frees the block when it is REALLY the pool's newest allocation.  `pool_stack` holds
              // the cached blocks and cannot see the plain `ggml_cuda_pool_alloc` temporaries of every caller, so
-@@ -1761,6 +1788,9 @@ struct ggml_backend_cuda_context {
+@@ -1761,6 +1794,9 @@ struct ggml_backend_cuda_context {
              // three plain blocks above it, and the clear at ITS exit would then free offset 0 below them -- the
              // r414 class again, measured on gfx1201 as TODO #444's `pool free OUT OF ORDER` abort.  A block that
              // is not the newest stays dead and is drained (top first) by `pool_stack_release_all` at graph end.
@@ -4027,11 +4033,11 @@ index 3db299546..2dc13ce6e 100644
              pool_stack.back().del(pool_stack.back().obj);
              pool_stack.pop_back();
          }
-@@ -1866,6 +1896,7 @@ struct ggml_backend_cuda_context {
+@@ -1866,6 +1902,7 @@ struct ggml_backend_cuda_context {
          }
          bf16_src1_cache_clear();
          auto * buf = new ggml_cuda_pool_alloc<nv_bfloat16>(pool(), n);
-+        pool_stack_push(buf, (void *) buf->get(), bf16_src1_buf_del, (size_t) n * sizeof(nv_bfloat16), POOL_STACK_BF16);
++        pool_stack_push(buf, (void *) buf->get(), bf16_src1_buf_del, buf->actual_size, POOL_STACK_BF16);
          c.buf       = std::unique_ptr<ggml_cuda_pool_alloc<nv_bfloat16>>(buf);
          c.src1      = root;
          c.data      = root->data;

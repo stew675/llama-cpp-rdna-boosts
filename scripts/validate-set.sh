@@ -74,6 +74,11 @@
 #      default-on mechanism whose recorded reaching point exceeds 0.005 mean KLD or falls below
 #      98.0 % same-top-p names its maintainer exception (AGENTS.md default-on numeric policy;
 #      scripts/check-numeric-policy.py).
+#  15. EVERY block commit's diff is whitespace-clean under git's default whitespace rules
+#      (trailing whitespace, space-before-tab, blank line at EOF): the classes `git am` reports
+#      as `warning: N lines add whitespace errors` at a consumer's apply time.  A warning on every
+#      apply is a defect in the delivered set, and the r658 block 0000 tree carried a blank line
+#      at EOF (scripts/check-patch-whitespace.sh).
 #
 # Checks 3-5 are the ones that would have caught the 2026-09-13 CI break (a
 # stale fork point) in a minute instead of after three failed matrix jobs.
@@ -203,6 +208,11 @@ fi
 
 # Every block tree, not just the tip: a resolution slip or a misplaced fix shows up as a
 # compile error in ONE block's tree, and the tip can still be perfect (r138 hit both).
+echo "==> checking every block commit for whitespace errors (git am warnings)"
+bash "$REPO_DIR/scripts/check-patch-whitespace.sh" "$src" "HEAD~$n_default..HEAD" \
+  || fail "whitespace errors in the block commits (see above): a consumer's git am would warn
+     'N lines add whitespace errors'.  Fix the block commit and re-cut the patches."
+
 echo "==> scanning every block tree for conflict markers / subject drift"
 # The base is materialized from a tarball, so its commit sha need not exist here; the chain is
 # exactly the last n_default commits (the count above already matched).
@@ -263,6 +273,8 @@ else
        it was cut against an older release tree: re-cut it against THIS tree (optional/README.md), or
        archive it to archive/work/<name>/ if its premise is gone -- do not relax the strict apply"
     fi
+    bash "$REPO_DIR/scripts/check-patch-whitespace.sh" "$src" "HEAD^..HEAD" \
+      || { git checkout -q "$APPLIED_TIP"; fail "optional/$name has whitespace errors (see above)"; }
     got="$(git rev-parse HEAD^{tree})"
     want="$(jq -r --arg n "$name" '.optional[$n].tree // empty' "$MANIFEST")"
     [ -n "$want" ] || { git checkout -q "$APPLIED_TIP"; fail "release.json has no .optional.$name.tree"; }

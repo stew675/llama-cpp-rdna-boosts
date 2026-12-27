@@ -53,6 +53,34 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261227.001 amendment (r659, GitHub issue #668, register @geekyjackson): `pool_stack_push` records the pool's `actual_size`, not the requested byte count (`0000` + `0006` + `0012` + `0014` + `0016`)
+
+**What it carries.**  `ggml_backend_cuda_context::pool_stack_push()` stored the requested byte count, but the
+pool rounds each allocation to its own extent (`ggml_cuda_pool_vmm` 128 B, legacy look-ahead, wide band the
+request) and returns that extent as `ggml_cuda_pool_alloc::actual_size`; `is_newest()` compares `ptr + size`
+with the pool top and `free()` subtracts `actual_size`.  The MMB k-quant activation cache
+(`mmb_fp8_act_acquire()`) computes `total_bytes = align256(T*K) + (K>>6)*T*8`, which for K=6656 is `7488*T`:
+an odd prefill batch leaves 64 B modulo 128, so `is_newest()` failed and killed cache blocks never popped
+(issue #668: 131 dead allocations / 1522.6 MiB at batch 923 and 3343.7 MiB at 2027 on gfx1100, then OOM in
+`q8_1_cache_get`; `GGML_CUDA_MMB_KQUANT_I8=0` avoided the cache).  Every call site now passes `buf->actual_size`:
+`mmb_fp8_act_acquire` (`0006`), the hyper-conn base copy in `hyperconn.cu` (`0012`), `bf16_src1_cache_put` and
+the contract comment on `pool_stack_push` (`0014`), and `mmb_cache_insert` / `ggml_cuda_mmb_slot_reserve`
+(`0016`).  Block `0000` also drops the trailing blank line at EOF from
+`ggml/src/ggml-cuda/gated_delta_net_chunked_bf16.cu` (block `0005`'s hunk context follows): that tree made
+`git am` warn `new blank line at EOF`, and `scripts/check-patch-whitespace.sh` is now `validate-set.sh`
+check 15 and a `make-patches.sh` gate so a whitespace warning cannot ship again.  No new block, env var, CLI
+option, `#define` or numeric register row.
+
+**Evidence (tree `9dc4b25ed16414e8d4f1988fda0c331a4810b83f`, derived tip `2580f1885`, release
+`v20-9c6a37dab-r659`).**  Reproduced on gfx1201 with Glimmer 1.5 30B UD-Q4_K_XL (859-token prompt, server
+splits 146 + 709 odd): `POOL_STACK_CENSUS dev=0 live=2 dead=139/1210.1 bytes=1230.3 MiB | ... mmb=2/20.3`
+pre-fix, and `dead=0/0.0 bytes=20.3 MiB` after the fix; an even 960-token prompt (810-token second graph) read
+`dead=0` before the fix.  Default and `GGML_CUDA_MMB_KQUANT_I8=0` read one greedy text (`72 chars
+sha=11feb1a77b52`) on Glimmer; coherence Qwen3.5-4B `111 chars sha=7e6229b260f6`; canonical prefill-logit gate
+vs the recorded r656 base **0.001165 / 99.216 % PASS** (journal clean).  Whole-set `all` build rc 0 at derived tip `2580f1885` on gfx1201, gfx1100 (`fingon`) and gfx1151 (`halo`); the same Glimmer 859-token prompt (odd 709-token graph) read `dead=0/0.0 bytes=20.3 MiB` on all three; coherence gfx1100 9B `116 chars sha=0fcee4c7c9cb`, gfx1151 4B `111 chars sha=7e6229b260f6`.  Records:
+`WORKLOG.md` 261227.001, `INVARIANTS.md` r659, `CONTRIBUTORS.md` issue #668,
+`benchmarks/2026-12-27-r659-pool-stack-actual-size.md`.
+
 ### 261226.028 amendment (r658, contributor PR #665, register @briansp2020): unified-KV out-of-order compaction moves cells in bulk (`0012` + `0014`)
 
 **What it carries.**  Block `0012` (`src/llama-kv-park.cpp`, `src/llama-kv-cells.h`, `src/llama-kv-cache.h`,

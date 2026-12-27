@@ -27187,7 +27187,7 @@ index 6c46074a4..3caa01f0c 100644
              ggml_cuda_swap(dst_row[col], dst_row[ixj]);
          }
 diff --git a/ggml/src/ggml-cuda/common-context.cuh b/ggml/src/ggml-cuda/common-context.cuh
-index 6afca20fd..2dc13ce6e 100644
+index 6afca20fd..cd0adbaf9 100644
 --- a/ggml/src/ggml-cuda/common-context.cuh
 +++ b/ggml/src/ggml-cuda/common-context.cuh
 @@ -84,6 +84,15 @@ struct ggml_cuda_device_info {
@@ -28751,7 +28751,7 @@ index 6afca20fd..2dc13ce6e 100644
  #endif
          }
          return cublas_handles[device][curr_stream_no];
-@@ -288,6 +1753,159 @@ struct ggml_backend_cuda_context {
+@@ -288,6 +1753,165 @@ struct ggml_backend_cuda_context {
      // pool
      std::unique_ptr<ggml_cuda_pool> pools[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS];
  
@@ -28777,8 +28777,14 @@ index 6afca20fd..2dc13ce6e 100644
 +    // `hc_live=0` can be told apart from an arm that never makes a copy at all.
 +    size_t pool_stack_hc_made = 0;
 +
-+    void pool_stack_push(void * obj, void * dev, void (*del)(void *), size_t size, pool_stack_kind kind) {
-+        pool_stack.push_back({ obj, dev, del, size, (unsigned char) kind, false });
++    // `actual_size` is the allocation's ACTUAL size (`ggml_cuda_pool_alloc::actual_size`), never the
++    // requested byte count: the pool rounds each allocation up to its own extent (VMM to 128 B, legacy
++    // to its look-ahead, the wide band returns the request), `is_newest()` compares ptr + size against
++    // the pool top and `free()` subtracts actual_size.  A requested size that is not the pool's extent
++    // makes is_newest() fail, so a killed cache block never pops and dead allocations pile up until
++    // graph end (GitHub issue #668: odd prefill batches with the MMB k-quant activation cache).
++    void pool_stack_push(void * obj, void * dev, void (*del)(void *), size_t actual_size, pool_stack_kind kind) {
++        pool_stack.push_back({ obj, dev, del, actual_size, (unsigned char) kind, false });
 +    }
 +    void pool_stack_pop_dead() {
 +        ggml_cuda_pool & p = pool();
@@ -28898,7 +28904,7 @@ index 6afca20fd..2dc13ce6e 100644
 +        }
 +        bf16_src1_cache_clear();
 +        auto * buf = new ggml_cuda_pool_alloc<nv_bfloat16>(pool(), n);
-+        pool_stack_push(buf, (void *) buf->get(), bf16_src1_buf_del, (size_t) n * sizeof(nv_bfloat16), POOL_STACK_BF16);
++        pool_stack_push(buf, (void *) buf->get(), bf16_src1_buf_del, buf->actual_size, POOL_STACK_BF16);
 +        c.buf       = std::unique_ptr<ggml_cuda_pool_alloc<nv_bfloat16>>(buf);
 +        c.src1      = root;
 +        c.data      = root->data;
@@ -28911,7 +28917,7 @@ index 6afca20fd..2dc13ce6e 100644
      static std::unique_ptr<ggml_cuda_pool> new_pool_for_device(ggml_backend_cuda_context & ctx, int device, int stream_no);
  
      ggml_cuda_pool & pool(int device) {
-@@ -301,3 +1919,86 @@ struct ggml_backend_cuda_context {
+@@ -301,3 +1925,86 @@ struct ggml_backend_cuda_context {
          return pool(device);
      }
  };
@@ -91168,7 +91174,7 @@ index 000000000..6bd17910a
 +int  ggml_cuda_hc_combine_mix_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
 diff --git a/ggml/src/ggml-cuda/hyperconn.cu b/ggml/src/ggml-cuda/hyperconn.cu
 new file mode 100644
-index 000000000..82cbc5195
+index 000000000..167aca6ae
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/hyperconn.cu
 @@ -0,0 +1,1307 @@
@@ -92173,7 +92179,7 @@ index 000000000..82cbc5195
 +                                            base_copy_buf = new ggml_cuda_pool_alloc<char>(ctx.pool());
 +                                            base_copy.data = base_copy_buf->alloc(ggml_nbytes(base_root));
 +                                            ctx.pool_stack_push(base_copy_buf, (void *) base_copy.data, hc_base_copy_del::del,
-+                                                ggml_nbytes(base_root), ggml_backend_cuda_context::POOL_STACK_HC);
++                                                base_copy_buf->actual_size, ggml_backend_cuda_context::POOL_STACK_HC);
 +                                            CUDA_CHECK(cudaMemcpyAsync(base_copy.data, base_root->data, ggml_nbytes(base_root),
 +                                                cudaMemcpyDeviceToDevice, ctx.stream()));
 +                                            args.block_out = &base_copy;
@@ -99681,7 +99687,7 @@ index e3f98d3dc..1de9b5343 100644
 +int ggml_cuda_mul_mat_q_swiglu_dense_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
 diff --git a/ggml/src/ggml-cuda/mmb.cu b/ggml/src/ggml-cuda/mmb.cu
 new file mode 100644
-index 000000000..4d8d21803
+index 000000000..ee77267ab
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/mmb.cu
 @@ -0,0 +1,9925 @@
@@ -103349,7 +103355,7 @@ index 000000000..4d8d21803
 +    if (!buf) {
 +        buf = new ggml_cuda_pool_alloc<uint8_t>(ctx.pool(), total_bytes);
 +        buf_cap = total_bytes;
-+        ctx.pool_stack_push(buf, (void *) buf->get(), mmb_fp8_buf_del, total_bytes, ggml_backend_cuda_context::POOL_STACK_MMB);
++        ctx.pool_stack_push(buf, (void *) buf->get(), mmb_fp8_buf_del, buf->actual_size, ggml_backend_cuda_context::POOL_STACK_MMB);
 +    }
 +    return { false, buf->get(), buf_cap, scale_off, buf };
 +}
@@ -107440,7 +107446,7 @@ index 000000000..4d8d21803
 +    // of the compute (`ggml_cuda_mmb_yield_caches`), so it never outlives the graph and the slab's wide band
 +    // may serve it (or, when the band is not armed, the pool, exactly as before).
 +    auto * buf = new ggml_cuda_pool_alloc<uint16_t>(ctx.pool(), n);
-+    ctx.pool_stack_push(buf, (void *) buf->get(), mmb_buf_del, (size_t) n * sizeof(uint16_t), ggml_backend_cuda_context::POOL_STACK_MMB);
++    ctx.pool_stack_push(buf, (void *) buf->get(), mmb_buf_del, buf->actual_size, ggml_backend_cuda_context::POOL_STACK_MMB);
 +    cache.push_back({mmb_root(t), t->data, n, buf});
 +    return buf->get();
 +}
@@ -107891,7 +107897,7 @@ index 000000000..4d8d21803
 +    if (e.buf && cap < n) { ctx.pool_stack_kill(e.buf); e.buf = nullptr; }
 +    if (!e.buf) {
 +        e.buf = new ggml_cuda_pool_alloc<uint16_t>(ctx.pool(), n);
-+        ctx.pool_stack_push(e.buf, (void *) e.buf->get(), mmb_buf_del, (size_t) n * sizeof(uint16_t), ggml_backend_cuda_context::POOL_STACK_MMB);
++        ctx.pool_stack_push(e.buf, (void *) e.buf->get(), mmb_buf_del, e.buf->actual_size, ggml_backend_cuda_context::POOL_STACK_MMB);
 +        cap = n;
 +    }
 +    e.root = mmb_root(t); e.data = t->data; e.n = n;
