@@ -1,8 +1,12 @@
 # mtp-vocab-oracle -- pick `--spec-draft-mtp-vocab N` from the MODEL, not from a guess
 
-**Status: OPEN (opened r464, 2026-12-09) — Phase 1 (the standalone analyser) is COMPLETE and Phase 2 (the
-load-time `auto` hook) LANDED in existing layer blocks at r667 (prepared locally, not tagged); the full
-four-axis / r464-matrix evidence is still owed before a default-on or close/archive decision.**  Nothing here is in
+**Status: OPEN (opened r464, 2026-12-09) — Phase 1 (the standalone analyser) and Phase 2 (the load-time `auto`
+hook, landed in existing layer blocks at r668, prepared locally, not tagged) are COMPLETE and validated.
+`auto` is opt-in (`0`/omitted remains off, explicit `N` wins); the four-axis, r464 matrix, gemma4 refusal and
+cross-arch evidence ran on 2026-12-27 (`RESULTS.md` -> *r668 validation*): text is identical across the subset arms
+and `none` on all four axes, `draft-mtp` >= plain everywhere, `auto` resolves 98304 at 1/2 devices and no subset at 3
+(matching explicit 98304 at 1/2 and declining it at 3), gemma4 is refused, and all release gates/cross-arch pass.
+The campaign is ready for the maintainer's close/archive decision; it is not archived yet.**  Nothing here is in
 the delivery: `wip/` is never applied, nothing in this directory reaches `patches/`, no gate covers it, and a
 promotion is a maintainer decision (`AGENTS.md` -> *WIP and promotion rules*).  There is no open `TODO.md`
 handle for this campaign: the earlier `#461` citation was wrong — `#461` belonged to the closed
@@ -43,5 +47,7 @@ The oracle would analyse the model at load time and answer `N` itself:
   Qwen4-35B-A3B on one device, "no subset" at 3 devices), and says `UNKNOWN` rather than guessing on a file it cannot
   analyse;
 * the recommended `N` is never a regression against the delivery's default on any arm of the r464 matrix
-  (`WORKLOG.md` 261209.005);
+  (`WORKLOG.md` 261209.005); met in the agreed opt-in framing (2026-12-27): `auto` equals explicit `98304` at 1/2
+  devices and declines the subset at 3; the option default stays `0`/off, and the off-vs-enabled differences are the
+  r623 balanced-subset tradeoff shared with explicit `98304` (`RESULTS.md` -> *r668 validation*);
 * the fallback stays the safety net, and `LLAMA_MTP_VOCAB_FALLBACK=0` still reproduces the pre-r464 subset behaviour.

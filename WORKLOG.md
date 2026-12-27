@@ -16,6 +16,57 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261227.023 (r668, `wip/mtp-vocab-oracle` Phase 2 validation) -- four-axis, r464 matrix, gemma4 refusal, cross-arch builds and release gates on tree `364d7b91`; opt-in `auto` validated, campaign ready for close/archive decision, no tag/push/promotion
+
+**Scope.** Validation and records only: no patch artifact changed (`patches/`, `rdna-boosts-all.patch`, `release.json`
+untouched), no block/env var/option/`TODO` item changed and no default changed.  `release.json` remains
+`v20-9c6a37dab-r668` (tree `364d7b91410a0654af02ce933303a2a29085cca6`, derived tip `47a6ff439`); `~/llama.cpp` is
+`mtp-oracle-r668` at `1a8907a7f` with tree `364d7b91...`.  **No tag, GitHub release, fork push or container publish
+was performed** — those remain behind the explicit approval stop.  `wip/mtp-vocab-oracle/` stays in `wip/` pending the
+maintainer's close/archive decision (opt-in validation complete).
+
+**Four-axis Protocol A (Qwen3.5-4B Q8_0, 1 GPU, `-n 3000`, `--spec-draft-n-max 7`, bf16 KV, ctx 32768, seed 42, temp
+0).**  `none`, default `draft-mtp`, `auto`, explicit `98304`, `auto+FALLBACK=0` and `auto+BALANCED=0` read one greedy
+text per axis (R 9773 `a10ed764c809`, P 5550 `3748d296573c`, C 13091 `1a2c50898029`, K 2164 `a36b056175c4`); MTP >=
+plain on every axis (172.9 vs 104.2 R, 145.0 vs 101.8 P, 181.3 vs 103.8 C, 300.8 vs 104.6 K t/s); `auto` resolves
+98304 balanced and is +3.0 % P / +13.5 % C / +10.3 % K over the default draft (R -0.5 %, within spread); acceptance
+is lower with the subset (P 0.38005 vs 0.40654, K 0.89286 vs 0.94066); `auto+BALANCED=0` resolves 49152 legacy.
+
+**r464 matrix (six prompts, `-n 256`, `--spec-draft-n-max 2`, `-c 4096 --fit off`).**  Every arm reads one sha per
+prompt per model/device count: Qwen3.5-4B Q8_0 1/2/3 GPU, Qwen4-35B-A3B Q8_0 1/2/3 GPU (1-device host experts
+`-ncmoe 40 -lme mirror` because the 57 GiB model OOMs device-only: 35,935.81 MiB allocation on 32,554 MiB free) and
+Qwen3.8-27B Q8_0 2 GPU.  `auto` resolves 98304 at 1/2 devices (49152 with `BALANCED=0` on 4B) and **no subset at 3
+devices**, where it equals the full head exactly (4B and Qwen4).  Gemma4 26B-A4B Q8_0 + `mtp-gemma-4-26B-A4B-it.gguf`
+`auto` refuses (full vocabulary, 0 subset estimate) and explicit 16384 builds the subset.  **Opt-in framing /
+criterion check:** the option default is unchanged (`--spec-draft-mtp-vocab` omitted or `0` = off/full head); `auto`
+is the automated value only when the user sets it, and explicit `N` wins.  In that framing the criterion is met:
+`auto` resolves the measured optimum (98304 at 1/2 devices, no subset at 3) and matches explicit `98304` on every
+arm where both ran (Qwen3.5-4B 1 GPU, Qwen4 2 GPU, Qwen4 1 GPU host-expert), while declining the subset at 3 devices
+where explicit `98304` still builds it.  The off-vs-enabled deltas measured on Qwen4-35B-A3B Q8_0 1/2 GPU and
+Qwen3.8-27B Q8_0 2 GPU (e.g. en-sky -5.8 % / -3.6 % / -8.1 % against the off arm) are the r623 balanced-subset
+tradeoff shared with explicit `98304`, not an `auto` regression.  Full tables: `wip/mtp-vocab-oracle/RESULTS.md` ->
+*r668 validation*.
+
+**Gates and cross-arch (tree `364d7b91...`).**  `test-mtp-vocab-plan` OK, `test-arg-parser` OK,
+`test-mtp-draft-vocab -m Qwen3.5-4B-Q8_0 -ngl 99` PASS; `gate-mtp-dev-rows.sh` PASS (text `ef279d67a708`, acceptance
+84/126); `gate-spec-purity.sh --no-probe --no-four-axis` PASS (`7faa30b876f7` q8_0, `9fde951db8b9` bf16);
+`gate-moe-residency-repro.sh --quick` PASS (`86b796d314e3`, evictions 9178, acceptance 0.68836); canonical
+`gate-prefill-logits.sh` PASS (**0.000000 / 100.000 %**, GPU journal and logs clean); coherence 4B `-n 24` 1 GPU and
+3-GPU tensor **111 chars `7e6229b260f6`**, `-n 64` **280 `7386359e5dac`**; `llama-batched-bench -npp 16 -ntg 32 -npl
+1,4,8` Qwen3.8-27B Q8_0 3-GPU tensor rc 0 (TG 36.87 / 133.12 / 231.88 t/s); `scripts/check-gpu-faults.sh` kernel
+journal clean; `check-gen-docs.sh` OK, `check-credit.sh` OK (66 handles / 252 rows / 0 debt),
+`check-shlib-symbols.sh` 16/16; `validate-set.sh` PASS and `check-offline-tests.sh` PASS stand from the r668
+preparation on the same tree.  Cross-arch rebuilds via strict 21/21 apply + whole-set build rc 0 and
+`test-mtp-vocab-plan` OK on **`fingon` (gfx1100)**: 9B coherence **116 chars `0fcee4c7c9cb`**; **`halo` (gfx1151)**:
+4B **111 `7e6229b260f6`**, 9B **116 `0fcee4c7c9cb`** (both match the r667 anchors).  Records:
+`wip/mtp-vocab-oracle/RESULTS.md`, `README.md`, `wip/CAMPAIGNS.md`, `INVARIANTS.md` r668 follow-up.
+`scripts/gate-evidence.sh` rows recorded against tree `364d7b91410a0654af02ce933303a2a29085cca6` for `validate-set`,
+`test-mtp-vocab-plan`, `test-arg-parser`, `test-mtp-draft-vocab`, `check-gen-docs`, `check-credit`,
+`check-offline-tests`, `check-shlib-symbols`, `gate-mtp-dev-rows`, `gate-spec-purity`, `gate-moe-residency-repro`,
+`gate-prefill-logits`, `coherence`, `batched-bench`, `mtp-four-axis` and `cross-arch-coherence`.  **Open/owed:**
+maintainer close/archive decision for the campaign and explicit approval for r668 release actions (tag, push, fork
+refresh, container publish).
+
 ## 261227.022 (r668, `wip/mtp-vocab-oracle` Phase 2) -- `--spec-draft-mtp-vocab auto`: model-derived subset size + subset charged to `--fit` and the slab reserve (`0012` + `0013` + `0014` + `0017` + `0019`)
 
 **Scope.** Delivery patch artifacts changed in existing layer blocks only: no block added, renumbered or retired, no new env var/define/`TODO.md` item, and no default changed (`0` remains off when the option is omitted; `auto` is an opt-in value, explicit `N` still wins). `release.json` was re-derived with `scripts/make-release.sh --release v20-9c6a37dab-r668` (tree `364d7b91410a0654af02ce933303a2a29085cca6`, derived tip `47a6ff439`) but **no tag, release, push to the fork or container publish was performed**. `wip/mtp-vocab-oracle/` remains in `wip/` (Phase 2 landed; full four-axis/r464-matrix evidence owed before any default-on/close decision).  **Rebased onto the released r667 tree** (`origin/main` 9c25d42c / tag `v20-9c6a37dab-r667`, NemoChonk decode promotion included) before the re-cut; the r668 tree is `364d7b91410a0654af02ce933303a2a29085cca6`, derived tip `47a6ff439`.

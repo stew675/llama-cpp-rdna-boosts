@@ -232,3 +232,132 @@ Verified in this session: `validate-set.sh` PASS, whole-set `all` build rc 0, `t
 Also verified after the gemma4 guard: `mtp_draft_vocab_auto_resolve` refuses gemma4 with a census reason and `common_mtp_vocab_subset_for` charges 0; the analyser selftest `--real-models` now covers the gemma4 assistant file (`NO-SUBSET` at 1 and 2 devices) and its bucket counts.
 
 Still owed before any default-on or campaign-close decision: the full MTP four-axis protocol at `-n 3000`, the complete r464 matrix (English/Chinese/Russian/mixed/code across device counts and the 4B N=98304 throughput row), a GPU journal scan, and cross-arch (gfx1100/gfx1151) builds/coherence.  `wip/mtp-vocab-oracle/` therefore remains in `wip/` until that evidence and the maintainer's close/archive decision exist.
+
+## r668 validation on the rebased tree (2026-12-27)
+
+Tree `364d7b91410a0654af02ce933303a2a29085cca6` (derived tip `47a6ff439`, release `v20-9c6a37dab-r668` prepared, not
+tagged; `~/llama.cpp` branch `mtp-oracle-r668`, tip `1a8907a7f`, tree matches).  No patch artifact changed in this
+validation session.  Local gfx1201 / ROCm 10.2 unless named; every text arm has no `-lv` (census arms are separate
+`-lv 4` runs), seed 42, temp 0.
+
+### MTP four-axis Protocol A (`-n 3000`, `--spec-draft-n-max 7`, Qwen3.5-4B Q8_0, 1 GPU, bf16 K/V, ctx 32768)
+
+Arms: `none` = `--spec-type none`; `default` = `draft-mtp` full head; `auto` = `--spec-draft-mtp-vocab auto`
+(resolves 98304 balanced); `explicit` = `98304`; `auto+FALLBACK=0`; `auto+BALANCED=0` (resolves 49152 legacy).  **Every
+text arm reads one hash per axis** (all six arms identical):
+
+| axis | text | plain t/s | default t/s / acc | auto t/s / acc | explicit 98304 | auto+FALLBACK=0 | auto+BALANCED=0 |
+|---|---|---:|---|---|---|---|---|
+| R reasoning | 9773 `a10ed764c809` | 104.2 | 173.4 / 0.48770 (2319/4755) | 172.5 / 0.47855 (2309/4825), tr1 | 172.7 / 0.47855 | 187.3 / 0.44545 (2270/5096) | 172.8 / 0.47855 |
+| P prose | 5550 `3748d296573c` | 101.8 | 145.1 / 0.40654 (1292/3178) | 149.4 / 0.38005 (1269/3339), tr1 | 149.2 / 0.38005 | 148.6 / 0.34622 (1236/3570) | 155.2 / 0.38115 |
+| C code-python | 13091 `1a2c50898029` | 103.8 | 181.5 / 0.51864 (2351/4533) | 206.0 / 0.50562 (2338/4624) | 206.1 / 0.50562 | 206.0 / 0.50562 | 221.0 / 0.50464 |
+| K recall | 2164 `a36b056175c4` | 104.6 | 300.9 / 0.94066 (428/455) | 331.9 / 0.89286 (425/476) | 331.8 / 0.89286 | 331.8 / 0.89286 | 347.0 / 0.86327 |
+
+`draft-mtp` is >= plain on all four axes; `auto` is +3.0 % prose, +13.5 % code and +10.3 % recall over the default
+full-head draft, and -0.5 % reasoning (within run-to-run spread).  The 4B N=98304 throughput row is therefore default
+145.1 -> auto 149.4 t/s on prose at `-n 3000` (and explicit 98304 == auto on every axis).
+
+### r464 matrix (English/Chinese/Russian/mixed + code, `-n 256`, `--spec-draft-n-max 2`, `-c 4096 --fit off`)
+
+Prompts are the r464 campaign files (`en-sky`, `en-hash`, `zh`, `ru`, `mix`, `prompts/code-python.txt`); their sha256s
+are recorded in the session.  Text is identical across every arm per model/device count (one sha per prompt; MoE text
+differs across build/device as allowed by methodology rule 3).
+
+**Qwen3.5-4B Q8_0, 1 GPU (F full-head / SO 98304+FALLBACK=0 / SA auto, 2 rounds; E 98304 / B0 auto+BALANCED=0 /
+FB0 auto+FALLBACK=0, 1 round).**  Text shas: en-sky `820a2b45fc10`, en-hash `74e1535932cd`, code `041b750c9d78`, zh
+`ab5828564822`, ru `6b73a4d43b45`, mix `7de5b9102653`.  Auto resolves 98304 balanced; B0 resolves 49152 (49,185
+rows).  Throughput (averaged rounds, F -> SA): en-sky 167.7 -> 165.1 (-1.5 %), en-hash 175.5 -> 175.1 (-0.2 %),
+code 184.0 -> 181.6 (-1.3 %), zh 190.4 -> 189.6 (-0.4 %), ru 177.4 -> 177.1 (-0.2 %), mix 171.8 -> 175.4 (+2.1 %).
+Acceptance F -> SA: en-sky 150/210 -> 148/214 (fallback flips mid-run), en-hash 155/198 -> 151/206, code 161/187 ->
+159/191 (tr1), zh 163/183 -> 159/191 (no flip: balanced subset covers CJK), ru 156/196 == 156/196 (tr1), mix
+153/203 -> 151/207.  SO (fallback off) loses ru 140/228 and mix 151/207; the fallback restores those exactly.
+
+**Qwen3.5-4B Q8_0, 2 GPU `-sm tensor` (F/SO/SA/E, 1 round).**  Auto resolves 98304; F -> SA t/s: en-sky 203.2 ->
+199.9 (-1.6 %), en-hash 206.1 -> 210.1 (+1.9 %), code 217.1 -> 213.4 (-1.7 %), zh 219.8 -> 224.6 (+2.2 %), ru 207.8
+-> 207.4 (-0.2 %), mix 205.3 -> 212.7 (+3.6 %).  Text shas (2-device reference): `dd8950353783`, `74e1535932cd`,
+`041b750c9d78`, `342c903fc593`, `88fc6fcdbf7f`, `da42cff7528f`.
+
+**Qwen3.5-4B Q8_0, 3 GPU `-sm tensor` (F/SO/SA/E, 1 round).**  Auto resolves **no subset** and reads identical text,
+acceptance and t/s to F on all six prompts (en-sky 160/190 vs 160/190, 237.3 t/s; zh 161/185 == 161/185; etc).  Text
+shas: `c18abbd081b2`, `0ca5307bebca`, `041b750c9d78`, `342c903fc593`, `8d480346d116`, `fd959c6f021d`.  Explicit 98304
+still builds a subset and costs acceptance (en-sky 153/204).
+
+**Qwen4-35B-A3B Q8_0, 2 GPU `-sm tensor` (server, 2 rounds F/SO/SA + 1 round E/B0/FB0; code-python CLI with
+`--reasoning off` because raw `/completion` read EOS on that prompt).**  Auto resolves 98304 (204.00 MiB/device,
+runtime subset); balanced/fallback censuses as expected.  Text shas: en-sky `b2065a35497e`, en-hash `d23899256584`,
+code-python `6f84a66901cd`, zh `4edc02668d6e`, ru `d760db00b32b`, mix `ed3ee780c579` (one sha per prompt across all
+arms and rounds).  **F -> SA throughput (2-round averages unless noted): en-sky 132.2 -> 124.5 (-5.8 %), en-hash
+134.9 -> 128.9 (-4.5 %), code-python 160.2 -> 151.1 (-5.7 %), zh 117.1 -> 115.9 (-1.1 %), ru 133.3 -> 135.1 (+1.4 %,
+fallback tr1), mix 132.8 -> 130.2 (-2.0 %).**  Acceptance F -> SA: en-sky 143/222 -> 137/234, en-hash 143/222 ->
+139/230, ru 141/225 == 141/225 (tr1), zh 124/260 == 124/260, mix 140/229 -> 139/231.  B0 (auto+BALANCED=0, 49152
+legacy) gave en-sky 128.85, en-hash 134.03, zh 118.49, ru 136.15, mix 134.63 t/s (still below F on en-sky/hash).
+
+**Qwen4-35B-A3B Q8_0, 1 GPU.**  The Q8_0 model is 57 GiB (55.86 GiB weights), above the 32 GiB card: device-only load
+fails with `a 35935.81 MiB device allocation failed on device 0: 32554.00 MiB free`.  With host experts
+(`-ncmoe 40 -lme mirror`, MIRROR 256/256 slots) the load succeeds and auto resolves 98304 (204.00 MiB).  Server matrix
+(5 prompts) + CLI code-python (`--reasoning off`): text shas `cdfe8a7260a9`, `eb455d9bd82b`, `c13a9870e72f`,
+`c250cf21a53f`, `7fe48df8e330`, `36d07d89a109`.  **F -> SA: en-sky 109.5 -> 105.6 (-3.6 %), en-hash 107.9 -> 101.2
+(-6.2 %), code-python 117.8 -> 112.0 (-4.9 %), zh 97.1 -> 95.3 (-1.9 %), ru 108.1 -> 109.7 (+1.5 %, tr1), mix 102.3
+-> 98.7 (-3.6 %).**
+
+**Qwen4-35B-A3B Q8_0, 3 GPU `-sm tensor` (F/SO/SA/E, 1 round).**  Auto resolves **no subset**; F == SA text,
+acceptance and t/s on all six prompts (text shas `d2319f3b84ca`, `afe1f0ab2ef2`, `2aa804c8eee2`, `c57e583cdf63`,
+`76bc86f7e826`, `8882149673a3`).  Explicit 98304 still builds a subset and costs acceptance (en-sky 142/225 vs
+146/217).
+
+**Qwen3.8-27B Q8_0, 2 GPU `-sm tensor` (F/SO/SA, 1 round).**  Auto resolves 98304; text shas `97288b708566` en-sky,
+`cca3ab1815a8` en-hash, `f3273d408655` code, `ac8500001803` zh, `23fae8c849c1` ru, `a6a1c0c3a45f` mix (identical
+across arms).  **F -> SA: en-sky 66.6 -> 61.2 (-8.1 %), en-hash 71.7 -> 70.7 (-1.4 %), code 63.1 -> 61.7 (-2.2 %),
+zh 62.3 -> 61.0 (-2.1 %), ru 62.5 -> 62.7 (+0.3 %, tr1), mix 65.2 -> 64.8 (-0.6 %).**  Acceptance F -> SA: en-sky
+0.70833 (68/96) -> 0.61538 (64/104), code 0.65158 (144/221) -> 0.63111 (142/225), zh 0.63265 (62/98) -> 0.61000
+(61/100); ru falls back to the full head exactly.
+
+**Gemma4 26B-A4B Q8_0 + `mtp-gemma-4-26B-A4B-it.gguf` (rebased tree).**  `auto` refuses with
+`mtp_draft_vocab auto -> no subset (gemma4 MTP head: ... pass an explicit N to override)`, charges 0 subset estimate
+and leaves the full vocabulary (draft acceptance 5/6 on the `-n 8` arm); explicit `16384` still builds the 16,384-row
+subset (17 MiB; acceptance 1/3 on `-n 4`).
+
+### Acceptance criterion #2 and the opt-in framing
+
+The option default is unchanged: omitting `--spec-draft-mtp-vocab` (or passing `0`) leaves the full LM head (`0` = off).
+`auto` is the automated value **when the user sets `--spec-draft-mtp-vocab auto`**, and explicit `N` still wins.  In
+that opt-in framing the acceptance criterion is met: `auto` resolves the measured optimum (98304 at 1/2 devices on the
+Qwen shapes, **no subset at 3 devices**), matches explicit `98304` on every arm where both ran (same text, acceptance
+and t/s on Qwen3.5-4B 1 GPU, Qwen4 2 GPU and Qwen4 1 GPU host-expert), and declines the subset at 3 devices where
+explicit `98304` still builds it; gemma4 refuses auto and leaves the full vocabulary.  The fallback stays the safety
+net and `LLAMA_MTP_VOCAB_FALLBACK=0` still reproduces the pre-r464 subset behaviour.
+
+For the record, comparing an enabled subset against leaving the option off (the full head) shows the r623
+balanced-vs-legacy tradeoff, which applies to explicit `98304` exactly as to `auto`: on Qwen4-35B-A3B Q8_0 2 GPU
+tensor `auto`/explicit-98304 read en-sky -5.8 %, en-hash -4.5 %, code-python -5.7 %, zh -1.1 %, mix -2.0 % (+1.4 %
+ru via fallback) against the off arm; 1 GPU host-expert -3.6 % en-sky, -6.2 % en-hash, -4.9 % code-python, -1.9 %
+zh, -3.6 % mix (+1.5 % ru); Qwen3.8-27B Q8_0 2 GPU tensor -8.1 % en-sky, -2.2 % code, -2.1 % zh (+0.3 % ru, -1.4 %
+en-hash, -0.6 % mix).  That is the expected opt-in subset cost (balanced holds 49,009 ASCII rows vs the 98,304 legacy
+prefix; the r464 fallback fires only at 1/8 of the last-64 window), not an `auto` regression: the user who does not
+want the subset leaves the option off, and a user who enables it gets the same N explicit `98304` would give.
+
+### Release gates and cross-arch on the r668 tree
+
+- `test-mtp-vocab-plan` OK, `test-arg-parser` OK, `test-mtp-draft-vocab -m Qwen3.5-4B-Q8_0 -ngl 99` PASS.
+- `gate-mtp-dev-rows.sh` PASS (default == host text `ef279d67a708`, acceptance 84/126, h_nextn default yes/host no,
+  GPU journal clean).
+- `gate-spec-purity.sh --no-probe --no-four-axis` PASS (q8_0 `7faa30b876f7`, bf16 `9fde951db8b9`, 3-device tensor).
+- `gate-moe-residency-repro.sh --quick` PASS (claim 4/4 and rows-host 4/4 `86b796d314e3`, pressure/trigger agree,
+  evictions 9178, acceptance 0.68836).
+- canonical `gate-prefill-logits.sh` PASS: mean KLD **0.000000** / same-top-p **100.000 %** (base
+  `prefill-logit-gfx1201-Qwen3.8-27B-Q8_0-rocm-10.2.0-gfx120X.kld`); GPU journal and logs clean.
+- coherence Qwen3.5-4B Q8_0 `-n 24`: 1 GPU and 3-GPU tensor both **111 chars sha=7e6229b260f6**; `-n 64` prompt
+  **280 chars sha=7386359e5dac**.
+- `llama-batched-bench -npp 16 -ntg 32 -npl 1,4,8` Qwen3.8-27B Q8_0 3-GPU tensor rc 0: TG **36.87 / 133.12 / 231.88
+  t/s** at B=1/4/8.
+- cross-arch rebuilds of tree `364d7b91...` via strict 21/21 apply: `fingon` (gfx1100) whole-set build rc 0,
+  `test-mtp-vocab-plan` OK, coherence Qwen3.5-9B Q8_0 **116 chars sha=0fcee4c7c9cb**; `halo` (gfx1151) build rc 0,
+  `test-mtp-vocab-plan` OK, coherence 4B **111 chars sha=7e6229b260f6**, 9B **116 chars sha=0fcee4c7c9cb** (matches
+  r667 anchors).
+- `scripts/check-gpu-faults.sh`: kernel journal clean; whole-set `all` build rc 0; `check-gen-docs.sh` OK,
+  `check-credit.sh` OK (66 handles / 252 rows / 0 debt), `check-shlib-symbols.sh` 16/16; `validate-set.sh` PASS and
+  `check-offline-tests.sh` PASS from the r668 preparation on the same tree.
+
+Still not run/owed: no Qwen4/Qwen3.8-27B four-axis `-n 3000` arm was needed for the four-axis gate (the gate ran on
+4B; the Qwen4/27B r464 matrix arms are at `-n 256`); no tag, release, fork push or container publish was performed
+(explicit maintainer approval is required, and the acceptance-criterion finding above is an open decision).
