@@ -1,0 +1,112 @@
+From cf1d77ded09ec05d01e2bc8b93cee1b3c590f420 Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Sun, 27 Dec 2026 07:56:31 +0000
+Subject: [PATCH] kv park: read a widely scattered sequence in windows instead
+ of cell by cell
+
+When the gaps between the cells of a sequence held more rows than the sequence itself, cells_move() read every run of
+consecutive cells on its own: one synchronous read per run and tensor.  Three or four slots that generated next to each
+other have one run per decode step, so the compaction at the next solo launch held the server up.  The gaps are now
+always read through, and a window of max(n, 4096) rows bounds the buffer instead.
+---
+ src/llama-kv-park.cpp | 76 +++++++++++++++----------------------------
+ 1 file changed, 26 insertions(+), 50 deletions(-)
+
+diff --git a/src/llama-kv-park.cpp b/src/llama-kv-park.cpp
+index edb2be1ec4..a87812e8ff 100644
+--- a/src/llama-kv-park.cpp
++++ b/src/llama-kv-park.cpp
+@@ -83,49 +83,27 @@ void llama_kv_cache::cells_move(const std::vector<uint32_t> & src, uint32_t dst)
+         return;
+     }
+ 
+-    // read the cells in few ranges: a short gap is cheaper to read through than another round trip, but cap the
+-    // read-ahead at twice the moved rows so a widely scattered layout cannot allocate a whole-cache buffer
+-    std::vector<uint32_t> sorted = src;
+-    std::sort(sorted.begin(), sorted.end());
+-
+-    auto build_ranges = [&](uint32_t max_gap) {
+-        std::vector<std::pair<uint32_t, uint32_t>> res; // [first, last)
+-        for (const uint32_t i : sorted) {
+-            if (res.empty() || i - res.back().second > max_gap) {
+-                res.push_back({ i, i + 1 });
+-            } else {
+-                res.back().second = i + 1;
+-            }
+-        }
+-        return res;
+-    };
+-    auto count_read = [](const std::vector<std::pair<uint32_t, uint32_t>> & r) {
+-        size_t res = 0;
+-        for (const auto & x : r) {
+-            res += x.second - x.first;
+-        }
+-        return res;
+-    };
+-
+-    auto ranges = build_ranges(256);
+-    size_t n_read = count_read(ranges);
+-    if (n_read > 2*n) {
+-        ranges = build_ranges(0);
+-        n_read = count_read(ranges);
+-    }
+-
+-    // the row of each cell in the read buffer
+-    std::vector<size_t> row(n);
+-    {
+-        std::vector<size_t> base(ranges.size());
+-        for (size_t r = 1; r < ranges.size(); ++r) {
+-            base[r] = base[r - 1] + (ranges[r - 1].second - ranges[r - 1].first);
+-        }
+-        for (size_t k = 0; k < n; ++k) {
+-            const auto it = std::upper_bound(ranges.begin(), ranges.end(), src[k],
+-                    [](uint32_t i, const std::pair<uint32_t, uint32_t> & r) { return i < r.second; });
+-            row[k] = base[it - ranges.begin()] + (src[k] - it->first);
++    // read the cells in few windows: a short gap is cheaper to read through than another round trip.  A window holds at
++    // most n rows (4096 for a short move), so a widely scattered layout does not need a whole-cache buffer
++    const uint32_t max_gap  = 256;
++    const uint32_t max_rows = std::max<uint32_t>(n, 4096);
++
++    std::vector<uint32_t> order(n); // indices into src, by source cell
++    std::iota(order.begin(), order.end(), 0);
++    std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return src[a] < src[b]; });
++
++    struct window_t { uint32_t first; uint32_t last; size_t end; }; // cells [first, last), the moved ones up to order[end)
++    std::vector<window_t> windows;
++    uint32_t n_read = 0; // rows of the largest window
++    for (size_t j = 0; j < n; ++j) {
++        const uint32_t i = src[order[j]];
++        if (windows.empty() || i - windows.back().last > max_gap || i + 1 - windows.back().first > max_rows) {
++            windows.push_back({ i, i + 1, j + 1 });
++        } else {
++            windows.back().last = i + 1;
++            windows.back().end  = j + 1;
+         }
++        n_read = std::max(n_read, windows.back().last - windows.back().first);
+     }
+ 
+     // sized before the first write, so that a failed allocation leaves the cells as they were
+@@ -145,14 +123,12 @@ void llama_kv_cache::cells_move(const std::vector<uint32_t> & src, uint32_t dst)
+             }
+             const size_t rs = t->nb[1];
+ 
+-            size_t off = 0;
+-            for (const auto & r : ranges) {
+-                const size_t size = (r.second - r.first)*rs;
+-                ggml_backend_tensor_get(t, buf_src.get() + off, r.first*rs, size);
+-                off += size;
+-            }
+-            for (size_t k = 0; k < n; ++k) {
+-                memcpy(buf_dst.get() + k*rs, buf_src.get() + row[k]*rs, rs);
++            size_t j = 0;
++            for (const auto & w : windows) {
++                ggml_backend_tensor_get(t, buf_src.get(), w.first*rs, (w.last - w.first)*rs);
++                for (; j < w.end; ++j) {
++                    memcpy(buf_dst.get() + order[j]*rs, buf_src.get() + (src[order[j]] - w.first)*rs, rs);
++                }
+             }
+             ggml_backend_tensor_set(t, buf_dst.get(), dst*rs, n*rs);
+         }
+-- 
+2.53.0
+
