@@ -24,6 +24,16 @@ gamut; the **v1** record (curl + `/completion`) is preserved for history.
 > clean-apply build; depth-16384 3-GPU hybrid 38.71 t/s unpinned) and the
 > benchy depth-16384 protocol in `wip/HANDOFF.md`.
 
+## 2026-12-27 — issue #669 split-after-down and STEP3 stage-first fixes (r664)
+
+**`WORKLOG.md` 261227.011** + [`2026-12-27-issue669-split-after-down-step3.md`](2026-12-27-issue669-split-after-down-step3.md) —
+`LLAMA_NEMOCHONK_STEP3` bit 0 now requires a first wide graph of >= 2048 tokens (Flash-Next 444-token request
+425.9 -> 557.7 t/s with the fix); `GGML_SCHED_SPLIT_AFTER_DOWN` identifies the down table by `ffn_down` name
+(Flash-Next `n_ff < n_embd` mis-ID) and is limited to the staging pipeline + non-pool-backed pinned host masters
+(the pool-backed path regressed ~35 % on the reporter's 1 x R9700).  Scheduler-only/exact; NemoChonk default vs
+STEP3=0 and pinned split on/off `109 chars sha=faa959fc2aed`; canonical prefill-logit 0.000017 / 99.922 % PASS;
+strict 21/21 validate-set, gfx1201/gfx1100/gfx1151 builds and coherence.
+
 ## 2026-12-27 — mixed-architecture q8 all-reduce wire (TODO #495, r663)
 
 **`WORKLOG.md` 261227.009** + [`2026-12-27-mixed-ar-q8-wire.md`](2026-12-27-mixed-ar-q8-wire.md) —

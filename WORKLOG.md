@@ -16,6 +16,47 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261227.011 (r664) -- issue #669 fixed (blocks `0012` + `0019`): STEP3 stage-first width floor and split-after-down restricted to pinned-master staging with name-based down detection; release v20-9c6a37dab-r664 prepared
+
+**Issue and mechanism.**  GitHub issue #669 (`@DanoPTT`, 1 x R9700 gfx1201, NemoChonk UD-Q4_K_XL + Flash-Next
+UD-IQ4_XS, `--host-experts pool -ncmoe 40/47 --load-mode auto --lazy-mode on -c 262144 -np 2 --kv-unified -b/-ub
+8192`) reported two defaults promoted at r656 as prefill regressions:
+- `LLAMA_NEMOCHONK_STEP3` bit 0 (stage the first wide graph): on a 444-token Flash-Next request it staged the whole
+  host table set for a tiny compute.  Reproduced on gfx1201 with the reporter's exact server config (58-token
+  first request then 460 tokens): pre-fix default **65.1 / 425.9 t/s** vs `LLAMA_NEMOCHONK_STEP3=0` **73.6 /
+  552.4 t/s**.  Fix (block `0012`, `sched_stage_exposure_decides`): stage-first requires the first wide graph to be
+  at least **2048 tokens**; fixed default reads **74.7 / 557.7 t/s** (+30.9 % on the 460-token request, matching the
+  reporter's 102 -> 156 t/s).  Bit 1 (tail gather) unchanged.
+- `GGML_SCHED_SPLIT_AFTER_DOWN`: two defects.  (1) brian's follow-up (`issuecomment-8122290123`): the down table
+  was recognised by `K > N`, but Flash-Next has `n_ff < n_embd` (640 vs 2560), so gate/up tables matched and the
+  real down table did not; fixed to the `ffn_down` tensor name (about 18 % prefill loss at 13.9k).  (2) The split
+  regressed the pool-backed host-expert path (~35 % NemoChonk on the reporter's box): the split now requires the
+  staging pipeline and a non-pool-backed (pinned) host master (`moe_cache_pool_backed() == false`).  On the
+  pool-backed compute graph the `split-after-down prefetch` line is gone; the pinned-master arm still logs 28 down
+  splits and reads the same greedy text as `=0` (`109 chars sha=faa959fc2aed`).  The reporter's 35 % NemoChonk split
+  regression did not reproduce on this box's faster PCIe 5 fill (~50 GB/s link; pre-fix default server 15.2k read
+  4079/4095 t/s), so the fix is the path restriction plus the name fix, with the reporter's evidence recorded.
+
+**Placement and records.**  No block added, renumbered or retired; no new env var, option, `#define` or numeric
+register row.  Block `0012` carries the 2048-token stage-first threshold (its `sched_stage_exposure_decides` lines);
+block `0019` carries `ggml_backend_sched_split_graph`'s split-after-down lines (the r656 note named `0012`; current
+line ownership is `0019`).  Both block commit messages carry the r664 note.  `patches/` and
+`rdna-boosts-all.patch` regenerated; release `v20-9c6a37dab-r664`, tree
+`5387577617c48b9819f453cb226ede5f13277d10`, derived tip `1bc750ab7`.
+
+**Validation (tree `5387577617c48b9819f453cb226ede5f13277d10`, derived tip `1bc750ab7`, release
+`v20-9c6a37dab-r664`).**  `scripts/validate-set.sh` PASS (strict 21/21 fresh-tarball apply, tree match, whitespace
+OK, closure 17 within ratchet 32, block syntax 73 within 76, rung 0 unexplained, hub churn 0, credit 0 debt,
+numeric register 63 rows); `check-gen-docs.sh` OK; `check-shlib-symbols.sh` 16/16; `check-offline-tests.sh` PASS
+(4 environment-exempt); canonical `gate-prefill-logits.sh` **0.000017 / 99.922 % PASS** (base Qwen3.8-27B Q8_0
+rocm-10.2, journal clean); whole-set `all` build rc 0 at the release tree on gfx1201, gfx1100 (`fingon`) and
+gfx1151 (`halo`); coherence Qwen3.5-4B Q8_0 `111 chars sha=7e6229b260f6` (1 GPU), gfx1100 9B
+`116 chars sha=0fcee4c7c9cb`, gfx1151 4B `111 chars sha=7e6229b260f6`; NemoChonk UD-Q4_K_XL default vs
+`LLAMA_NEMOCHONK_STEP3=0` and pinned split on/off all `109 chars sha=faa959fc2aed`.  Records:
+`patches/README.md` 261227.011; `INVARIANTS.md` r664; `CONTRIBUTORS.md` issue #669 (`@DanoPTT`, `@briansp2020`);
+`benchmarks/2026-12-27-issue669-split-after-down-step3.md`; `DIAGNOSTIC.md` §70; `scripts/numeric-defaults.tsv`
+`r656-nemochonk-step3-staging` / `r656-nemochonk-split-after-down`.
+
 ## 261227.010 (r663) -- release actions: release v20-9c6a37dab-r663 tagged/pushed, fork rdna-boosts refreshed; container publish owed
 
 **Release actions.**  Integration commit `59e149e46cba97e59ed55a1ddab845ebe7f81ed3` on `main` tagged annotated **`v20-9c6a37dab-r663`** (tag object

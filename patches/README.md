@@ -53,6 +53,55 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261227.011 amendment (r664, GitHub issue #669, register @DanoPTT + @briansp2020): split-after-down and STEP3 stage-first no longer regress host-expert prefill (`0012` + `0019`)
+
+**What it carries.**  Two scheduler-only fixes for the r656 prefill switches, both exact:
+
+* **`LLAMA_NEMOCHONK_STEP3` bit 0 (stage-first, block `0012`).**  `sched_stage_exposure_decides()` now allows the
+  unmeasured first wide graph to stage only when it is at least **2048 tokens**; a short first prompt keeps the
+  gather.  On the reporter's 444-token Flash-Next request (IQ4_XS, 1 x R9700, `--host-experts pool`, draft-mtp 3)
+  the first unmeasured graph staged the whole host table set for a tiny compute; the gather was far cheaper.  Bit 1
+  (the short-tail device gather) is unchanged.
+* **`GGML_SCHED_SPLIT_AFTER_DOWN` (block `0019`).**  The down table is identified by **name** (`ffn_down`), not
+  `K > N`: Flash-Next has `n_ff < n_embd`, so the old test split after gate/up and never after the real down table
+  (about 18 % prefill loss at 13.9k).  The forced split now also requires the staging pipeline and a
+  **non-pool-backed (pinned) host master**; pool-backed tables (`--host-experts pool`) regressed about 35 % on a
+  single R9700 with the split on, while the pinned-master staging path is the one the split was tuned for.
+  (The r656 promotion note named block `0012`; current line ownership of the split-graph pass is block `0019`, and
+  the stage-first decision is block `0012`.)
+
+**Placement.**  No block added, renumbered or retired; no new env var, option, `#define` or numeric register row.
+Block `0012` carries the 2048-token first-stage threshold; block `0019` carries the name-based down detection,
+the pipeline guard and the pool-backed skip.  Block closure 17 within ratchet 32, block syntax 73 within 76,
+whitespace OK, hub churn 0, rung reconciliation 0 unexplained.
+
+**Measurements (gfx1201 / ROCm 10.2, 1 x R9700).**
+- Repro arm: Flash-Next IQ4_XS, reporter's exact server config (`--host-experts pool -ncmoe 47`,
+  `-ot per_layer_token_embd.*=CPU`, `--spec-type draft-mtp --spec-draft-n-max 3`, mmproj on CPU,
+  `GGML_CUDA_SLAB_HEADROOM_MIB=2048`, `MOE_HOST_POOL_RAM_PCT=85 MOE_HOST_LIMIT_FRAC=85 MOE_GATHER_NSPLIT=4
+  ROCBLAS_USE_HIPBLASLT=1 GPU_MAX_HW_QUEUES=2`), first request 58 tokens then 460 tokens: pre-fix default
+  **65.1 / 425.9 t/s**; pre-fix `LLAMA_NEMOCHONK_STEP3=0` **73.6 / 552.4 t/s**; fixed default **74.7 / 557.7 t/s**
+  (+30.9 % on the 460-token request, matching the reporter's 102 -> 156 t/s).  The fixed default log has no
+  `split-after-down prefetch` line on the pool-backed compute graph and gathers on the 460-token first graph; a
+  pinned-master arm still logs the 28 down splits.
+- Exactness: NemoChonk UD-Q4_K_XL (1 GPU, `--n-cpu-moe 40 --host-experts pool`, prompt 3618 tokens, `-n 20 --seed
+  42 --temp 0`) default vs `LLAMA_NEMOCHONK_STEP3=0` both `109 chars sha=faa959fc2aed`; pinned-master
+  `GGML_SCHED_SPLIT_AFTER_DOWN=1` vs `=0` both `109 chars sha=faa959fc2aed`.  NemoChonk Q4_K_XL server 15.2k
+  prompt, 2 reps: pre-fix default **4079 / 4095 t/s**; the reporter's 35 % NemoChonk split regression did not
+  reproduce on this box's faster PCIe 5 fill (~50 GB/s link against the reporter's PCIe 4 box), so the fix removes
+  the pool-backed split path from the code and keeps the pinned path verified in the log.
+
+**Validation (tree `5387577617c48b9819f453cb226ede5f13277d10`, derived tip `1bc750ab7`, release `v20-9c6a37dab-r664`).**
+`scripts/validate-set.sh` PASS (strict 21/21 fresh-tarball apply, tree match, whitespace OK, closure 17 within
+ratchet 32, block syntax 73 within 76, rung 0 unexplained, hub churn 0, credit 0 debt, numeric policy 63 rows);
+`check-gen-docs.sh` OK; `check-shlib-symbols.sh` 16/16; `check-offline-tests.sh` PASS (4 environment-exempt);
+canonical `gate-prefill-logits.sh` **0.000017 / 99.922 % PASS** (base Qwen3.8-27B Q8_0 rocm-10.2, journal clean);
+whole-set `all` build rc 0 at the release tree on gfx1201, gfx1100 (`fingon`) and gfx1151 (`halo`); coherence
+Qwen3.5-4B Q8_0 `111 chars sha=7e6229b260f6` (1 GPU), gfx1100 9B `116 chars sha=0fcee4c7c9cb`, gfx1151 4B
+`111 chars sha=7e6229b260f6`.  Record: `WORKLOG.md` 261227.011; `INVARIANTS.md` r664;
+`benchmarks/2026-12-27-issue669-split-after-down-step3.md`; `CONTRIBUTORS.md` issue #669; `DIAGNOSTIC.md` §70;
+`scripts/numeric-defaults.tsv` `r656-nemochonk-step3-staging` / `r656-nemochonk-split-after-down`.
+
 ### 261227.009 amendment (r663, TODO #495): the mixed-architecture all-reduce gets the shared q8ce 8-bit wire (module ABI 3, `0016`)
 
 **What it carries.**  `GGML_CUDA_ALLREDUCE=q8ce` now selects the q8_0/Hadamard wire on the collective module for a
