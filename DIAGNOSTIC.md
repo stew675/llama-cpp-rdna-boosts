@@ -976,7 +976,7 @@ completely silent.
 
 *The default-on and opt-in catalogue rows for this section are in [`ENVIRONMENT.md`](ENVIRONMENT.md) §10.9.*
 
-### 10.11 Dense exact k-quants, routed MXFP4 and fused FFN activation — RDNA3/RDNA4 kill-switch order, debug line and gate coverage (blocks `0006`/`0007`/`0012`/`0016`, r621/r655)
+### 10.11 Dense exact k-quants, routed MXFP4 and fused FFN activation — RDNA3/RDNA4 kill-switch order, debug line and gate coverage (blocks `0006`/`0007`/`0012`/`0016`, r621/r655/r669)
 
 **Kill-switch order.**  `GGML_CUDA_MMB_ROUTED=0` (or `GGML_CUDA_MMB=0`) restores stock routed MMQ for MXFP4
 experts; on RDNA3_0/RDNA3_5 it also disables the routed `MMB_ROUTED_EXACT_CENSUS` path (RDNA4 has no routed MMB
@@ -985,10 +985,12 @@ path and stays on stock MMQ).  For the FFN activation chain, `GGML_CUDA_MMB_FFN_
 restores the separate softcap and ReLU/SQR launches (and `GGML_CUDA_DISABLE_FUSION=1` is the graph-wide
 fallback).  On RDNA4 the older decode-side `GGML_CUDA_FFN_ACT_Q8_1` (MMVQ) matcher is separate and still first;
 the r621/r655 prefill matcher serves the remaining chain.  For the dense k-quant arm,
-`GGML_CUDA_MMB_KQUANT_I8=0` returns Q4_K/Q5_K/Q6_K to the stock path; the arm declines only where the arch's own
-`ggml_cuda_should_use_mmq()` keeps the stock path on MMQ (RDNA3_5 Q6_K `T > 256`, RDNA3_0 Q6_K `T > 128`, and
-RDNA4's default Q4_K/Q6_K `ne11 >= 1536` hipBLASLt-BF16 route all decline and keep the stock family), so the
-default stays exact.  `GGML_CUDA_MMB_KQUANT_I8_MIN_T` lowers/raises the dense arm's token floor (default 128).
+`GGML_CUDA_MMB_KQUANT_I8=0` returns Q4_K/Q5_K/Q6_K to the stock path on RDNA3_0/RDNA3_5; **RDNA4 declines the
+arm unconditionally since r669** (issue #675: measured slower than stock MMQ on gfx1201 at `T=128..2048` for
+all three types, so gfx12 keeps its own MMQ route and the switch is inert there).  On gfx11 the arm declines
+only where the arch's own `ggml_cuda_should_use_mmq()` keeps the stock path on MMQ (RDNA3_5 Q6_K `T > 256`,
+RDNA3_0 Q6_K `T > 128`), so the default stays exact.  `GGML_CUDA_MMB_KQUANT_I8_MIN_T` lowers/raises the dense
+arm's token floor (default 128).
 
 **Debug line (`GGML_CUDA_MMB_LOG=1`).**  The dense k-quant launcher prints up to 8 `MMB_KQUANT type=<type> M=<m>
 K=<k> T=<t>` lines per quant type (the first launches of each `QT` template), alongside the existing
@@ -998,7 +1000,8 @@ separate kernels in `rocprofv3` and by the default-vs-kill-switch greedy/KLD equ
 with `FFN_ACT_F32=0` returns no fused line in a kernel trace.
 
 **Op and gate coverage.**  `tests/test-backend-ops -o MUL_MAT` filtered by `-p 'type_a=q[456]_K'` exercises the dense
-k-quant path (the `m=128,n=256,k=4096` shapes reach the `T=256` Q6_K boundary), and `MUL_MAT_ID` with MXFP4
+k-quant path on gfx1100/gfx1151 (the `m=128,n=256,k=4096` shapes reach the `T=256` Q6_K boundary); on gfx1201
+it stays on stock MMQ since r669, and the op matrix still passes there.  `MUL_MAT_ID` with MXFP4
 reaches WTYPE 2 on RDNA3_0/RDNA3_5 (RDNA4 keeps stock routed MMQ).  Full `-o MUL_MAT` 3796/3796 and `-o
 MUL_MAT_ID` 1805/1805 pass on both gfx1100 and gfx1201 in the r655 validation.  The model-level oracle is
 `scripts/gate-prefill-logits.sh`:
@@ -1024,7 +1027,9 @@ MUL_MAT_ID` 1805/1805 pass on both gfx1100 and gfx1201 in the r655 validation.  
   FFN pair **0.000000 / 100.000 %**; gfx1201 Q4_K_M/Q5_K/Q6_K **-0.000000 / 100.000 %** (Q5_K `0.000001`) and
   NemoChonk 3-device tensor FFN pair **-0.000000 / 100.000 %**.  Same-build gfx1100 routed `gpt-oss-20B-MXFP4_MOE`
   pp512/pp2048 **+25.7 % / +14.2 %**; gfx1100 Q4_K_M +0.1 % / +0.7 %; gfx1201 Q4_K_M +1.3 % / +0.1 % (all
-  pinned `ROCBLAS_USE_HIPBLASLT=0`).
+  pinned `ROCBLAS_USE_HIPBLASLT=0`).  r669 re-measured the gfx1201 dense k-quant arm with pure Q4_K/Q5_K/Q6_K
+  27B models and the reporter's UD-Q5_K_XL model: it loses to stock MMQ at every width tested, so it is now
+  declined on RDNA4 (issue #675; `MMB_KQUANT` census is absent on gfx1201).
 
 ---
 

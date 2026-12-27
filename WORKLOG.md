@@ -16,6 +16,42 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261227.024 (r669, GitHub issue #675, @DanoPTT) -- the dense exact k-quant INT8-WMMA arm is declined on RDNA4; gfx12 keeps stock MMQ (`0006`); release `v20-9c6a37dab-r669` prepared
+
+**Scope.** Delivery patch artifacts changed in existing block `0006` only: no block added, renumbered or retired,
+no new env var/define/CLI option/`TODO` item, no arithmetic change and no new default (the arm remains default ON
+on RDNA3_0/RDNA3_5).  `release.json` was re-derived with `scripts/make-release.sh --release v20-9c6a37dab-r669`
+(tree `b513fe42506b616a427d84fe894acca3ff54571a`, derived tip `d7fc204cc`); the two stale
+`r655-mmb-kquant-rdna4-*` rows are removed from `scripts/numeric-defaults.tsv` (register 66 -> 64 rows).
+`~/llama.cpp` carries the re-cut chain on branch `issue675-cut` (tree matches `release.json`).
+
+**Finding and fix.**  r655 extended the exact per-32 Q4_K/Q5_K/Q6_K INT8-WMMA dense arm (`mmb_kquant_i8_supported_mm`,
+`ggml/src/ggml-cuda/mmb.cu`) to RDNA4 under `ROCBLAS_USE_HIPBLASLT=0`; its worklog timed Q4_K_M only.  Issue #675
+(`@DanoPTT`, 1x R9700, Qwen3.8-27B UD-Q5_K_XL, `-ub 512 -b 1024`, q8_0 KV, MTP n-max 3) reported default prefill
+1.2-5.6 % slower than `GGML_CUDA_MMB_KQUANT_I8=0` with identical text.  Reproduced on gfx1201 (pure 27B
+Q4_K/Q5_K/Q6_K models requantized from Qwen3.8-27B-Q8_0 plus the reporter's file; `llama-bench`, 1 GPU, pinned
+`ROCBLAS_USE_HIPBLASLT=0`): pre-fix default vs switch-off at `-ub 512` pp512/pp2048 was pure Q4_K -0.7/-1.1 %,
+pure Q5_K -0.5/-0.5 %, Qwen3.8-27B Q6_K **-4.8/-4.3 %**, UD-Q5_K_XL **-5.0/-2.9 %**; the loss held at
+T=128/256/512/2048 (Q6_K -4.1..-6.1 %).  The fix changes the arch gate to `GGML_CUDA_CC_IS_RDNA3(cc)` only;
+RDNA4 keeps its stock MMQ (and hipBLASLt large-T route where `should_use_mmq()` already returns false), while
+RDNA3_0/RDNA3_5 keep the exact arm, its `should_use_mmq()` cutoffs and the `GGML_CUDA_MMB_KQUANT_I8=0` kill switch
+(inert on gfx12).  Post-fix default == switch-off within ±0.5 % on pure Q4_K/Q5_K, Q6_K and UD-Q5_K_XL, and the
+gfx1201 `GGML_CUDA_MMB_LOG=1` arm prints zero `MMB_KQUANT` lines.  Block `0006`'s commit message carries the r669
+note; blocks `0007`-`0300` replayed strictly.  Full tables: `benchmarks/2026-12-27-issue675-rdna4-kquant-i8.md`.
+
+**Validation (tree `b513fe42506b616a427d84fe894acca3ff54571a`, derived tip `d7fc204cc`).**
+`scripts/validate-set.sh` **PASS** (strict 21/21 fresh-tarball apply, tree match, whitespace OK, closure 17 within
+ratchet 32, block syntax 73 within 76, rung 0 unexplained, hub churn OK -- 1 header from the r668 layer, none
+touched by r669, credit 66 handles / 253 rows / 0 debt, numeric register 64 rows); whole-set `all` build rc 0 at
+the release tree on gfx1201; `test-backend-ops -o MUL_MAT -p 'type_a=q[456]_K'` 397/397; canonical
+`gate-prefill-logits.sh` **0.000000 / 100.000 % PASS** (gfx1201, GPU journal clean); coherence Qwen3.5-4B Q8_0
+`-n 24` **111 chars sha=7e6229b260f6** on 1 GPU and 3-GPU `-sm tensor`; `check-gen-docs.sh` OK,
+`check-credit.sh` OK, `check-shlib-symbols.sh` 16/16; `scripts/check-gpu-faults.sh --since "2 hours ago"` clean.
+Cross-arch via strict 21/21 apply + whole-set build rc 0 on **`fingon` (gfx1100)**: 9B coherence **116 chars
+`0fcee4c7c9cb`**; **`halo` (gfx1151)**: 4B coherence **111 chars `7e6229b260f6`**.  Records: `patches/README.md` 261227.024; `INVARIANTS.md`
+r669; `CONTRIBUTORS.md` issue #675; `ENVIRONMENT.md` §10.10; `DIAGNOSTIC.md` §10.11;
+`benchmarks/2026-12-27-issue675-rdna4-kquant-i8.md`; `scripts/numeric-defaults.tsv`.
+
 ## 261227.023 (r668, `wip/mtp-vocab-oracle` Phase 2 validation) -- four-axis, r464 matrix, gemma4 refusal, cross-arch builds and release gates on tree `364d7b91`; opt-in `auto` validated, campaign ready for close/archive decision, no tag/push/promotion
 
 **Scope.** Validation and records only: no patch artifact changed (`patches/`, `rdna-boosts-all.patch`, `release.json`

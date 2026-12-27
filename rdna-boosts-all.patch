@@ -100676,10 +100676,10 @@ index e3f98d3dc..1de9b5343 100644
 +int ggml_cuda_mul_mat_q_swiglu_dense_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
 diff --git a/ggml/src/ggml-cuda/mmb.cu b/ggml/src/ggml-cuda/mmb.cu
 new file mode 100644
-index 000000000..ee77267ab
+index 000000000..e18036f4b
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/mmb.cu
-@@ -0,0 +1,9925 @@
+@@ -0,0 +1,9928 @@
 +#include "common-context.cuh"
 +#include "common-float.cuh"
 +#include "common.cuh"
@@ -102865,9 +102865,11 @@ index 000000000..ee77267ab
 +    static const int v = [] { const char * e = getenv("GGML_CUDA_MMB_IQ3S_I8_GLU"); return e ? atoi(e) : 1; }();
 +    return v != 0;
 +}
-+// Exact-integer dense k-quant path on gfx11/gfx12 (RDNA3_0, RDNA3_5, RDNA4):
++// Exact-integer dense k-quant path on gfx11 (RDNA3_0, RDNA3_5):
 +// Q4_K / Q5_K / Q6_K through v_wmma_i32_16x16x16_iu8 with the same per-32 arithmetic as the WMMA MMQ arm
-+// (DS4 for Q4_K/Q5_K, D4 for Q6_K).  Default ON on RDNA3/RDNA4; GGML_CUDA_MMB_KQUANT_I8=0 is the kill switch.
++// (DS4 for Q4_K/Q5_K, D4 for Q6_K).  Default ON on RDNA3; GGML_CUDA_MMB_KQUANT_I8=0 is the kill switch.
++// RDNA4 (gfx12) is declined: the arm measured 0.5-5 % slower than the stock MMQ route on gfx1201 for
++// Q4_K/Q5_K/Q6_K (issue #675), so gfx12 keeps its own MMQ path.
 +static bool mmb_kquant_i8_enabled() {
 +    static const int v = [] { const char * e = getenv("GGML_CUDA_MMB_KQUANT_I8"); return e ? atoi(e) : 1; }();
 +    return v != 0;
@@ -103115,7 +103117,7 @@ index 000000000..ee77267ab
 +#endif
 +}
 +
-+// Exact per-32 Q8_1 x Q4_K/Q5_K/Q6_K INT8-WMMA dense GEMM on RDNA3_0/RDNA3_5 (gfx11) and RDNA4 (gfx12).
++// Exact per-32 Q8_1 x Q4_K/Q5_K/Q6_K INT8-WMMA dense GEMM on RDNA3_0/RDNA3_5 (gfx11).
 +// Arithmetic matches the WMMA MMQ arm: Q4_K/Q5_K use the DS4 activation layout with half2(d, sum)
 +// scales and (d*sc, -dmin*m) half2 weight scales; Q6_K uses the D4 float d layout with per-16
 +// int8 scales folded into (float)sc*d and one WMMA per 16 values.
@@ -103126,7 +103128,7 @@ index 000000000..ee77267ab
 +    const int dev = mmb_fp8_resolve_device(device);
 +    if (dev < 0) return false;
 +    const int cc = ggml_cuda_info().devices[dev].cc;
-+    if (!(GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc))) return false;    // gfx11/gfx12 only; other arches keep stock paths
++    if (!GGML_CUDA_CC_IS_RDNA3(cc)) return false;    // gfx11 only; RDNA4 (issue #675) and other arches keep their stock paths
 +    const ggml_type t = src0->type;
 +    if (t != GGML_TYPE_Q4_K && t != GGML_TYPE_Q5_K && t != GGML_TYPE_Q6_K) return false;
 +    if (mmb_gfx11_generic_dense_optin(t)) return false;
@@ -103144,11 +103146,12 @@ index 000000000..ee77267ab
 +    if (src1->ne[0] != K || dst->ne[0] != M || ggml_nrows(dst) != T) return false;
 +    if (T < mmb_kquant_i8_min_t() || T > INT32_MAX / 4) return false;
 +    // Serve only where the arch's OWN stock path is MMQ: above its cutoff (RDNA3_5 Q6_K > 256,
-+    // RDNA3_0 Q6_K > 128, RDNA4 Q4_K/Q6_K >= 1536 unless hipBLASLt is pinned off) the stock path
-+    // is the higher-precision dequant + rocBLAS/hipBLASLt family, and the per-32 INT8-WMMA
-+    // arithmetic is a lossy family switch there (measured at ub 2048 on RDNA3_5: mean KLD 0.003378 /
-+    // same-top-p 96.814 % on Q4_K_M, below the 98 % default-on floor).  Stay exact: decline wherever
-+    // ggml_cuda_should_use_mmq() says the stock route is not MMQ.
++    // RDNA3_0 Q6_K > 128) the stock path is the higher-precision dequant + rocBLAS/hipBLASLt
++    // family, and the per-32 INT8-WMMA arithmetic is a lossy family switch there (measured at
++    // ub 2048 on RDNA3_5: mean KLD 0.003378 / same-top-p 96.814 % on Q4_K_M, below the 98 %
++    // default-on floor).  Stay exact: decline wherever ggml_cuda_should_use_mmq() says the stock
++    // route is not MMQ.  On RDNA4 this arm is declined above (measured slower than stock MMQ at
++    // T=128/256/512/2048 for all three types, issue #675).
 +    if (!ggml_cuda_should_use_mmq(t, cc, T, 0)) return false;
 +    return true;
 +#else

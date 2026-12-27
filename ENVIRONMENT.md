@@ -725,25 +725,25 @@ chain) into one kernel launch.  `LLAMA_HC_GATEMIX=0` is the kill-switch; the mod
 *The teardown `hc_gate_mix:` census, debug switch (`LLAMA_HC_GATEMIX_DEBUG=1`), and long-prompt gate arm are in
 [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §10.10.*
 
-### 10.10 Dense exact k-quants, routed MXFP4 and fused FFN activation — RDNA3/RDNA4 (r621/r655, default ON, exact)
+### 10.10 Dense exact k-quants (RDNA3), routed MXFP4 and fused FFN activation — RDNA3/RDNA4 (r621/r655/r669, default ON, exact)
 
-**On by default on RDNA3_0/RDNA3_5/RDNA4 (`gfx1100`/`gfx115x`/`gfx120x`); exact arithmetic, no new block.**  Three
-additions ride on blocks `0006`/`0007`/`0012`/`0016`; r621 landed them on RDNA3.5 and r655 extended them to
-RDNA3_0 and RDNA4 (`TODO` #496):
+**On by default on RDNA3_0/RDNA3_5 (`gfx1100`/`gfx115x`), with the fused FFN activation also on RDNA4 (`gfx120x`);
+exact arithmetic, no new block.**  Three additions ride on blocks `0006`/`0007`/`0012`/`0016`; r621 landed them on
+RDNA3.5, r655 extended them to RDNA3_0 and RDNA4 (`TODO` #496), and r669 declined the dense k-quant arm on RDNA4
+(issue #675: measured slower than the stock MMQ route there; gfx12 keeps its own MMQ path):
 
-* **Dense Q4_K/Q5_K/Q6_K exact per-32 INT8-WMMA** (`mmb_kquant_exact_gemm_kernel`): reads the native k-quant
-  blocks directly through the gfx11 16-byte fragment or the gfx12 8-byte v2i fragment (the same shim the exact
-  Q8_0/IQ4_NL paths use), caches the exact per-32 `Q8_1` activation (`DS4` for Q4_K/Q5_K, `D4` for Q6_K), and
-  replaces stock MMQ only where MMQ is the **arch's own** stock path — the admission asks
-  `ggml_cuda_should_use_mmq(t, cc, T, 0)` and declines otherwise.  That gives RDNA3_5 Q6_K `T <= 256`, RDNA3_0
-  Q6_K `T <= 128` (`GGML_CUDA_Q6K_MMQ=1` raises that only where the opt-in actually routes MMQ), and on RDNA4
-  declines the default Q4_K/Q6_K `ne11 >= 1536` hipBLASLt-BF16 route (it runs there only under
-  `ROCBLAS_USE_HIPBLASLT=0`, where stock is MMQ again); Q4_K/Q5_K on gfx11 are MMQ at every width.  Measured
-  exact vs `GGML_CUDA_MMB_KQUANT_I8=0` on gfx1100: Q4_K_M `-0.000011 / 100.000 %`, Q5_K `-0.000012 / 100.000 %`,
-  Q6_K at `-ub 128` `0.000001 / 100.000 %`; on gfx1201: Q4_K_M `-0.000000 / 100.000 %`, Q5_K `0.000001 /
-  100.000 %`, Q6_K `-0.000000 / 100.000 %` (all `ROCBLAS_USE_HIPBLASLT=0`).  Same-build `llama-bench` A/B at
-  `-ub 2048` pinned: gfx1100 Q4_K_M pp512/pp2048 `+0.1 % / +0.7 %`; gfx1201 Q4_K_M `+1.3 % / +0.1 %`; gfx1151
-  r621 Q4_K_M `+7.0 % / +9.5 %`.
+* **Dense Q4_K/Q5_K/Q6_K exact per-32 INT8-WMMA** (`mmb_kquant_exact_gemm_kernel`, **gfx11 only since r669**):
+  reads the native k-quant blocks directly through the gfx11 16-byte fragment, caches the exact per-32 `Q8_1`
+  activation (`DS4` for Q4_K/Q5_K, `D4` for Q6_K), and replaces stock MMQ only where MMQ is the **arch's own**
+  stock path — the admission asks `ggml_cuda_should_use_mmq(t, cc, T, 0)` and declines otherwise.  That gives
+  RDNA3_5 Q6_K `T <= 256` and RDNA3_0 Q6_K `T <= 128` (`GGML_CUDA_Q6K_MMQ=1` raises that only where the opt-in
+  actually routes MMQ); Q4_K/Q5_K on gfx11 are MMQ at every width.  **RDNA4 (gfx12) is declined entirely since
+  r669** (issue #675): on gfx1201 the arm measured slower than the stock MMQ route for all three types at
+  `T=128/256/512/2048` (pure Q4_K -0.5..-3.7 %, pure Q5_K -0.3..-3.4 %, pure Q6_K -4.1..-6.1 %; the reporter's
+  UD-Q5_K_XL model -1.9..-5.0 %), so gfx12 stays on stock MMQ/hipBLASLt.  Measured exact vs
+  `GGML_CUDA_MMB_KQUANT_I8=0` on gfx1100: Q4_K_M `-0.000011 / 100.000 %`, Q5_K `-0.000012 / 100.000 %`, Q6_K at
+  `-ub 128` `0.000001 / 100.000 %` (RDNA3_5 r621 Q4_K_M `+7.0 % / +9.5 %` at `-ub 2048`; gfx1100 Q4_K_M
+  `+0.1 % / +0.7 %`).
 * **Routed MXFP4 exact per-32 INT8-WMMA** (block `0006` kernel/predicates + `0012` eligibility/launch): `MXFP4`
   expert tables on RDNA3_0 and RDNA3_5 join the routed `IQ4_NL/IQ4_XS` exact path (`GGML_CUDA_MMB_ROUTED` stays
   the switch).  RDNA4 keeps its `routed=0` default and stock routed MMQ: the routed MMB path loses on RDNA4 and
@@ -761,8 +761,8 @@ RDNA3_0 and RDNA4 (`TODO` #496):
 
 | variable | default | class | what it does |
 |---|---|---|---|
-| `GGML_CUDA_MMB_KQUANT_I8` | **`1` (on)** | kill-switch (default-on) | `=0` disables the dense Q4_K/Q5_K/Q6_K exact per-32 INT8-WMMA arm on RDNA3/RDNA4 and restores the stock path (MMQ where stock uses it, rocBLAS/hipBLASLt where it does not). |
-| `GGML_CUDA_MMB_KQUANT_I8_MIN_T` | **`128`** | tuning | Minimum token rows `T` admitted to the dense k-quant arm.  Values `< 1` clamp to 128.  Each arch additionally declines where `ggml_cuda_should_use_mmq()` says the stock route is not MMQ (the Q6_K RDNA3_5/RDNA3_0 caps and the RDNA4 `ne11 >= 1536` hipBLASLt route). |
+| `GGML_CUDA_MMB_KQUANT_I8` | **`1` (on)** | kill-switch (default-on) | `=0` disables the dense Q4_K/Q5_K/Q6_K exact per-32 INT8-WMMA arm on RDNA3_0/RDNA3_5 and restores the stock path (MMQ where stock uses it, rocBLAS/hipBLASLt where it does not).  Inert on RDNA4 since r669: the arm declines there and stays on stock MMQ (issue #675). |
+| `GGML_CUDA_MMB_KQUANT_I8_MIN_T` | **`128`** | tuning | Minimum token rows `T` admitted to the dense k-quant arm on RDNA3_0/RDNA3_5.  Values `< 1` clamp to 128.  The arm additionally declines where `ggml_cuda_should_use_mmq()` says the stock route is not MMQ (the Q6_K RDNA3_5/RDNA3_0 caps).  RDNA4 declines the arm unconditionally since r669. |
 | `GGML_CUDA_MMB_FFN_ACT_Q8_1` | **`1` (on)** | kill-switch (default-on) | `=0` disables the fused activation + downstream per-32 `Q8_1` cache helper and leaves the F32-only `ffn_act_f32` fusion (when `GGML_CUDA_FFN_ACT_F32=1`) or the stock chain. |
 | `GGML_CUDA_FFN_ACT_F32` | **`1` (on)** | kill-switch (default-on) | Enables the fused F32 `SCALE -> TANH -> SCALE -> RELU -> SQR` activation kernel when the `Q8_1` helper declines (or is disabled); `=0` restores the separate softcap and ReLU/SQR kernels. |
 

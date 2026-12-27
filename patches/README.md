@@ -53,6 +53,30 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261227.024 amendment (r669, GitHub issue #675, register @DanoPTT): the dense exact k-quant INT8-WMMA arm is declined on RDNA4 (`0006`)
+
+**What it carries.**  `mmb_kquant_i8_supported_mm` (`ggml/src/ggml-cuda/mmb.cu`, block `0006`) admits
+`GGML_CUDA_CC_IS_RDNA3(cc)` only again (RDNA3_0/RDNA3_5).  The r655 scope extension to `GGML_CUDA_CC_IS_RDNA4(cc)`
+is removed: on gfx1201 the arm measured slower than the stock MMQ path it replaces for all three types at every
+tested width (pure Q4_K -0.5..-3.7 %, pure Q5_K -0.3..-3.4 %, pure Q6_K -4.1..-6.1 %; the reporter's
+Qwen3.8-27B UD-Q5_K_XL model -1.9..-5.0 %, matching the reported -1.2..-5.6 %).  RDNA4 keeps its own stock MMQ
+route (and hipBLASLt at the large-T Q4_K/Q6_K route where `ggml_cuda_should_use_mmq()` already returns false);
+RDNA3_0/RDNA3_5 keep the exact arm, its `should_use_mmq()` cutoffs and the `GGML_CUDA_MMB_KQUANT_I8=0` kill
+switch (inert on gfx12).  No arithmetic change, no new env var, option, block or TODO item.
+
+**Placement / re-cut.**  Block `0006` only (its commit message carries the r669 note); blocks `0007`-`0300`
+replayed strictly; no block added, renumbered or retired; closure/syntax/hub churn unchanged; the two stale
+`r655-mmb-kquant-rdna4-*` rows are removed from `scripts/numeric-defaults.tsv` (the register's gfx11/RDNA3.5
+rows remain).
+
+**Evidence (tree `b513fe42506b616a427d84fe894acca3ff54571a`, derived tip `d7fc204cc`, release
+`v20-9c6a37dab-r669`).**  Full table in `benchmarks/2026-12-27-issue675-rdna4-kquant-i8.md`: gfx1201,
+`ROCBLAS_USE_HIPBLASLT=0`, `llama-bench -ub 512` (r=3, both orders): pre-fix default vs `KQUANT_I8=0` pure Q6_K
+pp512/pp2048 1117.90/1070.84 vs 1173.97/1119.07 (-4.8/-4.3 %), UD-Q5_K_XL 1222.85/1192.22 vs 1287.64/1228.01
+(-5.0/-2.9 %); post-fix default == off within ±0.5 % on pure Q4_K/Q5_K, Q6_K and UD-Q5_K_XL, and the gfx1201
+`GGML_CUDA_MMB_LOG=1` arm prints zero `MMB_KQUANT` lines.  Records: `WORKLOG.md` 261227.024; `INVARIANTS.md`
+r669; `CONTRIBUTORS.md` issue #675; `ENVIRONMENT.md` §10.10; `DIAGNOSTIC.md` §10.11.
+
 ### 261227.022 amendment (r668, `wip/mtp-vocab-oracle` Phase 2): `--spec-draft-mtp-vocab auto`, model-derived resolution and `--fit`/slab subset charge (`0012` + `0013` + `0014` + `0017` + `0019`)
 
 **What it carries.**  `--spec-draft-mtp-vocab` accepts `auto` alongside `0` (off, unchanged and still the
