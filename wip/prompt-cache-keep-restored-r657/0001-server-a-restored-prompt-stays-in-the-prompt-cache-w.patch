@@ -1,0 +1,120 @@
+From fd49dee30e2ae2499ee89f672e16099632405a65 Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Sat, 26 Dec 2026 13:57:49 -0800
+Subject: [PATCH 1/2] server: a restored prompt stays in the prompt cache while
+ its slot runs
+
+server_prompt_cache::load() moved the entry out of the cache. A second request on
+the same conversation, arriving while the first one runs, found nothing and
+processed the whole prompt again. The slot now gets a clone and the entry stays,
+first in line for eviction; the next save of the slot replaces it.
+LLAMA_SERVER_CACHE_KEEP=0 restores the old behaviour.
+---
+ tools/server/server-slot-sched.cpp            | 21 +++++++++
+ .../tests/unit/test_kv_keep_only_active.py    | 44 +++++++++++++++++++
+ 2 files changed, 65 insertions(+)
+
+diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
+index fabbf31474..2fbdd45185 100644
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -928,6 +928,18 @@ size_t server_prompt_cache::n_tokens() const {
+     return res;
+ }
+ 
++// a restored entry stays in the cache while its slot runs, so a second request on the same conversation that arrives
++// before the first one ends (an agent that forks its history) restores it too instead of processing the whole prompt.
++// It goes to the front of the list = the first one to be evicted, and the next save of the slot replaces it (alloc()
++// drops the entries contained in the new one, and reuses their buffers).  LLAMA_SERVER_CACHE_KEEP=0: released at once
++static bool prompt_cache_keep() {
++    static const bool v = [] {
++        const char * e = getenv("LLAMA_SERVER_CACHE_KEEP");
++        return e == nullptr || atoi(e) != 0;
++    }();
++    return v;
++}
++
+ static bool prompt_cache_reuse() {
+     static const bool v = [] {
+         const char * e = getenv("LLAMA_SERVER_CACHE_REUSE");
+@@ -1273,6 +1285,15 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+             SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_FULL_RESTORE__\n");
+         }
+ 
++        if (prompt_cache_keep()) {
++            prompt = it_best->prompt.clone();
++            states.splice(states.begin(), states, it_best);
++
++            SRV_TRC("slot %d: prompt cache restore took %.2f ms (entry kept)\n", id_slot, (ggml_time_us() - t_start) / 1000.0);
++
++            return true;
++        }
++
+         prompt = std::move(it_best->prompt);
+ 
+         // the entry is only released once the WHOLE restore has succeeded (upstream #32828): a failure above
+diff --git a/tools/server/tests/unit/test_kv_keep_only_active.py b/tools/server/tests/unit/test_kv_keep_only_active.py
+index ca7d0f8771..31d93aa1e4 100644
+--- a/tools/server/tests/unit/test_kv_keep_only_active.py
++++ b/tools/server/tests/unit/test_kv_keep_only_active.py
+@@ -42,6 +42,7 @@ def create_server():
+     os.close(fd)
+     yield
+     os.environ.pop("LLAMA_SERVER_LAZY_IDLE_SLOTS", None)
++    os.environ.pop("LLAMA_SERVER_CACHE_KEEP", None)
+ 
+ 
+ LONG_PROMPT = (
+@@ -184,6 +185,49 @@ def test_restore_under_cache_pressure(n_slots, n_ctx, cache_ram, n_tokens_a, n_t
+         assert res.body["timings"]["prompt_n"] <= len(prompt) - n_cached
+ 
+ 
++# two requests on one cached conversation: the second arrives while the slot that restored the entry is still running
++@pytest.mark.parametrize("keep", ["1", "0"])
++def test_restored_prompt_serves_second_request(keep):
++    global server
++    os.environ["LLAMA_SERVER_CACHE_KEEP"] = keep
++    server.n_ctx = 2048
++    server.override_kv = "llama.context_length=int:2048"
++    server.start()
++
++    prompt_a = [10 + i % 200 for i in range(400)]
++    prompt_b = [300 + i % 200 for i in range(400)]
++
++    # B takes the slot of A, which goes to cache-ram
++    for prompt in (prompt_a, prompt_b):
++        res = server.make_request("POST", "/completion", data={"prompt": prompt, "id_slot": 0, "n_predict": 1})
++        assert res.status_code == 200
++
++    # slot 0 restores A and keeps generating
++    first = server.make_stream_request("POST", "/completion", data={
++        "prompt": prompt_a + [20, 21, 22],
++        "id_slot": 0,
++        "n_predict": 1000,
++        "ignore_eos": True,
++        "stream": True,
++    })
++    next(first)
++
++    res = server.make_request("POST", "/completion", data={"prompt": prompt_a + [30, 31, 32], "id_slot": 1, "n_predict": 1})
++    assert res.status_code == 200
++    n_cached = res.body["timings"]["cache_n"]
++
++    last = {}
++    for last in first:
++        pass
++    assert last["timings"]["cache_n"] >= len(prompt_a) - 1
++    assert last["timings"]["predicted_n"] == 1000
++
++    if keep == "1":
++        assert n_cached >= len(prompt_a) - 1
++    else:
++        assert n_cached == 0
++
++
+ def test_disabled_with_flag():
+     global server
+     server.no_cache_idle_slots = True
+-- 
+2.53.0
+
