@@ -16,6 +16,30 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261227.016 -- `wip/` audit corrections: beta/prefill-decode-arms-v2 retraction recorded, `mtp-vocab-oracle` and `kv-residency-cleanup` stale records fixed
+
+**Scope.** Records only. No patch artifact changed (`patches/*.patch`, `rdna-boosts-all.patch`,
+`release.json`, `optional/*/*.patch` untouched), so `scripts/validate-set.sh` is not owed; `wip/` is never
+applied.
+
+**Corrections.**
+
+* **`prefill-decode-arms-v2` / `beta/`.**  The earlier v2 beta candidate was **retracted from beta status
+  because of the open issues** (including the known heavy-load corruption tracked as `TODO` #378); `beta/` is
+  empty and the project is `wip/`-only.  Fixed `beta/README.md`'s broken `beta/prefill-decode-arms/` links to
+  the frozen artifact at `archive/work/prefill-decode-arms/artifact-r382/`, removed the stale "candidate staged
+  in `beta/`" claim from the `wip/CAMPAIGNS.md` row, and recorded the retraction in
+  `wip/prefill-decode-arms-v2/{README,PLAN}.md` (PLAN STEP 12: do not stage in `beta/` while the open issues
+  stand; a re-cut against the current tree is needed before any promotion ask).
+* **`mtp-vocab-oracle`.**  Removed the wrong `TODO` #461 citation from `wip/mtp-vocab-oracle/README.md` and
+  the `wip/CAMPAIGNS.md` row/banner: `#461` was the closed `mixed-split-boundary` `ce` single-exchange handle
+  (r467/r468).  The campaign has no open `TODO.md` handle, and filing one needs the maintainer's approval first.
+* **`kv-residency-cleanup`.**  Marked §2.4 closed at r247 (`TODO` #313): the attendance-pool size is derived
+  from the model and is not a knob; a legacy numeric value or `auto` is accepted-and-ignored with a WARN.
+  Refreshed §2.3 and the knob table (window default `0` since r247; MTP draft contexts — embedded or separate
+  `-md` MTP head — are supported; a non-MTP separate draft such as DFlash2 still keeps the full `-c` cache) and
+  updated the `wip/CAMPAIGNS.md` row to remove the obsolete pool-size-policy item.
+
 ## 261227.015 -- `wip/` audit: `fa-rdna3-head256-noncausal/` retired to `archive/work/` (already fixed in r588); the remaining campaigns classified
 
 **Scope.** Records only. No patch artifact changed (`patches/*.patch`, `rdna-boosts-all.patch`,

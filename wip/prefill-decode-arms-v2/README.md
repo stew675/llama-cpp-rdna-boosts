@@ -5,6 +5,10 @@ source for the two-arm server (`--prefill-decode-arms`).  Nothing here is in `pa
 `scripts/apply-all.sh`, and nothing is covered by a release gate.  Promotion into the delivery is a **block
 decision and belongs to the maintainer** — a green gate ladder is never permission.
 
+**Beta status: retracted.**  The earlier beta candidate was retracted from `beta/` because of the open issues
+(including the known heavy-load corruption, `TODO` #378).  No candidate is staged in `beta/`; this project is
+`wip/`-only until the open issues are resolved.
+
 | what | value |
 |---|---|
 | goal | a `llama-server` with a **prefill arm** and a **decode arm** on **one** `llama_memory_i`, so a reply keeps generating while another slot's prompt is being processed |
@@ -90,7 +94,7 @@ boundary.  Every defect register entry in `DESIGN.md` §5 comes from that duplic
 | 5 | **the Meta view slot keyed on the context, not on a role** | `src/llama-context.cpp`, `ggml/src/ggml-backend-meta.cpp` |
 | 6 | **the server's two arms** — prefill arm (main loop) + decode arm (own context, own thread), slot ownership, no state handover | `tools/server/server-context.cpp` |
 | 7 | **new gates** for the shared-memory model (N:1 ownership, multi-slot soak, two-context recurrent placement) | `wip/prefill-decode-arms-v2/gates/` |
-| 8 | a regenerated **beta candidate patch** for external testers (only after the ladder is green) | `beta/` (a *new* directory name; a block decision is still the maintainer's) |
+| 8 | a regenerated **beta candidate patch** for external testers (deferred: the earlier candidate was retracted from beta because of the open issues) | not `beta/` until the issues are resolved; a block decision is still the maintainer's |
 | 9 | the records: `WORKLOG.md` entry per landing, `ENVIRONMENT.md` rows for any knob, `INVARIANTS.md` entries for facts learned | this repo |
 
 **Definition of done** (all of them, on the maintainer's box, one GPU job at a time):

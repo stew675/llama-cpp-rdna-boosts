@@ -15,11 +15,13 @@
 > Before it, **EMPTY at r420 (2026-12-03)**: the last candidate, `qwen4-pr33626`, was **promoted to the temporary delivery
 > block `0301` at r420** -- cut against that release's tree, authored by upstream PR #33626's own author with the
 > PR's `Co-authored-by:` trailers, and deleted at the next re-base, which carries all of it (`TODO` #426).  Before
-> it, the two-arm server was archived, FROZEN, to
+> it, the two-arm server's frozen r382 artifact was archived to
 > [`../archive/work/prefill-decode-arms/artifact-r382/`](../archive/work/prefill-decode-arms/artifact-r382/README.md)
-> by the maintainer's decision (2026-12-13): that artifact was frozen on 2026-11-23, its r382 cut no longer applies
-> to the r383 layer tree (six files conflict) and `wip/prefill-decode-arms-v2/` is the design that replaces it and
-> the campaign's only live entry.  The conventions below stand for every candidate.
+> by the maintainer's decision (2026-12-13): that artifact was frozen on 2026-11-23 and its r382 cut no longer applies
+> to the r383 layer tree (six files conflict).  The clean-slate replacement campaign,
+> `wip/prefill-decode-arms-v2/`, is **not a beta candidate**: its earlier beta candidate was retracted from beta
+> status because of the open issues (including the known heavy-load corruption tracked as `TODO` #378).  `beta/`
+> remains empty.  The conventions below stand for every candidate.
 
 This directory holds **self-contained patches that are candidates for folding into the delivery block
 set**, staged for a validation window before the maintainer decides.  Nothing here is part of
@@ -60,25 +62,15 @@ move happens with a "refuted" status.  A finished candidate leaves `beta/`; no s
 
 ### Pointers kept for old links (not candidates)
 
-* **`prefill-decode-arms`** — **NOT a candidate here any more.** — **the two-arm server (the withdrawn delivery block 17), REBUILT as v2** (2026-11-24).
-  **ONE `llama_memory_i`, TWO `llama_context`s**: the prefill arm owns the memory and the decode arm borrows it
-  through `llama_context_params::ctx_memory`; nothing is copied between them.  This **replaces the earlier
-  artifact in its entirety** (the maintainer's decision of 2026-11-24 — the old design's second context that
-  *viewed* and *co-owned* the first's memory, and the recurrent state copied between two modules, are gone at
-  the root); on promotion it is **delivery block 17 as ONE self-contained patch**, a modification to the
-  lower-numbered blocks.  Applied on the **r355** default tree (`4244d077e`) it produces tree
-  **`dc9c657e60`** (no re-cut was needed: the patch files are unchanged, and every produced tree moved with
-  the default tree).  Files: [`prefill-decode-arms/README.md`](prefill-decode-arms/README.md) (what it is, the
-  measured numbers, the residuals, the shapes it refuses),
-  [`prefill-decode-arms/BETA-TESTING.md`](prefill-decode-arms/BETA-TESTING.md) (the apply, build and arm ladder)
-  and [`prefill-decode-arms/prefill-decode-arms.patch`](prefill-decode-arms/prefill-decode-arms.patch)
-  (**THREE** patch files, applied in filename order, one commit each: `prefill-decode-arms.patch` — block 17,
-  sha256 `a2badad1…e366fe3c`, 42 files, +3073/−741 — then two delivery-level fixes the candidate carries for
-  now, `state-split-2d-read.patch` (STEP 15, sha256 `b3f0645a…c2a7336b`, 1 file, +85/−46) and
-  `two-arm-drop-boundary.patch` (STEP 16, sha256 `fd50d736…d31030963`, 4 files, +97/−4)).
-  Campaign record:
-  [`../wip/prefill-decode-arms-v2/`](../wip/prefill-decode-arms-v2/README.md); its own gate set is
-  `wip/prefill-decode-arms-v2/gates/gate-arms-*.sh` (beta-only, never delivery gates).
+* **`prefill-decode-arms`** — **NOT a candidate here.**
+  The two-arm server (`--prefill-decode-arms`) was withdrawn from the delivery at r352, and its frozen r382
+  reproduction lives at [`../archive/work/prefill-decode-arms/artifact-r382/`](../archive/work/prefill-decode-arms/artifact-r382/README.md)
+  (patch `prefill-decode-arms.patch`, never applied).  The clean-slate replacement is the self-contained campaign
+  [`../wip/prefill-decode-arms-v2/`](../wip/prefill-decode-arms-v2/README.md), which is **not a beta candidate**:
+  its earlier beta candidate was retracted from beta status because of the open issues (including the known
+  heavy-load corruption, `TODO` #378).  No `beta/prefill-decode-arms/` files exist; its gates live under
+  `wip/prefill-decode-arms-v2/gates/` (campaign-only, never delivery gates).  Promotion into `patches/` remains
+  the maintainer's block decision once the open issues are resolved.
 
 The `arena-steady-sizing` v2 candidate was **promoted into block 09 at r292** (2026-11-15);
 see *Recently promoted* below and `archive/work/arena-steady-sizing/`.

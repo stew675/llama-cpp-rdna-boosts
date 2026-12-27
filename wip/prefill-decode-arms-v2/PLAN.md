@@ -19,7 +19,7 @@ step**, and so that each step is independently reviewable.
 | 9 | the shape/latency matrix + records | — | `WORKLOG.md`, `ENVIRONMENT.md`, `INVARIANTS.md` rows | the matrix reproduces text on every shape |
 | 10 | re-admit the speculator on the pair | the STEP 7 guard | the draft/verify/accept on the decode arm | 3-way cold text + the four axes |
 | 11 | the delivery regression sweep | — | — | `validate-set.sh` + the delivery ladder |
-| 12 | the candidate patch + the promotion ask | — | `beta/` (a candidate cut against the CURRENT tree) | the block-17 promotion is the maintainer's decision (never a gate outcome) |
+| 12 | the candidate patch + the promotion ask | — | not `beta/` while the open issues stand (the earlier candidate was retracted from beta status) | the block-17 promotion is the maintainer's decision (never a gate outcome) |
 
 ---
 
@@ -492,8 +492,10 @@ a text comparison, always).
 
 * Regenerate the patch **from a canonical chain**, never from the working branch:
   `scripts/make-patches.sh` on a tree built by `scripts/apply-all.sh` at `release.json.base`.
-* Put it in **`beta/prefill-decode-arms/`** — the holding area for a candidate cut against the CURRENT tree
-  (`AGENTS.md`, promotion rules).  The maintainer's 2026-11-24 decision was that this design replaces the old
+* **Do not stage it in `beta/` while the open issues stand:** the earlier v2 beta candidate was retracted from
+  beta status because of the issues (including the known heavy-load corruption, `TODO` #378); keep a new cut in
+  this campaign directory unless the maintainer explicitly asks for a beta.  The maintainer's 2026-11-24 decision
+  was that this design replaces the old
   artifact in its entirety; the 2026-12-13 decision moved that artifact, FROZEN, to
   `archive/work/prefill-decode-arms/artifact-r382/`, so there is nothing to replace there and nothing is deleted:
   the old design text stays as the historical reproduction, and this candidate is its own thing from STEP 0 on.

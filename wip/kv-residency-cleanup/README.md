@@ -7,8 +7,9 @@ archived** on 2026-11-01 as
 B (the attendance pool) and C (the MTP draft window) all ship in **block 15**; the r197 release is
 `v16-6050b467c-r197` (tip `ba7c2b7b8`, tree `eaf673210`), which also closed `TODO` #129.
 
-**This campaign is only the residue**: one go/no-go, one measurement-heavy code item, one policy question, and
-the record hygiene they imply (**the missing gate, P0, is BUILT — 2026-11-01, `scripts/gate-kv-residency.sh`**).
+**This campaign is only the residue**: one go/no-go (O1), one window for a separate non-MTP draft model, and
+the record hygiene they imply (**the missing gate, P0, is BUILT — 2026-11-01, `scripts/gate-kv-residency.sh`**;
+the old fixed-count pool-size question closed at r247).
 Nothing here is a new mechanism for a *shipped* feature, and **nothing here is in `patches/` or gets applied to
 the fork** (`AGENTS.md`, WIP rules).
 
@@ -16,14 +17,15 @@ the fork** (`AGENTS.md`, WIP rules).
 
 ## 1. What you inherit (do not re-derive)
 
-Block 15 is **three opt-in placements of the attention KV, one default-on draft window**, all sharing
+Block 15 is **three opt-in placements of the attention KV and one opt-in MTP draft window** (all default off
+since r247), all sharing
 "the KV does not have to be `O(-c)` of VRAM":
 
 | knob | default | what it does |
 |---|---|---|
 | `LLAMA_KV_RESIDENT_CELLS` | off (`0`/unset) | the **window**: newest `W` cells in VRAM, the tail in pinned system RAM in one VA reservation (no kernel change).  `auto` = `--fit` sizes it, and only for a `-c` the user pinned (the decision `TODO` #122 records: P1, fittability only).  `-nkvo` declines it (r197); a `-sm tensor` split carries it, one region per child device (r204, `TODO` #124); a MIRRORED dsv4/HRM cache declines it |
 | `--kv-attendance-pool [on\|off]` (alias `--kv-region-pool`; was `LLAMA_KV_REGION_POOL` before r246) | **off** | the **pool**: the authoritative KV in a pinned host mirror + a compact device pool of indexer-block pages, resolved in-graph by `GGML_OP_KV_POOL`.  qwen4exp/QSA only (it is the sparse reader's page table); declines while a window is active, on `!offload` and on a `-sm tensor` split.  **Since r247 the size is derived from the model** (one decode band of the indexer working set), not a knob |
-| `--spec-draft-kv-window` (was `LLAMA_SPEC_DRAFT_WINDOW`, r246) | `auto` | the **MTP draft window**: the embedded MTP head's draft KV is a window instead of `-c` cells.  Since r246 `auto` = *the cap or nothing* (65536 cells, or a logged decline), `0` = off, `N` = N cells.  MTP + embedded head only |
+| `--spec-draft-kv-window` (was `LLAMA_SPEC_DRAFT_WINDOW`, r246) | **`0`** (off, since r247) | the **MTP draft window**: the MTP draft context's KV is a window instead of `-c` cells.  `auto` = *the cap or nothing* (65536 cells, or a logged decline), `0` = off, `N` = N cells.  MTP draft contexts only (embedded or separate `-md` MTP head); a non-MTP separate draft (e.g. DFlash2) still holds the full `-c` cache |
 | `LLAMA_KV_SPILL_RAM_PCT` / `LLAMA_KV_POOL_MIRROR_UNIT_MIB` | 85 % / 1 MiB | the pinned-RAM ceilings and the mirror's grow unit |
 
 Two facts that make the rest of this file readable: a streamed cache reports `is_streaming()` and therefore
@@ -117,11 +119,10 @@ ship and gate.
 
 ### 2.3 A window for a *separate* draft model (`O3-DRAFTER-RING.md` §7(3); the archive's `HANDOVER-A19.md` §2)
 
-**State.**  `--spec-draft-kv-window` is **MTP-only and embedded-head-only** by the r193 decision: an
-embedded head has no GGUF of its own, which is what lets the slab reserve be derived with the window.  A
-*separate* draft GGUF keeps the full `-c` cache: Flash-Next's MTP sidecar
-(`mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf`), DFlash2 (`Qwen3.8-27B-DFlash2-Q4_K_M.gguf`) and the old
-standalone `mtp-*.gguf`.
+**State.**  `--spec-draft-kv-window` is **MTP draft contexts only** (embedded head or a separate `-md` MTP
+head; default **`0`** since r247, with `auto` = the cap or nothing).  A *non-MTP* separate draft GGUF still
+keeps the full `-c` cache — DFlash2 (`Qwen3.8-27B-DFlash2-Q4_K_M.gguf`) and the plain DFlash drafters — so
+what remains here is a window for that non-MTP class (if wanted).
 
 **Why it is not a one-liner.**  Such a draft context is not the embedded head's shape: it alternates a KV
 *injection* graph (target features, up to `-ub` rows, main scheduler) with a noise-block decoder graph
@@ -135,61 +136,27 @@ device count quoted); acceptance **and** t/s against the unwindowed arm; the dra
 scale with `W`, not `-c`; and `gate-ckpt-reuse.sh` / `gate-state-pipe.sh` if the draft's state path is
 touched.  Size: M (measurable on one card; both models are on disk).
 
-### 2.4 A pool-size policy above ~200k (the archive's `HANDOVER-A19.md` §2)
+### 2.4 A pool-size policy above ~200k — **CLOSED at r247 (`TODO` #313)**
 
-**State.**  `--kv-region-pool` is a **fixed cell count per layer**.  A17 measured `=16416`
-(4 104 pages, 204 MiB) at 97.9 % hit at 5 246 tokens and 86.0 % at 102 800, and `=32768` bought 0.2 points
-and no speed.  The pool's VRAM is inside the KV buffer's size, while its mirror is pinned **host** RAM that
-`--fit` charges to the host — so a bigger pool trades device VRAM for hit rate only.
+**Resolved.**  `--kv-attendance-pool` (alias `--kv-region-pool`) is an `on|off` placement, not a size knob:
+its size is **derived from the model** as `QSA_DECODE_BAND (8) × ceil((indexer_top_k + page - 1) / page)`
+cells per layer, clamped to the cache's cell count.  A legacy numeric value or `auto` is accepted and
+ignored with a WARN.  So the old fixed-count policy question ("should a fixed cell count scale with `-c` /
+top-k?") and its sizing-work steps are superseded; do not add a size knob back without a new arm and a
+maintainer decision.
 
-**Question.**  At the runme's `-c 262144` (a 200k+ working set) is a fixed count still right, or should it
-scale with `-c` / the indexer's top-k?  Nobody has asked; do not change the default without the arm.
+**Historical evidence for the derived size (2026-11-05, `wip/bench-56gb/`, 1 x R9700, host experts on a mirror
+pool, `-c 204800`, `-ub 6144`, `-lv 4`).**  The measured explicit `--kv-region-pool 16384` (4 104 pages,
+204.4 MiB device pool, 12 full-attention layers on this model) is the same pool the derived size now selects:
 
-**Cross-arm, 2026-11-05 (`wip/bench-56gb/`, 1 x R9700, host experts on a mirror pool so the host tiers are
-not a variable, `-c 204800`, `-ub 6144`, `-lv 4`).**  New data point, and it does NOT sit on the A17 curve:
-
-* the measured `--kv-region-pool 16384` (4 104 pages, 204.4 MiB of device pool, **12** full-attention
-  layers on this model) reports `hits 8408 (4.27 %)` of 196 896 ids at a 179.5k prompt, with
-  `misses 29041 / claims 29041`, i.e. every claim missed and only 4.3 % of the ids were served from a
-  resident page.  A17's 86.0 % was at 102 800.  Half the context, a 20x difference in hit rate: reconcile
-  this BEFORE changing any default (the candidates are the prompt cache, `--parallel`, `-ub`, and the
-  indexer's `top_k=2048` against a fixed 16 416 cells; the arms above did not control for them).
-* measured cost of the pool at that context, everything else identical: **+2.3 GiB host anon** (the pinned
-  mirror, up to 2 550 MiB at full context), **+2.3 GiB of arena VRAM** (the KV is in VRAM when the pool is
-  off, so the expert arena shrinks by the same amount), decode neutral within noise, and prefill **0 to -17 %**:
-  0 % at `-ub 6144` with `-cache-ram 1024`, -7 % at `-ub 2048` with the same, and -17 % when the pool runs
-  beside a 6 GiB prompt cache (`-cache-ram 6144`), which is page-cache competition, not the resolve path.  A
-  65536-cell pool is worse
-  than 16384 on both bands.
-* so on this box the pool is currently a RAM-for-VRAM trade that pays a PCIe cost for a 4 % hit rate.  That
-  does not make it wrong (it is opt-in, and the contract is that it is inert when unset); it makes the sizing
-  question the whole question.
-
-**The work, in the order I would take it** (each step is cheap and can end the campaign):
-
-1. **Reconcile the two hit rates** on one rig, one build, one config, at 32k / 64k / 102 800 / 204800: same
-   `--parallel`, same `-ub`, same `--cache-ram`, page cache dropped before each start.  *Accept:* a curve, not a
-   point, and a stated reason for the 86 % versus 4.3 % gap.  If the gap is a config artefact in A17's favour,
-   the default is probably fine; if it is real, the pool is a large-context tool that stops working exactly
-   where it is needed and that must be said in `ENVIRONMENT.md`.
-2. **`auto` sizing from the working set**, not from a constant: `top_k (2048) x full-attention layers x the
-   decode band`, plus the sink/recent tail, clamped by the VRAM budget (`kv_pool_bytes()` already reports the
-   VRAM/RAM pair).  Keep the explicit cell count for A/B.  *Accept:* at every context, `auto` is within 3 % of
-   the best hand-picked value on both bands, and no row is worse than pool-off.
-3. **Report the property, not the counters.**  Predicted coverage of the attended working set at the target
-   context (startup, visible without `-lv 4`) plus the measured hit rate at shutdown from
-   `LLAMA_KV_POOL_STATS`.  "4.27 % hits" is only meaningful beside "of a working set 24x the pool".
-4. **Decline when it cannot pay.**  Below a coverage threshold (start at 60 %), do not build the pool and say
-   why: a low-coverage pool is pure cost (+2.3 GiB host, +2.3 GiB of arena, per-token PCIe refills).
-5. **Prefill bypass**, decided by A/B: the prefill loss appears at `-ub 2048` with `-cache-ram 6144` and
-   disappears at `-ub 6144` with `-cache-ram 1024`, so it may be page-cache competition rather than the resolve
-   path.  Measure before changing anything.
-6. **Document the decision table by context length** (16k-64k plain VRAM KV; 128k-200k a working-set-sized pool
-   if it fits; above that the window or accept the streamed cache) wherever the knob is documented.
-
-**Gates.**  The A11/A14 three-depth shape (interleaved arms, `-n 512`, MTP-4), hit rate from
-`LLAMA_KV_POOL_STATS`, `LLAMA_KV_POOL_VERIFY=1`, text identity, and §4 below as written.  Size: S-M (needs a
-200k+ arm; the prefill is minutes, not hours).
+* at a 179.5k prompt it reports `hits 8408 (4.27 %)` of 196 896 ids, with `misses 29041 / claims 29041`;
+  A17's 86.0 % was at 102 800, and the candidates for that gap were prompt cache, `--parallel`, `-ub` and
+  `top_k=2048` against a fixed 16 416 cells.  This is a coverage-reporting question, not a sizing knob.
+* measured cost at that context, everything else identical: **+2.3 GiB host anon** (pinned mirror),
+  **+2.3 GiB of arena VRAM**, decode neutral within noise, and prefill **0 to -17 %** (0 % at `-ub 6144`
+  with `-cache-ram 1024`, -7 % at `-ub 2048`, -17 % beside a 6 GiB prompt cache).
+* on this box the pool is a RAM-for-VRAM trade at a 4.3 % hit rate at 180k; it stays opt-in (`off` by
+  default), inert when unset, and the derived size is the recorded policy.
 
 **Records for the cross-arm:** [`bench-56gb/RESULTS.md`](../bench-56gb/RESULTS.md) (rows A-E, K) and
 [`bench-56gb/README.md`](../bench-56gb/README.md) (the rig; it is the only way to reproduce a 200k context on a

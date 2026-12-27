@@ -2,7 +2,9 @@
 
 **Status: OPEN (opened r464, 2026-12-09).**  Nothing here is in the delivery: `wip/` is never applied, nothing in this
 directory reaches `patches/`, no gate covers it, and a promotion is a maintainer decision (`AGENTS.md` -> *WIP and
-promotion rules*).  Record: `TODO` #461.
+promotion rules*).  There is no open `TODO.md` handle for this campaign: the earlier `#461` citation was
+wrong — `#461` belonged to the closed `mixed-split-boundary` campaign.  A `TODO.md` row needs the
+maintainer's approval first.
 
 ## What it is
 
