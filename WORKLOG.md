@@ -35,7 +35,11 @@ at 94 %, aborted and not counted as a failure), so **r666 never published releas
 `--verify-only` for r666 would report the r666 per-tag tags missing -- the moving tags still carry sha256 `7179c5025540`
 from the previous published release).  The watcher picks up r667 on its next 10-minute tick; `scripts/build-containers.sh
 --verify-only` at tag time reports `3 missing, 0 stale, 0 module-coverage, 0 unverifiable, 3/6 present` for `v20-9c6a37dab-r667`.
-Re-run `--verify-only` after the worker reports the r667 push.
+**Container verification (done).**  The `radiance` watcher picked r667 up at 14:00, pushed at 15:03 and `scripts/build-containers.sh
+--verify-only` now reports **all 6 tags PRESENT** (`latest`, `rocm-10.2`, `full-rocm-10.2`,
+`full-rocm-10.2-9c6a37dab` and the two per-tag `...-v20-9c6a37dab-r667` tags) at sha256 `58d2f2af22ac`, and the module
+covers the image's full 11-architecture list (`gfx1030;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1152;gfx1153;gfx1200;gfx1201`).  r666
+has no per-tag images (its build was superseded and aborted); its tag remains for the record and r667 is the published release.
 
 ## 261227.020 (r667) -- NemoChonk decode-width fused lightning indexer + `kv_rows` sparse decode attention (`0010` + `0012`), and the covering host-pool partial repair (`0008` + `0012`); release v20-9c6a37dab-r667 prepared
 
