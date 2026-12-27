@@ -16,6 +16,27 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261227.010 (r663) -- release actions: release v20-9c6a37dab-r663 tagged/pushed, fork rdna-boosts refreshed; container publish owed
+
+**Release actions.**  Integration commit `59e149e46cba97e59ed55a1ddab845ebe7f81ed3` on `main` tagged annotated **`v20-9c6a37dab-r663`** (tag object
+`8f6b87ba787bbf8df1dbe32876c7374eb72b6807`) and pushed to `origin main` + tag (`git ls-remote origin refs/heads/main refs/tags/v20-9c6a37dab-r663` ->
+`59e149e4` / `8f6b87ba`).  `scripts/fork-refresh.sh --push --yes`: strict 21/21 apply at base `9c6a37dab`,
+tree `0e481ed60689f90ed7303c5452b7f9ab5f9da32a` match, applied tip `fe4ddc0af` == `release.json.tip`; force-with-lease
+push to `git@github.com:stew675/llama.cpp.git` (`rdna-boosts` `c0df3ced6 -> fe4ddc0af`); `gh api
+repos/stew675/llama.cpp/branches/rdna-boosts` confirms sha `fe4ddc0af640662baaeca4b268e5761fd9ede39a` and tree
+`0e481ed60689f90ed7303c5452b7f9ab5f9da32a`.  `~/llama.cpp` left on branch `rdna-boosts` at `fe4ddc0af` (tree
+`0e481ed6...`) with `build-rocm` built at that tree; the dynamic-loading shape-B build `build-dl`/`build-gfx1036`/
+`build-multi-ar` carries the same tree (`gfx1201` + `gfx1036`, module ABI 3).  No cross-arch whole-set rebuild was
+run on `fingon`/`halo` this session; the changed allreduce/module source was cross-compiled in the module for
+`gfx1036 gfx1100 gfx1151 gfx1201`.
+
+**Containers (owed).**  `scripts/build-containers.sh --verify-only` immediately after the tag reported
+`3 missing, 0 stale, 0 module-coverage, 0 unverifiable, 3/6 present` for `v20-9c6a37dab-r663` (present
+`full-rocm-10.2`, `full-rocm-10.2-9c6a37dab`, `rocm-10.2` and `latest` at sha `122e31bb4cf2`; missing
+`full-rocm-10.2-v20-9c6a37dab-r663`, `rocm-10.2-v20-9c6a37dab-r663` and module coverage of the release-tagged full
+image); the off-host `radiance` worker (`scripts/container-watch.sh`) builds and pushes them from the tag.  Re-run
+`--verify-only` after the worker reports.
+
 ## 261227.009 (r663) -- TODO #495 retired: the mixed-architecture all-reduce gets the shared q8ce 8-bit wire (module ABI 3, block `0016`); release v20-9c6a37dab-r663 prepared
 
 **Decision and what landed.**  TODO #495 is resolved by implementation rather than deferred as an accepted
