@@ -2164,10 +2164,14 @@ census names the one that ran.
 **The transport of record is the CROSS-ARCHITECTURE COLLECTIVE MODULE, `libggml-multi-ar.so`.**  It holds the
 all-reduce pipeline, the 2-rank single-exchange form (r463's `ce` arm, r467), **the N-rank copy-engine form**
 (r468: reduce-scatter then all-gather, one direct send per peer per phase -- the arm every rank count of three or
-more takes, so the pipeline is only the decode-sized tensor's arm and the fallback) **and, since ABI 2, the two
-sequence-parallel slice forms** — the token-axis reduce-scatter and all-gather — compiled for every architecture in
-the image (46 KB of device code per arch against ~350 MB for a backend library, which is why it links where a fat
-backend cannot: `INVARIANTS.md` r401).  It is **not** a backend: the comm layer opens it privately when it is about
+more takes, so the pipeline is only the decode-sized tensor's arm and the fallback), **since ABI 2 the two
+sequence-parallel slice forms** — the token-axis reduce-scatter and all-gather — and **since ABI 3 the shared
+lossy 8-bit q8ce wire** (`GGML_CUDA_ALLREDUCE=q8ce`, selected per handle with `ggml_multi_ar_set_wire`; TODO #495)
+— compiled for every architecture in the image (46 KB of device code per arch against ~350 MB for a backend
+library, which is why it links where a fat backend cannot: `INVARIANTS.md` r401).  The q8 wire serves the
+large-tensor copy-engine forms only; the module's pipeline keeps the bf16 wire for decode-sized tensors and for a
+shape q8 cannot represent (`ne % 32 != 0`, or more ranks than one launch's peer slots), logging one WARN on the
+downgrade.  It is **not** a backend: the comm layer opens it privately when it is about
 to serve a split across libraries, checks its ABI version word, and hands it one call per collective, which the
 module serves with ONE launch per rank.  A foreign rank is launched on a comm-owned stream and ordered through that
 rank's public event interface; a rank this library owns is launched on its own compute stream, so its cost is the
@@ -2180,9 +2184,10 @@ and Qwen4-35B-A3B Q8_0 5919 against 5925 (-0.1 %), decode 0 % -- with **mean KLD
 between the two arms, and 18 % (dense) / 21 % (MoE) ahead of the pipeline it used to serve.  The pipeline remains
 the small-tensor arm and the `GGML_CUDA_AR_CE_SINGLE=0` fallback.
 
-**ABI 2 and the arch answer are two different questions.**  The **version word** is the shape of a call: a module
-that speaks 2 must serve all three collectives, because a partially-served module would silently leave a mixed
-domain on its fallback.  The **architecture list** (`ggml_multi_ar_arches`) is the module's BUILD, and it is an
+**ABI 3 and the arch answer are two different questions.**  The **version word** is the shape of a call: a module
+that speaks 3 must serve all three collectives and the wire selector (`set_wire`), because a partially-served
+module (or an ABI 2 module that has no `set_wire`) would silently leave a mixed domain on its fallback (or silently
+drop a q8 request to bf16).  The **architecture list** (`ggml_multi_ar_arches`) is the module's BUILD, and it is an
 **optional** symbol: a module that does not answer, or answers empty, keeps the pre-r467 behaviour, because a
 decline on MISSING information would take the transport away from a pair that works.  When it does answer, the comm
 layer compares it with every rank's `gcnArchName` from the public device props — the delivery's own parsed-id
@@ -2210,14 +2215,15 @@ is not, and for every remaining call after a module decline.
 |---|---|---|---|
 | `GGML_CUDA_AR_MODULE` | unset | path override, kill switch and A/B arm | Unset: the module is opened from **next to the hosting backend library** (the image puts both in `/app/lib`).  An absolute path opens that file instead.  `0` or empty disables the module for the run, so a mixed set uses `mixedce` — the non-vacuity arm of every module gate.  `force` opens the module from the default location **and also serves a HOMOGENEOUS set with it**, which is the only way to grade the module's arithmetic and rate on a shape this box supports: a mixed pair's greedy text is not reproducible across starts (`benchmarks/`, the campaign README sec 7.5).  A module whose ABI version does not match is refused whatever this variable says, and the refusal names both numbers. |
 | `GGML_CUDA_AR_MIXED_CE` | `1` | kill switch | `=0` restores the pre-campaign behaviour exactly: the Meta backend's generic per-device reduction (the "butterfly"), which is correct and slow. This is the non-vacuity arm of every mixed gate: with `=0` a run must print **no** `mixedce` census line at all, and it prints `GGML_CUDA_AR_MIXED_CE=0 -- a mixed-architecture split uses the generic per-device all-reduce (the butterfly; correct, slow)` once instead. |
-| `GGML_CUDA_AR_MIXED_CE_WIRE` | `bf16` | A/B control | `fp32` selects an fp32 wire: the same algorithm, the same ordering, double the transferred bytes and no rounding. This is the arm the wire is graded against, never a supported default: on two R9700s it reads **-17 % prefill and no decode change** (1674.80 against 2022.95 t/s pp2048; 25.06 against 25.30 tg256), and the bf16 wire's mean prefill-logit KLD against it is **0.000460**, which is the same class as the delivery's own bf16-versus-fp32 all-reduce reference (0.000474). A wire is an algorithm property, so a lossy one is never implicit and the census always names it. |
+| `GGML_CUDA_AR_MIXED_CE_WIRE` | `bf16` | A/B control | `fp32` selects an fp32 wire (mixedce only): the same algorithm, the same ordering, double the transferred bytes and no rounding. This is the arm the wire is graded against, never a supported default: on two R9700s it reads **-17 % prefill and no decode change** (1674.80 against 2022.95 t/s pp2048; 25.06 against 25.30 tg256), and the bf16 wire's mean prefill-logit KLD against it is **0.000460**, which is the same class as the delivery's own bf16-versus-fp32 all-reduce reference (0.000474). A wire is an algorithm property, so a lossy one is never implicit and the census always names it. |
 | `GGML_CUDA_AR_MIXED_CE_VERIFY` | `0` | test hook | `=1` makes every collective read its own result back and print the `verify:` line below. It drains each rank and reads the caller's tensors, so a run under this hook is **not** a timing arm. Two numbers, because they fail differently: an exchange that moves the wrong bytes, and an exchange whose arithmetic is wrong. |
 
 **What the lines say.**
 
 * Init, a mixed set served by `mixedce` (one line per comm domain, so two for a model with two of them).  The
-  module's line has the same shape and says `transport=multi-ar (libggml-multi-ar.so, ABI 2)`; on Windows the file
-  name in that line is `ggml-multi-ar.dll`:
+  module's line has the same shape and says `transport=multi-ar (libggml-multi-ar.so, ABI 3, bf16 wire)` — or
+  `ABI 3, q8ce 8-bit (LOSSY, opt-in) wire` when `GGML_CUDA_ALLREDUCE=q8ce` selected the 8-bit wire; on Windows the
+  file name in that line is `ggml-multi-ar.dll`:
 
   ```
   ggml_backend_cuda_comm_init: mixed-architecture comm domain: 3 rank(s), 2 of them owned by another backend
@@ -2308,9 +2314,12 @@ every later one.
   `GGML_BACKEND_DEVICE_TYPE_GPU` with a peer DMA, and r454's "an integrated device is not used as a collective
   rank" decline is gone;
 * `GGML_CUDA_ALLREDUCE=<arm> is not available for a split across backend libraries (this library's kernels do not
-  exist for a foreign architecture) -- using the mixed copy-engine arm, and RCCL is not involved` -- a request for
-  `ce`/`q8ce`/`internal` on a mixed set.  `GGML_CUDA_ALLREDUCE` keeps its meaning for a homogeneous set and is only
-  *reported* here;
+  exist for a foreign architecture) -- using the mixed transport, and RCCL is not involved` -- a request for
+  `ce`/`internal`/`hybrid`/`nccl` on a mixed set.  `q8ce` is NOT in this line any more: module ABI 3 selects the
+  shared q8 wire for its large-tensor forms, and the init line names `q8ce 8-bit (LOSSY, opt-in) wire`.  Without
+  the module, `GGML_CUDA_ALLREDUCE=q8ce` prints one WARN (`cannot use the 8-bit wire on a mixed-architecture split
+  without the collective module ... using the bf16 wire`) and `mixedce` runs its bf16 wire -- a downgrade, not a
+  failure;
 * `GGML_CUDA_AR_MIXED_CE=0 ...` -- the kill switch, above.
 
 None of the decline lines is an error: the split is still correct through the generic path.  A run that reports

@@ -24,6 +24,17 @@ gamut; the **v1** record (curl + `/completion`) is preserved for history.
 > clean-apply build; depth-16384 3-GPU hybrid 38.71 t/s unpinned) and the
 > benchy depth-16384 protocol in `wip/HANDOFF.md`.
 
+## 2026-12-27 — mixed-architecture q8 all-reduce wire (TODO #495, r663)
+
+**`WORKLOG.md` 261227.009** + [`2026-12-27-mixed-ar-q8-wire.md`](2026-12-27-mixed-ar-q8-wire.md) —
+`GGML_CUDA_ALLREDUCE=q8ce` on a mixed-architecture `-sm tensor` split through the collective module (ABI 3): the
+shared q8_0/Hadamard kernels and raw forms live in `allreduce-q8.cuh`/`allreduce-hip.cu` (delivery and module one
+implementation), `GGML_CUDA_AR_MODULE=0` downgrades to `mixedce` bf16 with a WARN, and `gate-mixed-q8-wire.sh`
+(gate 90) passes 34/34: homogeneous module==delivery exactness KLD 0.000000/100 % at 2 and 3 ranks, mixed-pair
+census/form/fallback, and the exact CPU q8 expectation on gfx1036+gfx1201 (1,048,576/1,048,576 matched, 0 neither,
+ranks identical).  Mixed-pair cost KLD 0.000640 / 98.824 % vs bf16; homogeneous dynamic-loading pp2048 +2.2 % vs
+default / +3.8 % module (27B Q8_0), decode flat; mixed pair is gfx1036-compute-bound so its rate is flat.
+
 ## 2026-12-27 — TODO #501 CPU-miss MoE expert pool Linux validation; stays opt-in (r662)
 
 **`WORKLOG.md` 261227.007** + [`2026-12-27-todo501-moe-cpu-pool-linux-validation.md`](2026-12-27-todo501-moe-cpu-pool-linux-validation.md) —

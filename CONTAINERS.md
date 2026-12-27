@@ -170,7 +170,8 @@ What that means for a user:
   and links it directly (or, with `-DGGML_BACKEND_DL=ON`, ships it as the plain `libggml-hip.so`).
 * **The image also carries the collective module** (`/app/lib/libggml-multi-ar.so`, ~170 KiB for one arch and
   ~700-850 KiB for all eleven).  It holds the collective's kernels -- the all-reduce pipeline, the 2-rank
-  single-exchange form, the N-rank copy-engine form (r468) and the two sequence-parallel slice forms (ABI 2) -- for
+  single-exchange form, the N-rank copy-engine form (r468), the two sequence-parallel slice forms (ABI 2) and the
+  shared 8-bit q8_0/Hadamard wire (ABI 3, TODO #495) -- for
   **every** arch in the image's list, and it is what lets a `-sm tensor` split that spans two architectures run its
   collectives without RCCL and without a per-user source build (`BUILDING.md` shape B, `INVARIANTS.md` r463/r468).
   It is not a backend: its name is

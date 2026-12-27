@@ -25,11 +25,13 @@ device.  `GGML_CUDA_MMB_BF16_LEGACY=1` only takes effect on RDNA4 while `ROCBLAS
 Windows, sequence parallelism is off by default, so also set `LLAMA_SEQPAR=1` if you want its qwen4exp prefill
 split (and its bf16 gather wire) there.
 
-**Mixed-architecture `-sm tensor` note:** `GGML_CUDA_ALLREDUCE=q8ce` only applies to a **homogeneous** multi-GPU
-tensor split.  On a split across two per-architecture backend libraries `ce`/`q8ce`/`internal` are unavailable
-(their kernels do not exist for the foreign architecture); the mixed domain runs the `multi-ar` module when
-present, else `mixedce`, and logs the requested arm as unavailable.  See `ENVIRONMENT.md` §6 and `DIAGNOSTIC.md`
-§46.  The single-device and layer-split arms are unaffected.
+**Mixed-architecture `-sm tensor` note:** `GGML_CUDA_ALLREDUCE=q8ce` now applies to a mixed-architecture split
+too, through the `multi-ar` collective module (ABI 3): the module carries the same shared q8_0/Hadamard copy-engine
+wire for every architecture in its build, and the census names the q8ce wire.  Without the module, or for a shape
+q8 cannot represent (`ne % 32 != 0`, or more ranks than one launch's peer slots), it downgrades to the bf16 wire:
+`mixedce` has no cross-backend q8_0 add, so the run prints a WARN and uses the bf16 wire (never fails).  The other
+per-library arms (`ce`/`internal`/`nccl`) remain unavailable on a mixed split.  See `ENVIRONMENT.md` §6,
+`DIAGNOSTIC.md` §46 and `BUILDING.md`.  The single-device and layer-split arms are unaffected.
 
 **RDNA4 dense note (ubatch choice):** `GGML_CUDA_MMB_I8=1` is deliberately **omitted** from the one-liner.  Its
 default admission floor is 128 tokens, but on a single gfx1201 its FWHT quantisation overhead makes it a large
@@ -50,7 +52,7 @@ also a win at `-ub 256` on the measured dense models: `+19.8 %` `Q8_0`, `+29.4 %
 
 | Option | What it does |
 |---|---|
-| `GGML_CUDA_ALLREDUCE=q8ce` | Lossy 8-bit wire for multi-GPU large all-reduce: faster tensor-split prefill, decode unchanged. Homogeneous multi-GPU only; unavailable on a mixed-architecture split. |
+| `GGML_CUDA_ALLREDUCE=q8ce` | Lossy 8-bit wire for multi-GPU large all-reduce: faster tensor-split prefill, decode unchanged. Homogeneous and mixed-architecture tensor splits (the mixed path needs the `multi-ar` module ABI 3; `mixedce` falls back to bf16 with a WARN). |
 | `LLAMA_SEQPAR_GATHER_BF16=1` | Lossy bf16 wire for sequence-parallel gathers: about 4% faster qwen4exp prefill on non-Windows. |
 | `GGML_CUDA_MMB_BF16_LEGACY=1` | Legacy WMMA BF16 dense path: faster on RDNA4 with `ROCBLAS_USE_HIPBLASLT=0`, lossy. |
 | `GGML_CUDA_MMB_FP8=1` | RDNA4 FP8 E4M3 dense prefill GEMMs: large prefill speedup, lossy; faster on Q8_0/Q4_K_M. |

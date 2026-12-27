@@ -213,7 +213,12 @@ The module holds the kernels of the collective, **and nothing else**:
   whole tensor (`(n-1)x` the data against this form's `2(n-1)/n`). Measured on 3 x R9700, `-sm tensor -ts 1/1/1`: a
   dense 27B at pp2048 `1941 -> 1581` and a 35B-A3B MoE at pp2048 `7865 -> 6173` when the form is switched off
   (`GGML_CUDA_AR_CE_SINGLE=0`), i.e. the pipeline was 18 % and 21 % behind it;
-* the two **sequence-parallel slice forms** (ABI **2**): the token-axis reduce-scatter and the token all-gather.
+* the two **sequence-parallel slice forms** (ABI **2**): the token-axis reduce-scatter and the token all-gather;
+* the **8-bit copy-engine wire** (ABI **3**, TODO #495): the same q8_0/Hadamard wire the delivery's
+  `GGML_CUDA_ALLREDUCE=q8ce` uses, shared from `allreduce-q8.cuh` + `allreduce-hip.cu`, selectable per handle with
+  `ggml_multi_ar_set_wire(handle, 1)` when the caller asked for `q8ce`. It serves the large-tensor forms only; the
+  pipeline keeps the bf16 wire for small tensors, and a shape q8 cannot represent (`ne % 32 != 0`, too many ranks)
+  downgrades to bf16. It is lossy and opt-in, never a default.
 
 This is one implementation, compiled for each architecture in the list. The comm layer of the delivery calls the
 same code from the other side. Thus a mixed domain and a one-library domain cannot drift apart.
@@ -222,15 +227,16 @@ The module carries no backend code. It is not a backend. It has no `ggml_backend
 score. The comm layer opens it privately, and only to serve a split that spans per-architecture libraries. On
 Windows the same build step makes `ggml-multi-ar.dll`. Its ABI calls are exported by name
 (`__declspec(dllexport)`): `ggml_multi_ar_abi_version`, `_arches`, `_init`, `_allreduce`, `_reduce_scatter`,
-`_all_gather`, `_calls` and `_free`. The private helpers are not exported. The ELF build gets the same property
+`_all_gather`, `_set_wire`, `_calls` and `_free`. The private helpers are not exported. The ELF build gets the same property
 from hidden visibility. A homogeneous run opens the module zero times. The comm layer falls back to `mixedce`, and
 the run continues, in four cases: the module is absent; its ABI is not the ABI that this build speaks; it does not
 carry the architecture of a rank (see above); or it refuses a rank set.
 
 ### The version word and the architecture answer are different questions
 
-The **version word** is the shape of a call. A module that speaks `2` must serve all three collectives. A module
-that serves only some of them would leave part of a graph on the fallback, without a message.
+The **version word** is the shape of a call. A module that speaks `3` must serve all four collectives and the wire
+selector (`set_wire`). A module that serves only some of them would leave part of a graph on the fallback, without a
+message.
 
 The **architecture answer** is the build of the module. `ggml_multi_ar_arches` is **optional**. A module that does
 not answer keeps the behaviour before r467. A decline based on MISSING information would remove the transport from
@@ -299,6 +305,10 @@ So: put both cards in a known state before an arm (`scripts/tune-gpu.sh`), and *
 the level plus the live sclk, which `scripts/tune-gpu.sh --watch SEC` samples for you while the arm is running. A
 level change or an OD write does not necessarily restore the previous ceiling; a driver reload does. A rate quoted
 without its state is not comparable with another session's, even on the same box.
+
+**Wire.** `GGML_CUDA_ALLREDUCE=q8ce` selects the module's 8-bit wire for the large-tensor forms (ABI 3); unset or
+any other value keeps the bf16 wire. With `GGML_CUDA_AR_MODULE=0` there is no module to carry q8, so the mixed
+domain prints one WARN and uses `mixedce`'s bf16 wire (a downgrade, not a failure).
 
 **Switches** (`DIAGNOSTIC.md` section 46, `ENVIRONMENT.md`). `GGML_CUDA_AR_MODULE=0` disables the module.
 `GGML_CUDA_AR_MODULE=force` serves a homogeneous set through the module. `GGML_CUDA_AR_MIXED_CE=0` restores the

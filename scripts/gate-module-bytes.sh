@@ -19,9 +19,10 @@
 # gfx1201s and `fingon` is one gfx1100, so "the module against the per-arch library on two cards of the same
 # non-gfx1201 architecture, then cmp" is not constructible anywhere here.
 #
-# usage: gate-module-bytes.sh [--build DIR] [--ne N[,N...]] [--keep]
+# usage: gate-module-bytes.sh [--build DIR] [--ne N[,N...]] [--wire bf16|q8] [--keep]
 #   --build DIR   the DL build whose bin/ carries the module (default ~/llama-split/build-dl)
 #   --ne LIST     sizes to grade (default: the probe's own pair, 4 MB and 256 KB)
+#   --wire WIRE   wire to select on the module: bf16 (default) or q8 (the opt-in lossy 8-bit wire, TODO #495)
 #   --keep        keep the built probe and its log
 #
 # env: LLAMA (tree, default ~/llama-split), ROCM (default /opt/rocm-10.2.0-gfx120X), HIP_VISIBLE_DEVICES (must expose
@@ -35,11 +36,13 @@ LLAMA="${LLAMA:-$HOME/llama-split}"
 ROCM="${ROCM:-/opt/rocm-10.2.0-gfx120X}"
 BUILD="${BUILD:-$LLAMA/build-dl}"
 NE=""
+WIRE="bf16"
 KEEP=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --build) BUILD="$2"; shift ;;
         --ne)    NE="$2"; shift ;;
+        --wire)  WIRE="$2"; shift ;;
         --keep)  KEEP=1 ;;
         -h|--help) sed -n '2,32p' "$0"; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 1 ;;
@@ -76,7 +79,7 @@ mkdir -p "$OUT"
 PROBE="$OUT/module-bytes"
 # The include-order guard (~/bin/build-llama-rocm's, repeated here): without it `/usr/include/hip` (Fedora's ROCm 7.1)
 # is searched before the 10.2 headers and the probe builds against the wrong tree.
-"$CXX" -O2 -std=c++17 -D__HIP_PLATFORM_AMD__ "-isystem$ROCM/include" \
+"$CXX" -O2 -std=c++17 -ffp-contract=off -D__HIP_PLATFORM_AMD__ "-isystem$ROCM/include" \
     -I "$LLAMA/ggml/src/ggml-cuda" -I "$LLAMA/ggml/include" \
     "$REPO_DIR/scripts/module-bytes-probe.cpp" -o "$PROBE" \
     -L"$ROCM/lib" -lamdhip64 > "$OUT/build.log" 2>&1 || {
@@ -86,9 +89,9 @@ PROBE="$OUT/module-bytes"
     }
 
 echo "==> module-bytes (register item D)"
-echo "    module $MODULE"
+echo "    module $MODULE   wire=$WIRE"
 echo "    pair   HIP_VISIBLE_DEVICES=${HIP_VISIBLE_DEVICES:-0,1}"
-args=()
+args=(--wire "$WIRE")
 if [ -n "$NE" ]; then
     IFS=',' read -r -a sizes <<< "$NE"
     for n in "${sizes[@]}"; do args+=(--ne "$n"); done

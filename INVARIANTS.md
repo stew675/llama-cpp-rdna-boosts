@@ -8562,3 +8562,31 @@ Record: `WORKLOG.md` 261223.017; `patches/README.md` 261223.017; `DIAGNOSTIC.md`
 3. **Long-horizon coherence with `MOE_CPU_MISS_POOL=auto` (Qwen3.6-35B-A3B UD-Q4_K_M, `-ncmoe 40`, q8_0 K/V).**  gfx1201 32K: 1282 chars `c09a5aea57a2`, 2181.1 t/s prompt / 40.4 t/s gen, batches 10025 / jobs 38532; 128K: 1286 chars `50e795eaf2b0`, 1644.5 / 38.9 t/s (off 1637.3 / 33.5 t/s), batches 9987 / jobs 37101; gfx1100 32K `8c1344310039`, 128K `986be89d8cc3` (1350.9 / 38.7 t/s, refined pcie_frac=0.35); all coherent, `gpu_timeouts=0`, `gpu_overflows=0`, `graph_invalidations=1` (teardown), no `l2_fence_fallbacks`, no GPU fault.  (r662)
 4. **`-sm layer` / `-sm tensor` matrix (Qwen3.6-35B-A3B, `-ncmoe 40`, code-python prompt).**  Eval ms auto vs `=0`: 1 GPU layer 256 5934.91 vs 6973.01 (+14.9 %), 1024 23427.73 vs 27681.02 (+15.4 %); 2 GPU layer 256 7269.63 vs 8648.18 (+15.9 %), 1024 27486.56 vs 34049.58 (+19.3 %); 2 GPU tensor 256 6268.51 vs 6696.48 (+6.4 %), 1024 25838.28 vs 25953.33 (+0.4 %); 3 GPU layer 256 7797.90 vs 8210.72 (+5.0 %), 1024 29396.55 vs 32016.78 (+8.2 %); 3 GPU tensor Q8_0 256 7099.26 vs 7825.61 (+9.3 %), 1024 29624.65 vs 30718.09 (+3.6 %).  Every arm ABBA `STEADY_ACTIVE`, `gpu_timeouts=0 gpu_overflows=0`; the 2x tensor 256-token arm is faster with auto, so no short-run guard is owed.  (r662)
 5. **Server and MTP.**  `gate-park-idle-slots.sh` PASS with `auto` on 1 GPU layer and 2 GPU tensor (park == lazyoff incl. post-concurrency compaction); `llama-server -np 4` on 1 GPU layer / 2 GPU tensor / 3 GPU layer completes four concurrent requests coherently with `batches/jobs` and zero timeouts/overflows, clean journals; sequential two-slot text oracle is byte-identical, no co-batched diff used.  Embedded-MTP (Qwen3.6 UD-Q4_K_M) auto == off text on 1 GPU (`e048d3e5a9c9`, 50.81 vs 46.91 t/s, acceptance 0.83871 vs 0.80717) and 2 GPU tensor (`16fa4f15b3b8`, 51.95 vs 50.51 t/s); sidecar-MTP (Qwen4 Q4_K_M + Q4_0 head) auto faster (53.84 vs 50.34 t/s 1 GPU; 63.62 vs 59.44 2 GPU tensor) with text moving on the active numeric arm; plain auto on embedded 1 GPU read `16fa4f15b3b8` vs draft-mtp `e048d3e5a9c9`, another reason the feature stays opt-in.  Prefill-side role: 128K auto 71.34 s vs off 71.66 s, no regression; `max_jobs` caps per-split CPU work and no separate prefill cap/policy is added.  Cross-arch: gfx1100 gate 87 PASS, gfx1151 (`halo`) unit/falsify, 4B coherence `7e6229b260f6`, 35B `auto` dormant (APU/GTT, no census).  Records: `WORKLOG.md` 261227.007; `benchmarks/2026-12-27-todo501-moe-cpu-pool-linux-validation.md`; `ENVIRONMENT.md`/`DIAGNOSTIC.md` §69; `GREEDY-PURITY.md` §130; `MANIFESTS.md` gate 87; `scripts/numeric-defaults.tsv` `r642-moe-cpu-miss-pool`; `archive/work/moe-cpu-overlap-r662/`.  (r662)
+
+## r663 (2026-12-27, TODO #495 retired) — the mixed-architecture q8 all-reduce wire is the SAME shared implementation as the homogeneous q8ce wire, and a module wire selection is part of the ABI
+
+1. **One implementation, two callers, and the exact oracle is the CPU q8 model.**  The q8_0/Hadamard kernels live in
+   `ggml/src/ggml-cuda/allreduce-q8.cuh`; the 2-rank single-exchange and N-rank reduce-scatter + all-gather forms are
+   raw entries in `allreduce-hip.cu` used by both the delivery's homogeneous q8ce chain and the collective module.
+   Module ABI 3 adds `ggml_multi_ar_set_wire` (`0` = bf16 default, `1` = q8).  `GGML_CUDA_ALLREDUCE=q8ce` selects
+   q8 for the module's large-tensor forms at the homogeneous copy-engine boundary (`ggml_cuda_ar_ce_q8_min_bytes`:
+   131072 elements for 2-3 ranks, 262144 for 4+); decode-sized tensors remain on the module's bf16 pipeline.  A
+   mixed probe against the exact CPU model on gfx1036 + gfx1201 reads 1,048,576/1,048,576 elements exact with
+   rank-identical bytes (`gate-module-bytes.sh --wire q8`), and the module vs delivery KLD is 0.000000/100 % at 2
+   ranks and within the 1e-6 run-to-run floor at 3 ranks (`gate-mixed-q8-wire.sh`, gate 90).
+2. **`mixedce` cannot carry q8, so absence of the module is a WARN'd bf16 downgrade.**  Its per-rank exchange has no
+   cross-backend q8_0 add; `GGML_CUDA_ALLREDUCE=q8ce` without the module prints one WARN and keeps bf16 (exit 0),
+   never a failure or abort.  A q8-unrepresentable shape (`ne % 32 != 0`, too many ranks) downgrades the same way.
+3. **A probe that reads a module result must drain the module's own streams first.**  `module-bytes-probe.cpp` copied
+   the result on the default stream with a device synchronise only *after* the copy, racing the module's kernels on
+   their non-blocking streams: the 4 MB q8 arm returned the input partial for blocks not yet written.  Synchronise
+   every device before the readback.
+4. **Cost and rate.**  Mixed-pair prefill-logit KLD of q8 vs bf16 is **0.000640 / 98.824 %** on Qwen3.5-4B Q8_0
+   (ctx 512 x 1, pinned hipBLASLt), inside 0.005/98.0 %.  Homogeneous dynamic-loading (build-dl, 2 x R9700, 27B
+   Q8_0, `-p 2048 -n 64 -r 3`): default pp2048 2665.32, `ce` 2658.35, `q8ce` **2724.09** (+2.2 % / +2.5 %), tg64
+   flat; module q8 2741.23 vs module bf16 2641.76 (+3.8 %), decode flat.  A gfx1036+gfx1201 mixed pair is
+   compute-bound by the iGPU and reads flat (209.03 vs 210.00 pp512, 203.48 vs 204.18 pp2048, 10.14 vs 10.12 tg64).
+
+Record: `WORKLOG.md` 261227.009; `benchmarks/2026-12-27-mixed-ar-q8-wire.md`;
+`patches/README.md` 261227.009; `MANIFESTS.md` gate 90; `scripts/gate-mixed-q8-wire.sh`; `scripts/module-bytes-probe.cpp`;
+`DIAGNOSTIC.md` §46; `ENVIRONMENT.md` §6; `HIGH-SPEED.md`; `BUILDING.md`; `CONTAINERS.md`.

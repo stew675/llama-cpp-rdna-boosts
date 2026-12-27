@@ -53,6 +53,44 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261227.009 amendment (r663, TODO #495): the mixed-architecture all-reduce gets the shared q8ce 8-bit wire (module ABI 3, `0016`)
+
+**What it carries.**  `GGML_CUDA_ALLREDUCE=q8ce` now selects the q8_0/Hadamard wire on the collective module for a
+mixed-architecture `-sm tensor` split.  The q8 kernels moved to the shared `ggml/src/ggml-cuda/allreduce-q8.cuh`,
+and the 2-rank single-exchange and N-rank reduce-scatter+all-gather q8 forms are shared raw entries in
+`allreduce-hip.cu` called by both the delivery's homogeneous q8ce chain and the module.  `allreduce-module.h` and
+`multi-ar.cu` carry **ABI 3** with `ggml_multi_ar_set_wire` (`GGML_MULTI_AR_WIRE_BF16` / `_Q8`), a per-handle wire
+flag and teardown census (`the 8-bit wire ran: N call(s)`); `ggml-cuda.cu` resolves `set_wire`, passes the wire
+request from `GGML_CUDA_ALLREDUCE=q8ce` (mixed and `GGML_CUDA_AR_MODULE=force`), calls the shared raw forms from the
+homogeneous q8ce block, and warns once when `q8ce` is requested on a mixed split without the module (`mixedce` has
+no cross-backend q8_0 add, so it keeps its bf16 wire).  The module uses the same size boundary as the homogeneous
+copy-engine arm (`ggml_cuda_ar_ce_q8_min_bytes`: 131072 elements for 2-3 ranks, 262144 for 4+); decode-sized
+tensors stay on the module's bf16 pipeline.  No new block, option or environment variable; q8 remains opt-in lossy
+and bf16 is the default wire.  Also fixed along the way: `scripts/module-bytes-probe.cpp` now drains each device
+before its readback (the module leaves kernels on its own streams; the old read raced the 4 MB q8 kernel).
+
+**Placement.**  All six source paths fold into existing block `0016` (the module/mixed-comm layer); chain rebuilt
+minimally from `9c6a37dab` preserving `0000`-`0015` ownership and replaying `0017`-`0300`.  Block closure stays 17
+within ratchet 32, block syntax 73 within 76, rung reconciliation 0 unexplained / 5 new (the new header's 4 defines
+plus 1 env reading), hub churn 0, credit 0 debt.
+
+**Validation (tree `0e481ed60689f90ed7303c5452b7f9ab5f9da32a`, derived tip `fe4ddc0af`, release
+`v20-9c6a37dab-r663`).**  `validate-set.sh` PASS (strict 21/21, whitespace OK, checks above, numeric policy 63
+rows); whole-set `all` build rc 0; module cross-compile `gfx1036 gfx1100 gfx1151 gfx1201`; `check-shlib-symbols.sh`
+16/16 (build-rocm) and 33/33 (build-dl); `check-gen-docs.sh` OK; `check-offline-tests.sh` PASS (4 environment-
+exempt); canonical `gate-prefill-logits.sh` **0.000000 / 100.000 %**; `scripts/gate-mixed-q8-wire.sh` (gate **90**)
+**PASS 34/34**: homogeneous module vs delivery exactness KLD -0.000000 / 100.000 % at 2 ranks and -0.000001 /
+100.000 % at 3 ranks (1e-6 run-to-run floor exists on the pre-change build too; gate uses |KLD| <= 0.000002),
+mixed pair gfx1036+gfx1201 q8 census/form/teardown and bf16 control, `AR_CE_SINGLE=0` N-rank form, `MODULE=0`
+fallback WARN + `mixedce` bf16, mixed-probe exact CPU q8 expectation 1,048,576/1,048,576 matched, 0 neither,
+`ranks-identical differing=0`; GPU journal clean.  Mixed-pair cost KLD **0.000640 / 98.824 %** vs bf16 (base PPL
+5.9856).  Rate (dynamic-loading build-dl, 2 x R9700, 27B Q8_0, `-p 2048 -n 64 -r 3`): default pp2048 2665.32,
+`ce` 2658.35, `q8ce` **2724.09** (+2.2 % / +2.5 %), tg64 flat; module q8 2741.23 vs module bf16 2641.76 (+3.8 %),
+decode flat.  gfx1036+gfx1201 mixed pair is compute-bound by the iGPU so its rate is flat.  Coherence Qwen3.5-4B
+Q8_0 3-GPU tensor `111 chars sha=7e6229b260f6`.  Record: `WORKLOG.md` 261227.009; `INVARIANTS.md` r663;
+`benchmarks/2026-12-27-mixed-ar-q8-wire.md`; `DIAGNOSTIC.md` §46; `ENVIRONMENT.md` §6; `HIGH-SPEED.md`;
+`BUILDING.md`; `CONTAINERS.md`; `TODO.md` #495 retired.
+
 ### 261227.005 amendment (r661, contributor PR #667, register @briansp2020): few-row WMMA Q4_K/Q5_K scale multiply uses `ggml_cuda_mul_small` (`0007`)
 
 **What it carries.**  `mmq_few_wmma_vec_dot_q45_K()` in `ggml/src/ggml-cuda/mmq-few.cu` (block `0007`) scaled the

@@ -16,6 +16,69 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261227.009 (r663) -- TODO #495 retired: the mixed-architecture all-reduce gets the shared q8ce 8-bit wire (module ABI 3, block `0016`); release v20-9c6a37dab-r663 prepared
+
+**Decision and what landed.**  TODO #495 is resolved by implementation rather than deferred as an accepted
+limitation: `GGML_CUDA_ALLREDUCE=q8ce` now works on a mixed-architecture `-sm tensor` split through the collective
+module `libggml-multi-ar.so`.  The q8_0/Hadamard kernels moved from `ggml-cuda.cu` into the shared
+`ggml/src/ggml-cuda/allreduce-q8.cuh`; the 2-rank single-exchange and N-rank reduce-scatter+all-gather q8 forms are
+shared raw entries in `allreduce-hip.cu`, called by both the homogeneous q8ce chain and the module so the arithmetic
+cannot drift.  Module **ABI 3** adds `ggml_multi_ar_set_wire(handle, 0|1)` (`GGML_MULTI_AR_WIRE_BF16`/`_Q8`); the
+comm init selects q8 when `GGML_CUDA_ALLREDUCE=q8ce` (both mixed and the homogeneous `GGML_CUDA_AR_MODULE=force`
+oracle), using the same tensor-size boundary as the homogeneous copy-engine arm
+(`ggml_cuda_ar_ce_q8_min_bytes`: 131072 elements for 2-3 ranks, 262144 for 4+).  A shape q8 cannot represent
+(`ne % 32 != 0`, too many ranks) logs once and downgrades to bf16.  `mixedce` has no cross-backend q8_0 add, so
+without the module a mixed split prints one WARN (`cannot use the 8-bit wire ... using the bf16 wire`) and keeps
+its bf16 wire -- a downgrade, never a failure.  No new env var/CLI option/block was added; the default stays bf16
+and q8 remains opt-in lossy.
+
+**Fold and patches.**  All six source paths folded into existing block `0016` (the module/mixed-comm layer):
+`allreduce-q8.cuh` (new, the shared kernels), `allreduce-hip.cu` (the shared raw q8 forms), `allreduce.cuh`
+(declarations), `allreduce-module.h` (ABI 3 + `set_wire`), `multi-ar.cu` (wire selector + q8 scratch/selection +
+teardown census), `ggml-cuda.cu` (include, homogeneous q8ce calls the shared raw form, mixed/module-force init).
+The chain was rebuilt minimally from `9c6a37dab` preserving the original ownership of blocks `0000`-`0015` and
+replaying `0017`-`0300`; the r663 note is in block `0016`'s commit message.  `patches/` and
+`rdna-boosts-all.patch` regenerated; `release.json` derived to **`v20-9c6a37dab-r663`**, tree
+`0e481ed60689f90ed7303c5452b7f9ab5f9da32a`, tip `fe4ddc0af`.
+
+**Fix along the way.**  `scripts/module-bytes-probe.cpp` read its result back through a default-stream copy with
+only a device synchronise *after* the copy, racing the module's kernels on their own non-blocking streams: the
+4 MB q8 arm returned the rank's input partial for blocks the kernel had not reached.  The probe now drains each
+device before the readback (measured: 1,048,576/1,048,576 elements exact before/after; the pre-fix probe failed
+the new q8 expectation).
+
+**Gate 90 (`scripts/gate-mixed-q8-wire.sh`) PASS 34/34 on tree `0e481ed6...`.**
+- Homogeneous 2 x R9700 oracle: `GGML_CUDA_ALLREDUCE=q8ce` (delivery) vs `GGML_CUDA_ALLREDUCE=q8ce
+  GGML_CUDA_AR_MODULE=force` exactness KLD **-0.000000 / 100.000 %** at 2 ranks (single exchange) and
+  **-0.000001 / 100.000 %** at 3 ranks (N-rank form; the 1e-6 run-to-run self-KLD is also present on the
+  pre-change build, so the gate uses |KLD| <= 0.000002 / 100 %); q8 form and teardown censuses non-vacuous
+  (`the 8-bit wire ran: 62 call(s)`), bf16 control silent, `AR_CE_SINGLE=0` logs `all-reduce: q8ce N-rank arm`.
+- Mixed pair gfx1036 + gfx1201 (`HIP_VISIBLE_DEVICES=3,0`, `LLAMA_TENSOR_SPLIT_ALLOW_INTEGRATED=1`):
+  `transport=multi-ar (libggml-multi-ar.so, ABI 3, q8ce 8-bit (LOSSY, opt-in) wire)`, q8 form line, q8 teardown
+  N > 0, no decline/latch; bf16 control names `ABI 3, bf16 wire` and has no q8 line; `AR_CE_SINGLE=0` reaches the
+  N-rank q8 form; `GGML_CUDA_AR_MODULE=0` prints the q8-unavailable WARN, `transport=mixedce`, bf16 census, exit 0.
+- `scripts/gate-module-bytes.sh --wire q8` on the mixed pair: 1,048,576 q8 single-exchange elements,
+  `ranks-identical differing=0`, `matched 1048576, neither 0 (worst |err| 0.000e+00)` against the exact CPU
+  q8_0/Hadamard expectation; bf16 control PASS (65536 pipeline elements, `neither 0`).  GPU journal clean.
+
+**Cost and rate.**  Mixed-pair prefill-logit cost (Qwen3.5-4B Q8_0, ctx 512 x 1, pin `ROCBLAS_USE_HIPBLASLT=0`):
+mean KLD **0.000640 / 98.824 %** vs bf16 (base PPL 5.9856), inside 0.005 / 98.0 %.  Homogeneous dynamic-loading
+build (`build-dl`, 2 x R9700, Qwen3.8-27B Q8_0, `-p 2048 -n 64 -r 3`): default pp2048 **2665.32**, `ce`
+**2658.35**, `q8ce` **2724.09** (+2.2 % vs default, +2.5 % vs ce; tg64 flat 35.93 vs 36.07); module oracle
+bf16 2641.76 vs q8 **2741.23** (+3.8 %, decode flat).  Mixed pair gfx1036+gfx1201 (4B Q8_0, `-p 512,2048 -n 64
+-r 3`): bf16 pp512 210.00 / pp2048 204.18 / tg64 10.12 vs q8 209.03 / 203.48 / 10.14 -- the iGPU dominates that
+pair (compute-bound), so its end-to-end rate is flat while the wire itself works.
+
+**Validation (tree `0e481ed6...`, derived tip `fe4ddc0af`).**  `scripts/validate-set.sh` PASS (strict 21/21
+fresh-tarball apply, tree match, whitespace OK, closure 17 within ratchet 32, block syntax 73 within 76, rung
+reconciliation 0 unexplained / 5 new, hub churn 0, credit 0 debt, numeric policy 63 rows); whole-set `all` build
+rc 0 (gfx1201) and module cross-compile for `gfx1036 gfx1100 gfx1151 gfx1201`; `check-shlib-symbols.sh` 16/16
+(build-rocm) and 33/33 (build-dl); `check-gen-docs.sh` OK; `check-offline-tests.sh` PASS (4 environment-exempt);
+canonical `gate-prefill-logits.sh` **0.000000 / 100.000 %**; coherence Qwen3.5-4B Q8_0 3-GPU tensor
+`111 chars sha=7e6229b260f6`; GPU journal clean.  Campaign records: `TODO.md` #495 retired; `INVARIANTS.md` r663;
+`patches/README.md` 261227.009; `MANIFESTS.md` gate 90; `scripts/README.md`; `DIAGNOSTIC.md` §46;
+`ENVIRONMENT.md` §6/§37; `HIGH-SPEED.md`; `BUILDING.md`; `CONTAINERS.md`; `benchmarks/2026-12-27-mixed-ar-q8-wire.md`.
+
 ## 261227.008 (r662) -- release actions: release v20-9c6a37dab-r662 tagged/pushed, fork rdna-boosts confirmed; container publish owed
 
 **Release actions.**  Integration commit `a63d39834aa7a3dad545c347199c2fa889f00764` on `main` tagged

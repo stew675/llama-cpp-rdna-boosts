@@ -26,7 +26,7 @@
 // It is WIP tooling: not in `patches/`, not a release gate, and it changes nothing.  It is also the only instrument
 // that can grade this class on a one-card-per-architecture box.
 //
-// USAGE: HIP_VISIBLE_DEVICES=0,1 ./module-bytes <path/to/libggml-multi-ar.so> [--ne N ...]
+// USAGE: HIP_VISIBLE_DEVICES=0,1 ./module-bytes <path/to/libggml-multi-ar.so> [--ne N ...] [--wire bf16|q8]
 //   exit 0 = every size passed both checks; 1 = a check failed; 2 = the probe could not run (module refused the
 //   rank set, no device, ...) -- the last is a SKIP in the runner, never a PASS.
 
@@ -35,9 +35,9 @@
 #include <hip/hip_runtime.h>
 
 #include <cmath>
+#include <cstring>
 #include <cstdio>
 #include <cstdint>
-#include <cstring>
 #include <string>
 #include <vector>
 
@@ -81,6 +81,74 @@ static float expect_sum_first  (float a, float b) { return bf16(a + b); }
 // is for.
 static float expect_stage_no_round(float a, float b) { return bf16(a) + bf16(b); }
 
+// The q8ce wire's exact CPU model (GGML_CUDA_ALLREDUCE=q8ce, TODO #495).  It mirrors the q8_0/Hadamard kernels in
+// `ggml/src/ggml-cuda/allreduce-q8.cuh`: a normalized 32-point Hadamard transform, one fp16-scaled q8_0 block per
+// rank, then dequantize both ranks, sum in fp32 and inverse-Hadamard.  The probe is compiled with
+// `-ffp-contract=off` so every float operation matches the device's unfused arithmetic.
+static void q8_fwht32(float v[32]) {
+    for (int m = 1; m < 32; m <<= 1) {
+        float old[32];
+        std::memcpy(old, v, sizeof(old));
+        for (int l = 0; l < 32; ++l) {
+            const float o = old[l ^ m];
+            v[l] = (l & m) ? (o - old[l]) : (old[l] + o);
+        }
+    }
+    for (int l = 0; l < 32; ++l) {
+        v[l] *= 0.17677669529663687f;
+    }
+}
+
+static uint16_t f32_to_f16_bits(float f) {
+    const _Float16 h = (_Float16) f;
+    uint16_t u = 0;
+    std::memcpy(&u, &h, sizeof(u));
+    return u;
+}
+
+static float f16_bits_to_f32(uint16_t u) {
+    _Float16 h;
+    std::memcpy(&h, &u, sizeof(u));
+    return (float) h;
+}
+
+static void q8_quant_block(const float in[32], int8_t qs[32], float & d_out) {
+    float v[32];
+    std::memcpy(v, in, sizeof(v));
+    q8_fwht32(v);
+    float amax = 0.0f;
+    for (int l = 0; l < 32; ++l) {
+        amax = std::fmax(amax, std::fabs(v[l]));
+    }
+    const uint16_t dh = f32_to_f16_bits(amax / 127.0f);
+    const float d = f16_bits_to_f32(dh);
+    for (int l = 0; l < 32; ++l) {
+        if (d > 0.0f) {
+            int q = (int) std::nearbyint(v[l] / d);
+            q = q > 127 ? 127 : (q < -127 ? -127 : q);
+            qs[l] = (int8_t) q;
+        } else {
+            qs[l] = 0;
+        }
+    }
+    d_out = d;
+}
+
+static void expect_q8_single_block(const float a[32], const float b[32], float out[32]) {
+    int8_t qa[32], qb[32];
+    float da = 0.0f, db = 0.0f;
+    q8_quant_block(a, qa, da);
+    q8_quant_block(b, qb, db);
+    float s[32];
+    for (int l = 0; l < 32; ++l) {
+        const float va = da * (float) qa[l];
+        const float vb = db * (float) qb[l];
+        s[l] = va + vb;
+    }
+    q8_fwht32(s);
+    std::memcpy(out, s, sizeof(s));
+}
+
 struct devs_t {
     int ord[2];
     std::string names[2];
@@ -111,10 +179,18 @@ int main(int argc, char ** argv) {
         return 2;
     }
     const char * lib_path = argv[1];
+    bool wire_q8 = false;
     std::vector<int64_t> sizes;
     for (int i = 2; i < argc; ++i) {
         if (std::strcmp(argv[i], "--ne") == 0 && i + 1 < argc) {
             sizes.push_back(std::atoll(argv[++i]));
+        } else if (std::strcmp(argv[i], "--wire") == 0 && i + 1 < argc) {
+            const char * w = argv[++i];
+            wire_q8 = std::strcmp(w, "q8") == 0 || std::strcmp(w, "q8ce") == 0;
+            if (!wire_q8 && std::strcmp(w, "bf16") != 0) {
+                fprintf(stderr, "unknown --wire %s (bf16|q8)\n", w);
+                return 1;
+            }
         }
     }
     if (sizes.empty()) {
@@ -144,7 +220,8 @@ int main(int argc, char ** argv) {
     auto allreduce   = (ggml_multi_ar_allreduce_fn)   dlsym(lib, "ggml_multi_ar_allreduce");
     auto free_fn     = (ggml_multi_ar_free_fn)        dlsym(lib, "ggml_multi_ar_free");
     auto arches_fn   = (ggml_multi_ar_arches_fn)      dlsym(lib, "ggml_multi_ar_arches");
-    if (!abi_version || !init || !allreduce || !free_fn) {
+    auto set_wire_fn = (ggml_multi_ar_set_wire_fn)    dlsym(lib, "ggml_multi_ar_set_wire");
+    if (!abi_version || !init || !allreduce || !free_fn || !set_wire_fn) {
         fprintf(stderr, "%s does not export the collective ABI\n", lib_path);
         return 1;
     }
@@ -161,6 +238,13 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "the module refused this rank set (2 ranks) -- SKIP, not a pass\n");
         return 2;
     }
+    if (!set_wire_fn(handle, wire_q8 ? GGML_MULTI_AR_WIRE_Q8 : GGML_MULTI_AR_WIRE_BF16)) {
+        fprintf(stderr, "the module refused the %s wire -- SKIP\n", wire_q8 ? "q8" : "bf16");
+        free_fn(handle);
+        dlclose(lib);
+        return 2;
+    }
+    std::printf("wire: %s\n", wire_q8 ? "q8 (single-exchange where the copy engine applies)" : "bf16");
 
     int failed = 0;
     for (int64_t ne : sizes) {
@@ -213,50 +297,90 @@ int main(int argc, char ** argv) {
             }
             continue;
         }
+        // The module leaves its collectives queued on its own streams; drain each device before reading the
+        // result back, or the host copy races the kernel (measured: a 4 MB q8 arm returned its input partial on
+        // the blocks the kernel had not reached yet).
+        for (int i = 0; i < 2; ++i) {
+            HIP_CHECK(hipSetDevice(d.ord[i]));
+            HIP_CHECK(hipDeviceSynchronize());
+        }
         for (int i = 0; i < 2; ++i) {
             HIP_CHECK(hipSetDevice(d.ord[i]));
             HIP_CHECK(hipMemcpy(h_b[i], g_a[i], bytes, hipMemcpyDeviceToHost));
             HIP_CHECK(hipDeviceSynchronize());
         }
         {
-            size_t bad_ranks = 0, bad_expect = 0, stage_first = 0, sum_first = 0, stage_no_round = 0;
+            const size_t copy_threshold = 1024 * 1024;
+            const bool q8_arm = wire_q8 && (size_t) ne * sizeof(float) >= copy_threshold && (ne % 32) == 0;
+            size_t bad_ranks = 0, bad_expect = 0, stage_first = 0, sum_first = 0, stage_no_round = 0, q8_match = 0;
             float worst = 0.0f;
-            for (int64_t k = 0; k < ne; ++k) {
-                const float r0 = ((float *) h_b[0])[k];
-                const float r1 = ((float *) h_b[1])[k];
-                if (memcmp(&r0, &r1, sizeof(float)) != 0) {
-                    bad_ranks++;
+            if (q8_arm) {
+                std::vector<float> expect((size_t) ne);
+                for (int64_t b = 0; b < ne / 32; ++b) {
+                    expect_q8_single_block(((const float *) h_a[0]) + b * 32,
+                                           ((const float *) h_a[1]) + b * 32, expect.data() + b * 32);
                 }
-                const float a = ((float *) h_a[0])[k];
-                const float b = ((float *) h_a[1])[k];
-                const float w1 = expect_stage_first(a, b);
-                const float w2 = expect_sum_first(a, b);
-                const float w3 = expect_stage_no_round(a, b);
-                if (memcmp(&w1, &r0, sizeof(float)) == 0) {
-                    stage_first++;
-                } else if (memcmp(&w2, &r0, sizeof(float)) == 0) {
-                    sum_first++;
-                } else if (memcmp(&w3, &r0, sizeof(float)) == 0) {
-                    stage_no_round++;
-                } else {
-                    bad_expect++;
-                    const float e = std::fabs(w1 - r0);
-                    if (e > worst) {
-                        worst = e;
+                for (int64_t k = 0; k < ne; ++k) {
+                    const float r0 = ((float *) h_b[0])[k];
+                    const float r1 = ((float *) h_b[1])[k];
+                    if (std::memcmp(&r0, &r1, sizeof(float)) != 0) {
+                        bad_ranks++;
                     }
-                    if (bad_expect <= 4) {
-                        std::printf("    mismatched element %lld: a=%.9g b=%.9g -> got %.9g (stage-then-sum %.9g,"
-                                    " sum-then-round %.9g, exact fp32 sum %.9g)\n", (long long) k, (double) a,
-                                    (double) b, (double) r0, (double) w1, (double) w2, (double) (a + b));
+                    if (std::memcmp(&expect[(size_t) k], &r0, sizeof(float)) == 0) {
+                        q8_match++;
+                    } else {
+                        bad_expect++;
+                        const float e = std::fabs(expect[(size_t) k] - r0);
+                        if (e > worst) {
+                            worst = e;
+                        }
+                        if (bad_expect <= 4) {
+                            std::printf("    q8 mismatched element %lld: got %.9g expected %.9g\n",
+                                        (long long) k, (double) r0, (double) expect[(size_t) k]);
+                        }
                     }
                 }
+                std::printf("ne=%lld (q8 single-exchange arm): ranks-identical differing=%zu; vs exact q8 expectation:"
+                            " matched %zu, neither %zu (worst |err| %.3e)\n", (long long) ne, bad_ranks,
+                            q8_match, bad_expect, (double) worst);
+            } else {
+                for (int64_t k = 0; k < ne; ++k) {
+                    const float r0 = ((float *) h_b[0])[k];
+                    const float r1 = ((float *) h_b[1])[k];
+                    if (memcmp(&r0, &r1, sizeof(float)) != 0) {
+                        bad_ranks++;
+                    }
+                    const float a = ((float *) h_a[0])[k];
+                    const float b = ((float *) h_a[1])[k];
+                    const float w1 = expect_stage_first(a, b);
+                    const float w2 = expect_sum_first(a, b);
+                    const float w3 = expect_stage_no_round(a, b);
+                    if (memcmp(&w1, &r0, sizeof(float)) == 0) {
+                        stage_first++;
+                    } else if (memcmp(&w2, &r0, sizeof(float)) == 0) {
+                        sum_first++;
+                    } else if (memcmp(&w3, &r0, sizeof(float)) == 0) {
+                        stage_no_round++;
+                    } else {
+                        bad_expect++;
+                        const float e = std::fabs(w1 - r0);
+                        if (e > worst) {
+                            worst = e;
+                        }
+                        if (bad_expect <= 4) {
+                            std::printf("    mismatched element %lld: a=%.9g b=%.9g -> got %.9g (stage-then-sum %.9g,"
+                                        " sum-then-round %.9g, exact fp32 sum %.9g)\n", (long long) k, (double) a,
+                                        (double) b, (double) r0, (double) w1, (double) w2, (double) (a + b));
+                        }
+                    }
+                }
+                const char * form = (size_t) ne * sizeof(float) >= (size_t) 1024 * 1024 ? "single-exchange"
+                                                                                        : "pipeline/peer-pulled";
+                std::printf("ne=%lld (%s arm): ranks-identical differing=%zu; vs an exact expectation: stage-then-sum %zu,"
+                            " sum-then-round %zu, stage-no-round %zu, neither %zu (worst |err| vs stage-then-sum %.3e)\n",
+                            (long long) ne, form, bad_ranks, stage_first, sum_first, stage_no_round, bad_expect,
+                            (double) worst);
             }
-            const char * form = (size_t) ne * sizeof(float) >= (size_t) 1024 * 1024 ? "single-exchange"
-                                                                                    : "pipeline/peer-pulled";
-            std::printf("ne=%lld (%s arm): ranks-identical differing=%zu; vs an exact expectation: stage-then-sum %zu,"
-                        " sum-then-round %zu, stage-no-round %zu, neither %zu (worst |err| vs stage-then-sum %.3e)\n",
-                        (long long) ne, form, bad_ranks, stage_first, sum_first, stage_no_round, bad_expect,
-                        (double) worst);
             if (bad_ranks != 0 || bad_expect != 0) {
                 failed = 1;
             }
