@@ -1,4 +1,4 @@
-From 76e8c15f41e68b3ac549abb982fbd491e7e3f863 Mon Sep 17 00:00:00 2001
+From 2e564a1162864975785339ea9405ab655605ef2e Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:48 -0600
 Subject: [PATCH 07/20] rdna-boosts: block 0007: the small kernels: norm,
@@ -68,6 +68,16 @@ GGML_CUDA_RDNA_FEW_WAVES=0 restores the default-occupancy kernels and GGML_CUDA_
 censuses the selection.
 
 r640 (contributor PR #644, register @Radu0120): RDNA3_0 verify-step matmul savings. (1) One wide few-row WMMA launch for neighbouring dense MUL_MATs reading the same src1 at 9..16 columns (`ggml_cuda_mul_mat_q_few_multi_supported` / `ggml_cuda_mul_mat_q_few_multi` in mmq-few.cu, hooked from block 0011's try-fuse): src1 is quantized once and every row is computed as in the separate launches, bit-identical; `GGML_CUDA_MMQ_FEW_MULTI=0` (also off with `GGML_CUDA_RDNA_FEW_WAVES=0`) and the `rdna-few-waves: mmq_few_multi` census under `GGML_CUDA_RDNA_FEW_WAVES_LOG=1`. (2) Q4_K MMVQ at 7 and 8 columns on large RDNA3_0 matrices repacks the activation once per graph into `block_q8_1x2_half` records (2x16 values, scales and scale-times-sum, cache `layout=1`) and runs one 1-warp 4-rows-per-block ksplit kernel; same operations in the same order, bit-identical; `GGML_CUDA_MMVQ_X2_HALF=0` (also off with `GGML_CUDA_RDNA_FEW_WAVES=0`) and the `mmvq_q4k_x2_half` census. `tests/test-backend-ops/gemm.cpp` gains 11 large-matrix Q4_K cases.
+
+r661 (contributor PR #667, register @briansp2020): the few-row WMMA Q4_K/Q5_K scale multiply uses
+ggml_cuda_mul_small (signed 24-bit __mul24 on HIP) instead of a 32-bit multiply: 32 int8 products of at
+most 31 stay below 2^17 (magnitude <= 126,976) and the unpacked 6-bit block scale below 2^6 (<= 63), so the
+product magnitude stays below 2^23 and the multiply is exact.  Bit-identical: the 9..16-column Q4_K/Q5_K
+outputs hash-equal across stock and patched builds on gfx1201/gfx1100/gfx1151 and a reaching 16-column
+prefill-logit point reads 0.000000 / 100.000 %.  test-backend-ops perf at 79872x6656, 9/12/16 columns:
+gfx1201 Q4_K -5.5..-6.0 %, Q5_K -3.9..-4.3 %; gfx1100 Q4_K -3.8..-4.1 %, Q5_K -1.6..-1.9 %; gfx1151 flat
+(memory-bound); <=8 columns unchanged; no regression on any validated arch.  No new env var, CLI option,
+define or block.
 ---
  common/common.h                               |    5 +-
  ggml/include/ggml-ext.h                       |    1 +
@@ -107,7 +117,7 @@ r640 (contributor PR #644, register @Radu0120): RDNA3_0 verify-step matmul savin
  ggml/src/ggml-cuda/hc-mix.cuh                 |    1 +
  ggml/src/ggml-cuda/kv-pool.cu                 |    6 +
  ggml/src/ggml-cuda/mmb.cu                     |   18 +
- ggml/src/ggml-cuda/mmq-few.cu                 |  319 +++-
+ ggml/src/ggml-cuda/mmq-few.cu                 |  321 +++-
  ggml/src/ggml-cuda/mmq-few.cuh                |    5 +
  ggml/src/ggml-cuda/mmvf.cu                    |    6 +
  ggml/src/ggml-cuda/mmvq-ksplit-body.inc       |  385 +++++
@@ -158,7 +168,7 @@ r640 (contributor PR #644, register @Radu0120): RDNA3_0 verify-step matmul savin
  tests/test-fusion-gate-beta-multiseq.cpp      |    2 +
  tests/test-logits-width-probe.cpp             |  238 +++
  tests/test-recurrent-state-depth.cpp          |  316 ++++
- 89 files changed, 7248 insertions(+), 665 deletions(-)
+ 89 files changed, 7249 insertions(+), 666 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/gdn-norm-gate.cuh
  create mode 100644 ggml/src/ggml-cuda/mmvq-ksplit-body.inc
  create mode 100644 ggml/src/ggml-cuda/ssm-gate-beta-q8.cuh
@@ -3327,7 +3337,7 @@ index c552276c8..b22a2d8df 100644
          mmb_dq_iq4nl_bf16_kernel<<<(unsigned) ((n0 / 32 + 255) / 256), 256, 0, ctx.stream()>>>((const uint8_t *) w->src[0]->data, buf, n0 / 32);
          mmb_dq_iq4nl_bf16_kernel<<<(unsigned) ((n1 / 32 + 255) / 256), 256, 0, ctx.stream()>>>((const uint8_t *) w->src[1]->data, buf + n0, n1 / 32);
 diff --git a/ggml/src/ggml-cuda/mmq-few.cu b/ggml/src/ggml-cuda/mmq-few.cu
-index c13af5a26..2e0658b63 100644
+index c13af5a26..fb1245082 100644
 --- a/ggml/src/ggml-cuda/mmq-few.cu
 +++ b/ggml/src/ggml-cuda/mmq-few.cu
 @@ -3,6 +3,7 @@
@@ -3431,6 +3441,15 @@ index c13af5a26..2e0658b63 100644
      }
  #else
      GGML_UNUSED_VARS(x, y_ptr, y_scale, x_scale, dst, nunits, nrows_x, ncols_dst, stride_row_x, stride_col_dst,
+@@ -1156,7 +1146,7 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot_q45_K(const char * x
+             mmq_few_wmma(C, yf.qs[1], b + i0 + 4);
+ #pragma unroll
+             for (int v = 0; v < mmq_few_wmma_nv<half>(); ++v) {
+-                sum_d[v] += mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_DS4>(yf, v) * float(C.x[v]*ls);
++                sum_d[v] += mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_DS4>(yf, v) * float(ggml_cuda_mul_small(C.x[v], ls));
+                 sum_m[v] += m * mmq_few_wmma_get_sum(yf, v);
+             }
+         }
 @@ -1327,6 +1317,110 @@ static __global__ void mul_mat_q_few_wmma(
  #endif // defined(AMD_WMMA_AVAILABLE)
  }

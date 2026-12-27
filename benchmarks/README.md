@@ -24,6 +24,16 @@ gamut; the **v1** record (curl + `/completion`) is preserved for history.
 > clean-apply build; depth-16384 3-GPU hybrid 38.71 t/s unpinned) and the
 > benchy depth-16384 protocol in `wip/HANDOFF.md`.
 
+## 2026-12-27 — PR #667 few-row WMMA Q4_K/Q5_K scale multiply uses `ggml_cuda_mul_small` (r661)
+
+**`WORKLOG.md` 261227.005** + [`2026-12-27-pr667-few-row-wmma-mul24.md`](2026-12-27-pr667-few-row-wmma-mul24.md) —
+the 9..16-column few-row WMMA Q4_K/Q5_K scale multiply uses the 24-bit `ggml_cuda_mul_small` helper (exact:
+accumulator < 2^17, 6-bit scale < 2^6, product < 2^23), bit-identical; direct GPU output hashes equal across
+gfx1201/gfx1100/gfx1151, reaching ub16 prefill-logit 0.000000 / 100.000 %, canonical -0.000000 / 100.000 %.
+Per-launch `test-backend-ops perf` 79872x6656 at 9/12/16 columns: gfx1201 Q4_K -5.5..-6.0 % / Q5_K
+-3.9..-4.3 %; gfx1100 Q4_K -3.8..-4.1 % / Q5_K -1.6..-1.9 %; gfx1151 flat; n=8 unchanged.  Gates 80/85 PASS on
+all three arches; full `MUL_MAT` 3796/3796; coherence unchanged.
+
 ## 2026-12-27 — PR #666 restored prompts stay in the prompt cache (r660)
 
 **`WORKLOG.md` 261227.003** + [`2026-12-27-pr666-prompt-cache-keep.md`](2026-12-27-pr666-prompt-cache-keep.md) —

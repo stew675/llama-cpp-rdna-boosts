@@ -1,3 +1,12 @@
+> **ARCHIVED (2026-12-27, r661): PR #667 few-row WMMA Q4_K/Q5_K scale multiply landed in block `0007`** --
+> contributor PR #667 (`@briansp2020` `register`) was merged into `main` (`faa9c55e`) for the formal
+> merged-PR acknowledgement, then folded into existing block `0007` in `v20-9c6a37dab-r661` (tree
+> `d43af4a86194377214d2a031c43d3793df15eb6e`, derived tip `c0df3ced6`): `mmq_few_wmma_vec_dot_q45_K` uses
+> `ggml_cuda_mul_small(C.x[v], ls)` (signed 24-bit `__mul24` on HIP, exact and bit-identical) instead of a plain
+> 32-bit scale multiply.  The submission dir is preserved (no stub) under
+> `archive/work/pr-667-few-row-wmma-mul24-r657/`; record `WORKLOG.md` 261227.005, `INVARIANTS.md` r661,
+> `patches/README.md` 261227.005, `CONTRIBUTORS.md` PR #667, `benchmarks/2026-12-27-pr667-few-row-wmma-mul24.md`.
+
 > **ARCHIVED (2026-12-27, r660): PR #666 restored-prompt prompt-cache keep landed in block `0016`** --
 > contributor PR #666 (`@briansp2020` `register`) was merged into `main` (`4fd34f19`) for the formal
 > merged-PR acknowledgement, then folded into existing block `0016` in `v20-9c6a37dab-r660` (tree

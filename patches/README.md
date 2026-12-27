@@ -53,6 +53,46 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261227.005 amendment (r661, contributor PR #667, register @briansp2020): few-row WMMA Q4_K/Q5_K scale multiply uses `ggml_cuda_mul_small` (`0007`)
+
+**What it carries.**  `mmq_few_wmma_vec_dot_q45_K()` in `ggml/src/ggml-cuda/mmq-few.cu` (block `0007`) scaled the
+int32 WMMA accumulator `C.x[v]` by the 6-bit block scale `ls` with a plain 32-bit multiply (`float(C.x[v]*ls)`),
+which emits the quarter-rate `v_mul_lo_u32` on AMD.  It now calls `ggml_cuda_mul_small(C.x[v], ls)` (signed 24-bit
+`__mul24` on HIP, plain multiply on NVIDIA), already used by the MMVQ dot products.  The operands stay inside the
+24-bit range: 32 int8 products of at most 31 have magnitude <= 126,976 (< 2^17) and the unpacked 6-bit scale is
+<= 63 (< 2^6), so the product magnitude is < 2^23 and the multiply is exact.  **Bit-identical:** direct hashes of
+the GPU `MUL_MAT` output at 9 and 16 columns (Q4_K/Q5_K, `LLAMA_TEST_SEED=12345`) match stock and patched builds on
+gfx1201/gfx1100/gfx1151, and the reaching 16-column prefill-logit point on Glimmer Q4_K_XL (`--ctx 64 --chunks 4
+--ub 16`, pin `ROCBLAS_USE_HIPBLASLT=0`) reads **0.000000 / 100.000 %** against a base recorded from the
+pre-change build (base PPL 10.5448).
+
+**Measurements.**  `test-backend-ops perf` at 79872x6656, 9/12/16 columns, single launch, stock -> patched:
+gfx1201 Q4_K 558.9/581.4/589.7 -> 527.3/549.3/554.4 us (-5.7 / -5.5 / -6.0 %), Q5_K 647.7/669.7/674.1 ->
+622.5/640.7/644.8 us (-3.9 / -4.3 / -4.3 %); gfx1100 (`fingon`, ROCm 10.2) Q4_K 426.9/436.9/443.9 ->
+410.2/419.2/427.1 us (-3.9 / -4.1 / -3.8 %), Q5_K 495.5/505.3/514.4 -> 487.6/495.8/505.1 us (-1.6 / -1.9 /
+-1.8 %); gfx1151 (`halo`) flat (Q4_K -0.2..-0.3 %, Q5_K >8 columns is not on the WMMA path there) and <=8
+columns unchanged on every arch.  The contributor's 7900 XTX ROCm 10.1 numbers were -7 % Q4_K / -4..-5 % Q5_K;
+the direction reproduces on ROCm 10.2 with a smaller delta on gfx1100 there.  Whole-model `llama-bench
+-p 9,12,16 -n 0` on Glimmer gfx1201 is noisy but directionally positive (see the benchmark record); the
+single-launch measurement is the claim.
+
+**Placement.**  Block `0007` only (`mmq-few.cu`, the layer that owns the few-row WMMA code).  No block added,
+renumbered or retired; no new env var, CLI option, `#define`, namespace header or numeric knob; closure stays 17
+within ratchet 32, block syntax 73 within 76, rung reconciliation 0 unexplained.  `scripts/numeric-defaults.tsv`
+row `r661-few-row-wmma-mul24` (exact, `--record`, 0.000000 / 100.000 %, base PPL 10.5448); `CONTRIBUTORS.md`
+PR #667 row (`register`); submission archived under `archive/work/pr-667-few-row-wmma-mul24-r657/`.
+
+**Evidence (tree `d43af4a86194377214d2a031c43d3793df15eb6e`, derived tip `c0df3ced6`, release
+`v20-9c6a37dab-r661`).**  `scripts/validate-set.sh` PASS; whole-set `all` build rc 0 at tree `d43af4a8` on
+gfx1201, gfx1100 (`fingon`) and gfx1151 (`halo`); gates 80 and 85 PASS on all three (DFlash W=16 greedy text
+`9c7d38614880` identical, width probe arm hashes identical, op matrices on/off, GPU journal clean); canonical
+`gate-prefill-logits.sh` **-0.000000 / 100.000 %** (NemoChonk MXFP4 2-device tensor q8_0 `--ctx 512 --chunks 2
+--ub 2048`, pinned); reaching ub16 point **0.000000 / 100.000 %** (base PPL 10.5448); coherence Qwen3.5-4B Q8_0
+`111 chars sha=7e6229b260f6` (1 GPU and 3-GPU tensor), gfx1100 9B `116 chars sha=0fcee4c7c9cb`, gfx1151 4B
+`111 chars sha=7e6229b260f6`; `check-gen-docs.sh`, `check-shlib-symbols.sh` 16/16, `check-offline-tests.sh`
+(4 environment-exempt), Windows/system-header/macro-brace/tree-hygiene checks, `build-containers.sh --check-module`
+(11 arches) and `gate-optional-build.sh` SKIP PASS; full `MUL_MAT` 3796/3796 on gfx1201 and gfx1100 (`fingon`).
+
 ### 261227.003 amendment (r660, contributor PR #666, register @briansp2020): a restored prompt stays in the prompt cache while its slot runs (`0016`)
 
 **What it carries.**  `server_prompt_cache::load()` moved the matching entry out of the cache (`prompt = std::move(it_best->prompt)` + `states.erase` + `recycle` of its state buffers).  A second request on the same conversation arriving while the first request's slot still ran therefore found nothing and re-processed the whole prompt (the contributor's agent log: 148,690 tokens / 412 s; their 7900 XTX Muse-Glimmer-1.5-30B measurement: second request 56,676 tokens / 47.8 s -> 23 tokens / 0.6 s).  With the change `load()` hands the slot `it_best->prompt.clone()` and splices the entry to the front of `states` (the first to be evicted), keeping its state buffers in the cache and counted against `--cache-ram`; the next save of the slot removes the entry when contained (`alloc()` recycles its buffers).  Default **on**; `LLAMA_SERVER_CACHE_KEEP=0` restores consume-on-restore.  The `-lv 4` restore line names the kept form (`(entry kept)`), and `take()` logs `prompt cache spare buffer reused` so `gate-cache-ram.sh` can prove the reuse pool ran even when keep (default on) leaves recycle and `take()` inside one save.  `tools/server/tests/unit/test_kv_keep_only_active.py` gains `test_restored_prompt_serves_second_request` (`keep=1` restores the second request, `keep=0` reads all 400 prompt tokens).  No new block, CLI option, `#define`, arithmetic change or numeric register row.  Gate **62** `scripts/gate-cache-ram.sh` gains `keep` / `keepoff` arms; `scripts/gate-server-text-reuse.sh`'s multi-slot isolation assertion accepts a shared prompt-cache restore on the pinned slot (the old "must read the full canonical prompt" assumed the entry was consumed by the first request; the text-reuse splice itself is still rejected by `prompt_n > tail + 2`).
