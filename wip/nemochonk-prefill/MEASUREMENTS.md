@@ -2563,3 +2563,127 @@ jobs in parallel), the campaign anchors/oracles to honour, and the negative less
 native FP4 tensor core on gfx1201, do not copy Caldera's gfx1201 scalar MXFP4 prompt fallback or its
 different-pack benchmark numbers).  No `MEASUREMENTS.md` timing table exists for these leads yet; future
 sessions should add the measured section here after each arm.
+
+## 27. Pure MXFP4 pack baseline and decode kernel profiles (2026-12-27)
+
+The maintainer downloaded a second NemoChonk pack at
+`/llm/models/NemoChonk/Nano-95B-A7B-Preview/MXFP4/` for the expanded prefill+decode campaign.  This section
+establishes its identity, its 8K anchors, a decode baseline and the first decode/verify kernel profiles.  No
+code changed, `patches/` untouched, delivery tree still `c0df3ced6` (r661) in `~/llama.cpp` `build-rocm`.
+
+### 27.1 Model identity and difference from Q8_K_XL
+
+- Main: `NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` (single file, 53,382,640,032 B; `llama-bench` reports
+  49.70 GiB), sha256 `ddd9c24d20d8d7b0d7c0a0f20a57f547eb09296ad45817645e0c3a2baa1d6347`.
+- MTP draft: `mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` (3,530,462,432 B), sha256
+  `36ce093d088dd22895b633231b15a126de621ebe18b4b9d68d5d222734b51b19`.
+- 1048 tensors, `general.file_type = 38` (MXFP4 MoE), architecture `nemochonk`, 512 experts / top-10.
+- Tensor types: **56 MXFP4** (the 28 routed `ffn_{up,down}_exps` pairs), **394 Q8_0**, **80 BF16**
+  (`hc_*_mix`), **518 F32**.  So this is not all-MXFP4: the routed experts are MXFP4 (same role as in
+  Q8_K_XL), while **dense trunk matrices are Q8_0** where Q8_K_XL has 394 BF16 (+ 598 F32).  The MTP draft
+  head adds block 40's `ffn_{up,down}_exps` MXFP4 pair.
+- The `MXFP4/runme` file's comment header is a stale Qwen3.8-Flash-Next template, but its command is the
+  NemoChonk MXFP4 server shape: `--load-mode dio --no-kv-unified --ctx-size 262144 --batch-size 8192
+  --ubatch-size 8192 --cache-type-k q8_0 --cache-type-v q8_0 -ncmoe 40 -lme mirror`, draft-mtp
+  `--spec-draft-n-max 3`, `--threads 15 --cpu-range 1-15 --cpu-strict 1`.
+
+### 27.2 Baseline on the MXFP4 pack (shipping defaults, idle box, one GPU job at a time)
+
+Commands ran in `~/llama.cpp`, `HIP_VISIBLE_DEVICES=0`, `timeout` on every arm.  Logs are
+`wip/nemochonk-prefill/results/baseline-mxfp4-*`.
+
+**Plain decode (llama-bench, production default, warmup + 2 measured reps):**
+
+```bash
+HIP_VISIBLE_DEVICES=0 timeout 1200 ./build-rocm/bin/llama-bench \
+  -m /llm/models/NemoChonk/Nano-95B-A7B-Preview/MXFP4/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+  -p 0 -n 128 -b 8192 -ub 512,8192 -ngl 99 -ncmoe 40 --host-experts pinned \
+  -fa on -ctk q8_0 -ctv q8_0 -lm dio -r 2 -o md
+```
+
+| arm | t/s |
+|---|---:|
+| `tg128`, `-ub 512` | 63.73 ± 3.56 |
+| `tg128`, `-ub 8192` | 68.75 ± 0.64 |
+
+**8K prompt anchors** (`-f prompts/prompt-8192.txt -n 20 --seed 42 --temp 0 --single-turn
+--no-display-prompt -ngl 99 -ncmoe 40 --host-experts pinned -fa on -ctk q8_0 -ctv q8_0 -b 8192 -ub 8192
+-c 16384 -lm dio`, plus `-md <mtp MXFP4> --spec-type draft-mtp --spec-draft-n-max 3 --spec-draft-p-min 0.05`
+for MTP):
+
+| arm | text | prompt t/s | generation t/s (n=20) |
+|---|---|---:|---:|
+| plain, pinned (`MOE_EXPERT_HEATMAP=load ROCBLAS_USE_HIPBLASLT=0`) | `110 chars sha=c9756d944848` | 3137.2 | 50.9 |
+| plain, production default | `110 chars sha=c9756d944848` | 2920.8 | 50.8 |
+| MTP-3, pinned | `110 chars sha=c9756d944848` | 2967.4 | 68.8 |
+
+The Q8_K_XL pinned anchor `77e8cc853f26` does not apply to this pack (the dense weights are Q8_0, so the
+pinned BF16 exact-order path is absent); this pack's 8K anchor is `c9756d944848` in both pinned and default
+arms, and MTP-3 preserves it.  Short-prompt decode (`-p "Write three short sentences about the ocean."`,
+`-n 128 -c 4096 -b 4096 -ub 4096`, production default): plain **61.7 t/s**, MTP-3 **81.7 t/s** (+32.4 %).
+
+**Census** (`-f prompt-8192.txt -n 4 -lv 4`, same flags, `MOE_CPU_MISS_POOL=auto` plus the campaign census
+env vars, log `baseline-mxfp4-census-8k-lv4.log`):
+- host experts `PINNED -> the whole host expert set`: 45696.0 of 45696.0 MiB (56/56 tensors);
+- expert cache auto arena 21687.8 MiB (47.5 % residency), settled `GPU arena_resident 22545.2 MiB`;
+  expert access hits 8679 / fills 5141 (hit 62.80 %, fill 37.20 %); H2D fills 8193.5 MiB; 15 of 56 prefill
+  fills declined/stood down and served by scheduler upload;
+- **no `moe_cpu_pool` arm line**: `MOE_CPU_MISS_POOL=auto` did not arm because `GGML_TYPE_MXFP4` is not in
+  `moe_cpu_pool_qtype_from_ggml()` (FP4-L1 baseline confirmed);
+- promoted-path censuses fired normally (e.g. `NEMOCHONK_MXFP4_EXPERT_CENSUS ... path=exact_int8_wmma
+  calls=56 tokens=458528 experts=28672 avg_rows_per_expert=159.92`, derived sparse FA `derived=1`, filtered
+  indexer `cand_max=4298`).
+
+**Measurement gotchas learned here:** `llama-bench -r 1` has no warmup pass and reads a cold ~30 t/s first
+pass on this model; a multi-value arm (`-ncmoe 32,36,38,40` in one invocation) left the later arms at ~30 t/s
+while the same arm run alone read 60.6-62.2 t/s.  Use **one fresh process per timing arm**, `-r >= 2`, pin
+`MOE_EXPERT_HEATMAP=load`, and expect ±5 t/s fresh-process noise on this host-expert shape.
+
+### 27.3 Decode and MTP-verify kernel profiles (rocprofv3, relative shares)
+
+Traces are under `~/.cache/rdna-boosts/nemochonk-prefill/profiles/` (ROCm 10.2, `--kernel-trace
+--output-format csv`).  Profiler runs are slower in wall time than untraced ones; use the kernel-time shares,
+not the profiled t/s.
+
+**Plain decode** (`profiles/mxfp4-decode-baseline-ub8192/`, `llama-bench -p 0 -n 64 -ub 8192 ... -r 1`;
+total kernel 812.9 ms, profiled `tg64` 51.34 t/s):
+
+| kernel | ms | % |
+|---|---:|---:|
+| `mul_mat_vec_q_ksplit<Q8_0, ...>` dense family (all variants) | 510.3 | **62.7** |
+| `mul_mat_vec_q_moe<MXFP4, 2, false>` (routed up) | 59.0 | 7.3 |
+| `mul_mat_vec_q_moe<MXFP4, 4, true>` (routed down + reduction) | 55.2 | 6.8 |
+| `__amd_rocclr_fillBufferUnAligned` | 38.1 | 4.7 |
+| `mul_mat_vec_f<float>` | 26.1 | 3.2 |
+| `hc_read_rms_norm_q8_1_f32<1024>` | 19.6 | 2.4 |
+| `__amd_rocclr_copyBuffer` | 14.5 | 1.8 |
+| `topk_moe_cuda<512,...>` | 13.3 | 1.6 |
+| `gated_delta_net_cuda<float,128,...>` | 11.5 | 1.4 |
+| everything else | 55.4 | 6.8 |
+
+**MTP-3 decode** (`profiles/mxfp4-mtp-decode-baseline/`, `llama-cli` with the MXFP4 draft head, short prompt,
+`-n 32`, draft-mtp n-max 3; total kernel 505.8 ms, profiled Generation 74.9 t/s):
+
+| kernel | ms | % |
+|---|---:|---:|
+| `moe_cache_gather_kernel` (host-expert gather) | 144.7 | **28.6** |
+| dense `mul_mat_vec_q_ksplit<Q8_0, ...>` (1/2/3/4-column verify widths, incl. the `32`-row `mmq` line) | 172.4 | **34.1** |
+| `mul_mat_vec_q_moe<MXFP4, 2, false>` + `<MXFP4, 4, true>` | 75.0 | 14.8 |
+| `mul_mat_q<MXFP4, 16, ...>` | 17.0 | 3.4 |
+| `__amd_rocclr_fillBufferUnAligned` | 33.2 | 6.6 |
+| `__amd_rocclr_copyBuffer` | 6.9 | 1.4 |
+| `gated_delta_net_cuda` | 6.3 | 1.2 |
+| `mul_mat_vec_f<float>` / `hc_read_rms_norm_q8_1` / `topk_moe` / rest | 50.3 | 9.9 |
+
+**Readings for the next step:**
+- Plain decode is **dense Q8_0 MMVQ dominated** (63 % of kernel time; ~5 GiB dense + 0.86 GiB Q8_0 output
+  head read per token), not routed MXFP4 (14 %).  The routed host-expert seam is mostly outside the kernel
+  trace (cache fills/gathers and PCIe gaps), so a plain-decode gain needs either a better dense-Q8_0/head
+  path or fewer host-expert misses; an MXFP4-only kernel change cannot move plain decode much.
+- At MTP verify width (4 tokens), **host-expert gather is the single largest kernel (28.6 %)**, dense
+  multi-token Q8_0 is 34.1 %, and routed MXFP4 is 18.2 % (14.8 % MMVQ + 3.4 % MMQ).  The existing
+  `mul_mat_vec_q_moe` still runs one warp per token (`block_dims(warp_size, ncols_dst)`), so every verify
+  column re-reads/decodes the same expert row; the dense `mul_mat_vec_q_ksplit` verify widths (2/3/4) are
+  likewise separate columns per token.  This puts FP4-L2 (weight-stationary multi-token, which should cover
+  **both** Q8_0 dense and MXFP4 routed verify widths) and FP4-L1 (MXFP4 in `MOE_CPU_MISS_POOL`, targeting
+  host misses/gather) ahead of a pure prefill-only kernel, with FP4-L3's grouped decode chain behind them.

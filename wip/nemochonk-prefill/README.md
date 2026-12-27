@@ -20,7 +20,17 @@ switches (`DIAGNOSTIC.md`/`ENVIRONMENT.md` §70, `scripts/numeric-defaults.tsv` 
 FP4/decode and host-expert leads (CPU-miss MXFP4, weight-stationary multi-token verify, decode-width grouped
 expert chain, opt-in FP8-WMMA prompt arm, NVFP4 planes/calibration, FP4 KV), with delivery file pointers,
 proposed changes and validation/oracle notes.  These are research notes, not measurements yet, and the campaign rules
-(including Rule 1, independent implementation) still apply.  The historical WIP backup patch directory and the spent promotion prompt
+(including Rule 1, independent implementation) still apply.
+
+**Decode baseline on the MXFP4 pack (§27, 2026-12-27):** the downloaded
+`/llm/models/NemoChonk/Nano-95B-A7B-Preview/MXFP4/` pack has MXFP4 routed experts (56 tensors) but a **Q8_0
+dense trunk** (394 Q8_0 + 80 BF16 + 518 F32), unlike Q8_K_XL's BF16 dense; its 8K pinned/default/MTP-3 text
+anchor is `110 chars sha=c9756d944848`.  Plain decode baseline is ~63.7 t/s (`-ub 512`) / ~68.8 t/s
+(`-ub 8192`) on `tg128`; short-prompt MTP-3 is 81.7 vs 61.7 t/s plain (+32 %).  `MOE_CPU_MISS_POOL=auto`
+currently does not arm on this model (MXFP4 unsupported by the pool).  Decode kernel profiles show plain
+decode is dominated by dense Q8_0 MMVQ (63 %), while MTP-3 is host-expert gather (28.6 %) + dense
+multi-token Q8_0 (34.1 %) + routed MXFP4 (18.2 %); details, commands, anchors and gotchas are in
+`MEASUREMENTS.md` §27.  The historical WIP backup patch directory and the spent promotion prompt
 were removed at release — nothing here is applied automatically and the promoted code lives in the delivery;
 the old WIP cuts are recoverable from git history at commits `5402d8124` / `24202254`.
 

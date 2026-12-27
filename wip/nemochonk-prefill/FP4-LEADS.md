@@ -1,8 +1,10 @@
 # FP4 and decode leads for NemoChonk (investigation notes, 2026-12-27)
 
-**Status:** research notes only. No measurements, no code changes, no delivery patches touched. This file
-records ideas worth trying from an external-engine investigation (Caldera's FP4 handling, including its
-`mistral5` NemoChonk path), translated into delivery-tree work items and oracles.
+**Status:** research notes only, with the first baseline measurements now in `MEASUREMENTS.md` §27 (2026-12-27:
+MXFP4-pack decode baseline, census confirming `MOE_CPU_MISS_POOL` does not arm on MXFP4, and plain/MTP decode
+kernel profiles). No code changes, no delivery patches touched. This file records ideas worth trying from an
+external-engine investigation (Caldera's FP4 handling, including its `mistral5` NemoChonk path), translated into
+delivery-tree work items and oracles.
 
 **Rule 1 still applies:** do not copy, vendor, adapt or diff-apply another engine's source code. The
 provenance pointers below are for the investigation record only; any implementation must be written
@@ -61,7 +63,10 @@ covered there.
 **Idea.** Compute a share of host-resident MXFP4 expert misses on the CPU from pinned RAM while the GPU
 computes VRAM-resident hits, removing those experts' PCIe/UVA traffic from the decode/verify critical path.
 This is the clearest fit for `-ncmoe 40 -lme mirror` on this box: 48 GB of MXFP4 experts in RAM, 32 GiB card,
-MTP verify width 4.
+MTP verify width 4.  Baseline confirmed in `MEASUREMENTS.md` §27.2: `MOE_CPU_MISS_POOL=auto` logs no arm line
+because `GGML_TYPE_MXFP4` is rejected by `moe_cpu_pool_qtype_from_ggml()`, and the MXFP4-pack 8K census read
+62.8 % hit / 37.2 % fill with a 47.5 % resident arena.  The MTP-3 profile (§27.3) puts `moe_cache_gather_kernel`
+at 28.6 % of kernel time, so this remains the top host-seam target.
 
 **External reference.** Caldera's `mistral5` host tier computes off-card experts on a CPU worker pool through
 a doorbell (`src/models/mistral5/experts.cpp`), with AVX2/AVX-VNNI/AVX-512 multi-token MXFP4 row kernels

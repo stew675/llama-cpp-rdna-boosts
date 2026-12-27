@@ -6,6 +6,24 @@ The directory name is historical: prefill is STEP 0-7 in `PLAN.md`, decode/FP4 a
 `MEASUREMENTS.md` before changing anything.  Do not use or reference any external engine source code; this is an
 independent implementation on the llama.cpp delivery tree.
 
+## 2026-12-27 addendum — MXFP4 pack + decode baseline (§27)
+
+- **Second model pack:** `/llm/models/NemoChonk/Nano-95B-A7B-Preview/MXFP4/` (`NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf`,
+  single file, sha256 `ddd9c24d...`; draft `mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf`, sha256 `36ce093d...`).
+  It has the same 56 MXFP4 routed-expert tensors, but **dense trunk matrices are Q8_0** (394 Q8_0, 80 BF16,
+  518 F32) where Q8_K_XL has BF16 dense.  Its 8K anchor is `110 chars sha=c9756d944848` in pinned, default
+  and MTP-3 arms; old Q8_K_XL pin `77e8cc853f26` does not apply.  Use `MXFP4/runme`'s server shape
+  (`-ncmoe 40 -lme mirror --load-mode dio --no-kv-unified --b/-ub 8192 --spec-type draft-mtp n-max 3`).
+- **Decode baseline (§27):** `llama-bench -p 0 -n 128` ~63.7 (`-ub 512`) / ~68.8 (`-ub 8192`) t/s; short-prompt
+  plain 61.7 vs MTP-3 81.7 t/s.  `MOE_CPU_MISS_POOL=auto` does not arm (MXFP4 unsupported).
+- **Decode profiles (§27):** plain decode = dense Q8_0 MMVQ 63 % of kernel time, routed MXFP4 14 %; MTP-3 =
+  `moe_cache_gather_kernel` 28.6 %, dense multi-token Q8_0 34.1 %, routed MXFP4 18.2 %.  Leads ranked by this:
+  FP4-L2 weight-stationary multi-token (cover Q8_0 dense as well as MXFP4), FP4-L1 MXFP4 CPU-miss pool,
+  FP4-L3 grouped decode chain.  Use one fresh process per timing arm, `-r >= 2`, pin `MOE_EXPERT_HEATMAP=load`.
+- Campaign directory doc pointers: `MEASUREMENTS.md` §27 has commands/tables; logs `results/baseline-mxfp4-*`;
+  traces `~/.cache/rdna-boosts/nemochonk-prefill/profiles/mxfp4-{decode,mtp-decode}-baseline*`.
+- `~/llama.cpp` is still on delivery branch `rdna-boosts` at `c0df3ced6` (r661) with `build-rocm` built there.
+
 ## Current state (2026-12-26, after r656 release)
 
 - **Delivery repo** (`~/llama-cpp-rdna-boosts`, branch `main` at **`f046b583`**, pushed): release
@@ -115,9 +133,9 @@ Profile: `~/.cache/rdna-boosts/nemochonk-prefill/profiles/32k-prod-step22-convfr
 1. `wip/nemochonk-prefill/README.md` — scope, model/box, rules, priority summary, current state.
 2. `wip/nemochonk-prefill/PLAN.md` — STEP 0–7 plan with oracles/exit criteria (remaining work = STEP 6
    leftovers + STEP 7).
-3. `wip/nemochonk-prefill/MEASUREMENTS.md` — §23-§24 are the promotion/release/cleanup records; §22 is the r655
-   full re-validation; §21 is STEP 6 bit 12; §§1-20 are the STEP 0-6 evidence; §26 points at the FP4/decode
-   investigation leads.
+3. `wip/nemochonk-prefill/MEASUREMENTS.md` — §27 is the MXFP4-pack decode baseline + profiles (2026-12-27);
+   §23-§24 are the promotion/release/cleanup records; §22 is the r655 full re-validation; §21 is STEP 6 bit 12;
+   §§1-20 are the STEP 0-6 evidence; §26 points at the FP4/decode investigation leads.
 4. `wip/nemochonk-prefill/FP4-LEADS.md` — FP4/decode and host-expert leads (`FP4-L1`..`FP4-L6`), with
    delivery file pointers, proposed measurement order, oracles and negative lessons (no measurements yet).
 5. `AGENTS.md` — delivery policy (WIP rules, default-on policy, report findings before delivery changes, no new
