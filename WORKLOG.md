@@ -16,6 +16,27 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261226.027 (r657) -- release actions: release v20-9c6a37dab-r657 tagged/pushed, fork rdna-boosts refreshed; container publish owed
+
+**Release actions.**  Integration commit `f0742fbae87458d35663009e00f22079a689f588` on `main` tagged annotated
+**`v20-9c6a37dab-r657`** (tag object `c72f6d16082bd966dc67ed3447c7e55ef698745e`) and pushed to `origin main` +
+tag.  `scripts/fork-refresh.sh --push --yes`: strict 21/21 apply at base `9c6a37dab`, tree
+`8a2ff8c941a86ca008bf43b49a8503e7f63ff2be` match, applied tip `ed9f71fc4` == `release.json.tip`; force-with-lease
+push to `git@github.com:stew675/llama.cpp.git` (`rdna-boosts` `73de104ef -> ed9f71fc4`);
+`gh api repos/stew675/llama.cpp/branches/rdna-boosts` confirms sha
+`ed9f71fc4c4b0b786463f072e811b7e5c8de9b2a` and tree `8a2ff8c941a86ca008bf43b49a8503e7f63ff2be`.  `~/llama.cpp`
+left clean on `rdna-boosts` at `ed9f71fc4` with `build-rocm` rebuilt at that tree (whole-set `all` rc 0).
+Gate evidence recorded in the ledger for tree `8a2ff8c9...`: `gate-prefill-logits` PASS (NemoChonk MXFP4
+2-device tensor `--kv q8_0 --ctx 512 --chunks 2 --ub 2048`, **-0.000000 / 100.000 %** vs the r656 base) and
+`gate-nemochonk-tensor-split` PASS (gate 74; hashes `7237543b6dda` / `7c30b7613866` / `d6b95785f1b4`).
+
+**Containers (owed).**  `scripts/build-containers.sh --verify-only` immediately after the tag reported
+`3 missing, 0 stale, 0 module-coverage, 0 unverifiable, 3/6 present` for `v20-9c6a37dab-r657` (present
+`full-rocm-10.2` / `rocm-10.2` / `latest` at old sha `96b93d179d72`; missing
+`full-rocm-10.2-v20-9c6a37dab-r657`, `rocm-10.2-v20-9c6a37dab-r657` and the module coverage of the
+release-tagged full image); the off-host `radiance` worker (`scripts/container-watch.sh`) builds and pushes
+them from the tag.  Re-run `--verify-only` after the worker reports.
+
 ## 261226.026 (r657) -- NemoChonk deep-context decode cliff: filtered indexer narrowed to prefill widths + decode/verify dense top-k mask fallback (block `0012`)
 
 **What changed (block `0012` only, no new block/env var/option/numeric row/TODO).**  Two delivery-introduced
