@@ -6,6 +6,33 @@ The directory name is historical: prefill is STEP 0-7 in `PLAN.md`, decode/FP4 a
 `MEASUREMENTS.md` before changing anything.  Do not use or reference any external engine source code; this is an
 independent implementation on the llama.cpp delivery tree.
 
+## 2026-12-27 — PROMOTION DONE: r667 released
+
+Both promotion candidates were approved, folded into existing blocks (no new/renumbered block) and released as
+**`v20-9c6a37dab-r667`** (base `9c6a37dab`, tree `f4411e9b838023282f743e9da56e413d63f24a4a`, derived tip `65e5a193c`;
+main `9c25d42c` tagged, fork `rdna-boosts` pushed; release record `WORKLOG.md` 261227.020/.021,
+`benchmarks/2026-12-27-nemochonk-decode-promotion.md`).  `r666` was tagged at `origin/main` `9e96e1bd` first
+(`WORKLOG.md` 261227.019); its container build was superseded by r667 before it finished.
+
+- **A. covering host-pool partial repair** -> blocks `0008` (`devremap_partial_repair_locked`,
+  `devremap_submirror_job_locked`, `devremap_ok_locked`) + `0012` (`devremap_prep_locked` map construction);
+  kill switch `MOE_HOST_POOL_PARTIAL_REPAIR` (default 1); numeric row `r667-host-pool-partial-repair` (`exact`,
+  -0.000000 / 100.000 % vs `=0`).  Gate 88 `scripts/gate-moe-devremap-partial.sh` gained `pool-*` arms (25 checks).
+- **B. decode-width fused lightning indexer** -> block `0010` (`lightning-indexer-topk.cu`, CPU reference decode
+  ordering in `ggml-cpu/ops.cpp`) + `0012` (`models/nemochonk.cpp` wiring); kill switch
+  `LLAMA_NEMOCHONK_DECODE_INDEXER`; row `r667-nemochonk-decode-indexer` (`exact`, decode-width ub=1 point
+  0.000000 / 100.000 %; op oracle decode cases committed in `wip/nemochonk-prefill/tools/indexer-topk-oracle.cpp`).
+- **B. decode-width `kv_rows` sparse attention** -> block `0012` (`build_attn` `n_tokens <= 8` branch); kill switch
+  `LLAMA_NEMOCHONK_DECODE_SPARSE`; row `r667-nemochonk-decode-sparse` (`family-switch`, decode-width ub=1 point
+  0.000509 / 98.876 %, `GREEDY-PURITY.md` §133).  New gate 91 `scripts/gate-nemochonk-decode.sh` (23 checks).
+- Review fixes folded in: CPU reference emits ascending key order at decode width (`q->ne[2] <= 7`) so the graph's
+  skip-argsort contract holds on every backend; the forced-fallback decode arm initialises `row_flag`; the indexer
+  census skips its host-side sync under graph capture (`ctx.capturing`).
+- Validation: `validate-set.sh` PASS (tree `f4411e9b...`, numeric register 66 rows), gate 88 PASS, gate 91 PASS,
+  `gate-host-pool.sh` PASS, `gate-moe-residency-repro.sh` PASS, canonical `gate-prefill-logits.sh` PASS, `check-shlib-symbols.sh`
+  16/16, `test-recurrent-state-depth` PASS, cross-arch builds + coherence on `fingon` (gfx1100) and `halo` (gfx1151);
+  evidence rows for tree `f4411e9b...`.  Campaign remains **OPEN** for STEP 6 leftovers + STEP 7.
+
 ## NEXT SESSION — PROMOTION SESSION (start here)
 
 Current delivery `origin/main` at handover is **`9e96e1bd`** (`r666 prepared`: `release.json` is

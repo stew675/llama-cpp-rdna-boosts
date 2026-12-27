@@ -3202,3 +3202,24 @@ depth-flat vs 131K (56.4 vs 59.2), and MTP-3 at 262K (61.4) is now **32 % faster
   WIP once the maintainer decides on that promotion.
 - Do not regress the anchors: Q8_K_XL `77e8cc853f26`, Q4_K_XL/MXFP4 `c9756d944848`, short
   `6ef84c3c8334` / `bf979aeb58c4`, 8K/32K logits `0.000000`, 131K pinned `271c568b23d5`.
+
+## 33. r667 promotion — both WIP items folded into the delivery (2026-12-27)
+
+Promoted from the WIP branches into `v20-9c6a37dab-r667` (base `9c6a37dab`, tree
+`f4411e9b838023282f743e9da56e413d63f24a4a`, derived tip `65e5a193c`; main `9c25d42c` tagged, fork refreshed;
+`WORKLOG.md` 261227.020/.021, `benchmarks/2026-12-27-nemochonk-decode-promotion.md`):
+
+- **A** (`MOE_HOST_POOL_PARTIAL_REPAIR`, blocks `0008`+`0012`): `exact` row `r667-host-pool-partial-repair`;
+  `gate-prefill-logits.sh --record --ab "MOE_HOST_POOL_PARTIAL_REPAIR=0" --family-switch` on Q8_K_XL `-lme mirror`
+  read -0.000000 / 100.000 % (base PPL 6.5231, control ub4096 0.000580 / 98.755 %); gate 88 `pool-*` arms PASS.
+- **B** (`LLAMA_NEMOCHONK_DECODE_INDEXER`, blocks `0010`+`0012`): `exact` row `r667-nemochonk-decode-indexer`;
+  decode-width ub=1 point (`--ctx 4096 --chunks 1 --ub 1`) 0.000000 / 100.000 % (base PPL 7.2137); 131K n=512 pinned
+  default == noindexer `efaa7f631349` (plain 57.2 vs 57.3 t/s), MTP-3 `f493353e8e60` (63.4 vs 63.1 t/s).
+- **B** (`LLAMA_NEMOCHONK_DECODE_SPARSE`, block `0012`): `family-switch` row `r667-nemochonk-decode-sparse`; same
+  ub=1 point 0.000509 / 98.876 % (base PPL 7.2156); 131K n=512 pinned nospares == bothoff `09e9ab7224e3` != default
+  (near-tie flip; plain 51.8 vs 57.2 t/s, MTP-3 52.3 vs 63.4 t/s); 131K n=64 anchor `271c568b23d5` unchanged.
+  `GREEDY-PURITY.md` §133, gate 91 `scripts/gate-nemochonk-decode.sh` (23 checks) PASS.
+- Anchors preserved on r667: 8K `c9756d944848` / `77e8cc853f26`, short `6ef84c3c8334` / `bf979aeb58c4`, 131K n=64
+  `271c568b23d5`; cross-arch build + coherence `fingon` 9B `0fcee4c7c9cb`, `halo` 9B `0fcee4c7c9cb` / 4B
+  `7e6229b260f6`.  Container images for r667 are published by the `radiance` worker (`--verify-only` owed); r666's
+  build was superseded by r667.
