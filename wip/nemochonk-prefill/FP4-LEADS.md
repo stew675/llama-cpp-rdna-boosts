@@ -65,8 +65,8 @@ computes VRAM-resident hits, removing those experts' PCIe/UVA traffic from the d
 This is the clearest fit for `-ncmoe 40 -lme mirror` on this box: 48 GB of MXFP4 experts in RAM, 32 GiB card,
 MTP verify width 4.  Baseline confirmed in `MEASUREMENTS.md` §27.2: `MOE_CPU_MISS_POOL=auto` logs no arm line
 because `GGML_TYPE_MXFP4` is rejected by `moe_cpu_pool_qtype_from_ggml()`, and the MXFP4-pack 8K census read
-62.8 % hit / 37.2 % fill with a 47.5 % resident arena.  The MTP-3 profile (§27.3) puts `moe_cache_gather_kernel`
-at 28.6 % of kernel time, so this remains the top host-seam target.
+62.8 % hit / 37.2 % fill with a 47.5 % resident arena.  (The apparent 28.6 % `moe_cache_gather_kernel` in the
+MTP trace is short-prompt prefill, not decode; decode-only MTP is dense Q8_0 55.9 % + routed MXFP4 26.8 %.)
 
 **External reference.** Caldera's `mistral5` host tier computes off-card experts on a CPU worker pool through
 a doorbell (`src/models/mistral5/experts.cpp`), with AVX2/AVX-VNNI/AVX-512 multi-token MXFP4 row kernels
@@ -114,6 +114,18 @@ epilogue (`native_expert.cpp:382-397`).
 purity is not guaranteed while active (`GREEDY-PURITY.md` §130). Thread contention with the server's pinned
 15 threads; keep one GPU job at a time and test with the real `--cpu-range`. NVFP4 (GGML_TYPE_NVFP4) is not
 in this model; do not add it in the same change unless asked.
+
+### FP4-L1 measurement outcome (2026-12-27)
+
+Implemented as a WIP experiment on `~/llama.cpp` branch `wip/nemochonk-decode` (`78b161d82`) with scalar +
+AVX2 MXFP4xQ8_1 kernels, planner/row-bytes support, `mmvq-moe` guards and unit tests (`test-moe-cpu-pool`
+PASS, 0-ULP scalar/AVX2 parity).  On the NemoChonk MXFP4 pack the pool arms correctly (`qtype=6`,
+`gpu_timeouts=0`) but **slows** plain decode (63.2 -> 60.7 t/s auto; 52.8-58.2 across forced shares/threads)
+and MTP-3 (81.3 -> 79.5 t/s; 77.7 at `PCIE_FRAC=0.0`): the 84 %-hit decode cache leaves only ~143 MiB/token
+of overlapped host fills while the per-MoE-op publish/wait kernels and wait/red_dst recompute add exposed
+latency.  Refuted for this shape (see `MEASUREMENTS.md` §28); keep as WIP/reference only.  Note the corrected
+§27.3: dense Q8_0 multi-token verify is already effectively weight-stationary, and routed token columns map
+to different experts per rank slot, so FP4-L2's per-column sharing needs FP4-L3's expert grouping to help.
 
 ### FP4-L2: weight-stationary multi-token MXFP4 decode/verify
 

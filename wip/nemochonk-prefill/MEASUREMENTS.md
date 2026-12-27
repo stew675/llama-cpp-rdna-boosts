@@ -2662,19 +2662,32 @@ total kernel 812.9 ms, profiled `tg64` 51.34 t/s):
 | everything else | 55.4 | 6.8 |
 
 **MTP-3 decode** (`profiles/mxfp4-mtp-decode-baseline/`, `llama-cli` with the MXFP4 draft head, short prompt,
-`-n 32`, draft-mtp n-max 3; total kernel 505.8 ms, profiled Generation 74.9 t/s):
+`-n 32`, draft-mtp n-max 3): the full trace is 505.8 ms of kernel time, but **that includes ~243 ms of
+short-prompt prefill** (144.7 ms of `moe_cache_gather_kernel` + 17.0 ms of `mul_mat_q<MXFP4,16>` + prompt
+MMQ/activation work) followed by **262.6 ms of decode** (events starting >= 14395 ms relative to trace t0;
+32 generated tokens; profiled Generation 74.9 t/s).  The decode-only breakdown is:
 
 | kernel | ms | % |
 |---|---:|---:|
-| `moe_cache_gather_kernel` (host-expert gather) | 144.7 | **28.6** |
-| dense `mul_mat_vec_q_ksplit<Q8_0, ...>` (1/2/3/4-column verify widths, incl. the `32`-row `mmq` line) | 172.4 | **34.1** |
-| `mul_mat_vec_q_moe<MXFP4, 2, false>` + `<MXFP4, 4, true>` | 75.0 | 14.8 |
-| `mul_mat_q<MXFP4, 16, ...>` | 17.0 | 3.4 |
-| `__amd_rocclr_fillBufferUnAligned` | 33.2 | 6.6 |
-| `__amd_rocclr_copyBuffer` | 6.9 | 1.4 |
-| `gated_delta_net_cuda` | 6.3 | 1.2 |
-| `mul_mat_vec_f<float>` / `hc_read_rms_norm_q8_1` / `topk_moe` / rest | 50.3 | 9.9 |
+| dense `mul_mat_vec_q_ksplit<Q8_0, ...>` family (multi-token `<8,4>` ~88.6 + `<8,3>` ~8.3 + draft `<8,1>` ~47.8 + other) | 146.9 | **55.9** |
+| `mul_mat_vec_q_moe<MXFP4, 2, false>` (+ `<MXFP4, 4, true>` 1.1) | 70.3 | **26.8** |
+| everything else (GDP 8.9, router/topk 5.5, copy/fill 5.4, hc 3.7, `ffn_act` 1.6, attention 1.1, other 19.2) | 45.4 | 17.3 |
+| **decode kernel total** | **262.6** | 100 |
 
+**Readings for the next step:**
+- Plain decode is **dense Q8_0 MMVQ dominated** (63 % of kernel time; ~5 GiB dense + 0.86 GiB Q8_0 output
+  head read per token), not routed MXFP4 (14 %).  The dense Q8_0 kernel runs at ~650 GB/s, at the card's
+  memory-bandwidth ceiling, so a plain-decode gain needs fewer bytes moved, fewer exposed gaps, or a
+  different decode path -- an MXFP4-only kernel change cannot move plain decode much.
+- MTP-3 **decode** is also dense Q8_0 dominated (55.9 %), with routed MXFP4 at 26.8 % and everything else
+  small.  The `moe_cache_gather_kernel` 28.6 % in the full trace is **prompt prefill staging**, not decode;
+  do not attribute it to the decode path.  Dense multi-token verify is already effectively weight-stationary
+  in the ksplit kernel: multi-token `<Q8_0,4>` totals ~88.6 ms over ~13 verify steps (6.8 ms/step for 4
+  tokens), close to plain single-token dense time (7.85 ms/token), so it reads the dense weights about once
+  per verify step, not four times.  Routed MXFP4 is 69.2 ms / ~13 steps = 5.3 ms/step (about 3x plain's
+  1.75 ms/token, not 4x), but `mul_mat_vec_q_moe`'s `ids[channel_dst + token_idx*ids_stride]` maps each
+  token column to a *different* expert per rank slot, so a per-column weight-stationary change cannot share
+  weights without expert grouping (the FP4-L3 grouped decode chain).
 **Readings for the next step:**
 - Plain decode is **dense Q8_0 MMVQ dominated** (63 % of kernel time; ~5 GiB dense + 0.86 GiB Q8_0 output
   head read per token), not routed MXFP4 (14 %).  The routed host-expert seam is mostly outside the kernel
@@ -2687,3 +2700,114 @@ total kernel 812.9 ms, profiled `tg64` 51.34 t/s):
   likewise separate columns per token.  This puts FP4-L2 (weight-stationary multi-token, which should cover
   **both** Q8_0 dense and MXFP4 routed verify widths) and FP4-L1 (MXFP4 in `MOE_CPU_MISS_POOL`, targeting
   host misses/gather) ahead of a pure prefill-only kernel, with FP4-L3's grouped decode chain behind them.
+
+## 28. FP4-L1 experiment — MXFP4 in `MOE_CPU_MISS_POOL` (2026-12-27, refuted for the NemoChonk MXFP4 shape)
+
+**Code status:** experimental WIP only, on `~/llama.cpp` branch `wip/nemochonk-decode` commit
+`78b161d82ca95dcb47b403b04cd5c73b8aa15bb7` (branched from delivery `c0df3ced6`); delivery `patches/` untouched,
+nothing promoted, `~/llama.cpp` returned to `rdna-boosts` at `c0df3ced6` and `build-rocm` rebuilt there.
+The WIP added `MOE_CPU_QTYPE_MXFP4` (`moe-cpu-pool-plan.h`), `GGML_TYPE_MXFP4` mapping (`moe-cpu-pool.h`,
+`mmvq-moe.cu` guards), `moe_cpu_block_mxfp4` (17 B), scalar + AVX2 MXFP4 x Q8_1 row kernels
+(`moe-cpu-pool-kernels.h`), row-bytes/dispatch support, and unit-test coverage
+(`tests/test-moe-cpu-pool.cpp`: planner activation, row bytes 408 B at K=768 / 2176 B at K=4096, scalar vs
+AVX2 0-ULP parity and double-reference agreement).
+
+**Correctness / mechanism (all green):**
+- `./build-rocm/bin/test-moe-cpu-pool` PASS, including `avx2_vs_scalar max_ulp: ... 0` and
+  `ALL MOE CPU POOL TESTS PASSED`.
+- MXFP4 pack 8K census with `MOE_CPU_MISS_POOL=auto -lv 4`
+  (`results/wip-mxfp4-cpupool-census-8k-lv4.log`): pool **armed** (`qtype=6`, `cpu_bench=57.5 GB/s`,
+  `link=26.5 GB/s`, `init pcie_frac=0.20`, `threads=12`, `avx2=yes`), `batches=47 jobs=129
+  weight_read=205.6 MiB time=5.0 ms (42.8 GB/s)`, `gpu_timeouts=0 gpu_overflows=0`.
+- Short-prompt 32-token decode census with `MOE_EXPERT_HEATMAP=load -lv 4`
+  (`results/wip-mxfp4-cpupool-decode-census-lv4.log`): expert cache `h=0.8374 (17534/20938 reaches)`,
+  `fills=3404` (16.26 % misses), H2D `fills=5425.1 MiB over ~38 tokens = 142.77 MiB/token`; pool
+  `batches=778 jobs=1402 weight_read=2234.4 MiB time=48.1 ms (48.7 GB/s)`, timeouts/overflows 0.
+
+**Timing (fresh process per arm, `MOE_EXPERT_HEATMAP=load`, one GPU job at a time, short prompt so the
+timing is decode-dominated):**
+
+| arm | plain n=256 gen t/s | MTP-3 n=128 gen t/s |
+|---|---:|---:|
+| pool off (`MOE_CPU_MISS_POOL=0`) | 63.2 | 81.3 |
+| pool `auto` | 60.7 | 79.5 |
+| force `PCIE_FRAC=0.2`, threads 4 | 52.8 | — |
+| force `PCIE_FRAC=0.2`, threads 8 | 55.7 | — |
+| force `PCIE_FRAC=0.5`, threads 8 | 57.4 | — |
+| force `PCIE_FRAC=0.8`, threads 8 | 58.2 | — |
+| force `PCIE_FRAC=0.0`, threads default | — | 77.7 |
+
+`llama-bench -p 0 -n 128 -ub 8192 -r 2` (heatmap pinned): off `63.70 ± 4.13`, auto `60.75 ± 6.82`.
+Every pool arm is slower than off.
+
+**Why (negative result, not a kernel bug):** on this model the heatmap-pinned decode expert cache is at
+~84 % hit, so only ~16 % of expert traffic (~143 MiB/token) is a miss, and the host fill is largely hidden
+behind the dense Q8_0 compute (~12.5 ms/token kernel).  Delegating misses exposes CPU work and adds the
+per-MoE-op publish/wait kernels (2 per layer x 28 layers = 56 extra op pairs per token, plus the wait
+kernel's `red_dst` recompute) on the stream; even a 20 % CPU share (`PCIE_FRAC=0.8`) is ~8 % slower.  The
+pool's win condition is a low-hit-rate/host-transfer-bound shape (the §130 Qwen3.6-35B-A3B 1 GiB-arena
+case, +21 %), not this 83 %-hit dense-compute-bound one.
+
+**Decision / next:** **FP4-L1 is refuted for the NemoChonk MXFP4 shape** and is not proposed for promotion;
+keep the WIP commit only as a harness/reference.  The corrected decode-only MTP profile (§27.3) shows dense
+Q8_0 MMVQ is 55.9 % and routed MXFP4 26.8 % of decode kernel time; dense multi-token verify is already
+effectively weight-stationary (6.8 ms/step for 4 tokens), and routed token columns map to different experts
+per rank slot, so FP4-L2's simple per-column sharing needs the FP4-L3 expert grouping to matter.  Re-assess
+the next step on the corrected decode-only numbers (candidates: routed grouped verify chain, dense Q8_0
+decode gaps/kernels, MTP acceptance/width tuning, `-ncmoe`/residency).
+
+## 29. Decode tuning sweep on the MXFP4 pack (2026-12-27)
+
+Short decode-arm sweep of **existing knobs only** (no code change; `~/llama.cpp` back on `rdna-boosts` at
+`c0df3ced6`, `build-rocm` rebuilt there).  All arms one fresh process at a time, `MOE_EXPERT_HEATMAP=load`,
+`HIP_VISIBLE_DEVICES=0`, `timeout`.
+
+### 29.1 `-ncmoe` residency trade-off (llama-bench `-p 0 -n 128 -ub 8192 -r 2`, default bench ctx)
+
+| `-ncmoe` | tg128 t/s | note |
+|---:|---:|---|
+| 16 | load fail | context creation fails |
+| 20 | 61.87 ± 0.25 | too few GPU experts, tiny arena -> slower |
+| 22 | 65.69 ± 2.14 | |
+| 24 | 66.31 ± 1.75 | |
+| 25 | 66.66 ± 1.98 | best short-ctx decode |
+| 26 | 66.29 ± 2.83 | |
+| 27 | 66.12 ± 2.62 | |
+| 28 | 66.07 ± 2.07 | |
+| 32 | 65.30 ± 2.77 | |
+| 36 | 63.94 ± 3.81 | |
+| 40 (runme) | 63.73 ± 4.11 | |
+
+At the full server ctx (`-c 262144`, short prompt, `-n 128`, `-b/-ub 8192`): plain decode read
+**ncmoe 28: 63.3**, **32: 64.0**, **40: 61.2 t/s**; MTP-3 read **28: 78.1**, **32: 79.6**, **40: 78.5 t/s**
+(±~2 t/s noise).  **But the lower settings are not usable for the prefill campaign:** at `-c 262144`
+`ncmoe 25` logs the slab transport region yielded (prefill unstaged, arena 4.1 GiB), and `ncmoe 32`
+**crashes** in the 32K prefill `llama-bench` (`failed to create context`/decode abort), while `ncmoe 40`
+reads `pp32768 3113.12 t/s` and keeps the 20 GiB arena + staging.  Conclusion: keep `-ncmoe 40 -lme
+mirror` for the server/prefill shape; the ~3-4 % shorter-ctx decode gain from `24-28` costs prefill.
+
+### 29.2 Existing decode switches (llama-bench `-p 0 -n 128 -ub 8192 -r 2`, heatmap pinned)
+
+| arm | tg128 t/s | delta |
+|---|---:|---:|
+| baseline (all defaults) | 63.69 ± 4.32 | — |
+| `GGML_SCHED_SPLIT_AFTER_DOWN=0` | 63.56 ± 4.20 | flat (as expected: prefill-width gate) |
+| `LLAMA_NEMOCHONK_STEP3=0` | 63.43 ± 4.30 | flat |
+| `GGML_CUDA_MMVQ_ROW_CONCAT=0` | 60.28 ± 3.57 | **-5.5 %** (row concat is carrying decode) |
+| `GGML_CUDA_DISABLE_MMVQ_MOE_BAND=1` | 62.72 ± 3.71 | -1.5 % |
+| `GGML_CUDA_DISABLE_MMVQ_DENSE_BAND=1` | 63.86 ± 3.85 | flat |
+
+### 29.3 MTP draft width and the `-md` gotcha (short prompt, `-n 128`, `-c 8192 -b/-ub 8192`)
+
+| arm | Generation t/s |
+|---|---:|
+| no draft model (`-md` omitted) | 60.5 (b/ub 8192) / 63.3 (b/ub 4096) |
+| `--spec-draft-n-max 2` | 79.2 |
+| `--spec-draft-n-max 3` (runme) | 80.6 |
+| `--spec-draft-n-max 4` | 76.7 |
+| `--spec-draft-n-max 5` | 70.3 |
+
+**Gotcha:** passing `-md <draft.gguf>` in `llama-cli` auto-enables `draft-mtp` even when `--spec-type none` is
+also given (`-lv 4` logs `spec common_specu: adding speculative implementation 'draft-mtp'` with `n_max=3`).
+To measure plain decode you must omit `-md`; `--spec-type none` with `-md` still runs MTP (81.6 t/s in the
+"none" arm).  `n-max 3` remains the best short-prompt width; larger widths lose to draft overhead here.

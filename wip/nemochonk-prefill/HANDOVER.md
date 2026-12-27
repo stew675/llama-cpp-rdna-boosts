@@ -16,12 +16,24 @@ independent implementation on the llama.cpp delivery tree.
   (`-ncmoe 40 -lme mirror --load-mode dio --no-kv-unified --b/-ub 8192 --spec-type draft-mtp n-max 3`).
 - **Decode baseline (§27):** `llama-bench -p 0 -n 128` ~63.7 (`-ub 512`) / ~68.8 (`-ub 8192`) t/s; short-prompt
   plain 61.7 vs MTP-3 81.7 t/s.  `MOE_CPU_MISS_POOL=auto` does not arm (MXFP4 unsupported).
-- **Decode profiles (§27):** plain decode = dense Q8_0 MMVQ 63 % of kernel time, routed MXFP4 14 %; MTP-3 =
-  `moe_cache_gather_kernel` 28.6 %, dense multi-token Q8_0 34.1 %, routed MXFP4 18.2 %.  Leads ranked by this:
-  FP4-L2 weight-stationary multi-token (cover Q8_0 dense as well as MXFP4), FP4-L1 MXFP4 CPU-miss pool,
-  FP4-L3 grouped decode chain.  Use one fresh process per timing arm, `-r >= 2`, pin `MOE_EXPERT_HEATMAP=load`.
+- **Decode profiles (§27):** plain decode = dense Q8_0 MMVQ 63 % of kernel time, routed MXFP4 14 %; MTP-3
+  **decode-only** = dense Q8_0 MMVQ 55.9 %, routed MXFP4 26.8 %, everything else 17.3 % (the 144.7 ms
+  `moe_cache_gather_kernel` + 17 ms `mul_mat_q<MXFP4,16>` in the full MTP trace is short-prompt prefill,
+  not decode).  Dense multi-token verify is already effectively weight-stationary (6.8 ms/step for 4 tokens).  Use one fresh process per timing arm, `-r >= 2`, pin `MOE_EXPERT_HEATMAP=load`.
 - Campaign directory doc pointers: `MEASUREMENTS.md` §27 has commands/tables; logs `results/baseline-mxfp4-*`;
   traces `~/.cache/rdna-boosts/nemochonk-prefill/profiles/mxfp4-{decode,mtp-decode}-baseline*`.
+- **FP4-L1 refuted on this shape (§28):** MXFP4 support was implemented as WIP on branch
+  `~/llama.cpp` `wip/nemochonk-decode` (`78b161d82`; unit tests PASS, pool arms `qtype=6`, no faults) but
+  every pool arm is slower (plain 63.2 -> 60.7 t/s auto, 52.8-58.2 forced; MTP-3 81.3 -> 79.5).  The
+  heatmap-pinned decode cache hits ~84 %, so host fills (~143 MiB/token) are already hidden behind dense Q8_0
+  compute while the per-MoE-op publish/wait kernels add exposed latency.  Do not re-try the pool on this
+  shape unless the architecture changes.
+- **Decode knob sweep (§29):** `-ncmoe 24-28` buys ~+4 % short-ctx decode but yields the slab transport/wrecks
+  prefill (`ncmoe 32` crashes `pp32768`, `ncmoe 25` at `-c 262144` turns staging off), so keep
+  `-ncmoe 40 -lme mirror`.  `GGML_CUDA_MMVQ_ROW_CONCAT=0` costs -5.5 % decode (keep it on);
+  `GGML_SCHED_SPLIT_AFTER_DOWN=0`, `LLAMA_NEMOCHONK_STEP3=0` and `DISABLE_MMVQ_DENSE_BAND=1` are flat.
+  MTP `n-max` 3 is best (2: 79.2, 3: 80.6, 4: 76.7, 5: 70.3 t/s).  **`-md` auto-enables draft-mtp even with
+  `--spec-type none`**; omit `-md` for a plain arm.
 - `~/llama.cpp` is still on delivery branch `rdna-boosts` at `c0df3ced6` (r661) with `build-rocm` built there.
 
 ## Current state (2026-12-26, after r656 release)

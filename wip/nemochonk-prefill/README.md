@@ -28,9 +28,12 @@ dense trunk** (394 Q8_0 + 80 BF16 + 518 F32), unlike Q8_K_XL's BF16 dense; its 8
 anchor is `110 chars sha=c9756d944848`.  Plain decode baseline is ~63.7 t/s (`-ub 512`) / ~68.8 t/s
 (`-ub 8192`) on `tg128`; short-prompt MTP-3 is 81.7 vs 61.7 t/s plain (+32 %).  `MOE_CPU_MISS_POOL=auto`
 currently does not arm on this model (MXFP4 unsupported by the pool).  Decode kernel profiles show plain
-decode is dominated by dense Q8_0 MMVQ (63 %), while MTP-3 is host-expert gather (28.6 %) + dense
-multi-token Q8_0 (34.1 %) + routed MXFP4 (18.2 %); details, commands, anchors and gotchas are in
-`MEASUREMENTS.md` §27.  The historical WIP backup patch directory and the spent promotion prompt
+decode is dominated by dense Q8_0 MMVQ (63 %), and MTP-3 decode-only is dense Q8_0 MMVQ 55.9 % + routed
+MXFP4 26.8 % (the 144.7 ms `moe_cache_gather_kernel` in that trace is prompt-prefill staging, not decode);
+details, commands, anchors and gotchas are in `MEASUREMENTS.md` §27.  **FP4-L1 (MXFP4 in `MOE_CPU_MISS_POOL`) was implemented and refuted for this**
+  **shape in §28**: the pool arms cleanly but slows plain and MTP decode, because the 84 %-hit cache leaves
+  overlapped host fills while the per-MoE-op publish/wait overhead is exposed; the WIP commit is on
+  `~/llama.cpp` branch `wip/nemochonk-decode` (`78b161d82`), nothing was promoted.  The historical WIP backup patch directory and the spent promotion prompt
 were removed at release — nothing here is applied automatically and the promoted code lives in the delivery;
 the old WIP cuts are recoverable from git history at commits `5402d8124` / `24202254`.
 
