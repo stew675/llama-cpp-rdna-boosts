@@ -1,3 +1,14 @@
+> **ARCHIVED (2026-12-27, r670): PR #671 unified-KV scattered compaction reads cells in windows landed in block `0012`** --
+> contributor PR #671 (`@briansp2020` `register`) was merged into `main` for the formal merged-PR acknowledgement,
+> then folded into existing block `0012` in `v20-9c6a37dab-r670` (tree `f415707fb23657526116e97435e3bfabcad4edc9`,
+> derived tip `c71283b2f`): `cells_move()` drops the 2x read-ahead cap, reads through gaps up to 256 cells, and
+> bounds a window at `max(n, 4096)` rows (host buffer by largest window; write side unchanged); the next solo
+> compaction after four interleaved slots fell from 0.70 -> 0.30 s (400 tokens) and 1.45 -> 0.43 s (1,000) on a
+> local 2-GPU tensor 4B.  The submission dir is preserved (no stub) under
+> `archive/work/pr-671-kv-park-windowed-reads-r665/`; record `WORKLOG.md` 261227.025, `INVARIANTS.md` r670,
+> `patches/README.md` 261227.025, `CONTRIBUTORS.md` PR #671,
+> `benchmarks/2026-12-27-pr671-kv-park-windowed-reads.md`.
+
 > **ARCHIVED (2026-12-27, r668): `mtp-vocab-oracle/` closed and moved to
 > [`../archive/work/mtp-vocab-oracle/`](../archive/work/mtp-vocab-oracle/README.md)** -- the r464 oracle campaign:
 > Phase 1 analyser in `utilities/mtp-vocab-oracle/` and Phase 2 `--spec-draft-mtp-vocab auto` in existing blocks

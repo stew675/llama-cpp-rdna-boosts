@@ -24,6 +24,17 @@ gamut; the **v1** record (curl + `/completion`) is preserved for history.
 > clean-apply build; depth-16384 3-GPU hybrid 38.71 t/s unpinned) and the
 > benchy depth-16384 protocol in `wip/HANDOFF.md`.
 
+## 2026-12-27 — PR #671 unified-KV scattered compaction reads cells in windows (r670)
+
+**`WORKLOG.md` 261227.025** + [`2026-12-27-pr671-kv-park-windowed-reads.md`](2026-12-27-pr671-kv-park-windowed-reads.md) —
+contributor PR #671 (`@briansp2020`, `register`) folded into block `0012`: `cells_move()` no longer falls back to
+one synchronous read per consecutive run when the coalesced range exceeds `2 * n`; gaps up to 256 cells are read
+through and windows span at most `max(n, 4096)` cells (host buffer sized by the largest window; write side
+unchanged).  Local 2-GPU tensor 4B (4 interleaved slots then solo): 400 tokens 0.70 -> 0.30 s; 1,000 tokens
+1.45 -> 0.43 s; the contributor's Flash-Next 2x R9700 table is 4,000 tokens 6.38 -> 1.83 s (compaction 4.36 ->
+0.04 s).  No arithmetic change; `gate-park-idle-slots.sh`, `gate-ckpt-reuse.sh`, `gate-state-pipe.sh` and the
+canonical prefill-logit gate PASS; coherence and cross-arch builds clean.
+
 ## 2026-12-27 — host-expert coverage: cgroup-aware loader figure, visible verdict, `/props`, `-lme` guard (r666)
 
 **`WORKLOG.md` 261227.017** + [`2026-12-27-host-expert-coverage-cgroup.md`](2026-12-27-host-expert-coverage-cgroup.md) —

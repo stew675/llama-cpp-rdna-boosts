@@ -16,6 +16,51 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261227.025 (r670, contributor PR #671, register @briansp2020) -- unified-KV scattered compaction reads cells in windows (`0012`); release `v20-9c6a37dab-r670` prepared
+
+**Submission.**  GitHub PR #671 (`@briansp2020`, `register`) packages `wip/kv-park-windowed-reads-r665`: a small
+follow-up to PR #665.  `cells_move()` coalesced ranges with a 256-cell gap but fell back to `max_gap = 0` (one
+synchronous read per consecutive run per layer and K/V tensor) whenever the coalesced read exceeded `2 * n` rows;
+three or four interleaved unified-KV slots spread a sequence thinly enough to exceed that cap, so the next solo
+launch's `seq_compact()` waited on one read per run.  The patch removes the `2 * n` cap: gaps up to 256 cells are
+always read through, windows are capped at `max(n, 4096)` cells, and the host read buffer is sized by the largest
+window (write side unchanged).
+
+**Assessment of the PR's claims.**  The defect and mechanism are exactly as described: on the r669 tree the
+`build_ranges(256)` read count over `2 * n` flips to `build_ranges(0)`, and the windowed form preserves the
+value mapping (`src[k]` still lands at `dst + k`).  Reproduced on gfx1201 / ROCm 10.2 (Qwen3.5-4B Q8_0, 2-GPU
+`-sm tensor`, `-c 32768 -np 4 -kvu`, q8_0 KV, four interleaved slots then a solo turn, `LLAMA_KV_PARK_DEBUG=1`
+confirming `seq_compact`): solo turn 400 tokens **0.70 -> 0.30 s** and 1,000 tokens **1.45 -> 0.43 s**, with the
+already-compact turn 2 at 0.16-0.17 s on both.  The contributor's Flash-Next UD-IQ4_XS 2x R9700 table (6.38 ->
+1.83 s at 4,000 tokens; compaction 4.36 -> 0.04 s; 46 checked compactions, 0 mismatches with their test-only row
+checker) is theirs; the mechanism and direction reproduce here.  The patch moves cells only and changes no
+arithmetic.  Polish applied: `max_rows` / `n_read` are `size_t` (no `size_t` -> `uint32_t` narrowing), the window
+span uses `size_t` arithmetic, and the comment states the real `max(n, 4096)` bound.
+
+**What landed / placement.**  Block `0012` only (`src/llama-kv-park.cpp` `cells_move()`); no block added,
+renumbered or retired; no new env var, CLI option, `#define`, numeric register row or `TODO.md` item.  PR #671 was
+merged into `main` for the formal merged-PR acknowledgement, then folded into block `0012` (the commit message
+carries the r670 note); blocks `0013`-`0300` replayed strictly; patches `0012`..`0300` and `rdna-boosts-all.patch`
+regenerated; `release.json` re-derived with `scripts/make-release.sh --release v20-9c6a37dab-r670` (tree
+`f415707fb23657526116e97435e3bfabcad4edc9`, derived tip `c71283b2f`).  Submission moved whole to
+`archive/work/pr-671-kv-park-windowed-reads-r665/` with `RESOLUTION.md`; records `CONTRIBUTORS.md` PR #671,
+`patches/README.md` 261227.025, `INVARIANTS.md` r670,
+`benchmarks/2026-12-27-pr671-kv-park-windowed-reads.md`.
+
+**Validation (tree `f415707fb23657526116e97435e3bfabcad4edc9`, derived tip `c71283b2f`).**
+`scripts/validate-set.sh` **PASS** (strict 21/21 fresh-tarball apply, tree match, whitespace check 15, closure 17
+within ratchet 32, block syntax 73 within 76, rung 0 unexplained, hub churn 0, credit 66 handles / 254 rows / 0
+debt, numeric register 64 rows); whole-set `all` build rc 0 at the release tree on gfx1201, gfx1100 (`fingon`) and
+gfx1151 (`halo`), strict 21/21 apply and tree/tip match on both remote boxes; `test-kv-cache` rc 0 on all three;
+`gate-park-idle-slots.sh` PASS on 3-GPU tensor default (8 park / 6 unpark moves, post-concurrency compaction
+traced, E == lazyoff, journal clean); `gate-ckpt-reuse.sh` PASS (3 restored checkpoints kept, 5 vs 8 created,
+A1-A4 byte-identical); `gate-state-pipe.sh` PASS (7 arms, 5/5 cycles identical, banded 28 bands); canonical
+`gate-prefill-logits.sh` **0.000000 / 100.000 %** PASS (Qwen3.8-27B Q8_0, journal clean); coherence Qwen3.5-4B
+Q8_0 `-n 24` **111 chars sha=7e6229b260f6** on 1 GPU and 3-GPU `-sm tensor`, gfx1100 9B **116 chars
+`0fcee4c7c9cb`**, gfx1151 4B **111 chars `7e6229b260f6`**; `check-gen-docs.sh` OK, `check-shlib-symbols.sh` 16/16,
+`check-offline-tests.sh` PASS (4 environment-exempt), `check-windows-paths.sh` / `check-windows-portability.sh`
+clean, `build-containers.sh --check-module --force` covers all 11 image arches, GPU journal clean.
+
 ## 261227.024 (r669, GitHub issue #675, @DanoPTT) -- the dense exact k-quant INT8-WMMA arm is declined on RDNA4; gfx12 keeps stock MMQ (`0006`); release `v20-9c6a37dab-r669` prepared
 
 **Scope.** Delivery patch artifacts changed in existing block `0006` only: no block added, renumbered or retired,

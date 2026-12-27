@@ -53,6 +53,38 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261227.025 amendment (r670, contributor PR #671, register @briansp2020): unified-KV scattered compaction reads cells in windows (`0012`)
+
+**What it carries.**  `llama_kv_cache::cells_move()` (`src/llama-kv-park.cpp`, block `0012`) no longer falls back to
+one synchronous read per run of consecutive cells when the coalesced range exceeds `2 * n` rows.  Gaps up to 256
+cells are always read through, and the read is split into windows of at most `max(n, 4096)` cells; each window is
+read into one host buffer, the moved rows are reordered into `buf_dst`, and each tensor is written once (unchanged
+write side).  The read buffer is sized by the largest window and allocated before any write.  Integration polish:
+`max_rows` / `n_read` are `size_t`, the window span uses `size_t` arithmetic, and the comment states the real
+`max(n, 4096)` bound.  No new block, env var, CLI option, `#define`, numeric register row or `TODO.md` change; no
+arithmetic change.  Block `0012`'s commit message carries the r670 note; blocks `0013`-`0300` replayed strictly.
+
+**Placement and records.**  Block `0012` only.  PR #671 was merged into `main` for the formal merged-PR
+acknowledgement, then folded into block `0012`; submission archived at
+`archive/work/pr-671-kv-park-windowed-reads-r665/` with `RESOLUTION.md`.  `CONTRIBUTORS.md` PR #671 row
+(`register`); `patches/0012`..`0300` and `rdna-boosts-all.patch` regenerated; `release.json` derived
+(`v20-9c6a37dab-r670`, tree `f415707fb23657526116e97435e3bfabcad4edc9`, derived tip `c71283b2f`).
+
+**Evidence (tree `f415707fb23657526116e97435e3bfabcad4edc9`, derived tip `c71283b2f`, release `v20-9c6a37dab-r670`).**
+`scripts/validate-set.sh` PASS (strict 21/21 fresh-tarball apply, tree match, whitespace check 15, closure 17 within
+ratchet 32, block syntax 73 within 76, rung 0 unexplained, hub churn 0, credit 66 handles / 254 rows / 0 debt,
+numeric register 64 rows); whole-set `all` build rc 0 on gfx1201, gfx1100 (`fingon`) and gfx1151 (`halo`), strict
+21/21 apply on both remote boxes; `gate-park-idle-slots.sh` PASS (3-GPU tensor default: 8 park / 6 unpark,
+post-concurrency compaction traced, E == lazyoff, journal clean); `gate-ckpt-reuse.sh` PASS (3 restored kept, 5 vs 8
+created, A1-A4 identical); `gate-state-pipe.sh` PASS (7 arms, 5/5 cycles identical, banded 28); canonical
+`gate-prefill-logits.sh` **0.000000 / 100.000 %** (Qwen3.8-27B Q8_0, journal clean); coherence Qwen3.5-4B Q8_0
+`111 chars sha=7e6229b260f6` (1 GPU and 3-GPU tensor), gfx1100 9B `116 chars sha=0fcee4c7c9cb`, gfx1151 4B
+`111 chars sha=7e6229b260f6`; `test-kv-cache` rc 0 on all three; `check-offline-tests.sh` PASS (4
+environment-exempt), `check-gen-docs.sh`, `check-shlib-symbols.sh` 16/16, `check-windows-paths.sh`,
+`check-windows-portability.sh`, `build-containers.sh --check-module --force` (11 image arches) PASS.  Local
+scattered-compaction A/B (Qwen3.5-4B Q8_0, 2-GPU tensor, 4 interleaved slots then solo turn): 400 tokens
+0.70 -> 0.30 s; 1,000 tokens 1.45 -> 0.43 s; turn 2 (already compact) 0.16-0.17 s on both.
+
 ### 261227.024 amendment (r669, GitHub issue #675, register @DanoPTT): the dense exact k-quant INT8-WMMA arm is declined on RDNA4 (`0006`)
 
 **What it carries.**  `mmb_kquant_i8_supported_mm` (`ggml/src/ggml-cuda/mmb.cu`, block `0006`) admits
