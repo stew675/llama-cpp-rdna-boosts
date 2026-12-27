@@ -16,7 +16,7 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
-## 261227.027 -- `wip/nemochonk-prefill/` campaign closed and archived; continuation campaign `wip/nemochonk-step6-step7/` opened; campaign branch merged to `main`
+## 261227.027 -- `wip/nemochonk-prefill/` campaign closed and archived; continuation campaign `wip/nemochonk-followup/` opened; campaign branch merged to `main`
 
 **Scope.**  Campaign record and `wip/` housekeeping only; no delivery patch artifact changed (`patches/*.patch`,
 `rdna-boosts-all.patch`, `release.json`, `optional/*/*.patch` untouched), no block, env var, CLI option or
@@ -35,7 +35,7 @@ and the `r667` decode promotion (covering host-pool partial repair `0008`+`0012`
 indexer `0010`+`0012`, decode/verify-width `kv_rows` sparse attention `0012`), plus what was refuted (STEP 4 bits
 2/3, STEP 5 bit 1, `FP4-L1`).
 
-**Continuation campaign.**  New [`wip/nemochonk-step6-step7/`](wip/nemochonk-step6-step7/README.md) for the work
+**Continuation campaign.**  New [`wip/nemochonk-followup/`](wip/nemochonk-followup/README.md) for the work
 the archived campaign did not finish: STEP 6 leftovers (32K shipping-default profile: indexer side kernels,
 `ffn_act_f32` BF16-only path, MoE output add `k_bin_bcast`, routed MXFP4/down tails, attention FA, hc norm, exact
 fast dense BF16, shared-expert/routed overlap, dense/HC/router/latent items), STEP 7 (residency at `-ctx 262144`
@@ -49,8 +49,8 @@ decision) and the unmeasured FP4/decode leads `FP4-L2`..`L6` (`FP4-L1` refuted).
 
 **Path repoints (active references).**  The move repointed the active references that pointed at the old
 `wip/nemochonk-prefill/` location: `scripts/gate-nemochonk-decode.sh` prompt defaults (now
-`wip/nemochonk-step6-step7/prompts/`), `scripts/numeric-defaults.tsv` (`r656-nemochonk-*` command paths, now
-`wip/nemochonk-step6-step7/prompts/`; `--base-dir ~/.cache/rdna-boosts/nemochonk-prefill` is the cache dir and is
+`wip/nemochonk-followup/prompts/`), `scripts/numeric-defaults.tsv` (`r656-nemochonk-*` command paths, now
+`wip/nemochonk-followup/prompts/`; `--base-dir ~/.cache/rdna-boosts/nemochonk-prefill` is the cache dir and is
 unchanged), `DIAGNOSTIC.md` §70/§71, `patches/README.md`, `GREEDY-PURITY.md` §132/§133, `benchmarks/README.md`
 and the two dated Nemochonk benchmark records, `.gitignore` (new campaign tool binaries), and `wip/CAMPAIGNS.md`
 (archive banner + new campaign row, old row removed).  Dated records (`WORKLOG.md`, `INVARIANTS.md`) keep their

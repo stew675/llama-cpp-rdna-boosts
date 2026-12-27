@@ -121,7 +121,7 @@ a measured fix or is explicitly closed with a reason.
    - cross-arch build checks (gfx1100/gfx1151 as available) and cross-backend consistency for shared files;
    - update `ENVIRONMENT.md` / `DIAGNOSTIC.md` and `scripts/numeric-defaults.tsv` for any new switch or
      arithmetic change.
-6. **Closeout**: if promoted or closed, move to `archive/work/nemochonk-step6-step7/` with a resolution record,
+6. **Closeout**: if promoted or closed, move to `archive/work/nemochonk-followup/` with a resolution record,
    update `wip/CAMPAIGNS.md`, leave no stub in `wip/`.
 
 ### Oracles / gates (STEP 7)

@@ -87,7 +87,7 @@ Candidate items (re-assess the biggest fish every session; judge perf on the shi
    `gate-nemochonk-decode.sh`, same-seed text, `INVARIANTS.md`, `WORKLOG.md`, `patches/README.md`,
    `benchmarks/`, `DIAGNOSTIC.md`/`ENVIRONMENT.md` + `numeric-defaults.tsv` for any switch/arithmetic change),
    cross-arch builds (gfx1100 `fingon` / gfx1151 `halo`).
-5. **Closeout**: archive to `archive/work/nemochonk-step6-step7/` with a resolution record, update
+5. **Closeout**: archive to `archive/work/nemochonk-followup/` with a resolution record, update
    `wip/CAMPAIGNS.md`, no stub.
 
 ### 3. r667 follow-up — deep-context MTP / adaptive draft tuning
@@ -171,8 +171,8 @@ recommendation.
 ## Continuation prompt for a fresh session
 
 > Continue the NemoChonk STEP 6 leftovers + STEP 7 campaign in `~/llama-cpp-rdna-boosts` (campaign directory
-> `wip/nemochonk-step6-step7/`; delivery `origin/main` at `a8d44f98`, release `v20-9c6a37dab-r670`, base
-> `9c6a37dab`).  Read first `wip/nemochonk-step6-step7/README.md`, `HANDOVER.md`, `PLAN.md`, `FP4-LEADS.md`, then
+> `wip/nemochonk-followup/`; delivery `origin/main` at `a8d44f98`, release `v20-9c6a37dab-r670`, base
+> `9c6a37dab`).  Read first `wip/nemochonk-followup/README.md`, `HANDOVER.md`, `PLAN.md`, `FP4-LEADS.md`, then
 > `archive/work/nemochonk-prefill/RESOLUTION.md` and `MEASUREMENTS.md` §§21-§33 (r656 prefill promotion, r657
 > fix, r667 decode promotion).  The NemoChonk prefill and decode promotions are already in the delivery (blocks
 > `0000`/`0004`/`0005`/`0006`/`0007`/`0008`/`0010`/`0012`/`0016`; kill switches `DIAGNOSTIC.md` §70/§71;
