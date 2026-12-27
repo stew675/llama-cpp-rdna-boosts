@@ -16,6 +16,34 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261227.012 (r664) -- release actions: release v20-9c6a37dab-r664 tagged/pushed, fork rdna-boosts refreshed, issue #669 answered and closed; container publish owed
+
+**Release actions.**  Integration commit `8b08f85ce439b5605d5ca04af608403978edeb8c` on `main` tagged annotated
+**`v20-9c6a37dab-r664`** (tag object `3d18c8041a75732a162fcf5530049738e94d3125`) and pushed to `origin main` + tag
+(`git ls-remote origin refs/heads/main refs/tags/v20-9c6a37dab-r664` -> `8b08f85c` / `3d18c804`).
+`scripts/fork-refresh.sh --push --yes`: strict 21/21 apply at base `9c6a37dab`, tree
+`5387577617c48b9819f453cb226ede5f13277d10` match, applied tip `1bc750ab7` == `release.json.tip`; force-with-lease
+push to `git@github.com:stew675/llama.cpp.git` (`rdna-boosts` `fe4ddc0af -> 1bc750ab7`); `gh api
+repos/stew675/llama.cpp/branches/rdna-boosts` confirms sha `1bc750ab7e39f22b701addabbbaf6a4098685238` and tree
+`5387577617c48b9819f453cb226ede5f13277d10`.  `~/llama.cpp` left on branch `rdna-boosts` at `1bc750ab7` with
+`build-rocm` built at that tree (whole-set `all` rc 0); gfx1100 (`fingon`) and gfx1151 (`halo`) applied the release
+tree via `scripts/apply-all.sh`, whole-set builds rc 0 and coherence `0fcee4c7c9cb` / `7e6229b260f6`.  Gate
+evidence recorded on tree `5387577617c4...` for `gate-prefill-logits`, `check-gen-docs`, `check-shlib-symbols` and
+`check-offline-tests`.
+
+**Issue #669 reply and close.**  Replied with the two fixes (`LLAMA_NEMOCHONK_STEP3` bit 0 2048-token floor and
+`GGML_SCHED_SPLIT_AFTER_DOWN` name-based down detection plus pool-backed skip), the measured 425.9 -> 557.7 t/s
+Flash-Next recovery and exactness/validation results:
+https://github.com/stew675/llama-cpp-rdna-boosts/issues/669#issuecomment-8123107016 (reply posted without em
+dashes); issue CLOSED.
+
+**Containers (owed).**  `scripts/build-containers.sh --verify-only` immediately after the tag reported
+`3 missing, 0 stale, 0 module-coverage, 0 unverifiable, 3/6 present` for `v20-9c6a37dab-r664` (present
+`full-rocm-10.2`, `full-rocm-10.2-9c6a37dab`, `rocm-10.2` and `latest` at old sha `122e31bb4cf2`; missing
+`full-rocm-10.2-v20-9c6a37dab-r664`, `rocm-10.2-v20-9c6a37dab-r664` and module coverage of the release-tagged full
+image); the off-host `radiance` worker (`scripts/container-watch.sh`) builds and pushes them from the tag.  Re-run
+`--verify-only` after the worker reports.
+
 ## 261227.011 (r664) -- issue #669 fixed (blocks `0012` + `0019`): STEP3 stage-first width floor and split-after-down restricted to pinned-master staging with name-based down detection; release v20-9c6a37dab-r664 prepared
 
 **Issue and mechanism.**  GitHub issue #669 (`@DanoPTT`, 1 x R9700 gfx1201, NemoChonk UD-Q4_K_XL + Flash-Next
