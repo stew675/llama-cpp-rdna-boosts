@@ -231,7 +231,7 @@ Verified in this session: `validate-set.sh` PASS, whole-set `all` build rc 0, `t
 
 Also verified after the gemma4 guard: `mtp_draft_vocab_auto_resolve` refuses gemma4 with a census reason and `common_mtp_vocab_subset_for` charges 0; the analyser selftest `--real-models` now covers the gemma4 assistant file (`NO-SUBSET` at 1 and 2 devices) and its bucket counts.
 
-Still owed before any default-on or campaign-close decision: the full MTP four-axis protocol at `-n 3000`, the complete r464 matrix (English/Chinese/Russian/mixed/code across device counts and the 4B N=98304 throughput row), a GPU journal scan, and cross-arch (gfx1100/gfx1151) builds/coherence.  `wip/mtp-vocab-oracle/` therefore remains in `wip/` until that evidence and the maintainer's close/archive decision exist.
+At the time of Phase 2 those items were owed; they were completed on 2026-12-27 (`RESULTS.md` -> *r668 validation*) and the campaign was closed and archived at r668 (see [`RESOLUTION.md`](RESOLUTION.md)).
 
 ## r668 validation on the rebased tree (2026-12-27)
 

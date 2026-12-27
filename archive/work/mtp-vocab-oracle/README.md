@@ -1,12 +1,12 @@
 # mtp-vocab-oracle -- pick `--spec-draft-mtp-vocab N` from the MODEL, not from a guess
 
-**Status: OPEN (opened r464, 2026-12-09) — Phase 1 (the standalone analyser) and Phase 2 (the load-time `auto`
-hook, landed in existing layer blocks at r668, prepared locally, not tagged) are COMPLETE and validated.
-`auto` is opt-in (`0`/omitted remains off, explicit `N` wins); the four-axis, r464 matrix, gemma4 refusal and
-cross-arch evidence ran on 2026-12-27 (`RESULTS.md` -> *r668 validation*): text is identical across the subset arms
-and `none` on all four axes, `draft-mtp` >= plain everywhere, `auto` resolves 98304 at 1/2 devices and no subset at 3
-(matching explicit 98304 at 1/2 and declining it at 3), gemma4 is refused, and all release gates/cross-arch pass.
-The campaign is ready for the maintainer's close/archive decision; it is not archived yet.**  Nothing here is in
+**Status: CLOSED and ARCHIVED (2026-12-27, r668).**  Phase 1 (the standalone analyser) and Phase 2 (the load-time
+`auto` hook, landed in existing layer blocks at r668) are COMPLETE and validated; the maintainer approved the
+close/archive.  `auto` is opt-in (`0`/omitted remains off, explicit `N` wins); the four-axis, r464 matrix, gemma4
+refusal and cross-arch evidence ran on 2026-12-27 (`RESULTS.md` -> *r668 validation*): text is identical across the
+subset arms and `none` on all four axes, `draft-mtp` >= plain everywhere, `auto` resolves 98304 at 1/2 devices and
+no subset at 3 (matching explicit 98304 at 1/2 and declining it at 3), gemma4 is refused, and all release
+gates/cross-arch pass.  See [`RESOLUTION.md`](RESOLUTION.md).**  Nothing here is in
 the delivery: `wip/` is never applied, nothing in this directory reaches `patches/`, no gate covers it, and a
 promotion is a maintainer decision (`AGENTS.md` -> *WIP and promotion rules*).  There is no open `TODO.md`
 handle for this campaign: the earlier `#461` citation was wrong — `#461` belonged to the closed
