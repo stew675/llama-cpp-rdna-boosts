@@ -8763,3 +8763,9 @@ Record: `WORKLOG.md` 261227.009; `benchmarks/2026-12-27-mixed-ar-q8-wire.md`;
    4B `7e6229b260f6`/9B `0fcee4c7c9cb`; `check-gen-docs.sh`, `check-credit.sh`, `check-shlib-symbols.sh` 16/16,
    `check-offline-tests.sh`, Windows/header/macro/hygiene lints, `check-rung-file-sets.py`,
    `build-containers.sh --check-module` and `gate-optional-build.sh` SKIP.  (r678)
+
+
+## r679 (2026-12-28, release v20-96585a55b-r679) -- Qwen4 BF16 activations: QSA indexer selection stays F32; MTP gate uses `build_mul_act`
+
+1. **The QSA indexer keys, scores, selection and fused lightning indexer must be built under the F32 compute type even when graph activations are BF16.**  Upstream's `build_qsa_sel` carried `qwen4exp_compute_type(ctx0, GGML_TYPE_F32)`; block `0012`'s delivery replacement `build_qsa_top_k` (and `build_qsa_sel_no_mem`) lost that scope, so `--act-type bf16` built the indexer query in BF16 and `ggml_lightning_indexer` aborted on `q->type == GGML_TYPE_F32` at Qwen4-35B-A3B startup.  The F32 scope is restored in both functions.  (r679)
+2. **A qwen4exp attention gate product over BF16 activation streams must use `build_mul_act` (BF16 operand first), never raw `ggml_mul`; the same applies to the MTP graph and the no-memory branch.**  A mixed F32/BF16 `GGML_OP_MUL` is unsupported on ROCm0, so the draft context declined BF16 back to F32 (`MUL (mtp_attn_gated-40) is not supported on ROCm0`).  With `build_mul_act` in `graph_mtp` and `build_layer_attn_no_mem`, both target and MTP draft contexts resolve `act_type = bf16`, and the default F32 graph is unchanged.  Validation: gfx1201 whole-set `all` build rc 0; Qwen4-35B-A3B GSQ-RCO-IQ3_S `runme` serves default F32 and `--act-type bf16` arms with identical short and 4000-token greedy output, BF16 target+draft `resolve_act_type` lines, 0 declines, draft acceptance present; `validate-set.sh` PASS on tree `4fbec3d1b25622abccd002c1efd741ed3096a3dc`.  (r679)

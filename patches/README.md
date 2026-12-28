@@ -53,6 +53,23 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261228.005 amendment (r679): Qwen4 `--act-type bf16` keeps QSA indexer selection F32 and routes the MTP attention gate through `build_mul_act` (`0012`)
+
+**What it carries.**  Block `0012`'s `build_qsa_top_k` and `build_qsa_sel_no_mem` restore the F32
+`qwen4exp_compute_type` scope that upstream `fa786e7e9` placed in `build_qsa_sel` (the delivery function replaced
+it), so the QSA indexer keys, scores, selection and `ggml_lightning_indexer` stay F32 under BF16 graph activations;
+without it the Qwen4-35B-A3B GSQ-RCO-IQ3_S server aborted at startup on `GGML_ASSERT(q->type == GGML_TYPE_F32)`.
+The qwen4exp MTP graph and the no-memory attention branch now use `build_mul_act` for the attention gate product
+instead of raw `ggml_mul`, because a mixed F32/BF16 `MUL` is unsupported on ROCm0 and made the draft context
+decline BF16 back to F32.  Both target and draft contexts now resolve `act_type = bf16`.
+
+**Placement / validation.**  Block `0012` only; no block, env var, option, define or default change; default F32
+graph unchanged.  `scripts/validate-set.sh` PASS on the recut set (strict 21/21, tree
+`4fbec3d1b25622abccd002c1efd741ed3096a3dc`); gfx1201 whole-set `all` build rc 0; the Qwen4 runme server serves
+both default F32 and `--act-type bf16` arms with identical short and 4000-token greedy output, BF16 logs
+`act_type = bf16` for target and draft with 0 declines and draft acceptance present.  `release.json` derived
+`v20-96585a55b-r679` (`v20-96585a55b-r678` + this amendment).  See `INVARIANTS.md` r679, `WORKLOG.md` 261228.005.
+
 ### 261228.003 amendment (r678, contributor PR #678, register @briansp2020): RDNA3_0 Q4_K `x2_half` floor lowered at 8 columns only (`0007`)
 
 **What it carries.**  `mmvq_use_x2_half()` (`ggml/src/ggml-cuda/mmvq.cu`, block `0007`) now selects the

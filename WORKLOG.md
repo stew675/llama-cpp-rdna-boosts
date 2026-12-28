@@ -16,6 +16,33 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261228.005 (r679) -- Qwen4 `--act-type bf16` startup assertion and MTP BF16 decline fixed (`0012`); release `v20-96585a55b-r679` prepared
+
+**Finding and fix.**  The maintainer's Qwen4-35B-A3B GSQ-RCO-IQ3_S `runme` (`--act-type bf16`) aborted during
+startup in `ggml_lightning_indexer` at `GGML_ASSERT(q->type == GGML_TYPE_F32)`.  Upstream `fa786e7e9` put the
+f32 `qwen4exp_compute_type` scope in `build_qsa_sel`, but block `0012` had replaced that function with
+`build_qsa_top_k`, so under BF16 activations the indexer query was built in BF16 and passed to an F32-only op.
+The F32 compute-type scope is restored in `build_qsa_top_k` and `build_qsa_sel_no_mem`.  With that fixed, the
+contexts started but `resolve_act_type()` declined BF16 to F32 on `MUL (mtp_attn_gated-40)` because the
+qwen4exp MTP graph used a raw `ggml_mul` on mixed F32/BF16 operands; it (and the no-memory attention branch)
+now uses `build_mul_act`.  Both target and draft contexts then resolve `act_type = bf16`.
+
+**Testing.**  Whole-set `all` build rc 0 on gfx1201 (build 13762, commit `51cb9d116` + patches recut); the
+`runme` server started and served both the default F32 arm and the `--act-type bf16` arm on the same model
+(`--spec-type draft-mtp`, Q8_0 KV, 262144 context): short greedy completion `' Paris. The capital'` and a 4000-token
+prompt completion `' The quick brown fox'` matched across both arms; BF16 logged `act_type = bf16` twice (target +
+MTP draft) with 0 declines, both arms logged draft acceptance, 0 abort/assert/error lines.  F32 default graph is
+unchanged (`build_mul_act` leaves an F32/F32 mul as the same op; the F32 compute-type scope is a no-op when the
+default is already F32).  `scripts/validate-set.sh` PASS on the recut set (strict 21/21 fresh-tarball apply, tree
+`4fbec3d1b25622abccd002c1efd741ed3096a3dc`, closure 17 within ratchet 32, syntax 73 within 76, rung 0
+unexplained/moved/new, hub churn 0, credit 0 debt, numeric 68 rows).
+
+**Placement / records.**  Block `0012` only (commit message carries the r679 note); no block added, renumbered or
+retired; no new env var, CLI option, `#define`, numeric register row or default change.  `patches/0012`..`0300`
+and `rdna-boosts-all.patch` regenerated; `release.json` derived `v20-96585a55b-r679` (tree
+`4fbec3d1b25622abccd002c1efd741ed3096a3dc`, derived tip `f58c12792`).  `patches/README.md` 261228.005,
+`INVARIANTS.md` r679.
+
 ## 261228.004 (r678) -- release actions: `v20-96585a55b-r678` tagged/pushed, fork `rdna-boosts` refreshed; container publish owed
 
 **Release state.**  Integration commit `0d6e18a290c4f188d47bce9fd9910a7496e448f7` on `main` tagged annotated
