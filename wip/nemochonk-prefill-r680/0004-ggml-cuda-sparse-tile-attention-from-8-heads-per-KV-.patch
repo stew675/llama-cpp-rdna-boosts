@@ -1,0 +1,32 @@
+From fe89a7dadc180d6cb9068bf88409ce8b28f7e9c0 Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Mon, 28 Dec 2026 08:52:40 +0000
+Subject: [PATCH 4/7] ggml-cuda: sparse tile attention from 8 heads per KV head
+ on RDNA4 with a quantized cache
+
+The decode choice kept the dense kernel below 12 heads per KV head, because the whole cache had to be converted.  The
+sparse kernel converts the picked rows only.  2048 cells of a Q8_0 cache, 8 heads, R9700, dense -> sparse, 1 query: equal
+at 8K and 16K cells, 0.075 -> 0.039 ms at 32K, 0.084 -> 0.046 ms at 245K; 4 queries at 245K 0.280 -> 0.055 ms.
+---
+ ggml/src/ggml-cuda/fattn.cu | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index 095206a043..3e5c92b4e7 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -1844,8 +1844,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+     // GREEDY-PURITY invariant 1: the quantized-cache width test uses the decode width across the
+     // whole decode/verify band, so the sparse-vs-dense arm is uniform there (prefill keeps its width).
+     const int64_t n_q_band = Q->ne[1] <= 8 ? 1 : Q->ne[1];
++    // RDNA4, 2048 of 8K-245K cells, Q8_0 K/V, 8 heads: sparse never slower at 1 and 4 queries, 0.27 -> 0.05 ms at 245K
++    const int gqa_min = GGML_CUDA_CC_IS_RDNA4(cc) && K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0 && K->ne[3] == 1 ? 8 : 12;
+     if (tile_kernel != BEST_FATTN_KERNEL_NONE &&
+-            gqa_opt_applies && gqa_ratio % 2 == 0 && (!quantized_kv || n_q_band > 2 || (gqa_ratio >= 12 && fast_convert)) &&
++            gqa_opt_applies && gqa_ratio % 2 == 0 && (!quantized_kv || n_q_band > 2 || (gqa_ratio >= gqa_min && fast_convert)) &&
+             ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, Q->ne[0], V->ne[0])) {
+         return BEST_FATTN_KERNEL_TILE;
+     }
+-- 
+2.53.0
+

@@ -1,0 +1,107 @@
+From 1a4e06710d6facf899fa4661b0099e3f50fa4131 Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Mon, 28 Dec 2026 14:54:57 +0000
+Subject: [PATCH 7/7] nemochonk: Q8_0 indexer keys use the WMMA kernel in
+ prefill too, where it scores in parts (RDNA4)
+
+Prefill kept the fused filtered op for Q8_0 keys because the whole score matrix did not fit with -ub 2048.  The part form
+needs at most 0.5 GiB per device at 262144 cells, so Q8_0 keys take it as F16 keys do, and decode and prefill score a row
+the same way.  Prefill keeps the filtered op without the derived state (several streams, LLAMA_NEMOCHONK_DERIVED_MASK=0)
+and where the backend has no kernel for that form (a GPU other than RDNA4 in the split, another head count).
+GGML_CUDA_LIGHTNING_INDEXER4_Q8=0 still turns the kernel off for Q8_0 keys.
+
+2 x R9700, -c 262144 -ub 2048, Q8_0 KV with an MTP draft: peak 30993 MiB per device over 31K / 130K / 253K prompts.
+---
+ src/models/nemochonk.cpp | 36 ++++++++++++++++++------------------
+ 1 file changed, 18 insertions(+), 18 deletions(-)
+
+diff --git a/src/models/nemochonk.cpp b/src/models/nemochonk.cpp
+index 8e986c5223..2d59c0f125 100644
+--- a/src/models/nemochonk.cpp
++++ b/src/models/nemochonk.cpp
+@@ -401,9 +401,9 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_top_k(llm_graph_input_
+     // caches.  F16/F32 dense keys take the RDNA4 WMMA4 kernel on this tree (different rounding), so
+     // those key types stay on the dense reference path under the switch.
+     // Q8_0 keys take the same WMMA4 kernel on RDNA4 at decode/verify width (tokens <= 8), where the
+-    // score matrix is small, so decode/verify scores them with the WMMA rounding.  Prefill keeps the
+-    // fused filtered op: the dense [n_kv, tokens] scores there cost ~1.7 GiB VRAM at ubatch 1024 and
+-    // OOM a 2x R9700 262144-context -ub 2048 shape, while prefill speed gains nothing.
++    // score matrix is small, so decode/verify scores them with the WMMA rounding.  Prefill does too where
++    // it scores in parts (dense_parts below: at most 512 tokens per device, 0.5 GiB at 262144 cells);
++    // the whole [n_kv, tokens] matrix would OOM a 2x R9700 262144-context -ub 2048 shape.
+     // GGML_CUDA_LIGHTNING_INDEXER4_Q8=0 (or GGML_CUDA_LIGHTNING_INDEXER4_GFX1201=0) restores the
+     // filtered/generic path.
+     static const bool q8_wmma = [] {
+@@ -415,7 +415,16 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_top_k(llm_graph_input_
+         }
+         return true;
+     }();
+-    const bool q8_dense = q8_wmma && keys->type == GGML_TYPE_Q8_0 && tokens <= 8 &&
++    const auto it = kq_derived.find(mask);
++    bool dense_parts = llama_nemochonk_derived_mask_enabled() && llama_nemochonk_sparse_topk_mode() == 3 && tokens > 8 &&
++            streams == 1 && mask->type == GGML_TYPE_F16 && mask->ne[3] == 1 && llama_hint_device_rdna4(model.dev_layer(il)) &&
++            it != kq_derived.end() && it->second.cell_pos != nullptr;
++    if (dense_parts) {
++        auto * probe = ggml_lightning_indexer(ctx0, q, keys, weights, mask);
++        ggml_lightning_indexer_add_kq_derived(probe, it->second.cell_pos, it->second.tok_lo, it->second.tok_hi);
++        dense_parts = ggml_backend_dev_supports_op(model.dev_layer(il), probe);
++    }
++    const bool q8_dense = q8_wmma && keys->type == GGML_TYPE_Q8_0 && (tokens <= 8 || dense_parts) &&
+             llama_hint_device_rdna4(model.dev_layer(il));
+     const bool indexer_topk_key_ok = keys->type != GGML_TYPE_F16 && keys->type != GGML_TYPE_F32 && !q8_dense;
+     // The fused filtered op parallelises its sample/filter passes over token rows (8 tokens per
+@@ -433,7 +442,6 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_top_k(llm_graph_input_
+         // to the indexer too and detach the packed mask (no consumer -> never allocated/filled/read).
+         if (llama_nemochonk_derived_mask_enabled() && llama_nemochonk_sparse_topk_mode() == 3 &&
+                 mask->type == GGML_TYPE_F16 && mask->ne[3] == 1 && streams == 1) {
+-            const auto it = kq_derived.find(mask);
+             if (it != kq_derived.end() && it->second.cell_pos != nullptr) {
+                 ggml_lightning_indexer_top_k_add_kq_derived(indices,
+                         it->second.cell_pos, it->second.tok_lo, it->second.tok_hi);
+@@ -446,16 +454,14 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_top_k(llm_graph_input_
+     // 512 tokens per device at a time, so their buffer (1 MiB per token at 262144 cells) does not grow with the ubatch.
+     // -sm tensor: every device scores and sorts its own tokens, then the index lists are gathered.  The rows do not depend
+     // on each other, so the lists are the same.  LLAMA_NC_TP_INDEXER=0: every device does all tokens.
+-    const auto it = kq_derived.find(mask);
+-    if (llama_nemochonk_derived_mask_enabled() && llama_nemochonk_sparse_topk_mode() == 3 && tokens > 8 && streams == 1 &&
+-            mask->type == GGML_TYPE_F16 && mask->ne[3] == 1 && llama_hint_device_rdna4(model.dev_layer(il)) &&
+-            it != kq_derived.end() && it->second.cell_pos != nullptr) {
++    if (dense_parts) {
+         static const bool tp_indexer = [] { const char * e = getenv("LLAMA_NC_TP_INDEXER"); return e == nullptr || atoi(e) != 0; }();
+         auto * dev = model.dev_layer(il);
+         const int64_t n_devs = tp_indexer && llm_split_mode_is_tensor_like(model.split_mode()) && ggml_backend_dev_is_meta(dev) ?
+             (int64_t) ggml_backend_meta_dev_n_devs(dev) : 1;
+         const bool    split    = n_devs > 1 && tokens >= 32*n_devs;
+-        const int64_t rows_max = 512*(split ? n_devs : 1);
++        // at most half the ubatch: the scores are never larger than the packed mask a reserve graph may hold instead
++        const int64_t rows_max = std::min<int64_t>(512, std::max<int64_t>(32, (tokens + 1)/2))*(split ? n_devs : 1);
+         const int64_t n_parts  = (tokens + rows_max - 1)/rows_max;
+ 
+         ggml_tensor * indices = nullptr;
+@@ -473,10 +479,6 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_top_k(llm_graph_input_
+             auto * m = ggml_view_2d(ctx0, mask, mask->ne[0], nt, mask->nb[1], t0*mask->nb[1]); // the shape only
+             auto * scores = ggml_lightning_indexer(ctx0, part(q, 2), keys, part(weights, 1), m);
+             ggml_lightning_indexer_add_kq_derived(scores, it->second.cell_pos, part(it->second.tok_lo, 0), part(it->second.tok_hi, 0));
+-            if (!ggml_backend_dev_supports_op(dev, scores)) {
+-                GGML_ASSERT(ip == 0);
+-                break;
+-            }
+             cb(scores, "indexer_score", il);
+             auto * idx = ggml_top_k(ctx0, scores, hparams.indexer_top_k);
+             if (split) {
+@@ -485,10 +487,8 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_top_k(llm_graph_input_
+             ggml_build_forward_expand(gf, idx); // before the next part, which reuses the memory of the scores
+             indices = indices ? ggml_concat(ctx0, indices, idx, 1) : idx;
+         }
+-        if (indices) {
+-            cb(indices, "indexer_top_k", il);
+-            return indices;
+-        }
++        cb(indices, "indexer_top_k", il);
++        return indices;
+     }
+     auto * scores = ggml_lightning_indexer(ctx0, q, keys, weights, mask_f16);
+     cb(scores, "indexer_score", il);
+-- 
+2.53.0
+
