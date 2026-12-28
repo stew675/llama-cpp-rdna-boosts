@@ -53,6 +53,40 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261227.031 amendment (r673, GitHub issue #676, register @zbldr): restore per-table routed host-weight splits on the cache-off path (`0019`)
+
+**What it carries.**  In `ggml_backend_sched_split_graph` (block `0019`), the r664 name-based `ffn_down` split
+alone merges gate and up into one larger split set.  Qwen4-35B-A3B and Flash-Next both have `n_ff < n_embd`
+(Swift Swift-Qwen4-35B-A3B tables are down 110 MiB, gate 66 MiB, up 66 MiB; the old `ne[0] > ne[1]` test matched
+gate/up and missed down), so on the reporter's pinned low-VRAM cache-off shape the merged split set is the wrong
+trade.  When the backend's delivery expert-cache band is 0 (cache disabled/streamed) the split pass now closes a
+split after every routed host-weight op (gate, up and down), restoring per-table splits; when the delivery cache
+is active it keeps the r664 name-based down split (measured slightly better there), and pool-backed masters still
+skip the split.  `GGML_SCHED_SPLIT_AFTER_DOWN=0` still disables all of it.  Scheduler-only, exact, no new env var,
+option, `#define`, block or numeric register row.
+
+**Measurements.**  Exact Swift model on gfx1100 with 16 GiB emulated (`gpu-ballast --leave-free 15.95`), reporter
+flags; with the reporter's upstream-ClassLRU arg toggle (`MOE_EXPERT_CACHE_MIB=0`) the split log goes 8/27 ->
+24/43 tables and cold 3977-token pp 1618-1631 -> 1654-1663 t/s, hit-571 pp 1027-1041 -> 1043-1056 t/s; the
+reporter's ~17 % gfx1101 delta did not reproduce on gfx1100/gfx1201 (gfx1201 split arms within ~1 %), so the
+mechanism is pinned and the magnitude remains theirs.  Default vs `GGML_SCHED_SPLIT_AFTER_DOWN=0` greedy text is
+identical (`79 chars sha=8dbb49155be7`, exact Swift, cache-off); NemoChonk UD-Q8_K_XL numeric row still reads
+`117 chars sha=77e8cc853f26` default vs switch off.  Delivery arena vs upstream ClassLRU on the low-memory shape:
+explicit 1536 sustained gen 173.28 vs 173.74 t/s, auto arena (drop `--moe-cache-mib`, 1854 MiB plain fallback)
+175.04, auto + `--spec-draft-mtp-vocab auto` **180.82 (+4.1 %)**; delivery prefill ~3-4 % above ClassLRU.
+Recommendation delivered to the reporter: keep `-ncmoe 8 --host-experts pinned`, drop `--moe-cache-mib 1536`
+(let the delivery arena auto-size) and add `--spec-draft-mtp-vocab auto`; no upstream-mixed support is added.
+
+**Placement and validation.**  Block `0019` only (commit message carries the r673 note); no block added, renumbered
+or retired.  `scripts/validate-set.sh` PASS (strict 21/21 fresh-tarball apply, tree match, whitespace OK, closure
+17 within ratchet 32, block syntax 73 within 76, rung 0 unexplained, hub churn 0, credit 66 handles / 257 rows / 0
+debt, numeric register 66 rows); canonical `gate-prefill-logits.sh` **0.000000 / 100.000 %** PASS; coherence
+Qwen3.5-4B Q8_0 `111 chars sha=7e6229b260f6` on 1 GPU and 3-GPU `-sm tensor`; NemoChonk UD-Q8_K_XL 8K `117 chars
+sha=77e8cc853f26` default == switch off; `check-gen-docs.sh`, `check-credit.sh`, `check-shlib-symbols.sh` 16/16.
+Records: `WORKLOG.md` 261227.031; `INVARIANTS.md` r673;
+`benchmarks/2026-12-27-issue676-pinned-split-lowmem.md`; `CONTRIBUTORS.md` issue #676; `DIAGNOSTIC.md` §70;
+`scripts/numeric-defaults.tsv` `r656-nemochonk-split-after-down`.
+
 ### 261227.030 amendment (r672, contributor PR #673, register @briansp2020): RDNA4 dense NVFP4 on MMB default ON (`GGML_CUDA_MMB_NVFP4=0` restores MMQ) (`0006`)
 
 **What it carries.**  `mmb_wtype_mask()` and `mmb_dense_tmask()` (`ggml/src/ggml-cuda/mmb.cu`, block `0006`) admit

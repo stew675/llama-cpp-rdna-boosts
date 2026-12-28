@@ -24,6 +24,21 @@ gamut; the **v1** record (curl + `/completion`) is preserved for history.
 > clean-apply build; depth-16384 3-GPU hybrid 38.71 t/s unpinned) and the
 > benchy depth-16384 protocol in `wip/HANDOFF.md`.
 
+## 2026-12-27 — issue #676 pinned split-after-down on cache-off and the 16 GiB recommendation (r673)
+
+**`WORKLOG.md` 261227.031** + [`2026-12-27-issue676-pinned-split-lowmem.md`](2026-12-27-issue676-pinned-split-lowmem.md) —
+GitHub issue #676 (`@zbldr`, gfx1101 RX 7800 XT 16 GiB, `-ncmoe 8 --host-experts pinned`, upstream ClassLRU via a
+reporter arg toggle) bisected a regression to r664.  The r664 `ffn_down`-name split merges gate+up into one larger
+split set on Qwen4/Flash-Next (`n_ff < n_embd`: Swift tables are down 110 MiB, gate/up 66 MiB each; old `ne0>ne1`
+matched gate/up and missed down).  r673 keeps the name rule with the delivery cache active and closes a split after
+every routed host-weight op again on the cache-off (streamed) path; pool-backed skip unchanged.  Exact Swift model,
+gfx1100 16 GiB emulated: ClassLRU split 8->24 tables, cold 3977-token pp 1618-1631 -> 1654-1663 t/s, hit-571 pp
+1027-1041 -> 1043-1056; the reporter's 17 % gfx1101 delta did not reproduce here (gfx1201 split arms within 1 %);
+text identical `79 chars sha=8dbb49155be7`, NemoChonk anchor `117 chars sha=77e8cc853f26`.  Delivery arena beats
+ClassLRU on this low-memory shape: explicit 1536 173.28 vs 173.74 sustained gen, auto arena (drop
+`--moe-cache-mib`, 1854 MiB) 175.04, and auto + `--spec-draft-mtp-vocab auto` **180.82 (+4.1 %)** with ~3-4 %
+higher prefill.
+
 ## 2026-12-27 — PR #673 RDNA4 dense NVFP4 on MMB default ON (r672)
 
 **`WORKLOG.md` 261227.030** + [`2026-12-27-pr673-mmb-nvfp4-dense-rdna4.md`](2026-12-27-pr673-mmb-nvfp4-dense-rdna4.md) —
