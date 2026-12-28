@@ -1,0 +1,41 @@
+From 8b577925fa82da897fb6c157b89ada438d5d9f7d Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Mon, 28 Dec 2026 09:56:42 -0800
+Subject: [PATCH] ggml-cuda: gfx1100 split-key attention for batches of up to
+ 48 tokens (was 8)
+
+---
+ ggml/src/ggml-cuda/fattn-prefill-rdna3.cu | 8 ++++----
+ 1 file changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/fattn-prefill-rdna3.cu b/ggml/src/ggml-cuda/fattn-prefill-rdna3.cu
+index 1b44f2befd..4e6bd66959 100644
+--- a/ggml/src/ggml-cuda/fattn-prefill-rdna3.cu
++++ b/ggml/src/ggml-cuda/fattn-prefill-rdna3.cu
+@@ -20,8 +20,8 @@
+ // The mask is the derived form (cell positions and per-token visible ranges, src[GGML_FA_EXT_SRC_KQ_DERIVED_*]) or the packed
+ // f16 one, of which only -inf or not is read.
+ //
+-// Decode and verify batches (1..8 tokens) take the same kernel with 4 tokens per block and the keys split into parts, one block
+-// per part, KV head and 4 tokens; flash_attn_combine_results adds the parts up.
++// Decode and verify batches and short reads (1..48 tokens) take the same kernel with 4 tokens per block and the keys split
++// into parts, one block per part, KV head and 4 tokens; flash_attn_combine_results adds the parts up.
+ 
+ #include "fattn-prefill-rdna3.cuh"
+ #include "common-reduce.cuh"
+@@ -49,10 +49,10 @@ static constexpr int P3_KSTR = P3_D + 8;    // sK row stride (halves)
+ static constexpr int P3_VSTR = P3_TILE + 8; // sV row stride (halves)
+ static constexpr int P3_PF   = 2;           // fragments read ahead of their WMMAs
+ static constexpr int P3_ND   = P3_D / 16;   // WMMA steps over the head dimension
+-static constexpr int P3_MAXQ_DEC = 8;       // widest decode / verify batch
++static constexpr int P3_MAXQ_DEC = 48;      // widest batch with the keys in parts (even with the generic kernel at ~64, behind it above)
+ static constexpr int P3_MAX_PARTS = 96;     // fixed decode key-part count: a tile is always part t % P3_MAX_PARTS, so the
+                                             // split does not move with the padded KV extent or the query width
+-static constexpr int P3_MINQ = 192;         // below this the generic kernel is as fast or faster (crossover ~110)
++static constexpr int P3_MINQ = 192;         // from here on the keys in one part; the generic kernel takes the batches in between
+ 
+ #if P3_RDNA3
+ typedef _Float16 p3_half2  __attribute__((ext_vector_type(2)));
+-- 
+2.53.0
+
