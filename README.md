@@ -34,7 +34,7 @@ The work in this repository always attempts to adhere to the following mantra:
 
 and a corollary rule:
 
-> "Any change that trades speed for correctness must never be enabled by default"
+> "Any change that sacrifices correctness for greater speed must never be enabled by default"
 
 Whenever something is discovered that diverges from this mantra, we will be honest about it, and we will fix it.
 Repository users are encouraged to file issue reports if numerics correctness criteria are observed to not be met.
@@ -266,7 +266,7 @@ under the r382 numbering, are in
 That is to say, layer `F(k)` may reference only `F(0..k-1)` — no block may use a symbol, header, field, `#define`, option or variable a
 LATER block introduces (checked mechanically by `scripts/check-block-closure.py`, 0 rows at r383).
 
-This oragnizational property is what makes each block independently applicable and independently testable.  
+This organizational property is what makes each block independently applicable and independently testable.  
 
 | layer | what it owns | blocks |
 |---|---|---|
