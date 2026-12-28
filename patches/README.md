@@ -53,6 +53,28 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261228.010 amendment (r681, `TODO` #506 closure): the BF16 cuBLAS temp-output path divides the C batch stride by the actual C element size (`0012`)
+
+**What it carries.**  `ggml_cuda_mul_mat_cublas_impl` (`ggml/src/ggml-cuda/mm.cu`, block `0012`) halves
+`nbd2`/`nbd3` for the BF16/F16 `dst_temp` output when `prefer_f32_output` is false (RDNA3, RDNA3_5, RDNA4_M,
+CDNA), but the upstream src0-broadcast-across-dim-3 `cublasGemmStridedBatchedEx` branch still computed
+`stride_c = nbd2 / ggml_type_size(dst->type)` -- dividing the already BF16-scaled byte stride by dst's F32
+size 4.  On gfx1100/gfx1151 that gave half the C batch stride, so `type_a=bf16,type_b=f32,m=1,n=37,k=4,
+bs=[8,1],nr=[1,3]` (the upstream PR #35989 regression case) left half of each batch unwritten (`ERR ~2.1`,
+run-to-run variation).  The stride now divides `nbd2` by the element size of the C type actually passed to
+cuBLAS (`sizeof(float)` for the direct F32 path, `sizeof(cuda_t)` for the temp).  RDNA4's
+`prefer_f32_output` path was already correct (`c_ts == 4 == sizeof(dst->type)`), so its arithmetic is
+unchanged.  No block, option, env var, define or default moved.
+
+**Validation.**  `test-backend-ops test -b ROCm0 -o MUL_MAT` on gfx1100 (`fingon`) **4126/4126** (was 4125/4126
+with the single BF16 failure; the failing case also reproduced on gfx1151 `halo` pre-fix at `ERR ~2.6` and the
+targeted case passes fixed; gfx1201 (`soar`) already passed pre-fix and is unchanged);
+`GGML_CUDA_CUBLAS_COMPUTE_TYPE=bf16` and default pass the case, `=f32` passes as control; coherence Qwen3.5-9B
+Q8_0 `116 chars sha=0fcee4c7c9cb`; whole-set `all` build rc 0; `validate-set.sh` PASS; canonical KLD
+**0.000000 / 100.000 %** (gfx1201); `check-shlib-symbols.sh` 16/16, `check-gen-docs.sh` OK,
+`check-credit.sh` 66 handles / 260 rows / 0 debt; cross-arch gfx1100/gfx1151/gfx1201 builds and the targeted
+case green.  See `INVARIANTS.md` r681 and `WORKLOG.md` 261228.010/011.
+
 ### 261228.008 amendment (r680, contributor PR #679, register @briansp2020): RDNA4 4-head lightning-indexer fast kernels and Q8_0 K/V + indexer decode paths (`0000` + `0012`)
 
 **What it carries.**  Block `0012`'s `lightning-indexer.cu` gains two RDNA4 arms replacing

@@ -16,6 +16,31 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261228.010 (r681, `TODO` #506 closed) -- BF16 cuBLAS temp-output batch stride uses the actual C element size (`0012`); release `v20-96585a55b-r681` prepared
+
+**Root cause / fix.**  `TODO` #506's lone gfx1100 `MUL_MAT` failure
+(`type_a=bf16,type_b=f32,m=1,n=37,k=4,bs=[8,1],nr=[1,3]`, ERR ~2.1 with run-to-run variation) was a
+block `0012` regression in the upstream src0-broadcast-across-dim-3 branch of
+`ggml_cuda_mul_mat_cublas_impl` (`ggml/src/ggml-cuda/mm.cu`).  Block `0012`'s `prefer_f32_output` false path
+(RDNA3, RDNA3_5, RDNA4_M, CDNA) allocates a BF16/F16 `dst_temp` and halves `nbd2`/`nbd3` to that element
+size, but the new branch still divided `nbd2` by `ggml_type_size(dst->type)` (F32 = 4), truncating the batch
+stride (`n=37` -> 18) and leaving half of each batch unwritten.  The same case reproduced pre-fix on gfx1151
+(`ERR ~2.6`); gfx1201 passes because its `prefer_f32_output` path writes F32 directly (stride 37 either way).
+The stride now uses the element size of the C type actually passed to cuBLAS
+(`cu_data_type == CUDA_R_32F ? sizeof(float) : sizeof(cuda_t)`); block `0012`'s commit message carries the
+r681 note.  No block, option, env var, define or default changed.
+
+**Validation (tree `aade4e40188e4c0a579c21c0e7d278930d1e4db6`, derived tip `fc296ae34`; gfx1100 unless noted).**
+`test-backend-ops test -b ROCm0 -o MUL_MAT` **4126/4126** on gfx1100 (was 4125/4126; the failing case repeated
+3/3 PASS fixed and with `GGML_CUDA_CUBLAS_COMPUTE_TYPE=bf16`, `=f32` control PASS); targeted case PASS on
+gfx1201 (`soar`, pre-fix PASS) and to be rechecked on gfx1151 (`halo`) after the release sync; coherence
+Qwen3.5-9B Q8_0 `116 chars sha=0fcee4c7c9cb`; whole-set `all` build rc 0; `validate-set.sh` PASS (strict
+21/21 fresh-tarball apply, tree match, whitespace OK, closure 17 within 32, block syntax 73 within 76, rung 0
+unexplained, hub churn 0, credit 66 handles / 260 rows / 0 debt, numeric 71 rows); `check-shlib-symbols.sh`
+16/16; `check-gen-docs.sh` OK; `check-credit.sh` PASS.  `release.json` derived `v20-96585a55b-r681` (base
+`96585a55b`, 20 official + 1 temporary = 21 default blocks, 0 optional, tree `aade4e40188e4c0a579c21c0e7d278930d1e4db6`,
+tip `fc296ae34`).  Records: `patches/README.md` 261228.010, `INVARIANTS.md` r681.
+
 ## 261228.009 (r680) -- release actions: `v20-96585a55b-r680` tagged/pushed, fork `rdna-boosts` refreshed; cross-arch and offline tests green; container publish owed
 
 **Release state.**  Integration commit `27af69039e13a99f26529063f331fde8057cb70f` on `main` tagged annotated
