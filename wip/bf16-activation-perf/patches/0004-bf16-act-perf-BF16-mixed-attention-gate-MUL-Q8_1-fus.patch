@@ -1,0 +1,161 @@
+From 1144b89abc7ce6060cf08484bb2f33d03636b3dc Mon Sep 17 00:00:00 2001
+From: Stew Forster <ci@rdna-boosts.invalid>
+Date: Mon, 28 Dec 2026 17:30:23 -0600
+Subject: [PATCH] bf16-act-perf: BF16 mixed attention-gate MUL -> Q8_1 fusion
+
+---
+ ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu | 51 +++++++++++++++++++++++
+ ggml/src/ggml-cuda/unary.cu              | 52 ++++++++++++++++++++++--
+ 2 files changed, 99 insertions(+), 4 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+index 9da9fb90f..277b09f57 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+@@ -3100,6 +3100,54 @@ static int ggml_cuda_gdn_norm_gate_bf16_try_fuse(ggml_backend_cuda_context * cud
+     return mul_idx - s;
+ }
+ 
++// BF16 mixed attention-output gate (qwen4exp / qwen35): the gate UNARY produced gate_sigmoid (BF16, by its own node
++// because the gate view can alias the attention output's buffer), then MUL(BF16 gate_sigmoid, F32 attention output) ->
++// BF16, then RESHAPE + wo matmul (quantized).  This launches at the MUL, writes the wo matmul's Q8_1 rows from the
++// BF16-rounded product and skips the MUL and its RESHAPE.  GGML_CUDA_FUSE_CONT_GATE_Q8_1=0: off.
++static bool ggml_cuda_attn_gate_bf16_on() {
++    static const bool on = [] { const char * e = getenv("GGML_CUDA_FUSE_CONT_GATE_Q8_1"); return e == nullptr || atoi(e) != 0; }();
++    return on;
++}
++
++static int ggml_cuda_attn_gate_bf16_try_fuse(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i) {
++    if (!ggml_cuda_attn_gate_bf16_on()) {
++        return 0;
++    }
++    const ggml_tensor * mul = cgraph->nodes[i];
++    if (mul->op != GGML_OP_MUL || mul->type != GGML_TYPE_BF16 || i + 2 >= cgraph->n_nodes ||
++            cgraph->nodes[i + 1]->op != GGML_OP_RESHAPE || cgraph->nodes[i + 1]->src[0] != mul) {
++        return 0;
++    }
++    const ggml_tensor * un = nullptr, *other = nullptr;
++    for (int k = 0; k < 2; ++k) {
++        const ggml_tensor * t = mul->src[k];
++        if (t != nullptr && t->op == GGML_OP_UNARY && t->type == GGML_TYPE_BF16) {
++            un = t; other = mul->src[1 - k];
++            break;
++        }
++    }
++    if (un == nullptr || other == nullptr || other->type != GGML_TYPE_F32 || !ggml_is_contiguous(other) ||
++            !ggml_is_contiguous(mul) || !ggml_are_same_shape(other, un) || !ggml_is_contiguous(un) ||
++            un->nb[0] != sizeof(nv_bfloat16)) {
++        return 0;
++    }
++    const enum ggml_unary_op uop = ggml_get_unary_op(un);
++    if (uop != GGML_UNARY_OP_SIGMOID && uop != GGML_UNARY_OP_SILU && uop != GGML_UNARY_OP_SOFTPLUS) {
++        return 0;
++    }
++    const ggml_cuda_use_counts * uc = (const ggml_cuda_use_counts *) cuda_ctx->use_counts_cur;
++    if (ggml_cuda_use_count(cgraph, un, uc) != 1) {
++        return 0;
++    }
++    const ggml_tensor * mm = ggml_cuda_find_mul_q8_1_matmul(cgraph, i, mul,
++            ggml_cuda_use_count(cgraph, mul, uc), uc);
++    if (mm == nullptr || cgraph->nodes[i + 2] != mm) {
++        return 0;
++    }
++    ggml_cuda_op_unary_mul_q8_1(*cuda_ctx, const_cast<ggml_tensor *>(un), const_cast<ggml_tensor *>(mul), mm, nullptr, nullptr);
++    return 1;
++}
++
+ // Census only (GGML_CUDA_FUSE_GDN_NORM_GATE_CENSUS=1 with the switch off): the SILU gate the widened matcher WOULD
+ // have taken, counted at the same node as the fused ones so the OFF arm is symmetric and provably not vacuous.  Inert
+ // unless the census is on, so a passing run never pays for the extra match.
+@@ -6285,6 +6333,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+     if (const int n_gdn_norm_gate_bf16 = ggml_cuda_gdn_norm_gate_bf16_try_fuse(cuda_ctx, cgraph, i)) {
+         return n_gdn_norm_gate_bf16;
+     }
++    if (const int n_attn_gate = ggml_cuda_attn_gate_bf16_try_fuse(cuda_ctx, cgraph, i)) {
++        return n_attn_gate;
++    }
+     // A skipped GDN output norm is recomputed by the gate kernel, which reads xn and w directly, so its own
+     // MUL node is dead: skip it too instead of letting it run unfused over a norm output nobody wrote.
+     if (cuda_ctx->gdn_norm_pending != nullptr && cgraph->nodes[i] == cuda_ctx->gdn_norm_pending) {
+diff --git a/ggml/src/ggml-cuda/unary.cu b/ggml/src/ggml-cuda/unary.cu
+index 7ab0eb81b..31a226529 100644
+--- a/ggml/src/ggml-cuda/unary.cu
++++ b/ggml/src/ggml-cuda/unary.cu
+@@ -620,6 +620,36 @@ static __global__ void unary_gated_q8_1_op_kernel(const T * x, const T * g, bloc
+     }
+ }
+ 
++// Gating MUL (unary BF16 result * F32 other -> BF16) feeding a single MMVQ matmul: writes the Q8_1 rows of the BF16
++// product for the per-graph arena.  The unary result was computed by its own node (the gate buffer can be reused by the
++// attention output before the MUL), so this reads the already-gated BF16 tensor and the F32 operand, rounds the product
++// to BF16 as the unfused MUL stores it, then quantizes the BF16-rounded value exactly as quantize_q8_1<bf16> does.
++static __global__ void unary_mul_bf16_f32_q8_1_kernel(const nv_bfloat16 * x, const float * g, block_q8_1 * y,
++        const int64_t k, const int64_t row_len) {
++    ggml_cuda_pdl_lc();
++    const int64_t i = int64_t(blockDim.x)*blockIdx.x + threadIdx.x;
++    if (i >= k) {
++        return;
++    }
++    const float v = ggml_cuda_cast<float>(ggml_cuda_cast<nv_bfloat16>(ggml_cuda_cast<float>(x[i]) * g[i]));
++
++    const int64_t blocks_per_row = (GGML_PAD(row_len, MATRIX_ROW_PADDING)) / QK8_1;
++    const int64_t ib = (i / row_len) * blocks_per_row + (i % row_len) / QK8_1;
++    const int lane = threadIdx.x % 32;
++
++    float amax = fabsf(v);
++    amax = warp_reduce_max<32>(amax);
++
++    const float  d = amax / 127.0f;
++    const int8_t q = amax == 0.0f ? 0 : roundf(v / d);
++    const int sum = warp_reduce_sum<32, true>((int) q);
++
++    y[ib].qs[lane] = q;
++    if (lane == 0) {
++        y[ib].ds = make_half2(d, d * sum);
++    }
++}
++
+ // unary_gated_q8_1_op_kernel whose `other` operand is the GDN output norm, RMS_NORM(xn) * w over 128-wide rows, computed
+ // here instead of by rms_norm_f32<256, true>: a 256-thread block holds rows 2b and 2b+1 (warps 0-3, 4-7).  rms_norm_f32
+ // puts 0 + x*x on threads 0..127 and 0 on 128..255, butterflies each warp, then butterflies the 8 warp sums (lanes 8..31
+@@ -742,9 +772,13 @@ static void ggml_cuda_op_unary_mul_q8_1_impl(ggml_backend_cuda_context & ctx,
+ 
+     const bool norm_bf16 = norm != nullptr && unary_src->type == GGML_TYPE_BF16 && other_src->type == GGML_TYPE_F32 &&
+                            mul_node->type == GGML_TYPE_BF16;
+-    GGML_ASSERT(norm_bf16 || (unary_src->type == GGML_TYPE_F32 && other_src->type == GGML_TYPE_F32 && mul_node->type == GGML_TYPE_F32));
+-    // the norm form reads its gate operand per (token, head) row: a token stride is fine there (see below)
+-    GGML_ASSERT((norm != nullptr || ggml_is_contiguous_1(unary_src)) && ggml_is_contiguous_1(other_src));
++    const bool mixed_bf16 = norm == nullptr && unary_src->type == GGML_TYPE_BF16 && other_src->type == GGML_TYPE_F32 &&
++                            mul_node->type == GGML_TYPE_BF16;
++    GGML_ASSERT(norm_bf16 || mixed_bf16 ||
++                (unary_src->type == GGML_TYPE_F32 && other_src->type == GGML_TYPE_F32 && mul_node->type == GGML_TYPE_F32));
++    // the norm form reads its gate operand per (token, head) row: a token stride is fine there (see below);
++    // the mixed BF16 form reads the already-gated BF16 tensor (the gate view buffer may alias the attention output)
++    GGML_ASSERT((norm != nullptr || mixed_bf16 || ggml_is_contiguous_1(unary_src)) && ggml_is_contiguous_1(other_src));
+ 
+     const int64_t k  = ggml_nelements(mul_node);
+     const int64_t nc = unary_src->ne[0];
+@@ -788,9 +822,19 @@ static void ggml_cuda_op_unary_mul_q8_1_impl(ggml_backend_cuda_context & ctx,
+     }
+     // Stale-source guard (see q8_1_src_range_ok): abort loudly instead of faulting on a reallocated
+     // compute buffer.
+-    if (!ctx.q8_1_src_range_ok(unary_src, unary_src->data) || !ctx.q8_1_src_range_ok(other_src, other_src->data)) {
++    if (!ctx.q8_1_src_range_ok(mixed_bf16 ? unary_node : unary_src, mixed_bf16 ? unary_node->data : unary_src->data) ||
++        !ctx.q8_1_src_range_ok(other_src, other_src->data)) {
+         GGML_ABORT("fatal error");
+     }
++    if (mixed_bf16) {
++        GGML_ASSERT(unary_node->nb[0] == sizeof(nv_bfloat16) && ggml_is_contiguous(unary_node) &&
++                    ggml_is_contiguous(other_src) && ggml_are_same_shape(unary_node, other_src) &&
++                    k % QK8_1 == 0 && row_len % QK8_1 == 0);
++        ggml_cuda_kernel_launch(unary_mul_bf16_f32_q8_1_kernel, lp,
++                (const nv_bfloat16 *) unary_node->data, (const float *) other_src->data, (block_q8_1 *) y,
++                k, row_len);
++        return;
++    }
+     ggml_cuda_kernel_launch(unary_gated_q8_1_op_kernel<op, float>, lp,
+             (const float *) unary_src->data, (const float *) other_src->data, (block_q8_1 *) y,
+             k, nc, unary_stride / sizeof(float), other_stride / sizeof(float), row_len, (float *) nullptr);
+-- 
+2.98.0
+

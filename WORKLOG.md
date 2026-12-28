@@ -16,6 +16,19 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261228.023 (r684, campaign) -- bf16-activation-perf: BF16 mixed attention-gate MUL -> Q8_1 fusion (`1144b89ab`)
+
+Added the BF16 attention-output gate MUL -> Q8_1 producer fusion on the local `~/llama.cpp` `bf16-act-perf` branch
+(`ggml_cuda_attn_gate_bf16_try_fuse` in `ggml-cuda-try-fuse.cu`, `unary_mul_bf16_f32_q8_1_kernel` in `unary.cu`;
+gated by `GGML_CUDA_FUSE_CONT_GATE_Q8_1`).  The gate UNARY still runs itself: the gate view aliases `Qcur_full`'s
+buffer, which the allocator reuses for the attention output before the MUL, so the fused kernel reads the already
+computed BF16 `gate_sigmoid`, rounds the product to BF16 and writes the `attn_output` Q8_1 rows, skipping the MUL and
+its RESHAPE.  Bit-identical to the unfused chain (BF16 Qwen4 greedy hashes `c5df6febf0a7` short / `8410e4da2a58`
+long, both identical with `GGML_CUDA_FUSE_CONT_GATE_Q8_1=0`); F32 coherence `7e6229b260f6` unchanged.  Qwen4 Q4_K_M
+`llama-bench -p 512 -n 32 -r 2 -at f32,bf16`: BF16 tg32 90.87 -> 91.30 t/s (F32 96.76; ~5.6 % behind), pp512 3092.2
+vs F32 3832.9.  Delivery `patches/`, `release.json` and block structure untouched; backup patch
+`wip/bf16-activation-perf/patches/0004-*.patch`; records in `MEASUREMENTS.md` §9, `README.md`, `NEXT-SESSION-PROMPT.md`.
+
 ## 261228.022 (r684, campaign) -- bf16-activation-perf: BF16 GDN decode fusions on campaign branch (`337738db3`)
 
 Extended three F32-only GDN decode fusions to BF16 streams on the local `~/llama.cpp` `bf16-act-perf` branch (never

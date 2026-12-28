@@ -153,6 +153,18 @@ F32), pp512 essentially unchanged (3105.7 vs 3097.6 t/s), and the short-prompt k
 launches.  Numbers and checks are in §8 of [`MEASUREMENTS.md`](MEASUREMENTS.md); backup patch is
 `patches/0003-*.patch`.
 
+### 2.4.2 Campaign-branch progress (2026-12-28, fourth unit, `~/llama.cpp` `1144b89ab`)
+
+Added the BF16 mixed attention-output gate MUL -> Q8_1 producer fusion (`ggml_cuda_attn_gate_bf16_try_fuse` in
+`ggml-cuda-try-fuse.cu`, `unary_mul_bf16_f32_q8_1_kernel` in `unary.cu`): the gate UNARY result (BF16) times the F32
+attention output rounded to BF16 and quantized for the `attn_output` MMVQ matmul, skipping the MUL and its RESHAPE.
+The gate UNARY node still runs itself: in the BF16 graph the gate view is a view of `Qcur_full`, whose buffer the
+allocator reuses for the attention output before the MUL, so the fusion must read the already-computed BF16 unary
+tensor rather than recomputing sigmoid from the gate view at the MUL node (the first attempt that skipped the UNARY
+read aliased memory and was discarded).  Bit-identical to the unfused BF16 chain (A/B with
+`GGML_CUDA_FUSE_CONT_GATE_Q8_1=0` identical), BF16 tg32 90.87 -> 91.30 t/s (~5.6 % below F32).  Numbers in §9 of
+[`MEASUREMENTS.md`](MEASUREMENTS.md); backup patch `patches/0004-*.patch`.
+
 ### 2.5 Profile evidence (Qwen4-35B-A3B GSQ-RCO-IQ3_S)
 
 Server on the `runme` recipe (Q8_0 KV, 262144 context, `--spec-type draft-mtp --spec-draft-n-max 2`,

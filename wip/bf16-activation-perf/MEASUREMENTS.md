@@ -382,3 +382,36 @@ Next decode-band targets: the qwen4exp attention output gate (mixed BF16/F32 `si
 remaining `quantize_q8_1`/`quantize_mmq_q8_1` producer gaps, and the 600 BF16->F32 casts for F32 router weights
 (MMVF F32 weight + BF16 src1 direct, with a backend capability gate).  Prefill still needs the dense MMB exact BF16
 in/out and MMQ dense GLU/pair fusions.
+
+
+---
+
+## 9. Session checkpoint 2026-12-28, fourth unit (campaign branch `bf16-act-perf` commit `1144b89ab`)
+
+Base remains `dc4e2bfc4`; backup patch
+`wip/bf16-activation-perf/patches/0004-bf16-act-perf-BF16-mixed-attention-gate-MUL-Q8_1-fus.patch` restores it on top
+of 0001-0003 (tree `df31869e579ef1a8c0beaae855c949fa9221f920`).
+
+Landed:
+* **BF16 mixed attention-output gate MUL -> Q8_1** (`ggml-cuda-try-fuse.cu`, `unary.cu`):
+  `ggml_cuda_attn_gate_bf16_try_fuse` at the BF16 MUL (`mul->type == BF16`, one UNARY BF16 operand + one contiguous F32
+  operand of the same shape, feeding RESHAPE + quantized MMVQ matmul), launching `unary_mul_bf16_f32_q8_1_kernel` to
+  round `bf16(op(z)) * f32` to BF16 and write the matmul's Q8_1 rows; skips the MUL + RESHAPE.  Gated by the existing
+  `GGML_CUDA_FUSE_CONT_GATE_Q8_1` switch.
+* Important trap found: the gate view is a view of `Qcur_full`, and the graph allocator reuses `Qcur_full`'s buffer
+  for the attention output before the MUL; a fusion that skips the gate UNARY and recomputes sigmoid from the view at
+  the MUL node reads overwritten memory (greedy text diverges).  The UNARY must run, and the fused kernel reads the
+  already-computed BF16 `gate_sigmoid` tensor.
+
+Measured gfx1201 (1x R9700, Qwen4 Q4_K_M `llama-bench -p 512 -n 32 -r 2 -at f32,bf16`):
+
+| arm | pp512 t/s | tg32 t/s |
+|---|---:|---:|
+| F32 default | 3832.92 ± 78.00 | 96.76 ± 1.89 |
+| BF16 after unit 3 (`337738db3`) | 3105.65 ± 46.57 | 90.87 ± 0.06 |
+| BF16 after attention-gate MUL fusion (`1144b89ab`) | 3092.24 ± 23.36 | 91.30 ± 0.65 |
+
+Checks: BF16 Qwen4 Q4_K_M greedy text is unchanged both short (`The capital of France is`, n=16:
+`86 chars sha=c5df6febf0a7`) and long (`The quick brown fox jumps over the lazy dog`, n=12:
+`64 chars sha=8410e4da2a58`), identical with `GGML_CUDA_FUSE_CONT_GATE_Q8_1=0` on both prompts.  F32 default
+coherence remains `111 chars sha=7e6229b260f6`.

@@ -6,31 +6,33 @@ You are continuing the `bf16-activation-perf` campaign in `/home/stew675/llama-c
 
 ## State to start from
 
-- Delivery repo: branch `main`, latest handoff commit records worklog `261228.022` (delivery
+- Delivery repo: branch `main`, latest handoff commit records worklog `261228.023` (delivery
   `patches/`, `release.json` and block structure are UNCHANGED; do not edit them without explicit
   maintainer approval).
-- Experimental code tree: `~/llama.cpp`, local branch `bf16-act-perf`, HEAD **`337738db3`**, based on
+- Experimental code tree: `~/llama.cpp`, local branch `bf16-act-perf`, HEAD **`1144b89ab`**, based on
   `dc4e2bfc47e7f04973a671be79248351f90dadfe` (r684, tree `f4c5770791f208be505f9009efb1f0f67ad87397`).
-  Branch is local-only and NOT pushed. It is built in `~/llama.cpp/build-rocm` at `337738db3`
-  (tree `6774ddfe932e1b59eb35e00afff3e44ab165e06d`).
+  Branch is local-only and NOT pushed. It is built in `~/llama.cpp/build-rocm` at `1144b89ab`
+  (tree `df31869e579ef1a8c0beaae855c949fa9221f920`).
 - **Backup patches** (if `~/llama.cpp` is missing or needs rebuilding):
   `wip/bf16-activation-perf/patches/0001-*.patch` (commit `7a625fefe`),
-  `wip/bf16-activation-perf/patches/0002-*.patch` (commit `5a354f4a3`) and
-  `wip/bf16-activation-perf/patches/0003-*.patch` (commit `337738db3`). Restore with:
+  `wip/bf16-activation-perf/patches/0002-*.patch` (commit `5a354f4a3`),
+  `wip/bf16-activation-perf/patches/0003-*.patch` (commit `337738db3`) and
+  `wip/bf16-activation-perf/patches/0004-*.patch` (commit `1144b89ab`). Restore with:
   ```bash
   cd ~/llama.cpp && git checkout -b bf16-act-perf dc4e2bfc4 \
     && git am /home/stew675/llama-cpp-rdna-boosts/wip/bf16-activation-perf/patches/0001-*.patch \
               /home/stew675/llama-cpp-rdna-boosts/wip/bf16-activation-perf/patches/0002-*.patch \
-              /home/stew675/llama-cpp-rdna-boosts/wip/bf16-activation-perf/patches/0003-*.patch
+              /home/stew675/llama-cpp-rdna-boosts/wip/bf16-activation-perf/patches/0003-*.patch \
+              /home/stew675/llama-cpp-rdna-boosts/wip/bf16-activation-perf/patches/0004-*.patch
   ```
-  Verify the resulting tip has tree `6774ddfe932e1b59eb35e00afff3e44ab165e06d` before building; do not apply these patches
+  Verify the resulting tip has tree `df31869e579ef1a8c0beaae855c949fa9221f920` before building; do not apply these patches
   to `rdna-boosts` delivery patches or push them until a measured win and maintainer approval.
 - Campaign records: `wip/bf16-activation-perf/README.md` and `MEASUREMENTS.md`; update both as you
   work and add a `WORKLOG.md` entry (`261228.VVV` for the current date) at the end of a work unit.
   No new `TODO.md` items without asking the maintainer first; no delivery block/patches edits without
   explicit approval.
 
-## Already implemented on `bf16-act-perf` (`7a625fefe` + `5a354f4a3` + `337738db3`)
+## Already implemented on `bf16-act-perf` (`7a625fefe` + `5a354f4a3` + `337738db3` + `1144b89ab`)
 
 Unit 1 (`7a625fefe`):
 - Removed the per-matmul F32-temp wrapper for routes with native BF16 result support; TQ/cuBLAS/MMF/
@@ -77,21 +79,28 @@ Unit 3 (`337738db3`):
 - All three bit-identical to the unfused BF16 chain. `GGML_CUDA_FUSE_GATE_BETA_MERGED=0` under BF16
   also re-enables upstream's GDN prologue gather on qwen4exp (pre-existing structural switch effect).
 
-## Current measurements / profile (gfx1201, 1x R9700, r684 + `337738db3`)
+Unit 4 (`1144b89ab`):
+- BF16 mixed attention-output gate MUL -> Q8_1 (`ggml_cuda_attn_gate_bf16_try_fuse`,
+  `unary_mul_bf16_f32_q8_1_kernel`): the UNARY `gate_sigmoid` must run itself because its view buffer aliases
+  the attention output before the MUL; the fused kernel reads the already-computed BF16 gate tensor, rounds
+  `gate * F32` to BF16 and writes the `attn_output` Q8_1 rows, skipping the MUL + RESHAPE.
+
+## Current measurements / profile (gfx1201, 1x R9700, r684 + `1144b89ab`)
 
 Qwen4-35B-A3B Q4_K_M (`llama-bench -p 512 -n 32 -r 2 -at f32,bf16`, model
 `/llm/models/Qwen4/35B-A3B/Q4_K_M/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf`):
 
 | arm | pp512 t/s | tg32 t/s |
 |---|---:|---:|
-| F32 default (this session) | 3914.40 ± 57.66 | 96.61 ± 1.65 |
+| F32 default (this session) | 3832.92 ± 78.00 | 96.76 ± 1.89 |
 | F32 `LLAMA_FUSED_HC_MIX=0` (price control) | 3785.0 ± 28.5 | 73.04 ± 1.30 |
 | BF16 before campaign (`7a625fefe` base/previous) | 3046.4 ± 21.6 | 60.75 ± 1.23 |
 | BF16 after BF16 fused HC (unit 2 intermediate) | 3058.8 ± 10.2 | 71.83 ± 0.27 |
 | BF16 after shared-expert gate fusion (`5a354f4a3`) | 3097.6 ± 2.8 | 77.59 ± 2.87 |
-| BF16 after GDN decode fusions (`337738db3`, unit 3) | 3105.65 ± 46.57 | **90.87 ± 0.06** |
+| BF16 after GDN decode fusions (`337738db3`, unit 3) | 3105.65 ± 46.57 | 90.87 ± 0.06 |
+| BF16 after attention-gate MUL fusion (`1144b89ab`, unit 4) | 3092.24 ± 23.36 | **91.30 ± 0.65** |
 
-Checks green on `337738db3`:
+Checks green on `1144b89ab`:
 - Q4_K_M seed-42 n16 temp-0 text (`The capital of France is`, no `-lv`):
   BF16 `86 chars sha=c5df6febf0a7` (unchanged); long prompt `The quick brown fox jumps over the lazy dog` n12
   `64 chars sha=8410e4da2a58`, identical with `GGML_CUDA_FUSE_GDN_NORM_GATE=0` and with a BF16-only
@@ -113,9 +122,8 @@ sigmoid+mul+wo quantize). Follow-up: BF16 `hc_mix_up_collapse_q8_exact` 3.20 ms 
 
 ## Next steps in priority order
 
-1. **Close the remaining decode-band BF16 gaps (~6 % below F32 after unit 3).**
-   - qwen4exp attention output gate: mixed BF16 gate (sigmoid) x F32 attention output -> BF16 feeding
-     the `attn_output` (wo) Q8_1; add the BF16 mixed unary-mul-Q8_1 producer fusion.
+1. **Close the remaining decode-band BF16 gaps (~5.6 % below F32 after unit 4).**
+   - Remaining attention-gate/FFN elementwise BF16 gaps and the remaining quantize_q8_1 producers.
    - Remaining `quantize_q8_1` / `quantize_mmq_q8_1` producer gaps, and the 600
      `cpy_scalar_contiguous<bf16,float>` BF16->F32 casts for F32 router weights (MMVF F32 weight + BF16
      src1 direct, with a backend capability gate so non-CUDA stays F32-input).
