@@ -15,7 +15,7 @@ gates this hop ran.
 | **HOP-0** | baseline `6a7539b8c` (r674) | – | `3a418d240` | – | ok (`all` at r674 release) | `7e6229b260f6` (4B Q8_0 3-GPU, `-c 4096 -n 24`) | – | inherited r674 release evidence | **DONE** (baseline) |
 | **HOP-1** | `9c6a37dab..e7f360d90` | 15 | `845307a01` | PASS (0 LOST) | ok (`all`) | `7e6229b260f6` == HOP-0 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `8062/8062` x3; coherence 1 GPU + 3-GPU; gpu-faults clean; T-3 shared files OK; evidence recorded on `845307a01` | **DONE** 2026-12-27 |
 | **HOP-2** | `e7f360d90..3c13a6e30` | 14 | `f43133ac9` | PASS (0 LOST) | ok (`all`) | `7e6229b260f6` == HOP-1 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `8095/8095` x3; MUL_MAT `4053/4053` ROCm0; width probe PASS; `gate-moe-cache-cli` arms A-E PASS (F pre-fix control SKIP: no pre-r507 binary); cross-arch fingon/halo build+coherence PASS; gpu-faults clean; T-3 shared files OK; evidence recorded on `f43133ac9` | **DONE** 2026-12-27 |
-| **HOP-3** | `3c13a6e30..fd36a77cf` | 4 | — | — | — | — | — | — | pending (structural stop expected at `fa786e7e9`) |
+| **HOP-3** | `3c13a6e30..fa786e7e9` | 1+1 | `hop3-c757` = `6fae22ba2` | n/a (not closed) | not run | not run | — | — | **STOPPED 2026-12-27 at `fa786e7e9` (structural, 7 conflicts)** — `c75707e2f` resolved on branch `rebase-261227/hop3-c757`; carry left at HOP-2 `8d2304970`; awaiting maintainer decision D602 |
 | **HOP-4** | `fd36a77cf..96585a55b` | 6 | — | — | — | — | — | — | pending (final re-cut) |
 
 ---
@@ -89,3 +89,43 @@ gates this hop ran.
   `111 chars sha=7e6229b260f6`.  Evidence recorded for tree `f43133ac90da80325f5c61878d6f574788cea75a`:
   `coherence`, `gate-prefill-logits`, `flash-attn-op-matrix`, `mul-mat-op-matrix`, `width-probe`,
   `gate-moe-cache-cli`, `cross-arch-coherence`.
+
+---
+
+## HOP-3 — STOPPED at `fa786e7e9` (structural conflict) — 2026-12-27
+
+**Carried on side branch `rebase-261227/hop3-c757`:** `c75707e2f` (CUDA skinny mul_mat, NVIDIA-only) was
+resolved cleanly by union: `ggml/src/ggml-cuda/mm.cu` gained `#include "mm-small-m.cuh"` and upstream's
+`GGML_CUDA_CC_IS_NVIDIA(cc)` gemv16/small-M dispatch block placed after the delivery MMB block and before
+`ne67_mmvf`/`use_mmq_few`, keeping every delivery MMB/MMQ/MMF/MMQ-few band and `mm-small-k.cuh` include.
+Resolution commit tree `6fae22ba2cf7e8810c18826d17acb8cdbae8cd9a`.  **Not validated / not closed:** the hop
+stopped on the next commit, so the side branch is unvalidated carry WIP; carry branch was reset to the verified
+HOP-2 tip `8d2304970` (tree `f43133ac9`) for a clean checkpoint.
+
+**Structural conflict at `fa786e7e9` (`--act-type bf16`, 24 files, 20 shared):** 7 content conflicts on the
+carry branch — `src/llama-context.cpp`, `src/llama-context.h`, `src/llama-cparams.h`,
+`src/models/delta-net-base.cpp`, `src/models/qwen35.cpp`, `src/models/qwen35moe.cpp`,
+`src/models/qwen4exp.cpp` (`mm.cu` auto-merged after the `c757` resolution).  The conflicts are structural, not
+few-line unions:
+
+- `src/llama-context.cpp`: upstream splits `graph_reserve` into `graph_build_reserve` + wrapper and adds
+  `act_type_req/act_type`; the delivery's `graph_reserve` carries `packed_kq_mask`, `reserve_injection`, `lane`
+  and the node-budget check + two-lane scheduler reset.  Union requires porting the upstream split inside the
+  delivery signature/body.
+- `src/models/qwen4exp.cpp`: upstream's `qwen4exp_compute_type`/`to_type` BF16 activation plumbing conflicts
+  with the delivery's fused HC mixer/residual paths, its `build_layer_ffn(cur, il, cur_full, reduce_scatter)`
+  signature and its own `build_qsa_sel`/`build_qsa_sel_no_mem` region — the delivery graph is the default
+  (D403) and must not be replaced; the upstream BF16 capability must be added around it.
+- `src/models/delta-net-base.cpp`: upstream BF16 `win` cast + `cols = concat(win, x, 1)` conflicts with the
+  delivery's commented/reshaped conv-window path; union must keep the delivery snap path and add the BF16 cast.
+- `src/models/qwen35.cpp` / `qwen35moe.cpp`: upstream adds the logits-F32 `ggml_set_compute_type`/LM-head block
+  at the MTP head; delivery's MTP/draft graph must be checked so the block is not duplicated/lost.
+- `llama-context.h` / `llama-cparams.h`: additive `act_type_msg` / `act_type_req`+`act_type` fields — simple
+  appends after delivery fields.
+
+This is the structural stop named in `README.md` §2(a)/`TRAPS.md` T-300.  Per the maintainer's ping-pong
+procedure, the next step is to move pristine `rebase-261227/up` to `fa786e7e9` (already there) and re-cut the
+delivery blocks onto it one at a time, resolving each block's conflicts with the delivery approach as priority
+and upstream's BF16 activation capability added around it, then validate the full delivery feature set and re-cut
+the delivery patch set at that baseline.  **That re-cut/union is an OPEN maintainer decision (D602) — no
+delivery patch file or `release.json` was changed.**

@@ -16,6 +16,24 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261227.037 (r674) -- upstream re-base `upstream-rebase-261227`: HOP-3 stopped at structural `fa786e7e9` (`--act-type bf16`); D602 open
+
+**HOP-3 stop (2026-12-27).**  `c75707e2f` (CUDA skinny mul_mat, NVIDIA-only) was carried and resolved by union
+(`mm.cu`: add `mm-small-m.cuh` include, place upstream's `GGML_CUDA_CC_IS_NVIDIA(cc)` gemv16/small-M dispatch
+block after the delivery MMB block before `use_mmq_few`, keeping every delivery band/include; tree
+`6fae22ba2cf7e8810c18826d17acb8cdbae8cd9a`), preserved on branch `rebase-261227/hop3-c757` (unvalidated).  The
+next commit `fa786e7e9` `--act-type bf16` (24 files, 20 shared) produced **7 structural conflicts**:
+`src/llama-context.cpp` (upstream `graph_build_reserve` split vs delivery extended `graph_reserve` +
+node-budget/two-lane reset), `src/llama-context.h` + `src/llama-cparams.h` (additive act_type fields),
+`src/models/delta-net-base.cpp` (BF16 window cast/concat vs delivery conv-window path), `src/models/qwen35.cpp`
++ `qwen35moe.cpp` (logits-F32 MTP head block), `src/models/qwen4exp.cpp` (upstream BF16 compute-type plumbing
+vs delivery fused HC mixer/residual, `build_layer_ffn(..., cur_full, reduce_scatter)` signature and
+`build_qsa_sel*` region; D403 delivery graph is default).  `mm.cu` had auto-merged.  Cherry-pick aborted before
+staging; carry reset to verified HOP-2 tip `8d2304970` (tree `f43133ac90da80325f5c61878d6f574788cea75a`), clean;
+`rebase-261227/up` at `fa786e7e9`.  **D602 is OPEN** (`DECISIONS.md`): no delivery code dropped, no patch file or
+`release.json` changed; maintainer approval requested before the ping-pong re-cut at `fa786e7e9` (delivery
+mechanism/priority kept, upstream opt-in BF16 capability unioned around it).
+
 ## 261227.036 (r674) -- upstream re-base `upstream-rebase-261227`: HOP-2 carried (`e7f360d90..3c13a6e30`)
 
 **HOP-2 (DONE 2026-12-27).** 14 commits carried, all auto-merged, carry tip `8d2304970`, tree

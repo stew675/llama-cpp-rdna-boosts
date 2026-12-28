@@ -45,3 +45,24 @@ STOP and ask; do not silently pick.  No measurement here is assumed — an op-le
 path whose default moves.
 
 **Status:** WATCH — no decision needed yet; resolve at HOP-3 if the conflict is structural.
+
+### D602 — OPEN: ping-pong re-cut at `fa786e7e9` (`--act-type bf16` structural stop)
+
+**Question for the maintainer.**  HOP-3 stopped at `fa786e7e9` with 7 structural conflicts (see `LEDGER.md`
+HOP-3): `llama-context.{cpp,h}` graph-reserve split + cparams fields, `delta-net-base.cpp` BF16 conv-window,
+`qwen35.cpp`/`qwen35moe.cpp` logits-F32 MTP block, and `qwen4exp.cpp` BF16 compute-type plumbing against the
+delivery's fused HC mixer/residual and `build_layer_ffn(..., cur_full, reduce_scatter)` graph.
+
+**Proposed union (needs approval).**  Follow the ping-pong procedure: keep `rebase-261227/up` at `fa786e7e9`,
+create `rebase-261227/set` from pristine `fa786e7e9` via `scripts/apply-all.sh`, resolve each delivery block
+that refuses to apply in the source tree, keeping every delivery mechanism/default (D403 qwen4exp graph, delivery
+HC fusions, two-lane scheduler, node-budget check, MTP graph) as priority and adding upstream's opt-in BF16
+activation capability around it (`act_type_req`/`act_type`, `qwen4exp_compute_type`/`to_type`, BF16 conv-window
+cast, logits-F32 head).  `--act-type bf16` remains opt-in and default paths stay F32; no delivery BF16 path or
+numeric default is narrowed.  Then validate all features and re-cut `patches/` + `release.json` at `fa786e7e9`
+on the campaign branch (not `main`/release) before continuing to `a83f1919f`/`fd36a77cf` and the rest of the
+climb.
+
+**Status:** **OPEN — stop and ask the maintainer before re-cutting or resolving the structural conflicts.**
+No delivery code has been dropped; the verified HOP-2 checkpoint is clean at `8d2304970` and the `c757` union is
+preserved on branch `rebase-261227/hop3-c757`.
