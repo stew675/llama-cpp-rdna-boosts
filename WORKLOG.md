@@ -16,6 +16,44 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261228.004 (r678) -- release actions: `v20-96585a55b-r678` tagged/pushed, fork `rdna-boosts` refreshed; container publish owed
+
+**Release state.**  Integration commit `0d6e18a290c4f188d47bce9fd9910a7496e448f7` on `main` tagged annotated
+**`v20-96585a55b-r678`** (tag object `3d372cb188ecefb07f8b6699661156e431a5554e`) and pushed to `origin main` + tag
+(`git ls-remote origin refs/heads/main refs/tags/v20-96585a55b-r678` -> `0d6e18a2` / `3d372cb1`).  The tag sits on
+the integration commit; this post-release records commit follows it on `main`.  `release.json` = `v20-96585a55b-r678`
+(base `96585a55b`, base_tree `df62369cce6e7bd3ca402a48987746f25455c`, tree
+`143be6d643b8bca6df0fe7140f0cb9b96f9e9de5`, tip `cc27ff39a`, 20 official + 0300 = 21 default blocks, 0 optional).
+
+**Personal fork.**  `scripts/fork-refresh.sh --push --yes`: strict 21/21 apply at `96585a55b`; applied tree
+`143be6d643b8bca6df0fe7140f0cb9b96f9e9de5` == `release.json.tree`; applied tip `cc27ff39a` == `release.json.tip`;
+force-with-lease push to `git@github.com:stew675/llama.cpp.git` `rdna-boosts` (`b72faa48b -> cc27ff39a`, personal
+fork only); `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` confirms
+`cc27ff39a530011e50c699db4d8d4b0935410d45`.  `~/llama.cpp` left on branch `rdna-boosts` at `cc27ff39a` (tree
+`143be6d643b8bca6df0fe7140f0cb9b96f9e9de5`).
+
+**Cross-arch / evidence.**  Remote gfx1100 (`fingon`) and gfx1151 (`halo`) pulled `0d6e18a2`, re-applied the set via
+strict 21/21 `scripts/apply-all.sh` (applied tree `143be6d643b8bca6df0fe7140f0cb9b96f9e9de5`, tip `cc27ff39a`) and
+rebuilt the whole set `all` rc 0; coherence matched (gfx1100 9B `116 chars sha=0fcee4c7c9cb`; gfx1151 4B `111 chars
+sha=7e6229b260f6`, 9B `116 chars sha=0fcee4c7c9cb`).  Gate evidence recorded on tree `143be6d6` for `validate-set`,
+`gate-rdna-verify-step` (gate 85, PASS on gfx1201/gfx1100/gfx1151), `gate-rdna-few-waves` (gate 80, PASS on all
+three), `gate-prefill-logits` (canonical 0.000000 / 100.000 % and gfx1100 Glimmer A/B vs
+`GGML_CUDA_MMVQ_X2_HALF=0` -0.000000 / 100.000 %), `test-backend-ops-mul-mat` (gfx1201 4126/4126; gfx1100 4125/4126
+with the pre-existing unrelated BF16 case, `TODO` #506), `coherence`, `cross-arch-coherence`,
+`check-gen-docs`, `check-credit`, `check-shlib-symbols` 16/16, `check-offline-tests`, `check-rung-file-sets`,
+`build-containers-check-module` (11 image arches) and `gate-optional-build` (SKIP, 0 optional artifacts).
+
+**PR acknowledgement.**  PR #678 answered with the integration summary, the 8-column-only adaptation and the
+validation results: https://github.com/stew675/llama-cpp-rdna-boosts/pull/678#issuecomment-8150873589 (reply posted
+without em dashes).
+
+**Containers (owed).**  `scripts/build-containers.sh --verify-only` immediately after the tag reported
+`3 missing, 0 stale, 0 module-coverage, 0 unverifiable, 3/6 present` for `v20-96585a55b-r678` (present
+`full-rocm-10.2`, `full-rocm-10.2-96585a55b`, `rocm-10.2`, `latest` at old digest `0ab91becc3cf`; missing
+`full-rocm-10.2-v20-96585a55b-r678`, `rocm-10.2-v20-96585a55b-r678` and module coverage of the release-tagged full
+image); the off-host `radiance` worker (`scripts/container-watch.sh`) builds and pushes them from the tag.  Re-run
+`--verify-only` after the worker reports.
+
 ## 261228.003 (r678, contributor PR #678, register @briansp2020) -- RDNA3_0 Q4_K `x2_half` from 27M weights at 8 columns only (`0007`); release `v20-96585a55b-r678` prepared
 
 **Submission.**  GitHub PR #678 (`@briansp2020`, `register`) packages
