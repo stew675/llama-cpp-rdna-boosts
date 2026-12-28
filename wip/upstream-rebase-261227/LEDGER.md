@@ -15,7 +15,7 @@ gates this hop ran.
 | **HOP-0** | baseline `6a7539b8c` (r674) | – | `3a418d240` | – | ok (`all` at r674 release) | `7e6229b260f6` (4B Q8_0 3-GPU, `-c 4096 -n 24`) | – | inherited r674 release evidence | **DONE** (baseline) |
 | **HOP-1** | `9c6a37dab..e7f360d90` | 15 | `845307a01` | PASS (0 LOST) | ok (`all`) | `7e6229b260f6` == HOP-0 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `8062/8062` x3; coherence 1 GPU + 3-GPU; gpu-faults clean; T-3 shared files OK; evidence recorded on `845307a01` | **DONE** 2026-12-27 |
 | **HOP-2** | `e7f360d90..3c13a6e30` | 14 | `f43133ac9` | PASS (0 LOST) | ok (`all`) | `7e6229b260f6` == HOP-1 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `8095/8095` x3; MUL_MAT `4053/4053` ROCm0; width probe PASS; `gate-moe-cache-cli` arms A-E PASS (F pre-fix control SKIP: no pre-r507 binary); cross-arch fingon/halo build+coherence PASS; gpu-faults clean; T-3 shared files OK; evidence recorded on `f43133ac9` | **DONE** 2026-12-27 |
-| **HOP-3** | `3c13a6e30..fa786e7e9` | 1+1 | `hop3-c757` = `6fae22ba2` | n/a (not closed) | not run | not run | — | — | **STOPPED 2026-12-27 at `fa786e7e9` (structural, 7 conflicts)** — `c75707e2f` resolved on branch `rebase-261227/hop3-c757`; carry left at HOP-2 `8d2304970`; awaiting maintainer decision D602 |
+| **HOP-3** | `3c13a6e30..fa786e7e9` | 1+1 | `6fae22ba2` (carry `a2c4435cc`) | PASS for c757 (LOST 0) | not yet (awaiting union) | not yet | — | — | **STOPPED 2026-12-27 at `fa786e7e9` (structural, 7 conflicts)** — `c75707e2f` union carried on `rebase-261227/carry` (formerly `hop3-c757`); D602 **APPROVED** 2026-12-27 for ping-pong re-cut; fresh session takes `NEXT-SESSION-PROMPT.md` |
 | **HOP-4** | `fd36a77cf..96585a55b` | 6 | — | — | — | — | — | — | pending (final re-cut) |
 
 ---
@@ -94,13 +94,17 @@ gates this hop ran.
 
 ## HOP-3 — STOPPED at `fa786e7e9` (structural conflict) — 2026-12-27
 
-**Carried on side branch `rebase-261227/hop3-c757`:** `c75707e2f` (CUDA skinny mul_mat, NVIDIA-only) was
-resolved cleanly by union: `ggml/src/ggml-cuda/mm.cu` gained `#include "mm-small-m.cuh"` and upstream's
+**Carried on `rebase-261227/carry` (also branch `rebase-261227/hop3-c757`, tip `a2c4435cc`,
+tree `6fae22ba2cf7e8810c18826d17acb8cdbae8cd9a`; guard PASS, LOST 0):** `c75707e2f` (CUDA skinny mul_mat,
+NVIDIA-only) was resolved cleanly by union: `ggml/src/ggml-cuda/mm.cu` gained `#include "mm-small-m.cuh"` and upstream's
 `GGML_CUDA_CC_IS_NVIDIA(cc)` gemv16/small-M dispatch block placed after the delivery MMB block and before
 `ne67_mmvf`/`use_mmq_few`, keeping every delivery MMB/MMQ/MMF/MMQ-few band and `mm-small-k.cuh` include.
-Resolution commit tree `6fae22ba2cf7e8810c18826d17acb8cdbae8cd9a`.  **Not validated / not closed:** the hop
-stopped on the next commit, so the side branch is unvalidated carry WIP; carry branch was reset to the verified
-HOP-2 tip `8d2304970` (tree `f43133ac9`) for a clean checkpoint.
+Resolution tree `6fae22ba2cf7e8810c18826d17acb8cdbae8cd9a`; `preserve.py --before 3c13a6e30 8d2304970 --after
+c75707e2f a2c4435cc` **PASS** (LOST 0, FA 7742, files 1233, options 25, defines 244, env 722).  **Not yet
+built/validated** — the hop stopped on the next commit; it will be built and validated as part of the
+`fa786e7e9` ping-pong union (or first on the union tree).  Carry is at `a2c4435cc`, clean; `rebase-261227/up` is
+at `fa786e7e9`.  **D602 APPROVED 2026-12-27**: proceed with the ping-pong re-cut at `fa786e7e9` and the BF16
+activation union/cleanup.  See `NEXT-SESSION-PROMPT.md`.
 
 **Structural conflict at `fa786e7e9` (`--act-type bf16`, 24 files, 20 shared):** 7 content conflicts on the
 carry branch — `src/llama-context.cpp`, `src/llama-context.h`, `src/llama-cparams.h`,

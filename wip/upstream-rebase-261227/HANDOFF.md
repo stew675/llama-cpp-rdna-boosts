@@ -1,25 +1,26 @@
 # HANDOFF — campaign `upstream-rebase-261227`
 
-**Opened 2026-12-27; updated 2026-12-27 at the HOP-3 structural stop.**  If this file and `LEDGER.md` disagree,
-the ledger wins.  Read `README.md` (charter and named risks), `PROCEDURE.md` (one-hop manual), `TRAPS.md`
-(binding, especially §B), `DECISIONS.md`, then `LEDGER.md`.
+**Opened 2026-12-27; updated 2026-12-27 after the maintainer approved the ping-pong re-cut at the HOP-3
+structural stop.**  If this file and `LEDGER.md` disagree, the ledger wins.  Read `README.md` (charter and named
+risks), `PROCEDURE.md` (one-hop manual), `TRAPS.md` (binding, especially §B), `DECISIONS.md` (D602 APPROVED),
+then `LEDGER.md`, then the ready-to-paste prompt in **`NEXT-SESSION-PROMPT.md`**.
 
 ## 0. The one-line state
 
 Campaign open; **HOP-0, HOP-1 and HOP-2 are DONE** (2026-12-27).  Delivery release still
 **`v20-9c6a37dab-r674`** (base `9c6a37dab`, tip `6a7539b8c`, tree `3a418d240bc807831cc34eeebfbc3a6ee7e140e4`).
-Pinned upstream snapshot **`96585a55b`** (39 commits ahead; 29 carried through HOP-2).  **HOP-3 stopped at
-`fa786e7e9` (`--act-type bf16`) — structural conflict, maintainer decision D602 OPEN.**  The verified carry tip
-was restored to HOP-2: `8d2304970`, tree `f43133ac90da80325f5c61878d6f574788cea75a`, with `all` build current.
-Branch `rebase-261227/hop3-c757` holds the resolved `c75707e2f` union (tree `6fae22ba2`), unvalidated, ready to
-continue from.  `rebase-261227/up` is at `fa786e7e9` (the structural stop point).  Nothing in `patches/`,
-`release.json`, `main`, the fork branch or containers has changed.
+Pinned upstream snapshot **`96585a55b`** (39 commits ahead; 29 carried through HOP-2).  **HOP-3 is stopped at
+`fa786e7e9` (`--act-type bf16`) — structural conflict; D602 is APPROVED 2026-12-27 for the ping-pong re-cut and
+BF16-activation union/cleanup.**  `c75707e2f` union is carried on `rebase-261227/carry` (`a2c4435cc`, tree
+`6fae22ba2cf7e8810c18826d17acb8cdbae8cd9a`, guard PASS, not yet built/validated).  `rebase-261227/up` is at
+`fa786e7e9`.  Nothing in `patches/`, `release.json`, `main`, the fork branch or containers has changed.
+Fresh session starts with `NEXT-SESSION-PROMPT.md`.
 
 | | |
 |---|---|
 | delivery repo branch | `rebase-261227` (records committed through 261227.037; not merged) |
-| `~/llama.cpp` branches | `master` = `96585a55b`; `rebase-261227/up` = `fa786e7e9`; `rebase-261227/carry` = `8d2304970` (HOP-2 verified); `rebase-261227/hop3-c757` = `a2c4435cc` (c757 union, unvalidated); `rdna-boosts` = `6a7539b8c` (untouched) |
-| current state | HOP-1+2 DONE; HOP-3 structural stop at `fa786e7e9` awaiting D602 approval before ping-pong re-cut |
+| `~/llama.cpp` branches | `master` = `96585a55b`; `rebase-261227/up` = `fa786e7e9`; `rebase-261227/carry` = `a2c4435cc` (c757 union carried; tree `6fae22ba2`, unvalidated); `rebase-261227/hop3-c757` = `a2c4435cc` (same); `rdna-boosts` = `6a7539b8c` (untouched) |
+| current state | HOP-1+2 DONE; HOP-3 stopped at `fa786e7e9`; D602 APPROVED; next session does the ping-pong re-cut + BF16 activation union/cleanup per `NEXT-SESSION-PROMPT.md` |
 | maps | `CONFLICT-MAP.tsv`, `HOP-PLAN.md`/`.tsv`, `work/wholesale-merge-conflicts.txt` |
 | tools | `tools/hop.sh` (adapted to `rebase-261227/carry\|up`), `tools/preserve.py`, `tools/scope.py` |
 | working tree | clean at close; verify with `git -C ~/llama.cpp status --porcelain` |
@@ -31,20 +32,15 @@ continue from.  `rebase-261227/up` is at `fa786e7e9` (the structural stop point)
    stop and ask before re-pinning (T-42).
 2. Verify clean state: `git -C ~/llama.cpp status --porcelain` empty,
    `git -C ~/llama.cpp rev-parse --abbrev-ref HEAD` == `rebase-261227/carry`,
-   HEAD == `8d2304970` (tree `f43133ac90da80325f5c61878d6f574788cea75a`), no `CHERRY_PICK_HEAD`/`MERGE_HEAD`.
-3. **STOP AND ASK the maintainer** for the D602 ruling: approve (or redirect) the ping-pong re-cut at
-   `fa786e7e9` (keep pristine `rebase-261227/up` at `fa786e7e9`, create `rebase-261227/set` via
-   `scripts/apply-all.sh`, resolve each block's conflicts keeping the delivery mechanism/priority and adding
-   upstream's opt-in BF16 activation capability around it).  Do not drop/narrow delivery code or move any block
-   without that ruling (`AGENTS.md` rules 12/13/14).
-4. After approval, either continue via the ping-pong re-cut (PROCEDURE.md §6) or, if the maintainer prefers
-   carry-style, start from the preserved `c757` branch:
-   ```bash
-   cd ~/llama.cpp
-   git branch -f rebase-261227/carry rebase-261227/hop3-c757   # includes resolved c757 union
-   # then carry fa786e7e9 next with tools/hop.sh c75707e2f..fa786e7e9 and resolve the 7 conflicts
-   ```
-   Conflict details and proposed union are in `LEDGER.md` HOP-3 and `DECISIONS.md` D602.  Key files:
+   HEAD == `a2c4435cc` (tree `6fae22ba2cf7e8810c18826d17acb8cdbae8cd9a`), no `CHERRY_PICK_HEAD`/`MERGE_HEAD`.
+3. **D602 is APPROVED** (2026-12-27): use the ready-to-paste prompt in `NEXT-SESSION-PROMPT.md`.  Do the ping-pong
+   re-cut at `fa786e7e9` (pristine `rebase-261227/up` is already there; create `rebase-261227/set` via
+   `scripts/apply-all.sh`, resolve each block's conflicts keeping delivery mechanism/priority, add upstream's
+   opt-in BF16 activation capability around it, union/clean up the delivery activation switches/corner cases),
+   validate, re-cut on the campaign branch, then continue the ladder.  Do not drop/narrow delivery code or move
+   any block without explicit approval; no release/tag/push/main merge.
+4. Conflict details and proposed union are in `LEDGER.md` HOP-3, `DECISIONS.md` D602 and
+   `NEXT-SESSION-PROMPT.md`.  Key files:
    `src/llama-context.cpp` (upstream `graph_build_reserve` split vs delivery `graph_reserve(..., packed_kq_mask,
    reserve_injection, lane)` + node-budget/two-lane reset), `src/models/qwen4exp.cpp` (upstream
    `qwen4exp_compute_type`/`to_type` vs delivery fused HC mixer/residual, `build_layer_ffn(cur, il, cur_full,

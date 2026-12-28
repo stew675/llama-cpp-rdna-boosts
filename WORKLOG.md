@@ -16,6 +16,27 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261227.038 (r674) -- `upstream-rebase-261227`: D602 approved for ping-pong re-cut at `fa786e7e9`; `c757` union carried; fresh-session prompt recorded
+
+**Decision / state.**  Maintainer approved the ping-pong re-cut at `fa786e7e9` (D602, 2026-12-27) and directed
+unioning upstream's opt-in BF16 activation capability (`--act-type bf16` / `LLAMA_ARG_ACT_TYPE`) with the
+delivery's BF16-activation environment variables/switches, using the integration to clean up how those
+activation knobs are selected/activated and covering corner cases (tensor split, host-resident MoE cache,
+two-lane prefill, streaming KV, host weights, delivery BF16 producer/cache/dense/legacy arms); delivery
+mechanisms/defaults stay priority, `--act-type bf16` remains opt-in, no delivery BF16 path/numeric default
+narrowed.  No release/tag/push/main merge/block-structure change approved by that row.
+
+**Carried to the conflict point.**  `rebase-261227/carry` fast-forwarded to the resolved `c75707e2f` union
+(`a2c4435cc`, tree `6fae22ba2cf7e8810c18826d17acb8cdbae8cd9a`; `preserve.py --before 3c13a6e30 8d2304970 --after
+c75707e2f a2c4435cc` PASS LOST 0; FA 7742, files 1233, options 25, defines 244, env 722).  `rebase-261227/up`
+at `fa786e7e9`; tree clean; the 7 structural conflict files are recorded in `LEDGER.md` and `DECISIONS.md`.
+Not yet built/validated at `a2c4435cc` (will be built as part of the `fa786e7e9` union).
+
+**Fresh-session prompt.**  Added `wip/upstream-rebase-261227/NEXT-SESSION-PROMPT.md` (self-contained handover:
+state, approved D602 direction, conflict files, BF16 activation env-knob inventory, ping-pong commands,
+validation ladder, no-change fences) and updated `HANDOFF.md`/`LEDGER.md`/`DECISIONS.md`/`wip/CAMPAIGNS.md`.
+No files under `patches/`, `scripts/`, `release.json`, `main`, the fork branch or containers changed.
+
 ## 261227.037 (r674) -- upstream re-base `upstream-rebase-261227`: HOP-3 stopped at structural `fa786e7e9` (`--act-type bf16`); D602 open
 
 **HOP-3 stop (2026-12-27).**  `c75707e2f` (CUDA skinny mul_mat, NVIDIA-only) was carried and resolved by union

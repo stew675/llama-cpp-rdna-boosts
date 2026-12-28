@@ -63,6 +63,11 @@ numeric default is narrowed.  Then validate all features and re-cut `patches/` +
 on the campaign branch (not `main`/release) before continuing to `a83f1919f`/`fd36a77cf` and the rest of the
 climb.
 
-**Status:** **OPEN — stop and ask the maintainer before re-cutting or resolving the structural conflicts.**
-No delivery code has been dropped; the verified HOP-2 checkpoint is clean at `8d2304970` and the `c757` union is
-preserved on branch `rebase-261227/hop3-c757`.
+**Status:** **APPROVED 2026-12-27** — the maintainer approved proceeding with the ping-pong re-cut at
+`fa786e7e9`.  Direction recorded: union upstream's opt-in BF16 activation capability with the delivery's
+BF16-activation environment variables/switches, and use this integration as an opportunity to clean up how those
+activation knobs are selected and activated, covering the corner cases (tensor split, host-resident MoE cache,
+two-lane prefill, streaming KV, host weights, and the delivery's BF16 producer/cache/dense/legacy arms).  Keep
+every delivery mechanism/default priority, `--act-type bf16` opt-in, and no delivery BF16 path or numeric
+default narrowed; any new default-on/lossy arm still follows the numeric-default policy and gates.  No release,
+tag, push, `main` merge or block structure change is approved by this row.
