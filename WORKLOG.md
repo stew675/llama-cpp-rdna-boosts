@@ -16,6 +16,16 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261228.013 (r682) -- release actions: `v20-96585a55b-r682` tagged/pushed, fork `rdna-boosts` refreshed; CI green; container publish owed
+
+**Release state.**  Integration commit `8cfcc1f7b0fba989bea98f5dc67840c68dcd1f15` on `main` tagged annotated **`v20-96585a55b-r682`** (tag object `d944133bad81276b02357012054e61226b93b751`) and pushed to `origin main` + tag (`git ls-remote origin refs/heads/main refs/tags/v20-96585a55b-r682` -> `8cfcc1f7` / `d944133b`).  The tag sits on the integration commit; this post-release records commit follows it on `main`.  `release.json` = `v20-96585a55b-r682` (base `96585a55b`, base_tree `df62369cce6e7bd3ca402a48988487746f25455c`, tree `aade4e40188e4c0a579c21c0e7d278930d1e4db6`, tip `fc296ae34`, 20 official + 0300 = 21 default blocks, 0 optional).
+
+**Personal fork.**  `scripts/fork-refresh.sh --push --yes`: strict 21/21 apply at `96585a55b`; applied tree `aade4e40188e4c0a579c21c0e7d278930d1e4db6` == `release.json.tree`; applied tip `fc296ae34` == `release.json.tip`; force-with-lease push to `git@github.com:stew675/llama.cpp.git` `rdna-boosts` (already at `fc296ae34`, everything up-to-date); `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` confirms `fc296ae34f8321dcfbb79cc3af812f7c96b0c7a7`.  `~/llama.cpp` left on branch `rdna-boosts` at `fc296ae34` (tree `aade4e40188e4c0a579c21c0e7d278930d1e4db6`).
+
+**CI.**  GitHub Actions on the push/tag: `Validate delivery set` on `main` and on tag `v20-96585a55b-r682`, and `Release patch set v20-96585a55b-r682` all completed successfully; GitHub Release assets published.
+
+**Containers (owed).**  `scripts/build-containers.sh --verify-only` immediately after the tag reported `3 missing, 0 stale, 0 module-coverage, 0 unverifiable, 3/6 present` for `v20-96585a55b-r682` (present `full-rocm-10.2`, `full-rocm-10.2-96585a55b`, `rocm-10.2`, `latest` at digest `6d4c610376e9`; missing `full-rocm-10.2-v20-96585a55b-r682`, `rocm-10.2-v20-96585a55b-r682` and module coverage of the release-tagged full image).  The off-host `radiance` worker (`scripts/container-watch.sh`) builds and pushes them from the tag; re-run `--verify-only` after it reports.
+
 ## 261228.012 (r682, `TODO` #502-#505 closed) -- final-tree validation refresh on `aade4e40`, gate-script lazy-mode/ITL/lone-prefill fixes, SYCL env scope note; release `v20-96585a55b-r682` prepared
 
 **Scope.**  Resolved the four r677 follow-ups on the current release tree `aade4e40188e4c0a579c21c0e7d278930d1e4db6` (`v20-96585a55b-r681`; the r677 items were superseded by r678-r681, so the validation was refreshed on the current tree rather than the superseded `83bb8dc8`).  No delivery patch artifact changed; `release.json` tree/tip stay `aade4e40...` / `fc296ae34` (derived), with only the release revision moved to **`v20-96585a55b-r682`**.
