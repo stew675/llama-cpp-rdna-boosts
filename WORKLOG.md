@@ -16,6 +16,33 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261228.007 (no delivery revision) -- seeded `wip/bf16-activation-perf/`: BF16 activation performance regression on RDNA (r679)
+
+**Finding.**  `--act-type bf16` on the r679 delivery is 13-49 % slower than the F32 default, not faster.  The r679
+Qwen4-35B-A3B GSQ-RCO-IQ3_S `runme` measures **F32 3411 t/s prefill / 187 t/s decode** vs **BF16 2675 t/s (-22 %) /
+95 t/s (-49 %)**; Qwen3.5-4B Q8_0 `llama-bench` reads pp512 **9955 -> 7893 (-21 %)** and tg64 **106.9 -> 92.6
+(-13 %)**.  The r675 union wired BF16 to HIP by wrapping every BF16-result `MUL_MAT`/`MUL_MAT_ID` through
+`ggml_cuda_mul_mat_via_type(..., GGML_TYPE_F32)` (`mm.cu:1154-1163`, `1357-1363`): F32 temporary + per-matmul
+`convert_unary_cont_vec4<float,bf16>` launch.  Every delivery fast path is F32-only: generic MMB requires F32
+src1/dst (`mmb.cu:8336/8456`), MMVQ/MMVF/MMQ fusions require F32 (`mmvq.cu:4804-4825`, `mm.cu:701-735`,
+`ggml-cuda-try-fuse.cu:142-163`), MMQ/MMQ-few/MMVF/mmid/moe-weighted-reduction assert F32 destinations, and the
+qwen4exp fused HC mixer/combine requires F32 streams (`src/models/qwen4exp.cpp:1162`, `hc-mix.cu:2190/2364/2953/3098`).
+A rocprof trace of the Qwen4 shape shows **12,731 (F32) vs 38,123 (BF16) kernel launches**, 6,024 cast launches,
+`mul_mat_vec_q_ksplit` +61 % time / 2.1x launches, and the unfused HC chain producing thousands of `k_bin_bcast`,
+`rms_norm_f32`, `scale_f32` and unary launches.  `GGML_CUDA_MMB=0` on F32 costs only -6 % prefill, so MMB alone is
+not the cause.  Upstream PR #33975 reports prefill gains (+7.6 to +53.5 %) with decode roughly flat (-0.4/-0.7 % on
+Qwen4), so the delivery's -49 % decode is a delivery-side implementation regression, not an inherent BF16 cost.
+
+**Campaign.**  Created `wip/bf16-activation-perf/` (`README.md` = findings, suspects S1-S8, STEP 0-5 plan and
+decision criteria; `MEASUREMENTS.md` = timings, kernel profile buckets, exact commands and source anchors as of
+`f58c12792`), indexed in `wip/CAMPAIGNS.md`.  Plan: restore native BF16 result write-back in the delivery kernels
+(porting the intent of upstream #33024: MMVQ/ksplit/MoE, MMQ/MMQ-few/MMVF, mmid, moe-weighted-reduction, cuBLAS),
+add direct BF16 input/output to MMB, restore BF16 support in delivery fusions/epilogues, then qwen4exp fused HC
+(and decide whether to port or accept/decline).  Acceptance target: default F32 bit-identical; BF16 prefill >= F32
+and decode near parity; otherwise record the measurement and decide with the maintainer to decline/withdraw BF16 or
+scope it.  Documentation-only seeding: no `patches/`, no `release.json`, no block change, no TODO item; docs-only
+change owes no gate run.  r679 remains the current release and default F32 is unaffected.
+
 ## 261228.006 (r679) -- release actions: `v20-96585a55b-r679` tagged/pushed, fork `rdna-boosts` refreshed; container publish owed
 
 **Release state.**  Integration commit `1f06d0eb058be470b907a260dc00c9b3aff5694a` on `main` tagged annotated

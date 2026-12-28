@@ -1,0 +1,194 @@
+# bf16-activation-perf — measurements, reproduction commands, source anchors
+
+All numbers here were measured on the primary box (1x R9700 `gfx1201`, 32 GiB, Ryzen 7 9800X3D, ROCm
+10.2.0-gfx120X) on delivery tree `4fbec3d1b25622abccd002c1efd741ed3096a3dc` (`v20-96585a55b-r679`, build 13762,
+fork tip `f58c12792`).  They are baseline evidence for this campaign, not delivery results.
+
+---
+
+## 1. Server benchmark: Qwen4-35B-A3B GSQ-RCO-IQ3_S `runme`
+
+Model dir: `/llm/models/Qwen4/35B-A3B/GSQ-RCO-IQ3_S/`
+(`Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf`, `Qwen4-35B-A3B-ngram-Q8_0.gguf` as `--ple`,
+`mmproj-Qwen4-35B-A3B-BF16.gguf`).  Server flags follow the directory `runme` exactly except port/host/ctx as
+shown; target and MTP draft both resolve BF16 on the BF16 arm (two `resolve_act_type: act_type = bf16` INFO lines).
+
+Standalone arm loop used (run from the model directory; high ports because 8033-8039 are held by the slot
+proxy; kill any old server first because two 38 GB loads on a 32 GiB card OOM):
+
+```bash
+cd /llm/models/Qwen4/35B-A3B/GSQ-RCO-IQ3_S
+# port 18038 for f32, 18039 for bf16; pass --act-type bf16 only on bf16
+HIP_VISIBLE_DEVICES=0 /home/stew675/llama.cpp/build-rocm/bin/llama-server \
+  --alias Qwen4 --model Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf \
+  --fit off --top-k 20 --port 18038 --threads 15 --parallel 1 \
+  --top-p 0.95 --min-p 0.001 --verbosity 4 --host 127.0.0.1 --cpu-strict 1 --predict 98304 \
+  --cpu-range 1-15 --threads-http 4 --load-mode dio --cache-ram 0 --ctx-size 65536 \
+  --flash-attn auto --temperature 1.0 --batch-size 4096 --ubatch-size 4096 --n-gpu-layers all \
+  --no-kv-unified --cache-type-k q8_0 --cache-type-v q8_0 --ctx-checkpoints 64 \
+  --reasoning-preserve --checkpoint-min-step 4096 --reasoning-budget 32768 --lazy-mode off \
+  --spec-type draft-mtp --spec-draft-n-max 2 --spec-draft-mtp-vocab 65535 \
+  --ple Qwen4-35B-A3B-ngram-Q8_0.gguf [--act-type bf16] \
+  --mmproj mmproj-Qwen4-35B-A3B-BF16.gguf
+```
+
+Requests: a decode prompt (`"The capital of France is"`, `n_predict: 128`, `temperature: 0`, `seed: 42`) and a
+3999-token prompt (`400 x "The quick brown fox jumps over the lazy dog."`, `n_predict: 1`).  Timings from the
+server's `slot print_timing` lines:
+
+| arm | prompt eval 3999 tok | decode 128 tok (with draft-mtp) | output |
+|---|---:|---:|---|
+| F32 (default) | 3410.94 t/s | 186.85 t/s | `' Paris. The capital'` / long `' The quick brown fox'` |
+| `--act-type bf16` | 2675.30 t/s (**-21.6 %**) | 95.07 t/s (**-49.1 %**) | same short/long text |
+
+`GGML_CUDA_MMB=0` controls on the same server (isolates MMB, not the whole BF16 gap):
+
+| arm | prompt eval 3999 tok | decode 128 tok |
+|---|---:|---:|
+| F32 default | 3410.94 t/s | 186.85 t/s |
+| F32 `GGML_CUDA_MMB=0` | 3201.42 t/s (-6.1 %) | 187.10 t/s (~flat) |
+| BF16 default | 2675.30 t/s (-21.6 %) | 95.07 t/s (-49.1 %) |
+| BF16 `GGML_CUDA_MMB=0` | 2615.99 t/s (-23.3 %) | 95.42 t/s (-48.9 %) |
+
+Also observed: `resolve_act_type` logs `act_type = bf16` once for the target context and once for the MTP draft
+context (0 declines) on the BF16 arm; draft acceptance lines are present on both arms.  Default F32 arm prints no
+`act_type` line because `resolve_act_type()` returns early for F32.
+
+## 2. Small dense control: Qwen3.5-4B Q8_0 `llama-bench`
+
+```bash
+cd ~/llama.cpp
+HIP_VISIBLE_DEVICES=0 ./build-rocm/bin/llama-bench \
+  -m /llm/models/Qwen3.5/4B/Q8_0/Qwen3.5-4B-Q8_0.gguf \
+  -ngl 99 -p 512 -n 64 -r 2 -at f32,bf16
+```
+
+| type_act | pp512 | tg64 |
+|---|---:|---:|
+| f32 | 9955.02 t/s | 106.89 t/s |
+| bf16 | 7893.41 t/s (**-20.7 %**) | 92.62 t/s (**-13.4 %**) |
+
+This shows the regression is not qwen4exp-specific / not only the fused HC path: the core matmul/convert/fusion
+layers alone cost ~21 % prefill and ~13 % decode on a plain qwen35 dense model.
+
+## 3. Kernel profile: F32 vs BF16 on Qwen4
+
+Run (one arm; same command with/without `--act-type bf16` for F32/BF16).  Output is a SQLite DB
+`<dir>/<name>_results.db` with a `kernels` view (`name`, `duration` in ns, `grid_x`, ...).
+
+```bash
+cd /llm/models/Qwen4/35B-A3B/GSQ-RCO-IQ3_S
+HIP_VISIBLE_DEVICES=0 rocprofv3 --kernel-trace -d /tmp/prof_bf16 -o bf16 -- \
+  /home/stew675/llama.cpp/build-rocm/bin/llama-cli \
+  --model Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf \
+  --ple Qwen4-35B-A3B-ngram-Q8_0.gguf \
+  -ngl 99 -c 4096 -b 512 -ub 512 --flash-attn auto \
+  --cache-type-k q8_0 --cache-type-v q8_0 \
+  -p "The capital of France is" -n 8 --temp 0 --seed 42 --single-turn --no-display-prompt \
+  --act-type bf16
+```
+
+(The F32 run is identical minus `--act-type bf16`.)
+
+Aggregate over all kernels in each run (prompt 5 tokens + 8 generated tokens; same flags):
+
+| metric | F32 | BF16 |
+|---|---:|---:|
+| total kernel dispatches | 12,731 | **38,123** |
+| sum of kernel durations | 148.49 ms | **196.33 ms** |
+
+Grouped by kernel family (time / launches; truncated template names collapsed):
+
+| family | F32 | BF16 |
+|---|---:|---:|
+| `mul_mat_vec_q_moe` | 49.68 ms / 956 | 49.67 ms / 1,424 |
+| `mul_mat_vec_q_ksplit` | 37.43 ms / 1,768 | **60.28 ms / 3,738** |
+| `hc_mix_down_dots_exact` | 10.24 ms / 800 | — |
+| `mul_mat_vec_f` | 6.74 ms / 700 | 8.17 ms / 1,290 |
+| `mul_mat_q` | 5.51 ms / 424 | 5.31 ms / 424 |
+| `hc_mix_combine_rms_gamma_q8` | 4.63 ms / 780 | — |
+| `topk_moe_cuda` | 4.53 ms / 478 | 4.06 ms / 478 |
+| `mul_mat_q_few_wmma_wide` | 3.89 ms / 128 | 3.75 ms / 128 |
+| `gated_delta_net_cuda` | 3.42 ms / 360 | 2.93 ms / 360 |
+| `hc_mix_up_collapse_q8_exact` | 2.66 ms / 800 | — |
+| `quantize_q8_1` | 1.79 ms / 714 | 6.16 ms / 3,874 |
+| `k_bin_bcast` | 1.27 ms / 459 | **12.95 ms / 5,544** |
+| `rms_norm_f32` | 1.15 ms / 254 | **6.79 ms / 2,064** |
+| `scale_f32` | 0.32 ms / 170 | **4.01 ms / 2,616** |
+| `convert_unary_cont_vec4<float,bf16>` | — | **8.26 ms / 6,024** |
+| `unary_op_kernel` (+ strided) | ~0.69 ms / ~290 | **~4.96 ms / ~2,943** |
+| `dsv4_hc_pre*` | 0.57 ms / 158 | 2.39 ms / 948 |
+
+Key observations:
+* BF16 launches ~3x as many kernels.  The `convert_unary_cont_vec4<float,bf16>` launches are the per-matmul
+  cast from `ggml_cuda_mul_mat_via_type` (the wrapper at `mm.cu:1154-1163` / `1357-1363`).
+* `mul_mat_vec_q_ksplit` time rises ~61 % and launches ~2.1x: dense/shared/ksplit MUL_MATs lose the F32 fused
+  pair/epilogue path and run as separate plain matmuls.
+* `mul_mat_vec_q_moe` total time is roughly flat despite 1.5x launches (BF16 output bytes help some), but its
+  fusions are still disabled (`mul_mat_vec_q_moe<..., false>` vs F32 `<..., true>`).
+* The huge `k_bin_bcast`, `rms_norm_f32`, `scale_f32`, `unary` increases are the unfused qwen4exp HC chain
+  (`fused_ok` false when `x->type != F32`), replacing the fused `hc_mix_*` kernels that are present only in F32.
+* `quantize_q8_1` increases 3.4x in launches/time under BF16: more separate matmul consumers re-quantizing
+  BF16 `src1` because fused/pre-filled Q8_1 producer paths declined.
+
+Source anchors for the profile (r679 tree `f58c12792`, file/line as of that commit):
+
+```text
+mm.cu:1154-1163   BF16 dst wrapper -> ggml_cuda_mul_mat_via_type(..., F32)
+mm.cu:1357-1363   same wrapper in ggml_cuda_mul_mat_id
+mm.cu:559         ggml_cuda_mul_mat_via_type (F32 temp + to_bf16 conversion)
+mm.cu:722-725     ggml_cuda_should_fuse_mul_mat rejects non-F32 up/gate/glu
+mm.cu:1190/1318/884/975  F32-only destination/route checks
+mmvq.cu:2783      ggml_cuda_mul_mat_vec_q asserts dst F32
+mmvq.cu:2829      fusion->shared_dst F32 assert
+mmvq.cu:3068      x2_half path requires dst F32
+mmvq.cu:4804-4825 ggml_cuda_should_fuse_mul_mat_vec_q requires src1 F32 && dst F32
+mmvq-ksplit-body.inc:365/367/449/451  float dst stores
+mmvq-moe.cu:79/275/293/474  float * dst / zero / stores; fusion paths F32
+mmq.cu:587        ggml_cuda_mul_mat_q asserts dst F32
+mmq.cuh:21-29,77,224-254,376-378,420,746  F32-only write_back pointers/helpers
+mmvf.cu:1234/1390 assert dst F32 (src1 BF16 allowed for BF16/FP8 weights)
+mmq-few.cu:1603/1647/1913  assert / predicate dst F32
+mmid.cuh:28-38 + mmid.cu:145  float * zeroing of skipped MUL_MAT_ID slots
+moe-weighted-reduction.cu:288 assert dst F32; BF16 out kernels at :96/:139/:180 may not be wired
+mmb.cu:8336       ggml_cuda_mmb_supported_mm requires src1 F32 && dst F32 (generic path)
+mmb.cu:8456       ggml_cuda_mmb_supported_mmid requires src1 F32 && dst F32
+mmb.cu:2222-2427/5436/5508/9544/9576  F32 src1/dst checks in MMB/i8/fp8/dense-GLU helpers
+ggml-cuda-try-fuse.cu:142-163  ggml_cuda_should_fuse_mul_mat_vec_f requires src1 F32
+ggml-cuda-try-fuse.cu:262,281,367-368,1830-1841,2462  F32-only graph fusion predicates
+src/models/qwen4exp.cpp:1162  fused_ok requires x->type == F32
+hc-mix.cu:2179-2190  ggml_cuda_op_hc_mix_bf16 asserts F32 x/dst (BF16 weights only)
+hc-mix.cu:2364/2953/3098  Q8 HC mix/combine/HC_COMBINE_MIX F32 asserts
+src/llama-context.cpp:1859-2004  resolve_act_type probe/decision and log line
+scripts/numeric-defaults.tsv:74  r675-act-type-bf16 opt-in numeric row (KLD 0.000783 / 98.696 %)
+```
+
+## 4. Upstream baseline reference
+
+Upstream PR #33975 (`fa786e7e9`, the re-base point) sits on top of upstream #33024 (`77e37107f`,
+"let MUL_MAT and MUL_MAT_ID write a BF16 result (CPU, CUDA)"), which already implements native BF16 result
+write-back for CUDA kernels (`ggml_cuda_mmq_write_back_*` templated by `type_dst`, cast-templated MMVQ/MMVF/MMQ-few
+stores, BF16 skipped-slot zeroing in `mmid`, `ggml_cuda_cublas_preferred_type`, etc.).  The delivery's r675 union
+replaced that native path with the `via_type(F32)` wrappers and F32-only kernel asserts because the delivery's
+rewritten kernels had not been updated to write BF16.  The current tree still carries helpers such as
+`ggml_cuda_cast` / `ggml_cuda_float_type_t` in `ggml/src/ggml-cuda/convert.cuh`, and some BF16-capable pieces in
+`quantize.cu` / `moe-weighted-reduction.cu` / `mmvf.cu` (src1 only), so this is a port/adaptation of an existing
+pattern, not a new design.
+
+PR #33975's own tables (NVIDIA hardware, not RDNA): Qwen4-35B-A3B UD-Q4_K_M prefill +35.9 % (DGX Spark) / +7.6 %
+(RTX 5090), decode -0.4 % / -0.7 %; NVFP4 models up to +53.5 % prefill.  It also notes the GDN decode fusions need
+the separate BF16 decode-fusion support (#34787) else decode drops ~5-6 % on those models.  This reinforces that
+decode parity is the realistic BF16 target, and the delivery's -49 % decode is an implementation regression.
+
+## 5. Practical test hygiene for this campaign
+
+* Always pin `HIP_VISIBLE_DEVICES=0` for these one-card tests (the 9950X3D iGPU is enumerated and would be picked
+  by unpinned tensor splits; the runme uses GPU 0).
+* Use high ports (`18038`/`18039`) for standalone servers; `8033`-`8039` are bound by the local `llama-slot-proxy`.
+* Wait for the old server PID to exit (or kill it) before starting the next 38 GB arm; a lingering server leaves
+  ~10 GB free and the next load fails with an OOM at model load (not a code defect).
+* Long model load with `--load-mode dio` takes ~10 s; server `listening on` is the readiness marker.
+* For fresh-process comparisons use `ROCBLAS_USE_HIPBLASLT=0` on that run only (`INVARIANTS.md` §44); for
+  correctness text comparisons use same-seed greedy (`temperature 0`, `seed 42`), and for BF16 use KLD/text against
+  the F32 base rather than requiring bit-identity (BF16 is a numeric arm by design; `r675-act-type-bf16` KLD
+  0.000783 / 98.696 % is the recorded opt-in point).
