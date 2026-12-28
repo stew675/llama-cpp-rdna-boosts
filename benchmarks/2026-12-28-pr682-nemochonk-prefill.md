@@ -40,6 +40,26 @@ All access codes placed in each prompt were found in every run, 0 GPU faults.  T
 UD-IQ4_XS (`--n-cpu-moe 30 -ub 4096`) rerun read the same greedy text and ran at the same rate (2743-2800 vs
 2787-2819 t/s), and its 2x R9700 `-ub 2048` 262144-context OOM at r680 was fixed by the sliced scoring.
 
+## Delivery reproduction of the headline speed-up (gfx1201 `soar`, 2x R9700 devices 0,2, 2026-12-28)
+
+Measured on the shipped r683 and r684 binaries (`build-r683` at `12ec5d1cd` vs `build-rocm` at `2b8baa674`/tree
+`f4c57707`): Nano UD-Q4_K_XL, Q8_0 K/V, `-ngl 99 -sm tensor -mg 0 -fa on -b 4096 -ub <ub> -c <ctx>`, pinned
+`MOE_EXPERT_HEATMAP=load ROCBLAS_USE_HIPBLASLT=0`, `llama-cli` with `prompts/prompt-32768.txt` (~32.8K),
+`prompt-131072.txt` (~131.1K) and `prompt-261000.txt` (~261K), `-n 32`, one run per arm.  These prompts are the
+nearest available files to the PR's 31K/130K/253K; the shape is the same all-VRAM split.
+
+| KV, ubatch | prompt | r683 prefill t/s | r684 prefill t/s | delta | r683 gen t/s | r684 gen t/s |
+|---|---|---:|---:|---:|---:|---:|
+| Q8_0, 1024 | ~32K | 4277.6 | 4888.9 | **+14.3 %** | 68.4 | 71.5 |
+| Q8_0, 1024 | ~131K | 3145.9 | 4704.0 | **+49.5 %** | 67.9 | 68.2 |
+| Q8_0, 1024 | ~261K | 2255.4 | 4464.5 | **+97.9 %** | 62.8 | 64.7 |
+| Q8_0, 2048 | ~261K | 2448.6 | 5109.7 | **+108.7 %** | 62.3 | 64.5 |
+
+The direction and magnitude match the PR's headline table (Q8_0 ub 1024: 4162/3036/2238 -> 4842/4593/4323 t/s
+at 31K/130K/253K; ub 2048 at 253K: 2361 -> 4797 t/s).  Decode here is plain greedy `llama-cli` generation (32
+tokens), not the PR's MTP-3 server ms/step, so it is only a sanity check: it is flat-to-slightly-up, not the headline.
+No VRAM peak was recorded in this quick reproduction.
+
 ## Delivery KLD points (gfx1201, ROCm 10.2, Nano UD-Q4_K_XL, pinned `MOE_EXPERT_HEATMAP=load ROCBLAS_USE_HIPBLASLT=0`)
 
 Base files under `~/.cache/rdna-boosts/gates/pr682/`; measured against the switch arm named in each base meta.

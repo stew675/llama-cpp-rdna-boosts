@@ -16,6 +16,30 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261228.018 (r684, post-release) -- PR #682 headline prefill speed-up independently reproduced on the shipped r683/r684 binaries
+
+**What was missed.**  The r684 release validation measured correctness/numerics (gate 93, KLD, gates, cross-arch
+coherence) but did not reproduce PR #682's headline throughput claim; the benchmark record only quoted the
+contributor's table.  Reproduced after release on the shipped trees so the record carries a delivery measurement.
+
+**Measurement (gfx1201 `soar`, 2x R9700 devices 0,2, Nano UD-Q4_K_XL, Q8_0 K/V, `-ngl 99 -sm tensor -mg 0 -fa on
+-b 4096 -ub <ub> -c <ctx>`, pinned `MOE_EXPERT_HEATMAP=load ROCBLAS_USE_HIPBLASLT=0`, `llama-cli` one run per arm).**
+r683 = tree `e9c1bce73f397600894c4fb2f53fe4bd39797a77` (`build-r683`, `12ec5d1cd`); r684 = tree
+`f4c5770791f208be505f9009efb1f0f67ad87397` (`build-rocm`, `2b8baa674`).  Prompts are the nearest available
+`wip/nemochonk-followup/prompts` files (~32.8K / ~131.1K / ~261K) rather than the PR's 31K/130K/253K text.
+
+| KV, ubatch | prompt | r683 prefill t/s | r684 prefill t/s | delta | r683 gen t/s | r684 gen t/s |
+|---|---|---:|---:|---:|---:|---:|
+| Q8_0, 1024 | ~32K | 4277.6 | 4888.9 | **+14.3 %** | 68.4 | 71.5 |
+| Q8_0, 1024 | ~131K | 3145.9 | 4704.0 | **+49.5 %** | 67.9 | 68.2 |
+| Q8_0, 1024 | ~261K | 2255.4 | 4464.5 | **+97.9 %** | 62.8 | 64.7 |
+| Q8_0, 2048 | ~261K | 2448.6 | 5109.7 | **+108.7 %** | 62.3 | 64.5 |
+
+This matches the PR's headline table in direction and magnitude (`-ub 1024`: 4162/3036/2238 -> 4842/4593/4323 t/s;
+`-ub 2048` at 253K: 2361 -> 4797 t/s).  Decode is plain `llama-cli` generation, not the PR's MTP-3 server ms/step
+(flat-to-slightly-up here).  Logs in `/tmp/bench3_*.log`; recorded in `benchmarks/2026-12-28-pr682-nemochonk-prefill.md`
+under "Delivery reproduction of the headline speed-up".
+
 ## 261228.017 (r684) -- release actions: `v20-96585a55b-r684` tagged/pushed, fork `rdna-boosts` refreshed; cross-arch, gate evidence and PR acknowledgement; container publish owed
 
 **Release state.**  Integration commit `0cf4ddba646372183f39cde8ce5b754d7e235c6c` on `main` tagged annotated
