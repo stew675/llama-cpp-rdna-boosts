@@ -24,6 +24,17 @@ gamut; the **v1** record (curl + `/completion`) is preserved for history.
 > clean-apply build; depth-16384 3-GPU hybrid 38.71 t/s unpinned) and the
 > benchy depth-16384 protocol in `wip/HANDOFF.md`.
 
+## 2026-12-27 — PR #673 RDNA4 dense NVFP4 on MMB default ON (r672)
+
+**`WORKLOG.md` 261227.030** + [`2026-12-27-pr673-mmb-nvfp4-dense-rdna4.md`](2026-12-27-pr673-mmb-nvfp4-dense-rdna4.md) —
+contributor PR #673 (`@briansp2020`, `register`) folded into block `0006`: NVFP4 joins the RDNA4 MMB weight-type
+and dense masks via `mmb_nvfp4_rdna4()`, default ON (`GGML_CUDA_MMB_NVFP4=0` restores MMQ), routed `MUL_MAT_ID`
+stays on MMQ and gfx11 masks are unchanged.  The arm is a BF16/WMMA numeric exception default ON on RDNA4 while
+opt-in on RDNA3/3.5 (maintainer-approved recorded cross-arch exception `r672-rdna4-dense-nvfp4`).  Qwen3.8-27B-NVFP4-Q8_0
+1x R9700 A/B: pp512/pp2048 **+3.7/+3.5 %** at ub 512 and **+4.2/+9.6 %** at ub 2048, decode flat; numeric point
+**0.000960 / 98.990 %** (base PPL 5.4749), canonical Q8_0 gate **0.000000 / 100.000 %**; `test-backend-ops -o
+MUL_MAT` 3796/3796; validate-set, coherence, cross-arch builds and release gates clean.
+
 ## 2026-12-27 — PR #672 F16 KV decode/verify-width sparse attention uses the sparse tile kernel (r671)
 
 **`WORKLOG.md` 261227.028** + [`2026-12-27-pr672-nemochonk-f16-sparse-decode.md`](2026-12-27-pr672-nemochonk-f16-sparse-decode.md) —

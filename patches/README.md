@@ -53,6 +53,38 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261227.030 amendment (r672, contributor PR #673, register @briansp2020): RDNA4 dense NVFP4 on MMB default ON (`GGML_CUDA_MMB_NVFP4=0` restores MMQ) (`0006`)
+
+**What it carries.**  `mmb_wtype_mask()` and `mmb_dense_tmask()` (`ggml/src/ggml-cuda/mmb.cu`, block `0006`) admit
+NVFP4 to the RDNA4 masks through `mmb_nvfp4_rdna4()`, default ON with the `GGML_CUDA_MMB_NVFP4=0` kill switch.  The
+routed MMB path stays RDNA3-only, so NVFP4 `MUL_MAT_ID` experts remain on MMQ; RDNA3/RDNA3_5 masks are unchanged
+(their generic dense NVFP4 path stays opt-in via `GGML_CUDA_MMB_DENSE[_TYPES]`).  This is a BF16/WMMA approximate
+numeric arm default ON on one arch while opt-in on another: the maintainer approved the recorded cross-arch numeric
+exception on 2026-12-27 (`r672-rdna4-dense-nvfp4`, 0.000960 mean KLD / 98.990 % same-top-p on
+Qwen3.8-27B-NVFP4-Q8_0, base PPL 5.4749; canonical Q8_0 gate 0.000000 / 100.000 %).  No new block, CLI option,
+`#define` or `TODO.md` item; block `0006`'s commit message carries the r672 note; blocks `0007`-`0300` replayed
+strictly.
+
+**Placement and records.**  Block `0006` only.  PR #673 was merged into `main` for the formal merged-PR
+acknowledgement, then folded into block `0006`; submission archived at
+`archive/work/pr-673-mmb-nvfp4-dense-rdna4-r665/` with `RESOLUTION.md`.  `CONTRIBUTORS.md` PR #673 row (`register`);
+`scripts/numeric-defaults.tsv` row `r672-rdna4-dense-nvfp4`; `DIAGNOSTIC.md` §10.3; `INVARIANTS.md` r672;
+`GREEDY-PURITY.md` §135; `benchmarks/2026-12-27-pr673-mmb-nvfp4-dense-rdna4.md`; `WORKLOG.md` 261227.030;
+patches `0000`-`0300` and `rdna-boosts-all.patch` regenerated; `release.json` derived
+(`v20-9c6a37dab-r672`, tree `61062a64c3131656829d3a5fe4930b1f434de42d`, derived tip `c401ca0d3`).
+
+**Evidence (tree `61062a64c3131656829d3a5fe4930b1f434de42d`, derived tip `c401ca0d3`, release `v20-9c6a37dab-r672`).**
+`scripts/validate-set.sh` PASS; whole-set `all` build rc 0 on gfx1201, gfx1100 (`fingon`) and gfx1151 (`halo`);
+`test-backend-ops -o MUL_MAT` **3796/3796**; NVFP4 prefill-logit A/B **0.000960 / 98.990 %** PASS (base PPL 5.4749,
+candidate PPL 5.4758); canonical `gate-prefill-logits.sh` **0.000000 / 100.000 %**; greedy anchor Qwen3.8-27B
+NVFP4-Q8_0 default == `GGML_CUDA_MMB_NVFP4=0` (`110 chars sha=da2e2d192e21`); coherence Qwen3.5-4B Q8_0 `111 chars
+sha=7e6229b260f6` (1 GPU and 3-GPU `-sm tensor`), gfx1100 9B `116 chars sha=0fcee4c7c9cb`, gfx1151 4B `111 chars
+sha=7e6229b260f6`; A/B on Qwen3.8-27B-NVFP4-Q8_0 (1x R9700, `ROCBLAS_USE_HIPBLASLT=0`, `llama-bench -fa on -r 3`,
+two interleaved rounds): pp512/pp2048 +3.7/+3.5 % at ub 512 and +4.2/+9.6 % at ub 2048, tg64 flat; release gates
+`check-gen-docs.sh`, `check-credit.sh`, `check-shlib-symbols.sh` (16/16), `check-offline-tests.sh`,
+`gate-park-idle-slots.sh`, `gate-ckpt-reuse.sh`, `gate-state-pipe.sh`, `test-kv-cache`, `build-containers.sh
+--check-module --force`, `gate-optional-build.sh` SKIP; GPU journal clean.
+
 ### 261227.028 amendment (r671, contributor PR #672, register @briansp2020): F16 KV decode/verify-width sparse attention uses the sparse tile kernel (`0012`)
 
 **What it carries.**  At decode/verify width (`n_tokens / k->ne[3] <= 8`) an F16 K/V pair now takes the dense

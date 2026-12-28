@@ -453,7 +453,7 @@ tuning knobs for tile/shape selection and cache sizing.  The validated configura
 `GGML_CUDA_MMB`, `GGML_CUDA_MMB_BF16W`, `GGML_CUDA_MMB_CACHE`, `GGML_CUDA_MMB_CFG`,
 `GGML_CUDA_MMB_DENSE`, `GGML_CUDA_MMB_DENSE_TYPES`, `GGML_CUDA_MMB_DOWN16`, `GGML_CUDA_MMB_F32SPLIT`,
 `GGML_CUDA_MMB_F32SPLIT_MIN_K`, `GGML_CUDA_MMB_F32SPLIT_MIN_M`, `GGML_CUDA_MMB_GLU`,
-`GGML_CUDA_MMB_FP4_PERM`, `GGML_CUDA_MMB_GLU_THRESH`, `GGML_CUDA_MMB_HC16`, `GGML_CUDA_MMB_HC16_SKIP_FILL`, `GGML_CUDA_MMB_IQ3XXS`,
+`GGML_CUDA_MMB_FP4_PERM`, `GGML_CUDA_MMB_NVFP4`, `GGML_CUDA_MMB_GLU_THRESH`, `GGML_CUDA_MMB_HC16`, `GGML_CUDA_MMB_HC16_SKIP_FILL`, `GGML_CUDA_MMB_IQ3XXS`,
 `GGML_CUDA_MMB_MIN_T`,
 `GGML_CUDA_MMB_RDNA3`, `GGML_CUDA_MMB_ROUTED`, `GGML_CUDA_MMB_ROUTED_THRESH`, `GGML_CUDA_MMB_SHADOW`,
 `GGML_CUDA_MMB_SHADOW_MB`, `GGML_CUDA_MMB_TALL`, `GGML_CUDA_MMB_TALL_MIN_M`, `GGML_CUDA_MMB_TILE`,
@@ -503,7 +503,7 @@ chose an arm or on gfx11 (`DIAGNOSTIC.md` §10.2).
 
 | variable | default | class | what it does |
 |---|---|---|---|
-| `GGML_CUDA_MMB_DENSE` | **`0` (off)** on every arch | **opt-in** (force on/off) | The generic BF16 dequantizing dense tile (`mmb_dense_flag()`).  Off by default on every arch since r556 (A8): on RDNA3_0/RDNA3_5 it used to serve every quantized dense type and failed the prefill-logit limits on the 27B Q5_0 GDN point on both gfx1100 and gfx1151 (**0.015982 / 96.848 %** vs `MMB=0`).  Since r557 the gfx11 default is the exact per-32 `Q8_1 x INT8-WMMA` path for `Q5_0`/`Q8_0`/`IQ4_NL`/`IQ3_S` (other types stock MMQ), which reads **-0.000005 / 100.000 %** vs `MMB=0` and beats the old BF16 tile on both boxes.  On gfx11 `=1` (or `GGML_CUDA_MMB_DENSE_TYPES=<csv>` selecting the type) declines the exact path for that type and restores the pre-S10 BF16 tile (**0.015982 / 96.848 %** on the Q5_0 point); `=0` forces it off; on RDNA4 the dense set (`Q4_1`) and exact paths are unaffected. |
+| `GGML_CUDA_MMB_DENSE` | **`0` (off)** on every arch | **opt-in** (force on/off) | The generic BF16 dequantizing dense tile (`mmb_dense_flag()`).  Off by default on every arch since r556 (A8): on RDNA3_0/RDNA3_5 it used to serve every quantized dense type and failed the prefill-logit limits on the 27B Q5_0 GDN point on both gfx1100 and gfx1151 (**0.015982 / 96.848 %** vs `MMB=0`).  Since r557 the gfx11 default is the exact per-32 `Q8_1 x INT8-WMMA` path for `Q5_0`/`Q8_0`/`IQ4_NL`/`IQ3_S` (other types stock MMQ), which reads **-0.000005 / 100.000 %** vs `MMB=0` and beats the old BF16 tile on both boxes.  On gfx11 `=1` (or `GGML_CUDA_MMB_DENSE_TYPES=<csv>` selecting the type) declines the exact path for that type and restores the pre-S10 BF16 tile (**0.015982 / 96.848 %** on the Q5_0 point); `=0` forces it off; on RDNA4 the dense set is `Q4_1` plus NVFP4 (default ON since r672 via `GGML_CUDA_MMB_NVFP4`, see `DIAGNOSTIC.md` §10.3) and the exact paths are unaffected. |
 | `GGML_CUDA_MMB_BF16_MIN_T` | **33** | tuning | The lowest `n_tokens` that may take the BF16 dense tile; clamped up to 33, because below that the decode/verify band must stay on MMVF. |
 | `GGML_CUDA_MMB_SMALL_GRID` | **64** | tuning | The workgroup count a tile must reach to be taken; `<= 0` behaves as off. |
 

@@ -16,6 +16,73 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261227.030 (r672, contributor PR #673, register @briansp2020) -- RDNA4 dense NVFP4 on the MMB BF16 dense tile default ON (`GGML_CUDA_MMB_NVFP4=0` restores MMQ) (`0006`); release `v20-9c6a37dab-r672` prepared
+
+**Submission.**  GitHub PR #673 (`@briansp2020`, `register`) packages `wip/mmb-nvfp4-dense-rdna4-r665`: a one-file
+patch (`ggml/src/ggml-cuda/mmb.cu`, +12/-2) adding NVFP4 to RDNA4's two MMB weight-type masks (`mmb_wtype_mask`,
+`mmb_dense_tmask`) behind a default-on `GGML_CUDA_MMB_NVFP4=0` kill switch, so dense NVFP4 prefill runs on the MMB
+BF16 dense tile on RDNA4.  It applied cleanly to the r671 tree.
+
+**Assessment of the PR's claims.**  The claims were accurate.  The helper gates per device on RDNA4; the routed MMB
+path stays RDNA3-only (`ggml_cuda_mmb_routed_weight_ok` / `ggml_cuda_mmb_supported_mmid`), so NVFP4 `MUL_MAT_ID`
+experts stay on MMQ; other architectures' masks are unchanged.  Reproduced independently on a different NVFP4 file
+(`Qwen3.8-27B-NVFP4-Q8_0`; the PR used `Qwen3.8-27B-NVFP4-QAD`) on 1x R9700, `HIP_VISIBLE_DEVICES=0`,
+`ROCBLAS_USE_HIPBLASLT=0`, `llama-bench -fa on -r 3`, two interleaved rounds: pp512/pp2048 **+3.7/+3.5 %** at ub 512
+and **+4.2/+9.6 %** at ub 2048 (tg64 flat), in line with the PR's QAD table (+4.1..+10.5 %).  `GGML_CUDA_MMB_LOG=1`
+shows `MMB_DENSE ... type=nvfp4` launches on the default and none under `=0`.  `test-backend-ops -o MUL_MAT`
+**3796/3796** (an initial full run hit one pre-existing f8_e4m3 `offset_a=1` tolerance case at 3795/3796; isolated
+f8_e4m3 265/265 and the full rerun 3796/3796 passed).  The PR's KLD point (r662 QAD switch on/off) was
+**0.000440 / 99.299 %**; the current-tree independent point on `Qwen3.8-27B-NVFP4-Q8_0`
+(`gate-prefill-logits.sh --record --ab "GGML_CUDA_MMB_NVFP4=0" --ctx 2048 --chunks 6 --pin ROCBLAS_USE_HIPBLASLT=0`)
+reads base PPL 5.4749, candidate PPL 5.4758, mean KLD **0.000960** / same-top-p **98.990 %** PASS (inside the
+0.005 / 98.0 % limits).  Canonical Q8_0 gate **0.000000 / 100.000 %** (the change only touches NVFP4); greedy anchor
+default == switch off (`110 chars sha=da2e2d192e21`).
+
+**Policy decision.**  This is a BF16/WMMA approximate numeric arm (BF16 activations vs MMQ's q8_1) and is default ON
+on RDNA4 while the generic dense NVFP4 path remains opt-in on RDNA3/RDNA3_5.  `AGENTS.md` requires a recorded
+exception for that cross-arch default; the maintainer approved promotion and default ON as the recorded numeric
+exception on 2026-12-27.  Register row `r672-rdna4-dense-nvfp4` (class `exception`), `GREEDY-PURITY.md` §135,
+`INVARIANTS.md` r672, `DIAGNOSTIC.md` §10.3.
+
+**What landed / placement.**  Block `0006` only (`ggml/src/ggml-cuda/mmb.cu`): `mmb_nvfp4_rdna4()` helper, NVFP4
+added to `RDNA4_SET` in `mmb_wtype_mask()` and to the RDNA4 `mmb_dense_tmask()` return, stale RDNA4 exclusion comments
+corrected.  No block added, renumbered or retired; new kill-switch env var `GGML_CUDA_MMB_NVFP4` (default ON, RDNA4
+only); no CLI option, `#define` or `TODO.md` item.  PR #673 was merged into `main` for the formal merged-PR
+acknowledgement, then folded into block `0006` (its commit message carries the r672 note); blocks `0007`-`0300`
+replayed strictly; patches `0006`..`0300` and `rdna-boosts-all.patch` regenerated; `release.json` derived with
+`scripts/make-release.sh --release v20-9c6a37dab-r672` (tree `61062a64c3131656829d3a5fe4930b1f434de42d`, derived tip
+`c401ca0d3`).  Submission archived at `archive/work/pr-673-mmb-nvfp4-dense-rdna4-r665/` with `RESOLUTION.md`.
+Records: `CONTRIBUTORS.md` PR #673; `patches/README.md` 261227.030; `INVARIANTS.md` r672; `GREEDY-PURITY.md` §135;
+`benchmarks/2026-12-27-pr673-mmb-nvfp4-dense-rdna4.md` and `benchmarks/README.md`; `DIAGNOSTIC.md` §10.3;
+`ENVIRONMENT.md` §10.2; `scripts/numeric-defaults.tsv` row `r672-rdna4-dense-nvfp4` (66 rows).
+
+**Validation (tree `61062a64c3131656829d3a5fe4930b1f434de42d`, derived tip `c401ca0d3`).**
+`scripts/validate-set.sh` **PASS** (strict 21/21 fresh-tarball apply, tree match, whitespace OK, closure 17 within
+ratchet 32, block syntax 73 within 76, rung 0 unexplained, hub churn 0, credit 66 handles / 256 rows / 0 debt,
+numeric register 66 rows); whole-set `all` build rc 0 at the release tree on gfx1201, gfx1100 (`fingon`) and gfx1151
+(`halo`), strict 21/21 apply and tree match on both remote boxes; `test-backend-ops -o MUL_MAT` **3796/3796**;
+canonical `gate-prefill-logits.sh` **0.000000 / 100.000 %** (Qwen3.8-27B Q8_0) and NVFP4 point **0.000960 /
+98.990 %** PASS; `gate-park-idle-slots.sh` PASS (3-GPU tensor, park == lazyoff, post-concurrency compaction traced),
+`gate-ckpt-reuse.sh` PASS (3 restored kept, 5 vs 8 created, A1-A4 identical), `gate-state-pipe.sh` PASS (7 arms,
+5/5 cycles identical, banded); coherence Qwen3.5-4B Q8_0 `111 chars sha=7e6229b260f6` (1 GPU and 3-GPU `-sm
+tensor`), gfx1100 9B `116 chars sha=0fcee4c7c9cb`, gfx1151 4B `111 chars sha=7e6229b260f6`; `test-kv-cache` rc 0 on
+all three; `check-gen-docs.sh` OK, `check-credit.sh` OK, `check-shlib-symbols.sh` 16/16, `check-offline-tests.sh`
+PASS (4 environment-exempt), Windows path/portability lints clean, `build-containers.sh --check-module --force`
+covers all 11 image arches, `gate-optional-build.sh` SKIP (0 artifacts); `check-gpu-faults.sh` clean.
+
+## 261227.029 (r671) -- release actions: release v20-9c6a37dab-r671 tagged/pushed, fork rdna-boosts refreshed, gate evidence recorded
+
+**Release state.**  Integration commit `bc10bfc1b847278e59c524237cc5b8b0264e5115` on `main` tagged annotated
+**`v20-9c6a37dab-r671`** (tag object `ad33b7cf3180879a240dc4b637030c2accd5b938`) and pushed to `origin main` +
+tag (`git ls-remote origin` confirms both); the personal fork's `rdna-boosts` branch is at `74c351302` (tree
+`8b4ac82239faef45f4552023ac3dd6e746aa4314` == `release.json.tree`).  `scripts/gate-evidence.sh show --tree
+8b4ac82239faef45f4552023ac3dd6e746aa4314` records PASS for `validate-set`, `gate-prefill-logits` (canonical
+0.000000 / 100.000 %), `gate-nemochonk-decode` (gate 91, 33 checks), `coherence`, `cross-arch-coherence` (gfx1100
+`fingon` + gfx1151 `halo` builds, `test-kv-cache`, 9B/4B hashes), `gate-park-idle-slots`, `gate-ckpt-reuse`,
+`gate-state-pipe`, `check-gen-docs`, `check-shlib-symbols` 16/16, `check-offline-tests`, `gate-optional-build`
+(SKIP), and `build-containers-check-module` (11 image arches).  Image publish/resolve was not re-verified in this
+record.
+
 ## 261227.028 (r671, contributor PR #672, register @briansp2020) -- F16 KV decode/verify-width sparse attention uses the sparse tile kernel (`0012`); release `v20-9c6a37dab-r671` prepared
 
 **Submission.**  GitHub PR #672 (`@briansp2020`, `register`) is a 5-line change in `src/llama-graph.cpp` adding the

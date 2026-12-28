@@ -100676,10 +100676,10 @@ index e3f98d3dc..1de9b5343 100644
 +int ggml_cuda_mul_mat_q_swiglu_dense_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
 diff --git a/ggml/src/ggml-cuda/mmb.cu b/ggml/src/ggml-cuda/mmb.cu
 new file mode 100644
-index 000000000..e18036f4b
+index 000000000..b13404b8a
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/mmb.cu
-@@ -0,0 +1,9928 @@
+@@ -0,0 +1,9943 @@
 +#include "common-context.cuh"
 +#include "common-float.cuh"
 +#include "common.cuh"
@@ -108700,8 +108700,9 @@ index 000000000..e18036f4b
 +// path (mmb_iq3s_i8); shapes it declines keep stock MMQ.  RDNA3/RDNA3_5 are now opt-in for the
 +// generic BF16 dense path too (mmb_dense_flag() default false, A8).
 +// So RDNA4 accepts the IQ family (minus IQ3_S in the DENSE set; the routed IQ3_S path is exact and
-+// stays) plus Q4_1 only (Q4_0/MXFP4/NVFP4 stay excluded; the Q4_1 result is the delivery's MMQ path
-+// being weak on it, not the MMB kernel being better in general).  See the 2026-09-23 record in
++// stays) plus Q4_1 and, with GGML_CUDA_MMB_NVFP4 on (default, r672), NVFP4 on the dense path
++// (Q4_0/MXFP4 stay excluded; the Q4_1 result is the delivery's MMQ path being weak on it, not the
++// MMB kernel being better in general).  See the 2026-09-23 record in
 +// wip/closing-the-gap/.
 +// So the accepted set is ARCH-SCOPED, and the five hardcoded copies of it (dense/routed/mm/mmid/glu)
 +// collapse into one mask here.  The graph's MMQ-fusion stand-down goes through these same
@@ -108710,6 +108711,18 @@ index 000000000..e18036f4b
 +//
 +// GGML_CUDA_MMB_TYPES=<csv of type names, e.g. iq4_xs,iq3_xxs,q8_0> overrides the set, so a future
 +// gfx1201 per-type re-tune is validated without a rebuild (and without re-cutting the patch).
++// GGML_CUDA_MMB_NVFP4 (default 1): dense NVFP4 GEMMs take the MMB BF16 dense tile on RDNA4 as well
++// (r672, contributor PR #673).  The routed MMB path is RDNA3-only, so NVFP4 experts stay on MMQ.
++// With the register-table dequant + weight prefetch (rdna-boosts PR #379), dense 27B NVFP4 prefill
++// beat the delivery MMQ path on 1x R9700 (+3.5..+9.6 % pp512/pp2048 here, +4.1..+10.5 % on the
++// contributor's file); output changes at rounding level (BF16 activations instead of MMQ's q8_1;
++// numeric exception row r672-rdna4-dense-nvfp4: 0.000960 KLD / 98.990 % same-top-p on
++// Qwen3.8-27B-NVFP4-Q8_0, base PPL 5.4749).  This is the recorded cross-arch exception: RDNA3/RDNA3_5
++// keep NVFP4 dense opt-in (GGML_CUDA_MMB_DENSE[_TYPES]).  0: NVFP4 stays on MMQ on RDNA4.
++static bool mmb_nvfp4_rdna4() {
++    static const bool v = getenv("GGML_CUDA_MMB_NVFP4") == nullptr || atoi(getenv("GGML_CUDA_MMB_NVFP4")) != 0;
++    return v && GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ggml_cuda_get_device()].cc);
++}
 +static uint64_t mmb_wtype_mask() {
 +    const uint64_t IQ_FAMILY = (1ull << GGML_TYPE_IQ4_NL) | (1ull << GGML_TYPE_IQ3_S) |
 +                               (1ull << GGML_TYPE_IQ4_XS) | (1ull << GGML_TYPE_IQ3_XXS);
@@ -108744,7 +108757,8 @@ index 000000000..e18036f4b
 +        fprintf(stderr, "MMB: GGML_CUDA_MMB_TYPES=%s -> %d weight type(s)\n", e, cnt);
 +        return mask;
 +    }
-+    const uint64_t RDNA4_SET = IQ_FAMILY | (1ull << GGML_TYPE_Q4_1);
++    const uint64_t RDNA4_SET = IQ_FAMILY | (1ull << GGML_TYPE_Q4_1) |
++                               (mmb_nvfp4_rdna4() ? (1ull << GGML_TYPE_NVFP4) : 0ull);
 +    /* r121: per-device arch policy (was devices[0], frozen at the primary). */
 +    return GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ggml_cuda_get_device()].cc) ? RDNA4_SET : (IQ_FAMILY | K_AND_Q8 | Q4Q5 | IQ2);
 +}
@@ -108762,7 +108776,7 @@ index 000000000..e18036f4b
 +// Q4_1/Q5_0 dense tile beat the delivery MMQ by +6..+14 % on 4B/9B/27B -- see the wtype-mask note
 +// above).  Q5_0 is removed at r532 for the precision reason recorded there; the exact Q8_1 x Q5_0
 +// path serves it instead.  IQ3_S is removed at r533 for the same reason; the exact Q8_1 x IQ3_S
-+// path serves it instead.  Q4_0/MXFP4/NVFP4/IQ2 stay out.
++// path serves it instead.  Q4_0/MXFP4/IQ2 stay out; NVFP4 is admitted on RDNA4 by mmb_nvfp4_rdna4() (r672).
 +//
 +// and the whole-model interleaved A/B agrees (27B UD-IQ3_S: IQ3_S-only +0.5..+1.0 % prefill, the
 +// whole IQ family +0.04 % -- IQ4_XS cancels the win).  So RDNA4 enables only the measured winner;
@@ -108794,7 +108808,8 @@ index 000000000..e18036f4b
 +    }
 +    /* r121: per-device arch policy (was devices[0], frozen at the primary). */
 +    if (GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
-+        return (1ull << GGML_TYPE_Q4_1);
++        return (1ull << GGML_TYPE_Q4_1) |
++               (mmb_nvfp4_rdna4() ? (1ull << GGML_TYPE_NVFP4) : 0ull);
 +    }
 +    // Non-RDNA4: the pre-S10 generic BF16 dense tile is opt-in (GGML_CUDA_MMB_DENSE=1 restores the
 +    // whole path, GGML_CUDA_MMB_DENSE_TYPES=<csv> individual types).  Leaving ~0ull here would keep

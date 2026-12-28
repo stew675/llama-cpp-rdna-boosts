@@ -1,7 +1,10 @@
-From 82190a752815f570f6e2db9031e5bdb099a0ac19 Mon Sep 17 00:00:00 2001
+From 966f1ada86db34f05270564485cf5aa5d5cc3979 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:47 -0600
 Subject: [PATCH 06/20] rdna-boosts: block 0006: the MoE family: MMB quantized
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
 
 The routed-expert k-quant GEMMs (PR #477, overdoingism) ride on this layer, because they replace the routed-compact
 MMQ dispatch this block's port introduced:
@@ -240,13 +243,24 @@ to RDNA3 and RDNA4.  No new block.
 r655: TODO #496 extension -- the dense exact per-32 Q4_K/Q5_K/Q6_K INT8-WMMA arm now serves RDNA3_0/RDNA3_5/RDNA4 and admits only where the arch's own ggml_cuda_should_use_mmq() keeps the stock dense path on MMQ (RDNA3_5 Q6_K T<=256, RDNA3_0 Q6_K T<=128, RDNA4 declines the Q4_K/Q6_K ne11>=1536 hipBLASLt route); the fused FFN activation/Q8_1 helper is enabled on gfx11/gfx12.
 
 r669 (issue #675): the dense exact per-32 Q4_K/Q5_K/Q6_K INT8-WMMA arm is now DECLINED on RDNA4 (gfx12).  Measured on gfx1201 the arm is slower than the stock MMQ route at T=128/256/512/2048 for all three types (pure Q4_K -0.5..-3.7 %, Q5_K -0.3..-3.4 %, Q6_K -4.1..-6.1 %; the reporter's Qwen3.8-27B UD-Q5_K_XL model -1.9..-5.0 %), so Q4_K/Q5_K/Q6_K stay on stock MMQ on gfx12.  RDNA3_0/RDNA3_5 are unchanged and keep the arm; GGML_CUDA_MMB_KQUANT_I8=0 still disables it on gfx11.
+
+r672 (contributor PR #673, @briansp2020): dense NVFP4 on MMB on RDNA4, default ON (GGML_CUDA_MMB_NVFP4=0
+restores MMQ).  Adds NVFP4 to the RDNA4 weight-type and dense masks via mmb_nvfp4_rdna4(); the routed path
+stays RDNA3-only so NVFP4 MUL_MAT_ID experts remain on MMQ, and other architectures are unchanged.  This is
+a BF16/WMMA approximate numeric arm default ON on one arch while opt-in on RDNA3/3.5: the maintainer
+approved the recorded numeric exception (2026-12-27), register row r672-rdna4-dense-nvfp4.  Measured on
+Qwen3.8-27B-NVFP4-Q8_0, 1x R9700 (ROCBLAS_USE_HIPBLASLT=0): pp512/pp2048 +3.7/+3.5 % at ub 512 and
++4.2/+9.6 % at ub 2048, decode flat; prefill-logit --ab "GGML_CUDA_MMB_NVFP4=0" base PPL 5.4749, mean KLD
+0.000960 / same-top-p 98.990 % PASS; test-backend-ops MUL_MAT 3796/3796; canonical Q8_0 gate 0.000000 /
+100.000 %.  Records: WORKLOG.md 261227.030, INVARIANTS.md r672, GREEDY-PURITY.md §135, DIAGNOSTIC.md
+§10.3, patches/README.md 261227.030, CONTRIBUTORS.md PR #673.
 ---
  ggml/src/ggml-backend-meta.cpp                |    4 +
  ggml/src/ggml-cuda/common-context.cuh         |   18 +
  ggml/src/ggml-cuda/ggml-cuda.cu               |   12 +
  ggml/src/ggml-cuda/hyperconn.cu               |    2 +
  ggml/src/ggml-cuda/mm.cuh                     |    4 +
- ggml/src/ggml-cuda/mmb.cu                     | 9044 +++++++++++++++++
+ ggml/src/ggml-cuda/mmb.cu                     | 9087 ++++++++++++++++-
  ggml/src/ggml-cuda/mmb.cuh                    |  102 +
  ggml/src/ggml-cuda/mmq-config.cuh             |    5 +
  ggml/src/ggml-cuda/mmq-moe-kq-f16.cu          | 5059 +++++++++
@@ -254,7 +268,7 @@ r669 (issue #675): the dense exact per-32 Q4_K/Q5_K/Q6_K INT8-WMMA arm is now DE
  ggml/src/ggml-cuda/mmq-moe-kq.cu              |  398 +
  ggml/src/ggml-cuda/mmq-moe-kq.cuh             |   40 +
  ggml/src/ggml-cuda/mmvf.cu                    |    3 +
- ggml/src/ggml-cuda/mmvq-moe.cu                |  566 ++
+ ggml/src/ggml-cuda/mmvq-moe.cu                |  566 +
  ggml/src/ggml-cuda/mmvq-moe.cuh               |   14 +
  ggml/src/ggml-cuda/mmvq.cu                    |    9 +
  ggml/src/ggml-cuda/mmvq.cuh                   |    3 +
@@ -269,7 +283,7 @@ r669 (issue #675): the dense exact per-32 Q4_K/Q5_K/Q6_K INT8-WMMA arm is now DE
  tests/test-backend-ops/fusion.cpp             |   22 +
  tests/test-backend-ops/gemm.cpp               |   38 +
  tests/test-moe-kq-i8-q50-q80.cpp              |  506 +
- 28 files changed, 16618 insertions(+), 37 deletions(-)
+ 28 files changed, 16647 insertions(+), 51 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/mmq-moe-kq-f16.cu
  create mode 100644 ggml/src/ggml-cuda/mmq-moe-kq-f16.cuh
  create mode 100644 ggml/src/ggml-cuda/mmq-moe-kq.cu
@@ -439,7 +453,7 @@ index 05081808d..5979ab7c2 100644
      // GGML_CUDA_MWR_EXACT=0: the fold's pre-r324 fma-contracted sum (the standalone kernels contract too, one knob)
      bool red_contract = false;
 diff --git a/ggml/src/ggml-cuda/mmb.cu b/ggml/src/ggml-cuda/mmb.cu
-index 808b62766..947729d08 100644
+index 808b62766..717912142 100644
 --- a/ggml/src/ggml-cuda/mmb.cu
 +++ b/ggml/src/ggml-cuda/mmb.cu
 @@ -1,27 +1,7376 @@
@@ -467,14 +481,25 @@ index 808b62766..947729d08 100644
 +
  typedef float v8f  __attribute__((ext_vector_type(8)));
  
- // Fragment-layout shim.  Both gens compute a 16x16x16 tile with fp32 accumulation; only the lane
- // bookkeeping differs (gated_delta_net_chunked_bf16.cu vs ..._gfx11.cu):
- //   gfx11: 16 halfs/lane (the whole K row), accumulator m = 2*e + hi
- //   gfx12:  8 halfs/lane ("two runs of four": k = 4*hi + {0..3} and 4*hi + 8 + {0..3}), m = 8*hi + e
+-// Fragment-layout shim.  Both gens compute a 16x16x16 tile with fp32 accumulation; only the lane
+-// bookkeeping differs (gated_delta_net_chunked_bf16.cu vs ..._gfx11.cu):
+-//   gfx11: 16 halfs/lane (the whole K row), accumulator m = 2*e + hi
+-//   gfx12:  8 halfs/lane ("two runs of four": k = 4*hi + {0..3} and 4*hi + 8 + {0..3}), m = 8*hi + e
+-typedef short    mmb_frag_t      __attribute__((ext_vector_type(8)));
+-typedef __bf16   mmb_bf16_frag_t __attribute__((ext_vector_type(8)));
+-typedef _Float16 mmb_f16_frag_t  __attribute__((ext_vector_type(8)));
+-typedef short mmb_frag_t      __attribute__((ext_vector_type(16)));
+-typedef short mmb_bf16_frag_t __attribute__((ext_vector_type(16)));
+-typedef short mmb_f16_frag_t  __attribute__((ext_vector_type(16)));
+-__global__ void mmb_cvt_f32_bf16(const float * __restrict__ x, uint16_t * __restrict__ y, const size_t n) {
++// Fragment-layout shim.  Both gens compute a 16x16x16 tile with fp32 accumulation; only the lane
++// bookkeeping differs (gated_delta_net_chunked_bf16.cu vs ..._gfx11.cu):
++//   gfx11: 16 halfs/lane (the whole K row), accumulator m = 2*e + hi
++//   gfx12:  8 halfs/lane ("two runs of four": k = 4*hi + {0..3} and 4*hi + 8 + {0..3}), m = 8*hi + e
 +#if defined(RDNA4)
- typedef short    mmb_frag_t      __attribute__((ext_vector_type(8)));
- typedef __bf16   mmb_bf16_frag_t __attribute__((ext_vector_type(8)));
- typedef _Float16 mmb_f16_frag_t  __attribute__((ext_vector_type(8)));
++typedef short    mmb_frag_t      __attribute__((ext_vector_type(8)));
++typedef __bf16   mmb_bf16_frag_t __attribute__((ext_vector_type(8)));
++typedef _Float16 mmb_f16_frag_t  __attribute__((ext_vector_type(8)));
 +#define MMB_ACC_M(e, hi) (8*(hi) + (e))
 +// K-contiguous fragment from a 16-wide LDS row: this lane's two runs of four.
 +__device__ __forceinline__ mmb_frag_t mmb_ld_frag(const uint16_t * p, const int hi) {
@@ -482,9 +507,9 @@ index 808b62766..947729d08 100644
 +    return __builtin_bit_cast(mmb_frag_t, (uint2[2]){*reinterpret_cast<const uint2 *>(q), *reinterpret_cast<const uint2 *>(q + 8)});
 +}
 +#else
- typedef short mmb_frag_t      __attribute__((ext_vector_type(16)));
- typedef short mmb_bf16_frag_t __attribute__((ext_vector_type(16)));
- typedef short mmb_f16_frag_t  __attribute__((ext_vector_type(16)));
++typedef short mmb_frag_t      __attribute__((ext_vector_type(16)));
++typedef short mmb_bf16_frag_t __attribute__((ext_vector_type(16)));
++typedef short mmb_f16_frag_t  __attribute__((ext_vector_type(16)));
 +#define MMB_ACC_M(e, hi) (2*(e) + (hi))
 +// gfx11 keeps the whole 16-half row in one lane.  A macro (not a function) so the preprocessed
 +// source at every call site is the original expression -- the gfx11 asm stays bit-identical.
@@ -535,7 +560,7 @@ index 808b62766..947729d08 100644
 +#endif
 +}
 +
- __global__ void mmb_cvt_f32_bf16(const float * __restrict__ x, uint16_t * __restrict__ y, const size_t n) {
++__global__ void mmb_cvt_f32_bf16(const float * __restrict__ x, uint16_t * __restrict__ y, const size_t n) {
 +    if (i + 8 <= n) {
 +        const float4 a = *(const float4 *)(x + i), b = *(const float4 *)(x + i + 4);
 +        uint4 o; o.x = mmb_pack2(a.x, a.y); o.y = mmb_pack2(a.z, a.w); o.z = mmb_pack2(b.x, b.y); o.w = mmb_pack2(b.z, b.w);
@@ -1289,7 +1314,7 @@ index 808b62766..947729d08 100644
 +        }
 +    }
 +    __syncthreads();
- }
++}
 +template <int BM, int BN, int WTM, int WTN, int WTYPE, bool TAIL, bool DBUF, bool DBUF2, typename XRowFn, typename DRowFn>
 +__device__ __forceinline__ void mmb_tile_gemm(const uint8_t * __restrict__ Wbase, const size_t wrow_bytes, const int a_rows,
 +        const uint16_t * __restrict__ Xh, const int K, XRowFn xrow, float * __restrict__ D, uint16_t * __restrict__ Dh, const bool store_f32, const int M, DRowFn drow, const int m0,
@@ -1615,10 +1640,10 @@ index 808b62766..947729d08 100644
 +    __shared__ __align__(16) uint16_t Bs[(DBUF2 ? 2 : 1) * BN * MMB_LDS_STRIDE];
 +    const int m0 = blockIdx.x * BM, t0 = blockIdx.y * BN;
 +#if defined(__HIP_PLATFORM_AMD__)
- __device__ __forceinline__ float gm_mul_rn(const float a, const float b) { float r; asm("v_mul_f32_e32 %0, %1, %2" : "=v"(r) : "v"(a), "v"(b)); return r; }
++__device__ __forceinline__ float gm_mul_rn(const float a, const float b) { float r; asm("v_mul_f32_e32 %0, %1, %2" : "=v"(r) : "v"(a), "v"(b)); return r; }
 +__device__ __forceinline__ float gm_add_rn(const float a, const float b) { float r; asm("v_add_f32_e32 %0, %1, %2" : "=v"(r) : "v"(a), "v"(b)); return r; }
 +#else
- __device__ __forceinline__ float gm_mul_rn(const float a, const float b) { return __fmul_rn(a, b); }
++__device__ __forceinline__ float gm_mul_rn(const float a, const float b) { return __fmul_rn(a, b); }
 +__device__ __forceinline__ float gm_add_rn(const float a, const float b) { return __fadd_rn(a, b); }
 +#endif
 +__device__ __forceinline__ float gm_sigmoid(const float x) { return 1.0f / (1.0f + expf(-x)); }
@@ -1943,7 +1968,7 @@ index 808b62766..947729d08 100644
 +    bool after_compute = true;
 +static std::unordered_map<const ggml_backend_cuda_context *, mmb_ctx_state> g_mmb_state;
 +static const ggml_backend_cuda_context * g_mmb_active_ctx = nullptr;
- static mmb_ctx_state & mmb_state() {
++static mmb_ctx_state & mmb_state() {
 +    static mmb_ctx_state empty;
 +    if (g_mmb_active_ctx == nullptr) { return empty; }
 +    return g_mmb_state[g_mmb_active_ctx];
@@ -4974,7 +4999,10 @@ index 808b62766..947729d08 100644
 +    GGML_UNUSED(Wg_u32); GGML_UNUSED(Wu_u32); GGML_UNUSED(X); GGML_UNUSED(Sx); GGML_UNUSED(D_glu);
 +    GGML_UNUSED(M); GGML_UNUSED(K); GGML_UNUSED(T); GGML_UNUSED(ld_d);
 +#endif
-+}
+ }
+-__device__ __forceinline__ float gm_mul_rn(const float a, const float b) { float r; asm("v_mul_f32_e32 %0, %1, %2" : "=v"(r) : "v"(a), "v"(b)); return r; }
+-__device__ __forceinline__ float gm_mul_rn(const float a, const float b) { return __fmul_rn(a, b); }
+-static mmb_ctx_state & mmb_state() {
 +
 +static std::pair<const uint8_t *, const float2 *> mmb_q80_i8_activation(
 +        ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const int K, const int T, cudaStream_t stream) {
@@ -7819,7 +7847,7 @@ index 808b62766..947729d08 100644
  }
  int mmb_min_t() { return mmb_policy<int>([](int d) { const char * e = getenv("GGML_CUDA_MMB_MIN_T"); return e ? atoi(e) : mmb_cfg_for_device(d).min_t; }); }
  // F32 dense weights: historically DEFAULT OFF (the 2026-09-19 session-4 note); SUPERSEDED by the
-@@ -49,31 +7398,775 @@ int mmb_min_t() { return mmb_policy<int>([](int d) { const char * e = getenv("GG
+@@ -49,31 +7398,790 @@ int mmb_min_t() { return mmb_policy<int>([](int d) { const char * e = getenv("GG
  //
  // Modes: 0 = off (all rocBLAS), 1 = shape-aware (default), 2 = every F32 GEMM through MMB (the
  // pre-2026-09-19 behaviour, kept for A/B).
@@ -7939,8 +7967,9 @@ index 808b62766..947729d08 100644
 +// path (mmb_iq3s_i8); shapes it declines keep stock MMQ.  RDNA3/RDNA3_5 are now opt-in for the
 +// generic BF16 dense path too (mmb_dense_flag() default false, A8).
 +// So RDNA4 accepts the IQ family (minus IQ3_S in the DENSE set; the routed IQ3_S path is exact and
-+// stays) plus Q4_1 only (Q4_0/MXFP4/NVFP4 stay excluded; the Q4_1 result is the delivery's MMQ path
-+// being weak on it, not the MMB kernel being better in general).  See the 2026-09-23 record in
++// stays) plus Q4_1 and, with GGML_CUDA_MMB_NVFP4 on (default, r672), NVFP4 on the dense path
++// (Q4_0/MXFP4 stay excluded; the Q4_1 result is the delivery's MMQ path being weak on it, not the
++// MMB kernel being better in general).  See the 2026-09-23 record in
 +// wip/closing-the-gap/.
 +// So the accepted set is ARCH-SCOPED, and the five hardcoded copies of it (dense/routed/mm/mmid/glu)
 +// collapse into one mask here.  The graph's MMQ-fusion stand-down goes through these same
@@ -7949,6 +7978,18 @@ index 808b62766..947729d08 100644
 +//
 +// GGML_CUDA_MMB_TYPES=<csv of type names, e.g. iq4_xs,iq3_xxs,q8_0> overrides the set, so a future
 +// gfx1201 per-type re-tune is validated without a rebuild (and without re-cutting the patch).
++// GGML_CUDA_MMB_NVFP4 (default 1): dense NVFP4 GEMMs take the MMB BF16 dense tile on RDNA4 as well
++// (r672, contributor PR #673).  The routed MMB path is RDNA3-only, so NVFP4 experts stay on MMQ.
++// With the register-table dequant + weight prefetch (rdna-boosts PR #379), dense 27B NVFP4 prefill
++// beat the delivery MMQ path on 1x R9700 (+3.5..+9.6 % pp512/pp2048 here, +4.1..+10.5 % on the
++// contributor's file); output changes at rounding level (BF16 activations instead of MMQ's q8_1;
++// numeric exception row r672-rdna4-dense-nvfp4: 0.000960 KLD / 98.990 % same-top-p on
++// Qwen3.8-27B-NVFP4-Q8_0, base PPL 5.4749).  This is the recorded cross-arch exception: RDNA3/RDNA3_5
++// keep NVFP4 dense opt-in (GGML_CUDA_MMB_DENSE[_TYPES]).  0: NVFP4 stays on MMQ on RDNA4.
++static bool mmb_nvfp4_rdna4() {
++    static const bool v = getenv("GGML_CUDA_MMB_NVFP4") == nullptr || atoi(getenv("GGML_CUDA_MMB_NVFP4")) != 0;
++    return v && GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ggml_cuda_get_device()].cc);
++}
 +static uint64_t mmb_wtype_mask() {
 +    const uint64_t IQ_FAMILY = (1ull << GGML_TYPE_IQ4_NL) | (1ull << GGML_TYPE_IQ3_S) |
 +                               (1ull << GGML_TYPE_IQ4_XS) | (1ull << GGML_TYPE_IQ3_XXS);
@@ -7982,7 +8023,8 @@ index 808b62766..947729d08 100644
 +        fprintf(stderr, "MMB: GGML_CUDA_MMB_TYPES=%s -> %d weight type(s)\n", e, cnt);
 +        return mask;
 +    }
-+    const uint64_t RDNA4_SET = IQ_FAMILY | (1ull << GGML_TYPE_Q4_1);
++    const uint64_t RDNA4_SET = IQ_FAMILY | (1ull << GGML_TYPE_Q4_1) |
++                               (mmb_nvfp4_rdna4() ? (1ull << GGML_TYPE_NVFP4) : 0ull);
 +    /* r121: per-device arch policy (was devices[0], frozen at the primary). */
 +    return GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ggml_cuda_get_device()].cc) ? RDNA4_SET : (IQ_FAMILY | K_AND_Q8 | Q4Q5 | IQ2);
 +}
@@ -8000,7 +8042,7 @@ index 808b62766..947729d08 100644
 +// Q4_1/Q5_0 dense tile beat the delivery MMQ by +6..+14 % on 4B/9B/27B -- see the wtype-mask note
 +// above).  Q5_0 is removed at r532 for the precision reason recorded there; the exact Q8_1 x Q5_0
 +// path serves it instead.  IQ3_S is removed at r533 for the same reason; the exact Q8_1 x IQ3_S
-+// path serves it instead.  Q4_0/MXFP4/NVFP4/IQ2 stay out.
++// path serves it instead.  Q4_0/MXFP4/IQ2 stay out; NVFP4 is admitted on RDNA4 by mmb_nvfp4_rdna4() (r672).
 +//
 +// and the whole-model interleaved A/B agrees (27B UD-IQ3_S: IQ3_S-only +0.5..+1.0 % prefill, the
 +// whole IQ family +0.04 % -- IQ4_XS cancels the win).  So RDNA4 enables only the measured winner;
@@ -8031,7 +8073,8 @@ index 808b62766..947729d08 100644
 +    }
 +    /* r121: per-device arch policy (was devices[0], frozen at the primary). */
 +    if (GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
-+        return (1ull << GGML_TYPE_Q4_1);
++        return (1ull << GGML_TYPE_Q4_1) |
++               (mmb_nvfp4_rdna4() ? (1ull << GGML_TYPE_NVFP4) : 0ull);
 +    }
 +    // Non-RDNA4: the pre-S10 generic BF16 dense tile is opt-in (GGML_CUDA_MMB_DENSE=1 restores the
 +    // whole path, GGML_CUDA_MMB_DENSE_TYPES=<csv> individual types).  Leaving ~0ull here would keep
@@ -8595,7 +8638,7 @@ index 808b62766..947729d08 100644
  bool ggml_cuda_mmb_active() { return mmb_enabled(); }
  // NOTE (TODO #115): there is deliberately no type-only "would MMB take this weight" predicate here.
  // A fusion that stands down for MMB must ask ggml_cuda_mmb_supported_mm()/_supported_mmid(), the
-@@ -87,3 +8180,954 @@ bool ggml_cuda_mmb_res16() { return mmb_policy<int>([](int d) { const char * e =
+@@ -87,3 +8195,954 @@ bool ggml_cuda_mmb_res16() { return mmb_policy<int>([](int d) { const char * e =
  // Validated weight layouts for hc_gate_mix_kernel: 0=IQ4_NL, 1=Q8_0, 2=BF16.
  // F16 is deliberately excluded (converting F16 -> BF16 loses 3 mantissa bits);
  // Q5_K/Q5_0 are excluded (no real-model T >= 256 KLD validation; only seen on nextn layers).

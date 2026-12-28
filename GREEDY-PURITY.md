@@ -4455,3 +4455,30 @@ MTP-3, greedy, `ROCBLAS_USE_HIPBLASLT=0`, fresh server): 32K/131K/261K ms/step *
 `DIAGNOSTIC.md` / `ENVIRONMENT.md` §71; `benchmarks/2026-12-27-pr672-nemochonk-f16-sparse-decode.md`;
 `WORKLOG.md` 261227.028; gate 91 `scripts/gate-nemochonk-decode.sh` (F16 8K anchors + sparse-FA census arms);
 `archive/work/pr-672-nemochonk-f16-sparse-decode-r665/` with `RESOLUTION.md`.
+
+## 135 (r672, release r672, block `0006`) -- RDNA4 dense NVFP4 on MMB is a default-on BF16/WMMA numeric exception (maintainer-approved); RDNA3/3.5 stay opt-in
+
+**Claim.**  `mmb_wtype_mask()` / `mmb_dense_tmask()` admit NVFP4 to the RDNA4 masks through `mmb_nvfp4_rdna4()`
+(default ON, `GGML_CUDA_MMB_NVFP4=0` restores MMQ).  The MMB dense tile computes with BF16 activations where the
+stock MMQ path it replaces uses q8_1, so this is a **numeric exception** (its own arithmetic), not an exact or
+family-switch arm.  It is also the recorded **cross-arch exception**: default ON on RDNA4 while the generic dense
+NVFP4 path stays opt-in on RDNA3/RDNA3_5 via `GGML_CUDA_MMB_DENSE=1` / `GGML_CUDA_MMB_DENSE_TYPES=nvfp4`.  The
+maintainer approved promotion and default ON on 2026-12-27 with the measured points inside the 0.005 KLD / 98.0 %
+same-top-p limits (register row `r672-rdna4-dense-nvfp4`).  The routed MMB path stays RDNA3-only, so NVFP4
+`MUL_MAT_ID` experts remain on MMQ; other architectures are unchanged.
+
+**Numbers.**  `gate-prefill-logits.sh --record --ab "GGML_CUDA_MMB_NVFP4=0"` on `Qwen3.8-27B-NVFP4-Q8_0`, `--ctx 2048
+--chunks 6 --pin ROCBLAS_USE_HIPBLASLT=0`: base PPL **5.4749**, candidate PPL **5.4758**, mean KLD **0.000960** /
+same-top-p **98.990 %** PASS.  The contributor's r662 QAD switch-on/off point was **0.000440 / 99.299 %** (their
+table).  Canonical Q8_0 gate **0.000000 / 100.000 %**; greedy anchor default == switch off (`110 chars
+sha=da2e2d192e21`).  Performance on 1x R9700, `llama-bench -fa on -r 3`, two interleaved rounds:
+pp512/pp2048 +3.7/+3.5 % at ub 512 and +4.2/+9.6 % at ub 2048, tg64 flat (contributor's QAD table +4.1..+10.5 %).
+
+**Rule.**  Keep `GGML_CUDA_MMB_NVFP4=0` as the kill switch and `r672-rdna4-dense-nvfp4` as the register row; any
+change to the RDNA4 NVFP4 mask, the BF16 dense activation precision, or the routed-predicate gate requires the
+prefill-logit A/B point above (and `test-backend-ops -o MUL_MAT`).  Do not extend the default-on exception to
+RDNA3/RDNA3_5 without a new recorded decision and their own reaching point.
+
+**Record.**  `scripts/numeric-defaults.tsv` row `r672-rdna4-dense-nvfp4`; `INVARIANTS.md` r672;
+`DIAGNOSTIC.md` §10.3; `benchmarks/2026-12-27-pr673-mmb-nvfp4-dense-rdna4.md`; `WORKLOG.md` 261227.030;
+`archive/work/pr-673-mmb-nvfp4-dense-rdna4-r665/` with `RESOLUTION.md`; `patches/README.md` 261227.030.
