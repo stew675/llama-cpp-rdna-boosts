@@ -1,0 +1,248 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Sun, 27 Dec 2026 22:36:57 +0000
+Subject: [PATCH 2/3] nemochonk: Q8_0 KV decode uses the sparse tile kernel on
+ the raw cache (RDNA4)
+
+At up to 8 tokens per stream the tile kernel can gather the visible rows from the
+dense top-k mask and dequantize them as it loads, as it already does for F16.
+RDNA4 only; GGML_CUDA_FA_TILE_Q8_SPARSE=0 goes back to the kv_rows form. Output
+changes at rounding level.
+---
+ ggml/src/ggml-cuda/fattn-tile.cuh    | 59 ++++++++++++++--------------
+ src/llama-graph.cpp                  | 24 +++++++----
+ src/llama-model.cpp                  |  2 +-
+ src/llama-model.h                    |  3 ++
+ tests/test-backend-ops/attention.cpp | 14 +++++++
+ 5 files changed, 64 insertions(+), 38 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/fattn-tile.cuh b/ggml/src/ggml-cuda/fattn-tile.cuh
+index c014869910..f480862977 100644
+--- a/ggml/src/ggml-cuda/fattn-tile.cuh
++++ b/ggml/src/ggml-cuda/fattn-tile.cuh
+@@ -487,10 +487,12 @@ static constexpr __device__ int ggml_cuda_fattn_tile_get_nbatch_K(
+ // typed instances stage every non-F16 pair through the F16 conversion), and this loader is addressed
+ // by (element offset, byte stride) where the matrix is addressed by (chunk count, row window).
+ // Forcing it into the matrix would distort both, and the mechanism is the point (T-32/M2, block 15).
+-template<ggml_type type_KV, int warp_size, int nwarps, int I, int J, int J_padding, bool oob_check>
++//
++// `use_rows` (the sparse launch): row i of the tile is row `rows[i]` of the cache, and `KV` points at row 0 of the cache.
++template<ggml_type type_KV, int warp_size, int nwarps, int I, int J, int J_padding, bool oob_check, bool use_rows = false>
+ static __device__ __forceinline__ void flash_attn_tile_load_tile_native(
+         const char * const __restrict__ KV, half2 * const __restrict__ tile_KV,
+-        const int stride_KV, const int el_off, const int i_sup) {
++        const int stride_KV, const int el_off, const int i_sup, const int32_t * const __restrict__ rows = nullptr) {
+     constexpr int cpy_nb = ggml_cuda_get_max_cpy_bytes();
+     constexpr int cpy_ne = cpy_nb / 4;
+     constexpr int cpy_el = cpy_ne * 2;
+@@ -541,10 +543,10 @@ static __device__ __forceinline__ void flash_attn_tile_load_tile_native(
+                         // above (including why i_c may be -1); the dequantized tail values are
+                         // discarded by the k_VKQ_sup guards.
+                         const int i_c = (!oob_check || i < i_sup) ? i : i_sup - 1;
+-                        const char * const __restrict__ row = KV + (size_t) i_c*stride_KV;
++                        const char * const __restrict__ row = KV + (size_t) (use_rows ? max(rows[i_c], 0) : i_c)*stride_KV;
+ #else
+                     if (!oob_check || i < i_sup) {
+-                        const char * const __restrict__ row = KV + (size_t) i*stride_KV;
++                        const char * const __restrict__ row = KV + (size_t) (use_rows ? max(rows[i], 0) : i)*stride_KV;
+ #endif // defined(RDNA2)
+                         const int el = el_off + 2*j;
+                         if constexpr (type_KV == GGML_TYPE_Q8_0) {
+@@ -627,13 +629,11 @@ static __device__ __forceinline__ void flash_attn_tile_rescale_VKQ(T_acc * const
+ // HIP-only and `ggml_cuda_flash_attn_ext_tile_shall_use_sparse` selects the family at run time.
+ static constexpr bool ggml_cuda_flash_attn_ext_tile_may_use_sparse(
+         const ggml_type type_K, const ggml_type type_V, const int DKQ, const int DV, const int ncols2, const bool use_logit_softcap) {
+-    // Sparse attention is only implemented for FP16 data (upstream `9eb67f8fe`): the sparse launch
+-    // forces F16 staging and the kernel reads the staged half2 tile.  A quantized or BF16 tile
+-    // instance keeps the dense path -- the BF16 loader has no indirect arm (static_assert in
+-    // fattn-common.cuh) and a native quantized launch would pay a whole-cache conversion the dense
+-    // native read avoids.  F8_E4M3 and BF16-without-native-MMA map to the F16 instance through
++    // An F16 pair reads the half2 rows, a Q8_0 pair dequantizes the listed rows of the raw cache in its tile loader (RDNA4,
++    // see launch_fattn_tile_switch_ncols1).  The other quantized types and BF16 keep the dense path -- the
++    // BF16 loader has no indirect arm (static_assert in fattn-common.cuh).  F8_E4M3 and BF16-without-native-MMA map to the F16 instance through
+     // ggml_cuda_fattn_tile_type, so they keep the sparse arm through this predicate.
+-    return type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16 &&
++    return ((type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16) || (type_K == GGML_TYPE_Q8_0 && type_V == GGML_TYPE_Q8_0)) &&
+            DKQ > 64 && ncols2 > 1 && !use_logit_softcap &&
+            ggml_cuda_fattn_tile_get_config_amd(DKQ, DV, ncols2) != 0 &&
+            ggml_cuda_fattn_tile_get_config_amd_rdna(DKQ, DV, ncols2) != 0;
+@@ -672,14 +672,12 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
+     // need_f16_K in the launcher, so a biased op over a native cache reads it natively with the bias
+     // applied at the KQ level (iter's `bias_indexed` term).  Only the ROWS form needs the indirection,
+     // which is what `use_kv_rows` selects below.
+-    // A sparse load always takes the indirection-capable staged loader: the native (V4) dequant loader
+-    // has no indirect arm, and `use_sparse` is compile-time so the native instantiation is simply not
+-    // used for the sparse one.  The launcher pairs this with a forced F16 staging (need_f16_K), because
+-    // a staging buffer this branch does not fill would read unwritten memory (the Issue #30 item 2 trap).
+-    if constexpr (!use_sparse && ggml_cuda_fattn_native_type_from_kernel<type_K>() != FATTN_KV_NATIVE_NONE) {
++    // A sparse load of a native type reads the listed rows of the raw cache.
++    if constexpr (ggml_cuda_fattn_native_type_from_kernel<type_K>() != FATTN_KV_NATIVE_NONE) {
+         // V4: read and dequantize the raw quantized cache rows instead of an F16 staging copy.
+-        flash_attn_tile_load_tile_native<type_K, warp_size, nwarps, nbatch_fa, nbatch_K, cpy_ne, oob_check>
+-            (kv_q8.K + int64_t(k_VKQ_0)*kv_q8.stride_K, KV_tmp, kv_q8.stride_K, k_KQ_0, k_VKQ_sup);
++        flash_attn_tile_load_tile_native<type_K, warp_size, nwarps, nbatch_fa, nbatch_K, cpy_ne, oob_check, use_sparse>
++            (use_sparse ? kv_q8.K : kv_q8.K + int64_t(k_VKQ_0)*kv_q8.stride_K, KV_tmp, kv_q8.stride_K, k_KQ_0, k_VKQ_sup,
++             use_sparse ? rows + k_VKQ_0 : nullptr);
+     } else {
+         // upstream 94a1e4b72's loader spine: the copy width, the K tile's cpy_ne padding and the RDNA2
+         // clamp live in flash_attn_load_tile_impl (fattn-common.cuh) now; the pointer is the tile's
+@@ -1014,14 +1012,10 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
+     static_assert(nbatch_V % np == 0, "bad nbatch_V");
+ #pragma unroll
+     for (int k0 = 0; k0 < nbatch_fa; k0 += nbatch_V) {
+-        // A sparse launch forces F16 staging for both operands: the native dequant loader has no
+-        // indirect (row-list) arm, so the sparse V read must take the staged tile loader (as the K
+-        // read above already does).  Unreachable while may_use_sparse admits only the F16 pair, kept
+-        // so widening that predicate cannot silently dequantize the staged F16 buffer as the raw
+-        // cache type (measured: q8_0 sparse decode read ERR ~0.999 with the condition missing).
+-        if constexpr (!use_sparse && ggml_cuda_fattn_native_type_from_kernel<type_V>() != FATTN_KV_NATIVE_NONE && !bias_indexed) {
+-            flash_attn_tile_load_tile_native<type_V, warp_size, nwarps, nbatch_V, DV, 0, oob_check>
+-                (kv_q8.V + int64_t(k_VKQ_0 + k0)*kv_q8.stride_V, KV_tmp, kv_q8.stride_V, 0, k_VKQ_sup - k0);
++        if constexpr (ggml_cuda_fattn_native_type_from_kernel<type_V>() != FATTN_KV_NATIVE_NONE && !bias_indexed) {
++            flash_attn_tile_load_tile_native<type_V, warp_size, nwarps, nbatch_V, DV, 0, oob_check, use_sparse>
++                (use_sparse ? kv_q8.V : kv_q8.V + int64_t(k_VKQ_0 + k0)*kv_q8.stride_V, KV_tmp, kv_q8.stride_V, 0, k_VKQ_sup - k0,
++                 use_sparse ? rows + k_VKQ_0 + k0 : nullptr);
+         } else {
+             // Same spine as the K tile, with no padding on the V tile (J_padding == 0).
+             constexpr int stride_tile_V = std::is_same_v<T_tile, float> ? DV : DV/2;
+@@ -1766,16 +1760,21 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
+ 
+ #ifdef GGML_USE_HIP
+     // Upstream `bb5aacd61` (#30370) + `9eb67f8fe` (#32741): the sparse tile arm runs on GCN, CDNA and
+-    // RDNA1-4.  Sparse takes the indirection-capable STAGED tile pair, so it forces `need_f16_K/V` and
+-    // the native-read capability to NONE -- the kernel's native (V4) arm has no indirect form.
++    // RDNA1-4.  An F16 instance stages the operands that are not F16 already; a Q8_0 instance reads the raw cache.
+     if constexpr (!bias_indexed && !use_kv_rows && ggml_cuda_flash_attn_ext_tile_may_use_sparse(type_K, type_V, DKQ, DV, ncols2, use_logit_softcap)) {
+-        if (ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, DKQ, DV)) {
++        // The Q8_0 instance only at the decode / verify widths on RDNA4 (measured on gfx1201), dense otherwise.
++        // GGML_CUDA_FA_TILE_Q8_SPARSE=0: always dense.
++        bool use_sparse = true;
++        if constexpr (type_K == GGML_TYPE_Q8_0) {
++            static const bool q8_sparse = [] { const char * e = getenv("GGML_CUDA_FA_TILE_Q8_SPARSE"); return e == nullptr || atoi(e) != 0; }();
++            use_sparse = q8_sparse && GGML_CUDA_CC_IS_RDNA4(cc) && Q->ne[1] <= 8;
++        }
++        if (use_sparse && ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, DKQ, DV)) {
+             const int nwarps    = ggml_cuda_fattn_tile_get_nthreads (type_K, type_V, DKQ, DV, ncols2, cc) / warp_size;
+             const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(type_K, type_V, DKQ, DV, ncols2, cc);
+             fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, 1, ncols2, use_logit_softcap, false, type_K, type_V, false, true>;
+             launch_fattn<DV, 1, ncols2, char, char>
+-                (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa,
+-                /*need_f16_K*/ true, /*need_f16_V*/ true, /*stream_k*/ false, /*use_sparse*/ true,
++                (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, need_f16_K, need_f16_V, /*stream_k*/ false, /*use_sparse*/ true,
+                 FATTN_KV_NATIVE_NONE, FATTN_KV_NATIVE_NONE, warp_size);
+             return;
+         }
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index eb6066a97b..5fa54c6055 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -3920,6 +3920,15 @@ static bool llama_nemochonk_decode_sparse_enabled() {
+     return v;
+ }
+ 
++// Q8_0 K/V has a sparse tile kernel on RDNA4 only (GGML_CUDA_FA_TILE_Q8_SPARSE=0: off, the row list form instead)
++static bool llama_nemochonk_tile_q8_sparse(ggml_backend_sched_t sched) {
++    static const bool enabled = [] {
++        const char * e = getenv("GGML_CUDA_FA_TILE_Q8_SPARSE");
++        return e == nullptr || atoi(e) != 0;
++    }();
++    return enabled && llama_hint_device_rdna4(ggml_backend_get_device(ggml_backend_sched_get_backend(sched, 0)));
++}
++
+ // Mirror of nemochonk.cpp's decode-indexer switch: when the fused decode indexer is active, its
+ // decode-width output is already in ascending key order (the op sorts non-VALID rows at the end), so
+ // the kv_rows sparse attention path can skip build_rows_in_cell_order's 2048-element argsort.
+@@ -4010,9 +4019,10 @@ ggml_tensor * llm_graph_context::build_attn(
+         if (top_k) {
+             const int64_t n_top = top_k->ne[0];
+             const bool decode_sparse_enabled = llama_nemochonk_decode_sparse_enabled();
+-            const bool decode_sparse_f16 = decode_sparse_enabled &&
++            const bool decode_sparse_tile = decode_sparse_enabled &&
+                     n_tokens / k->ne[3] <= 8 &&
+-                    k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16;
++                    ((k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16) ||
++                     (k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0 && llama_nemochonk_tile_q8_sparse(sched)));
+             const bool gather_host_kv =
+                 cparams.flash_attn && !cparams.kv_offload_dir.empty() &&
+                 ggml_backend_sched_get_n_backends(sched) > 1 &&
+@@ -4047,8 +4057,8 @@ ggml_tensor * llm_graph_context::build_attn(
+                 attn_n_kv_max = n_top;
+                 attn_sparse_topk = top_k;
+             } else if (llama_nemochonk_sparse_topk_mode() == 3 && mask && mask->ne[3] == 1 && mask->ne[1] == n_tokens &&
+-                    n_tokens <= 8 && decode_sparse_enabled && !decode_sparse_f16) {
+-                // Decode/verify width, non-F16 K/V: the q8_0/BF16 tile fallback has no sparse kernel at
++                    n_tokens <= 8 && decode_sparse_enabled && !decode_sparse_tile) {
++                // Decode/verify width without a sparse tile kernel: the q8_0/BF16 tile fallback has no sparse kernel at
+                 // ncols < 16, so use the kv_rows + compact-mask form: attention reads only the top_k
+                 // selected cells instead of the whole KV cache.  (The prefill rows form was refuted for
+                 // its gather cost; at decode width top_k=2048 is a small fraction of n_kv.)  F16 K/V takes
+@@ -4073,11 +4083,11 @@ ggml_tensor * llm_graph_context::build_attn(
+                     // shape not eligible for the direct path; fall back to the dense mask. Also clear
+                     // the top_k source so the dense launcher path is taken.
+                     attn_sparse_topk = nullptr;
+-                    // F16 K/V at decode/verify width has a sparse tile kernel (the sparse tile arm is
+-                    // F16-only; the q8_0/direct MMA form needs ncols >= 16).  Pass the top-k bound so
++                    // F16 K/V (and Q8_0 K/V on RDNA4) at decode/verify width has a sparse tile kernel (the
++                    // q8_0/direct MMA form needs ncols >= 16).  Pass the top-k bound so
+                     // the chooser can gather the visible cells from the dense mask instead of scanning
+                     // the whole cache; the mask stays exact if a dense kernel is chosen.
+-                    if (decode_sparse_f16) {
++                    if (decode_sparse_tile) {
+                         attn_n_kv_max = n_top;
+                     }
+                 }
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index e9100db065..f946799b53 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -2177,7 +2177,7 @@ static bool llama_hint_env_flag(const char * name) {
+     return e == nullptr || atoi(e) != 0;
+ }
+ 
+-static bool llama_hint_device_rdna4(ggml_backend_dev_t dev) {
++bool llama_hint_device_rdna4(ggml_backend_dev_t dev) {
+     if (dev == nullptr) {
+         return false;
+     }
+diff --git a/src/llama-model.h b/src/llama-model.h
+index 93bd98dfbc..38ebaf0941 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -857,6 +857,9 @@ struct llama_mtp_draft_vocab {
+     ggml_backend_buffer_ptr buf;
+ };
+ 
++// true for an RDNA4 device, or a meta device that holds one
++bool llama_hint_device_rdna4(ggml_backend_dev_t dev);
++
+ struct llama_model {
+     llm_type type = LLM_TYPE_UNKNOWN;
+     llm_arch arch = LLM_ARCH_UNKNOWN;
+diff --git a/tests/test-backend-ops/attention.cpp b/tests/test-backend-ops/attention.cpp
+index ccf0860956..10fef2cb76 100644
+--- a/tests/test-backend-ops/attention.cpp
++++ b/tests/test-backend-ops/attention.cpp
+@@ -1862,6 +1862,20 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+         }
+     }
+ 
++    // Sparse decode/verify (n_kv_max hint) on a q8_0 cache: the listed rows are read from the raw cache, in both cache layouts.
++    for (int nb : {1, 2, 4, 8}) {
++        for (int hs : {128, 256}) {
++            for (int64_t gqa : {8, 12, 16}) {
++                for (int64_t n_kv_max : {100, 512}) {
++                    test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 2, {gqa, 1}, 8192, nb, true, false, 0, 0, GGML_PREC_F32,
++                                GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, true, false, n_kv_max));
++                }
++                test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 2, {gqa, 2}, 8192, nb, true, false, 0, 0, GGML_PREC_F32,
++                            GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 512));
++            }
++        }
++    }
++
+     // RDNA4 dedicated head-128 GQA-16 WMMA prefill path (ncols2 = 16, Q > 8): the whole 16-head
+     // group in one KV pass on f16/q8_0/q4_0, next to the decode/verify widths that stay on the
+     // width-pure tile path.
+-- 
+2.53.0
+
