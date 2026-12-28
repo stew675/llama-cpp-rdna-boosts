@@ -1,0 +1,105 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Sun, 27 Dec 2026 23:39:29 +0000
+Subject: [PATCH 3/3] ggml-cuda: Q8_0 keys on the 4-head WMMA lightning indexer
+ (RDNA4)
+
+Q8_0 indexer keys took the generic kernel (or the filtered op). They now convert
+to f16 while loading and use the WMMA kernel, for decode and prefill alike, so a
+row is scored the same way at every ubatch width. LLAMA_NEMOCHONK_FILTERED_INDEXER=1
+or GGML_CUDA_LIGHTNING_INDEXER4_Q8=0 keeps the filtered op. kv_rows skips its sort
+only when the rows come from the filtered op, whose output is in cell order.
+Output changes at rounding level.
+---
+ ggml/src/ggml-cuda/lightning-indexer.cu | 20 +++++++++++++++++---
+ src/llama-graph.cpp                     |  2 +-
+ src/models/nemochonk.cpp                | 15 ++++++++++++++-
+ 3 files changed, 32 insertions(+), 5 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/lightning-indexer.cu b/ggml/src/ggml-cuda/lightning-indexer.cu
+index 26e4b63181..42df0935c7 100644
+--- a/ggml/src/ggml-cuda/lightning-indexer.cu
++++ b/ggml/src/ggml-cuda/lightning-indexer.cu
+@@ -822,8 +822,17 @@ __global__ __launch_bounds__(128) void qsa_indexer_wmma16_keyreg(
+             const int key=kfirst+warp*16+AB::get_i(l),d=part*16+2*AB::get_j(l);
+             float2 value=make_float2(0,0);
+             if(key<s.nk) {
+-                const K * src=(const K *)(k+size_t(stream)*s.k3+size_t(key)*s.k2);
+-                value=make_float2(float(src[d]),float(src[d+1]));
++                const char * row=k+size_t(stream)*s.k3+size_t(key)*s.k2;
++                if constexpr(std::is_same_v<K,block_q8_0>) {
++                    // d is even, so the pair is one aligned 16-bit load
++                    const block_q8_0 & b=((const block_q8_0 *)row)[d/QK8_0];
++                    const int v=*(const int16_t *)(b.qs+d%QK8_0);
++                    const float scale=float(*(const half *)&b.d);
++                    value=make_float2(float(int8_t(v))*scale,float(v>>8)*scale);
++                } else {
++                    const K * src=(const K *)row;
++                    value=make_float2(float(src[d]),float(src[d+1]));
++                }
+             }
+             keys[part].x[l]=__float22half2_rn(value);
+         }
+@@ -1186,7 +1195,10 @@ static bool indexer4_arch_enabled(int cc) {
+ static bool supports_indexer4(int device, const ggml_tensor * dst) {
+     const auto * q=dst->src[0], * k=dst->src[1], * w=dst->src[2], * m=dst->src[3];
+     if (!q || !k || !w || !m || !indexer4_arch_enabled(ggml_cuda_info().devices[device].cc)) { return false; }
+-    if (q->type != GGML_TYPE_F32 || (k->type != GGML_TYPE_F32 && k->type != GGML_TYPE_F16) ||
++    // Q8_0 keys: RDNA4 (measured on gfx1201), GGML_CUDA_LIGHTNING_INDEXER4_Q8=0: the generic kernel
++    static const bool q8_keys = [] { const char * e = getenv("GGML_CUDA_LIGHTNING_INDEXER4_Q8"); return e == nullptr || atoi(e) != 0; }();
++    const bool k_q8 = q8_keys && k->type == GGML_TYPE_Q8_0 && GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[device].cc);
++    if (q->type != GGML_TYPE_F32 || (k->type != GGML_TYPE_F32 && k->type != GGML_TYPE_F16 && !k_q8) ||
+             w->type != GGML_TYPE_F32 || m->type != GGML_TYPE_F16 || dst->type != GGML_TYPE_F32 ||
+             q->ne[0] != 128 || q->ne[1] != 4 || k->ne[0] != 128 || k->ne[1] != 1 ||
+             q->ne[2] < 1 || q->ne[2] > 262140 || q->ne[3] > 65535 || k->ne[2] > INT_MAX ||
+@@ -1224,6 +1236,8 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor *
+     ggml_cuda_kernel_launch_params launch(grid,block,0,ctx.stream());
+     if (k->type==GGML_TYPE_F32) {
+         ggml_cuda_kernel_launch(qsa_indexer_wmma16_keyreg<float>,launch,(const char*)q->data,(const char*)k->data,(const char*)w->data,(const char*)m->data,(char*)dst->data,s);
++    } else if (k->type==GGML_TYPE_Q8_0) {
++        ggml_cuda_kernel_launch(qsa_indexer_wmma16_keyreg<block_q8_0>,launch,(const char*)q->data,(const char*)k->data,(const char*)w->data,(const char*)m->data,(char*)dst->data,s);
+     } else {
+         ggml_cuda_kernel_launch(qsa_indexer_wmma16_keyreg<half>,launch,(const char*)q->data,(const char*)k->data,(const char*)w->data,(const char*)m->data,(char*)dst->data,s);
+     }
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 5fa54c6055..99b0ff1760 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -4063,7 +4063,7 @@ ggml_tensor * llm_graph_context::build_attn(
+                 // selected cells instead of the whole KV cache.  (The prefill rows form was refuted for
+                 // its gather cost; at decode width top_k=2048 is a small fraction of n_kv.)  F16 K/V takes
+                 // the sparse tile kernel via the dense-mask branch below.
+-                const bool sorted_rows = llama_nemochonk_decode_indexer_sorted() &&
++                const bool sorted_rows = top_k->op == GGML_OP_LIGHTNING_INDEXER_TOPK && llama_nemochonk_decode_indexer_sorted() &&
+                         n_tokens <= 7 && cparams.type_k != GGML_TYPE_F16 && cparams.type_k != GGML_TYPE_F32 &&
+                         n_top <= 4096 && (n_top & (n_top - 1)) == 0;
+                 kv_rows = sorted_rows ? ggml_reshape_2d(ctx0, top_k, n_top, n_tokens)
+diff --git a/src/models/nemochonk.cpp b/src/models/nemochonk.cpp
+index 756c2d092e..658012670b 100644
+--- a/src/models/nemochonk.cpp
++++ b/src/models/nemochonk.cpp
+@@ -398,7 +398,20 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_top_k(llm_graph_input_
+     // The STEP 2 arithmetic matches the dense generic tile kernel used for the quantized/BF16 key
+     // caches.  F16/F32 dense keys take the RDNA4 WMMA4 kernel on this tree (different rounding), so
+     // those key types stay on the dense reference path under the switch.
+-    const bool indexer_topk_key_ok = keys->type != GGML_TYPE_F16 && keys->type != GGML_TYPE_F32;
++    // Q8_0 keys take the same WMMA4 kernel on RDNA4, so prefill scores them the way decode does.
++    // LLAMA_NEMOCHONK_FILTERED_INDEXER=1 keeps the fused op for them.
++    static const bool q8_wmma = [] {
++        for (const char * name : { "GGML_CUDA_LIGHTNING_INDEXER4_Q8", "GGML_CUDA_LIGHTNING_INDEXER4_GFX1201" }) {
++            const char * e = getenv(name);
++            if (e != nullptr && atoi(e) == 0) {
++                return false;
++            }
++        }
++        const char * e = getenv("LLAMA_NEMOCHONK_FILTERED_INDEXER");
++        return e == nullptr || e[0] == '\0';
++    }();
++    const bool q8_dense = q8_wmma && keys->type == GGML_TYPE_Q8_0 && llama_hint_device_rdna4(model.dev_layer(il));
++    const bool indexer_topk_key_ok = keys->type != GGML_TYPE_F16 && keys->type != GGML_TYPE_F32 && !q8_dense;
+     // The fused filtered op parallelises its sample/filter passes over token rows (8 tokens per
+     // block, one warp per row).  At decode/verify widths (and short ubatch tails) that collapses to
+     // a handful of blocks, each scanning the whole KV cache serially, so deep-context decode fell
+-- 
+2.53.0
+
