@@ -16,6 +16,49 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261228.017 (r684) -- release actions: `v20-96585a55b-r684` tagged/pushed, fork `rdna-boosts` refreshed; cross-arch, gate evidence and PR acknowledgement; container publish owed
+
+**Release state.**  Integration commit `0cf4ddba646372183f39cde8ce5b754d7e235c6c` on `main` tagged annotated
+**`v20-96585a55b-r684`** (tag object `332838665b6246b85756b38e77a9724f12d3e1a1`) and pushed to `origin main` + tag
+(`git ls-remote origin refs/heads/main refs/tags/v20-96585a55b-r684` -> `0cf4ddba` / `33283866`).  The tag sits on
+the integration commit; this post-release records commit follows it on `main`.  `release.json` =
+`v20-96585a55b-r684` (base `96585a55b`, base_tree `df62369cce6e7bd3ca402a48988487746f25455c`, tree
+`f4c5770791f208be505f9009efb1f0f67ad87397`, tip `dc4e2bfc4`, 20 official + 0300 = 21 default blocks, 0 optional).
+
+**Personal fork.**  `scripts/fork-refresh.sh --push --yes`: strict 21/21 apply at `96585a55b`; applied tree
+`f4c5770791f208be505f9009efb1f0f67ad87397` == `release.json.tree`; applied tip `dc4e2bfc4` == `release.json.tip`;
+force-with-lease push to `git@github.com:stew675/llama.cpp.git` `rdna-boosts` (`12ec5d1cd -> dc4e2bfc4`, personal
+fork only); `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` confirms
+`dc4e2bfc47e7f04973a671be79248351f90dadfe`.  `~/llama.cpp` left on branch `rdna-boosts` at `dc4e2bfc4` (tree
+`f4c5770791f208be505f9009efb1f0f67ad87397`).
+
+**Cross-arch / evidence.**  Remote gfx1100 (`fingon`) and gfx1151 (`halo`) received the final `release.json`,
+`patches/` and `scripts/`; both applied the set via strict 21/21 `scripts/apply-all.sh` at `96585a55b` with
+deterministic tip `dc4e2bfc4` and tree `f4c5770791f208be505f9009efb1f0f67ad87397`, rebuilt the whole set `UI=0` `all`
+rc 0, and read the same-seed references: gfx1100 9B `116 chars sha=0fcee4c7c9cb`; gfx1151 4B `111 chars
+sha=7e6229b260f6` and 9B `116 chars sha=0fcee4c7c9cb`; local 4B `111 chars sha=7e6229b260f6` (1 GPU and 3-GPU
+`-sm tensor`).  `check-offline-tests.sh` PASS (4 environment-exempt).  Gate evidence recorded on tree
+`f4c5770791f208be505f9009efb1f0f67ad87397`: `validate-set`, `gate-nemochonk-prefill` (gate 93, 21/21),
+`gate-nemochonk-tensor-split` (gate 74), `gate-nemochonk-decode` (gate 91, 40 checks), `gate-spec-purity`,
+`gate-prefill-logits` (canonical 0.000000 / 100.000 %), `coherence`, `cross-arch-coherence`, `check-gen-docs`,
+`check-credit` (66 handles / 262 rows / 0 debt), `check-shlib-symbols` (16/16), `check-offline-tests`; logs under
+`~/.cache/rdna-boosts/r684-logs/`; local and remote GPU journals clean.  `check-gen-docs` build ref `2b8baa674`
+(tree `f4c57707`); `check-shlib-symbols` 16/16 (8 stale sonames skipped).
+
+**PR acknowledgement.**  PR #682 merged into `main` (`d3f5a02b`) and answered with the fold placement (blocks
+`0000`/`0001`/`0004`/`0007`/`0012`/`0016`), the `gqa_min` switch routing, the `LLAMA_NC_TP_CENSUS` diagnostic, the
+exact/family-switch numbers and validation: https://github.com/stew675/llama-cpp-rdna-boosts/pull/682#issuecomment-8163781884.
+
+**CI.**  Push/tag GitHub Actions (`Validate delivery set` and `Release patch set v20-96585a55b-r684`) started on
+`0cf4ddba`; check `gh run list` after the post-release commit.
+
+**Containers (owed).**  `scripts/build-containers.sh --verify-only` immediately after the tag reported
+`3 missing, 0 stale, 0 module-coverage, 0 unverifiable, 3/6 present` for `v20-96585a55b-r684` (present
+`full-rocm-10.2`, `full-rocm-10.2-96585a55b`, `rocm-10.2`, `latest` at digest `09d036bba42b`; missing
+`full-rocm-10.2-v20-96585a55b-r684`, `rocm-10.2-v20-96585a55b-r684` and module coverage of the release-tagged full
+image).  The off-host `radiance` worker (`scripts/container-watch.sh`) builds and pushes them from the tag; re-run
+`--verify-only` after it reports.
+
 ## 261228.016 (r684, contributor PR #682, register @briansp2020) -- NemoChonk prefill: top-k filter, derived-mask indexer + per-device token slices, bitmap sparse lists, query-head tensor split, Q8_0 prefill WMMA indexer and 8-head sparse-tile threshold (`0000` + `0001` + `0004` + `0007` + `0012` + `0016`); release `v20-96585a55b-r684` prepared
 
 **Submission.**  GitHub PR #682 (`@briansp2020`, `register`, `wip/nemochonk-prefill-r680`) packages seven patches on
