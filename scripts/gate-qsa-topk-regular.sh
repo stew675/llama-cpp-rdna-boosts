@@ -201,7 +201,7 @@ else
             env $R HIP_VISIBLE_DEVICES="$DEVS" LD_LIBRARY_PATH="$ROCM_LIB" \
                 ROCBLAS_USE_HIPBLASLT=0 MOE_EXPERT_HEATMAP=load GGML_CUDA_ALLREDUCE=ce \
                 timeout 3600 "$LLAMA_CLI" -m "$QSA_MODEL" -ngl 99 -sm tensor -ncmoe 0 \
-                -ot "per_layer_token_embd.*=CPU" -lm none -lzm off -ub 4096 -b 4096 -fa on \
+                -ot "per_layer_token_embd.*=CPU" -lm none --lazy-mode on -ub 4096 -b 4096 -fa on \
                 -c "$CTX" -f "$LONG_PROMPT" -n 8 -t 8 --seed 42 --temp 0 \
                 --no-display-prompt --single-turn > "$KEEPOUT/delta_${arm}_$i.out" 2> "$KEEPOUT/delta_${arm}_$i.err"
             rate="$(grep -a -o 'Prompt: [0-9.]* t/s' "$KEEPOUT/delta_${arm}_$i.out" | head -1 | awk '{print $2}')"

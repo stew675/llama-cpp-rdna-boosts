@@ -3242,3 +3242,11 @@ bit-identical to the keyreg kernel (`r680-rdna4-indexer-kernels`, F16 two-build 
 base PPL 7.2096).  With `GGML_CUDA_LIGHTNING_INDEXER4_Q8=0`, `LLAMA_NEMOCHONK_DECODE_INDEXER=0` / `DECODE_SPARSE=0`
 retain their §71 meanings for the filtered/kv_rows paths.  Evidence:
 `benchmarks/2026-12-28-pr679-rdna4-indexer-q8-decode.md`, `INVARIANTS.md` r680, `WORKLOG.md` 261228.008.
+
+## 74. (pointer) upstream SYCL `GGML_SYCL_DNN_DETERMINISTIC` — upstream-owned, out of scope
+
+`GGML_SYCL_DNN_DETERMINISTIC` is an upstream-owned, SYCL-only diagnostic/option introduced by upstream
+`27f9abaa5` (read only in `ggml/src/ggml-sycl/ggml-sycl.cpp` under `GGML_SYCL_DNNL`; default `0`, value-gated
+`1` asks oneDNN deterministic matmul; documented in upstream `docs/backend/SYCL.md`).  It is **out of scope for
+this AMD/ROCm delivery**: no delivery code reads it and it is not part of any supported HIP/ROCm configuration.
+The catalogue note is in [`ENVIRONMENT.md`](ENVIRONMENT.md) §74.

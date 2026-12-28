@@ -81,6 +81,7 @@ TEXT_PROMPTS = [
 ]
 SHORT_PROMPT = "[SHORT] Name three planets."
 STREAMING_RE = re.compile(r"WINDOWED KV ENABLED|taking the ATTENDANCE POOL|is_streaming|pool .*enabled", re.I)
+HOST_EXPERT_RE = re.compile(r"--n-cpu-moe|-ncmoe|--host-experts|-lme\b|host-expert|host pool", re.I)
 SPEC_RE = re.compile(r"draft acceptance = ([0-9.]+) \(\s*(\d+) accepted /\s*(\d+) generated\)")
 # `fair share: budget = <the slot's allocation for this pass>, added = <tokens taken>, batch = n / n_batch`
 # (SLT_DBG in the fill loop, so it needs -lv 5).  The first number is prompt_budget[slot.id]: the one-token
@@ -698,6 +699,7 @@ def main():
                 results[name]["spec"] = spec_stats(srv.log_text())
                 results[name]["spec_on"] = "adding speculative implementation" in srv.log_text()
                 results[name]["streaming"] = bool(STREAMING_RE.search(srv.log_text()))
+                results[name]["host_expert"] = bool(HOST_EXPERT_RE.search((srv.log_text() or "") + " " + (a.server_args or "")))
             finally:
                 srv.stop()
             logs[name] = log_path
@@ -785,6 +787,7 @@ def main():
         # rate instead is wrong on a bandwidth-shared box: on gfx1151 (UMA) a co-batched prefill runs at ~1550
         # t/s, not the 2604 t/s it reaches alone, which made a correct 405 ms look like a 344 ms failure.
         streaming = b.get("streaming") or c.get("streaming")
+        host_expert = b.get("host_expert") or c.get("host_expert")
         if a.max_itl_ms > 0:
             itl_bound_ms, itl_why = a.max_itl_ms, f"--max-itl-ms {a.max_itl_ms:.0f}"
         elif streaming:
@@ -795,6 +798,13 @@ def main():
             itl_bound_ms = bi.get("max", 0) * 0.75
             itl_why = (f"streaming KV: baseline max ({bi.get('max', 0):.0f}ms) x 0.75 -- a per-step spill "
                        f"floor (~167 ms at full depth here) does not scale with the chunk")
+        elif host_expert:
+            # The same fixed per-step cost applies to a streamed host-expert shape (PLE rows + host-expert
+            # reads are paid once per STEP whatever the chunk width), so a proportional chunk/b bound rejects
+            # a correct cap on a fast host-expert run.  Ask for a 25 % ITL improvement, as for streaming KV.
+            itl_bound_ms = bi.get("max", 0) * 0.75
+            itl_why = (f"streamed host-expert: baseline max ({bi.get('max', 0):.0f}ms) x 0.75 -- the per-step "
+                       f"host-expert/PLE fixed cost does not scale with the chunk")
         else:
             frac = (a.chunk / a.b) if a.b else 1.0
             itl_bound_ms = (bi.get("max", 0) * frac * a.itl_slack) if bi.get("max") else float("inf")
@@ -854,7 +864,7 @@ def main():
     # a max close to the bound is expected (it IS one chunk of prompt); only a max that overshoots it while
     # still passing is worth naming.  Comparing against p95 instead produced a false "single-event stall" on
     # an arm whose median was 0 ms and whose max was simply the last chunk (88 ms of a 144 ms bound).
-    if ci and itl_bound_ms > 0 and ci["max"] > 0.9 * itl_bound_ms and not ("prefill-decode-arms" in (a.server_args or "") and a.arms_band > 0 and a.max_itl_ms <= 0):
+    if ci and itl_bound_ms > 0 and itl_ok and ci["max"] > 0.9 * itl_bound_ms and not ("prefill-decode-arms" in (a.server_args or "") and a.arms_band > 0 and a.max_itl_ms <= 0):
         warns.append("ITL near bound")
         print(f"  [WARN] ITL near the bound: max {ci['max']:.0f}ms of {itl_bound_ms:.0f}ms -- within limits "
               f"but with little headroom; the cap is what sets this, so lower --chunk to buy margin")

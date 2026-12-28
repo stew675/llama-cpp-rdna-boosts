@@ -195,15 +195,9 @@ def measure(srv, a):
     r["win_median"] = sorted(win)[len(win) // 2] if win else 0.0
     r["win_max"] = max(win) if win else 0.0
 
-    # 2. a lone long prompt on its own (no decoder): the duty must not fire at all
-    out = {}
-    t = [threading.Thread(target=stream, args=(sentence(a.reps, "LONE"), 2, out, "pf", 0.0, 0))]
-    for x in t:
-        x.start()
-    for x in t:
-        x.join()
-    r["lone_wall"] = out["pf"]["ttft"]
-    r["lone_tps"] = (out["pf"]["timings"] or {}).get("prompt_per_second")
+    # (lone prefill is measured on its OWN fresh server per arm in main(): a lone prefill measured after the
+    # mixed arm is not lone -- the arena/graph state the mixed arm leaves differs by chunk width, the trap
+    # documented in archive/work/session-scheduling/README.md §6.1(2))
 
     # 3. one request's greedy text, alone on the server (the purity oracle)
     for p in ("[P1] Explain why the sky is blue in two sentences.",
@@ -342,6 +336,25 @@ def main():
         finally:
             srv.stop()
         logs[name] = log_path
+        # the lone prefill gets its own fresh server (session-scheduling README §6.1(2): measuring it after
+        # the mixed arm confounds it with the arena/graph state that arm left behind)
+        lone_log_path = os.path.join(logdir, f"{tag}{name}.lone.log")
+        srv = Server(a, env, lone_log_path)
+        try:
+            srv.start()
+            global BASE
+            BASE = srv.base
+            out = {}
+            th = [threading.Thread(target=stream, args=(sentence(a.reps, "LONE"), 2, out, "pf", 0.0, 0))]
+            for x in th:
+                x.start()
+            for x in th:
+                x.join()
+            res[name]["lone_wall"] = out["pf"]["ttft"]
+            res[name]["lone_tps"] = (out["pf"]["timings"] or {}).get("prompt_per_second")
+        finally:
+            srv.stop()
+        logs[f"{name}.lone"] = lone_log_path
         r = res[name]
         print(f"    prefill wall {r['prefill_wall']:.2f}s ({r['prefill_tps'] or 0:.0f} t/s, "
               f"{r['prompt_n']} tokens)  decode tokens during it {r['during']}  "

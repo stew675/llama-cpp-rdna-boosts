@@ -140,7 +140,7 @@ for q in $QUANTS; do
             MOE_EXPERT_CACHE_MIB="${MOE_EXPERT_CACHE_MIB:-}" MOE_EXPERT_CACHE_DEVMAP=1 \
             GGML_SCHED_DEVGATHER="$G" \
             "$LLAMA_CLI" -m "$model" -ngl 99 -sm "$SM" -ncmoe "$NCMOE" -fa 1 \
-            -c "$CTX" -t 8 -lzm off -lm none \
+            -c "$CTX" -t 8 --lazy-mode on -lm none \
             -p "$PROMPT" -n "$NGEN" --seed 42 --temp 0 \
             --no-display-prompt --single-turn >"$out" 2>"$err"
         rc[$G]=$?

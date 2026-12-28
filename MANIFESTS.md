@@ -1043,8 +1043,9 @@ and give `ref`'s text; thirteen arms since r277 — eleven since r273, seven sin
     — the TTFT ratio `>= min(3.0, 0.8 x the shape's own ceiling)`, the ceiling being the baseline's wait over
     that floor, so the bound is DERIVED and not a fixed 3x (a streamed host-expert arm reads 2.6x where
     `L/(k*chunk)` promises 2.9x and a fixed 3.0 rejected a correct fix; a pooled shape honestly reads ~1x and
-    says why); the worst decoder ITL `<= baseline_max x (chunk/n_batch) x 1.75` (and `x0.75` on a streaming KV,
-    where a per-step spill read does not scale with the chunk); a lone long prompt's prefill within 3 % (r306:
+    says why); the worst decoder ITL `<= baseline_max x (chunk/n_batch) x 1.75` (and `x0.75` on a streaming KV or
+    streamed host-expert shape, where a per-step spill/host-expert read does not scale with the chunk); a lone
+    long prompt's prefill within 3 % (r306:
     reads -0.4 %, because with nothing decoding both arms take the whole `-b` window -- and that is the arm that
     would catch a regression that re-capped an uncontended step); **one**
     request's greedy text byte-identical **on a fresh server per arm** (a pooled cache carries the earlier
@@ -1073,7 +1074,8 @@ and give `ref`'s text; thirteen arms since r277 — eleven since r273, seven sin
     by a step that admits a decoder's wait).  With `--spec-args` it also requires the gain to hold under a drafter with acceptance not
     collapsed (`>= 0.5x`, judged for collapse only — §63).  Run it on the dense 4B shape, on the 27B +
     `draft-mtp n3` shape, and on a host-expert/streamed shape (`--server-args "--n-cpu-moe 47" --env
-    "MOE_EXPERT_CACHE_MIB=8192,MOE_EXPERT_HEATMAP=load"`).
+    "MOE_EXPERT_CACHE_MIB=8192,MOE_EXPERT_HEATMAP=load"`).  The lone-prefill arm is measured on its own fresh
+    server per arm (session-scheduling README §6.1 trap 2), never after the mixed arm.
 
 32. **The GDN gate/beta epilogue for F32 and K-quant projections** (r304, block 10, contributor PR #322) --
     `scripts/gate-gdn-epi.sh`: two models whose `ssm_alpha`/`ssm_beta` are the two new projection types (F32:

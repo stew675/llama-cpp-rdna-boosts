@@ -514,7 +514,7 @@ pstale_arm() {
     HIP_VISIBLE_DEVICES="${PSTALE_DEVS:-${RUN_DEVS:-0}}" ROCBLAS_USE_HIPBLASLT=0 MOE_EXPERT_HEATMAP=load \
         LLAMA_KV_POOL_VERIFY=1 LLAMA_KV_POOL_STATS="$KEEPOUT/$arm.stats" env "$@" \
         setsid timeout 2400 "$LLAMA_SERVER" -m "$MODEL_POOL" -ngl 99 -fit off -c "$CTX_POOL" -ctk q8_0 -ctv q8_0 \
-            -ncmoe 48 -ot 'per_layer_token_embd.*=CPU' -lm none -lzm off -b 2048 -ub 2048 \
+            -ncmoe 48 -ot 'per_layer_token_embd.*=CPU' -lm none --lazy-mode on -b 2048 -ub 2048 \
             --kv-attendance-pool "$pool" --port "$port" --host 127.0.0.1 >"$err" 2>&1 &
     local pid=$!
     local ready=0 i n
@@ -1013,6 +1013,8 @@ if [ "$DO_WINDOW" = 1 ]; then
 fi
 
 # ===== the pool ==========================================================================================
+# The pool arms run the Flash-Next GSQ model with `--lazy-mode on`: the PLE table is on demand rather than
+# loaded whole into host RAM (`-lm none -lzm off` needed ~72 GiB and thrashed the box, 2026-12-28).
 # Both pool sections (one device, and the multi-device split) run these same arms; only the device set differs.
 pool_arm() {   # pool_arm <arm> <""|on|legacy> [VAR=VAL ...]
     local arm=$1 pool=$2
@@ -1026,7 +1028,7 @@ pool_arm() {   # pool_arm <arm> <""|on|legacy> [VAR=VAL ...]
     esac
     run_arm "$arm" "$MODEL_POOL" "$PROMPT_POOL" \
         LLAMA_KV_POOL_STATS="$KEEPOUT/$arm.stats" "$@" -- \
-        -md "$DRAFT_POOL" -ncmoe 48 -ot 'per_layer_token_embd.*=CPU' -lm none -lzm off \
+        -md "$DRAFT_POOL" -ncmoe 48 -ot 'per_layer_token_embd.*=CPU' -lm none --lazy-mode on \
         -c "$CTX_POOL" -ctk q8_0 -ctv q8_0 --spec-type draft-mtp --spec-draft-n-max 4 \
         "${pool_arg[@]}"
 }

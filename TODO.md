@@ -39,10 +39,6 @@ item: it has no row and no detail section, and the number is a real handle the m
 | **378** | the two-arm server corrupts output under heavy concurrent load | beta candidate / correctness | **OPEN** — suspect 1 (the attendance pool's stale pages) is fixed at r363; suspect 2 (the pair itself) still needs a reproducer — §378 |
 | **441** | a `promote-patch.py` tool that executes a promotion re-cut's mechanics from a hand-written placement table | tooling / parked | **PARKED** — the placement judgement stays manual; two automation attempts failed on it — §441 |
 | **472** | native FP8 E4M3 for RDNA4: an FP8 weight type (`GGML_TYPE_F8_E4M3`) plus its WMMA GEMM, the activation staging, `GET_ROWS` and the HF conversion path | parked project (feature) (`wip/fp8-support/`) | **PARKED** — builds and is RDNA4-gated, gate 2 fails (0.69x Q8_0); nothing in `patches/` — §472 |
-| **502** | final-tree cross-arch validation of `v20-96585a55b-r677` on `fingon` (gfx1100) and `halo` (gfx1151): whole-set build + coherence | release validation (owed) | **OPEN** — HOP-3/HOP-4 not cross-arch-checked on final tree `83bb8dc8` — §502 |
-| **503** | final-tree re-record of the release/blocker gates (and the extra MANIFESTS gate-16 shapes + BF16 candidate arms) | release validation (owed) | **OPEN** — six blocker gates recorded on r676 tree `1339d5f6`; extra shapes and BF16 candidate not rerun on `83bb8dc8` — §503 |
-| **504** | MTP four-axis Protocol A on the final tree `83bb8dc8` (`v20-96585a55b-r677`) | release validation (owed) | **OPEN** — `fork-refresh.sh` notes it is still required by policy and does not run it — §504 |
-| **505** | catalogue upstream `GGML_SYCL_DNN_DETERMINISTIC` in `ENVIRONMENT.md`/`DIAGNOSTIC.md` or record it as upstream/SYCL out-of-scope | docs / env-var policy | **OPEN** — added by upstream `27f9abaa5`, absent from both catalogues — §505 |
 
 **Two allocation mistakes are on the record, and both are left in place because renumbering would break the dated
 records** (the commit messages that cite them are immutable).  The r187-r189 sessions allocated `#190`-`#196` (and
@@ -163,73 +159,6 @@ supersede it.
 at the maintainer's instruction 2026-12-13 (`WORKLOG.md` 261213.002) — the subject is parked, not dead.  The
 campaign record lives in the `wip/fp8-support/` directory, which `AGENTS.md`'s WIP rules keep out of the delivery.
 
-
-### 502. Final-tree cross-arch validation of `v20-96585a55b-r677` (gfx1100 `fingon` / gfx1151 `halo`)
-
-**What is owed.**  The cross-arch arms of `PROCEDURE.md` §5.1: whole-set `all` build at the final tree
-`83bb8dc837e473ca18a4c1e861b620f4b2fc17fc` (set tip `a02ef6e47`, release `v20-96585a55b-r677`) on `fingon`
-(gfx1100) and `halo` (gfx1151), with same-seed coherence (`Qwen3.5-4B Q8_0` `111 chars sha=7e6229b260f6` on
-`halo`; `Qwen3.5-9B Q8_0` `116 chars sha=0fcee4c7c9cb` on `fingon` for the reference shape), plus a clean GPU
-journal.  Last cross-arch evidence is on the r675 tree `d3f65ddb2`; HOP-3 (`a83f1919f` FA/mmvf compiler guard,
-`fd36a77cf` sampling top-k) and HOP-4 (SYCL/OpenCL/GDN carries) were verified on gfx1201 only.
-
-**Next action.**  Fetch the release bundle / tree to both boxes (use `setsid nohup ssh … &`, T-76), build the
-whole set with `UI=0`, run the coherence arm on each, scan the journal, and record evidence on tree `83bb8dc8`.
-
-**Re-entry / done when.**  Both builds rc 0, both coherence hashes match their per-arch references, GPU journals
-clean, and evidence is recorded on `83bb8dc8`.
-
----
-
-### 503. Final-tree release/blocker gate evidence and the extra MANIFESTS gate-16 / BF16 arms
-
-**What is owed.**  The six blocker gates (`gate-hc-base-copy`, `gate-gdn-epi`, `gate-hc-fusions`,
-`gate-kv-residency`, `gate-prefill-fairness`, `gate-prefill-duty`) were recorded on the r676 tree `1339d5f6`, not
-on the released final tree `83bb8dc8`; the final tree differs by HOP-3/HOP-4 commits and the test-only
-`tests/test-backend-ops/recurrent.cpp` fix.  The dense default fairness/duty runs also do not cover the extra
-MANIFESTS gate-16 shapes: fairness on the streamed host-expert arm (`-sm tensor --n-cpu-moe 47`,
-`MOE_EXPERT_CACHE_MIB=8192`), pooled KV (`--kv-unified --kv-attendance-pool on`) and MTP n3; duty on the 27B +
-`draft-mtp n3` and streamed host-expert shapes.  The BF16 opt-in candidate point (`0.000783 / 98.696 %`) and on/off
-arms were recorded at r675 tree `d3f65ddb2`; re-run them on the final tree as part of this evidence refresh.
-
-**Next action.**  Run the six gates on `83bb8dc8` (sequential GPU arms; `gate-gdn-epi` with `GPU_MERGED=0,1,2`;
-`gate-hc-fusions` with `HIP_VISIBLE_DEVICES=0,1,2`), the gate-16 extra shapes and the BF16 candidate arm; record
-every PASS with `scripts/gate-evidence.sh record --tree 83bb8dc8… --gate …`.
-
-**Re-entry / done when.**  Tree `83bb8dc8` has PASS evidence for the six gates, gate-16 extra shapes and the BF16
-candidate arm; any failure is attributed/fixed and recorded.
-
----
-
-### 504. MTP four-axis Protocol A on the final tree `83bb8dc8`
-
-**What is owed.**  The adaptive-MTP four-axis protocol (`benchmarks/mtp-adaptive-methodology.md`) on the released
-tree `83bb8dc8` / `v20-96585a55b-r677`.  `scripts/fork-refresh.sh --gates` printed that it is still required by
-policy and is not run by the script; this session ran the prefill-logit, coherence, FA and sampling gates but not
-the four-axis R/P/C/K arms.
-
-**Next action.**  Run Protocol A on the canonical `Qwen3.8-27B UD-Q4_K_XL` shape (`draft-mtp n3` vs `--spec-type
-none`, `-n 3000`, pinned `ROCBLAS_USE_HIPBLASLT=0`, `MOE_EXPERT_HEATMAP=load` on MoE shapes), check
-`draft-mtp >= plain` and acceptance > ~0.45, and record the result in `WORKLOG.md` / evidence.
-
-**Re-entry / done when.**  Both arms complete, draft acceptance is recorded, and text/acceptance are within the
-policy bounds on the final tree.
-
----
-
-### 505. Catalogue upstream `GGML_SYCL_DNN_DETERMINISTIC` (or record it as upstream/SYCL out-of-scope)
-
-**What is owed.**  Upstream HOP-4 `27f9abaa5` adds the SYCL-only environment variable
-`GGML_SYCL_DNN_DETERMINISTIC` (request oneDNN deterministic matmul; `ggml/src/ggml-sycl/gemm.hpp` / `ggml-sycl.cpp`,
-documented in upstream `docs/backend/SYCL.md`).  AGENTS rule 9 requires every new environment variable to be in
-`ENVIRONMENT.md` (end-user) or `DIAGNOSTIC.md` (kill-switch/diagnostic) with default and class, unless it is
-explicitly recorded as upstream-owned and out of scope for this AMD/ROCm delivery.
-
-**Next action.**  Decide with the maintainer: add a row to `ENVIRONMENT.md` / `DIAGNOSTIC.md` (same section number,
-pointing at `DIAGNOSTIC.md` if it is SYCL-owned), or record the scope decision in `INVARIANTS.md`/the campaign
-record.  No code change.
-
-**Re-entry / done when.**  The variable is catalogued with its default/class or the out-of-scope decision is recorded.
 
 ---
 

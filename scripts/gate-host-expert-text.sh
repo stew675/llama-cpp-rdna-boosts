@@ -32,7 +32,8 @@
 #
 # Usage:  ./scripts/gate-host-expert-text.sh [--runs N] [--kld] [--keep] [--quick]
 # Env:    MODEL PROMPT NGEN CTX B UB NCMOE GPU LLAMA_CLI PIN RUNS
-# Defaults: the Flash-Next STEW675-IQ4_NL shard 1 (94 GB, ~92 GiB peak RSS -- run it ALONE; repointed 2026-12-01,
+# Defaults: the Flash-Next STEW675-IQ4_NL shard 1 (94 GB; `--lazy-mode on` keeps the PLE table on demand instead of
+#           loading it whole -- run it ALONE; repointed 2026-12-01,
 #           `TODO` #369),
 #           prompts/prose-rdna-boosts.txt, -n 64, -c 16384 -b 2048 -ub 2048, --n-cpu-moe 47, GPU 0,
 #           PIN="MOE_EXPERT_HEATMAP=load ROCBLAS_USE_HIPBLASLT=0".
@@ -118,7 +119,7 @@ run_arm() {
             "$LLAMA_CLI" -m "$MODEL" -f "$PROMPT" -ngl 99 -fa on \
             -c "$CTX" -b "$B" -ub "$UB" -n "$NGEN" --seed 42 --temp 0 \
             --threads "$THREADS" --no-warmup --single-turn --no-display-prompt \
-            --n-cpu-moe "$NCMOE" --load-mode dio --lazy-mode off \
+            --n-cpu-moe "$NCMOE" --load-mode dio --lazy-mode on \
             -ot 'per_layer_token_embd.*=CPU' >"$out" 2>&1; then
         echo "    $1: RUN FAILED (see $out)" >&2
         tail -5 "$out" >&2
@@ -178,7 +179,7 @@ if [ "$KLD" -eq 1 ]; then
     kld_pins="$(printf '%s' "$PIN" | tr ' ' ',')"
     if ! "$HERE/gate-prefill-logits.sh" --model "$MODEL" --device "$GPU" \
             --pin "$kld_pins" \
-            --extra "-ncmoe $NCMOE --load-mode dio --lazy-mode off -ot per_layer_token_embd.*=CPU" \
+            --extra "-ncmoe $NCMOE --load-mode dio --lazy-mode on -ot per_layer_token_embd.*=CPU" \
             --no-faults; then
         fail "the KLD point failed (that is the numerics verdict; the text arms above are a separate axis)"
     fi

@@ -1882,3 +1882,12 @@ The two default-on RDNA4 mechanisms added in `v20-96585a55b-r680` (`GGML_CUDA_FA
 end-user option, tuning value or CLI flag was added; both are ON when unset on RDNA4 and `0` restores the pre-r680
 path (`family-switch` rows `r680-q8-sparse-tile` and `r680-q8-wmma-indexer`; `exact` row
 `r680-rdna4-indexer-kernels` for the bit-identical indexer kernels).
+
+## 74. (scope note) upstream SYCL `GGML_SYCL_DNN_DETERMINISTIC` — upstream-owned, out of scope for this AMD/ROCm delivery
+
+`GGML_SYCL_DNN_DETERMINISTIC` (value-gated, default `0`; `1` asks oneDNN's deterministic mode for the oneDNN
+matmuls) was added by upstream HOP-4 commit `27f9abaa5` and is read only by `ggml/src/ggml-sycl/ggml-sycl.cpp`
+under `GGML_SYCL_DNNL`.  The delivery is AMD/ROCm (HIP) specific and adds no SYCL backend code: this variable is
+**upstream-owned and out of scope** here, not shipped or read by any HIP/ROCm path, and is catalogued by reference
+to upstream's `docs/backend/SYCL.md` and [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §74.  It is not a supported or
+delivery-tested configuration; setting it on a HIP build has no effect.
