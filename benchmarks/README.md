@@ -24,6 +24,18 @@ gamut; the **v1** record (curl + `/completion`) is preserved for history.
 > clean-apply build; depth-16384 3-GPU hybrid 38.71 t/s unpinned) and the
 > benchy depth-16384 protocol in `wip/HANDOFF.md`.
 
+## 2026-12-28 — PR #681 NemoChonk prefill top-k sparse window: 2049..4095-cell passes attended every cell (r683)
+
+**`WORKLOG.md` 261228.014** + [`2026-12-28-pr681-nemochonk-short-prefill.md`](2026-12-28-pr681-nemochonk-short-prefill.md) —
+contributor PR #681 (`@briansp2020`, `register`) fixes `llm_graph_context::build_attn` (`src/llama-graph.cpp`, block
+`0012`): the direct top-k list was passed to `FLASH_ATTN_EXT` without a dense mask for every `n_tokens > 8`, but only
+the RDNA4 head-256 sparse MMA kernel consumes it, so the 2049..4095-cell ubatch passes with `-ub 1024` (and every
+depth above `top_k` on other GPUs) attended to every visible cell.  Reproduced: Nano UD-Q4_K_XL 2x R9700
+`-sm tensor` q8_0 `-ub 1024`, 3584-token chunks vs `LLAMA_NEMOCHONK_SPARSE_ATTN=0`: mean KLD **0.001356 -> 0.000000**,
+same top token **98.392 -> 99.978 %** (control 0.001681 / 98.314 %); gate 91 gained a tight-threshold single-GPU
+short-prefill KLD arm (pre-fix 0.001276 / 98.437 %, fixed 0.000000 / 100.000 %); numeric row
+`r683-nemochonk-sparse-short-prefill`.
+
 ## 2026-12-28 — PR #679 RDNA4 4-head lightning-indexer kernels and Q8_0 KV/indexer decode paths (r680)
 
 **`WORKLOG.md` 261228.008** + [`2026-12-28-pr679-rdna4-indexer-q8-decode.md`](2026-12-28-pr679-rdna4-indexer-q8-decode.md) —

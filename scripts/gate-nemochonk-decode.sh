@@ -47,6 +47,11 @@
 #     `LLAMA_NEMOCHONK_DECODE_SPARSE=0` `105 chars sha=6dc6594e5d70`; the two differ (non-vacuity of the
 #     decode-sparse kill switch on F16), and the `LLAMA_NEMOCHONK_SPARSE_TOPK_CENSUS=1` `-lv 4` arm logs a
 #     decode-width sparse-FA census line (`n_tokens <= 8`, `ncols1=1`) by default and none under `=0`.
+#   * short-prefill sparse-direct window (r683, contributor PR #681): a 3584-token prefill at `-ub 1024`
+#     (the 2049..4095-cell forward passes) against the dense top-k mask (`LLAMA_NEMOCHONK_SPARSE_ATTN=0`)
+#     must be rounding-level (mean KLD <= 0.0005, same-top-p >= 99.5 %).  The graph may hand the top-k
+#     list to FLASH_ATTN_EXT only where the RDNA4 head-256 sparse MMA kernel reads it; the pre-fix build
+#     reads 0.001276 / 98.437 % here because those passes attended to every visible cell.
 #   * no abort/assert/signal in any arm; GPU journal clean over the gate window (`--no-faults` skips).
 #
 # Usage: ./scripts/gate-nemochonk-decode.sh [--no-faults] [--keep]
@@ -287,6 +292,27 @@ if grep -qE "sparse FA census: n_kv=[0-9]+ n_tokens=([1-8]) .*ncols1=1" "$F16OLO
     fail "F16 LLAMA_NEMOCHONK_DECODE_SPARSE=0 still logged a decode-width sparse-FA census line"
 else
     pass "F16 LLAMA_NEMOCHONK_DECODE_SPARSE=0 logs no decode-width sparse-FA census (dense fallback)"
+fi
+
+# ---- 5. short-prefill sparse-direct window (r683, PR #681) ----------------------------------
+KLD_ROOT="${XDG_CACHE_HOME:-$HOME/.cache}/rdna-boosts"
+mkdir -p "$KLD_ROOT" 2>/dev/null || true
+KLD_WORK="$(mktemp -d "$KLD_ROOT/gate91-kld.XXXXXX" 2>/dev/null || true)"
+if [ -n "$KLD_WORK" ] && [ -x "$REPO_DIR/scripts/gate-prefill-logits.sh" ]; then
+    if timeout "$TIMEOUT" "$REPO_DIR/scripts/gate-prefill-logits.sh" \
+            --record --ab "LLAMA_NEMOCHONK_SPARSE_ATTN=0" --base "$KLD_WORK/short-prefill.kld" \
+            --model "$MODEL" --kv q8_0 --ctx 3584 --chunks 1 --ub 1024 \
+            --device "$GPU" --extra "-ncmoe 40 -lme mirror" --threads 8 \
+            --pin "MOE_EXPERT_HEATMAP=load ROCBLAS_USE_HIPBLASLT=0" \
+            --max-kld 0.0005 --min-top-p 99.5 > "$WORK/short-prefill-kld.log" 2>&1; then
+        pass "short-prefill n_kv 2049..4095 (3584 tokens, -ub 1024) matches the dense top-k mask (mean KLD <= 0.0005, same-top-p >= 99.5 %)"
+    else
+        fail "short-prefill sparse-direct window diverged from the dense top-k mask (see $WORK/short-prefill-kld.log)"
+        tail -8 "$WORK/short-prefill-kld.log" | sed 's/^/      /'
+    fi
+    rm -rf "$KLD_WORK"
+else
+    fail "short-prefill KLD arm could not run (scripts/gate-prefill-logits.sh or cache dir missing)"
 fi
 
 if [ "$FAULTS" = 1 ] && [ -x "$REPO_DIR/scripts/check-gpu-faults.sh" ]; then

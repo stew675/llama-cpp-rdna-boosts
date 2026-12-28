@@ -53,6 +53,29 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261228.014 amendment (r683, contributor PR #681, register @briansp2020): the NemoChonk prefill top-k list is handed to FLASH_ATTN_EXT only where a kernel reads it (`0012`)
+
+**What it carries.**  `llm_graph_context::build_attn` (`src/llama-graph.cpp`, block `0012`) took the direct
+sparse top-k branch (`LLAMA_NEMOCHONK_SPARSE_ATTN=3`, default) for every prefill-width batch (`n_tokens > 8`) and
+handed `top_k` to `FLASH_ATTN_EXT` without building a top-k mask.  Only the RDNA4 head-256 sparse MMA kernel
+consumes that list (and only from `n_kv >= max(4096, 2*n_top)`, GQA ratio a multiple of 8, prefill width, no
+ALiBi/softcap); any other kernel ignores `src[GGML_FA_EXT_SRC_SPARSE_TOPK]` and attends to every visible cell.
+Every longer prompt therefore lost the top-2048 selection in its 2049..4095-cell ubatch passes (with `-ub 1024`),
+and non-RDNA4 GPUs lost it at every depth above `top_k`.  The branch now requires the sparse kernel's own
+eligibility via a new `llama_dev_all_rdna4()` helper (all devices of a meta layer, not `llama_hint_device_rdna4`'s
+any), including mask shape, `cparams.flash_attn`, `cparams.offload_kqv`, no ALiBi/softcap, head size 256 and
+`n_kv >= max(4096, 2*n_top)`; every other shape builds the dense top-k mask instead.  The CDNA/NVIDIA MMA and HIP
+tile sparse paths also read the list when they run, but their eligibility is not mirrored here (conservative and
+unvalidated on those paths).  No block added, renumbered or retired; no new env var, option, `#define` or default.
+
+**Numeric / validation.**  `r683-nemochonk-sparse-short-prefill` family-switch: Nano UD-Q4_K_XL 2x R9700
+`-sm tensor` q8_0 `-ub 1024` `--ctx 3584 --chunks 5` against the dense top-k mask
+(`LLAMA_NEMOCHONK_SPARSE_ATTN=0`): pre-fix **0.001356 / 98.392 %**, fixed **0.000000 / 99.978 %** (base PPL
+5.3633, control PPL 5.3683; same-kernel `-ub 512` control 0.001681 / 98.314 %).  Gate 91 gained the single-GPU
+`-ncmoe 40 -lme mirror` short-prefill arm (tight thresholds 0.0005 / 99.5 %): pre-fix 0.001276 / 98.437 %,
+fixed 0.000000 / 100.000 %.  See `INVARIANTS.md` r683, `benchmarks/2026-12-28-pr681-nemochonk-short-prefill.md`,
+`WORKLOG.md` 261228.014 and `archive/work/pr-681-nemochonk-short-prompt-topk-r680/RESOLUTION.md`.
+
 ### 261228.010 amendment (r681, `TODO` #506 closure): the BF16 cuBLAS temp-output path divides the C batch stride by the actual C element size (`0012`)
 
 **What it carries.**  `ggml_cuda_mul_mat_cublas_impl` (`ggml/src/ggml-cuda/mm.cu`, block `0012`) halves

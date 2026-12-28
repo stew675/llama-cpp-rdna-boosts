@@ -208576,7 +208576,7 @@ index feda32622..f5edf3136 100644
  
                  if (*pos != '}') {
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index eaaa29fa5..59d3913b7 100644
+index eaaa29fa5..61ecce440 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -2,20 +2,25 @@
@@ -208942,12 +208942,12 @@ index eaaa29fa5..59d3913b7 100644
      mctx->get_attn()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
  
 -    const int64_t n_rs = mctx->get_recr()->get_n_rs();
-+    inp_rs->set_extra_input(mctx->get_recr());
- 
+-
 -    if (inp_rs->s_copy) {
 -        GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
 -        int32_t * data = (int32_t *) inp_rs->s_copy->data;
--
++    inp_rs->set_extra_input(mctx->get_recr());
+ 
 -        // assuming copy destinations ALWAYS happen ONLY on the cells between head and head+n
 -        for (uint32_t i = 0; i < n_rs; ++i) {
 -            data[i] = mctx->get_recr()->s_copy(i);
@@ -208962,12 +208962,12 @@ index eaaa29fa5..59d3913b7 100644
      }
  
 -    const int64_t n_rs = mctx->get_recr()->get_n_rs();
-+    inp_rs->set_extra_input(mctx->get_recr());
- 
+-
 -    if (inp_rs->s_copy) {
 -        GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
 -        int32_t * data = (int32_t *) inp_rs->s_copy->data;
--
++    inp_rs->set_extra_input(mctx->get_recr());
+ 
 -        // assuming copy destinations ALWAYS happen ONLY on the cells between head and head+n
 -        for (uint32_t i = 0; i < n_rs; ++i) {
 -            data[i] = mctx->get_recr()->s_copy(i);
@@ -208982,12 +208982,12 @@ index eaaa29fa5..59d3913b7 100644
      }
  
 -    const int64_t n_rs = mctx->get_recr()->get_n_rs();
-+    inp_rs->set_extra_input(mctx->get_recr());
- 
+-
 -    if (inp_rs->s_copy) {
 -        GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
 -        int32_t * data = (int32_t *) inp_rs->s_copy->data;
--
++    inp_rs->set_extra_input(mctx->get_recr());
+ 
 -        // assuming copy destinations ALWAYS happen ONLY on the cells between head and head+n
 -        for (uint32_t i = 0; i < n_rs; ++i) {
 -            data[i] = mctx->get_recr()->s_copy(i);
@@ -209150,7 +209150,7 @@ index eaaa29fa5..59d3913b7 100644
  
      return (llm_graph_input_attn_kv *) res->add_input(std::move(inp));
  }
-@@ -3765,6 +3992,66 @@ static void build_attn_scale_kv_inputs(
+@@ -3765,6 +3992,86 @@ static void build_attn_scale_kv_inputs(
      }
  }
  
@@ -209177,6 +209177,26 @@ index eaaa29fa5..59d3913b7 100644
 +        return e == nullptr || e[0] == '\0' || atoi(e) != 0;
 +    }();
 +    return v;
++}
++
++// every device of the layer is RDNA4 (llama_hint_device_rdna4: any of them)
++static bool llama_dev_all_rdna4(ggml_backend_dev_t dev) {
++    if (dev == nullptr) {
++        return false;
++    }
++    if (!ggml_backend_dev_is_meta(dev)) {
++        return llama_hint_device_rdna4(dev);
++    }
++    const size_t n = ggml_backend_meta_dev_n_devs(dev);
++    if (n == 0) {
++        return false;
++    }
++    for (size_t i = 0; i < n; ++i) {
++        if (!llama_hint_device_rdna4(ggml_backend_meta_dev_simple_dev(dev, i))) {
++            return false;
++        }
++    }
++    return true;
 +}
 +
 +// Q8_0 K/V has a sparse tile kernel on RDNA4 only (GGML_CUDA_FA_TILE_Q8_SPARSE=0: off, the row list form instead)
@@ -209217,7 +209237,7 @@ index eaaa29fa5..59d3913b7 100644
  ggml_tensor * llm_graph_context::build_attn(
          llm_graph_input_attn_kv * inp,
          ggml_tensor * wo,
-@@ -3781,6 +4068,9 @@ ggml_tensor * llm_graph_context::build_attn(
+@@ -3781,6 +4088,9 @@ ggml_tensor * llm_graph_context::build_attn(
          ggml_tensor * top_k) const {
      GGML_ASSERT(v_mla == nullptr);
  
@@ -209227,7 +209247,7 @@ index eaaa29fa5..59d3913b7 100644
      if (top_k) {
          mask = mask ? mask : inp->self_attn_mask.raw;
          if (cparams.training) {
-@@ -3831,6 +4121,11 @@ ggml_tensor * llm_graph_context::build_attn(
+@@ -3831,6 +4141,25 @@ ggml_tensor * llm_graph_context::build_attn(
  
          if (top_k) {
              const int64_t n_top = top_k->ne[0];
@@ -209236,10 +209256,24 @@ index eaaa29fa5..59d3913b7 100644
 +                    n_tokens / k->ne[3] <= 8 &&
 +                    ((k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16) ||
 +                     (k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0 && llama_nemochonk_tile_q8_sparse(model, il)));
++            // The direct top-k list is read by the RDNA4 head-256 sparse MMA kernel only
++            // (ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse): ncols1 = ncols2 = 8 (GQA ratio a
++            // multiple of 8), prefill width (n_tokens > 8), no ALiBi/softcap, mask present, at least
++            // 4096 cells and twice the list.  Any other kernel ignores the list and attends to every
++            // visible cell, so every shape that does not satisfy this builds the dense top-k mask.
++            // Deliberately not mirrored: the CDNA/NVIDIA MMA and HIP tile sparse paths also read the
++            // list when they run, but their eligibility is unvalidated here.
++            const bool direct_sparse = cparams.flash_attn && cparams.offload_kqv &&
++                    !hparams.attn_soft_cap && hparams.f_max_alibi_bias == 0.0f &&
++                    k->ne[0] == 256 && k->ne[2] >= std::max<int64_t>(4096, 2*n_top) &&
++                    q_cur->ne[0] == 256 && v_cur->ne[0] == 256 &&
++                    k->ne[1] > 0 && q_cur->ne[1] % (8*k->ne[1]) == 0 &&
++                    mask != nullptr && mask->ne[0] == k->ne[2] && mask->ne[2] == 1 &&
++                    llama_dev_all_rdna4(model.dev_layer(il));
              const bool gather_host_kv =
                  cparams.flash_attn && !cparams.kv_offload_dir.empty() &&
                  ggml_backend_sched_get_n_backends(sched) > 1 &&
-@@ -3843,10 +4138,62 @@ ggml_tensor * llm_graph_context::build_attn(
+@@ -3843,10 +4172,62 @@ ggml_tensor * llm_graph_context::build_attn(
                  mask = ggml_cast(ctx0, ggml_reshape_4d(ctx0, sel_mask, n_top, 1, 1, n_tokens), GGML_TYPE_F16);
  
                  // finish selection before cpy_k so store + gather stay in one CPU split
@@ -209255,7 +209289,7 @@ index eaaa29fa5..59d3913b7 100644
 +                ggml_build_forward_expand(gf, kv_rows);
 +                ggml_build_forward_expand(gf, mask);
 +            } else if (llama_nemochonk_sparse_topk_mode() == 3 && mask && mask->ne[3] == 1 && mask->ne[1] == n_tokens &&
-+                    n_tokens > 8) {
++                    n_tokens > 8 && direct_sparse) {
 +                // WIP STEP 1B direct: no dense top-k mask.  Keep the base kq mask as the shape oracle
 +                // and hand top_k to the backend, which builds the sparse union + membership itself.
 +                // The decode/verify band (n_tokens <= 8) has no sparse kernel for the quantized KV
@@ -209302,7 +209336,7 @@ index eaaa29fa5..59d3913b7 100644
              }
          }
  
-@@ -3857,12 +4204,31 @@ ggml_tensor * llm_graph_context::build_attn(
+@@ -3857,12 +4238,31 @@ ggml_tensor * llm_graph_context::build_attn(
              ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
              ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
          }
@@ -209336,7 +209370,7 @@ index eaaa29fa5..59d3913b7 100644
      cb(cur, "kqv_out", il);
  
      if (inp->self_v_rot[il]) {
-@@ -3880,12 +4246,8 @@ ggml_tensor * llm_graph_context::build_attn(
+@@ -3880,12 +4280,8 @@ ggml_tensor * llm_graph_context::build_attn(
      return cur;
  }
  
@@ -209351,7 +209385,7 @@ index eaaa29fa5..59d3913b7 100644
  
      auto inp = std::make_unique<llm_graph_input_attn_k>(hparams, cparams, mctx_cur);
  
-@@ -3894,7 +4256,7 @@ static std::unique_ptr<llm_graph_input_attn_k> build_attn_inp_k_impl(
+@@ -3894,7 +4290,7 @@ static std::unique_ptr<llm_graph_input_attn_k> build_attn_inp_k_impl(
  
          inp->self_k_idxs = mctx_cur->build_input_k_idxs(ctx0, ubatch);
  
@@ -209360,7 +209394,7 @@ index eaaa29fa5..59d3913b7 100644
      }
  
      return inp;
-@@ -3903,7 +4265,7 @@ static std::unique_ptr<llm_graph_input_attn_k> build_attn_inp_k_impl(
+@@ -3903,7 +4299,7 @@ static std::unique_ptr<llm_graph_input_attn_k> build_attn_inp_k_impl(
  llm_graph_input_attn_k * llm_graph_context::build_attn_inp_k() const {
      const auto * mctx_cur = static_cast<const llama_kv_cache_context *>(mctx);
  
@@ -209369,7 +209403,7 @@ index eaaa29fa5..59d3913b7 100644
  
      return (llm_graph_input_attn_k *) res->add_input(std::move(inp));
  }
-@@ -4138,16 +4500,17 @@ static ggml_tensor * build_attn_iswa_impl(
+@@ -4138,16 +4534,17 @@ static ggml_tensor * build_attn_iswa_impl(
  
      // these nodes are added to the graph together so that they are not reordered
      // by doing so, the number of splits in the graph is reduced
@@ -209391,7 +209425,7 @@ index eaaa29fa5..59d3913b7 100644
      // whole seq fits into batch in training mode
      const bool use_kv_cur = cparams.training && k_cur && v_cur;
      if (use_kv_cur) {
-@@ -4340,25 +4703,23 @@ ggml_tensor * llm_graph_context::build_attn(
+@@ -4340,25 +4737,23 @@ ggml_tensor * llm_graph_context::build_attn(
      return cur;
  }
  
@@ -209423,7 +209457,7 @@ index eaaa29fa5..59d3913b7 100644
  
          inp->self_k_rot_lid = mctx_cur->get_lid()->get_k_rot();
      }
-@@ -4369,7 +4730,7 @@ static std::unique_ptr<llm_graph_input_attn_k_dsa> build_attn_inp_k_dsa_impl(
+@@ -4369,7 +4764,7 @@ static std::unique_ptr<llm_graph_input_attn_k_dsa> build_attn_inp_k_dsa_impl(
  llm_graph_input_attn_k_dsa * llm_graph_context::build_attn_inp_k_dsa() const {
      const auto * mctx_cur = static_cast<const llama_kv_cache_dsa_context *>(mctx);
  
@@ -209432,7 +209466,7 @@ index eaaa29fa5..59d3913b7 100644
  
      return (llm_graph_input_attn_k_dsa *) res->add_input(std::move(inp));
  }
-@@ -4377,14 +4738,14 @@ llm_graph_input_attn_k_dsa * llm_graph_context::build_attn_inp_k_dsa() const {
+@@ -4377,14 +4772,14 @@ llm_graph_input_attn_k_dsa * llm_graph_context::build_attn_inp_k_dsa() const {
  llm_graph_input_attn_k_dsa_iswa * llm_graph_context::build_attn_inp_k_dsa_iswa() const {
      const auto * mctx_cur = static_cast<const llama_kv_cache_dsa_iswa_context *>(mctx);
  
@@ -209449,7 +209483,7 @@ index eaaa29fa5..59d3913b7 100644
  
      auto inp = std::make_unique<llm_graph_input_attn_k_dsa_iswa>(std::move(inp_dsa), std::move(inp_swa), mctx_cur);
  
-@@ -4405,7 +4766,7 @@ llm_graph_input_attn_kv_msa * llm_graph_context::build_attn_inp_kv_msa(bool msa_
+@@ -4405,7 +4800,7 @@ llm_graph_input_attn_kv_msa * llm_graph_context::build_attn_inp_kv_msa(bool msa_
          inp->self_k_idxs = mctx_base->build_input_k_idxs(ctx0, ubatch);
          inp->self_v_idxs = mctx_base->build_input_v_idxs(ctx0, ubatch);
  
@@ -209458,7 +209492,7 @@ index eaaa29fa5..59d3913b7 100644
      }
  
      inp->self_k_rot = mctx_base->get_k_rot();
-@@ -4430,7 +4791,7 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
+@@ -4430,7 +4825,7 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
          inp->self_k_idxs = mctx_cur->get_base()->build_input_k_idxs(ctx0, ubatch);
          inp->self_v_idxs = mctx_cur->get_base()->build_input_v_idxs(ctx0, ubatch);
  
@@ -209467,7 +209501,7 @@ index eaaa29fa5..59d3913b7 100644
      }
  
      {
-@@ -4439,7 +4800,7 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
+@@ -4439,7 +4834,7 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
          inp->self_k_idxs_swa = mctx_cur->get_swa()->build_input_k_idxs(ctx0, ubatch);
          inp->self_v_idxs_swa = mctx_cur->get_swa()->build_input_v_idxs(ctx0, ubatch);
  
@@ -209476,7 +209510,7 @@ index eaaa29fa5..59d3913b7 100644
      }
  
      inp->self_k_rot = mctx_cur->get_base()->get_k_rot();
-@@ -4459,7 +4820,7 @@ llm_graph_input_attn_k_iswa * llm_graph_context::build_attn_inp_k_iswa() const {
+@@ -4459,7 +4854,7 @@ llm_graph_input_attn_k_iswa * llm_graph_context::build_attn_inp_k_iswa() const {
      {
          inp->self_k_idxs = mctx_cur->get_base()->build_input_k_idxs(ctx0, ubatch);
  
@@ -209485,7 +209519,7 @@ index eaaa29fa5..59d3913b7 100644
      }
  
      {
-@@ -4467,7 +4828,7 @@ llm_graph_input_attn_k_iswa * llm_graph_context::build_attn_inp_k_iswa() const {
+@@ -4467,7 +4862,7 @@ llm_graph_input_attn_k_iswa * llm_graph_context::build_attn_inp_k_iswa() const {
  
          inp->self_k_idxs_swa = mctx_cur->get_swa()->build_input_k_idxs(ctx0, ubatch);
  
@@ -209494,7 +209528,7 @@ index eaaa29fa5..59d3913b7 100644
      }
  
      inp->self_k_rot = mctx_cur->get_base()->get_k_rot();
-@@ -4520,10 +4881,22 @@ ggml_tensor * llm_graph_context::build_rs(
+@@ -4520,10 +4915,22 @@ ggml_tensor * llm_graph_context::build_rs(
      GGML_UNUSED(rs_size);
      ggml_tensor * states = ggml_reshape_2d(ctx0, s, state_size, s->ne[1]);
  
@@ -209519,7 +209553,7 @@ index eaaa29fa5..59d3913b7 100644
  
      // copy states
      // NOTE: assuming the copy destinations are ALL contained between rs_head and rs_head + n_rs
-@@ -4541,22 +4914,27 @@ ggml_tensor * llm_graph_context::build_rs(
+@@ -4541,22 +4948,27 @@ ggml_tensor * llm_graph_context::build_rs(
          output_states = ggml_view_2d(ctx0, states_all, state_size, n_seqs, states_all->nb[1], 0);
      } else {
          // move the gathered states into their cells, the readers then read them from the cache
@@ -209556,7 +209590,7 @@ index eaaa29fa5..59d3913b7 100644
  
      return output_states;
  }
-@@ -4575,11 +4953,20 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
+@@ -4575,11 +4987,20 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
  
      inp->s_copy = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_rs);
      ggml_set_input(inp->s_copy);
@@ -209577,7 +209611,7 @@ index eaaa29fa5..59d3913b7 100644
      inp->head = mctx_cur->get_head();
      inp->rs_z = mctx_cur->get_rs_z();
  
-@@ -4642,9 +5029,26 @@ ggml_tensor * llm_graph_context::build_rs(
+@@ -4642,9 +5063,26 @@ ggml_tensor * llm_graph_context::build_rs(
      // state: it still holds the n_rs - n_seqs extra states and copies no state of a single sequence ubatch
      ggml_tensor * state_copy = get_state_rows ? inp->s_copy_tail : from_cache ? inp->s_copy_rows : inp->s_copy;
  
@@ -209605,7 +209639,7 @@ index eaaa29fa5..59d3913b7 100644
  }
  
  void llm_graph_context::build_conv_state_store(
-@@ -4753,7 +5157,7 @@ llm_graph_input_mem_hybrid * llm_graph_context::build_inp_mem_hybrid() const {
+@@ -4753,7 +5191,7 @@ llm_graph_input_mem_hybrid * llm_graph_context::build_inp_mem_hybrid() const {
      const auto * mctx_cur = static_cast<const llama_memory_hybrid_context *>(mctx);
  
      auto inp_rs   = build_rs_inp_impl     (ctx0, ubatch, hparams, cparams, mctx_cur->get_recr());
@@ -209614,7 +209648,7 @@ index eaaa29fa5..59d3913b7 100644
  
      auto inp = std::make_unique<llm_graph_input_mem_hybrid>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur);
  
-@@ -4764,7 +5168,7 @@ llm_graph_input_mem_hybrid_k * llm_graph_context::build_inp_mem_hybrid_k() const
+@@ -4764,7 +5202,7 @@ llm_graph_input_mem_hybrid_k * llm_graph_context::build_inp_mem_hybrid_k() const
      const auto * mctx_cur = static_cast<const llama_memory_hybrid_context *>(mctx);
  
      auto inp_rs   = build_rs_inp_impl     (ctx0, ubatch, hparams, cparams, mctx_cur->get_recr());
@@ -209623,7 +209657,7 @@ index eaaa29fa5..59d3913b7 100644
  
      auto inp = std::make_unique<llm_graph_input_mem_hybrid_k>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur);
  
-@@ -4785,14 +5189,14 @@ llm_graph_input_mem_hybrid_iswa * llm_graph_context::build_inp_mem_hybrid_iswa()
+@@ -4785,14 +5223,14 @@ llm_graph_input_mem_hybrid_iswa * llm_graph_context::build_inp_mem_hybrid_iswa()
          inp_attn->self_k_idxs = attn_ctx->get_base()->build_input_k_idxs(ctx0, ubatch);
          inp_attn->self_v_idxs = attn_ctx->get_base()->build_input_v_idxs(ctx0, ubatch);
  
@@ -209640,7 +209674,7 @@ index eaaa29fa5..59d3913b7 100644
      }
  
      inp_attn->self_k_rot = attn_ctx->get_base()->get_k_rot();
-@@ -4822,14 +5226,14 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
+@@ -4822,14 +5260,14 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
          inp_attn->self_k_idxs = attn_ctx->get_base()->build_input_k_idxs(ctx0, ubatch);
          inp_attn->self_v_idxs = attn_ctx->get_base()->build_input_v_idxs(ctx0, ubatch);
  
@@ -209657,7 +209691,7 @@ index eaaa29fa5..59d3913b7 100644
      }
  
      inp_attn->self_k_rot = attn_ctx->get_base()->get_k_rot();
-@@ -5075,6 +5479,18 @@ void llm_graph_context::build_layer_inp_dev() const {
+@@ -5075,6 +5513,18 @@ void llm_graph_context::build_layer_inp_dev() const {
      inp->idxs = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_tokens);
      ggml_set_input(inp->idxs);
  
@@ -209676,7 +209710,7 @@ index eaaa29fa5..59d3913b7 100644
      // row layout: [layer_0 | layer_1 | ...] in ascending layer id order
      int64_t col = 0;
      for (size_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
-@@ -5086,9 +5502,25 @@ void llm_graph_context::build_layer_inp_dev() const {
+@@ -5086,9 +5536,25 @@ void llm_graph_context::build_layer_inp_dev() const {
          GGML_ASSERT(src != nullptr && "layer input tensor is null");
          GGML_ASSERT(src->ne[0] == n_embd);
  
@@ -209702,7 +209736,7 @@ index eaaa29fa5..59d3913b7 100644
      }
      GGML_ASSERT(col*n_embd == layer_inp_dev->ne[0]);
  
-@@ -5097,19 +5529,50 @@ void llm_graph_context::build_layer_inp_dev() const {
+@@ -5097,19 +5563,50 @@ void llm_graph_context::build_layer_inp_dev() const {
  
  void llm_graph_context::build_h_nextn_dev() const {
      ggml_tensor * src = res->t_h_nextn;

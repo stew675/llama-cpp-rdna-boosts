@@ -16,6 +16,44 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261228.014 (r683, contributor PR #681, register @briansp2020) -- NemoChonk prefill hands the top-k list to FLASH_ATTN_EXT only where a kernel reads it (`0012`); release `v20-96585a55b-r683` prepared
+
+**Submission.**  GitHub PR #681 (`@briansp2020`, `register`) packages `wip/nemochonk-short-prompt-topk-r680`: one
+patch in `src/llama-graph.cpp` for the NemoChonk prefill top-k sparse attention defect.  The PR branch was merged
+into `main` (`26c75ab0`) for the formal merged-PR acknowledgement, then adapted and folded into existing block
+`0012`; the submission moved whole to `archive/work/pr-681-nemochonk-short-prompt-topk-r680/` with `RESOLUTION.md`.
+
+**Assessment / adaptation.**  The claims reproduce exactly on gfx1201/ROCm 10.2: the direct sparse branch
+(`LLAMA_NEMOCHONK_SPARSE_ATTN=3`, default) handed `top_k` to `FLASH_ATTN_EXT` without a dense top-k mask for every
+`n_tokens > 8` prefill, but only the RDNA4 head-256 sparse MMA kernel consumes that list; any other kernel ignores
+it and attends to every visible cell.  Nano UD-Q4_K_XL 2x R9700 `-sm tensor` q8_0 `-ub 1024`, 5 x 3584-token chunks
+vs `LLAMA_NEMOCHONK_SPARSE_ATTN=0` (base PPL 5.3633): pre-fix tree `aade4e40` **0.001356 / 98.392 %**, fixed tree
+`e9c1bce7` **0.000000 / 99.978 %** (control `-ub 512` 0.001681 / 98.314 %).  **Adaptation:** `direct_sparse` now
+mirrors the kernel's remaining guards (`k->ne[0]`/`k->ne[1] > 0`, mask shape, `!attn_soft_cap`, ALiBi 0) and a
+new `llama_dev_all_rdna4()` helper requires EVERY device of a meta layer to be RDNA4 (`llama_hint_device_rdna4` is
+any-of); every other shape builds the dense top-k mask.  The PR's blanket "only the RDNA4 kernel reads the list"
+is corrected in the record: the HIP tile sparse launcher and the CDNA/NVIDIA MMA sparse kernels also read it when
+selected, and are deliberately not mirrored (conservative, unvalidated there, other backends out of scope).  No
+new env var, option, `#define`, block or default; no block added, renumbered or retired.
+
+**Numeric / gates (docs-only PR; no kernel change).**  New numeric row `r683-nemochonk-sparse-short-prefill`
+(family-switch; base 5.3633 / control 5.3683, candidate 0.000000 / 99.978 %, control 0.001681 / 98.314 %).  Gate 91
+gained a tight-threshold single-GPU short-prefill KLD arm (`-ncmoe 40 -lme mirror`, 3584 tokens `-ub 1024`,
+`--max-kld 0.0005 --min-top-p 99.5`): pre-fix **0.001276 / 98.437 %**, fixed **0.000000 / 100.000 %**; the full
+gate PASSes 43 checks.  Also PASS on tree `e9c1bce73f397600894c4fb2f53fe4bd39797a77` (derived tip `12ec5d1cd`):
+`validate-set.sh` (strict 21/21 fresh-tarball apply, tree match, whitespace, closure 17/32, syntax 73/76, rung 0
+unexplained / 0 new, hub churn 0, credit 66 handles / 261 rows / 0 debt, numeric 72 rows); whole-set `all` build rc 0;
+canonical `gate-prefill-logits.sh` **0.000000 / 100.000 %**; `gate-spec-purity.sh --no-probe` PASS (q8_0
+`7faa30b876f7`, bf16 `9fde951db8b9`, four axes); `check-gen-docs.sh`, `check-credit.sh`, `check-shlib-symbols.sh`
+16/16; coherence Qwen3.5-4B Q8_0 `111 chars sha=7e6229b260f6` (1 GPU and 3-GPU tensor); offline tests and
+cross-arch builds recorded in 261228.015.
+
+**Records.**  Patch set regenerated and `release.json` derived `v20-96585a55b-r683` (tree
+`e9c1bce73f397600894c4fb2f53fe4bd39797a77`, tip `12ec5d1cd`, 20 official + 0300 = 21 default, 0 optional);
+`patches/README.md` 261228.014, `INVARIANTS.md` r683, `CONTRIBUTORS.md` PR #681, `scripts/README.md` gate 91,
+`scripts/numeric-defaults.tsv`, `benchmarks/2026-12-28-pr681-nemochonk-short-prefill.md`, archived submission +
+`RESOLUTION.md`.
+
 ## 261228.013 (r682) -- release actions: `v20-96585a55b-r682` tagged/pushed, fork `rdna-boosts` refreshed; CI green; container publish owed
 
 **Release state.**  Integration commit `8cfcc1f7b0fba989bea98f5dc67840c68dcd1f15` on `main` tagged annotated **`v20-96585a55b-r682`** (tag object `d944133bad81276b02357012054e61226b93b751`) and pushed to `origin main` + tag (`git ls-remote origin refs/heads/main refs/tags/v20-96585a55b-r682` -> `8cfcc1f7` / `d944133b`).  The tag sits on the integration commit; this post-release records commit follows it on `main`.  `release.json` = `v20-96585a55b-r682` (base `96585a55b`, base_tree `df62369cce6e7bd3ca402a48988487746f25455c`, tree `aade4e40188e4c0a579c21c0e7d278930d1e4db6`, tip `fc296ae34`, 20 official + 0300 = 21 default blocks, 0 optional).
