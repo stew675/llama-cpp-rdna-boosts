@@ -16,6 +16,67 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261228.016 (r684, contributor PR #682, register @briansp2020) -- NemoChonk prefill: top-k filter, derived-mask indexer + per-device token slices, bitmap sparse lists, query-head tensor split, Q8_0 prefill WMMA indexer and 8-head sparse-tile threshold (`0000` + `0001` + `0004` + `0007` + `0012` + `0016`); release `v20-96585a55b-r684` prepared
+
+**Submission.**  GitHub PR #682 (`@briansp2020`, `register`, `wip/nemochonk-prefill-r680`) packages seven patches on
+r680/r681.  The PR branch was merged into `main` (`d3f5a02b`) for the formal merged-PR acknowledgement, then
+adapted and folded into existing blocks; the submission moved whole to
+`archive/work/pr-682-nemochonk-prefill-r680/` with `RESOLUTION.md` (no stub).
+
+**Assessment / adaptation.**  Accepted; no rejection.  Fold placement: block `0000` (`ggml-ext.h`, `ggml.c`,
+`ggml-backend-meta.cpp`: derived-mask op params + `TOKEN_SCATTER` split state), `0001` (`ggml-cpu.cpp` CPU derived
+mask), `0004` (`fattn-common.cuh` + `fattn.cu` bitmap sparse-list hunks), `0007` (`top-k.cu` filtered long-row
+selection), `0012` (`fattn.cu` STEP 1B comment, `lightning-indexer.cu`, `llama-kv-region.cpp`, `llama-model.cpp`,
+`nemochonk.cpp`), `0016` (`fattn.cu` `gqa_min` hunk, because `n_q_band` is block-0016-owned).  No block
+added/renumbered/retired.  Polish: `gqa_min` in `ggml_cuda_get_best_fattn_kernel` is gated on
+`GGML_CUDA_FA_TILE_Q8_SPARSE` so `=0` restores the pre-0004 dispatch; `LLAMA_NC_TP_CENSUS=1` diagnostic added
+(once-per-model model-keyed `NemoChonk tensor-split attention: nc_attn_split=... tp_attn=...`, and per-shape
+`NemoChonk indexer prefill: derived=1 tokens=... devs=... split=... rows_max=... parts=...`); the `llama-kv-region.cpp`
+window warning now names NemoChonk with `LLAMA_NC_TP_ATTN`.
+
+**Numeric (final tree).**  Six rows in `scripts/numeric-defaults.tsv` (`GREEDY-PURITY.md` §140): exact
+`r684-topk-filter` (ctx 16384 q8_0 1 GPU vs `GGML_CUDA_TOP_K_FILTER=0` **0.000000 / 100.000 %**, base PPL 3.6965),
+`r684-derived-mask-tp-indexer` (ctx 8192 2-GPU tensor F16 vs `LLAMA_NEMOCHONK_DERIVED_MASK=0` **-0.000000 /
+100.000 %**, base PPL 6.5271; ctx 2048 vs derived=0 and vs `LLAMA_NC_TP_INDEXER=0` both **0.000000 / 100.000 %**,
+base PPL 5.1456), `r684-sparse-list-bitmap` (`fah` harness 36/36 hashes equal r680/r683 on gfx1201, clean on
+gfx1100/gfx1151); family-switch `r684-q8-sparse-tile-gqa8` (ctx 3072 2-GPU tensor q8_0 ub8/control 4 vs
+`GGML_CUDA_FA_TILE_Q8_SPARSE=0` **0.001019 / 98.502 %**, base 7.1434 / control 7.1471, control 0.001592 / 97.329 %;
+ctx 4096 read 97.460 % vs 97.362 % control and was not used), `r684-nc-tp-attn` (ctx 8192 2-GPU tensor q8_0
+ub1024/control 512 vs `LLAMA_NC_TP_ATTN=0` **0.001271 / 98.120 %**, base 6.5264 / control 6.5201, control 0.001236 /
+98.120 %), `r684-q8-wmma-indexer-prefill` (ctx 8192 1 GPU q8_0 ub1024/control 512 vs
+`GGML_CUDA_LIGHTNING_INDEXER4_Q8=0` **0.001197 / 98.095 %**, base 6.5224 / control 6.5214, control 0.001337 /
+97.851 %).  Op matrices: `TOP_K` 534/534, `LIGHTNING_INDEXER` 374/374; `tkh` 637/637 on gfx1201/gfx1100/gfx1151.
+
+**Gate 93 / release gates.**  New gate 93 `scripts/gate-nemochonk-prefill.sh` covers the `LLAMA_NC_TP_CENSUS` arms
+(2-GPU default `nc_attn_split=1 tp_attn=1` and `derived=1 tokens=64 devs=2 split=1`, `LLAMA_NC_TP_ATTN=0`
+`nc_attn_split=0 tp_attn=0`, `LLAMA_NC_TP_INDEXER=0` `devs=1 split=0`, 1-GPU `derived=1 ... devs=1 split=0`, absence
+under `LLAMA_NEMOCHONK_DERIVED_MASK=0` and `GGML_CUDA_LIGHTNING_INDEXER4_Q8=0`), the seven KLD comparisons above
+(tight 0.000001 / 99.99 for exact, default limits with controls for family-switches) and the GPU journal: gate 93
+**PASS 21/21** on tree `f4c5770791f208be505f9009efb1f0f67ad87397`.  Also PASS on that tree (derived tip
+`dc4e2bfc4`, release `v20-96585a55b-r684`): `validate-set.sh` (strict 21/21 fresh-tarball apply, tree match,
+whitespace OK, closure 17 within ratchet 32, block syntax 73 within 76, rung 0 unexplained / 5 new envs, hub churn 1
+code header, credit 66 handles / 262 rows / 0 debt, numeric 78 rows); whole-set `all` build rc 0 (and on gfx1100
+`fingon` + gfx1151 `halo`); canonical `gate-prefill-logits.sh` **0.000000 / 100.000 %**; gate 74
+`gate-nemochonk-tensor-split.sh` PASS (3-device Q8 `7237543b6dda`, 2-device Q4 `7237543b6dda` / MTP-3
+`7c30b7613866`, Qwen3.8 Q6_K `d6b95785f1b4`); gate 91 `gate-nemochonk-decode.sh` PASS 40 checks (anchors
+`6ef84c3c8334` / `c9756d944848` / `271c568b23d5`, F16 `6dc6594e5d70`, short-prefill tight arm);
+`gate-spec-purity.sh` PASS (q8_0 `7faa30b876f7`, bf16 `9fde951db8b9`, four axes, width probe PASS);
+`check-gen-docs.sh` OK; `check-credit.sh` OK; `check-shlib-symbols.sh` 16/16; `check-offline-tests.sh` PASS (4
+environment-exempt).  Coherence Qwen3.5-4B Q8_0 n24 `111 chars sha=7e6229b260f6` (1 GPU and 3-GPU tensor);
+cross-arch `fingon` gfx1100 9B `116 chars sha=0fcee4c7c9cb`, `halo` gfx1151 4B `111 chars sha=7e6229b260f6` and 9B
+`116 chars sha=0fcee4c7c9cb`, strict 21/21 apply with deterministic tip `dc4e2bfc4` on both, GPU journals clean.
+Gate evidence recorded with `scripts/gate-evidence.sh` on tree `f4c5770791f208be505f9009efb1f0f67ad87397` for all
+twelve gates above (`validate-set`, `gate-nemochonk-prefill`, `gate-nemochonk-tensor-split`, `gate-nemochonk-decode`,
+`gate-spec-purity`, `gate-prefill-logits`, `coherence`, `cross-arch-coherence`, `check-gen-docs`, `check-credit`,
+`check-shlib-symbols`, `check-offline-tests`).
+
+**Records.**  Patch set regenerated and `release.json` derived `v20-96585a55b-r684` (tree
+`f4c5770791f208be505f9009efb1f0f67ad87397`, derived tip `dc4e2bfc4`, 20 official + 0300 = 21 default, 0 optional);
+`DIAGNOSTIC.md`/`ENVIRONMENT.md` §75 (extended §73), `scripts/numeric-defaults.tsv`, `INVARIANTS.md` r684,
+`GREEDY-PURITY.md` §140, `CONTRIBUTORS.md` PR #682, `benchmarks/2026-12-28-pr682-nemochonk-prefill.md` +
+`benchmarks/README.md`, `patches/README.md` 261228.016, `scripts/README.md` gate 93, `MANIFESTS.md` gate 93,
+`wip/CAMPAIGNS.md` archived note, archived submission + `RESOLUTION.md`.
+
 ## 261228.015 (r683) -- release actions: `v20-96585a55b-r683` tagged/pushed, fork `rdna-boosts` refreshed; cross-arch, offline tests and PR acknowledgement; container publish owed
 
 **Release state.**  Integration commit `56490ced065a88829cb7929d4f77835c4a5fbe05` on `main` tagged annotated

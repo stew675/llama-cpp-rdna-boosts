@@ -1,4 +1,4 @@
-From 0ab7ca09316b49b0325251e36bc3fc187f5aad0e Mon Sep 17 00:00:00 2001
+From c5473d41fd89e37d574d3fe8cf31f8681cd8da38 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:55 -0600
 Subject: [PATCH 16/20] rdna-boosts: block 0016: the server: prompt admission,
@@ -286,7 +286,7 @@ again; an older conversation is evicted instead.  `tools/server/tests/unit/test_
  ggml/src/ggml-cuda/fattn-rdna-policy.cu       |    5 +
  ggml/src/ggml-cuda/fattn-rdna.cuh             |    6 +
  ggml/src/ggml-cuda/fattn-tile.cu              |   18 +-
- ggml/src/ggml-cuda/fattn.cu                   |  274 +-
+ ggml/src/ggml-cuda/fattn.cu                   |  282 +-
  ggml/src/ggml-cuda/fattn.cuh                  |    5 +
  ggml/src/ggml-cuda/ggml-cuda-instrument.cuh   |   95 +
  ggml/src/ggml-cuda/ggml-cuda-slab.cu          |  123 +
@@ -332,7 +332,7 @@ again; an older conversation is evicted instead.  `tools/server/tests/unit/test_
  tools/server/server-slot-sched.h              |   61 +
  tools/server/server-task.h                    |    9 +-
  .../tests/unit/test_kv_keep_only_active.py    |  131 +-
- 63 files changed, 15668 insertions(+), 1002 deletions(-)
+ 63 files changed, 15676 insertions(+), 1002 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/allreduce-module.h
  create mode 100644 ggml/src/ggml-cuda/allreduce-q8.cuh
  create mode 100644 ggml/src/ggml-cuda/dflash-conv.cu
@@ -485,10 +485,10 @@ index a348da757..d19adae53 100644
  // layout (the two-input form: the one-input form halves ne[0] and never qualifies) and exactly one reader with
  // no views -- so the saving is the gate buffer itself: Qwen3.8-27B UD-Q4_K_XL, 1 GPU, -ub 2048, -fa 1, -c 16384:
 diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
-index 591289477..cda795bc4 100644
+index 3d26be5e7..cb1f8f133 100644
 --- a/ggml/src/ggml-backend-meta.cpp
 +++ b/ggml/src/ggml-backend-meta.cpp
-@@ -877,7 +877,15 @@ struct ggml_backend_meta_simple_tensor_container {
+@@ -892,7 +892,15 @@ struct ggml_backend_meta_simple_tensor_container {
  // `thread_local` is load-bearing: the slot selects state inside a BUFFER, which every thread of every context
  // shares, so two contexts building graphs on two threads must not see each other's selection.  The thread that
  // builds the graph is the thread that resolves it.
@@ -504,7 +504,7 @@ index 591289477..cda795bc4 100644
      g_meta_view_slot = slot;
  }
  
-@@ -902,6 +910,7 @@ struct ggml_backend_meta_buffer_context {
+@@ -917,6 +925,7 @@ struct ggml_backend_meta_buffer_context {
      //     currently not possible due to graph-external operations in the backend scheduler.
      // stc_compute[slot][2]: one rotating pair per view slot (see g_meta_view_slot); a slot's pair is created on
      // its first use, so an unused slot costs nothing
@@ -512,7 +512,7 @@ index 591289477..cda795bc4 100644
      ggml_backend_meta_simple_tensor_container stc_static;
      ggml_backend_meta_simple_tensor_container stc_compute[n_view_slots][2];
      // views created between graph evals, reset by their creator once the copies that read them are done
-@@ -957,6 +966,15 @@ struct ggml_backend_meta_buffer_context {
+@@ -972,6 +981,15 @@ struct ggml_backend_meta_buffer_context {
      // assumes its inputs were already synchronized) is mirrored in memory ONLY after an AllReduce has
      // actually completed on that exact tensor.  Snapshot the tensor header bytes (`nbtc`) to guard
      // against arena pointer reuse across graph rebuilds.
@@ -528,7 +528,7 @@ index 591289477..cda795bc4 100644
  
      ggml_backend_meta_buffer_context(
              ggml_backend_meta_simple_tensor_container & stc_static,
-@@ -995,6 +1013,7 @@ struct ggml_backend_meta_buffer_context {
+@@ -1010,6 +1028,7 @@ struct ggml_backend_meta_buffer_context {
      // container `index` of the current view slot, created on the slot's first use
      ggml_backend_meta_simple_tensor_container & compute_container(int index) {
          const int slot = g_meta_view_slot;
@@ -536,7 +536,7 @@ index 591289477..cda795bc4 100644
          if (slot > 0 && stc_compute[slot][0].ctxs.empty()) {
              for (auto & stc : stc_compute[slot]) {
                  stc = ggml_backend_meta_simple_tensor_container(stc_compute_params, (int) bufs.size());
-@@ -1143,8 +1162,10 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+@@ -1158,8 +1177,10 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
      // FIXME Currently this function preserves/erases the information in n_segments and nr in an inconsistent way.
      // Since the operations in question are developed specifically for llama.cpp this currently does not manifest as a bug there.
      // However, in a broader ggml context with arbitrary ggml graphs this can lead to unexpected results.
@@ -549,7 +549,7 @@ index 591289477..cda795bc4 100644
      const size_t n_bufs = ggml_backend_meta_buffer_n_bufs(buffer);
      ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) buffer->context;
  
-@@ -1861,12 +1882,75 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+@@ -1887,12 +1908,75 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
  
          std::vector<ggml_backend_meta_split_state> src_ss(GGML_MAX_SRC, {GGML_BACKEND_SPLIT_AXIS_UNKNOWN, {0}, {1}, 1});
          for (size_t i = 0; i < GGML_MAX_SRC; i++) {
@@ -627,7 +627,7 @@ index 591289477..cda795bc4 100644
          auto names_device = [&](const ggml_backend_meta_split_state & s) {
              for (size_t j = 0; j < n_bufs; j++) {
                  if (s.ne[j] != 0) {
-@@ -3013,7 +3097,6 @@ static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
+@@ -3039,7 +3123,6 @@ static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
      }
  }
  
@@ -635,7 +635,7 @@ index 591289477..cda795bc4 100644
  static void ggml_backend_meta_get_2d_any(ggml_backend_t backend, size_t j, const ggml_tensor * simple_tensor, void * data,
          size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
      if (backend != nullptr) {
-@@ -3037,6 +3120,46 @@ static void ggml_backend_meta_get_2d_any(ggml_backend_t backend, size_t j, const
+@@ -3063,6 +3146,46 @@ static void ggml_backend_meta_get_2d_any(ggml_backend_t backend, size_t j, const
  // the buffer's own read of the same window, over a matrix of column/row/deep splits, multi-segment and multi-repeat
  // states, quantised types, sub-windows and a MIRRORED tensor.  A shape whose plan cannot be expressed (PER_DEVICE,
  // where the getter also aborts) is not a plan failure: it is a caller bug and aborts with the same message.
@@ -682,7 +682,7 @@ index 591289477..cda795bc4 100644
  static bool ggml_backend_meta_split_plan(const ggml_tensor * tensor, size_t offset, size_t size,
          ggml_backend_split_piece * pieces, size_t * n_pieces, const char * who) {
      // Only tensors that actually completed an AllReduce (META_PARTIAL_SYNC_REDUCED) may map PARTIAL ->
-@@ -3044,6 +3167,19 @@ static bool ggml_backend_meta_split_plan(const ggml_tensor * tensor, size_t offs
+@@ -3070,6 +3193,19 @@ static bool ggml_backend_meta_split_plan(const ggml_tensor * tensor, size_t offs
      // source (META_PARTIAL_SYNC_UNREDUCED) -- even one whose static split state looks MIRRORED because
      // get_split_state() assumes synchronized inputs -- must abort loudly rather than silently returning
      // device 0's partial sum.
@@ -702,7 +702,7 @@ index 591289477..cda795bc4 100644
      if (tensor->view_src != nullptr && tensor->buffer != nullptr && ggml_backend_buffer_is_meta(tensor->buffer) &&
          ggml_backend_meta_get_split_state(tensor, assume_sync).axis == GGML_BACKEND_SPLIT_AXIS_UNKNOWN) {
          GGML_ASSERT(ggml_is_contiguous(tensor) && "split plan: no split state for a NON-contiguous view");
-@@ -3052,7 +3188,10 @@ static bool ggml_backend_meta_split_plan(const ggml_tensor * tensor, size_t offs
+@@ -3078,7 +3214,10 @@ static bool ggml_backend_meta_split_plan(const ggml_tensor * tensor, size_t offs
      }
      const ggml_backend_buffer_t buffer = tensor->buffer;
      const size_t n_bufs = ggml_backend_meta_buffer_n_bufs(buffer);
@@ -714,7 +714,7 @@ index 591289477..cda795bc4 100644
      GGML_ASSERT(ggml_is_contiguous(tensor) || split_state.axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
  
      const size_t cap = pieces != nullptr ? *n_pieces : 0;
-@@ -3149,9 +3288,6 @@ static bool ggml_backend_meta_split_plan(const ggml_tensor * tensor, size_t offs
+@@ -3175,9 +3314,6 @@ static bool ggml_backend_meta_split_plan(const ggml_tensor * tensor, size_t offs
                          const ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
                          GGML_ASSERT(split_state.ne[s*n_bufs + j] % blck_size == 0);
                          const size_t nbytes = split_state.ne[s*n_bufs + j]/blck_size * tensor->nb[0];
@@ -724,7 +724,7 @@ index 591289477..cda795bc4 100644
                          emit(j, offset_data, tensor->nb[1], simple_offsets[j] + row_start * simple_tensor->nb[1],
                                  simple_tensor->nb[1], nbytes, row_count);
                          offset_data       += nbytes;
-@@ -3160,7 +3296,6 @@ static bool ggml_backend_meta_split_plan(const ggml_tensor * tensor, size_t offs
+@@ -3186,7 +3322,6 @@ static bool ggml_backend_meta_split_plan(const ggml_tensor * tensor, size_t offs
                  }
              }
              GGML_ASSERT(offset_data*row_count == size);
@@ -732,7 +732,7 @@ index 591289477..cda795bc4 100644
              *n_pieces = n;
              return true;
          }
-@@ -3178,9 +3313,6 @@ static bool ggml_backend_meta_split_plan(const ggml_tensor * tensor, size_t offs
+@@ -3204,9 +3339,6 @@ static bool ggml_backend_meta_split_plan(const ggml_tensor * tensor, size_t offs
                  for (size_t j = 0; j < n_bufs; j++) {
                      const ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
                      const size_t nbytes = split_state.ne[s*n_bufs + j] * tensor->nb[1];
@@ -742,7 +742,7 @@ index 591289477..cda795bc4 100644
                      emit(j, offset_data, tensor->nb[2], simple_offsets[j] + row_start * simple_tensor->nb[2],
                              simple_tensor->nb[2], nbytes, row_count);
                      offset_data       += nbytes;
-@@ -3189,7 +3321,6 @@ static bool ggml_backend_meta_split_plan(const ggml_tensor * tensor, size_t offs
+@@ -3215,7 +3347,6 @@ static bool ggml_backend_meta_split_plan(const ggml_tensor * tensor, size_t offs
              }
          }
          GGML_ASSERT(offset_data*row_count == size);
@@ -750,7 +750,7 @@ index 591289477..cda795bc4 100644
          *n_pieces = n;
          return true;
      }
-@@ -3198,7 +3329,6 @@ static bool ggml_backend_meta_split_plan(const ggml_tensor * tensor, size_t offs
+@@ -3224,7 +3355,6 @@ static bool ggml_backend_meta_split_plan(const ggml_tensor * tensor, size_t offs
          case GGML_BACKEND_SPLIT_AXIS_0:
          case GGML_BACKEND_SPLIT_AXIS_1:
          case GGML_BACKEND_SPLIT_AXIS_2: {
@@ -758,7 +758,7 @@ index 591289477..cda795bc4 100644
              // tensors are contiguous, so the split is spliced in whole "chunks" of `nb[axis + 1]` bytes per device
              const size_t chunk_size_full = tensor->nb[split_state.axis + 1];
              GGML_ASSERT(offset % chunk_size_full == 0);
-@@ -3206,23 +3336,19 @@ static bool ggml_backend_meta_split_plan(const ggml_tensor * tensor, size_t offs
+@@ -3232,23 +3362,19 @@ static bool ggml_backend_meta_split_plan(const ggml_tensor * tensor, size_t offs
              const int64_t i_start =  offset        /chunk_size_full;
              const int64_t i_stop  = (offset + size)/chunk_size_full;
              size_t offset_j = 0;
@@ -783,7 +783,7 @@ index 591289477..cda795bc4 100644
              // every device holds the same value: ONE read (device 0, as the getter does) but a write must reach all of
              // them, hence the flag
              emit(0, 0, size, offset, size, size, 1, /*mirrored = */ true);
-@@ -3240,9 +3366,6 @@ static bool ggml_backend_meta_split_plan(const ggml_tensor * tensor, size_t offs
+@@ -3266,9 +3392,6 @@ static bool ggml_backend_meta_split_plan(const ggml_tensor * tensor, size_t offs
              size_t j_single = n_bufs;
              for (size_t j = 0; j < n_bufs; j++) {
                  if (split_state.ne[j] != 0) {
@@ -793,7 +793,7 @@ index 591289477..cda795bc4 100644
                      GGML_ASSERT(j_single == n_bufs && "split state: SPLIT_AXIS_NONE names more than one device");
                      j_single = j;
                  }
-@@ -3315,10 +3438,14 @@ static void ggml_backend_meta_get_tensor_impl(ggml_backend_t backend, ggml_backe
+@@ -3341,10 +3464,14 @@ static void ggml_backend_meta_get_tensor_impl(ggml_backend_t backend, ggml_backe
      }
  }
  
@@ -808,7 +808,7 @@ index 591289477..cda795bc4 100644
      const size_t n_buffers = ggml_backend_meta_buffer_n_bufs(buffer);
      for (size_t i = 0; i < n_buffers; i++) {
          ggml_backend_buffer_clear(ggml_backend_meta_buffer_simple_buffer(buffer, i), value);
-@@ -3328,6 +3455,7 @@ static void ggml_backend_meta_buffer_clear(ggml_backend_buffer_t buffer, uint8_t
+@@ -3354,6 +3481,7 @@ static void ggml_backend_meta_buffer_clear(ggml_backend_buffer_t buffer, uint8_t
  static void ggml_backend_meta_buffer_reset(ggml_backend_buffer_t buffer) {
      GGML_ASSERT(ggml_backend_buffer_is_meta(buffer));
      ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) buffer->context;
@@ -816,7 +816,7 @@ index 591289477..cda795bc4 100644
      for (size_t i = 0; i < buf_ctx->bufs.size(); i++) {
          ggml_backend_buffer_reset(ggml_backend_meta_buffer_simple_buffer(buffer, i));
      }
-@@ -3530,6 +3658,14 @@ static int ggml_backend_meta_dev_bufs(ggml_backend_t simple_backend) {
+@@ -3556,6 +3684,14 @@ static int ggml_backend_meta_dev_bufs(ggml_backend_t simple_backend) {
      return (int) ggml_backend_dev_slab_stage_slots(ggml_backend_get_device(simple_backend));
  }
  
@@ -831,7 +831,7 @@ index 591289477..cda795bc4 100644
  
  struct ggml_backend_meta_context {
      struct cgraph_config {
-@@ -3785,6 +3921,7 @@ static void ggml_backend_meta_set_tensor_async(ggml_backend_t backend, ggml_tens
+@@ -3811,6 +3947,7 @@ static void ggml_backend_meta_set_tensor_async(ggml_backend_t backend, ggml_tens
      }
  
      const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ false);
@@ -839,7 +839,7 @@ index 591289477..cda795bc4 100644
      if (split_state.n_segments != 1 || split_state.nr[0] != 1 || split_state.axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL) {
          // A segmented tensor (a fused tensor: several segments, or a segment repeated `nr[0]` times) is
          // spliced across the devices by the synchronous setter, which accepts an arbitrary byte range
-@@ -4406,6 +4543,118 @@ struct ggml_backend_meta_stage_guard {
+@@ -4432,6 +4569,118 @@ struct ggml_backend_meta_stage_guard {
  // no-split hook does not support them); a zero-length device share is declined too.
  
  
@@ -958,7 +958,7 @@ index 591289477..cda795bc4 100644
  
  static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
      GGML_ASSERT(cgraph->grads == nullptr);
-@@ -4457,17 +4706,46 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+@@ -4483,17 +4732,46 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
              stc.simple_tensors.clear();
          }
          // Evict stale partial-sync entries only for this split's nodes (not other splits live in the same buffer).
@@ -1005,7 +1005,7 @@ index 591289477..cda795bc4 100644
  
                  if (!ggml_backend_buffer_is_meta(node->buffer)) {
                      // [TAG_META_HOST_VIEWS]
-@@ -4479,6 +4757,17 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+@@ -4505,6 +4783,17 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
                  }
                  bcj.nodes[i] = ggml_backend_meta_buffer_simple_tensor(node, j);
                  GGML_ASSERT(bcj.nodes[i]);
@@ -1023,7 +1023,7 @@ index 591289477..cda795bc4 100644
              }
          }
  
-@@ -4495,7 +4784,8 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+@@ -4521,7 +4810,8 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
                  auto skip_unrelated = [&]() {
                      while (id + 1 < cgraph->n_nodes) {
                          ggml_tensor * next = cgraph->nodes[id+1];
@@ -1033,7 +1033,7 @@ index 591289477..cda795bc4 100644
                              break;
                          }
                          bool safe = true;
-@@ -4519,7 +4809,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+@@ -4545,7 +4835,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
                      }
                  };
  
@@ -1042,7 +1042,7 @@ index 591289477..cda795bc4 100644
                  auto absorb_muls = [&]() -> bool {
                      while (true) {
                          skip_unrelated();
-@@ -4546,6 +4836,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+@@ -4572,6 +4862,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
                  {
                      ggml_tensor * next = cgraph->nodes[id+1];
                      if (next->op == GGML_OP_ADD_ID && next->src[0] == node &&
@@ -1050,7 +1050,7 @@ index 591289477..cda795bc4 100644
                              ggml_backend_meta_get_split_state(next->src[1], false).axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL &&
                              ggml_backend_meta_get_split_state(next->src[2], false).axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
                          node = next;
-@@ -4558,14 +4849,15 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+@@ -4584,14 +4875,15 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
                      return idr;
                  }
  
@@ -1068,7 +1068,7 @@ index 591289477..cda795bc4 100644
                          return idr;
                      }
                      id++;
-@@ -4573,15 +4865,18 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+@@ -4599,15 +4891,18 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
                  {
                      ggml_tensor * next = cgraph->nodes[id+1];
                      if (next->op != GGML_OP_ADD || next->src[0] != cgraph->nodes[id - (n_used-1)] ||
@@ -1089,7 +1089,7 @@ index 591289477..cda795bc4 100644
                          return idr;
                      }
                      id++;
-@@ -4595,7 +4890,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+@@ -4621,7 +4916,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
                  const int i_delayed = get_i_delayed_branch(i);
                  ggml_tensor * node = cgraph->nodes[i_delayed];
  
@@ -1098,7 +1098,7 @@ index 591289477..cda795bc4 100644
                      return i_delayed;
                  }
  
-@@ -4610,8 +4905,8 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+@@ -4636,8 +4931,8 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
                          }
                      }
  
@@ -1109,7 +1109,7 @@ index 591289477..cda795bc4 100644
                      }
                      if (ggml_backend_meta_get_split_state(next, false).axis != GGML_BACKEND_SPLIT_AXIS_PARTIAL) {
                          continue;
-@@ -4620,7 +4915,8 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+@@ -4646,7 +4941,8 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
                      const int i_other = id;
                      const int i_other_delayed = get_i_delayed_branch(i_other);
                      ggml_tensor * other = cgraph->nodes[i_other_delayed];
@@ -1119,7 +1119,7 @@ index 591289477..cda795bc4 100644
                          return i_delayed;
                      }
  
-@@ -4649,23 +4945,46 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+@@ -4675,23 +4971,46 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
              int i_start = 0;
              std::vector<int> gather_nodes_new;
              std::vector<int> scatter_nodes_new;
@@ -1170,7 +1170,7 @@ index 591289477..cda795bc4 100644
  
                  // If we can delay the AllReduce we need to consider the interaction with zero-sized tensor slices.
                  // A backend with such a slice would normally have valid data after participating in the AllReduce with a node that has
-@@ -4700,7 +5019,17 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+@@ -4726,7 +5045,17 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
                  }
  
                  i = i_delayed;
@@ -1188,7 +1188,7 @@ index 591289477..cda795bc4 100644
                      ggml_tensor * red = cgraph->nodes[i];
                      ggml_tensor * nx  = cgraph->nodes[i + 1];
                      if (nx->op == GGML_OP_TOKEN_SCATTER && nx->src[0] == red && (ggml_get_op_params_i32(nx, 2) & 1) &&
-@@ -4710,17 +5039,57 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+@@ -4736,17 +5065,57 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
                          backend_ctx->collective_node[scatter_node] = 1;
                          n_seqpar_rs++;
                      }
@@ -1246,7 +1246,7 @@ index 591289477..cda795bc4 100644
              {
                  int n_scatter = 0;
                  int n_gather  = 0;
-@@ -4851,6 +5220,9 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+@@ -4877,6 +5246,9 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
                      continue;
                  }
                  for (size_t i_graph = 0; i_graph < n_subgraphs; i_graph++) {
@@ -1256,7 +1256,7 @@ index 591289477..cda795bc4 100644
                      bcj.backend->iface.graph_optimize(bcj.backend, bcj.cgraphs[i_graph].cgraph_main, &mark_params);
                  }
              }
-@@ -4897,7 +5269,9 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+@@ -4923,7 +5295,9 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
          // Zero out nodes that were disabled due to having a zero-sized slice:
          for (size_t j = 0; j < n_backends; j++) {
              auto & bcj = backend_ctx->backend_configs[j];
@@ -1267,7 +1267,7 @@ index 591289477..cda795bc4 100644
              if (node->flags & GGML_TENSOR_FLAG_COMPUTE) {
                  continue;
              }
-@@ -5009,6 +5383,8 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+@@ -5035,6 +5409,8 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
      };
  
  
@@ -1276,7 +1276,7 @@ index 591289477..cda795bc4 100644
      auto token_slice_offsets = [&](const ggml_tensor * t, const ggml_backend_meta_split_state & ss,
                                     std::vector<int64_t> & offs) {
          const int axis = ss.axis;
-@@ -5058,11 +5434,14 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+@@ -5084,11 +5460,14 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
      // ALL_GATHER of a tensor split along its slowest axis (a token-split activation): each device's slice is
      // one contiguous block of the whole tensor.  The comm backend's gather if it has one, else synchronous
      // per-pair copies (correct, slow).
@@ -1291,7 +1291,7 @@ index 591289477..cda795bc4 100644
              dsts[j] = backend_ctx->backend_configs[j].nodes[i_node];
              GGML_ASSERT(srcs[j] != nullptr && dsts[j] != nullptr);
          }
-@@ -5098,6 +5477,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+@@ -5124,6 +5503,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
              }
          }
          return GGML_STATUS_SUCCESS;
@@ -1299,7 +1299,7 @@ index 591289477..cda795bc4 100644
  
      // The ALL_GATHER collective: every device ends up holding the WHOLE input tensor.
      //
-@@ -5124,7 +5504,20 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+@@ -5150,7 +5530,20 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
                  break;
              }
          }
@@ -1320,7 +1320,7 @@ index 591289477..cda795bc4 100644
          if (split) {
              GGML_ASSERT(ss.axis == GGML_BACKEND_SPLIT_AXIS_0);
              GGML_ASSERT(ss.n_segments == 1 && ss.nr[0] == 1);
-@@ -5147,6 +5540,9 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+@@ -5173,6 +5566,9 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
          size_t   i_view    = 0;
          int64_t  elems     = 0; // elements that precede this source's slice in the full tensor
          for (size_t s = 0; s < n_src; s++) {
@@ -1330,7 +1330,7 @@ index 591289477..cda795bc4 100644
              GGML_ASSERT(src_s != nullptr);
              const int64_t ne_j  = split ? ss.ne[s] * ss.nr[0] : ne0;
              const size_t  nbytes_row = size_t(ne_j) * elem;
-@@ -5317,39 +5713,92 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+@@ -5343,39 +5739,92 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
  
      // Bracket the entire Meta split (all subgraphs, reduce-scatter, allreduce fallbacks, all-gather)
      // so backends record post-compute epochs/events once per full split instead of per child subgraph.
@@ -1438,7 +1438,7 @@ index 591289477..cda795bc4 100644
      if (sp_exec[0] + sp_exec[1] + sp_exec[2] + sp_exec[3] + sp_exec[4] > 0) {
          unsigned forms = 0;
          for (int k = 0; k < 5; ++k) {
-@@ -5372,9 +5821,6 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+@@ -5398,9 +5847,6 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
      return GGML_STATUS_SUCCESS;
  }
  
@@ -1448,7 +1448,7 @@ index 591289477..cda795bc4 100644
  // wip/moe-expert-cache Phase 3 (`-sm tensor`): the Meta backend is the split backend the scheduler
  // calls for a host-resident expert upload, but the cache lives in the per-device CUDA backends.  This
  // hook is a thin delegator: it derives each device's slice geometry from the meta split state and
-@@ -5501,7 +5947,32 @@ static bool ggml_backend_meta_moe_cache_register(ggml_backend_t backend, const s
+@@ -5527,7 +5973,32 @@ static bool ggml_backend_meta_moe_cache_register(ggml_backend_t backend, const s
      GGML_UNUSED(split_axis);
      GGML_UNUSED(slices_in);
      GGML_UNUSED(n_slices_in);
@@ -1481,7 +1481,7 @@ index 591289477..cda795bc4 100644
      if (!ggml_backend_buffer_is_meta(weight_cpy->buffer)) {
          return false;
      }
-@@ -5544,8 +6015,50 @@ static bool ggml_backend_meta_moe_cache_register(ggml_backend_t backend, const s
+@@ -5570,8 +6041,50 @@ static bool ggml_backend_meta_moe_cache_register(ggml_backend_t backend, const s
  // backend's identity-nosplit predicate with that exact geometry.  One device declining keeps the whole table
  // on the normal split path.  Fused tables are declined explicitly (the child graphs and fallback only carry
  // the unfused axis-0/1 slice geometry).
@@ -1532,7 +1532,7 @@ index 591289477..cda795bc4 100644
  static bool ggml_backend_meta_moe_cache_pending(ggml_backend_t backend) {
      const size_t n_backends = ggml_backend_meta_n_backends(backend);
      for (size_t j = 0; j < n_backends; j++) {
-@@ -5695,22 +6208,23 @@ static void ggml_backend_meta_moe_cache_residency(ggml_backend_t backend, int64_
+@@ -5721,22 +6234,23 @@ static void ggml_backend_meta_moe_cache_residency(ggml_backend_t backend, int64_
  // Invalidate any staged prefill zero-copy L1 entries on every child device for `weight_cpy`.
  // Uses the backend's `moe_cache_prefill_stream` contract (`used == nullptr` invalidates ZC-L1
  // for `simple_tensor` and declines immediately without writing device memory).
@@ -1567,7 +1567,7 @@ index 591289477..cda795bc4 100644
  static bool ggml_backend_meta_moe_cache_gather(ggml_backend_t backend, const struct ggml_tensor * weight,
          const struct ggml_tensor * weight_cpy, const struct ggml_tensor * ids,
          size_t slice_off, int split_axis) {
-@@ -5736,21 +6250,84 @@ static bool ggml_backend_meta_moe_cache_gather(ggml_backend_t backend, const str
+@@ -5762,21 +6276,84 @@ static bool ggml_backend_meta_moe_cache_gather(ggml_backend_t backend, const str
      for (size_t j = 0; j < n_backends; j++) {
          ggml_backend_t simple_backend = ggml_backend_meta_simple_backend(backend, j);
          ggml_tensor *  simple_tensor  = ggml_backend_meta_buffer_simple_tensor(weight_cpy, j);
@@ -1652,7 +1652,7 @@ index 591289477..cda795bc4 100644
  static bool ggml_backend_meta_moe_cache_remap(ggml_backend_t backend, const struct ggml_tensor * weight,
          const struct ggml_tensor * weight_cpy, const struct ggml_tensor * ids, bool check_only) {
      if (weight == nullptr || weight_cpy == nullptr || ids == nullptr || weight->ne[2] < 2) {
-@@ -5806,6 +6383,7 @@ static void ggml_backend_meta_event_record(ggml_backend_t backend, ggml_backend_
+@@ -5832,6 +6409,7 @@ static void ggml_backend_meta_event_record(ggml_backend_t backend, ggml_backend_
      }
  }
  
@@ -1660,7 +1660,7 @@ index 591289477..cda795bc4 100644
      GGML_ASSERT(ggml_backend_is_meta(backend));
      auto * ev_ctx = (ggml_backend_meta_event_context *) event->context;
      const size_t n = ggml_backend_meta_n_backends(backend);
-@@ -5849,9 +6427,15 @@ static const ggml_backend_i ggml_backend_meta_i = {
+@@ -5875,9 +6453,15 @@ static const ggml_backend_i ggml_backend_meta_i = {
      /* .moe_cache_pending      = */ ggml_backend_meta_moe_cache_pending,
      /* .moe_cache_register     = */ ggml_backend_meta_moe_cache_register,
      /* .moe_cache_in_place     = */ ggml_backend_meta_moe_cache_in_place,
@@ -4435,7 +4435,7 @@ index 2dac1ff10..a3290f6df 100644
      const ggml_tensor * K = dst->src[1];
      const ggml_tensor * V = dst->src[2];
 diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
-index 7e78d1ccc..412ed1a90 100644
+index d0923923b..d57c60ebc 100644
 --- a/ggml/src/ggml-cuda/fattn.cu
 +++ b/ggml/src/ggml-cuda/fattn.cu
 @@ -9,6 +9,7 @@
@@ -4446,7 +4446,7 @@ index 7e78d1ccc..412ed1a90 100644
  #include "ggml-cuda-moe-cache-hooks.cuh"
  #include "ggml-ext.h"
  
-@@ -727,10 +728,11 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
+@@ -754,10 +755,11 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
  
      // CDNA and RDNA: the cost of the sparse kernel grows with the number of gathered rows nq*n_kv_max,
      // the break even depends on the fraction of selected positions n_kv_max/n_kv. Tuned on gfx908, gfx1100 and gfx1201.
@@ -4459,7 +4459,7 @@ index 7e78d1ccc..412ed1a90 100644
      if (GGML_CUDA_CC_IS_CDNA(cc)) {
          if (4*int64_t(n_kv_max) > n_kv) {
              return 2*n_gather <= n_kv;
-@@ -782,9 +784,9 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
+@@ -809,9 +811,9 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
          if (DKQ == 256 && DV == 256) {
              if (gqa_ratio == 2) {
                  return (n_kv_max <= DKQ && n_kv >= 16384) ||
@@ -4471,7 +4471,7 @@ index 7e78d1ccc..412ed1a90 100644
          }
          if (DKQ == 320 && DV == 256) {
              return n_kv >= 65536 && gqa_ratio >= 64;
-@@ -823,6 +825,8 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
+@@ -850,6 +852,8 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
  
      const int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
  
@@ -4480,7 +4480,7 @@ index 7e78d1ccc..412ed1a90 100644
      const ggml_tensor * cell_pos = dst->src[GGML_FA_EXT_SRC_KQ_DERIVED_CELL_POS];
      const ggml_tensor * tok_lo   = dst->src[GGML_FA_EXT_SRC_KQ_DERIVED_TOK_LO];
      const ggml_tensor * tok_hi   = dst->src[GGML_FA_EXT_SRC_KQ_DERIVED_TOK_HI];
-@@ -896,6 +900,45 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
+@@ -923,6 +927,45 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
  // rule and its RDNA4 GQA-stock refinement (both carry their measurements at the rule).
  // The RDNA band-WMMA cases are NOT a ncols2 value -- they choose a per-(head, geometry) instantiation
  // -- so they stay in the dispatch below, ahead of this call.
@@ -4526,7 +4526,7 @@ index 7e78d1ccc..412ed1a90 100644
  static constexpr int ggml_cuda_flash_attn_ext_mma_f16_ncols2_max(const int dkq) {
      switch (dkq) {
          case  40: return  1;
-@@ -926,7 +969,7 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
+@@ -953,7 +996,7 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
      // Edge cases like no mask, ALiBi, unpadded K/V, or misaligned addresses for large data transfers
      //     are put into the template specialization without GQA optimizations.
      // a mask with a head dimension is not shared by the Q heads of a K/V head, an indexed bias is read per Q head (grouping it is slower on RDNA3)
@@ -4535,7 +4535,7 @@ index 7e78d1ccc..412ed1a90 100644
      bool use_gqa_opt = ggml_cuda_flash_attn_ext_has_mask(dst) && (mask == nullptr || mask->ne[2] == 1) &&
          max_bias == 0.0f && K->ne[1] % FATTN_KQ_STRIDE == 0 &&
          !(ggml_flash_attn_ext_bias_is_indexed(dst) && GGML_CUDA_CC_IS_RDNA3(cc));
-@@ -953,14 +996,44 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
+@@ -980,14 +1023,44 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
      GGML_ASSERT(Q->ne[2] % K->ne[2] == 0);
      const int gqa_ratio = Q->ne[2] / K->ne[2];
  
@@ -4583,7 +4583,7 @@ index 7e78d1ccc..412ed1a90 100644
      static const bool rdna4_gqa_stock = [] {
          const char * e = getenv("GGML_CUDA_FA_RDNA4_GQA_STOCK");
          return e == nullptr || atoi(e) != 0;
-@@ -974,8 +1047,11 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
+@@ -1001,8 +1074,11 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
      // smallest power of two above the ratio, which is what the delivery's former chain of >4/>2/>1
      // tests computed.  Both are capped by head size (upstream 786da8594).
      const bool divide_group = cc == GGML_CUDA_CC_VOLTA ||
@@ -4596,7 +4596,7 @@ index 7e78d1ccc..412ed1a90 100644
          while (gqa_ratio % (2*ncols2) == 0 && ncols2 < ncols2_max) {
              ncols2 *= 2;
          }
-@@ -1000,7 +1076,6 @@ template <int DKQ, int DV, ggml_type type_K, ggml_type type_V>
+@@ -1027,7 +1103,6 @@ template <int DKQ, int DV, ggml_type type_K, ggml_type type_V>
  static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
      const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
  
@@ -4604,7 +4604,7 @@ index 7e78d1ccc..412ed1a90 100644
      if constexpr (DKQ == 128 && DV == 128) {
          // 128-dim heads (GGML_HIP_FA_BAND_WMMA_H128=0 turns them off): the 32-column block for every query width, two output tiles
          // for widths 5..8 (no 64-column band row for this head size yet).
-@@ -1037,7 +1112,14 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_con
+@@ -1064,7 +1139,14 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_con
          }
      }
  
@@ -4620,7 +4620,7 @@ index 7e78d1ccc..412ed1a90 100644
          case 8:
              if constexpr (DKQ == 64 || DKQ == 80 || DKQ == 128 || DKQ == 256 || DKQ == 512) {
                  ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 8, type_K, type_V>(ctx, dst);
-@@ -1219,7 +1301,12 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_head_size(ggml_backend_cuda_
+@@ -1246,7 +1328,12 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_head_size(ggml_backend_cuda_
  // F32 is not a native type -- the launcher stages it -- so it selects f16.
  #define FATTN_MMA_CASE(TK, TV)                                                                          \
      if constexpr (GGML_CUDA_FA_##TK##_##TV) {                                                           \
@@ -4633,7 +4633,7 @@ index 7e78d1ccc..412ed1a90 100644
  #define FATTN_MMA_PAIRS_ROW(TK) \
      FATTN_MMA_CASE(TK, F16)     \
      FATTN_MMA_CASE(TK, Q4_0)    \
-@@ -1482,9 +1569,6 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+@@ -1509,9 +1596,6 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
      memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
  
      // The effective batch size for the kernel can be increased by gqa_ratio.
@@ -4643,7 +4643,7 @@ index 7e78d1ccc..412ed1a90 100644
      // The kernel versions without this optimization are also used for ALiBi, if there is no mask, if the mask
      // has a head dimension, or if the KV cache is not padded,
      bool gqa_opt_applies = gqa_ratio >= 2 && ggml_cuda_flash_attn_ext_has_mask(dst) && (mask == nullptr || mask->ne[2] == 1) &&
-@@ -1579,10 +1663,6 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+@@ -1606,10 +1690,6 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
                  ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type)) {
              return BEST_FATTN_KERNEL_VEC;
          }
@@ -4654,7 +4654,7 @@ index 7e78d1ccc..412ed1a90 100644
          // tensor cores are only faster for sufficiently large matrices, from 64 columns, grouped Q heads count as columns
          // (upstream #33180: the indexed-bias MMA kernel exists for DKQ 64/128, grouped on Turing+/Volta; the delivery keeps its TILE fallback on AMD)
          if (volta_mma_available(cc) || turing_mma_available(cc)) {
-@@ -1618,8 +1698,6 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+@@ -1645,8 +1725,6 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
  
      // without a bias only the MMA and vec kernels read K/V through kv_rows
      if (kv_rows) {
@@ -4663,7 +4663,7 @@ index 7e78d1ccc..412ed1a90 100644
          // The rows form is a compacted per-mask-column cell list, which only the MMA kernel's tile
          // loader follows (flash_attn_ext_f16_load_tile_rows).  On AMD that kernel exists for MFMA
          // (CDNA) and WMMA (RDNA3/3.5/4), but every one of its AMD instances is compiled out unless
-@@ -1629,6 +1707,12 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+@@ -1656,6 +1734,12 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
          // launch an instance that would silently do nothing.
          const bool mma_rows = GGML_CUDA_CC_IS_NVIDIA(cc) ? turing_mma_available(cc) :
              (amd_mfma_available(cc) || amd_wmma_available(cc)) && gqa_opt_applies;
@@ -4676,7 +4676,7 @@ index 7e78d1ccc..412ed1a90 100644
              const bool vec_rows = n_kv % FATTN_KQ_STRIDE == 0 &&
                  (K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) && K->type != GGML_TYPE_F32 && V->type != GGML_TYPE_F32 &&
                  Q->ne[1] == 1 && logit_softcap == 0.0f &&
-@@ -1638,23 +1722,6 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+@@ -1665,23 +1749,6 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
                  return BEST_FATTN_KERNEL_VEC;
              }
          }
@@ -4700,7 +4700,7 @@ index 7e78d1ccc..412ed1a90 100644
          return mma_rows && mask && Q->ne[0] != 40 && Q->ne[0] != 72 ?
              BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_NONE;
      }
-@@ -1697,7 +1764,14 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+@@ -1724,7 +1791,14 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
          return BEST_FATTN_KERNEL_MMA_F16;
      }
  
@@ -4716,7 +4716,7 @@ index 7e78d1ccc..412ed1a90 100644
      int gqa_ratio_eff = 1;
      while (max_bias == 0.0f && (!mask || mask->ne[2] == 1) && gqa_ratio % (2*gqa_ratio_eff) == 0 && gqa_ratio_eff < ncols2_max) {
          gqa_ratio_eff *= 2;
-@@ -1707,10 +1781,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+@@ -1734,10 +1808,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
      const best_fattn_kernel tile_kernel = Q->ne[0] == 576 && gqa_ratio % 4 != 0 ? BEST_FATTN_KERNEL_NONE : BEST_FATTN_KERNEL_TILE;
  
      if (volta_mma_available(cc) && Q->ne[0] != 40 && Q->ne[0] != 72) {
@@ -4729,7 +4729,7 @@ index 7e78d1ccc..412ed1a90 100644
              return tile_kernel; // On Volta tensor cores are only faster for sufficiently large matrices.
          }
          return BEST_FATTN_KERNEL_MMA_F16;
-@@ -1722,6 +1796,9 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+@@ -1749,6 +1823,9 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
      }
  
  #ifdef GGML_USE_HIP
@@ -4739,18 +4739,26 @@ index 7e78d1ccc..412ed1a90 100644
      if (amd_wmma_available(cc) && GGML_CUDA_CC_IS_RDNA4(cc) &&
              ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(int(Q->ne[0]), int(V->ne[0]), 8, 8) &&
              ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 8, 8)) {
-@@ -1739,8 +1816,9 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+@@ -1766,8 +1843,17 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
          (!GGML_CUDA_CC_IS_RDNA(cc) || n_kv >= 8192);
      // GREEDY-PURITY invariant 1: the quantized-cache width test uses the decode width across the
      // whole decode/verify band, so the sparse-vs-dense arm is uniform there (prefill keeps its width).
 +    const int64_t n_q_band = Q->ne[1] <= 8 ? 1 : Q->ne[1];
++    // RDNA4, 2048 of 8K-245K cells, Q8_0 K/V, 8 heads: sparse never slower at 1 and 4 queries, 0.27 -> 0.05 ms at 245K.
++    // GGML_CUDA_FA_TILE_Q8_SPARSE=0 disables the whole Q8_0 decode/verify sparse-tile arm, including this threshold.
++    static const bool q8_tile_sparse = [] {
++        const char * e = getenv("GGML_CUDA_FA_TILE_Q8_SPARSE");
++        return e == nullptr || atoi(e) != 0;
++    }();
++    const int gqa_min = q8_tile_sparse && GGML_CUDA_CC_IS_RDNA4(cc) &&
++            K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0 && K->ne[3] == 1 ? 8 : 12;
      if (tile_kernel != BEST_FATTN_KERNEL_NONE &&
 -            gqa_opt_applies && gqa_ratio % 2 == 0 && (!quantized_kv || Q->ne[1] > 2 || (gqa_ratio >= 12 && fast_convert)) &&
-+            gqa_opt_applies && gqa_ratio % 2 == 0 && (!quantized_kv || n_q_band > 2 || (gqa_ratio >= 12 && fast_convert)) &&
++            gqa_opt_applies && gqa_ratio % 2 == 0 && (!quantized_kv || n_q_band > 2 || (gqa_ratio >= gqa_min && fast_convert)) &&
              ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, Q->ne[0], V->ne[0])) {
          return BEST_FATTN_KERNEL_TILE;
      }
-@@ -1748,23 +1826,42 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+@@ -1775,23 +1861,42 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
  
      // AMD MFMA needs a certain minimum batch size to outscale the tile kernel for large head sizes.
      if (amd_mfma_available(cc) && Q->ne[0] != 40 && Q->ne[0] != 72) {
@@ -4799,7 +4807,7 @@ index 7e78d1ccc..412ed1a90 100644
      static const bool wmma_256 = [] {
          const char * e = getenv("GGML_CUDA_FA_WMMA_256");
          return e == nullptr || std::atoi(e) != 0;
-@@ -1788,33 +1885,31 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+@@ -1815,33 +1920,31 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
      // Whole decode/verify band (n_q = 1 included) on WMMA with the folded GQA group, default on.
      // GGML_CUDA_FA_WMMA_256=0 / GGML_CUDA_FA_WMMA_MAX_HEAD stay the escape hatches, so they must
      // disable this exactly like the generic head>128 WMMA band below.
@@ -4846,7 +4854,7 @@ index 7e78d1ccc..412ed1a90 100644
              return BEST_FATTN_KERNEL_MMA_F16;
          }
      }
-@@ -1879,6 +1974,16 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
+@@ -1906,6 +2009,16 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
              // which stages BOTH operands through the classic conversion -- so the scratch is
              // reserved for both then.  ggml_cuda_fattn_type_pair_compiled is the same set the
              // dispatch's GGML_CUDA_FA_<T>_<T> guards test.
@@ -4863,7 +4871,7 @@ index 7e78d1ccc..412ed1a90 100644
          } break;
          case BEST_FATTN_KERNEL_MMA_F16: {
              // V4 / block 15: a q8_0 (dequantized) or bf16 (converted) K/V cache is read natively by
-@@ -1893,6 +1998,8 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
+@@ -1920,6 +2033,8 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
              // allocation: the sentinel clobber the 7581-case FLASH_ATTN_EXT matrix found on a mixed
              // f16-q8_0 pair at nb=35.
              const bool V_is_K_view = V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
@@ -4872,7 +4880,7 @@ index 7e78d1ccc..412ed1a90 100644
              need_f16_K = !(native_pair && ggml_cuda_fattn_kv_native_type(K) != FATTN_KV_NATIVE_NONE);
              need_f16_V = !(native_pair && (V_is_K_view ? ggml_cuda_fattn_kv_native_type(K)
                                                         : ggml_cuda_fattn_kv_native_type(V)) != FATTN_KV_NATIVE_NONE);
-@@ -1965,6 +2072,10 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+@@ -1992,6 +2107,10 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
          ggml_cuda_flash_attn_ext_prefill_rdna4(ctx, dst);
          return;
      }
@@ -4883,7 +4891,7 @@ index 7e78d1ccc..412ed1a90 100644
      const best_fattn_kernel probe_kernel = ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst);
      ggml_cuda_fa_stage_probe(dst, probe_kernel);
      switch (probe_kernel) {
-@@ -1992,6 +2103,47 @@ static bool ggml_cuda_fattn_mixed_pair_unservable(const ggml_tensor * K, const g
+@@ -2019,6 +2138,47 @@ static bool ggml_cuda_fattn_mixed_pair_unservable(const ggml_tensor * K, const g
      return K->type != V->type && !ggml_cuda_fattn_tile_kv_mixed_ok(K, V);
  }
  

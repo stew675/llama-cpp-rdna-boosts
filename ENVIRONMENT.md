@@ -1891,3 +1891,13 @@ under `GGML_SYCL_DNNL`.  The delivery is AMD/ROCm (HIP) specific and adds no SYC
 **upstream-owned and out of scope** here, not shipped or read by any HIP/ROCm path, and is catalogued by reference
 to upstream's `docs/backend/SYCL.md` and [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §74.  It is not a supported or
 delivery-tested configuration; setting it on a HIP build has no effect.
+
+## 75. (pointer) NemoChonk prefill tensor split, derived-mask indexer, top-k filter and Q8_0 prefill/sparse thresholds — kill switches, not end-user variables
+
+The PR #682 mechanisms added in `v20-96585a55b-r684` (`GGML_CUDA_TOP_K_FILTER`, `LLAMA_NC_TP_ATTN`,
+`LLAMA_NC_TP_INDEXER`, the extended `GGML_CUDA_FA_TILE_Q8_SPARSE` 8-head threshold and prefill
+`GGML_CUDA_LIGHTNING_INDEXER4_Q8`, and the `LLAMA_NC_TP_CENSUS` diagnostic) are kill switches and diagnostics,
+catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §75 (extended switches in §73).  No end-user option, tuning value or
+CLI flag was added; each is ON when unset and `0` restores the pre-r684 path (`exact` rows `r684-topk-filter`,
+`r684-sparse-list-bitmap`, `r684-derived-mask-tp-indexer`; `family-switch` rows `r684-nc-tp-attn`,
+`r684-q8-wmma-indexer-prefill`, `r684-q8-sparse-tile-gqa8`).

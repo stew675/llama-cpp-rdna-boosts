@@ -24,6 +24,20 @@ gamut; the **v1** record (curl + `/completion`) is preserved for history.
 > clean-apply build; depth-16384 3-GPU hybrid 38.71 t/s unpinned) and the
 > benchy depth-16384 protocol in `wip/HANDOFF.md`.
 
+## 2026-12-28 — PR #682 NemoChonk prefill: filtered top-k, derived-mask indexer slices, bitmap sparse lists, head split, Q8_0 WMMA prefill indexer, 8-head sparse tile (r684)
+
+**`WORKLOG.md` 261228.016** + [`2026-12-28-pr682-nemochonk-prefill.md`](2026-12-28-pr682-nemochonk-prefill.md) —
+contributor PR #682 (`@briansp2020`, `register`) folded into existing blocks `0000`/`0001`/`0004`/`0007`/`0012`/`0016`
+(no block added/renumbered): 0001 top-k filter exact (`GGML_CUDA_TOP_K_FILTER=0`, 0.000000 / 100.000 %, tkh
+637/637); 0002/0006 derived-mask prefill indexer + per-device token slices exact (`LLAMA_NEMOCHONK_DERIVED_MASK=0`,
+`LLAMA_NC_TP_INDEXER=0`, 0.000000 / 100.000 %); 0003 shared-memory bitmap sparse lists exact (fah 36/36 identical
+hashes); 0004/0005/0007 family switches — 8-head sparse tile (`GGML_CUDA_FA_TILE_Q8_SPARSE=0`, ctx3072 0.001019 /
+98.502 %, control 0.001592 / 97.329 %), query-head tensor split (`LLAMA_NC_TP_ATTN=0`, 0.001271 / 98.120 %,
+control 0.001236 / 98.120 %), prefill Q8_0 WMMA indexer (`GGML_CUDA_LIGHTNING_INDEXER4_Q8=0`, 0.001197 / 98.095 %,
+control 0.001337 / 97.851 %).  New `LLAMA_NC_TP_CENSUS` diagnostic (model-keyed attention split + per-shape derived
+prefill indexer line); PR's Nano 2x R9700 Q8_0 prefill 4162/3036/2238 -> 4842/4593/4323 t/s at 31K/130K/253K,
+decode 23.33 -> 21.84 ms/step, VRAM peak 32236 -> 30671 MiB; gate 93 `scripts/gate-nemochonk-prefill.sh` PASS.
+
 ## 2026-12-28 — PR #681 NemoChonk prefill top-k sparse window: 2049..4095-cell passes attended every cell (r683)
 
 **`WORKLOG.md` 261228.014** + [`2026-12-28-pr681-nemochonk-short-prefill.md`](2026-12-28-pr681-nemochonk-short-prefill.md) —

@@ -1,4 +1,4 @@
-From 4d706eacba8fb20c65a8d177adedd5bc8859e05f Mon Sep 17 00:00:00 2001
+From ed19cb9555fe4e8bab4e496a136719abbbf43ac7 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:44 -0600
 Subject: [PATCH 01/20] rdna-boosts: block 0001: CUDA backend scaffolding:
@@ -71,7 +71,7 @@ Still opt-in, default OFF (MOE_CPU_MISS_POOL unset/0).
  ggml/src/ggml-cpu/amx/amx.cpp                 |    4 +
  ggml/src/ggml-cpu/arch/x86/quants.c           |   82 +-
  ggml/src/ggml-cpu/ggml-cpu.c                  |   57 +
- ggml/src/ggml-cpu/ggml-cpu.cpp                |  224 +-
+ ggml/src/ggml-cpu/ggml-cpu.cpp                |  227 +-
  ggml/src/ggml-cpu/llamafile/sgemm.cpp         |    7 +-
  ggml/src/ggml-cpu/ops.cpp                     |  517 ++-
  ggml/src/ggml-cpu/ops.h                       |    4 +
@@ -167,7 +167,7 @@ Still opt-in, default OFF (MOE_CPU_MISS_POOL unset/0).
  tests/CMakeLists.txt                          |    3 +
  tests/test-moe-cpu-pool.cpp                   | 3842 +++++++++++++++++
  tools/server/server-context.cpp               |   14 +-
- 106 files changed, 20325 insertions(+), 169 deletions(-)
+ 106 files changed, 20328 insertions(+), 169 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/cpy-batch.cu
  create mode 100644 ggml/src/ggml-cuda/cpy-batch.cuh
  create mode 100644 ggml/src/ggml-cuda/fattn-qsa.cu
@@ -384,7 +384,7 @@ index 83bcb4c55..28b3f028e 100644
  }
  #endif
 diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
-index ccc88ee08..c2364e746 100644
+index c3b6c36fa..1ba7bdb41 100644
 --- a/ggml/src/ggml-backend-meta.cpp
 +++ b/ggml/src/ggml-backend-meta.cpp
 @@ -227,6 +227,27 @@ static bool ggml_backend_meta_device_supports_op(ggml_backend_dev_t dev, const g
@@ -465,7 +465,7 @@ index ccc88ee08..c2364e746 100644
  
  static size_t ggml_backend_meta_buffer_type_get_compute_chunk_bytes(ggml_backend_buffer_type_t buft) {
      // Same conservative aggregation as the margin above: the one meta allocation is split across the
-@@ -674,6 +711,8 @@ ggml_backend_buffer_type_t ggml_backend_meta_kv_region_buft(ggml_backend_dev_t m
+@@ -689,6 +726,8 @@ ggml_backend_buffer_type_t ggml_backend_meta_kv_region_buft(ggml_backend_dev_t m
          ggml_backend_dev_t simple_dev = ggml_backend_meta_dev_simple_dev(meta_dev, i);
          ggml_backend_buffer_type_t simple_buft = nullptr;
          if (cells == 0) {
@@ -1012,7 +1012,7 @@ index 2819e9cb5..b97395243 100644
                      {
                          GGML_ABORT("fatal error");
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
-index bd05bfbb8..d57663df2 100644
+index bd05bfbb8..4fae21f4b 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.cpp
 +++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
 @@ -7,7 +7,9 @@
@@ -1228,7 +1228,7 @@ index bd05bfbb8..d57663df2 100644
  };
  
  static ggml_guid_t ggml_backend_cpu_guid(void) {
-@@ -523,6 +708,16 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
+@@ -523,6 +708,19 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
                  }
              }
              return ggml_get_op_params_i32(op, 0) == 1 || op->src[3]->ne[0] == 1;
@@ -1242,10 +1242,13 @@ index bd05bfbb8..d57663df2 100644
 +            // graph builder's supports_op probe (qsa_derived_vis_supported) and the scheduler
 +            // keep it on a CUDA device, or the model takes the dense masked path instead.
 +            return op->src[5] == nullptr;
++        case GGML_OP_LIGHTNING_INDEXER:
++            // the packed mask only, not the cell positions and visible ranges that can replace it
++            return op->src[3] != nullptr;
          case GGML_OP_ADD:
          case GGML_OP_SUB:
          case GGML_OP_MUL:
-@@ -609,6 +804,33 @@ static const struct ggml_backend_device_i ggml_backend_cpu_device_i = {
+@@ -609,6 +807,33 @@ static const struct ggml_backend_device_i ggml_backend_cpu_device_i = {
      /* .event_new            = */ NULL,
      /* .event_free           = */ NULL,
      /* .event_synchronize    = */ NULL,

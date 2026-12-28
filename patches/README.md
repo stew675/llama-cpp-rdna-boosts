@@ -53,6 +53,41 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261228.016 amendment (r684, contributor PR #682, register @briansp2020): NemoChonk prefill top-k filter, derived-mask indexer + token slices, bitmap sparse lists, query-head tensor split, Q8_0 prefill WMMA indexer and 8-head sparse-tile threshold (`0000` + `0001` + `0004` + `0007` + `0012` + `0016`)
+
+**What it carries.**  Seven patches from PR #682 folded into existing layer blocks (no block added, renumbered or
+retired; no new CLI option or default):
+
+* **Block `0007`** (`ggml/src/ggml-cuda/top-k.cu`): `top_k_filter_sample_rank`/`top_k_filter_cuda` — for long rows
+  (>= 16384 columns, `GGML_CUDA_TOP_K_FILTER=0` off) sample 4096 columns for a threshold, read each row once to
+  gather candidates above it (cap 8192), select exactly among them, and fall back to the 5-pass radix selector when
+  the sample is too high or too low.  Exact (`r684-topk-filter`, 0.000000 / 100.000 %, ctx 16384 q8_0).
+* **Block `0000`** (`ggml/include/ggml-ext.h`, `ggml/src/ggml.c`, `ggml/src/ggml-backend-meta.cpp`): the derived-mask
+  op-param API and the `TOKEN_SCATTER` split state for per-token indexer slices.  **Block `0001`**
+  (`ggml/src/ggml-cpu/ggml-cpu.cpp`): the CPU derived-mask path.  **Block `0004`** (`fattn-common.cuh`, `fattn.cu`):
+  the sparse-list build from the cell positions/visible ranges, with the shared-memory bitmap up to 262144 cells (40
+  KiB; deeper contexts use a pool-scratch byte plane), preserving the dense/1A accumulation order (exact; `fah`
+  sparse-lists harness 36/36 identical hashes).
+* **Block `0012`** (`fattn.cu` STEP 1B comment, `lightning-indexer.cu`, `llama-kv-region.cpp`, `llama-model.cpp`,
+  `src/models/nemochonk.cpp`): the dense derived-mask prefill indexer + per-device <= 512-token slices
+  (`LLAMA_NC_TP_INDEXER=0` = every device scores all tokens; exact, ctx 8192 and ctx 2048 0.000000 / 100.000 % vs
+  `LLAMA_NEMOCHONK_DERIVED_MASK=0`/`LLAMA_NC_TP_INDEXER=0`), the Q8_0 WMMA indexer in prefill where the dense
+  derived-mask indexer scores in slices (`GGML_CUDA_LIGHTNING_INDEXER4_Q8=0`, family-switch 0.001197 / 98.095 %),
+  the query-head tensor-split attention (`llama_nc_attn_split`, `LLAMA_NC_TP_ATTN=0`, mirrors K/V and their caches,
+  splits 16 query heads in groups of 8; family-switch 0.001271 / 98.120 %), the model-keyed `LLAMA_NC_TP_CENSUS`
+  attention diagnostic and per-shape derived prefill indexer census, and the `llama-kv-region.cpp` window warning
+  naming NemoChonk with `LLAMA_NC_TP_ATTN`.
+* **Block `0016`** (`ggml/src/ggml-cuda/fattn.cu`): the RDNA4 Q8_0 sparse-tile `gqa_min` lowered from 12 to 8 when
+  `K->ne[3] == 1`, gated on `GGML_CUDA_FA_TILE_Q8_SPARSE` (`=0` restores both the pre-r680 route and the pre-r684
+  12-head threshold).  Family-switch 0.001019 / 98.502 % at ctx 3072 q8_0 (`-ub 8` vs control `-ub 4`).
+* **Numeric / gates / records.**  Six rows in `scripts/numeric-defaults.tsv` (three exact — `r684-topk-filter`,
+  `r684-sparse-list-bitmap`, `r684-derived-mask-tp-indexer` — three family-switch — `r684-nc-tp-attn`,
+  `r684-q8-wmma-indexer-prefill`, `r684-q8-sparse-tile-gqa8`), `GREEDY-PURITY.md` §140, `DIAGNOSTIC.md` /
+  `ENVIRONMENT.md` §75 (extended §73), `INVARIANTS.md` r684, new gate 93 `scripts/gate-nemochonk-prefill.sh`,
+  `CONTRIBUTORS.md` PR #682, `benchmarks/2026-12-28-pr682-nemochonk-prefill.md`, archive
+  `archive/work/pr-682-nemochonk-prefill-r680/` with `RESOLUTION.md`; release-tree validation in `WORKLOG.md`
+  261228.016/017.
+
 ### 261228.014 amendment (r683, contributor PR #681, register @briansp2020): the NemoChonk prefill top-k list is handed to FLASH_ATTN_EXT only where a kernel reads it (`0012`)
 
 **What it carries.**  `llm_graph_context::build_attn` (`src/llama-graph.cpp`, block `0012`) took the direct

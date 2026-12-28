@@ -1,3 +1,15 @@
+> **ARCHIVED (2026-12-28, r684): PR #682 NemoChonk prefill series landed in blocks `0000` + `0001` + `0004` + `0007` + `0012` + `0016`** --
+> contributor PR #682 (`@briansp2020` `register`) was merged into `main` (`d3f5a02b`) for the formal merged-PR
+> acknowledgement, then its seven patches were folded into existing layer blocks (no block added/renumbered) in
+> `v20-96585a55b-r684` (tree `f4c5770791f208be505f9009efb1f0f67ad87397`, derived tip `dc4e2bfc4`): top-k filter
+> (`0007`), derived-mask prefill indexer + per-device token slices (`0000`/`0001`/`0004`/`0012`), bitmap sparse lists
+> (`0004`), 8-head sparse-tile threshold gated on `GGML_CUDA_FA_TILE_Q8_SPARSE` (`0016`), query-head tensor split and
+> prefill Q8_0 WMMA indexer (`0012`), plus the `LLAMA_NC_TP_CENSUS` diagnostic and `llama-kv-region.cpp` warning text.
+> The submission dir moved whole here (no stub) to `archive/work/pr-682-nemochonk-prefill-r680/` with
+> `RESOLUTION.md`; record `WORKLOG.md` 261228.016/017, `INVARIANTS.md` r684, `GREEDY-PURITY.md` §140,
+> `patches/README.md` 261228.016, `CONTRIBUTORS.md` PR #682, `DIAGNOSTIC.md`/`ENVIRONMENT.md` §75, gate 93
+> `scripts/gate-nemochonk-prefill.sh`, `benchmarks/2026-12-28-pr682-nemochonk-prefill.md`.
+
 > **ARCHIVED (2026-12-28, r680): PR #679 RDNA4 4-head lightning-indexer fast kernels and Q8_0 KV/indexer decode paths landed in blocks `0000` + `0012`** --
 > contributor PR #679 (`@briansp2020` `register`) was merged into `main` (`6112f8f5`) for the formal merged-PR
 > acknowledgement, then folded into existing blocks `0000` (FA sparse tile loader + op matrix) and `0012` (RDNA4
