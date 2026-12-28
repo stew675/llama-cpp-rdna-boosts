@@ -138,6 +138,21 @@ numbers and commands are in §7 of [`MEASUREMENTS.md`](MEASUREMENTS.md).  Campai
 [`patches/`](patches/) and the fresh-session continuation prompt is
 [`NEXT-SESSION-PROMPT.md`](NEXT-SESSION-PROMPT.md).
 
+### 2.4.1 Campaign-branch progress (2026-12-28, third unit, `~/llama.cpp` `337738db3`)
+
+Extended the three remaining F32-only GDN decode fusions to BF16 activation streams (`mmvf.cu`, `mmvq.cu`,
+`norm.cu`, `unary.cu`, `ggml-cuda-try-fuse.cu`): the q/k l2-norm RMS_NORM+SCALE pair (`rms_norm_scale_pair_typed` /
+`rms_norm_scale_typed`, with the BF16 norm-output rounding before the scale, matching the two-kernel chain), the merged
+`ssm_beta_alpha` gate/beta projection (`ggml_cuda_gate_beta_merged_try_fuse` now takes a BF16 activation `y` for BF16
+weights through the existing `mul_mat_vec_f` gate_beta kernel, using `T_y = BF16`), and the GDN output norm-gate
+(`ggml_cuda_gdn_norm_gate_bf16_try_fuse` handles the BF16 gate-first node order produced by `llm_graph_bf16_first`,
+skipping the UNARY/norm/MUL and launching `unary_gated_q8_1_norm_bf16_kernel`, which reproduces the BF16 rounding of
+the sigmoid and the gated product before Q8_1).  All three reproduce their unfused BF16 chains bit-for-bit; BF16 greedy
+text is unchanged.  On Qwen4-35B-A3B Q4_K_M `llama-bench` BF16 tg32 moved 77.59 -> 90.87 t/s (F32 96.61; ~6 % behind
+F32), pp512 essentially unchanged (3105.7 vs 3097.6 t/s), and the short-prompt kernel profile fell 18,324 -> 15,774
+launches.  Numbers and checks are in §8 of [`MEASUREMENTS.md`](MEASUREMENTS.md); backup patch is
+`patches/0003-*.patch`.
+
 ### 2.5 Profile evidence (Qwen4-35B-A3B GSQ-RCO-IQ3_S)
 
 Server on the `runme` recipe (Q8_0 KV, 262144 context, `--spec-type draft-mtp --spec-draft-n-max 2`,

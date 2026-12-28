@@ -318,3 +318,67 @@ Next steps for the campaign:
 3. MMQ/MMQ-few dense/routed fusion stand-downs under BF16, MoE down/MWR fold, then the full campaign gates
    (`test-backend-ops`, `gate-prefill-logits.sh --candidate-env LLAMA_ARG_ACT_TYPE=bf16`, MTP four-axis/server
    runme, cross-arch gfx1100/gfx1151).
+
+
+---
+
+## 8. Session checkpoint 2026-12-28, third unit (campaign branch `bf16-act-perf` commit `337738db3`)
+
+Base remains `dc4e2bfc4` (r684, tree `f4c5770791f208be505f9009efb1f0f67ad87397`); `337738db3` is local-only in
+`~/llama.cpp` (never pushed; delivery `patches/`, `release.json` and block structure untouched).  Backup patch
+`wip/bf16-activation-perf/patches/0003-bf16-act-perf-BF16-GDN-decode-fusions-q-k-l2-norm-pa.patch` restores it on top
+of 0001/0002 (verified: tree `6774ddfe932e1b59eb35e00afff3e44ab165e06d`).
+
+Landed in this unit (all three are bit-identical to the unfused BF16 chain they replace):
+* **BF16 GDN q/k l2-norm pair** (`norm.cu`, `ggml-cuda-try-fuse.cu`): `rms_norm_scale_pair_typed<T>` and
+  `rms_norm_scale_typed<T>` with BF16 dispatch.  For BF16 the RMS_NORM output is rounded to BF16 before the SCALE,
+  matching the separate `rms_norm_f32<bf16>` + `scale_f32<bf16>` chain (the F32 path keeps its existing launch).
+  The `RMS_NORM + SCALE` can_fuse rule and the pair matcher accept BF16 streams of matching type.  This removes the
+  720 `rms_norm_f32<bf16,32,4,false,false,false>` launches and 720 of the 800 `scale_f32<bf16>` launches (replaced by
+  360 `rms_norm_scale_pair_typed<256,bf16>`).
+* **BF16 merged gate/beta projection** (`mmvf.cu`, `mmvq.cu`): `ggml_cuda_gate_beta_merged_try_fuse` accepts a BF16
+  `y` activation on BF16 `ssm_beta_alpha` weights (`T_y = nv_bfloat16` in `mul_mat_vec_f`'s `gate_beta` instance; the
+  kernel's BF16 dot loop and `mmvf_op_sigmoid` / `softplus*ssm_a` epilogue match the plain BF16 matmul + alpha/beta
+  chain bits).  The `gdn_conv_gate_beta` defer path stays F32-only (the delivery conv kernel is F32).  The
+  `GGML_CUDA_FUSE_GATE_BETA_MERGED=0` kill switch under BF16 also re-enables upstream's GDN prologue gather on
+  qwen4exp (whose vec-grouped BF16 norm is not the unfused scalar chain), so A/B the BF16 kernel with a BF16-only
+  switch, not that structural one.
+* **BF16 GDN output norm-gate** (`unary.cu`, `ggml-cuda-try-fuse.cu`): `ggml_cuda_gdn_norm_gate_bf16_try_fuse` matches
+  the BF16 gate-first order (`UNARY(gate)` ... `RMS_NORM -> MUL(w) -> MUL(gate, norm) -> [RESHAPE] -> MUL_MAT`) that
+  `llm_graph_bf16_first` produces, skips the UNARY/norm/MUL nodes and launches
+  `unary_gated_q8_1_norm_bf16_kernel`.  The kernel computes the F32 GDN-output norm (`scale * x * w`), rounds
+  `op(z)` to BF16, multiplies and rounds the product to BF16, then writes the Q8_1 rows (the same warp/block layout as
+  the F32 norm-gate kernel).  `ggml_cuda_should_fuse_mul_q8_1` now accepts the BF16/F32 mixed MUL pattern the norm
+  gate uses (the same-type F32 path is unchanged).  The upstream GDN finisher (`gdn_ng_arm`) remains F32-only, so the
+  fused gate kernel runs in its place.
+
+Measured on gfx1201 (1x R9700, `-ngl 99`, Qwen4-35B-A3B Q4_K_M `llama-bench -p 512 -n 32 -r 2 -at f32,bf16`):
+
+| arm | pp512 t/s | tg32 t/s |
+|---|---:|---:|
+| F32 default | 3914.40 ± 57.66 | 96.61 ± 1.65 |
+| BF16 before this unit (`5a354f4a3` build) | 3097.6 ± 2.8 | 77.59 ± 2.87 |
+| BF16 after this unit (`337738db3`) | 3105.65 ± 46.57 | **90.87 ± 0.06** |
+
+BF16 tg32 is +17.1 % over the unit-start value and ~6 % below F32; prefill is ~79 % of F32 (unchanged by these
+decode-band fusions).  Kernel profile (`rocprofv3 --kernel-trace`, Qwen4 Q4_K_M, 5-token prompt + 8 generated tokens,
+same flags as §3): BF16 total **15,774 launches / 194.3 ms** vs **18,324 / 193.6 ms** before this unit (F32 reference
+12,277 / 194.0 ms).  Fired counts: `rms_norm_scale_pair_typed<256,bf16>` 360, `unary_gated_q8_1_norm_bf16_kernel` 300,
+`mul_mat_vec_f<bf16,...,gate_beta=true>` 210 (the remaining gate/beta evaluation width takes the prefill path),
+`quantize_q8_1<bf16>` 1065 -> 765, `unary_op_kernel_strided<sigmoid,bf16>` 480 -> 320, `k_bin_bcast<mul,bf16,float,bf16>`
+480 -> 180.  Remaining BF16 surpluses: `quantize_q8_1<bf16>` 765, `cpy_scalar_contiguous<bf16,float>` 600 (F32 router
+weight casts), `mul_mat_vec_q_ksplit` 587+283+280+202+140+81..., `mul_mat_q` 518, `quantize_mmq_q8_1<bf16>` 514,
+`k_bin_bcast<add,bf16>` 468, `hc_mix_combine_rms_gamma<bf16>` 468, and the attention output gate
+(`unary_op_kernel_strided<sigmoid,bf16>` + mixed MUL + wo quantize).
+
+Correctness / census checks (all on gfx1201, no GPU faults):
+* BF16 Qwen4 Q4_K_M seed-42 greedy text: short prompt (`The capital of France is`, n=16, no `-lv`) =
+  `86 chars sha=c5df6febf0a7` (unchanged from the pre-unit baseline); long prompt (`The quick brown fox jumps over
+  the lazy dog`, n=12) = `64 chars sha=8410e4da2a58`, and identical with `GGML_CUDA_FUSE_GDN_NORM_GATE=0` (norm-gate
+  bit-identity) and with a BF16-only gate-beta switch (both fusions reproduce the unfused chain bits).
+* Default F32 coherence Qwen3.5-4B Q8_0 n24 seed 42 (`-sm layer`, 1 GPU): `111 chars sha=7e6229b260f6`, unchanged.
+
+Next decode-band targets: the qwen4exp attention output gate (mixed BF16/F32 `sigmoid -> mul -> Q8_1` fusion), the
+remaining `quantize_q8_1`/`quantize_mmq_q8_1` producer gaps, and the 600 BF16->F32 casts for F32 router weights
+(MMVF F32 weight + BF16 src1 direct, with a backend capability gate).  Prefill still needs the dense MMB exact BF16
+in/out and MMQ dense GLU/pair fusions.

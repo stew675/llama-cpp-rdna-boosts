@@ -16,6 +16,21 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261228.022 (r684, campaign) -- bf16-activation-perf: BF16 GDN decode fusions on campaign branch (`337738db3`)
+
+Extended three F32-only GDN decode fusions to BF16 streams on the local `~/llama.cpp` `bf16-act-perf` branch (never
+pushed; delivery `patches/`, `release.json` and block structure untouched): the q/k l2-norm RMS_NORM+SCALE pair
+(`rms_norm_scale_pair_typed`/`_typed` with BF16 intermediate rounding), the merged `ssm_beta_alpha` gate/beta
+projection (`ggml_cuda_gate_beta_merged_try_fuse` on BF16 activations via `mul_mat_vec_f`'s `T_y=BF16` gate_beta
+instance), and the GDN output norm-gate (gate-first BF16 node order, `unary_gated_q8_1_norm_bf16_kernel`, BF16
+rounding before Q8_1).  All three reproduce the unfused BF16 chains bit-for-bit: Qwen4 Q4_K_M BF16 greedy hashes
+unchanged (`c5df6febf0a7` short, `8410e4da2a58` long with norm-gate kill-switch identical), F32 coherence
+`7e6229b260f6` unchanged.  Qwen4 Q4_K_M `llama-bench -p 512 -n 32 -r 2 -at f32,bf16`: BF16 tg32 77.59 -> 90.87 t/s
+(F32 96.61), pp512 3105.7 vs F32 3914.4 (unchanged by decode fusions); short-prompt kernel profile 18,324 -> 15,774
+launches.  Backup patch `wip/bf16-activation-perf/patches/0003-*.patch`; records in
+`wip/bf16-activation-perf/{MEASUREMENTS,README,NEXT-SESSION-PROMPT}.md`.  Earlier campaign checkpoints: `261228.019`
+(unit 1), `261228.020` (unit 2), `261228.021` (backup/handoff).
+
 ## 261228.021 (r684, campaign) -- bf16-activation-perf: campaign patch backup + fresh-session handoff prompt
 
 Backed up the local `~/llama.cpp` `bf16-act-perf` campaign branch as `wip/bf16-activation-perf/patches/`
