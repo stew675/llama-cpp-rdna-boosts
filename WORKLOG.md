@@ -16,6 +16,33 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261227.034 (r674) -- release actions: release v20-9c6a37dab-r674 tagged/pushed, fork rdna-boosts refreshed, cross-arch applied/built/coherence green; container publish owed
+
+**Release actions.**  Integration commit `66db9d364d08fc5006a0f4f8650b8b6672ffce84` on `main` tagged annotated
+**`v20-9c6a37dab-r674`** (tag object `17b7af8ce48e74e3a16c0248e4006597eaceead8`) and pushed to `origin main` + tag
+(`git ls-remote origin refs/heads/main refs/tags/v20-9c6a37dab-r674` -> `66db9d36` / `17b7af8c`).
+`scripts/fork-refresh.sh --push --yes`: strict 21/21 apply at base `9c6a37dab`, tree
+`3a418d240bc807831cc34eeebfbc3a6ee7e140e4` match, applied tip `6a7539b8c` == `release.json.tip`;
+force-with-lease push to `git@github.com:stew675/llama.cpp.git` (`rdna-boosts` `76b7e08ef -> 6a7539b8c`);
+`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` confirms
+`6a7539b8c2e4f0ec6b6baa3efd84e0bd7c317f22`.  `~/llama.cpp` left on branch `rdna-boosts` at `6a7539b8c` with
+`build-rocm` built at the same tree.  Remote gfx1100 (`fingon`) and gfx1151 (`halo`) pulled `origin/main`
+`66db9d36`, applied the same tree via strict 21/21 apply (tip `6a7539b8c`), whole-set builds rc 0, and
+coherence matched (gfx1100 9B `116 chars sha=0fcee4c7c9cb`; gfx1151 4B `111 chars sha=7e6229b260f6`, 9B
+`116 chars sha=0fcee4c7c9cb`).  Gate 92 `scripts/gate-glimmer-norms.sh` also **PASS** on gfx1100 (`fingon`;
+103 chains, KLD 0.000000 / 100.000 % at ub1+ub8, width probe identical hashes, GPU journal clean; neutral
+section skipped there because the default 4B file is absent).  Gate evidence recorded for tree
+`3a418d24` (`validate-set`, `gate-glimmer-norms`, `gate-prefill-logits`, `gate-lora-fusion`,
+`gate-fusion-alias-copy`, `gate-norm-rows-alias`, `gate-gemma4-decode-fusions`, `check-gen-docs`,
+`check-credit`, `check-shlib-symbols`, `check-offline-tests`, `coherence`).
+
+**Containers (owed).**  `scripts/build-containers.sh --verify-only` immediately after the tag reported
+`3 missing, 0 stale, 0 module-coverage, 0 unverifiable, 3/6 present` for `v20-9c6a37dab-r674` (present
+`full-rocm-10.2`, `full-rocm-10.2-9c6a37dab`, `rocm-10.2`, `latest` at old digest `e4efcc74ae9a`; missing
+`full-rocm-10.2-v20-9c6a37dab-r674`, `rocm-10.2-v20-9c6a37dab-r674` and module coverage of the release-tagged
+full image); the off-host `radiance` worker (`scripts/container-watch.sh`) builds and pushes them from the tag.
+Re-run `--verify-only` after the worker reports.
+
 ## 261227.033 (r674, contributor PR #674, co-author @briansp2020) -- Muse Glimmer sandwich norms fused into one launch (`0011`); release `v20-9c6a37dab-r674` prepared
 
 **Submission.**  GitHub PR #674 (`@briansp2020`, co-author via the block's existing `Co-authored-by: bsp2020`)
