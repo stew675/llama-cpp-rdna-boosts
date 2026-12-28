@@ -16,6 +16,40 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261228.006 (r679) -- release actions: `v20-96585a55b-r679` tagged/pushed, fork `rdna-boosts` refreshed; container publish owed
+
+**Release state.**  Integration commit `1f06d0eb058be470b907a260dc00c9b3aff5694a` on `main` tagged annotated
+**`v20-96585a55b-r679`** (tag object `64ec8624ab74ff4899525926a8d27b8f5e9ae8b5`) and pushed to `origin main` + tag
+(`git ls-remote origin refs/heads/main refs/tags/v20-96585a55b-r679` -> `1f06d0eb` / `64ec8624`).  The tag sits on
+the integration commit; this post-release records commit follows it on `main`.  `release.json` = `v20-96585a55b-r679`
+(base `96585a55b`, base_tree `df62369cce6e7bd3ca402a48988487746f25455c`, tree
+`4fbec3d1b25622abccd002c1efd741ed3096a3dc`, tip `f58c12792`, 20 official + 0300 = 21 default blocks, 0 optional).
+
+**Personal fork.**  `scripts/fork-refresh.sh --build --gates --push --yes`: strict 21/21 apply at `96585a55b`;
+applied tree `4fbec3d1b25622abccd002c1efd741ed3096a3dc` == `release.json.tree`; applied tip `f58c12792` ==
+`release.json.tip`; whole-set `all` build rc 0; `check-shlib-symbols.sh` 16/16; coherence Qwen3.5-4B Q8_0
+`111 chars sha=7e6229b260f6`; canonical `gate-prefill-logits.sh` PASS (**mean KLD 0.000017** / same-top-p
+**99.922 %**, limits 0.005 / 98.0 %, base recorded on ROCm 10.2.0-gfx120X); force-with-lease push to
+`git@github.com:stew675/llama.cpp.git` `rdna-boosts` (`cc27ff39a -> f58c12792`, personal fork only);
+`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` confirms
+`f58c12792bd08462b6f0a8717a24fbf8e0b35e0d`.  `~/llama.cpp` left on branch `rdna-boosts` at `f58c12792` (tree
+`4fbec3d1b25622abccd002c1efd741ed3096a3dc`).
+
+**Release validation.**  `scripts/validate-set.sh` PASS on the recut set (strict 21/21 fresh-tarball apply, tree
+`4fbec3d1b25622abccd002c1efd741ed3096a3dc`, whitespace OK, closure 17 within ratchet 32, syntax 73 within 76,
+rung 0 unexplained/moved/new, hub churn 0, credit 66 handles / 259 rows / 0 debt, numeric 68 rows); whole-set
+`all` build rc 0 on gfx1201; Qwen4-35B-A3B GSQ-RCO-IQ3_S `runme` server started and served both default F32 and
+`--act-type bf16` arms with identical short and 4000-token greedy output, BF16 logged `act_type = bf16` for target
+and MTP draft contexts with 0 declines and draft acceptance present, no abort/assert/error lines.
+
+**Containers (owed).**  `scripts/build-containers.sh --verify-only` immediately after the tag reported
+`3 missing, 0 stale, 0 module-coverage, 0 unverifiable, 3/6 present` for `v20-96585a55b-r679` (present
+`full-rocm-10.2`, `full-rocm-10.2-96585a55b`, `rocm-10.2`, `latest` at old digest `0ab91becc3cf`; missing
+`full-rocm-10.2-v20-96585a55b-r679`, `rocm-10.2-v20-96585a55b-r679` and module coverage of the release-tagged full
+image).  The off-host `radiance` worker saw the new tag at `07:03:05` and aborted the `v20-96585a55b-r678` build it
+had started at `07:00:02` as superseded by `v20-96585a55b-r679` (not counted a failure); the `v20-96585a55b-r679`
+image build/push is owed and `--verify-only` must be re-run after the worker reports it pushed.
+
 ## 261228.005 (r679) -- Qwen4 `--act-type bf16` startup assertion and MTP BF16 decline fixed (`0012`); release `v20-96585a55b-r679` prepared
 
 **Finding and fix.**  The maintainer's Qwen4-35B-A3B GSQ-RCO-IQ3_S `runme` (`--act-type bf16`) aborted during
