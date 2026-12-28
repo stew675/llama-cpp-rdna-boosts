@@ -1,0 +1,65 @@
+From f71c9310860b622c063f45d3dbae68ef0c0a40f5 Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Mon, 28 Dec 2026 09:24:03 +0000
+Subject: [PATCH] nemochonk: dense top-k mask where no kernel reads the top-k
+ list
+
+In prefill the graph hands the top-k list to FLASH_ATTN_EXT without a top-k mask.  On HIP only the RDNA4 sparse kernel
+reads that list, and it starts at 4096 cells.  Any other kernel attends to every visible cell instead of the 2048 picked
+ones, without an error.  That is the case for batches at 2304-3840 cells, which every longer prompt passes through, and
+(from the code) at every depth on other GPUs.  Those take the dense top-k mask now.
+
+3584-token prompts against the dense mask (LLAMA_NEMOCHONK_SPARSE_ATTN=0): mean KLD 0.001356 -> 0.000000, same top token
+98.39 -> 99.98 %.
+---
+ src/llama-graph.cpp | 20 +++++++++++++++++++-
+ 1 file changed, 19 insertions(+), 1 deletion(-)
+
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 59d3913b78..b6c348805a 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -4017,6 +4017,19 @@ static bool llama_nemochonk_decode_sparse_enabled() {
+     return v;
+ }
+ 
++// every device of the layer is RDNA4 (llama_hint_device_rdna4: any of them)
++static bool llama_dev_all_rdna4(ggml_backend_dev_t dev) {
++    if (dev == nullptr || !ggml_backend_dev_is_meta(dev)) {
++        return llama_hint_device_rdna4(dev);
++    }
++    for (size_t i = 0; i < ggml_backend_meta_dev_n_devs(dev); ++i) {
++        if (!llama_hint_device_rdna4(ggml_backend_meta_dev_simple_dev(dev, i))) {
++            return false;
++        }
++    }
++    return true;
++}
++
+ // Q8_0 K/V has a sparse tile kernel on RDNA4 only (GGML_CUDA_FA_TILE_Q8_SPARSE=0: off, the row list form instead)
+ static bool llama_nemochonk_tile_q8_sparse(const llama_model & model, int il) {
+     static const bool enabled = [] {
+@@ -4126,6 +4139,11 @@ ggml_tensor * llm_graph_context::build_attn(
+                     n_tokens / k->ne[3] <= 8 &&
+                     ((k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16) ||
+                      (k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0 && llama_nemochonk_tile_q8_sparse(model, il)));
++            // the only HIP kernel that reads the top-k list itself: RDNA4, head size 256, 8 query heads at a time, from 4096
++            // cells and twice the list (ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse).  Any other one would attend to
++            // every visible cell, so those cases take the dense top-k mask.
++            const bool direct_sparse = cparams.flash_attn && cparams.offload_kqv && k->ne[2] >= std::max<int64_t>(4096, 2*n_top) &&
++                    q_cur->ne[0] == 256 && v_cur->ne[0] == 256 && q_cur->ne[1] % (8*k->ne[1]) == 0 && llama_dev_all_rdna4(model.dev_layer(il));
+             const bool gather_host_kv =
+                 cparams.flash_attn && !cparams.kv_offload_dir.empty() &&
+                 ggml_backend_sched_get_n_backends(sched) > 1 &&
+@@ -4150,7 +4168,7 @@ ggml_tensor * llm_graph_context::build_attn(
+                 ggml_build_forward_expand(gf, kv_rows);
+                 ggml_build_forward_expand(gf, mask);
+             } else if (llama_nemochonk_sparse_topk_mode() == 3 && mask && mask->ne[3] == 1 && mask->ne[1] == n_tokens &&
+-                    n_tokens > 8) {
++                    n_tokens > 8 && direct_sparse) {
+                 // WIP STEP 1B direct: no dense top-k mask.  Keep the base kq mask as the shape oracle
+                 // and hand top_k to the backend, which builds the sparse union + membership itself.
+                 // The decode/verify band (n_tokens <= 8) has no sparse kernel for the quantized KV
+-- 
+2.53.0
+
