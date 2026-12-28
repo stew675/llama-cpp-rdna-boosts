@@ -1,3 +1,13 @@
+> **ARCHIVED (2026-12-28, r678): PR #678 RDNA3_0 Q4_K `x2_half` floor lowered at 8 columns only -- landed in block `0007`** --
+> contributor PR #678 (`@briansp2020` `register`) was merged into `main` (`6bc88737`) for the formal merged-PR
+> acknowledgement, then folded into existing block `0007` (`mmvq_use_x2_half`, `ggml/src/ggml-cuda/mmvq.cu`) in
+> `v20-96585a55b-r678` (tree `143be6d643b8bca6df0fe7140f0cb9b96f9e9de5`, derived tip `cc27ff39a`): the 27M-weight
+> floor applies at 8 columns only, while 7 columns keep the 48M floor (the 7-token 8192x5120 shape regressed
+> +4.4..6 % when both widths moved).  The submission dir is preserved (no stub) under
+> `archive/work/pr-678-q4k-x2half-27m-r674/` with `RESOLUTION.md`; record `WORKLOG.md` 261228.003,
+> `INVARIANTS.md` r678, `patches/README.md` 261228.003, `CONTRIBUTORS.md` PR #678,
+> `benchmarks/2026-12-28-pr678-q4k-x2half-27m.md`.
+
 > **ARCHIVED (2026-12-27): `nemochonk-prefill/` closed and moved to
 > [`../archive/work/nemochonk-prefill/`](../archive/work/nemochonk-prefill/README.md)** -- the NemoChonk prefill +
 > decode campaign (opened 2026-12-25).  Promoted and released: the prefill subset in `v20-9c6a37dab-r656`

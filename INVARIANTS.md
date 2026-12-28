@@ -8736,3 +8736,30 @@ Record: `WORKLOG.md` 261227.009; `benchmarks/2026-12-27-mixed-ar-q8-wire.md`;
 1. **HOP-4 (`fd36a77cf..96585a55b`, 6 SYCL/OpenCL/GDN commits) carried with `preserve.py` PASS (LOST 0, FA 7742).**  `rebase-261227/up` is `96585a55b`; final set chain re-cut on pristine `96585a55b` from the carry tree (`base_tree df62369cce6e7bd3ca402a48988487746f25455c`), set tip `a02ef6e47`, tree `83bb8dc837e473ca18a4c1e861b620f4b2fc17fc` == carry tree; 21 default blocks (20 official + 0300, 0 optional) and block structure unchanged; `release.json` derived `v20-96585a55b-r677`, derived tip `b72faa48b`.  (r677)
 2. **The upstream HOP-4 GDN test cases pass positional arguments against upstream's `test_gated_delta_net` constructor, but the delivery constructor inserts `K` (snapshot slots) after `kda`.**  Auto-merge left upstream's new long-prompt cases with `K=0` (and `correlated=true` landing on `K`), which aborts the CPU op (`GGML_ASSERT(K >= 1)`); `test-backend-ops-groups` failed.  Block `0000` now maps the two cases explicitly to the delivery signature with `K=1` and the intended `correlated`/flags/`g_min` values; `test-backend-ops --check-groups` PASS (41 244 cases).  (r677)
 3. **Final-tree verification (tree `83bb8dc837e473ca18a4c1e861b620f4b2fc17fc`).**  `validate-set.sh` PASS (strict 21/21 fresh tarball apply, tree match, whitespace OK, rung 0 unexplained / 0 moved / 0 new, closure 17 within ratchet 32, block syntax 73 within 76, hub churn 0, credit 0 debt, numeric 68 rows); `check-rung-file-sets.py` OK; `check-credit.sh` PASS (66 handles / 258 rows / 0 debt); `check-gen-docs.sh` OK; `check-shlib-symbols.sh` 16/16; whole-set `all` build rc 0; coherence `7e6229b260f6` (1 GPU + 3-GPU tensor); canonical `gate-prefill-logits.sh` 0.000000/100%; FA 8095/8095 x3; width probe PASS; `gate-fast-topk-penalties.sh` PASS; `test-sampling`/`test-backend-sampler`/`test-chat` PASS; `check-offline-tests.sh` PASS (4 env-exempt).  Blocker gates `gate-hc-base-copy`/`gate-gdn-epi`/`gate-hc-fusions`/`gate-kv-residency`/`gate-prefill-fairness`/`gate-prefill-duty` PASS on the r676 tree `1339d5f6...` (evidence recorded there); the final tree differs from it only in the carried upstream commits and the test-signature fix.  No release/tag/push/containers/main merge; promotion awaits maintainer approval.  (r677)
+
+## r678 (2026-12-28, contributor PR #678, @briansp2020, release v20-96585a55b-r678) -- RDNA3_0 Q4_K `x2_half` runs from 27M weights at 8 columns; 7 columns keep the 48M floor
+
+1. **The lower floor is 8 columns only.**  `mmvq_use_x2_half()` (`ggml/src/ggml-cuda/mmvq.cu`, block `0007`) now
+   takes `ncols * nrows >= 27000000` at `src1->ne[1] == 8`, while `src1->ne[1] == 7` keeps the existing 48M
+   `mmvq_q4k_wide_large` floor; the kernel/arithmetic (`block_q8_1x2_half` repack + `mul_mat_vec_q_ksplit_x2_half`)
+   is unchanged and bit-identical.  The PR proposed 27M for both widths; an independent gfx1100 sweep confirmed
+   the 8-column wins at 27.3M/37.7M/41.9M (stock -> x2_half: 37.99 -> 36.21, 35.68 -> 32.78, 46.58 -> 41.28,
+   51.75 -> 50.56 us) and reproduced the disclosed 7-token 8192x5120 regression (41.9M: 47.49 -> 49.57 us, +4.4 %;
+   PR +6 %), so 7 columns keep 48M.  Output hashes are identical at every shape both arms.  (r678)
+2. **End to end and purity (gfx1100, ROCm 10.2).**  Glimmer 1.5 30B UD-Q4_K_XL + DFlash2 Q4_K_M, `draft-dflash2
+   --spec-draft-n-max 7`, q8_0 KV, 3 prompts x 300 tokens x 2 runs: 236.3/236.1 -> 239.8/239.7,
+   237.0/236.9 -> 240.2/240.7, 181.2/181.3 -> 183.0/183.4 t/s (+1.1..+1.5 %; PR +1.3 %).
+   `llama-batched-bench` Glimmer Q4_K_XL q8_0 `-npp 16 -ntg 32 -npl 1,4,8` default vs
+   `GGML_CUDA_MMVQ_X2_HALF=0`: B=8 TG 363.22 vs 334.06 t/s (+8.7 %), B=1/B=4 flat.  Prefill-logit A/B vs
+   `GGML_CUDA_MMVQ_X2_HALF=0` (`--ctx 64 --chunks 4 --ub 8`, pin `ROCBLAS_USE_HIPBLASLT=0`) reads
+   **-0.000000 / 100.000 %**; canonical gate **0.000000 / 100.000 %**.  Gates 80/85 pass on gfx1201/gfx1100/gfx1151;
+   full `MUL_MAT` 4126/4126 on gfx1201; the gfx1100 full run reads 4125/4126 with one pre-existing unrelated BF16
+   case (`TODO` #506), reproduced on stock r677.  (r678)
+3. **Validation (tree `143be6d643b8bca6df0fe7140f0cb9b96f9e9de5`, derived tip `cc27ff39a`, release
+   `v20-96585a55b-r678`).**  `validate-set.sh` PASS (strict 21/21 fresh-tarball apply, tree match, whitespace,
+   closure 17 within 32, block syntax 73 within 76, rung 0 unexplained, hub churn 0, credit 0 debt, numeric 68
+   rows); whole-set `all` build rc 0 on gfx1201, gfx1100 (`fingon`) and gfx1151 (`halo`); gates 80/85 PASS on all
+   three; coherence 4B `111 chars sha=7e6229b260f6` (1 GPU + 3-GPU tensor), gfx1100 9B `0fcee4c7c9cb`, gfx1151
+   4B `7e6229b260f6`/9B `0fcee4c7c9cb`; `check-gen-docs.sh`, `check-credit.sh`, `check-shlib-symbols.sh` 16/16,
+   `check-offline-tests.sh`, Windows/header/macro/hygiene lints, `check-rung-file-sets.py`,
+   `build-containers.sh --check-module` and `gate-optional-build.sh` SKIP.  (r678)

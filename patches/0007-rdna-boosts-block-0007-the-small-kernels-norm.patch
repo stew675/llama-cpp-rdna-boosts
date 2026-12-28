@@ -1,4 +1,4 @@
-From 5b7c6f768168c28cf06f78c80e375f12e571a421 Mon Sep 17 00:00:00 2001
+From 91eceb7b4cdcac1ca042a5ebe24da840d6ee9fc2 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:48 -0600
 Subject: [PATCH 07/20] rdna-boosts: block 0007: the small kernels: norm,
@@ -78,6 +78,8 @@ prefill-logit point reads 0.000000 / 100.000 %.  test-backend-ops perf at 79872x
 gfx1201 Q4_K -5.5..-6.0 %, Q5_K -3.9..-4.3 %; gfx1100 Q4_K -3.8..-4.1 %, Q5_K -1.6..-1.9 %; gfx1151 flat
 (memory-bound); <=8 columns unchanged; no regression on any validated arch.  No new env var, CLI option,
 define or block.
+
+r678 (contributor PR #678, register @briansp2020): the RDNA3_0 Q4_K x2_half activation repack runs on smaller matrices at 8 columns only: the 48M-weight floor stays for 7 columns, while 8 columns take ncols * nrows >= 27M.  A 7900 XTX sweep (repacking included) reads 27M weights 3 to 7 % faster and 26M or less between 1.5 % faster and 4 % slower; at 7 tokens 8192x5120 (41.9M) read 4 to 6 % slower, so the lower floor is limited to 8 tokens.  Bit-identical: same output hashes at every shape, Glimmer 1.5 30B Q4_K_XL + DFlash2 n_max 7 decode +1.4 % on gfx1100, width probe, op matrix and text identical.  No new env var, CLI option, define or block.
 ---
  common/common.h                               |    5 +-
  ggml/include/ggml-ext.h                       |    1 +
@@ -125,7 +127,7 @@ define or block.
  ggml/src/ggml-cuda/mmvq-moe.cuh               |    1 +
  ggml/src/ggml-cuda/mmvq-rdna.cuh              |    1 +
  ggml/src/ggml-cuda/mmvq-wmma.cu               |   20 +
- ggml/src/ggml-cuda/mmvq.cu                    |  187 +++
+ ggml/src/ggml-cuda/mmvq.cu                    |  190 +++
  ggml/src/ggml-cuda/mmvq.cuh                   |    4 +
  ggml/src/ggml-cuda/moe-weighted-reduction.cu  |   16 +-
  ggml/src/ggml-cuda/norm-gated.cu              |  234 +++
@@ -168,7 +170,7 @@ define or block.
  tests/test-fusion-gate-beta-multiseq.cpp      |    2 +
  tests/test-logits-width-probe.cpp             |  238 +++
  tests/test-recurrent-state-depth.cpp          |  316 ++++
- 89 files changed, 7249 insertions(+), 666 deletions(-)
+ 89 files changed, 7252 insertions(+), 666 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/gdn-norm-gate.cuh
  create mode 100644 ggml/src/ggml-cuda/mmvq-ksplit-body.inc
  create mode 100644 ggml/src/ggml-cuda/ssm-gate-beta-q8.cuh
@@ -4445,10 +4447,10 @@ index feae8b8b3..fd8355f77 100644
      }
 +}
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index 57e8edc1a..c7f268489 100644
+index 57e8edc1a..6f03ade9a 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
-@@ -1375,6 +1375,150 @@ static __global__ void mul_mat_vec_q_ksplit(
+@@ -1375,6 +1375,153 @@ static __global__ void mul_mat_vec_q_ksplit(
  #include "mmvq-ksplit-body.inc"
  }
  
@@ -4558,7 +4560,9 @@ index 57e8edc1a..c7f268489 100644
 +}
 +
 +// GGML_CUDA_MMVQ_X2_HALF=0: off, also off with GGML_CUDA_RDNA_FEW_WAVES=0.  5 and 6 tokens and smaller matrices do not earn
-+// back the repacking (~1.6 us per activation).
++// back the repacking (~1.6 us per activation).  7900 XTX at 8 tokens, repacking included: 27M weights 3 to 7 % faster,
++// 26M and less between 1.5 % faster and 4 % slower.  At 7 tokens 41.9M weights (8192x5120) read 4 to 6 % slower, so the
++// lower floor is 8 tokens only and 7 tokens keeps the 48M floor.
 +static bool mmvq_use_x2_half(const ggml_tensor * src0, const ggml_tensor * src1, const int cc) {
 +    static const bool on = [] { const char * e = getenv("GGML_CUDA_MMVQ_X2_HALF"); return e == nullptr || atoi(e) != 0; }();
 +    if (!on || src0->type != GGML_TYPE_Q4_K || !GGML_CUDA_CC_IS_RDNA3_0(cc) || !ggml_cuda_rdna3_0_few_waves()) {
@@ -4570,7 +4574,8 @@ index 57e8edc1a..c7f268489 100644
 +        return false;
 +    }
 +    return src1->ne[1] >= 7 && src1->ne[1] <= 8 && src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
-+        mmvq_q4k_wide_shape(ncols, nrows, (int) src1->ne[1]) && mmvq_q4k_wide_large(ncols, nrows) && nrows % 4 == 0 &&
++        mmvq_q4k_wide_shape(ncols, nrows, (int) src1->ne[1]) &&
++        (mmvq_q4k_wide_large(ncols, nrows) || (src1->ne[1] == 8 && ncols * nrows >= 27000000)) && nrows % 4 == 0 &&
 +        ggml_cuda_rdna3_wave_stall_pad(dim3(nrows/4, 1, 1), dim3(32, 1, 1)) == 0;
 +}
 +
@@ -4599,7 +4604,7 @@ index 57e8edc1a..c7f268489 100644
  // Mixed-type dense row concat (1 token, RDNA4; ggml_cuda_mmvq_cat2_ok): the row blocks of segment fusion.cat2_k run the body
  // of its own type (type_b, row stride fusion.cat2_stride_row), every other block the launch type's.  The type is chosen once
  // per block, so the RDNA4 decode grid loop (a block walking several row groups) is off for these launches.  Both types take the
-@@ -1562,6 +1706,49 @@ static void mul_mat_vec_q_switch_fusion_ksplit(
+@@ -1562,6 +1709,49 @@ static void mul_mat_vec_q_switch_fusion_ksplit(
          const uint32_t ids_stride, cudaStream_t stream, const uint32_t nrows_loop = 0) {
  
      const bool has_fusion = mmvq_has_fusion(fusion);

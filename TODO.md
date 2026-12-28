@@ -31,7 +31,7 @@ still means the same subject after that item is closed and removed from this fil
 
 ## The open list
 
-**Next free handle: `#506`** — take this number for a new row and increment this line.  It is a bookmark, not an
+**Next free handle: `#507`** — take this number for a new row and increment this line.  It is a bookmark, not an
 item: it has no row and no detail section, and the number is a real handle the moment a row takes it.
 
 | # | subject | kind | status |
@@ -43,6 +43,7 @@ item: it has no row and no detail section, and the number is a real handle the m
 | **503** | final-tree re-record of the release/blocker gates (and the extra MANIFESTS gate-16 shapes + BF16 candidate arms) | release validation (owed) | **OPEN** — six blocker gates recorded on r676 tree `1339d5f6`; extra shapes and BF16 candidate not rerun on `83bb8dc8` — §503 |
 | **504** | MTP four-axis Protocol A on the final tree `83bb8dc8` (`v20-96585a55b-r677`) | release validation (owed) | **OPEN** — `fork-refresh.sh` notes it is still required by policy and does not run it — §504 |
 | **505** | catalogue upstream `GGML_SYCL_DNN_DETERMINISTIC` in `ENVIRONMENT.md`/`DIAGNOSTIC.md` or record it as upstream/SYCL out-of-scope | docs / env-var policy | **OPEN** — added by upstream `27f9abaa5`, absent from both catalogues — §505 |
+| **506** | pre-existing gfx1100 `test-backend-ops -o MUL_MAT` failure: `type_a=bf16,type_b=f32,m=1,n=37,k=4,bs=[8,1],nr=[1,3]` reads `ERR = 2.109447103 > 0.000500000` | correctness / test | **OPEN** — reproduced on stock r677 (gfx1100, ROCm 10.2) before PR #678; gfx1201 full `MUL_MAT` passes 4126/4126 — §506 |
 
 **Two allocation mistakes are on the record, and both are left in place because renumbering would break the dated
 records** (the commit messages that cite them are immutable).  The r187-r189 sessions allocated `#190`-`#196` (and
@@ -55,6 +56,31 @@ records** (the commit messages that cite them are immutable).  The r187-r189 ses
 
 One `### NNN.` section per row above, in handle order: what the item is, the evidence and numbers behind its
 status, the next action, and its re-entry condition.  A row needing none of that has no section here.
+
+---
+
+### 506. Pre-existing gfx1100 `test-backend-ops -o MUL_MAT` failure on a small BF16 case (found during PR #678 review)
+
+**What the row is.**  While validating PR #678 (RDNA3_0 Q4_K `mmvq_q4k_x2_half` threshold) on `fingon` (gfx1100,
+ROCm 10.2), a full `test-backend-ops test -b ROCm0 -o MUL_MAT` run read **4125/4126** with one failure:
+
+```
+MUL_MAT(type_a=bf16,type_b=f32,m=1,n=37,k=4,bs=[8,1],nr=[1,3],per=[0,1,2,3],
+        k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0,scale_gran=0,scale_view=0)
+[MUL_MAT] ERR = 2.109447103 > 0.000500000
+```
+
+The failure reproduces with only `ggml/src/ggml-cuda/mmvq.cu` reverted to stock r677 (`b72faa48b`), so it predates
+PR #678 and is unrelated to the Q4_K 7/8-column `x2_half` dispatch (this case is BF16, 1 row, `k=4`).  The same
+full `MUL_MAT` run on the primary gfx1201 box passed **4126/4126**, so it is gfx1100-specific or an uninitialised/
+tolerance defect in a path the change does not touch.  It is not a GPU journal fault (`check-gpu-faults.sh` clean).
+
+**Next action.**  Isolate the failing BF16 `MUL_MAT` path on gfx1100 (likely the `m=1,k=4,bs=[8,1],nr=[1,3]`
+BF16 weight/activation case), record the pre-fix reproduction and the actual vs expected values, and fix or narrow
+it in the owning block.  Re-entry: the same filter on a fixed tree must pass on gfx1100 while gfx1201 stays
+4126/4126 (and the full op matrix remains green).
+
+Record: `WORKLOG.md` 261228.001 (PR #678 integration), `patches/README.md` PR #678 note.
 
 ---
 

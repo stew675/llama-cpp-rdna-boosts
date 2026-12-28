@@ -53,6 +53,40 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261228.003 amendment (r678, contributor PR #678, register @briansp2020): RDNA3_0 Q4_K `x2_half` floor lowered at 8 columns only (`0007`)
+
+**What it carries.**  `mmvq_use_x2_half()` (`ggml/src/ggml-cuda/mmvq.cu`, block `0007`) now selects the
+repacked-activation `mul_mat_vec_q_ksplit_x2_half` kernel at 8 columns when `ncols * nrows >= 27000000`; at 7
+columns it keeps the existing 48M `mmvq_q4k_wide_large` floor.  The contributor PR #678 proposed 27M for both 7
+and 8 columns; the independent gfx1100 sweep reproduced their gains at 27M/37.7M/41.9M weights at 8 columns but
+also the disclosed 7-token 8192x5120 (41.9M) regression (stock 47.49 us -> x2_half 49.57 us, +4.4 %; their
++6 %), so the lower floor was limited to 8 columns, which leaves 7-column behaviour unchanged and keeps every
+8-column win.  The kernel is unchanged and bit-identical; no block added, renumbered or retired, and no new env
+var, CLI option, `#define` or numeric register row.
+
+**Measured (gfx1100 `fingon`, ROCm 10.2).**  Stock r677 vs the adapted change, >256 MB weights cycled (us per
+matrix multiply, repacking included), output hashes identical at every shape: 6656x4096 (27.3M) cols 8
+37.99 -> 36.21 (-4.7 %), 4096x6656 (27.3M) 35.68 -> 32.78 (-8.1 %), 6144x6144 (37.7M) 46.58 -> 41.28 (-11.4 %),
+8192x5120 (41.9M) 51.75 -> 50.56 (-2.3 %); cols 7 at 27.3M-41.9M unchanged (no regression), <27M unchanged.
+Glimmer 1.5 30B UD-Q4_K_XL + DFlash2 Q4_K_M `--spec-type draft-dflash2 --spec-draft-n-max 7`, q8_0 KV, 3 prompts
+x 300 tokens x 2 runs: 236.3/236.1 -> 239.8/239.7, 237.0/236.9 -> 240.2/240.7, 181.2/181.3 -> 183.0/183.4 t/s
+(+1.1..+1.5 %; PR +1.3 %).  `llama-batched-bench` Glimmer Q4_K_XL q8_0 `-npp 16 -ntg 32 -npl 1,4,8` default vs
+`GGML_CUDA_MMVQ_X2_HALF=0`: TG 58.67/220.16/363.22 vs 58.71/220.56/334.06 t/s (B=8 +8.7 %, B=1/B=4 flat).
+Prefill-logit A/B on Glimmer `--ab "GGML_CUDA_MMVQ_X2_HALF=0" --ctx 64 --chunks 4 --ub 8` pin
+`ROCBLAS_USE_HIPBLASLT=0` reads **-0.000000 / 100.000 %**; canonical `gate-prefill-logits.sh` (gfx1201)
+**0.000000 / 100.000 %**.
+
+**Gate and records.**  Gate **85** `scripts/gate-rdna-verify-step.sh` PASS on gfx1201, gfx1100 and gfx1151
+(W8 census, kill switch, op subsets, width probe identical hashes, DFlash2 `n_max 15` text `9c7d38614880`
+identical, journal clean); gate **80** PASS on the same three; full `MUL_MAT` **4126/4126** on gfx1201 (gfx1100
+4125/4126 with one pre-existing unrelated BF16 `m=1,n=37,k=4,bs=[8,1],nr=[1,3]` failure at `ERR 2.109`,
+reproduced on stock r677 and filed as `TODO` #506); coherence 4B `111 chars sha=7e6229b260f6` (1 GPU and 3-GPU
+tensor), gfx1100 9B `116 chars sha=0fcee4c7c9cb`, gfx1151 4B `111 chars sha=7e6229b260f6`/9B `0fcee4c7c9cb`;
+whole-set builds and `validate-set.sh`/lints green.  `WORKLOG.md` 261228.003; `INVARIANTS.md` r678;
+`CONTRIBUTORS.md` PR #678; `scripts/numeric-defaults.tsv` `r640-mmvq-x2-half` note; `MANIFESTS.md` gate 85;
+`DIAGNOSTIC.md`/`ENVIRONMENT.md` §67; `benchmarks/2026-12-28-pr678-q4k-x2half-27m.md`; submission archived at
+`archive/work/pr-678-q4k-x2half-27m-r674/`.
+
 ### 261227.039 amendment (r675, re-base `fa786e7e9` union, D602 APPROVED): union upstream `--act-type bf16` with the delivery BF16 activation switches and guard the corner cases (`0012`)
 
 **What it carries.**  The re-cut at upstream `fa786e7e9` (`llama : opt-in BF16 activations (--act-type bf16)`, PR #33975) unions the opt-in

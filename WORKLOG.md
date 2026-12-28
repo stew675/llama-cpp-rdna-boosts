@@ -16,6 +16,56 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261228.003 (r678, contributor PR #678, register @briansp2020) -- RDNA3_0 Q4_K `x2_half` from 27M weights at 8 columns only (`0007`); release `v20-96585a55b-r678` prepared
+
+**Submission.**  GitHub PR #678 (`@briansp2020`, `register`) packages
+`wip/q4k-x2half-27m-r674`: a one-commit patch (+3/-2) lowering `mmvq_use_x2_half()`'s size floor in
+`ggml/src/ggml-cuda/mmvq.cu` from `mmvq_q4k_wide_large` (`ncols*nrows >= 48M`) to `>= 27M` for 7 and 8 columns,
+so Muse Glimmer 1.5 30B's 27.3M-weight attention projections (6656x4096 and 4096x6656) use the repacked-activation
+`block_q8_1x2_half` kernel instead of `mmvq_q4k_wide`.  The PR was merged into `main` (`6bc88737`) for the formal
+merged-PR acknowledgement, then folded into existing block `0007` (which owns `mmvq_use_x2_half`); submission moved
+whole to `archive/work/pr-678-q4k-x2half-27m-r674/` with `RESOLUTION.md`.
+
+**Assessment of the PR's claims.**  The mechanism and claims were accurate.  Independent gfx1100 (`fingon`,
+ROCm 10.2) r677 stock-vs-patched sweep (us per matrix multiply, >256 MB weights cycled, repacking included;
+output hashes identical on every shape): 6656x4096 (27.3M) cols 8 37.99 -> 36.21 (-4.7 %), 4096x6656 (27.3M)
+35.68 -> 32.78 (-8.1 %), 6144x6144 (37.7M) 46.58 -> 41.28 (-11.4 %), 8192x5120 (41.9M) 51.75 -> 50.56 (-2.3 %);
+shapes < 27M stayed on `wide`.  The PR's own table and our sweep both disclosed a 7-token loss on 8192x5120
+(41.9M): stock 47.49 -> x2_half 49.57 us (+4.4 %; PR +6 %).  **Adaptation:** the lower 27M floor applies at
+**8 columns only** (`src1->ne[1] == 8 && ncols*nrows >= 27000000`), while 7 columns keep the existing 48M floor,
+so the measured regression cannot occur and every 8-column win remains.  End-to-end on gfx1100: Glimmer + DFlash2
+`draft-dflash2 --spec-draft-n-max 7`, q8_0 KV, 3 prompts x 300 tokens x 2 runs read +1.1..1.5 % (236.3/236.1 ->
+239.8/239.7, 237.0/236.9 -> 240.2/240.7, 181.2/181.3 -> 183.0/183.4 t/s; PR +1.3 %); `llama-batched-bench`
+Glimmer Q4_K_XL q8_0 `-npp 16 -ntg 32 -npl 1,4,8` default vs `GGML_CUDA_MMVQ_X2_HALF=0` read B=8 TG 363.22 vs
+334.06 t/s (+8.7 %) with B=1/B=4 flat.  Prefill-logit A/B on Glimmer (`--ctx 64 --chunks 4 --ub 8`, pin
+`ROCBLAS_USE_HIPBLASLT=0`) read **-0.000000 / 100.000 %**; canonical gate **0.000000 / 100.000 %**.
+
+**What landed / placement.**  Block `0007` only (`mmvq.cu` comment + one predicate line); block `0007`'s commit
+message carries the r678 note; no block added, renumbered or retired; no new env var, CLI option, `#define`,
+numeric register row or arithmetic change (kernel unchanged, bit-identical).  Patches `0007`..`0300` and
+`rdna-boosts-all.patch` regenerated; `release.json` derived with `scripts/make-release.sh --release
+v20-96585a55b-r678` (tree `143be6d643b8bca6df0fe7140f0cb9b96f9e9de5`, derived tip `cc27ff39a`).
+
+**Validation (tree `143be6d643b8bca6df0fe7140f0cb9b96f9e9de5`, derived tip `cc27ff39a`, release
+`v20-96585a55b-r678`).**  `scripts/validate-set.sh` PASS (strict 21/21 fresh-tarball apply, tree match, whitespace
+OK, closure 17 within ratchet 32, block syntax 73 within 76, rung 0 unexplained, hub churn 0, credit 66 handles /
+258 rows / 0 debt, numeric 68 rows); whole-set `all` build rc 0 on gfx1201, gfx1100 (`fingon`) and gfx1151
+(`halo`); gate 85 `gate-rdna-verify-step.sh` PASS on all three (gfx1100 W8 x2_half census, kill switch, op
+subsets, width probe identical arm hashes, DFlash2 `n_max 15` text `9c7d38614880` identical, journal clean) and
+gate 80 `gate-rdna-few-waves.sh` PASS on all three; full `test-backend-ops -o MUL_MAT` **4126/4126** on gfx1201;
+gfx1100 full `MUL_MAT` reads 4125/4126 with one **pre-existing unrelated** BF16 `m=1,n=37,k=4,bs=[8,1],nr=[1,3]`
+failure (`ERR = 2.109447103 > 0.000500000`), reproduced on stock r677 with only `mmvq.cu` reverted and filed as
+`TODO` #506; canonical `gate-prefill-logits.sh` **0.000000 / 100.000 %**; coherence Qwen3.5-4B Q8_0 `111 chars
+sha=7e6229b260f6` (1 GPU and 3-GPU tensor), gfx1100 9B `116 chars sha=0fcee4c7c9cb`, gfx1151 4B `111 chars
+sha=7e6229b260f6` and 9B `116 chars sha=0fcee4c7c9cb`; `check-gen-docs.sh` OK, `check-credit.sh` PASS,
+`check-shlib-symbols.sh` 16/16, `check-offline-tests.sh` PASS (4 environment-exempt), `check-windows-paths.sh`,
+`check-windows-portability.sh`, `check-system-headers.py`, `check-macro-brace-init.py`, `check-tree-hygiene.sh`,
+`check-rung-file-sets.py --old v20-96585a55b-r677` OK, `build-containers.sh --check-module --force` (11 image
+arches) and `gate-optional-build.sh` SKIP (0 optional artifacts).  Records: `patches/README.md` 261228.003,
+`INVARIANTS.md` r678, `CONTRIBUTORS.md` PR #678, `scripts/numeric-defaults.tsv` `r640-mmvq-x2-half` updated,
+`MANIFESTS.md` gate 85 row, `DIAGNOSTIC.md`/`ENVIRONMENT.md` §67, `benchmarks/2026-12-28-pr678-q4k-x2half-27m.md`,
+`benchmarks/README.md`, `wip/CAMPAIGNS.md`, `TODO.md` #506.
+
 ## 261228.002 (r677) -- release actions: `v20-96585a55b-r677` promoted to `main`, tagged/pushed, fork `rdna-boosts` refreshed; off-host container build in progress
 
 **Promotion.**  Maintainer approval received (D603).  `main` fast-forwarded from `bd5600d3` to `18b57b8d`
