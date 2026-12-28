@@ -134,7 +134,9 @@ qwen4exp shared-expert gate (F32 gate/sigmoid, BF16 shared output/MUL/ADD), repr
 roundings.  On Qwen4-35B-A3B Q4_K_M `llama-bench` BF16 tg32 moved 60.75 -> 77.59 t/s (F32 96.88; F32
 `LLAMA_FUSED_HC_MIX=0` price control 73.04, so HC fusion alone is worth ~25 % decode on F32).  Remaining BF16
 overhead is mostly the F32-only GDN norm-gate / narrow-norm / Q8_1-producer fusions and exact dense MMB paths;
-numbers and commands are in §7 of [`MEASUREMENTS.md`](MEASUREMENTS.md).
+numbers and commands are in §7 of [`MEASUREMENTS.md`](MEASUREMENTS.md).  Campaign-branch backup patches are in
+[`patches/`](patches/) and the fresh-session continuation prompt is
+[`NEXT-SESSION-PROMPT.md`](NEXT-SESSION-PROMPT.md).
 
 ### 2.5 Profile evidence (Qwen4-35B-A3B GSQ-RCO-IQ3_S)
 

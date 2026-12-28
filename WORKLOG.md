@@ -16,6 +16,16 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261228.021 (r684, campaign) -- bf16-activation-perf: campaign patch backup + fresh-session handoff prompt
+
+Backed up the local `~/llama.cpp` `bf16-act-perf` campaign branch as `wip/bf16-activation-perf/patches/`
+(`0001-*.patch` = `7a625fefe`, `0002-*.patch` = `5a354f4a3`; base `dc4e2bfc4`) and added
+`wip/bf16-activation-perf/NEXT-SESSION-PROMPT.md` for a fresh session: state, backup restore command,
+implemented units, measurements/profile, remaining BF16 fusion targets (GDN norm-gate, narrow norms/Q8_1
+producers, shared-expert/MMQ/MMB paths), campaign gates and test hygiene.  Delivery `patches/`,
+`release.json` and block structure untouched; campaign branch remains local-only.  Earlier campaign
+checkpoints: `261228.019` (unit 1), `261228.020` (unit 2).
+
 ## 261228.020 (r684, campaign) -- bf16-activation-perf: qwen4exp fused HC on BF16 streams + shared-expert gate fusion on campaign branch (`5a354f4a3`)
 
 Continued `wip/bf16-activation-perf/` on local branch `bf16-act-perf` in `~/llama.cpp` (delivery `patches/`,
