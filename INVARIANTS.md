@@ -8686,3 +8686,31 @@ Record: `WORKLOG.md` 261227.009; `benchmarks/2026-12-27-mixed-ar-q8-wire.md`;
 1. **The r664 `ffn_down`-name split merges gate+up into one split set; on the cache-off (streamed) path that is the wrong trade for pinned low-VRAM Qwen4.**  Both Qwen4-35B-A3B and Flash-Next have `n_ff < n_embd` (Swift Qwen4 table sizes: down 110 MiB, gate 66 MiB, up 66 MiB), so the pre-r664 `ne[0] > ne[1]` test matched gate/up and missed down.  r664 fixed the name but left gate+up in one split; with the delivery expert cache disabled (`MOE_EXPERT_CACHE_MIB=0`, or the reporter's upstream ClassLRU toggle) the split pass now closes a split after every routed host-weight op (gate, up and down), restoring per-table splits.  With the delivery cache active the name-based down split stays (measured slightly better there); pool-backed tables still skip the split; `GGML_SCHED_SPLIT_AFTER_DOWN=0` disables both.  Scheduler/transport selection only, exact.  (r673)
 2. **On the exact Swift-model low-memory shape the delivery arena matches or beats upstream ClassLRU without mixing engines.**  gfx1100, 16 GiB emulated with `utilities/ballast/gpu-ballast --leave-free 15.95`, reporter flags (`-ncmoe 8 --host-experts pinned`, 192k q4_0 KV, draft-mtp n_max 3, `-ub 512 -b 4096`): upstream ClassLRU 1536 sustains 173.74 t/s over 5 x 256-token turns; delivery explicit 1536 173.28; delivery auto arena (drop `--moe-cache-mib`; 1853.8 MiB plain no-slab fallback) 175.04; auto + `--spec-draft-mtp-vocab auto` **180.82 (+4.1 %)** while prefill is 3-4 % above ClassLRU (cold 3977-token pp 1678 vs 1618-1631, hit-571 pp 1057-1078 vs 1027-1041).  The recommendation is the delivery arena auto budget plus the r668 vocab subset; upstream `llama_moe_cache`/ClassLRU is not supported as a mixed configuration.  The reporter's ~17 % gfx1101 delta did not reproduce on gfx1100/gfx1201 (gfx1201 split arms within ~1 %); the split-count mechanism does.  (r673)
 3. **Validation (tree `5e23236c5f48c2dc2c1b08c9987598727f23d4ec`, derived tip `76b7e08ef`, release `v20-9c6a37dab-r673`).**  `scripts/validate-set.sh` PASS (strict 21/21 fresh-tarball apply, tree match, whitespace OK, closure 17 within ratchet 32, block syntax 73 within 76, rung 0 unexplained, hub churn 0, credit 66 handles / 257 rows / 0 debt, numeric register 66 rows); canonical `gate-prefill-logits.sh` **0.000000 / 100.000 %** PASS; coherence Qwen3.5-4B Q8_0 `111 chars sha=7e6229b260f6` (1 GPU and 3-GPU `-sm tensor`); exact Swift cache-off default == `GGML_SCHED_SPLIT_AFTER_DOWN=0` `79 chars sha=8dbb49155be7`; NemoChonk UD-Q8_K_XL default == switch off `117 chars sha=77e8cc853f26`; `check-gen-docs.sh`, `check-credit.sh`, `check-shlib-symbols.sh` 16/16; whole-set `all` build rc 0 at the release tree on gfx1100 (`fingon`, 9B `116 chars sha=0fcee4c7c9cb`) and gfx1151 (`halo`, 4B `111 chars sha=7e6229b260f6`, 9B `116 chars sha=0fcee4c7c9cb`), strict 21/21 apply and tree match on both; `check-offline-tests.sh` PASS (4 environment-exempt).  (r673)
+
+## r674 (2026-12-27, contributor PR #674, co-author @briansp2020, release v20-9c6a37dab-r674) -- Muse Glimmer's sandwich norms are one bit-identical launch on RDNA3_0/RDNA4; RDNA3_5 stays off
+
+1. **The fusion.**  `ggml_cuda_rms_norm_post_pre_try_fuse()` (`norm.cu`, hooked into the `RMS_NORM MUL ADD` arm of
+   `ggml_cuda_try_fuse()` before `ggml_cuda_op_rms_norm_fused_add`) runs `RMS_NORM MUL ADD` (post-attention/post-FFN
+   norm + residual) and the next `RMS_NORM MUL` with its Q8_1 rows as ONE `rms_norm_post_pre_f32` launch for 1..8 rows
+   and 1024 <= ncols <= 8192 (`ncols % Q8_1 == 0`, all tensors F32 contiguous, 2-D).  Each half repeats the code of
+   the launch it replaces (`rms_norm_f32` scalar wide path and `rms_norm_q8_1_f32`), with an empty `asm` on `out`.
+   The matcher requires `norm_q8_1_match(i+3)` (the second norm really would take the Q8_1 launch) and carries its
+   own alias rule: add may exactly alias x or r, never weights/w2 or partial; mul2 may overlap x/r freely for one
+   row and exactly for several, never add/w1/w2/partial.  No graph_optimize alloc dep is registered; the compute-time
+   guard declines unsafe overlaps (and it fired on 103/103 Glimmer chains).  `GGML_CUDA_FUSE_NORM_PP`: unset = on
+   for RDNA3_0/RDNA4, `0` = off, `1` = every arch; `GGML_CUDA_FUSE_NORM_PP_CENSUS=1` logs fused/refused chains.
+2. **Measured.**  Muse-Glimmer-1.5-30B UD-Q4_K_XL, 1x R9700, `llama-bench -p 0 -n 128 -fa 1 -r 5`, interleaved
+   default vs `=0`: **36.85/36.87 -> 36.01/36.00 t/s (+2.35 %)** (the PR's +2 % table reproduced); gfx1100 (fingon,
+   7900 XTX) **49.08 vs 48.37 (+1.47 %)**.  Census: 103 unique `NORM_PP FUSE` chains (2*52-1), 103 single-row and
+   102 multi-row lines on gfx1201/gfx1100; kill switch prints none; Qwen3.5-4B control takes none.
+3. **Exactness / arch gate.**  `gate-prefill-logits.sh --record --ab "GGML_CUDA_FUSE_NORM_PP=0"` on Glimmer reads
+   **0.000000 / 100.000 %** at both `--ub 1` and `--ub 8` (`--ctx 512 --chunks 2`) on gfx1201 (logits sha256 equals
+   the PR's `af45164f2c5bc918...`), and **0.000000 / 100.000 %** at ub8 on gfx1100.  Greedy text identical
+   (`144 chars sha=b5c2b418ada4`); width probe P=4096 ub=512 KV=q8_0 `width_purity=PASS` with identical W=1..8 arm
+   hashes; `RMS_NORM` 121/121, `MUL_MAT` 3796/3796.  **RDNA3_5 is not default-on**: forced `=1` at ub8 on gfx1151
+   read **-0.000002 / 100.000 %** (not bit-identical, per-arch contraction), and rows>1 refuse there because the
+   verify-band Q8_1 match is RDNA3_0/RDNA4-gated; the PR shipped it off and it stays off (`GREEDY-PURITY.md` §136).
+4. **Validation (tree `3a418d240bc807831cc34eeebfbc3a6ee7e140e4`, derived tip `6a7539b8c`, release
+   `v20-9c6a37dab-r674`).**  Gate 92 `scripts/gate-glimmer-norms.sh` PASS; `validate-set.sh` PASS; whole-set `all`
+   builds and cross-arch coherence on gfx1201/gfx1100/gfx1151; block-0011 gates and release ladder recorded in
+   `WORKLOG.md` 261227.033/034.  (r674)

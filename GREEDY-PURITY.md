@@ -4482,3 +4482,33 @@ RDNA3/RDNA3_5 without a new recorded decision and their own reaching point.
 **Record.**  `scripts/numeric-defaults.tsv` row `r672-rdna4-dense-nvfp4`; `INVARIANTS.md` r672;
 `DIAGNOSTIC.md` §10.3; `benchmarks/2026-12-27-pr673-mmb-nvfp4-dense-rdna4.md`; `WORKLOG.md` 261227.030;
 `archive/work/pr-673-mmb-nvfp4-dense-rdna4-r665/` with `RESOLUTION.md`; `patches/README.md` 261227.030.
+
+## 136 (r674, release r674, block `0011`) -- the Muse Glimmer sandwich-norms fusion is exact on RDNA3_0/RDNA4 and arch-gated off on RDNA3_5
+
+**Claim.**  `ggml_cuda_rms_norm_post_pre_try_fuse()` (`norm.cu`, hooked into the `RMS_NORM MUL ADD` arm of
+`ggml_cuda_try_fuse()`) runs a Muse Glimmer layer's `RMS_NORM MUL ADD` post norm + residual and the next
+`RMS_NORM MUL` input norm with its Q8_1 rows as ONE `rms_norm_post_pre_f32` launch for 1..8 rows and
+1024 <= ncols <= 8192 (`ncols % Q8_1 == 0`).  Each half repeats the code of the launch it replaces
+(`rms_norm_f32` scalar wide path and `rms_norm_q8_1_f32`), with `out` held in `v[k]` behind an empty asm; it matches
+after `norm_q8_1_match(i+3)` confirms the second norm really has a quantized-GEMV consumer, and carries its own
+alias rule (add may exactly alias x/r; mul2 may alias x/r freely for one row / exactly for several; never weights
+or each other).  `GGML_CUDA_FUSE_NORM_PP`: unset = on for RDNA3_0/RDNA4, `0` = off, `1` = every arch.
+
+**Rule.**  The fusion is `class=exact` on the arches it defaults on: `r674-glimmer-sandwich-norms` in
+`scripts/numeric-defaults.tsv`, proven by the exact-fallback logits point (0.000000 / 100.000 % at `--ub 1` and
+`--ub 8` on gfx1201, and **-0.000000 / 100.000 %** at ub8 on gfx1100).  RDNA3_5 is NOT default-on: forced `=1`
+measured **-0.000002 / 100.000 %** at ub8 there, a last-bit contraction difference, so it stays off as shipped by the
+contributor (the same per-arch rule as §117).  A future change to the matcher shape, alias rule, or the scalar
+launch arithmetic it duplicates owes the exact-fallback point again; the census (`GGML_CUDA_FUSE_NORM_PP_CENSUS=1`)
+is the non-vacuity oracle because a bit-identical fusion that never fires reads the same text.
+
+**Numbers.**  Glimmer 1.5 30B UD-Q4_K_XL, 1x R9700, `llama-bench -p 0 -n 128 -fa 1 -r 5`, interleaved default vs
+`GGML_CUDA_FUSE_NORM_PP=0`: **36.85 / 36.87 vs 36.01 / 36.00 t/s (+2.35 %)**; gfx1100 49.08 vs 48.37 (+1.47 %).
+Census: 103 unique `NORM_PP FUSE` chains on Glimmer (2*52-1), kill switch prints 0; text identical
+(`144 chars sha=b5c2b418ada4`); width probe P=4096 ub=512 KV=q8_0 `width_purity=PASS` with identical W=1..8 arm
+hashes on/off; `RMS_NORM` 121/121 and `MUL_MAT` 3796/3796.
+
+**Record.**  `scripts/numeric-defaults.tsv` row `r674-glimmer-sandwich-norms`; `INVARIANTS.md` r674;
+`DIAGNOSTIC.md` / `ENVIRONMENT.md` §72; `benchmarks/2026-12-27-pr674-glimmer-sandwich-norms.md`;
+`WORKLOG.md` 261227.033/034; gate 92 `scripts/gate-glimmer-norms.sh`; `archive/work/pr-674-glimmer-sandwich-norms-r665/`
+with `RESOLUTION.md`.

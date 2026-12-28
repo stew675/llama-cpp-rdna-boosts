@@ -16,6 +16,55 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261227.033 (r674, contributor PR #674, co-author @briansp2020) -- Muse Glimmer sandwich norms fused into one launch (`0011`); release `v20-9c6a37dab-r674` prepared
+
+**Submission.**  GitHub PR #674 (`@briansp2020`, co-author via the block's existing `Co-authored-by: bsp2020`)
+packages `wip/glimmer-sandwich-norms-r665`: a three-file, +206-line patch adding
+`rms_norm_post_pre_f32` / `ggml_cuda_rms_norm_post_pre_try_fuse` (`norm.cu`/`norm.cuh`) and a four-line hook in the
+`RMS_NORM MUL ADD` arm of `ggml-cuda-try-fuse.cu`, so a Muse Glimmer layer's post-attention/post-FFN norm +
+residual and the next input norm with its Q8_1 rows run as one launch instead of two (`rms_norm_fused_add` +
+rms_norm_q8_1).  Knobs: `GGML_CUDA_FUSE_NORM_PP` (unset = RDNA3_0/RDNA4, `0` off, `1` every arch) and
+`GGML_CUDA_FUSE_NORM_PP_CENSUS=1`.  The patch applied cleanly to the r673 tree.
+
+**Assessment of the PR's claims.**  The claims were accurate and needed no code correction.  Independent checks on
+Glimmer 1.5 30B UD-Q4_K_XL: `llama-bench -p 0 -n 128 -fa 1 -r 5` interleaved default vs `GGML_CUDA_FUSE_NORM_PP=0`
+on 1x R9700 **36.85 / 36.87 vs 36.01 / 36.00 t/s (+2.35 %)** (PR +2 %); gfx1100 (fingon) **49.08 vs 48.37
+(+1.47 %)**; census **103 unique `NORM_PP FUSE` chains** (2*52-1) with single-row and multi-row lines, kill switch
+silent; text identical (`144 chars sha=b5c2b418ada4`); Qwen3.5-4B control takes no chain (`147 chars
+sha=b065f37593b3`); `gate-prefill-logits.sh --record --ab "GGML_CUDA_FUSE_NORM_PP=0"` **0.000000 / 100.000 %** at
+both `--ub 1` and `--ub 8` on gfx1201 (logits sha256 equals the PR's `af45164f2c5bc918...`) and **0.000000 /
+100.000 %** at ub8 on gfx1100; width probe P=4096 ub=512 KV=q8_0 `width_purity=PASS` with identical W=1..8 arm
+hashes; `test-backend-ops -o RMS_NORM` 121/121 and `-o MUL_MAT` 3796/3796.  On gfx1151, forced `=1` read
+**-0.000002 / 100.000 %** at ub8 (not bit-identical) and rows>1 refuse because the verify-band Q8_1 match is
+RDNA3_0/RDNA4-gated -- so the PR's default (RDNA3_5 OFF) is kept and documented.
+
+**What landed / placement.**  Block `0011` only (`ggml-cuda-try-fuse.cu`, `norm.cu`, `norm.cuh`): folded the PR
+patch as-is into the block commit and added the r674 note to its message; no block added/renumbered/retired; new
+kill-switch `GGML_CUDA_FUSE_NORM_PP` and diagnostic `GGML_CUDA_FUSE_NORM_PP_CENSUS`; no CLI option, `#define` or
+`TODO.md` item.  Added gate 92 `scripts/gate-glimmer-norms.sh`; `DIAGNOSTIC.md` / `ENVIRONMENT.md` §72;
+`GREEDY-PURITY.md` §136; `INVARIANTS.md` r674; `scripts/numeric-defaults.tsv` row `r674-glimmer-sandwich-norms`
+(`exact`); `patches/README.md` r674; `MANIFESTS.md` gate 92 row; `scripts/README.md` entry; `CONTRIBUTORS.md`
+PR #674 (co-author); `benchmarks/2026-12-27-pr674-glimmer-sandwich-norms.md` + `benchmarks/README.md`; PR branch
+merged into `main` for the formal merged-PR acknowledgement and its submission moved to
+`archive/work/pr-674-glimmer-sandwich-norms-r665/` with `RESOLUTION.md` (no stub).  Patches `0011`..`0300` and
+`rdna-boosts-all.patch` regenerated; `release.json` derived with `scripts/make-release.sh --release
+v20-9c6a37dab-r674` (tree `3a418d240bc807831cc34eeebfbc3a6ee7e140e4`, derived tip `6a7539b8c`).
+
+**Validation (tree `3a418d240bc807831cc34eeebfbc3a6ee7e140e4`, derived tip `6a7539b8c`, release
+`v20-9c6a37dab-r674`).**  `scripts/validate-set.sh` PASS (strict 21/21 fresh-tarball apply, tree match,
+whitespace OK, closure 17 within ratchet 32, block syntax 73 within 76, rung 0 unexplained, hub churn 0, credit
+66 handles / 258 rows / 0 debt, numeric register 67 rows); gate 92 `scripts/gate-glimmer-norms.sh` **PASS** (103
+fused chains, kill switch silent, text `144 chars sha=b5c2b418ada4`, neutral `147 chars sha=b065f37593b3`, KLD
+**0.000000 / 100.000 %** at ub1 and ub8, width probe PASS identical hashes, GPU journal clean); canonical
+`gate-prefill-logits.sh` **0.000000 / 100.000 %**; coherence Qwen3.5-4B Q8_0 `111 chars sha=7e6229b260f6` (1 GPU
+and 3-GPU `-sm tensor`); Glimmer + DFlash2 `n_max 7` greedy text `305 chars sha=82db501c54ab` default ==
+`GGML_CUDA_FUSE_NORM_PP=0`; `gate-lora-fusion.sh`, `gate-fusion-alias-copy.sh`, `gate-norm-rows-alias.sh`,
+`gate-gemma4-decode-fusions.sh` all **PASS**; `test-backend-ops -o RMS_NORM` 121/121 and `-o MUL_MAT` 3796/3796;
+`test-kv-cache` rc 0; `check-gen-docs.sh` OK; `check-credit.sh` OK; `check-shlib-symbols.sh` 16/16;
+`check-offline-tests.sh` PASS (4 environment-exempt); Windows portability / system headers / macro brace-init
+clean; gfx1100 (`fingon`) KLD **0.000000 / 100.000 %** at ub8 and tg128 +1.47 %; gfx1151 (`halo`) forced `=1`
+-0.000002 / 100.000 % at ub8 (stays default OFF) and default text identical; GPU journal clean.
+
 ## 261227.032 (r673) -- release actions: release v20-9c6a37dab-r673 tagged/pushed, fork rdna-boosts refreshed, issue #676 answered and closed; container publish owed
 
 **Release actions.**  Integration commit `7da367343db302e69872368ef2f5b865dc5db78b` on `main` tagged annotated **`v20-9c6a37dab-r673`** (tag object `76f85e3daf9b75088031f3d0edffe8c77a958148`) and pushed to `origin main` + tag (`git ls-remote origin refs/heads/main refs/tags/v20-9c6a37dab-r673` -> `7da36734` / `76f85e3d`).  `scripts/fork-refresh.sh --push --yes`: strict 21/21 apply at base `9c6a37dab`, tree `5e23236c5f48c2dc2c1b08c9987598727f23d4ec` match, applied tip `76b7e08ef` == `release.json.tip`; force-with-lease push to `git@github.com:stew675/llama.cpp.git` (`rdna-boosts` `c401ca0d3 -> 76b7e08ef`); `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` confirms `76b7e08ef586e73a977e3c29a1f58d434ae143f2`.  `~/llama.cpp` left on branch `rdna-boosts` at `76b7e08ef` with `build-rocm` built at the same tree (tree `5e23236c5f48c2dc2c1b08c9987598727f23d4ec`); remote gfx1100 (`fingon`) and gfx1151 (`halo`) applied the same tree via strict 21/21 apply, whole-set builds rc 0, and coherence matched (gfx1100 9B `116 chars sha=0fcee4c7c9cb`; gfx1151 4B `111 chars sha=7e6229b260f6`, 9B `116 chars sha=0fcee4c7c9cb`).

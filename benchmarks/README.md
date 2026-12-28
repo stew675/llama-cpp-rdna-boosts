@@ -24,6 +24,17 @@ gamut; the **v1** record (curl + `/completion`) is preserved for history.
 > clean-apply build; depth-16384 3-GPU hybrid 38.71 t/s unpinned) and the
 > benchy depth-16384 protocol in `wip/HANDOFF.md`.
 
+## 2026-12-27 — PR #674 Muse Glimmer sandwich norms fused into one launch (r674)
+
+**`WORKLOG.md` 261227.033** + [`2026-12-27-pr674-glimmer-sandwich-norms.md`](2026-12-27-pr674-glimmer-sandwich-norms.md) —
+contributor PR #674 (`@briansp2020`, co-author) folded into block `0011`: `rms_norm_post_pre_f32` /
+`ggml_cuda_rms_norm_post_pre_try_fuse()` runs Muse Glimmer's `RMS_NORM MUL ADD` post norm + residual and the next
+`RMS_NORM MUL` with its Q8_1 rows as one launch for 1..8 rows, bit-identical on RDNA3_0/RDNA4 (`GGML_CUDA_FUSE_NORM_PP`:
+unset = on for RDNA3_0/RDNA4, `0` off, `1` every arch; `GGML_CUDA_FUSE_NORM_PP_CENSUS=1`).  Glimmer 1.5 30B
+UD-Q4_K_XL 1x R9700 interleaved on/off: **36.85/36.87 vs 36.01/36.00 t/s (+2.35 %)**, gfx1100 49.08 vs 48.37 (+1.47 %);
+103 fused chains; KLD **0.000000 / 100.000 %** at ub1+ub8 on gfx1201 and ub8 on gfx1100; width probe identical;
+RDNA3_5 stays off (forced `=1` -0.000002 / 100.000 %); gate 92 `scripts/gate-glimmer-norms.sh` PASS.
+
 ## 2026-12-27 — issue #676 pinned split-after-down on cache-off and the 16 GiB recommendation (r673)
 
 **`WORKLOG.md` 261227.031** + [`2026-12-27-issue676-pinned-split-lowmem.md`](2026-12-27-issue676-pinned-split-lowmem.md) —

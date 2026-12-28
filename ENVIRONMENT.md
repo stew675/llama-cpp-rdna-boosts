@@ -1865,3 +1865,11 @@ The three default-on mechanisms promoted in `v20-9c6a37dab-r667` (`MOE_HOST_POOL
 when unset and `0` restores the pre-r667 path (`exact` rows `r667-host-pool-partial-repair`,
 `r667-nemochonk-decode-indexer`; `family-switch` rows `r667-nemochonk-decode-sparse` and the r671 F16 sibling
 `r671-nemochonk-decode-sparse-f16`, `GREEDY-PURITY.md` §133/§134).
+
+## 72. (pointer) Muse Glimmer sandwich-norms fusion — a kill switch, not an end-user variable
+
+The default-on RDNA3_0/RDNA4 fusion and its census added in `v20-9c6a37dab-r674` (`GGML_CUDA_FUSE_NORM_PP`,
+`GGML_CUDA_FUSE_NORM_PP_CENSUS=1`) are a kill switch and a diagnostic, catalogued in
+[`DIAGNOSTIC.md`](DIAGNOSTIC.md) §72.  No end-user option, tuning value or CLI flag was added; `GGML_CUDA_FUSE_NORM_PP`
+is ON when unset on RDNA3_0/RDNA4, `=0` restores the two pre-r674 launches, `=1` forces every arch (`exact` row
+`r674-glimmer-sandwich-norms`).

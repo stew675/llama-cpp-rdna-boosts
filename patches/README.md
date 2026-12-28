@@ -5952,13 +5952,29 @@ contraction there.  Measured r428: tg128 **+13.0 %** gfx1201, **+15.7 %** gfx110
 **698 -> 499** launches/token; 1-token graphs only, so a batched (`-np 4/8`) decode sees +3.3 % / +0.3 %.  See
 `benchmarks/2026-12-04-gemma4-decode2-fusions.md`.
 
+**r674 (contributor PR #674, co-author @briansp2020): Muse Glimmer sandwich norms in one launch.**
+`ggml_cuda_rms_norm_post_pre_try_fuse()` (`norm.cu`) runs a Muse Glimmer layer's post-attention/post-FFN norm +
+residual (`RMS_NORM MUL ADD`) and the next input norm (`RMS_NORM MUL`) with its Q8_1 rows as ONE
+`rms_norm_post_pre_f32` launch for 1..8 rows and 1024 <= ncols <= 8192 (`ncols % Q8_1 == 0`).  Each half repeats the
+code of the launch it replaces (`rms_norm_f32` scalar wide path and `rms_norm_q8_1_f32`); the matcher lives in the
+`RMS_NORM MUL ADD` arm of `ggml-cuda-try-fuse.cu` behind `norm_q8_1_match(i+3)` and carries its own alias rule.
+`GGML_CUDA_FUSE_NORM_PP`: unset = on for RDNA3_0/RDNA4 (bit-identical there: KLD 0.000000 / 100.000 % at ub1 and
+ub8 on gfx1201, ub8 on gfx1100), `0` = off, `1` = every arch; RDNA3_5 stays off (forced `=1` measured -0.000002 /
+100.000 % at ub8).  `GGML_CUDA_FUSE_NORM_PP_CENSUS=1` logs each fused/refused chain (103 fused chains on
+Glimmer 1.5 30B).  Measured: tg128 **+2.35 %** gfx1201 (36.85/36.87 vs 36.01/36.00), **+1.47 %** gfx1100; gate 92
+`scripts/gate-glimmer-norms.sh`; `DIAGNOSTIC.md` §72, `INVARIANTS.md` r674,
+`benchmarks/2026-12-27-pr674-glimmer-sandwich-norms.md`.
+
 **Gate** `gate-lora-fusion.sh`, `gate-fusion-alias-copy.sh`, `gate-fused-probe-splits.sh`, `gate-gdn-epi.sh`,
 `gate-norm-rows-alias.sh`, `gate-glu-inplace.sh`, `gate-gemma4-decode-fusions.sh` (the r411 pair AND the r428
 three: every census fires and covers the same layers, each of the six switches prints nothing, eight text arms
-per split read one hash, the dense/control arms stay inert, and the prefill-logit exact-fallback per split).
+per split read one hash, the dense/control arms stay inert, and the prefill-logit exact-fallback per split),
+`gate-glimmer-norms.sh` (the r674 Glimmer sandwich-norm fusion: census, kill switch, text/neutral, exact-fallback
+KLD at ub1/ub8, width probe and GPU journal).
 
 **Credit** @Nyshone (the Q8_1 MUL fusion's view-aware reader count), @briansp2020 (the gemma4 decode fusions, PR
-#396 and PR #402 -- `Co-authored-by` in this block's message).
+#396 and PR #402, and the r674 Muse Glimmer sandwich-norm fusion PR #674 -- `Co-authored-by` in this block's
+message).
 
 **r437 (PR #436, co-author @briansp2020): consecutive `GET_ROWS` on one index tensor in one launch.**  The rs_replay
 GDN layer gathers its pending k / v / gate-beta rows with three `build_rs` gathers on the same `s_copy` ids, one

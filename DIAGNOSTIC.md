@@ -3210,3 +3210,18 @@ control PPL 6.5277, -0.000000 / 100.000 %), `r667-nemochonk-decode-indexer` (`ex
 `benchmarks/2026-12-27-nemochonk-decode-promotion.md`,
 `benchmarks/2026-12-27-pr672-nemochonk-f16-sparse-decode.md`,
 `archive/work/nemochonk-prefill/MEASUREMENTS.md` §30-§32, `WORKLOG.md` 261227.020 / 261227.028.
+
+## 72. The Muse Glimmer sandwich-norms fusion (`GGML_CUDA_FUSE_NORM_PP`, block `0011`, r674, contributor PR #674)
+
+`ggml_cuda_rms_norm_post_pre_try_fuse()` (`norm.cu`) runs a Muse Glimmer layer's post-attention / post-FFN norm +
+residual (`RMS_NORM MUL ADD`) and the next input norm (`RMS_NORM MUL`) with its Q8_1 rows as ONE
+`rms_norm_post_pre_f32` launch for 1..8 rows and 1024 <= ncols <= 8192 (`ncols % Q8_1 == 0`).  Each half repeats
+`rms_norm_f32` (the scalar wide form) and `rms_norm_q8_1_f32`'s code; it is bit-identical on RDNA3_0 and RDNA4
+(default ON there, `GGML_CUDA_FUSE_NORM_PP=0` off, `=1` every arch).  RDNA3_5 is not default-on: forced `=1`
+measured -0.000002 KLD / 100.000 % at ub8.  The matcher lives in the `RMS_NORM MUL ADD` arm of
+`ggml_cuda_try_fuse()` behind `norm_q8_1_match(i+3)` and carries its own alias rule (add may alias x/r exactly,
+mul2 may alias x/r for one row / exactly for several, never weights or each other).  `GGML_CUDA_FUSE_NORM_PP` is
+a **kill-switch** (default ON on RDNA3_0/RDNA4); `GGML_CUDA_FUSE_NORM_PP_CENSUS=1` is a **diagnostic**:
+`NORM_PP FUSE <add> + <mul2> ncols=<n> rows=<r> q8_1=<0|1>` once per output name and row class, and
+`NORM_PP REFUSE <add> <reason> rows=<r>` once (INFO, so `-lv 4`).  Gate: `scripts/gate-glimmer-norms.sh` (gate 92);
+`exact` register row `r674-glimmer-sandwich-norms`; `GREEDY-PURITY.md` §136; `INVARIANTS.md` r674.
