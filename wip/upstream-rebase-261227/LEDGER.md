@@ -14,7 +14,7 @@ gates this hop ran.
 |---|---|---|---|---|---|---|---|---|---|
 | **HOP-0** | baseline `6a7539b8c` (r674) | – | `3a418d240` | – | ok (`all` at r674 release) | `7e6229b260f6` (4B Q8_0 3-GPU, `-c 4096 -n 24`) | – | inherited r674 release evidence | **DONE** (baseline) |
 | **HOP-1** | `9c6a37dab..e7f360d90` | 15 | `845307a01` | PASS (0 LOST) | ok (`all`) | `7e6229b260f6` == HOP-0 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `8062/8062` x3; coherence 1 GPU + 3-GPU; gpu-faults clean; T-3 shared files OK; evidence recorded on `845307a01` | **DONE** 2026-12-27 |
-| **HOP-2** | `e7f360d90..3c13a6e30` | 14 | — | — | — | — | — | — | **NEXT** |
+| **HOP-2** | `e7f360d90..3c13a6e30` | 14 | `f43133ac9` | PASS (0 LOST) | ok (`all`) | `7e6229b260f6` == HOP-1 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `8095/8095` x3; MUL_MAT `4053/4053` ROCm0; width probe PASS; `gate-moe-cache-cli` arms A-E PASS (F pre-fix control SKIP: no pre-r507 binary); cross-arch fingon/halo build+coherence PASS; gpu-faults clean; T-3 shared files OK; evidence recorded on `f43133ac9` | **DONE** 2026-12-27 |
 | **HOP-3** | `3c13a6e30..fd36a77cf` | 4 | — | — | — | — | — | — | pending (structural stop expected at `fa786e7e9`) |
 | **HOP-4** | `fd36a77cf..96585a55b` | 6 | — | — | — | — | — | — | pending (final re-cut) |
 
@@ -61,3 +61,31 @@ gates this hop ran.
   `coherence`, `gate-prefill-logits`, `flash-attn-op-matrix`.
 - **Cross-arch:** not run — hop touched no HIP/CUDA kernel or default-on HIP path (OpenCL/SYCL/Vulkan, CPU
   arch asm, gemma4 split graph, server/mtmd/tests); `gemma4.cpp` change is a multi-device contiguity fix.
+
+---
+
+## HOP-2 — SYCL/OpenCL/Vulkan, granite residual skip, `--moe-cache-fit` fix, CUDA strided-batched GEMM (`e7f360d90..3c13a6e30`) — DONE 2026-12-27
+
+- **Commits:** 14 carried, all with `-x` trailers; carry tip `8d23049703a6a253157e3b95d4aaad0bf8ad26ce`,
+  tree `f43133ac90da80325f5c61878d6f574788cea75a`.
+- **Conflicts:** none (all auto-merged).  Key shared-file semantic checks (T-3): `common/common.cpp`
+  (`3bc92c891` 8-retry MoE-cache-fit loop + larger reduction present, delivery `common_moe_cache_fit`
+  upstream-cache-dormant hunk kept; D402); `src/llama-graph.cpp` (`358311e5f` granite `f_embedding_scale != 1.0f`
+  condition present); `ggml/src/ggml-cuda/mm.cu` (`3c13a6e30` `cublasGemmStridedBatchedEx` per-dim-3 hunk present
+  in the delivery void-impl; delivery MMQ/MMB/quantize paths untouched); `tests/test-backend-ops/gemm.cpp` new
+  BF16 broadcast dim-3 case present (line 2003); SYCL/OpenCL/Vulkan and attention/gemm test additions present
+  with delivery cases preserved.  T-3 delivery line multisets identical on all 37 shared files.
+- **Guard:** `preserve.py --before e7f360d90 32f169297 --after 3c13a6e30 8d2304970` **PASS** (LOST 0; FA 7742,
+  files 1233, options 25, defines 244, env 722; 24 pre-existing unreachable tile instances).
+- **Gates:** build `all` rc 0; coherence Qwen3.5-4B Q8_0 `111 chars sha=7e6229b260f6` (3-GPU `-sm tensor`,
+  `-c 4096 -n 24`, no `-lv`) == HOP-1; canonical `gate-prefill-logits.sh` **0.000000 / 100.000 %**
+  (Qwen3.8-27B Q8_0, GPU journal clean); `test-backend-ops -o FLASH_ATTN_EXT` **8095/8095** x3 ROCm backends;
+  `test-backend-ops -b ROCm0 -o MUL_MAT` **4053/4053** (includes the new strided-batched dim-3 case);
+  `test-logits-width-probe` P=4096/512 KV=q8_0 4B `width_purity=PASS` (worst maxdiff 0);
+  `gate-moe-cache-cli.sh` arms A-E **PASS 42/42** (F pre-fix control **SKIP**: no pre-r507 build available, E3
+  non-vacuity PASS; log `/tmp/gate-moecache-hop2.log`); `check-gpu-faults.sh` clean.
+- **Cross-arch:** `fingon` (gfx1100) fetched bundle, whole-set `all` build rc 0, coherence 9B Q8_0
+  `116 chars sha=0fcee4c7c9cb`; `halo` (gfx1151) fetched bundle, whole-set `all` build rc 0, coherence 4B Q8_0
+  `111 chars sha=7e6229b260f6`.  Evidence recorded for tree `f43133ac90da80325f5c61878d6f574788cea75a`:
+  `coherence`, `gate-prefill-logits`, `flash-attn-op-matrix`, `mul-mat-op-matrix`, `width-probe`,
+  `gate-moe-cache-cli`, `cross-arch-coherence`.

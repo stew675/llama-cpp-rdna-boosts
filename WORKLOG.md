@@ -16,6 +16,24 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261227.036 (r674) -- upstream re-base `upstream-rebase-261227`: HOP-2 carried (`e7f360d90..3c13a6e30`)
+
+**HOP-2 (DONE 2026-12-27).** 14 commits carried, all auto-merged, carry tip `8d2304970`, tree
+`f43133ac90da80325f5c61878d6f574788cea75a`.  Key shared-file semantic unions preserved: `3bc92c891`
+`--moe-cache-fit` 8-retry loop in `common/common.cpp` with the delivery upstream-cache-dormant hunk (D402);
+`358311e5f` granite `f_embedding_scale != 1.0f` in `src/llama-graph.cpp`; `3c13a6e30` strided-batched dim-3
+`cublasGemmStridedBatchedEx` hunk in `ggml-cuda/mm.cu` without touching delivery MMQ/MMB/quantize routes;
+new `gemm.cpp` BF16 dim-3 test case.  `preserve.py` PASS (LOST 0; FA 7742 unchanged); T-3 delivery line
+multisets OK on all 37 shared files.  Whole-set `all` build rc 0; coherence Qwen3.5-4B Q8_0 111 chars
+`sha=7e6229b260f6` == HOP-1; canonical `gate-prefill-logits.sh` **0.000000 / 100.000 %**;
+`test-backend-ops -o FLASH_ATTN_EXT` **8095/8095** x3; `-b ROCm0 -o MUL_MAT` **4053/4053**;
+`test-logits-width-probe` P=4096/512 q8_0 `width_purity=PASS`; `gate-moe-cache-cli.sh` arms A-E PASS 42/42
+(F pre-fix control SKIP: no pre-r507 binary, E3 non-vacuity PASS); GPU faults clean.  Cross-arch: fingon
+(gfx1100) and halo (gfx1151) fetched bundle, whole-set builds rc 0, coherence 9B `0fcee4c7c9cb` and 4B
+`7e6229b260f6` PASS.  Evidence recorded on tree `f43133ac90da80325f5c61878d6f574788cea75a` (`coherence`,
+`gate-prefill-logits`, `flash-attn-op-matrix`, `mul-mat-op-matrix`, `width-probe`, `gate-moe-cache-cli`,
+`cross-arch-coherence`).  Next: HOP-3 (`3c13a6e30..fd36a77cf`, 4 commits, `--act-type bf16` likely structural).
+
 ## 261227.035 (r674) -- upstream re-base campaign `upstream-rebase-261227` opened; HOP-1 carried (`9c6a37dab..e7f360d90`)
 
 **Campaign.** Opened `wip/upstream-rebase-261227/` and delivery branch `rebase-261227` (off `main`) to re-base the

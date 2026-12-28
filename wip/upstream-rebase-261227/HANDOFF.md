@@ -5,21 +5,21 @@ named risks), `PROCEDURE.md` (one-hop manual), `TRAPS.md` (binding, especially �
 
 ## 0. The one-line state
 
-Campaign open; **HOP-0 and HOP-1 are DONE** (2026-12-27).  Delivery release still
+Campaign open; **HOP-0, HOP-1 and HOP-2 are DONE** (2026-12-27).  Delivery release still
 **`v20-9c6a37dab-r674`** (base `9c6a37dab`, tip `6a7539b8c`, tree `3a418d240bc807831cc34eeebfbc3a6ee7e140e4`).
-Pinned upstream snapshot is **`96585a55b`** (39 commits ahead; HOP-1 carried 15).  `~/llama.cpp` carry branch
-is at `32f169297` (tree `845307a01204c2a140b8268772b48f7187ae481e`) with the `all` build current at that tree.
-Next: **HOP-2** (`e7f360d90..3c13a6e30`, 14 commits).
+Pinned upstream snapshot is **`96585a55b`** (39 commits ahead; HOP-1+2 carried 29).  `~/llama.cpp` carry branch
+is at `8d2304970` (tree `f43133ac90da80325f5c61878d6f574788cea75a`) with the `all` build current at that tree.
+Next: **HOP-3** (`3c13a6e30..fd36a77cf`, 4 commits, includes `fa786e7e9` `--act-type bf16`).
 
 | | |
 |---|---|
 | delivery repo branch | `rebase-261227` (from `main`; records committed there; not merged) |
-| `~/llama.cpp` branches | `master` = `96585a55b`; `rebase-261227/up` = `e7f360d90` (HOP-1 point); `rebase-261227/carry` = `32f169297`; `rdna-boosts` = `6a7539b8c` (untouched) |
-| current state | HOP-1 DONE; HOP-2 next; HOP-3 expected structural stop at `fa786e7e9`; HOP-4 final |
+| `~/llama.cpp` branches | `master` = `96585a55b`; `rebase-261227/up` = `3c13a6e30` (HOP-2 point); `rebase-261227/carry` = `8d2304970`; `rdna-boosts` = `6a7539b8c` (untouched) |
+| current state | HOP-1+2 DONE; HOP-3 next; expected structural stop at `fa786e7e9`; HOP-4 final |
 | maps | `CONFLICT-MAP.tsv`, `HOP-PLAN.md`/`.tsv`, `work/wholesale-merge-conflicts.txt` |
 | tools | `tools/hop.sh` (adapted to `rebase-261227/carry\|up`), `tools/preserve.py`, `tools/scope.py` |
 | working tree | clean at close; verify with `git -C ~/llama.cpp status --porcelain` |
-| evidence | HOP-1 tree `845307a01204c2a140b8268772b48f7187ae481e` has `coherence`, `gate-prefill-logits`, `flash-attn-op-matrix` PASS in `~/.cache/rdna-boosts/evidence` |
+| evidence | HOP-2 tree `f43133ac90da80325f5c61878d6f574788cea75a` has `coherence`, `gate-prefill-logits`, `flash-attn-op-matrix`, `mul-mat-op-matrix`, `width-probe`, `gate-moe-cache-cli`, `cross-arch-coherence` PASS in `~/.cache/rdna-boosts/evidence` |
 
 ## 1. Exact next actions (start of the next session)
 
@@ -27,26 +27,27 @@ Next: **HOP-2** (`e7f360d90..3c13a6e30`, 14 commits).
    (`96585a55b40f7262bffabb0093e13ed3de24f4e7`).  If it moved, stop and ask before re-pinning (T-42).
 2. Verify clean tree and branch: `git -C ~/llama.cpp status --porcelain` empty,
    `git -C ~/llama.cpp rev-parse --abbrev-ref HEAD` == `rebase-261227/carry`,
-   HEAD == `32f169297` (tree `845307a01204c2a140b8268772b48f7187ae481e`), no `CHERRY_PICK_HEAD`/`MERGE_HEAD`.
-3. Set up HOP-2:
+   HEAD == `8d2304970` (tree `f43133ac90da80325f5c61878d6f574788cea75a`), no `CHERRY_PICK_HEAD`/`MERGE_HEAD`.
+3. Set up HOP-3:
    ```bash
    cd ~/llama.cpp
-   git branch -f rebase-261227/up 3c13a6e30
-   ~/llama-cpp-rdna-boosts/wip/upstream-rebase-261227/tools/hop.sh e7f360d90..3c13a6e30
+   git branch -f rebase-261227/up fd36a77cf
+   ~/llama-cpp-rdna-boosts/wip/upstream-rebase-261227/tools/hop.sh 3c13a6e30..fd36a77cf
    ```
-   Conflicts expected (write `work/hop-2-conflicts.txt` via `git merge-tree` before starting):
-   `common/common.cpp` (`3bc92c891` `--moe-cache-fit` fix, D402/T-304), `src/llama-graph.cpp` (`358311e5f`
-   granite residual skip, T-305), `ggml/src/ggml-cuda/mm.cu` and `tests/test-backend-ops/gemm.cpp`
-   (`3c13a6e30` strided batched GEMM, T-302), plus SYCL/OpenCL/Vulkan and attention-test files.  Resolve with
-   Q1/Q2 union; run the §5.1 ladder (build, coherence 111 chars `7e6229b260f6`, KLD, FA 8062, GPU faults).
-   Because the hop touches `mm.cu` (delivery block 0012) and shared backend/test files, run `MUL_MAT` op matrix
-   and width probe if `mm.cu` dispatch changed; cross-arch `fingon`/`halo` building/coherence is advisable once
-   the hop closes.
-4. HOP-3 (`3c13a6e30..fd36a77cf`) has the big one: `fa786e7e9` `--act-type bf16` across 20 shared files.  Carry
-   commit by commit until the structural conflict; **stop and ask the maintainer before any choice that would
-   drop or narrow delivery BF16/default code** (D601/Q3).  The ping-pong re-cut at that conflict requires
-   explicit maintainer approval per `AGENTS.md` rules 12/13/14 (block structure / release cut); do not proceed
-   to a re-cut or `main` merge/tag/push on a green tree alone.
+   Commits: `c75707e2f` CUDA skinny mul_mat (touches `mm.cu`, `gemm.cpp` — union, keep delivery bands/tests,
+   T-302), `fa786e7e9` `--act-type bf16` across 20 shared files (T-300; likely structural conflict — carry until
+   the conflict stops, resolve union if it is few lines, if structural/decision stop, abort BEFORE staging and
+   ask the maintainer for the ping-pong re-cut approval), `a83f1919f` nvcc unroll workaround (5 shared FA/mmvf
+   files — compiler guard must not touch HIP codegen, T-303), `fd36a77cf` sampling top-k from logits (3 shared —
+   keep delivery exact top-k fast path, run `gate-fast-topk-penalties.sh`, T-301).  Generated docs owed for
+   `--act-type` (`scripts/check-gen-docs.sh`), folded at re-cut into the last official arg.cpp-touching block.
+   After the hop (or re-cut) run the §5.1 ladder: build, coherence 111 chars `7e6229b260f6` (4B 3-GPU), KLD,
+   FA matrix, width probe, MUL_MAT/MUL_MAT_ID if `mm.cu` changed, sampling gates/op tests, cross-arch
+   fingon/halo, GPU faults.
+4. HOP-3 includes the big one: `fa786e7e9` `--act-type bf16` across 20 shared files.  **Stop and ask the
+   maintainer before any choice that would drop or narrow delivery BF16/default code** (D601/Q3).  The
+   ping-pong re-cut at that conflict requires explicit maintainer approval per `AGENTS.md` rules 12/13/14
+   (block structure / release cut); do not proceed to a re-cut or `main` merge/tag/push on a green tree alone.
 
 ## 2. Named risks to keep in view (details in `README.md` §2 / `TRAPS.md` §B)
 
