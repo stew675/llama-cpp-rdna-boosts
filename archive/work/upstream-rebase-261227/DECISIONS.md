@@ -88,4 +88,4 @@ tag, push, `main` merge or block structure change is approved by this row.
 maintainer's decision (`AGENTS.md` authorization stop).  Findings to review: block `0006` MMB cache
 zombie-buffer reuse fix (PR #550 regression, arithmetic unchanged), block `0014` sampling union +
 `gate-fast-topk-penalties.sh` hipBLASLt pin, block `0000` GDN test-case signature mapping and
-`gate-hc-base-copy.sh` attributed anchor (`a6aa7c878368`).  **Status:** OPEN — awaiting the maintainer.
+`gate-hc-base-copy.sh` attributed anchor (`a6aa7c878368`).  **Status:** **APPROVED 2026-12-28 — EXECUTED 2026-12-28**: merged `rebase-261227` to `main`, tagged/pushed `v20-96585a55b-r677`, refreshed and pushed the personal fork `rdna-boosts` (`b72faa48b`), off-host container build on `radiance` in progress (`scripts/build-containers.sh --verify-only` owed once the worker reports).  Campaign archived to `archive/work/upstream-rebase-261227/`.

@@ -87,7 +87,7 @@ F32 base (base PPL 5.9322).  On/off arms exit 0 on Qwen3.5-4B (dense/FA/GDN), Qw
 `-ot` disabling pipeline parallelism logs `two-lane prefill enabled` under BF16.  `scan` note: `scripts/check-rung-file-sets.py` 0
 unexplained, `validate-set.sh` PASS, `check-credit.sh`, `check-gen-docs.sh`, `check-shlib-symbols.sh` 16/16, `check-offline-tests.sh` PASS.
 See `INVARIANTS.md` r675, `GREEDY-PURITY.md` §137, `ENVIRONMENT.md`/`DIAGNOSTIC.md` §4, `WORKLOG.md` 261227.039 and the campaign
-`wip/upstream-rebase-261227/LEDGER.md`.
+`archive/work/upstream-rebase-261227/LEDGER.md`.
 
 ### 261227.031 amendment (r673, GitHub issue #676, register @zbldr): restore per-table routed host-weight splits on the cache-off path (`0019`)
 

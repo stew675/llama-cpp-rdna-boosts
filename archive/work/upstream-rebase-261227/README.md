@@ -1,9 +1,10 @@
 # CAMPAIGN — re-base the `v20-9c6a37dab-r674` delivery set onto the 2026-12-27 upstream snapshot (`96585a55b`), by ping-pong ladder
 
-**Status: CLIMB COMPLETE 2026-12-28; promotion awaits maintainer approval (`DECISIONS.md` D603).**  Final re-cut
-on pristine `96585a55b` at tree `83bb8dc837e473ca18a4c1e861b620f4b2fc17fc` (release `v20-96585a55b-r677`); the
-delivery on `main` stays on `v20-9c6a37dab-r674` until the maintainer approves promotion.  Method and
-carried traps come from [`archive/work/upstream-rebase-261224/`](../../archive/work/upstream-rebase-261224/README.md)
+**Status: RELEASED 2026-12-28 as `v20-96585a55b-r677`; campaign archived.**  Final re-cut on pristine `96585a55b` at tree
+`83bb8dc837e473ca18a4c1e861b620f4b2fc17fc` (derived tip `b72faa48b`); merged to `main`, tagged/pushed, fork
+`rdna-boosts` refreshed and pushed, off-host container build on `radiance` in progress (queue: `build-containers.sh 
+--verify-only` once the worker reports the tag pushed).  See `WORKLOG.md` 261228.001/.002.  Method and
+carried traps come from [`archive/work/upstream-rebase-261224/`](../upstream-rebase-261224/README.md)
 and its predecessors (`archive/work/upstream-rebase-261220/`, `...-261216/`, `...-261206/`).
 
 **Delivery-repo branch:** `rebase-261227` (keep `main` stable; merge at promotion).

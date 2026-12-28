@@ -16,6 +16,38 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261228.002 (r677) -- release actions: `v20-96585a55b-r677` promoted to `main`, tagged/pushed, fork `rdna-boosts` refreshed; off-host container build in progress
+
+**Promotion.**  Maintainer approval received (D603).  `main` fast-forwarded from `bd5600d3` to `18b57b8d`
+(the final re-cut commit: base `96585a55b`, tree `83bb8dc837e473ca18a4c1e861b620f4b2fc17fc`, derived tip `b72faa48b`).
+Annotated tag **`v20-96585a55b-r677`** placed on `18b57b8d`; pushed `main` + tag to
+`github.com/stew675/llama-cpp-rdna-boosts` (`bd5600d3..18b57b8d` and `[new tag] v20-96585a55b-r677`).
+`release.json` = `v20-96585a55b-r677` (base `96585a55b`, base_tree `df62369cce6e7bd3ca402a48988487746f25455c`,
+tree `83bb8dc8...`, tip `b72faa48b`, 20 official + 0300 = 21 default blocks, 0 optional).
+
+**Personal fork.**  `scripts/fork-refresh.sh --build --gates --push --yes`: strict 21/21 apply at `96585a55b`;
+applied tree `83bb8dc8...` == `release.json.tree`; applied tip `b72faa48b` == `release.json.tip`; whole-set `all`
+build rc 0; `check-shlib-symbols.sh` PASS; coherence PASS; canonical `gate-prefill-logits.sh` **0.000000 /
+100.000%** PASS; force-with-lease push `6a7539b8c...b72faa48b` to
+`git@github.com:stew675/llama.cpp.git` `rdna-boosts` (personal fork only).  Fork tip is the reproducible
+`b72faa48b`.
+
+**Off-host containers (in progress).**  Worker `radiance` refreshed per `CONTAINERS.md`: repo synced to
+`18b57b8d`, `~/bin/rdna-container-watch.sh` and `~/bin/rdna-validate-gpu.sh` re-installed from the tag scripts;
+`FORCE_TAG=v20-96585a55b-r677 ~/bin/rdna-container-watch.sh` triggered at `04:38:19` (`attempt 1/3`, source
+exported at `18b57b8d`, log `~/.cache/rdna-containers/build-v20-96585a55b-r677.log`).  At record time the 11-arch
+ROCm 10.2 build was still running (76 %, ~21 min elapsed) and `last-built` still read
+`v20-9c6a37dab-r674`; pre-build local `scripts/build-containers.sh --verify-only` reported the expected 4
+missing tags / 2 present.  **`scripts/build-containers.sh --verify-only` is owed once the worker reports the tag
+pushed** (do not assume the push exit status proves the tags resolve, issue #364).
+
+**Records / archive.**  Campaign archived whole to `archive/work/upstream-rebase-261227/` (no `wip/` stub);
+`wip/CAMPAIGNS.md` closed note; `patches/README.md` reference updated.  Follow-up items filed as `TODO.md`
+`#502` (final-tree cross-arch validation on `fingon`/`halo`), `#503` (final-tree release/blocker gate evidence,
+gate-16 extra shapes and BF16 candidate arms), `#504` (MTP four-axis Protocol A on the final tree), `#505`
+(catalogue upstream `GGML_SYCL_DNN_DETERMINISTIC` or record out-of-scope).  This post-release records commit
+follows the `18b57b8d` release commit on `main`; the tag stays at `18b57b8d`.
+
 ## 261228.001 (r677) -- `upstream-rebase-261227` HOP-3/HOP-4 carried, blockers resolved, final re-cut at `96585a55b`; campaign awaiting maintainer approval
 
 **Blocker 1 -- `gate-hc-base-copy` attributed and fixed.**  Rebuilt r674 in `~/llama.cpp` and reproduced the failure byte-for-byte (same `a6aa...` text and `dead=40/551.1 MiB`), proving it predates the re-base.  Release bisect (`r512`->`r537`->`r548`->`r567`->`r584`->`r674`) attributed the text moves to three intentional delivery changes: `r537` PR #513 Q8_1 block-sum correction (`e52f27fb3492`->`f9f7ff2685ed`), `r567` correctness audit A2 Q8_0-up fused HC mixer bit-identical to chain (`->35bf3ef78c6c`), and `r584` issue #592 restored RDNA few-row WMMA W=9..16 (`->a6aa7c878368`, holding through r674).  The census regression was `r549` PR #550: its overlap invalidation eagerly `pool_stack_kill`ed quantized activation-cache blocks mid-graph, leaving them dead-but-blocked under newer blocks (the issue #290 class; r548 passes with retained 159.1 MiB, r549 reads 641.9 MiB).  Folded a block `0006` fix: invalidation zombie-marks entries and keeps buffers on the owning stream's cache for best-fit reuse; foreign streams were already zombie-marked and never killed; all buffers are released at graph end.  `gate-hc-base-copy.sh` ANCHOR re-recorded to `a6aa7c878368` with the attribution chain in its header; full gate PASS (`mmb=4 bf16=1 dead<=1`, retained 123.1/123.1/114.1 MiB per device, cache-off `bf16=0`, `MUL_MAT_ID` 119/119).
