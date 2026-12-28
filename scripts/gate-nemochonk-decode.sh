@@ -12,7 +12,9 @@
 #   rows ascending.  Both switches are default ON with a kill switch:
 #     LLAMA_NEMOCHONK_DECODE_INDEXER=0  restores the dense reference indexer at decode width (exact A/B)
 #     LLAMA_NEMOCHONK_DECODE_SPARSE=0   restores the dense top-k mask + dense attention fallback
-#                                       (a kernel-family switch: the greedy text may differ on a near tie)
+#                                       (a kernel-family switch: the greedy text may differ on a near tie);
+#                                       F16 K/V at decode width uses the sparse tile kernel over the dense
+#                                       top-k mask (r671), the other KV types keep the kv_rows form
 #
 # WHAT IT CHECKS  (every criterion HARD; 0 = PASS)
 #   * `default` short prompt (Q4_K_XL, `-lme mirror`, pinned MOE_EXPERT_HEATMAP=load
@@ -33,6 +35,10 @@
 #     decode-width (n_tokens <= 7) census line (only the prefill n_tokens=8188 one).  Graph capture is
 #     disabled for this arm because the census synchronises the stream (the op skips its host-side
 #     census under capture).
+#   * F16 K/V decode/verify arms (r671): the 8K `-n 20` default anchor `110 chars sha=c9756d944848` and
+#     `LLAMA_NEMOCHONK_DECODE_SPARSE=0` `105 chars sha=6dc6594e5d70`; the two differ (non-vacuity of the
+#     decode-sparse kill switch on F16), and the `LLAMA_NEMOCHONK_SPARSE_TOPK_CENSUS=1` `-lv 4` arm logs a
+#     decode-width sparse-FA census line (`n_tokens <= 8`, `ncols1=1`) by default and none under `=0`.
 #   * no abort/assert/signal in any arm; GPU journal clean over the gate window (`--no-faults` skips).
 #
 # Usage: ./scripts/gate-nemochonk-decode.sh [--no-faults] [--keep]
@@ -41,7 +47,7 @@
 set -uo pipefail
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LLAMA_CLI="${LLAMA_CLI:-$HOME/llama.cpp/build-rocm/bin/llama-cli}"
-MODEL="${MODEL:-/llm/models/NemoChonk/Nano-95B-A7B-Preview/Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf}"
+MODEL="${MODEL:-/llm/models/NemoChonk/Nano-95B-A7B-Preview/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf}"
 PROMPT_SHORT="${PROMPT_SHORT:-Write three short sentences about the ocean.}"
 PROMPT_8K="${PROMPT_8K:-$REPO_DIR/wip/nemochonk-followup/prompts/prompt-8192.txt}"
 PROMPT_131K="${PROMPT_131K:-$REPO_DIR/wip/nemochonk-followup/prompts/prompt-131072.txt}"
@@ -90,6 +96,23 @@ run_arm() { # name envs lv args...
     printf '%s' "$log" > "$WORK/$name.path"
     return 0
 }
+run_arm_f16() { # name envs lv args...
+    local name="$1" envs="$2" lv="$3"
+    shift 3
+    local log="$WORK/$name.log"
+    local -a lv_args=()
+    [ "$lv" = 4 ] && lv_args=(-lv 4)
+    # shellcheck disable=SC2086
+    env $envs HIP_VISIBLE_DEVICES="$GPU" MOE_EXPERT_HEATMAP=load ROCBLAS_USE_HIPBLASLT=0 \
+        HSA_DISABLE_COREDUMP_ON_EXCEPTION=1 \
+        timeout "$TIMEOUT" "$LLAMA_CLI" -m "$MODEL" \
+        -ngl 99 -ncmoe 40 -lme mirror -fa on -ctk f16 -ctv f16 --load-mode dio \
+        -b 8192 -ub 8192 -t 8 --seed 42 --temp 0 --single-turn --no-display-prompt \
+        "${lv_args[@]}" "$@" >"$log" 2>&1
+    printf '%s' "$?" > "$WORK/$name.rc"
+    printf '%s' "$log" > "$WORK/$name.path"
+    return 0
+}
 rc_of() { cat "$WORK/$1.rc"; }
 log_of() { cat "$WORK/$1.path"; }
 summary_of() { python3 "$REPO_DIR/scripts/extract-generated.py" "$(log_of "$1")" 2>/dev/null | tail -1; }
@@ -116,8 +139,15 @@ run_arm 131k-bothoff   "LLAMA_NEMOCHONK_DECODE_INDEXER=0 LLAMA_NEMOCHONK_DECODE_
 run_arm census-default "LLAMA_NEMOCHONK_INDEXER_TOPK_CENSUS=1 GGML_CUDA_DISABLE_GRAPHS=1" 4 -f "$PROMPT_8K" -n 16 -c 16384
 run_arm census-off     "LLAMA_NEMOCHONK_INDEXER_TOPK_CENSUS=1 LLAMA_NEMOCHONK_DECODE_INDEXER=0 GGML_CUDA_DISABLE_GRAPHS=1" 4 -f "$PROMPT_8K" -n 16 -c 16384
 
+# ---- 4. F16 K/V decode/verify arms (r671: sparse tile kernel over the dense top-k mask) -----
+run_arm_f16 f16-8k-default "" "" -f "$PROMPT_8K" -n 20 -c 16384
+run_arm_f16 f16-8k-nospares "LLAMA_NEMOCHONK_DECODE_SPARSE=0" "" -f "$PROMPT_8K" -n 20 -c 16384
+run_arm_f16 f16-census-default   "LLAMA_NEMOCHONK_SPARSE_TOPK_CENSUS=1 GGML_CUDA_DISABLE_GRAPHS=1" 4 -f "$PROMPT_8K" -n 16 -c 16384
+run_arm_f16 f16-census-nospares  "LLAMA_NEMOCHONK_SPARSE_TOPK_CENSUS=1 LLAMA_NEMOCHONK_DECODE_SPARSE=0 GGML_CUDA_DISABLE_GRAPHS=1" 4 -f "$PROMPT_8K" -n 16 -c 16384
+
 for arm in short-default short-noindexer short-nospares 8k-default 131k-64 \
-           131k-default 131k-noindexer 131k-nospares 131k-bothoff census-default census-off; do
+           131k-default 131k-noindexer 131k-nospares 131k-bothoff census-default census-off \
+           f16-8k-default f16-8k-nospares f16-census-default f16-census-nospares; do
     if [ "$(rc_of "$arm")" = 0 ]; then pass "$arm exit 0"; else fail "$arm exit $(rc_of "$arm")"; fi
     if grep -qE "GGML_ASSERT|terminate called|Segmentation fault|Aborted|ROCm error" "$(log_of "$arm")"; then
         fail "$arm aborted/faulted (see $(log_of "$arm"))"
@@ -180,6 +210,30 @@ else
     pass "LLAMA_NEMOCHONK_DECODE_INDEXER=0 logs no decode-width indexer census (dense reference)"
 fi
 grep -qE "indexer-topk census: n_kv=[0-9]+ n_tokens=8188 " "$OLOG" && pass "census-off still reached prefill width (n_tokens=8188)" || fail "census-off did not reach prefill width"
+
+# F16 arms (r671)
+F16A="$(summary_of f16-8k-default)"
+[ "$F16A" = "110 chars sha=c9756d944848" ] && pass "F16 8K default anchor: $F16A" || fail "F16 8K default anchor moved: '$F16A' (expect 110 chars sha=c9756d944848)"
+F16N="$(summary_of f16-8k-nospares)"
+[ "$F16N" = "105 chars sha=6dc6594e5d70" ] && pass "F16 8K nospares anchor: $F16N" || fail "F16 8K nospares anchor moved: '$F16N' (expect 105 chars sha=6dc6594e5d70)"
+F16H="$(hash_of f16-8k-default)"; F16NH="$(hash_of f16-8k-nospares)"
+if [ -n "$F16H" ] && [ -n "$F16NH" ] && [ "$F16H" != "$F16NH" ]; then
+    pass "F16 default ($F16H) != nospares ($F16NH): the decode sparse switch reaches F16 arithmetic"
+else
+    fail "F16 default ($F16H) and nospares ($F16NH) read the same text: the F16 sparse path is inert"
+fi
+F16CLOG="$(log_of f16-census-default)"
+F16OLOG="$(log_of f16-census-nospares)"
+if grep -qE "sparse FA census: n_kv=[0-9]+ n_tokens=([1-8]) .*ncols1=1" "$F16CLOG"; then
+    pass "F16 default logs a decode-width sparse-FA census line ($(grep -E 'sparse FA census: n_kv=[0-9]+ n_tokens=([1-8]) ' "$F16CLOG" | tail -1 | sed -E 's/.*n_tokens=([0-9]+).*ncols1=([0-9]+).*/n_tokens=\1 ncols1=\2/'))"
+else
+    fail "F16 default logged no decode-width sparse-FA census line (see $F16CLOG)"
+fi
+if grep -qE "sparse FA census: n_kv=[0-9]+ n_tokens=([1-8]) .*ncols1=1" "$F16OLOG"; then
+    fail "F16 LLAMA_NEMOCHONK_DECODE_SPARSE=0 still logged a decode-width sparse-FA census line"
+else
+    pass "F16 LLAMA_NEMOCHONK_DECODE_SPARSE=0 logs no decode-width sparse-FA census (dense fallback)"
+fi
 
 if [ "$FAULTS" = 1 ] && [ -x "$REPO_DIR/scripts/check-gpu-faults.sh" ]; then
     logs=()

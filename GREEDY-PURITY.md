@@ -4423,3 +4423,35 @@ pinned): 131K `-n 512` plain 57.2 vs 51.8 t/s (sparse on vs off), MTP-3 63.4 vs 
 §71; `benchmarks/2026-12-27-nemochonk-decode-promotion.md`; `archive/work/nemochonk-prefill/MEASUREMENTS.md` §30-§32;
 `WORKLOG.md` 261227.020; gates `scripts/gate-nemochonk-decode.sh` (91) and `scripts/gate-moe-devremap-partial.sh` (88,
 `pool-*` arms).
+
+## 134 (r671, release r671, block `0012`) — F16 K/V decode/verify-width sparse attention moves to the sparse tile kernel; a kernel-family switch inside the same kill switch
+
+**Claim.**  At decode/verify width (`n_tokens / k->ne[3] <= 8`) an F16 K/V pair now takes the dense `[n_kv, n_tokens]`
+top-k mask branch with `attn_n_kv_max = n_top`, so the chooser runs the F16-only sparse tile kernel over the mask's
+visible cells; the r667 `kv_rows` + compact-mask form remains the route for the other KV types (its q8_0/BF16 tile
+fallback has no sparse arm at `ncols < 16`).  The two sparse forms do not share a reduction order with each other or
+with the dense fallback, so F16 greedy text moves at a near tie; the dense mask is still materialised and stays exact
+if a dense kernel is chosen (softcap/bias/shape ineligible).  `LLAMA_NEMOCHONK_DECODE_SPARSE=0` restores the dense
+top-k mask + dense attention fallback for **every** KV type (the F16 route shares the same switch).
+
+**Rule.**  The F16 decode route is a `family-switch` row (`r671-nemochonk-decode-sparse-f16`) beside the q8_0 row
+(`r667-nemochonk-decode-sparse`), default ON with the existing `LLAMA_NEMOCHONK_DECODE_SPARSE=0` kill switch; a
+near-tie text difference is permitted and the absolute limits plus the pinned anchors and gate 91 F16 census arms
+remain the hard checks.  Non-F16 KV types keep their r667 path unchanged.
+
+**Numbers.**  F16 decode-width point (`gate-prefill-logits.sh --record --ab "LLAMA_NEMOCHONK_DECODE_SPARSE=0"` on
+NemoChonk Q8_K_XL, `--kv f16 --ctx 4096 --chunks 1 --ub 1 --extra "-ncmoe 40 -lme mirror"`, 4096 scored tokens, `n_kv`
+grows past `top_k = 2048` so the branch is reached): base PPL **7.2074**, candidate mean KLD **0.000054** / same-top-p
+**99.805 %** -- inside the absolute 0.005 / 98.0 % limits.  There is no §46 same-kernel ubatch control at `ub = 1`
+(every ubatch is one token), so the point is recorded against the absolute limits beside the q8_0 sibling
+(`r667-nemochonk-decode-sparse`: 0.000509 / 98.876 %; base PPL 7.2156).  F16 8K pinned text (`-n 20`, no
+`-lv`): default **`110 chars sha=c9756d944848`**, nospares **`105 chars sha=6dc6594e5d70`** (the switch reaches F16
+arithmetic); existing q8_0 anchors (`6ef84c3c8334`, `c9756d944848`, `271c568b23d5`, `efaa7f631349` vs `09e9ab7224e3`)
+are unchanged.  Throughput A/B on 2x R9700 F16 KV, NemoChonk UD-Q4_K_XL (`-sm tensor -c 262144 -np 4 -kvu -ub 1024`,
+MTP-3, greedy, `ROCBLAS_USE_HIPBLASLT=0`, fresh server): 32K/131K/261K ms/step **23.23 -> 22.35**, **27.90 -> 25.20**,
+**32.12 -> 27.62**; plain 32K/131K **14.08 -> 13.17**, **14.59 -> 14.23** ms/token.
+
+**Record.**  `scripts/numeric-defaults.tsv` row `r671-nemochonk-decode-sparse-f16`; `INVARIANTS.md` r671;
+`DIAGNOSTIC.md` / `ENVIRONMENT.md` §71; `benchmarks/2026-12-27-pr672-nemochonk-f16-sparse-decode.md`;
+`WORKLOG.md` 261227.028; gate 91 `scripts/gate-nemochonk-decode.sh` (F16 8K anchors + sparse-FA census arms);
+`archive/work/pr-672-nemochonk-f16-sparse-decode-r665/` with `RESOLUTION.md`.

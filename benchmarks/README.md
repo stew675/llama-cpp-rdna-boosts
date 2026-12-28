@@ -24,6 +24,18 @@ gamut; the **v1** record (curl + `/completion`) is preserved for history.
 > clean-apply build; depth-16384 3-GPU hybrid 38.71 t/s unpinned) and the
 > benchy depth-16384 protocol in `wip/HANDOFF.md`.
 
+## 2026-12-27 — PR #672 F16 KV decode/verify-width sparse attention uses the sparse tile kernel (r671)
+
+**`WORKLOG.md` 261227.028** + [`2026-12-27-pr672-nemochonk-f16-sparse-decode.md`](2026-12-27-pr672-nemochonk-f16-sparse-decode.md) —
+contributor PR #672 (`@briansp2020`, `register`) adapted into block `0012`: F16 K/V at decode/verify width
+(`n_tokens / k->ne[3] <= 8`) takes the dense top-k mask branch with `attn_n_kv_max = n_top`, selecting the F16-only
+sparse tile kernel; non-F16 KV types keep the r667 `kv_rows` form and `LLAMA_NEMOCHONK_DECODE_SPARSE=0` still
+restores the dense fallback for every type.  2x R9700 F16 KV A/B vs the r670 default (NemoChonk UD-Q4_K_XL, MTP-3):
+ms/step 32K/131K/261K **23.23 -> 22.35**, **27.90 -> 25.20**, **32.12 -> 27.62**; plain 32K/131K **14.08 -> 13.17**,
+**14.59 -> 14.23** ms/token.  F16 numeric point `r671-nemochonk-decode-sparse-f16` **0.000054 / 99.805 %** (base PPL
+7.2074); gate 91 gains F16 anchors (`c9756d944848` default vs `6dc6594e5d70` nospares) and decode-width sparse-FA
+census arms; canonical prefill-logit gate, coherence and cross-arch builds clean.
+
 ## 2026-12-27 — PR #671 unified-KV scattered compaction reads cells in windows (r670)
 
 **`WORKLOG.md` 261227.025** + [`2026-12-27-pr671-kv-park-windowed-reads.md`](2026-12-27-pr671-kv-park-windowed-reads.md) —

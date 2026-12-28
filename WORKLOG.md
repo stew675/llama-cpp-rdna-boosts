@@ -16,6 +16,46 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261227.028 (r671, contributor PR #672, register @briansp2020) -- F16 KV decode/verify-width sparse attention uses the sparse tile kernel (`0012`); release `v20-9c6a37dab-r671` prepared
+
+**Submission.**  GitHub PR #672 (`@briansp2020`, `register`) is a 5-line change in `src/llama-graph.cpp` adding the
+F16 K/V check in the r657 dense-fallback branch (`attn_n_kv_max = n_top` when `n_tokens / k->ne[3] <= 8`).  The
+PR's branch was `wip/nemochonk-f16-sparse-decode-r665` and its table was measured against r665, before r667
+promoted decode-width sparse attention through `kv_rows` + compact mask; on r670 the patched `else` is only reached
+with `LLAMA_NEMOCHONK_DECODE_SPARSE=0`.  The report nonetheless identified a real kernel-choice gap: the sparse tile
+kernel over the dense top-k mask is F16-only, so a plain A/B on the current tree was run before deciding.
+
+**Assessment / A/B on r670 default.**  NemoChonk Nano UD-Q4_K_XL, 2x R9700 `-sm tensor -c 262144 -np 4 -kvu -ub 1024`,
+F16 KV, MTP-3, greedy, `ROCBLAS_USE_HIPBLASLT=0`, fresh server per arm, `prompt-{32768,131072,261000}.txt`:
+MTP-3 ms/step **23.23 -> 22.35** (32K), **27.90 -> 25.20** (131K), **32.12 -> 27.62** (261K), accepted t/s
+84.58->91.02 / 99.43->110.50 / 85.90->100.99; plain decode **14.08 -> 13.17** (32K), **14.59 -> 14.23** (131K)
+ms/token.  Draft acceptance was near-identical at 131K/261K (mean len 2.78 vs 2.79, 2.77 vs 2.80).  The PR's idea
+therefore won; it was adapted to the current graph structure rather than landed in the dead fallback branch.
+
+**What landed / placement.**  Block `0012` only (`src/llama-graph.cpp`): F16 K/V at `n_tokens / k->ne[3] <= 8` goes
+through the dense top-k mask branch with `attn_n_kv_max = n_top`, selecting the F16-only sparse tile kernel;
+non-F16 KV types keep the r667 `kv_rows` + compact-mask path.  `LLAMA_NEMOCHONK_DECODE_SPARSE=0` still restores the
+dense fallback for **every** KV type (gated on the shared decode-sparse enable).  No block added, renumbered or
+retired; no new env var/option/`#define`/`TODO` item.  PR #672 was merged into `main` for the formal merged-PR
+acknowledgement, then folded into block `0012`; submission moved to
+`archive/work/pr-672-nemochonk-f16-sparse-decode-r665/` with `RESOLUTION.md`; block `0012`'s commit message carries
+the r671 note; patches `0012`..`0300` and `rdna-boosts-all.patch` regenerated; `release.json` derived with
+`scripts/make-release.sh --release v20-9c6a37dab-r671` (tree `8b4ac82239faef45f4552023ac3dd6e746aa4314`, derived tip
+`74c351302`).  Records: `CONTRIBUTORS.md` PR #672, `patches/README.md` 261227.028, `INVARIANTS.md` r671,
+`GREEDY-PURITY.md` §134, `benchmarks/2026-12-27-pr672-nemochonk-f16-sparse-decode.md`, `benchmarks/README.md`,
+`scripts/numeric-defaults.tsv` row `r671-nemochonk-decode-sparse-f16` (65 rows), `DIAGNOSTIC.md`/`ENVIRONMENT.md`
+§71, gate 91 `scripts/gate-nemochonk-decode.sh` F16 arms + `MODEL` default repointed to `UD-Q4_K_XL`.
+
+**Numeric / text evidence.**  F16 decode-width point (`gate-prefill-logits.sh --record --ab
+"LLAMA_NEMOCHONK_DECODE_SPARSE=0"` on NemoChonk Q8_K_XL, `--kv f16 --ctx 4096 --chunks 1 --ub 1 --extra
+"-ncmoe 40 -lme mirror"`, pins): base PPL 7.2074, candidate **0.000054 / 99.805 %** PASS (within the absolute
+limits; no same-kernel ubatch control at ub=1, sibling of `r667-nemochonk-decode-sparse`).  F16 8K pinned text
+(`-n 20`, no `-lv`): default **`110 chars sha=c9756d944848`**, nospares **`105 chars sha=6dc6594e5d70`**
+(kill-switch non-vacuity); census `LLAMA_NEMOCHONK_SPARSE_TOPK_CENSUS=1 -lv 4`: decode-width `n_tokens=1/3/4
+ncols1=1 ncols2=8 n_kv_max=2048` lines on default, absent under `=0`.  Existing q8_0 gate 91 anchors unchanged and
+`gate-nemochonk-decode.sh` PASS (33 checks).  Full validation is in the release entry 261227.029 and
+`benchmarks/2026-12-27-pr672-nemochonk-f16-sparse-decode.md`.
+
 ## 261227.027 -- `wip/nemochonk-prefill/` campaign closed and archived; continuation campaign `wip/nemochonk-followup/` opened; campaign branch merged to `main`
 
 **Scope.**  Campaign record and `wip/` housekeeping only; no delivery patch artifact changed (`patches/*.patch`,

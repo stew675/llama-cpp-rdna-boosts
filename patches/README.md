@@ -53,6 +53,43 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261227.028 amendment (r671, contributor PR #672, register @briansp2020): F16 KV decode/verify-width sparse attention uses the sparse tile kernel (`0012`)
+
+**What it carries.**  At decode/verify width (`n_tokens / k->ne[3] <= 8`) an F16 K/V pair now takes the dense
+top-k mask branch and passes `attn_n_kv_max = n_top` to the flash-attention chooser, so the F16-only sparse tile
+kernel gathers the visible cells instead of scanning the whole cache.  The r667 `kv_rows` + compact-mask path stays
+for the other KV types (its q8_0/BF16 tile fallback has no sparse kernel at `ncols < 16`), and
+`LLAMA_NEMOCHONK_DECODE_SPARSE=0` still restores the dense top-k mask + dense attention fallback for **every** KV
+type.  The mask stays exact if a dense kernel is chosen (softcap/bias/shape ineligible).  Integration note: the
+contributor's original 5-line patch was cut against r665 and landed in the r670 `DECODE_SPARSE=0` fallback branch
+(r667 had already promoted decode-width sparse attention); the idea was adapted onto the current graph structure,
+where an A/B showed it faster than `kv_rows` on F16 at every measured depth.  No new block, env var, CLI option,
+`#define` or `TODO.md` item; the existing `LLAMA_NEMOCHONK_DECODE_SPARSE` kill switch and `family-switch` register
+gain the F16 sibling row `r671-nemochonk-decode-sparse-f16`.  Block `0012`'s commit message carries the r671 note;
+blocks `0013`-`0300` replayed strictly.
+
+**Placement and records.**  Block `0012` only.  PR #672 was merged into `main` for the formal merged-PR
+acknowledgement, then folded into block `0012`; submission archived at
+`archive/work/pr-672-nemochonk-f16-sparse-decode-r665/` with `RESOLUTION.md`.  `CONTRIBUTORS.md` PR #672 row
+(`register`); `patches/0012`..`0300` and `rdna-boosts-all.patch` regenerated; `release.json` derived
+(`v20-9c6a37dab-r671`, tree `8b4ac82239faef45f4552023ac3dd6e746aa4314`, derived tip `74c351302`).
+
+**Evidence (tree `8b4ac82239faef45f4552023ac3dd6e746aa4314`, derived tip `74c351302`, release `v20-9c6a37dab-r671`).**
+`scripts/validate-set.sh` PASS (strict 21/21 fresh-tarball apply, tree match, whitespace check 15, closure 17 within
+ratchet 32, block syntax 73 within 76, rung 0 unexplained, hub churn 0, credit 66 handles / 255 rows / 0 debt,
+numeric register 65 rows); whole-set `all` build rc 0 on gfx1201, gfx1100 (`fingon`) and gfx1151 (`halo`), strict
+21/21 apply on both remote boxes; `gate-nemochonk-decode.sh` (gate 91, F16 arms added) PASS (33 checks: F16 8K
+default `c9756d944848` vs nospares `6dc6594e5d70`, decode-width sparse-FA census present by default and absent
+under `=0`); `gate-park-idle-slots.sh`, `gate-ckpt-reuse.sh`, `gate-state-pipe.sh`, canonical
+`gate-prefill-logits.sh` (**0.000000 / 100.000 %**, Qwen3.8-27B Q8_0, journal clean), coherence Qwen3.5-4B Q8_0
+`111 chars sha=7e6229b260f6` (1 GPU and 3-GPU tensor), gfx1100 9B `116 chars sha=0fcee4c7c9cb`, gfx1151 4B
+`111 chars sha=7e6229b260f6`, `test-kv-cache` rc 0 on all three, `check-offline-tests.sh` PASS (4
+environment-exempt), `check-gen-docs.sh`, `check-shlib-symbols.sh` 16/16, Windows lints and
+`build-containers.sh --check-module --force` (11 image arches) PASS.  F16 numeric point: base PPL 7.2074,
+candidate **0.000054 / 99.805 %** PASS (`r671-nemochonk-decode-sparse-f16`, `GREEDY-PURITY.md` §134).  A/B on 2x
+R9700 F16 KV, NemoChonk UD-Q4_K_XL: MTP-3 32K/131K/261K ms/step 23.23->22.35, 27.90->25.20, 32.12->27.62; plain
+32K/131K 14.08->13.17, 14.59->14.23 ms/token.
+
 ### 261227.025 amendment (r670, contributor PR #671, register @briansp2020): unified-KV scattered compaction reads cells in windows (`0012`)
 
 **What it carries.**  `llama_kv_cache::cells_move()` (`src/llama-kv-park.cpp`, block `0012`) no longer falls back to

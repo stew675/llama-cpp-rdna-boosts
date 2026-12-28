@@ -1863,4 +1863,5 @@ The three default-on mechanisms promoted in `v20-9c6a37dab-r667` (`MOE_HOST_POOL
 `LLAMA_NEMOCHONK_DECODE_INDEXER`, `LLAMA_NEMOCHONK_DECODE_SPARSE`) are kill switches and diagnostics, catalogued in
 [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §71.  No end-user option, tuning value or CLI flag was added; every variable is ON
 when unset and `0` restores the pre-r667 path (`exact` rows `r667-host-pool-partial-repair`,
-`r667-nemochonk-decode-indexer`; `family-switch` row `r667-nemochonk-decode-sparse`, `GREEDY-PURITY.md` §133).
+`r667-nemochonk-decode-indexer`; `family-switch` rows `r667-nemochonk-decode-sparse` and the r671 F16 sibling
+`r671-nemochonk-decode-sparse-f16`, `GREEDY-PURITY.md` §133/§134).
