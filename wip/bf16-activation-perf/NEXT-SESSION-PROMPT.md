@@ -2,7 +2,7 @@
 
 You are continuing the `bf16-activation-perf` campaign in `/home/stew675/llama-cpp-rdna-boosts`
 (delivery repo) and `~/llama.cpp` (experimental checkout). Read `AGENTS.md` first, then
-`wip/bf16-activation-perf/README.md` and `wip/bf16-activation-perf/MEASUREMENTS.md` (especially §7 and §8).
+`wip/bf16-activation-perf/README.md` and `wip/bf16-activation-perf/MEASUREMENTS.md` (especially §8 and §9).
 
 ## State to start from
 
@@ -103,8 +103,9 @@ Qwen4-35B-A3B Q4_K_M (`llama-bench -p 512 -n 32 -r 2 -at f32,bf16`, model
 Checks green on `1144b89ab`:
 - Q4_K_M seed-42 n16 temp-0 text (`The capital of France is`, no `-lv`):
   BF16 `86 chars sha=c5df6febf0a7` (unchanged); long prompt `The quick brown fox jumps over the lazy dog` n12
-  `64 chars sha=8410e4da2a58`, identical with `GGML_CUDA_FUSE_GDN_NORM_GATE=0` and with a BF16-only
-  gate-beta switch; F32 default `88 chars sha=21760620d4ab`.
+  `64 chars sha=8410e4da2a58`, identical with `GGML_CUDA_FUSE_GDN_NORM_GATE=0`, with a BF16-only
+  gate-beta switch, and with `GGML_CUDA_FUSE_CONT_GATE_Q8_1=0`; F32 default Q4_K_M baseline (unit 2)
+  was `88 chars sha=21760620d4ab`.
 - Default F32 coherence Qwen3.5-4B Q8_0 n24 seed 42: `111 chars sha=7e6229b260f6` on 1 GPU
   (`-sm layer`) and 3 GPUs (`0,1,2 -sm tensor`), unchanged.
 - `GGML_CUDA_HC_UP_CENSUS=1` on Q4_K_M BF16 shows both `up=bf16-lowrank256` (FFN BF16-weight HC)
@@ -116,15 +117,16 @@ as MEASUREMENTS §3): after unit 3 **15,774 launches / 194.3 ms** vs F32 **12,27
 start 18,324 / 193.6 ms). Remaining BF16 surpluses: `quantize_q8_1<bf16>` 765, `cpy_scalar_contiguous<bf16,float>`
 600 (BF16->F32 casts for F32 router weights), `mul_mat_vec_q_ksplit` 587+283+280+202+140+81...,
 `mul_mat_q` 518, `quantize_mmq_q8_1<bf16>` 514, `k_bin_bcast<add,bf16>` 468,
-`hc_mix_combine_rms_gamma<bf16>` 468, plus the qwen4exp attention output gate (mixed BF16/F32
-sigmoid+mul+wo quantize). Follow-up: BF16 `hc_mix_up_collapse_q8_exact` 3.20 ms vs F32 1.42 ms for
-400 launches — likely register pressure from the templated BF16 path.
+`hc_mix_combine_rms_gamma<bf16>` 468.  Unit 4 fuses the attention-gate MUL+wo quantize (the gate
+UNARY still runs because its gate view aliases the attention output).  Follow-up: BF16
+`hc_mix_up_collapse_q8_exact` 3.20 ms vs F32 1.42 ms for 400 launches — likely register pressure from
+the templated BF16 path.
 
 ## Next steps in priority order
 
 1. **Close the remaining decode-band BF16 gaps (~5.6 % below F32 after unit 4).**
-   - Remaining attention-gate/FFN elementwise BF16 gaps and the remaining quantize_q8_1 producers.
-   - Remaining `quantize_q8_1` / `quantize_mmq_q8_1` producer gaps, and the 600
+   - Remaining FFN/MoE elementwise BF16 gaps and the remaining `quantize_q8_1` / `quantize_mmq_q8_1`
+     producer gaps, and the 600
      `cpy_scalar_contiguous<bf16,float>` BF16->F32 casts for F32 router weights (MMVF F32 weight + BF16
      src1 direct, with a backend capability gate so non-CUDA stays F32-input).
    - FFN/MoE: MMQ/MMQ-few dense GLU/pair fusions under BF16, `moe-weighted-reduction.cu` fold,
