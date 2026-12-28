@@ -243,3 +243,78 @@ Next steps:
 4. Then run the campaign gates: `test-backend-ops` BF16 op matrix, `gate-prefill-logits.sh
    --candidate-env LLAMA_ARG_ACT_TYPE=bf16`, default F32 KLD/coherence bit-identity, MTP four-axis / server
    runme, and cross-arch gfx1100 (`ssh fingon`) + gfx1151 (`ssh halo`).
+
+
+---
+
+## 7. Session checkpoint 2026-12-28, second unit (campaign branch `bf16-act-perf` commit `5a354f4a3`)
+
+Base remains `dc4e2bfc4` (r684, tree `f4c5770791f208be505f9009efb1f0f67ad87397`); `5a354f4a3` is local-only in
+`~/llama.cpp` (never pushed; delivery `patches/`, `release.json` and block structure untouched).  Build
+`dc4e2bfc4` + campaign diff.
+
+Landed in this unit:
+* **BF16-stream fused HC mixer/combine.**  `ggml_hc_mix` / `ggml_hc_combine` (`ggml.c`) now accept BF16 streams
+  and return BF16 (F32 path unchanged); `src/models/qwen4exp.cpp` allows the fused path for BF16 x/residual via a
+  device/shape capability probe (`hc_mix_stream_supported` / `hc_combine_stream_supported`) and uses the result
+  type's row size for the mixed/inject views.
+* **BF16-weight HC kernels** (`hc-mix.cu`): templated on stream type `T`; `hc_mix_rms_gamma_quant`,
+  `hc_mix_combine_rms_gamma`, `hc_mix_bf16_down_inject`, `hc_mix_bf16_up_collapse{,_2}` and `hc_combine_kernel`
+  replay the unfused chain's BF16 boundary roundings (norm+mul BF16, matmul dst BF16, scale/silu BF16, inject
+  BF16, gate/xn BF16, combine `2*sigmoid` and separate MUL/ADD BF16 roundings).
+* **Q8_0/Q6_K-up HC exact path** (`hc-mix.cu`): `hc_mix_combine_rms_gamma_q8`, `hc_mix_down_dots_exact`,
+  `hc_mix_quant_v_exact`, `hc_mix_up_collapse_q8_exact` are typed and round at the same chain boundaries; a
+  dedicated `ggml_cuda_op_hc_mix_q8_bf16` serves the exact Qwen4/Flash-Next shapes (hc 4, low rank 256/320,
+  nt <= 8, RDNA3/4 exact dots) with the same combine+mix fusion and Q8_1 epilogue.  `ggml_cuda.cu` supports_op
+  admits BF16-stream HC_MIX only for BF16 weights or those exact Q8/Q6_K shapes on RDNA3/4 and BF16 HC_COMBINE
+  for any supported device; CPU `supports_op` rejects BF16 HC ops (CPU reference stays F32).
+* **Shared-expert gate fusion on BF16 streams**: added `ggml_cuda_sigmoid_mul_add_fusable_bf16` and
+  `sigmoid_mul_add_bf16` (F32 gate/sigmoid, BF16 x/y/add; MUL rounded to BF16 then ADD rounded to BF16).  The
+  MMVF shared-gate arm remains F32-only.
+* **Other qwen4exp BF16 scopes checked**: QSA indexer/selection and PLE are F32 by design
+  (`qwen4exp_compute_type(F32)`); GDN beta/alpha/gate stay F32; `build_mul_act` r679 fix intact.  The GDN
+  norm-gate fusion (`ggml_cuda_gdn_norm_gate_match`, requires F32 norm/z/mul) and narrow per-head norms remain
+  F32-only and are the next major BF16 decode item; `build_norm_gated` under BF16 streams still splits into
+  norm + sigmoid + mul.
+
+Measured on gfx1201 (1x R9700, `-ngl 99`, Qwen4-35B-A3B Q4_K_M `llama-bench -p 512 -n 32 -r 2 -at f32,bf16`):
+
+| arm | pp512 t/s | tg32 t/s |
+|---|---:|---:|
+| F32 default | 3870.9 ± 34.0 | 96.88 ± 1.82 |
+| F32 `LLAMA_FUSED_HC_MIX=0` (price control) | 3785.0 ± 28.5 | 73.04 ± 1.30 |
+| BF16 before this unit (`7a625fefe` build) | 3046.4 ± 21.6 | 60.75 ± 1.23 |
+| BF16 after BF16 fused HC | 3058.8 ± 10.2 | 71.83 ± 0.27 |
+| BF16 after shared-expert gate fusion (`5a354f4a3`) | 3097.6 ± 2.8 | 77.59 ± 2.87 |
+
+F32 price control: fused HC is worth ~+24.8 % tg32 on F32.  BF16 tg32 is +27.7 % over the unit-start value and
+still ~20 % below F32; prefill is ~80 % of F32.
+
+Correctness / census checks (all on gfx1201, no GPU faults):
+* `GGML_CUDA_HC_UP_CENSUS=1` on Q4_K_M BF16 shows both fused paths firing: `up=bf16-lowrank256` (FFN BF16-weight
+  HC) and `up=bf16stream-rows` (attention Q8_0 HC) at nt = 1, 2, 4.
+* Q4_K_M seed-42 greedy text (`The capital of France is`, n=16, temp 0, no `-lv`): BF16 fused HC == BF16
+  `LLAMA_FUSED_HC_MIX=0` == BF16 `GGML_CUDA_FUSE_SIGMOID_MUL_ADD=0` (`86 chars sha=c5df6febf0a7`); F32 default
+  reads `88 chars sha=21760620d4ab` before and after the shared-expert change.
+* Default F32 coherence Qwen3.5-4B Q8_0 n24 seed 42: `111 chars sha=7e6229b260f6` on 1 GPU (`-sm layer`) and
+  3 GPUs (`0,1,2 -sm tensor`), unchanged.
+
+Kernel profile (`rocprofv3 --kernel-trace`, Qwen4 Q4_K_M, 5-token prompt + 8 generated tokens, same flags as §3):
+BF16 after the shared-expert fusion is **18,324 launches / 199.4 ms** (was 19,260 / 199.1 ms before that fusion;
+F32 reference this build 12,277 / 194.0 ms).  `sigmoid_mul_add_bf16` appears 468x (0.86 ms).  Remaining BF16-vs-F32
+launch gaps: `k_bin_bcast` 1332 vs 459, `rms_norm_f32` 1196 vs 176, `quantize_q8_1` 1085 vs 568,
+`mul_mat_vec_f` 1026 vs 436, `scale_f32<bf16>` 812, `cpy_scalar_contiguous` 612, `unary_op_kernel(_strided)` 500.
+HC fused kernels are present in both and roughly match (BF16-weight `hc_mix_bf16_*` 566 + 566, combine 488; Q8
+path `hc_mix_down_dots_exact` 400, `hc_mix_up_collapse_q8_exact` 400, `hc_mix_combine_rms_gamma_q8` 380).
+One follow-up: BF16 `hc_mix_up_collapse_q8_exact` reads 3.20 ms vs F32 1.42 ms for the same 400 launches --
+likely register pressure from the templated BF16 rounding/store path.
+
+Next steps for the campaign:
+1. Extend GDN norm-gate (`ggml_cuda_gdn_norm_gate_match`), narrow per-head norm+Q8_1 producer fusions, and the
+   remaining BF16 elementwise/MUL fusions (the profile's `rms_norm_f32` / `scale_f32<bf16>` / `k_bin_bcast` /
+   `quantize_q8_1` deltas).
+2. Exact dense MMB BF16 in/out for q80/i8/q50/kquant/iq4nl/iq3s, or enable the generic quantized BF16 tile on
+   RDNA4 with KLD evidence.
+3. MMQ/MMQ-few dense/routed fusion stand-downs under BF16, MoE down/MWR fold, then the full campaign gates
+   (`test-backend-ops`, `gate-prefill-logits.sh --candidate-env LLAMA_ARG_ACT_TYPE=bf16`, MTP four-axis/server
+   runme, cross-arch gfx1100/gfx1151).

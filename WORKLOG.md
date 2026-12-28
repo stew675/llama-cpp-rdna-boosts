@@ -16,6 +16,27 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261228.020 (r684, campaign) -- bf16-activation-perf: qwen4exp fused HC on BF16 streams + shared-expert gate fusion on campaign branch (`5a354f4a3`)
+
+Continued `wip/bf16-activation-perf/` on local branch `bf16-act-perf` in `~/llama.cpp` (delivery `patches/`,
+`release.json` and block structure untouched; not pushed).  Implemented BF16-stream variants of both fused
+hyper-connection paths: `ggml_hc_mix`/`ggml_hc_combine` accept BF16 streams and return BF16; the BF16-weight
+kernels and the Q8_0/Q6_K exact kernels replay the unfused BF16 chain's per-op BF16 roundings, with a
+device/shape capability probe keeping unsupported shapes/back-ends on the chain.  Added a mixed-precision
+`sigmoid_mul_add_bf16` fusion for the qwen4exp shared-expert gate (F32 gate/sigmoid, BF16 shared output/MUL/ADD)
+with the chain's two BF16 roundings.  All in existing blocks' file ownership; no new block, no delivery patch
+edited.
+
+Measured (gfx1201, Qwen4-35B-A3B Q4_K_M `llama-bench -p512 -n32 -r2`): F32 default pp512 3870.9 / tg32 96.88;
+F32 `LLAMA_FUSED_HC_MIX=0` price control 3785.0 / 73.04 (HC fusion worth ~25 % tg on F32); BF16 tg32 60.75 ->
+71.83 after BF16 fused HC -> 77.59 after shared-expert gate fusion (pp512 3097.6, F32 ~80 %).  BF16 fused HC
+output matches the BF16 chain and `GGML_CUDA_FUSE_SIGMOID_MUL_ADD=0` on Q4_K_M seed-42 n16
+(`86 chars sha=c5df6febf0a7`); F32 Q4_K_M text unchanged; default F32 coherence Qwen3.5-4B Q8_0 remains
+`111 chars sha=7e6229b260f6` on 1 GPU and 3-GPU `-sm tensor`.  Remaining BF16 overhead is mostly F32-only GDN
+norm-gate/narrow-norm/Q8_1-producer fusions, exact dense MMB paths and MMQ fusions; profile, commands and next
+steps are in `wip/bf16-activation-perf/MEASUREMENTS.md` §7.  BF16 KLD/`test-backend-ops`/MTP/server runme and
+cross-arch gates remain owed before any delivery fold (maintainer approval required).
+
 ## 261228.019 (r684, campaign) -- bf16-activation-perf: native BF16 matmul stores + fusions on campaign branch (`7a625fefe`)
 
 Started the `wip/bf16-activation-perf/` campaign on local branch `bf16-act-perf` in `~/llama.cpp` (delivery

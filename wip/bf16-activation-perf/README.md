@@ -123,6 +123,19 @@ but still asserts `x->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32` (`hc-
 streams here (or measuring the unfused-chain cost separately) is likely the single largest non-matmul qwen4exp
 item.
 
+**Campaign-branch progress (2026-12-28, second unit, `~/llama.cpp` `5a354f4a3`).**  Implemented BF16-stream
+variants of both fused HC weight paths: `ggml_hc_mix` / `ggml_hc_combine` constructors accept BF16 x/dst and return
+BF16; the BF16-weight kernels (`hc_mix_bf16_*`, `hc_mix_combine_rms_gamma`) and the Q8_0/Q6_K exact paths
+(`hc_mix_down_dots_exact`, `hc_mix_quant_v_exact`, `hc_mix_up_collapse_q8_exact`,
+`hc_mix_combine_rms_gamma_q8`, plus a dedicated `ggml_cuda_op_hc_mix_q8_bf16` for the exact shapes) replay the
+unfused BF16 chain's per-op BF16 roundings.  A capability probe keeps shapes/back-ends without the BF16-stream
+kernels (CPU, non-RDNA3/4) on the unfused chain.  Also added a mixed-precision `sigmoid_mul_add_bf16` for the
+qwen4exp shared-expert gate (F32 gate/sigmoid, BF16 shared output/MUL/ADD), reproducing the chain's two BF16
+roundings.  On Qwen4-35B-A3B Q4_K_M `llama-bench` BF16 tg32 moved 60.75 -> 77.59 t/s (F32 96.88; F32
+`LLAMA_FUSED_HC_MIX=0` price control 73.04, so HC fusion alone is worth ~25 % decode on F32).  Remaining BF16
+overhead is mostly the F32-only GDN norm-gate / narrow-norm / Q8_1-producer fusions and exact dense MMB paths;
+numbers and commands are in §7 of [`MEASUREMENTS.md`](MEASUREMENTS.md).
+
 ### 2.5 Profile evidence (Qwen4-35B-A3B GSQ-RCO-IQ3_S)
 
 Server on the `runme` recipe (Q8_0 KV, 262144 context, `--spec-type draft-mtp --spec-draft-n-max 2`,
