@@ -1,0 +1,56 @@
+From edf055e224d3daf154e0eee8c9d706b8cf9fc08e Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Fri, 27 Nov 2026 21:23:03 +0000
+Subject: [PATCH] ggml-cuda MMB on RDNA4: NVFP4 dense (GGML_CUDA_MMB_NVFP4)
+
+Dense NVFP4 GEMMs run on MMB on RDNA4 too.  NVFP4 experts (MUL_MAT_ID) stay on MMQ.
+
+Qwen3.8-27B-NVFP4-QAD, one R9700: pp512 / pp2048 +7.1 / +4.1 % at ubatch 512,
++5.0 / +10.5 % at ubatch 2048.  Output changes at rounding level (bf16 activations
+instead of q8_1).  GGML_CUDA_MMB_NVFP4=0 keeps NVFP4 on MMQ.
+---
+ ggml/src/ggml-cuda/mmb.cu | 14 ++++++++++++--
+ 1 file changed, 12 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/mmb.cu b/ggml/src/ggml-cuda/mmb.cu
+index ee77267ab7..575dc2c711 100644
+--- a/ggml/src/ggml-cuda/mmb.cu
++++ b/ggml/src/ggml-cuda/mmb.cu
+@@ -8025,6 +8025,14 @@ bool mmb_iq3xxs_glu() { return mmb_policy<int>([](int d) { const char * e = gete
+ //
+ // GGML_CUDA_MMB_TYPES=<csv of type names, e.g. iq4_xs,iq3_xxs,q8_0> overrides the set, so a future
+ // gfx1201 per-type re-tune is validated without a rebuild (and without re-cutting the patch).
++// GGML_CUDA_MMB_NVFP4 (default 1): dense NVFP4 GEMMs on MMB on RDNA4 too (routed MMB is the release's RDNA3-only exact
++// path, so NVFP4 experts stay on MMQ).  With the register-table dequant + weight prefetch (rdna-boosts PR #379), 1x R9700:
++// dense 27B NVFP4 pp512/pp2048 beat the delivery MMQ path.
++// Output changes at rounding level (bf16 activations instead of MMQ's q8_1).  0: NVFP4 stays on MMQ on RDNA4.
++static bool mmb_nvfp4_rdna4() {
++    static const bool v = getenv("GGML_CUDA_MMB_NVFP4") == nullptr || atoi(getenv("GGML_CUDA_MMB_NVFP4")) != 0;
++    return v && GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ggml_cuda_get_device()].cc);
++}
+ static uint64_t mmb_wtype_mask() {
+     const uint64_t IQ_FAMILY = (1ull << GGML_TYPE_IQ4_NL) | (1ull << GGML_TYPE_IQ3_S) |
+                                (1ull << GGML_TYPE_IQ4_XS) | (1ull << GGML_TYPE_IQ3_XXS);
+@@ -8059,7 +8067,8 @@ static uint64_t mmb_wtype_mask() {
+         fprintf(stderr, "MMB: GGML_CUDA_MMB_TYPES=%s -> %d weight type(s)\n", e, cnt);
+         return mask;
+     }
+-    const uint64_t RDNA4_SET = IQ_FAMILY | (1ull << GGML_TYPE_Q4_1);
++    const uint64_t RDNA4_SET = IQ_FAMILY | (1ull << GGML_TYPE_Q4_1) |
++                               (mmb_nvfp4_rdna4() ? (1ull << GGML_TYPE_NVFP4) : 0ull);
+     /* r121: per-device arch policy (was devices[0], frozen at the primary). */
+     return GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ggml_cuda_get_device()].cc) ? RDNA4_SET : (IQ_FAMILY | K_AND_Q8 | Q4Q5 | IQ2);
+ }
+@@ -8109,7 +8118,8 @@ static uint64_t mmb_dense_tmask() {
+     }
+     /* r121: per-device arch policy (was devices[0], frozen at the primary). */
+     if (GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
+-        return (1ull << GGML_TYPE_Q4_1);
++        return (1ull << GGML_TYPE_Q4_1) |
++               (mmb_nvfp4_rdna4() ? (1ull << GGML_TYPE_NVFP4) : 0ull);
+     }
+     // Non-RDNA4: the pre-S10 generic BF16 dense tile is opt-in (GGML_CUDA_MMB_DENSE=1 restores the
+     // whole path, GGML_CUDA_MMB_DENSE_TYPES=<csv> individual types).  Leaving ~0ull here would keep
+-- 
+2.53.0
+
