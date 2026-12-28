@@ -77,3 +77,15 @@ two-lane prefill, streaming KV, host weights, and the delivery's BF16 producer/c
 every delivery mechanism/default priority, `--act-type bf16` opt-in, and no delivery BF16 path or numeric
 default narrowed; any new default-on/lossy arm still follows the numeric-default policy and gates.  No release,
 tag, push, `main` merge or block structure change is approved by this row.
+
+
+### D603 — OPEN: promotion/release approval for `v20-96585a55b-r677`
+
+**Question for the maintainer.**  The climb reached `96585a55b`: final re-cut tree
+`83bb8dc837e473ca18a4c1e861b620f4b2fc17fc` (set tip `a02ef6e47`, derived tip `b72faa48b`, release
+`v20-96585a55b-r677`, base `96585a55b`) with all blockers green and final-tree checks PASS.  Promotion
+(merge `rebase-261227` to `main`, tag, push, fork `rdna-boosts` refresh, off-host containers) is the
+maintainer's decision (`AGENTS.md` authorization stop).  Findings to review: block `0006` MMB cache
+zombie-buffer reuse fix (PR #550 regression, arithmetic unchanged), block `0014` sampling union +
+`gate-fast-topk-penalties.sh` hipBLASLt pin, block `0000` GDN test-case signature mapping and
+`gate-hc-base-copy.sh` attributed anchor (`a6aa7c878368`).  **Status:** OPEN — awaiting the maintainer.

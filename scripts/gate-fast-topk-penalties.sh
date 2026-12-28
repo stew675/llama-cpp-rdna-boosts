@@ -41,6 +41,7 @@
 # Usage:
 #   ./gate-fast-topk-penalties.sh [--no-faults]
 # Environment:
+#   ROCBLAS_USE_HIPBLASLT  forced to 0 (fresh-process comparison, INVARIANTS.md §44)
 #   BUILD_DIR      llama.cpp build tree        (default: ~/llama.cpp/build-rocm)
 #   LLAMA_CLI      llama-cli                   (default: $BUILD_DIR/bin/llama-cli)
 #   MODEL          MTP/tensor-split model      (default: Qwen3.8-27B UD-Q4_K_M -- it carries nextn layers)
@@ -80,6 +81,11 @@ fail() { echo "FAIL: $*"; fails=$((fails + 1)); }
 note() { echo "    $*"; }
 
 GATE_SINCE_TS="$(date -d '-1 second' '+%Y-%m-%d %H:%M:%S' 2>/dev/null || true)"
+# A fresh-process comparison needs the library pinned (INVARIANTS.md §44, TRAPS T-23): the 3-GPU `-sm tensor`
+# MTP shape is a fresh process per arm, and hipBLASLt's per-start solution selection can flip a near-tie
+# between the fast and full arms (measured 2026-12-28: repeated identical runs read 56d44a35ec73 and
+# aedb82e71b86 without the pin; with it every arm is deterministic).
+export ROCBLAS_USE_HIPBLASLT="${ROCBLAS_USE_HIPBLASLT:-0}"
 
 echo "==> exact-top-k-with-a-penalty gate (S2 fast path, block 12, issue #366)"
 echo "    build=$BUILD_DIR"

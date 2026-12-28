@@ -1,4 +1,4 @@
-From c37f0db380db75a2dfa3c5c1948b2f1d70e64418 Mon Sep 17 00:00:00 2001
+From df933bf1716a1bbf4c432e7d4e085547101beea5 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:47 -0600
 Subject: [PATCH 06/20] rdna-boosts: block 0006: the MoE family: MMB quantized
@@ -260,7 +260,7 @@ Qwen3.8-27B-NVFP4-Q8_0, 1x R9700 (ROCBLAS_USE_HIPBLASLT=0): pp512/pp2048 +3.7/+3
  ggml/src/ggml-cuda/ggml-cuda.cu               |   12 +
  ggml/src/ggml-cuda/hyperconn.cu               |    2 +
  ggml/src/ggml-cuda/mm.cuh                     |    4 +
- ggml/src/ggml-cuda/mmb.cu                     | 9087 ++++++++++++++++-
+ ggml/src/ggml-cuda/mmb.cu                     | 9063 ++++++++++++++++-
  ggml/src/ggml-cuda/mmb.cuh                    |  102 +
  ggml/src/ggml-cuda/mmq-config.cuh             |    5 +
  ggml/src/ggml-cuda/mmq-moe-kq-f16.cu          | 5059 +++++++++
@@ -283,7 +283,7 @@ Qwen3.8-27B-NVFP4-Q8_0, 1x R9700 (ROCBLAS_USE_HIPBLASLT=0): pp512/pp2048 +3.7/+3
  tests/test-backend-ops/fusion.cpp             |   22 +
  tests/test-backend-ops/gemm.cpp               |   38 +
  tests/test-moe-kq-i8-q50-q80.cpp              |  506 +
- 28 files changed, 16647 insertions(+), 51 deletions(-)
+ 28 files changed, 16623 insertions(+), 51 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/mmq-moe-kq-f16.cu
  create mode 100644 ggml/src/ggml-cuda/mmq-moe-kq-f16.cuh
  create mode 100644 ggml/src/ggml-cuda/mmq-moe-kq.cu
@@ -453,10 +453,10 @@ index 05081808d..5979ab7c2 100644
      // GGML_CUDA_MWR_EXACT=0: the fold's pre-r324 fma-contracted sum (the standalone kernels contract too, one knob)
      bool red_contract = false;
 diff --git a/ggml/src/ggml-cuda/mmb.cu b/ggml/src/ggml-cuda/mmb.cu
-index 808b62766..717912142 100644
+index 808b62766..d2e43acfa 100644
 --- a/ggml/src/ggml-cuda/mmb.cu
 +++ b/ggml/src/ggml-cuda/mmb.cu
-@@ -1,27 +1,7376 @@
+@@ -1,27 +1,7352 @@
 +#include "common-context.cuh"
 +#include "common-float.cuh"
 +#include "common.cuh"
@@ -2221,58 +2221,32 @@ index 808b62766..717912142 100644
 +    if (!data || !g_mmb_fp8_act_nonempty.load(std::memory_order_acquire)) {
 +        return;
 +    }
-+    const int cur_stream = ctx.curr_stream_no;
-+    std::vector<ggml_cuda_pool_alloc<uint8_t> *> to_kill;
 +    const uintptr_t dlo = reinterpret_cast<uintptr_t>(data);
 +    const uintptr_t dhi = (bytes <= UINTPTR_MAX - dlo) ? (dlo + bytes) : UINTPTR_MAX;
-+    {
-+        std::lock_guard<std::mutex> lk(g_mmb_fp8_mtx);
-+        auto it = g_mmb_fp8_act.find(&ctx);
-+        if (it != g_mmb_fp8_act.end()) {
-+            for (auto sit = it->second.begin(); sit != it->second.end(); ) {
-+                const bool same_stream = (sit->first == cur_stream);
-+                auto & vec = sit->second;
-+                for (size_t i = 0; i < vec.size(); ) {
-+                    auto & e = vec[i];
-+                    bool hit = false;
-+                    if (e.data != nullptr) {
-+                        const uintptr_t elo = reinterpret_cast<uintptr_t>(e.data);
-+                        const uintptr_t ehi = (e.data_bytes <= UINTPTR_MAX - elo) ? (elo + e.data_bytes) : UINTPTR_MAX;
-+                        hit = (e.data == data) || (bytes > 0 && e.data_bytes > 0 && elo < dhi && dlo < ehi);
-+                    }
-+                    if (hit) {
-+                        if (same_stream) {
-+                            if (e.buf) to_kill.push_back(e.buf);
-+                            vec.erase(vec.begin() + i);
-+                        } else {
-+                            // Foreign stream: zombie-mark only so an in-flight kernel on sit->first
-+                            // never loses e.buf to the shared LIFO pool; sit->first reclaims e.buf
-+                            // on its next acquire/evict or at graph end in mmb_fp8_clear_ctx_act.
-+                            e.root = nullptr;
-+                            e.data = nullptr;
-+                            e.data_bytes = 0;
-+                            ++i;
-+                        }
-+                    } else {
-+                        ++i;
-+                    }
-+                }
-+                if (vec.empty()) {
-+                    sit = it->second.erase(sit);
-+                } else {
-+                    ++sit;
-+                }
++    std::lock_guard<std::mutex> lk(g_mmb_fp8_mtx);
++    auto it = g_mmb_fp8_act.find(&ctx);
++    if (it == g_mmb_fp8_act.end()) {
++        return;
++    }
++    for (auto & skv : it->second) {
++        for (auto & e : skv.second) {
++            if (e.data == nullptr) {
++                continue;
 +            }
-+            if (it->second.empty()) {
-+                g_mmb_fp8_act.erase(it);
-+                if (g_mmb_fp8_act.empty()) {
-+                    g_mmb_fp8_act_nonempty.store(false, std::memory_order_release);
-+                }
++            const uintptr_t elo = reinterpret_cast<uintptr_t>(e.data);
++            const uintptr_t ehi = (e.data_bytes <= UINTPTR_MAX - elo) ? (elo + e.data_bytes) : UINTPTR_MAX;
++            const bool hit = (e.data == data) || (bytes > 0 && e.data_bytes > 0 && elo < dhi && dlo < ehi);
++            if (hit) {
++                // Mark the entry stale but KEEP its buffer on the owning stream's zombie list: an
++                // in-flight kernel on another stream must not lose its pool block, and a same-stream
++                // recycle must not free the block mid-graph while newer cache blocks sit above it on
++                // the LIFO pool stack (issue #290 / gate-hc-base-copy).  The owning stream reuses a
++                // zombie buffer on its next acquire; anything left is released at graph end.
++                e.root = nullptr;
++                e.data = nullptr;
++                e.data_bytes = 0;
 +            }
 +        }
-+    }
-+    for (auto * b : to_kill) {
-+        ctx.pool_stack_kill(b);
 +    }
 +}
 +
@@ -3844,12 +3818,12 @@ index 808b62766..717912142 100644
 +                return { true, e.buf->get(), e.cap_bytes, e.scale_off, e.buf };
 +            }
 +        }
-+        // Miss: purge stale entries on this stream and zombie-mark stale entries on foreign streams
-+        // that alias [data, data + data_bytes) under a different tensor root (e.g. reused
-+        // graph-allocator buffer or in-place mutation). Foreign-stream buffers are never killed
-+        // here so an in-flight kernel on another branch stream cannot lose its pool buffer.
++        // Miss: mark stale entries whose source buffer is being reused by this activation.  Do NOT
++        // kill the buffer here: its block still sits on the LIFO pool stack under newer cache blocks,
++        // so a kill can only mark it dead-but-blocked until graph end (the issue #290 pile the
++        // per-statement release was added to prevent).  Marking it zombie lets the owning stream
++        // reuse the block on its next acquire instead.
 +        for (auto & skv : stream_map) {
-+            const bool same_stream = (skv.first == stream_no);
 +            auto & svec = skv.second;
 +            for (size_t i = 0; i < svec.size(); ) {
 +                auto & e = svec[i];
@@ -3860,49 +3834,51 @@ index 808b62766..717912142 100644
 +                    stale = (e.data == data) || (data_bytes > 0 && e.data_bytes > 0 && elo < dhi && dlo < ehi);
 +                }
 +                if (stale) {
-+                    if (same_stream) {
-+                        if (!reused && e.buf && e.cap_bytes >= total_bytes) {
-+                            reused = e.buf;
-+                            reused_cap = e.cap_bytes;
-+                        } else if (e.buf) {
-+                            to_kill.push_back(e.buf);
-+                        }
-+                        svec.erase(svec.begin() + i);
-+                    } else {
-+                        e.root = nullptr;
-+                        e.data = nullptr;
-+                        e.data_bytes = 0;
-+                        ++i;
-+                    }
-+                } else {
-+                    ++i;
++                    e.root = nullptr;
++                    e.data = nullptr;
++                    e.data_bytes = 0;
 +                }
++                ++i;
 +            }
 +        }
-+        // Reclaim all invalidated zombie entries owned by this stream (reusing the first large enough);
-+        // otherwise FIFO-evict at cap 4.
-+        for (size_t i = 0; i < vec.size(); ) {
-+            if (vec[i].data == nullptr) {
++        // Reuse this stream's best-fitting zombie buffer (smallest capacity that still holds the
++        // request); a zombie that is too small is left for a later, smaller conversion rather than
++        // killed.  All remaining buffers are released together at graph end.
++        size_t best = SIZE_MAX;
++        size_t best_cap = SIZE_MAX;
++        size_t live = 0;
++        for (size_t i = 0; i < vec.size(); ++i) {
++            const auto & e = vec[i];
++            if (e.data != nullptr) {
++                ++live;
++                continue;
++            }
++            if (e.buf && e.cap_bytes >= total_bytes && e.cap_bytes < best_cap) {
++                best = i;
++                best_cap = e.cap_bytes;
++            }
++        }
++        if (best != SIZE_MAX) {
++            reused = vec[best].buf;
++            reused_cap = vec[best].cap_bytes;
++            vec.erase(vec.begin() + best);
++        } else if (live >= 4) {
++            // The cache holds at most 4 live conversions: FIFO-evict the oldest live entry.  A
++            // buffer that is itself too small is still killed only after the cache is full, which is
++            // the pre-r549 eviction path (rare and bounded), never the per-write overlap churn.
++            for (size_t i = 0; i < vec.size(); ++i) {
++                if (vec[i].data == nullptr) {
++                    continue;
++                }
 +                auto old = vec[i];
 +                vec.erase(vec.begin() + i);
-+                if (!reused && old.buf && old.cap_bytes >= total_bytes) {
++                if (old.buf && old.cap_bytes >= total_bytes) {
 +                    reused = old.buf;
 +                    reused_cap = old.cap_bytes;
 +                } else if (old.buf) {
 +                    to_kill.push_back(old.buf);
 +                }
-+            } else {
-+                ++i;
-+            }
-+        }
-+        if (!reused && vec.size() >= 4) {
-+            auto old = vec.front();
-+            vec.erase(vec.begin());
-+            if (old.buf && old.cap_bytes >= total_bytes) {
-+                reused = old.buf;
-+                reused_cap = old.cap_bytes;
-+            } else if (old.buf) {
-+                to_kill.push_back(old.buf);
++                break;
 +            }
 +        }
 +    }
@@ -7847,7 +7823,7 @@ index 808b62766..717912142 100644
  }
  int mmb_min_t() { return mmb_policy<int>([](int d) { const char * e = getenv("GGML_CUDA_MMB_MIN_T"); return e ? atoi(e) : mmb_cfg_for_device(d).min_t; }); }
  // F32 dense weights: historically DEFAULT OFF (the 2026-09-19 session-4 note); SUPERSEDED by the
-@@ -49,31 +7398,790 @@ int mmb_min_t() { return mmb_policy<int>([](int d) { const char * e = getenv("GG
+@@ -49,31 +7374,790 @@ int mmb_min_t() { return mmb_policy<int>([](int d) { const char * e = getenv("GG
  //
  // Modes: 0 = off (all rocBLAS), 1 = shape-aware (default), 2 = every F32 GEMM through MMB (the
  // pre-2026-09-19 behaviour, kept for A/B).
@@ -8638,7 +8614,7 @@ index 808b62766..717912142 100644
  bool ggml_cuda_mmb_active() { return mmb_enabled(); }
  // NOTE (TODO #115): there is deliberately no type-only "would MMB take this weight" predicate here.
  // A fusion that stands down for MMB must ask ggml_cuda_mmb_supported_mm()/_supported_mmid(), the
-@@ -87,3 +8195,954 @@ bool ggml_cuda_mmb_res16() { return mmb_policy<int>([](int d) { const char * e =
+@@ -87,3 +8171,954 @@ bool ggml_cuda_mmb_res16() { return mmb_policy<int>([](int d) { const char * e =
  // Validated weight layouts for hc_gate_mix_kernel: 0=IQ4_NL, 1=Q8_0, 2=BF16.
  // F16 is deliberately excluded (converting F16 -> BF16 loses 3 mantissa bits);
  // Q5_K/Q5_0 are excluded (no real-model T >= 256 KLD validation; only seen on nextn layers).
@@ -15302,7 +15278,7 @@ index 000000000..dc1d034e4
 +bool ggml_cuda_moe_kq_launch(const ggml_cuda_moe_kq_args & a, cudaStream_t stream);
 +void ggml_cuda_moe_kq_check(ggml_backend_cuda_context & ctx, const ggml_cuda_moe_kq_args & a, cudaStream_t stream);
 diff --git a/ggml/src/ggml-cuda/mmvf.cu b/ggml/src/ggml-cuda/mmvf.cu
-index 761e86418..9d23df7b8 100644
+index 4cf943eae..f347c082b 100644
 --- a/ggml/src/ggml-cuda/mmvf.cu
 +++ b/ggml/src/ggml-cuda/mmvf.cu
 @@ -8,6 +8,8 @@
@@ -15314,7 +15290,7 @@ index 761e86418..9d23df7b8 100644
  #include "convert.cuh"
  #include "fwht.cuh"
  
-@@ -1705,6 +1707,7 @@ int ggml_cuda_shexp_gate_sigmoid_try_fuse(ggml_backend_cuda_context & ctx, const
+@@ -1710,6 +1712,7 @@ int ggml_cuda_shexp_gate_sigmoid_try_fuse(ggml_backend_cuda_context & ctx, const
      const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
      const int64_t nt    = y->ne[1];
      if (w->ne[1] != 1 || w->ne[2] != 1 || w->ne[3] != 1 || w->view_src || !ggml_is_contiguous(w) ||

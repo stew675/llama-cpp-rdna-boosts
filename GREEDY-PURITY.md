@@ -4523,3 +4523,23 @@ with `RESOLUTION.md`.
 **Numbers.**  Canonical F32 default (Qwen3.8-27B-Q8_0, ctx 512 x 40 chunks) **0.000000 / 100.000 %** against the existing base; BF16 candidate (`--candidate-env "LLAMA_ARG_ACT_TYPE=bf16"`) **0.000783 mean KLD / 98.696 % same-top-p** (base PPL 5.9322), inside 0.005 / 98.0 %.  Coherence default Qwen3.5-4B Q8_0 `111 chars sha=7e6229b260f6` (1 GPU and 3-GPU `-sm tensor`).  BF16 on/off arms exit 0 on dense/FA/GDN/qwen35moe/qwen4exp models, `--act-type bf16` wins over `LLAMA_ARG_ACT_TYPE=f32` and `LLAMA_ARG_ACT_TYPE=bf16` wins over `--act-type f32`; tensor/relaxed-tensor, `--moe-cache-mib`, `-ncmoe`, `--host-experts pool`, KV window/attendance and `-tlp` (with pipeline parallelism disabled) all log `resolve_act_type: act_type = bf16` and exit 0.  The mm.cu pool-stack yield fix was isolated by `GGML_CUDA_MMB=0` (rc 0 vs rc 134 for cache/producer switches).
 
 **Record.**  `scripts/numeric-defaults.tsv` row `r675-act-type-bf16`; `INVARIANTS.md` r675; `ENVIRONMENT.md` / `DIAGNOSTIC.md` §4; `patches/README.md` 261227.039; `WORKLOG.md` 261227.039.
+
+## 138 (r676, `upstream-rebase-261227`, block `0006`) -- invalidated MMB activation-cache blocks are zombie-marked and reused per stream, never killed mid-graph
+
+**Claim.**  PR #550's overlap invalidation on `g_mmb_fp8_act` (shared Q8_1-PER32 / FP8 / I8-FWHT256 activation cache) eagerly `pool_stack_kill`ed same-stream entries on address overlap, dropping their blocks into the LIFO-blocked dead pile under newer cache blocks (the issue #290 class); `r548` passed the `gate-hc-base-copy` census (retained 159.1 MiB/dev, `mmb=4`) while `r549` read `dead=57/573.9 MiB` and retained 641.9 MiB.  `mmb_fp8_invalidate_data` and the acquire-time stale pass now zombie-mark entries (`root/data/data_bytes = 0`) and retain their buffers on the owning stream's cache for best-fit reuse; foreign-stream entries remain zombie-only (never killed by another stream) and all entries are released at graph end.
+
+**Rule.**  A quantized activation-cache invalidation must make the cached entry unhittable, not free its pool-stack block while newer blocks sit above it.  Reuse is stream-ordered and capacity first-fit; only the pre-r549 full-cache FIFO eviction may still kill an unfitting buffer, and the gate census (per-device retained bytes, `mmb` live, `bf16` live, `hc=0` with `made>0`) is the oracle.  Do not replace this with a mid-graph `pool_stack_kill` on invalidation.
+
+**Numbers.**  `gate-hc-base-copy` on the STEW675-IQ4_NL model, 3 devices `-sm layer -ts 33,34,33`: default `mmb=4 bf16=1 dead<=1`, retained 123.1/123.1/114.1 MiB per device (pre-fix `dead=40/551.1 MiB`, retained 619.2/649.6 MiB); cache-off `bf16=0`, retained 73.1/73.1/64.1 MiB; text anchor `153 chars sha=a6aa7c878368` (attributed to r537/r567/r584 and re-recorded with the chain in the gate header); `MUL_MAT_ID f8_e4m3` 119/119.
+
+**Record.**  `INVARIANTS.md` r676; `patches/README.md` 261228.001; `scripts/gate-hc-base-copy.sh`; `WORKLOG.md` 261228.001.
+
+## 139 (r676, `upstream-rebase-261227`, block `0014`) -- the delivery exact top-k fast path wins; upstream's top-k candidate path is gated behind its eligibility, and fresh-process top-k arms pin hipBLASLt
+
+**Claim.**  `fd36a77cf` adds `k_first` + `common_sampler_top_k_logits`.  The union keeps the delivery exact top-k fast path, penalty arm, census and `GGML_LF_FAST_TOPK=0` full-vocabulary oracle.  Upstream's candidate path runs only when the delivery fast path is eligible but did not take the sample (`!fast && fast_k > 0`); the draft sampler's own top-k chain (`k_first=10`) therefore leaves the kill-switch arm as the full oracle.
+
+**Rule.**  A fresh-process comparison of sampling arms must pin `ROCBLAS_USE_HIPBLASLT=0` (`INVARIANTS.md` §44): without it the 3-GPU `-sm tensor` MTP shape flips a near-tie between arms (`56d44a35ec73` vs `aedb82e71b86`).  `scripts/gate-fast-topk-penalties.sh` now exports the pin.
+
+**Numbers.**  `gate-fast-topk-penalties.sh` PASS: all fast == full pairs (`56d44a35ec73`, `4d6d8584a17b`, `93ab18e82f2f`, `85cc75a090f0`, `20728e39c99f`, `f764f259f7b4`, `007ccf0fe930`), penalised census fast=128/full=0 with penalty window=128 vs killswitch fast=0/full=128, self-check 0 mismatches, cap arm fast=466/full=234 text equal.
+
+**Record.**  `INVARIANTS.md` r676; `patches/README.md` 261228.001; `scripts/gate-fast-topk-penalties.sh`; `WORKLOG.md` 261228.001.

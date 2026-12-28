@@ -34,6 +34,10 @@
 #   A. THE TEXT ARMS (no `-lv`: a text arm must not have its stream polluted).  The same-seed greedy text
 #      must equal the recorded anchor below, with the delivery defaults and with `GGML_CUDA_BF16_SRC1_CACHE=0`
 #      -- the cache's own A/B, so a "fix" that changes numerics fails here.
+#      NOTE (r676): PR #550's miss/write overlap invalidation originally freed the quantized activation
+#      cache's pool-stack blocks mid-graph (dead-but-blocked under newer cache blocks, the issue #290 class);
+#      block 0006 now marks those entries stale (zombie) and reuses their buffers per stream instead, so the
+#      default census reads `mmb=4`, `bf16=1`, `dead<=1` and ~123 MiB/dev retained on the STEW675 model.
 #   B. THE CENSUS ARM (delivery defaults).  For every device, over every graph of the run:
 #        - `hc` LIVE must be 0: no base copy may survive to the end of the graph.  This is the bug.
 #        - `made` must be > 0 on the devices that carry layers: the matcher really made copies, so `hc=0`
@@ -101,9 +105,12 @@
 #   PROMPT_FILE  the prefill corpus      (default: prompts/prose-rdna-boosts.txt, 5246 tokens)
 #   PROMPT       the text arm's prompt   (default: a short fixed prompt)
 #   NGEN         generated tokens        (default: 32)
-#   ANCHOR       the text arm's expected sha (default: e52f27fb3492 -- re-recorded 2026-12-01 for the
-#                repointed STEW675-IQ4_NL model at TS=33,34,33; a moved anchor is a delivery output change, not a
-#                number to re-record)
+#   ANCHOR       the text arm's expected sha (default: a6aa7c878368 -- re-recorded 2026-12-28 after attributing
+#                the three moves since the 2026-12-01 e52f27fb3492 anchor on the release chain: r537 PR #513 Q8_1
+#                block-sum fix -> f9f7ff2685ed, r567 correctness audit A2 (fused Q8_0-up hc mixer bit-identical to
+#                the chain) -> 35bf3ef78c6c, r584 issue #592 (RDNA few-row WMMA W=9..16 restored) -> a6aa7c878368,
+#                which holds through r674 and the 261227 re-cut.  A moved anchor is a delivery output change, not
+#                a number to re-record; attribute it first (campaign LEDGER/HANDOFF).
 #   MAX_RETAINED_MIB  the per-graph retention ceiling PER DEVICE (default: 512; measured 292 summed / <=310 per
 #                device -- see the note above on why it is per device, and the STEW675 repoint that needs it)
 #   MMB_LIVE_MAX the floor on live MMB activation-cache blocks (default: 8; RDNA4 holds 4)
@@ -124,7 +131,7 @@ UB="${UB:-2048}"
 PROMPT_FILE="${PROMPT_FILE:-$REPO_DIR/prompts/prose-rdna-boosts.txt}"
 PROMPT="${PROMPT:-Write a short paragraph about the Eiffel Tower.}"
 NGEN="${NGEN:-32}"
-ANCHOR="${ANCHOR:-e52f27fb3492}"
+ANCHOR="${ANCHOR:-a6aa7c878368}"
 TEST_BACKEND_OPS="${TEST_BACKEND_OPS:-$(dirname "$LLAMA_CLI")/test-backend-ops}"
 MAX_RETAINED_MIB="${MAX_RETAINED_MIB:-512}"
 MMB_LIVE_MAX="${MMB_LIVE_MAX:-8}"

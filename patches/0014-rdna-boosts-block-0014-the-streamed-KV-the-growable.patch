@@ -1,4 +1,4 @@
-From 4eb3ed8c14f1c4c9242e6d2b58d049041a9eb73f Mon Sep 17 00:00:00 2001
+From ea0a1784dcc08f96a4425edc93bbd28db454271f Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:54 -0600
 Subject: [PATCH 14/20] rdna-boosts: block 0014: the streamed KV: the growable
@@ -89,7 +89,7 @@ r658 (block split for contributor PR #665): `cells_move()` also calls `kv_pool_i
  common/fit-draft-balance.h                    |  313 +
  common/fit.cpp                                | 1289 ++++-
  common/fit.h                                  |   12 +
- common/sampling.cpp                           |  432 +-
+ common/sampling.cpp                           |  442 +-
  common/speculative.cpp                        |  380 +-
  .../speculative-simple/speculative-simple.cpp |    8 +-
  ggml/cmake/common.cmake                       |    1 +
@@ -124,7 +124,7 @@ r658 (block split for contributor PR #665): `cells_move()` also calls `kv_pool_i
  tests/test-recurrent-state-depth.cpp          |    1 +
  tests/test-spec-type-exclusion.cpp            |   83 +
  tests/test-speculative-adaptive.cpp           |  235 +
- 41 files changed, 10091 insertions(+), 353 deletions(-)
+ 41 files changed, 10097 insertions(+), 357 deletions(-)
  create mode 100644 common/fit-draft-balance.h
  create mode 100644 tests/test-fit-draft-balance.cpp
 
@@ -2967,7 +2967,7 @@ index 914a3c006..1555bb538 100644
  
  // fits mparams and cparams to free device memory (assumes system memory is unlimited)
 diff --git a/common/sampling.cpp b/common/sampling.cpp
-index e9815f769..f29693d65 100644
+index fc2eeac07..706eed52f 100644
 --- a/common/sampling.cpp
 +++ b/common/sampling.cpp
 @@ -109,9 +109,58 @@ struct ring_buffer {
@@ -3029,11 +3029,12 @@ index e9815f769..f29693d65 100644
  struct common_sampler {
      common_params_sampling params;
  
-@@ -134,7 +183,261 @@ struct common_sampler {
+@@ -137,8 +186,263 @@ struct common_sampler {
          llama_sampler_reset(chain);
      }
  
--    void set_logits(struct llama_context * ctx, int idx) {
+-    // top_k > 0: the first sampler that changes the candidates is a top-k with this k, so the logits it drops can be left out
+-    void set_logits(struct llama_context * ctx, int idx, int32_t top_k) {
 +    // S2: a token whose logit the chain changes before top-k, and how.  `count` is the penalties sampler's count for it
 +    // (0 = not in its window -- the token_count map never holds a zero), `bias`/`has_bias` the chain's logit bias.
 +    struct fast_affected_t {
@@ -3288,23 +3289,25 @@ index e9815f769..f29693d65 100644
 +        return affected_logit(a, logits);
 +    }
 +
-+    void set_logits(struct llama_context * ctx, int idx, bool allow_fast = false) {
++    // S2/upstream union: `allow_fast` gates the delivery exact top-k fast path; `top_k > 0`
++    // enables upstream's candidate path when the first candidate-changing sampler is top-k.
++    void set_logits(struct llama_context * ctx, int idx, bool allow_fast = false, int32_t top_k = 0) {
          const float *       sampled_probs  = llama_get_sampled_probs_ith     (ctx, idx);
          const float *       sampled_logits = llama_get_sampled_logits_ith    (ctx, idx);
          const llama_token * sampled_ids    = llama_get_sampled_candidates_ith(ctx, idx);
-@@ -159,10 +462,16 @@ struct common_sampler {
+@@ -163,12 +467,18 @@ struct common_sampler {
          } else {
              const auto * logits = llama_get_logits_ith(ctx, idx);
              GGML_ASSERT(logits != nullptr);
--            cur.resize(n_vocab);
--            for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
--                cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
+-            if (!common_sampler_top_k_logits(logits, n_vocab, top_k, cur)) {
 +            const bool fast = allow_fast && fast_k > 0 && fast_k < n_vocab && set_logits_topk(logits, n_vocab);
-+            if (!fast) {
-+                cur.resize(n_vocab);
-+                for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
-+                    cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
-+                }
++            // upstream candidate path only when the delivery exact path did not take the sample
++            const bool top_k_logits = !fast && fast_k > 0 && common_sampler_top_k_logits(logits, n_vocab, top_k, cur);
++            if (!fast && !top_k_logits) {
+                 cur.resize(n_vocab);
+                 for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
+                     cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
+                 }
              }
 +            dbg_fast += fast;
 +            dbg_full += !fast;
@@ -3312,7 +3315,7 @@ index e9815f769..f29693d65 100644
          }
  
          cur_p = { cur.data(), cur.size(), -1, false };
-@@ -173,8 +482,65 @@ struct common_sampler {
+@@ -179,8 +489,65 @@ struct common_sampler {
      }
  
      mutable int64_t t_total_us = 0;
@@ -3378,7 +3381,7 @@ index e9815f769..f29693d65 100644
  
  std::string common_params_sampling::print() const {
      char result[1024];
-@@ -339,6 +705,7 @@ struct common_sampler * common_sampler_init(
+@@ -346,6 +713,7 @@ struct common_sampler * common_sampler_init(
      }
  
      // logit bias: user biases + model suppress tokens (-INFINITY)
@@ -3386,8 +3389,8 @@ index e9815f769..f29693d65 100644
      {
          int32_t n_suppress = 0;
          const llama_token * suppress = llama_vocab_get_suppress_tokens(vocab, &n_suppress);
-@@ -453,6 +820,26 @@ struct common_sampler * common_sampler_init(
-         /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
+@@ -476,6 +844,26 @@ struct common_sampler * common_sampler_init(
+         /* .k_first = */ k_first,
      };
  
 +    bool pen_ahead = false;
@@ -3413,7 +3416,7 @@ index e9815f769..f29693d65 100644
      return result;
  }
  
-@@ -461,6 +848,14 @@ void common_sampler_free(struct common_sampler * gsmpl) {
+@@ -484,6 +872,14 @@ void common_sampler_free(struct common_sampler * gsmpl) {
          return;
      }
  
@@ -3428,7 +3431,7 @@ index e9815f769..f29693d65 100644
      }
  
      llama_sampler_free(gsmpl->grmr);
-@@ -528,16 +923,32 @@ void common_sampler_reset(struct common_sampler * gsmpl) {
+@@ -551,17 +947,33 @@ void common_sampler_reset(struct common_sampler * gsmpl) {
  }
  
  struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
@@ -3444,6 +3447,7 @@ index e9815f769..f29693d65 100644
 +        /* .cur     = */ {},   // S2: scratch, rebuilt by the next sample (was a full-vocabulary copy)
 +        /* .cur_p   = */ {},
          /* .rng     = */ gsmpl->rng,
+         /* .k_first = */ gsmpl->k_first,
 +        /* .t_total_us */ gsmpl->t_total_us,
 +        /* .fast_k  */ gsmpl->fast_k,
 +        /* .fast_bias */ gsmpl->fast_bias,
@@ -3464,20 +3468,38 @@ index e9815f769..f29693d65 100644
  }
  
  void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
-@@ -628,7 +1039,12 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
+@@ -653,11 +1065,17 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
      auto & chain = gsmpl->chain;
      auto & cur_p = gsmpl->cur_p; // initialized by set_logits
  
--    gsmpl->set_logits(ctx, idx);
+-    // the reasoning budget changes logits only while forcing, the grammar only when applied first
+-    const bool use_top_k = common_reasoning_budget_get_state(rbudget) != REASONING_BUDGET_FORCING &&
+-                           !(grammar_first && grammar_should_apply(gsmpl));
+-
+-    gsmpl->set_logits(ctx, idx, use_top_k ? gsmpl->k_first : 0);
 +    {
-+        // S2: the fast path only where the chain is the first thing to touch the logits
-+        const bool allow_fast = !(grammar_first && grammar_should_apply(gsmpl)) &&
-+            (!gsmpl->rbudget || common_reasoning_budget_get_state(gsmpl->rbudget) != REASONING_BUDGET_FORCING);
-+        gsmpl->set_logits(ctx, idx, allow_fast);
++        // S2/upstream union: the delivery exact top-k fast path runs only where the chain is the
++        // first thing to touch the logits; upstream's candidate path also requires the top-k to
++        // be the first candidate-changing sampler (`k_first`).  Reasoning-budget forcing and a
++        // grammar applied first change logits, so both paths stand down there.
++        const bool reasoning_ok = !gsmpl->rbudget ||
++            common_reasoning_budget_get_state(gsmpl->rbudget) != REASONING_BUDGET_FORCING;
++        const bool grammar_ok = !(grammar_first && grammar_should_apply(gsmpl));
++        const bool allow_fast = grammar_ok && reasoning_ok;
++        gsmpl->set_logits(ctx, idx, allow_fast, allow_fast ? gsmpl->k_first : 0);
 +    }
  
      // Check if a backend sampler has already sampled a token in which case we
      // return that token id directly.
+@@ -712,7 +1130,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
+     // resampling:
+     // if the token is not valid, sample again, but first apply the grammar sampler and then the sampling chain
+     // the grammar changes the logits before the chain, so it needs all of them
+-    gsmpl->set_logits(ctx, idx, 0);
++    gsmpl->set_logits(ctx, idx, false, 0);
+ 
+     llama_sampler_apply(rbudget,  &cur_p);
+ 
 diff --git a/common/speculative.cpp b/common/speculative.cpp
 index 775ef903f..faf1788bb 100644
 --- a/common/speculative.cpp
@@ -4132,7 +4154,7 @@ index 5d078ed83..70db9ca58 100644
          // upstream #33063's indexed bias: the fold serves the q8_0 GQA-6 decode shape, which is never a
          // biased op (the fold's dispatch requires a native q8_0 pair and no bias reaches it), so it
 diff --git a/ggml/src/ggml-cuda/fattn-vec.cuh b/ggml/src/ggml-cuda/fattn-vec.cuh
-index 03854937a..badbe4639 100644
+index 5a318298d..469345e6d 100644
 --- a/ggml/src/ggml-cuda/fattn-vec.cuh
 +++ b/ggml/src/ggml-cuda/fattn-vec.cuh
 @@ -52,6 +52,8 @@ static __global__ void flash_attn_ext_vec(
@@ -11978,7 +12000,7 @@ index cda7f376f..6826fb28f 100644
  
      ggml_tensor * h_norm;
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 977b72dd1..4e396419f 100644
+index 8ebc15a64..844aae38c 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
 @@ -194,6 +194,8 @@ llama_build_and_test(test-kq-derived-multistream.cpp LABEL "main behavior")

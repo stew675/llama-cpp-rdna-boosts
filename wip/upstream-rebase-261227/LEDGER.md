@@ -16,7 +16,7 @@ gates this hop ran.
 | **HOP-1** | `9c6a37dab..e7f360d90` | 15 | `845307a01` | PASS (0 LOST) | ok (`all`) | `7e6229b260f6` == HOP-0 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `8062/8062` x3; coherence 1 GPU + 3-GPU; gpu-faults clean; T-3 shared files OK; evidence recorded on `845307a01` | **DONE** 2026-12-27 |
 | **HOP-2** | `e7f360d90..3c13a6e30` | 14 | `f43133ac9` | PASS (0 LOST) | ok (`all`) | `7e6229b260f6` == HOP-1 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `8095/8095` x3; MUL_MAT `4053/4053` ROCm0; width probe PASS; `gate-moe-cache-cli` arms A-E PASS (F pre-fix control SKIP: no pre-r507 binary); cross-arch fingon/halo build+coherence PASS; gpu-faults clean; T-3 shared files OK; evidence recorded on `f43133ac9` | **DONE** 2026-12-27 |
 | **HOP-3** | `3c13a6e30..fd36a77cf` | 4 | `d3f65ddb2` (set/carry union at fa78; set tip `b1af49c60`) | PASS for c757 (LOST 0); preserve on union tree TBD | ok (`all`, set tree `d3f65ddb2`) | `7e6229b260f6` (1 GPU + 3-GPU tensor) | **re-cut at `fa786e7e9`, set==union tree `d3f65ddb2`** | KLD `0.000000 / 100.000 %`; BF16 candidate `0.000783 / 98.696 %`; MUL_MAT `4126/4126`; MUL_MAT_ID `1805/1805`; width probe PASS; validate-set/rung/credit/gen-docs/shlib/offline PASS; FA/gates see detail | **PARTIAL/DONE through `fa786e7e9` union + re-cut 2026-12-27; remaining `a83f1919f` + `fd36a77cf` pending** |
-| **HOP-4** | `fd36a77cf..96585a55b` | 6 | — | — | — | — | — | — | pending (final re-cut) |
+| **HOP-4** | `fd36a77cf..96585a55b` | 6 | `83bb8dc8` (final set/carry tree) | PASS (0 LOST) | ok (`all`) | `7e6229b260f6` == HOP-3 | **final re-cut at `96585a55b`** | guard PASS (FA 7742); build `all` rc 0; coherence 1 GPU + 3-GPU tensor; final-tree checks validate-set/rung/credit/gen-docs/shlib/offline/check-groups PASS; evidence see below | **DONE** 2026-12-28 |
 
 ---
 
@@ -198,3 +198,58 @@ delivery patch file or `release.json` was changed.**
   (nvcc unroll workaround; compiler guard must not change HIP codegen) and `fd36a77cf` (sampling top-k from
   logits; keep delivery exact top-k fast path; run `gate-fast-topk-penalties.sh`), then HOP-4 `fd36a77cf..96585a55b`
   and final re-cut.
+
+
+---
+
+## HOP-3 remaining (`a83f1919f`, `fd36a77cf`) -- DONE 2026-12-28
+
+- `rebase-261227/carry` rebuilt from pristine `fa786e7e9` + the r676 block set (set tree `1339d5f6...`).
+- **`a83f1919f`** (nvcc unroll workaround): `fattn-common.cuh` conflict resolved by keeping the delivery BF16 tile-load
+  zero block and adding `(void) 0;`; all 12 workaround sites present; `preserve.py --before fa786e7e9 c4afff869
+  --after fd36a77cf HEAD` PASS (LOST 0, FA 7742, files 1233, options 25, defines 244, env 722).  Whole-set `all`
+  build rc 0; FA op matrix 8095/8095 x3; canonical KLD 0.000000/100%; width probe P=4096 ub=512 q8_0 PASS.
+- **`fd36a77cf`** (sampling top-k from logits): `common/sampling.cpp` union keeps the delivery fast path/penalty
+  arm/census and `GGML_LF_FAST_TOPK=0` full oracle; upstream `k_first` / `common_sampler_top_k_logits` is used only
+  when `!fast && fast_k > 0`; `gate-fast-topk-penalties.sh` PASS after adding the missing `ROCBLAS_USE_HIPBLASLT=0`
+  fresh-process pin (T-23; measured flakiness without it).  `test-sampling`/`test-backend-sampler`/`test-chat` PASS.
+- `preserve.py` PASS; FA 7742 unchanged; coherence `7e6229b260f6` (1 GPU + 3-GPU tensor).
+
+## HOP-4 (`fd36a77cf..96585a55b`, 6 SYCL/OpenCL/GDN commits) -- DONE 2026-12-28
+
+- All 6 carried cleanly (`4eb33e71b`, `4c6c272c6`, `b8f8ff2d6`, `6ef95e020`, `27f9abaa5`, `96585a55b`);
+  `preserve.py --before fd36a77cf 85ed6e556 --after 96585a55b HEAD` PASS (LOST 0, FA 7742).  Whole-set `all` build
+  rc 0; coherence `7e6229b260f6` (3-GPU tensor).
+
+## Blockers resolved (2026-12-28)
+
+1. **`gate-hc-base-copy`**: r674 reproduces the failure byte-for-byte -> pre-existing delivery history, not the
+   re-base.  Release bisect attributes the text anchor moves (`e52f27fb3492` -> `f9f7ff2685ed` at r537 PR #513 ->
+   `35bf3ef78c6c` at r567 audit A2 -> `a6aa7c878368` at r584 issue #592) and the census dead pile to r549 PR #550's
+   eager `pool_stack_kill` on overlap invalidation (r548 passes; r549 reads `dead=57/573.9 MiB`).  Fixed in block
+   `0006`: zombie-mark + per-stream best-fit buffer reuse, foreign streams never killed, all released at graph end.
+   Gate ANCHOR updated to `a6aa7c878368` with attribution chain; full gate PASS (`mmb=4 bf16=1 dead<=1`, retained
+   123.1/123.1/114.1 MiB/dev; cache-off `bf16=0`; `MUL_MAT_ID` 119/119).  Evidence recorded on tree `1339d5f6...`.
+2. **`gate-gdn-epi`**: PASS with `GPU_MERGED=0,1,2` (Qwen4 Q8_0 56.7 GiB loads across 3 cards; merged decode/verify
+   lines fire; on/off text identical `460950466c59`/`1930cee16d4c`).  Evidence recorded on `1339d5f6...`.
+3. **Unrun gates**: `gate-hc-fusions` PASS (hard arms `446 2913056a7b48`, all censuses green), `gate-kv-residency`
+   PASS (window/stage/pool/multi-device `5fe6a1bd77a4`), `gate-prefill-fairness` PASS (dense 4B full), `gate-prefill-duty`
+   PASS (dense 4B full); all recorded on `1339d5f6...`.
+
+## FINAL RE-CUT at `96585a55b` (2026-12-28, release `v20-96585a55b-r677`; awaiting maintainer approval)
+
+- Set chain rebuilt on pristine `96585a55b`: block `0000` and `0014` conflicts resolved to the proven carry union;
+  `tests/test-backend-ops/recurrent.cpp` upstream HOP-4 GDN cases mapped to the delivery `test_gated_delta_net`
+  signature (`K=1` explicit, `correlated`/flags/g_min restored), fixing `test-backend-ops-groups` (`K=0` assert);
+  `test-backend-ops --check-groups` PASS 41 244.  Set tip `a02ef6e47`, tree
+  `83bb8dc837e473ca18a4c1e861b620f4b2fc17fc` == carry tree; `release.json`: base `96585a55b`, base_tree
+  `df62369cce6e7bd3ca402a48988487746f25455c`, derived tip `b72faa48b`, tree `83bb8dc837e473ca18a4c1e861b620f4b2fc17fc`,
+  20 official + 0300 = 21 default, 0 optional.
+- Final-tree checks: `validate-set.sh` PASS (strict 21/21 fresh tarball, tree match, whitespace OK, rung 0
+  unexplained/moved/new, closure 17 within 32, syntax 73 within 76, credit 0 debt, numeric 68 rows),
+  `check-rung-file-sets.py` OK, `check-credit.sh` PASS, `check-gen-docs.sh` OK, `check-shlib-symbols.sh` 16/16,
+  whole-set `all` build rc 0, coherence `7e6229b260f6` (1 GPU + 3-GPU tensor), canonical KLD 0.000000/100%,
+  FA 8095/8095 x3, width probe PASS, `gate-fast-topk-penalties` PASS, `test-sampling`/`test-backend-sampler`/
+  `test-chat` PASS, `check-offline-tests.sh` PASS (4 env-exempt), `test-backend-ops --check-groups` PASS.
+- **No release, tag, push, fork refresh, container publish or `main` merge.**  Promotion is the maintainer's
+  decision (`DECISIONS.md` D603 open).
