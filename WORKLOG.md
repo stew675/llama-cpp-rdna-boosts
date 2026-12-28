@@ -16,6 +16,26 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261228.019 (r684, campaign) -- bf16-activation-perf: native BF16 matmul stores + fusions on campaign branch (`7a625fefe`)
+
+Started the `wip/bf16-activation-perf/` campaign on local branch `bf16-act-perf` in `~/llama.cpp` (delivery
+`patches/`/`release.json` untouched; not pushed).  Retired the r675/r684 per-matmul F32-temp wrapper for routes
+with native BF16 result support: MMVQ dense (`mul_mat_vec_q_ksplit` variants + non-ksplit), `mul_mat_vec_q_moe`,
+MMQ tile/routed-compact/stream-k fixup, `mmid` skipped-slot zeroing, `mul_mat_vec_f`/`_vb`, and direct BF16
+`x_bias`/typed stores in the MMVQ/MMVF fusions (including `shared_dst`/`cat_dst`/`dst_gate`).  Enabled BF16
+`src1`/result in the MMVQ/MMVF fusion predicates; left MMQ/MMQ-few fusions F32-only for now.  MMB generic
+quantized dense tile now takes BF16 `src1` directly as `xhp` and writes BF16 `dst` via `Dh`; the exact MMB
+helpers were kept F32-only after a blanket predicate relaxation caused a Qwen4 Q4_K_M aperture fault (their
+launch paths write F32 only), and the norm->Q8_1 producer fusion is guarded to F32 norm output.
+
+Measured (gfx1201, Qwen3.5-4B Q8_0): BF16 tg64 90.6 -> 102.6 t/s (F32 108), pp512 ~7.2k -> ~8.4k t/s; short
+prompt kernel profile BF16 155.2 -> 120.3 ms, launches 19,866 -> 7,955 (F32 130.6 ms / 5,574; conversion kernel
+gone), default F32 text unchanged and BF16 text matches with/without MMB.  Qwen4-35B-A3B Q4_K_M still shows the
+remaining gap (pp512 2991 vs F32 3695, tg32 57.4 vs 96.2): unfused qwen4exp HC chain under BF16, dense MMB exact
+paths F32-only, and remaining fusion stand-downs.  Measurements and next steps in
+`wip/bf16-activation-perf/MEASUREMENTS.md` §6; BF16 KLD/test-backend-ops/MTP/cross-arch gates are still owed
+before any delivery fold (which needs maintainer approval).
+
 ## 261228.018 (r684, post-release) -- PR #682 headline prefill speed-up independently reproduced on the shipped r683/r684 binaries
 
 **What was missed.**  The r684 release validation measured correctness/numerics (gate 93, KLD, gates, cross-arch

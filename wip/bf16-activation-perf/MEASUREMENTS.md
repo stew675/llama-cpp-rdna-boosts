@@ -192,3 +192,54 @@ decode parity is the realistic BF16 target, and the delivery's -49 % decode is a
   correctness text comparisons use same-seed greedy (`temperature 0`, `seed 42`), and for BF16 use KLD/text against
   the F32 base rather than requiring bit-identity (BF16 is a numeric arm by design; `r675-act-type-bf16` KLD
   0.000783 / 98.696 % is the recorded opt-in point).
+
+---
+
+## 6. Session checkpoint 2026-12-28 (campaign branch `bf16-act-perf` in `~/llama.cpp`)
+
+Base: `dc4e2bfc4` (r684, tree `f4c5770791f208be505f9009efb1f0f67ad87397`).  Campaign commit `7a625fefe` on local
+branch `bf16-act-perf` (never pushed; delivery `patches/` untouched).  Build `dc4e2bfc4` + campaign diff.
+
+Landed on the campaign branch:
+* Removed the top-level `ggml_cuda_mul_mat_via_type(..., F32)` wrapper for matmul routes with native BF16 result
+  support; TQ/cuBLAS/MMF/F32-weight MMB paths keep the F32-temp fallback.
+* Native BF16 destination stores (runtime `type_dst`): `mul_mat_vec_q_ksplit` + ksplit variants/cat2/router,
+  `mul_mat_vec_q` (non-ksplit), `mul_mat_vec_q_moe`, `mul_mat_q` (tile/routed-compact/stream-k fixup),
+  `mul_mat_vec_f` + `_vb`, `mmid` skipped-slot zeroing, MMQ mmid helper writes.
+* BF16 epilogue/fusion support in MMVQ/MMVF: typed destination store (including `shared_dst`, `cat_dst`,
+  `dst_gate`), typed F32/BF16 `x_bias` load, BF16 `src1` accepted by the fused MMVQ/MMVF predicates; MMQ/MMQ-few
+  fusions still decline BF16.
+* MMB: generic quantized dense tile accepts BF16 `src1` directly as `xhp` (no conversion kernel) and BF16
+  `dst` via `Dh`/`store_f32=false`.  The i8/fp8/q80/iq4nl/q50/iq3s/kquant exact helpers were left F32-only: their
+  launch paths write `(float *) dst->data` only (a blanket predicate relaxation crashed Qwen4 Q4_K_M with an
+  agent memory-aperture fault; reverted).
+* Removed MMQ routed-expert alternate kernels from BF16 (`mmq-moe-kq-f16`, `mkq_mode`); guarded the norm->Q8_1
+  producer fusion to F32 norm output (it had aborted on BF16).
+
+Measured on gfx1201 (`llama-bench`, 1 R9700, `-ngl 99`, `-r 1..3`; box jitter was high on some runs):
+
+| model / test | F32 | BF16 (before this session, r684) | BF16 (campaign `7a625fefe`) |
+|---|---:|---:|---:|
+| Qwen3.5-4B Q8_0 pp512 | ~8.0-9.2k t/s | ~7.2k t/s | ~8.4k t/s (`8415` / `8498`) |
+| Qwen3.5-4B Q8_0 tg64 | ~108 t/s | ~90.6 t/s | ~102.6 t/s |
+| Qwen4-35B-A3B Q4_K_M pp512 | 3695 t/s | n/a (not measured) | 2991 t/s |
+| Qwen4-35B-A3B Q4_K_M tg32 | 96.2 t/s | n/a | 57.4 t/s |
+
+Kernel profile (`rocprofv3`, short prompt, 4B 5-token prompt + 8 generated tokens): BF16 total kernel time
+**120.3 ms** vs F32 **130.6 ms** (was 155.2 ms / 19,866 launches before the session; now 7,955 vs F32 5,574
+launches).  `convert_unary_cont_vec4<float,bf16>` is gone.  Default F32 coherence output on Qwen3.5-4B is unchanged
+and the same text was read for F32 / BF16 / BF16 `MMB=0`.
+
+Qwen4 Q4_K_M profile still shows the largest remaining BF16 gap: total kernel time 172.5 ms / 19,866 launches vs
+F32 143.1 ms / 9,183 launches.  Remaining costs are the unfused qwen4exp HC chain (no `hc_mix_*` under BF16;
+`scale_f32` 1736, `k_bin_bcast` 1248, extra `quantize_q8_1` 1781 launches), some dense MMVQ fusions still not
+firing under BF16 (plain `ksplit` 375 vs 255), and the exact dense MMB paths (q80/i8/kquant) still F32-only.
+
+Next steps:
+1. qwen4exp fused HC mixer/combine BF16 streams (the single largest Qwen4 decode item).
+2. Extend MMB exact dense helpers (q80/i8/q50/kquant/iq4nl/iq3s) to BF16 input/output, or enable the generic
+   quantized BF16 tile on RDNA4 for those types with KLD evidence.
+3. Close remaining MMVQ/MMVF/MMQ fusion stand-downs under BF16 (bias pair, MoE down/MWR fold, MMQ dense GLU).
+4. Then run the campaign gates: `test-backend-ops` BF16 op matrix, `gate-prefill-logits.sh
+   --candidate-env LLAMA_ARG_ACT_TYPE=bf16`, default F32 KLD/coherence bit-identity, MTP four-axis / server
+   runme, and cross-arch gfx1100 (`ssh fingon`) + gfx1151 (`ssh halo`).
