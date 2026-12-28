@@ -1,4 +1,4 @@
-From d8ef9334b302a776856029c3115eec1eb33770f6 Mon Sep 17 00:00:00 2001
+From 8036208eccf7939ab613bb0f4b47a152a0874310 Mon Sep 17 00:00:00 2001
 From: stew675 <stew675@users.noreply.github.com>
 Date: Tue, 15 Dec 2026 09:03:03 -0600
 Subject: [PATCH 19/20] rdna-boosts: block 0019: two-lane prefill for a
@@ -98,7 +98,7 @@ kill-switch arms); no new env var, option or #define.
  ggml/src/ggml-rpc/ggml-rpc.cpp     |    3 +
  include/llama.h                    |   12 +
  src/llama-context.cpp              |    1 +
- src/llama-context.h                |   46 +-
+ src/llama-context.h                |   41 +
  src/llama-cparams.h                |    2 +
  src/llama-ext.h                    |   17 +
  src/llama-model.cpp                |   36 +
@@ -109,10 +109,10 @@ kill-switch arms); no new env var, option or #define.
  tools/server/README.md             |   12 +-
  tools/server/server-context.cpp    |   39 +-
  tools/server/server-slot-sched.cpp |    1 +
- 23 files changed, 2326 insertions(+), 65 deletions(-)
+ 23 files changed, 2323 insertions(+), 63 deletions(-)
 
 diff --git a/common/arg.cpp b/common/arg.cpp
-index ef23b4987..aab6902be 100644
+index 731ecdad2..9a4f8f6f4 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
 @@ -1939,6 +1939,19 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
@@ -151,10 +151,10 @@ index ef23b4987..aab6902be 100644
              if (common_arg_utils::is_falsey(value) || value == "off") {
                  params.wmma_verify = 0;
 diff --git a/common/common.cpp b/common/common.cpp
-index 3e33b23ba..4530ab5e4 100644
+index abcaf28ce..3e5e70b08 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
-@@ -3002,6 +3002,8 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+@@ -3003,6 +3003,8 @@ struct llama_context_params common_context_params_to_llama(const common_params &
      cparams.swa_full          = params.swa_full;
      cparams.kv_unified        = params.kv_unified;
      cparams.drop_compute_buffers = params.drop_compute_buffers;
@@ -164,7 +164,7 @@ index 3e33b23ba..4530ab5e4 100644
      cparams.kv_region_pool       = params.kv_region_pool;
      cparams.kv_resident_cells    = params.kv_resident_cells;
 diff --git a/common/common.h b/common/common.h
-index 6af0d2e73..db1527ffe 100644
+index 57aed1068..48cc134ea 100644
 --- a/common/common.h
 +++ b/common/common.h
 @@ -741,6 +741,16 @@ struct common_params {
@@ -2930,10 +2930,10 @@ index 3b8563221..370b326ab 100644
  
  // backend reg interface
 diff --git a/include/llama.h b/include/llama.h
-index 7b62fb475..a6f25df60 100644
+index f83b9f676..db0920e7e 100644
 --- a/include/llama.h
 +++ b/include/llama.h
-@@ -496,6 +496,9 @@ extern "C" {
+@@ -497,6 +497,9 @@ extern "C" {
                            // input: an M-RoPE model's text positions are degenerate, so the much smaller
                            // derived mask serves every batch.  A 2-D batch that arrives anyway forces one
                            // mid-run re-reserve instead (see llama_context::decode).
@@ -2943,7 +2943,7 @@ index 7b62fb475..a6f25df60 100644
  
          // [EXPERIMENTAL]
          // backend sampler chain configuration (make sure the caller keeps the sampler chains alive)
-@@ -506,6 +509,9 @@ extern "C" {
+@@ -507,6 +510,9 @@ extern "C" {
          // a source/target/parent context
          // can be utilized in various ways, for example by sharing results or llama_memory between 2 contexts
          struct llama_context * ctx_other;
@@ -2953,7 +2953,7 @@ index 7b62fb475..a6f25df60 100644
          int32_t spec_draft_kv_window;  // MTP draft context only (`--spec-draft-kv-window`): its KV window in
                                         // CELLS per sequence (-1 = auto policy, 0 = a full `n_ctx` cache,
                                         // N = N cells; DEFAULT 0 since r247).  A window DROPS the drafter's
-@@ -691,12 +697,18 @@ extern "C" {
+@@ -692,12 +698,18 @@ extern "C" {
      LLAMA_API uint32_t llama_n_seq_max  (const struct llama_context * ctx);
      LLAMA_API uint32_t llama_n_rs_seq   (const struct llama_context * ctx);
      // halo-hybrid: number of prefill lanes the context resolved (1, or 2 with --two-lane-prefill / -tlp on an eligible layout)
@@ -2973,10 +2973,10 @@ index 7b62fb475..a6f25df60 100644
  
      // r143: the inverse of the preflight -- the model that registered host-resident expert tables is going
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 757525a3f..9126d1477 100644
+index d1d1a6572..c0a690e2a 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -6612,6 +6612,7 @@ uint64_t llama_state_seq_compat_id(const llama_context * ctx) {
+@@ -6790,6 +6790,7 @@ uint64_t llama_state_seq_compat_id(const llama_context * ctx) {
      add(cparams.n_threads);
      add(cparams.n_threads_batch);
      add(cparams.rs_replay);
@@ -2985,7 +2985,7 @@ index 757525a3f..9126d1477 100644
      add(cparams.kv_region_pool);
      add(cparams.kv_resident_cells);
 diff --git a/src/llama-context.h b/src/llama-context.h
-index 747bd2492..dd0e8d8dd 100644
+index 4355e2913..6c0731056 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
 @@ -77,6 +77,7 @@ struct llama_context {
@@ -3044,26 +3044,15 @@ index 747bd2492..dd0e8d8dd 100644
 +    //   graph_reserve).  Pass kq_mask_packed_reachable() for a worst-case reserve; the fused-op
 +    //   support probes must NOT set it - they verify the derived form is present in the graph.
      ggml_cgraph * graph_reserve(
--        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr);
          uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr,
-+        bool packed_kq_mask = false, bool reserve_injection = false, int lane = 0);
+         bool packed_kq_mask = false, bool reserve_injection = false, int lane = 0);
 +
 +    // true when a batch the derived kq mask cannot serve is reachable at runtime, i.e. when the
 +    // compute reserve must be sized for the packed mask - see the definition for the full reasoning
      bool kq_mask_packed_reachable() const;
  
      // TODO #96: the width of the decode/verify layout the slab must keep always-resident.
-@@ -404,7 +429,8 @@ private:
-                         llm_graph_result * res,
-                       const llama_ubatch & ubatch,
-             const llama_memory_context_i * mctx,
--                          llm_graph_type   gtype) const;
-+                          llm_graph_type   gtype,
-+                      int          lane = 0) const;
- 
-     llm_graph_cb graph_get_cb() const;
- 
-@@ -423,6 +449,8 @@ private:
+@@ -424,6 +449,8 @@ private:
  
      // create a new backend scheduler with the given parameters, unless the current one can be reused
      void sched_new(const sched_params & params);
@@ -3072,7 +3061,7 @@ index 747bd2492..dd0e8d8dd 100644
      void sched_alt_select(bool alt);
  
      // The Meta backend keeps, per (buffer, view slot), a rotating pair of view containers, and a graph must be
-@@ -579,6 +607,8 @@ private:
+@@ -587,6 +614,8 @@ private:
      std::vector<swap_info> output_swaps;
  
      ggml_backend_sched_ptr sched;
@@ -3081,7 +3070,7 @@ index 747bd2492..dd0e8d8dd 100644
  
      // the context passed as llama_context_params::ctx_other, e.g. the target of a draft context, it must outlive this context
      llama_context * ctx_parent = nullptr;
-@@ -591,6 +621,12 @@ private:
+@@ -599,6 +628,12 @@ private:
  
      sched_params sched_params_cur;
  
@@ -3094,7 +3083,7 @@ index 747bd2492..dd0e8d8dd 100644
      ggml_backend_sched_ptr sched_alt;
      bool                   sched_alt_in_use = false;
  
-@@ -665,10 +701,16 @@ private:
+@@ -676,10 +711,16 @@ private:
  
      // Separate arenas give batches with and without outputs distinct CUDA graph cache keys.
      std::array<llm_graph_result_ptr, 2> gf_res_prev;
@@ -3112,10 +3101,10 @@ index 747bd2492..dd0e8d8dd 100644
      // host buffer for the model output (logits and embeddings)
      ggml_backend_buffer_ptr buf_output;
 diff --git a/src/llama-cparams.h b/src/llama-cparams.h
-index b2f16cd9e..df9e52c5b 100644
+index 5d1095c4b..750c21baa 100644
 --- a/src/llama-cparams.h
 +++ b/src/llama-cparams.h
-@@ -85,6 +85,8 @@ struct llama_cparams {
+@@ -87,6 +87,8 @@ struct llama_cparams {
      ggml_type type_k;          // KV cache types, as handed to the memory module (the qwen4exp
      ggml_type type_v;          // QSA arm selection needs to know what the sparse kernel can read)
      bool pipeline_parallel;
@@ -3150,10 +3139,10 @@ index 65c48f2ab..49dfdb220 100644
 +LLAMA_API bool llama_model_host_expert_verdict(const struct llama_model * model,
 +                                               struct llama_host_expert_verdict * out);
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 7bf20ce75..e9100db06 100644
+index e21fe06af..526d43712 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
-@@ -5336,6 +5336,42 @@ bool llama_moe_cache_stats(const llama_model * model, int64_t * hits, int64_t *
+@@ -5338,6 +5338,42 @@ bool llama_moe_cache_stats(const llama_model * model, int64_t * hits, int64_t *
      return false;
  }
  
@@ -3238,7 +3227,7 @@ index 1b02bff64..8c149daa6 100644
              common_params p = params;
              p.kv_resident_cells = 4096;
 diff --git a/tools/cli/README.md b/tools/cli/README.md
-index 7c428b136..274a62ca9 100644
+index f4737bade..2f832d8e4 100644
 --- a/tools/cli/README.md
 +++ b/tools/cli/README.md
 @@ -35,6 +35,8 @@
@@ -3250,7 +3239,7 @@ index 7c428b136..274a62ca9 100644
  | `-fa, --flash-attn [on\|off\|auto]` | set Flash Attention use ('on', 'off', or 'auto', default: 'auto')<br/>(env: LLAMA_ARG_FLASH_ATTN) |
  | `-p, --prompt PROMPT` | prompt to start generation with; for system message, use -sys |
  | `--perf, --no-perf` | whether to enable internal libllama performance timings (default: false)<br/>(env: LLAMA_ARG_PERF) |
-@@ -61,13 +63,16 @@
+@@ -62,13 +64,16 @@
  | `-lm, --load-mode MODE` | model loading mode (default: auto)<br/>- auto: mmap, unless a device does not support it<br/>- none: no special loading mode<br/>- mmap: memory-map model (if mmap disabled, slower load but may reduce pageouts if not using mlock)<br/>- mlock: force system to keep model in RAM rather than swapping or compressing<br/>- mmap+mlock: mmap + force system to keep model in RAM rather than swapping or compressing<br/>  (mlock is a RESIDENCY request for the tensors the CPU reads -- a CPU-only or partly CPU-offloaded<br/>  model -- and for the load itself; it is not a read transport.  A fully offloaded model has nothing<br/>  left to keep resident, and host-resident MoE experts (--n-cpu-moe/-lme) are pinned by the expert<br/>  tier whatever this flag says, because an RDNA GPU has no XNACK)<br/>- dio: use DirectIO if available<br/>- buffered: mmap the model, but read host weights with buffered reads (a `pread` through the page<br/>  cache) instead of faulting them out of the mapping<br/><br/>(env: LLAMA_ARG_LOAD_MODE) |
  | `--host-experts MODE` | how to back host-resident MoE expert weights (--n-cpu-moe/--cpu-moe) (default: pinned)<br/>- pinned / auto: the device's pinned host buffer (ROCm_Host) - the only host master a no-XNACK GPU can read in place<br/>- pool: NO full pinned master - the weights stay in the read-only model mapping and every GPU read goes<br/>        through a bounded pinned host pool (MOE_HOST_POOL_MIB/FRAC, default MOE_HOST_POOL_FRAC=80% of<br/>        the host expert bytes, capped by MOE_HOST_POOL_RAM_PCT of MemAvailable).<br/>        Bounds the non-swappable footprint to the pool (the rest is reclaimable page cache) so a host<br/>        expert set larger than RAM can stream from disk; costs some prefill bandwidth.<br/>- mmap: removed on RDNA (a pageable host master faults; issue #116) |
  | `-lme, --limit-host-experts auto\|mirror\|N` | cap the NON-SWAPPABLE memory spent on MoE experts that are not in VRAM (default: auto)<br/>On a discrete GPU (host-resident experts, --n-cpu-moe/-ncmoe):<br/>- auto: pin the whole host expert set when it fits MOE_HOST_LIMIT_FRAC (default 80%) of the available<br/>        memory; otherwise no pinned master -- the experts stay in the read-only model mapping and the<br/>        bounded pinned pool (MOE_HOST_POOL_MIB/MOE_HOST_POOL_FRAC) serves the reads.  It is decided at<br/>        load, before any tensor is placed, and logged once.<br/>- N:    pin N GiB of host experts, spent on WHOLE tensors in descending hotness order (the persisted<br/>        expert heat map ranks them, so the bytes that are actually read are the ones that are pinned).<br/>        The rest stays in the model mapping.  An explicit N is honoured EXACTLY: the pool's<br/>        MOE_HOST_POOL_RAM_PCT ceiling scales only a DERIVED budget, never a number you typed.<br/>        N is refused only at or above 100% of the memory currently available (that memory cannot be<br/>        swapped out); between 85% and 100% it is accepted with a warning, and if headroom runs out the<br/>        pool's prewarm stops placing and the rest grows on demand.<br/>- mirror: the WHOLE host expert set, explicitly -- a covering pool, every expert resident (h=1.0000).<br/>        This is what `auto` resolves to on a box with memory to spare, but stated as a request instead of<br/>        inferred: neither MOE_HOST_LIMIT_FRAC nor MOE_HOST_POOL_RAM_PCT may scale it, and it is not<br/>        refused for exceeding the memory available -- an explicit mirror that does not fit is the<br/>        operator's call, not something to second-guess.<br/>On an integrated GPU (APU, one shared host/device memory pool) this is the SIZE OF THE REGISTERED GTT<br/>EXPERT STORE: a registered, huge-page region of host memory that the GPU reads in place, sliced into<br/>per-(tensor, expert) slots.  No -ncmoe is needed (host-expert offload is refused there), and the same<br/>budget and the same heat ranking apply -- N GiB spent on the hottest expert tables, the rest stays<br/>on its layer's device buffer:<br/>- auto: the whole expert set when it fits MOE_HOST_LIMIT_FRAC of MemAvailable (then nothing is ever<br/>        evicted), otherwise that ceiling as a bounded hot subset.<br/>- N:    exactly N GiB of registered GTT store (capped at the set).  N is refused only at or above 100%<br/>        of the memory currently available, for the same reason as above.<br/>- mirror: the whole expert set, explicitly (the physical lock/budget ceilings still apply to the<br/>        registered region, because it must be lockable to be a reservation).<br/>The store must be LOCKED to be a reservation: a registered-but-unlocked region is reclaimable under<br/>memory pressure (pages swapped, huge pages split, the next read 12-37x slower -- measured).  So the<br/>extent is clamped to RLIMIT_MEMLOCK (`ulimit -l`), and a model that only fits because of the store is<br/>REFUSED when it cannot be locked at all, rather than silently degrading.  `-lme auto` sizes to whatever<br/>the limit allows.  MOE_EXPERT_GTT=0 disables the store on an APU; MOE_EXPERT_GTT_MLOCK=0 leaves it<br/>unlocked (diagnostic: reclaimable by design).  (--host-experts pinned\|pool are deprecated shorthands<br/>for the same budget.) |
@@ -3268,7 +3257,7 @@ index 7c428b136..274a62ca9 100644
  | `--moe-cache-cpu-share F` | accepted and IGNORED: upstream's share of its cache misses computed on the CPU.  This build decides<br/>which routed work the CPU does by workload size (GGML_OP_OFFLOAD_MIN_BATCH, per device), not by expert,<br/>so a value above 0 warns and changes nothing (default: 0)<br/>(env: LLAMA_ARG_MOE_CACHE_CPU_SHARE) |
  | `--moe-cache-fit` | pick the MoE cache arguments that are not given from the free memory and the CPUs: the experts kept in the CPU, --moe-cache-mib, --load-mode, --threads, --threads-batch, --ubatch-size and --batch-size<br/>(env: LLAMA_ARG_MOE_CACHE_FIT) |
  | `-ncffn, --n-cpu-ffn N` | keep the dense FFN weights of the first N layers in the CPU<br/>(dense models; for MoE expert weights use --n-cpu-moe)<br/>(env: LLAMA_ARG_N_CPU_FFN) |
-@@ -210,6 +215,7 @@
+@@ -211,6 +216,7 @@
  | `--spec-draft-cpu-moe, -cmoed, --cpu-moe-draft` | keep all Mixture of Experts (MoE) weights in the CPU for the draft model<br/>(env: LLAMA_ARG_SPEC_DRAFT_CPU_MOE) |
  | `--spec-draft-n-cpu-moe, --spec-draft-ncmoe, -ncmoed, --n-cpu-moe-draft N` | keep the Mixture of Experts (MoE) weights of the LAST N trunk layers in the CPU for the draft model<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_CPU_MOE) |
  | `--spec-draft-n-max N` | number of tokens to draft for speculative decoding (default: 3, max: 15)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_MAX) |
@@ -3276,7 +3265,7 @@ index 7c428b136..274a62ca9 100644
  | `--spec-draft-n-min N` | minimum number of draft tokens to use for speculative decoding (default: 0)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_MIN) |
  | `--spec-draft-n-ubatch N` | physical maximum batch size of the draft context, use a smaller value to spare VRAM (default: 0 - same as --n-ubatch)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_UBATCH) |
  | `--spec-draft-kv-window [auto\|N]` | MTP only: the draft context's own KV window, in cells per sequence -- 'auto', '0' (a full `-c` draft cache, the DEFAULT), or N cells (default: 0).  The draft context carries a KV of its own, sized `-c` (one draft layer: 256 MiB of a 27B at `-c 65536`, 1 GiB at `-c 262144`), although the drafter only reads its recent prefix; a window makes it a ring instead.  This is an APPROXIMATION the target verifies: a truncated draft is a slower run, never a wrong answer.  'auto' is THE CAP OR NOTHING -- 65536 cells, or no window at all when 65536 would not leave a batch of room below every sequence's own context.  OFF by default since r247: a window the request outgrows costs draft acceptance AND a per-step cost past the ring wrap (measured -9.7 % of MTP decode on a tensor split at 105k tokens; benchmarks/mtp-draft-window-depth.md), so 'auto' and N are a conscious opt-in.  Formerly the LLAMA_SPEC_DRAFT_WINDOW env var<br/>(env: LLAMA_ARG_SPEC_DRAFT_KV_WINDOW) |
-@@ -224,10 +230,12 @@
+@@ -225,10 +231,12 @@
  | `--spec-draft-device, -devd, --device-draft <dev1,dev2,..>` | comma-separated list of devices to use for offloading the draft model (none = don't offload, default: follows --device)<br/>use --list-devices to see a list of available devices |
  | `--spec-draft-ngl, -ngld, --gpu-layers-draft, --n-gpu-layers-draft N` | max. number of draft model layers to store in VRAM, either an exact number, 'auto', or 'all' (default: auto)<br/>(env: LLAMA_ARG_N_GPU_LAYERS_DRAFT) |
  | `--spec-draft-model, -md, --model-draft FNAME` | draft model for speculative decoding (default: unused)<br/>(env: LLAMA_ARG_SPEC_DRAFT_MODEL) |
@@ -3291,7 +3280,7 @@ index 7c428b136..274a62ca9 100644
  | `--spec-ngram-simple-size-m N` | ngram size M for ngram-simple speculative decoding, length of draft m-gram (default: 48) |
  | `--spec-ngram-simple-min-hits N` | minimum hits for ngram-simple speculative decoding (default: 1) |
 diff --git a/tools/completion/README.md b/tools/completion/README.md
-index b8bacdb10..ae95c8d18 100644
+index 37d3a158c..e0fe8c894 100644
 --- a/tools/completion/README.md
 +++ b/tools/completion/README.md
 @@ -118,6 +118,8 @@ llama-completion.exe -m models\gemma-1.1-7b-it.Q4_K_M.gguf --ignore-eos -n -1
@@ -3303,7 +3292,7 @@ index b8bacdb10..ae95c8d18 100644
  | `-fa, --flash-attn [on\|off\|auto]` | set Flash Attention use ('on', 'off', or 'auto', default: 'auto')<br/>(env: LLAMA_ARG_FLASH_ATTN) |
  | `-p, --prompt PROMPT` | prompt to start generation with; for system message, use -sys |
  | `--perf, --no-perf` | whether to enable internal libllama performance timings (default: false)<br/>(env: LLAMA_ARG_PERF) |
-@@ -144,13 +146,16 @@ llama-completion.exe -m models\gemma-1.1-7b-it.Q4_K_M.gguf --ignore-eos -n -1
+@@ -145,13 +147,16 @@ llama-completion.exe -m models\gemma-1.1-7b-it.Q4_K_M.gguf --ignore-eos -n -1
  | `-lm, --load-mode MODE` | model loading mode (default: auto)<br/>- auto: mmap, unless a device does not support it<br/>- none: no special loading mode<br/>- mmap: memory-map model (if mmap disabled, slower load but may reduce pageouts if not using mlock)<br/>- mlock: force system to keep model in RAM rather than swapping or compressing<br/>- mmap+mlock: mmap + force system to keep model in RAM rather than swapping or compressing<br/>  (mlock is a RESIDENCY request for the tensors the CPU reads -- a CPU-only or partly CPU-offloaded<br/>  model -- and for the load itself; it is not a read transport.  A fully offloaded model has nothing<br/>  left to keep resident, and host-resident MoE experts (--n-cpu-moe/-lme) are pinned by the expert<br/>  tier whatever this flag says, because an RDNA GPU has no XNACK)<br/>- dio: use DirectIO if available<br/>- buffered: mmap the model, but read host weights with buffered reads (a `pread` through the page<br/>  cache) instead of faulting them out of the mapping<br/><br/>(env: LLAMA_ARG_LOAD_MODE) |
  | `--host-experts MODE` | how to back host-resident MoE expert weights (--n-cpu-moe/--cpu-moe) (default: pinned)<br/>- pinned / auto: the device's pinned host buffer (ROCm_Host) - the only host master a no-XNACK GPU can read in place<br/>- pool: NO full pinned master - the weights stay in the read-only model mapping and every GPU read goes<br/>        through a bounded pinned host pool (MOE_HOST_POOL_MIB/FRAC, default MOE_HOST_POOL_FRAC=80% of<br/>        the host expert bytes, capped by MOE_HOST_POOL_RAM_PCT of MemAvailable).<br/>        Bounds the non-swappable footprint to the pool (the rest is reclaimable page cache) so a host<br/>        expert set larger than RAM can stream from disk; costs some prefill bandwidth.<br/>- mmap: removed on RDNA (a pageable host master faults; issue #116) |
  | `-lme, --limit-host-experts auto\|mirror\|N` | cap the NON-SWAPPABLE memory spent on MoE experts that are not in VRAM (default: auto)<br/>On a discrete GPU (host-resident experts, --n-cpu-moe/-ncmoe):<br/>- auto: pin the whole host expert set when it fits MOE_HOST_LIMIT_FRAC (default 80%) of the available<br/>        memory; otherwise no pinned master -- the experts stay in the read-only model mapping and the<br/>        bounded pinned pool (MOE_HOST_POOL_MIB/MOE_HOST_POOL_FRAC) serves the reads.  It is decided at<br/>        load, before any tensor is placed, and logged once.<br/>- N:    pin N GiB of host experts, spent on WHOLE tensors in descending hotness order (the persisted<br/>        expert heat map ranks them, so the bytes that are actually read are the ones that are pinned).<br/>        The rest stays in the model mapping.  An explicit N is honoured EXACTLY: the pool's<br/>        MOE_HOST_POOL_RAM_PCT ceiling scales only a DERIVED budget, never a number you typed.<br/>        N is refused only at or above 100% of the memory currently available (that memory cannot be<br/>        swapped out); between 85% and 100% it is accepted with a warning, and if headroom runs out the<br/>        pool's prewarm stops placing and the rest grows on demand.<br/>- mirror: the WHOLE host expert set, explicitly -- a covering pool, every expert resident (h=1.0000).<br/>        This is what `auto` resolves to on a box with memory to spare, but stated as a request instead of<br/>        inferred: neither MOE_HOST_LIMIT_FRAC nor MOE_HOST_POOL_RAM_PCT may scale it, and it is not<br/>        refused for exceeding the memory available -- an explicit mirror that does not fit is the<br/>        operator's call, not something to second-guess.<br/>On an integrated GPU (APU, one shared host/device memory pool) this is the SIZE OF THE REGISTERED GTT<br/>EXPERT STORE: a registered, huge-page region of host memory that the GPU reads in place, sliced into<br/>per-(tensor, expert) slots.  No -ncmoe is needed (host-expert offload is refused there), and the same<br/>budget and the same heat ranking apply -- N GiB spent on the hottest expert tables, the rest stays<br/>on its layer's device buffer:<br/>- auto: the whole expert set when it fits MOE_HOST_LIMIT_FRAC of MemAvailable (then nothing is ever<br/>        evicted), otherwise that ceiling as a bounded hot subset.<br/>- N:    exactly N GiB of registered GTT store (capped at the set).  N is refused only at or above 100%<br/>        of the memory currently available, for the same reason as above.<br/>- mirror: the whole expert set, explicitly (the physical lock/budget ceilings still apply to the<br/>        registered region, because it must be lockable to be a reservation).<br/>The store must be LOCKED to be a reservation: a registered-but-unlocked region is reclaimable under<br/>memory pressure (pages swapped, huge pages split, the next read 12-37x slower -- measured).  So the<br/>extent is clamped to RLIMIT_MEMLOCK (`ulimit -l`), and a model that only fits because of the store is<br/>REFUSED when it cannot be locked at all, rather than silently degrading.  `-lme auto` sizes to whatever<br/>the limit allows.  MOE_EXPERT_GTT=0 disables the store on an APU; MOE_EXPERT_GTT_MLOCK=0 leaves it<br/>unlocked (diagnostic: reclaimable by design).  (--host-experts pinned\|pool are deprecated shorthands<br/>for the same budget.) |
@@ -3322,7 +3311,7 @@ index b8bacdb10..ae95c8d18 100644
  | `--moe-cache-fit` | pick the MoE cache arguments that are not given from the free memory and the CPUs: the experts kept in the CPU, --moe-cache-mib, --load-mode, --threads, --threads-batch, --ubatch-size and --batch-size<br/>(env: LLAMA_ARG_MOE_CACHE_FIT) |
  | `-ncffn, --n-cpu-ffn N` | keep the dense FFN weights of the first N layers in the CPU<br/>(dense models; for MoE expert weights use --n-cpu-moe)<br/>(env: LLAMA_ARG_N_CPU_FFN) |
 diff --git a/tools/server/README.md b/tools/server/README.md
-index 7ef730edf..f8a185d5c 100644
+index 4c61234fd..09ff77bd4 100644
 --- a/tools/server/README.md
 +++ b/tools/server/README.md
 @@ -56,6 +56,8 @@ For the full list of features, please refer to [server's changelog](https://gith
@@ -3334,7 +3323,7 @@ index 7ef730edf..f8a185d5c 100644
  | `-fa, --flash-attn [on\|off\|auto]` | set Flash Attention use ('on', 'off', or 'auto', default: 'auto')<br/>(env: LLAMA_ARG_FLASH_ATTN) |
  | `--perf, --no-perf` | whether to enable internal libllama performance timings (default: false)<br/>(env: LLAMA_ARG_PERF) |
  | `-e, --escape, --no-escape` | whether to process escapes sequences (\n, \r, \t, \', \", \\) (default: true) |
-@@ -78,13 +80,16 @@ For the full list of features, please refer to [server's changelog](https://gith
+@@ -79,13 +81,16 @@ For the full list of features, please refer to [server's changelog](https://gith
  | `-lm, --load-mode MODE` | model loading mode (default: auto)<br/>- auto: mmap, unless a device does not support it<br/>- none: no special loading mode<br/>- mmap: memory-map model (if mmap disabled, slower load but may reduce pageouts if not using mlock)<br/>- mlock: force system to keep model in RAM rather than swapping or compressing<br/>- mmap+mlock: mmap + force system to keep model in RAM rather than swapping or compressing<br/>  (mlock is a RESIDENCY request for the tensors the CPU reads -- a CPU-only or partly CPU-offloaded<br/>  model -- and for the load itself; it is not a read transport.  A fully offloaded model has nothing<br/>  left to keep resident, and host-resident MoE experts (--n-cpu-moe/-lme) are pinned by the expert<br/>  tier whatever this flag says, because an RDNA GPU has no XNACK)<br/>- dio: use DirectIO if available<br/>- buffered: mmap the model, but read host weights with buffered reads (a `pread` through the page<br/>  cache) instead of faulting them out of the mapping<br/><br/>(env: LLAMA_ARG_LOAD_MODE) |
  | `--host-experts MODE` | how to back host-resident MoE expert weights (--n-cpu-moe/--cpu-moe) (default: pinned)<br/>- pinned / auto: the device's pinned host buffer (ROCm_Host) - the only host master a no-XNACK GPU can read in place<br/>- pool: NO full pinned master - the weights stay in the read-only model mapping and every GPU read goes<br/>        through a bounded pinned host pool (MOE_HOST_POOL_MIB/FRAC, default MOE_HOST_POOL_FRAC=80% of<br/>        the host expert bytes, capped by MOE_HOST_POOL_RAM_PCT of MemAvailable).<br/>        Bounds the non-swappable footprint to the pool (the rest is reclaimable page cache) so a host<br/>        expert set larger than RAM can stream from disk; costs some prefill bandwidth.<br/>- mmap: removed on RDNA (a pageable host master faults; issue #116) |
  | `-lme, --limit-host-experts auto\|mirror\|N` | cap the NON-SWAPPABLE memory spent on MoE experts that are not in VRAM (default: auto)<br/>On a discrete GPU (host-resident experts, --n-cpu-moe/-ncmoe):<br/>- auto: pin the whole host expert set when it fits MOE_HOST_LIMIT_FRAC (default 80%) of the available<br/>        memory; otherwise no pinned master -- the experts stay in the read-only model mapping and the<br/>        bounded pinned pool (MOE_HOST_POOL_MIB/MOE_HOST_POOL_FRAC) serves the reads.  It is decided at<br/>        load, before any tensor is placed, and logged once.<br/>- N:    pin N GiB of host experts, spent on WHOLE tensors in descending hotness order (the persisted<br/>        expert heat map ranks them, so the bytes that are actually read are the ones that are pinned).<br/>        The rest stays in the model mapping.  An explicit N is honoured EXACTLY: the pool's<br/>        MOE_HOST_POOL_RAM_PCT ceiling scales only a DERIVED budget, never a number you typed.<br/>        N is refused only at or above 100% of the memory currently available (that memory cannot be<br/>        swapped out); between 85% and 100% it is accepted with a warning, and if headroom runs out the<br/>        pool's prewarm stops placing and the rest grows on demand.<br/>- mirror: the WHOLE host expert set, explicitly -- a covering pool, every expert resident (h=1.0000).<br/>        This is what `auto` resolves to on a box with memory to spare, but stated as a request instead of<br/>        inferred: neither MOE_HOST_LIMIT_FRAC nor MOE_HOST_POOL_RAM_PCT may scale it, and it is not<br/>        refused for exceeding the memory available -- an explicit mirror that does not fit is the<br/>        operator's call, not something to second-guess.<br/>On an integrated GPU (APU, one shared host/device memory pool) this is the SIZE OF THE REGISTERED GTT<br/>EXPERT STORE: a registered, huge-page region of host memory that the GPU reads in place, sliced into<br/>per-(tensor, expert) slots.  No -ncmoe is needed (host-expert offload is refused there), and the same<br/>budget and the same heat ranking apply -- N GiB spent on the hottest expert tables, the rest stays<br/>on its layer's device buffer:<br/>- auto: the whole expert set when it fits MOE_HOST_LIMIT_FRAC of MemAvailable (then nothing is ever<br/>        evicted), otherwise that ceiling as a bounded hot subset.<br/>- N:    exactly N GiB of registered GTT store (capped at the set).  N is refused only at or above 100%<br/>        of the memory currently available, for the same reason as above.<br/>- mirror: the whole expert set, explicitly (the physical lock/budget ceilings still apply to the<br/>        registered region, because it must be lockable to be a reservation).<br/>The store must be LOCKED to be a reservation: a registered-but-unlocked region is reclaimable under<br/>memory pressure (pages swapped, huge pages split, the next read 12-37x slower -- measured).  So the<br/>extent is clamped to RLIMIT_MEMLOCK (`ulimit -l`), and a model that only fits because of the store is<br/>REFUSED when it cannot be locked at all, rather than silently degrading.  `-lme auto` sizes to whatever<br/>the limit allows.  MOE_EXPERT_GTT=0 disables the store on an APU; MOE_EXPERT_GTT_MLOCK=0 leaves it<br/>unlocked (diagnostic: reclaimable by design).  (--host-experts pinned\|pool are deprecated shorthands<br/>for the same budget.) |
@@ -3352,7 +3341,7 @@ index 7ef730edf..f8a185d5c 100644
  | `--moe-cache-cpu-share F` | accepted and IGNORED: upstream's share of its cache misses computed on the CPU.  This build decides<br/>which routed work the CPU does by workload size (GGML_OP_OFFLOAD_MIN_BATCH, per device), not by expert,<br/>so a value above 0 warns and changes nothing (default: 0)<br/>(env: LLAMA_ARG_MOE_CACHE_CPU_SHARE) |
  | `--moe-cache-fit` | pick the MoE cache arguments that are not given from the free memory and the CPUs: the experts kept in the CPU, --moe-cache-mib, --load-mode, --threads, --threads-batch, --ubatch-size and --batch-size<br/>(env: LLAMA_ARG_MOE_CACHE_FIT) |
  | `-ncffn, --n-cpu-ffn N` | keep the dense FFN weights of the first N layers in the CPU<br/>(dense models; for MoE expert weights use --n-cpu-moe)<br/>(env: LLAMA_ARG_N_CPU_FFN) |
-@@ -286,6 +291,7 @@ For the full list of features, please refer to [server's changelog](https://gith
+@@ -287,6 +292,7 @@ For the full list of features, please refer to [server's changelog](https://gith
  | `--spec-draft-cpu-moe, -cmoed, --cpu-moe-draft` | keep all Mixture of Experts (MoE) weights in the CPU for the draft model<br/>(env: LLAMA_ARG_SPEC_DRAFT_CPU_MOE) |
  | `--spec-draft-n-cpu-moe, --spec-draft-ncmoe, -ncmoed, --n-cpu-moe-draft N` | keep the Mixture of Experts (MoE) weights of the LAST N trunk layers in the CPU for the draft model<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_CPU_MOE) |
  | `--spec-draft-n-max N` | number of tokens to draft for speculative decoding (default: 3, max: 15)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_MAX) |
@@ -3360,7 +3349,7 @@ index 7ef730edf..f8a185d5c 100644
  | `--spec-draft-n-min N` | minimum number of draft tokens to use for speculative decoding (default: 0)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_MIN) |
  | `--spec-draft-n-ubatch N` | physical maximum batch size of the draft context, use a smaller value to spare VRAM (default: 0 - same as --n-ubatch)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_UBATCH) |
  | `--spec-draft-kv-window [auto\|N]` | MTP only: the draft context's own KV window, in cells per sequence -- 'auto', '0' (a full `-c` draft cache, the DEFAULT), or N cells (default: 0).  The draft context carries a KV of its own, sized `-c` (one draft layer: 256 MiB of a 27B at `-c 65536`, 1 GiB at `-c 262144`), although the drafter only reads its recent prefix; a window makes it a ring instead.  This is an APPROXIMATION the target verifies: a truncated draft is a slower run, never a wrong answer.  'auto' is THE CAP OR NOTHING -- 65536 cells, or no window at all when 65536 would not leave a batch of room below every sequence's own context.  OFF by default since r247: a window the request outgrows costs draft acceptance AND a per-step cost past the ring wrap (measured -9.7 % of MTP decode on a tensor split at 105k tokens; benchmarks/mtp-draft-window-depth.md), so 'auto' and N are a conscious opt-in.  Formerly the LLAMA_SPEC_DRAFT_WINDOW env var<br/>(env: LLAMA_ARG_SPEC_DRAFT_KV_WINDOW) |
-@@ -300,10 +306,12 @@ For the full list of features, please refer to [server's changelog](https://gith
+@@ -301,10 +307,12 @@ For the full list of features, please refer to [server's changelog](https://gith
  | `--spec-draft-device, -devd, --device-draft <dev1,dev2,..>` | comma-separated list of devices to use for offloading the draft model (none = don't offload, default: follows --device)<br/>use --list-devices to see a list of available devices |
  | `--spec-draft-ngl, -ngld, --gpu-layers-draft, --n-gpu-layers-draft N` | max. number of draft model layers to store in VRAM, either an exact number, 'auto', or 'all' (default: auto)<br/>(env: LLAMA_ARG_N_GPU_LAYERS_DRAFT) |
  | `--spec-draft-model, -md, --model-draft FNAME` | draft model for speculative decoding (default: unused)<br/>(env: LLAMA_ARG_SPEC_DRAFT_MODEL) |

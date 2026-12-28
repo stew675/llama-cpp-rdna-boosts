@@ -15,7 +15,7 @@ gates this hop ran.
 | **HOP-0** | baseline `6a7539b8c` (r674) | – | `3a418d240` | – | ok (`all` at r674 release) | `7e6229b260f6` (4B Q8_0 3-GPU, `-c 4096 -n 24`) | – | inherited r674 release evidence | **DONE** (baseline) |
 | **HOP-1** | `9c6a37dab..e7f360d90` | 15 | `845307a01` | PASS (0 LOST) | ok (`all`) | `7e6229b260f6` == HOP-0 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `8062/8062` x3; coherence 1 GPU + 3-GPU; gpu-faults clean; T-3 shared files OK; evidence recorded on `845307a01` | **DONE** 2026-12-27 |
 | **HOP-2** | `e7f360d90..3c13a6e30` | 14 | `f43133ac9` | PASS (0 LOST) | ok (`all`) | `7e6229b260f6` == HOP-1 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `8095/8095` x3; MUL_MAT `4053/4053` ROCm0; width probe PASS; `gate-moe-cache-cli` arms A-E PASS (F pre-fix control SKIP: no pre-r507 binary); cross-arch fingon/halo build+coherence PASS; gpu-faults clean; T-3 shared files OK; evidence recorded on `f43133ac9` | **DONE** 2026-12-27 |
-| **HOP-3** | `3c13a6e30..fa786e7e9` | 1+1 | `6fae22ba2` (carry `a2c4435cc`) | PASS for c757 (LOST 0) | not yet (awaiting union) | not yet | — | — | **STOPPED 2026-12-27 at `fa786e7e9` (structural, 7 conflicts)** — `c75707e2f` union carried on `rebase-261227/carry` (formerly `hop3-c757`); D602 **APPROVED** 2026-12-27 for ping-pong re-cut; fresh session takes `NEXT-SESSION-PROMPT.md` |
+| **HOP-3** | `3c13a6e30..fd36a77cf` | 4 | `d3f65ddb2` (set/carry union at fa78; set tip `b1af49c60`) | PASS for c757 (LOST 0); preserve on union tree TBD | ok (`all`, set tree `d3f65ddb2`) | `7e6229b260f6` (1 GPU + 3-GPU tensor) | **re-cut at `fa786e7e9`, set==union tree `d3f65ddb2`** | KLD `0.000000 / 100.000 %`; BF16 candidate `0.000783 / 98.696 %`; MUL_MAT `4126/4126`; MUL_MAT_ID `1805/1805`; width probe PASS; validate-set/rung/credit/gen-docs/shlib/offline PASS; FA/gates see detail | **PARTIAL/DONE through `fa786e7e9` union + re-cut 2026-12-27; remaining `a83f1919f` + `fd36a77cf` pending** |
 | **HOP-4** | `fd36a77cf..96585a55b` | 6 | — | — | — | — | — | — | pending (final re-cut) |
 
 ---
@@ -133,3 +133,60 @@ delivery blocks onto it one at a time, resolving each block's conflicts with the
 and upstream's BF16 activation capability added around it, then validate the full delivery feature set and re-cut
 the delivery patch set at that baseline.  **That re-cut/union is an OPEN maintainer decision (D602) — no
 delivery patch file or `release.json` was changed.**
+
+
+## HOP-3 — ping-pong re-cut at `fa786e7e9` and BF16 activation union (D602 APPROVED) — DONE 2026-12-27 (remaining HOP-3 commits pending)
+
+- **Method.**  Ping-pong per `PROCEDURE.md` §6: `rebase-261227/set` created fresh from pristine
+  `rebase-261227/up` (`fa786e7e9`) with `RDNA_ALLOW_NEW_TREE=1 RDNA_BRANCH=rebase-261227/set
+  scripts/apply-all.sh ~/llama.cpp ~/llama-cpp-rdna-boosts`; strict `git am` failed at block 0000, the series
+  retried with `git am -3`, and every block conflict was resolved in the source tree (never by editing a
+  committed `.patch`).  Conflicts resolved by union: block 0000 (`flash_attn_cm1.comp` cast/liveness,
+  `graph_build_reserve`/`graph_reserve` split kept with delivery `packed_kq_mask`/`reserve_injection`/`lane`
+  and node-budget + two-lane reset, qwen4exp compute-type), 0003 (`flash_attn_cm1.comp` if/cast), 0004
+  (`kq_mask_packed_reachable` declaration), 0007 (`qwen4exp` pin comment), 0012 (mm.cu include + dispatch,
+  `llama-context.cpp` graph split, `llama-cparams.h` fields, `delta-net-base.cpp` BF16 window cast + delivery
+  conv path, `llama-context.h` signature, `qwen4exp.cpp` compute-type/fused HC/`build_layer_ffn`/`build_qsa_sel*`),
+  0013 (`qwen35`/`qwen35moe` MTP logits F32 + delivery `mtp_draft` branch), 0014/0018 (`common.h` fields),
+  0019 (`llama-context.h` kq comment).
+- **BF16 union/cleanup (D602).**  `resolve_act_type()` no longer declines tensor-like splits (`-sm tensor` and
+  `-sm relaxed-tensor` use the Meta all-child `supports_op` probe); delivery host-MoE tiers and the delivery MoE
+  arena are supported via `llm_graph_f32_act()` (only upstream dormant `moe_cache_size > 0` declines); two-lane
+  `-tlp`, KV window/streaming/attendance, multi-device `-sm layer` and MTP contexts carry the resolved type; clean
+  documented WARN declines remain for unsupported arch, LoRA, eval callbacks, un-offloaded KV, CPU layers,
+  non-LoRA host-memory matmul weights and upstream `llama_moe_cache`.  F32-only delivery BF16 paths are guarded
+  off on BF16 operands (MMB BF16-dense/FP8/I8/NVFP4 reject BF16 src1/dst; BF16 producer/src1 cache require F32;
+  qwen4exp fused `ggml_hc_mix`/`ggml_hc_combine` require F32 streams and fall back to upstream's BF16 unfused
+  chain); `GGML_CUDA_MMB_HC16` stays opt-in OFF and the other BF16 switches stay independently selected.
+  `ggml_cuda_mul_mat_via_type` now also yields MMB's pool-stack caches (`ggml_cuda_mmb_yield_caches`) after its
+  inner F32 matmul, fixing a `Qwen3.8-27B-Q8_0` BF16 prefill `pool free OUT OF ORDER` abort (isolated by
+  `GGML_CUDA_MMB=0`).  BF16 remains opt-in/default F32; numeric register row `r675-act-type-bf16` records the
+  canonical candidate point **0.000783 mean KLD / 98.696 % same-top-p** (base PPL 5.9322).
+- **Re-cut.**  `patches/` + `rdna-boosts-all.patch` regenerated with `scripts/make-patches.sh ~/llama.cpp
+  fa786e7e9 <set-tip>`; `release.json` derived with `scripts/make-release.sh --base fa786e7e9 --base-tree
+  333dc63d1f9df1617629ee63e9ba4f5a3db38c69 --release v20-fa786e7e9-r675 --fork ~/llama.cpp`: derived tip
+  **`7fdb4fafd`**, tree **`d3f65ddb27e0be2a851e00b125c5c83cb3a84339`** (set branch tip `b1af49c60`), 20 official
+  + 1 temporary = 21 default blocks, 0 optional, block structure unchanged.  Campaign branch only: no
+  release/tag/push/containers/main merge.
+- **Validation on tree `d3f65ddb27e0be2a851e00b125c5c83cb3a84339` (gfx1201 / ROCm 10.2).**  Whole-set `all`
+  build rc 0; default coherence Qwen3.5-4B Q8_0 `111 chars sha=7e6229b260f6` 1-GPU and 3-GPU `-sm tensor`;
+  canonical `gate-prefill-logits.sh` **0.000000 / 100.000 %**; BF16 candidate canonical point **0.000783 /
+  98.696 %** PASS; `test-backend-ops -o MUL_MAT` **4126/4126**, `-o MUL_MAT_ID` **1805/1805**;
+  `test-logits-width-probe` P=4096 ub=512 q8_0 `width_purity=PASS` (flat + boundary maxdiff 0);
+  `FLASH_ATTN_EXT` matrix log `/tmp/fa_rocm0.log` (see final gate row below); BF16 on/off arms pass for
+  dense/FA/GDN (Qwen3.5-4B), qwen35moe (Qwen3.6-35B-A3B), qwen4exp (Qwen4-35B-A3B IQ4_XS, 1/2-device tensor/layer,
+  KV window, attendance pool), Flash-Next GSQ-RCO IQ3_S (2-device tensor + `-ncmoe`) and Qwen3.8-27B NVFP4;
+  `--act-type`/`LLAMA_ARG_ACT_TYPE` precedence verified; `-tlp` with `-ot` disabling pipeline parallelism logs
+  `two-lane prefill enabled` under BF16; delivery-switch off arms (`GDN_CHUNKED_BF16=0`, `MMB_BF16_DENSE=0`,
+  `HC_MIX_BF16=0`, `BF16_PRODUCER=0`, `BF16_SRC1_CACHE=0`, `HC_BLK16=1`/`RES16=1`, `MOE_AMAX_SKIP=1`,
+  `FUSE_GATE_BETA_BF16=0`) exit 0.  `validate-set.sh` PASS (strict 21/21 fresh tarball, tree match, closure 17
+  within 32, syntax 73, rung 0 unexplained, hub churn OK, numeric 68 rows); `check-rung-file-sets.py` OK (0
+  unexplained / 0 moved / 0 new); `check-credit.sh` PASS (66 handles / 258 rows / 0 debt); `check-gen-docs.sh`
+  PASS; `check-shlib-symbols.sh` 16/16; `check-offline-tests.sh` PASS (4 env-exempt).
+- **Record commits on delivery repo `rebase-261227`:** BF16 union/cleanup + records (see WORKLOG 261227.039,
+  INVARIANTS r675, GREEDY-PURITY §137, ENVIRONMENT/DIAGNOSTIC §4, numeric register row `r675-act-type-bf16`,
+  `patches/README.md` 261227.039).  Evidence recorded with `scripts/gate-evidence.sh record --tree
+  d3f65ddb27e0be2a851e00b125c5c83cb3a84339` (see HANDOFF).  **Next:** carry remaining HOP-3 commits `a83f1919f`
+  (nvcc unroll workaround; compiler guard must not change HIP codegen) and `fd36a77cf` (sampling top-k from
+  logits; keep delivery exact top-k fast path; run `gate-fast-topk-penalties.sh`), then HOP-4 `fd36a77cf..96585a55b`
+  and final re-cut.

@@ -4512,3 +4512,14 @@ hashes on/off; `RMS_NORM` 121/121 and `MUL_MAT` 3796/3796.
 `DIAGNOSTIC.md` / `ENVIRONMENT.md` §72; `benchmarks/2026-12-27-pr674-glimmer-sandwich-norms.md`;
 `WORKLOG.md` 261227.033/034; gate 92 `scripts/gate-glimmer-norms.sh`; `archive/work/pr-674-glimmer-sandwich-norms-r665/`
 with `RESOLUTION.md`.
+
+
+## 137 (r675, upstream re-base base `fa786e7e9`, block `0012`) -- BF16 activations (`--act-type bf16`) are opt-in, default F32 unchanged, and the delivery BF16 paths are guarded not narrowed
+
+**Claim.**  Upstream's opt-in BF16 graph activations are unioned with the delivery: `resolve_act_type()` selects `bf16` only when requested (`--act-type bf16` / `LLAMA_ARG_ACT_TYPE`) and the arch/devices/ops probe passes; the default and off paths remain F32.  Delivery BF16 mechanisms that require F32 operands stand down under BF16 operands by explicit guards (MMB BF16-dense/FP8/I8/NVFP4 predicates, BF16 producer/src1 cache, fused qwen4exp HC mixer/combine on F32 streams), while BF16 K/V and the explicit BF16 switches stay independently selected.
+
+**Rule.**  This is an **opt-in** numeric arm, not a default: do not flip the default or use it to justify a lossy default-on arm.  Any change to `resolve_act_type()`'s decline list, the reserved-graph BF16 plumbing, the qwen4exp F32-stream guard, or the `ggml_cuda_mul_mat_via_type` pool-stack yield owes the canonical prefill-logit point with the BF16 candidate, same-seed on/off arms, and a tensor-split/MoE arm.  `-sm tensor` and `-sm relaxed-tensor` are supported through the Meta device probe; host-MoE tiers and the delivery MoE arena stay supported by their F32 host-weight guard; the upstream `moe_cache_size` engine, LoRA, eval callbacks, CPU layers and non-LoRA host-memory matmuls remain clean WARN declines.
+
+**Numbers.**  Canonical F32 default (Qwen3.8-27B-Q8_0, ctx 512 x 40 chunks) **0.000000 / 100.000 %** against the existing base; BF16 candidate (`--candidate-env "LLAMA_ARG_ACT_TYPE=bf16"`) **0.000783 mean KLD / 98.696 % same-top-p** (base PPL 5.9322), inside 0.005 / 98.0 %.  Coherence default Qwen3.5-4B Q8_0 `111 chars sha=7e6229b260f6` (1 GPU and 3-GPU `-sm tensor`).  BF16 on/off arms exit 0 on dense/FA/GDN/qwen35moe/qwen4exp models, `--act-type bf16` wins over `LLAMA_ARG_ACT_TYPE=f32` and `LLAMA_ARG_ACT_TYPE=bf16` wins over `--act-type f32`; tensor/relaxed-tensor, `--moe-cache-mib`, `-ncmoe`, `--host-experts pool`, KV window/attendance and `-tlp` (with pipeline parallelism disabled) all log `resolve_act_type: act_type = bf16` and exit 0.  The mm.cu pool-stack yield fix was isolated by `GGML_CUDA_MMB=0` (rc 0 vs rc 134 for cache/producer switches).
+
+**Record.**  `scripts/numeric-defaults.tsv` row `r675-act-type-bf16`; `INVARIANTS.md` r675; `ENVIRONMENT.md` / `DIAGNOSTIC.md` §4; `patches/README.md` 261227.039; `WORKLOG.md` 261227.039.

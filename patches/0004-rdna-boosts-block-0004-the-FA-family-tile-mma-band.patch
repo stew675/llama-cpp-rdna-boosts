@@ -1,4 +1,4 @@
-From d4bb24d0bbecde44f0ba1edbeba93dc5974b43fe Mon Sep 17 00:00:00 2001
+From f86e2b3f3aaf9a2416171b2316376becbc077529 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:46 -0600
 Subject: [PATCH 04/20] rdna-boosts: block 0004: the FA family: tile/mma/band,
@@ -28836,13 +28836,13 @@ index 000000000..828766c12
 +    return model.hparams.use_alibi;
 +}
 diff --git a/src/llama-context.h b/src/llama-context.h
-index 4e7f418bb..9188db648 100644
+index 1998d727a..17d728db3 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
-@@ -299,6 +299,15 @@ public:
-     // reserve a graph with a dummy ubatch of the specified size
+@@ -300,6 +300,15 @@ public:
      ggml_cgraph * graph_reserve(
-         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr);
+         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr,
+         bool packed_kq_mask = false, bool reserve_injection = false, int lane = 0);
 +    bool kq_mask_packed_reachable() const;
 +
 +    // TODO #96: the width of the decode/verify layout the slab must keep always-resident.
@@ -28855,7 +28855,7 @@ index 4e7f418bb..9188db648 100644
  
      bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
  
-@@ -448,6 +457,14 @@ private:
+@@ -457,6 +466,14 @@ private:
      sched_params sched_params_cur;
  
      bool sched_need_reserve = true;
@@ -28868,9 +28868,9 @@ index 4e7f418bb..9188db648 100644
 +    mutable bool kq_mask_kvs_done = false;
 +    mutable std::vector<llama_kv_cache *> kq_mask_kvs_store;
  
-     // whether the reserve graph has a logits tensor, set in sched_reserve()
-     // true until then, because the first output_reserve() runs before any graph is reserved
-@@ -476,6 +493,8 @@ private:
+     // the last result of resolve_act_type(), it is logged again only when it changes
+     std::string act_type_msg;
+@@ -488,6 +505,8 @@ private:
      ggml_backend_t backend_cpu = nullptr;
      std::vector<ggml_backend_ptr> backends;
  
@@ -28880,7 +28880,7 @@ index 4e7f418bb..9188db648 100644
      ggml_opt_context_t opt_ctx = nullptr;
  
 diff --git a/src/llama-cparams.h b/src/llama-cparams.h
-index 6248fc324..f779c4ec5 100644
+index 36fac5d9d..da47e5eba 100644
 --- a/src/llama-cparams.h
 +++ b/src/llama-cparams.h
 @@ -42,6 +42,10 @@ struct llama_cparams {
@@ -29204,10 +29204,10 @@ index 000000000..934e3a83c
 +        ggml_tensor * cell_pos, ggml_tensor * tok_lo, ggml_tensor * tok_hi,
 +    kv->set_input_kq_derived(cell_pos, tok_lo, tok_hi, ubatch, causal_attn);
 diff --git a/tests/test-backend-ops/attention.cpp b/tests/test-backend-ops/attention.cpp
-index c2a8241a6..086801d75 100644
+index c74a769bf..d0b36174f 100644
 --- a/tests/test-backend-ops/attention.cpp
 +++ b/tests/test-backend-ops/attention.cpp
-@@ -1866,6 +1866,17 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+@@ -1877,6 +1877,17 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
      // RDNA4 dedicated head-128 GQA-16 WMMA prefill path (ncols2 = 16, Q > 8): the whole 16-head
      // group in one KV pass on f16/q8_0/q4_0, next to the decode/verify widths that stay on the
      // width-pure tile path.
@@ -29225,7 +29225,7 @@ index c2a8241a6..086801d75 100644
      for (int nb : {1, 4, 8}) {
          }
      }
-@@ -1932,6 +1943,27 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+@@ -1952,6 +1963,27 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
  
      // the same shape over prompt batches (the RDNA4 prefill kernel, GGML_CUDA_PP_ATTN=1): q8_0 K with q8_0 or q4_0 V,
      // packed and derived masks, partial query blocks, and a KV longer than one merged part (6144 keys)
@@ -29253,7 +29253,7 @@ index c2a8241a6..086801d75 100644
      for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0}) {
          for (int nb : { 1, 2, 3, 8 }) {
              test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 4096, nb, true, false, 0, 0, GGML_PREC_F32, type, type, {0, 1, 2, 3}, true, false, 0, 0, 1, false, false, false, true));
-@@ -2175,6 +2207,7 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+@@ -2201,6 +2233,7 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
  
      // WIP NemoChonk prefill campaign (STEP 1) op-level shape: head 256, 16 Q heads per KV head,
      // q8_0/q8_0, sparse top-k mask, prefill width (nb=16) and 8192 KV cells (the sparse-MQA shape).
@@ -29261,7 +29261,7 @@ index c2a8241a6..086801d75 100644
  
      // sparse mask + quantized cache
      test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, { 8, 1}, 4096,  1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 512));
-@@ -2709,6 +2742,11 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+@@ -2735,6 +2768,11 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
      }
  
      // head 128 GQA 16 (Muse Glimmer): the dedicated ncols2 = 16 WMMA prefill path (Q > 8)

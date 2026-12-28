@@ -63,8 +63,14 @@ numeric default is narrowed.  Then validate all features and re-cut `patches/` +
 on the campaign branch (not `main`/release) before continuing to `a83f1919f`/`fd36a77cf` and the rest of the
 climb.
 
-**Status:** **APPROVED 2026-12-27** — the maintainer approved proceeding with the ping-pong re-cut at
-`fa786e7e9`.  Direction recorded: union upstream's opt-in BF16 activation capability with the delivery's
+**Status:** **APPROVED 2026-12-27 — EXECUTED 2026-12-27** (see `LEDGER.md` HOP-3 and `WORKLOG.md` 261227.039):
+ping-pong re-cut performed at `fa786e7e9`; set tree `d3f65ddb27e0be2a851e00b125c5c83cb3a84339`, `release.json`
+re-cut to `v20-fa786e7e9-r675` on the campaign branch only (no release/tag/push/main merge).  BF16 union/cleanup
+implemented: tensor/relaxed-tensor splits supported; host-MoE/MoE arena supported via `llm_graph_f32_act()`;
+two-lane/KV streaming/attendance/MTP carry the resolved type; F32-only delivery BF16 paths guarded off on BF16
+operands (qwen4exp fused HC mixer/combine falls back to upstream BF16 chain); `--act-type bf16` stays opt-in and
+default F32 unchanged (`0.000000 / 100.000 %`); BF16 candidate `0.000783 / 98.696 %`; `scripts/numeric-defaults.tsv`
+row `r675-act-type-bf16`.  Original question/direction follows.  Direction recorded: union upstream's opt-in BF16 activation capability with the delivery's
 BF16-activation environment variables/switches, and use this integration as an opportunity to clean up how those
 activation knobs are selected and activated, covering the corner cases (tensor split, host-resident MoE cache,
 two-lane prefill, streaming KV, host weights, and the delivery's BF16 producer/cache/dense/legacy arms).  Keep

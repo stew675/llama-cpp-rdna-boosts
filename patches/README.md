@@ -53,6 +53,42 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261227.039 amendment (r675, re-base `fa786e7e9` union, D602 APPROVED): union upstream `--act-type bf16` with the delivery BF16 activation switches and guard the corner cases (`0012`)
+
+**What it carries.**  The re-cut at upstream `fa786e7e9` (`llama : opt-in BF16 activations (--act-type bf16)`, PR #33975) unions the opt-in
+BF16 graph-activation capability with the delivery, keeping every delivery mechanism/default.  Block `0012` carries the resolution: the
+delivery `graph_build_reserve`/`graph_reserve(..., packed_kq_mask, reserve_injection, lane)` split is kept alongside upstream's
+`graph_build_reserve` probe and `resolve_act_type()`; the qwen4exp delivery graph (`build_layer_ffn(cur, il, cur_full, reduce_scatter)`,
+`build_qsa_sel_no_mem`, PLE/sparse/MTP hooks) is kept with upstream's `qwen4exp_compute_type`/`to_type`, BF16 conv-window cast and
+logits-F32 head around it; qwen35/qwen35moe keep the delivery MTP logits block with upstream's logits-F32 setting; the delivery conv-window
+path gets upstream's BF16 cast.  Default/off path remains F32 (canonical KLD 0.000000 / 100.000 %, coherence `111 chars
+sha=7e6229b260f6` 1-GPU and 3-GPU tensor).
+
+**Corner-case cleanup.**  `resolve_act_type()` no longer declines tensor-like splits: `-sm tensor` and `-sm relaxed-tensor` are supported
+through the Meta device's all-child `supports_op` probe.  Delivery host-resident MoE tiers (`-ncmoe`, `--host-experts`, `-lme`) and the
+delivery MoE arena (`MOE_EXPERT_CACHE_MIB`, `--moe-cache-mib`) are not upstream `moe_cache_size` and stay supported (host/cached expert
+matmuls take `llm_graph_f32_act()`'s F32 guard); only upstream's dormant C-API `moe_cache_size > 0` declines.  Two-lane prefill (`-tlp`),
+KV window/streaming/attendance, aligned `-sm layer` and MTP/draft contexts carry the resolved type.  Clean documented WARN declines remain
+for unsupported arch, LoRA, eval callbacks, un-offloaded KV, CPU layers, non-LoRA host-memory matmul weights and the upstream MoE cache.
+Delivery BF16 activation knobs stay independently selected and are guarded off on BF16 operands where the kernel requires F32: MMB
+BF16-dense/FP8/I8/NVFP4 predicates reject BF16 `src1`/`dst`, the BF16 producer/src1-cache paths require F32 sources, and the qwen4exp
+fused `ggml_hc_mix`/`ggml_hc_combine` branches require F32 streams (falling back to upstream's BF16 unfused chain).  `GGML_CUDA_MMB_HC16`
+stays opt-in OFF; the `-lv 4` `resolve_act_type:` line records the resolved type and stand-down.  `ggml_cuda_mul_mat_via_type` now yields
+MMB's pool-stack caches (`ggml_cuda_mmb_yield_caches`) beside the BF16 src1 cache after its inner F32 matmul, fixing the
+`Qwen3.8-27B-Q8_0` BF16 prefill `pool free OUT OF ORDER` abort.
+
+**Placement / validation.**  No block added, renumbered, retired or merged; `--act-type` docs were already in upstream base and
+`check-gen-docs.sh` passes unchanged.  Block `0012` carries the union; `patches/` and `release.json` re-cut at `fa786e7e9`
+(`v20-fa786e7e9-r675`, campaign branch only, no release/tag/push).  BF16 is opt-in (`scripts/numeric-defaults.tsv` row
+`r675-act-type-bf16`): canonical candidate point `--candidate-env "LLAMA_ARG_ACT_TYPE=bf16"` reads **0.000783 / 98.696 %** against the
+F32 base (base PPL 5.9322).  On/off arms exit 0 on Qwen3.5-4B (dense/FA/GDN), Qwen3.6-35B-A3B (MoE, `-ncmoe`/`--moe-cache-mib`/
+`--host-experts pool`), Qwen4-35B-A3B IQ4_XS (qwen4exp, 1/2-device tensor and layer, KV window, attendance pool) and Flash-Next GSQ-RCO
+(2-device tensor + `-ncmoe`); `--act-type bf16` overrides `LLAMA_ARG_ACT_TYPE=f32` and the env wins over `--act-type f32`; `-tlp` with
+`-ot` disabling pipeline parallelism logs `two-lane prefill enabled` under BF16.  `scan` note: `scripts/check-rung-file-sets.py` 0
+unexplained, `validate-set.sh` PASS, `check-credit.sh`, `check-gen-docs.sh`, `check-shlib-symbols.sh` 16/16, `check-offline-tests.sh` PASS.
+See `INVARIANTS.md` r675, `GREEDY-PURITY.md` §137, `ENVIRONMENT.md`/`DIAGNOSTIC.md` §4, `WORKLOG.md` 261227.039 and the campaign
+`wip/upstream-rebase-261227/LEDGER.md`.
+
 ### 261227.031 amendment (r673, GitHub issue #676, register @zbldr): restore per-table routed host-weight splits on the cache-off path (`0019`)
 
 **What it carries.**  In `ggml_backend_sched_split_graph` (block `0019`), the r664 name-based `ffn_down` split

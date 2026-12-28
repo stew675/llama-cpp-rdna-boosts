@@ -1,4 +1,4 @@
-From 518e301d31a1766dd0e96a436990025e14605ba6 Mon Sep 17 00:00:00 2001
+From 806ea18a9238029452632f2066b71f6f5fde494f Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:48 -0600
 Subject: [PATCH 07/20] rdna-boosts: block 0007: the small kernels: norm,
@@ -176,10 +176,10 @@ define or block.
  create mode 100644 ggml/src/ggml-cuda/topk-moe-dev.cuh
 
 diff --git a/common/common.h b/common/common.h
-index 7e5ed3fea..a942fbc29 100644
+index 0525dfed9..d59d50052 100644
 --- a/common/common.h
 +++ b/common/common.h
-@@ -1086,7 +1086,7 @@ private:
+@@ -1087,7 +1087,7 @@ private:
  
  using common_init_result_ptr = std::unique_ptr<common_init_result>;
  
@@ -188,7 +188,7 @@ index 7e5ed3fea..a942fbc29 100644
  
  struct llama_model_params   common_model_params_to_llama  (      common_params & params);
  struct llama_context_params common_context_params_to_llama(const common_params & params);
-@@ -1156,6 +1156,9 @@ struct common_memory {
+@@ -1157,6 +1157,9 @@ struct common_memory {
      void seq_rm (llama_seq_id seq_id, llama_pos p0, llama_pos p1) const;
      void seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos delta) const;
      void seq_cp (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) const;
@@ -10881,7 +10881,7 @@ index ab27d7272..2d5f6c75a 100644
 +ggml_tensor * llama_kv_cache_context::build_kv_pool_drop(ggml_context * ctx, ggml_tensor * wids, int32_t il) const {
 +}
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index c1ec05a1d..b5ade3583 100644
+index c5bfba3d4..8e708a4cf 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -2,12 +2,57 @@
@@ -11106,11 +11106,11 @@ index c1ec05a1d..b5ade3583 100644
 +}
 +
  
- // bad metadata must be catchable: GGML_ASSERT aborts the whole process
- static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
-@@ -572,6 +746,20 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
-     const int64_t hc = hparams.dsv4_hc_mult;
-     const int64_t nt = residual->ne[2];
+ // BF16 activations: the hc residual, the hc mixers and the blocks run in the activation type
+ // the gates and the state of the gated delta net, the QSA selection and PLE run in F32
+@@ -599,6 +773,20 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
+     block_out = qwen4exp_to_type(ctx0, block_out, residual->type);
+     inject    = qwen4exp_to_type(ctx0, inject,    residual->type);
  
 +        return cur;
 +
@@ -11129,7 +11129,7 @@ index c1ec05a1d..b5ade3583 100644
      // 2*sigmoid centres the scatter weights on 1, so a zero injection is a plain residual add
      ggml_tensor * w = ggml_sigmoid(ctx0, inject);
      w = ggml_scale(ctx0, w, 2.0f);
-@@ -824,6 +1012,9 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+@@ -851,6 +1039,9 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
      Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
      ggml_tensor * Vcur = build_lora_mm(layer.wv, cur);
      Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
@@ -11139,7 +11139,7 @@ index c1ec05a1d..b5ade3583 100644
                  nullptr, nullptr,
      cur = build_lora_mm(layer.wo, cur);
              layer.nextn.hc_head_norm, layer.nextn.hc_head_down, layer.nextn.hc_head_up,
-@@ -1381,19 +1572,27 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
+@@ -1411,19 +1602,27 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
  
      // per stream: a cell index names a different token in each stream
          return env == nullptr || std::atoi(env) != 0;
@@ -11169,8 +11169,8 @@ index c1ec05a1d..b5ade3583 100644
 +        ggml_tensor *             top_k,
          float                     kq_scale,
          int                       il) {
-     // rotate q/k/v before they reach a quantized cache, as the dense path does. the indexer
-@@ -1401,10 +1600,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
+     // the attention reads Q as F32, as in build_attn
+@@ -1436,10 +1635,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
      if (inp->self_k_rot[il]) {
          q_cur = llama_mul_mat_hadamard(ctx0, q_cur, inp->self_k_rot[il]);
          k_cur = llama_mul_mat_hadamard(ctx0, k_cur, inp->self_k_rot[il]);
@@ -11185,7 +11185,7 @@ index c1ec05a1d..b5ade3583 100644
      }
  
      // these nodes are added to the graph together so that they are not reordered
-@@ -1431,9 +1634,61 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
+@@ -1466,9 +1669,61 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
          ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
      }
  
@@ -11247,7 +11247,7 @@ index c1ec05a1d..b5ade3583 100644
  
      ggml_tensor * cur = nullptr;
      if (sel_rows) {
-@@ -1444,12 +1699,32 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
+@@ -1479,12 +1734,32 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
          sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], n_group, 1, sel_rows->ne[1]);
          cb(sel, "kq_mask_qsa", il);
          const int64_t n_stream = k->ne[3];
@@ -11280,7 +11280,7 @@ index c1ec05a1d..b5ade3583 100644
  
          cur = build_attn_mha(q, k, v, sel, sel_rows, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
          cur = ggml_view_2d(ctx0, cur, cur->ne[0], n_tokens, cur->nb[1], 0);
-@@ -1459,35 +1734,115 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
+@@ -1494,35 +1769,115 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
          GGML_ASSERT(sel->ne[0] == k->ne[2] && sel->ne[1] % n_stream == 0);
          sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
          cb(sel, "kq_mask_qsa", il);
@@ -11396,7 +11396,7 @@ index c1ec05a1d..b5ade3583 100644
      }
  
      // Each query head packs the query and gate together.
-@@ -1523,6 +1878,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+@@ -1558,6 +1913,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
      // Apply IMRoPE
      Qcur = build_rope(Qcur, inp_pos, il);
      Kcur = build_rope(Kcur, inp_pos, il);
@@ -11414,7 +11414,7 @@ index c1ec05a1d..b5ade3583 100644
  
      cb(Qcur, "Qcur", il);
      cb(Kcur, "Kcur", il);
-@@ -1539,10 +1905,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+@@ -1574,10 +1940,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
          cur = build_attn_mha(Qcur, Kcur, Vcur, sel, nullptr, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
      } else if (sel) {
          cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, sel_rows, inp_kpool->n_sel, kq_scale, il);
@@ -11428,7 +11428,7 @@ index c1ec05a1d..b5ade3583 100644
      }
      cb(cur, "attn_pregate", il);
  
-@@ -1748,6 +2117,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+@@ -1792,6 +2161,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
          return cur;
      }
  
@@ -11451,7 +11451,7 @@ index c1ec05a1d..b5ade3583 100644
      ggml_tensor * moe_out =
          build_moe_ffn(cur,
              model.layers[il].ffn_gate_inp,
-@@ -1762,6 +2147,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+@@ -1806,6 +2191,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
              nullptr, model.layers[il].ffn_gate_up_exps);
      cb(moe_out, "ffn_moe_out", il);
  
@@ -11465,7 +11465,7 @@ index c1ec05a1d..b5ade3583 100644
      // shared experts, as in the Qwen3Next reference
      if (model.layers[il].ffn_up_shexp != nullptr) {
          ggml_tensor * ffn_shexp =
-@@ -1801,24 +2193,37 @@ public:
+@@ -1846,24 +2238,37 @@ public:
      llm_graph_input_qwen4exp_ple(const llama_model & model,
                          const llama_kv_cache_context * mctx) : model(model), mctx(mctx) {}
      virtual ~llm_graph_input_qwen4exp_ple() = default;
@@ -11503,7 +11503,7 @@ index c1ec05a1d..b5ade3583 100644
  };
  
  void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
-@@ -1892,6 +2297,11 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
+@@ -1937,6 +2342,11 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
                      (int32_t) (mixed % hparams.ple_head_vocab_sizes[h_i] + hparams.ple_head_offsets[h_i]);
              }
          }

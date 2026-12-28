@@ -1,71 +1,50 @@
 # HANDOFF — campaign `upstream-rebase-261227`
 
-**Opened 2026-12-27; updated 2026-12-27 after the maintainer approved the ping-pong re-cut at the HOP-3
-structural stop.**  If this file and `LEDGER.md` disagree, the ledger wins.  Read `README.md` (charter and named
-risks), `PROCEDURE.md` (one-hop manual), `TRAPS.md` (binding, especially §B), `DECISIONS.md` (D602 APPROVED),
-then `LEDGER.md`, then the ready-to-paste prompt in **`NEXT-SESSION-PROMPT.md`**.
+**Updated 2026-12-27 after the D602 ping-pong re-cut at `fa786e7e9`.**  If this file and `LEDGER.md` disagree,
+the ledger wins.  Read `README.md`, `PROCEDURE.md`, `TRAPS.md`, `DECISIONS.md` (D602 executed), `LEDGER.md`, then
+`NEXT-SESSION-PROMPT.md`.
 
-## 0. The one-line state
+## 0. One-line state
 
-Campaign open; **HOP-0, HOP-1 and HOP-2 are DONE** (2026-12-27).  Delivery release still
-**`v20-9c6a37dab-r674`** (base `9c6a37dab`, tip `6a7539b8c`, tree `3a418d240bc807831cc34eeebfbc3a6ee7e140e4`).
-Pinned upstream snapshot **`96585a55b`** (39 commits ahead; 29 carried through HOP-2).  **HOP-3 is stopped at
-`fa786e7e9` (`--act-type bf16`) — structural conflict; D602 is APPROVED 2026-12-27 for the ping-pong re-cut and
-BF16-activation union/cleanup.**  `c75707e2f` union is carried on `rebase-261227/carry` (`a2c4435cc`, tree
-`6fae22ba2cf7e8810c18826d17acb8cdbae8cd9a`, guard PASS, not yet built/validated).  `rebase-261227/up` is at
-`fa786e7e9`.  Nothing in `patches/`, `release.json`, `main`, the fork branch or containers has changed.
-Fresh session starts with `NEXT-SESSION-PROMPT.md`.
+HOP-0/1/2 are DONE.  **HOP-3 is DONE through `fa786e7e9`**: the ping-pong re-cut was built and validated at set
+tree **`d3f65ddb27e0be2a851e00b125c5c83cb3a84339`** (set tip `b1af49c60`; derived release tip `7fdb4fafd`),
+`patches/` and `release.json` re-cut on branch `rebase-261227` to **`v20-fa786e7e9-r675`** (base `fa786e7e9`,
+base_tree `333dc63d1f9df1617629ee63e9ba4f5a3db38c69`, 20 official + 0300 = 21 blocks, 0 optional).  The carry
+branch is still at the c757 union (`a2c4435cc`, tree `6fae22ba2`); the set branch is the union tree for this
+point.  `rebase-261227/up` is `fa786e7e9`.  Remaining HOP-3 commits `a83f1919f` and `fd36a77cf` are next, then
+HOP-4 and the final re-cut.  No release/tag/push/containers/main merge happened.
 
 | | |
 |---|---|
-| delivery repo branch | `rebase-261227` (records committed through 261227.037; not merged) |
-| `~/llama.cpp` branches | `master` = `96585a55b`; `rebase-261227/up` = `fa786e7e9`; `rebase-261227/carry` = `a2c4435cc` (c757 union carried; tree `6fae22ba2`, unvalidated); `rebase-261227/hop3-c757` = `a2c4435cc` (same); `rdna-boosts` = `6a7539b8c` (untouched) |
-| current state | HOP-1+2 DONE; HOP-3 stopped at `fa786e7e9`; D602 APPROVED; next session does the ping-pong re-cut + BF16 activation union/cleanup per `NEXT-SESSION-PROMPT.md` |
-| maps | `CONFLICT-MAP.tsv`, `HOP-PLAN.md`/`.tsv`, `work/wholesale-merge-conflicts.txt` |
-| tools | `tools/hop.sh` (adapted to `rebase-261227/carry\|up`), `tools/preserve.py`, `tools/scope.py` |
-| working tree | clean at close; verify with `git -C ~/llama.cpp status --porcelain` |
-| evidence | HOP-2 tree `f43133ac90da80325f5c61878d6f574788cea75a` has `coherence`, `gate-prefill-logits`, `flash-attn-op-matrix`, `mul-mat-op-matrix`, `width-probe`, `gate-moe-cache-cli`, `cross-arch-coherence` PASS in `~/.cache/rdna-boosts/evidence`; HOP-1 tree `845307a01204c2a140b8268772b48f7187ae481e` has its three PASSes |
+| delivery repo branch | `rebase-261227` (worklog 261227.039 / records committed; not merged) |
+| `~/llama.cpp` | `rebase-261227/set` = `b1af49c60` (tree `d3f65ddb2`), clean; `rebase-261227/up` = `fa786e7e9`; `rebase-261227/carry` = `a2c4435cc`; `rdna-boosts` untouched `6a7539b8c` |
+| release.json | re-cut `v20-fa786e7e9-r675`; base `fa786e7e9`; tree `d3f65ddb27e0be2a851e00b125c5c83cb3a84339`; tip `7fdb4fafd` |
+| BF16 union | `resolve_act_type` supports tensor/relaxed-tensor; host-MoE/MoE arena via `llm_graph_f32_act`; clean WARN declines (arch/LoRA/eval/CPU/host matmul/upstream moe_cache); F32-only delivery BF16 paths guarded off on BF16 operands (qwen4exp fused HC mixer/combine -> upstream BF16 chain); `ggml_cuda_mul_mat_via_type` yields MMB pool-stack caches (fixes Qwen3.8 27B BF16 pool free abort); `GGML_CUDA_MMB_HC16` opt-in OFF; default F32 unchanged |
+| BF16 numeric | canonical candidate `--candidate-env "LLAMA_ARG_ACT_TYPE=bf16"` **0.000783 / 98.696 %** vs F32 base PPL 5.9322; row `r675-act-type-bf16` (opt-in); default canonical **0.000000 / 100.000 %** |
+| build/gates | whole-set `all` rc 0; coherence `7e6229b260f6` (1 GPU + 3-GPU tensor); canonical KLD PASS; MUL_MAT 4126/4126; MUL_MAT_ID 1805/1805; width probe PASS; validate-set/rung/credit/gen-docs/shlib/offline PASS; FA/gate logs and evidence see LEDGER |
 
-## 1. Exact next actions (start of the next session)
+## 1. Exact next actions
 
-1. Verify snapshot unchanged: `git -C ~/llama.cpp rev-parse origin/master` must be `96585a55b`.  If it moved,
-   stop and ask before re-pinning (T-42).
-2. Verify clean state: `git -C ~/llama.cpp status --porcelain` empty,
-   `git -C ~/llama.cpp rev-parse --abbrev-ref HEAD` == `rebase-261227/carry`,
-   HEAD == `a2c4435cc` (tree `6fae22ba2cf7e8810c18826d17acb8cdbae8cd9a`), no `CHERRY_PICK_HEAD`/`MERGE_HEAD`.
-3. **D602 is APPROVED** (2026-12-27): use the ready-to-paste prompt in `NEXT-SESSION-PROMPT.md`.  Do the ping-pong
-   re-cut at `fa786e7e9` (pristine `rebase-261227/up` is already there; create `rebase-261227/set` via
-   `scripts/apply-all.sh`, resolve each block's conflicts keeping delivery mechanism/priority, add upstream's
-   opt-in BF16 activation capability around it, union/clean up the delivery activation switches/corner cases),
-   validate, re-cut on the campaign branch, then continue the ladder.  Do not drop/narrow delivery code or move
-   any block without explicit approval; no release/tag/push/main merge.
-4. Conflict details and proposed union are in `LEDGER.md` HOP-3, `DECISIONS.md` D602 and
-   `NEXT-SESSION-PROMPT.md`.  Key files:
-   `src/llama-context.cpp` (upstream `graph_build_reserve` split vs delivery `graph_reserve(..., packed_kq_mask,
-   reserve_injection, lane)` + node-budget/two-lane reset), `src/models/qwen4exp.cpp` (upstream
-   `qwen4exp_compute_type`/`to_type` vs delivery fused HC mixer/residual, `build_layer_ffn(cur, il, cur_full,
-   reduce_scatter)`, delivery `build_qsa_sel*`), `src/models/delta-net-base.cpp` (BF16 win cast + concat vs
-   delivery conv-window path), `src/models/qwen35.cpp` + `qwen35moe.cpp` (logits-F32 MTP head block),
-   `src/llama-context.h` + `src/llama-cparams.h` (append `act_type_msg` / `act_type_req`+`act_type` after
-   delivery fields).
-5. After the fa78 re-cut/carry, continue HOP-3 remainder: `a83f1919f` (nvcc unroll workaround, 5 shared FA/mmvf
-   files — compiler guard must not change HIP codegen, T-303) and `fd36a77cf` (sampling top-k from logits, 3
-   shared — keep delivery exact top-k fast path, run `gate-fast-topk-penalties.sh`, T-301).  Generated docs owed
-   for `--act-type` (`scripts/check-gen-docs.sh`), folded into the last official arg.cpp-touching block (never
-   `0300`).  Then HOP-4 `fd36a77cf..96585a55b` (6 SYCL/OpenCL/GDN commits) and the final re-cut.
-6. Every hop owes the §5.1 ladder: build `all`, coherence 111 chars `7e6229b260f6` (4B 3-GPU `-c 4096 -n 24`),
-   canonical KLD, FA op matrix, touched gates, cross-arch fingon/halo when kernels/default-on paths changed, GPU
-   faults clean; record PASSes with `gate-evidence.sh record --tree <tree>`.
+1. Verify snapshot unchanged (`origin/master` == `96585a55b`) and `~/llama.cpp` clean on `rebase-261227/set`
+   (or check out the set tip).  Remember the delivery set is now re-cut at `fa786e7e9`: to continue the hop
+   ladder, either carry `a83f1919f`/`fd36a77cf` onto a carry branch rebuilt from `fa786e7e9` + delivery (set
+   branch tree `d3f65ddb2`), or follow the ping-pong if a new structural conflict occurs.
+2. Carry `a83f1919f` (nvcc unroll workaround, 5 shared FA/mmvf files; compiler guard must not change HIP codegen;
+   keep every delivery FA instance/band/GQA6 fold; run FA op matrix, KLD, width probe) and `fd36a77cf` (sampling
+   top-k from logits; keep delivery exact top-k fast path/penalty arm; run `gate-fast-topk-penalties.sh`,
+   sampler tests).  Generated docs owed only if a new option is added (`--act-type` already documented and
+   `check-gen-docs.sh` passes).
+3. Then HOP-4 `fd36a77cf..96585a55b` (6 SYCL/OpenCL/GDN commits) and final re-cut at `96585a55b`; full
+   MANIFESTS ladder, cross-arch fingon/halo bundle + coherence, evidence on the final tree, records, and stop for
+   maintainer approval before any release/tag/push/main merge.
+4. Every stop: `~/llama.cpp` clean, no in-progress cherry-pick/merge; no push; no rdna-boosts/container/main
+   changes.
 
-## 2. Named risks to keep in view (details in `README.md` §2 / `TRAPS.md` §B)
+## 2. Named risks for next session
 
-- **D602 / HOP-3**: `fa786e7e9` BF16 activations — union only, delivery qwen4exp/HC/context/MTB mechanisms
-  stay priority, no default-on numeric move, generated docs owed; stop-and-ask before structural re-cut.
-- **Remaining HOP-3**: `a83f1919f` compiler workaround must not affect HIP; `fd36a77cf` must keep delivery exact
-  top-k fast path and penalty arm (`gate-fast-topk-penalties.sh`).
-- **HOP-4**: SYCL/OpenCL/GDN additive commits; preserve delivery backend/arch-split wiring and test cases.
-- **Cross-arch boxes:** `fingon` (gfx1100, discrete, 9B model `0fcee4c7c9cb`) and `halo` (gfx1151 APU, 4B model
-  `7e6229b260f6`).  Bundle from `6a7539b8c..rebase-261227/carry` and `scp`; launch remote builds with
-  `setsid nohup ssh … &` (T-76); never `pkill -f build-llama-rocm` over ssh.
-- **Coherence shapes:** house/release shape `-c 4096 -n 24` → `111 chars sha=7e6229b260f6`; AGENTS.md `-n 20`
-  form → `100 chars sha=1c5d32ac537d` (both deterministic).  State the shape used.
+- `a83f1919f` compiler guard must be HIP-neutral (T-303); keep delivery FA instances (`preserve.py` FA ~7742).
+- `fd36a77cf` sampling top-k must keep the delivery exact top-k fast path/penalty arm and census (T-301);
+  run `gate-fast-topk-penalties.sh`, `test-sampling`, `test-backend-sampler`, `test-chat`, `check-offline-tests.sh`.
+- HOP-4 SYCL/OpenCL/GDN commits: preserve delivery backend/arch-split wiring and test cases.
+- Cross-arch bundle from `6a7539b8c..rebase-261227/set` (or `fa786e7e9..` + set) with `setsid nohup ssh ... &` (T-76).
+- BF16 remains opt-in; do not flip any default-on numeric arm without the policy/gate evidence.
