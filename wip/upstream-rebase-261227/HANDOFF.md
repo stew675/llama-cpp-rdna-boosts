@@ -23,8 +23,27 @@ HOP-4 and the final re-cut.  No release/tag/push/containers/main merge happened.
 | BF16 numeric | canonical candidate `--candidate-env "LLAMA_ARG_ACT_TYPE=bf16"` **0.000783 / 98.696 %** vs F32 base PPL 5.9322; row `r675-act-type-bf16` (opt-in); default canonical **0.000000 / 100.000 %** |
 | build/gates | whole-set `all` rc 0; coherence `7e6229b260f6` (1 GPU + 3-GPU tensor); canonical KLD PASS; MUL_MAT 4126/4126; MUL_MAT_ID 1805/1805; width probe PASS; validate-set/rung/credit/gen-docs/shlib/offline PASS; FA/gate logs and evidence see LEDGER |
 
+## 0b. Active blockers / not yet green (2026-12-27 checkpoint)
+
+- `gate-hc-base-copy` **FAILED** on `d3f65ddb2`: default text anchor moved (`153 a6aa7c878368` vs `e52f27fb3492`) and
+  census retained `619.2 / 649.6 MiB` on dev0/dev1 over the 512 MiB ceiling with `hc=0 mmb=2 bf16=1 dead=40/551.1 MiB`
+  (cache-off `569.2 / 599.6 MiB`).  The BF16 opt-in path is not involved in the text arm (default F32), so attribute
+  against upstream base commits (candidate: HOP-2 `3c13a6e30` strided-batched GEMM) vs r674 before changing code or
+  anchors.  Do not record this gate as PASS until attributed.
+- `gate-gdn-epi` **FAILED only in its `merged` arms**: default model `/llm/models/Qwen4/35B-A3B/Q8_0` needs 35 063 MiB
+  on a 32 GiB card → cudaMalloc OOM (both on/off).  Its f32 and q4k arms PASS (`22bfcf93c0ab` at ub 2/4/8/512).  Use a
+  smaller/sharded merged model or record environment-infeasible; not a code failure.
+- `gate-hc-fusions`, `gate-kv-residency`, `gate-prefill-fairness`/`duty` not run before checkpoint;
+  `gate-fast-topk-penalties` is owed by the pending `fd36a77cf` carry.
+- Evidence already recorded on tree `d3f65ddb2` for coherence, KLD, BF16 candidate, FA 8095/8095, MUL_MAT/MUL_MAT_ID,
+  width probe, cross-arch, validate-set, gen-docs, shlib, offline tests, credit, lora-fusion, two-lane, moe-residency-repro,
+  gpu-faults, bf16-activation-arms.
+
 ## 1. Exact next actions
 
+0. **First:** attribute and resolve the two red gates in §0b (`gate-hc-base-copy` anchor/census, `gate-gdn-epi`
+   merged OOM); if `gate-hc-base-copy` turns out to be a delivery default-path regression (not an upstream base
+   movement), stop and ask before changing code/anchor.  Run the unrun gates before continuing the ladder.
 1. Verify snapshot unchanged (`origin/master` == `96585a55b`) and `~/llama.cpp` clean on `rebase-261227/set`
    (or check out the set tip).  Remember the delivery set is now re-cut at `fa786e7e9`: to continue the hop
    ladder, either carry `a83f1919f`/`fd36a77cf` onto a carry branch rebuilt from `fa786e7e9` + delivery (set

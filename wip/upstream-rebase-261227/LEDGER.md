@@ -182,7 +182,15 @@ delivery patch file or `release.json` was changed.**
   `FUSE_GATE_BETA_BF16=0`) exit 0.  `validate-set.sh` PASS (strict 21/21 fresh tarball, tree match, closure 17
   within 32, syntax 73, rung 0 unexplained, hub churn OK, numeric 68 rows); `check-rung-file-sets.py` OK (0
   unexplained / 0 moved / 0 new); `check-credit.sh` PASS (66 handles / 258 rows / 0 debt); `check-gen-docs.sh`
-  PASS; `check-shlib-symbols.sh` 16/16; `check-offline-tests.sh` PASS (4 env-exempt).
+  PASS; `check-shlib-symbols.sh` 16/16; `check-offline-tests.sh` PASS (4 env-exempt).  Additional gates:
+  `gate-lora-fusion` PASS, `gate-two-lane-prefill` PASS 14/14, `gate-moe-residency-repro --quick` PASS,
+  `gate-fusion-alias-copy` PASS.  **OPEN BLOCKERS (red, unchecked):** `gate-hc-base-copy` FAIL — default
+  text anchor moved `a6aa7c878368` vs `e52f27fb3492` and census dead=40/551.1 MiB retained 619.2/649.6 MiB
+  per device > 512 MiB with `hc=0 mmb=2 bf16=1` (cache-off 569.2/599.6 MiB); must attribute against the new
+  upstream base/HOP-2 vs r674 before any anchor/code change; `gate-gdn-epi` FAIL only in `merged` arms
+  because the default 35 063 MiB Qwen4 Q8_0 OOMs a 32 GiB card (`f32`/`q4k` arms pass `22bfcf93c0ab` at
+  ub 2/4/8/512) — environment, not code.  `gate-hc-fusions`, `gate-kv-residency`,
+  `gate-prefill-fairness`/`duty` not run; `gate-fast-topk-penalties` pending `fd36a77cf`.
 - **Record commits on delivery repo `rebase-261227`:** BF16 union/cleanup + records (see WORKLOG 261227.039,
   INVARIANTS r675, GREEDY-PURITY §137, ENVIRONMENT/DIAGNOSTIC §4, numeric register row `r675-act-type-bf16`,
   `patches/README.md` 261227.039).  Evidence recorded with `scripts/gate-evidence.sh record --tree
