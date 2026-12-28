@@ -16,6 +16,27 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261227.035 (r674) -- upstream re-base campaign `upstream-rebase-261227` opened; HOP-1 carried (`9c6a37dab..e7f360d90`)
+
+**Campaign.** Opened `wip/upstream-rebase-261227/` and delivery branch `rebase-261227` (off `main`) to re-base the
+r674 delivery set onto the 2026-12-27 upstream snapshot `96585a55b` (39 commits, 118 files, +6 887 / −1 298;
+37 shared files, 11 wholesale conflicts).  `master` in `~/llama.cpp` fast-forwarded `9c6a37dab..96585a55b`;
+`rebase-261227/up` = `96585a55b`, `rebase-261227/carry` starts at `6a7539b8c`; `rdna-boosts` untouched.  Hop plan:
+HOP-1 `9c6a37dab..e7f360d90` (15), HOP-2 `e7f360d90..3c13a6e30` (14), HOP-3 `3c13a6e30..fd36a77cf` (4, includes
+`fa786e7e9` `--act-type bf16` across 20 shared files), HOP-4 `fd36a77cf..96585a55b` (6).  Named risks: BF16
+activations, sampling top-k-from-logits, CUDA strided-batched/skinny mul_mat, nvcc unroll workaround, upstream
+`--moe-cache-fit` fix vs delivery MoE cache (D402).  Nothing in `patches/` yet; no re-cut/release.
+
+**HOP-1 (DONE 2026-12-27).** 15 commits carried, carry tip `32f169297`, tree `845307a01204c2a140b8268772b48f7187ae481e`.
+One conflict, `db5c03862` `flash_attn_cm1.comp`: unioned upstream's `float(Pf[vec_idx])` cast with the delivery
+`col_live[col] = 1` liveness block; no delivery line lost.  `preserve.py` PASS (LOST 0; FA 7742 unchanged);
+T-3 shared-file line multisets OK.  Whole-set `all` build rc 0; coherence Qwen3.5-4B Q8_0 111 chars
+`sha=7e6229b260f6` (1 GPU and 3-GPU `-sm tensor`, `-c 4096 -n 24`, no `-lv`) == r674 release; canonical
+`gate-prefill-logits.sh` **0.000000 / 100.000 %** (Qwen3.8-27B Q8_0, GPU faults clean);
+`test-backend-ops -o FLASH_ATTN_EXT` **8062/8062** x3 ROCm backends; `check-gpu-faults.sh` clean.  Evidence
+recorded on tree `845307a01204c2a140b8268772b48f7187ae481e` (`coherence`, `gate-prefill-logits`,
+`flash-attn-op-matrix`).  Next: HOP-2.
+
 ## 261227.034 (r674) -- release actions: release v20-9c6a37dab-r674 tagged/pushed, fork rdna-boosts refreshed, cross-arch applied/built/coherence green; container publish owed
 
 **Release actions.**  Integration commit `66db9d364d08fc5006a0f4f8650b8b6672ffce84` on `main` tagged annotated

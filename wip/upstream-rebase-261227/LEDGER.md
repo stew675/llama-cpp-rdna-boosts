@@ -1,0 +1,63 @@
+# LEDGER — one row per hop
+
+The record of the climb.  A hop is closed only when its row is complete (`PROCEDURE.md` §8).
+
+**Policy: the gate ladder runs at the end of EVERY hop.**  Every PASS is recorded against the TREE
+(`scripts/gate-evidence.sh record --tree <tree>`), so a later release re-runs only what the tree owes.
+
+**Columns.** `guard` = `preserve.py`'s verdict (`PASS` / `LOST:n`).  `coherence` = same-seed greedy text hash
+versus the previous hop's tree (`-c 4096 -n 24` Qwen3.5-4B Q8_0 3-GPU `-sm tensor`, no `-lv`), or `MOVED` + the
+gate that sanctioned it.  `re-cut` = `–` (no structural stop) / `set==carry` / a defect reference.  `gates` = the
+gates this hop ran.
+
+| hop | carry range | commits | carry tree | guard | build | coherence | re-cut | gates | status |
+|---|---|---|---|---|---|---|---|---|---|
+| **HOP-0** | baseline `6a7539b8c` (r674) | – | `3a418d240` | – | ok (`all` at r674 release) | `7e6229b260f6` (4B Q8_0 3-GPU, `-c 4096 -n 24`) | – | inherited r674 release evidence | **DONE** (baseline) |
+| **HOP-1** | `9c6a37dab..e7f360d90` | 15 | `845307a01` | PASS (0 LOST) | ok (`all`) | `7e6229b260f6` == HOP-0 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `8062/8062` x3; coherence 1 GPU + 3-GPU; gpu-faults clean; T-3 shared files OK; evidence recorded on `845307a01` | **DONE** 2026-12-27 |
+| **HOP-2** | `e7f360d90..3c13a6e30` | 14 | — | — | — | — | — | — | **NEXT** |
+| **HOP-3** | `3c13a6e30..fd36a77cf` | 4 | — | — | — | — | — | — | pending (structural stop expected at `fa786e7e9`) |
+| **HOP-4** | `fd36a77cf..96585a55b` | 6 | — | — | — | — | — | — | pending (final re-cut) |
+
+---
+
+## HOP-0 — baseline (r674, `6a7539b8c`)
+
+| item | value |
+|---|---|
+| delivery release | `v20-9c6a37dab-r674` |
+| delivery base / tip / tree | `9c6a37dab` / `6a7539b8c` / `3a418d240bc807831cc34eeebfbc3a6ee7e140e4` |
+| blocks | 21 default = 20 official (`0000`–`0019`) + temporary `0300`; optional none |
+| new upstream snapshot | `96585a55b` (`origin/master`, 2026-12-27, `96585a55b40f7262bffabb0093e13ed3de24f4e7`) |
+| delta to carry | 39 commits, 118 files, +6 887 / −1 298 |
+| shared files / wholesale conflicts | 37 / 11 |
+| delivery repo branch | `rebase-261227` (keep `main` stable; merge at promotion) |
+| `~/llama.cpp` at open | branch `rdna-boosts`, tip `6a7539b8c`, working tree clean; `master` ff'd `9c6a37dab..96585a55b` |
+
+**Setup done at open (2026-12-27):**
+- fetched `origin/master` (`9c6a37dab..96585a55b`, 39 commits), fast-forwarded local `master` to `96585a55b`;
+- created `rebase-261227/up` = `96585a55b` (pristine snapshot) and `rebase-261227/carry` = `6a7539b8c`
+  (r674 delivery tree, clean); `rdna-boosts` untouched at `6a7539b8c`;
+- generated `CONFLICT-MAP.tsv` (37 shared files), `HOP-PLAN.tsv` (39 commits, 4 hops),
+  `work/wholesale-merge-conflicts.txt` (11 conflicts) with `tools/scope.py`;
+- copied and adapted `tools/{hop.sh,preserve.py,scope.py}` from `archive/work/upstream-rebase-261224/tools/`;
+- wrote `README.md`, `PROCEDURE.md`, `HOP-PLAN.md`, `TRAPS.md`, `DECISIONS.md`, `LEDGER.md`, `HANDOFF.md`.
+
+---
+
+## HOP-1 — warm-up CPU/OpenCL/SYCL/Vulkan (`9c6a37dab..e7f360d90`) — DONE 2026-12-27
+
+- **Commits:** 15 carried, all with `-x` trailers; carry tip `32f169297491ba0f4a0f797f15b335bf4ca3c700`,
+  tree `845307a01204c2a140b8268772b48f7187ae481e`.
+- **Conflicts:** one, `db5c03862` in `ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_cm1.comp`: union —
+  took upstream's `Lf[r + vec_idx] += float(Pf[vec_idx])` cast and kept the delivery's `col_live[col] = 1`
+  liveness block; the other upstream cast (`Lf[r] += float(Pf)`) auto-merged.  No delivery line lost.
+- **Guard:** `preserve.py --before 9c6a37dab 6a7539b8c --after e7f360d90 845307a01` **PASS** (LOST 0; FA 7742
+  unchanged, files 1233, options 25, defines 244, env 722; 24 pre-existing unreachable tile instances noted).
+- **T-3:** all 7 shared files touched in the hop have identical delivery `+/-` line multisets (`OK`).
+- **Gates:** build `all` rc 0; coherence Qwen3.5-4B Q8_0 111 chars `sha=7e6229b260f6` on 1 GPU and 3-GPU
+  `-sm tensor` (`-c 4096 -n 24`, no `-lv`) == HOP-0; canonical `gate-prefill-logits.sh` **0.000000 /
+  100.000 %** (Qwen3.8-27B Q8_0, GPU faults clean); `test-backend-ops -o FLASH_ATTN_EXT` **8062/8062** x3 ROCm
+  backends; `check-gpu-faults.sh` clean.  Evidence recorded for tree `845307a01204c2a140b8268772b48f7187ae481e`:
+  `coherence`, `gate-prefill-logits`, `flash-attn-op-matrix`.
+- **Cross-arch:** not run — hop touched no HIP/CUDA kernel or default-on HIP path (OpenCL/SYCL/Vulkan, CPU
+  arch asm, gemma4 split graph, server/mtmd/tests); `gemma4.cpp` change is a multi-device contiguity fix.
