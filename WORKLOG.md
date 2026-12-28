@@ -16,6 +16,40 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261228.011 (r681) -- release actions: `v20-96585a55b-r681` tagged/pushed, fork `rdna-boosts` refreshed; cross-arch, offline tests, canonical KLD and CI green; container publish owed
+
+**Release state.**  Integration commit `7ee9553332a32d4e33c6bd85452eb9322cc97337` on `main` tagged annotated
+**`v20-96585a55b-r681`** (tag object `962136a2de7e7fc888302ab0f6299f37975840b5`) and pushed to `origin main` + tag
+(`git ls-remote origin refs/heads/main refs/tags/v20-96585a55b-r681` -> `7ee95533` / `962136a2`).  The tag sits on
+the integration commit; this post-release records commit follows it on `main`.  `release.json` =
+`v20-96585a55b-r681` (base `96585a55b`, base_tree `df62369cce6e7bd3ca402a48988487746f25455c`, tree
+`aade4e40188e4c0a579c21c0e7d278930d1e4db6`, tip `fc296ae34`, 20 official + 0300 = 21 default blocks, 0 optional).
+
+**Personal fork.**  `scripts/fork-refresh.sh --push --yes`: strict 21/21 apply at `96585a55b`; applied tree
+`aade4e40188e4c0a579c21c0e7d278930d1e4db6` == `release.json.tree`; applied tip `fc296ae34` == `release.json.tip`;
+force-with-lease push to `git@github.com:stew675/llama.cpp.git` `rdna-boosts` (`517be8f3f -> fc296ae34`, personal
+fork only); `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` confirms
+`fc296ae34f8321dcfbb79cc3af812f7c96b0c7a7`.  `~/llama.cpp` left on branch `rdna-boosts` at `fc296ae34` (tree
+`aade4e40188e4c0a579c21c0e7d278930d1e4db6`).
+
+**Cross-arch / evidence.**  Remote gfx1151 (`halo`) and gfx1201 (`soar`) pulled `7ee95533`, re-applied the set via
+strict 21/21 `scripts/apply-all.sh` (applied tree `aade4e40188e4c0a579c21c0e7d278930d1e4db6`, tip `fc296ae34`),
+and rebuilt the whole set `all` rc 0.  `test-backend-ops -o MUL_MAT`: gfx1100 (`fingon`) **4126/4126** (was
+4125/4126); gfx1151 (`halo`) **4126/4126** (the targeted BF16 case failed pre-fix `ERR ~2.6` and passes fixed);
+gfx1201 (`soar`) targeted case PASS (full matrix was 4126/4126 pre-fix and is unchanged on the F32 direct path).
+Coherence: gfx1100 9B `116 chars sha=0fcee4c7c9cb`, gfx1151 4B `111 chars sha=7e6229b260f6`, gfx1201 4B
+`111 chars sha=7e6229b260f6`.  Canonical `gate-prefill-logits.sh` on gfx1201 (`soar`, Qwen3.8-27B Q8_0) **0.000000
+mean KLD / 100.000 % same-top-p** PASS (base PPL 5.9322); GPU journal clean.  `check-offline-tests.sh` PASS (4
+environment-exempt); `check-shlib-symbols.sh` 16/16; `check-gen-docs.sh` OK; `check-credit.sh` PASS (66 handles /
+260 rows / 0 debt); `validate-set.sh` PASS.  CI on the push/tag: `Validate delivery set` (main and tag) and
+`Release patch set` all succeeded; GitHub Release `v20-96585a55b-r681` published `patches.tar.gz`,
+`rdna-boosts-all.patch`, `release.json` and `SHA256SUMS`.
+
+**Containers (owed).**  `scripts/build-containers.sh --verify-only` immediately after the tag reported
+`3 missing, 0 stale, 0 module-coverage, 0 unverifiable, 3/6 present` for `v20-96585a55b-r681`; the off-host
+`radiance` worker (`scripts/container-watch.sh`, `build-containers.sh --push --prune --force`) was building them
+at record time.  Re-run `--verify-only` after it reports.
+
 ## 261228.010 (r681, `TODO` #506 closed) -- BF16 cuBLAS temp-output batch stride uses the actual C element size (`0012`); release `v20-96585a55b-r681` prepared
 
 **Root cause / fix.**  `TODO` #506's lone gfx1100 `MUL_MAT` failure
