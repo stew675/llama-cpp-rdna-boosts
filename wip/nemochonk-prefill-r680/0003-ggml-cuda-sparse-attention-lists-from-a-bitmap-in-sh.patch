@@ -1,0 +1,177 @@
+From 1474923a5b2caea643153585e1602e2fa25870a2 Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Mon, 28 Dec 2026 08:07:11 +0000
+Subject: [PATCH 3/7] ggml-cuda: sparse attention lists from a bitmap in shared
+ memory (up to 262144 cells)
+
+flash_attn_topk_to_sparse_indices_kernel wrote and scanned a byte per cell of the whole cache for every 8 queries above
+32768 cells.  A bitmap in shared memory gives the same ascending list, and its popcounts the place of each picked cell for
+the membership bytes.  The byte plane stays for deeper contexts.  Same lists and membership, so the same bits.
+
+FLASH_ATTN_EXT with top_k 2048, 1024 queries, Q8_0 K/V, R9700: 6.95 -> 6.65 ms at 33024 cells, 13.18 -> 8.92 ms at 221184,
+19.76 -> 9.36 ms at 262144.
+---
+ ggml/src/ggml-cuda/fattn-common.cuh |  4 +-
+ ggml/src/ggml-cuda/fattn.cu         | 87 +++++++++++++++++++----------
+ 2 files changed, 60 insertions(+), 31 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
+index 3a80c8b546..5a64e05714 100644
+--- a/ggml/src/ggml-cuda/fattn-common.cuh
++++ b/ggml/src/ggml-cuda/fattn-common.cuh
+@@ -1902,7 +1902,9 @@ void launch_fattn(
+             const size_t n_mem = size_t(n_kv_max)*n_lists;
+             sparse_membership.alloc((n_mem + sizeof(int) - 1)/sizeof(int));
+             uint8_t * cell_mem = nullptr;
+-            if (K->ne[1] > 32768) {
++            // the bitmap form takes 40 KiB of shared memory at 262144 cells, 16-bit places in the list and 32-bit atomics on
++            // the membership bytes
++            if (K->ne[1] > 262144 || n_kv_max % 4 != 0 || n_kv_max > 65536) {
+                 const size_t cell_stride = (size_t(K->ne[1]) + 3) & ~size_t(3);
+                 const size_t n_cell_bytes = cell_stride * n_lists;
+                 sparse_cell_mem.alloc((n_cell_bytes + sizeof(int) - 1)/sizeof(int));
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index 412ed1a907..095206a043 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -508,9 +508,9 @@ void ggml_cuda_flash_attn_ext_sparse_census(
+ // membership bytes from top_k and the base kq mask, without materialising a dense [n_kv, T] mask.
+ //
+ // One block per query-tile list (ncols1 consecutive query tokens).  Cells are emitted in ascending
+-// order (the dense/1A accumulation order).  Shallow contexts (n_kv <= 32768) use a packed
+-// 8-bit-per-cell membership bitset in shared memory; deeper contexts use a per-list byte plane in
+-// the pool scratch (queries applied one at a time, each followed by a barrier, so no atomics are
++// order (the dense/1A accumulation order).  Up to 262144 cells a bitmap in shared memory gives the
++// list and each cell's place in it; deeper contexts use a per-list byte plane in the pool scratch
++// (queries applied one at a time, each followed by a barrier, so no atomics are
+ // needed and the cell scan stays ascending).
+ static __global__ void flash_attn_topk_to_sparse_indices_kernel(
+         const int32_t * __restrict__ topk, const int64_t topk_stride,
+@@ -543,10 +543,15 @@ static __global__ void flash_attn_topk_to_sparse_indices_kernel(
+ 
+     int count = 0;
+     if (use_bitset) {
+-        const int n_words = (n_kv + 3) >> 2;
+-        for (int w = tid; w < n_words; w += nthreads) {
++        // one bit per cell, then for each 64 cells the number of listed cells before them
++        const int n_words = (n_kv + 63) >> 6;
++        uint16_t * rank   = reinterpret_cast<uint16_t *>(sh + 2*n_words);
++        for (int w = tid; w < 2*n_words; w += nthreads) {
+             sh[w] = 0;
+         }
++        for (int i = tid; i < n_kv_max; i += nthreads) {
++            out_mem[i] = 0;
++        }
+         __syncthreads();
+ 
+         for (int q = 0; q < ncols1; ++q) {
+@@ -556,41 +561,61 @@ static __global__ void flash_attn_topk_to_sparse_indices_kernel(
+                 for (int j = tid; j < n_top; j += nthreads) {
+                     const int32_t cell = picks[j];
+                     if (!is_visible(t, cell)) continue;
+-                    atomicOr(&sh[cell >> 2], 1u << (((cell & 3) * 8) + q));
++                    atomicOr(&sh[cell >> 5], 1u << (cell & 31));
+                 }
+             }
+-            __syncthreads();
+         }
++        __syncthreads();
+ 
+-        const int chunk = (n_kv + nthreads - 1) / nthreads;
+-        const int c0 = tid*chunk;
+-        const int c1 = min(n_kv, c0 + chunk);
++        auto word = [&](const int w) { return uint64_t(sh[2*w]) | uint64_t(sh[2*w + 1]) << 32; };
++        const int chunk = (n_words + nthreads - 1) / nthreads;
++        const int w0 = min(n_words, tid*chunk);
++        const int w1 = min(n_words, w0 + chunk);
+         int cnt = 0;
+-        for (int c = c0; c < c1; ++c) {
+-            if ((sh[c >> 2] >> ((c & 3) * 8)) & 0xFFu) cnt++;
++        for (int w = w0; w < w1; ++w) {
++            cnt += __popcll(word(w));
+         }
+         s_off[tid] = cnt;
+         __syncthreads();
+-        if (tid == 0) {
+-            int acc = 0;
+-            for (int i = 0; i < nthreads; ++i) {
+-                const int c = s_off[i];
+-                s_off[i] = acc;
+-                acc += c;
++        // the threads before this one: the earlier warps, then the lanes of its own warp
++        constexpr int warp_size = ggml_cuda_get_physical_warp_size();
++        const int lane = tid % warp_size;
++        int sum = cnt;
++        for (int d = 1; d < warp_size; d *= 2) {
++            const int prev = ggml_cuda_shfl(sum, (lane + warp_size - d) % warp_size, warp_size);
++            sum += lane >= d ? prev : 0;
++        }
++        if (lane == warp_size - 1) {
++            s_off[tid / warp_size] = sum;
++        }
++        __syncthreads();
++        int pos = sum - cnt;
++        int total = 0;
++        for (int w = 0; w < nthreads/warp_size; ++w) {
++            pos   += w < tid/warp_size ? s_off[w] : 0;
++            total += s_off[w];
++        }
++        for (int w = w0; w < w1; ++w) {
++            rank[w] = uint16_t(pos);
++            for (uint64_t bits = word(w); bits != 0; bits &= bits - 1) {
++                out_idx[pos++] = w*64 + __ffsll((unsigned long long) bits) - 1;
+             }
+-            s_off[nthreads] = acc;
+         }
+         __syncthreads();
+-        int pos = s_off[tid];
+-        for (int c = c0; c < c1; ++c) {
+-            const uint8_t m = uint8_t((sh[c >> 2] >> ((c & 3) * 8)) & 0xFFu);
+-            if (m) {
+-                out_idx[pos] = c;
+-                out_mem[pos] = m;
+-                pos++;
++
++        for (int q = 0; q < ncols1; ++q) {
++            const int t = q0 + q;
++            if (t < n_tokens) {
++                const int32_t * picks = topk + int64_t(t)*topk_stride;
++                for (int j = tid; j < n_top; j += nthreads) {
++                    const int32_t cell = picks[j];
++                    if (!is_visible(t, cell)) continue;
++                    const int at = rank[cell >> 6] + __popcll(word(cell >> 6) & ((uint64_t(1) << (cell & 63)) - 1));
++                    atomicOr(reinterpret_cast<uint32_t *>(out_mem) + (at >> 2), (1u << q) << (8*(at & 3)));
++                }
+             }
+         }
+-        count = s_off[nthreads];
++        count = total;
+     } else {
+         uint8_t * cell_mem = cell_membership + int64_t(list)*cell_stride;
+         const int n_words = cell_stride >> 2;
+@@ -653,7 +678,9 @@ static __global__ void flash_attn_topk_to_sparse_indices_kernel(
+     count = s_count;
+     for (int i = count + tid; i < n_kv_max; i += nthreads) {
+         out_idx[i] = -1;
+-        out_mem[i] = 0;
++        if (!use_bitset) {
++            out_mem[i] = 0;
++        }
+     }
+ }
+ 
+@@ -667,9 +694,9 @@ void ggml_cuda_flash_attn_ext_sparse_from_topk(
+     const bool derived = cell_pos != nullptr;
+     GGML_ASSERT(derived ? (tok_lo != nullptr && tok_hi != nullptr) : (mask != nullptr && mask->type == GGML_TYPE_F16));
+     GGML_ASSERT(ncols1 == 8 || ncols1 == 1);
+-    const bool use_bitset = n_kv <= 32768;
++    const bool use_bitset = cell_membership == nullptr;
+     const int32_t cell_stride = use_bitset ? 0 : ((n_kv + 3) & ~3);
+-    const size_t shared_bytes = use_bitset ? 32768 : 0;
++    const size_t shared_bytes = use_bitset ? (size_t(n_kv + 63)/64)*(sizeof(uint64_t) + sizeof(uint16_t)) : 0;
+     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(
+             dim3(n_lists, 1, 1), dim3(256, 1, 1), shared_bytes, stream);
+     ggml_cuda_kernel_launch(flash_attn_topk_to_sparse_indices_kernel, launch_params,
+-- 
+2.53.0
+

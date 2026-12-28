@@ -1,0 +1,142 @@
+From 480ac3c633f2afa69201212ef9aa65da518a32e7 Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Mon, 28 Dec 2026 09:04:15 +0000
+Subject: [PATCH 6/7] nemochonk: -sm tensor scores the indexer's tokens in
+ slices, one per device
+
+Every device scored and sorted all tokens of a prefill batch.  Now each takes its own token slice (TOKEN_SCATTER of the
+queries, weights and visible ranges) and the index lists are gathered (ALL_GATHER, I32).  Rows do not depend on each other,
+so the lists are the same.  From 32 tokens per device; LLAMA_NC_TP_INDEXER=0 turns it off.  The score matrix is allocated
+at the slice size, and at most 512 tokens per device are scored at a time, so it takes at most 0.5 GiB per device at
+262144 cells whatever the ubatch is.
+
+2 x R9700, 31K / 130K / 253K prompts, with the rest of the series: prefill 4743 / 4382 / 4032 -> 4842 / 4593 / 4323 t/s,
+same text.
+---
+ ggml/src/ggml-backend-meta.cpp | 25 ++++++++++++++++
+ src/models/nemochonk.cpp       | 55 ++++++++++++++++++++++++++++------
+ 2 files changed, 71 insertions(+), 9 deletions(-)
+
+diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
+index 98dd133f71..71c8fad175 100644
+--- a/ggml/src/ggml-backend-meta.cpp
++++ b/ggml/src/ggml-backend-meta.cpp
+@@ -611,6 +611,21 @@ static size_t ggml_backend_meta_buffer_type_get_compute_chunk_bytes(ggml_backend
+ 
+ static size_t ggml_backend_meta_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor) {
+     const size_t n_simple_bufts = ggml_backend_meta_buft_n_bufts(buft);
++    // The score matrix of a token-split indexer, [n_kv, n_tokens] F32: a device holds the rows of its token slice only, at
++    // most ceil(n_tokens/n) of them (see TOKEN_SCATTER in the split states).  At 262144 cells and 2048 tokens the whole
++    // matrix is 2 GiB on every device.
++    if (tensor->op == GGML_OP_LIGHTNING_INDEXER && tensor->view_src == nullptr && tensor->src[0] != nullptr &&
++            tensor->src[0]->op == GGML_OP_TOKEN_SCATTER) {
++        GGML_ASSERT(tensor->ne[2] == 1 && tensor->ne[3] == 1);
++        ggml_tensor t_i = *tensor;
++        t_i.ne[1] = (tensor->ne[1] + (int64_t) n_simple_bufts - 1) / (int64_t) n_simple_bufts;
++        t_i.nb[2] = t_i.nb[3] = t_i.nb[1] * t_i.ne[1];
++        size_t slice_size = 0;
++        for (size_t i = 0; i < n_simple_bufts; i++) {
++            slice_size = std::max(slice_size, ggml_backend_buft_get_alloc_size(ggml_backend_meta_buft_simple_buft(buft, i), &t_i));
++        }
++        return slice_size;
++    }
+     size_t max_alloc_size = 0;
+     for (size_t i = 0; i < n_simple_bufts; i++) {
+         const size_t alloc_size = ggml_backend_buft_get_alloc_size(ggml_backend_meta_buft_simple_buft(buft, i), tensor);
+@@ -1733,6 +1748,16 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+ 
+     auto handle_lightning_indexer = [&](
+             const std::vector<ggml_backend_meta_split_state> & src_ss) -> ggml_backend_meta_split_state {
++        // a token split (TOKEN_SCATTER) of the queries, the weights and the visible ranges: every device scores its tokens
++        if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_2) {
++            GGML_ASSERT(tensor->src[3] == nullptr && tensor->src[0]->ne[3] == 1);
++            GGML_ASSERT(src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
++            GGML_ASSERT(src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_1);
++            GGML_ASSERT(src_ss[GGML_IDX_TOPK_SRC_KQ_DERIVED_CELL_POS].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
++            GGML_ASSERT(src_ss[GGML_IDX_TOPK_SRC_KQ_DERIVED_TOK_LO].axis == GGML_BACKEND_SPLIT_AXIS_0);
++            GGML_ASSERT(src_ss[GGML_IDX_TOPK_SRC_KQ_DERIVED_TOK_HI].axis == GGML_BACKEND_SPLIT_AXIS_0);
++            return {GGML_BACKEND_SPLIT_AXIS_1, {0}, {1}, 1};
++        }
+         // the mask, or the cell positions and visible ranges that replace it
+         for (size_t i = 0; i < GGML_MAX_SRC; i++) {
+             GGML_ASSERT(tensor->src[i] == nullptr || src_ss[i].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+diff --git a/src/models/nemochonk.cpp b/src/models/nemochonk.cpp
+index a743c2df14..8e986c5223 100644
+--- a/src/models/nemochonk.cpp
++++ b/src/models/nemochonk.cpp
+@@ -1,6 +1,7 @@
+ #include "models.h"
+ #include "ggml-ext.h"
+ #include "llama-ext.h"
++#include "ggml-meta.h"
+ #include "llama-memory-hybrid-idx.h"
+ #include "llama-memory-recurrent.h"
+ 
+@@ -441,19 +442,55 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_top_k(llm_graph_input_
+         cb(indices, "indexer_top_k", il);
+         return indices;
+     }
+-    auto * scores = ggml_lightning_indexer(ctx0, q, keys, weights, mask_f16);
+-    // The same for the dense form where its kernel takes the derived state (RDNA4): no packed mask in prefill.
++    // The dense form where its kernel takes the derived state (RDNA4): no packed mask in prefill, and the scores of at most
++    // 512 tokens per device at a time, so their buffer (1 MiB per token at 262144 cells) does not grow with the ubatch.
++    // -sm tensor: every device scores and sorts its own tokens, then the index lists are gathered.  The rows do not depend
++    // on each other, so the lists are the same.  LLAMA_NC_TP_INDEXER=0: every device does all tokens.
++    const auto it = kq_derived.find(mask);
+     if (llama_nemochonk_derived_mask_enabled() && llama_nemochonk_sparse_topk_mode() == 3 && tokens > 8 && streams == 1 &&
+-            mask->type == GGML_TYPE_F16 && mask->ne[3] == 1 && llama_hint_device_rdna4(model.dev_layer(il))) {
+-        const auto it = kq_derived.find(mask);
+-        if (it != kq_derived.end() && it->second.cell_pos != nullptr) {
+-            auto * derived = ggml_lightning_indexer(ctx0, q, keys, weights, mask_f16);
+-            ggml_lightning_indexer_add_kq_derived(derived, it->second.cell_pos, it->second.tok_lo, it->second.tok_hi);
+-            if (ggml_backend_dev_supports_op(model.dev_layer(il), derived)) {
+-                scores = derived;
++            mask->type == GGML_TYPE_F16 && mask->ne[3] == 1 && llama_hint_device_rdna4(model.dev_layer(il)) &&
++            it != kq_derived.end() && it->second.cell_pos != nullptr) {
++        static const bool tp_indexer = [] { const char * e = getenv("LLAMA_NC_TP_INDEXER"); return e == nullptr || atoi(e) != 0; }();
++        auto * dev = model.dev_layer(il);
++        const int64_t n_devs = tp_indexer && llm_split_mode_is_tensor_like(model.split_mode()) && ggml_backend_dev_is_meta(dev) ?
++            (int64_t) ggml_backend_meta_dev_n_devs(dev) : 1;
++        const bool    split    = n_devs > 1 && tokens >= 32*n_devs;
++        const int64_t rows_max = 512*(split ? n_devs : 1);
++        const int64_t n_parts  = (tokens + rows_max - 1)/rows_max;
++
++        ggml_tensor * indices = nullptr;
++        for (int64_t ip = 0, t0 = 0, nt = 0; ip < n_parts; ++ip, t0 += nt) {
++            nt = tokens/n_parts + (ip < tokens % n_parts ? 1 : 0); // no part larger than the one before
++            // the tokens of this part, and of them this device's slice
++            auto part = [&](ggml_tensor * t, int axis) {
++                if (n_parts > 1) {
++                    int64_t ne[4] = { t->ne[0], t->ne[1], t->ne[2], t->ne[3] };
++                    ne[axis] = nt;
++                    t = ggml_view_4d(ctx0, t, ne[0], ne[1], ne[2], ne[3], t->nb[1], t->nb[2], t->nb[3], t0*t->nb[axis]);
++                }
++                return split ? ggml_token_scatter(ctx0, t, false) : t;
++            };
++            auto * m = ggml_view_2d(ctx0, mask, mask->ne[0], nt, mask->nb[1], t0*mask->nb[1]); // the shape only
++            auto * scores = ggml_lightning_indexer(ctx0, part(q, 2), keys, part(weights, 1), m);
++            ggml_lightning_indexer_add_kq_derived(scores, it->second.cell_pos, part(it->second.tok_lo, 0), part(it->second.tok_hi, 0));
++            if (!ggml_backend_dev_supports_op(dev, scores)) {
++                GGML_ASSERT(ip == 0);
++                break;
++            }
++            cb(scores, "indexer_score", il);
++            auto * idx = ggml_top_k(ctx0, scores, hparams.indexer_top_k);
++            if (split) {
++                idx = ggml_all_gather(ctx0, idx);
+             }
++            ggml_build_forward_expand(gf, idx); // before the next part, which reuses the memory of the scores
++            indices = indices ? ggml_concat(ctx0, indices, idx, 1) : idx;
++        }
++        if (indices) {
++            cb(indices, "indexer_top_k", il);
++            return indices;
+         }
+     }
++    auto * scores = ggml_lightning_indexer(ctx0, q, keys, weights, mask_f16);
+     cb(scores, "indexer_score", il);
+     auto * indices = ggml_top_k(ctx0, scores, hparams.indexer_top_k);
+     cb(indices, "indexer_top_k", il);
+-- 
+2.53.0
+

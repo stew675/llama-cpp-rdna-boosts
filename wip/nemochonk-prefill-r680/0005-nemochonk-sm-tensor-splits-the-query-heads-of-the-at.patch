@@ -1,0 +1,76 @@
+From 484b37a415f93161959fd9a97aa1f39c252f2b3e Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Mon, 28 Dec 2026 08:52:40 +0000
+Subject: [PATCH 5/7] nemochonk: -sm tensor splits the query heads of the
+ attention layers
+
+With one KV head the generic rules put a whole attention layer on one device while the other waits.  K, V and their cache
+are mirrored now and the 16 query heads split in groups of 8 (the sparse prefill kernel takes 8 at a time).  With Q8_0
+this costs 0.5-1.0 GiB more per device at 262144 cells.  LLAMA_NC_TP_ATTN=0 keeps a layer on one device.
+
+2 x R9700, 31K / 130K / 253K prompts, with the rest of the series except the token slices: prefill 4541 / 4152 / 3818 ->
+4743 / 4382 / 4032 t/s, decode step 19.61 / 21.31 / 22.13 -> 19.26 / 20.93 / 21.82 ms.  The split changes the rounding.
+---
+ src/llama-model.cpp | 18 ++++++++++++++++--
+ 1 file changed, 16 insertions(+), 2 deletions(-)
+
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index ba13ec6c97..3f201da61c 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -464,6 +464,13 @@ llama_model * llama_model_create(llama_model_loader & ml, const llama_model_para
+     return llama_model_create(arch, params);
+ }
+ 
++// -sm tensor: NemoChonk's attention layers have one KV head.  With K, V and their cache mirrored the query heads split in
++// groups of 8, otherwise one device computes the whole layer.  LLAMA_NC_TP_ATTN=0 keeps a layer on one device.
++static bool llama_nc_attn_split(const llm_arch arch, const llama_hparams & hparams) {
++    static const bool on = [] { const char * e = getenv("LLAMA_NC_TP_ATTN"); return e == nullptr || atoi(e) != 0; }();
++    return on && arch == LLM_ARCH_NEMOCHONK && hparams.n_head() % 8 == 0;
++}
++
+ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const struct ggml_tensor * tensor, void * userdata) {
+     const llama_meta_device_get_split_state_userdata * ud = (const llama_meta_device_get_split_state_userdata *) userdata;
+     const llama_hparams & hparams = ud->model->hparams;
+@@ -640,6 +647,8 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+             std::regex_match(tensor_name, pattern_ssm_dt) || std::regex_match(tensor_name, pattern_nc_ssm_norm);
+     }();
+ 
++    const bool nc_attn_split = !nc_recr && llama_nc_attn_split(ud->model->arch, hparams);
++
+     struct tensor_config {
+         ggml_backend_meta_split_axis axis;
+ 
+@@ -736,6 +745,9 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "attn_output.weight");
+             }
+         }
++        if (nc_attn_split && (std::regex_match(tensor_name, pattern_kv_weight) || std::regex_match(tensor_name, pattern_kv_cache))) {
++            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
++        }
+         if (is_dsv4) {
+             if (std::regex_match(tensor_name, pattern_kv_cache) ||
+                     std::regex_match(tensor_name, pattern_dsv4_state)) {
+@@ -1185,7 +1197,9 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+             }
+         } else {
+             // regular attention
+-            const uint32_t n_gqa    = hparams.n_gqa(il);
++            // with K and V mirrored the unit is 8 query heads: the prefill kernel that reads the top-k list folds 8 heads,
++            // a device with 4 or 10 of them would take a dense kernel
++            const uint32_t n_gqa    = nc_attn_split ? 8 : hparams.n_gqa(il);
+             const uint32_t n_embd_q = n_gqa * hparams.n_embd_head_k(il);
+ 
+             // to handle head sizes like 80, only increase granularity while it doesn't cause underutilization
+@@ -3394,7 +3408,7 @@ bool llama_model::kv_cache_split_mirrored() const {
+         return true;
+     }
+     return arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41 ||
+-        (arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0);
++        (arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0) || llama_nc_attn_split(arch, hparams);
+ }
+ 
+ size_t llama_model::lazy_size() const {
+-- 
+2.53.0
+
