@@ -3226,3 +3226,19 @@ a **kill-switch** (default ON on RDNA3_0/RDNA4); `GGML_CUDA_FUSE_NORM_PP_CENSUS=
 `NORM_PP FUSE <add> + <mul2> ncols=<n> rows=<r> q8_1=<0|1>` once per output name and row class, and
 `NORM_PP REFUSE <add> <reason> rows=<r>` once (INFO, so `-lv 4`).  Gate: `scripts/gate-glimmer-norms.sh` (gate 92);
 `exact` register row `r674-glimmer-sandwich-norms`; `GREEDY-PURITY.md` §136; `INVARIANTS.md` r674.
+
+## 73. The r680 RDNA4 Q8_0 sparse tile attention and Q8_0 indexer WMMA paths (blocks `0000`/`0012`, r680, contributor PR #679) — default-on kill switches
+
+Two default-on RDNA4 mechanisms added in `v20-96585a55b-r680`.  Each is **ON when its variable is unset/empty/non-zero**
+(`0` restores the pre-r680 path); no switch is needed to run the delivery.
+
+| variable | default | class | what it does |
+|---|---|---|---|
+| `GGML_CUDA_FA_TILE_Q8_SPARSE` | unset / `1` = on | **kill-switch** | `0` restores the pre-r680 Q8_0 decode/verify attention path (`kv_rows` + compact-mask graph branch; the Q8_0 tile kernel stays dense).  Default on RDNA4 only, at `n_tokens <= 8` and Q8_0 K/V: the sparse tile kernel reads the top-k rows of the raw cache through the native Q8_0 tile loader's indirect arm (`use_rows` in `flash_attn_tile_load_tile_native`) instead of `kv_rows`; other arches keep `kv_rows`.  Family-switch row `r680-q8-sparse-tile` (0.000569 / 99.218 %, base PPL 7.2090, control PPL 7.2101, same-kernel control 0.000620 / 98.779 %).  Census under `LLAMA_NEMOCHONK_SPARSE_TOPK_CENSUS=1` (`sparse FA census: ... n_tokens <= 8, ncols1=1` on RDNA4, absent under `=0`).  Gate: `scripts/gate-nemochonk-decode.sh` (gate 91, q8 census arms). |
+| `GGML_CUDA_LIGHTNING_INDEXER4_Q8` | unset / `1` = on | **kill-switch** | `0` restores the pre-r680 Q8_0 indexer path on RDNA4 (fused filtered decode indexer at decode width where enabled, filtered prefill; generic `ggml_cuda_lightning_indexer` elsewhere).  Default on RDNA4 only: Q8_0 indexer keys take the 4-head WMMA4 dense kernel (`ggml_lightning_indexer` + `ggml_top_k`) at decode/verify width (`tokens <= 8`); prefill keeps the fused filtered op so the dense `[n_kv, tokens]` score matrix is not materialised (the PR's all-width form cost +1.7 GiB VRAM at ub 1024 and OOM'd the 2x R9700 262144-context `-ub 2048` shape).  `GGML_CUDA_LIGHTNING_INDEXER4_GFX1201=0` still disables all RDNA4 WMMA4 indexer arms.  Family-switch row `r680-q8-wmma-indexer` (0.000447 / 99.072 %, base/control PPL 7.2181, same-kernel control -0.000000 / 99.951 %).  Gate: gate 91 (RDNA4 default logs no decode-width indexer census; `=0` restores the r667 filtered census). |
+
+The r680 RDNA4 4-head indexer kernels themselves (`qsa_indexer_gfx12_batch` / `_pack`) have no switch; they are
+bit-identical to the keyreg kernel (`r680-rdna4-indexer-kernels`, F16 two-build KLD 0.000000 / 100.000 % at ub1024,
+base PPL 7.2096).  With `GGML_CUDA_LIGHTNING_INDEXER4_Q8=0`, `LLAMA_NEMOCHONK_DECODE_INDEXER=0` / `DECODE_SPARSE=0`
+retain their §71 meanings for the filtered/kv_rows paths.  Evidence:
+`benchmarks/2026-12-28-pr679-rdna4-indexer-q8-decode.md`, `INVARIANTS.md` r680, `WORKLOG.md` 261228.008.

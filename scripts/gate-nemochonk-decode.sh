@@ -14,7 +14,10 @@
 #     LLAMA_NEMOCHONK_DECODE_SPARSE=0   restores the dense top-k mask + dense attention fallback
 #                                       (a kernel-family switch: the greedy text may differ on a near tie);
 #                                       F16 K/V at decode width uses the sparse tile kernel over the dense
-#                                       top-k mask (r671), the other KV types keep the kv_rows form
+#                                       top-k mask (r671); Q8_0 K/V on RDNA4 does too (r680) and keeps
+#                                       kv_rows on other arches or under GGML_CUDA_FA_TILE_Q8_SPARSE=0
+#     GGML_CUDA_LIGHTNING_INDEXER4_Q8=0 restores the r667 filtered decode indexer on RDNA4 Q8_0 keys
+#                                       (default r680: the WMMA4 Q8_0 dense path at tokens <= 8)
 #
 # WHAT IT CHECKS  (every criterion HARD; 0 = PASS)
 #   * `default` short prompt (Q4_K_XL, `-lme mirror`, pinned MOE_EXPERT_HEATMAP=load
@@ -30,11 +33,16 @@
 #         near-tie the family switch flips; the non-vacuity check that the sparse switch reaches the
 #         arithmetic).  A gate that cannot see the switch is not a gate.
 #   * `-lv 4` census non-vacuity (`LLAMA_NEMOCHONK_INDEXER_TOPK_CENSUS=1 GGML_CUDA_DISABLE_GRAPHS=1`,
-#     8K prompt + 16 tokens): `default` logs a DECODE-WIDTH `indexer-topk census: n_kv=... n_tokens=4`
-#     (and/or `n_tokens=1`) plus a `rows=4`/`rows=1` line; `LLAMA_NEMOCHONK_DECODE_INDEXER=0` logs NO
-#     decode-width (n_tokens <= 7) census line (only the prefill n_tokens=8188 one).  Graph capture is
-#     disabled for this arm because the census synchronises the stream (the op skips its host-side
-#     census under capture).
+#     8K prompt + 16 tokens): with `GGML_CUDA_LIGHTNING_INDEXER4_Q8=0` (the r667 filtered path) `default`
+#     logs a DECODE-WIDTH `indexer-topk census: n_kv=... n_tokens=4` (and/or `n_tokens=1`) plus a
+#     `rows=4`/`rows=1` line; `LLAMA_NEMOCHONK_DECODE_INDEXER=0` logs NO decode-width (n_tokens <= 7)
+#     census line (only the prefill n_tokens=8188 one).  On RDNA4 the default Q8_0 indexer takes the
+#     WMMA4 dense path at decode width, so the default arm logs no decode-width indexer census line
+#     (non-RDNA4 keeps the r667 path).  Graph capture is disabled because the census synchronises the
+#     stream (the op skips its host-side census under capture).
+#   * Q8_0 sparse-tile census non-vacuity (r680): `LLAMA_NEMOCHONK_SPARSE_TOPK_CENSUS=1` on RDNA4 logs
+#     a decode-width `sparse FA census: ... ncols1=1` line by default and none under
+#     `GGML_CUDA_FA_TILE_Q8_SPARSE=0`; other arches keep kv_rows and log none.
 #   * F16 K/V decode/verify arms (r671): the 8K `-n 20` default anchor `110 chars sha=c9756d944848` and
 #     `LLAMA_NEMOCHONK_DECODE_SPARSE=0` `105 chars sha=6dc6594e5d70`; the two differ (non-vacuity of the
 #     decode-sparse kill switch on F16), and the `LLAMA_NEMOCHONK_SPARSE_TOPK_CENSUS=1` `-lv 4` arm logs a
@@ -119,8 +127,11 @@ summary_of() { python3 "$REPO_DIR/scripts/extract-generated.py" "$(log_of "$1")"
 hash_of() { summary_of "$1" | sed -nE 's/.*sha=([0-9a-f]+).*/\1/p'; }
 chars_of() { summary_of "$1" | sed -nE 's/^([0-9]+) chars.*/\1/p'; }
 
-echo "==> NemoChonk decode-width indexer + sparse attention gate (r667)"
-echo "    cli=$LLAMA_CLI model=$(basename "$MODEL") gpu=$GPU"
+DEVINFO="$(HIP_VISIBLE_DEVICES="$GPU" "$LLAMA_CLI" --list-devices 2>&1 | head -5 || true)"
+IS_RDNA4=0
+echo "$DEVINFO" | grep -qE 'gfx12[0-9][0-9]' && IS_RDNA4=1
+echo "==> NemoChonk decode-width indexer + sparse attention gate (r667/r680)"
+echo "    cli=$LLAMA_CLI model=$(basename "$MODEL") gpu=$GPU rdna4=$IS_RDNA4"
 
 # ---- 1. short prompt, 8K anchor, 131K n=64 anchor ------------------------------------------
 run_arm short-default "" "" -p "$PROMPT_SHORT" -n 128 -b 4096 -ub 4096 -c 4096
@@ -136,8 +147,13 @@ run_arm 131k-nospares  "LLAMA_NEMOCHONK_DECODE_SPARSE=0" "" -f "$PROMPT_131K" -n
 run_arm 131k-bothoff   "LLAMA_NEMOCHONK_DECODE_INDEXER=0 LLAMA_NEMOCHONK_DECODE_SPARSE=0" "" -f "$PROMPT_131K" -n 512 -c 262144
 
 # ---- 3. decode-width indexer census non-vacuity (graphs off: the census syncs the stream) ---
+# r680: the RDNA4 default Q8_0 indexer is the WMMA dense path, so the r667 filtered decode-indexer
+# census arms pin GGML_CUDA_LIGHTNING_INDEXER4_Q8=0 to reach it; the unpinned arm shows the default.
 run_arm census-default "LLAMA_NEMOCHONK_INDEXER_TOPK_CENSUS=1 GGML_CUDA_DISABLE_GRAPHS=1" 4 -f "$PROMPT_8K" -n 16 -c 16384
-run_arm census-off     "LLAMA_NEMOCHONK_INDEXER_TOPK_CENSUS=1 LLAMA_NEMOCHONK_DECODE_INDEXER=0 GGML_CUDA_DISABLE_GRAPHS=1" 4 -f "$PROMPT_8K" -n 16 -c 16384
+run_arm census-filtered "LLAMA_NEMOCHONK_INDEXER_TOPK_CENSUS=1 GGML_CUDA_DISABLE_GRAPHS=1 GGML_CUDA_LIGHTNING_INDEXER4_Q8=0" 4 -f "$PROMPT_8K" -n 16 -c 16384
+run_arm census-off     "LLAMA_NEMOCHONK_INDEXER_TOPK_CENSUS=1 LLAMA_NEMOCHONK_DECODE_INDEXER=0 GGML_CUDA_DISABLE_GRAPHS=1 GGML_CUDA_LIGHTNING_INDEXER4_Q8=0" 4 -f "$PROMPT_8K" -n 16 -c 16384
+run_arm q8-census-default "LLAMA_NEMOCHONK_SPARSE_TOPK_CENSUS=1 GGML_CUDA_DISABLE_GRAPHS=1" 4 -f "$PROMPT_8K" -n 16 -c 16384
+run_arm q8-census-off     "LLAMA_NEMOCHONK_SPARSE_TOPK_CENSUS=1 GGML_CUDA_DISABLE_GRAPHS=1 GGML_CUDA_FA_TILE_Q8_SPARSE=0" 4 -f "$PROMPT_8K" -n 16 -c 16384
 
 # ---- 4. F16 K/V decode/verify arms (r671: sparse tile kernel over the dense top-k mask) -----
 run_arm_f16 f16-8k-default "" "" -f "$PROMPT_8K" -n 20 -c 16384
@@ -146,7 +162,8 @@ run_arm_f16 f16-census-default   "LLAMA_NEMOCHONK_SPARSE_TOPK_CENSUS=1 GGML_CUDA
 run_arm_f16 f16-census-nospares  "LLAMA_NEMOCHONK_SPARSE_TOPK_CENSUS=1 LLAMA_NEMOCHONK_DECODE_SPARSE=0 GGML_CUDA_DISABLE_GRAPHS=1" 4 -f "$PROMPT_8K" -n 16 -c 16384
 
 for arm in short-default short-noindexer short-nospares 8k-default 131k-64 \
-           131k-default 131k-noindexer 131k-nospares 131k-bothoff census-default census-off \
+           131k-default 131k-noindexer 131k-nospares 131k-bothoff census-default census-filtered census-off \
+           q8-census-default q8-census-off \
            f16-8k-default f16-8k-nospares f16-census-default f16-census-nospares; do
     if [ "$(rc_of "$arm")" = 0 ]; then pass "$arm exit 0"; else fail "$arm exit $(rc_of "$arm")"; fi
     if grep -qE "GGML_ASSERT|terminate called|Segmentation fault|Aborted|ROCm error" "$(log_of "$arm")"; then
@@ -191,18 +208,19 @@ else
     fail "131K default and nospares read the same text: the decode sparse switch is inert at this point"
 fi
 
-# decode-width census non-vacuity
-CLOG="$(log_of census-default)"
+# decode-width census non-vacuity (r667 filtered path pinned with GGML_CUDA_LIGHTNING_INDEXER4_Q8=0)
+CLOG="$(log_of census-filtered)"
 OLOG="$(log_of census-off)"
+WLOG="$(log_of census-default)"
 if grep -qE "indexer-topk census: n_kv=[0-9]+ n_tokens=([1-7]) " "$CLOG"; then
-    pass "default logs a decode-width indexer-topk census line ($(grep -oE 'n_kv=[0-9]+ n_tokens=([1-7]) ' "$CLOG" | tail -1))"
+    pass "filtered path logs a decode-width indexer-topk census line ($(grep -oE 'n_kv=[0-9]+ n_tokens=([1-7]) ' "$CLOG" | tail -1))"
 else
-    fail "default logged no decode-width indexer-topk census line (see $CLOG)"
+    fail "GGML_CUDA_LIGHTNING_INDEXER4_Q8=0 logged no decode-width indexer-topk census line (see $CLOG)"
 fi
 if grep -qE "indexer-topk census: rows=[0-9]+" "$CLOG"; then
-    pass "default logs indexer-topk rows census ($(grep -oE 'rows=[0-9]+' "$CLOG" | tr '\n' ' '))"
+    pass "filtered path logs indexer-topk rows census ($(grep -oE 'rows=[0-9]+' "$CLOG" | tr '\n' ' '))"
 else
-    fail "default logged no indexer-topk rows census"
+    fail "filtered path logged no indexer-topk rows census"
 fi
 if grep -qE "indexer-topk census: n_kv=[0-9]+ n_tokens=([1-7]) " "$OLOG"; then
     fail "LLAMA_NEMOCHONK_DECODE_INDEXER=0 still logged a decode-width indexer-topk census line"
@@ -210,6 +228,42 @@ else
     pass "LLAMA_NEMOCHONK_DECODE_INDEXER=0 logs no decode-width indexer census (dense reference)"
 fi
 grep -qE "indexer-topk census: n_kv=[0-9]+ n_tokens=8188 " "$OLOG" && pass "census-off still reached prefill width (n_tokens=8188)" || fail "census-off did not reach prefill width"
+# r680 default indexer path: RDNA4 Q8_0 WMMA dense at decode width -> no decode-width indexer census
+# line on the default arm; non-RDNA4 stays on the r667 filtered path and logs one.
+if [ "$IS_RDNA4" = 1 ]; then
+    if grep -qE "indexer-topk census: n_kv=[0-9]+ n_tokens=([1-7]) " "$WLOG"; then
+        fail "RDNA4 default logged a decode-width indexer-topk census line (Q8_0 WMMA dense path not taken?)"
+    else
+        pass "RDNA4 default logs no decode-width indexer-topk census (Q8_0 WMMA dense path; switch=0 restores filtered)"
+    fi
+else
+    if grep -qE "indexer-topk census: n_kv=[0-9]+ n_tokens=([1-7]) " "$WLOG"; then
+        pass "non-RDNA4 default logs a decode-width indexer-topk census line (r667 filtered path)"
+    else
+        fail "non-RDNA4 default logged no decode-width indexer-topk census line"
+    fi
+fi
+# r680 Q8_0 sparse tile census non-vacuity (RDNA4 only; other arches keep kv_rows)
+QCLOG="$(log_of q8-census-default)"
+QOLOG="$(log_of q8-census-off)"
+if [ "$IS_RDNA4" = 1 ]; then
+    if grep -qE "sparse FA census: n_kv=[0-9]+ n_tokens=([1-8]) .*ncols1=1" "$QCLOG"; then
+        pass "Q8_0 RDNA4 default logs a decode-width sparse-FA census line ($(grep -E 'sparse FA census: n_kv=[0-9]+ n_tokens=([1-8]) ' "$QCLOG" | tail -1 | sed -E 's/.*n_tokens=([0-9]+).*ncols1=([0-9]+).*/n_tokens=\1 ncols1=\2/'))"
+    else
+        fail "Q8_0 RDNA4 default logged no decode-width sparse-FA census line (see $QCLOG)"
+    fi
+    if grep -qE "sparse FA census: n_kv=[0-9]+ n_tokens=([1-8]) .*ncols1=1" "$QOLOG"; then
+        fail "Q8_0 GGML_CUDA_FA_TILE_Q8_SPARSE=0 still logged a decode-width sparse-FA census line"
+    else
+        pass "Q8_0 GGML_CUDA_FA_TILE_Q8_SPARSE=0 logs no decode-width sparse-FA census (kv_rows path)"
+    fi
+else
+    if grep -qE "sparse FA census: n_kv=[0-9]+ n_tokens=([1-8]) .*ncols1=1" "$QCLOG"; then
+        fail "non-RDNA4 logged a decode-width Q8_0 sparse-FA census line (Q8_0 sparse tile is RDNA4 only)"
+    else
+        pass "non-RDNA4 default logs no decode-width Q8_0 sparse-FA census (arch-gated, kv_rows path)"
+    fi
+fi
 
 # F16 arms (r671)
 F16A="$(summary_of f16-8k-default)"

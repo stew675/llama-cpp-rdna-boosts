@@ -53,6 +53,31 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261228.008 amendment (r680, contributor PR #679, register @briansp2020): RDNA4 4-head lightning-indexer fast kernels and Q8_0 K/V + indexer decode paths (`0000` + `0012`)
+
+**What it carries.**  Block `0012`'s `lightning-indexer.cu` gains two RDNA4 arms replacing
+`qsa_indexer_wmma16_keyreg`: `qsa_indexer_gfx12_batch` (key tiles in registers across token tiles) and
+`qsa_indexer_gfx12_pack` (4 tokens x 4 heads per WMMA tile below 17 tokens), bit-identical on F16/F32 keys
+(110/110 harness hashes, F16 KLD 0.000000 / 100.000 %).  `src/models/nemochonk.cpp` takes Q8_0 indexer keys on the
+WMMA4 dense kernel on RDNA4 at decode/verify width (`tokens <= 8`; `GGML_CUDA_LIGHTNING_INDEXER4_Q8=0` restores the
+filtered/generic path); prefill keeps the fused filtered op because the dense prefill score matrix cost +1.7 GiB
+VRAM and OOM'd the 2x R9700 262144-context `-ub 2048` shape.  Block `0000`'s `fattn-tile.cuh` gives the native tile
+loader an indirect-row arm (`use_rows`) and admits the Q8_0 K/V pair to the sparse tile kernel on RDNA4 at
+`Q->ne[1] <= 8` (`GGML_CUDA_FA_TILE_Q8_SPARSE=0` keeps it dense); `llama-graph.cpp` routes Q8_0 decode/verify
+attention through the dense top-k mask with `attn_n_kv_max = n_top` via `llama_hint_device_rdna4(model.dev_layer(il))`
+and guards the `sorted_rows` reshape on the fused top-k op.  `llama_hint_device_rdna4` becomes non-static and is
+declared in `llama-ext.h`; 72 new FLASH_ATTN_EXT cases cover the sparse Q8_0 decode/verify width on both cache
+layouts.
+
+**Numeric / validation.**  `r680-rdna4-indexer-kernels` exact (F16 0.000000 / 100.000 %, base PPL 7.2096);
+`r680-q8-sparse-tile` family-switch (0.000569 / 99.218 %, base 7.2090 / control 7.2101; control 0.000620 / 98.779);
+`r680-q8-wmma-indexer` family-switch (0.000447 / 99.072 %, base/control 7.2181; control -0.000000 / 99.951).
+Decode/verify A/B (2x R9700 Nano Q8_0 KV MTP-3): 131K decode 95.8 -> 116.4 t/s, ms/step 28.14 -> 24.88; 32K
+106.3 -> 111.3 t/s; prefill flat and VRAM back to baseline after the `tokens <= 8` gate.  Gate 91 PASS (37
+checks), LIGHTNING_INDEXER 374/374, FLASH_ATTN_EXT 8167/8167, gate-spec-purity PASS, canonical KLD unchanged,
+whole-set build/validate-set/coherence green; cross-arch builds in `WORKLOG.md` 261228.009.  See `INVARIANTS.md`
+r680, `DIAGNOSTIC.md`/`ENVIRONMENT.md` §73, `benchmarks/2026-12-28-pr679-rdna4-indexer-q8-decode.md`.
+
 ### 261228.005 amendment (r679): Qwen4 `--act-type bf16` keeps QSA indexer selection F32 and routes the MTP attention gate through `build_mul_act` (`0012`)
 
 **What it carries.**  Block `0012`'s `build_qsa_top_k` and `build_qsa_sel_no_mem` restore the F32

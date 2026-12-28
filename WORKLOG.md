@@ -16,6 +16,43 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261228.008 (r680, contributor PR #679, register @briansp2020) -- RDNA4 4-head lightning-indexer kernels and Q8_0 KV/indexer decode paths (`0000` + `0012`); release `v20-96585a55b-r680` prepared
+
+**Submission.**  GitHub PR #679 (`@briansp2020`, `register`) packages `wip/indexer-gfx12-q8-r674`: 0001 adds
+RDNA4 register-resident batch/pack arms for the 4-head lightning indexer (bit-identical), 0002 routes Q8_0 K/V
+decode/verify sparse attention through the sparse tile kernel's raw-cache row loader, 0003 puts Q8_0 indexer keys
+on the 4-head WMMA kernel on RDNA4.  The PR branch was merged into `main` (`6112f8f5`) for the formal merged-PR
+acknowledgement, then adapted and folded into existing blocks `0000` (FA tile loader + 72 op-matrix cases) and
+`0012` (indexer kernels, NemoChonk Q8_0 graph/indexer routing, `llama_hint_device_rdna4` non-static declared in
+`llama-ext.h`); submission archived at `archive/work/pr-679-indexer-gfx12-q8-r674/` with `RESOLUTION.md`.
+
+**Assessment / adaptation.**  The claims reproduce on gfx1201/ROCm 10.2: 0001 reads 110/110 identical F16/F32
+harness hashes and 0.000000 / 100.000 % F16 KLD (ub1024 and ub16), with 131K F16 KV prefill 2851 -> 3002 t/s
+(+5.3 %) and decode flat; 0002+0003 on Nano Q8_0 KV 2x R9700 MTP-3 read 131K prefill 2851 -> 2984 t/s and decode
+ms/step 28.14 -> 24.37 (-13.4 %), 32K 23.44 -> 21.84.  **Adaptation:** the PR's 0003 dense Q8_0 indexer at prefill
+widths costs +1.7 GiB VRAM at `-ub 1024` (fuller-GPU peak 29697 -> 31400 MiB) and **OOMs the 2x R9700
+262144-context `-ub 2048` startup** (883 MiB MTP draft compute buffer failed on device 1) for no prefill win in
+the PR's own table; it is limited to decode/verify width (`tokens <= 8`, `GGML_CUDA_LIGHTNING_INDEXER4_Q8=0`
+restores the filtered/generic path) and prefill keeps the fused filtered op, so VRAM returns to baseline and
+`-ub 2048` loads (adapted 2844 t/s / 116.4 t/s / 24.88 ms/step at 131K; 4265 t/s at 32K `-ub 2048`, 30010/30270
+MiB).  The `LLAMA_NEMOCHONK_FILTERED_INDEXER=1` overload was dropped so the existing switch keeps its semantics;
+the graph helper uses `model.dev_layer(il)`.  `GGML_CUDA_FA_TILE_Q8_SPARSE=0` restores `kv_rows`; other arches keep
+the pre-r680 path.
+
+**Placement / numeric / gates.**  Blocks `0000` (fattn-tile.cuh, attention.cpp) and `0012` (lightning-indexer.cu,
+llama-graph.cpp, llama-model.cpp, nemochonk.cpp, llama-ext.h); block messages carry the r680 notes; no block added,
+renumbered or retired; two new kill switches documented in `DIAGNOSTIC.md`/`ENVIRONMENT.md` §73.  Numeric rows:
+`r680-rdna4-indexer-kernels` exact (0.000000 / 100.000 %, base PPL 7.2096), `r680-q8-sparse-tile` family-switch
+(0.000569 / 99.218 %, base 7.2090 / control 7.2101; control 0.000620 / 98.779), `r680-q8-wmma-indexer`
+family-switch (0.000447 / 99.072 %, base/control 7.2181; control -0.000000 / 99.951).  `test-backend-ops`
+LIGHTNING_INDEXER **374/374**, FLASH_ATTN_EXT **8167/8167**; gate 91 extended and **PASS** (37 checks); gate
+`gate-spec-purity.sh --no-probe` **PASS**; canonical `gate-prefill-logits.sh` **0.000000 / 100.000 %** PASS
+(unchanged from r679); `validate-set.sh` PASS; whole-set `all` build rc 0; coherence unchanged.  Patches
+regenerated; `release.json` derived `v20-96585a55b-r680` (tree `8feb78a5c185846a912417c360a360beda3e5d58`, derived
+tip `517be8f3f`).  Records: `patches/README.md` 261228.008, `INVARIANTS.md` r680, `CONTRIBUTORS.md` PR #679,
+`benchmarks/2026-12-28-pr679-rdna4-indexer-q8-decode.md`, `scripts/README.md` gate 91,
+`scripts/numeric-defaults.tsv` r680 rows, `wip/CAMPAIGNS.md`.
+
 ## 261228.007 (no delivery revision) -- seeded `wip/bf16-activation-perf/`: BF16 activation performance regression on RDNA (r679)
 
 **Finding.**  `--act-type bf16` on the r679 delivery is 13-49 % slower than the F32 default, not faster.  The r679

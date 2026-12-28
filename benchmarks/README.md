@@ -24,6 +24,18 @@ gamut; the **v1** record (curl + `/completion`) is preserved for history.
 > clean-apply build; depth-16384 3-GPU hybrid 38.71 t/s unpinned) and the
 > benchy depth-16384 protocol in `wip/HANDOFF.md`.
 
+## 2026-12-28 — PR #679 RDNA4 4-head lightning-indexer kernels and Q8_0 KV/indexer decode paths (r680)
+
+**`WORKLOG.md` 261228.008** + [`2026-12-28-pr679-rdna4-indexer-q8-decode.md`](2026-12-28-pr679-rdna4-indexer-q8-decode.md) —
+contributor PR #679 (`@briansp2020`, `register`) adapted into blocks `0000` + `0012`: 0001 RDNA4 batch/pack
+indexer arms are bit-identical (110/110 F16/F32 harness hashes, F16 KLD 0.000000 / 100.000 %; 131K F16 KV prefill
+2851 -> 3002 t/s); 0002 adds the Q8_0 K/V sparse tile kernel at decode/verify width; 0003's Q8_0 indexer WMMA path
+is **limited to decode/verify width** (`tokens <= 8`) after the PR's all-width prefill dense score matrix measured
++1.7 GiB VRAM and OOM'd the 2x R9700 262144-context `-ub 2048` shape.  Adapted decode/verify (2x R9700 Nano Q8_0
+KV MTP-3): 131K decode 95.8 -> 116.4 t/s (ms/step 28.14 -> 24.88), 32K 106.3 -> 111.3 t/s, prefill flat and VRAM
+baseline; family-switch rows 0.000569 / 99.218 % and 0.000447 / 99.072 %; gate 91 PASS (37 checks),
+LIGHTNING_INDEXER 374/374, FLASH_ATTN_EXT 8167/8167.
+
 ## 2026-12-28 — PR #678 RDNA3_0 Q4_K `x2_half` from 27M weights at 8 columns (r678)
 
 **`WORKLOG.md` 261228.003** + [`2026-12-28-pr678-q4k-x2half-27m.md`](2026-12-28-pr678-q4k-x2half-27m.md) —

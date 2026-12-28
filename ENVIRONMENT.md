@@ -1874,3 +1874,11 @@ The default-on RDNA3_0/RDNA4 fusion and its census added in `v20-9c6a37dab-r674`
 [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §72.  No end-user option, tuning value or CLI flag was added; `GGML_CUDA_FUSE_NORM_PP`
 is ON when unset on RDNA3_0/RDNA4, `=0` restores the two pre-r674 launches, `=1` forces every arch (`exact` row
 `r674-glimmer-sandwich-norms`).
+
+## 73. (pointer) RDNA4 Q8_0 sparse tile attention and Q8_0 indexer WMMA paths — kill switches, not end-user variables
+
+The two default-on RDNA4 mechanisms added in `v20-96585a55b-r680` (`GGML_CUDA_FA_TILE_Q8_SPARSE`,
+`GGML_CUDA_LIGHTNING_INDEXER4_Q8`) are kill switches, catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §73.  No
+end-user option, tuning value or CLI flag was added; both are ON when unset on RDNA4 and `0` restores the pre-r680
+path (`family-switch` rows `r680-q8-sparse-tile` and `r680-q8-wmma-indexer`; `exact` row
+`r680-rdna4-indexer-kernels` for the bit-identical indexer kernels).

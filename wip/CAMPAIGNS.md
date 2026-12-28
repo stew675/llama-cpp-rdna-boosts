@@ -1,3 +1,15 @@
+> **ARCHIVED (2026-12-28, r680): PR #679 RDNA4 4-head lightning-indexer fast kernels and Q8_0 KV/indexer decode paths landed in blocks `0000` + `0012`** --
+> contributor PR #679 (`@briansp2020` `register`) was merged into `main` (`6112f8f5`) for the formal merged-PR
+> acknowledgement, then folded into existing blocks `0000` (FA sparse tile loader + op matrix) and `0012` (RDNA4
+> indexer kernels, NemoChonk Q8_0 graph/indexer routing, helper declaration) in `v20-96585a55b-r680` (tree
+> `8feb78a5c185846a912417c360a360beda3e5d58`, derived tip `517be8f3f`): 0001 is bit-identical (110/110 harness
+> hashes); 0002 adds Q8_0 K/V sparse tile at decode/verify width on RDNA4; 0003's Q8_0 indexer WMMA path was
+> **adapted to decode/verify width only** (`tokens <= 8`) because the PR's prefill dense score matrix cost
+> +1.7 GiB VRAM and OOM'd the 2x R9700 262144-context `-ub 2048` shape.  The submission dir is preserved (no
+> stub) under `archive/work/pr-679-indexer-gfx12-q8-r674/` with `RESOLUTION.md`; record `WORKLOG.md`
+> 261228.008/009, `INVARIANTS.md` r680, `patches/README.md` 261228.008, `CONTRIBUTORS.md` PR #679,
+> `benchmarks/2026-12-28-pr679-rdna4-indexer-q8-decode.md`.
+
 > **ARCHIVED (2026-12-28, r678): PR #678 RDNA3_0 Q4_K `x2_half` floor lowered at 8 columns only -- landed in block `0007`** --
 > contributor PR #678 (`@briansp2020` `register`) was merged into `main` (`6bc88737`) for the formal merged-PR
 > acknowledgement, then folded into existing block `0007` (`mmvq_use_x2_half`, `ggml/src/ggml-cuda/mmvq.cu`) in
