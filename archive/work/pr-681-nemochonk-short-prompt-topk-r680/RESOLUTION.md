@@ -53,5 +53,6 @@ unvalidated here and other-backend performance is out of scope), and the comment
   unexplained / 0 new, hub churn 0, credit 66 handles / 261 rows / 0 debt, numeric 72 rows); gate 91 PASS (43
   checks); canonical `gate-prefill-logits.sh` 0.000000 / 100.000 %; `gate-spec-purity.sh --no-probe` PASS
   (q8_0 `7faa30b876f7`, bf16 `9fde951db8b9`, four axes); coherence `7e6229b260f6` (1 GPU and 3-GPU tensor);
-  `check-gen-docs.sh` OK; `check-shlib-symbols.sh` 16/16; `check-offline-tests.sh` PASS; cross-arch builds and
-  coherence on gfx1100/gfx1151 recorded in `WORKLOG.md` 261228.015.
+  `check-gen-docs.sh` OK; `check-shlib-symbols.sh` 16/16; `check-offline-tests.sh` PASS; cross-arch gfx1100/gfx1151
+  whole-set builds rc 0, coherence 9B/4B anchors, and the NemoChonk short-prefill point on both (0.000000 / 100.000 %
+  vs the sparse-off reference) recorded in `WORKLOG.md` 261228.015.

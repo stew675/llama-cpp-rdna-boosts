@@ -16,6 +16,50 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261228.015 (r683) -- release actions: `v20-96585a55b-r683` tagged/pushed, fork `rdna-boosts` refreshed; cross-arch, offline tests and PR acknowledgement; container publish owed
+
+**Release state.**  Integration commit `56490ced065a88829cb7929d4f77835c4a5fbe05` on `main` tagged annotated
+**`v20-96585a55b-r683`** (tag object `417b2a155ba707fa4ca724ded350d8ff5a2033b2`) and pushed to `origin main` + tag
+(`git ls-remote origin refs/heads/main refs/tags/v20-96585a55b-r683` -> `56490ced` / `417b2a15`).  The tag sits on
+the integration commit; this post-release records commit follows it on `main`.  `release.json` =
+`v20-96585a55b-r683` (base `96585a55b`, base_tree `df62369cce6e7bd3ca402a48988487746f25455c`, tree
+`e9c1bce73f397600894c4fb2f53fe4bd39797a77`, tip `12ec5d1cd`, 20 official + 0300 = 21 default blocks, 0 optional).
+
+**Personal fork.**  `scripts/fork-refresh.sh --push --yes`: strict 21/21 apply at `96585a55b`; applied tree
+`e9c1bce73f397600894c4fb2f53fe4bd39797a77` == `release.json.tree`; applied tip `12ec5d1cd` == `release.json.tip`;
+force-with-lease push to `git@github.com:stew675/llama.cpp.git` `rdna-boosts` (`fc296ae34 -> 12ec5d1cd`, personal
+fork only); `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` confirms
+`12ec5d1cdac316db3a1837138e6a16d0f3b7e725`.  `~/llama.cpp` left on branch `rdna-boosts` at `12ec5d1cd` (tree
+`e9c1bce73f397600894c4fb2f53fe4bd39797a77`).
+
+**Cross-arch / evidence.**  Remote gfx1100 (`fingon`) and gfx1151 (`halo`) fetched `56490ced`, applied the set via
+strict 21/21 `scripts/apply-all.sh` (tree `e9c1bce7`), rebuilt the whole set `UI=0` `all` rc 0, and read the same-seed
+references: gfx1100 9B `116 chars sha=0fcee4c7c9cb`; gfx1151 4B `111 chars sha=7e6229b260f6` and 9B `116 chars
+sha=0fcee4c7c9cb`; 4B absent on fingon.  The NemoChonk short-prefill point was also run on both non-RDNA4 arches
+(GSQ-RCO-IQ3_S, 3584 tokens `-ub 1024`, Q8_0 KV, vs `LLAMA_NEMOCHONK_SPARSE_ATTN=0`, tight 0.0005 / 99.5 %): gfx1100
+`-ncmoe 40 -lme mirror` **0.000000 / 100.000 %** (base PPL 7.0546) and gfx1151 1 GPU **-0.000000 / 100.000 %** (base
+PPL 7.0612), proving the non-RDNA4 default path is the dense top-k mask and matches the reference.  `check-offline-tests.sh`
+PASS on the CPU-only 21-block build (4 environment-exempt); journals/logs clean.  Gate evidence recorded on tree
+`e9c1bce73f397600894c4fb2f53fe4bd39797a77` for `validate-set`, `gate-nemochonk-decode` (43 checks), `gate-prefill-logits`
+(canonical 0.000000 / 100.000 % plus `r683-nemochonk-sparse-short-prefill`), `gate-spec-purity`, `coherence`,
+`cross-arch-coherence`, `cross-arch-nemochonk-short-prefill`, `check-gen-docs`, `check-credit` (66 handles / 261 rows /
+0 debt), `check-shlib-symbols` (16/16) and `check-offline-tests`.
+
+**PR acknowledgement.**  PR #681 merged (`26c75ab0`) and answered with the reproduction, the adaptation (full
+eligibility mirror + `llama_dev_all_rdna4()`), the claim correction (the HIP tile / CDNA / NVIDIA sparse paths also
+read the top-k list when selected; RDNA4-only condition kept conservative), the extended gate 91 arm and the
+validation: https://github.com/stew675/llama-cpp-rdna-boosts/pull/681#issuecomment-8160413691.
+
+**CI.**  GitHub Actions on `56490ced`: `Validate delivery set` (both push and tag runs) and `Release patch set
+v20-96585a55b-r683` all completed successfully; GitHub Release assets published.
+
+**Containers (owed).**  `scripts/build-containers.sh --verify-only` immediately after the tag reported
+`3 missing, 0 stale, 0 module-coverage, 0 unverifiable, 3/6 present` for `v20-96585a55b-r683` (present
+`full-rocm-10.2`, `full-rocm-10.2-96585a55b`, `rocm-10.2`, `latest` at digest `aa5d36d39bfc`; missing
+`full-rocm-10.2-v20-96585a55b-r683`, `rocm-10.2-v20-96585a55b-r683` and module coverage of the release-tagged full
+image).  The off-host `radiance` worker (`scripts/container-watch.sh`) builds and pushes them from the tag; re-run
+`--verify-only` after it reports.
+
 ## 261228.014 (r683, contributor PR #681, register @briansp2020) -- NemoChonk prefill hands the top-k list to FLASH_ATTN_EXT only where a kernel reads it (`0012`); release `v20-96585a55b-r683` prepared
 
 **Submission.**  GitHub PR #681 (`@briansp2020`, `register`) packages `wip/nemochonk-short-prompt-topk-r680`: one
