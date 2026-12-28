@@ -1,0 +1,37 @@
+From a75d4a830fec326854023bc022cbdb4a40c9d28d Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Sun, 27 Dec 2026 21:44:42 -0800
+Subject: [PATCH] ggml-cuda: Q4_K x2_half GEMV from 27M weights on (RDNA3, 7-8
+ tokens)
+
+The size limit was 48M weights, so the 27M-weight attention projections of a 6656-wide model stayed on the older kernel.
+---
+ ggml/src/ggml-cuda/mmvq.cu | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 9ce33e14b1..dee86dcbf2 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -1442,7 +1442,8 @@ static __global__ void mmvq_q8_1_to_x2_half(const block_q8_1 * GGML_CUDA_RESTRIC
+ }
+ 
+ // GGML_CUDA_MMVQ_X2_HALF=0: off, also off with GGML_CUDA_RDNA_FEW_WAVES=0.  5 and 6 tokens and smaller matrices do not earn
+-// back the repacking (~1.6 us per activation).
++// back the repacking (~1.6 us per activation).  7900 XTX at 8 tokens, repacking included: 27M weights 3 to 7 % faster, 26M and
++// less between 1.5 % faster and 4 % slower.
+ static bool mmvq_use_x2_half(const ggml_tensor * src0, const ggml_tensor * src1, const int cc) {
+     static const bool on = [] { const char * e = getenv("GGML_CUDA_MMVQ_X2_HALF"); return e == nullptr || atoi(e) != 0; }();
+     if (!on || src0->type != GGML_TYPE_Q4_K || !GGML_CUDA_CC_IS_RDNA3_0(cc) || !ggml_cuda_rdna3_0_few_waves()) {
+@@ -1454,7 +1455,7 @@ static bool mmvq_use_x2_half(const ggml_tensor * src0, const ggml_tensor * src1,
+         return false;
+     }
+     return src1->ne[1] >= 7 && src1->ne[1] <= 8 && src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+-        mmvq_q4k_wide_shape(ncols, nrows, (int) src1->ne[1]) && mmvq_q4k_wide_large(ncols, nrows) && nrows % 4 == 0 &&
++        mmvq_q4k_wide_shape(ncols, nrows, (int) src1->ne[1]) && ncols * nrows >= 27000000 && nrows % 4 == 0 &&
+         ggml_cuda_rdna3_wave_stall_pad(dim3(nrows/4, 1, 1), dim3(32, 1, 1)) == 0;
+ }
+ 
+-- 
+2.53.0
+
