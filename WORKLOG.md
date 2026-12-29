@@ -16,6 +16,40 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261228.032 (r685) -- release actions: `v20-96585a55b-r685` tagged/pushed, fork `rdna-boosts` refreshed; cross-arch and container publish owed
+
+**Release state.**  Integration commit `14b9329a98863bc63a5ce9082b2d8dc360a5c62d` on `main` tagged annotated
+**`v20-96585a55b-r685`** (tag object `ce251b54282474ec843473506f35682619437c43`) and pushed to `origin main` + tag
+(`git ls-remote origin refs/heads/main refs/tags/v20-96585a55b-r685` -> `14b9329a` / `ce251b54`).  The tag sits on
+the integration commit; this post-release records commit follows it on `main`.  `release.json` =
+`v20-96585a55b-r685` (base `96585a55b`, base_tree `df62369cce6e7bd3ca402a48988487746f25455c`, tree
+`0ac6a157766c866bd56583ba288fa3faea4924d6`, tip `618f3e75a`, 20 official + `0300` = 21 default blocks, 0 optional).
+
+**Personal fork.**  `scripts/fork-refresh.sh --push --yes`: strict 21/21 apply at `96585a55b`; applied tree
+`0ac6a157766c866bd56583ba288fa3faea4924d6` == `release.json.tree`; applied tip `618f3e75a` == `release.json.tip`;
+force-with-lease push to `git@github.com:stew675/llama.cpp.git` `rdna-boosts` (`dc4e2bfc4 -> 618f3e75a`, personal
+fork only); `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` confirms
+`618f3e75a9b645366da839aad44bcf1ddc945c0b`.  `~/llama.cpp` left on branch `rdna-boosts` at `618f3e75a` (tree
+`0ac6a157766c866bd56583ba288fa3faea4924d6`).  Remote `fingon`/`halo` were not touched and remain clean at the
+previous `rdna-boosts` `dc4e2bfc4`; the r685 cross-arch builds/tests are `TODO` #507.
+
+**Validation.**  Final `scripts/validate-set.sh` PASS on the r685 set (strict 21/21 fresh-tarball apply, tree match,
+whitespace OK, closure 17 within ratchet 32, block syntax 73 within 76, rung 0 unexplained / 0 moved / 17 new, hub
+churn 2 code headers, credit 66 handles / 262 rows / 0 debt, numeric register 79 rows);
+`scripts/check-credit.sh` PASS; `scripts/check-rung-file-sets.py` 0 unexplained.  Campaign gate evidence carried on
+the code-identical campaign tree (`WORKLOG.md` 261228.030) as summarised in 261228.031.  Local GPU journal clean; no
+GPU jobs started in this release pass.
+
+**CI.**  `Validate delivery set` on `14b9329a` started as run `52443730270` (`in_progress` at record time); check
+`gh run list` after the post-release commit.
+
+**Containers (owed).**  `scripts/build-containers.sh --verify-only` immediately after the tag reported
+`3 missing, 0 stale, 0 module-coverage, 0 unverifiable, 3/6 present` for `v20-96585a55b-r685` (present
+`full-rocm-10.2`, `full-rocm-10.2-96585a55b`, `rocm-10.2`, `latest` at digest `b901b05ba5ab`; missing
+`full-rocm-10.2-v20-96585a55b-r685`, `rocm-10.2-v20-96585a55b-r685` and module coverage of the release-tagged full
+image).  The off-host `radiance` worker (`scripts/container-watch.sh`) builds and pushes them from the tag; re-run
+`--verify-only` after it reports.
+
 ## 261228.031 (r685) -- `wip/bf16-activation-perf` promoted into existing layer blocks; `v20-96585a55b-r685` prepared (tree `0ac6a157`, derived tip `618f3e75a`); campaign archived, residual TODO #507-#509 filed
 
 **Fold and re-cut.**  The maintainer approved promoting and archiving the campaign and target r685.  The 13 campaign
