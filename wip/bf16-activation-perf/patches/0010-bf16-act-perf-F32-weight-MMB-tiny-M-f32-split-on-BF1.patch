@@ -1,0 +1,117 @@
+From 17febca517b10f466bd040efce801d853b4b3a3c Mon Sep 17 00:00:00 2001
+From: Stew Forster <ci@rdna-boosts.invalid>
+Date: Mon, 28 Dec 2026 19:44:30 -0600
+Subject: [PATCH] bf16-act-perf: F32-weight MMB tiny-M / f32-split on BF16
+ activations
+
+Let the F32-weight MMB dense paths read a BF16 activation directly
+(llm_graph_f32_input_act no longer casts it to F32 on CUDA/HIP):
+mmb_supported_mm admits BF16 src1 with an F32 result for these shapes, the
+f32-split tile widens BF16 loads exactly to float, and the tiny-M kernel
+reuses its XBF16 path with the graph's BF16 tensor.
+
+On Qwen4 Q4_K_M BF16 prefill this replaces the cuBLAS fallback for the F32
+router (ffn_gate_inp M=256 K=2048 T=512, mmb_f32split 5.63 ms vs cuBLAS
+11.31 ms + BF16->F32 cast) and the shared-expert gate (ffn_gate_inp_shexp
+M=1, mmb_tiny_m_f32 0.86 ms vs 1.93 ms F32 / cuBLAS fallback).  Prefill
+profile kernel time 228.95 -> 223.19 ms (F32 224.44 ms); same-build A/B
++1.4% (4024 vs 3968 t/s average, two interleaved rounds).  BF16 greedy
+hashes unchanged (21760620d4ab / 8410e4da2a58 / e0029f8efdf1); F32
+coherence unchanged (7e6229b260f6).
+---
+ ggml/src/ggml-cuda/mmb.cu | 42 ++++++++++++++++++++++++++++-----------
+ 1 file changed, 30 insertions(+), 12 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/mmb.cu b/ggml/src/ggml-cuda/mmb.cu
+index a15d1d76c..86ef128d2 100644
+--- a/ggml/src/ggml-cuda/mmb.cu
++++ b/ggml/src/ggml-cuda/mmb.cu
+@@ -1508,7 +1508,7 @@ static void mmb_tiny_m_launch(const void * W, const float * Xf, const bool xh, f
+ 
+ template <int BM, int BN, int WTM, int WTN, bool TWO>
+ __global__ void __launch_bounds__(MMB_NT, 2)
+-mmb_f32split_kernel(const float * __restrict__ W, const float * __restrict__ X, float * __restrict__ D, const int M, const int K, const int T) {
++mmb_f32split_kernel(const float * __restrict__ W, const void * __restrict__ X, float * __restrict__ D, const int M, const int K, const int T, const bool x_bf16) {
+     constexpr int BKs = 32, LS = BKs + 8, WAVES_M = BM / WTM, TM = WTM / 16, TN = WTN / 16;
+     __shared__ __align__(16) uint16_t Ah[BM * LS], Al[BM * LS], Bh[BN * LS], Bl[BN * LS];
+     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, wm = wave % WAVES_M, wn = wave / WAVES_M;
+@@ -1528,7 +1528,17 @@ mmb_f32split_kernel(const float * __restrict__ W, const float * __restrict__ X,
+             *(uint2 *)(Ah + row * LS + c4) = make_uint2((uint32_t)h[0] | ((uint32_t)h[1] << 16), (uint32_t)h[2] | ((uint32_t)h[3] << 16));
+             *(uint2 *)(Al + row * LS + c4) = make_uint2((uint32_t)l[0] | ((uint32_t)l[1] << 16), (uint32_t)l[2] | ((uint32_t)l[3] << 16)); }
+         for (int idx = tid; idx < B_CH; idx += MMB_NT) { const int row = idx >> 3, c4 = (idx & 7) * 4; const int t = t0 + row;
+-            float4 v = make_float4(0.f,0.f,0.f,0.f); if (t < T) v = *(const float4 *)(X + (size_t) t * K + k0 + c4);
++            float4 v = make_float4(0.f,0.f,0.f,0.f);
++            if (t < T) {
++                const int64_t off = (size_t) t * K + k0 + c4;
++                if (x_bf16) {
++                    const uint2 p = *(const uint2 *) ((const uint16_t *) X + off);
++                    v = make_float4(gm_bf2f((uint16_t) p.x), gm_bf2f((uint16_t) (p.x >> 16)),
++                                    gm_bf2f((uint16_t) p.y), gm_bf2f((uint16_t) (p.y >> 16)));
++                } else {
++                    v = *(const float4 *) ((const float *) X + off);
++                }
++            }
+             uint16_t h[4], l[4]; mmb_split2(v.x,h[0],l[0]); mmb_split2(v.y,h[1],l[1]); mmb_split2(v.z,h[2],l[2]); mmb_split2(v.w,h[3],l[3]);
+             *(uint2 *)(Bh + row * LS + c4) = make_uint2((uint32_t)h[0] | ((uint32_t)h[1] << 16), (uint32_t)h[2] | ((uint32_t)h[3] << 16));
+             *(uint2 *)(Bl + row * LS + c4) = make_uint2((uint32_t)l[0] | ((uint32_t)l[1] << 16), (uint32_t)l[2] | ((uint32_t)l[3] << 16)); }
+@@ -8365,9 +8375,15 @@ bool ggml_cuda_mmb_supported_mm(const ggml_tensor * src0, const ggml_tensor * sr
+     const bool f32w = f32cand && (mmb_tiny_m_f32_ok(K, M) ||
+                        (mmb_f32split() && (mmb_f32split_mode() >= 2 || (M >= mmb_f32split_min_m() && K >= mmb_f32split_min_k()))));
+     if (f32cand && !f32w) return false;   // this F32 shape is better on rocBLAS -- no fusion stand-down either
+-    // BF16 activation/result support is implemented only for the generic quantized dense tile (and
+-    // the GLU path below); F32/BF16-weight paths keep their F32 streams (the wrapper converts).
+-    if (bf16_io && !quant) return false;
++    // BF16 activation/result support: the generic quantized dense tile (and the GLU path below)
++    // reads a BF16 activation directly, and the F32-weight tiny-M / f32-split tiles read a BF16
++    // activation (exact widened to F32) into an F32 result.  Other F32/BF16-weight paths keep their
++    // F32 streams (the wrapper converts).
++    if (bf16_io && !quant) {
++        const bool f32_bf16_src1 = src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_BF16 && dst->type == GGML_TYPE_F32;
++        if (!f32_bf16_src1) return false;
++        if (src1->data != nullptr && ((uintptr_t) src1->data & 7u) != 0u) return false;   // 4 x bf16 loads
++    }
+     if ((f32cand ? K % 32 : K % 64) != 0 || src1->ne[0] != K || dst->ne[0] != M) return false;
+     if ((src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K || src0->type == GGML_TYPE_Q3_K || src0->type == GGML_TYPE_IQ4_XS || src0->type == GGML_TYPE_IQ3_S || src0->type == GGML_TYPE_IQ3_XXS || src0->type == GGML_TYPE_IQ2_S || src0->type == GGML_TYPE_IQ2_XS || src0->type == GGML_TYPE_IQ2_XXS) && K % 256 != 0) return false;   // whole 256-value super-blocks
+     // BF16 dense weights where mmb_bf16_dense() routes them have their own floor (mmb_bf16_min_t); every
+@@ -8524,7 +8540,8 @@ void ggml_cuda_mul_mat_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor *
+             // chain: the mark is on the fully-rooted producer output.
+             const ggml_tensor * x_root = src1;
+             while (x_root->view_src) x_root = x_root->view_src;
+-            const uint16_t * Xh = ggml_cuda_mmb_is_bf16_only(x_root) ? ggml_cuda_mmb_cache_lookup(x_root) : nullptr;
++            const uint16_t * Xh = src1->type == GGML_TYPE_BF16 ? (const uint16_t *) src1->data
++                                : ggml_cuda_mmb_is_bf16_only(x_root) ? ggml_cuda_mmb_cache_lookup(x_root) : nullptr;
+             const float * Xf = Xh ? (const float *) Xh : (const float *) src1->data;
+             mmb_tiny_m_launch<false>(src0->data, Xf, Xh != nullptr, (float *) dst->data, M, K, T, mmb_tiny_m_f32_tt(), stream);
+             return;
+@@ -8535,21 +8552,22 @@ void ggml_cuda_mul_mat_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor *
+         const int gx128 = (M + 127) / 128;
+         const int gy128 = (T + 127) / 128;
+         const int wg128 = gx128 * gy128;
++        const bool x_bf16 = src1->type == GGML_TYPE_BF16;
+         if (wg128 < nsm) {
+             // Small M*T (e.g. Qwen4-35B router M=256, T=512: 128x128 gives only 8 WGs on 64 CUs):
+             // 64x32 tile (4x2 waves, TM=1, TN=1) launches 4x16 = 64 WGs, saturating all CUs with identical F32 math.
+             dim3 grid((M + 63) / 64, (T + 31) / 32);
+-            if (two) mmb_f32split_kernel<64, 32, 16, 16, true ><<<grid, MMB_NT, 0, stream>>>((const float *) src0->data, (const float *) src1->data, (float *) dst->data, M, K, T);
+-            else     mmb_f32split_kernel<64, 32, 16, 16, false><<<grid, MMB_NT, 0, stream>>>((const float *) src0->data, (const float *) src1->data, (float *) dst->data, M, K, T);
++            if (two) mmb_f32split_kernel<64, 32, 16, 16, true ><<<grid, MMB_NT, 0, stream>>>((const float *) src0->data, (const void *) src1->data, (float *) dst->data, M, K, T, x_bf16);
++            else     mmb_f32split_kernel<64, 32, 16, 16, false><<<grid, MMB_NT, 0, stream>>>((const float *) src0->data, (const void *) src1->data, (float *) dst->data, M, K, T, x_bf16);
+         } else if (wg128 < nsm * 2) {
+             // Medium M*T (e.g. M=256, T=2048: 128x128 gives 32 WGs on 64 CUs): 64x64 gives 128 WGs.
+             dim3 grid((M + 63) / 64, (T + 63) / 64);
+-            if (two) mmb_f32split_kernel<64, 64, 16, 32, true ><<<grid, MMB_NT, 0, stream>>>((const float *) src0->data, (const float *) src1->data, (float *) dst->data, M, K, T);
+-            else     mmb_f32split_kernel<64, 64, 16, 32, false><<<grid, MMB_NT, 0, stream>>>((const float *) src0->data, (const float *) src1->data, (float *) dst->data, M, K, T);
++            if (two) mmb_f32split_kernel<64, 64, 16, 32, true ><<<grid, MMB_NT, 0, stream>>>((const float *) src0->data, (const void *) src1->data, (float *) dst->data, M, K, T, x_bf16);
++            else     mmb_f32split_kernel<64, 64, 16, 32, false><<<grid, MMB_NT, 0, stream>>>((const float *) src0->data, (const void *) src1->data, (float *) dst->data, M, K, T, x_bf16);
+         } else {
+             dim3 grid(gx128, gy128);
+-            if (two) mmb_f32split_kernel<128, 128, 32, 64, true ><<<grid, MMB_NT, 0, stream>>>((const float *) src0->data, (const float *) src1->data, (float *) dst->data, M, K, T);
+-            else     mmb_f32split_kernel<128, 128, 32, 64, false><<<grid, MMB_NT, 0, stream>>>((const float *) src0->data, (const float *) src1->data, (float *) dst->data, M, K, T);
++            if (two) mmb_f32split_kernel<128, 128, 32, 64, true ><<<grid, MMB_NT, 0, stream>>>((const float *) src0->data, (const void *) src1->data, (float *) dst->data, M, K, T, x_bf16);
++            else     mmb_f32split_kernel<128, 128, 32, 64, false><<<grid, MMB_NT, 0, stream>>>((const float *) src0->data, (const void *) src1->data, (float *) dst->data, M, K, T, x_bf16);
+         }
+         CUDA_CHECK(cudaGetLastError()); return;
+     }
+-- 
+2.98.0
+

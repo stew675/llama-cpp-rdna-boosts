@@ -633,3 +633,42 @@ Checks / measurements (gfx1201, Qwen4 Q4_K_M):
 Remaining prefill gap (~2 % of F32 in the profile): F32/BF16-weight HC MMB GEMMs decline on BF16 activation and
 fall to cuBLAS (~20 ms vs ~10 ms on F32; `mmb_supported_mm` rejects `bf16_io && !quant`), the GDN BF16 scratch
 conversion (`gdn_cvt_bf16_f32_kernel` 3.56 ms), and `dsv4_hc_pre<bf16>` 6.27 ms vs F32 3.69 ms.
+
+---
+
+## 15. Session checkpoint 2026-12-28, tenth unit (campaign branch `bf16-act-perf` commit `17febca51`)
+
+Backup patch `patches/0010-bf16-act-perf-F32-weight-MMB-tiny-M-f32-split-on-BF1.patch`.
+
+Landed:
+* `mmb.cu`: `ggml_cuda_mmb_supported_mm` admits a BF16 `src1` with an F32 result for the F32-weight paths
+  (`src0->type == F32 && src1->type == BF16 && dst->type == F32`) when the shape is one the `mmb_tiny_m_f32`
+  or `mmb_f32split` predicates claim, with an 8-byte BF16 pointer-alignment check.  `mmb_f32split_kernel`
+  takes `const void * X` and a runtime `x_bf16` flag; its B-tile load widens four BF16 values exactly to
+  float before the existing F16 hi/lo split.  The F32 tiny-M branch passes the graph's BF16 tensor directly
+  through the kernel's existing `XBF16` template path.  Other F32/BF16-weight paths keep their F32-only
+  predicates (wrapper converts).
+
+MMB census/log (`GGML_CUDA_MMB_LOG=1`, BF16 `-p 512 -n 0`): `ffn_gate_inp` (M=256 K=2048 T=512) and
+`ffn_gate_inp_shexp` (M=1 K=2048 T=512) now show `MMB_DENSE` and run `mmb_f32split` and
+`mmb_tiny_m_f32<4,1,true,false>`.
+
+Checks / measurements (gfx1201, Qwen4 Q4_K_M):
+* BF16 greedy hashes unchanged: short 5-token prompt 88 chars `sha=21760620d4ab`; long 9-token prompt 64 chars
+  `sha=8410e4da2a58`; 30-token prompt 105 chars `sha=e0029f8efdf1`.
+* F32 coherence Qwen3.5-4B Q8_0 n24 seed 42 remains `111 chars sha=7e6229b260f6` on 1 GPU (`-sm layer`) and
+  3 GPUs (`0,1,2 -sm tensor`).  GPU fault check clean.
+* Prefill profile (`llama-bench -p 512 -n 0 -r 1 -at bf16`): BF16 total kernel time 228.95 -> **223.19 ms**
+  (F32 224.44 ms).  `mmb_f32split_kernel<64,32,16,16,false>` 5.63 ms/78 replaces cuBLAS
+  `MT64x64x16` 11.31 ms/78; `mmb_tiny_m_f32_kernel<4,1,true,false>` 0.86 ms/78 replaces the F32 shared-gate
+  path (F32 `mmb_tiny_m_f32_kernel<4,1,false,false>` 1.93 ms).
+* Same-build BF16 prefill A/B (`llama-bench -p 512 -n 0 -r 1 -at bf16`, two interleaved rounds): default
+  4053.83 / 3994.58 t/s vs `GGML_CUDA_MMB_F32SPLIT=0 GGML_CUDA_MMB_TINY_M=0` 3957.93 / 3979.63 t/s = avg
+  **+1.4 %** (box jitter high on single runs; profile delta is ~2.5 %).
+* Combined `llama-bench -p 512 -n 32 -r 2 -at f32,bf16`: F32 pp512 4128.06 ± 25.29 / tg32 96.64 ± 1.40 t/s;
+  BF16 pp512 4081.75 ± 78.76 / tg32 96.44 ± 1.55 t/s.  `-p 512 -n 0 -r 2 -at f32,bf16`: F32 4130.97 ± 7.29,
+  BF16 4043.16 ± 0.85 t/s (~98 % of F32 prefill; BF16 profile kernel total is now 1.25 ms below F32).
+
+Remaining items: the GDN BF16 scratch conversion (`gdn_cvt_bf16_f32_kernel` 3.56 ms), the BF16 `hc_gate_mix`
+decline (extra `dsv4_hc_pre` + stock Q8_0 MMQ gate), `dsv4_hc_pre<bf16>` 6.27 ms vs F32 3.69 ms, and then the
+campaign gates (default F32 prefill-logit 0.000000, BF16 KLD/test-backend-ops/MTP/server, cross-arch).

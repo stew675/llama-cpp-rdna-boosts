@@ -16,6 +16,28 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261228.027 (r684, campaign) -- bf16-activation-perf: F32-weight MMB tiny-M/f32-split on BF16 activations (`17febca51`)
+
+Continued the `wip/bf16-activation-perf/` campaign on local `~/llama.cpp` branch `bf16-act-perf` (delivery
+`patches/`, `release.json` and block structure untouched; branch local-only).  Unit 10 extends the F32-weight MMB
+dense paths to read a BF16 activation directly (`llm_graph_f32_input_act` no longer casts it on CUDA/HIP):
+`mmb_supported_mm` admits BF16 `src1` with an F32 result for the `mmb_tiny_m_f32` (`M <= 8`) and `mmb_f32split`
+shapes; the split tile widens BF16 loads exactly to float in its B-tile load, and the tiny-M kernel reuses its
+existing `XBF16` path with the graph's BF16 tensor.  On Qwen4 Q4_K_M BF16 prefill this replaces the cuBLAS
+fallback for the F32 MoE router (`ffn_gate_inp` M=256 K=2048 T=512: `mmb_f32split` 5.63 ms vs cuBLAS 11.31 ms)
+and the shared-expert gate (`ffn_gate_inp_shexp` M=1: `mmb_tiny_m_f32<4,1,true,false>` 0.86 ms vs 1.93 ms F32 /
+cuBLAS fallback).  Prefill profile kernel time 228.95 -> **223.19 ms** (F32 224.44 ms); same-build A/B on
+`llama-bench -p 512 -n 0 -r 1 -at bf16`, two interleaved rounds: default 4053.83 / 3994.58 t/s vs
+`GGML_CUDA_MMB_F32SPLIT=0 GGML_CUDA_MMB_TINY_M=0` 3957.93 / 3979.63 t/s (avg **+1.4 %**).  Combined
+`-p 512 -n 32 -r 2 -at f32,bf16`: F32 pp512 4128.06 ± 25.29 / tg32 96.64 ± 1.40 t/s; BF16 pp512 4081.75 ± 78.76
+/ tg32 96.44 ± 1.55 t/s (`-p 512 -n 0 -r 2 -at f32,bf16`: F32 4130.97 ± 7.29, BF16 4043.16 ± 0.85 t/s, ~98 % of
+F32 prefill; kernel time now slightly below F32).  BF16 greedy hashes unchanged: short 88 chars
+`21760620d4ab`, long 64 chars `8410e4da2a58`, 30-token 105 chars `e0029f8efdf1`.  F32 coherence Qwen3.5-4B Q8_0
+n24 seed 42 remains `111 chars sha=7e6229b260f6` on 1 GPU (`-sm layer`) and 3 GPUs (`-sm tensor`); GPU fault
+check clean.  Backup patch `wip/bf16-activation-perf/patches/0010-bf16-act-perf-F32-weight-MMB-tiny-M-f32-split-on-BF1.patch`
+(tree `42283a880ab7842806264d4a865708dee9d64871`); records in `MEASUREMENTS.md` §15, `README.md`,
+`NEXT-SESSION-PROMPT.md`.
+
 ## 261228.026 (r684, campaign) -- bf16-activation-perf: exact INT8-WMMA routed MoE on BF16 streams (`79f6f5e49`)
 
 Continued the `wip/bf16-activation-perf/` campaign on local `~/llama.cpp` branch `bf16-act-perf` (delivery

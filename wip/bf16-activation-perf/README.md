@@ -234,6 +234,19 @@ the exact/stock/fusion/addmul switches (multi-token prefill hashes are now chain
 hash is unchanged).  F32 coherence `7e6229b260f6` unchanged on 1 GPU and 3-GPU tensor.  Backup patch
 `patches/0009-*.patch`; details in §14 of [`MEASUREMENTS.md`](MEASUREMENTS.md).
 
+### 2.4.6 Campaign-branch progress (2026-12-28, tenth unit, `~/llama.cpp` `17febca51`)
+
+The F32-weight MMB paths (`mmb_f32split` for the MoE router M=256, `mmb_tiny_m_f32` for the shared-expert gate
+M=1) now read a BF16 activation directly instead of falling back to cuBLAS: `mmb_supported_mm` admits
+`src0 F32 / src1 BF16 / dst F32` on those shapes, the split tile widens BF16 B-tile loads exactly to float, and
+the tiny-M kernel reuses its `XBF16` path.  Prefill profile kernel time 228.95 -> **223.19 ms** (F32 224.44 ms);
+`mmb_f32split` 5.63 ms replaces cuBLAS `MT64x64x16` 11.31 ms and `mmb_tiny_m_f32<4,1,true,false>` 0.86 ms
+replaces the F32 path's 1.93 ms.  Same-build BF16 prefill A/B +1.4 % avg (`MMB_F32SPLIT=0 MMB_TINY_M=0` control);
+combined `-p 512 -n 32 -r 2 -at f32,bf16`: F32 pp512 4128.06 / tg32 96.64 t/s, BF16 pp512 4081.75 / tg32
+96.44 t/s (`-p 512 -n 0 -r 2`: F32 4130.97, BF16 4043.16 t/s).  BF16 hashes unchanged (`21760620d4ab` short,
+`8410e4da2a58` long, `e0029f8efdf1` 30-token); F32 coherence `7e6229b260f6` unchanged on 1 GPU and 3-GPU
+tensor.  Backup patch `patches/0010-*.patch`; details in §15 of [`MEASUREMENTS.md`](MEASUREMENTS.md).
+
 ### 2.5 Profile evidence (Qwen4-35B-A3B GSQ-RCO-IQ3_S)
 
 Server on the `runme` recipe (Q8_0 KV, 262144 context, `--spec-type draft-mtp --spec-draft-n-max 2`,
