@@ -2,18 +2,18 @@
 
 You are continuing the `bf16-activation-perf` campaign in `/home/stew675/llama-cpp-rdna-boosts`
 (delivery repo) and `~/llama.cpp` (experimental checkout). Read `AGENTS.md` first, then
-`wip/bf16-activation-perf/README.md` and `wip/bf16-activation-perf/MEASUREMENTS.md` (especially §14-§17).
+`wip/bf16-activation-perf/README.md` and `wip/bf16-activation-perf/MEASUREMENTS.md` (especially §14-§18).
 
 ## State to start from
 
-- Delivery repo: branch `main`; campaign records up to worklog `261228.029`.  Delivery `patches/`,
+- Delivery repo: branch `main`; campaign records up to worklog `261228.030`.  Delivery `patches/`,
   `release.json` and block structure are UNCHANGED; do not edit them without explicit maintainer approval.
-- Experimental code tree: `~/llama.cpp`, local branch `bf16-act-perf`, HEAD **`150312776`**
-  (tree `2922ee438e4b1518f5a35789ad1f150288fc6994`), based on
+- Experimental code tree: `~/llama.cpp`, local branch `bf16-act-perf`, HEAD **`2bd12ba70`**
+  (tree `68f5d36a941e9de31a7c35dd5c8220807ea049e1`), based on
   `dc4e2bfc47e7f04973a671be79248351f90dadfe` (r684).  Branch is local-only and NOT pushed.  Built in
-  `~/llama.cpp/build-rocm` at `150312776`.
+  `~/llama.cpp/build-rocm` at `2bd12ba70`.
 - **Backup patches** (restore if `~/llama.cpp` is missing or needs rebuilding):
-  `wip/bf16-activation-perf/patches/0001-*.patch`..`0012-*.patch`.  Restore with:
+  `wip/bf16-activation-perf/patches/0001-*.patch`..`0013-*.patch`.  Restore with:
   ```bash
   cd ~/llama.cpp && git checkout -b bf16-act-perf dc4e2bfc4 \
     && git am /home/stew675/llama-cpp-rdna-boosts/wip/bf16-activation-perf/patches/0001-*.patch \
@@ -27,9 +27,10 @@ You are continuing the `bf16-activation-perf` campaign in `/home/stew675/llama-c
               /home/stew675/llama-cpp-rdna-boosts/wip/bf16-activation-perf/patches/0009-*.patch \
               /home/stew675/llama-cpp-rdna-boosts/wip/bf16-activation-perf/patches/0010-*.patch \
               /home/stew675/llama-cpp-rdna-boosts/wip/bf16-activation-perf/patches/0011-*.patch \
-              /home/stew675/llama-cpp-rdna-boosts/wip/bf16-activation-perf/patches/0012-*.patch
+              /home/stew675/llama-cpp-rdna-boosts/wip/bf16-activation-perf/patches/0012-*.patch \
+              /home/stew675/llama-cpp-rdna-boosts/wip/bf16-activation-perf/patches/0013-*.patch
   ```
-  Verify the tip tree is `2922ee438e4b1518f5a35789ad1f150288fc6994` before building; do not apply
+  Verify the tip tree is `68f5d36a941e9de31a7c35dd5c8220807ea049e1` before building; do not apply
   these patches to `rdna-boosts` delivery patches or push them until a measured win and maintainer
   approval.
 - Campaign records: `wip/bf16-activation-perf/README.md` and `MEASUREMENTS.md`; update both as you
@@ -37,7 +38,7 @@ You are continuing the `bf16-activation-perf` campaign in `/home/stew675/llama-c
   if the date has turned) at the end of a work unit.  No new `TODO.md` items without asking the
   maintainer first; no delivery block/patches edits without explicit approval.
 
-## Already implemented on `bf16-act-perf` (units 1-12)
+## Already implemented on `bf16-act-perf` (units 1-13)
 
 Units 1-5 (`7a625fefe`, `5a354f4a3`, `337738db3`, `1144b89ab`, `0ae8d9dbd`) are summarised in
 `MEASUREMENTS.md` §6-§10: native BF16 matmul result stores + MMVQ/MMVF fusions (exact MMB helpers
@@ -72,7 +73,7 @@ Units 9-11 are in §14-§16:
   `gdn_cvt_bf16_f32_kernel` (3.56 ms).  16-byte alignment/stride fallback keeps the cvt path;
   `GGML_CUDA_GDN_CHUNKED_BF16_CVT=1` forces it for A/B (hash-identical).
 
-Unit 12 (`150312776`) is in §17:
+Unit 12 `150312776` is in §17:
 - Chain-exact BF16 `hc_gate_mix` fusion: `hyperconn.cu` admits a BF16 `pre` in path (b)
   (`MUL_MAT -> RESHAPE -> DSV4_HC_PRE`); `mmb.cu` adds `mmb_q80_quant_act_bf16_kernel` (exact per-32
   Q8_1 widening of BF16 `lo`, matching stock `quantize_mmq_q8_1` for BF16 `src1`) and an `XN_BF16`
@@ -81,71 +82,70 @@ Unit 12 (`150312776`) is in §17:
   INT8-WMMA path (RDNA3/4); F32 behavior untouched; BF16 hc-gate weights (`wtype 2`) still decline.
   `LLAMA_HC_GATEMIX_BF16=0` restores the unfused BF16 chain for A/B (default on); `-lv 4` census
   adds `bf16_stream=` (`bf16_stream=40, i8_exact=40` Q8_0 gates per pass on Qwen4).
+  Prefill profile net **-1.88 ms** over the two-pass profile (~0.94 ms/pp512 pass); interleaved
+  `llama-bench -p 512 -n 0 -r 2 -at bf16` A/B three rounds avg **+0.85 %**.
 
-## Current measurements (gfx1201, 1x R9700, `150312776`)
+Unit 13 `2bd12ba70` is in §18:
+- Gate fix caught by Phase 2 `test-backend-ops -o MUL_MAT_ID`: `ggml_cuda_mul_mat_id_needs_sync()` now
+  gates its few-row-MMQ and MMF branches on `dst->type == GGML_TYPE_F32` exactly as the dispatch does;
+  an F16/F32 expert table with a BF16 result no longer trips the sort/scatter sync assert.
+  `MUL_MAT_ID` **1805/1805**, `MUL_MAT` **4126/4126**.
 
-Qwen4-35B-A3B Q4_K_M (`llama-bench -p 512 -n 32 -r 2 -at f32,bf16`, model
-`/llm/models/Qwen4/35B-A3B/Q4_K_M/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf`):
+## Current measurements and Phase 2 gate results (gfx1201, 1x R9700, `2bd12ba70`)
 
-| arm | pp512 t/s | tg32 t/s |
-|---|---:|---:|
-| F32 default | 4128.06 ± 25.29 | 96.64 ± 1.40 |
-| BF16 at unit 10 (`17febca51`) | 4081.75 ± 78.76 | 96.44 ± 1.55 |
-| BF16 at unit 11 (`5738cc49a`) | profile 216.42 ms vs F32 224.44 ms | ~parity |
+Qwen4-35B-A3B Q4_K_M `llama-bench -p 512 -n 32 -r 2 -at f32,bf16`:
+F32 pp512 **4155.87 ± 29.22** / tg32 **96.46 ± 1.60** t/s;
+BF16 pp512 **4196.89 ± 11.77** (+1.0 %) / tg32 **97.86 ± 0.86** (+1.45 %) t/s.
+Qwen3.5-4B Q8_0 `-p 512 -n 64 -r 2 -at f32,bf16`:
+F32 pp512 **9111.81 ± 524.47** / tg64 **107.79 ± 0.72**;
+BF16 pp512 **8489.60 ± 207.09** (93.2 %) / tg64 **105.31 ± 0.05** (97.7 %).
 
-At unit 12 the BF16 `hc_gate_mix` fusion removes 80 `dsv4_hc_pre<bf16>`, 80 `mul_mat_q<Q8_0>` gate
-launches and 80 `quantize_mmq_q8_1<bf16>` launches from the two-pass prefill profile, replacing them
-with `hc_gate_mix_i8_kernel<4,1,true>` (5.693 ms) and `mmb_q80_quant_act_bf16_kernel` (0.238 ms): net
-**-1.88 ms** across the two-pass profile (~0.94 ms per pp512 pass).  Same-build interleaved BF16
-prefill A/B (`llama-bench -p 512 -n 0 -r 2 -at bf16`, three rounds): 4162.15 t/s avg default vs
-4127.16 t/s avg with `LLAMA_HC_GATEMIX_BF16=0` = **+0.85 %**.  Remaining BF16-weight (`wtype 2`)
-`hc_ffn_up` gates (39-40 per pass) intentionally stay on their previous cuBLAS/DSV4_HC_PRE path.
+Promotion gates PASS on gfx1201 (details in `MEASUREMENTS.md` §18):
+- default F32 canonical `gate-prefill-logits.sh` **0.000000 / 100.000 %**;
+- BF16 `--candidate-env "LLAMA_ARG_ACT_TYPE=bf16"` **0.000866 / 98.833 %** (limits 0.005 / 98.0;
+  r675 opt-in row 0.000783 / 98.696 %);
+- F32 coherence Qwen3.5-4B Q8_0 n24 seed 42 `111 chars sha=7e6229b260f6` on 1 GPU (`-sm layer`) and
+  3 GPUs (`0,1,2 -sm tensor`);
+- Qwen4 Q4_K_M BF16 greedy hashes: short 88 `21760620d4ab`, long 64 `09983a97bde5` (`8410e4da2a58`
+  under `GGML_CUDA_DISABLE_FUSED_ADDMUL=1`), 600-token multi-chunk 51 `54c4744ca136`, identical
+  across default / `LLAMA_HC_GATEMIX=0` / `LLAMA_HC_GATEMIX_BF16=0`;
+- MTP four-axis on Qwen4 Q4_K_M BF16 + external `mtp-Qwen4-35B-A3B-Q4_0.gguf` (`--spec-draft-n-max 7`,
+  `-n 2000`): `none == draft-mtp` byte-identical on all four axes R/P/C/K
+  (`9f20550520db` / `5d7c8e4f5ae0` / `d76b20260d9b` / `a36b056175c4`), generation >= none on all four;
+  prose `-lv 4` acceptance **0.55495 (707/1274)**, both target and draft log `act_type = bf16`,
+  0 declines;
+- server shape (Q4_K_M + mtp head, `--spec-type draft-mtp --spec-draft-n-max 2`, ctx 8192, q8_0 KV,
+  port 18038): two `resolve_act_type: act_type = bf16` lines, **0 declines**; short prompt decode
+  149.16 t/s acceptance 0.86022, 4001-token prompt-eval 4125.05 t/s, output identical to F32
+  (` Paris. The capital of Germany is Berlin...`, long ` The`);
+- **finding to report / decide**: on that short-prompt server+MTP arm BF16 is prefill -3.6 % and
+  MTP decode **-11.4 %** vs F32 (4125.05 vs 4279.10 t/s; 149.16 vs 168.39 t/s) despite identical
+  acceptance (0.86022) and output.  The original Qwen4 GSQ-RCO-IQ3_S directory is absent in local
+  `/llm/models/Qwen4`; Q4_K_M + external MTP head was used instead.
 
-Checks green on `150312776`:
-- Qwen4 Q4_K_M BF16 greedy hashes: short 88 chars `21760620d4ab`, long 64 chars `09983a97bde5`
-  (`8410e4da2a58` with `GGML_CUDA_DISABLE_FUSED_ADDMUL=1`), 600-token multi-chunk 51 chars
-  `54c4744ca136` — all bit-identical across default, `LLAMA_HC_GATEMIX=0` and
-  `LLAMA_HC_GATEMIX_BF16=0`.  (The BF16 hc_gate_mix fusion only fires at prefill T>=256, so the
-  short/long decode-band prompts are unaffected.)
-- F32 coherence Qwen3.5-4B Q8_0 n24 seed 42: `111 chars sha=7e6229b260f6` on 1 GPU (`-sm layer`)
-  and 3 GPUs (`0,1,2 -sm tensor`).
-- GPU fault check clean (`scripts/check-gpu-faults.sh`).
+## Next task — finish cross-arch and decide with the maintainer
 
-## Next task — Phase 2 campaign promotion gates (report findings, wait for maintainer approval)
-
-The tuning checkpoint (units 1-12) is committed and recorded.  Run the promotion gates below and
-report findings/open questions to the maintainer before any delivery fold.  **Never edit delivery
-`patches/`, `release.json`, block structure or `TODO.md` without explicit approval**, and do not
-push the campaign branch (`~/llama.cpp` is local-only); only the delivery repo's campaign records
-are pushed until approved.
-
-- **Default F32 regression gates**:
-  - coherence Qwen3.5-4B Q8_0 n24 seed 42 `7e6229b260f6` on 1 GPU (`-sm layer`) + 3 GPUs
-    (`0,1,2 -sm tensor`), re-checked;
-  - canonical `scripts/gate-prefill-logits.sh` must stay **0.000000 / 100.000 %**
-    (the default F32 path is bit-identical; record with `scripts/gate-evidence.sh` as usual if this
-    is treated as a delivery gate);
-  - `scripts/validate-set.sh` only if patch artifacts change — they should NOT for campaign code.
-- **BF16 correctness / numeric gates**:
-  - `test-backend-ops -o MUL_MAT` and `-o MUL_MAT_ID` (the BF16-result cases; build the test binary
-    if needed) — expect the full matrix / all passing;
-  - `scripts/gate-prefill-logits.sh --candidate-env "LLAMA_ARG_ACT_TYPE=bf16"` within the existing
-    opt-in limits (`r675` row: mean KLD 0.000783 / same-top-p 98.696 %; limits 0.005 / 98.0 %);
-    record the updated value;
-  - BF16 forced-mode greedy text on Qwen4 (short/long/multi-chunk baseline above, plus
-    `LLAMA_HC_GATEMIX_BF16=0` / `LLAMA_HC_GATEMIX=0` identity checks);
-  - MTP four-axis/acceptance on Qwen4 (same-seed greedy parity across `--spec-type none` and
-    `--spec-type draft-mtp`, draft acceptance non-degenerate, verify widths);
-  - server `runme` shape: target + MTP draft both log `resolve_act_type: act_type = bf16`
-    (0 declines), short + long prompt + decode output parity and timings;
-  - `llama-bench` matrix: Qwen4 Q4_K_M `-p 512 -n 32 -r 2 -at f32,bf16`, `-p 512 -n 0`, and the
-    Qwen3.5-4B Q8_0 control (`-p 512 -n 64 -r 2 -at f32,bf16`); use interleaved repeats and note box
-    jitter.
-- **Cross-arch**: repeat the key correctness + perf arms on `ssh fingon` (gfx1100 / RDNA3) and
-  `ssh halo` (gfx1151 / RDNA3.5) once the gfx1201 results are stable; report any arch-specific
-  decline or difference.
-- **Hygiene**: confirm `scripts/check-gpu-faults.sh` clean, `git status` clean in both repos, and
-  no stray `gpucore.*` files.
+1. **Cross-arch** (owed from this checkpoint; the campaign series applies cleanly to `dc4e2bfc4`
+   and produces tree `68f5d36a941e9de31a7c35dd5c8220807ea049e1` on both hosts, but the cold rebuild
+   was not completed in-session — remote `~/llama.cpp` was restored to `rdna-boosts`, so redo the
+   branch/apply/build safely without leaving the remote checkout dirty):
+   - `ssh fingon` (gfx1100 / RDNA3): Qwen3.5 9B Q8_0 (or Qwen4 GSQ-RCO-IQ3_S, available on fingon)
+     hashes/coherence, BF16 forced-mode arms and `llama-bench -p 512 -n 32 -r 2 -at f32,bf16`;
+   - `ssh halo` (gfx1151 / RDNA3.5): Qwen3.5 4B Q8_0 (available there) and/or Qwen4 GSQ-RCO-IQ3_S
+     hashes/coherence, BF16 arms and `llama-bench`.
+   To build fast, apply 0001-0013 on a branch/worktree with the same absolute path as an existing
+   build dir (ccache keys on the path) or use the remote `~/llama.cpp` `build-rocm` incremental
+   (remember to restore remote `~/llama.cpp` to `rdna-boosts` clean afterwards).  Check
+   `scripts/check-gpu-faults.sh` and `git status` clean in both repos before committing records.
+2. **Report findings to the maintainer and wait for approval** before any delivery fold.  Do not
+   edit delivery `patches/`, `release.json`, block structure or `TODO.md` without explicit approval.
+   Findings to surface: (a) the BF16 server-MTP short-arm decode -11.4 % / prefill -3.6 % vs F32
+   above (plain `llama-bench` is at/above F32); (b) remaining BF16-weight (`wtype 2`) HC gates stay
+   on the cuBLAS/DSV4_HC_PRE path by design; (c) cross-arch results; (d) numeric evidence (F32
+   0.000000 / 100 %, BF16 0.000866 / 98.833 %, op matrices 4126/4126 + 1805/1805).
+3. If approved to fold: ask which existing blocks own the campaign lines (`0000`/`0003`/`0006`/`0007`/
+   `0010`/`0012`/`0013`/`0014` per README §7), update records/environment/diagnostic docs, and run
+   the normal release/re-cut gates; no new block without explicit approval.
 
 ## Practical test hygiene
 
@@ -159,9 +159,10 @@ are pushed until approved.
   `/home/stew675/llama-cpp-rdna-boosts/scripts/extract-generated.py LOG`.
 - Build incrementally in `~/llama.cpp`: `~/bin/build-llama-rocm` or
   `cmake --build build-rocm --target llama-cli llama-bench -j 16`.
-- Model paths: Qwen4 Q4_K_M
-  `/llm/models/Qwen4/35B-A3B/Q4_K_M/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf`;
-  Qwen4 GSQ-RCO-IQ3_S `/llm/models/Qwen4/35B-A3B/GSQ-RCO-IQ3_S/`; Qwen3.5-4B Q8_0
-  `/llm/models/Qwen3.5/4B/Q8_0/Qwen3.5-4B-Q8_0.gguf` quick control.
+- Model paths (local): Qwen4 Q4_K_M
+  `/llm/models/Qwen4/35B-A3B/Q4_K_M/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf` (+
+  `mtp-Qwen4-35B-A3B-Q4_0.gguf`); Qwen3.5-4B Q8_0
+  `/llm/models/Qwen3.5/4B/Q8_0/Qwen3.5-4B-Q8_0.gguf`; Qwen3.8-27B Q8_0
+  `/llm/models/Qwen3.8/27B/Q8_0/Qwen3.8-27B-Q8_0.gguf`.
 - If a GPU fault occurs: check `scripts/check-gpu-faults.sh` / journal and remove stray
   `gpucore.*` files before committing.

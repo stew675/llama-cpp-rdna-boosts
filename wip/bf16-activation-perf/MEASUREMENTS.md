@@ -766,3 +766,66 @@ Remaining known prefill item: BF16-weight (`wtype 2`) HC gates on the `hc_ffn_up
 cuBLAS F32-temp + `dsv4_hc_pre<bf16>` path by design (a BF16-WMMA fused path would not reproduce the unfused
 BF16 chain bit-for-bit, and BF16 hc-gate weights stay opt-in `LLAMA_HC_GATEMIX=2` by policy).  Tuning checkpoint
 reached; next is the Phase 2 campaign promotion gates.
+
+---
+
+## 18. Session checkpoint 2026-12-28, unit 13 + Phase 2 promotion gates (campaign branch `bf16-act-perf` commit `2bd12ba70`)
+
+Backup patch `patches/0013-bf16-act-perf-gate-MUL_MAT_ID-needs_sync-on-the-dispatc.patch`; series 0001-0013
+applies strictly to `dc4e2bfc4` with tree `68f5d36a941e9de31a7c35dd5c8220807ea049e1` (verified by `git am` in a
+temporary worktree).  Delivery `patches/`, `release.json` and block structure untouched.
+
+Landed (gate fix):
+* `mm.cu` `ggml_cuda_mul_mat_id_needs_sync`: the few-row MMQ and MMF predicates are now gated on
+  `dst->type == GGML_TYPE_F32`, exactly as `ggml_cuda_mul_mat_id()` does.  Without this, the BF16-result
+  fallback test cases (e.g. `type_a=f16, type_b=f32, type_dst=bf16, n=32`) skipped both routes in the dispatch
+  but `needs_sync` had already returned false, tripping the sort/scatter assert.  This was caught by the
+  Phase 2 `test-backend-ops -o MUL_MAT_ID` gate (rc 134 before, clean after).
+
+Phase 2 promotion gates run on gfx1201 (1x R9700, campaign branch build `2bd12ba70`):
+* **Op matrices**: `test-backend-ops -b ROCm0 -o MUL_MAT` **4126/4126**; `-o MUL_MAT_ID` **1805/1805**.
+* **Default F32 prefill logits**: canonical `scripts/gate-prefill-logits.sh` (Qwen3.8-27B-Q8_0, base
+  `c0df3ced6`) **0.000000 mean KLD / 100.000 % same-top-p PASS**.
+* **BF16 prefill logits**: `scripts/gate-prefill-logits.sh --candidate-env "LLAMA_ARG_ACT_TYPE=bf16"`
+  **0.000866 mean KLD / 98.833 % same-top-p PASS** (limits 0.005 / 98.0; recorded r675 opt-in row 0.000783 /
+  98.696).
+* **F32 coherence**: Qwen3.5-4B Q8_0 n24 seed 42 remains `111 chars sha=7e6229b260f6` on 1 GPU (`-sm layer`)
+  and 3 GPUs (`0,1,2 -sm tensor`).
+* **BF16 greedy text** (Qwen4 Q4_K_M): short 88 chars `21760620d4ab`, long 64 chars `09983a97bde5`
+  (`8410e4da2a58` with `GGML_CUDA_DISABLE_FUSED_ADDMUL=1`), 600-token multi-chunk 51 chars `54c4744ca136`;
+  identical across default, `LLAMA_HC_GATEMIX=0` and `LLAMA_HC_GATEMIX_BF16=0`.
+* **MTP four-axis** (Qwen4 Q4_K_M BF16 + external `mtp-Qwen4-35B-A3B-Q4_0.gguf`, `--spec-draft-n-max 7`,
+  `-n 2000`, prompts `prompts/{reasoning,prose-rdna-boosts,code-python,recall}.txt`, reasoning on R / off P,C,K):
+  `none` == `draft-mtp` byte-identical on all four axes, and generation >= none on all four:
+
+  | axis | `none` text / t/s | `draft-mtp` text / t/s |
+  |---|---|---|
+  | R (reasoning) | 7564 chars `9f20550520db` / 118.8 | 7564 chars `9f20550520db` / 123.5 |
+  | P (prose) | 2747 chars `5d7c8e4f5ae0` / 142.4 | 2747 chars `5d7c8e4f5ae0` / 147.3 |
+  | C (code-python) | 8824 chars `d76b20260d9b` / 183.6 | 8824 chars `d76b20260d9b` / 189.7 |
+  | K (recall) | 2164 chars `a36b056175c4` / 251.1 | 2164 chars `a36b056175c4` / 251.9 |
+
+  Prose `-lv 4` acceptance **0.55495 (707/1274)** mean len 4.88, acc per pos
+  `(0.857, 0.747, 0.654, 0.555, 0.429, 0.368, 0.275)`; both target and draft contexts log
+  `resolve_act_type: act_type = bf16` (2 lines, 0 declines).
+* **Server shape** (Qwen4 Q4_K_M BF16 + `mtp-Qwen4-35B-A3B-Q4_0.gguf`, `--spec-type draft-mtp
+  --spec-draft-n-max 2`, ctx 8192, q8_0 KV, port 18038): two `resolve_act_type: act_type = bf16` lines,
+  **0 declines**; short prompt (`The capital of France is`, n_predict 128) decode **149.16 t/s**, draft
+  acceptance 0.86022, output ` Paris. The capital of Germany is Berlin...`; 4001-token prompt prompt-eval
+  **4125.05 t/s**, output ` The`.  F32 control on the same server shape reads the **same output strings**,
+  with 4279.10 t/s prompt eval and 168.39 t/s MTP decode (acceptance also 0.86022).  **Finding to report:**
+  on this short-prompt server-MTP arm BF16 prefill is -3.6 % and MTP decode -11.4 % vs F32 despite identical
+  acceptance and identical output; plain `llama-bench` decode is at parity/slightly ahead (below).  Note the
+  original Qwen4 GSQ-RCO-IQ3_S model directory is not present in `/llm/models/Qwen4` on this box, so the
+  server shape was run on Q4_K_M + the external MTP head.
+* **llama-bench matrix**: Qwen4 Q4_K_M `-p 512 -n 32 -r 2 -at f32,bf16`: F32 pp512 **4155.87 ± 29.22**,
+  tg32 **96.46 ± 1.60**; BF16 pp512 **4196.89 ± 11.77** (+1.0 %), tg32 **97.86 ± 0.86** (+1.45 %).
+  Qwen3.5-4B Q8_0 `-p 512 -n 64 -r 2 -at f32,bf16`: F32 pp512 **9111.81 ± 524.47**, tg64 **107.79 ± 0.72**;
+  BF16 pp512 **8489.60 ± 207.09** (93.2 % of F32), tg64 **105.31 ± 0.05** (97.7 %).
+* GPU fault check clean.  Default F32 canonical KLD and BF16 candidate KLD were re-run after the `mm.cu`
+  gate fix (same values).
+* **Cross-arch (owed)**: the campaign series 0001-0013 applies strictly to `dc4e2bfc4` with tree
+  `68f5d36a941e9de31a7c35dd5c8220807ea049e1` on both `fingon` (gfx1100/RDNA3) and `halo`
+  (gfx1151/RDNA3.5), but the remote cold rebuild was still in progress at this checkpoint and was
+  stopped; remote `~/llama.cpp` was restored clean to `rdna-boosts`.  Cross-arch correctness/perf
+  runs remain to be done.

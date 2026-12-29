@@ -1,0 +1,44 @@
+From 2bd12ba70ca2fa9f77dfc7401900088ccbd29188 Mon Sep 17 00:00:00 2001
+From: Stew Forster <ci@rdna-boosts.invalid>
+Date: Mon, 28 Dec 2026 20:14:19 -0600
+Subject: [PATCH] bf16-act-perf: gate MUL_MAT_ID needs_sync on the dispatch's
+ F32-result paths
+
+test-backend-ops -o MUL_MAT_ID aborted on the BF16-result fallback cases:
+ggml_cuda_mul_mat_id_needs_sync() returned false for the two routes that
+ggml_cuda_mul_mat_id() only takes for an F32 result (few-row MMQ and MMF),
+so an F16/F32 expert table with a BF16 result skipped both and reached the
+sort/scatter fallback with the needs_sync assert armed.  Gate both predicates
+on dst->type == GGML_TYPE_F32 exactly as the dispatch does.  MUL_MAT_ID then
+passes 1805/1805 on gfx1201.
+---
+ ggml/src/ggml-cuda/mm.cu | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/mm.cu b/ggml/src/ggml-cuda/mm.cu
+index a53530355..80f35cd3e 100644
+--- a/ggml/src/ggml-cuda/mm.cu
++++ b/ggml/src/ggml-cuda/mm.cu
+@@ -1349,7 +1349,9 @@ bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
+         return false;
+     }
+ 
+-    if (ggml_cuda_should_use_mmq_few(src0, src1, dst->src[2], dst, cc)) {
++    // These two mirror the dispatch's own dst-type gates: only an F32 result takes few-row MMQ and
++    // MMF, so a BF16 result falls through to the sort/scatter sync path and must report needs_sync.
++    if (dst->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmq_few(src0, src1, dst->src[2], dst, cc)) {
+         return false;
+     }
+ 
+@@ -1357,7 +1359,7 @@ bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
+         return false;
+     }
+ 
+-    if (src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/true)) {
++    if (dst->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/true)) {
+         return false;
+     }
+ 
+-- 
+2.98.0
+

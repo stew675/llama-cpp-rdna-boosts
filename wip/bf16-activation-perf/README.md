@@ -275,6 +275,22 @@ BF16 greedy text is bit-identical to the unfused chain (short `21760620d4ab`, lo
 multi-chunk `54c4744ca136`); F32 coherence `7e6229b260f6` unchanged on 1 GPU and 3-GPU tensor; GPU faults clean.
 Backup patch `patches/0012-*.patch`; details in §17 of [`MEASUREMENTS.md`](MEASUREMENTS.md).
 
+### 2.4.9 Campaign-branch progress (2026-12-28, unit 13 + Phase 2 gates, `~/llama.cpp` `2bd12ba70`)
+
+Phase 2 op-matrix gating caught one BF16-result `MUL_MAT_ID` bug: `ggml_cuda_mul_mat_id_needs_sync` did not gate
+its few-row-MMQ and MMF branches on `dst->type == GGML_TYPE_F32` as the dispatch does, so an F16/F32 expert table
+with a BF16 result tripped the sort/scatter assert.  Fixed in `mm.cu` (commit `2bd12ba70`, backup patch
+`patches/0013-*.patch`); `test-backend-ops -o MUL_MAT_ID` is **1805/1805** and `-o MUL_MAT` **4126/4126**.
+Promotion gates on gfx1201: default F32 canonical prefill-logit **0.000000 / 100.000 %**; BF16 candidate
+**0.000866 / 98.833 %** (limits 0.005 / 98.0); F32 coherence `7e6229b260f6` unchanged; BF16 greedy hashes
+`21760620d4ab` / `09983a97bde5` / `54c4744ca136` identical across the unfused switches; MTP four-axis on
+Qwen4 Q4_K_M BF16 `none == draft-mtp` byte-identical on all four axes (generation >= none), prose acceptance
+0.55495, target+draft `act_type = bf16` 0 declines; server shape target+draft bf16, 0 declines, output parity
+with F32 (finding: BF16 server MTP decode 149.16 vs F32 168.39 t/s on the short arm, prefill 4125 vs 4279 t/s;
+plain `llama-bench` Qwen4 BF16 is pp512 4196.89 / tg32 97.86 vs F32 4155.87 / 96.46).  Cross-arch
+(gfx1100/gfx1151) builds apply cleanly but the remote rebuild/test remains owed.  Details in §18 of
+[`MEASUREMENTS.md`](MEASUREMENTS.md).
+
 ### 2.5 Profile evidence (Qwen4-35B-A3B GSQ-RCO-IQ3_S)
 
 Server on the `runme` recipe (Q8_0 KV, 262144 context, `--spec-type draft-mtp --spec-draft-n-max 2`,
