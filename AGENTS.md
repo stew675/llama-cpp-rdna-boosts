@@ -681,6 +681,20 @@ regenerate from a canonical fork rebuilt at `release.json.base` via `scripts/app
 `scripts/make-release.sh` (refreshes `release.json`; the `.tip` is the value `scripts/fork-refresh.sh`
 prints after a re-cut) and re-verify with `scripts/validate-set.sh`.
 
+**Folding a campaign/amendment into existing blocks is a DIFFERENT operation from a re-cut (r685 lesson).**
+Use `scripts/fold-into-blocks.py` to fold a campaign/review tip into the previous release's block chain: it
+keeps every old rung tree and all untouched rung ownership byte-for-byte, replaces only the changed files at
+their owning block (default: the LAST old block that touches the file; `--owner PATH=NNNN` for a file no old
+block touches or to defer a consumer past a later symbol introduction), and refuses an owner earlier than the
+last old block that touches a file.  Do **not** use `scripts/recut-chain.py` for this: it re-derives ownership
+for the whole chain and its repair passes are not idempotent on an already-recuted chain -- at r685 it
+redistributed untouched files and read 104 unbalanced / 44 closure, while the last-touch fold gave the same
+tree with r684's 73 / 17 in seconds.  `--fix-whitespace` strips trailing spaces/tabs on folded lines; then run
+`check-patch-whitespace.sh`, `check-block-syntax.py`, `check-block-closure.py`,
+`check-rung-file-sets.py` (a preserving fold should read 0 unexplained / 0 moved and need no
+`FILE-SET-RETIREMENTS.tsv` churn rows) and `validate-set.sh`.  Use `recut-chain.py` only for a re-base or
+restructure where the chain's rung ownership itself must be re-derived.
+
 **A re-cut is when the file-set reconciliation earns its keep** (`scripts/check-rung-file-sets.py`, gate 38):
 it compares every block against the block it replaces and fails on a file/`#define`/env var/option/block the
 previous release carried and this one does not.  Run it per rung *while* porting (`--rung NNNN --new-chain

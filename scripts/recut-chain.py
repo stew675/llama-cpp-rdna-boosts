@@ -56,6 +56,15 @@ USAGE
                            exactly, which is how the reader checks the model itself)
 
 COST: ~2-4 min on the delivery set (one blame per file, 20 diff reads, one tree write per rung).
+
+WHEN NOT TO USE THIS (r685 lesson)
+    This tool re-derives ownership for the WHOLE chain and runs global repair passes; it is NOT idempotent on an
+    already-recuted chain.  Folding a campaign/amendment into an existing release chain with it can redistribute
+    ownership in UNTOUCHED files and grow the syntax/closure ratchets (r685: 104 unbalanced / 44 closure against
+    r684's 73 / 17, while the correct fold gave 73 / 17).  For an incremental fold into existing blocks use
+    `scripts/fold-into-blocks.py`: it preserves every old rung tree and untouched ownership, and moves only the
+    changed files to their owning block.  Reserve recut-chain.py for a re-base/restructure where the old rung
+    ownership really must be re-derived.
 """
 import argparse
 import collections
@@ -506,6 +515,9 @@ def main():
             raise SystemExit(f"error: --out-repo {out} does not carry the base commit {base_sha}; clone the fork "
                              f"there (or fetch it) first")
 
+    print("note: recut-chain.py re-derives ownership for the WHOLE chain and runs global repair passes "
+          "(not idempotent on an already-recuted chain).  To fold an amendment/campaign into an existing block "
+          "chain preserving ownership, use scripts/fold-into-blocks.py instead.", flush=True)
     chain = [l.split(" ", 1) for l in git(a.repo, "log", "--first-parent", "--reverse", "--format=%H %s",
                                           f"{base_sha}..{tip_sha}").strip().split("\n") if l]
     all_ids = [re.match(r'rdna-boosts: block (\d{4}):', subj).group(1) for _, subj in chain
