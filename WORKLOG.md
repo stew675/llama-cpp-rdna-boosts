@@ -16,6 +16,35 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261228.029 (r684, campaign) -- bf16-activation-perf: chain-exact BF16 hc_gate_mix fusion (`150312776`)
+
+Continued the `wip/bf16-activation-perf/` campaign on local `~/llama.cpp` branch `bf16-act-perf` (delivery
+`patches/`, `release.json` and block structure untouched; branch local-only).  Unit 12 extends the qwen4exp HC
+gate `MUL_MAT -> DSV4_HC_PRE` fusion to the BF16 activation stream: `hyperconn.cu` admits a BF16 `pre` in path
+(b) with matching types; `mmb.cu` adds `mmb_q80_quant_act_bf16_kernel` (exact per-32 Q8_1 quantization widening
+BF16 exactly to F32, matching stock `quantize_mmq_q8_1` for BF16 src1) and an `XN_BF16` branch in
+`hc_gate_mix_i8_kernel` that rounds the gate accumulator to BF16 before sigmoid, reads BF16 `xn` directly,
+replays `dsv4_hc_pre<bf16>`'s non-FMA per-stream mul/add and scale, and stores BF16.  The BF16 stream is admitted
+only on the exact IQ4_NL/Q8_0 INT8-WMMA path (RDNA3/4, non-capturing, aligned); BF16 hc-gate weights (wtype 2)
+still decline and F32 behavior is unchanged.  `LLAMA_HC_GATEMIX_BF16=0` restores the unfused BF16 chain for A/B
+(default on); the `-lv 4` census adds `bf16_stream=` (`hc_gate_mix: ... calls=40 (bf16_stream=40, i8_exact=40)`
+on a 600-token prompt, 40 Q8_0 gates per pass; the 39-40 BF16-weight ffn gates stay on their previous path).
+Prefill profile (Qwen4 Q4_K_M BF16, `llama-bench -p 512 -n 0 -r 1 -at bf16` under rocprofv3; two passes):
+removed 80 `dsv4_hc_pre<bf16>` (6.582 -> 3.123 ms / 158 -> 78), 80 `mul_mat_q<Q8_0,128,false>` gate launches
+(T=512 group 100 -> 20, 7.030 -> 3.655 ms) and 80 `quantize_mmq_q8_1<bf16>` launches (grid_y=1 group 158 -> 78,
+1.936 -> 0.957 ms), added `hc_gate_mix_i8_kernel<4,1,true>` 80 / 5.693 ms and `mmb_q80_quant_act_bf16_kernel`
+80 / 0.238 ms, net **-1.88 ms** across the two-pass profile (~0.94 ms per pp512 pass); total launches
+5357 -> 5277.  Same-build BF16 prefill A/B (`llama-bench -p 512 -n 0 -r 2 -at bf16`, three interleaved rounds):
+default 4168.38 / 4161.09 / 4156.97 t/s (avg 4162.15) vs `LLAMA_HC_GATEMIX_BF16=0` 4127.98 / 4111.41 / 4142.10
+t/s (avg 4127.16) = avg **+0.85 %**.  BF16 greedy text is bit-identical to the unfused BF16 chain: short 88
+chars `21760620d4ab`, long 64 chars `09983a97bde5` (`8410e4da2a58` with `GGML_CUDA_DISABLE_FUSED_ADDMUL=1`), and
+a 600-token multi-chunk prompt 51 chars `54c4744ca136` — identical across default, `LLAMA_HC_GATEMIX=0` and
+`LLAMA_HC_GATEMIX_BF16=0`.  F32 coherence Qwen3.5-4B Q8_0 n24 seed 42 remains `111 chars sha=7e6229b260f6` on
+1 GPU (`-sm layer`) and 3 GPUs (`0,1,2 -sm tensor`); GPU fault check clean.  Backup patch
+`wip/bf16-activation-perf/patches/0012-bf16-act-perf-chain-exact-BF16-hc_gate_mix-fusion.patch` (series 0001-0012
+applies strictly to `dc4e2bfc4`, tree `2922ee438e4b1518f5a35789ad1f150288fc6994`); records in `MEASUREMENTS.md`
+§17, `README.md`, `NEXT-SESSION-PROMPT.md`.
+
 ## 261228.028 (r684, campaign) -- bf16-activation-perf: BF16 GDN q/k/v read directly in chunked kernels (`5738cc49a`)
 
 Continued the `wip/bf16-activation-perf/` campaign on local `~/llama.cpp` branch `bf16-act-perf` (delivery

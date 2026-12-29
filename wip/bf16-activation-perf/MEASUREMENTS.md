@@ -702,3 +702,67 @@ Checks / measurements (gfx1201, Qwen4 Q4_K_M):
 
 Remaining optional item: BF16 `hc_gate_mix` decline (extra `dsv4_hc_pre` ~2.6 ms and stock Q8_0 MMQ gate),
 then the campaign gates.
+
+---
+
+## 17. Session checkpoint 2026-12-28, twelfth unit (campaign branch `bf16-act-perf` commit `150312776`)
+
+Backup patch `patches/0012-bf16-act-perf-chain-exact-BF16-hc_gate_mix-fusion.patch`; the series 0001-0012
+applies strictly to `dc4e2bfc4` with tree `2922ee438e4b1518f5a35789ad1f150288fc6994` (verified by `git am` in a
+temporary worktree).  Delivery `patches/`, `release.json` and block structure untouched.
+
+Landed:
+* `hyperconn.cu` `ggml_cuda_hc_gate_mix_try_fuse`: path (b) (`MUL_MAT -> RESHAPE(view) -> GGML_OP_DSV4_HC_PRE`)
+  now accepts a BF16 `pre` as well as F32, requiring the gate node, `lo`, `pre` and `pre->src[0]` to share the
+  type.  Path (a) (the closed unfused chain matcher) is F32-only (its matcher requires F32 tensors), so it is
+  unchanged.
+* `mmb.cu`:
+  - `mmb_q80_quant_act_bf16_kernel`: BF16-source form of the exact MMQ D4 per-32 quantizer; each BF16 value is
+    widened exactly to F32 (same as `quantize_load4`), then the identical per-32 rule/scale layout as stock
+    `quantize_mmq_q8_1` for a BF16 `src1` (80 launches on Qwen4 prefill, 0.24 ms).  Requires an 8-byte aligned
+    `lo` pointer.
+  - `hc_gate_mix_i8_kernel<HC, WTYPE, XN_BF16>`: new `XN_BF16` template branch reads BF16 `xn` directly, rounds
+    the gate accumulator to BF16 before sigmoid (`mmb_f2bf`), replays `dsv4_hc_pre<bf16>`'s non-FMA per-stream
+    `gm_mul_rn`/`gm_add_rn` chain and the `scale` multiply, and writes the BF16 destination.  The F32 branch is
+    textually unchanged.
+  - `ggml_cuda_hc_gate_mix`: admits the BF16 stream only on the exact IQ4_NL/Q8_0 INT8-WMMA path on RDNA3/4
+    (`lo`/`xn`/`dst` all BF16, `wtype <= 1`, `lo` 8-byte aligned, non-capturing); BF16 hc-gate weights (wtype 2)
+    still decline and keep their existing fallback.  `LLAMA_HC_GATEMIX_BF16=0` disables the BF16 admission for
+    A/B (default on).  Census gains `bf16_stream=`.
+* `F32` behavior is unchanged (`rdna4_exact`/`rdna3_exact`/`gen_opt_in` and the non-i8 paths untouched).
+
+Census (`-lv 4`, 600-token prompt, Qwen4 Q4_K_M BF16):
+`hc_gate_mix: dev=0 mode=1 calls=40 (bf16_xn=0, bf16_stream=40, f32_xn_2d=0, f32_xn_3d=0, i8_exact=40) wtype=(iq4_nl=0, q8_0=40, bf16=0)`.
+Per pass 40 `hc_attn_up` Q8_0 gates fuse (`path=i8_exact`); the 39-40 `hc_ffn_up` BF16-weight gates reject as
+wtype 2 and stay on their previous cuBLAS/DSV4_HC_PRE path.
+
+Checks (gfx1201, 1x R9700, Qwen4 Q4_K_M BF16, same flags as §16):
+* Greedy text is bit-identical to the unfused BF16 chain: short prompt 88 chars `sha=21760620d4ab`; long prompt
+  64 chars `sha=09983a97bde5` (and `8410e4da2a58` with `GGML_CUDA_DISABLE_FUSED_ADDMUL=1`); a 600-token
+  multi-chunk prompt 51 chars `sha=54c4744ca136` — all identical across default, `LLAMA_HC_GATEMIX=0` (unfused)
+  and `LLAMA_HC_GATEMIX_BF16=0`.
+* F32 coherence Qwen3.5-4B Q8_0 n24 seed 42 remains `111 chars sha=7e6229b260f6` on 1 GPU (`-sm layer`) and
+  3 GPUs (`0,1,2 -sm tensor`).  GPU fault check clean.
+
+Profile (`llama-bench -p 512 -n 0 -r 1 -at bf16` under `rocprofv3 --kernel-trace`; profile run includes two
+passes, total launch count 5357 -> 5277):
+
+| family | unit 11 (`5738cc49a`) | unit 12 (`150312776`) |
+|---|---:|---:|
+| `dsv4_hc_pre<true,bf16,...>` | 158 / 6.582 ms | 78 / 3.123 ms |
+| `mul_mat_q<Q8_0,128,false>` gate group (T=512 grid) | 100 / 7.030 ms | 20 / 3.655 ms |
+| `quantize_mmq_q8_1<bf16>` gate group (grid_y=1) | 158 / 1.936 ms | 78 / 0.957 ms |
+| `hc_gate_mix_i8_kernel<4,1,true>` | — | 80 / 5.693 ms |
+| `mmb_q80_quant_act_bf16_kernel` | — | 80 / 0.238 ms |
+
+Net per-family change: 7.813 ms removed vs 5.931 ms added = **-1.88 ms across the two-pass profile** (~0.94 ms
+per pp512 pass; total kernel time itself is dominated by run-to-run jitter, 219.05 -> 222.67 ms).
+
+Same-build BF16 prefill A/B (`llama-bench -p 512 -n 0 -r 2 -at bf16`, three interleaved rounds):
+default `4168.38 / 4161.09 / 4156.97` t/s (avg 4162.15) vs `LLAMA_HC_GATEMIX_BF16=0`
+`4127.98 / 4111.41 / 4142.10` t/s (avg 4127.16) = **avg +0.85 %**.
+
+Remaining known prefill item: BF16-weight (`wtype 2`) HC gates on the `hc_ffn_up` side stay on their existing
+cuBLAS F32-temp + `dsv4_hc_pre<bf16>` path by design (a BF16-WMMA fused path would not reproduce the unfused
+BF16 chain bit-for-bit, and BF16 hc-gate weights stay opt-in `LLAMA_HC_GATEMIX=2` by policy).  Tuning checkpoint
+reached; next is the Phase 2 campaign promotion gates.

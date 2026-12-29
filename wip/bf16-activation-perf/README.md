@@ -259,6 +259,22 @@ avg **+1.3%**.  BF16 hashes unchanged (`21760620d4ab` short / `8410e4da2a58` lon
 `7e6229b260f6` unchanged.  Backup patch `patches/0011-*.patch`; details in §16 of
 [`MEASUREMENTS.md`](MEASUREMENTS.md).
 
+### 2.4.8 Campaign-branch progress (2026-12-28, twelfth unit, `~/llama.cpp` `150312776`)
+
+The qwen4exp HC gate MUL_MAT -> DSV4_HC_PRE fusion now serves the BF16 activation stream on the exact
+IQ4_NL/Q8_0 INT8-WMMA path (RDNA3/4): `hyperconn.cu` admits a BF16 `pre` in path (b), `mmb.cu` adds a
+BF16-source exact per-32 Q8_1 quantizer (`mmb_q80_quant_act_bf16_kernel`, exact widening matching
+`quantize_mmq_q8_1`), and `hc_gate_mix_i8_kernel<4,WTYPE,XN_BF16>` rounds the gate accumulator to BF16 before
+sigmoid, reads BF16 `xn` directly and replays `dsv4_hc_pre<bf16>`'s non-FMA mul/add/scale chain before the BF16
+store.  `LLAMA_HC_GATEMIX_BF16=0` restores the unfused BF16 chain for A/B; F32 behavior is unchanged and BF16
+hc-gate weights (`wtype 2`) still decline.  Census shows `bf16_stream=40` Q8_0 gates per pass; the profile
+removes the 80 Q8_0 gate MMQ launches, 80 `quantize_mmq_q8_1` launches and 80 of the 158 `dsv4_hc_pre<bf16>`
+launches (net **-1.88 ms** over the two-pass profile, ~0.94 ms per pp512 pass), and same-build interleaved
+`llama-bench -p 512 -n 0 -r 2 -at bf16` A/B over three rounds reads **+0.85 %** (4162.15 vs 4127.16 t/s avg).
+BF16 greedy text is bit-identical to the unfused chain (short `21760620d4ab`, long `09983a97bde5`, 600-token
+multi-chunk `54c4744ca136`); F32 coherence `7e6229b260f6` unchanged on 1 GPU and 3-GPU tensor; GPU faults clean.
+Backup patch `patches/0012-*.patch`; details in §17 of [`MEASUREMENTS.md`](MEASUREMENTS.md).
+
 ### 2.5 Profile evidence (Qwen4-35B-A3B GSQ-RCO-IQ3_S)
 
 Server on the `runme` recipe (Q8_0 KV, 262144 context, `--spec-type draft-mtp --spec-draft-n-max 2`,
