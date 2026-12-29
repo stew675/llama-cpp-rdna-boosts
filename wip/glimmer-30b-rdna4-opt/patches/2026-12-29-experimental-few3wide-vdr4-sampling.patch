@@ -1,0 +1,347 @@
+diff --git a/common/sampling.cpp b/common/sampling.cpp
+index 706eed52f..edce802b6 100644
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -730,6 +730,21 @@ struct common_sampler * common_sampler_init(
+ 
+         bool use_adaptive_p = false; // see below
+ 
++        // Pure greedy fast path: when sampling is strictly greedy and no penalties/DRY/XTC/infill modify logits,
++        // top-k / top-p / min-p / typical-p / temp cannot change the argmax; skip them so GPU backend sampling
++        // executes a single ARGMAX per output instead of hundreds of sort/softmax/cumsum nodes.
++        const bool pure_greedy = params.n_probs == 0 && !params.samplers.empty() &&
++            ((params.samplers.back() == COMMON_SAMPLER_TYPE_TEMPERATURE && params.temp == 0.0f && params.dynatemp_range == 0.0f) ||
++             (params.samplers.back() == COMMON_SAMPLER_TYPE_TOP_K && params.top_k == 1)) &&
++            params.penalty_repeat == 1.0f && params.penalty_freq == 0.0f && params.penalty_present == 0.0f &&
++            params.dry_multiplier == 0.0f && params.xtc_probability == 0.0f &&
++            std::none_of(params.samplers.begin(), params.samplers.end(), [](common_sampler_type t) {
++                return t == COMMON_SAMPLER_TYPE_ADAPTIVE_P || t == COMMON_SAMPLER_TYPE_INFILL;
++            });
++
++        if (pure_greedy) {
++            samplers.push_back(llama_sampler_init_greedy());
++        } else {
+         for (const auto & cnstr : params.samplers) {
+             switch (cnstr) {
+                 case COMMON_SAMPLER_TYPE_DRY:
+@@ -791,6 +806,7 @@ struct common_sampler * common_sampler_init(
+                  (params.samplers.back() == COMMON_SAMPLER_TYPE_TOP_K && params.top_k == 1));
+             samplers.push_back(greedy ? llama_sampler_init_greedy() : llama_sampler_init_dist(params.seed));
+         }
++        }
+     } else if (params.mirostat == 1) {
+         samplers.push_back(llama_sampler_init_temp(params.temp));
+         samplers.push_back(llama_sampler_init_mirostat(llama_vocab_n_tokens(vocab), params.seed, params.mirostat_tau, params.mirostat_eta, 100));
+@@ -1065,18 +1081,6 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
+     auto & chain = gsmpl->chain;
+     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
+ 
+-    {
+-        // S2/upstream union: the delivery exact top-k fast path runs only where the chain is the
+-        // first thing to touch the logits; upstream's candidate path also requires the top-k to
+-        // be the first candidate-changing sampler (`k_first`).  Reasoning-budget forcing and a
+-        // grammar applied first change logits, so both paths stand down there.
+-        const bool reasoning_ok = !gsmpl->rbudget ||
+-            common_reasoning_budget_get_state(gsmpl->rbudget) != REASONING_BUDGET_FORCING;
+-        const bool grammar_ok = !(grammar_first && grammar_should_apply(gsmpl));
+-        const bool allow_fast = grammar_ok && reasoning_ok;
+-        gsmpl->set_logits(ctx, idx, allow_fast, allow_fast ? gsmpl->k_first : 0);
+-    }
+-
+     // Check if a backend sampler has already sampled a token in which case we
+     // return that token id directly.
+     {
+@@ -1088,6 +1092,15 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
+             GGML_ASSERT(!gsmpl->grmr    && "using grammar in combination with backend sampling is not supported");
+             GGML_ASSERT(!gsmpl->rbudget && "using reasoning budget in combination with backend sampling is not supported");
+ 
++            if (llama_get_sampled_probs_ith(ctx, idx) == nullptr &&
++                llama_get_sampled_logits_ith(ctx, idx) == nullptr) {
++                gsmpl->cur.assign(1, llama_token_data{ id, 0.0f, 1.0f });
++                cur_p = { gsmpl->cur.data(), 1, 0, true };
++                return id;
++            }
++
++            gsmpl->set_logits(ctx, idx, false, 0);
++
+             for (size_t i = 0; i < cur_p.size; ++i) {
+                 if (cur_p.data[i].id == id) {
+                     cur_p.selected = i;
+@@ -1099,6 +1112,18 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
+         }
+     }
+ 
++    {
++        // S2/upstream union: the delivery exact top-k fast path runs only where the chain is the
++        // first thing to touch the logits; upstream's candidate path also requires the top-k to
++        // be the first candidate-changing sampler (`k_first`).  Reasoning-budget forcing and a
++        // grammar applied first change logits, so both paths stand down there.
++        const bool reasoning_ok = !gsmpl->rbudget ||
++            common_reasoning_budget_get_state(gsmpl->rbudget) != REASONING_BUDGET_FORCING;
++        const bool grammar_ok = !(grammar_first && grammar_should_apply(gsmpl));
++        const bool allow_fast = grammar_ok && reasoning_ok;
++        gsmpl->set_logits(ctx, idx, allow_fast, allow_fast ? gsmpl->k_first : 0);
++    }
++
+     // apply reasoning budget first
+     llama_sampler_apply(rbudget, &cur_p);
+ 
+diff --git a/ggml/src/ggml-cuda/mmq-few.cu b/ggml/src/ggml-cuda/mmq-few.cu
+index dd7fb9f7d..636b09872 100644
+--- a/ggml/src/ggml-cuda/mmq-few.cu
++++ b/ggml/src/ggml-cuda/mmq-few.cu
+@@ -1104,35 +1104,64 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot_q45_K(const char * x
+ 
+     float sum_d[8] = {0.0f};
+     float sum_m[8] = {0.0f};
+-    const int i0 = (4 - MMQ_FEW_WMMA_NE)*(threadIdx.x / 16);
+-#pragma unroll
+-    for (int j = 0; j < 4; ++j) {
+-        int qs[8];
++    if constexpr (MMQ_FEW_WMMA_NE == 2 && type == GGML_TYPE_Q4_K) {
++        // RDNA4: half-warp h only needs 4 of the 8 ints per 32-byte qs chunk (2x fewer loads & unpack ops).
++        const int h = threadIdx.x / 16;
+ #pragma unroll
+-        for (int i = 0; i < 8; ++i) {
+-            qs[i] = get_int_b4(bx->qs + 32*j, i);
++        for (int j = 0; j < 4; ++j) {
++            const int2 qlo = *(const int2 *) (bx->qs + 32*j + 8*h);
++            const int2 qhi = *(const int2 *) (bx->qs + 32*j + 16 + 8*h);
++#pragma unroll
++            for (int sub = 0; sub < 2; ++sub) {
++                const int s  = 2*j + sub;
++                const int sh = 4*sub;
++                int b0[2] = { (qlo.x >> sh) & 0x0F0F0F0F, (qlo.y >> sh) & 0x0F0F0F0F };
++                int b1[2] = { (qhi.x >> sh) & 0x0F0F0F0F, (qhi.y >> sh) & 0x0F0F0F0F };
++                const int   ls = (sc[s/4] >> (8*(s % 4))) & 0xFF;
++                const float m  = (mn[s/4] >> (8*(s % 4))) & 0xFF;
++
++                const mmq_few_wmma_y yf = mmq_few_wmma_load_y<half>(y, s);
++                mmq_few_tile_c C;
++                mmq_few_wmma(C, yf.qs[0], b0);
++                mmq_few_wmma(C, yf.qs[1], b1);
++#pragma unroll
++                for (int v = 0; v < mmq_few_wmma_nv<half>(); ++v) {
++                    sum_d[v] += mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_DS4>(yf, v) * float(ggml_cuda_mul_small(C.x[v], ls));
++                    sum_m[v] += m * mmq_few_wmma_get_sum(yf, v);
++                }
++            }
+         }
++    } else {
++        const int i0 = (4 - MMQ_FEW_WMMA_NE)*(threadIdx.x / 16);
+ #pragma unroll
+-        for (int s = 2*j; s < 2*j + 2; ++s) {
+-            int b[8];
++        for (int j = 0; j < 4; ++j) {
++            int qs[8];
+ #pragma unroll
+             for (int i = 0; i < 8; ++i) {
+-                b[i] = (qs[i] >> (4*(s % 2))) & 0x0F0F0F0F;
+-                if constexpr (type == GGML_TYPE_Q5_K) {
+-                    b[i] |= ((qh[i] >> s) & 0x01010101) << 4;
+-                }
++                qs[i] = get_int_b4(bx->qs + 32*j, i);
+             }
+-            const int   ls = (sc[s/4] >> (8*(s % 4))) & 0xFF;
+-            const float m  = (mn[s/4] >> (8*(s % 4))) & 0xFF;
++#pragma unroll
++            for (int s = 2*j; s < 2*j + 2; ++s) {
++                int b[8];
++#pragma unroll
++                for (int i = 0; i < 8; ++i) {
++                    b[i] = (qs[i] >> (4*(s % 2))) & 0x0F0F0F0F;
++                    if constexpr (type == GGML_TYPE_Q5_K) {
++                        b[i] |= ((qh[i] >> s) & 0x01010101) << 4;
++                    }
++                }
++                const int   ls = (sc[s/4] >> (8*(s % 4))) & 0xFF;
++                const float m  = (mn[s/4] >> (8*(s % 4))) & 0xFF;
+ 
+-            const mmq_few_wmma_y yf = mmq_few_wmma_load_y<half>(y, s);
+-            mmq_few_tile_c C;
+-            mmq_few_wmma(C, yf.qs[0], b + i0 + 0);
+-            mmq_few_wmma(C, yf.qs[1], b + i0 + 4);
++                const mmq_few_wmma_y yf = mmq_few_wmma_load_y<half>(y, s);
++                mmq_few_tile_c C;
++                mmq_few_wmma(C, yf.qs[0], b + i0 + 0);
++                mmq_few_wmma(C, yf.qs[1], b + i0 + 4);
+ #pragma unroll
+-            for (int v = 0; v < mmq_few_wmma_nv<half>(); ++v) {
+-                sum_d[v] += mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_DS4>(yf, v) * float(ggml_cuda_mul_small(C.x[v], ls));
+-                sum_m[v] += m * mmq_few_wmma_get_sum(yf, v);
++                for (int v = 0; v < mmq_few_wmma_nv<half>(); ++v) {
++                    sum_d[v] += mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_DS4>(yf, v) * float(ggml_cuda_mul_small(C.x[v], ls));
++                    sum_m[v] += m * mmq_few_wmma_get_sum(yf, v);
++                }
+             }
+         }
+     }
+@@ -1235,15 +1264,14 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot(const char * x, cons
+ #endif // defined(AMD_WMMA_AVAILABLE)
+ 
+ // The warps split K in units of 256 values, a block has 16 src0 rows. half: at most 8 src1 columns.
+-template <ggml_type type, bool half>
+-__launch_bounds__(MMQ_FEW_NWARPS*WARP_SIZE, 1)
++template <ggml_type type, bool half, int nwarps = MMQ_FEW_NWARPS>
++__launch_bounds__(nwarps*WARP_SIZE, 1)
+ static __global__ void mul_mat_q_few_wmma(
+         const char * x, const int4 * y_ptr, float * dst,
+         const int nunits, const int nrows_x, const int ncols_dst, const int64_t stride_row_x, const int stride_col_dst,
+         const int channel_ratio, const int64_t stride_channel_x, const int stride_channel_dst,
+         const int sample_ratio, const int64_t stride_sample_x, const int stride_sample_dst) {
+ #if defined(AMD_WMMA_AVAILABLE)
+-    constexpr int nwarps    = MMQ_FEW_NWARPS;
+     constexpr int warp_size = WARP_SIZE;
+     constexpr int unit_size = mmq_few_unit_size(type);
+     static_assert(mmq_few_wmma_supported(type), "unsupported type");
+@@ -1323,11 +1351,11 @@ struct mmq_few_wmma_parts {
+ 
+ // The warps split K in units of 256 values, a block has 16 src0 rows. half: at most 8 src1 columns.
+ // multi: several matrices that read the same src1 in one launch, see mmq_few_wmma_parts.
+-template <ggml_type type, bool half, bool multi = false>
++template <ggml_type type, bool half, bool multi = false, int nwarps = MMQ_FEW_NWARPS>
+ #if defined(RDNA3_0) || defined(RDNA3_5) || defined(RDNA4)
+ __attribute__((amdgpu_waves_per_eu(1, mmq_few_wmma_wide_max_waves<type>())))
+ #endif
+-__launch_bounds__(MMQ_FEW_NWARPS*WARP_SIZE, 1)
++__launch_bounds__(nwarps*WARP_SIZE, 1)
+ static __global__ void mul_mat_q_few_wmma_wide(
+         const char * x, const int4 * y_ptr, float * dst,
+         const int nunits, int nrows_x, const int ncols_dst, const int64_t stride_row_x, int stride_col_dst,
+@@ -1335,7 +1363,6 @@ static __global__ void mul_mat_q_few_wmma_wide(
+         const int sample_ratio, const int64_t stride_sample_x, const int stride_sample_dst,
+         const mmq_few_wmma_parts parts) {
+ #if defined(AMD_WMMA_AVAILABLE)
+-    constexpr int nwarps    = MMQ_FEW_NWARPS;
+     constexpr int warp_size = WARP_SIZE;
+     constexpr int unit_size = mmq_few_unit_size(type);
+     static_assert(mmq_few_wmma_supported(type), "unsupported type");
+@@ -1496,7 +1523,39 @@ static void launch_mul_mat_q_few_wmma(const ggml_tensor * src0, const ggml_tenso
+ 
+     const int nunits = ne00 / QK_K;
+ 
+-    const dim3 block_nums((ne01 + MMQ_FEW_NROWS - 1) / MMQ_FEW_NROWS, ne12, ne13);
++    const int ntiles = (int) ((ne01 + MMQ_FEW_NROWS - 1) / MMQ_FEW_NROWS);
++    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
++    if constexpr (type == GGML_TYPE_Q4_K) {
++        if (GGML_CUDA_CC_IS_RDNA4(cc)) {
++            // RDNA4 Q4_K: 8 warps/block improves latency hiding and effective GDDR6 BW; a
++            // narrow-row matrix (K/V) gets a single deterministic 16-warp pass.
++            const bool narrow = ne01 <= 512 && nunits >= 16;
++            const dim3 block_nums(ntiles, ne12, ne13);
++            const auto run = [&](auto nw_tag) {
++                constexpr int nw = decltype(nw_tag)::value;
++                const dim3 block_dims(WARP_SIZE, nw, 1);
++                const int smem = (nw - 1)*8*WARP_SIZE*sizeof(float);
++                const ggml_cuda_kernel_launch_params params(block_nums, block_dims, smem, stream);
++                if constexpr (wide) {
++                    ggml_cuda_kernel_launch(mul_mat_q_few_wmma_wide<type, half, false, nw>, params,
++                        (const char *) src0->data, src1_q, (float *) dst->data,
++                        nunits, (int) ne01, (int) ne1, (int64_t) nb01, (int) (nb1/sizeof(float)),
++                        (int) (ne12/ne02), (int64_t) nb02, (int) (nb2/sizeof(float)),
++                        (int) (ne13/ne03), (int64_t) nb03, (int) (nb3/sizeof(float)), mmq_few_wmma_parts{});
++                } else {
++                    ggml_cuda_kernel_launch(mul_mat_q_few_wmma<type, half, nw>, params,
++                        (const char *) src0->data, src1_q, (float *) dst->data,
++                        nunits, (int) ne01, (int) ne1, (int64_t) nb01, (int) (nb1/sizeof(float)),
++                        (int) (ne12/ne02), (int64_t) nb02, (int) (nb2/sizeof(float)),
++                        (int) (ne13/ne03), (int64_t) nb03, (int) (nb3/sizeof(float)));
++                }
++            };
++            (void) narrow;
++            run(std::integral_constant<int, MMQ_FEW_NWARPS>{});
++            return;
++        }
++    }
++    const dim3 block_nums(ntiles, ne12, ne13);
+     const dim3 block_dims(WARP_SIZE, MMQ_FEW_NWARPS, 1);
+     const ggml_cuda_kernel_launch_params params(block_nums, block_dims, MMQ_FEW_WMMA_NBYTES_SHARED, stream);
+     if constexpr (wide) {
+@@ -1545,8 +1604,13 @@ static void launch_mul_mat_q_few_wmma_multi(ggml_tensor * const * dst, const int
+ template <ggml_type type>
+ static void launch_mul_mat_q_few_wmma_switch_ncols(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+         const int4 * src1_q, cudaStream_t stream) {
++    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+     if (src1->ne[1] <= MMQ_FEW_WMMA_NCOLS/2) {
+-        launch_mul_mat_q_few_wmma<type, true>(src0, src1, dst, src1_q, stream);
++        if (type == GGML_TYPE_Q4_K && GGML_CUDA_CC_IS_RDNA4(cc) && ggml_cuda_rdna_few_waves()) {
++            launch_mul_mat_q_few_wmma<type, true, true>(src0, src1, dst, src1_q, stream);
++        } else {
++            launch_mul_mat_q_few_wmma<type, true>(src0, src1, dst, src1_q, stream);
++        }
+     } else if (ggml_cuda_rdna_few_waves()) {
+         if (ggml_cuda_rdna_few_waves_log()) {
+             static bool seen[GGML_TYPE_COUNT] = {};
+@@ -1606,22 +1670,27 @@ static void ggml_cuda_mul_mat_q_few_wmma(ggml_backend_cuda_context & ctx, const
+ 
+     const int nunits = ne00 / QK_K;
+ 
+-    ggml_cuda_pool_alloc<int4> src1_q(ctx.pool(), int64_t(ne12)*ne13*nunits*MMQ_FEW_WMMA_Q8_1_INT4);
+-    quantize_mmq_few_wmma_q8_1_cuda(src1->data, src1->type, src1_q.get(), mmq_few_ds_layout(src0->type), ne10, nb11/nb10, nb12/nb10, nb13/nb10,
+-        ne11, ne12, ne13, stream);
++    const size_t need_bytes = int64_t(ne12)*ne13*nunits*MMQ_FEW_WMMA_Q8_1_INT4*sizeof(int4);
++    bool q8_found = false;
++    void * src1_q_ptr = ctx.q8_1_cache_get(src1, ctx.curr_stream_no, need_bytes,
++        ne10, ne11, ne12, ne13, nb11, nb12, nb13, q8_found, /*layout=*/2);
++    if (!q8_found) {
++        quantize_mmq_few_wmma_q8_1_cuda(src1->data, src1->type, (int4 *) src1_q_ptr, mmq_few_ds_layout(src0->type),
++            ne10, nb11/nb10, nb12/nb10, nb13/nb10, ne11, ne12, ne13, stream);
++    }
+ 
+     switch (src0->type) {
+         case GGML_TYPE_Q4_K:
+-            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_Q4_K>(src0, src1, dst, src1_q.get(), stream);
++            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_Q4_K>(src0, src1, dst, (const int4 *) src1_q_ptr, stream);
+             break;
+         case GGML_TYPE_Q5_K:
+-            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_Q5_K>(src0, src1, dst, src1_q.get(), stream);
++            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_Q5_K>(src0, src1, dst, (const int4 *) src1_q_ptr, stream);
+             break;
+         case GGML_TYPE_Q6_K:
+-            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_Q6_K>(src0, src1, dst, src1_q.get(), stream);
++            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_Q6_K>(src0, src1, dst, (const int4 *) src1_q_ptr, stream);
+             break;
+         case GGML_TYPE_IQ4_NL:
+-            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_IQ4_NL>(src0, src1, dst, src1_q.get(), stream);
++            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_IQ4_NL>(src0, src1, dst, (const int4 *) src1_q_ptr, stream);
+             break;
+         default:
+             GGML_ABORT("unsupported type for few-row MMQ with WMMA");
+@@ -1774,7 +1843,7 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
+             return 0;
+         }
+         const int min_cols = mmq_few_wmma_ncols_range(type, cc).x;
+-        return min_cols < 9 ? 9 : min_cols;
++        return min_cols;
+     }
+ 
+     // NVIDIA Ampere to Blackwell
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 8e533903d..2726b78f3 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -118,11 +118,7 @@ static constexpr __device__ mmvq_parameter_table_id get_device_table_id() {
+ // greedy text changes once on the arch that takes it while W = 1..N stay bit-identical.  Its RDNA3_0 escape is
+ // GGML_HIP_RDNA3_Q5K_DENSE_VDR2 (GitHub issue #403).
+ static constexpr __host__ __device__ int get_vdr_mmvq_dense(ggml_type type, mmvq_parameter_table_id table_id) {
+-#if defined(GGML_HIP_RDNA4_Q4K_DENSE_VDR4)
+     const bool q4k_dense_vdr4 = table_id == MMVQ_PARAMETERS_RDNA3_0 || table_id == MMVQ_PARAMETERS_RDNA4;
+-#else
+-    const bool q4k_dense_vdr4 = table_id == MMVQ_PARAMETERS_RDNA3_0;
+-#endif
+ #if defined(GGML_HIP_RDNA4_Q5K_DENSE_VDR4)
+     const bool q5k_dense_vdr4 = table_id == MMVQ_PARAMETERS_RDNA3_0 || table_id == MMVQ_PARAMETERS_RDNA4;
+ #elif defined(GGML_HIP_RDNA3_Q5K_DENSE_VDR2)
+diff --git a/ggml/src/ggml-cuda/vecdotq.cuh b/ggml/src/ggml-cuda/vecdotq.cuh
+index 5778e8e2f..413e1b611 100644
+--- a/ggml/src/ggml-cuda/vecdotq.cuh
++++ b/ggml/src/ggml-cuda/vecdotq.cuh
+@@ -1056,7 +1056,7 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1_vdr4(
+ // (-DGGML_HIP_RDNA4_Q4K_DENSE_VDR4, e.g. via CMAKE_HIP_FLAGS); it changes the K partition, so greedy text changes
+ // once, and widths stay bit-identical (decode and verify share it).  Device side; the host side is
+ // get_vdr_mmvq_dense(), which reads the same build flag.
+-#if defined(RDNA3_0) || (defined(RDNA4) && defined(GGML_HIP_RDNA4_Q4K_DENSE_VDR4))
++#if defined(RDNA3_0) || defined(RDNA4)
+ #define GGML_CUDA_Q4K_DENSE_VDR4
+ #endif
+ // The MoE expert kernel takes it too, in place of vec_dot_q4_K_q8_1_vdr4 (same 32-element layout and VDR): the default

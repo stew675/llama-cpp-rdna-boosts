@@ -15,6 +15,32 @@ index below.  That is the whole roll-over: one move, one row.
 
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
+## 261229.002 (r686, wip) -- `glimmer-30b-rdna4-opt` session 1: f16 KV +11 % on Glimmer+DFlash2, bit-identical mmq-few Q4_K 2xint2 + q8_1 cache candidate
+
+**Campaign only — nothing in the delivery.**  No block, no `patches/` change, no TODO handle.  Work is in
+[`wip/glimmer-30b-rdna4-opt/`](wip/glimmer-30b-rdna4-opt/README.md) with WIP patch backups in `patches/`.
+
+**Measured on r686 (`~/llama.cpp` `rdna-boosts` @ `8ae973615`, 1x R9700, gfx1201, idle box).**  Reporter quick
+arm (`scripts/quick.sh`, 4867-token prose, n=128, `--spec-draft-n-max 15`): q8_0 KV **87.8 t/s**, f16 KV
+**97.6 t/s** (+11 %, draft 262→207 ms; the q8_0 run hits the staged-FA-in-capture warning and reads K/V natively).
+`llama-bench pp512` 1451-1453 t/s (J cap 64/96/112/128 = 1378/1268/1302/1453 → 128 best); plain tg128 36.8-37.2
+t/s.  Metric profile: target verify dense Q4_K GEMMs ≈73 % of generation kernels at ~450-460 GB/s effective
+(peak ~604), draft+FA+norms ≈25 %, ~2-3 ms/step host gap.  `p_cum=0` / `n_max 7` / `n_max 3` all lost to the
+default (`94.3 / 85.8 / 81.6` t/s).
+
+**Candidate patch (bit-identical).**  `patches/0001-mmq-few-q4k-2xint2-q8-cache.patch`: RDNA4 Q4_K `2xint2`
+half-warp loader in `mmq_few_wmma_vec_dot_q45_K` + reuse the context's existing `q8_1_cache` (layout tag 2) for
+few-row WMMA `src1_q`; reporter quick f16 97.63→**98.66 t/s** (q8_0 88.48), acceptance counts unchanged,
+`test-logits-width-probe` PASS worst maxdiff 0.  `~/llama.cpp` `build-rocm` is built at this tree (working diff
+is that patch only).  Experimental snapshot (few-WMMA 3..8 + RDNA4 Q4_K VDR4 default + pure-greedy backend
+sampling) saved as `patches/2026-12-29-experimental-few3wide-vdr4-sampling.patch`: changes text / breaks W=1..2
+width purity; NWARPS 8/16 regressed (98.5→92.1 t/s) and `-bs` was slower (1295 vs 1274 ms) — all rejected/parked
+with numbers.
+
+**Next leads.**  Adapt ruuts' MIT RDNA4 Q4_K Q4KW INT32-WMMA decode + MALL FP16-WMMA prefill kernel suite
+(520-567 GB/s target, 1588-1798 t/s pp512) as a gated numeric arm; extend `MMQ_FEW_MULTI` to RDNA4 + 4 matrices
+and fuse gate+up+SwiGLU; pre-grow the FA staging arena so q8_0 matches f16; profile the ~2-3 ms/step host gap.
+
 ## 261229.001 (r686) -- release actions: `v20-96585a55b-r686` tagged/pushed, fork `rdna-boosts` refreshed; container publish owed
 
 **Release state.**  Integration commit `0c071526a7e04d63498bcc832fbda41592f6da90` on `main` tagged annotated

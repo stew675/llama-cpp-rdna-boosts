@@ -1,7 +1,8 @@
 # wip/glimmer-30b-rdna4-opt — optimise Muse-Glimmer 1.5 30B + DFlash2 on RDNA4
 
-**Status:** OPEN, seeded 2026-12-21 after r584.  Nothing in `patches/`; this is a follow-up optimisation campaign,
+**Status:** OPEN, seeded 2026-12-21 after r584; **session 2026-12-29 active on r686**.  Nothing in `patches/`; this is a follow-up optimisation campaign,
 not a correctness campaign.  Predecessor (closed): [`archive/work/issue-592/`](../../archive/work/issue-592/README.md).
+WIP patch snapshots and their status: [`patches/README.md`](patches/README.md).
 
 ## Goal
 
@@ -81,6 +82,94 @@ prefill-logit 0.000000 / 100.000 %.  Details: `archive/work/issue-592/README.md`
 5. **Check whether any delivery-specific dispatch hurts dense iSWA.**  `GGML_CUDA_QK_ROTATE`/`SQ_...` are 1-token
    only; W=16 verify uses pair/graph paths that differ from base.  Re-run rocprof after r584 to list the top
    kernel-time deltas base vs r584 on both pp16 and quick n=128 instead of relying on the pre-fix trace.
+
+## Session 2026-12-29 (r686) — measurements, patches and next leads
+
+### Baseline on r686 (`~/llama.cpp` `rdna-boosts` @ `8ae973615`, 1x R9700, gfx1201, idle box)
+
+Reporter quick arm (`scripts/quick.sh`, 4867-token prose prompt, n=128, `-n-max 15`, q8_0 K/V):
+
+| arm | eval ms | gen t/s | draft dur ms (30 calls) | prefill t/s | mean accepted len |
+|---|---:|---:|---:|---:|---:|
+| r686 baseline (q8_0 KV, temp 1.0) | 1443 | 87.8-88.0 | 262-263 | 1408 | 4.20 (96/192) |
+| r686 + **f16 K/V** (same flags) | 1300 | **97.6-97.8** | 206-208 | ~1520 | 4.23 (97/175) |
+| r686 + f16 K/V + 3..8 few-WMMA experiment | 1277 | 99.5-99.7 | 203 | ~1390 | 4.10 (96/198) |
+| **final safe patch + f16 K/V** | **1287** | **98.66** | 205 | 1405 | 4.23 (97/175) |
+| final safe patch + q8_0 K/V | 1435 | 88.48 | 262 | 1405 | 4.20 (96/192) |
+
+Other r686 baselines: `llama-bench pp512` **1451-1453 t/s** (f16 or q8_0 KV, 80 TFLOPS class MMQ),
+`pp16` 454-469 t/s, plain `tg128` **36.8-37.2 t/s** (DRAM-bound: ~520 GB/s on 14.9 GB/forward).
+`llama-bench pp512` J-cap sweep (`GGML_CUDA_MMQ_J_MAX` 64/96/112/128) = 1378/1268/1302/**1453**, default
+128 is the best; `GGML_CUDA_MMB_DENSE_TYPES=Q4_K` is inert (1453).
+
+**f16 KV is +11 % decode on this model** and is the cheapest immediate win: the q8_0 run emits
+`fattn_stage_try_get: ... a staged FA op is running inside a graph capture ... reads the K/V cache natively`
+and its FA path is slower; f16 has no staging warning and fits easily (128K f16 KV ≈1.74 GiB vs 0.93 GiB q8_0).
+Both `quick.sh` arms are reproducible with `CTK=q8_0|f16 CTV=... TEMP=...`.
+
+### Where the current step time goes (gfx1201, f16 KV, prose prompt)
+
+Kernel trace of the reporter config (n=64, 15 draft steps, ~630 ms of generation kernels):
+
+- **Target verify GEMMs ≈ 73 % of gen kernel time.** All 418 linear weights are Q4_K (`muse-glimmer` has no
+  MoE/GDN/QSA/MTP). Target verify reads ~14.9 GB once per verify step at ≈450-460 GB/s effective (vs
+  ~604 GB/s measured read peak). Widths 3..8 currently take the ksplit MMVQ path; widths 9..16 take
+  `mul_mat_q_few_wmma_wide`. Both land at ~440-460 GB/s in the cold model; the warm 33 MB op-bench numbers
+  (67 µs vs 81 µs at n=8) overstate the cold-VRAM gain.
+- **Draft (5-layer DFlash2) ≈ 15-20 %**: 36 Q4_K weights (2.33 B params) + 10 BF16 conv projections; the
+  draft graph always runs a 16-token block (n_max=15) even when `LLAMA_DFLASH2_P_CUM=0.3` truncates the
+  draft/verify width afterwards.  The default `p_cum=0.3` cuts average verify width to ~6-7 and is the best
+  of `p_cum`/`n_max` settings tried (`p_cum=0` 94.3 t/s, `n_max 7` 85.8, `n_max 3` 81.6 vs default 97.6).
+- **FA + norms/residual/rope/sampling ≈ 10-12 %**; ~2-3 ms/step host/sync overhead remains in the gap
+  between kernel sums and wall time. `-bs` (backend sampling) is still *slower* on this spec arm even after
+  the pure-greedy fast path and `set_logits` move (1295 ms vs 1274 ms for n=128 greedy), so that experiment
+  was reverted.
+- **Prefill is 68 % of the 4867-token prompt**: `mul_mat_q<Q4_K,128>` int8 MMQ = 87 % of pp kernels,
+  ~80 TFLOPS. This beats upstream stock HIP (ruuts measured 1203 t/s pp512 at 210 W; their coop FP16 WMMA
+  prefill reaches 1588 t/s @210 W / 1798 @300 W), so a custom FP16-WMMA prefill is the route to >2000 t/s.
+
+### Changes kept this session (bit-identical, in `patches/0001-...`)
+
+- `mul_mat_q_few_wmma_vec_dot_q45_K`: RDNA4 `2xint2` Q4_K loader (each half-warp reads only the 4 of 8
+  ints it uses per 32-byte qs chunk). Op n=16 50.2→46.5 µs, n=9 57.4→45.7 µs.
+- `ggml_cuda_mul_mat_q_few_wmma`: route the few-row `src1_q` through the context's existing `q8_1_cache`
+  (layout tag 2), so Q/K/V/gate and gate/up sharing `src1` quantise once. Shifted the reporter quick arm
+  from 97.63 to 98.55 t/s (f16 KV) with identical same-seed output and acceptance.
+
+### Experiments measured and rejected / parked (details in `patches/README.md`)
+
+- **few-row WMMA NWARPS=8/16** (ruuts' hip-04 ingredient): op n=16 went 46.5→55.5 µs and quick fell
+  98.5→92.1 t/s; our kernel's 4-warp + `amdgpu_waves_per_eu(1,9)` wide copy is the better point here, and
+  8 warps also changes the K reduction order. Not kept.
+- **few-row WMMA at W=3..8** (min clamp 9→3, half-widths routed through the wide kernel): changes text and
+  breaks W=1..2 width purity; end-to-end only ~+0.3-0.5 % over the safe patch (cold throughput similar to
+  ksplit). Parked as experimental.
+- **RDNA4 Q4_K dense VDR-4 by default** (existing `-DGGML_HIP_RDNA4_Q4K_DENSE_VDR4` path): op n=8
+  81.5→71.1 µs, end-to-end 98.55→99.21 t/s (+0.7 %), but changes greedy text; stays off (matches
+  `ENVIRONMENT.md`'s recorded decision).
+- **`-bs` pure greedy / set_logits move**: no win on Glimmer spec (see above).
+
+### Next session leads (ranked)
+
+1. **Port/adapt ruuts' RDNA4 Q4_K kernel suite** (`github.com/ruuts/muse-glimmer-1.5-r9700`,
+   MIT, `patches/0001-rdna4-gfx1201-muse-glimmer-opt.patch`, `q4kw-rdna4.cuh`): in-place Q4KW repack +
+   pure-INT32 WMMA decode (`T=1..32`, fused SwiGLU, fused Q+K+V+gate) + 128x128 MALL-swizzled FP16 WMMA
+   prefill.  Their target GEMMs sustain ~520-567 GB/s (vs our ~450-460) and their coop FP16 prefill is
+   ~1588-1798 t/s pp512.  It changes weight layout/arithmetic (their cos_sim 0.9999932), so it must be a
+   WIP/opt-in numeric arm with KLD/greedy gates first, and needs a maintainer decision before any default.
+2. **Extend the delivery's `GGML_CUDA_MMQ_FEW_MULTI` to RDNA4 and 4 matrices** (Q+K+V+attn_gate share the
+   same post-norm `cur` in `muse-glimmer.cpp`; ffn gate+up share `cur`) and **fuse gate+up+SwiGLU** in the
+   few-row WMMA path.  Also check whether `GGML_CUDA_MMQ_FEW_FUSION` style fusions can be made bit-identical
+   for the W=9..16 draft/verify steps.
+3. **q8_0 FA path parity with f16 KV**: q8_0 hits the staging-arena-in-capture guard (`fattn_stage_try_get`)
+   and falls back to native q8 reads; pre-growing/charging the staging arena before verify graph capture (or
+   a faster native q8_0 rdna4 tile) could recover the 11 % without the f16 VRAM cost.
+4. **Custom RDNA4 FP16-WMMA prefill for dense Q4_K** (their `r2-coop-fp16-pf`): currently pp512 1452 t/s,
+   floor ~1800+ t/s; also helps the 128K prefill goal (>2000 t/s with FP8/NVFP4 quants is not comparable on
+   Q4_K bytes, but ~1800 on UD-Q4_K_XL is reachable).
+5. **Host/sync overhead**: ~2-3 ms/step gap between kernel sum and eval in the reporter arm; ruuts' pure
+   greedy D2H skip saved ~3.5 ms/step on CPU-sampled greedy; our backend sampler path needs profiling to
+   see why it is still slower here (maybe per-sample `llama_synchronize` x2).
 
 ## Reproduction / tools
 
