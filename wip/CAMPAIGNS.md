@@ -1,3 +1,14 @@
+> **ARCHIVED (2026-12-29, r689): PR #685 equal-length non-causal ubatch merge landed in block `0012`** --
+> contributor PR #685 (`@briansp2020` `register`) was merged into `main` (`1d826546`) for the formal
+> merged-PR acknowledgement, then folded into existing block `0012` in
+> `v20-96585a55b-r689` (tree `50c5574817dd1be6fc22eb97dcdbe73907f8d0ba`, derived tip `236bc7cb9`): `seqs_equal()` +
+> `llama_kv_cache_iswa::init_batch()` share one `split_equal` ubatch across equal-length singleton sequences of an
+> `embd_all` batch, so `-np N --no-kv-unified` DFlash/DFlash2 draft blocks take one drafter pass; default-on
+> `LLAMA_KV_ISWA_EQUAL_BATCH=0` kill switch, `test-batch-alloc` predicate cases, no new option/define, no block
+> added/renumbered, no stub.  Submission archived at `archive/work/pr-685-drafts-one-pass-r684/RESOLUTION.md`;
+> record `WORKLOG.md` 261229.006, `INVARIANTS.md` r689, `GREEDY-PURITY.md` §145, `patches/README.md` 261229.006,
+> `DIAGNOSTIC.md`/`ENVIRONMENT.md` §78, `benchmarks/2026-12-29-pr685-drafts-one-pass.md`.
+
 > **ARCHIVED (2026-12-29, r688): PR #684 Q8_0 K/V tile v_perm int8 -> f16 loader landed in block `0000`** --
 > contributor PR #684 (`@briansp2020` `register`) was merged into `main` (`e4856a2a`) for the formal merged-PR
 > acknowledgement, then folded into existing block `0000` in `v20-96585a55b-r688` (tree

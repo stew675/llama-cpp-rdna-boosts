@@ -53,6 +53,42 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261229.006 amendment (r689, contributor PR #685, register @briansp2020): equal-length non-causal sequences share one ubatch on the iSWA KV cache (`0012`)
+
+**What it carries.**  Contributor PR #685 (`@briansp2020`, base r684, applied on r688) touches
+`src/llama-batch.cpp` (+13), `src/llama-batch.h` (+4) and `src/llama-kv-cache-iswa.cpp` (+5): a new
+`llama_batch_allocr::seqs_equal(n_ubatch)` returns true when the batch holds at least two sequence sets, every
+set is a singleton sequence id (no coupled token), every sequence has the same token count, and the whole batch
+fits one ubatch; `llama_kv_cache_iswa::init_batch()` then takes `split_equal(n_ubatch, !unified, 0)` instead of
+`split_seq(n_ubatch)` for an `embd_all` batch with one stream per sequence (`--no-kv-unified`).  `split_equal`
+keeps each sequence whole in one ubatch, so the draft blocks of several server slots (DFlash/DFlash2 under
+`-np N --no-kv-unified`) run as ONE drafter pass instead of one pass per slot; with a unified cache the same
+batch already went through in one pass.  Every other batch keeps the per-sequence split.  Host-side batching
+only: no kernel, no arithmetic expression or layout change.  The delivery adds the default-on kill switch
+`LLAMA_KV_ISWA_EQUAL_BATCH` (`=0` restores the per-sequence split), `tests/test-batch-alloc.cpp`
+`seqs_equal_predicate` cases, and `DIAGNOSTIC.md`/`ENVIRONMENT.md` §78.  No block added, renumbered or retired;
+no CLI option or `#define` added; no prefill-logit change (registered as `GREEDY-PURITY.md` §145, not a numeric
+default row).
+
+**Independent assessment (gfx1201, 1x R9700, ROCm 10.2, Glimmer 1.5 30B Q4_K_XL + DFlash2 Q4_K_M, q8_0 KV,
+64K/slot, `--spec-type draft-dflash2`, `--no-kv-unified`, the PR's own `multi.py`).**  Claims reproduce in
+direction and mechanism: single slot greedy n-max 7 is byte-identical (`20e7f3e5f5`, accepted 1400/2036, step
+53.8 -> 53.6 ms, inert); 2 slots step **60.2 -> 53.4 ms (-11.3 %)** sampled n7 (67.2 -> 73.0 t/s/slot),
+**68.0 -> 61.7 ms (-9.3 %)** greedy n7, **63.5 -> 60.1 ms (-5.4 %)** greedy n-max 3 (text identical
+`148300076b`), **67.2 -> 68.1 ms (+1.3..1.5 %)** greedy n-max 15 (the PR's gfx1100 read -1.5 %; disclosed);
+4 slots **107.3 -> 91.2 ms (-15.1 %)** sampled n7, **136.2 -> 119.5 ms (-12.3 %)** greedy n7 (accepted 5787 ->
+5809 of 7200, the PR's 5809), **92.3 -> 79.2 ms (-14.2 %)** greedy n-max 3.  Repeated runs are identical;
+GPU journals clean.  Kill-switch non-vacuity on 2 slots greedy n7: `LLAMA_KV_ISWA_EQUAL_BATCH=0` reads 68.0 ms,
+5941/7010 accepted, sha `e1e936565c` == stock; default reads 61.6 ms, 5957/7047, `cf16f54016`.  Multi-slot text
+moves by design (a new numerics reference, `GREEDY-PURITY.md` §145); the plain `llama_kv_cache::init_batch()`
+keeps its split (no drafter measured there).  **Pre-existing gate observation:** `scripts/gate-server-arms.sh`
+cannot run its Flash-Next arms on this box (hard-coded drafter path missing; file is under `shared/`) and its
+`35b10` baseline is stale on stock r688 and this tree alike (`0.82857 / a326ff3bdb3b` both slots vs recorded
+`0.59559 0.60000 / 10050d7d1b2f df3deb00c56b`); the PR leaves that arm identical (stock == PR), reported to the
+maintainer.
+
+**Validation (tree `50c5574817dd1be6fc22eb97dcdbe73907f8d0ba`, derived tip `236bc7cb9`, release `v20-96585a55b-r689`).**  `scripts/validate-set.sh` PASS (strict 21/21 fresh-tarball apply, tree match, whitespace OK, closure 17 within ratchet 32, block syntax 73 within 76, rung 0 unexplained / 0 moved / 1 new env, hub churn 0, credit 66 handles / 265 rows / 0 debt, numeric register 84 rows); `check-credit.sh` PASS; `check-gen-docs.sh` OK; `check-shlib-symbols.sh` 16/16; `check-offline-tests.sh` PASS (4 environment-exempt); `check-gpu-faults.sh` clean; `gate-optional-build.sh` SKIP (0 optional).  Canonical `gate-prefill-logits.sh` **0.000000 / 100.000 %**.  Coherence: gfx1201 Qwen3.5-4B Q8_0 `111 chars sha=7e6229b260f6` (1-GPU layer + 3-GPU tensor), gfx1100 9B `116 chars sha=0fcee4c7c9cb`, gfx1151 4B `111 chars sha=7e6229b260f6` and 9B `116 chars sha=0fcee4c7c9cb`.  MTP four-axis Protocol A (Qwen3.6-35B-A3B UD-Q4_K_M, 1 GPU, `-n 3000`, bf16 KV, `-b/-ub 1024`, canonical penalties, `draft-mtp n3` vs none): `none == draft-mtp` all axes R `8910 2410a21f3f75`, P `5910 4ee8cc6513e5`, C `12666 cc067c8ccfd9`, K `2167 5ebd156073f6`; acceptance 0.75801 / 0.71993 / 0.87874 / 0.99462; rates 112.4->212.7 / 110.2->199.4 / 112.7->236.6 / 113.2->253.9 t/s.  `llama-batched-bench -npp 16 -ntg 32 -npl 1,4,8` rc 0 (TG 97.87 / 305.72 / 433.21 t/s).  Block-0012 gates: `gate-ckpt-reuse.sh` PASS (keep 3, created 5<8, A1-A4 text identical, journal clean); `gate-state-pipe.sh` PASS (pipe/copy0/pipe1/read1/banded/banded0 5/5 cycles byte-identical to sync, journal clean); `gate-seqpar.sh` PASS (OFF base recorded from the pre-change r688 tree; ON==OFF `c2179b4c31a2`, KLD -0.000000 / 99.990 %, `-sm relaxed-tensor` engages, journal clean).  `gate-dflash2-adaptive.sh` PASS (greedy `178f9fae450f` on==off, sampled gain 1.1969x, two-slot smoke clean, journal clean); `gate-spec-purity.sh --no-probe --no-four-axis` PASS (plain==draft-mtp 3-device tensor: q8_0 `94d1f9071ec4`, bf16 `9fde951db8b9`).  Cross-arch whole-set `all` builds rc 0 at tree `50c55748` on gfx1100 (`fingon`) and gfx1151 (`halo`); `test-batch-alloc` 64 tests / 454 assertions, 0 failures on all three boxes; GPU journals clean on soar/fingon/halo.
+
 ### 261229.004 amendment (r688, contributor PR #684, register @briansp2020): Q8_0 K/V tile loader converts int8 to f16 with `v_perm_b32` on RDNA3/RDNA3.5/RDNA4 (bit-identical) (`0000`)
 
 **What it carries.**  Contributor PR #684 (`@briansp2020`, base r683; applied on r687) touches only
@@ -6816,6 +6852,8 @@ Record: `DIAGNOSTIC.md` §59, `GREEDY-PURITY.md` §123, `benchmarks/2026-12-18-h
 **r572 amendment (contributor PRs #565 + #569, @zhq445078388, widened to Linux at review).**  (1) `wddm_free()` clamps a discrete GPU's free figure to `Budget - CurrentUsage` and logs `(local-budget clamped)` once (APUs/iGPUs and `GGML_CUDA_WDDM_FREE=0` unchanged).  (2) `optional_alloc_within_free_cap()` takes the incremental request and enforces the slab-inactive free-VRAM floor (`GGML_CUDA_OPTIONAL_ALLOC_MIN_FREE_MIB`, default 768 MiB, auto-raised by `GGML_CUDA_LOW_FREE_MIB + 256` / `GGML_CUDA_MIN_FREE_MIB`; `0` or `OPTIONAL_ALLOC_MAX_FREE_PCT=0` disables) on every HIP build, not only `_WIN32` — Linux dense models, declined slabs and `GGML_CUDA_SLAB=0` are covered; `h2d_scratch` is also under the existing slab-active cap on Linux.
 
 **261227.020 amendment (r667, NemoChonk decode-width sparse attention + covering-pool map construction) -- the r657 decode-width dense fallback is replaced by the `kv_rows` + compact-mask sparse form (`LLAMA_NEMOCHONK_DECODE_SPARSE=0` restores it), and `devremap_prep_locked()` leaves a covering pool's non-resident map entries at `-1`.**  `llama_nemochonk_decode_sparse_enabled()` / `llama_nemochonk_decode_indexer_sorted()` and the `n_tokens <= 8` branch in `build_attn()` (after the `n_tokens > 8` sparse-direct branch) route decode/verify width through `build_rows_in_cell_order()` + compact mask, or `ggml_reshape_2d(top_k, ...)` directly when the fused decode indexer already emitted ascending rows (`tokens <= 7`, key type not F16/F32, power-of-two `top_k <= 4096`); `llama_nemochonk_decode_indexer_enabled()` in `models/nemochonk.cpp` widens `indexer_filtered_ok` to `tokens <= 7` under `LLAMA_NEMOCHONK_DECODE_INDEXER`.  In `moe-expert-cache.cu`, `devremap_prep_locked()`'s `if (submirror && !devremap_cold_ok_locked(t))` stops seeding a covering pool's cold ids so the block-`0008` repair path runs on the current routing (the `MOE_HOST_POOL_PARTIAL_REPAIR=0` kill switch stays in `0008`).  Sparse rows attention is a `family-switch` (`r667-nemochonk-decode-sparse`, decode-width ub=1 point 0.000509 / 98.876 %, near-tie text flip at 131K `n=512`, `GREEDY-PURITY.md` §133); the map construction and indexer wiring are exact.  Gate: `scripts/gate-nemochonk-decode.sh` (gate 91), `scripts/gate-moe-devremap-partial.sh` (gate 88).  `INVARIANTS.md` r667, `DIAGNOSTIC.md` §71, `WORKLOG.md` 261227.020.
+
+**r689 amendment (contributor PR #685, @briansp2020).**  `llama_batch_allocr::seqs_equal()` + `llama_kv_cache_iswa::init_batch()` merge an `embd_all` batch's equal-length singleton sequences into one `split_equal` ubatch, so `-np N --no-kv-unified` DFlash/DFlash2 draft blocks share one drafter pass; `LLAMA_KV_ISWA_EQUAL_BATCH=0` restores the per-sequence split; `test-batch-alloc` gains `seqs_equal_predicate`.  Details and evidence: 261229.006 amendment above.
 
 ### `0013` — F5/F6 · the MTP draft family
 

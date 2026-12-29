@@ -201826,7 +201826,7 @@ index 10aca7ab0..458bb7724 100644
              return true;
      }
 diff --git a/src/llama-batch.cpp b/src/llama-batch.cpp
-index f1ac0daf4..f23de8109 100644
+index f1ac0daf4..5d100e1b6 100644
 --- a/src/llama-batch.cpp
 +++ b/src/llama-batch.cpp
 @@ -74,8 +74,12 @@ std::vector<llama_ubatch_span> llama_ubatch_get_spans(const llama_ubatch & ubatc
@@ -202009,7 +202009,27 @@ index f1ac0daf4..f23de8109 100644
      // the list of batch indices for each sequence set
      // at the end we will concat these to get the final ubatch
      std::vector<idx_vec_t> idxs_per_seq(n_seqs);
-@@ -1106,10 +1154,10 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
+@@ -934,6 +982,19 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
+     return ubatch_add(idxs, n_seqs, true);
+ }
+ 
++bool llama_batch_allocr::seqs_equal(uint32_t n_ubatch) const {
++    if (seq_set_map.size() < 2 || get_n_tokens() > n_ubatch) {
++        return false;
++    }
++    const size_t n = seq_set_map.begin()->second.size();
++    for (const auto & [set, idxs] : seq_set_map) {
++        if (set.count() != 1 || idxs.size() != n) {
++            return false;
++        }
++    }
++    return true;
++}
++
+ llama_ubatch llama_batch_allocr::split_seq(uint32_t n_ubatch) {
+     // find the first unused token
+     uint32_t cur_idx = 0;
+@@ -1106,10 +1167,10 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
          }
  
          for (int s = 0; s < udata->n_seq_id[i]; ++s) {
@@ -202023,7 +202043,7 @@ index f1ac0daf4..f23de8109 100644
          }
  
          if (udata->output[i]) {
-@@ -1164,8 +1212,8 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
+@@ -1164,8 +1225,8 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
      return res;
  }
  
@@ -202034,7 +202054,7 @@ index f1ac0daf4..f23de8109 100644
          LLAMA_LOG_DEBUG("%s:   equal_seqs   = %d\n", __func__, ubatch.equal_seqs());
          LLAMA_LOG_DEBUG("%s:   n_tokens     = %d\n", __func__, ubatch.n_tokens);
          LLAMA_LOG_DEBUG("%s:   n_seq_tokens = %d\n", __func__, ubatch.n_seq_tokens);
-@@ -1206,28 +1254,26 @@ void llama_batch_allocr::ubatch_print(const llama_ubatch & ubatch, int debug) {
+@@ -1206,28 +1267,26 @@ void llama_batch_allocr::ubatch_print(const llama_ubatch & ubatch, int debug) {
          LLAMA_LOG_DEBUG("%s:   type       = %p\n", __func__, (void *) ubatch.type);
          LLAMA_LOG_DEBUG("%s:   n_outputs  = %d\n", __func__, n_outputs);
  
@@ -202069,10 +202089,10 @@ index f1ac0daf4..f23de8109 100644
                      } else {
                          ss << ".";
 diff --git a/src/llama-batch.h b/src/llama-batch.h
-index 0c7fcf672..a9f6a3701 100644
+index 0c7fcf672..6bcb8e179 100644
 --- a/src/llama-batch.h
 +++ b/src/llama-batch.h
-@@ -228,15 +228,20 @@ public:
+@@ -228,15 +228,24 @@ public:
      // make ubatches of equal-length sequences sets
      // if sequential == true, the tokens in the ubatch will have increasing sequential sequence ids
      // n_keep_tail = minimum trailing tokens of a seq that must land in the same ubatch
@@ -202086,6 +202106,10 @@ index 0c7fcf672..a9f6a3701 100644
      // TODO: extend to support multiple _full_ sequences in the ubatch
      llama_ubatch split_seq(uint32_t n_ubatch);
  
++    // true if the batch holds several sequences with the same number of tokens each, no token belongs to more than one, and
++    // all of it fits one ubatch: split_equal() then keeps every sequence whole
++    bool seqs_equal(uint32_t n_ubatch) const;
++
      // a helper method for creating a well-defined ubatch of tokens
 -    // TODO: support embeddings if needed in the future
 -    llama_ubatch ubatch_reserve(uint32_t n_seq_tokens, uint32_t n_seqs);
@@ -212893,10 +212917,18 @@ index 466afa65b..5029f3cdd 100644
  
      return res;
 diff --git a/src/llama-kv-cache-iswa.cpp b/src/llama-kv-cache-iswa.cpp
-index 8ce8e0165..ac7d4009e 100644
+index 8ce8e0165..fb3ef0b7f 100644
 --- a/src/llama-kv-cache-iswa.cpp
 +++ b/src/llama-kv-cache-iswa.cpp
-@@ -156,6 +156,10 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_iswa::memory_breakdo
+@@ -6,6 +6,7 @@
+ 
+ #include <algorithm>
+ #include <cassert>
++#include <cstdlib>
+ 
+ //
+ // llama_kv_cache_iswa
+@@ -156,6 +157,10 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_iswa::memory_breakdo
      return mb;
  }
  
@@ -212907,6 +212939,27 @@ index 8ce8e0165..ac7d4009e 100644
  llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
      // first try simple split
      do {
+@@ -202,9 +207,19 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & ba
+     do {
+         balloc.split_reset();
+ 
++        // equal-length non-causal sequences (e.g. the draft blocks of several server slots) share one ubatch;
++        // LLAMA_KV_ISWA_EQUAL_BATCH=0 restores the per-sequence split (see GREEDY-PURITY.md §145)
++        static const bool equal_batch = [] {
++            const char * e = getenv("LLAMA_KV_ISWA_EQUAL_BATCH");
++            return e == nullptr || atoi(e) != 0;
++        }();
++
+         std::vector<llama_ubatch> ubatches;
+         while (true) {
+-            auto ubatch = embd_all ? balloc.split_seq(n_ubatch) : balloc.split_equal(n_ubatch, !unified, 0);
++            // sequences of one length stay whole in an equal split too: the draft blocks of several slots take one pass
++            const bool by_seq = embd_all && (unified || !equal_batch || !balloc.seqs_equal(n_ubatch));
++
++            auto ubatch = by_seq ? balloc.split_seq(n_ubatch) : balloc.split_equal(n_ubatch, !unified, 0);
+ 
+             if (ubatch.n_tokens == 0) {
+                 break;
 diff --git a/src/llama-kv-cache-iswa.h b/src/llama-kv-cache-iswa.h
 index 65aba2af7..715743ebf 100644
 --- a/src/llama-kv-cache-iswa.h
@@ -237672,6 +237725,71 @@ index 21fcbc54e..2a94ec777 100644
          },
          /* .device  = */ NULL,
          /* .context = */ NULL,
+diff --git a/tests/test-batch-alloc.cpp b/tests/test-batch-alloc.cpp
+index be8eee0e8..6710d3a1a 100644
+--- a/tests/test-batch-alloc.cpp
++++ b/tests/test-batch-alloc.cpp
+@@ -739,6 +739,60 @@ static void test_split(testing & t) {
+         t.assert_equal(6u, ba.get_n_used());
+     });
+ 
++    t.test("seqs_equal_predicate", [&](testing & t) {
++        {
++            // two single-sequence sets of the same length, fitting one ubatch
++            batch_builder bb;
++            for (int i = 0; i < 4; ++i) {
++                bb.add(i, {0}, false);
++                bb.add(i, {1}, false);
++            }
++
++            llama_batch_allocr ba(1);
++            t.assert_true(ba.init(bb.b, vocab, false));
++            t.assert_true("two equal-length single-sequence sets fit one ubatch", ba.seqs_equal(8));
++
++            llama_ubatch ub = ba.split_equal(8, true, 0);
++            t.assert_equal("split_equal keeps both sequences whole", 8u, ub.n_tokens);
++            t.assert_equal(2u, ub.n_seqs);
++            t.assert_equal(4u, ub.n_seq_tokens);
++        }
++        {
++            // unequal lengths
++            batch_builder bb;
++            for (int i = 0; i < 4; ++i) {
++                bb.add(i, {0}, false);
++            }
++            bb.add(0, {1}, false);
++
++            llama_batch_allocr ba(1);
++            t.assert_true(ba.init(bb.b, vocab, false));
++            t.assert_true("unequal lengths decline", !ba.seqs_equal(8));
++            t.assert_true("a batch wider than n_ubatch declines", !ba.seqs_equal(4));
++        }
++        {
++            // one sequence only
++            batch_builder bb;
++            bb.add(0, {0}, false);
++            bb.add(1, {0}, false);
++
++            llama_batch_allocr ba(1);
++            t.assert_true(ba.init(bb.b, vocab, false));
++            t.assert_true("a single sequence declines", !ba.seqs_equal(4));
++        }
++        {
++            // a coupled token (one token belongs to two sequences)
++            batch_builder bb;
++            bb.add(0, {0, 1}, false);
++            bb.add(0, {0}, false);
++            bb.add(0, {1}, false);
++
++            llama_batch_allocr ba(1);
++            t.assert_true(ba.init(bb.b, vocab, false));
++            t.assert_true("a coupled token declines", !ba.seqs_equal(8));
++        }
++    });
++
+     t.test("ubatch_reserve", [&](testing & t) {
+         llama_batch_allocr ba(1);
+ 
 diff --git a/tests/test-fa-causal.cpp b/tests/test-fa-causal.cpp
 new file mode 100644
 index 000000000..138023fb8

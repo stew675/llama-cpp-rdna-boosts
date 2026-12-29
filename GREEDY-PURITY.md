@@ -4625,3 +4625,36 @@ Measured gain gfx1201 Qwen3-Coder-30B-A3B Q4_K_M q8_0 KV tg128@d32768 off 94.48/
 **Record.**  `scripts/numeric-defaults.tsv` row `r688-fa-tile-q8-vperm`; `INVARIANTS.md` r688; `DIAGNOSTIC.md` §8;
 `patches/README.md` 261229.004; `benchmarks/2026-12-29-pr684-q8-tile-vperm.md`;
 `archive/work/pr-684-q8-tile-vperm-r683/RESOLUTION.md`; `WORKLOG.md` 261229.004.
+
+## 145 (r689, contributor PR #685, block `0012`, release `v20-96585a55b-r689`) -- equal-length non-causal sequences share one ubatch: single-slot inert, multi-slot a new numerics reference (Kill-state in batching, not a kernel)
+
+**Claim.**  `llama_batch_allocr::seqs_equal()` returns true only when an `embd_all` batch holds several sequences,
+every token belongs to exactly one sequence (no coupled token), every sequence has the same token count, and the
+whole batch fits `n_ubatch`.  `llama_kv_cache_iswa::init_batch()` then takes `split_equal(n_ubatch, !unified, 0)`
+instead of `split_seq(n_ubatch)` (LLAMA_KV_ISWA_EQUAL_BATCH=0 restores `split_seq`).  Each sequence still stays
+whole in one ubatch, but the draft blocks of several server slots on one iSWA KV cache with one stream per
+sequence (`--no-kv-unified`) now run as ONE drafter pass instead of one pass per slot.  It is host-side batching
+only: no kernel, no arithmetic expression or data layout changes.
+
+**Rule.**  A batch-composition merge is NOT bit-identical across slot counts or across the merge switch: the
+drafter's batch is wider, so its rounding (and acceptance and the reply text) changes with two or more slots.
+Judge it exactly as §63/§103: the single-slot arm is the text oracle, multi-slot text is a new numerics reference
+(not a regression), and the mechanism is proven by the per-driving-pass time plus the kill switch reproducing the
+pre-change arm (2-slot greedy n7: `LLAMA_KV_ISWA_EQUAL_BATCH=0` == stock `e1e936565c`, 5941/7010 accepted, 68.0
+ms; default `cf16f54016`, 5957/7047, 61.6 ms).  Do not widen the predicate past equal-length singleton sequence
+sets, or past a batch that fits one ubatch: unequal lengths/coupled tokens rely on `split_seq` to keep them whole
+in a way `split_equal` does not guarantee.  The plain `llama_kv_cache::init_batch()` has the same per-sequence
+split and is deliberately untouched (no measured drafter there).
+
+**Numbers (gfx1201, 1x R9700, ROCm 10.2, Glimmer 1.5 30B Q4_K_XL + DFlash2 Q4_K_M, q8_0 KV, 64K/slot,
+`--no-kv-unified`, step = predicted_ms / (generated - accepted)).**  Single slot greedy n7 text and accepted count
+identical (`20e7f3e5f5`, 1400/2036), step 53.8 -> 53.6 ms (~0).  2 slots: sampled n7 seed1500 60.2 -> 53.4 ms
+(-11.3 %, 67.2 -> 73.0 t/s/slot), greedy n7 68.0 -> 61.7 ms (-9.3 %), greedy n3 63.5 -> 60.1 ms (-5.4 %, text
+identical `148300076b`), greedy n15 67.2 -> 68.1 ms (+1.3..1.5 % per pass; PR's gfx1100 saw -1.5 %).  4 slots:
+sampled n7 107.3 -> 91.2 ms (-15.1 %), greedy n7 136.2 -> 119.5 ms (-12.3 %, accepted 5787 -> 5809 of 7200,
+matching the PR's 5809), greedy n3 92.3 -> 79.2 ms (-14.2 %).  Runs repeated are identical; GPU journals clean.
+All eight arms and the PR's original numbers are in `benchmarks/2026-12-29-pr685-drafts-one-pass.md`.
+
+**Record.**  `DIAGNOSTIC.md` / `ENVIRONMENT.md` §78; `INVARIANTS.md` r689; `patches/README.md` 261229.006;
+`tests/test-batch-alloc.cpp` `seqs_equal_predicate`; `benchmarks/2026-12-29-pr685-drafts-one-pass.md`;
+`archive/work/pr-685-drafts-one-pass-r684/RESOLUTION.md`; `WORKLOG.md` 261229.006.

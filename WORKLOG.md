@@ -15,6 +15,74 @@ index below.  That is the whole roll-over: one move, one row.
 
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
+## 261229.006 (r689) -- PR #685 integrated (block `0012`): equal-length non-causal sequences share one ubatch on the iSWA KV cache (`-np N --no-kv-unified` DFlash draft blocks take one pass); release `v20-96585a55b-r689` prepared
+
+**Assessment (contributor PR #685, `@briansp2020`, base r684; applied on r688).**  One patch (+21/-1, 3 files):
+`llama_batch_allocr::seqs_equal(n_ubatch)` (`src/llama-batch.cpp`/`.h`, block `0012`) returns true when the batch
+holds at least two sequence sets, every set is a singleton sequence id (no coupled token), every sequence has the
+same token count, and the whole batch fits one ubatch; `llama_kv_cache_iswa::init_batch()` then takes
+`split_equal(n_ubatch, !unified, 0)` instead of `split_seq(n_ubatch)` for an `embd_all` batch on a non-unified iSWA
+cache.  `split_equal` keeps each sequence whole in one ubatch, so the draft blocks of several server slots
+(DFlash/DFlash2 under `-np N --no-kv-unified`) run as ONE drafter pass instead of one per slot; a unified cache
+already went through in one pass.  Every other batch (unequal lengths, coupled token, one sequence, wider than
+`n_ubatch`) keeps the per-sequence split.  Host-side batching only: no kernel, no arithmetic expression or layout
+change.  The plain `llama_kv_cache::init_batch()` keeps its split (no measured drafter there; disclosed, left
+alone).  **Claims reproduce on gfx1201** (1x R9700, ROCm 10.2, Glimmer 1.5 30B Q4_K_XL + DFlash2 Q4_K_M, q8_0 KV,
+64K/slot, the PR's `multi.py`, deterministic repeated runs, journals clean): 1 slot greedy n7 byte-identical
+(`20e7f3e5f5`, 1400/2036 accepted, 53.8 -> 53.6 ms, inert); 2 slots step 60.2 -> 53.4 ms sampled n7 seed1500
+(-11.3 %, 67.2 -> 73.0 t/s/slot), 68.0 -> 61.7 ms greedy n7 (-9.3 %), 63.5 -> 60.1 ms greedy n-max 3 (-5.4 %,
+text identical `148300076b`), 67.2 -> 68.1 ms greedy n-max 15 (**+1.3..1.5 %**; the PR's gfx1100 single run read
+-1.5 %, disclosed); 4 slots 107.3 -> 91.2 ms sampled n7 (-15.1 %), 136.2 -> 119.5 ms greedy n7 (-12.3 %, accepted
+5787 -> 5809 of 7200, matching the PR's 5809), 92.3 -> 79.2 ms greedy n-max 3 (-14.2 %).  Multi-slot text moves by
+design (a new numerics reference, `GREEDY-PURITY.md` §145); single-slot is the text oracle.
+
+**Findings / adaptations:** (1) added the default-on kill switch `LLAMA_KV_ISWA_EQUAL_BATCH` (`=0` restores
+`split_seq`), verified byte-identical to stock on 2-slot greedy n7 (`e1e936565c`, 5941/7010, 68.0 ms vs default
+`cf16f54016`, 5957/7047, 61.6 ms); (2) added `tests/test-batch-alloc.cpp` `seqs_equal_predicate` (accept: two
+equal-length singleton sets fitting one ubatch + `split_equal` keeps both whole; decline: unequal lengths, wider than
+`n_ubatch`, one sequence, coupled token) — 64 tests / 454 assertions, 0 failures; (3) `DIAGNOSTIC.md` /
+`ENVIRONMENT.md` §78 and `GREEDY-PURITY.md` §145, no numeric-defaults row (host batching, no prefill-logit change;
+canonical `gate-prefill-logits.sh` **0.000000 / 100.000 %**); (4) **pre-existing finding reported, not fixed:**
+`scripts/gate-server-arms.sh` cannot run its Flash-Next arms on this box (hard-coded
+`.../Flash-Next/Qwen3.8-Flash-Next-DFlash2-Q8_0.gguf` missing; the file lives under `shared/` with a symlink in
+`GSQ-RCO-IQ3_S/`), and its `35b10` baseline is stale on stock r688 and this tree alike (`0.82857 / a326ff3bdb3b`
+both slots vs recorded `0.59559 0.60000 / 10050d7d1b2f df3deb00c56b`); this PR leaves that arm identical
+(stock == PR).  Left for the maintainer as a separate decision.
+
+**Integration.**  PR merged into `main` (`1d82654684cabf29aa0e8a7fc1a8d42e9854806f`) for the formal merged-PR acknowledgement; submission archived
+whole at `archive/work/pr-685-drafts-one-pass-r684/` (no stub) with `RESOLUTION.md`.  Change folded into block
+`0012` (`scripts/fold-into-blocks.py`, owner = last old block touching `llama-batch.cpp`, `llama-batch.h`,
+`llama-kv-cache-iswa.cpp` = `0012`; explicit owner for `tests/test-batch-alloc.cpp` = `0012`, no old block touched
+it); every untouched rung preserved.  Patches regenerated (`0012`..`0300` + net); `release.json` derived
+`v20-96585a55b-r689` (base `96585a55b`, tree `50c5574817dd1be6fc22eb97dcdbe73907f8d0ba`, tip `236bc7cb9`, 20
+official + `0300` = 21 default blocks, 0 optional).
+
+**Validation (tree `50c5574817dd1be6fc22eb97dcdbe73907f8d0ba`, derived tip `236bc7cb9`, release
+`v20-96585a55b-r689`).**  `scripts/validate-set.sh` PASS (strict 21/21 fresh-tarball apply, tree match, whitespace
+OK, closure 17 within ratchet 32, block syntax 73 within 76, rung 0 unexplained / 0 moved / 1 new env, hub churn 0,
+credit 66 handles / 265 rows / 0 debt, numeric register 84 rows); `check-credit.sh` PASS; `check-gen-docs.sh` OK;
+`check-shlib-symbols.sh` 16/16; `check-offline-tests.sh` PASS (4 environment-exempt); `check-gpu-faults.sh` clean;
+`gate-optional-build.sh` SKIP (0 optional).  Canonical `gate-prefill-logits.sh` **0.000000 / 100.000 %**.
+Coherence: gfx1201 Qwen3.5-4B Q8_0 `111 chars sha=7e6229b260f6` (1-GPU layer + 3-GPU tensor), gfx1100 9B
+`116 chars sha=0fcee4c7c9cb`, gfx1151 4B `111 chars sha=7e6229b260f6` and 9B `116 chars sha=0fcee4c7c9cb`.  MTP
+four-axis Protocol A (Qwen3.6-35B-A3B UD-Q4_K_M, 1 GPU, `-n 3000`, bf16 KV, `-b/-ub 1024`, canonical penalties,
+`draft-mtp n3` vs none): `none == draft-mtp` all axes R `8910 2410a21f3f75`, P `5910 4ee8cc6513e5`, C
+`12666 cc067c8ccfd9`, K `2167 5ebd156073f6`; acceptance 0.75801 / 0.71993 / 0.87874 / 0.99462; rates
+112.4->212.7 / 110.2->199.4 / 112.7->236.6 / 113.2->253.9 t/s.  `llama-batched-bench -npp 16 -ntg 32 -npl 1,4,8`
+rc 0 (TG 97.87 / 305.72 / 433.21 t/s).  Block-0012 gates: `gate-ckpt-reuse.sh` PASS (keep 3, created 5<8, A1-A4
+text identical, journal clean); `gate-state-pipe.sh` PASS (pipe/copy0/pipe1/read1/banded/banded0 5/5 cycles
+byte-identical to sync, journal clean); `gate-seqpar.sh` PASS (OFF base recorded from the pre-change r688 tree;
+ON==OFF `c2179b4c31a2`, KLD -0.000000 / 99.990 %, `-sm relaxed-tensor` engages, journal clean).
+`gate-dflash2-adaptive.sh` PASS (greedy `178f9fae450f` on==off, sampled gain 1.1969x, two-slot smoke clean,
+journal clean); `gate-spec-purity.sh --no-probe --no-four-axis` PASS (plain==draft-mtp 3-device tensor: q8_0
+`94d1f9071ec4`, bf16 `9fde951db8b9`).  Cross-arch whole-set `all` builds rc 0 at tree `50c55748` on gfx1100
+(`fingon`) and gfx1151 (`halo`); `test-batch-alloc` 64 tests / 454 assertions, 0 failures on all three boxes; GPU
+journals clean on soar/fingon/halo.  Gate evidence recorded on tree `50c55748` for all of the above.
+
+**Records.**  `patches/README.md` 261229.006; `DIAGNOSTIC.md` / `ENVIRONMENT.md` §78; `scripts/numeric-defaults.tsv` unchanged (84 rows, no new row); `GREEDY-PURITY.md` §145; `INVARIANTS.md` r689; `CONTRIBUTORS.md` PR #685;
+`MANIFESTS.md` verification row; `benchmarks/2026-12-29-pr685-drafts-one-pass.md`;
+`archive/work/pr-685-drafts-one-pass-r684/` with `RESOLUTION.md`; `wip/CAMPAIGNS.md` archive entry.
+
 ## 261229.005 (r688) -- release actions: `v20-96585a55b-r688` tagged/pushed, fork `rdna-boosts` refreshed; container publish owed
 
 **Release state.**  Integration commit `79e70ee709779b16df8754a6a66b895cd9084c63` on `main` tagged annotated

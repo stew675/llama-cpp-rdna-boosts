@@ -1933,3 +1933,9 @@ gates the `ffn_act_f32` F32-store elision.  The new censuses (`GGML_CUDA_TOP_K_F
 option, tuning value or CLI flag was added; every feature is beneficial and default ON with a `FEATURE=0`/value
 kill switch, and all are recorded as `exact` rows `r686-nemochonk-*` in
 [`scripts/numeric-defaults.tsv`](scripts/numeric-defaults.tsv).
+
+## 78. (pointer) Equal-length non-causal ubatch merge — a kill switch, not an end-user variable
+
+`LLAMA_KV_ISWA_EQUAL_BATCH` (default ON; `=0` restores the per-sequence split) added in `v20-96585a55b-r689`
+(contributor PR #685, block `0012`) is catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §78.  No end-user option,
+tuning value or CLI flag was added.
