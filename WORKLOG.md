@@ -16,6 +16,22 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261228.034 (r684, campaign) -- nemochonk-followup: 6B WIP patch backed up + optimization continuation prompt
+
+Saved the 6B WIP as `wip/nemochonk-followup/patches/0001-ffn-act-f32-elide-on-bf16-producer.patch` (sha256
+`16858e7367ff131784d2dd2c6f0ccf09e2be83bca25cfc2091894b2fc2ee7f02`, matches the git diff of local `~/llama.cpp`
+branch `wip/nemochonk-followup-r684` at `e0f521f1f` vs r684 `dc4e2bfc4`) and added `patches/README.md`.  Added
+`wip/nemochonk-followup/NEXT-SESSION-PROMPT.md` for the next optimization session: maintenance directive is
+**more measured gains before promoting anything**, so the prompt is WIP-only (no delivery `patches/`/release.json/
+block/`TODO.md` changes without approval) and ranks targets by the r684 profile (decode routed MXFP4 FP4-L2/L3 at
+~26 % of MTP-3 decode, decode `fillBuffer`/host staging ~10 %, prefill routed MXFP4 22-23 % + act 5.9 %, dense
+hipBLASLt 24-25 %, indexer 4-8 %, GDN 12 %, HC norm 8 %, FA 8-11 %, small items), with anchors, hygiene,
+do-not-redo list and per-candidate definition of done.  Updated campaign README/HANDOVER pointers.  Nothing in
+delivery `patches/`, `release.json`, `TODO.md` changed; `~/llama.cpp` remains on `rdna-boosts` at r684 with
+`build-rocm` at that tree.
+
+## 261228.024 (r684, campaign) -- nemochonk-followup re-baselined on r684: profiles, STEP 7 long-context/MTP/residency, STEP 6 closures, WIP `ffn_act_f32` F32-store elision
+
 ## 261228.033 (r684, campaign) -- nemochonk-followup re-baselined on r684: profiles, STEP 7 long-context/MTP/residency, STEP 6 closures, WIP `ffn_act_f32` F32-store elision
 
 Picked up `wip/nemochonk-followup/` against the current delivery (`v20-96585a55b-r684`, tree

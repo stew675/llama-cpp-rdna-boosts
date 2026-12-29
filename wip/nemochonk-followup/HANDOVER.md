@@ -40,6 +40,9 @@ engine source code; this is an independent implementation on the llama.cpp deliv
     `patches/0001-ffn-act-f32-elide-on-bf16-producer.patch`), exact on the anchors, `ffn_act_f32_kernel`
     86.6 -> 66.9 ms at 32K; not in delivery, promotion is the maintainer's decision;
   - FP4-L2..L6 remain unmeasured leads (L1 still refuted); no delivery patch/TODO changed.
+- **Continuation:** `NEXT-SESSION-PROMPT.md` is the optimization pass for a fresh session (maintainer wants more
+  gains before promoting anything); 6B WIP is saved at
+  `patches/0001-ffn-act-f32-elide-on-bf16-producer.patch` (see `patches/README.md`).
 - **Remaining to close the campaign:** maintainer decision on the 6B WIP promotion (and its owed gates:
   `gate-prefill-logits.sh`, `gate-host-pool.sh`, `gate-nemochonk-decode.sh`, cross-arch, `validate-set.sh`), any
   FP4-L2/L3 decode-profile experiment, and the close/archive move to `archive/work/nemochonk-followup/`.

@@ -51,7 +51,8 @@ commit.  Never push `~/llama.cpp` upstream.
 **Where to start.** `HANDOVER.md` (current state, anchors, remaining work, continuation prompt),
 `MEASUREMENTS.md` (2026-12-28 r684 re-baseline: anchors, 32K/131K profiles, long-context prefill vs STEP 0,
 r667 deep-context MTP follow-up, 262144 residency, STEP 6 decomposition/closures, the 6B WIP),
-`PLAN.md` (STEP 6/7 plan with oracles and exit criteria), `FP4-LEADS.md` (L2-L6 + refuted L1), and the archived
+`PLAN.md` (STEP 6/7 plan with oracles and exit criteria), `FP4-LEADS.md` (L2-L6 + refuted L1), `NEXT-SESSION-PROMPT.md`
+(the optimization continuation prompt; maintainer wants more gains before promoting anything), and the archived
 record `archive/work/nemochonk-prefill/MEASUREMENTS.md` §§21-§33.  `prompts/` and `tools/` are copies of the
 harness material needed to reproduce the archived measurements; `patches/` holds the local WIP backup(s) cut
 against r684.
