@@ -247,6 +247,18 @@ combined `-p 512 -n 32 -r 2 -at f32,bf16`: F32 pp512 4128.06 / tg32 96.64 t/s, B
 `8410e4da2a58` long, `e0029f8efdf1` 30-token); F32 coherence `7e6229b260f6` unchanged on 1 GPU and 3-GPU
 tensor.  Backup patch `patches/0010-*.patch`; details in §15 of [`MEASUREMENTS.md`](MEASUREMENTS.md).
 
+### 2.4.7 Campaign-branch progress (2026-12-28, eleventh unit, `~/llama.cpp` `5738cc49a`)
+
+The RDNA4 chunked GDN KKT/scan kernels now read BF16 q/k/v directly instead of converting through
+`gdn_cvt_bf16_f32_kernel` and an F32 scratch.  KKT stage/non-stage use the native bf16 fragment loaders, the
+scan prefetch loads `uint4` directly, and strides come from the BF16 tensor; a 16-byte alignment/stride check
+keeps the old cvt path as fallback and `GGML_CUDA_GDN_CHUNKED_BF16_CVT=1` forces it for A/B.  Direct and cvt
+paths are hash-identical (30-token `e0029f8efdf1`, ~100-token multi-chunk `cd26420a68b2`).  Prefill profile
+total kernel time 223.19 -> **216.42 ms** (F32 224.44 ms; `gdn_cvt_bf16_f32_kernel` gone); same-build BF16 A/B
+avg **+1.3%**.  BF16 hashes unchanged (`21760620d4ab` short / `8410e4da2a58` long); F32 coherence
+`7e6229b260f6` unchanged.  Backup patch `patches/0011-*.patch`; details in §16 of
+[`MEASUREMENTS.md`](MEASUREMENTS.md).
+
 ### 2.5 Profile evidence (Qwen4-35B-A3B GSQ-RCO-IQ3_S)
 
 Server on the `runme` recipe (Q8_0 KV, 262144 context, `--spec-type draft-mtp --spec-draft-n-max 2`,

@@ -672,3 +672,33 @@ Checks / measurements (gfx1201, Qwen4 Q4_K_M):
 Remaining items: the GDN BF16 scratch conversion (`gdn_cvt_bf16_f32_kernel` 3.56 ms), the BF16 `hc_gate_mix`
 decline (extra `dsv4_hc_pre` + stock Q8_0 MMQ gate), `dsv4_hc_pre<bf16>` 6.27 ms vs F32 3.69 ms, and then the
 campaign gates (default F32 prefill-logit 0.000000, BF16 KLD/test-backend-ops/MTP/server, cross-arch).
+
+---
+
+## 16. Session checkpoint 2026-12-28, eleventh unit (campaign branch `bf16-act-perf` commit `5738cc49a`)
+
+Backup patch `patches/0011-bf16-act-perf-read-BF16-GDN-q-k-v-directly-in-the-ch.patch`.
+
+Landed:
+* `gated_delta_net_chunked_bf16.cu`: the RDNA4 chunked KKT (`gdn_bf16_kkt_cuda`) and scan
+  (`gdn_bf16_scan_cuda`) kernels take `const void *` q/k/v plus a BF16 flag, and load BF16 q/k/v directly
+  instead of going through `gdn_cvt_bf16_f32_kernel` and an F32 scratch.  KKT stage/non-stage paths use the
+  native bf16 fragment loaders (`uint2` / `gdn_fragGo`); the scan prefetch loads `uint4` directly and the q
+  fragment uses `gdn_fragGo`.  Element strides come from the BF16 tensor's `nb[1..3] / 2`.  A 16-byte
+  data-alignment and 8-element stride check keeps the old conversion path as a fallback;
+  `GGML_CUDA_GDN_CHUNKED_BF16_CVT=1` forces it for A/B.
+
+Checks / measurements (gfx1201, Qwen4 Q4_K_M):
+* BF16 greedy hashes unchanged: short 88 chars `21760620d4ab`; long 64 chars `8410e4da2a58`; 30-token 105 chars
+  `e0029f8efdf1` identical with `GGML_CUDA_GDN_CHUNKED_BF16_CVT=1`; a ~100-token multi-chunk prompt 68 chars
+  `cd26420a68b2` identical with and without the switch.
+* F32 coherence Qwen3.5-4B Q8_0 n24 seed 42 remains `111 chars sha=7e6229b260f6` on 1 GPU (`-sm layer`).
+  GPU fault check clean.
+* Prefill profile (`llama-bench -p 512 -n 0 -r 1 -at bf16`): BF16 total kernel time 223.19 -> **216.42 ms**
+  (F32 224.44 ms).  `gdn_cvt_bf16_f32_kernel` gone; `gdn_bf16_scan_cuda<64>` 3.32 ms/60, `gdn_bf16_kkt_cuda<2,true>`
+  0.76 ms/60, `gated_delta_net_cuda<bf16>` 0.93 ms/60.
+* Same-build BF16 A/B (`llama-bench -p 512 -n 0 -r 1 -at bf16`, two interleaved rounds): default 4082.61 /
+  4116.93 t/s vs `GGML_CUDA_GDN_CHUNKED_BF16_CVT=1` 4053.23 / 4043.54 t/s = avg **+1.3 %**.
+
+Remaining optional item: BF16 `hc_gate_mix` decline (extra `dsv4_hc_pre` ~2.6 ms and stock Q8_0 MMQ gate),
+then the campaign gates.

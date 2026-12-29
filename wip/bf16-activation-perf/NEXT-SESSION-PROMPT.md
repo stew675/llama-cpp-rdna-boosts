@@ -2,19 +2,19 @@
 
 You are continuing the `bf16-activation-perf` campaign in `/home/stew675/llama-cpp-rdna-boosts`
 (delivery repo) and `~/llama.cpp` (experimental checkout). Read `AGENTS.md` first, then
-`wip/bf16-activation-perf/README.md` and `wip/bf16-activation-perf/MEASUREMENTS.md` (especially §13-§15).
+`wip/bf16-activation-perf/README.md` and `wip/bf16-activation-perf/MEASUREMENTS.md` (especially §14-§16).
 
 ## State to start from
 
-- Delivery repo: branch `main`; campaign records up to worklog `261228.027`.  Delivery
+- Delivery repo: branch `main`; campaign records up to worklog `261228.028`.  Delivery
   `patches/`, `release.json` and block structure are UNCHANGED; do not edit them without explicit
   maintainer approval.
-- Experimental code tree: `~/llama.cpp`, local branch `bf16-act-perf`, HEAD **`17febca51`**
-  (tree `42283a880ab7842806264d4a865708dee9d64871`), based on
+- Experimental code tree: `~/llama.cpp`, local branch `bf16-act-perf`, HEAD **`5738cc49a`**
+  (tree `eb9a64ed3564225511442341eea7b30c6963988c`), based on
   `dc4e2bfc47e7f04973a671be79248351f90dadfe` (r684).  Branch is local-only and NOT pushed.  Built in
-  `~/llama.cpp/build-rocm` at `17febca51`.
+  `~/llama.cpp/build-rocm` at `5738cc49a`.
 - **Backup patches** (restore if `~/llama.cpp` is missing or needs rebuilding):
-  `wip/bf16-activation-perf/patches/0001-*.patch`..`0010-*.patch`.  Restore with:
+  `wip/bf16-activation-perf/patches/0001-*.patch`..`0011-*.patch`.  Restore with:
   ```bash
   cd ~/llama.cpp && git checkout -b bf16-act-perf dc4e2bfc4 \
     && git am /home/stew675/llama-cpp-rdna-boosts/wip/bf16-activation-perf/patches/0001-*.patch \
@@ -26,9 +26,10 @@ You are continuing the `bf16-activation-perf` campaign in `/home/stew675/llama-c
               /home/stew675/llama-cpp-rdna-boosts/wip/bf16-activation-perf/patches/0007-*.patch \
               /home/stew675/llama-cpp-rdna-boosts/wip/bf16-activation-perf/patches/0008-*.patch \
               /home/stew675/llama-cpp-rdna-boosts/wip/bf16-activation-perf/patches/0009-*.patch \
-              /home/stew675/llama-cpp-rdna-boosts/wip/bf16-activation-perf/patches/0010-*.patch
+              /home/stew675/llama-cpp-rdna-boosts/wip/bf16-activation-perf/patches/0010-*.patch \
+              /home/stew675/llama-cpp-rdna-boosts/wip/bf16-activation-perf/patches/0011-*.patch
   ```
-  Verify the tip tree is `42283a880ab7842806264d4a865708dee9d64871` before building; do not apply
+  Verify the tip tree is `eb9a64ed3564225511442341eea7b30c6963988c` before building; do not apply
   these patches to `rdna-boosts` delivery patches or push them until a measured win and maintainer
   approval.
 - Campaign records: `wip/bf16-activation-perf/README.md` and `MEASUREMENTS.md`; update both as you
@@ -36,7 +37,7 @@ You are continuing the `bf16-activation-perf` campaign in `/home/stew675/llama-c
   No new `TODO.md` items without asking the maintainer first; no delivery block/patches edits without
   explicit approval.
 
-## Already implemented on `bf16-act-perf` (units 1-10)
+## Already implemented on `bf16-act-perf` (units 1-11)
 
 Units 1-5 (`7a625fefe`, `5a354f4a3`, `337738db3`, `1144b89ab`, `0ae8d9dbd`) are summarised in
 `MEASUREMENTS.md` §6-§10: native BF16 matmul result stores + MMVQ/MMVF fusions (exact MMB helpers
@@ -70,8 +71,12 @@ Units 6-8 (this session):
   (shared-expert gate M=1) shapes; the split tile widens BF16 B loads exactly to float and the
   tiny-M kernel reuses its `XBF16` path.  Replaces the cuBLAS fallback (MT64x64x16 11.31 ms ->
   mmb_f32split 5.63 ms; F32 1.93 -> BF16 0.86 ms).
+- Unit 11 `5738cc49a` — BF16 GDN q/k/v read directly in the RDNA4 chunked KKT/scan kernels: native
+  bf16 fragment loaders, direct `uint4` scan prefetch, strides from the BF16 tensor; kills
+  `gdn_cvt_bf16_f32_kernel` (3.56 ms).  16-byte alignment/stride fallback keeps the cvt path;
+  `GGML_CUDA_GDN_CHUNKED_BF16_CVT=1` forces it for A/B (hash-identical).
 
-## Current measurements (gfx1201, 1x R9700, `17febca51`)
+## Current measurements (gfx1201, 1x R9700, `5738cc49a`)
 
 Qwen4-35B-A3B Q4_K_M (`llama-bench -p 512 -n 32 -r 2 -at f32,bf16`, model
 `/llm/models/Qwen4/35B-A3B/Q4_K_M/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf`):
@@ -79,38 +84,30 @@ Qwen4-35B-A3B Q4_K_M (`llama-bench -p 512 -n 32 -r 2 -at f32,bf16`, model
 | arm | pp512 t/s | tg32 t/s |
 |---|---:|---:|
 | F32 default | 4128.06 ± 25.29 | 96.64 ± 1.40 |
-| BF16 at unit 9 (`79f6f5e49`) | 3887.46 ± 191.98 | 96.29 ± 1.50 |
-| BF16 at unit 10 (`17febca51`) | **4081.75 ± 78.76** | **96.44 ± 1.55** |
+| BF16 at unit 10 (`17febca51`) | 4081.75 ± 78.76 | 96.44 ± 1.55 |
+| BF16 at unit 11 (`5738cc49a`) | prefill profile **216.42 ms** vs F32 224.44 ms | ~parity |
 
-BF16 prefill is ~98-99 % of F32 and decode ~parity (box jitter high; standalone `-p 512 -n 0 -r 2
--at f32,bf16`: F32 4130.97 ± 7.29, BF16 4043.16 ± 0.85 t/s = ~98 %).  Prefill profile kernel time
-is now **223.19 ms BF16 vs 224.44 ms F32**.  Unit 9 same-build A/B: +9.0 % prefill
-(`GGML_CUDA_DISABLE_MOE_KQ_GEMM=1`); unit 10 same-build A/B: +1.4 % avg
-(`GGML_CUDA_MMB_F32SPLIT=0 GGML_CUDA_MMB_TINY_M=0`).
+BF16 prefill is now slightly faster than F32 in kernel time; decode ~parity.  Same-build A/Bs:
+unit 9 +9.0% (`GGML_CUDA_DISABLE_MOE_KQ_GEMM=1`), unit 10 +1.4%
+(`GGML_CUDA_MMB_F32SPLIT=0 GGML_CUDA_MMB_TINY_M=0`), unit 11 +1.3%
+(`GGML_CUDA_GDN_CHUNKED_BF16_CVT=1`).
 
-Checks green on `17febca51`:
-- Qwen4 Q4_K_M BF16 greedy hashes: short 5-token prompt 88 chars `sha=21760620d4ab`; long 9-token
-  prompt 64 chars `sha=8410e4da2a58`; 30-token prompt 105 chars `sha=e0029f8efdf1`.  The long and
-  30-token hashes are identical across `GGML_CUDA_DISABLE_MOE_KQ_GEMM=1`,
-  `GGML_CUDA_DISABLE_MOE_MMQ_FUSION=1`, both together, and `GGML_CUDA_DISABLE_FUSED_ADDMUL=1`
-  (chain-exact); the short decode-band hash is unchanged from before unit 9.
+Checks green on `5738cc49a`:
+- BF16 greedy hashes: short 88 chars `21760620d4ab`; long 64 chars `8410e4da2a58`; 30-token 105 chars
+  `e0029f8efdf1`; ~100-token multi-chunk 68 chars `cd26420a68b2` (identical with
+  `GGML_CUDA_GDN_CHUNKED_BF16_CVT=1`).  The long/30-token hashes are chain-exact across the MoE
+  exact/stock/fusion/addmul switches.
 - F32 coherence Qwen3.5-4B Q8_0 n24 seed 42: `111 chars sha=7e6229b260f6` on 1 GPU (`-sm layer`)
   and 3 GPUs (`0,1,2 -sm tensor`).
 - GPU fault check clean (`scripts/check-gpu-faults.sh`).
 
 ## Next steps in priority order
 
-1. **Optional further BF16 tuning (kernel time is now slightly below F32, gap ~98 %):**
-   - Remove the GDN BF16 scratch conversion (`gdn_cvt_bf16_f32_kernel` 3.56 ms) by templating the
-     chunked KKT/scan q/k/v loads on input type (BF16 loads directly, half the bytes).
-   - BF16 `hc_gate_mix` declines (`hc_gate_mix_try_fuse` path (b) requires `pre->type == F32`;
-     `ggml_cuda_hc_gate_mix` requires `lo->type == F32`), leaving an extra `dsv4_hc_pre<bf16>`
-     (6.27 ms/158 vs F32 3.69 ms/78) and stock Q8_0 MMQ for the gate.  Extend that path to BF16
-     streams only with chain-exact rounding and KLD evidence.
-   - Do not blanket-relax the exact dense MMB F32 predicates (prior aperture fault) nor the
-     i8/fp8/q80/iq4nl/q50/iq3s/kquant MMB helpers (unit 1 aperture fault).
-2. **Decode:** ~parity with F32 (`tg32` 96.44 vs 96.64); no urgent decode item.
-3. **Then run the campaign gates before proposing any delivery fold:**
+1. **Optional remaining BF16 item:** BF16 `hc_gate_mix` declines (`hc_gate_mix_try_fuse` path (b)
+   requires `pre->type == F32`; `ggml_cuda_hc_gate_mix` requires `lo->type == F32`), leaving an extra
+   `dsv4_hc_pre<bf16>` (~2.6 ms) and stock Q8_0 MMQ for the gate.  Extend that path to BF16 streams
+   only with chain-exact rounding and KLD evidence.
+2. **Then run the campaign gates before proposing any delivery fold:**
    - default F32: coherence Qwen3.5-4B `7e6229b260f6` (1 GPU + `-sm tensor`), canonical
      `scripts/gate-prefill-logits.sh` must stay `0.000000 / 100.000 %`, `validate-set.sh` only if
      patch artifacts change.
@@ -120,7 +117,7 @@ Checks green on `17febca51`:
      Qwen4, server `runme` shape (target + MTP draft both `act_type = bf16`, 0 declines),
      `llama-bench` matrix.
    - cross-arch: `ssh fingon` (gfx1100/RDNA3) and `ssh halo` (gfx1151/RDNA3.5) once stable.
-4. If the campaign yields a measured win, fold into the owning blocks only after reporting findings
+3. If the campaign yields a measured win, fold into the owning blocks only after reporting findings
    and explicit maintainer approval.  Never create/renumber/move a block or edit `TODO.md` without
    asking first.  If BF16 still loses materially after full coverage, record evidence and decide
    with the maintainer whether to keep BF16 opt-in or decline it.

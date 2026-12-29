@@ -16,6 +16,25 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261228.028 (r684, campaign) -- bf16-activation-perf: BF16 GDN q/k/v read directly in chunked kernels (`5738cc49a`)
+
+Continued the `wip/bf16-activation-perf/` campaign on local `~/llama.cpp` branch `bf16-act-perf` (delivery
+`patches/`, `release.json` and block structure untouched; branch local-only).  Unit 11 removes the BF16 GDN
+scratch conversion (`gdn_cvt_bf16_f32_kernel`, 3.56 ms on Qwen4 prefill): the RDNA4 chunked KKT and scan kernels
+now take `void *` q/k/v plus a BF16 flag, load the BF16 rows directly (native bf16 fragment loaders in KKT
+stage/non-stage, direct `uint4` loads in the scan prefetch), and take element strides from the BF16 tensor.  A
+16-byte alignment/stride check keeps the old conversion path as a fallback; `GGML_CUDA_GDN_CHUNKED_BF16_CVT=1`
+forces it for A/B.  Direct and cvt paths are bit-identical on the greedy hashes: 30-token `e0029f8efdf1` and a
+~100-token prompt `68 chars sha=cd26420a68b2`, identical with and without the switch.  Prefill profile total
+kernel time 223.19 -> **216.42 ms** (F32 224.44 ms); `gdn_cvt_bf16_f32_kernel` gone, `gdn_bf16_scan` 3.32 ms and
+`gdn_bf16_kkt` 0.76 ms.  Same-build BF16 A/B (`llama-bench -p 512 -n 0 -r 1 -at bf16`, two interleaved rounds):
+default 4082.61 / 4116.93 t/s vs `GGML_CUDA_GDN_CHUNKED_BF16_CVT=1` 4053.23 / 4043.54 t/s (avg **+1.3 %**).
+BF16 short/long hashes unchanged (`21760620d4ab` / `8410e4da2a58`); F32 coherence Qwen3.5-4B Q8_0 n24 seed 42
+`7e6229b260f6` unchanged on 1 GPU; GPU fault check clean.  Backup patch
+`wip/bf16-activation-perf/patches/0011-bf16-act-perf-read-BF16-GDN-q-k-v-directly-in-the-ch.patch` (tree
+`eb9a64ed3564225511442341eea7b30c6963988c`); records in `MEASUREMENTS.md` §16, `README.md`,
+`NEXT-SESSION-PROMPT.md`.
+
 ## 261228.027 (r684, campaign) -- bf16-activation-perf: F32-weight MMB tiny-M/f32-split on BF16 activations (`17febca51`)
 
 Continued the `wip/bf16-activation-perf/` campaign on local `~/llama.cpp` branch `bf16-act-perf` (delivery
