@@ -9,7 +9,7 @@ TEMP="${TEMP:-1.0}"
 MODEL=/llm/models/Glimmer-1.5/30B/Q4_K_XL/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf
 DRAFT=/llm/models/Glimmer-1.5/30B/Q4_K_XL/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf
 PROMPT=/home/stew675/llama-cpp-rdna-boosts/prompts/prose-rdna-boosts.txt
-env "$@" HIP_VISIBLE_DEVICES=0 timeout 120 "$BIN" \
+env -u TEMP "$@" HIP_VISIBLE_DEVICES=0 timeout 120 "$BIN" \
   -m "$MODEL" -md "$DRAFT" \
   --spec-type draft-dflash2 --spec-draft-n-max "$NMAX" --draft-p-min 0 \
   -ngl 999 --n-gpu-layers-draft 999 \

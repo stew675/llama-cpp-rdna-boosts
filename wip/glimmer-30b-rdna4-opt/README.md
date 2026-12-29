@@ -171,6 +171,76 @@ Kernel trace of the reporter config (n=64, 15 draft steps, ~630 ms of generation
    greedy D2H skip saved ~3.5 ms/step on CPU-sampled greedy; our backend sampler path needs profiling to
    see why it is still slower here (maybe per-sample `llama_synchronize` x2).
 
+## Session 2026-12-29 (r686), part 2 — RDNA4 `MMQ_FEW_MULTI` candidate + f16/q8 KV diagnosis
+
+### Change kept (bit-identical candidate)
+
+`patches/0002-mmq-few-multi-rdna4.patch`: enables the delivery's existing `GGML_CUDA_MMQ_FEW_MULTI` fusion
+(neighbouring dense MUL_MATs sharing `src1` at 9..16 columns -> one wide-kernel launch) on RDNA4 as well as
+RDNA3_0.  The census (`GGML_CUDA_RDNA_FEW_WAVES_LOG=1`) confirms Glimmer's Q/K/V (`n=3`) and FFN gate/up (`n=2`)
+are fused at ncols 16 (draft) and 13/10 (wide target verify).  A fourth matrix is not reached here: `wqkv_gate`
+shares `cur` with Q/K/V but sits after attention in the graph, so it is not a consecutive neighbour.
+
+Reporter quick arm (1x R9700, gfx1201, idle box, temp 1.0, seed 42), `GGML_CUDA_MMQ_FEW_MULTI=0` vs default on
+the same build with `0001` + `0002`:
+
+| arm | multi off | multi on |
+|---|---:|---:|
+| f16 KV, default `p_cum=0.3` (30 draft calls, 175 gen tokens, 97 acc) | 1294.45 ms / 98.11 t/s | **1281.63 ms / 99.09 t/s** (repeat 1279.75 / **99.24**) |
+| f16 KV, `LLAMA_DFLASH2_P_CUM=0` fixed width 15 (31 calls, 456 tokens, 96 acc) | 1313.48 / 1315.94 ms (96.69 / 96.51) | **1288.52 / 1289.81 ms (98.56 / 98.46)** |
+| q8_0 KV, default `p_cum=0.3` | 1442.94 ms / 88.01 t/s | 1438.12 ms / 88.31 t/s |
+| q8_0 KV, `p_cum=0` fixed width | 1418.02 ms / 89.56 t/s | **1404.41 ms / 90.43 t/s** |
+
+`llama-bench` top-line parity: pp9 284.28 -> 288.25, pp16 484.60 -> 490.58, pp512 1451.49 -> 1452.56 t/s
+(multi off -> on).  The old gfx1201 multi trial quoted in `INVARIANTS.md` was not reproduced with the current
+wide kernel (`max_waves=9`); the `max_waves=12` variant was slower (fixed-width f16 1293.7/1296.1 vs
+1288.5/1289.8 ms) and was reverted.  Same-seed greedy f16 text is identical on/off (`452 chars
+sha=02b981f1f8ed`); `test-logits-width-probe` PASS (worst maxdiff 0, covers W1..8; multi is exact by
+construction and covered by the text hash + census).
+
+### Lead 1 closure: fused gate+up+SwiGLU is low-value
+
+In the n=64 generation window the SwiGLU GLU kernel itself is ~1.6 ms (+ ~1.6 ms of its q8_1-fused form) out of
+585 ms of generation kernels (~0.5 %), so fusing the epilogue into the few-row WMMA kernel is not worth the
+kernel complexity.  The multi launch already removes the duplicate `src1` quantise/launch for gate/up.
+
+### Lead 2 correction: q8_0 is already staging; pre-growing the arena is not the lever
+
+`fattn_stage_try_get` logs the "a staged FA op is running inside a graph capture ... reads the K/V cache
+natively" warning on the **first capturing call regardless of whether the arena already fits**.  On this model
+the arena grows to 16 MiB during prefill (`FA_STAGE ... alloc=16.0 MiB`) while the per-layer request is ~9 MiB
+(full `n_ctx` K+V), so the W16 verify/draft requests are served from it.  The q8_0 profile shows
+`dequantize_block_q8_0_f16` running 2x per FA op (1606 calls for 803 FA ops) — staging conversion is active,
+not bypassed.  `GGML_CUDA_GRAPH_MAX_TOKENS=8` (no capture at width 16) did not improve q8 (default 88.68 vs
+88.64 t/s; fixed-width 89.21 vs 89.56).  The real q8 cost is the per-step conversion over the full `n_ctx`
+extent plus q8 KV writes (FWHT) and native q8 FA kernels.
+
+Related baseline caveat: f16 KV is a genuine config win, but the temp-1.0 quick arm's +11 % is partly workload
+divergence from greedy drafting (`LLAMA_DFLASH2_P_CUM=0.3` produced 175 vs 192 draft tokens).  At fixed
+width (`p_cum=0`) f16 still wins 1317 vs 1419 ms (~7.8 %); plain `llama-bench` tg128 is only +1.5 %
+(37.28 vs 36.74 t/s; d4096 36.65 vs 36.12).  Note: exporting `TEMP=0` into the child breaks ROCm
+(`hipStreamCreateWithFlags` OOM); `scripts/quick.sh` now passes `env -u TEMP` to the child.
+
+### Lead 3 / 4 notes (not implemented)
+
+- Kernel-gap trace: one-time first-capture gap (~4 ms f16), a recurring ~1.1 ms/step gap between draft/batch
+  prep and `ggml_cuda_ain_batch_kernel` (the draft-lattice D2H/sync boundary), and ~0.3 ms/step around
+  `softcap -> ain_batch`; the many ~4 us inter-kernel gaps are profiler/dispatch overhead.  Still ~2 ms/step
+  of host/sync headroom, but the path is the draft/target round-trip rather than a single sampler knob.
+- Ported nothing from ruuts' MIT `github.com/ruuts/muse-glimmer-1.5-r9700` yet (their `0001` contains the same
+  `2xint2` hunk as our `0001`, plus the larger Q4KW in-place repack + coalesced INT32-WMMA decode/prefill,
+  custom FA, norm Q8_G256 producer and top-k).  That remains the route to the 520-567 GB/s GEMM target and the
+  next multi-session task; it must stay a WIP numeric arm until KLD/greedy gates and a maintainer decision.
+
+### Revised next leads
+
+1. Port ruuts' Q4KW in-place repack + coalesced decode kernel as a WIP opt-in numeric arm, starting with
+   repack + decode (T=1..32) on the Glimmer shapes and its KLD/greedy/width gates.
+2. Narrow the q8_0 FA staging conversion to the rows actually attended (SWA 2048 / current `n_kv` instead of
+   full `n_ctx`) to close the remaining q8-vs-f16 gap without extra VRAM.
+3. Draft-lattice D2H/sync (~1.1 ms/step) and host round-trip profiling on the spec path.
+4. Their FP16-WMMA prefill (pp512 1452 -> ~1800 target) after the decode repack lands.
+
 ## Reproduction / tools
 
 All commands pin `HIP_VISIBLE_DEVICES=0`, never run benchmarks in parallel, and `llama-cli` always gets

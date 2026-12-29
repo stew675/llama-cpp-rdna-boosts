@@ -15,6 +15,44 @@ index below.  That is the whole roll-over: one move, one row.
 
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
+## 261229.003 (r686, wip) -- `glimmer-30b-rdna4-opt` session 2: RDNA4 `MMQ_FEW_MULTI` candidate (f16 quick 98.1→99.1-99.2 t/s), f16/q8 KV diagnosis, next leads
+
+**Campaign only — nothing in the delivery.**  No block, no `patches/` change, no TODO handle.  Work is in
+[`wip/glimmer-30b-rdna4-opt/`](wip/glimmer-30b-rdna4-opt/README.md); WIP patch backups in `patches/` are `0001`
+(previous session, unchanged) and new **`0002-mmq-few-multi-rdna4.patch`** (independent of `0001`, applies on
+r686).  `~/llama.cpp` `rdna-boosts` @ `8ae973615` working diff = `0001` + `0002`; `build-rocm` rebuilt at that
+tree.
+
+**Kept candidate (bit-identical).**  `0002`: extend `ggml_cuda_mul_mat_q_few_multi_supported()` from RDNA3_0-only
+to RDNA3_0 or RDNA4 (using `ggml_cuda_rdna_few_waves()`), so the existing `GGML_CUDA_MMQ_FEW_MULTI` shared launch
+fuses Glimmer's Q/K/V (`n=3`) and FFN gate/up (`n=2`) at 9..16 columns (census: `mmq_few_multi type=q4_K n=2/3
+ncols=16/13/10`; a 4th matrix is not reached because `wqkv_gate` is non-adjacent after attention).  Reporter quick
+(f16 KV, temp 1.0, idle 1x R9700): default `p_cum=0.3` multi off 1294.45 ms / 98.11 t/s -> on **1281.63 ms /
+99.09 t/s** (repeat 1279.75 / **99.24**), acceptance unchanged (4.23, 97/175); fixed-width `p_cum=0`: off
+1313.48/1315.94 (96.69/96.51) -> on **1288.52/1289.81 (98.56/98.46)**; q8_0 fixed-width 89.56 -> **90.43**
+(default 88.01 -> 88.31).  Same-seed greedy f16 text identical on/off (`02b981f1f8ed`), width probe PASS; pp9/16/512
+multi off->on 284.28/484.60/1451.49 -> 288.25/490.58/1452.56 t/s (no regression; the old gfx1201 multi trial quoted
+in `INVARIANTS.md` did not reproduce with the current wide kernel).  `max_waves=12` regressed fixed-width f16
+(1293.7/1296.1 vs 1288.5/1289.8 ms) and was reverted to 9.
+
+**Findings.**  (a) Fused gate+up+SwiGLU for few-row WMMA is low-value: the GLU kernel is only ~1.6 ms (+ ~1.6 ms
+q8_1 form) in the 585 ms n=64 generation kernel window (~0.5 %).  (b) Lead 2 correction: the
+`fattn_stage_try_get` false warning is logged on the first capturing call even when the arena already fits (arena
+16 MiB vs ~9 MiB per-layer request), and q8_0 actually runs its staging conversion (1606 `dequantize_block_q8_0_f16`
+calls for 803 FA ops); `GGML_CUDA_GRAPH_MAX_TOKENS=8` did not help q8 (88.68 vs 88.64 t/s).  The q8 cost is
+per-step conversion over full `n_ctx` + FWHT writes, not a missing arena.  (c) f16 KV's +11 % temp-1.0 quick win
+is partly greedy-draft workload divergence (175 vs 192 draft tokens); fixed-width `p_cum=0` still +7.8 % (1317 vs
+1419 ms), plain tg128 only +1.5 % (37.28 vs 36.74 t/s).  (d) `TEMP=0` exported to the child breaks ROCm
+(`hipStreamCreateWithFlags` OOM); `scripts/quick.sh` now passes `env -u TEMP` to the child.  (e) Gap trace: ~4 ms
+one-time first capture, ~1.1 ms/step draft-lattice D2H boundary before `ain_batch`, ~0.3 ms/step softcap boundary;
+the many ~4 us gaps are profiler/dispatch overhead.
+
+**Not implemented / next.**  Cloned the MIT `ruuts/muse-glimmer-1.5-r9700` reference (their `0001` has the same
+`2xint2` hunk as our `0001`, plus Q4KW in-place repack + coalesced INT32-WMMA decode/prefill, custom FA, norm
+Q8_G256 producer, top-k).  Next: port Q4KW repack + decode as a gated WIP numeric arm (target 520-567 GB/s);
+narrow q8_0 FA staging conversion to attended rows (SWA 2048 / active `n_kv`) to close the q8 gap without VRAM;
+profile the draft-lattice D2H/sync; then their FP16-WMMA prefill (pp512 1452 -> ~1800 target).
+
 ## 261229.002 (r686, wip) -- `glimmer-30b-rdna4-opt` session 1: f16 KV +11 % on Glimmer+DFlash2, bit-identical mmq-few Q4_K 2xint2 + q8_1 cache candidate
 
 **Campaign only — nothing in the delivery.**  No block, no `patches/` change, no TODO handle.  Work is in
