@@ -1,0 +1,38 @@
+--- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+@@ -2403,8 +2403,10 @@
+ static int ggml_cuda_ffn_act_q8_1_try_fuse(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i) {
+     static const bool fuse = [] { const char * e = getenv("GGML_CUDA_FFN_ACT_Q8_1"); return e == nullptr || atoi(e) != 0; }();
+     const ggml_tensor * s1 = cgraph->nodes[i];
++    const int cc_q8 = ggml_cuda_info().devices[cuda_ctx->device].cc;
++    const bool rdna3_q8 = GGML_CUDA_CC_IS_RDNA3(cc_q8);
+     if (!fuse || s1->op != GGML_OP_SCALE || i + 5 >= cgraph->n_nodes || !cuda_ctx->stream_context().concurrent_events.empty() ||
+-            !GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[cuda_ctx->device].cc) ||
++            !(rdna3_q8 || GGML_CUDA_CC_IS_RDNA4(cc_q8)) ||
+             ggml_cuda_info().devices[cuda_ctx->device].warp_size != 32) {
+         return 0;
+     }
+@@ -2454,6 +2456,13 @@
+             !(mm->op == GGML_OP_MUL_MAT_ID ? ggml_cuda_glu_q8_1_mmid_ok(mm) : ggml_cuda_should_fuse_mul_mat_vec_q(mm, true))) {
+         return 0;
+     }
++    // On RDNA3 the routed/dense MMB path writes its own activation cache in ffn_act_f32_try_fuse
++    // (GGML_CUDA_MMB_FFN_ACT_Q8_1); do not steal that launch with the MMVQ Q8_1 cache producer.
++    if (rdna3_q8 && (mm->op == GGML_OP_MUL_MAT_ID
++                ? ggml_cuda_mmb_supported_mmid(mm->src[0], mm->src[1], mm->src[2], mm)
++                : ggml_cuda_mmb_supported_mm(mm->src[0], mm->src[1], mm))) {
++        return 0;
++    }
+     const int idx[5] = { i, i + 1, i + 2, i + 3, i + 4 };
+     const ggml_op ops[5] = { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SQR };
+     const int outs[1] = { i + 4 };
+@@ -2551,7 +2560,8 @@
+             cuda_ctx->stream_context().concurrent_events.empty() &&
+             x->op == GGML_OP_MUL_MAT_ID && x->src[0] != nullptr && x->src[1] != nullptr && x->src[2] != nullptr &&
+             x->src[0]->type == GGML_TYPE_MXFP4 &&
+-            GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[cuda_ctx->device].cc) &&
++            (GGML_CUDA_CC_IS_RDNA3(ggml_cuda_info().devices[cuda_ctx->device].cc) ||
++             GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[cuda_ctx->device].cc)) &&
+             ggml_cuda_info().devices[cuda_ctx->device].warp_size == 32 &&
+             ggml_cuda_mmb_supported_mmid(x->src[0], x->src[1], x->src[2], x)) {
+         // no other node of this split may read the SQR tensor: this path never writes its F32 data

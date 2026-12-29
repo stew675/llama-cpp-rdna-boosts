@@ -43,6 +43,48 @@ unchanged.  Records: `results/r692-routed-exact-iq-gfx11.md`, `DIAGNOSTIC.md` §
 261229.021.  **Remaining I3:** routed `Q4_K`/`Q5_K`/`Q6_K` for gfx11 (Qwen4 UD-Q4_K_S/M/XL), `IQ1_M`, gfx1100
 Flash-Next arm.
 
+**NemoChonk sub-track progress (2026-12-29, r692, experimental — NOT folded/committed/published).**  Fresh
+gfx1100 baselines/census (MXFP4 552.40/36.91, GSQ 801.44/52.68, both text `86 chars sha=03538c6bf922`).  Four I4
+groups are ported as `RDNA4` → `RDNA3 || RDNA4` arch-gate relaxations and validated on `fingon`: **GDN front**,
+**GDN tail**, **GDN conv+front**, and **HC read-norm + tiny-K** (text identical MXFP4/GSQ/Qwen4, group censuses
+fire, prefill KLD `-0.000000 / 100.000 %` each, decode +3..8 %, prefill flat/host-read bound; `write_read_norm=0`
+reach residual; GDN direct-store probe inert).  Per-group + combined diffs are in `patches/2026-12-29-nc-*.diff`,
+record `results/r692-nemochonk-i4-fusions-fingon.md`, README §S6; nothing folded, no new block/env/TODO taken.
+**RDNA3.5 (`halo`, gfx1151) validated too:** both NemoChonk packs are staged on `halo` under
+`/llm/models/NemoChonk-Nano/95B-A7B-Preview/`; the combined patch builds on gfx1151, text is identical on/off
+(`03538c6bf922`), all four censuses fire, GSQ KLD `0.000000 / 100.000 %`, and GPU-resident timing is MXFP4
+pp512 +3.5..4.4 % / tg64 +3.1 %, GSQ pp512 +6.6..7.6 % / tg64 +6.4..6.8 % (`results/r692-nemochonk-i4-fusions-halo.md`).
+Remaining NemoChonk work: FFN-act step6 xsplit/up-act (needs grouped MXFP4 path), mmvq decode folds, router+shexp
+co-launch, qkv direct/qkvz (BF16-dense check), MMB MXFP4 tail tiling, norm narrow, gfx1151 `RDNA3_0 || RDNA4`
+merge-gate/beta gaps, HC `write_read_norm=0` reach residual, I5/I6/I7.
+
+**NemoChonk sub-track session 2 (2026-12-29, r692, experimental — NOT folded/committed/published).**  The
+remaining I4 groups were ported/assessed and validated on both `fingon` and `halo` (records
+`results/r692-nemochonk-i4-session2-{fingon,halo}.md`; six new per-group diffs + session-2 combined + full r692
+combined in `patches/README.md`):
+* HC `write_read_norm=0` root-caused: MXFP4 `hc_*_mix` is BF16 vs F32 on GSQ/Q8_K_XL; on F32-mix packs the
+  write/write+read folds fire on RDNA3 (pack-type reach gap, identical on RDNA4).
+* Norm narrow ported (RDNA3), Qwen4 default narrow=30, halo NemoChonk 96/128; text identical, KLD
+  `-0.000009/100 %` (Qwen4 fingon) and `0.000000/100 %` (halo GSQ), halo pp512 flat.
+* gfx1151 GDN gate/beta/row folds ported (q8gb 2-warp block on RDNA3_5); halo NemoChonk row folds 32/32,
+  Qwen4 Q8_0+dflash2 q8gb 30 folded/30 batches copied; text identical.
+* mmvq folds (GDN epi direct, row-concat cat/verify/cat2, GLU→Q8_1 mmid, verify band) admit RDNA3; MXFP4
+  `gdn_epi: decode q8_0` and GSQ `row_concat_cat` fire both boxes; halo tg1024 +1.1 % MXFP4 / +0.15..0.23 % GSQ.
+* q/k/v direct store + qkvz reorder: dense types verified (MXFP4 Q8_0, GSQ IQ3, Q8_K_XL BF16, Qwen4 Q4_K_M
+  Q8_0/Q5_K); Q8_K_XL qkv direct reachable on RDNA3 with `GGML_CUDA_MMB_BF16_DENSE=1` (T>=512 floor), halo
+  KLD `-0.000010/100 %`, pp512 +1.6..2.1 %; qkvz Q6_K reorder unreached.
+* Router+topk-moe fold: selection-bias (`exp_probs_b`) support added; NemoChonk 512 F32 T=1/2/4 now folded on
+  both boxes, text identical, halo tg1024 +0.26 % MXFP4 / +0.35..0.58 % GSQ.  Co-launch still not armed on
+  NemoChonk (shared down not adjacent to router — graph-order reach gap; RDNA3_5 Q8_0 down nwarps=2 packing
+  still owed if it arms).
+* FFN-act Q8_1 decode admits RDNA3 and fires both packs/boxes (halo tg1024 +0.62 % MXFP4 / +0.96..1.04 % GSQ);
+  cross-split xsplit admits RDNA3: fingon host-expert MXFP4 prefill 28/28 producers/consumers, KLD
+  `-0.000000/100 %` PASS, halo GPU-resident 0 producers (no split pair).  Up-act epilogue still dead
+  (`(mode & 9) == 9`, mode 0/1).
+* MMB MXFP4 tail/compact/up-act assessed, not ported: T=512 buckets mostly <32 rows (0–11 in 64–95, 0–7 in
+  96–127 per layer), `compact_x`/`nmx_act` dead bits, host-expert prefill I/O-bound.
+* `check-shlib-symbols.sh` 16/16 both boxes, GPU journals clean, Qwen4/Flash-Next shared-code text identical.
+
 **Next queued work (see `ITEMS.md` for file/line references, model coverage and oracles):**
 1. **I8 (Glimmer dense Q4_K, now the biggest open model-scope item)** — port/adapt Q4KW (gfx12 WMMA -> gfx11;
    snapshot backed up at `patches/2026-12-29-q4kw-prefill-optin.patch`; baseline in

@@ -1,0 +1,234 @@
+--- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+@@ -6573,15 +6593,16 @@
+         return n_swiglu_mmq_dense;
+     }
+ 
+-    // shexp down MUL_MAT + router MUL_MAT + topk-moe: the down rows as extra blocks of the router + topk launch (RDNA4;
++    // shexp down MUL_MAT + router MUL_MAT + topk-moe: the down rows as extra blocks of the router + topk launch (RDNA3/RDNA4;
+     // GGML_CUDA_ROUTER_TOPK_SHEXP_DOWN default on, =0 off; GGML_CUDA_ROUTER_TOPK_SHEXP_DOWN_EXT default on, =0 legacy
+     // Q8_0 + F32 + T==4 + 512 experts only).  The down node runs through its own dispatch with the router launch armed;
+     // a route that does not take it launches as it does today and the router + topk launch follows.
+     static const bool shexp_down_on  = [] { const char * e = getenv("GGML_CUDA_ROUTER_TOPK_SHEXP_DOWN"); return e == nullptr || atoi(e) != 0; }();
+     static const bool shexp_down_ext = [] { const char * e = getenv("GGML_CUDA_ROUTER_TOPK_SHEXP_DOWN_EXT"); return e == nullptr || atoi(e) != 0; }();
+     // the compute stream only: the router + topk outputs are written on the down node's stream
++    const int cc_shexp = ggml_cuda_info().devices[cuda_ctx->device].cc;
+     if (shexp_down_on && node->op == GGML_OP_MUL_MAT && i + 2 < cgraph->n_nodes && cuda_ctx->curr_stream_no == 0 &&
+-            GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[cuda_ctx->device].cc)) {
++            (GGML_CUDA_CC_IS_RDNA3(cc_shexp) || GGML_CUDA_CC_IS_RDNA4(cc_shexp))) {
+         ggml_tensor * router = cgraph->nodes[i + 1];
+         if (router->op == GGML_OP_MUL_MAT) {
+             const int64_t   n_tokens    = node->ne[1];
+@@ -6620,7 +6641,7 @@
+                 if (n_topk && !reads_down && !overlap && ggml_cuda_router_topk_moe_ok(*cuda_ctx, router, m.logits, m.bias, m.args) &&
+                         ggml_nrows(m.logits) == n_tokens) {
+                     ggml_cuda_router_topk_launch L;
+-                    ggml_cuda_router_topk_moe_prepare(*cuda_ctx, router, m.weights, m.ids, m.denom, m.scale, m.args, L);
++                    ggml_cuda_router_topk_moe_prepare(*cuda_ctx, router, m.weights, m.ids, m.denom, m.scale, m.bias, m.args, L);
+                     ggml_cuda_router_shexp_arm(node, &L);
+                     const bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
+                     const bool taken = ggml_cuda_router_shexp_taken();
+@@ -6646,7 +6667,7 @@
+         ggml_cuda_topk_moe_match m;
+         if (const int n_topk = ggml_cuda_topk_moe_match_at(cgraph, i + 1, m)) {
+             if (ggml_cuda_router_topk_moe_ok(*cuda_ctx, node, m.logits, m.bias, m.args) && ggml_nrows(m.logits) <= 4) {
+-                ggml_cuda_op_router_topk_moe(*cuda_ctx, node, m.weights, m.ids, m.denom, m.scale, m.args);
++                ggml_cuda_op_router_topk_moe(*cuda_ctx, node, m.weights, m.ids, m.denom, m.scale, m.bias, m.args);
+                 return n_topk;
+             }
+         }
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -1562,7 +1562,7 @@
+ 
+ template <typename T> struct router_shexp_type_tag { using type = T; };
+ 
+-template <ggml_type type, int ncols_dst, bool small_k, bool halve_iters, int rows_per_block, bool long_k, bool small_m, int n_experts, typename r_T, typename r_Ty>
++template <ggml_type type, int ncols_dst, bool small_k, bool halve_iters, int rows_per_block, bool long_k, bool small_m, int n_experts, bool r_has_bias, typename r_T, typename r_Ty>
+ __launch_bounds__(TOPK_MOE_ROWS_PER_BLOCK*WARP_SIZE, 1)
+ static __global__ void mul_mat_vec_q_ksplit_router_topk(
+         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion, void * dst_ptr,
+@@ -1571,14 +1571,15 @@
+         const uint32_t stride_channel_y, const uint32_t stride_channel_dst, const uint3 sample_ratio,
+         const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst,
+         const uint32_t ids_stride, const uint32_t nrows_loop,
+-        const float * r_logits, float * r_weights, int32_t * r_ids, const int r_n_expert_used, const float r_clamp_val,
++        const float * r_logits, float * r_weights, int32_t * r_ids, const float * r_bias, const int r_n_expert_used, const float r_clamp_val,
+         const float r_scale_val, const topk_moe_config r_config, const r_T * r_x, const r_Ty * r_y, const int r_ncols2,
+         const int64_t r_stride_row, int * r_cnt, const uint32_t blk_off, const uint32_t down_blocks, const ggml_type type_dst) {
+-    if constexpr (get_device_table_id() != MMVQ_PARAMETERS_RDNA4) {
++    if constexpr (get_device_table_id() != MMVQ_PARAMETERS_RDNA4 && get_device_table_id() != MMVQ_PARAMETERS_RDNA3_0 &&
++                  get_device_table_id() != MMVQ_PARAMETERS_RDNA3_5) {
+         GGML_UNUSED_VARS(vx_ptr, vy_ptr, ids_ptr, fusion, dst_ptr, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
+                          channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio, stride_sample_x,
+                          stride_sample_y, stride_sample_dst, ids_stride, nrows_loop,
+-                         r_logits, r_weights, r_ids, r_n_expert_used, r_clamp_val, r_scale_val, r_config,
++                         r_logits, r_weights, r_ids, r_bias, r_n_expert_used, r_clamp_val, r_scale_val, r_config,
+                          r_x, r_y, r_ncols2, r_stride_row, r_cnt, blk_off, down_blocks, type_dst);
+         NO_DEVICE_CODE;
+         return;
+@@ -1589,13 +1590,14 @@
+             GGML_UNUSED_VARS(vx_ptr, vy_ptr, ids_ptr, fusion, dst_ptr, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
+                              channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio, stride_sample_x,
+                              stride_sample_y, stride_sample_dst, ids_stride, nrows_loop,
+-                             r_logits, r_weights, r_ids, r_n_expert_used, r_clamp_val, r_scale_val, r_config,
++                             r_logits, r_weights, r_ids, r_bias, r_n_expert_used, r_clamp_val, r_scale_val, r_config,
+                              r_x, r_y, r_ncols2, r_stride_row, r_cnt, blk_off, down_blocks, type_dst);
+             NO_DEVICE_CODE;
+             return;
+         } else {
+             if (blockIdx.x < blk_off) {
+-                topk_moe_cuda_body<n_experts, false, true, r_T, ncols_dst, r_Ty>(r_logits, r_weights, r_ids, nullptr, ncols_dst,
++                topk_moe_cuda_body<n_experts, r_has_bias, true, r_T, ncols_dst, r_Ty>(r_logits, r_weights, r_ids,
++                    r_has_bias ? const_cast<float *>(r_bias) : (float *) nullptr, ncols_dst,
+                     r_n_expert_used, r_clamp_val, r_scale_val, r_config, r_x, r_y, r_ncols2, r_stride_row, r_cnt);
+                 return;
+             }
+@@ -1836,16 +1840,17 @@
+             }
+             const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(grid, co_block_dims, 0, stream);
+             constexpr bool eff_long_k = (type == GGML_TYPE_Q8_0) ? long_k : false;
+-            const auto run_co = [&](auto ne_c, auto r_tag, auto ry_tag) {
++            const auto run_co = [&](auto ne_c, auto r_tag, auto ry_tag, auto bias_tag) {
+                 constexpr int NE = decltype(ne_c)::value;
++                constexpr bool HAS_BIAS = decltype(bias_tag)::value;
+                 using r_T = typename decltype(r_tag)::type;
+                 using r_Ty = typename decltype(ry_tag)::type;
+                 ggml_cuda_kernel_launch(
+-                    mul_mat_vec_q_ksplit_router_topk<type, c_ncols_dst, small_k, halve_iters, rows_per_block, eff_long_k, false, NE, r_T, r_Ty>, lp,
++                    mul_mat_vec_q_ksplit_router_topk<type, c_ncols_dst, small_k, halve_iters, rows_per_block, eff_long_k, false, NE, HAS_BIAS, r_T, r_Ty>, lp,
+                     vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
+                     channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
+                     sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, nrows_loop,
+-                    L->logits, L->weights, L->ids, L->n_expert_used, L->clamp_val, L->scale_val, L->config,
++                    L->logits, L->weights, L->ids, L->bias, L->n_expert_used, L->clamp_val, L->scale_val, L->config,
+                     (const r_T *) L->x, (const r_Ty *) L->y, L->ncols2, L->stride_row, L->cnt, L->grid_x, down_blocks, type_dst);
+                 if (ggml_cuda_router_shexp_check_on()) {
+ #if defined(GGML_USE_HIP)
+@@ -1906,10 +1911,18 @@
+             };
+             const auto run_co_y = [&](auto ne_c, auto r_tag) {
+                 if (L->y_type == GGML_TYPE_BF16) {
+-                    run_co(ne_c, r_tag, router_shexp_type_tag<nv_bfloat16>{});
++                    if (L->bias != nullptr) {
++                        run_co(ne_c, r_tag, router_shexp_type_tag<nv_bfloat16>{}, std::true_type{});
++                    } else {
++                        run_co(ne_c, r_tag, router_shexp_type_tag<nv_bfloat16>{}, std::false_type{});
++                    }
+                 } else {
+                     GGML_ASSERT(L->y_type == GGML_TYPE_F32);
+-                    run_co(ne_c, r_tag, router_shexp_type_tag<float>{});
++                    if (L->bias != nullptr) {
++                        run_co(ne_c, r_tag, router_shexp_type_tag<float>{}, std::true_type{});
++                    } else {
++                        run_co(ne_c, r_tag, router_shexp_type_tag<float>{}, std::false_type{});
++                    }
+                 }
+             };
+             if (L->x_type == GGML_TYPE_BF16) {
+--- a/ggml/src/ggml-cuda/topk-moe.cu
++++ b/ggml/src/ggml-cuda/topk-moe.cu
+@@ -281,9 +281,11 @@
+     const ggml_tensor * y = router->src[1];
+     const bool bad_padding_clear = ggml_backend_buffer_get_usage(x->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
+         ggml_nbytes(x) != ggml_backend_buffer_get_alloc_size(x->buffer, x) && x->view_src;
+-    if (!on || router->op != GGML_OP_MUL_MAT || router != logits || bias != nullptr || args.delayed_softmax ||
++    if (!on || router->op != GGML_OP_MUL_MAT || router != logits || args.delayed_softmax ||
+             ggml_get_op_params_i32(router, 1) == GGML_HINT_SRC0_IS_HADAMARD || bad_padding_clear ||
+             ggml_cuda_mm_scaled(router) ||   // its weight-scale post-pass would be lost
++            (bias != nullptr && (bias->type != GGML_TYPE_F32 || !ggml_is_contiguous(bias) ||
++                                 ggml_nelements(bias) != x->ne[1])) ||
+             (x->type != GGML_TYPE_F32 && x->type != GGML_TYPE_BF16) ||
+             (y->type != GGML_TYPE_F32 && !(y->type == GGML_TYPE_BF16 && (x->type == GGML_TYPE_F32 || x->type == GGML_TYPE_BF16))) ||
+             router->type != GGML_TYPE_F32 ||
+@@ -299,11 +301,11 @@
+             !ggml_cuda_should_use_mmvf(x, y->type, dev.cc, dev.warp_size, 1, /*mul_mat_id =*/ false)) {
+         return false;
+     }
+-    // the BF16 router, 512 experts and 2..4 token columns: RDNA4, and the 2..4 token columns of an F32 router with up to
+-    // 256 experts on RDNA3_0 (every other arch keeps the F32 1-token fold)
+-    // GGML_CUDA_ROUTER_TOPK_RDNA3_VERIFY=0: RDNA3_0 keeps the 1-token fold only
++    // the BF16 router and 2..4 token columns: RDNA4; an F32 router (up to 512 experts, 1..4 columns) on RDNA3 too
++    // (the RDNA4-only BF16 cluster was the old gate; the RDNA3 512-expert verify fold is exact)
++    // GGML_CUDA_ROUTER_TOPK_RDNA3_VERIFY=0: RDNA3 keeps the pre-fold gate
+     static const bool rdna3_verify_on = [] { const char * e = getenv("GGML_CUDA_ROUTER_TOPK_RDNA3_VERIFY"); return e == nullptr || atoi(e) != 0; }();
+-    const bool rdna3_verify = rdna3_verify_on && GGML_CUDA_CC_IS_RDNA3_0(dev.cc) && x->type == GGML_TYPE_F32 && x->ne[1] <= 256;
++    const bool rdna3_verify = rdna3_verify_on && GGML_CUDA_CC_IS_RDNA3(dev.cc) && x->type == GGML_TYPE_F32 && x->ne[1] <= 512;
+     if (!GGML_CUDA_CC_IS_RDNA4(dev.cc) && !rdna3_verify && (x->type != GGML_TYPE_F32 || x->ne[1] > 256 || y->ne[1] > 1)) {
+         return false;
+     }
+@@ -338,6 +340,7 @@
+                                        ggml_tensor *                   ids,
+                                        const ggml_tensor *             denom,
+                                        const ggml_tensor *             scale,
++                                       const ggml_tensor *             bias,
+                                        const ggml_cuda_topk_moe_args & args,
+                                        ggml_cuda_router_topk_launch &  L) {
+     GGML_ASSERT(weights->type == GGML_TYPE_F32 && ids->type == GGML_TYPE_I32);
+@@ -372,6 +375,7 @@
+     L.x_type     = x->type;
+     L.y          = router->src[1]->data;
+     L.y_type     = router->src[1]->type;
++    L.bias       = bias ? (const float *) bias->data : nullptr;
+     L.ncols2     = (int) (x->ne[0] / 2);
+     L.stride_row = (int64_t) (x->nb[1] / ggml_type_size(x->type));   // = nb[1] / sizeof(x_t)
+ }
+@@ -385,10 +389,17 @@
+         constexpr int T  = decltype(t_c)::value;
+         using x_t = typename decltype(x_c)::type;
+         using y_t = typename decltype(y_c)::type;
+-        ggml_cuda_kernel_launch(topk_moe_cuda<NE, false, true, x_t, T, y_t>, launch_params,
+-            L.logits, L.weights, L.ids, (float *) nullptr, T,
+-            L.n_expert_used, L.clamp_val, L.scale_val, L.config,
+-            (const x_t *) L.x, (const y_t *) L.y, L.ncols2, L.stride_row, L.cnt);
++        if (L.bias != nullptr) {
++            ggml_cuda_kernel_launch(topk_moe_cuda<NE, true, true, x_t, T, y_t>, launch_params,
++                L.logits, L.weights, L.ids, (float *) L.bias, T,
++                L.n_expert_used, L.clamp_val, L.scale_val, L.config,
++                (const x_t *) L.x, (const y_t *) L.y, L.ncols2, L.stride_row, L.cnt);
++        } else {
++            ggml_cuda_kernel_launch(topk_moe_cuda<NE, false, true, x_t, T, y_t>, launch_params,
++                L.logits, L.weights, L.ids, (float *) nullptr, T,
++                L.n_expert_used, L.clamp_val, L.scale_val, L.config,
++                (const x_t *) L.x, (const y_t *) L.y, L.ncols2, L.stride_row, L.cnt);
++        }
+     };
+     const auto launch_xy = [&](auto ne_c, auto x_c, auto y_c) {
+         switch (L.n_tokens) {
+@@ -430,8 +441,9 @@
+                                   ggml_tensor *                   ids,
+                                   const ggml_tensor *             denom,   // CLAMP, or SCALE(sum + bias)
+                                   const ggml_tensor *             scale,
++                                  const ggml_tensor *             bias,
+                                   const ggml_cuda_topk_moe_args & args) {
+     ggml_cuda_router_topk_launch L;
+-    ggml_cuda_router_topk_moe_prepare(ctx, router, weights, ids, denom, scale, args, L);
++    ggml_cuda_router_topk_moe_prepare(ctx, router, weights, ids, denom, scale, bias, args, L);
+     ggml_cuda_router_topk_moe_launch(ctx, L);
+ }
+--- a/ggml/src/ggml-cuda/topk-moe.cuh
++++ b/ggml/src/ggml-cuda/topk-moe.cuh
+@@ -60,6 +60,7 @@
+                                   ggml_tensor *                   ids,
+                                   const ggml_tensor *             denom,   // CLAMP, or SCALE(sum + bias)
+                                   const ggml_tensor *             scale,
++                                  const ggml_tensor *             bias,    // selection bias (exp_probs_b), or nullptr
+                                   const ggml_cuda_topk_moe_args & args);
+ 
+ // The router + topk launch's arguments (ggml_cuda_router_topk_moe_prepare), so the shexp-down co-launch (mmvq.cu) can
+@@ -78,6 +79,7 @@
+     ggml_type       x_type;
+     const void *    y;
+     ggml_type       y_type;
++    const float *   bias;    // selection bias (exp_probs_b), or nullptr
+     int             ncols2;
+     int64_t         stride_row;
+     int *           cnt;
+@@ -90,6 +92,7 @@
+                                        ggml_tensor *                   ids,
+                                        const ggml_tensor *             denom,
+                                        const ggml_tensor *             scale,
++                                       const ggml_tensor *             bias,
+                                        const ggml_cuda_topk_moe_args & args,
+                                        ggml_cuda_router_topk_launch &  L);
+ 

@@ -1,0 +1,856 @@
+--- a/ggml/src/ggml-cuda/gdn-conv.cu
++++ b/ggml/src/ggml-cuda/gdn-conv.cu
+@@ -335,12 +335,12 @@
+     if (tr->ne[0] != T || tr->ne[1] != C || tr->view_offs != 0) return false;
+     if (cc->ne[0] != T + 3 || cc->ne[1] != C || cc->ne[2] != 1 || cc->ne[3] != 1 || !ggml_is_contiguous(cc)) return false;
+     int n_snap = 0; bool snap_ok = true;
+-    // On RDNA4 and RDNA3_0 the 1..255-token batches (decode and the speculative verify step) take the fused path too; otherwise
++    // On RDNA3 and RDNA4 the 1..255-token batches (decode and the speculative verify step) take the fused path too; otherwise
+     // their CONCAT is a generic non-contiguous copy per layer (decode: the ssm_conv_in epilogue, which steps aside for this path).
+     // Same kernels, bit-identical.  GGML_CUDA_FUSE_GDN_CONV_VERIFY=0 turns it off.
+     static const bool conv_verify = [] { const char * e = getenv("GGML_CUDA_FUSE_GDN_CONV_VERIFY"); return e == nullptr || atoi(e) != 0; }();
+     const int  cc_verify = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+-    const bool verify_ok = conv_verify && T >= 1 && (GGML_CUDA_CC_IS_RDNA4(cc_verify) || GGML_CUDA_CC_IS_RDNA3_0(cc_verify));
++    const bool verify_ok = conv_verify && T >= 1 && (GGML_CUDA_CC_IS_RDNA3(cc_verify) || GGML_CUDA_CC_IS_RDNA4(cc_verify));
+     if ((T < 256 && !verify_ok) || C % 256 != 0) return false;
+     // The node after the CONCAT is its tail VIEW (the snapshot and plain forms), or the SSM_CONV itself: the rs_replay form
+     // (build_conv_state_replay) builds the window as CONT(TRANSPOSE(GET_ROWS(history, rep_cols))), a contiguous [3, C] state,
+@@ -1793,7 +1793,7 @@
+             wi->second.cont <= g2_idx || wi->second.concat <= g2_idx) return fail(4);
+     const int cont_idx = wi->second.cont;
+     const int cc       = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+-    if (!GGML_CUDA_CC_IS_RDNA4(cc) && !GGML_CUDA_CC_IS_RDNA3_0(cc)) return fail(5);
++    if (!GGML_CUDA_CC_IS_RDNA3(cc) && !GGML_CUDA_CC_IS_RDNA4(cc)) return fail(5);
+ 
+     // scope and addresses, all from the device tensors (-sm tensor: never from model constants)
+     const ggml_tensor * cache = g1->src[0];
+@@ -1874,7 +1874,7 @@
+ // ONE launch.  Blocks [0, nconv) are the conv, blocks [nconv, nconv + H) the rows exactly as ssm_gate_beta_fused_q8_0<8, NC>
+ // computes them (ssm_gate_beta_q8_0_row, the same source; its block (32, 8) is this block's 256 threads, warp = tid / 32).
+ // Blocks past nconv + H are grid-stall padding.
+-template <int TT, bool fuse_norm, bool from_row, int NC>
++template <int TT, bool fuse_norm, bool from_row, int NC, int NW>
+ static __global__ void __launch_bounds__(256) gdn_conv_front_q8gb_kernel(const float * state, const float * __restrict__ x,
+         const float * __restrict__ w, float * __restrict__ y, const int C, const int T, const gdn_conv_snap_args snap,
+         const gdn_conv_norm_args norm, const int32_t * __restrict__ state_ids, const int64_t state_row, const int64_t xs,
+@@ -1913,7 +1913,7 @@
+         }
+         return;
+     }
+-    ssm_gate_beta_q8_0_row<8, NC>(r, (int) threadIdx.x / 32, (int) threadIdx.x % 32, gb.x_alpha, gb.x_beta, gb.y, gb.dt, gb.a,
++    ssm_gate_beta_q8_0_row<NW, NC>(r, (int) threadIdx.x / 32, (int) threadIdx.x % 32, gb.x_alpha, gb.x_beta, gb.y, gb.dt, gb.a,
+                                   gb.dst_gate, gb.dst_beta, gb.nrows, gb.ncols_x, gb.stride_col_y);
+ }
+ 
+@@ -1932,7 +1932,7 @@
+     why = 1;
+     const int cc = ggml_cuda_info().devices[ctx.device].cc;
+     if (!gdn_front_gb_on() || !m.from_win || m.snap || m.T < 1 || m.T > 4 || m.C % 256 != 0 ||
+-            (!GGML_CUDA_CC_IS_RDNA4(cc) && !GGML_CUDA_CC_IS_RDNA3_0(cc))) {
++            (!GGML_CUDA_CC_IS_RDNA3(cc) && !GGML_CUDA_CC_IS_RDNA4(cc))) {
+         return 0;
+     }
+     why = 2;
+@@ -2114,7 +2114,7 @@
+     return a + 8;
+ }
+ 
+-// The window-form conv launch at CONT node i together with the Q8_0 merged gate / beta chain after it (2..4 tokens, RDNA3_0 / RDNA4):
++// The window-form conv launch at CONT node i together with the Q8_0 merged gate / beta chain after it (2..4 tokens, RDNA3 / RDNA4):
+ // returns the chain's SIGMOID index, or 0 with *why set (6..10; nothing launched -- the chain's Q8_1 input may have been
+ // quantized, which its own launch then finds cached).  The same decision shape as gdn_conv_front_gb_try: the chain is the one
+ // ggml_cuda_gdn_conv_front_q8gb_chain finds (graph_optimize held everything until the SIGMOID), none of its inputs is produced
+@@ -2127,7 +2127,7 @@
+     why = 6;
+     const int cc = ggml_cuda_info().devices[ctx.device].cc;
+     if (!ctx.gdn_merged_gb || !gdn_front_q8gb_on() || !m.from_win || m.snap || m.T < 2 || m.T > 4 || m.C % 256 != 0 || na == nullptr ||
+-            !(GGML_CUDA_CC_IS_RDNA3_0(cc) || GGML_CUDA_CC_IS_RDNA4(cc))) {
++            !(GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc))) {
+         return 0;
+     }
+     why = 7;
+@@ -2280,20 +2280,29 @@
+     }
+     grid.x += ggml_cuda_rdna3_wave_stall_pad(grid, block);
+     const gdn_conv_norm_args nrm = *na;
+-    const auto launch = [&](auto nc_tag) {
++    const auto launch = [&](auto nc_tag, auto nw_tag) {
+         constexpr int NC = decltype(nc_tag)::value;
++        constexpr int NW = decltype(nw_tag)::value;
+         if (m.row_cache) {
+-            gdn_conv_front_q8gb_kernel<TT, true, true, NC><<<grid, block, 0, ctx.stream()>>>(state, (const float *) m.x->data,
++            gdn_conv_front_q8gb_kernel<TT, true, true, NC, NW><<<grid, block, 0, ctx.stream()>>>(state, (const float *) m.x->data,
+                 (const float *) m.w->data, (float *) m.conv_out->data, (int) m.C, (int) m.T, snap, nrm, state_ids, state_row, m.xs, nconv, gb, rc, rc_nch);
+         } else {
+-            gdn_conv_front_q8gb_kernel<TT, true, false, NC><<<grid, block, 0, ctx.stream()>>>(state, (const float *) m.x->data,
++            gdn_conv_front_q8gb_kernel<TT, true, false, NC, NW><<<grid, block, 0, ctx.stream()>>>(state, (const float *) m.x->data,
+                 (const float *) m.w->data, (float *) m.conv_out->data, (int) m.C, (int) m.T, snap, nrm, state_ids, state_row, m.xs, nconv, gb, rc, rc_nch);
+         }
+     };
++    const auto launch_nc = [&](auto nc_tag) {
++        // the row blocks reproduce the plain gate / beta launch's warp count: 8 on RDNA3_0 / RDNA4, 2 on RDNA3_5
++        if (GGML_CUDA_CC_IS_RDNA3_5(cc)) {
++            launch(nc_tag, std::integral_constant<int, 2>{});
++        } else {
++            launch(nc_tag, std::integral_constant<int, 8>{});
++        }
++    };
+     switch (gb.ncols) {
+-        case 2: launch(std::integral_constant<int, 2>{}); break;
+-        case 3: launch(std::integral_constant<int, 3>{}); break;
+-        case 4: launch(std::integral_constant<int, 4>{}); break;
++        case 2: launch_nc(std::integral_constant<int, 2>{}); break;
++        case 3: launch_nc(std::integral_constant<int, 3>{}); break;
++        case 4: launch_nc(std::integral_constant<int, 4>{}); break;
+         default: GGML_ABORT("fatal error");
+     }
+     CUDA_CHECK(cudaGetLastError());
+--- a/ggml/src/ggml-cuda/ggml-cuda-gdn-arms.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-gdn-arms.cu
+@@ -231,7 +231,7 @@
+     }
+     const int cc = ggml_cuda_info().devices[ctx.device].cc;
+     const int table_id = get_device_table_id(cc);
+-    if (table_id != MMVQ_PARAMETERS_RDNA4 && table_id != MMVQ_PARAMETERS_RDNA3_0) {
++    if (table_id != MMVQ_PARAMETERS_RDNA4 && table_id != MMVQ_PARAMETERS_RDNA3_0 && table_id != MMVQ_PARAMETERS_RDNA3_5) {
+         return 0;
+     }
+     const ggml_type type = node->src[0]->type;
+--- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+@@ -2403,8 +2403,10 @@
+ static int ggml_cuda_ffn_act_q8_1_try_fuse(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i) {
+     static const bool fuse = [] { const char * e = getenv("GGML_CUDA_FFN_ACT_Q8_1"); return e == nullptr || atoi(e) != 0; }();
+     const ggml_tensor * s1 = cgraph->nodes[i];
++    const int cc_q8 = ggml_cuda_info().devices[cuda_ctx->device].cc;
++    const bool rdna3_q8 = GGML_CUDA_CC_IS_RDNA3(cc_q8);
+     if (!fuse || s1->op != GGML_OP_SCALE || i + 5 >= cgraph->n_nodes || !cuda_ctx->stream_context().concurrent_events.empty() ||
+-            !GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[cuda_ctx->device].cc) ||
++            !(rdna3_q8 || GGML_CUDA_CC_IS_RDNA4(cc_q8)) ||
+             ggml_cuda_info().devices[cuda_ctx->device].warp_size != 32) {
+         return 0;
+     }
+@@ -2454,6 +2456,13 @@
+             !(mm->op == GGML_OP_MUL_MAT_ID ? ggml_cuda_glu_q8_1_mmid_ok(mm) : ggml_cuda_should_fuse_mul_mat_vec_q(mm, true))) {
+         return 0;
+     }
++    // On RDNA3 the routed/dense MMB path writes its own activation cache in ffn_act_f32_try_fuse
++    // (GGML_CUDA_MMB_FFN_ACT_Q8_1); do not steal that launch with the MMVQ Q8_1 cache producer.
++    if (rdna3_q8 && (mm->op == GGML_OP_MUL_MAT_ID
++                ? ggml_cuda_mmb_supported_mmid(mm->src[0], mm->src[1], mm->src[2], mm)
++                : ggml_cuda_mmb_supported_mm(mm->src[0], mm->src[1], mm))) {
++        return 0;
++    }
+     const int idx[5] = { i, i + 1, i + 2, i + 3, i + 4 };
+     const ggml_op ops[5] = { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SQR };
+     const int outs[1] = { i + 4 };
+@@ -2551,7 +2560,8 @@
+             cuda_ctx->stream_context().concurrent_events.empty() &&
+             x->op == GGML_OP_MUL_MAT_ID && x->src[0] != nullptr && x->src[1] != nullptr && x->src[2] != nullptr &&
+             x->src[0]->type == GGML_TYPE_MXFP4 &&
+-            GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[cuda_ctx->device].cc) &&
++            (GGML_CUDA_CC_IS_RDNA3(ggml_cuda_info().devices[cuda_ctx->device].cc) ||
++             GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[cuda_ctx->device].cc)) &&
+             ggml_cuda_info().devices[cuda_ctx->device].warp_size == 32 &&
+             ggml_cuda_mmb_supported_mmid(x->src[0], x->src[1], x->src[2], x)) {
+         // no other node of this split may read the SQR tensor: this path never writes its F32 data
+@@ -5305,7 +5315,7 @@
+     args.n     = n;
+     args.ids   = (const int32_t *) g0->src[1]->data;
+     args.nrows = g0->ne[1];
+-    // The layer's window-form conv + Q8_0 gate / beta launch may copy them instead (RDNA3_0 / RDNA4): its CONT is right ahead, and
++    // The layer's window-form conv + Q8_0 gate / beta launch may copy them instead (RDNA3 / RDNA4): its CONT is right ahead, and
+     // nothing from here through that chain's SIGMOID reads a destination or writes a source or the ids (the GDN that reads
+     // the destinations comes after).  Recorded; the CONT launches them itself if its launch does not take them.
+     static const bool q8gb_rows = [] { const char * e = getenv("GGML_CUDA_GDN_FRONT_Q8GB_ROWS"); return e == nullptr || atoi(e) != 0; }();
+@@ -5314,7 +5324,7 @@
+     static const bool f32gb_rows = [] { const char * e = getenv("GGML_CUDA_GDN_FRONT_GB_ROWS"); return e == nullptr || atoi(e) != 0; }();
+     int until = -1;
+     const int  grb_cc = ggml_cuda_info().devices[ctx->device].cc;
+-    const bool grb_arch = (GGML_CUDA_CC_IS_RDNA3_0(grb_cc) || GGML_CUDA_CC_IS_RDNA4(grb_cc)) && ctx->gdn_grb_rec.cont == nullptr;
++    const bool grb_arch = (GGML_CUDA_CC_IS_RDNA3(grb_cc) || GGML_CUDA_CC_IS_RDNA4(grb_cc)) && ctx->gdn_grb_rec.cont == nullptr;
+     const int ci = !grb_arch ? -1 :
+         ctx->gdn_merged_gb ? (q8gb_rows  ? ggml_cuda_gdn_conv_front_cont_after(cgraph, mem[n - 1], &until, true)  : -1) :
+                              (f32gb_rows ? ggml_cuda_gdn_conv_front_cont_after(cgraph, mem[n - 1], &until, false) : -1);
+@@ -6170,10 +6180,14 @@
+         return 1;   // skip the first CONCAT and the second (verified consecutive by the matcher)
+     }
+     const int cc = ggml_cuda_info().devices[ctx->device].cc;
+-    if (!GGML_CUDA_CC_IS_RDNA4(cc) || ggml_cuda_info().devices[ctx->device].warp_size != 32) return 0;
++    const bool rdna3_qkv = GGML_CUDA_CC_IS_RDNA3(cc);
++    if (!(rdna3_qkv || GGML_CUDA_CC_IS_RDNA4(cc)) || ggml_cuda_info().devices[ctx->device].warp_size != 32) return 0;
+     // the legacy BF16 WMMA dense kernel has no strided store; decline when it is the path that would run
+     static const bool legacy = [] { const char * e = getenv("GGML_CUDA_MMB_BF16_LEGACY"); return e != nullptr && e[0] != '\0' && atoi(e) != 0; }();
+     if (legacy) return 0;
++    // On RDNA3 the BF16 dense MMB path is opt-in (GGML_CUDA_MMB_BF16_DENSE=1); without it the GEMM runs
++    // rocBLAS's BF16 compute path, which cannot take the strided store on this arch (mm.cu pref_f32).
++    if (rdna3_qkv && !ggml_cuda_mmb_bf16_dense_exact_active()) return 0;
+     if (cur->op != GGML_OP_MUL_MAT) return 0;
+ 
+     const int end = std::min(cgraph->n_nodes, i + 96);
+@@ -6207,6 +6221,12 @@
+     if (pa == pb || pa == pc || pb == pc) return 0;
+     const ggml_tensor * x = pa->src[1];
+     if (!nmx_qkv_mm_ok(pa, x) || !nmx_qkv_mm_ok(pb, x) || !nmx_qkv_mm_ok(pc, x)) return 0;
++    // On RDNA3 only the BF16 dense MMB exact kernel carries the redirected store; rocBLAS's BF16 compute
++    // path cannot take it (mm.cu pref_f32), so decline unless all three GEMMs really route to MMB.
++    if (rdna3_qkv && !(ggml_cuda_mmb_bf16_dense_exact_active() &&
++                       ggml_cuda_mmb_supported_mm(pa->src[0], pa->src[1], pa) &&
++                       ggml_cuda_mmb_supported_mm(pb->src[0], pb->src[1], pb) &&
++                       ggml_cuda_mmb_supported_mm(pc->src[0], pc->src[1], pc))) return 0;
+     if (pa->src[1] != pb->src[1] || pa->src[1] != pc->src[1]) return 0;
+     if (pa->src[0]->ne[0] != pb->src[0]->ne[0] || pa->src[0]->ne[0] != pc->src[0]->ne[0]) return 0;
+     if (pa->ne[1] != pb->ne[1] || pa->ne[1] != pc->ne[1]) return 0;
+@@ -6573,15 +6593,16 @@
+         return n_swiglu_mmq_dense;
+     }
+ 
+-    // shexp down MUL_MAT + router MUL_MAT + topk-moe: the down rows as extra blocks of the router + topk launch (RDNA4;
++    // shexp down MUL_MAT + router MUL_MAT + topk-moe: the down rows as extra blocks of the router + topk launch (RDNA3/RDNA4;
+     // GGML_CUDA_ROUTER_TOPK_SHEXP_DOWN default on, =0 off; GGML_CUDA_ROUTER_TOPK_SHEXP_DOWN_EXT default on, =0 legacy
+     // Q8_0 + F32 + T==4 + 512 experts only).  The down node runs through its own dispatch with the router launch armed;
+     // a route that does not take it launches as it does today and the router + topk launch follows.
+     static const bool shexp_down_on  = [] { const char * e = getenv("GGML_CUDA_ROUTER_TOPK_SHEXP_DOWN"); return e == nullptr || atoi(e) != 0; }();
+     static const bool shexp_down_ext = [] { const char * e = getenv("GGML_CUDA_ROUTER_TOPK_SHEXP_DOWN_EXT"); return e == nullptr || atoi(e) != 0; }();
+     // the compute stream only: the router + topk outputs are written on the down node's stream
++    const int cc_shexp = ggml_cuda_info().devices[cuda_ctx->device].cc;
+     if (shexp_down_on && node->op == GGML_OP_MUL_MAT && i + 2 < cgraph->n_nodes && cuda_ctx->curr_stream_no == 0 &&
+-            GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[cuda_ctx->device].cc)) {
++            (GGML_CUDA_CC_IS_RDNA3(cc_shexp) || GGML_CUDA_CC_IS_RDNA4(cc_shexp))) {
+         ggml_tensor * router = cgraph->nodes[i + 1];
+         if (router->op == GGML_OP_MUL_MAT) {
+             const int64_t   n_tokens    = node->ne[1];
+@@ -6620,7 +6641,7 @@
+                 if (n_topk && !reads_down && !overlap && ggml_cuda_router_topk_moe_ok(*cuda_ctx, router, m.logits, m.bias, m.args) &&
+                         ggml_nrows(m.logits) == n_tokens) {
+                     ggml_cuda_router_topk_launch L;
+-                    ggml_cuda_router_topk_moe_prepare(*cuda_ctx, router, m.weights, m.ids, m.denom, m.scale, m.args, L);
++                    ggml_cuda_router_topk_moe_prepare(*cuda_ctx, router, m.weights, m.ids, m.denom, m.scale, m.bias, m.args, L);
+                     ggml_cuda_router_shexp_arm(node, &L);
+                     const bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
+                     const bool taken = ggml_cuda_router_shexp_taken();
+@@ -6646,7 +6667,7 @@
+         ggml_cuda_topk_moe_match m;
+         if (const int n_topk = ggml_cuda_topk_moe_match_at(cgraph, i + 1, m)) {
+             if (ggml_cuda_router_topk_moe_ok(*cuda_ctx, node, m.logits, m.bias, m.args) && ggml_nrows(m.logits) <= 4) {
+-                ggml_cuda_op_router_topk_moe(*cuda_ctx, node, m.weights, m.ids, m.denom, m.scale, m.args);
++                ggml_cuda_op_router_topk_moe(*cuda_ctx, node, m.weights, m.ids, m.denom, m.scale, m.bias, m.args);
+                 return n_topk;
+             }
+         }
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -13853,7 +13853,7 @@
+                         params->add_alloc_dep(params->user_data, root_of(cgraph->nodes[fa]->src[1]), until);
+                     }
+                     // the same launch with the Q8_0 merged gate / beta chain (qwen4exp, 2..4 tokens; gdn_conv_front_q8gb_try)
+-                    if (const int qa = gdn_merged_gb_opt && (GGML_CUDA_CC_IS_RDNA3_0(ggml_cuda_info().devices[cuda_ctx->device].cc) ||
++                    if (const int qa = gdn_merged_gb_opt && (GGML_CUDA_CC_IS_RDNA3(ggml_cuda_info().devices[cuda_ctx->device].cc) ||
+                                                              GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[cuda_ctx->device].cc)) ?
+                                 ggml_cuda_gdn_conv_front_q8gb_chain(cgraph, gm) : -1; qa >= 0) {
+                         ggml_tensor * until = cgraph->nodes[qa + 7];
+@@ -14889,7 +14889,7 @@
+             // node reading a weight and that activation moves earlier, and the scan stops at any node that writes into the
+             // activation: bit-identical.  GGML_CUDA_GDN_QKVZ_REORDER=0: off.
+             static const bool qkvz_reorder = [] { const char * e = getenv("GGML_CUDA_GDN_QKVZ_REORDER"); return e == nullptr || atoi(e) != 0; }();
+-            if (qkvz_reorder && GGML_CUDA_CC_IS_RDNA4(cc_reorder)) {
++            if (qkvz_reorder && (GGML_CUDA_CC_IS_RDNA3(cc_reorder) || GGML_CUDA_CC_IS_RDNA4(cc_reorder))) {
+                 const auto root = [](const ggml_tensor * t) {
+                     while (t->view_src) {
+                         t = t->view_src;
+--- a/ggml/src/ggml-cuda/mmb.cu
++++ b/ggml/src/ggml-cuda/mmb.cu
+@@ -8645,6 +8645,8 @@
+ 
+ } // namespace
+ 
++bool ggml_cuda_mmb_bf16_dense_exact_active() { return mmb_bf16_dense() && !mmb_bf16_legacy(); }
++
+ bool ggml_cuda_mmb_ffn_act_q8_1(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const float scale,
+         const float softcap, ggml_tensor * dst, const ggml_tensor * mm, const bool write_dst) {
+ #if defined(GGML_USE_HIP)
+--- a/ggml/src/ggml-cuda/mmb.cuh
++++ b/ggml/src/ggml-cuda/mmb.cuh
+@@ -96,6 +96,7 @@
+ uint16_t * ggml_cuda_mmb_reserve_auto(ggml_backend_cuda_context & ctx, const ggml_tensor * t, size_t n);
+ void ggml_cuda_mmb_mark_bf16_slot(const ggml_tensor * t, int slot);
+ int  ggml_cuda_mmb_bf16_slot(const ggml_tensor * t);
++bool ggml_cuda_mmb_bf16_dense_exact_active();
+ void ggml_cuda_mmb_marks_clear();
+ // select the mark set used by the mark/lookup helpers below (per backend context; set at the start
+ // of ggml_backend_cuda_graph_optimize and _graph_compute before any op runs)
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -1519,7 +1519,7 @@
+         const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst,
+         const uint32_t ids_stride, const uint32_t nrows_loop, const ggml_type type_dst) {
+     constexpr mmvq_parameter_table_id table_id = get_device_table_id();
+-    if constexpr (table_id == MMVQ_PARAMETERS_RDNA4) {
++    if constexpr (table_id == MMVQ_PARAMETERS_RDNA4 || table_id == MMVQ_PARAMETERS_RDNA3_5) {
+         static_assert(calc_nwarps_weight(type, 1, table_id, long_k, small_m) == calc_nwarps_weight(type_b, 1, table_id, long_k, small_m),
+                       "mixed row concat: both types must take the same nwarps");
+         constexpr int rpb = rows_per_block > 0 ? rows_per_block :
+@@ -1562,7 +1562,7 @@
+ 
+ template <typename T> struct router_shexp_type_tag { using type = T; };
+ 
+-template <ggml_type type, int ncols_dst, bool small_k, bool halve_iters, int rows_per_block, bool long_k, bool small_m, int n_experts, typename r_T, typename r_Ty>
++template <ggml_type type, int ncols_dst, bool small_k, bool halve_iters, int rows_per_block, bool long_k, bool small_m, int n_experts, bool r_has_bias, typename r_T, typename r_Ty>
+ __launch_bounds__(TOPK_MOE_ROWS_PER_BLOCK*WARP_SIZE, 1)
+ static __global__ void mul_mat_vec_q_ksplit_router_topk(
+         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion, void * dst_ptr,
+@@ -1571,14 +1571,15 @@
+         const uint32_t stride_channel_y, const uint32_t stride_channel_dst, const uint3 sample_ratio,
+         const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst,
+         const uint32_t ids_stride, const uint32_t nrows_loop,
+-        const float * r_logits, float * r_weights, int32_t * r_ids, const int r_n_expert_used, const float r_clamp_val,
++        const float * r_logits, float * r_weights, int32_t * r_ids, const float * r_bias, const int r_n_expert_used, const float r_clamp_val,
+         const float r_scale_val, const topk_moe_config r_config, const r_T * r_x, const r_Ty * r_y, const int r_ncols2,
+         const int64_t r_stride_row, int * r_cnt, const uint32_t blk_off, const uint32_t down_blocks, const ggml_type type_dst) {
+-    if constexpr (get_device_table_id() != MMVQ_PARAMETERS_RDNA4) {
++    if constexpr (get_device_table_id() != MMVQ_PARAMETERS_RDNA4 && get_device_table_id() != MMVQ_PARAMETERS_RDNA3_0 &&
++                  get_device_table_id() != MMVQ_PARAMETERS_RDNA3_5) {
+         GGML_UNUSED_VARS(vx_ptr, vy_ptr, ids_ptr, fusion, dst_ptr, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
+                          channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio, stride_sample_x,
+                          stride_sample_y, stride_sample_dst, ids_stride, nrows_loop,
+-                         r_logits, r_weights, r_ids, r_n_expert_used, r_clamp_val, r_scale_val, r_config,
++                         r_logits, r_weights, r_ids, r_bias, r_n_expert_used, r_clamp_val, r_scale_val, r_config,
+                          r_x, r_y, r_ncols2, r_stride_row, r_cnt, blk_off, down_blocks, type_dst);
+         NO_DEVICE_CODE;
+         return;
+@@ -1589,13 +1590,14 @@
+             GGML_UNUSED_VARS(vx_ptr, vy_ptr, ids_ptr, fusion, dst_ptr, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
+                              channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio, stride_sample_x,
+                              stride_sample_y, stride_sample_dst, ids_stride, nrows_loop,
+-                             r_logits, r_weights, r_ids, r_n_expert_used, r_clamp_val, r_scale_val, r_config,
++                             r_logits, r_weights, r_ids, r_bias, r_n_expert_used, r_clamp_val, r_scale_val, r_config,
+                              r_x, r_y, r_ncols2, r_stride_row, r_cnt, blk_off, down_blocks, type_dst);
+             NO_DEVICE_CODE;
+             return;
+         } else {
+             if (blockIdx.x < blk_off) {
+-                topk_moe_cuda_body<n_experts, false, true, r_T, ncols_dst, r_Ty>(r_logits, r_weights, r_ids, nullptr, ncols_dst,
++                topk_moe_cuda_body<n_experts, r_has_bias, true, r_T, ncols_dst, r_Ty>(r_logits, r_weights, r_ids,
++                    r_has_bias ? const_cast<float *>(r_bias) : (float *) nullptr, ncols_dst,
+                     r_n_expert_used, r_clamp_val, r_scale_val, r_config, r_x, r_y, r_ncols2, r_stride_row, r_cnt);
+                 return;
+             }
+@@ -1688,7 +1690,9 @@
+ // K-quant "M" mixes), both with the same nwarps on RDNA4 (1; static_assert in mul_mat_vec_q_ksplit_cat2).  GGML_CUDA_MMVQ_ROW_CONCAT_MIXED=0: off.
+ static bool ggml_cuda_mmvq_cat2_ok(ggml_type type, ggml_type type_b, int cc) {
+     static const bool on = [] { const char * e = getenv("GGML_CUDA_MMVQ_ROW_CONCAT_MIXED"); return e == nullptr || atoi(e) != 0; }();
+-    return on && GGML_CUDA_CC_IS_RDNA4(cc) && type_b == GGML_TYPE_Q6_K &&
++    // RDNA4 and RDNA3_5: on both, every listed type takes one warp (Q6_K included), so the mixed pair shares its
++    // launch config.  RDNA3_0's Q6_K takes 8 warps against 1 for the listed K-quants, so the pair cannot share.
++    return on && (GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA3_5(cc)) && type_b == GGML_TYPE_Q6_K &&
+            (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_IQ4_XS);
+ }
+ 
+@@ -1836,16 +1840,17 @@
+             }
+             const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(grid, co_block_dims, 0, stream);
+             constexpr bool eff_long_k = (type == GGML_TYPE_Q8_0) ? long_k : false;
+-            const auto run_co = [&](auto ne_c, auto r_tag, auto ry_tag) {
++            const auto run_co = [&](auto ne_c, auto r_tag, auto ry_tag, auto bias_tag) {
+                 constexpr int NE = decltype(ne_c)::value;
++                constexpr bool HAS_BIAS = decltype(bias_tag)::value;
+                 using r_T = typename decltype(r_tag)::type;
+                 using r_Ty = typename decltype(ry_tag)::type;
+                 ggml_cuda_kernel_launch(
+-                    mul_mat_vec_q_ksplit_router_topk<type, c_ncols_dst, small_k, halve_iters, rows_per_block, eff_long_k, false, NE, r_T, r_Ty>, lp,
++                    mul_mat_vec_q_ksplit_router_topk<type, c_ncols_dst, small_k, halve_iters, rows_per_block, eff_long_k, false, NE, HAS_BIAS, r_T, r_Ty>, lp,
+                     vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
+                     channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
+                     sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, nrows_loop,
+-                    L->logits, L->weights, L->ids, L->n_expert_used, L->clamp_val, L->scale_val, L->config,
++                    L->logits, L->weights, L->ids, L->bias, L->n_expert_used, L->clamp_val, L->scale_val, L->config,
+                     (const r_T *) L->x, (const r_Ty *) L->y, L->ncols2, L->stride_row, L->cnt, L->grid_x, down_blocks, type_dst);
+                 if (ggml_cuda_router_shexp_check_on()) {
+ #if defined(GGML_USE_HIP)
+@@ -1906,10 +1911,18 @@
+             };
+             const auto run_co_y = [&](auto ne_c, auto r_tag) {
+                 if (L->y_type == GGML_TYPE_BF16) {
+-                    run_co(ne_c, r_tag, router_shexp_type_tag<nv_bfloat16>{});
++                    if (L->bias != nullptr) {
++                        run_co(ne_c, r_tag, router_shexp_type_tag<nv_bfloat16>{}, std::true_type{});
++                    } else {
++                        run_co(ne_c, r_tag, router_shexp_type_tag<nv_bfloat16>{}, std::false_type{});
++                    }
+                 } else {
+                     GGML_ASSERT(L->y_type == GGML_TYPE_F32);
+-                    run_co(ne_c, r_tag, router_shexp_type_tag<float>{});
++                    if (L->bias != nullptr) {
++                        run_co(ne_c, r_tag, router_shexp_type_tag<float>{}, std::true_type{});
++                    } else {
++                        run_co(ne_c, r_tag, router_shexp_type_tag<float>{}, std::false_type{});
++                    }
+                 }
+             };
+             if (L->x_type == GGML_TYPE_BF16) {
+@@ -2970,6 +2983,13 @@
+                 fusion_local.cat2_k          = k;
+                 fusion_local.cat2_type       = x->type;
+                 fusion_local.cat2_stride_row = (uint32_t) (x->nb[1] / ggml_type_size(x->type));
++                static const bool epi_log = getenv("GGML_CUDA_GDN_EPI_LOG") != nullptr;
++                static bool seen = false;
++                if (epi_log && !seen) {
++                    seen = true;
++                    fprintf(stderr, "row_concat_cat2: %s + %s tokens %d\n", ggml_type_name(src0->type),
++                            ggml_type_name(x->type), (int) dst->ne[1]);
++                }
+             }
+             GGML_ASSERT(!ids && x->ne[0] == ne00 && (x->type != src0->type || x->nb[1] == nb01) && ggml_is_matrix(x));
+             GGML_ASSERT((fusion->cat_dst[k]->type == GGML_TYPE_F32 || fusion->cat_dst[k]->type == GGML_TYPE_BF16) && fusion->cat_dst[k]->ne[0] == x->ne[1]);
+@@ -3221,8 +3241,8 @@
+     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
+     const int stride_col_y = ne10_padded / QK8_1;
+     if (defer != nullptr) {
+-        // the rows another launch computes (the caller checked the 8-warp block): the Q8_1 input is ready from here on
+-        GGML_ASSERT(nwarps == 8);
++        // the rows another launch computes (the caller checked the matching block): the Q8_1 input is ready from here on
++        GGML_ASSERT(nwarps == 8 || nwarps == 2);
+         defer->x_alpha      = src0_alpha->data;
+         defer->x_beta       = src0_beta->data;
+         defer->y            = (const block_q8_1 *) src1_q8_1;
+@@ -3976,8 +3996,9 @@
+     const ggml_tensor * sp  = nullptr;
+     int add_idx = -1, sp_idx = -1, gate_idx = -1, beta_idx = -1;
+     static const bool direct_env = [] { const char * e = getenv("GGML_CUDA_GDN_EPI_DIRECT"); return e == nullptr || atoi(e) != 0; }();
+-    // the direct form (NemoChonk, one token) is RDNA4 only; the RESHAPE form keeps its existing table policy
+-    const bool direct_on = direct_env && GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ggml_cuda_get_device()].cc);
++    // the direct form (NemoChonk, one token) is RDNA3/RDNA4; the RESHAPE form keeps its existing table policy
++    const int  cc_direct = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
++    const bool direct_on = direct_env && (GGML_CUDA_CC_IS_RDNA3(cc_direct) || GGML_CUDA_CC_IS_RDNA4(cc_direct));
+     const auto view_of = [&](const ggml_tensor * t) {
+         for (int k = 0; k < n_mm; ++k) {
+             if (view[k] != nullptr && t == view[k]) {
+@@ -4122,11 +4143,12 @@
+     static const bool on = [] { const char * e = getenv("GGML_CUDA_MMVQ_ROW_CONCAT"); return e == nullptr || atoi(e) != 0; }();
+     static const bool on_rdna4 = [] { const char * e = getenv("GGML_CUDA_MMVQ_ROW_CONCAT_RDNA4"); return e == nullptr || atoi(e) != 0; }();
+     ggml_tensor * node = cgraph->nodes[i];
+-    const int table_id = get_device_table_id(ggml_cuda_info().devices[ctx.device].cc);
++    const mmvq_parameter_table_id table_id = get_device_table_id(ggml_cuda_info().devices[ctx.device].cc);
+     // Members on different concurrent-branch streams would all run on node i's stream (as cpy-batch,
+     // decline then -- the branch streams are event-ordered, not stream-ordered, against each other).
++    const bool rdna3_table = table_id == MMVQ_PARAMETERS_RDNA3_0 || table_id == MMVQ_PARAMETERS_RDNA3_5;
+     if (!on || node->op != GGML_OP_MUL_MAT || !ctx.stream_context().concurrent_events.empty() ||
+-            (table_id != MMVQ_PARAMETERS_RDNA3_0 && !(table_id == MMVQ_PARAMETERS_RDNA4 && on_rdna4))) {
++            (!rdna3_table && !(table_id == MMVQ_PARAMETERS_RDNA4 && on_rdna4))) {
+         return 0;
+     }
+     const int cc_cat = ggml_cuda_info().devices[ctx.device].cc;
+@@ -4142,9 +4164,9 @@
+     static const bool on_verify_q8 = [] { const char * e = getenv("GGML_CUDA_MMVQ_ROW_CONCAT_VERIFY_Q8"); return e == nullptr || atoi(e) != 0; }();
+     const bool verify_rdna4 = T > 1 && T <= 4 && on_verify && table_id == MMVQ_PARAMETERS_RDNA4 &&
+         (node->src[0]->type == GGML_TYPE_Q6_K || (on_verify_q8 && node->src[0]->type == GGML_TYPE_Q8_0));
+-    // RDNA3_0: Q8_0 only, every matmul of the group the same type, K, row stride and output shape (one column
++    // RDNA3_0/RDNA3_5: Q8_0 only, every matmul of the group the same type, K, row stride and output shape (one column
+     // stride for the launch)
+-    const bool verify_rdna3 = T > 1 && T <= 4 && on_verify && on_verify_q8 && table_id == MMVQ_PARAMETERS_RDNA3_0 &&
++    const bool verify_rdna3 = T > 1 && T <= 4 && on_verify && on_verify_q8 && rdna3_table &&
+         node->src[0]->type == GGML_TYPE_Q8_0;
+     if (T > 1 && !verify_rdna4 && !verify_rdna3) {
+         return 0;
+@@ -4259,11 +4281,13 @@
+         // the verify-width launch configuration of the launcher (ksplit dispatch): nwarps and small_m from the row count,
+         // rows per block from nwarps, one row per block when the rows are not a multiple of it or too few blocks; every
+         // segment's own launch must take what the concatenated launch takes
+-        const auto small_m_of = [&](int64_t n) { return mmvq_rdna3_0_small_m_weight(type, n); };
++        const bool is_30 = table_id == MMVQ_PARAMETERS_RDNA3_0;
++        const auto small_m_of = [&](int64_t n) { return is_30 && mmvq_rdna3_0_small_m_weight(type, n); };
+         const auto rpb_of = [&](int64_t n) {
+-            const int rpb_w = calc_rows_per_block_weight(type, (int) T, MMVQ_PARAMETERS_RDNA3_0, false,
+-                                                         calc_nwarps_weight(type, (int) T, MMVQ_PARAMETERS_RDNA3_0, long_k, small_m_of(n)));
+-            return rpb_w > 1 && (n % rpb_w != 0 || n < (int64_t) rpb_w * GGML_MMVQ_RDNA3_Q8_0_MIN_BLOCKS) ? 1 : rpb_w;
++            const int rpb_w = calc_rows_per_block_weight(type, (int) T, table_id, false,
++                                                         calc_nwarps_weight(type, (int) T, table_id, long_k, small_m_of(n)));
++            const int64_t min_blocks = is_30 ? GGML_MMVQ_RDNA3_Q8_0_MIN_BLOCKS : GGML_MMVQ_RDNA4_WEIGHT_MIN_BLOCKS;
++            return rpb_w > 1 && (n % rpb_w != 0 || n < (int64_t) rpb_w * min_blocks) ? 1 : rpb_w;
+         };
+         // the launcher's one-row fallback above is compiled only where a multi-row Q8_0 block exists at these widths
+         static_assert(calc_rows_per_block_weight(GGML_TYPE_Q8_0, 2, MMVQ_PARAMETERS_RDNA4, false, 1) > 1 &&
+@@ -4279,9 +4303,9 @@
+         }
+         // a concatenated grid in gfx1100's second dispatch-stall band (ggml_cuda_rdna3_wave_stall_pad: the last 32 waves
+         // below two full loads, not padded) would stall where the two launches did not: keep them apart
+-        {
++        if (is_30) {
+             const int64_t slots = (int64_t) ggml_cuda_info().devices[ctx.device].nsm * 64;
+-            const int64_t waves = (total / rpb) * calc_nwarps_weight(type, (int) T, MMVQ_PARAMETERS_RDNA3_0, long_k, sm);
++            const int64_t waves = (total / rpb) * calc_nwarps_weight(type, (int) T, table_id, long_k, sm);
+             if (waves >= 2*slots - 32 && waves <= 2*slots) {
+                 return 0;
+             }
+@@ -4296,7 +4320,8 @@
+         // the launcher may take two rows per block for a short-K Q8_0 GEMV on RDNA3_0 too (GGML_MMVQ_RDNA3_TWO_ROWS),
+         // chosen from the concatenated row count (even, 2*GGML_MMVQ_RDNA4_WEIGHT_MIN_BLOCKS..4096): every segment
+         // boundary must then be even
+-        if (type == GGML_TYPE_Q8_0 && !long_k && ggml_mmvq_rdna3_two_rows_enabled() && total % 2 == 0 &&
++        const bool is_30 = table_id == MMVQ_PARAMETERS_RDNA3_0;
++        if (is_30 && type == GGML_TYPE_Q8_0 && !long_k && ggml_mmvq_rdna3_two_rows_enabled() && total % 2 == 0 &&
+                 total >= 2*GGML_MMVQ_RDNA4_WEIGHT_MIN_BLOCKS && total <= 4096) {
+             for (int k = 0; k < n_mm; ++k) {
+                 if (mm[k]->ne[0] % 2 != 0) {
+@@ -4304,13 +4329,16 @@
+                 }
+             }
+         }
+-        const bool small_m = mmvq_rdna3_0_small_m_weight(type, total);
+-        const int rpb = calc_rows_per_block_weight(type, 1, MMVQ_PARAMETERS_RDNA3_0, false,
+-                                                   calc_nwarps_weight(type, 1, MMVQ_PARAMETERS_RDNA3_0, long_k, small_m));
++        const auto small_m_of = [&](int64_t n) { return is_30 && mmvq_rdna3_0_small_m_weight(type, n); };
++        const bool small_m = small_m_of(total);
++        const int rpb = calc_rows_per_block_weight(type, 1, table_id, false,
++                                                   calc_nwarps_weight(type, 1, table_id, long_k, small_m));
++        const int min_blocks = is_30 && type == GGML_TYPE_Q8_0 ? GGML_MMVQ_RDNA3_Q8_0_MIN_BLOCKS :
++                               GGML_MMVQ_RDNA4_WEIGHT_MIN_BLOCKS;
+         for (int k = 0; k < n_mm; ++k) {
+             const int64_t n = mm[k]->ne[0];
+-            if (mmvq_rdna3_0_small_m_weight(type, n) != small_m ||
+-                    (rpb > 1 && (n % rpb != 0 || n < rpb * GGML_MMVQ_RDNA4_WEIGHT_MIN_BLOCKS))) {
++            if (small_m_of(n) != small_m ||
++                    (rpb > 1 && (n % rpb != 0 || n < rpb * min_blocks))) {
+                 return 0;
+             }
+         }
+@@ -4383,7 +4411,8 @@
+     ggml_tensor out_cat[3];
+     int cat_end = 0;
+     int ci[2] = { -1, -1 };
+-    if (cat_on && GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx.device].cc) && gdn_end == 0 && same_type && (T == 1 || verify_folds) && n_mm == 3 && mm_idx[2] == last) {
++    const int cc_cat_on = ggml_cuda_info().devices[ctx.device].cc;
++    if (cat_on && (GGML_CUDA_CC_IS_RDNA3(cc_cat_on) || GGML_CUDA_CC_IS_RDNA4(cc_cat_on)) && gdn_end == 0 && same_type && (T == 1 || verify_folds) && n_mm == 3 && mm_idx[2] == last) {
+         for (int j = last + 1, c = 0; j < std::min(cgraph->n_nodes, last + 12) && c < 2; ++j) {
+             if (!ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+                 ci[c++] = j;
+@@ -4644,14 +4673,15 @@
+             return 0;
+         }
+         if (defer_q8 != nullptr) {
+-            // the conv launch's rows: 2..4 tokens, RDNA3_0 or RDNA4, 32-wide warps, and the 8-warp block the plain launch
+-            // would take (ggml_cuda_op_ssm_gate_beta's selector: one row per block on both, 8 warps for Q8_0 below K 4096 on
+-            // RDNA4), decided before anything is quantized
++            // the conv launch's rows: 2..4 tokens, RDNA3 or RDNA4, 32-wide warps, and the block the plain launch
++            // would take (ggml_cuda_op_ssm_gate_beta's selector: one row per block on all three, 8 warps for Q8_0
++            // below K 4096 on RDNA3_0/RDNA4, 2 warps on RDNA3_5), decided before anything is quantized
+             const auto table   = get_device_table_id(cc);
+             const bool small_m = table == MMVQ_PARAMETERS_RDNA3_0 && mmvq_rdna3_0_small_m_weight(GGML_TYPE_Q8_0, W->ne[1]);
+-            if (T < 2 || T > 4 || !(GGML_CUDA_CC_IS_RDNA3_0(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) ||
+-                    (table != MMVQ_PARAMETERS_RDNA3_0 && table != MMVQ_PARAMETERS_RDNA4) ||
+-                    warp_size != 32 || calc_nwarps_weight(GGML_TYPE_Q8_0, (int) T, table, y->ne[0] >= 4096, small_m) != 8) {
++            const int  nw      = calc_nwarps_weight(GGML_TYPE_Q8_0, (int) T, table, y->ne[0] >= 4096, small_m);
++            const bool table_ok = (table == MMVQ_PARAMETERS_RDNA3_0 || table == MMVQ_PARAMETERS_RDNA4) ? nw == 8 :
++                                  (table == MMVQ_PARAMETERS_RDNA3_5 && nw == 2);
++            if (T < 2 || T > 4 || !(GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) || !table_ok || warp_size != 32) {
+                 return 0;
+             }
+             ggml_cuda_op_ssm_gate_beta(ctx, &w_alpha, &w_beta, y, dt, ssm_a, mul, sg, /*m_rows =*/ W->ne[1], defer_q8);
+@@ -4881,7 +4911,7 @@
+     }
+     //we only support fusion for ncols_dst = 1 (the RDNA4/RDNA3_0 verify band too for verify_band callers)
+     static const bool q8_1_verify = getenv("GGML_CUDA_FUSE_Q8_1_VERIFY") == nullptr || atoi(getenv("GGML_CUDA_FUSE_Q8_1_VERIFY")) != 0;
+-    const bool verify_band_arch = GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA3_0(cc);
++    const bool verify_band_arch = GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc);
+     if (tensor->op == GGML_OP_MUL_MAT && dst->ne[1] != 1 &&
+             !(verify_band && q8_1_verify && verify_band_arch && dst->ne[1] <= MMVQ_MAX_BATCH_SIZE)) {
+         return false;
+@@ -5006,8 +5036,8 @@
+ // MMVQ band check does not apply.
+ bool ggml_cuda_glu_q8_1_mmid_ok(const ggml_tensor * mm) {
+     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+-    return GGML_CUDA_CC_IS_RDNA4(cc) && mm->src[1]->type == GGML_TYPE_F32 && mm->type == GGML_TYPE_F32 &&
+-           mm->ne[2] <= get_mmvq_mmid_max_batch(mm->src[0]->type, cc);
++    return (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) && mm->src[1]->type == GGML_TYPE_F32 &&
++           mm->type == GGML_TYPE_F32 && mm->ne[2] <= get_mmvq_mmid_max_batch(mm->src[0]->type, cc);
+ }
+ 
+ // GLU -> Q8_1: mark an F32 GLU whose consumer is a verify-band mmvq matmul so the GLU launcher also
+@@ -5041,5 +5071,12 @@
+             a->ne[1] >= 2 && ggml_is_quantized(mm->src[0]->type) && ggml_cuda_should_fuse_mul_mat_vec_q(mm, true)) {
+         ctx.glu_q8_1_node = node;
+         ctx.glu_q8_1_mm   = mm;
++        static const bool epi_log = getenv("GGML_CUDA_GDN_EPI_LOG") != nullptr;
++        static bool seen = false;
++        if (epi_log && !seen) {
++            seen = true;
++            fprintf(stderr, "glu_q8_1_mark: %s %s tokens %d\n", mm->op == GGML_OP_MUL_MAT_ID ? "mmid" : "mm",
++                    ggml_type_name(mm->src[0]->type), (int) a->ne[1]);
++        }
+     }
+ }
+--- a/ggml/src/ggml-cuda/norm.cu
++++ b/ggml/src/ggml-cuda/norm.cu
+@@ -350,14 +350,14 @@
+                     }
+                 }
+             }
+-#if defined(RDNA2) || defined(RDNA4)
++#if defined(RDNA2) || defined(RDNA3) || defined(RDNA4)
+             else if constexpr (vpt > 1) {
+                 float tmp = 0.0f;
+ 
+-                // RDNA2 (default) and RDNA4 (WIP STEP 6 bit 7 only): this branch is compiled in the RDNA2 and
+-                // RDNA4 device passes and nowhere else.  The host dispatch takes it on RDNA2 by default and on
+-                // RDNA4 only under the WIP switch (never by accident).  ncols <= vpt*WARP_SIZE is the caller's
+-                // contract: the only launch that reaches here is RMS_NORM_LAUNCH(32, 4, false), and
++                // RDNA2 (default) and RDNA3/RDNA4 (WIP STEP 6 bit 7 only): this branch is compiled in the RDNA2,
++                // RDNA3 and RDNA4 device passes and nowhere else.  The host dispatch takes it on RDNA2 by default
++                // and on RDNA3/RDNA4 only under the WIP switch (never by accident).  ncols <= vpt*WARP_SIZE is the
++                // caller's contract: the only launch that reaches here is RMS_NORM_LAUNCH(32, 4, false), and
+                 // rms_norm_f32_dispatch only takes it for ncols <= 128.
+                 //
+                 // Narrow form of the strided scalar reduction for ncols <= vpt*WARP_SIZE: one warp stands in
+@@ -432,7 +432,7 @@
+                     }
+                 }
+             }
+-#endif // defined(RDNA2)
++#endif // defined(RDNA2) || defined(RDNA3) || defined(RDNA4)
+             else {
+                 float tmp = 0.0f; // partial sum for thread in warp
+ 
+@@ -827,12 +827,44 @@
+         } \
+     } while (0)
+ 
+-// WIP STEP 6 bit 7 (LLAMA_NEMOCHONK_STEP6 & 128): allow the one-warp narrow rms_norm form on RDNA4
++// WIP STEP 6 bit 7 (LLAMA_NEMOCHONK_STEP6 & 128): allow the one-warp narrow rms_norm form on RDNA3/RDNA4
+ // (same reduction tree as the 256-thread scalar launch, checked bit-identical by the campaign oracles).
+-static bool nmx_rms_norm_narrow_rdna4() {
++static bool nmx_rms_norm_narrow_step6() {
+     return (ggml_cuda_nemochonk_step6_mode() & 128) != 0;
+ }
+ 
++static bool nmx_step6_prefill_norm_census_on();
++static std::atomic<long long> g_nmx_rms_narrow[GGML_CUDA_MAX_DEVICES], g_nmx_rms_small[GGML_CUDA_MAX_DEVICES];
++
++static void nmx_rms_norm_narrow_report() {
++    if (!nmx_step6_prefill_norm_census_on()) {
++        return;
++    }
++    for (int d = 0; d < ggml_cuda_info().device_count; ++d) {
++        if (g_nmx_rms_narrow[d].load() || g_nmx_rms_small[d].load()) {
++            GGML_LOG_INFO("NEMOCHONK_STEP6_RMS_NORM dev=%d narrow=%lld small_wide=%lld\n",
++                d, (long long) g_nmx_rms_narrow[d].load(), (long long) g_nmx_rms_small[d].load());
++        }
++    }
++}
++
++static void nmx_rms_norm_narrow_account(const bool narrow, const int ncols) {
++    if (ncols > 128 || !nmx_step6_prefill_norm_census_on()) {
++        return;
++    }
++    const int dev = ggml_cuda_get_device();
++    if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES) {
++        return;
++    }
++    static const bool armed = [] { atexit(nmx_rms_norm_narrow_report); return true; }();
++    (void) armed;
++    if (narrow) {
++        g_nmx_rms_narrow[dev].fetch_add(1, std::memory_order_relaxed);
++    } else {
++        g_nmx_rms_small[dev].fetch_add(1, std::memory_order_relaxed);
++    }
++}
++
+ // returns false (and launches nothing) only with T_convert when the row does not take the vec path
+ template <bool do_multiply, bool do_add, bool do_scale, typename T_add = float, typename T_convert = void, typename T>
+ static bool rms_norm_f32_dispatch(
+@@ -855,13 +887,14 @@
+ 
+     // RDNA2 only (r334, PR #338 -> folded into block 08): the kernel specialization without the dst16
+     // branch, and the one-warp launch for ncols <= 128.  Every other arch takes exactly the launches it
+-    // took before -- the narrow kernel branch is compiled only in the RDNA2 device pass, and this flag is
+-    // once per launch (the same device query the FA launchers make).  gfx1030 is the arch the narrow
+-    // form was byte-compared on; RDNA4 reaches it only under the WIP STEP 6 bit 7 switch, which the
+-    // NemoChonk campaign verified bit-identical (0.000000 logits / same text / KLD pass).
+-    const bool rdna2_plain = GGML_CUDA_CC_IS_RDNA2(ggml_cuda_info().devices[ggml_cuda_get_device()].cc);
+-    const bool nmx_narrow4 = !rdna2_plain && nmx_rms_norm_narrow_rdna4() &&
+-        GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ggml_cuda_get_device()].cc);
++    // took before -- the narrow kernel branch is compiled only in the RDNA2/RDNA3/RDNA4 device passes, and
++    // this flag is once per launch (the same device query the FA launchers make).  gfx1030 is the arch the
++    // narrow form was byte-compared on; RDNA3/RDNA4 reach it only under the WIP STEP 6 bit 7 switch, which
++    // the NemoChonk campaign verified bit-identical (0.000000 logits / same text / KLD pass).
++    const int cc_narrow = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
++    const bool rdna2_plain = GGML_CUDA_CC_IS_RDNA2(cc_narrow);
++    const bool nmx_narrow = !rdna2_plain && nmx_rms_norm_narrow_step6() &&
++        (GGML_CUDA_CC_IS_RDNA3(cc_narrow) || GGML_CUDA_CC_IS_RDNA4(cc_narrow));
+ 
+     // dst is written at row * ncols, i.e. always at a multiple of ncols, so only its base needs checking here.
+     // `vec` is the float4 grouping ggml-org/llama.cpp#29720 introduced; it is opt-in (issue #229) so that the
+@@ -919,7 +952,7 @@
+         } else {
+             RMS_NORM_LAUNCH(1024, 1, false);
+         }
+-    } else if ((rdna2_plain || nmx_narrow4) && ncols <= 128) {
++    } else if ((rdna2_plain || nmx_narrow) && ncols <= 128) {
+         // one warp per row, same reduction tree as the 128- and 256-thread launches (see the kernel);
+         // GGML_CUDA_RMS_NORM_NARROW=0 is the A/B switch back to the 128-thread launch
+         static const bool narrow = [] {
+@@ -927,11 +960,14 @@
+             return e == nullptr || atoi(e) != 0;
+         }();
+         if (narrow) {
++            nmx_rms_norm_narrow_account(true, ncols);
+             RMS_NORM_LAUNCH(32,   4, false);
+         } else {
++            nmx_rms_norm_narrow_account(false, ncols);
+             RMS_NORM_LAUNCH(128,  1, false);
+         }
+     } else if (ncols < 1024) {
++        nmx_rms_norm_narrow_account(false, ncols);
+         RMS_NORM_LAUNCH(256,  1, false);
+     } else {
+         RMS_NORM_LAUNCH(1024, 1, false);
+--- a/ggml/src/ggml-cuda/ssm-gate-beta-q8.cuh
++++ b/ggml/src/ggml-cuda/ssm-gate-beta-q8.cuh
+@@ -41,21 +41,26 @@
+ 
+     float sum_alpha[ncols] = { 0.0f };
+     float sum_beta[ncols]  = { 0.0f };
++    // a block wider than nwarps warps (the conv-front kernel's 256-thread block) has inactive warps that only
++    // supply __syncthreads; they must not touch the nwarps-sized shared buffer
++    const bool active = wid < nwarps;
+     const int blocks_per_iter = vdr * nwarps*warp_size / qi;
+-    for (int kbx = tid / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+-        const int kby = kbx; // qk == QK8_1
+-        const int kqs = vdr * (tid % (qi/vdr));
++    if (active) {
++        for (int kbx = tid / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
++            const int kby = kbx; // qk == QK8_1
++            const int kqs = vdr * (tid % (qi/vdr));
+ #pragma unroll
+-        for (int j = 0; j < ncols; ++j) {
+-            sum_alpha[j] += vec_dot_q8_0_q8_1(w_alpha, &y[j*stride_col_y + kby], kbx, kqs);
+-            sum_beta[j]  += vec_dot_q8_0_q8_1(w_beta,  &y[j*stride_col_y + kby], kbx, kqs);
++            for (int j = 0; j < ncols; ++j) {
++                sum_alpha[j] += vec_dot_q8_0_q8_1(w_alpha, &y[j*stride_col_y + kby], kbx, kqs);
++                sum_beta[j]  += vec_dot_q8_0_q8_1(w_beta,  &y[j*stride_col_y + kby], kbx, kqs);
++            }
+         }
+     }
+ 
+     // cross-warp reduction, same order as mul_mat_vec_q
+     __shared__ float sh_alpha[nwarps > 1 ? nwarps-1 : 1][ncols][warp_size];
+     __shared__ float sh_beta[nwarps > 1 ? nwarps-1 : 1][ncols][warp_size];
+-    if (wid > 0) {
++    if (active && wid > 0) {
+ #pragma unroll
+         for (int j = 0; j < ncols; ++j) {
+             sh_alpha[wid-1][j][lid] = sum_alpha[j];
+@@ -63,7 +68,7 @@
+         }
+     }
+     __syncthreads();
+-    if (wid > 0) {
++    if (wid != 0) {
+         return;
+     }
+ #pragma unroll
+--- a/ggml/src/ggml-cuda/topk-moe.cu
++++ b/ggml/src/ggml-cuda/topk-moe.cu
+@@ -281,9 +281,11 @@
+     const ggml_tensor * y = router->src[1];
+     const bool bad_padding_clear = ggml_backend_buffer_get_usage(x->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
+         ggml_nbytes(x) != ggml_backend_buffer_get_alloc_size(x->buffer, x) && x->view_src;
+-    if (!on || router->op != GGML_OP_MUL_MAT || router != logits || bias != nullptr || args.delayed_softmax ||
++    if (!on || router->op != GGML_OP_MUL_MAT || router != logits || args.delayed_softmax ||
+             ggml_get_op_params_i32(router, 1) == GGML_HINT_SRC0_IS_HADAMARD || bad_padding_clear ||
+             ggml_cuda_mm_scaled(router) ||   // its weight-scale post-pass would be lost
++            (bias != nullptr && (bias->type != GGML_TYPE_F32 || !ggml_is_contiguous(bias) ||
++                                 ggml_nelements(bias) != x->ne[1])) ||
+             (x->type != GGML_TYPE_F32 && x->type != GGML_TYPE_BF16) ||
+             (y->type != GGML_TYPE_F32 && !(y->type == GGML_TYPE_BF16 && (x->type == GGML_TYPE_F32 || x->type == GGML_TYPE_BF16))) ||
+             router->type != GGML_TYPE_F32 ||
+@@ -299,11 +301,11 @@
+             !ggml_cuda_should_use_mmvf(x, y->type, dev.cc, dev.warp_size, 1, /*mul_mat_id =*/ false)) {
+         return false;
+     }
+-    // the BF16 router, 512 experts and 2..4 token columns: RDNA4, and the 2..4 token columns of an F32 router with up to
+-    // 256 experts on RDNA3_0 (every other arch keeps the F32 1-token fold)
+-    // GGML_CUDA_ROUTER_TOPK_RDNA3_VERIFY=0: RDNA3_0 keeps the 1-token fold only
++    // the BF16 router and 2..4 token columns: RDNA4; an F32 router (up to 512 experts, 1..4 columns) on RDNA3 too
++    // (the RDNA4-only BF16 cluster was the old gate; the RDNA3 512-expert verify fold is exact)
++    // GGML_CUDA_ROUTER_TOPK_RDNA3_VERIFY=0: RDNA3 keeps the pre-fold gate
+     static const bool rdna3_verify_on = [] { const char * e = getenv("GGML_CUDA_ROUTER_TOPK_RDNA3_VERIFY"); return e == nullptr || atoi(e) != 0; }();
+-    const bool rdna3_verify = rdna3_verify_on && GGML_CUDA_CC_IS_RDNA3_0(dev.cc) && x->type == GGML_TYPE_F32 && x->ne[1] <= 256;
++    const bool rdna3_verify = rdna3_verify_on && GGML_CUDA_CC_IS_RDNA3(dev.cc) && x->type == GGML_TYPE_F32 && x->ne[1] <= 512;
+     if (!GGML_CUDA_CC_IS_RDNA4(dev.cc) && !rdna3_verify && (x->type != GGML_TYPE_F32 || x->ne[1] > 256 || y->ne[1] > 1)) {
+         return false;
+     }
+@@ -338,6 +340,7 @@
+                                        ggml_tensor *                   ids,
+                                        const ggml_tensor *             denom,
+                                        const ggml_tensor *             scale,
++                                       const ggml_tensor *             bias,
+                                        const ggml_cuda_topk_moe_args & args,
+                                        ggml_cuda_router_topk_launch &  L) {
+     GGML_ASSERT(weights->type == GGML_TYPE_F32 && ids->type == GGML_TYPE_I32);
+@@ -372,6 +375,7 @@
+     L.x_type     = x->type;
+     L.y          = router->src[1]->data;
+     L.y_type     = router->src[1]->type;
++    L.bias       = bias ? (const float *) bias->data : nullptr;
+     L.ncols2     = (int) (x->ne[0] / 2);
+     L.stride_row = (int64_t) (x->nb[1] / ggml_type_size(x->type));   // = nb[1] / sizeof(x_t)
+ }
+@@ -385,10 +389,17 @@
+         constexpr int T  = decltype(t_c)::value;
+         using x_t = typename decltype(x_c)::type;
+         using y_t = typename decltype(y_c)::type;
+-        ggml_cuda_kernel_launch(topk_moe_cuda<NE, false, true, x_t, T, y_t>, launch_params,
+-            L.logits, L.weights, L.ids, (float *) nullptr, T,
+-            L.n_expert_used, L.clamp_val, L.scale_val, L.config,
+-            (const x_t *) L.x, (const y_t *) L.y, L.ncols2, L.stride_row, L.cnt);
++        if (L.bias != nullptr) {
++            ggml_cuda_kernel_launch(topk_moe_cuda<NE, true, true, x_t, T, y_t>, launch_params,
++                L.logits, L.weights, L.ids, (float *) L.bias, T,
++                L.n_expert_used, L.clamp_val, L.scale_val, L.config,
++                (const x_t *) L.x, (const y_t *) L.y, L.ncols2, L.stride_row, L.cnt);
++        } else {
++            ggml_cuda_kernel_launch(topk_moe_cuda<NE, false, true, x_t, T, y_t>, launch_params,
++                L.logits, L.weights, L.ids, (float *) nullptr, T,
++                L.n_expert_used, L.clamp_val, L.scale_val, L.config,
++                (const x_t *) L.x, (const y_t *) L.y, L.ncols2, L.stride_row, L.cnt);
++        }
+     };
+     const auto launch_xy = [&](auto ne_c, auto x_c, auto y_c) {
+         switch (L.n_tokens) {
+@@ -430,8 +441,9 @@
+                                   ggml_tensor *                   ids,
+                                   const ggml_tensor *             denom,   // CLAMP, or SCALE(sum + bias)
+                                   const ggml_tensor *             scale,
++                                  const ggml_tensor *             bias,
+                                   const ggml_cuda_topk_moe_args & args) {
+     ggml_cuda_router_topk_launch L;
+-    ggml_cuda_router_topk_moe_prepare(ctx, router, weights, ids, denom, scale, args, L);
++    ggml_cuda_router_topk_moe_prepare(ctx, router, weights, ids, denom, scale, bias, args, L);
+     ggml_cuda_router_topk_moe_launch(ctx, L);
+ }
+--- a/ggml/src/ggml-cuda/topk-moe.cuh
++++ b/ggml/src/ggml-cuda/topk-moe.cuh
+@@ -60,6 +60,7 @@
+                                   ggml_tensor *                   ids,
+                                   const ggml_tensor *             denom,   // CLAMP, or SCALE(sum + bias)
+                                   const ggml_tensor *             scale,
++                                  const ggml_tensor *             bias,    // selection bias (exp_probs_b), or nullptr
+                                   const ggml_cuda_topk_moe_args & args);
+ 
+ // The router + topk launch's arguments (ggml_cuda_router_topk_moe_prepare), so the shexp-down co-launch (mmvq.cu) can
+@@ -78,6 +79,7 @@
+     ggml_type       x_type;
+     const void *    y;
+     ggml_type       y_type;
++    const float *   bias;    // selection bias (exp_probs_b), or nullptr
+     int             ncols2;
+     int64_t         stride_row;
+     int *           cnt;
+@@ -90,6 +92,7 @@
+                                        ggml_tensor *                   ids,
+                                        const ggml_tensor *             denom,
+                                        const ggml_tensor *             scale,
++                                       const ggml_tensor *             bias,
+                                        const ggml_cuda_topk_moe_args & args,
+                                        ggml_cuda_router_topk_launch &  L);
+ 

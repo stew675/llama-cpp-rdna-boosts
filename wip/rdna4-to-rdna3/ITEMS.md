@@ -7,8 +7,16 @@ decision.  Line numbers refer to the r690 tree (`~/llama.cpp` at `62296b893`).
 ## I0 — baselines and censuses on RDNA3
 
 **Done (seed):** baseline `llama-bench` for the three packs on `fingon` gfx1100 (`README.md` §Seed baseline;
-raw logs in `results/`).  **Open:** add `halo` gfx1151 baselines and a mechanism census (which routed/indexer/
-attention/fusion paths actually fire) for both boxes; write a small harness in `scripts/` once the arms settle.
+raw logs in `results/`).  **Done for NemoChonk on gfx1100 (2026-12-29, r692):** fresh r692 baselines
+(MXFP4 pp512 552.40 / tg64 36.91; GSQ pp512 801.44 / tg64 52.68), greedy anchor `86 chars sha=03538c6bf922`
+for both packs, and a mechanism census (routed exact MMB counts, dense MMB, sparse/filtered indexer, router
+plain topk, RDNA4 fold declines); records `results/r692-nemochonk-i4-fusions-fingon.md` and
+`r692-nemochonk-*-census-default.log`.  **Done for NemoChonk on gfx1151 (2026-12-29):** both packs are staged on `halo` under
+`/llm/models/NemoChonk-Nano/95B-A7B-Preview/`; baseline text `86 chars sha=03538c6bf922` for both, combined I4
+patch builds/fires/reads identical text, GSQ KLD `0.000000 / 100.000 %`, and GPU-resident timing is recorded in
+`results/r692-nemochonk-i4-fusions-halo.md`.  **Open:** `halo` fresh baselines for the other packs
+(Qwen4/Glimmer/Flash-Next), other packs' fresh census, and a scripted harness in `scripts/` once the arms
+settle.
 
 ## I1 — QSA3 default ON for RDNA3_0 — SHIPPED in `v20-96585a55b-r692` (block `0012`)
 
@@ -134,6 +142,62 @@ All of these are exact kernels verified bit-identical on RDNA4; the current gate
 a hardware requirement (plain HIP/C++ kernels, most already have env kill switches).  Port = relax the gate to
 `RDNA3_0`/`RDNA3_5`, verify text + KLD, then A/B.  Group them so each group has one oracle and one census:
 
+**Progress 2026-12-29 (NemoChonk gfx1100, experimental; record `results/r692-nemochonk-i4-fusions-fingon.md`):**
+four groups ported as `RDNA4` → `RDNA3 || RDNA4` gate relaxations and validated on `fingon` (text identical
+MXFP4/GSQ/Qwen4, census firing, prefill KLD `-0.000000 / 100.000 %` PASS each, GPU faults clean):
+**GDN front fold** (decode/verify/prefill; `patches/2026-12-29-nc-gdn-front-rdna3.diff`), **GDN tail fold**
+(decode/verify/prefill; `...nc-gdn-tail-rdna3.diff`), **GDN conv+front fuse** (prefill; `...nc-gdn-conv-front-rdna3.diff`),
+and **HC read-norm decode/prefill + tiny-K prerequisite** (`...nc-hc-norm-tinyk-rdna3.diff`; note decode/prefill
+read-norm fires, `write_read_norm=0` and `ggml_cuda_hc_write` fused writes did not match on the host-expert graph
+— root-cause owed; tiny-K differs from rocBLAS by 1–4 ulp but reads bit-identical to the actual gfx1100
+`mm_small_k` baseline at the KLD/text points; `GGML_CUDA_TINY_K_MM=0` also disables `mm_small_k`).  Timing on
+the host-expert stream: decode +3.2..8.1 % (GDN tail, HC folds; GDN front +0.4..3.9 %), prefill flat/noisy and
+I/O-bound (conv+front not measurable there).  Reach checks: GDN direct store (`gdn-conv-store.cu`) did not fire
+on NemoChonk (`GDN_CONV_DIRECT` served T=2) — reverted; FFN-act step-6 xsplit/up-act require the RDNA4 grouped
+MXFP4 `nmx` path (inert while gfx1100 uses `exact_gfx11`), while the MMB `ffn_act_f32` fusion already runs on
+RDNA3.  Combined diff `...nc-i4-fusions-rdna3.diff`.  **RDNA3.5 (`halo`, gfx1151) validated too:** the combined patch
+builds on gfx1151, both NemoChonk packs read identical text on/off, all four censuses fire, GSQ KLD is
+`0.000000 / 100.000 %` vs all-off, and GPU-resident timing is MXFP4 pp512 +3.5..4.4 % / tg64 +3.1 %, GSQ pp512
++6.6..7.6 % / tg64 +6.4..6.8 % (`results/r692-nemochonk-i4-fusions-halo.md`); the same `write_read_norm=0`
+residual is present.  All are campaign patches only — not folded/committed.
+
+**Progress 2026-12-29 session 2 (NemoChonk gfx1100 + gfx1151, experimental; records
+`results/r692-nemochonk-i4-session2-{fingon,halo}.md`):** the remaining I4 groups were ported/assessed,
+all backed up in `patches/2026-12-29-nc-*.diff` with a session-2 combined on top of the session-1 combined
+plus a full r692 diff:
+* **HC `write_read_norm=0` root cause:** MXFP4 `hc_*_mix` is BF16 (type 30), outside `tiny_k_ok`'s F32-src0
+  contract; on GSQ/Q8_K_XL (F32 mix) the write/write+read folds fire (`76 fused writes, 76 with the read`).
+  Pack-type reach gap, identical on RDNA4; not graph order/splits.
+* **Norm narrow** (`...nc-norm-narrow-rdna3.diff`, no new env; STEP6 census extended with
+  `NEMOCHONK_STEP6_RMS_NORM narrow/small_wide`): RDNA3 compiled/admitted; Qwen4 default narrow=30, halo
+  NemoChonk default 96/tail-off 128; text identical; KLD `-0.000009/100 %` fingon Qwen4 and
+  `0.000000/100 %` halo GSQ; halo pp512 flat.
+* **gfx1151 GDN gate/beta + row folds** (`...nc-gfx1151-gdn-gb-rows.diff`): all listed `RDNA3_0 || RDNA4`
+  gates admit RDNA3, q8gb rows use 2 warps on RDNA3_5; halo NemoChonk MTP row folds 32/32, Qwen4
+  Q8_0+dflash2 q8gb 30 folded + 30 gather batches copied; text identical across switches.
+* **mmvq decode folds** (`...nc-mmvq-folds-rdna3.diff`): GDN epi direct, row-concat cat/verify/cat2
+  (RDNA3_5), verify band, GLU→Q8_1 mmid admit RDNA3; MXFP4 `gdn_epi: decode q8_0` and GSQ
+  `row_concat_cat` fire on both boxes; text identical; halo tg1024 +1.1 % MXFP4 / +0.15..0.23 % GSQ.
+  cat2 mixed + mmid mark not reached on NemoChonk (reach gap).
+* **q/k/v direct + qkvz reorder** (`...nc-qkv-direct-qkvz-rdna3.diff`): dense types MXFP4 Q8_0/GSQ
+  IQ3 (inert), Q8_K_XL BF16 (direct reachable), Qwen4 Q4_K_M Q8_0/Q5_K (reorder inert).  RDNA3 direct store
+  requires BF16 dense exact MMB (`GGML_CUDA_MMB_BF16_DENSE=1`, T>=512); halo Q8_K_XL census fires at T=512,
+  text identical, KLD `-0.000010/100 %`, pp512 +1.6..2.1 %.  qkvz reorder unreached on the tested packs.
+* **Router+topk fold / shexp co-launch** (`...nc-router-shexp-rdna3.diff`): selection bias (`exp_probs_b`)
+  supported, 512-expert F32 router T=1..4 admitted on RDNA3_0/RDNA3_5; NemoChonk 512 F32 T=1/2/4 now folded
+  on both boxes, text identical, halo tg1024 +0.26 % MXFP4 / +0.35..0.58 % GSQ.  Co-launch still unreached on
+  NemoChonk (shared down not adjacent to router — graph-order reach gap; arch/bias fixed).
+* **FFN-act Q8_1 decode + xsplit** (`...nc-ffn-act-xsplit-rdna3.diff`): decode MMVQ Q8_1 admits RDNA3
+  (stands down for MMB-served consumers), fires both packs/boxes, text identical, halo tg1024 +0.62 % MXFP4
+  / +0.96..1.04 % GSQ.  xsplit admits RDNA3: fingon host-expert MXFP4 prefill 28/28 producers/consumers,
+  630 MiB, KLD `-0.000000/100 %` PASS; halo GPU-resident has no split pair (0 producers).  Up-act epilogue
+  stays dead (`(mode & 9) == 9`, mode is 0/1 in r692).
+* **MMB MXFP4 tail/compact/up-act (assessed, not ported):** T=512 row buckets ~465–497 experts <32 rows,
+  14–31 in 32–63, 0–11 in 64–95, 0–7 in 96–127 per layer; `compact_x`/`nmx_act` dead mode bits even on
+  RDNA4; fixed exact_gfx11 BN=128/32 already covers; host-expert prefill I/O-bound.
+* Validation: `check-shlib-symbols.sh` PASS both boxes, GPU journals clean, Qwen4/Flash-Next shared-code
+  text checks identical (`711e2772efd3` Qwen4 Q8_0+dflash2, `705847fd24a5` Qwen4 GSQ halo).
+
 | group | source / gate | kill switch | models |
 |---|---|---|---|
 | GDN front fold (decode / verify / prefill) | `try-fuse.cu:2295,2336` (front prefill `step5_nt`), `:2263` `nc_gdn_verify_ok` (2..4 tokens), kernel `unary.cu` | `GGML_CUDA_NC_GDN_FRONT`, `GGML_CUDA_NC_GDN_VERIFY`, `GGML_CUDA_FUSE_GDN_FRONT_PREFILL` | NemoChonk + Qwen4 GDN |
@@ -196,7 +260,12 @@ throughput.
   `x->ne[1] <= 256`; RDNA4 supports 512 experts and BF16 routers for T=1..4.  NemoChonk (512 experts, F32
   router) verify at T=2..4 lacks the fold on gfx1100.
 * **Router + shared-expert down co-launch** (`try-fuse.cu:6578`, requires 512 experts): RDNA4-only; NemoChonk-only
-  (Qwen4 has 256).  Bit-identical; port after I4's NemoChonk groups.
+  (Qwen4 has 256).  Bit-identical; port after I4's NemoChonk groups.  **I4 session-2 progress (2026-12-29):**
+  the router+topk-moe fold now supports NemoChonk's `exp_probs_b` selection bias and 512-expert F32 T=1..4 on
+  RDNA3_0/RDNA3_5 and fires on both boxes (`folded` replaces `plain topk`); the co-launch kernel admits RDNA3
+  tables + bias, but on NemoChonk the shared down node is not adjacent to the router node in the graph, so
+  the co-launch matcher still does not arm (graph-order reach gap; RDNA3_5 Q8_0 down nwarps=2 also needs
+  co-launch packing if it ever arms there).
 * **MMB routed MXFP4 tail tiling/xsplit** is in I4 (same source family as the RDNA4 grouped path).
 
 ## I7 — lower-priority decode/prefill tuning parity

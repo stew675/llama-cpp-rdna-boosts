@@ -1,0 +1,175 @@
+diff --git a/ggml/src/ggml-cuda/gdn-conv.cu b/ggml/src/ggml-cuda/gdn-conv.cu
+index 06e167133..861864a7a 100644
+--- a/ggml/src/ggml-cuda/gdn-conv.cu
++++ b/ggml/src/ggml-cuda/gdn-conv.cu
+@@ -938,7 +938,7 @@ static int ggml_cuda_nc_gdn_conv_front_try(ggml_backend_cuda_context & ctx, cons
+     static int declined = 0;
+     if (!nmx_step6_conv_front_on() || gm.conv_idx != i) return 0;
+     const int cc = ggml_cuda_info().devices[ctx.device].cc;
+-    if (!GGML_CUDA_CC_IS_RDNA4(cc) || ggml_cuda_info().devices[ctx.device].warp_size != 32 ||
++    if (!(GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) || ggml_cuda_info().devices[ctx.device].warp_size != 32 ||
+             ggml_cuda_rms_norm_vec() || !ctx.stream_context().concurrent_events.empty()) {
+         if (dbg && declined++ == 0) GGML_LOG_INFO("NEMOCHONK_STEP6 conv_front decline: device/stream\n");
+         return 0;
+@@ -987,7 +987,8 @@ static int ggml_cuda_nc_gdn_conv_front_try(ggml_backend_cuda_context & ctx, cons
+ ggml_tensor * ggml_cuda_nc_gdn_conv_front_hold_until(const ggml_cgraph * cgraph, const ggml_cuda_gdn_conv_match & m,
+                                                      const ggml_tensor ** g_root) {
+     if (!nmx_step6_conv_front_on()) return nullptr;
+-    if (!GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) return nullptr;
++    const int cc_cf = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
++    if (!(GGML_CUDA_CC_IS_RDNA3(cc_cf) || GGML_CUDA_CC_IS_RDNA4(cc_cf))) return nullptr;
+     nc_gdn_conv_front_match f;
+     if (!nc_gdn_conv_front_struct(cgraph, m, f)) return nullptr;
+     if (g_root != nullptr) *g_root = f.g_root;
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+index 8f77ad59a..01bbc0570 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+@@ -2256,11 +2256,12 @@ static void ggml_cuda_count_uses3(const ggml_cgraph * cgraph, const ggml_tensor
+     uses[2] = ggml_cuda_use_count(cgraph, t[2], uc);
+ }
+ 
+-// The NemoChonk GDN front / tail folds at MTP verify width (2..4 tokens; also 2..4 concurrent one-token sequences): RDNA4 only (where their exactness was measured).
++// The NemoChonk GDN front / tail folds at MTP verify width (2..4 tokens; also 2..4 concurrent one-token sequences): RDNA3/RDNA4 (exactness measured on RDNA4; RDNA3 port validated in wip/rdna4-to-rdna3).
+ // GGML_CUDA_NC_GDN_VERIFY=0: one token only, as before.
+ static bool nc_gdn_verify_ok(const ggml_backend_cuda_context * cuda_ctx, const int64_t nt) {
+     static const bool on = [] { const char * e = getenv("GGML_CUDA_NC_GDN_VERIFY"); return e == nullptr || atoi(e) != 0; }();
+-    return nt == 1 || (on && nt >= 2 && nt <= 4 && GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[cuda_ctx->device].cc));
++    const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
++    return nt == 1 || (on && nt >= 2 && nt <= 4 && (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc)));
+ }
+ 
+ // WIP STEP 5: extend the NemoChonk GDN front fold (q/k l2 norm pair + q/k/value/gate pad) to prefill
+@@ -2290,9 +2291,10 @@ static bool nmx_step5_census() {
+ static int ggml_cuda_nc_gdn_front_try_fuse(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i) {
+     static const bool fuse = [] { const char * e = getenv("GGML_CUDA_NC_GDN_FRONT"); return e == nullptr || atoi(e) != 0; }();
+     // the chains can sit on different concurrent branch streams (GGML_CUDA_GRAPH_OPT=1): decline until they join
++    const int cc_front = ggml_cuda_info().devices[cuda_ctx->device].cc;
+     if (!fuse || cgraph->nodes[i]->op != GGML_OP_RMS_NORM || !cuda_ctx->stream_context().concurrent_events.empty() ||
+             ggml_cuda_rms_norm_vec() ||
+-            !GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[cuda_ctx->device].cc)) {
++            !(GGML_CUDA_CC_IS_RDNA3(cc_front) || GGML_CUDA_CC_IS_RDNA4(cc_front))) {
+         return 0;
+     }
+     const ggml_op want[7] = { GGML_OP_RMS_NORM, GGML_OP_SCALE, GGML_OP_PAD, GGML_OP_RMS_NORM, GGML_OP_SCALE, GGML_OP_PAD, GGML_OP_PAD };
+@@ -2333,7 +2335,8 @@ static int ggml_cuda_nc_gdn_front_try_fuse(ggml_backend_cuda_context * cuda_ctx,
+     const int64_t r  = k->ne[2];
+     const int64_t nt = q->ne[3];   // tokens: 1 at decode, 2..4 at MTP verify (nc_gdn_verify_ok)
+     const bool step5_nt = nt > 4 && nmx_step5_gdn_front_prefill() &&
+-        GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[cuda_ctx->device].cc);
++        (GGML_CUDA_CC_IS_RDNA3(ggml_cuda_info().devices[cuda_ctx->device].cc) ||
++         GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[cuda_ctx->device].cc));
+     if (!f32(q) || !f32(k) || !f32(v) || !f32c(g) || q->nb[0] != sizeof(float) || k->nb[0] != sizeof(float) || v->nb[0] != sizeof(float) ||
+             !(nc_gdn_verify_ok(cuda_ctx, nt) || step5_nt) ||
+             d != 128 || q->ne[2] != 1 || k->ne[0] != d || k->ne[1] != nh || k->ne[3] != nt || r < 1 ||
+@@ -2622,7 +2625,8 @@ static int ggml_cuda_nc_gdn_tail_try_fuse(ggml_backend_cuda_context * cuda_ctx,
+     if (!fuse || c->op != GGML_OP_CONT || !cuda_ctx->stream_context().concurrent_events.empty() ||
+             c->type != GGML_TYPE_F32 || !nc_gdn_verify_ok(cuda_ctx, c->ne[1]) || c->ne[2] != 1 || c->ne[3] != 1 ||
+             !ggml_is_contiguous(c) || ggml_cuda_rms_norm_vec() ||
+-            !GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[cuda_ctx->device].cc)) {
++            !(GGML_CUDA_CC_IS_RDNA3(ggml_cuda_info().devices[cuda_ctx->device].cc) ||
++              GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[cuda_ctx->device].cc))) {
+         return 0;
+     }
+     const int64_t nt = c->ne[1];
+@@ -5847,8 +5851,9 @@ static bool hc_write_match(const ggml_cgraph * cgraph, int i, const ggml_tensor
+ // GGML_CUDA_HC_WRITE_READ_NORM=0: off (also off with GGML_CUDA_HC_WRITE_FUSE=0 or GGML_CUDA_HC_READ_NORM=0).
+ static int ggml_cuda_hc_write_read_norm_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+     static const bool on = [] { const char * e = getenv("GGML_CUDA_HC_WRITE_READ_NORM"); return e == nullptr || atoi(e) != 0; }();
++    const int cc_hwr = ggml_cuda_info().devices[cuda_ctx->device].cc;
+     if (!on || !hc_write_fuse_on() || ggml_cuda_tiny_k_mode() != 1 || i + 6 >= cgraph->n_nodes ||
+-            !GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[cuda_ctx->device].cc)) {
++            !(GGML_CUDA_CC_IS_RDNA3(cc_hwr) || GGML_CUDA_CC_IS_RDNA4(cc_hwr))) {
+         return 0;
+     }
+     const ggml_tensor * B = nullptr;
+@@ -5871,8 +5876,9 @@ static int ggml_cuda_hc_write_read_norm_try_fuse(ggml_backend_cuda_context * cud
+ }
+ 
+ static int ggml_cuda_hc_write_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
++    const int cc_hw = ggml_cuda_info().devices[cuda_ctx->device].cc;
+     if (!hc_write_fuse_on() || ggml_cuda_tiny_k_mode() != 1 ||
+-            !GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[cuda_ctx->device].cc)) {
++            !(GGML_CUDA_CC_IS_RDNA3(cc_hw) || GGML_CUDA_CC_IS_RDNA4(cc_hw))) {
+         return 0;
+     }
+     const ggml_tensor * B   = nullptr;
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index b22d30e89..a2bf1e982 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -14388,15 +14388,16 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+                             rd->src[0]->ne[0] == 3 && rd->src[0]->ne[1] == 1) {
+                         params->add_alloc_dep(params->user_data, root_of(rd->src[1]), mul);
+                         params->add_alloc_dep(params->user_data, root_of(rd->src[0]), mul);
+-                        // the hc write in front of it (ggml_cuda_hc_write_read_norm_try_fuse): its inputs too, RDNA4 only
+-                        // (the fold's arch; elsewhere the allocation stays as it was)
++                        // the hc write in front of it (ggml_cuda_hc_write_read_norm_try_fuse): its inputs too, RDNA3/RDNA4
++                        // (the fold's archs; elsewhere the allocation stays as it was)
+                         static const bool hc_wrn = [] {
+                             const char * e = getenv("GGML_CUDA_HC_WRITE_READ_NORM");
+                             const char * f = getenv("GGML_CUDA_HC_WRITE_FUSE");
+                             return (e == nullptr || atoi(e) != 0) && (f == nullptr || atoi(f) != 0);
+                         }();
+                         const ggml_tensor * add = rd->src[1];
+-                        if (hc_wrn && GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[cuda_ctx->device].cc) &&
++                        const int cc_hwn = ggml_cuda_info().devices[cuda_ctx->device].cc;
++                        if (hc_wrn && (GGML_CUDA_CC_IS_RDNA3(cc_hwn) || GGML_CUDA_CC_IS_RDNA4(cc_hwn)) &&
+                                 add->op == GGML_OP_ADD && add->src[0] != nullptr && add->src[1] != nullptr &&
+                                 add->ne[0] == 3) {
+                             const ggml_tensor * B = add->src[0];
+diff --git a/ggml/src/ggml-cuda/mm.cu b/ggml/src/ggml-cuda/mm.cu
+index e0d6c104f..275e007cd 100644
+--- a/ggml/src/ggml-cuda/mm.cu
++++ b/ggml/src/ggml-cuda/mm.cu
+@@ -1054,7 +1054,8 @@ static void ggml_cuda_mul_mat_tiny_k_launch(cudaStream_t stream, const ggml_tens
+ // true when the tiny-K path computed dst (verify mode: cuBLAS computed it and the kernel was compared)
+ static bool ggml_cuda_mul_mat_tiny_k(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+     const int mode = ggml_cuda_tiny_k_mode();
+-    if (mode == 0 || !GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx.device].cc) ||
++    const int cc_tk = ggml_cuda_info().devices[ctx.device].cc;
++    if (mode == 0 || !(GGML_CUDA_CC_IS_RDNA3(cc_tk) || GGML_CUDA_CC_IS_RDNA4(cc_tk)) ||
+             !ggml_cuda_mul_mat_tiny_k_ok(src0, src1, dst)) {
+         return false;
+     }
+diff --git a/ggml/src/ggml-cuda/norm.cu b/ggml/src/ggml-cuda/norm.cu
+index 1ad4077a0..45b254bae 100644
+--- a/ggml/src/ggml-cuda/norm.cu
++++ b/ggml/src/ggml-cuda/norm.cu
+@@ -2117,9 +2117,11 @@ int ggml_cuda_hc_read_norm_q8_1_try_fuse(ggml_backend_cuda_context & ctx, const
+                                          const ggml_cuda_hc_write_args * wr) {
+     static const bool on = [] { const char * e = getenv("GGML_CUDA_HC_READ_NORM"); return e == nullptr || atoi(e) != 0; }();
+     const ggml_tensor * C = cgraph->nodes[i];
+-    // RDNA4 only (the arch its exactness was measured on: the kernel's contraction is decided per kernel and device pass)
++    // RDNA3/RDNA4 (exactness measured against the tiny-K chain on RDNA4; RDNA3 port validated in wip/rdna4-to-rdna3)
++    const int cc_hn = ggml_cuda_info().devices[ctx.device].cc;
+     if (!on || C->op != GGML_OP_MUL_MAT || i + 3 >= cgraph->n_nodes || ggml_cuda_tiny_k_mode() != 1 ||
+-            !ctx.stream_context().concurrent_events.empty() || !GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx.device].cc)) {
++            !ctx.stream_context().concurrent_events.empty() ||
++            !(GGML_CUDA_CC_IS_RDNA3(cc_hn) || GGML_CUDA_CC_IS_RDNA4(cc_hn))) {
+         return 0;
+     }
+     const ggml_tensor * w = C->src[0];
+@@ -2370,9 +2372,10 @@ static __global__ void __launch_bounds__(1024, 1) nmx_hc_read_norm_prefill_f32(
+ 
+ int ggml_cuda_hc_read_norm_prefill_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i,
+                                             const ggml_cuda_hc_write_args * wr) {
++    const int cc_hp = ggml_cuda_info().devices[ctx.device].cc;
+     if (!nmx_step6_prefill_norm_on() || i + 3 >= cgraph->n_nodes ||
+             ggml_cuda_tiny_k_mode() != 1 || !ctx.stream_context().concurrent_events.empty() ||
+-            !GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx.device].cc) ||
++            !(GGML_CUDA_CC_IS_RDNA3(cc_hp) || GGML_CUDA_CC_IS_RDNA4(cc_hp)) ||
+             ggml_cuda_rms_norm_vec()) {
+         return 0;
+     }
+@@ -2638,8 +2641,9 @@ static __global__ void __launch_bounds__(32, 1) nc_gdn_tail_prefill_kernel(
+ }
+ 
+ int ggml_cuda_nc_gdn_tail_prefill_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
++    const int cc_tp = ggml_cuda_info().devices[ctx.device].cc;
+     if (!nmx_step6_tail_prefill_on() || !ctx.stream_context().concurrent_events.empty() ||
+-            !GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx.device].cc) || ggml_cuda_rms_norm_vec()) {
++            !(GGML_CUDA_CC_IS_RDNA3(cc_tp) || GGML_CUDA_CC_IS_RDNA4(cc_tp)) || ggml_cuda_rms_norm_vec()) {
+         return 0;
+     }
+     const ggml_tensor * c = cgraph->nodes[i];

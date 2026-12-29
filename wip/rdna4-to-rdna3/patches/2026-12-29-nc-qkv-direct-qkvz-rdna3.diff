@@ -1,0 +1,63 @@
+--- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+@@ -6170,10 +6180,14 @@
+         return 1;   // skip the first CONCAT and the second (verified consecutive by the matcher)
+     }
+     const int cc = ggml_cuda_info().devices[ctx->device].cc;
+-    if (!GGML_CUDA_CC_IS_RDNA4(cc) || ggml_cuda_info().devices[ctx->device].warp_size != 32) return 0;
++    const bool rdna3_qkv = GGML_CUDA_CC_IS_RDNA3(cc);
++    if (!(rdna3_qkv || GGML_CUDA_CC_IS_RDNA4(cc)) || ggml_cuda_info().devices[ctx->device].warp_size != 32) return 0;
+     // the legacy BF16 WMMA dense kernel has no strided store; decline when it is the path that would run
+     static const bool legacy = [] { const char * e = getenv("GGML_CUDA_MMB_BF16_LEGACY"); return e != nullptr && e[0] != '\0' && atoi(e) != 0; }();
+     if (legacy) return 0;
++    // On RDNA3 the BF16 dense MMB path is opt-in (GGML_CUDA_MMB_BF16_DENSE=1); without it the GEMM runs
++    // rocBLAS's BF16 compute path, which cannot take the strided store on this arch (mm.cu pref_f32).
++    if (rdna3_qkv && !ggml_cuda_mmb_bf16_dense_exact_active()) return 0;
+     if (cur->op != GGML_OP_MUL_MAT) return 0;
+ 
+     const int end = std::min(cgraph->n_nodes, i + 96);
+@@ -6207,6 +6221,12 @@
+     if (pa == pb || pa == pc || pb == pc) return 0;
+     const ggml_tensor * x = pa->src[1];
+     if (!nmx_qkv_mm_ok(pa, x) || !nmx_qkv_mm_ok(pb, x) || !nmx_qkv_mm_ok(pc, x)) return 0;
++    // On RDNA3 only the BF16 dense MMB exact kernel carries the redirected store; rocBLAS's BF16 compute
++    // path cannot take it (mm.cu pref_f32), so decline unless all three GEMMs really route to MMB.
++    if (rdna3_qkv && !(ggml_cuda_mmb_bf16_dense_exact_active() &&
++                       ggml_cuda_mmb_supported_mm(pa->src[0], pa->src[1], pa) &&
++                       ggml_cuda_mmb_supported_mm(pb->src[0], pb->src[1], pb) &&
++                       ggml_cuda_mmb_supported_mm(pc->src[0], pc->src[1], pc))) return 0;
+     if (pa->src[1] != pb->src[1] || pa->src[1] != pc->src[1]) return 0;
+     if (pa->src[0]->ne[0] != pb->src[0]->ne[0] || pa->src[0]->ne[0] != pc->src[0]->ne[0]) return 0;
+     if (pa->ne[1] != pb->ne[1] || pa->ne[1] != pc->ne[1]) return 0;
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -14889,7 +14889,7 @@
+             // node reading a weight and that activation moves earlier, and the scan stops at any node that writes into the
+             // activation: bit-identical.  GGML_CUDA_GDN_QKVZ_REORDER=0: off.
+             static const bool qkvz_reorder = [] { const char * e = getenv("GGML_CUDA_GDN_QKVZ_REORDER"); return e == nullptr || atoi(e) != 0; }();
+-            if (qkvz_reorder && GGML_CUDA_CC_IS_RDNA4(cc_reorder)) {
++            if (qkvz_reorder && (GGML_CUDA_CC_IS_RDNA3(cc_reorder) || GGML_CUDA_CC_IS_RDNA4(cc_reorder))) {
+                 const auto root = [](const ggml_tensor * t) {
+                     while (t->view_src) {
+                         t = t->view_src;
+--- a/ggml/src/ggml-cuda/mmb.cu
++++ b/ggml/src/ggml-cuda/mmb.cu
+@@ -8645,6 +8645,8 @@
+ 
+ } // namespace
+ 
++bool ggml_cuda_mmb_bf16_dense_exact_active() { return mmb_bf16_dense() && !mmb_bf16_legacy(); }
++
+ bool ggml_cuda_mmb_ffn_act_q8_1(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const float scale,
+         const float softcap, ggml_tensor * dst, const ggml_tensor * mm, const bool write_dst) {
+ #if defined(GGML_USE_HIP)
+--- a/ggml/src/ggml-cuda/mmb.cuh
++++ b/ggml/src/ggml-cuda/mmb.cuh
+@@ -96,6 +96,7 @@
+ uint16_t * ggml_cuda_mmb_reserve_auto(ggml_backend_cuda_context & ctx, const ggml_tensor * t, size_t n);
+ void ggml_cuda_mmb_mark_bf16_slot(const ggml_tensor * t, int slot);
+ int  ggml_cuda_mmb_bf16_slot(const ggml_tensor * t);
++bool ggml_cuda_mmb_bf16_dense_exact_active();
+ void ggml_cuda_mmb_marks_clear();
+ // select the mark set used by the mark/lookup helpers below (per backend context; set at the start
+ // of ggml_backend_cuda_graph_optimize and _graph_compute before any op runs)

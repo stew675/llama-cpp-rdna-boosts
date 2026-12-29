@@ -1,0 +1,218 @@
+--- a/ggml/src/ggml-cuda/gdn-conv.cu
++++ b/ggml/src/ggml-cuda/gdn-conv.cu
+@@ -335,12 +335,12 @@
+     if (tr->ne[0] != T || tr->ne[1] != C || tr->view_offs != 0) return false;
+     if (cc->ne[0] != T + 3 || cc->ne[1] != C || cc->ne[2] != 1 || cc->ne[3] != 1 || !ggml_is_contiguous(cc)) return false;
+     int n_snap = 0; bool snap_ok = true;
+-    // On RDNA4 and RDNA3_0 the 1..255-token batches (decode and the speculative verify step) take the fused path too; otherwise
++    // On RDNA3 and RDNA4 the 1..255-token batches (decode and the speculative verify step) take the fused path too; otherwise
+     // their CONCAT is a generic non-contiguous copy per layer (decode: the ssm_conv_in epilogue, which steps aside for this path).
+     // Same kernels, bit-identical.  GGML_CUDA_FUSE_GDN_CONV_VERIFY=0 turns it off.
+     static const bool conv_verify = [] { const char * e = getenv("GGML_CUDA_FUSE_GDN_CONV_VERIFY"); return e == nullptr || atoi(e) != 0; }();
+     const int  cc_verify = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+-    const bool verify_ok = conv_verify && T >= 1 && (GGML_CUDA_CC_IS_RDNA4(cc_verify) || GGML_CUDA_CC_IS_RDNA3_0(cc_verify));
++    const bool verify_ok = conv_verify && T >= 1 && (GGML_CUDA_CC_IS_RDNA3(cc_verify) || GGML_CUDA_CC_IS_RDNA4(cc_verify));
+     if ((T < 256 && !verify_ok) || C % 256 != 0) return false;
+     // The node after the CONCAT is its tail VIEW (the snapshot and plain forms), or the SSM_CONV itself: the rs_replay form
+     // (build_conv_state_replay) builds the window as CONT(TRANSPOSE(GET_ROWS(history, rep_cols))), a contiguous [3, C] state,
+@@ -1793,7 +1793,7 @@
+             wi->second.cont <= g2_idx || wi->second.concat <= g2_idx) return fail(4);
+     const int cont_idx = wi->second.cont;
+     const int cc       = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+-    if (!GGML_CUDA_CC_IS_RDNA4(cc) && !GGML_CUDA_CC_IS_RDNA3_0(cc)) return fail(5);
++    if (!GGML_CUDA_CC_IS_RDNA3(cc) && !GGML_CUDA_CC_IS_RDNA4(cc)) return fail(5);
+ 
+     // scope and addresses, all from the device tensors (-sm tensor: never from model constants)
+     const ggml_tensor * cache = g1->src[0];
+@@ -1874,7 +1874,7 @@
+ // ONE launch.  Blocks [0, nconv) are the conv, blocks [nconv, nconv + H) the rows exactly as ssm_gate_beta_fused_q8_0<8, NC>
+ // computes them (ssm_gate_beta_q8_0_row, the same source; its block (32, 8) is this block's 256 threads, warp = tid / 32).
+ // Blocks past nconv + H are grid-stall padding.
+-template <int TT, bool fuse_norm, bool from_row, int NC>
++template <int TT, bool fuse_norm, bool from_row, int NC, int NW>
+ static __global__ void __launch_bounds__(256) gdn_conv_front_q8gb_kernel(const float * state, const float * __restrict__ x,
+         const float * __restrict__ w, float * __restrict__ y, const int C, const int T, const gdn_conv_snap_args snap,
+         const gdn_conv_norm_args norm, const int32_t * __restrict__ state_ids, const int64_t state_row, const int64_t xs,
+@@ -1913,7 +1913,7 @@
+         }
+         return;
+     }
+-    ssm_gate_beta_q8_0_row<8, NC>(r, (int) threadIdx.x / 32, (int) threadIdx.x % 32, gb.x_alpha, gb.x_beta, gb.y, gb.dt, gb.a,
++    ssm_gate_beta_q8_0_row<NW, NC>(r, (int) threadIdx.x / 32, (int) threadIdx.x % 32, gb.x_alpha, gb.x_beta, gb.y, gb.dt, gb.a,
+                                   gb.dst_gate, gb.dst_beta, gb.nrows, gb.ncols_x, gb.stride_col_y);
+ }
+ 
+@@ -1932,7 +1932,7 @@
+     why = 1;
+     const int cc = ggml_cuda_info().devices[ctx.device].cc;
+     if (!gdn_front_gb_on() || !m.from_win || m.snap || m.T < 1 || m.T > 4 || m.C % 256 != 0 ||
+-            (!GGML_CUDA_CC_IS_RDNA4(cc) && !GGML_CUDA_CC_IS_RDNA3_0(cc))) {
++            (!GGML_CUDA_CC_IS_RDNA3(cc) && !GGML_CUDA_CC_IS_RDNA4(cc))) {
+         return 0;
+     }
+     why = 2;
+@@ -2114,7 +2114,7 @@
+     return a + 8;
+ }
+ 
+-// The window-form conv launch at CONT node i together with the Q8_0 merged gate / beta chain after it (2..4 tokens, RDNA3_0 / RDNA4):
++// The window-form conv launch at CONT node i together with the Q8_0 merged gate / beta chain after it (2..4 tokens, RDNA3 / RDNA4):
+ // returns the chain's SIGMOID index, or 0 with *why set (6..10; nothing launched -- the chain's Q8_1 input may have been
+ // quantized, which its own launch then finds cached).  The same decision shape as gdn_conv_front_gb_try: the chain is the one
+ // ggml_cuda_gdn_conv_front_q8gb_chain finds (graph_optimize held everything until the SIGMOID), none of its inputs is produced
+@@ -2127,7 +2127,7 @@
+     why = 6;
+     const int cc = ggml_cuda_info().devices[ctx.device].cc;
+     if (!ctx.gdn_merged_gb || !gdn_front_q8gb_on() || !m.from_win || m.snap || m.T < 2 || m.T > 4 || m.C % 256 != 0 || na == nullptr ||
+-            !(GGML_CUDA_CC_IS_RDNA3_0(cc) || GGML_CUDA_CC_IS_RDNA4(cc))) {
++            !(GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc))) {
+         return 0;
+     }
+     why = 7;
+@@ -2280,20 +2280,29 @@
+     }
+     grid.x += ggml_cuda_rdna3_wave_stall_pad(grid, block);
+     const gdn_conv_norm_args nrm = *na;
+-    const auto launch = [&](auto nc_tag) {
++    const auto launch = [&](auto nc_tag, auto nw_tag) {
+         constexpr int NC = decltype(nc_tag)::value;
++        constexpr int NW = decltype(nw_tag)::value;
+         if (m.row_cache) {
+-            gdn_conv_front_q8gb_kernel<TT, true, true, NC><<<grid, block, 0, ctx.stream()>>>(state, (const float *) m.x->data,
++            gdn_conv_front_q8gb_kernel<TT, true, true, NC, NW><<<grid, block, 0, ctx.stream()>>>(state, (const float *) m.x->data,
+                 (const float *) m.w->data, (float *) m.conv_out->data, (int) m.C, (int) m.T, snap, nrm, state_ids, state_row, m.xs, nconv, gb, rc, rc_nch);
+         } else {
+-            gdn_conv_front_q8gb_kernel<TT, true, false, NC><<<grid, block, 0, ctx.stream()>>>(state, (const float *) m.x->data,
++            gdn_conv_front_q8gb_kernel<TT, true, false, NC, NW><<<grid, block, 0, ctx.stream()>>>(state, (const float *) m.x->data,
+                 (const float *) m.w->data, (float *) m.conv_out->data, (int) m.C, (int) m.T, snap, nrm, state_ids, state_row, m.xs, nconv, gb, rc, rc_nch);
+         }
+     };
++    const auto launch_nc = [&](auto nc_tag) {
++        // the row blocks reproduce the plain gate / beta launch's warp count: 8 on RDNA3_0 / RDNA4, 2 on RDNA3_5
++        if (GGML_CUDA_CC_IS_RDNA3_5(cc)) {
++            launch(nc_tag, std::integral_constant<int, 2>{});
++        } else {
++            launch(nc_tag, std::integral_constant<int, 8>{});
++        }
++    };
+     switch (gb.ncols) {
+-        case 2: launch(std::integral_constant<int, 2>{}); break;
+-        case 3: launch(std::integral_constant<int, 3>{}); break;
+-        case 4: launch(std::integral_constant<int, 4>{}); break;
++        case 2: launch_nc(std::integral_constant<int, 2>{}); break;
++        case 3: launch_nc(std::integral_constant<int, 3>{}); break;
++        case 4: launch_nc(std::integral_constant<int, 4>{}); break;
+         default: GGML_ABORT("fatal error");
+     }
+     CUDA_CHECK(cudaGetLastError());
+--- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+@@ -5305,7 +5315,7 @@
+     args.n     = n;
+     args.ids   = (const int32_t *) g0->src[1]->data;
+     args.nrows = g0->ne[1];
+-    // The layer's window-form conv + Q8_0 gate / beta launch may copy them instead (RDNA3_0 / RDNA4): its CONT is right ahead, and
++    // The layer's window-form conv + Q8_0 gate / beta launch may copy them instead (RDNA3 / RDNA4): its CONT is right ahead, and
+     // nothing from here through that chain's SIGMOID reads a destination or writes a source or the ids (the GDN that reads
+     // the destinations comes after).  Recorded; the CONT launches them itself if its launch does not take them.
+     static const bool q8gb_rows = [] { const char * e = getenv("GGML_CUDA_GDN_FRONT_Q8GB_ROWS"); return e == nullptr || atoi(e) != 0; }();
+@@ -5314,7 +5324,7 @@
+     static const bool f32gb_rows = [] { const char * e = getenv("GGML_CUDA_GDN_FRONT_GB_ROWS"); return e == nullptr || atoi(e) != 0; }();
+     int until = -1;
+     const int  grb_cc = ggml_cuda_info().devices[ctx->device].cc;
+-    const bool grb_arch = (GGML_CUDA_CC_IS_RDNA3_0(grb_cc) || GGML_CUDA_CC_IS_RDNA4(grb_cc)) && ctx->gdn_grb_rec.cont == nullptr;
++    const bool grb_arch = (GGML_CUDA_CC_IS_RDNA3(grb_cc) || GGML_CUDA_CC_IS_RDNA4(grb_cc)) && ctx->gdn_grb_rec.cont == nullptr;
+     const int ci = !grb_arch ? -1 :
+         ctx->gdn_merged_gb ? (q8gb_rows  ? ggml_cuda_gdn_conv_front_cont_after(cgraph, mem[n - 1], &until, true)  : -1) :
+                              (f32gb_rows ? ggml_cuda_gdn_conv_front_cont_after(cgraph, mem[n - 1], &until, false) : -1);
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -13853,7 +13853,7 @@
+                         params->add_alloc_dep(params->user_data, root_of(cgraph->nodes[fa]->src[1]), until);
+                     }
+                     // the same launch with the Q8_0 merged gate / beta chain (qwen4exp, 2..4 tokens; gdn_conv_front_q8gb_try)
+-                    if (const int qa = gdn_merged_gb_opt && (GGML_CUDA_CC_IS_RDNA3_0(ggml_cuda_info().devices[cuda_ctx->device].cc) ||
++                    if (const int qa = gdn_merged_gb_opt && (GGML_CUDA_CC_IS_RDNA3(ggml_cuda_info().devices[cuda_ctx->device].cc) ||
+                                                              GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[cuda_ctx->device].cc)) ?
+                                 ggml_cuda_gdn_conv_front_q8gb_chain(cgraph, gm) : -1; qa >= 0) {
+                         ggml_tensor * until = cgraph->nodes[qa + 7];
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -3221,8 +3241,8 @@
+     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
+     const int stride_col_y = ne10_padded / QK8_1;
+     if (defer != nullptr) {
+-        // the rows another launch computes (the caller checked the 8-warp block): the Q8_1 input is ready from here on
+-        GGML_ASSERT(nwarps == 8);
++        // the rows another launch computes (the caller checked the matching block): the Q8_1 input is ready from here on
++        GGML_ASSERT(nwarps == 8 || nwarps == 2);
+         defer->x_alpha      = src0_alpha->data;
+         defer->x_beta       = src0_beta->data;
+         defer->y            = (const block_q8_1 *) src1_q8_1;
+@@ -4644,14 +4673,15 @@
+             return 0;
+         }
+         if (defer_q8 != nullptr) {
+-            // the conv launch's rows: 2..4 tokens, RDNA3_0 or RDNA4, 32-wide warps, and the 8-warp block the plain launch
+-            // would take (ggml_cuda_op_ssm_gate_beta's selector: one row per block on both, 8 warps for Q8_0 below K 4096 on
+-            // RDNA4), decided before anything is quantized
++            // the conv launch's rows: 2..4 tokens, RDNA3 or RDNA4, 32-wide warps, and the block the plain launch
++            // would take (ggml_cuda_op_ssm_gate_beta's selector: one row per block on all three, 8 warps for Q8_0
++            // below K 4096 on RDNA3_0/RDNA4, 2 warps on RDNA3_5), decided before anything is quantized
+             const auto table   = get_device_table_id(cc);
+             const bool small_m = table == MMVQ_PARAMETERS_RDNA3_0 && mmvq_rdna3_0_small_m_weight(GGML_TYPE_Q8_0, W->ne[1]);
+-            if (T < 2 || T > 4 || !(GGML_CUDA_CC_IS_RDNA3_0(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) ||
+-                    (table != MMVQ_PARAMETERS_RDNA3_0 && table != MMVQ_PARAMETERS_RDNA4) ||
+-                    warp_size != 32 || calc_nwarps_weight(GGML_TYPE_Q8_0, (int) T, table, y->ne[0] >= 4096, small_m) != 8) {
++            const int  nw      = calc_nwarps_weight(GGML_TYPE_Q8_0, (int) T, table, y->ne[0] >= 4096, small_m);
++            const bool table_ok = (table == MMVQ_PARAMETERS_RDNA3_0 || table == MMVQ_PARAMETERS_RDNA4) ? nw == 8 :
++                                  (table == MMVQ_PARAMETERS_RDNA3_5 && nw == 2);
++            if (T < 2 || T > 4 || !(GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) || !table_ok || warp_size != 32) {
+                 return 0;
+             }
+             ggml_cuda_op_ssm_gate_beta(ctx, &w_alpha, &w_beta, y, dt, ssm_a, mul, sg, /*m_rows =*/ W->ne[1], defer_q8);
+--- a/ggml/src/ggml-cuda/ssm-gate-beta-q8.cuh
++++ b/ggml/src/ggml-cuda/ssm-gate-beta-q8.cuh
+@@ -41,21 +41,26 @@
+ 
+     float sum_alpha[ncols] = { 0.0f };
+     float sum_beta[ncols]  = { 0.0f };
++    // a block wider than nwarps warps (the conv-front kernel's 256-thread block) has inactive warps that only
++    // supply __syncthreads; they must not touch the nwarps-sized shared buffer
++    const bool active = wid < nwarps;
+     const int blocks_per_iter = vdr * nwarps*warp_size / qi;
+-    for (int kbx = tid / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+-        const int kby = kbx; // qk == QK8_1
+-        const int kqs = vdr * (tid % (qi/vdr));
++    if (active) {
++        for (int kbx = tid / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
++            const int kby = kbx; // qk == QK8_1
++            const int kqs = vdr * (tid % (qi/vdr));
+ #pragma unroll
+-        for (int j = 0; j < ncols; ++j) {
+-            sum_alpha[j] += vec_dot_q8_0_q8_1(w_alpha, &y[j*stride_col_y + kby], kbx, kqs);
+-            sum_beta[j]  += vec_dot_q8_0_q8_1(w_beta,  &y[j*stride_col_y + kby], kbx, kqs);
++            for (int j = 0; j < ncols; ++j) {
++                sum_alpha[j] += vec_dot_q8_0_q8_1(w_alpha, &y[j*stride_col_y + kby], kbx, kqs);
++                sum_beta[j]  += vec_dot_q8_0_q8_1(w_beta,  &y[j*stride_col_y + kby], kbx, kqs);
++            }
+         }
+     }
+ 
+     // cross-warp reduction, same order as mul_mat_vec_q
+     __shared__ float sh_alpha[nwarps > 1 ? nwarps-1 : 1][ncols][warp_size];
+     __shared__ float sh_beta[nwarps > 1 ? nwarps-1 : 1][ncols][warp_size];
+-    if (wid > 0) {
++    if (active && wid > 0) {
+ #pragma unroll
+         for (int j = 0; j < ncols; ++j) {
+             sh_alpha[wid-1][j][lid] = sum_alpha[j];
+@@ -63,7 +68,7 @@
+         }
+     }
+     __syncthreads();
+-    if (wid > 0) {
++    if (wid != 0) {
+         return;
+     }
+ #pragma unroll
