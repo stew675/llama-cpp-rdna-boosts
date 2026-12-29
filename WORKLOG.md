@@ -15,6 +15,40 @@ index below.  That is the whole roll-over: one move, one row.
 
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
+## 261229.016 (r690, wip) -- `seqpar-gather-overlap`: comm-stream overlap refuted; exact direct-write F32 gather (2-rank) and single-round gather scratch (3+ rank) validated in WIP patch; nothing in delivery `patches/`
+
+**Campaign only — no delivery patch, `release.json`, block or TODO change.**  Work in
+[`wip/seqpar-gather-overlap/`](wip/seqpar-gather-overlap/README.md) with the WIP patch
+`patches/2026-12-29-seqpar-gather-direct.patch` (2 files: `allreduce-hip.cu`, `ggml-cuda.cu`) and the gate log
+`gate-seqpar-2026-12-29.log`; the local `~/llama.cpp` working tree (rdna-boosts @ r690, `62296b893`) carries the
+patch and `build-rocm` is built from it.
+
+* **Overlap (candidates 1/2) refuted.**  A meta-backend split prefix (shared-expert FFN) + per-rank comm stream
+  with producer/consumer events was prototyped.  Correctness needs the prefix stopped at the first node whose
+  output aliases the gather source or destination (the graph allocator recycles a dead gather source -- seen on
+  a PLE key/value prefix).  Net throughput was **-2.5 to -3.5 %**: the per-gather cross-stream event handoff
+  costs ~4 % of prefill (same-stream control matches baseline; ~1 ms per async gather, host API only ~25 us),
+  while hideable shared-expert compute is only ~0.8-1.0 %.  Code removed.
+* **Direct-write F32 gather (candidate 3), 2-rank only.**  Each rank writes its slice into its own and the
+  peer's destination slice (`gfree`/`gready` events, compute streams, no receive scratch / local
+  scratch->dst hop).  Exact/bit-identical; `GGML_SEQPAR_GATHER_DIRECT=0` kill switch (default ON).  Gated to
+  `n == 2` because n = 3 regressed ~12 % and produced an SDMA1 permission page fault (the only journal fault
+  window, 10:39:48, from the pre-gating trial).  Measured Flash-Next 2-dev p8192 **+1.0 %** (2546.85/2575.25/
+  2605.47 -> 2573.94/2601.53/2630.74), p31500 **+0.7 %** (2605.87 -> 2622.99); Qwen4-35B-A3B 2-dev p8192
+  +2.9 %/+1.7 % (4918.47/5183.03 -> 5060.33/5271.16); decode tg128 flat (66.74 vs 66.94).
+* **Single-round gather scratch (3+ ranks).**  Default ON (`GGML_SEQPAR_GATHER_FULL_SCRATCH=0` kill) grows the
+  gather receive region to the whole slice when <= 64 MiB (3 devices ub4096: 24 -> 28 MiB), one round instead
+  of two; a failed grow falls back to the chunked path.  Measured 3-dev p8192 **+0.9 %** (2729.00/2737.42 ->
+  2755.77/2761.63), p31500 **+0.5 %** (2705.09 -> 2718.34).
+* **Validation (default-on build):** `scripts/gate-seqpar.sh` PASS (ON default -0.000000 / 99.990 % vs OFF
+  base; OFF identity -0.000000 / 99.990 %; BF16 wire == round control 0.012590/96.637 %; text
+  `c2179b4c31a2` identical across arms; inertness/floor/relaxed PASS; GPU faults clean);
+  `scripts/check-shlib-symbols.sh` 16/16; greedy text identical OFF/`DIRECT=0`/default on Qwen4-35B-A3B (2 and
+  3 dev) and Flash-Next (2 and 3 dev); kernel journal clean after the rejected 3-dev direct trial.
+* **Remaining gap:** the ~3 % left is the SDMA byte ceiling; exact byte reduction needs a model/weight-layout
+  change that would break the exact wire's bit-identity to `LLAMA_SEQPAR=0`.  **Promotion into block `0012` is
+  the maintainer's decision** (report before shipping); the campaign can close once that decision is recorded.
+
 ## 261229.015 (r690, wip) -- rdna4-to-rdna3: Glimmer + Qwen3.8 Flash-Next added to scope; QSA3 RDNA3_0 default ON validated on gfx1100 (4K-64K +6.6..+9.9 %, KLD/53-53 op PASS; gfx1151 Flash-Next +14..16 %), ready patch backed up; all campaign patches backed up; handover prompt written
 
 **Campaign only — delivery `patches/`, `release.json` and `rdna-boosts-all.patch` unchanged; no block/TODO.**

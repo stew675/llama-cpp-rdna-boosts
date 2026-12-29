@@ -1,8 +1,11 @@
 # seqpar-gather-overlap — close the exact F32 gather wire's ~4 % link cost
 
-**Status: OPEN scoping note (opened 2026-12-19, A5 follow-up).  Nothing in `patches/`, no block proposed, no
-TODO handle yet (a TODO row needs the maintainer's approval first).**  This is a plan for a campaign in its own
-right, not a delivery change.
+**Status: WIP validated-patch (2026-12-29): candidates 1/2 (comm-stream overlap) are REFUTED by measurement;
+candidate 3's direct-write F32 gather (2-rank) and the single-round gather scratch (3+ rank) are implemented,
+bit-identical and gated in `patches/2026-12-29-seqpar-gather-direct.patch`.  Nothing in `patches/` or
+`release.json` changed; promotion into block `0012` needs the maintainer's decision.**  The local
+`~/llama.cpp` working tree (rdna-boosts @ r690, `62296b893`) carries the patch applied and `build-rocm` is built
+from it.  TODO handle: none (a TODO row needs the maintainer's approval first).
 
 ## What this is
 
@@ -137,3 +140,70 @@ exposed to the same critical-path serialisation at half the bytes).
 * Do not start until the A5 release is signed off; this campaign is wip-only and touches no delivery patch
   until its own validated win and a maintainer-approved block amendment.  Open a TODO handle only after the
   maintainer approves one.
+
+
+---
+
+## Results (2026-12-29, r690 tree `62296b893`)
+
+**Deliverable:** `patches/2026-12-29-seqpar-gather-direct.patch` (2 files: `ggml/src/ggml-cuda/allreduce-hip.cu`,
+`ggml/src/ggml-cuda/ggml-cuda.cu`).  Both switches are default ON and exact/bit-identical; the patch changes no
+arithmetic and no delivery file.
+* `GGML_SEQPAR_GATHER_DIRECT=0` restores the buffered scratch gather.  Default ON for the **2-rank F32** token
+  gather only: each rank writes its slice directly into its own and the peer's destination slice (`gfree` /
+  `gready` events on the compute streams), removing the receive-scratch hop and the local scratch->dst copy.
+  **Deliberately gated to `n == 2`**: with n = 3 the same direct path regressed ~12 % and produced an SDMA1
+  permission page fault in the kernel journal (the only fault window in this session, 10:39:48; the arm is not
+  reachable in the shipped patch).
+* `GGML_SEQPAR_GATHER_FULL_SCRATCH=0` restores the old scratch cap.  Default ON grows the per-device gather
+  receive region to the whole slice when `(n-1) * slice * 4 <= 64 MiB` (3 devices at ub4096: 24 -> 28 MiB), so
+  the 3-device F32 gather runs ONE round instead of two.  A failed grow (scratch budget / allocation) falls back
+  to the existing chunked path rather than declining the gather.
+
+### Measurements (interleaved rounds, never parallel; box pins `MOE_EXPERT_HEATMAP=load`,
+`ROCBLAS_USE_HIPBLASLT=0`; Flash-Next GSQ-IQ3_XXS, `-sm tensor -ncmoe 47 -ot per_layer_token_embd.*=CPU`)
+
+| arm | p8192 2dev | p31500 2dev | p8192 3dev | p31500 3dev |
+|---|---:|---:|---:|---:|
+| buffered (`DIRECT=0`, `FULL_SCRATCH=0`) | 2546.85 / 2575.25 / 2605.47 | 2605.87 | 2729.00 / 2737.42 | 2705.09 |
+| **default (direct 2dev; full scratch 3dev)** | **2573.94 / 2601.53 / 2630.74** (+1.0 %) | **2622.99** (+0.7 %) | **2755.77 / 2761.63** (+0.9 %) | **2718.34** (+0.5 %) |
+
+Qwen4-35B-A3B UD-Q4_K_XL, 2 devices, `-b 2048 -ub 2048 -p 8192`: buffered 4918.47 / 5183.03 ->
+direct 5060.33 / 5271.16 (+2.9 % / +1.7 %).  Decode `tg128` 2dev Flash-Next: 66.74 (buffered) vs 66.94
+(direct), flat.
+
+### Gate evidence on the default-on build
+
+* `scripts/gate-seqpar.sh` **PASS** (log: `gate-seqpar-2026-12-29.log`): OFF identity -0.000000 / 99.990 % vs
+  the recorded base; ON default exact F32 -0.000000 / 99.990 %; text `c2179b4c31a2` identical across OFF/ON/
+  layer/below-min/relaxed-tensor; BF16 wire 0.012590 / 96.637 % == its round-only control; executed-form census
+  non-vacuous; MIN clamp/floor arms pass; GPU faults clean.
+* Greedy text identical OFF == `DIRECT=0` == default on Qwen4-35B-A3B (2 and 3 devices) and Flash-Next
+  (2 and 3 devices); 3-device arm exercises the full-scratch buffered path.
+* `scripts/check-shlib-symbols.sh` 16/16 OK; kernel journal clean after the rejected 3-device direct trial.
+
+### Candidate 1/2 (comm-stream overlap) — REFUTED
+
+A prototype split each post-gather subgraph into an independent prefix (the shared-expert FFN) and the
+dependent remainder, issued the gather asynchronously on a per-rank comm stream (producer event on the compute
+stream, consumer wait before the dependent remainder), and made the prefix run while the DMA was in flight.
+Two findings:
+1. **Correctness trap (fixed in the prototype, then removed):** a prefix node whose output buffer aliases the
+   gather's source/destination (the graph allocator recycles a dead gather source for a later node -- seen on
+   the PLE layer's independent key/value prefix) races the DMA; the prefix must stop at the first alias.
+2. **Net performance loss (~-2.5 to -3.5 %):** the per-gather cross-stream event handoff itself costs ~4 % of
+   prefill (measured with the wait inserted immediately, same ordering as the baseline; same-stream control
+   matched the baseline; a global budget test showed the cost scales with the number of async gathers, ~1 ms
+   each; host API time was only ~25 us/gather).  The independent shared-expert compute that can be hidden is
+   only ~0.8-1.0 % of the total, so overlap cannot repay the handoff, let alone reach the ~4 % link gap.
+
+### Why ~3 % of the gap remains
+
+The F32 gather is already at the SDMA peer-copy ceiling (raw peer copy ~14 GB/s one-way / ~27 GB/s aggregate on
+this box; 96 gathers/ubatch x `[2560,T]` F32).  The only two levers without rounding are byte count and DMA
+scheduling: direct-write removes the local receive hop (~1 % here), and the remaining bytes cannot be reduced
+without a model/weight-layout change (replicating attention weights to drop the attention gather would both cost
+memory and change the feature-split reduction arithmetic, breaking the exact F32 wire's bit-identity to
+`LLAMA_SEQPAR=0`).  Per-site/per-gather BF16 was already declined in A5.  This campaign is therefore ready to
+close as "small exact wire win validated; the rest is the link ceiling", pending the maintainer's promotion
+decision.

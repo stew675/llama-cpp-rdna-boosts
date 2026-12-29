@@ -1,0 +1,205 @@
+diff --git a/ggml/src/ggml-cuda/allreduce-hip.cu b/ggml/src/ggml-cuda/allreduce-hip.cu
+index f37733984..30dffce3c 100644
+--- a/ggml/src/ggml-cuda/allreduce-hip.cu
++++ b/ggml/src/ggml-cuda/allreduce-hip.cu
+@@ -3215,6 +3215,81 @@ static bool ggml_cuda_ar_ce_all_gather_bf16(
+     return true;
+ }
+ 
++// Direct-write token-axis ALL_GATHER (F32): each rank writes its slice into every peer's destination slice
++// directly, on the compute streams, with no receive scratch and no receiver copy.  `gfree[i]` is recorded on rank
++// i's stream when its destination is safe to overwrite; every sender waits it before writing into rank i's
++// destination.  `gready[i]` is recorded on rank i's stream when its writes are done; every receiver waits the
++// peers' `gready` before the destination is consumed.  Same bytes, same destination offsets as the buffer form.
++bool ggml_cuda_ar_ce_all_gather_direct_raw(
++        const int *                     devices,
++        const cudaStream_t *            streams,
++        int                             n_ranks,
++        void * const *                  src,
++        const int64_t *                 src_ne,
++        void * const *                  dst,
++        const int64_t *                 off,
++        int64_t                         ne,
++        ggml_type                       type,
++        cudaEvent_t *                   gfree,
++        cudaEvent_t *                   gready) {
++    if (devices == nullptr || streams == nullptr || src == nullptr || src_ne == nullptr || dst == nullptr ||
++            off == nullptr || gfree == nullptr || gready == nullptr || ne <= 0) {
++        return false;
++    }
++    const int n = n_ranks;
++    if (n < 2 || n > GGML_CUDA_MAX_DEVICES || ggml_blck_size(type) != 1) {
++        return false;
++    }
++    const size_t esz = ggml_type_size(type);
++    for (int i = 0; i < n; ++i) {
++        GGML_ASSERT(src[i] != nullptr && dst[i] != nullptr && streams[i] != nullptr &&
++                    gfree[i] != nullptr && gready[i] != nullptr);
++        GGML_ASSERT(off[i] >= 0 && off[i] + src_ne[i] <= ne);
++    }
++    // phase 0: publish each rank's destination as free to overwrite (ordered after its producer/consumer work)
++    for (int i = 0; i < n; ++i) {
++        ggml_cuda_set_device(devices[i]);
++        CUDA_CHECK(hipEventRecord(gfree[i], streams[i]));
++    }
++    // phase 1: each rank writes its own slice to its own destination and to every peer's destination
++    for (int i = 0; i < n; ++i) {
++        ggml_cuda_set_device(devices[i]);
++        cudaStream_t s = streams[i];
++        if (src_ne[i] <= 0) {
++            CUDA_CHECK(hipEventRecord(gready[i], s));
++            continue;
++        }
++        for (int p = 0; p < n; ++p) {
++            if (p != i) {
++                CUDA_CHECK(hipStreamWaitEvent(s, gfree[p], 0));
++            }
++        }
++        CUDA_CHECK(hipMemcpyAsync((char *) dst[i] + (size_t) off[i] * esz, src[i],
++                                  (size_t) src_ne[i] * esz, hipMemcpyDeviceToDevice, s));
++        for (int p = 0; p < n; ++p) {
++            if (p == i) {
++                continue;
++            }
++            CUDA_CHECK(hipMemcpyPeerAsync((char *) dst[p] + (size_t) off[i] * esz,
++                                          ggml_cuda_get_physical_device(devices[p]),
++                                          src[i], ggml_cuda_get_physical_device(devices[i]),
++                                          (size_t) src_ne[i] * esz, s));
++        }
++        CUDA_CHECK(hipEventRecord(gready[i], s));
++    }
++    // phase 2: each destination waits for every peer's writes (its own slice copy is already ordered on its stream)
++    for (int d = 0; d < n; ++d) {
++        ggml_cuda_set_device(devices[d]);
++        cudaStream_t s = streams[d];
++        for (int p = 0; p < n; ++p) {
++            if (p != d) {
++                CUDA_CHECK(hipStreamWaitEvent(s, gready[p], 0));
++            }
++        }
++    }
++    return true;
++}
++
+ bool ggml_cuda_ar_ce_all_gather_raw(
+         const int *                     devices,
+         const cudaStream_t *            streams,
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 09f0e9149..c382a2e87 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -7029,6 +7029,9 @@ struct ggml_backend_cuda_comm_context {
+     std::vector<cudaEvent_t>    ce_ev_done;
+     std::vector<cudaEvent_t>    ce_ev_recv;
+     std::vector<cudaEvent_t>    ce_ev_out;
++    // direct-write sequence-parallel all_gather: per-rank dst-free and sender-ready events (compute streams)
++    std::vector<cudaEvent_t>    ce_ev_gfree;
++    std::vector<cudaEvent_t>    ce_ev_gready;
+     std::vector<std::pair<int, void *>> ce_old;   // buffers retired on growth, freed at teardown
+     size_t                      ce_bytes = 0;
+     // Issue #136 (item C): set when a scratch grow failed (OOM) or exceeded the optional budget
+@@ -7122,6 +7125,8 @@ struct ggml_backend_cuda_comm_context {
+             if (ce_ev_done[i] != nullptr) (void) cudaEventDestroy(ce_ev_done[i]);
+             if (ce_ev_recv[i] != nullptr) (void) cudaEventDestroy(ce_ev_recv[i]);
+             if (ce_ev_out[i]  != nullptr) (void) cudaEventDestroy(ce_ev_out[i]);
++            if (i < ce_ev_gfree.size()  && ce_ev_gfree[i]  != nullptr) (void) cudaEventDestroy(ce_ev_gfree[i]);
++            if (i < ce_ev_gready.size() && ce_ev_gready[i] != nullptr) (void) cudaEventDestroy(ce_ev_gready[i]);
+             if (ce_buf[i] != nullptr) (void) cudaFree(ce_buf[i]);
+             if (ce_tmp[i] != nullptr) (void) cudaFree(ce_tmp[i]);
+             if (ce_tmp2[i] != nullptr) (void) cudaFree(ce_tmp2[i]);
+@@ -9451,6 +9456,19 @@ static bool ggml_backend_cuda_comm_reduce_scatter_tensor(void * comm_ctx_v, stru
+ // src[i]: rank i's slice (contiguous).  dst[i]: rank i's whole tensor (contiguous); rank r's slice lands at element
+ // off[r].  Anything larger than the scratch is streamed through the receive region in rounds, so a gather never
+ // grows the three copy-engine buffers.  false = not served; the caller then gathers with synchronous per-pair copies.
++bool ggml_cuda_ar_ce_all_gather_direct_raw(
++        const int *                     devices,
++        const cudaStream_t *            streams,
++        int                             n_ranks,
++        void * const *                  src,
++        const int64_t *                 src_ne,
++        void * const *                  dst,
++        const int64_t *                 off,
++        int64_t                         ne,
++        ggml_type                       type,
++        cudaEvent_t *                   gfree,
++        cudaEvent_t *                   gready);
++
+ static bool ggml_backend_cuda_comm_all_gather_tensor(void * comm_ctx_v, struct ggml_tensor ** src,
+                                                      struct ggml_tensor ** dst, const int64_t * off) {
+     if (comm_ctx_v == nullptr) {
+@@ -9492,13 +9510,53 @@ static bool ggml_backend_cuda_comm_all_gather_tensor(void * comm_ctx_v, struct g
+     {
+         // never grow a scratch that already exists -- growth retires the old buffers until teardown (~72 MiB per
+         // GPU at -ub 4096).  Chunk through what is there; only an empty scratch is created (up to 24 MiB).
++        static const bool full_scratch = [] {
++            const char * e = getenv("GGML_SEQPAR_GATHER_FULL_SCRATCH");
++            return e == nullptr || atoi(e) != 0;
++        }();
+         const size_t want = (size_t) (n - 1) * (size_t) n_max * esz;
+-        const size_t need = comm_ctx->ce_bytes > 0 ? comm_ctx->ce_bytes : std::min(want, (size_t) 24 << 20);
+-        if (!ggml_backend_cuda_comm_ce_reserve(comm_ctx, need, GGML_CUDA_CE_FOR_ALL_GATHER)) {
++        const size_t base_need = comm_ctx->ce_bytes > 0 ? comm_ctx->ce_bytes : std::min(want, (size_t) 24 << 20);
++        if (full_scratch && want > comm_ctx->ce_bytes && want <= (size_t) 64 << 20) {
++            // WIP seqpar-gather-overlap: one round for the 3-device gather at ub4096 instead of two.
++            // A failure (over the scratch budget / allocation failed) keeps the chunked path instead of
++            // declining the gather.
++            (void) ggml_backend_cuda_comm_ce_reserve(comm_ctx, want, GGML_CUDA_CE_FOR_ALL_GATHER);
++        }
++        if (comm_ctx->ce_bytes < base_need) {
++            if (!ggml_backend_cuda_comm_ce_reserve(comm_ctx, base_need, GGML_CUDA_CE_FOR_ALL_GATHER)) {
++                return false;
++            }
++        }
++        if (comm_ctx->ce_bytes < sizeof(nv_bfloat16)) {
+             return false;
+         }
+     }
+     const int wire = ggml_get_op_params_i32(dst[0], 0);
++    // WIP seqpar-gather-overlap item 3: direct-write F32 gather on the compute streams (no receive scratch
++    // hop).  Exact same bytes and offsets; GGML_SEQPAR_GATHER_DIRECT=0 restores the buffered path.
++    static const bool gather_direct = [] {
++        const char * e = getenv("GGML_SEQPAR_GATHER_DIRECT");
++        return e == nullptr || atoi(e) != 0;
++    }();
++    if (gather_direct && n == 2 && wire == 0 && comm_ctx->mar == nullptr && !comm_ctx->mixed_ranks &&
++            comm_ctx->ce_ev_gfree.size() >= (size_t) n && comm_ctx->ce_ev_gfree[0] != nullptr) {
++        void *       dsrcs[GGML_CUDA_MAX_DEVICES] = {};
++        void *       ddsts[GGML_CUDA_MAX_DEVICES] = {};
++        int          ddevs[GGML_CUDA_MAX_DEVICES] = {};
++        cudaStream_t dstrm[GGML_CUDA_MAX_DEVICES] = {};
++        int64_t      dsne [GGML_CUDA_MAX_DEVICES] = {};
++        int64_t      doffs[GGML_CUDA_MAX_DEVICES] = {};
++        for (int i = 0; i < n; ++i) {
++            dsrcs[i] = src[i]->data;
++            ddsts[i] = dst[i]->data;
++            ddevs[i] = ((ggml_backend_cuda_context *) comm_ctx->backends[i]->context)->device;
++            dstrm[i] = ((ggml_backend_cuda_context *) comm_ctx->backends[i]->context)->stream();
++            dsne [i] = ggml_nelements(src[i]);
++            doffs[i] = off[i];
++        }
++        return ggml_cuda_ar_ce_all_gather_direct_raw(ddevs, dstrm, n, dsrcs, dsne, ddsts, doffs, ne, type,
++                comm_ctx->ce_ev_gfree.data(), comm_ctx->ce_ev_gready.data());
++    }
+ 
+     void *       srcs[GGML_CUDA_MAX_DEVICES] = {};
+     void *       dsts[GGML_CUDA_MAX_DEVICES] = {};
+@@ -9537,6 +9595,8 @@ static bool ggml_backend_cuda_comm_init_ce(ggml_backend_cuda_comm_context * ret)
+     ret->ce_ev_done.assign(nb, nullptr);
+     ret->ce_ev_recv.assign(nb, nullptr);
+     ret->ce_ev_out.assign(nb, nullptr);
++    ret->ce_ev_gfree.assign(nb, nullptr);
++    ret->ce_ev_gready.assign(nb, nullptr);
+     for (size_t i = 0; i < nb; ++i) {
+         ggml_cuda_set_device(ret->dev_ids[i]);
+         // Peer access is OPT-IN (`GGML_CUDA_AR_CE_PEER=1`) since r165, and OFF is the measured default.
+@@ -9578,7 +9638,9 @@ static bool ggml_backend_cuda_comm_init_ce(ggml_backend_cuda_comm_context * ret)
+         if (cudaEventCreateWithFlags(&ret->ce_ev_send[i], cudaEventDisableTiming) != cudaSuccess ||
+             cudaEventCreateWithFlags(&ret->ce_ev_done[i], cudaEventDisableTiming) != cudaSuccess ||
+             cudaEventCreateWithFlags(&ret->ce_ev_recv[i], cudaEventDisableTiming) != cudaSuccess ||
+-            cudaEventCreateWithFlags(&ret->ce_ev_out[i],  cudaEventDisableTiming) != cudaSuccess) {
++            cudaEventCreateWithFlags(&ret->ce_ev_out[i],  cudaEventDisableTiming) != cudaSuccess ||
++            cudaEventCreateWithFlags(&ret->ce_ev_gfree[i], cudaEventDisableTiming) != cudaSuccess ||
++            cudaEventCreateWithFlags(&ret->ce_ev_gready[i], cudaEventDisableTiming) != cudaSuccess) {
+             return false;
+         }
+     }
