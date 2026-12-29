@@ -6,7 +6,48 @@ a fresh campaign opened 2026-12-27; its predecessor is closed and archived at
 and `MEASUREMENTS.md` §§21-§33 for the evidence behind everything below).  Do not use or reference any external
 engine source code; this is an independent implementation on the llama.cpp delivery tree.
 
-## Delivery state at handover (2026-12-27)
+## UPDATE 2026-12-28 — current state on r684 (read this first)
+
+- **Delivery:** `v20-96585a55b-r684`, base `96585a55b`, tree
+  `f4c5770791f208be505f9009efb1f0f67ad87397`, derived tip `dc4e2bfc4`.  `~/llama.cpp` is on `rdna-boosts` at
+  `dc4e2bfc4` and `build-rocm` is rebuilt at that tree.  The delivery moved past the r670 handover below, most
+  importantly with PR #682 (`register` @briansp2020, folded into blocks `0000`/`0001`/`0004`/`0007`/`0012`/`0016`: long-row top-k filter,
+  derived-mask indexer + token slices, bitmap sparse lists, Q8_0 prefill WMMA indexer, 8-head sparse-tile
+  threshold).  That removed the old context-proportional mask/score materialisation and the long-row radix cost,
+  so the r655-era profile table below is historical only.
+- **Measured this session (r684, full detail + commands + log paths in `MEASUREMENTS.md` §§1-§8):**
+  - anchors verified: Q8_K_XL 8K pinned `77e8cc853f26`, Q4_K_XL 8K pinned `c9756d944848`, Q4_K_XL short
+    `6ef84c3c8334`, Q8_K_XL 8K production default `c9756d944848`;
+  - shipping-default profiles at 32K (6637.9 ms kernel, 4373.3 t/s) and 131K (28108.2 ms, 4339.3 t/s),
+    decomposed into buckets (§2);
+  - long-context prefill vs STEP 0 baseline: production default pp32768/131072/299008 = 4795.94 / 4353.41 /
+    3824.59 tok/s vs 2936.17 / 1867.92 / 1069.56 (+63.3 % / +133.1 % / +257.6 %); comparison pin 1755.98 /
+    1695.99 / 1620.79 vs 1438.69 / 1130.19 / 777.25 (+22.1 % / +50.1 % / +108.5 %) (§3);
+  - r667 deep-context MTP follow-up (§4): fixed MTP-3 beats plain at 131K (74.0 vs 60.6 t/s, +22.1 %) and 261K
+    (66.8 vs 58.9, +13.4 %); adaptive is +1.0 %/+2.7 % at depth but -4.5 % at the short prompt (71.8 vs 75.2);
+    **fixed MTP-3 stays the server `runme` recommendation**; greedy text is `2300 chars sha=e5fc36247ad8`
+    (131K) / `a7203bbb804a` (261K) across plain/fixed/adaptive, short still `6ef84c3c8334`;
+  - residency at `-c 262144` / `-kv q8_0` (§5): KV 1088.01 + 272.00 MiB; compute buffer depth-flat 4420.63 MiB
+    at `-ub 8192` (grown from the old 16.7 GiB), 5494.36 MiB at 12288, 7324.90 MiB at 16384; settled arena
+    16689.8 / 15618.8 / 13833.8 MiB (36.5 / 34.2 / 30.3 % residency); runme (`--kv-window 65536 -ub 2048`,
+    headroom 512) compute 1815.62 MiB, arena 20616.8 MiB (45.1 %); transport buffers 3->2 (1632 MiB) in every arm;
+    host tier is the full 45696.0 MiB pinned mirror (56/56 sources); the old +580.8 MiB 299K compute-buffer
+    growth is moot on r684;
+  - STEP 6 decomposition and closures (`MEASUREMENTS.md` §6): dense hipBLASLt 25.0/23.6 %, routed MXFP4 23.2/22.0 %,
+    GDN 12.8/11.8 %, FA 8.3/11.4 %, HC norm 8.2/7.8 %, routed act 5.9/5.7 %, indexer 4.0/8.3 %, all others <= 1.7 %.
+    Items 6A/6C/6D/6E are closed with reasons; 6B (`ffn_act_f32` F32-store elision) is implemented WIP on local
+    branch `wip/nemochonk-followup-r684` (commit `e0f521f1f`, backup
+    `patches/0001-ffn-act-f32-elide-on-bf16-producer.patch`), exact on the anchors, `ffn_act_f32_kernel`
+    86.6 -> 66.9 ms at 32K; not in delivery, promotion is the maintainer's decision;
+  - FP4-L2..L6 remain unmeasured leads (L1 still refuted); no delivery patch/TODO changed.
+- **Remaining to close the campaign:** maintainer decision on the 6B WIP promotion (and its owed gates:
+  `gate-prefill-logits.sh`, `gate-host-pool.sh`, `gate-nemochonk-decode.sh`, cross-arch, `validate-set.sh`), any
+  FP4-L2/L3 decode-profile experiment, and the close/archive move to `archive/work/nemochonk-followup/`.
+- **Note on the anchors below:** old `n=64`/`-n 512` 131K/262K hashes from r667 (`271c568b23d5`,
+  `efaa7f631349`, `f493353e8e60`, `09e9ab7224e3`, `8e2cac08f38f`) are historical (pre-r680/r684 decode changes); re-check
+  with `scripts/gate-nemochonk-decode.sh` on the current tree before quoting any of them.
+
+## Delivery state at campaign open (2026-12-27; historical, pre-r684)
 
 - `origin/main` is **`a8d44f98`** (`r670` release actions; `release.json` = `v20-9c6a37dab-r670`, base
   `9c6a37dab`, tree `f415707fb23657526116e97435e3bfabcad4edc9`, tip `c71283b2f`).  r668/r669/r670 landed after
@@ -171,18 +212,20 @@ recommendation.
 ## Continuation prompt for a fresh session
 
 > Continue the NemoChonk STEP 6 leftovers + STEP 7 campaign in `~/llama-cpp-rdna-boosts` (campaign directory
-> `wip/nemochonk-followup/`; delivery `origin/main` at `a8d44f98`, release `v20-9c6a37dab-r670`, base
-> `9c6a37dab`).  Read first `wip/nemochonk-followup/README.md`, `HANDOVER.md`, `PLAN.md`, `FP4-LEADS.md`, then
-> `archive/work/nemochonk-prefill/RESOLUTION.md` and `MEASUREMENTS.md` §§21-§33 (r656 prefill promotion, r657
-> fix, r667 decode promotion).  The NemoChonk prefill and decode promotions are already in the delivery (blocks
-> `0000`/`0004`/`0005`/`0006`/`0007`/`0008`/`0010`/`0012`/`0016`; kill switches `DIAGNOSTIC.md` §70/§71;
-> numeric rows `r656-*`/`r667-*`; gates 88/91).  Remaining: STEP 6 leftovers (re-profile the shipping default
-> on the CURRENT r670 tree first; indexer side kernels, `ffn_act_f32` BF16-only path, MoE output add
-> `k_bin_bcast`, routed MXFP4/down tails, FA, hc norm, exact fast dense BF16, shared-expert/routed overlap,
-> HC/router/latent items), STEP 7 (residency at 262K large `-ub`, prefetch if copies serialize, full 131K/297K
-> long-context benchmark vs the STEP 0 baseline, promotion prep), the r667 deep-context MTP follow-up
-> (fixed MTP-3 vs adaptive at 131K/262K `-n 512` and the server `runme` decision), and FP4 leads L2-L6
-> (`FP4-L1` refuted).  Refresh `~/llama.cpp` with `scripts/fork-refresh.sh --build --yes` first; keep WIP code
-> on its own `~/llama.cpp` branch; never push upstream.  Honour the anchors/oracles and hygiene in `HANDOVER.md`;
-> report findings before any delivery-affecting change; do not add/modify delivery blocks or `TODO.md` without
-> maintainer approval.
+> `wip/nemochonk-followup/`; delivery `v20-96585a55b-r684`, base `96585a55b`, tree
+> `f4c5770791f208be505f9009efb1f0f67ad87397`, tip `dc4e2bfc4`).  Read first `wip/nemochonk-followup/README.md`,
+> `HANDOVER.md` (UPDATE 2026-12-28), `MEASUREMENTS.md` §§1-§8, then the historical `PLAN.md`, `FP4-LEADS.md`
+> and `archive/work/nemochonk-prefill/MEASUREMENTS.md` §§21-§33.  Done on r684: anchors verified, 32K/131K
+> shipping-default profiles decomposed, long-context prefill vs STEP 0 measured (+63 %/+133 %/+258 % production
+> default; +22 %/+50 %/+109 % comparison pin), the r667 deep-context MTP follow-up settled (fixed MTP-3 beats
+> plain at 131K/261K and stays the `runme` default; adaptive is a minor depth-only option), 262144 residency at
+> ub 8192/12288/16384 + runme shape recorded (depth-flat compute buffer, 36.5/34.2/30.3/45.1 % arena), and the
+> STEP 6 leftovers closed with reasons except 6B (`ffn_act_f32` F32-store elision), which is WIP on `~/llama.cpp`
+> branch `wip/nemochonk-followup-r684` (commit `e0f521f1f`, backup
+> `wip/nemochonk-followup/patches/0001-ffn-act-f32-elide-on-bf16-producer.patch`; exact on anchors, op-level
+> 86.6 -> 66.9 ms at 32K).  Remaining: ask the maintainer about promoting the 6B WIP (owes `gate-prefill-logits.sh`,
+> `gate-host-pool.sh`, `gate-nemochonk-decode.sh`, cross-arch, `validate-set.sh`), any FP4-L2/L3 decode-profile
+> experiment, and the close/archive move to `archive/work/nemochonk-followup/`.  Never push upstream; keep one
+> GPU job at a time with `HIP_VISIBLE_DEVICES=0`, `timeout`, no `-lv` on text arms and `-lv 4` only on census arms;
+> report findings before any delivery-affecting change; no new delivery block or `TODO.md` item without the
+> maintainer's approval.

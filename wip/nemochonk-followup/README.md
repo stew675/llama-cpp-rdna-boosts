@@ -1,6 +1,6 @@
 # NemoChonk STEP 6 leftovers + STEP 7 campaign
 
-**Status: OPEN (opened 2026-12-27).**  This campaign carries the **remaining** NemoChonk work from the closed
+**Status: OPEN (opened 2026-12-27; re-baselined on r684 2026-12-28).**  This campaign carries the **remaining** NemoChonk work from the closed
 prefill/decode campaign archived at [`archive/work/nemochonk-prefill/`](../../archive/work/nemochonk-prefill/README.md)
 (see its [`RESOLUTION.md`](../../archive/work/nemochonk-prefill/RESOLUTION.md)).  Nothing is in `patches/` from
 this campaign yet and no `TODO.md` handle is taken.
@@ -49,6 +49,21 @@ delivery block or `TODO.md` item without the maintainer's approval; report findi
 commit.  Never push `~/llama.cpp` upstream.
 
 **Where to start.** `HANDOVER.md` (current state, anchors, remaining work, continuation prompt),
+`MEASUREMENTS.md` (2026-12-28 r684 re-baseline: anchors, 32K/131K profiles, long-context prefill vs STEP 0,
+r667 deep-context MTP follow-up, 262144 residency, STEP 6 decomposition/closures, the 6B WIP),
 `PLAN.md` (STEP 6/7 plan with oracles and exit criteria), `FP4-LEADS.md` (L2-L6 + refuted L1), and the archived
 record `archive/work/nemochonk-prefill/MEASUREMENTS.md` §§21-§33.  `prompts/` and `tools/` are copies of the
-harness material needed to reproduce the archived measurements.
+harness material needed to reproduce the archived measurements; `patches/` holds the local WIP backup(s) cut
+against r684.
+
+**Progress (2026-12-28, r684).**  The delivery moved to `v20-96585a55b-r684` (PR #682 NemoChonk prefill series,
+blocks `0000`/`0001`/`0004`/`0007`/`0012`/`0016`), which removed the old mask/score materialisation and long-row
+radix cost.  On r684: 32K/131K profiles are decomposed (`MEASUREMENTS.md` §2), long-context prefill is
+**+63 %/+133 %/+258 %** vs the STEP 0 baseline at 32K/131K/299K production default (`-ub 8192`, Q8_K_XL; pinned
++22 %/+50 %/+109 %) (§3), the r667 deep-context MTP follow-up is measured and the fixed MTP-3 `runme` decision is
+settled (§4: fixed MTP-3 +22 %/+13 % at 131K/261K, adaptive +1-3 % at depth but -4.5 % short, so fixed MTP-3
+stays the recommendation), and the `-ctx 262144` large-`-ub` residency arms are recorded (§5: depth-flat compute
+buffer, mirror 36.5/34.2/30.3 % arena at ub 8192/12288/16384, runme 45.1 %).  STEP 6 leftovers are decomposed and
+closed with reasons except the `ffn_act_f32` F32-store elision, implemented as a bit-identical WIP on local
+branch `wip/nemochonk-followup-r684` (`patches/0001-ffn-act-f32-elide-on-bf16-producer.patch`, §6.1).  FP4-L2..L6
+remain unmeasured leads.  Nothing is in `patches/` (delivery) yet and no `TODO.md` handle is taken.

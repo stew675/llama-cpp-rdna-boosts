@@ -8,6 +8,18 @@ delivery and is NOT redone here (see `README.md` "What is already in the deliver
 Work order: re-profile the **current** delivery tree first, then pick the biggest remaining item; every item
 must name its instrument, its oracle (exact or family-switch) and its kill switch/census before it is proposed.
 
+**Progress (2026-12-28, r684 — see `MEASUREMENTS.md` §§1-§8).**  The delivery moved to
+`v20-96585a55b-r684` (PR #682 folded into blocks `0000`/`0001`/`0004`/`0007`/`0012`/`0016`); the 32K/131K
+profiles were re-taken on that tree and the STEP 6 buckets are decomposed and closed with reasons (§2/§6).
+STEP 7 items 1-3 are measured: 262144 residency at `-ub 8192/12288/16384` + the `runme` shape (§5), and the full
+long-context prefill comparison vs STEP 0 (§3: production default pp32768/131072/299008 = 4795.94 / 4353.41 /
+3824.59 tok/s vs 2936.17 / 1867.92 / 1070.0 = **+63 %/+133 %/+258 %**; comparison pin +22 %/+50 %/+109 %).  Item
+4 (r667 MTP follow-up) is settled in §4: fixed MTP-3 beats plain at 131K/261K and stays the `runme` default;
+adaptive is a minor depth-only option.  The only code item implemented is 6B (`ffn_act_f32` F32-store elision),
+WIP on `~/llama.cpp` branch `wip/nemochonk-followup-r684` with backup
+`patches/0001-ffn-act-f32-elide-on-bf16-producer.patch` (§6.1).  Remaining: promotion decision for 6B, the
+unmeasured FP4-L2..L6/decode leads, and closeout (maintainer decision).
+
 ---
 
 ## STEP 6 — remaining NemoChonk graph overhead (P6)

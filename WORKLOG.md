@@ -16,6 +16,49 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261228.033 (r684, campaign) -- nemochonk-followup re-baselined on r684: profiles, STEP 7 long-context/MTP/residency, STEP 6 closures, WIP `ffn_act_f32` F32-store elision
+
+Picked up `wip/nemochonk-followup/` against the current delivery (`v20-96585a55b-r684`, tree
+`f4c5770791f208be505f9009efb1f0f67ad87397`, tip `dc4e2bfc4`, PR #682 in blocks
+`0000`/`0001`/`0004`/`0007`/`0012`/`0016`).  Delivery `patches/`, `release.json`, block structure and
+`TODO.md` untouched; all runs on gfx1201 `radix` `HIP_VISIBLE_DEVICES=0`, one GPU job at a time, logs/traces
+under `~/.cache/rdna-boosts/nemochonk-followup/{logs,profiles}/`, GPU journal clean.
+
+- Anchors verified on r684: Q8_K_XL 8K pinned `77e8cc853f26`, Q4_K_XL 8K pinned `c9756d944848`, Q4_K_XL short
+  `6ef84c3c8334`, Q8_K_XL 8K production default `c9756d944848`.
+- Shipping-default profiles re-taken: 32K 6637.9 ms kernel / 4373.3 t/s (dense hipBLASLt 25.0 %, routed MXFP4
+  23.2 %, GDN 12.8 %, FA 8.3 %, HC norm 8.2 %, routed act 5.9 %, indexer 4.0 %, rest <=1.7 %) and 131K
+  28108.2 ms / 4339.3 t/s (23.6 / 22.0 / 11.8 / 11.4 / 7.8 / 5.7 / 8.3 %, rest <=1.6 %).  PR #682 made 131K
+  near depth-flat and cut the old indexer share from ~11 % to ~4-8 %.
+- Long-context prefill vs the STEP 0 baseline (Q8_K_XL `-ub 8192`): production default pp32768/131072/299008 =
+  4795.94 / 4353.41 / 3824.59 tok/s vs 2936.17 / 1867.92 / 1069.56 = **+63.3 % / +133.1 % / +257.6 %**;
+  comparison pin (`ROCBLAS_USE_HIPBLASLT=0 MOE_EXPERT_HEATMAP=load`) 1755.98 / 1695.99 / 1620.79 vs 1438.69 /
+  1130.19 / 777.25 = **+22.1 % / +50.1 % / +108.5 %**.
+- r667 deep-context MTP follow-up (Q4_K_XL mirror, `-c 262144 -n 512`): 131K plain 60.6 / fixed MTP-3 74.0
+  (+22.1 %) / adaptive 74.7 (+23.3 %) t/s; 261K plain 58.9 / fixed 66.8 (+13.4 %) / adaptive 68.6 (+16.5 %);
+  short plain 63.2 / fixed 75.2 (+19.0 %) / adaptive 71.8 (+13.6 %); all arms at a prompt share one greedy hash
+  (131K `2300 chars sha=e5fc36247ad8`, 261K `a7203bbb804a`, short `6ef84c3c8334`).  The pre-r667 depth regression
+  is gone; **fixed MTP-3 stays the `runme` recommendation**, adaptive is a minor depth-only option.
+- Residency at `-c 262144 -kv q8_0` (Q8_K_XL mirror, `--fit off`): KV 1088.01 + 272.00 MiB; compute buffer
+  4420.63 / 5494.36 / 7324.90 MiB at ub 8192 / 12288 / 16384 (depth-flat at ub 8192 — the old 16.7 GiB 299K
+  growth is moot on r684); settled arena 16689.8 / 15618.8 / 13833.8 MiB (36.5 / 34.2 / 30.3 % residency); runme
+  (`--kv-window 65536 -ub 2048`, headroom 512) compute 1815.62 MiB, arena 20616.8 MiB (45.1 %); transport buffers
+  3->2 (1632 MiB) everywhere; host tier full 45696.0 MiB pinned mirror (56/56 sources).
+- STEP 6 leftovers decomposed and closed with reasons (6A indexer already addressed by PR #682; 6C `k_bin_bcast`
+  residual adds 1.0 % not a local fold; 6D routed/FA/HC already the promoted exact paths; 6E dense hipBLASLt is the
+  right production default, shared/routed both compute-bound, `topk_moe` already fires at 0.1 %).  Only 6B
+  (`ffn_act_f32` F32-store elision) was implemented: local `~/llama.cpp` branch `wip/nemochonk-followup-r684`
+  commit `e0f521f1f`, backup `wip/nemochonk-followup/patches/0001-ffn-act-f32-elide-on-bf16-producer.patch`;
+  `ggml_cuda_mul_mat_uses_bf16_src1_cache()` gates the producer/elision to the cuBLAS BF16 route (the first cut
+  broke the 14-token tail because MMB/MMVF do not read `bf16_src1_cache`); anchors unchanged on pinned/default/switch,
+  `ffn_act_f32_kernel` 86.6 -> 66.9 ms at 32K op-level; not promoted, owes gates + maintainer approval.
+- Campaign records: new `wip/nemochonk-followup/MEASUREMENTS.md` §§1-§8, updated `README.md`, `HANDOVER.md`
+  (UPDATE 2026-12-28), `PLAN.md`, `wip/CAMPAIGNS.md` row.  `~/llama.cpp` restored to `rdna-boosts` at r684 and
+  `build-rocm` rebuilt.  FP4-L2/L3 remain unmeasured leads: the r684 decode profile records routed MXFP4 at
+  15.8 % of plain / 26.3 % of MTP-3 decode kernel time (one `mul_mat_vec_q_moe<MXFP4,2,false>` kernel 25.9 % on
+  MTP-3), dense Q8_0 MMVQ 58.0 %/47.3 %, host staging 5.3 %/5.8 %, fillBuffer 4.9 %/6.0 % (`MEASUREMENTS.md` §7);
+  closeout awaits the maintainer.
+
 ## 261228.032 (r685) -- release actions: `v20-96585a55b-r685` tagged/pushed, fork `rdna-boosts` refreshed; cross-arch and container publish owed
 
 **Release state.**  Integration commit `14b9329a98863bc63a5ce9082b2d8dc360a5c62d` on `main` tagged annotated
