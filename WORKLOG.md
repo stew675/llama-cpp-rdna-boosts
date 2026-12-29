@@ -15,6 +15,32 @@ index below.  That is the whole roll-over: one move, one row.
 
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
+## 261229.005 (r688) -- release actions: `v20-96585a55b-r688` tagged/pushed, fork `rdna-boosts` refreshed; container publish owed
+
+**Release state.**  Integration commit `79e70ee709779b16df8754a6a66b895cd9084c63` on `main` tagged annotated
+**`v20-96585a55b-r688`** (tag object `92f5e527d4a4c79d868a3d2d595c03db2d119bcb`) and pushed to `origin main` + tag
+(`git ls-remote origin refs/heads/main refs/tags/v20-96585a55b-r688` -> `79e70ee7` / `92f5e527`).  The tag sits
+on the integration commit; this post-release records commit follows it on `main`.  `release.json` =
+`v20-96585a55b-r688` (base `96585a55b`, base_tree `df62369cce6e7bd3ca402a48988487746f25455c`, tree
+`7a8a6e42f4c54b09d4b8a3eeda640139fbbcafae`, tip `a466447e2`, 20 official + `0300` = 21 default blocks, 0 optional).
+
+**Personal fork.**  `scripts/fork-refresh.sh --build --gates --push --yes`: strict 21/21 apply at `96585a55b`;
+applied tree `7a8a6e42f4c54b09d4b8a3eeda640139fbbcafae` == `release.json.tree`; applied tip `a466447e2` ==
+`release.json.tip`; force-with-lease push to `git@github.com:stew675/llama.cpp.git` `rdna-boosts`
+(`ee902e039 -> a466447e2`, personal fork only); `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq
+.commit.sha` confirms `a466447e202b9b586cee9689203b82b6012878e4`; `git ls-remote` agrees.  `--gates` PASS:
+`check-shlib-symbols.sh` 16/16, coherence, canonical `gate-prefill-logits.sh` **0.000000 / 100.000 %**; journal
+clean.  `~/llama.cpp` left on branch `rdna-boosts` at `a466447e2` (tree
+`7a8a6e42f4c54b09d4b8a3eeda640139fbbcafae`), `build-rocm` built at that tree; the eval branch `pr684-eval` and
+`~/llama-fold-r688` remain as history only.
+
+**Containers (owed).**  `scripts/build-containers.sh --verify-only` immediately after the tag reported
+`3 missing, 0 stale, 0 module-coverage, 0 unverifiable, 3/6 present` for `v20-96585a55b-r688` (present
+`full-rocm-10.2`, `full-rocm-10.2-96585a55b`, `rocm-10.2`, `latest` at digest `558cd774ea88`; missing
+`full-rocm-10.2-v20-96585a55b-r688`, `rocm-10.2-v20-96585a55b-r688` and module coverage of the release-tagged full
+image).  The off-host `radiance` worker (`scripts/container-watch.sh`) builds and pushes them from the tag; re-run
+`--verify-only` after it reports pushed.
+
 ## 261229.004 (r688) -- PR #684 integrated (block `0000`): Q8_0 K/V tile loader converts int8 to f16 with `v_perm_b32` on RDNA3/RDNA3.5/RDNA4 (bit-identical); release `v20-96585a55b-r688` prepared
 
 **Assessment (contributor PR #684, `@briansp2020`, base r683; applied on r687).**  One file,
