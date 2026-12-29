@@ -10,36 +10,47 @@ decision.  Line numbers refer to the r690 tree (`~/llama.cpp` at `62296b893`).
 raw logs in `results/`).  **Open:** add `halo` gfx1151 baselines and a mechanism census (which routed/indexer/
 attention/fusion paths actually fire) for both boxes; write a small harness in `scripts/` once the arms settle.
 
-## I1 — QSA3 default ON for RDNA3_0 (VALIDATED — ready patch; delivery fold is first next-session action)
+## I1 — QSA3 default ON for RDNA3_0 (folded on local branch `rdna4-to-rdna3` as candidate r692 on top of r691; NOT published)
 
-* **RDNA4/RDNA3 state:** `fattn-qsa3.cu:783` accepts RDNA3_0/RDNA3_5/RDNA4; `:801` declines RDNA3_0 unless
-  `GGML_CUDA_QSA3=1`, on the strength of an older 2x RX 7900 XTX d64K measurement (`~13 %` slower than VEC).
-  RDNA3_5 and RDNA4 run it by default.  Qwen4's graph builds the packed F16 K/V only when
+* **RDNA4/RDNA3 state:** before r691 `fattn-qsa3.cu:783` accepted RDNA3_0/RDNA3_5/RDNA4 but `:801` declined
+  RDNA3_0 unless `GGML_CUDA_QSA3=1`, on the strength of an older 2x RX 7900 XTX d64K measurement (`~13 %` slower
+  than VEC).  RDNA3_5 and RDNA4 ran it by default; Qwen4's graph builds the packed F16 K/V only when
   `qsa3_op_supported` returns true (`qwen4exp.cpp:3488-3500`).
-* **Validation (gfx1100, Qwen4 GSQ-RCO-IQ3_S, q8_0 KV, 2 interleaved passes):** `GGML_CUDA_QSA3=1` gives
-  pp4096 3453.2 -> 3681.0 (**+6.6 %**), pp16384 3378.0 -> 3713.0 (**+9.9 %**), pp32768 3326.9 -> 3624.2
-  (**+8.9 %**), pp65536 3226.3 -> 3483.4 (**+8.0 %**), pp512 and tg128 flat; greedy text on
-  `prompts/prose-rdna-boosts.txt` (`-n 16 --seed 42 --temp 0`, no `-lv`) is identical from both arms:
-  `90 chars sha=705847fd24a5`.  Logs: `results/qwen4-gsq-fingon-qsa3-64k.md`, `results/qwen4-gsq-fingon-text-*.log`.
-* **Prefill-logit family-switch PASS** (gfx1100, `--kv q8_0 --ctx 8192 --chunks 10`, pin
-  `ROCBLAS_USE_HIPBLASLT=0`, `--allow-control-pass`): candidate **0.013602 mean KLD / 94.786 % same-top-p**
-  vs same-kernel control (`GGML_CUDA_QSA3=0`, `-ub 256`) **0.015607 / 94.449 %** (base PPL 5.8650, control
-  5.8730) — candidate no worse on both metrics, same §46 calibration as the existing r456 QSA3 row.
-  Logs: `results/qwen4-gsq-fingon-qsa3-kld*.log`.
-* **Op matrix:** `test-backend-ops -o FLASH_ATTN_QSA` with `GGML_CUDA_QSA3=1` on gfx1100: **53/53 passed**
-  (packed + unpacked + mixed pair cases).
+* **Local candidate fold on r691:** removes the `RDNA3_0 && qsa3_env != 1` rejection, keeps
+  `GGML_CUDA_QSA3=0` as the kill switch (non-zero is a no-op kept for older scripts), updates the policy comment.
+  Folded with `scripts/fold-into-blocks.py` onto published r691 (`1359f8081`, tip `e1581863d`), preserving
+  seqpar's `0016`/`0019`; no new block/env/option/TODO.  Local branch `rdna4-to-rdna3`, candidate tree
+  `78a5a0f94daa4931600115e300bbd6ac5aed4fea`, derived tip `36f57a32e`, draft revision `v20-96585a55b-r692` —
+  **local only, not published**.
+* **Validation (gfx1100, Qwen4 GSQ-RCO-IQ3_S, q8_0 KV, ub512):** `GGML_CUDA_QSA3=1` vs default-off on r690 tree
+  `62296b893`: pp4096 3453.2 -> 3681.0 (**+6.6 %**), pp16384 3378.0 -> 3713.0 (**+9.9 %**), pp32768 3326.9 ->
+  3624.2 (**+8.9 %**), pp65536 3226.3 -> 3483.4 (**+8.0 %**), pp512 and tg128 flat.  Logs:
+  `results/qwen4-gsq-fingon-qsa3-64k.md`.
+* **Prefill-logit family-switch PASS** on r691 tree (`--kv q8_0 --ctx 8192 --chunks 10`, pin
+  `ROCBLAS_USE_HIPBLASLT=0`, `--ab "GGML_CUDA_QSA3=0"`, `--candidate-env "GGML_CUDA_QSA3=1"`,
+  `--allow-control-pass`): candidate **0.013602 / 94.786 %** vs same-kernel `-ub 256` control
+  **0.015607 / 94.449 %** (base PPL 5.8650, control PPL 5.8730) — over absolute limits, no worse than the
+  control on both metrics, PASS under §46 calibration.  Log: `results/r691-qsa-qsa3-kld-pass.log`.
+* **Greedy text correction:** on tree `dc92f5d8`, q8_0 KV `prompts/prose-rdna-boosts.txt -n 16 --seed 42
+  --temp 0` reads default/on **97 chars `sha=01bd36d716b0`** vs `GGML_CUDA_QSA3=0` **90 chars
+  `sha=705847fd24a5`** (fresh-process repeats identical).  The earlier identical-text record in
+  `results/qwen4-gsq-fingon-text-*.log` did not reproduce the enabled arm; a family switch over the absolute
+  limits moves near-ties.  Logs: `results/r691-text-*.log`.  Investigation: chat logprobs show a 0.141-nat
+  top-2 gap at token 13 (VEC `' RD'` -0.667 vs `' patch'` -0.808) and a 0.0016-nat gap at token 15; VEC at
+  `-ub 1024` flips too (`952b74ae6b7b`).  A tested/refuted hi/lo F16-probability repair matched VEC op NMSE
+  but did not move the text or KLD; residual is WMMA/block-order reduction, not probability rounding
+  (`results/r691-qsa-flip-logprobs.txt`).
+* **Op matrix / purity:** `test-backend-ops -o FLASH_ATTN_QSA` default on gfx1100 **53/53**
+  (`results/r691-qsa-opmatrix-gfx1100.txt`); `gate-qsa-multiseq-purity.sh` on Qwen4 GSQ (shapes 4x4 / 2x512 /
+  4x256 + shared, q8_0) **12 checks PASS, 0 HARD failures** (`results/r691-qsa-multiseq-purity.log`).
 * **GQA-12 check (gfx1151 `halo`, Qwen3.8 Flash-Next GSQ-IQ3_XXS):** QSA3 on (default) pp4096
   791.1 / 794.6 t/s vs `GGML_CUDA_QSA3=0` 682.7 / 699.9 t/s (**+14..16 %**).  Log:
   `results/flashnext-gsq-halo-qsa3.md`.
-* **Residual owed:** the old 2x RX 7900 XTX d64K loss cannot be re-measured on `fingon` (one served dGPU).  The
-  patch keeps the old 2-device report in its comment; the next session should run the 2-device/gfx1100 arm if a
-  second served card is available (or record the residual).  A gfx1100 arm of Flash-Next itself is also owed
-  (70.62 GiB > 64 GiB host RAM on `fingon`).
-* **Ready patch:** [`patches/2026-12-29-qsa3-rdna3-default.diff`](patches/2026-12-29-qsa3-rdna3-default.diff).
-  **First next-session action:** fold it into block `0012`, add the `numeric-defaults.tsv` family-switch row,
-  update `DIAGNOSTIC.md` / `ENVIRONMENT.md` (QSA3 becomes a default-on kill switch; `=0` disables,
-  non-zero is a no-op), regenerate patches/release.json, run `validate-set.sh` and the QSA3 gates, report
-  findings, then commit/push per the release flow.
+* **Residuals / decision / next step:** the old 2x RX 7900 XTX d64K loss cannot be re-measured on `fingon` (one
+  served dGPU); a gfx1100 arm of Flash-Next is owed (70.62 GiB > 64 GiB host RAM).  Maintainer decision
+  2026-12-29: default ON for RDNA3_0 to match the existing RDNA4/RDNA3_5 enablement, with the general QSA3
+  fidelity/numeric policy to be revisited later.  The fold is on local branch `rdna4-to-rdna3` only; do not
+  publish/tag/push/fork-refresh/container until the campaign is complete and the maintainer approves.
 
 ## I2 — Qwen4 QSA/indexer parity on RDNA3
 

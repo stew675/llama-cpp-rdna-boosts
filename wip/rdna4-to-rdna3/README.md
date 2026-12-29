@@ -1,9 +1,13 @@
 # wip/rdna4-to-rdna3 — porting RDNA4-only optimizations to RDNA3 / RDNA3.5
 
-**Status: OPEN — scoping campaign with seed measurements and a validated QSA3 default-flip patch (2026-12-29).**
-Nothing here is in delivery `patches/` yet; no delivery block is proposed or renumbered, and no `TODO` handle is
-taken.  Every experiment was run in the `~/llama.cpp` working tree, which was restored clean to `rdna-boosts`
-r690 (`62296b893`) and rebuilt.  All campaign patches are backed up in [`patches/`](patches/README.md).
+**Status: OPEN — scoping campaign; I1 (QSA3 default ON for RDNA3_0) is validated and folded into block `0012`
+on local branch `rdna4-to-rdna3` (candidate `v20-96585a55b-r692`, tree
+`78a5a0f94daa4931600115e300bbd6ac5aed4fea`, derived tip `36f57a32e`, based on the published
+`v20-96585a55b-r691` seqpar release).**  It is a **local branch candidate only — NOT published**; the
+maintainer approved default ON for RDNA3_0 to match the existing RDNA4/RDNA3_5 enablement, with a general revisit
+of QSA3 fidelity/numeric policy later, and the campaign is only partly complete.  No block was added, renumbered
+or retired and no `TODO` handle was taken.  The rest of the campaign remains WIP; all campaign/experimental
+patches are backed up in [`patches/`](patches/README.md).
 
 ## Why this exists
 
@@ -91,7 +95,7 @@ family-switch KLD point:
 | pp32768 | 3319.6 / 3334.1 | 3623.8 / 3624.6 | **+8.9 %** |
 | pp65536 | 3222.7 / 3230.0 | 3482.5 / 3484.2 | **+8.0 %** |
 | tg128 | 143.6 | 144.1 | flat |
-| greedy text (`prompts/prose-rdna-boosts.txt`, `-n 16 --seed 42 --temp 0`, no `-lv`) | `90 chars sha=705847fd24a5` | same | exact |
+| greedy text (`prompts/prose-rdna-boosts.txt`, `-n 16 --seed 42 --temp 0`, no `-lv`) | `90 chars sha=705847fd24a5` | `97 chars sha=01bd36d716b0` | moved near-tie (see correction below) |
 
 Further investigations (all 2026-12-29, r690 build `62296b893`):
 
@@ -99,22 +103,53 @@ Further investigations (all 2026-12-29, r690 build `62296b893`):
   <Qwen4 GSQ-RCO-IQ3_S> --kv q8_0 --ctx 8192 --chunks 10 --pin ROCBLAS_USE_HIPBLASLT=0 --ab
   "GGML_CUDA_QSA3=0" --candidate-env "GGML_CUDA_QSA3=1" --allow-control-pass`: candidate **0.013602 mean KLD /
   94.786 % same-top-p** vs same-kernel control **0.015607 / 94.449 %** (base PPL 5.8650, control PPL 5.8730);
-  candidate no worse than the control on both metrics (§46 calibration, same relation as the existing r456
-  QSA3 row on RDNA4).  Logs: `results/qwen4-gsq-fingon-qsa3-kld*.log`.
-* **Op matrix** `test-backend-ops -o FLASH_ATTN_QSA` with `GGML_CUDA_QSA3=1` on gfx1100: **53/53 tests passed**
-  (packed F16/BF16/Q8_0 and mixed pair cases included).
+  candidate no worse than the control on both metrics (§46 calibration; over the absolute limits, so the
+  `--allow-control-pass` calibration is what passes it).  Re-run on the r691 tree `dc92f5d8` (build `a8e423a6d`)
+  with identical numbers: `results/r691-qsa-qsa3-kld-pass.log`.
+* **Correction — the greedy-text identity claim did not reproduce.**  On the r691 tree (gfx1100, q8_0 KV,
+  `prompts/prose-rdna-boosts.txt -n 16 --seed 42 --temp 0`, no `-lv`, fresh process) default QSA3-on reads
+  **97 chars `sha=01bd36d716b0`** (identical to explicit `GGML_CUDA_QSA3=1`), while `GGML_CUDA_QSA3=0` reads
+  **90 chars `sha=705847fd24a5`**; repeated fresh processes are identical.  The earlier `text-qsa3.log` reading
+  `705847fd24a5` was therefore not an enabled-QSA3 arm (probably an env/command slip).  A family switch over the
+  absolute limits can move a greedy near-tie; the KLD gate is the fidelity oracle.  Logs:
+  `results/r691-text-*.log`; the folded source comment no longer claims text identity.
+* **Why the flip occurs / can it be repaired?**  It is a genuine near-tie, not a mapping bug.  Chat-completion
+  logprobs (temperature 0, seed 42, q8_0 KV, `-b 2048 -ub 512`) show the divergence at token 13 after
+  `llama.cpp`: VEC `' RD'` -0.6670 vs `' patch'` -0.8079 (gap 0.141 nats), QSA3 `' patch'` -0.4857 vs `' RD'`
+  -1.0134; at token 15 VEC `'.'` -0.8862 vs `' for'` -0.8878 (gap 0.0016 nats).  VEC itself at `-ub 1024`
+  flips the text to another 89-char hash (`952b74ae6b7b`).  **Repair tested and refuted:** a hi/lo F16
+  probability split for the QSA3 PV WMMA (second WMMA on `p - f16(p)`) reduced op-level NMSE to the VEC floor
+  (f16 4.31e-8 -> 3.84e-9 vs VEC 3.82e-9; q8_0 7.96e-8 -> 4.15e-8 vs VEC 4.20e-8), proving F16 probability
+  rounding was QSA3's extra op error — but model greedy text (`97 chars 01bd36d716b0`) and wikitext KLD
+  (`0.013728 / 94.984 %` vs `0.013602 / 94.786 %`) barely moved.  The remaining difference is the WMMA score
+  reduction and sorted/16-key block online-softmax order, of the same order as VEC's own ubatch reordering;
+  bit-identity with VEC would mean abandoning the WMMA path and its +6.6..+9.9 % prefill win.  Logs:
+  `results/r691-qsa-flip-logprobs.txt`; refuted patch backed up as
+  `patches/2026-12-29-qsa3-hi-lo-prob-experiment.diff`.
+* **Op matrix** `test-backend-ops -o FLASH_ATTN_QSA` default on gfx1100 (r691 tree): **53/53 tests passed**
+  (packed F16/BF16/Q8_0 and mixed pair cases included); `results/r691-qsa-opmatrix-gfx1100.txt`.
+* **Multi-sequence purity** `gate-qsa-multiseq-purity.sh` on Qwen4 GSQ (gfx1100, q8_0, shapes 4x4 / 2x512 /
+  4x256 plus shared): **12 checks PASS, 0 HARD failures**; `results/r691-qsa-multiseq-purity.log`.
 * **GQA-12 coverage check on gfx1151** (`halo`, where QSA3 is already default ON): Qwen3.8 Flash-Next
   GSQ-IQ3_XXS pp4096 is **791.1 / 794.6 t/s** with QSA3 on vs **682.7 / 699.9 t/s** with `GGML_CUDA_QSA3=0`
   (**+14..16 %**).  Log: `results/flashnext-gsq-halo-qsa3.md`.
-* **Residual:** the old 2x RX 7900 XTX d64K arm cannot be re-measured on `fingon` (one served dGPU; the iGPU
-  is gfx1036 and not built into this library).  The single-GPU evidence is strong; a 2-device gfx1100 arm is
-  owed and noted.
+* **Residual / open questions:** the old 2x RX 7900 XTX d64K arm cannot be re-measured on `fingon` (one served
+  dGPU; the iGPU is gfx1036 and not built into this library), and a gfx1100 arm of Flash-Next itself is still
+  owed (70.62 GiB > 64 GiB host RAM).  The folded candidate's numeric register row used `class=exception`
+  naming the maintainer's 2026-12-29 default-on decision (the point is over absolute limits, §46 control
+  `0.015607 / 94.449 %`); the general QSA3 fidelity/numeric policy is to be revisited later.
 
-**Ready patch:** [`patches/2026-12-29-qsa3-rdna3-default.diff`](patches/2026-12-29-qsa3-rdna3-default.diff)
-removes the RDNA3_0 opt-in rejection and keeps `GGML_CUDA_QSA3=0` as the kill switch (and updates the policy
-comment).  **It is not yet folded into the delivery patch set** — that is the first action of the next session
-(fold into block `0012`, add the `numeric-defaults.tsv` family-switch row, update `DIAGNOSTIC.md`/`ENVIRONMENT.md`
-and run the release flow/gates).  The full campaign QA findings are in `WORKLOG.md` 261229.015.
+**Folded local delivery candidate (NOT published):** the source diff
+[`patches/2026-12-29-qsa3-rdna3-default.diff`](patches/2026-12-29-qsa3-rdna3-default.diff) was corrected and
+folded into block `0012` via `scripts/fold-into-blocks.py` on top of the published r691 release
+(`1359f80812c4031c73dd35a1143ca085b7c787fe`, tip `e1581863d`), preserving r691's seqpar blocks `0016`/`0019`.
+The local candidate tree is `78a5a0f94daa4931600115e300bbd6ac5aed4fea` (derived tip `36f57a32e`, draft revision
+`v20-96585a55b-r692`), on local branch `rdna4-to-rdna3` only.  **Do not publish/tag/push/fork-refresh/container
+without the maintainer's explicit approval.**  Candidate snapshots are backed up here as
+`patches/2026-12-29-qsa3-rdna3-default-folded.diff`,
+`patches/2026-12-29-qsa3-rdna3-folded-block-0012.patch` and
+`patches/2026-12-29-qsa3-rdna3-folded-release.json` (the `r691-*` result logs record the QSA3 tests on the
+r690+QSA3 candidate; re-run after a fresh build of the r691-based candidate).
 
 ### S2 — one-line Q8_0-key WMMA4 lightning-indexer port on gfx11 is flat on Qwen4 (not promoted)
 
@@ -171,7 +206,7 @@ The GQA-12 / 512-expert qwen4exp pack is the natural second target for both the 
 | id | item | models | status |
 |---|---|---|---|
 | `I0` | baseline/census harness for the model packs on both RDNA3 boxes | all | seed baselines done for Qwen4, NemoChonk (2 packs), Glimmer; Flash-Next on halo only (gfx1100 arm owed) |
-| `I1` | **QSA3 default ON for RDNA3_0** (`fattn-qsa3.cu:801`) | Qwen4 all quants, Flash-Next (GQA-12) | **validated on gfx1100/gfx1151; patch ready**; delivery fold + numeric row + 2-device gfx1100 residual owed (first next-session action) |
+| `I1` | **QSA3 default ON for RDNA3_0** (`fattn-qsa3.cu:801`) | Qwen4 all quants, Flash-Next (GQA-12) | **folded into block `0012` on local branch `rdna4-to-rdna3` (candidate `r692`, based on published r691; NOT published)**; gates/op-matrix/multiseq PASS; 2-device gfx1100 + gfx1100 Flash-Next arms owed |
 | `I2` | Qwen4/Flash-Next QSA/indexer parity: decode crossover, fused-indexer policy, Q8_0-key WMMA4 (Qwen4 flat; Flash-Next/NemoChonk owed), `indexer_relu_sum` fusion (`indexer-score.cu:884`, RDNA3_5 only) | Qwen4, Flash-Next | open (Q8 pilot refuted on Qwen4) |
 | `I3` | **exact routed-expert INT8-WMMA IQ / Q2_0 / k-quant kernels for gfx11** (`mmq-moe-kq-f16.cu`, `mmq-moe-kq.cu`) | all MoE packs (Flash-Next Q2_0/IQ*, Qwen4 GSQ/Q4_K_XL, NemoChonk GSQ) | **highest-value open port**; coverage table in `ITEMS.md` |
 | `I4` | NemoChonk/Qwen4/Flash-Next RDNA4-only exact fusions → RDNA3 (GDN front/tail/conv+front/store, FFN-act q8_1/xsplit/up-act, HC read/write norm, mmvq decode folds, router+shexp co-launch, MMB MXFP4 tail tiling) | both families + Flash-Next (BF16 HC) | inventory done; per-group A/B owed; includes `RDNA3_0 \|\| RDNA4` gates that exclude gfx1151 |

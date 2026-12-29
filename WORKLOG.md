@@ -15,6 +15,39 @@ index below.  That is the whole roll-over: one move, one row.
 
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
+## 261229.019 (r692, wip) -- rdna4-to-rdna3 I1: `GGML_CUDA_QSA3` default ON for RDNA3_0 folded into block `0012` on top of the published r691 baseline; LOCAL CANDIDATE ONLY (not published)
+
+**Local delivery candidate on branch `rdna4-to-rdna3`.**  The r691 release (`v20-96585a55b-r691`, tree
+`1359f80812c4031c73dd35a1143ca085b7c787fe`, derived tip `e1581863d`) is the `seqpar-gather-overlap` promotion
+pushed from the other host.  Our QSA3 RDNA3_0 default-on change was rebased onto that release and folded into
+existing block `0012` with `scripts/fold-into-blocks.py` (no block added/renumbered/retired, no `TODO`, no new
+env/option; seqpar's `0016`/`0019` changes preserved).  Candidate `patches/`, `rdna-boosts-all.patch` and
+`release.json` are regenerated as `v20-96585a55b-r692` (tree
+`78a5a0f94daa4931600115e300bbd6ac5aed4fea`, derived tip `36f57a32e`) on a **local branch only**.  The earlier
+unauthorised r691 candidate commit/tag/push/fork/container attempt was reverted; origin main/tag and fork remain
+the other host's r691 release.  **Do not publish this branch or tag/push/fork/refresh containers until the
+campaign is complete and the maintainer explicitly approves.**
+
+**What changed.**  `ggml/src/ggml-cuda/fattn-qsa3.cu` drops the `RDNA3_0 && qsa3_env != 1` rejection, so
+`GGML_CUDA_QSA3` is default ON for gfx1100 like RDNA3_5/RDNA4; `=0` remains the kill switch (non-zero no-op).
+Docs/register updated on the branch: `patches/README.md` 261229.019 amendment + block-0012 note, `DIAGNOSTIC.md`
+§8, `ENVIRONMENT.md` §8, `INVARIANTS.md` r692, `scripts/numeric-defaults.tsv` row `r692-qsa3-rdna3`
+(`class=exception` per the maintainer's 2026-12-29 decision: default ON to match the other arches, general QSA3
+fidelity/numeric policy revisit later), `wip/rdna4-to-rdna3/` docs + backups, `wip/CAMPAIGNS.md`.
+
+**Evidence (unchanged from the validated gfx1100 campaign work).**  Prefill +6.6 / +9.9 / +8.9 / +8.0 % at
+pp4K/16K/32K/64K; pp512 and tg128 flat.  Prefill-logit family-switch point candidate **0.013602 / 94.786 %** vs
+same-kernel `-ub 256` control **0.015607 / 94.449 %** (base PPL 5.8650, control 5.8730), over absolute limits,
+PASS under §46 `--allow-control-pass`.  Greedy text moves on a near-tie (`97 chars 01bd36d716b0` default/on vs
+`90 chars 705847fd24a5` `=0`; chat logprobs token-13 gap 0.141 nats; VEC `-ub 1024` flips too
+`952b74ae6b7b`); a hi/lo F16-probability repair matched VEC op NMSE but did not move text/KLD and is refuted.
+Op matrix default **53/53** (`=0` 37/37); `gate-qsa-multiseq-purity.sh` 12 checks PASS/0 HARD; gfx1151
+Flash-Next GQA-12 pp4096 +14..16 %.  `scripts/validate-set.sh` PASS on candidate tree `78a5a0f9` (87-row
+numeric register).  Residuals owed: 2-device gfx1100 d64K arm, gfx1100 Flash-Next arm.
+
+**Next session.**  Continue the remaining campaign items (I3/I8/I4/I5/I6/I9/I2/I7) on local branch
+`rdna4-to-rdna3`; do not publish or release until the campaign is complete and approved.
+
 ## 261229.018 (r691) -- release actions: `v20-96585a55b-r691` rebased onto `origin/main`, tagged/pushed, fork `rdna-boosts` refreshed and pushed; container publish owed
 
 **Rebase (tag conflict with another machine).**  Another machine's conflicting r691 attempt was backed out, but

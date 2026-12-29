@@ -1,0 +1,94 @@
+# Experimental (REFUTED) hi/lo F16-probability precision test for QSA3 PV, against r690 fattn-qsa3.cu.
+# Not a delivery/campaign candidate: op NMSE matched VEC and greedy text + wikitext KLD did not move.
+# Applied only in scratch in the r691 investigation, reverted; see WORKLOG.md 261229.016 / INVARIANTS r691.
+--- a/ggml/src/ggml-cuda/fattn-qsa3.cu
++++ b/ggml/src/ggml-cuda/fattn-qsa3.cu
+@@ -508,6 +508,7 @@
+     const int g = blockIdx.x, kvh = blockIdx.y;
+     __shared__ float4 part[NTILES][8][64];
+     __shared__ uint4  ptile[NTILES][32];
++    __shared__ uint4  ptile_lo[NTILES][32];
+     __shared__ float  alpha_s[NROWS];
+     __shared__ float  l_s[NROWS];
+ 
+@@ -666,30 +667,41 @@
+             ls += __shfl_xor(ls, 16);
+             l = l * alpha + ls;
+             m = mnew;
+-            uint16_t ph[16];
++            uint16_t ph[16], phlo[16];
++            float plo[8];
++#pragma unroll
++            for (int e = 0; e < 8; ++e) { plo[e] = p[e] - qsa3_h2f(qsa3_f2h(p[e])); }
+ #if defined(RDNA4)
+             // the lane's p[e] is the probability of key 8*hi + e; ph must hold keys 0..15 in order
+-            float po[8];
++            float po[8], polo[8];
+ #pragma unroll
+-            for (int e = 0; e < 8; ++e) { po[e] = __shfl_xor(p[e], 16); }
++            for (int e = 0; e < 8; ++e) { po[e] = __shfl_xor(p[e], 16); polo[e] = __shfl_xor(plo[e], 16); }
+ #pragma unroll
+             for (int e = 0; e < 8; ++e) {
+-                ph[e]   = qsa3_f2h(hi ? po[e] : p[e]);
+-                ph[8+e] = qsa3_f2h(hi ? p[e] : po[e]);
++                ph[e]     = qsa3_f2h(hi ? po[e] : p[e]);
++                ph[8+e]   = qsa3_f2h(hi ? p[e] : po[e]);
++                phlo[e]   = qsa3_f2h(hi ? polo[e] : plo[e]);
++                phlo[8+e] = qsa3_f2h(hi ? plo[e] : polo[e]);
+             }
+ #else
+-            uint32_t pp[4], po[4];
++            uint32_t pp[4], po[4], ppl[4], pol[4];
+ #pragma unroll
+             for (int e2 = 0; e2 < 4; ++e2) {
+-                pp[e2] = (uint32_t) qsa3_f2h(p[2*e2]) | ((uint32_t) qsa3_f2h(p[2*e2+1]) << 16);
+-                po[e2] = (uint32_t) __shfl_xor((int) pp[e2], 16);
++                pp[e2]  = (uint32_t) qsa3_f2h(p[2*e2]) | ((uint32_t) qsa3_f2h(p[2*e2+1]) << 16);
++                ppl[e2] = (uint32_t) qsa3_f2h(plo[2*e2]) | ((uint32_t) qsa3_f2h(plo[2*e2+1]) << 16);
++                po[e2]  = (uint32_t) __shfl_xor((int) pp[e2], 16);
++                pol[e2] = (uint32_t) __shfl_xor((int) ppl[e2], 16);
+             }
+ #pragma unroll
+             for (int e = 0; e < 8; ++e) {
+                 const uint16_t mine  = (e & 1) ? (uint16_t) (pp[e>>1] >> 16) : (uint16_t) (pp[e>>1] & 0xffffu);
+                 const uint16_t other = (e & 1) ? (uint16_t) (po[e>>1] >> 16) : (uint16_t) (po[e>>1] & 0xffffu);
++                const uint16_t minel  = (e & 1) ? (uint16_t) (ppl[e>>1] >> 16) : (uint16_t) (ppl[e>>1] & 0xffffu);
++                const uint16_t otherl = (e & 1) ? (uint16_t) (pol[e>>1] >> 16) : (uint16_t) (pol[e>>1] & 0xffffu);
+                 ph[2*e]   = hi ? other : mine;
+                 ph[2*e+1] = hi ? mine  : other;
++                phlo[2*e]   = hi ? otherl : minel;
++                phlo[2*e+1] = hi ? minel  : otherl;
+             }
+ #endif
+             if (hi == 0) {
+@@ -697,6 +709,10 @@
+                                              (uint32_t) ph[4] | ((uint32_t) ph[5] << 16), (uint32_t) ph[6] | ((uint32_t) ph[7] << 16));
+                 ptile[w][r*2+1] = make_uint4((uint32_t) ph[8] | ((uint32_t) ph[9] << 16), (uint32_t) ph[10] | ((uint32_t) ph[11] << 16),
+                                              (uint32_t) ph[12] | ((uint32_t) ph[13] << 16), (uint32_t) ph[14] | ((uint32_t) ph[15] << 16));
++                ptile_lo[w][r*2+0] = make_uint4((uint32_t) phlo[0] | ((uint32_t) phlo[1] << 16), (uint32_t) phlo[2] | ((uint32_t) phlo[3] << 16),
++                                                (uint32_t) phlo[4] | ((uint32_t) phlo[5] << 16), (uint32_t) phlo[6] | ((uint32_t) phlo[7] << 16));
++                ptile_lo[w][r*2+1] = make_uint4((uint32_t) phlo[8] | ((uint32_t) phlo[9] << 16), (uint32_t) phlo[10] | ((uint32_t) phlo[11] << 16),
++                                                (uint32_t) phlo[12] | ((uint32_t) phlo[13] << 16), (uint32_t) phlo[14] | ((uint32_t) phlo[15] << 16));
+                 alpha_s[own_row] = alpha;
+             }
+         }
+@@ -720,12 +736,18 @@
+         for (int i = 0; i < NTILES; ++i) {
+ #if defined(RDNA4)
+             const uint2 * prow = reinterpret_cast<const uint2 *>(&ptile[i][r*2]);
++            const uint2 * prowl = reinterpret_cast<const uint2 *>(&ptile_lo[i][r*2]);
+             const qsa3_frag_t pf = __builtin_bit_cast(qsa3_frag_t, (uint2[2]){prow[hi], prow[hi+2]});
++            const qsa3_frag_t pfl = __builtin_bit_cast(qsa3_frag_t, (uint2[2]){prowl[hi], prowl[hi+2]});
+ #else
+             const qsa3_frag_t pf = __builtin_bit_cast(qsa3_frag_t, (uint4[2]){ptile[i][r*2+0], ptile[i][r*2+1]});
++            const qsa3_frag_t pfl = __builtin_bit_cast(qsa3_frag_t, (uint4[2]){ptile_lo[i][r*2+0], ptile_lo[i][r*2+1]});
+ #endif
+ #pragma unroll
+-            for (int t = 0; t < 2; ++t) { O[i][t] = qsa3_wmma_f16(vf[t], pf, O[i][t]); }
++            for (int t = 0; t < 2; ++t) {
++                O[i][t] = qsa3_wmma_f16(vf[t], pf,  O[i][t]);
++                O[i][t] = qsa3_wmma_f16(vf[t], pfl, O[i][t]);
++            }
+         }
+         kf[0] = kfn[0]; kf[1] = kfn[1];
+         bb = nbb; m01 = nm01; m23 = nm23;

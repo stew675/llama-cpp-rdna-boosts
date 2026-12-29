@@ -53,6 +53,52 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261229.019 amendment (r692-local, `wip/rdna4-to-rdna3/` I1): `GGML_CUDA_QSA3` packed-block QSA prefill default ON for RDNA3_0 (`0012`)
+
+**What it carries.**  `ggml/src/ggml-cuda/fattn-qsa3.cu`'s `ggml_cuda_flash_attn_qsa3_supported()` drops the
+`GGML_CUDA_CC_IS_RDNA3_0(cc) && qsa3_env != 1` rejection, so the packed-block QSA prefill path is default ON on
+RDNA3_0 (gfx1100) as it already is on RDNA3_5 (gfx1151) and RDNA4 (gfx1201).  `GGML_CUDA_QSA3=0` remains the
+kill switch everywhere (a non-zero value is a no-op kept for older scripts), and qwen4exp's `qsa3_op_supported()`
+probe now lets the model build the natural F16 K/V packs by default on gfx1100.  The policy comment is updated.
+
+**Placement.**  Folded by `scripts/fold-into-blocks.py` onto the published r691 release tree
+(`1359f80812c4031c73dd35a1143ca085b7c787fe`, tip `e1581863d`) at existing block `0012` (its last old block
+touching `fattn-qsa3.cu`), preserving all old rung ownership and the r691 seqpar changes in `0016`/`0019`; no
+block added, renumbered or retired, no `TODO` item, no new env var or CLI option.  Local candidate tree
+`78a5a0f94daa4931600115e300bbd6ac5aed4fea`, derived tip `36f57a32e`, local draft revision
+`v20-96585a55b-r692` — **this is a local branch candidate only, NOT published** (r691 is the separate
+`seqpar-gather-overlap` release; campaign completion is still pending).
+
+**Evidence (gfx1100 `fingon`, ROCm 10.2, Qwen4-35B-A3B GSQ-RCO-IQ3_S, q8_0 KV, ub512, `ROCBLAS_USE_HIPBLASLT=0`).**
+Prefill `GGML_CUDA_QSA3=1` versus default-off on r690 tree `62296b893`: pp4096 3453.2 -> **3681.0 (+6.6 %)**,
+pp16384 3378.0 -> **3713.0 (+9.9 %)**, pp32768 3326.9 -> **3624.2 (+8.9 %)**, pp65536 3226.3 -> **3483.4
+(+8.0 %)**; pp512 and tg128 flat.  The prefill-logit `--family-switch` point (`--kv q8_0 --ctx 8192 --chunks 10`,
+`--ab "GGML_CUDA_QSA3=0"`, `--candidate-env "GGML_CUDA_QSA3=1"`, `--allow-control-pass`) reads candidate
+**0.013602 mean KLD / 94.786 % same-top-p** against a same-kernel `-ub 256` control of **0.015607 / 94.449 %**
+(base PPL 5.8650, control PPL 5.8730): over the absolute limits, no worse than the control on both metrics, so
+it passes only under the §46 calibration (`--allow-control-pass`).  **The greedy-text claim from the campaign
+handover did not reproduce**: on the candidate tree, q8_0 KV `prose-rdna-boosts.txt -n 16 --seed 42 --temp 0`
+reads default `97 chars sha=01bd36d716b0` (identical to explicit `GGML_CUDA_QSA3=1`) against
+`GGML_CUDA_QSA3=0` `90 chars sha=705847fd24a5`, repeated fresh-process; this is a genuine near-tie (chat
+logprobs: token 13 VEC `' RD'` -0.6670 vs `' patch'` -0.8079; token 15 VEC `'.'` -0.8862 vs `' for'` -0.8878;
+VEC at `-ub 1024` also flips to `952b74ae6b7b`).  A hi/lo F16-probability repair matched VEC op-level NMSE but
+did not move the greedy text or wikitext KLD and was refuted.  `test-backend-ops -o FLASH_ATTN_QSA` default on
+gfx1100 **53/53** (and `GGML_CUDA_QSA3=0` 37/37); `gate-qsa-multiseq-purity.sh` on Qwen4 GSQ (shapes
+4x4/2x512/4x256 plus shared, q8_0) **12 checks PASS, 0 HARD failures**; `check-shlib-symbols.sh` 16/16 and
+`check-gen-docs.sh` OK.  GQA-12 gfx1151 `halo` Flash-Next pp4096: QSA3 on 791.1/794.6 vs `=0` 682.7/699.9 t/s
+(+14..16 %, already the gfx1151 default).
+
+**Residuals.**  The old 2x RX 7900 XTX d64K loss cannot be re-measured on `fingon` (one served gfx1100 dGPU;
+iGPU gfx1036 not built in); the gfx1100 arm of Flash-Next is owed (70.62 GiB > 64 GiB host RAM).  Maintainer
+decision 2026-12-29: default ON for RDNA3_0 to match the existing RDNA4/RDNA3_5 enablement, general QSA3
+fidelity/numeric policy to be revisited later; the numeric register row is `class=exception` naming that
+decision.
+
+**Records.**  `DIAGNOSTIC.md` §8, `ENVIRONMENT.md` §8, `scripts/numeric-defaults.tsv` row `r692-qsa3-rdna3`,
+`INVARIANTS.md` r692, `WORKLOG.md` 261229.019, campaign backup/notes in
+[`../wip/rdna4-to-rdna3/`](../wip/rdna4-to-rdna3/README.md).  **Do not publish this candidate without the
+maintainer's explicit go-ahead after the campaign is complete.**
+
 ### 261229.017 amendment (r691, `archive/work/seqpar-gather-overlap/` promotion): exact 2-rank direct-write F32 seqpar gather + single-round gather scratch (3+ ranks) (`0016` + `0019`)
 
 **What it carries.**  Two bit-identical mechanisms in the sequence-parallel token-axis F32 gather:
@@ -6498,6 +6544,8 @@ GDN launch produces (`ggml_cuda_gdn_ng_arm` / `_skip`) and accepts the merged qk
 `DIAGNOSTIC.md` §49.
 
 ### `0012` — F5 · the model/loader/graph/context seams
+
+**r692 note (local candidate, not published).**  `GGML_CUDA_QSA3` packed-block QSA prefill is default ON for RDNA3_0 (gfx1100) as well as RDNA3_5/RDNA4 (`GGML_CUDA_QSA3=0` remains the kill switch); the predicate comment in `fattn-qsa3.cu` no longer claims greedy-text identity (the re-measurement moved a near-tie; the §46 family-switch KLD point is the oracle).  Folded on the r691 release tree; local candidate only.  Details and evidence: 261229.019 amendment above.
 
 **r656 NemoChonk prefill promotion.**  Carries the promoted NemoChonk switches/defaults (`LLAMA_NEMOCHONK_SPARSE_ATTN`, `LLAMA_NEMOCHONK_FILTERED_INDEXER`, `LLAMA_NEMOCHONK_STEP3`, `LLAMA_NEMOCHONK_DERIVED_MASK`), the derived causal kq visibility state (`cell_pos`/`tok_lo`/`tok_hi`) and its 2 % host compute-buffer margin, the prompt-pass STEP 3 staging fixes in the scheduler (`LLAMA_NEMOCHONK_STEP3_CENSUS`), and `GGML_SCHED_SPLIT_AFTER_DOWN` closing a prefill split after a routed host-weight down projection.  The sparse/filtered-indexer family is the `r656-nemochonk-sparse-attn` `family-switch`; the other rows are exact (`r656-nemochonk-step3-staging`, `-derived-kq-mask`, `-split-after-down`).  Details and evidence: 261226.024 amendment above.
 
