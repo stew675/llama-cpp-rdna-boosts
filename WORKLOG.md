@@ -15,6 +15,118 @@ index below.  That is the whole roll-over: one move, one row.
 
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
+## 261229.011 (r686, wip) -- new follow-up campaign `wip/q4kw-rdna4-general/`; Q4KW snapshot carried forward
+
+**Campaign setup only — nothing in delivery `patches/`.**  Created
+[`wip/q4kw-rdna4-general/`](wip/q4kw-rdna4-general/README.md) as the live follow-up campaign for the generic
+RDNA4 Q4_K Q4KW mechanism from `glimmer-30b-rdna4-opt` session 3; copied its cumulative snapshot
+(`patches/2026-12-29-q4kw-prefill-optin.patch`) and Glimmer quick harness into that campaign so the work
+survives the Glimmer archive.  Added its `wip/CAMPAIGNS.md` row.  Backlog recorded there: decode T=1..8 parity
+and multi-projection fusion (current plain tg128 -3.2 %), other dense Q4_K model measurements, fusion-guard/GLU
+variants, Q5_K/Q6_K/Q8_0/IQ4_NL and RDNA3/3.5 breadth, routed `MUL_MAT_ID` decision, repack/load/server
+robustness, decode-width KLD + promotion/credit/licensing/attribution gates.  No block, no default-on knob, no
+TODO handle.  Also noted in the Glimmer README.
+
+## 261229.010 (r686, wip) -- `glimmer-30b-rdna4-opt` session 3 (prefill): Q4KW WIP opt-in arm pp512 1438-1453→1753 t/s (+21 %), 4.8k prompt 1398→1650 t/s, quick total -11.5 %
+
+**Campaign only — default path unchanged.**  No delivery block, no `patches/` change, no TODO handle.  Work is
+in [`wip/glimmer-30b-rdna4-opt/`](wip/glimmer-30b-rdna4-opt/README.md); cumulative WIP snapshot
+**`patches/2026-12-29-q4kw-prefill-optin.patch`** (r686 + `0001` + `0002` + Q4KW) is opt-in **default OFF**
+(`GGML_CUDA_Q4KW=1`; A/B kills `GGML_CUDA_Q4KW_GLU=0`, `GGML_CUDA_Q4KW_CACHE=0`).  `~/llama.cpp` `rdna-boosts`
+@ `8ae973615` working diff = that cumulative snapshot; `build-rocm` rebuilt at that tree; default quick remains
+99.3 t/s.
+
+**What landed in the WIP patch.**  Port of ruuts' MIT `q4kw-rdna4.cuh` (their `0001` has the same `2xint2` hunk
+as our `0001`): lazy in-place Q4_K 16-row repack before graph capture, pure-INT32 Q8_G256 WMMA decode (T<=32)
+with per-graph activation cache, 128x128 FP16-WMMA cooperative prefill (T>32), fused gate+up+SwiGLU
+prefill/decode.  Only RDNA4 Q4_K weights (`ne0%256=0`, `ne1%16=0`, F32 src1/dst, contiguous, not token_embd /
+non-MUL_MAT) are repacked.  Guards added so stock fusions never read repacked layouts: dense pair
+(`mul_mat_q_pair`), few-row multi, row-concat, dual-output, `GLU->MMQ down`, and `unary(sigmoid)->MUL->matmul`
+Q8_1 (that last one skipped F32 output, the cause of the first garbage-output debugging round).  Cache resets
+per graph, persists only across consecutive repacked MUL_MATs (Q/K/V, gate/up), invalidated after any other
+node/fused group; cache on/off width-probe hash identical `4c05a2d148849102`.
+
+**Measured (1x R9700, f16 KV, idle, sequential).**  `llama-bench pp512` clean interleaved pair base
+1438.4/1453.3 ±1.3 -> Q4KW **1752.8/1753.2 ±1.2 t/s** (+20.6..21.9 %; earlier runs 1641 as box power moved,
+237 W at the final pair); `pp2048` 1409.6 ±11.0 -> **1702.8 ±15.7** (+20.8 %); `pp16` 478.5 -> 495.9 (+3.6 %);
+quick 4867-token prompt 3480-3510 ms / 1387-1398 t/s -> **2950-2997 ms / 1624-1650 t/s** (-15.2 % prompt time);
+quick default temp1.0 eval 1278-1286 ms / 98.75-99.33 t/s -> **1254-1274 ms / 99.70-101.25 t/s** (acceptance
+4.06 vs 4.23 because temp-1.0 drafting diverges); quick prompt+eval total ~4790 -> **~4212 ms (-11.5 %)**;
+plain `tg128` 37.31 -> 36.13 t/s (-3.2 %; before cache 34.96 / -6.3 %, cache recovered ~2.6 points).
+
+**Numeric / purity.**  `scripts/gate-prefill-logits.sh --family-switch --ab "GGML_CUDA_Q4KW=0"
+--candidate-env "GGML_CUDA_Q4KW=1"` on Glimmer Q4_K_XL (`--ctx 2048 --chunks 3 --ub 2048`): **PASS mean KLD
+0.000044 / same-top-p 99.609 %**, control same-kernel `-ub 256` 0.000340 / 99.251 % (base PPL 7.8166, control
+7.8221); GPU journal clean.  Same-seed greedy f16 text identical (`02b981f1f8ed`); `test-logits-width-probe`
+PASS worst maxdiff 0.  The KLD point exercises the FP16-WMMA prefill path; the Q8_G256 decode arithmetic still
+owes a decode-width numeric gate and the maintainer a promotion decision (numeric family switch).
+
+**Next.**  Tune Q4KW T=1..8 decode / add multi-projection QKV fusion to remove the ~3 % plain-tg regression;
+run decode-width KLD; then re-test q8_0 FA staging row-extent and draft-lattice D2H/sync from 261229.003.
+
+## 261229.009 (r686, wip) -- `glimmer-30b-rdna4-opt` session 2: RDNA4 `MMQ_FEW_MULTI` candidate (f16 quick 98.1→99.1-99.2 t/s), f16/q8 KV diagnosis, next leads
+
+**Campaign only — nothing in the delivery.**  No block, no `patches/` change, no TODO handle.  Work is in
+[`wip/glimmer-30b-rdna4-opt/`](wip/glimmer-30b-rdna4-opt/README.md); WIP patch backups in `patches/` are `0001`
+(previous session, unchanged) and new **`0002-mmq-few-multi-rdna4.patch`** (independent of `0001`, applies on
+r686).  `~/llama.cpp` `rdna-boosts` @ `8ae973615` working diff = `0001` + `0002`; `build-rocm` rebuilt at that
+tree.
+
+**Kept candidate (bit-identical).**  `0002`: extend `ggml_cuda_mul_mat_q_few_multi_supported()` from RDNA3_0-only
+to RDNA3_0 or RDNA4 (using `ggml_cuda_rdna_few_waves()`), so the existing `GGML_CUDA_MMQ_FEW_MULTI` shared launch
+fuses Glimmer's Q/K/V (`n=3`) and FFN gate/up (`n=2`) at 9..16 columns (census: `mmq_few_multi type=q4_K n=2/3
+ncols=16/13/10`; a 4th matrix is not reached because `wqkv_gate` is non-adjacent after attention).  Reporter quick
+(f16 KV, temp 1.0, idle 1x R9700): default `p_cum=0.3` multi off 1294.45 ms / 98.11 t/s -> on **1281.63 ms /
+99.09 t/s** (repeat 1279.75 / **99.24**), acceptance unchanged (4.23, 97/175); fixed-width `p_cum=0`: off
+1313.48/1315.94 (96.69/96.51) -> on **1288.52/1289.81 (98.56/98.46)**; q8_0 fixed-width 89.56 -> **90.43**
+(default 88.01 -> 88.31).  Same-seed greedy f16 text identical on/off (`02b981f1f8ed`), width probe PASS; pp9/16/512
+multi off->on 284.28/484.60/1451.49 -> 288.25/490.58/1452.56 t/s (no regression; the old gfx1201 multi trial quoted
+in `INVARIANTS.md` did not reproduce with the current wide kernel).  `max_waves=12` regressed fixed-width f16
+(1293.7/1296.1 vs 1288.5/1289.8 ms) and was reverted to 9.
+
+**Findings.**  (a) Fused gate+up+SwiGLU for few-row WMMA is low-value: the GLU kernel is only ~1.6 ms (+ ~1.6 ms
+q8_1 form) in the 585 ms n=64 generation kernel window (~0.5 %).  (b) Lead 2 correction: the
+`fattn_stage_try_get` false warning is logged on the first capturing call even when the arena already fits (arena
+16 MiB vs ~9 MiB per-layer request), and q8_0 actually runs its staging conversion (1606 `dequantize_block_q8_0_f16`
+calls for 803 FA ops); `GGML_CUDA_GRAPH_MAX_TOKENS=8` did not help q8 (88.68 vs 88.64 t/s).  The q8 cost is
+per-step conversion over full `n_ctx` + FWHT writes, not a missing arena.  (c) f16 KV's +11 % temp-1.0 quick win
+is partly greedy-draft workload divergence (175 vs 192 draft tokens); fixed-width `p_cum=0` still +7.8 % (1317 vs
+1419 ms), plain tg128 only +1.5 % (37.28 vs 36.74 t/s).  (d) `TEMP=0` exported to the child breaks ROCm
+(`hipStreamCreateWithFlags` OOM); `scripts/quick.sh` now passes `env -u TEMP` to the child.  (e) Gap trace: ~4 ms
+one-time first capture, ~1.1 ms/step draft-lattice D2H boundary before `ain_batch`, ~0.3 ms/step softcap boundary;
+the many ~4 us gaps are profiler/dispatch overhead.
+
+**Not implemented / next.**  Cloned the MIT `ruuts/muse-glimmer-1.5-r9700` reference (their `0001` has the same
+`2xint2` hunk as our `0001`, plus Q4KW in-place repack + coalesced INT32-WMMA decode/prefill, custom FA, norm
+Q8_G256 producer, top-k).  Next: port Q4KW repack + decode as a gated WIP numeric arm (target 520-567 GB/s);
+narrow q8_0 FA staging conversion to attended rows (SWA 2048 / active `n_kv`) to close the q8 gap without VRAM;
+profile the draft-lattice D2H/sync; then their FP16-WMMA prefill (pp512 1452 -> ~1800 target).
+
+## 261229.008 (r686, wip) -- `glimmer-30b-rdna4-opt` session 1: f16 KV +11 % on Glimmer+DFlash2, bit-identical mmq-few Q4_K 2xint2 + q8_1 cache candidate
+
+**Campaign only — nothing in the delivery.**  No block, no `patches/` change, no TODO handle.  Work is in
+[`wip/glimmer-30b-rdna4-opt/`](wip/glimmer-30b-rdna4-opt/README.md) with WIP patch backups in `patches/`.
+
+**Measured on r686 (`~/llama.cpp` `rdna-boosts` @ `8ae973615`, 1x R9700, gfx1201, idle box).**  Reporter quick
+arm (`scripts/quick.sh`, 4867-token prose, n=128, `--spec-draft-n-max 15`): q8_0 KV **87.8 t/s**, f16 KV
+**97.6 t/s** (+11 %, draft 262→207 ms; the q8_0 run hits the staged-FA-in-capture warning and reads K/V natively).
+`llama-bench pp512` 1451-1453 t/s (J cap 64/96/112/128 = 1378/1268/1302/1453 → 128 best); plain tg128 36.8-37.2
+t/s.  Metric profile: target verify dense Q4_K GEMMs ≈73 % of generation kernels at ~450-460 GB/s effective
+(peak ~604), draft+FA+norms ≈25 %, ~2-3 ms/step host gap.  `p_cum=0` / `n_max 7` / `n_max 3` all lost to the
+default (`94.3 / 85.8 / 81.6` t/s).
+
+**Candidate patch (bit-identical).**  `patches/0001-mmq-few-q4k-2xint2-q8-cache.patch`: RDNA4 Q4_K `2xint2`
+half-warp loader in `mmq_few_wmma_vec_dot_q45_K` + reuse the context's existing `q8_1_cache` (layout tag 2) for
+few-row WMMA `src1_q`; reporter quick f16 97.63→**98.66 t/s** (q8_0 88.48), acceptance counts unchanged,
+`test-logits-width-probe` PASS worst maxdiff 0.  `~/llama.cpp` `build-rocm` is built at this tree (working diff
+is that patch only).  Experimental snapshot (few-WMMA 3..8 + RDNA4 Q4_K VDR4 default + pure-greedy backend
+sampling) saved as `patches/2026-12-29-experimental-few3wide-vdr4-sampling.patch`: changes text / breaks W=1..2
+width purity; NWARPS 8/16 regressed (98.5→92.1 t/s) and `-bs` was slower (1295 vs 1274 ms) — all rejected/parked
+with numbers.
+
+**Next leads.**  Adapt ruuts' MIT RDNA4 Q4_K Q4KW INT32-WMMA decode + MALL FP16-WMMA prefill kernel suite
+(520-567 GB/s target, 1588-1798 t/s pp512) as a gated numeric arm; extend `MMQ_FEW_MULTI` to RDNA4 + 4 matrices
+and fuse gate+up+SwiGLU; pre-grow the FA staging arena so q8_0 matches f16; profile the ~2-3 ms/step host gap.
 ## 261229.007 (r689) -- release actions: `v20-96585a55b-r689` tagged/pushed, fork `rdna-boosts` refreshed; container publish owed
 
 **Release state.**  Integration commit `d13287ca445af5ac942b35d8905a0b388d9ba28d` on `main` tagged annotated
