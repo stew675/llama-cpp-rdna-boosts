@@ -60,10 +60,10 @@
 set -uo pipefail
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LLAMA_CLI="${LLAMA_CLI:-$HOME/llama.cpp/build-rocm/bin/llama-cli}"
-MODEL="${MODEL:-/llm/models/NemoChonk/Nano-95B-A7B-Preview/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf}"
+MODEL="${MODEL:-/llm/models/NemoChonk/Nano-95B-A7B-Preview/Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf}"
 PROMPT_SHORT="${PROMPT_SHORT:-Write three short sentences about the ocean.}"
-PROMPT_8K="${PROMPT_8K:-$REPO_DIR/wip/nemochonk-followup/prompts/prompt-8192.txt}"
-PROMPT_131K="${PROMPT_131K:-$REPO_DIR/wip/nemochonk-followup/prompts/prompt-131072.txt}"
+PROMPT_8K="${PROMPT_8K:-$REPO_DIR/archive/work/nemochonk-followup/prompts/prompt-8192.txt}"
+PROMPT_131K="${PROMPT_131K:-$REPO_DIR/archive/work/nemochonk-followup/prompts/prompt-131072.txt}"
 GPU="${GPU:-0}"
 TIMEOUT="${TIMEOUT:-900}"
 FAULTS=1

@@ -1,8 +1,17 @@
 # HANDOVER — NemoChonk STEP 6 leftovers + STEP 7 (start here)
 
+> **ARCHIVED (2026-12-28, r686): this campaign is CLOSED and preserved as the record.**  The seven W2 WIP
+> candidates were squashed and promoted into existing blocks `0007`/`0011`/`0012`/`0016` in
+> `v20-96585a55b-r686` (tree `018ea339f5ad3ca5cbe64a345e356daf2dcb45a5`, derived tip `8ae973615`); the directory
+> moved whole from `wip/nemochonk-followup/` to `archive/work/nemochonk-followup/` (no stub).  See
+> [`RESOLUTION.md`](RESOLUTION.md) for what shipped, gates, measurements and open limitations; the WIP backup
+> patches under `patches/` are the historical r684-based handover state (the promotion fold also fixed two census
+> dedup flags, see RESOLUTION).
+>
+
 You are continuing the **remaining NemoChonk** work for `llama-cpp-rdna-boosts` on `gfx1201` (RDNA4).  This is
 a fresh campaign opened 2026-12-27; its predecessor is closed and archived at
-[`archive/work/nemochonk-prefill/`](../../archive/work/nemochonk-prefill/README.md) (read its `RESOLUTION.md`
+[`archive/work/nemochonk-prefill/`](../nemochonk-prefill/README.md) (read its `RESOLUTION.md`
 and `MEASUREMENTS.md` §§21-§33 for the evidence behind everything below).  Do not use or reference any external
 engine source code; this is an independent implementation on the llama.cpp delivery tree.
 

@@ -1,8 +1,17 @@
 # NemoChonk STEP 6 leftovers + STEP 7 campaign
 
-**Status: OPEN (opened 2026-12-27; re-baselined on r684 2026-12-28).**  This campaign carries the **remaining** NemoChonk work from the closed
-prefill/decode campaign archived at [`archive/work/nemochonk-prefill/`](../../archive/work/nemochonk-prefill/README.md)
-(see its [`RESOLUTION.md`](../../archive/work/nemochonk-prefill/RESOLUTION.md)).  Nothing is in `patches/` from
+> **ARCHIVED (2026-12-28, r686): this campaign is CLOSED and preserved as the record.**  The seven W2 WIP
+> candidates were squashed and promoted into existing blocks `0007`/`0011`/`0012`/`0016` in
+> `v20-96585a55b-r686` (tree `018ea339f5ad3ca5cbe64a345e356daf2dcb45a5`, derived tip `8ae973615`); the directory
+> moved whole from `wip/nemochonk-followup/` to `archive/work/nemochonk-followup/` (no stub).  See
+> [`RESOLUTION.md`](RESOLUTION.md) for what shipped, gates, measurements and open limitations; the WIP backup
+> patches under `patches/` are the historical r684-based handover state (the promotion fold also fixed two census
+> dedup flags, see RESOLUTION).
+>
+
+**Status: ARCHIVED (2026-12-28, r686); was OPEN (opened 2026-12-27; re-baselined on r684 2026-12-28).**  This campaign carries the **remaining** NemoChonk work from the closed
+prefill/decode campaign archived at [`archive/work/nemochonk-prefill/`](../nemochonk-prefill/README.md)
+(see its [`RESOLUTION.md`](../nemochonk-prefill/RESOLUTION.md)).  Nothing is in `patches/` from
 this campaign yet and no `TODO.md` handle is taken.
 
 **What is already in the delivery (do not redo it).**  The delivery tree (`origin/main`, release

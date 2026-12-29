@@ -3296,3 +3296,36 @@ that reaches the BF16 code.
 greedy text across the kill switches) and the re-measured opt-in row `r675-act-type-bf16` (BF16 candidate
 **0.000866 / 98.833 %**, default F32 canonical **0.000000 / 100.000 %**); `INVARIANTS.md` r685,
 `GREEDY-PURITY.md` §141, `WORKLOG.md` 261228.031/032.
+
+## 77. The r686 NemoChonk post-r685 prefill micro-optimisations (blocks `0007`/`0011`/`0012`/`0016`, r686) — default-on kill switches and diagnostics
+
+The `archive/work/nemochonk-followup/` W2 candidates folded into existing layer blocks.  Each beneficial mechanism is **ON
+when unset / non-zero**; `0` (or the documented value) restores the pre-r686 path; none is needed to run the
+delivery.  All are exact (`r686-nemochonk-*` rows in `scripts/numeric-defaults.tsv`; `INVARIANTS.md` r686;
+`GREEDY-PURITY.md` §142).
+
+| variable | default | class | what it does |
+|---|---|---|---|
+| `GGML_CUDA_TOP_K_FILTER_COALESCED` | unset / `1` = on | **kill-switch** | `0` restores the pre-r686 strided-neighbour pair sample in `top_k_filter_sample` (block `0007`, `top-k.cu`).  The default loads whole `warp_size`-wide contiguous sample blocks spread across the row (one coalesced read per block) and widens the sample-rank margin to the correlated-block variance (`corr=4x` vs `2x`); the sample only picks the threshold and `top_k_filter_select` still returns the exact set (a bad sample falls back to the radix selector).  Census under `GGML_CUDA_TOP_K_FILTER_CENSUS=1`. |
+| `GGML_CUDA_TOP_K_FILTER_BLOCKS` | `8` | **tuning / kill-value** | `=64` restores the pre-r686 64-block-per-row gather grid; the default gathers 8 blocks per row (fewer, longer blocks; `block_cols` scales accordingly).  Any value other than 64 leaves the default 8-block grid (only the two values are read).  Census prints `blocks=`. |
+| `GGML_CUDA_TOP_K_FILTER_GATHER_VEC` | unset / `1` = on | **kill-switch** | `0` restores the scalar gather loop.  The default uses the aligned `float4` path in `top_k_filter_gather` when `ncols % 4 == 0` and `src` is 16-byte aligned (`__restrict__`): one 16-byte coalesced load and one `atomicAdd` per 128 keys instead of 32; the same candidate set/order only within the candidate buffer (the exact select sorts by key).  Census prints `gather_vec=`. |
+| `LLAMA_NEMOCHONK_INDEXER_CONCAT_TREE` | unset / `1` = on | **kill-switch** | `0` restores the pre-r686 left-to-right `ggml_concat` chain of the dense-parts indexer index lists (block `0012`, `src/models/nemochonk.cpp`).  The default concatenates the per-part `ggml_top_k` lists as a balanced pairwise tree (same tensors, same order, 4x final list volume at a power-of-two part count instead of 8.4x at 16 parts); `indices` values are unchanged.  With `LLAMA_NC_TP_CENSUS=1` and `n_parts > 1` the census prints `NemoChonk indexer concat: tree=<0|1> parts=<N>` per changed shape. |
+| `GGML_CUDA_CONCAT_CONT_VEC` | unset / `1` = on | **kill-switch** | `0` restores the pre-r686 scalar `concat_cont` kernel (block `0007`, `concat.cu`).  The default takes 16-byte `uint4` fast paths for contiguous 4-byte-element concat at dim 0 and dim 1 (alignment/shape guarded, scalar fallback otherwise) for the I32 index lists and F32 GDN q/k/v projections; the copies are bit-identical.  Census under `GGML_CUDA_CONCAT_CONT_CENSUS=1`. |
+| `GGML_CUDA_HC_NORM_BF16_ELIDE_F32` | unset / `1` = on | **kill-switch** | `0` restores the unconditional F32 store in `nmx_hc_read_norm_prefill_f32` (block `0012`, `norm.cu`).  The default skips the F32 MUL-output store when the BF16 producer copy was written and every consumer of the MUL is a `MUL_MAT` served by the cuBLAS/rocBLAS BF16 `bf16_src1_cache` (`ggml_cuda_mul_mat_uses_bf16_src1_cache`); any other reader (or an output flag, or the MMB BF16 dense path that serves the GEMM under `ROCBLAS_USE_HIPBLASLT=0`) keeps the F32 store.  The BF16 copy is the same `norm_f2bf(v)` RNE rounding of the same value.  Census `NEMOCHONK_STEP6_PREFILL_NORM ... elide_f32=<N>` under `LLAMA_NEMOCHONK_STEP6_CENSUS=1`. |
+| `GGML_CUDA_FFN_ACT_BF16_PRODUCER` | unset / `1` = on | **kill-switch (extended)** | Already the r656 kill switch for the `ffn_act_f32` BF16 producer copy (block `0016`); r686 extends it to gate the `ffn_act_f32_kernel` F32-store elision when the BF16 producer copy is written and the matmul is the only reader (`write_dst=false`), so `=0` restores the pre-r686 F32 store as well.  Census `NEMOCHONK_STEP6 ffn_act_bf16_elide_f32 k=<n>` under `LLAMA_NEMOCHONK_STEP6_CENSUS=1`. |
+
+Diagnostics and censuses (never needed to run the delivery; `-lv 4` INFO):
+
+| variable | default | class | what it does |
+|---|---|---|---|
+| `GGML_CUDA_TOP_K_FILTER_CENSUS` | unset | census | Presence/`1` prints once per process `top_k_filter sample: coalesced=<0\|1> samples=4096 cap=8192 blocks=<8\|64> gather_vec=<0\|1>` (the top-k filter knobs; prints only when the filtered selection runs). |
+| `GGML_CUDA_CONCAT_CONT_CENSUS` | unset | census | Presence/`1` prints once per shape/dim `concat_cont vec: dim=0 elem=4` / `dim=1 elem=4` when the new vector path runs (absent under `GGML_CUDA_CONCAT_CONT_VEC=0`). |
+| `LLAMA_NC_TP_CENSUS` | unset | census | Extended r686: in addition to the r684 tensor-split/indexer lines, prints `NemoChonk indexer concat: tree=<0\|1> parts=<N>` once per changed `(tokens, parts, tree)` shape when `n_parts > 1`. |
+| `LLAMA_NEMOCHONK_STEP6_CENSUS` | unset | census | Extended r686: `NEMOCHONK_STEP6_PREFILL_NORM dev=<d> write_read_norm=<n> read_norm=<n> bf16_writes=<n> elide_f32=<n>` and `NEMOCHONK_STEP6 ffn_act_bf16_elide_f32 k=<n>`.  The elision counters only become non-zero with hipBLASLt on (under `ROCBLAS_USE_HIPBLASLT=0` the r685 MMB BF16 dense path serves the BF16 dense GEMMs, so the helper declines and `elide_f32=0`); the unfused F32 path is unchanged. |
+
+**Numeric policy.**  `scripts/numeric-defaults.tsv` carries `r686-nemochonk-topk-filter-tuning` (`exact`, ctx
+16384 q8_0 vs the three top-k switches off, base PPL 3.6965, 0.000000 / 100.000 %; plus the r684 top-k row vs
+`GGML_CUDA_TOP_K_FILTER=0`, 0.000000 / 100.000 %) and `r686-nemochonk-concat-hc-ffn-elide` (`exact`, all seven W2
+switches off at the same point, base PPL 3.6965, 0.000000 / 100.000 %).  Evidence:
+`archive/work/nemochonk-followup/MEASUREMENTS.md` §9, `archive/work/nemochonk-followup/RESOLUTION.md`,
+`INVARIANTS.md` r686, `GREEDY-PURITY.md` §142, `WORKLOG.md` 261228.035.

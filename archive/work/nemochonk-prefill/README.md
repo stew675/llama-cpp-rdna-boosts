@@ -9,7 +9,7 @@ the decode/FP4 leads are in `FP4-LEADS.md`.
 > decode promotion in `v20-9c6a37dab-r667` (2026-12-27: covering host-pool partial repair, decode-width fused
 > lightning indexer, `kv_rows` sparse decode attention).  The remaining work (STEP 6 leftovers, STEP 7, unmeasured
 > FP4/decode leads L2-L6, r667 deep-context MTP follow-up) moved to the NEW campaign
-> [`wip/nemochonk-followup/`](../../../wip/nemochonk-followup/README.md).  See [`RESOLUTION.md`](RESOLUTION.md).
+> [`../nemochonk-followup/`](../nemochonk-followup/README.md).  See [`RESOLUTION.md`](RESOLUTION.md).
 > Nothing here is applied automatically; there is no stub in `wip/`.
 
 **Status (historical, as of the r656 close): OPEN — validated subset promoted and released in

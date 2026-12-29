@@ -29,7 +29,7 @@ Integration adapted the idea to the r670 graph structure:
 
 NemoChonk Nano UD-Q4_K_XL, 2x R9700 (`-sm tensor`), ROCm 10.2, `-c 262144 -np 4 -kvu -ub 1024`, F16 KV,
 MTP-3 (`--spec-type draft-mtp --spec-draft-n-max 3`), greedy, `ROCBLAS_USE_HIPBLASLT=0`, one fresh server per arm;
-prompts `wip/nemochonk-followup/prompts/prompt-{32768,131072,261000}.txt`.
+prompts `archive/work/nemochonk-followup/prompts/prompt-{32768,131072,261000}.txt`.
 
 | arm | shape | r670 default (`kv_rows`) | adapted PR (sparse tile) | delta |
 |---|---|---:|---:|---:|

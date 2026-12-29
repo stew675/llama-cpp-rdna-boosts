@@ -3,7 +3,7 @@
 > **ARCHIVED (2026-12-27).**  This campaign is closed; the record is preserved here (`RESOLUTION.md`, `MEASUREMENTS.md`,
 > `results/`, `prompts/`, `tools/`).  The remaining NemoChonk work (STEP 6 leftovers + STEP 7 + FP4 leads L2-L6 +
 > the r667 deep-context MTP follow-up) continues in the NEW campaign
-> [`wip/nemochonk-followup/`](../../../wip/nemochonk-followup/HANDOVER.md).  Paths below are historical.
+> [`../nemochonk-followup/`](../nemochonk-followup/HANDOVER.md).  Paths below are historical.
 
 You are continuing the **NemoChonk prefill and decode campaign** for `llama-cpp-rdna-boosts` on `gfx1201` (RDNA4).
 The directory name is historical: prefill is STEP 0-7 in `PLAN.md`, decode/FP4 and host-expert leads are in

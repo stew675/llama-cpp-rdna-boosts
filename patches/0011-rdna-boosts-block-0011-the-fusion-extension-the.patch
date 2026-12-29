@@ -1,4 +1,4 @@
-From 008c44b8c632763381883029c125a9c30390966c Mon Sep 17 00:00:00 2001
+From b6c0d80742bd11dd22bee98ba3cbcfcd0f5d0fef Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:51 -0600
 Subject: [PATCH 11/20] rdna-boosts: block 0011: the fusion extension: the
@@ -51,7 +51,7 @@ stays off (forced `=1` measured -0.000002 KLD / 100.000 %).  The matcher lives i
  ggml/src/ggml-cuda/ggml-cuda.cu           |    8 +
  ggml/src/ggml-cuda/inkling2.cu            |  936 +---
  ggml/src/ggml-cuda/inkling2.cuh           |    5 +-
- ggml/src/ggml-cuda/mm.cuh                 |   16 +-
+ ggml/src/ggml-cuda/mm.cuh                 |   20 +-
  ggml/src/ggml-cuda/mmid.cuh               |   10 +-
  ggml/src/ggml-cuda/mmvf.cu                |   74 +-
  ggml/src/ggml-cuda/mmvq.cu                |  446 +-
@@ -62,7 +62,7 @@ stays off (forced `=1` measured -0.000002 KLD / 100.000 %).  The matcher lives i
  ggml/src/ggml-cuda/rope.cuh               |    1 +
  tests/test-fusion-gate-beta-multiseq.cpp  |  289 ++
  tests/test-router-shexp-plan.cpp          |  304 ++
- 21 files changed, 7956 insertions(+), 971 deletions(-)
+ 21 files changed, 7960 insertions(+), 971 deletions(-)
  delete mode 100644 ggml/src/ggml-cuda/fusion.cuh
  create mode 100644 tests/test-router-shexp-plan.cpp
 
@@ -6979,10 +6979,21 @@ index a36eb13fd..ac0bd65d4 100644
  void ggml_cuda_op_rel_bias(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * r, const ggml_tensor * s,
          ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cuda/mm.cuh b/ggml/src/ggml-cuda/mm.cuh
-index 0d338bd67..294d7d30f 100644
+index 0d338bd67..843564555 100644
 --- a/ggml/src/ggml-cuda/mm.cuh
 +++ b/ggml/src/ggml-cuda/mm.cuh
-@@ -48,11 +48,13 @@ struct ggml_cuda_mm_fusion_args_host {
+@@ -7,6 +7,10 @@
+ void ggml_cuda_win32_flush_active_comm(int kind);
+ #endif
+ 
++// True iff ggml_cuda_mul_mat() will run this MUL_MAT through the cuBLAS/rocBLAS BF16 path with
++// an existing bf16_src1_cache entry (so a fused producer may elide the F32 activation store).
++bool ggml_cuda_mul_mat_uses_bf16_src1_cache(const ggml_backend_cuda_context & ctx, const ggml_tensor * dst);
++
+ struct ggml_cuda_mm_fusion_args_host {
+     const ggml_tensor * x_bias = nullptr; // F32, or BF16 for a BF16 result in MMVQ and MMVF without ids (e.g. the residual)
+     const ggml_tensor * gate = nullptr;
+@@ -48,11 +52,13 @@ struct ggml_cuda_mm_fusion_args_host {
  };
  struct ggml_cuda_mm_fusion_args_device {
      const void * x_bias = nullptr;
@@ -6996,7 +7007,7 @@ index 0d338bd67..294d7d30f 100644
      const void * conv_input = nullptr;
      const void * conv_states = nullptr;
      int conv_kernel_size = 0;
-@@ -61,7 +63,8 @@ struct ggml_cuda_mm_fusion_args_device {
+@@ -61,7 +67,8 @@ struct ggml_cuda_mm_fusion_args_device {
      float glu_limit = 0.0f;
      const void * shared_up = nullptr;
      const void * shared_gate = nullptr;
@@ -7006,7 +7017,7 @@ index 0d338bd67..294d7d30f 100644
      uint32_t shared_stride_col_dst = 0;
      // fused MoE gate/up + GLU (mul_mat_vec_q_moe, 1 token): the GLU output's Q8_1 for the down projection (nullptr = off),
      // its counters and the Q8_1 blocks per expert slot (padded row / QK8_1)
-@@ -86,6 +89,11 @@ struct ggml_cuda_mm_fusion_args_device {
+@@ -86,6 +93,11 @@ struct ggml_cuda_mm_fusion_args_device {
      uint32_t red_ids_stride = 1;
      bool red_wscale_per_expert = false;
      int * red_cnt = nullptr;
@@ -7018,7 +7029,7 @@ index 0d338bd67..294d7d30f 100644
      // GGML_CUDA_MWR_EXACT=0: the fold's pre-r324 fma-contracted sum (the standalone kernels contract too, one knob)
      bool red_contract = false;
      // RDNA2, mul_mat_vec_q_moe: walk the K-blocks once with the rows of a block side by side instead of one
-@@ -99,11 +107,14 @@ struct ggml_cuda_mm_fusion_args_device {
+@@ -99,11 +111,14 @@ struct ggml_cuda_mm_fusion_args_device {
      const float * gb_a = nullptr;
      int gb_nrows = 0;
      // 1: the beta rows store sigmoid(v) (the merged ssm_beta_alpha fold, which writes the SIGMOID node's tensor)
@@ -7034,7 +7045,7 @@ index 0d338bd67..294d7d30f 100644
      uint32_t cat_row[2] = { 0, 0 };
      // mixed-type row concat (RDNA4, ggml_cuda_mmvq_cat2_ok): cat_x[cat2_k] has type cat2_type and row stride cat2_stride_row
      // (blocks); its row blocks run that type's kernel body (-1: every segment has the launch's type)
-@@ -120,7 +131,6 @@ struct ggml_cuda_mm_fusion_args_device {
+@@ -120,7 +135,6 @@ struct ggml_cuda_mm_fusion_args_device {
      int64_t sma_x_s1 = 0;
      int64_t sma_y_s1 = 0;
      int64_t sma_dst_s1 = 0;

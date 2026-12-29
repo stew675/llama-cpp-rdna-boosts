@@ -14,7 +14,7 @@ Integration routes **F16 K/V** at `n_tokens / k->ne[3] <= 8` to the dense top-k 
 2x Radeon AI PRO R9700 (`gfx1201`, 32 GiB), ROCm 10.2, `-sm tensor`, `-c 262144 -np 4 -kvu -ub 1024`, F16 KV,
 NemoChonk Nano UD-Q4_K_XL + MTP draft (`--spec-type draft-mtp --spec-draft-n-max 3 --spec-draft-p-min 0.05`),
 greedy (`temperature 0`, `top_k 1`), `ROCBLAS_USE_HIPBLASLT=0`, one fresh `llama-server` per arm, prompts
-`wip/nemochonk-followup/prompts/prompt-{32768,131072,261000}.txt`.
+`archive/work/nemochonk-followup/prompts/prompt-{32768,131072,261000}.txt`.
 
 ## A/B: r670 default (`kv_rows`) vs adapted PR (sparse tile), F16 KV
 

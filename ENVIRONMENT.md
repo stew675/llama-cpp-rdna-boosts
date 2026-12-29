@@ -1917,3 +1917,19 @@ conversion in the RDNA4 chunked GDN prefill kernels; default off = direct BF16 r
 `GGML_CUDA_MWR_BF16_DECLINE` (A/B: `=1` stands down the BF16 MoE weighted-reduction fold; default off = the
 chain-exact fold).  None is a tuning knob or an opt-in; they exist to turn a default-on fusion off or to run the
 A/B arm, and the default F32 path is unchanged.
+
+## 77. (pointer) NemoChonk post-r685 prefill micro-optimisations — kill switches and censuses, not end-user variables
+
+The `nemochonk-followup` W2 candidates promoted in `v20-96585a55b-r686` are catalogued in
+[`DIAGNOSTIC.md`](DIAGNOSTIC.md) §77: `GGML_CUDA_TOP_K_FILTER_COALESCED` (default ON; `=0` restores the strided
+pair sample), `GGML_CUDA_TOP_K_FILTER_BLOCKS` (default 8 blocks/row; `=64` restores the old 64-block grid),
+`GGML_CUDA_TOP_K_FILTER_GATHER_VEC` (default ON; `=0` restores the scalar gather), `LLAMA_NEMOCHONK_INDEXER_CONCAT_TREE`
+(default ON; `=0` restores the linear concat chain), `GGML_CUDA_CONCAT_CONT_VEC` (default ON; `=0` restores the
+scalar `concat_cont`), and `GGML_CUDA_HC_NORM_BF16_ELIDE_F32` (default ON; `=0` restores the F32 store on the
+fused HC-norm prefill output), plus the existing `GGML_CUDA_FFN_ACT_BF16_PRODUCER` kill switch which now also
+gates the `ffn_act_f32` F32-store elision.  The new censuses (`GGML_CUDA_TOP_K_FILTER_CENSUS`,
+`GGML_CUDA_CONCAT_CONT_CENSUS`, the extended `LLAMA_NC_TP_CENSUS` indexer-concat line and the extended
+`LLAMA_NEMOCHONK_STEP6_CENSUS` `elide_f32=` / `ffn_act_bf16_elide_f32` lines) are diagnostics only.  No end-user
+option, tuning value or CLI flag was added; every feature is beneficial and default ON with a `FEATURE=0`/value
+kill switch, and all are recorded as `exact` rows `r686-nemochonk-*` in
+[`scripts/numeric-defaults.tsv`](scripts/numeric-defaults.tsv).

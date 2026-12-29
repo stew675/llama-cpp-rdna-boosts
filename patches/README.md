@@ -53,6 +53,60 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261228.035 amendment (r686, `nemochonk-followup/` W2 promotion): top-k filter sample/gather tuning, uint4 concat_cont, balanced indexer concat tree, and HC-norm / ffn-act F32-store elision folded into existing blocks
+
+**What it carries.**  The seven `archive/work/nemochonk-followup/patches/0001`-`0007` WIP candidates were squashed
+into the existing layer blocks `0007`, `0011`, `0012` and `0016` -- no block added, renumbered or retired, and no
+CLI option or default changed.  The six changes (with 6B): `ffn_act_f32` F32-store elision when the BF16 producer
+copy written in the same kernel serves the only reader (existing `GGML_CUDA_FFN_ACT_BF16_PRODUCER`, extended); the
+coalesced warp-block `top_k_filter_sample` with a 4x correlated margin (`GGML_CUDA_TOP_K_FILTER_COALESCED=0` restores
+the strided pairs), the 8-blocks/row `top_k_filter_gather` grid (`GGML_CUDA_TOP_K_FILTER_BLOCKS=64` restores 64), and
+the aligned float4 gather path (`GGML_CUDA_TOP_K_FILTER_GATHER_VEC=0` restores the scalar gather); the balanced
+pairwise indexer part-list concat tree (`LLAMA_NEMOCHONK_INDEXER_CONCAT_TREE=0` restores the linear chain); the
+uint4 `concat_cont` dim0/dim1 fast path for contiguous 4-byte elements (`GGML_CUDA_CONCAT_CONT_VEC=0` restores the
+scalar copy); and the `nmx_hc_read_norm_prefill_f32` F32 store elision when every consumer of the MUL is a
+`MUL_MAT` served by the cuBLAS/rocBLAS BF16 `bf16_src1_cache` (`GGML_CUDA_HC_NORM_BF16_ELIDE_F32=0` restores it),
+gated by the new `ggml_cuda_mul_mat_uses_bf16_src1_cache()` predicate in `mm.cu`/`mm.cuh` (mirrors the dispatch to
+`ggml_cuda_mul_mat_cublas` with compute type BF16; returns false on the MMB BF16 dense path taken under
+`ROCBLAS_USE_HIPBLASLT=0`, so the elision fires only with hipBLASLt on).  New censuses:
+`GGML_CUDA_TOP_K_FILTER_CENSUS`, `GGML_CUDA_CONCAT_CONT_CENSUS`, the extended `LLAMA_NC_TP_CENSUS`
+(`NemoChonk indexer concat: tree=<0|1> parts=<N>`) and the extended `LLAMA_NEMOCHONK_STEP6_CENSUS`
+(`NEMOCHONK_STEP6_PREFILL_NORM ... elide_f32=<N>`, `NEMOCHONK_STEP6 ffn_act_bf16_elide_f32 k=<N>`).  The promotion
+fold also fixed two census dedup bugs found in flight: the concat-tree and ffn-act-elide one-shot `static bool
+logged` flags were consumed by the `--fit` probe's graph build, so they now key on the changed shape (`tokens`,
+`parts`, `tree`) / `k`.
+
+**Fold placement (per file, into the last r685 block that touches it; `fold-into-blocks.py`, exact final tree).**
+* `0007` `ggml/src/ggml-cuda/concat.cu`, `ggml/src/ggml-cuda/top-k.cu`, `ggml/src/ggml-cuda/unary.cu`,
+  `ggml/src/ggml-cuda/unary.cuh`
+* `0011` `ggml/src/ggml-cuda/mm.cuh`
+* `0012` `ggml/src/ggml-cuda/mm.cu`, `ggml/src/ggml-cuda/norm.cu`, `src/models/nemochonk.cpp`
+* `0016` `ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu`
+
+The fold preserves the exact r685 rung ownership for every untouched line and file: rung reconciliation 0
+unexplained / 0 moved / 8 new envs, block syntax stays 73 (ratchet 76), closure stays 17 (ratchet 32), whitespace
+clean, hub churn 2 code headers (`mm.cuh` 4 tokens added) as in r685.
+
+**Numeric / gates / records.**  All six are `exact`: ctx 16384 chunks 1 ub 1024 q8_0 1 GPU pinned vs the three
+top-k switches off **0.000000 / 100.000 %** (base PPL 3.6965, identical logits sha256 `70f4b7f5…`), vs all seven W2
+switches off **0.000000 / 100.000 %** (same sha256), and vs `GGML_CUDA_TOP_K_FILTER=0` **0.000000 / 100.000 %**
+(base PPL 3.6965); pinned 32K/131K Q8_K_XL anchors default == all-off (`a72574d9fb01` / `8b1fde871b3a`).  Censuses
+prove every switch: `top_k_filter sample: coalesced=1 blocks=8 gather_vec=1` vs off `0/64/0`; `indexer concat:
+tree=1 parts=16` vs off `tree=0`; `concat_cont vec: dim=0/1 elem=4` vs off absent; unpinned (hipBLASLt on)
+`elide_f32=256` of `write_read_norm=284 read_norm=116 bf16_writes=400` and `ffn_act_bf16_elide_f32` fired, both
+0/absent under the switches.  Gates on the final tree `018ea339f5ad3ca5cbe64a345e356daf2dcb45a5` (derived tip
+`8ae973615`, release `v20-96585a55b-r686`): `validate-set.sh` PASS; gate 91 `gate-nemochonk-decode.sh` PASS; gate 93
+`gate-nemochonk-prefill.sh` PASS (single-GPU arms + W2 censuses; 2-device tensor arms SKIP on the 1-GPU box);
+`gate-prefill-logits.sh` PASS (canonical 0.000017 / 99.922 %, decode-width `--ub 1` 0.000518 / 98.925 %, three
+exact points 0.000000 / 100.000 %); `gate-host-pool.sh` 64/64 (`83d058e8af9c`); `gate-moe-residency-repro.sh` PASS
+(`86b796d314e3`); `gate-moe-devremap-partial.sh` PASS (25 checks, `16c01822b96f`); `check-shlib-symbols.sh` 16/16;
+`check-gen-docs.sh` OK; `check-credit.sh` OK; coherence Qwen3.5-4B Q8_0 `111 chars sha=7e6229b260f6`.  Measured:
+top-k trio -357 ms @131K (-28 %) / -22.7 ms @32K (-19 %); indexer concat -66 % @131K / -64 % @32K; HC norm -200 ms
+@131K (-9.2 %) / -43.6 ms @32K (-8 %); 6B -98 ms @131K / -24.6 ms @32K; paired `llama-bench` production shape
+pp32768 +3.14 % / +2.77 %, pp131072 +3.16 %.  `DIAGNOSTIC.md`/`ENVIRONMENT.md` §77, `INVARIANTS.md` r686,
+`GREEDY-PURITY.md` §142, `WORKLOG.md` 261228.035/.036, campaign archived at
+`archive/work/nemochonk-followup/` with `RESOLUTION.md`.
+
 ### 261228.031 amendment (r685, `wip/bf16-activation-perf/` promotion): BF16 activation fast paths, native BF16 result stores, BF16-stream fusions and the `MUL_MAT_ID` sync gate folded into existing blocks
 
 **What it carries.**  The `bf16-activation-perf` campaign (13 backup patches; maintained on a local branch
