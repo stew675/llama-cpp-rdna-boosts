@@ -71,7 +71,7 @@ axes (R `87870767ff66`, P `10f14bdc5bbc`, C `46a0796cda57`, K `b99f18798b64`), p
 3.7 %, routed MXFP4 tail 1.6 %, router F32 1.6 %; decode at HBM roofline; FP4-L2..L6 unmeasured) are recorded here
 and in `MEASUREMENTS.md` §9 and `FP4-LEADS.md`, not as open campaign work.
 
-**Records.**  `WORKLOG.md` 261228.035/.036, `INVARIANTS.md` r686, `GREEDY-PURITY.md` §142, `patches/README.md`
+**Records.**  `WORKLOG.md` 261228.035 + 261229.001, `INVARIANTS.md` r686, `GREEDY-PURITY.md` §142, `patches/README.md`
 261228.035, `DIAGNOSTIC.md`/`ENVIRONMENT.md` §77, `scripts/numeric-defaults.tsv` rows
 `r686-nemochonk-topk-filter-tuning` / `r686-nemochonk-concat-hc-ffn-elide`, `wip/CAMPAIGNS.md` archive banner.
 Archived backup patches remain under `patches/` here as the historical WIP state (r684-based); the delivered code

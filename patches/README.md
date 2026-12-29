@@ -104,7 +104,7 @@ exact points 0.000000 / 100.000 %); `gate-host-pool.sh` 64/64 (`83d058e8af9c`); 
 top-k trio -357 ms @131K (-28 %) / -22.7 ms @32K (-19 %); indexer concat -66 % @131K / -64 % @32K; HC norm -200 ms
 @131K (-9.2 %) / -43.6 ms @32K (-8 %); 6B -98 ms @131K / -24.6 ms @32K; paired `llama-bench` production shape
 pp32768 +3.14 % / +2.77 %, pp131072 +3.16 %.  `DIAGNOSTIC.md`/`ENVIRONMENT.md` §77, `INVARIANTS.md` r686,
-`GREEDY-PURITY.md` §142, `WORKLOG.md` 261228.035/.036, campaign archived at
+`GREEDY-PURITY.md` §142, `WORKLOG.md` 261228.035 + 261229.001, campaign archived at
 `archive/work/nemochonk-followup/` with `RESOLUTION.md`.
 
 ### 261228.031 amendment (r685, `wip/bf16-activation-perf/` promotion): BF16 activation fast paths, native BF16 result stores, BF16-stream fusions and the `MUL_MAT_ID` sync gate folded into existing blocks

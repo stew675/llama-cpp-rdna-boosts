@@ -3,7 +3,7 @@
 > and released as `v20-96585a55b-r686` (tree `018ea339f5ad3ca5cbe64a345e356daf2dcb45a5`, derived tip `8ae973615`): exact
 > top-k filter sample/gather tuning, balanced indexer concat tree, uint4 `concat_cont`, and HC-norm / ffn-act F32-store
 > elisions on the BF16 producer copy; paired `llama-bench` pp32768 +3.14 % / +2.77 %, pp131072 +3.16 %.  No block
-> added/renumbered; no stub.  Records: `WORKLOG.md` 261228.035/.036, `INVARIANTS.md` r686, `GREEDY-PURITY.md` §142,
+> added/renumbered; no stub.  Records: `WORKLOG.md` 261228.035 + 261229.001, `INVARIANTS.md` r686, `GREEDY-PURITY.md` §142,
 > `patches/README.md` 261228.035, `DIAGNOSTIC.md`/`ENVIRONMENT.md` §77, `archive/work/nemochonk-followup/RESOLUTION.md`;
 > residual: gate 93's 2-device tensor arms SKIP on the 1-GPU radix box (single-GPU arms + W2 censuses + KLD PASS);
 > cross-arch builds/coherence on `fingon` (gfx1100, `0fcee4c7c9cb`) and `halo` (gfx1151, `7e6229b260f6`) PASS on tree `018ea339`.
