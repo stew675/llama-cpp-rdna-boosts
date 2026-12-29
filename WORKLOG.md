@@ -15,6 +15,45 @@ index below.  That is the whole roll-over: one move, one row.
 
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
+## 261229.022 (r692) -- release actions: `v20-96585a55b-r692` tagged/pushed, fork `rdna-boosts` refreshed and pushed, container images published and verified; cross-arch release-tree validation on gfx1151
+
+**Release state.**  Promotion commit `d0a5961428f74eb2d1bb92dde46c4da77fad3453` on `main` (fast-forwarded from
+`aea0447f`) tagged annotated **`v20-96585a55b-r692`** (tag object
+`9f4e0564193d900920581a88d3b6ae7363d4cb86`) and pushed to origin `main` + tag
+(`git ls-remote origin refs/heads/main refs/tags/v20-96585a55b-r692` -> `d0a596142` / `9f4e05641`); this
+post-release record commit follows it on `main`.  `release.json` = `v20-96585a55b-r692` (base `96585a55b`,
+base_tree `df62369cce6e7bd3ca402a48988487746f25455c`, tree
+`527906a1f3115d23c46d4bb12416fec5a020eabd`, derived tip `e0e7ee1df`, 20 official + `0300` = 21 default blocks,
+0 optional).  Chained on the published `v20-96585a55b-r691` seqpar release.
+
+**Personal fork.**  `scripts/fork-refresh.sh --push --yes`: strict 21/21 apply at `96585a55b`; applied tree
+`527906a1f3115d23c46d4bb12416fec5a020eabd` == `release.json.tree`; applied tip `e0e7ee1df` ==
+`release.json.tip`; force-with-lease push to `git@github.com:stew675/llama.cpp.git` `rdna-boosts`
+(`e1581863d -> e0e7ee1df`, personal fork only); `git ls-remote` + the GitHub API confirm the fork branch at
+`e0e7ee1df6178b89066069cb32a9a8b7edf46a4a`.
+
+**Cross-arch release-tree validation on gfx1151 (`halo`).**  Synced `halo`'s delivery repo to `main`
+(`d0a596142`) and its `~/llama.cpp` to the release tip `e0e7ee1df` (tree `527906a1`, via git bundles — halo has
+no github ssh access): whole-set `all` build rc 0, `check-shlib-symbols.sh` 16/16, coherence 4B Q8_0 `111 chars
+sha=7e6229b260f6` (matches known-good gfx1151 hash), Flash-Next targeted routed-IQ prefill-logit compare against
+the all-six-off base **-0.000000 / 100.000 %** PASS with clean journals.  (gfx1100 gates: 261229.021.)
+`gate-evidence.sh` records on tree `527906a1...`: validate-set, whole-set-build, check-shlib-symbols, coherence,
+gate-prefill-logits, check-gen-docs, test-backend-ops-mul-mat-id, gate-prefill-logits-routed-iq,
+gate-qsa-multiseq-purity, cross-arch-build (all PASS).
+
+**Containers.**  The off-host worker watcher (`scripts/container-watch.sh` on `radiance`) picked up
+`v20-96585a55b-r692` at 13:10:01, exported it at `d0a5961428f74eb2d1bb92dde46c4da77fad3453`, and reported
+`v20-96585a55b-r692 pushed` at 13:19:31 (log `~/.cache/rdna-containers/build-v20-96585a55b-r692.log`).
+`scripts/build-containers.sh --verify-only` **OK**: all 6 tags (`full-rocm-10.2`, `full-rocm-10.2-96585a55b`,
+`full-rocm-10.2-v20-96585a55b-r692`, `rocm-10.2`, `rocm-10.2-v20-96585a55b-r692`, `latest`) resolve and every
+moving tag carries this release (digest `sha256:468a6d2e4ac5...`), and the published collective module covers
+every image architecture (`gfx1030 gfx1100 gfx1101 gfx1102 gfx1103 gfx1150 gfx1151 gfx1152 gfx1153 gfx1200
+gfx1201`).  No container build ran on the primary box.
+
+**Campaign state.**  `wip/rdna4-to-rdna3/` stays open (~2/5 complete; I1 + I3 IQ/Q2_0 shipped in r692); the
+remaining register (I8 Glimmer dense Q4_K/Q4KW gfx11 port, I3 residual routed `Q4_K`/`Q5_K`/`Q6_K` +
+`IQ1_M`, I4, I5, I6, I9, I2, I7; residuals: 2-device gfx1100 d64K and gfx1100 Flash-Next arms) is documented
+in `ITEMS.md` and the refreshed `HANDOVER.md`, with the campaign row in `wip/CAMPAIGNS.md` updated.
 ## 261229.021 (r692) -- `rdna4-to-rdna3` I1 (QSA3 default ON for RDNA3_0) + I3 (gfx11 routed-expert exact INT8-WMMA IQ/Q2_0) promoted into blocks `0012` + `0016`; release `v20-96585a55b-r692` prepared; campaign docs cleaned and remaining work recorded
 
 **Promoted (the maintainer's go-ahead, 2026-12-29).**  Two campaign results from `wip/rdna4-to-rdna3/` are now
