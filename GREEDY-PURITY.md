@@ -4595,3 +4595,33 @@ even at 64 and the split-key one 5-7 % slower at 96) and the scratch cost (~1.5 
 **Record.**  `scripts/numeric-defaults.tsv` rows `r687-dec-attn-rdna3-ub16` / `-ub48`; `INVARIANTS.md` r687;
 `DIAGNOSTIC.md` / `ENVIRONMENT.md` §8; `patches/README.md` 261229.002; `benchmarks/2026-12-29-pr683-attn-dec48.md`;
 `archive/work/pr-683-attn-dec48-gfx11-r682/RESOLUTION.md`; `WORKLOG.md` 261229.002.
+
+## 144 (r688, contributor PR #684, block `0000`) -- Q8_0 K/V tile loader int8 -> f16 through `v_perm_b32`: exact by exact-f16 arithmetic, gated to RDNA3/RDNA3.5/RDNA4
+
+**Claim.**  The Q8_0 K/V tile loader's `v_perm_b32` conversion (`fa_tile_q8_convert_perm` in
+`ggml/src/ggml-cuda/fattn-tile.cuh`) is bit-identical to the element-by-element conversion it replaces.  XOR `0x80`
+under constant byte `0x64` reads as exact f16 `1024 + (q + 128)` (`0x64xx`, integer range ulp 1); one packed
+`__hsub2` of 1152 recovers exact `half(q)`, so the block-scale multiply has the same operands and rounding.
+`GGML_CUDA_FA_TILE_PERM=0` restores the old conversion (`c_perm=false`); the switch compiles the Q8_0 tile kernels
+twice on HIP.
+
+**Rule.**  A byte-splice conversion is exact only while the bias/scale pair lands every value in an f16 range
+with ulp <= 1 and the subtract is exact (as here: 1024..1279 minus 1152); any change to the constants, the chunk
+width, or the dequantised type ends the exactness claim and owes the exact KLD point.  Keep the kill switch: a
+default-on exact mechanism ships with its A/B oracle even at a compile-size cost.  Guard clang/AMDGPU intrinsics
+with `GGML_USE_HIP` (and arch macros where the path is arch-specific): `RDNA3` covers RDNA3_5/gfx1151 too, so name
+the scope RDNA3/RDNA3.5/RDNA4.  The shared KLD point is only half the evidence (it reads 0.000000 even if the
+kernel is inert), so pair it with the op matrix on every delivery arch and the measured gain.
+
+**Numbers.**  Exact: gfx1201 **0.000000 / 100.000 %** (base PPL 6.2162), gfx1100 **-0.000000 / 100.000 %**
+(6.2108), gfx1151 **-0.000000 / 100.000 %** (6.2168) at `--kv q8_0 --ctx 512 --chunks 8 --ub 8` vs
+`GGML_CUDA_FA_TILE_PERM=0` (Qwen3.6-35B-A3B UD-Q4_K_M, pin `ROCBLAS_USE_HIPBLASLT=0`).  `FLASH_ATTN_EXT`
+**8185/8185** gfx1201 both arms, **8121/8121** gfx1100/gfx1151 (q8_0 subset 876/876 both arms); canonical
+`gate-prefill-logits.sh` 0.000000 / 100.000 %; greedy text identical on/off on all three arches (4B and 35B q8_0
+KV, `787 chars sha=22eb4bc39cd1` on 35B); coherence 4B `7e6229b260f6` gfx1201/gfx1151, 9B `0fcee4c7c9cb` gfx1100.
+Measured gain gfx1201 Qwen3-Coder-30B-A3B Q4_K_M q8_0 KV tg128@d32768 off 94.48/94.82/94.68 -> on
+96.97/97.50/97.71 t/s (+2.9 %).  MTP four-axis `none == draft-mtp`; GPU journals clean.
+
+**Record.**  `scripts/numeric-defaults.tsv` row `r688-fa-tile-q8-vperm`; `INVARIANTS.md` r688; `DIAGNOSTIC.md` §8;
+`patches/README.md` 261229.004; `benchmarks/2026-12-29-pr684-q8-tile-vperm.md`;
+`archive/work/pr-684-q8-tile-vperm-r683/RESOLUTION.md`; `WORKLOG.md` 261229.004.

@@ -1,3 +1,12 @@
+> **ARCHIVED (2026-12-29, r688): PR #684 Q8_0 K/V tile v_perm int8 -> f16 loader landed in block `0000`** --
+> contributor PR #684 (`@briansp2020` `register`) was merged into `main` (`e4856a2a`) for the formal merged-PR
+> acknowledgement, then folded into existing block `0000` in `v20-96585a55b-r688` (tree
+> `7a8a6e42f4c54b09d4b8a3eeda640139fbbcafae`, derived tip `a466447e2`): `GGML_CUDA_FA_TILE_PERM` (default on, `=0`
+> kill switch) converts the Q8_0 tile K/V chunk through `v_perm_b32` + packed subtract 1152 on HIP
+> RDNA3/RDNA3.5/RDNA4, bit-identical to the old conversion.  No block added/renumbered; no new option/define; no
+> stub.  Submission archived at `archive/work/pr-684-q8-tile-vperm-r683/RESOLUTION.md`; record `WORKLOG.md`
+> 261229.004, `INVARIANTS.md` r688, `GREEDY-PURITY.md` §144, `patches/README.md` 261229.004.
+
 > **ARCHIVED (2026-12-29, r687): PR #683 RDNA3_0 short-read split-key attention (up to 48 tokens) landed in block `0016`** --
 > contributor PR #683 (`@briansp2020` `register`) was merged into `main` (`7eca3b4e`) for the formal merged-PR
 > acknowledgement, then folded into existing block `0016` in `v20-96585a55b-r687` (tree

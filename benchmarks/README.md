@@ -24,6 +24,18 @@ gamut; the **v1** record (curl + `/completion`) is preserved for history.
 > clean-apply build; depth-16384 3-GPU hybrid 38.71 t/s unpinned) and the
 > benchy depth-16384 protocol in `wip/HANDOFF.md`.
 
+## 2026-12-29 — PR #684 Q8_0 K/V tile loader int8 -> f16 through `v_perm_b32` (r688)
+
+**`WORKLOG.md` 261229.004** + [`2026-12-29-pr684-q8-tile-vperm.md`](2026-12-29-pr684-q8-tile-vperm.md) —
+contributor PR #684 (`@briansp2020`, `register`) folded into block `0000` (no block added/renumbered; no new
+option/define; new kill switch `GGML_CUDA_FA_TILE_PERM`, default on): the HIP RDNA3/RDNA3.5/RDNA4 Q8_0 K/V tile
+loader converts int8 -> f16 through `v_perm_b32` + packed subtract 1152, bit-identical.  gfx1201
+Qwen3-Coder-30B-A3B Q4_K_M q8_0 KV `tg128 @ d32768` 3 pairs off 94.48/94.82/94.68 -> on **96.97/97.50/97.71 t/s
+(+2.9 %)**; exact-fallback KLD A/B **0.000000 / 100.000 %** on gfx1201 (base PPL 6.2162), -0.000000 / 100.000 %
+on gfx1100 (6.2108) and gfx1151 (6.2168); `FLASH_ATTN_EXT` 8185/8185 gfx1201 both arms and 8121/8121
+gfx1100/gfx1151 (q8_0 876/876 both arms); greedy text identical on/off; coherence unchanged (4B `7e6229b260f6`,
+gfx1100 9B `0fcee4c7c9cb`); MTP `none == draft-mtp` all axes.
+
 ## 2026-12-29 — PR #683 RDNA3_0 short-read split-key attention up to 48 tokens (r687)
 
 **`WORKLOG.md` 261229.002** + [`2026-12-29-pr683-attn-dec48.md`](2026-12-29-pr683-attn-dec48.md) —

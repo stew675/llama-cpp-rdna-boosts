@@ -53,6 +53,45 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261229.004 amendment (r688, contributor PR #684, register @briansp2020): Q8_0 K/V tile loader converts int8 to f16 with `v_perm_b32` on RDNA3/RDNA3.5/RDNA4 (bit-identical) (`0000`)
+
+**What it carries.**  Contributor PR #684 (`@briansp2020`, base r683; applied on r687) touches only
+`ggml/src/ggml-cuda/fattn-tile.cuh` (+63/-20).  On HIP RDNA3/RDNA4 targets the Q8_0 K/V tile loader replaces the
+per-element int8 -> f16 conversion with `v_perm_b32`: XOR each quant byte with `0x80` and splice it under constant
+byte `0x64`, which reads as the exact f16 `1024 + (q + 128)` (range ulp 1), then one packed `__hsub2` of 1152
+recovers exact `q` for two values at once.  `bool c_perm` threads through `flash_attn_tile_load_tile_native`,
+`_iter_KQ`, `_iter` and `flash_attn_tile`; host `fattn_tile_kernel()` picks the `c_perm=true` or `false` kernel
+from `GGML_CUDA_FA_TILE_PERM` (default on; `=0` restores the old conversion, so the Q8_0 tile kernels are compiled
+twice on HIP).  The helper and call site are guarded `#if defined(GGML_USE_HIP) && (defined(RDNA3) ||
+(defined(RDNA4)))`; `RDNA3` includes `__GFX11__`, so RDNA3_0 (gfx1100) **and RDNA3.5 (gfx1151)** take the path,
+as does RDNA4 (gfx1201); RDNA2/CDNA/RDNA4_M and NVIDIA keep the old conversion.  No block added, renumbered or
+retired; no CLI option or `#define` added; the new kill-switch `GGML_CUDA_FA_TILE_PERM` is catalogued in
+`DIAGNOSTIC.md` §8 and registered as exact row `r688-fa-tile-q8-vperm` in `scripts/numeric-defaults.tsv`.
+
+**Independent assessment (all three delivery arches at tree `7a8a6e42f4c54b09d4b8a3eeda640139fbbcafae`).**  The
+exactness argument holds: `b = (uint8_t)(q ^ 0x80) = q + 128`, the f16 word `0x64xx = 1024 + b = 1152 + q` is
+exact for every int8 (1024..1279, ulp 1), the packed subtract of 1152 is exact, so `d2 *` multiplies the same
+operands and produces the same bits.  Claims reproduce on gfx1201: Qwen3-Coder-30B-A3B Q4_K_M, 1 GPU, q8_0 KV,
+`tg128 @ d32768`, 3 interleaved pairs (`-r 3 -t 8`): off **94.48 / 94.82 / 94.68 t/s**, default on **96.97 / 97.50 /
+97.71 t/s** -> **+2.9 %** (PR: +3.2 %).  Exact-fallback KLD A/B vs `GGML_CUDA_FA_TILE_PERM=0`
+(`gate-prefill-logits.sh --record --ab "GGML_CUDA_FA_TILE_PERM=0" --model
+/llm/models/Qwen3.6/35B-A3B/Q4_K_M/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf --kv q8_0 --ctx 512 --chunks 8 --ub 8 --pin
+ROCBLAS_USE_HIPBLASLT=0`): gfx1201 **0.000000 / 100.000 %** (base PPL 6.2162), gfx1100 **-0.000000 / 100.000 %**
+(6.2108), gfx1151 **-0.000000 / 100.000 %** (6.2168).  Same-seed greedy text identical on/off on all three arches
+(4B q8_0 KV; 35B UD-Q4_K_M q8_0 KV 14K prompt, `787 chars sha=22eb4bc39cd1`).  `test-backend-ops -b ROCm0 -o
+FLASH_ATTN_EXT` **8185/8185** gfx1201 in both arms (879 q8_0 cases, 79 sparse `n_kv_max > 0`), **8121/8121**
+gfx1100 and gfx1151 default, q8_0 subset 876/876 both arms on gfx11.  **Findings / adaptations:** (1) the PR's
+scope text said RDNA3/RDNA4 and it ran gfx1201 only (gfx1100 compiled only); RDNA3 also covers RDNA3.5, so gfx1100
+and gfx1151 were validated and the scope documented as RDNA3/RDNA3.5/RDNA4; (2) non-RDNA3/4 HIP targets still
+instantiate the duplicate `c_perm=true` Q8_0 kernel (inner guard compiles out the new conversion -- identical device
+code, compile-time only), left unmodified so the shipped tree is the validated contributor code; (3) the kill
+switch is kept despite the extra Q8_0 tile kernel instantiation on HIP, per the default-on exact numeric policy
+(the contributor offered to drop it); (4) no new op-matrix cases were needed (existing dense and sparse Q8_0 cases
+cover both loader call paths).
+
+**Validation (tree `7a8a6e42f4c54b09d4b8a3eeda640139fbbcafae`, derived tip `a466447e2`, release
+`v20-96585a55b-r688`).**  `scripts/validate-set.sh` PASS (strict 21/21 fresh-tarball apply, tree match, whitespace OK, closure 17 within ratchet 32, block syntax 73 within 76, rung 0 unexplained / 0 moved / 1 new env, hub churn 0, credit 66 handles / 264 rows / 0 debt, numeric register 84 rows); `check-credit.sh` PASS; `check-gen-docs.sh` OK; `check-shlib-symbols.sh` 16/16; `check-offline-tests.sh` PASS (4 environment-exempt); `check-gpu-faults.sh` clean; `gate-optional-build.sh` SKIP (0 optional).  Canonical `gate-prefill-logits.sh` **0.000000 / 100.000 %**; exact A/B row `r688-fa-tile-q8-vperm` 0.000000 / 100.000 %.  Coherence: gfx1201 Qwen3.5-4B Q8_0 `111 chars sha=7e6229b260f6` (1-GPU layer + 3-GPU tensor), gfx1100 9B `116 chars sha=0fcee4c7c9cb`, gfx1151 4B `111 chars sha=7e6229b260f6`.  MTP four-axis Protocol A (Qwen3.6-35B-A3B UD-Q4_K_M, 1 GPU, `-n 3000`, bf16 KV, `draft-mtp n3` vs none): `none == draft-mtp` all axes R `8910 2410a21f3f75`, P `5910 4ee8cc6513e5`, C `12666 cc067c8ccfd9`, K `2167 5ebd156073f6`; acceptance 0.75801 / 0.71993 / 0.87874 / 0.99462.  `llama-batched-bench -npp 16 -ntg 32 -npl 1,4,8` rc 0.  Cross-arch whole-set `all` builds rc 0 at tree `7a8a6e42` on gfx1100 (`fingon`) and gfx1151 (`halo`); journals clean on soar/fingon/halo.  Gate evidence recorded on tree 7a8a6e42 for all of the above.
+
 ### 261229.002 amendment (r687, contributor PR #683, register @briansp2020): RDNA3_0 split-key attention serves short-read batches up to 48 tokens (was 8) (`0016`)
 
 **What it carries.**  Contributor PR #683 (`@briansp2020`, base r681/r682; applied on r686) raises
@@ -4824,6 +4863,8 @@ options (the full catalogue with defaults is `ENVIRONMENT.md`/`DIAGNOSTIC.md`); 
 code (the purity rules behind it are `GREEDY-PURITY.md` §N); **Gate** is the check that would catch a regression.
 
 ### `0000` — F0 · the foundational iface
+
+**r688 amendment (contributor PR #684, @briansp2020).**  `fattn-tile.cuh` adds the `v_perm_b32` Q8_0 K/V tile chunk conversion (`fa_tile_q8_convert_perm`, `c_perm` template parameter through the tile loader/iter/kernel, host `fattn_tile_kernel()` selecting it from `GGML_CUDA_FA_TILE_PERM`, default on, `=0` restores) gated to HIP RDNA3/RDNA3.5/RDNA4 and bit-identical to the old conversion.  Numeric row `r688-fa-tile-q8-vperm`; details and evidence: 261229.004 amendment above.
 
 **r656 NemoChonk prefill promotion.**  Carries the shared interface for the promoted NemoChonk prefill subset: `GGML_OP_LIGHTNING_INDEXER_TOPK` (the one enum line kept in `ggml.h`), the delivery-only declarations/defines moved to `ggml-ext.h` (`ggml_flash_attn_ext_set_sparse_topk`, `ggml_lightning_indexer_top_k`, `_set_config`, `_add_kq_derived`, `GGML_FA_EXT_SRC_SPARSE_TOPK`, `GGML_IDX_TOPK_SRC_KQ_DERIVED_*`), the `ggml.c` op/params plumbing, RPC protocol patch version 13 / assert 111, the CPU dispatch entry and Meta split handler for the new op, and `test-backend-ops` `GGML_OP_COUNT == 111` / group mapping.  Details and evidence: 261226.024 amendment above.
 

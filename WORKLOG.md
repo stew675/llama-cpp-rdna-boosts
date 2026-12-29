@@ -15,6 +15,48 @@ index below.  That is the whole roll-over: one move, one row.
 
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
+## 261229.004 (r688) -- PR #684 integrated (block `0000`): Q8_0 K/V tile loader converts int8 to f16 with `v_perm_b32` on RDNA3/RDNA3.5/RDNA4 (bit-identical); release `v20-96585a55b-r688` prepared
+
+**Assessment (contributor PR #684, `@briansp2020`, base r683; applied on r687).**  One file,
+`ggml/src/ggml-cuda/fattn-tile.cuh` (+63/-20): on HIP RDNA3/RDNA4 targets the Q8_0 K/V tile loader replaces the
+per-element int8 -> f16 conversion with `v_perm_b32` (byte ^ 0x80 under constant byte 0x64 = exact f16
+`1024 + (q + 128)`; one packed `__hsub2` of 1152 recovers exact `q` for two values at once), `bool c_perm` threaded
+through the tile loader/iter/kernel, host `fattn_tile_kernel()` selecting the perm kernel from
+`GGML_CUDA_FA_TILE_PERM` (default on, `=0` restores; the Q8_0 tile kernels compile twice on HIP).  **Exactness**
+holds analytically (`1024..1279` has ulp 1 and subtract 1152 is exact, so `d2 *` has the same operands/same bits)
+and empirically: **claims reproduce** on gfx1201 (Qwen3-Coder-30B-A3B Q4_K_M, 1 GPU, q8_0 KV, `tg128 @ d32768`, 3
+interleaved `-r 3 -t 8` pairs: off 94.48/94.82/94.68 -> on **96.97/97.50/97.71 t/s, +2.9 %** against the PR's
++3.2 %); exact-fallback KLD A/B vs `GGML_CUDA_FA_TILE_PERM=0` (Qwen3.6-35B-A3B UD-Q4_K_M, `--kv q8_0 --ctx 512
+--chunks 8 --ub 8`, pin `ROCBLAS_USE_HIPBLASLT=0`): gfx1201 **0.000000 / 100.000 %** (base PPL 6.2162), gfx1100
+**-0.000000 / 100.000 %** (6.2108), gfx1151 **-0.000000 / 100.000 %** (6.2168); greedy text identical on/off on
+all three (4B q8_0 KV; 35B q8_0 KV 14K prompt `787 chars sha=22eb4bc39cd1`); `FLASH_ATTN_EXT` **8185/8185**
+gfx1201 in both arms (879 q8_0 cases incl. 79 sparse `n_kv_max > 0`) and **8121/8121** gfx1100/gfx1151 default
+(q8_0 subset 876/876 both arms); canonical `gate-prefill-logits.sh` 0.000000 / 100.000 %.  **Findings /
+adaptations:** (1) the PR text said RDNA3/RDNA4 and it ran gfx1201 only (gfx1100 compiled only), but `RDNA3`
+covers `__GFX11__` including RDNA3.5/gfx1151 -- both other delivery arches were built at the release tree and
+validated, and the scope is documented RDNA3/RDNA3.5/RDNA4; (2) non-RDNA3/4 HIP targets still instantiate a
+duplicate `c_perm=true` Q8_0 kernel (inner guard compiles the new conversion out -- identical device code,
+compile-time only), left unmodified so the shipped tree is the validated contributor code; (3) the kill switch is
+kept (contributor offered to drop it) per the default-on exact numeric policy despite the extra Q8_0 tile
+instantiation on HIP; (4) no new op-matrix cases needed -- existing dense and sparse Q8_0 cases cover both loader
+call paths.  No block added, renumbered or retired; no CLI option or `#define`; new kill switch
+`GGML_CUDA_FA_TILE_PERM` in `DIAGNOSTIC.md` §8, exact row `r688-fa-tile-q8-vperm`.
+
+**Integration.**  PR merged into `main` (`e4856a2a`) for the formal merged-PR acknowledgement; submission archived
+whole at `archive/work/pr-684-q8-tile-vperm-r683/` (no stub) with `RESOLUTION.md`.  Change folded into block
+`0000` (`scripts/fold-into-blocks.py`, owner = last old block touching `fattn-tile.cuh` = `0000`); every other rung
+tree preserved.  Patches regenerated (`0000`..`0300` + net); `release.json` derived `v20-96585a55b-r688` (base
+`96585a55b`, base_tree `df62369cce6e7bd3ca402a48988487746f25455c`, tree
+`7a8a6e42f4c54b09d4b8a3eeda640139fbbcafae`, tip `a466447e2`, 20 official + `0300` = 21 default blocks, 0 optional).
+
+**Numeric / tests.**  Exact row `r688-fa-tile-q8-vperm` (gfx1201/gfx1100/gfx1151 0.000000 or -0.000000 /
+100.000 %; base PPL 6.2162 / 6.2108 / 6.2168), `GREEDY-PURITY.md` §144, `INVARIANTS.md` r688.
+
+**Validation (tree `7a8a6e42f4c54b09d4b8a3eeda640139fbbcafae`, derived tip `a466447e2`, release
+`v20-96585a55b-r688`).**  `scripts/validate-set.sh` PASS (strict 21/21 fresh-tarball apply, tree match, whitespace OK, closure 17 within ratchet 32, block syntax 73 within 76, rung 0 unexplained / 0 moved / 1 new env, hub churn 0, credit 66 handles / 264 rows / 0 debt, numeric register 84 rows); `check-credit.sh` PASS; `check-gen-docs.sh` OK; `check-shlib-symbols.sh` 16/16; `check-offline-tests.sh` PASS (4 environment-exempt); `check-gpu-faults.sh` clean; `gate-optional-build.sh` SKIP (0 optional).  Exact-fallback KLD A/B `r688-fa-tile-q8-vperm` 0.000000 / 100.000 % (base PPL 6.2162); canonical `gate-prefill-logits.sh` **0.000000 / 100.000 %**; `test-backend-ops -o FLASH_ATTN_EXT` 8185/8185 gfx1201 both arms, 8121/8121 gfx1100/gfx1151 (q8_0 876/876 both arms).  Coherence: gfx1201 Qwen3.5-4B Q8_0 `111 chars sha=7e6229b260f6` (1-GPU layer + 3-GPU tensor), gfx1100 9B `116 chars sha=0fcee4c7c9cb`, gfx1151 4B `111 chars sha=7e6229b260f6`.  MTP four-axis Protocol A (Qwen3.6-35B-A3B UD-Q4_K_M, 1 GPU, `-n 3000`, bf16 KV, `draft-mtp n3` vs none): `none == draft-mtp` all axes R `8910 2410a21f3f75`, P `5910 4ee8cc6513e5`, C `12666 cc067c8ccfd9`, K `2167 5ebd156073f6`; acceptance 0.75801 / 0.71993 / 0.87874 / 0.99462.  `llama-batched-bench -npp 16 -ntg 32 -npl 1,4,8` rc 0.  Cross-arch whole-set `all` builds rc 0 at tree 7a8a6e42 on gfx1100 (`fingon`) and gfx1151 (`halo`); GPU journals clean on soar/fingon/halo.  Gate evidence recorded on tree 7a8a6e42 for all of the above.
+
+**Records.**  `patches/README.md` 261229.004; `DIAGNOSTIC.md` §8; `scripts/numeric-defaults.tsv` row `r688-fa-tile-q8-vperm`; `MANIFESTS.md` verification row; `CONTRIBUTORS.md` PR #684; `INVARIANTS.md` r688; `GREEDY-PURITY.md` §144; `benchmarks/2026-12-29-pr684-q8-tile-vperm.md`; `archive/work/pr-684-q8-tile-vperm-r683/` with `RESOLUTION.md`; `wip/CAMPAIGNS.md` archive entry.
+
 ## 261229.003 (r687) -- release actions: `v20-96585a55b-r687` tagged/pushed, fork `rdna-boosts` refreshed; container publish owed
 
 **Release state.**  Integration commit `fb89a1396f39f5969e6eee3601d8c247a9f2b647` on `main` tagged annotated
