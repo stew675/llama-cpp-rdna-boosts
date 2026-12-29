@@ -241,6 +241,59 @@ width (`p_cum=0`) f16 still wins 1317 vs 1419 ms (~7.8 %); plain `llama-bench` t
 3. Draft-lattice D2H/sync (~1.1 ms/step) and host round-trip profiling on the spec path.
 4. Their FP16-WMMA prefill (pp512 1452 -> ~1800 target) after the decode repack lands.
 
+## Session 2026-12-29 (r686), part 3 — Q4KW prefill port (opt-in numeric arm)
+
+Port of the MIT `q4kw-rdna4.cuh` kernels from `ruuts/muse-glimmer-1.5-r9700` (their `0001` also contains the
+same `2xint2` hunk as our `0001`): lazy in-place Q4_K 16-row repack before graph capture, pure-INT32 Q8_G256
+WMMA decode (`T<=32`), 128x128 FP16-WMMA cooperative prefill (`T>32`), and fused gate+up+SwiGLU prefill/decode.
+The whole snapshot is `patches/2026-12-29-q4kw-prefill-optin.patch` (cumulative on r686: `0001` + `0002` +
+Q4KW WIP).  It is **opt-in and default OFF**: `GGML_CUDA_Q4KW=1` enables it; `GGML_CUDA_Q4KW_GLU=0` and
+`GGML_CUDA_Q4KW_CACHE=0` are A/B kills.  Only RDNA4 + Q4_K weights with `ne0 % 256 == 0`, `ne1 % 16 == 0`, F32
+src1/dst and contiguous operands are repacked; `token_embd`/non-MUL_MAT weights are blocked.  Guards were added
+so the delivery's stock fusions never read a repacked layout: dense pair (`mul_mat_q_pair`), few-row multi,
+row-concat, dual-output, `GLU -> MMQ down` and the `unary(sigmoid) -> MUL -> matmul` Q8_1 path (that one skipped
+writing the F32 activation the Q4KW matmul reads).  The activation cache is reset per graph and kept only across
+consecutive repacked MUL_MATs (Q/K/V and gate/up), invalidated after any other node/fused group; cache on/off
+width-probe hashes are identical (`4c05a2d148849102`), confirming no stale reuse.
+
+### Measurements (idle 1x R9700, current r686 + `0001` + `0002`, f16 KV)
+
+| arm | baseline | `GGML_CUDA_Q4KW=1` |
+|---|---:|---:|
+| `llama-bench pp512` (clean interleaved r5) | 1438.4 / 1453.3 ±1.3 t/s | **1752.8 / 1753.2 ±1.2 t/s** (+20.6 % .. +21.9 %) |
+| `llama-bench pp2048` (earlier clean r3) | 1409.6 ±11.0 t/s | **1702.8 ±15.7 t/s** (+20.8 %) |
+| `llama-bench pp16` | 478.5 ±48.8 t/s | 495.9 ±33.0 t/s (+3.6 %) |
+| quick 4867-token prompt | 3480-3510 ms / 1387-1398 t/s | **2950-2997 ms / 1624-1650 t/s** (-15.2 % prompt time) |
+| quick default temp 1.0 eval (128 tok) | 1278-1286 ms / 98.75-99.33 t/s (mean acc 4.23) | **1254-1274 ms / 99.70-101.25 t/s** (mean acc 4.06) |
+| quick default total prompt+eval | ~4790 ms | **~4212 ms (-11.5 %)** |
+| `llama-bench tg128` (plain T=1) | 37.31 ±0.00 t/s | 36.13 ±0.01 t/s (**-3.2 %**; before cache 34.96 / -6.3 %) |
+
+Baseline pp512 varied 1372-1453 t/s across the session with the box's power state (Q4KW read 1641 earlier, 1753
+at 237 W); the last interleaved pair is the table above.  Quick default acceptance differs because the temp-1.0
+draft diverges after the q4kw numeric change (gen tokens 208 vs 175), so the decode eval comparison is partly
+workload; fixed `p_cum=0` also read Q4KW ~3 % faster before the cache change (1250 vs 1292 ms).
+
+### Numeric / purity
+
+- Prefill-logit KLD gate (family-switch mode, Glimmer Q4_K_XL, `--ctx 2048 --chunks 3 --ub 2048`,
+  `--ab "GGML_CUDA_Q4KW=0"` vs `--candidate-env "GGML_CUDA_Q4KW=1"`): **mean KLD 0.000044, same-top-p 99.609 %**
+  (control same-kernel `-ub 256` 0.000340 / 99.251 %; base PPL 7.8166, control PPL 7.8221) — **PASS** within
+  rounding tolerance.  This exercises the FP16-WMMA prefill path; the Q8_G256 decode path still owes a
+  decode-width numeric gate before any default.
+- Same-seed greedy f16 text is identical to baseline (`452 chars sha=02b981f1f8ed`); `test-logits-width-probe`
+  PASS (worst maxdiff 0, all W1..8 on the Q4KW family).
+- Not promoted: default OFF, no delivery block, no TODO handle.  The T=1 decode regression means it is a
+  prefill/opt-in arm, not a default candidate yet.
+
+### Next leads (prefill + remaining decode)
+
+1. Tune the Q4KW decode path for T=1..8 (or fuse QKV+gate multi-projection as ruuts does) to remove the
+   remaining ~3 % plain-tg regression; the activation cache already recovered ~2.6 points.
+2. Run a decode-width KLD gate (`--ub` small / a scored decode-width point) on the Q8_G256 arithmetic before
+   any default decision; a maintainer promotion decision is also required for a numeric family switch.
+3. Re-test the `q8_0` FA staging row-extent idea (copy only attended rows, not full `n_ctx`) and draft-lattice
+   D2H/sync from part 2 after the prefill work.
+
 ## Reproduction / tools
 
 All commands pin `HIP_VISIBLE_DEVICES=0`, never run benchmarks in parallel, and `llama-cli` always gets

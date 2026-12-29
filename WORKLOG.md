@@ -15,6 +15,43 @@ index below.  That is the whole roll-over: one move, one row.
 
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
+## 261229.004 (r686, wip) -- `glimmer-30b-rdna4-opt` session 3 (prefill): Q4KW WIP opt-in arm pp512 1438-1453→1753 t/s (+21 %), 4.8k prompt 1398→1650 t/s, quick total -11.5 %
+
+**Campaign only — default path unchanged.**  No delivery block, no `patches/` change, no TODO handle.  Work is
+in [`wip/glimmer-30b-rdna4-opt/`](wip/glimmer-30b-rdna4-opt/README.md); cumulative WIP snapshot
+**`patches/2026-12-29-q4kw-prefill-optin.patch`** (r686 + `0001` + `0002` + Q4KW) is opt-in **default OFF**
+(`GGML_CUDA_Q4KW=1`; A/B kills `GGML_CUDA_Q4KW_GLU=0`, `GGML_CUDA_Q4KW_CACHE=0`).  `~/llama.cpp` `rdna-boosts`
+@ `8ae973615` working diff = that cumulative snapshot; `build-rocm` rebuilt at that tree; default quick remains
+99.3 t/s.
+
+**What landed in the WIP patch.**  Port of ruuts' MIT `q4kw-rdna4.cuh` (their `0001` has the same `2xint2` hunk
+as our `0001`): lazy in-place Q4_K 16-row repack before graph capture, pure-INT32 Q8_G256 WMMA decode (T<=32)
+with per-graph activation cache, 128x128 FP16-WMMA cooperative prefill (T>32), fused gate+up+SwiGLU
+prefill/decode.  Only RDNA4 Q4_K weights (`ne0%256=0`, `ne1%16=0`, F32 src1/dst, contiguous, not token_embd /
+non-MUL_MAT) are repacked.  Guards added so stock fusions never read repacked layouts: dense pair
+(`mul_mat_q_pair`), few-row multi, row-concat, dual-output, `GLU->MMQ down`, and `unary(sigmoid)->MUL->matmul`
+Q8_1 (that last one skipped F32 output, the cause of the first garbage-output debugging round).  Cache resets
+per graph, persists only across consecutive repacked MUL_MATs (Q/K/V, gate/up), invalidated after any other
+node/fused group; cache on/off width-probe hash identical `4c05a2d148849102`.
+
+**Measured (1x R9700, f16 KV, idle, sequential).**  `llama-bench pp512` clean interleaved pair base
+1438.4/1453.3 ±1.3 -> Q4KW **1752.8/1753.2 ±1.2 t/s** (+20.6..21.9 %; earlier runs 1641 as box power moved,
+237 W at the final pair); `pp2048` 1409.6 ±11.0 -> **1702.8 ±15.7** (+20.8 %); `pp16` 478.5 -> 495.9 (+3.6 %);
+quick 4867-token prompt 3480-3510 ms / 1387-1398 t/s -> **2950-2997 ms / 1624-1650 t/s** (-15.2 % prompt time);
+quick default temp1.0 eval 1278-1286 ms / 98.75-99.33 t/s -> **1254-1274 ms / 99.70-101.25 t/s** (acceptance
+4.06 vs 4.23 because temp-1.0 drafting diverges); quick prompt+eval total ~4790 -> **~4212 ms (-11.5 %)**;
+plain `tg128` 37.31 -> 36.13 t/s (-3.2 %; before cache 34.96 / -6.3 %, cache recovered ~2.6 points).
+
+**Numeric / purity.**  `scripts/gate-prefill-logits.sh --family-switch --ab "GGML_CUDA_Q4KW=0"
+--candidate-env "GGML_CUDA_Q4KW=1"` on Glimmer Q4_K_XL (`--ctx 2048 --chunks 3 --ub 2048`): **PASS mean KLD
+0.000044 / same-top-p 99.609 %**, control same-kernel `-ub 256` 0.000340 / 99.251 % (base PPL 7.8166, control
+7.8221); GPU journal clean.  Same-seed greedy f16 text identical (`02b981f1f8ed`); `test-logits-width-probe`
+PASS worst maxdiff 0.  The KLD point exercises the FP16-WMMA prefill path; the Q8_G256 decode arithmetic still
+owes a decode-width numeric gate and the maintainer a promotion decision (numeric family switch).
+
+**Next.**  Tune Q4KW T=1..8 decode / add multi-projection QKV fusion to remove the ~3 % plain-tg regression;
+run decode-width KLD; then re-test q8_0 FA staging row-extent and draft-lattice D2H/sync from 261229.003.
+
 ## 261229.003 (r686, wip) -- `glimmer-30b-rdna4-opt` session 2: RDNA4 `MMQ_FEW_MULTI` candidate (f16 quick 98.1→99.1-99.2 t/s), f16/q8 KV diagnosis, next leads
 
 **Campaign only — nothing in the delivery.**  No block, no `patches/` change, no TODO handle.  Work is in
