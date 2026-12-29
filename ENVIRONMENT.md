@@ -1972,3 +1972,46 @@ kill switch, and all are recorded as `exact` rows `r686-nemochonk-*` in
 `LLAMA_KV_ISWA_EQUAL_BATCH` (default ON; `=0` restores the per-sequence split) added in `v20-96585a55b-r689`
 (contributor PR #685, block `0012`) is catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §78.  No end-user option,
 tuning value or CLI flag was added.
+
+## 79. Bimodal MoE prefill arena (`--bimodal`, blocks `0012`/`0016`/`0019`, r693; **opt-in, default OFF**)
+
+`--bimodal on|off` (env `LLAMA_ARG_BIMODAL`) is an opt-in prefill residency mode for a host-resident MoE
+model on **one discrete GPU**.  It is OFF by default; the off value (or unset) leaves the default path
+unchanged.
+
+**Single-discrete-GPU guard.**  `--bimodal` is honoured only when the inferencing context is on exactly ONE
+physical discrete GPU: `ctx_type != LLAMA_CONTEXT_TYPE_MTP`, `model.n_devices_split() == 1`,
+`model.devices.size() == 1 && !model.devices[0].is_meta`, and the device type is `GGML_BACKEND_DEVICE_TYPE_GPU`.
+The MTP draft context silently disables the option (it shares the target's model/device, never the inferencing
+context the policy is defined for); layer/tensor/meta splits and integrated/non-discrete devices log a WARN
+(`--bimodal is only supported on a single discrete GPU; disabling it (...)`) and disable it.  Multi-device and
+split support is explicitly deferred.
+
+**What it does.**  On a multi-batch prefill (batch tokens > `n_ubatch`, or a prompt chunk with zero output
+rows), after the wide graph/transport decision and before compute, the expert cache enters bimodal mode:
+
+* every partial expert-cache table is evicted from the arena; existing complete identity layers are kept;
+* COMPLETE layers (all experts of gate/up/down, identity-resident) are packed into the free arena above the
+  prefill band floor (`ggml_cuda_slab_seed_floor(dev) + 256 MiB` margin), greedily in ascending layer-byte
+  order to maximise the layer count, forcing identity placement even where the heat-seed rule would decline;
+* an explicit `MOE_EXPERT_CACHE_MIB` / `MOE_EXPERT_CACHE_MIB_TOTAL` budget still caps the packing (an auto
+  budget is bounded by the arena free space alone);
+* the stood-down layers stream via staged prefill.  While bimodal is active, the scheduler prefers staged
+  prefill whenever staging is enabled and available, bypassing the exposure/ratio/width selector.  User disables
+  are respected (`GGML_SCHED_STAGE=0`, `GGML_SCHED_PIPELINE=0`, `GGML_SCHED_STAGE_SELECT=0`, a backend without
+  staging slots, or no carved staging region all leave the normal transport decision alone); with `--bimodal`
+  off the old transport selection path is unchanged;
+* the transport unit is sized from `llama_model::max_host_expert_layer_bytes()` (all routed roles in one layer)
+  because standing tables down makes the cache-aware fusions decline and the scheduler merges gate+up+down into
+  one split.
+
+At the prefill -> decode drop, `moe_cache_rearm()` leaves bimodal mode: it releases every complete-layer arena
+table, marks all non-pinned tables stood down/allocated, and runs the normal heat-seeded/marginal-mass rearm to
+rebuild the decode arena.  The state is also cleared on model teardown (`moe_cache_forget_all`).  A `-lv 4`
+census reports `moe_cache_bimodal_enter: bimodal prefill arena: evicted N partial table(s); kept K existing
+complete layer(s), pinned P complete layer(s) (...)`, `transport: --bimodal active -> STAGE (...)` and
+`moe_cache_rearm: bimodal prefill OFF: released N complete-layer arena table(s)`.
+
+| option | default | class | what it does |
+|---|---|---|---|
+| `--bimodal on\|off` / `LLAMA_ARG_BIMODAL` | `off` | **opt-in** | Complete-layer prefill arena; single discrete GPU only (other layouts WARN and disable).  Intended for wide prefill ubatches on a host-resident MoE model (e.g. `-ub 8192`): Qwen4-35B-A3B GSQ-RCO-Q4_K_S, 1x R9700, 16 GiB GPU ballast, heatmap pinned, 69 206-token prompt: `-ub 8192` prompt-eval **4914 -> 5301 t/s (+7.9 %)** on the final pair (earlier 4945 -> 5277, +6.7 %; one baseline outlier 4422) with 8 complete layers pinned (3008 MiB), 870 staged fills and 0 device gathers vs baseline 1059 gathers; `-ub 4096` is within the box's period-2 spread (5092 -> 5105 on the final pair; earlier 5170 -> 5127; prior 5103 -> 5189/5338; 11 layers pinned); `-ub 2048` is flat/no clear win (4887 -> 4792; earlier 4965 -> 4969); `-ub 512` is a **loss** (2279 -> 1982, -13 %) because forcing staged prefill at tiny ubatches loses the gather, so keep it for wide ubatches (`>= 2048`, clear at 8192).  Bimodal is a distinct residency configuration (`GREEDY-PURITY.md` §89); the recorded prefill-logit point is Qwen4-35B-A3B GSQ-RCO-Q4_K_S, `-c 1024 --chunks 1 --ub 512` with batch 1024, `-ncmoe 40 -lme mirror`, arena 4096 MiB, pins `MOE_EXPERT_HEATMAP=load,ROCBLAS_USE_HIPBLASLT=0,MOE_EXPERT_CACHE_MIB=4096`: `--bimodal on` vs `off` reads **-0.000001 mean KLD / 100.000 % same-top-p** (base PPL 3.6838).  Same-seed greedy text with the heatmap pinned is byte-identical on/off (`56 chars sha=b48d6e055c80` on the 69 206-token prompt, `-ub 8192`).  Gate: no dedicated gate yet; validated with `gate-prefill-logits.sh`, `gate-host-pool.sh`, greedy coherence (on/off/full-VRAM), MTP four-axis Protocol A, `llama-batched-bench -npl 1,4,8`, the `-lme 1` no-mirror arm and the induced-eviction arm (records: `archive/work/bimodal-slab/RESOLUTION.md`, `WORKLOG.md` 261229.023). |

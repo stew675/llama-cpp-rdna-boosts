@@ -53,6 +53,68 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261229.023 amendment (r693, `wip/bimodal-slab` promotion): `--bimodal on|off` complete-layer prefill arena (`0012` + `0016` + `0019`)
+
+**What it carries.**  An opt-in (`--bimodal on`, env `LLAMA_ARG_BIMODAL`; default off) complete-layer prefill
+arena for host-resident MoE models on ONE discrete GPU:
+
+* **Block `0012`** (`src/llama-model.h`, `src/llama-model.cpp`): `llama_model::max_host_expert_layer_bytes()`
+  -- the largest per-device host-expert set one layer carries across all routed roles (gate+up+down, or the
+  fused gate_up+down), used to size the staged transport unit when bimodal stands the cache fusions down and
+  the scheduler merges a layer's routed tables into one split.
+* **Block `0016`** (`ggml/src/ggml-cuda/moe-expert-cache.{cu,h}`, `ggml-cuda-slab.cu`, `ggml-cuda-vmm.h`):
+  `moe_cache_bimodal_enter()` / `moe_cache_bimodal_active()`, `ggml_cuda_slab_arena_free_above()` and the
+  `g_bimodal_prefill` / `g_bimodal_active` / `g_bimodal_force_identity` state.  On a multi-batch prefill the
+  cache evicts all partial tables, keeps existing complete identity layers, and packs as many COMPLETE layers
+  as fit above `ggml_cuda_slab_seed_floor(dev) + 256 MiB` in ascending layer-byte order (forcing identity
+  placement); an explicit per-device/total cache budget (`g_size_request[dev]`) still caps the packing while
+  an auto budget is bounded by the arena free space.  `moe_cache_rearm()` leaves bimodal mode (releases every
+  complete-layer arena table, stands all non-pinned tables down and runs the normal heat-seeded/marginal-mass
+  rearm); `moe_cache_forget_all()` clears the state at teardown so an aborted/teardown path cannot leave a
+  later context seeing a stale active mode.
+* **Block `0019`** (`common/arg.cpp`, `common/common.{h,cpp}`, `include/llama.h`, `src/llama-cparams.h`,
+  `src/llama-context.cpp`, `src/llama-context.h`, `ggml/include/ggml-backend.h`,
+  `ggml/src/ggml-backend-impl.h`, `ggml/src/ggml-backend.cpp`, `ggml/src/ggml-cuda/ggml-cuda.cu`,
+  `tools/{cli,completion,server}/README.md`): the `--bimodal on|off` / `LLAMA_ARG_BIMODAL` option and its
+  generated docs; the single-discrete-GPU guard in `llama_context` (MTP draft context silently disables;
+  layer/tensor/meta splits and integrated/non-discrete devices WARN and disable); the decode trigger
+  (batch tokens > `n_ubatch`, or a prompt chunk with zero output rows) and `prepare_ubatch` entry/exit wiring;
+  the transport-unit override (`max_host_expert_layer_bytes()` and the 3-input tail reserve); the backend/device
+  hooks `ggml_backend_dev_moe_cache_bimodal_enter/active`; and `sched_bimodal_force_stage()` in
+  `ggml-backend.cpp`, which makes `sched_stage_exposure_decides()` return STAGE and bypasses the `min_tokens`
+  gate only while bimodal is active and staging is enabled/available (respecting `GGML_SCHED_STAGE=0`,
+  `GGML_SCHED_PIPELINE=0`, `GGML_SCHED_STAGE_SELECT=0`, no staging-capable backend or no carved region);
+  with `--bimodal` off the old path is unchanged.
+
+**Placement.**  Folded with `scripts/fold-into-blocks.py` onto the r692 official chain (`base` `96585a55b`, old
+chain `0000`-`0019` tip `8833a303e`, after reversing the temporary `0300` hunk set so no promoted line lands in
+the temporary block; `0300` is replayed unchanged on top), then `make-patches.sh` + `make-release.sh --release
+v20-96585a55b-r693`.  Owners by last-touch: `llama-model.h` -> `0012`; `moe-expert-cache.{cu,h}`,
+`ggml-cuda-slab.cu`, `ggml-cuda-vmm.h` -> `0016`; the option/plumbing/scheduler/context/generated docs -> `0019`.
+No block added, renumbered or retired; no `TODO` item; `0300` remains temporary and untouched.
+
+**Evidence (gfx1201 / ROCm 10.2, Qwen4-35B-A3B GSQ-RCO-Q4_K_S, 1x R9700, 16 GiB GPU ballast,
+`MOE_EXPERT_HEATMAP=load`, `LLAMA_MTP_INGEST_TAIL=8192`, 69 206-token prompt (`/tmp/bimodal-64k.txt`,
+sha256 `062c6c43...`), `ctx=73728`, `-ncmoe 40 -lme mirror`, `--spec-type draft-mtp,ngram-mod
+--spec-draft-n-max 4 --spec-draft-p-min 0.05 --spec-draft-mtp-vocab auto`).**  `--bimodal on` vs `off`:
+`-ub 8192` prompt-eval **4914 -> 5301 t/s (+7.9 %)** on the final pair (earlier 4945 -> 5277, +6.7 %),
+pinned 8 complete layers (3008 MiB), 870 staged fills, 0 device gathers vs baseline 1059 gathers; `-ub 4096`
+within the box's period-2 spread (5092 -> 5105; earlier 5170 -> 5127; prior 5103 -> 5189/5338, 11 layers
+pinned); `-ub 2048` flat/no clear win (4887 -> 4792; earlier 4964 -> 4969, 14 layers pinned); `-ub 512` a loss
+(2279 -> 1982, -13 %, 13 layers pinned) because forced staged prefill at tiny ubatches loses the gather -- keep
+it for wide ubatches.  Same-seed greedy text on the 69 206-token prompt is byte-identical on/off (`56 chars
+sha=b48d6e055c80`); the no-mirror `-lme 1` arm and the induced-eviction arm exit clean and generate the same
+text; the prefill-logit point (Qwen4 GSQ, `-c 1024 --chunks 1 --ub 512` with batch 1024, `-ncmoe 40 -lme
+mirror`, arena 4096 MiB, pins `MOE_EXPERT_HEATMAP=load,ROCBLAS_USE_HIPBLASLT=0,MOE_EXPERT_CACHE_MIB=4096`)
+reads **-0.000001 mean KLD / 100.000 % same-top-p** (base PPL 3.6838).  Guard negative tests: `--device
+ROCm0,ROCm0 -sm layer` and `-sm tensor` (Meta wrapper) and `--device none` warn and disable; single R9700
+runs warn-free.  Explicit-budget fix verified: `MOE_EXPERT_CACHE_MIB=4096 --bimodal on` pins 10 complete layers
+(3836 MiB, `resident 3776.0 MiB (budget 4096 MiB/device)`), not the pre-fix 16 400 MiB.  Full validation is
+recorded in `WORKLOG.md` 261229.023 and `INVARIANTS.md` r693.
+
+**Records.**  `ENVIRONMENT.md` §79, `DIAGNOSTIC.md` §79, `MANIFESTS.md` block row `0012`/`0016`/`0019`,
+`INVARIANTS.md` r693, `WORKLOG.md` 261229.023, `archive/work/bimodal-slab/RESOLUTION.md`.
+
 ### 261229.021 amendment (r692, `wip/rdna4-to-rdna3/` I3): gfx11 routed-expert exact INT8-WMMA IQ / Q2_0 kernels (`0016`)
 
 **What it carries.**  `ggml/src/ggml-cuda/mmb.cu`'s gfx11 routed-expert exact INT8-WMMA harness

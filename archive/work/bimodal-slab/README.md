@@ -602,3 +602,58 @@ grep -E "model buffer size|KV buffer size|RS buffer size|SLAB_INIT" /tmp/probe.l
   bimodal mode would be sized against the same `aux` and should land after it is fixed.
 * `archive/work/expert-transfer-engine/README.md` §6/§7 — the ring sizing and the "shrinking the ring strands
   VRAM" measurement, i.e. the cheaper version of this lever.
+
+---
+
+## Campaign result — promoted to release r693 (2026-12-29)
+
+> **STATUS (2026-12-29): PROMOTED as `--bimodal on|off` (default off, env `LLAMA_ARG_BIMODAL`) in release
+> `v20-96585a55b-r693`; this campaign is archived at `archive/work/bimodal-slab/`.**  The original assessment
+> above found and shipped **S** at r292 (arena sizing).  The 2026-12-29 session implemented the strictly bimodal
+> prefill arena as an **opt-in** feature behind a single-discrete-GPU guard, ported it onto the r692 base,
+> folded it into existing blocks `0012` + `0016` + `0019` (no block added, renumbered or retired; temporary
+> `0300` untouched), fixed an explicit-cache-budget overshoot found in review, and validated it.  Full record:
+> `archive/work/bimodal-slab/RESOLUTION.md`, `WORKLOG.md` 261229.023, `INVARIANTS.md` r693,
+> `patches/README.md` 261229.023, `ENVIRONMENT.md`/`DIAGNOSTIC.md` §79.
+
+**What shipped.**  `--bimodal on|off` (`LLAMA_ARG_BIMODAL`, default off) for host-resident MoE models on ONE
+discrete GPU.  The guard disables the option silently for an MTP draft context and with a WARN + disable for
+layer/tensor/meta splits, integrated/non-discrete devices, or a CPU-only layout.  On a multi-batch prefill
+(batch tokens > `n_ubatch`, or a prompt chunk with zero output rows) `moe_cache_bimodal_enter()` evicts every
+partial table, keeps existing complete identity layers, and packs as many COMPLETE layers as fit above
+`ggml_cuda_slab_seed_floor(dev) + 256 MiB` in ascending layer-byte order, forcing identity placement.  An
+explicit `MOE_EXPERT_CACHE_MIB` / `MOE_EXPERT_CACHE_MIB_TOTAL` budget still caps the packing (auto is bounded by
+the arena free space).  While active, staged prefill is preferred (bypassing the first-graph/exposure/ratio/width
+and `min_tokens` gates) unless staging is user-disabled (`GGML_SCHED_STAGE=0`, `GGML_SCHED_PIPELINE=0`,
+`GGML_SCHED_STAGE_SELECT=0`, no staging-capable backend or no carved staging region); the transport unit is sized
+from `llama_model::max_host_expert_layer_bytes()`.  At the prefill -> decode drop `moe_cache_rearm()` releases
+every complete-layer arena table, marks non-pinned tables stood down and rebuilds the heat-seeded arena; the
+state is also cleared in `moe_cache_forget_all()` at teardown.
+
+**Measured (gfx1201 / ROCm 10.2, Qwen4-35B-A3B GSQ-RCO-Q4_K_S, 1x R9700, 16 GiB GPU ballast,
+`MOE_EXPERT_HEATMAP=load`, `LLAMA_MTP_INGEST_TAIL=8192`, 69 206-token prompt, `ctx=73728`, `-ncmoe 40 -lme
+mirror`, `--spec-type draft-mtp,ngram-mod --spec-draft-n-max 4 --spec-draft-p-min 0.05
+--spec-draft-mtp-vocab auto`, runme env).**  `--bimodal on` vs `off`:
+
+| `-ub` | baseline prompt-eval | bimodal prompt-eval | delta | pinned layers | notes |
+|---:|---:|---:|---:|---:|---|
+| 8192 | 4913.7 t/s | **5300.6 t/s** | **+7.9 %** | 8 (3008 MiB) | 870 staged fills, 0 device gathers vs baseline 1059 gathers (earlier pre-fix pair 4945.4 -> 5276.8, +6.7 %; one baseline outlier 4421.5) |
+| 4096 | 5092.0 t/s | 5105.3 t/s | +0.3 % (box noise; earlier 5170.4 -> 5127.3; prior 5103 -> 5189/5338) | 11 (4250 MiB) | host traffic 191139 -> 206496 MiB; within period-2 spread |
+| 2048 | 4887.0 t/s | 4791.5 t/s | -2.0 % (earlier 4964.5 -> 4968.8, flat) | 14 (5492 MiB) | host traffic 330111 -> 368096 MiB |
+| 512 | 2278.8 t/s | 1981.7 t/s | **-13.0 %** | 13 (5078 MiB) | forced staged prefill at tiny ubatches loses the gather; keep to wide ubatches |
+
+Same-seed greedy text on the 69 206-token prompt is byte-identical on/off (`56 chars sha=b48d6e055c80`).  The
+prefill-logit point (Qwen4 GSQ, `-c 1024 --chunks 1 --ub 512` with batch 1024, `-ncmoe 40 -lme mirror`, arena
+4096 MiB, pins `MOE_EXPERT_HEATMAP=load,ROCBLAS_USE_HIPBLASLT=0,MOE_EXPERT_CACHE_MIB=4096`) reads
+**-0.000001 mean KLD / 100.000 % same-top-p** (base PPL 3.6838).  No-mirror `-lme 1` correctness arm and the
+induced-eviction arm were clean; the guard negative arms (`--device ROCm0,ROCm0 -sm layer` / `-sm tensor` Meta,
+`--device none`) WARN and disable; single R9700 is warning-free.
+
+**Findings fixed in review.**  (1) `moe_cache_bimodal_enter()` used only the slab free space and packed all
+16 400 MiB of host experts with `MOE_EXPERT_CACHE_MIB=4096`; it now caps by `g_size_request[dev]` (verified:
+10 layers = 3836 MiB, `resident 3776.0 MiB (budget 4096 MiB/device)`).  (2) `moe_cache_forget_all()` now clears
+the bimodal state so an aborted/teardown path cannot leave a later context seeing a stale active mode.
+
+**Known trade / residual.**  `--bimodal` is opt-in and helps wide prefill ubatches; at `-ub 512` it is a ~13 %
+loss because forcing staged prefill loses the device gather (the behaviour is documented in `ENVIRONMENT.md`
+§79).  Multi-device/split support is deferred (the guard disables it).

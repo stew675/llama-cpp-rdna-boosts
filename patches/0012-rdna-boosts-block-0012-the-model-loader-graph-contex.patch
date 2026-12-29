@@ -1,4 +1,4 @@
-From cbfff87f9f5b2288682862ec21f471b45832b89b Mon Sep 17 00:00:00 2001
+From c2394c36693dbe8d08f178745328c3f8610e3b07 Mon Sep 17 00:00:00 2001
 From: Stew Forster <ci@rdna-boosts.invalid>
 Date: Sun, 6 Dec 2026 22:37:43 -0600
 Subject: [PATCH 12/20] rdna-boosts: block 0012: the model/loader/graph/context
@@ -622,7 +622,7 @@ Nano UD-Q4_K_XL 2x R9700 -sm tensor q8_0 -ub 1024 vs LLAMA_NEMOCHONK_SPARSE_ATTN
  src/llama-model-loader.cpp                    |   378 +-
  src/llama-model-loader.h                      |   313 +-
  src/llama-model.cpp                           |   714 +-
- src/llama-model.h                             |   106 +-
+ src/llama-model.h                             |   111 +-
  src/llama-mtp-vocab-plan.h                    |   630 +
  src/llama-quant.cpp                           |    20 +-
  src/llama-sampler.cpp                         |   108 +-
@@ -656,7 +656,7 @@ Nano UD-Q4_K_XL 2x R9700 -sm tensor q8_0 -ub 1024 vs LLAMA_NEMOCHONK_SPARSE_ATTN
  tests/test-sched-nosplit.cpp                  |   788 +
  tools/cli/cli.cpp                             |     6 +
  tools/completion/completion.cpp               |     8 +-
- 170 files changed, 49584 insertions(+), 2199 deletions(-)
+ 170 files changed, 49589 insertions(+), 2199 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/gdn-conv-body.inc
  create mode 100644 ggml/src/ggml-cuda/moe-host-pool-overflow-plan.h
  create mode 100644 ggml/src/ggml-cuda/moe-span-ring-plan.h
@@ -59901,7 +59901,7 @@ index ff3d435b1..91c0dc028 100644
      if (i < 0 || i >= (int)model->devices.size()) {
          return nullptr;
 diff --git a/src/llama-model.h b/src/llama-model.h
-index 61f2624c2..93bd98dfb 100644
+index 61f2624c2..d82903e80 100644
 --- a/src/llama-model.h
 +++ b/src/llama-model.h
 @@ -7,6 +7,7 @@
@@ -60012,7 +60012,7 @@ index 61f2624c2..93bd98dfb 100644
      size_t max_host_weight_tensor_bytes() const;
  
      // issue #164: the largest per-device slice of a host-resident expert table (see
-@@ -1069,16 +1116,47 @@ struct llama_model {
+@@ -1069,16 +1116,52 @@ struct llama_model {
      // buffer has to hold, and the split is not necessarily even (it is granularity-rounded).
      size_t max_host_expert_slice_bytes() const;
  
@@ -60021,6 +60021,11 @@ index 61f2624c2..93bd98dfb 100644
 +    // a same-layer up+gate pair that the prefill split merge puts in one split; summing the two tables'
 +    // per-device slices is what keeps the transport region's per-slot capacity able to hold the merged buffer.
 +    size_t max_host_expert_split_bytes(bool merge_up_gate) const;
++
++    // --bimodal: the largest host-expert set one LAYER carries per device (all roles: gate+up+down,
++    // or fused gate_up+down).  When the cache fusions stand down, the scheduler merges all a layer's
++    // routed tables into one split, so the transport unit must cover the whole layer.
++    size_t max_host_expert_layer_bytes() const;
 +
      // TODO #124: true when a tensor split MIRRORS this model's KV cache on every device instead of sharding
      // it along the KV-head axis -- the same rule the split-state callback applies to `cache_k_*`/`cache_v_*`
@@ -60060,7 +60065,7 @@ index 61f2624c2..93bd98dfb 100644
  
      ggml_backend_dev_t dev_layer(int il) const;
      ggml_backend_dev_t dev_output() const;
-@@ -1094,6 +1172,22 @@ struct llama_model {
+@@ -1094,6 +1177,22 @@ struct llama_model {
  
      // same, for the keys of the lightning indexer
      virtual llama_rope_params get_rope_params_indexer(const llama_cparams & cparams, int il) const;
@@ -60083,7 +60088,7 @@ index 61f2624c2..93bd98dfb 100644
  
      // the YaRN attention factor before the ggml cancellation and rope_attn_factor multiplier
      // models override it to interpret legacy GGUF rope.scaling.* keys
-@@ -1139,6 +1233,14 @@ struct llama_model {
+@@ -1139,6 +1238,14 @@ struct llama_model {
      virtual void load_arch_tensors(llama_model_loader & ml) = 0;
      virtual std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const = 0;
  

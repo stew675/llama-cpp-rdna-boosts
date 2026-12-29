@@ -15,6 +15,82 @@ index below.  That is the whole roll-over: one move, one row.
 
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
+## 261229.023 (r693) -- `wip/bimodal-slab/` promoted as `--bimodal on|off` (complete-layer prefill arena, default off, single discrete GPU) in blocks `0012` + `0016` + `0019`; release `v20-96585a55b-r693` prepared
+
+**Promoted (maintainer-approved campaign).**  The opt-in bimodal MoE prefill arena from `wip/bimodal-slab/`
+(archived whole to [`archive/work/bimodal-slab/`](archive/work/bimodal-slab/RESOLUTION.md), no stub left;
+`wip/CAMPAIGNS.md` updated): `--bimodal on|off` (`LLAMA_ARG_BIMODAL`, default off) for host-resident MoE models
+on ONE discrete GPU.  Guard: MTP draft context silently disables; layer/tensor/meta splits, integrated/
+non-discrete devices and CPU-only layouts WARN and disable.  On a multi-batch prefill (batch tokens > `n_ubatch`,
+or a prompt chunk with zero output rows), after the wide graph/transport decision and before compute,
+`moe_cache_bimodal_enter()` evicts every partial table, keeps existing complete identity layers, and packs as
+many COMPLETE layers (all experts of gate/up/down, identity-resident) as fit above
+`ggml_cuda_slab_seed_floor(dev) + 256 MiB` in ascending layer-byte order, forcing identity placement; an explicit
+`MOE_EXPERT_CACHE_MIB` / `MOE_EXPERT_CACHE_MIB_TOTAL` budget still caps the packing via `g_size_request[dev]`.
+At the prefill -> decode drop `moe_cache_rearm()` releases all complete-layer tables, stands non-pinned tables
+down and rebuilds the heat-seeded arena; `moe_cache_forget_all()` clears the state on teardown.  While active,
+`sched_bimodal_force_stage()` prefers staged prefill (bypassing first-graph/exposure/ratio/width and
+`min_tokens`) only when staging is enabled/available, respecting `GGML_SCHED_STAGE=0`,
+`GGML_SCHED_PIPELINE=0`, `GGML_SCHED_STAGE_SELECT=0`, no staging backend or no carved region; the transport unit
+is sized from `llama_model::max_host_expert_layer_bytes()` with a 3-input tail reserve.  No block added,
+renumbered or retired; temporary `0300` untouched.
+
+**Placement / fold.**  Ported the saved r691 prototype diff cleanly onto the r692 base, cleaned WIP/PoC
+comments and help text, regenerated `tools/{cli,completion,server}/README.md`, then folded with
+`scripts/fold-into-blocks.py` onto the r692 official chain (`--base 96585a55b --old-tip 8833a303e`, with the
+temporary `0300` diff reversed so no promoted line lands in `0300` and replayed unchanged on top):
+`src/llama-model.h` -> `0012`; `moe-expert-cache.{cu,h}`, `ggml-cuda-slab.cu`, `ggml-cuda-vmm.h` -> `0016`; the
+option/plumbing/scheduler/context/generated docs -> `0019`.  `scripts/make-patches.sh` +
+`scripts/make-release.sh --release v20-96585a55b-r693`: base `96585a55b`, tree
+`6d1dd00bac8e31e4749c21b87814b84873a41c24`, derived tip `2596623e1`, 20 official + `0300` = 21 default, 0
+optional.  Docs updated: `ENVIRONMENT.md` §79, `DIAGNOSTIC.md` §79, `patches/README.md` 261229.023,
+`MANIFESTS.md` block row, `INVARIANTS.md` r693, campaign `README.md` + `RESOLUTION.md`, `wip/CAMPAIGNS.md`;
+`CONTRIBUTORS.md` unchanged (no external credit).
+
+**Findings fixed in review.**  (1) The prototype's `moe_cache_bimodal_enter()` ignored an explicit cache budget:
+with `MOE_EXPERT_CACHE_MIB=4096` it packed all 16 400 MiB of host experts; now capped by `g_size_request[dev]`
+(verified: 10 complete layers = 3836 MiB, `resident 3776.0 MiB (budget 4096 MiB/device)`, identical PPL).  (2)
+`moe_cache_forget_all()` now resets the bimodal state so an aborted/teardown path cannot leave a later context
+seeing a stale active mode.
+
+**Measured (gfx1201 / ROCm 10.2, Qwen4-35B-A3B GSQ-RCO-Q4_K_S, 1x R9700, 16 GiB GPU ballast,
+`MOE_EXPERT_HEATMAP=load`, `LLAMA_MTP_INGEST_TAIL=8192`, 69 206-token prompt, `ctx=73728`, `-ncmoe 40 -lme
+mirror`, `draft-mtp,ngram-mod n_max 4 p_min 0.05 vocab auto`, runme env).**  `--bimodal on` vs `off` prompt-eval:
+`-ub 8192` final pair **4913.7 -> 5300.6 t/s (+7.9 %)**, earlier pre-fix pair 4945.4 -> 5276.8 (+6.7 %; one
+baseline outlier 4421.5); 8 complete layers pinned (3008 MiB), 870 staged fills, 0 device gathers vs baseline
+1059.  `-ub 4096` final pair 5092.0 -> 5105.3 (+0.3 %), earlier 5170.4 -> 5127.3 (within the box's period-2
+spread; prior 5103 -> 5189/5338; 11 layers pinned; host traffic 191139 -> 206496 MiB).  `-ub 2048` final pair
+4887.0 -> 4791.5 (earlier 4964.5 -> 4968.8; flat/no clear win; 14 layers).  `-ub 512` 2278.8 -> 1981.7
+(**-13.0 %**, 13 layers) -- a documented trade: forced staged prefill at tiny ubatches loses the gather, so the
+option is for wide ubatches (`>= 2048`, clear at 8192).  Same-seed greedy text on/off is byte-identical
+(`56 chars sha=b48d6e055c80`); full-VRAM control (`-ncmoe 0`) reads 5561.2/5556.2 t/s on/off with the same text.
+Bimodal prefill-logit point (Qwen4 GSQ, `-c 1024 --chunks 1 --ub 512` with batch 1024, `-ncmoe 40 -lme mirror`,
+arena 4096 MiB, pins `MOE_EXPERT_HEATMAP=load,ROCBLAS_USE_HIPBLASLT=0,MOE_EXPERT_CACHE_MIB=4096`) off vs on:
+**-0.000001 mean KLD / 100.000 % same-top-p** (base PPL 3.6838).  Transport-disabled arms
+(`GGML_SCHED_STAGE=0`, `GGML_SCHED_PIPELINE=0`, `GGML_SCHED_STAGE_SELECT=0`) all exit clean with the normal
+gather decision and no forced-STAGE line (text `4986571caf93`).  No-mirror `-lme 1` baseline vs bimodal: both
+clean, same greedy text (`48 chars sha=4986571caf93`; bimodal pinned 10 layers 3836 MiB, released 30 tables at the
+drop, `arena 7564.9 MiB`); induced mid-prefill eviction observed on the `-ub 4096`/`-ub 2048`/no-mirror bimodal
+arms (`evicted 132/138 MiB ... 1-2 table(s) stood down`) with all 120 tables rearmed at the drop.  Guard negative
+arms (`--device ROCm0,ROCm0 -sm layer` / `-sm tensor` Meta, `--device none`) WARN and disable; single R9700
+warning-free.
+
+**Validation on the release tree (`6d1dd00bac8e31e4749c21b87814b84873a41c24`, build rc 0).**
+`scripts/validate-set.sh` PASS (strict 21/21 fresh-tarball apply, tree match, whitespace OK, closure 17 within
+ratchet 32, block syntax 73 within 76, rung 0 unexplained / 0 moved / 1 new option, hub churn code-only in
+`common/common.h`, `ggml/include/ggml-backend.h`, `include/llama.h`, `src/llama-model.h`); `check-gen-docs.sh` OK;
+`check-shlib-symbols.sh` 16/16; `check-credit.sh` 67 handles / 266 rows / 0 debt; `check-offline-tests.sh` PASS
+(4 environment-exempt, 1 stale-cache refresh); `check-gpu-faults.sh` clean over the validation window; canonical
+`gate-prefill-logits.sh` (27B Q8_0, ctx 512, ch 40) **0.000017 / 99.922 %**; `gate-host-pool.sh` **64/64** on
+Flash-Next GSQ-RCO-IQ3_S (text `50 chars sha=8e7cb6422ad1`, pinlate KLD 0.000000 / 100.000 %; primary box has
+one R9700, so `GPU2=0,0` ran the `tsplit` arms as single-device arms -- true 2-device tensor geometry and the
+integrated-GPU guard branch were not exercised here); MTP four-axis Protocol A (Qwen3.6-35B-A3B UD-Q4_K_M,
+1 GPU, `-n 3000`, bf16 KV, `-b/-ub 1024`, `ROCBLAS_USE_HIPBLASLT=0`, draft-mtp n3 vs none): `none == draft-mtp`
+all four axes (R `8910 sha=2410a21f3f75`, P `5910 sha=4ee8cc6513e5`, C `12666 sha=cc067c8ccfd9`, K
+`2167 sha=5ebd156073f6`; acceptance 0.75801 / 0.71993 / 0.87874 / 0.99462; rates 121.7->229.3 / 118.7->214.5 /
+121.1->254.0 / 121.8->278.8 t/s); `llama-batched-bench -npp 16 -ntg 32 -npl 1,4,8` (Qwen3.8-27B Q8_0, 1 GPU,
+`-b 2048 -ub 512`, q8_0 KV) rc 0 (TG 19.27 / 73.77 / 132.14 t/s).  Release actions (commit/tag/push, fork refresh, container publish/verify) are pending maintainer confirmation of the block placement and findings (this entry records the prepared release).
+
 ## 261229.022 (r692) -- release actions: `v20-96585a55b-r692` tagged/pushed, fork `rdna-boosts` refreshed and pushed, container images published and verified; cross-arch release-tree validation on gfx1151
 
 **Release state.**  Promotion commit `d0a5961428f74eb2d1bb92dde46c4da77fad3453` on `main` (fast-forwarded from

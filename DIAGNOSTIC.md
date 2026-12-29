@@ -3385,3 +3385,11 @@ switches off at the same point, base PPL 3.6965, 0.000000 / 100.000 %).  Evidenc
 | variable | default | class | what it does |
 |---|---|---|---|
 | `LLAMA_KV_ISWA_EQUAL_BATCH` | **on** | **kill-switch** | `0` restores the per-sequence `split_seq` split for a non-causal / embeddings (`embd_all`) batch on an iSWA KV cache with one stream per sequence (`--no-kv-unified`); unset or non-zero lets a batch whose sequences are all single-sequence sets of the same token count and fit one ubatch take `split_equal()` instead, so the draft blocks of several server slots (e.g. DFlash/DFlash2 under `-np N --no-kv-unified`) run as one drafter pass instead of one pass per slot.  Every other batch (unequal lengths, a coupled token, one sequence, or a batch wider than `n_ubatch`) keeps the per-sequence split.  With two or more slots the merged drafter batch changes draft rounding and acceptance (a new numerics reference, `GREEDY-PURITY.md` §145); one slot is byte-identical to the pre-r689 path.  `LLAMA_KV_ISWA_EQUAL_BATCH=0` reproduces the pre-r689 per-sequence split byte-for-byte (same text and acceptance as r688 on the 2-slot greedy n7 arm).  The predicate's acceptance/decline branches and `split_equal` whole-sequence result are covered by `tests/test-batch-alloc.cpp` (`seqs_equal_predicate`); the measured arms are in `benchmarks/2026-12-29-pr685-drafts-one-pass.md`. |
+
+## 79. (pointer) Bimodal MoE prefill arena (`--bimodal`, blocks `0012`/`0016`/`0019`, r693) — an opt-in user option, not a diagnostic
+
+`--bimodal on|off` (`LLAMA_ARG_BIMODAL`, default off) is the end-user opt-in catalogued in
+[`ENVIRONMENT.md`](ENVIRONMENT.md) §79.  It adds no separate diagnostic variable: `--bimodal off` is its own
+kill-switch and the `-lv 4` `moe_cache_bimodal_enter` / `transport: --bimodal active -> STAGE` /
+`moe_cache_rearm: bimodal prefill OFF` lines are the mechanism censuses.  The prefill/staging user disables it
+respects are the existing `GGML_SCHED_STAGE`, `GGML_SCHED_PIPELINE` and `GGML_SCHED_STAGE_SELECT` switches.
