@@ -91,7 +91,7 @@ chain `0000`-`0019` tip `8833a303e`, after reversing the temporary `0300` hunk s
 the temporary block; `0300` is replayed unchanged on top), then `make-patches.sh` + `make-release.sh --release
 v20-96585a55b-r693`.  Owners by last-touch: `llama-model.h` -> `0012`; `moe-expert-cache.{cu,h}`,
 `ggml-cuda-slab.cu`, `ggml-cuda-vmm.h` -> `0016`; the option/plumbing/scheduler/context/generated docs -> `0019`.
-No block added, renumbered or retired; no `TODO` item; `0300` remains temporary and untouched.
+No block added, renumbered or retired; `0300` remains temporary and untouched; the deferred multi-device/split follow-up is `TODO` #510 (maintainer-requested at r693).
 
 **Evidence (gfx1201 / ROCm 10.2, Qwen4-35B-A3B GSQ-RCO-Q4_K_S, 1x R9700, 16 GiB GPU ballast,
 `MOE_EXPERT_HEATMAP=load`, `LLAMA_MTP_INGEST_TAIL=8192`, 69 206-token prompt (`/tmp/bimodal-64k.txt`,

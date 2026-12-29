@@ -15,6 +15,35 @@ index below.  That is the whole roll-over: one move, one row.
 
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
+## 261229.024 (r693) -- release actions: `v20-96585a55b-r693` tagged/pushed, personal fork `rdna-boosts` refreshed and pushed; container publish/verify still owed (radiance worker build not waited on); TODO #510 filed for multi-device `--bimodal`
+
+**Release state.**  Promotion commit `9dad7cee0d48b1c3f3566c7ad85858cdaf2121cd` on `main` (fast-forwarded from
+`origin/main` `091cbb378`) tagged annotated **`v20-96585a55b-r693`** (tag object
+`b906090da7e489c2bedf442505933a9437ffbc4a`) and pushed to origin `main` + tag
+(`git ls-remote origin refs/heads/main refs/tags/v20-96585a55b-r693` -> `9dad7cee0` / `b906090da`); this
+post-release record commit follows it on `main`.  `release.json` = `v20-96585a55b-r693` (base `96585a55b`,
+base_tree `df62369cce6e7bd3ca402a48988487746f25455c`, tree
+`6d1dd00bac8e31e4749c21b87814b84873a41c24`, derived tip `2596623e1`, 20 official + `0300` = 21 default blocks,
+0 optional).
+
+**Personal fork.**  `scripts/fork-refresh.sh --push --yes`: strict 21/21 apply at `96585a55b`; applied tree
+`6d1dd00bac8e31e4749c21b87814b84873a41c24` == `release.json.tree`; applied tip `2596623e1` == `release.json.tip`;
+force-with-lease push to `git@github.com:stew675/llama.cpp.git` `rdna-boosts`
+(`e0e7ee1df -> 2596623e1`, personal fork only).
+
+**Containers (owed, not waited on).**  `scripts/build-containers.sh --verify-only` immediately after the tag
+reported `3 missing, 0 stale, 0 module-coverage, 0 unverifiable, 3/6 present` for `v20-96585a55b-r693` (missing
+the two immutable release tags and the module-coverage check; the moving tags still resolved to the r692 digest
+`sha256:468a6d2e4ac5`).  The off-host worker watcher (`scripts/container-watch.sh` on `radiance`) was still
+building after ~10 min and the maintainer elected not to wait (the worker build was going to take over an hour);
+re-run `scripts/build-containers.sh --verify-only` once the worker reports `v20-96585a55b-r693 pushed`.  No
+container build ran on the primary box.
+
+**TODO #510.**  The maintainer requested a `TODO.md` item for the deferred follow-up: enable `--bimodal on` for
+multi-device `-sm layer` and `-sm tensor` splits.  Filed as `TODO` #510 (next free handle bumped to #511), with
+the design/validation requirements and records; `ENVIRONMENT.md` §79, `patches/README.md` 261229.023 and
+`archive/work/bimodal-slab/RESOLUTION.md` cross-reference it.  No delivery patch changed (docs only).
+
 ## 261229.023 (r693) -- `wip/bimodal-slab/` promoted as `--bimodal on|off` (complete-layer prefill arena, default off, single discrete GPU) in blocks `0012` + `0016` + `0019`; release `v20-96585a55b-r693` prepared
 
 **Promoted (maintainer-approved campaign).**  The opt-in bimodal MoE prefill arena from `wip/bimodal-slab/`

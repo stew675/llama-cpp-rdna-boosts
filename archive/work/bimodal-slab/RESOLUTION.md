@@ -56,6 +56,6 @@ teardown path that never reaches `moe_cache_rearm()` cannot leave a later contex
 
 **Known trade / residuals.**  `--bimodal` is opt-in (OFF by default) and intended for wide prefill ubatches;
 at `-ub 512` it loses ~13 % because forced staged prefill at tiny ubatches loses the device gather.  Multi-device /
-split support is deferred and explicitly disabled by the guard.  The primary box has one R9700, so the
+split support is deferred and explicitly disabled by the guard (`TODO` #510, maintainer-requested at r693).  The primary box has one R9700, so the
 integrated-GPU branch and true 2-device tensor-split arms were not exercised here; the guard's multi-device/meta
 and CPU-only paths were exercised.

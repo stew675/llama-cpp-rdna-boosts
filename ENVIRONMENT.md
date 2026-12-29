@@ -1985,7 +1985,7 @@ physical discrete GPU: `ctx_type != LLAMA_CONTEXT_TYPE_MTP`, `model.n_devices_sp
 The MTP draft context silently disables the option (it shares the target's model/device, never the inferencing
 context the policy is defined for); layer/tensor/meta splits and integrated/non-discrete devices log a WARN
 (`--bimodal is only supported on a single discrete GPU; disabling it (...)`) and disable it.  Multi-device and
-split support is explicitly deferred.
+split support is explicitly deferred (`TODO` #510).
 
 **What it does.**  On a multi-batch prefill (batch tokens > `n_ubatch`, or a prompt chunk with zero output
 rows), after the wide graph/transport decision and before compute, the expert cache enters bimodal mode:

@@ -31,7 +31,7 @@ still means the same subject after that item is closed and removed from this fil
 
 ## The open list
 
-**Next free handle: `#510`** — take this number for a new row and increment this line.  It is a bookmark, not an
+**Next free handle: `#511`** — take this number for a new row and increment this line.  It is a bookmark, not an
 item: it has no row and no detail section, and the number is a real handle the moment a row takes it.
 
 | # | subject | kind | status |
@@ -42,6 +42,7 @@ item: it has no row and no detail section, and the number is a real handle the m
 | **507** | cross-arch builds/tests for the released BF16 activation changes on `fingon` (gfx1100/RDNA3) and `halo` (gfx1151/RDNA3.5) | validation / owed gate | **OPEN** — series applied/tree matched on both remotes in the campaign session, but the cold rebuild/tests were not completed and the remote checkouts were restored clean — §507 |
 | **508** | BF16 server-MTP short-arm regression vs F32: prefill -3.6 %, MTP decode -11.4 % on Qwen4 Q4_K_M + external MTP head despite identical output/acceptance | investigation / perf finding | **OPEN** — reproducing on r685 and deciding/fixing is owed before BF16 server-MTP can be called at parity — §508 |
 | **509** | BF16-weight (`wtype 2`) HC gates stay on cuBLAS/`DSV4_HC_PRE` rather than the fused `hc_gate_mix` path | accepted optimization gap (by design) | **OPEN** — a BF16-WMMA gate was deliberately not added because it is not chain-exact; revisit only with a chain-exact design — §509 |
+| **510** | enable `--bimodal on` for multi-device layer and tensor splits (`-sm layer` / `-sm tensor`) | feature follow-up / deferred multi-device support | **OPEN** — the r693 promotion restricts `--bimodal` to one physical discrete GPU and WARN-disables it on split/Meta layouts; multi-device design and validation are deferred — §510 |
 
 **Two allocation mistakes are on the record, and both are left in place because renumbering would break the dated
 records** (the commit messages that cite them are immutable).  The r187-r189 sessions allocated `#190`-`#196` (and
@@ -220,6 +221,38 @@ documented design limitation, not a regression.
 **Re-entry.**  A chain-exact BF16-WMMA gate arithmetic proposal or a measured prefill win that justifies one.
 Record: `archive/work/bf16-activation-perf/MEASUREMENTS.md` §17, `WORKLOG.md` 261228.029/031.
 
+
+### 510. Enable `--bimodal on` for multi-device layer and tensor splits (`-sm layer` / `-sm tensor`)
+
+**Status.**  Requested by the maintainer on 2026-12-29 at the r693 promotion.  The shipped `--bimodal` option is
+restricted by the single-discrete-GPU guard in `llama_context` (`src/llama-context.cpp`, block `0019`): it is
+honoured only when `model.n_devices_split() == 1`, `model.devices.size() == 1 && !model.devices[0].is_meta`, and
+the device is a discrete `GGML_BACKEND_DEVICE_TYPE_GPU`.  A layer split (`model.devices.size() > 1`), a tensor
+split / Meta wrapper (`is_meta` or `n_devices_split() > 1`), and integrated/non-discrete devices currently log
+`--bimodal is only supported on a single discrete GPU; disabling it (...)` and keep the default path.  The
+MTP draft context silently disables it by design and should stay disabled for the draft context.
+
+**What enabling it requires.**  Extend the bimodal prefill arena policy beyond one physical GPU:
+- per-device complete-layer packing across a layer split (each device owns its layers' tables; the
+  `ggml_cuda_slab_arena_free_above` / `moe_cache_bimodal_enter` packing loop and the `g_size_request[dev]`
+  budget cap now assume one device — verify each device's own floor/budget and layer ownership);
+- tensor-split / Meta-wrapper handling (the cache tables are sliced/hosted per device under the Meta backend;
+  the existing `moe_cache_bimodal_enter` skips mixed-device layers and the guard rejects Meta wrappers, so the
+  per-device slice/identity/residency registration and `moe_cache_rearm` release path must be designed for a
+  split);
+- scheduler staged-prefill preference (`sched_bimodal_force_stage` and the transport-unit sizing in
+  `src/llama-context.cpp`) on every participating backend/device, including per-device transport rings and the
+  Meta/whole-split upload path;
+- guard updates and WARN/mechanism census wording, with the single-GPU behaviour unchanged.
+
+**Validation owed when implemented.**  Greedy same-seed coherence with the heatmap pinned on 2+ devices for
+`-sm layer` and `-sm tensor` (the primary box has one R9700; `fingon`/`halo` or another multi-device box is
+required), `scripts/gate-host-pool.sh`'s true 2-device `tsplit` arms, `gate-prefill-logits.sh` default and
+bimodal points, MTP four-axis Protocol A and `llama-batched-bench -npl 1,4,8`, plus an induced-eviction arm on
+each layout.  Until then multi-device/split support is deferred and `--bimodal` stays single-discrete-GPU only.
+
+**Record.**  `WORKLOG.md` 261229.023 (promotion; multi-device deferred), `ENVIRONMENT.md`/`DIAGNOSTIC.md` §79,
+`patches/README.md` 261229.023, `archive/work/bimodal-slab/RESOLUTION.md`.
 
 ---
 
