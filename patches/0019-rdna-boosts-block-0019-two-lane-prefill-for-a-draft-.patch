@@ -1,4 +1,4 @@
-From bd1b11c116de34a3ed661207bd2602b7d0f5044f Mon Sep 17 00:00:00 2001
+From 75002b113d3d0dee0a358fdab7ff3321df3096f9 Mon Sep 17 00:00:00 2001
 From: stew675 <stew675@users.noreply.github.com>
 Date: Tue, 15 Dec 2026 09:03:03 -0600
 Subject: [PATCH 19/20] rdna-boosts: block 0019: two-lane prefill for a
@@ -93,8 +93,8 @@ kill-switch arms); no new env var, option or #define.
  ggml/src/ggml-backend-impl.h       |    9 +
  ggml/src/ggml-backend-meta.cpp     |    3 +
  ggml/src/ggml-backend.cpp          | 2047 +++++++++++++++++++++++++++-
- ggml/src/ggml-cpu/ggml-cpu.cpp     |    3 +
- ggml/src/ggml-cuda/ggml-cuda.cu    |   58 +-
+ ggml/src/ggml-cpu/ggml-cpu.cpp     |    7 +
+ ggml/src/ggml-cuda/ggml-cuda.cu    |   94 +-
  ggml/src/ggml-rpc/ggml-rpc.cpp     |    3 +
  include/llama.h                    |   12 +
  src/llama-context.cpp              |    1 +
@@ -109,7 +109,7 @@ kill-switch arms); no new env var, option or #define.
  tools/server/README.md             |   12 +-
  tools/server/server-context.cpp    |   39 +-
  tools/server/server-slot-sched.cpp |    1 +
- 23 files changed, 2323 insertions(+), 63 deletions(-)
+ 23 files changed, 2357 insertions(+), 69 deletions(-)
 
 diff --git a/common/arg.cpp b/common/arg.cpp
 index 731ecdad2..9a4f8f6f4 100644
@@ -2800,10 +2800,21 @@ index bd89f439d..816c22721 100644
          sched->copy_event_used[i] = 0;
      }
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
-index fe4466fb3..c113ea2bf 100644
+index fe4466fb3..0ac08e016 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.cpp
 +++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
-@@ -898,6 +898,9 @@ static const struct ggml_backend_device_i ggml_backend_cpu_device_i = {
+@@ -780,6 +780,10 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
+         case GGML_OP_LIGHTNING_INDEXER:
+             // the packed mask only, not the cell positions and visible ranges that can replace it
+             return op->src[3] != nullptr;
++        case GGML_OP_HC_MIX:
++        case GGML_OP_HC_COMBINE:
++            // the CPU reference implements the F32 stream form only
++            return src0->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
+         case GGML_OP_ADD:
+         case GGML_OP_SUB:
+         case GGML_OP_MUL:
+@@ -898,6 +902,9 @@ static const struct ggml_backend_device_i ggml_backend_cpu_device_i = {
      /* .gtt_store_arena           = */ nullptr,
      /* .gtt_store_free_bytes      = */ nullptr,
      /* .gtt_store_arena_min       = */ nullptr,
@@ -2814,10 +2825,63 @@ index fe4466fb3..c113ea2bf 100644
  
  // CPU backend - backend (reg)
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 04c90d0b7..8d336da75 100644
+index 04c90d0b7..09f0e9149 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -16234,12 +16234,20 @@ static ggml_backend_event_t ggml_backend_cuda_device_event_new(ggml_backend_dev_
+@@ -16047,13 +16047,36 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+         case GGML_OP_HC_MIX:
+             if (op->src[2]->type == GGML_TYPE_BF16) {
+                 // the BF16 arm replays the mmvf block for K = hc_lr (320 or 256) at n_embd >= 1024 and
+-                // hc_dim % 512 == 0 (the chain's rms and down blocks); other shapes take the unfused chain
+-                return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
++                // hc_dim % 512 == 0 (the chain's rms and down blocks); other shapes take the unfused chain.
++                // x may be F32 or BF16 (matching op->type): a BF16 stream replays the untied BF16 chain.
++                return (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_BF16) &&
++                    op->type == op->src[0]->type && op->src[1]->type == GGML_TYPE_F32 &&
+                     op->src[3]->type == GGML_TYPE_BF16 && op->src[0]->ne[1] == 4 &&
+                     (op->src[2]->ne[1] == 320 || op->src[2]->ne[1] == 256) && op->src[3]->ne[0] == op->src[2]->ne[1] &&
+                     op->src[0]->ne[0] >= 1024 && (op->src[0]->ne[0]*4) % 512 == 0 &&
+-                    (op->src[4] == nullptr || op->src[4]->type == GGML_TYPE_BF16) &&
+-                    op->type == GGML_TYPE_F32;
++                    (op->src[4] == nullptr || op->src[4]->type == GGML_TYPE_BF16);
++            }
++            if (op->src[0]->type == GGML_TYPE_BF16) {
++                // BF16-stream Q8_0/Q6_K mixer: only the exact-shape kernels are implemented (hc 4,
++                // n_embd % 32 == 0, hc_dim == 4*n_embd, low rank 256/320, nt <= 8, RDNA3/4 exact down)
++                if (op->type != GGML_TYPE_BF16 || op->src[1]->type != GGML_TYPE_F32 ||
++                    op->src[2]->type != GGML_TYPE_Q8_0) {
++                    return false;
++                }
++                const int cc = ggml_cuda_info().devices[dev_ctx->device].cc;
++                const bool exact_ok = GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA3_5(cc) || GGML_CUDA_CC_IS_RDNA3_0(cc);
++                return exact_ok && ggml_get_op_params_i32(op, 0) == 4 &&
++                    (op->src[3]->type == GGML_TYPE_Q8_0 ||
++                     (op->src[3]->type == GGML_TYPE_Q6_K && op->src[3]->ne[0] == QK_K &&
++                      op->src[2]->ne[1] == QK_K && op->src[0]->ne[1] == 4 &&
++                      op->src[0]->ne[0] % 32 == 0 && op->src[3]->ne[1] == 4*op->src[0]->ne[0])) &&
++                    op->src[0]->ne[1] == 4 && op->src[0]->ne[0] % 32 == 0 &&
++                    op->src[2]->ne[0] == 4*op->src[0]->ne[0] &&
++                    op->src[3]->ne[1] == 4*op->src[0]->ne[0] &&
++                    (op->src[2]->ne[1] == 256 || op->src[2]->ne[1] == 320) &&
++                    op->src[3]->ne[0] == op->src[2]->ne[1] &&
++                    (op->src[4] == nullptr || op->src[4]->type == GGML_TYPE_Q8_0) &&
++                    op->src[0]->ne[2] >= 1 && op->src[0]->ne[2] <= 8;
+             }
+             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
+                 op->src[2]->type == GGML_TYPE_Q8_0 &&
+@@ -16065,8 +16088,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+                 (op->src[4] == nullptr || op->src[4]->type == GGML_TYPE_F32 || op->src[4]->type == GGML_TYPE_Q8_0) &&
+                 op->type == GGML_TYPE_F32;
+         case GGML_OP_HC_COMBINE:
+-            return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
+-                op->src[2]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
++            return (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_BF16) &&
++                op->src[1]->type == op->src[0]->type && op->src[2]->type == op->src[0]->type &&
++                op->type == op->src[0]->type;
+         case GGML_OP_FLASH_ATTN_EXT:
+             // Q is read as F32 (a BF16 Q is not supported yet)
+             return op->src[0]->type == GGML_TYPE_F32 && ggml_cuda_flash_attn_ext_supported(dev_ctx->device, op);
+@@ -16234,12 +16258,20 @@ static ggml_backend_event_t ggml_backend_cuda_device_event_new(ggml_backend_dev_
      ggml_cuda_set_device(dev_ctx->device);
  
      cudaEvent_t event;
@@ -2839,7 +2903,7 @@ index 04c90d0b7..8d336da75 100644
  
      return new ggml_backend_event {
          /* .device  = */ dev,
-@@ -16263,6 +16271,38 @@ static void ggml_backend_cuda_device_event_synchronize(ggml_backend_dev_t dev, g
+@@ -16263,6 +16295,38 @@ static void ggml_backend_cuda_device_event_synchronize(ggml_backend_dev_t dev, g
      CUDA_CHECK(cudaEventSynchronize((cudaEvent_t)event->context));
  }
  
@@ -2878,7 +2942,7 @@ index 04c90d0b7..8d336da75 100644
  static size_t g_h2d_stage_cap_bytes = 0;
  static size_t g_stage_max_table    = 0;
  // wip/flash-next-prefill: ONE transport buffer's bytes, published by `llama_context` (`slab_set_stage_unit`).  The
-@@ -16773,6 +16813,13 @@ static void ggml_backend_cuda_device_moe_cache_set_host_fill_mode(ggml_backend_d
+@@ -16773,6 +16837,13 @@ static void ggml_backend_cuda_device_moe_cache_set_host_fill_mode(ggml_backend_d
      moe_cache_set_host_fill_mode(direct);
  }
  
@@ -2892,7 +2956,7 @@ index 04c90d0b7..8d336da75 100644
  static void ggml_backend_cuda_device_moe_cache_set_host_pool_budget(ggml_backend_dev_t dev, size_t bytes,
                                                                      bool explicit_abs) {
      (void) dev;
-@@ -17113,6 +17160,8 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
+@@ -17113,6 +17184,8 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
      /* .gtt_store_free_bytes      = */ ggml_backend_cuda_device_gtt_store_free_bytes,
      /* .gtt_store_arena_min       = */ ggml_backend_cuda_device_gtt_store_arena_min,
      /* .mem_pool_separate         = */ ggml_backend_cuda_device_mem_pool_separate,
@@ -2901,7 +2965,7 @@ index 04c90d0b7..8d336da75 100644
  };
  
  // backend reg
-@@ -17203,6 +17252,13 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
+@@ -17203,6 +17276,13 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
      GGML_UNUSED(reg);
  }
  

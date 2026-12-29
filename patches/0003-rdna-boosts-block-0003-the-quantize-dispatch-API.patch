@@ -1,4 +1,4 @@
-From 2c12daf1da1c0c547da867976467d48e7b59daf9 Mon Sep 17 00:00:00 2001
+From 61aa2119153e2a9e2fe88ac6d5d2c53abfc9fd49 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:45 -0600
 Subject: [PATCH 03/20] rdna-boosts: block 0003: the quantize/dispatch API:
@@ -91,6 +91,7 @@ r625 (contributor PR #630, @briansp2020, register in CONTRIBUTORS.md): gfx1100 (
  ggml/src/ggml-cuda/common-math.cuh            |  11 +
  ggml/src/ggml-cuda/common-rdna-dev.cuh        |  31 +
  ggml/src/ggml-cuda/common-rdna-host.cuh       |   8 +
+ ggml/src/ggml-cuda/convert.cuh                |   9 +
  ggml/src/ggml-cuda/cpy-batch.cu               |   7 +
  ggml/src/ggml-cuda/dequantize.cuh             |  63 ++
  ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh   |  46 ++
@@ -139,7 +140,7 @@ r625 (contributor PR #630, @briansp2020, register in CONTRIBUTORS.md): gfx1100 (
  tests/test-backend-ops/gemm.cpp               |   5 +
  tests/test-fp8.cpp                            |   5 +-
  tools/server/server-common.h                  |   5 +
- 60 files changed, 3749 insertions(+), 178 deletions(-)
+ 61 files changed, 3758 insertions(+), 178 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/fusion-predicates.cuh
  create mode 100644 ggml/src/ggml-cuda/mmvq-rdna-params.cuh
  create mode 100644 ggml/src/ggml-cuda/mmvq-rdna.cuh
@@ -1219,6 +1220,23 @@ index e30bb04e0..733b95abb 100644
  static inline bool ggml_cuda_hc_post_rms_on() {
      static const bool on = [] { const char * e = getenv("GGML_CUDA_HC_POST_RMS"); return e == nullptr || atoi(e) != 0; }();
      return on;
+diff --git a/ggml/src/ggml-cuda/convert.cuh b/ggml/src/ggml-cuda/convert.cuh
+index 69a385e57..ff4809b1b 100644
+--- a/ggml/src/ggml-cuda/convert.cuh
++++ b/ggml/src/ggml-cuda/convert.cuh
+@@ -106,3 +106,12 @@ template <ggml_type type> struct ggml_cuda_float_type;
+ template <> struct ggml_cuda_float_type<GGML_TYPE_F32>  { typedef float       type; };
+ template <> struct ggml_cuda_float_type<GGML_TYPE_BF16> { typedef nv_bfloat16 type; };
+ template <ggml_type type> using ggml_cuda_float_type_t = typename ggml_cuda_float_type<type>::type;
++
++// Load one element of a tensor whose values are F32 or BF16 into a float.
++static __device__ __forceinline__ float ggml_cuda_load_f32(const void * p, const ggml_type type, const int64_t idx) {
++    switch (type) {
++        case GGML_TYPE_F32:  return ((const float *) p)[idx];
++        case GGML_TYPE_BF16: return ggml_cuda_cast<float>(((const nv_bfloat16 *) p)[idx]);
++        default: return 0.0f;
++    }
++}
 diff --git a/ggml/src/ggml-cuda/cpy-batch.cu b/ggml/src/ggml-cuda/cpy-batch.cu
 index db9ac49ac..a01fb8418 100644
 --- a/ggml/src/ggml-cuda/cpy-batch.cu

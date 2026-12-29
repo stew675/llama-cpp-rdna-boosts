@@ -1,4 +1,4 @@
-From f9e57058b0de4091d70c79f72d8d9bed3f4198f4 Mon Sep 17 00:00:00 2001
+From 1a7d674dc2d3cd41a248db958de1060b3fd3f440 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:43 -0600
 Subject: [PATCH 00/20] rdna-boosts: block 0000: foundational iface: op/subtype
@@ -154,7 +154,7 @@ r680 (contributor PR #679, register @briansp2020): the sparse tile FA kernel tak
  ggml/src/ggml-cuda/inkling2.cu                |    2 +
  ggml/src/ggml-cuda/mm.cuh                     |   15 +
  ggml/src/ggml-cuda/mmb.cu                     |   12 +
- ggml/src/ggml-cuda/mmid.cu                    |  346 +-
+ ggml/src/ggml-cuda/mmid.cu                    |  358 +-
  ggml/src/ggml-cuda/mmid.cuh                   |    1 +
  ggml/src/ggml-cuda/mmq-config.cuh             |    1 +
  ggml/src/ggml-cuda/mmq-few.cu                 |    6 +-
@@ -267,7 +267,7 @@ r680 (contributor PR #679, register @briansp2020): the sparse tile FA kernel tak
  tools/server/server-slot-sched.cpp            |  239 +-
  tools/server/server-slot-sched.h              |    8 +
  .../tests/unit/test_kv_keep_only_active.py    |   21 +
- 179 files changed, 25316 insertions(+), 6857 deletions(-)
+ 179 files changed, 25328 insertions(+), 6857 deletions(-)
  create mode 100644 ggml/include/ggml-ext.h
  create mode 100644 ggml/include/ggml-hc.h
  create mode 100644 ggml/include/ggml-meta.h
@@ -21086,10 +21086,10 @@ index 000000000..51fc6d8cb
 +typedef short mmb_bf16_frag_t __attribute__((ext_vector_type(16)));
 +typedef short mmb_f16_frag_t  __attribute__((ext_vector_type(16)));
 diff --git a/ggml/src/ggml-cuda/mmid.cu b/ggml/src/ggml-cuda/mmid.cu
-index 78000c41d..a354f0385 100644
+index 78000c41d..30ee63665 100644
 --- a/ggml/src/ggml-cuda/mmid.cu
 +++ b/ggml/src/ggml-cuda/mmid.cu
-@@ -72,36 +72,81 @@ static __device__ __forceinline__ void dump_store(
+@@ -72,36 +72,86 @@ static __device__ __forceinline__ void dump_store(
  
  constexpr int n_unroll = 4; // Manually unroll this many loop iterations for better performance.
  
@@ -21150,8 +21150,9 @@ index 78000c41d..a354f0385 100644
 -        ggml_cuda_float_type_t<type_dst> * __restrict__ dst, const int n_experts, const int nrows, const int64_t stride_channel_dst,
 -        const int64_t stride_col_dst) {
 -    typedef ggml_cuda_float_type_t<type_dst> dst_t;
-+        float * __restrict__ dst, const int n_experts, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst,
-+        float * __restrict__ dst2, const int nrows2, const int64_t stride_channel_dst2, const int64_t stride_col_dst2) {
++        void * __restrict__ dst, const int n_experts, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst,
++        void * __restrict__ dst2, const int nrows2, const int64_t stride_channel_dst2, const int64_t stride_col_dst2,
++        const ggml_type type_dst, const ggml_type type_dst2) {
      constexpr int warp_size = ggml_cuda_get_physical_warp_size();
      const int n_expert_used = n_expert_used_template == 0 ? n_expert_used_var : n_expert_used_template;
  
@@ -21172,16 +21173,20 @@ index 78000c41d..a354f0385 100644
 -                dst_t * dst_row = dst + it*stride_col_dst + iex*stride_channel_dst;
                  for (int i = threadIdx.x; i < nrows; i += blockDim.x) {
 -                    dst_row[i] = ggml_cuda_cast<dst_t>(0.0f);
++                    const int64_t idx = int64_t(it)*stride_col_dst + int64_t(iex)*stride_channel_dst + i;
 +                    if (dst != nullptr) {
-+                        dst[it*stride_col_dst + iex*stride_channel_dst + i] = 0.0f;
++                        if (type_dst == GGML_TYPE_BF16) ((nv_bfloat16 *) dst)[idx] = ggml_cuda_cast<nv_bfloat16>(0.0f);
++                        else                        ((float *)       dst)[idx] = 0.0f;
 +                    }
 +                    if (dst2 != nullptr && i < nrows2) {
-+                        dst2[it*stride_col_dst2 + iex*stride_channel_dst2 + i] = 0.0f;
++                        const int64_t idx2 = int64_t(it)*stride_col_dst2 + int64_t(iex)*stride_channel_dst2 + i;
++                        if (type_dst2 == GGML_TYPE_BF16) ((nv_bfloat16 *) dst2)[idx2] = ggml_cuda_cast<nv_bfloat16>(0.0f);
++                        else                             ((float *)       dst2)[idx2] = 0.0f;
 +                    }
                  }
              }
          }
-@@ -242,60 +287,168 @@ static __global__ void mm_ids_helper(
+@@ -242,60 +292,174 @@ static __global__ void mm_ids_helper(
  
      if (tiles_by_col) {
          // Every tile_width-th column of an expert starts a tile, counted from its first column. The other columns and the skipped slots get empty tiles.
@@ -21242,8 +21247,9 @@ index 78000c41d..a354f0385 100644
 +        ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec, int32_t * __restrict__ expert_bounds,
 +        const int n_tokens, const int nchannels_y,
 +        const uint3 tile_width, const int si1, const int sis1, const bool write_inverse, const bool tiles_by_col,
-+        float * __restrict__ dst, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst,
-+        float * __restrict__ dst2, const int nrows2, const int64_t stride_channel_dst2, const int64_t stride_col_dst2) {
++        void * __restrict__ dst, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst,
++        void * __restrict__ dst2, const int nrows2, const int64_t stride_channel_dst2, const int64_t stride_col_dst2,
++        const ggml_type type_dst, const ggml_type type_dst2) {
 +    constexpr int n_experts    = 512;
 +    constexpr int n_expert_used = 10;
 +
@@ -21331,15 +21337,19 @@ index 78000c41d..a354f0385 100644
 +            continue;
 +        }
 +        if (dst != nullptr) {
-+            float * dst_row = dst + token*stride_col_dst + iex*stride_channel_dst;
-+            for (int i = 0; i < nrows; ++i) {
-+                dst_row[i] = 0.0f;
++            const int64_t base = int64_t(token)*stride_col_dst + int64_t(iex)*stride_channel_dst;
++            if (type_dst == GGML_TYPE_BF16) {
++                for (int i = 0; i < nrows; ++i) ((nv_bfloat16 *) dst)[base + i] = ggml_cuda_cast<nv_bfloat16>(0.0f);
++            } else {
++                for (int i = 0; i < nrows; ++i) ((float *) dst)[base + i] = 0.0f;
 +            }
 +        }
 +        if (dst2 != nullptr) {
-+            float * dst_row = dst2 + token*stride_col_dst2 + iex*stride_channel_dst2;
-+            for (int i = 0; i < nrows2; ++i) {
-+                dst_row[i] = 0.0f;
++            const int64_t base = int64_t(token)*stride_col_dst2 + int64_t(iex)*stride_channel_dst2;
++            if (type_dst2 == GGML_TYPE_BF16) {
++                for (int i = 0; i < nrows2; ++i) ((nv_bfloat16 *) dst2)[base + i] = ggml_cuda_cast<nv_bfloat16>(0.0f);
++            } else {
++                for (int i = 0; i < nrows2; ++i) ((float *) dst2)[base + i] = 0.0f;
 +            }
 +        }
 +    }
@@ -21355,8 +21365,9 @@ index 78000c41d..a354f0385 100644
          const int si1, const int sis1, const bool write_inverse,
 -        ggml_cuda_float_type_t<type_dst> * __restrict__ dst, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst,
 -        cudaStream_t stream) {
-+        float * __restrict__ dst, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst, cudaStream_t stream,
-+        float * __restrict__ dst2, const int nrows2, const int64_t stride_channel_dst2, const int64_t stride_col_dst2) {
++        void * __restrict__ dst, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst, cudaStream_t stream,
++        void * __restrict__ dst2, const int nrows2, const int64_t stride_channel_dst2, const int64_t stride_col_dst2,
++        const ggml_type type_dst, const ggml_type type_dst2) {
      GGML_ASSERT(n_tokens          < (1 << 22) && "too few bits in mm_ids_helper_store");
      GGML_ASSERT(n_expert_used_var < (1 << 10) && "too few bits in mm_ids_helper_store");
  
@@ -21377,7 +21388,7 @@ index 78000c41d..a354f0385 100644
      const dim3 num_blocks(n_experts + 1 + nblocks_zero, 1, 1);
      const dim3 block_size(warp_size, 1, 1);
      const size_t ne_shared_pad = n_expert_used_template == 0 ? std::max(n_expert_used_var, warp_size) : n_unroll*warp_size;
-@@ -303,87 +456,116 @@ static void launch_mm_ids_helper(
+@@ -303,87 +467,117 @@ static void launch_mm_ids_helper(
      const size_t nbytes_shared = nbytes_store_core + ne_shared_pad * sizeof(mm_ids_helper_store);
      const size_t ne_store = nbytes_shared / sizeof(mm_ids_helper_store);
      const bool tiles_by_col = ggml_cuda_mm_ids_tiles_by_col(n_experts, int64_t(n_tokens)*n_expert_used_var, tile_width);
@@ -21386,7 +21397,7 @@ index 78000c41d..a354f0385 100644
 -         dst, n_experts, nrows, stride_channel_dst, stride_col_dst);
 +    mm_ids_helper<n_expert_used_template><<<num_blocks, block_size, nbytes_shared, stream>>>
 +        (ids, ids_src1, ids_dst, tile_spec, expert_bounds, n_tokens, n_expert_used_var, nchannels_y, tile_width_fd, si1, sis1, write_inverse, ne_store,
-+         tiles_by_col, dst, n_experts, nrows, stride_channel_dst, stride_col_dst, dst2, nrows2, stride_channel_dst2, stride_col_dst2);
++         tiles_by_col, dst, n_experts, nrows, stride_channel_dst, stride_col_dst, dst2, nrows2, stride_channel_dst2, stride_col_dst2, type_dst, type_dst2);
  }
  
 -template <ggml_type type_dst>
@@ -21399,8 +21410,9 @@ index 78000c41d..a354f0385 100644
          const int si1, const int sis1, const bool write_inverse,
 -        ggml_cuda_float_type_t<type_dst> * __restrict__ dst, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst,
 -        cudaStream_t stream) {
-+        float * __restrict__ dst, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst, cudaStream_t stream,
-+        float * __restrict__ dst2, const int nrows2, const int64_t stride_channel_dst2, const int64_t stride_col_dst2) {
++        void * __restrict__ dst, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst, cudaStream_t stream,
++        void * __restrict__ dst2, const int nrows2, const int64_t stride_channel_dst2, const int64_t stride_col_dst2,
++        const ggml_type type_dst, const ggml_type type_dst2) {
 +    // The 512-expert / 10-used fast path (block 00): one 1024-thread block instead of 512 one-warp expert
 +    // blocks.  RDNA3_5 (source of record) + RDNA4 only -- the shape is a qwen4exp host-expert model's.
 +    {
@@ -21412,7 +21424,7 @@ index 78000c41d..a354f0385 100644
 +            mm_ids_helper_512_10<<<1, 1024, 0, stream>>>(
 +                ids, ids_src1, ids_dst, tile_spec, expert_bounds, n_tokens, nchannels_y, init_fastdiv_values(tile_width),
 +                si1, sis1, write_inverse, tiles_by_col, dst, nrows, stride_channel_dst, stride_col_dst,
-+                dst2, nrows2, stride_channel_dst2, stride_col_dst2);
++                dst2, nrows2, stride_channel_dst2, stride_col_dst2, type_dst, type_dst2);
 +            return;
 +        }
 +    }
@@ -21423,63 +21435,63 @@ index 78000c41d..a354f0385 100644
 +            launch_mm_ids_helper< 1>(ids, ids_src1, ids_dst, tile_spec, expert_bounds,
                  n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse,
 -                dst, nrows, stride_channel_dst, stride_col_dst, stream);
-+                dst, nrows, stride_channel_dst, stride_col_dst, stream, dst2, nrows2, stride_channel_dst2, stride_col_dst2);
++                dst, nrows, stride_channel_dst, stride_col_dst, stream, dst2, nrows2, stride_channel_dst2, stride_col_dst2, type_dst, type_dst2);
              break;
          case  2:
 -            launch_mm_ids_helper< 2, type_dst>(ids, ids_src1, ids_dst, tile_spec,
 +            launch_mm_ids_helper< 2>(ids, ids_src1, ids_dst, tile_spec, expert_bounds,
                  n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse,
 -                dst, nrows, stride_channel_dst, stride_col_dst, stream);
-+                dst, nrows, stride_channel_dst, stride_col_dst, stream, dst2, nrows2, stride_channel_dst2, stride_col_dst2);
++                dst, nrows, stride_channel_dst, stride_col_dst, stream, dst2, nrows2, stride_channel_dst2, stride_col_dst2, type_dst, type_dst2);
              break;
          case  4:
 -            launch_mm_ids_helper< 4, type_dst>(ids, ids_src1, ids_dst, tile_spec,
 +            launch_mm_ids_helper< 4>(ids, ids_src1, ids_dst, tile_spec, expert_bounds,
                  n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse,
 -                dst, nrows, stride_channel_dst, stride_col_dst, stream);
-+                dst, nrows, stride_channel_dst, stride_col_dst, stream, dst2, nrows2, stride_channel_dst2, stride_col_dst2);
++                dst, nrows, stride_channel_dst, stride_col_dst, stream, dst2, nrows2, stride_channel_dst2, stride_col_dst2, type_dst, type_dst2);
              break;
          case  6:
 -            launch_mm_ids_helper< 6, type_dst>(ids, ids_src1, ids_dst, tile_spec,
 +            launch_mm_ids_helper< 6>(ids, ids_src1, ids_dst, tile_spec, expert_bounds,
                  n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse,
 -                dst, nrows, stride_channel_dst, stride_col_dst, stream);
-+                dst, nrows, stride_channel_dst, stride_col_dst, stream, dst2, nrows2, stride_channel_dst2, stride_col_dst2);
++                dst, nrows, stride_channel_dst, stride_col_dst, stream, dst2, nrows2, stride_channel_dst2, stride_col_dst2, type_dst, type_dst2);
              break;
          case  8:
 -            launch_mm_ids_helper< 8, type_dst>(ids, ids_src1, ids_dst, tile_spec,
 +            launch_mm_ids_helper< 8>(ids, ids_src1, ids_dst, tile_spec, expert_bounds,
                  n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse,
 -                dst, nrows, stride_channel_dst, stride_col_dst, stream);
-+                dst, nrows, stride_channel_dst, stride_col_dst, stream, dst2, nrows2, stride_channel_dst2, stride_col_dst2);
++                dst, nrows, stride_channel_dst, stride_col_dst, stream, dst2, nrows2, stride_channel_dst2, stride_col_dst2, type_dst, type_dst2);
              break;
          case 10:
 -            launch_mm_ids_helper<10, type_dst>(ids, ids_src1, ids_dst, tile_spec,
 +            launch_mm_ids_helper<10>(ids, ids_src1, ids_dst, tile_spec, expert_bounds,
                  n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse,
 -                dst, nrows, stride_channel_dst, stride_col_dst, stream);
-+                dst, nrows, stride_channel_dst, stride_col_dst, stream, dst2, nrows2, stride_channel_dst2, stride_col_dst2);
++                dst, nrows, stride_channel_dst, stride_col_dst, stream, dst2, nrows2, stride_channel_dst2, stride_col_dst2, type_dst, type_dst2);
              break;
          case 16:
 -            launch_mm_ids_helper<16, type_dst>(ids, ids_src1, ids_dst, tile_spec,
 +            launch_mm_ids_helper<16>(ids, ids_src1, ids_dst, tile_spec, expert_bounds,
                  n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse,
 -                dst, nrows, stride_channel_dst, stride_col_dst, stream);
-+                dst, nrows, stride_channel_dst, stride_col_dst, stream, dst2, nrows2, stride_channel_dst2, stride_col_dst2);
++                dst, nrows, stride_channel_dst, stride_col_dst, stream, dst2, nrows2, stride_channel_dst2, stride_col_dst2, type_dst, type_dst2);
              break;
          case 32:
 -            launch_mm_ids_helper<32, type_dst>(ids, ids_src1, ids_dst, tile_spec,
 +            launch_mm_ids_helper<32>(ids, ids_src1, ids_dst, tile_spec, expert_bounds,
                  n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse,
 -                dst, nrows, stride_channel_dst, stride_col_dst, stream);
-+                dst, nrows, stride_channel_dst, stride_col_dst, stream, dst2, nrows2, stride_channel_dst2, stride_col_dst2);
++                dst, nrows, stride_channel_dst, stride_col_dst, stream, dst2, nrows2, stride_channel_dst2, stride_col_dst2, type_dst, type_dst2);
              break;
          default:
 -            launch_mm_ids_helper< 0, type_dst>(ids, ids_src1, ids_dst, tile_spec,
 +            launch_mm_ids_helper< 0>(ids, ids_src1, ids_dst, tile_spec, expert_bounds,
                  n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse,
 -                dst, nrows, stride_channel_dst, stride_col_dst, stream);
-+                dst, nrows, stride_channel_dst, stride_col_dst, stream, dst2, nrows2, stride_channel_dst2, stride_col_dst2);
++                dst, nrows, stride_channel_dst, stride_col_dst, stream, dst2, nrows2, stride_channel_dst2, stride_col_dst2, type_dst, type_dst2);
              break;
      }
  }

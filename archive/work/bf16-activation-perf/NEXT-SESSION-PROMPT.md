@@ -1,3 +1,7 @@
+> **ARCHIVED (2026-12-28, r685):** this campaign was promoted and released in `v20-96585a55b-r685`;
+> see [`RESOLUTION.md`](RESOLUTION.md) for the outcome, fold placement, gate evidence and residual `TODO` #507-#509.
+> The prompt below is preserved as the historical campaign handoff.
+
 # Fresh-session prompt — continue the `wip/bf16-activation-perf/` campaign
 
 You are continuing the `bf16-activation-perf` campaign in `/home/stew675/llama-cpp-rdna-boosts`

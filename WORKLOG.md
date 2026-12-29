@@ -16,9 +16,46 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261228.031 (r685) -- `wip/bf16-activation-perf` promoted into existing layer blocks; `v20-96585a55b-r685` prepared (tree `0ac6a157`, derived tip `618f3e75a`); campaign archived, residual TODO #507-#509 filed
+
+**Fold and re-cut.**  The maintainer approved promoting and archiving the campaign and target r685.  The 13 campaign
+backup patches were folded into existing blocks (`0000`/`0003`/`0006`/`0007`/`0010`/`0011`/`0012`/`0014`/`0016`/`0019`,
+no block added/renumbered) by replacing each campaign file with its final version at the last r684 block that touches
+it (`convert.cuh` -> `0003`; the two `mwr_fold_bf16_add_fused` users deferred to `0014`), preserving exact r684 rung
+ownership for all untouched lines.  `scripts/recut-chain.py` was not used: its repair passes are not idempotent on the
+already-recuted r684 chain and produced 104 unbalanced + 44 closure (handoff blocker); the per-file last-touch fold
+reads syntax **73** (ratchet 76) and closure **17** (ratchet 32, identical to r684).  One whitespace-only line
+(`hc-mix.cu:2486`) was stripped, so the release tree is `0ac6a157766c866bd56583ba288fa3faea4924d6` -- the campaign
+tree `68f5d36a941e9de31a7c35dd5c8220807ea049e1` with that one blank-line whitespace change (code identical).
+
+**Metadata / validation.**  `scripts/make-patches.sh ~/llama-recut-r685h 96585a55b HEAD` regenerated the 21 default
+patches (20 official + `0300`) + `rdna-boosts-all.patch`; `scripts/make-release.sh --fork ~/llama-recut-r685h
+--base 96585a55b --base-tree df62369cce6e7bd3ca402a48988487746f25455c --release v20-96585a55b-r685` derived tip
+`618f3e75a` and tree `0ac6a157766c866bd56583ba288fa3faea4924d6`.  `scripts/validate-set.sh` **PASS** (strict 21/21
+fresh-tarball apply, tree match, whitespace OK, closure 17 within 32, block syntax 73 within 76, rung 0 unexplained /
+17 new / 0 moved, no `FILE-SET-RETIREMENTS.tsv` rows needed -- the 3 earlier candidate rows were recut-churn only;
+hub churn 2 code headers `common-context.cuh` 5 tokens / `mm.cuh` 39-7, predicted 306 dirty objects; credit OK).
+Default-on numeric register 79 rows after adding `r685-bf16-activation-fusions`; `r675-act-type-bf16` re-recorded
+**0.000866 / 98.833 %** (limits 0.005 / 98.0) beside the unchanged F32 canonical **0.000000 / 100.000 %**.
+
+**Campaign gate evidence carried on the code-identical campaign build (`2bd12ba70`).**  `test-backend-ops -o MUL_MAT`
+**4126/4126** and `-o MUL_MAT_ID` **1805/1805**; F32 coherence Qwen3.5-4B Q8_0 `111 chars sha=7e6229b260f6` (1 GPU
+`-sm layer` and 3-GPU tensor); BF16 Qwen4 Q4_K_M hashes `21760620d4ab` / `09983a97bde5` / `54c4744ca136` identical
+across default / `LLAMA_HC_GATEMIX=0` / `LLAMA_HC_GATEMIX_BF16=0`; MTP four-axis `none == draft-mtp` on all four
+axes (`9f20550520db`/`5d7c8e4f5ae0`/`d76b20260d9b`/`a36b056175c4`), prose acceptance 0.55495, target+draft
+`act_type=bf16` 0 declines; server target+draft BF16 0 declines with output parity; `llama-bench` Qwen4 Q4_K_M F32
+pp512 4155.87 / tg32 96.46 vs BF16 4196.89 / 97.86; GPU journal clean (details in campaign `MEASUREMENTS.md` §17-§18
+now under `archive/work/bf16-activation-perf/`).  Residuals filed as maintainer-approved `TODO` #507 (cross-arch
+builds/tests on fingon gfx1100 and halo gfx1151), #508 (BF16 server-MTP short-arm regression vs F32: prefill -3.6 %,
+MTP decode -11.4 % on Q4_K_M + external MTP head despite identical acceptance/output), #509 (BF16-weight HC gates stay
+on cuBLAS/`DSV4_HC_PRE`, not fused `hc_gate_mix` because BF16-WMMA is not chain-exact).  Campaign moved whole to
+`archive/work/bf16-activation-perf/` with `RESOLUTION.md` (no stub); `wip/CAMPAIGNS.md` updated; records
+`patches/README.md` 261228.031, `INVARIANTS.md` r685, `GREEDY-PURITY.md` §141, `DIAGNOSTIC.md`/`ENVIRONMENT.md` §76
+(extended §10.9/§10.10), `scripts/numeric-defaults.tsv`.
+
 ## 261228.030 (r684, campaign) -- bf16-activation-perf: unit 13 MUL_MAT_ID sync gate fix + Phase 2 promotion gates (gfx1201)
 
-Continued the `wip/bf16-activation-perf/` campaign on local `~/llama.cpp` branch `bf16-act-perf` (delivery
+Continued the `archive/work/bf16-activation-perf/` campaign on local `~/llama.cpp` branch `bf16-act-perf` (delivery
 `patches/`, `release.json` and block structure untouched; branch local-only).  Phase 2 `test-backend-ops -o
 MUL_MAT_ID` caught a BF16-result gate bug: `ggml_cuda_mul_mat_id_needs_sync()` did not gate its few-row-MMQ and
 MMF branches on `dst->type == GGML_TYPE_F32` as `ggml_cuda_mul_mat_id()` does, so an F16/F32 expert table with
@@ -58,7 +95,7 @@ Promotion gates run on gfx1201 (1x R9700, `2bd12ba70`):
 
 ## 261228.029 (r684, campaign) -- bf16-activation-perf: chain-exact BF16 hc_gate_mix fusion (`150312776`)
 
-Continued the `wip/bf16-activation-perf/` campaign on local `~/llama.cpp` branch `bf16-act-perf` (delivery
+Continued the `archive/work/bf16-activation-perf/` campaign on local `~/llama.cpp` branch `bf16-act-perf` (delivery
 `patches/`, `release.json` and block structure untouched; branch local-only).  Unit 12 extends the qwen4exp HC
 gate `MUL_MAT -> DSV4_HC_PRE` fusion to the BF16 activation stream: `hyperconn.cu` admits a BF16 `pre` in path
 (b) with matching types; `mmb.cu` adds `mmb_q80_quant_act_bf16_kernel` (exact per-32 Q8_1 quantization widening
@@ -81,13 +118,13 @@ chars `21760620d4ab`, long 64 chars `09983a97bde5` (`8410e4da2a58` with `GGML_CU
 a 600-token multi-chunk prompt 51 chars `54c4744ca136` — identical across default, `LLAMA_HC_GATEMIX=0` and
 `LLAMA_HC_GATEMIX_BF16=0`.  F32 coherence Qwen3.5-4B Q8_0 n24 seed 42 remains `111 chars sha=7e6229b260f6` on
 1 GPU (`-sm layer`) and 3 GPUs (`0,1,2 -sm tensor`); GPU fault check clean.  Backup patch
-`wip/bf16-activation-perf/patches/0012-bf16-act-perf-chain-exact-BF16-hc_gate_mix-fusion.patch` (series 0001-0012
+`archive/work/bf16-activation-perf/patches/0012-bf16-act-perf-chain-exact-BF16-hc_gate_mix-fusion.patch` (series 0001-0012
 applies strictly to `dc4e2bfc4`, tree `2922ee438e4b1518f5a35789ad1f150288fc6994`); records in `MEASUREMENTS.md`
 §17, `README.md`, `NEXT-SESSION-PROMPT.md`.
 
 ## 261228.028 (r684, campaign) -- bf16-activation-perf: BF16 GDN q/k/v read directly in chunked kernels (`5738cc49a`)
 
-Continued the `wip/bf16-activation-perf/` campaign on local `~/llama.cpp` branch `bf16-act-perf` (delivery
+Continued the `archive/work/bf16-activation-perf/` campaign on local `~/llama.cpp` branch `bf16-act-perf` (delivery
 `patches/`, `release.json` and block structure untouched; branch local-only).  Unit 11 removes the BF16 GDN
 scratch conversion (`gdn_cvt_bf16_f32_kernel`, 3.56 ms on Qwen4 prefill): the RDNA4 chunked KKT and scan kernels
 now take `void *` q/k/v plus a BF16 flag, load the BF16 rows directly (native bf16 fragment loaders in KKT
@@ -100,13 +137,13 @@ kernel time 223.19 -> **216.42 ms** (F32 224.44 ms); `gdn_cvt_bf16_f32_kernel` g
 default 4082.61 / 4116.93 t/s vs `GGML_CUDA_GDN_CHUNKED_BF16_CVT=1` 4053.23 / 4043.54 t/s (avg **+1.3 %**).
 BF16 short/long hashes unchanged (`21760620d4ab` / `8410e4da2a58`); F32 coherence Qwen3.5-4B Q8_0 n24 seed 42
 `7e6229b260f6` unchanged on 1 GPU; GPU fault check clean.  Backup patch
-`wip/bf16-activation-perf/patches/0011-bf16-act-perf-read-BF16-GDN-q-k-v-directly-in-the-ch.patch` (tree
+`archive/work/bf16-activation-perf/patches/0011-bf16-act-perf-read-BF16-GDN-q-k-v-directly-in-the-ch.patch` (tree
 `eb9a64ed3564225511442341eea7b30c6963988c`); records in `MEASUREMENTS.md` §16, `README.md`,
 `NEXT-SESSION-PROMPT.md`.
 
 ## 261228.027 (r684, campaign) -- bf16-activation-perf: F32-weight MMB tiny-M/f32-split on BF16 activations (`17febca51`)
 
-Continued the `wip/bf16-activation-perf/` campaign on local `~/llama.cpp` branch `bf16-act-perf` (delivery
+Continued the `archive/work/bf16-activation-perf/` campaign on local `~/llama.cpp` branch `bf16-act-perf` (delivery
 `patches/`, `release.json` and block structure untouched; branch local-only).  Unit 10 extends the F32-weight MMB
 dense paths to read a BF16 activation directly (`llm_graph_f32_input_act` no longer casts it on CUDA/HIP):
 `mmb_supported_mm` admits BF16 `src1` with an F32 result for the `mmb_tiny_m_f32` (`M <= 8`) and `mmb_f32split`
@@ -122,13 +159,13 @@ cuBLAS fallback).  Prefill profile kernel time 228.95 -> **223.19 ms** (F32 224.
 F32 prefill; kernel time now slightly below F32).  BF16 greedy hashes unchanged: short 88 chars
 `21760620d4ab`, long 64 chars `8410e4da2a58`, 30-token 105 chars `e0029f8efdf1`.  F32 coherence Qwen3.5-4B Q8_0
 n24 seed 42 remains `111 chars sha=7e6229b260f6` on 1 GPU (`-sm layer`) and 3 GPUs (`-sm tensor`); GPU fault
-check clean.  Backup patch `wip/bf16-activation-perf/patches/0010-bf16-act-perf-F32-weight-MMB-tiny-M-f32-split-on-BF1.patch`
+check clean.  Backup patch `archive/work/bf16-activation-perf/patches/0010-bf16-act-perf-F32-weight-MMB-tiny-M-f32-split-on-BF1.patch`
 (tree `42283a880ab7842806264d4a865708dee9d64871`); records in `MEASUREMENTS.md` §15, `README.md`,
 `NEXT-SESSION-PROMPT.md`.
 
 ## 261228.026 (r684, campaign) -- bf16-activation-perf: exact INT8-WMMA routed MoE on BF16 streams (`79f6f5e49`)
 
-Continued the `wip/bf16-activation-perf/` campaign on local `~/llama.cpp` branch `bf16-act-perf` (delivery
+Continued the `archive/work/bf16-activation-perf/` campaign on local `~/llama.cpp` branch `bf16-act-perf` (delivery
 `patches/`, `release.json` and block structure untouched; branch local-only).  Unit 9 extends the RDNA4 exact
 INT8-WMMA k-quant routed-expert path (`mmq-moe-kq-f16.cu`: `mkqk_*`) to BF16 `src1`/`dst`: the activation
 quantizer templates on `src_t` with the exact `quantize_load4` BF16->F32 widening, the kernels take a runtime
@@ -149,13 +186,13 @@ both identical across `GGML_CUDA_DISABLE_MOE_KQ_GEMM=1`, `GGML_CUDA_DISABLE_MOE_
 old stock `has_gate` BF16 fusion rounded only once; the 5-token decode-band hash is unchanged).  F32 coherence
 Qwen3.5-4B Q8_0 n24 seed 42 remains `111 chars sha=7e6229b260f6` on 1 GPU (`-sm layer`) and 3 GPUs (`-sm
 tensor`); GPU fault check clean.  Backup patch
-`wip/bf16-activation-perf/patches/0009-bf16-act-perf-exact-INT8-WMMA-routed-MoE-on-BF16-act.patch` (tree
+`archive/work/bf16-activation-perf/patches/0009-bf16-act-perf-exact-INT8-WMMA-routed-MoE-on-BF16-act.patch` (tree
 `85151ef025d8c54970f0f90fb93e72a9a4d0444f`); records in `MEASUREMENTS.md` §14, `README.md`,
 `NEXT-SESSION-PROMPT.md`.
 
 ## 261228.025 (r684, campaign) -- bf16-activation-perf: chain-exact MoE fold, BF16 chunked GDN prefill, BF16 HC combine+norm fusion (`e65bb29e9`)
 
-Continued the `wip/bf16-activation-perf/` campaign on local `~/llama.cpp` branch `bf16-act-perf` (delivery
+Continued the `archive/work/bf16-activation-perf/` campaign on local `~/llama.cpp` branch `bf16-act-perf` (delivery
 `patches/`, `release.json` and block structure untouched; branch local-only).  Three units landed:
 (1) `c1668145c` extends the F32 `red_dst` MoE down+reduction fold to BF16 chain-exact arithmetic (BF16 product
 roundings, F32 fused-add sum + BF16 store, or per-add under `GGML_CUDA_DISABLE_FUSED_ADDMUL=1`) and makes the
@@ -170,7 +207,7 @@ BF16 hashes unchanged (`09983a97bde5` long / `21760620d4ab` short; `8410e4da2a58
 Qwen3.5-4B Q8_0 `7e6229b260f6` unchanged on 1 GPU (`-sm layer`) and 3-GPU tensor; GPU fault check clean.
 Qwen4-35B-A3B Q4_K_M `llama-bench -p 512 -n 32 -r 2 -at f32,bf16`: F32 4028.89 / 97.21 t/s; BF16 pp512
 3222.63 -> **3625.60** t/s (~90 % of F32), tg32 95.34 -> **96.48** t/s (~99 % of F32).  Backup patches
-`wip/bf16-activation-perf/patches/0006-*.patch`..`0008-*.patch`; records in `MEASUREMENTS.md` §11-§13, `README.md`,
+`archive/work/bf16-activation-perf/patches/0006-*.patch`..`0008-*.patch`; records in `MEASUREMENTS.md` §11-§13, `README.md`,
 `NEXT-SESSION-PROMPT.md`.
 
 ## 261228.024 (r684, campaign) -- bf16-activation-perf: BF16 F32-weight MMVF, router/topk, MoE reduction, SHG fold and Q8 HC prefetch (`0ae8d9dbd`)
@@ -189,7 +226,7 @@ BF16 down fold).  F32 default coherence Qwen3.5-4B Q8_0 n24 seed 42 remains `111
 -at f32,bf16`: BF16 pp512 3092.2 -> **3222.6** t/s, tg32 91.30 -> **95.34** t/s (F32 3956.2 / 96.56; decode ~1.3 %
 behind, prefill ~81.5 %); short-prompt profile 15,674 -> **14,446** launches / 192.0 ms (F32 12,277 / 185.5 ms).
 Delivery `patches/`, `release.json` and block structure untouched; backup patch
-`wip/bf16-activation-perf/patches/0005-*.patch` (tree `dfd361f19170acfa7847f994e15671da6871fd49`); records in
+`archive/work/bf16-activation-perf/patches/0005-*.patch` (tree `dfd361f19170acfa7847f994e15671da6871fd49`); records in
 `MEASUREMENTS.md` §10, `README.md`, `NEXT-SESSION-PROMPT.md`.
 
 ## 261228.023 (r684, campaign) -- bf16-activation-perf: BF16 mixed attention-gate MUL -> Q8_1 fusion (`1144b89ab`)
@@ -203,7 +240,7 @@ its RESHAPE.  Bit-identical to the unfused chain (BF16 Qwen4 greedy hashes `c5df
 long, both identical with `GGML_CUDA_FUSE_CONT_GATE_Q8_1=0`); F32 coherence `7e6229b260f6` unchanged.  Qwen4 Q4_K_M
 `llama-bench -p 512 -n 32 -r 2 -at f32,bf16`: BF16 tg32 90.87 -> 91.30 t/s (F32 96.76; ~5.6 % behind), pp512 3092.2
 vs F32 3832.9.  Delivery `patches/`, `release.json` and block structure untouched; backup patch
-`wip/bf16-activation-perf/patches/0004-*.patch`; records in `MEASUREMENTS.md` §9, `README.md`, `NEXT-SESSION-PROMPT.md`.
+`archive/work/bf16-activation-perf/patches/0004-*.patch`; records in `MEASUREMENTS.md` §9, `README.md`, `NEXT-SESSION-PROMPT.md`.
 
 ## 261228.022 (r684, campaign) -- bf16-activation-perf: BF16 GDN decode fusions on campaign branch (`337738db3`)
 
@@ -216,15 +253,15 @@ rounding before Q8_1).  All three reproduce the unfused BF16 chains bit-for-bit:
 unchanged (`c5df6febf0a7` short, `8410e4da2a58` long with norm-gate kill-switch identical), F32 coherence
 `7e6229b260f6` unchanged.  Qwen4 Q4_K_M `llama-bench -p 512 -n 32 -r 2 -at f32,bf16`: BF16 tg32 77.59 -> 90.87 t/s
 (F32 96.61), pp512 3105.7 vs F32 3914.4 (unchanged by decode fusions); short-prompt kernel profile 18,324 -> 15,774
-launches.  Backup patch `wip/bf16-activation-perf/patches/0003-*.patch`; records in
-`wip/bf16-activation-perf/{MEASUREMENTS,README,NEXT-SESSION-PROMPT}.md`.  Earlier campaign checkpoints: `261228.019`
+launches.  Backup patch `archive/work/bf16-activation-perf/patches/0003-*.patch`; records in
+`archive/work/bf16-activation-perf/{MEASUREMENTS,README,NEXT-SESSION-PROMPT}.md`.  Earlier campaign checkpoints: `261228.019`
 (unit 1), `261228.020` (unit 2), `261228.021` (backup/handoff).
 
 ## 261228.021 (r684, campaign) -- bf16-activation-perf: campaign patch backup + fresh-session handoff prompt
 
-Backed up the local `~/llama.cpp` `bf16-act-perf` campaign branch as `wip/bf16-activation-perf/patches/`
+Backed up the local `~/llama.cpp` `bf16-act-perf` campaign branch as `archive/work/bf16-activation-perf/patches/`
 (`0001-*.patch` = `7a625fefe`, `0002-*.patch` = `5a354f4a3`; base `dc4e2bfc4`) and added
-`wip/bf16-activation-perf/NEXT-SESSION-PROMPT.md` for a fresh session: state, backup restore command,
+`archive/work/bf16-activation-perf/NEXT-SESSION-PROMPT.md` for a fresh session: state, backup restore command,
 implemented units, measurements/profile, remaining BF16 fusion targets (GDN norm-gate, narrow norms/Q8_1
 producers, shared-expert/MMQ/MMB paths), campaign gates and test hygiene.  Delivery `patches/`,
 `release.json` and block structure untouched; campaign branch remains local-only.  Earlier campaign
@@ -232,7 +269,7 @@ checkpoints: `261228.019` (unit 1), `261228.020` (unit 2).
 
 ## 261228.020 (r684, campaign) -- bf16-activation-perf: qwen4exp fused HC on BF16 streams + shared-expert gate fusion on campaign branch (`5a354f4a3`)
 
-Continued `wip/bf16-activation-perf/` on local branch `bf16-act-perf` in `~/llama.cpp` (delivery `patches/`,
+Continued `archive/work/bf16-activation-perf/` on local branch `bf16-act-perf` in `~/llama.cpp` (delivery `patches/`,
 `release.json` and block structure untouched; not pushed).  Implemented BF16-stream variants of both fused
 hyper-connection paths: `ggml_hc_mix`/`ggml_hc_combine` accept BF16 streams and return BF16; the BF16-weight
 kernels and the Q8_0/Q6_K exact kernels replay the unfused BF16 chain's per-op BF16 roundings, with a
@@ -248,12 +285,12 @@ output matches the BF16 chain and `GGML_CUDA_FUSE_SIGMOID_MUL_ADD=0` on Q4_K_M s
 (`86 chars sha=c5df6febf0a7`); F32 Q4_K_M text unchanged; default F32 coherence Qwen3.5-4B Q8_0 remains
 `111 chars sha=7e6229b260f6` on 1 GPU and 3-GPU `-sm tensor`.  Remaining BF16 overhead is mostly F32-only GDN
 norm-gate/narrow-norm/Q8_1-producer fusions, exact dense MMB paths and MMQ fusions; profile, commands and next
-steps are in `wip/bf16-activation-perf/MEASUREMENTS.md` §7.  BF16 KLD/`test-backend-ops`/MTP/server runme and
+steps are in `archive/work/bf16-activation-perf/MEASUREMENTS.md` §7.  BF16 KLD/`test-backend-ops`/MTP/server runme and
 cross-arch gates remain owed before any delivery fold (maintainer approval required).
 
 ## 261228.019 (r684, campaign) -- bf16-activation-perf: native BF16 matmul stores + fusions on campaign branch (`7a625fefe`)
 
-Started the `wip/bf16-activation-perf/` campaign on local branch `bf16-act-perf` in `~/llama.cpp` (delivery
+Started the `archive/work/bf16-activation-perf/` campaign on local branch `bf16-act-perf` in `~/llama.cpp` (delivery
 `patches/`/`release.json` untouched; not pushed).  Retired the r675/r684 per-matmul F32-temp wrapper for routes
 with native BF16 result support: MMVQ dense (`mul_mat_vec_q_ksplit` variants + non-ksplit), `mul_mat_vec_q_moe`,
 MMQ tile/routed-compact/stream-k fixup, `mmid` skipped-slot zeroing, `mul_mat_vec_f`/`_vb`, and direct BF16
@@ -268,7 +305,7 @@ prompt kernel profile BF16 155.2 -> 120.3 ms, launches 19,866 -> 7,955 (F32 130.
 gone), default F32 text unchanged and BF16 text matches with/without MMB.  Qwen4-35B-A3B Q4_K_M still shows the
 remaining gap (pp512 2991 vs F32 3695, tg32 57.4 vs 96.2): unfused qwen4exp HC chain under BF16, dense MMB exact
 paths F32-only, and remaining fusion stand-downs.  Measurements and next steps in
-`wip/bf16-activation-perf/MEASUREMENTS.md` §6; BF16 KLD/test-backend-ops/MTP/cross-arch gates are still owed
+`archive/work/bf16-activation-perf/MEASUREMENTS.md` §6; BF16 KLD/test-backend-ops/MTP/cross-arch gates are still owed
 before any delivery fold (which needs maintainer approval).
 
 ## 261228.018 (r684, post-release) -- PR #682 headline prefill speed-up independently reproduced on the shipped r683/r684 binaries
@@ -642,7 +679,7 @@ tip `517be8f3f`).  Records: `patches/README.md` 261228.008, `INVARIANTS.md` r680
 `benchmarks/2026-12-28-pr679-rdna4-indexer-q8-decode.md`, `scripts/README.md` gate 91,
 `scripts/numeric-defaults.tsv` r680 rows, `wip/CAMPAIGNS.md`.
 
-## 261228.007 (no delivery revision) -- seeded `wip/bf16-activation-perf/`: BF16 activation performance regression on RDNA (r679)
+## 261228.007 (no delivery revision) -- seeded `archive/work/bf16-activation-perf/`: BF16 activation performance regression on RDNA (r679)
 
 **Finding.**  `--act-type bf16` on the r679 delivery is 13-49 % slower than the F32 default, not faster.  The r679
 Qwen4-35B-A3B GSQ-RCO-IQ3_S `runme` measures **F32 3411 t/s prefill / 187 t/s decode** vs **BF16 2675 t/s (-22 %) /
@@ -659,7 +696,7 @@ A rocprof trace of the Qwen4 shape shows **12,731 (F32) vs 38,123 (BF16) kernel 
 not the cause.  Upstream PR #33975 reports prefill gains (+7.6 to +53.5 %) with decode roughly flat (-0.4/-0.7 % on
 Qwen4), so the delivery's -49 % decode is a delivery-side implementation regression, not an inherent BF16 cost.
 
-**Campaign.**  Created `wip/bf16-activation-perf/` (`README.md` = findings, suspects S1-S8, STEP 0-5 plan and
+**Campaign.**  Created `archive/work/bf16-activation-perf/` (`README.md` = findings, suspects S1-S8, STEP 0-5 plan and
 decision criteria; `MEASUREMENTS.md` = timings, kernel profile buckets, exact commands and source anchors as of
 `f58c12792`), indexed in `wip/CAMPAIGNS.md`.  Plan: restore native BF16 result write-back in the delivery kernels
 (porting the intent of upstream #33024: MMVQ/ksplit/MoE, MMQ/MMQ-few/MMVF, mmid, moe-weighted-reduction, cuBLAS),

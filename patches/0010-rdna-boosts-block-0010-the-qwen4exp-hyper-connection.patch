@@ -1,4 +1,4 @@
-From e6bfddd937e381a20a7e926c640fb4e21a69afe4 Mon Sep 17 00:00:00 2001
+From 95a33fd97edb4f485de8806f4e7b5098975d9a1e Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:51 -0600
 Subject: [PATCH 10/20] rdna-boosts: block 0010: the qwen4exp hyper-connection
@@ -103,9 +103,9 @@ Co-authored-by: yikuaier <445078388@qq.com>
  ggml/src/ggml-cuda/gdn-conv.cu                |   51 +
  ggml/src/ggml-cuda/ggml-cuda.cu               |   27 +
  ggml/src/ggml-cuda/hc-mix.cu                  | 3154 +++++++++++++++++
- ggml/src/ggml-cuda/hc-mix.cuh                 |   23 +
+ ggml/src/ggml-cuda/hc-mix.cuh                 |   24 +
  ggml/src/ggml-cuda/hyperconn.cu               | 1190 +++++++
- ggml/src/ggml-cuda/hyperconn.cuh              |   74 +
+ ggml/src/ggml-cuda/hyperconn.cuh              |   78 +
  ggml/src/ggml-cuda/indexer-score.cu           |  753 ++++
  ggml/src/ggml-cuda/indexer-score.cuh          |   16 +
  ggml/src/ggml-cuda/indexer-topk.cu            | 1251 +++++++
@@ -115,14 +115,14 @@ Co-authored-by: yikuaier <445078388@qq.com>
  ggml/src/ggml-cuda/lightning-indexer.cu       |  192 +-
  ggml/src/ggml-cuda/mm.cuh                     |    2 +
  ggml/src/ggml-cuda/mmvf.cu                    |   85 +-
- ggml/src/ggml-cuda/mmvf.cuh                   |    5 +-
+ ggml/src/ggml-cuda/mmvf.cuh                   |   30 +-
  .../template-instances/generate_cu_files.py   |    4 +
  ggml/src/ggml-hip/CMakeLists.txt              |    1 +
  ggml/src/ggml.c                               |    1 +
  src/models/nemochonk.cpp                      |    5 +
  src/models/qwen4exp.cpp                       |  198 ++
  tools/llama-bench/llama-bench.cpp             |    4 +
- 31 files changed, 9322 insertions(+), 65 deletions(-)
+ 31 files changed, 9347 insertions(+), 70 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/lightning-indexer-topk.cu
  create mode 100644 ggml/src/ggml-cuda/lightning-indexer-topk.cuh
 
@@ -4144,10 +4144,10 @@ index 3afd9db9b..6142b6fe5 100644
 +
 +#undef HC_PF_K
 diff --git a/ggml/src/ggml-cuda/hc-mix.cuh b/ggml/src/ggml-cuda/hc-mix.cuh
-index 1e37b5f4c..6bd17910a 100644
+index 1e37b5f4c..fc5805501 100644
 --- a/ggml/src/ggml-cuda/hc-mix.cuh
 +++ b/ggml/src/ggml-cuda/hc-mix.cuh
-@@ -1,3 +1,26 @@
+@@ -1,3 +1,27 @@
 +#include "common-context.cuh"
 +#include "common.cuh"
 +#include "ggml.h"
@@ -4159,14 +4159,15 @@ index 1e37b5f4c..6bd17910a 100644
 +// block_out = r + x * sigmoid(w . y[t]), w one F32 row of 2*ncols2 values, as mul_mat_vec_f's sig_mul_add arm.
 +struct hc_shg_args {
 +    const float * w;
-+    const float * y;
-+    const float * x;
-+    const float * r;
-+    int64_t       y_stride2;   // per-token stride of y in float2
-+    int64_t       x_stride;    // per-token stride of x / r in float
++    const void  * y;
++    const void  * x;
++    const void  * r;
++    int64_t       y_stride2;   // per-token stride of y in pairs of y elements
++    int64_t       x_stride;    // per-token stride of x / r in elements of their type
 +    int64_t       r_stride;
 +    int           ncols2;
 +    int           one_col;     // n_tokens == 1: mul_mat_vec_f's single-column reduction instantiation
++    bool          bf16_y;      // gate input y is BF16 (otherwise F32)
 +};
 +void ggml_cuda_op_hc_combine_mix(ggml_backend_cuda_context & ctx, ggml_tensor * comb, ggml_tensor * mix,
 +        const hc_shg_args * shg = nullptr);
@@ -5380,10 +5381,10 @@ index 29d7a7ef8..9bf0e1127 100644
 +    return 0;
  }
 diff --git a/ggml/src/ggml-cuda/hyperconn.cuh b/ggml/src/ggml-cuda/hyperconn.cuh
-index 1d75f9a7e..7ec709d1c 100644
+index 1d75f9a7e..9847c30df 100644
 --- a/ggml/src/ggml-cuda/hyperconn.cuh
 +++ b/ggml/src/ggml-cuda/hyperconn.cuh
-@@ -1,4 +1,78 @@
+@@ -1,4 +1,82 @@
 +#pragma once
 +#include "common-context.cuh"
 +
@@ -5442,6 +5443,10 @@ index 1d75f9a7e..7ec709d1c 100644
 +    float               eps;
 +    bool                single_block = false; // alias-proof variant: one block per token, all inputs read before any store (hc <= 4)
 +    bool                block_out_hc = false; // block_out carries hc stacked copies ([n_embd,hc,T]); else rows of n_embd per token
++    // BF16 activation stream (--act-type bf16): every stream tensor (inject, residual, block_out,
++    // out_res, out_xn) is natively BF16 and the kernel replays the unfused BF16 chain's roundings;
++    // gamma is F32.  Set by the matcher, never combined with the in-place BF16 flags above.
++    bool                stream_bf16 = false;
 +    // BF16 HC streams (LLAMA_HC_BLK16 / LLAMA_HC_RES16, both default OFF).  The pointers are set by
 +    // the fusion site only when the graph marked the matching tensor BF16-only, so the run-time
 +    // arithmetic is unchanged when a pointer is null.  The F32 tensor metadata is kept; the kernel
@@ -9902,10 +9907,49 @@ index 4900a76d4..7a9c58f21 100644
      sa.sma_x      = (const float *) x->data;
      sa.sma_y      = (const float *) r->data;
 diff --git a/ggml/src/ggml-cuda/mmvf.cuh b/ggml/src/ggml-cuda/mmvf.cuh
-index d13a7dbf9..df92a5d26 100644
+index d13a7dbf9..803cfee5a 100644
 --- a/ggml/src/ggml-cuda/mmvf.cuh
 +++ b/ggml/src/ggml-cuda/mmvf.cuh
-@@ -142,5 +142,6 @@ void ggml_cuda_op_mul_mat_vec_f(
+@@ -17,18 +17,33 @@
+ // that mul_mat_vec_f itself runs: the router + topk-moe fold (topk-moe.cu) calls the same two, so its logits are the
+ // same instructions on the same values (FMA contraction and order cannot drift apart).  Thread tid of a block_size-wide
+ // row; sumf starts at 0.
+-template <typename T, int ncols_dst, int block_size>
+-static __device__ __forceinline__ void ggml_cuda_mmvf_dot(const T * GGML_CUDA_RESTRICT x, const float * GGML_CUDA_RESTRICT y,
++template <typename T, int ncols_dst, int block_size, typename T_y = float>
++static __device__ __forceinline__ void ggml_cuda_mmvf_dot(const T * GGML_CUDA_RESTRICT x, const T_y * GGML_CUDA_RESTRICT y,
+         const int ncols2, const int stride_col_y2, const int tid, float (&sumf)[ncols_dst]) {
+-    const float2 * y2 = (const float2 *) y;
+-    if constexpr (std::is_same_v<T, float>) {
++    static_assert(std::is_same_v<T_y, float> || (std::is_same_v<T_y, nv_bfloat16> &&
++        (std::is_same_v<T, float> || std::is_same_v<T, nv_bfloat16>)), "mmvf_dot: F32/BF16 weights with F32/BF16 src1");
++    using T_y2 = std::conditional_t<std::is_same_v<T_y, nv_bfloat16>, nv_bfloat162, float2>;
++    const T_y2 * y2 = (const T_y2 *) y;
++    if constexpr (std::is_same_v<T, float> && std::is_same_v<T_y, nv_bfloat16>) {
+         const float2 * x2 = (const float2 *) x;
+ #pragma unroll 4
+         for (int col2 = tid; col2 < ncols2; col2 += block_size) {
+             const float2 tmpx = x2[col2];
+ #pragma unroll
+             for (int j = 0; j < ncols_dst; ++j) {
+-                const float2 tmpy = y2[j*stride_col_y2 + col2];
++                const float2 tmpy = ggml_cuda_cast<float2>(y2[j*stride_col_y2 + col2]);
++                ggml_cuda_mad(sumf[j], tmpx.x, tmpy.x);
++                ggml_cuda_mad(sumf[j], tmpx.y, tmpy.y);
++            }
++        }
++    } else if constexpr (std::is_same_v<T, float>) {
++        const float2 * x2 = (const float2 *) x;
++#pragma unroll 4
++        for (int col2 = tid; col2 < ncols2; col2 += block_size) {
++            const float2 tmpx = x2[col2];
++#pragma unroll
++            for (int j = 0; j < ncols_dst; ++j) {
++                const float2 tmpy = ggml_cuda_cast<float2>(y2[j*stride_col_y2 + col2]);
+                 ggml_cuda_mad(sumf[j], tmpx.x, tmpy.x);
+                 ggml_cuda_mad(sumf[j], tmpx.y, tmpy.y);
+             }
+@@ -142,5 +157,6 @@ void ggml_cuda_op_mul_mat_vec_f(
      const char * src1_ddq_i, float * dst_dd_i, const int64_t row_low, const int64_t row_high, const int64_t src1_ncols,
      const int64_t src1_padded_row_size, cudaStream_t stream);
  

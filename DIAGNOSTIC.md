@@ -959,7 +959,9 @@ hc_gate_mix: dev=0 mode=1 calls=102 (bf16_xn=0, f32_xn_2d=102, f32_xn_3d=0, i8_e
 `mode` is resolved per device via `mmb_gatemix_mode_for_device(device)`; `bf16_xn` / `f32_xn_2d` / `f32_xn_3d`
 split launches by `xn` layout; `i8_exact` counts the exact per-32 `Q8_1 x {IQ4_NL, Q8_0}` INT8-WMMA launches
 (on both RDNA4 and RDNA3/3.5 since r604, where the default serves the gfx11 16-byte fragment shim); `wtype=(iq4_nl,
-q8_0, bf16)` counts admitted weight layouts.
+q8_0, bf16)` counts admitted weight layouts.  Since r685 the line also carries `bf16_stream=<N>`: a BF16
+activation stream admitted on the exact Q8_0/IQ4_NL path counts there (`LLAMA_HC_GATEMIX_BF16=0` removes the
+admission; see §76; the 39-40 BF16-weight `hc_ffn_up` gates stay `wtype 2` on the fallback).
 
 **Debug switch (`LLAMA_HC_GATEMIX_DEBUG=1`).**  Logs up to the first 4 fired launches (`HC_GATEMIX FIRED ...
 path=i8_exact|bf16`) plus every admission refusal inside `ggml_cuda_hc_gate_mix()` (`reject
@@ -3276,3 +3278,21 @@ Diagnostics (never needed to run the delivery):
 (`exact`), `r684-derived-mask-tp-indexer` (`exact`), `r684-nc-tp-attn` (`family-switch`), `r684-q8-wmma-indexer-prefill`
 (`family-switch`) and `r684-q8-sparse-tile-gqa8` (`family-switch`); `GREEDY-PURITY.md` §140.  Evidence:
 `benchmarks/2026-12-28-pr682-nemochonk-prefill.md`, `INVARIANTS.md` r684, `WORKLOG.md` 261228.016.
+
+
+## 76. The r685 BF16 activation-perf switches (blocks `0000`/`0003`/`0006`/`0007`/`0010`/`0011`/`0012`/`0014`/`0016`/`0019`, r685) — default-on kill-switch and A/B arms
+
+The `bf16-activation-perf` campaign folded into existing blocks.  All three variables are switches / A/B arms,
+never needed to run the delivery; the default F32 path is unchanged and `--act-type bf16` remains the opt-in
+that reaches the BF16 code.
+
+| variable | default | class | what it does |
+|---|---|---|---|
+| `LLAMA_HC_GATEMIX_BF16` | **on** | **kill-switch** | `0` disables the BF16 activation stream in `ggml_cuda_hc_gate_mix` (block `0016` `mmb.cu` / block `0012` `hyperconn.cu`), restoring the unfused BF16 `MUL_MAT -> DSV4_HC_PRE` chain for A/B.  Default admits BF16 `pre`/`xn`/`dst` on the exact IQ4_NL/Q8_0 INT8-WMMA path only on RDNA3/4, non-capturing, aligned; the `XN_BF16` branch rounds the gate accumulator to BF16 before sigmoid and replays `dsv4_hc_pre<bf16>`'s non-FMA per-stream mul/add/scale chain, so the BF16 greedy text is bit-identical to the unfused chain (`21760620d4ab` short, `09983a97bde5` long, `54c4744ca136` 600-token on Qwen4 Q4_K_M, identical across default / `LLAMA_HC_GATEMIX=0` / `LLAMA_HC_GATEMIX_BF16=0`); BF16-weight (`wtype 2`) gates still decline to their cuBLAS/`DSV4_HC_PRE` fallback (`TODO` #509).  Census: `bf16_stream=` in the `hc_gate_mix:` line (§10.10; `bf16_stream=40, i8_exact=40` Q8_0 gates per 600-token pass).  Gate evidence: `llama-bench -p 512 -n 0 -r 2 -at bf16` same-build A/B +0.85 % avg (4162.15 vs 4127.16 t/s), profile net -1.88 ms/two-pass. |
+| `GGML_CUDA_GDN_CHUNKED_BF16_CVT` | off | **A/B arm** | `1` forces the pre-r685 BF16->F32 conversion scratch (`gdn_cvt_bf16_f32_kernel`) in the RDNA4 chunked GDN prefill KKT/scan kernels instead of reading BF16 q/k/v directly (blocks `0012`/`0014` `gated_delta_net_chunked_bf16.cu`, `gated_delta_net.cu`); the 16-byte alignment/stride check keeps the cvt path as fallback.  Direct and cvt paths are hash-identical (30-token `e0029f8efdf1`, ~100-token `cd26420a68b2`); same-build `llama-bench` BF16 prefill +1.3 % for the direct default (4116.93 vs 4043.54 t/s avg).  Diagnostic only: it restores the old conversion, never enables something new. |
+| `GGML_CUDA_MWR_BF16_DECLINE` | off | **A/B stand-down** | `1` declines the BF16 MoE weighted-reduction fold (`red_dst_step` / `ggml_cuda_moe_weighted_reduction` BF16 stream, blocks `0007`/`0014`/`0012` `moe-weighted-reduction.cu`, `mmvq.cu`), restoring the standalone MWR chain for A/B; the chain-exact BF16 fold stays on by default (greedy hashes `09983a97bde5` default and with the switch, `8410e4da2a58` with `GGML_CUDA_DISABLE_FUSED_ADDMUL=1` all identical).  It was an early stand-down while the BF16 arithmetic was being made chain-exact; default off = the exact fold runs. |
+
+**Numeric policy.**  `scripts/numeric-defaults.tsv` row `r685-bf16-activation-fusions` (`exact`, identical BF16
+greedy text across the kill switches) and the re-measured opt-in row `r675-act-type-bf16` (BF16 candidate
+**0.000866 / 98.833 %**, default F32 canonical **0.000000 / 100.000 %**); `INVARIANTS.md` r685,
+`GREEDY-PURITY.md` §141, `WORKLOG.md` 261228.031/032.

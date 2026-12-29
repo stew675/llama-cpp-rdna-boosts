@@ -723,6 +723,11 @@ chain) into one kernel launch.  `LLAMA_HC_GATEMIX=0` is the kill-switch; the mod
 |---|---|---|---|
 | `LLAMA_HC_GATEMIX` | `1` when `mmb_cfg().gatemix` is on (RDNA3.0/3.5/4) | kill-switch (`=0`) / opt-in (`=2`) | `=0` off; `=1` exact `IQ4_NL`/`Q8_0` INT8-WMMA path on RDNA4 and RDNA3/3.5 since r604, at `mmb_min_t()` on gfx11; `=2` opt-in generalized including BF16 on every arch (numeric arm) |
 
+Since r685 the BF16 activation stream (`--act-type bf16`) is also admitted on the exact IQ4_NL/Q8_0
+INT8-WMMA path (`LLAMA_HC_GATEMIX_BF16`, default on; the 600-token census reads `bf16_stream=40, i8_exact=40`),
+while BF16-weight gates (`wtype 2`) deliberately stay on the cuBLAS/`DSV4_HC_PRE` fallback; `=0` restores the
+unfused BF16 chain for A/B and F32 behavior is unchanged (`DIAGNOSTIC.md` §76).
+
 *The teardown `hc_gate_mix:` census, debug switch (`LLAMA_HC_GATEMIX_DEBUG=1`), and long-prompt gate arm are in
 [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §10.10.*
 
@@ -1901,3 +1906,14 @@ catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §75 (extended switches in §73).
 CLI flag was added; each is ON when unset and `0` restores the pre-r684 path (`exact` rows `r684-topk-filter`,
 `r684-sparse-list-bitmap`, `r684-derived-mask-tp-indexer`; `family-switch` rows `r684-nc-tp-attn`,
 `r684-q8-wmma-indexer-prefill`, `r684-q8-sparse-tile-gqa8`).
+
+
+## 76. (pointer) BF16 activation-perf switches — kill-switches and A/B arms, not end-user variables
+
+The `bf16-activation-perf` campaign promoted in `v20-96585a55b-r685` added three BF16-stream switches, all
+catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §76: `LLAMA_HC_GATEMIX_BF16` (default ON on the exact BF16 gate
+stream; `=0` restores the unfused BF16 chain), `GGML_CUDA_GDN_CHUNKED_BF16_CVT` (A/B: `=1` forces the old BF16->F32
+conversion in the RDNA4 chunked GDN prefill kernels; default off = direct BF16 read) and
+`GGML_CUDA_MWR_BF16_DECLINE` (A/B: `=1` stands down the BF16 MoE weighted-reduction fold; default off = the
+chain-exact fold).  None is a tuning knob or an opt-in; they exist to turn a default-on fusion off or to run the
+A/B arm, and the default F32 path is unchanged.

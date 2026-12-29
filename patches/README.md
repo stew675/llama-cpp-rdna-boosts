@@ -53,6 +53,55 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261228.031 amendment (r685, `wip/bf16-activation-perf/` promotion): BF16 activation fast paths, native BF16 result stores, BF16-stream fusions and the `MUL_MAT_ID` sync gate folded into existing blocks
+
+**What it carries.**  The `bf16-activation-perf` campaign (13 backup patches; maintained on a local branch
+from the r684 tree) was folded into the existing layer blocks `0000`, `0003`, `0006`, `0007`, `0010`, `0011`,
+`0012`, `0014`, `0016` and `0019` -- no block added, renumbered or retired, and no CLI option or default changed.
+The campaign implements the delivery side of upstream's opt-in `--act-type bf16` / `LLAMA_ARG_ACT_TYPE=bf16`
+path (the default remains F32, unchanged): native BF16 matmul result stores and fusions in MMVQ/MMVF/MMQ/MMQ-MoE,
+BF16 GDN decode/prefill paths (direct BF16 q/k/v in the RDNA4 chunked kernels; `GGML_CUDA_GDN_CHUNKED_BF16_CVT=1`
+forces the old conversion A/B), BF16 attention-gate `MUL -> Q8_1`, F32-weight MMVF/router/topk and MMB tiny-M /
+f32-split on BF16 activations, chain-exact BF16 MoE weighted-reduction and down fold
+(`GGML_CUDA_MWR_BF16_DECLINE=1` is the A/B stand-down), exact INT8-WMMA routed MoE on BF16 streams, BF16-stream
+HC mixer/combine and shared-expert gate folds, and the chain-exact BF16 `hc_gate_mix` fusion on the exact
+IQ4_NL/Q8_0 INT8-WMMA path (`LLAMA_HC_GATEMIX_BF16=0` restores the unfused BF16 chain; BF16 hc-gate weights
+`wtype 2` deliberately stay on their cuBLAS/`DSV4_HC_PRE` path because a BF16-WMMA gate is not chain-exact).
+The `MUL_MAT_ID` result-sync gate fix (`ggml_cuda_mul_mat_id_needs_sync` now gates its few-row-MMQ/MMF branches
+on `dst->type == GGML_TYPE_F32` like the dispatch) is included.
+
+**Fold placement (per file, into the last r684 block that touches it; `convert.cuh` -> `0003`, the two
+`mwr_fold_bf16_add_fused` users deferred to `0014` to keep closure at r684's 17).**
+* `0000` `mmid.cu`
+* `0003` `convert.cuh`
+* `0006` `mmq-config.cuh`, `mmq-moe-kq-f16.cu`
+* `0007` `fusion-predicates.cuh`, `mmvq-moe.cuh`, `topk-moe-body.inc`, `topk-moe-dev.cuh`, `topk-moe.cuh`, `unary.cu`
+* `0010` `hc-mix.cuh`, `hyperconn.cuh`, `mmvf.cuh`
+* `0011` `mm.cuh`, `mmid.cuh`
+* `0012` `gated_delta_net.cu`, `gated_delta_net_chunked_bf16.cu`, `hc-mix.cu`, `hyperconn.cu`, `mm.cu`, `mmq.cu`, `mmvq-ksplit-body.inc`, `mmvq-moe.cu`, `norm.cu`, `topk-moe.cu`, `ggml-moe-weighted-reduction.h`
+* `0014` `common-context.cuh`, `mmvq.cu`, `moe-weighted-reduction.cu`, `ggml.c`, `src/llama-graph.cpp`
+* `0016` `ggml-cuda-try-fuse.cu`, `mmb.cu`, `mmq.cuh`, `mmvf.cu`, `src/models/qwen4exp.cpp`
+* `0019` `ggml-cpu/ggml-cpu.cpp`, `ggml-cuda.cu`
+
+The fold preserves the exact r684 rung ownership for every untouched line and file; the rung reconciliation is
+0 unexplained / 0 moved / 17 new, block syntax stays 73 (ratchet 76), closure stays 17 (ratchet 32), whitespace
+clean.  One whitespace-only line in `hc-mix.cu` (2486) was stripped in the fold, so the r685 release tree is
+`0ac6a157766c866bd56583ba288fa3faea4924d6` -- the campaign tree `68f5d36a941e9de31a7c35dd5c8220807ea049e1`
+with that one blank-line whitespace change (code identical).
+
+**Numeric / gates / records.**  Default F32 canonical prefill-logit gate **0.000000 / 100.000 %**; the opt-in
+BF16 candidate (`--candidate-env LLAMA_ARG_ACT_TYPE=bf16`) **0.000866 / 98.833 %** (limits 0.005 / 98.0; r675
+row 0.000783 / 98.696 %), recorded on row `r675-act-type-bf16`; the new BF16 fusions are chain-exact
+(`r685-bf16-activation-fusions`, identical BF16 greedy hashes across default/`LLAMA_HC_GATEMIX=0`/
+`LLAMA_HC_GATEMIX_BF16=0`/`GGML_CUDA_DISABLE_FUSED_ADDMUL=1`).  `test-backend-ops -o MUL_MAT` 4126/4126 and
+`-o MUL_MAT_ID` 1805/1805; F32 coherence Qwen3.5-4B Q8_0 `7e6229b260f6` on 1 GPU and 3-GPU tensor; BF16 Qwen4
+Q4_K_M hashes `21760620d4ab` / `09983a97bde5` / `54c4744ca136`; MTP four-axis `none == draft-mtp` on all four
+axes (prose acceptance 0.55495); server target+draft BF16 0 declines with output parity; `llama-bench` Qwen4
+Q4_K_M F32 pp512 4155.87 / tg32 96.46 vs BF16 4196.89 / 97.86.  Leaves `TODO` #507 (cross-arch builds/tests on
+gfx1100/gfx1151), #508 (BF16 server-MTP short-arm regression vs F32) and #509 (BF16-weight HC gates stay on
+cuBLAS/`DSV4_HC_PRE`).  `DIAGNOSTIC.md`/`ENVIRONMENT.md` §76, `INVARIANTS.md` r685, `GREEDY-PURITY.md` §141,
+`WORKLOG.md` 261228.031/032, campaign archived at `archive/work/bf16-activation-perf/` with `RESOLUTION.md`.
+
 ### 261228.016 amendment (r684, contributor PR #682, register @briansp2020): NemoChonk prefill top-k filter, derived-mask indexer + token slices, bitmap sparse lists, query-head tensor split, Q8_0 prefill WMMA indexer and 8-head sparse-tile threshold (`0000` + `0001` + `0004` + `0007` + `0012` + `0016`)
 
 **What it carries.**  Seven patches from PR #682 folded into existing layer blocks (no block added, renumbered or
