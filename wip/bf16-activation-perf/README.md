@@ -165,6 +165,25 @@ read aliased memory and was discarded).  Bit-identical to the unfused BF16 chain
 `GGML_CUDA_FUSE_CONT_GATE_Q8_1=0` identical), BF16 tg32 90.87 -> 91.30 t/s (~5.6 % below F32).  Numbers in §9 of
 [`MEASUREMENTS.md`](MEASUREMENTS.md); backup patch `patches/0004-*.patch`.
 
+### 2.4.3 Campaign-branch progress (2026-12-28, fifth unit, `~/llama.cpp` `0ae8d9dbd`)
+
+Closed the remaining decode-band gaps and one large Q8 HC host gap (`hc-mix.cu`, `mmvf.cu`/`mmvf.cuh`, `mmvq.cu`,
+`topk-moe*`, `ggml-moe-weighted-reduction.h`, `moe-weighted-reduction.cu`, `src/llama-graph.cpp`):
+* dense F32 weights on CUDA/HIP now read a BF16 activation directly through MMVF (with a non-CUDA/host fallback cast),
+  removing the ~600 `cpy_scalar_contiguous<bf16,float>` casts; the BF16 router+topk fusion is extended to BF16 `y`
+  for both F32 and BF16 router weights;
+* the BF16 MoE weighted reduction is fused with a chain-exact kernel (BF16 product rounding, then the graph's
+  `fused_add` F32 sum + one BF16 store, or per-add rounding under `GGML_CUDA_DISABLE_FUSED_ADDMUL=1`); the old BF16
+  MUL-only down fold was not bit-identical to the unfused chain and is now declined when that chain follows;
+* the shared-expert gate chain (`MUL_MAT -> sigmoid -> MUL -> ADD`) folds into the BF16 HC combine+mix (`hc_shg_sig`
+  reads BF16 `y`; combine kernels replay the BF16 chain roundings); and the BF16 Q8 HC path now launches the same L2
+  prefetch blocks as the F32 path, which was the real cause of the `hc_mix_up_collapse_q8_exact` slowdown (260 vs 804
+  blocks; 3.17 -> 1.40 ms, matching F32).  BF16 greedy text moves to the chain-exact baseline
+  (`sha=09983a97bde5` long, `21760620d4ab` short; `8410e4da2a58` with `GGML_CUDA_DISABLE_FUSED_ADDMUL=1`).
+On Qwen4-35B-A3B Q4_K_M `llama-bench -p 512 -n 32 -r 2 -at f32,bf16`: BF16 pp512 3222.63 / tg32 **95.34 t/s** (F32
+3956.24 / 96.56; decode ~1.3 % behind F32, prefill ~81.5 %), from 3092.24 / 91.30 at unit 4.  Details, switch
+matrix and profile in §10 of [`MEASUREMENTS.md`](MEASUREMENTS.md); backup patch `patches/0005-*.patch`.
+
 ### 2.5 Profile evidence (Qwen4-35B-A3B GSQ-RCO-IQ3_S)
 
 Server on the `runme` recipe (Q8_0 KV, 262144 context, `--spec-type draft-mtp --spec-draft-n-max 2`,

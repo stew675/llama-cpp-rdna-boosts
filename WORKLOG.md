@@ -16,6 +16,25 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261228.024 (r684, campaign) -- bf16-activation-perf: BF16 F32-weight MMVF, router/topk, MoE reduction, SHG fold and Q8 HC prefetch (`0ae8d9dbd`)
+
+Closed the decode-band BF16 gaps on the local `~/llama.cpp` `bf16-act-perf` branch: dense F32 weights on CUDA/HIP now
+read BF16 activations directly through MMVF (non-CUDA/host weights keep the F32 cast; removes the ~600
+`cpy_scalar_contiguous<bf16,float>` casts), the router+topk fusion accepts BF16 `y`, the BF16 MoE weighted reduction is
+a chain-exact kernel (matching the graph's `fused_add` chain, or per-add with `GGML_CUDA_DISABLE_FUSED_ADDMUL=1`) and
+the old BF16 MUL-only down fold is declined when that chain follows (`GGML_CUDA_MWR_BF16_DECLINE=0` A/B), the
+shared-expert gate chain folds into the BF16 HC combine+mix (`hc_shg_sig` BF16 `y`, both HC weight classes), and the
+BF16 Q8 HC path now launches the F32 path's w_down/w_up L2 prefetch blocks -- the real cause of the
+`hc_mix_up_collapse_q8_exact` "register pressure" gap (260 vs 804 blocks; 3.17 -> 1.40 ms, F32 1.34 ms).  BF16 greedy
+text is now chain-exact (`sha=09983a97bde5` long, `21760620d4ab` short; old `8410e4da2a58` was the non-bit-identical
+BF16 down fold).  F32 default coherence Qwen3.5-4B Q8_0 n24 seed 42 remains `111 chars sha=7e6229b260f6` on 1 GPU
+(`-sm layer`) and 3 GPUs (`-sm tensor`); GPU fault check clean.  Qwen4-35B-A3B Q4_K_M `llama-bench -p 512 -n 32 -r 2
+-at f32,bf16`: BF16 pp512 3092.2 -> **3222.6** t/s, tg32 91.30 -> **95.34** t/s (F32 3956.2 / 96.56; decode ~1.3 %
+behind, prefill ~81.5 %); short-prompt profile 15,674 -> **14,446** launches / 192.0 ms (F32 12,277 / 185.5 ms).
+Delivery `patches/`, `release.json` and block structure untouched; backup patch
+`wip/bf16-activation-perf/patches/0005-*.patch` (tree `dfd361f19170acfa7847f994e15671da6871fd49`); records in
+`MEASUREMENTS.md` §10, `README.md`, `NEXT-SESSION-PROMPT.md`.
+
 ## 261228.023 (r684, campaign) -- bf16-activation-perf: BF16 mixed attention-gate MUL -> Q8_1 fusion (`1144b89ab`)
 
 Added the BF16 attention-output gate MUL -> Q8_1 producer fusion on the local `~/llama.cpp` `bf16-act-perf` branch

@@ -1,0 +1,963 @@
+From 0ae8d9dbd03e5d68c2fbf2804bcb3842b34690d3 Mon Sep 17 00:00:00 2001
+From: Stew Forster <ci@rdna-boosts.invalid>
+Date: Mon, 28 Dec 2026 18:35:00 -0600
+Subject: [PATCH] bf16-act-perf: BF16 F32-weight MMVF, router/topk, MoE
+ weighted-reduction, SHG HC fold and Q8 HC prefetch parity
+
+---
+ ggml/src/ggml-cuda/hc-mix.cu                 | 139 ++++++++++++-------
+ ggml/src/ggml-cuda/hc-mix.cuh                |  11 +-
+ ggml/src/ggml-cuda/mmvf.cu                   |  62 ++++++++-
+ ggml/src/ggml-cuda/mmvf.cuh                  |  25 +++-
+ ggml/src/ggml-cuda/mmvq.cu                   |  41 ++++--
+ ggml/src/ggml-cuda/moe-weighted-reduction.cu |  76 +++++++++-
+ ggml/src/ggml-cuda/topk-moe-body.inc         |   4 +-
+ ggml/src/ggml-cuda/topk-moe-dev.cuh          |   8 +-
+ ggml/src/ggml-cuda/topk-moe.cu               |  31 +++--
+ ggml/src/ggml-cuda/topk-moe.cuh              |   3 +-
+ ggml/src/ggml-moe-weighted-reduction.h       |  11 +-
+ src/llama-graph.cpp                          |  35 ++++-
+ 12 files changed, 343 insertions(+), 103 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/hc-mix.cu b/ggml/src/ggml-cuda/hc-mix.cu
+index 1e855a432..2208209b9 100644
+--- a/ggml/src/ggml-cuda/hc-mix.cu
++++ b/ggml/src/ggml-cuda/hc-mix.cu
+@@ -170,16 +170,21 @@ static __global__ void hc_mix_rms_gamma_quant(
+ // warp 0's butterfly over the 8 sums and 24 zeros (the single-column and the batched reduction are this same arithmetic,
+ // each with its own butterfly instantiation) -- then mmvf_op_sigmoid's expression.  The caller forms r + x*sig with the
+ // contraction off, as the sig_mul_add epilogue does.  Bit-identical to the launch it replaces.
++template <typename T_y>
+ static __device__ __forceinline__ float hc_shg_sig(const hc_shg_args & a, const int t, float * s_part, float * s_sig) {
+     const int tid = threadIdx.x;
+     if (tid < 256) {
+         const float2 * x2 = (const float2 *) a.w;
+-        const float2 * y2 = (const float2 *) a.y + (int64_t) t*a.y_stride2;
+         float sumf = 0.0f;
+ #pragma unroll 4
+         for (int col2 = tid; col2 < a.ncols2; col2 += 256) {
+             const float2 tmpx = x2[col2];
+-            const float2 tmpy = y2[col2];
++            float2 tmpy;
++            if constexpr (std::is_same_v<T_y, nv_bfloat16>) {
++                tmpy = ggml_cuda_cast<float2>(((const nv_bfloat162 *) a.y)[(int64_t) t*a.y_stride2 + col2]);
++            } else {
++                tmpy = ((const float2 *) a.y)[(int64_t) t*a.y_stride2 + col2];
++            }
+             ggml_cuda_mad(sumf, tmpx.x, tmpy.x);
+             ggml_cuda_mad(sumf, tmpx.y, tmpy.y);
+         }
+@@ -229,10 +234,10 @@ static __global__ void hc_mix_combine_rms_gamma(
+     T       * dt  = comb      + (int64_t) t*comb_stride_t + (int64_t) c*n_embd;
+     float shg_sig = 0.0f;
+     if constexpr (SHG) {
+-        static_assert(!bf16, "the shared-expert fold is F32-only");
+         __shared__ float s_shg_part[8];
+         __shared__ float s_shg_sig;
+-        shg_sig = hc_shg_sig(shg, t, s_shg_part, &s_shg_sig);
++        shg_sig = shg.bf16_y ? hc_shg_sig<nv_bfloat16>(shg, t, s_shg_part, &s_shg_sig)
++                             : hc_shg_sig<float>(shg, t, s_shg_part, &s_shg_sig);
+     }
+ 
+     constexpr int max_k = 8;
+@@ -248,8 +253,17 @@ static __global__ void hc_mix_combine_rms_gamma(
+ #pragma clang fp contract(off)
+                 float v;
+                 if constexpr (SHG) {
+-                    const float bv = shg.r[(int64_t) t*shg.r_stride + col] + shg.x[(int64_t) t*shg.x_stride + col] * shg_sig;
+-                    v = hc_stream_load(&res[col]) + bv * w;
++                    const float sx = hc_stream_load((const T *) shg.x + (int64_t) t*shg.x_stride + col);
++                    const float sr = hc_stream_load((const T *) shg.r + (int64_t) t*shg.r_stride + col);
++                    if constexpr (bf16) {
++                        const float prod = hc_bf16_round(sx * shg_sig);
++                        const float bv   = hc_bf16_round(sr + prod);
++                        const float cp   = hc_bf16_round(bv * w);
++                        v = hc_bf16_round(hc_stream_load(&res[col]) + cp);
++                    } else {
++                        const float bv = sr + sx * shg_sig;
++                        v = hc_stream_load(&res[col]) + bv * w;
++                    }
+                 } else {
+                     float prod = hc_stream_load(&bo[col]) * w;
+                     if constexpr (bf16) prod = hc_bf16_round(prod);
+@@ -343,8 +357,8 @@ static __global__ void hc_mix_combine_rms_gamma_q8(
+             const int col = tid + k*1024;
+             rv[k] = hc_stream_load(&res[col]);
+             if constexpr (SHG) {
+-                bv0[k] = shg.r[(int64_t) t*shg.r_stride + col];
+-                bv1[k] = shg.x[(int64_t) t*shg.x_stride + col];
++                bv0[k] = hc_stream_load((const T *) shg.r + (int64_t) t*shg.r_stride + col);
++                bv1[k] = hc_stream_load((const T *) shg.x + (int64_t) t*shg.x_stride + col);
+             } else {
+                 bv0[k] = hc_stream_load(&bo[col]);
+                 bv1[k] = 0.0f;
+@@ -357,10 +371,10 @@ static __global__ void hc_mix_combine_rms_gamma_q8(
+         if constexpr (bf16) w = hc_bf16_round(w);
+         float shg_sig = 0.0f;
+         if constexpr (SHG) {
+-            static_assert(!bf16, "the shared-expert fold is F32-only");
+             __shared__ float s_shg_part[8];
+             __shared__ float s_shg_sig;
+-            shg_sig = hc_shg_sig(shg, t, s_shg_part, &s_shg_sig);
++            shg_sig = shg.bf16_y ? hc_shg_sig<nv_bfloat16>(shg, t, s_shg_part, &s_shg_sig)
++                                 : hc_shg_sig<float>(shg, t, s_shg_part, &s_shg_sig);
+         }
+         float xr[KN];
+         float tmp = 0.0f;
+@@ -369,8 +383,15 @@ static __global__ void hc_mix_combine_rms_gamma_q8(
+             {
+ #pragma clang fp contract(off)
+                 if constexpr (SHG) {
+-                    const float bv = bv0[k] + bv1[k] * shg_sig;
+-                    xr[k] = rv[k] + bv * w;
++                    if constexpr (bf16) {
++                        const float prod = hc_bf16_round(bv1[k] * shg_sig);
++                        const float bv   = hc_bf16_round(bv0[k] + prod);
++                        const float cp   = hc_bf16_round(bv * w);
++                        xr[k] = hc_bf16_round(rv[k] + cp);
++                    } else {
++                        const float bv = bv0[k] + bv1[k] * shg_sig;
++                        xr[k] = rv[k] + bv * w;
++                    }
+                 } else {
+                     float prod = bv0[k] * w;
+                     if constexpr (bf16) prod = hc_bf16_round(prod);
+@@ -438,10 +459,10 @@ static __global__ void hc_mix_combine_rms_gamma_q8(
+     T       * dt  = comb      + (int64_t) t*comb_stride_t + (int64_t) c*n_embd;
+     float shg_sig = 0.0f;
+     if constexpr (SHG) {
+-        static_assert(!bf16, "the shared-expert fold is F32-only");
+         __shared__ float s_shg_part[8];
+         __shared__ float s_shg_sig;
+-        shg_sig = hc_shg_sig(shg, t, s_shg_part, &s_shg_sig);
++        shg_sig = shg.bf16_y ? hc_shg_sig<nv_bfloat16>(shg, t, s_shg_part, &s_shg_sig)
++                             : hc_shg_sig<float>(shg, t, s_shg_part, &s_shg_sig);
+     }
+ 
+     constexpr int max_k = 8;
+@@ -454,8 +475,17 @@ static __global__ void hc_mix_combine_rms_gamma_q8(
+             {
+ #pragma clang fp contract(off)
+                 if constexpr (SHG) {
+-                    const float bv = shg.r[(int64_t) t*shg.r_stride + col] + shg.x[(int64_t) t*shg.x_stride + col] * shg_sig;
+-                    xr[k] = hc_stream_load(&res[col]) + bv * w;
++                    const float sx = hc_stream_load((const T *) shg.x + (int64_t) t*shg.x_stride + col);
++                    const float sr = hc_stream_load((const T *) shg.r + (int64_t) t*shg.r_stride + col);
++                    if constexpr (bf16) {
++                        const float prod = hc_bf16_round(sx * shg_sig);
++                        const float bv   = hc_bf16_round(sr + prod);
++                        const float cp   = hc_bf16_round(bv * w);
++                        xr[k] = hc_bf16_round(hc_stream_load(&res[col]) + cp);
++                    } else {
++                        const float bv = sr + sx * shg_sig;
++                        xr[k] = hc_stream_load(&res[col]) + bv * w;
++                    }
+                 } else {
+                     float prod = hc_stream_load(&bo[col]) * w;
+                     if constexpr (bf16) prod = hc_bf16_round(prod);
+@@ -2332,24 +2362,13 @@ static void ggml_cuda_op_hc_mix_bf16_impl(ggml_backend_cuda_context & ctx, ggml_
+         const ggml_tensor * block_out = comb->src[1];
+         const ggml_tensor * inject    = comb->src[2];
+         const ggml_cuda_kernel_launch_params launch_params = {dim3(hc, n_tokens), dim3(1024), 0, stream};
+-        if constexpr (bf16) {
+-            GGML_ASSERT(shg == nullptr);
+-            ggml_cuda_kernel_launch((hc_mix_combine_rms_gamma<false, T>), launch_params,
+-                    (const T *) residual->data, (const T *) block_out->data, (const T *) inject->data,
+-                    (T *) comb->data, (const float *) w_norm->data, xn, (int) n_embd, hc, eps,
+-                    (int64_t) (residual->nb[2] / sizeof(T)),
+-                    block_out->ne[1] == 1 ? (int64_t) 0 : (int64_t) (block_out->nb[1] / sizeof(T)),
+-                    inject->ne[1]    == 1 ? (int64_t) 0 : (int64_t) (inject->nb[1]    / sizeof(T)),
+-                    (int64_t) (comb->nb[2] / sizeof(T)), hc_dim, hc_shg_args{});
+-        } else {
+-            ggml_cuda_kernel_launch(shg ? (hc_mix_combine_rms_gamma<true, T>) : (hc_mix_combine_rms_gamma<false, T>), launch_params,
+-                    (const T *) residual->data, (const T *) block_out->data, (const T *) inject->data,
+-                    (T *) comb->data, (const float *) w_norm->data, xn, (int) n_embd, hc, eps,
+-                    (int64_t) (residual->nb[2] / sizeof(T)),
+-                    block_out->ne[1] == 1 ? (int64_t) 0 : (int64_t) (block_out->nb[1] / sizeof(T)),
+-                    inject->ne[1]    == 1 ? (int64_t) 0 : (int64_t) (inject->nb[1]    / sizeof(T)),
+-                    (int64_t) (comb->nb[2] / sizeof(T)), hc_dim, shg ? *shg : hc_shg_args{});
+-        }
++        ggml_cuda_kernel_launch(shg ? (hc_mix_combine_rms_gamma<true, T>) : (hc_mix_combine_rms_gamma<false, T>), launch_params,
++                (const T *) residual->data, (const T *) block_out->data, (const T *) inject->data,
++                (T *) comb->data, (const float *) w_norm->data, xn, (int) n_embd, hc, eps,
++                (int64_t) (residual->nb[2] / sizeof(T)),
++                block_out->ne[1] == 1 ? (int64_t) 0 : (int64_t) (block_out->nb[1] / sizeof(T)),
++                inject->ne[1]    == 1 ? (int64_t) 0 : (int64_t) (inject->nb[1]    / sizeof(T)),
++                (int64_t) (comb->nb[2] / sizeof(T)), hc_dim, shg ? *shg : hc_shg_args{});
+     } else {
+         GGML_ASSERT(shg == nullptr);
+         const ggml_cuda_kernel_launch_params launch_params = {dim3(hc, n_tokens), dim3(1024), 0, stream};
+@@ -2464,7 +2483,7 @@ static void ggml_cuda_op_hc_mix_q8_bf16(ggml_backend_cuda_context & ctx, ggml_te
+     const ggml_tensor * w_up     = dst->src[3];
+     const ggml_tensor * w_inject = dst->src[4];
+ 
+-    GGML_ASSERT(shg == nullptr);
++    
+     GGML_ASSERT(x->type == GGML_TYPE_BF16 && dst->type == GGML_TYPE_BF16);
+     GGML_ASSERT(w_norm->type == GGML_TYPE_F32);
+     GGML_ASSERT(w_down->type == GGML_TYPE_Q8_0);
+@@ -2533,22 +2552,30 @@ static void ggml_cuda_op_hc_mix_q8_bf16(ggml_backend_cuda_context & ctx, ggml_te
+     const int64_t mixed_stride_t  = planar ? n_embd : out_n;
+     const int64_t x_stride_t      = hc_dim;
+ 
++    const bool   kn2          = n_embd == 2048;
++    const size_t w_down_bytes = ggml_nbytes(w_down);
++    const bool   pfc          = kn2 && hc_lr == 256 && hc == 4 && w_down_bytes % 16 == 0 &&
++                                ((uintptr_t) w_down->data) % 16 == 0 && w_down_bytes/16 < INT_MAX;
++    const int    pfc_n = pfc ? (int) (w_down_bytes/16) : 0;
++    const int    pfc_x = pfc ? (int) ((pfc_n + n_tokens*1024*HC_PF_K - 1)/(n_tokens*1024*HC_PF_K)) : 0;
++
+     if (comb != nullptr) {
+         const ggml_tensor * residual  = comb->src[0];
+         const ggml_tensor * block_out = comb->src[1];
+         const ggml_tensor * c_inject  = comb->src[2];
+         GGML_ASSERT(residual->type == GGML_TYPE_BF16 && block_out->type == GGML_TYPE_BF16 &&
+                     c_inject->type == GGML_TYPE_BF16 && comb->type == GGML_TYPE_BF16);
+-        const bool kn2 = n_embd == 2048;
+-        const ggml_cuda_kernel_launch_params launch_params = {dim3(hc, n_tokens), dim3(1024), 0, stream};
+-        ggml_cuda_kernel_launch(kn2 ? hc_mix_combine_rms_gamma_q8<false, 2, T> : hc_mix_combine_rms_gamma_q8<false, 0, T>,
++        const ggml_cuda_kernel_launch_params launch_params = {dim3(hc + pfc_x, n_tokens), dim3(1024), 0, stream};
++        ggml_cuda_kernel_launch(kn2 ? (shg ? hc_mix_combine_rms_gamma_q8<true, 2, T> : hc_mix_combine_rms_gamma_q8<false, 2, T>)
++                                    : (shg ? hc_mix_combine_rms_gamma_q8<true, 0, T> : hc_mix_combine_rms_gamma_q8<false, 0, T>),
+                 launch_params,
+                 (const T *) residual->data, (const T *) block_out->data, (const T *) c_inject->data,
+                 (T *) comb->data, (const float *) w_norm->data, xn, y_xn, (int) n_embd, hc, eps,
+                 (int64_t) (residual->nb[2] / sizeof(T)),
+                 block_out->ne[1] == 1 ? (int64_t) 0 : (int64_t) (block_out->nb[1] / sizeof(T)),
+                 c_inject->ne[1]  == 1 ? (int64_t) 0 : (int64_t) (c_inject->nb[1]  / sizeof(T)),
+-                (int64_t) (comb->nb[2] / sizeof(T)), hc_dim, (int64_t) blocks_down, hc_shg_args{}, nullptr, 0);
++                (int64_t) (comb->nb[2] / sizeof(T)), hc_dim, (int64_t) blocks_down, shg ? *shg : hc_shg_args{},
++                pfc ? (const int4 *) w_down->data : nullptr, pfc_n);
+     } else {
+         const ggml_cuda_kernel_launch_params launch_params = {dim3(hc, n_tokens), dim3(1024), 0, stream};
+         ggml_cuda_kernel_launch(hc_mix_rms_gamma_quant<T>, launch_params,
+@@ -2566,13 +2593,18 @@ static void ggml_cuda_op_hc_mix_q8_bf16(ggml_backend_cuda_context & ctx, ggml_te
+         const bool exact_bpr256 = blocks_down == 256;
+         const bool exact_bpr320 = blocks_down == 320;
+         const bool exact_yv     = !qv;
+-        const dim3 block_nums(hc_lr + n_inject_q8, 1);
++        const size_t ex_w_up_bytes = ggml_nbytes(w_up);
++        const bool   exact_pf = exact_bpr256 && ex_w_up_bytes % 16 == 0 &&
++                                ((uintptr_t) w_up->data) % 16 == 0 && ex_w_up_bytes/16 < INT_MAX;
++        const int    ex_pf_n      = exact_pf ? (int) (ex_w_up_bytes/16) : 0;
++        const int    ex_pf_blocks = exact_pf ? (ex_pf_n + 32*exact_nw*HC_PF_K - 1)/(32*exact_nw*HC_PF_K) : 0;
++        const dim3 block_nums(hc_lr + n_inject_q8 + ex_pf_blocks, 1);
+         const ggml_cuda_kernel_launch_params launch_params = {block_nums, dim3(32, exact_nw), 0, stream};
+ #define HC_BF16_DOWN_EXACT(NT, NW, BPR) ggml_cuda_kernel_launch((hc_mix_down_dots_exact<NT, NW, BPR, T>), launch_params, \
+                 (const block_q8_0 *) w_down->data, lo, (int) hc_lr, \
+                 n_inject_q8 ? (const block_q8_0 *) w_inject->data : nullptr, inject, n_inject_q8, \
+                 y_xn, blocks_down, (int64_t) blocks_down, (int64_t) hc_lr, inject_stride_t, 1.0f / (float) hc, \
+-                (const int4 *) nullptr, 0, 0, \
++                exact_pf ? (const int4 *) w_up->data : nullptr, ex_pf_n, ex_pf_blocks, \
+                 exact_yv ? y_v : nullptr, blocks_up, exact_yv ? done : nullptr)
+ #define HC_BF16_DOWN_BPR(NT, NW) do { \
+             if (exact_bpr256) { HC_BF16_DOWN_EXACT(NT, NW, 256); } \
+@@ -3382,10 +3414,16 @@ int ggml_cuda_hc_shexp_fold_try_fuse(ggml_backend_cuda_context & ctx, const ggml
+     if (warp_size != 32 || ggml_cuda_mmvf_block_size(K, cc, warp_size) != 256 || K % 2 != 0 || K / 2 > INT_MAX) {
+         return 0;
+     }
+-    if (y->type != GGML_TYPE_F32 || y->nb[0] != sizeof(float) || y->nb[1] % (2*sizeof(float)) != 0 || y->ne[0] != K ||
+-            y->ne[1] != nt || x->type != GGML_TYPE_F32 || r->type != GGML_TYPE_F32 || add->type != GGML_TYPE_F32 ||
++    const ggml_type xr_type = x->type;
++    const ggml_type y_type  = y->type;
++    const bool xr_bf16 = xr_type == GGML_TYPE_BF16;
++    const bool y_bf16  = y_type == GGML_TYPE_BF16;
++    if ((xr_type != GGML_TYPE_F32 && !xr_bf16) || (y_type != GGML_TYPE_F32 && !(y_bf16 && xr_bf16)) ||
++            r->type != xr_type || add->type != xr_type ||
++            y->nb[0] != ggml_type_size(y_type) || y->nb[1] % (2*ggml_type_size(y_type)) != 0 || y->ne[0] != K ||
++            y->ne[1] != nt ||
+             x->ne[0] != n_embd || r->ne[0] != n_embd || add->ne[0] != n_embd || x->ne[1] != nt || r->ne[1] != nt ||
+-            add->ne[1] != nt || x->nb[0] != sizeof(float) || r->nb[0] != sizeof(float) ||
++            add->ne[1] != nt || x->nb[0] != ggml_type_size(xr_type) || r->nb[0] != ggml_type_size(xr_type) ||
+             ggml_nrows(x) != nt || ggml_nrows(r) != nt || ggml_nrows(add) != nt ||
+             (add->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+         return 0;
+@@ -3410,14 +3448,15 @@ int ggml_cuda_hc_shexp_fold_try_fuse(ggml_backend_cuda_context & ctx, const ggml
+     }
+     hc_shg_args shg{};
+     shg.w         = (const float *) w->data;
+-    shg.y         = (const float *) y->data;
+-    shg.x         = (const float *) x->data;
+-    shg.r         = (const float *) r->data;
+-    shg.y_stride2 = (int64_t) (y->nb[1] / (2*sizeof(float)));
+-    shg.x_stride  = (int64_t) (x->nb[1] / sizeof(float));
+-    shg.r_stride  = (int64_t) (r->nb[1] / sizeof(float));
++    shg.y         = y->data;
++    shg.x         = x->data;
++    shg.r         = r->data;
++    shg.y_stride2 = (int64_t) (y->nb[1] / (2*ggml_type_size(y_type)));
++    shg.x_stride  = (int64_t) (x->nb[1] / ggml_type_size(xr_type));
++    shg.r_stride  = (int64_t) (r->nb[1] / ggml_type_size(xr_type));
+     shg.ncols2    = (int) (K / 2);
+     shg.one_col   = nt == 1;
++    shg.bf16_y    = y_bf16;
+     {
+         // GGML_CUDA_HC_SHEXP_LOG=1: one line the first time each band folds (proves the fold fires)
+         static const bool on = getenv("GGML_CUDA_HC_SHEXP_LOG") != nullptr;
+diff --git a/ggml/src/ggml-cuda/hc-mix.cuh b/ggml/src/ggml-cuda/hc-mix.cuh
+index 6bd17910a..fc5805501 100644
+--- a/ggml/src/ggml-cuda/hc-mix.cuh
++++ b/ggml/src/ggml-cuda/hc-mix.cuh
+@@ -9,14 +9,15 @@ bool ggml_cuda_hc_combine_mix_fusable(const ggml_tensor * comb, const ggml_tenso
+ // block_out = r + x * sigmoid(w . y[t]), w one F32 row of 2*ncols2 values, as mul_mat_vec_f's sig_mul_add arm.
+ struct hc_shg_args {
+     const float * w;
+-    const float * y;
+-    const float * x;
+-    const float * r;
+-    int64_t       y_stride2;   // per-token stride of y in float2
+-    int64_t       x_stride;    // per-token stride of x / r in float
++    const void  * y;
++    const void  * x;
++    const void  * r;
++    int64_t       y_stride2;   // per-token stride of y in pairs of y elements
++    int64_t       x_stride;    // per-token stride of x / r in elements of their type
+     int64_t       r_stride;
+     int           ncols2;
+     int           one_col;     // n_tokens == 1: mul_mat_vec_f's single-column reduction instantiation
++    bool          bf16_y;      // gate input y is BF16 (otherwise F32)
+ };
+ void ggml_cuda_op_hc_combine_mix(ggml_backend_cuda_context & ctx, ggml_tensor * comb, ggml_tensor * mix,
+         const hc_shg_args * shg = nullptr);
+diff --git a/ggml/src/ggml-cuda/mmvf.cu b/ggml/src/ggml-cuda/mmvf.cu
+index 7eed74ad1..deef35b9f 100644
+--- a/ggml/src/ggml-cuda/mmvf.cu
++++ b/ggml/src/ggml-cuda/mmvf.cu
+@@ -60,7 +60,8 @@ static __global__ void mul_mat_vec_f(
+         const uint3 sample_ratio, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
+         const int ids_stride, const int nrows, const ggml_type type_dst) {
+     static_assert(std::is_same_v<T_y, float> || (std::is_same_v<T_y, nv_bfloat16> &&
+-        (std::is_same_v<T, nv_bfloat16> || std::is_same_v<T, ggml_fp8_e4m3_t>)), "a BF16 src1 needs BF16 or FP8 weights");
++        (std::is_same_v<T, nv_bfloat16> || std::is_same_v<T, ggml_fp8_e4m3_t> || std::is_same_v<T, float>)),
++        "a BF16 src1 needs BF16, FP8 or F32 weights");
+     static_assert(std::is_same_v<T_y, float> || (!sig_mul_add && (!gate_beta || std::is_same_v<T, nv_bfloat16>)),
+                   "the delivery's fused mmvf arms are F32-only except gate_beta on BF16 weights");
+     using T_y2 = std::conditional_t<std::is_same_v<T_y, nv_bfloat16>, nv_bfloat162, float2>; // a pair of src1 values
+@@ -215,6 +216,40 @@ static __global__ void mul_mat_vec_f(
+         if constexpr (!has_fusion && std::is_same_v<T_y, float> && (std::is_same_v<T, float> || std::is_same_v<T, nv_bfloat16>)) {
+             // the plain dot, shared with the router + topk-moe fold (mmvf.cuh)
+             ggml_cuda_mmvf_dot<T, ncols_dst, block_size>(x, y, ncols2, stride_col_y2, tid, sumf);
++        } else if constexpr (std::is_same_v<T, float> && std::is_same_v<T_y, nv_bfloat16>) {
++            // F32 weights with a direct BF16 src1 (dense router/shared-gate F32 weights under --act-type bf16):
++            // the exact same mad/reduction as the F32 src1 arm, the y values widened from BF16 (lossless).
++            const T_y2  * y2 = (const T_y2 *) y;
++            const float2 * x2 = (const float2 *) x;
++            [[maybe_unused]] const float2 * gate_x2 = nullptr;
++            if constexpr (has_fusion) {
++                if (use_gate) {
++                    gate_x2 = (const float2 *) gate_x;
++                }
++            }
++#pragma unroll 4
++            for (int col2 = tid; col2 < ncols2; col2 += block_size) {
++                const float2 tmpx = x2[col2];
++                float2 tmpx_gate = make_float2(0.0f, 0.0f);
++                if constexpr (has_fusion) {
++                    if (use_gate) {
++                        tmpx_gate = gate_x2[col2];
++                    }
++                }
++                (void) 0;
++#pragma unroll
++                for (int j = 0; j < ncols_dst; ++j) {
++                    const float2 tmpy = ggml_cuda_cast<float2>(y2[j*stride_col_y2 + col2]);
++                    ggml_cuda_mad(sumf[j], tmpx.x, tmpy.x);
++                    ggml_cuda_mad(sumf[j], tmpx.y, tmpy.y);
++                    if constexpr (has_fusion) {
++                        if (use_gate) {
++                            ggml_cuda_mad(sumf_gate[j], tmpx_gate.x, tmpy.x);
++                            ggml_cuda_mad(sumf_gate[j], tmpx_gate.y, tmpy.y);
++                        }
++                    }
++                }
++            }
+         } else if constexpr (std::is_same_v<T, float>) {
+             const float2 * y2 = (const float2 *) y;
+             const float2 * x2 = (const float2 *) x;
+@@ -1254,9 +1289,10 @@ static void mul_mat_vec_f_cuda(
+ 
+ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+     const ggml_cuda_mm_fusion_args_host * fusion, const ggml_cuda_mm_fusion_args_device * gb) {
+-    // a BF16 src1 only for BF16 and FP8 weights
++    // a BF16 src1 for BF16, FP8 and (dense, plain) F32 weights
+     GGML_ASSERT(        src1->type == GGML_TYPE_F32 ||
+-                       (src1->type == GGML_TYPE_BF16 && (src0->type == GGML_TYPE_BF16 || src0->type == GGML_TYPE_F8_E4M3)));
++                       (src1->type == GGML_TYPE_BF16 && (src0->type == GGML_TYPE_BF16 || src0->type == GGML_TYPE_F8_E4M3 ||
++                                                         (src0->type == GGML_TYPE_F32 && gb == nullptr))));
+     // the shared-expert gate/beta arms read src1 as scalar floats; the merged gate/beta rows also take BF16
+     // on BF16 weights (the same dot loop, T_y = BF16)
+     GGML_ASSERT(gb == nullptr || src1->type == GGML_TYPE_F32 ||
+@@ -1374,6 +1410,12 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor
+     switch (src0->type) {
+         case GGML_TYPE_F32: {
+             const float * src0_d = (const float *) src0->data;
++            if (src1->type == GGML_TYPE_BF16) {
++                mul_mat_vec_f_cuda(src0_d, (const nv_bfloat16 *) src1->data, ids_d, fusion_local, dst_d, ne00, gb && gb->gb_x2 ? 2*ne01 : ne01, ncols_dst, s01, stride_col_y, stride_col_dst,
++                    ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
++                    ne03,              ne3,           s03, s13,              s3,                 ids_stride, prec, ctx.stream(), dst->type);
++                break;
++            }
+             mul_mat_vec_f_cuda(src0_d, src1_d, ids_d, fusion_local, dst_d, ne00, gb && gb->gb_x2 ? 2*ne01 : ne01, ncols_dst, s01, stride_col_y, stride_col_dst,
+                 ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
+                 ne03,              ne3,           s03, s13,              s3,                 ids_stride, prec, ctx.stream(), dst->type);
+@@ -1492,8 +1534,8 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, in
+         return false;
+     }
+ 
+-    // MMVF reads a BF16 src1 only for BF16 and FP8 weights
+-    if (type_src1 == GGML_TYPE_BF16 && type_src0 != GGML_TYPE_BF16 && type_src0 != GGML_TYPE_F8_E4M3) {
++    // MMVF reads a BF16 src1 for BF16, FP8 and F32 weights (F32 weights: the plain dot only)
++    if (type_src1 == GGML_TYPE_BF16 && type_src0 != GGML_TYPE_BF16 && type_src0 != GGML_TYPE_F8_E4M3 && type_src0 != GGML_TYPE_F32) {
+         return false;
+     }
+ 
+@@ -1748,7 +1790,9 @@ int ggml_cuda_shexp_gate_sigmoid_try_fuse(ggml_backend_cuda_context & ctx, const
+     ggml_tensor * sig  = cgraph->nodes[i + 1];
+     ggml_tensor * mul  = cgraph->nodes[i + 2];
+     ggml_tensor * add  = cgraph->nodes[i + 3];
+-    if (sig->op != GGML_OP_UNARY || sig->src[0] != gate || !ggml_cuda_sigmoid_mul_add_fusable(sig, mul, add)) {
++    const bool f32_chain  = sig->op == GGML_OP_UNARY && sig->src[0] == gate && ggml_cuda_sigmoid_mul_add_fusable(sig, mul, add);
++    const bool bf16_chain = sig->op == GGML_OP_UNARY && sig->src[0] == gate && ggml_cuda_sigmoid_mul_add_fusable_bf16(sig, mul, add);
++    if (!f32_chain && !bf16_chain) {
+         return 0;
+     }
+     const ggml_tensor * w = gate->src[0];
+@@ -1761,7 +1805,8 @@ int ggml_cuda_shexp_gate_sigmoid_try_fuse(ggml_backend_cuda_context & ctx, const
+     if (w->ne[1] != 1 || w->ne[2] != 1 || w->ne[3] != 1 || w->view_src || !ggml_is_contiguous(w) ||
+             (w->type != GGML_TYPE_BF16 && w->type != GGML_TYPE_F32) ||   // F16 may take a half accumulator here (not fused)
+             ggml_cuda_mmb_supported_mm(w, y, gate) ||
+-            y->type != GGML_TYPE_F32 || y->ne[2] != 1 || y->ne[3] != 1 || nt < 1 || nt > MMVF_MAX_BATCH_SIZE ||
++            (bf16_chain ? (w->type != GGML_TYPE_F32 || y->type != GGML_TYPE_BF16) : y->type != GGML_TYPE_F32) ||
++            y->ne[2] != 1 || y->ne[3] != 1 || nt < 1 || nt > MMVF_MAX_BATCH_SIZE ||
+             gate->type != GGML_TYPE_F32 || !ggml_is_contiguous(gate) || gate->ne[0] != 1 || gate->ne[1] != nt ||
+             mul->ne[1] != nt || add->ne[0] > INT_MAX ||
+             ggml_cuda_op_mul_mat_use_fwht(gate) ||
+@@ -1796,6 +1841,9 @@ int ggml_cuda_shexp_gate_sigmoid_try_fuse(ggml_backend_cuda_context & ctx, const
+     if (const int n_fold = ggml_cuda_hc_shexp_fold_try_fuse(ctx, cgraph, i)) {
+         return n_fold;
+     }
++    if (bf16_chain) {
++        return 0;   // without the combine+mix fold the chain's sigmoid_mul_add_bf16 handles it
++    }
+     ggml_cuda_mm_fusion_args_device sa{};
+     sa.sma_x      = (const float *) x->data;
+     sa.sma_y      = (const float *) r->data;
+diff --git a/ggml/src/ggml-cuda/mmvf.cuh b/ggml/src/ggml-cuda/mmvf.cuh
+index df92a5d26..803cfee5a 100644
+--- a/ggml/src/ggml-cuda/mmvf.cuh
++++ b/ggml/src/ggml-cuda/mmvf.cuh
+@@ -17,18 +17,33 @@
+ // that mul_mat_vec_f itself runs: the router + topk-moe fold (topk-moe.cu) calls the same two, so its logits are the
+ // same instructions on the same values (FMA contraction and order cannot drift apart).  Thread tid of a block_size-wide
+ // row; sumf starts at 0.
+-template <typename T, int ncols_dst, int block_size>
+-static __device__ __forceinline__ void ggml_cuda_mmvf_dot(const T * GGML_CUDA_RESTRICT x, const float * GGML_CUDA_RESTRICT y,
++template <typename T, int ncols_dst, int block_size, typename T_y = float>
++static __device__ __forceinline__ void ggml_cuda_mmvf_dot(const T * GGML_CUDA_RESTRICT x, const T_y * GGML_CUDA_RESTRICT y,
+         const int ncols2, const int stride_col_y2, const int tid, float (&sumf)[ncols_dst]) {
+-    const float2 * y2 = (const float2 *) y;
+-    if constexpr (std::is_same_v<T, float>) {
++    static_assert(std::is_same_v<T_y, float> || (std::is_same_v<T_y, nv_bfloat16> &&
++        (std::is_same_v<T, float> || std::is_same_v<T, nv_bfloat16>)), "mmvf_dot: F32/BF16 weights with F32/BF16 src1");
++    using T_y2 = std::conditional_t<std::is_same_v<T_y, nv_bfloat16>, nv_bfloat162, float2>;
++    const T_y2 * y2 = (const T_y2 *) y;
++    if constexpr (std::is_same_v<T, float> && std::is_same_v<T_y, nv_bfloat16>) {
+         const float2 * x2 = (const float2 *) x;
+ #pragma unroll 4
+         for (int col2 = tid; col2 < ncols2; col2 += block_size) {
+             const float2 tmpx = x2[col2];
+ #pragma unroll
+             for (int j = 0; j < ncols_dst; ++j) {
+-                const float2 tmpy = y2[j*stride_col_y2 + col2];
++                const float2 tmpy = ggml_cuda_cast<float2>(y2[j*stride_col_y2 + col2]);
++                ggml_cuda_mad(sumf[j], tmpx.x, tmpy.x);
++                ggml_cuda_mad(sumf[j], tmpx.y, tmpy.y);
++            }
++        }
++    } else if constexpr (std::is_same_v<T, float>) {
++        const float2 * x2 = (const float2 *) x;
++#pragma unroll 4
++        for (int col2 = tid; col2 < ncols2; col2 += block_size) {
++            const float2 tmpx = x2[col2];
++#pragma unroll
++            for (int j = 0; j < ncols_dst; ++j) {
++                const float2 tmpy = ggml_cuda_cast<float2>(y2[j*stride_col_y2 + col2]);
+                 ggml_cuda_mad(sumf[j], tmpx.x, tmpy.x);
+                 ggml_cuda_mad(sumf[j], tmpx.y, tmpy.y);
+             }
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 60e38ab1d..138887aa8 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -16,6 +16,7 @@
+ #include "convert.cuh"
+ #include "quantize.cuh"
+ #include "ggml-cuda-try-fuse.cuh"
++#include "ggml-moe-weighted-reduction.h"
+ #include "unary.cuh"
+ #include "vecdotq.cuh"
+ #include "ssm-gate-beta-q8.cuh"   // the Q8_0 merged gate / beta row, shared with the GDN conv launch
+@@ -1558,7 +1559,7 @@ static __device__ __forceinline__ void mul_mat_vec_q_ksplit_body_off(
+ 
+ template <typename T> struct router_shexp_type_tag { using type = T; };
+ 
+-template <ggml_type type, int ncols_dst, bool small_k, bool halve_iters, int rows_per_block, bool long_k, bool small_m, int n_experts, typename r_T>
++template <ggml_type type, int ncols_dst, bool small_k, bool halve_iters, int rows_per_block, bool long_k, bool small_m, int n_experts, typename r_T, typename r_Ty>
+ __launch_bounds__(TOPK_MOE_ROWS_PER_BLOCK*WARP_SIZE, 1)
+ static __global__ void mul_mat_vec_q_ksplit_router_topk(
+         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion, void * dst_ptr,
+@@ -1568,7 +1569,7 @@ static __global__ void mul_mat_vec_q_ksplit_router_topk(
+         const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst,
+         const uint32_t ids_stride, const uint32_t nrows_loop,
+         const float * r_logits, float * r_weights, int32_t * r_ids, const int r_n_expert_used, const float r_clamp_val,
+-        const float r_scale_val, const topk_moe_config r_config, const r_T * r_x, const float * r_y, const int r_ncols2,
++        const float r_scale_val, const topk_moe_config r_config, const r_T * r_x, const r_Ty * r_y, const int r_ncols2,
+         const int64_t r_stride_row, int * r_cnt, const uint32_t blk_off, const uint32_t down_blocks, const ggml_type type_dst) {
+     if constexpr (get_device_table_id() != MMVQ_PARAMETERS_RDNA4) {
+         GGML_UNUSED_VARS(vx_ptr, vy_ptr, ids_ptr, fusion, dst_ptr, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
+@@ -1591,7 +1592,7 @@ static __global__ void mul_mat_vec_q_ksplit_router_topk(
+             return;
+         } else {
+             if (blockIdx.x < blk_off) {
+-                topk_moe_cuda_body<n_experts, false, true, r_T, ncols_dst>(r_logits, r_weights, r_ids, nullptr, ncols_dst,
++                topk_moe_cuda_body<n_experts, false, true, r_T, ncols_dst, r_Ty>(r_logits, r_weights, r_ids, nullptr, ncols_dst,
+                     r_n_expert_used, r_clamp_val, r_scale_val, r_config, r_x, r_y, r_ncols2, r_stride_row, r_cnt);
+                 return;
+             }
+@@ -1832,16 +1833,17 @@ static void mul_mat_vec_q_switch_fusion_ksplit(
+             }
+             const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(grid, co_block_dims, 0, stream);
+             constexpr bool eff_long_k = (type == GGML_TYPE_Q8_0) ? long_k : false;
+-            const auto run_co = [&](auto ne_c, auto r_tag) {
++            const auto run_co = [&](auto ne_c, auto r_tag, auto ry_tag) {
+                 constexpr int NE = decltype(ne_c)::value;
+                 using r_T = typename decltype(r_tag)::type;
++                using r_Ty = typename decltype(ry_tag)::type;
+                 ggml_cuda_kernel_launch(
+-                    mul_mat_vec_q_ksplit_router_topk<type, c_ncols_dst, small_k, halve_iters, rows_per_block, eff_long_k, false, NE, r_T>, lp,
++                    mul_mat_vec_q_ksplit_router_topk<type, c_ncols_dst, small_k, halve_iters, rows_per_block, eff_long_k, false, NE, r_T, r_Ty>, lp,
+                     vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
+                     channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
+                     sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, nrows_loop,
+                     L->logits, L->weights, L->ids, L->n_expert_used, L->clamp_val, L->scale_val, L->config,
+-                    (const r_T *) L->x, L->y, L->ncols2, L->stride_row, L->cnt, L->grid_x, down_blocks, type_dst);
++                    (const r_T *) L->x, (const r_Ty *) L->y, L->ncols2, L->stride_row, L->cnt, L->grid_x, down_blocks, type_dst);
+                 if (ggml_cuda_router_shexp_check_on()) {
+ #if defined(GGML_USE_HIP)
+                     hipStreamCaptureStatus cs = hipStreamCaptureStatusNone;
+@@ -1885,9 +1887,9 @@ static void mul_mat_vec_q_switch_fusion_ksplit(
+                         sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, nrows_loop, type_dst);
+                     const ggml_cuda_kernel_launch_params lp2 = ggml_cuda_kernel_launch_params(dim3(L->grid_x, 1, 1),
+                         dim3(WARP_SIZE, TOPK_MOE_ROWS_PER_BLOCK, 1), 0, stream);
+-                    ggml_cuda_kernel_launch(topk_moe_cuda<NE, false, true, r_T, c_ncols_dst>, lp2,
++                    ggml_cuda_kernel_launch(topk_moe_cuda<NE, false, true, r_T, c_ncols_dst, r_Ty>, lp2,
+                         L->logits, L->weights, L->ids, (float *) nullptr, c_ncols_dst, L->n_expert_used, L->clamp_val, L->scale_val,
+-                        L->config, (const r_T *) L->x, L->y, L->ncols2, L->stride_row, L->cnt);
++                        L->config, (const r_T *) L->x, (const r_Ty *) L->y, L->ncols2, L->stride_row, L->cnt);
+                     const unsigned int bd = router_shexp_compare(c, 0, dst, b_dst, stream);
+                     const unsigned int br = router_shexp_compare(c, b_dst, L->logits, b_log, stream) +
+                                             router_shexp_compare(c, b_dst + b_log, L->weights, b_w, stream) +
+@@ -1899,10 +1901,18 @@ static void mul_mat_vec_q_switch_fusion_ksplit(
+                     }
+                 }
+             };
++            const auto run_co_y = [&](auto ne_c, auto r_tag) {
++                if (L->y_type == GGML_TYPE_BF16) {
++                    run_co(ne_c, r_tag, router_shexp_type_tag<nv_bfloat16>{});
++                } else {
++                    GGML_ASSERT(L->y_type == GGML_TYPE_F32);
++                    run_co(ne_c, r_tag, router_shexp_type_tag<float>{});
++                }
++            };
+             if (L->x_type == GGML_TYPE_BF16) {
+-                run_co(std::integral_constant<int, 512>{}, router_shexp_type_tag<nv_bfloat16>{});
++                run_co_y(std::integral_constant<int, 512>{}, router_shexp_type_tag<nv_bfloat16>{});
+             } else {
+-                run_co(std::integral_constant<int, 512>{}, router_shexp_type_tag<float>{});
++                run_co_y(std::integral_constant<int, 512>{}, router_shexp_type_tag<float>{});
+             }
+             ggml_cuda_router_shexp_req.consumed = true;
+             return;
+@@ -4458,6 +4468,17 @@ int ggml_cuda_moe_down_fold_try_fuse(ggml_backend_cuda_context & ctx, const ggml
+     ggml_tensor * mm_node  = cgraph->nodes[i];
+     ggml_tensor * mul_node = cgraph->nodes[i + 1];
+ 
++    // BF16 activation stream: leave the MUL node for the standalone BF16 weighted-reduction fusion
++    // (ggml_cuda_moe_weighted_reduction_try_fuse), which folds the MUL and the expert ADDs into one launch.
++    // Folding only the MUL would hide the chain from that matcher and leave the ADDs to run one by one.
++    static const bool bf16_mwr_decline = [] { const char * e = getenv("GGML_CUDA_MWR_BF16_DECLINE"); return e == nullptr || atoi(e) != 0; }();
++    if (bf16_mwr_decline && mm_node->type == GGML_TYPE_BF16) {
++        ggml_moe_weighted_reduction_match match;
++        if (ggml_match_moe_weighted_reduction(cgraph, i + 1, match) && match.experts == mm_node) {
++            return 0;
++        }
++    }
++
+     // The down + weighted-reduction fold covers this MUL and the reduction's ADDs in one launch; folding only the
+     // MUL here sets x_scale, which disqualifies that fold and leaves the reduction to a second launch per MoE
+     // layer.  ggml_cuda_mwr_fold_mark only ARMS a node ggml_cuda_mwr_fold_serve_ok() answers yes for, so an armed
+diff --git a/ggml/src/ggml-cuda/moe-weighted-reduction.cu b/ggml/src/ggml-cuda/moe-weighted-reduction.cu
+index a845c7a8d..04d99d851 100644
+--- a/ggml/src/ggml-cuda/moe-weighted-reduction.cu
++++ b/ggml/src/ggml-cuda/moe-weighted-reduction.cu
+@@ -3,6 +3,7 @@
+ #include "ggml-moe-weighted-reduction.h"
+ #include "mmb.cuh"
+ #include "mmvq.cuh"   // ggml_cuda_mwr_fold_serve_ok: the fold's own node conditions
++#include "convert.cuh"
+ 
+ // HIP's float4 is a struct, and __builtin_nontemporal_load/_store only accept builtin scalar or
+ // vector types, so use an ext_vector_type view of the same 16 bytes for the streaming access.
+@@ -134,6 +135,61 @@ __device__ __forceinline__ uint16_t moe_f2bf(const float f) {
+     return (uint16_t) (u >> 16);
+ }
+ 
++static __device__ __forceinline__ float moe_bf16_round(const float f) {
++    return ggml_cuda_cast<float>(ggml_cuda_cast<nv_bfloat16>(f));
++}
++
++// BF16 activation stream (--act-type bf16): the graph chain is experts (BF16) * weights (F32) -> BF16,
++// then one VIEW + ADD per expert.  The MUL rounds each expert product to BF16.  The default graph
++// then fuses the ADD chain into one F32 reduction (`ggml_cuda_op_fused_add`), which accumulates
++// the BF16-rounded terms in F32 in left-to-right order and rounds once at the store; with
++// GGML_CUDA_DISABLE_FUSED_ADDMUL each ADD is its own kernel and rounds after every step.  Mirror
++// the arithmetic of the chain the graph actually runs:
++//   add_fused: term_e = bf16_round(experts_e * w_e); sum in F32; store bf16_round(sum).
++//   !add_fused: term_e = bf16_round(...); sum = bf16_round(sum + term_e) per step.
++static __global__ void moe_weighted_reduction_bf16_chain_v4(const nv_bfloat16 * __restrict__ experts,
++                                                            const float * __restrict__ weights,
++                                                            nv_bfloat16 * __restrict__ dst,
++                                                            const int64_t n_embd,
++                                                            const int     n_expert_used,
++                                                            const int     add_fused) {
++    const int64_t token = blockIdx.x;
++    const int64_t col4  = ((int64_t) blockIdx.y * blockDim.x + threadIdx.x) * 4;
++    if (col4 >= n_embd) {
++        return;
++    }
++    const uint64_t first_row = (uint64_t) token * n_expert_used;
++    auto term = [&](const ushort4 & h, const float w) {
++        float4 t;
++        t.x = moe_bf16_round(moe_bf2f(h.x) * w);
++        t.y = moe_bf16_round(moe_bf2f(h.y) * w);
++        t.z = moe_bf16_round(moe_bf2f(h.z) * w);
++        t.w = moe_bf16_round(moe_bf2f(h.w) * w);
++        return t;
++    };
++    float4 sum = term(*(const ushort4 *) (experts + first_row * n_embd + col4), weights[first_row]);
++    for (int expert = 1; expert < n_expert_used; ++expert) {
++        const uint64_t row = first_row + expert;
++        const float4   t   = term(*(const ushort4 *) (experts + row * n_embd + col4), weights[row]);
++        if (add_fused) {
++            sum.x += t.x;
++            sum.y += t.y;
++            sum.z += t.z;
++            sum.w += t.w;
++        } else {
++            sum.x = moe_bf16_round(sum.x + t.x);
++            sum.y = moe_bf16_round(sum.y + t.y);
++            sum.z = moe_bf16_round(sum.z + t.z);
++            sum.w = moe_bf16_round(sum.w + t.w);
++        }
++    }
++    nv_bfloat16 * d = dst + token * n_embd + col4;
++    d[0] = ggml_cuda_cast<nv_bfloat16>(sum.x);
++    d[1] = ggml_cuda_cast<nv_bfloat16>(sum.y);
++    d[2] = ggml_cuda_cast<nv_bfloat16>(sum.z);
++    d[3] = ggml_cuda_cast<nv_bfloat16>(sum.w);
++}
++
+ // BF16 in, BF16 out: the only consumer is the fused HC combine, which reads block_out as BF16.
+ // `merge` (the other operand of the shared-expert ADD, F32) is folded into the same pass when set.
+ static __global__ void moe_weighted_reduction_bf16_v4_out(const uint16_t * __restrict__ experts,
+@@ -282,10 +338,11 @@ void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
+                                          const ggml_tensor *         weights,
+                                          ggml_tensor *               dst,
+                                          const ggml_tensor *         merge) {
+-    GGML_ASSERT(experts->type == GGML_TYPE_F32);
++    GGML_ASSERT(experts->type == GGML_TYPE_F32 || experts->type == GGML_TYPE_BF16);
+     GGML_ASSERT(weights->type == GGML_TYPE_F32);
+     GGML_ASSERT(expert_scale == nullptr || expert_scale->type == GGML_TYPE_F32);
+-    GGML_ASSERT(dst->type == GGML_TYPE_F32);
++    GGML_ASSERT(dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_BF16);
++    GGML_ASSERT(experts->type == dst->type);
+     GGML_ASSERT(merge == nullptr || merge->type == GGML_TYPE_F32);
+     GGML_ASSERT(ggml_is_contiguous(experts));
+     GGML_ASSERT(ggml_is_contiguous(weights));
+@@ -298,6 +355,18 @@ void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
+     const int64_t n_tokens      = experts->ne[2] * experts->ne[3];
+     cudaStream_t  stream        = ctx.stream();
+ 
++    if (dst->type == GGML_TYPE_BF16) {
++        GGML_ASSERT(experts->type == GGML_TYPE_BF16 && expert_scale == nullptr && merge == nullptr);
++        GGML_ASSERT(n_embd % 4 == 0);
++        constexpr int threads = 256;
++        const dim3 blocks(n_tokens, (n_embd / 4 + threads - 1) / threads, 1);
++        static const bool add_fused = [] { const char * e = getenv("GGML_CUDA_DISABLE_FUSED_ADDMUL"); return e == nullptr || atoi(e) == 0; }();
++        moe_weighted_reduction_bf16_chain_v4<<<blocks, threads, 0, stream>>>((const nv_bfloat16 *) experts->data,
++                (const float *) weights->data, (nv_bfloat16 *) dst->data, n_embd, (int) n_expert_used, add_fused ? 1 : 0);
++        CUDA_CHECK(cudaGetLastError());
++        return;
++    }
++
+     // BF16 routed-down output for the BF16 HC block_out stream (LLAMA_HC_BLK16, default OFF): the
+     // producer stored BF16 in place over the F32 buffer and the graph marked the tensor bf16-only,
+     // and the fused HC combine reads it as BF16.  A shared-expert ADD after the reduction is folded
+@@ -364,6 +433,9 @@ int ggml_cuda_moe_weighted_reduction_try_fuse(ggml_backend_cuda_context & ctx, c
+     if (!ggml_match_moe_weighted_reduction(cgraph, i, match)) {
+         return 0;
+     }
++    if (match.dst->type == GGML_TYPE_BF16 && (match.experts->ne[0] % 4 != 0 || match.expert_scale != nullptr)) {
++        return 0;   // the BF16 chain kernel needs the vec4 width and the single-MUL form
++    }
+     int count = match.node_count;
+     const ggml_tensor * merge = nullptr;
+     // shared-expert merge (LLAMA_HC_BLK16, default OFF): the ADD(reduction, ffn_shexp_gated)
+diff --git a/ggml/src/ggml-cuda/topk-moe-body.inc b/ggml/src/ggml-cuda/topk-moe-body.inc
+index 2125d84a2..af930215a 100644
+--- a/ggml/src/ggml-cuda/topk-moe-body.inc
++++ b/ggml/src/ggml-cuda/topk-moe-body.inc
+@@ -18,8 +18,8 @@
+         __syncthreads();
+         float sumf[r_ncols] = {0.0f};
+         // y column stride = the row length (contiguous y), as mul_mat_vec_f's stride_col_y2
+-        ggml_cuda_mmvf_dot<r_T, r_ncols, block_size>(r_x + (int64_t) blockIdx.x * r_stride_row, r_y, r_ncols2, r_ncols2,
+-                                                     tid, sumf);
++        ggml_cuda_mmvf_dot<r_T, r_ncols, block_size, r_Ty>(r_x + (int64_t) blockIdx.x * r_stride_row, r_y, r_ncols2, r_ncols2,
++                                                            tid, sumf);
+         ggml_cuda_mmvf_reduce<r_ncols, block_size>(sumf, buf_iw, tid);
+         // lanes 0..r_ncols-1 of warp 0 store their column's logit (mul_mat_vec_f's dst[tid*stride_col_dst + row]).
+         // For r_ncols > 1 the other lanes' stores and fences precede lane 0's atomicAdd only because the wave runs in
+diff --git a/ggml/src/ggml-cuda/topk-moe-dev.cuh b/ggml/src/ggml-cuda/topk-moe-dev.cuh
+index 3dc9d330a..8372ae0d2 100644
+--- a/ggml/src/ggml-cuda/topk-moe-dev.cuh
++++ b/ggml/src/ggml-cuda/topk-moe-dev.cuh
+@@ -252,7 +252,7 @@ static __device__ __forceinline__ void topk_moe_sort_keys(uint64_t (&key)[E]) {
+ // weights r_x, F32 input r_y, contiguous) exactly as mul_mat_vec_f<r_T, float, r_ncols, 256> does (the same dot and
+ // reduction helpers, mmvf.cuh), and the block that finishes last (r_cnt, a self-resetting counter) runs the selection
+ // below on the full rows (row = threadIdx.y < n_rows = r_ncols), so the separate topk launch goes away.
+-template <int n_experts, bool has_bias, bool router = false, typename r_T = float, int r_ncols = 1>
++template <int n_experts, bool has_bias, bool router = false, typename r_T = float, int r_ncols = 1, typename r_Ty = float>
+ __launch_bounds__(TOPK_MOE_ROWS_PER_BLOCK * ggml_cuda_get_physical_warp_size(), 1)
+ __global__ void topk_moe_cuda(const float *         logits,
+                               float *               weights,
+@@ -264,7 +264,7 @@ __global__ void topk_moe_cuda(const float *         logits,
+                               const float           scale_val,
+                               const topk_moe_config config,
+                               const r_T *           r_x,
+-                              const float *         r_y,
++                              const r_Ty *          r_y,
+                               const int             r_ncols2,
+                               const int64_t         r_stride_row,
+                               int *                 r_cnt) {
+@@ -273,7 +273,7 @@ __global__ void topk_moe_cuda(const float *         logits,
+ 
+ // The kernel body as a device function: the router + topk blocks of the shexp-down co-launch
+ // (mul_mat_vec_q_ksplit_router_topk, mmvq.cu) run it; topk_moe_cuda includes the same body text.
+-template <int n_experts, bool has_bias, bool router, typename r_T, int r_ncols>
++template <int n_experts, bool has_bias, bool router, typename r_T, int r_ncols, typename r_Ty = float>
+ static __device__ __forceinline__ void topk_moe_cuda_body(const float *         logits,
+                               float *               weights,
+                               int32_t *             ids,
+@@ -284,7 +284,7 @@ static __device__ __forceinline__ void topk_moe_cuda_body(const float *
+                               const float           scale_val,
+                               const topk_moe_config config,
+                               const r_T *           r_x,
+-                              const float *         r_y,
++                              const r_Ty *          r_y,
+                               const int             r_ncols2,
+                               const int64_t         r_stride_row,
+                               int *                 r_cnt) {
+diff --git a/ggml/src/ggml-cuda/topk-moe.cu b/ggml/src/ggml-cuda/topk-moe.cu
+index 0474f05b9..51242dc0e 100644
+--- a/ggml/src/ggml-cuda/topk-moe.cu
++++ b/ggml/src/ggml-cuda/topk-moe.cu
+@@ -284,7 +284,8 @@ bool ggml_cuda_router_topk_moe_ok(const ggml_backend_cuda_context & ctx, const g
+     if (!on || router->op != GGML_OP_MUL_MAT || router != logits || bias != nullptr || args.delayed_softmax ||
+             ggml_get_op_params_i32(router, 1) == GGML_HINT_SRC0_IS_HADAMARD || bad_padding_clear ||
+             ggml_cuda_mm_scaled(router) ||   // its weight-scale post-pass would be lost
+-            (x->type != GGML_TYPE_F32 && x->type != GGML_TYPE_BF16) || y->type != GGML_TYPE_F32 ||
++            (x->type != GGML_TYPE_F32 && x->type != GGML_TYPE_BF16) ||
++            (y->type != GGML_TYPE_F32 && !(y->type == GGML_TYPE_BF16 && (x->type == GGML_TYPE_F32 || x->type == GGML_TYPE_BF16))) ||
+             router->type != GGML_TYPE_F32 ||
+             !ggml_is_contiguous(x) || !ggml_is_matrix(x) || x->ne[0] % 2 != 0 || !ggml_is_contiguous(y) ||
+             !ggml_is_contiguous(router) || y->ne[1] < 1 || y->ne[1] > 4 || y->ne[2] != 1 || y->ne[3] != 1 ||
+@@ -369,7 +370,8 @@ void ggml_cuda_router_topk_moe_prepare(ggml_backend_cuda_context &     ctx,
+     L.ids        = (int32_t *) ids->data;
+     L.x          = x->data;
+     L.x_type     = x->type;
+-    L.y          = (const float *) router->src[1]->data;
++    L.y          = router->src[1]->data;
++    L.y_type     = router->src[1]->type;
+     L.ncols2     = (int) (x->ne[0] / 2);
+     L.stride_row = (int64_t) (x->nb[1] / ggml_type_size(x->type));   // = nb[1] / sizeof(x_t)
+ }
+@@ -378,24 +380,33 @@ void ggml_cuda_router_topk_moe_launch(ggml_backend_cuda_context & ctx, const ggm
+     const dim3 grid(L.grid_x, 1, 1);
+     const dim3 block(WARP_SIZE, TOPK_MOE_ROWS_PER_BLOCK, 1);
+     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid, block, 0, ctx.stream());
+-    const auto launch_t = [&](auto ne_c, auto x_c, auto t_c) {
++    const auto launch_t = [&](auto ne_c, auto x_c, auto t_c, auto y_c) {
+         constexpr int NE = decltype(ne_c)::value;
+         constexpr int T  = decltype(t_c)::value;
+         using x_t = typename decltype(x_c)::type;
+-        ggml_cuda_kernel_launch(topk_moe_cuda<NE, false, true, x_t, T>, launch_params,
++        using y_t = typename decltype(y_c)::type;
++        ggml_cuda_kernel_launch(topk_moe_cuda<NE, false, true, x_t, T, y_t>, launch_params,
+             L.logits, L.weights, L.ids, (float *) nullptr, T,
+             L.n_expert_used, L.clamp_val, L.scale_val, L.config,
+-            (const x_t *) L.x, L.y, L.ncols2, L.stride_row, L.cnt);
++            (const x_t *) L.x, (const y_t *) L.y, L.ncols2, L.stride_row, L.cnt);
+     };
+-    const auto launch_x = [&](auto ne_c, auto x_c) {
++    const auto launch_xy = [&](auto ne_c, auto x_c, auto y_c) {
+         switch (L.n_tokens) {
+-            case 1: launch_t(ne_c, x_c, std::integral_constant<int, 1>{}); break;
+-            case 2: launch_t(ne_c, x_c, std::integral_constant<int, 2>{}); break;
+-            case 3: launch_t(ne_c, x_c, std::integral_constant<int, 3>{}); break;
+-            case 4: launch_t(ne_c, x_c, std::integral_constant<int, 4>{}); break;
++            case 1: launch_t(ne_c, x_c, std::integral_constant<int, 1>{}, y_c); break;
++            case 2: launch_t(ne_c, x_c, std::integral_constant<int, 2>{}, y_c); break;
++            case 3: launch_t(ne_c, x_c, std::integral_constant<int, 3>{}, y_c); break;
++            case 4: launch_t(ne_c, x_c, std::integral_constant<int, 4>{}, y_c); break;
+             default: GGML_ABORT("fatal error");
+         }
+     };
++    const auto launch_x = [&](auto ne_c, auto x_c) {
++        if (L.y_type == GGML_TYPE_BF16) {
++            launch_xy(ne_c, x_c, topk_moe_type_tag<nv_bfloat16>{});
++        } else {
++            GGML_ASSERT(L.y_type == GGML_TYPE_F32);
++            launch_xy(ne_c, x_c, topk_moe_type_tag<float>{});
++        }
++    };
+     const auto launch = [&](auto ne_c) {
+         if (L.x_type == GGML_TYPE_BF16) {
+             launch_x(ne_c, topk_moe_type_tag<nv_bfloat16>{});
+diff --git a/ggml/src/ggml-cuda/topk-moe.cuh b/ggml/src/ggml-cuda/topk-moe.cuh
+index f65d1a944..346715605 100644
+--- a/ggml/src/ggml-cuda/topk-moe.cuh
++++ b/ggml/src/ggml-cuda/topk-moe.cuh
+@@ -76,7 +76,8 @@ struct ggml_cuda_router_topk_launch {
+     topk_moe_config config;
+     const void *    x;
+     ggml_type       x_type;
+-    const float *   y;
++    const void *    y;
++    ggml_type       y_type;
+     int             ncols2;
+     int64_t         stride_row;
+     int *           cnt;
+diff --git a/ggml/src/ggml-moe-weighted-reduction.h b/ggml/src/ggml-moe-weighted-reduction.h
+index c90460a45..e22d1d641 100644
+--- a/ggml/src/ggml-moe-weighted-reduction.h
++++ b/ggml/src/ggml-moe-weighted-reduction.h
+@@ -32,7 +32,8 @@ static inline bool ggml_match_moe_weighted_reduction(
+         int node_idx,
+         ggml_moe_weighted_reduction_match & match) {
+     const ggml_tensor * first = cgraph->nodes[node_idx];
+-    if (first->op != GGML_OP_MUL || first->type != GGML_TYPE_F32 || !ggml_is_contiguous(first)) {
++    if (first->op != GGML_OP_MUL || (first->type != GGML_TYPE_F32 && first->type != GGML_TYPE_BF16) ||
++            !ggml_is_contiguous(first)) {
+         return false;
+     }
+ 
+@@ -42,7 +43,7 @@ static inline bool ggml_match_moe_weighted_reduction(
+                 tensor->ne[1] == mul->ne[1] && tensor->ne[2] == mul->ne[2] && tensor->ne[3] == mul->ne[3];
+         };
+         auto is_experts = [mul](const ggml_tensor * tensor) {
+-            return tensor && tensor->type == GGML_TYPE_F32 && ggml_is_contiguous(tensor) &&
++            return tensor && tensor->type == mul->type && ggml_is_contiguous(tensor) &&
+                 ggml_are_same_shape(tensor, mul);
+         };
+ 
+@@ -69,7 +70,7 @@ static inline bool ggml_match_moe_weighted_reduction(
+     //   (experts * expert_scale) * router_weight
+     //   experts * router_weight
+     // The matcher does not depend on the model or quantization type.
+-    if (node_idx + 1 < cgraph->n_nodes) {
++    if (first->type == GGML_TYPE_F32 && node_idx + 1 < cgraph->n_nodes) {
+         const ggml_tensor * second = cgraph->nodes[node_idx + 1];
+         const ggml_tensor * scaled = nullptr;
+         const ggml_tensor * route  = nullptr;
+@@ -116,7 +117,7 @@ static inline bool ggml_match_moe_weighted_reduction(
+         if (candidate->op == GGML_OP_VIEW) {
+             const int expert = (int) views.size();
+             if (expert >= n_expert_used || candidate->src[0] != weighted || candidate->view_src != weighted ||
+-                    candidate->type != GGML_TYPE_F32 || candidate->ne[0] != weighted->ne[0] ||
++                    candidate->type != weighted->type || candidate->ne[0] != weighted->ne[0] ||
+                     candidate->ne[1] != n_tokens || candidate->ne[2] != 1 || candidate->ne[3] != 1 ||
+                     candidate->nb[0] != weighted->nb[0] || candidate->nb[1] != weighted->nb[2] ||
+                     candidate->view_offs != (size_t) expert * weighted->nb[1]) {
+@@ -131,7 +132,7 @@ static inline bool ggml_match_moe_weighted_reduction(
+         }
+         const ggml_tensor * lhs = n_adds == 0 ? views[0] : previous;
+         const ggml_tensor * rhs = views[n_adds + 1];
+-        if (candidate->src[0] != lhs || candidate->src[1] != rhs || candidate->type != GGML_TYPE_F32) {
++        if (candidate->src[0] != lhs || candidate->src[1] != rhs || candidate->type != weighted->type) {
+             return false;
+         }
+         previous = candidate;
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 61ecce440..5cf5a101b 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -2129,6 +2129,37 @@ static bool llm_graph_f32_act(const ggml_tensor * w, bool experts) {
+            (w_data->buffer != nullptr && llm_graph_buffer_cpu_only(w_data->buffer));
+ }
+ 
++// Whether the CUDA/HIP backend is the one acting on a tensor (the mmvf F32-weight + BF16-src1 arm is CUDA/HIP-only;
++// every other backend keeps the F32 input cast so its existing F32 path is unchanged).
++static bool llm_graph_dev_is_cuda(ggml_backend_dev_t dev) {
++    if (dev == nullptr) {
++        return false;
++    }
++    const auto type = ggml_backend_dev_type(dev);
++    if (type != GGML_BACKEND_DEVICE_TYPE_GPU && type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
++        return false;
++    }
++    const char * name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev));
++    return name != nullptr && (strcmp(name, "CUDA") == 0 || strcmp(name, "ROCm") == 0);
++}
++
++// The INPUT cast decision: a dense F32 weight on CUDA/HIP reads a BF16 activation directly (mmvf F32 x BF16),
++// so it does not need the F32 copy.  The result type still follows llm_graph_f32_act (F32).
++static bool llm_graph_f32_input_act(const ggml_tensor * w, bool experts) {
++    if (!llm_graph_f32_act(w, experts)) {
++        return false;
++    }
++    if (experts || w->type != GGML_TYPE_F32) {
++        return true;
++    }
++    const ggml_tensor * w_data = w->view_src ? w->view_src : w;
++    if (w_data->buffer == nullptr || llm_graph_buffer_cpu_only(w_data->buffer)) {
++        return true;
++    }
++    ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(w_data->buffer));
++    return !llm_graph_dev_is_cuda(dev);
++}
++
+ // for the matmuls that read F32 activations, if the op before them cannot write F32 (a norm writes the type of its input)
+ ggml_tensor * llm_graph_context::build_f32_input(ggml_tensor * cur) const {
+     if (cur->type != GGML_TYPE_BF16) {
+@@ -2166,7 +2197,7 @@ ggml_tensor * llm_graph_context::build_lora_mm(
+     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
+ 
+     const bool f32_act = llm_graph_f32_act(w, false);
+-    if (f32_act) {
++    if (llm_graph_f32_input_act(w, false)) {
+         cur_mm = build_f32_input(cur_mm);
+     }
+ 
+@@ -2262,7 +2293,7 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
+     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
+ 
+     const bool f32_act = llm_graph_f32_act(w, true);
+-    if (f32_act) {
++    if (llm_graph_f32_input_act(w, true)) {
+         cur_mm = build_f32_input(cur_mm);
+     }
+ 
+-- 
+2.98.0
+

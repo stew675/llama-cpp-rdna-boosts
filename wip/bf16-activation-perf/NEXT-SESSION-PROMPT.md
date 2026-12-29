@@ -11,21 +11,23 @@ You are continuing the `bf16-activation-perf` campaign in `/home/stew675/llama-c
   maintainer approval).
 - Experimental code tree: `~/llama.cpp`, local branch `bf16-act-perf`, HEAD **`1144b89ab`**, based on
   `dc4e2bfc47e7f04973a671be79248351f90dadfe` (r684, tree `f4c5770791f208be505f9009efb1f0f67ad87397`).
-  Branch is local-only and NOT pushed. It is built in `~/llama.cpp/build-rocm` at `1144b89ab`
-  (tree `df31869e579ef1a8c0beaae855c949fa9221f920`).
+  Branch is local-only and NOT pushed. It is built in `~/llama.cpp/build-rocm` at `0ae8d9dbd`
+  (tree `dfd361f19170acfa7847f994e15671da6871fd49`).
 - **Backup patches** (if `~/llama.cpp` is missing or needs rebuilding):
   `wip/bf16-activation-perf/patches/0001-*.patch` (commit `7a625fefe`),
   `wip/bf16-activation-perf/patches/0002-*.patch` (commit `5a354f4a3`),
   `wip/bf16-activation-perf/patches/0003-*.patch` (commit `337738db3`) and
-  `wip/bf16-activation-perf/patches/0004-*.patch` (commit `1144b89ab`). Restore with:
+  `wip/bf16-activation-perf/patches/0004-*.patch` (commit `1144b89ab`) and
+  `wip/bf16-activation-perf/patches/0005-*.patch` (commit `0ae8d9dbd`). Restore with:
   ```bash
   cd ~/llama.cpp && git checkout -b bf16-act-perf dc4e2bfc4 \
     && git am /home/stew675/llama-cpp-rdna-boosts/wip/bf16-activation-perf/patches/0001-*.patch \
               /home/stew675/llama-cpp-rdna-boosts/wip/bf16-activation-perf/patches/0002-*.patch \
               /home/stew675/llama-cpp-rdna-boosts/wip/bf16-activation-perf/patches/0003-*.patch \
-              /home/stew675/llama-cpp-rdna-boosts/wip/bf16-activation-perf/patches/0004-*.patch
+              /home/stew675/llama-cpp-rdna-boosts/wip/bf16-activation-perf/patches/0004-*.patch \
+              /home/stew675/llama-cpp-rdna-boosts/wip/bf16-activation-perf/patches/0005-*.patch
   ```
-  Verify the resulting tip has tree `df31869e579ef1a8c0beaae855c949fa9221f920` before building; do not apply these patches
+  Verify the resulting tip has tree `dfd361f19170acfa7847f994e15671da6871fd49` before building; do not apply these patches
   to `rdna-boosts` delivery patches or push them until a measured win and maintainer approval.
 - Campaign records: `wip/bf16-activation-perf/README.md` and `MEASUREMENTS.md`; update both as you
   work and add a `WORKLOG.md` entry (`261228.VVV` for the current date) at the end of a work unit.
@@ -85,10 +87,21 @@ Unit 4 (`1144b89ab`):
   the attention output before the MUL; the fused kernel reads the already-computed BF16 gate tensor, rounds
   `gate * F32` to BF16 and writes the `attn_output` Q8_1 rows, skipping the MUL + RESHAPE.
 
+Unit 5 (`0ae8d9dbd`, uncommitted-to-delivery; see MEASUREMENTS §10):
+- Dense F32 weight + BF16 src1 direct in MMVF (`llm_graph_f32_input_act` CUDA-only gate + `mul_mat_vec_f<float,bf16>`).
+- BF16 router+topk fusion for BF16 y (F32/BF16 router weights), including the shexp-down co-launch.
+- BF16 MoE weighted reduction (chain-exact kernel matching `fused_add` or per-add with `GGML_CUDA_DISABLE_FUSED_ADDMUL=1`);
+  old BF16 MUL-only down fold declined (`GGML_CUDA_MWR_BF16_DECLINE=0` restores it for A/B; it was not bit-identical).
+- BF16 shared-expert gate folded into HC combine+mix (`hc_shg_sig` BF16 y, BF16 SHG roundings, both HC weight classes).
+- BF16 Q8 HC path now launches the F32 path's w_down/w_up L2 prefetch blocks (fixed the fake "register pressure" gap).
+
 ## Current measurements / profile (gfx1201, 1x R9700, r684 + `1144b89ab`)
 
 Qwen4-35B-A3B Q4_K_M (`llama-bench -p 512 -n 32 -r 2 -at f32,bf16`, model
-`/llm/models/Qwen4/35B-A3B/Q4_K_M/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf`):
+`/llm/models/Qwen4/35B-A3B/Q4_K_M/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf`; latest at `0ae8d9dbd`:
+F32 pp512 3956.24 / tg32 96.56, BF16 pp512 **3222.63** / tg32 **95.34**; profile 14,446 launches / 192.0 ms;
+BF16 greedy now chain-exact short `sha=21760620d4ab`, long `sha=09983a97bde5` (old 8410 was a non-exact fold)):
+
 
 | arm | pp512 t/s | tg32 t/s |
 |---|---:|---:|
@@ -100,7 +113,7 @@ Qwen4-35B-A3B Q4_K_M (`llama-bench -p 512 -n 32 -r 2 -at f32,bf16`, model
 | BF16 after GDN decode fusions (`337738db3`, unit 3) | 3105.65 ± 46.57 | 90.87 ± 0.06 |
 | BF16 after attention-gate MUL fusion (`1144b89ab`, unit 4) | 3092.24 ± 23.36 | **91.30 ± 0.65** |
 
-Checks green on `1144b89ab`:
+Earlier checks green on `1144b89ab` (now superseded by `0ae8d9dbd`: BF16 long/short hashes above, F32 4B coherence `7e6229b260f6` 1 GPU + 3 GPU tensor, no GPU faults):
 - Q4_K_M seed-42 n16 temp-0 text (`The capital of France is`, no `-lv`):
   BF16 `86 chars sha=c5df6febf0a7` (unchanged); long prompt `The quick brown fox jumps over the lazy dog` n12
   `64 chars sha=8410e4da2a58`, identical with `GGML_CUDA_FUSE_GDN_NORM_GATE=0`, with a BF16-only
@@ -124,14 +137,13 @@ the templated BF16 path.
 
 ## Next steps in priority order
 
-1. **Close the remaining decode-band BF16 gaps (~5.6 % below F32 after unit 4).**
-   - Remaining FFN/MoE elementwise BF16 gaps and the remaining `quantize_q8_1` / `quantize_mmq_q8_1`
-     producer gaps, and the 600
-     `cpy_scalar_contiguous<bf16,float>` BF16->F32 casts for F32 router weights (MMVF F32 weight + BF16
-     src1 direct, with a backend capability gate so non-CUDA stays F32-input).
-   - FFN/MoE: MMQ/MMQ-few dense GLU/pair fusions under BF16, `moe-weighted-reduction.cu` fold,
-     shared-expert chain / `ggml_cuda_match_shared_expert` stand-downs; fix BF16
-     `hc_mix_up_collapse_q8_exact` register-pressure slowdown (3.20 vs 1.42 ms).
+1. **Close the remaining decode-band BF16 gaps (~1.3 % below F32 after unit 5; MWR kernel is ~1% slower than the old non-exact down-fold).**
+   - Remaining `quantize_q8_1` / `quantize_mmq_q8_1` producer gaps and BF16 elementwise/unary/norm launches;
+     profile the current 14,446-launch tree to rank them.
+   - Optimize/tune the BF16 MoE weighted-reduction kernel (or make the down-fold epilogue round to BF16 before
+     applying the weight, so it is both bit-identical and fast); MMQ/MMQ-few dense GLU/pair fusions and any other
+     shared-expert / upstream `ggml_cuda_match_shared_expert` stand-downs.
+   - `hc_mix_up_collapse_q8_exact` and the Q8 HC prefetch parity are fixed; do NOT re-open that as register pressure.
 2. **Prefill gap (BF16 ~79 % of F32 on Qwen4).** Exact dense MMB BF16 in/out for
    q80/i8/q50/kquant/iq4nl/iq3s (extend launch/kernels to write BF16 and read BF16 directly), OR enable
    the generic quantized BF16 tile on RDNA4 for those types with KLD evidence; profile a prefill-only

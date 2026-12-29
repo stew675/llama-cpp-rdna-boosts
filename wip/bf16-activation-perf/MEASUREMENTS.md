@@ -415,3 +415,80 @@ Checks: BF16 Qwen4 Q4_K_M greedy text is unchanged both short (`The capital of F
 `86 chars sha=c5df6febf0a7`) and long (`The quick brown fox jumps over the lazy dog`, n=12:
 `64 chars sha=8410e4da2a58`), identical with `GGML_CUDA_FUSE_CONT_GATE_Q8_1=0` on both prompts.  F32 default
 coherence remains `111 chars sha=7e6229b260f6`.
+
+---
+
+## 10. Session checkpoint 2026-12-28, fifth unit (campaign branch `bf16-act-perf` commit `0ae8d9dbd`)
+
+Base remains `dc4e2bfc4`; backup patch
+`wip/bf16-activation-perf/patches/0005-bf16-act-perf-BF16-F32-weight-MMVF-router-topk-MoE-w.patch` restores it on top
+of 0001-0004 (tree `dfd361f19170acfa7847f994e15671da6871fd49`, verified by applying 0001-0005 to a clean `dc4e2bfc4`).
+Delivery `patches/`, `release.json` and block structure untouched.
+
+Landed:
+* **Dense F32 weight + BF16 src1 direct** (`src/llama-graph.cpp`, `mmvf.cu`/`mmvf.cuh`):
+  `llm_graph_f32_input_act()` drops the F32 input cast for a dense F32 weight whose buffer is on a CUDA/HIP device
+  (host/non-CUDA weights keep the cast; the result type stays F32 through `llm_graph_f32_act`).  `mul_mat_vec_f` gained
+  the `T=float, T_y=bf16` dot and `ggml_cuda_should_use_mmvf` admits it.  Removes the ~600
+  `cpy_scalar_contiguous<bf16,float>` router/shared-gate casts with bit-identical arithmetic (BF16->F32 widening is
+  lossless); prefill still routes F32 weights through cuBLAS, which converts BF16->F32 internally.
+* **BF16 router + topk fusion** (`topk-moe*.{cu,cuh}`, `topk-moe-dev.cuh`, `topk-moe-body.inc`, `mmvq.cu`):
+  `ggml_cuda_mmvf_dot` is templated on `T_y`; `topk_moe_cuda<router>` and `mul_mat_vec_q_ksplit_router_topk` accept
+  F32 or BF16 `y` (with F32 or BF16 router weights) and dispatch on the `y` type.  `ggml_cuda_router_topk_moe_ok`
+  admits BF16 `y` for those weights.  Restores the router+topk fusion that the BF16-router-y change had knocked out.
+* **BF16 MoE weighted reduction** (`ggml-moe-weighted-reduction.h`, `moe-weighted-reduction.cu`, `mmvq.cu`): the
+  matcher accepts BF16 experts/weighted/views/adds (single MUL, F32 weights) and `ggml_cuda_op_moe_weighted_reduction`
+  adds `moe_weighted_reduction_bf16_chain_v4`.  It rounds each expert product to BF16 then either sums in F32 with one
+  final BF16 store (matching the default graph's `fused_add` chain) or rounds every ADD under
+  `GGML_CUDA_DISABLE_FUSED_ADDMUL=1` (the fully unfused chain).  `ggml_cuda_moe_down_fold_try_fuse` now leaves the MUL
+  node for this fusion when a BF16 reduction chain follows: the old BF16 MUL-only fold combined the down matmul and
+  the weight with one rounding and was **not** bit-identical to the unfused chain (`GGML_CUDA_MWR_BF16_DECLINE=0`
+  restores it for A/B; default 1).
+* **BF16 shared-expert gate fold into HC combine+mix** (`hc-mix.{cu,cuh}`, `mmvf.cu`): `hc_shg_sig` takes the gate
+  input type (`T_y` F32/BF16) and the combine kernels (`hc_mix_combine_rms_gamma[_q8]`, both `KN>0` and generic) now
+  serve the BF16 SHG chain with the chain's per-op BF16 roundings.  `ggml_cuda_shexp_gate_sigmoid_try_fuse` accepts the
+  BF16 sigmoid->mul->add chain and folds it; both the BF16-weight and Q8_0 HC mixers launch `<SHG=true, T=bf16>`.
+  Removes the separate `sigmoid_mul_add_bf16` and shared-gate MMVF launches.
+* **Q8 HC L2 prefetch parity for BF16** (`hc-mix.cu`): the BF16 Q8 HC path was missing the F32 path's `pfc`/`pfc_x`
+  (w_down prefetch in the combine launch) and `ex_pf_blocks` (w_up prefetch in the down-dots launch) blocks.  Restoring
+  them fixed the apparent `hc_mix_up_collapse_q8_exact` "register pressure" slowdown -- the BF16 kernel launched 260
+  blocks where the F32 kernel launched 804 (3.17 -> 1.40 ms; `combine_rms_gamma_q8` 1.06 -> 2.68 ms with the shared-gate
+  work, matching F32).
+* Logged/remaining: the BF16 weighted-reduction kernel is ~1% slower on decode than the old (non-bit-identical) MUL
+  fold + `fused_add` pair; making the down-fold epilogue round the down result to BF16 before applying the weight, or
+  tuning the reduction kernel's grid, can recover it.  The prefill gap remains (~81.5 % of F32) and is the next main
+  target.
+
+Measured gfx1201 (1x R9700, Qwen4-35B-A3B Q4_K_M, `llama-bench -p 512 -n 32 -r 2 -at f32,bf16`):
+
+| arm | pp512 t/s | tg32 t/s |
+|---|---:|---:|
+| F32 default (this session) | 3956.24 ± 4.27 | 96.56 ± 1.37 |
+| BF16 after unit 4 (`1144b89ab`) | 3092.24 ± 23.36 | 91.30 ± 0.65 |
+| BF16 after F32-weight BF16-src1 (intermediate) | 3120.29 ± 27.19 | 93.12 ± 0.68 |
+| BF16 after this unit (`0ae8d9dbd`) | **3222.63 ± 18.39** | **95.34 ± 2.25** |
+
+Correctness / census checks (gfx1201):
+* BF16 Qwen4 Q4_K_M long prompt (`The quick brown fox jumps over the lazy dog`, n=12, temp 0, seed 42, no `-lv`):
+  default `64 chars sha=09983a97bde5`, identical with `GGML_CUDA_ROUTER_TOPK=0`, `GGML_CUDA_FUSE_HC_SHEXP_GATE=0` and
+  `GGML_CUDA_DISABLE_MWR=1`; with `GGML_CUDA_DISABLE_FUSED_ADDMUL=1` (both MWR on and off) the fully unfused per-add
+  chain reads `64 chars sha=8410e4da2a58`.  Short prompt (`The capital of France is`, n=16): `88 chars
+  sha=21760620d4ab` (same text as F32).
+* **Greedy-baseline change explained:** the unit-4 BF16 baseline was short `86 chars c5df6febf0a7` / long `64 chars
+  8410e4da2a58`.  That path included the old BF16 MUL-only down fold (a single rounding for the down+weight multiply),
+  which was not bit-identical to the unfused BF16 chain.  This unit's BF16 MWR reproduces the chain (with the graph's
+  default `fused_add`, or the unfused per-add chain when that fusion is off), so the BF16 baseline moves to the
+  chain-exact `21760620d4ab` / `09983a97bde5` (and `8410e4da2a58` when `GGML_CUDA_DISABLE_FUSED_ADDMUL=1`).  The
+  change is a correction, not a numeric regression; F32 is untouched.
+* F32 default coherence Qwen3.5-4B Q8_0 n24 seed 42: `111 chars sha=7e6229b260f6` on 1 GPU (`-sm layer`) and 3 GPUs
+  (`0,1,2 -sm tensor`).
+* `GGML_CUDA_HC_SHEXP_LOG=1`: `hc_shexp_fold: l_last-1 q8_0 tokens 2 K 2048` and
+  `hc_shexp_fold: l_last-39 bf16 tokens 1 K 2048` (the SHG fold fires on both HC weight classes under BF16).
+* Short-prompt kernel profile (`rocprofv3`, 5-token prompt + 8 generated, same flags as §3): BF16 **14,446 launches /
+  192.0 ms** (this session's unit-4 profile was 15,674 / 192.7 ms; F32 this build 12,277 / 185.5 ms).  Key per-kernel
+  fixes: `hc_mix_up_collapse_q8_exact<1,true,false,8,bf16>` 3.17 -> **1.40 ms** (F32 1.34 ms);
+  `hc_mix_combine_rms_gamma_q8<true,2,bf16>` **2.68 ms** (F32 2.80 ms); `hc_mix_down_dots_exact` **5.91 ms** (F32
+  6.09 ms); `sigmoid_mul_add_bf16` gone; `mul_mat_vec_f` 1,416 -> 646 launches; `topk_moe_cuda<router>` restored.
+* GPU fault check: clean (`scripts/check-gpu-faults.sh`).  New A/B diagnostic switch: `GGML_CUDA_MWR_BF16_DECLINE`
+  (default 1; set 0 to restore the pre-unit BF16 MUL-only down fold); existing switches used in the matrix:
+  `GGML_CUDA_DISABLE_MWR`, `GGML_CUDA_DISABLE_FUSED_ADDMUL`, `GGML_CUDA_ROUTER_TOPK`, `GGML_CUDA_FUSE_HC_SHEXP_GATE`.
