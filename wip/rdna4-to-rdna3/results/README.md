@@ -25,10 +25,14 @@ Qwen4 model path is the scratch shard symlink pair
 | `nemochonk-gsq-fingon-baseline.md` | NemoChonk GSQ-RCO-IQ3_S, same shape | pp512 820.52, tg64 52.20 t/s |
 | `glimmer-q4kxl-fingon-baseline.md` | Glimmer 1.5 30B Q4_K_XL, `-p 512,4096 -n 128 -r 2` | pp512 1143.8, pp4096 1148.5, tg128 48.52 t/s |
 | `flashnext-gsq-halo-qsa3.md` | Qwen3.8 Flash-Next GSQ-IQ3_XXS on `halo` (gfx1151), QSA3 on vs off, pp4096 | on 791.1 / 794.6 vs off 682.7 / 699.9 t/s (+14..16 %) |
+| `r692-routed-exact-iq-gfx11.md` | **I3 pilot record** (folded into block `0016`, shipped in r692): routed exact INT8-WMMA `IQ3_S`/`IQ3_XXS`/`Q2_0`/`IQ2_S`/`IQ2_XS`/`IQ2_XXS` on gfx11 (source diff `../patches/2026-12-29-routed-exact-iq-gfx11.diff`) — oracles, census, timings, pool-LIFO fix, residuals | Qwen4 GSQ gfx1100 prefill +2.7..+4.8 %, Flash-Next gfx1151 pp4096 **+15.4..+16.3 %**, KLD 0.000000/100 %, text identical, NemoChonk GSQ host-expert flat |
+| `r692-routed-iq-opmatrix-{gfx1100,halo}-<type>.txt` | `test-backend-ops -o MUL_MAT_ID -p type_a=<t>` with `GGML_CUDA_MMB_MIN_T=1` + `GGML_CUDA_MMB_LOG=1` for `iq3_s`/`iq3_xxs`/`q2_0`/`iq2_s`/`iq2_xs`/`iq2_xxs` on both boxes | all pass (27/14/79/14/19/88), new kernels fire in the `MMB_ROUTED_EXACT_CENSUS` |
+| `r692-routed-iq-qwen4-kld.meta`, `r692-routed-iq-flashnext-kld.meta` | prefill-logit gate base metadata (all six switches OFF = stock MMQ arm) for the I3 pilot KLD points | Qwen4 gfx1100 base PPL 5.8642 (candidate `-0.000010 / 100.000 %`), Flash-Next gfx1151 base PPL 3.5218 (candidate `-0.000000 / 100.000 %`) |
 
 `test-backend-ops -o FLASH_ATTN_QSA` with `GGML_CUDA_QSA3=1` on gfx1100: 53/53 tests passed (recorded in
 WORKLOG 261229.015).
 
 The Q8_0-key indexer pilot patch lives at `../patches/2026-12-29-q8-indexer-wmma4.diff`, the Q4KW RDNA4 snapshot
-at `../patches/2026-12-29-q4kw-prefill-optin.patch`, and the validated QSA3 RDNA3 default diff at
-`../patches/2026-12-29-qsa3-rdna3-default.diff`.
+at `../patches/2026-12-29-q4kw-prefill-optin.patch`, and the QSA3 RDNA3 source diffs at
+`../patches/2026-12-29-qsa3-rdna3-default.diff` / `...-folded.diff` (both QSA3 and the I3 IQ/Q2_0 work are folded
+and shipped in `v20-96585a55b-r692`; the release `patches/` are the source of truth).

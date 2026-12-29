@@ -53,7 +53,56 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
-### 261229.019 amendment (r692-local, `wip/rdna4-to-rdna3/` I1): `GGML_CUDA_QSA3` packed-block QSA prefill default ON for RDNA3_0 (`0012`)
+### 261229.021 amendment (r692, `wip/rdna4-to-rdna3/` I3): gfx11 routed-expert exact INT8-WMMA IQ / Q2_0 kernels (`0016`)
+
+**What it carries.**  `ggml/src/ggml-cuda/mmb.cu`'s gfx11 routed-expert exact INT8-WMMA harness
+(`mmb_routed_exact_gemm_kernel` / `mmb_routed_exact_glu_kernel`) gains six weight layouts alongside the existing
+`IQ4_NL` (WTYPE 0) / `IQ4_XS` (1) / `MXFP4` (2) arms: `IQ3_S` (3, 110 B/256 block, `mmb_iq3s_load_q64`),
+`IQ3_XXS` (4, 98 B, `iq3xxs_grid[256]` cached in LDS, per-32 `(ls*d + d/2)/2`), `Q2_0` (5, 18 B/64,
+`(c-1)*d` perm LUT, one scale per 64 values), `IQ2_S` (6, 82 B; stock MMQ's re-quantised
+`{8,25,43}->{16,50,86}` / rounded-min-half LUT with the shared `d*smax/16` per-32 scale), `IQ2_XS` (7, 74 B,
+same LUT) and `IQ2_XXS` (8, 66 B, `iq2xxs_grid[256]` in LDS, exact `d*ls/8` per 32).  Each has a default-ON
+kill switch that restores stock MMQ for that type: `GGML_CUDA_MMB_ROUTED_IQ3S`, `_IQ3XXS`, `_Q20`, `_IQ2S`,
+`_IQ2XS`, `_IQ2XXS` (`DIAGNOSTIC.md` §10.12, `ENVIRONMENT.md` §10.11).  The same diff carries a required
+pool-LIFO fix in `ggml_cuda_mul_mat_id_mmb_glu`: `mmb_q80_i8_activation` is hoisted before the plain
+`ggml_cuda_pool_alloc` temporaries (it may push a long-lived activation cache block on a cache miss; the
+routed GLU was Flash-Next's first reader of its gate/up input and tripped the VMM pool `OUT OF ORDER` assert on
+gfx1151 — Qwen4 had hidden it via an earlier cache fill).
+
+**Placement.**  Folded by `scripts/fold-into-blocks.py` by last-touch ownership onto the r691+I1 chain tree
+`78a5a0f94daa4931600115e300bbd6ac5aed4fea`/tip `36f57a32e`: `ggml/src/ggml-cuda/mmb.cu` -> block `0016` (the
+last old block touching the file; blocks 0000-0015 rungs byte-preserved); no block added, renumbered or
+retired, no `TODO` item, no CLI option.  Release `v20-96585a55b-r692` tree
+`527906a1f3115d23c46d4bb12416fec5a020eabd`, derived tip `e0e7ee1df`.
+
+**Coverage and evidence (gfx1100 `fingon` and gfx1151 `halo`, ROCm 10.2, q8_0 KV, `ROCBLAS_USE_HIPBLASLT=0`).**
+Covered routed experts: Qwen4 GSQ-RCO-IQ3_S (IQ3_S/IQ3_XXS/IQ2_S/IQ2_XS/IQ2_XXS; one IQ1_M and one Q4_K layer
+remain stock MMQ), NemoChonk GSQ-RCO-IQ3_S (all routed tensors: IQ3_S 25, IQ3_XXS 24, IQ2_S 6, IQ2_XXS 1),
+Flash-Next GSQ-IQ3_XXS (all 48 gate/up tensors IQ3_S/IQ3_XXS/IQ2_S/IQ2_XS/IQ2_XXS, and all 48 down: Q2_0 x30
++ IQ4_NL x18).  `test-backend-ops test -o MUL_MAT_ID -p type_a=<t>` with `GGML_CUDA_MMB_MIN_T=1` (the routed
+floor is 512) passes on both boxes: iq3_s 27/27, iq3_xxs 14/14, q2_0 79/79, iq2_s 14/14, iq2_xs 19/19, iq2_xxs
+88/88; old types iq4_nl 22/22, iq4_xs 42/42, mxfp4 134/134; the `MMB_ROUTED_EXACT_CENSUS` (`GGML_CUDA_MMB_LOG=1`,
+`-lv 4`) shows each new family firing (Qwen4: iq3s 360/260, iq3xxs 20/70, iq2s 10/20, iq2xs 0/10, iq2xxs 0/20;
+Flash-Next: q20 90 gemm, iq3s/iq3xxs/iq2s/iq2xs/iq2xxs 39/15/30/30/27 GLU).  Greedy text identical all-six-off vs
+default: Qwen4 GSQ `97 chars sha=01bd36d716b0`, Flash-Next `82 chars sha=7a8734a9f1a6`, NemoChonk GSQ
+`86 chars sha=03538c6bf922`.  Prefill-logit gate (`--ctx 8192 --chunks 10`, `--record --ab "<all six=0>"`):
+Qwen4 GSQ gfx1100 **-0.000010 mean KLD / 100.000 % same-top-p** (base PPL 5.8642); Flash-Next gfx1151
+(`--extra "-ot per_layer_token_embd.*=CPU"`, pins `MOE_EXPERT_HEATMAP=load ROCBLAS_USE_HIPBLASLT=0`)
+**-0.000000 / 100.000 %** (base PPL 3.5218).  Performance (interleaved rounds, `-r 1`): Qwen4 GSQ gfx1100
+(`-b 2048 -ub 512`) pp512 2812/2908 -> 2948/3003 (+3.3..+4.8 %), pp4096 3619/3666 -> 3717/3823 (+2.7..+4.3 %),
+pp16384 +3.5 %, pp32768 +3.2..+3.6 %, tg128 flat; Flash-Next gfx1151 (`-b/-ub 2048 -p 4096`) 795.33/789.88 ->
+**918.12/918.79 t/s (+15.4..+16.3 %)**; `llama-batched-bench` Qwen4 S_PP +1.6..+3.9 %, S_TG unchanged;
+NemoChonk GSQ on gfx1100 (`-ncmoe 40` host-expert streaming) flat (not a kernel verdict).  `check-shlib-symbols.sh`
+16/16; no GPU faults; `validate-set.sh` PASS (numeric register 89 rows).
+
+**Residuals.**  Routed `Q4_K`/`Q5_K`/`Q6_K` (Qwen4 UD-Q4_K_S/M/XL; 22 GiB Q4_K_S fits gfx1100) and `IQ1_M`
+remain on stock MMQ; the gfx1100 Flash-Next arm is owed (70.62 GiB > 64 GiB host RAM).
+
+**Records.**  `DIAGNOSTIC.md` §10.12, `ENVIRONMENT.md` §10.11, `scripts/numeric-defaults.tsv` rows
+`r692-routed-iq-gfx11` / `r692-routed-q20-rdna35`, `INVARIANTS.md` r692, `WORKLOG.md` 261229.020/.021/.022,
+[`../wip/rdna4-to-rdna3/results/r692-routed-exact-iq-gfx11.md`](../wip/rdna4-to-rdna3/results/r692-routed-exact-iq-gfx11.md).
+
+### 261229.019 amendment (r692, `wip/rdna4-to-rdna3/` I1): `GGML_CUDA_QSA3` packed-block QSA prefill default ON for RDNA3_0 (`0012`)
 
 **What it carries.**  `ggml/src/ggml-cuda/fattn-qsa3.cu`'s `ggml_cuda_flash_attn_qsa3_supported()` drops the
 `GGML_CUDA_CC_IS_RDNA3_0(cc) && qsa3_env != 1` rejection, so the packed-block QSA prefill path is default ON on
@@ -64,10 +113,10 @@ probe now lets the model build the natural F16 K/V packs by default on gfx1100. 
 **Placement.**  Folded by `scripts/fold-into-blocks.py` onto the published r691 release tree
 (`1359f80812c4031c73dd35a1143ca085b7c787fe`, tip `e1581863d`) at existing block `0012` (its last old block
 touching `fattn-qsa3.cu`), preserving all old rung ownership and the r691 seqpar changes in `0016`/`0019`; no
-block added, renumbered or retired, no `TODO` item, no new env var or CLI option.  Local candidate tree
-`78a5a0f94daa4931600115e300bbd6ac5aed4fea`, derived tip `36f57a32e`, local draft revision
-`v20-96585a55b-r692` — **this is a local branch candidate only, NOT published** (r691 is the separate
-`seqpar-gather-overlap` release; campaign completion is still pending).
+block added, renumbered or retired, no `TODO` item, no new env var or CLI option.  Shipped in release
+`v20-96585a55b-r692` together with the I3 fold above (final tree
+`527906a1f3115d23c46d4bb12416fec5a020eabd`, derived tip `e0e7ee1df`; the I1-only candidate was tree
+`78a5a0f94daa4931600115e300bbd6ac5aed4fea`/tip `36f57a32e`).
 
 **Evidence (gfx1100 `fingon`, ROCm 10.2, Qwen4-35B-A3B GSQ-RCO-IQ3_S, q8_0 KV, ub512, `ROCBLAS_USE_HIPBLASLT=0`).**
 Prefill `GGML_CUDA_QSA3=1` versus default-off on r690 tree `62296b893`: pp4096 3453.2 -> **3681.0 (+6.6 %)**,
@@ -95,9 +144,8 @@ fidelity/numeric policy to be revisited later; the numeric register row is `clas
 decision.
 
 **Records.**  `DIAGNOSTIC.md` §8, `ENVIRONMENT.md` §8, `scripts/numeric-defaults.tsv` row `r692-qsa3-rdna3`,
-`INVARIANTS.md` r692, `WORKLOG.md` 261229.019, campaign backup/notes in
-[`../wip/rdna4-to-rdna3/`](../wip/rdna4-to-rdna3/README.md).  **Do not publish this candidate without the
-maintainer's explicit go-ahead after the campaign is complete.**
+`INVARIANTS.md` r692, `WORKLOG.md` 261229.019/.021, campaign backup/notes in
+[`../wip/rdna4-to-rdna3/`](../wip/rdna4-to-rdna3/README.md).
 
 ### 261229.017 amendment (r691, `archive/work/seqpar-gather-overlap/` promotion): exact 2-rank direct-write F32 seqpar gather + single-round gather scratch (3+ ranks) (`0016` + `0019`)
 
@@ -6545,7 +6593,7 @@ GDN launch produces (`ggml_cuda_gdn_ng_arm` / `_skip`) and accepts the merged qk
 
 ### `0012` — F5 · the model/loader/graph/context seams
 
-**r692 note (local candidate, not published).**  `GGML_CUDA_QSA3` packed-block QSA prefill is default ON for RDNA3_0 (gfx1100) as well as RDNA3_5/RDNA4 (`GGML_CUDA_QSA3=0` remains the kill switch); the predicate comment in `fattn-qsa3.cu` no longer claims greedy-text identity (the re-measurement moved a near-tie; the §46 family-switch KLD point is the oracle).  Folded on the r691 release tree; local candidate only.  Details and evidence: 261229.019 amendment above.
+**r692 note.**  `GGML_CUDA_QSA3` packed-block QSA prefill is default ON for RDNA3_0 (gfx1100) as well as RDNA3_5/RDNA4 (`GGML_CUDA_QSA3=0` remains the kill switch); the predicate comment in `fattn-qsa3.cu` no longer claims greedy-text identity (the re-measurement moved a near-tie; the §46 family-switch KLD point is the oracle).  Folded on the r691 release tree; shipped in r692.  Details and evidence: 261229.019 amendment above.
 
 **r656 NemoChonk prefill promotion.**  Carries the promoted NemoChonk switches/defaults (`LLAMA_NEMOCHONK_SPARSE_ATTN`, `LLAMA_NEMOCHONK_FILTERED_INDEXER`, `LLAMA_NEMOCHONK_STEP3`, `LLAMA_NEMOCHONK_DERIVED_MASK`), the derived causal kq visibility state (`cell_pos`/`tok_lo`/`tok_hi`) and its 2 % host compute-buffer margin, the prompt-pass STEP 3 staging fixes in the scheduler (`LLAMA_NEMOCHONK_STEP3_CENSUS`), and `GGML_SCHED_SPLIT_AFTER_DOWN` closing a prefill split after a routed host-weight down projection.  The sparse/filtered-indexer family is the `r656-nemochonk-sparse-attn` `family-switch`; the other rows are exact (`r656-nemochonk-step3-staging`, `-derived-kq-mask`, `-split-after-down`).  Details and evidence: 261226.024 amendment above.
 
@@ -7279,6 +7327,8 @@ since r436 the `devpool*` pair on a faked ceiling), `gate-host-pool.sh` (discret
 arithmetic and the kill switch's ordering, issue #435), @dolmario (the Windows/WDDM pool accounting, issue #439).
 
 ### `0016` — F6 · the server
+
+**r692 note.**  `ggml/src/ggml-cuda/mmb.cu` gains the gfx11 routed-expert exact INT8-WMMA `IQ3_S`/`IQ3_XXS`/`Q2_0`/`IQ2_S`/`IQ2_XS`/`IQ2_XXS` layouts (WTYPE 3..8) with per-type default-ON `GGML_CUDA_MMB_ROUTED_*` kill switches, plus the pool-LIFO hoist of `mmb_q80_i8_activation` in `ggml_cuda_mul_mat_id_mmb_glu`.  Details and evidence: 261229.021 amendment above (`DIAGNOSTIC.md` §10.12, `ENVIRONMENT.md` §10.11).
 
 **r690 amendment (Glimmer campaign promotion).**  `ggml/src/ggml-cuda/mmq-few.cu` gains the RDNA4 few-row WMMA Q4_K `2xint2` half-warp loader, `q8_1_cache` (`layout=2`) reuse for the few-row WMMA `src1_q` quantisation, and the RDNA4 extension of `GGML_CUDA_MMQ_FEW_MULTI` (shared wide launch for 9..16-column neighbouring dense `MUL_MAT`s, bit-identical).  The change lives in block `0016` by line ownership (the last old block touching `mmq-few.cu`; `q8_1_cache_get` is block `0012`'s, and block `0007` remains the few-row WMMA layer); details and evidence: 261229.012 amendment above.
 

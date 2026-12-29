@@ -777,6 +777,35 @@ RDNA3.5, r655 extended them to RDNA3_0 and RDNA4 (`TODO` #496), and r669 decline
 
 ---
 
+### 10.11 Routed-expert exact IQ / Q2_0 on gfx11 (r692, default ON, exact)
+
+**On by default on RDNA3_0/RDNA3_5 (`gfx1100`/`gfx115x`), exact arithmetic.**  Block `0016` (last touch of
+`mmb.cu`) extends the gfx11 routed-expert exact INT8-WMMA harness to `IQ3_S`, `IQ3_XXS`, `Q2_0`, `IQ2_S`,
+`IQ2_XS` and `IQ2_XXS`, so Qwen4 GSQ-RCO-IQ3_S, NemoChonk GSQ-RCO-IQ3_S and Qwen3.8 Flash-Next GSQ-IQ3_XXS
+routed experts take the exact per-32 integer-WMMA path instead of stock MMQ.  Routed `Q4_K`/`Q5_K`/`Q6_K` and
+`IQ1_M` remain on stock MMQ.  Each type has a default-ON kill switch (setting it to `0` restores stock MMQ for
+that type; `GGML_CUDA_MMB_ROUTED=0` still disables the whole routed path):
+
+| variable | default | class | what it does |
+|---|---|---|---|
+| `GGML_CUDA_MMB_ROUTED_IQ3S` | **`1` (on)** | kill-switch | Routed `IQ3_S` exact INT8-WMMA (WTYPE 3); also its fused gate+up+SwiGLU. |
+| `GGML_CUDA_MMB_ROUTED_IQ3XXS` | **`1` (on)** | kill-switch | Routed `IQ3_XXS` exact INT8-WMMA (WTYPE 4) and its fused GLU (replaces the old `GGML_CUDA_MMB_IQ3XXS` BF16-tile tuning flag for routed IQ3_XXS GLU). |
+| `GGML_CUDA_MMB_ROUTED_Q20` | **`1` (on)** | kill-switch | Routed `Q2_0` exact INT8-WMMA (WTYPE 5). |
+| `GGML_CUDA_MMB_ROUTED_IQ2S` | **`1` (on)** | kill-switch | Routed `IQ2_S` exact INT8-WMMA (WTYPE 6, stock-MMQ re-quantised LUT). |
+| `GGML_CUDA_MMB_ROUTED_IQ2XS` | **`1` (on)** | kill-switch | Routed `IQ2_XS` exact INT8-WMMA (WTYPE 7, same LUT). |
+| `GGML_CUDA_MMB_ROUTED_IQ2XXS` | **`1` (on)** | kill-switch | Routed `IQ2_XXS` exact INT8-WMMA (WTYPE 8). |
+
+Measured exact: prefill-logit `--ab` all-six-off vs default reads `-0.000010 / 100.000 %` on Qwen4 GSQ gfx1100
+and `-0.000000 / 100.000 %` on Flash-Next gfx1151; greedy text identical; `test-backend-ops -o MUL_MAT_ID`
+passes on both boxes with `GGML_CUDA_MMB_MIN_T=1`; Qwen4 GSQ prefill +2.7..+4.8 %, Flash-Next pp4096
+**+15.4..+16.3 %**.  Default-on rows `r692-routed-iq-gfx11` / `r692-routed-q20-rdna35` in
+[`scripts/numeric-defaults.tsv`](scripts/numeric-defaults.tsv).  The kill-switch order, census and oracles are
+in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §10.12.
+
+*The kill-switches, census and oracles for this section are in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §10.12.*
+
+---
+
 ## 11. Diagnostics and profiling
 
 *Everything in this section is a kill-switch, A/B arm or diagnostic — catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §11.*

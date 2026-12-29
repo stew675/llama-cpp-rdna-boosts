@@ -574,7 +574,7 @@ both weight classes) and `LLAMA_HC_MIX_PLANAR` (the planar output, both ops).  G
 | `GGML_QSA_TOPK_REGULAR` | **on** | kill-switch | `0` sends the QSA indexer top-k back to the cell-level block path.  The regular-layout fast path (one stream, derived visibility, a cache in position order) is validated by a device-side check kernel on every call; the fast path is bit-identical by construction and counts per BLOCK instead of per cell.  A cache that is not position-ordered DECLINES the check and takes the cell-level path, so the arm is inert rather than wrong there.  Gate `scripts/gate-qsa-topk-regular.sh`. |
 | `GGML_QSA_TOPK_REGULAR_LOG` | off | **diagnostic** | `1` prints one `indexer-topk regular: …` line on stderr per launch for the first 4, because the fast path's fallback is SILENT — a cache that stops being position-ordered takes the cell-level path and every text gate stays green while the whole win is gone.  The verdict is a device flag mirrored to mapped pinned memory by the check kernel itself (part of a captured graph, where a host sync is not legal), so the line reports the launch BEFORE it.  0 lines on a `TOPK_REGULAR=0` arm proves the census sensitive. |
 | `GGML_HIP_FA_TILE_GQA6_FOLD` | **on** | kill-switch | `0` stands the padded GQA-6 tile fold (block 05) down and takes the ordinary `ncols2 = 2` tile launcher, i.e. the pre-r376 kernel.  The fold places the six real query heads of a head-256/256 GQA-6 pair in ONE padded eight-column block (`ncols1 1, ncols2 8`), so a query row crosses a native q8_0 K/V cache once instead of three times; it is a separate kernel TU (the ordinary instantiations do not move at all) gated to `RDNA3_0` + a symmetric native q8_0 K/V pair + `n_q <= 8`.  It is **not** bit-identical by construction — the reduction grouping differs from the unfolded kernel, so it can move a greedy near-tie — and it moved none in any measured cell (gfx1100 and gfx1201: decode-width KLD 0.000000 / same-top-p 100.000 % in both arms and identical text).  The arm is proved by its one-shot INFO census at `-lv 4` (`padded GQA-6 tile fold ON`), which the gate requires at >= 1 and 0 in the kill-switch arm.  Gate: `scripts/gate-gqa6-fold.sh` (`MANIFESTS.md` gate 50). |
-| `GGML_CUDA_MMB_ROUTED` | `1` on RDNA3/RDNA3_5, `0` on RDNA4 | **kill-switch** (routed MMB) | On RDNA3/RDNA3_5 the routed MMB path is **exact** for `IQ4_NL` and `IQ4_XS` (`Q8_1 x IQ4_NL/IQ4_XS` per-32 INT8-WMMA GEMM + fused `gate+up+SwiGLU`, r558 / A7), and since r621 (r655 on RDNA3_0) also exact per-32 for `MXFP4` (`mmb_routed_exact_gemm_kernel` WTYPE 2, doubled-E2M1 LUT, per-32 E8M0 weight scales); every other routed weight type stands down to stock MMQ.  RDNA4 has no routed MMB path (off; the old opt-in BF16 routed kernels were removed at r604, TODO #474) so `=1` is inert there.  `=0` restores stock routed MMQ on every arch (`MUL_MAT_ID` + fused GLU; the r557 skipped-slot zeroing contract is unchanged).  RDNA3/RDNA3_5 default `GGML_CUDA_MMB_ROUTED_THRESH`/`_GLU_THRESH` to **64**; census under `GGML_CUDA_MMB_LOG=1`: `MMB_ROUTED_EXACT_CENSUS ... exact_per32=1` (and `MMB_GLU fused` for the fused lane); the exact-fallback A7 point reads -0.000004 / 100.000 % vs `=0`.  The old BF16 routed arm was stood down on RDNA3_0 in r376 (issue #385) and removed at r604; at r559 the exact routed path is default ON there too (gfx1100 default `-0.000004 / 100.000 %` vs stock, `+7.2 / +7.5 %` pp2048/4096). |
+| `GGML_CUDA_MMB_ROUTED` | `1` on RDNA3/RDNA3_5, `0` on RDNA4 | **kill-switch** (routed MMB) | On RDNA3/RDNA3_5 the routed MMB path is **exact** for `IQ4_NL` and `IQ4_XS` (`Q8_1 x IQ4_NL/IQ4_XS` per-32 INT8-WMMA GEMM + fused `gate+up+SwiGLU`, r558 / A7), and since r621 (r655 on RDNA3_0) also exact per-32 for `MXFP4` (`mmb_routed_exact_gemm_kernel` WTYPE 2, doubled-E2M1 LUT, per-32 E8M0 weight scales); every other routed weight type stands down to stock MMQ.  RDNA4 has no routed MMB path (off; the old opt-in BF16 routed kernels were removed at r604, TODO #474) so `=1` is inert there.  `=0` restores stock routed MMQ on every arch (`MUL_MAT_ID` + fused GLU; the r557 skipped-slot zeroing contract is unchanged).  RDNA3/RDNA3_5 default `GGML_CUDA_MMB_ROUTED_THRESH`/`_GLU_THRESH` to **64**; census under `GGML_CUDA_MMB_LOG=1`: `MMB_ROUTED_EXACT_CENSUS ... exact_per32=1` (and `MMB_GLU fused` for the fused lane); the exact-fallback A7 point reads -0.000004 / 100.000 % vs `=0`.  The old BF16 routed arm was stood down on RDNA3_0 in r376 (issue #385) and removed at r604; at r559 the exact routed path is default ON there too (gfx1100 default `-0.000004 / 100.000 %` vs stock, `+7.2 / +7.5 %` pp2048/4096).  **Since r692** the routed exact harness also serves `IQ3_S` / `IQ3_XXS` / `Q2_0` / `IQ2_S` / `IQ2_XS` / `IQ2_XXS` on gfx11, each with its own default-ON kill switch (`GGML_CUDA_MMB_ROUTED_{IQ3S,IQ3XXS,Q20,IQ2S,IQ2XS,IQ2XXS}`, §10.12); routed `Q4_K`/`Q5_K`/`Q6_K` and `IQ1_M` still stand down to stock MMQ. |
 
 *The opt-in and tuning rows for this section are in [`ENVIRONMENT.md`](ENVIRONMENT.md) §8.*
 
@@ -1036,6 +1036,52 @@ MUL_MAT_ID` 1805/1805 pass on both gfx1100 and gfx1201 in the r655 validation.  
   pinned `ROCBLAS_USE_HIPBLASLT=0`).  r669 re-measured the gfx1201 dense k-quant arm with pure Q4_K/Q5_K/Q6_K
   27B models and the reporter's UD-Q5_K_XL model: it loses to stock MMQ at every width tested, so it is now
   declined on RDNA4 (issue #675; `MMB_KQUANT` census is absent on gfx1201).
+
+### 10.12 `GGML_CUDA_MMB_ROUTED_IQ*` — routed-expert exact INT8-WMMA IQ / Q2_0 on gfx11 (blocks `0016`, r692)
+
+| variable | default | class | what it does |
+|---|---|---|---|
+| `GGML_CUDA_MMB_ROUTED_IQ3S` | **on** (gfx11: RDNA3_0/RDNA3_5) | kill-switch | `=0` returns routed `IQ3_S` experts to stock MMQ (`WTYPE 3`, 110 B/256 block, `mmb_iq3s_load_q64`, per-32 `d*(1+2*sc)`). |
+| `GGML_CUDA_MMB_ROUTED_IQ3XXS` | **on** (gfx11) | kill-switch | `=0` returns routed `IQ3_XXS` experts to stock MMQ (`WTYPE 4`, 98 B/256, `iq3xxs_grid[256]` cached in LDS, per-32 `(ls*d + d/2)/2`). |
+| `GGML_CUDA_MMB_ROUTED_Q20` | **on** (gfx11) | kill-switch | `=0` returns routed `Q2_0` experts to stock MMQ (`WTYPE 5`, 18 B/64 block, `(c-1)*d` perm LUT, one scale per 64 values). |
+| `GGML_CUDA_MMB_ROUTED_IQ2S` | **on** (gfx11) | kill-switch | `=0` returns routed `IQ2_S` experts to stock MMQ (`WTYPE 6`, 82 B/256; stock MMQ's re-quantised `{8,25,43}->{16,50,86}` / rounded-min-half LUT, shared `d*smax/16` per-32 scale). |
+| `GGML_CUDA_MMB_ROUTED_IQ2XS` | **on** (gfx11) | kill-switch | `=0` returns routed `IQ2_XS` experts to stock MMQ (`WTYPE 7`, 74 B/256, same LUT). |
+| `GGML_CUDA_MMB_ROUTED_IQ2XXS` | **on** (gfx11) | kill-switch | `=0` returns routed `IQ2_XXS` experts to stock MMQ (`WTYPE 8`, 66 B/256, `iq2xxs_grid[256]` in LDS, exact `d*ls/8` per 32). |
+
+**What it does.**  Extends the gfx11 routed-expert exact INT8-WMMA harness (`mmb_routed_exact_gemm_kernel` /
+`mmb_routed_exact_glu_kernel`, `mmb.cu`, block `0016` by last-touch) to the IQ / Q2_0 family the RDNA4
+`mmq-moe-kq-f16.cu` `mkqi_*` kernels serve: Qwen4 GSQ-RCO-IQ3_S, NemoChonk GSQ-RCO-IQ3_S and Flash-Next
+GSQ-IQ3_XXS routed experts now take the per-32 exact integer-WMMA path on gfx1100 and gfx1151 instead of stock
+MMQ.  Each switch is independent; `GGML_CUDA_MMB_ROUTED=0` (or `GGML_CUDA_MMB=0`) still disables the whole
+routed path.  `GGML_CUDA_MMB_ROUTED_IQ3XXS=0` is also the IQ3_XXS fused-GLU arm's kill switch (the exact kernel
+replaces the old default-off `GGML_CUDA_MMB_IQ3XXS` BF16-tile tuning flag for routed IQ3_XXS GLU).
+
+**Same diff, required pool-LIFO fix.**  `ggml_cuda_mul_mat_id_mmb_glu` now acquires `mmb_q80_i8_activation`
+*before* its plain `ggml_cuda_pool_alloc` temporaries (right after `ggml_cuda_mmb_slot_reserve`): on a cache miss
+it pushes a long-lived activation block on the pool stack, and acquiring it after `desc_small` tripped the VMM
+pool's `OUT OF ORDER` assert on Flash-Next gfx1151 once the routed IQ/2 GLU was reachable (Qwen4 had hidden it
+via an earlier cache fill).
+
+**Census (`GGML_CUDA_MMB_LOG=1`, `-lv 4`).**  `MMB_ROUTED_EXACT_CENSUS ... iq3s=(...) iq3xxs=(...) q20=(...)
+iq2s=(...) iq2xs=(...) iq2xxs=(...)` prints per-device launch counters at teardown; on Qwen4 GSQ gfx1100 a
+prefill reads `iq3s=(gemm_big=360,gemm_small=360,glu_big=260,glu_small=260) iq3xxs=(gemm_big=20,... glu_big=70)`
+and on Flash-Next gfx1151 `q20=(gemm_big=90,gemm_small=90) iq3s=(glu_big=39,...) iq2xxs=(glu_big=27,...)`.
+
+**Oracles (r692, trees validated on gfx1100 + gfx1151).**  `test-backend-ops test -o MUL_MAT_ID -p type_a=<t>`
+needs `GGML_CUDA_MMB_MIN_T=1` to reach the routed path (its default floor is 512): on both boxes iq3_s 27/27,
+iq3_xxs 14/14, q2_0 79/79, iq2_s 14/14, iq2_xs 19/19, iq2_xxs 88/88 (old types still iq4_nl 22/22, iq4_xs
+42/42, mxfp4 134/134); greedy text identical on/off (Qwen4 GSQ `97 chars sha=01bd36d716b0`, Flash-Next
+`82 chars sha=7a8734a9f1a6`, NemoChonk GSQ `86 chars sha=03538c6bf922`); prefill-logit gate vs all-six-off:
+Qwen4 GSQ gfx1100 `--ctx 8192 --chunks 10 --kv q8_0` **-0.000010 / 100.000 %** (base PPL 5.8642) and Flash-Next
+gfx1151 (`--extra "-ot per_layer_token_embd.*=CPU"`, pins `MOE_EXPERT_HEATMAP=load ROCBLAS_USE_HIPBLASLT=0`)
+**-0.000000 / 100.000 %** (base PPL 3.5218).  Performance: Qwen4 GSQ gfx1100 prefill pp512 +3.3..+4.8 %,
+pp4096 +2.7..+4.3 %, pp16384 +3.5 %, pp32768 +3.2..+3.6 %, tg128 flat; Flash-Next gfx1151 pp4096
+**+15.4..+16.3 %** (795/790 -> 918/919 t/s); `llama-batched-bench` Qwen4 S_PP +1.6..+3.9 % with S_TG unchanged.
+
+**Residuals.**  Routed `Q4_K`/`Q5_K`/`Q6_K` (Qwen4 UD-Q4_K_S/M/XL; 22 GiB Q4_K_S fits gfx1100) and `IQ1_M`
+remain on stock MMQ; the gfx1100 Flash-Next arm is owed (model > host RAM on `fingon`).  The 4 KiB/8 KiB IQ2_S
+/ IQ2_XS grid LDS cache is per-workgroup; registered in `scripts/numeric-defaults.tsv` as `r692-routed-iq-gfx11`
+and `r692-routed-q20-rdna35` (`exact`).
 
 ---
 

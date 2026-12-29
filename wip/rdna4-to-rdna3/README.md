@@ -1,13 +1,26 @@
 # wip/rdna4-to-rdna3 — porting RDNA4-only optimizations to RDNA3 / RDNA3.5
 
-**Status: OPEN — scoping campaign; I1 (QSA3 default ON for RDNA3_0) is validated and folded into block `0012`
-on local branch `rdna4-to-rdna3` (candidate `v20-96585a55b-r692`, tree
-`78a5a0f94daa4931600115e300bbd6ac5aed4fea`, derived tip `36f57a32e`, based on the published
-`v20-96585a55b-r691` seqpar release).**  It is a **local branch candidate only — NOT published**; the
-maintainer approved default ON for RDNA3_0 to match the existing RDNA4/RDNA3_5 enablement, with a general revisit
-of QSA3 fidelity/numeric policy later, and the campaign is only partly complete.  No block was added, renumbered
-or retired and no `TODO` handle was taken.  The rest of the campaign remains WIP; all campaign/experimental
-patches are backed up in [`patches/`](patches/README.md).
+**Status: OPEN — parts I1 and I3 (IQ/Q2_0 family) are SHIPPED in release `v20-96585a55b-r692`.**  The
+maintainer's go-ahead (2026-12-29) folded both campaign results into the delivery patch set on top of the
+published r691 seqpar release:
+
+* **I1** — `GGML_CUDA_QSA3` packed-block QSA prefill default ON for RDNA3_0 (`fattn-qsa3.cu`) → **block `0012`**
+  (maintainer decision: default ON to match RDNA3_5/RDNA4; general QSA3 fidelity/numeric policy to revisit
+  later; numeric-register row `r692-qsa3-rdna3` `class=exception`).  `GGML_CUDA_QSA3=0` is the kill switch.
+* **I3 (IQ/Q2_0 family)** — exact gfx11 routed-expert INT8-WMMA kernels for
+  `IQ3_S`/`IQ3_XXS`/`Q2_0`/`IQ2_S`/`IQ2_XS`/`IQ2_XXS` (`mmb.cu` routed harness, WTYPE 3..8) plus the required
+  pool-LIFO hoist in `ggml_cuda_mul_mat_id_mmb_glu` → **block `0016`** (last-touch fold); per-type default-ON
+  kill switches `GGML_CUDA_MMB_ROUTED_{IQ3S,IQ3XXS,Q20,IQ2S,IQ2XS,IQ2XXS}` (`DIAGNOSTIC.md` §10.12,
+  `ENVIRONMENT.md` §10.11), numeric rows `r692-routed-iq-gfx11` / `r692-routed-q20-rdna35` (`exact`).
+  Validated on gfx1100 and gfx1151 (KLD 0.000000/100 % vs stock MMQ, text identical, op matrix, batched-bench):
+  Qwen4 GSQ prefill +2.7..+4.8 %, Flash-Next pp4096 **+15.4..+16.3 %**.
+
+Release `v20-96585a55b-r692`: base `96585a55b`, tree `527906a1f3115d23c46d4bb12416fec5a020eabd`, derived tip
+`e0e7ee1df`, 20 official + `0300` = 21 default blocks, 0 optional; no block added, renumbered or retired and no
+`TODO` handle taken.  **The campaign remains open**: I2, I4, I5, I6, I7, I8, I9 and the I3 residuals (routed
+`Q4_K`/`Q5_K`/`Q6_K` for Qwen4 UD-Q4_K quants, `IQ1_M`, the gfx1100 Flash-Next arm) are still ahead — see
+[`ITEMS.md`](ITEMS.md) for the remaining register and [`HANDOVER.md`](HANDOVER.md) for the fresh-session prompt.
+Experimental/refuted artifacts stay backed up in [`patches/`](patches/README.md).
 
 ## Why this exists
 
@@ -139,17 +152,14 @@ Further investigations (all 2026-12-29, r690 build `62296b893`):
   naming the maintainer's 2026-12-29 default-on decision (the point is over absolute limits, §46 control
   `0.015607 / 94.449 %`); the general QSA3 fidelity/numeric policy is to be revisited later.
 
-**Folded local delivery candidate (NOT published):** the source diff
+**Folded into block `0012`, SHIPPED in `v20-96585a55b-r692`:** the source diff
 [`patches/2026-12-29-qsa3-rdna3-default.diff`](patches/2026-12-29-qsa3-rdna3-default.diff) was corrected and
-folded into block `0012` via `scripts/fold-into-blocks.py` on top of the published r691 release
-(`1359f80812c4031c73dd35a1143ca085b7c787fe`, tip `e1581863d`), preserving r691's seqpar blocks `0016`/`0019`.
-The local candidate tree is `78a5a0f94daa4931600115e300bbd6ac5aed4fea` (derived tip `36f57a32e`, draft revision
-`v20-96585a55b-r692`), on local branch `rdna4-to-rdna3` only.  **Do not publish/tag/push/fork-refresh/container
-without the maintainer's explicit approval.**  Candidate snapshots are backed up here as
-`patches/2026-12-29-qsa3-rdna3-default-folded.diff`,
-`patches/2026-12-29-qsa3-rdna3-folded-block-0012.patch` and
-`patches/2026-12-29-qsa3-rdna3-folded-release.json` (the `r691-*` result logs record the QSA3 tests on the
-r690+QSA3 candidate; re-run after a fresh build of the r691-based candidate).
+folded with `scripts/fold-into-blocks.py` onto the r691 release tree
+(`1359f80812c4031c73dd35a1143ca085b7c787fe`, tip `e1581863d`) at existing block `0012`, preserving r691's
+seqpar blocks `0016`/`0019`; the I3 fold was then layered on block `0016`, yielding the r692 release tree
+`527906a1f3115d23c46d4bb12416fec5a020eabd` (derived tip `e0e7ee1df`).  Records: `patches/README.md`
+261229.019/.021, `DIAGNOSTIC.md` §8, `ENVIRONMENT.md` §8, `scripts/numeric-defaults.tsv` `r692-qsa3-rdna3`,
+`INVARIANTS.md` r692, `WORKLOG.md` 261229.019/.021.
 
 ### S2 — one-line Q8_0-key WMMA4 lightning-indexer port on gfx11 is flat on Qwen4 (not promoted)
 
@@ -201,14 +211,58 @@ The GQA-12 / 512-expert qwen4exp pack is the natural second target for both the 
 * QSA indexer keys are q8_0 at `--cache-type-k q8_0`; the Q8_0-key WMMA4 indexer branch is RDNA4-only
   (`lightning-indexer.cu:1231`) and the `qsa_dense_decode_until` RDNA3_0 policy is "dense always" (`I2`).
 
+### S5 — I3 pilot: exact routed-expert IQ/Q2_0 INT8-WMMA kernels on gfx11 (validated, experimental patch)
+
+The gfx11 routed exact INT8-WMMA harness (`mmb.cu` `mmb_routed_exact_gemm_kernel` / `mmb_routed_exact_glu_kernel`,
+today `IQ4_NL`/`IQ4_XS`/`MXFP4`) gains `IQ3_S` (WTYPE 3), `IQ3_XXS` (4), `Q2_0` (5), `IQ2_S` (6), `IQ2_XS` (7)
+and `IQ2_XXS` (8), each with a default-ON kill switch (`GGML_CUDA_MMB_ROUTED_{IQ3S,IQ3XXS,Q20,IQ2S,IQ2XS,IQ2XXS}=0`
+restores stock MMQ).  The IQ2_S/IQ2_XS loaders reproduce stock MMQ's re-quantised `{8,25,43}->{16,50,86}` /
+rounded-min-half LUT and its shared `d*smax/16` per-32 scale; IQ3_XXS/IQ2_XXS cache their grids in LDS.  The
+diff also carries a **pool LIFO fix** in `ggml_cuda_mul_mat_id_mmb_glu`: `mmb_q80_i8_activation` is hoisted before
+the plain pool temporaries (it may push a long-lived activation cache block; Flash-Next's routed GLU was the
+first reader of its gate/up input and hit the VMM pool's OUT OF ORDER assert on gfx1151).
+
+Coverage: Qwen4 GSQ (all routed IQ3_S/IQ3_XXS/IQ2_* except one IQ1_M + one Q4_K layer), NemoChonk GSQ (all
+routed tensors), Flash-Next (all 48 gate/up + all 48 down: Q2_0 x30 + IQ4_NL x18).  **Still stock MMQ: routed
+Q4_K/Q5_K/Q6_K** (Qwen4 UD-Q4_K_S/M/XL) — needs a routed DS4/k-quant kernel.
+
+Oracles: `test-backend-ops -o MUL_MAT_ID` with `GGML_CUDA_MMB_MIN_T=1` on gfx1100 and gfx1151 — iq3_s 27/27,
+iq3_xxs 14/14, q2_0 79/79, iq2_s 14/14, iq2_xs 19/19, iq2_xxs 88/88 (new kernels fire in the census; older
+types still 22/42/134); greedy text identical on/off for Qwen4 GSQ (`01bd36d716b0`), Flash-Next
+(`7a8734a9f1a6`) and NemoChonk GSQ (`03538c6bf922`); prefill-logit KLD vs all-six-off: Qwen4 gfx1100
+`-0.000010 / 100.000 %` (base PPL 5.8642), Flash-Next gfx1151 `-0.000000 / 100.000 %` (base PPL 3.5218);
+`llama-batched-bench` Qwen4 S_PP +1.6..+3.9 % with S_TG unchanged; `check-shlib-symbols.sh` clean; no GPU faults.
+
+Performance (`-ctk/-ctv q8_0`, `ROCBLAS_USE_HIPBLASLT=0`, interleaved `-r 1` rounds):
+
+| model (box) | test | stock MMQ | routed exact IQ | delta |
+|---|---|---:|---:|---:|
+| Qwen4 GSQ (fingon gfx1100, ub512) | pp512 | 2812 / 2908 | 2948 / 3003 | +3.3..+4.8 % |
+| | pp4096 | 3619 / 3666 | 3717 / 3823 | +2.7..+4.3 % |
+| | pp16384 | 3687 / 3695 | 3816 / 3826 | +3.5 % |
+| | pp32768 | 3616 / 3622 | 3747 / 3737 | +3.2..+3.6 % |
+| | tg128 | 146.28 | 146.22 | flat (prefill-only) |
+| Flash-Next GSQ (halo gfx1151, ub2048) | pp4096 | 795.33 / 789.88 | 918.12 / 918.79 | **+15.4..+16.3 %** |
+| NemoChonk GSQ (fingon, host experts) | pp512 | 808 / 823 | 805 / 795 | flat/host-I/O bound, not a kernel verdict |
+
+Patch source diff kept as a campaign backup:
+[`patches/2026-12-29-routed-exact-iq-gfx11.diff`](patches/2026-12-29-routed-exact-iq-gfx11.diff)
+(sha256 `9ce8322f60afe8036133b3c9dd61bc318680c5a4bc6d9f5157e20f578230adcd`, `mmb.cu` only, applies to r690 and
+the r692-I1 candidate tree).  Full record: [`results/r692-routed-exact-iq-gfx11.md`](results/r692-routed-exact-iq-gfx11.md).
+**Folded into block `0016` and SHIPPED in `v20-96585a55b-r692`** (last-touch fold via
+`scripts/fold-into-blocks.py`; the release patch `patches/0016-*.patch` is the source of truth).  Promotion
+records: `DIAGNOSTIC.md` §10.12, `ENVIRONMENT.md` §10.11, `scripts/numeric-defaults.tsv` rows
+`r692-routed-iq-gfx11` / `r692-routed-q20-rdna35`, `patches/README.md` 261229.021, `INVARIANTS.md` r692,
+`WORKLOG.md` 261229.021.  Remaining I3 work: routed `Q4_K`/`Q5_K`/`Q6_K` (Qwen4 UD-Q4_K_S/M/XL), `IQ1_M`.
+
 ## Backlog (full register in [`ITEMS.md`](ITEMS.md))
 
 | id | item | models | status |
 |---|---|---|---|
 | `I0` | baseline/census harness for the model packs on both RDNA3 boxes | all | seed baselines done for Qwen4, NemoChonk (2 packs), Glimmer; Flash-Next on halo only (gfx1100 arm owed) |
-| `I1` | **QSA3 default ON for RDNA3_0** (`fattn-qsa3.cu:801`) | Qwen4 all quants, Flash-Next (GQA-12) | **folded into block `0012` on local branch `rdna4-to-rdna3` (candidate `r692`, based on published r691; NOT published)**; gates/op-matrix/multiseq PASS; 2-device gfx1100 + gfx1100 Flash-Next arms owed |
+| `I1` | **QSA3 default ON for RDNA3_0** (`fattn-qsa3.cu:801`) | Qwen4 all quants, Flash-Next (GQA-12) | **SHIPPED in `v20-96585a55b-r692` (block `0012`)**; gates/op-matrix/multiseq PASS; residual: 2-device gfx1100 d64K + gfx1100 Flash-Next arms owed |
 | `I2` | Qwen4/Flash-Next QSA/indexer parity: decode crossover, fused-indexer policy, Q8_0-key WMMA4 (Qwen4 flat; Flash-Next/NemoChonk owed), `indexer_relu_sum` fusion (`indexer-score.cu:884`, RDNA3_5 only) | Qwen4, Flash-Next | open (Q8 pilot refuted on Qwen4) |
-| `I3` | **exact routed-expert INT8-WMMA IQ / Q2_0 / k-quant kernels for gfx11** (`mmq-moe-kq-f16.cu`, `mmq-moe-kq.cu`) | all MoE packs (Flash-Next Q2_0/IQ*, Qwen4 GSQ/Q4_K_XL, NemoChonk GSQ) | **highest-value open port**; coverage table in `ITEMS.md` |
+| `I3` | **exact routed-expert INT8-WMMA IQ / Q2_0 / k-quant kernels for gfx11** (`mmq-moe-kq-f16.cu`, `mmq-moe-kq.cu`) | all MoE packs (Flash-Next Q2_0/IQ*, Qwen4 GSQ/Q4_K_XL, NemoChonk GSQ) | **IQ/Q2_0 family SHIPPED in `v20-96585a55b-r692` (block `0016`, S5)**; **remaining: routed `Q4_K`/`Q5_K`/`Q6_K` on gfx11 (Qwen4 UD-Q4_K_S/M/XL), `IQ1_M`, gfx1100 Flash-Next arm** |
 | `I4` | NemoChonk/Qwen4/Flash-Next RDNA4-only exact fusions → RDNA3 (GDN front/tail/conv+front/store, FFN-act q8_1/xsplit/up-act, HC read/write norm, mmvq decode folds, router+shexp co-launch, MMB MXFP4 tail tiling) | both families + Flash-Next (BF16 HC) | inventory done; per-group A/B owed; includes `RDNA3_0 \|\| RDNA4` gates that exclude gfx1151 |
 | `I5` | NemoChonk sparse attention + indexer RDNA4 gates (direct sparse prefill, head-256 sparse WMMA, Q8_0 sparse tile decode, derived kq mask + dense-parts indexer, Q8 indexer WMMA) | NemoChonk + shared indexer paths | inventory done |
 | `I6` | MoE plumbing on gfx1100/gfx1151: routed-compact MMQ (`mmq.cuh:967`), 512-expert id helper (`mmid.cu:489`), 512-expert/BF16-router topk-moe verify (`topk-moe.cu:307`), router+shexp co-launch (`try-fuse.cu:6578`) | NemoChonk, Flash-Next, Qwen4 routed | open; Flash-Next BF16 router exposes a gfx1151 gap too |
