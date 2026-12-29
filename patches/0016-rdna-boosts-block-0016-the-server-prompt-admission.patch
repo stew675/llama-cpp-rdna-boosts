@@ -1,4 +1,4 @@
-From 184e9c1d304993b5e1c176347285b3e9b2dbe092 Mon Sep 17 00:00:00 2001
+From 59b5d7f08f3f9b2bf8129037706bafb4cfd265bd Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:55 -0600
 Subject: [PATCH 16/20] rdna-boosts: block 0016: the server: prompt admission,
@@ -275,7 +275,7 @@ again; an older conversation is evicted instead.  `tools/server/tests/unit/test_
  ggml/include/ggml-cuda.h                      |    1 +
  ggml/src/ggml-alloc.c                         |    1 +
  ggml/src/ggml-backend-meta.cpp                |  718 +-
- ggml/src/ggml-cuda/allreduce-hip.cu           | 1044 +++
+ ggml/src/ggml-cuda/allreduce-hip.cu           | 1119 +++
  ggml/src/ggml-cuda/allreduce-module.h         |   82 +
  ggml/src/ggml-cuda/allreduce-q8.cuh           |  124 +
  ggml/src/ggml-cuda/allreduce.cuh              |  245 +
@@ -332,7 +332,7 @@ again; an older conversation is evicted instead.  `tools/server/tests/unit/test_
  tools/server/server-slot-sched.h              |   61 +
  tools/server/server-task.h                    |    9 +-
  .../tests/unit/test_kv_keep_only_active.py    |  131 +-
- 63 files changed, 16413 insertions(+), 1200 deletions(-)
+ 63 files changed, 16488 insertions(+), 1200 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/allreduce-module.h
  create mode 100644 ggml/src/ggml-cuda/allreduce-q8.cuh
  create mode 100644 ggml/src/ggml-cuda/dflash-conv.cu
@@ -1677,7 +1677,7 @@ index 3d26be5e7..cb1f8f133 100644
  
  bool ggml_backend_is_meta(ggml_backend_t backend) {
 diff --git a/ggml/src/ggml-cuda/allreduce-hip.cu b/ggml/src/ggml-cuda/allreduce-hip.cu
-index 8efcc0ebc..f37733984 100644
+index 8efcc0ebc..30dffce3c 100644
 --- a/ggml/src/ggml-cuda/allreduce-hip.cu
 +++ b/ggml/src/ggml-cuda/allreduce-hip.cu
 @@ -2,6 +2,7 @@
@@ -1979,7 +1979,7 @@ index 8efcc0ebc..f37733984 100644
                  if (!compute_flag[i] && !use_bf16) {
                      CUDA_CHECK(hipMemsetAsync(data, 0, chunk_dst_bytes, stream));
                  }
-@@ -2356,4 +2467,937 @@ bool ggml_cuda_ar_allreduce_raw(
+@@ -2356,4 +2467,1012 @@ bool ggml_cuda_ar_allreduce_raw(
  // The single-exchange form's kernel.  `a` is this rank's staged partial, `b` the peer's, `o` this rank's output
  // (F32).  Not static-only: the delivery's sequence-parallel reduce-scatter and its per-rank `mixedce` exchange
  // keep the same rounding, and reach it through the launcher below rather than a cross-TU kernel launch.
@@ -2726,6 +2726,81 @@ index 8efcc0ebc..f37733984 100644
 +                                                (char *) dst[d] + (size_t) (off[p] + c0) * sizeof(float), w, s);
 +            }
 +            CUDA_CHECK(hipEventRecord(scratch->gdone[d], s));
++        }
++    }
++    return true;
++}
++
++// Direct-write token-axis ALL_GATHER (F32): each rank writes its slice into every peer's destination slice
++// directly, on the compute streams, with no receive scratch and no receiver copy.  `gfree[i]` is recorded on rank
++// i's stream when its destination is safe to overwrite; every sender waits it before writing into rank i's
++// destination.  `gready[i]` is recorded on rank i's stream when its writes are done; every receiver waits the
++// peers' `gready` before the destination is consumed.  Same bytes, same destination offsets as the buffer form.
++bool ggml_cuda_ar_ce_all_gather_direct_raw(
++        const int *                     devices,
++        const cudaStream_t *            streams,
++        int                             n_ranks,
++        void * const *                  src,
++        const int64_t *                 src_ne,
++        void * const *                  dst,
++        const int64_t *                 off,
++        int64_t                         ne,
++        ggml_type                       type,
++        cudaEvent_t *                   gfree,
++        cudaEvent_t *                   gready) {
++    if (devices == nullptr || streams == nullptr || src == nullptr || src_ne == nullptr || dst == nullptr ||
++            off == nullptr || gfree == nullptr || gready == nullptr || ne <= 0) {
++        return false;
++    }
++    const int n = n_ranks;
++    if (n < 2 || n > GGML_CUDA_MAX_DEVICES || ggml_blck_size(type) != 1) {
++        return false;
++    }
++    const size_t esz = ggml_type_size(type);
++    for (int i = 0; i < n; ++i) {
++        GGML_ASSERT(src[i] != nullptr && dst[i] != nullptr && streams[i] != nullptr &&
++                    gfree[i] != nullptr && gready[i] != nullptr);
++        GGML_ASSERT(off[i] >= 0 && off[i] + src_ne[i] <= ne);
++    }
++    // phase 0: publish each rank's destination as free to overwrite (ordered after its producer/consumer work)
++    for (int i = 0; i < n; ++i) {
++        ggml_cuda_set_device(devices[i]);
++        CUDA_CHECK(hipEventRecord(gfree[i], streams[i]));
++    }
++    // phase 1: each rank writes its own slice to its own destination and to every peer's destination
++    for (int i = 0; i < n; ++i) {
++        ggml_cuda_set_device(devices[i]);
++        cudaStream_t s = streams[i];
++        if (src_ne[i] <= 0) {
++            CUDA_CHECK(hipEventRecord(gready[i], s));
++            continue;
++        }
++        for (int p = 0; p < n; ++p) {
++            if (p != i) {
++                CUDA_CHECK(hipStreamWaitEvent(s, gfree[p], 0));
++            }
++        }
++        CUDA_CHECK(hipMemcpyAsync((char *) dst[i] + (size_t) off[i] * esz, src[i],
++                                  (size_t) src_ne[i] * esz, hipMemcpyDeviceToDevice, s));
++        for (int p = 0; p < n; ++p) {
++            if (p == i) {
++                continue;
++            }
++            CUDA_CHECK(hipMemcpyPeerAsync((char *) dst[p] + (size_t) off[i] * esz,
++                                          ggml_cuda_get_physical_device(devices[p]),
++                                          src[i], ggml_cuda_get_physical_device(devices[i]),
++                                          (size_t) src_ne[i] * esz, s));
++        }
++        CUDA_CHECK(hipEventRecord(gready[i], s));
++    }
++    // phase 2: each destination waits for every peer's writes (its own slice copy is already ordered on its stream)
++    for (int d = 0; d < n; ++d) {
++        ggml_cuda_set_device(devices[d]);
++        cudaStream_t s = streams[d];
++        for (int p = 0; p < n; ++p) {
++            if (p != d) {
++                CUDA_CHECK(hipStreamWaitEvent(s, gready[p], 0));
++            }
 +        }
 +    }
 +    return true;

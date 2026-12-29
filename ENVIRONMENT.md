@@ -1095,7 +1095,10 @@ decode or a verify batch** (those graphs are below `MIN` and say so once).  Gate
 all-gathers are bit-identical to `LLAMA_SEQPAR=0` (mean KLD 0.000000 / same-top-p 99.990-100.000 % across the
 2/3-device Flash-Next ub512..4096 and Qwen4-35B-A3B UD-Q4_K_XL/UD-IQ4_XS/Q8_0 matrix; greedy text identical) and
 the seqpar speed-up is kept (+8.8-9.0 % over OFF at p8192/p31500 on 2 devices, +4.3-5.4 % on 3).  The old lossy
-BF16 wire is an opt-in A/B arm only (`LLAMA_SEQPAR_GATHER_BF16=1`, `DIAGNOSTIC.md` §21).  Token-split local
+BF16 wire is an opt-in A/B arm only (`LLAMA_SEQPAR_GATHER_BF16=1`, `DIAGNOSTIC.md` §21).  Since r691 the 2-rank
+exact F32 gather is the direct-write path (no receive-scratch hop) and the 3+-rank exact F32 gather uses a
+single-round scratch when the slice fits 64 MiB; both are default ON exact code with kill switches
+(`GGML_SEQPAR_GATHER_DIRECT=0`, `GGML_SEQPAR_GATHER_FULL_SCRATCH=0`, `DIAGNOSTIC.md` §21).  Token-split local
 GEMMs dispatch their MMB token-count floors on the full batch token count (`ggml_mul_mat_set_full_tokens`,
 blocks `0000`/`0006`/`0012`) so a Qwen4 shared-expert gate takes the same arithmetic as the OFF graph.
 

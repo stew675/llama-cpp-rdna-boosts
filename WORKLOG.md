@@ -15,10 +15,59 @@ index below.  That is the whole roll-over: one move, one row.
 
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
+## 261229.017 (r691) -- `seqpar-gather-overlap` promoted into blocks `0016`+`0019` (exact 2-rank direct-write F32 gather + single-round scratch for 3+ ranks), campaign archived to `archive/work/seqpar-gather-overlap/`; release `v20-96585a55b-r691` prepared
+
+**Promoted (bit-identical, no new block).**  The maintainer's go-ahead promoted the r691 WIP result from
+`archive/work/seqpar-gather-overlap/` (WORKLOG 261229.016).  Folded with `scripts/fold-into-blocks.py` by last-touch
+ownership: `ggml/src/ggml-cuda/allreduce-hip.cu` -> block `0016` (`ggml_cuda_ar_ce_all_gather_direct_raw`),
+`ggml/src/ggml-cuda/ggml-cuda.cu` -> block `0019` (2-rank direct-write caller + full-slice gather scratch).
+No block added, renumbered or retired; block `0012` remains the seqpar graph/layer owner in `qwen4exp.cpp`.
+
+* **2-rank direct-write F32 gather** (`GGML_SEQPAR_GATHER_DIRECT=0` kill, default ON, homogeneous `n == 2` F32
+  only): each rank writes its slice into its own and the peer's destination slice on the compute streams
+  (`gfree`/`gready` events), removing the receive-scratch hop and local scratch->dst copy.  The 3-rank direct
+  path is deliberately not reachable: it regressed ~12 % and produced an SDMA1 permission page fault in testing
+  (journal 10:39:48, `gpucore.3276423.gpu`).  The `-lv 4` line `sequence-parallel all_gather: direct-write F32
+  gather (2 ranks, no receive scratch hop)` is the census and `scripts/gate-seqpar.sh` arm 4 now requires it.
+* **Single-round gather scratch** (`GGML_SEQPAR_GATHER_FULL_SCRATCH=0` kill, default ON; grows to the whole
+  slice when `(n-1) * slice * 4 <= 64 MiB`): 3 devices at ub4096 24 -> 28 MiB, one round instead of two; a
+  refused grow (budget/allocation) falls back to the chunked path.
+* **Comm-stream overlap (candidates 1/2) refuted and removed**: a meta prefix split + per-rank comm stream was
+  prototyped; a prefix must stop at a gather src/dst buffer alias (graph allocator recycles a dead gather
+  source), and the per-gather cross-stream event handoff costs ~4 % of prefill against <1 % hideable
+  shared-expert compute (net -2.5 to -3.5 %).  Details in the archived README.
+
+**Measured (local 3x R9700 gfx1201, ROCm 10.2.0, `ROCBLAS_USE_HIPBLASLT=0`, `MOE_EXPERT_HEATMAP=load`;
+Flash-Next GSQ-IQ3_XXS, `-sm tensor -ncmoe 47 -ot per_layer_token_embd.*=CPU`, interleaved).**  Buffered ->
+default: p8192 2-dev 2546.85/2575.25/2605.47 -> 2573.94/2601.53/2630.74 t/s (**+1.0 %**); p31500 2-dev 2605.87
+-> 2622.99 (**+0.7 %**); p8192 3-dev 2729.00/2737.42 -> 2755.77/2761.63 (**+0.9 %**); p31500 3-dev 2705.09 ->
+2718.34 (**+0.5 %**); Qwen4-35B-A3B UD-Q4_K_XL 2-dev p8192 (`-b/-ub 2048`) 4918.47/5183.03 -> 5060.33/5271.16
+(+2.9 % / +1.7 %); Flash-Next 2-dev `tg128` 66.74 -> 66.94 (flat).
+
+**Validation (tree `1359f80812c4031c73dd35a1143ca085b7c787fe`, derived tip `e1581863d`, release
+`v20-96585a55b-r691`).**  `scripts/validate-set.sh` PASS (strict 21/21 fresh-tarball apply, tree match,
+whitespace OK, closure 17 within ratchet 32, block syntax 73 within 76, rung 0 unexplained / 0 moved / 2 new
+env, hub churn 0, credit 67 handles / 266 rows / 0 debt, numeric register 86 rows); `check-shlib-symbols.sh`
+16/16; `check-gen-docs.sh` OK; `gate-seqpar.sh` PASS (ON default exact F32 -0.000000 / 99.990 % vs OFF base,
+OFF identity -0.000000 / 99.990 %, BF16 wire == round control 0.012590 / 96.637 %, ON text == OFF
+`c2179b4c31a2`, direct-write census present, inertness/floor/relaxed-tensor PASS, GPU faults clean); canonical
+`gate-prefill-logits.sh` **0.000000 / 100.000 %**; greedy text identical OFF/`DIRECT=0`/default on
+Qwen4-35B-A3B and Flash-Next at 2 and 3 devices; kernel journal clean since 11:00.  Whole-set `all` build rc 0
+locally; **cross-arch gfx1100/gfx1151 builds/coherence were not run (local-only session) and remain owed before
+a tag**.  No tag, push, fork refresh or container publish was performed.  Docs: `DIAGNOSTIC.md`/`ENVIRONMENT.md`
+§21, `patches/README.md` 261229.017, `INVARIANTS.md` r691, `MANIFESTS.md` gate 12 + amendment row,
+`scripts/numeric-defaults.tsv` r691 row, `GREEDY-PURITY.md` §92; `scripts/gate-seqpar.sh` arm 4 now requires
+the direct-write census line.
+
+**Archive/move.**  `wip/seqpar-gather-overlap/` moved whole to
+[`archive/work/seqpar-gather-overlap/`](archive/work/seqpar-gather-overlap/RESOLUTION.md) (no stub, with
+`RESOLUTION.md`, updated README and gate log, and the pre-promotion patch snapshot); `wip/CAMPAIGNS.md` row
+replaced by the archived banner; all live references updated to the archive path.
+
 ## 261229.016 (r690, wip) -- `seqpar-gather-overlap`: comm-stream overlap refuted; exact direct-write F32 gather (2-rank) and single-round gather scratch (3+ rank) validated in WIP patch; nothing in delivery `patches/`
 
 **Campaign only — no delivery patch, `release.json`, block or TODO change.**  Work in
-[`wip/seqpar-gather-overlap/`](wip/seqpar-gather-overlap/README.md) with the WIP patch
+[`archive/work/seqpar-gather-overlap/`](archive/work/seqpar-gather-overlap/README.md) with the WIP patch
 `patches/2026-12-29-seqpar-gather-direct.patch` (2 files: `allreduce-hip.cu`, `ggml-cuda.cu`) and the gate log
 `gate-seqpar-2026-12-29.log`; the local `~/llama.cpp` working tree (rdna-boosts @ r690, `62296b893`) carries the
 patch and `build-rocm` is built from it.

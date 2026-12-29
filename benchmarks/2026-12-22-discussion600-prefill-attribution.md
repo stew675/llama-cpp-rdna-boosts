@@ -123,7 +123,7 @@ Qwen4-35B-A3B Q4_K_S, `-sm layer`, q8_0 KV, pp2048 ub2048: r513 build 4414.21 t/
    the local homogeneous pair in this point (and is unavailable on the reporter's mixed split), so it is not part
    of the r593 attribution.
 4. **Exact-path recovery status.**  The only open exact-default recovery campaign remains
-   `wip/seqpar-gather-overlap/` (the ~4 % F32 seqpar gather link gap, A5).  A4's exact routed k-quant path is
+   `archive/work/seqpar-gather-overlap/` (the ~4 % F32 seqpar gather link gap, A5).  A4's exact routed k-quant path is
    already +10.6 % / +9.6 % over stock routed MMQ and its residual 3.5-3.8 % below the old f16 arm is the recorded
    exactness cost; A6's -18.4 % pinned BF16 dense arm is at the measured scalar FMA ceiling with no exact WMMA
    option (near-exact arms failed ~0.013 KLD and were removed); A1/A2/A3 exact costs are ~1-4 % or within noise

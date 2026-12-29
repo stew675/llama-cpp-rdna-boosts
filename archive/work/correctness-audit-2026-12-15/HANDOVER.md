@@ -405,7 +405,7 @@ UD-Q4_K_XL ub512/1024/2048, UD-IQ4_XS, Q8_0 3 dev), greedy text OFF = default F3
 `f6dca7b22ebd` Qwen4), BF16 opt-in `80e0fa129344`.  Per-site BF16 explored and declined (attention 0.012924, FFN
 0.012326, both 0.012732 KLD).  Performance: F32 default +8.8-9.0 % over OFF on 2 devices (auto/ce) and +4.3-5.4 %
 on 3, 4.1-4.8 % (2 dev) / 7.1-7.3 % (3 dev) below BF16; batched `-npl 1,4,8` prefill +5.4/11.0/11.4 %, decode
-flat.  The remaining ~4 % link gap is the new wip-only campaign `wip/seqpar-gather-overlap/` (overlap; structural
+flat.  The remaining ~4 % link gap is the new wip-only campaign `archive/work/seqpar-gather-overlap/` (overlap; structural
 byte ideas included; PEER trade declined per r165; no xGMI/NVLink).
 
 **Gates run on the final tree.** `scripts/gate-seqpar.sh` re-cut PASS (`A5-final-261219.log`),

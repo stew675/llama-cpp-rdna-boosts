@@ -53,6 +53,38 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261229.017 amendment (r691, `archive/work/seqpar-gather-overlap/` promotion): exact 2-rank direct-write F32 seqpar gather + single-round gather scratch (3+ ranks) (`0016` + `0019`)
+
+**What it carries.**  Two bit-identical mechanisms in the sequence-parallel token-axis F32 gather:
+* **2-rank direct-write gather** (`ggml/src/ggml-cuda/allreduce-hip.cu` `ggml_cuda_ar_ce_all_gather_direct_raw`
+  + `ggml/src/ggml-cuda/ggml-cuda.cu` caller): each rank writes its slice into its own and the peer's
+  destination slice on the compute streams (`gfree` / `gready` events), removing the receive-scratch hop and the
+  local scratch->dst copy.  Default ON for `n == 2` homogeneous F32 only (`GGML_SEQPAR_GATHER_DIRECT=0`
+  restores the buffered path); 3+ ranks and the opt-in BF16 wire keep the buffered path (a 3-rank direct trial
+  regressed ~12 % and faulted SDMA).  A one-line `-lv 4` census (`sequence-parallel all_gather: direct-write
+  F32 gather (2 ranks, ...)`) proves the arm ran and `scripts/gate-seqpar.sh` arm 4 now requires it.
+* **Single-round gather scratch** (`ggml-cuda.cu`): default ON (`GGML_SEQPAR_GATHER_FULL_SCRATCH=0` restores the
+  old 24 MiB cap) grows the receive region to the whole slice when `(n-1) * slice * 4 <= 64 MiB` (3 devices at
+  ub4096: 24 -> 28 MiB), one round instead of two; a refused grow falls back to the chunked path.
+
+**Placement.**  `scripts/fold-into-blocks.py` last-touch fold: `allreduce-hip.cu` -> block `0016` (its last old
+touching block) and `ggml-cuda.cu` -> block `0019` (its last old touching block); no block added, renumbered or
+retired.  Block `0012` remains the seqpar graph/layer owner in `qwen4exp.cpp`; the comm lines live in the later
+blocks that already own those files.  Closure 17, block syntax 73 (both unchanged).
+
+**Evidence.**  Flash-Next GSQ-IQ3_XXS, local 3x R9700 gfx1201, ROCm 10.2.0, `ROCBLAS_USE_HIPBLASLT=0`,
+`MOE_EXPERT_HEATMAP=load`, `-sm tensor -ncmoe 47 -ot per_layer_token_embd.*=CPU`, interleaved:
+buffered -> default p8192 2dev 2546.85/2575.25/2605.47 -> 2573.94/2601.53/2630.74 t/s (+1.0 %), p31500 2dev
+2605.87 -> 2622.99 (+0.7 %); p8192 3dev 2729.00/2737.42 -> 2755.77/2761.63 (+0.9 %), p31500 3dev 2705.09 ->
+2718.34 (+0.5 %); Qwen4-35B-A3B UD-Q4_K_XL 2dev p8192 4918.47/5183.03 -> 5060.33/5271.16 (+2.9 % / +1.7 %);
+Flash-Next 2dev `tg128` 66.74 -> 66.94 (flat).  `gate-seqpar.sh` PASS (default exact F32 -0.000000 / 99.990 %
+vs OFF base, BF16 wire == round control 0.012590 / 96.637 %, text `c2179b4c31a2` identical, direct-write census
+present, GPU faults clean); greedy text identical OFF/`DIRECT=0`/default on Qwen4-35B-A3B and Flash-Next at 2
+and 3 devices; the comm-stream overlap prototype was refuted (~4 % cross-stream event handoff vs <1 % hideable
+shared-expert compute) and removed.  Records: `archive/work/seqpar-gather-overlap/RESOLUTION.md`,
+`WORKLOG.md` 261229.016/.017, `INVARIANTS.md` r691, `DIAGNOSTIC.md`/`ENVIRONMENT.md` §21,
+`scripts/numeric-defaults.tsv` r691 row, `MANIFESTS.md` gate 12.
+
 ### 261229.012 amendment (r690, `archive/work/glimmer-30b-rdna4-opt/` promotion): RDNA4 few-row WMMA Q4_K `2xint2` loader + `q8_1_cache` reuse, and `GGML_CUDA_MMQ_FEW_MULTI` extended to RDNA4 (`0016`)
 
 **What it carries.**  Two bit-identical candidates from the archived Glimmer campaign, folded into existing block
@@ -2183,7 +2215,7 @@ OFF graph.  The full-batch hint restores OFF's arithmetic without changing the l
 OFF path and `LLAMA_SEQPAR=0` are bit-identical to r568.  Per-site bf16 wire selection was measured and declined
 (attention-only 0.012924, FFN-only 0.012326, both 0.012732 KLD: every gathered `hc_mixed` also feeds a
 quantized-weight GEMM whose src1 quantization is not bf16-equivalent).  The remaining ~4 % wire cost is PCIe link
-bytes (campaign `wip/seqpar-gather-overlap/`).
+bytes (campaign `archive/work/seqpar-gather-overlap/`).
 
 **Verified (local r569 tree `416d7fddd6d26a52b2faab1138f8a5f9c68ac614`, derived tip `617e05cec`).**  Default F32
 wire vs the recorded pre-change `LLAMA_SEQPAR=0` bases: **0.000000 / 99.990-100.000 %** across the Flash-Next

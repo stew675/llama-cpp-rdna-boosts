@@ -40,7 +40,9 @@
 #                                  absolute limits by construction (that is the cost of the opt-in arm).
 #   4  ON text + census:        2 devices, greedy text == OFF_SHA (the exact F32 wire is bit-identical to the OFF
 #                               arm), and the `-lv 4` log must carry the engaged line, the *executed-form*
-#                               census, and (with `GGML_CUDA_ALLREDUCE=ce`) `reduce-scatter N by the comm backend`
+#                               census, the r691 direct-write F32 gather line (`GGML_SEQPAR_GATHER_DIRECT=0`
+#                               restores the buffered path), and (with `GGML_CUDA_ALLREDUCE=ce`)
+#                               `reduce-scatter N by the comm backend`
 #   5  inertness:               for every layout that must NOT split, the ON and OFF text must be identical
 #                               (`-sm layer` ON == `-sm layer` OFF; a ubatch below `LLAMA_SEQPAR_MIN` == OFF) --
 #                               a self-contained comparison, no recorded anchor -- and the `-lv 4` run of each must
@@ -285,6 +287,9 @@ grep -q "sequence parallelism engaged: T = $UB" "$TMP/on-lv4.log" \
     || bad "arm 4: no 'engaged' line at T=$UB"
 grep -q "sequence parallelism executed so far:" "$TMP/on-lv4.log" \
     || bad "arm 4: no executed-form census (the graph count is eligibility, not what ran)"
+# r691: the default exact F32 wire is the 2-rank direct-write gather (no receive scratch hop); prove it ran.
+grep -q "sequence-parallel all_gather: direct-write F32 gather" "$TMP/on-lv4.log" \
+    || bad "arm 4: the default exact F32 gather did not take the direct-write path"
 if [ "$CHAIN" = ce ]; then
     grep -qE "reduce-scatter [1-9][0-9]* by the comm backend" "$TMP/on-lv4.log" \
         || bad "arm 4: the ce chain must run the copy-engine reduce-scatter"
@@ -292,7 +297,7 @@ else
     grep -qE "sequence-parallel reduce-scatter not on the copy engine|reduce-scatter [1-9][0-9]* by the comm backend" \
         "$TMP/on-lv4.log" || bad "arm 4: no reduce-scatter form reported"
 fi
-grep -E "sequence parallelism engaged|executed so far|not on the copy engine|scratch now" "$TMP/on-lv4.log" |
+grep -E "sequence parallelism engaged|executed so far|not on the copy engine|scratch now|direct-write F32 gather" "$TMP/on-lv4.log" |
     sed 's/^[0-9:.]* //' | sort -u | sed 's/^/    /'
 
 # ---------------------------------------------------------------- arm 5: inertness

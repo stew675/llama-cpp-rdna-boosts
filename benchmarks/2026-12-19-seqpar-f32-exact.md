@@ -61,7 +61,7 @@ flat (F32 53.85 / 173.64 / 260.62 vs OFF 54.37 / 174.38 / 260.41).
 `hipMemcpyPeerAsync` microbenchmark on this box reads 14.03 GB/s one-way and 27.34 GB/s aggregate bidirectional,
 so the gather runs at the SDMA peer-copy ceiling.  F32 gather is ~8 % of prefill (BF16 ~4 %).  `GGML_CUDA_AR_CE_PEER=1`
 was sampled at +1.9 % (non-interleaved) but is not taken (r165 records the decode host-path cost; the campaign's
-exact route is compute/DMA overlap, `wip/seqpar-gather-overlap/`).
+exact route is compute/DMA overlap, `archive/work/seqpar-gather-overlap/`).
 
 ## 5. Gates
 

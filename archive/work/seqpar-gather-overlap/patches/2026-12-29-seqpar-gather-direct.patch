@@ -85,7 +85,7 @@ index f37733984..30dffce3c 100644
          const int *                     devices,
          const cudaStream_t *            streams,
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 09f0e9149..c382a2e87 100644
+index 09f0e9149..b22d30e89 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -7029,6 +7029,9 @@ struct ggml_backend_cuda_comm_context {
@@ -127,7 +127,7 @@ index 09f0e9149..c382a2e87 100644
  static bool ggml_backend_cuda_comm_all_gather_tensor(void * comm_ctx_v, struct ggml_tensor ** src,
                                                       struct ggml_tensor ** dst, const int64_t * off) {
      if (comm_ctx_v == nullptr) {
-@@ -9492,13 +9510,53 @@ static bool ggml_backend_cuda_comm_all_gather_tensor(void * comm_ctx_v, struct g
+@@ -9492,13 +9510,60 @@ static bool ggml_backend_cuda_comm_all_gather_tensor(void * comm_ctx_v, struct g
      {
          // never grow a scratch that already exists -- growth retires the old buffers until teardown (~72 MiB per
          // GPU at -ub 4096).  Chunk through what is there; only an empty scratch is created (up to 24 MiB).
@@ -140,9 +140,8 @@ index 09f0e9149..c382a2e87 100644
 -        if (!ggml_backend_cuda_comm_ce_reserve(comm_ctx, need, GGML_CUDA_CE_FOR_ALL_GATHER)) {
 +        const size_t base_need = comm_ctx->ce_bytes > 0 ? comm_ctx->ce_bytes : std::min(want, (size_t) 24 << 20);
 +        if (full_scratch && want > comm_ctx->ce_bytes && want <= (size_t) 64 << 20) {
-+            // WIP seqpar-gather-overlap: one round for the 3-device gather at ub4096 instead of two.
-+            // A failure (over the scratch budget / allocation failed) keeps the chunked path instead of
-+            // declining the gather.
++            // One round for the 3-device gather at ub4096 instead of two.  A failure (over the scratch
++            // budget / allocation failed) keeps the chunked path instead of declining the gather.
 +            (void) ggml_backend_cuda_comm_ce_reserve(comm_ctx, want, GGML_CUDA_CE_FOR_ALL_GATHER);
 +        }
 +        if (comm_ctx->ce_bytes < base_need) {
@@ -155,8 +154,8 @@ index 09f0e9149..c382a2e87 100644
          }
      }
      const int wire = ggml_get_op_params_i32(dst[0], 0);
-+    // WIP seqpar-gather-overlap item 3: direct-write F32 gather on the compute streams (no receive scratch
-+    // hop).  Exact same bytes and offsets; GGML_SEQPAR_GATHER_DIRECT=0 restores the buffered path.
++    // Exact direct-write F32 gather on the compute streams (2 ranks, no receive scratch hop): same bytes and
++    // offsets; GGML_SEQPAR_GATHER_DIRECT=0 restores the buffered path.
 +    static const bool gather_direct = [] {
 +        const char * e = getenv("GGML_SEQPAR_GATHER_DIRECT");
 +        return e == nullptr || atoi(e) != 0;
@@ -177,13 +176,21 @@ index 09f0e9149..c382a2e87 100644
 +            dsne [i] = ggml_nelements(src[i]);
 +            doffs[i] = off[i];
 +        }
-+        return ggml_cuda_ar_ce_all_gather_direct_raw(ddevs, dstrm, n, dsrcs, dsne, ddsts, doffs, ne, type,
++        const bool ok = ggml_cuda_ar_ce_all_gather_direct_raw(ddevs, dstrm, n, dsrcs, dsne, ddsts, doffs, ne, type,
 +                comm_ctx->ce_ev_gfree.data(), comm_ctx->ce_ev_gready.data());
++        if (ok) {
++            static const bool logged = [] {
++                GGML_LOG_INFO("sequence-parallel all_gather: direct-write F32 gather (2 ranks, no receive scratch hop)\n");
++                return true;
++            }();
++            (void) logged;
++        }
++        return ok;
 +    }
  
      void *       srcs[GGML_CUDA_MAX_DEVICES] = {};
      void *       dsts[GGML_CUDA_MAX_DEVICES] = {};
-@@ -9537,6 +9595,8 @@ static bool ggml_backend_cuda_comm_init_ce(ggml_backend_cuda_comm_context * ret)
+@@ -9537,6 +9602,8 @@ static bool ggml_backend_cuda_comm_init_ce(ggml_backend_cuda_comm_context * ret)
      ret->ce_ev_done.assign(nb, nullptr);
      ret->ce_ev_recv.assign(nb, nullptr);
      ret->ce_ev_out.assign(nb, nullptr);
@@ -192,7 +199,7 @@ index 09f0e9149..c382a2e87 100644
      for (size_t i = 0; i < nb; ++i) {
          ggml_cuda_set_device(ret->dev_ids[i]);
          // Peer access is OPT-IN (`GGML_CUDA_AR_CE_PEER=1`) since r165, and OFF is the measured default.
-@@ -9578,7 +9638,9 @@ static bool ggml_backend_cuda_comm_init_ce(ggml_backend_cuda_comm_context * ret)
+@@ -9578,7 +9645,9 @@ static bool ggml_backend_cuda_comm_init_ce(ggml_backend_cuda_comm_context * ret)
          if (cudaEventCreateWithFlags(&ret->ce_ev_send[i], cudaEventDisableTiming) != cudaSuccess ||
              cudaEventCreateWithFlags(&ret->ce_ev_done[i], cudaEventDisableTiming) != cudaSuccess ||
              cudaEventCreateWithFlags(&ret->ce_ev_recv[i], cudaEventDisableTiming) != cudaSuccess ||

@@ -70,7 +70,7 @@ only BF16 weights are hc/router/shared-gate, and the same gather feeds quantized
 GEMMs).  A per-site or per-model BF16 wire would only pay on a model whose consumers all convert src1 to bf16;
 no shipped qwen4exp quant file is one, so the exact F32 wire stays the only default.  (The other follow-up
 items: PEER/direct-copy trade declined because r165 records its decode host-submission cost; structural byte
-reduction and compute overlap are documented in the new campaign `wip/seqpar-gather-overlap/`; no xGMI/NVLink
+reduction and compute overlap are documented in the new campaign `archive/work/seqpar-gather-overlap/`; no xGMI/NVLink
 transport exists on these consumer cards.)
 
 ## Performance (final tree, interleaved rounds, never parallel; `llama-bench -n 0 -b 4096 -ub 4096 -r 2`)
@@ -89,7 +89,7 @@ F32 default is **+8.8-9.0 % over OFF** on 2 devices (auto and ce), **+4.3-5.4 %*
 2761.2**, BF16 627.9 / 2835.5 / 2893.0; decode t/s flat across arms (F32 53.85 / 173.64 / 260.62 vs OFF 54.37 /
 174.38 / 260.41).  The remaining ~4 % gap is link bytes (96 gathers/ubatch x `[2560,T]` F32; ~2.0 GiB/rank at
 ub4096; raw peer copy ~14 GB/s one-way / ~27 GB/s bidirectional on this box) — tracked for a compute-overlap
-campaign in `wip/seqpar-gather-overlap/`; exactness is not traded back for it.
+campaign in `archive/work/seqpar-gather-overlap/`; exactness is not traded back for it.
 
 ## Gates on the final tree (tree `416d7fddd6d26a52b2faab1138f8a5f9c68ac614`, derived tip `617e05cec`)
 
@@ -117,4 +117,4 @@ been made** — maintainer sign-off is required first (AGENTS.md).  Issue #558 s
 Records updated: `benchmarks/2026-12-19-seqpar-f32-exact.md`, `MANIFESTS.md` gate 12, `ENVIRONMENT.md` §21,
 `DIAGNOSTIC.md` §21, `GREEDY-PURITY.md` §92/§125, `INVARIANTS.md` r569, `patches/README.md` 261219.008,
 `TODO.md` #474, `README.md`, `WORKLOG.md` 261219.008, `wip/CAMPAIGNS.md`, campaign `README.md`/`HANDOVER.md`/
-`A5-CHECKPOINT.md`, `patches/` + `release.json` re-cut, `wip/seqpar-gather-overlap/README.md` (new campaign).
+`A5-CHECKPOINT.md`, `patches/` + `release.json` re-cut, `archive/work/seqpar-gather-overlap/README.md` (new campaign).

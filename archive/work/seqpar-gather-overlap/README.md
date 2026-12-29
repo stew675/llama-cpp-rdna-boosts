@@ -1,11 +1,12 @@
 # seqpar-gather-overlap — close the exact F32 gather wire's ~4 % link cost
 
-**Status: WIP validated-patch (2026-12-29): candidates 1/2 (comm-stream overlap) are REFUTED by measurement;
-candidate 3's direct-write F32 gather (2-rank) and the single-round gather scratch (3+ rank) are implemented,
-bit-identical and gated in `patches/2026-12-29-seqpar-gather-direct.patch`.  Nothing in `patches/` or
-`release.json` changed; promotion into block `0012` needs the maintainer's decision.**  The local
-`~/llama.cpp` working tree (rdna-boosts @ r690, `62296b893`) carries the patch applied and `build-rocm` is built
-from it.  TODO handle: none (a TODO row needs the maintainer's approval first).
+**Status: PROMOTED (r691, 2026-12-29) and ARCHIVED — candidates 1/2 (comm-stream overlap) are REFUTED by
+measurement; candidate 3's exact 2-rank direct-write F32 gather + single-round gather scratch (3+ ranks) are
+folded into existing blocks `0016` (`allreduce-hip.cu`) and `0019` (`ggml-cuda.cu`) by line ownership; release
+`v20-96585a55b-r691` is prepared at tree `1359f80812c4031c73dd35a1143ca085b7c787fe` / derived tip `e1581863d`.
+The promotion record is `RESOLUTION.md`; the pre-promotion WIP patch snapshot (kept for reference) is
+`patches/2026-12-29-seqpar-gather-direct.patch`.  No TODO handle was taken.  This directory is archive/reference
+only; nothing here is applied by the delivery.
 
 ## What this is
 
@@ -146,9 +147,10 @@ exposed to the same critical-path serialisation at half the bytes).
 
 ## Results (2026-12-29, r690 tree `62296b893`)
 
-**Deliverable:** `patches/2026-12-29-seqpar-gather-direct.patch` (2 files: `ggml/src/ggml-cuda/allreduce-hip.cu`,
-`ggml/src/ggml-cuda/ggml-cuda.cu`).  Both switches are default ON and exact/bit-identical; the patch changes no
-arithmetic and no delivery file.
+**Delivered in r691:** the change lives in blocks `0016` (`ggml/src/ggml-cuda/allreduce-hip.cu`) and `0019`
+(`ggml/src/ggml-cuda/ggml-cuda.cu`) via `scripts/fold-into-blocks.py`'s last-touch rule.  Both switches are
+default ON and exact/bit-identical; the change moves no arithmetic.  Pre-promotion snapshot:
+`patches/2026-12-29-seqpar-gather-direct.patch`.
 * `GGML_SEQPAR_GATHER_DIRECT=0` restores the buffered scratch gather.  Default ON for the **2-rank F32** token
   gather only: each rank writes its slice directly into its own and the peer's destination slice (`gfree` /
   `gready` events on the compute streams), removing the receive-scratch hop and the local scratch->dst copy.
