@@ -4,7 +4,7 @@ Thanks for merging #685 so quickly, and for the whole-ubatch rule from #538: it 
 
 **The change.** In that case the ubatches go to the prompts with the fewest tokens left, and a prompt that got nothing for 4 steps in a row goes first, so a long one keeps moving. These cases keep the current fair share: steps with room for every prompt, steps with less than one whole ubatch free (for example `-b` = `-ub` while another slot is writing), and steps where a request is paused because the KV cache was full. Non-recurrent models are not affected. `LLAMA_SERVER_PREFILL_SHORT_FIRST=0` turns it off.
 
-One commit, only `tools/server/server-context.cpp`, +55 lines. It applies to r692 (tree `527906a1f311`) and gives tree `15f0ea5a83da`. r693 has the same `server-context.cpp`, so the patch applies there too (tree `3d0f6b11ca6d`); the runs below are on r692.
+One commit, only `tools/server/server-context.cpp`, +55 lines. It applies to r692 (tree `527906a1f311`) and gives tree `5126fd33699f`. r693 has the same `server-context.cpp`, so the patch applies there too (tree `dafba2b961ce`); the runs below are on r692.
 
 **Time to first token.** Stock r692 against r692 + patch, 2x R9700, `-sm tensor`, ROCm 10.2, NemoChonk-Nano-95B-A7B UD-Q4_K_XL with the MTP head (n-max 3), q8_0 KV, `-c 262144 -np 4 -kvu -ub 2048`. One run each:
 
