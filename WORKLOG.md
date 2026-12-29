@@ -15,6 +15,39 @@ index below.  That is the whole roll-over: one move, one row.
 
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
+## 261229.018 (r691) -- release actions: `v20-96585a55b-r691` rebased onto `origin/main`, tagged/pushed, fork `rdna-boosts` refreshed and pushed; container publish owed
+
+**Rebase (tag conflict with another machine).**  Another machine's conflicting r691 attempt was backed out, but
+`origin/main` had advanced from `0b911a05` to `d713d393` (`wip/rdna4-to-rdna3` campaign scope, which used
+WORKLOG ids `261229.014/.015`).  Rebased our two commits (`wip: seqpar-gather-overlap ...` and the r691
+promotion) onto `d713d393`; origin's WORKLOG entries and campaign files preserved, our entries renumbered to
+`261229.016` (WIP record) and `261229.017` (promotion record), with every changed-doc reference updated
+(`patches/README.md` 261229.017, `MANIFESTS.md`, `RESOLUTION.md`, `scripts/numeric-defaults.tsv`,
+`wip/CAMPAIGNS.md`).  Patches, `rdna-boosts-all.patch` and `release.json` are byte-identical to the pre-rebase
+r691 prep (tree `1359f80812c4031c73dd35a1143ca085b7c787fe`, derived tip `e1581863d`); `scripts/validate-set.sh`
+PASS again on the rebased set.
+
+**Release state.**  Promotion commit `cbbc605af15980a45fd0c9dac7ef1ed32b5070d8` on `main` tagged annotated
+**`v20-96585a55b-r691`** (tag object `e9faeec796ee314e2fe5e9c08a1ab1048acff011`) and pushed to origin `main` +
+tag (`git ls-remote origin refs/heads/main refs/tags/v20-96585a55b-r691` -> `cbbc605af` / `e9faeec79`); this
+post-release record commit follows it on `main`.  `release.json` = `v20-96585a55b-r691` (base `96585a55b`,
+base_tree `df62369cce6e7bd3ca402a48988487746f25455c`, tree
+`1359f80812c4031c73dd35a1143ca085b7c787fe`, derived tip `e1581863d`, 20 official + `0300` = 21 default blocks,
+0 optional).
+
+**Personal fork.**  `scripts/fork-refresh.sh --build --gates --push --yes`: strict 21/21 apply at `96585a55b`;
+applied tree `1359f80812c4031c73dd35a1143ca085b7c787fe` == `release.json.tree`; applied tip `e1581863d` ==
+`release.json.tip`; force-with-lease push to `git@github.com:stew675/llama.cpp.git` `rdna-boosts`
+(`62296b893 -> e1581863d`, personal fork only); `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq
+.commit.sha` confirms `e1581863dec104988a7136b022bbefe6bc4135af`.  `--gates` PASS: `check-shlib-symbols.sh`
+16/16, coherence, canonical `gate-prefill-logits.sh` **0.000000 / 100.000 %**, journal clean.
+`~/llama.cpp` left on branch `rdna-boosts` at `e1581863d` (tree `1359f8081`), `build-rocm` built at that tree.
+
+**Containers.**  Off-host worker watcher (`scripts/container-watch.sh` on `radiance`) picks up the new tag;
+`scripts/build-containers.sh --verify-only` is owed once the worker reports the tag pushed.  No container
+build was run on the primary box.  Cross-arch gfx1100/gfx1151 builds/coherence were not run in this local-only
+session and remain owed before any follow-up release.
+
 ## 261229.017 (r691) -- `seqpar-gather-overlap` promoted into blocks `0016`+`0019` (exact 2-rank direct-write F32 gather + single-round scratch for 3+ ranks), campaign archived to `archive/work/seqpar-gather-overlap/`; release `v20-96585a55b-r691` prepared
 
 **Promoted (bit-identical, no new block).**  The maintainer's go-ahead promoted the r691 WIP result from
