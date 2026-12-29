@@ -1,0 +1,74 @@
+From 99035d2f8434840ab78d6f9bb708137bae27ca12 Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Mon, 28 Dec 2026 12:32:13 -0800
+Subject: [PATCH] kv-cache-iswa: one ubatch for non-causal sequences of equal
+ length
+
+With one KV stream per sequence, init_batch splits a non-causal batch with
+split_seq(), so the draft blocks of several server slots run as one drafter
+pass each. When all sequences hold the same number of tokens and the batch
+fits one ubatch, split_equal() keeps every sequence whole as well, and the
+blocks can share one pass. Every other batch is split as before.
+---
+ src/llama-batch.cpp         | 13 +++++++++++++
+ src/llama-batch.h           |  4 ++++
+ src/llama-kv-cache-iswa.cpp |  5 ++++-
+ 3 files changed, 21 insertions(+), 1 deletion(-)
+
+diff --git a/src/llama-batch.cpp b/src/llama-batch.cpp
+index f23de8109d..5d100e1b66 100644
+--- a/src/llama-batch.cpp
++++ b/src/llama-batch.cpp
+@@ -982,6 +982,19 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
+     return ubatch_add(idxs, n_seqs, true);
+ }
+ 
++bool llama_batch_allocr::seqs_equal(uint32_t n_ubatch) const {
++    if (seq_set_map.size() < 2 || get_n_tokens() > n_ubatch) {
++        return false;
++    }
++    const size_t n = seq_set_map.begin()->second.size();
++    for (const auto & [set, idxs] : seq_set_map) {
++        if (set.count() != 1 || idxs.size() != n) {
++            return false;
++        }
++    }
++    return true;
++}
++
+ llama_ubatch llama_batch_allocr::split_seq(uint32_t n_ubatch) {
+     // find the first unused token
+     uint32_t cur_idx = 0;
+diff --git a/src/llama-batch.h b/src/llama-batch.h
+index a9f6a37014..6bcb8e179b 100644
+--- a/src/llama-batch.h
++++ b/src/llama-batch.h
+@@ -237,6 +237,10 @@ public:
+     // TODO: extend to support multiple _full_ sequences in the ubatch
+     llama_ubatch split_seq(uint32_t n_ubatch);
+ 
++    // true if the batch holds several sequences with the same number of tokens each, no token belongs to more than one, and
++    // all of it fits one ubatch: split_equal() then keeps every sequence whole
++    bool seqs_equal(uint32_t n_ubatch) const;
++
+     // a helper method for creating a well-defined ubatch of tokens
+     // with_embd: mark the ubatch as an embedding batch (a non-null embd pointer), so a model whose graph
+     //   branches on the batch kind can measure its embedding branch with a reserve graph (DFlash, issue #239).
+diff --git a/src/llama-kv-cache-iswa.cpp b/src/llama-kv-cache-iswa.cpp
+index ac7d4009ed..f8c3bbd885 100644
+--- a/src/llama-kv-cache-iswa.cpp
++++ b/src/llama-kv-cache-iswa.cpp
+@@ -206,9 +206,12 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & ba
+     do {
+         balloc.split_reset();
+ 
++        // sequences of one length stay whole in an equal split too: the draft blocks of several slots take one pass
++        const bool by_seq = embd_all && (unified || !balloc.seqs_equal(n_ubatch));
++
+         std::vector<llama_ubatch> ubatches;
+         while (true) {
+-            auto ubatch = embd_all ? balloc.split_seq(n_ubatch) : balloc.split_equal(n_ubatch, !unified, 0);
++            auto ubatch = by_seq ? balloc.split_seq(n_ubatch) : balloc.split_equal(n_ubatch, !unified, 0);
+ 
+             if (ubatch.n_tokens == 0) {
+                 break;
