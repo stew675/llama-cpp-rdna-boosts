@@ -1,0 +1,239 @@
+# rdna4-to-rdna3 — item register
+
+Every item is a **measurement followed by a decision**: an oracle declared up front, a kill switch, and a
+recorded result (win or refutation).  Nothing here is in `patches/`; delivery block changes are a maintainer
+decision.  Line numbers refer to the r690 tree (`~/llama.cpp` at `62296b893`).
+
+## I0 — baselines and censuses on RDNA3
+
+**Done (seed):** baseline `llama-bench` for the three packs on `fingon` gfx1100 (`README.md` §Seed baseline;
+raw logs in `results/`).  **Open:** add `halo` gfx1151 baselines and a mechanism census (which routed/indexer/
+attention/fusion paths actually fire) for both boxes; write a small harness in `scripts/` once the arms settle.
+
+## I1 — QSA3 default ON for RDNA3_0 (VALIDATED — ready patch; delivery fold is first next-session action)
+
+* **RDNA4/RDNA3 state:** `fattn-qsa3.cu:783` accepts RDNA3_0/RDNA3_5/RDNA4; `:801` declines RDNA3_0 unless
+  `GGML_CUDA_QSA3=1`, on the strength of an older 2x RX 7900 XTX d64K measurement (`~13 %` slower than VEC).
+  RDNA3_5 and RDNA4 run it by default.  Qwen4's graph builds the packed F16 K/V only when
+  `qsa3_op_supported` returns true (`qwen4exp.cpp:3488-3500`).
+* **Validation (gfx1100, Qwen4 GSQ-RCO-IQ3_S, q8_0 KV, 2 interleaved passes):** `GGML_CUDA_QSA3=1` gives
+  pp4096 3453.2 -> 3681.0 (**+6.6 %**), pp16384 3378.0 -> 3713.0 (**+9.9 %**), pp32768 3326.9 -> 3624.2
+  (**+8.9 %**), pp65536 3226.3 -> 3483.4 (**+8.0 %**), pp512 and tg128 flat; greedy text on
+  `prompts/prose-rdna-boosts.txt` (`-n 16 --seed 42 --temp 0`, no `-lv`) is identical from both arms:
+  `90 chars sha=705847fd24a5`.  Logs: `results/qwen4-gsq-fingon-qsa3-64k.md`, `results/qwen4-gsq-fingon-text-*.log`.
+* **Prefill-logit family-switch PASS** (gfx1100, `--kv q8_0 --ctx 8192 --chunks 10`, pin
+  `ROCBLAS_USE_HIPBLASLT=0`, `--allow-control-pass`): candidate **0.013602 mean KLD / 94.786 % same-top-p**
+  vs same-kernel control (`GGML_CUDA_QSA3=0`, `-ub 256`) **0.015607 / 94.449 %** (base PPL 5.8650, control
+  5.8730) — candidate no worse on both metrics, same §46 calibration as the existing r456 QSA3 row.
+  Logs: `results/qwen4-gsq-fingon-qsa3-kld*.log`.
+* **Op matrix:** `test-backend-ops -o FLASH_ATTN_QSA` with `GGML_CUDA_QSA3=1` on gfx1100: **53/53 passed**
+  (packed + unpacked + mixed pair cases).
+* **GQA-12 check (gfx1151 `halo`, Qwen3.8 Flash-Next GSQ-IQ3_XXS):** QSA3 on (default) pp4096
+  791.1 / 794.6 t/s vs `GGML_CUDA_QSA3=0` 682.7 / 699.9 t/s (**+14..16 %**).  Log:
+  `results/flashnext-gsq-halo-qsa3.md`.
+* **Residual owed:** the old 2x RX 7900 XTX d64K loss cannot be re-measured on `fingon` (one served dGPU).  The
+  patch keeps the old 2-device report in its comment; the next session should run the 2-device/gfx1100 arm if a
+  second served card is available (or record the residual).  A gfx1100 arm of Flash-Next itself is also owed
+  (70.62 GiB > 64 GiB host RAM on `fingon`).
+* **Ready patch:** [`patches/2026-12-29-qsa3-rdna3-default.diff`](patches/2026-12-29-qsa3-rdna3-default.diff).
+  **First next-session action:** fold it into block `0012`, add the `numeric-defaults.tsv` family-switch row,
+  update `DIAGNOSTIC.md` / `ENVIRONMENT.md` (QSA3 becomes a default-on kill switch; `=0` disables,
+  non-zero is a no-op), regenerate patches/release.json, run `validate-set.sh` and the QSA3 gates, report
+  findings, then commit/push per the release flow.
+
+## I2 — Qwen4 QSA/indexer parity on RDNA3
+
+Sub-items (each independent; measure before touching):
+
+1. **Decode crossover policy.** `qwen4exp.cpp:3616` makes `qsa_dense_decode_until = 1<<62` on everything except
+   gfx1151 (32K): on gfx1100 QSA dense decode is used at every depth.  `LLAMA_QSA_DENSE_SHORTCUT` (`:3594`) is
+   also default-on for gfx1100, so prefill below the selection width stays dense.  Re-measure both on gfx1100
+   (this overlaps `wip/rdna4-decode-survey/` I4, which targets the RDNA4 constant); a change is one constant
+   plus a record.
+2. **Fused 4-head indexer policy / Q8_0 keys.** `lightning-indexer.cu:1203-1232`: RDNA3_0 WMMA4 is opt-in OFF
+   (`GGML_CUDA_LIGHTNING_INDEXER4_GFX1100=0`), Q8_0 keys are RDNA4-only (`k_q8`, `:1231`), derived-mask form is
+   RDNA4-only (`:1224`), and RDNA4 gets the separate `qsa_indexer_gfx12_{batch,pack}` kernels (`:876-1195`).
+   `qwen4exp.cpp:3153-3156` additionally requires `score_bytes > 64 MiB` before using the fused op on RDNA3_0.
+   The one-line Q8_0-key pilot (`patches/2026-12-29-q8-indexer-wmma4.diff`) measured **flat** on Qwen4
+   (README §S2) — closed for Qwen4; the RDNA4 derived-mask form and the `indexer_relu_sum` fusion
+   (`indexer-score.cu:884`, currently `RDNA3_5` only) remain open.
+3. **`indexer_relu_sum` fusion** fuses the unfused `relu + head-sum` chain on gfx1151 only; with the fused
+   `ggml_lightning_indexer` off on gfx1100 (below the 64 MiB gate) the chain runs unfused there too.  The kernel
+   (`idx_relu_sum_f32`, `indexer-score.cu:785-920`) is a plain F32 reduce; extend the arch condition and A/B.
+4. **Prefill pool/fused score** (`LLAMA_QSA_PREFILL_POOL`, default off; fused score/default cache are on
+   `n_tps <= 8`) — low priority, already documented as flat on delivery shapes.
+
+## I3 — exact routed-expert INT8-WMMA IQ / k-quant kernels on gfx11 (highest-value port)
+
+* **What RDNA4 has:** `mmq-moe-kq-f16.cu` (4,600+ lines) carries exact-integer Q8_1 x weight INT8-WMMA
+  routed-expert kernels for:
+  * k-quants `Q4_K / Q5_K / Q6_K` (fused gate+up+SwiGLU + J=32/J=64) — `mkqk_*`;
+  * IQ/Q2_0 `IQ2_S / IQ3_XXS / IQ3_S / IQ4_XS / IQ4_NL / Q2_0` — `mkqi_*`;
+  * `Q5_0 / Q8_0` — `mkqi_iq128_*`;
+  all guarded by `#if defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)` with gfx12 builtins
+  (`__builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12`,
+  `__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12`) and selected in `mmq.cuh:1269` / `mmq.cu:1285` only for
+  RDNA4.  They are bit-identical to stock routed MMQ (same Q8_1, integer codes and accumulation order).
+* **What RDNA3 has instead:** `mmb.cu`'s routed exact path (`exact_gfx11`) serves only
+  `IQ4_NL / IQ4_XS / MXFP4` (`mmb.cu:8504-8541`, `9065-9071`).  Every other routed expert type falls to stock
+  MMQ/MMVQ.
+* **Model coverage (counts from the local GGUF headers):**
+
+  | pack | routed `ffn_{gate,up,down}_exps` types | RDNA4 exact | RDNA3 exact (MMB) |
+  |---|---|---|---|
+  | Qwen4 35B-A3B GSQ-RCO-IQ3_S | gate/up: IQ3_S x27, IQ3_XXS x7, IQ2_XXS/IQ2_XS/IQ2_S/IQ1_M x6, Q4_K x1; down: IQ3_S x37, IQ3_XXS x2, IQ2_S x1, Q4_K x1 | IQ3_S/IQ3_XXS/IQ2_S covered (IQ2_XXS/IQ2_XS/IQ1_M not) | **none** of these |
+  | Qwen4 35B-A3B UD-Q4_K_XL | routed all Q4_K/Q5_K | all covered (`mkqk`) | none (routed MMB has no k-quant) |
+  | NemoChonk GSQ-RCO-IQ3_S | up: IQ3_S x21, IQ3_XXS x6, IQ2_XXS x1; down: IQ3_XXS x18, IQ3_S x4, IQ2_S x6 | IQ3_S/IQ3_XXS/IQ2_S covered | none of these |
+  | NemoChonk MXFP4 | up/down MXFP4 x28 each | RDNA4 grouped nmx path (own tail tiling) | MXFP4 covered (`exact_gfx11`), no tail tiling |
+  | Qwen3.8 Flash-Next GSQ-IQ3_XXS | gate/up: IQ2_XS x10, IQ2_XXS x9, IQ3_S x13, IQ2_S x10, IQ3_XXS x6; down: IQ4_NL x18, Q2_0 x30 | IQ2_S/IQ3_S/IQ3_XXS/IQ4_NL/Q2_0 covered (IQ2_XS/IQ2_XXS not) | only IQ4_NL x18 down covered |
+
+* **Port shape:** `mmb.cu:60-120` already carries the portable WMMA dispatch + fragment shims for gfx11 vs gfx12
+  (`__builtin_amdgcn_wmma_*_w32` on RDNA3, `..._gfx12` on RDNA4; 16-byte `v4i` vs 8-byte `v2i` INT8 fragments).
+  The port is mechanical per kernel family (fragment type/layout, lane mapping, intrinsic name, gfx11 lane
+  aggregate), then a per-arch tile/J retune in `mmq.cuh` (`mmq_rdna3_5_id_get_J` has an `rdna4` flag today).
+  Start with the IQ kernels for Qwen4 GSQ IQ3_S + NemoChonk GSQ IQ3_S (the largest reaching classes), then
+  `mkqk` for Q4_K_XL, then Q5_0/Q8_0.
+* **Oracle:** `test-backend-ops -o MUL_MAT_ID` and `-o MUL_MAT_FUSION` (full matrix on gfx1100/gfx1151), same-seed
+  greedy text, prefill-logit A/B against stock MMQ (expected bit-identical: mean KLD 0.000000 / same-top-p
+  100 %), MTP four-axis + `llama-batched-bench -npl 1,4,8`, coherence, `check-shlib-symbols.sh` (guarded arms).
+* **Risk:** the gfx11 i8 fragment layout differs (accumulator row `2*e + hi` vs `8*hi + e`), so a silent wrong
+  layout is an op-matrix failure, not a text failure; tune each family only after the op matrix passes.
+
+## I4 — NemoChonk/Qwen4 RDNA4-only exact fusions → RDNA3
+
+All of these are exact kernels verified bit-identical on RDNA4; the current gate is an arch policy rather than
+a hardware requirement (plain HIP/C++ kernels, most already have env kill switches).  Port = relax the gate to
+`RDNA3_0`/`RDNA3_5`, verify text + KLD, then A/B.  Group them so each group has one oracle and one census:
+
+| group | source / gate | kill switch | models |
+|---|---|---|---|
+| GDN front fold (decode / verify / prefill) | `try-fuse.cu:2295,2336` (front prefill `step5_nt`), `:2263` `nc_gdn_verify_ok` (2..4 tokens), kernel `unary.cu` | `GGML_CUDA_NC_GDN_FRONT`, `GGML_CUDA_NC_GDN_VERIFY`, `GGML_CUDA_FUSE_GDN_FRONT_PREFILL` | NemoChonk + Qwen4 GDN |
+| GDN tail folds (decode/verify, prefill) | `try-fuse.cu:2625`, `norm.cu:2642` (`nc_gdn_tail_prefill`) | `GGML_CUDA_NC_GDN_TAIL`, `GGML_CUDA_GDN_TAIL_PREFILL` | NemoChonk + Qwen4 GDN |
+| GDN conv + front fuse / direct store | `gdn-conv.cu:941,990` (`nc_gdn_conv_front`), `gdn-conv-store.cu:94` | `GGML_CUDA_GDN_CONV_FRONT_FUSE`, (check `gdn_store_enabled`) | NemoChonk (+Qwen4 GDN) |
+| FFN-act Q8_1 decode + step6 xsplit + routed up-act epilogue | `try-fuse.cu:2404` (`ffn_act_q8_1`), `:2551` (xsplit requires `mxfp4_expert_mode & 1`), `:6075` (`nmx_up_act`, requires `mode & 9 == 9`), MMB `ffn_act_f32` is already RDNA3/RDNA4 | `GGML_CUDA_FFN_ACT_Q8_1`, `GGML_CUDA_MMB_ACT_Q8_XSPLIT` / `GGML_CUDA_FFN_ACT_BF16_PRODUCER`, `LLAMA_NEMOCHONK_MXFP4_EXPERT` | NemoChonk MXFP4/GSQ + Qwen4 FFN |
+| HC read/write + RMS norm prefill | `norm.cu:2122` (`hc_read_norm_q8_1`), `:2375` (`hc_read_norm_prefill`), `try-fuse.cu:5851,5875`, alloc dep `ggml-cuda.cu:14330` | `GGML_CUDA_HC_READ_NORM`, `GGML_CUDA_HC_WRITE_READ_NORM`, `GGML_CUDA_FUSE_HC_PREFILL_NORM` | NemoChonk + Qwen4 HC |
+| mmvq decode folds: GDN epi direct, row-concat cat, cat2 (Q6_K), GLU->Q8_1 mmid | `mmvq.cu:3980` (`direct_on`), `:4386` (`cat_on`), `:1691` (`cat2`), `:5009` (`glu_q8_1_mmid_ok`) | `GGML_CUDA_GDN_EPI_DIRECT`, `GGML_CUDA_MMVQ_ROW_CONCAT_CAT`, `GGML_CUDA_MMVQ_ROW_CONCAT_MIXED`, `GGML_CUDA_FUSE_GLU_Q8_1` | NemoChonk + Qwen4 decode/verify |
+| router + shared-expert down co-launch | `try-fuse.cu:6578` (requires 512 experts — NemoChonk; Qwen4 has 256 so inert); `topk_moe` verify gating in I6 | `GGML_CUDA_ROUTER_TOPK_SHEXP_DOWN[_EXT]` | NemoChonk (512 experts) |
+| NemoChonk q/k/v direct store + qkvz reorder | `try-fuse.cu:6167` (requires BF16 dense weights, so inert on MXFP4 Q8_0; check GSQ/BF16 packs), `ggml-cuda.cu:14822` (Q6_K only) | `GGML_CUDA_GDN_QKV_DIRECT`, `GGML_CUDA_GDN_QKVZ_REORDER` | NemoChonk BF16-dense / Qwen4 Q6_K |
+| MMB routed MXFP4 tail-aware tiling / compact activation / xsplit | `mmb.cu:9065-9179`: `tail_tiles` (`:9144`), `compact_x` (`:9084`), `nmx_act` (`:9068`) are `nmx_rdna4` only; RDNA3's `exact_gfx11` runs fixed BN=128/32 | `GGML_CUDA_MMB_ROUTED_RDNA4` bits / `GGML_CUDA_MMB_ROUTED` | NemoChonk MXFP4 prefill |
+| norm narrow form | `norm.cu:864` (`nmx_narrow4` RDNA4 only; RDNA2 has its own) | `GGML_CUDA_RMS_NORM_NARROW` | NemoChonk prefill |
+| GDN merge gate/beta / verify GDN row folds (RDNA3_5 gap) | `gdn-conv.cu:1795,1934,2129`, `ggml-cuda.cu:13788` accept `RDNA3_0 || RDNA4` only; gfx1151 is not admitted | `GGML_CUDA_GDN_FRONT_GB[_ROWS]`, `GGML_CUDA_GDN_FRONT_Q8GB[_ROWS]` | Qwen4/NemoChonk verify on gfx1151 |
+
+**Oracle per group:** same-seed greedy text (no `-lv`) with the group's switch on/off, the retailed census line
+(`LLAMA_NEMOCHONK_STEP5/STEP6_CENSUS`, `GGML_CUDA_GDN_FRONT_*_LOG`, `GGML_CUDA_ROUTER_TOPK_LOG`, …) to prove it
+fired, a prefill-logit point where the group moves numerics or a same-text exactness check for the ones already
+recorded exact (each kernel's RDNA4 record is in `patches/README.md` / `WORKLOG.md`), and the relevant existing
+gate (`gate-nemochonk-prefill.sh`, `gate-nemochonk-decode.sh`, `gate-host-pool.sh`, `gate-moe-residency-repro.sh`)
+extended or run on gfx11.  **Do one group at a time**; grouping them hides which one broke text or cost
+throughput.
+
+## I5 — NemoChonk sparse attention + indexer RDNA4 gates → RDNA3
+
+* **Direct sparse prefill** (`src/llama-graph.cpp:4186-4193`): `direct_sparse` requires
+  `llama_dev_all_rdna4`; on RDNA3 NemoChonk builds a dense top-k mask (`build_top_k_mask`) and runs dense
+  attention over the whole cache.  The backend selection also requires RDNA4:
+  `fattn.cu:868` (`rdna4_wmma_prefill_sparse`, head 256 / ncols 8x8 / Q>8) and `:1829-1833` (prefer the
+  sparse-compaction MMA kernel over sparse tile).  The sparse MMA template itself is in `fattn-mma-f16.cuh`
+  (`use_sparse`); whether the head-256 instance compiles/behaves on gfx11 WMMA is the first experiment.
+* **Q8_0 sparse tile decode** (`fattn-tile.cuh:1814` `use_sparse = q8_sparse && RDNA4 && Q<=8`;
+  `fattn.cu:1853` `gqa_min` RDNA4 8 vs 12; `llama-graph.cpp:4071-4077` `tile_q8_sparse` RDNA4 only): on RDNA3
+  NemoChonk's `LLAMA_NEMOCHONK_DECODE_SPARSE` path takes the `kv_rows` + compact-mask branch for q8_0 KV
+  (`llama-graph.cpp:4144+`), while RDNA4 uses the sparse tile kernel.  Compare the two on gfx1100/gfx1151 at
+  depth before porting; the r667 RDNA4 delta was +10..21 % vs dense.
+* **Derived kq mask + dense-parts indexer** (`nemochonk.cpp:409-430` and `:445+` require
+  `llama_hint_device_rdna4`; `lightning-indexer.cu:1224` derived mask, `:1231` Q8 keys, `qsa_indexer_gfx12_*`
+  kernels): RDNA4 avoids materialising the packed mask and scores indexer keys with WMMA4; RDNA3 falls back to
+  the filtered `lightning_indexer_top_k` path / generic score.  Port order: Q8_0 key WMMA4 + derived mask in
+  `lightning-indexer.cu` (gfx11 WMMA4 already exists), then model gating, then dense-parts slicing.
+* **Head-256 WMMA band decode/fetch-ahead** (`fattn-mma-f16.cuh:167-300` per-arch config rows, `:3454`
+  `band_fetch_ahead` RDNA4 only, `:1055-1168`; `fattn-rdna-policy.cu:625` band predicate `RDNA4` only;
+  `fattn.cu:1909` max-head cap RDNA3_0=256/RDNA3_5=320/RDNA4=576): Qwen4 dense decode (GQA 8, head 256) and
+  NemoChonk (GQA 16, head 256) never take the RDNA4 band rows on RDNA3.  This is a tuning/dispatch port with a
+  width-purity (`GREEDY-PURITY` §36) constraint; treat as I7 unless I5's sparse work precedes it.
+* **Oracle:** `test-backend-ops -o FLASH_ATTN_EXT` (sparse/derived cases), `gate-nemochonk-prefill.sh` /
+  `gate-nemochonk-decode.sh` on gfx11, NemoChonk text anchors (dense vs sparse family-switch KLD row from
+  r656/r667), and long-context decode timing with heat pinned.
+
+## I6 — MoE plumbing on RDNA3_0
+
+* **Routed-compact MMQ** (`mmq.cuh:939-1046`, `:1226-1241`): `mmq_routed_compact_arch_ok` is
+  `RDNA3_5 || RDNA4`; RDNA3_0 is excluded (the RDNA3_0 MMQ config table exists, but the compact routed tile
+  enumeration was never enabled there).  Affects routed expert prefill for both families on the types that stay
+  on MMQ (most of I3 until I3 lands, and ALWAYS for IQ2_XXS/IQ2_XS/IQ1_M).
+* **`mm_ids_helper_512_10`** (`mmid.cu:489`): one 1024-thread block fast path for 512 experts / 10 used, gated
+  `RDNA3_5 || RDNA4`.  NemoChonk is exactly 512/10; extending to RDNA3_0 is a one-condition change plus op
+  matrix/timing.  (Qwen4 is 256/8, not covered.)
+* **512-expert topk-moe** (`topk-moe.cu:306-316`): RDNA3_0 supports the fold only for F32 router and
+  `x->ne[1] <= 256`; RDNA4 supports 512 experts and BF16 routers for T=1..4.  NemoChonk (512 experts, F32
+  router) verify at T=2..4 lacks the fold on gfx1100.
+* **Router + shared-expert down co-launch** (`try-fuse.cu:6578`, requires 512 experts): RDNA4-only; NemoChonk-only
+  (Qwen4 has 256).  Bit-identical; port after I4's NemoChonk groups.
+* **MMB routed MXFP4 tail tiling/xsplit** is in I4 (same source family as the RDNA4 grouped path).
+
+## I7 — lower-priority decode/prefill tuning parity
+
+* `mmvf.cu`: RDNA4-only `mul_mat_vec_f_vb` vector-block matvec (`:899`) and F16 band `ne11 <= 5` vs RDNA3
+  `<= 3` (`:1615`; RDNA3/RDNA4_M `<= 3` at `:1612`).  Affects dense decode/verify for both families.
+* `mmvq.cu` / `mmvq.cuh`: RDNA4 per-arch `MUL_MAT_ID` batch band (`:325`), cat2 Q6_K (`:1691`), and the RDNA4
+  MMVQ shape tables vs RDNA3's tables (tune, do not copy).
+* `mmq.cu` / `mmq.cuh`: RDNA4 J-selection rows (`:377`, `:719`, `:1153` k-quant hipBLASLt route, `:1271`
+  `mmvq_extended_rows` is RDNA3_5/RDNA4 and excludes RDNA3_0).
+* `gated_delta_net.cu:917-928`: BF16-qkv chunked kernel and opt-in hi/lo kernel are RDNA4-only; gfx11 has its own
+  BF16 chunked file (`gated_delta_net_chunked_bf16_gfx11.cu`) but no hi/lo kernel.  Default is f32; only a
+  concern for `--act-type bf16` (r685 cross-arch validation is TODO #507).
+* `hc-mix.cu`: per-arch `exact_nw` defaults (RDNA4 `1/8`, RDNA3_5 `2`, RDNA3_0 `8`) and `hc_pipe`
+  (`RDNA3_0 || RDNA4`) — retune for gfx1100/gfx1151 rather than port.
+* `norm.cu:864` narrow RMS norm (RDNA4 only, RDNA2 has its own) — small NemoChonk prefill item, in I4.
+* `gdn-conv-store.cu:94`: direct store of GDN conv/state into the concat (RDNA4 only) — check model reach and
+  port with I4's GDN group.
+
+## I8 — Glimmer 1.5 30B Q4_K_XL (dense Q4_K) and the Q4KW gfx11 port
+
+* **Scope:** `/llm/models/Glimmer-1.5/30B/Q4_K_XL/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf` (`muse-glimmer`, 52
+  dense layers, 32 q / 2 KV = GQA 16, head 128, 27.85 B params, all 418 weight tensors Q4_K, 14.60 GiB).
+  `fingon` baseline (q8_0 KV, ub512, `-r 2`): pp512 1143.8, pp4096 1148.5, tg128 48.52 t/s.
+* **RDNA4 item — Q4KW** (`wip/q4kw-rdna4-general/`; snapshot backed up at
+  `patches/2026-12-29-q4kw-prefill-optin.patch`): lazy in-place 16-row Q4_K repack + pure-INT32 Q8_G256 WMMA
+  decode (T<=32) + 128x128 FP16-WMMA prefill (T>32) + fused gate+up+SwiGLU, opt-in `GGML_CUDA_Q4KW=1`.
+  On gfx1201 it measured pp512 1438-1453 -> **1753 t/s (+21 %)**, pp2048 +20.8 %, 4.8k prompt +15 %, plain
+  tg128 -3.2 %.  Every kernel is under `#if defined(RDNA4)` and uses `_gfx12` WMMA builtins; the dispatch is
+  gated `GGML_CUDA_CC_IS_RDNA4`.
+  * **Port task:** add gfx11 (and specifically RDNA3_5 vs RDNA3_0 if layouts/tile tables differ) variants of
+    the INT32-WMMA decode, FP16-WMMA prefill and fused gate+up kernels using the gfx11 first-gen WMMA
+    fragment layouts (see `mmb.cu`/`mmq-few.cu` for the gfx11/gfx12 shims), preserve the repack guards against
+    stock fusions, retune decode T=1..8 (the RDNA4 plain tg128 is still -3.2 %; do not assume parity), and
+    carry the numeric family-switch policy (prefill KLD already PASS 0.000044/99.609 % on gfx1201; a
+    decode-width KLD point and an RDNA3 family-switch row are owed).  Credit/licensing (`third_party/ruuts/`,
+    `CONTRIBUTORS.md`) must travel before any promotion.
+* **Other Glimmer RDNA4/gfx11 gaps:** the r690 Q4_K `2xint2` half-warp loader is the gfx12
+  `MMQ_FEW_WMMA_NE == 2` branch (gfx11's mirrored fragment layout needs the full row in both half-warps, so
+  it does not port as-is); `GGML_CUDA_MMQ_FEW_MULTI` is `RDNA3_0 || RDNA4` and excludes gfx1151 — a gfx1151
+  adaptation candidate.  Already covered on RDNA3_0: `fattn-prefill-rdna3` GQA-16 head-128 prefill/decode
+  path (r638/r687) and dense Q4_K exact INT8-WMMA (`MMB_KQUANT_I8`, default on RDNA3, declined on RDNA4).
+* **Oracle:** `test-backend-ops -o MUL_MAT` Q4_K / `FLASH_ATTN_EXT hsk=128`, same-seed greedy text, prefill
+  KLD family-switch, width probe, MTP/DFlash four axes + `llama-batched-bench -npl 1,4,8`.
+
+## I9 — Qwen3.8 Flash-Next GSQ-IQ3_XXS specifics
+
+* **Model:** `/llm/models/Qwen3.8/Flash-Next/GSQ-IQ3_XXS/` (`qwen4exp`, 48 blocks, 24 q / 2 KV = GQA 12,
+  head 256, 512 experts / 10 used, **BF16 routers**, GDN hybrid, QSA, HC, PLE, 70.62 GiB with
+  `per_layer_token_embd.*=CPU`).  `halo` (gfx1151) loads it; `fingon` gfx1100 arm is owed (needs host-pool
+  streaming or a larger host).
+* **Items it exercises:** `I1` QSA3 GQA-12 prefill (measured on `halo`: on 791/795 vs off 683/700 t/s,
+  +14..16 %); `I2` q8_0 indexer keys WMMA4 (RDNA4-only today) and QSA decode crossover; `I3` exact routed
+  INT8-WMMA IQ/Q2_0 (gate/up IQ2_XS/IQ2_XXS/IQ3_S/IQ2_S/IQ3_XXS, down IQ4_NL/Q2_0); `I4` BF16 HC weights +
+  shared-expert/FFN folds; `I6` 512-expert `mm_ids_helper_512_10` on gfx1100 (it covers RDNA3_5), BF16-router
+  topk-moe fold (RDNA4-only today — a gfx1151 gap too), router+shexp co-launch (RDNA4-only, 512 experts);
+  `I7` decode/prefill tuning.  Also check the PLE (`per_layer_token_embd`) host/CPU path and `Q2_0` dense
+  coverage when touching the MoE/MMB items.
+* **Oracle:** `gate-qsa-multiseq-purity.sh` GQA-12 prefill shapes, `gate-prefill-logits.sh` on the `--sm layer`
+  arms, `test-backend-ops -o FLASH_ATTN_QSA/MUL_MAT_ID/MUL_MAT_FUSION`, same-seed greedy text and MTP
+  four-axis with a host-expert pin.
+
+## Rules / handoff
+
+* Never apply a `wip/` item to the delivery/fork without the maintainer's explicit instruction; no block,
+  renumbering, default flip or `TODO` row without approval.
+* Keep each experiment's oracle and numbers here (including refutations); restore `~/llama.cpp` to the release
+  tree after a scratch build (this session did).
+* When an item is promoted, archive the campaign to `archive/work/` with `RESOLUTION.md` and no stub.

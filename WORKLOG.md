@@ -15,6 +15,98 @@ index below.  That is the whole roll-over: one move, one row.
 
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
+## 261229.015 (r690, wip) -- rdna4-to-rdna3: Glimmer + Qwen3.8 Flash-Next added to scope; QSA3 RDNA3_0 default ON validated on gfx1100 (4K-64K +6.6..+9.9 %, KLD/53-53 op PASS; gfx1151 Flash-Next +14..16 %), ready patch backed up; all campaign patches backed up; handover prompt written
+
+**Campaign only — delivery `patches/`, `release.json` and `rdna-boosts-all.patch` unchanged; no block/TODO.**
+Updated [`wip/rdna4-to-rdna3/`](wip/rdna4-to-rdna3/README.md) (`README.md`, `ITEMS.md`, `patches/README.md`,
+`results/`, new `HANDOVER.md`) and its `wip/CAMPAIGNS.md` row.  Scope now names **Glimmer 1.5 30B Q4_K_XL**
+(`/llm/models/Glimmer-1.5/30B/Q4_K_XL/`: `muse-glimmer`, 52 dense layers, GQA-16 head 128, 418 Q4_K weights,
+14.60 GiB; gfx1100 baseline pp512 1143.8 / pp4096 1148.5 / tg128 48.52 t/s, `-r 2`) and **Qwen3.8 Flash-Next
+GSQ-IQ3_XXS** (`/llm/models/Qwen3.8/Flash-Next/GSQ-IQ3_XXS/`: `qwen4exp`, 48 blocks, GQA-12 head 256, 512
+experts / 10 used, BF16 routers, 70.62 GiB with `per_layer_token_embd.*=CPU`; loads/runs on `halo`, gfx1100 arm
+owed), and states the policy that RDNA4 items are to be **adapted** for RDNA3_0/RDNA3_5 and defaulted ON when
+faster and fidelity-clean.  New items: `I8` Glimmer dense Q4_K / Q4KW gfx11 port (snapshot copied to campaign
+`patches/`; RDNA4 pp512 +21 %, decode parity/KLD owed) and `I9` Flash-Next specifics (Q2_0/IQ routed, BF16
+router/HC/PLE, 512-expert MoE plumbing, q8_0 indexer keys).
+
+**QSA3 investigations (all r690 build `62296b893`).**  gfx1100 Qwen4 GSQ-RCO-IQ3_S (`fingon`, q8_0 KV, ub512,
+2 interleaved passes) baseline vs `GGML_CUDA_QSA3=1`: pp4096 3453.2 -> **3681.0 (+6.6 %)**, pp16384 3378.0 ->
+**3713.0 (+9.9 %)**, pp32768 3326.9 -> **3624.2 (+8.9 %)**, pp65536 3226.3 -> **3483.4 (+8.0 %)**; pp512 flat
+(2559.8 -> 2560.0) and tg128 flat (143.6 -> 144.1).  Greedy text on `prompts/prose-rdna-boosts.txt` (`-n 16
+--seed 42 --temp 0`, no `-lv`) is identical both arms: `90 chars sha=705847fd24a5`.  Prefill-logit
+`--family-switch` PASS on gfx1100 (`--kv q8_0 --ctx 8192 --chunks 10`, pin `ROCBLAS_USE_HIPBLASLT=0`,
+`--allow-control-pass`): candidate **0.013602 / 94.786 %** vs same-kernel control (`GGML_CUDA_QSA3=0`, -ub 256)
+**0.015607 / 94.449 %** (base PPL 5.8650, control 5.8730) — candidate no worse on both, same §46 calibration as
+the existing r456 QSA3 row.  `test-backend-ops -o FLASH_ATTN_QSA` with `GGML_CUDA_QSA3=1` on gfx1100: **53/53
+passed**.  gfx1151 `halo` Qwen3.8 Flash-Next GSQ-IQ3_XXS (GQA-12) pp4096: QSA3 on (default) 791.1 / 794.6 t/s vs
+`GGML_CUDA_QSA3=0` 682.7 / 699.9 t/s (**+14..16 %**).  Old 2x RX 7900 XTX d64K loss cannot be re-measured on
+`fingon` (one served gfx1100 dGPU; iGPU gfx1036 not served) — recorded as residual owed.
+
+**Ready patch, not yet in delivery.**  Source diff against the r690 tree saved as
+`wip/rdna4-to-rdna3/patches/2026-12-29-qsa3-rdna3-default.diff` (removes the `RDNA3_0 && qsa3_env != 1`
+rejection in `fattn-qsa3.cu`, keeps `GGML_CUDA_QSA3=0` kill switch, updates the policy comment).  Per
+AGENTS.md report-findings-before-shipping the delivery fold (block `0012` via `fold-into-blocks.py`, numeric
+row, r691 release flow, full gates) is left as the first action of the next session; the residual 2-device
+gfx1100 arm and the gfx1100 Flash-Next arm are recorded for the maintainer.  All campaign patches backed up in
+`wip/rdna4-to-rdna3/patches/` (`q8-indexer-wmma4.diff` sha `74eeff4d...`, `q4kw-prefill-optin.patch` sha
+`284809cd...`, `qsa3-rdna3-default.diff` sha `d013504c...`) and listed in that directory's `README.md`.
+
+**Handover.**  `wip/rdna4-to-rdna3/HANDOVER.md` carries the self-contained prompt for a fresh session
+(campaign state, I1 landing procedure, maintainer's default-on/adaptation rules, queued items I3/I8/I4/I5/I6/I9/
+I2/I7, box/model/scratch-dir notes).  `~/llama.cpp` remains clean at r690 tree `62296b893`; only `wip/` and
+this WORKLOG entry changed (no `validate-set.sh` owed).  Repo HEAD had advanced to `0b911a05` (r690 release
+actions) while this session ran; this entry is on top of it.
+
+## 261229.014 (r690, wip) -- new scoping campaign `wip/rdna4-to-rdna3/`: RDNA4-only optimization survey for NemoChonk/Qwen4; seed finding QSA3 +6.5..+9.4 % prefill on gfx1100; Q8-indexer pilot flat
+
+**Campaign setup only — nothing in delivery `patches/`, no block, no renumbering, no `TODO` handle.**  Added
+[`wip/rdna4-to-rdna3/`](wip/rdna4-to-rdna3/README.md) (`README.md`, `ITEMS.md`, `results/`, one reverted pilot
+patch) and its [`wip/CAMPAIGNS.md`](wip/CAMPAIGNS.md) row, to explore porting RDNA4-only optimizations to RDNA3
+(gfx1100 = RDNA3_0, gfx1151 = RDNA3_5) for the maintainer's named model families: **NemoChonk Nano-95B-A7B
+Preview** (MXFP4, GSQ-RCO-IQ3_S) and **Qwen4 35B-A3B** (GSQ-RCO-IQ3_S and other quants).
+
+**Boxes / models.**  `fingon` (gfx1100, 1x RX 7900 XTX 24 GiB, ROCm 10.2) at r690 tree `62296b893`; `halo`
+(gfx1151, 123 GiB unified) at the same tree.  Qwen4-35B-A3B GSQ-RCO-IQ3_S loads/runs on `fingon` with its
+shared Q8_0 ngram/PLE second shard (`--ple` is an alias of `--shard`; a scratch dir supplies the
+`-00002-of-00002.gguf` name for `llama-bench`).  NemoChonk MXFP4 (53.4 GB) and GSQ-RCO-IQ3_S (40 GB) run on
+`fingon` with `-ngl 99 -ncmoe 40 --host-experts auto -lm dio` and `MOE_EXPERT_HEATMAP=load`.
+
+**Seed baselines (gfx1100, exploratory, `-ctk/ctv q8_0 -b 2048 -ub 512`).**  Qwen4 GSQ-RCO-IQ3_S:
+pp512 2558.8/2572.6, pp4096 3338.2/3358.6, pp16384 3360.1, pp32768 3297.3, tg128 143.6 t/s.  NemoChonk MXFP4:
+pp512 494.96, tg64 36.65 t/s.  NemoChonk GSQ-RCO-IQ3_S: pp512 820.52, tg64 52.20 t/s.
+
+**Seed finding S1 — `GGML_CUDA_QSA3=1` on gfx1100.**  On Qwen4 GSQ-RCO-IQ3_S the opt-in packed-block QSA
+prefill is faster at every depth that reaches sparse QSA prefill: pp4096 3393.7 -> **3612.7 (+6.5 %)**,
+pp16384 3360.1 -> **3673.0 (+9.3 %)**, pp32768 3297.3 -> **3608.1 (+9.4 %)**; pp512 2559.8 -> 2560.0 flat and
+tg128 143.6 -> 144.1 flat.  Greedy text on `prompts/prose-rdna-boosts.txt` (`-n 16 --seed 42 --temp 0`, no
+`-lv`) is identical in both arms: `90 chars sha=705847fd24a5`.  The current RDNA3_0 default (`fattn-qsa3.cu:801`)
+is opt-in OFF from an older 2x RX 7900 XTX d64K measurement; a default flip owes interleaved repeats, a
+prefill-logit family-switch point, a 64K check and a 2-device arm before any delivery change.  Adding
+`LLAMA_QSA_SCORE_WMMA=1 GGML_CUDA_LIGHTNING_INDEXER4_GFX1100=1` reads +6.5/+11.1/+11.1 % over default
+(3614/3733/3664 t/s); the indexer part alone is ~flat to +1.5 %.
+
+**Seed finding S2 (refuted on Qwen4) — Q8_0-key WMMA4 lightning indexer on gfx11.**  `lightning-indexer.cu:1231`
+gated the already-compiled gfx11 `qsa_indexer_wmma16_keyreg<block_q8_0>` path to RDNA4; a one-line
+`(RDNA3 || RDNA4)` pilot was built and measured in the scratch tree (reverted afterwards, saved as
+`wip/rdna4-to-rdna3/patches/2026-12-29-q8-indexer-wmma4.diff`): pp4096/16384/32768 3403.8/3369.8/3341.7 t/s vs
+unpatched 3404.5/3386.0/3348.1 — flat within noise, so not a Qwen4 candidate.  The same Q8_0 path may still
+matter for NemoChonk's dense-parts indexer; that is a separate measurement.
+
+**Backlog (register in [`wip/rdna4-to-rdna3/ITEMS.md`](wip/rdna4-to-rdna3/ITEMS.md)).**  I1 QSA3 default on
+RDNA3_0 (seed win); I2 Qwen4 QSA/indexer parity (decode crossover, score-WMMA policy, `indexer_relu_sum` fusion
+currently RDNA3_5-only); **I3 exact routed-expert INT8-WMMA IQ/k-quant kernels for gfx11** (`mmq-moe-kq-f16.cu`
+RDNA4-only; RDNA3's routed exact MMB covers only IQ4_NL/IQ4_XS/MXFP4, so Qwen4 GSQ IQ3_S, Qwen4 Q4_K_XL and
+NemoChonk GSQ IQ3_S routed experts all take stock MMQ today — highest-value port); I4 the NemoChonk/Qwen4
+RDNA4-only exact fusion groups (GDN front/tail/conv+front/direct-store, FFN-act q8_1/xsplit/up-act, HC
+read/write norm prefill, mmvq decode folds, router+shexp co-launch, MMB routed MXFP4 tail tiling); I5
+NemoChonk sparse attention/indexer RDNA4 gates (direct sparse prefill, head-256 sparse MMA, Q8_0 sparse tile
+decode, derived kq mask); I6 MoE plumbing on gfx1100 (routed-compact MMQ, 512-expert `mm_ids_helper_512_10`
+which NemoChonk 512/10 matches, 512-expert topk-moe verify); I7 lower-priority decode/prefill tuning parity.
+
+**State.**  `~/llama.cpp` restored clean to `rdna-boosts` r690 (`git status` empty) and `build-rocm` rebuilt at
+it.  Nothing delivery-side changed (only `wip/` + this WORKLOG entry), so no `validate-set.sh` is owed.  No
+`TODO` handle taken; block/default-on decisions remain the maintainer's.
+
 ## 261229.013 (r690) -- release actions: `v20-96585a55b-r690` tagged/pushed, fork `rdna-boosts` refreshed and pushed, off-host containers built/pushed and verified at push time
 
 **Release state.**  Integration commit `b2c213565bacb76a22bbe44325786ccab50b50c6` on `main` tagged annotated
