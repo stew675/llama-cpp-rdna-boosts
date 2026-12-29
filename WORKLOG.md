@@ -15,6 +15,18 @@ index below.  That is the whole roll-over: one move, one row.
 
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
+## 261229.005 (r686, wip) -- new follow-up campaign `wip/q4kw-rdna4-general/`; Q4KW snapshot carried forward
+
+**Campaign setup only — nothing in delivery `patches/`.**  Created
+[`wip/q4kw-rdna4-general/`](wip/q4kw-rdna4-general/README.md) as the live follow-up campaign for the generic
+RDNA4 Q4_K Q4KW mechanism from `glimmer-30b-rdna4-opt` session 3; copied its cumulative snapshot
+(`patches/2026-12-29-q4kw-prefill-optin.patch`) and Glimmer quick harness into that campaign so the work
+survives the Glimmer archive.  Added its `wip/CAMPAIGNS.md` row.  Backlog recorded there: decode T=1..8 parity
+and multi-projection fusion (current plain tg128 -3.2 %), other dense Q4_K model measurements, fusion-guard/GLU
+variants, Q5_K/Q6_K/Q8_0/IQ4_NL and RDNA3/3.5 breadth, routed `MUL_MAT_ID` decision, repack/load/server
+robustness, decode-width KLD + promotion/credit/licensing/attribution gates.  No block, no default-on knob, no
+TODO handle.  Also noted in the Glimmer README.
+
 ## 261229.004 (r686, wip) -- `glimmer-30b-rdna4-opt` session 3 (prefill): Q4KW WIP opt-in arm pp512 1438-1453→1753 t/s (+21 %), 4.8k prompt 1398→1650 t/s, quick total -11.5 %
 
 **Campaign only — default path unchanged.**  No delivery block, no `patches/` change, no TODO handle.  Work is

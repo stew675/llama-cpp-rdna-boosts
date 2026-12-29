@@ -1,7 +1,8 @@
 # wip/glimmer-30b-rdna4-opt — optimise Muse-Glimmer 1.5 30B + DFlash2 on RDNA4
 
 **Status:** OPEN, seeded 2026-12-21 after r584; **session 2026-12-29 active on r686**.  Nothing in `patches/`; this is a follow-up optimisation campaign,
-not a correctness campaign.  Predecessor (closed): [`archive/work/issue-592/`](../../archive/work/issue-592/README.md).
+not a correctness campaign.  Predecessor (closed): [`archive/work/issue-592/`](../../archive/work/issue-592/README.md).  The Q4KW follow-up breadth work
+now has its own live campaign: [`../q4kw-rdna4-general/`](../q4kw-rdna4-general/README.md).
 WIP patch snapshots and their status: [`patches/README.md`](patches/README.md).
 
 ## Goal
