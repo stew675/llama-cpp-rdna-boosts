@@ -15,6 +15,33 @@ index below.  That is the whole roll-over: one move, one row.
 
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
+## 261229.007 (r689) -- release actions: `v20-96585a55b-r689` tagged/pushed, fork `rdna-boosts` refreshed; container publish owed
+
+**Release state.**  Integration commit `d13287ca445af5ac942b35d8905a0b388d9ba28d` on `main` tagged annotated
+**`v20-96585a55b-r689`** (tag object `388d2b70458781c24d8897e77a92e305acd24f44`) and pushed to `origin main` + tag
+(`git ls-remote origin refs/heads/main refs/tags/v20-96585a55b-r689` -> `d13287ca` / `388d2b70`).  The tag sits
+on the integration commit (parent: PR #685 merge commit `1d82654684cabf29aa0e8a7fc1a8d42e9854806f`); this
+post-release records commit follows it on `main`.  `release.json` = `v20-96585a55b-r689` (base `96585a55b`,
+base_tree `df62369cce6e7bd3ca402a48988487746f25455c`, tree `50c5574817dd1be6fc22eb97dcdbe73907f8d0ba`, tip
+`236bc7cb9`, 20 official + `0300` = 21 default blocks, 0 optional).
+
+**Personal fork.**  `scripts/fork-refresh.sh --build --gates --push --yes`: strict 21/21 apply at `96585a55b`;
+applied tree `50c5574817dd1be6fc22eb97dcdbe73907f8d0ba` == `release.json.tree`; applied tip `236bc7cb9` ==
+`release.json.tip`; force-with-lease push to `git@github.com:stew675/llama.cpp.git` `rdna-boosts`
+(`a466447e2 -> 236bc7cb9`, personal fork only); `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq
+.commit.sha` confirms `236bc7cb9148ab7f80ed32597595229258fc5b31`; `git ls-remote` agrees.  `--gates` PASS:
+`check-shlib-symbols.sh` 16/16, coherence, canonical `gate-prefill-logits.sh` **0.000000 / 100.000 %**; journal
+clean.  `~/llama.cpp` left on branch `rdna-boosts` at `236bc7cb9` (tree
+`50c5574817dd1be6fc22eb97dcdbe73907f8d0ba`), `build-rocm` built at that tree; the eval branch `pr685-eval` and
+`~/llama-fold-r689` remain as history only.
+
+**Containers (owed).**  `scripts/build-containers.sh --verify-only` immediately after the tag reported
+`3 missing, 0 stale, 0 module-coverage, 0 unverifiable, 3/6 present` for `v20-96585a55b-r689` (present
+`full-rocm-10.2`, `full-rocm-10.2-96585a55b`, `rocm-10.2`, `latest` at digest `ed85eb63991a`; missing
+`full-rocm-10.2-v20-96585a55b-r689`, `rocm-10.2-v20-96585a55b-r689` and module coverage of the release-tagged full
+image).  The off-host `radiance` worker (`scripts/container-watch.sh`) builds and pushes them from the tag; re-run
+`--verify-only` after it reports pushed.
+
 ## 261229.006 (r689) -- PR #685 integrated (block `0012`): equal-length non-causal sequences share one ubatch on the iSWA KV cache (`-np N --no-kv-unified` DFlash draft blocks take one pass); release `v20-96585a55b-r689` prepared
 
 **Assessment (contributor PR #685, `@briansp2020`, base r684; applied on r688).**  One patch (+21/-1, 3 files):
