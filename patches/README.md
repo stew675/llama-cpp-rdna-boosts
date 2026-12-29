@@ -53,6 +53,45 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261229.012 amendment (r690, `archive/work/glimmer-30b-rdna4-opt/` promotion): RDNA4 few-row WMMA Q4_K `2xint2` loader + `q8_1_cache` reuse, and `GGML_CUDA_MMQ_FEW_MULTI` extended to RDNA4 (`0016`)
+
+**What it carries.**  Two bit-identical candidates from the archived Glimmer campaign, folded into existing block
+`0016` with no block added or renumbered:
+
+* `mmq_few_wmma_vec_dot_q45_K()` (`ggml/src/ggml-cuda/mmq-few.cu`) gains the RDNA4 `2xint2` half-warp Q4_K `qs`
+  loader (each half-warp reads only the four of eight ints per 32-byte `qs` chunk it uses, 2x fewer loads/unpack
+  ops; same arithmetic, `ggml_cuda_mul_small` retained per r661);
+* `ggml_cuda_mul_mat_q_few_wmma()` routes the few-row WMMA `src1_q` through the context's existing `q8_1_cache`
+  (`layout=2`), so Q/K/V/gate and gate/up sharing `src1` quantise once;
+* `ggml_cuda_mul_mat_q_few_multi_supported()` extends `GGML_CUDA_MMQ_FEW_MULTI` from RDNA3_0 only to RDNA3_0 or
+  RDNA4 (`ggml_cuda_rdna_few_waves()`), so neighbouring dense `MUL_MAT`s sharing `src1` at 9..16 columns share one
+  wide-kernel launch on gfx1201 as well (Glimmer's Q/K/V `n=3` and FFN gate/up `n=2`).  Rows are computed by the
+  unchanged wide-kernel dot -> bit-identical.
+
+**Placement.**  `mmq-few.cu`'s last old block that touches the file is `0016` (block `0007` owns the few-row WMMA
+layer, but `0016` also has net edits in `mmq-few.cu` and `q8_1_cache_get` is introduced in block `0012`), so
+`scripts/fold-into-blocks.py` folds the change at `0016` to preserve every old rung's ownership and keep block
+closure closed; no block added, renumbered or retired.
+
+**Evidence (gfx1201, 1x R9700, ROCm 10.2, idle).**  Patch `0001`: reporter quick f16 KV 97.63 -> **98.66 t/s**,
+`test-logits-width-probe` PASS (worst maxdiff 0), op n=16 50.2 -> 46.5 us and n=9 57.4 -> 45.7 us.  Patch `0002`:
+reporter quick default `p_cum=0.3` f16 98.11 -> **99.09 t/s** (repeat 99.24), fixed-width `p_cum=0` 96.69/96.51 ->
+**98.56/98.46 t/s**, q8_0 fixed-width 89.56 -> 90.43 t/s; same-seed greedy f16 text identical on/off
+(`452 chars sha=02b981f1f8ed`), width probe PASS; `llama-bench` pp9/16/512 284.28/484.60/1451.49 ->
+288.25/490.58/1452.56 t/s (no regression).  The old gfx1201 multi trial quoted in the r640 note did **not**
+reproduce with the current `max_waves=9` wide kernel (a `max_waves=12` variant regressed and was reverted); the
+RDNA3_5 (gfx1151) path stays inert.  Q4KW / `GGML_CUDA_Q4KW` is **not** promoted: it stays opt-in default OFF WIP
+in [`../wip/q4kw-rdna4-general/`](../wip/q4kw-rdna4-general/README.md) (decode T=1 parity, decode-width KLD and a
+maintainer numeric decision still owed).
+
+**Credit and records.**  Patch `0001`'s Q4_K `2xint2` loader and `q8_1_cache` reuse derive from ruuts'
+`github.com/ruuts/muse-glimmer-1.5-r9700` (MIT, `Ruud Seydel <ruud@seydel.me>`): `CONTRIBUTORS.md` row (`register`),
+licence reproduced in `third_party/ruuts/` and scoped in `NOTICE`.  `INVARIANTS.md` r690 (and the r640 scope note
+corrected); `DIAGNOSTIC.md`/`ENVIRONMENT.md` §67; `scripts/numeric-defaults.tsv` row `r690-few-row-q4k-2xint2` and
+the updated `r640-mmq-few-multi` scope; gate 85 `scripts/gate-rdna-verify-step.sh` expects `mmq_few_multi` on
+gfx1100 and gfx1201 (gfx1151 inert); `WORKLOG.md` 261229.012/.013; archived campaign record
+`archive/work/glimmer-30b-rdna4-opt/RESOLUTION.md`.
+
 ### 261229.006 amendment (r689, contributor PR #685, register @briansp2020): equal-length non-causal sequences share one ubatch on the iSWA KV cache (`0012`)
 
 **What it carries.**  Contributor PR #685 (`@briansp2020`, base r684, applied on r688) touches
@@ -5894,6 +5933,8 @@ description.
 
 ### `0007` — F3 · the small kernels
 
+**r690 note.**  The few-row WMMA Q4_K `2xint2` loader and `q8_1_cache` reuse in `mmq-few.cu` landed in block `0016` by line ownership (261229.012); this block still owns the few-row WMMA code layer (`mmq-few.cu`/`mmq-few.cuh`).
+
 **r656 NemoChonk prefill promotion.**  Carries the prefill hyper-connection read/write + RMS_NORM + BF16 src1 fusion (`nmx_hc_read_norm_prefill_f32`, kill switch `GGML_CUDA_FUSE_HC_PREFILL_NORM=0`), the 128-thread GDN front form in `unary.cu` (`GGML_CUDA_GDN_FRONT_128T=0` restores the 256-thread form), the narrow RDNA4 `rms_norm_f32` one-warp form (`GGML_CUDA_RMS_NORM_NARROW=0`), the prefill GDN tail fusion (`nc_gdn_tail_prefill_kernel` in `norm.cu`, `GGML_CUDA_GDN_TAIL_PREFILL=0`) and the top-k helper changes.  Exact rows `r656-nemochonk-hc-prefill-norm` / `-gdn-front-128t` / `-rms-narrow` / `-gdn-tail-prefill`; details and evidence: 261226.024 amendment above.
 
 **r573 amendment (contributor PR #566, @zhq445078388).** `stage_gather` requests the ring slot as `total + tail_zero` so a quantized device slice's `MATRIX_ROW_PADDING` tail fits.
@@ -7158,6 +7199,8 @@ since r436 the `devpool*` pair on a faked ceiling), `gate-host-pool.sh` (discret
 arithmetic and the kill switch's ordering, issue #435), @dolmario (the Windows/WDDM pool accounting, issue #439).
 
 ### `0016` — F6 · the server
+
+**r690 amendment (Glimmer campaign promotion).**  `ggml/src/ggml-cuda/mmq-few.cu` gains the RDNA4 few-row WMMA Q4_K `2xint2` half-warp loader, `q8_1_cache` (`layout=2`) reuse for the few-row WMMA `src1_q` quantisation, and the RDNA4 extension of `GGML_CUDA_MMQ_FEW_MULTI` (shared wide launch for 9..16-column neighbouring dense `MUL_MAT`s, bit-identical).  The change lives in block `0016` by line ownership (the last old block touching `mmq-few.cu`; `q8_1_cache_get` is block `0012`'s, and block `0007` remains the few-row WMMA layer); details and evidence: 261229.012 amendment above.
 
 **r687 amendment (contributor PR #683, @briansp2020).**  `fattn-prefill-rdna3.cu` raises `P3_MAXQ_DEC` from 8 to 48, so the RDNA3_0 head-128 GQA-16 split-key attention path serves short-read batches up to 48 tokens (`GGML_CUDA_DEC_ATTN_RDNA3=0` still disables it); `tests/test-backend-ops/attention.cpp` gains the 9/16/32/48 packed/derived and multi-stream cases.  Numeric rows `r687-dec-attn-rdna3-ub16`/`-ub48`; details and evidence: 261229.002 amendment above.
 

@@ -1800,14 +1800,14 @@ all-or-nothing Meta tensor-split query and fused-table decline), safety fallback
 
 Catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §66: `GGML_CUDA_RDNA_FEW_WAVES` (unset/1 on; `0` restores the
 default-occupancy few-row WMMA and Q4_K MMVQ kernels and also disables the r640 verify-step matmul arms in §67)
-and `GGML_CUDA_RDNA_FEW_WAVES_LOG` (presence-only census, now also printing `mmq_few_multi` and
-`mmvq_q4k_x2_half`).  The WMMA arm covers RDNA3_0/RDNA3_5/RDNA4; the Q4_K MMVQ 6-wave copy is RDNA3_0 only.
+and `GGML_CUDA_RDNA_FEW_WAVES_LOG` (presence-only census, now also printing `mmq_few_multi` on
+RDNA3_0/RDNA4 and `mmvq_q4k_x2_half` on RDNA3_0).  The WMMA arm covers RDNA3_0/RDNA3_5/RDNA4; the Q4_K MMVQ 6-wave copy is RDNA3_0 only.
 Both are bit-identical codegen changes, so `=0` is a diagnostic/A-B arm, never needed to run the delivery.
 
 ## 67. (pointer) RDNA verify-step savings and derived FA bitmap reuse — a kill switch, not an end-user variable
 
-Catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §67: `GGML_CUDA_MMQ_FEW_MULTI` (RDNA3_0 few-row WMMA multi-matmul
-launch), `GGML_CUDA_MMVQ_X2_HALF` (RDNA3_0 Q4_K MMVQ repacked activation at 7..8 columns: 27M-weight floor at 8 columns, 48M at 7 since r678) and
+Catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §67: `GGML_CUDA_MMQ_FEW_MULTI` (RDNA3_0/RDNA4 few-row WMMA multi-matmul
+launch since r690; RDNA3_5 inert), `GGML_CUDA_MMVQ_X2_HALF` (RDNA3_0 Q4_K MMVQ repacked activation at 7..8 columns: 27M-weight floor at 8 columns, 48M at 7 since r678) and
 `GGML_CUDA_FA_KQ_DERIVED_REUSE` (derived FA kq bitmap shared across layers on all arches).  All three are default
 on and bit-identical; `=0` is the diagnostic/A-B arm, also disabled by `GGML_CUDA_RDNA_FEW_WAVES=0` for the two
 matmul arms, and never needed to run the delivery.

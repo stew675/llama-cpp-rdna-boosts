@@ -220,6 +220,8 @@ of the box; a source build sets its own `-DAMDGPU_TARGETS`.
 │                          #   accepts `--include-optional` for any future 01xx artifact)
 ├── upstream/              # upstream-PR candidates: one sub-directory each (README.md + patch) + index
 ├── third_party/radiance/  # Apache-2.0 attribution for block 03's libr4d-derived GDN kernels (LICENSE + NOTICE)
+├── third_party/rdna-lab/  # MIT notice for the ported ngram-v2 drafter / deep replay rollback
+├── third_party/ruuts/     # MIT notice for block 0016's ruuts-derived few-row WMMA Q4_K 2xint2 loader + q8_1_cache reuse
 ├── utilities/             # measurement/reporting tools, never applied (e.g. storage-oracle/); see utilities/README.md
 └── archive/               # the rest: archive/work/ (closed experiments + the archived wip/ trees) + archive/docs/ (history)
 ```
@@ -443,5 +445,7 @@ Same as llama.cpp (MIT), with one documented exception: block 03's chunked Gated
 (`gated_delta_net_chunked_bf16.cu`, `gated_delta_net_chunked_bf16_gfx11.cu`) are ports of libr4d kernels,
 and libr4d ships inside [radiance](https://codeberg.org/StillDeadcode/radiance) under **Apache-2.0**.  Those
 parts stay Apache-2.0; radiance's `LICENSE` and `NOTICE` are reproduced unchanged in
-[`third_party/radiance/`](third_party/radiance/).  See [`NOTICE`](NOTICE) for the exact scope — it matters
+[`third_party/radiance/`](third_party/radiance/).  The ported ngram-v2/deep-replay code and block 0016's
+ruuts-derived few-row WMMA Q4_K loader keep their upstream MIT notices in [`third_party/rdna-lab/`](third_party/rdna-lab/)
+and [`third_party/ruuts/`](third_party/ruuts/).  See [`NOTICE`](NOTICE) for the exact scope — it matters
 if you redistribute the applied tree.

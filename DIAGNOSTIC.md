@@ -3080,7 +3080,7 @@ last-resort staging) keeps a host pointer out of a kernel.  The `-lv 4` line is
 Two bit-identical matmul kernel variants are compiled for fewer waves per SIMD and more VGPRs: the 9..16-column
 few-row MMQ WMMA kernel on RDNA3_0, RDNA3_5 and RDNA4 (9 waves for Q4_K/Q5_K/IQ4_NL, 6 for Q6_K; a separate
 copy so the <=8-column kernel is untouched), and the 1..8-column Q4_K MMVQ kernel on **RDNA3_0 only** (6 waves,
-large dense matrices, 4 rows/block from 6 columns).  The WMMA copy is 9/6 waves on all three arches; the MMVQ
+large dense matrices, 4 rows/block from 6 columns).  Since r690 the few-row multi launch (§67) also runs on RDNA4.  The WMMA copy is 9/6 waves on all three arches; the MMVQ
 arm stays RDNA3_0 because the 4-row rule needs that table and 6 waves regressed gfx1151/gfx1201 W=1..8.
 
 | variable | default | class | what it does |
@@ -3093,18 +3093,18 @@ none on other arches), kill switch prints none; `MUL_MAT` q4_K/q5_K/q6_K/iq4_nl 
 ub=512 KV=iq4_nl PASS with identical arm hashes; Glimmer + DFlash greedy text identical; GPU journal clean.
 Numeric register: `scripts/numeric-defaults.tsv` row `r633-rdna-few-waves`.
 
-## 67. RDNA verify-step savings and derived FA bitmap reuse (`GGML_CUDA_MMQ_FEW_MULTI`, `GGML_CUDA_MMVQ_X2_HALF`, `GGML_CUDA_FA_KQ_DERIVED_REUSE`, blocks `0004`/`0007`/`0011`/`0012`, r640)
+## 67. RDNA verify-step savings and derived FA bitmap reuse (`GGML_CUDA_MMQ_FEW_MULTI`, `GGML_CUDA_MMVQ_X2_HALF`, `GGML_CUDA_FA_KQ_DERIVED_REUSE`, blocks `0004`/`0007`/`0011`/`0012`/`0016`, r640 + r690)
 
 Three bit-identical default-on mechanisms (contributor PR #644, register @Radu0120).  All three are exact, so the
 presence-only censuses are the non-vacuity oracle and `=0` is the kill switch / A-B arm.
 
 | variable | default | class | what it does |
 |---|---|---|---|
-| `GGML_CUDA_MMQ_FEW_MULTI` | unset / `1` = on | **kill-switch** | `0` disables the RDNA3_0 single wide few-row WMMA launch for neighbouring dense MUL_MATs sharing src1 at 9..16 columns (`mmq-few.cu`/`mmq-few.cuh` block `0007`, try-fuse hook block `0011`); also off with `GGML_CUDA_RDNA_FEW_WAVES=0`.  Census under `GGML_CUDA_RDNA_FEW_WAVES_LOG=1`: `rdna-few-waves: mmq_few_multi type=.. n=.. ncols=..`. |
+| `GGML_CUDA_MMQ_FEW_MULTI` | unset / `1` = on | **kill-switch** | `0` disables the single wide few-row WMMA launch for neighbouring dense MUL_MATs sharing src1 at 9..16 columns on RDNA3_0 **and RDNA4 (since r690)** (`mmq-few.cu`/`mmq-few.cuh` block `0007`, folded lines in `0016`, try-fuse hook block `0011`); also off with `GGML_CUDA_RDNA_FEW_WAVES=0`; RDNA3_5 (gfx1151) stays inert.  Census under `GGML_CUDA_RDNA_FEW_WAVES_LOG=1`: `rdna-few-waves: mmq_few_multi type=.. n=.. ncols=..`. |
 | `GGML_CUDA_MMVQ_X2_HALF` | unset / `1` = on | **kill-switch** | `0` disables the RDNA3_0 Q4_K MMVQ repacked-activation kernel on large dense matrices at 7..8 columns (`vecdotq.cuh`/`mmvq.cu`/`mmvq-ksplit-body.inc` block `0007`, dispatch + Q8_1 cache `layout=1` block `0012`); since r678 the size floor is 27M weights at 8 columns and 48M at 7 columns (`ncols*nrows`); also off with `GGML_CUDA_RDNA_FEW_WAVES=0`.  Census: `rdna-few-waves: mmvq_q4k_x2_half ncols=.. rows_per_block=4 max_waves=6`. |
 | `GGML_CUDA_FA_KQ_DERIVED_REUSE` | unset / `1` = on | **kill-switch** | `0` restores the per-layer build of the derived FA kq bitmap (single-sequence prefill, all arches; block `0004`).  The bitmap is built once per mask per graph evaluation into one of four 4 KiB context slots (16 KiB total, allocated on first use, never during capture; keyed by evaluation, the three compact mask tensors, their shapes and the stream).  Census under `GGML_CUDA_FA_KQ_BLOCKS_CENSUS=1`: `FA_KQ_DERIVED_CENSUS dev=.. reuse=on|off calls=.. built=.. reused=.. declined off=.. noeval=.. size=.. capture=.. nomem=.. full=..` at teardown, calls counted in both arms. |
 
-**Gate.**  `scripts/gate-rdna-verify-step.sh` (gate 85): W16 census (`mmq_few_wmma`; gfx1100 `mmq_few_multi`, other arches inert) and W8 census (gfx1100 `mmvq_q4k_x2_half`, other arches inert), per-switch controls and `GGML_CUDA_RDNA_FEW_WAVES=0` silent; derived census on/off; `MUL_MAT q4_K` and `FLASH_ATTN_EXT -p derived=1` default/off; width probe P=4096 ub=512 KV=iq4_nl on/off identical `arm=` hashes; DFlash2 `n_max 15` greedy text identical default vs all three off; GPU journal clean.  Numeric register rows `r640-mmq-few-multi`, `r640-mmvq-x2-half`, `r640-fa-kq-derived-reuse`.
+**Gate.**  `scripts/gate-rdna-verify-step.sh` (gate 85): W16 census (`mmq_few_wmma`; gfx1100/gfx1201 `mmq_few_multi`, gfx1151 inert) and W8 census (gfx1100 `mmvq_q4k_x2_half`, other arches inert), per-switch controls and `GGML_CUDA_RDNA_FEW_WAVES=0` silent; derived census on/off; `MUL_MAT q4_K` and `FLASH_ATTN_EXT -p derived=1` default/off; width probe P=4096 ub=512 KV=iq4_nl on/off identical `arm=` hashes; DFlash2 `n_max 15` greedy text identical default vs all three off; GPU journal clean.  Numeric register rows `r640-mmq-few-multi`, `r640-mmvq-x2-half`, `r640-fa-kq-derived-reuse`.
 
 
 ## 68. (pointer) multimodal-projector host weights -- an end-user option, not a diagnostic

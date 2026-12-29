@@ -15,6 +15,59 @@ index below.  That is the whole roll-over: one move, one row.
 
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
+## 261229.012 (r690) -- Glimmer safe `mmq-few` candidates promoted into block `0016`; `archive/work/glimmer-30b-rdna4-opt/` closed; Q4KW stays WIP under `wip/q4kw-rdna4-general/`; release `v20-96585a55b-r690` prepared
+
+**What was promoted (bit-identical, no new block).**  The two safe candidates from the archived
+[`archive/work/glimmer-30b-rdna4-opt/`](archive/work/glimmer-30b-rdna4-opt/README.md) campaign were folded by
+`scripts/fold-into-blocks.py` into existing block `0016` (the last old block touching
+`ggml/src/ggml-cuda/mmq-few.cu`; block `0007` owns the few-row WMMA layer, `0016` has net edits in the file
+and `q8_1_cache_get` is block `0012`'s).  No block added, renumbered or retired; closure stays 17 within
+ratchet 32; rung reconciliation 0 unexplained / 0 moved / 0 new; block syntax 73 within 76.
+
+* `mmq_few_wmma_vec_dot_q45_K()` gains the RDNA4 Q4_K `2xint2` half-warp `qs` loader (two `int2` loads per
+  half-warp, same nibble/scale arithmetic with the r661 `ggml_cuda_mul_small` multiply) and
+  `ggml_cuda_mul_mat_q_few_wmma()` routes `src1_q` through the context's `q8_1_cache` (`layout=2`), so shared
+  `src1` quantises once.  Credit finding: the `2xint2` hunk and the cache reuse are verbatim/adapted from
+  ruuts' MIT `github.com/ruuts/muse-glimmer-1.5-r9700` (`Ruud Seydel <ruud@seydel.me>`) — added a
+  `CONTRIBUTORS.md` row (`@ruuts`, block `0016`, `register`), copied the MIT licence to `third_party/ruuts/`
+  and scoped it in `NOTICE`/`README.md`/`AGENTS.md`.  Reported for the maintainer's review before release.
+* `ggml_cuda_mul_mat_q_few_multi_supported()` extends `GGML_CUDA_MMQ_FEW_MULTI` from RDNA3_0-only to RDNA3_0
+  or RDNA4 (`ggml_cuda_rdna_few_waves()`), so neighbouring dense `MUL_MAT`s sharing `src1` at 9..16 columns
+  share one wide-kernel launch on gfx1201 (Glimmer Q/K/V `n=3`, FFN gate/up `n=2`).  **The old gfx1201
+  multi trial quoted in the r640 note did not reproduce** with the current `max_waves=9` wide kernel (a
+  `max_waves=12` variant regressed and was reverted); `INVARIANTS.md` r640 scope note corrected and r690
+  appended; `DIAGNOSTIC.md`/`ENVIRONMENT.md` §67, `scripts/numeric-defaults.tsv` (`r640-mmq-few-multi` scope
+  updated; new exact row `r690-few-row-q4k-2xint2`), `MANIFESTS.md`/`scripts/README.md` gate 85 and
+  `scripts/gate-rdna-verify-step.sh` (now expects `mmq_few_multi` on gfx1100 **and** gfx1201, gfx1151 inert).
+* **Q4KW / `GGML_CUDA_Q4KW` was NOT promoted**: it is absent from `patches/` and `release.json`; it remains
+  opt-in default OFF WIP in [`wip/q4kw-rdna4-general/`](wip/q4kw-rdna4-general/README.md) (decode T=1 parity,
+  decode-width KLD and a maintainer numeric-policy decision still owed), with the Glimmer campaign's
+  cumulative snapshot/quick harness preserved in `archive/work/glimmer-30b-rdna4-opt/` and
+  `wip/q4kw-rdna4-general/`.
+
+**Archive/move.**  `wip/glimmer-30b-rdna4-opt/` moved whole to `archive/work/glimmer-30b-rdna4-opt/` (no
+stub) with `RESOLUTION.md`; `wip/CAMPAIGNS.md` active row replaced by an archived record; live links fixed
+(`wip/q4kw-rdna4-general/README.md`, `WORKLOG.md` 261229.008-.011, the campaign README).  Campaign WORKLOG
+entries were renumbered on the rebase onto r689 as 261229.008-.011 (origin/main already held .002-.007).
+
+**Validation so far (release tree `a91d15143ad7abc6958643c849e45afbe385be2d`, derived tip `62296b893`,
+`v20-96585a55b-r690`).**  `scripts/validate-set.sh` PASS (strict 21/21 fresh-tarball apply, tree match,
+whitespace, closure 17/32, syntax 73/76, rung 0 unexplained / 0 moved / 0 new, hub churn 0, credit 67
+handles / 266 rows / 0 debt, numeric 85 rows); `check-credit.sh`, `check-gen-docs.sh`,
+`check-offline-tests.sh` (4 env-exempt), `check-rung-file-sets.py`, `check-gpu-faults.sh` PASS;
+`gate-optional-build.sh` SKIP (0 optional); whole-set `all` build rc 0; `check-shlib-symbols.sh` 16/16;
+canonical `gate-prefill-logits.sh` 0.000017 / 99.922 % (base ROCm 10.2.0); exact pre-change-r689-base
+`ub16` point (`r690-few-row-q4k-2xint2`) 0.000000 / 100.000 %; `r640-mmq-few-multi` A/B
+`GGML_CUDA_MMQ_FEW_MULTI=0` 0.000000 / 100.000 % and `GGML_CUDA_RDNA_FEW_WAVES=0` 0.000000 / 100.000 %;
+`test-logits-width-probe` PASS maxdiff 0 (flat + boundary) and `MUL_MAT` q4_K 229/229, q5_K 160/160,
+q6_K 133/133, iq4_nl 104/104; gate 85 PASS (`mmq_few_multi type=q4_K` on gfx1201, switch suppresses,
+kill switch silent, DFlash text `9c7d38614880`, journal clean); gate 80 PASS; coherence gfx1201 4B Q8_0
+`111 chars sha=7e6229b260f6` (1-GPU layer + 3-GPU tensor); MTP Protocol A (Qwen3.6-35B-A3B UD-Q4_K_M, 1 GPU,
+`-n 3000`, bf16 KV, `-b/-ub 1024`, `draft-mtp n3` vs none): `none == draft-mtp` all axes R `8910
+2410a21f3f75`, P `5910 4ee8cc6513e5`, C `12666 cc067c8ccfd9`, K `2167 5ebd156073f6`; acceptance 0.75801 /
+0.71993 / 0.87874 / 0.99462; rates R 121.6->230.0, P 118.8->215.2, C 121.3->255.2, K 121.8->279.7 t/s;
+`llama-batched-bench -npp 16 -ntg 32 -npl 1,4,8` rc 0.
+
 ## 261229.011 (r686, wip) -- new follow-up campaign `wip/q4kw-rdna4-general/`; Q4KW snapshot carried forward
 
 **Campaign setup only — nothing in delivery `patches/`.**  Created
@@ -30,7 +83,7 @@ TODO handle.  Also noted in the Glimmer README.
 ## 261229.010 (r686, wip) -- `glimmer-30b-rdna4-opt` session 3 (prefill): Q4KW WIP opt-in arm pp512 1438-1453→1753 t/s (+21 %), 4.8k prompt 1398→1650 t/s, quick total -11.5 %
 
 **Campaign only — default path unchanged.**  No delivery block, no `patches/` change, no TODO handle.  Work is
-in [`wip/glimmer-30b-rdna4-opt/`](wip/glimmer-30b-rdna4-opt/README.md); cumulative WIP snapshot
+in [`archive/work/glimmer-30b-rdna4-opt/`](archive/work/glimmer-30b-rdna4-opt/README.md); cumulative WIP snapshot
 **`patches/2026-12-29-q4kw-prefill-optin.patch`** (r686 + `0001` + `0002` + Q4KW) is opt-in **default OFF**
 (`GGML_CUDA_Q4KW=1`; A/B kills `GGML_CUDA_Q4KW_GLU=0`, `GGML_CUDA_Q4KW_CACHE=0`).  `~/llama.cpp` `rdna-boosts`
 @ `8ae973615` working diff = that cumulative snapshot; `build-rocm` rebuilt at that tree; default quick remains
@@ -67,7 +120,7 @@ run decode-width KLD; then re-test q8_0 FA staging row-extent and draft-lattice 
 ## 261229.009 (r686, wip) -- `glimmer-30b-rdna4-opt` session 2: RDNA4 `MMQ_FEW_MULTI` candidate (f16 quick 98.1→99.1-99.2 t/s), f16/q8 KV diagnosis, next leads
 
 **Campaign only — nothing in the delivery.**  No block, no `patches/` change, no TODO handle.  Work is in
-[`wip/glimmer-30b-rdna4-opt/`](wip/glimmer-30b-rdna4-opt/README.md); WIP patch backups in `patches/` are `0001`
+[`archive/work/glimmer-30b-rdna4-opt/`](archive/work/glimmer-30b-rdna4-opt/README.md); WIP patch backups in `patches/` are `0001`
 (previous session, unchanged) and new **`0002-mmq-few-multi-rdna4.patch`** (independent of `0001`, applies on
 r686).  `~/llama.cpp` `rdna-boosts` @ `8ae973615` working diff = `0001` + `0002`; `build-rocm` rebuilt at that
 tree.
@@ -105,7 +158,7 @@ profile the draft-lattice D2H/sync; then their FP16-WMMA prefill (pp512 1452 -> 
 ## 261229.008 (r686, wip) -- `glimmer-30b-rdna4-opt` session 1: f16 KV +11 % on Glimmer+DFlash2, bit-identical mmq-few Q4_K 2xint2 + q8_1 cache candidate
 
 **Campaign only — nothing in the delivery.**  No block, no `patches/` change, no TODO handle.  Work is in
-[`wip/glimmer-30b-rdna4-opt/`](wip/glimmer-30b-rdna4-opt/README.md) with WIP patch backups in `patches/`.
+[`archive/work/glimmer-30b-rdna4-opt/`](archive/work/glimmer-30b-rdna4-opt/README.md) with WIP patch backups in `patches/`.
 
 **Measured on r686 (`~/llama.cpp` `rdna-boosts` @ `8ae973615`, 1x R9700, gfx1201, idle box).**  Reporter quick
 arm (`scripts/quick.sh`, 4867-token prose, n=128, `--spec-draft-n-max 15`): q8_0 KV **87.8 t/s**, f16 KV

@@ -1,7 +1,7 @@
 # wip/q4kw-rdna4-general — Q4KW breadth, decode parity and promotion-readiness
 
 **Status:** OPEN, seeded 2026-12-29 from
-[`wip/glimmer-30b-rdna4-opt/`](../glimmer-30b-rdna4-opt/README.md) session 3.  This is a
+[`archive/work/glimmer-30b-rdna4-opt/`](../../archive/work/glimmer-30b-rdna4-opt/README.md) session 3.  This is a
 **scoping/handover campaign for later work** — nothing here is in `patches/`, no delivery block is
 proposed, and no `TODO` handle is taken.  The Q4KW arm stays **opt-in and default OFF**
 (`GGML_CUDA_Q4KW=1`) until the follow-up work below lands and the maintainer makes a promotion
