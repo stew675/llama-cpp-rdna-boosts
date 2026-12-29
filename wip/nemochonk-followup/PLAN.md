@@ -17,8 +17,12 @@ long-context prefill comparison vs STEP 0 (§3: production default pp32768/13107
 4 (r667 MTP follow-up) is settled in §4: fixed MTP-3 beats plain at 131K/261K and stays the `runme` default;
 adaptive is a minor depth-only option.  The only code item implemented is 6B (`ffn_act_f32` F32-store elision),
 WIP on `~/llama.cpp` branch `wip/nemochonk-followup-r684` with backup
-`patches/0001-ffn-act-f32-elide-on-bf16-producer.patch` (§6.1).  Remaining: promotion decision for 6B, the
-unmeasured FP4-L2..L6/decode leads, and closeout (maintainer decision).
+`patches/0001-ffn-act-f32-elide-on-bf16-producer.patch` (§6.1).  A later 2026-12-28 W2 session added six
+exact WIP patches (`patches/0002`-`0007`, `MEASUREMENTS.md` §9): top-k filter sample/gather tuning, balanced
+indexer concat tree + uint4 concat, HC-norm F32-store elision (paired prefill A/B +3.0 % pp32768, +3.2 %
+pp131072; all exact on anchors; WIP only, `~/llama.cpp` restored to r684).  Remaining: promotion decision for
+0001-0007, structural prefill items (FA sparse/GDN scan/routed tail/router F32), FP4-L2..L6/decode leads, and
+closeout (maintainer decision).
 
 ---
 

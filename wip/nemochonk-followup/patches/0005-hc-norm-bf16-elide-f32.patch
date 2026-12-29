@@ -1,0 +1,133 @@
+diff --git a/ggml/src/ggml-cuda/norm.cu b/ggml/src/ggml-cuda/norm.cu
+index f53a294c8..516e9b92e 100644
+--- a/ggml/src/ggml-cuda/norm.cu
++++ b/ggml/src/ggml-cuda/norm.cu
+@@ -2222,16 +2222,17 @@ static bool nmx_step6_prefill_norm_census_on() {
+     return on;
+ }
+ 
+-static std::atomic<long long> g_nmx_pf_wr[GGML_CUDA_MAX_DEVICES], g_nmx_pf_rd[GGML_CUDA_MAX_DEVICES], g_nmx_pf_bf[GGML_CUDA_MAX_DEVICES];
++static std::atomic<long long> g_nmx_pf_wr[GGML_CUDA_MAX_DEVICES], g_nmx_pf_rd[GGML_CUDA_MAX_DEVICES], g_nmx_pf_bf[GGML_CUDA_MAX_DEVICES], g_nmx_pf_elide[GGML_CUDA_MAX_DEVICES];
+ 
+ static void nmx_step6_prefill_norm_report() {
+     if (!nmx_step6_prefill_norm_census_on()) {
+         return;
+     }
+     for (int d = 0; d < ggml_cuda_info().device_count; ++d) {
+-        if (g_nmx_pf_wr[d].load() || g_nmx_pf_rd[d].load() || g_nmx_pf_bf[d].load()) {
+-            GGML_LOG_INFO("NEMOCHONK_STEP6_PREFILL_NORM dev=%d write_read_norm=%lld read_norm=%lld bf16_writes=%lld\n",
+-                d, (long long) g_nmx_pf_wr[d].load(), (long long) g_nmx_pf_rd[d].load(), (long long) g_nmx_pf_bf[d].load());
++        if (g_nmx_pf_wr[d].load() || g_nmx_pf_rd[d].load() || g_nmx_pf_bf[d].load() || g_nmx_pf_elide[d].load()) {
++            GGML_LOG_INFO("NEMOCHONK_STEP6_PREFILL_NORM dev=%d write_read_norm=%lld read_norm=%lld bf16_writes=%lld elide_f32=%lld\n",
++                d, (long long) g_nmx_pf_wr[d].load(), (long long) g_nmx_pf_rd[d].load(), (long long) g_nmx_pf_bf[d].load(),
++                (long long) g_nmx_pf_elide[d].load());
+         }
+     }
+ }
+@@ -2268,7 +2269,7 @@ static __global__ void __launch_bounds__(1024, 1) nmx_hc_read_norm_prefill_f32(
+         const float * __restrict__ s, const int64_t s11,
+         const float * __restrict__ mul,
+         float * __restrict__ dst, uint16_t * __restrict__ dst16,
+-        const int ncols, const float eps) {
++        const int ncols, const float eps, const bool write_dst) {
+     const int row = blockIdx.x;
+     const int tid = threadIdx.x;
+     const int64_t n0 = (int64_t) row * ncols;
+@@ -2324,7 +2325,9 @@ static __global__ void __launch_bounds__(1024, 1) nmx_hc_read_norm_prefill_f32(
+     int co = 0;
+     for (int col = tid; col < ncols; col += 1024, ++co) {
+         const float v = scale * xi_reg[co] * mul[col];
+-        dst_row[col] = v;
++        if (write_dst) {
++            dst_row[col] = v;
++        }
+         if (d16_row != nullptr) {
+             d16_row[col] = norm_f2bf(v);
+         }
+@@ -2419,6 +2422,52 @@ int ggml_cuda_hc_read_norm_prefill_try_fuse(ggml_backend_cuda_context & ctx, con
+     if (ggml_cuda_bf16_producer_mode() != 0 && ggml_cuda_bf16_src1_cache_on() && mul->view_src == nullptr) {
+         dst16 = (uint16_t *) ctx.bf16_src1_cache_put(mul, ggml_nelements(mul));
+     }
++    // WIP W2: when every consumer of `mul` is a BF16 cuBLAS/rocBLAS GEMM served by the BF16 src1 copy
++    // just written, the F32 output has no reader: skip its store (the copy is the same RNE rounding of
++    // the same v).  Any other reader keeps the F32 store.  GGML_CUDA_HC_NORM_BF16_ELIDE_F32=0: off.
++    static const bool elide_f32_on = [] {
++        const char * e = getenv("GGML_CUDA_HC_NORM_BF16_ELIDE_F32");
++        return e == nullptr || atoi(e) != 0;
++    }();
++    bool write_dst = true;
++    if (elide_f32_on && dst16 != nullptr && (mul->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
++        bool any = false;
++        bool all = true;
++        for (int j = i + 4; j < cgraph->n_nodes && all; ++j) {
++            const ggml_tensor * t = cgraph->nodes[j];
++            bool reads_mul = false;
++            for (int s = 0; s < GGML_MAX_SRC; ++s) {
++                const ggml_tensor * r = t->src[s];
++                if (r == nullptr) {
++                    continue;
++                }
++                while (r->view_src != nullptr) {
++                    r = r->view_src;
++                }
++                if (r == mul) {
++                    reads_mul = true;
++                    break;
++                }
++            }
++            if (!reads_mul) {
++                continue;
++            }
++            if (t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE) {
++                if (t->flags & GGML_TENSOR_FLAG_OUTPUT) {
++                    all = false;
++                }
++                continue;
++            }
++            if (t->op != GGML_OP_MUL_MAT || !ggml_cuda_mul_mat_uses_bf16_src1_cache(ctx, t)) {
++                all = false;
++                break;
++            }
++            any = true;
++        }
++        if (all && any) {
++            write_dst = false;
++        }
++    }
+     nmx_step6_prefill_norm_census_init();
+ 
+     const int64_t s11 = s->nb[1] / sizeof(float);
+@@ -2438,12 +2487,15 @@ int ggml_cuda_hc_read_norm_prefill_try_fuse(ggml_backend_cuda_context & ctx, con
+             (const float *) w->data,
+             (const float *) s->data, s11,
+             (const float *) weight->data,
+-            (float *) mul->data, dst16, (int) ncols, eps);
++            (float *) mul->data, dst16, (int) ncols, eps, write_dst);
+         if (nmx_step6_prefill_norm_census_on() && ctx.device >= 0 && ctx.device < GGML_CUDA_MAX_DEVICES) {
+             g_nmx_pf_wr[ctx.device].fetch_add(1, std::memory_order_relaxed);
+             if (dst16 != nullptr) {
+                 g_nmx_pf_bf[ctx.device].fetch_add(1, std::memory_order_relaxed);
+             }
++            if (!write_dst) {
++                g_nmx_pf_elide[ctx.device].fetch_add(1, std::memory_order_relaxed);
++            }
+         }
+     } else {
+         ggml_cuda_kernel_launch(nmx_hc_read_norm_prefill_f32<false>, lp,
+@@ -2455,12 +2507,15 @@ int ggml_cuda_hc_read_norm_prefill_try_fuse(ggml_backend_cuda_context & ctx, con
+             (const float *) w->data,
+             (const float *) s->data, s11,
+             (const float *) weight->data,
+-            (float *) mul->data, dst16, (int) ncols, eps);
++            (float *) mul->data, dst16, (int) ncols, eps, write_dst);
+         if (nmx_step6_prefill_norm_census_on() && ctx.device >= 0 && ctx.device < GGML_CUDA_MAX_DEVICES) {
+             g_nmx_pf_rd[ctx.device].fetch_add(1, std::memory_order_relaxed);
+             if (dst16 != nullptr) {
+                 g_nmx_pf_bf[ctx.device].fetch_add(1, std::memory_order_relaxed);
+             }
++            if (!write_dst) {
++                g_nmx_pf_elide[ctx.device].fetch_add(1, std::memory_order_relaxed);
++            }
+         }
+     }
+     return 3;

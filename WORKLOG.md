@@ -30,8 +30,6 @@ do-not-redo list and per-candidate definition of done.  Updated campaign README/
 delivery `patches/`, `release.json`, `TODO.md` changed; `~/llama.cpp` remains on `rdna-boosts` at r684 with
 `build-rocm` at that tree.
 
-## 261228.024 (r684, campaign) -- nemochonk-followup re-baselined on r684: profiles, STEP 7 long-context/MTP/residency, STEP 6 closures, WIP `ffn_act_f32` F32-store elision
-
 ## 261228.033 (r684, campaign) -- nemochonk-followup re-baselined on r684: profiles, STEP 7 long-context/MTP/residency, STEP 6 closures, WIP `ffn_act_f32` F32-store elision
 
 Picked up `wip/nemochonk-followup/` against the current delivery (`v20-96585a55b-r684`, tree

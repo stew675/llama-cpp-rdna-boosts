@@ -1,0 +1,106 @@
+diff --git a/ggml/src/ggml-cuda/top-k.cu b/ggml/src/ggml-cuda/top-k.cu
+index 4fd1f8972..754335a55 100644
+--- a/ggml/src/ggml-cuda/top-k.cu
++++ b/ggml/src/ggml-cuda/top-k.cu
+@@ -321,8 +321,10 @@ static __device__ __forceinline__ uint32_t top_k_filter_nth(
+ 
+ template<int BLOCK_SIZE>
+ static __global__ void top_k_filter_sample(
+-        const float * __restrict__ src, top_k_filter_state * __restrict__ states, int ncols, int nrows, int sample_rank) {
++        const float * __restrict__ src, top_k_filter_state * __restrict__ states, int ncols, int nrows, int sample_rank,
++        const bool coalesced) {
+     constexpr int PER_THREAD = TOP_K_FILTER_SAMPLES / BLOCK_SIZE;
++    const int warp_size = ggml_cuda_get_physical_warp_size();
+     __shared__ int histogram[256];
+     __shared__ int warp_sums[BLOCK_SIZE / ggml_cuda_get_physical_warp_size()];
+     __shared__ int shared_state[3];
+@@ -332,11 +334,32 @@ static __global__ void top_k_filter_sample(
+     }
+     const float * row_src = src + (size_t) blockIdx.x * ncols;
+     uint32_t keys[PER_THREAD];
+-    // pairs of neighbours, evenly spaced over the row
+-    for (int i = 0; i < PER_THREAD; ++i) {
+-        const int s = i * BLOCK_SIZE + threadIdx.x;
+-        const int64_t col = (int64_t) (s / 2) * ncols / (TOP_K_FILTER_SAMPLES / 2) + (s & 1);
+-        keys[i] = top_k_float_to_ordered(row_src[col]);
++    if (coalesced) {
++        // Whole warp_size-wide contiguous sample blocks spread over the row: one fully coalesced
++        // read per block instead of 2-float pairs 256 B apart (16x the cache-line traffic).  Only
++        // the threshold estimate moves; top_k_filter_select still returns the exact set.
++        const int nwarps  = BLOCK_SIZE / warp_size;
++        const int nblocks = TOP_K_FILTER_SAMPLES / warp_size;
++        const int lane    = threadIdx.x % warp_size;
++        const int warp    = threadIdx.x / warp_size;
++        const int64_t span = (int64_t) (ncols > warp_size ? ncols - warp_size : 0);
++        for (int i = 0; i < PER_THREAD; ++i) {
++            const int b = i * nwarps + warp;
++            int64_t col0 = (int64_t) b * span / (nblocks - 1);
++            col0 -= col0 % warp_size;
++            if (col0 + warp_size > ncols) {
++                col0 = ncols - warp_size;
++            }
++            const int64_t col = col0 + lane;
++            keys[i] = (col >= 0 && col < ncols) ? top_k_float_to_ordered(row_src[col]) : 0u;
++        }
++    } else {
++        // pairs of neighbours, evenly spaced over the row
++        for (int i = 0; i < PER_THREAD; ++i) {
++            const int s = i * BLOCK_SIZE + threadIdx.x;
++            const int64_t col = (int64_t) (s / 2) * ncols / (TOP_K_FILTER_SAMPLES / 2) + (s & 1);
++            keys[i] = top_k_float_to_ordered(row_src[col]);
++        }
+     }
+     int rank = sample_rank;
+     int nequal;
+@@ -509,8 +532,16 @@ static int top_k_filter_sample_rank(int ncols, int k) {
+     }
+     // k columns are `mean` samples on average; the margin keeps the threshold below the k-th key (the pairs are correlated,
+     // so the variance is up to twice that of single samples)
++    static const bool coalesced = [] {
++        const char * e = getenv("GGML_CUDA_TOP_K_FILTER_COALESCED");
++        return e == nullptr || atoi(e) != 0;
++    }();
+     const double mean = (double) k * TOP_K_FILTER_SAMPLES / ncols;
+-    const double rank = mean + 4.5 * sqrt(2.0 * mean) + 2.0;
++    // Coalesced warp blocks hold 32 neighbouring columns, so they are fewer independent regions
++    // (higher variance) than the strided pairs: widen the margin (4x vs 2x the pair variance) to
++    // keep the candidate fallback rate ~0.06 % at 131K.
++    const double corr = coalesced ? 4.0 : 2.0;
++    const double rank = mean + 4.5 * sqrt(corr * mean) + 2.0;
+     return rank * ncols / TOP_K_FILTER_SAMPLES <= 0.7 * TOP_K_FILTER_CAP ? (int) rank : 0;
+ }
+ 
+@@ -519,6 +550,24 @@ static void top_k_filter_cuda(
+         const float * src, int * dst, int ncols, int64_t nrows, int k, int sample_rank, cudaStream_t stream) {
+     constexpr int BLOCK_SIZE = 256;
+     const int block_cols = (int) (((int64_t) ncols + TOP_K_FILTER_BLOCKS * BLOCK_SIZE - 1) / (TOP_K_FILTER_BLOCKS * BLOCK_SIZE) * BLOCK_SIZE);
++    // WIP W2: coalesced whole-warp sample blocks in top_k_filter_sample.  The sample only picks the
++    // threshold, so the result is unchanged (the select pass is exact); =0 restores the strided pairs.
++    static const bool coalesced = [] {
++        const char * e = getenv("GGML_CUDA_TOP_K_FILTER_COALESCED");
++        return e == nullptr || atoi(e) != 0;
++    }();
++    static const bool census = [] {
++        const char * e = getenv("GGML_CUDA_TOP_K_FILTER_CENSUS");
++        return e != nullptr && e[0] != '\0' && atoi(e) != 0;
++    }();
++    if (census) {
++        static bool logged = false;
++        if (!logged) {
++            logged = true;
++            GGML_LOG_INFO("top_k_filter sample: coalesced=%d samples=%d cap=%d\n",
++                    coalesced ? 1 : 0, TOP_K_FILTER_SAMPLES, TOP_K_FILTER_CAP);
++        }
++    }
+ 
+     const int64_t chunk_nrows = ggml_cuda_chunk_nrows((size_t) TOP_K_FILTER_CAP * sizeof(uint2), nrows);
+ 
+@@ -536,7 +585,7 @@ static void top_k_filter_cuda(
+         row_grid.x    += ggml_cuda_grid_stall_pad(row_grid, block, "top_k_filter") ? 1 : 0;
+         gather_grid.x += ggml_cuda_grid_stall_pad(gather_grid, block, "top_k_filter_gather") ? 1 : 0;
+ 
+-        top_k_filter_sample<BLOCK_SIZE><<<row_grid, block, 0, stream>>>(src, states, ncols, iter_nrows, sample_rank);
++        top_k_filter_sample<BLOCK_SIZE><<<row_grid, block, 0, stream>>>(src, states, ncols, iter_nrows, sample_rank, coalesced);
+         top_k_filter_gather<BLOCK_SIZE><<<gather_grid, block, 0, stream>>>(
+             src, states, candidates, ncols, iter_nrows, block_cols);
+         top_k_filter_select<BLOCK_SIZE><<<row_grid, block, 0, stream>>>(

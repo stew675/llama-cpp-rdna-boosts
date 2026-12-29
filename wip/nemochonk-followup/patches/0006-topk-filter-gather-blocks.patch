@@ -1,0 +1,85 @@
+diff --git a/ggml/src/ggml-cuda/top-k.cu b/ggml/src/ggml-cuda/top-k.cu
+index 754335a55..b0dffa53a 100644
+--- a/ggml/src/ggml-cuda/top-k.cu
++++ b/ggml/src/ggml-cuda/top-k.cu
+@@ -260,7 +260,8 @@ static __global__ void top_k_radix_gather(
+ //      decides the speed.
+ static constexpr int TOP_K_FILTER_SAMPLES = 4096;
+ static constexpr int TOP_K_FILTER_CAP     = 8192;
+-static constexpr int TOP_K_FILTER_BLOCKS  = 64;
++static constexpr int TOP_K_FILTER_BLOCKS  = 8;      // WIP W2 tuned: 64 -> 8 (fewer, longer blocks)
++static constexpr int TOP_K_FILTER_BLOCKS_OLD = 64; // GGML_CUDA_TOP_K_FILTER_BLOCKS=64 restores the old grid
+ 
+ struct alignas(128) top_k_filter_state {
+     uint32_t threshold;
+@@ -373,12 +374,12 @@ static __global__ void top_k_filter_sample(
+     }
+ }
+ 
+-template<int BLOCK_SIZE>
++template<int BLOCK_SIZE, int BLOCKS>
+ static __global__ void top_k_filter_gather(
+         const float * __restrict__ src, top_k_filter_state * __restrict__ states, uint2 * __restrict__ candidates,
+         int ncols, int nrows, int block_cols) {
+     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+-    const int row  = blockIdx.x / TOP_K_FILTER_BLOCKS;
++    const int row  = blockIdx.x / BLOCKS;
+     const int lane = threadIdx.x % warp_size;
+     if (row >= nrows) {
+         return; // the padding block of ggml_cuda_grid_stall_pad
+@@ -388,7 +389,7 @@ static __global__ void top_k_filter_gather(
+     uint2 * row_candidates = candidates + (size_t) row * TOP_K_FILTER_CAP;
+     const uint32_t threshold = state->threshold;
+ 
+-    const int64_t col_begin = (int64_t) (blockIdx.x % TOP_K_FILTER_BLOCKS) * block_cols;
++    const int64_t col_begin = (int64_t) (blockIdx.x % BLOCKS) * block_cols;
+     const int64_t col_end   = min(col_begin + block_cols, (int64_t) ncols);
+     int nequal = 0;
+     // the lanes of a warp leave the loop together
+@@ -549,7 +550,12 @@ static void top_k_filter_cuda(
+         ggml_cuda_pool & pool,
+         const float * src, int * dst, int ncols, int64_t nrows, int k, int sample_rank, cudaStream_t stream) {
+     constexpr int BLOCK_SIZE = 256;
+-    const int block_cols = (int) (((int64_t) ncols + TOP_K_FILTER_BLOCKS * BLOCK_SIZE - 1) / (TOP_K_FILTER_BLOCKS * BLOCK_SIZE) * BLOCK_SIZE);
++    static const bool old_blocks = [] {
++        const char * e = getenv("GGML_CUDA_TOP_K_FILTER_BLOCKS");
++        return e != nullptr && atoi(e) == TOP_K_FILTER_BLOCKS_OLD;
++    }();
++    const int blocks = old_blocks ? TOP_K_FILTER_BLOCKS_OLD : TOP_K_FILTER_BLOCKS;
++    const int block_cols = (int) (((int64_t) ncols + (int64_t) blocks * BLOCK_SIZE - 1) / ((int64_t) blocks * BLOCK_SIZE) * BLOCK_SIZE);
+     // WIP W2: coalesced whole-warp sample blocks in top_k_filter_sample.  The sample only picks the
+     // threshold, so the result is unchanged (the select pass is exact); =0 restores the strided pairs.
+     static const bool coalesced = [] {
+@@ -564,8 +570,8 @@ static void top_k_filter_cuda(
+         static bool logged = false;
+         if (!logged) {
+             logged = true;
+-            GGML_LOG_INFO("top_k_filter sample: coalesced=%d samples=%d cap=%d\n",
+-                    coalesced ? 1 : 0, TOP_K_FILTER_SAMPLES, TOP_K_FILTER_CAP);
++            GGML_LOG_INFO("top_k_filter sample: coalesced=%d samples=%d cap=%d blocks=%d\n",
++                    coalesced ? 1 : 0, TOP_K_FILTER_SAMPLES, TOP_K_FILTER_CAP, blocks);
+         }
+     }
+ 
+@@ -581,13 +587,18 @@ static void top_k_filter_cuda(
+ 
+         const dim3 block(BLOCK_SIZE);
+         dim3 row_grid(iter_nrows);
+-        dim3 gather_grid(iter_nrows * TOP_K_FILTER_BLOCKS);
++        dim3 gather_grid(iter_nrows * blocks);
+         row_grid.x    += ggml_cuda_grid_stall_pad(row_grid, block, "top_k_filter") ? 1 : 0;
+         gather_grid.x += ggml_cuda_grid_stall_pad(gather_grid, block, "top_k_filter_gather") ? 1 : 0;
+ 
+         top_k_filter_sample<BLOCK_SIZE><<<row_grid, block, 0, stream>>>(src, states, ncols, iter_nrows, sample_rank, coalesced);
+-        top_k_filter_gather<BLOCK_SIZE><<<gather_grid, block, 0, stream>>>(
+-            src, states, candidates, ncols, iter_nrows, block_cols);
++        if (old_blocks) {
++            top_k_filter_gather<BLOCK_SIZE, TOP_K_FILTER_BLOCKS_OLD><<<gather_grid, block, 0, stream>>>(
++                src, states, candidates, ncols, iter_nrows, block_cols);
++        } else {
++            top_k_filter_gather<BLOCK_SIZE, TOP_K_FILTER_BLOCKS><<<gather_grid, block, 0, stream>>>(
++                src, states, candidates, ncols, iter_nrows, block_cols);
++        }
+         top_k_filter_select<BLOCK_SIZE><<<row_grid, block, 0, stream>>>(
+             src, dst, states, candidates, ncols, iter_nrows, k);
+ 

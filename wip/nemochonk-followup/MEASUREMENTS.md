@@ -278,3 +278,94 @@ blocks (`0006`/`0007`/`0016`), `INVARIANTS.md`/`WORKLOG.md`/numeric row if promo
 - Anchors and commands in `HANDOVER.md` remain valid on r684; `llama-cli` text arms no `-lv`,
   census arms `-lv 4`, pin `MOE_EXPERT_HEATMAP=load ROCBLAS_USE_HIPBLASLT=0` for text/logits/MTP
   comparisons, production perf arms have no `ROCBLAS_USE_HIPBLASLT`.
+
+
+## 9. WIP W2 — 2026-12-28 later session: post-r684 prefill micro-optimisations
+
+**Status: WIP only.**  Nothing here is in delivery `patches/`, `release.json`, the block structure or
+`TODO.md`; no delivery-affecting commit was made and no `TODO.md` item was created.  Work is on
+`~/llama.cpp` branch `wip/nemochonk-followup-r684` (commits stacked on r684 `dc4e2bfc4` + the 6B WIP
+`e0f521f1f`), backed up in `patches/0002`-`0007` (each diff applies sequentially on top of 0001).
+`~/llama.cpp` was restored to `rdna-boosts` at `dc4e2bfc4` and `build-rocm` rebuilt (`llama-cli`,
+`llama-bench`) at the end.  Logs/profiles: `~/.cache/rdna-boosts/nemochonk-followup/{logs,profiles}/w2-*`.
+
+**Profile findings / corrections (checked before coding).**
+
+- **Decode-only profile correction.**  The decode profiles in §7 counted the whole process trace, which
+  includes model load, prompt prefill and KV/buffer init.  Splitting the traces at the first decode token
+  (dispatch index >= 6496; decode-only totals plain 1281.7 ms, MTP-3 981.1 ms) removes `fillBufferUnAligned`
+  (4.9/6.0 % was KV/buffer init) and `moe_cache_gather_kernel` (5.3/5.8 % was prompt/prefill staging) from
+  the decode shares.  The real decode-only shares are: **plain** dense Q8_0 MMVQ ~67 % (862 ms), routed
+  MXFP4 `mul_mat_vec_q_moe` 17.5 % (225 ms), BF16/F32 dense `mul_mat_vec_f` 3.4 %, HC norm 2.1 %, GDN 3.1 %,
+  router `topk_moe` 1.7 %; **MTP-3** routed MXFP4 31.3 % (306 ms: `<MXFP4,2,false>` 302 ms + `<4,true>`
+  4.4 ms), dense Q8_0 MMVQ 55.3 % (543 ms), BF16/F32 matvec 2.0 %, GDN 3.2 %.  Both routed and dense decode
+  read at ~550-600 GB/s by the weight-bytes math (dense 4.55 GB model weights x passes per token/step;
+  routed 40 expert-vectors x 28 layers x 3.34 MB per step; the 135 draft lm_head launches at ncols=1 read
+  855 MB each), i.e. **at the HBM roofline** -- there is no large decode-side lever without reducing bytes
+  (routed duplicate experts are ~3 % of the 40 slots; FP4-L2/L3 cannot recover a big factor because MTP
+  tokens route to different experts).
+- **Run-to-run profile variance.**  Large kernels vary 5-8 % between profiles on this box (clock/thermal
+  state, and every run rewrites the model-dir `.moe-heatmap` file, which can change expert placement and
+  even the number of GDN qkv direct-fusion launches: 96 vs 12 big `concat_cont` dim0 launches in two r684
+  runs).  Claims below therefore use **targeted kernel deltas** (same kernel, same launch count) plus paired
+  `llama-bench` A/B; single-run total kernel-time deltas are not used as evidence.
+- The remaining prefill profile was unchanged in shape: routed MXFP4 23 % + dense hipBLASLt 24 %
+  (already ~86 % of BF16 peak / 25 % of INT8-WMMA peak), FA 8-11 %, GDN 12 %, HC read+norm 8 %, routed act
+  5.7 % (~480 GB/s), indexer 7-8 %; the indexer side kernels and exact store-elision paths were the local
+  headroom.  6B (`ffn_act_f32` F32-store elision) was already WIP; measured again here.
+
+**Candidates implemented (all default ON in the WIP, exact, `FEATURE=0` restores the old path):**
+
+| patch (branch commit) | what / switch / census | oracle & measured |
+|---|---|---|
+| `0002-topk-filter-sample-coalesced.patch` (`1b11776d7`, base 0001) | `top_k_filter_sample` loaded 2048 strided 2-float pairs (16x cache-line traffic).  Loads whole warp-wide contiguous blocks spread over the row; sample-rank margin widened for the lower region count (`corr=4x` vs 2x); switch `GGML_CUDA_TOP_K_FILTER_COALESCED=0`; census under `GGML_CUDA_TOP_K_FILTER_CENSUS=1` | exact selected set (select still exact; 32K stats fallback 0, 131K fallback 602/983152 = 0.06 %).  `top_k_filter_sample`: 48.05 -> 30.9 ms @32K; **533.58 -> 161.20 ms @131K (-70 %)**.  `top_k_filter_select` 25.98 -> 27.47 ms @32K / 160.68 -> 225.13 ms @131K (more candidates from the wider margin) |
+| `0003-concat-cont-vectorized.patch` (`a216a012d`, base 0002) | 16-byte `uint4` fast paths for contiguous 4-byte `concat_cont` dim0/dim1 (alignment/shape guards, scalar fallback); switch `GGML_CUDA_CONCAT_CONT_VEC=0`; census `GGML_CUDA_CONCAT_CONT_CENSUS=1` | exact bit copies.  Isolated @32K: dim0 21.25 -> 19.83 ms, dim1 61.20 -> 52.64 ms (-10 ms total, 0.16 %); the copy is already near memory bandwidth after the tree; the larger indexer win is the tree |
+| `0004-indexer-concat-tree.patch` (`2b1a81005`, base 0003) | dense-parts indexer chained 16 `ggml_concat` left-to-right (8.4x final list volume).  Balanced concat tree (4x at 16 parts); same lists/order; switch `LLAMA_NEMOCHONK_INDEXER_CONCAT_TREE=0`; census `LLAMA_NC_TP_CENSUS=1` prints `NemoChonk indexer concat: tree=1 parts=16` | exact.  With 0003, `concat_cont<u32,1>` 62.44 -> 22.69 ms @32K (-64 %), 255.2 -> ~87 ms @131K (-66 %, ~-168 ms) |
+| `0005-hc-norm-bf16-elide-f32.patch` (`7f94c50b0`, base 0004) | `nmx_hc_read_norm_prefill_f32` skipped the F32 MUL output store when every consumer is a `MUL_MAT` served by `ggml_cuda_mul_mat_uses_bf16_src1_cache()` (the BF16 copy is still written; any other reader keeps F32); switch `GGML_CUDA_HC_NORM_BF16_ELIDE_F32=0`; census `NEMOCHONK_STEP6_PREFILL_NORM ... elide_f32=` under `LLAMA_NEMOCHONK_STEP6_CENSUS=1` (`elide_f32=256` of 400 launches elided: 284 `write_read_norm` + 116 `read_norm`; non-elided are DSA/top-k layers with an extra RMS_NORM reader and MoE layers with the F32 router `ffn_gate_inp` MUL_MAT) | exact.  `nmx_hc_read_norm_prefill_f32`: 541.66 -> 498.10 ms @32K (-8.0 %); 2181.60 -> 1981.12 ms @131K (-9.2 %, ~-200 ms) |
+| `0006-topk-filter-gather-blocks.patch` (`22928558d`, base 0005) | `top_k_filter_gather` grid 64 -> 8 blocks per row (same bytes/candidate set, fewer/longer blocks); switch `GGML_CUDA_TOP_K_FILTER_BLOCKS=64` restores 64; census prints `blocks=` | exact set.  @32K gather 38.61 ms (from 43.87 at 64 blocks baseline) -> 35.24 after 0007; @131K 576.33 -> 527.13 with both |
+| `0007-topk-filter-gather-vec4.patch` (`86a152b43`, base 0006) | aligned float4 gather path in `top_k_filter_gather` (4 keys/lane, one atomicAdd per 128 keys, same candidate set/order only within buffer); switch `GGML_CUDA_TOP_K_FILTER_GATHER_VEC=0`; census prints `gather_vec=` | exact set.  @32K gather 38.61 -> 35.24 ms (-8.7 %); @131K gather 557.30 -> 527.13 ms (-5.4 %).  Top-k filter trio net: 117.90 -> 95.17 ms @32K (-19 %), 1270.6 -> 913.4 ms @131K (-28 %, **-357 ms**) |
+| 6B existing (`0001`, `e0f521f1f`) | `ffn_act_f32` F32-store elision | re-measured in the final profiles: `ffn_act_f32_kernel` 86.61 -> 61.98 ms @32K (-28 %; isolated op-level in §6.1 was 86.6 -> 66.9 ms), 345.91 -> 240.66 ms @131K (-30 %, single profile) |
+
+**End-to-end paired `llama-bench` A/B (production shape; `MOE_EXPERT_HEATMAP=load` pinned for stable
+residency, NO `ROCBLAS_USE_HIPBLASLT` pin; on = all of 0001-0007, off = every switch above plus
+`GGML_CUDA_FFN_ACT_BF16_PRODUCER=0`):**
+
+- pp32768, two alternating pairs: on/off 4724.17 / 4580.43 (+3.14 %) and 4870.66 / 4739.16 (+2.77 %) ->
+  **~+3.0 %** prefill tok/s (`logs/w2-bench-32768-*.log`).
+- pp131072, one pair: on/off 4469.99 / 4333.01 = **+3.16 %** (`logs/w2-bench-131072-*.log`).
+- Kernel-time sum of the targeted exact deltas at 131K: ~-742 ms of the new changes (top-k -357,
+  concat dim1 ~-168, HC norm ~-200) + ~-98 ms from 6B = ~-840 ms = **~3.0 % of the 28.1 s r684 kernel
+  total**, consistent with the paired bench.  (Do not use the single-run profile totals: they also contain
+  the 5-8 % variance and the GDN fusion/heatmap drift above.)
+
+**Oracle checks on the final WIP build (before restoring `rdna-boosts`):**
+
+- 8K pinned Q8_K_XL `117 chars sha=77e8cc853f26`; 8K pinned Q4_K_XL `110 chars sha=c9756d944848`; short
+  Q4_K_XL `593 chars sha=6ef84c3c8334`.
+- 32K Q8_K_XL pinned n=20 (full prompt, `-c 33792`): default == all-off `126 chars sha=a72574d9fb01`
+  (the earlier 8dbd45929d2f in the session was the c=12288 truncated-prompt arm and is not the 32K anchor).
+- 131K Q8_K_XL pinned n=20: default == all-off `131 chars sha=8b1fde871b3a`.
+- 131K Q4_K_XL mirror pinned n=64: `329 chars sha=271c568b23d5` (gate 91 anchor).
+- Censuses (`-lv 4`): `top_k_filter sample: coalesced=1 samples=4096 cap=8192 blocks=8 gather_vec=1`;
+  `NEMOCHONK_STEP6_PREFILL_NORM dev=0 write_read_norm=284 read_norm=116 bf16_writes=400 elide_f32=256`;
+  `NemoChonk indexer concat: tree=1 parts=16`; `ffn_act_bf16_elide_f32 k=...`.
+- Patches 0001-0007 re-applied cleanly onto r684 `dc4e2bfc4` in a temp worktree; resulting tree equals
+  branch tip `86a152b43`.  `scripts/check-gpu-faults.sh --since "2 hours ago"`: clean.
+
+**Owed before any promotion (maintainer approval first):** `scripts/validate-set.sh` on the owning blocks
+(`0000`/`0007`/`0010`/`0012`/`0016` depending on fold; `top-k.cu`/`concat.cu`/`nemochonk.cpp`/`norm.cu`),
+`scripts/gate-nemochonk-prefill.sh` (gate 93: the top-k filter exact KLD row must still read 0.000000
+against `GGML_CUDA_TOP_K_FILTER=0`; the coalesced sample and balanced concat tree are exact-set changes),
+`gate-prefill-logits.sh` (including a decode-width `--ub 1` point), `gate-nemochonk-decode.sh` (gate 91),
+`gate-host-pool.sh`, `gate-moe-residency-repro.sh`, `check-shlib-symbols.sh`, cross-arch builds/coherence
+(`fingon` gfx1100, `halo` gfx1151), new rows in `scripts/numeric-defaults.tsv` and
+`ENVIRONMENT.md`/`DIAGNOSTIC.md` for the new switches/censuses, `INVARIANTS.md`/`WORKLOG.md`/`patches/README.md`
+when folded.  The coalesced-sample margin (`corr=4x`) is a tuning constant: if the gate's KLD run shows a
+worse fallback/candidate trade-off at another shape, tune it there, never the exactness rule.
+
+**Open questions for the maintainer:** (a) promote any/all of 0001-0007 now (each is exact and has its own
+switch), or keep collecting?  (b) the remaining large prefill buckets are at roofline or need structural
+changes (FA sparse union/summation at 11 %, GDN scan staging at 3.7 %, routed MXFP4 at 25 % peak / tail
+1.6 %, router F32 split at 60 % FP32 peak 1.6 %); (c) decode analysis above says the only remaining
+decode bytes lever is duplicate-expert grouping (~3 % of the routed 31 % share) -- not worth a block by
+itself; (d) FP4-L2/L3/L4 remain unmeasured/unpromoted leads.

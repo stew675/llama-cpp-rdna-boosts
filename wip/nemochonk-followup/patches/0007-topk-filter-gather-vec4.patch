@@ -1,0 +1,119 @@
+diff --git a/ggml/src/ggml-cuda/top-k.cu b/ggml/src/ggml-cuda/top-k.cu
+index b0dffa53a..5215b34ea 100644
+--- a/ggml/src/ggml-cuda/top-k.cu
++++ b/ggml/src/ggml-cuda/top-k.cu
+@@ -1,4 +1,5 @@
+ #include "common-context.cuh"
++#include <cstdint>
+ #include "common-reduce.cuh"
+ #include "argsort.cuh"
+ #include "top-k.cuh"
+@@ -377,7 +378,7 @@ static __global__ void top_k_filter_sample(
+ template<int BLOCK_SIZE, int BLOCKS>
+ static __global__ void top_k_filter_gather(
+         const float * __restrict__ src, top_k_filter_state * __restrict__ states, uint2 * __restrict__ candidates,
+-        int ncols, int nrows, int block_cols) {
++        int ncols, int nrows, int block_cols, const bool vec4) {
+     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+     const int row  = blockIdx.x / BLOCKS;
+     const int lane = threadIdx.x % warp_size;
+@@ -392,6 +393,55 @@ static __global__ void top_k_filter_gather(
+     const int64_t col_begin = (int64_t) (blockIdx.x % BLOCKS) * block_cols;
+     const int64_t col_end   = min(col_begin + block_cols, (int64_t) ncols);
+     int nequal = 0;
++    // WIP W2: float4 path: one 16-byte coalesced load and one atomicAdd per 128 keys instead of 32.
++    // The collected candidate set is identical; only its order within the buffer changes.
++    if (vec4) {
++        const ggml_cuda_thread_mask_t lmask = ((ggml_cuda_thread_mask_t) 1 << lane) - 1;
++        for (int64_t tile = col_begin; tile < col_end; tile += (int64_t) 4 * BLOCK_SIZE) {
++            const int64_t col_base = tile + (int64_t) 4 * threadIdx.x;
++            const bool in = col_base < col_end;
++            const float4 fv = in ? *reinterpret_cast<const float4 *>(row_src + col_base) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++            uint32_t key[4];
++            bool take[4];
++            key[0] = top_k_float_to_ordered(fv.x);
++            key[1] = top_k_float_to_ordered(fv.y);
++            key[2] = top_k_float_to_ordered(fv.z);
++            key[3] = top_k_float_to_ordered(fv.w);
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                nequal += in && key[j] == threshold;
++                take[j] = in && key[j] > threshold;
++            }
++            ggml_cuda_thread_mask_t taken[4];
++            int ntaken[4];
++            int total = 0;
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                taken[j] = ggml_cuda_ballot(take[j]);
++                ntaken[j] = ggml_cuda_popc(taken[j]);
++                total += ntaken[j];
++            }
++            if (total == 0) {
++                continue;
++            }
++            int base = 0;
++            if (lane == 0) {
++                base = atomicAdd(&state->n_greater, total);
++            }
++            base = warp_reduce_sum<warp_size>(base);
++            int off = 0;
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                if (take[j]) {
++                    const int pos = base + off + ggml_cuda_popc(taken[j] & lmask);
++                    if (pos < TOP_K_FILTER_CAP) {
++                        row_candidates[pos] = make_uint2(key[j], (uint32_t) (col_base + j));
++                    }
++                }
++                off += ntaken[j];
++            }
++        }
++    } else {
+     // the lanes of a warp leave the loop together
+     for (int64_t tile = col_begin; tile < col_end; tile += BLOCK_SIZE) {
+         const int64_t  col = tile + threadIdx.x;
+@@ -417,6 +467,7 @@ static __global__ void top_k_filter_gather(
+             }
+         }
+     }
++    }
+     nequal = warp_reduce_sum<warp_size>(nequal);
+     if (lane == 0 && nequal > 0) {
+         atomicAdd(&state->n_equal, nequal);
+@@ -566,12 +617,16 @@ static void top_k_filter_cuda(
+         const char * e = getenv("GGML_CUDA_TOP_K_FILTER_CENSUS");
+         return e != nullptr && e[0] != '\0' && atoi(e) != 0;
+     }();
++    static const bool gather_vec_on = [] {
++        const char * e = getenv("GGML_CUDA_TOP_K_FILTER_GATHER_VEC");
++        return e == nullptr || atoi(e) != 0;
++    }();
+     if (census) {
+         static bool logged = false;
+         if (!logged) {
+             logged = true;
+-            GGML_LOG_INFO("top_k_filter sample: coalesced=%d samples=%d cap=%d blocks=%d\n",
+-                    coalesced ? 1 : 0, TOP_K_FILTER_SAMPLES, TOP_K_FILTER_CAP, blocks);
++            GGML_LOG_INFO("top_k_filter sample: coalesced=%d samples=%d cap=%d blocks=%d gather_vec=%d\n",
++                    coalesced ? 1 : 0, TOP_K_FILTER_SAMPLES, TOP_K_FILTER_CAP, blocks, gather_vec_on ? 1 : 0);
+         }
+     }
+ 
+@@ -591,13 +646,14 @@ static void top_k_filter_cuda(
+         row_grid.x    += ggml_cuda_grid_stall_pad(row_grid, block, "top_k_filter") ? 1 : 0;
+         gather_grid.x += ggml_cuda_grid_stall_pad(gather_grid, block, "top_k_filter_gather") ? 1 : 0;
+ 
++        const bool vec4 = gather_vec_on && ((ncols & 3) == 0) && (((uintptr_t) src & 15) == 0);
+         top_k_filter_sample<BLOCK_SIZE><<<row_grid, block, 0, stream>>>(src, states, ncols, iter_nrows, sample_rank, coalesced);
+         if (old_blocks) {
+             top_k_filter_gather<BLOCK_SIZE, TOP_K_FILTER_BLOCKS_OLD><<<gather_grid, block, 0, stream>>>(
+-                src, states, candidates, ncols, iter_nrows, block_cols);
++                src, states, candidates, ncols, iter_nrows, block_cols, vec4);
+         } else {
+             top_k_filter_gather<BLOCK_SIZE, TOP_K_FILTER_BLOCKS><<<gather_grid, block, 0, stream>>>(
+-                src, states, candidates, ncols, iter_nrows, block_cols);
++                src, states, candidates, ncols, iter_nrows, block_cols, vec4);
+         }
+         top_k_filter_select<BLOCK_SIZE><<<row_grid, block, 0, stream>>>(
+             src, dst, states, candidates, ncols, iter_nrows, k);

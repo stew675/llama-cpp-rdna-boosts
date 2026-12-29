@@ -1,0 +1,62 @@
+diff --git a/src/models/nemochonk.cpp b/src/models/nemochonk.cpp
+index bcac6fcb1..13df1b528 100644
+--- a/src/models/nemochonk.cpp
++++ b/src/models/nemochonk.cpp
+@@ -5,6 +5,8 @@
+ #include "llama-memory-hybrid-idx.h"
+ #include "llama-memory-recurrent.h"
+ 
++#include <vector>
++
+ void llama_model_nemochonk::load_arch_hparams(llama_model_loader & ml) {
+     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,  hparams.f_norm_rms_eps);
+     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_EPS,      hparams.f_norm_eps);
+@@ -477,6 +479,24 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_top_k(llm_graph_input_
+             }
+         }
+ 
++        // WIP W2: concat the part index lists as a balanced tree when there are several parts.  The
++        // old left-to-right chain copied 2+3+...+n_parts part units (8.4x the final list at 16 parts);
++        // the tree copies 4x an n-th power of two.  Values are unchanged (ggml_concat of the same
++        // lists in order); LLAMA_NEMOCHONK_INDEXER_CONCAT_TREE=0 restores the linear chain.
++        static const bool concat_tree = [] {
++            const char * e = getenv("LLAMA_NEMOCHONK_INDEXER_CONCAT_TREE");
++            return e == nullptr || atoi(e) != 0;
++        }();
++        if (nc_tp_census && n_parts > 1) {
++            static bool logged = false;
++            if (!logged) {
++                logged = true;
++                LLAMA_LOG_INFO("%s: NemoChonk indexer concat: tree=%d parts=%lld\n",
++                               __func__, concat_tree ? 1 : 0, (long long) n_parts);
++            }
++        }
++        std::vector<ggml_tensor *> part_idx;
++        part_idx.reserve((size_t) n_parts);
+         ggml_tensor * indices = nullptr;
+         for (int64_t ip = 0, t0 = 0, nt = 0; ip < n_parts; ++ip, t0 += nt) {
+             nt = tokens/n_parts + (ip < tokens % n_parts ? 1 : 0); // no part larger than the one before
+@@ -498,7 +518,22 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_top_k(llm_graph_input_
+                 idx = ggml_all_gather(ctx0, idx);
+             }
+             ggml_build_forward_expand(gf, idx); // before the next part, which reuses the memory of the scores
+-            indices = indices ? ggml_concat(ctx0, indices, idx, 1) : idx;
++            if (!concat_tree) {
++                indices = indices ? ggml_concat(ctx0, indices, idx, 1) : idx;
++            } else {
++                part_idx.push_back(idx);
++            }
++        }
++        if (concat_tree) {
++            while (part_idx.size() > 1) {
++                std::vector<ggml_tensor *> next;
++                next.reserve((part_idx.size() + 1) / 2);
++                for (size_t j = 0; j < part_idx.size(); j += 2) {
++                    next.push_back(j + 1 < part_idx.size() ? ggml_concat(ctx0, part_idx[j], part_idx[j + 1], 1) : part_idx[j]);
++                }
++                part_idx.swap(next);
++            }
++            indices = part_idx.empty() ? nullptr : part_idx[0];
+         }
+         cb(indices, "indexer_top_k", il);
+         return indices;

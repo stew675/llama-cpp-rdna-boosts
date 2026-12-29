@@ -68,3 +68,16 @@ buffer, mirror 36.5/34.2/30.3 % arena at ub 8192/12288/16384, runme 45.1 %).  ST
 closed with reasons except the `ffn_act_f32` F32-store elision, implemented as a bit-identical WIP on local
 branch `wip/nemochonk-followup-r684` (`patches/0001-ffn-act-f32-elide-on-bf16-producer.patch`, §6.1).  FP4-L2..L6
 remain unmeasured leads.  Nothing is in `patches/` (delivery) yet and no `TODO.md` handle is taken.
+
+**Progress (2026-12-28, W2 later session).**  No delivery files touched; six exact WIP patches added on
+local branch `wip/nemochonk-followup-r684` (`patches/0002`-`0007`, on top of the 6B `0001`):
+coalesced/margined top-k filter sample, float4 + 8-block/row top-k gather, balanced indexer concat tree,
+uint4 `concat_cont`, and HC-norm F32-store elision when the BF16 src1 cache serves every consumer.  Measured
+targeted kernel deltas at 131K: top-k filter trio **-357 ms (-28 %)**, indexer concat **-168 ms (-66 %)**,
+HC norm **-200 ms (-9.2 %)**; 6B `ffn_act_f32` **-98 ms (-30 %)**; paired `llama-bench` A/B production shape:
+**+3.0 % pp32768, +3.2 % pp131072**.  All exact on the anchors (including 131K Q4 gate 91 `271c568b23d5`
+and 32K/131K Q8 default == all-off); full record, censuses, switches, oracle checks and owed gates in
+`MEASUREMENTS.md` §9 and `patches/README.md`.  Decode-only profile correction recorded in §9: routed and
+dense decode are at the HBM roofline; the old fillBuffer/gather decode shares were startup/prefill.
+`~/llama.cpp` restored to `rdna-boosts` r684 (`build-rocm` rebuilt).  Promotion / archive remain the
+maintainer's decision.

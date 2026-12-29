@@ -50,6 +50,39 @@ engine source code; this is an independent implementation on the llama.cpp deliv
   `efaa7f631349`, `f493353e8e60`, `09e9ab7224e3`, `8e2cac08f38f`) are historical (pre-r680/r684 decode changes); re-check
   with `scripts/gate-nemochonk-decode.sh` on the current tree before quoting any of them.
 
+## UPDATE 2026-12-28 (W2 — later session) — WIP optimization candidates on r684
+
+- **Nothing promoted; delivery untouched.**  `~/llama.cpp` was restored to `rdna-boosts` at `dc4e2bfc4`
+  and `build-rocm` rebuilt at the end.  Work is on local branch `wip/nemochonk-followup-r684` at
+  `86a152b43` (r684 + 6B + six new exact WIP commits), backed up as
+  `patches/0001-...` through `patches/0007-...` (each sequential; see `patches/README.md` and
+  `MEASUREMENTS.md` §9).
+- **Measured gains (all exact, `FEATURE=0` kill switch + census each):**
+  - `0002/0006/0007` top-k filter tuning: coalesced warp-block sample (+margin corr=4x), gather 8 blocks/row,
+    float4 gather.  Top-k filter trio (sample/gather/select): 1270.6 -> 913.4 ms @131K (-28 %, -357 ms);
+    117.9 -> 95.2 ms @32K (-19 %).  Sample alone 533.6 -> 161.2 ms @131K.
+  - `0004` balanced concat tree for indexer parts (+ `0003` uint4 `concat_cont`): `concat_cont<u32,1>`
+    62.4 -> 22.7 ms @32K (-64 %), 255.2 -> ~87 ms @131K (-66 %, ~-168 ms).
+  - `0005` HC norm F32-store elision when BF16 `bf16_src1_cache` serves every consumer:
+    `nmx_hc_read_norm_prefill_f32` 541.7 -> 498.1 ms @32K (-8 %), 2181.6 -> 1981.1 ms @131K (-9.2 %);
+    256/400 launches elided (the rest have an extra RMS_NORM or F32 router MUL_MAT reader).
+  - 6B (`0001`) re-measured: `ffn_act_f32_kernel` 86.6 -> 62.0 ms @32K, 345.9 -> 240.7 ms @131K.
+  - Paired `llama-bench` A/B (production shape, heatmap pinned, no hipBLASLt pin; on = 0001-0007, off =
+    all switches off): pp32768 +3.14 % / +2.77 % (two pairs); pp131072 +3.16 %.
+- **Oracles verified on the WIP build:** 8K Q8 pinned `77e8cc853f26`, 8K Q4 `c9756d944848`, short Q4
+  `6ef84c3c8334`; 32K Q8 pinned n=20 default == all-off `126 chars sha=a72574d9fb01`; 131K Q8 pinned n=20
+  default == all-off `131 chars sha=8b1fde871b3a`; 131K Q4 mirror n=64 `329 chars sha=271c568b23d5`
+  (gate 91 anchor); patches apply cleanly to r684; GPU journal clean (`check-gpu-faults.sh --since "2 hours ago"`).
+- **Decode profile correction (`MEASUREMENTS.md` §9):** the §7 decode percentages included startup/prefill
+  (`fillBuffer` and `moe_cache_gather` are not decode kernels); decode-only shares are dense Q8_0 ~67 %
+  plain / 55 % MTP-3 and routed MXFP4 17.5 % / 31.3 %, both at ~550-600 GB/s HBM roofline.  No large
+  decode-side lever remains without reducing bytes (duplicate-expert grouping ~3 % of routed max).
+- **Next:** maintainer decision on promoting any/all of 0001-0007 (owed gates listed in §9: `validate-set.sh`,
+  `gate-nemochonk-prefill.sh` gate 93, `gate-prefill-logits.sh`, `gate-nemochonk-decode.sh`, `gate-host-pool.sh`,
+  cross-arch, numeric/env docs), or continue with structural prefill items (FA sparse 11 %, GDN scan 3.7 %,
+  routed tail 1.6 %, router F32 1.6 %).  `NEXT-SESSION-PROMPT.md` still describes the pre-W2 state; read
+  `MEASUREMENTS.md` §9 for the current numbers.
+
 ## Delivery state at campaign open (2026-12-27; historical, pre-r684)
 
 - `origin/main` is **`a8d44f98`** (`r670` release actions; `release.json` = `v20-9c6a37dab-r670`, base

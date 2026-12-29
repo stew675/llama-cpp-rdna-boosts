@@ -1,0 +1,139 @@
+diff --git a/ggml/src/ggml-cuda/concat.cu b/ggml/src/ggml-cuda/concat.cu
+index c1ad6ceda..80783a958 100644
+--- a/ggml/src/ggml-cuda/concat.cu
++++ b/ggml/src/ggml-cuda/concat.cu
+@@ -72,6 +72,76 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE) concat_cont(con
+     }
+ }
+ 
++// WIP W2: 16-byte vectorised fast paths for the contiguous 4-byte-element concat (I32 top-k index
++// lists and F32 GDN q|k|v projections).  Every vector is still a plain copy: the result is
++// bit-identical to concat_cont.  =0 restores the scalar kernel (GGML_CUDA_CONCAT_CONT_VEC).
++template <typename T>
++static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE) concat_cont_vec_dim0(
++        const T * __restrict__ x, const T * __restrict__ y, T * __restrict__ dst,
++        int64_t ne00, int64_t ne0, int64_t rows, int64_t ne3,
++        size_t stride_x, size_t stride_y, size_t stride_dst) {
++    static_assert(sizeof(T) == 4, "concat_cont_vec_dim0 is the 4-byte-element fast path");
++    using V = uint4;
++    constexpr int VN = 16 / (int) sizeof(T);
++    const int64_t n0    = ne00 / VN;
++    const int64_t n1    = (ne0 - ne00) / VN;
++    const int64_t total = n0 + n1;
++    ggml_cuda_pdl_sync();
++    for (int64_t i3 = blockIdx.z; i3 < ne3; i3 += gridDim.z) {
++        const V * xv = reinterpret_cast<const V *>(x + i3 * stride_x);
++        const V * yv = reinterpret_cast<const V *>(y + i3 * stride_y);
++        V *       dv = reinterpret_cast<V *>(dst + i3 * stride_dst);
++        for (int64_t r = blockIdx.y; r < rows; r += gridDim.y) {
++            const V * xr = xv + r * n0;
++            const V * yr = yv + r * n1;
++            V *       dr = dv + r * total;
++            for (int64_t v = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; v < total;
++                    v += (int64_t) blockDim.x * gridDim.x) {
++                dr[v] = v < n0 ? xr[v] : yr[v - n0];
++            }
++        }
++    }
++}
++
++template <typename T>
++static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE) concat_cont_vec_dim1(
++        const T * __restrict__ x, const T * __restrict__ y, T * __restrict__ dst,
++        int64_t n0, int64_t n1, int64_t ne2, int64_t ne3,
++        size_t stride_x, size_t stride_y, size_t stride_dst) {
++    static_assert(sizeof(T) == 4, "concat_cont_vec_dim1 is the 4-byte-element fast path");
++    using V = uint4;
++    ggml_cuda_pdl_sync();
++    const int64_t total = n0 + n1;
++    for (int64_t i3 = blockIdx.z; i3 < ne3; i3 += gridDim.z) {
++        const V * xv = reinterpret_cast<const V *>(x + i3 * stride_x);
++        const V * yv = reinterpret_cast<const V *>(y + i3 * stride_y);
++        V *       dv = reinterpret_cast<V *>(dst + i3 * stride_dst);
++        for (int64_t i2 = blockIdx.y; i2 < ne2; i2 += gridDim.y) {
++            const V * xp = xv + i2 * n0;
++            const V * yp = yv + i2 * n1;
++            V *       dp = dv + i2 * total;
++            for (int64_t v = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; v < n0;
++                    v += (int64_t) blockDim.x * gridDim.x) {
++                dp[v] = xp[v];
++            }
++            for (int64_t v = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; v < n1;
++                    v += (int64_t) blockDim.x * gridDim.x) {
++                dp[n0 + v] = yp[v];
++            }
++        }
++    }
++}
++
++template <typename T>
++static bool concat_cont_vec_ok(const void * x, const void * y, const void * d) {
++    if constexpr (sizeof(T) != 4) {
++        GGML_UNUSED(x); GGML_UNUSED(y); GGML_UNUSED(d);
++        return false;
++    }
++    const uintptr_t a = (uintptr_t) x | (uintptr_t) y | (uintptr_t) d;
++    return (a & 15u) == 0u;
++}
++
+ template <typename T>
+ static void concat_cont_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+                              int dim, cudaStream_t stream) {
+@@ -96,6 +166,57 @@ static void concat_cont_cuda(const ggml_tensor * src0, const ggml_tensor * src1,
+     const dim3 grid(static_cast<unsigned int>(std::min<int64_t>(blocks_x, INT32_MAX)),
+                     static_cast<unsigned int>(std::min<int64_t>(ne3, 65535)));
+ 
++    static const bool vec_on = [] {
++        const char * e = getenv("GGML_CUDA_CONCAT_CONT_VEC");
++        return e == nullptr || atoi(e) != 0;
++    }();
++    static const bool census = [] {
++        const char * e = getenv("GGML_CUDA_CONCAT_CONT_CENSUS");
++        return e != nullptr && e[0] != '\0' && atoi(e) != 0;
++    }();
++    if constexpr (sizeof(T) == 4) {
++        constexpr int64_t VN = 4;
++        if (vec_on && concat_cont_vec_ok<T>(x, y, dst_d)) {
++            if (dim == 0) {
++                const int64_t rows = ne1 * ne2;
++                if (ne00 % VN == 0 && (ne0 - ne00) % VN == 0 &&
++                        (ne3 == 1 || (stride_x % VN == 0 && stride_y % VN == 0 && stride_dst % VN == 0))) {
++                    const int64_t nvec = ne0 / VN;
++                    const dim3 vg(static_cast<unsigned int>(std::min<int64_t>((nvec + CUDA_CONCAT_BLOCK_SIZE - 1) / CUDA_CONCAT_BLOCK_SIZE, 65535)),
++                                  static_cast<unsigned int>(std::min<int64_t>(rows, 65535)),
++                                  static_cast<unsigned int>(std::min<int64_t>(ne3, 65535)));
++                    const ggml_cuda_kernel_launch_params launch_params(vg, CUDA_CONCAT_BLOCK_SIZE, 0, stream);
++                    if (census) {
++                        static bool logged = false;
++                        if (!logged) { logged = true; GGML_LOG_INFO("concat_cont vec: dim=0 elem=%zu\n", sizeof(T)); }
++                    }
++                    ggml_cuda_kernel_launch(concat_cont_vec_dim0<T>, launch_params, x, y, dst_d,
++                                            ne00, ne0, rows, ne3, stride_x, stride_y, stride_dst);
++                    return;
++                }
++            } else if (dim == 1) {
++                const int64_t p0 = ne0 * ne01;
++                const int64_t p1 = ne0 * (ne1 - ne01);
++                if (p0 % VN == 0 && p1 % VN == 0 &&
++                        (ne2 == 1 || (stride_x % VN == 0 && stride_y % VN == 0 && stride_dst % VN == 0)) &&
++                        (ne3 == 1 || (stride_x % VN == 0 && stride_y % VN == 0 && stride_dst % VN == 0))) {
++                    const int64_t n0 = p0 / VN, n1 = p1 / VN;
++                    const int64_t nvec = std::max(n0, n1);
++                    const dim3 vg(static_cast<unsigned int>(std::min<int64_t>((nvec + CUDA_CONCAT_BLOCK_SIZE - 1) / CUDA_CONCAT_BLOCK_SIZE, 65535)),
++                                  static_cast<unsigned int>(std::min<int64_t>(ne2, 65535)),
++                                  static_cast<unsigned int>(std::min<int64_t>(ne3, 65535)));
++                    if (census) {
++                        static bool logged = false;
++                        if (!logged) { logged = true; GGML_LOG_INFO("concat_cont vec: dim=1 elem=%zu\n", sizeof(T)); }
++                    }
++                    concat_cont_vec_dim1<T><<<vg, CUDA_CONCAT_BLOCK_SIZE, 0, stream>>>(x, y, dst_d, n0, n1, ne2, ne3,
++                                                                                      stride_x, stride_y, stride_dst);
++                    return;
++                }
++            }
++        }
++    }
++
+     if (dim == 0) {
+         const ggml_cuda_kernel_launch_params launch_params(grid, CUDA_CONCAT_BLOCK_SIZE, 0, stream);
+         ggml_cuda_kernel_launch(concat_cont<T, 0>, launch_params, x, y, dst_d, ne00, ne01, ne02, ne0, ne1, ne2, ne3,
