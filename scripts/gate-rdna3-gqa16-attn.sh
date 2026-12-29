@@ -3,7 +3,7 @@
 #
 # WHY THIS EXISTS
 #   Block `0016` adds a RDNA3_0 GQA-16 WMMA attention kernel for head 128 / q8_0 K/V (prefill Q >= 192,
-#   decode/verify Q <= 8; `GGML_CUDA_PP_ATTN_RDNA3=0` / `GGML_CUDA_DEC_ATTN_RDNA3=0`) and a one-launch
+#   decode/verify and short-read Q <= 48; `GGML_CUDA_PP_ATTN_RDNA3=0` / `GGML_CUDA_DEC_ATTN_RDNA3=0`) and a one-launch
 #   DFlash-2 dynamic-convolution fusion (`GGML_CUDA_FUSE_DFLASH_CONV`, default RDNA3_0, `=1` every device).
 #   The attention kernel is a numeric family switch (KLD points in `scripts/numeric-defaults.tsv`), so the
 #   oracles here are: the op matrix (including finite packed-mask biases, derived masks and prefill widths),
@@ -22,7 +22,8 @@
 #                    kernel); `test-backend-ops -o FLASH_ATTN_EXT -p iq4_nl` passes with the opt-in on;
 #                    the default iq4_nl greedy text equals `GGML_CUDA_PP_ATTN_RDNA3=0`.
 #     op matrix      test-backend-ops -o FLASH_ATTN_EXT passes (includes the finite-mask-bias, derived and
-#                    multi-stream cases added in r638, and the iq4_nl cases added in r650)
+#                    multi-stream cases added in r638, the iq4_nl cases added in r650, and the short-read
+#                    Q=9..48 cases added in r687; the width probe stays the unchanged W=1..8 band)
 #     switches       `GGML_CUDA_PP_ATTN_RDNA3=0` and `GGML_CUDA_DEC_ATTN_RDNA3=0` exits 0
 #   other arch:
 #     inert          default == `GGML_CUDA_PP_ATTN_RDNA3=0` == `GGML_CUDA_DEC_ATTN_RDNA3=0` greedy text,

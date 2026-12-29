@@ -4574,3 +4574,24 @@ with `RESOLUTION.md`.
 **Numbers.**  Exact: ctx 16384 chunks 1 ub 1024 q8_0 1 GPU `-ncmoe 40 -lme mirror` pinned, default vs the three top-k switches off **0.000000 / 100.000 %** (base PPL 3.6965, identical logits sha256 `70f4b7f5cf15edc5d7a3f215780b16864d5454e4a43ae0b8960e22ddc95bbf72`), vs all seven W2 switches off **0.000000 / 100.000 %** (same sha256), vs `GGML_CUDA_TOP_K_FILTER=0` **0.000000 / 100.000 %** (base PPL 3.6965); pinned 32K/131K Q8_K_XL anchors default == all-off (`a72574d9fb01` / `8b1fde871b3a`).  Censuses: `top_k_filter sample: coalesced=1 blocks=8 gather_vec=1` vs off `0/64/0`; `indexer concat: tree=1 parts=16` vs off `tree=0`; `concat_cont vec: dim=0/1 elem=4` vs off absent; unpinned `elide_f32=256` of `write_read_norm=284 read_norm=116 bf16_writes=400`, `ffn_act_bf16_elide_f32` fired, both 0/absent under the switches.  Measured gains: top-k trio -28 % @131K / -19 % @32K; indexer concat -66 % @131K / -64 % @32K; HC norm -9.2 % @131K / -8.0 % @32K; 6B -30 % @131K; paired `llama-bench` pp32768 +3.14 % / +2.77 %, pp131072 +3.16 %.  `gate-prefill-logits.sh`, gate 93 `scripts/gate-nemochonk-prefill.sh`, gate 91 `scripts/gate-nemochonk-decode.sh`, `gate-host-pool.sh`, `gate-moe-residency-repro.sh`, `gate-moe-devremap-partial.sh` PASS on the final tree; GPU journals clean.
 
 **Record.**  `scripts/numeric-defaults.tsv` rows `r686-nemochonk-topk-filter-tuning` and `r686-nemochonk-concat-hc-ffn-elide`; `INVARIANTS.md` r686; `DIAGNOSTIC.md` / `ENVIRONMENT.md` §77; `patches/README.md` 261228.035; `WORKLOG.md` 261228.035 + 261229.001; `archive/work/nemochonk-followup/` with `RESOLUTION.md` and `MEASUREMENTS.md` §9.
+
+## 143 (r687, contributor PR #683, block `0016`) -- RDNA3_0 split-key attention short-read threshold raised to 48 tokens: same width-pure family, new reaching points measured
+
+**Claim.**  Raising `P3_MAXQ_DEC` from 8 to 48 in `fattn-prefill-rdna3.cu` moves attention batches of 9..48 tokens
+from the generic kernel to the existing RDNA3_0 split-key family (`p3_decode`, fixed 96-part key partition).  It
+does not touch the W=1..8 decode/verify band (the threshold was already >= 8 and the 1..48 kernel is the same
+code), and it does not add a kernel family: 1..48 now share the split-key kernel, 49..191 stay generic, `>=192`
+prefill keeps the single-part path.  It is not bit-identical to the generic kernel at 9..48 (the PR discloses
+this), so the new reaching widths are recorded as family-switch rows `r687-dec-attn-rdna3-ub16` and
+`-ub48` (ub16 0.000428 / 98.431 % vs control 0.000536 / 99.216 %, base PPL 4.7906; ub48 0.000344 / 99.608 %
+vs control 0.000462 / 99.608 %, base PPL 4.7790) beside `r638-dec-attn-rdna3`.
+
+**Rule.**  A threshold raise onto an existing default-on numeric family is still a default-on numeric change:
+the new reaching widths need their own points (or a point that reaches them), and an op-matrix case set that
+exercises the new range (9/16/32/48 packed + derived) because the W=1..8 width probe is vacuous for it.  Do not
+widen `P3_MAXQ_DEC` further without re-measuring the crossover (the contributor measured the two kernels about
+even at 64 and the split-key one 5-7 % slower at 96) and the scratch cost (~1.5 MiB/token on a 32-head model).
+
+**Record.**  `scripts/numeric-defaults.tsv` rows `r687-dec-attn-rdna3-ub16` / `-ub48`; `INVARIANTS.md` r687;
+`DIAGNOSTIC.md` / `ENVIRONMENT.md` §8; `patches/README.md` 261229.002; `benchmarks/2026-12-29-pr683-attn-dec48.md`;
+`archive/work/pr-683-attn-dec48-gfx11-r682/RESOLUTION.md`; `WORKLOG.md` 261229.002.

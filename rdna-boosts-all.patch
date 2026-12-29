@@ -36705,7 +36705,7 @@ index 143cff0c6..d0ab5dc77 100644
 +EXTERN_DECL_FATTN_MMA_F16_HEADS(GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3);
 diff --git a/ggml/src/ggml-cuda/fattn-prefill-rdna3.cu b/ggml/src/ggml-cuda/fattn-prefill-rdna3.cu
 new file mode 100644
-index 000000000..1b44f2bef
+index 000000000..f113fd404
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/fattn-prefill-rdna3.cu
 @@ -0,0 +1,604 @@
@@ -36731,8 +36731,8 @@ index 000000000..1b44f2bef
 +// The mask is the derived form (cell positions and per-token visible ranges, src[GGML_FA_EXT_SRC_KQ_DERIVED_*]) or the packed
 +// f16 one, of which only -inf or not is read.
 +//
-+// Decode and verify batches (1..8 tokens) take the same kernel with 4 tokens per block and the keys split into parts, one block
-+// per part, KV head and 4 tokens; flash_attn_combine_results adds the parts up.
++// Decode, verify and short-read batches (1..48 tokens) take the same kernel with 4 tokens per block and the keys split
++// into parts, one block per part, KV head and 4 tokens; flash_attn_combine_results adds the parts up.
 +
 +#include "fattn-prefill-rdna3.cuh"
 +#include "common-reduce.cuh"
@@ -36760,10 +36760,10 @@ index 000000000..1b44f2bef
 +static constexpr int P3_VSTR = P3_TILE + 8; // sV row stride (halves)
 +static constexpr int P3_PF   = 2;           // fragments read ahead of their WMMAs
 +static constexpr int P3_ND   = P3_D / 16;   // WMMA steps over the head dimension
-+static constexpr int P3_MAXQ_DEC = 8;       // widest decode / verify batch
++static constexpr int P3_MAXQ_DEC = 48;      // widest batch with the keys in parts (about even with the generic kernel at ~64, behind it above)
 +static constexpr int P3_MAX_PARTS = 96;     // fixed decode key-part count: a tile is always part t % P3_MAX_PARTS, so the
 +                                            // split does not move with the padded KV extent or the query width
-+static constexpr int P3_MINQ = 192;         // below this the generic kernel is as fast or faster (crossover ~110)
++static constexpr int P3_MINQ = 192;         // from here on the keys in one part; the generic kernel takes the batches in between
 +
 +#if P3_RDNA3
 +typedef _Float16 p3_half2  __attribute__((ext_vector_type(2)));
@@ -37273,8 +37273,8 @@ index 000000000..1b44f2bef
 +    }
 +}
 +
-+// Decode and verify batches: the keys in parts, added up by the generic path's combine kernel, which also publishes the Q8_1 copy
-+// of the output for the projection that follows (as launch_fattn does).
++// Decode, verify and short-read batches: the keys in parts, added up by the generic path's combine kernel, which also publishes
++// the Q8_1 copy of the output for the projection that follows (as launch_fattn does).
 +static void p3_decode(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 +    const int n_tiles = (int) (dst->src[1]->ne[1] / P3_TILE);
 +    // the partition stride is the fixed P3_MAX_PARTS; only the active prefix of parts is launched and combined
@@ -235044,7 +235044,7 @@ index 000000000..4c503f07e
 +    return n_ok == results.size() ? 0 : 1;
 +}
 diff --git a/tests/test-backend-ops/attention.cpp b/tests/test-backend-ops/attention.cpp
-index ded54f5b6..7852e2b89 100644
+index ded54f5b6..dc9eaa9aa 100644
 --- a/tests/test-backend-ops/attention.cpp
 +++ b/tests/test-backend-ops/attention.cpp
 @@ -335,8 +335,12 @@ struct test_flash_attn_ext : public test_case {
@@ -235351,7 +235351,7 @@ index ded54f5b6..7852e2b89 100644
                                                          // DeepSeek MLA: the V cache is a sub-view of the K cache
                                                          const bool v_is_view_of_k = hsk == 576;
                                                          test_cases.emplace_back(new test_flash_attn_ext(
-@@ -1644,6 +1859,67 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+@@ -1644,6 +1859,78 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
          }
      }
  
@@ -235395,8 +235395,9 @@ index ded54f5b6..7852e2b89 100644
 +        }
 +    }
 +
-+    // RDNA3_0 dedicated head-128 GQA-16 q8_0 / iq4_nl prefill path (Q >= 192): a packed mask with finite
-+    // biases and a fully-masked interior run, and the derived mask form with a hole.
++    // RDNA3_0 dedicated head-128 GQA-16 q8_0 / iq4_nl attention: the split-key path serves decode/verify and
++    // short-read batches up to 48 tokens (P3_MAXQ_DEC), and prefill takes Q >= 192.  Prefill: a packed mask with
++    // finite biases and a fully-masked interior run, and the derived mask form with a hole.
 +    for (ggml_type type_KV : {GGML_TYPE_Q8_0, GGML_TYPE_IQ4_NL}) {
 +        for (int64_t kv : {512, 2048}) {
 +            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, kv, 256, true, false, 0, 0, GGML_PREC_F32,
@@ -235404,9 +235405,19 @@ index ded54f5b6..7852e2b89 100644
 +            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, kv, 256, false, false, 0, 0, GGML_PREC_F32,
 +                                type_KV, type_KV, {0, 1, 2, 3}, true, false, 0, 0, 1, false, true, true, false));
 +        }
-+        // Multi-stream decode/verify on the same path (stream offsets in Q/K/V/dst).
-+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 2}, 512, 8, true, false, 0, 0, GGML_PREC_F32,
-+                            type_KV, type_KV));
++        // Short-read band (Q = 9..48): widths just past the 8-token decode/verify band, a non-multiple of
++        // the kernel's 4-token block and the 48-token ceiling, packed (finite bias + hole) and derived.
++        for (int nb : {9, 16, 32, 48}) {
++            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 2048, nb, true, false, 0, 0, GGML_PREC_F32,
++                                type_KV, type_KV, {0, 2, 1, 3}, true, false, 0, 0, 1, false, false, false, true));
++            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 2048, nb, false, false, 0, 0, GGML_PREC_F32,
++                                type_KV, type_KV, {0, 2, 1, 3}, true, false, 0, 0, 1, false, true, false, false));
++        }
++        // Multi-stream decode/verify on the same path (stream offsets in Q/K/V/dst), including a short-read width.
++        for (int nb : {8, 16}) {
++            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 2}, 512, nb, true, false, 0, 0, GGML_PREC_F32,
++                                type_KV, type_KV));
++        }
 +    }
 +    // iq4_nl decode/verify widths, packed and derived mask, in the memory layout of the KV cache.
 +    for (int nb : {1, 4, 8}) {
@@ -235419,7 +235430,7 @@ index ded54f5b6..7852e2b89 100644
      // Small head sizes can need fewer threads than the default scalar Vulkan workgroup.
      for (int h : {8, 16}) {
          for (int nb : {1, 5}) {
-@@ -1704,6 +1980,47 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+@@ -1704,6 +1991,47 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
          }
      }
  
@@ -235467,7 +235478,7 @@ index ded54f5b6..7852e2b89 100644
      test_cases.emplace_back(new test_flash_attn_ext( 96,  64, 4, {1, 1}, 256, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3));
      test_cases.emplace_back(new test_flash_attn_ext(128,  96, 4, {1, 1}, 256, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3));
      test_cases.emplace_back(new test_flash_attn_ext(192, 128, 4, {1, 1}, 256, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3));
-@@ -1898,6 +2215,18 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+@@ -1898,6 +2226,18 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
      test_cases.emplace_back(new test_flash_attn_ext(80, 80, 4, {1, 1}, 65, 65, false, false));
      test_cases.emplace_back(new test_flash_attn_ext(72, 72, 4, {1, 1}, 65, 65, false, false));
  
@@ -235486,7 +235497,7 @@ index ded54f5b6..7852e2b89 100644
      // Sliding windows without the sparse hint: circular cache slots, empty splits, and partial blocks.
      for (int64_t gqa : {1, 6}) {
          for (int64_t nb : {1, 4}) {
-@@ -1917,6 +2246,11 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+@@ -1917,6 +2257,11 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
      // sparse mask with large batch size
      test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
      test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2048));
@@ -235498,7 +235509,7 @@ index ded54f5b6..7852e2b89 100644
      test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {16, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true,   512));
      test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {16, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true,  2048));
      test_cases.emplace_back(new test_flash_attn_ext(256, 256, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
-@@ -1928,6 +2262,10 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+@@ -1928,6 +2273,10 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
      test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 8192, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
      test_cases.emplace_back(new test_flash_attn_ext(256, 256, 1, {12, 2}, 8192, 67, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
  
@@ -235509,7 +235520,7 @@ index ded54f5b6..7852e2b89 100644
      // sparse mask + quantized cache
      test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, { 8, 1}, 4096,  1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 512));
      test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 512));
-@@ -2027,11 +2365,14 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+@@ -2027,11 +2376,14 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
      test_cases.emplace_back(new test_flash_attn_ext(128, 128, 80, {4, 1}, 512, 8, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
  
      // Folded CM2 rows: large GQA groups, padded masks, permuted Q, and padded head dimensions.
@@ -235529,7 +235540,7 @@ index ded54f5b6..7852e2b89 100644
      test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, { 3, 1},  512,  32, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
  
      // GQA with more query tokens than tile rows still uses split_k; one KV head so devices with few cores split too
-@@ -2100,6 +2441,53 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+@@ -2100,6 +2452,53 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
      test_cases.emplace_back(new test_flash_attn_ext(192, 128, 8, {8, 1}, 4096, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
      test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {20, 1}, 512, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true));
  
@@ -235583,7 +235594,7 @@ index ded54f5b6..7852e2b89 100644
      // FLASH_ATTN_EXT decode with more q heads per kv head than one workgroup's rows (MLA with 128 heads; large GQA)
      for (int kv : { 113, 512, 4096 }) {
          test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {128, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true));
-@@ -2150,6 +2538,109 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+@@ -2150,6 +2549,109 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
      test_cases.emplace_back(new test_flash_attn_ext_large_logits(128, 128,  4, {4, 1}, 1024, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
      test_cases.emplace_back(new test_flash_attn_ext_large_logits(128, 128,  4, {4, 1}, 1024, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0));
      test_cases.emplace_back(new test_flash_attn_ext_large_logits(128, 128,  4, {4, 1}, 1024, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0));
@@ -235693,7 +235704,7 @@ index ded54f5b6..7852e2b89 100644
      // lightning_indexer
      for (int kv : { 256 }) {
          for (int bs : { 1, 512 }) {
-@@ -2169,6 +2660,17 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+@@ -2169,6 +2671,17 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
          }
      }
  
@@ -235711,7 +235722,7 @@ index ded54f5b6..7852e2b89 100644
      // Token and key tails of the vector (batch < 8) and XMX indexer kernels; 129 tokens span two work-groups.
      for (int kv : { 255, 4097 }) {
          for (int bs : { 1, 7, 8, 33, 129 }) {
-@@ -2285,6 +2787,23 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+@@ -2285,6 +2798,23 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
      test_cases.emplace_back(new test_flash_attn_ext(64, 64, 8, {8, 1}, 7680,   1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
      test_cases.emplace_back(new test_flash_attn_ext(64, 64, 8, {8, 1}, 7680, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
  
@@ -235735,7 +235746,7 @@ index ded54f5b6..7852e2b89 100644
      // sparse decode at long context
      test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 49152, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,    0));
      test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 49152, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2048));
-@@ -2360,10 +2879,10 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+@@ -2360,10 +2890,10 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
  
      // Padded masks also exercise mask-opt with folded CM2 rows.
      for (int hs : {128, 256}) {
@@ -235750,7 +235761,7 @@ index ded54f5b6..7852e2b89 100644
      }
  
      // MLA decode (GLM-4.7-Flash / DeepSeek: 20 q heads on one latent kv head, head size 576/512)
-@@ -2455,4 +2974,25 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+@@ -2455,4 +2985,25 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
              test_cases.emplace_back(new test_top_k_rows(type, n_kv, 4, n_kv/4, 512, 3, true, 512, 1, 2024, true, 8));
          }
      }

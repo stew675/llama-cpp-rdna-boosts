@@ -1,4 +1,4 @@
-From 024b6c354178d4ae5732b54dc169d21b52f37265 Mon Sep 17 00:00:00 2001
+From d7c4476cc616ab7a0fd20f7582be172c5ad7f6d5 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:55 -0600
 Subject: [PATCH 16/20] rdna-boosts: block 0016: the server: prompt admission,
@@ -319,7 +319,7 @@ again; an older conversation is evicted instead.  `tools/server/tests/unit/test_
  src/llama-memory.h                            |    2 +
  src/models/qwen4exp.cpp                       |  104 +-
  tests/test-backend-meta-plan.cpp              |  708 ++
- tests/test-backend-ops/attention.cpp          |   19 +-
+ tests/test-backend-ops/attention.cpp          |   34 +-
  tests/test-recurrent-state-depth.cpp          |  330 +
  tests/test-server-component.cpp               |  204 +
  tools/server/README.md                        |   24 +-
@@ -332,7 +332,7 @@ again; an older conversation is evicted instead.  `tools/server/tests/unit/test_
  tools/server/server-slot-sched.h              |   61 +
  tools/server/server-task.h                    |    9 +-
  .../tests/unit/test_kv_keep_only_active.py    |  131 +-
- 63 files changed, 16336 insertions(+), 1168 deletions(-)
+ 63 files changed, 16349 insertions(+), 1170 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/allreduce-module.h
  create mode 100644 ggml/src/ggml-cuda/allreduce-q8.cuh
  create mode 100644 ggml/src/ggml-cuda/dflash-conv.cu
@@ -3731,7 +3731,7 @@ index 000000000..4e0308521
 +int ggml_cuda_dflash_conv_match(const ggml_cgraph * cgraph, int i, int device, ggml_tensor ** coeff, ggml_tensor ** dst);
 diff --git a/ggml/src/ggml-cuda/fattn-prefill-rdna3.cu b/ggml/src/ggml-cuda/fattn-prefill-rdna3.cu
 new file mode 100644
-index 000000000..1b44f2bef
+index 000000000..f113fd404
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/fattn-prefill-rdna3.cu
 @@ -0,0 +1,604 @@
@@ -3757,8 +3757,8 @@ index 000000000..1b44f2bef
 +// The mask is the derived form (cell positions and per-token visible ranges, src[GGML_FA_EXT_SRC_KQ_DERIVED_*]) or the packed
 +// f16 one, of which only -inf or not is read.
 +//
-+// Decode and verify batches (1..8 tokens) take the same kernel with 4 tokens per block and the keys split into parts, one block
-+// per part, KV head and 4 tokens; flash_attn_combine_results adds the parts up.
++// Decode, verify and short-read batches (1..48 tokens) take the same kernel with 4 tokens per block and the keys split
++// into parts, one block per part, KV head and 4 tokens; flash_attn_combine_results adds the parts up.
 +
 +#include "fattn-prefill-rdna3.cuh"
 +#include "common-reduce.cuh"
@@ -3786,10 +3786,10 @@ index 000000000..1b44f2bef
 +static constexpr int P3_VSTR = P3_TILE + 8; // sV row stride (halves)
 +static constexpr int P3_PF   = 2;           // fragments read ahead of their WMMAs
 +static constexpr int P3_ND   = P3_D / 16;   // WMMA steps over the head dimension
-+static constexpr int P3_MAXQ_DEC = 8;       // widest decode / verify batch
++static constexpr int P3_MAXQ_DEC = 48;      // widest batch with the keys in parts (about even with the generic kernel at ~64, behind it above)
 +static constexpr int P3_MAX_PARTS = 96;     // fixed decode key-part count: a tile is always part t % P3_MAX_PARTS, so the
 +                                            // split does not move with the padded KV extent or the query width
-+static constexpr int P3_MINQ = 192;         // below this the generic kernel is as fast or faster (crossover ~110)
++static constexpr int P3_MINQ = 192;         // from here on the keys in one part; the generic kernel takes the batches in between
 +
 +#if P3_RDNA3
 +typedef _Float16 p3_half2  __attribute__((ext_vector_type(2)));
@@ -4299,8 +4299,8 @@ index 000000000..1b44f2bef
 +    }
 +}
 +
-+// Decode and verify batches: the keys in parts, added up by the generic path's combine kernel, which also publishes the Q8_1 copy
-+// of the output for the projection that follows (as launch_fattn does).
++// Decode, verify and short-read batches: the keys in parts, added up by the generic path's combine kernel, which also publishes
++// the Q8_1 copy of the output for the projection that follows (as launch_fattn does).
 +static void p3_decode(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 +    const int n_tiles = (int) (dst->src[1]->ne[1] / P3_TILE);
 +    // the partition stride is the fixed P3_MAX_PARTS; only the active prefix of parts is launched and combined
@@ -21610,7 +21610,7 @@ index 9bb47aa74..4c503f07e 100644
      for (const auto & r : results) {
          n_ok += r.ok ? 1 : 0;
 diff --git a/tests/test-backend-ops/attention.cpp b/tests/test-backend-ops/attention.cpp
-index b004e841a..7852e2b89 100644
+index b004e841a..dc9eaa9aa 100644
 --- a/tests/test-backend-ops/attention.cpp
 +++ b/tests/test-backend-ops/attention.cpp
 @@ -1800,7 +1800,6 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
@@ -21621,10 +21621,15 @@ index b004e841a..7852e2b89 100644
      for (int hsk : { 40, 64, 72, 80, 96, 112, 128, 192, 256, 320, 512, 576 }) {
          for (int hsv : { 40, 64, 72, 80, 96, 112, 128, 192, 256, 512 }) {
              if (hsk != 96 && hsk != 192 && hsk != 320 && hsk != 576 && hsk != hsv) continue;
-@@ -1902,7 +1901,22 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+@@ -1900,9 +1899,35 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+         }
+     }
  
-     // RDNA3_0 dedicated head-128 GQA-16 q8_0 / iq4_nl prefill path (Q >= 192): a packed mask with finite
-     // biases and a fully-masked interior run, and the derived mask form with a hole.
+-    // RDNA3_0 dedicated head-128 GQA-16 q8_0 / iq4_nl prefill path (Q >= 192): a packed mask with finite
+-    // biases and a fully-masked interior run, and the derived mask form with a hole.
++    // RDNA3_0 dedicated head-128 GQA-16 q8_0 / iq4_nl attention: the split-key path serves decode/verify and
++    // short-read batches up to 48 tokens (P3_MAXQ_DEC), and prefill takes Q >= 192.  Prefill: a packed mask with
++    // finite biases and a fully-masked interior run, and the derived mask form with a hole.
 +    for (ggml_type type_KV : {GGML_TYPE_Q8_0, GGML_TYPE_IQ4_NL}) {
 +        for (int64_t kv : {512, 2048}) {
 +            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, kv, 256, true, false, 0, 0, GGML_PREC_F32,
@@ -21632,9 +21637,19 @@ index b004e841a..7852e2b89 100644
 +            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, kv, 256, false, false, 0, 0, GGML_PREC_F32,
 +                                type_KV, type_KV, {0, 1, 2, 3}, true, false, 0, 0, 1, false, true, true, false));
 +        }
-+        // Multi-stream decode/verify on the same path (stream offsets in Q/K/V/dst).
-+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 2}, 512, 8, true, false, 0, 0, GGML_PREC_F32,
-+                            type_KV, type_KV));
++        // Short-read band (Q = 9..48): widths just past the 8-token decode/verify band, a non-multiple of
++        // the kernel's 4-token block and the 48-token ceiling, packed (finite bias + hole) and derived.
++        for (int nb : {9, 16, 32, 48}) {
++            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 2048, nb, true, false, 0, 0, GGML_PREC_F32,
++                                type_KV, type_KV, {0, 2, 1, 3}, true, false, 0, 0, 1, false, false, false, true));
++            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 2048, nb, false, false, 0, 0, GGML_PREC_F32,
++                                type_KV, type_KV, {0, 2, 1, 3}, true, false, 0, 0, 1, false, true, false, false));
++        }
++        // Multi-stream decode/verify on the same path (stream offsets in Q/K/V/dst), including a short-read width.
++        for (int nb : {8, 16}) {
++            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 2}, 512, nb, true, false, 0, 0, GGML_PREC_F32,
++                                type_KV, type_KV));
++        }
 +    }
 +    // iq4_nl decode/verify widths, packed and derived mask, in the memory layout of the KV cache.
      for (int nb : {1, 4, 8}) {
@@ -21644,7 +21659,7 @@ index b004e841a..7852e2b89 100644
          }
      }
  
-@@ -1966,6 +1980,9 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+@@ -1966,6 +1991,9 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
          }
      }
  

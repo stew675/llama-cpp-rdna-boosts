@@ -53,6 +53,45 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261229.002 amendment (r687, contributor PR #683, register @briansp2020): RDNA3_0 split-key attention serves short-read batches up to 48 tokens (was 8) (`0016`)
+
+**What it carries.**  Contributor PR #683 (`@briansp2020`, base r681/r682; applied on r686) raises
+`P3_MAXQ_DEC` in `ggml/src/ggml-cuda/fattn-prefill-rdna3.cu` from **8 to 48**: the RDNA3_0 head-128 GQA-16
+split-key attention path `p3_decode` (Q8_0 K/V and the opt-in iq4_nl K/V) now serves batches of **1..48 tokens**
+instead of 1..8; the kernel itself is unchanged (only comments change).  Prefill at `Q >= P3_MINQ = 192` keeps
+the single-part path and 49..191 tokens still take the generic kernel.  Motivation: batches of 9..48 tokens were
+on the generic kernel and fell behind at depth; ngram drafts wider than 8 and short follow-up reads now take the
+split-key path.  `GGML_CUDA_DEC_ATTN_RDNA3=0` still disables the whole decode/verify/short-read arm and
+`GGML_CUDA_PP_ATTN_RDNA3=0` the whole kernel; no block added, renumbered or retired, and no CLI option, env var,
+`#define` or default added.
+
+**Adaptation (polish during integration).**  The PR's `test-logits-width-probe` check covers W=1..8 only (the
+unchanged decode/verify band), so it is vacuous for the new 9..48 reach; block `0016`'s
+`tests/test-backend-ops/attention.cpp` gains short-read cases at widths **9, 16, 32 and 48** (packed
+finite-bias+hole and derived masks, KV-cache layout, `q8_0` and opt-in `iq4_nl`) and a multi-stream width-16 case
+(+18 op-matrix cases on gfx1100: 8103 -> 8121).  The new reaching widths are recorded as numeric family-switch
+rows `r687-dec-attn-rdna3-ub16` / `r687-dec-attn-rdna3-ub48` in `scripts/numeric-defaults.tsv` beside the
+existing `r638-dec-attn-rdna3` ub8 and `r638-pp-attn-rdna3` ub1024 rows.
+
+**Independent assessment (gfx1100 `fingon`, ROCm 10.2, Glimmer 1.5 30B UD-Q4_K_XL, q8_0 KV).**  The PR's claims
+reproduce: single-pass stock r686 -> patched (ms per `llama_process` call, median of 30 timed repeats, `wide.cpp`)
+reads at P=2K/16K/48K: 9 tokens 32.8/38.6/49.7 -> **29.2/30.8/33.7**, 16 tokens 33.8/39.7/51.0 ->
+**31.2/33.5/37.3**, 24 tokens 56.6/63.9/76.7 -> **55.2/58.4/63.9**, 32 tokens 56.9/65.7/78.5 ->
+**56.2/60.5/67.3**, 48 tokens 72.5/83.2/95.3 -> 71.5/**78.0/88.3**; 8 tokens (unchanged kernel) and 64/96/128/160/191
+are flat (the 64-token crossover and 96-token loss reproduce as flat-to-small).  Family-switch KLD vs
+`GGML_CUDA_DEC_ATTN_RDNA3=0 GGML_CUDA_PP_ATTN_RDNA3=0` (pin `ROCBLAS_USE_HIPBLASLT=0`): ub1024 0.000417 / 98.827 %
+(control 0.000420 / 98.827 %); ub8 0.000439 / 98.824 % (control 0.000517 / 98.824 %); **ub16 0.000428 / 98.431 %**
+(base PPL 4.7906, control 0.000536 / 99.216 %, control PPL 4.7874); **ub48 0.000344 / 99.608 %** (base PPL 4.7790,
+control 0.000462 / 99.608 %, control PPL 4.7874) -- all PASS 0.005 / 98.0 %.  `test-backend-ops -o FLASH_ATTN_EXT`
+**8121/8121** on gfx1100 and **8185/8185** on gfx1201.  Scratch is `n_parts * nelements(dst)` floats (~1.5 MiB per
+token, ~72 MiB at 48 on Glimmer's 32 query heads), a per-graph pool transient on the VMM stack; acceptable for
+0.3 % of a 24 GiB card.  RDNA3_0 only: inert on gfx1201/gfx1151; W=1..8 hashes and the width probe are unchanged.
+The contributor's server table (-2.4..-2.5 % per writing pass, -5..-6 % on 13-45 new-token reads) was not re-run
+here; the pass-time rows above are its mechanism.
+
+**Validation (tree `c4ed3ea7f53dcf2842bccda232ea7fe383247636`, derived tip `ee902e039`, release
+`v20-96585a55b-r687`).**  `scripts/validate-set.sh` PASS (strict 21/21 fresh-tarball apply, tree match, whitespace OK, closure 17 within ratchet 32, block syntax 73 within 76, rung 0 unexplained / 0 moved / 0 new, hub churn 0, credit 66 handles / 263 rows / 0 debt, numeric register 83 rows); `check-credit.sh` PASS; `check-gen-docs.sh` OK; `check-shlib-symbols.sh` 16/16; `check-offline-tests.sh` PASS (4 environment-exempt); `check-gpu-faults.sh` clean; `gate-optional-build.sh` SKIP (0 optional).  Gate 84 PASS on gfx1100 (`fingon`, full matrix incl. iq4_nl + op matrix 8121/8121) and gfx1201 (inertness; op matrix 8185/8185); gate 50 default PASS on gfx1100 (`Q5K=0 FA=0 IQ4=0`, q5_K/FA hsk256/iq4_nl op subsets).  Prefill-logit: canonical gfx1201 **0.000000 / 100.000 %**; gfx1100 Glimmer q8_0 family-switch ub1024 0.000417 / 98.827 % (control 0.000420 / 98.827 %), ub8 0.000439 / 98.824 % (control 0.000517 / 98.824 %), **ub16 0.000428 / 98.431 %** (control 0.000536 / 99.216 %, base PPL 4.7906), **ub48 0.000344 / 99.608 %** (control 0.000462 / 99.608 %, base PPL 4.7790).  Coherence: gfx1201 Qwen3.5-4B Q8_0 `111 chars sha=7e6229b260f6` (1-GPU layer + 3-GPU tensor), gfx1100 9B `116 chars sha=0fcee4c7c9cb`, gfx1151 4B `111 chars sha=7e6229b260f6`.  MTP four-axis Protocol A (Qwen3.6-35B-A3B UD-Q4_K_M, 1 GPU, `-n 3000`, bf16 KV, draft-mtp n3 vs none): `none == draft-mtp` all axes R `8910 2410a21f3f75`, P `5910 4ee8cc6513e5`, C `12666 cc067c8ccfd9`, K `2167 5ebd156073f6`; acceptance 0.75801 / 0.71993 / 0.87874 / 0.99462; rates 112.7->212.2 / 110.2->199.6 / 112.5->236.6 / 112.6->259.6 t/s.  `llama-batched-bench` `-npp 16 -ntg 32 -npl 1,4,8` rc 0.  Cross-arch whole-set `all` builds rc 0 at tree c4ed3ea7 on gfx1100 (`fingon`) and gfx1151 (`halo`); GPU journals clean on soar/fingon/halo.  Gate evidence recorded on tree c4ed3ea7 for all of the above.
+
 ### 261228.035 amendment (r686, `nemochonk-followup/` W2 promotion): top-k filter sample/gather tuning, uint4 concat_cont, balanced indexer concat tree, and HC-norm / ffn-act F32-store elision folded into existing blocks
 
 **What it carries.**  The seven `archive/work/nemochonk-followup/patches/0001`-`0007` WIP candidates were squashed
@@ -7040,6 +7079,8 @@ since r436 the `devpool*` pair on a faked ceiling), `gate-host-pool.sh` (discret
 arithmetic and the kill switch's ordering, issue #435), @dolmario (the Windows/WDDM pool accounting, issue #439).
 
 ### `0016` — F6 · the server
+
+**r687 amendment (contributor PR #683, @briansp2020).**  `fattn-prefill-rdna3.cu` raises `P3_MAXQ_DEC` from 8 to 48, so the RDNA3_0 head-128 GQA-16 split-key attention path serves short-read batches up to 48 tokens (`GGML_CUDA_DEC_ATTN_RDNA3=0` still disables it); `tests/test-backend-ops/attention.cpp` gains the 9/16/32/48 packed/derived and multi-stream cases.  Numeric rows `r687-dec-attn-rdna3-ub16`/`-ub48`; details and evidence: 261229.002 amendment above.
 
 **r656 NemoChonk prefill promotion.**  Carries the prefill GDN front-fold matcher (`GGML_CUDA_FUSE_GDN_FRONT_PREFILL=0`), the q|k|v direct-store concat matcher (`GGML_CUDA_GDN_QKV_DIRECT=0`), the `ffn_act_f32` RNE BF16 producer copy into `bf16_src1_cache` (`GGML_CUDA_FFN_ACT_BF16_PRODUCER=0`), and the STEP 5/STEP 6 census lines in the fusion pass.  Exact rows `r656-nemochonk-gdn-front-prefill` / `-gdn-qkv-direct` / `-ffn-act-bf16`; details and evidence: 261226.024 amendment above.
 

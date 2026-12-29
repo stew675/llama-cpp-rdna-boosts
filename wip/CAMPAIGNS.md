@@ -1,3 +1,12 @@
+> **ARCHIVED (2026-12-29, r687): PR #683 RDNA3_0 short-read split-key attention (up to 48 tokens) landed in block `0016`** --
+> contributor PR #683 (`@briansp2020` `register`) was merged into `main` (`7eca3b4e`) for the formal merged-PR
+> acknowledgement, then folded into existing block `0016` in `v20-96585a55b-r687` (tree
+> `c4ed3ea7f53dcf2842bccda232ea7fe383247636`, derived tip `ee902e039`): `P3_MAXQ_DEC` 8 -> 48 (kernel unchanged),
+> plus op-matrix cases for widths 9/16/32/48 packed/derived and ub16/ub48 KLD family-switch points.  No block
+> added/renumbered; no new env/option/define; no stub.  Submission archived at
+> `archive/work/pr-683-attn-dec48-gfx11-r682/RESOLUTION.md`; record `WORKLOG.md` 261229.002, `INVARIANTS.md` r687,
+> `GREEDY-PURITY.md` §143, `patches/README.md` 261229.002.
+
 > **ARCHIVED (2026-12-28, r686): `nemochonk-followup/` promoted and moved to [`../archive/work/nemochonk-followup/`](../archive/work/nemochonk-followup/README.md)** --
 > the remaining NemoChonk campaign (opened 2026-12-27) was squashed and folded into existing blocks `0007`/`0011`/`0012`/`0016`
 > and released as `v20-96585a55b-r686` (tree `018ea339f5ad3ca5cbe64a345e356daf2dcb45a5`, derived tip `8ae973615`): exact

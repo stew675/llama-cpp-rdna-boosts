@@ -15,6 +15,47 @@ index below.  That is the whole roll-over: one move, one row.
 
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
+## 261229.002 (r687) -- PR #683 integrated (block `0016`): RDNA3_0 split-key attention serves short-read batches up to 48 tokens (was 8); release `v20-96585a55b-r687` prepared
+
+**Assessment (contributor PR #683, `@briansp2020`, base r681/r682; applied on r686).**  One constant: `P3_MAXQ_DEC`
+8 -> 48 in `ggml/src/ggml-cuda/fattn-prefill-rdna3.cu` (kernel unchanged; comments only), so the RDNA3_0 head-128
+GQA-16 split-key attention path (`p3_decode`, Q8_0 and opt-in iq4_nl K/V) serves Q=9..48 batches that previously
+took the generic kernel, while prefill stays Q>=192 and 49..191 stays generic.  **Claims reproduce** on gfx1100
+(`fingon`, ROCm 10.2, Glimmer 1.5 30B UD-Q4_K_XL, q8_0 KV): single-pass `llama_process` (ms, median of 30 timed
+repeats; stock r686 -> patched; P=2K/16K/48K) 9 tokens 32.8/38.6/49.7 -> **29.2/30.8/33.7**, 16 tokens
+33.8/39.7/51.0 -> **31.2/33.5/37.3**, 24 tokens 56.6/63.9/76.7 -> **55.2/58.4/63.9**, 32 tokens 56.9/65.7/78.5 ->
+**56.2/60.5/67.3**, 48 tokens 72.5/83.2/95.3 -> 71.5/**78.0/88.3**, 8 tokens and 64..191 flat (the 64-token
+crossover / 96-token loss reproduce as flat-to-small); `test-backend-ops -o FLASH_ATTN_EXT` 8103/8103 pre-change
+and **8121/8121** gfx1100 / **8185/8185** gfx1201 with the added cases.  **Findings / adaptations:** (1) the PR's
+`test-logits-width-probe` PASS is the unchanged W=1..8 band and is vacuous for the new 9..48 reach (the model's
+other kernels already use width bands at 9 and 17), so integration adds op-matrix cases at Q=9/16/32/48 (packed
+finite-bias+hole and derived masks, both KV types, KV-cache layout; multi-stream 16) and records the new reaching
+widths as `r687-dec-attn-rdna3-ub16`/`-ub48` in `scripts/numeric-defaults.tsv`; (2) the scratch is
+`n_parts * nelements(dst)` floats (~1.5 MiB/token, ~72 MiB at 48 on Glimmer's 32 query heads), a per-graph VMM pool
+transient, disclosed and accepted; (3) RDNA3_0 only, inert on gfx1201/gfx1151, W=1..8 byte-for-byte unchanged; the
+contributor's server table was not re-run (the pass timings above are its mechanism).  No block added, renumbered
+or retired; no CLI option, env var, `#define` or default added.
+
+**Integration.**  PR merged into `main` (`7eca3b4e`) for the formal merged-PR acknowledgement; submission archived
+whole at `archive/work/pr-683-attn-dec48-gfx11-r682/` (no stub) with `RESOLUTION.md`.  Change folded into block
+`0016` (`fold-into-blocks.py`): `ggml/src/ggml-cuda/fattn-prefill-rdna3.cu` (constant + comments) and
+`tests/test-backend-ops/attention.cpp` (18 short-read cases).  Patches regenerated (`0016`..`0300` + net);
+`release.json` derived `v20-96585a55b-r687` (base `96585a55b`, tree
+`c4ed3ea7f53dcf2842bccda232ea7fe383247636`, tip `ee902e039`, 20 official + `0300` = 21 default blocks, 0 optional).
+
+**Numeric / tests.**  Family-switch points on gfx1100 (Glimmer 30B Q4_K_XL, q8_0 KV, pin `ROCBLAS_USE_HIPBLASLT=0`,
+`--family-switch --ab "GGML_CUDA_DEC_ATTN_RDNA3=0 GGML_CUDA_PP_ATTN_RDNA3=0"`): ub1024 0.000417 / 98.827 %
+(control 0.000420 / 98.827 %), ub8 0.000439 / 98.824 % (control 0.000517 / 98.824 %), **ub16 0.000428 / 98.431 %**
+(control 0.000536 / 99.216 %, base PPL 4.7906), **ub48 0.000344 / 99.608 %** (control 0.000462 / 99.608 %, base
+PPL 4.7790) -- all PASS.  Rows `r687-dec-attn-rdna3-ub16`/`-ub48`; `GREEDY-PURITY.md` §143; `INVARIANTS.md` r687.
+
+**Validation (tree `c4ed3ea7f53dcf2842bccda232ea7fe383247636`, derived tip `ee902e039`, release
+`v20-96585a55b-r687`).**  `scripts/validate-set.sh` PASS (strict 21/21 fresh-tarball apply, tree match, whitespace OK, closure 17 within ratchet 32, block syntax 73 within 76, rung 0 unexplained / 0 moved / 0 new, hub churn 0, credit 66 handles / 263 rows / 0 debt, numeric register 83 rows); `check-credit.sh` PASS; `check-gen-docs.sh` OK; `check-shlib-symbols.sh` 16/16; `check-offline-tests.sh` PASS (4 environment-exempt); `check-gpu-faults.sh` clean; `gate-optional-build.sh` SKIP (0 optional).  Gate 84 PASS on gfx1100 (`fingon`, full matrix incl. iq4_nl + op matrix 8121/8121) and gfx1201 (inertness; op matrix 8185/8185); gate 50 default PASS on gfx1100 (`Q5K=0 FA=0 IQ4=0`, q5_K/FA hsk256/iq4_nl op subsets).  Prefill-logit: canonical gfx1201 **0.000000 / 100.000 %**; gfx1100 Glimmer q8_0 family-switch ub1024 0.000417 / 98.827 % (control 0.000420 / 98.827 %), ub8 0.000439 / 98.824 % (control 0.000517 / 98.824 %), **ub16 0.000428 / 98.431 %** (control 0.000536 / 99.216 %, base PPL 4.7906), **ub48 0.000344 / 99.608 %** (control 0.000462 / 99.608 %, base PPL 4.7790).  Coherence: gfx1201 Qwen3.5-4B Q8_0 `111 chars sha=7e6229b260f6` (1-GPU layer + 3-GPU tensor), gfx1100 9B `116 chars sha=0fcee4c7c9cb`, gfx1151 4B `111 chars sha=7e6229b260f6`.  MTP four-axis Protocol A (Qwen3.6-35B-A3B UD-Q4_K_M, 1 GPU, `-n 3000`, bf16 KV, draft-mtp n3 vs none): `none == draft-mtp` all axes R `8910 2410a21f3f75`, P `5910 4ee8cc6513e5`, C `12666 cc067c8ccfd9`, K `2167 5ebd156073f6`; acceptance 0.75801 / 0.71993 / 0.87874 / 0.99462; rates 112.7->212.2 / 110.2->199.6 / 112.5->236.6 / 112.6->259.6 t/s.  `llama-batched-bench` `-npp 16 -ntg 32 -npl 1,4,8` rc 0.  Cross-arch whole-set `all` builds rc 0 at tree c4ed3ea7 on gfx1100 (`fingon`) and gfx1151 (`halo`); GPU journals clean on soar/fingon/halo.  Gate evidence recorded on tree c4ed3ea7 for all of the above.
+
+**Records.**  `patches/README.md` 261229.002; `DIAGNOSTIC.md` / `ENVIRONMENT.md` §8; `MANIFESTS.md` gate 84;
+`CONTRIBUTORS.md` PR #683; `benchmarks/2026-12-29-pr683-attn-dec48.md`; `archive/work/pr-683-attn-dec48-gfx11-r682/`
+with `RESOLUTION.md`; `wip/CAMPAIGNS.md` archive entry.
+
 ## 261229.001 (r686) -- release actions: `v20-96585a55b-r686` tagged/pushed, fork `rdna-boosts` refreshed; container publish owed
 
 **Release state.**  Integration commit `0c071526a7e04d63498bcc832fbda41592f6da90` on `main` tagged annotated

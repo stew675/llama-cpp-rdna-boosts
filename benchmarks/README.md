@@ -24,6 +24,18 @@ gamut; the **v1** record (curl + `/completion`) is preserved for history.
 > clean-apply build; depth-16384 3-GPU hybrid 38.71 t/s unpinned) and the
 > benchy depth-16384 protocol in `wip/HANDOFF.md`.
 
+## 2026-12-29 — PR #683 RDNA3_0 short-read split-key attention up to 48 tokens (r687)
+
+**`WORKLOG.md` 261229.002** + [`2026-12-29-pr683-attn-dec48.md`](2026-12-29-pr683-attn-dec48.md) —
+contributor PR #683 (`@briansp2020`, `register`) folded into block `0016` (no block added/renumbered; no new
+env/option/define): `P3_MAXQ_DEC` 8 -> 48 so the RDNA3_0 head-128 GQA-16 split-key attention path serves
+short-read batches of 1..48 tokens (kernel unchanged; prefill `Q >= 192`, 49..191 generic).  gfx1100 ROCm 10.2
+`llama_process` stock -> patched: 9 tokens 32.8/38.6/49.7 -> 29.2/30.8/33.7 ms at P=2K/16K/48K, 16 tokens
+33.8/39.7/51.0 -> 31.2/33.5/37.3, 48 tokens 72.5/83.2/95.3 -> 71.5/78.0/88.3; 8 and 64..191 flat.  Family-switch
+KLD ub16 **0.000428 / 98.431 %** and ub48 **0.000344 / 99.608 %** (controls 0.000536 / 99.216 % and 0.000462 /
+99.608 %); `FLASH_ATTN_EXT` 8121/8121 gfx1100 (18 short-read cases added) and 8185/8185 gfx1201; gate 84 PASS
+gfx1100/gfx1201; W=1..8 band unchanged.
+
 ## 2026-12-28 — PR #682 NemoChonk prefill: filtered top-k, derived-mask indexer slices, bitmap sparse lists, head split, Q8_0 WMMA prefill indexer, 8-head sparse tile (r684)
 
 **`WORKLOG.md` 261228.016** + [`2026-12-28-pr682-nemochonk-prefill.md`](2026-12-28-pr682-nemochonk-prefill.md) —
