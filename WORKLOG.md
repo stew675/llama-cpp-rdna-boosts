@@ -15,6 +15,50 @@ index below.  That is the whole roll-over: one move, one row.
 
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
+## 261229.013 (r690) -- release actions: `v20-96585a55b-r690` tagged/pushed, fork `rdna-boosts` refreshed and pushed, off-host containers built/pushed and verified at push time
+
+**Release state.**  Integration commit `b2c213565bacb76a22bbe44325786ccab50b50c6` on `main` tagged annotated
+**`v20-96585a55b-r690`** (tag object `10ed67b5ff1917468bc8697d3b0e4a0dcf0cdfdb`) and pushed to `origin main` + tag
+(`git ls-remote origin refs/heads/main refs/tags/v20-96585a55b-r690` -> `b2c213565` / `10ed67b5`).  The tag sits
+on the integration commit; this post-release records commit follows it on `main`.  `release.json` =
+`v20-96585a55b-r690` (base `96585a55b`, base_tree `df62369cce6e7bd3ca402a48988487746f25455c`, tree
+`a91d15143ad7abc6958643c849e45afbe385be2d`, derived tip `62296b893`, 20 official + `0300` = 21 default blocks,
+0 optional; gate evidence recorded on tree `a91d15143ad7abc6958643c849e45afbe385be2d`).
+
+**Personal fork.**  `scripts/fork-refresh.sh --build --gates --push --yes`: strict 21/21 apply at `96585a55b`;
+applied tree `a91d15143ad7abc6958643c849e45afbe385be2d` == `release.json.tree`; applied tip `62296b893` ==
+`release.json.tip`; force-with-lease push to `git@github.com:stew675/llama.cpp.git` `rdna-boosts`
+(`236bc7cb9 -> 62296b893`, personal fork only); `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq
+.commit.sha` confirms `62296b893d000daa55a06f5df730f144747cf053`; `git ls-remote` agrees.  `--gates` PASS:
+`check-shlib-symbols.sh` 16/16, coherence, canonical `gate-prefill-logits.sh` **0.000017 / 99.922 %**; journal
+clean.  `~/llama.cpp` left on branch `rdna-boosts` at `62296b893` (tree `a91d15143`), `build-rocm` built at that
+tree.
+
+**Cross-arch validation at tree `a91d15143`.**  `fingon` (gfx1100): whole-set `all` build rc 0, coherence 9B Q8_0
+`116 chars sha=0fcee4c7c9cb`, gate 85 PASS (`mmq_few_multi` census on gfx1100, DFlash text `9c7d38614880`,
+journal clean).  `halo` (gfx1151): whole-set `all` build rc 0, coherence 4B Q8_0 `111 chars sha=7e6229b260f6`
+and 9B `116 chars sha=0fcee4c7c9cb`, gate 85 PASS (`mmq_few_multi` inert on gfx1151, DFlash text
+`9c7d38614880`, journal clean).  Local gfx1201 also ran gate 80 PASS, width probe PASS maxdiff 0, `MUL_MAT`
+q4_K 229/229 / q5_K 160/160 / q6_K 133/133 / iq4_nl 104/104, exact pre-change-r689 `ub16` KLD
+0.000000 / 100.000 %, `r640-mmq-few-multi` A/B 0.000000 / 100.000 %, MTP Protocol A all four axes
+`none == draft-mtp` (R `8910 2410a21f3f75`, P `5910 4ee8cc6513e5`, C `12666 cc067c8ccfd9`,
+K `2167 5ebd156073f6`; acceptance 0.75801 / 0.71993 / 0.87874 / 0.99462), `llama-batched-bench -npl 1,4,8` rc 0.
+`scripts/check-credit.sh`, `check-gen-docs.sh`, `check-offline-tests.sh`, `check-rung-file-sets.py`,
+`check-gpu-faults.sh` PASS; `validate-set.sh` PASS; `gate-optional-build.sh` SKIP (0 optional).
+
+**Containers (off-host worker).**  The `radiance` watcher (`scripts/container-watch.sh`, manual trigger while
+the 10-minute cron would have picked it up) saw the new tag at `09:21:16`, exported it at
+`b2c213565bacb76a22bbe44325786ccab50b50c6`, and reported **`v20-96585a55b-r690 pushed`** at `09:28:00`
+(`~/.cache/rdna-containers/build-v20-96585a55b-r690.log`).  The push-time `verify_published` in
+`scripts/build-containers.sh --push` ran the full `--verify-only` check against the freshly built local image:
+all six tags present at digest `sha256:f97e2329d250` (`full-rocm-10.2`, `full-rocm-10.2-96585a55b`,
+`full-rocm-10.2-v20-96585a55b-r690`, `rocm-10.2`, `rocm-10.2-v20-96585a55b-r690`, `latest`), moving tags carry
+this release, and `MODULE` covers the image's eleven-arch list
+ (`gfx1030;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1152;gfx1153;gfx1200;gfx1201`) -> `OK: all 6 tags
+for v20-96585a55b-r690 resolve`.  A standalone `--verify-only` re-run on the worker after `--prune` removed the
+local image tries to re-pull the ~30 GB `full` image and was interrupted on a slow link; the push-time check is
+the same `verify_published` function and is the verification record.  No TODO handle filed.
+
 ## 261229.012 (r690) -- Glimmer safe `mmq-few` candidates promoted into block `0016`; `archive/work/glimmer-30b-rdna4-opt/` closed; Q4KW stays WIP under `wip/q4kw-rdna4-general/`; release `v20-96585a55b-r690` prepared
 
 **What was promoted (bit-identical, no new block).**  The two safe candidates from the archived

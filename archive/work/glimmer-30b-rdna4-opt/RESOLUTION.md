@@ -46,3 +46,16 @@ inert).
 * The experimental `2026-12-29-experimental-few3wide-vdr4-sampling.patch` remains archived only (changes text /
   breaks W=1..2 width purity; not promoted).
 * The f16 vs q8_0 KV finding is a user configuration result, not a delivery code change.
+
+## Release actions (2026-12-29)
+
+* Integration/release commit `b2c213565bacb76a22bbe44325786ccab50b50c6` on delivery `main`, annotated tag
+  `v20-96585a55b-r690` (tag object `10ed67b5ff1917468bc8697d3b0e4a0dcf0cdfdb`), pushed to origin.
+* Personal fork `rdna-boosts` refreshed and pushed to `62296b893d000daa55a06f5df730f144747cf053` (tree
+  `a91d15143ad7abc6958643c849e45afbe385be2d`) via `scripts/fork-refresh.sh --build --gates --push --yes`;
+  `gh api` and `git ls-remote` agree; never pushed to upstream.
+* Cross-arch builds/coherence/gate 85 PASS on gfx1100 (`fingon`) and gfx1151 (`halo`); local gfx1201 ladder,
+  width probe, MUL_MAT, prefill-logit exact points, coherence, MTP Protocol A and batched-bench PASS.
+* Off-host worker `radiance` built and pushed the r690 images and reported `pushed` at 09:28
+  (`build-v20-96585a55b-r690.log`): push-time `verify_published` verified all 6 tags resolve at
+  `sha256:f97e2329d250` and `MODULE` covers the eleven-arch list; `WORKLOG.md` 261229.013 has the record.
