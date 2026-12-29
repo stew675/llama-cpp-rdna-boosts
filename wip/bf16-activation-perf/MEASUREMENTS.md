@@ -586,3 +586,50 @@ k-quant MoE gate/up+down still falls back from the exact INT8-WMMA `mkqk`/`mkqi`
 (~25 ms in the prefill profile), F32/BF16-weight HC MMB GEMMs decline on BF16 activation (~15 ms), and the GDN
 BF16 scratch conversion (`gdn_cvt_bf16_f32_kernel` 3.54 ms) can be removed by templating the chunked kernels'
 q/k/v loads.  Decode is ~0.6-0.8 % behind F32.
+
+---
+
+## 14. Session checkpoint 2026-12-28, ninth unit (campaign branch `bf16-act-perf` commit `79f6f5e49`)
+
+Backup patch `patches/0009-bf16-act-perf-exact-INT8-WMMA-routed-MoE-on-BF16-act.patch`.
+
+Landed:
+* `mmq-moe-kq-f16.cu`: the exact INT8-WMMA k-quant routed-expert path (`mkqk_*`, Q4_K/Q5_K/Q6_K) now serves
+  BF16 activation (`src1`) and BF16 result streams.  The activation quantizer (`mkqk_quantize_q8_1_kernel` /
+  `_flat_kernel`) templates on `src_t` with the exact `quantize_load4` BF16->F32 widening (same Q8_1 values as
+  stock `quantize_mmq_q8_1`), and the kernels take a runtime destination type.  `mkqk_kernel` stores BF16
+  directly; `mkqk_glu_kernel` replays the unfused BF16 chain's roundings: gate and up accumulators rounded to
+  BF16 before SwiGLU, output rounded once more on store.  The fused-GLU and dst type predicates accept BF16, and
+  the IQ/Q5_0/Q8_0 exact kernels plus the opt-in f16 arms stay F32-only (a BF16 stream declines to stock MMQ).
+* `mmq.cuh`: the stock `has_gate` MMQ gate+up+GLU epilogue now also rounds gate and up to BF16 before the GLU when
+  `type_dst == BF16`, so the stock path and the exact mkqk path agree with the unfused chain; F32 is untouched.
+* `mmq.cu`: the early routed-expert mkqk dispatch now accepts a BF16 destination for the single-node down
+  projection, and a new BF16 routed gate+up+GLU call feeds `{fusion->gate, src0}` + `glu_dst = dst` into the
+  exact fused kernel (only when `glu_op == SWIGLU`, RDNA4, exact GLU enabled).
+
+Census (`GGML_CUDA_MOE_KQ_CENSUS=1`, `-lv 4`, 30-token prompt, Qwen4 Q4_K_M BF16):
+`MOE_KQ_CENSUS dev=0 int8=0 mmq_j=0 mmq_q4=0 mmq_in_place=0 mmq_other=0 f16=78 f16_declined=0 f16_glu=39`
+(39 fused gate+up+GLU + 39 down launches).
+
+Checks / measurements (gfx1201, Qwen4 Q4_K_M):
+* BF16 greedy hashes: short 5-token prompt 88 chars `sha=21760620d4ab` unchanged; long 9-token prompt 64 chars
+  `sha=8410e4da2a58` and 30-token prompt 105 chars `sha=e0029f8efdf1`, both identical across
+  `GGML_CUDA_DISABLE_MOE_KQ_GEMM=1`, `GGML_CUDA_DISABLE_MOE_MMQ_FUSION=1`, both together, and
+  `GGML_CUDA_DISABLE_FUSED_ADDMUL=1` (chain-exact).  The multi-token prompt hashes changed from the pre-unit
+  values because the old stock `has_gate` BF16 fusion rounded only once; the decode-band short prompt is
+  unchanged.
+* F32 coherence Qwen3.5-4B Q8_0 n24 seed 42 remains `111 chars sha=7e6229b260f6` on 1 GPU (`-sm layer`) and
+  3 GPUs (`0,1,2 -sm tensor`).  GPU fault check clean.
+* Prefill profile (`llama-bench -p 512 -n 0 -r 1 -at bf16`): BF16 total kernel time 249.05 -> **228.95 ms**
+  (F32 profile 224.44 ms).  `mkqk_glu_kernel<0,32>` 45.67 ms / 78 + `mkqk_kernel<0,32>` 24.19 ms / 78 replace
+  stock `mul_mat_q<Q4_K,16,has_gate>` 61.53 ms + `mul_mat_q_routed_compact<Q4_K>` 28.32 ms; `mkqk_glu` is
+  45.67 ms vs F32 44.76 ms, `mkqk` 24.19 vs F32 24.87 ms.
+* BF16 prefill A/B (same build, `llama-bench -p 512 -n 0 -r 1 -at bf16`, two interleaved rounds):
+  default 3954.46 / 3960.14 t/s vs `GGML_CUDA_DISABLE_MOE_KQ_GEMM=1` 3634.75 / 3624.85 t/s = **+9.0 %**.
+* Combined `llama-bench -p 512 -n 32 -r 2 -at f32,bf16`: F32 pp512 4069.50 ± 55.76 / tg32 96.16 ± 1.93 t/s;
+  BF16 pp512 3887.46 ± 191.98 / tg32 96.29 ± 1.50 t/s (box jitter high; standalone `-p 512 -n 0 -r 2 -at bf16`
+  read 3972.20 ± 15.78 t/s, ~98 % of F32 prefill and decode parity).
+
+Remaining prefill gap (~2 % of F32 in the profile): F32/BF16-weight HC MMB GEMMs decline on BF16 activation and
+fall to cuBLAS (~20 ms vs ~10 ms on F32; `mmb_supported_mm` rejects `bf16_io && !quant`), the GDN BF16 scratch
+conversion (`gdn_cvt_bf16_f32_kernel` 3.56 ms), and `dsv4_hc_pre<bf16>` 6.27 ms vs F32 3.69 ms.

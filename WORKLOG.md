@@ -16,6 +16,33 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261228.026 (r684, campaign) -- bf16-activation-perf: exact INT8-WMMA routed MoE on BF16 streams (`79f6f5e49`)
+
+Continued the `wip/bf16-activation-perf/` campaign on local `~/llama.cpp` branch `bf16-act-perf` (delivery
+`patches/`, `release.json` and block structure untouched; branch local-only).  Unit 9 extends the RDNA4 exact
+INT8-WMMA k-quant routed-expert path (`mmq-moe-kq-f16.cu`: `mkqk_*`) to BF16 `src1`/`dst`: the activation
+quantizer templates on `src_t` with the exact `quantize_load4` BF16->F32 widening, the kernels take a runtime
+destination type, the down projection stores BF16 directly, and the fused gate+up+GLU kernel replays the unfused
+BF16 chain's roundings (gate and up rounded to BF16 before SwiGLU, output rounded once).  The stock `has_gate`
+MMQ BF16 epilogue (`mmq.cuh`) is fixed to round gate/up before the GLU too, so stock MMQ and the exact path both
+match the unfused BF16 chain; the IQ/Q5_0/Q8_0 exact kernels and the opt-in f16 arms stay F32-only and decline
+BF16 (falling back to stock MMQ).  `mmq.cu` routes BF16 down `MUL_MAT_ID` and the BF16 gate+up+GLU fusion into
+the exact path (`f16=78 f16_glu=39` for a 30-token prompt).  Same-build A/B on Qwen4 Q4_K_M BF16 `llama-bench
+-p 512 -n 0 -r 1 -at bf16`, two interleaved rounds: default 3957 t/s vs `GGML_CUDA_DISABLE_MOE_KQ_GEMM=1` 3630
+t/s (**+9.0 % prefill**); prefill profile total kernel time 249.05 -> **228.95 ms** (F32 224.44 ms), `mkqk_glu`
+45.67 ms + `mkqk_kernel` 24.19 ms replacing stock `mul_mat_q` 61.53 + routed-compact 28.32 ms.  Combined
+`-p 512 -n 32 -r 2 -at f32,bf16`: F32 4069.50 / 96.16 t/s, BF16 3887.46 ± 191.98 / 96.29 ± 1.50 t/s (box jitter
+high; `-p 512 -n 0 -r 2` BF16 read 3972.20 ± 15.78 t/s, ~98 % of F32 prefill, decode parity).  BF16 hashes:
+short 88 chars `21760620d4ab` unchanged; long 64 chars `8410e4da2a58` and 30-token 105 chars `e0029f8efdf1`,
+both identical across `GGML_CUDA_DISABLE_MOE_KQ_GEMM=1`, `GGML_CUDA_DISABLE_MOE_MMQ_FUSION=1`, both, and
+`GGML_CUDA_DISABLE_FUSED_ADDMUL=1` (the multi-token prefill hashes changed from the pre-unit values because the
+old stock `has_gate` BF16 fusion rounded only once; the 5-token decode-band hash is unchanged).  F32 coherence
+Qwen3.5-4B Q8_0 n24 seed 42 remains `111 chars sha=7e6229b260f6` on 1 GPU (`-sm layer`) and 3 GPUs (`-sm
+tensor`); GPU fault check clean.  Backup patch
+`wip/bf16-activation-perf/patches/0009-bf16-act-perf-exact-INT8-WMMA-routed-MoE-on-BF16-act.patch` (tree
+`85151ef025d8c54970f0f90fb93e72a9a4d0444f`); records in `MEASUREMENTS.md` §14, `README.md`,
+`NEXT-SESSION-PROMPT.md`.
+
 ## 261228.025 (r684, campaign) -- bf16-activation-perf: chain-exact MoE fold, BF16 chunked GDN prefill, BF16 HC combine+norm fusion (`e65bb29e9`)
 
 Continued the `wip/bf16-activation-perf/` campaign on local `~/llama.cpp` branch `bf16-act-perf` (delivery

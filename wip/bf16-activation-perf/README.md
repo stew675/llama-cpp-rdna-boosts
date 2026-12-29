@@ -215,6 +215,25 @@ at unit 5).  BF16 greedy hashes remain `09983a97bde5` long / `21760620d4ab` shor
 3-GPU tensor.  Backup patches `patches/0006-*.patch` .. `patches/0008-*.patch`; details in §11-§13 of
 [`MEASUREMENTS.md`](MEASUREMENTS.md).
 
+### 2.4.5 Campaign-branch progress (2026-12-28, ninth unit, `~/llama.cpp` `79f6f5e49`)
+
+Routed k-quant MoE prefill on a BF16 stream now runs the RDNA4 exact INT8-WMMA path instead of stock MMQ.
+`mmq-moe-kq-f16.cu`: the `mkqk_*` quantizer templates on `src_t` with exact BF16->F32 widening (same Q8_1
+values as stock `quantize_mmq_q8_1`), the kernels take a runtime destination type, `mkqk_kernel` stores BF16
+directly, and `mkqk_glu_kernel` replays the unfused BF16 chain's roundings (gate and up rounded to BF16 before
+SwiGLU, output rounded once).  `mmq.cuh`'s stock `has_gate` BF16 epilogue is fixed the same way so both paths
+match the unfused chain; the IQ/Q5_0/Q8_0 exact kernels and the opt-in f16 arms stay F32-only and fall back to
+stock MMQ under BF16.  `mmq.cu` routes BF16 down and the BF16 gate+up+GLU fusion into the exact path (census:
+`f16=78 f16_glu=39` per 30-token prompt).  Same-build prefill A/B on Qwen4 Q4_K_M BF16 (`-p 512 -n 0 -r 1 -at
+bf16`, two interleaved rounds): 3957 vs 3630 t/s with `GGML_CUDA_DISABLE_MOE_KQ_GEMM=1` (**+9.0 %**); prefill
+profile total kernel time 249.05 -> **228.95 ms** (F32 224.44 ms).  Combined `-p 512 -n 32 -r 2 -at f32,bf16`:
+BF16 pp512 **3887.46 ± 191.98** / tg32 **96.29 ± 1.50** t/s (F32 4069.50 / 96.16; standalone `-p 512 -n 0 -r 2`
+read 3972.20 ± 15.78 t/s, ~98 % of F32 prefill, decode parity).  BF16 greedy hashes: short 88 chars
+`21760620d4ab` unchanged; long 64 chars `8410e4da2a58` and 30-token 105 chars `e0029f8efdf1`, identical across
+the exact/stock/fusion/addmul switches (multi-token prefill hashes are now chain-exact; the 5-token decode-band
+hash is unchanged).  F32 coherence `7e6229b260f6` unchanged on 1 GPU and 3-GPU tensor.  Backup patch
+`patches/0009-*.patch`; details in §14 of [`MEASUREMENTS.md`](MEASUREMENTS.md).
+
 ### 2.5 Profile evidence (Qwen4-35B-A3B GSQ-RCO-IQ3_S)
 
 Server on the `runme` recipe (Q8_0 KV, 262144 context, `--spec-type draft-mtp --spec-draft-n-max 2`,
