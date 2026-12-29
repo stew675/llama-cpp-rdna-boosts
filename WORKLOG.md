@@ -16,6 +16,26 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261228.025 (r684, campaign) -- bf16-activation-perf: chain-exact MoE fold, BF16 chunked GDN prefill, BF16 HC combine+norm fusion (`e65bb29e9`)
+
+Continued the `wip/bf16-activation-perf/` campaign on local `~/llama.cpp` branch `bf16-act-perf` (delivery
+`patches/`, `release.json` and block structure untouched; branch local-only).  Three units landed:
+(1) `c1668145c` extends the F32 `red_dst` MoE down+reduction fold to BF16 chain-exact arithmetic (BF16 product
+roundings, F32 fused-add sum + BF16 store, or per-add under `GGML_CUDA_DISABLE_FUSED_ADDMUL=1`) and makes the
+`x_scale_channel_dst` MUL fold round the down result to BF16 before the router weight (`GGML_CUDA_MWR_BF16_DECLINE`
+now defaults off, `=1` restores the standalone MWR kernel); (2) `a9dae9c3d` enables the RDNA4 chunked GDN prefill
+for BF16-qkv graphs via an exact BF16->F32 scratch widening (sequential fallback on other archs), cutting
+`gated_delta_net_cuda<bf16>` 25.22 -> 0.96 ms and prefill +4.4 % (`GGML_CUDA_GDN_CHUNKED_BF16=0` A/B);
+(3) `e65bb29e9` adds the repeat-anchored BF16-stream HC combine+norm prefill fusion (`hc_combine_norm_bf16`)
+replaying the BF16 roundings and the one-rounding `rms_norm_fused` gamma multiply, replacing the repeat/mul/add/rms
+launches (bit-identical 30-token greedy hash with `GGML_CUDA_DISABLE_HC_FUSION=1`), prefill +6-7 %.
+BF16 hashes unchanged (`09983a97bde5` long / `21760620d4ab` short; `8410e4da2a58` with fused_add off); F32 coherence
+Qwen3.5-4B Q8_0 `7e6229b260f6` unchanged on 1 GPU (`-sm layer`) and 3-GPU tensor; GPU fault check clean.
+Qwen4-35B-A3B Q4_K_M `llama-bench -p 512 -n 32 -r 2 -at f32,bf16`: F32 4028.89 / 97.21 t/s; BF16 pp512
+3222.63 -> **3625.60** t/s (~90 % of F32), tg32 95.34 -> **96.48** t/s (~99 % of F32).  Backup patches
+`wip/bf16-activation-perf/patches/0006-*.patch`..`0008-*.patch`; records in `MEASUREMENTS.md` §11-§13, `README.md`,
+`NEXT-SESSION-PROMPT.md`.
+
 ## 261228.024 (r684, campaign) -- bf16-activation-perf: BF16 F32-weight MMVF, router/topk, MoE reduction, SHG fold and Q8 HC prefetch (`0ae8d9dbd`)
 
 Closed the decode-band BF16 gaps on the local `~/llama.cpp` `bf16-act-perf` branch: dense F32 weights on CUDA/HIP now

@@ -184,6 +184,37 @@ On Qwen4-35B-A3B Q4_K_M `llama-bench -p 512 -n 32 -r 2 -at f32,bf16`: BF16 pp512
 3956.24 / 96.56; decode ~1.3 % behind F32, prefill ~81.5 %), from 3092.24 / 91.30 at unit 4.  Details, switch
 matrix and profile in §10 of [`MEASUREMENTS.md`](MEASUREMENTS.md); backup patch `patches/0005-*.patch`.
 
+### 2.4.4 Campaign-branch progress (2026-12-28, units 6-8, `~/llama.cpp` `e65bb29e9`)
+
+* **Unit 6 (`c1668145c`) — chain-exact BF16 MoE down+reduction fold.**  The F32-only `red_dst` fold
+  (`ggml_cuda_mwr_fold_mark` + `mul_mat_vec_q_moe_red_dst_step`) now serves a BF16 activation stream too:
+  `red_dst_step` replays the chain's BF16 roundings (down result was rounded by the BF16 MUL_MAT_ID store,
+  each expert product is rounded to BF16, the ADD chain sums in F32 with one final BF16 store or rounds each
+  add under `GGML_CUDA_DISABLE_FUSED_ADDMUL=1`).  The MUL-fold epilogue (used when the single-token fold is
+  not armed and for prompt bands that still route through MMVQ) rounds the down result to BF16 before the
+  router weight.  This removes the standalone `moe_weighted_reduction_bf16_chain_v4` launch from single-token
+  decode (`GGML_CUDA_MWR_BF16_DECLINE=1` restores it for A/B); decode tg32 ~+1.4 t/s.
+* **Unit 7 (`a9dae9c3d`) — BF16-qkv chunked GDN prefill on RDNA4.**  The chunked GDN BF16 dispatch no longer
+  falls back to the sequential kernel for a BF16-qkv graph: the RDNA4 BF16 chunked op widens exact BF16 q/k/v
+  rows into its F32 scratch (the internal BF16 staging is then a no-op) and runs the existing chunked
+  KKT/scan path.  `GGML_CUDA_GDN_CHUNKED_BF16=0` restores the sequential BF16 arm.  Qwen4 prefill
+  `gated_delta_net_cuda<bf16>` 25.22 ms / 60 -> chunked KKT+scan 4.58 ms + conversion 3.54 ms (prefill
+  +4-5 % on `llama-bench -p 512`); BF16 greedy text unchanged on the 30-token long prompt.
+* **Unit 8 (`e65bb29e9`) — BF16-stream HC combine+norm prefill fusion.**  The repeat-anchored
+  `hc_combine_norm` matcher and a new `hc_combine_norm_bf16` kernel now serve the unfused prefill chain when
+  the HC streams are natively BF16 (inject/residual/block_out/out_res/out_xn BF16, gamma F32), replaying the
+  chain's BF16 roundings (sigmoid BF16, scale BF16, block_out*w BF16, residual+product BF16, and the
+  one-rounding `rms_norm_fused` gamma multiply).  It replaces the separate repeat/mul/add/rms/mul launches
+  (`k_bin_bcast` repeat+mul+add, `rms_norm_f32<bf16>`) and is bit-identical to the unfused BF16 chain (30-token
+  greedy hash identical with `GGML_CUDA_DISABLE_HC_FUSION=1`); prefill +~6 % on the same build A/B.
+
+Qwen4-35B-A3B Q4_K_M `llama-bench -p 512 -n 32 -r 2 -at f32,bf16` after units 6-8: F32 pp512 4028.89 / tg32
+97.21 t/s; BF16 pp512 **3625.60** / tg32 **96.48** t/s (~90 % prefill, ~99 % decode of F32; from 3222.63 / 95.34
+at unit 5).  BF16 greedy hashes remain `09983a97bde5` long / `21760620d4ab` short (and `8410e4da2a58` under
+`GGML_CUDA_DISABLE_FUSED_ADDMUL=1`); F32 default coherence Qwen3.5-4B Q8_0 `7e6229b260f6` unchanged on 1 GPU and
+3-GPU tensor.  Backup patches `patches/0006-*.patch` .. `patches/0008-*.patch`; details in §11-§13 of
+[`MEASUREMENTS.md`](MEASUREMENTS.md).
+
 ### 2.5 Profile evidence (Qwen4-35B-A3B GSQ-RCO-IQ3_S)
 
 Server on the `runme` recipe (Q8_0 KV, 262144 context, `--spec-type draft-mtp --spec-draft-n-max 2`,

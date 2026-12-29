@@ -492,3 +492,97 @@ Correctness / census checks (gfx1201):
 * GPU fault check: clean (`scripts/check-gpu-faults.sh`).  New A/B diagnostic switch: `GGML_CUDA_MWR_BF16_DECLINE`
   (default 1; set 0 to restore the pre-unit BF16 MUL-only down fold); existing switches used in the matrix:
   `GGML_CUDA_DISABLE_MWR`, `GGML_CUDA_DISABLE_FUSED_ADDMUL`, `GGML_CUDA_ROUTER_TOPK`, `GGML_CUDA_FUSE_HC_SHEXP_GATE`.
+
+
+---
+
+## 11. Session checkpoint 2026-12-28, sixth unit (campaign branch `bf16-act-perf` commit `c1668145c`)
+
+Base remains `dc4e2bfc4`; backup patch
+`wip/bf16-activation-perf/patches/0006-bf16-act-perf-chain-exact-BF16-MoE-down-reduction-fo.patch` restores it on
+top of 0001-0005.  Delivery `patches/`, `release.json` and block structure untouched.
+
+Landed:
+* Extended the F32-only MoE down+weighted-reduction `red_dst` fold (`ggml_cuda_mwr_fold_mark` in
+  `moe-weighted-reduction.cu`, `mul_mat_vec_q_moe_red_dst_step` in `mmvq-moe.cu`, new `red_dst_type` /
+  `red_bf16_add_fused` fusion args in `mm.cuh`/`common-context.cuh`) to a BF16 activation stream.  It replays the
+  chain's BF16 roundings: the down result was already rounded to BF16 by the `MUL_MAT_ID` store, each expert product
+  `bf16(x * w)` is rounded, then the ADD chain sums in F32 with one final BF16 store (or rounds every add under
+  `GGML_CUDA_DISABLE_FUSED_ADDMUL=1`).  Single-token decode no longer launches the standalone
+  `moe_weighted_reduction_bf16_chain_v4` kernel.
+* The `x_scale_channel_dst` MUL-fold epilogue (`mmvq-moe.cu`, `mmvq.cu`, `mmvq-ksplit-body.inc`) rounds the down
+  result to BF16 before applying the router weight when the destination is BF16, so the fast MUL fold is
+  chain-exact too.  `GGML_CUDA_MWR_BF16_DECLINE` now defaults off (`=1` stands down for the standalone MWR chain
+  kernel for A/B); `GGML_CUDA_MWR_FOLD=0` disables the full fold; `GGML_CUDA_DISABLE_MWR=1` still turns the MWR
+  fusion off.
+
+Checks: BF16 Qwen4 Q4_K_M long prompt (`The quick brown fox jumps over the lazy dog`, n=12) `64 chars
+sha=09983a97bde5` default, with `GGML_CUDA_MWR_BF16_DECLINE=1`, with `GGML_CUDA_DISABLE_MWR=1`; with
+`GGML_CUDA_DISABLE_FUSED_ADDMUL=1` `64 chars sha=8410e4da2a58` (all chain-exact).  Short prompt (`The capital of
+France is`, n=16) `88 chars sha=21760620d4ab`.  F32 default coherence Qwen3.5-4B Q8_0 n24 seed 42 remains
+`111 chars sha=7e6229b260f6` on 1 GPU (`-sm layer`) and 3 GPUs (`0,1,2 -sm tensor`).
+
+Decode A/B on the same build (`llama-bench -p 512 -n 32 -r 2`, Qwen4 Q4_K_M, two interleaved rounds): BF16 tg32
+avg 96.20 default (embedded full fold) vs 94.48 standalone MWR (`GGML_CUDA_MWR_FOLD=0 GGML_CUDA_MWR_BF16_DECLINE=1`)
+vs 94.83 chain-exact MUL fold (`GGML_CUDA_MWR_FOLD=0`); F32 96.73.  The full fold closes the unit-5 decode gap to
+~0.6 % below F32.
+
+---
+
+## 12. Session checkpoint 2026-12-28, seventh unit (campaign branch `bf16-act-perf` commit `a9dae9c3d`)
+
+Backup patch `patches/0007-bf16-act-perf-BF16-qkv-chunked-GDN-prefill-on-RDNA4.patch`.
+
+Landed:
+* `gated_delta_net.cu`: the chunked-prefill dispatch now compiles for `T = nv_bfloat16` too; on RDNA4 it calls the
+  BF16 chunked op, while other archs still return false and keep the sequential/MMA BF16 path.  The replay/sequential
+  tail pointers were typed `const T *` so the BF16 tail uses the BF16 kernel.
+* `gated_delta_net_chunked_bf16.cu`: `ggml_cuda_op_gated_delta_net_chunked_bf16` accepts a BF16-qkv graph by
+  widening exact BF16 q/k/v rows into a compact F32 scratch (`gdn_cvt_bf16_f32_kernel`, 3 launches) and using the
+  existing chunked KKT/scan kernels.  Widening is exact and the kernels' internal BF16 staging round is then a
+  no-op on those values.  `GGML_CUDA_GDN_CHUNKED_BF16=0` restores the previous sequential BF16 behaviour.
+
+Checks / measurements (gfx1201, Qwen4 Q4_K_M): BF16 greedy hashes `09983a97bde5` / `21760620d4ab` unchanged;
+30-token prompt (`Explain in detail...`, n=16) `109 chars sha=5102c73b93a6` identical with
+`GGML_CUDA_GDN_CHUNKED_BF16=0`.  `-lv 4` log shows `chunked GDN prefill n=30 K=1 n_seqs=1 (chunked 14 + sequential
+tail 16)`.  Prefill profile (`llama-bench -p 512 -n 0 -r 1 -at bf16`): BF16 total 292.56 -> **271.56 ms**;
+`gated_delta_net_cuda<bf16>` 25.22 -> 0.96 ms (60), new `gdn_bf16_kkt_cuda` 1.10 + `gdn_bf16_scan_cuda` 3.48 +
+`gdn_cvt_bf16_f32_kernel` 3.54 ms.  `llama-bench -p 512 -n 0 -r 2 -at bf16` interleaved: 3374 vs 3232 t/s
+(`GGML_CUDA_GDN_CHUNKED_BF16=0`) = **+4.4 % prefill**; F32 ~3980.
+
+---
+
+## 13. Session checkpoint 2026-12-28, eighth unit (campaign branch `bf16-act-perf` commit `e65bb29e9`)
+
+Backup patch `patches/0008-bf16-act-perf-BF16-stream-HC-combine-norm-prefill-fu.patch`.
+
+Landed:
+* `hyperconn.cuh`: `ggml_cuda_hc_combine_norm_args::stream_bf16`.
+* `hyperconn.cu`: new `hc_combine_norm_bf16` kernel (block per stream+token, 1024 threads) replaying the unfused
+  BF16 chain: `sig = bf16(sigmoid(inject))`, `w = bf16(s2*bf16(sig)+b2)`, `mul = bf16(block_out*w)`,
+  `out_res = bf16(residual+mul)`, and `out_xn = bf16(rsqrt(sum(out_res^2)/n+eps)*out_res*gamma)` with F32 gamma and
+  the runtime `rms_norm_fused` one-rounding form using the same 1024-thread strided scalar reduction tree as
+  `rms_norm_f32<bf16,1024,1,false>`.  The repeat-anchored `hc_combine_norm_try_fuse` matcher accepts BF16 streams
+  (same window/types generalized to `st = F32|BF16`, gamma stays F32; BF16 does not take the single-block alias arm
+  and skips the legacy BLK16/RES16 flag setup).  Replaces the prefill `k_bin_bcast` repeat+mul+add and
+  `rms_norm_f32<bf16>` launches; `GGML_CUDA_DISABLE_HC_FUSION=1` disables it.
+
+Checks: 30-token BF16 prompt greedy hash `109 chars sha=5102c73b93a6` identical with and without
+`GGML_CUDA_DISABLE_HC_FUSION=1`; short/long hashes `21760620d4ab` / `09983a97bde5` unchanged; F32 coherence
+`7e6229b260f6` unchanged on 1 GPU and 3 GPUs.
+
+Measured gfx1201 (1x R9700, Qwen4-35B-A3B Q4_K_M, `llama-bench -p 512 -n 32 -r 2 -at f32,bf16`):
+
+| arm | pp512 t/s | tg32 t/s |
+|---|---:|---:|
+| F32 default (this session) | 4028.89 ± 58.34 | 97.21 ± 1.22 |
+| BF16 after unit 5 (`0ae8d9dbd`) | 3222.63 ± 18.39 | 95.34 ± 2.25 |
+| BF16 after unit 6/7 (before HC combine-norm BF16; GDN A/B) | ~3374 | 96.20 (full fold A/B) |
+| BF16 after units 6-8 (`e65bb29e9`) | **3625.60 ± 1.94** | **96.48 ± 2.28** |
+
+Prefill A/B on the same build (`-p 512 -n 0 -r 2 -at bf16`, two rounds): default 3641 t/s vs
+`GGML_CUDA_DISABLE_HC_FUSION=1` 3409 t/s (**+6.1-6.8 % prefill**).  Remaining prefill gap (~90 % of F32): routed
+k-quant MoE gate/up+down still falls back from the exact INT8-WMMA `mkqk`/`mkqi` kernels to stock MMQ under BF16
+(~25 ms in the prefill profile), F32/BF16-weight HC MMB GEMMs decline on BF16 activation (~15 ms), and the GDN
+BF16 scratch conversion (`gdn_cvt_bf16_f32_kernel` 3.54 ms) can be removed by templating the chunked kernels'
+q/k/v loads.  Decode is ~0.6-0.8 % behind F32.

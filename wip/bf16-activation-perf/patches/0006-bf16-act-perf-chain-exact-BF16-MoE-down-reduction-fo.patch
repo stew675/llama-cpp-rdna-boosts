@@ -1,0 +1,180 @@
+From c1668145c326ca9b602cabefb373b992a5cd30dd Mon Sep 17 00:00:00 2001
+From: Stew Forster <ci@rdna-boosts.invalid>
+Date: Mon, 28 Dec 2026 19:08:37 -0600
+Subject: [PATCH 6/8] bf16-act-perf: chain-exact BF16 MoE down+reduction fold
+ and MUL-fold epilogue
+
+---
+ ggml/src/ggml-cuda/common-context.cuh        |  1 +
+ ggml/src/ggml-cuda/mm.cuh                    |  5 +++++
+ ggml/src/ggml-cuda/mmvq-ksplit-body.inc      |  3 +++
+ ggml/src/ggml-cuda/mmvq-moe.cu               | 20 +++++++++++++++++++-
+ ggml/src/ggml-cuda/mmvq.cu                   | 14 ++++++++++----
+ ggml/src/ggml-cuda/moe-weighted-reduction.cu | 12 +++++++++++-
+ 6 files changed, 49 insertions(+), 6 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/common-context.cuh b/ggml/src/ggml-cuda/common-context.cuh
+index cd0adbaf9..91aabefd8 100644
+--- a/ggml/src/ggml-cuda/common-context.cuh
++++ b/ggml/src/ggml-cuda/common-context.cuh
+@@ -688,6 +688,7 @@ struct ggml_backend_cuda_context {
+     // moe-weighted-reduction.cu) at ARM time and carried here so the mmvq launcher, in F2, never names a kernel-family
+     // symbol (patch-restructure T4, LAYER-MAP.md §5.2).  Valid exactly when `mwr_fold_experts` is the launched node.
+     bool                mwr_fold_contract = false;  // the reduction's arithmetic: contract the fold's MUL+ADD or not
++    bool                mwr_fold_bf16_add_fused = true;  // BF16 chain: graph fused_add (true) vs per-add rounding
+     bool                mwr_fold_log      = false;  // the MWR_DEBUG census lines for this fold
+     const ggml_cgraph * mwr_done_graph   = nullptr;
+     int                 mwr_done_idx     = -1;
+diff --git a/ggml/src/ggml-cuda/mm.cuh b/ggml/src/ggml-cuda/mm.cuh
+index f6ae1367d..294d7d30f 100644
+--- a/ggml/src/ggml-cuda/mm.cuh
++++ b/ggml/src/ggml-cuda/mm.cuh
+@@ -89,6 +89,11 @@ struct ggml_cuda_mm_fusion_args_device {
+     uint32_t red_ids_stride = 1;
+     bool red_wscale_per_expert = false;
+     int * red_cnt = nullptr;
++    // BF16 activation stream chain: the reduction destination type (BF16: round the down result to BF16,
++    // round each expert product to BF16, then either sum in F32 with one BF16 store (red_bf16_add_fused)
++    // or round after every add).
++    ggml_type red_dst_type = GGML_TYPE_F32;
++    bool      red_bf16_add_fused = true;
+     // GGML_CUDA_MWR_EXACT=0: the fold's pre-r324 fma-contracted sum (the standalone kernels contract too, one knob)
+     bool red_contract = false;
+     // RDNA2, mul_mat_vec_q_moe: walk the K-blocks once with the rows of a block side by side instead of one
+diff --git a/ggml/src/ggml-cuda/mmvq-ksplit-body.inc b/ggml/src/ggml-cuda/mmvq-ksplit-body.inc
+index be50503c6..6711cf9c7 100644
+--- a/ggml/src/ggml-cuda/mmvq-ksplit-body.inc
++++ b/ggml/src/ggml-cuda/mmvq-ksplit-body.inc
+@@ -413,6 +413,9 @@
+                     result_val = tmp[j][i];
+                     if constexpr (has_fusion) {
+                         if (use_scale) {
++                            if (fusion.x_scale_channel_dst && dst_type_eff == GGML_TYPE_BF16) {
++                                result_val = ggml_cuda_cast<float>(ggml_cuda_cast<nv_bfloat16>(result_val));
++                            }
+                             result_val *= x_scales;
+                         }
+                         result_val += x_biases[j];
+diff --git a/ggml/src/ggml-cuda/mmvq-moe.cu b/ggml/src/ggml-cuda/mmvq-moe.cu
+index 12f613e48..3e2c5305b 100644
+--- a/ggml/src/ggml-cuda/mmvq-moe.cu
++++ b/ggml/src/ggml-cuda/mmvq-moe.cu
+@@ -43,7 +43,22 @@ static __device__ __forceinline__ void mul_mat_vec_q_moe_red_dst_step(
+                 const int32_t id = fusion.red_ids[e*fusion.red_ids_stride];
+                 return id >= 0 ? ws_e[id] : 1.0f;
+             };
+-            if (!fusion.red_contract) {
++            if (fusion.red_dst_type == GGML_TYPE_BF16) {
++                // BF16 activation stream: the down matmul rounded its result to BF16 (dst), then the graph's MUL
++                // rounds each expert product to BF16 and the ADD chain either sums in F32 with one final BF16
++                // store (fused_add) or rounds after every add.
++                auto term_at = [&](int e) -> float {
++                    const float x = ggml_cuda_load_f32(dst, dst_type, int64_t(e)*stride_channel_dst + r);
++                    return ggml_cuda_cast<float>(ggml_cuda_cast<nv_bfloat16>(x * fusion.red_w[e]));
++                };
++                float sum = term_at(0);
++                for (int e = 1; e < (int) nchannels_dst; ++e) {
++                    const float t = term_at(e);
++                    sum = fusion.red_bf16_add_fused ? sum + t
++                                                    : ggml_cuda_cast<float>(ggml_cuda_cast<nv_bfloat16>(sum + t));
++                }
++                ((nv_bfloat16 *) fusion.red_dst)[r] = ggml_cuda_cast<nv_bfloat16>(sum);
++            } else if (!fusion.red_contract) {
+ #pragma clang fp contract(off)
+                 float sum = ((ggml_cuda_load_f32(dst, dst_type, r) * wscale_at(0)) * s0) * fusion.red_w[0];
+                 for (int e = 1; e < (int) nchannels_dst; ++e) {
+@@ -455,6 +470,9 @@ static __global__ void mul_mat_vec_q_moe(
+                 }
+             }
+             if (fusion.x_scale_channel_dst) {
++                if (dst_type_eff == GGML_TYPE_BF16) {
++                    result = ggml_cuda_cast<float>(ggml_cuda_cast<nv_bfloat16>(result));
++                }
+                 result *= x_scale[channel_dst + token_idx * nchannels_dst];
+             }
+             if (x_bias) {
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 138887aa8..8e533903d 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -1180,6 +1180,9 @@ static __global__ void mul_mat_vec_q(
+                 result_val = tmp[j][i];
+                 if constexpr (has_fusion) {
+                     if (use_scale) {
++                        if (fusion.x_scale_channel_dst && dst_type_eff == GGML_TYPE_BF16) {
++                            result_val = ggml_cuda_cast<float>(ggml_cuda_cast<nv_bfloat16>(result_val));
++                        }
+                         result_val *= x_scales;
+                     }
+                     result_val += x_biases[j];
+@@ -2999,6 +3002,8 @@ void ggml_cuda_mul_mat_vec_q(
+             fusion_local.gate == nullptr && fusion_local.shared_up == nullptr &&
+             fusion_local.x_bias == nullptr && fusion_local.x_scale == nullptr) {
+         fusion_local.red_dst   = (float *) ctx.mwr_fold_dst->data;
++        fusion_local.red_dst_type = ctx.mwr_fold_dst->type;
++        fusion_local.red_bf16_add_fused = ctx.mwr_fold_bf16_add_fused;
+         fusion_local.red_w     = (const float *) ctx.mwr_fold_weights->data;
+         fusion_local.red_scale = ctx.mwr_fold_scale ? (const float *) ctx.mwr_fold_scale->data : nullptr;
+         // the down matmul's own weight scale: this launch consumes the output in-register, so it must apply what the
+@@ -4468,10 +4473,11 @@ int ggml_cuda_moe_down_fold_try_fuse(ggml_backend_cuda_context & ctx, const ggml
+     ggml_tensor * mm_node  = cgraph->nodes[i];
+     ggml_tensor * mul_node = cgraph->nodes[i + 1];
+ 
+-    // BF16 activation stream: leave the MUL node for the standalone BF16 weighted-reduction fusion
+-    // (ggml_cuda_moe_weighted_reduction_try_fuse), which folds the MUL and the expert ADDs into one launch.
+-    // Folding only the MUL would hide the chain from that matcher and leave the ADDs to run one by one.
+-    static const bool bf16_mwr_decline = [] { const char * e = getenv("GGML_CUDA_MWR_BF16_DECLINE"); return e == nullptr || atoi(e) != 0; }();
++    // BF16 activation stream: the fold epilogue rounds the down matmul result to BF16 before applying the
++    // router weight (matching the MUL_MAT_ID BF16 store -> BF16 MUL chain), so the fast MUL fold is
++    // chain-exact.  GGML_CUDA_MWR_BF16_DECLINE=1 stands down for the standalone BF16 weighted-reduction
++    // fusion (ggml_cuda_moe_weighted_reduction_try_fuse) for A/B.
++    static const bool bf16_mwr_decline = [] { const char * e = getenv("GGML_CUDA_MWR_BF16_DECLINE"); return e != nullptr && atoi(e) != 0; }();
+     if (bf16_mwr_decline && mm_node->type == GGML_TYPE_BF16) {
+         ggml_moe_weighted_reduction_match match;
+         if (ggml_match_moe_weighted_reduction(cgraph, i + 1, match) && match.experts == mm_node) {
+diff --git a/ggml/src/ggml-cuda/moe-weighted-reduction.cu b/ggml/src/ggml-cuda/moe-weighted-reduction.cu
+index 04d99d851..469178368 100644
+--- a/ggml/src/ggml-cuda/moe-weighted-reduction.cu
++++ b/ggml/src/ggml-cuda/moe-weighted-reduction.cu
+@@ -480,7 +480,9 @@ void ggml_cuda_mwr_fold_mark(ggml_backend_cuda_context & ctx, const ggml_cgraph
+     (void) ggml_cuda_mwr_exact();   // names the arm under GGML_CUDA_MWR_DEBUG even when both paths are switched off
+     ctx.mwr_fold_experts = nullptr;
+     const ggml_tensor * node = cgraph->nodes[i];
+-    if (!on || disable_mwr || node->op != GGML_OP_MUL_MAT_ID || node->type != GGML_TYPE_F32 || node->ne[2] != 1 ||
++    const bool bf16_chain = node->type == GGML_TYPE_BF16;
++    if (!on || disable_mwr || node->op != GGML_OP_MUL_MAT_ID ||
++            (node->type != GGML_TYPE_F32 && !bf16_chain) || node->ne[2] != 1 ||
+             i + 1 >= cgraph->n_nodes || cgraph->nodes[i + 1]->op != GGML_OP_MUL || ggml_cuda_mmb_blk16()) {
+         return;
+     }
+@@ -488,6 +490,9 @@ void ggml_cuda_mwr_fold_mark(ggml_backend_cuda_context & ctx, const ggml_cgraph
+     if (!ggml_match_moe_weighted_reduction(cgraph, i + 1, match) || match.experts != node) {
+         return;
+     }
++    if (bf16_chain && (match.dst->type != GGML_TYPE_BF16 || match.expert_scale != nullptr)) {
++        return;   // BF16 chain fold serves the unscaled single-MUL form only; the standalone MWR kernel covers the rest
++    }
+     const int output_idx = i + 1 + match.node_count - 1;
+     if (!ggml_cuda_check_fusion_memory_ranges(cgraph, i + 1, match.node_count, &output_idx, 1)) {
+         return;
+@@ -513,6 +518,9 @@ void ggml_cuda_mwr_fold_mark(ggml_backend_cuda_context & ctx, const ggml_cgraph
+     // rather than run without its operand (TODO #405, T-47).
+     const ggml_tensor * wscale = ggml_get_src_scale(node, 0);
+     bool wscale_per_expert = false;
++    if (bf16_chain && wscale != nullptr) {
++        return;   // weight scale post-pass would add another BF16 rounding; leave to the standalone kernel
++    }
+     if (wscale != nullptr) {
+         const bool per_tensor = ggml_is_scalar(wscale);
+         const bool per_expert = ggml_is_vector(wscale) && ggml_is_contiguous(wscale) &&
+@@ -536,5 +544,7 @@ void ggml_cuda_mwr_fold_mark(ggml_backend_cuda_context & ctx, const ggml_cgraph
+     // The reduction's arithmetic knob and its census, decided HERE (this file owns them) and carried to the mmvq
+     // launcher through the context: the launcher must not name a kernel-family symbol (patch-restructure T4).
+     ctx.mwr_fold_contract = !ggml_cuda_mwr_exact();
++    static const bool add_fused = [] { const char * e = getenv("GGML_CUDA_DISABLE_FUSED_ADDMUL"); return e == nullptr || atoi(e) == 0; }();
++    ctx.mwr_fold_bf16_add_fused = add_fused;
+     ctx.mwr_fold_log      = ggml_cuda_mwr_debug();
+ }
+-- 
+2.98.0
+

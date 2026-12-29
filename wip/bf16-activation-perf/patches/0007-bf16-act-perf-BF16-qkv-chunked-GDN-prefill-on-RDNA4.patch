@@ -1,0 +1,200 @@
+From a9dae9c3d4c77d60981bd4d1114d910d1a503396 Mon Sep 17 00:00:00 2001
+From: Stew Forster <ci@rdna-boosts.invalid>
+Date: Mon, 28 Dec 2026 19:08:37 -0600
+Subject: [PATCH 7/8] bf16-act-perf: BF16-qkv chunked GDN prefill on RDNA4
+
+---
+ ggml/src/ggml-cuda/gated_delta_net.cu         | 47 +++++++----
+ .../ggml-cuda/gated_delta_net_chunked_bf16.cu | 80 ++++++++++++++++---
+ 2 files changed, 101 insertions(+), 26 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/gated_delta_net.cu b/ggml/src/ggml-cuda/gated_delta_net.cu
+index 392a14fcf..ef42902ab 100644
+--- a/ggml/src/ggml-cuda/gated_delta_net.cu
++++ b/ggml/src/ggml-cuda/gated_delta_net.cu
+@@ -826,8 +826,10 @@ static void ggml_cuda_op_gated_delta_net_t(
+     // hipErrorIllegalState, llama-cpp-rdna-boosts#2); a rejected launch has no side effects, so we
+     // recompute with the sequential kernel below, bit-identical to GGML_CUDA_GDN_CHUNKED=0.  An
+     // async fault inside a launched kernel is NOT caught here and surfaces at the next sync point.
+-    // The delivery's chunked prefill kernels read F32 q/k/v: a BF16-qkv op takes the sequential/MMA path.
+-    if constexpr (std::is_same_v<T, float>) {
++    // The F32 chunked prefill kernels read F32 q/k/v; the RDNA4 bf16 chunked kernel also serves a
++    // BF16-qkv graph (the chunked op widens exact BF16 rows into its fp32 scratch).  Other archs keep
++    // the sequential/MMA path for BF16-qkv.
++    if constexpr (std::is_same_v<T, float> || std::is_same_v<T, nv_bfloat16>) {
+         if (!kda && n_tokens > 1 &&
+             (S_v == 16 || S_v == 32 || S_v == 64 || S_v == 128)) {
+             // read once as a value: a cached getenv() pointer is unsafe on Windows (the CRT buffer is reused)
+@@ -908,22 +910,39 @@ static void ggml_cuda_op_gated_delta_net_t(
+                         const char * envh_c = getenv("GGML_CUDA_GDN_HILO");
+                         return envh_c != nullptr && strcmp(envh_c, "0") != 0;
+                     }();
+-                    // the hi/lo kernel has no state_in: a replay op (which starts from the replayed state) stays on the kernels below
+-                    if (hilo_env_on && !replay_chunk && GGML_CUDA_CC_IS_RDNA4(cc_c) && S_v == 128 && ggml_cuda_gated_delta_net_chunked_hilo_supported(dst)) {
+-                        return ggml_cuda_op_gated_delta_net_chunked_hilo(ctx, dst, state_d_ext, n_tokens_limit);
+-                    }
+                     const bool want_bf16_c = bf16_rdna_c && S_v == 128 && bf16_env_on;
+-                    if (want_bf16_c) {
+-                        if (GGML_CUDA_CC_IS_RDNA4(cc_c)) {
++                    if constexpr (std::is_same_v<T, nv_bfloat16>) {
++                        // BF16-qkv graph: only the RDNA4 bf16 chunked kernel serves it (its fp32 scratch
++                        // widens exact BF16 rows); other archs fall back to the sequential kernel.
++                        if (want_bf16_c && GGML_CUDA_CC_IS_RDNA4(cc_c)) {
+                             return ggml_cuda_op_gated_delta_net_chunked_bf16(ctx, dst, state_d_ext, n_tokens_limit,
+                                     replay_chunk ? state_d_ext : nullptr, v_real);
+                         }
+-                        return ggml_cuda_op_gated_delta_net_chunked_bf16_gfx11(ctx, dst, state_d_ext, n_tokens_limit,
++                        return false;
++                    } else {
++                        // the hi/lo kernel has no state_in: a replay op (which starts from the replayed state) stays on the kernels below
++                        if (hilo_env_on && !replay_chunk && GGML_CUDA_CC_IS_RDNA4(cc_c) && S_v == 128 && ggml_cuda_gated_delta_net_chunked_hilo_supported(dst)) {
++                            return ggml_cuda_op_gated_delta_net_chunked_hilo(ctx, dst, state_d_ext, n_tokens_limit);
++                        }
++                        if (want_bf16_c) {
++                            if (GGML_CUDA_CC_IS_RDNA4(cc_c)) {
++                                return ggml_cuda_op_gated_delta_net_chunked_bf16(ctx, dst, state_d_ext, n_tokens_limit,
++                                        replay_chunk ? state_d_ext : nullptr, v_real);
++                            }
++                            return ggml_cuda_op_gated_delta_net_chunked_bf16_gfx11(ctx, dst, state_d_ext, n_tokens_limit,
++                                    replay_chunk ? state_d_ext : nullptr);
++                        }
++                        return ggml_cuda_op_gated_delta_net_chunked(ctx, dst, state_d_ext, n_tokens_limit,
++                                replay_chunk ? state_d_ext : nullptr);
++                    }
++    #else
++                    if constexpr (std::is_same_v<T, nv_bfloat16>) {
++                        return false;
++                    } else {
++                        return ggml_cuda_op_gated_delta_net_chunked(ctx, dst, state_d_ext, n_tokens_limit,
+                                 replay_chunk ? state_d_ext : nullptr);
+                     }
+     #endif
+-                    return ggml_cuda_op_gated_delta_net_chunked(ctx, dst, state_d_ext, n_tokens_limit,
+-                            replay_chunk ? state_d_ext : nullptr);
+                 };
+ 
+                 if (n_seqs == 1) {
+@@ -952,9 +971,9 @@ static void ggml_cuda_op_gated_delta_net_t(
+                                 // state is the prefix's final state (slot 0 of `tail_base`); the kernel reads
+                                 // the state into registers before writing any slot, so aliasing it with the
+                                 // slot output is safe, and slot 0 is written last.
+-                                const float * q_t = q_d + n_head * sq2;
+-                                const float * k_t = k_d + n_head * sq2;
+-                                const float * v_t = v_d + n_head * sv2;
++                                const T * q_t = q_d + n_head * sq2;
++                                const T * k_t = k_d + n_head * sq2;
++                                const T * v_t = v_d + n_head * sv2;
+                                 const float * g_t = g_d + n_head * sb2;
+                                 const float * b_t = b_d + n_head * sb2;
+                                 float * const dst_t = dst_d + n_head * S_v * H;
+diff --git a/ggml/src/ggml-cuda/gated_delta_net_chunked_bf16.cu b/ggml/src/ggml-cuda/gated_delta_net_chunked_bf16.cu
+index 12c9e934c..cf638d35c 100644
+--- a/ggml/src/ggml-cuda/gated_delta_net_chunked_bf16.cu
++++ b/ggml/src/ggml-cuda/gated_delta_net_chunked_bf16.cu
+@@ -1,6 +1,27 @@
+ #include "common-context.cuh"
+ #include "common-fastdiv.cuh"
+ #include "common-launch.cuh"
++// BF16 activation stream (--act-type bf16): the chunked kernels below read fp32 q/k/v and round them
++// to bf16 internally.  A BF16-qkv graph already holds exact bf16 values, so widen the needed rows into
++// a compact fp32 scratch with the same layout (the widening is exact; the internal bf16 rounding is a
++// no-op on those values).  Used only by the RDNA4 bf16 chunked path.
++static __global__ void gdn_cvt_bf16_f32_kernel(const unsigned short * __restrict__ src, float * __restrict__ dst,
++        int64_t ne0, int64_t n1, int64_t n2, int64_t s1, int64_t s2, int64_t s3,
++        int64_t d1, int64_t d2, int64_t d3) {
++    const int64_t row = blockIdx.x;
++    const int64_t i1  = row % n1;
++    const int64_t t0  = row / n1;
++    const int64_t i2  = t0 % n2;
++    const int64_t i3  = t0 / n2;
++    const unsigned short * sp = src + i1 * s1 + i2 * s2 + i3 * s3;
++    float * dp = dst + i1 * d1 + i2 * d2 + i3 * d3;
++    for (int64_t c = threadIdx.x; c < ne0; c += blockDim.x) {
++        union { unsigned u; float f; } v;
++        v.u = ((unsigned) sp[c]) << 16;
++        dp[c] = v.f;
++    }
++}
++
+ #if defined(GGML_USE_HIP) && defined(__HIP_PLATFORM_AMD__)
+ 
+ // Licence: Apache-2.0 -- this file's chunked-GDN kernels are derived from radiance/libr4d
+@@ -998,9 +1019,53 @@ bool ggml_cuda_op_gated_delta_net_chunked_bf16(ggml_backend_cuda_context & ctx,
+     const int64_t neqk1 = neq1;
+     const int64_t rq3 = nev3 / neq3;
+ 
+-    const float * q_d = (const float *) src_q->data;
+-    const float * k_d = (const float *) src_k->data;
+-    const float * v_d = (const float *) src_v->data;
++    const bool qkv_bf16 = src_q->type == GGML_TYPE_BF16;
++    GGML_ASSERT((src_q->type == GGML_TYPE_F32 || qkv_bf16) && src_k->type == src_q->type && src_v->type == src_q->type);
++
++    cudaStream_t stream = ctx.stream();
++    const float * q_d = nullptr;
++    const float * k_d = nullptr;
++    const float * v_d = nullptr;
++    int64_t sq1 = 0, sq2 = 0, sq3 = 0;
++    int64_t sv1 = 0, sv2 = 0, sv3 = 0;
++    ggml_cuda_pool_alloc<float> q_alloc, k_alloc, v_alloc;
++    if (qkv_bf16) {
++        const size_t nq = (size_t) (neq0 * neq1 * neq2 * neq3);
++        const size_t nk = (size_t) (nek0 * nek1 * nek2 * nek3);
++        const size_t nv = (size_t) (nev0 * nev1 * nev2 * nev3);
++        q_alloc.alloc(ctx.pool(), nq);
++        k_alloc.alloc(ctx.pool(), nk);
++        v_alloc.alloc(ctx.pool(), nv);
++        auto cvt = [&](const ggml_tensor * t, float * d, int64_t e0, int64_t e1, int64_t e2, int64_t e3) {
++            const int64_t s1 = t->nb[1] / sizeof(unsigned short);
++            const int64_t s2 = t->nb[2] / sizeof(unsigned short);
++            const int64_t s3 = t->nb[3] / sizeof(unsigned short);
++            const int64_t d1 = e0, d2 = e0 * e1, d3 = e0 * e1 * e2;
++            const int64_t rows = e1 * e2 * e3;
++            const int threads = (int) (e0 < 256 ? e0 : 256);
++            gdn_cvt_bf16_f32_kernel<<<(unsigned) rows, threads, 0, stream>>>(
++                (const unsigned short *) t->data, d, e0, e1, e2, s1, s2, s3, d1, d2, d3);
++        };
++        cvt(src_q, q_alloc.get(), neq0, neq1, neq2, neq3);
++        cvt(src_k, k_alloc.get(), nek0, nek1, nek2, nek3);
++        cvt(src_v, v_alloc.get(), nev0, nev1, nev2, nev3);
++        CUDA_CHECK(cudaGetLastError());
++        q_d = q_alloc.get();
++        k_d = k_alloc.get();
++        v_d = v_alloc.get();
++        sq1 = neq0; sq2 = neq0 * neq1; sq3 = neq0 * neq1 * neq2;
++        sv1 = nev0; sv2 = nev0 * nev1; sv3 = nev0 * nev1 * nev2;
++    } else {
++        q_d = (const float *) src_q->data;
++        k_d = (const float *) src_k->data;
++        v_d = (const float *) src_v->data;
++        sq1 = nbq1 / sizeof(float);
++        sq2 = nbq2 / sizeof(float);
++        sq3 = nbq3 / sizeof(float);
++        sv1 = nbv1 / sizeof(float);
++        sv2 = nbv2 / sizeof(float);
++        sv3 = nbv3 / sizeof(float);
++    }
+     const float * g_d = (const float *) src_g->data;
+     const float * b_d = (const float *) src_beta->data;
+     // state_in: a replay op passes the state its pending tokens just replayed into (its own output slot)
+@@ -1010,18 +1075,9 @@ bool ggml_cuda_op_gated_delta_net_chunked_bf16(ggml_backend_cuda_context & ctx,
+     // state_d_ext: fused-cache slot base when the GDN->cpy is fused (K == 1: single slot)
+     float * state_d   = state_d_ext ? state_d_ext : dst_d + S_v * H * n_tokens * n_seqs;   // K == 1: single slot
+ 
+-    const int64_t sq1 = nbq1 / sizeof(float);
+-    const int64_t sq2 = nbq2 / sizeof(float);
+-    const int64_t sq3 = nbq3 / sizeof(float);
+-    const int64_t sv1 = nbv1 / sizeof(float);
+-    const int64_t sv2 = nbv2 / sizeof(float);
+-    const int64_t sv3 = nbv3 / sizeof(float);
+-
+     const float scale = 1.0f / sqrtf((float) S_v);
+     const int64_t state_seq_stride = H * S_v * S_v;
+ 
+-    cudaStream_t stream = ctx.stream();
+-
+     GGML_ASSERT(S_v == GDN_BF16_KD && S_v == GDN_BF16_VD);
+     GGML_ASSERT(H % neqk1 == 0);
+     // WIP STEP 5 bit 1: rectangular scan when the op named a real value width that is a whole number of
+-- 
+2.98.0
+

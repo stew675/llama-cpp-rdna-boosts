@@ -1,0 +1,205 @@
+From e65bb29e93736f62c2ee00e398f61630542bd96d Mon Sep 17 00:00:00 2001
+From: Stew Forster <ci@rdna-boosts.invalid>
+Date: Mon, 28 Dec 2026 19:08:37 -0600
+Subject: [PATCH 8/8] bf16-act-perf: BF16-stream HC combine+norm prefill fusion
+
+---
+ ggml/src/ggml-cuda/hyperconn.cu  | 107 ++++++++++++++++++++++++++++---
+ ggml/src/ggml-cuda/hyperconn.cuh |   4 ++
+ 2 files changed, 101 insertions(+), 10 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/hyperconn.cu b/ggml/src/ggml-cuda/hyperconn.cu
+index 167aca6ae..2d3f84549 100644
+--- a/ggml/src/ggml-cuda/hyperconn.cu
++++ b/ggml/src/ggml-cuda/hyperconn.cu
+@@ -363,6 +363,67 @@ static __global__ void __launch_bounds__(HC_CN_BLOCK, 1) hc_combine_norm_f32(
+     }
+ }
+ 
++// BF16 activation stream (--act-type bf16): the unfused graph chain is
++//   sig = bf16(sigmoid(inject)); w = bf16(s2*bf16(sig) + b2);
++//   mul = bf16(block_out * w); out_res = bf16(residual + mul);
++//   out_xn = bf16(rsqrt(sum(out_res^2)/n + eps) * out_res * gamma)   (gamma F32, one BF16 store)
++// where the final norm+mul pair is the runtime rms_norm_fused kernel's one-rounding form.  The
++// reduction grouping is rms_norm_f32<bf16, 1024, 1, do_vec=false>'s strided scalar tree.
++static __global__ void __launch_bounds__(HC_CN_BLOCK, 1) hc_combine_norm_bf16(
++        const uint16_t * __restrict__ inject, const uint16_t * __restrict__ residual,
++        const uint16_t * __restrict__ block_out, const float * __restrict__ gamma,
++        uint16_t * __restrict__ out_res, uint16_t * __restrict__ out_xn,
++        const int n_embd, const bool bo_hc,
++        const float s1, const float b1, const float s2, const float b2, const float eps) {
++    __shared__ float s_sum[32];
++
++    const int c   = blockIdx.x;   // stream
++    const int t   = blockIdx.y;   // token
++    const int hc  = gridDim.x;
++    const int tid = threadIdx.x;
++
++    const float x1    = hc_add_rn(hc_mul_rn(s1, hc_bf2f32(inject[(int64_t) t * hc + c])), b1);
++    const float x2_bf = hc_bf2f32(hc_f2bf32(hc_sigmoid(x1)));
++    const float w_bf  = hc_bf2f32(hc_f2bf32(hc_add_rn(hc_mul_rn(s2, x2_bf), b2)));
++
++    const int64_t row = (int64_t) t * hc + c;
++    const uint16_t * res = residual + row * n_embd;
++    const uint16_t * bo  = block_out + (bo_hc ? row : (int64_t) t) * n_embd;
++    uint16_t *       dst = out_res + row * n_embd;
++    const float *    g   = gamma + (int64_t) c * n_embd;
++    uint16_t *       xn  = out_xn + row * n_embd;
++
++    float xs[3] = { 0.0f, 0.0f, 0.0f };
++    float tmp = 0.0f;
++#pragma unroll
++    for (int k = 0; k < 3; ++k) {
++        const int col = tid + k * HC_CN_BLOCK;
++        if (col < n_embd) {
++            const float m    = hc_mul_rn(hc_bf2f32(bo[col]), w_bf);
++            const float m_bf = hc_bf2f32(hc_f2bf32(m));
++            const float xi   = hc_add_rn(hc_bf2f32(res[col]), m_bf);
++            const uint16_t xi_b = hc_f2bf32(xi);
++            dst[col] = xi_b;
++            const float xi_v = hc_bf2f32(xi_b);
++            xs[k] = xi_v;
++            tmp += xi_v * xi_v;
++        }
++    }
++
++    tmp = block_reduce<block_reduce_method::SUM, HC_CN_BLOCK>(tmp, s_sum);
++    const float mean  = tmp / n_embd;
++    const float scale = rsqrtf(mean + eps);
++
++#pragma unroll
++    for (int k = 0; k < 3; ++k) {
++        const int col = tid + k * HC_CN_BLOCK;
++        if (col < n_embd) {
++            const float v = hc_mul_rn(hc_mul_rn(scale, xs[k]), g[col]);
++            xn[col] = hc_f2bf32(v);
++        }
++    }
++}
++
+ // Same computation for one token with all streams in a single block, streams processed one after the other
+ // with exactly the per-stream expressions and block reduction above. Every input element is loaded into
+ // registers before the first store, so the outputs may alias any of the inputs (the graph allocator reuses
+@@ -481,6 +542,27 @@ void ggml_cuda_op_hc_combine_norm(ggml_backend_cuda_context & ctx, const ggml_cu
+     const int64_t n_tokens = a.out_res->ne[2] * a.out_res->ne[3];
+ 
+     GGML_ASSERT(a.out_res->ne[3] == 1);
++    if (a.stream_bf16) {
++        GGML_ASSERT(!a.single_block);
++        GGML_ASSERT(a.inject->type == GGML_TYPE_BF16 && a.residual->type == GGML_TYPE_BF16 &&
++                    a.block_out->type == GGML_TYPE_BF16 && a.out_res->type == GGML_TYPE_BF16 &&
++                    a.out_xn->type == GGML_TYPE_BF16 && a.gamma->type == GGML_TYPE_F32);
++        GGML_ASSERT(ggml_is_contiguous(a.out_res) && ggml_is_contiguous(a.out_xn));
++        GGML_ASSERT(ggml_nelements(a.out_xn) == ggml_nelements(a.out_res));
++        GGML_ASSERT((a.out_xn->ne[0] == n_embd * hc) ||
++                    (a.out_xn->ne[0] == n_embd && a.out_xn->ne[1] == hc));
++        GGML_ASSERT(ggml_are_same_shape(a.out_res, a.residual));
++        GGML_ASSERT(ggml_nelements(a.block_out) == n_embd * n_tokens || ggml_nelements(a.block_out) == n_embd * hc * n_tokens);
++        GGML_ASSERT(ggml_nelements(a.gamma) == n_embd * hc && ggml_nelements(a.inject) == hc * n_tokens);
++        GGML_ASSERT(a.out_xn_bf16 == nullptr && a.res_in_bf16 == nullptr && a.res_out_bf16 == nullptr && a.blk_in_bf16 == nullptr);
++        const ggml_cuda_kernel_launch_params launch_params(dim3((int) hc, (int) n_tokens, 1), HC_CN_BLOCK, 0, ctx.stream());
++        ggml_cuda_kernel_launch(hc_combine_norm_bf16, launch_params,
++            (const uint16_t *) a.inject->data, (const uint16_t *) a.residual->data,
++            (const uint16_t *) a.block_out->data, (const float *) a.gamma->data,
++            (uint16_t *) a.out_res->data, (uint16_t *) a.out_xn->data,
++            (int) n_embd, a.block_out_hc, a.s1, a.b1, a.s2, a.b2, a.eps);
++        return;
++    }
+     // out_xn is the gamma-MUL result: [n_embd*hc, T] (2D), out_res is [n_embd, hc, T] (3D);
+     // both are contiguous F32 with one shared row-major layout, so the kernel addresses them
+     // identically via row = (t*hc + c).
+@@ -790,8 +872,10 @@ int ggml_cuda_hc_combine_norm_try_fuse(ggml_backend_cuda_context & ctx, const gg
+     // dispatches. Reading the base at the window is safe without pinning it: the nodes between the
+     // repeat and mul(gamma) are skipped when fused, so only add and mulg are written, and when
+     // either of them reuses the freed base the kernel reads the base from a pool copy (below).
+-    if (node->op == GGML_OP_REPEAT && node->type == GGML_TYPE_F32 && i + 1 < cgraph->n_nodes) {
++    if (node->op == GGML_OP_REPEAT && (node->type == GGML_TYPE_F32 || node->type == GGML_TYPE_BF16) && i + 1 < cgraph->n_nodes) {
+         const ggml_tensor * rep = node;
++        const ggml_type st = rep->type;
++        const bool bf16_stream = st == GGML_TYPE_BF16;
+         const int64_t n_embd = rep->ne[0];
+         const int64_t hc     = rep->ne[1];
+         const int64_t n_tok  = rep->ne[2];
+@@ -814,7 +898,7 @@ int ggml_cuda_hc_combine_norm_try_fuse(ggml_backend_cuda_context & ctx, const gg
+                     base_root ? ggml_type_name(base_root->type) : "null",
+                     base_root ? (int) (base_root->flags & GGML_TENSOR_FLAG_OUTPUT) : -1);
+             }
+-            if (base_root != nullptr && base_root->type == GGML_TYPE_F32) {
++            if (base_root != nullptr && base_root->type == st) {
+                 const int limit = std::min(cgraph->n_nodes, i + 24);
+                 // the consuming mul, then the chain: add(residual, mul) -> rms -> (view) -> mul(gamma)
+                 int k = i + 1;
+@@ -876,20 +960,20 @@ int ggml_cuda_hc_combine_norm_try_fuse(ggml_backend_cuda_context & ctx, const gg
+                                     gamma = mulg->src[0];
+                                 }
+                                 const bool w_ok = w != nullptr && scale2 != nullptr && inject != nullptr && sigm != nullptr &&
+-                                    scale2->op == GGML_OP_SCALE &&
++                                    scale2->op == GGML_OP_SCALE && scale2->type == st && sigm->type == st &&
+                                     inject->view_src == nullptr && (inject->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+                                     sigm->op == GGML_OP_UNARY && ggml_get_unary_op(sigm) == GGML_UNARY_OP_SIGMOID &&
+-                                    w->type == GGML_TYPE_F32 && w->ne[0] == 1 && w->ne[1] == hc &&
++                                    w->type == st && w->ne[0] == 1 && w->ne[1] == hc &&
+                                     ggml_nelements(w) == hc * n_tok && ggml_is_contiguous(w);
+                                 const bool b_ok = base_root->ne[0] == n_embd && ggml_is_contiguous(base_root) &&
+                                     ggml_nelements(base_root) == n_embd * n_tok;
+                                 const bool ok_a = add->ne[3] == 1 && n_tok <= 65535 &&
+-                                    inject != nullptr && inject->type == GGML_TYPE_F32 &&
++                                    inject != nullptr && inject->type == st &&
+                                     ggml_is_contiguous(inject) && ggml_nelements(inject) == hc * n_tok;
+                                 const bool ok_b = (add->src[0] == mul || add->src[1] == mul) && res != nullptr && res != mul &&
+                                     root_of((ggml_tensor *) rms->src[0]) == (const ggml_tensor *) add && rms->src[0] != nullptr;
+-                                const bool ok_c = mul->type == GGML_TYPE_F32 && add->type == GGML_TYPE_F32 && res->type == GGML_TYPE_F32 &&
+-                                    rms->type == GGML_TYPE_F32 && mulg->type == GGML_TYPE_F32 && gamma != nullptr && gamma->type == GGML_TYPE_F32;
++                                const bool ok_c = mul->type == st && add->type == st && res->type == st &&
++                                    rms->type == st && mulg->type == st && gamma != nullptr && gamma->type == GGML_TYPE_F32;
+                                 const bool ok_d = ggml_are_same_shape(mul, add) && ggml_are_same_shape(res, add) && ggml_are_same_shape(rms, add);
+                                 const bool ok_e = ggml_is_contiguous(res) && ggml_is_contiguous(add) && ggml_is_contiguous(rms) &&
+                                     ggml_is_contiguous(mulg) && ggml_is_contiguous(gamma);
+@@ -917,6 +1001,7 @@ int ggml_cuda_hc_combine_norm_try_fuse(ggml_backend_cuda_context & ctx, const gg
+                                     args.gamma        = gamma;
+                                     args.out_res      = (ggml_tensor *) add;
+                                     args.out_xn       = (ggml_tensor *) mulg;
++                                    args.stream_bf16  = bf16_stream;
+                                     // inject IS the sigmoid's input (see above): identity, never folded params
+                                     args.s1           = 1.0f;
+                                     args.b1           = 0.0f;
+@@ -958,7 +1043,7 @@ int ggml_cuda_hc_combine_norm_try_fuse(ggml_backend_cuda_context & ctx, const gg
+                                     if (need_base_copy) {
+                                         alias_ok = true;
+                                     }
+-                                    if (!alias_ok && n_tok == 1 && hc <= 4) {
++                                    if (!alias_ok && n_tok == 1 && hc <= 4 && !bf16_stream) {
+                                         args.single_block = true;
+                                         alias_ok = true;
+                                     }
+@@ -982,8 +1067,10 @@ int ggml_cuda_hc_combine_norm_try_fuse(ggml_backend_cuda_context & ctx, const gg
+                                             (int) ov_mulg_inj, (int) ov_mulg_res, (int) ov_mulg_add, (int) ov_gam_mulg);
+                                     }
+                                     if (alias_ok && supp && canf) {
+-                                        ggml_cuda_hc_combine_norm_set_bf16(ctx, args);
+-                                        ggml_cuda_hc_combine_norm_set_bf16_src1(ctx, args);
++                                        if (!bf16_stream) {
++                                            ggml_cuda_hc_combine_norm_set_bf16(ctx, args);
++                                            ggml_cuda_hc_combine_norm_set_bf16_src1(ctx, args);
++                                        }
+                                         // The base copy is made AFTER the set_bf16*() pushes so that it is the
+                                         // newest pool block (see the note above), and killed after the launch.
+                                         // set_bf16*() only READ block_out, so the copy is taken from the same,
+diff --git a/ggml/src/ggml-cuda/hyperconn.cuh b/ggml/src/ggml-cuda/hyperconn.cuh
+index 7ec709d1c..9847c30df 100644
+--- a/ggml/src/ggml-cuda/hyperconn.cuh
++++ b/ggml/src/ggml-cuda/hyperconn.cuh
+@@ -56,6 +56,10 @@ struct ggml_cuda_hc_combine_norm_args {
+     float               eps;
+     bool                single_block = false; // alias-proof variant: one block per token, all inputs read before any store (hc <= 4)
+     bool                block_out_hc = false; // block_out carries hc stacked copies ([n_embd,hc,T]); else rows of n_embd per token
++    // BF16 activation stream (--act-type bf16): every stream tensor (inject, residual, block_out,
++    // out_res, out_xn) is natively BF16 and the kernel replays the unfused BF16 chain's roundings;
++    // gamma is F32.  Set by the matcher, never combined with the in-place BF16 flags above.
++    bool                stream_bf16 = false;
+     // BF16 HC streams (LLAMA_HC_BLK16 / LLAMA_HC_RES16, both default OFF).  The pointers are set by
+     // the fusion site only when the graph marked the matching tensor BF16-only, so the run-time
+     // arithmetic is unchanged when a pointer is null.  The F32 tensor metadata is kept; the kernel
+-- 
+2.98.0
+
