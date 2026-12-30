@@ -1,0 +1,87 @@
+# Fresh-session prompt — Gemma4 26B-A4B QAT RDNA4/Vulkan parity
+
+Continue the campaign recorded in `wip/gemma4-26b-perf/` (delivery repo
+`/home/stew675/llama-cpp-rdna-boosts`, branch `gemma4-26b-perf-investigation`).
+Read `AGENTS.md`, `INVARIANTS.md` entries relevant to FA/MMVQ, `GREEDY-PURITY.md`
+width-purity rules, and `wip/gemma4-26b-perf/README.md` before changing anything.
+
+Target model: `/llm/models/Gemma4/26B-A4B-QAT/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf`
+(25.23 B, all weights Q4_0, 30 layers: 25 SWA head 256/GQA 2, 5 global head 512/GQA 8,
+128 experts / 8 used). Single R9700 / gfx1201, ROCm 10.2. Vulkan reference build:
+`~/vanilla/llama.cpp/build-vulkan` (base `96585a55b`, RADV R9700). Build with
+`~/bin/build-llama-rocm` from `~/llama.cpp`.
+
+Goal: get **both prefill and decode within 2 % of the Vulkan reference, or slightly
+faster, across the full benchmark range** (no worse than 2 %). The user compares:
+
+```bash
+GGML_VK_VISIBLE_DEVICES=1 ~/vanilla/llama.cpp/build-vulkan/bin/llama-bench \
+  -fa 1 -m /llm/models/Gemma4/26B-A4B-QAT/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf \
+  -d 0,4096,16384,65536 -p 512,8192 -n 1024 -b 4096 -ub 2048 -ctk q8_0 -ctv q8_0
+```
+against the same command on `~/llama.cpp/build-rocm/bin/llama-bench` with
+`HIP_VISIBLE_DEVICES=0`.
+
+## State handed over
+
+Fork `/home/stew675/llama.cpp` branch **`gemma4-perf-exp`** commit `a44914752`
+(on top of `rdna-boosts` `c1bc3f069`) carries the experimental source changes; the
+complete patch snapshot is `wip/gemma4-26b-perf/gemma4-26b-perf.patch` in this
+directory (sha256 `79791e930525501af538812c92a39c0e629f300c40ce782c6818017e723ad677`).
+
+Changes already prototyped (NOT in delivery `patches/`; no block or TODO handle):
+
+1. **`ggml/src/ggml-cuda/fattn-mma-f16.cuh`** — RDNA4 head 512/ncols 32 MMA row:
+   `if (is_rdna4 && DKQ == 512 && DV == 512 && ncols == 32) return fattn_mma_config(256, 1, 64, 96, 64, 64, 1, false);`
+   Replaces the spilling `Q_in_reg=true` row (482 f16 / 942 q8_0 VGPR spills ->
+   41 / 73; op perf head-512 GQA-8 f16 4096x16384: 20.87 -> 41.59 TFLOPS vs Vulkan
+   42.95). Default-mask prefill: pp8192 4332 -> 4947, d16384 2419 -> 3629,
+   d65536 1069 -> 1919 t/s. With `LLAMA_KQ_MASK_DERIVED=0` (packed mask):
+   pp8192 5807, d16384 3921, d65536 2012 (Vulkan 5634 / 4126 / 2312).
+2. **`ggml/src/ggml-cuda/mmvq-rdna.cuh`** — RDNA4 Q4_0 dense mmvq `nwarps=8` for
+   widths 1..8 (was forced 1). Op `MUL_MAT q4_0 m=4096 n=1 k=14336` 41.78 -> 30.70 us
+   (Vulkan 35.58).
+3. **`ggml/src/ggml-cuda/mmvq-moe.cu`** — local Q4_0 MOE VDR=4 vec-dot
+   (`vec_dot_q4_0_q8_1_moe`) and `rows_abreast` extended to RDNA4. Op
+   `MUL_MAT_ID q4_0 n_mats=128 n_used=8 m=768 n=1 k=2048` 11.58 -> 8.55 us
+   (Vulkan still 5.87 us — major remaining gap).
+
+Measured end-to-end with the prototype:
+- Prefill (default derived mask): pp512 4992, pp8192 4947, pp512/8192 @ d4096
+  4281/4477, d16384 3532/3629, d65536 1942/1919.
+- Decode: tg1024 @ d0 138.8 -> **148.4 t/s** (Vulkan 170.1); tg @ d65536
+  110.9 -> **115.3 t/s** (Vulkan 124.8).
+
+**Build caveat:** `build-rocm` was incrementally built for the prototype and the FA
+header mtime was touched forward at handover. Run a full/clean `~/bin/build-llama-rocm`
+before trusting any binary or gate result; verify all FA instances are rebuilt.
+
+## Next work (priority order)
+
+1. **MoE Q4_0 `MUL_MAT_ID`** is still ~45 % behind Vulkan. Revisit the
+   one-warp-per-token workgroup shape (`mul_mat_vec_q_moe`); compare with Vulkan's
+   `mul_mat_vec_moe.comp` layout (multiple subgroups / shared activation rows).
+   Measure exact model shapes (gate_up `m=1408,k=2816`, down `m=2816,k=704`,
+   `n_mats=128,n_used=8,n=1`) and judge against Vulkan at those shapes.
+2. **Dense Q4_0 decode short-K / lm_head**: `nwarps=8` wastes ~31 % groups at
+   `K=2816` (blocks=88), and the 262144-row lm_head may need a row-loop/grid cap
+   plus rows-per-block tuning. Keep any Q4_0 nwarps choice band-uniform across
+   widths 1..8 (GREEDY-PURITY width purity), or measure/record a proper exception.
+3. **Derived kq mask overhead** is ~10-17 % prefill at shallow depth vs packed mask
+   (`LLAMA_KQ_MASK_DERIVED=0`) because the derived path cannot use `cp_async`.
+   Optimize it or decide a narrowly gated packed-mask preference without regressing
+   the memory policy/issue #238.
+4. **Head-512 depth residual** (~13 % at d65536 with packed mask) after Q-in-LDS:
+   investigate long-KV memory/L2/block ordering and tuning; op compute is already
+   near Vulkan (41.6 vs 43 TFLOPS). Do not flatten kernels without op-level A/B.
+
+## Required validation before any delivery fold
+
+- Full rebuild of the set on `gemma4-perf-exp`, then targeted
+  `test-backend-ops` correctness for FA head-512, Q4_0 `MUL_MAT`, Q4_0 `MUL_MAT_ID`,
+  and `test-logits-width-probe` (Q4_0 band purity).
+- Same-seed greedy text / prefill-logit gate (`gate-prefill-logits.sh`) for any
+  numeric-order change; whole-set release gates per `AGENTS.md` only when folding.
+- Do not create/modify `TODO` items or delivery patch blocks without maintainer
+  approval; report findings before delivery-affecting commits. Never push to
+  upstream `ggml-org/llama.cpp`; only personal fork/delivery repo.
