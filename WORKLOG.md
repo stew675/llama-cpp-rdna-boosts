@@ -15,6 +15,43 @@ index below.  That is the whole roll-over: one move, one row.
 
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
+## 261229.025 (r693, wip) -- `q4kw-rdna4-general` session 4: multi-projection fusion wired, per-32 decode scales, cache persistence, norm fusion, breadth gates; snapshot on r693; still opt-in WIP (no delivery change)
+
+**Campaign only — no delivery `patches/` change, no block, no TODO handle.**  Work is in
+[`wip/q4kw-rdna4-general/`](wip/q4kw-rdna4-general/README.md); new snapshot
+`patches/2026-12-29-q4kw-r693-breadth-decode.patch` (sha256 `eb23ecfd...`, applies to `~/llama.cpp` `rdna-boosts`
+@ r693 `2596623e1`).  `~/llama.cpp` branch `wip-q4kw-rdna4` + `build-rocm` carry the working tree.
+
+**Implemented.**  (1) Wired `ggml_cuda_q4kw_multi_try_fuse` to the already-present `k_q4kw_decode_multi` /
+`k_q4kw_prefill_f16_coop_multi` kernels (Q/K/V fused; `GGML_CUDA_Q4KW_MULTI=0` kill).  (2) Persistent
+per-graph activation cache via overlap invalidation (`mmq_few_y_invalidate_if_overlaps`); quant launches
+2358 -> 1890 over 9 decode tokens.  (3) Q8_G256 decode activation scales per-32 (`d[8][16]`), decode_glu
+two-pass + combined dot order (208 VGPR, 0 scratch); decode-width KLD moved from 0.001678/97.451 % FAIL to
+0.000355-0.000403 / 99.0-99.6 % PASS.  Per-64 alternative measured but rejected (Swift 0.000664/98.431 %
+vs 0.000439/98.627 % control).  (4) `rms_norm_post_pre` now fuses for a repacked Q4KW consumer with
+`y == nullptr` (skips Q8_1).  (5) Guards added in `ggml_cuda_should_fuse_mul_mat_vec_q` and the MMVQ group
+candidate; repack serialized with a mutex, `prepare_graph` checks repacked/blocked before shape checks,
+`GGML_CUDA_Q4KW_LOG=1` census.
+
+**Measured (gfx1201, 1x R9700, f16 KV, sequential).**  Glimmer INT4-Q4_K (official): pp512 1442.0 ->
+**1802.3 t/s (+25.0 %)**, tg128 37.21 -> 36.18 (-2.8 %), DFlash2 quick 1329.5 -> **1254.9 ms** (95.5 -> 101.2
+t/s); Glimmer UD-Q4_K_XL pp512 1364.6 -> **1691.1 (+23.9 %)**, tg128 36.67 -> 35.49 (-3.2 %); Qwen3.8 27B
+Swift Q4_K_S pp512 1474.7 -> **1772.8 (+20.2 %)**, tg128 34.53 -> 33.51 (-3.0 %); Qwen3.8 UD-Q4_K_M pp512
+1545.7 -> 1620.7 (+4.9 %), tg128 34.22 -> 33.85 (-1.1 %), DFlash2 quick 2260.5 -> **2058.6 ms** (56.2 -> 61.7
+t/s); Qwen3.8 UD-Q4_K_XL pp512 1493.8 -> 1539.9 (+3.1 %), tg128 32.25 -> 32.02 (-0.7 %); Qwen4 35B-A3B
+Q4_K_M/X_L flat (all 48 Q4_K tensors are routed `ffn_*_exps` blocked by the MUL_MAT_ID guard).  Repack ~86 ms
+once (751 launches 61.9 ms + 751 copies 24.2 ms), steady 4 MiB cache + pool scratch.
+
+**Gates.**  Prefill KLD family-switch PASS: Glimmer 0.000044/99.609 % (control 0.000340/99.251 %), Swift
+0.000120/99.185 % (control 0.000388/98.827 %); **decode-width ub4 KLD PASS**: Glimmer 0.000355/99.608 %
+(control 0.000396/99.216 %), Swift 0.000403/99.020 % (control 0.000439/98.627 %); width probe PASS
+(flat + boundary, both models, multi on/off identical); greedy text identical plain and DFlash2 spec (temp 0)
+on Glimmer INT4/UD, Swift, Qwen3.8 Q4_K_M; `test-backend-ops MUL_MAT type_a=q4_K` 229/229; GPU journal clean.
+
+**Open.**  Decode T=1 still -2.5..-3 % plain tg128 (quant kernel ~1.1 % + per-32 scale math/mat throughput);
+Q5_K/Q6_K/Q8_0/IQ4_NL breadth; gfx11 port; multi-device/cross-arch arms (one GPU here); MIT attribution /
+CONTRIBUTORS / ENVIRONMENT-DIAGNOSTIC rows and the maintainer's numeric-family/block decision before promotion.
+
 ## 261229.024 (r693) -- release actions: `v20-96585a55b-r693` tagged/pushed, personal fork `rdna-boosts` refreshed and pushed; container publish/verify still owed (radiance worker build not waited on); TODO #510 filed for multi-device `--bimodal`
 
 **Release state.**  Promotion commit `9dad7cee0d48b1c3f3566c7ad85858cdaf2121cd` on `main` (fast-forwarded from
