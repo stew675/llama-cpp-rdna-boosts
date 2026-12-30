@@ -343,19 +343,26 @@ README §S9; patches `patches/2026-12-29-i5-*.diff`):**
 * **Scope:** `/llm/models/Glimmer-1.5/30B/Q4_K_XL/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf` (`muse-glimmer`, 52
   dense layers, 32 q / 2 KV = GQA 16, head 128, 27.85 B params, all 418 weight tensors Q4_K, 14.60 GiB).
   `fingon` baseline (q8_0 KV, ub512, `-r 2`): pp512 1143.8, pp4096 1148.5, tg128 48.52 t/s.
-* **RDNA4 item — Q4KW** (`archive/work/q4kw-rdna4-general/`; snapshot backed up at
-  `patches/2026-12-29-q4kw-prefill-optin.patch`): lazy in-place 16-row Q4_K repack + pure-INT32 Q8_G256 WMMA
-  decode (T<=32) + 128x128 FP16-WMMA prefill (T>32) + fused gate+up+SwiGLU, opt-in `GGML_CUDA_Q4KW=1`.
-  On gfx1201 it measured pp512 1438-1453 -> **1753 t/s (+21 %)**, pp2048 +20.8 %, 4.8k prompt +15 %, plain
-  tg128 -3.2 %.  Every kernel is under `#if defined(RDNA4)` and uses `_gfx12` WMMA builtins; the dispatch is
-  gated `GGML_CUDA_CC_IS_RDNA4`.
-  * **Port task:** add gfx11 (and specifically RDNA3_5 vs RDNA3_0 if layouts/tile tables differ) variants of
-    the INT32-WMMA decode, FP16-WMMA prefill and fused gate+up kernels using the gfx11 first-gen WMMA
-    fragment layouts (see `mmb.cu`/`mmq-few.cu` for the gfx11/gfx12 shims), preserve the repack guards against
-    stock fusions, retune decode T=1..8 (the RDNA4 plain tg128 is still -3.2 %; do not assume parity), and
-    carry the numeric family-switch policy (prefill KLD already PASS 0.000044/99.609 % on gfx1201; a
-    decode-width KLD point and an RDNA3 family-switch row are owed).  Credit/licensing (`third_party/ruuts/`,
-    `CONTRIBUTORS.md`) must travel before any promotion.
+* **Q4KW current design (Path B, layout-preserving prefill)** (`archive/work/q4kw-rdna4-general/`): eligible
+  dense Q4_K/Q5_K/Q6_K `MUL_MAT`s above decode width (`T > 32`) read the original `block_q4_K`/`block_q5_K`/
+  `block_q6_K` layout directly through FP16-WMMA prefill kernels with fused gate+up+SwiGLU and same-`src1`
+  multi-projection; `T <= 32` stays on the untouched stock exact decode path.  There is no weight repack, no
+  persistent activation cache and no decode change.  RDNA4 was promoted at r695 (default ON,
+  `GGML_CUDA_Q4KW=0` kill switch; `T > 32` FP16-WMMA prefill, KLD PASS 0.000044/99.609 % on gfx1201) and
+  gfx11 Q4_K prefill-only was promoted at r696 (opt-in default OFF, `GGML_CUDA_Q4KW=1`); see the progress
+  notes below.
+  * **Retired Path A (historical only):** the session-4 design was a lazy in-place 16-row Q4_K repack
+    (`q4kw_tile`, `sizeof == 16 * sizeof(block_q4_K)`) plus pure-INT32 Q8_G256 WMMA decode, a 4 MiB activation
+    cache and repack guards.  It was evaluated against Path B and retired on 2026-12-29 (`WORKLOG.md`
+    261229.028); the kernel/mutex/sets, tile types, INT32 decode kernels, cache and hooks were removed from the
+    snapshot.  `patches/2026-12-29-q4kw-prefill-optin.patch` is the historical Path A backup and is not the
+    current design.  PR #690 proposed a separate RDNA3_0 repack scheme on the same retired approach; it was
+    declined and archived at `archive/work/pr-690-q4k-strips-gfx11-r694/`.
+  * **Port task (closed at r696):** the gfx11 Q4_K prefill-only Path B port (original layout, no repack, stock
+    `T <= 32` decode, first-gen WMMA shims) shipped in `v20-96585a55b-r696` with credit/licensing
+    (`third_party/ruuts/`, `CONTRIBUTORS.md`) and the multiple-of-16 weighted `MUL_MAT q4_K` fixture.  The
+    remaining I8 residuals are gfx11 Q5_K/Q6_K breadth, routed/MoE Q4_K, and gfx11 retuning; RDNA3_5 vs
+    RDNA3_0 tile differences were not split out.
   * **Progress 2026-12-29 session 6 — Q4KW gfx11 + gfx1151 MMQ_FEW_MULTI SHIPPED in `v20-96585a55b-r696`** (blocks `0007`/`0012`/`0016`): Q4KW gfx11 stays **opt-in default OFF** (`GGML_CUDA_Q4KW=1`; RDNA4 default ON unchanged), documented in HIGH-SPEED.md; ruuts MIT credit/NOTICE/third_party extended; weighted multiple-of-16 `MUL_MAT q4_K` fixtures present from r695 and pass 3/3 with census on both boxes; gfx1151 `MMQ_FEW_MULTI` one-line admit + gate 85 PASS.  Final evidence `results/r696-promotion.md`, rows `r696-q4kw-gfx11` / `r696-mmq-few-multi-gfx1151`.  Historical session-3 notes below:
   * **Progress 2026-12-29 (session 3, experimental; record `results/r692-q4kw-gfx11-port.md`, patches
     `patches/2026-12-29-q4kw-gfx11-prefill-only.diff` + `patches/2026-12-29-mmq-few-multi-gfx1151.diff`):**
@@ -374,10 +381,9 @@ README §S9; patches `patches/2026-12-29-i5-*.diff`):**
     Timing (2 interleaved rounds, `-r 1`): **fingon gfx1100 pp512 +14.7..15.0 %, pp2048 +15.3..15.6 %,
     pp4096 +15.5 %, tg128 parity (-0.1..-0.2 %)**; **halo gfx1151 pp512 +16.4..16.5 %, pp2048 +15.3 %,
     pp4096 +15.4..15.5 %, tg128 parity**.  Stays opt-in default OFF (lossy prefill family switch), documented
-    in `HIGH-SPEED.md` per the maintainer instruction.  Residual: credit/licensing (`third_party/ruuts/`,
-    `CONTRIBUTORS.md`) before promotion; an op-matrix gap (`test-backend-ops MUL_MAT q4_K` weighted cases have
-    `m=6170`, not multiple of 16 — a multiple-of-16 weighted case is owed); RDNA4 repacked-decode arm
-    unchanged/not re-measured.
+    in `HIGH-SPEED.md` per the maintainer instruction.  Historical session-3 residuals: credit/licensing
+    (`third_party/ruuts/`, `CONTRIBUTORS.md`) and the multiple-of-16 weighted `MUL_MAT q4_K` fixture were
+    closed at r696; the RDNA4 arm (Path B, no repack) was not re-measured in that session.
 * **Other Glimmer RDNA4/gfx11 gaps:** the r690 Q4_K `2xint2` half-warp loader is the gfx12
   `MMQ_FEW_WMMA_NE == 2` branch (gfx11's mirrored fragment layout needs the full row in both half-warps, so
   it does not port as-is); **`GGML_CUDA_MMQ_FEW_MULTI` gfx1151 gap closed experimentally (2026-12-29,
@@ -385,8 +391,8 @@ README §S9; patches `patches/2026-12-29-i5-*.diff`):**
   text identical, op matrix 229/229, pp16 flat/noise; `scripts/gate-rdna-verify-step.sh` updated in this
   session to expect `mmq_few_multi` on gfx1151 (travels with the one-line patch fold).  Already covered on RDNA3_0: `fattn-prefill-rdna3` GQA-16 head-128 prefill/decode path
   (r638/r687) and dense Q4_K exact INT8-WMMA (`MMB_KQUANT_I8`, default on RDNA3, declined on RDNA4).
-* **Oracle:** `test-backend-ops -o MUL_MAT` Q4_K / `FLASH_ATTN_EXT hsk=128` (note the q4_K weighted op-matrix
-  case does not repack — see the I8 progress note; add a multiple-of-16 weighted case at promotion),
+* **Oracle:** `test-backend-ops -o MUL_MAT` Q4_K / `FLASH_ATTN_EXT hsk=128` (the multiple-of-16 weighted
+  `MUL_MAT q4_K` fixture exists from r695 and passes with the `Q4KW CENSUS` on both boxes),
   same-seed greedy text, prefill- and decode-width (`--ub 1`) KLD family-switch with control, width probe,
   MTP/DFlash four axes + `llama-batched-bench -npl 1,4,8`.
 

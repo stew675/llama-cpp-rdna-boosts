@@ -15,6 +15,35 @@ index below.  That is the whole roll-over: one move, one row.
 
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
+## 261230.010 (r700) -- PR #690 (`q4k-strips-gfx11-r694`, `@briansp2020`) assessed and DECLINED; retired Q4KW repack approach superseded by Path B, submission archived, ITEMS I8 corrected, no delivery change
+
+**No patch, no release, no `release.json` change, no block/env/TODO change.**  PR #690, filed against the r694 tree
+(`35b556206c97` plus PR #688's arena fix), adds `wip/q4k-strips-gfx11-r694/` with a README, logs and one patch
+for an opt-in `GGML_CUDA_Q4K_STRIPS=1` in-place repack of large dense Q4_K matrices into 16-row strips on one
+RDNA3_0 GPU (`K >= 4096`, `>= 16M` weights, uniform super-block scales/mins only).  It adds an in-memory type
+`GGML_TYPE_Q4_K_STRIPS = 144`, new `q4k-strips.cu/.cuh`, a `llama-model.cpp` host hook and mmb/mmvq/norm
+hooks, and asserts on non-`MUL_MAT` access.  Its r694 gfx1100 Glimmer + DFlash-2 claims: writing pass -7..-8 %,
+pp64 +10 %, pp512/2048/4096 +3 %, tg128 +1 %; not bit-identical to stock below 128 tokens (ub8 KLD 0.000436
+vs stock 0.000414); layout from kazuho's MIT `citri-museglimmer15-rx7900xtx`.
+
+**Assessment against r700.**  This is the Q4KW repack mechanism (Path A) that was used in session 4, evaluated
+and replaced the same day by Path B (layout-preserving prefill reading the original block layout directly,
+stock `T <= 32` decode), and removed before PR #690 was opened (`WORKLOG.md` 261229.028).  Current
+`q4kw-rdna4.cuh` has no repack path: r695 promoted Path B for RDNA4 (default ON, `GGML_CUDA_Q4KW=0` kill) and
+r696 promoted the gfx11 Q4_K prefill-only Path B port (opt-in default OFF, `GGML_CUDA_Q4KW=1`, gfx1100 prefill
++14.7..15.6 %, gfx1151 +15.3..16.5 %, tg128 parity).  PR #690 re-implements the retired approach on a new
+type/path rather than modifying live code.  PR #688's arena fix is already integrated at r700 (block `0014`),
+so that dependency is met; the patch is cut against r694 and was not measured against r700 or current gfx11
+Q4KW.  Its distinct niche is decode/writing-pass gain on uniform-scale files; re-entry conditions require a
+fresh r700 campaign, stock and `GGML_CUDA_Q4KW=1` comparisons, numeric/opt-in evidence, and the kazuho MIT
+attribution.
+
+**Outcome.**  PR #690 was answered and CLOSED as not planned; submission preserved whole in
+`archive/work/pr-690-q4k-strips-gfx11-r694/` (`README.md`, patch, logs, `RESOLUTION.md`), no `wip/` stub.  The
+stale I8 opening paragraph and Oracle text in `wip/rdna4-to-rdna3/ITEMS.md` (which still described the retired
+session-4 repack and its port task) were corrected to document Path B as current, Path A as historical, and the
+r695/r696 promotions; the stale text was the likely reason the submission mirrored the retired design.
+
 ## 261230.009 (r700) -- release actions: `v20-96585a55b-r700` tagged/pushed, personal fork `rdna-boosts` refreshed and pushed, GitHub Release published; container image publish/verify owed
 
 **Release state.**  Promotion commit `8ce2e457fa42524410757d3b979fbafb9e5de73f` on `main` (pushed to
