@@ -1,0 +1,31 @@
+From cc187099d95f853f7b6f488f6f4e1fcef72aac38 Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Wed, 30 Dec 2026 08:59:39 -0800
+Subject: [PATCH] ggml-cuda: RDNA3: keep the derived-mask token ranges clear of
+ the probability tile
+
+r697 loads the token ranges into LDS after the mask tile. On RDNA3 flash_attn_ext_f16_iter keeps its probability tile at
+that address (scalar VKQ path, no tile pipelining), so the first half-visible K/V pair overwrote the ranges and the
+following tiles were masked wrong. Place the ranges after it; the LDS total already has room for both.
+---
+ ggml/src/ggml-cuda/fattn-mma-f16.cuh | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-cuda/fattn-mma-f16.cuh b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+index c130584e2b..9d5991e0a7 100644
+--- a/ggml/src/ggml-cuda/fattn-mma-f16.cuh
++++ b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+@@ -2245,7 +2245,12 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+     half2 * tile_K    = Q_in_reg              ? tile_Q                             : tile_Q + ncols     * stride_tile_Q;
+     half2 * tile_V    =           nstages > 1 ? tile_K + nbatch_fa * stride_tile_K : tile_K;
+     half  * tile_mask = (half *) (nstages > 1 ? tile_V + nbatch_fa * stride_tile_V : tile_V + nbatch_fa * stride_tile_KV_max);
+-    half  * const tile_tok = tile_mask + ncols1*(nbatch_fa + 8) +
++#if defined(RDNA3)
++    constexpr int ntile_prob = !swz && nstages <= 1 ? ncols*nbatch_fa : 0; // flash_attn_ext_f16_iter keeps its probability tile there
++#else
++    constexpr int ntile_prob = 0;
++#endif // defined(RDNA3)
++    half  * const tile_tok = tile_mask + ncols1*(nbatch_fa + 8) + ntile_prob +
+         (bias_indexed && nstages > 1 ? 2*ncols1*(nbatch_fa + 4) : 0);
+     int   * const s_tok_lo = reinterpret_cast<int *>(tile_tok);
+     int   * const s_tok_hi = s_tok_lo + ncols1;
