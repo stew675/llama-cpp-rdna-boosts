@@ -1,0 +1,956 @@
+diff --git a/ggml/src/ggml-cuda/mmb.cu b/ggml/src/ggml-cuda/mmb.cu
+index ac1a22f9a..00d23cf01 100644
+--- a/ggml/src/ggml-cuda/mmb.cu
++++ b/ggml/src/ggml-cuda/mmb.cu
+@@ -1933,6 +1933,18 @@ struct mmb_routed_exact_census_t {
+     std::atomic<uint64_t> iq2xxs_gemm_small{0};
+     std::atomic<uint64_t> iq2xxs_glu_big{0};
+     std::atomic<uint64_t> iq2xxs_glu_small{0};
++    std::atomic<uint64_t> q4k_gemm_big{0};
++    std::atomic<uint64_t> q4k_gemm_small{0};
++    std::atomic<uint64_t> q4k_glu_big{0};
++    std::atomic<uint64_t> q4k_glu_small{0};
++    std::atomic<uint64_t> q5k_gemm_big{0};
++    std::atomic<uint64_t> q5k_gemm_small{0};
++    std::atomic<uint64_t> q5k_glu_big{0};
++    std::atomic<uint64_t> q5k_glu_small{0};
++    std::atomic<uint64_t> q6k_gemm_big{0};
++    std::atomic<uint64_t> q6k_gemm_small{0};
++    std::atomic<uint64_t> q6k_glu_big{0};
++    std::atomic<uint64_t> q6k_glu_small{0};
+     // WIP STEP 4 RDNA4 MXFP4 grouped-path census (calls / tokens / slots / experts).
+     std::atomic<uint64_t> nmx_calls{0};
+     std::atomic<uint64_t> nmx_tokens{0};
+@@ -7120,7 +7132,7 @@ __global__ void mmb_routed_exact_gemm_kernel(
+         const bool compact_x = false) {
+ #if defined(RDNA4) || defined(RDNA3)
+     static_assert((BM == 128 && (BN == 128 || BN == 96 || BN == 64 || BN == 32)) || (BM == 64 && BN == 32), "supported routed exact tile geometries");
+-    static_assert(WTYPE <= 8, "supported routed exact weight types");
++    static_assert(WTYPE <= 11, "supported routed exact weight types");
+     constexpr int BK = 64, LD = BK + 8;
+     constexpr int WN_COLS = BN / 2;
+     constexpr int TN = WN_COLS / 16;
+@@ -7149,6 +7161,8 @@ __global__ void mmb_routed_exact_gemm_kernel(
+ 
+     __shared__ uint8_t As[BM * LD], Bs[BN * LD];
+     __shared__ float sw_s[2][BM], sx_s[2][BN];
++    __shared__ uint32_t sw_h2[2][WTYPE >= 9 ? BM : 1], sx_r[2][WTYPE >= 9 ? BN : 1];
++    __shared__ float sw_f[4][WTYPE >= 9 ? BM : 1];
+     __shared__ uint64_t grid_raw[WTYPE == 3 ? 256 : WTYPE == 4 ? 128 : WTYPE == 6 ? 1024 : WTYPE == 7 ? 512 : WTYPE == 8 ? 256 : 1];
+     uint32_t * grid32 = reinterpret_cast<uint32_t *>(grid_raw);
+     uint64_t * grid64 = grid_raw;
+@@ -7183,6 +7197,9 @@ __global__ void mmb_routed_exact_gemm_kernel(
+                             : WTYPE == 6 ? (size_t)(K / 256) * 82u
+                             : WTYPE == 7 ? (size_t)(K / 256) * 74u
+                             : WTYPE == 8 ? (size_t)(K / 256) * 66u
++                            : WTYPE == 9 ? (size_t)(K / 256) * 144u
++                            : WTYPE == 10 ? (size_t)(K / 256) * 176u
++                            : WTYPE == 11 ? (size_t)(K / 256) * 210u
+                                          : (size_t)(K / 32) * 17u;
+     const int slot = (prs != nullptr && W_arena != nullptr) ? prs[e] : -1;
+     const uint8_t * W_e = (slot >= 0 && slot < prs_slots)
+@@ -7204,8 +7221,13 @@ __global__ void mmb_routed_exact_gemm_kernel(
+ 
+     uint32_t rw[11];
+     uint16_t rw16[17];
++    uint4 kp0 = make_uint4(0,0,0,0), kp1 = make_uint4(0,0,0,0), kp2 = make_uint4(0,0,0,0);
++    uint4 kp3 = make_uint4(0,0,0,0), kp4 = make_uint4(0,0,0,0), kp5 = make_uint4(0,0,0,0);
++    uint32_t kps0 = 0, kps1 = 0;
+     uint4 rx0 = make_uint4(0,0,0,0), rx1 = make_uint4(0,0,0,0), rx2 = make_uint4(0,0,0,0), rx3 = make_uint4(0,0,0,0);
+     float2 rsc = make_float2(0.0f, 0.0f);
++    uint2 rsc2 = make_uint2(0u, 0u);
++    auto ld32 = [](const uint8_t * p) { uint32_t v; __builtin_memcpy(&v, __builtin_assume_aligned(p, 2), 4); return v; };
+     auto prefetch = [&](const int kb) {
+         if (is_w) {
+             if (valid_w) {
+@@ -7224,6 +7246,33 @@ __global__ void mmb_routed_exact_gemm_kernel(
+                     for (int i = 0; i < 8; ++i) rw[3 + i] = qp[i];
+                 } else if constexpr (WTYPE == 3 || WTYPE == 4 || WTYPE == 5 || WTYPE == 6 || WTYPE == 7 || WTYPE == 8) {
+                     // IQ3_S / IQ3_XXS / Q2_0 / IQ2_S / IQ2_XS / IQ2_XXS: non-contiguous or small loads, loaded straight from the row in store_lds
++                } else if constexpr (WTYPE == 9 || WTYPE == 10) {
++                    const int sb = kb >> 2, j = kb & 3;
++                    constexpr int BS = WTYPE == 9 ? 144 : 176;
++                    const uint8_t * base = w_row_ptr + (size_t)sb * BS;
++                    kp0 = *reinterpret_cast<const uint4 *>(base);
++                    if constexpr (WTYPE == 9) {
++                        kp1 = *reinterpret_cast<const uint4 *>(base + 16 + 32 * j);
++                        kp2 = *reinterpret_cast<const uint4 *>(base + 32 + 32 * j);
++                    } else {
++                        kp1 = *reinterpret_cast<const uint4 *>(base + 48 + 32 * j);
++                        kp2 = *reinterpret_cast<const uint4 *>(base + 64 + 32 * j);
++                        kp3 = *reinterpret_cast<const uint4 *>(base + 16);
++                        kp4 = *reinterpret_cast<const uint4 *>(base + 32);
++                    }
++                } else if constexpr (WTYPE == 11) {
++                    const int j = kb & 3, n = j >> 1, part = j & 1;
++                    const uint8_t * base = w_row_ptr + (size_t)(kb >> 2) * 210u;
++                    const uint8_t * qlb = base + 64 * n;
++                    const uint8_t * qhb = base + 128 + 32 * n;
++                    kp0 = make_uint4(ld32(qlb + 0),  ld32(qlb + 4),  ld32(qlb + 8),  ld32(qlb + 12));
++                    kp1 = make_uint4(ld32(qlb + 16), ld32(qlb + 20), ld32(qlb + 24), ld32(qlb + 28));
++                    kp2 = make_uint4(ld32(qlb + 32), ld32(qlb + 36), ld32(qlb + 40), ld32(qlb + 44));
++                    kp3 = make_uint4(ld32(qlb + 48), ld32(qlb + 52), ld32(qlb + 56), ld32(qlb + 60));
++                    kp4 = make_uint4(ld32(qhb + 0),  ld32(qhb + 4),  ld32(qhb + 8),  ld32(qhb + 12));
++                    kp5 = make_uint4(ld32(qhb + 16), ld32(qhb + 20), ld32(qhb + 24), ld32(qhb + 28));
++                    kps0 = ld32(base + 192 + 8 * n + 4 * part);
++                    kps1 = (uint32_t) ((uint32_t) base[208] | ((uint32_t) base[209] << 8));
+                 } else {
+                     // 64 K values = 2 block_mxfp4 = 34 B: [e0][qs0 16][e1][qs1 16], 2-byte aligned.
+                     const uint16_t * wp = reinterpret_cast<const uint16_t *>(w_row_ptr + (size_t)kb * 34u);
+@@ -7234,7 +7283,11 @@ __global__ void mmb_routed_exact_gemm_kernel(
+         } else if (r < BN && valid_x) {
+             const uint4 * xp = reinterpret_cast<const uint4 *>(X + (size_t)src_row * (size_t)K + (size_t)kb * 64u);
+             rx0 = xp[0]; rx1 = xp[1]; rx2 = xp[2]; rx3 = xp[3];
+-            rsc = Sx[(size_t)kb * nrows_x + src_row];
++            if constexpr (WTYPE >= 9) {
++                rsc2 = reinterpret_cast<const uint2 *>(Sx)[(size_t)kb * nrows_x + src_row];
++            } else {
++                rsc = Sx[(size_t)kb * nrows_x + src_row];
++            }
+         }
+     };
+     auto store_lds = [&](const int kb) {
+@@ -7306,6 +7359,74 @@ __global__ void mmb_routed_exact_gemm_kernel(
+                     mmb_iq2xxs_load_q64(w_row_ptr + (size_t) (kb >> 2) * 66u, kb & 3, grid64, a_dst, d0, d1);
+                     sw_s[0][r] = d0;
+                     sw_s[1][r] = d1;
++                } else if constexpr (WTYPE == 9 || WTYPE == 10) {
++                    const int j = kb & 3;
++                    uint32_t sc0, m0v, sc1, m1v;
++                    const int s0 = 2 * j;
++                    if (s0 < 4) {
++                        const int sh0 = 8 * s0, sh1 = sh0 + 8;
++                        sc0 = (kp0.y >> sh0) & 0x3F;  m0v = (kp0.z >> sh0) & 0x3F;
++                        sc1 = (kp0.y >> sh1) & 0x3F;  m1v = (kp0.z >> sh1) & 0x3F;
++                    } else {
++                        const int sh0 = 8 * (s0 - 4), sh1 = sh0 + 8;
++                        sc0 = ((kp0.w >> sh0) & 0x0F) | ((((kp0.y >> sh0) >> 6) & 3) << 4);
++                        m0v = (((kp0.w >> sh0) >> 4) & 0x0F) | ((((kp0.z >> sh0) >> 6) & 3) << 4);
++                        sc1 = ((kp0.w >> sh1) & 0x0F) | ((((kp0.y >> sh1) >> 6) & 3) << 4);
++                        m1v = (((kp0.w >> sh1) >> 4) & 0x0F) | ((((kp0.z >> sh1) >> 6) & 3) << 4);
++                    }
++                    const half2 dm = __builtin_bit_cast(half2, kp0.x) * make_half2(1.0f, -1.0f);
++                    sw_h2[0][r] = __builtin_bit_cast(uint32_t, dm * make_half2((uint8_t) sc0, (uint8_t) m0v));
++                    sw_h2[1][r] = __builtin_bit_cast(uint32_t, dm * make_half2((uint8_t) sc1, (uint8_t) m1v));
++                    if constexpr (WTYPE == 9) {
++                        a_dst[0] = make_uint2(kp1.x & 0x0F0F0F0Fu, kp1.y & 0x0F0F0F0Fu);
++                        a_dst[1] = make_uint2(kp1.z & 0x0F0F0F0Fu, kp1.w & 0x0F0F0F0Fu);
++                        a_dst[2] = make_uint2(kp2.x & 0x0F0F0F0Fu, kp2.y & 0x0F0F0F0Fu);
++                        a_dst[3] = make_uint2(kp2.z & 0x0F0F0F0Fu, kp2.w & 0x0F0F0F0Fu);
++                        a_dst[4] = make_uint2((kp1.x >> 4) & 0x0F0F0F0Fu, (kp1.y >> 4) & 0x0F0F0F0Fu);
++                        a_dst[5] = make_uint2((kp1.z >> 4) & 0x0F0F0F0Fu, (kp1.w >> 4) & 0x0F0F0F0Fu);
++                        a_dst[6] = make_uint2((kp2.x >> 4) & 0x0F0F0F0Fu, (kp2.y >> 4) & 0x0F0F0F0Fu);
++                        a_dst[7] = make_uint2((kp2.z >> 4) & 0x0F0F0F0Fu, (kp2.w >> 4) & 0x0F0F0F0Fu);
++                    } else {
++                        const uint32_t sh0 = 2 * j, sh1 = 2 * j + 1;
++                        auto q5pair = [&](const uint32_t wa, const uint32_t wb, const uint32_t ha, const uint32_t hb, const bool high) {
++                            const uint32_t qa = high ? ((wa >> 4) & 0x0F0F0F0Fu) : (wa & 0x0F0F0F0Fu);
++                            const uint32_t qb = high ? ((wb >> 4) & 0x0F0F0F0Fu) : (wb & 0x0F0F0F0Fu);
++                            const uint32_t sh = high ? sh1 : sh0;
++                            return make_uint2(qa | (((ha >> sh) & 0x01010101u) << 4),
++                                              qb | (((hb >> sh) & 0x01010101u) << 4));
++                        };
++                        a_dst[0] = q5pair(kp1.x, kp1.y, kp3.x, kp3.y, false);
++                        a_dst[1] = q5pair(kp1.z, kp1.w, kp3.z, kp3.w, false);
++                        a_dst[2] = q5pair(kp2.x, kp2.y, kp4.x, kp4.y, false);
++                        a_dst[3] = q5pair(kp2.z, kp2.w, kp4.z, kp4.w, false);
++                        a_dst[4] = q5pair(kp1.x, kp1.y, kp3.x, kp3.y, true);
++                        a_dst[5] = q5pair(kp1.z, kp1.w, kp3.z, kp3.w, true);
++                        a_dst[6] = q5pair(kp2.x, kp2.y, kp4.x, kp4.y, true);
++                        a_dst[7] = q5pair(kp2.z, kp2.w, kp4.z, kp4.w, true);
++                    }
++                } else if constexpr (WTYPE == 11) {
++                    const int j = kb & 3;
++                    const int part = j & 1;
++                    const uint32_t qsh = part ? 4u : 0u;
++                    auto conv = [&](const uint32_t ql, const uint32_t qh, const uint32_t sh) {
++                        uint32_t nb = part ? ((ql >> 4) & 0x0F0F0F0Fu) : (ql & 0x0F0F0F0Fu);
++                        nb |= ((qh >> sh) & 0x03030303u) << 4;
++                        return __vsub4(nb, 0x20202020u);
++                    };
++                    a_dst[0] = make_uint2(conv(kp0.x, kp4.x, qsh), conv(kp0.y, kp4.y, qsh));
++                    a_dst[1] = make_uint2(conv(kp0.z, kp4.z, qsh), conv(kp0.w, kp4.w, qsh));
++                    a_dst[2] = make_uint2(conv(kp1.x, kp5.x, qsh), conv(kp1.y, kp5.y, qsh));
++                    a_dst[3] = make_uint2(conv(kp1.z, kp5.z, qsh), conv(kp1.w, kp5.w, qsh));
++                    a_dst[4] = make_uint2(conv(kp2.x, kp4.x, qsh + 2u), conv(kp2.y, kp4.y, qsh + 2u));
++                    a_dst[5] = make_uint2(conv(kp2.z, kp4.z, qsh + 2u), conv(kp2.w, kp4.w, qsh + 2u));
++                    a_dst[6] = make_uint2(conv(kp3.x, kp5.x, qsh + 2u), conv(kp3.y, kp5.y, qsh + 2u));
++                    a_dst[7] = make_uint2(conv(kp3.z, kp5.z, qsh + 2u), conv(kp3.w, kp5.w, qsh + 2u));
++                    const float d_f = (float) __builtin_bit_cast(_Float16, (uint16_t) kps1);
++#pragma unroll
++                    for (int c = 0; c < 4; ++c) {
++                        const int8_t scv = (int8_t) ((kps0 >> (8 * c)) & 0xFF);
++                        sw_f[c][r] = (float) scv * d_f;
++                    }
+                 } else if constexpr (WTYPE == 2) {
+                     sw_s[0][r] = ggml_cuda_e8m0_to_fp32((uint8_t) (rw16[0] & 0xFFu)) * 0.5f;
+                     sw_s[1][r] = ggml_cuda_e8m0_to_fp32((uint8_t) (rw16[8] >> 8))     * 0.5f;
+@@ -7332,13 +7453,22 @@ __global__ void mmb_routed_exact_gemm_kernel(
+                 }
+             } else {
+                 sw_s[0][r] = 0.0f; sw_s[1][r] = 0.0f;
++                if constexpr (WTYPE >= 9) {
++                    sw_h2[0][r] = 0u; sw_h2[1][r] = 0u;
++#pragma unroll
++                    for (int c = 0; c < 4; ++c) sw_f[c][r] = 0.0f;
++                }
+ #pragma unroll
+                 for (int j = 0; j < 8; ++j) a_dst[j] = make_uint2(0u, 0u);
+             }
+         } else if (r < BN) {
+             uint2 * b_dst = reinterpret_cast<uint2 *>(Bs + r * LD);
+             if (valid_x) {
+-                sx_s[0][r] = rsc.x; sx_s[1][r] = rsc.y;
++                if constexpr (WTYPE >= 9) {
++                    sx_r[0][r] = rsc2.x; sx_r[1][r] = rsc2.y;
++                } else {
++                    sx_s[0][r] = rsc.x; sx_s[1][r] = rsc.y;
++                }
+                 b_dst[0] = make_uint2(rx0.x, rx0.y);
+                 b_dst[1] = make_uint2(rx0.z, rx0.w);
+                 b_dst[2] = make_uint2(rx1.x, rx1.y);
+@@ -7349,6 +7479,9 @@ __global__ void mmb_routed_exact_gemm_kernel(
+                 b_dst[7] = make_uint2(rx3.z, rx3.w);
+             } else {
+                 sx_s[0][r] = 0.0f; sx_s[1][r] = 0.0f;
++                if constexpr (WTYPE >= 9) {
++                    sx_r[0][r] = 0u; sx_r[1][r] = 0u;
++                }
+ #pragma unroll
+                 for (int j = 0; j < 8; ++j) b_dst[j] = make_uint2(0u, 0u);
+             }
+@@ -7364,37 +7497,113 @@ __global__ void mmb_routed_exact_gemm_kernel(
+ #pragma clang loop unroll(disable)
+         for (int ib = 0; ib < 2; ++ib) {
+             const int k_off = ib * 32;
+-            float dBv[TN];
+-            mmb_i8_frag_t b0[TN], b1[TN];
++            if constexpr (WTYPE == 11) {
++                float dBv[TN];
++                mmb_i8_frag_t b0[TN], b1[TN];
+ #pragma unroll
+-            for (int in = 0; in < TN; ++in) {
+-                dBv[in] = sx_s[ib][w_n * WN_COLS + in * 16 + l16];
+-                const int bo = (w_n * WN_COLS + in * 16 + l16) * LD + k_off + MMB_I8_FRAG_OFFSET(hi);
+-                b0[in] = mmb_i8_ld_frag(Bs + bo);
+-                b1[in] = mmb_i8_ld_frag(Bs + bo + 16);
+-            }
++                for (int in = 0; in < TN; ++in) {
++                    const int t = w_n * WN_COLS + in * 16 + l16;
++                    dBv[in] = __uint_as_float(sx_r[ib][t]);
++                    const int bo = t * LD + k_off + MMB_I8_FRAG_OFFSET(hi);
++                    b0[in] = mmb_i8_ld_frag(Bs + bo);
++                    b1[in] = mmb_i8_ld_frag(Bs + bo + 16);
++                }
+ #pragma unroll
+-            for (int im = 0; im < 2; ++im) {
+-                const int ao = (w_m * 32 + im * 16 + l16) * LD + k_off + MMB_I8_FRAG_OFFSET(hi);
+-                const mmb_i8_frag_t a0 = mmb_i8_ld_frag(As + ao);
+-                const mmb_i8_frag_t a1 = mmb_i8_ld_frag(As + ao + 16);
+-                mmb_i8_v8i c[TN];
++                for (int im = 0; im < 2; ++im) {
++                    const int ao = (w_m * 32 + im * 16 + l16) * LD + k_off + MMB_I8_FRAG_OFFSET(hi);
++                    const mmb_i8_frag_t a0 = mmb_i8_ld_frag(As + ao);
++                    const mmb_i8_frag_t a1 = mmb_i8_ld_frag(As + ao + 16);
++                    const int mb = w_m * 32 + im * 16;
++                    float s0v[8], s1v[8];
+ #pragma unroll
+-                for (int in = 0; in < TN; ++in) {
+-                    mmb_i8_v8i z = {0, 0, 0, 0, 0, 0, 0, 0};
+-                    c[in] = mmb_i8_wmma(a0, b0[in], z);
++                    for (int e = 0; e < 8; ++e) {
++                        const int rowm = mb + MMB_I8_ACC_M(e, hi);
++                        s0v[e] = sw_f[2 * ib][rowm];
++                        s1v[e] = sw_f[2 * ib + 1][rowm];
++                    }
++#pragma unroll
++                    for (int in = 0; in < TN; ++in) {
++                        mmb_i8_v8i z = {0, 0, 0, 0, 0, 0, 0, 0};
++                        const mmb_i8_v8i c0 = mmb_i8_wmma(a0, b0[in], z);
++                        const mmb_i8_v8i c1 = mmb_i8_wmma(a1, b1[in], z);
++                        const float dB = dBv[in];
++#pragma unroll
++                        for (int e = 0; e < 8; ++e) {
++                            acc[im][in][e] += ((float) c0[e] * s0v[e]) * dB;
++                            acc[im][in][e] += ((float) c1[e] * s1v[e]) * dB;
++                        }
++                    }
+                 }
++            } else if constexpr (WTYPE == 9 || WTYPE == 10) {
++                float2 dsBv[TN];
++                mmb_i8_frag_t b0[TN], b1[TN];
+ #pragma unroll
+                 for (int in = 0; in < TN; ++in) {
+-                    c[in] = mmb_i8_wmma(a1, b1[in], c[in]);
++                    const int t = w_n * WN_COLS + in * 16 + l16;
++                    dsBv[in] = __half22float2(__builtin_bit_cast(half2, sx_r[ib][t]));
++                    const int bo = t * LD + k_off + MMB_I8_FRAG_OFFSET(hi);
++                    b0[in] = mmb_i8_ld_frag(Bs + bo);
++                    b1[in] = mmb_i8_ld_frag(Bs + bo + 16);
+                 }
+-                float dA[8];
+-                mmb_i8_load_dA(sw_s[ib], w_m * 32 + im * 16, hi, dA);
+ #pragma unroll
+-                for (int in = 0; in < TN; ++in) {
++                for (int im = 0; im < 2; ++im) {
++                    const int ao = (w_m * 32 + im * 16 + l16) * LD + k_off + MMB_I8_FRAG_OFFSET(hi);
++                    const mmb_i8_frag_t a0 = mmb_i8_ld_frag(As + ao);
++                    const mmb_i8_frag_t a1 = mmb_i8_ld_frag(As + ao + 16);
++                    const int mb = w_m * 32 + im * 16;
++                    float2 dmf[8];
+ #pragma unroll
+                     for (int e = 0; e < 8; ++e) {
+-                        acc[im][in][e] = fmaf((float) c[in][e] * dA[e], dBv[in], acc[im][in][e]);
++                        const int rowm = mb + MMB_I8_ACC_M(e, hi);
++                        dmf[e] = __half22float2(__builtin_bit_cast(half2, sw_h2[ib][rowm]));
++                    }
++#pragma unroll
++                    for (int in = 0; in < TN; ++in) {
++                        mmb_i8_v8i z = {0, 0, 0, 0, 0, 0, 0, 0};
++                        mmb_i8_v8i c = mmb_i8_wmma(a0, b0[in], z);
++                        c = mmb_i8_wmma(a1, b1[in], c);
++                        const float2 dsB = dsBv[in];
++#pragma unroll
++                        for (int e = 0; e < 8; ++e) {
++                            const float cf = (float) c[e];
++                            acc[im][in][e] += dmf[e].x * dsB.x * cf;
++                            acc[im][in][e] += dmf[e].y * dsB.y;
++                        }
++                    }
++                }
++            } else {
++                float dBv[TN];
++                mmb_i8_frag_t b0[TN], b1[TN];
++#pragma unroll
++                for (int in = 0; in < TN; ++in) {
++                    dBv[in] = sx_s[ib][w_n * WN_COLS + in * 16 + l16];
++                    const int bo = (w_n * WN_COLS + in * 16 + l16) * LD + k_off + MMB_I8_FRAG_OFFSET(hi);
++                    b0[in] = mmb_i8_ld_frag(Bs + bo);
++                    b1[in] = mmb_i8_ld_frag(Bs + bo + 16);
++                }
++#pragma unroll
++                for (int im = 0; im < 2; ++im) {
++                    const int ao = (w_m * 32 + im * 16 + l16) * LD + k_off + MMB_I8_FRAG_OFFSET(hi);
++                    const mmb_i8_frag_t a0 = mmb_i8_ld_frag(As + ao);
++                    const mmb_i8_frag_t a1 = mmb_i8_ld_frag(As + ao + 16);
++                    mmb_i8_v8i c[TN];
++#pragma unroll
++                    for (int in = 0; in < TN; ++in) {
++                        mmb_i8_v8i z = {0, 0, 0, 0, 0, 0, 0, 0};
++                        c[in] = mmb_i8_wmma(a0, b0[in], z);
++                    }
++#pragma unroll
++                    for (int in = 0; in < TN; ++in) {
++                        c[in] = mmb_i8_wmma(a1, b1[in], c[in]);
++                    }
++                    float dA[8];
++                    mmb_i8_load_dA(sw_s[ib], w_m * 32 + im * 16, hi, dA);
++#pragma unroll
++                    for (int in = 0; in < TN; ++in) {
++#pragma unroll
++                        for (int e = 0; e < 8; ++e) {
++                            acc[im][in][e] = fmaf((float) c[in][e] * dA[e], dBv[in], acc[im][in][e]);
++                        }
+                     }
+                 }
+             }
+@@ -7450,6 +7659,7 @@ __global__ void mmb_routed_exact_glu_kernel(
+         const uint8_t * __restrict__ Wu_arena = nullptr, const int32_t * __restrict__ prs_u = nullptr, const int prs_slots_u = 0) {
+ #if defined(RDNA4) || defined(RDNA3)
+     static_assert(BN == 128 || BN == 64 || BN == 32, "supported routed exact GLU tile widths");
++    static_assert(WTYPE <= 11, "supported routed exact GLU weight types");
+     constexpr int BM = 64, BK = 64, LD = BK + 8;
+     constexpr int WN_COLS = BN / 2;
+     constexpr int TN = BN / 32;
+@@ -7471,6 +7681,8 @@ __global__ void mmb_routed_exact_glu_kernel(
+ 
+     __shared__ uint8_t As_g[BM * LD], As_u[BM * LD], Bs[BN * LD];
+     __shared__ float swg_s[2][BM], swu_s[2][BM], sx_s[2][BN];
++    __shared__ uint32_t swg_h2[2][WTYPE >= 9 ? BM : 1], swu_h2[2][WTYPE >= 9 ? BM : 1], sx_r[2][WTYPE >= 9 ? BN : 1];
++    __shared__ float swg_f[4][WTYPE >= 9 ? BM : 1], swu_f[4][WTYPE >= 9 ? BM : 1];
+     __shared__ uint64_t grid_raw[WTYPE == 3 ? 256 : WTYPE == 4 ? 128 : WTYPE == 6 ? 1024 : WTYPE == 7 ? 512 : WTYPE == 8 ? 256 : 1];
+     uint32_t * grid32 = reinterpret_cast<uint32_t *>(grid_raw);
+     uint64_t * grid64 = grid_raw;
+@@ -7506,6 +7718,9 @@ __global__ void mmb_routed_exact_glu_kernel(
+                             : WTYPE == 6 ? (size_t)(K / 256) * 82u
+                             : WTYPE == 7 ? (size_t)(K / 256) * 74u
+                             : WTYPE == 8 ? (size_t)(K / 256) * 66u
++                            : WTYPE == 9 ? (size_t)(K / 256) * 144u
++                            : WTYPE == 10 ? (size_t)(K / 256) * 176u
++                            : WTYPE == 11 ? (size_t)(K / 256) * 210u
+                                          : (size_t)(K / 256) * 136u;
+     const int sg = (prs_g != nullptr && Wg_arena != nullptr) ? prs_g[e] : -1;
+     const int su = (prs_u != nullptr && Wu_arena != nullptr) ? prs_u[e] : -1;
+@@ -7526,8 +7741,13 @@ __global__ void mmb_routed_exact_glu_kernel(
+     }
+ 
+     uint32_t rw[11];
++    uint4 kp0 = make_uint4(0,0,0,0), kp1 = make_uint4(0,0,0,0), kp2 = make_uint4(0,0,0,0);
++    uint4 kp3 = make_uint4(0,0,0,0), kp4 = make_uint4(0,0,0,0), kp5 = make_uint4(0,0,0,0);
++    uint32_t kps0 = 0, kps1 = 0;
+     uint4 rx0 = make_uint4(0,0,0,0), rx1 = make_uint4(0,0,0,0), rx2 = make_uint4(0,0,0,0), rx3 = make_uint4(0,0,0,0);
+     float2 rsc = make_float2(0.0f, 0.0f);
++    uint2 rsc2 = make_uint2(0u, 0u);
++    auto ld32 = [](const uint8_t * p) { uint32_t v; __builtin_memcpy(&v, __builtin_assume_aligned(p, 2), 4); return v; };
+     auto prefetch = [&](const int kb) {
+         if (!is_x) {
+             if (valid_w) {
+@@ -7537,6 +7757,33 @@ __global__ void mmb_routed_exact_glu_kernel(
+                     for (int i = 0; i < 9; ++i) rw[i] = wu[i];
+                 } else if constexpr (WTYPE == 3 || WTYPE == 4 || WTYPE == 5 || WTYPE == 6 || WTYPE == 7 || WTYPE == 8) {
+                     // IQ3_S / IQ3_XXS / Q2_0 / IQ2_S / IQ2_XS / IQ2_XXS: non-contiguous or small loads, loaded straight from the row in store_lds
++                } else if constexpr (WTYPE == 9 || WTYPE == 10) {
++                    const int sb = kb >> 2, j = kb & 3;
++                    constexpr int BS = WTYPE == 9 ? 144 : 176;
++                    const uint8_t * base = w_row_ptr + (size_t)sb * BS;
++                    kp0 = *reinterpret_cast<const uint4 *>(base);
++                    if constexpr (WTYPE == 9) {
++                        kp1 = *reinterpret_cast<const uint4 *>(base + 16 + 32 * j);
++                        kp2 = *reinterpret_cast<const uint4 *>(base + 32 + 32 * j);
++                    } else {
++                        kp1 = *reinterpret_cast<const uint4 *>(base + 48 + 32 * j);
++                        kp2 = *reinterpret_cast<const uint4 *>(base + 64 + 32 * j);
++                        kp3 = *reinterpret_cast<const uint4 *>(base + 16);
++                        kp4 = *reinterpret_cast<const uint4 *>(base + 32);
++                    }
++                } else if constexpr (WTYPE == 11) {
++                    const int j = kb & 3, n = j >> 1, part = j & 1;
++                    const uint8_t * base = w_row_ptr + (size_t)(kb >> 2) * 210u;
++                    const uint8_t * qlb = base + 64 * n;
++                    const uint8_t * qhb = base + 128 + 32 * n;
++                    kp0 = make_uint4(ld32(qlb + 0),  ld32(qlb + 4),  ld32(qlb + 8),  ld32(qlb + 12));
++                    kp1 = make_uint4(ld32(qlb + 16), ld32(qlb + 20), ld32(qlb + 24), ld32(qlb + 28));
++                    kp2 = make_uint4(ld32(qlb + 32), ld32(qlb + 36), ld32(qlb + 40), ld32(qlb + 44));
++                    kp3 = make_uint4(ld32(qlb + 48), ld32(qlb + 52), ld32(qlb + 56), ld32(qlb + 60));
++                    kp4 = make_uint4(ld32(qhb + 0),  ld32(qhb + 4),  ld32(qhb + 8),  ld32(qhb + 12));
++                    kp5 = make_uint4(ld32(qhb + 16), ld32(qhb + 20), ld32(qhb + 24), ld32(qhb + 28));
++                    kps0 = ld32(base + 192 + 8 * n + 4 * part);
++                    kps1 = (uint32_t) ((uint32_t) base[208] | ((uint32_t) base[209] << 8));
+                 } else {
+                     const int sb = kb >> 2, q4i = kb & 3;
+                     const uint8_t * bp = w_row_ptr + (size_t)sb * 136u;
+@@ -7551,13 +7798,23 @@ __global__ void mmb_routed_exact_glu_kernel(
+         } else if (r_t < BN && valid_x) {
+             const uint4 * xp = reinterpret_cast<const uint4 *>(X + (size_t)src_row * (size_t)K + (size_t)kb * 64u);
+             rx0 = xp[0]; rx1 = xp[1]; rx2 = xp[2]; rx3 = xp[3];
+-            rsc = Sx[(size_t)kb * nrows_x + src_row];
++            if constexpr (WTYPE >= 9) {
++                rsc2 = reinterpret_cast<const uint2 *>(Sx)[(size_t)kb * nrows_x + src_row];
++            } else {
++                rsc = Sx[(size_t)kb * nrows_x + src_row];
++            }
+         }
+     };
+     auto store_lds = [&](const int kb) {
+         if (!is_x) {
+             float * sw_dst0 = is_up ? swu_s[0] : swg_s[0];
+             float * sw_dst1 = is_up ? swu_s[1] : swg_s[1];
++            uint32_t * swh0 = is_up ? swu_h2[0] : swg_h2[0];
++            uint32_t * swh1 = is_up ? swu_h2[1] : swg_h2[1];
++            float * swf0 = is_up ? swu_f[0] : swg_f[0];
++            float * swf1 = is_up ? swu_f[1] : swg_f[1];
++            float * swf2 = is_up ? swu_f[2] : swg_f[2];
++            float * swf3 = is_up ? swu_f[3] : swg_f[3];
+             uint2 * a_dst = reinterpret_cast<uint2 *>((is_up ? As_u : As_g) + r_w * LD);
+             if (valid_w) {
+                 if constexpr (WTYPE == 0) {
+@@ -7606,6 +7863,73 @@ __global__ void mmb_routed_exact_glu_kernel(
+                     mmb_iq2xxs_load_q64(w_row_ptr + (size_t) (kb >> 2) * 66u, kb & 3, grid64, a_dst, d0, d1);
+                     sw_dst0[r_w] = d0;
+                     sw_dst1[r_w] = d1;
++                } else if constexpr (WTYPE == 9 || WTYPE == 10) {
++                    const int j = kb & 3;
++                    uint32_t sc0, m0v, sc1, m1v;
++                    const int s0 = 2 * j;
++                    if (s0 < 4) {
++                        const int sh0 = 8 * s0, sh1 = sh0 + 8;
++                        sc0 = (kp0.y >> sh0) & 0x3F;  m0v = (kp0.z >> sh0) & 0x3F;
++                        sc1 = (kp0.y >> sh1) & 0x3F;  m1v = (kp0.z >> sh1) & 0x3F;
++                    } else {
++                        const int sh0 = 8 * (s0 - 4), sh1 = sh0 + 8;
++                        sc0 = ((kp0.w >> sh0) & 0x0F) | ((((kp0.y >> sh0) >> 6) & 3) << 4);
++                        m0v = (((kp0.w >> sh0) >> 4) & 0x0F) | ((((kp0.z >> sh0) >> 6) & 3) << 4);
++                        sc1 = ((kp0.w >> sh1) & 0x0F) | ((((kp0.y >> sh1) >> 6) & 3) << 4);
++                        m1v = (((kp0.w >> sh1) >> 4) & 0x0F) | ((((kp0.z >> sh1) >> 6) & 3) << 4);
++                    }
++                    const half2 dm = __builtin_bit_cast(half2, kp0.x) * make_half2(1.0f, -1.0f);
++                    swh0[r_w] = __builtin_bit_cast(uint32_t, dm * make_half2((uint8_t) sc0, (uint8_t) m0v));
++                    swh1[r_w] = __builtin_bit_cast(uint32_t, dm * make_half2((uint8_t) sc1, (uint8_t) m1v));
++                    if constexpr (WTYPE == 9) {
++                        a_dst[0] = make_uint2(kp1.x & 0x0F0F0F0Fu, kp1.y & 0x0F0F0F0Fu);
++                        a_dst[1] = make_uint2(kp1.z & 0x0F0F0F0Fu, kp1.w & 0x0F0F0F0Fu);
++                        a_dst[2] = make_uint2(kp2.x & 0x0F0F0F0Fu, kp2.y & 0x0F0F0F0Fu);
++                        a_dst[3] = make_uint2(kp2.z & 0x0F0F0F0Fu, kp2.w & 0x0F0F0F0Fu);
++                        a_dst[4] = make_uint2((kp1.x >> 4) & 0x0F0F0F0Fu, (kp1.y >> 4) & 0x0F0F0F0Fu);
++                        a_dst[5] = make_uint2((kp1.z >> 4) & 0x0F0F0F0Fu, (kp1.w >> 4) & 0x0F0F0F0Fu);
++                        a_dst[6] = make_uint2((kp2.x >> 4) & 0x0F0F0F0Fu, (kp2.y >> 4) & 0x0F0F0F0Fu);
++                        a_dst[7] = make_uint2((kp2.z >> 4) & 0x0F0F0F0Fu, (kp2.w >> 4) & 0x0F0F0F0Fu);
++                    } else {
++                        const uint32_t sh0 = 2 * j, sh1 = 2 * j + 1;
++                        auto q5pair = [&](const uint32_t wa, const uint32_t wb, const uint32_t ha, const uint32_t hb, const bool high) {
++                            const uint32_t qa = high ? ((wa >> 4) & 0x0F0F0F0Fu) : (wa & 0x0F0F0F0Fu);
++                            const uint32_t qb = high ? ((wb >> 4) & 0x0F0F0F0Fu) : (wb & 0x0F0F0F0Fu);
++                            const uint32_t sh = high ? sh1 : sh0;
++                            return make_uint2(qa | (((ha >> sh) & 0x01010101u) << 4),
++                                              qb | (((hb >> sh) & 0x01010101u) << 4));
++                        };
++                        a_dst[0] = q5pair(kp1.x, kp1.y, kp3.x, kp3.y, false);
++                        a_dst[1] = q5pair(kp1.z, kp1.w, kp3.z, kp3.w, false);
++                        a_dst[2] = q5pair(kp2.x, kp2.y, kp4.x, kp4.y, false);
++                        a_dst[3] = q5pair(kp2.z, kp2.w, kp4.z, kp4.w, false);
++                        a_dst[4] = q5pair(kp1.x, kp1.y, kp3.x, kp3.y, true);
++                        a_dst[5] = q5pair(kp1.z, kp1.w, kp3.z, kp3.w, true);
++                        a_dst[6] = q5pair(kp2.x, kp2.y, kp4.x, kp4.y, true);
++                        a_dst[7] = q5pair(kp2.z, kp2.w, kp4.z, kp4.w, true);
++                    }
++                } else if constexpr (WTYPE == 11) {
++                    const int j = kb & 3;
++                    const int part = j & 1;
++                    const uint32_t qsh = part ? 4u : 0u;
++                    auto conv = [&](const uint32_t ql, const uint32_t qh, const uint32_t sh) {
++                        uint32_t nb = part ? ((ql >> 4) & 0x0F0F0F0Fu) : (ql & 0x0F0F0F0Fu);
++                        nb |= ((qh >> sh) & 0x03030303u) << 4;
++                        return __vsub4(nb, 0x20202020u);
++                    };
++                    a_dst[0] = make_uint2(conv(kp0.x, kp4.x, qsh), conv(kp0.y, kp4.y, qsh));
++                    a_dst[1] = make_uint2(conv(kp0.z, kp4.z, qsh), conv(kp0.w, kp4.w, qsh));
++                    a_dst[2] = make_uint2(conv(kp1.x, kp5.x, qsh), conv(kp1.y, kp5.y, qsh));
++                    a_dst[3] = make_uint2(conv(kp1.z, kp5.z, qsh), conv(kp1.w, kp5.w, qsh));
++                    a_dst[4] = make_uint2(conv(kp2.x, kp4.x, qsh + 2u), conv(kp2.y, kp4.y, qsh + 2u));
++                    a_dst[5] = make_uint2(conv(kp2.z, kp4.z, qsh + 2u), conv(kp2.w, kp4.w, qsh + 2u));
++                    a_dst[6] = make_uint2(conv(kp3.x, kp5.x, qsh + 2u), conv(kp3.y, kp5.y, qsh + 2u));
++                    a_dst[7] = make_uint2(conv(kp3.z, kp5.z, qsh + 2u), conv(kp3.w, kp5.w, qsh + 2u));
++                    const float d_f = (float) __builtin_bit_cast(_Float16, (uint16_t) kps1);
++                    swf0[r_w] = (float) (int8_t) ((kps0 >> 0)  & 0xFF) * d_f;
++                    swf1[r_w] = (float) (int8_t) ((kps0 >> 8)  & 0xFF) * d_f;
++                    swf2[r_w] = (float) (int8_t) ((kps0 >> 16) & 0xFF) * d_f;
++                    swf3[r_w] = (float) (int8_t) ((kps0 >> 24) & 0xFF) * d_f;
+                 } else {
+                     const int q4i = kb & 3;
+                     const uint16_t dh_bits = (uint16_t) rw[0];
+@@ -7628,13 +7952,21 @@ __global__ void mmb_routed_exact_glu_kernel(
+                 }
+             } else {
+                 sw_dst0[r_w] = 0.0f; sw_dst1[r_w] = 0.0f;
++                if constexpr (WTYPE >= 9) {
++                    swh0[r_w] = 0u; swh1[r_w] = 0u;
++                    swf0[r_w] = 0.0f; swf1[r_w] = 0.0f; swf2[r_w] = 0.0f; swf3[r_w] = 0.0f;
++                }
+ #pragma unroll
+                 for (int j = 0; j < 8; ++j) a_dst[j] = make_uint2(0u, 0u);
+             }
+         } else if (r_t < BN) {
+             uint2 * b_dst = reinterpret_cast<uint2 *>(Bs + r_t * LD);
+             if (valid_x) {
+-                sx_s[0][r_t] = rsc.x; sx_s[1][r_t] = rsc.y;
++                if constexpr (WTYPE >= 9) {
++                    sx_r[0][r_t] = rsc2.x; sx_r[1][r_t] = rsc2.y;
++                } else {
++                    sx_s[0][r_t] = rsc.x; sx_s[1][r_t] = rsc.y;
++                }
+                 b_dst[0] = make_uint2(rx0.x, rx0.y);
+                 b_dst[1] = make_uint2(rx0.z, rx0.w);
+                 b_dst[2] = make_uint2(rx1.x, rx1.y);
+@@ -7645,6 +7977,9 @@ __global__ void mmb_routed_exact_glu_kernel(
+                 b_dst[7] = make_uint2(rx3.z, rx3.w);
+             } else {
+                 sx_s[0][r_t] = 0.0f; sx_s[1][r_t] = 0.0f;
++                if constexpr (WTYPE >= 9) {
++                    sx_r[0][r_t] = 0u; sx_r[1][r_t] = 0u;
++                }
+ #pragma unroll
+                 for (int j = 0; j < 8; ++j) b_dst[j] = make_uint2(0u, 0u);
+             }
+@@ -7661,50 +7996,118 @@ __global__ void mmb_routed_exact_glu_kernel(
+         for (int ib = 0; ib < 2; ++ib) {
+             const int k_off = ib * 32;
+             const int ro = (w_m * 16 + l16) * LD + k_off + MMB_I8_FRAG_OFFSET(hi);
+-            mmb_i8_v8i cg[TN], cu[TN];
+-            {
+-                const mmb_i8_frag_t ag = mmb_i8_ld_frag(As_g + ro);
+-                const mmb_i8_frag_t au = mmb_i8_ld_frag(As_u + ro);
++            if constexpr (WTYPE == 11) {
++                const mmb_i8_frag_t ag0 = mmb_i8_ld_frag(As_g + ro);
++                const mmb_i8_frag_t au0 = mmb_i8_ld_frag(As_u + ro);
++                const mmb_i8_frag_t ag1 = mmb_i8_ld_frag(As_g + ro + 16);
++                const mmb_i8_frag_t au1 = mmb_i8_ld_frag(As_u + ro + 16);
+ #pragma unroll
+                 for (int in = 0; in < TN; ++in) {
+-                    const mmb_i8_frag_t b = mmb_i8_ld_frag(Bs + (w_n * WN_COLS + in * 16 + l16) * LD + k_off + MMB_I8_FRAG_OFFSET(hi));
++                    const int t = w_n * WN_COLS + in * 16 + l16;
++                    const int bo = t * LD + k_off + MMB_I8_FRAG_OFFSET(hi);
++                    const mmb_i8_frag_t b0 = mmb_i8_ld_frag(Bs + bo);
++                    const mmb_i8_frag_t b1 = mmb_i8_ld_frag(Bs + bo + 16);
++                    const float dB = __uint_as_float(sx_r[ib][t]);
+                     mmb_i8_v8i z = {0, 0, 0, 0, 0, 0, 0, 0};
+-                    cg[in] = mmb_i8_wmma(ag, b, z);
+-                    cu[in] = mmb_i8_wmma(au, b, z);
++                    const mmb_i8_v8i cg0 = mmb_i8_wmma(ag0, b0, z);
++                    const mmb_i8_v8i cg1 = mmb_i8_wmma(ag1, b1, z);
++                    const mmb_i8_v8i cu0 = mmb_i8_wmma(au0, b0, z);
++                    const mmb_i8_v8i cu1 = mmb_i8_wmma(au1, b1, z);
++#pragma unroll
++                    for (int e = 0; e < 8; ++e) {
++                        const int rowm = w_m * 16 + MMB_I8_ACC_M(e, hi);
++                        const float sg0 = swg_f[2 * ib][rowm];
++                        const float sg1 = swg_f[2 * ib + 1][rowm];
++                        const float su0 = swu_f[2 * ib][rowm];
++                        const float su1 = swu_f[2 * ib + 1][rowm];
++                        acc_g[in][e] += ((float) cg0[e] * sg0) * dB;
++                        acc_g[in][e] += ((float) cg1[e] * sg1) * dB;
++                        acc_u[in][e] += ((float) cu0[e] * su0) * dB;
++                        acc_u[in][e] += ((float) cu1[e] * su1) * dB;
++                    }
+                 }
+-            }
+-            {
+-                const mmb_i8_frag_t ag = mmb_i8_ld_frag(As_g + ro + 16);
+-                const mmb_i8_frag_t au = mmb_i8_ld_frag(As_u + ro + 16);
++            } else if constexpr (WTYPE == 9 || WTYPE == 10) {
++                const mmb_i8_frag_t ag0 = mmb_i8_ld_frag(As_g + ro);
++                const mmb_i8_frag_t au0 = mmb_i8_ld_frag(As_u + ro);
++                const mmb_i8_frag_t ag1 = mmb_i8_ld_frag(As_g + ro + 16);
++                const mmb_i8_frag_t au1 = mmb_i8_ld_frag(As_u + ro + 16);
++                float2 dsBv[TN];
++                mmb_i8_frag_t b0[TN], b1[TN];
+ #pragma unroll
+                 for (int in = 0; in < TN; ++in) {
+-                    const mmb_i8_frag_t b = mmb_i8_ld_frag(Bs + (w_n * WN_COLS + in * 16 + l16) * LD + k_off + 16 + MMB_I8_FRAG_OFFSET(hi));
+-                    cg[in] = mmb_i8_wmma(ag, b, cg[in]);
+-                    cu[in] = mmb_i8_wmma(au, b, cu[in]);
++                    const int t = w_n * WN_COLS + in * 16 + l16;
++                    dsBv[in] = __half22float2(__builtin_bit_cast(half2, sx_r[ib][t]));
++                    const int bo = t * LD + k_off + MMB_I8_FRAG_OFFSET(hi);
++                    b0[in] = mmb_i8_ld_frag(Bs + bo);
++                    b1[in] = mmb_i8_ld_frag(Bs + bo + 16);
+                 }
+-            }
+-            float dBv[TN];
+-#pragma unroll
+-            for (int in = 0; in < TN; ++in) dBv[in] = sx_s[ib][w_n * WN_COLS + in * 16 + l16];
+-            {
+-                float dg[8];
+-                mmb_i8_load_dA(swg_s[ib], w_m * 16, hi, dg);
+ #pragma unroll
+                 for (int in = 0; in < TN; ++in) {
++                    mmb_i8_v8i z = {0, 0, 0, 0, 0, 0, 0, 0};
++                    mmb_i8_v8i cg = mmb_i8_wmma(ag0, b0[in], z);
++                    cg = mmb_i8_wmma(ag1, b1[in], cg);
++                    mmb_i8_v8i cu = mmb_i8_wmma(au0, b0[in], z);
++                    cu = mmb_i8_wmma(au1, b1[in], cu);
++                    const float2 dsB = dsBv[in];
+ #pragma unroll
+                     for (int e = 0; e < 8; ++e) {
+-                        acc_g[in][e] = fmaf((float) cg[in][e] * dg[e], dBv[in], acc_g[in][e]);
++                        const int rowm = w_m * 16 + MMB_I8_ACC_M(e, hi);
++                        const float2 dg = __half22float2(__builtin_bit_cast(half2, swg_h2[ib][rowm]));
++                        const float2 du = __half22float2(__builtin_bit_cast(half2, swu_h2[ib][rowm]));
++                        const float cfg = (float) cg[e];
++                        const float cfu = (float) cu[e];
++                        acc_g[in][e] += dg.x * dsB.x * cfg;
++                        acc_g[in][e] += dg.y * dsB.y;
++                        acc_u[in][e] += du.x * dsB.x * cfu;
++                        acc_u[in][e] += du.y * dsB.y;
+                     }
+                 }
+-            }
+-            {
+-                float du[8];
+-                mmb_i8_load_dA(swu_s[ib], w_m * 16, hi, du);
++            } else {
++                mmb_i8_v8i cg[TN], cu[TN];
++                {
++                    const mmb_i8_frag_t ag = mmb_i8_ld_frag(As_g + ro);
++                    const mmb_i8_frag_t au = mmb_i8_ld_frag(As_u + ro);
+ #pragma unroll
+-                for (int in = 0; in < TN; ++in) {
++                    for (int in = 0; in < TN; ++in) {
++                        const mmb_i8_frag_t b = mmb_i8_ld_frag(Bs + (w_n * WN_COLS + in * 16 + l16) * LD + k_off + MMB_I8_FRAG_OFFSET(hi));
++                        mmb_i8_v8i z = {0, 0, 0, 0, 0, 0, 0, 0};
++                        cg[in] = mmb_i8_wmma(ag, b, z);
++                        cu[in] = mmb_i8_wmma(au, b, z);
++                    }
++                }
++                {
++                    const mmb_i8_frag_t ag = mmb_i8_ld_frag(As_g + ro + 16);
++                    const mmb_i8_frag_t au = mmb_i8_ld_frag(As_u + ro + 16);
++#pragma unroll
++                    for (int in = 0; in < TN; ++in) {
++                        const mmb_i8_frag_t b = mmb_i8_ld_frag(Bs + (w_n * WN_COLS + in * 16 + l16) * LD + k_off + 16 + MMB_I8_FRAG_OFFSET(hi));
++                        cg[in] = mmb_i8_wmma(ag, b, cg[in]);
++                        cu[in] = mmb_i8_wmma(au, b, cu[in]);
++                    }
++                }
++                float dBv[TN];
+ #pragma unroll
+-                    for (int e = 0; e < 8; ++e) {
+-                        acc_u[in][e] = fmaf((float) cu[in][e] * du[e], dBv[in], acc_u[in][e]);
++                for (int in = 0; in < TN; ++in) dBv[in] = sx_s[ib][w_n * WN_COLS + in * 16 + l16];
++                {
++                    float dg[8];
++                    mmb_i8_load_dA(swg_s[ib], w_m * 16, hi, dg);
++#pragma unroll
++                    for (int in = 0; in < TN; ++in) {
++#pragma unroll
++                        for (int e = 0; e < 8; ++e) {
++                            acc_g[in][e] = fmaf((float) cg[in][e] * dg[e], dBv[in], acc_g[in][e]);
++                        }
++                    }
++                }
++                {
++                    float du[8];
++                    mmb_i8_load_dA(swu_s[ib], w_m * 16, hi, du);
++#pragma unroll
++                    for (int in = 0; in < TN; ++in) {
++#pragma unroll
++                        for (int e = 0; e < 8; ++e) {
++                            acc_u[in][e] = fmaf((float) cu[in][e] * du[e], dBv[in], acc_u[in][e]);
++                        }
+                     }
+                 }
+             }
+@@ -7830,6 +8233,27 @@ static void mmb_routed_exact_gemm_launch(const ggml_tensor * w, cudaStream_t str
+             mmb_routed_exact_gemm_kernel<128, 128, 2><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, 0.0f, 0.0f, 0, compact_x);
+             mmb_routed_exact_gemm_kernel< 64,  32, 2><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, 0.0f, 0.0f, 0, compact_x);
+         }
++    } else if (w->type == GGML_TYPE_Q4_K) {
++        if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
++            g_mmb_routed_exact_census[dev].q4k_gemm_big.fetch_add(1, std::memory_order_relaxed);
++            g_mmb_routed_exact_census[dev].q4k_gemm_small.fetch_add(1, std::memory_order_relaxed);
++        }
++        mmb_routed_exact_gemm_kernel<128, 128, 9><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
++        mmb_routed_exact_gemm_kernel< 64,  32, 9><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
++    } else if (w->type == GGML_TYPE_Q5_K) {
++        if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
++            g_mmb_routed_exact_census[dev].q5k_gemm_big.fetch_add(1, std::memory_order_relaxed);
++            g_mmb_routed_exact_census[dev].q5k_gemm_small.fetch_add(1, std::memory_order_relaxed);
++        }
++        mmb_routed_exact_gemm_kernel<128, 128, 10><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
++        mmb_routed_exact_gemm_kernel< 64,  32, 10><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
++    } else if (w->type == GGML_TYPE_Q6_K) {
++        if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
++            g_mmb_routed_exact_census[dev].q6k_gemm_big.fetch_add(1, std::memory_order_relaxed);
++            g_mmb_routed_exact_census[dev].q6k_gemm_small.fetch_add(1, std::memory_order_relaxed);
++        }
++        mmb_routed_exact_gemm_kernel<128, 128, 11><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
++        mmb_routed_exact_gemm_kernel< 64,  32, 11><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
+     } else {
+         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
+             g_mmb_routed_exact_census[dev].iq4xs_gemm_big.fetch_add(1, std::memory_order_relaxed);
+@@ -7898,6 +8322,27 @@ static void mmb_routed_exact_glu_launch(const ggml_tensor * gw, cudaStream_t str
+         }
+         mmb_routed_exact_glu_kernel<128, 8><<<gbig,   256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
+         mmb_routed_exact_glu_kernel< 32, 8><<<gsmall, 256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
++    } else if (gw->type == GGML_TYPE_Q4_K) {
++        if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
++            g_mmb_routed_exact_census[dev].q4k_glu_big.fetch_add(1, std::memory_order_relaxed);
++            g_mmb_routed_exact_census[dev].q4k_glu_small.fetch_add(1, std::memory_order_relaxed);
++        }
++        mmb_routed_exact_glu_kernel<128, 9><<<gbig,   256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
++        mmb_routed_exact_glu_kernel< 32, 9><<<gsmall, 256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
++    } else if (gw->type == GGML_TYPE_Q5_K) {
++        if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
++            g_mmb_routed_exact_census[dev].q5k_glu_big.fetch_add(1, std::memory_order_relaxed);
++            g_mmb_routed_exact_census[dev].q5k_glu_small.fetch_add(1, std::memory_order_relaxed);
++        }
++        mmb_routed_exact_glu_kernel<128, 10><<<gbig,   256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
++        mmb_routed_exact_glu_kernel< 32, 10><<<gsmall, 256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
++    } else if (gw->type == GGML_TYPE_Q6_K) {
++        if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
++            g_mmb_routed_exact_census[dev].q6k_glu_big.fetch_add(1, std::memory_order_relaxed);
++            g_mmb_routed_exact_census[dev].q6k_glu_small.fetch_add(1, std::memory_order_relaxed);
++        }
++        mmb_routed_exact_glu_kernel<128, 11><<<gbig,   256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
++        mmb_routed_exact_glu_kernel< 32, 11><<<gsmall, 256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
+     } else {
+         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
+             g_mmb_routed_exact_census[dev].iq4xs_glu_big.fetch_add(1, std::memory_order_relaxed);
+@@ -8909,6 +9354,7 @@ bool ggml_cuda_mmb_routed_weight_ok(int device, ggml_type wtype, int64_t K, int6
+         return false;
+     }
+     if (wtype != GGML_TYPE_IQ4_NL && wtype != GGML_TYPE_IQ4_XS && wtype != GGML_TYPE_MXFP4 &&
++        wtype != GGML_TYPE_Q4_K && wtype != GGML_TYPE_Q5_K && wtype != GGML_TYPE_Q6_K &&
+         !(wtype == GGML_TYPE_IQ3_S && mmb_routed_iq3s_enabled()) &&
+         !(wtype == GGML_TYPE_IQ3_XXS && mmb_routed_iq3xxs_enabled()) &&
+         !(wtype == GGML_TYPE_Q2_0 && mmb_routed_q20_enabled()) &&
+@@ -8919,14 +9365,19 @@ bool ggml_cuda_mmb_routed_weight_ok(int device, ggml_type wtype, int64_t K, int6
+     }
+     const bool wbyte = wtype == GGML_TYPE_MXFP4 || wtype == GGML_TYPE_IQ3_S || wtype == GGML_TYPE_IQ3_XXS ||
+                        wtype == GGML_TYPE_Q2_0 || wtype == GGML_TYPE_IQ2_S || wtype == GGML_TYPE_IQ2_XS || wtype == GGML_TYPE_IQ2_XXS;
+-    const uintptr_t amask = (wtype == GGML_TYPE_IQ4_XS) ? 7u : wbyte ? 1u : 3u;
++    const bool wk16 = wtype == GGML_TYPE_Q4_K || wtype == GGML_TYPE_Q5_K;
++    const bool wk2  = wtype == GGML_TYPE_Q6_K;
++    const uintptr_t amask = wk16 ? 15u : wk2 ? 1u : (wtype == GGML_TYPE_IQ4_XS) ? 7u : wbyte ? 1u : 3u;
+     if (arena_ptr != nullptr && ((uintptr_t) arena_ptr & amask) != 0u) {
+         return false;
+     }
+     if (wtype == GGML_TYPE_IQ4_XS && (expert_stride & 7u) != 0u) {
+         return false;
+     }
+-    if (wbyte && (expert_stride & 1u) != 0u) {
++    if (wk16 && (expert_stride & 15u) != 0u) {
++        return false;
++    }
++    if ((wk2 || wbyte) && (expert_stride & 1u) != 0u) {
+         return false;
+     }
+     if (K <= 0 || K % 64 != 0 || E < 1 || E > 1024) {
+@@ -8956,6 +9407,7 @@ bool ggml_cuda_mmb_supported_mmid(const ggml_tensor * src0, const ggml_tensor *
+         // RDNA3/RDNA3_5.  Every other weight type keeps the stock routed MMQ path; the old divergent
+         // BF16-dequantising routed tile was removed once the exact path replaced it (r604, TODO #474).
+         if (src0->type != GGML_TYPE_IQ4_NL && src0->type != GGML_TYPE_IQ4_XS && src0->type != GGML_TYPE_MXFP4 &&
++            src0->type != GGML_TYPE_Q4_K && src0->type != GGML_TYPE_Q5_K && src0->type != GGML_TYPE_Q6_K &&
+             !(src0->type == GGML_TYPE_IQ3_S && mmb_routed_iq3s_enabled()) &&
+             !(src0->type == GGML_TYPE_IQ3_XXS && mmb_routed_iq3xxs_enabled()) &&
+             !(src0->type == GGML_TYPE_Q2_0 && mmb_routed_q20_enabled()) &&
+@@ -8966,10 +9418,13 @@ bool ggml_cuda_mmb_supported_mmid(const ggml_tensor * src0, const ggml_tensor *
+     if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32) return false;
+     const bool sbyte = src0->type == GGML_TYPE_MXFP4 || src0->type == GGML_TYPE_IQ3_S || src0->type == GGML_TYPE_IQ3_XXS ||
+                        src0->type == GGML_TYPE_Q2_0 || src0->type == GGML_TYPE_IQ2_S || src0->type == GGML_TYPE_IQ2_XS || src0->type == GGML_TYPE_IQ2_XXS;
+-    const uintptr_t amask = (src0->type == GGML_TYPE_IQ4_XS) ? 7u : sbyte ? 1u : 3u;
++    const bool sk16 = src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K;
++    const bool sk2  = src0->type == GGML_TYPE_Q6_K;
++    const uintptr_t amask = sk16 ? 15u : sk2 ? 1u : (src0->type == GGML_TYPE_IQ4_XS) ? 7u : sbyte ? 1u : 3u;
+     if (src0->data != nullptr && ((uintptr_t) src0->data & amask) != 0u) return false;
+     if (src0->type == GGML_TYPE_IQ4_XS && ((size_t) src0->nb[2] & 7u) != 0u) return false;
+-    if (sbyte && ((size_t) src0->nb[2] & 1u) != 0u) return false;
++    if (sk16 && ((size_t) src0->nb[2] & 15u) != 0u) return false;
++    if ((sk2 || sbyte) && ((size_t) src0->nb[2] & 1u) != 0u) return false;
+     if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) return false;
+     const int64_t K = src0->ne[0], M = src0->ne[1], E = src0->ne[2];
+     if (src0->ne[3] != 1 || K % 64 != 0 || E < 1 || E > 1024) return false;
+@@ -9485,6 +9940,7 @@ void ggml_cuda_mul_mat_id_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor
+     const int cc = (dev >= 0 && dev < ggml_cuda_info().device_count) ? ggml_cuda_info().devices[dev].cc : 0;
+     const bool exact_gfx11 = GGML_CUDA_CC_IS_RDNA3(cc) &&
+         (src0->type == GGML_TYPE_IQ4_NL || src0->type == GGML_TYPE_IQ4_XS || src0->type == GGML_TYPE_MXFP4 ||
++         src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K ||
+          (src0->type == GGML_TYPE_IQ3_S && mmb_routed_iq3s_enabled()) ||
+          (src0->type == GGML_TYPE_IQ3_XXS && mmb_routed_iq3xxs_enabled()) ||
+          (src0->type == GGML_TYPE_Q2_0 && mmb_routed_q20_enabled()) ||
+@@ -9529,6 +9985,14 @@ void ggml_cuda_mul_mat_id_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor
+             MMB_ACT_Q8_1_PER32_COMPACT, compact_scale_off, total_bytes);
+         act_x = compact_slot.base;
+         act_sx = reinterpret_cast<const float2 *>(compact_slot.base + compact_scale_off);
++    } else if (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K) {
++        const auto act = mmb_kquant_i8_activation<true>(ctx, src1, K, n_rows_x, stream);
++        act_x = act.first;
++        act_sx = reinterpret_cast<const float2 *>(act.second);
++    } else if (src0->type == GGML_TYPE_Q6_K) {
++        const auto act = mmb_kquant_i8_activation<false>(ctx, src1, K, n_rows_x, stream);
++        act_x = act.first;
++        act_sx = reinterpret_cast<const float2 *>(act.second);
+     } else {
+         const auto act = mmb_q80_i8_activation(ctx, src1, K, n_rows_x, stream);
+         act_x = act.first;
+@@ -9611,8 +10075,9 @@ void ggml_cuda_mul_mat_id_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor
+ bool ggml_cuda_mmb_supported_glu(const ggml_tensor * gw, const ggml_tensor * uw, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * glu) {
+     if (!mmb_enabled() || !mmb_routed_flag() || !mmb_glu() || !gw || !uw || !src1 || !ids || !glu) return false;
+         if (gw->type != uw->type) return false;
+-    // the fused routed GLU kernel is instantiated for IQ4_NL / IQ4_XS / IQ3_S / IQ3_XXS / Q2_0 only (no MXFP4 arm)
++    // the fused routed GLU kernel is instantiated for IQ4_NL / IQ4_XS / IQ3_S / IQ3_XXS / Q2_0 / IQ2_* / Q4_K / Q5_K / Q6_K (no MXFP4 arm)
+     if (gw->type != GGML_TYPE_IQ4_NL && gw->type != GGML_TYPE_IQ4_XS &&
++        gw->type != GGML_TYPE_Q4_K && gw->type != GGML_TYPE_Q5_K && gw->type != GGML_TYPE_Q6_K &&
+         !(gw->type == GGML_TYPE_IQ3_S && mmb_routed_iq3s_enabled()) &&
+         !(gw->type == GGML_TYPE_IQ3_XXS && mmb_routed_iq3xxs_enabled()) &&
+         !(gw->type == GGML_TYPE_Q2_0 && mmb_routed_q20_enabled()) &&
+@@ -9645,6 +10110,7 @@ void ggml_cuda_mul_mat_id_mmb_glu(ggml_backend_cuda_context & ctx, const ggml_te
+     const int cc = (dev >= 0 && dev < ggml_cuda_info().device_count) ? ggml_cuda_info().devices[dev].cc : 0;
+     const bool exact_gfx11 = GGML_CUDA_CC_IS_RDNA3(cc) &&
+         (gw->type == GGML_TYPE_IQ4_NL || gw->type == GGML_TYPE_IQ4_XS ||
++         gw->type == GGML_TYPE_Q4_K || gw->type == GGML_TYPE_Q5_K || gw->type == GGML_TYPE_Q6_K ||
+          (gw->type == GGML_TYPE_IQ3_S && mmb_routed_iq3s_enabled()) ||
+          (gw->type == GGML_TYPE_IQ3_XXS && mmb_routed_iq3xxs_enabled()) ||
+          (gw->type == GGML_TYPE_Q2_0 && mmb_routed_q20_enabled()) ||
+@@ -9662,11 +10128,25 @@ void ggml_cuda_mul_mat_id_mmb_glu(ggml_backend_cuda_context & ctx, const ggml_te
+     uint16_t * Dh = ggml_cuda_mmb_slot_reserve(ctx, 2, glu, (size_t) n_rows * M);
+     const bool store_f32 = !ggml_cuda_mmb_is_bf16_only(glu);
+ #if defined(GGML_USE_HIP)
+-    // Same pool LIFO rule as the slot above: `mmb_q80_i8_activation` may push its long-lived activation
+-    // cache block on the pool stack (cache miss), so it must be acquired BEFORE the plain temporaries
++    // Same pool LIFO rule as the slot above: the activation cache may push its long-lived activation
++    // block on the pool stack (cache miss), so it must be acquired BEFORE the plain temporaries
+     // below -- otherwise freeing `desc_small` while the activation block is live trips the VMM pool's
+     // LIFO assert (measured on Flash-Next gfx1151 with the IQ/2 routed GLU, 2026-12-29).
+-    const auto act = mmb_q80_i8_activation(ctx, src1, K, n_rows_x, stream);
++    const uint8_t * act_x = nullptr;
++    const float2 * act_sx = nullptr;
++    if (gw->type == GGML_TYPE_Q4_K || gw->type == GGML_TYPE_Q5_K) {
++        const auto act = mmb_kquant_i8_activation<true>(ctx, src1, K, n_rows_x, stream);
++        act_x = act.first;
++        act_sx = reinterpret_cast<const float2 *>(act.second);
++    } else if (gw->type == GGML_TYPE_Q6_K) {
++        const auto act = mmb_kquant_i8_activation<false>(ctx, src1, K, n_rows_x, stream);
++        act_x = act.first;
++        act_sx = reinterpret_cast<const float2 *>(act.second);
++    } else {
++        const auto act = mmb_q80_i8_activation(ctx, src1, K, n_rows_x, stream);
++        act_x = act.first;
++        act_sx = act.second;
++    }
+ #endif
+     ggml_cuda_pool_alloc<int32_t> ids_src1(ctx.pool(), n_rows);
+     ggml_cuda_pool_alloc<int32_t> ids_dst(ctx.pool(), n_rows);
+@@ -9698,7 +10178,7 @@ void ggml_cuda_mul_mat_id_mmb_glu(ggml_backend_cuda_context & ctx, const ggml_te
+     if (l1_prs_u != nullptr && !moe_cache_get_prefill_l1(uw, dev, &l1_arena_u, &l1_prs_u, &l1_slots_u, nullptr, /*count_hit=*/false)) {
+         l1_arena_u = nullptr; l1_prs_u = nullptr; l1_slots_u = 0;
+     }
+-    mmb_routed_exact_glu_launch(gw, stream, Wg, Wu, eb, act.first, act.second, ids_src1.get(), ids_dst.get(), bounds.get(),
++    mmb_routed_exact_glu_launch(gw, stream, Wg, Wu, eb, act_x, act_sx, ids_src1.get(), ids_dst.get(), bounds.get(),
+         desc_big.get(), desc_small.get(), D, Dh, store_f32, M, K, n_rows_x, nbig_max, nsmall_max, dev,
+         (const uint8_t *) l1_arena_g, l1_prs_g, l1_slots_g,
+         (const uint8_t *) l1_arena_u, l1_prs_u, l1_slots_u);
+@@ -10337,13 +10817,26 @@ void ggml_cuda_mmb_fp8_log_census(int device) {
+         const uint64_t z2_gs = cr.iq2xxs_gemm_small.exchange(0, std::memory_order_relaxed);
+         const uint64_t z2_pb = cr.iq2xxs_glu_big.exchange(0, std::memory_order_relaxed);
+         const uint64_t z2_ps = cr.iq2xxs_glu_small.exchange(0, std::memory_order_relaxed);
++        const uint64_t k4_gb = cr.q4k_gemm_big.exchange(0, std::memory_order_relaxed);
++        const uint64_t k4_gs = cr.q4k_gemm_small.exchange(0, std::memory_order_relaxed);
++        const uint64_t k4_pb = cr.q4k_glu_big.exchange(0, std::memory_order_relaxed);
++        const uint64_t k4_ps = cr.q4k_glu_small.exchange(0, std::memory_order_relaxed);
++        const uint64_t k5_gb = cr.q5k_gemm_big.exchange(0, std::memory_order_relaxed);
++        const uint64_t k5_gs = cr.q5k_gemm_small.exchange(0, std::memory_order_relaxed);
++        const uint64_t k5_pb = cr.q5k_glu_big.exchange(0, std::memory_order_relaxed);
++        const uint64_t k5_ps = cr.q5k_glu_small.exchange(0, std::memory_order_relaxed);
++        const uint64_t k6_gb = cr.q6k_gemm_big.exchange(0, std::memory_order_relaxed);
++        const uint64_t k6_gs = cr.q6k_gemm_small.exchange(0, std::memory_order_relaxed);
++        const uint64_t k6_pb = cr.q6k_glu_big.exchange(0, std::memory_order_relaxed);
++        const uint64_t k6_ps = cr.q6k_glu_small.exchange(0, std::memory_order_relaxed);
+         const uint64_t nmx_calls = cr.nmx_calls.exchange(0, std::memory_order_relaxed);
+         const uint64_t nmx_tokens = cr.nmx_tokens.exchange(0, std::memory_order_relaxed);
+         const uint64_t nmx_slots = cr.nmx_slots.exchange(0, std::memory_order_relaxed);
+         const uint64_t nmx_experts = cr.nmx_experts.exchange(0, std::memory_order_relaxed);
+         const uint64_t nmx_act_fused = cr.nmx_act_fused.exchange(0, std::memory_order_relaxed);
+         const uint64_t rtot = in_gb + in_gs + in_pb + in_ps + ix_gb + ix_gs + ix_pb + ix_ps + mx_gb + mx_gs + is_gb + is_gs + is_pb + is_ps + i2_gb + i2_gs + i2_pb + i2_ps + q2_gb + q2_gs + q2_pb + q2_ps
+-                            + s2_gb + s2_gs + s2_pb + s2_ps + x2_gb + x2_gs + x2_pb + x2_ps + z2_gb + z2_gs + z2_pb + z2_ps;
++                            + s2_gb + s2_gs + s2_pb + s2_ps + x2_gb + x2_gs + x2_pb + x2_ps + z2_gb + z2_gs + z2_pb + z2_ps
++                            + k4_gb + k4_gs + k4_pb + k4_ps + k5_gb + k5_gs + k5_pb + k5_ps + k6_gb + k6_gs + k6_pb + k6_ps;
+         if (nmx_calls > 0 && ggml_cuda_nemochonk_mxfp4_expert_census()) {
+             fprintf(stderr,
+                     "NEMOCHONK_MXFP4_EXPERT_CENSUS dev=%d mode=%d path=exact_int8_wmma "
+@@ -10369,7 +10862,10 @@ void ggml_cuda_mmb_fp8_log_census(int device) {
+                     "q20=(gemm_big=%llu,gemm_small=%llu,glu_big=%llu,glu_small=%llu) "
+                     "iq2s=(gemm_big=%llu,gemm_small=%llu,glu_big=%llu,glu_small=%llu) "
+                     "iq2xs=(gemm_big=%llu,gemm_small=%llu,glu_big=%llu,glu_small=%llu) "
+-                    "iq2xxs=(gemm_big=%llu,gemm_small=%llu,glu_big=%llu,glu_small=%llu)\n",
++                    "iq2xxs=(gemm_big=%llu,gemm_small=%llu,glu_big=%llu,glu_small=%llu) "
++                    "q4k=(gemm_big=%llu,gemm_small=%llu,glu_big=%llu,glu_small=%llu) "
++                    "q5k=(gemm_big=%llu,gemm_small=%llu,glu_big=%llu,glu_small=%llu) "
++                    "q6k=(gemm_big=%llu,gemm_small=%llu,glu_big=%llu,glu_small=%llu)\n",
+                     device, (unsigned long long) rtot,
+                     (unsigned long long) in_gb, (unsigned long long) in_gs,
+                     (unsigned long long) in_pb, (unsigned long long) in_ps,
+@@ -10387,7 +10883,13 @@ void ggml_cuda_mmb_fp8_log_census(int device) {
+                     (unsigned long long) x2_gb, (unsigned long long) x2_gs,
+                     (unsigned long long) x2_pb, (unsigned long long) x2_ps,
+                     (unsigned long long) z2_gb, (unsigned long long) z2_gs,
+-                    (unsigned long long) z2_pb, (unsigned long long) z2_ps);
++                    (unsigned long long) z2_pb, (unsigned long long) z2_ps,
++                    (unsigned long long) k4_gb, (unsigned long long) k4_gs,
++                    (unsigned long long) k4_pb, (unsigned long long) k4_ps,
++                    (unsigned long long) k5_gb, (unsigned long long) k5_gs,
++                    (unsigned long long) k5_pb, (unsigned long long) k5_ps,
++                    (unsigned long long) k6_gb, (unsigned long long) k6_gs,
++                    (unsigned long long) k6_pb, (unsigned long long) k6_ps);
+         }
+     }
+     {

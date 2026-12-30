@@ -17,8 +17,9 @@ published r691 seqpar release:
 
 Release `v20-96585a55b-r692`: base `96585a55b`, tree `527906a1f3115d23c46d4bb12416fec5a020eabd`, derived tip
 `e0e7ee1df`, 20 official + `0300` = 21 default blocks, 0 optional; no block added, renumbered or retired and no
-`TODO` handle taken.  **The campaign remains open**: I2, I4, I5, I6, I7, I8, I9 and the I3 residuals (routed
-`Q4_K`/`Q5_K`/`Q6_K` for Qwen4 UD-Q4_K quants, `IQ1_M`, the gfx1100 Flash-Next arm) are still ahead — see
+`TODO` handle taken.  **The campaign remains open**: I2, I4, I5, I6, I7, I8, I9 and the I3 residuals
+(routed `Q4_K`/`Q5_K`/`Q6_K` for Qwen4 UD-Q4_K quants is ported experimentally in §S8, not folded; `IQ1_M`,
+the gfx1100 Flash-Next arm) are still ahead — see
 [`ITEMS.md`](ITEMS.md) for the remaining register and [`HANDOVER.md`](HANDOVER.md) for the fresh-session prompt.
 Experimental/refuted artifacts stay backed up in [`patches/`](patches/README.md).
 
@@ -398,6 +399,42 @@ Session 3 (2026-12-29, r692 tree `e0e7ee1df`, experimental; full record
 * Validation: `check-shlib-symbols.sh` 16/16 both boxes, GPU journals clean, both boxes restored to clean
   r692 and rebuilt.  Nothing folded/committed/pushed; no block/env/TODO created.
 
+### S8 — I3 residual: routed-expert Q4_K / Q5_K / Q6_K exact INT8-WMMA on gfx11 (experimental, not folded)
+
+Session 4 (2026-12-29, r692 tree `e0e7ee1df`, experimental; record
+[`results/r692-routed-kquant-gfx11.md`](results/r692-routed-kquant-gfx11.md); patch
+[`../patches/2026-12-29-routed-kquant-gfx11.diff`](patches/2026-12-29-routed-kquant-gfx11.diff), sha256
+`44974976…`):
+
+* **Port:** the gfx11 routed-exact INT8-WMMA harness (`mmb_routed_exact_gemm_kernel` /
+  `mmb_routed_exact_glu_kernel`) gains `Q4_K` (WTYPE 9), `Q5_K` (10) and `Q6_K` (11), matching the existing
+  gfx11 dense `mmb_kquant_exact_gemm_kernel` arithmetic — DS4 `half2(d, sum)` activation for Q4_K/Q5_K
+  (weight half2 `d*sc, -dmin*m`, bias correction), D4 float `d` activation with per-16 int8 scales for Q6_K —
+  with the routed descriptors/bounds, expert arena slots and big `BM=128/BN=128` + small `BM=64/BN=32` tiles.
+  Activation comes from `mmb_kquant_i8_activation<true/false>` (hoisted before plain pool temporaries, same
+  pool-LIFO rule as the IQ/Q2_0 routed patch); `mmb_supported_mmid`/`routed_weight_ok`/`supported_glu` admit the
+  three types with `K % 256 == 0` and 16-byte/2-byte alignment checks; shared scale arrays are
+  `WTYPE >= 9`-sized/zeroed so IQ/MXFP4 instantiations keep their previous footprint.  Census extended:
+  `MMB_ROUTED_EXACT_CENSUS ... q4k=(...) q5k=(...) q6k=(...)`.  No new env: existing `GGML_CUDA_MMB_ROUTED=0`
+  and `GGML_CUDA_MMB_TYPES=<csv>` are the kill switches (the timing off-arm excluded q4_k/q5_k/q6_k from the
+  type mask).
+* **Coverage:** Qwen4 UD-Q4_K_S (gate/up Q4_K x32, down Q5_K x41, IQ4_XS x8), UD-Q4_K_M (Q4_K/Q5_K gate/up,
+  Q5_K/Q6_K down, IQ4_XS x8), UD-Q4_K_XL (Q4_K/Q5_K gate/up, Q5_K/Q6_K down).  Q4_K_S and Q4_K_M measured;
+  Q4_K_XL shares the same kernel types (not separately timed).
+* **Oracles (both boxes):** `MUL_MAT_ID` with `GGML_CUDA_MMB_MIN_T=1` q4_K **181/181**, q5_K **24/24**, q6_K
+  **24/24**; `MUL_MAT_FUSION -p type=q4_K` **170/170** (routed q4k GLU fires); a temporary routed Q6_K/Q5_K
+  fusion case also passed (22/22, 21/21) and was reverted from the test source.  Greedy text identical on/off
+  (Qwen4 Q4_K_S fingon `106 chars sha=03b1af935ca0`, Q4_K_M fingon `94 chars sha=6eb2f35ba14d` / halo
+  `96 chars sha=711e2772efd3`); shared anchors unchanged (Qwen4 GSQ `01bd36d716b0`/`705847fd24a5`, Flash-Next
+  `7a8734a9f1a6`).  Prefill KLD exact vs `ROUTED=0`: Q4_K_S fingon `-0.000010/100.000 %`, Q4_K_M fingon
+  `-0.000000/99.993 %`, Q4_K_M halo `0.000000/99.995 %` (all PASS, GPU faults clean).  Censuses: Q4_K_S fingon
+  `q4k=(glu 62/62) q5k=(gemm 78/78)`; Q4_K_M both boxes `q4k=(glu 48/48) q5k=(gemm 64/64,glu 14/14)
+  q6k=(gemm 14/14) iq4xs=(glu 16/16)`.
+* **Timing (3 interleaved rounds, `-r 1`, warmup discarded):** fingon Q4_K_S pp512/2048/4096 **+0.8..+2.4 %**,
+  tg128 flat; halo Q4_K_M pp512 **+0.9..+2.8 %**, pp2048 **+0.5..+0.6 %**, pp4096 **neutral/−1 %** (stock
+  routed-compact MMQ is already strong there); `llama-batched-bench` Q4_K_S S_PP **+0.5..+3.5 %**, S_TG
+  unchanged.  `check-shlib-symbols.sh` 16/16 both boxes; both boxes restored to clean r692 and rebuilt.
+
 ## Backlog (full register in [`ITEMS.md`](ITEMS.md))
 
 | id | item | models | status |
@@ -405,7 +442,7 @@ Session 3 (2026-12-29, r692 tree `e0e7ee1df`, experimental; full record
 | `I0` | baseline/census harness for the model packs on both RDNA3 boxes | all | seed baselines done for Qwen4, NemoChonk (2 packs), Glimmer; Flash-Next on halo only (gfx1100 arm owed) |
 | `I1` | **QSA3 default ON for RDNA3_0** (`fattn-qsa3.cu:801`) | Qwen4 all quants, Flash-Next (GQA-12) | **SHIPPED in `v20-96585a55b-r692` (block `0012`)**; gates/op-matrix/multiseq PASS; residual: 2-device gfx1100 d64K + gfx1100 Flash-Next arms owed |
 | `I2` | Qwen4/Flash-Next QSA/indexer parity: decode crossover, fused-indexer policy, Q8_0-key WMMA4 (Qwen4 flat; Flash-Next/NemoChonk owed), `indexer_relu_sum` fusion (`indexer-score.cu:884`, RDNA3_5 only) | Qwen4, Flash-Next | open (Q8 pilot refuted on Qwen4) |
-| `I3` | **exact routed-expert INT8-WMMA IQ / Q2_0 / k-quant kernels for gfx11** (`mmq-moe-kq-f16.cu`, `mmq-moe-kq.cu`) | all MoE packs (Flash-Next Q2_0/IQ*, Qwen4 GSQ/Q4_K_XL, NemoChonk GSQ) | **IQ/Q2_0 family SHIPPED in `v20-96585a55b-r692` (block `0016`, S5)**; **remaining: routed `Q4_K`/`Q5_K`/`Q6_K` on gfx11 (Qwen4 UD-Q4_K_S/M/XL), `IQ1_M`, gfx1100 Flash-Next arm** |
+| `I3` | **exact routed-expert INT8-WMMA IQ / Q2_0 / k-quant kernels for gfx11** (`mmq-moe-kq-f16.cu`, `mmq-moe-kq.cu`) | all MoE packs (Flash-Next Q2_0/IQ*, Qwen4 GSQ/Q4_K_XL, NemoChonk GSQ) | **IQ/Q2_0 family SHIPPED in `v20-96585a55b-r692` (block `0016`, S5)**; **routed `Q4_K`/`Q5_K`/`Q6_K` ported experimentally in S8 (op matrix fusion + KLD exact both boxes; fingon +0.8..2.4 % prefill, halo pp512 +0.9..2.8 % / pp4096 neutral/−1 %; not folded); remaining: fold decision + gfx1151 big-tile tuning, `IQ1_M`, gfx1100 Flash-Next arm** |
 | `I4` | NemoChonk/Qwen4/Flash-Next RDNA4-only exact fusions → RDNA3 (GDN front/tail/conv+front/store, FFN-act q8_1/xsplit/up-act, HC read/write norm, mmvq decode folds, router+shexp co-launch, MMB MXFP4 tail tiling) | both families + Flash-Next (BF16 HC) | **NemoChonk: session 1 (GDN front/tail/conv+front, HC read-norm/tiny-K) + session 2 (S6b) ported/validated on gfx1100 AND gfx1151 — norm narrow, gfx1151 GDN gate/beta+rows, mmvq folds, qkv direct (Q8_K_XL + BF16 dense opt-in), router+topk bias fold, FFN-act Q8_1/xsplit; text identical, KLD `0.000000/100.000 %` each (qkv `-0.000010`, narrow `-0.000009`), gfx1151 tg1024 +0.15..1.1 % per group, qkv pp512 +1.6..2.1 %; not folded.  Records: `results/r692-nemochonk-i4-fusions-*.md` + `results/r692-nemochonk-i4-session2-*.md`.  Residuals/reach: HC write fold only on F32-mix packs (MXFP4 BF16 mix); GDN direct-store refuted; shexp-down co-launch graph-order gap; MMB MXFP4 tail/compact/up-act dead/not justified; cat2 mixed/mmid mark unreached; qkvz Q6_K unreached; up-act epilogue dead on all arches** |
 | `I5` | NemoChonk sparse attention + indexer RDNA4 gates (direct sparse prefill, head-256 sparse WMMA, Q8_0 sparse tile decode, derived kq mask + dense-parts indexer, Q8 indexer WMMA) | NemoChonk + shared indexer paths | inventory done |
 | `I6` | MoE plumbing on gfx1100/gfx1151: routed-compact MMQ (`mmq.cuh:967`), 512-expert id helper (`mmid.cu:489`), 512-expert/BF16-router topk-moe verify (`topk-moe.cu:307`), router+shexp co-launch (`try-fuse.cu:6578`) | NemoChonk, Flash-Next, Qwen4 routed | open; Flash-Next BF16 router exposes a gfx1151 gap too |

@@ -96,11 +96,24 @@ the plain pool temporaries).  Patch `patches/2026-12-29-routed-exact-iq-gfx11.di
 +1.6..+3.9 % / S_TG unchanged; `check-shlib-symbols.sh` clean; no GPU faults.  Performance: Qwen4 GSQ prefill
 pp512 +3.3..+4.8 %, pp4096 +2.7..+4.3 %, pp16384 +3.5 %, pp32768 +3.2..+3.6 %, tg128 flat; Flash-Next
 pp4096 **+15.4..+16.3 %**; NemoChonk GSQ fingon (host-expert) pp512 flat (I/O-bound, not a kernel verdict).
-**Remaining I3 work:** routed `Q4_K`/`Q5_K`/`Q6_K` for gfx11 (Qwen4 UD-Q4_K_S/M/XL — 22 GiB Q4_K_S fits
-fingon) needs a routed version of the gfx11 dense `mmb_kquant_exact_gemm_kernel` (DS4 activation half2(d,sum)
-for Q4_K/Q5_K, D4 + per-16 scales for Q6_K) with descriptors/bounds + GLU; `IQ1_M` still uncovered on both
-arches (RDNA4 doesn't cover it either); gfx1100 Flash-Next arm still owed.  The shipped IQ/Q2_0 arm is documented in `DIAGNOSTIC.md` §10.12 /
-`ENVIRONMENT.md` §10.11 with numeric rows `r692-routed-iq-gfx11` and `r692-routed-q20-rdna35`.
+**Progress 2026-12-29 session 4 — routed k-quants EXPERIMENTAL, not folded:** the same gfx11 routed harness
+now serves `Q4_K` (WTYPE 9), `Q5_K` (10) and `Q6_K` (11) in both `mmb_routed_exact_gemm_kernel` and
+`mmb_routed_exact_glu_kernel`, matching the dense gfx11 `mmb_kquant_exact_gemm_kernel` arithmetic (DS4
+`half2(d,sum)` activation for Q4_K/Q5_K, D4 float `d` + per-16 scales for Q6_K), with the routed activation
+quantiser switch and existing descriptor/bounds/GLU paths.  No new env: `GGML_CUDA_MMB_ROUTED=0` disables the
+routed path and `GGML_CUDA_MMB_TYPES=<csv>` excludes types for A/B.  Patch
+`patches/2026-12-29-routed-kquant-gfx11.diff` (sha256 `44974976…`); record
+`results/r692-routed-kquant-gfx11.md`; README §S8.  Validated on gfx1100 + gfx1151: op matrix q4_K 181/181,
+q5_K 24/24, q6_K 24/24, fusion q4_K 170/170 both boxes; Qwen4 Q4_K_S/M greedy text identical on/off
+(`03b1af935ca0` / `6eb2f35ba14d` fingon; `711e2772efd3` halo); prefill KLD exact vs stock `-0.000010/100.000 %`
+(Q4_K_S), `-0.000000/99.993 %` (Q4_K_M fingon), `0.000000/99.995 %` (Q4_K_M halo); census q4k/q5k/q6k
+firing; fingon Q4_K_S prefill +0.8..+2.4 %, tg128 flat; halo Q4_K_M pp512 +0.9..+2.8 %, pp2048 +0.5..+0.6 %,
+pp4096 neutral/−1 %; batched S_PP +0.5..+3.5 %; shlib + GPU faults clean.
+**Remaining I3 work:** routed `Q4_K`/`Q5_K`/`Q6_K` is ported experimentally (session 4) and needs a
+maintainer fold decision plus a gfx1151 big-tile look (pp4096 neutral/−1 % vs stock routed-compact MMQ);
+`IQ1_M` still uncovered on both arches (RDNA4 doesn't cover it either); gfx1100 Flash-Next arm still owed.
+The shipped IQ/Q2_0 arm is documented in `DIAGNOSTIC.md` §10.12 / `ENVIRONMENT.md` §10.11 with numeric rows
+`r692-routed-iq-gfx11` and `r692-routed-q20-rdna35`.
 
 * **What RDNA4 has:** `mmq-moe-kq-f16.cu` (4,600+ lines) carries exact-integer Q8_1 x weight INT8-WMMA
   routed-expert kernels for:
@@ -118,11 +131,11 @@ arches (RDNA4 doesn't cover it either); gfx1100 Flash-Next arm still owed.  The 
 
   | pack | routed `ffn_{gate,up,down}_exps` types | RDNA4 exact | RDNA3 exact (MMB) |
   |---|---|---|---|
-  | Qwen4 35B-A3B GSQ-RCO-IQ3_S | gate/up: IQ3_S x27, IQ3_XXS x7, IQ2_XXS/IQ2_XS/IQ2_S/IQ1_M x6, Q4_K x1; down: IQ3_S x37, IQ3_XXS x2, IQ2_S x1, Q4_K x1 | IQ3_S/IQ3_XXS/IQ2_S covered (IQ2_XXS/IQ2_XS/IQ1_M not) | **none** of these |
-  | Qwen4 35B-A3B UD-Q4_K_XL | routed all Q4_K/Q5_K | all covered (`mkqk`) | none (routed MMB has no k-quant) |
-  | NemoChonk GSQ-RCO-IQ3_S | up: IQ3_S x21, IQ3_XXS x6, IQ2_XXS x1; down: IQ3_XXS x18, IQ3_S x4, IQ2_S x6 | IQ3_S/IQ3_XXS/IQ2_S covered | none of these |
+  | Qwen4 35B-A3B GSQ-RCO-IQ3_S | gate/up: IQ3_S x27, IQ3_XXS x7, IQ2_XXS/IQ2_XS/IQ2_S/IQ1_M x6, Q4_K x1; down: IQ3_S x37, IQ3_XXS x2, IQ2_S x1, Q4_K x1 | IQ3_S/IQ3_XXS/IQ2_S covered (IQ2_XXS/IQ2_XS/IQ1_M not) | IQ3_S/IQ3_XXS/IQ2_S/IQ2_XS/IQ2_XXS (r692) + Q4_K (experimental S8; file header has it, pp512 census 0 on this shape) |
+  | Qwen4 35B-A3B UD-Q4_K_S / M / XL | S: gate/up Q4_K x32 + IQ4_XS x8 + Q5_K x1, down Q5_K x41; M: gate/up Q4_K x24 + Q5_K x9 + IQ4_XS x8, down Q5_K x33 + Q6_K x8; XL: gate/up Q4_K x24 + Q5_K x17, down Q5_K x17 + Q6_K x24 | all covered (`mkqk`) | **Q4_K/Q5_K/Q6_K covered experimentally (WTYPE 9..11, S8); IQ4_XS already exact** |
+  | NemoChonk GSQ-RCO-IQ3_S | up: IQ3_S x21, IQ3_XXS x6, IQ2_XXS x1; down: IQ3_XXS x18, IQ3_S x4, IQ2_S x6 | IQ3_S/IQ3_XXS/IQ2_S covered | all routed tensors covered (IQ/Q2_0 shipped in r692) |
   | NemoChonk MXFP4 | up/down MXFP4 x28 each | RDNA4 grouped nmx path (own tail tiling) | MXFP4 covered (`exact_gfx11`), no tail tiling |
-  | Qwen3.8 Flash-Next GSQ-IQ3_XXS | gate/up: IQ2_XS x10, IQ2_XXS x9, IQ3_S x13, IQ2_S x10, IQ3_XXS x6; down: IQ4_NL x18, Q2_0 x30 | IQ2_S/IQ3_S/IQ3_XXS/IQ4_NL/Q2_0 covered (IQ2_XS/IQ2_XXS not) | only IQ4_NL x18 down covered |
+  | Qwen3.8 Flash-Next GSQ-IQ3_XXS | gate/up: IQ2_XS x10, IQ2_XXS x9, IQ3_S x13, IQ2_S x10, IQ3_XXS x6; down: IQ4_NL x18, Q2_0 x30 | IQ2_S/IQ3_S/IQ3_XXS/IQ4_NL/Q2_0 covered (IQ2_XS/IQ2_XXS not) | all routed tensors covered (IQ/Q2_0 shipped in r692, all 48 gate/up + Q2_0/IQ4_NL down) |
 
 * **Port shape:** `mmb.cu:60-120` already carries the portable WMMA dispatch + fragment shims for gfx11 vs gfx12
   (`__builtin_amdgcn_wmma_*_w32` on RDNA3, `..._gfx12` on RDNA4; 16-byte `v4i` vs 8-byte `v2i` INT8 fragments).

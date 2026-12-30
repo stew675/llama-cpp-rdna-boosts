@@ -19,11 +19,13 @@ NemoChonk Nano-95B-A7B Preview (MXFP4, GSQ-RCO-IQ3_S), Qwen4 35B-A3B GSQ-RCO-IQ3
   optional).  Work continues on local branch **`rdna4-to-rdna3`**.
 * **`~/llama.cpp` is restored to clean r692 `e0e7ee1df` and rebuilt (`build-rocm`) on BOTH `fingon` and
   `halo`** after the last session's scratch experiments.
-* **The delivery repo has UNCOMMITTED session-3 work in its working tree** — check `git status` first and do
-  not lose it.  Modified: `HIGH-SPEED.md`, `scripts/README.md`, `scripts/gate-rdna-verify-step.sh`, and
+* **The delivery repo working tree was committed as `562ab0ec` ("Add changes") during session 4** (session-3
+  work plus early session-4 logs); check `git status` first and do not lose the session-4 additions: they are
+  currently uncommitted/untracked — the routed-kquant patch `wip/rdna4-to-rdna3/patches/2026-12-29-routed-kquant-gfx11.diff`,
+  its result logs/record under `wip/rdna4-to-rdna3/results/`, and the matching updates to
   `wip/rdna4-to-rdna3/{README,ITEMS,HANDOVER}.md`, `wip/CAMPAIGNS.md`, `wip/rdna4-to-rdna3/patches/README.md`,
-  `wip/rdna4-to-rdna3/results/README.md`; untracked: the new campaign patches and result logs/record under
-  `wip/rdna4-to-rdna3/`.  Nothing is folded into delivery `patches/`, `release.json`, `WORKLOG.md` or `TODO.md`.
+  `wip/rdna4-to-rdna3/results/README.md`.  Nothing is folded into delivery `patches/`, `release.json`,
+  `WORKLOG.md` or `TODO.md`; no push was made.
 * **Do NOT commit/push/tag/fork-refresh/trigger containers without explicit maintainer permission for new
   work**, and check whether another campaign/session owns the next revision.  Do not touch delivery
   `patches/`, `release.json`, `WORKLOG.md`, block structure, or `TODO.md` without explicit approval.  Never push
@@ -69,16 +71,26 @@ NemoChonk Nano-95B-A7B Preview (MXFP4, GSQ-RCO-IQ3_S), Qwen4 35B-A3B GSQ-RCO-IQ3
       fires the path); Q4KW breadth (`Q5_K`/`Q6_K`/`Q8_0`/`IQ4_NL`, routed/MoE Q4_K); RDNA4 decode-parity
       re-measure.  gfx1151 `MMQ_FEW_MULTI` census fires, text identical, op matrix 229/229, pp16 flat/noise;
       gfx1151 `MMQ_FEW` Q4_K `2xint2` loader gap remains (mirrored gfx11 fragment layout).
+  * **I3 residual — routed k-quants on gfx11 (session 4, experimental, not folded):**
+    `patches/2026-12-29-routed-kquant-gfx11.diff` (sha256 `44974976…`) extends the gfx11 routed-exact harness
+    with `Q4_K`/`Q5_K`/`Q6_K` (`WTYPE 9..11`) in both gemm and fused GLU, matching the dense gfx11 k-quant
+    arithmetic (DS4 for Q4_K/Q5_K, D4 + per-16 scales for Q6_K); no new env (existing `GGML_CUDA_MMB_ROUTED=0`
+    / `GGML_CUDA_MMB_TYPES` kill switches); census `q4k/q5k/q6k` fields.  Op matrix both boxes q4_K 181/181,
+    q5_K 24/24, q6_K 24/24, fusion q4_K 170/170; Qwen4 Q4_K_S/M text identical on/off (`03b1af935ca0` /
+    `6eb2f35ba14d` fingon, `711e2772efd3` halo); prefill KLD exact vs stock `-0.000010/100.000 %`,
+    `-0.000000/99.993 %`, `0.000000/99.995 %`; fingon Q4_K_S prefill +0.8..+2.4 % / tg128 flat; halo Q4_K_M
+    pp512 +0.9..+2.8 %, pp2048 +0.5..+0.6 %, pp4096 neutral/−1 %; batched S_PP +0.5..+3.5 %; shlib + GPU
+    faults clean.  Record `results/r692-routed-kquant-gfx11.md`, README §S8.
   * Validation on both boxes: `check-shlib-symbols.sh` 16/16, GPU journals clean; both boxes restored to
     clean r692 and rebuilt.  New campaign patches verified to apply cleanly to clean r692 individually and in
     sequence.
 
 ## Next queued work (details/file/line refs/models/oracles in `ITEMS.md`)
 
-1. **I3 residual — routed k-quants on gfx11:** exact INT8-WMMA `Q4_K`/`Q5_K`/`Q6_K` routed experts (Qwen4
-   UD-Q4_K_S/M/XL; 22 GiB Q4_K_S fits `fingon`) as a routed version of the gfx11 dense
-   `mmb_kquant_exact_gemm_kernel` (DS4 activation `half2(d,sum)` for Q4_K/Q5_K, D4 + per-16 scales for Q6_K)
-   with descriptors/bounds + GLU; `IQ1_M` if wanted; gfx1100 Flash-Next arm still owed.
+1. **I3 residual — routed k-quants on gfx11:** `Q4_K`/`Q5_K`/`Q6_K` are ported experimentally (session 4,
+   §S8; `patches/2026-12-29-routed-kquant-gfx11.diff`), validated exact on both boxes with fingon +0.8..2.4 %
+   prefill and halo pp4096 neutral/−1 % (gfx1151 big-tile tuning still owed).  Needs a maintainer fold
+   decision before promotion; `IQ1_M` remains stock MMQ and the gfx1100 Flash-Next arm is still owed.
 2. **I5 — NemoChonk sparse attention/indexer RDNA4 gates:** direct sparse prefill, head-256 sparse WMMA,
    Q8_0 sparse tile decode, derived kq mask + dense-parts indexer, Q8 indexer WMMA.
 3. **I6 — MoE plumbing on gfx1100/gfx1151:** routed-compact MMQ, `mm_ids_helper_512_10` (gfx1100 lacks it),
