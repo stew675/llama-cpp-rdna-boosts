@@ -258,7 +258,7 @@ TFLOPS up (`m=17408,k=5120`) / down (`m=5120,k=17408`):
 | IQ4_NL | 63.7 / 55.3 | 73.4 / 63.3 | 99.6 / 99.1 | pure IQ4_NL model: 257 IQ4_NL + 8 Q4_0; UD-M 7; UD-XL 6 | refuted (stock exact MMB i8 ~99 TF >= family max ~95/90) |
 | Q3_K | 43.5 / 38.8 | 50.7 / 44.6 | 68.4 / 66.8 | UD-M 7 partial tensors, UD-XL 3; no pure local Q3_K model | dropped (only type with headroom, but partial coverage/no pure model; not worth carrying now) |
 | IQ3_S | 54.4 / 47.7 | 65.1 / 56.1 | 89.1 / 86.6 | Swift GSQ-RCO-IQ3_S 144; IQ3_S model; UD-M 4; UD-XL 1 | refuted (stock exact MMB i8 89.1/86.6, near family max) |
-| Q4_0 | 64.8 /56.3 | 74.9 / 64.6 | 98.2 / 95.1 | IQ4_NL model 8; local Q5_0 model packs | refuted (stock ~95-98 TF) |
+| Q4_0 | 64.8 / 56.3 | 74.9 / 64.6 | 98.2 / 95.1 | IQ4_NL model 8 (blk.64 block); no pure 27B Q4_0 model | refuted (stock ~95-98 TF) |
 | Q5_0 | 57.0 / 49.0 | 68.0 / 57.2 | 93.6 / 93.5 | NemoChonk Nano-95B Q5_0 (MoE; not 27B dense) | refuted (stock exact MMB i8 ~93.5 TF) |
 
 No loader was added for any remaining type; the header comment records the screening and why.  Item 2 is closed.
