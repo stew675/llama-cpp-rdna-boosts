@@ -1,4 +1,4 @@
-From 8e5ee325115a563ea973cc522f49388be2f243d2 Mon Sep 17 00:00:00 2001
+From 025227b3da66a0fa6bd1e78b3ddfcc879a24d486 Mon Sep 17 00:00:00 2001
 From: stew675 <stew675@users.noreply.github.com>
 Date: Tue, 15 Dec 2026 09:03:03 -0600
 Subject: [PATCH 19/20] rdna-boosts: block 0019: two-lane prefill for a
@@ -91,7 +91,7 @@ kill-switch arms); no new env var, option or #define.
  common/common.h                    |   13 +
  ggml/include/ggml-backend.h        |   46 +
  ggml/src/ggml-backend-impl.h       |   13 +
- ggml/src/ggml-backend-meta.cpp     |    3 +
+ ggml/src/ggml-backend-meta.cpp     |   10 +-
  ggml/src/ggml-backend.cpp          | 2112 +++++++++++++++++++++++++++-
  ggml/src/ggml-cpu/ggml-cpu.cpp     |    7 +
  ggml/src/ggml-cuda/ggml-cuda.cu    |  195 ++-
@@ -109,7 +109,7 @@ kill-switch arms); no new env var, option or #define.
  tools/server/README.md             |   13 +-
  tools/server/server-context.cpp    |  106 +-
  tools/server/server-slot-sched.cpp |    1 +
- 23 files changed, 2734 insertions(+), 83 deletions(-)
+ 23 files changed, 2740 insertions(+), 84 deletions(-)
 
 diff --git a/common/arg.cpp b/common/arg.cpp
 index 731ecdad2..6a30c3cfe 100644
@@ -323,7 +323,7 @@ index 2013b17c6..36540b5a5 100644
  
  
 diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
-index cb1f8f133..dace93d73 100644
+index cb1f8f133..ec6c8611d 100644
 --- a/ggml/src/ggml-backend-meta.cpp
 +++ b/ggml/src/ggml-backend-meta.cpp
 @@ -415,6 +415,9 @@ static const ggml_backend_device_i ggml_backend_meta_device_iface = {
@@ -336,6 +336,20 @@ index cb1f8f133..dace93d73 100644
  };
  
  bool ggml_backend_dev_is_meta(ggml_backend_dev_t dev) {
+@@ -2858,7 +2861,12 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
+ static enum ggml_status ggml_backend_meta_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor) {
+     GGML_ASSERT(ggml_backend_buffer_is_meta(buffer));
+     ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) buffer->context;
+-    buf_ctx->stc_compute_index[g_meta_view_slot] = buf_ctx->stc_compute_index_next[g_meta_view_slot];
++    // A scratch view belongs to no graph: rotating the pair here would drop the registration of the graph that is
++    // still live, and a reused graph (or one rebuilt from its views when its uid is renewed) would then look its
++    // nodes up in the empty container and hit GGML_ASSERT(bcj.nodes[i]) below.
++    if (!g_meta_scratch_views) {
++        buf_ctx->stc_compute_index[g_meta_view_slot] = buf_ctx->stc_compute_index_next[g_meta_view_slot];
++    }
+     return ggml_backend_meta_buffer_init_tensor_impl(buf_ctx->get_simple_tensor_container(tensor), tensor);
+ }
+ 
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
 index bd89f439d..d39420477 100644
 --- a/ggml/src/ggml-backend.cpp

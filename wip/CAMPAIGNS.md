@@ -1,3 +1,15 @@
+> **ARCHIVED (2026-12-30, r699): PR #692 `park-views-r695` landed in blocks `0016` + `0019`** --
+> contributor PR #692 (`@briansp2020` `register`) was merged into `main` for the formal merged-PR
+> acknowledgement, then folded into existing blocks: `ggml_backend_meta_buffer_init_tensor()` no longer rotates
+> the `stc_compute_index` pair for scratch views (`g_meta_scratch_views`), so a KV park/compaction move does not
+> drop a live graph's container and a reused graph whose split uid is renewed no longer aborts at
+> `GGML_ASSERT(bcj.nodes[i])` under `-sm tensor` with host experts; `tests/test-backend-meta-plan.cpp` gains the
+> deterministic CPU-only `scratch-view-keeps-graph-views` case (pre-fix asserts line 4806, fixed 33/33).  Release
+> `v20-96585a55b-r699` prepared (tree `cdcbf074a23b512195f097a2cd8611a6aee6c538`, derived tip `23e5d2065`); no
+> block added/renumbered, no new env/option/define, no stub.  Submission archived at
+> `archive/work/pr-692-park-views-r695/RESOLUTION.md`; record `WORKLOG.md` 261230.006, `INVARIANTS.md` r699,
+> `patches/README.md` 261230.006, `benchmarks/2026-12-30-pr692-park-views-meta.md`.
+
 > **ARCHIVED (2026-12-30, r698): PR #689 two-fixes landed in blocks `0006` + `0016` + `0019`** --
 > contributor PR #689 (`@briansp2020` `register`) was merged into `main` for the formal merged-PR
 > acknowledgement, then folded into existing blocks: the few-row WMMA Q8_1 cache key now carries the DS layout

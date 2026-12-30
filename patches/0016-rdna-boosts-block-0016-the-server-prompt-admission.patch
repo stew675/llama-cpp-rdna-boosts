@@ -1,4 +1,4 @@
-From 172374c9731aecbfd92da17649bc58220521ad76 Mon Sep 17 00:00:00 2001
+From ce912f5caa9ec9cf17141c0f013d9c6682668797 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:55 -0600
 Subject: [PATCH 16/20] rdna-boosts: block 0016: the server: prompt admission,
@@ -318,7 +318,7 @@ again; an older conversation is evicted instead.  `tools/server/tests/unit/test_
  src/llama-memory-recurrent.cpp                |    2 +
  src/llama-memory.h                            |    2 +
  src/models/qwen4exp.cpp                       |  104 +-
- tests/test-backend-meta-plan.cpp              |  708 ++
+ tests/test-backend-meta-plan.cpp              |  772 ++
  tests/test-backend-ops/attention.cpp          |   34 +-
  tests/test-recurrent-state-depth.cpp          |  330 +
  tests/test-server-component.cpp               |  204 +
@@ -332,7 +332,7 @@ again; an older conversation is evicted instead.  `tools/server/tests/unit/test_
  tools/server/server-slot-sched.h              |   61 +
  tools/server/server-task.h                    |    9 +-
  .../tests/unit/test_kv_keep_only_active.py    |  131 +-
- 63 files changed, 17969 insertions(+), 1292 deletions(-)
+ 63 files changed, 18033 insertions(+), 1292 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/allreduce-module.h
  create mode 100644 ggml/src/ggml-cuda/allreduce-q8.cuh
  create mode 100644 ggml/src/ggml-cuda/dflash-conv.cu
@@ -23144,7 +23144,7 @@ index 1577e5da2..905584fc9 100644
      return conv_input;
  }
 diff --git a/tests/test-backend-meta-plan.cpp b/tests/test-backend-meta-plan.cpp
-index 9bb47aa74..4c503f07e 100644
+index 9bb47aa74..484aae04e 100644
 --- a/tests/test-backend-meta-plan.cpp
 +++ b/tests/test-backend-meta-plan.cpp
 @@ -1,6 +1,7 @@
@@ -23348,7 +23348,7 @@ index 9bb47aa74..4c503f07e 100644
      ggml_backend_load_all();
  
      std::vector<case_result> results;
-@@ -459,6 +625,548 @@ int main(int argc, char ** argv) {
+@@ -459,6 +625,612 @@ int main(int argc, char ** argv) {
      }
  
      // ---- Collective / split-boundary tests (PR #546 + F-03 + node-0 ALL_GATHER) ----
@@ -23891,6 +23891,70 @@ index 9bb47aa74..4c503f07e 100644
 +        buf_w.reset();
 +        ggml_free(ctx_g);
 +        ggml_free(ctx_w);
++        ggml_backend_free(meta);
++    }
++
++    // 7. Scratch views created between graph evals (KV parking, issue #232) must not rotate the
++    //    per-generation compute container: the next compute of the SAME graph (a renewed graph uid, or
++    //    a graph that is rebuilt from its views on every compute) must still find its nodes' simple
++    //    tensors.  Regression for PR #692: a scratch view's init_tensor advanced stc_compute_index,
++    //    so a reused graph resolved its nodes in the wrong container and aborted at
++    //    GGML_ASSERT(bcj.nodes[i]).
++    {
++        case_result r;
++        r.name = "scratch-view-keeps-graph-views";
++        ggml_backend_t meta = make_meta_2cpu();
++        ggml_init_params p = { 16 * 1024 * 1024, nullptr, true };
++        ggml_context * ctx_in  = ggml_init(p);
++        ggml_context * ctx_g   = ggml_init(p);
++        ggml_context * ctx_tmp = ggml_init(p);
++        ggml_tensor * X = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, 8, 4); ggml_set_name(X, "sv_X");
++        ggml_tensor * B = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, 8, 4); ggml_set_name(B, "sv_B");
++        ggml_tensor * Y = ggml_add(ctx_g, X, B);                           ggml_set_name(Y, "sv_Y");
++        ggml_cgraph * gf = ggml_new_graph(ctx_g);
++        ggml_build_forward_expand(gf, Y);
++
++        ggml_backend_buffer_ptr buf_in(ggml_backend_alloc_ctx_tensors(ctx_in, meta));
++        ggml_backend_buffer_ptr buf_g(alloc_compute_ctx(ctx_g, meta));
++        bool ok = buf_in != nullptr && buf_g != nullptr;
++        if (ok) {
++            std::vector<float> hX(32), hB(32);
++            for (int i = 0; i < 32; i++) { hX[i] = (float) i; hB[i] = 0.5f * (float) i; }
++            ggml_backend_tensor_set(X, hX.data(), 0, ggml_nbytes(X));
++            ggml_backend_tensor_set(B, hB.data(), 0, ggml_nbytes(B));
++            ok = ggml_backend_graph_compute(meta, gf) == GGML_STATUS_SUCCESS;
++        }
++        if (ok) {
++            // an external scratch view of a tensor in the graph's compute buffer (what park_move creates)
++            ggml_tensor * v = ggml_view_2d(ctx_tmp, Y, Y->ne[0], 1, Y->nb[1], 0);
++            ggml_backend_meta_set_scratch_views(true);
++            ok = ggml_backend_view_init(v) == GGML_STATUS_SUCCESS;
++            ggml_backend_meta_reset_scratch_views(Y->buffer);
++            ggml_backend_meta_set_scratch_views(false);
++        }
++        if (ok) {
++            // the same graph computed again (uid renewed by the scheduler, or uid 0): must resolve its
++            // views in the container they were registered in
++            ok = ggml_backend_graph_compute(meta, gf) == GGML_STATUS_SUCCESS;
++        }
++        if (ok) {
++            std::vector<float> got(32);
++            ggml_backend_tensor_get(Y, got.data(), 0, ggml_nbytes(Y));
++            for (int i = 0; i < 32; i++) {
++                if (std::fabs(got[i] - 1.5f * (float) i) > 1e-4f) {
++                    ok = false;
++                    break;
++                }
++            }
++        }
++        r.ok = ok;
++        printf("  %-32s  %s\n", r.name.c_str(), r.ok ? "PASS" : "FAIL");
++        results.push_back(r);
++        buf_g.reset();
++        buf_in.reset();
++        ggml_free(ctx_tmp);
++        ggml_free(ctx_g);
++        ggml_free(ctx_in);
 +        ggml_backend_free(meta);
 +    }
 +

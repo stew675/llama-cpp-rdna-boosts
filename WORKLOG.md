@@ -15,6 +15,59 @@ index below.  That is the whole roll-over: one move, one row.
 
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
+## 261230.006 (r699) -- PR #692 integrated: Meta scratch views do NOT rotate the compute containers; folded into blocks `0019` + `0016`; release `v20-96585a55b-r699` prepared
+
+**Integration only (no new block, no renumber, no new env/option/define/TODO).**  Fetched PR #692
+(`briansp2020/wip/park-views-r695`), assessed it against r698, merged the PR into `main` (`d46b21ba`, formal
+merged-PR acknowledgement), moved `wip/park-views-r695/` whole to `archive/work/pr-692-park-views-r695/` with a
+`RESOLUTION.md`, and folded the source changes with `scripts/fold-into-blocks.py --fix-whitespace` onto the
+official r698 chain (`base` `96585a55b`, old official tip `8e5ee3251`, new official tree
+`d892de266764e9d8639800ba2481df82cf037176`), then replayed `0300` unchanged on top to reach tree
+`cdcbf074a23b512195f097a2cd8611a6aee6c538` (derived tip `23e5d2065`): block `0016`
+`tests/test-backend-meta-plan.cpp` (new `scratch-view-keeps-graph-views` regression case), block `0019`
+`ggml/src/ggml-backend-meta.cpp` (skip the `stc_compute_index` rotation when `g_meta_scratch_views` is set).
+No block added/renumbered/retired; patches regenerated with `make-patches.sh`; `release.json` derived
+`v20-96585a55b-r699` (20 official + `0300` = 21 default, 0 optional).
+
+**What the PR fixes.**  After a graph compute the Meta buffer's rotating pair reads `index=0, next=1`; a new
+graph build rotates `index=next` in `ggml_backend_meta_buffer_init_tensor()` and registers its views in the new
+container.  A scratch view created between evals (the KV parking/compaction container of issue #232) is tied to
+no graph, yet `init_tensor` still advanced `index` to `next -- losing the live graph's container.  When the next
+compute's split uid is renewed (the host-expert identity answer flips on an eviction/stand-down while a graph is
+reused), `ggml_backend_meta_graph_compute` resets that same container and resolves its nodes in the empty one,
+hitting `ggml/src/ggml-backend-meta.cpp:4806: GGML_ASSERT(bcj.nodes[i])`.  The contributor's Flash-Next
+UD-IQ4_XS 2x R9700 server arm (`-sm tensor --n-cpu-moe 48 --host-experts pool -c 262144 -b/-ub 4096` q8_0 KV
+4 unified slots) measured 1/2 abort on r695 vs 0/6 with the patch and 2/4 vs 0/4 on their r694 build.
+
+**Reproduction here (deterministic, CPU-only).**  Added the `scratch-view-keeps-graph-views` case to
+`tests/test-backend-meta-plan.cpp`: compute a small Meta-over-CPU graph, create and reset one external scratch
+view of a tensor in the graph's compute buffer, then compute the same graph again.  On r698 the case aborts at
+exactly `ggml/src/ggml-backend-meta.cpp:4806: GGML_ASSERT(bcj.nodes[i]) failed`; with the PR condition it passes
+(33/33 cases).  The contributor's exact server arm was not re-run locally (only shard 4 of the shared
+UD-IQ4_XS file is present); local server runs with Qwen4 Q4_K_M confirmed parking/compaction moves but could not
+force the identity-answer toggle without real slab evictions; the unit test pins the exact container transition.
+The PR comment was rewritten to name the actual live-graph/uid-renewal failure state.
+
+**Validation on tree `cdcbf074a23b512195f097a2cd8611a6aee6c538` (derived tip `23e5d2065`).**  Whole-set clean
+`~/bin/build-llama-rocm` (`CLEAN=1`) rc 0; `scripts/validate-set.sh` PASS (strict 21/21 fresh-tarball apply,
+whitespace OK, closure 17 within ratchet 32, block syntax 73 within 76, rung 0 unexplained / 0 moved / 0 new,
+hub churn 0, credit 67 handles / 269 rows / 0 debt, numeric register 97 rows); `check-credit.sh --strict` PASS;
+`check-gen-docs.sh` OK; `check-shlib-symbols.sh` 16/16; `check-offline-tests.sh` PASS (4 environment-exempt,
+`test-backend-meta-plan` 33/33); `gate-optional-build.sh` SKIP (0 optional); canonical `gate-prefill-logits.sh`
+**0.000000 / 100.000 %**; coherence Qwen3.5-4B Q8_0 `111 chars sha=7e6229b260f6` (1 GPU and 3-GPU tensor);
+`gate-meta-slot.sh` PASS (plain / `draft-mtp` fused / chain all `568 chars sha=50ef4385ff0b`; pre-fix role-slot
+control `547 chars sha=a3165603391a`; GPU journal clean); `gate-park-idle-slots.sh` PASS (8 park + 6 unpark
+moves, post-concurrency solo compaction, park == lazyoff on A/B/C/D/E, journal clean); MTP four-axis Protocol A
+(Qwen3.6-35B-A3B UD-Q4_K_M, 1 GPU, `-n 3000`, bf16 KV, `-b/-ub 1024`, draft-mtp n3 vs none) `none == draft-mtp`
+all axes (R `8910 2410a21f3f75`, P `5910 4ee8cc6513e5`, C `12666 cc067c8ccfd9`, K `2167 5ebd156073f6`);
+`llama-batched-bench -npp 16 -ntg 32 -npl 1,4,8` (Qwen3.8-27B Q8_0, 3-GPU tensor, q8_0 KV) rc 0; GPU journal
+clean since 08:45.  Cross-arch gfx1100 (`fingon`) and gfx1151 (`halo`) builds/coherence were not run (hosts
+unavailable); the change is host-side Meta-buffer bookkeeping plus a CPU-only test.
+
+**Records.**  `patches/README.md` 261230.006; `INVARIANTS.md` r699; `CONTRIBUTORS.md` PR #692;
+`MANIFESTS.md` r699 row; `benchmarks/2026-12-30-pr692-park-views-meta.md`;
+`archive/work/pr-692-park-views-r695/RESOLUTION.md`; `wip/CAMPAIGNS.md` archived note.
+
 ## 261230.005 (r698) -- PR #691 (`rdna4-few-row-wmma-fix`, `@tmiland`) assessed and DECLINED; superseded by the r698 Q8_1 cache-key fix, no delivery change
 
 **No patch, no release, no `release.json` change.**  PR #691 was filed against the r692 tree and proposes

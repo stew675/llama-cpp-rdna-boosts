@@ -53,6 +53,45 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261230.006 amendment (r699, contributor PR #692, register @briansp2020): Meta scratch views keep the compute container across a KV move (`0016` + `0019`)
+
+**What it carries.**  One condition from contributor PR #692, plus a regression case, folded by last-touch into
+existing layer blocks (no block added, renumbered or retired; no new env var, CLI option, `#define` or `TODO`;
+`0300` unchanged):
+
+* **Scratch views do not rotate the compute pair (`0019`, `ggml/src/ggml-backend-meta.cpp`).**
+  `ggml_backend_meta_buffer_init_tensor()` advanced `stc_compute_index[g_meta_view_slot]` for every
+  `init_tensor`, including the external views `llama_kv_cache::park_move()` registers in the scratch container
+  (issue #232).  A live graph's views stay in the container named by `index`; after a park/compaction move a
+  reused graph whose split uid is renewed (host-expert identity answer flipping on an eviction/stand-down)
+  resolved its nodes in the empty container and hit `GGML_ASSERT(bcj.nodes[i])` at line 4806.  The rotation is now
+  guarded by `if (!g_meta_scratch_views)`.
+* **Regression case (`0016`, `tests/test-backend-meta-plan.cpp`).**  `scratch-view-keeps-graph-views` (CPU-only
+  Meta-over-CPU graph): compute, create/reset one scratch view of a tensor in the graph's compute buffer, compute
+  the same graph again.  Pre-fix r698 aborts at exactly `GGML_ASSERT(bcj.nodes[i])`; fixed passes 33/33.
+
+**Placement.**  `scripts/fold-into-blocks.py --fix-whitespace` onto the official r698 chain (`base` `96585a55b`,
+old official tip `8e5ee3251`, new official tree `d892de266764e9d8639800ba2481df82cf037176`), temporary `0300`
+reversed before the fold and replayed unchanged on top -> tree `cdcbf074a23b512195f097a2cd8611a6aee6c538`, derived
+tip `23e5d2065`, release `v20-96585a55b-r699`.  No block added/renumbered/retired; closure 17 within ratchet 32,
+block syntax 73 within 76, rung reconciliation 0 unexplained / 0 moved / 0 new, whitespace OK.
+
+**Evidence (tree `cdcbf074a23b512195f097a2cd8611a6aee6c538`, derived tip `23e5d2065`, release
+`v20-96585a55b-r699`).**  Pre-fix reproduction: the new unit case aborts at `ggml-backend-meta.cpp:4806:
+GGML_ASSERT(bcj.nodes[i]) failed` on the r698 tree; fixed `test-backend-meta-plan` 33/33.  Contributor's
+Flash-Next UD-IQ4_XS 2x R9700 server arm (`-sm tensor --n-cpu-moe 48 --host-experts pool -c 262144 -b/-ub 4096`
+q8_0 KV, 4 unified slots): r695 1/2 aborts, with patch 0/6; their r694 build 2/4 -> 0/4.  Here: clean build rc 0;
+`validate-set.sh` PASS; `check-offline-tests.sh` PASS (4 environment-exempt); canonical `gate-prefill-logits.sh`
+**0.000000 / 100.000 %**; coherence Qwen3.5-4B Q8_0 `111 chars sha=7e6229b260f6` (1 GPU and 3-GPU tensor);
+`gate-meta-slot.sh` PASS (plain/fused/chain `568 chars sha=50ef4385ff0b`, role control `547 chars
+sha=a3165603391a`); `gate-park-idle-slots.sh` PASS (8 park + 6 unpark moves, compaction, A-D/E text equality);
+MTP four-axis `none == draft-mtp` all axes (`2410a21f3f75` / `4ee8cc6513e5` / `cc067c8ccfd9` / `5ebd156073f6`);
+`llama-batched-bench -npl 1,4,8` rc 0; GPU journal clean.  Cross-arch gfx1100/gfx1151 builds/coherence not run
+(hosts unavailable).
+
+**Records.**  `INVARIANTS.md` r699; `CONTRIBUTORS.md` PR #692; `archive/work/pr-692-park-views-r695/`;
+`benchmarks/2026-12-30-pr692-park-views-meta.md`; `WORKLOG.md` 261230.006.
+
 ### 261230.003 amendment (r698, contributor PR #689, register @briansp2020): few-row WMMA Q8_1 cache key layout, 2-rank gather scratch cap, `std::exp` (`0006` + `0016` + `0019`)
 
 **What it carries.**  Three fixes from contributor PR #689, folded by last-touch into existing layer blocks
