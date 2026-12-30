@@ -1,38 +1,44 @@
 # wip/q4kw-rdna4-general — Q4KW breadth, decode parity and promotion-readiness
 
 **Status:** OPEN, seeded 2026-12-29 from
-[`archive/work/glimmer-30b-rdna4-opt/`](../../archive/work/glimmer-30b-rdna4-opt/README.md) session 3; session 5
+[`archive/work/glimmer-30b-rdna4-opt/`](../../archive/work/glimmer-30b-rdna4-opt/README.md) session 3.  Session 5
 (2026-12-29) evaluated Path A (close T=1 decode parity on the repacked layout) versus Path B (layout-preserving
-prefill reading `block_q4_K` directly) and selected **Path B**.  Still a **campaign only** — nothing here is in
-`patches/`, no delivery block is proposed, and no `TODO` handle is taken.  The Q4KW arm stays **opt-in and default
-OFF** (`GGML_CUDA_Q4KW=1`).  Current maintainer disposition (2026-12-29): keep the arm opt-in default OFF so
-consumers can choose prefill speed versus stock decode; promotion is not requested while the trade is open.
-Path B removes the trade on decode (it is the stock path, bit-identical) and narrows the numeric claim to the
-prefill FP16-WMMA family switch.
+prefill reading the original block layout directly) and selected **Path B**; the same session's continuation added
+**Q5_K and Q6_K breadth** to Path B.  Still a **campaign only** — nothing here is in `patches/`, no delivery block
+is proposed, and no `TODO` handle is taken.  The Q4KW arm stays **opt-in and default OFF**
+(`GGML_CUDA_Q4KW=1`).  Current maintainer disposition (2026-12-29): keep the arm opt-in default OFF so consumers
+can choose prefill speed versus stock decode; promotion is not requested while the trade is open.  Path B removes
+the trade on decode (it is the stock path, bit-identical) and narrows the numeric claim to the prefill FP16-WMMA
+family switch.
 
-Current snapshot: [`patches/2026-12-29-q4kw-r693-layout-preserving.patch`](patches/2026-12-29-q4kw-r693-layout-preserving.patch)
-(sha256 `776621c46a4b85445428fc6993bc3b787d6620938abd4df2b5b9b16b4f8bde9d`, against `~/llama.cpp`
-`rdna-boosts` @ r693 `2596623e1`).  Earlier snapshots are kept: session 4's in-place repack + INT32-WMMA decode
+Current snapshot: [`patches/2026-12-29-q4kw-r693-q5q6-prefill.patch`](patches/2026-12-29-q4kw-r693-q5q6-prefill.patch)
+(sha256 `94ca76c4e60a526816c060fda5098f046320b272126f3f45b3229ff4749e87fa`, against `~/llama.cpp`
+`rdna-boosts` @ r693 `2596623e1`).  Earlier snapshots are kept: Path B Q4_K-only
+[`patches/2026-12-29-q4kw-r693-layout-preserving.patch`](patches/2026-12-29-q4kw-r693-layout-preserving.patch),
+session 4's in-place repack + INT32-WMMA decode
 [`patches/2026-12-29-q4kw-r693-breadth-decode.patch`](patches/2026-12-29-q4kw-r693-breadth-decode.patch)
 (sha256 `eb23ecfd75130d55619681a3bd948d0b7330d6f30090fe8642fb72d5f531d776`) and the original r686 handover
 [`patches/2026-12-29-q4kw-prefill-optin.patch`](patches/2026-12-29-q4kw-prefill-optin.patch).  Q4KW is derived
 from ruuts' `github.com/ruuts/muse-glimmer-1.5-r9700` (MIT) `q4kw-rdna4.cuh`; credit is owed before any
 promotion (`CONTRIBUTORS.md`, and a `third_party/` attribution record if shipped).
 
-`~/llama.cpp` branch `wip-q4kw-rdna4` @ `0fb7a1c75` carries the current source; `build-rocm` is built from it.
+`~/llama.cpp` branch `wip-q4kw-rdna4` @ `cd13f4b3b` carries the current source; `build-rocm` is built from it.
 
 ## Mechanism (Path B, current snapshot)
 
-Eligible dense Q4_K `MUL_MAT` weights above decode width (`T > 32`, F32 activations/output, contiguous, weights
-buffer, not `token_embd`, no weight scale) are served by FP16-WMMA prefill kernels that read the **original
-`block_q4_K` layout directly** and dequantise into WMMA fragments on the fly.  There is no weight rewrite, no
-repack pass and no persistent activation buffer:
+Eligible dense **Q4_K, Q5_K or Q6_K** `MUL_MAT` weights above decode width (`T > 32`, F32 activations/output,
+contiguous, weights buffer, not `token_embd`, no weight scale) are served by FP16-WMMA prefill kernels that read
+the **original block layout directly** and dequantise into WMMA fragments on the fly.  There is no weight rewrite,
+no repack pass and no persistent activation buffer:
 
 - `T <= 32` (decode/verify band) is untouched stock MMVQ/MMQ/few-row arithmetic and stock fusion dispatch;
-- `T > 32`: `k_q4kw_prefill_f16` (T=33..64) / `k_q4kw_prefill_f16_coop` (T>64, 16 KB 1-subblock cooperative
-  dequant, 128x128 tile), plus fused `k_q4kw_prefill_f16_coop_multi` for adjacent same-`src1` projections (Q/K/V;
-  `GGML_CUDA_Q4KW_MULTI=0` kill) and `k_q4kw_prefill_f16_swiglu` / `_coop_swiglu` for gate+up+SwiGLU
+- `T > 32`: `k_q4kw_prefill_f16` (Q4_K/Q5_K, T=33..64) / `k_q4kw_prefill_f16_coop` (Q4_K/Q5_K, T>64) and
+  `k_q6kw_prefill_f16_coop` (Q6_K, all widths), plus fused `_coop_multi` for adjacent same-`src1`, same-type
+  projections (Q/K/V; `GGML_CUDA_Q4KW_MULTI=0` kill) and `_swiglu` / `_coop_swiglu` for gate+up+SwiGLU
   (`GGML_CUDA_Q4KW_GLU=0` kill);
+- Q4_K/Q5_K share the 8x32 sub-block layout: Q5_K adds the 5th bit from `qh[32]` to each nibble (same scale/min
+  packing as Q4_K); Q6_K uses 16x16 sub-blocks (`ql[128]`, 2-bit `qh[64]`, int8 `scales[16]`, half `d`) with a
+  per-16-chunk scale;
 - activation tile `f16_tile` is converted once per launch (`k_f32_to_f16_tile`) into pool scratch; the
   `rms_norm_post_pre` norm-pair fusion still recognises a Q4KW prefill consumer (`y == nullptr`);
 - fusion guards are width-aware: at `T > 32` the Q4KW prefill/multi/GLU paths decline the stock dense pair /
@@ -41,6 +47,17 @@ repack pass and no persistent activation buffer:
 Session 4's in-place 16-row repack (`sizeof(q4kw_tile) == 16 * sizeof(block_q4_K)`), INT32 WMMA decode with
 Q8_G256 per-32 activation scales, persistent 4 MiB activation cache and its `GGML_CUDA_Q4KW_CACHE` /
 `GGML_CUDA_Q4KW_LOG` hooks are removed from the snapshot.
+
+## Cross-session coordination
+
+The parallel `rdna4-to-rdna3` session independently reached the same design for gfx1100/gfx1151 (prefill-only over
+the original `block_q4_K` layout, `T <= 32` stock decode): its first repacked gfx11 port regressed `tg128`
+-13.0 % on gfx1100 / -3.3 % on gfx1151, and its final prefill-only patch measured +14.7..16.5 % prefill with
+decode parity and KLD PASS on both boxes (`origin/rdna4-to-rdna3` @ `562ab0ec3`, record
+`wip/rdna4-to-rdna3/results/r692-q4kw-gfx11-port.md`).  That branch is based on r692, so its patch leaves the
+RDNA4 repacked arm unchanged; **this campaign is the driver** (r693 Path B is the canonical RDNA4 design) and the
+follow-on session will rebase its gfx11 prefill-only work onto this Path B header.  The gfx11 results below are
+quoted from that session, not re-measured here.
 
 ## Session 5 changes (2026-12-29)
 
@@ -73,6 +90,17 @@ Path A work done on that layout:
 - Width-aware guards in `ggml-cuda-try-fuse.cu` (gate+up Q4KW GLU, Q4KW multi, unary->Q8_1 producer),
   `mmq.cu` (dense pair, SwiGLU->MMQ down), `norm.cu` (post-pre Q4KW consumer), and `mm.cu` dispatch.
 
+### Quant breadth — Q5_K and Q6_K (session 5 continuation)
+
+- Generalized the Q4_K prefill/SwiGLU/multi kernels with a `QT` weight-type template (`q4kw_block_t<0/1/2>`):
+  Q5_K loads the same `qs` group plus the `qh[32]` high-bit group and reconstructs 5-bit values into the existing
+  WMMA dequant; Q6_K has dedicated cooperative kernels reading `ql/qh/scales/d` per 16-value sub-block.
+- Extended eligibility to Q4_K/Q5_K/Q6_K and required same weight type for fused multi/GLU pairs (heterogeneous
+  pairs fall back to the individual Q4KW prefill matmuls).
+- Numeric family switch verified on the new types: Qwen3.8 Q6_K prefill KLD PASS 0.000127/99.479 %, Qwen3.8
+  UD-Q4_K_M (mixed Q4_K/Q5_K/Q6_K) PASS 0.000288/99.218 %, Swift Q4_K_S PASS 0.000114/99.479 %; widths 32..8192
+  and ub48/64 paths covered by the width probe/KLD matrix.
+
 ## Measured on RDNA4 gfx1201 (idle 1x R9700, f16 KV, FA on, sequential)
 
 `llama-bench` (r=2-3) Path B vs stock:
@@ -82,16 +110,23 @@ Path A work done on that layout:
 | Muse-Glimmer 1.5 30B **INT4-Q4_K** (official) | `pp512` | 1462.12 t/s | **1772.61 t/s** | **+21.2 %** |
 | | `pp2048` | 1397.63 t/s | **1708.58 t/s** | **+22.2 %** |
 | | `pp8192` | 1388.61 t/s | **1672.62 t/s** | **+20.4 %** |
-| | `tg128` d0 | 37.26 t/s | 37.23 t/s | -0.1 % (noise) |
-| | `tg128` d4096 | 36.64 t/s | 36.63 t/s | -0.1 % |
-| | `tg128` d16384 | 36.17 t/s | 36.18 t/s | +0.1 % |
-| | `tg128` d65536 | 34.65 t/s | 34.64 t/s | -0.1 % |
+| | `tg128` d0 | 37.26 t/s | 37.23 t/s | parity (noise) |
+| | `tg128` d4096 | 36.64 t/s | 36.63 t/s | parity |
+| | `tg128` d16384 | 36.17 t/s | 36.18 t/s | parity |
+| | `tg128` d65536 | 34.65 t/s | 34.64 t/s | parity |
 | Glimmer UD-Q4_K_XL | `pp512` | 1371.13 t/s | **1659.21 t/s** | **+21.0 %** |
-| Qwen3.8 27B Swift Q4_K_S | `pp512` | 1476.28 t/s | **1719.98 t/s** | **+16.5 %** |
-| | `pp2048` | 1474.75 t/s | **1710.36 t/s** | **+16.0 %** |
-| | `pp8192` | 1423.81 t/s | **1652.31 t/s** | **+16.0 %** |
-| | `tg128` d0 | 34.55 t/s | 34.52 t/s | -0.1 % (noise) |
-| Qwen3.8 27B UD-Q4_K_M | `pp512` | 1558.66 t/s | **1626.06 t/s** | **+4.3 %** |
+| Qwen3.8 27B Swift Q4_K_S | `pp512` | 1488.41 t/s | **1761.86 t/s** | **+18.4 %** |
+| | `pp2048` | 1478.05 t/s | **1724.13 t/s** | **+16.6 %** |
+| | `tg128` d0 | 34.55 t/s | 34.52 t/s | parity (noise) |
+| Qwen3.8 27B Swift Q5_K_M | `pp512` | 1406.03 t/s | **1635.11 t/s** | **+16.3 %** |
+| Qwen3.8 27B Q6_K | `pp512` | 1215.42 t/s | **1332.82 t/s** | **+9.7 %** |
+| | `pp2048` | 1217.25 t/s | **1284.13 t/s** | **+5.5 %** |
+| Qwen3.8 27B UD-Q4_K_M | `pp512` | 1570.73 t/s | **1717.75 t/s** | **+9.4 %** |
+| | `pp2048` | 1554.08 t/s | **1672.50 t/s** | **+7.6 %** |
+| | `pp8192` | 1414.25 t/s | **1537.17 t/s** | **+8.7 %** |
+| Qwen3.8 27B UD-Q4_K_XL | `pp512` | 1506.26 t/s | **1688.94 t/s** | **+12.1 %** |
+| | `pp2048` | 1496.47 t/s | **1635.48 t/s** | **+9.3 %** |
+| | `pp8192` | 1372.65 t/s | **1523.11 t/s** | **+11.0 %** |
 | Qwen4 35B-A3B UD-Q4_K_M | `pp512` / `tg128` | 4369.22 / 107.87 | 4343.68 / 107.64 | flat (noise; routed) |
 
 4.8k quick prompt (DFlash2, `--spec-draft-n-max 15 --draft-p-min 0`, `-c 8192 -b 2048 -ub 1024`, f16 KV, seed 42,
@@ -101,64 +136,78 @@ proposals/acceptance so generation eval time is not apples-to-apples.
 | model | prompt tokens | stock prompt eval | `GGML_CUDA_Q4KW=1` | delta |
 |---|---:|---:|---:|---:|
 | Glimmer INT4-Q4_K | 4867 | 3486.22 ms / 1396.07 t/s | **2992.55 ms / 1626.37 t/s** | **+16.5 %** |
-| Qwen3.8 UD-Q4_K_M | 5298 | 3864.15 ms / 1371.07 t/s | **3728.71 ms / 1420.87 t/s** | **+3.6 %** |
+| Qwen3.8 UD-Q4_K_M (Q4/Q5/Q6 breadth) | 5298 | 3868.33 ms / 1369.58 t/s | **3582.10 ms / 1479.02 t/s** | **+8.0 %** |
 
-Path B prefill retains ~85 % of Path A's prefill gain (Glimmer INT4 pp512 +21.2 % vs +25.4 %; Swift +16.5 % vs
-+20.2 %) while making decode exactly stock.
+Path B prefill retains ~85 % of Path A's Q4_K prefill gain (Glimmer INT4 pp512 +21.2 % vs +25.4 %; Swift Q4_K_S
++18.4 % with Q5/Q6 breadth) while making decode exactly stock.  The gfx11 follower's prefill-only design measured
++14.7..15.6 % (fingon gfx1100) and +15.3..16.5 % (halo gfx1151) with `tg128` parity.
 
-## Numeric and correctness gates (final Path B snapshot)
+## Numeric and correctness gates (final snapshot)
 
 - **Prefill-logit family-switch KLD** (`--ub 2048 --ctx 2048 --chunks 3`, base `GGML_CUDA_Q4KW=0` vs
   candidate `GGML_CUDA_Q4KW=1`):
-  - Glimmer UD-Q4_K_XL: **PASS** mean KLD 0.000044 / same-top-p 99.609 % (control 0.000340 / 99.251 %);
-  - Swift Qwen3.8 Q4_K_S: **PASS** mean KLD 0.000120 / same-top-p 99.185 % (control 0.000388 / 98.827 %).
+  - Glimmer UD-Q4_K_XL: **PASS** 0.000044 / 99.609 % (control 0.000340 / 99.251 %);
+  - Swift Qwen3.8 Q4_K_S: **PASS** 0.000114 / 99.479 % (control 0.000388 / 98.827 %);
+  - Qwen3.8 Q6_K: **PASS** 0.000127 / 99.479 % (control 0.000473 / 99.511 %);
+  - Qwen3.8 UD-Q4_K_M (mixed Q4_K/Q5_K/Q6_K): **PASS** 0.000288 / 99.218 % (control 0.000433 / 99.088 %).
 - **Decode-width KLD** (`--ub 4 --ctx 512 --chunks 2`; Path B decode is stock, so bit-identical):
   - Glimmer UD-Q4_K_XL: **PASS** 0.000000 / 100.000 % (control 0.000396 / 99.216 %);
-  - Swift Qwen3.8 Q4_K_S: **PASS** 0.000000 / 100.000 % (control 0.000439 / 98.627 %).
+  - Swift Qwen3.8 Q4_K_S: **PASS** 0.000000 / 100.000 % (control 0.000439 / 98.627 %);
+  - Qwen3.8 UD-Q4_K_M: **PASS** 0.000000 / 100.000 % (control 0.000409 / 98.627 %).
   GPU fault journal clean on every run.
 - **Width purity:** `test-logits-width-probe` P=4096 ub=512 PASS worst maxdiff 0 (flat + boundary) on Glimmer
-  INT4 and Swift Qwen3.8.
-- **Greedy / spec text:** plain greedy identical stock vs Q4KW on Glimmer INT4 (`dfd9a851fc53`), Swift
-  (`db556809f0e6`); temp-0 DFlash2 spec identical on Glimmer INT4 (`15e83e079e74`) and Qwen3.8 UD-Q4_K_M
-  (`d765fa744575`).
-- `test-backend-ops MUL_MAT -p type_a=q4_K`: 229/229 PASS with `GGML_CUDA_Q4KW=1`.
+  INT4, Swift Qwen3.8, Qwen3.8 Q6_K and Qwen3.8 UD-Q4_K_M.
+- **Greedy / spec text:** plain greedy on the 4096-token context is identical stock vs Q4KW on Glimmer INT4
+  (`dfd9a851fc53`), Swift (`db556809f0e6`) and Qwen3.8 UD-Q4_K_M (`db556809f0e6`); full 4867-token prompt plain
+  greedy is identical on Swift Q4_K_S (`48f4f25c975b`) and Glimmer INT4 (`15e83e079e74` spec), but Qwen3.8 UD-Q4_K_M
+  (153 -> 157 chars, `d765fa744575` -> `773b30717b91`) and Qwen3.8 Q6_K (`d03d0bc727a8` -> `6c847ce06d5e`) flip a
+  greedy near-tie once Q5_K/Q6_K weights join the lossy prefill family switch (KLD remains better than the
+  same-kernel control); the temp-0 DFlash2 spec text matches its plain full-prompt arm in both cases.
+- `test-backend-ops MUL_MAT`: q4_K 229/229, q5_K 160/160, q6_K 133/133.  **Oracle caveat (recorded by both
+  sessions):** the weighted q4_K cases use row counts that are not multiples of 16, so Q4KW eligibility never fires
+  in that op matrix; it is not a Q4KW oracle — the KLD/text/width points above are.  A multiple-of-16 weighted
+  Q4_K/Q5_K/Q6_K op-matrix case is owed before promotion.
 
 ## Memory and load cost (Path B)
 
 - No weight repack and no persistent activation cache: **zero** steady-state weight/VRAM cost and **zero** repack
   time (session 4 spent ~86 ms once and kept a 4 MiB cache).  Model load path is identical to stock.
-- Prefill scratch is the transient `f16_tile` pool allocation per launch (same layout as session 4's prefill):
+- Prefill scratch is the transient `f16_tile` pool allocation per launch (same layout for Q4_K/Q5_K/Q6_K):
   ~21 MiB at `ub=512`, ~82 MiB at `ub=2048` on Glimmer's 19 968-wide FFN; released with the pool.
 
 ## What is still open
 
-1. **Path B prefill gap (~3-4 % relative to Path A, still +16-22 % vs stock).**  The original layout reads are
-   non-contiguous per lane across 16 strided rows; a shared-staged raw block load or a layout-neutral coalescing
-   pass could recover part of the gap, but was not needed for the direction decision.
-2. **Quant breadth (Item 2):** Q5_K / Q6_K / Q8_0 / IQ4_NL / Q4_0 prefill variants.  Path B removes the in-place
-   `sizeof(q4kw_tile) == 16*sizeof(block_q4_K)` size constraint, so each type can read its original block layout
-   and dequantise into WMMA fragments without a separate repacked buffer.
-3. **Architecture breadth:** gfx11 (RDNA3/RDNA3_5) WMMA variants; kernels remain gated `GGML_CUDA_CC_IS_RDNA4`.
+1. **Path B prefill gap (~3-4 % relative to Path A on Q4_K, still +16-22 % vs stock).**  The original layout reads
+   are non-contiguous per lane across 16 strided rows; a shared-staged raw block load or a layout-neutral
+   coalescing pass could recover part of the gap, but was not needed for the direction decision.
+2. **Quant breadth (Item 2) — progress:** Q4_K/Q5_K/Q6_K done in this snapshot (Qwen3.8 UD-Q4_K_M/X_L now
+   +9-12 % prefill; Q6_K model +9.7 % pp512).  Remaining types on local models: Q8_0 (106/110 tensors on UD-M/XL),
+   IQ4_XS (117/70), IQ4_NL (7/6), IQ3_S (4/1), Q3_K (7/3), and Q4_0 on other packs.  The layout-preserving path
+   has no in-place size constraint for any of them.
+3. **Architecture breadth (gfx11):** the follower session measured the prefill-only design on gfx1100 and gfx1151
+   (+14.7..16.5 % prefill, decode parity, KLD PASS); it will rebase its gfx11 prefill-only work onto this Path B
+   header.  RDNA4 kernels remain gated `GGML_CUDA_CC_IS_RDNA4` until that rebase lands.
 4. **MoE / routed `MUL_MAT_ID`:** Qwen4 35B-A3B Q4_K_M/X_L stays flat; routed experts are not served by Q4KW.
 5. **Multi-device / cross-arch validation:** one RDNA4 GPU here; 2+ device tensor/layer arms and gfx1100/gfx1151
-   builds/coherence are unmeasured.
+   builds/coherence are measured only by the follower session, not here.
 6. **Promotion/credit/licensing:** MIT attribution (`third_party/ruuts/`, `CONTRIBUTORS.md`),
-   `ENVIRONMENT.md`/`DIAGNOSTIC.md` rows for `GGML_CUDA_Q4KW` / `_GLU` / `_MULTI`, and the maintainer's
-   numeric-family / block-placement decision are still owed before anything moves into `patches/`.
+   `ENVIRONMENT.md`/`DIAGNOSTIC.md` rows for `GGML_CUDA_Q4KW` / `_GLU` / `_MULTI`, the multiple-of-16 weighted
+   op-matrix case, and the maintainer's numeric-family / block-placement decision are still owed before anything
+   moves into `patches/`.
 
 ## Reproduce
 
 - Enable: `GGML_CUDA_Q4KW=1`; A/B kills: `GGML_CUDA_Q4KW_GLU=0`, `GGML_CUDA_Q4KW_MULTI=0`.  (Session 4's
   `GGML_CUDA_Q4KW_CACHE` and `GGML_CUDA_Q4KW_LOG` switches are removed with the repack/cache machinery.)
 - Apply current snapshot to a fresh `rdna-boosts` @ `2596623e1` tree:
-  `git apply wip/q4kw-rdna4-general/patches/2026-12-29-q4kw-r693-layout-preserving.patch`.
-- Current `~/llama.cpp` working tree (branch `wip-q4kw-rdna4` @ `0fb7a1c75`, built at `build-rocm`) carries the
+  `git apply wip/q4kw-rdna4-general/patches/2026-12-29-q4kw-r693-q5q6-prefill.patch`.
+- Current `~/llama.cpp` working tree (branch `wip-q4kw-rdna4` @ `cd13f4b3b`, built at `build-rocm`) carries the
   same source diff; run `HIP_VISIBLE_DEVICES=0` and never run benchmarks in parallel.
 - Glimmer quick arm: `CTK=f16 CTV=f16 ./scripts/quick.sh name GGML_CUDA_Q4KW=1` (script is the UD-Q4_K_XL path;
   point `MODEL`/`DRAFT` at the INT4-Q4_K pair for the official model).
 - KLD: `scripts/gate-prefill-logits.sh --family-switch --ab "GGML_CUDA_Q4KW=0"
-  --candidate-env "GGML_CUDA_Q4KW=1" --model <Q4_K model> --ctx 2048 --chunks 3 --ub 2048` (prefill path);
-  use `--ctx 512 --chunks 2 --ub 4` for the decode-width point.
+  --candidate-env "GGML_CUDA_Q4KW=1" --model <Q4_K/Q5_K/Q6_K model> --ctx 2048 --chunks 3 --ub 2048` (prefill
+  path); use `--ctx 512 --chunks 2 --ub 4` for the decode-width point.
 
 ## Rules / handoff
 
