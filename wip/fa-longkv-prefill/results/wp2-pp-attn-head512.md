@@ -5,7 +5,7 @@ Status: **implemented and measured on WIP branch `~/llama.cpp:fa-longkv-exp`, co
 `patches/`, `release.json`, blocks, `TODO.md`, or docs outside `wip/`.  No new env var / option /
 block / TODO.  Patch snapshot: `patches/wp2-pp-attn-head512.patch` (sha256
 `f6bba8019816953cc30beded766d23369224f38d0cedf2b2ad55bc131eceabb6`), branch snapshot
-`patches/fa-longkv-exp-2026-12-30-wp2.patch`.
+`patches/fa-longkv-exp-2026-12-30-wp2.patch` (sha256 `bda0dd9cbf6a844a1fcbc2d61212d38d7268733fdac8fcbd86701bcc81a3feee`).
 
 Files changed: `ggml/src/ggml-cuda/fattn-prefill-rdna4.cu` (+ `fattn-prefill-rdna4.cuh` comment).
 The existing `GGML_CUDA_PP_ATTN` kill switch disables both the head-256 GQA-6 and the new head-512
@@ -65,11 +65,12 @@ Recorded that day:
 
 Command for the final compare: same options with `--family-switch --allow-control-pass` (no
 `--record`/`--ab`); raw log `results/raw/wp2-kld-family-switch-final.log` (first cut:
-`wp2-kld-record-per-mt-rescale.log`).  **Note for promotion:** the absolute mean-KLD limit is
-exceeded (0.007 > 0.005), so a delivery default needs the maintainer's decision under the
-family-switch / numeric policy even though it passes the §46 control calibration and top-p is
-above 98.0 %.  The WIP branch keeps it behind the existing `GGML_CUDA_PP_ATTN` switch and nothing
-is promoted.
+`wp2-kld-record-per-mt-rescale.log`).  **Policy decision (maintainer, 2026-12-30):** the maintainer approved the prefill policy
+decision for this model — accepting this head-512 prefill family-switch point (0.007057 / 98.110 %
+against control 0.012379 / 97.198 %, base PPL 2.1436) despite the 0.005 absolute mean-KLD limit —
+for future promotion of these prefill changes.  This is **not** a promotion: the WIP branch keeps
+the kernel behind the existing `GGML_CUDA_PP_ATTN` switch, decode work remains, and nothing has
+been folded into delivery `patches/`, `release.json`, blocks or `TODO.md`.
 
 Other checks (final kernel):
 * **Greedy text:** default == `GGML_CUDA_PP_ATTN=0` on Gemma4, 64 generated tokens, seed 42, temp
