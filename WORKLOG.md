@@ -15,6 +15,44 @@ index below.  That is the whole roll-over: one move, one row.
 
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
+## 261230.004 (r698) -- release actions: `v20-96585a55b-r698` tagged/pushed, personal fork `rdna-boosts` refreshed and pushed, GitHub Release published; container image publish/verify owed
+
+**Release state.**  Promotion commit `f818a4bc07bf01c7fa45e0a10e9e8c67d7bcab7c` on `main` (pushed to
+`https://github.com/stew675/llama-cpp-rdna-boosts.git` fast-forward `b9c72d13..f818a4bc`), tagged annotated
+**`v20-96585a55b-r698`** (tag object `1004b7eb656e9e22c34be393a6778fd18014821c`) and pushed; this
+post-release record commit follows it on `main`.  `release.json` = `v20-96585a55b-r698` (base `96585a55b`,
+base_tree `df62369cce6e7bd3ca402a48988487746f25455c`, tree `c30d3940cdb851deff81baa6ac8f6ba10e88c308`,
+derived tip `6bf43c317`, 20 official + `0300` = 21 default blocks, 0 optional).
+
+**PR merge / credit.**  PR #689 merged into `main` (`473c65b5`) for the formal merged-PR acknowledgement; the
+submission directory moved whole to `archive/work/pr-689-two-fixes-r690-r694/` with `RESOLUTION.md`;
+`CONTRIBUTORS.md` carries the `register` row for `@briansp2020`.
+
+**Personal fork.**  `scripts/fork-refresh.sh --repo ~/llama.cpp --push --yes` (HTTPS origin allowed explicitly:
+`ALLOW_REMOTE=https://github.com/stew675/llama.cpp.git`): strict 21/21 apply at `96585a55b`; applied tree
+`c30d3940cdb851deff81baa6ac8f6ba10e88c308` == `release.json.tree`; applied tip `6bf43c317` ==
+`release.json.tip`; force-with-lease push `rdna-boosts` `1dce914f4 -> 6bf43c317` to the personal fork only;
+confirmed by `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` =
+`6bf43c317153632b8512c22b092ed029ac105b7e`.
+
+**GitHub Actions / Release.**  `Release patch set` run 52766359820 success (GitHub Release published);
+`Validate delivery set` runs 52766359719 (tag `v20-96585a55b-r698`) and 52766358872 (`main` `f818a4bc`)
+both success.
+
+**Containers (owed).**  `scripts/build-containers.sh --verify-only` immediately after the tag reads
+`3 missing, 0 stale, 0 module-coverage, 0 unverifiable, 3/6 present`: the immutable `r698` tags
+(`full-rocm-10.2-v20-96585a55b-r698`, `rocm-10.2-v20-96585a55b-r698`) and module coverage are missing while
+the moving tags currently resolve digest `sha256:2de9213f1684` (the previous release's worker build).  The
+off-host worker watcher on `radiance` polls for the new tag and runs the tag's own
+`scripts/build-containers.sh --push --prune`; re-run `--verify-only` once it reports pushed.  No container
+image build ran on the primary box.
+
+**Residuals.**  Cross-arch gfx1100 (`fingon`) and gfx1151 (`halo`) builds/coherence were not run (hosts
+unavailable per this session); the change is a cache-key/scratch-condition fix plus a host-test `std::exp`
+with no architecture-specific code.  Gate 82 was run with the local Qwen4 `GSQ-RCO-Q4_K_S` model because the
+script's default `GSQ-RCO-IQ3_XXS` file is not present.  The gate-seqpar prefill-logit OFF base was
+re-recorded from the pre-change r697 tree (the cached base was an r688 recording stale after r695/r696).
+
 ## 261230.003 (r698) -- PR #689 integrated: few-row WMMA Q8_1 cache key carries the DS layout, 2-rank seqpar gather scratch cap, `std::exp`; folded into blocks `0006` + `0016` + `0019`; release `v20-96585a55b-r698` prepared
 
 **Integration only (no new block, no renumber, no new env/option/define/TODO).**  Fetched PR #689
