@@ -24,10 +24,10 @@ against the same command on `~/llama.cpp/build-rocm/bin/llama-bench` with
 
 ## State handed over
 
-Fork `/home/stew675/llama.cpp` branch **`gemma4-perf-exp`** commit `862df6c94`
+Fork `/home/stew675/llama.cpp` branch **`gemma4-perf-exp`** commit `914251a19`
 (on top of `rdna-boosts` `c1bc3f069`) carries the experimental source changes; the
 complete patch snapshot is `wip/gemma4-26b-perf/gemma4-26b-perf.patch` in this
-directory (sha256 `021347fcd02693a1db727533eb1d360890380183a65fe6b9fe47d0ef2f90c374`).
+directory (sha256 `5951ad75f960a9722aaff9d774b661d6cd544d1a323602ab433cb15e1992a5cd`).
 
 Changes already prototyped (NOT in delivery `patches/`; no block or TODO handle):
 
@@ -101,3 +101,24 @@ See `README.md` "Session 2 continuation" for op/model numbers and validation:
 - Next: prefilled derived-mask hoist/skip or gated packed-mask decision; head-512 long-KV
   q8_0 prefill; down-MoE K=704 lane utilisation / 64-wide layout gap; ~0.7 ms/token kernel
   dispatch gap. Full clean rebuild and release/numeric gates still owed before any fold.
+
+
+## Session 3 state (2026-12-29)
+
+Experimental commit amended to **`914251a19`** (same branch `gemma4-perf-exp`); snapshot
+`gemma4-26b-perf.patch` sha256 `5951ad75f960a9722aaff9d774b661d6cd544d1a323602ab433cb15e1992a5cd`.
+See `README.md` "Session 3 continuation" for the full numbers and rejected experiments.
+
+- **Derived-mask prefill fixed**: preloaded per-CTA `tok_lo/tok_hi` in shared, `int2` `cell_pos`, and
+  RDNA4 per-query-tile classification skips fully-visible mask loader+add and fully-masked KV tiles.
+  Full user command now: pp8192 **5732 / 5156 / 4064 / 1989** at d0/d4K/d16K/d64K vs Vulkan
+  **5558 / 5094 / 4099 / 2290** (+3.1 % / +1.2 % / -0.8 % / -13.2 %); pp512 5203 / 4165 / 3352 / 1918
+  vs 5463 / 4400 / 3622 / 2143 (-4.8 / -5.4 / -7.5 / -10.5 %).
+- **Head-512 row** tuned `K2=V2=64` (op fullmask 28.05 -> 29.13 TFLOPS, scratch 336 -> 272 B).  Deep gap
+  root-caused: ROCm fullmask q8_0 head-512 44.5 TFLOPS at kv16K but 29.1 at kv65K vs Vulkan 42.5
+  sustained, i.e. synchronous K/V load latency once KV exceeds L2; fetch-ahead and occupancy variants
+  regressed and were reverted.
+- Validation: derived FA **47/47 PASS**, head-512 q8_0 **3/3 PASS**, derived vs packed greedy text
+  identical; final clean rebuild and release/numeric gates still owed before any fold.
+- Decode unchanged this session (tg d0 151.7 vs Vulkan 170.2).  Next: structural head-512 deep fix,
+  pp512 short-query gap, then decode.

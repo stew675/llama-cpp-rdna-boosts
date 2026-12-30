@@ -7,7 +7,8 @@ Baseline comparison: stock upstream Vulkan build `96585a55b` (`~/vanilla/llama.c
 
 The investigation lives on `llama-cpp-rdna-boosts` branch `gemma4-26b-perf-investigation`;
 the experimental function changes live on `~/llama.cpp` branch `gemma4-perf-exp`
-(commit `862df6c94`; patch snapshot `gemma4-26b-perf.patch` in this directory).
+(commit `914251a19`; patch snapshot `gemma4-26b-perf.patch` in this directory, sha256
+`5951ad75f960a9722aaff9d774b661d6cd544d1a323602ab433cb15e1992a5cd`).
 **Nothing in this directory is in `patches/` yet**; no block was created and no `TODO`
 handle was taken (both need maintainer sign-off). Full release gates are still owed.
 
@@ -222,3 +223,116 @@ MoE gate_up 536 MiB, MoE down 268 MiB) => ~355 GB/s kernel-time average.
   146/146).
 - Maintainer approval before any new block/TODO/default-policy change; no delivery `patches/`
   file, block or TODO handle was touched in this session.
+
+
+## Session 3 continuation (2026-12-29)
+
+Experimental commit amended to **`914251a19`** on `~/llama.cpp` branch `gemma4-perf-exp` (on top of
+`rdna-boosts` `c1bc3f069`); snapshot `gemma4-26b-perf.patch` sha256
+`5951ad75f960a9722aaff9d774b661d6cd544d1a323602ab433cb15e1992a5cd`.
+
+### 1. Derived-mask prefill overhead fixed (the shallow/mid gap is closed)
+
+Root cause found by per-kernel profiling (rocprofv3): the derived `kq_blocks` bitmap is **batch-wide**,
+whereas the packed-mask bitmap is per `(stream, query tile, KV group)`.  For single-sequence prefill the
+derived path therefore processed the whole causal square (and out-of-window SWA tiles) for every query tile,
+while the packed path skipped the masked upper triangle / SWA outside-window tiles.  At pp8192 d0 the
+head-256 SWA kernel alone was 467.6 ms derived vs 223.2 ms packed (+109 %); head-512 was 343.7 vs 290.7 ms
+(+18 %).
+
+`fattn-mma-f16.cuh` changes:
+- preload `tok_lo`/`tok_hi` once per CTA into shared memory beside `tile_mask` (new shared tail
+  `2*ncols1 + 5` ints, added to the host shared-size calculation);
+- load `cell_pos` pairs as `int2` in the derived mask loader;
+- on RDNA4, classify every KV tile against the CTA's own query-row bounds
+  (`min/max tok_lo`, `min/max tok_hi`): **all-visible** tiles skip mask loading and the mask-add loop
+  (and dead-row zeroing), **all-masked** tiles skip the whole iteration.  Both skips are bit-identical
+  to processing the tile.
+- RDNA4 head-512 config row changed from `(256,1,64,96,64,64,1,false)` to
+  `(256,1,64,64,64,64,1,false)`: cuts q8_0 scratch 336 -> 272 B/thread; op fullmask head-512
+  q8_0 28.05 -> 29.13 TFLOPS (a K-reduction-order change, so it needs the greedy/logit gate before any
+  delivery fold).
+
+Effect on the exact user command (`-fa 1 -ctk q8_0 -ctv q8_0 -ub 2048`, 1x R9700; Vulkan current build):
+
+| test | Session 2 | Session 3 | Vulkan now | delta vs Vulkan |
+|---|---:|---:|---:|---:|
+| pp512 | 5072.7 | 5202.8 | 5463.5 | -4.8 % |
+| pp8192 | 4948.4 | **5732.2** | 5558.4 | **+3.1 %** |
+| pp512 @ d4096 | 4088.0 | 4164.6 | 4400.2 | -5.4 % |
+| pp8192 @ d4096 | 4515.6 | **5155.7** | 5094.2 | **+1.2 %** |
+| pp512 @ d16384 | 3337.6 | 3352.4 | 3622.4 | -7.5 % |
+| pp8192 @ d16384 | 3622.2 | **4064.0** | 4098.7 | **-0.8 %** |
+| pp512 @ d65536 | 1893.9 | 1918.1 | 2143.4 | -10.5 % |
+| pp8192 @ d65536 | 1915.7 | 1988.7 | 2290.3 | -13.2 % |
+| tg1024 @ d0 | 151.56 | 151.67 | 170.15 | -10.9 % |
+| tg1024 @ d4096 | 141.94 | 141.88 | 159.96 | -11.3 % |
+| tg1024 @ d16384 | 136.49 | 136.07 | 151.18 | -10.0 % |
+| tg1024 @ d65536 | 118.40 | 118.06 | 124.85 | -5.4 % |
+
+Prefill pp8192 is now at/ahead of Vulkan at d0/d4096/d16384 (within the 2 % goal at d16384, +3.1 % at d0);
+pp512 and the d65536 residual remain.  Decode is unchanged this session (no decode commit in this pass).
+
+### 2. Head-512 long-KV residual root-caused (not mask, not simple config)
+
+Op-level fullmask probes (head 512, GQA 8, 2 KV heads, nb=2048, q8_0, model layout `permute={0,2,1,3}`,
+Vulkan `test-backend-ops` temp cases, since removed):
+
+| shape | ROCm | Vulkan |
+|---|---:|---:|
+| kv=16384, fullmask | 44.5 TFLOPS | (model-layout ~same as Vulkan op) |
+| kv=65536, fullmask | **29.1 TFLOPS** | **42.5 TFLOPS** |
+
+ROCm's kernel loses ~35 % throughput when the KV working set outgrows L2, while Vulkan sustains ~45 TFLOPS
+at every depth.  The kernel's q8_0 K/V loads are synchronous (`nstages=0` on HIP), so the deep shape is
+load-latency bound; the 256-VGPR / 128-half2-`VKQ_C` design already spills ~68 registers.
+
+Tried and rejected (keep the K2=V2=64 row):
+- `K2=32,V2=64` -> 28.4 TFLOPS; `K2=64,V2=32` -> 26.1 TFLOPS; `K2=V2=32` -> 25.7 TFLOPS;
+- `128 threads, occupancy=2` -> 12.7 TFLOPS (launch-bounds cap forces huge spills / LDS limits);
+- extending the existing band q8_0 register fetch-ahead to head-512 prefill (new
+  `fattn-mma-f16-band-q8_0-q8_0-fetch-ahead-...-dkq512-dv512` TU, K2=V2=64 depth 1) -> 25.7 TFLOPS
+  (worse: +12 VGPR spills); K2=V2=32 depth 1 -> 24.3 TFLOPS.  All reverted.
+- tile kernel (`GGML_CUDA_FA_WMMA_256=0`) at pp8192 d65536: 799.8 t/s (far worse).
+
+A structural fix is needed for the deep head-512 gap: larger query blocking / K/V reuse without
+exceeding the 64 KiB LDS Q budget, more occupancy by reducing the 128-VGPR `VKQ_C` accumulator, or an
+async/prefetched loader that hides DRAM latency without extra spills.  Note Vulkan's model-level log
+shows ~45 TFLOPS sustained at k=73728, matching its fullmask op; the current ROCm row cannot reach that
+without a kernel redesign.
+
+### 3. Validation this session
+
+- `test-backend-ops test -o FLASH_ATTN_EXT -p 'derived=1'`: **47/47 PASS** (ROCm0).
+- `test-backend-ops test -o FLASH_ATTN_EXT -p 'hsk=512,hsv=512.*type_K=q8_0,type_V=q8_0'`: **3/3 PASS**.
+- Greedy text derived vs packed (`LLAMA_KQ_MASK_DERIVED=0`): identical generated text at 16 tokens on
+  `prompts/prose-rdna-boosts.txt` (the naive stdout sha differs only by the loader spinner/timing line).
+- Q4_0 `MUL_MAT`/`MUL_MAT_ID` and `test-logits-width-probe` were validated in Session 2 and are
+  untouched in this session.
+- Final **clean** rebuild of the exact final tree is still owed before any delivery fold; a full
+  incremental rebuild + tests were green after the final revert.
+- Nothing in delivery `patches/`, no block or TODO handle created; no maintainer policy/default decision
+  taken.  The K2=64/V2=64 row is a numeric-order change and must pass the greedy-text + prefill-logit
+  gates if it is ever folded.
+
+### Next work (priority order)
+
+1. **Head-512 deep prefill** (pp8192 d65536 -13 %, pp512 d65536 -10 %): the kernel must hide DRAM
+   latency / increase K/V reuse at k>L2.  Candidate directions: a dedicated head-512 RDNA4 prefill
+   kernel with larger query blocking (the existing `fattn-prefill-rdna4.cu` is hardcoded D=256/GQA6 and
+   would need a split-accumulator or D-chunk design for D=512), higher occupancy via reducing `VKQ_C`
+   VGPRs, or an async/multistage loader for q8_0 K/V.  Measure with fullmask head-512 q8_0 at kv=16384
+   and 65536 (fullmask is the right op oracle: causal/random test masks hide the gap).
+2. **pp512 short-query gap** (-5 % at d4096, -7.5 % at d16384, -10 % at d65536): head-256/head-512
+   launch/kernel overhead at nb=512 versus Vulkan; check mask-skip heuristics and kernel grid at small
+   query counts.
+3. **Decode still ~10-11 % behind** at d0-d16384 (unchanged this session): the down-MoE K=704 lane
+   utilization, dense short-K band shaping, and the ~0.7 ms/token dispatch gap remain open from Session 2.
+
+### Still owed before ANY delivery fold
+
+- Full clean `~/bin/build-llama-rocm` of the final experimental tree.
+- Whole-set `validate-set.sh`, `gate-prefill-logits.sh` (especially for the K2 change), greedy text
+  identity, FA head-512 correctness, Q4_0 `MUL_MAT`/`MUL_MAT_ID`, `test-logits-width-probe`.
+- Maintainer approval for any new block/TODO/default-policy change; no delivery `patches/` file, block or
+  TODO handle was touched.
