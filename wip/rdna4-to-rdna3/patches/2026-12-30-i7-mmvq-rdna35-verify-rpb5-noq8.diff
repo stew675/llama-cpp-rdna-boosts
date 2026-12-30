@@ -1,0 +1,32 @@
+diff --git a/ggml/src/ggml-cuda/mmvq-rdna-params.cuh b/ggml/src/ggml-cuda/mmvq-rdna-params.cuh
+index 300c08ec6..c14b49ee8 100644
+--- a/ggml/src/ggml-cuda/mmvq-rdna-params.cuh
++++ b/ggml/src/ggml-cuda/mmvq-rdna-params.cuh
+@@ -129,7 +129,13 @@ static constexpr __host__ __device__ int calc_rows_per_block_weight(ggml_type ty
+             (type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ2_S)) {
+         return 2;
+     }
+-    if (table_id == MMVQ_PARAMETERS_RDNA4 && ncols_dst >= 2 && ncols_dst <= MMVQ_MAX_BATCH_SIZE) {
++    // RDNA3_5: the verify-width multi-row row-block decomposition was only the RDNA4 rule.  A
++    // gfx1151 batched-decode sweep (npl 1/4/8, Qwen4 GSQ / NemoChonk GSQ/MXFP4 / Glimmer, q8_0 KV)
++    // showed ncols_dst 2..4 flat and ncols_dst 5..8 a large win on dense k-quants (Glimmer Q4_K
++    // npl8 +35 % TG, NemoChonk GSQ +4.2 %), so RDNA3_5 takes the rule for ncols 5..8 except Q8_0
++    // (whose 2-warp block was flat/slightly worse).  Rows are an independent row-block
++    // decomposition, so each row keeps its own unchanged dot product (bit-identical).
++    if ((table_id == MMVQ_PARAMETERS_RDNA4 || (table_id == MMVQ_PARAMETERS_RDNA3_5 && ncols_dst >= 5 && type != GGML_TYPE_Q8_0)) && ncols_dst >= 2 && ncols_dst <= MMVQ_MAX_BATCH_SIZE) {
+         // Multi-row blocks only pay off for one-wave blocks: the 8-wave Q8_0 short-K block
+         // (calc_nwarps_weight) was measured slower at every row count (K = 2880, 8 tokens:
+         // +21..41 %, issue #71). Two rows beat one from 4 tokens on (gfx1201, K 640 / 2560 / 2880, 512..10240
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 8309f764f..d4b177cff 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -2280,7 +2280,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
+                     // gfx1100 Q8_0: two-row blocks pay from 256 blocks on (GGML_MMVQ_RDNA3_Q8_0_MIN_BLOCKS)
+                     const int min_blocks_w = table_id == MMVQ_PARAMETERS_RDNA3_0 && type == GGML_TYPE_Q8_0 ?
+                         GGML_MMVQ_RDNA3_Q8_0_MIN_BLOCKS : GGML_MMVQ_RDNA4_WEIGHT_MIN_BLOCKS;
+-                    if ((table_id == MMVQ_PARAMETERS_RDNA4 || table_id == MMVQ_PARAMETERS_RDNA3_0) && rpb_w > 1 &&
++                    if ((table_id == MMVQ_PARAMETERS_RDNA4 || table_id == MMVQ_PARAMETERS_RDNA3_0 || table_id == MMVQ_PARAMETERS_RDNA3_5) && rpb_w > 1 &&
+                         (nrows_x % rpb_w != 0 || nrows_x < rpb_w * min_blocks_w)) {
+                         if (long_k) {
+                             launch_ksplit_sm(ncols_tag, std::integral_constant<int, 1>{}, std::true_type{});

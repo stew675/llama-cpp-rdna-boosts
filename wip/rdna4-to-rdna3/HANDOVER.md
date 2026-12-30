@@ -6,7 +6,7 @@ Paste the following to continue this campaign in a fresh session:
 
 Continue the `rdna4-to-rdna3` campaign in `/home/stew675/llama-cpp-rdna-boosts` (delivery repo; read `AGENTS.md`
 first, then `wip/rdna4-to-rdna3/README.md`, `ITEMS.md`, `HANDOVER.md`, `patches/README.md`,
-`results/README.md`, and `results/r696-promotion.md`).  It ports/adapts RDNA4-only optimizations to RDNA3 —
+`results/README.md`, `results/r696-promotion.md`, and `results/r701-i7-tuning-parity-rdna3.md`).  It ports/adapts RDNA4-only optimizations to RDNA3 —
 gfx1100/RDNA3_0 on `fingon` and gfx1151/RDNA3_5 on `halo`.  Model scope: NemoChonk Nano-95B-A7B Preview (MXFP4,
 GSQ-RCO-IQ3_S), Qwen4 35B-A3B GSQ-RCO-IQ3_S and other quants, Glimmer 1.5 30B Q4_K_XL
 (`/llm/models/Glimmer-1.5/30B/Q4_K_XL/`), and Qwen3.8 Flash-Next GSQ-IQ3_XXS
@@ -14,12 +14,14 @@ GSQ-RCO-IQ3_S), Qwen4 35B-A3B GSQ-RCO-IQ3_S and other quants, Glimmer 1.5 30B Q4
 
 ## Branch / release / working-tree state — read before touching git or the delivery set
 
-* Published release: **`v20-96585a55b-r696`** (tree `481d50543e0e91e83045d4ad649e5815958977f1`, derived tip
-  `a44257902`, base `96585a55b`; 20 official blocks `0000`-`0019` + temporary `0300` = 21 default blocks, 0
-  optional).  Work continues on branch **`rdna4-to-rdna3`**, rebased onto `origin/main` r695.
-* **`~/llama.cpp` should be restored to clean r696 `a44257902` (tree `481d50543e0e...`) and rebuilt
-  (`build-rocm`) on BOTH `fingon` and `halo`** after the release/fork refresh; both boxes were rebuilt on the
-  identical candidate tree before tagging.  `~/llama.cpp` `rdna-boosts` branch must be at `a44257902`.
+* Published release: **`v20-96585a55b-r700`** (base `96585a55b`, tree
+  `f2f159bce894043d547a86c224d77160bc9eef59`, derived tip `d3d092784`; 20 official blocks `0000`-`0019` +
+  temporary `0300` = 21 default blocks, 0 optional).  Work continues on branch **`rdna4-to-rdna3`**, rebased
+  onto `origin/main` r700 (`6bfdaaa8`; the session-10 I7 record commit is the branch tip on
+  `origin/rdna4-to-rdna3`).
+* **`~/llama.cpp` must be left clean r700 `d3d092784` (tree `f2f159bce894043d547a86c224d77160bc9eef59`) and
+  rebuilt (`build-rocm`) on BOTH `fingon` and `halo`** after any scratch experiment; both boxes were restored
+  clean r700 and rebuilt after session 10.  `~/llama.cpp` `rdna-boosts` branch is at `d3d092784`.
 * **Do NOT commit/push/tag/fork-refresh/trigger containers without explicit maintainer permission for new
   work**, and check whether another campaign/session owns the next revision.  Do not touch delivery
   `patches/`, `release.json`, `WORKLOG.md`, block structure, or `TODO.md` without explicit approval.  Never push
@@ -29,6 +31,26 @@ GSQ-RCO-IQ3_S), Qwen4 35B-A3B GSQ-RCO-IQ3_S and other quants, Glimmer 1.5 30B Q4
 
 ## Already done
 
+* **Session 10 (2026-12-30) — I7 tuning parity COMPLETE experimentally on r700 (NOT folded):** record
+  `results/r701-i7-tuning-parity-rdna3.md`, README §S14, patches backed up under `patches/2026-12-30-i7-*.diff`;
+  campaign branch rebased onto r700 and pushed (`dcbe0a9a` then the I7 record commit); both boxes synced r700
+  (tree `f2f159bce894043d547a86c224d77160bc9eef59`), rebuilt, shlib 16/16 + GPU faults clean, anchors re-captured
+  (Qwen4 fingon `01bd36d716b0` / halo `705847fd24a5`, NemoChonk `03538c6bf922`, Glimmer `ffae1bf513fd`,
+  Flash-Next `7a8734a9f1a6`).  **One validated win:** RDNA3_5 verify-width multi-row row-block rule at
+  `ncols_dst 5..8` except Q8_0 (`patches/2026-12-30-i7-mmvq-rdna35-verify-rpb5-noq8.diff`): halo batched-bench
+  `npl=8` Glimmer **65.7 -> 89.0 t/s (~+35 %)**, NemoChonk GSQ **+4.2 %**, Qwen4 flat, Flash-Next +0.8 %,
+  `npl=4` flat; width probe PASS maxdiff 0, `MUL_MAT` 4132/4132 halo, MTP four-axis Qwen4 halo `-n 2000` healthy
+  (R/P/C/K acceptance 0.484/0.466/0.582/0.651), text unchanged.  **Needs maintainer approval for a new env
+  kill switch** (no existing env covers the RDNA3_5 rule; `GGML_MMVQ_RDNA3_TWO_ROWS` is RDNA3_0 single-token
+  only).  Everything else measured and refuted/closed with instruments: `mmvf` F16 band no reach (no F16
+  MUL_MAT weights in scope; `mul_mat_vec_f_vb` already refuted session 9), `mmvq` MUL_MAT_ID band already
+  tuned on r700 / cat2 Q6_K already RDNA3_5 (fires Flash-Next; RDNA3_0 nwarps mismatch) / RDNA3_5 single-token
+  `two_rows` refuted, `mmq` small-M Q8_0 J=64 refuted / narrow-tile fallback mixed-refuted / k-quant hipBLASLt
+  route blanket RDNA3 port refuted (gfx1100 Glimmer -7 %, gfx1151 Qwen4 -1.5 % vs Glimmer +14..16 % shape
+  residual) / `mmvq_extended_rows` no quantized reach, GDN bf16/hilo closed (opt-in only), `hc_pipe` RDNA3_5
+  and `exact_nw` RDNA3_0 retune refuted, `norm` narrow verified default-ON (`narrow=110/150`),
+  `gdn-conv-store` unreachable on r700 (only `GDN_CONV_DIRECT T=2`).  No delivery patch/release/WORKLOG/TODO/
+  tag/push/fork refresh touched.
 * **Shipped in r692:** I1 — `GGML_CUDA_QSA3` packed-block QSA prefill default ON for RDNA3_0 (block `0012`);
   I3 IQ/Q2_0 family — exact gfx11 routed-expert INT8-WMMA kernels for `IQ3_S`/`IQ3_XXS`/`Q2_0`/`IQ2_S`/
   `IQ2_XS`/`IQ2_XXS` plus required pool-LIFO hoist (block `0016`).
@@ -112,8 +134,10 @@ GSQ-RCO-IQ3_S), Qwen4 35B-A3B GSQ-RCO-IQ3_S and other quants, Glimmer 1.5 30B Q4
    `gate-hc-fusions.sh` BF16-class pipe-census/anchors; `gate-ple-conv.sh` unserved-iGPU arm labelling.
 3. **I2 — Qwen4 QSA/indexer policy residuals:** **COMPLETE experimentally in session 8** (see above / §S12;
    patch awaiting the maintainer's fold decision).  No open I2 sub-items remain.
-4. **I7 — lower-priority tuning parity:** `mmvf`, `mmvq`/`mmq` J rows, FA band fetch-ahead/head-256 rows, GDN
-   bf16/hilo, HC `exact_nw`.
+4. **I7 — tuning parity: COMPLETE experimentally in session 10** (see above / §S14; nothing folded).  Only
+   the RDNA3_5 verify-rpb win needs a maintainer decision on a new kill-switch env before promotion; all other
+   I7 sub-items are closed/refuted with instruments.  Per the maintainer's plan, promotion of all patches we
+   have now (I6 + I2 + I9 + I7) is the next step, then a separate campaign for the residuals.
 5. **I4/I8/I3 residuals as recorded:** shexp-down co-launch reorder; RDNA3_5 Q8_0 co-launch packing; cat2/mixed/
    mmid reach; HC BF16-mix reach; MMB MXFP4 tail/up-act only with a measured win; Q4KW gfx11 Q5_K/Q6_K breadth,
    routed/MoE Q4_K and RDNA4 repacked-decode re-measure; gfx1151 MMQ_FEW Q4_K `2xint2` loader gap; routed

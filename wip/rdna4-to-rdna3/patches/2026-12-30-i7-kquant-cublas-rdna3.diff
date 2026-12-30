@@ -1,0 +1,31 @@
+diff --git a/ggml/src/ggml-cuda/mm.cu b/ggml/src/ggml-cuda/mm.cu
+index 783fa1e2f..474afe6a0 100644
+--- a/ggml/src/ggml-cuda/mm.cu
++++ b/ggml/src/ggml-cuda/mm.cu
+@@ -649,7 +649,7 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
+         // BF16 keeps the F32 exponent range.  Gated on the ROUTE's own predicate so the kill switch and the
+         // ROCBLAS_USE_HIPBLASLT=0 control restore the pre-r483 arithmetic here as well (mmq.cuh).
+         if (ggml_cuda_info().devices[ctx.device].prefer_fp32_acc ||
+-                (GGML_CUDA_CC_IS_RDNA4(cc) && fast_bf16_hardware_available(cc) &&
++                ((GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA3(cc)) && fast_bf16_hardware_available(cc) &&
+                  (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q6_K) &&
+                  ggml_is_contiguously_allocated(src0) && ggml_cuda_rdna4_kquant_cublas())) {
+             compute_type = GGML_TYPE_BF16;
+diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
+index ff4bedda7..b457a5b11 100644
+--- a/ggml/src/ggml-cuda/mmq.cu
++++ b/ggml/src/ggml-cuda/mmq.cu
+@@ -1109,6 +1109,13 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
+     }
+ 
+     if (amd_wmma_available(cc)) {
++        // I7 candidate: RDNA3 dense Q4_K/Q6_K large-batch route to dequant + BF16 hipBLASLt
++        // (the r483 RDNA4 route's predicate, widened to RDNA3 so the mm.cu BF16 compute type
++        // and the routing decision stay ONE predicate).
++        if (GGML_CUDA_CC_IS_RDNA3(cc) && n_experts == 0 && ggml_cuda_rdna4_kquant_cublas() &&
++                (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K) && ne11 >= 1536) {
++            return false;
++        }
+         if (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc)) {
+             // High expert counts are almost always better on MMQ due to
+             //     the synchronization overhead in the cuBLAS/hipBLAS path:

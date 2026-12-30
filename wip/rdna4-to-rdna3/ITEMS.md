@@ -356,6 +356,16 @@ README §S9; patches `patches/2026-12-29-i5-*.diff`):**
 
 ## I7 — lower-priority decode/prefill tuning parity
 
+**Progress 2026-12-30 session 10 — COMPLETE experimentally on r700 (not folded; record `results/r701-i7-tuning-parity-rdna3.md`, README §S14):** the campaign branch was rebased onto r700 (`dcbe0a9a`); r700 anchors re-captured; line refs re-located on r700.  Decisions:
+* **`mmvf.cu`:** `mul_mat_vec_f_vb` already refuted in session 9 (pointer only); F16 `ne11 <= 5` band closed — no F16 MUL_MAT weights in any campaign pack (Flash-Next's only F16 tensor is `ple_conv1d` [4,10240], a conv weight).
+* **`mmvq.cu`/`mmvq.cuh`:** `MUL_MAT_ID` band already tuned/guarded on r700 (RDNA3 8-wide floor, `GGML_CUDA_DISABLE_MMVQ_MOE_BAND`); cat2 Q6_K already admits RDNA3_5 (fires Flash-Next halo `row_concat_cat2: iq4_xs + q6_K`), RDNA3_0 excluded by Q6_K 8-warp vs 1-warp config; **validated win: RDNA3_5 verify-width row-block rule at `ncols_dst 5..8`, non-Q8_0** (Glimmer npl8 TG **65.7→89.0 t/s (~+35 %)**, NemoChonk GSQ npl8 **+4.2 %**, Qwen4 flat, Flash-Next +0.8 %, npl4 flat; width probe PASS maxdiff 0; `MUL_MAT` 4132/4132; MTP four-axis Qwen4 halo healthy; patch `patches/2026-12-30-i7-mmvq-rdna35-verify-rpb5-noq8.diff` — **needs new env kill-switch approval**, no existing env covers it); RDNA3_5 single-token `two_rows` refuted (Qwen4/Nemo/MXFP4 flat/negative).
+* **`mmq.cu`/`mmq.cuh`:** small-M Q8_0 J=128→64 (`:377,:719`) refuted (Qwen4 halo pp2048 −1.1 %); few-row narrow-tile fallback (`:735`) mixed/refuted (Qwen4 −1.3..−1.4 %, Nemo MXFP4 +0.8..1.2 %); k-quant hipBLASLt route (`:1153` + `mm.cu`) blanket RDNA3 port refuted (gfx1100 Glimmer −7 %, gfx1151 Qwen4 −1.5 %, though Glimmer gfx1151 +14..16 % at ub2048 is a shape-scoped residual); `mmvq_extended_rows` RDNA3_0 reach probe found no quantized dense pair (only Nemo bf16 M=24) → closed unreachable.
+* **`gated_delta_net.cu`:** default f32; `--act-type bf16` works via sequential GDN fallback on gfx11 and is neutral/faster on halo (pp512 875 vs 768–841, pp2048 1313–1353 vs 1276–1304, tg ~56); hi/lo is gfx12-WMMA opt-in only → closed, no port (`TODO` #507 tracking).
+* **`hc-mix.cu`:** `hc_pipe` RDNA3_5 refuted (decode flat, pp flat/slightly worse); `exact_nw` RDNA3_0 narrow retune refuted (Qwen4 tg1024 −1.5 %); RDNA3_5 `exact_nw=2` matches its table and is left.
+* **`norm.cu:864`:** narrow RMS norm verified default-ON on r700 (`narrow=110` fingon / `150` halo Qwen4, anchors unchanged) → closed.
+* **`gdn-conv-store.cu:94`:** arch-gate reach probe on Qwen4/NemoChonk both boxes produced only `GDN_CONV_DIRECT T=2`, no `GDN_CONV_STORE` → closed unreachable on r700.
+**No open I7 sub-items remain.** One validated win pending the maintainer's new-env approval; all other experiments backed up as instruments in `patches/README.md`.
+
 * `mmvf.cu`: RDNA4-only `mul_mat_vec_f_vb` vector-block matvec (`:899`) and F16 band `ne11 <= 5` vs RDNA3
   `<= 3` (`:1615`; RDNA3/RDNA4_M `<= 3` at `:1612`).  Affects dense decode/verify for both families.
 * `mmvq.cu` / `mmvq.cuh`: RDNA4 per-arch `MUL_MAT_ID` batch band (`:325`), cat2 Q6_K (`:1691`), and the RDNA4

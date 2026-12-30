@@ -1,5 +1,16 @@
 # wip/rdna4-to-rdna3 — porting RDNA4-only optimizations to RDNA3 / RDNA3.5
 
+**Current state (2026-12-30, session 10):** the campaign branch is rebased onto **r700**
+(`v20-96585a55b-r700`, base `96585a55b`, tree `f2f159bce894043d547a86c224d77160bc9eef59`, derived tip
+`d3d092784`; rebased onto r700 at `dcbe0a9a` before the session-10 record commit).  **I7 tuning parity is COMPLETE experimentally**
+(session 10, §S14, record [`results/r701-i7-tuning-parity-rdna3.md`](results/r701-i7-tuning-parity-rdna3.md)):
+one validated RDNA3_5 win (verify-width row-block rule, patched and backed up; needs maintainer approval for a
+new env kill switch before promotion); every other I7 sub-item measured and closed/refuted with numbers and
+instruments.  I6 / I2 / I9 are COMPLETE experimentally (§S11-§S13) and awaiting the later promotion step; the
+r692/r696 shipments below are the published baseline (latest published release is `r700`).  Both boxes were
+restored to clean r700 and rebuilt; r700 anchors: Qwen4 fingon `01bd36d716b0` / halo `705847fd24a5`,
+NemoChonk `03538c6bf922`, Glimmer `ffae1bf513fd`, Flash-Next `7a8734a9f1a6`.
+
 **Status: OPEN — I5 A+B + indexer4 default, I3 residual routed k-quants, I4 NemoChonk fusions, I8 Q4KW gfx11
 opt-in and gfx1151 MMQ_FEW_MULTI are SHIPPED in release `v20-96585a55b-r696`** (on top of the r692 I1 QSA3 /
 I3 IQ+Q2_0 shipment).  The r696 release was cut from the campaign branch rebased onto r695 `origin/main`:
@@ -22,12 +33,12 @@ Release `v20-96585a55b-r696`: base `96585a55b`, tree `481d50543e0e91e83045d4ad64
 `a44257902`, 20 official + `0300` = 21 default blocks, 0 optional; no block added, renumbered or retired and no
 `TODO` handle taken.  Full evidence: [`results/r696-promotion.md`](results/r696-promotion.md),
 `WORKLOG.md` 261229.036, `patches/README.md` 261229.036, `INVARIANTS.md` r696, `GREEDY-PURITY.md` §148.
-**The campaign remains open** for I6 MoE plumbing (gfx1100/gfx1151; session 7 ported/validated the MoE plumbing
-three items experimentally in §S11, not folded — only the co-launch reach remains), I7 tuning parity and the
-recorded I4/I8/I3 residuals — see [`ITEMS.md`](ITEMS.md) and
-[`HANDOVER.md`](HANDOVER.md).  **I2 Qwen4/Flash-Next QSA/indexer parity is COMPLETE experimentally** (session 8,
-§S12, patch awaiting the fold decision).  **I9 Flash-Next specifics is COMPLETE experimentally** (session 9,
-§S13, all sub-items decided, no new code; the gfx1100 Flash-Next arm now runs and reads the halo anchor).
+**The campaign remains open** for the later promotion step (the maintainer's plan: promote all patches after I7
+completes; I7 is now complete), plus the recorded I4/I8/I3 residuals — see [`ITEMS.md`](ITEMS.md) and
+[`HANDOVER.md`](HANDOVER.md).  **I6 MoE plumbing** (session 7, §S11), **I2 Qwen4/Flash-Next QSA/indexer parity**
+(session 8, §S12) and **I9 Flash-Next specifics** (session 9, §S13) are COMPLETE experimentally, not folded;
+**I7 tuning parity is COMPLETE experimentally** (session 10, §S14) — one validated win pending new-env approval,
+the rest refuted/closed.
 Historical/refuted artifacts and the I5 C / `mul_mat_vec_f_vb` instruments stay backed up in
 [`patches/`](patches/README.md).
 
@@ -68,8 +79,8 @@ recorded with its instrument.
 
 | box | arch | memory | build |
 |---|---|---|---|
-| `fingon` (local) | gfx1100 (RX 7900 XTX, RDNA3_0) | 24 GiB VRAM, 64 GiB RAM, ROCm 10.2 | r690 tree `62296b893` |
-| `halo` | gfx1151 (Radeon 8060S, RDNA3_5) | 123 GiB unified, ROCm 10.2 | r690 tree `62296b893` |
+| `fingon` (local) | gfx1100 (RX 7900 XTX, RDNA3_0) | 24 GiB VRAM, 64 GiB RAM, ROCm 10.2 | r700 tree `d3d092784` |
+| `halo` | gfx1151 (Radeon 8060S, RDNA3_5) | 123 GiB unified, ROCm 10.2 | r700 tree `d3d092784` |
 
 * **Qwen4-35B-A3B GSQ-RCO-IQ3_S**: `qwen4exp`, 41 blocks, 256 experts, 16 q / 2 KV (GQA 8), head 256, GDN
   hybrid, QSA, HC, PLE.  Shard 1 is 16.6 GiB; the second shard is the shared Q8_0 ngram/PLE file (`--ple` is
@@ -619,6 +630,35 @@ env/option/block/TODO.  All oracles on clean r696 (tree `481d50543e0e…`); boxe
   Flash-Next shapes (the two HC up projections [320,10240]) are served by the fused BF16 HC up kernel by
   default (`hc up: up=bf16-band320`), so the relaxed gate is unreachable on the shipping graph.  Not promoted.
 
+### S14 — I7 tuning parity on RDNA3_0 / RDNA3_5 (session 10, 2026-12-30, r700 base, COMPLETE experimentally)
+
+Record [`results/r701-i7-tuning-parity-rdna3.md`](results/r701-i7-tuning-parity-rdna3.md); patch backups in
+[`patches/README.md`](patches/README.md); no delivery patch/block/env/TODO touched.  Rebased onto r700
+(`dcbe0a9a`), verified the I2/I6/I9 backups still apply, synced/built both boxes on r700, re-anchored text
+(Qwen4 `01bd36d716b0` fingon / `705847fd24a5` halo, NemoChonk `03538c6bf922`, Glimmer `ffae1bf513fd`, Flash-Next
+`7a8734a9f1a6`), shlib 16/16 + GPU faults clean both.
+
+* **Validated win (RDNA3_5 verify-width row-block):** apply the RDNA4 multi-row row-block rule on
+  `MMVQ_PARAMETERS_RDNA3_5` for `ncols_dst 5..8` except `Q8_0` (`mmvq-rdna-params.cuh` + the `rpb_w` guard in
+  `mmvq.cu`).  Halo `llama-batched-bench -npp 512 -ntg 128 -npl 1,4,8`: Glimmer `npl=8` TG **65.7 → 89.0 t/s
+  (+35 %)**, total +20 %; NemoChonk GSQ `npl=8` **+4.2 %**; Qwen4 flat; NemoChonk MXFP4 flat; Flash-Next +0.8 %;
+  `npl=4` flat everywhere.  Width probe Glimmer P4096 ub512 `width_purity=PASS` maxdiff 0; `MUL_MAT` 4132/4132
+  halo; MTP four-axis Qwen4 halo `-n 2000` healthy (R/P/C/K acceptance 0.484/0.466/0.582/0.651, MTP > plain all
+  axes); text anchors unchanged.  Patch
+  `patches/2026-12-30-i7-mmvq-rdna35-verify-rpb5-noq8.diff`.  **Open finding:** no existing runtime env covers
+  this RDNA3_5 rule, so a new kill-switch env needs maintainer approval before promotion.
+* **Refuted / closed (numbers + instruments kept):** `mmvf` `mul_mat_vec_f_vb` pointer (session 9) and F16 band
+  no reach (no F16 MUL_MAT weights in the four packs); `mmvq` `MUL_MAT_ID` band already tuned on r700, cat2
+  Q6_K already RDNA3_5 (fires Flash-Next) / RDNA3_0 nwarps mismatch, RDNA3_5 single-token `two_rows` flat/negative;
+  `mmq` small-M Q8_0 J=64 −1.1 % Qwen4, narrow-tile fallback mixed (Qwen4 −1.3 % vs Nemo MXFP4 +0.8 %),
+  k-quant hipBLASLt route blanket RDNA3 port refuted (gfx1100 Glimmer −7 %, gfx1151 Qwen4 −1.5 %, Glimmer
+  gfx1151 +14..16 % shape-scoped residual), `mmvq_extended_rows` no quantized reach; GDN bf16/hilo closed
+  (opt-in only; `-at bf16` neutral/faster via sequential fallback); `hc_pipe` RDNA3_5 refuted, `exact_nw`
+  RDNA3_0 narrow retune −1.5 % decode; `norm` narrow verified default-ON (`narrow=110/150`); `gdn-conv-store`
+  unreachable on r700 (only `GDN_CONV_DIRECT T=2`, never `GDN_CONV_STORE`).
+* **Carried findings:** `gate-hc-fusions.sh` BF16-hc pipe-census/anchors; `gate-ple-conv.sh` unserved-iGPU arm
+  labelling on fingon; E9c new-env approval; gfx1151 dense-Q4_K hipBLASLt shape-scoped route possible future work.
+
 ## Backlog (full register in [`ITEMS.md`](ITEMS.md))
 
 | id | item | models | status |
@@ -630,7 +670,7 @@ env/option/block/TODO.  All oracles on clean r696 (tree `481d50543e0e…`); boxe
 | `I4` | NemoChonk/Qwen4/Flash-Next RDNA4-only exact fusions → RDNA3 (GDN front/tail/conv+front/store, FFN-act q8_1/xsplit/up-act, HC read/write norm, mmvq decode folds, router+shexp co-launch, MMB MXFP4 tail tiling) | both families + Flash-Next (BF16 HC) | **SHIPPED in `v20-96585a55b-r696` (blocks `0007`/`0011`/`0012`/`0014`/`0016`/`0019`, S10; exact KLD `-0.000000/100.000 %` gfx1100 and `0.000000/100.000 %` gfx1151 vs all switches off)**; residuals kept: HC write/write+read fold only on F32-mix packs (MXFP4 `hc_*_mix` is BF16), GDN direct-store refuted, shexp co-launch graph-order gap, cat2/mixed + mmid mark unreached, qkvz Q6_K unreached, MMB MXFP4 tail/compact/up-act not justified.  **NemoChonk: session 1 (GDN front/tail/conv+front, HC read-norm/tiny-K) + session 2 (S6b) ported/validated on gfx1100 AND gfx1151 — norm narrow, gfx1151 GDN gate/beta+rows, mmvq folds, qkv direct (Q8_K_XL + BF16 dense opt-in), router+topk bias fold, FFN-act Q8_1/xsplit; text identical, KLD `0.000000/100.000 %` each (qkv `-0.000010`, narrow `-0.000009`), gfx1151 tg1024 +0.15..1.1 % per group, qkv pp512 +1.6..2.1 %; not folded.  Records: `results/r692-nemochonk-i4-fusions-*.md` + `results/r692-nemochonk-i4-session2-*.md`.  Residuals/reach: HC write fold only on F32-mix packs (MXFP4 BF16 mix); GDN direct-store refuted; shexp-down co-launch graph-order gap; MMB MXFP4 tail/compact/up-act dead/not justified; cat2 mixed/mmid mark unreached; qkvz Q6_K unreached; up-act epilogue dead on all arches** |
 | `I5` | NemoChonk sparse attention + indexer RDNA4 gates (direct sparse prefill, head-256 sparse WMMA, Q8_0 sparse tile decode, derived kq mask + dense-parts indexer, Q8 indexer WMMA) | NemoChonk + shared indexer paths | **A+B + RDNA3_0 indexer4 default SHIPPED in `v20-96585a55b-r696` (blocks `0012`/`0014`/`0016`, S10; family-switch KLD PASS both boxes, combined gfx1100 `0.001378/98.266 %` vs control `0.001412/98.413 %`, gfx1151 `0.001282/98.486 %` vs `0.001377/98.242 %`; Qwen4 flip `-0.000007/100.000 %`); C Q8_0 sparse-tile decode remains an instrument ONLY, NOT promoted (decode-width KLD gate FAIL 0.001494/97.997 % vs control 0.001703/98.095 %, marginal +0.6 % @32K, backup kept); residuals: sparse thresholds at intermediate depths, RDNA3_5 q8 dense decode indexer, Qwen4 deep-64MiB threshold (I2)** |
 | `I6` | MoE plumbing on gfx1100/gfx1151: routed-compact MMQ (`mmq.cuh:967`), 512-expert id helper (`mmid.cu:489`), 512-expert/BF16-router topk-moe verify (`topk-moe.cu:307`), router+shexp co-launch (`try-fuse.cu:6578`) | NemoChonk, Flash-Next, Qwen4 routed | **experimental session 7 (2026-12-30, S11): routed-compact MMQ + IQ bands, `mm_ids_helper_512_10`, BF16-router 512-expert fold all admit RDNA3_0/RDNA3_5** — op matrix 1805/1805 both boxes, anchors identical, census fires, Qwen4 ub256 +0.45/+0.68 %, helper +0.28..0.83 % halo, Flash-Next tg128 +0.45 %; patch `patches/2026-12-30-i6-moe-plumbing-rdna3.diff`; **not folded**; residual: router+shexp co-launch graph-order reach (NemoChonk), gfx1151 Q8_0 down nwarps=2 packing if it arms |
-| `I7` | RDNA4 decode/prefill tuning rows → RDNA3 (FA band fetch-ahead/head-256 rows, `mmvf` band/`mul_mat_vec_f_vb`, `mmvq`/`mmq` J rows, `norm` narrow, GDN bf16/hilo, HC exact nw) | all | open; lower priority until I1-I5 measured |
+| `I7` | RDNA4 decode/prefill tuning rows → RDNA3 (`mmvf` band/`mul_mat_vec_f_vb`, `mmvq`/`mmq` J rows and shape tables, `norm` narrow, GDN bf16/hilo, HC exact nw / pipe, `gdn-conv-store` reach) | all | **COMPLETE experimentally (session 10, S14, r700)**: one validated RDNA3_5 win — verify-width row-block at ncols 5..8 non-Q8_0 (Glimmer npl8 +35 %, NemoChonk GSQ +4.2 %, width probe PASS, MUL_MAT 4132/4132, MTP four-axis healthy; patch `patches/2026-12-30-i7-mmvq-rdna35-verify-rpb5-noq8.diff`, **new-env kill-switch approval needed**); everything else refuted/closed (`mmvf` F16 no reach / `mul_mat_vec_f_vb` session 9; `mmvq` band already tuned, cat2 RDNA3_5 admitted, single-token two_rows refuted; `mmq` small-M J/narrow-tile refuted, k-quant hipBLASLt route refuted, extended_rows no quantized reach; GDN bf16/hilo opt-in only; hc_pipe RDNA3_5 + exact_nw RDNA3_0 refuted; norm narrow verified; gdn-conv-store unreachable). Record `results/r701-i7-tuning-parity-rdna3.md`; not folded |
 | `I8` | **Glimmer dense Q4_K**: port/adapt Q4KW (gfx12 WMMA -> gfx11 fragment layouts, pure-INT32 decode + FP16-WMMA prefill), plus gfx1151 `MMQ_FEW_MULTI` and any dense-Q4_K gaps | Glimmer Q4_K quants | **SHIPPED in `v20-96585a55b-r696` (blocks `0007`/`0012`/`0016`, S10)**: Q4KW gfx11 prefill-only over original layout, **opt-in default OFF on gfx11** (`GGML_CUDA_Q4KW=1`; RDNA4 Q4KW default ON since r695), documented in HIGH-SPEED.md; prefill KLD `0.000389/99.153 %` gfx1100 / `0.000400/98.892 %` gfx1151, decode ub1 exact, text identical both boxes; ruuts MIT credit/NOTICE extended; weighted 16-row fixture present from r695 (3/3 with census); gfx1151 `MMQ_FEW_MULTI` admitted (gate 85 PASS). Residual: Q4KW breadth (Q5_K/Q6_K on gfx11, routed/MoE), RDNA4 repacked-decode re-measure, gfx1151 MMQ_FEW Q4_K `2xint2` loader gap** |
 | `I9` | **Flash-Next specifics**: Q2_0/IQ routed coverage, BF16 router + 512-expert MoE plumbing, BF16 HC/PLE paths, QSA3 GQA-12 (covered by `I1`), q8_0 indexer keys | Flash-Next | **COMPLETE experimentally (session 9, S13): gfx1100 arm now runs (`-ncmoe 48 -ot per_layer_token_embd.*=CPU --load-mode dio --lazy-mode on`, anchor `7a8734a9f1a6` == halo, peak 46 GiB/0 swap); `c.bf16_dense` RDNA4 default refuted on RDNA3 (-16.5 % pp2048 halo / -6.3 % fingon); BF16 HC gate-hc-fusions all arms identical + `[bf16-band320]` census (both boxes), hc_gate_mix BF16 opt-in fires; PLE lazy manager + advise-once halo PASS 13/13 + ple-conv PASS both; q8_0 indexer path 374/374 + 30/30 + text identical; 512/10 MoE: routed exact 576 launches/op matrix, `mmid_512_10`/routed-compact/BF16-router/shexp co-launch all fire+win with the I6 patch on gfx1100; dense Q2_0 (30 shexp downs) stock MMQ/MMVQ, `MUL_MAT q2_0` 85/85; `gate-qsa-multiseq-purity.sh` halo 21/21 GQA-12; `mul_mat_vec_f_vb` gfx11 port refuted/flat (instrument `patches/2026-12-30-i9-mmvf-vb-gfx11.diff`)**; record `results/r697-i9-flashnext-rdna3.md`; no new code, no open sub-items |
 
