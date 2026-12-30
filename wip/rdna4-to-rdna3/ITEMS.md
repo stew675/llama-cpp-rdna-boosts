@@ -67,9 +67,11 @@ Sub-items (each independent; measure before touching):
    also default-on for gfx1100, so prefill below the selection width stays dense.  Re-measure both on gfx1100
    (this overlaps `wip/rdna4-decode-survey/` I4, which targets the RDNA4 constant); a change is one constant
    plus a record.
-2. **Fused 4-head indexer policy / Q8_0 keys.** `lightning-indexer.cu:1203-1232`: RDNA3_0 WMMA4 is opt-in OFF
-   (`GGML_CUDA_LIGHTNING_INDEXER4_GFX1100=0`), Q8_0 keys are RDNA4-only (`k_q8`, `:1231`), derived-mask form is
-   RDNA4-only (`:1224`), and RDNA4 gets the separate `qsa_indexer_gfx12_{batch,pack}` kernels (`:876-1195`).
+2. **Fused 4-head indexer policy / Q8_0 keys.** `lightning-indexer.cu:1203-1232`: **r696 SHIPPED** the RDNA3_0
+   WMMA4 default-ON flip (`GGML_CUDA_LIGHTNING_INDEXER4_GFX1100=0` kill switch), gfx11 Q8_0-key WMMA4 arm and
+   the gfx11 derived-mask branch (`r696-i5-indexer4-gfx1100` / `r696-i5-nemochonk-sparse-indexer-rdna3`);
+   remaining I2: Qwen4 deep-context 64 MiB threshold policy (`qwen4exp.cpp`), RDNA4 `qsa_indexer_gfx12_*`
+   parity (already shipped r680), RDNA3_5 q8 dense decode indexer.
    `qwen4exp.cpp:3153-3156` additionally requires `score_bytes > 64 MiB` before using the fused op on RDNA3_0.
    The one-line Q8_0-key pilot (`patches/2026-12-29-q8-indexer-wmma4.diff`) measured **flat** on Qwen4
    (README §S2) — closed for Qwen4; the RDNA4 derived-mask form and the `indexer_relu_sum` fusion
@@ -96,7 +98,9 @@ the plain pool temporaries).  Patch `patches/2026-12-29-routed-exact-iq-gfx11.di
 +1.6..+3.9 % / S_TG unchanged; `check-shlib-symbols.sh` clean; no GPU faults.  Performance: Qwen4 GSQ prefill
 pp512 +3.3..+4.8 %, pp4096 +2.7..+4.3 %, pp16384 +3.5 %, pp32768 +3.2..+3.6 %, tg128 flat; Flash-Next
 pp4096 **+15.4..+16.3 %**; NemoChonk GSQ fingon (host-expert) pp512 flat (I/O-bound, not a kernel verdict).
-**Progress 2026-12-29 session 4 — routed k-quants EXPERIMENTAL, not folded:** the same gfx11 routed harness
+**Progress 2026-12-29 session 6 — SHIPPED in `v20-96585a55b-r696` (block `0016`):** the routed `Q4_K`/`Q5_K`/`Q6_K` work below was validated on the final tree (op matrix q4_K 181/181, q5_K 24/24, q6_K 24/24; fusion q4_K 170/170; Qwen4 Q4_K_S gfx1100 KLD exact `-0.000010 / 100.000 %`, Q4_K_M gfx1151 `0.000000 / 99.995 %`, text identical; no new env).  Record `results/r696-promotion.md`, numeric row `r696-routed-kquant-gfx11`.  Historical session-4 notes:
+
+**Progress 2026-12-29 session 4 — routed k-quants (now shipped in r696):** the same gfx11 routed harness
 now serves `Q4_K` (WTYPE 9), `Q5_K` (10) and `Q6_K` (11) in both `mmb_routed_exact_gemm_kernel` and
 `mmb_routed_exact_glu_kernel`, matching the dense gfx11 `mmb_kquant_exact_gemm_kernel` arithmetic (DS4
 `half2(d,sum)` activation for Q4_K/Q5_K, D4 float `d` + per-16 scales for Q6_K), with the routed activation
@@ -109,9 +113,7 @@ q5_K 24/24, q6_K 24/24, fusion q4_K 170/170 both boxes; Qwen4 Q4_K_S/M greedy te
 (Q4_K_S), `-0.000000/99.993 %` (Q4_K_M fingon), `0.000000/99.995 %` (Q4_K_M halo); census q4k/q5k/q6k
 firing; fingon Q4_K_S prefill +0.8..+2.4 %, tg128 flat; halo Q4_K_M pp512 +0.9..+2.8 %, pp2048 +0.5..+0.6 %,
 pp4096 neutral/−1 %; batched S_PP +0.5..+3.5 %; shlib + GPU faults clean.
-**Remaining I3 work:** routed `Q4_K`/`Q5_K`/`Q6_K` is ported experimentally (session 4) and needs a
-maintainer fold decision plus a gfx1151 big-tile look (pp4096 neutral/−1 % vs stock routed-compact MMQ);
-`IQ1_M` still uncovered on both arches (RDNA4 doesn't cover it either); gfx1100 Flash-Next arm still owed.
+**Remaining I3 work:** gfx1151 big-tile tuning (pp4096 neutral/−1 % vs stock routed-compact MMQ) remains a residual; `IQ1_M` still uncovered on both arches (RDNA4 doesn't cover it either); gfx1100 Flash-Next arm still owed.
 The shipped IQ/Q2_0 arm is documented in `DIAGNOSTIC.md` §10.12 / `ENVIRONMENT.md` §10.11 with numeric rows
 `r692-routed-iq-gfx11` and `r692-routed-q20-rdna35`.
 
@@ -154,6 +156,8 @@ The shipped IQ/Q2_0 arm is documented in `DIAGNOSTIC.md` §10.12 / `ENVIRONMENT.
 All of these are exact kernels verified bit-identical on RDNA4; the current gate is an arch policy rather than
 a hardware requirement (plain HIP/C++ kernels, most already have env kill switches).  Port = relax the gate to
 `RDNA3_0`/`RDNA3_5`, verify text + KLD, then A/B.  Group them so each group has one oracle and one census:
+
+**Progress 2026-12-29 session 6 — SHIPPED in `v20-96585a55b-r696` (blocks `0007`/`0011`/`0012`/`0014`/`0016`/`0019`):** the session-1 + session-2 groups below were folded by last-touch with all existing kill switches kept; final-tree KLD vs all I4 RDNA3 switches off: gfx1100 `-0.000000 / 100.000 %`, gfx1151 `0.000000 / 100.000 %`; full evidence `results/r696-promotion.md`, numeric row `r696-nemochonk-i4-rdna3`.  The session-1/2 experimental notes below remain as the historical record.
 
 **Progress 2026-12-29 (NemoChonk gfx1100, experimental; record `results/r692-nemochonk-i4-fusions-fingon.md`):**
 four groups ported as `RDNA4` → `RDNA3 || RDNA4` gate relaxations and validated on `fingon` (text identical
@@ -260,7 +264,9 @@ throughput.
   `gate-nemochonk-decode.sh` on gfx11, NemoChonk text anchors (dense vs sparse family-switch KLD row from
   r656/r667), and long-context decode timing with heat pinned.
 
-**Progress 2026-12-29 session 5 — experimental, not folded (record `results/r692-i5-sparse-and-indexer-rdna3.md`,
+**Progress 2026-12-29 session 6 — SHIPPED in `v20-96585a55b-r696` (blocks `0012`/`0014`/`0016`):** I5 A+B were folded with the `GGML_CUDA_LIGHTNING_INDEXER4_GFX1100` default ON flip for RDNA3_0 (`=0` kill switch); full evidence `results/r696-promotion.md`, numeric rows `r696-i5-nemochonk-sparse-indexer-rdna3` / `r696-i5-indexer4-gfx1100`.  **I5 C was NOT promoted** (instrument only; backup kept).  The session-5 notes below remain historical.
+
+**Progress 2026-12-29 session 5 — experimental (A+B now shipped in r696; C instrument only; record `results/r692-i5-sparse-and-indexer-rdna3.md`,
 README §S9; patches `patches/2026-12-29-i5-*.diff`):**
 * **Direct sparse prefill + head-256 sparse WMMA (A, recommended, validated gfx1100 + gfx1151):** the
   `direct_sparse` graph gate and `fattn.cu` head-256 sparse MMA admission/chooser preference now accept
@@ -350,6 +356,7 @@ README §S9; patches `patches/2026-12-29-i5-*.diff`):**
     carry the numeric family-switch policy (prefill KLD already PASS 0.000044/99.609 % on gfx1201; a
     decode-width KLD point and an RDNA3 family-switch row are owed).  Credit/licensing (`third_party/ruuts/`,
     `CONTRIBUTORS.md`) must travel before any promotion.
+  * **Progress 2026-12-29 session 6 — Q4KW gfx11 + gfx1151 MMQ_FEW_MULTI SHIPPED in `v20-96585a55b-r696`** (blocks `0007`/`0012`/`0016`): Q4KW gfx11 stays **opt-in default OFF** (`GGML_CUDA_Q4KW=1`; RDNA4 default ON unchanged), documented in HIGH-SPEED.md; ruuts MIT credit/NOTICE/third_party extended; weighted multiple-of-16 `MUL_MAT q4_K` fixtures present from r695 and pass 3/3 with census on both boxes; gfx1151 `MMQ_FEW_MULTI` one-line admit + gate 85 PASS.  Final evidence `results/r696-promotion.md`, rows `r696-q4kw-gfx11` / `r696-mmq-few-multi-gfx1151`.  Historical session-3 notes below:
   * **Progress 2026-12-29 (session 3, experimental; record `results/r692-q4kw-gfx11-port.md`, patches
     `patches/2026-12-29-q4kw-gfx11-prefill-only.diff` + `patches/2026-12-29-mmq-few-multi-gfx1151.diff`):**
     the first gfx11 port (repacked layout + WMMA decode, kept as `patches/2026-12-29-q4kw-gfx11-port.diff`

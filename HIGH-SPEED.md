@@ -86,16 +86,20 @@ only help a specific weight type or architecture, or are A/B/diagnostic arms rat
   MMQ, so greedy text is not guaranteed bit-identical and the arm stays opt-in.  Unset
   `GGML_CUDA_MMB_DENSE_TYPES` to return to the exact default.  The performance and KLD numbers are the reporter's
   gfx1100 (RX 7900 XTX, Windows, TheRock ROCm 10.3, r595) measurements, not reproduced in this repo.
-* `GGML_CUDA_Q4KW=1` — Q4KW dense `Q4_K` prefill (FP16-WMMA over the original `block_q4_K` layout on
-  gfx11; the RDNA4 arm is the in-place repack + INT32-WMMA decode snapshot).  **Default OFF**, opt-in lossy
-  prefill switch: on Muse Glimmer 1.5 30B Q4_K_XL it measured **+14.7..15.6 %** pp512/pp2048/pp4096 on gfx1100
-  (RX 7900 XTX) and **+15.3..16.5 %** on gfx1151 (Radeon 8060S), with **decode unchanged** (tg128 parity on
-  both boxes) and prefill-logit family-switch mean KLD **0.000396 / 99.022 %** (gfx1100) and **0.000391 /
-  98.794 %** (gfx1151).  It is still a numeric family switch: on Qwen4 35B-A3B GSQ (12 dense `Q4_K` weights
-  eligible) the measured point was 0.020691 / 94.412 % vs a same-kernel control 0.024325 / 93.824 %
-  (control-pass, over the absolute limits) and greedy text can move; `GGML_CUDA_Q4KW_GLU=0` /
-  `GGML_CUDA_Q4KW_CACHE=0` are the A/B kills.  Credit: kernels adapted from ruuts' MIT
-  `muse-glimmer-1.5-r9700` `q4kw-rdna4.cuh`.
+* `GGML_CUDA_Q4KW=1` — Q4KW dense `Q4_K` prefill on **gfx11** (RDNA3/RDNA3.5; FP16-WMMA over the original
+  `block_q4_K` layout, prefill-only, Q4_K weights only).  **Opt-in, default OFF on gfx11** — the RDNA4
+  layout-preserving Q4_K/Q5_K/Q6_K arm is default ON since r695 and uses `GGML_CUDA_Q4KW=0` as its kill
+  switch.  On Muse Glimmer 1.5 30B Q4_K_XL the gfx11 arm measured **+14.7..15.6 %** pp512/pp2048/pp4096 on
+  gfx1100 (RX 7900 XTX) and **+15.3..16.5 %** on gfx1151 (Radeon 8060S), with **decode unchanged** (tg128
+  parity on both boxes); prefill-logit family-switch mean KLD **0.000396 / 99.022 %** (gfx1100) and
+  **0.000391 / 98.794 %** (gfx1151) in the campaign, re-measured **0.000389 / 99.153 %** (gfx1100) and
+  **0.000400 / 98.892 %** (gfx1151) on the r696 tree, and the decode-width `--ub 1` point is exact
+  (`0.000001 / 100.000 %` gfx1100, `-0.000001 / 100.000 %` gfx1151).  It is still a numeric family switch:
+  on Qwen4 35B-A3B GSQ (12 dense `Q4_K` weights eligible) the campaign measured 0.020691 / 94.412 % vs a
+  same-kernel control 0.024325 / 93.824 % (control-pass, over the absolute limits) and greedy text can move;
+  `GGML_CUDA_Q4KW_GLU=0` / `GGML_CUDA_Q4KW_MULTI=0` are the A/B kills and `GGML_CUDA_Q4KW_CENSUS=1` is the
+  census (the old `_CACHE` name is gone: the Path B arm has no weight/activation cache).  Credit: kernels
+  adapted from ruuts' MIT `muse-glimmer-1.5-r9700` `q4kw-rdna4.cuh`.
 * `GGML_CUDA_MMB_ROUTED=1` — the legacy BF16 routed path (RDNA4's opt-in row); not a measured win over the
   default on RDNA4, and RDNA3/RDNA3.5 already default to the exact routed path.
 * `LLAMA_HC_GATEMIX=2` — a numeric opt-in arm (BF16 hyper-connection gate mix on RDNA4), not a general speed

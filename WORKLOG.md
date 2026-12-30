@@ -15,6 +15,76 @@ index below.  That is the whole roll-over: one move, one row.
 
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
+## 261229.036 (r696) -- `wip/rdna4-to-rdna3/` promotion: gfx11 I5 sparse prefill + derived indexer + RDNA3_0 indexer4 default, I3 routed k-quants, I4 NemoChonk exact fusions, I8 Q4KW gfx11 opt-in + gfx1151 `MMQ_FEW_MULTI`; release `v20-96585a55b-r696` prepared
+
+**Rebase and promotion only (no new block, no renumber, no new env, no TODO).**  Committed session 5's I5
+patches/records and rebased `rdna4-to-rdna3` onto `origin/main` `c8d95bd6` (r695, after preserving the untracked
+raw `.log` evidence in a backup and restoring it post-rebase; raw logs stay gitignored).  The r693-r695 releases
+had moved `origin/main` (bimodal, PR #687, RDNA4 Q4KW); next revision from the numeric tag suffix was r696.
+Folded the validated candidate source (`~/llama.cpp` branch `promote-r696-source`, `a71f7338d`) with
+`scripts/fold-into-blocks.py --fix-whitespace` onto the r695 chain (`base` `96585a55b`, old tip `6a9d56576`, new
+tree `481d50543e0e91e83045d4ad649e5815958977f1`, derived tip `a44257902`): block `0006`
+`tests/test-backend-ops/gemm.cpp`; `0007` `mmq-few.cuh`, `q4kw-rdna4.cuh`, `ssm-gate-beta-q8.cuh`,
+`topk-moe.cuh`; `0011` `ggml-cuda-gdn-arms.cu`; `0012` `gdn-conv.cu`, `lightning-indexer.cu`, `mm.cu`,
+`mmb.cuh`, `mmq.cu`, `norm.cu`, `topk-moe.cu`, `src/models/nemochonk.cpp`; `0014` `mmvq.cu`,
+`src/llama-graph.cpp`; `0016` `fattn.cu`, `ggml-cuda-try-fuse.cu`, `mmb.cu`, `mmq-few.cu`; `0019`
+`ggml-cuda.cu`.  No block added/renumbered/retired; whitespace OK; block syntax 73 within 76; rung
+reconciliation 0 unexplained / 0 moved / 3 new; closure within ratchet.
+
+**What shipped.**  (1) **I5 A+B + RDNA3_0 indexer4 default** — direct head-256 sparse prefill on RDNA3/RDNA3.5
+(`llama-graph.cpp` `direct_sparse` + `fattn.cu` AMD WMMA admit/preference), derived-mask dense-parts prefill
+indexer on gfx11 (`lightning-indexer.cu` gfx11 WMMA4 keyreg derived branch + RDNA3 Q8_0 keys + `nemochonk.cpp`
+`dense_parts`/`q8_dense`), and `indexer4_arch_enabled()` default ON for RDNA3_0
+(`GGML_CUDA_LIGHTNING_INDEXER4_GFX1100=0` kill switch; RDNA3_5/RDNA4 already on).  I5 C (Q8_0 sparse-tile
+decode) is **not** folded: instrument only (decode-width KLD gate failed `0.001494/97.997 %` vs control
+`0.001703/98.095 %`, marginal +0.56..0.77 % @32K), backup kept in `wip/rdna4-to-rdna3/patches/`.  (2) **I3
+residual** — routed-expert exact INT8-WMMA `Q4_K`/`Q5_K`/`Q6_K` (WTYPE 9..11) in `mmb.cu` block `0016`, same
+routed-exact harness, no new env (`GGML_CUDA_MMB_ROUTED=0` / `_TYPES` kills); census `q4k/q5k/q6k`.  (3)
+**I4** — validated NemoChonk/Qwen4 RDNA4-only exact fusions admitted on `RDNA3 || RDNA4` across blocks
+`0007`/`0011`/`0012`/`0014`/`0016`/`0019` with all existing kill switches preserved; residuals kept (HC write
+fold only on F32-mix packs, GDN direct-store refuted, shexp co-launch graph-order gap, cat2/mixed + mmid mark
+unreached, qkvz Q6_K unreached, MMB MXFP4 tail/compact/up-act not justified).  (4) **I8** — Q4KW gfx11
+prefill-only Q4_K port merged into the r695 Path B `q4kw-rdna4.cuh` (blocks `0007`/`0012`/`0016`), **opt-in
+default OFF on gfx11** (`GGML_CUDA_Q4KW=1`; RDNA4 remains default ON with `=0` kill switch), documented in
+`HIGH-SPEED.md`; ruuts MIT credit/notice extended (`third_party/ruuts/README.md`, `NOTICE`, `CONTRIBUTORS.md`);
+the r695 multiple-of-16 weighted `MUL_MAT q4_K` fixtures (`m=256,n=48,k=512`, `m=512,n=64,k=256`) already
+exercise the gfx11 path.  gfx1151 `MMQ_FEW_MULTI` one-line `RDNA3 || RDNA4` admit in `mmq-few.cu` block `0016`
+with `scripts/gate-rdna-verify-step.sh` (gate 85) updated and PASS on halo.
+
+**Validation (tree `481d50543e0e91e83045d4ad649e5815958977f1`, candidate tree identical on both boxes).**
+Whole-set `all` build rc 0 on `fingon` (gfx1100) and `halo` (gfx1151); `check-shlib-symbols.sh` 16/16 both
+boxes; `check-gpu-faults.sh` clean both; greedy anchors identical (Qwen4 GSQ `97 chars 01bd36d716b0` default/off/on,
+NemoChonk GSQ/MXFP4 `86 chars 03538c6bf922`, Glimmer `65 chars ffae1bf513fd` default/on/off, Flash-Next
+`82 chars 7a8734a9f1a6`).  **I5**: gfx1100 combined family-switch KLD `0.001378 / 98.266 %` vs same-kernel
+ub256 control `0.001412 / 98.413 %` (base PPL 6.7986, control 6.7970); gfx1151 `0.001282 / 98.486 %` vs
+control `0.001377 / 98.242 %` (base 6.7867, control 6.7888); Qwen4 gfx1100 indexer4 flip `-0.000007 /
+100.000 %` at ctx 16384 ub1024 vs env-off (control 0.019134 / 94.897 %, base 4.0130, control 4.0231) and
+`-0.000011 / 100.000 %` at ctx 8192 ub2048; `LIGHTNING_INDEXER` 374/374, `FLASH_ATTN_EXT` 8129/8129 both boxes;
+NemoChonk census fires derived indexer `derived=1 tokens=8192 ... parts=16`, sparse FA `ncols1=8 ncols2=8
+derived=1`, and the I4 censuses.  **I3**: `MUL_MAT_ID` (`GGML_CUDA_MMB_MIN_T=1`) q4_K 181/181, q5_K 24/24,
+q6_K 24/24 both boxes; `MUL_MAT_FUSION q4_K` 170/170; prefill KLD exact vs `GGML_CUDA_MMB_ROUTED=0`
+`-0.000010 / 100.000 %` (Qwen4 Q4_K_S gfx1100), `0.000000 / 99.995 %` (Q4_K_M gfx1151).  **I4**: prefill KLD vs
+all I4 RDNA3 kill switches off `-0.000000 / 100.000 %` gfx1100 and `0.000000 / 100.000 %` gfx1151.
+**I8**: Glimmer Q4KW prefill family-switch KLD `0.000389 / 99.153 %` gfx1100 (control `0.000001 / 100.000 %`)
+and `0.000400 / 98.892 %` gfx1151 (control `0.000000 / 100.000 %`), decode-width ub1 exact `0.000001` /
+`-0.000001` (100.000 %), weighted `MUL_MAT q4_K` fixture 3/3 both boxes with `Q4KW CENSUS`, gate 85 PASS halo
+(W16 `mmq_few_multi`, DFlash text `9c7d38614880`).  `scripts/validate-set.sh PASS`; `check-credit.sh` 67
+handles / 267 rows / 0 debt; `check-gen-docs.sh` OK; rung/closure/syntax/whitespace checks green.
+
+**Docs / records.**  `patches/README.md` 261229.036; `DIAGNOSTIC.md`/`ENVIRONMENT.md` §10.12, §64, §70, §73,
+§75, §81; `HIGH-SPEED.md`; `scripts/numeric-defaults.tsv` rows `r696-i5-nemochonk-sparse-indexer-rdna3`,
+`r696-i5-indexer4-gfx1100`, `r696-routed-kquant-gfx11`, `r696-nemochonk-i4-rdna3`, `r696-q4kw-gfx11`,
+`r696-mmq-few-multi-gfx1151`; `GREEDY-PURITY.md` §148; `INVARIANTS.md` r696; `MANIFESTS.md` current release +
+r696 verification row; campaign records `wip/rdna4-to-rdna3/results/r696-promotion.md`, `results/*r696*`,
+`patches/2026-12-29-r696-promotion-source.diff`, `README.md`/`ITEMS.md`/`HANDOVER.md`/`patches/README.md`/
+`results/README.md`, `wip/CAMPAIGNS.md`.
+
+**Residuals / not run here.**  Multi-device (`-sm tensor`/`-sm layer` 2+ devices) prefill KLD/text/server arms
+(1-GPU `fingon`, single-iGPU `halo`) remain delegated; default-model `gate-host-pool.sh` / `gate-nemochonk-*.sh`
+default paths (their default Flash-Next/UD-Q4_K_XL models are absent/different on these boxes) were not run —
+equivalent text/KLD/census/op-matrix arms ran on both boxes.  Campaign remains open for I6, I9, I2, I7 and
+recorded I3/I4/I8 residuals; I5 C stays instrument only.
+
 ## 261229.035 (r695) -- release actions: `v20-96585a55b-r695` tagged/pushed, personal fork `rdna-boosts` refreshed and pushed; container publish/verify owed (radiance worker build not waited on); multi-device and cross-arch arms residual/delegated
 
 **Release state.**  Promotion commit `a30a594da01c554b4751caaf387b2aeb859ab468` on `main` (fast-forwarded from `origin/main` `a072a6096` after rebasing the q4kw campaign branch and merging the promotion commit) tagged annotated **`v20-96585a55b-r695`** (tag object `609c99fe53a8b6b3ff35f78c6134153bd31df171`) and pushed to origin `main` + tag (`git ls-remote origin refs/heads/main refs/tags/v20-96585a55b-r695` -> `a30a594da` / `609c99fe5`); this post-release record commit follows it on `main`.  `release.json` = `v20-96585a55b-r695` (base `96585a55b`, base_tree `df62369cce6e7bd3ca402a48988487746f25455c`, tree `2baf972f658761236768066fd3b0f4f12f4fea1e`, derived tip `6a9d56576`, 20 official + `0300` = 21 default blocks, 0 optional).  Push used the HTTPS origin with the `gh` credential helper for this session because the SSH agent was unavailable; the remote URLs were restored afterward.

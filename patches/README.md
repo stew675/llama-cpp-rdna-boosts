@@ -53,6 +53,71 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261229.036 amendment (r696, `wip/rdna4-to-rdna3/` promotion): gfx11 I5 sparse prefill + derived indexer + RDNA3_0 indexer4 default, I3 routed k-quants, I4 NemoChonk exact fusions, I8 Q4KW gfx11 opt-in + gfx1151 `MMQ_FEW_MULTI` (`0006` + `0007` + `0011` + `0012` + `0014` + `0016` + `0019`)
+
+**What it carries.**  Rebased the campaign branch onto r695 and folded the validated changes by last-touch into
+existing layer blocks (no block added, renumbered or retired; no new env var; `0300` unchanged).
+
+* **I5 A+B + RDNA3_0 indexer4 flip (`0004` FA path data folded at last touch `0016`/`0014`/`0012`).**
+  `src/llama-graph.cpp` (`0014`) `direct_sparse` and `ggml/src/ggml-cuda/fattn.cu` (`0016`) head-256 sparse MMA
+  admission/chooser preference accept AMD WMMA `gfx >= 0x1100` (RDNA3/RDNA3.5); `lightning-indexer.cu` (`0012`)
+  gfx11 WMMA4 `qsa_indexer_wmma16_keyreg` gains the derived kq visibility branch (`cell_pos`/`tok_lo`/`tok_hi`) and
+  `supports_indexer4` admits derived + Q8_0 keys on RDNA3; `src/models/nemochonk.cpp` (`0012`) admits
+  `dense_parts`/`q8_dense` on RDNA3/RDNA3.5.  `indexer4_arch_enabled()` now defaults **ON for RDNA3_0**;
+  `GGML_CUDA_LIGHTNING_INDEXER4_GFX1100=0` remains the kill switch (RDNA3_5/RDNA4 were already on).  Existing kills:
+  `LLAMA_NEMOCHONK_SPARSE_ATTN=0`, `GGML_CUDA_LIGHTNING_INDEXER4_Q8=0`, `GGML_CUDA_LIGHTNING_INDEXER4_GFX1100=0`.
+  I5 C (Q8_0 sparse-tile decode) is **not** folded (instrument only: decode-width KLD gate failed
+  `0.001494 / 97.997 %` vs control `0.001703 / 98.095 %`; marginal +0.56..0.77 % at 32K).
+* **I3 residual routed k-quants (`0016`, `mmb.cu`).**  The gfx11 routed-exact INT8-WMMA harness gains
+  `Q4_K`/`Q5_K`/`Q6_K` (`WTYPE 9..11`) in both gemm and fused GLU, matching the dense gfx11 k-quant arithmetic
+  (DS4 for Q4_K/Q5_K, D4 + per-16 scales for Q6_K); no new environment variable — existing `GGML_CUDA_MMB_ROUTED=0`
+  and `GGML_CUDA_MMB_TYPES=<csv>` remain the kills; census gains `q4k/q5k/q6k` fields.
+* **I4 NemoChonk exact fusions on RDNA3/RDNA3.5 (`0011`, `0012`, `0014`, `0016`, `0019`).**  The validated
+  combined diff (`gdn-conv.cu`, `ggml-cuda-gdn-arms.cu`, `ggml-cuda-try-fuse.cu`, `ggml-cuda.cu`, `mm.cu`,
+  `mmb.cu`, `mmb.cuh`, `mmvq.cu`, `norm.cu`, `ssm-gate-beta-q8.cuh`, `topk-moe.cu`, `topk-moe.cuh`) relaxes the
+  RDNA4 arch gates to `RDNA3 || RDNA4` for GDN front/verify/tail/conv+front, HC read/write + RMS-norm prefill +
+  tiny-K, norm narrow, gfx1151 GDN gate/beta/row folds, mmvq decode folds (GDN epi direct, row-concat
+  cat/verify/mixed, GLU->Q8_1 mmid), q/k/v direct + qkvz reorder, router+topk bias fold (512-expert F32 T=1..4),
+  and FFN-act Q8_1 decode + xsplit.  All existing kill switches are preserved.  Residuals kept documented:
+  HC write/write+read fold only on F32-mix packs (MXFP4 `hc_*_mix` is BF16), GDN direct-store refuted, shexp
+  co-launch graph-order gap, cat2/mixed + mmid mark unreached, qkvz Q6_K unreached, MMB MXFP4 tail/compact/up-act
+  not justified.
+* **I8 Q4KW gfx11 prefill-only (`0007` `q4kw-rdna4.cuh` + `0012`/`0016` seams) + gfx1151 `MMQ_FEW_MULTI`
+  (`0016`, `mmq-few.cu`).**  `q4kw-rdna4.cuh` gains the gfx11 (RDNA3/RDNA3.5) Q4_K-only prefill-only Path B
+  kernels (original `block_q4_K` layout, no repack, shared narrow-width guard).  **gfx11 Q4KW is opt-in default
+  OFF** (`GGML_CUDA_Q4KW=1`; `=0` keeps off; RDNA4 keeps default ON with `GGML_CUDA_Q4KW=0` kill switch),
+  documented in `HIGH-SPEED.md`; `GGML_CUDA_Q4KW_GLU=0` / `_MULTI=0` / `_CENSUS=1` apply.  Credit: derived from
+  ruuts' MIT `ruuts/muse-glimmer-1.5-r9700` `q4kw-rdna4.cuh` (same pin `2ed2860f…`); `CONTRIBUTORS.md`
+  (register), `NOTICE`, `third_party/ruuts/README.md` extended.  The one-line
+  `ggml_cuda_mul_mat_q_few_multi_supported` admit `RDNA3 || RDNA4` admits gfx1151; `scripts/gate-rdna-verify-step.sh`
+  (gate 85) expects `mmq_few_multi` on gfx1151.  The multiple-of-16 weighted `MUL_MAT` q4_K fixtures added at r695
+  (`m=256,n=48,k=512` and `m=512,n=64,k=256`) already exercise the gfx11 path (3/3 both boxes with census).
+
+**Placement.**  `scripts/fold-into-blocks.py` onto r695 chain (`base` `96585a55b`, old tip `6a9d56576`, new tree
+`481d50543e0e91e83045d4ad649e5815958977f1`, derived tip `a44257902`): block `0006` `tests/test-backend-ops/gemm.cpp`;
+`0007` `mmq-few.cuh`, `q4kw-rdna4.cuh`, `ssm-gate-beta-q8.cuh`, `topk-moe.cuh`; `0011` `ggml-cuda-gdn-arms.cu`;
+`0012` `gdn-conv.cu`, `lightning-indexer.cu`, `mm.cu`, `mmb.cuh`, `mmq.cu`, `norm.cu`, `topk-moe.cu`,
+`src/models/nemochonk.cpp`; `0014` `mmvq.cu`, `src/llama-graph.cpp`; `0016` `fattn.cu`, `ggml-cuda-try-fuse.cu`,
+`mmb.cu`, `mmq-few.cu`; `0019` `ggml-cuda.cu`.  No block added/renumbered/retired, closure within ratchet,
+syntax 73 within 76, rung reconciliation 0 unexplained / 0 moved / 3 new; whitespace OK.
+
+**Evidence (tree `481d50543e0e91e83045d4ad649e5815958977f1`, derived tip `a44257902`, release
+`v20-96585a55b-r696`).**  I5 gfx1100 combined family-switch **0.001378 / 98.266 %** vs control 0.001412 / 98.413 %
+(base PPL 6.7986, control 6.7970), gfx1151 **0.001282 / 98.486 %** vs control 0.001377 / 98.242 % (base 6.7867,
+control 6.7888); Qwen4 gfx1100 indexer flip `-0.000007 / 100.000 %` ctx 16384 ub1024 (control 0.019134 / 94.897 %),
+greedy text default/off/on `97 chars 01bd36d716b0`; `LIGHTNING_INDEXER` 374/374 and `FLASH_ATTN_EXT` 8129/8129 both
+boxes.  I3 exact: Qwen4 Q4_K_S gfx1100 `-0.000010 / 100.000 %`, Q4_K_M gfx1100 `-0.000000 / 99.993 %`, gfx1151
+`0.000000 / 99.995 %`; op matrix q4_K 181/181, q5_K 24/24, q6_K 24/24, fusion q4_K 170/170 both boxes.  I4 exact:
+gfx1100 `-0.000000 / 100.000 %`, gfx1151 `0.000000 / 100.000 %` vs all switches off; censuses fire both boxes.
+I8: Glimmer Q4KW prefill KLD `0.000389 / 99.153 %` gfx1100 / `0.000400 / 98.892 %` gfx1151, decode ub1 exact
+`0.000001`/`-0.000001` / 100.000 %, greedy text identical `65 chars ffae1bf513fd` both boxes, weighted fixture 3/3
+both boxes with census; Qwen4 GSQ control-pass 0.020691/94.412 % vs 0.024325/93.824 % (over limits -> opt-in);
+halo gate 85 PASS (W16 `mmq_few_multi` fires, DFlash text `9c7d38614880`), `MUL_MAT` q4_K op matrix 229/229.
+Both boxes whole-set `all` build rc 0, `check-shlib-symbols.sh` 16/16, GPU journals clean; anchors Qwen4
+`01bd36d716b0`, NemoChonk `03538c6bf922`, Glimmer `ffae1bf513fd`, Flash-Next `7a8734a9f1a6`.  Records:
+`DIAGNOSTIC.md` / `ENVIRONMENT.md` §10.12, §64, §70, §73, §75, §81; `GREEDY-PURITY.md` §148; `INVARIANTS.md` r696;
+`scripts/numeric-defaults.tsv` rows `r696-*`; `wip/rdna4-to-rdna3/`; `WORKLOG.md` 261229.036.
+
 ### 261229.034 amendment (r695, `archive/work/q4kw-rdna4-general/` promotion): RDNA4 layout-preserving dense Q4_K/Q5_K/Q6_K prefill (`Q4KW`), default ON (`GGML_CUDA_Q4KW=0` restores stock) (`0006` + `0007` + `0012` + `0016`)
 
 **What it carries.**  The Path B RDNA4 dense prefill for **Q4_K / Q5_K / Q6_K** on `T > 32`, reading the

@@ -777,14 +777,16 @@ RDNA3.5, r655 extended them to RDNA3_0 and RDNA4 (`TODO` #496), and r669 decline
 
 ---
 
-### 10.11 Routed-expert exact IQ / Q2_0 on gfx11 (r692, default ON, exact)
+### 10.11 Routed-expert exact IQ / Q2_0 / k-quant on gfx11 (r692 + r696, default ON, exact)
 
 **On by default on RDNA3_0/RDNA3_5 (`gfx1100`/`gfx115x`), exact arithmetic.**  Block `0016` (last touch of
 `mmb.cu`) extends the gfx11 routed-expert exact INT8-WMMA harness to `IQ3_S`, `IQ3_XXS`, `Q2_0`, `IQ2_S`,
-`IQ2_XS` and `IQ2_XXS`, so Qwen4 GSQ-RCO-IQ3_S, NemoChonk GSQ-RCO-IQ3_S and Qwen3.8 Flash-Next GSQ-IQ3_XXS
-routed experts take the exact per-32 integer-WMMA path instead of stock MMQ.  Routed `Q4_K`/`Q5_K`/`Q6_K` and
-`IQ1_M` remain on stock MMQ.  Each type has a default-ON kill switch (setting it to `0` restores stock MMQ for
-that type; `GGML_CUDA_MMB_ROUTED=0` still disables the whole routed path):
+`IQ2_XS` and `IQ2_XXS`, and **r696** adds `Q4_K` (WTYPE 9), `Q5_K` (10) and `Q6_K` (11), so Qwen4
+GSQ-RCO-IQ3_S / UD-Q4_K, NemoChonk GSQ-RCO-IQ3_S and Qwen3.8 Flash-Next GSQ-IQ3_XXS routed experts take the
+exact per-32 integer-WMMA path instead of stock MMQ.  The k-quant arm adds no new environment variable: existing
+`GGML_CUDA_MMB_ROUTED=0` and `GGML_CUDA_MMB_TYPES=<csv>` are the kills.  `IQ1_M` remains on stock MMQ.  Each
+IQ type has a default-ON kill switch (setting it to `0` restores stock MMQ for that type; `GGML_CUDA_MMB_ROUTED=0`
+still disables the whole routed path):
 
 | variable | default | class | what it does |
 |---|---|---|---|
@@ -798,9 +800,11 @@ that type; `GGML_CUDA_MMB_ROUTED=0` still disables the whole routed path):
 Measured exact: prefill-logit `--ab` all-six-off vs default reads `-0.000010 / 100.000 %` on Qwen4 GSQ gfx1100
 and `-0.000000 / 100.000 %` on Flash-Next gfx1151; greedy text identical; `test-backend-ops -o MUL_MAT_ID`
 passes on both boxes with `GGML_CUDA_MMB_MIN_T=1`; Qwen4 GSQ prefill +2.7..+4.8 %, Flash-Next pp4096
-**+15.4..+16.3 %**.  Default-on rows `r692-routed-iq-gfx11` / `r692-routed-q20-rdna35` in
-[`scripts/numeric-defaults.tsv`](scripts/numeric-defaults.tsv).  The kill-switch order, census and oracles are
-in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §10.12.
+**+15.4..+16.3 %**.  The r696 k-quant extension is exact vs `GGML_CUDA_MMB_ROUTED=0`: Qwen4 UD-Q4_K_S gfx1100
+`-0.000010 / 100.000 %`, UD-Q4_K_M gfx1100 `-0.000000 / 99.993 %` and gfx1151 `0.000000 / 99.995 %`; op matrix
+q4_K 181/181, q5_K 24/24, q6_K 24/24 both boxes.  Default-on rows `r692-routed-iq-gfx11`,
+`r692-routed-q20-rdna35` and `r696-routed-kquant-gfx11` in [`scripts/numeric-defaults.tsv`](scripts/numeric-defaults.tsv).
+The kill-switch order, census and oracles are in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §10.12.
 
 *The kill-switches, census and oracles for this section are in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §10.12.*
 
@@ -1814,8 +1818,9 @@ mechanism, scope and gate 71 (`scripts/gate-server-text-reuse.sh`) are [`DIAGNOS
 
 ## 64. NemoChonk tensor split and decode folds (blocks `0000`/`0003`/`0005`/`0006`/`0007`/`0010`/`0011`/`0012`/`0016`, r591)
 
-The NemoChonk `-sm tensor` split and its RDNA4 decode folds add one tuning value here; the kill-switches,
-A/B arms and diagnostic censuses are in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §64.
+The NemoChonk `-sm tensor` split and its decode folds add one tuning value here; the kill-switches,
+A/B arms and diagnostic censuses are in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §64.  **r696** extends the exact decode/prefill
+folds to RDNA3/RDNA3.5 with all existing kill switches kept (no new variable; exact row `r696-nemochonk-i4-rdna3`).
 
 | variable | default | class | what it does |
 |---|---|---|---|
@@ -1840,7 +1845,7 @@ Both are bit-identical codegen changes, so `=0` is a diagnostic/A-B arm, never n
 ## 67. (pointer) RDNA verify-step savings and derived FA bitmap reuse — a kill switch, not an end-user variable
 
 Catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §67: `GGML_CUDA_MMQ_FEW_MULTI` (RDNA3_0/RDNA4 few-row WMMA multi-matmul
-launch since r690; RDNA3_5 inert), `GGML_CUDA_MMVQ_X2_HALF` (RDNA3_0 Q4_K MMVQ repacked activation at 7..8 columns: 27M-weight floor at 8 columns, 48M at 7 since r678) and
+launch since r690; **RDNA3_5 admitted since r696** — gfx1151 W16 logs `mmq_few_multi`, text identical, op matrix 229/229, gate 85 updated), `GGML_CUDA_MMVQ_X2_HALF` (RDNA3_0 Q4_K MMVQ repacked activation at 7..8 columns: 27M-weight floor at 8 columns, 48M at 7 since r678) and
 `GGML_CUDA_FA_KQ_DERIVED_REUSE` (derived FA kq bitmap shared across layers on all arches).  All three are default
 on and bit-identical; `=0` is the diagnostic/A-B arm, also disabled by `GGML_CUDA_RDNA_FEW_WAVES=0` for the two
 matmul arms, and never needed to run the delivery.
@@ -1895,6 +1900,10 @@ top-k attention + filtered indexer path is classified as a `family-switch` in
 `exact` rows.  No end-user option or CLI flag was added; the old campaign WIP bitmask names
 (`LLAMA_NEMOCHONK_SPARSE_TOPK`, `LLAMA_NEMOCHONK_INDEXER_TOPK`, `LLAMA_NEMOCHONK_STEP5`,
 `LLAMA_NEMOCHONK_STEP6`, `LLAMA_NEMOCHONK_MXFP4_EXPERT`) are retired and no longer read by the delivery tree.
+**r696** extends the NemoChonk direct sparse prefill and derived-mask dense-parts prefill indexer to
+RDNA3/RDNA3.5 through the same switches (`LLAMA_NEMOCHONK_SPARSE_ATTN`, `LLAMA_NEMOCHONK_DERIVED_MASK`,
+`GGML_CUDA_LIGHTNING_INDEXER4_Q8`, `GGML_CUDA_LIGHTNING_INDEXER4_GFX1100=0` for RDNA3_0); no new variable was
+added (family-switch row `r696-i5-nemochonk-sparse-indexer-rdna3`).
 
 ## 71. (pointer) NemoChonk decode-width indexer + sparse attention and the covering host-pool partial repair — kill switches, not end-user variables
 
@@ -1913,13 +1922,14 @@ The default-on RDNA3_0/RDNA4 fusion and its census added in `v20-9c6a37dab-r674`
 is ON when unset on RDNA3_0/RDNA4, `=0` restores the two pre-r674 launches, `=1` forces every arch (`exact` row
 `r674-glimmer-sandwich-norms`).
 
-## 73. (pointer) RDNA4 Q8_0 sparse tile attention and Q8_0 indexer WMMA paths — kill switches, not end-user variables
+## 73. (pointer) Q8_0 sparse tile attention and Q8_0 indexer WMMA paths — kill switches, not end-user variables
 
-The two default-on RDNA4 mechanisms added in `v20-96585a55b-r680` (`GGML_CUDA_FA_TILE_Q8_SPARSE`,
+The two default-on mechanisms added in `v20-96585a55b-r680` (`GGML_CUDA_FA_TILE_Q8_SPARSE`,
 `GGML_CUDA_LIGHTNING_INDEXER4_Q8`) are kill switches, catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §73.  No
-end-user option, tuning value or CLI flag was added; both are ON when unset on RDNA4 and `0` restores the pre-r680
-path (`family-switch` rows `r680-q8-sparse-tile` and `r680-q8-wmma-indexer`; `exact` row
-`r680-rdna4-indexer-kernels` for the bit-identical indexer kernels).
+end-user option, tuning value or CLI flag was added; both are ON when unset on RDNA4 (+ `GGML_CUDA_LIGHTNING_INDEXER4_Q8` also on RDNA3/RDNA3.5 since r696) and `0` restores the pre-r680
+path (`family-switch` rows `r680-q8-sparse-tile`, `r680-q8-wmma-indexer`, and r696 rows `r696-i5-nemochonk-sparse-indexer-rdna3` / `r696-i5-indexer4-gfx1100`; `exact` row `r680-rdna4-indexer-kernels` for the bit-identical indexer kernels).
+**r696:** `GGML_CUDA_LIGHTNING_INDEXER4_GFX1100` defaults ON for RDNA3_0 (`=0` is its kill switch; RDNA3_5
+was already on), and the gfx11 WMMA4 keyreg kernel gained the derived-mask branch and Q8_0-key arm.
 
 ## 74. (scope note) upstream SYCL `GGML_SYCL_DNN_DETERMINISTIC` — upstream-owned, out of scope for this AMD/ROCm delivery
 
@@ -1938,7 +1948,9 @@ The PR #682 mechanisms added in `v20-96585a55b-r684` (`GGML_CUDA_TOP_K_FILTER`, 
 catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §75 (extended switches in §73).  No end-user option, tuning value or
 CLI flag was added; each is ON when unset and `0` restores the pre-r684 path (`exact` rows `r684-topk-filter`,
 `r684-sparse-list-bitmap`, `r684-derived-mask-tp-indexer`; `family-switch` rows `r684-nc-tp-attn`,
-`r684-q8-wmma-indexer-prefill`, `r684-q8-sparse-tile-gqa8`).
+`r684-q8-wmma-indexer-prefill`, `r684-q8-sparse-tile-gqa8`).  **r696** reaches the derived dense-parts prefill
+indexer and Q8_0 WMMA4 keys on RDNA3/RDNA3.5 with the same switches (rows `r696-i5-nemochonk-sparse-indexer-rdna3`
+and `r696-i5-indexer4-gfx1100`); `GGML_CUDA_LIGHTNING_INDEXER4_GFX1100` now defaults ON with `=0` as its kill switch.
 
 
 ## 76. (pointer) BF16 activation-perf switches — kill-switches and A/B arms, not end-user variables
@@ -2024,6 +2036,6 @@ ownership) is catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §80.  No end-user 
 was added.
 
 
-## 81. (pointer) RDNA4 Q4KW dense Q4_K/Q5_K/Q6_K prefill — default-on kill switches, not end-user variables
+## 81. (pointer) Q4KW dense Q4_K/Q5_K/Q6_K prefill — RDNA4 default-on kill switches and gfx11 opt-in, not end-user variables
 
-The RDNA4 layout-preserving Q4_K/Q5_K/Q6_K prefill added in `v20-96585a55b-r695` means default ON: no end-user option, tuning value or CLI flag was added, and `GGML_CUDA_Q4KW=0` is its kill switch.  `GGML_CUDA_Q4KW_GLU=0` and `GGML_CUDA_Q4KW_MULTI=0` are the fused-SwiGLU / multi-projection A/B kills, and `GGML_CUDA_Q4KW_CENSUS=1` is the mechanism census; all four are catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §81.  Numeric register row `r695-q4kw` (`exception`, within the 0.005 / 98.0 limits; `INVARIANTS.md` r695, `GREEDY-PURITY.md` §147).
+The RDNA4 layout-preserving Q4_K/Q5_K/Q6_K prefill added in `v20-96585a55b-r695` is default ON on RDNA4: no end-user option, tuning value or CLI flag was added, and `GGML_CUDA_Q4KW=0` is its kill switch.  **r696** adds the gfx11 prefill-only Q4_K port: it is **opt-in default OFF on RDNA3/RDNA3.5** (`GGML_CUDA_Q4KW=1` enables it; `=0` keeps it off), documented as a lossy opt-in in [`HIGH-SPEED.md`](HIGH-SPEED.md).  `GGML_CUDA_Q4KW_GLU=0` and `GGML_CUDA_Q4KW_MULTI=0` are the fused-SwiGLU / multi-projection A/B kills, and `GGML_CUDA_Q4KW_CENSUS=1` is the mechanism census; all four are catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §81.  Numeric register rows `r695-q4kw` (`exception`, RDNA4) and `r696-q4kw-gfx11` (`opt-in`, gfx11; `INVARIANTS.md` r695/r696, `GREEDY-PURITY.md` §147/§148).

@@ -33,3 +33,12 @@ same-`src1` multi-projection, the narrow-width performance guard, and the weight
 adds `ggml/src/ggml-cuda/q4kw-rdna4.cuh` (block `0007`) with dispatch/norm seams in block `0012` and fusion
 matchers in block `0016`; default ON on RDNA4 (`GGML_CUDA_Q4KW=0` kill switch).  Credit row: `CONTRIBUTORS.md`
 (`@ruuts`, `register`).
+
+## What was used (r696, gfx11 Q4KW prefill-only port)
+
+The gfx11 (RDNA3/RDNA3.5) prefill-only Q4_K port added to the same `ggml/src/ggml-cuda/q4kw-rdna4.cuh` at r696
+derives from the same pinned `ruuts/muse-glimmer-1.5-r9700` repository at commit
+`2ed2860f10df725c62417565d2d5531d8effba7b`: the layout-preserving Path B FP16-WMMA prefill reading the original
+`block_q4_K` layout directly (no repack), with gfx11 WMMA4 fragment helpers and Q4_K-only prefill kernels, opt-in
+default OFF on gfx11 (`GGML_CUDA_Q4KW=1`).  The RDNA4 arm is unchanged.  Credit row: `CONTRIBUTORS.md` (`@ruuts`,
+`register`); campaign record `wip/rdna4-to-rdna3/`.
