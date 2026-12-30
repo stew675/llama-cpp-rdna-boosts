@@ -15,6 +15,12 @@ are restored to clean r700 and rebuilt.
   `dcbe0a9a`) and pushed `origin rdna4-to-rdna3`.  Conflicts resolved keeping main's corrected I8
   notes (Path B current / retired Path A / PR #690 declined) and new `wip/CAMPAIGNS.md` rows plus
   sessions 7/8/9 progress.  No delivery artifact moved.
+* **Later r701 rebase:** after `v20-96585a55b-r701` was published (`origin/main` `865654e1`, tree
+  `7ed5b6cbe27d723fe8076ea728c25735cc11c617`, derived tip `4331694f2`), the campaign branch was
+  rebased onto r701 with no conflicts (the former r700 session-9 anchor `dcbe0a9a` became
+  `9a084159`).  All active campaign patches (`I2`, `I6`, `I7`, `I9`) pass `git apply --check` on
+  the r701 tree; the validation evidence below remains from the r700 tree it measured.  Both
+  `~/llama.cpp` checkouts are synced to r701 source (`4331694f2`).
 * The experimental backups still apply to the r700 tree (`git apply --check` OK):
   `2026-12-30-i2-qsa-indexer-rdna3.diff`, `2026-12-30-i6-moe-plumbing-rdna3.diff`,
   `2026-12-30-i9-mmvf-vb-gfx11.diff`; no rebase needed.

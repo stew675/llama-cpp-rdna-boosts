@@ -1,16 +1,18 @@
 # wip/rdna4-to-rdna3 — porting RDNA4-only optimizations to RDNA3 / RDNA3.5
 
-**Current state (2026-12-30, session 10 + I7 wrap-up):** the campaign branch is rebased onto **r700**
-(`v20-96585a55b-r700`, base `96585a55b`, tree `f2f159bce894043d547a86c224d77160bc9eef59`, derived tip
-`d3d092784`; rebased onto r700 at `dcbe0a9a` before the session-10 record commit).  **I7 tuning parity is COMPLETE experimentally**
-(session 10 + wrap-up, §S14, record [`results/r701-i7-tuning-parity-rdna3.md`](results/r701-i7-tuning-parity-rdna3.md)):
-one validated RDNA3_5 win (verify-width row-block rule, patched with the maintainer-approved kill switch
-`GGML_CUDA_MMVQ_RDNA35_VERIFY_RPB` — default ON, `=0` off — and validated default/`=0`; folded-ready, NOT folded);
-every other I7 sub-item measured and closed/refuted with numbers and instruments.  I6 / I2 / I9 are COMPLETE
-experimentally (§S11-§S13) and awaiting the later promotion step; the r692/r696 shipments below are the published
-baseline (latest published release is `r700`).  Both boxes were restored to clean r700 and rebuilt;
-r700 anchors: Qwen4 fingon `01bd36d716b0` / halo `705847fd24a5`, NemoChonk `03538c6bf922`, Glimmer `ffae1bf513fd`,
-Flash-Next `7a8734a9f1a6`.
+**Current state (2026-12-30, session 10 + I7 wrap-up, rebased onto r701):** the campaign branch is rebased onto
+**r701** (`v20-96585a55b-r701`, base `96585a55b`, tree `7ed5b6cbe27d723fe8076ea728c25735cc11c617`, derived tip
+`4331694f2`; r701 `origin/main` at `865654e1`, campaign branch replayed onto it — the former r700 session-9 anchor
+`dcbe0a9a` is now `9a084159`).  **I7 tuning parity is COMPLETE experimentally** (session 10 + wrap-up, §S14, record
+[`results/r701-i7-tuning-parity-rdna3.md`](results/r701-i7-tuning-parity-rdna3.md)): one validated RDNA3_5 win
+(verify-width row-block rule, patched with the maintainer-approved kill switch `GGML_CUDA_MMVQ_RDNA35_VERIFY_RPB` —
+default ON, `=0` off — and validated default/`=0`; folded-ready, NOT folded); every other I7 sub-item measured and
+closed/refuted with numbers and instruments.  I6 / I2 / I9 are COMPLETE experimentally (§S11-§S13) and awaiting
+the later promotion step; the r692/r696 shipments below are the published baseline (latest published release is
+`r701`).  I7 validation evidence was taken on the r700 tree; the active campaign patches (`I2`, `I6`, `I7`, `I9`)
+still pass `git apply --check` on r701.  Both `~/llama.cpp` checkouts are synced to r701 source
+(`4331694f2`, tree `7ed5b6cbe27d723fe8076ea728c25735cc11c617`); r700 anchors: Qwen4 fingon `01bd36d716b0` / halo
+`705847fd24a5`, NemoChonk `03538c6bf922`, Glimmer `ffae1bf513fd`, Flash-Next `7a8734a9f1a6`.
 
 **Status: OPEN — I5 A+B + indexer4 default, I3 residual routed k-quants, I4 NemoChonk fusions, I8 Q4KW gfx11
 opt-in and gfx1151 MMQ_FEW_MULTI are SHIPPED in release `v20-96585a55b-r696`** (on top of the r692 I1 QSA3 /
@@ -81,8 +83,8 @@ recorded with its instrument.
 
 | box | arch | memory | build |
 |---|---|---|---|
-| `fingon` (local) | gfx1100 (RX 7900 XTX, RDNA3_0) | 24 GiB VRAM, 64 GiB RAM, ROCm 10.2 | r700 tree `d3d092784` |
-| `halo` | gfx1151 (Radeon 8060S, RDNA3_5) | 123 GiB unified, ROCm 10.2 | r700 tree `d3d092784` |
+| `fingon` (local) | gfx1100 (RX 7900 XTX, RDNA3_0) | 24 GiB VRAM, 64 GiB RAM, ROCm 10.2 | r701 tip `4331694f2` |
+| `halo` | gfx1151 (Radeon 8060S, RDNA3_5) | 123 GiB unified, ROCm 10.2 | r701 tip `4331694f2` |
 
 * **Qwen4-35B-A3B GSQ-RCO-IQ3_S**: `qwen4exp`, 41 blocks, 256 experts, 16 q / 2 KV (GQA 8), head 256, GDN
   hybrid, QSA, HC, PLE.  Shard 1 is 16.6 GiB; the second shard is the shared Q8_0 ngram/PLE file (`--ple` is
@@ -632,11 +634,12 @@ env/option/block/TODO.  All oracles on clean r696 (tree `481d50543e0e…`); boxe
   Flash-Next shapes (the two HC up projections [320,10240]) are served by the fused BF16 HC up kernel by
   default (`hc up: up=bf16-band320`), so the relaxed gate is unreachable on the shipping graph.  Not promoted.
 
-### S14 — I7 tuning parity on RDNA3_0 / RDNA3_5 (session 10 + wrap-up, 2026-12-30, r700 base, COMPLETE experimentally)
+### S14 — I7 tuning parity on RDNA3_0 / RDNA3_5 (session 10 + wrap-up, 2026-12-30, r700 base; branch rebased onto r701, COMPLETE experimentally)
 
 Record [`results/r701-i7-tuning-parity-rdna3.md`](results/r701-i7-tuning-parity-rdna3.md); patch backups in
 [`patches/README.md`](patches/README.md); no delivery patch/block/env/TODO touched.  Rebased onto r700
-(`dcbe0a9a`), verified the I2/I6/I9 backups still apply, synced/built both boxes on r700, re-anchored text
+(`dcbe0a9a`; after the r701 release the campaign branch was rebased onto r701 `865654e1` at `9a084159`, and the
+active I2/I6/I7/I9 backups still pass `git apply --check` on r701), verified the I2/I6/I9 backups still apply, synced/built both boxes on r700, re-anchored text
 (Qwen4 `01bd36d716b0` fingon / `705847fd24a5` halo, NemoChonk `03538c6bf922`, Glimmer `ffae1bf513fd`, Flash-Next
 `7a8734a9f1a6`), shlib 16/16 + GPU faults clean both.
 

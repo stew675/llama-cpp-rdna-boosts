@@ -14,14 +14,14 @@ GSQ-RCO-IQ3_S), Qwen4 35B-A3B GSQ-RCO-IQ3_S and other quants, Glimmer 1.5 30B Q4
 
 ## Branch / release / working-tree state — read before touching git or the delivery set
 
-* Published release: **`v20-96585a55b-r700`** (base `96585a55b`, tree
-  `f2f159bce894043d547a86c224d77160bc9eef59`, derived tip `d3d092784`; 20 official blocks `0000`-`0019` +
+* Published release: **`v20-96585a55b-r701`** (base `96585a55b`, tree
+  `7ed5b6cbe27d723fe8076ea728c25735cc11c617`, derived tip `4331694f2`; 20 official blocks `0000`-`0019` +
   temporary `0300` = 21 default blocks, 0 optional).  Work continues on branch **`rdna4-to-rdna3`**, rebased
-  onto `origin/main` r700 (`6bfdaaa8`; the session-10 I7 record commit plus the I7 wrap-up commit are
-  the branch tip on `origin/rdna4-to-rdna3`).
-* **`~/llama.cpp` must be left clean r700 `d3d092784` (tree `f2f159bce894043d547a86c224d77160bc9eef59`) and
-  rebuilt (`build-rocm`) on BOTH `fingon` and `halo`** after any scratch experiment; both boxes were restored
-  clean r700 and rebuilt after the I7 wrap-up.  `~/llama.cpp` `rdna-boosts` branch is at `d3d092784`.
+  onto `origin/main` r701 (`865654e1`; former r700 session-9 anchor `dcbe0a9a` is now `9a084159`; the
+  session-10 I7 record commit plus the I7 wrap-up commit are the branch tip on `origin/rdna4-to-rdna3`).
+* **`~/llama.cpp` must be left clean r701 `4331694f2` (tree `7ed5b6cbe27d723fe8076ea728c25735cc11c617`) and
+  rebuilt (`build-rocm`) on BOTH `fingon` and `halo`** after any scratch experiment.  `~/llama.cpp`
+  `rdna-boosts` branch is at `4331694f2`; the active campaign patches still apply cleanly to r701.
 * **Do NOT commit/push/tag/fork-refresh/trigger containers without explicit maintainer permission for new
   work**, and check whether another campaign/session owns the next revision.  Do not touch delivery
   `patches/`, `release.json`, `WORKLOG.md`, block structure, or `TODO.md` without explicit approval.  Never push
@@ -35,8 +35,12 @@ GSQ-RCO-IQ3_S), Qwen4 35B-A3B GSQ-RCO-IQ3_S and other quants, Glimmer 1.5 30B Q4
 * **Session 10 + I7 wrap-up (2026-12-30) — I7 tuning parity COMPLETE experimentally on r700; validated win
   env-wired and folded-ready (NOT folded):** record `results/r701-i7-tuning-parity-rdna3.md`, README §S14,
   patches backed up under `patches/2026-12-30-i7-*.diff`; campaign branch rebased onto r700 and pushed
-  (`dcbe0a9a` then the I7 record + wrap-up commits); both boxes synced r700
-  (tree `f2f159bce894043d547a86c224d77160bc9eef59`), rebuilt, shlib 16/16 + GPU faults clean, anchors re-captured
+  (`dcbe0a9a` then the I7 record + wrap-up commits), then rebased onto r701 (`origin/main` `865654e1`,
+  anchor `9a084159`) after the r701 release; I7 validation was on the r700 tree, and all active patches
+  (`I2`/`I6`/`I7`/`I9`) pass `git apply --check` on r701.  Both boxes were restored clean r700 and
+  rebuilt at validation time (shlib 16/16 + GPU faults clean, anchors re-captured); both checkouts are
+  now synced to r701 source (`4331694f2`, tree `7ed5b6cbe27d723fe8076ea728c25735cc11c617`), and the
+  r701 build/checks are separate from this rebase
   (Qwen4 fingon `01bd36d716b0` / halo `705847fd24a5`, NemoChonk `03538c6bf922`, Glimmer `ffae1bf513fd`,
   Flash-Next `7a8734a9f1a6`).  **One validated win:** RDNA3_5 verify-width multi-row row-block rule at
   `ncols_dst 5..8` except Q8_0 (`patches/2026-12-30-i7-mmvq-rdna35-verify-rpb5-noq8.diff`, updated in place,
