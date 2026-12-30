@@ -60,6 +60,15 @@ GSQ-RCO-IQ3_S), Qwen4 35B-A3B GSQ-RCO-IQ3_S and other quants, Glimmer 1.5 30B Q4
     `patches/2026-12-29-r696-promotion-source.diff`.  Builds rc 0 + `check-shlib-symbols.sh` 16/16 on both
     boxes; GPU journals clean; anchors Qwen4 `01bd36d716b0`, NemoChonk `03538c6bf922`, Glimmer `ffae1bf513fd`,
     Flash-Next `7a8734a9f1a6`.  Multi-device arms remain delegated/owed.
+* **Session 8 (2026-12-30) — I2 Qwen4/Flash-Next QSA/indexer parity COMPLETE experimentally (NOT folded):**
+  patch `patches/2026-12-30-i2-qsa-indexer-rdna3.diff` (sha256 `a4e94504…`), record
+  `results/r696-i2-qsa-indexer-rdna3.md`, README §S12.  gfx1100 dense-shortcut default OFF (always-QSA prefill,
+  +2.20/+4.50/+2.10/+1.60 % pp512/2048/4096/8192), auto `LLAMA_QSA_SCORE_WMMA` threshold 0 (always fused WMMA
+  indexer, parity/+0.5..0.6 % deep), gfx1100 decode crossover dense-always confirmed, `indexer_relu_sum` matcher
+  fixed but RDNA3_0 admission reverted (flat/slightly slower; closed by fused default), RDNA3_5 q8 dense decode
+  indexer (+0.1..0.7 %, KLD ctx-2560 ub7 0.000494/99.531 % PASS absolute).  Existing kill switches only; family
+  KLD gates PASS under control calibration; `LIGHTNING_INDEXER` 374/374 both; shlib/faults clean; both boxes
+  restored clean r696 and rebuilt.  No open I2 sub-items; nothing folded/pushed/released.
 * **Session 7 (2026-12-30) — I6 MoE plumbing ported/validated experimentally on r696 (NOT folded):** patch
   `patches/2026-12-30-i6-moe-plumbing-rdna3.diff` (sha256 `c1c87def…`), record
   `results/r696-i6-moe-plumbing-rdna3.md`, README §S11.  Routed-compact MMQ admits RDNA3_0 (+ IQ bands via
@@ -80,9 +89,8 @@ GSQ-RCO-IQ3_S), Qwen4 35B-A3B GSQ-RCO-IQ3_S and other quants, Glimmer 1.5 30B Q4
    NemoChonk; gfx1151 Q8_0 down nwarps=2 packing if it arms).
 2. **I9 — Flash-Next specifics:** BF16 router/HC/PLE paths, q8_0 indexer keys, gfx1100 arm owed (70.62 GiB >
    fingon host RAM; needs host-pool streaming or bigger box); QSA3 GQA-12 covered by I1/I5.
-3. **I2 — Qwen4 QSA/indexer policy residuals:** decode crossover (`qsa_dense_decode_until`), `indexer_relu_sum`
-   gfx1100 gap (RDNA3_5-only), Q8_0-key WMMA4 breadth (Qwen4 flat; test Flash-Next/NemoChonk), RDNA3_5 q8
-   dense decode indexer, Qwen4 deep-context 64 MiB threshold policy.
+3. **I2 — Qwen4 QSA/indexer policy residuals:** **COMPLETE experimentally in session 8** (see above / §S12;
+   patch awaiting the maintainer's fold decision).  No open I2 sub-items remain.
 4. **I7 — lower-priority tuning parity:** `mmvf`, `mmvq`/`mmq` J rows, FA band fetch-ahead/head-256 rows, GDN
    bf16/hilo, HC `exact_nw`.
 5. **I4/I8/I3 residuals as recorded:** shexp-down co-launch reorder; RDNA3_5 Q8_0 co-launch packing; cat2/mixed/

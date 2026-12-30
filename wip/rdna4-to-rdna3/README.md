@@ -23,9 +23,10 @@ Release `v20-96585a55b-r696`: base `96585a55b`, tree `481d50543e0e91e83045d4ad64
 `TODO` handle taken.  Full evidence: [`results/r696-promotion.md`](results/r696-promotion.md),
 `WORKLOG.md` 261229.036, `patches/README.md` 261229.036, `INVARIANTS.md` r696, `GREEDY-PURITY.md` §148.
 **The campaign remains open** for I6 MoE plumbing (gfx1100/gfx1151; session 7 ported/validated the MoE plumbing
-three items experimentally in §S11, not folded — only the co-launch reach remains), I9 Flash-Next specifics, I2
-QSA/indexer policy residuals, I7 tuning parity and the recorded I4/I8/I3 residuals — see [`ITEMS.md`](ITEMS.md) and
-[`HANDOVER.md`](HANDOVER.md).  Historical/refuted artifacts and the I5 C instrument stay backed up in
+three items experimentally in §S11, not folded — only the co-launch reach remains), I9 Flash-Next specifics, I7
+tuning parity and the recorded I4/I8/I3 residuals — see [`ITEMS.md`](ITEMS.md) and
+[`HANDOVER.md`](HANDOVER.md).  **I2 Qwen4/Flash-Next QSA/indexer parity is COMPLETE experimentally** (session 8,
+§S12, patch awaiting the fold decision).  Historical/refuted artifacts and the I5 C instrument stay backed up in
 [`patches/`](patches/README.md).
 
 ## Already shipped in `v20-96585a55b-r692`
@@ -534,13 +535,44 @@ Timing: Qwen4 GSQ ub256 (routed-MMQ path) pp512 +0.45 % / pp2048 +0.68 %; `mmid_
 isolation on halo GPU-resident +0.28..0.83 % pp (fingon host-expert is I/O-bound/noisy); Flash-Next halo
 BF16-router tg128 +0.45 %.  Co-launch reach (graph order on NemoChonk) remains open; nothing folded.
 
+### S12 — I2 Qwen4/Flash-Next QSA/indexer parity (session 8, 2026-12-30, experimental — I2 COMPLETE)
+
+Record [`results/r696-i2-qsa-indexer-rdna3.md`](results/r696-i2-qsa-indexer-rdna3.md); patch
+[`patches/2026-12-30-i2-qsa-indexer-rdna3.diff`](patches/2026-12-30-i2-qsa-indexer-rdna3.diff)
+(sha256 `a4e94504…`), against r696; no new env/option/block/TODO.
+
+* **gfx1100 dense-shortcut → always-QSA prefill (win):** `qwen4exp.cpp` RDNA3 `LLAMA_QSA_DENSE_SHORTCUT`
+  default OFF (RDNA4 keeps shortcut ON); Qwen4 GSQ gfx1100 q8_0 ub512 pp512/2048/4096/8192
+  **+2.20 / +4.50 / +2.10 / +1.60 %**; family-switch KLD PASS under control calibration (`0.013591/94.857 %`
+  vs control `0.015227/94.554 %`); new Qwen4 GSQ anchor `101 chars sha=0c2176f046ff` (SHORTCUT=1
+  `01bd36d716b0`).
+* **gfx1100 decode crossover re-measured:** dense always wins (+15.2..17.4 % vs forced sparse at
+  8K/16K/32K/64K); `1<<62` policy stands, no change.
+* **Qwen4 64 MiB fused-indexer threshold → auto always fused:** `qwen4exp.cpp` threshold default 64 MiB → 0
+  (since r696 the indexer4 WMMA is default ON on RDNA3_0); fused vs chain parity at pp512..16K and
+  **+0.48 / +0.61 %** at pp32K/64K, bounded score reserve; family-switch KLD PASS under control calibration
+  (`0.013430/94.894 %` vs control `0.015209/94.545 %`).
+* **`indexer_relu_sum`:** fixed the matcher for the L2a chain (L2a now emits non-view `ggml_relu` before the
+  reshape; allocator still reuses the mul_mat buffer) and verified it fires on gfx1100/gfx1151 with
+  `LLAMA_QSA_SCORE_WMMA=0`; exact KLD `-0.000011/100.000 %`; RDNA3_0 A/B flat/slightly slower
+  (pp512 -0.95 %, pp2048 -0.71 %, pp4096 flat) so the RDNA3_0 arch admission was reverted (RDNA3_5 keeps it);
+  closed by the fused-indexer default.
+* **RDNA3_5 q8 dense decode indexer:** `nemochonk.cpp` `q8_dense` decode/verify (`tokens <= 8`) now admits
+  RDNA3/RDNA3.5 via `nemochonk_dev_rdna_wmma`; halo NemoChonk GSQ decode +0.1..0.7 %; decode-width
+  family-switch KLD at ctx 2560 (past top-k) **0.000494/99.531 %** PASS absolute; halo GSQ greedy text
+  near-tie moves `03538c6bf922` → `5c2362c3baa6` (documented), MXFP4/fingon anchors unchanged.
+* **Closed without code:** Q8_0-key WMMA4 breadth (shipped r696 I5 B), RDNA4 `qsa_indexer_gfx12_*` parity
+  (shipped r680), `LLAMA_QSA_PREFILL_POOL` (r462 bit-identical, flat on delivery shapes, stays opt-in).
+* Validation: `LIGHTNING_INDEXER` op matrix 374/374 both boxes; shlib 16/16 + GPU faults clean both;
+  builds rc 0; both boxes restored clean r696 and rebuilt.  Nothing folded.
+
 ## Backlog (full register in [`ITEMS.md`](ITEMS.md))
 
 | id | item | models | status |
 |---|---|---|---|
 | `I0` | baseline/census harness for the model packs on both RDNA3 boxes | all | seed baselines done for Qwen4, NemoChonk (2 packs), Glimmer; Flash-Next on halo only (gfx1100 arm owed) |
 | `I1` | **QSA3 default ON for RDNA3_0** (`fattn-qsa3.cu:801`) | Qwen4 all quants, Flash-Next (GQA-12) | **SHIPPED in `v20-96585a55b-r692` (block `0012`)**; gates/op-matrix/multiseq PASS; residual: 2-device gfx1100 d64K + gfx1100 Flash-Next arms owed |
-| `I2` | Qwen4/Flash-Next QSA/indexer parity: decode crossover, fused-indexer policy, Q8_0-key WMMA4 (Qwen4 flat; Flash-Next/NemoChonk owed), `indexer_relu_sum` fusion (`indexer-score.cu:884`, RDNA3_5 only) | Qwen4, Flash-Next | open (Q8 pilot refuted on Qwen4) |
+| `I2` | Qwen4/Flash-Next QSA/indexer parity: decode crossover, fused-indexer policy, Q8_0-key WMMA4, `indexer_relu_sum` fusion, RDNA3_5 q8 dense decode indexer | Qwen4, Flash-Next | **COMPLETE experimentally (session 8, S12): gfx1100 dense-shortcut always-QSA (+2.2..4.5 %), auto fused-indexer threshold 0 (+0.5..0.6 % deep), decode crossover dense-always confirmed, relu_sum exact/flat (admission reverted), RDNA3_5 q8 dense decode indexer (+0.1..0.7 %, KLD PASS absolute)**; patch `patches/2026-12-30-i2-qsa-indexer-rdna3.diff`; not folded |
 | `I3` | **exact routed-expert INT8-WMMA IQ / Q2_0 / k-quant kernels for gfx11** (`mmq-moe-kq-f16.cu`, `mmq-moe-kq.cu`) | all MoE packs (Flash-Next Q2_0/IQ*, Qwen4 GSQ/Q4_K_XL, NemoChonk GSQ) | **IQ/Q2_0 family SHIPPED in `v20-96585a55b-r692` (block `0016`, S5)**; **routed `Q4_K`/`Q5_K`/`Q6_K` ported experimentally in S8 (op matrix fusion + KLD exact both boxes; fingon +0.8..2.4 % prefill, halo pp512 +0.9..2.8 % / pp4096 neutral/−1 %; not folded); remaining: fold decision + gfx1151 big-tile tuning, `IQ1_M`, gfx1100 Flash-Next arm** |
 | `I4` | NemoChonk/Qwen4/Flash-Next RDNA4-only exact fusions → RDNA3 (GDN front/tail/conv+front/store, FFN-act q8_1/xsplit/up-act, HC read/write norm, mmvq decode folds, router+shexp co-launch, MMB MXFP4 tail tiling) | both families + Flash-Next (BF16 HC) | **SHIPPED in `v20-96585a55b-r696` (blocks `0007`/`0011`/`0012`/`0014`/`0016`/`0019`, S10; exact KLD `-0.000000/100.000 %` gfx1100 and `0.000000/100.000 %` gfx1151 vs all switches off)**; residuals kept: HC write/write+read fold only on F32-mix packs (MXFP4 `hc_*_mix` is BF16), GDN direct-store refuted, shexp co-launch graph-order gap, cat2/mixed + mmid mark unreached, qkvz Q6_K unreached, MMB MXFP4 tail/compact/up-act not justified.  **NemoChonk: session 1 (GDN front/tail/conv+front, HC read-norm/tiny-K) + session 2 (S6b) ported/validated on gfx1100 AND gfx1151 — norm narrow, gfx1151 GDN gate/beta+rows, mmvq folds, qkv direct (Q8_K_XL + BF16 dense opt-in), router+topk bias fold, FFN-act Q8_1/xsplit; text identical, KLD `0.000000/100.000 %` each (qkv `-0.000010`, narrow `-0.000009`), gfx1151 tg1024 +0.15..1.1 % per group, qkv pp512 +1.6..2.1 %; not folded.  Records: `results/r692-nemochonk-i4-fusions-*.md` + `results/r692-nemochonk-i4-session2-*.md`.  Residuals/reach: HC write fold only on F32-mix packs (MXFP4 BF16 mix); GDN direct-store refuted; shexp-down co-launch graph-order gap; MMB MXFP4 tail/compact/up-act dead/not justified; cat2 mixed/mmid mark unreached; qkvz Q6_K unreached; up-act epilogue dead on all arches** |
 | `I5` | NemoChonk sparse attention + indexer RDNA4 gates (direct sparse prefill, head-256 sparse WMMA, Q8_0 sparse tile decode, derived kq mask + dense-parts indexer, Q8 indexer WMMA) | NemoChonk + shared indexer paths | **A+B + RDNA3_0 indexer4 default SHIPPED in `v20-96585a55b-r696` (blocks `0012`/`0014`/`0016`, S10; family-switch KLD PASS both boxes, combined gfx1100 `0.001378/98.266 %` vs control `0.001412/98.413 %`, gfx1151 `0.001282/98.486 %` vs `0.001377/98.242 %`; Qwen4 flip `-0.000007/100.000 %`); C Q8_0 sparse-tile decode remains an instrument ONLY, NOT promoted (decode-width KLD gate FAIL 0.001494/97.997 % vs control 0.001703/98.095 %, marginal +0.6 % @32K, backup kept); residuals: sparse thresholds at intermediate depths, RDNA3_5 q8 dense decode indexer, Qwen4 deep-64MiB threshold (I2)** |

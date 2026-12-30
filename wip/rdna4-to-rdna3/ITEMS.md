@@ -60,6 +60,24 @@ settle.
 
 ## I2 — Qwen4 QSA/indexer parity on RDNA3
 
+**Progress 2026-12-30 session 8 — COMPLETE experimentally (not folded; record `results/r696-i2-qsa-indexer-rdna3.md`, README §S12, patch `patches/2026-12-30-i2-qsa-indexer-rdna3.diff` sha256 `a4e94504…`):**
+* **Decode crossover + dense shortcut:** gfx1100 always-QSA prefill after the QSA3 default (`LLAMA_QSA_DENSE_SHORTCUT`
+  default OFF on RDNA3): Qwen4 GSQ q8_0 ub512 pp512/2048/4096/8192 **+2.20/+4.50/+2.10/+1.60 %**; family-switch
+  KLD PASS under control calibration (`0.013591/94.857 %` vs control `0.015227/94.554 %`).  Decode crossover
+  re-measured: dense always wins (+15.2..17.4 % vs forced sparse at 8K/16K/32K/64K), `1<<62` stands.
+* **Fused-indexer 64 MiB threshold:** auto `LLAMA_QSA_SCORE_WMMA` threshold default 64 MiB → 0 (always fused) on
+  RDNA3_0 since indexer4 WMMA is default ON; fused vs chain parity shallow/medium and +0.48/+0.61 % at 32K/64K;
+  family-switch KLD PASS control-calibrated (`0.013430/94.894 %` vs `0.015209/94.545 %`).
+* **`indexer_relu_sum`:** matcher fixed for the L2a chain (non-view `ggml_relu` before reshape + view-root
+  matcher; fires on both gfx11); exact KLD `-0.000011/100.000 %`; RDNA3_0 A/B flat/slightly slower so admission
+  reverted (RDNA3_5 keeps it); gap closed for gfx1100 by the fused-indexer default.
+* **RDNA3_5 q8 dense decode indexer:** `q8_dense` decode/verify (`tokens<=8`) admits RDNA3/RDNA3.5 in
+  `nemochonk.cpp`; halo NemoChonk GSQ decode +0.1..0.7 %; decode-width KLD ctx 2560 ub7 **0.000494/99.531 %**
+  PASS absolute; halo GSQ text near-tie move documented.
+* **Closed:** Q8_0-key WMMA4 breadth (r696 I5 B), RDNA4 `qsa_indexer_gfx12_*` (r680), `LLAMA_QSA_PREFILL_POOL`
+  (r462 exact, flat; stays opt-in).  Validation: `LIGHTNING_INDEXER` 374/374 both; shlib 16/16 + faults clean
+  both; boxes restored clean r696.  **No open I2 sub-items remain.**
+
 Sub-items (each independent; measure before touching):
 
 1. **Decode crossover policy.** `qwen4exp.cpp:3616` makes `qsa_dense_decode_until = 1<<62` on everything except

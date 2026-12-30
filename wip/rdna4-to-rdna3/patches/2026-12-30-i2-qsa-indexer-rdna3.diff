@@ -1,0 +1,164 @@
+diff --git a/ggml/src/ggml-cuda/indexer-score.cu b/ggml/src/ggml-cuda/indexer-score.cu
+index 4a74246c6..66bbae652 100644
+--- a/ggml/src/ggml-cuda/indexer-score.cu
++++ b/ggml/src/ggml-cuda/indexer-score.cu
+@@ -812,11 +812,14 @@ int ggml_cuda_match_idx_relu_sum(const ggml_cgraph * g, int i, ggml_cuda_idx_rel
+     }
+     // our L2a form: RELU([nb, H*nt, ns]) -> RESHAPE_4D([nb, H, nt, ns]) -> head views.  ggml
+     // collapses a view-of-a-view, so the head views' view_src is the RELU root while their strides
+-    // come from the reshape (`sc`).
++    // come from the reshape (`sc`).  When L2a uses ggml_relu_inplace the RELU is itself a view of
++    // the mul_mat result, so the collapsed root is relu->view_src; the plain chain (relu not
++    // in-place, after the reshape) has relu->view_src == nullptr and the root is relu itself.
++    const ggml_tensor * relu_root = relu->view_src != nullptr ? relu->view_src : relu;
+     const ggml_tensor * sc = relu;
+     int j = i + 1;
+     if (g->nodes[j]->op == GGML_OP_RESHAPE && g->nodes[j]->src[0] == relu &&
+-            g->nodes[j]->view_src == relu && g->nodes[j]->type == GGML_TYPE_F32 && ggml_is_contiguous(g->nodes[j])) {
++            g->nodes[j]->view_src == relu_root && g->nodes[j]->type == GGML_TYPE_F32 && ggml_is_contiguous(g->nodes[j])) {
+         sc = g->nodes[j];
+         ++j;
+     }
+@@ -825,7 +828,7 @@ int ggml_cuda_match_idx_relu_sum(const ggml_cgraph * g, int i, ggml_cuda_idx_rel
+         return 0;
+     }
+     auto is_slice = [&](const ggml_tensor * v, int64_t h) {
+-        return v->op == GGML_OP_VIEW && v->view_src == relu && v->type == GGML_TYPE_F32 &&
++        return v->op == GGML_OP_VIEW && v->view_src == relu_root && v->type == GGML_TYPE_F32 &&
+                v->ne[0] == nb && v->ne[1] == nt && v->ne[2] == ns && v->ne[3] == 1 &&
+                v->nb[0] == sizeof(float) && v->nb[1] == sc->nb[2] && v->nb[2] == sc->nb[3] &&
+                v->view_offs == (size_t) h * sc->nb[1];
+@@ -880,6 +883,11 @@ int ggml_cuda_match_idx_relu_sum(const ggml_cgraph * g, int i, ggml_cuda_idx_rel
+ }
+ 
+ // Prefill indexer head reduction (relu + head-sum) for the qwen4exp sparse-attention graph.
++// RDNA3_5 only (source of record).  The 2026-12-30 I2 A/B on RDNA3_0 (forced-chain arm) measured the
++// fusion flat at pp4096 and ~0.7-1 % behind the plain chain at pp512/2048; its default prefill now
++// takes the fused WMMA4 indexer instead (qwen4exp auto threshold 0), so RDNA3_0 keeps the plain
++// chain when `LLAMA_QSA_SCORE_WMMA=0` is forced.  The kernel is a plain F32 fmaxf+add reduction,
++// bit-identical to the elementwise chain (same graph order).
+ int ggml_cuda_indexer_relu_sum_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
+     if (!GGML_CUDA_CC_IS_RDNA3_5(ggml_cuda_info().devices[ctx.device].cc)) {
+         return 0;
+diff --git a/src/models/nemochonk.cpp b/src/models/nemochonk.cpp
+index 1b92d2243..515ab24f2 100644
+--- a/src/models/nemochonk.cpp
++++ b/src/models/nemochonk.cpp
+@@ -427,10 +427,12 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_top_k(llm_graph_input_
+     // The STEP 2 arithmetic matches the dense generic tile kernel used for the quantized/BF16 key
+     // caches.  F16/F32 dense keys take the RDNA4 WMMA4 kernel on this tree (different rounding), so
+     // those key types stay on the dense reference path under the switch.
+-    // Q8_0 keys take the same WMMA4 kernel on RDNA4 at decode/verify width (tokens <= 8), where the
+-    // score matrix is small, so decode/verify scores them with the WMMA rounding.  Prefill does too where
+-    // it scores in parts (dense_parts below: at most 512 tokens per device, 0.5 GiB at 262144 cells);
+-    // the whole [n_kv, tokens] matrix would OOM a 2x R9700 262144-context -ub 2048 shape.
++    // Q8_0 keys take the same WMMA4 kernel on RDNA3/3.5 and RDNA4 at decode/verify width (tokens <= 8),
++    // where the score matrix is small, so decode/verify scores them with the WMMA rounding.  Prefill does
++    // too where it scores in parts (dense_parts below: at most 512 tokens per device, 0.5 GiB at 262144
++    // cells); the whole [n_kv, tokens] matrix would OOM a 2x R9700 262144-context -ub 2048 shape.
++    // 2026-12-30 I2: admitted RDNA3_5/RDNA3_0 too (halo NemoChonk GSQ tg128 d8192 +0.2 %, d32768 +0.6 %
++    // dense decode vs the filtered decode indexer).
+     // GGML_CUDA_LIGHTNING_INDEXER4_Q8=0 (or GGML_CUDA_LIGHTNING_INDEXER4_GFX1201=0) restores the
+     // filtered/generic path.
+     static const bool q8_wmma = [] {
+@@ -452,7 +454,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_top_k(llm_graph_input_
+         dense_parts = ggml_backend_dev_supports_op(model.dev_layer(il), probe);
+     }
+     const bool q8_dense = q8_wmma && keys->type == GGML_TYPE_Q8_0 &&
+-            ((tokens <= 8 && llama_hint_device_rdna4(model.dev_layer(il))) || dense_parts);
++            ((tokens <= 8 && nemochonk_dev_rdna_wmma(model.dev_layer(il))) || dense_parts);
+     const bool indexer_topk_key_ok = keys->type != GGML_TYPE_F16 && keys->type != GGML_TYPE_F32 && !q8_dense;
+     // The fused filtered op parallelises its sample/filter passes over token rows (8 tokens per
+     // block, one warp per row).  At decode/verify widths (and short ubatch tails) that collapses to
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 905584fc9..352872658 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -2780,13 +2780,18 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
+     // [issue #60] Auto's fused-vs-chain score-size threshold, in MiB.  The unfused chain's score
+     // buffer is `score_blocks * n_idx_h * n_query * n_stream * 4`, and below the chunked branch
+     // (also 128 MiB) it materialises the mul_mat result and its separate relu, so its reserve
+-    // peaks at twice the score size just under the old 128 MiB cutoff.  The reporter's 2x7900XTX
+-    // 196K profile needs the peak bounded well before that, and measures the chain as only ~7%
+-    // faster than the fused vec in the affected band, so auto switches at 64 MiB by default
+-    // (n_kv ~64K for their r=4 geometry).  LLAMA_QSA_SCORE_WMMA_MB=N overrides it, 0 = always fused.
++    // peaks at twice the score size just under the old 128 MiB cutoff.  The old RDNA3_0 auto
++    // threshold was 64 MiB because the generic vec fused op was ~7 % slower than the chain there.
++    // Since r696 the RDNA3_0 indexer4 WMMA default is ON and the packed QSA prefill is the
++    // default (shortcut off on RDNA3), so the fused op uses the tuned 4-head WMMA kernel:
++    // 2026-12-30 gfx1100 Qwen4 GSQ q8_0 ub512 (2 interleaved rounds, fused vs chain) reads
++    // pp512 +0.8 %, pp2048 +0.3 %, pp4096 -0.2 %, pp8192 -0.1 %, pp16384 -0.1 %,
++    // pp32768 +0.5 %, pp65536 +0.6 % -- parity at shallow/medium, a win at depth, and it bounds
++    // the score reserve.  Auto therefore defaults to always-fused (0 = no threshold);
++    // LLAMA_QSA_SCORE_WMMA_MB=N restores a score-size threshold for A/B (64 = the old policy).
+     static const int64_t idx_score_wmma_threshold_bytes = []() -> int64_t {
+         const char * env = getenv("LLAMA_QSA_SCORE_WMMA_MB");
+-        const long mb = env != nullptr ? atol(env) : 64;
++        const long mb = env != nullptr ? atol(env) : 0;
+         return mb <= 0 ? 0 : (int64_t) mb * 1024 * 1024;
+     }();
+ 
+@@ -3216,9 +3221,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
+                             pooled_s->nb[1], pooled_s->nb[2], b0*pooled_s->nb[1]);
+ 
+                     ggml_tensor * sc = ggml_mul_mat(ctx0, pooled_c, q_s);
+-                    // in-place: the relu shares the mul_mat buffer, so the chunked assembly does
+-                    // not hold the score and its relu at once (issue #60; bit-identical)
+-                    sc = ggml_relu_inplace(ctx0, sc);
++                    // non-view relu: the allocator reuses the single-child mul_mat buffer for the
++                    // UNARY node (ggml_op_can_inplace), so the chunked assembly does not hold the
++                    // score and its relu at once (issue #60; bit-identical), and the relu node stays
++                    // a non-view root the relu+head_sum fusion can match (2026-12-30 I2)
++                    sc = ggml_relu(ctx0, sc);
+                     sc = ggml_reshape_4d(ctx0, sc, cb, n_idx_h, n_query, n_stream);
+ 
+                     ggml_tensor * summed = head_sum(sc, cb, n_query);
+@@ -3228,9 +3235,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
+                 strip_score = acc;
+             } else if (score_mem) {
+                 strip_score = ggml_mul_mat(ctx0, pooled_s, q_s);
+-                // in-place: below the chunked branch the score is the whole strip, so sharing the
+-                // buffer with its relu halves the chain's reserve peak (issue #60; bit-identical)
+-                strip_score = ggml_relu_inplace(ctx0, strip_score);
++                // non-view relu: the allocator reuses the single-child mul_mat buffer for the UNARY
++                // node, so the reserve peak stays halved (issue #60; bit-identical) while the relu
++                // node stays a non-view root the relu+head_sum fusion can match (2026-12-30 I2)
++                strip_score = ggml_relu(ctx0, strip_score);
+                 strip_score = ggml_reshape_4d(ctx0, strip_score, score_blocks, n_idx_h, n_query, n_stream);
+                 strip_score = head_sum(strip_score, score_blocks, n_query);
+             } else {
+@@ -3580,19 +3588,24 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+         // useful as a cross-check, and still reachable with LLAMA_QSA_DENSE_SHORTCUT=1.  Decode is
+         // unaffected by this default either way: it stays dense via qsa_dense_decode_until below.
+         //
+-        // ARCH POLICY (2026-09-21, gfx1201 port): the WIP's always-QSA default (shortcut OFF) was
+-        // measured on gfx1151, where qsa3 makes the sparse attention competitive below the
+-        // selection width.  On gfx1201 the VEC QSA path is NOT: measured 2026-09-21, 3x R9700
+-        // -sm tensor, IQ4_XS, -b/-ub 2048, restoring the shortcut took pp2048 1539.6 -> 2097.4,
+-        // pp8192 2169.8 -> 2429.5, pp32768 2359.4 -> 2420.5 (+36 % / +12 % / +2.6 %).  The
+-        // shortcut also gates the first ~2051 tokens of EVERY prefill, so it is not a pp2048-only
+-        // effect.  Default the shortcut ON on every arch not measured to prefer always-QSA;
+-        // gfx1151 keeps the WIP's measured always-QSA.  Revisit per arch once qsa3 (the
+-        // packed-WMMA prefill) is ported - it is what made always-QSA viable on gfx1151.
++        // ARCH POLICY (2026-09-21, gfx1201 port; RDNA3_0 re-measured 2026-12-30): the WIP's
++        // always-QSA default (shortcut OFF) was measured on gfx1151, where qsa3 makes the sparse
++        // attention competitive below the selection width.  On gfx1201 the VEC QSA path is NOT:
++        // measured 2026-09-21, 3x R9700 -sm tensor, IQ4_XS, -b/-ub 2048, restoring the shortcut
++        // took pp2048 1539.6 -> 2097.4, pp8192 2169.8 -> 2429.5, pp32768 2359.4 -> 2420.5
++        // (+36 % / +12 % / +2.6 %).  The shortcut also gates the first ~2051 tokens of EVERY
++        // prefill, so it is not a pp2048-only effect.  Now that the packed-WMMA qsa3 prefill is
++        // default ON for RDNA3_0 too (r692/r696), always-QSA wins there as well: gfx1100
++        // 2026-12-30 (Qwen4 GSQ, q8_0 KV, ub512, 2 interleaved rounds) shortcut OFF vs ON reads
++        // pp512 2741/2816 vs 2682/2756 (+2.2 %), pp2048 3631/3700 vs 3459/3556 (+4.5 %),
++        // pp4096 3814/3854 vs 3772/3738 (+2.1 %), pp8192 3855/3891 vs 3798/3825 (+1.6 %).
++        // RDNA3 (gfx11xx) therefore defaults to always-QSA; other arches keep the shortcut ON.
++        // LLAMA_QSA_DENSE_SHORTCUT=1 restores the dense shortcut for A/B.
+         static const bool shortcut = [] {
+             const char * env = getenv("LLAMA_QSA_DENSE_SHORTCUT");
+             if (env != nullptr) return atoi(env) != 0;
+-            return qsa_arch_gfx() != 0x1151;
++            const int gfx = qsa_arch_gfx();
++            return !(gfx >= 0x1100 && gfx < 0x1200);   // RDNA3/3.5: always-QSA
+         }();
+         // ARCH POLICY (re-measured 2026-09-22, fork `gap-closing-r13`, qwen4exp IQ4_NL f16 KV):
+         // decode uses the plain dense attend while n_kv < the per-arch crossover depth and
