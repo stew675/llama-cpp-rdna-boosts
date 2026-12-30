@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Wed, 30 Dec 2026 07:07:45 +0000
+Subject: [PATCH] ggml-backend-meta: scratch views do not rotate the compute
+ containers
+
+A KV move (llama_kv_cache::park_move) makes scratch views, which live in their own container, but init_tensor still
+advanced stc_compute_index for them. A graph with several splits that is reused afterwards is rebuilt from its views on
+every compute and no longer found its KV views: GGML_ASSERT(bcj.nodes[i]) with -sm tensor and experts in RAM, when a
+request starts while another one reads a long prompt.
+---
+ ggml/src/ggml-backend-meta.cpp | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
+index 71c8fad175..2fff9636b2 100644
+--- a/ggml/src/ggml-backend-meta.cpp
++++ b/ggml/src/ggml-backend-meta.cpp
+@@ -2868,7 +2868,11 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
+ static enum ggml_status ggml_backend_meta_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor) {
+     GGML_ASSERT(ggml_backend_buffer_is_meta(buffer));
+     ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) buffer->context;
+-    buf_ctx->stc_compute_index[g_meta_view_slot] = buf_ctx->stc_compute_index_next[g_meta_view_slot];
++    // a scratch view belongs to no graph: rotating the pair here would lose the views of a graph that is reused after a
++    // KV move, as a graph with several splits is rebuilt from them on every compute
++    if (!g_meta_scratch_views) {
++        buf_ctx->stc_compute_index[g_meta_view_slot] = buf_ctx->stc_compute_index_next[g_meta_view_slot];
++    }
+     return ggml_backend_meta_buffer_init_tensor_impl(buf_ctx->get_simple_tensor_container(tensor), tensor);
+ }
+ 
+-- 
+2.53.0
+
