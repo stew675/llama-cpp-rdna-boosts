@@ -153,3 +153,62 @@ See `README.md` "Session 3 continuation" for the full numbers and rejected exper
 - Nothing in `patches/`, no block/TODO/default change; promotion/release/archive remain cancelled
   pending maintainer review (the remaining deep-prefill structural work stays in parked
   `wip/fa-longkv-prefill/`).
+
+## Next-session prompt (2026-12-30) — rebase, promote as r697, archive
+
+Repo: /home/stew675/llama-cpp-rdna-boosts. Fork: /home/stew675/llama.cpp (branch
+`gemma4-exact-candidate`, `bc5712624`, clean; `build-rocm` built from it). Model:
+`/llm/models/Gemma4/26B-A4B-QAT/gemma-4-26B_q4_0-it.gguf`; Unsloth moved path under
+`Unsloth-do-not-use/`; Vulkan reference `~/vanilla/llama.cpp/build-vulkan` (stock upstream
+`96585a55b`; performance reference only, different backend/reduction order, not a bit-exact
+oracle); corpus `prompts/fa-family-switch-gemma4-26B-A4B.txt`; ROCm build via
+`~/bin/build-llama-rocm`.
+
+Read first: AGENTS.md, INVARIANTS.md, GREEDY-PURITY.md, scripts/numeric-defaults.tsv,
+`wip/gemma4-26b-perf/README.md` (Session 4), this HANDOVER, `wip/fa-longkv-prefill/README.md`
+(parked; do NOT start or modify it), `release.json`, `MANIFESTS.md`, `WORKLOG.md`,
+`patches/README.md`, `scripts/fold-into-blocks.py`, `scripts/make-release.sh`,
+`scripts/fork-refresh.sh`.
+
+Maintainer direction:
+1. Fetch fresh `origin/main` (SSH publickey failed last session; HTTPS + `gh` auth worked).
+   Inspect the latest release/base and rebase the campaign branch onto it.
+2. Promote the exact campaign candidate as the next release, **r697** (verify next revision from
+   release tags using `git tag --list 'v*-r*' | sed 's/.*-r//' | sort -n | tail -1`; never
+   `sort -V` on full tags). This prompt authorizes the r697 promotion/release; still ask before
+   any NEW delivery block / renumbering / TODO / default-policy decision outside this exact
+   candidate. Rebase/fold with `scripts/fold-into-blocks.py`, never `recut-chain.py` for a
+   campaign fold; determine block ownership from patch line ownership and stop to ask if a new
+   block is required.
+3. Use the exact candidate only: snapshot
+   `wip/gemma4-26b-perf/exact-decode-r695.patch`
+   (sha256 `7f3e3c6706590c881a2e4cb1e742bd4e9fc66f14410bc7850bb0358b5761a928`, vs r695 tip
+   `6a9d56576`; parent r695). The old `exact-combo-r695.patch` has the deep-prefill cliff — do
+   NOT fold it. Candidate = FA derived-mask preload/int2/tile-skip with the Session 4
+   post-`Q_B`-load shared-tail fix, baseline head-512 `Q_in_reg=true` row, dense Q4_0 rpb=8 for
+   `nrows>=4096`, MoE Q4_0 RDNA4 `rows_abreast` + exact VDR-2 lean kernel. Do NOT include the
+   non-exact prototype FA fast row or dense split-K nwarps.
+4. Calibrated bases under `~/.cache/rdna-boosts/gates/gemma4-26b/`: Google
+   `r695-google-indomain-prefill-q8.kld` / `...-decode-q8-ub8.kld`; Unsloth moved-path
+   `r695-indomain-*.kld` (`--allow-base-mismatch` only for the moved path). Raw wikitext PPL is
+   unusable for Gemma4-IT; use the in-domain corpus at ctx 2048. If the newer upstream base
+   changes logits, verify/re-record in-domain calibrated bases from the new clean baseline
+   before folding.
+5. Validate the folded tree with the full r697 release ladder per MANIFESTS/AGENTS: validate-set,
+   whole-set clean build, check-shlib-symbols, check-gpu-faults, canonical gate-prefill-logits,
+   coherence/greedy gates, Q4_0 MUL_MAT 131/131, MUL_MAT_ID 146/146, FA derived 47/47, FA
+   hsk=512 73/73, `test-logits-width-probe` PASS maxdiff 0, and calibrated Google + Unsloth
+   prefill/decode gates at 0.000000/100.000%. Update records (`patches/README.md`, `release.json`
+   via `make-release.sh`, `WORKLOG.md` dated entry, numeric-defaults if required).
+6. Release r697: `make-release.sh`, `fork-refresh.sh --build --gates --push` to personal fork
+   only (never upstream), tag/release, off-host container build via radiance watcher, then
+   `scripts/build-containers.sh --verify-only`. Do not run full both-ROCm-line container build
+   on the primary box during release.
+7. Archive: move `wip/gemma4-26b-perf/` to `archive/work/gemma4-26b-perf/` with no stub, update
+   `wip/CAMPAIGNS.md` and old paths per AGENTS, leave `wip/fa-longkv-prefill/` parked and
+   untouched. Record release/archive in WORKLOG; report remaining deep-prefill structural gap
+   as a separate follow-up only if the maintainer asks (no new TODO without approval).
+
+Do not: push upstream; edit/delete calibrated bases silently; apply/start `wip/fa-longkv-prefill`;
+introduce non-exact default arithmetic; create/renumber blocks or TODO items without asking;
+hand-edit patches/release.json hashes.
