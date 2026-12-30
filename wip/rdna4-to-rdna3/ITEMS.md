@@ -221,7 +221,7 @@ throughput.
 * **Scope:** `/llm/models/Glimmer-1.5/30B/Q4_K_XL/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf` (`muse-glimmer`, 52
   dense layers, 32 q / 2 KV = GQA 16, head 128, 27.85 B params, all 418 weight tensors Q4_K, 14.60 GiB).
   `fingon` baseline (q8_0 KV, ub512, `-r 2`): pp512 1143.8, pp4096 1148.5, tg128 48.52 t/s.
-* **RDNA4 item — Q4KW** (`wip/q4kw-rdna4-general/`; snapshot backed up at
+* **RDNA4 item — Q4KW** (`archive/work/q4kw-rdna4-general/`; snapshot backed up at
   `patches/2026-12-29-q4kw-prefill-optin.patch`): lazy in-place 16-row Q4_K repack + pure-INT32 Q8_G256 WMMA
   decode (T<=32) + 128x128 FP16-WMMA prefill (T>32) + fused gate+up+SwiGLU, opt-in `GGML_CUDA_Q4KW=1`.
   On gfx1201 it measured pp512 1438-1453 -> **1753 t/s (+21 %)**, pp2048 +20.8 %, 4.8k prompt +15 %, plain

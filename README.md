@@ -10,8 +10,9 @@
 - **Hardware**: `gfx1100` (RDNA3), `gfx1150`/`gfx1151` (RDNA3.5) and `gfx1200`/`gfx1201` (RDNA4) are
   supported, `gfx1030` (RDNA2) is best effort. See [Supported architectures](#supported-architectures).
 - **What it buys you**: RDNA-tuned versions of what upstream already has (flash attention, quantized prefill
-  GEMM, k-quant decode, chunked GDN prefill, the MoE host tier, the compute buffer, CUDA graph replay, MTP
-  draft depth, server prompt admission, the qwen4exp implementation), plus a few capabilities it does not
+  GEMM including the RDNA4 layout-preserving Q4_K/Q5_K/Q6_K prefill, k-quant decode, chunked GDN prefill, the
+  MoE host tier, the compute buffer, CUDA graph replay, MTP draft depth, server prompt admission, the qwen4exp
+  implementation), plus a few capabilities it does not
   (ternary weights on the GPU, the streamed KV, the APU expert store, the host-expert pool).
 - **What it costs you**: you are on a pinned base rather than upstream `master`, so you re-apply at each new base or follow the branch.
 - **Get it**:

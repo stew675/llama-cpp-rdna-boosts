@@ -2022,3 +2022,8 @@ complete layer(s), pinned P complete layer(s) (...)`, `transport: --bimodal acti
 `v20-96585a55b-r694` (contributor PR #687; block `0016` feature, folded into block `0019` by last-touch
 ownership) is catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §80.  No end-user option, tuning value or CLI flag
 was added.
+
+
+## 81. (pointer) RDNA4 Q4KW dense Q4_K/Q5_K/Q6_K prefill — default-on kill switches, not end-user variables
+
+The RDNA4 layout-preserving Q4_K/Q5_K/Q6_K prefill added in `v20-96585a55b-r695` means default ON: no end-user option, tuning value or CLI flag was added, and `GGML_CUDA_Q4KW=0` is its kill switch.  `GGML_CUDA_Q4KW_GLU=0` and `GGML_CUDA_Q4KW_MULTI=0` are the fused-SwiGLU / multi-projection A/B kills, and `GGML_CUDA_Q4KW_CENSUS=1` is the mechanism census; all four are catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §81.  Numeric register row `r695-q4kw` (`exception`, within the 0.005 / 98.0 limits; `INVARIANTS.md` r695, `GREEDY-PURITY.md` §147).

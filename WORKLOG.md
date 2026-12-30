@@ -15,6 +15,75 @@ index below.  That is the whole roll-over: one move, one row.
 
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
+## 261229.034 (r695) -- `archive/work/q4kw-rdna4-general/` promotion: RDNA4 layout-preserving dense Q4_K/Q5_K/Q6_K prefill (`Q4KW`), default ON with narrow-width guard, into existing blocks `0006`+`0007`+`0012`+`0016`; quant screening closed; release `v20-96585a55b-r695` prepared
+
+**Promotion only on the release tree (no new block, no renumber).**  Rebased the q4kw campaign branch onto
+`origin/main` (`a072a6096`, r694) with the campaign WORKLOG ids renumbered to `261229.027-.033` (r694 already
+held `.025/.026`), then folded the promoted tree with `scripts/fold-into-blocks.py` onto the r694 chain (`base`
+`96585a55b`, old tip `c1bc3f069`, new tree `2baf972f658761236768066fd3b0f4f12f4fea1e`, derived tip
+`6a9d56576`): block `0006` `tests/test-backend-ops/gemm.cpp`; block `0007`
+`ggml/src/ggml-cuda/mmq-few.cuh` + new `ggml/src/ggml-cuda/q4kw-rdna4.cuh` (explicit owner); block `0012`
+`mm.cu`/`mmq.cu`/`norm.cu`; block `0016` `ggml-cuda-try-fuse.cu`/`mmq-few.cu`.  No block added, renumbered or
+retired; closure 17 within ratchet 32, block syntax 73 within 76, rung reconciliation 0 unexplained / 0 moved /
+4 new envs.
+
+**What shipped.**  Path B RDNA4 dense prefill for Q4_K/Q5_K/Q6_K at `T > 32` reading the original
+`block_q4_K`/`block_q5_K`/`block_q6_K` layout directly through FP16-WMMA kernels, with fused same-type
+gate+up+SwiGLU and same-`src1` multi-projection; no weight repack, no persistent cache, transient `f16_tile`
+pool scratch only.  **Default ON** (`GGML_CUDA_Q4KW=0` kill switch; `GGML_CUDA_Q4KW_GLU=0` / `_MULTI=0` A/B
+kills; `GGML_CUDA_Q4KW_CENSUS=1` census) — default-on policy: beneficial, gated, within numeric limits.  `T <= 32`
+remains stock decode/verify (bit-identical).  Narrow-width performance guard in `ggml_cuda_q4kw_should_use`:
+real shapes (`nrows*nunits >= 4096`) require `grid_m*grid_n >= 64`; Q6_K requires `T >= 256` and
+`T % 128 == 0`; Q4_K/Q5_K at `T > 64` require >=85 % useful 128-token tile columns; `T=33..64` requires
+`grid_m >= 64`; fused SwiGLU only `T > 64`; tiny weighted fixtures (<4096 weight blocks) bypass the guard so
+the census probe fires.  Rejected widths stay exact stock.  Q8_0/IQ4_XS remained dropped; remaining types
+screened/closed (IQ4_NL/IQ3_S/Q4_0/Q5_0 refuted, Q3_K dropped for partial/no pure local model).
+
+**Docs / credit / archive.**  `patches/README.md` 261229.034; `DIAGNOSTIC.md`/`ENVIRONMENT.md` §81;
+`GREEDY-PURITY.md` §147; `INVARIANTS.md` r695; `scripts/numeric-defaults.tsv` row `r695-q4kw` (`exception`,
+within 0.005/98.0); `CONTRIBUTORS.md` `@ruuts` row + `NOTICE`/`third_party/ruuts/README.md` scope extended
+(same MIT repo/commit `2ed2860f`; register form); `MANIFESTS.md` current release + verification row;
+`AGENTS.md` gate row; `README.md` summary mention; `TODO.md` #511 path updated to
+`archive/work/q4kw-rdna4-general/` (still open, deferred optimization); campaign moved whole from
+`wip/q4kw-rdna4-general/` to `archive/work/q4kw-rdna4-general/` with `RESOLUTION.md`, `wip/CAMPAIGNS.md`
+archived banner + row removed, no stub.
+
+**Numeric / correctness gates (tree `2baf972f658761236768066fd3b0f4f12f4fea1e`).**  Q4KW family-switch prefill
+KLD (`--ctx 2048 --chunks 3 --ub 2048`): UD-Q4_K_M **PASS** 0.000288 / 99.218 % (control 0.000433 / 99.088 %,
+base PPL 6.2275, control PPL 6.2326); Qwen3.8 Q6_K **PASS** 0.000127 / 99.479 % (control 0.000473 / 99.511 %,
+base PPL 6.2235, control PPL 6.2195); decode ub4 (`--ctx 512 --chunks 2 --ub 4`) **PASS** 0.000000 / 100.000 %
+(control 0.000409 / 98.627 %, base PPL 6.1649).  Width probe PASS worst maxdiff 0 on UD-Q4_K_M, Q6_K and
+Swift Q4_K_S.  Weighted `MUL_MAT` fixture 3/3 on both eval shapes with default-ON census firing for
+Q4_K/Q5_K/Q6_K; `test-backend-ops -o MUL_MAT` `type_a=(q4_K|q5_K|q6_K)` **528/528**.  Coherence Qwen3.5-4B
+Q8_0 `111 chars sha=7e6229b260f6`.  Full 4.8k prompt temp-0 greedy `-n 128` ub1024 (temp-0 DFlash2 spec ==
+plain per arm): UD-Q4_K_M stock 601 `e1b97a9dc517` vs default 604 `ad02f05dd32c` (near-tie flip); Q6_K stock
+536 `efad2aa9a83e` vs default 537 `e058db857221`; Swift Q4_K_S stock == default 536 `af6e47095399`.
+
+**Performance (same session, sequential, f16 KV).**  `llama-bench -r 2` default ON vs `GGML_CUDA_Q4KW=0`:
+UD-Q4_K_M pp512 1555.10 -> **1680.60 (+8.1 %)**, pp2048 1483.76 -> **1612.15 (+8.7 %)**, pp8192 1494.48 ->
+**1613.62 (+8.0 %)**, tg128 d0 34.21 -> 34.20 (parity); Qwen3.8 Q6_K pp512 1215.86 -> **1287.99 (+5.9 %)**,
+pp2048 1214.17 -> **1281.73 (+5.6 %)**, pp8192 1179.28 -> **1244.25 (+5.5 %)**, tg128 26.10 -> 26.10; Swift
+Q4_K_S pp512 1467.19 -> **1709.79 (+16.5 %)**, pp2048 1465.01 -> **1703.43 (+16.3 %)**, pp8192 1415.97 ->
+**1645.05 (+16.2 %)**, tg128 34.50 -> 34.50.  MTP four-axis Protocol A (Qwen3.6-35B-A3B UD-Q4_K_M, 1 GPU,
+`-n 3000`, bf16 KV, `-b/-ub 1024`, `ROCBLAS_USE_HIPBLASLT=0`, draft-mtp n3 vs none): `none == draft-mtp` all
+axes R `9274 87870767ff66`, P `6226 83c8ddd5aac7`, C `12654 8a6a5dbf15cb`, K `2173 b99f18798b64`;
+acceptance 0.78046 / 0.78091 / 0.88429 / 0.98148; draft generation 1.87-2.3x plain.  `llama-batched-bench
+-npp 16 -ntg 32 -npl 1,4,8` (Qwen3.8-27B Q8_0, 1 GPU, q8_0 KV, `-c 2048 -b 2048 -ub 512`) rc 0 (TG
+19.62/76.43/135.50 t/s).
+
+**Ladder / checks.**  Whole-set `all` build rc 0; `scripts/validate-set.sh` PASS (strict 21/21 fresh-tarball
+apply, tree match, whitespace OK, closure 17/32, syntax 73/76, rung 0 unexplained / 0 moved / 4 new envs, hub
+churn 0, credit 67 handles / 267 rows / 0 debt); `check-shlib-symbols.sh` 16/16; `check-gen-docs.sh` OK;
+`check-offline-tests.sh` PASS (4 environment-exempt, 1 stale-cache refresh); `gate-optional-build.sh` SKIP;
+canonical `gate-prefill-logits.sh` 0.000017 / 99.922 % (Qwen3.8-27B Q8_0); `gate-glimmer-norms.sh` PASS (KLD
+0.000000 / 100.000 % at ub1/ub8, width probe identical, census 103 chains), `gate-lora-fusion.sh` PASS,
+`gate-norm-rows-alias.sh` PASS; GPU journal clean.
+
+**Residuals.**  Multi-device (2+ device `-sm tensor`/`-sm layer`) prefill KLD/text/server arms not run on this
+1-GPU box; delegated to the gfx11/multi-device follower.  gfx1100/gfx1151 execution and the rebase of the gfx11
+prefill-only port onto this narrow-guarded header remain with that follower.  Path B prefill gap remains `TODO`
+#511 (deferred, not a promotion blocker); routed MoE `MUL_MAT_ID` out of Q4KW dense scope.
+
 ## 261229.033 (r693, wip) -- `q4kw-rdna4-general` session 7: narrow-width (T=33..128) audit + performance guard; fused Q4KW SwiGLU T>64 cutoff; quant-breadth screening CLOSED at Q4_K/Q5_K/Q6_K; still WIP (no delivery change)
 
 **Campaign only — no delivery `patches/` change, no block, no TODO change, no promotion.**  Work is in

@@ -53,6 +53,52 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261229.034 amendment (r695, `archive/work/q4kw-rdna4-general/` promotion): RDNA4 layout-preserving dense Q4_K/Q5_K/Q6_K prefill (`Q4KW`), default ON (`GGML_CUDA_Q4KW=0` restores stock) (`0006` + `0007` + `0012` + `0016`)
+
+**What it carries.**  The Path B RDNA4 dense prefill for **Q4_K / Q5_K / Q6_K** on `T > 32`, reading the
+original `block_q4_K`/`block_q5_K`/`block_q6_K` layout directly through FP16-WMMA kernels
+(`ggml/src/ggml-cuda/q4kw-rdna4.cuh`, new file in block `0007`; declarations in `mmq-few.cuh`, block `0007`),
+with fused same-type gate+up+SwiGLU (`T > 64`; `GGML_CUDA_Q4KW_GLU=0` kill) and fused same-`src1` same-type
+multi-projection launches (`GGML_CUDA_Q4KW_MULTI=0` kill); `GGML_CUDA_Q4KW=0` is the kill switch (default ON,
+RDNA4 only), and `GGML_CUDA_Q4KW_CENSUS=1` prints one `Q4KW CENSUS` line per `(op, type)` at first launch.
+No weight repack and no persistent cache: only transient `f16_tile` pool scratch.  `T <= 32` stays untouched
+stock decode/verify (bit-identical; ub4 KLD 0.000000 / 100.000 %).  **Narrow-width performance guard**
+(`ggml_cuda_q4kw_should_use`): real shapes (`nrows*nunits >= 4096`) require `grid_m*grid_n >= 64`; Q6_K only
+`T >= 256` and `T % 128 == 0`; Q4_K/Q5_K at `T > 64` need >=85 % useful columns in the 128-token cooperative
+tile; `T=33..64` needs `grid_m >= 64` (48/64-column non-coop tiles, high-row shapes only); the fused SwiGLU
+launch is taken only for `T > 64`; tiny weighted op fixtures (`nrows*nunits < 4096`) bypass the guard so the
+census probe still exercises the kernels.  Rejected widths execute the exact stock path (no regressions vs
+pre-r695).  Q8_0/IQ4_XS were dropped (stock RDNA4 paths faster); IQ4_NL/IQ3_S/Q4_0/Q5_0 were screened and
+refuted, Q3_K dropped (partial coverage/no pure local model): scope is Q4_K/Q5_K/Q6_K only.
+
+**Placement.**  Preserving last-touch fold with `scripts/fold-into-blocks.py` onto the r694 chain (`base`
+`96585a55b`, old tip `c1bc3f069`, new tree `2baf972f658761236768066fd3b0f4f12f4fea1e`, derived tip
+`6a9d56576`): block `0006` `tests/test-backend-ops/gemm.cpp` weighted fixture; block `0007`
+`ggml/src/ggml-cuda/mmq-few.cuh` + new `ggml/src/ggml-cuda/q4kw-rdna4.cuh` (explicit owner); block `0012`
+`ggml/src/ggml-cuda/mm.cu`, `mmq.cu`, `norm.cu` (Q4KW dispatch + norm post-pre consumer + fusion guards); block
+`0016` `ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu`, `mmq-few.cu`.  No block added, renumbered or retired;
+closure 17 within ratchet 32, syntax 73 within 76, rung reconciliation 0 unexplained / 0 moved / 4 new envs.
+Credit: derived from ruuts' MIT `ruuts/muse-glimmer-1.5-r9700` (`q4kw-rdna4.cuh`, pinned
+`2ed2860f10df725c62417565d2d5531d8effba7b`) — `CONTRIBUTORS.md` (register), `NOTICE`, `third_party/ruuts/`.
+
+**Evidence (tree `2baf972f658761236768066fd3b0f4f12f4fea1e`, derived tip `6a9d56576`, release
+`v20-96585a55b-r695`).**  Family-switch prefill KLD: UD-Q4_K_M **0.000288 / 99.218 %** (control 0.000433 /
+99.088 %, base PPL 6.2275, control PPL 6.2326); Q6_K **0.000127 / 99.479 %** (control 0.000473 / 99.511 %);
+decode ub4 **0.000000 / 100.000 %** (control 0.000409 / 98.627 %).  Width probe PASS worst maxdiff 0 on
+UD-Q4_K_M/Q6_K/Swift Q4_K_S.  Weighted `MUL_MAT` fixture 3/3 on both eval shapes with default-ON census;
+`MUL_MAT` op matrix 528/528.  Full-prompt temp-0 greedy hashes: UD-Q4_K_M stock 601 `e1b97a9dc517` vs default
+604 `ad02f05dd32c` (near-tie flip), Q6_K 536 `efad2aa9a83e` vs 537 `e058db857221`, Swift identical 536
+`af6e47095399`; temp-0 DFlash2 spec == plain per arm.  `llama-bench` default ON vs `Q4KW=0`: UD-Q4_K_M
+pp512/2048/8192 **+8.1/+8.7/+8.0 %**, Q6_K **+5.9/+5.6/+5.5 %**, Swift Q4_K_S **+16.5/+16.3/+16.2 %**,
+tg128 parity; guarded narrow widths stay stock.  MTP Protocol A all axes identical (R `87870767ff66`, P
+`83c8ddd5aac7`, C `8a6a5dbf15cb`, K `b99f18798b64`, acceptance 0.78/0.78/0.88/0.98); `gate-glimmer-norms.sh`,
+`gate-lora-fusion.sh`, `gate-norm-rows-alias.sh` PASS; coherence 4B Q8_0 `7e6229b260f6`;
+`llama-batched-bench -npl 1,4,8` rc 0.  Multi-device and gfx11 execution remain delegated to the follower.
+
+**Records.**  `DIAGNOSTIC.md` / `ENVIRONMENT.md` §81; `GREEDY-PURITY.md` §147; `INVARIANTS.md` r695;
+`scripts/numeric-defaults.tsv` row `r695-q4kw`; `archive/work/q4kw-rdna4-general/RESOLUTION.md`;
+`WORKLOG.md` 261229.034.
+
 ### 261229.025 amendment (r694, contributor PR #687, register @briansp2020): short prompts first when several prompts wait on a recurrent / hybrid model (`0019` by last-touch; feature layer `0016`)
 
 **What it carries.**  `tools/server/server-context.cpp`: `share_prompt_ubatches()` called from
@@ -302,9 +348,9 @@ reporter quick default `p_cum=0.3` f16 98.11 -> **99.09 t/s** (repeat 99.24), fi
 (`452 chars sha=02b981f1f8ed`), width probe PASS; `llama-bench` pp9/16/512 284.28/484.60/1451.49 ->
 288.25/490.58/1452.56 t/s (no regression).  The old gfx1201 multi trial quoted in the r640 note did **not**
 reproduce with the current `max_waves=9` wide kernel (a `max_waves=12` variant regressed and was reverted); the
-RDNA3_5 (gfx1151) path stays inert.  Q4KW / `GGML_CUDA_Q4KW` is **not** promoted: it stays opt-in default OFF WIP
-in [`../wip/q4kw-rdna4-general/`](../wip/q4kw-rdna4-general/README.md) (decode T=1 parity, decode-width KLD and a
-maintainer numeric decision still owed).
+RDNA3_5 (gfx1151) path stays inert.  Q4KW / `GGML_CUDA_Q4KW` was **not** promoted at r690: it stayed opt-in default OFF WIP (decode T=1 parity,
+decode-width KLD and a maintainer numeric decision then owed); it was later promoted default ON at r695 — see the
+261229.034 amendment above and [`../archive/work/q4kw-rdna4-general/`](../archive/work/q4kw-rdna4-general/README.md).
 
 **Credit and records.**  Patch `0001`'s Q4_K `2xint2` loader and `q8_1_cache` reuse derive from ruuts'
 `github.com/ruuts/muse-glimmer-1.5-r9700` (MIT, `Ruud Seydel <ruud@seydel.me>`): `CONTRIBUTORS.md` row (`register`),

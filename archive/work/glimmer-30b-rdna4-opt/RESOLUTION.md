@@ -38,7 +38,7 @@ inert).
 
 * **Q4KW / `GGML_CUDA_Q4KW` was NOT promoted.**  It is not in `patches/` or `release.json`; it remains an
   opt-in default-OFF WIP arm in the live follow-up campaign
-  [`wip/q4kw-rdna4-general/`](../../../wip/q4kw-rdna4-general/README.md), which also carries its cumulative
+  [`archive/work/q4kw-rdna4-general/`](../q4kw-rdna4-general/README.md), which also carries its cumulative
   snapshot (`2026-12-29-q4kw-prefill-optin.patch`, containing `0001` + `0002` + Q4KW) and `scripts/quick.sh`.
   It still owes decode T=1 parity (plain tg128 -3.2 %), a decode-width numeric gate, cross-arch/quant breadth
   and a maintainer numeric-policy / promotion decision; credit and `third_party/` attribution must travel with

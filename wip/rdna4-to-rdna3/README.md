@@ -181,7 +181,7 @@ Glimmer is a dense `muse-glimmer` model whose entire weight set is Q4_K (418 ten
 pp512 1143.8, pp4096 1148.5, tg128 48.52 t/s (q8_0 KV, `-b 2048 -ub 512`, `-r 2`).
 RDNA4-only items relevant here:
 
-* **Q4KW** (`wip/q4kw-rdna4-general/`, snapshot backed up here as
+* **Q4KW** (`archive/work/q4kw-rdna4-general/`, snapshot backed up here as
   `patches/2026-12-29-q4kw-prefill-optin.patch`): gfx12 WMMA-only dense Q4_K repack + INT32 decode + FP16-WMMA
   prefill, default OFF opt-in; on gfx1201 it gave Glimmer pp512 **1438-1453 -> 1753 t/s (+21 %)**, pp2048
   +20.8 %, plain tg128 -3.2 %.  Porting/adapting it to gfx11 WMMA is item `I8`.

@@ -21,6 +21,15 @@ From ruuts' `patches/0001-rdna4-gfx1201-muse-glimmer-opt.patch`, the `ggml/src/g
 - routing the few-row WMMA `src1_q` quantisation through the context's existing `q8_1_cache` (`layout=2`).
 
 The promoted code is folded into existing block `0016` (`mmq-few.cu` line ownership; block `0007` is the
-few-row WMMA layer).  Credit row: `CONTRIBUTORS.md` (`@ruuts`, `register`).  The rest of ruuts' patch (Q4KW
-in-place repack / INT32-WMMA decode / FP16-WMMA prefill, etc.) is **not** in the delivery; it stays opt-in
-default OFF WIP under `wip/q4kw-rdna4-general/`.
+few-row WMMA layer).  Credit row: `CONTRIBUTORS.md` (`@ruuts`, `register`).
+
+## What was used (r695, `archive/work/q4kw-rdna4-general/` promotion)
+
+The Path B layout-preserving Q4KW prefill derives from ruuts' `q4kw-rdna4.cuh` in the same
+`ruuts/muse-glimmer-1.5-r9700` repository at the same pinned commit `2ed2860f10df725c62417565d2d5531d8effba7b`:
+RDNA4 FP16-WMMA prefill reading the original `block_q4_K`/`block_q5_K`/`block_q6_K` layout directly (no
+in-place repack, no INT32-WMMA decode), extended with Q5_K/Q6_K breadth, fused gate+up+SwiGLU and
+same-`src1` multi-projection, the narrow-width performance guard, and the weighting fixture.  The delivery
+adds `ggml/src/ggml-cuda/q4kw-rdna4.cuh` (block `0007`) with dispatch/norm seams in block `0012` and fusion
+matchers in block `0016`; default ON on RDNA4 (`GGML_CUDA_Q4KW=0` kill switch).  Credit row: `CONTRIBUTORS.md`
+(`@ruuts`, `register`).

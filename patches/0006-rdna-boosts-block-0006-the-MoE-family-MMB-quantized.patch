@@ -1,4 +1,4 @@
-From 66c3c324bec599523281217b61a7888bb5c5036d Mon Sep 17 00:00:00 2001
+From a5daa6eec8433b49e513a1384b69f95c369decf3 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:47 -0600
 Subject: [PATCH 06/20] rdna-boosts: block 0006: the MoE family: MMB quantized
@@ -281,9 +281,9 @@ Qwen3.8-27B-NVFP4-Q8_0, 1x R9700 (ROCBLAS_USE_HIPBLASLT=0): pp512/pp2048 +3.7/+3
  ggml/src/ggml-cuda/unary.cu                   |   53 +
  ggml/src/ggml-moe-weighted-reduction.h        |  158 +
  tests/test-backend-ops/fusion.cpp             |   22 +
- tests/test-backend-ops/gemm.cpp               |   38 +
+ tests/test-backend-ops/gemm.cpp               |   63 +
  tests/test-moe-kq-i8-q50-q80.cpp              |  506 +
- 28 files changed, 16715 insertions(+), 53 deletions(-)
+ 28 files changed, 16740 insertions(+), 53 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/mmq-moe-kq-f16.cu
  create mode 100644 ggml/src/ggml-cuda/mmq-moe-kq-f16.cuh
  create mode 100644 ggml/src/ggml-cuda/mmq-moe-kq.cu
@@ -17015,7 +17015,7 @@ index d70619e2d..110f3ed8c 100644
      // NVFP4 weight scale without gate/up: MMQ applies it in the write-back, the trailing bias add stays a separate node
      test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_NVFP4,  GGML_GLU_OP_SWIGLU,       150,  2560, 256, false, 1, 1, false, false, false, true, { 1, 1 }));
 diff --git a/tests/test-backend-ops/gemm.cpp b/tests/test-backend-ops/gemm.cpp
-index 4a5911783..01237232c 100644
+index 4a5911783..c328523d1 100644
 --- a/tests/test-backend-ops/gemm.cpp
 +++ b/tests/test-backend-ops/gemm.cpp
 @@ -1435,18 +1435,31 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
@@ -17096,6 +17096,45 @@ index 4a5911783..01237232c 100644
      for (ggml_type type_a : {GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS}) {
          for (bool b : {false, true}) {
              for (int n : {1, 8, 32}) {
+@@ -2276,6 +2314,18 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
+         test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32,
+                                                   256, 16, 16, {1, 1}, {nr2, 1}));
+     }
++
++    // WIP RDNA4 Q4KW (GGML_CUDA_Q4KW=1, T > 32 layout-preserving prefill): the existing weighted
++    // k-quant cases above have m=6170/1000 (not multiples of 16), so their src0 fails Q4KW's
++    // row-multiple eligibility and never reaches the Q4KW kernels.  These are WEIGHTS-buffer src0
++    // tensors with 16-row-multiple rows and T > 32, so Q4KW (and its stock fallback with Q4KW off)
++    // is exercised for Q4_K/Q5_K/Q6_K (Q8_0/IQ4_XS are not carried: their stock paths are faster).
++    for (ggml_type ta : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
++        test_cases.emplace_back(new test_mul_mat(ta, GGML_TYPE_F32, 256, 48, 512, {1, 1}, {1, 1},
++                    {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, /*weights=*/true));
++        test_cases.emplace_back(new test_mul_mat(ta, GGML_TYPE_F32, 512, 64, 256, {1, 1}, {1, 1},
++                    {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, /*weights=*/true));
++    }
+ }
+ #ifdef _MSC_VER
+ #pragma optimize("", on)
+@@ -2371,6 +2421,19 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
+             }
+         }
+     }
++    // WIP RDNA4 Q4KW (GGML_CUDA_Q4KW=1, T > 32 layout-preserving prefill): the dense FFN loop above
++    // leaves `weights` false, so its src0 lives in the compute context (buffer usage ANY) and never
++    // reaches Q4KW.  These are the same 27B FFN shapes with src0 as a real WEIGHTS-buffer tensor and
++    // 16-row-multiple rows, so the Q4KW prefill path (and its stock fallback with Q4KW off) fires
++    // for Q4_K/Q5_K/Q6_K (Q8_0/IQ4_XS are not carried: their stock paths are faster).
++    for (ggml_type ta : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
++        for (auto mk : std::vector<std::array<int64_t, 2>>{ { 17408, 5120 }, { 5120, 17408 } }) {
++            for (int n : {48, 64, 512}) {
++                test_cases.emplace_back(new test_mul_mat(ta, GGML_TYPE_F32, mk[0], n, mk[1], {1, 1}, {1, 1},
++                            {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, /*weights=*/true));
++            }
++        }
++    }
+ 
+     // Q4_K multi-column mat-vec
+     for (int64_t m : {4096, 6144, 6272, 14336}) {
 diff --git a/tests/test-moe-kq-i8-q50-q80.cpp b/tests/test-moe-kq-i8-q50-q80.cpp
 new file mode 100644
 index 000000000..db648adef

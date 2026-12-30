@@ -1,4 +1,4 @@
-From 93ded916e5360afebf285b30e9c0539187df778b Mon Sep 17 00:00:00 2001
+From 35025b173a352d5a3c87af9e98629eec1d18e1b2 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:55 -0600
 Subject: [PATCH 16/20] rdna-boosts: block 0016: the server: prompt admission,
@@ -290,7 +290,7 @@ again; an older conversation is evicted instead.  `tools/server/tests/unit/test_
  ggml/src/ggml-cuda/fattn.cuh                  |    5 +
  ggml/src/ggml-cuda/ggml-cuda-instrument.cuh   |   95 +
  ggml/src/ggml-cuda/ggml-cuda-slab.cu          |  147 +
- ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu      | 1861 ++++-
+ ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu      | 1955 ++++-
  ggml/src/ggml-cuda/ggml-cuda-vmm-region.cu    |  133 +
  ggml/src/ggml-cuda/ggml-cuda-vmm-region.h     |    6 +
  ggml/src/ggml-cuda/ggml-cuda-vmm.h            |    4 +
@@ -298,7 +298,7 @@ again; an older conversation is evicted instead.  `tools/server/tests/unit/test_
  ggml/src/ggml-cuda/graph.cuh                  |    7 +-
  ggml/src/ggml-cuda/inkling2.cu                |   23 -
  ggml/src/ggml-cuda/mmb.cu                     |  802 +-
- ggml/src/ggml-cuda/mmq-few.cu                 |  114 +-
+ ggml/src/ggml-cuda/mmq-few.cu                 |  116 +-
  ggml/src/ggml-cuda/mmq.cuh                    |  710 +-
  ggml/src/ggml-cuda/mmvf.cu                    |  290 +-
  ggml/src/ggml-cuda/mmvq-wmma.cu               |   12 +
@@ -332,7 +332,7 @@ again; an older conversation is evicted instead.  `tools/server/tests/unit/test_
  tools/server/server-slot-sched.h              |   61 +
  tools/server/server-task.h                    |    9 +-
  .../tests/unit/test_kv_keep_only_active.py    |  131 +-
- 63 files changed, 17277 insertions(+), 1220 deletions(-)
+ 63 files changed, 17368 insertions(+), 1225 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/allreduce-module.h
  create mode 100644 ggml/src/ggml-cuda/allreduce-q8.cuh
  create mode 100644 ggml/src/ggml-cuda/dflash-conv.cu
@@ -5337,7 +5337,7 @@ index 5a44caaaf..84c2e5c38 100644
      if (ptr == nullptr || size == 0) {
          return;
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
-index ee2b1c911..8f77ad59a 100644
+index ee2b1c911..0444d0c98 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
 @@ -43,6 +43,7 @@
@@ -6762,9 +6762,9 @@ index ee2b1c911..8f77ad59a 100644
              return 0;
 +        }
 +    }
- 
-+    ggml_tensor ** nd = cgraph->nodes + ic;
 +
++    ggml_tensor ** nd = cgraph->nodes + ic;
+ 
 +    const ggml_tensor * cc = nd[0];
 +    if (ggml_get_op_params_i32(cc, 0) != 1) {
          return 0;
@@ -7199,10 +7199,16 @@ index ee2b1c911..8f77ad59a 100644
      ggml_tensor ** nd = cgraph->nodes + i;
  
      const ggml_tensor * win   = nd[0];
-@@ -3355,6 +4537,48 @@ static bool ggml_cuda_is_cast(const ggml_tensor * t) {
-     // the store views are views of the history outside the group
-     const int     idxs[]    = { i, i + 1, i + 2, i + 5, i + 6, i + 7, i + 8, i + 9 };
-     const ggml_op ops_ext[] = { ops[0], ops[1], ops[2], ops[5], ops[6], ops[7], ops[8], ops[9] };
+@@ -3352,9 +4534,51 @@ static bool ggml_cuda_is_cast(const ggml_tensor * t) {
+         return 0;
+     }
+ 
+-    // the store views are views of the history outside the group
+-    const int     idxs[]    = { i, i + 1, i + 2, i + 5, i + 6, i + 7, i + 8, i + 9 };
+-    const ggml_op ops_ext[] = { ops[0], ops[1], ops[2], ops[5], ops[6], ops[7], ops[8], ops[9] };
++    // the store views are views of the history outside the group
++    const int     idxs[]    = { i, i + 1, i + 2, i + 5, i + 6, i + 7, i + 8, i + 9 };
++    const ggml_op ops_ext[] = { ops[0], ops[1], ops[2], ops[5], ops[6], ops[7], ops[8], ops[9] };
 +    const int     outs[]    = { i + 5, i + 9 };
 +    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 8, ops_ext, outs, 2)) {
 +        return 0;
@@ -7374,7 +7380,115 @@ index ee2b1c911..8f77ad59a 100644
          default:
              return 0;
      }
-@@ -4499,7 +5794,480 @@ static int ggml_cuda_gate_up_pair_try_fuse(ggml_backend_cuda_context * cuda_ctx,
+@@ -4121,7 +5416,8 @@ static int ggml_cuda_mmq_few_multi_try_fuse(ggml_backend_cuda_context * cuda_ctx
+     for (; n < GGML_CUDA_MMQ_FEW_MAX_MULTI && i + n < cgraph->n_nodes; ++n) {
+         ggml_tensor * t = cgraph->nodes[i + n];
+         if (t->op != GGML_OP_MUL_MAT || (t->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || ggml_is_empty(t) ||
+-                !t->src[0] || !t->src[1] || !ggml_cuda_mul_mat_q_few_multi_supported(n == 0 ? t : dst[0], t, cc)) {
++                !t->src[0] || !t->src[1] ||
++                !ggml_cuda_mul_mat_q_few_multi_supported(n == 0 ? t : dst[0], t, cc)) {
+             break;
+         }
+         // weights only: a src0 computed by the graph could depend on one of the other nodes
+@@ -4149,6 +5445,59 @@ static int ggml_cuda_mmq_few_multi_try_fuse(ggml_backend_cuda_context * cuda_ctx
+     return n - 1;
+ }
+ 
++// RDNA4 Q4KW: neighbouring dense MUL_MATs over Q4_K/Q5_K/Q6_K weights that share src1 (Q/K/V, or any pair)
++// run as one Q4KW multi-projection launch.  Gate/up have already been taken by ggml_cuda_gate_up_pair_try_fuse.
++// GGML_CUDA_Q4KW_MULTI=0 is the A/B kill switch.
++static int ggml_cuda_q4kw_multi_try_fuse(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, const int i) {
++    static const bool on = [] { const char * e = getenv("GGML_CUDA_Q4KW_MULTI"); return e == nullptr || atoi(e) != 0; }();
++    if (!on || !cuda_ctx->stream_context().concurrent_events.empty()) {
++        return 0;
++    }
++    const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
++    ggml_cuda_mmq_few_multi_item items[4];
++    int n = 0;
++    const ggml_tensor * src1 = nullptr;
++    const int64_t ne00 = 0;
++    for (; n < 4 && i + n < cgraph->n_nodes; ++n) {
++        ggml_tensor * t = cgraph->nodes[i + n];
++        if (t->op != GGML_OP_MUL_MAT || (t->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || ggml_is_empty(t) ||
++                !t->src[0] || !t->src[1]) {
++            break;
++        }
++        if (n == 0) {
++            src1 = t->src[1];
++        } else if (t->src[1] != src1) {
++            break;
++        }
++        if (t->src[0]->ne[0] != (n == 0 ? t->src[0]->ne[0] : items[0].src0->ne[0]) ||
++                (n > 0 && t->src[0]->type != items[0].src0->type)) {
++            break;
++        }
++        if (ggml_cuda_mm_scaled(t) || !ggml_cuda_q4kw_should_use(t->src[0], src1, t, cc)) {
++            break;
++        }
++        if (t->ne[0] != t->src[0]->ne[1] || t->ne[1] != src1->ne[1] || t->ne[2] != 1 || t->ne[3] != 1 ||
++                src1->ne[2] != 1 || src1->ne[3] != 1) {
++            break;
++        }
++        items[n].src0 = t->src[0];
++        items[n].dst  = t;
++    }
++    (void) ne00;
++    if (n < 2) {
++        return 0;
++    }
++    int out_nodes[4];
++    for (int k = 0; k < n; ++k) {
++        out_nodes[k] = i + k;
++    }
++    if (!ggml_cuda_check_fusion_memory_ranges(cgraph, i, n, out_nodes, n, src1, /*check_inputs=*/ true)) {
++        return 0;
++    }
++    ggml_cuda_q4kw_mul_mat_multi(*cuda_ctx, items, n, src1);
++    return n - 1;
++}
++
+ // gate + up + GLU as ONE launch: the two matmuls with the GLU (and, when both lanes carry one, the bias) folded in.
+ // Returns the index offset of the fused node (the GLU), or 0.  This is the ONE arm family that THREADS a matmul's
+ // weight scale into its kernel (upstream a38695013 moved the scale onto the matmul; TODO #405), so the dispatcher runs
+@@ -4188,6 +5537,10 @@ static int ggml_cuda_gate_up_pair_try_fuse(ggml_backend_cuda_context * cuda_ctx,
+             } else {
+                 continue;
+             }
++            if ((gate_n->src[0] && gate_n->src[1] && ggml_cuda_q4kw_should_use(gate_n->src[0], gate_n->src[1], gate_n, cc)) ||
++                    (up_n->src[0] && up_n->src[1] && ggml_cuda_q4kw_should_use(up_n->src[0], up_n->src[1], up_n, cc))) {
++                continue;
++            }
+ 
+             const ggml_tensor * up_bias_tensor   = ggml_cuda_get_bias_tensor(up_bias_n, up_n, bias_op);
+             const ggml_tensor * gate_bias_tensor = ggml_cuda_get_bias_tensor(gate_bias_n, gate_n, bias_op);
+@@ -4316,6 +5669,26 @@ static int ggml_cuda_gate_up_pair_try_fuse(ggml_backend_cuda_context * cuda_ctx,
+             // upstream a38695013: for a dense MUL_MAT src[2] is the weight scale, not ids
+             const ggml_tensor * ids  = up->op == GGML_OP_MUL_MAT_ID ? up->src[2] : nullptr;
+ 
++            // RDNA4 Q4KW fused gate+up+SwiGLU prefill (default ON, T > 32 with the narrow-width guard);
++            // below that width the stock fusion arms serve the pair unchanged.
++            if (ggml_cuda_q4kw_should_use(up->src[0], src1, up, cc) ||
++                    ggml_cuda_q4kw_should_use(gate->src[0], src1, gate, cc)) {
++                static const bool q4kw_glu_on = [] { const char * e = getenv("GGML_CUDA_Q4KW_GLU"); return e == nullptr || atoi(e) != 0; }();
++                // Narrow-width guard: the fused Q4KW SwiGLU tile (4x1 warps, 64-row) is slower than the
++                // separate Q4KW gate/up launches at T <= 64 (Swift Q4_K_S pp64 871 vs 915 t/s with GLU=0,
++                // stock 903).  Keep the fused launch for T > 64 where it wins.
++                if (q4kw_glu_on && op == GGML_OP_MUL_MAT && ids == nullptr && !scaled_pair &&
++                        src1->ne[1] > 64 &&
++                        up->src[0]->type == gate->src[0]->type &&
++                        ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU && ggml_get_op_params_i32(glu, 1) == 0 &&
++                        ggml_cuda_q4kw_should_use(up->src[0], src1, up, cc) &&
++                        ggml_cuda_q4kw_should_use(gate->src[0], src1, gate, cc)) {
++                    ggml_cuda_q4kw_mul_mat_glu(*cuda_ctx, up->src[0], gate->src[0], src1, glu);
++                    return 2;
++                }
++                return 0;
++            }
++
+             // MMB fused MoE gate+up+swiglu (pwilkin port). Prefill-only by the shared predicate.
+             // MMB does not fold a weight scale, so a scaled pair keeps the per-op chain (declined above).
+             if (op == GGML_OP_MUL_MAT_ID && ids != nullptr && !scaled_pair &&
+@@ -4499,7 +5872,480 @@ static int ggml_cuda_gate_up_pair_try_fuse(ggml_backend_cuda_context * cuda_ctx,
  // ADD) it is computed in the same kernel.  Values: those of the tiny-K kernel (verified against cuBLAS with
  // GGML_CUDA_TINY_K_MM=2) and of k_bin_bcast, so it runs only where the tiny-K kernel is on (mode 1).
  // GGML_CUDA_HC_WRITE_FUSE=0: off.
@@ -7855,7 +7969,7 @@ index ee2b1c911..8f77ad59a 100644
      if (cuda_ctx->gdn_grb_rec.cont != nullptr && cgraph->nodes[i] != cuda_ctx->gdn_grb_rec.cont &&
              i > cuda_ctx->gdn_grb_rec.cont_idx) {
          // a fusion that ran past the scanned range could have read the destinations before this launch
-@@ -4568,11 +6336,19 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+@@ -4568,11 +6414,19 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
      }
      ggml_cuda_gdn_ng_arm(cuda_ctx, cgraph, i);   // at a GATED_DELTA_NET node, ahead of the fusions that launch it
      // ahead of every other matcher, so the skip and the gate decide on the same nodes
@@ -7875,7 +7989,7 @@ index ee2b1c911..8f77ad59a 100644
      // A skipped GDN output norm is recomputed by the gate kernel, which reads xn and w directly, so its own
      // MUL node is dead: skip it too instead of letting it run unfused over a norm output nobody wrote.
      if (cuda_ctx->gdn_norm_pending != nullptr && cgraph->nodes[i] == cuda_ctx->gdn_norm_pending) {
-@@ -4603,9 +6379,33 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+@@ -4603,9 +6457,33 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
      // the Inkling 2 chain fusions (short conv, depth mix, loop controller, l2 clip, situ) -- re-homed from
      // upstream's fusion.cu, which this delivery does not carry (block 10 owns the one dispatcher).  Placed
      // behind the delivery's ordering-critical early-outs above, as upstream places it behind its own.
@@ -7909,7 +8023,18 @@ index ee2b1c911..8f77ad59a 100644
      if (const int n_cont_gate = ggml_cuda_cont_gate_q8_1_try_fuse(cuda_ctx, cgraph, i)) {
          return n_cont_gate;
      }
-@@ -5280,6 +7080,13 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+@@ -5014,6 +6892,10 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+         return n_pair;
+     }
+ 
++    // RDNA4 Q4KW multi-projection (Q/K/V) at eligible shapes over Q4_K/Q5_K/Q6_K weights
++    if (const int n_q4kw_multi = ggml_cuda_q4kw_multi_try_fuse(cuda_ctx, cgraph, i)) {
++        return n_q4kw_multi;
++    }
+     // gate and up of a dense FFN, or Q, K and V, at 9..16 tokens (RDNA3_0): the matmuls in one launch
+     if (const int n_few_multi = ggml_cuda_mmq_few_multi_try_fuse(cuda_ctx, cgraph, i)) {
+         return n_few_multi;
+@@ -5280,6 +7162,13 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
              continue;
          }
  
@@ -7923,7 +8048,7 @@ index ee2b1c911..8f77ad59a 100644
          const bool bias_bf16 = bias_tensor->type == GGML_TYPE_BF16 && bias_op == GGML_OP_ADD &&
              mm_node->type == GGML_TYPE_BF16 && bias_node->type == GGML_TYPE_BF16;
          if ((bias_tensor->type != GGML_TYPE_F32 && !bias_bf16) || bias_tensor == mm_node) {
-@@ -5530,7 +7337,8 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+@@ -5530,7 +7419,8 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
          if (norm_pair_allowed && j + 1 < cgraph->n_nodes && ggml_cuda_can_fuse(cgraph, j, { GGML_OP_RMS_NORM, GGML_OP_SCALE }, {})) {
              const ggml_tensor * n1 = cgraph->nodes[j];
              const ggml_tensor * x1 = n1->src[0];
@@ -7933,7 +8058,18 @@ index ee2b1c911..8f77ad59a 100644
                          x0->ne[0] < 1024 && memcmp(node->op_params, n1->op_params, sizeof(float)) == 0 &&
                          memcmp(cgraph->nodes[i + 1]->op_params, cgraph->nodes[j + 1]->op_params, 2 * sizeof(float)) == 0;
              for (int k = 0; same && k < 4; ++k) {
-@@ -5746,6 +7554,13 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+@@ -5687,7 +7577,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+         // output; the matmul launcher finds it via the quantize cache.
+         const ggml_tensor * mm = ggml_cuda_find_mul_q8_1_matmul(cgraph, i + 1, mul_node, -1,
+                 (const ggml_cuda_use_counts *) cuda_ctx->use_counts_cur);
+-        if (mm != nullptr) {
++        if (mm != nullptr && !(mm->src[0] && mm->src[1] &&
++                ggml_cuda_q4kw_should_use(mm->src[0], mm->src[1], mm,
++                        ggml_cuda_info().devices[cuda_ctx->device].cc))) {
+             ggml_cuda_op_unary_mul_q8_1(*cuda_ctx, node, mul_node, mm);
+             return cgraph->nodes[i + 2] == mm ? 1 : 2;
+         }
+@@ -5746,6 +7638,13 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
          return 2;
      }
  
@@ -7947,7 +8083,7 @@ index ee2b1c911..8f77ad59a 100644
      if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE }, { GGML_UNARY_OP_TANH })) {
          ggml_cuda_op_softcap(*cuda_ctx, cgraph->nodes[i + 2], node);
          return 2;
-@@ -5833,10 +7648,28 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
+@@ -5833,10 +7732,28 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
      }();
  
      // producers: the MUL of a fused RMS_NORM -> MUL, it writes q8_1 rows for MMVQ
@@ -17695,7 +17831,7 @@ index f96ba044d..ac1a22f9a 100644
      }
      {
 diff --git a/ggml/src/ggml-cuda/mmq-few.cu b/ggml/src/ggml-cuda/mmq-few.cu
-index fb1245082..6b4975f23 100644
+index fb1245082..816cafa7b 100644
 --- a/ggml/src/ggml-cuda/mmq-few.cu
 +++ b/ggml/src/ggml-cuda/mmq-few.cu
 @@ -705,11 +705,9 @@ static __device__ __forceinline__ void mmq_few_vec_dot(const char * const (&x)[2
@@ -17761,13 +17897,13 @@ index fb1245082..6b4975f23 100644
      float sum_d[8] = {0.0f};
      float sum_m[8] = {0.0f};
 -    const int i0 = (4 - MMQ_FEW_WMMA_NE)*(threadIdx.x / 16);
--#pragma unroll
--    for (int j = 0; j < 4; ++j) {
--        int qs[8];
 +    if constexpr (MMQ_FEW_WMMA_NE == 2 && type == GGML_TYPE_Q4_K) {
 +        // RDNA4: half-warp h only needs 4 of the 8 ints per 32-byte qs chunk (2x fewer loads & unpack ops).
 +        const int h = threadIdx.x / 16;
  #pragma unroll
+-    for (int j = 0; j < 4; ++j) {
+-        int qs[8];
+-#pragma unroll
 -        for (int i = 0; i < 8; ++i) {
 -            qs[i] = get_int_b4(bx->qs + 32*j, i);
 +        for (int j = 0; j < 4; ++j) {
@@ -17901,6 +18037,12 @@ index fb1245082..6b4975f23 100644
          return false;
      }
      const ggml_tensor * x = dst->src[0];
+@@ -1987,3 +2007,5 @@ void ggml_cuda_mul_mat_q_few_multi(ggml_backend_cuda_context & ctx, ggml_tensor
+ }
+ 
+ #endif // !defined(GGML_USE_MUSA)
++
++#include "q4kw-rdna4.cuh"
 diff --git a/ggml/src/ggml-cuda/mmq.cuh b/ggml/src/ggml-cuda/mmq.cuh
 index 9ab2cec09..431cf860e 100644
 --- a/ggml/src/ggml-cuda/mmq.cuh

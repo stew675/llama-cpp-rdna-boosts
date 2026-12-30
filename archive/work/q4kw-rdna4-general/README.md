@@ -1,3 +1,7 @@
+> **PROMOTED (2026-12-29, r695): Q4KW Path B (Q4_K/Q5_K/Q6_K, default ON) is in the delivery blocks
+> `0006`/`0007`/`0012`/`0016`; this directory is archived as the campaign record — see
+> [`RESOLUTION.md`](RESOLUTION.md).**
+
 # wip/q4kw-rdna4-general — Q4KW breadth, decode parity and promotion-readiness
 
 **Status:** OPEN, seeded 2026-12-29 from
