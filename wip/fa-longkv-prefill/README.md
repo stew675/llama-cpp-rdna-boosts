@@ -1,11 +1,22 @@
-# FA long-KV prefill — RDNA4 structural kernel/latency work (PARKED)
+# FA long-KV prefill — RDNA4 structural kernel/latency work (ACTIVE)
 
-**Status: PARKED (opened 2026-12-29).** This campaign is a separate, engine-level follow-up to
-[`../gemma4-26b-perf/`](../gemma4-26b-perf/README.md).  It owns the structural attention-prefill work
-that the Gemma4 26B-A4B QAT parity campaign deliberately stopped short of: replacing large parts of the
-WMMA prefill attention loader/geometry so long-context prefill keeps its short-context throughput on
-RDNA4, and potentially improving llama.cpp's attention prefill path for everyone rather than just
-Gemma4.
+**Status: ACTIVE — design/plan phase complete (2026-12-30); implementation starts at `HANDOVER.md`.**
+Opened 2026-12-29, parked, and re-activated 2026-12-30 with a fresh baseline on the r697 delivery
+(`v20-96585a55b-r697`) and vanilla Vulkan `96585a55b`.  Start with:
+
+- [`DESIGN.md`](DESIGN.md) — baseline measurements, root-cause analysis, option matrix and chosen
+  direction (including the exact native q8_0 prefill-read win and the "Vulkan is not winning by
+  being loose" evidence).
+- [`IMPLEMENTATION-PLAN.md`](IMPLEMENTATION-PLAN.md) — ordered work packages WP0-WP6, files,
+  experiments, validation matrix and stop/ask conditions.
+- [`HANDOVER.md`](HANDOVER.md) — next-session prompt.
+
+This campaign is a separate, engine-level follow-up to the archived
+[`../../archive/work/gemma4-26b-perf/`](../../archive/work/gemma4-26b-perf/README.md) campaign.  It owns
+the structural attention-prefill work that the Gemma4 26B-A4B QAT parity campaign deliberately stopped
+short of: replacing large parts of the WMMA prefill attention loader/geometry so long-context prefill
+keeps its short-context throughput on RDNA4, and potentially improving llama.cpp's attention prefill
+path for everyone rather than just Gemma4.
 
 Nothing here is in delivery `patches/`; no block, TODO handle, default change or policy decision has
 been created.  Work in this campaign is WIP only and must not be applied to the delivery/fork tree
@@ -16,7 +27,9 @@ without a separate maintainer-approved promotion.
 The predecessor campaign ran a structural investigation on Gemma4 26B-A4B QAT
 (`/llm/models/Gemma4/26B-A4B-QAT/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf`, all Q4_0, 30 layers:
 25 SWA head-256/GQA-2 + 5 global head-512/GQA-8, 128 experts / 8 used, 1× R9700 gfx1201, ROCm 10.2;
-Vulkan reference `~/vanilla/llama.cpp/build-vulkan` at `96585a55b`).
+Vulkan reference `~/vanilla/llama.cpp/build-vulkan` at `96585a55b`).  Since r697 the fresh-work baseline
+uses the same directory's `gemma-4-26B_q4_0-it.gguf` (`/llm/models/Gemma4/26B-A4B-QAT/`); see
+`DESIGN.md` for the current numbers and the exact benchmark command.
 
 Experimental branch state at park time:
 - `~/llama.cpp` branch **`gemma4-perf-exp`**, commit **`914251a19`** (on top of delivery `rdna-boosts`
@@ -71,6 +84,23 @@ With the RDNA4 head-512 row (`256 threads, occupancy 1, ncols 32, Q_in_reg=false
   changes were reverted;
 - forcing the tile kernel (`GGML_CUDA_FA_WMMA_256=0`): 799.8 t/s vs 1989 at pp8192 @ d65536 (far
   worse).
+
+### 2026-12-30 re-activation (r697 baseline — see DESIGN.md for the full data)
+
+- Baseline on `radix` (1× R9700): pp512/pp8192/tg128 = 5304/5476/151.4 at d0, 2887/3096/137.5 at
+d16384, 1246/1319/119.5 at d65536; Vulkan = 5733/6142/176.2, 3868/4423/153.8, 2386/2487/127.6
+(-7.5/-10.8/-14.1 %, -25.4/-30.0/-10.6 %, -47.8/-47.0/-6.4 %).  Deep prefill is dominated by the
+5 global head-512 layers (35.2 % of kernel time at d16384 and growing with depth).
+- **Exact win found:** RDNA4 prefill currently stages q8_0 KV to a whole-prefix F16 arena
+(`prefill_stages` in `launch_fattn`); forcing native q8_0 reads (`GGML_CUDA_FA_STAGE_MAX_MB=1`) is
+bit-identical (KLD -0.000000 / 100.000 % same-top-p) and gives +7.8 % @ d16384 and +12.2-13.5 % @
+d65536.  Turning this into a shape-aware policy is WP1.1.
+- Vulkan's speed is not loose numerics: FA is F32-accumulated scores + f16 O in both; Q4_0 prefill uses
+q8_1/int8-dot MMQ; accuracy vs CPU is comparable.  But Vulkan's fusions are not numerically neutral
+(fused-vs-unfused KLD 0.0127 / 97.07 %), so only value-preserving fusions are safe to port.
+- Q4_0 prefill GEMM is already faster on ROCm (95.9 vs 82.2 TFLOPS); the shallow/decode gap is raw
+kernel/dispatch/fusion coverage and needs the WP4 fusion/launch census.
+- **Full plan:** `DESIGN.md` §3 options + `IMPLEMENTATION-PLAN.md` WP0-WP6.
 
 Relevant source anchors in `~/llama.cpp`:
 - `ggml/src/ggml-cuda/fattn-mma-f16.cuh`: RDNA4 head-512 row
