@@ -1,0 +1,24 @@
+diff --git a/ggml/src/ggml-cuda/common-context.cuh b/ggml/src/ggml-cuda/common-context.cuh
+index 91aabefd8c..e7a42927ef 100644
+--- a/ggml/src/ggml-cuda/common-context.cuh
++++ b/ggml/src/ggml-cuda/common-context.cuh
+@@ -894,14 +894,18 @@ struct ggml_backend_cuda_context {
+         }
+         found = false;
+         if (q8_1_arena_pos + size > q8_1_arena_size) {
+-            const size_t new_size = std::max(size_t(1) << 25, 2*(q8_1_arena_pos + size)); // 32 MiB min
++            const size_t new_size = std::max(size_t(1) << (getenv("DBG_ARENA_LOG2") ? atoi(getenv("DBG_ARENA_LOG2")) : 25), 2*(q8_1_arena_pos + size)); // 32 MiB min
+             char * new_arena = nullptr;
+             // Issue/TODO #42: go through the shared helper, not a bare cudaMalloc -- it yields the
+             // lowest-priority MoE expert-cache arena on OOM instead of aborting the run (measured: this
+             // exact allocation was the one that failed when the arena held the last free VRAM).
+             CUDA_CHECK(ggml_cuda_device_malloc((void **) &new_arena, new_size, device));
+             if (q8_1_arena != nullptr) {
++                const int dbg_sync = getenv("DBG_ARENA_SYNC") ? atoi(getenv("DBG_ARENA_SYNC")) : 0;
++                if (dbg_sync & 1) { CUDA_CHECK(cudaDeviceSynchronize()); }
++                fprintf(stderr, "DBG arena grows at %zu\n", q8_1_arena_pos);
+                 CUDA_CHECK(cudaMemcpy(new_arena, q8_1_arena, q8_1_arena_pos, cudaMemcpyDeviceToDevice));
++                if (dbg_sync & 2) { CUDA_CHECK(cudaDeviceSynchronize()); }
+                 // Captured CUDA/HIP graphs keep pointers into the old arena, and the multi-token graph that
+                 // grows it is never captured, so the next decode replay would write to freed memory (page fault
+                 // in quantize_q8_1 under -sm tensor -ub 2048).  Keep it until the context is destroyed.
