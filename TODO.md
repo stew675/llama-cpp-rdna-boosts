@@ -31,7 +31,7 @@ still means the same subject after that item is closed and removed from this fil
 
 ## The open list
 
-**Next free handle: `#511`** — take this number for a new row and increment this line.  It is a bookmark, not an
+**Next free handle: `#512`** — take this number for a new row and increment this line.  It is a bookmark, not an
 item: it has no row and no detail section, and the number is a real handle the moment a row takes it.
 
 | # | subject | kind | status |
@@ -43,6 +43,7 @@ item: it has no row and no detail section, and the number is a real handle the m
 | **508** | BF16 server-MTP short-arm regression vs F32: prefill -3.6 %, MTP decode -11.4 % on Qwen4 Q4_K_M + external MTP head despite identical output/acceptance | investigation / perf finding | **OPEN** — reproducing on r685 and deciding/fixing is owed before BF16 server-MTP can be called at parity — §508 |
 | **509** | BF16-weight (`wtype 2`) HC gates stay on cuBLAS/`DSV4_HC_PRE` rather than the fused `hc_gate_mix` path | accepted optimization gap (by design) | **OPEN** — a BF16-WMMA gate was deliberately not added because it is not chain-exact; revisit only with a chain-exact design — §509 |
 | **510** | enable `--bimodal on` for multi-device layer and tensor splits (`-sm layer` / `-sm tensor`) | feature follow-up / deferred multi-device support | **OPEN** — the r693 promotion restricts `--bimodal` to one physical discrete GPU and WARN-disables it on split/Meta layouts; multi-device design and validation are deferred — §510 |
+| **511** | Q4KW Path B prefill gap (~3-4 % relative to the old repacked Path A on Q4_K; still +16-22 % vs stock) | performance follow-up / deferred optimization (`wip/q4kw-rdna4-general/`) | **OPEN** — maintainer decision 2026-12-29: defer the repacked-layout prefill gap; Path B (stock decode parity + quant freedom) is the selected design and the gap is only relative to Path A, not stock — §511 |
 
 **Two allocation mistakes are on the record, and both are left in place because renumbering would break the dated
 records** (the commit messages that cite them are immutable).  The r187-r189 sessions allocated `#190`-`#196` (and
@@ -253,6 +254,26 @@ each layout.  Until then multi-device/split support is deferred and `--bimodal` 
 
 **Record.**  `WORKLOG.md` 261229.023 (promotion; multi-device deferred), `ENVIRONMENT.md`/`DIAGNOSTIC.md` §79,
 `patches/README.md` 261229.023, `archive/work/bimodal-slab/RESOLUTION.md`.
+
+### 511. Q4KW Path B prefill gap versus the old repacked layout (~3-4 %)
+
+**Status.**  Opened at the maintainer's request on 2026-12-29 for the r693 WIP campaign
+`wip/q4kw-rdna4-general/`.  Q4KW's selected Path B (layout-preserving prefill reading original
+`block_q4_K`/`block_q5_K`/`block_q6_K` weights directly, stock decode `T <= 32`) trades ~3-4 % of the old
+repacked Path A's Q4_K prefill gain for bit-identical stock decode and removal of the in-place
+`sizeof(q4kw_tile) == 16*sizeof(block_q4_K)` constraint: Glimmer INT4-Q4_K pp512 stock 1462.12 -> Path B
+1772.61 t/s (+21.2 %) versus Path A's 1827.90 (+25.4 %).  The gap is **only relative to the repacked Path A**, not
+to stock: Path B remains +16-22 % prefill over stock (pp2048/pp8192 included) and is the design carried for
+Q4_K/Q5_K/Q6_K breadth.  Path A still lost ~2.8 % plain `tg128` (its T=1-specialized tuning reached -0.6 %),
+so Path B's stock decode parity is the trade the campaign chose.  Not a blocker for the campaign or promotion.
+
+**Next action / re-entry.**  Optional Path B optimization: reduce non-coalesced original-layout per-lane weight
+reads (shared-staged raw block load or a layout-neutral coalescing pass / tile retune).  Re-run family-switch
+prefill KLD, width probe, greedy text, `llama-bench` pp512/2048/8192 and `tg128` parity on Glimmer/Swift/Qwen3.8;
+no numeric or decode regression is acceptable.  WIP only — nothing in `patches/` or `release.json`.
+
+**Record.**  `wip/q4kw-rdna4-general/README.md` (session 5 Path A-vs-B measurements), `WORKLOG.md`
+261229.026/.027/.028.
 
 ---
 

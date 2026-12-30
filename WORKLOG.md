@@ -15,6 +15,17 @@ index below.  That is the whole roll-over: one move, one row.
 
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
+## 261229.028 (r693, wip) -- `TODO` #511 filed for the deferred Q4KW Path B prefill gap; campaign next focus set to Q8_0/IQ4_XS then op-matrix/validation cleanup
+
+**Docs/tracker only — no delivery patch or `release.json` change.**  At the maintainer's request (2026-12-29),
+filed **`TODO` #511** (next free bumped to `#512`) for the optional Path B prefill optimization: the ~3-4 % gap is
+only relative to the retired repacked Path A (Glimmer INT4-Q4_K pp512 1462.12 stock -> 1772.61 Path B (+21.2 %) vs
+1827.90 Path A (+25.4 %)), not to stock.  Path B stays the selected design (stock decode parity + no in-place size
+constraint + Q4_K/Q5_K/Q6_K breadth); the gap is deferred and not a campaign/promotion blocker.  Campaign README
+and `wip/CAMPAIGNS.md` updated: next focus is Q8_0 then IQ4_XS (remaining IQ4_NL/Q3_K/IQ3_S/Q4_0/Q5_0), then the
+multiple-of-16 weighted op-matrix fixture and `q8_0`/`bf16` KV, server/multi-slot and multi-device validation
+cleanup.  Records: `TODO.md` #511, `wip/q4kw-rdna4-general/README.md`, `wip/CAMPAIGNS.md`.
+
 ## 261229.027 (r693, wip) -- `q4kw-rdna4-general` session 5 continuation: Q4KW Path B Q5_K/Q6_K quant breadth; source snapshot updated; still opt-in WIP (no delivery change)
 
 **Campaign only — no delivery `patches/` change, no block, no TODO handle, no promotion.**  Work is in
