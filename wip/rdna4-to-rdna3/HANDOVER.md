@@ -60,6 +60,26 @@ GSQ-RCO-IQ3_S), Qwen4 35B-A3B GSQ-RCO-IQ3_S and other quants, Glimmer 1.5 30B Q4
     `patches/2026-12-29-r696-promotion-source.diff`.  Builds rc 0 + `check-shlib-symbols.sh` 16/16 on both
     boxes; GPU journals clean; anchors Qwen4 `01bd36d716b0`, NemoChonk `03538c6bf922`, Glimmer `ffae1bf513fd`,
     Flash-Next `7a8734a9f1a6`.  Multi-device arms remain delegated/owed.
+* **Session 9 (2026-12-30) — I9 Qwen3.8 Flash-Next specifics COMPLETE experimentally (NOT folded; no new code):**
+  record `results/r697-i9-flashnext-rdna3.md`, README §S13; new instrument patch
+  `patches/2026-12-30-i9-mmvf-vb-gfx11.diff` (sha256 `5ca672e6…`, refuted/not promoted).  gfx1100 Flash-Next arm
+  NOW REACHABLE: `-ngl 99 -ncmoe 48 -ot 'per_layer_token_embd.*=CPU' --load-mode dio --lazy-mode on -ctk/-ctv q8_0
+  -b/-ub 2048 -fa on -t 8` (pinned mirror pool 40925 MiB, arena 42.6 %, peak 46 GiB RAM / 0 swap, load ~33 s);
+  anchor `7a8734a9f1a6` == halo (plain + MTP-3); clean-r696 baseline fingon pp512 337/339, pp2048 1030/1033,
+  tg128 45.7/45.4 t/s; the "70.62 GiB > 64 GiB host RAM" note is refuted (PLE never resident).  RDNA4-only
+  `c.bf16_dense` default REFUTED on RDNA3 (halo pp2048 -16.5 %, fingon -6.3 %, hipBLASLt-on -13.5 %).  BF16 HC
+  `gate-hc-fusions.sh` Flash-Next both boxes (all 10 arms identical `4c3e25f4ca2b`, `[bf16-band320]` census,
+  hc_gate_mix BF16 opt-in fires, DSV4 post-RMS fires, pipe-arm gate finding); PLE conv gate PASS both boxes
+  (`a753000294c9`) + `gate-ple-advise-once.sh` halo PASS 13/13; q8_0 indexer path verified on both boxes
+  (LIGHTNING_INDEXER 374/374 + q8 30/30, text `7a8734a9f1a6` default/fused/chain, halo +0.6..0.7 % deep, no gap);
+  MoE plumbing: routed exact census 576 launches identical both boxes, `MUL_MAT_ID` per type 19/88/27/14/14/22/79,
+  dense Q2_0 (30 shexp downs) stock MMQ/MMVQ (`MUL_MAT q2_0` 85/85), and with the I6 scratch patch on fingon
+  `mmid_512_10` fires (+1.2..1.5 % pp2048), routed-compact MMQ fires all 7 routed types, BF16-router folds
+  (tg128 +0.3..0.7 %) and the main-model IQ4_NL shexp down co-launches (`1 co-launched, 0 declined`; residual:
+  MTP draft's Q8_0 shexp down declines via gfx1100 `small_m=1`); `gate-qsa-multiseq-purity.sh` halo Flash-Next
+  GATE PASS 21/21 (GQA-12, qsa3 shapes); `mul_mat_vec_f_vb` gfx11 port tested and refuted (flat/unreachable —
+  fused BF16 HC up kernel serves the eligible shapes).  Both boxes restored clean r696 and rebuilt; nothing
+  folded/pushed/released.
 * **Session 8 (2026-12-30) — I2 Qwen4/Flash-Next QSA/indexer parity COMPLETE experimentally (NOT folded):**
   patch `patches/2026-12-30-i2-qsa-indexer-rdna3.diff` (sha256 `a4e94504…`), record
   `results/r696-i2-qsa-indexer-rdna3.md`, README §S12.  gfx1100 dense-shortcut default OFF (always-QSA prefill,
@@ -87,8 +107,9 @@ GSQ-RCO-IQ3_S), Qwen4 35B-A3B GSQ-RCO-IQ3_S and other quants, Glimmer 1.5 30B Q4
    routed-compact MMQ + IQ bands, `mm_ids_helper_512_10`, BF16-router 512-expert topk-moe verify fold — awaiting
    the maintainer's fold decision.  Remaining I6 item: router+shexp co-launch reach/packing (graph-order gap on
    NemoChonk; gfx1151 Q8_0 down nwarps=2 packing if it arms).
-2. **I9 — Flash-Next specifics:** BF16 router/HC/PLE paths, q8_0 indexer keys, gfx1100 arm owed (70.62 GiB >
-   fingon host RAM; needs host-pool streaming or bigger box); QSA3 GQA-12 covered by I1/I5.
+2. **I9 — Flash-Next specifics: COMPLETE experimentally in session 9** (see above / §S13; nothing folded; no open
+   I9 sub-items remain).  Residuals: MTP draft Q8_0 shexp down `small_m=1` co-launch decline on gfx1100;
+   `gate-hc-fusions.sh` BF16-class pipe-census/anchors; `gate-ple-conv.sh` unserved-iGPU arm labelling.
 3. **I2 — Qwen4 QSA/indexer policy residuals:** **COMPLETE experimentally in session 8** (see above / §S12;
    patch awaiting the maintainer's fold decision).  No open I2 sub-items remain.
 4. **I7 — lower-priority tuning parity:** `mmvf`, `mmvq`/`mmq` J rows, FA band fetch-ahead/head-256 rows, GDN
@@ -96,7 +117,7 @@ GSQ-RCO-IQ3_S), Qwen4 35B-A3B GSQ-RCO-IQ3_S and other quants, Glimmer 1.5 30B Q4
 5. **I4/I8/I3 residuals as recorded:** shexp-down co-launch reorder; RDNA3_5 Q8_0 co-launch packing; cat2/mixed/
    mmid reach; HC BF16-mix reach; MMB MXFP4 tail/up-act only with a measured win; Q4KW gfx11 Q5_K/Q6_K breadth,
    routed/MoE Q4_K and RDNA4 repacked-decode re-measure; gfx1151 MMQ_FEW Q4_K `2xint2` loader gap; routed
-   `IQ1_M`; gfx1151 routed Q4_K big-tile tuning; gfx1100 Flash-Next arm.
+   `IQ1_M`; gfx1151 routed Q4_K big-tile tuning; gfx1100 Flash-Next arm (DONE in I9).
 
 ## Oracles / rules / standing preferences
 

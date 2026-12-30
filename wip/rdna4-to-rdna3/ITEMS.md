@@ -431,6 +431,51 @@ README §S9; patches `patches/2026-12-29-i5-*.diff`):**
 
 ## I9 — Qwen3.8 Flash-Next GSQ-IQ3_XXS specifics
 
+**Progress 2026-12-30 session 9 — COMPLETE experimentally (not folded; record `results/r697-i9-flashnext-rdna3.md`, README §S13; no new code, no new env/block/TODO):**
+
+* **gfx1100 arm NOW REACHABLE:** `fingon` loads/runs with `-ngl 99 -ncmoe 48 -ot 'per_layer_token_embd.*=CPU'
+  --load-mode dio --lazy-mode on -ctk q8_0 -ctv q8_0 -b/-ub 2048 -fa on -t 8` (`-lme auto` -> pinned mirror
+  pool 40925 MiB / 100 % coverage, O_DIRECT fills; arena 42.6 % residency; PLE 26.8 GiB lazy, never resident;
+  peak 46 GiB RAM / 0 swap; load ~33 s).  Anchor `82 chars sha=7a8734a9f1a6` == halo (plain + MTP-3); clean-r696
+  baseline pp512 337.1/339.5, pp2048 1030.1/1033.4, tg128 45.70/45.37 (halo ref ~525 / ~881 / ~32.6-33.4).
+  The seed "70.62 GiB > 64 GiB host RAM" assumption is refuted.
+* **I9.1 BF16 router/HC/PLE:** RDNA4-only `c.bf16_dense` default REFUTED on RDNA3 (`GGML_CUDA_MMB_BF16_DENSE=1
+  GGML_CUDA_MMB_BF16_MIN_T=33`: halo pp2048 880.6->735.0 -16.5 %, fingon 1031.7->965.9 -6.3 %, pp512 -3.4 %,
+  hipBLASLt-on -13.5 %) -> not ported.  BF16 router 512-expert topk-moe fold = `plain topk` clean on both boxes,
+  folded with the I6 scratch patch on `fingon` (tg128 +0.3..0.7 %, pp flat; halo +0.45 %).  BF16 HC:
+  `gate-hc-fusions.sh` Flash-Next both boxes all 10 arms identical `4c3e25f4ca2b`, `[bf16-band320]` up census
+  fires/stand-down silent, `LLAMA_HC_GATEMIX=2` BF16 fires 95 calls (default silent, policy), DSV4_HC_POST->RMS
+  279 lines, faults clean (gate findings: pipe-census arm mis-calibrated for BF16-hc class; anchors need
+  `SOFT_EXPECT=""`).  PLE conv `gate-ple-conv.sh` PASS both boxes (`a753000294c9`); PLE host-gather
+  `gate-ple-advise-once.sh` halo PASS 13/13 (not reachable on fingon: 26.8 GiB resident PLE + 40.9 GiB pinned >
+  57 GiB); lazy manager default on both boxes.
+* **I9.2 q8_0 indexer keys/path:** indexer cache = `-ctk q8_0`; `LIGHTNING_INDEXER` 374/374 (q8 subset 30/30
+  both), `INDEXER_FILL` 22/22, `INDEXER_TOPK` 14/14; text identical default/forced-fused/forced-chain
+  `7a8734a9f1a6` both boxes; halo fused vs chain pp8192 +0.6 %, pp16384 +0.7 %, pp2048 flat; fingon noisy/flat.
+  **No remaining RDNA3 gap.**
+* **I9.3 512-expert / 10-used MoE plumbing:** routed exact MMB census identical both boxes (576 launches; iq4nl
+  54, q20 90, iq3s 39, iq3xxs 18, iq2s 30, iq2xs 30, iq2xxs 27); `MUL_MAT_ID` per Flash-Next routed type
+  19/19/88/27/14/14/22/79 both; with the I6 scratch patch on gfx1100: `mmid_512_10` fires (+1.2..1.5 % pp2048),
+  routed-compact MMQ fires all 7 routed types J=16, BF16-router fold fires, and the main-model IQ4_NL
+  shared-expert down **co-launches** (`1 co-launched, 0 declined`) — the session-7 graph-order reach gap was
+  the BF16-router admission; clean r696's one decline was the MTP draft's Q8_0 shexp down via gfx1100
+  `small_m=1` (residual).  Shared-expert tensors mixed-type (down IQ4_NL 18 / Q2_0 30; gate/up
+  IQ4_XS/IQ3_S/Q4_K/Q5_K/Q6_K; scalar gate BF16 M=1).
+* **I9.4 PLE + Q2_0 dense:** dense Q2_0 = the shared-expert down of 30 blocks, served by stock MMQ/MMVQ
+  (`MUL_MAT q2_0` 85/85 both; `MUL_MAT bf16` 451/451; HC ops 148/148; `FLASH_ATTN_QSA` 53/53) — no RDNA4-only
+  dense Q2_0 path, **no RDNA3 gap**.
+* **I9.6 QSA3 GQA-12:** `gate-qsa-multiseq-purity.sh` on halo Flash-Next **GATE PASS 21/21** (6 shapes +
+  shared, derived==mask bit-identical, census `derived_vis=1 multiseq=1`, 2x512/4x256 reach qsa3); gfx1100 arm
+  of the probe unreachable (no host-expert flags), covered by Qwen4 gfx1100 12/12 + FLASH_ATTN_QSA 53/53.
+* **Refuted candidate (instrument):** `mul_mat_vec_f_vb` gfx11 arch-gate relaxation
+  (`patches/2026-12-30-i9-mmvf-vb-gfx11.diff`, sha256 `5ca672e6…`): text identical both boxes, halo pp flat,
+  tg128 -0.6 %; the only eligible shapes (the two HC up projections) are served by the fused BF16 HC up kernel
+  by default, so the port is unreachable — not promoted.
+
+**No open I9 sub-items remain.**  Residuals/notes: the MTP draft's Q8_0 shared-expert down at T=1 on gfx1100
+(`small_m=1`) does not co-launch; `gate-hc-fusions.sh` pipe-census/anchors on BF16-hc classes; `gate-ple-conv.sh`
+counts an unserved iGPU card on `fingon`.
+
 * **Model:** `/llm/models/Qwen3.8/Flash-Next/GSQ-IQ3_XXS/` (`qwen4exp`, 48 blocks, 24 q / 2 KV = GQA 12,
   head 256, 512 experts / 10 used, **BF16 routers**, GDN hybrid, QSA, HC, PLE, 70.62 GiB with
   `per_layer_token_embd.*=CPU`).  `halo` (gfx1151) loads it; `fingon` gfx1100 arm is owed (needs host-pool

@@ -23,10 +23,12 @@ Release `v20-96585a55b-r696`: base `96585a55b`, tree `481d50543e0e91e83045d4ad64
 `TODO` handle taken.  Full evidence: [`results/r696-promotion.md`](results/r696-promotion.md),
 `WORKLOG.md` 261229.036, `patches/README.md` 261229.036, `INVARIANTS.md` r696, `GREEDY-PURITY.md` §148.
 **The campaign remains open** for I6 MoE plumbing (gfx1100/gfx1151; session 7 ported/validated the MoE plumbing
-three items experimentally in §S11, not folded — only the co-launch reach remains), I9 Flash-Next specifics, I7
-tuning parity and the recorded I4/I8/I3 residuals — see [`ITEMS.md`](ITEMS.md) and
+three items experimentally in §S11, not folded — only the co-launch reach remains), I7 tuning parity and the
+recorded I4/I8/I3 residuals — see [`ITEMS.md`](ITEMS.md) and
 [`HANDOVER.md`](HANDOVER.md).  **I2 Qwen4/Flash-Next QSA/indexer parity is COMPLETE experimentally** (session 8,
-§S12, patch awaiting the fold decision).  Historical/refuted artifacts and the I5 C instrument stay backed up in
+§S12, patch awaiting the fold decision).  **I9 Flash-Next specifics is COMPLETE experimentally** (session 9,
+§S13, all sub-items decided, no new code; the gfx1100 Flash-Next arm now runs and reads the halo anchor).
+Historical/refuted artifacts and the I5 C / `mul_mat_vec_f_vb` instruments stay backed up in
 [`patches/`](patches/README.md).
 
 ## Already shipped in `v20-96585a55b-r692`
@@ -566,6 +568,57 @@ Record [`results/r696-i2-qsa-indexer-rdna3.md`](results/r696-i2-qsa-indexer-rdna
 * Validation: `LIGHTNING_INDEXER` op matrix 374/374 both boxes; shlib 16/16 + GPU faults clean both;
   builds rc 0; both boxes restored clean r696 and rebuilt.  Nothing folded.
 
+### S13 — I9 Qwen3.8 Flash-Next specifics on RDNA3_0/RDNA3_5 (session 9, 2026-12-30, COMPLETE — no new code)
+
+Record [`results/r697-i9-flashnext-rdna3.md`](results/r697-i9-flashnext-rdna3.md); no delivery patch, no new
+env/option/block/TODO.  All oracles on clean r696 (tree `481d50543e0e…`); boxes restored clean and rebuilt.
+
+* **gfx1100 arm reachable (I9.5):** Flash-Next loads/runs on `fingon` with `-ngl 99 -ncmoe 48 -ot
+  'per_layer_token_embd.*=CPU' --load-mode dio --lazy-mode on -ctk q8_0 -ctv q8_0 -b/-ub 2048 -fa on -t 8`
+  (`-lme auto` -> pinned mirror pool 40925.0 MiB 100 % coverage, O_DIRECT fills; arena 17425.1 MiB = 42.6 %
+  residency; PLE 26.8 GiB served lazily, never resident; sampled peak 46 GiB RAM used / 0 swap; load ~33 s).
+  Greedy anchor **`7a8734a9f1a6`** == halo (plain + MTP-3, draft acceptance 0.47059 both boxes); clean-r696
+  baseline fingon pp512 337.1/339.5, pp2048 1030.1/1033.4, tg128 45.70/45.37 t/s (prose `-n 16`: 961.4 t/s
+  prompt / 34.7 t/s gen); halo reference pp512 ~525, pp2048 ~881, tg128 ~32.6-33.4.  The seed note
+  "70.62 GiB > 64 GiB host RAM" is refuted (the PLE table is never resident).
+* **BF16 router/HC/PLE (I9.1):** the RDNA4-only `c.bf16_dense` default is **refuted on RDNA3** with the existing
+  env switches (`GGML_CUDA_MMB_BF16_DENSE=1 GGML_CUDA_MMB_BF16_MIN_T=33`, 160 exact-MMB hits/run): halo pp2048
+  880.6 -> 735.0 (**-16.5 %**), pp512 -0.9 %, tg128 flat; fingon pp2048 1031.7 -> 965.9 (-6.3 %), pp512 -3.4 %;
+  also -13.5 % with hipBLASLt ON -> RDNA3 keeps stock rocBLAS/hipBLASLt/MMVF for BF16 dense (no port).
+  BF16 router 512-expert topk-moe verify fold: clean r696 `T 1..4 -: plain topk` on both boxes; the session-7
+  I6 patch folds it on `fingon` too (census `bf16: folded`; tg128 +0.3..0.7 %, pp flat; consistent with halo
+  +0.45 %).  BF16 HC: `gate-hc-fusions.sh` on Flash-Next (BF16 hc class, lowrank 320) both boxes — all 10 arms
+  identical `114 chars 4c3e25f4ca2b`; `[bf16-band320]` up-kernel census fires and stand-down silences; hc_gate_mix
+  BF16 opt-in (`LLAMA_HC_GATEMIX=2`) fires 95 calls wtype=bf16=95, default mode=1 silent (policy);
+  DSV4_HC_POST->RMS fusion 279 lines; GPU faults clean.  (Gate finding: its pipe-census arm fails on a BF16-hc
+  class because that `hc up:` line has no `pipe=` field; its anchors are IQ4_NL-class-specific — `SOFT_EXPECT=""`.
+  `gate-ple-conv.sh` passes both boxes (`C=10240 T=2 H=9 K=4`, text `a753000294c9`, both r441 switches inert);
+  `gate-ple-advise-once.sh` halo PASS 13/13 (25231/84832 skipped, 2 resets, 1.42x off, decode cut holds); the
+  host-gather arm is not reachable on fingon (26.8 GiB resident PLE + 40.9 GiB pinned experts > 57 GiB).
+* **q8_0 indexer keys/path (I9.2):** indexer cache takes `-ctk q8_0`; `LIGHTNING_INDEXER` 374/374 (q8 subset
+  30/30 both boxes), `INDEXER_FILL` 22/22, `INDEXER_TOPK` 14/14; greedy text identical across default / forced
+  fused / forced chain `7a8734a9f1a6` both boxes; halo default-fused vs chain pp8192 +0.6 %, pp16384 +0.7 %,
+  pp2048 flat; fingon host-stream noisy/flat.  No remaining RDNA3 gap (gfx1100 fused-indexer threshold is the
+  recorded I2 candidate).
+* **512-expert / 10-used MoE plumbing (I9.3):** routed exact MMB census identical both boxes (**576 launches**;
+  iq4nl 54, q20 90, iq3s 39, iq3xxs 18, iq2s 30, iq2xs 30, iq2xxs 27); `MUL_MAT_ID` per Flash-Next routed type
+  19/88/27/14/14/22/79; with the I6 scratch patch on `fingon`: `mmid_512_10` fires (+1.2..1.5 % pp2048),
+  routed-compact MMQ fires for all 7 routed types J=16, BF16-router fold fires, and the main-model IQ4_NL
+  shared-expert down **co-launches** (`1 co-launched, 0 declined`; clean r696 could not arm it because the BF16
+  router was not admitted — the decline was the MTP draft's Q8_0 shexp down via gfx1100 `small_m=1`); shared
+  expert tensors are mixed-type (down IQ4_NL 18 / Q2_0 30; gate/up IQ4_XS/IQ3_S/Q4_K/Q5_K/Q6_K).
+* **PLE + Q2_0 dense (I9.4):** dense Q2_0 is the shared-expert down of 30 blocks; stock MMQ/MMVQ serve it
+  (`MUL_MAT q2_0` 85/85 both, no RDNA4-only dense Q2_0 path); `MUL_MAT bf16` 451/451, HC ops 148/148,
+  `FLASH_ATTN_QSA` 53/53 all both boxes.
+* **QSA3 GQA-12 (I9.6):** `gate-qsa-multiseq-purity.sh` on halo Flash-Next **GATE PASS 21/21** (6 shapes +
+  shared; derived==mask bit-identical; census `derived_vis=1 multiseq=1`; 2x512/4x256 reach qsa3); gfx1100 arm
+  of the probe unreachable (no host-expert flags) — covered by Qwen4 gfx1100 12/12 + FLASH_ATTN_QSA 53/53.
+* **`mul_mat_vec_f_vb` gfx11 port tested and REFUTED (instrument only):** one-line arch-gate relaxation
+  (`patches/2026-12-30-i9-mmvf-vb-gfx11.diff`, sha256 `5ca672e6…`); text byte-identical both boxes; halo
+  3 rounds pp512 +0.5 %, pp2048 +0.1 %, tg128 **-0.6 %** (33.43 -> 33.24), fingon tg128 flat; the only eligible
+  Flash-Next shapes (the two HC up projections [320,10240]) are served by the fused BF16 HC up kernel by
+  default (`hc up: up=bf16-band320`), so the relaxed gate is unreachable on the shipping graph.  Not promoted.
+
 ## Backlog (full register in [`ITEMS.md`](ITEMS.md))
 
 | id | item | models | status |
@@ -579,7 +632,7 @@ Record [`results/r696-i2-qsa-indexer-rdna3.md`](results/r696-i2-qsa-indexer-rdna
 | `I6` | MoE plumbing on gfx1100/gfx1151: routed-compact MMQ (`mmq.cuh:967`), 512-expert id helper (`mmid.cu:489`), 512-expert/BF16-router topk-moe verify (`topk-moe.cu:307`), router+shexp co-launch (`try-fuse.cu:6578`) | NemoChonk, Flash-Next, Qwen4 routed | **experimental session 7 (2026-12-30, S11): routed-compact MMQ + IQ bands, `mm_ids_helper_512_10`, BF16-router 512-expert fold all admit RDNA3_0/RDNA3_5** — op matrix 1805/1805 both boxes, anchors identical, census fires, Qwen4 ub256 +0.45/+0.68 %, helper +0.28..0.83 % halo, Flash-Next tg128 +0.45 %; patch `patches/2026-12-30-i6-moe-plumbing-rdna3.diff`; **not folded**; residual: router+shexp co-launch graph-order reach (NemoChonk), gfx1151 Q8_0 down nwarps=2 packing if it arms |
 | `I7` | RDNA4 decode/prefill tuning rows → RDNA3 (FA band fetch-ahead/head-256 rows, `mmvf` band/`mul_mat_vec_f_vb`, `mmvq`/`mmq` J rows, `norm` narrow, GDN bf16/hilo, HC exact nw) | all | open; lower priority until I1-I5 measured |
 | `I8` | **Glimmer dense Q4_K**: port/adapt Q4KW (gfx12 WMMA -> gfx11 fragment layouts, pure-INT32 decode + FP16-WMMA prefill), plus gfx1151 `MMQ_FEW_MULTI` and any dense-Q4_K gaps | Glimmer Q4_K quants | **SHIPPED in `v20-96585a55b-r696` (blocks `0007`/`0012`/`0016`, S10)**: Q4KW gfx11 prefill-only over original layout, **opt-in default OFF on gfx11** (`GGML_CUDA_Q4KW=1`; RDNA4 Q4KW default ON since r695), documented in HIGH-SPEED.md; prefill KLD `0.000389/99.153 %` gfx1100 / `0.000400/98.892 %` gfx1151, decode ub1 exact, text identical both boxes; ruuts MIT credit/NOTICE extended; weighted 16-row fixture present from r695 (3/3 with census); gfx1151 `MMQ_FEW_MULTI` admitted (gate 85 PASS). Residual: Q4KW breadth (Q5_K/Q6_K on gfx11, routed/MoE), RDNA4 repacked-decode re-measure, gfx1151 MMQ_FEW Q4_K `2xint2` loader gap** |
-| `I9` | **Flash-Next specifics**: Q2_0/IQ routed coverage, BF16 router + 512-expert MoE plumbing, BF16 HC/PLE paths, QSA3 GQA-12 (covered by `I1`), q8_0 indexer keys | Flash-Next | open; overlaps I1/I2/I3/I4/I6 |
+| `I9` | **Flash-Next specifics**: Q2_0/IQ routed coverage, BF16 router + 512-expert MoE plumbing, BF16 HC/PLE paths, QSA3 GQA-12 (covered by `I1`), q8_0 indexer keys | Flash-Next | **COMPLETE experimentally (session 9, S13): gfx1100 arm now runs (`-ncmoe 48 -ot per_layer_token_embd.*=CPU --load-mode dio --lazy-mode on`, anchor `7a8734a9f1a6` == halo, peak 46 GiB/0 swap); `c.bf16_dense` RDNA4 default refuted on RDNA3 (-16.5 % pp2048 halo / -6.3 % fingon); BF16 HC gate-hc-fusions all arms identical + `[bf16-band320]` census (both boxes), hc_gate_mix BF16 opt-in fires; PLE lazy manager + advise-once halo PASS 13/13 + ple-conv PASS both; q8_0 indexer path 374/374 + 30/30 + text identical; 512/10 MoE: routed exact 576 launches/op matrix, `mmid_512_10`/routed-compact/BF16-router/shexp co-launch all fire+win with the I6 patch on gfx1100; dense Q2_0 (30 shexp downs) stock MMQ/MMVQ, `MUL_MAT q2_0` 85/85; `gate-qsa-multiseq-purity.sh` halo 21/21 GQA-12; `mul_mat_vec_f_vb` gfx11 port refuted/flat (instrument `patches/2026-12-30-i9-mmvf-vb-gfx11.diff`)**; record `results/r697-i9-flashnext-rdna3.md`; no new code, no open sub-items |
 
 ## Reproduce
 
