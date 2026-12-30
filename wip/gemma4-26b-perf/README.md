@@ -12,9 +12,10 @@ the experimental function changes live on `~/llama.cpp` branch `gemma4-perf-exp`
 **Nothing in this directory is in `patches/` yet**; no block was created and no `TODO`
 handle was taken (both need maintainer sign-off). Full release gates are still owed.
 
-**Status (2026-12-29): DONE — prototype complete, queued for promotion.** The remaining structural
-head-512 long-KV prefill work is a separate parked campaign:
-[`../fa-longkv-prefill/`](../fa-longkv-prefill/README.md).
+**Status (2026-12-30): promotion CANCELLED pending maintainer review — exact numeric fix candidate ready.**
+The original prototype is NOT exact (see Session 4); the current exact candidate is `gemma4-exact-candidate`
+(`bc5712624`, snapshot `exact-decode-r695.patch`). The remaining structural head-512 long-KV prefill work is
+a separate parked campaign: [`../fa-longkv-prefill/`](../fa-longkv-prefill/README.md).
 
 ## Baseline finding
 
@@ -340,3 +341,83 @@ without a kernel redesign.
   identity, FA head-512 correctness, Q4_0 `MUL_MAT`/`MUL_MAT_ID`, `test-logits-width-probe`.
 - Maintainer approval for any new block/TODO/default-policy change; no delivery `patches/` file, block or
   TODO handle was touched.
+
+
+## Session 4 continuation (2026-12-30) — exact numeric fix; promotion aborted
+
+Branch state: delivery `gemma4-26b-perf-investigation` unchanged delivery-wise; no delivery block, patch,
+release, tag or fork push was made. Fork `/home/stew675/llama.cpp` has:
+- `gemma4-exact-r695` at `bff1c03e4`: the original exact combo (`7e4906f71` + dead-rpb4 cleanup); its
+  head-512 row `(128,2,32,128,128,64,1,false)` is exact but **45 % slower than r695 at d65536** (see below).
+- `gemma4-exact-fa-base-row` at `9afee9854`: experiments with dense/MoE decode knobs.
+- `gemma4-exact-candidate` at `bc5712624`: the final exact candidate; snapshot
+  `exact-decode-r695.patch` sha256 `7f3e3c6706590c881a2e4cb1e742bd4e9fc66f14410bc7850bb0358b5761a928`
+  (r695 tip `6a9d56576` is the parent).
+
+### Root causes found
+
+1. **The derived-mask shared preload was writing into `tile_Q` before `Q_B` was loaded whenever
+   `Q_in_reg=true`.**  For Q_in_reg rows `tile_K` aliases `tile_Q`, and `tile_mask` / the new derived
+   `tok_lo`/`tok_hi`/`bounds` shared tail follows the K/V extent *inside* the `tile_Q` allocation.  The
+   original exact combo hid this because its head-512 row had `Q_in_reg=false`, where the Q tile is a
+   separate region before K/V; that same row change caused the deep-prefill cliff (original exact combo
+   pp8192 @ d65536 **666.8** vs r695 **1061.9**).  Restoring the baseline `Q_in_reg=true` row exposed the
+   overlap (prefill KLD 0.011733 / 97.198 %).  Fix: load `Q_B` first, sync, then preload
+   `s_tok_lo`/`s_tok_hi` and compute/`sync` `s_bounds`; all derived kernels now pass the calibrated
+   prefill point **0.000000 / 100.000 %** with the baseline head-512 row (`Q_in_reg=true`).
+2. **Dense Q4_0 large-row decode**: the two-row launch is exact; using 8 rows per block for
+   `nrows >= 4096` (the Gemma4 attn_q/k/v row concat, 8192+ rows) adds ~1.2 % tg1024 without any arithmetic
+   change.  The dead Q4_0 rpb4 launch after the two_rows path was removed.
+3. **MoE Q4_0 decode**: enabling the existing `rows_abreast` path on RDNA4 is exact; a dedicated exact
+   VDR-2 lean kernel (`mul_mat_vec_q_moe_q4_0_lean<2,false|true>`) for the resident F32 no-fusion
+   (gate_up) and `red_dst`-fold (down) cases drops the generic kernel's cold/CPU-pool/fusion branches and
+   measured: down kernel 48.3 -> 46.2 ms over 65 decode tokens (rocprof), end-to-end tg1024 +~1.2 %.
+4. **FA head-512 exact knobs**: occupancy-only (`occupancy=1`, same `Q_in_reg=true` row, arithmetic
+   unchanged) measured mixed within ±1.5 % (pp512/8192 d16384 +1.2..1.5 %, d65536 -1 %) and was not kept.
+   The fast prototype row `(256,1,64,64,64,64,1,false)` remains a numeric-order change (family switch /
+   numeric exception) — do NOT default it ON without a maintainer decision.
+5. **Rejected exact variants (measured, not kept)**: a row-per-warp dense Q4_0 kernel (4/8 warps each
+   keeping the one-warp K order) gave 142.5 t/s tg1024, essentially the same as row-grouped rpb=8
+   (142.6-142.9), so the simpler rpb=8 change was kept; MoE activation-reuse via warp shuffle in the
+   generic rows-abreast branch was neutral within noise (~+0.3 %) and removed; channel-packed MoE
+   blocks (2/4/8 expert channels per block) regressed 2-3 %; `GGML_CUDA_MOE_Q4_0_RPB=4|8` regressed the
+   non-divisible down projection (different per-row group assignment).
+
+### Candidate full benchmark (`gemma4-exact-candidate` bc5712624, Google Q4_0, 1×R9700, r2)
+
+Command: `llama-bench -fa 1 -m <Google model> -d 0,4096,16384,65536 -p 512,8192 -n 1024 -b 4096 -ub 2048
+-ctk q8_0 -ctv q8_0 -r 2` (`HIP_VISIBLE_DEVICES=0 ROCBLAS_USE_HIPBLASLT=0`; Vulkan
+`GGML_VK_VISIBLE_DEVICES=1` same command, same model).
+
+| arm | pp512 | pp8192 | tg @d0 | pp512/8192 @d4096 | tg @d4096 | pp512/8192 @d16384 | tg @d16384 | pp512/8192 @d65536 | tg @d65536 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| r695 baseline (`6a9d56576`) | 5008.9 | 4317.2 | 136.54 | 3756.2 / 3616.1 | 126.61 | 2517.7 / 2412.9 | 124.75 | 1069.8 / 1061.9 | 109.90 |
+| prototype (`a4a1eda6c`) | 5153.5 | 5712.4 | 147.13 | 4301.6 / 5125.6 | 141.39 | 3531.3 / 4069.1 | 133.50 | 1913.6 / 1999.2 | 115.28 |
+| original exact combo (`bff1c03e4`) | 5123.6 | 5146.4 | 140.14 | 3988.7 / 4293.2 | 128.40 | 2666.7 / 2731.0 | 124.82 | **803.3 / 666.8** | 110.90 |
+| **exact candidate (`bc5712624`)** | **5169.0** | **5044.8** | **142.85** | **3926.8 / 4154.8** | **135.31** | **2610.6 / 2740.0** | **129.25** | **1119.7 / 1146.8** | **111.92** |
+| Vulkan reference (`96585a55b`) | 5332.5 | 5614.1 | 168.84 | 4365.8 / 5108.7 | 154.87 | 3670.3 / 4133.3 | 146.17 | 2170.8 / 2315.0 | 124.83 |
+
+The exact candidate beats r695 baseline at every measured point (d0 tg +4.6 %, d4096 +6.9 %, d16384
++3.6 %, d65536 +1.8 %; pp8192 +8..17 %).  It is still behind Vulkan (decode ~15 % at d0; prefill ~10 % at
+d0 and ~50 % at d65536 because the exact baseline head-512 row is the slow `Q_in_reg=true` one).  The
+prototype's remaining decode edge is its non-exact dense split-K nwarps and FA head-512 row; the
+non-exact arms were not adopted.
+
+### Validation of candidate (`bc5712624`)
+
+- Calibrated prefill gate Google `r695-google-indomain-prefill-q8.kld`: **0.000000 / 100.000 % PASS**.
+- Calibrated decode-width gate Google `r695-google-indomain-decode-q8-ub8.kld` (`--ctx 2048 --chunks 2
+  --ub 8`): **-0.000000 / 100.000 % PASS**.
+- Unsloth moved path (`Unsloth-do-not-use/`, `--allow-base-mismatch`): prefill and decode-width both
+  **-0.000000 / 100.000 % PASS**.
+- `test-backend-ops test -o MUL_MAT -p type_a=q4_0`: **131/131 PASS**;
+  `-o MUL_MAT_ID -p type_a=q4_0`: **146/146 PASS**.
+- `test-backend-ops test -o FLASH_ATTN_EXT -p 'derived=1'`: **47/47 PASS**;
+  `-p 'hsk=512,hsv=512'`: **73/73 PASS**.
+- `test-logits-width-probe <Gemma4 Google> <prompt> 32 512`: **width_purity=PASS, worst maxdiff 0**
+  (flat + boundary arms).
+- Greedy text `llama-cli -p "The capital of France is" -n 64 --seed 42 --temp 0 --no-display-prompt
+  --single-turn`: r695 baseline == candidate, 149 chars sha=`f6d00647c9c7`.
+- Full clean `validate-set.sh` / release ladder is NOT owed yet: nothing in `patches/`, `release.json` or
+  the delivery artifacts changed; the campaign is not being promoted (promotion/release/archive stay
+  cancelled pending the maintainer).

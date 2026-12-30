@@ -1,0 +1,485 @@
+diff --git a/ggml/src/ggml-cuda/fattn-mma-f16.cuh b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+index d0ab5dc77..c130584e2 100644
+--- a/ggml/src/ggml-cuda/fattn-mma-f16.cuh
++++ b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+@@ -910,6 +910,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
+         const half * const __restrict__ mask_h, half * const __restrict__ tile_mask,
+         const int stride_mask, const int k_VKQ_0, const int i_sup, const int j0, const uint3 ne01,
+         const int32_t * const __restrict__ indices, const kq_derived_t derived,
++        const int * const __restrict__ s_tok_lo, const int * const __restrict__ s_tok_hi,
+         const uint8_t * const __restrict__ sparse_membership = nullptr) {
+     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+ 
+@@ -935,8 +936,9 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
+                 continue; // the mask add and the dead-column detector never read past nbatch_fa
+             }
+ 
+-            const int p0 = derived.cell_pos[k_VKQ_0 + i];
+-            const int p1 = derived.cell_pos[k_VKQ_0 + i + 1];
++            const int2 pp = *reinterpret_cast<const int2 *>(derived.cell_pos + k_VKQ_0 + i);
++            const int p0 = pp.x;
++            const int p1 = pp.y;
+ 
+             const bool oob0 = oob_check && (i    ) >= i_sup;
+             const bool oob1 = oob_check && (i + 1) >= i_sup;
+@@ -949,9 +951,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
+                     break;
+                 }
+ 
+-                const int j_vram = fastmodulo(j0 + j_sram, ne01);
+-                const int lo = derived.tok_lo[j_vram];
+-                const int hi = derived.tok_hi[j_vram];
++                const int lo = s_tok_lo[j_sram];
++                const int hi = s_tok_hi[j_sram];
+ 
+                 const half h0 = oob0 || (p0 >= lo && p0 <= hi) ? half(0.0f) : half(-INFINITY);
+                 const half h1 = oob1 || (p1 >= lo && p1 <= hi) ? half(0.0f) : half(-INFINITY);
+@@ -1292,6 +1293,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
+         const int zt_gqa,
+         const int kb0,
+         const int k_VKQ_sup, const kq_derived_t derived, const fattn_kv_native_t kv_native,
++        const int * const __restrict__ s_tok_lo, const int * const __restrict__ s_tok_hi, const bool mask_all_visible,
+         // RDNA4 band fetch-ahead (see flash_attn_ext_f16_band_depth): the caller's ring of fetched batches, which holds
+         // the first batches of this iteration when band_on, and the next iteration's kb0 (-1: none).
+         void * const band_ring_v = nullptr, const bool band_on = false, const int band_kb0_next = -1,
+@@ -1387,9 +1389,9 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
+     } else {
+         // the sparse mask values are gathered per element, always load them synchronously
+         constexpr bool use_cp_async = nstages == 1 && !use_sparse;
+-        if (ncols2 > 1 || mask_h || derived.cell_pos != nullptr) {
++        if (!mask_all_visible && (ncols2 > 1 || mask_h || derived.cell_pos != nullptr)) {
+             flash_attn_ext_f16_load_mask<ncols1, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
+-                (mask_h, tile_mask, stride_mask, k_VKQ_0, k_VKQ_sup, jt*ncols1, ne01, indices, derived, sparse_membership);
++                (mask_h, tile_mask, stride_mask, k_VKQ_0, k_VKQ_sup, jt*ncols1, ne01, indices, derived, s_tok_lo, s_tok_hi, sparse_membership);
+         }
+     }
+     (void) 0; // Workaround for nvcc <= 12.6 bug: a discarded if constexpr branch drops a #pragma unroll immediately afterwards.
+@@ -1515,7 +1517,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
+     float KQ_rowsum_add[cols_per_thread] = {0.0f};
+ 
+     if constexpr (cols_per_warp == 8) {
+-        if (ncols2 > 1 || mask_h || derived.cell_pos != nullptr) {
++        if (!mask_all_visible && (ncols2 > 1 || mask_h || derived.cell_pos != nullptr)) {
+ #pragma unroll
+             for (int i00 = 0; i00 < nbatch_fa; i00 += np*T_C_KQ::I) {
+                 const int i0 = i00 + (threadIdx.y % np)*T_C_KQ::I;
+@@ -1582,7 +1584,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
+             }
+         }
+     } else { // not Turing mma or T_B_KQ::I > 8
+-        if (ncols2 > 1 || mask_h || derived.cell_pos != nullptr) {
++        if (!mask_all_visible && (ncols2 > 1 || mask_h || derived.cell_pos != nullptr)) {
+ #pragma unroll
+             for (int i00 = 0; i00 < nbatch_fa; i00 += np*T_C_KQ::J) {
+                 const int i0 = i00 + (threadIdx.y % np)*T_C_KQ::J;
+@@ -1785,7 +1787,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
+     bool vkq_partial = false;
+     if constexpr (!V_is_K_view && !swz && nstages <= 1) {
+         constexpr int n_b = nbatch_fa/(np*2*T_B_VKQ::J);
+-        if (ncols2 > 1 || mask_h || derived.cell_pos != nullptr) { // tile_mask is valid iff the mask-add ran
++        if (!mask_all_visible && (ncols2 > 1 || mask_h || derived.cell_pos != nullptr)) { // tile_mask is valid iff the mask-add ran
+             const int j = ((threadIdx.y / np)*cols_per_warp + (threadIdx.x % 16)) / ncols2;
+             const int p_par = threadIdx.y % np;
+             if (threadIdx.x < 16) {
+@@ -1834,7 +1836,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
+         if (!last_iter) {
+             if (ncols2 > 1 || mask_h || derived.cell_pos != nullptr) {
+                 flash_attn_ext_f16_load_mask<ncols1, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
+-                    (mask_h, tile_mask, stride_mask, k_VKQ_0 + nbatch_fa, k_VKQ_sup, jt*ncols1, ne01, nullptr, derived, sparse_membership);
++                    (mask_h, tile_mask, stride_mask, k_VKQ_0 + nbatch_fa, k_VKQ_sup, jt*ncols1, ne01, nullptr, derived, s_tok_lo, s_tok_hi, sparse_membership);
+             }
+             if constexpr (bias_indexed) {
+                 flash_attn_ext_f16_load_bias_bins<ncols1, nwarps, nbatch_fa>(bias, tile_mask, k_VKQ_0 + nbatch_fa, jt*ncols1, ne01);
+@@ -1886,7 +1888,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
+                 // leak. V_is_K_view (MLA) reuses K data as V and needs the K tile zeroed
+                 // instead - not implemented here (RDNA caps route those heads to the tile kernel).
+                 if constexpr (!V_is_K_view && !swz) {
+-                    if (ncols2 > 1 || mask_h || derived.cell_pos != nullptr) { // tile_mask is valid iff the mask-add ran
++                    if (!mask_all_visible && (ncols2 > 1 || mask_h || derived.cell_pos != nullptr)) { // tile_mask is valid iff the mask-add ran
+                         const int tid = threadIdx.y * warp_size + threadIdx.x;
+ #pragma unroll
+                         for (int i = tid; i < nbatch_fa; i += nwarps*warp_size) {
+@@ -2243,6 +2245,11 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+     half2 * tile_K    = Q_in_reg              ? tile_Q                             : tile_Q + ncols     * stride_tile_Q;
+     half2 * tile_V    =           nstages > 1 ? tile_K + nbatch_fa * stride_tile_K : tile_K;
+     half  * tile_mask = (half *) (nstages > 1 ? tile_V + nbatch_fa * stride_tile_V : tile_V + nbatch_fa * stride_tile_KV_max);
++    half  * const tile_tok = tile_mask + ncols1*(nbatch_fa + 8) +
++        (bias_indexed && nstages > 1 ? 2*ncols1*(nbatch_fa + 4) : 0);
++    int   * const s_tok_lo = reinterpret_cast<int *>(tile_tok);
++    int   * const s_tok_hi = s_tok_lo + ncols1;
++    int   * const s_bounds = s_tok_hi + ncols1;
+ 
+     T_B_KQ    Q_B[(Q_in_reg ? DKQp/(2*T_B_KQ::J) : 1)];
+ #if defined(TURING_MMA_AVAILABLE)
+@@ -2337,6 +2344,42 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+ 
+     __syncthreads();
+ 
++    // Derived kq mask: the visible window of each query row of this tile is fixed for the
++    // whole CTA, so preload it once here instead of re-reading tok_lo/tok_hi per KV tile.
++    // After Q_B is loaded, because with Q_in_reg the tail lies inside the tile_Q buffer (tile_K
++    // aliases tile_Q, and tile_mask/tile_tok follow the K/V extent inside it).
++    if (derived.cell_pos != nullptr) {
++        const int j0 = jt*ncols1;
++        for (int r = threadIdx.y*warp_size + threadIdx.x; r < ncols1; r += nwarps*warp_size) {
++            const int j_vram = fastmodulo(j0 + r, ne01);
++            s_tok_lo[r] = derived.tok_lo[j_vram];
++            s_tok_hi[r] = derived.tok_hi[j_vram];
++        }
++        __syncthreads();
++        if (threadIdx.y == 0) {
++            int mn_lo = INT32_MAX, mx_lo = INT32_MIN, mn_hi = INT32_MAX, mx_hi = INT32_MIN;
++            for (int r = threadIdx.x; r < ncols1; r += warp_size) {
++                mn_lo = min(mn_lo, s_tok_lo[r]);
++                mx_lo = max(mx_lo, s_tok_lo[r]);
++                mn_hi = min(mn_hi, s_tok_hi[r]);
++                mx_hi = max(mx_hi, s_tok_hi[r]);
++            }
++            for (int off = warp_size/2; off > 0; off >>= 1) {
++                mn_lo = min(mn_lo, ggml_cuda_shfl_xor(mn_lo, off));
++                mx_lo = max(mx_lo, ggml_cuda_shfl_xor(mx_lo, off));
++                mn_hi = min(mn_hi, ggml_cuda_shfl_xor(mn_hi, off));
++                mx_hi = max(mx_hi, ggml_cuda_shfl_xor(mx_hi, off));
++            }
++            if (threadIdx.x == 0) {
++                s_bounds[0] = mn_lo;
++                s_bounds[1] = mx_lo;
++                s_bounds[2] = mn_hi;
++                s_bounds[3] = mx_hi;
++            }
++        }
++        __syncthreads();
++    }
++
+     // Zero the pad columns of the K/V tiles once, the tile loads only write the first DKQ/2 (DV/2) half2 of a row.
+     // Done after Q_B is loaded because tile_K may alias tile_Q.
+     if constexpr (DKQp != DKQ || DVp != DV) {
+@@ -2370,6 +2413,51 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+ 
+     int kb0 = kb0_start;
+ 
++    // Per-query-tile classification of a derived-mask KV tile (1 = fully visible, 2 = fully masked).
++    // The batch-wide derived bitmap cannot skip the causal triangle or sliding-window tiles that a
++    // LATER query tile can see, and it cannot tell that an interior tile needs no mask-add; both
++    // follow from the CTA's own [mn_lo, mx_hi] union and [mx_lo, mn_hi] intersection windows.
++    // Skipping a fully masked or mask-free tile is bit-identical to processing it.
++    auto derived_tile_cls = [&](const int kb0_v) -> int {
++        int cls = 0;
++#if defined(RDNA4)
++        if constexpr (!bias_indexed && !use_sparse && nstages <= 1) {
++            if (derived.cell_pos != nullptr && mask_h == nullptr && sparse_membership == nullptr) {
++                const int mn_lo = s_bounds[0];
++                const int mx_lo = s_bounds[1];
++                const int mn_hi = s_bounds[2];
++                const int mx_hi = s_bounds[3];
++                if (threadIdx.y == 0) {
++                    bool all_vis  = true;
++                    bool all_mask = true;
++                    const int base = kb0_v * nbatch_fa;
++                    for (int i = 2*threadIdx.x; i < nbatch_fa; i += 2*warp_size) {
++                        int p0, p1;
++                        if (i + 1 < nbatch_fa) {
++                            const int2 p = *reinterpret_cast<const int2 *>(derived.cell_pos + base + i);
++                            p0 = p.x;
++                            p1 = p.y;
++                        } else {
++                            p0 = derived.cell_pos[base + i];
++                            p1 = p0;
++                        }
++                        all_vis  = all_vis  && p0 >= mx_lo && p0 <= mn_hi && p1 >= mx_lo && p1 <= mn_hi;
++                        all_mask = all_mask && (p0 < mn_lo || p0 > mx_hi) && (p1 < mn_lo || p1 > mx_hi);
++                    }
++                    const int vis = ggml_cuda_all(all_vis);
++                    const int msk = ggml_cuda_all(all_mask);
++                    if (threadIdx.x == 0) {
++                        s_bounds[4] = vis ? 1 : (msk ? 2 : 0);
++                    }
++                }
++                __syncthreads();
++                cls = s_bounds[4];
++            }
++        }
++#endif
++        return cls;
++    };
++
+     // Preload mask and K data for first iteration when using cp_async with multiple stages:
+     if constexpr (nstages > 1) {
+         static_assert(!use_sparse, "sparse gather not implemented for multi-stage loading");
+@@ -2379,7 +2467,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+         constexpr int  k_VKQ_sup    = nbatch_fa;
+         if (ncols2 > 1 || mask_h || derived.cell_pos != nullptr) {
+             flash_attn_ext_f16_load_mask<ncols1, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
+-                (mask_h, tile_mask, stride_mask, kb0*nbatch_fa, k_VKQ_sup, jt*ncols1, ne01, nullptr, derived, sparse_membership);
++                (mask_h, tile_mask, stride_mask, kb0*nbatch_fa, k_VKQ_sup, jt*ncols1, ne01, nullptr, derived, s_tok_lo, s_tok_hi, sparse_membership);
+         }
+         if constexpr (bias_indexed) {
+             flash_attn_ext_f16_load_bias_bins<ncols1, nwarps, nbatch_fa>(bias, tile_mask, kb0*nbatch_fa, jt*ncols1, ne01);
+@@ -2411,7 +2499,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+                      T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, band_fetch_ahead, band_wide>
+                     (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
+                      ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
+-                     KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, k_VKQ_sup, derived, kv_native, nullptr, false, -1, sparse_membership);
++                     KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, k_VKQ_sup, derived, kv_native, s_tok_lo, s_tok_hi, false, nullptr, false, -1, sparse_membership);
+             }
+         } else {
+         for (; kb0 + kb0_step < kb0_stop; kb0 += kb0_step) {
+@@ -2422,7 +2510,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+                  T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, band_fetch_ahead, band_wide>
+                 (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
+                  ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
+-                 KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, k_VKQ_sup, derived, kv_native, nullptr, false, -1, sparse_membership);
++                 KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, k_VKQ_sup, derived, kv_native, s_tok_lo, s_tok_hi, false, nullptr, false, -1, sparse_membership);
+         }
+         constexpr bool last_iter = true;
+         const     int  k_VKQ_sup = ne11 - kb0*nbatch_fa;
+@@ -2431,7 +2519,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+               T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, band_fetch_ahead, band_wide>
+             (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
+              ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
+-             KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, k_VKQ_sup, derived, kv_native, nullptr, false, -1, sparse_membership);
++             KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, k_VKQ_sup, derived, kv_native, s_tok_lo, s_tok_hi, false, nullptr, false, -1, sparse_membership);
+         }
+     } else {
+         constexpr bool oob_check = false;
+@@ -2480,7 +2568,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+                      T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, band_fetch_ahead, band_wide>
+                     (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
+                      ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
+-                     KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, k_VKQ_sup, derived, kv_native, band_ring_v, band_q8, kb0_next < kb0_stop ? kb0_next : -1, sparse_membership);
++                     KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, k_VKQ_sup, derived, kv_native, s_tok_lo, s_tok_hi, false, band_ring_v, band_q8, kb0_next < kb0_stop ? kb0_next : -1, sparse_membership);
+                 kb0 = kb0_next;
+             }
+           } else {
+@@ -2488,6 +2576,10 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+                 if (fattn_kq_group_masked(kq_blocks, kb0, nbatch_fa, kv_start)) {
+                     continue;
+                 }
++                const int dcls = derived_tile_cls(kb0);
++                if (dcls == 2) {
++                    continue;
++                }
+                 constexpr bool last_iter = false;
+                 constexpr int  k_VKQ_sup = nbatch_fa;
+                 flash_attn_ext_f16_iter
+@@ -2495,7 +2587,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+                      T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, band_fetch_ahead, band_wide>
+                     (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
+                      ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
+-                     KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, k_VKQ_sup, derived, kv_native, band_ring_v, band_q8, -1, sparse_membership);
++                     KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, k_VKQ_sup, derived, kv_native, s_tok_lo, s_tok_hi, dcls == 1, band_ring_v, band_q8, -1, sparse_membership);
+             }
+           }
+         } else {
+@@ -2508,7 +2600,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+                  T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, band_fetch_ahead, band_wide>
+                 (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
+                  ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
+-                 KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, k_VKQ_sup, derived, kv_native, band_ring_v, band_q8, kb0 + kb0_step, sparse_membership);
++                 KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, k_VKQ_sup, derived, kv_native, s_tok_lo, s_tok_hi, false, band_ring_v, band_q8, kb0 + kb0_step, sparse_membership);
+         }
+         constexpr bool last_iter = true;
+         constexpr int  k_VKQ_sup = nbatch_fa;
+@@ -2517,7 +2609,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+              T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, band_fetch_ahead, band_wide>
+             (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
+              ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
+-             KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, k_VKQ_sup, derived, kv_native, band_ring_v, band_q8, -1, sparse_membership);
++             KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, k_VKQ_sup, derived, kv_native, s_tok_lo, s_tok_hi, false, band_ring_v, band_q8, -1, sparse_membership);
+         }
+     }
+     } // kb0 < kb0_stop
+@@ -3474,7 +3566,8 @@ void ggml_cuda_flash_attn_ext_mma_f16_case_impl(ggml_backend_cuda_context & ctx,
+     const size_t nbytes_shared_KV_2stage = nbatch_fa            *         (stride_tile_K + stride_tile_V) * sizeof(half2);
+     const size_t nbytes_shared_Q         = ncols                * (DKQp/2 + 4)                            * sizeof(half2);
+     const size_t nbytes_shared_mask      = ncols1               * (nbatch_fa/2 + 4)                       * sizeof(half2) +
+-        (bias_indexed && nstages > 1 ? ncols1*(nbatch_fa + 4)*sizeof(int) : 0); // bias bins staged after the mask
++        (bias_indexed && nstages > 1 ? ncols1*(nbatch_fa + 4)*sizeof(int) : 0) + // bias bins staged after the mask
++        (size_t)(2*ncols1 + 5)*sizeof(int); // derived-mask tok_lo/tok_hi + bounds (see process_tile)
+     const size_t nbytes_shared_combine   = nwarps*cols_per_warp * (nbatch_combine + 4)                    * sizeof(half2);
+ 
+     const size_t nbytes_shared_KV = nstages <= 1 ? nbytes_shared_KV_1stage : nbytes_shared_KV_2stage;
+diff --git a/ggml/src/ggml-cuda/mmvq-moe.cu b/ggml/src/ggml-cuda/mmvq-moe.cu
+index 3e2c5305b..8cb32abff 100644
+--- a/ggml/src/ggml-cuda/mmvq-moe.cu
++++ b/ggml/src/ggml-cuda/mmvq-moe.cu
+@@ -376,8 +376,8 @@ static __global__ void mul_mat_vec_q_moe(
+     const int n_items    = rows_valid * blocks_per_row_x;
+     const int n_groups = warp_size / (qi/vdr);
+     const int kqs      = vdr * (threadIdx.x % (qi/vdr));
+-#if defined(RDNA2)
+-    // RDNA2: the item loop below costs a divide per (row, K-block) item and keeps one dot product in flight.
++#if defined(RDNA2) || defined(RDNA4)
++    // RDNA2/RDNA4: the item loop below costs a divide per (row, K-block) item and keeps one dot product in flight.
+     // Walk the K-blocks with the rows of the block side by side instead.  A thread group g takes the items
+     // it == g (mod n_groups), so in row i it takes the K-blocks kbx == g - i*blocks_per_row_x (mod n_groups), in
+     // rising order: each row's partial sum is built from the same K-blocks in the same order as the item loop
+@@ -577,6 +577,84 @@ static __global__ void mul_mat_vec_q_moe(
+     }
+ }
+ 
++// Lean exact Q4_0 MoE decode kernel: the resident F32 no-fusion (gate_up) and red_dst-fold (down)
++// cases of mul_mat_vec_q_moe on RDNA4, with the same VDR-2 rows-abreast arithmetic and warp
++// reduction.  It drops the cold/CPU-pool/fusion branches the generic kernel carries.
++template <int RPB, bool RED_FOLD>
++__launch_bounds__(32, 1)
++static __global__ void mul_mat_vec_q_moe_q4_0_lean(
++        const void * GGML_CUDA_RESTRICT vx_ptr, const void * GGML_CUDA_RESTRICT vy_ptr,
++        const int32_t * GGML_CUDA_RESTRICT ids_ptr, const ggml_cuda_mm_fusion_args_device fusion,
++        float * GGML_CUDA_RESTRICT dst,
++        const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t nrows_x,
++        const uint32_t stride_row_x, const uint32_t stride_channel_x,
++        const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
++        const uint32_t nchannels_dst) {
++    constexpr int qk = QK4_0;
++    constexpr int qi = QI4_0;
++    constexpr int vdr = VDR_Q4_0_Q8_1_MMVQ;
++    constexpr int warp_size = 32;
++    const int lane  = threadIdx.x;
++    const int row0  = RPB*(int) blockIdx.x;
++    if (row0 >= (int) nrows_x) {
++        return;
++    }
++    const int rows_valid = min(RPB, (int) nrows_x - row0);
++    const int blocks_per_row_x = ncols_x / qk;
++    const uint32_t channel_dst = blockIdx.y;
++
++    ggml_cuda_pdl_sync();
++    const int32_t raw_id = ids_ptr[channel_dst];
++    if (raw_id < 0) {
++        if (lane < RPB && row0 + lane < (int) nrows_x) {
++            dst[int64_t(channel_dst)*stride_channel_dst + row0 + lane] = 0.0f;
++        }
++        if constexpr (RED_FOLD) {
++            mul_mat_vec_q_moe_red_dst_step(fusion, dst, GGML_TYPE_F32, stride_channel_dst, nchannels_dst, row0, rows_valid);
++        }
++        return;
++    }
++    const uint32_t channel_x = (uint32_t) raw_id;
++    const uint32_t channel_y = fastmodulo(channel_dst, nchannels_y);
++    const block_q8_1 * y = ((const block_q8_1 *) vy_ptr) + channel_y*stride_channel_y;
++    const int kbx_offset = (int) (channel_x*stride_channel_x + (uint32_t) row0*stride_row_x);
++
++    float tmp[RPB];
++#pragma unroll
++    for (int i = 0; i < RPB; ++i) {
++        tmp[i] = 0.0f;
++    }
++    const int n_groups = warp_size / (qi/vdr);
++    const int g        = lane / (qi/vdr);
++    const int kqs      = vdr * (lane % (qi/vdr));
++    int kb0[RPB];
++#pragma unroll
++    for (int i = 0; i < RPB; ++i) {
++        kb0[i] = i < rows_valid ? ((g - i*blocks_per_row_x) & (n_groups - 1)) : blocks_per_row_x;
++    }
++    for (int k0 = 0; k0 < blocks_per_row_x; k0 += n_groups) {
++#pragma unroll
++        for (int i = 0; i < RPB; ++i) {
++            const int kbx = kb0[i] + k0;
++            if (kbx < blocks_per_row_x) {
++                const int kby = kbx * (qk/QK8_1);
++                tmp[i] += vec_dot_q4_0_q8_1(vx_ptr, &y[kby], kbx_offset + i*stride_row_x + kbx, kqs);
++            }
++        }
++    }
++    ggml_cuda_pdl_lc();
++#pragma unroll
++    for (int i = 0; i < RPB; ++i) {
++        tmp[i] = i == 0 ? warp_reduce_sum<warp_size, true>(tmp[i]) : warp_reduce_sum<warp_size>(tmp[i]);
++    }
++    if (lane < RPB && row0 + lane < (int) nrows_x) {
++        dst[int64_t(channel_dst)*stride_channel_dst + row0 + lane] = tmp[lane];
++    }
++    if constexpr (RED_FOLD) {
++        mul_mat_vec_q_moe_red_dst_step(fusion, dst, GGML_TYPE_F32, stride_channel_dst, nchannels_dst, row0, rows_valid);
++    }
++}
++
+ template <ggml_type type>
+ void mul_mat_vec_q_moe_launch(
+         const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, void * dst, const ggml_type type_dst,
+@@ -691,7 +769,7 @@ void mul_mat_vec_q_moe_launch(
+     // RDNA2: rows side by side in the kernel's K loop (see mul_mat_vec_q_moe).  GGML_CUDA_MOE_ROWS_ABREAST=0: off.
+     static const bool rows_abreast_on = [] { const char * e = getenv("GGML_CUDA_MOE_ROWS_ABREAST"); return e == nullptr || atoi(e) != 0; }();
+     ggml_cuda_mm_fusion_args_device fusion_k = fusion;
+-    fusion_k.moe_rows_abreast = rows_abreast_on && GGML_CUDA_CC_IS_RDNA2(ggml_cuda_info().devices[dev].cc);
++    fusion_k.moe_rows_abreast = rows_abreast_on && (GGML_CUDA_CC_IS_RDNA2(ggml_cuda_info().devices[dev].cc) || GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[dev].cc));
+ 
+     const auto launch_raw = [&](auto rpb_c, auto fusion_c,
+                                 const void * vx_a, const void * vy_a, const int32_t * ids_a,
+@@ -791,6 +869,36 @@ void mul_mat_vec_q_moe_launch(
+         }
+     }
+ 
++    if constexpr (type == GGML_TYPE_Q4_0) {
++        const bool lean_ok = type_dst == GGML_TYPE_F32 && ncols_dst == 1 &&
++            ids != nullptr && cold_base == nullptr && cold_gate_base == nullptr &&
++            !cpu_lctx.active && cpu_fb_up_ids == nullptr && rpb == 2 &&
++            fusion_k.moe_rows_abreast &&
++            fusion.gate == nullptr && fusion.gate_ids == nullptr && fusion.shared_up == nullptr &&
++            fusion.x_bias == nullptr && fusion.gate_bias == nullptr &&
++            fusion.x_scale == nullptr && fusion.gate_scale == nullptr && !fusion.x_scale_channel_dst &&
++            fusion.glu_q8 == nullptr && fusion.shared_glu_q8 == nullptr &&
++            fusion.dst_gate == nullptr && fusion.conv_input == nullptr &&
++            (fusion.red_dst == nullptr || fusion.red_dst_type == GGML_TYPE_F32);
++        if (lean_ok) {
++            if (fusion.red_dst != nullptr) {
++                ggml_cuda_kernel_launch(mul_mat_vec_q_moe_q4_0_lean<2, true>, launch_params,
++                    vx, vy, ids, fusion_k, (float *) dst,
++                    (uint32_t) ncols_x, nchannels_y, (uint32_t) nrows_x,
++                    (uint32_t) stride_row_x, (uint32_t) stride_channel_x,
++                    (uint32_t) stride_channel_y, (uint32_t) stride_channel_dst,
++                    (uint32_t) nchannels_dst);
++            } else {
++                ggml_cuda_kernel_launch(mul_mat_vec_q_moe_q4_0_lean<2, false>, launch_params,
++                    vx, vy, ids, fusion_k, (float *) dst,
++                    (uint32_t) ncols_x, nchannels_y, (uint32_t) nrows_x,
++                    (uint32_t) stride_row_x, (uint32_t) stride_channel_x,
++                    (uint32_t) stride_channel_y, (uint32_t) stride_channel_dst,
++                    (uint32_t) nchannels_dst);
++            }
++            return;
++        }
++    }
+     switch (rpb) {
+         case 2:  launch_rpb(std::integral_constant<int, 2>{});  break;
+         case 4:  launch_rpb(std::integral_constant<int, 4>{});  break;
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 8e533903d..efe450f4a 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -2289,9 +2289,10 @@ static void mul_mat_vec_q_switch_ncols_dst(
+                 // not long-K weights above 16384 rows, e.g. 17408-row FFN up/gate, where one row is ~1 % faster),
+                 // IQ4_XS short-K from 6144 rows (below that the one-row loop is faster), Q8_0 short-K (8-warp blocks,
+                 // K 640 / 2560: -19..-37 % / -4..-6 %), Q6_K long-K at 2176..3584 rows (-6..-8 %; fewer rows lose up
+-                // to 4 %, 4096..5632 rows up to 12 %) and Q3_K (0..-6 %; it loses 8..35 % in the row loop). From 1024
+-                // rows, as in r28. Rows are independent: bit-identical.
+-                if constexpr (c_ncols_dst == 1 && (type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
++                // to 4 %, 4096..5632 rows up to 12 %), Q3_K (0..-6 %; it loses 8..35 % in the row loop) and Q4_0
++                // short-K (the Gemma4 26B-A4B all-Q4_0 dense weights). From 1024 rows, as in r28. Rows are
++                // independent: bit-identical.
++                if constexpr (c_ncols_dst == 1 && (type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
+                                                    type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_XS)) {
+                     // RDNA3_0 (gfx1100): Q8_0 short-K up to 4096 rows, not for a dense GLU gate/up launch (fusion.gate),
+                     // the shapes measured to gain there (Inkling-2 dense projections, 1024..3072 rows at K 2304 / 3072);
+@@ -2308,6 +2309,19 @@ static void mul_mat_vec_q_switch_ncols_dst(
+                         if (rdna3_q8) {
+                             mmvq_rdna3_two_rows_trace(nrows_x, calc_nwarps(type, c_ncols_dst, table_id), ncols_x);
+                         }
++                        if constexpr (type == GGML_TYPE_Q4_0) {
++                            // Large Q4_0 dense rows (the Gemma4 26B-A4B all-Q4_0 attn_q/k/v row concat,
++                            // 8192+ rows): 8 rows per block measured +1.2 % decode over 2 rows, and
++                            // the rows are independent so every row keeps its one-warp arithmetic.
++                            if (nrows_x % 8 == 0 && nrows_x >= 8*GGML_MMVQ_RDNA4_WEIGHT_MIN_BLOCKS) {
++                                if (long_k) {
++                                    launch_ksplit_sm(ncols_tag, std::integral_constant<int, 8>{}, std::true_type{});
++                                } else {
++                                    launch_ksplit_sm(ncols_tag, std::integral_constant<int, 8>{}, std::false_type{});
++                                }
++                                return;
++                            }
++                        }
+                         if (long_k) {
+                             launch_ksplit_sm(ncols_tag, std::integral_constant<int, 2>{}, std::true_type{});
+                         } else {

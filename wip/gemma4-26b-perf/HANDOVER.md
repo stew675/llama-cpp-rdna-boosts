@@ -127,3 +127,29 @@ See `README.md` "Session 3 continuation" for the full numbers and rejected exper
   identical; final clean rebuild and release/numeric gates still owed before any fold.
 - Decode unchanged this session (tg d0 151.7 vs Vulkan 170.2).  Next: structural head-512 deep fix,
   pp512 short-query gap, then decode.
+
+
+## Session 4 state (2026-12-30) — promotion CANCELLED; exact candidate ready
+
+- **Do not promote the original prototype or `exact-combo-r695.patch` as an exact default.**  The prototype
+  has non-exact numeric changes; the original exact combo's head-512 `Q_in_reg=false` row is exact but
+  regresses deep prefill (pp8192 @ d65536 666.8 vs r695 1061.9).
+- Root-cause fixed in `gemma4-exact-candidate` (`bc5712624`, snapshot
+  `wip/gemma4-26b-perf/exact-decode-r695.patch`, sha256
+  `7f3e3c6706590c881a2e4cb1e742bd4e9fc66f14410bc7850bb0358b5761a928`): the derived-mask shared
+  `tok_lo/tok_hi/bounds` preload must run **after** `Q_B` is loaded from `tile_Q` (for `Q_in_reg=true`,
+  `tile_K` aliases `tile_Q` and the tail lies inside the `tile_Q` allocation).  Baseline head-512 row is
+  restored (`Q_in_reg=true`), dense Q4_0 uses rpb 8 for `nrows >= 4096`, and an exact VDR-2 lean MoE
+  kernel replaces the generic `mul_mat_vec_q_moe` for resident F32 gate_up/down decode.
+- Candidate full Google benchmark in README Session 4: d0 tg 142.85 t/s (+4.6 % vs r695 baseline
+  136.54; d4096 135.31 +6.9 %; d16384 129.25 +3.6 %; d65536 111.92 +1.8 %); pp8192 5044.8 d0 / 4154.8
+  d4096 / 2740.0 d16384 / 1146.8 d65536 (beats r695 everywhere, still behind Vulkan, deep gap ~50 %
+  because exact baseline head-512 row is slow).
+- Gates: calibrated Google prefill+decode 0.000000/100.000 % PASS; Unsloth moved-path prefill+decode
+  0.000000/100.000 % PASS; Q4_0 MUL_MAT 131/131, MUL_MAT_ID 146/146; FA derived 47/47, hsk512 73/73;
+  width probe PASS maxdiff 0; greedy text identical to r695 (`f6d00647c9c7`, 149 chars).
+- FA occupancy-only knob tested (occupancy=1, same row): mixed ±1.5 %, not kept.  Non-exact fast
+  head-512 row / dense split-K nwarps need opt-in or maintainer numeric exception — not default.
+- Nothing in `patches/`, no block/TODO/default change; promotion/release/archive remain cancelled
+  pending maintainer review (the remaining deep-prefill structural work stays in parked
+  `wip/fa-longkv-prefill/`).
