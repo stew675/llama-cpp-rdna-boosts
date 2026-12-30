@@ -53,6 +53,47 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261230.003 amendment (r698, contributor PR #689, register @briansp2020): few-row WMMA Q8_1 cache key layout, 2-rank gather scratch cap, `std::exp` (`0006` + `0016` + `0019`)
+
+**What it carries.**  Three fixes from contributor PR #689, folded by last-touch into existing layer blocks
+(no block added, renumbered or retired; no new env var, CLI option, `#define` or `TODO`; `0300` unchanged):
+
+* **Few-row WMMA Q8_1 cache key carries the DS layout (`0016`, `mmq-few.cu`).**  `ggml_cuda_mul_mat_q_few_wmma`
+  keyed every cached src1 buffer as `layout=2`, but `quantize_mmq_few_wmma_q8_1_cuda` stores sums as DS4 for
+  Q4_K/Q5_K and D4 for Q6_K/IQ4_NL; one graph's src1 feeding both families made the second launch read the
+  first layout (`Qwen4-35B-A3B Q4_K_M` short prompts wrote `3333...`).  The key is now
+  `2 + (int) mmq_few_ds_layout(src0->type)` (2 = D4, 3 = DS4).
+* **2-rank seqpar gather scratch stays capped (`0019`, `ggml-cuda.cu`).**  The single-round all_gather scratch
+  growth now requires `n > 2`; the default 2-rank F32 gather is the direct-write path and reads no receive
+  scratch, so growing it only retired 3 x 64 MiB per device (the pre-fix Flash-Next ub4096 run grew
+  13.39 -> 53.55 MiB per buffer per device; the contributor's 260K prompt OOMed without the cap).  3+-rank
+  single-round growth is unchanged.
+* **`tests/test-moe-kq-i8-q50-q80.cpp` uses `std::exp` (`0006`).**  `std::expf` is non-standard and failed on
+  the contributor's toolchain.
+
+**Placement.**  `scripts/fold-into-blocks.py --fix-whitespace` onto the r697 chain (`base` `96585a55b`, old tip
+`1dce914f4`, new tree `c30d3940cdb851deff81baa6ac8f6ba10e88c308`, derived tip `6bf43c317`): `0006`
+`tests/test-moe-kq-i8-q50-q80.cpp`; `0016` `ggml/src/ggml-cuda/mmq-few.cu`; `0019`
+`ggml/src/ggml-cuda/ggml-cuda.cu`.  No block added/renumbered/retired; closure 17 within ratchet 32, block
+syntax 73 within 76, rung reconciliation 0 unexplained / 0 moved / 0 new, whitespace OK.
+
+**Evidence (tree `c30d3940cdb851deff81baa6ac8f6ba10e88c308`, derived tip `6bf43c317`, release
+`v20-96585a55b-r698`).**  Pre-fix reproduction on r697: Qwen3.8-27B Q4_K_M 16-token raw `llama-completion`
+prompt read `3333333333333333`; fixed reads the same normal text as `GGML_CUDA_RDNA_FEW_WAVES=0`.  2-rank
+Flash-Next GSQ-IQ3_XXS `-ub 4096`: all_gather scratch stays 13.39 MiB (pre-fix 53.55) and the direct-write
+census fires; `gate-seqpar.sh` PASS with arm 4b; `gate-rdna-verify-step.sh` (gate 85) PASS with the new
+mixed-layout cache-key arm; `gate-rdna-few-waves.sh` (gate 80) PASS; `gate-q8-1-cache-lifetime.sh` (gate 82)
+PASS on the local Qwen4 GSQ-RCO-Q4_K_S model; `MUL_MAT` q4_K/q5_K/q6_K/iq4_nl op subsets PASS;
+`test-moe-kq-i8-q50-q80` PASS; canonical `gate-prefill-logits.sh` **0.000000 / 100.000 %**; coherence
+Qwen3.5-4B Q8_0 `111 chars sha=7e6229b260f6` (1 GPU and 3-GPU tensor); MTP four-axis Protocol A `none ==
+draft-mtp` all axes (`2410a21f3f75` / `4ee8cc6513e5` / `cc067c8ccfd9` / `5ebd156073f6`); `llama-batched-bench
+-npl 1,4,8` rc 0.  Release-ladder details in `WORKLOG.md` 261230.003 and
+`benchmarks/2026-12-30-pr689-few-row-cache-gather-scratch.md`.
+
+**Records.**  `INVARIANTS.md` r698; `GREEDY-PURITY.md` §150; `DIAGNOSTIC.md`/`ENVIRONMENT.md` §21;
+`scripts/gate-seqpar.sh` arm 4b; `scripts/gate-rdna-verify-step.sh` mixed-layout arm; `CONTRIBUTORS.md` PR
+#689; `archive/work/pr-689-two-fixes-r690-r694/`; `WORKLOG.md` 261230.003.
+
 ### 261230.001 amendment (r697, `archive/work/gemma4-26b-perf/` promotion): exact Gemma4 26B-A4B QAT RDNA4 fixes — derived-mask FA preload/tile skip, dense Q4_0 large-row rpb=8, MoE Q4_0 RDNA4 rows-abreast + exact VDR-2 lean decode (`0004` + `0012` + `0014`)
 
 **What it carries.**  Rebased the Gemma4 26B-A4B QAT campaign onto r696 and folded the exact candidate by

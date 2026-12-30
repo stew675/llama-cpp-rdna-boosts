@@ -1,4 +1,4 @@
-From ca5030f685939b2cae93971f3b6172ea22294bf3 Mon Sep 17 00:00:00 2001
+From 172374c9731aecbfd92da17649bc58220521ad76 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:55 -0600
 Subject: [PATCH 16/20] rdna-boosts: block 0016: the server: prompt admission,
@@ -298,7 +298,7 @@ again; an older conversation is evicted instead.  `tools/server/tests/unit/test_
  ggml/src/ggml-cuda/graph.cuh                  |    7 +-
  ggml/src/ggml-cuda/inkling2.cu                |   23 -
  ggml/src/ggml-cuda/mmb.cu                     | 1416 +++-
- ggml/src/ggml-cuda/mmq-few.cu                 |  116 +-
+ ggml/src/ggml-cuda/mmq-few.cu                 |  119 +-
  ggml/src/ggml-cuda/mmq.cuh                    |  710 +-
  ggml/src/ggml-cuda/mmvf.cu                    |  290 +-
  ggml/src/ggml-cuda/mmvq-wmma.cu               |   12 +
@@ -332,7 +332,7 @@ again; an older conversation is evicted instead.  `tools/server/tests/unit/test_
  tools/server/server-slot-sched.h              |   61 +
  tools/server/server-task.h                    |    9 +-
  .../tests/unit/test_kv_keep_only_active.py    |  131 +-
- 63 files changed, 17966 insertions(+), 1292 deletions(-)
+ 63 files changed, 17969 insertions(+), 1292 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/allreduce-module.h
  create mode 100644 ggml/src/ggml-cuda/allreduce-q8.cuh
  create mode 100644 ggml/src/ggml-cuda/dflash-conv.cu
@@ -18703,7 +18703,7 @@ index f96ba044d..a139e9d83 100644
      }
      {
 diff --git a/ggml/src/ggml-cuda/mmq-few.cu b/ggml/src/ggml-cuda/mmq-few.cu
-index fb1245082..7414c630a 100644
+index fb1245082..ddee3b821 100644
 --- a/ggml/src/ggml-cuda/mmq-few.cu
 +++ b/ggml/src/ggml-cuda/mmq-few.cu
 @@ -705,11 +705,9 @@ static __device__ __forceinline__ void mmq_few_vec_dot(const char * const (&x)[2
@@ -18858,7 +18858,7 @@ index fb1245082..7414c630a 100644
  // ggml_is_constant (static in ggml.c) on the tensor that a view points to
  static bool mmq_few_is_constant(const ggml_tensor * src0) {
      const ggml_tensor * x_root = src0->view_src ? src0->view_src : src0;
-@@ -1620,22 +1635,27 @@ static void ggml_cuda_mul_mat_q_few_wmma(ggml_backend_cuda_context & ctx, const
+@@ -1620,22 +1635,30 @@ static void ggml_cuda_mul_mat_q_few_wmma(ggml_backend_cuda_context & ctx, const
  
      const int nunits = ne00 / QK_K;
  
@@ -18866,9 +18866,12 @@ index fb1245082..7414c630a 100644
 -    quantize_mmq_few_wmma_q8_1_cuda(src1->data, src1->type, src1_q.get(), mmq_few_ds_layout(src0->type), ne10, nb11/nb10, nb12/nb10, nb13/nb10,
 -        ne11, ne12, ne13, stream);
 +    const size_t need_bytes = int64_t(ne12)*ne13*nunits*MMQ_FEW_WMMA_Q8_1_INT4*sizeof(int4);
++    // DS4 (Q4_K/Q5_K) and D4 (Q6_K/IQ4_NL) store the sums differently, so the layout is part of the cache
++    // key: one src1 tensor can feed both a Q4_K/Q5_K and a Q6_K/IQ4_NL projection in one graph.
++    const int q8_layout = 2 + (int) mmq_few_ds_layout(src0->type);
 +    bool q8_found = false;
 +    void * src1_q_ptr = ctx.q8_1_cache_get(src1, ctx.curr_stream_no, need_bytes,
-+        ne10, ne11, ne12, ne13, nb11, nb12, nb13, q8_found, /*layout=*/2);
++        ne10, ne11, ne12, ne13, nb11, nb12, nb13, q8_found, q8_layout);
 +    if (!q8_found) {
 +        quantize_mmq_few_wmma_q8_1_cuda(src1->data, src1->type, (int4 *) src1_q_ptr, mmq_few_ds_layout(src0->type),
 +            ne10, nb11/nb10, nb12/nb10, nb13/nb10, ne11, ne12, ne13, stream);
@@ -18893,7 +18896,7 @@ index fb1245082..7414c630a 100644
              break;
          default:
              GGML_ABORT("unsupported type for few-row MMQ with WMMA");
-@@ -1906,13 +1926,13 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor *
+@@ -1906,13 +1929,13 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor *
      return ggml_cuda_is_aligned(src0, x_alignment) && ggml_cuda_is_aligned(src1, 16);
  }
  
@@ -18909,7 +18912,7 @@ index fb1245082..7414c630a 100644
          return false;
      }
      const ggml_tensor * x = dst->src[0];
-@@ -1987,3 +2007,5 @@ void ggml_cuda_mul_mat_q_few_multi(ggml_backend_cuda_context & ctx, ggml_tensor
+@@ -1987,3 +2010,5 @@ void ggml_cuda_mul_mat_q_few_multi(ggml_backend_cuda_context & ctx, ggml_tensor
  }
  
  #endif // !defined(GGML_USE_MUSA)

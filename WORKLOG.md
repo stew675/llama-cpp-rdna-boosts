@@ -15,6 +15,67 @@ index below.  That is the whole roll-over: one move, one row.
 
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
+## 261230.003 (r698) -- PR #689 integrated: few-row WMMA Q8_1 cache key carries the DS layout, 2-rank seqpar gather scratch cap, `std::exp`; folded into blocks `0006` + `0016` + `0019`; release `v20-96585a55b-r698` prepared
+
+**Integration only (no new block, no renumber, no new env/option/define/TODO).**  Fetched PR #689
+(`briansp2020/wip/r693-two-fixes-r694`), assessed it against r697 (pre-fix bug reproduced), merged the PR into
+`main` (`473c65b5`, formal merged-PR acknowledgement), moved `wip/r693-two-fixes-r694/` whole to
+`archive/work/pr-689-two-fixes-r690-r694/` with a `RESOLUTION.md`, and folded the source changes with
+`scripts/fold-into-blocks.py --fix-whitespace` onto the r697 chain (`base` `96585a55b`, old tip `1dce914f4`,
+new tree `c30d3940cdb851deff81baa6ac8f6ba10e88c308`, derived tip `6bf43c317`): block `0006`
+`tests/test-moe-kq-i8-q50-q80.cpp` (`std::expf` -> `std::exp`, 4 sites), block `0016`
+`ggml/src/ggml-cuda/mmq-few.cu` (Q8_1 cache key layout = `2 + mmq_few_ds_layout(src0->type)`), block `0019`
+`ggml/src/ggml-cuda/ggml-cuda.cu` (single-round all_gather scratch growth only for `n > 2`).  No block
+added/renumbered/retired; patches regenerated with `make-patches.sh`; `release.json` derived
+`v20-96585a55b-r698` (20 official + `0300` = 21 default, 0 optional).
+
+**What the PR fixes (both reproduce on r697).**  (1) The few-row WMMA path keyed every cached Q8_1 activation
+as `layout=2` although the sums are DS4 for Q4_K/Q5_K and D4 for Q6_K/IQ4_NL; a graph mixing both types let
+the second launch read the first's layout.  On r697, Qwen3.8-27B Q4_K_M at a 16-token raw
+`llama-completion` prompt `The capital of France is the city of` wrote `3333333333333333`; the fixed tree
+reads the same normal text as `GGML_CUDA_RDNA_FEW_WAVES=0` (147 chars).  Local Qwen4-35B-A3B Q4_K_M has Q4_K
+only on `_exps`, so the contributor's exact Qwen4 file was not the local reproducer (the mechanism is
+type-driven).  (2) The 2-rank seqpar all_gather grew the single-round receive scratch to the whole slice
+though the default 2-rank F32 gather is the direct-write path and reads none; old buffers retire until
+teardown.  On r697, 2x R9700 Flash-Next GSQ-IQ3_XXS `-ub 4096` grew 13.39 -> 53.55 MiB per buffer per device;
+the fixed tree stays at 13.39 MiB with the direct-write census intact (the contributor measured 228 MiB/GPU
+less and the 260K prompt completing on Flash-Next UD-IQ4_XS; 3 ranks unchanged).  (3) The host test's
+non-standard `std::expf` -> `std::exp`.
+
+**Gate additions / base refresh.**  Extended gate 85 `scripts/gate-rdna-verify-step.sh` with the
+mixed-layout cache-key arm (Qwen3.8-27B Q4_K_M 16-token raw text default == `GGML_CUDA_RDNA_FEW_WAVES=0`;
+stdout compared without stderr timing) and gate 12 `scripts/gate-seqpar.sh` with arm 4b (`-ub 4096` 2-rank
+all_gather scratch <= 24 MiB base cap + direct-write census).  Re-recorded the gate-seqpar prefill-logit OFF
+base from the pre-change r697 tree (`build=1dce914f4`, base PPL 2.8518) because the cached base dated
+2026-12-29 11:56 was an r688 recording (base PPL 2.8502) that r695/r696's default-on prefill changes had made
+stale (r698 OFF arm read 0.011507 against it).
+
+**Validation on tree `c30d3940cdb851deff81baa6ac8f6ba10e88c308` (derived tip `6bf43c317`).**  Whole-set clean
+`~/bin/build-llama-rocm` (`CLEAN=1`) rc 0; `scripts/validate-set.sh` PASS (strict 21/21 fresh-tarball apply,
+whitespace OK, closure 17 within ratchet 32, block syntax 73 within 76, rung 0 unexplained / 0 moved / 0 new,
+hub churn 0, credit 67 handles / 268 rows / 0 debt, numeric register 97 rows); `check-credit.sh --strict` PASS;
+`check-gen-docs.sh` OK; `check-shlib-symbols.sh` 16/16; `check-offline-tests.sh` PASS (4 environment-exempt);
+`gate-optional-build.sh` SKIP (0 optional); canonical `gate-prefill-logits.sh` **0.000000 / 100.000 %**;
+`gate-seqpar.sh` PASS (OFF/ON 0.000000 / 100.000 % vs the r697-recorded OFF base, ON==OFF `91ef8940d66e`,
+arm 4b max all_gather scratch 13.39 MiB, BF16 wire == round-only control 0.011538 / 96.716 %,
+inertness/floor/relaxed-tensor PASS); gate 85 `gate-rdna-verify-step.sh` PASS (mixed-layout cache arm PASS,
+census/op matrix/derived reuse/width probe/DFlash `9c7d38614880`); gate 80 `gate-rdna-few-waves.sh` PASS
+(q4_K/q5_K/q6_K/iq4_nl op matrix both arms, width probe identical, DFlash `9c7d38614880`); gate 82
+`gate-q8-1-cache-lifetime.sh` PASS on local Qwen4 GSQ-RCO-Q4_K_S (PPL 3.7950 +/- 0.40920, two CLI hashes
+`0c07985c4e22`, offset-view 24/24); `test-backend-ops -o MUL_MAT` q4_K/q5_K/q6_K/iq4_nl PASS;
+`test-moe-kq-i8-q50-q80` PASS; coherence Qwen3.5-4B Q8_0 `111 chars sha=7e6229b260f6` (1 GPU and 3-GPU
+tensor); MTP four-axis Protocol A (Qwen3.6-35B-A3B UD-Q4_K_M, 1 GPU, `-n 3000`, bf16 KV, `-b/-ub 1024`,
+draft-mtp n3 vs none) `none == draft-mtp` all axes R `8910 2410a21f3f75`, P `5910 4ee8cc6513e5`,
+C `12666 cc067c8ccfd9`, K `2167 5ebd156073f6`; `llama-batched-bench -npp 16 -ntg 32 -npl 1,4,8`
+(Qwen3.8-27B Q8_0, 3-GPU tensor, q8_0 KV) rc 0; GPU journal clean (`--since "2026-12-30 07:00:00"`).
+Cross-arch builds/coherence on gfx1100 (`fingon`) and gfx1151 (`halo`) were not run (hosts unavailable).
+
+**Records.**  `patches/README.md` 261230.003; `INVARIANTS.md` r698; `GREEDY-PURITY.md` §150;
+`DIAGNOSTIC.md`/`ENVIRONMENT.md` §21; `MANIFESTS.md` r698 row; `CONTRIBUTORS.md` PR #689;
+`benchmarks/2026-12-30-pr689-few-row-cache-gather-scratch.md`;
+`archive/work/pr-689-two-fixes-r690-r694/RESOLUTION.md`; `scripts/gate-seqpar.sh` arm 4b;
+`scripts/gate-rdna-verify-step.sh` mixed-layout arm.
+
 ## 261230.002 (r697) -- release actions: `v20-96585a55b-r697` tagged/pushed, personal fork `rdna-boosts` refreshed and pushed, GitHub Release published; container image publish/verify owed (radiance worker build in progress); Gemma4 campaign archived
 
 **Release state.**  Promotion commit `6c9e67f8dec9dbbfed6490812a2e3699cdf874bd` on `main` and

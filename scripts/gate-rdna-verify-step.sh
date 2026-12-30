@@ -30,10 +30,13 @@
 #                    `arm=` hashes
 #   text (optional)  if the DFlash drafter exists, Glimmer Q4_K_XL + draft-dflash2 n_max 15 reads one
 #                    greedy hash across default and all-switches-off
+#   cache key        on a model with mixed Q4_K/Q5_K (DS4) and Q6_K/IQ4_NL (D4) projections, a 16-token
+#                    raw prompt through the few-row WMMA path must read the same greedy text as
+#                    GGML_CUDA_RDNA_FEW_WAVES=0 (r698: the q8_1 cache key now carries the DS layout)
 #   every arm exits 0 and the GPU journal is clean (--no-faults skips)
 #
 # Usage: ./gate-rdna-verify-step.sh [--no-faults] [--keep]
-# Env:   LLAMA_CLI, BIN, MODEL, MODEL_FA, DRAFTER, PROMPT, PROMPT_DFLASH, GPU (default 0), NGEN (96)
+# Env:   LLAMA_CLI, BIN, MODEL, MODEL_FA, MODEL_MIX, LLAMA_COMPLETION, DRAFTER, PROMPT, PROMPT_DFLASH, GPU (default 0), NGEN (96)
 # Exit:  0 = PASS, 1 = FAIL, 2 = prerequisite.
 set -uo pipefail
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -182,6 +185,26 @@ if [ -n "$DRAFTER" ] && [ -f "$DRAFTER" ] && [ -f "$PROMPT_DFLASH" ]; then
     fi
 else
     echo "SKIP: DFlash text arm (no drafter at ${DRAFTER:-<unset>})"
+fi
+
+echo "-- mixed-layout q8_1 cache key (few-row WMMA at 16 tokens, default vs RDNA_FEW_WAVES=0)"
+MIX_MODEL="${MODEL_MIX:-/llm/models/Qwen3.8/27B/Q4_K_M/Qwen3.8-27B-UD-Q4_K_M.gguf}"
+COMPLETION="${LLAMA_COMPLETION:-$BIN/llama-completion}"
+if [ -x "$COMPLETION" ] && [ -f "$MIX_MODEL" ]; then
+    for arm in on off; do
+        if [ "$arm" = off ]; then E="GGML_CUDA_RDNA_FEW_WAVES=0"; else E=""; fi
+        env HIP_VISIBLE_DEVICES="$GPU" $E timeout 300 "$COMPLETION" \
+            -m "$MIX_MODEL" -ngl 99 -sm none -p "The capital of France is the city of" \
+            -n 16 --seed 42 --temp 0 --no-display-prompt --single-turn > "$TMP/mix-$arm.log" 2> "$TMP/mix-$arm.err" \
+            || fail "mixed-layout cache $arm exit"
+    done
+    if [ -s "$TMP/mix-on.log" ] && cmp -s "$TMP/mix-on.log" "$TMP/mix-off.log"; then
+        pass "mixed-layout q8_1 cache key: default text == RDNA_FEW_WAVES=0"
+    else
+        fail "mixed-layout q8_1 cache key: default text differs from RDNA_FEW_WAVES=0 (or empty)"
+    fi
+else
+    echo "SKIP: mixed-layout q8_1 cache arm (no llama-completion at $COMPLETION or no model at $MIX_MODEL)"
 fi
 
 if [ "$FAULTS" = 1 ] && [ -x "$REPO_DIR/scripts/check-gpu-faults.sh" ]; then

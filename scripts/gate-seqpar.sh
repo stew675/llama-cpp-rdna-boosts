@@ -43,6 +43,10 @@
 #                               census, the r691 direct-write F32 gather line (`GGML_SEQPAR_GATHER_DIRECT=0`
 #                               restores the buffered path), and (with `GGML_CUDA_ALLREDUCE=ce`)
 #                               `reduce-scatter N by the comm backend`
+#   4b 2-rank scratch:          at -ub 4096 the 2-rank direct-write gather must NOT grow the all_gather scratch
+#                               past the 24 MiB base cap (r698: full-scratch growth is 3+ ranks only; on a
+#                               2-rank Flash-Next shape the old code retired 3 x 40+ MiB per device and OOMed
+#                               at a 260K prompt)
 #   5  inertness:               for every layout that must NOT split, the ON and OFF text must be identical
 #                               (`-sm layer` ON == `-sm layer` OFF; a ubatch below `LLAMA_SEQPAR_MIN` == OFF) --
 #                               a self-contained comparison, no recorded anchor -- and the `-lv 4` run of each must
@@ -299,6 +303,29 @@ else
 fi
 grep -E "sequence parallelism engaged|executed so far|not on the copy engine|scratch now|direct-write F32 gather" "$TMP/on-lv4.log" |
     sed 's/^[0-9:.]* //' | sort -u | sed 's/^/    /'
+
+# ---------------------------------------------------------------- arm 4b: 2-rank gather scratch stays capped
+echo
+echo "==> 4b/7 2-rank gather scratch stays at the 24 MiB cap (full-scratch growth is 3+ ranks only)"
+env GGML_CUDA_ALLREDUCE="$CHAIN" HIP_VISIBLE_DEVICES="$GPU" \
+    timeout 1800 "$BUILD_BIN/llama-cli" -m "$MODEL" -sm tensor $EXTRA_ARGS \
+    -c "$CTX" -b 4096 -ub 4096 -n 1 -p "$(head -c 8000 "$PROMPT")" \
+    --seed 42 --temp 0 --no-display-prompt --single-turn -lv 4 > "$TMP/scratch2.log" 2>&1 \
+    || bad "arm 4b: llama-cli exited non-zero"
+grep -q "sequence-parallel all_gather: direct-write F32 gather" "$TMP/scratch2.log" \
+    || bad "arm 4b: the 2-rank direct-write gather did not run"
+grep -qE "copy-engine scratch now 3 x [0-9.]+ MiB per device \(seqpar all_gather" "$TMP/scratch2.log" \
+    || bad "arm 4b: no seqpar all_gather scratch line (the scratch path was not reached)"
+MAX_AG="$(grep -E "copy-engine scratch now 3 x [0-9.]+ MiB per device \(seqpar all_gather" "$TMP/scratch2.log" |
+    sed -nE 's/.*scratch now 3 x ([0-9.]+) MiB.*/\1/p' | sort -n | tail -1)"
+note "max seqpar all_gather scratch = ${MAX_AG:-none} MiB (cap 24.00 MiB)"
+if [ -z "$MAX_AG" ]; then
+    bad "arm 4b: no seqpar all_gather scratch value parsed"
+elif awk -v v="$MAX_AG" 'BEGIN { exit !(v <= 24.0) }'; then
+    note "2-rank all_gather scratch did not grow past the base cap"
+else
+    bad "arm 4b: 2-rank seqpar all_gather grew scratch to $MAX_AG MiB (full-scratch growth must be n > 2 only)"
+fi
 
 # ---------------------------------------------------------------- arm 5: inertness
 echo
