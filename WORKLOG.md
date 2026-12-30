@@ -15,6 +15,41 @@ index below.  That is the whole roll-over: one move, one row.
 
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
+## 261229.037 (r696) -- release actions: `v20-96585a55b-r696` tagged/pushed, personal fork `rdna-boosts` refreshed and pushed; container publish/verify owed (radiance worker build not yet pushed); both boxes on r696 rebuilt; multi-device / default-model gates residual
+
+**Release state.**  Promotion commit `fc6cc9534fa9f1802c554d6dd40bc538ebbb170c` on `main` and `rdna4-to-rdna3`
+(pushed `c8d95bd6..fc6cc953` on `main`, force-with-lease `372cd3bd...fc6cc953` on `rdna4-to-rdna3` after the
+rebase onto r695), tagged annotated **`v20-96585a55b-r696`** (tag object
+`075750e2be6e2fb0e573580aa627026ec2adb9ea`) and pushed; this post-release record commit follows it on both
+branches.  `release.json` = `v20-96585a55b-r696` (base `96585a55b`, base_tree
+`df62369cce6e7bd3ca402a48988487746f25455c`, tree `481d50543e0e91e83045d4ad649e5815958977f1`, derived tip
+`a44257902`, 20 official + `0300` = 21 default blocks, 0 optional).
+
+**Personal fork.**  `scripts/fork-refresh.sh --push --yes`: strict 21/21 apply at `96585a55b`; applied tree
+`481d50543e0e91e83045d4ad649e5815958977f1` == `release.json.tree`; applied tip `a44257902` ==
+`release.json.tip`; force-with-lease push to `git@github.com:stew675/llama.cpp.git` `rdna-boosts`
+(`6a9d56576 -> a44257902`, personal fork only), confirmed by `gh api
+repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` and `git ls-remote`
+(`a442579025a715380096ba7ce5d4b03aacc737c5`).  `~/llama.cpp` left on branch `rdna-boosts` at `a44257902`,
+`build-rocm` rebuilt rc 0; `halo` delivery checkout synced to `fc6cc953`, `~/llama.cpp` re-applied canonical
+`rdna-boosts` at `a44257902`, `build-rocm` rebuilt rc 0.
+
+**Containers (owed).**  `scripts/build-containers.sh --verify-only` after the tag reported
+`3 missing, 0 stale, 0 module-coverage, 0 unverifiable, 3/6 present` for `v20-96585a55b-r696` (moving tags
+`full-rocm-10.2`, `full-rocm-10.2-96585a55b`, `rocm-10.2`, `latest` resolve to `sha256:6b0e67ec90c8`; missing
+the two immutable r696 tags and module coverage).  The off-host worker watcher on `radiance` polls the new tag
+every 10 minutes and runs that tag's `scripts/build-containers.sh --push --prune`; re-run `--verify-only` once
+it reports pushed.  No container build ran on the primary box.
+
+**Residuals / delegated.**  Multi-device (`-sm tensor`/`-sm layer` 2+ devices) prefill KLD/text/server arms were
+not run on the 1-GPU `fingon` / single-iGPU `halo` boxes; default-model `gate-host-pool.sh` / `gate-nemochonk-*.sh`
+default paths were not run (their default Flash-Next / UD-Q4_K_XL models are absent or different; equivalent
+text/KLD/census/op-matrix arms ran on both boxes).  Gate evidence recorded on tree
+`481d50543e0e91e83045d4ad649e5815958977f1` for validate-set, check-gen-docs, check-shlib-symbols,
+gate-prefill-logits (I5/I3/I4/Q4KW), gate-rdna-verify-step (gate 85 halo), op-matrix, greedy-anchors,
+build-all and check-gpu-faults.  Campaign remains open for I6/I9/I2/I7 and recorded I3/I4/I8 residuals; I5 C
+stays instrument only.
+
 ## 261229.036 (r696) -- `wip/rdna4-to-rdna3/` promotion: gfx11 I5 sparse prefill + derived indexer + RDNA3_0 indexer4 default, I3 routed k-quants, I4 NemoChonk exact fusions, I8 Q4KW gfx11 opt-in + gfx1151 `MMQ_FEW_MULTI`; release `v20-96585a55b-r696` prepared
 
 **Rebase and promotion only (no new block, no renumber, no new env, no TODO).**  Committed session 5's I5
