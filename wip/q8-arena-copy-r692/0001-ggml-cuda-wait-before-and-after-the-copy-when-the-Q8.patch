@@ -1,0 +1,35 @@
+From 6df50168b9a93363299564ba6878ccc0f49311db Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Tue, 29 Dec 2026 16:40:17 -0800
+Subject: [PATCH 1/2] ggml-cuda: wait before and after the copy when the Q8_1
+ arena grows
+
+q8_1_cache_get() grows the arena with cudaMemcpy, which runs on the null stream.  Our streams are non-blocking, so
+the copy is not ordered with the launches that are still writing entries into the old arena, and a device-to-device
+cudaMemcpy may return before it is done, so the next launch can read the new arena too early.  Either way an
+activation of that one pass is partly wrong, without an error.
+
+Wait for the device before and after the copy.  Growth is rare (32 MiB to start with, then at least doubled).
+---
+ ggml/src/ggml-cuda/common-context.cuh | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/ggml/src/ggml-cuda/common-context.cuh b/ggml/src/ggml-cuda/common-context.cuh
+index 91aabefd8c..5ae953bbca 100644
+--- a/ggml/src/ggml-cuda/common-context.cuh
++++ b/ggml/src/ggml-cuda/common-context.cuh
+@@ -901,7 +901,11 @@ struct ggml_backend_cuda_context {
+             // exact allocation was the one that failed when the arena held the last free VRAM).
+             CUDA_CHECK(ggml_cuda_device_malloc((void **) &new_arena, new_size, device));
+             if (q8_1_arena != nullptr) {
++                // The copy is not ordered with the launches on our streams, and a device-to-device cudaMemcpy may return
++                // early: wait for the launches that write the entries, then for the copy before anything reads them.
++                CUDA_CHECK(cudaDeviceSynchronize());
+                 CUDA_CHECK(cudaMemcpy(new_arena, q8_1_arena, q8_1_arena_pos, cudaMemcpyDeviceToDevice));
++                CUDA_CHECK(cudaDeviceSynchronize());
+                 // Captured CUDA/HIP graphs keep pointers into the old arena, and the multi-token graph that
+                 // grows it is never captured, so the next decode replay would write to freed memory (page fault
+                 // in quantize_q8_1 under -sm tensor -ub 2048).  Keep it until the context is destroyed.
+-- 
+2.53.0
+
