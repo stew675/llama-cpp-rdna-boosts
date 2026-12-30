@@ -1,0 +1,337 @@
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+index 0b28faf89..551cfeb70 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+@@ -6411,6 +6411,10 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+     if (ggml_cuda_fusion_disabled()) {
+         return 0;
+     }
++    // GLU -> Q8_1 marking runs BEFORE the expert-cache stand-down: a GLU followed by a routed down
++    // MUL_MAT_ID in the cache band is deliberately not fused into the matmul (the cache stands the
++    // routed fold down), but the GLU kernel itself can still publish the down's Q8_1 activation.
++    ggml_cuda_glu_q8_1_mark(*cuda_ctx, cgraph, i);
+     if (ggml_cuda_cache_blocks_fusion(cuda_ctx, cgraph, i)) {
+         cuda_ctx->mwr_fold_experts = nullptr;
+         return 0;
+@@ -6540,12 +6544,6 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+         return n_cpy_batch;
+     }
+ 
+-    // GLU -> Q8_1 (GGML_CUDA_FUSE_GLU_Q8_1=0: off): an F32 GLU whose next node (or the one after a reshape) is a verify-band
+-    // mmvq matmul over it is marked here (RDNA4 / RDNA3_0 only, through ggml_cuda_should_fuse_mul_mat_vec_q(mm, true)); the regular
+-    // GLU launcher then also writes the matmul's Q8_1 blocks into the quantize cache, which the matmul finds.
+-    // GLU -> Q8_1 marking (owned by mmvq.cu).
+-    ggml_cuda_glu_q8_1_mark(*cuda_ctx, cgraph, i);
+-
+     // Upstream fused shared-expert MMVQ (owned by mmvq.cu).
+     if (const int n_shared_expert = ggml_cuda_match_shared_expert_try_fuse(*cuda_ctx, cgraph, i)) {
+         return n_shared_expert;
+diff --git a/ggml/src/ggml-cuda/mm.cu b/ggml/src/ggml-cuda/mm.cu
+index 783fa1e2f..d55b95846 100644
+--- a/ggml/src/ggml-cuda/mm.cu
++++ b/ggml/src/ggml-cuda/mm.cu
+@@ -1604,6 +1604,12 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+                 // an MWR-armed down node keeps its down + reduction fold, which declines an x_scale (the scale pass runs)
+                 const bool fold = scale_fold && ctx.mwr_fold_experts != dst && ggml_cuda_should_fuse_mul_mat_vec_q(dst, false, true);
+                 ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst, fold ? &fusion : nullptr);
++                // The down + weighted-reduction fold applied the weight scale while writing the reduction
++                // destination (red_dst_step / the lean weighted kernel); the intermediate experts tensor is
++                // dead once the reduction node is served, so the separate mul_mat_scale_id pass is skipped.
++                if (ctx.mwr_done_graph != nullptr) {
++                    return true;
++                }
+                 return fold;
+             }
+         } else if (src0->type == GGML_TYPE_F8_E4M3 &&
+diff --git a/ggml/src/ggml-cuda/mmvq-moe.cu b/ggml/src/ggml-cuda/mmvq-moe.cu
+index 8cb32abff..949294aeb 100644
+--- a/ggml/src/ggml-cuda/mmvq-moe.cu
++++ b/ggml/src/ggml-cuda/mmvq-moe.cu
+@@ -619,6 +619,7 @@ static __global__ void mul_mat_vec_q_moe_q4_0_lean(
+     const block_q8_1 * y = ((const block_q8_1 *) vy_ptr) + channel_y*stride_channel_y;
+     const int kbx_offset = (int) (channel_x*stride_channel_x + (uint32_t) row0*stride_row_x);
+ 
++    static_assert(RPB == 2 || RPB == 4 || RPB == 8, "lean Q4_0 MoE: even rows per block");
+     float tmp[RPB];
+ #pragma unroll
+     for (int i = 0; i < RPB; ++i) {
+@@ -627,18 +628,48 @@ static __global__ void mul_mat_vec_q_moe_q4_0_lean(
+     const int n_groups = warp_size / (qi/vdr);
+     const int g        = lane / (qi/vdr);
+     const int kqs      = vdr * (lane % (qi/vdr));
+-    int kb0[RPB];
++    // Flatten each two-row pair's (row, K-block) items across the warp's thread groups instead of
++    // walking each row's K-blocks separately.  The shift uses the row's PARITY (q), matching the
++    // RPB=2 mapping for every absolute row (row0 is even for any even RPB): row i's K-blocks still
++    // go to group (g - (i&1)*blocks_per_row_x) mod n_groups in rising order, so every lane's partial
++    // sum for every row and the warp reduction are unchanged (bit-identical).  The old per-row k0
++    // loop left up to a third of the groups idle in its last round whenever blocks_per_row_x is not
++    // a multiple of n_groups (the Gemma4 MoE down K=704: 22 blocks, 16 groups -> 22/32 used); the
++    // flattened pair gives 44/48 on down and 176/176 on gate_up (K=2816).
+ #pragma unroll
+-    for (int i = 0; i < RPB; ++i) {
+-        kb0[i] = i < rows_valid ? ((g - i*blocks_per_row_x) & (n_groups - 1)) : blocks_per_row_x;
+-    }
+-    for (int k0 = 0; k0 < blocks_per_row_x; k0 += n_groups) {
+-#pragma unroll
+-        for (int i = 0; i < RPB; ++i) {
+-            const int kbx = kb0[i] + k0;
+-            if (kbx < blocks_per_row_x) {
+-                const int kby = kbx * (qk/QK8_1);
+-                tmp[i] += vec_dot_q4_0_q8_1(vx_ptr, &y[kby], kbx_offset + i*stride_row_x + kbx, kqs);
++    for (int p = 0; p < RPB; p += 2) {
++        const int rows_p   = rows_valid - p;
++        if (rows_p <= 0) {
++            break;
++        }
++        const int n_rows_p = rows_p >= 2 ? 2 : rows_p;
++        const int n_items  = n_rows_p * blocks_per_row_x;
++        int it = g;
++        if (it >= n_items) {
++            continue;
++        }
++        int q   = 0;
++        int kbx = it;
++        while (kbx >= blocks_per_row_x) {
++            kbx -= blocks_per_row_x;
++            ++q;
++        }
++        for (;;) {
++            const int kby = kbx * (qk/QK8_1);
++            const float v = vec_dot_q4_0_q8_1(vx_ptr, &y[kby], kbx_offset + (p + q)*stride_row_x + kbx, kqs);
++            if (q == 0) {
++                tmp[p] += v;
++            } else {
++                tmp[p + 1] += v;
++            }
++            it += n_groups;
++            if (it >= n_items) {
++                break;
++            }
++            kbx += n_groups;
++            while (kbx >= blocks_per_row_x) {
++                kbx -= blocks_per_row_x;
++                ++q;
+             }
+         }
+     }
+@@ -655,6 +686,119 @@ static __global__ void mul_mat_vec_q_moe_q4_0_lean(
+     }
+ }
+ 
++// Lean exact Q4_0 MoE down + weighted-reduction fold, all selected experts in one warp: each block
++// computes its row pair for every routed expert and accumulates the weighted sum in registers, so
++// the intermediate [n_embd, n_expert_used] tensor is never reduced by a counter/fence pass.  Each
++// expert's row dot product uses the same group mapping and warp reduction as
++// mul_mat_vec_q_moe_q4_0_lean<2,true> and the sum replays mul_mat_vec_q_moe_red_dst_step's
++// e=0..n-1 order and rounding (bit-identical).
++template <int RPB>
++__launch_bounds__(32, 1)
++static __global__ void mul_mat_vec_q_moe_q4_0_lean_weighted(
++        const void * GGML_CUDA_RESTRICT vx_ptr, const void * GGML_CUDA_RESTRICT vy_ptr,
++        const int32_t * GGML_CUDA_RESTRICT ids_ptr, const ggml_cuda_mm_fusion_args_device fusion,
++        float * GGML_CUDA_RESTRICT dst,
++        const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t nrows_x,
++        const uint32_t stride_row_x, const uint32_t stride_channel_x,
++        const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
++        const uint32_t nchannels_dst) {
++    static_assert(RPB == 2, "lean weighted Q4_0 MoE: two rows per block");
++    constexpr int qk = QK4_0;
++    constexpr int qi = QI4_0;
++    constexpr int vdr = VDR_Q4_0_Q8_1_MMVQ;
++    constexpr int warp_size = 32;
++    const int lane  = threadIdx.x;
++    const int row0  = RPB*(int) blockIdx.x;
++    if (row0 >= (int) nrows_x) {
++        return;
++    }
++    const int rows_valid = min(RPB, (int) nrows_x - row0);
++    const int blocks_per_row_x = ncols_x / qk;
++    const int n_groups = warp_size / (qi/vdr);
++    const int g        = lane / (qi/vdr);
++    const int kqs      = vdr * (lane % (qi/vdr));
++
++    ggml_cuda_pdl_sync();
++
++    float out0 = 0.0f;
++    float out1 = 0.0f;
++    bool  first = true;
++    for (uint32_t e = 0; e < nchannels_dst; ++e) {
++        const int32_t raw_id = ids_ptr[e];
++        float v0 = 0.0f;
++        float v1 = 0.0f;
++        if (raw_id >= 0) {
++            const uint32_t channel_x = (uint32_t) raw_id;
++            const uint32_t channel_y = fastmodulo(e, nchannels_y);
++            const block_q8_1 * y = ((const block_q8_1 *) vy_ptr) + channel_y*stride_channel_y;
++            const int kbx_offset = (int) (channel_x*stride_channel_x + (uint32_t) row0*stride_row_x);
++            float t0 = 0.0f;
++            float t1 = 0.0f;
++            const int n_items = rows_valid * blocks_per_row_x;
++            int it = g;
++            if (it < n_items) {
++                int q   = 0;
++                int kbx = it;
++                while (kbx >= blocks_per_row_x) {
++                    kbx -= blocks_per_row_x;
++                    ++q;
++                }
++                for (;;) {
++                    const int kby = kbx * (qk/QK8_1);
++                    const float v = vec_dot_q4_0_q8_1(vx_ptr, &y[kby], kbx_offset + q*stride_row_x + kbx, kqs);
++                    if (q == 0) {
++                        t0 += v;
++                    } else {
++                        t1 += v;
++                    }
++                    it += n_groups;
++                    if (it >= n_items) {
++                        break;
++                    }
++                    kbx += n_groups;
++                    while (kbx >= blocks_per_row_x) {
++                        kbx -= blocks_per_row_x;
++                        ++q;
++                    }
++                }
++            }
++            v0 = warp_reduce_sum<warp_size, true>(t0);
++            v1 = warp_reduce_sum<warp_size>(t1);
++        }
++        if (lane < RPB && row0 + lane < (int) nrows_x) {
++            dst[int64_t(e)*stride_channel_dst + row0 + lane] = lane == 0 ? v0 : v1;
++        }
++        const float * ws_e = fusion.red_wscale;
++        const float   ws   = ws_e == nullptr ? 1.0f :
++            (!fusion.red_wscale_per_expert ? ws_e[0] :
++             (fusion.red_ids[e*fusion.red_ids_stride] >= 0 ? ws_e[fusion.red_ids[e*fusion.red_ids_stride]] : 1.0f));
++        const float s = fusion.red_scale != nullptr ? fusion.red_scale[e] : 1.0f;
++        const float w = fusion.red_w[e];
++        if (!fusion.red_contract) {
++#pragma clang fp contract(off)
++            if (first) {
++                out0 = (v0 * ws) * s * w;
++                out1 = (v1 * ws) * s * w;
++            } else {
++                out0 += (v0 * ws) * s * w;
++                out1 += (v1 * ws) * s * w;
++            }
++        } else {
++            if (first) {
++                out0 = (v0 * ws) * s * w;
++                out1 = (v1 * ws) * s * w;
++            } else {
++                out0 += (v0 * ws) * s * w;
++                out1 += (v1 * ws) * s * w;
++            }
++        }
++        first = false;
++    }
++    if (lane < RPB && row0 + lane < (int) nrows_x) {
++        fusion.red_dst[row0 + lane] = lane == 0 ? out0 : out1;
++    }
++}
++
+ template <ggml_type type>
+ void mul_mat_vec_q_moe_launch(
+         const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, void * dst, const ggml_type type_dst,
+@@ -882,7 +1026,9 @@ void mul_mat_vec_q_moe_launch(
+             (fusion.red_dst == nullptr || fusion.red_dst_type == GGML_TYPE_F32);
+         if (lean_ok) {
+             if (fusion.red_dst != nullptr) {
+-                ggml_cuda_kernel_launch(mul_mat_vec_q_moe_q4_0_lean<2, true>, launch_params,
++                dim3 w_block_nums(block_nums.x, 1, 1);
++                const ggml_cuda_kernel_launch_params w_lp = ggml_cuda_kernel_launch_params(w_block_nums, block_dims, 0, stream);
++                ggml_cuda_kernel_launch(mul_mat_vec_q_moe_q4_0_lean_weighted<2>, w_lp,
+                     vx, vy, ids, fusion_k, (float *) dst,
+                     (uint32_t) ncols_x, nchannels_y, (uint32_t) nrows_x,
+                     (uint32_t) stride_row_x, (uint32_t) stride_channel_x,
+diff --git a/ggml/src/ggml-cuda/mmvq-vecdot.cuh b/ggml/src/ggml-cuda/mmvq-vecdot.cuh
+index 58c821ab4..d029b7751 100644
+--- a/ggml/src/ggml-cuda/mmvq-vecdot.cuh
++++ b/ggml/src/ggml-cuda/mmvq-vecdot.cuh
+@@ -27,7 +27,11 @@ static constexpr __device__ vec_dot_q_cuda_t get_vec_dot_q_cuda(ggml_type type,
+         case GGML_TYPE_Q2_0:    return vec_dot_q2_0_q8_1;
+         case GGML_TYPE_TQ1_0:   return vec_dot_tq1_0_q8_1;
+         case GGML_TYPE_TQ2_0:   return vec_dot_tq2_0_q8_1;
++#if defined(RDNA4)
++        case GGML_TYPE_Q4_0:    return moe ? vec_dot_q4_0_q8_1 : vec_dot_q4_0_q8_1_dense;
++#else
+         case GGML_TYPE_Q4_0:    return vec_dot_q4_0_q8_1;
++#endif
+         case GGML_TYPE_Q4_1:    return vec_dot_q4_1_q8_1;
+         case GGML_TYPE_Q5_0:    return vec_dot_q5_0_q8_1;
+         case GGML_TYPE_Q5_1:    return vec_dot_q5_1_q8_1;
+@@ -84,7 +88,11 @@ static constexpr __host__ __device__ int get_vdr_mmvq(ggml_type type, bool moe =
+         case GGML_TYPE_Q2_0:    return VDR_Q2_0_Q8_1_MMVQ;
+         case GGML_TYPE_TQ1_0:   return VDR_TQ1_0_Q8_1_MMVQ;
+         case GGML_TYPE_TQ2_0:   return VDR_TQ2_0_Q8_1_MMVQ;
++#if defined(RDNA4)
++        case GGML_TYPE_Q4_0:    return moe ? VDR_Q4_0_Q8_1_MMVQ : VDR_Q4_0_Q8_1_MMVQ_DENSE;
++#else
+         case GGML_TYPE_Q4_0:    return VDR_Q4_0_Q8_1_MMVQ;
++#endif
+         case GGML_TYPE_Q4_1:    return VDR_Q4_1_Q8_1_MMVQ;
+         case GGML_TYPE_Q5_0:    return VDR_Q5_0_Q8_1_MMVQ;
+         case GGML_TYPE_Q5_1:    return VDR_Q5_1_Q8_1_MMVQ;
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 8309f764f..9b9a1c991 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -5069,20 +5069,26 @@ void ggml_cuda_glu_q8_1_mark(ggml_backend_cuda_context & ctx, const ggml_cgraph
+     const ggml_tensor * mm = nullptr;
+     if (i + 1 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_MUL_MAT) {
+         mm = cgraph->nodes[i + 1];
++    } else if (i + 1 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_MUL_MAT_ID) {
++        // MoE down projection: the GLU output is the routed matmul's activation; the MMVQ MoE launch reads
++        // its Q8_1 rows through the same cache, so the GLU kernel can publish them (gemma4 GEGLU -> down).
++        mm = cgraph->nodes[i + 1];
+     } else if (i + 2 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_RESHAPE &&
+-               cgraph->nodes[i + 2]->op == GGML_OP_MUL_MAT) {
++               (cgraph->nodes[i + 2]->op == GGML_OP_MUL_MAT || cgraph->nodes[i + 2]->op == GGML_OP_MUL_MAT_ID)) {
+         mm = cgraph->nodes[i + 2];
+     }
+     if (mm == nullptr) {
+         return;
+     }
++    const bool mm_ok = mm->op == GGML_OP_MUL_MAT_ID ? ggml_cuda_glu_q8_1_mmid_ok(mm)
++                                                    : ggml_cuda_should_fuse_mul_mat_vec_q(mm, true);
+     const ggml_tensor * a = mm->src[1];
+     const ggml_tensor * a_root = a;
+     while (a_root->view_src != nullptr) {
+         a_root = a_root->view_src;
+     }
+     if (a_root == node && ggml_is_contiguous(a) && a->ne[0] % QK8_1 == 0 && ggml_nelements(a) == ggml_nelements(node) &&
+-            a->ne[1] >= 2 && ggml_is_quantized(mm->src[0]->type) && ggml_cuda_should_fuse_mul_mat_vec_q(mm, true)) {
++            a->ne[1] >= 2 && ggml_is_quantized(mm->src[0]->type) && mm_ok) {
+         ctx.glu_q8_1_node = node;
+         ctx.glu_q8_1_mm   = mm;
+         static const bool epi_log = getenv("GGML_CUDA_GDN_EPI_LOG") != nullptr;
+diff --git a/ggml/src/ggml-cuda/vecdotq.cuh b/ggml/src/ggml-cuda/vecdotq.cuh
+index 5778e8e2f..4aeb61950 100644
+--- a/ggml/src/ggml-cuda/vecdotq.cuh
++++ b/ggml/src/ggml-cuda/vecdotq.cuh
+@@ -767,6 +767,23 @@ static __device__ __forceinline__ float vec_dot_q4_0_q8_1(
+     return vec_dot_q4_0_q8_1_impl<VDR_Q4_0_Q8_1_MMVQ>(v, u, bq4_0->d, bq8_1->ds);
+ }
+ 
++// Dense RDNA4 Q4_0: one lane per block (VDR 4), four ints / eight q8_1 halves per lane.  The
++// arithmetic is the same partial sums over the four chunks; only the thread mapping changes.
++#define VDR_Q4_0_Q8_1_MMVQ_DENSE 4
++static __device__ __forceinline__ float vec_dot_q4_0_q8_1_dense(
++    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
++    const block_q4_0 * bq4_0 = (const block_q4_0 *) vbq + kbx;
++    int v[VDR_Q4_0_Q8_1_MMVQ_DENSE];
++    int u[2*VDR_Q4_0_Q8_1_MMVQ_DENSE];
++#pragma unroll
++    for (int i = 0; i < VDR_Q4_0_Q8_1_MMVQ_DENSE; ++i) {
++        v[i]     = get_int_b2(bq4_0->qs, iqs + i);
++        u[2*i+0] = get_int_b4(bq8_1->qs, iqs + i);
++        u[2*i+1] = get_int_b4(bq8_1->qs, iqs + i + QI4_0);
++    }
++    return vec_dot_q4_0_q8_1_impl<VDR_Q4_0_Q8_1_MMVQ_DENSE>(v, u, bq4_0->d, bq8_1->ds);
++}
++
+ 
+ static __device__ __forceinline__ float vec_dot_q4_1_q8_1(
+     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {

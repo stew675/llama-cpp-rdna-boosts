@@ -1,10 +1,12 @@
 # FA long-KV prefill — RDNA4 structural kernel/latency work (ACTIVE)
 
-**Status: ACTIVE — WP0, WP1.1, WP1.2 and WP2 done (2026-12-30); next is WP4 (fusion/launch census for
-shallow/decode).**
+**Status: ACTIVE — WP0, WP1.1, WP1.2, WP2, WP4 and WP5 done (2026-12-30); next is the residual decode
+gap and promotion preparation.**
 Opened 2026-12-29, parked, and re-activated 2026-12-30 with a fresh baseline on the r697 delivery
 (`v20-96585a55b-r697`) and vanilla Vulkan `96585a55b`.  Current WIP branch: `~/llama.cpp:fa-longkv-exp`
-commit `381bdf0b3` (WP0 harness + WP1.1 native q8_0 read + WP2 dedicated head-512/GQA-8 PP kernel).
+commit `9c6625384` (WP0 harness + WP1.1 native q8_0 read + WP2 dedicated head-512/GQA-8 PP kernel +
+WP4 census + WP5 exact/family-switch decode wins; Gemma4 decode now 159.20/143.45/124.13 t/s at
+d0/d16384/d65536, deep prefill ahead of Vulkan).
 Start with:
 
 - [`DESIGN.md`](DESIGN.md) — baseline measurements, root-cause analysis, option matrix and chosen
@@ -18,6 +20,14 @@ Start with:
   record: WP1.2 generic-row config experiments (`wp1.2-head512-config-rows.md`) + WP2 dedicated
   head-512/GQA-8 PP kernel (`wp2-pp-attn-head512.md`: Gemma4 deep prefill now ahead of Vulkan,
   pp8192 @ d65536 +16.8 %; family-switch KLD 0.007057/98.110 % vs control 0.012379/97.198 %).
+- [`results/wp4-census.md`](results/wp4-census.md) — fusion/launch census on prefill-512 and
+  decode-128 (WP2 baseline: 5,739.9 us/token kernel sum; Vulkan fusion-table diff; the dead
+  MoE scale pass / GEGLU quantize / down atomic fold and dense Q4_0 VDR targets).
+- [`results/wp5-decode-wins.md`](results/wp5-decode-wins.md) — WP4/WP5 decode changes: exact
+  flattened MoE lean schedule, single-warp weighted down fold, dead `mul_mat_scale_id` skip,
+  GLU→Q8_1 for MoE down, and dense Q4_0 VDR4 family switch; Gemma4 decode 152.19/137.82/119.72
+  → 159.20/143.45/124.13 t/s (KLD ub4 −0.000000/100 %, control 0.003554/97.801 %; greedy
+  identical; width probe PASS).
 - [`HANDOVER.md`](HANDOVER.md) — next-session prompt.
 
 This campaign is a separate, engine-level follow-up to the archived

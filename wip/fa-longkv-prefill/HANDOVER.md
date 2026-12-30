@@ -1,17 +1,20 @@
-# Next-session prompt — FA long-KV prefill (prefill done; focus on the decode gap, WP4/WP5)
+# Next-session prompt — FA long-KV prefill (prefill done; WP4/WP5 decode wins landed)
 
-Status: **ACTIVE (2026-12-30, end of WP1.2/WP2 session).**  Read [`README.md`](README.md),
+Status: **ACTIVE (2026-12-30, end of WP4/WP5 session).**  Read [`README.md`](README.md),
 [`DESIGN.md`](DESIGN.md), [`IMPLEMENTATION-PLAN.md`](IMPLEMENTATION-PLAN.md),
+[`results/wp4-census.md`](results/wp4-census.md),
+[`results/wp5-decode-wins.md`](results/wp5-decode-wins.md),
 [`results/2026-12-30-wp0-wp1.1-session.md`](results/2026-12-30-wp0-wp1.1-session.md) and
 [`results/2026-12-30-wp1.2-wp2-session.md`](results/2026-12-30-wp1.2-wp2-session.md) before changing
 anything.
 
 Repo: `/home/stew675/llama-cpp-rdna-boosts` (branch `fa-longkv-prefill`).  Fork worktree:
-`/home/stew675/llama.cpp` on WIP branch **`fa-longkv-exp`**, commit **`381bdf0b3`** (on WP0/WP1.1
-`4635fe3fb`, r697 base `1dce914f4`); `build-rocm` is built from it.  Snapshots:
-`patches/fa-longkv-exp-2026-12-30-wp2.patch` (combined) and separate `wp0-test-cases-{rocm,vulkan}.patch`,
-`wp1.1-native-prefill-head512.patch`, `wp2-pp-attn-head512.patch`.  Vulkan reference `~/vanilla/llama.cpp/build-vulkan` is
-clean again (upstream `96585a55b`; its temporary WP0 harness patch is saved in `patches/`).
+`/home/stew675/llama.cpp` on WIP branch **`fa-longkv-exp`**, commit **`9c6625384`** (WP4/WP5 on
+WP2 `381bdf0b3`, on WP0/WP1.1 `4635fe3fb`, r697 base `1dce914f4`); `build-rocm` is built from it.
+Snapshots: `patches/fa-longkv-exp-2026-12-30-wp5.patch` (combined from r697 base),
+`patches/wp4-wp5-decode.patch` (this session delta) and the earlier WP0/WP1.1/WP2 patches.
+Vulkan reference `~/vanilla/llama.cpp/build-vulkan` is clean again (upstream `96585a55b`; its
+temporary WP0 harness patch is saved in `patches/`).
 Box: `radix`, one R9700 / gfx1201, ROCm 10.2, local work only (no `ssh`).
 Target model: `/llm/models/Gemma4/26B-A4B-QAT/gemma-4-26B_q4_0-it.gguf`.
 Cross-model (head-256): `/llm/models/Qwen3.8/27B/Q4_K_M/Qwen3.8-27B-UD-Q4_K_M.gguf`.
@@ -34,12 +37,15 @@ Command: `llama-bench -fa 1 -m <Gemma4> -d 0,16384,65536 -p 512,8192 -n 128 -b 4
 | pp8192 @ d65536 | 1515.35 | 2928.67 | 2507.41 | **+16.80 %** |
 | tg128 @ d65536 | 120.01 | 119.72 | 127.90 | -6.39 % |
 
-**Deep prefill is now ahead of Vulkan** (pp8192 @ d65536 +16.8 %, target exceeded).  The remaining
-gaps are shallow d0 prefill (pp512 -5.3 %, pp8192 +2.8 %) and decode (-6..-13 %) — WP4's census.
-WP2's dedicated `pp_attn_q512` op is 53.6-61.8 TF at kv16K-65K vs r697 native ~19.5-21.7 TF and
-Vulkan ~50 TF; resources 57,856 B LDS / 256 VGPR / 0 B scratch.
+**Deep prefill is now ahead of Vulkan** (pp8192 @ d65536 +16.4 %, target exceeded).  WP4/WP5
+then closed part of the decode gap: `tg128` is now **159.20 / 143.45 / 124.13 t/s** at
+d0/d16384/d65536 vs Vulkan 175.43 / 154.01 / 127.90 (**-9.25 % / -6.86 % / -2.95 %**; WP2 was
+152.19 / 137.82 / 119.72).  Prefill is unchanged (pp512 d0 5521.30, pp8192 d0 6194.32, d16384
+4214.20/4809.50, d65536 2648.11/2918.06 vs Vulkan 5838.31/6062.17, 4002.68/4458.49,
+2403.72/2507.41).  WP2's dedicated `pp_attn_q512` op is 53.6-61.8 TF at kv16K-65K vs r697
+native ~19.5-21.7 TF and Vulkan ~50 TF; resources 57,856 B LDS / 256 VGPR / 0 B scratch.
 
-## State left by WP0 + WP1.1 + WP1.2 + WP2
+## State left by WP0 + WP1.1 + WP1.2 + WP2 + WP4 + WP5
 
 - **WP0 done:** model-shaped `test-backend-ops` cases, op baselines, kernel census/VGPR, calibrated
   base (`~/.cache/rdna-boosts/gates/fa-longkv/prefill-logit-gfx1201-gemma-4-26B_q4_0-it-kvq8_0-ch3-rocm-10.2.0-gfx120X.kld`).
@@ -52,6 +58,20 @@ Vulkan ~50 TF; resources 57,856 B LDS / 256 VGPR / 0 B scratch.
   env/option/block/TODO.  Op 53.6-61.8 TF; Gemma4 end-to-end ahead of Vulkan at all deep prefill
   points; FA head-512 13/13, head-256 GQA-6 105/105; width probe PASS maxdiff 0; greedy default ==
   fallback `586 chars sha=0330134e3821`; Qwen3.8-27B within noise; journal clean.
+- **WP4 done:** fusion/launch census (`results/wp4-census.md`): WP2 baseline decode kernel
+  sum 5,739.9 us/token (~582 launches/token); fusion diff vs Vulkan table isolated dead MoE
+  scale pass, MoE GEGLU→down quantize, down atomic/fence pass, lean slot underfill and dense
+  Q4_0 VDR.
+- **WP5 done (WIP commit `9c6625384`):** exact flattened MoE lean schedule, single-warp lean
+  weighted down fold (all experts in one warp), skip of dead `mul_mat_scale_id` when the MWR
+  fold applied the scale, GLU→Q8_1 for MUL_MAT_ID (MoE GEGLU→down), and dense RDNA4 Q4_0
+  VDR4 (family switch, KLD −0.000000 / 100.000 % at the ub4 point vs WP2 base, control ub2
+  0.003554 / 97.801 %).  Final decode kernel sum **5,512.8 us/token** (−227.1 us, −3.96 %);
+  Gemma4 decode **+4.6 % / +4.1 % / +3.7 %** vs WP2; greedy text identical WP2==WP5
+  (`761 chars sha=a0d3f5e2fdc5`); width probe PASS; `MUL_MAT` Q4_0 131/131, `MUL_MAT_ID` Q4_0
+  146/146; Qwen3.8-27B within noise; GPU journal clean.  Full record:
+  `results/wp5-decode-wins.md`.  Nothing in delivery `patches/`, `release.json`, blocks, TODO;
+  no new env/option/block/TODO.
 - **Policy decision approved (maintainer, 2026-12-30):** the family-switch point recorded at
   `~/.cache/rdna-boosts/gates/fa-longkv/…-familyswitch-kvq8_0-pROCBLAS-USE-HIPBLASLT-0-ch3-rocm-10.2.0-gfx120X.kld`
   (base PPL 2.1436 arm `GGML_CUDA_PP_ATTN=0`; control ub256 PPL 2.1458; candidate
