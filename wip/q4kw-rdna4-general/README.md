@@ -177,23 +177,26 @@ Path B prefill retains ~85 % of Path A's Q4_K prefill gain (Glimmer INT4 pp512 +
 
 ## What is still open
 
-1. **Path B prefill gap (~3-4 % relative to Path A on Q4_K, still +16-22 % vs stock).**  The original layout reads
-   are non-contiguous per lane across 16 strided rows; a shared-staged raw block load or a layout-neutral
-   coalescing pass could recover part of the gap, but was not needed for the direction decision.
-2. **Quant breadth (Item 2) — progress:** Q4_K/Q5_K/Q6_K done in this snapshot (Qwen3.8 UD-Q4_K_M/X_L now
-   +9-12 % prefill; Q6_K model +9.7 % pp512).  Remaining types on local models: Q8_0 (106/110 tensors on UD-M/XL),
-   IQ4_XS (117/70), IQ4_NL (7/6), IQ3_S (4/1), Q3_K (7/3), and Q4_0 on other packs.  The layout-preserving path
-   has no in-place size constraint for any of them.
-3. **Architecture breadth (gfx11):** the follower session measured the prefill-only design on gfx1100 and gfx1151
+1. **Path B prefill gap — deferred to `TODO` #511.**  The ~3-4 % gap is **only relative to the old repacked
+   Path A** (Glimmer INT4-Q4_K pp512 1772.61 vs 1827.90 t/s), not to stock: Path B remains +16-22 % prefill over
+   stock and is the selected design.  Maintainer decision 2026-12-29: not required for this campaign; track the
+   optional shared-staged/coalesced original-layout read optimization in `TODO` #511.
+2. **Quant breadth (Item 2 residual) — next focus: Q8_0, then IQ4_XS.**  Q4_K/Q5_K/Q6_K are done.  Remaining:
+   Q8_0 (106/110 tensors on Qwen3.8 UD-M/XL), IQ4_XS (117/70), then IQ4_NL (7/6), Q3_K (7/3), IQ3_S (4/1), and
+   Q4_0/Q5_0 on other packs.  Path B has no in-place size constraint for any of them.
+3. **Op-matrix / validation cleanup (after the next quants).**  Add a multiple-of-16 weighted Q4_K/Q5_K/Q6_K
+   `MUL_MAT` op-matrix fixture so `test-backend-ops` actually reaches Q4KW (current weighted cases do not; KLD,
+   text and width are the oracle until then).  Then close the remaining validation arms: `q8_0`/`bf16` KV,
+   server/multi-slot concurrency, and 2+ device tensor/layer splits on this box (or cross-arch from the follower).
+4. **Architecture breadth (gfx11):** the follower session measured the prefill-only design on gfx1100 and gfx1151
    (+14.7..16.5 % prefill, decode parity, KLD PASS); it will rebase its gfx11 prefill-only work onto this Path B
    header.  RDNA4 kernels remain gated `GGML_CUDA_CC_IS_RDNA4` until that rebase lands.
-4. **MoE / routed `MUL_MAT_ID`:** Qwen4 35B-A3B Q4_K_M/X_L stays flat; routed experts are not served by Q4KW.
-5. **Multi-device / cross-arch validation:** one RDNA4 GPU here; 2+ device tensor/layer arms and gfx1100/gfx1151
-   builds/coherence are measured only by the follower session, not here.
-6. **Promotion/credit/licensing:** MIT attribution (`third_party/ruuts/`, `CONTRIBUTORS.md`),
-   `ENVIRONMENT.md`/`DIAGNOSTIC.md` rows for `GGML_CUDA_Q4KW` / `_GLU` / `_MULTI`, the multiple-of-16 weighted
-   op-matrix case, and the maintainer's numeric-family / block-placement decision are still owed before anything
-   moves into `patches/`.
+5. **MoE / routed `MUL_MAT_ID`:** Qwen4 35B-A3B Q4_K_M/X_L stays flat; routed experts are not served by Q4KW.
+6. **Promotion/credit/licensing:** MIT attribution (`third_party/ruuts/`, `CONTRIBUTORS.md`), the extended
+   `NOTICE`/`third_party/ruuts/README.md` scope for Q4KW (same upstream `ruuts/muse-glimmer-1.5-r9700`, pinned
+   `2ed2860f10df725c62417565d2d5531d8effba7b`; existing directory covers block 0016 only), `ENVIRONMENT.md`/
+   `DIAGNOSTIC.md` rows for `GGML_CUDA_Q4KW` / `_GLU` / `_MULTI`, and the maintainer's numeric-family /
+   block-placement decision are owed before anything moves into `patches/`.
 
 ## Reproduce
 
