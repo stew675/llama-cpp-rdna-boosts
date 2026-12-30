@@ -1,6 +1,6 @@
 # wip/rdna4-few-row-wmma-fix — RDNA4 few-row WMMA MMQ returns wrong results on gfx1201
 
-Written by Claude (AI) on behalf of tmiland.  One `git am` file made on the applied
+Written by DeepSeek V4.1 Flash (AI) on behalf of tmiland.  One `git am` file made on the applied
 `v20-96585a55b-r692` tree (tip `e0e7ee1df`); it is a single commit.
 
 **Status: proposed fix, not validated on the delivery gates beyond the checks below.**  The edit lives in
