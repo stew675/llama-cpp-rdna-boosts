@@ -1,9 +1,11 @@
 # FA long-KV prefill — RDNA4 structural kernel/latency work (ACTIVE)
 
-**Status: ACTIVE — WP0 + WP1.1 done (2026-12-30); next session starts at WP1.2/WP1.3 (and WP2).**
+**Status: ACTIVE — WP0, WP1.1, WP1.2 and WP2 done (2026-12-30); next is WP4 (fusion/launch census for
+shallow/decode).**
 Opened 2026-12-29, parked, and re-activated 2026-12-30 with a fresh baseline on the r697 delivery
 (`v20-96585a55b-r697`) and vanilla Vulkan `96585a55b`.  Current WIP branch: `~/llama.cpp:fa-longkv-exp`
-commit `4635fe3fb` (WP0 harness + WP1.1).  Start with:
+commit `381bdf0b3` (WP0 harness + WP1.1 native q8_0 read + WP2 dedicated head-512/GQA-8 PP kernel).
+Start with:
 
 - [`DESIGN.md`](DESIGN.md) — baseline measurements, root-cause analysis, option matrix and chosen
   direction (including the exact native q8_0 prefill-read win and the "Vulkan is not winning by
@@ -11,8 +13,11 @@ commit `4635fe3fb` (WP0 harness + WP1.1).  Start with:
 - [`IMPLEMENTATION-PLAN.md`](IMPLEMENTATION-PLAN.md) — ordered work packages WP0-WP6, files,
   experiments, validation matrix and stop/ask conditions.
 - [`results/2026-12-30-wp0-wp1.1-session.md`](results/2026-12-30-wp0-wp1.1-session.md) — session
-  record: WP0 op baselines/census/KLD base + WP1.1 native q8_0 read policy (Gemma4 +6.8..8.5 % @
-  d16384, +12.3..13.7 % @ d65536, exact 0.000000/100 %, Qwen3.8 head-256 unchanged).
+  record: WP0 op baselines/census/KLD base + WP1.1 native q8_0 read policy.
+- [`results/2026-12-30-wp1.2-wp2-session.md`](results/2026-12-30-wp1.2-wp2-session.md) — session
+  record: WP1.2 generic-row config experiments (`wp1.2-head512-config-rows.md`) + WP2 dedicated
+  head-512/GQA-8 PP kernel (`wp2-pp-attn-head512.md`: Gemma4 deep prefill now ahead of Vulkan,
+  pp8192 @ d65536 +16.8 %; family-switch KLD 0.007057/98.110 % vs control 0.012379/97.198 %).
 - [`HANDOVER.md`](HANDOVER.md) — next-session prompt.
 
 This campaign is a separate, engine-level follow-up to the archived

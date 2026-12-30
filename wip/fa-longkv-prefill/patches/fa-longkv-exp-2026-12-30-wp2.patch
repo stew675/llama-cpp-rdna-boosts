@@ -1,0 +1,711 @@
+diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
+index 5a64e0571..763056ade 100644
+--- a/ggml/src/ggml-cuda/fattn-common.cuh
++++ b/ggml/src/ggml-cuda/fattn-common.cuh
+@@ -1584,6 +1584,19 @@ void launch_fattn_mask_to_KV_max(const ggml_cuda_kernel_launch_params & params,
+ template <int DV>
+ void launch_fattn_combine_results(const ggml_cuda_kernel_launch_params & params, const float * parts, const float2 * meta, float * dst, int parallel_blocks, block_q8_1 * q8, float * had_dst);
+ 
++// wip/fa-longkv-prefill WP1.1: whether a prefill launch stages the quantized K/V cache into the
++// whole-prefix F16 arena (and therefore reads F16 tiles) or reads the raw cache natively in the
++// kernel.  RDNA3_5 reads natively at every depth (measured there; see the note below).  RDNA4 and
++// RDNA3_0 stage for small heads, where one whole-prefix conversion amortises over many query
++// blocks; on RDNA4 a head above 256 (the Gemma4 global head-512 layers) instead reads the q8_0
++// cache natively: the per-tile dequant beats the whole-prefix F16 copy at every measured depth
++// (Gemma4 pp512/2048/8192: +6.8..8.5 % at d16384 and +12.3..13.7 % at d65536; KLD 0.000000,
++// 100.000 % same-top-p, bit-identical).  Both launch_fattn and the stage-eligibility predicate
++// ask this one helper so the staging arena and the read path cannot disagree.
++static inline bool ggml_cuda_fa_prefill_stages(const int cc, const int64_t head_dim) {
++    return !GGML_CUDA_CC_IS_RDNA3_5(cc) && !(GGML_CUDA_CC_IS_RDNA4(cc) && head_dim > 256);
++}
++
+ template <int DV, int ncols1, int ncols2, typename T_K_stride, typename T_V_stride, bool force_split = false>
+ void launch_fattn(
+     ggml_backend_cuda_context & ctx, ggml_tensor * dst, fattn_kernel_t fattn_kernel,
+@@ -1705,7 +1718,7 @@ void launch_fattn(
+     // 1087 vs 1073).  RDNA3_5 (Strix Halo, unified LPDDR5) is the other way round at every depth, the
+     // gap growing with it (gfx1151 9B q8_0 pp16k 1405 vs 1410, pp20k 1359 vs 1369, pp32k 1253 vs
+     // 1266, pp65k 1043 vs 1059), so it keeps the native read at prefill too.
+-    const bool prefill_stages = !GGML_CUDA_CC_IS_RDNA3_5(cc);
++    const bool prefill_stages = ggml_cuda_fa_prefill_stages(cc, Q->ne[0]);
+     // WIP NemoChonk prefill campaign (STEP 1B): the per-token kv_rows form has Q->ne[1] == 1 but
+     // Q->ne[3] == n_tokens streams, so it is a prefill, not the decode/verify band: stage K/V once
+     // instead of dequantizing the raw cache inside every token block.
+diff --git a/ggml/src/ggml-cuda/fattn-prefill-rdna4.cu b/ggml/src/ggml-cuda/fattn-prefill-rdna4.cu
+index bebe6a6aa..d257a198e 100644
+--- a/ggml/src/ggml-cuda/fattn-prefill-rdna4.cu
++++ b/ggml/src/ggml-cuda/fattn-prefill-rdna4.cu
+@@ -1,6 +1,10 @@
+-// Prefill attention for head size 256, GQA 6, on RDNA4 WMMA (gfx1201), over q8_0 K and q8_0 or q4_0 V.
++// Prefill attention on RDNA4 WMMA (gfx1201), over q8_0 K and q8_0 or q4_0 V:
++//   * head size 256, GQA 6 (Qwen3.5/3.8 27B dense): Q and the f16 O accumulator both in registers;
++//   * head size 512, GQA 8 (Gemma4 global layers): two warps per row group split D in half, each
++//     holding its half of Q and O in registers and exchanging the f32 partial scores through LDS
++//     (see pp_attn_q512 at the bottom of this file).
+ //
+-// The design packs the GQA heads and transposes the score product:
++// The 256-dim design packs the GQA heads and transposes the score product:
+ //   * Rows are (query token, head) pairs of one KV head, 16 per wave: a block of PP_NW waves covers 16 * PP_NW rows,
+ //     PP_NW * 16 / 6 query tokens, and each K/V tile staged in LDS serves all of them (a kernel that packs two heads
+ //     per tile stages each tile three times per KV head).
+@@ -49,6 +53,27 @@ static constexpr int PP_PF   = 4;                // fragments read ahead of thei
+ 
+ static_assert(PP_ROWS % PP_GQA == 0, "a block covers whole query tokens");
+ 
++// WIP wip/fa-longkv-prefill WP2: head-512 / GQA-8 kernel geometry (see pp_attn_q512).
++static constexpr int PP2_D     = 512;
++static constexpr int PP2_GQA   = 8;
++static constexpr int PP2_GROUPS = 4;              // 5 row groups x 2 D-half warps = 10 warps
++static constexpr int PP2_NW    = PP2_GROUPS * 2;  // warps per block
++static constexpr int PP2_ROWS  = PP2_GROUPS * 16;
++static constexpr int PP2_BQ    = PP2_ROWS / PP2_GQA; // 10 query tokens per block
++static constexpr int PP2_TILE  = 32;
++static constexpr int PP2_DH    = PP2_D / 2;       // 256 dims per warp
++static constexpr int PP2_KSTR  = PP2_D + 8;
++static constexpr int PP2_VSTR  = PP2_TILE + 8;
++static constexpr int PP2_PF    = 4;
++static constexpr int PP2_NT    = PP2_NW * 32;
++static constexpr int PP2_KP    = (PP2_TILE * (PP2_D / 8) + PP2_NT - 1) / PP2_NT;
++static constexpr int PP2_VP    = ((PP2_TILE / 2) * (PP2_D / 8) + PP2_NT - 1) / PP2_NT;
++static constexpr int PP2_MP    = (PP2_BQ * PP2_TILE + PP2_NT - 1) / PP2_NT;
++static constexpr int PP2_K3    = (PP2_TILE * (PP2_D / 8)) % PP2_NT;
++static_assert(PP2_ROWS % PP2_GQA == 0, "a block covers whole query tokens");
++static_assert(PP2_D * PP2_VSTR * 2 + PP2_BQ * PP2_TILE * 2 +
++              PP2_GROUPS * 2 * PP2_TILE * 16 * 4 <= 65536, "head-512 PP kernel exceeds 64 KiB LDS");
++
+ #if PP_RDNA4
+ typedef _Float16 pp_half2  __attribute__((ext_vector_type(2)));
+ typedef _Float16 pp_half8  __attribute__((ext_vector_type(8)));
+@@ -420,6 +445,364 @@ static __global__ void pp_attn_q(
+ #endif // PP_RDNA4
+ }
+ 
++// ---------------------------------------------------------------------------------------------
++// WIP wip/fa-longkv-prefill WP2: head 512 / GQA 8 prefill (Gemma4 global layers).
++//
++// The 64 KiB per-block LDS cap rules out keeping Q in LDS at useful token blocking (Q alone for
++// 8 tokens x 8 heads x 512 x 2 B is 64 KiB, and the K/V tile needs more), so two warps per row group
++// split D in half: each warp keeps its half of Q and its half of the f16 O accumulator in registers
++// (64 + 64 VGPR, no spills), computes a partial QK score, exchanges it with its partner through LDS
++// in f32, and then computes its half of PV.  No extra FLOPs.  K is staged first, QK computes for the
++// whole 32-key tile, then V overwrites the same LDS buffer for PV.  K/V are read directly from the
++// q8_0 (K) / q8_0 or q4_0 (V) cache; the next tile's raw quants are prefetched during the PV half.
++#if PP_RDNA4
++struct pp2_raw {
++    uint2 kq[PP2_KP];
++    uint2 vq[PP2_VP][2];
++};
++
++static __device__ __forceinline__ int pp2_vi(const int tid, const int j) {
++    return (tid + PP2_NT - PP2_K3) % PP2_NT + j * PP2_NT;
++}
++
++static __device__ __forceinline__ void pp2_load_k(pp2_raw & r, const int tid, const int kv0, const int n_kv,
++        const char * Kh, const int64_t k_nb1) {
++#pragma unroll
++    for (int j = 0; j < PP2_KP; ++j) {
++        const int i = tid + j * PP2_NT;
++        const int key = i / (PP2_D / 8), p = i % (PP2_D / 8);
++        const int k = kv0 + key;
++        r.kq[j] = make_uint2(0, 0);
++        if (i < PP2_TILE * (PP2_D / 8) && k < n_kv) {
++            r.kq[j] = ppq_ld8(Kh + (int64_t) kv0 * k_nb1 + (key * (int) k_nb1 + 34 * (p / 4) + 2 + 8 * (p % 4)));
++        }
++    }
++}
++
++template <bool v_q8>
++static __device__ __forceinline__ void pp2_load_v(pp2_raw & r, const int tid, const int kv0, const int n_kv,
++        const char * Vh, const int64_t v_nb1) {
++#pragma unroll
++    for (int j = 0; j < PP2_VP; ++j) {
++        const int i = pp2_vi(tid, j);
++        const int kp = i % (PP2_TILE / 2), g = i / (PP2_TILE / 2);
++#pragma unroll
++        for (int e = 0; e < 2; ++e) {
++            const int k = kv0 + 2 * kp + e;
++            r.vq[j][e] = make_uint2(0, 0);
++            if (i < (PP2_TILE / 2) * (PP2_D / 8) && k < n_kv) {
++                r.vq[j][e] = ppq_ld8(Vh + (int64_t) kv0 * v_nb1 + ((2 * kp + e) * (int) v_nb1 + ppq_v_quants<v_q8>(g)));
++            }
++        }
++    }
++}
++
++template <bool v_q8>
++static __device__ __forceinline__ void pp2_store_k_mask(const pp2_raw & r, const int tid, const int kv0,
++        const int n_kv, const int n_q, const int q0, const char * Kh, const int64_t k_nb1,
++        const char * mask, const int64_t mask_nb1, const int * cell_pos, const int * tok_lo, const int * tok_hi,
++        _Float16 * sK, _Float16 * sM) {
++    const char * Kt = Kh + (int64_t) kv0 * k_nb1;
++    const int kl = n_kv - 1 - kv0;
++
++    uint16_t kd[PP2_KP], md[PP2_MP];
++#pragma unroll
++    for (int j = 0; j < PP2_KP; ++j) {
++        const int i = min(tid + j * PP2_NT, PP2_TILE * (PP2_D / 8) - 1);
++        const int key = min(i / (PP2_D / 8), kl), p = i % (PP2_D / 8);
++        kd[j] = *(const ppq_u16_a2 *) (Kt + (key * (int) k_nb1 + 34 * (p / 4)));
++    }
++    if (cell_pos) {
++#pragma unroll
++        for (int j = 0; j < PP2_MP; ++j) {
++            const int i = min(tid + j * PP2_NT, PP2_BQ * PP2_TILE - 1);
++            const int t = min(q0 + i / PP2_TILE, n_q - 1), k = kv0 + min(i % PP2_TILE, kl);
++            const int p = cell_pos[k];
++            md[j] = p >= tok_lo[t] && p <= tok_hi[t] ? 0 : 0xFC00;
++        }
++    } else if (mask) {
++#pragma unroll
++        for (int j = 0; j < PP2_MP; ++j) {
++            const int i = min(tid + j * PP2_NT, PP2_BQ * PP2_TILE - 1);
++            const int t = min(q0 + i / PP2_TILE, n_q - 1), k = kv0 + min(i % PP2_TILE, kl);
++            md[j] = ((const uint16_t *) (mask + (int64_t) t * mask_nb1))[k];
++        }
++    }
++#pragma unroll
++    for (int j = 0; j < PP2_KP; ++j) {
++        const int i = tid + j * PP2_NT;
++        if (i < PP2_TILE * (PP2_D / 8)) {
++            const int key = i / (PP2_D / 8), p = i % (PP2_D / 8);
++            uint32_t k4[4];
++            ppq_q8(r.kq[j], key <= kl ? kd[j] : 0, k4);
++            *(uint4 *) (sK + key * PP2_KSTR + 8 * p) = make_uint4(k4[0], k4[1], k4[2], k4[3]);
++        }
++    }
++#pragma unroll
++    for (int j = 0; j < PP2_MP; ++j) {
++        const int i = tid + j * PP2_NT;
++        if (i < PP2_BQ * PP2_TILE) {
++            const int t = i / PP2_TILE, key = i % PP2_TILE;
++            uint16_t m = 0;
++            if (key > kl) {
++                m = 0xFC00;
++            } else if ((cell_pos || mask) && q0 + t < n_q) {
++                m = md[j];
++            }
++            ((uint16_t *) sM)[i] = m;
++        }
++    }
++}
++
++template <bool v_q8>
++static __device__ __forceinline__ void pp2_store_v(const pp2_raw & r, const int tid, const int kv0,
++        const int n_kv, const char * Vh, const int64_t v_nb1, _Float16 * sV) {
++    const char * Vt = Vh + (int64_t) kv0 * v_nb1;
++    const int kl = n_kv - 1 - kv0;
++    uint16_t vd[PP2_VP][2];
++#pragma unroll
++    for (int j = 0; j < PP2_VP; ++j) {
++        const int i = min(pp2_vi(tid, j), (PP2_TILE / 2) * (PP2_D / 8) - 1);
++        const int kp = i % (PP2_TILE / 2), g = i / (PP2_TILE / 2);
++#pragma unroll
++        for (int e = 0; e < 2; ++e) {
++            vd[j][e] = *(const ppq_u16_a2 *) (Vt + (min(2 * kp + e, kl) * (int) v_nb1 + ppq_v_scale<v_q8>(g)));
++        }
++    }
++#pragma unroll
++    for (int j = 0; j < PP2_VP; ++j) {
++        const int i = pp2_vi(tid, j);
++        if (i < (PP2_TILE / 2) * (PP2_D / 8)) {
++            const int kp = i % (PP2_TILE / 2), g = i / (PP2_TILE / 2);
++            uint32_t pk[2][4];
++#pragma unroll
++            for (int e = 0; e < 2; ++e) {
++                const uint16_t d = 2 * kp + e <= kl ? vd[j][e] : 0;
++                if constexpr (v_q8) {
++                    ppq_q8(r.vq[j][e], d, pk[e]);
++                } else {
++                    const int      shift = g % 4 >= 2 ? 4 : 0;
++                    const pp_half2 d2    = __builtin_bit_cast(pp_half2, (uint32_t) d * 0x10001u);
++                    const pp_half2 off   = {(_Float16) 1032.0f, (_Float16) 1032.0f};
++                    const uint32_t w0 = r.vq[j][e].x >> shift, w1 = r.vq[j][e].y >> shift;
++                    pk[e][0] = __builtin_bit_cast(uint32_t, (ppq_h2(w0, 0x0c010c00u, 0x000F000Fu) - off) * d2);
++                    pk[e][1] = __builtin_bit_cast(uint32_t, (ppq_h2(w0, 0x0c030c02u, 0x000F000Fu) - off) * d2);
++                    pk[e][2] = __builtin_bit_cast(uint32_t, (ppq_h2(w1, 0x0c010c00u, 0x000F000Fu) - off) * d2);
++                    pk[e][3] = __builtin_bit_cast(uint32_t, (ppq_h2(w1, 0x0c030c02u, 0x000F000Fu) - off) * d2);
++                }
++            }
++#pragma unroll
++            for (int x = 0; x < 4; ++x) {
++                *(uint32_t *) (sV + (8 * g + 2 * x    ) * PP2_VSTR + 2 * kp) = __builtin_amdgcn_perm(pk[1][x], pk[0][x], 0x05040100u);
++                *(uint32_t *) (sV + (8 * g + 2 * x + 1) * PP2_VSTR + 2 * kp) = __builtin_amdgcn_perm(pk[1][x], pk[0][x], 0x07060302u);
++            }
++        }
++    }
++}
++
++#endif // PP_RDNA4 (head-512 helpers)
++
++template <bool v_q8>
++__launch_bounds__(PP2_NW * 32, 4)
++static __global__ void pp_attn_q512(
++        const char * __restrict__ Q, const int64_t q_nb1, const int64_t q_nb2,
++        const char * __restrict__ K, const int64_t k_nb1, const int64_t k_nb2,
++        const char * __restrict__ V, const int64_t v_nb1, const int64_t v_nb2,
++        const char * __restrict__ mask, const int64_t mask_nb1,
++        const int * __restrict__ cell_pos, const int * __restrict__ tok_lo, const int * __restrict__ tok_hi,
++        float * __restrict__ dst, float * __restrict__ lse, const bool first,
++        const int n_q, const int n_kv, const int n_heads, const float scale) {
++#if PP_RDNA4
++    // sKV holds K briefly, then V overwrites it; sS is the two-warp f32 partial-score exchange.
++    __shared__ __align__(16) _Float16 sKV[PP2_D * PP2_VSTR];
++    __shared__ __align__(16) _Float16 sM[PP2_BQ * PP2_TILE];
++    __shared__ __align__(16) float    sS[PP2_GROUPS][2][PP2_TILE * 16];
++    _Float16 * const sK = sKV;
++    _Float16 * const sV = sKV;
++
++    const int tid   = threadIdx.x;
++    const int lane  = tid % 32;
++    const int warp  = tid / 32;
++    const int group = warp / 2;
++    const int dhalf = warp % 2;
++    const int dstart = dhalf * PP2_DH;
++    const int c     = lane % 16;
++    const int h     = lane / 16;
++    const int kvh   = blockIdx.y;
++    const int q0    = blockIdx.x * PP2_BQ;
++
++    const int  row   = group * 16 + c;
++    const int  qi    = row / PP2_GQA;
++    const int  qtok  = q0 + qi;
++    const int  qhead = kvh * PP2_GQA + row % PP2_GQA;
++    const bool live  = qtok < n_q;
++
++    const char * Kh = K + (int64_t) kvh * k_nb2;
++    const char * Vh = V + (int64_t) kvh * v_nb2;
++
++    // Q fragments for this warp's half of D, in base-2 logit units.
++    pp_half8 qf[PP2_DH / 16];
++    {
++        const float mul = scale * 1.4426950408889634f;
++        const float * q = (const float *) (Q + (int64_t) (live ? qtok : 0) * q_nb1 + (int64_t) qhead * q_nb2);
++#pragma unroll
++        for (int ks = 0; ks < PP2_DH / 16; ++ks) {
++            const int off = dstart + 16 * ks + 8 * h;
++            const float4 lo = live ? *(const float4 *) (q + off)     : make_float4(0, 0, 0, 0);
++            const float4 hi = live ? *(const float4 *) (q + off + 4) : make_float4(0, 0, 0, 0);
++            qf[ks] = pp_half8{(_Float16) (lo.x * mul), (_Float16) (lo.y * mul), (_Float16) (lo.z * mul), (_Float16) (lo.w * mul),
++                              (_Float16) (hi.x * mul), (_Float16) (hi.y * mul), (_Float16) (hi.z * mul), (_Float16) (hi.w * mul)};
++        }
++    }
++
++    pp_half8 acc[PP2_DH / 16];
++#pragma unroll
++    for (int dt = 0; dt < PP2_DH / 16; ++dt) {
++        acc[dt] = pp_half8{0, 0, 0, 0, 0, 0, 0, 0};
++    }
++    float m_run = -INFINITY;
++    float l_run = 0.0f;
++
++    for (int kv0 = 0; kv0 < n_kv; kv0 += PP2_TILE) {
++        {
++            pp2_raw raw;
++            pp2_load_k(raw, tid, kv0, n_kv, Kh, k_nb1);
++            pp2_store_k_mask<v_q8>(raw, tid, kv0, n_kv, n_q, q0, Kh, k_nb1, mask, mask_nb1,
++                cell_pos, tok_lo, tok_hi, sK, sM);
++        }
++        pp_lds_barrier();
++
++        // QK partial for both 16-key sub-tiles, written to this warp's exchange slot.
++#pragma unroll
++        for (int mt = 0; mt < PP2_TILE / 16; ++mt) {
++            pp_float8 s = {0, 0, 0, 0, 0, 0, 0, 0};
++            const _Float16 * kr = sK + (mt * 16 + c) * PP2_KSTR + dstart + 8 * h;
++#pragma unroll
++            for (int g = 0; g < PP2_DH / 16; g += PP2_PF) {
++                pp_half8 kf[PP2_PF];
++#pragma unroll
++                for (int j = 0; j < PP2_PF; ++j) {
++                    kf[j] = *(const pp_half8 *) (kr + 16 * (g + j));
++                }
++                __builtin_amdgcn_sched_barrier(0);
++#pragma unroll
++                for (int j = 0; j < PP2_PF; ++j) {
++                    s = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(kf[j], qf[g + j], s);
++                }
++            }
++#pragma unroll
++            for (int e = 0; e < 8; ++e) {
++                const int idx = (mt * 16 + 8 * h + e) * 16 + c;
++                sS[group][dhalf][idx] = s[e];
++            }
++        }
++        pp_lds_barrier();
++
++        // V overwrites sKV now.
++        {
++            pp2_raw raw;
++            pp2_load_v<v_q8>(raw, tid, kv0, n_kv, Vh, v_nb1);
++            pp2_store_v<v_q8>(raw, tid, kv0, n_kv, Vh, v_nb1, sV);
++        }
++        pp_lds_barrier();
++
++        // One online-softmax rescale per 32-key tile (matches the generic row's nbatch_fa=32):
++        // find the tile maximum over both 16-key sub-tiles first, then form P and run PV.
++        float m_new = m_run;
++#pragma unroll
++        for (int mt = 0; mt < PP2_TILE / 16; ++mt) {
++            const _Float16 * mr = sM + qi * PP2_TILE + mt * 16 + 8 * h;
++            float mx = -INFINITY;
++#pragma unroll
++            for (int e = 0; e < 8; ++e) {
++                const int idx = (mt * 16 + 8 * h + e) * 16 + c;
++                const float sv = sS[group][0][idx] + sS[group][1][idx] + 1.4426950408889634f * (float) mr[e];
++                mx = fmaxf(mx, sv);
++            }
++            mx = fmaxf(mx, __shfl_xor(mx, 16, 32));
++            m_new = fmaxf(m_new, mx);
++        }
++        if (__any(m_new > m_run)) {
++            const float alpha = m_new == -INFINITY ? 1.0f : __builtin_amdgcn_exp2f(m_run - m_new);
++            const _Float16 a16 = (_Float16) alpha;
++#pragma unroll
++            for (int dt = 0; dt < PP2_DH / 16; ++dt) {
++                acc[dt] *= a16;
++            }
++            l_run *= alpha;
++            m_run  = m_new;
++        }
++#pragma unroll
++        for (int mt = 0; mt < PP2_TILE / 16; ++mt) {
++            const _Float16 * mr = sM + qi * PP2_TILE + mt * 16 + 8 * h;
++            pp_half8 p16;
++#pragma unroll
++            for (int e = 0; e < 8; ++e) {
++                const int idx = (mt * 16 + 8 * h + e) * 16 + c;
++                const float sv = sS[group][0][idx] + sS[group][1][idx] + 1.4426950408889634f * (float) mr[e];
++                const float p = sv == -INFINITY ? 0.0f : __builtin_amdgcn_exp2f(sv - m_run);
++                l_run += p;
++                p16[e] = (_Float16) p;
++            }
++
++            const _Float16 * vr = sV + (dstart + c) * PP2_VSTR + mt * 16 + 8 * h;
++#pragma unroll
++            for (int g = 0; g < PP2_DH / 16; g += PP2_PF) {
++                pp_half8 vf[PP2_PF];
++#pragma unroll
++                for (int j = 0; j < PP2_PF; ++j) {
++                    vf[j] = *(const pp_half8 *) (vr + 16 * (g + j) * PP2_VSTR);
++                }
++                __builtin_amdgcn_sched_barrier(0);
++#pragma unroll
++                for (int j = 0; j < PP2_PF; ++j) {
++                    acc[g + j] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32_gfx12(vf[j], p16, acc[g + j]);
++                }
++            }
++        }
++        pp_lds_barrier();
++    }
++
++    const float l  = l_run + __shfl_xor(l_run, 16, 32);
++    const float Lp = l > 0.0f ? m_run + log2f(l) : -INFINITY;
++    float * o    = dst + ((int64_t) qtok * n_heads + qhead) * PP2_D + dstart + 8 * h;
++    float * lrow = lse + (int64_t) qtok * n_heads + qhead;
++    const float L  = first ? -INFINITY : (live ? *lrow : -INFINITY);
++    // Both D-half warps of a row read the previous part's lse before either writes it.
++    pp_lds_barrier();
++    if (!live) {
++        return;
++    }
++    if (!first && Lp == -INFINITY) {
++        return;
++    }
++    const float M  = fmaxf(L, Lp);
++    const float wa = L == -INFINITY ? 0.0f : __builtin_amdgcn_exp2f(L - M);
++    const float wb = Lp == -INFINITY ? 0.0f : __builtin_amdgcn_exp2f(Lp - M);
++    const float ca = wa > 0.0f ? wa / (wa + wb) : 0.0f;
++    const float cb = wb > 0.0f ? wb / (wa + wb) / l : 0.0f;
++#pragma unroll
++    for (int dt = 0; dt < PP2_DH / 16; ++dt) {
++        float4 a = make_float4(0, 0, 0, 0), b = make_float4(0, 0, 0, 0);
++        if (wa > 0.0f) {
++            a = *(const float4 *) (o + 16 * dt);
++            b = *(const float4 *) (o + 16 * dt + 4);
++        }
++        *(float4 *) (o + 16 * dt)     = make_float4(ca * a.x + cb * (float) acc[dt][0], ca * a.y + cb * (float) acc[dt][1],
++                                                    ca * a.z + cb * (float) acc[dt][2], ca * a.w + cb * (float) acc[dt][3]);
++        *(float4 *) (o + 16 * dt + 4) = make_float4(ca * b.x + cb * (float) acc[dt][4], ca * b.y + cb * (float) acc[dt][5],
++                                                    ca * b.z + cb * (float) acc[dt][6], ca * b.w + cb * (float) acc[dt][7]);
++    }
++    if (dhalf == 0 && h == 0) {
++        *lrow = M == -INFINITY ? -INFINITY : M + log2f(wa + wb);
++    }
++#else
++    GGML_UNUSED_VARS(Q, q_nb1, q_nb2, K, k_nb1, k_nb2, V, v_nb1, v_nb2, mask, mask_nb1, cell_pos, tok_lo, tok_hi,
++        dst, lse, first, n_q, n_kv, n_heads, scale);
++    NO_DEVICE_CODE;
++#endif // PP_RDNA4
++}
++
+ static bool pp_env_flag(const char * name, const bool def) {
+     const char * env = getenv(name);
+     return env == nullptr ? def : atoi(env) != 0;
+@@ -472,14 +855,17 @@ bool ggml_cuda_flash_attn_ext_prefill_rdna4_applies(const int device, const ggml
+         dst->type != GGML_TYPE_F32) {
+         return false;
+     }
+-    if (Q->ne[0] != PP_D || K->ne[0] != PP_D || V->ne[0] != PP_D || K->ne[2] == 0 || Q->ne[2] != PP_GQA * K->ne[2] ||
++    const int64_t head_dim = Q->ne[0];
++    const bool shape_256 = head_dim == PP_D  && K->ne[0] == PP_D  && V->ne[0] == PP_D  && K->ne[2] != 0 && Q->ne[2] == PP_GQA  * K->ne[2];
++    const bool shape_512 = head_dim == PP2_D && K->ne[0] == PP2_D && V->ne[0] == PP2_D && K->ne[2] != 0 && Q->ne[2] == PP2_GQA * K->ne[2];
++    if ((!shape_256 && !shape_512) ||
+         V->ne[2] != K->ne[2] || V->ne[1] != K->ne[1] || Q->ne[3] != 1 || K->ne[3] != 1 || V->ne[3] != 1) {
+         return false;
+     }
+     if (Q->ne[1] < min_q || K->ne[1] > INT32_MAX / 2 || Q->ne[1] > INT32_MAX / 2) {
+         return false;
+     }
+-    if (!ggml_is_contiguous(dst) || dst->ne[0] != PP_D || dst->ne[1] != Q->ne[2] || dst->ne[2] != Q->ne[1]) {
++    if (!ggml_is_contiguous(dst) || dst->ne[0] != head_dim || dst->ne[1] != Q->ne[2] || dst->ne[2] != Q->ne[1]) {
+         return false;
+     }
+     // float4 loads of Q; 2-byte loads of the q8_0 / q4_0 rows
+@@ -519,7 +905,10 @@ void ggml_cuda_flash_attn_ext_prefill_rdna4(ggml_backend_cuda_context & ctx, ggm
+     const int * lo = cell_pos ? (const int *) dst->src[GGML_FA_EXT_SRC_KQ_DERIVED_TOK_LO]->data : nullptr;
+     const int * hi = cell_pos ? (const int *) dst->src[GGML_FA_EXT_SRC_KQ_DERIVED_TOK_HI]->data : nullptr;
+ 
+-    const dim3 grid((unsigned) ((n_q + PP_BQ - 1) / PP_BQ), (unsigned) K->ne[2], 1);
++    const bool shape_512 = Q->ne[0] == PP2_D;
++    const int  bq       = shape_512 ? PP2_BQ : PP_BQ;
++    const int  nwarps   = shape_512 ? PP2_NW : PP_NW;
++    const dim3 grid((unsigned) ((n_q + bq - 1) / bq), (unsigned) K->ne[2], 1);
+     cudaStream_t stream = ctx.stream();
+     ggml_cuda_pool_alloc<float> lse(ctx.pool(), (size_t) n_q * Q->ne[2]);
+     for (int k0 = 0; k0 < n_kv; k0 += part) {
+@@ -528,12 +917,22 @@ void ggml_cuda_flash_attn_ext_prefill_rdna4(ggml_backend_cuda_context & ctx, ggm
+         const char * Vp = (const char *) V->data + (int64_t) k0 * V->nb[1];
+         const char * mp = mask_data ? mask_data + (int64_t) k0 * sizeof(half) : nullptr;
+         const int  * cpp = cp ? cp + k0 : nullptr;
+-        if (V->type == GGML_TYPE_Q8_0) {
+-            pp_attn_q<true><<<grid, PP_NW * 32, 0, stream>>>(
++        if (shape_512) {
++            if (V->type == GGML_TYPE_Q8_0) {
++                pp_attn_q512<true><<<grid, nwarps * 32, 0, stream>>>(
++                    (const char *) Q->data, Q->nb[1], Q->nb[2], Kp, K->nb[1], K->nb[2], Vp, V->nb[1], V->nb[2],
++                    mp, mask_nb1, cpp, lo, hi, (float *) dst->data, lse.get(), k0 == 0, n_q, n, (int) Q->ne[2], scale);
++            } else {
++                pp_attn_q512<false><<<grid, nwarps * 32, 0, stream>>>(
++                    (const char *) Q->data, Q->nb[1], Q->nb[2], Kp, K->nb[1], K->nb[2], Vp, V->nb[1], V->nb[2],
++                    mp, mask_nb1, cpp, lo, hi, (float *) dst->data, lse.get(), k0 == 0, n_q, n, (int) Q->ne[2], scale);
++            }
++        } else if (V->type == GGML_TYPE_Q8_0) {
++            pp_attn_q<true><<<grid, nwarps * 32, 0, stream>>>(
+                 (const char *) Q->data, Q->nb[1], Q->nb[2], Kp, K->nb[1], K->nb[2], Vp, V->nb[1], V->nb[2],
+                 mp, mask_nb1, cpp, lo, hi, (float *) dst->data, lse.get(), k0 == 0, n_q, n, (int) Q->ne[2], scale);
+         } else {
+-            pp_attn_q<false><<<grid, PP_NW * 32, 0, stream>>>(
++            pp_attn_q<false><<<grid, nwarps * 32, 0, stream>>>(
+                 (const char *) Q->data, Q->nb[1], Q->nb[2], Kp, K->nb[1], K->nb[2], Vp, V->nb[1], V->nb[2],
+                 mp, mask_nb1, cpp, lo, hi, (float *) dst->data, lse.get(), k0 == 0, n_q, n, (int) Q->ne[2], scale);
+         }
+diff --git a/ggml/src/ggml-cuda/fattn-prefill-rdna4.cuh b/ggml/src/ggml-cuda/fattn-prefill-rdna4.cuh
+index 4e7c1b5b5..0285748d7 100644
+--- a/ggml/src/ggml-cuda/fattn-prefill-rdna4.cuh
++++ b/ggml/src/ggml-cuda/fattn-prefill-rdna4.cuh
+@@ -3,8 +3,9 @@
+ #include "common.cuh"
+ #include "common-context.cuh"
+ 
+-// Prefill flash attention for head size 256 with 6 query heads per KV head (Qwen3.5 / Qwen3.8 dense) on RDNA4 WMMA,
+-// over q8_0 K and q8_0 or q4_0 V read directly. See fattn-prefill-rdna4.cu. Default ON for RDNA4;
++// Prefill flash attention on RDNA4 WMMA over q8_0 K and q8_0 or q4_0 V read directly: head size 256
++// with GQA 6 (Qwen3.5 / Qwen3.8 dense) and head size 512 with GQA 8 (Gemma4 global layers, wip
++// WP2). See fattn-prefill-rdna4.cu. Default ON for RDNA4;
+ // GGML_CUDA_PP_ATTN=0 is the kill switch.
+ 
+ // true when ggml_cuda_flash_attn_ext_prefill_rdna4 takes this op
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index ae61a4793..a902a1b26 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -2159,7 +2159,7 @@ bool ggml_cuda_flash_attn_ext_stage_eligible(const ggml_tensor * dst) {
+     const int cc = ggml_cuda_info().devices[device].cc;
+     // The launcher's native-read band (same predicate as launch_fattn): only a decode/verify launch (or
+     // any width on RDNA3_5, which reads the raw cache at prefill too) can reach the stage.
+-    const bool prefill_stages = !GGML_CUDA_CC_IS_RDNA3_5(cc);
++    const bool prefill_stages = ggml_cuda_fa_prefill_stages(cc, Q->ne[0]);
+     const bool native_width = Q->ne[1] <= 8 || !prefill_stages;
+     if (!native_width) {
+         return false;
+diff --git a/tests/test-backend-ops/attention.cpp b/tests/test-backend-ops/attention.cpp
+index dc9eaa9aa..027698040 100644
+--- a/tests/test-backend-ops/attention.cpp
++++ b/tests/test-backend-ops/attention.cpp
+@@ -671,6 +671,95 @@ struct test_flash_attn_ext_mask_shared : public test_flash_attn_ext {
+     }
+ };
+ 
++// wip/fa-longkv-prefill WP0: fullmask control (packed all-zero mask, or derived all-visible).
++// A mask-less op is not supported by the AMD MMA dispatch for head 512, so the control needs a real
++// mask tensor/derived inputs; this subclasses the generic case so the model layout stays the same.
++struct test_flash_attn_ext_full : public test_flash_attn_ext {
++    using test_flash_attn_ext::test_flash_attn_ext;
++
++    std::string vars() override {
++        return test_flash_attn_ext::vars() + ",fullmask=1";
++    }
++
++    void initialize_tensors(ggml_context * ctx) override {
++        test_flash_attn_ext::initialize_tensors(ctx);
++        ggml_tensor * m = ggml_get_tensor(ctx, "m");
++        if (m != nullptr) {
++            std::vector<ggml_fp16_t> data(ggml_nelements(m), ggml_fp32_to_fp16(0.0f));
++            ggml_backend_tensor_set(m, data.data(), 0, data.size()*sizeof(ggml_fp16_t));
++        }
++        ggml_tensor * cp = ggml_get_tensor(ctx, "cell_pos");
++        if (cp != nullptr) {
++            std::vector<int32_t> data((size_t) cp->ne[0]);
++            for (int64_t j = 0; j < cp->ne[0]; ++j) {
++                data[j] = (int32_t) j;
++            }
++            ggml_backend_tensor_set(cp, data.data(), 0, data.size()*sizeof(int32_t));
++        }
++        for (const char * name : {"tok_lo", "tok_hi"}) {
++            ggml_tensor * t = ggml_get_tensor(ctx, name);
++            if (t == nullptr) {
++                continue;
++            }
++            const bool is_lo = strcmp(name, "tok_lo") == 0;
++            std::vector<int32_t> data((size_t) t->ne[0], is_lo ? 0 : (int32_t) (kv - 1));
++            ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
++        }
++    }
++};
++
++// wip/fa-longkv-prefill WP0: model-shaped causal mask (a prefill of nb new tokens at the end of a
++// kv-length cache: query q sees keys 0..kv-nb+q; or a decode of nb queries that see the whole cache).
++// Works for both the packed-mask and the derived-mask forms, so the op-level shape matches the model's
++// global-layer attention instead of the random/infinite-block mask the generic cases build.
++struct test_flash_attn_ext_causal : public test_flash_attn_ext {
++    using test_flash_attn_ext::test_flash_attn_ext;
++
++    std::string vars() override {
++        return test_flash_attn_ext::vars() + ",causal=1";
++    }
++
++    void initialize_tensors(ggml_context * ctx) override {
++        test_flash_attn_ext::initialize_tensors(ctx);
++        const int64_t base = kv - nb;
++        ggml_tensor * m = ggml_get_tensor(ctx, "m");
++        if (m != nullptr) {
++            std::vector<ggml_fp16_t> data(ggml_nelements(m), ggml_fp32_to_fp16(-INFINITY));
++            for (int64_t b = 0; b < m->ne[3]; ++b) {
++                for (int64_t h = 0; h < m->ne[2]; ++h) {
++                    for (int64_t q = 0; q < m->ne[1]; ++q) {
++                        const int64_t last = std::min<int64_t>(m->ne[0] - 1, base + q);
++                        for (int64_t k = 0; k <= last; ++k) {
++                            data[((b*m->ne[2] + h)*m->ne[1] + q)*m->ne[0] + k] = ggml_fp32_to_fp16(0.0f);
++                        }
++                    }
++                }
++            }
++            ggml_backend_tensor_set(m, data.data(), 0, data.size()*sizeof(ggml_fp16_t));
++        }
++        ggml_tensor * cp = ggml_get_tensor(ctx, "cell_pos");
++        if (cp != nullptr) {
++            std::vector<int32_t> data((size_t) cp->ne[0]);
++            for (int64_t j = 0; j < cp->ne[0]; ++j) {
++                data[j] = (int32_t) j;
++            }
++            ggml_backend_tensor_set(cp, data.data(), 0, data.size()*sizeof(int32_t));
++        }
++        for (const char * name : {"tok_lo", "tok_hi"}) {
++            ggml_tensor * t = ggml_get_tensor(ctx, name);
++            if (t == nullptr) {
++                continue;
++            }
++            const bool is_lo = strcmp(name, "tok_lo") == 0;
++            std::vector<int32_t> data((size_t) t->ne[0]);
++            for (int64_t q = 0; q < t->ne[0]; ++q) {
++                data[q] = is_lo ? 0 : (int32_t) std::min<int64_t>(kv - 1, base + q);
++            }
++            ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
++        }
++    }
++};
++
+ // GGML_OP_FLASH_ATTN_EXT with kv_rows: each q slice attends to its own list of K/V cache rows
+ struct test_flash_attn_ext_kv_rows : public test_case {
+     const int64_t hs;
+@@ -2018,6 +2107,18 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+         }
+     }
+ 
++    // wip/fa-longkv-prefill WP0/WP2: Gemma4 global-layer head-512 / GQA-8 / 2 KV heads / 16 Q heads
++    // prefill correctness over q8_0 KV: model-shaped causal packed and derived masks, partial query
++    // blocks, and a KV longer than one dedicated-preflight part (6144 keys).
++    for (int kv : { 8192, 16384 }) {
++        for (int nb : { 32, 77, 512 }) {
++            test_cases.emplace_back(new test_flash_attn_ext_causal(512, 512, 2, {8, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32,
++                                                                     GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false));
++            test_cases.emplace_back(new test_flash_attn_ext_causal(512, 512, 2, {8, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32,
++                                                                     GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false, false, 0, 0, 1, false, true));
++        }
++    }
++
+     // The same band shape with a packed-mask interior hole (GGML_CUDA_FA_BAND_SKIP, block 05): the
+     // band's round-robin KV split must skip only a 256-cell group that is -INF for every row of its
+     // tile, and a skipped iteration must leave the online-softmax accumulators and the P partials
+@@ -2999,6 +3100,33 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+                                                         GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+     }
+ 
++    // wip/fa-longkv-prefill WP0: Gemma4-26B-A4B model-shaped op performance cases.
++    // Global layers: head 512, 2 KV heads, 16 Q heads (GQA 8), q8_0 KV, causal packed and derived
++    // masks, fullmask control, prefill widths 512/2048 and decode widths 1/4.
++    for (int64_t kv : {16384, 65536}) {
++        for (int64_t nb : {512, 2048}) {
++            test_cases.emplace_back(new test_flash_attn_ext_full(512, 512, 2, {8, 1}, kv, nb, true, false, 0, 0,
++                                                                 GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false)); // fullmask control (packed all-zero)
++            test_cases.emplace_back(new test_flash_attn_ext_causal(512, 512, 2, {8, 1}, kv, nb, true, false, 0, 0,
++                                                                   GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false)); // packed causal
++            test_cases.emplace_back(new test_flash_attn_ext_causal(512, 512, 2, {8, 1}, kv, nb, true, false, 0, 0,
++                                                                   GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false, false, 0, 0, 1, false, true)); // derived causal
++        }
++        for (int64_t nb : {1, 4}) {
++            test_cases.emplace_back(new test_flash_attn_ext_causal(512, 512, 2, {8, 1}, kv, nb, true, false, 0, 0,
++                                                                   GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false)); // decode packed causal
++            test_cases.emplace_back(new test_flash_attn_ext_causal(512, 512, 2, {8, 1}, kv, nb, true, false, 0, 0,
++                                                                   GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false, false, 0, 0, 1, false, true)); // decode derived
++        }
++    }
++    // SWA layers: head 256, 8 KV heads, 16 Q heads (GQA 2), q8_0 KV, nb 512 at the window and a long cache.
++    for (int64_t kv : {1024, 16384}) {
++        test_cases.emplace_back(new test_flash_attn_ext_causal(256, 256, 8, {2, 1}, kv, 512, true, false, 0, 0,
++                                                               GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false)); // packed causal
++        test_cases.emplace_back(new test_flash_attn_ext_causal(256, 256, 8, {2, 1}, kv, 512, true, false, 0, 0,
++                                                               GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false, false, 0, 0, 1, false, true)); // derived causal
++    }
++
+     // Band-WMMA A/B: qwen35 (head 256, GQA 6, 4 KV heads) decode/verify widths across KV types.
+     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_IQ4_NL}) {
+         for (int nb : {1, 3, 5, 8}) {
+diff --git a/tests/test-backend-ops/gemm.cpp b/tests/test-backend-ops/gemm.cpp
+index 54efa1edc..bcfd37ba4 100644
+--- a/tests/test-backend-ops/gemm.cpp
++++ b/tests/test-backend-ops/gemm.cpp
+@@ -2528,6 +2528,23 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
+             test_cases.emplace_back(new test_mul_mat(ta, GGML_TYPE_F32, 10240, n,  5120, {1, 1}, {1, 1}));
+         }
+     }
++    // wip/fa-longkv-prefill WP0: Gemma4-26B-A4B model-shaped GEMM cases (Q4_0 weights, Q6_K lm_head).
++    // Routed MoE: 128 experts, 8 used; gate_up [2816 -> 1408] with broadcast input, down [704 -> 2816].
++    for (int64_t nt : {1, 8, 512}) {
++        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_0, GGML_TYPE_F32, 128, 8, true,  1408, nt, 2816));
++        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_0, GGML_TYPE_F32, 128, 8, false, 2816, nt,  704));
++    }
++    // Dense projections: 2816x2816, 8192x2816 (global q), 2048x2816 (SWA kv), 2112x2816 (shared FF up), 2816x2112 (shared FF down).
++    for (int64_t n : {1, 512}) {
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 2816, n, 2816, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 8192, n, 2816, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 2048, n, 2816, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 2112, n, 2816, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 2816, n, 2112, {1, 1}, {1, 1}));
++    }
++    // Q6_K lm_head at decode.
++    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 262144, 1, 2816, {1, 1}, {1, 1}));
++
+     // routed experts of a 2048-token ubatch of Qwen4-35B-A3B as the model runs them (the f16 routed-expert GEMM with GGML_CUDA_MOE_KQ_F16=1): gate / up 2048 -> 512
+     // with src1 broadcast to the experts, down 512 -> 2048 per slot
+     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 256, 8, true,   512, 2048, 2048));
