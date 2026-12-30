@@ -350,6 +350,54 @@ session-1 combined, full r692 diff `...nc-i4-all-fusions-rdna3.diff`):
 * Validation: `check-shlib-symbols.sh` 16/16 on both boxes, GPU kernel journals clean, Qwen4/NemoChonk text
   anchors identical across all switches.  Nothing folded/committed/pushed.
 
+### S7 — I8: Q4KW gfx11 prefill-only port (Glimmer dense Q4_K) + gfx1151 `MMQ_FEW_MULTI` (experimental, not folded)
+
+Session 3 (2026-12-29, r692 tree `e0e7ee1df`, experimental; full record
+[`results/r692-q4kw-gfx11-port.md`](results/r692-q4kw-gfx11-port.md); patches
+`../patches/2026-12-29-q4kw-gfx11-prefill-only.diff` and
+`../patches/2026-12-29-mmq-few-multi-gfx1151.diff`, sha256s in `patches/README.md`):
+
+* **Q4KW gfx11 prefill-only port** — the first gfx11 port kept the RDNA4 in-place repack + INT32-WMMA decode
+  (`../patches/2026-12-29-q4kw-gfx11-port.diff`, kept as instrument); it gave prefill +14.6..16.3 %
+  (gfx1100) / +7.0..7.8 % (gfx1151) but **tg128 -13.0 % (gfx1100) / -3.3 % (gfx1151)** because the repacked
+  layout forces the Q4KW decode path and its 16x16x16 WMMA wastes 15/16 of the token columns at T=1.  Decode
+  tuning on that base (skip invalid-token Y loads, contiguous gfx11 Q8 fragments, `token=2e+hi`, compile-time
+  NCOLS=1..8, NWARPS=8, warp quant, multi-entry q8 cache, shared-tile dot kernel) plateaued at 44.96 t/s
+  (-7.3 %; skipping quant launches 46.48, -4.1 %; shared-tile dot 41.75).  **Final design: no repack on
+  gfx11** — `prepare_graph` only records eligible dense Q4_K weights (`Q4KW: gfx11 prefill-only: 417 Q4_K
+  weight tensor(s) eligible (no repack) dev=0`), `T <= 32` goes to the untouched stock exact decode kernels
+  (bit-identical logits), and the FP16-WMMA prefill + fused SwiGLU read the original `block_q4_K` layout via
+  accessors (`<8,1,1,3>/<8,1,1,4>/<8,1,1,8>` regular, `<4,1,3>/<4,1,4>/<4,2,4>` SwiGLU).  `q4kw_rdna3_
+  prefill_weight` guards only the prefill-competing fusions (gate+up GLU pair calls Q4KW GLU; MMQ pair and
+  dense SwiGLU-mmq decline); decode/verify fusions are untouched.  RDNA4 repacked arm unchanged (not
+  re-measured; no RDNA4 box this session).
+  * Text identical off/on on both boxes: Glimmer `65 chars sha=ffae1bf513fd`; Qwen4 GSQ default (Q4KW off)
+    `01bd36d716b0` (opt-in Q4KW=1 with 12 eligible dense Q4_K weights flips the near-tie to
+    `705847fd24a5`).
+  * Prefill family-switch KLD (kv q8_0, ctx 2048, chunks 3, ub 2048): fingon **0.000396 / 99.022 %** (base
+    PPL 7.8167), halo **0.000391 / 98.794 %** (base PPL 7.8227) — PASS absolute limits.
+  * Decode-width family-switch KLD (`--ub 1`, ctx 512, chunks 4) is now **exact**: fingon **0.000001 /
+    100.000 %**, halo **-0.000001 / 100.000 %** (controls 0.000485/98.725 % and 0.000496/99.314 %); ub32
+    `0.000000/100.000 %`; ub48 `0.000444/99.020 %`, ub64 `0.000415/99.314 %` — all PASS.
+  * Qwen4 GSQ cross-family point (12 dense Q4_K weights): candidate `0.020691 / 94.412 %` vs same-kernel
+    control `0.024325 / 93.824 %` (base PPL 5.5220) — PASS under §46 control calibration, over absolute
+    limits; family switch stays opt-in default OFF.
+  * Timing (2 interleaved rounds, `-r 1`, `-p 512,2048,4096 -n 128`, q8_0 KV ub512): fingon gfx1100 pp512
+    **+14.7..+15.0 %**, pp2048 +15.3..15.6 %, pp4096 +15.5 %, **tg128 parity (-0.1..-0.2 %)**; halo gfx1151
+    pp512 **+16.4..+16.5 %**, pp2048 +15.3 %, pp4096 +15.4..15.5 %, **tg128 parity**.
+  * The op-matrix gap recorded for the first port still stands (`test-backend-ops MUL_MAT q4_K` weighted
+    cases have m not multiple of 16, so the path is not exercised).  Credit/licensing (`third_party/ruuts/`,
+    `CONTRIBUTORS.md`) is owed before promotion.  Q4KW stays **default OFF**, documented in `HIGH-SPEED.md`
+    as an opt-in lossy prefill option (maintainer instruction 2026-12-29).
+* **gfx1151 `MMQ_FEW_MULTI`** — one-line `RDNA3_0 || RDNA4` → `RDNA3 || RDNA4` admit in
+  `ggml_cuda_mul_mat_q_few_multi_supported`: halo W16 census now logs
+  `rdna-few-waves: mmq_few_multi type=q4_K n=2 ncols=16` (and `ncols=12`), text identical
+  (`ffae1bf513fd`), `test-backend-ops` 229/229, pp16 flat/noise (192-194 off vs 191 on).  `scripts/
+  gate-rdna-verify-step.sh` (gate 85) was updated to expect `mmq_few_multi` on gfx1151 as well; the gate
+  change is staged with this campaign patch and becomes effective when the one-line admit is folded.
+* Validation: `check-shlib-symbols.sh` 16/16 both boxes, GPU journals clean, both boxes restored to clean
+  r692 and rebuilt.  Nothing folded/committed/pushed; no block/env/TODO created.
+
 ## Backlog (full register in [`ITEMS.md`](ITEMS.md))
 
 | id | item | models | status |
@@ -362,7 +410,7 @@ session-1 combined, full r692 diff `...nc-i4-all-fusions-rdna3.diff`):
 | `I5` | NemoChonk sparse attention + indexer RDNA4 gates (direct sparse prefill, head-256 sparse WMMA, Q8_0 sparse tile decode, derived kq mask + dense-parts indexer, Q8 indexer WMMA) | NemoChonk + shared indexer paths | inventory done |
 | `I6` | MoE plumbing on gfx1100/gfx1151: routed-compact MMQ (`mmq.cuh:967`), 512-expert id helper (`mmid.cu:489`), 512-expert/BF16-router topk-moe verify (`topk-moe.cu:307`), router+shexp co-launch (`try-fuse.cu:6578`) | NemoChonk, Flash-Next, Qwen4 routed | open; Flash-Next BF16 router exposes a gfx1151 gap too |
 | `I7` | RDNA4 decode/prefill tuning rows → RDNA3 (FA band fetch-ahead/head-256 rows, `mmvf` band/`mul_mat_vec_f_vb`, `mmvq`/`mmq` J rows, `norm` narrow, GDN bf16/hilo, HC exact nw) | all | open; lower priority until I1-I5 measured |
-| `I8` | **Glimmer dense Q4_K**: port/adapt Q4KW (gfx12 WMMA -> gfx11 fragment layouts, pure-INT32 decode + FP16-WMMA prefill), plus gfx1151 `MMQ_FEW_MULTI` and any dense-Q4_K gaps | Glimmer Q4_K quants | open; this is the main Glimmer RDNA4 item |
+| `I8` | **Glimmer dense Q4_K**: port/adapt Q4KW (gfx12 WMMA -> gfx11 fragment layouts, pure-INT32 decode + FP16-WMMA prefill), plus gfx1151 `MMQ_FEW_MULTI` and any dense-Q4_K gaps | Glimmer Q4_K quants | **S7 (2026-12-29, experimental): Q4KW gfx11 prefill-only over original layout — text identical both boxes, prefill KLD 0.000396/0.000391 PASS, decode-width ub1 KLD exact 0.000001/-0.000001, gfx1100 pp +14.7..15.6 % / tg128 parity, gfx1151 pp +15.3..16.5 % / tg128 parity; opt-in default OFF documented in HIGH-SPEED.md, not folded; gfx1151 `MMQ_FEW_MULTI` admitted (census fires, exact, pp16 flat) and gate 85 updated. Residual: decode-parity done for gfx11 (RDNA4 repacked decode still its own follow-up), credit/licensing (ruuts), Q4KW breadth (Q5_K/Q6_K/Q8_0/IQ4_NL/MoE), multiple-of-16 weighted op case** |
 | `I9` | **Flash-Next specifics**: Q2_0/IQ routed coverage, BF16 router + 512-expert MoE plumbing, BF16 HC/PLE paths, QSA3 GQA-12 (covered by `I1`), q8_0 indexer keys | Flash-Next | open; overlaps I1/I2/I3/I4/I6 |
 
 ## Reproduce

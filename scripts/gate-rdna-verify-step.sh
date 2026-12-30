@@ -15,10 +15,10 @@
 #   per-switch controls are the non-vacuity oracle; the op matrix, width probe and greedy text are exactness.
 #
 # WHAT IT CHECKS
-#   census W16       default -lv 4 logs `rdna-few-waves: mmq_few_wmma ...`; on gfx1100 and gfx1201 also
-#                    `rdna-few-waves: mmq_few_multi type=... n=2 ncols=...`; other arches must NOT log
-#                    mmq_few_multi (RDNA3_0/RDNA4 only since r690); GGML_CUDA_MMQ_FEW_MULTI=0 drops it;
-#                    GGML_CUDA_RDNA_FEW_WAVES=0 prints no `rdna-few-waves:` line at all
+#   census W16       default -lv 4 logs `rdna-few-waves: mmq_few_wmma ...`; on gfx1100, gfx1151 and gfx1201
+#                    also `rdna-few-waves: mmq_few_multi type=... n=2 ncols=...`; other arches must NOT log
+#                    mmq_few_multi (RDNA3/RDNA4 only since r690 + the gfx1151 admit); GGML_CUDA_MMQ_FEW_MULTI=0
+#                    drops it; GGML_CUDA_RDNA_FEW_WAVES=0 prints no `rdna-few-waves:` line at all
 #   census W8        on gfx1100 `rdna-few-waves: mmvq_q4k_x2_half ncols=8 ...`; GGML_CUDA_MMVQ_X2_HALF=0
 #                    drops it and restores `mmvq_q4k_wide ...`; other arches must NOT log x2_half
 #   derived census   with GGML_CUDA_FA_KQ_BLOCKS_CENSUS=1 a single-sequence prefill logs
@@ -90,10 +90,10 @@ ARCH="$(grep -oE 'gfx[0-9]{4}' "$TMP/w16_on.log" | head -1)"
 echo "    arch=${ARCH:-unknown}"
 need 'rdna-few-waves: mmq_few_wmma type=.* max_waves=(6|9)' "$TMP/w16_on.log" "default prints mmq_few_wmma census"
 case "$ARCH" in
-    gfx1100|gfx1201)
+    gfx1100|gfx1151|gfx1201)
         need 'rdna-few-waves: mmq_few_multi type=.* n=[23] ncols=(9|1[0-6])' "$TMP/w16_on.log" "$ARCH prints mmq_few_multi census (W16)" ;;
     *)
-        forbid 'rdna-few-waves: mmq_few_multi' "$TMP/w16_on.log" "mmq_few_multi is RDNA3_0/RDNA4-only (inert on $ARCH)" ;;
+        forbid 'rdna-few-waves: mmq_few_multi' "$TMP/w16_on.log" "mmq_few_multi is RDNA3/RDNA4-only (inert on $ARCH)" ;;
 esac
 census_arm w16_multi_off 16 GGML_CUDA_MMQ_FEW_MULTI=0
 [ $? -eq 0 ] || fail "census W16 mmq_few_multi=0 arm exit"

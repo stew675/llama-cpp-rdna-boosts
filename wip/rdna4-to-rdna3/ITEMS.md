@@ -303,13 +303,38 @@ throughput.
     carry the numeric family-switch policy (prefill KLD already PASS 0.000044/99.609 % on gfx1201; a
     decode-width KLD point and an RDNA3 family-switch row are owed).  Credit/licensing (`third_party/ruuts/`,
     `CONTRIBUTORS.md`) must travel before any promotion.
+  * **Progress 2026-12-29 (session 3, experimental; record `results/r692-q4kw-gfx11-port.md`, patches
+    `patches/2026-12-29-q4kw-gfx11-prefill-only.diff` + `patches/2026-12-29-mmq-few-multi-gfx1151.diff`):**
+    the first gfx11 port (repacked layout + WMMA decode, kept as `patches/2026-12-29-q4kw-gfx11-port.diff`
+    instrument) gave prefill +14.6..16.3 % / +7.0..7.8 % but tg128 **-13.0 %** on gfx1100 (-3.3 % gfx1151);
+    decode tuning plateaued at -7.3 %.  **Final gfx11 design is prefill-only over the original `block_q4_K`
+    layout (no repack):** `T <= 32` runs the untouched stock exact decode path (tg128 parity both boxes), the
+    FP16-WMMA prefill + fused SwiGLU read original blocks via `q4kw_w_hdr`/`q4kw_w_qs_half` (non-coop
+    templates `<8,1,1,3>/<8,1,1,4>/<8,1,1,8>` and SwiGLU `<4,1,3>/<4,1,4>/<4,2,4>`), and
+    `q4kw_rdna3_prefill_weight` guards only the prefill-competing fusions.  Census `Q4KW: gfx11 prefill-only:
+    N Q4_K weight tensor(s) eligible (no repack)` (417 Glimmer, 12 Qwen4 GSQ).  Glimmer text identical on/off
+    both boxes (`65 chars sha=ffae1bf513fd`); prefill family-switch KLD PASS — fingon `0.000396 / 99.022 %`
+    (base PPL 7.8167), halo `0.000391 / 98.794 %` (base PPL 7.8227); **decode-width ub1 KLD exact** —
+    fingon `0.000001 / 100.000 %`, halo `-0.000001 / 100.000 %`; ub32 `0.000000/100 %`, ub48 `0.000444`,
+    ub64 `0.000415` PASS; Qwen4 GSQ control-pass `0.020691 / 94.412 %` vs control `0.024325 / 93.824 %`.
+    Timing (2 interleaved rounds, `-r 1`): **fingon gfx1100 pp512 +14.7..15.0 %, pp2048 +15.3..15.6 %,
+    pp4096 +15.5 %, tg128 parity (-0.1..-0.2 %)**; **halo gfx1151 pp512 +16.4..16.5 %, pp2048 +15.3 %,
+    pp4096 +15.4..15.5 %, tg128 parity**.  Stays opt-in default OFF (lossy prefill family switch), documented
+    in `HIGH-SPEED.md` per the maintainer instruction.  Residual: credit/licensing (`third_party/ruuts/`,
+    `CONTRIBUTORS.md`) before promotion; an op-matrix gap (`test-backend-ops MUL_MAT q4_K` weighted cases have
+    `m=6170`, not multiple of 16 — a multiple-of-16 weighted case is owed); RDNA4 repacked-decode arm
+    unchanged/not re-measured.
 * **Other Glimmer RDNA4/gfx11 gaps:** the r690 Q4_K `2xint2` half-warp loader is the gfx12
   `MMQ_FEW_WMMA_NE == 2` branch (gfx11's mirrored fragment layout needs the full row in both half-warps, so
-  it does not port as-is); `GGML_CUDA_MMQ_FEW_MULTI` is `RDNA3_0 || RDNA4` and excludes gfx1151 — a gfx1151
-  adaptation candidate.  Already covered on RDNA3_0: `fattn-prefill-rdna3` GQA-16 head-128 prefill/decode
-  path (r638/r687) and dense Q4_K exact INT8-WMMA (`MMB_KQUANT_I8`, default on RDNA3, declined on RDNA4).
-* **Oracle:** `test-backend-ops -o MUL_MAT` Q4_K / `FLASH_ATTN_EXT hsk=128`, same-seed greedy text, prefill
-  KLD family-switch, width probe, MTP/DFlash four axes + `llama-batched-bench -npl 1,4,8`.
+  it does not port as-is); **`GGML_CUDA_MMQ_FEW_MULTI` gfx1151 gap closed experimentally (2026-12-29,
+  session 3):** one-line admit (`RDNA3 || RDNA4`), halo W16 logs `mmq_few_multi type=q4_K n=2 ncols=16/12`,
+  text identical, op matrix 229/229, pp16 flat/noise; `scripts/gate-rdna-verify-step.sh` updated in this
+  session to expect `mmq_few_multi` on gfx1151 (travels with the one-line patch fold).  Already covered on RDNA3_0: `fattn-prefill-rdna3` GQA-16 head-128 prefill/decode path
+  (r638/r687) and dense Q4_K exact INT8-WMMA (`MMB_KQUANT_I8`, default on RDNA3, declined on RDNA4).
+* **Oracle:** `test-backend-ops -o MUL_MAT` Q4_K / `FLASH_ATTN_EXT hsk=128` (note the q4_K weighted op-matrix
+  case does not repack — see the I8 progress note; add a multiple-of-16 weighted case at promotion),
+  same-seed greedy text, prefill- and decode-width (`--ub 1`) KLD family-switch with control, width probe,
+  MTP/DFlash four axes + `llama-batched-bench -npl 1,4,8`.
 
 ## I9 — Qwen3.8 Flash-Next GSQ-IQ3_XXS specifics
 
