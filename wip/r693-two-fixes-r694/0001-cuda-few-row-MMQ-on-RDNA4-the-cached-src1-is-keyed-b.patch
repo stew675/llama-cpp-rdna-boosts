@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Wed, 30 Dec 2026 01:00:54 +0000
+Subject: [PATCH 1/2] cuda: few-row MMQ on RDNA4 -- the cached src1 is keyed by
+ the layout of its sums
+
+r690 keeps the few-row WMMA src1 in the Q8_1 cache with one layout id.  The sums are stored differently for Q4_K / Q5_K
+(DS4) and Q6_K / IQ4_NL (D4), so when both types read one activation the second launch took the other layout.
+Qwen4-35B-A3B Q4_K_M: prompts of about 20..60 tokens gave "3333..."; r693 + this patch gives normal text.
+---
+ ggml/src/ggml-cuda/mmq-few.cu | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-cuda/mmq-few.cu b/ggml/src/ggml-cuda/mmq-few.cu
+index 6b4975f237..2be6c135fe 100644
+--- a/ggml/src/ggml-cuda/mmq-few.cu
++++ b/ggml/src/ggml-cuda/mmq-few.cu
+@@ -1638,7 +1638,7 @@ static void ggml_cuda_mul_mat_q_few_wmma(ggml_backend_cuda_context & ctx, const
+     const size_t need_bytes = int64_t(ne12)*ne13*nunits*MMQ_FEW_WMMA_Q8_1_INT4*sizeof(int4);
+     bool q8_found = false;
+     void * src1_q_ptr = ctx.q8_1_cache_get(src1, ctx.curr_stream_no, need_bytes,
+-        ne10, ne11, ne12, ne13, nb11, nb12, nb13, q8_found, /*layout=*/2);
++        ne10, ne11, ne12, ne13, nb11, nb12, nb13, q8_found, /*layout=*/2 + (int) mmq_few_ds_layout(src0->type));   // the sums differ between the types
+     if (!q8_found) {
+         quantize_mmq_few_wmma_q8_1_cuda(src1->data, src1->type, (int4 *) src1_q_ptr, mmq_few_ds_layout(src0->type),
+             ne10, nb11/nb10, nb12/nb10, nb13/nb10, ne11, ne12, ne13, stream);
+-- 
+2.53.0
+

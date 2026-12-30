@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Wed, 30 Dec 2026 01:21:11 +0000
+Subject: [PATCH 2/2] cuda: sequence-parallel gather -- no full-size scratch
+ for 2 ranks
+
+r691 grows the copy-engine scratch to one full gather round (up to 64 MiB, three buffers per GPU, the old ones are kept).
+With 2 ranks the direct-write gather of the same release does not read it.  Flash-Next at -ub 4096 on 2x R9700 used
+228 MiB more per GPU and ran out of memory at a 260K prompt.  3 ranks are unchanged.
+---
+ ggml/src/ggml-cuda/ggml-cuda.cu | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 565428c37a..7011ec65a2 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -9516,7 +9516,8 @@ static bool ggml_backend_cuda_comm_all_gather_tensor(void * comm_ctx_v, struct g
+         }();
+         const size_t want = (size_t) (n - 1) * (size_t) n_max * esz;
+         const size_t base_need = comm_ctx->ce_bytes > 0 ? comm_ctx->ce_bytes : std::min(want, (size_t) 24 << 20);
+-        if (full_scratch && want > comm_ctx->ce_bytes && want <= (size_t) 64 << 20) {
++        // 2 ranks: the direct-write gather below does not use the scratch, so do not grow it there
++        if (full_scratch && n > 2 && want > comm_ctx->ce_bytes && want <= (size_t) 64 << 20) {
+             // One round for the 3-device gather at ub4096 instead of two.  A failure (over the scratch
+             // budget / allocation failed) keeps the chunked path instead of declining the gather.
+             (void) ggml_backend_cuda_comm_ce_reserve(comm_ctx, want, GGML_CUDA_CE_FOR_ALL_GATHER);
+-- 
+2.53.0
+
