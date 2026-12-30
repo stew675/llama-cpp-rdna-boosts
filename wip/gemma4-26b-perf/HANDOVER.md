@@ -24,10 +24,10 @@ against the same command on `~/llama.cpp/build-rocm/bin/llama-bench` with
 
 ## State handed over
 
-Fork `/home/stew675/llama.cpp` branch **`gemma4-perf-exp`** commit `a44914752`
+Fork `/home/stew675/llama.cpp` branch **`gemma4-perf-exp`** commit `862df6c94`
 (on top of `rdna-boosts` `c1bc3f069`) carries the experimental source changes; the
 complete patch snapshot is `wip/gemma4-26b-perf/gemma4-26b-perf.patch` in this
-directory (sha256 `79791e930525501af538812c92a39c0e629f300c40ce782c6818017e723ad677`).
+directory (sha256 `021347fcd02693a1db727533eb1d360890380183a65fe6b9fe47d0ef2f90c374`).
 
 Changes already prototyped (NOT in delivery `patches/`; no block or TODO handle):
 
@@ -85,3 +85,19 @@ before trusting any binary or gate result; verify all FA instances are rebuilt.
 - Do not create/modify `TODO` items or delivery patch blocks without maintainer
   approval; report findings before delivery-affecting commits. Never push to
   upstream `ggml-org/llama.cpp`; only personal fork/delivery repo.
+
+## Session 2 state (2026-12-29)
+
+Experimental commit amended to **`862df6c94`** (same branch `gemma4-perf-exp`); snapshot
+`gemma4-26b-perf.patch` sha256 `021347fcd02693a1db727533eb1d360890380183a65fe6b9fe47d0ef2f90c374`.
+See `README.md` "Session 2 continuation" for op/model numbers and validation:
+- MoE Q4_0 lean kernel + shared rows-abreast activation reuse (correct interleaved u layout);
+  `MUL_MAT_ID` Q4_0 146/146 PASS.
+- Dense Q4_0 RDNA4 nwarps 6 short-K / 8 long-K + rpb4 short-K branch; `MUL_MAT` Q4_0
+  131/131 PASS; `test-logits-width-probe` on the Gemma4 model PASS worst maxdiff 0.
+- Final ROCm `-r 1`: pp512 5073, pp8192 4948, tg d0 151.6 t/s; d64K 118.4 t/s.
+  Packed mask (`LLAMA_KQ_MASK_DERIVED=0`, prefill unchanged) removes the shallow pp8192 gap
+  (5534/4097 vs Vulkan 5559/4124 at d0/d16K) but not the deep head-512 residual (2046 vs 2293).
+- Next: prefilled derived-mask hoist/skip or gated packed-mask decision; head-512 long-KV
+  q8_0 prefill; down-MoE K=704 lane utilisation / 64-wide layout gap; ~0.7 ms/token kernel
+  dispatch gap. Full clean rebuild and release/numeric gates still owed before any fold.

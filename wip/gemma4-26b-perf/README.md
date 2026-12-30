@@ -7,7 +7,7 @@ Baseline comparison: stock upstream Vulkan build `96585a55b` (`~/vanilla/llama.c
 
 The investigation lives on `llama-cpp-rdna-boosts` branch `gemma4-26b-perf-investigation`;
 the experimental function changes live on `~/llama.cpp` branch `gemma4-perf-exp`
-(commit `a44914752`; patch snapshot `gemma4-26b-perf.patch` in this directory).
+(commit `862df6c94`; patch snapshot `gemma4-26b-perf.patch` in this directory).
 **Nothing in this directory is in `patches/` yet**; no block was created and no `TODO`
 handle was taken (both need maintainer sign-off). Full release gates are still owed.
 
@@ -118,3 +118,107 @@ Combined decode result with these experimental changes:
   `test-backend-ops` Q4_0 MUL_MAT / MUL_MAT_ID correctness sweep, `test-logits-width-probe`
   (Q4_0 band uniformity), and the whole-set build / `validate-set.sh` are still owed.
 - No TODO item was filed (maintainer approval needed); no delivery block was touched.
+
+## Session 2 continuation (2026-12-29)
+
+Changes added on `~/llama.cpp` branch `gemma4-perf-exp` (amended experimental commit; snapshot
+regenerated in this directory):
+
+1. **MoE Q4_0 (`mmvq-moe.cu`)** — VDR=4 retained, **rows-abreast shared-kbx path for Q4_0 now
+   applies for every block count** (not only `blocks_per_row % n_groups == 0`), and the activation
+   q8_1 block is loaded once per K block and reused across the row block. Added a lean Q4_0
+   no-fusion F32 resident-table kernel (`mul_mat_vec_q_moe_q4_0_lean`) and an experimental
+   `GGML_CUDA_MOE_Q4_0_RPB=2|4|8` launch override. Fixed a real correctness bug in the first
+   cut: `u[]` must be loaded in the vec-dot's interleaved `(2*i, 2*i+1)` order, not sequentially.
+   `MUL_MAT_ID` Q4_0 correctness **146/146** PASS; width probe PASS (maxdiff 0).
+2. **Dense Q4_0 (`mmvq-rdna.cuh`, `mmvq-rdna-params.cuh`, `mmvq.cu`)** — RDNA4 Q4_0 dense
+   nwarps is **6 for short K (`long_k=false`, K < 4096), 8 for long K** (shape/tensor-scoped,
+   width-uniform over W=1..8), plus a Q4_0 short-K rows-per-block=4 launch when M is a multiple of
+   4 and >= 4*512 rows. `MUL_MAT` Q4_0 correctness **131/131** PASS;
+   `test-logits-width-probe` on the Gemma4 Q4_0 model **PASS worst maxdiff 0** (flat and boundary
+   arms, f16 KV).
+3. **No prefill kernel change in this session.** The mask-head512 findings below are measured,
+   not patched.
+
+### New op-level results (`test-backend-ops perf`, `m=..., n=1`, ROCm gfx1201 / ROCm 10.2)
+
+| op / shape | ROCm before | ROCm now | Vulkan |
+|---|---:|---:|---:|
+| `MUL_MAT_ID q4_0` m=768,k=2048,n_mats=128,n_used=8 | 8.50 us | 7.44 us (rpb4; rpb2 8.17) | 5.86 us |
+| `MUL_MAT q4_0` m=262144,k=2816 (lm_head) | 753.7 us | **665.8 us** | 666.6 us |
+| `MUL_MAT q4_0` m=8192,k=2816 | 22.6 us | **12.35 us** | 12.49 us |
+| `MUL_MAT q4_0` m=4096,k=2816 | 11.86 us | 7.83 us | 6.80 us |
+| `MUL_MAT q4_0` m=2816,k=2816 | 9.28 us | 5.86 us | 5.07 us |
+| `MUL_MAT q4_0` m=2112,k=2816 | 7.74 us | 5.00 us | 4.25 us |
+| `MUL_MAT_ID q4_0` m=1408,k=2816 (gate_up) | -- | 15.96 us | 13.68 us |
+| `MUL_MAT_ID q4_0` m=2816,k=704 (down) | -- | **9.31 us** | 16.55 us |
+
+Exact-shape `MUL_MAT_ID` (gate_up/down) and dense `MUL_MAT` cases were added temporarily to
+both `test-backend-ops` trees for the probes and reverted; the binary was rebuilt after reverting.
+Long-K Q4_0 (`m=4096,k=14336`) still takes the `long_k` nwarps=8 path (handover's 30.7 us number
+was not re-measured after the short-K split; nwarps=2 gave 99 us, so the long-K band is essential).
+
+### End-to-end user command (default derived mask, `-r 1`, 1x R9700)
+
+| test | ROCm now | Vulkan | delta |
+|---|---:|---:|---:|
+| pp512 | 5072.7 | 5306.1 | -4.4 % |
+| pp8192 | 4948.4 | 5559.0 | -11.0 % |
+| tg1024 @ d0 | **151.56** | 170.22 | -11.0 % |
+| pp512 @ d4096 | 4088.0 | 4395.9 | -7.0 % |
+| pp8192 @ d4096 | 4515.6 | 5096.7 | -11.4 % |
+| tg1024 @ d4096 | 141.94 | 160.41 | -11.5 % |
+| pp512 @ d16384 | 3337.6 | 3630.9 | -8.1 % |
+| pp8192 @ d16384 | 3622.2 | 4124.1 | -12.2 % |
+| tg1024 @ d16384 | 136.49 | 151.12 | -9.7 % |
+| pp512 @ d65536 | 1893.9 | 2168.2 | -12.6 % |
+| pp8192 @ d65536 | 1915.7 | 2292.8 | -16.4 % |
+| tg1024 @ d65536 | 118.40 | 124.85 | -5.2 % |
+
+With `LLAMA_KQ_MASK_DERIVED=0` (packed mask), prefill (measured before the dense-decode edits;
+prefill kernels unchanged) reads pp8192 **5534 / 4097 / 2046** at d0 / d16384 / d65536 vs Vulkan
+**5559 / 4124 / 2293** — i.e. **-0.5 % / -0.7 % at shallow/mid depth**, but still -10.8 % at
+d65536. So the derived-mask overhead is the pp8192 shallow-depth gap; the deep residual is NOT
+the mask.
+
+### Perf trace of one ROCm decode token (`llama-cli`, short prompt, 30 MoE layers)
+
+Kernel durations sum to ~5.9 ms of a ~6.6 ms llama-bench token (577 kernels/token; ~0.7 ms
+dispatch gap); active weight bytes/token ~2.09 GiB (dense 1.29 GiB incl. tied lm_head 396 MiB,
+MoE gate_up 536 MiB, MoE down 268 MiB) => ~355 GB/s kernel-time average.
+
+- Dense `mul_mat_vec_q_ksplit` 121 calls: **2656 us** (lm_head ~666 us, other dense ~1990 us).
+- MoE gate_up `lean<2>` 30 calls: **1058 us** (~507 GB/s on 536 MiB).
+- MoE down fused `mul_mat_vec_q_moe<Q4_0,2,true>` 30 calls: **699 us** (~383 GB/s on 268 MiB);
+  `GGML_CUDA_MWR_FOLD=0` was flat (151.0 vs 151.6 t/s), so the down gap is not the fold itself.
+- topk/norms/rope/attention make up the rest.
+
+## Next work (urgent, in priority order)
+
+1. **Prefill derived mask**: hoist `tok_lo`/`tok_hi` out of the per-KV-tile loop in the MMA
+   mask loader (shared-memory or register preload per CTA), and ideally skip the mask-add loop
+   for fully-visible causal tiles. Packed mask already proves the target (-0.5 % at pp8192 d0);
+   if the derived path cannot be made within 2 %, consider a narrowly gated packed-mask
+   preference for Gemma4/no-shared-KV while preserving the issue #238 memory policy. Ask the
+   maintainer before changing a default/memory policy.
+2. **Head-512 long-KV prefill (pp512 @ d16384/d65536, pp8192 @ d65536)**: ~8-13 % behind even
+   with packed mask; op compute is near Vulkan (41.6 vs 43 TFLOPS). Profile the head-512
+   q8_0-q8_0 FLASH_ATTN_EXT op at kv=16384/65536 and investigate long-KV block order/L2 reuse
+   and mask-add skip for fully visible tiles. Do not flatten kernels without op-level A/B.
+3. **Decode remaining ~11 %**: dense kernels are now at Vulkan parity hot on lm_head/m8192 but
+   still ~15-18 % off hot on m2112/2816/4096 and cold-model dense+MoE bandwidth is ~355 GB/s
+   kernel average; the down MoE shape (K=704, 22 K-blocks, 69 % warp lane utilisation) is the
+   clearest MoE target (Vulkan's fused down uses 64-wide subgroups / 8-expert workgroup).
+   Also quantify the ~0.7 ms per-token dispatch gap against Vulkan before chasing more kernel
+   micro-optimisation.
+
+## Still owed before ANY delivery fold
+
+- Full **clean** `~/bin/build-llama-rocm` of the final experimental tree (this session built
+  clean at the start, then incrementally after edits; latest incremental build is green).
+- Whole-set `validate-set.sh`, `gate-prefill-logits.sh`, `gate-hc-fusions`/FA head-512
+  `test-backend-ops` correctness, greedy text identity, `test-logits-width-probe` (done PASS on
+  Gemma4 for current decode changes), and targeted Q4_0 `MUL_MAT`/`MUL_MAT_ID` (done 131/131,
+  146/146).
+- Maintainer approval before any new block/TODO/default-policy change; no delivery `patches/`
+  file, block or TODO handle was touched in this session.
