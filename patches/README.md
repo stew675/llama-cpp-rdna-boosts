@@ -53,6 +53,43 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261230.008 amendment (r700, contributor PR #688, register @briansp2020): Q8_1 arena grow-and-copy waits for its writers and for the copy (`0014`)
+
+**What it carries.**  One ordering fix from contributor PR #688, plus a diagnostic hook and a gate-82 arm, folded by
+last-touch into existing block `0014` (no block added, renumbered or retired; no CLI option or `#define`; `0300`
+unchanged):
+
+* **Grow-and-copy serialization (`0014`, `ggml/src/ggml-cuda/common-context.cuh`).**  `q8_1_cache_get()` grew the
+  Q8_1 arena with `cudaMemcpy` on the null stream while the launches that wrote the old entries ran on non-blocking
+  streams: the copy could read an entry before its producer finished, and a device-to-device copy may return before
+  it is complete on HIP, so a later launch read the new arena too early.  `cudaDeviceSynchronize()` now brackets the
+  copy; growth is rare (32 MiB minimum, at least doubling), so the cost is only on growth.
+* **Diagnostic hook + gate 82 arm.**  `GGML_CUDA_Q8_1_ARENA_MIB` (default 32; `DIAGNOSTIC.md` / `ENVIRONMENT.md`
+  §82) lowers the minimum arena size so `test-logits-width-probe` runs the grow-copy path many times; gate 82 gained
+  the default-vs-1 MiB width-purity arm, whose row hashes must match.  Pre-fix the 1 MiB arm reads
+  `width_purity=FAIL` (Glimmer 30B Q4_K_XL, q8_0 KV, P=256; flat maxdiff 6.95402, boundary 1.08475, 58 growths;
+  reproduced on gfx1201/ROCm 10.2 with the contributor's debug start-size diff, and at 4 MiB 0.669686 / 1.10063).
+  Both waits are kept even though wait-before alone passed here: the 7900 XTX measured the after-copy race.
+
+**Placement.**  `scripts/fold-into-blocks.py --fix-whitespace` onto the official r699 chain (`base` `96585a55b`,
+old official tip `025227b3d`, new official tree `e7a46a9af7ddac250768c27782fdfbcc2da7cc25`), temporary `0300`
+reversed before the fold and replayed unchanged on top -> tree `f2f159bce894043d547a86c224d77160bc9eef59`, derived
+tip `d3d092784`, release `v20-96585a55b-r700`.  No block added/renumbered/retired; closure 17 within ratchet 32,
+block syntax 73 within 76, rung reconciliation 0 unexplained / 0 moved / 1 new env, whitespace OK.
+
+**Evidence (tree `f2f159bce894043d547a86c224d77160bc9eef59`, derived tip `d3d092784`, release
+`v20-96585a55b-r700`).**  `validate-set.sh` PASS; `check-credit.sh --strict` PASS; `check-gen-docs.sh` OK;
+`check-shlib-symbols.sh` 16/16; `check-offline-tests.sh` PASS (4 environment-exempt); `gate-optional-build.sh`
+SKIP; clean `~/bin/build-llama-rocm` (`CLEAN=1`) rc 0; gate 82 PASS (PPL 3.7950, hashes `0c07985c4e22`,
+offset-view 24/24, arena-grow default/1 MiB PASS identical hashes); gate 85 PASS (mixed-layout cache key, DFlash
+`9c7d38614880`); canonical `gate-prefill-logits.sh` **0.000000 / 100.000 %**; coherence Qwen3.5-4B Q8_0 `111 chars
+sha=7e6229b260f6` (1 GPU and 3-GPU tensor); MTP four-axis `none == draft-mtp` all axes (`2410a21f3f75` /
+`4ee8cc6513e5` / `cc067c8ccfd9` / `5ebd156073f6`); `llama-batched-bench -npl 1,4,8` rc 0; GPU journal clean.
+Cross-arch gfx1100/gfx1151 builds/coherence not run (hosts unavailable).
+
+**Records.**  `INVARIANTS.md` r700; `CONTRIBUTORS.md` PR #688; `archive/work/pr-688-q8-arena-copy-r692/`;
+`benchmarks/2026-12-30-pr688-q8-arena-copy.md`; `WORKLOG.md` 261230.008.
+
 ### 261230.006 amendment (r699, contributor PR #692, register @briansp2020): Meta scratch views keep the compute container across a KV move (`0016` + `0019`)
 
 **What it carries.**  One condition from contributor PR #692, plus a regression case, folded by last-touch into

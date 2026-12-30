@@ -1,3 +1,16 @@
+> **ARCHIVED (2026-12-30, r700): PR #688 `q8-arena-copy-r692` landed in block `0014`** --
+> contributor PR #688 (`@briansp2020` `register`) was merged into `main` for the formal merged-PR
+> acknowledgement, then folded into existing block `0014` by last-touch: `q8_1_cache_get()` brackets its Q8_1
+> arena grow-and-copy `cudaMemcpy` with `cudaDeviceSynchronize()` before (writers into the old arena on
+> non-blocking streams) and after (a device-to-device copy may return before completion on HIP), so a grown
+> arena no longer serves corrupted activations for that pass; `GGML_CUDA_Q8_1_ARENA_MIB` (default 32;
+> `DIAGNOSTIC.md`/`ENVIRONMENT.md` §82) is a diagnostic minimum and gate 82 gained the arena-grow width-probe
+> arm (pre-fix 1 MiB `width_purity=FAIL`, fixed PASS with default-identical hashes).  Release
+> `v20-96585a55b-r700` prepared (tree `f2f159bce894043d547a86c224d77160bc9eef59`, derived tip `d3d092784`);
+> no block added/renumbered, no CLI option/define/TODO, no stub.  Submission archived at
+> `archive/work/pr-688-q8-arena-copy-r692/RESOLUTION.md`; record `WORKLOG.md` 261230.008, `INVARIANTS.md` r700,
+> `patches/README.md` 261230.008, `benchmarks/2026-12-30-pr688-q8-arena-copy.md`.
+
 > **ARCHIVED (2026-12-30, r699): PR #692 `park-views-r695` landed in blocks `0016` + `0019`** --
 > contributor PR #692 (`@briansp2020` `register`) was merged into `main` for the formal merged-PR
 > acknowledgement, then folded into existing blocks: `ggml_backend_meta_buffer_init_tensor()` no longer rotates

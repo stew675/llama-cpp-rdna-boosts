@@ -15,6 +15,60 @@ index below.  That is the whole roll-over: one move, one row.
 
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
+## 261230.008 (r700) -- PR #688 integrated: Q8_1 arena grow-and-copy waits for its writers and for the copy; folded into block `0014`; release `v20-96585a55b-r700` prepared
+
+**Integration (no new block, no renumber, no CLI option/`#define`/`TODO`; one diagnostic env var).**  Fetched PR
+#688 (`briansp2020/wip/q8-arena-copy-r692`), assessed it against r699, merged the PR into `main` (`13974c28`,
+formal merged-PR acknowledgement), moved `wip/q8-arena-copy-r692/` whole to
+`archive/work/pr-688-q8-arena-copy-r692/` with a `RESOLUTION.md`, and folded
+`ggml/src/ggml-cuda/common-context.cuh` with `scripts/fold-into-blocks.py --fix-whitespace` onto the official r699
+chain (`base` `96585a55b`, old official tip `025227b3d`, new official tree
+`e7a46a9af7ddac250768c27782fdfbcc2da7cc25`), then replayed temporary `0300` unchanged on top to reach tree
+`f2f159bce894043d547a86c224d77160bc9eef59` (derived tip `d3d092784`): block `0014` owns the shared header by
+last-touch.  No block added/renumbered/retired; patches regenerated with `make-patches.sh`; `release.json` derived
+`v20-96585a55b-r700` (20 official + `0300` = 21 default, 0 optional).
+
+**What the PR fixes.**  `q8_1_cache_get()` grows the Q8_1 activation arena with `cudaMemcpy` on the null stream
+while the launches writing the cached entries run on non-blocking streams: the copy could read an entry before its
+producer finished, and a device-to-device copy may return before it is complete on HIP, so a later launch could
+read the new arena too early -- one pass's activations partly wrong with no error.  The patch brackets the copy
+with `cudaDeviceSynchronize()` before and after; growth is rare (32 MiB minimum, at least doubling).
+
+**Assessment and reproduction (gfx1201, ROCm 10.2, 3x R9700).**  The mechanism is real and the fix is sound.  On
+r699 with the contributor's `logs/debug-start-size.diff` (Glimmer 30B UD-Q4_K_XL, q8_0 KV, P=256, ub=512): at
+1 MiB (58 growths) stock `width_purity=FAIL` (flat maxdiff **6.95402**, boundary **1.08475**); at 4 MiB (26
+growths) FAIL (**0.669686** / **1.10063**); with both syncs PASS and hashes equal to the default 32 MiB run.  On
+this box wait-before alone also passed at both sizes (the after-copy race did not manifest); the contributor's 7900
+XTX (ROCm 10.1) measured that it needed both, and both are kept.  At default 32 MiB this tree read 0 growths at
+P=256 (their tree had a further repack patch using more of the arena).
+
+**Adaptations made here.**  Rewrote the in-code comment to name both races and the stream-ordering reason; added
+the diagnostic minimum `GGML_CUDA_Q8_1_ARENA_MIB` (default 32; `DIAGNOSTIC.md`/`ENVIRONMENT.md` §82) so the path is
+deterministically reachable; extended gate 82 `scripts/gate-q8-1-cache-lifetime.sh` with the arena-grow arm (width
+probe at 1 MiB and default both PASS, row hashes identical; pre-fix the 1 MiB arm fails).
+
+**Validation on tree `f2f159bce894043d547a86c224d77160bc9eef59` (derived tip `d3d092784`).**  Whole-set clean
+`~/bin/build-llama-rocm` (`CLEAN=1`) rc 0; `scripts/validate-set.sh` PASS (strict 21/21 fresh-tarball apply,
+tree match, whitespace OK, closure 17 within ratchet 32, block syntax 73 within 76, rung 0 unexplained / 0 moved /
+1 new env, hub churn code-only, credit 67 handles / 269 rows / 0 debt, numeric register 97 rows);
+`check-credit.sh --strict` PASS; `check-gen-docs.sh` OK; `check-shlib-symbols.sh` 16/16; `check-offline-tests.sh`
+PASS (4 environment-exempt); `gate-optional-build.sh` SKIP (0 optional); gate 82 **PASS** on local Qwen4
+GSQ-RCO-Q4_K_S (PPL 3.7950, hashes `0c07985c4e22`, offset-view 24/24, arena-grow width probe default and 1 MiB
+PASS with identical row hashes); gate 85 **PASS** (mixed-layout Q8_1 cache key, DFlash `9c7d38614880`); canonical
+`gate-prefill-logits.sh` **0.000000 / 100.000 %** (Qwen3.8-27B Q8_0, 40 chunks); coherence Qwen3.5-4B Q8_0 `111
+chars sha=7e6229b260f6` (1 GPU and 3-GPU tensor); MTP four-axis Protocol A (Qwen3.6-35B-A3B UD-Q4_K_M, 1 GPU,
+`-n 3000`, bf16 KV, `-b/-ub 1024`, draft-mtp n3 vs none) `none == draft-mtp` all axes (R `8910 2410a21f3f75`,
+P `5910 4ee8cc6513e5`, C `12666 cc067c8ccfd9`, K `2167 5ebd156073f6`); `llama-batched-bench -npp 16 -ntg 32 -npl
+1,4,8` (Qwen3.8-27B Q8_0, 3-GPU tensor, q8_0 KV) rc 0 (TG 31.22 / 134.47 / 218.31 t/s);
+`check-gpu-faults.sh --since "2026-12-30 09:15:00"` clean.  Cross-arch gfx1100 (`fingon`) and gfx1151 (`halo`) builds/coherence were
+not run (hosts unavailable); the change is architecture-neutral host-side stream ordering around an existing
+`cudaMemcpy` plus a diagnostic minimum.
+
+**Records.**  `patches/README.md` 261230.008; `INVARIANTS.md` r700; `CONTRIBUTORS.md` PR #688;
+`MANIFESTS.md` r700 row; `DIAGNOSTIC.md`/`ENVIRONMENT.md` §82; `scripts/README.md` gate 82;
+`benchmarks/2026-12-30-pr688-q8-arena-copy.md`; `archive/work/pr-688-q8-arena-copy-r692/RESOLUTION.md`;
+`wip/CAMPAIGNS.md` archived note.
+
 ## 261230.007 (r699) -- release actions: `v20-96585a55b-r699` tagged/pushed, personal fork `rdna-boosts` refreshed and pushed, GitHub Release published; container image publish/verify owed
 
 **Release state.**  Promotion commit `2d14851302c77babaf18e465e0219a448f4ec12d` on `main` (pushed to

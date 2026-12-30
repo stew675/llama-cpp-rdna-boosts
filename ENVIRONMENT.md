@@ -2040,3 +2040,7 @@ was added.
 ## 81. (pointer) Q4KW dense Q4_K/Q5_K/Q6_K prefill — RDNA4 default-on kill switches and gfx11 opt-in, not end-user variables
 
 The RDNA4 layout-preserving Q4_K/Q5_K/Q6_K prefill added in `v20-96585a55b-r695` is default ON on RDNA4: no end-user option, tuning value or CLI flag was added, and `GGML_CUDA_Q4KW=0` is its kill switch.  **r696** adds the gfx11 prefill-only Q4_K port: it is **opt-in default OFF on RDNA3/RDNA3.5** (`GGML_CUDA_Q4KW=1` enables it; `=0` keeps it off), documented as a lossy opt-in in [`HIGH-SPEED.md`](HIGH-SPEED.md).  `GGML_CUDA_Q4KW_GLU=0` and `GGML_CUDA_Q4KW_MULTI=0` are the fused-SwiGLU / multi-projection A/B kills, and `GGML_CUDA_Q4KW_CENSUS=1` is the mechanism census; all four are catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §81.  Numeric register rows `r695-q4kw` (`exception`, RDNA4) and `r696-q4kw-gfx11` (`opt-in`, gfx11; `INVARIANTS.md` r695/r696, `GREEDY-PURITY.md` §147/§148).
+
+## 82. (pointer) Q8_1 arena grow-and-copy ordering — a diagnostic test hook, not an end-user variable
+
+`GGML_CUDA_Q8_1_ARENA_MIB` (default 32; diagnostic only) added in `v20-96585a55b-r700` (contributor PR #688, block `0014`) is catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §82.  No end-user option, tuning value or CLI flag was added.

@@ -1,4 +1,4 @@
-From b8c9b7986f263f4f7f7d7abbcf34d1ae37576787 Mon Sep 17 00:00:00 2001
+From 84d86ec946d2fa2d942b0af2e5a47ac150e5a3ae Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:54 -0600
 Subject: [PATCH 14/20] rdna-boosts: block 0014: the streamed KV: the growable
@@ -93,7 +93,7 @@ r658 (block split for contributor PR #665): `cells_move()` also calls `kv_pool_i
  common/speculative.cpp                        |  380 +-
  .../speculative-simple/speculative-simple.cpp |    8 +-
  ggml/cmake/common.cmake                       |    1 +
- ggml/src/ggml-cuda/common-context.cuh         |   38 +
+ ggml/src/ggml-cuda/common-context.cuh         |   53 +-
  ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh   |    3 +
  ggml/src/ggml-cuda/fattn-vec.cuh              |    2 +
  ggml/src/ggml-cuda/fattn.cu                   |   52 +-
@@ -126,7 +126,7 @@ r658 (block split for contributor PR #665): `cells_move()` also calls `kv_pool_i
  tests/test-recurrent-state-depth.cpp          |    1 +
  tests/test-spec-type-exclusion.cpp            |   83 +
  tests/test-speculative-adaptive.cpp           |  235 +
- 43 files changed, 10512 insertions(+), 542 deletions(-)
+ 43 files changed, 10526 insertions(+), 543 deletions(-)
  create mode 100644 common/fit-draft-balance.h
  create mode 100644 tests/test-fit-draft-balance.cpp
 
@@ -4062,7 +4062,7 @@ index d7f79f501..ad7f13734 100644
              message(FATAL_ERROR "FlashAttention: no tile instance TU for ${COMBINATION}")
          endif()
 diff --git a/ggml/src/ggml-cuda/common-context.cuh b/ggml/src/ggml-cuda/common-context.cuh
-index 3db299546..91aabefd8 100644
+index 3db299546..59f56abe9 100644
 --- a/ggml/src/ggml-cuda/common-context.cuh
 +++ b/ggml/src/ggml-cuda/common-context.cuh
 @@ -124,11 +124,33 @@ void     ggml_cuda_graph_mem_freed(int device);
@@ -4107,7 +4107,36 @@ index 3db299546..91aabefd8 100644
      bool                mwr_fold_log      = false;  // the MWR_DEBUG census lines for this fold
      const ggml_cgraph * mwr_done_graph   = nullptr;
      int                 mwr_done_idx     = -1;
-@@ -1747,12 +1770,23 @@ struct ggml_backend_cuda_context {
+@@ -871,14 +894,27 @@ struct ggml_backend_cuda_context {
+         }
+         found = false;
+         if (q8_1_arena_pos + size > q8_1_arena_size) {
+-            const size_t new_size = std::max(size_t(1) << 25, 2*(q8_1_arena_pos + size)); // 32 MiB min
++            // Diagnostic hook (GGML_CUDA_Q8_1_ARENA_MIB, default 32): a lower minimum makes the grow-and-copy
++            // path reachable many times in a short run (gate 82).  Never needed to run the delivery.
++            static const size_t min_arena_size = [] {
++                const char * e = getenv("GGML_CUDA_Q8_1_ARENA_MIB");
++                const long long mib = e != nullptr ? atoll(e) : 0;
++                return mib > 0 ? (size_t) mib << 20 : (size_t(1) << 25);
++            }();
++            const size_t new_size = std::max(min_arena_size, 2*(q8_1_arena_pos + size));
+             char * new_arena = nullptr;
+             // Issue/TODO #42: go through the shared helper, not a bare cudaMalloc -- it yields the
+             // lowest-priority MoE expert-cache arena on OOM instead of aborting the run (measured: this
+             // exact allocation was the one that failed when the arena held the last free VRAM).
+             CUDA_CHECK(ggml_cuda_device_malloc((void **) &new_arena, new_size, device));
+             if (q8_1_arena != nullptr) {
++                // The copy runs on the null stream and is not ordered with launches on our non-blocking streams.
++                // Wait for the writers into the old arena first, then for the copy itself before any later launch
++                // can read the new arena (a device-to-device copy may return before it is complete on HIP).
++                // Growth is rare (the arena starts at 32 MiB and at least doubles).
++                CUDA_CHECK(cudaDeviceSynchronize());
+                 CUDA_CHECK(cudaMemcpy(new_arena, q8_1_arena, q8_1_arena_pos, cudaMemcpyDeviceToDevice));
++                CUDA_CHECK(cudaDeviceSynchronize());
+                 // Captured CUDA/HIP graphs keep pointers into the old arena, and the multi-token graph that
+                 // grows it is never captured, so the next decode replay would write to freed memory (page fault
+                 // in quantize_q8_1 under -sm tensor -ub 2048).  Keep it until the context is destroyed.
+@@ -1747,12 +1783,23 @@ struct ggml_backend_cuda_context {
      // `obj` is the host-side wrapper the `del` callback destroys; `dev` is the DEVICE buffer inside it, which is
      // what the pool's LIFO is about (the two are different address spaces -- handing the wrapper to the pool would
      // compare a heap pointer against a device VA and defer every release).
@@ -4131,7 +4160,7 @@ index 3db299546..91aabefd8 100644
          while (!pool_stack.empty() && pool_stack.back().dead) {
              // A kill only frees the block when it is REALLY the pool's newest allocation.  `pool_stack` holds
              // the cached blocks and cannot see the plain `ggml_cuda_pool_alloc` temporaries of every caller, so
-@@ -1761,6 +1795,9 @@ struct ggml_backend_cuda_context {
+@@ -1761,6 +1808,9 @@ struct ggml_backend_cuda_context {
              // three plain blocks above it, and the clear at ITS exit would then free offset 0 below them -- the
              // r414 class again, measured on gfx1201 as TODO #444's `pool free OUT OF ORDER` abort.  A block that
              // is not the newest stays dead and is drained (top first) by `pool_stack_release_all` at graph end.
@@ -4141,7 +4170,7 @@ index 3db299546..91aabefd8 100644
              pool_stack.back().del(pool_stack.back().obj);
              pool_stack.pop_back();
          }
-@@ -1866,6 +1903,7 @@ struct ggml_backend_cuda_context {
+@@ -1866,6 +1916,7 @@ struct ggml_backend_cuda_context {
          }
          bf16_src1_cache_clear();
          auto * buf = new ggml_cuda_pool_alloc<nv_bfloat16>(pool(), n);

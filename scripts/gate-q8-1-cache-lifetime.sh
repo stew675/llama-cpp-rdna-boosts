@@ -25,6 +25,11 @@
 #   offset views `test-backend-ops -o MUL_MAT_OFFSET_VIEWS` must pass every case (r654, PR #661): two
 #                MUL_MATs of one quantized weight on two offset views of one parent in one graph must
 #                not share a cache entry (pre-fix 0/24).
+#   arena grow   `test-logits-width-probe` with `GGML_CUDA_Q8_1_ARENA_MIB=1` (r700, PR #688): the arena's
+#                grow-and-copy path runs repeatedly in a short run; the probe must read width_purity=PASS in
+#                both arms and its row hashes must equal the default-32 MiB arm.  Pre-fix the copy is not
+#                ordered with the non-blocking streams: the probe fails width purity (Glimmer 30B Q4_K_XL,
+#                q8_0 KV, P=256, ~58 growths).
 #   faults       the GPU journal over the run window is clean (--no-faults skips).
 #
 #   The PRE-FIX build fails the perplexity arm with exit 139 (SIGSEGV) on this shape.  A missing
@@ -34,6 +39,7 @@
 # Env:   LLAMA_PPL (default ~/llama.cpp/build-rocm/bin/llama-perplexity),
 #        LLAMA_CLI (default ~/llama.cpp/build-rocm/bin/llama-cli), BIN,
 #        TEST_BACKEND_OPS (default $BIN/test-backend-ops), MODEL, MODEL_ALT,
+#        PROBE (default $BIN/test-logits-width-probe), ARENA_MODEL, ARENA_PROMPT,
 #        PPL_FILE (default /llm/models/wikitext-2-raw/wiki.test.raw), GPU (default 0), NGEN (24),
 #        EXTRA_ARGS, KEEPOUT, TIMEOUT.
 # Exit:  0 = PASS, 1 = FAIL, 2 = prerequisite.
@@ -43,8 +49,11 @@ LLAMA_CLI="${LLAMA_CLI:-$HOME/llama.cpp/build-rocm/bin/llama-cli}"
 BIN="${BIN:-$(dirname "$LLAMA_CLI")}"
 LLAMA_PPL="${LLAMA_PPL:-$BIN/llama-perplexity}"
 TBO="${TEST_BACKEND_OPS:-$BIN/test-backend-ops}"
+PROBE="${PROBE:-$BIN/test-logits-width-probe}"
 MODEL="${MODEL:-/llm/models/Qwen4/35B-A3B/GSQ-RCO-IQ3_XXS/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf}"
 MODEL_ALT="${MODEL_ALT:-$MODEL}"
+ARENA_MODEL="${ARENA_MODEL:-/llm/models/Glimmer-1.5/30B/Q4_K_XL/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf}"
+ARENA_PROMPT="${ARENA_PROMPT:-$REPO_DIR/prompts/prose-rdna-boosts.txt}"
 PPL_FILE="${PPL_FILE:-/llm/models/wikitext-2-raw/wiki.test.raw}"
 GPU="${GPU:-0}"
 NGEN="${NGEN:-24}"
@@ -64,8 +73,11 @@ die() { echo "ERROR: $*" >&2; exit 2; }
 [ -x "$LLAMA_CLI" ] || die "no llama-cli at $LLAMA_CLI"
 [ -x "$LLAMA_PPL" ] || die "no llama-perplexity at $LLAMA_PPL"
 [ -x "$TBO" ] || die "no test-backend-ops at $TBO"
+[ -x "$PROBE" ] || die "no test-logits-width-probe at $PROBE"
 [ -f "$MODEL" ] || die "no model at $MODEL"
 [ -f "$MODEL_ALT" ] || die "no model at $MODEL_ALT"
+[ -f "$ARENA_MODEL" ] || die "no arena-grow model at $ARENA_MODEL"
+[ -f "$ARENA_PROMPT" ] || die "no arena-grow prompt at $ARENA_PROMPT"
 [ -f "$PPL_FILE" ] || die "no perplexity corpus at $PPL_FILE"
 TMP="${KEEPOUT:-$(mktemp -d)}"
 mkdir -p "$TMP"
@@ -145,6 +157,27 @@ if [ "$RC" -eq 0 ] && [ -n "$OFFSET_SUMMARY" ]; then
     pass "offset-view key walk arm: $OFFSET_SUMMARY"
 else
     fail "offset-view key walk arm failed (rc $RC; pre-r654 0/24)"
+fi
+
+echo "-- arena-grow width-purity arm (GGML_CUDA_Q8_1_ARENA_MIB=1 vs default 32 MiB)"
+for arm in default arena1; do
+    if [ "$arm" = arena1 ]; then E="GGML_CUDA_Q8_1_ARENA_MIB=1"; else E=""; fi
+    env HIP_VISIBLE_DEVICES="$GPU" KV=q8_0 FA=1 ROCBLAS_USE_HIPBLASLT=0 $E \
+        timeout 600 "$PROBE" "$ARENA_MODEL" "$ARENA_PROMPT" 256 512 > "$TMP/arena-$arm.log" 2>&1
+    RC=$?
+    if [ "$RC" -eq 0 ] && grep -q '^width_purity=PASS' "$TMP/arena-$arm.log" && \
+            grep -q '^arm=flat width_purity=PASS' "$TMP/arena-$arm.log" && \
+            grep -q '^arm=boundary width_purity=PASS' "$TMP/arena-$arm.log"; then
+        pass "arena-grow width probe $arm PASS"
+    else
+        fail "arena-grow width probe $arm failed (rc $RC; pre-fix arena1 reads width_purity=FAIL)"
+    fi
+done
+if diff -q <(grep '^arm=.*row0_row1_hashes' "$TMP/arena-default.log") \
+           <(grep '^arm=.*row0_row1_hashes' "$TMP/arena-arena1.log") >/dev/null 2>&1; then
+    pass "arena-grow arm hashes identical to the default 32 MiB arena"
+else
+    fail "arena-grow arm hashes differ from the default 32 MiB arena"
 fi
 
 if [ "$FAULTS" = 1 ] && [ -x "$REPO_DIR/scripts/check-gpu-faults.sh" ]; then
