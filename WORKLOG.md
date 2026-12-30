@@ -15,6 +15,42 @@ index below.  That is the whole roll-over: one move, one row.
 
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
+## 261229.026 (r694) -- release actions: `v20-96585a55b-r694` tagged/pushed, personal fork `rdna-boosts` refreshed and pushed; container publish/verify owed (radiance worker build not waited on); cross-arch builds deferred (fingon/halo unavailable)
+
+**Release state.**  Promotion commit `5ea6d1b12f87f95759e762d1e2f97ea5cc3859a3` on `main` (PR #687 merge commit
+`848f1302` before it) tagged annotated **`v20-96585a55b-r694`** (tag object
+`71007b44bd888b4d8e12d1073c18f56db52e5756`) and pushed to origin `main` + tag (`git ls-remote origin
+refs/heads/main refs/tags/v20-96585a55b-r694` -> `5ea6d1b1` / `71007b44`); this post-release record commit follows
+it on `main`.  `release.json` = `v20-96585a55b-r694` (base `96585a55b`, base_tree
+`df62369cce6e7bd3ca402a48988487746f25455c`, tree `00593a14e7c250b55e5d43f3732f18f10d619186`, derived tip
+`c1bc3f069`, 20 official + `0300` = 21 default blocks, 0 optional).  PR #687 was merged into `main` (`848f1302`)
+for the formal merged-PR acknowledgement; submission archived at `archive/work/pr-687-prompt-order-r692/` (no
+stub).
+
+**Personal fork.**  `scripts/fork-refresh.sh --build --gates --push --yes`: strict 21/21 apply at `96585a55b`;
+applied tree `00593a14e7c250b55e5d43f3732f18f10d619186` == `release.json.tree`; applied tip `c1bc3f069` ==
+`release.json.tip`; whole-set `all` build rc 0; `check-shlib-symbols.sh` 16/16; coherence 4B Q8_0
+`111 chars sha=7e6229b260f6`; canonical `gate-prefill-logits.sh` **0.000000 / 100.000 %**; force-with-lease push to
+`git@github.com:stew675/llama.cpp.git` `rdna-boosts` (`2596623e1 -> c1bc3f069`, personal fork only), confirmed by
+`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` and `git ls-remote`
+(`c1bc3f0696402217931b88373ec12c4488c678fc`).  `~/llama.cpp` left on branch `rdna-boosts` at `c1bc3f069` (tree
+`00593a14`), `build-rocm` built at that tree.
+
+**Containers (owed).**  `scripts/build-containers.sh --verify-only` immediately after the tag reported
+`3 missing, 0 stale, 0 module-coverage, 0 unverifiable, 3/6 present` for `v20-96585a55b-r694` (moving tags
+`full-rocm-10.2`, `full-rocm-10.2-96585a55b`, `rocm-10.2`, `latest` still resolve to the r693 digest
+`sha256:865b2a6148bb`; missing the two immutable r694 tags and the module-coverage check).  The off-host worker
+watcher on `radiance` last polled at 18:00 (up to date on r693, which pushed at 17:44) and will pick up the new
+tag at its next poll (every 10 min); the r693 build took ~2 h, so this was not waited on here.  Re-run
+`scripts/build-containers.sh --verify-only` once the worker reports `v20-96585a55b-r694 pushed`.  No container
+build ran on the primary box.
+
+**Residuals.**  Cross-arch whole-set builds/coherence on gfx1100 (`fingon`) and gfx1151 (`halo`) were not run
+(hosts unavailable this session); the r694 change is host-side server C++ only (`tools/server/server-context.cpp`,
+no architecture-specific code).  `gate-prefill-fairness.sh` on the 27B/35B MTP-n3 shapes reported its
+time-separated lone-prefill check as a flake (stock r693 control PASS, direct alternating lone control equal
+~1290 t/s; recorded as `REPORTED` in the gate-evidence ledger and in `WORKLOG.md` 261229.025).
+
 ## 261229.025 (r694) -- PR #687 integrated (server prompt admission): short prompts first when several prompts wait on a recurrent / hybrid model; release `v20-96585a55b-r694` prepared
 
 **Assessment (contributor PR #687, `@briansp2020`, base r692; applied on r693).**  One patch (+55 lines,
