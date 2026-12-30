@@ -15,7 +15,50 @@ index below.  That is the whole roll-over: one move, one row.
 
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
-## 261230.001 (r697) -- `wip/gemma4-26b-perf/` promotion: exact Gemma4 26B-A4B QAT RDNA4 fixes (FA derived-mask preload/tile skip, dense Q4_0 rpb=8, MoE Q4_0 RDNA4 rows-abreast + exact VDR-2 lean decode) folded into existing blocks `0004` + `0012` + `0014`; release `v20-96585a55b-r697` prepared
+## 261230.002 (r697) -- release actions: `v20-96585a55b-r697` tagged/pushed, personal fork `rdna-boosts` refreshed and pushed, GitHub Release published; container image publish/verify owed (radiance worker build in progress); Gemma4 campaign archived
+
+**Release state.**  Promotion commit `6c9e67f8dec9dbbfed6490812a2e3699cdf874bd` on `main` and
+`gemma4-26b-perf-investigation` (pushed to the delivery repo, HTTPS + `gh` auth; branch force-with-lease
+`068679fb -> 6c9e67f8`), tagged annotated **`v20-96585a55b-r697`** (tag object
+`640df947e0648459d0d4d9ac53cd61d23e8b95b2`) and pushed; `release.json` = `v20-96585a55b-r697` (base
+`96585a55b`, base_tree `df62369cce6e7bd3ca402a48988487746f25455c`, tree
+`b8c71b8eebfc65c81845091591bf8d7c2a23c5a3`, derived tip `1dce914f4`, 20 official + `0300` = 21 default
+blocks, 0 optional).  GitHub Actions: `Release patch set` run 52750169212 success (GitHub Release published with
+`patches.tar.gz`, `rdna-boosts-all.patch`, `release.json`, `SHA256SUMS`); `Validate delivery set` runs
+52750152837 (main), 52750162987 (branch) and 52750169181 (tag) all success.
+
+**Personal fork.**  `scripts/fork-refresh.sh --repo ~/llama.cpp --build --gates --push --yes` (HTTPS origin,
+same personal fork `stew675/llama.cpp`): strict 21/21 apply at `96585a55b`, applied tree
+`b8c71b8eebfc65c81845091591bf8d7c2a23c5a3` == `release.json.tree`, applied tip `1dce914f4` ==
+`release.json.tip`, force-with-lease push `rdna-boosts` `a44257902 -> 1dce914f4` to the personal fork only;
+confirmed by `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` and `git ls-remote`
+(`1dce914f46cbdb5b468024ae9897d311542c3242`).  Build rc 0, `check-shlib-symbols.sh` 16/16, coherence gate
+ran, canonical `gate-prefill-logits.sh` **0.000000 / 100.000 %**.  Gate evidence recorded on tree
+`b8c71b8eebfc65c81845091591bf8d7c2a23c5a3` for validate-set, check-shlib-symbols, check-gen-docs,
+check-credit, canonical + calibrated Google/Unsloth gate-prefill-logits, coherence, width-probe, op-matrix,
+mtp-four-axis, llama-batched-bench, build-all, check-gpu-faults (session window) and gate-optional-build SKIP.
+
+**Containers (owed).**  The off-host worker watcher on `radiance` picked up the tag at 06:30 and started the
+full 11-architecture `build-containers.sh --push --prune` build (log
+`~/.cache/rdna-containers/build-v20-96585a55b-r697.log`).  It was still building when this session wrapped
+(~90 min expected), so `scripts/build-containers.sh --verify-only` still reports the r697 immutable tags and
+module coverage missing (moving tags still resolve the previous release); re-run `--verify-only` once the
+worker reports pushed.  No full container image build ran on the primary box.
+
+**Campaign archived.**  Moved `wip/gemma4-26b-perf/` whole to `archive/work/gemma4-26b-perf/` (no stub;
+snapshots `gemma4-26b-perf.patch`, `exact-combo-r695.patch`, `exact-decode-r695.patch`, README/HANDOVER
+preserved); `wip/CAMPAIGNS.md` updated with the archived note and the open row removed; current-doc path
+references repointed to `archive/work/gemma4-26b-perf/`.  `wip/fa-longkv-prefill/` remains parked and
+untouched (its historical relative link to `../gemma4-26b-perf/README.md` was left as-is per the direction not
+to modify that campaign).
+
+**Open findings / residuals.**  Deep head-512 long-KV prefill gap vs Vulkan (~50 % at d65536 on the exact
+`Q_in_reg=true` row) remains a structural follow-up parked in `wip/fa-longkv-prefill/` (no new `TODO` filed
+without approval).  The non-exact prototype fast head-512 FA row and dense split-K `nwarps` were rejected and
+would need an opt-in or a maintainer numeric exception.  Multi-device Gemma4 arms were not run this session
+(1-GPU arm used); cross-arch gfx1100/gfx1151 execution remains delegated as before.
+
+## 261230.001 (r697) -- `archive/work/gemma4-26b-perf/` promotion: exact Gemma4 26B-A4B QAT RDNA4 fixes (FA derived-mask preload/tile skip, dense Q4_0 rpb=8, MoE Q4_0 RDNA4 rows-abreast + exact VDR-2 lean decode) folded into existing blocks `0004` + `0012` + `0014`; release `v20-96585a55b-r697` prepared
 
 **Rebase and promotion only (no new block, no renumber, no new env/option/define/TODO).**  Fetched fresh
 `origin/main` (HTTPS + `gh` auth; SSH publickey still fails) and found **r696** already on `origin/main` on the
@@ -24,7 +67,7 @@ tip `a44257902`); the next revision by numeric tag suffix was **r697** (read wit
 `git tag --list 'v*-r*' | sed 's/.*-r//' | sort -n | tail -1`, never `sort -V`).  Rebased
 `gemma4-26b-perf-investigation` onto `origin/main` `3ccb6647`, preserving all seven campaign commits and
 resolving `wip/CAMPAIGNS.md` conflicts by keeping the r696 `rdna4-to-rdna3` row plus the Gemma4 campaign row.
-The exact candidate snapshot `wip/gemma4-26b-perf/exact-decode-r695.patch` (sha256
+The exact candidate snapshot `archive/work/gemma4-26b-perf/exact-decode-r695.patch` (sha256
 `7f3e3c6706590c881a2e4cb1e742bd4e9fc66f14410bc7850bb0358b5761a928`) applied cleanly to r696 (tree
 `b8c71b8eebfc65c81845091591bf8d7c2a23c5a3`).  The r695 calibrated in-domain bases were **not** re-recorded:
 the upstream base is unchanged, r696's changes are elsewhere/inert on the Gemma4 path, and the candidate read

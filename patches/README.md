@@ -53,7 +53,7 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
-### 261230.001 amendment (r697, `wip/gemma4-26b-perf/` promotion): exact Gemma4 26B-A4B QAT RDNA4 fixes — derived-mask FA preload/tile skip, dense Q4_0 large-row rpb=8, MoE Q4_0 RDNA4 rows-abreast + exact VDR-2 lean decode (`0004` + `0012` + `0014`)
+### 261230.001 amendment (r697, `archive/work/gemma4-26b-perf/` promotion): exact Gemma4 26B-A4B QAT RDNA4 fixes — derived-mask FA preload/tile skip, dense Q4_0 large-row rpb=8, MoE Q4_0 RDNA4 rows-abreast + exact VDR-2 lean decode (`0004` + `0012` + `0014`)
 
 **What it carries.**  Rebased the Gemma4 26B-A4B QAT campaign onto r696 and folded the exact candidate by
 last-touch into existing layer blocks (no block added, renumbered or retired; no new env var, CLI option,

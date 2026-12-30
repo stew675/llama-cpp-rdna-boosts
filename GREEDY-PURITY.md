@@ -4710,7 +4710,7 @@ PR's NemoChonk-Nano table (2x R9700 `-sm tensor`, 1.6K follow-up behind 100K 19.
 **Record.**  `scripts/numeric-defaults.tsv` rows `r696-i5-nemochonk-sparse-indexer-rdna3`, `r696-i5-indexer4-gfx1100`, `r696-routed-kquant-gfx11`, `r696-nemochonk-i4-rdna3`, `r696-q4kw-gfx11`, `r696-mmq-few-multi-gfx1151`; `INVARIANTS.md` r696; `DIAGNOSTIC.md` / `ENVIRONMENT.md` §10.12, §64, §70, §73, §75, §81; `patches/README.md` 261229.036; `WORKLOG.md` 261229.036; `wip/rdna4-to-rdna3/results/r696-promotion.md`; `wip/rdna4-to-rdna3/` campaign records.
 
 
-## 149 (r697, `wip/gemma4-26b-perf/` promotion, blocks `0004`/`0012`/`0014`, release `v20-96585a55b-r697`) -- exact Gemma4 26B-A4B QAT RDNA4 fixes: bit-identical to the r695/r696 baselines; no numeric exception
+## 149 (r697, `archive/work/gemma4-26b-perf/` promotion, blocks `0004`/`0012`/`0014`, release `v20-96585a55b-r697`) -- exact Gemma4 26B-A4B QAT RDNA4 fixes: bit-identical to the r695/r696 baselines; no numeric exception
 
 **Claim.**  The r697 promotion carries only the exact candidate: the FA derived-mask per-CTA `tok_lo`/`tok_hi` preload + `int2` `cell_pos` + per-query-tile all-visible/all-masked skip with the shared preload/bounds placed **after** `Q_B` load/sync (so the `Q_in_reg=true` baseline head-512 row's `tile_K`-aliases-`tile_Q` layout is not corrupted), the dense Q4_0 `ncols_dst == 1` rpb=8 large-row launch (`nrows % 8 == 0 && nrows >= 8*GGML_MMVQ_RDNA4_WEIGHT_MIN_BLOCKS`), and the MoE Q4_0 RDNA4 `rows_abreast` enablement plus exact VDR-2 lean kernel for resident F32 no-fusion gate_up/red_dst-fold down decode.  All keep their family's arithmetic bit-for-bit; no default-on arithmetic exception, no new env var/option/`#define`/`TODO` and no block change.
 
