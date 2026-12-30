@@ -15,6 +15,25 @@ index below.  That is the whole roll-over: one move, one row.
 
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
+## 261229.030 (r693, wip) -- `q4kw-rdna4-general` session 6 follow-up: Q8_0/IQ4_XS loaders DROPPED (maintainer decision) after measurement; clean Q4_K/Q5_K/Q6_K snapshot; still WIP (no delivery change)
+
+**Campaign only — no delivery `patches/` change, no block, no TODO change, no promotion.**  Follow-up to
+`261229.029` on the maintainer's instruction: the Q8_0 and IQ4_XS loaders added earlier in session 6 are removed
+from the WIP header, with a comment in `ggml/src/ggml-cuda/q4kw-rdna4.cuh` recording the measurement that
+motivated the drop (stock RDNA4 Q8_0 exact MMB i8 and IQ4_XS MMQ both ~98 TFLOPS at the 27B FFN prefill shape
+`m=17408,n=512,k=5120` vs Q4KW 83.8/81.2 TFLOPS, losing 15-21 %; Qwen3.8 Q8_0 pp512 1804 -> 1491 (-17 %);
+enabling them on UD-M/UD-XL cuts the default arm's +8-11 % prefill gain to +0.7-5.6 %; Q8_0 stock is also exact).
+The header now carries Q4_K/Q5_K/Q6_K only (`qkw_traits<2>` for Q6_K, bit-identical), the census
+`GGML_CUDA_Q4KW_CENSUS=1`, and no `GGML_CUDA_Q4KW_EXTRA_TYPES` switch.  The weighted `tests/test-backend-ops/gemm.cpp`
+fixture is trimmed to Q4_K/Q5_K/Q6_K; the cleaned build passes the fixture 3/3 with census confirming Q4KW fires
+for all three types.  Earlier session-6 record entries `261229.029` and its extra-types snapshot
+`patches/2026-12-29-q4kw-r693-q5q6-q8iq4xs-prefill.patch` are kept as the historical/refuted record.
+
+New current snapshot: `patches/2026-12-29-q4kw-r693-q5q6-prefill-clean.patch` (sha256 `83b9dd43...`, against r693
+`2596623e1`; `git diff` tree-match verified in a clean worktree); `~/llama.cpp` branch `wip-q4kw-rdna4` @
+`5722391e7`.  Campaign README and `wip/CAMPAIGNS.md` updated to the clean snapshot and the dropped-loaders state;
+the default-arm KLD/bench numbers from `261229.029` remain the gates of record.  No TODO item added/changed.
+
 ## 261229.029 (r693, wip) -- `q4kw-rdna4-general` session 6: Path B Q8_0/IQ4_XS breadth implemented + validated but opt-in (15-21 % slower than stock RDNA4 paths); op-matrix fixture, q8_0/bf16 KV and server smoke closed; still WIP (no delivery change)
 
 **Campaign only — no delivery `patches/` change, no block, no TODO change, no promotion.**  Work is in
