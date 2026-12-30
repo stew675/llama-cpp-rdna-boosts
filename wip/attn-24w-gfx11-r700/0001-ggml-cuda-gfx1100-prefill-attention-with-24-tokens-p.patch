@@ -1,0 +1,740 @@
+From ad6c3c385ef09714c21954f8634c9bb7891d0827 Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Wed, 30 Dec 2026 05:52:50 -0800
+Subject: [PATCH] ggml-cuda: gfx1100 prefill attention with 24 tokens per block
+ (1.2x, same output)
+
+A block is 24 waves, one per WGP, and stages three K/V tiles between two barriers, so every tile is dequantized once for
+24 query tokens instead of 8. Fully visible sub-tiles skip the mask work, the scales and cell positions are loaded ahead,
+and the softmax takes fewer instructions. The output is bit-identical.
+---
+ ggml/src/ggml-cuda/fattn-prefill-rdna3.cu | 488 ++++++++++++++++------
+ 1 file changed, 370 insertions(+), 118 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/fattn-prefill-rdna3.cu b/ggml/src/ggml-cuda/fattn-prefill-rdna3.cu
+index f113fd404e..31f389349e 100644
+--- a/ggml/src/ggml-cuda/fattn-prefill-rdna3.cu
++++ b/ggml/src/ggml-cuda/fattn-prefill-rdna3.cu
+@@ -16,7 +16,11 @@
+ // K is staged as [key][dim], V transposed as [dim][key], both padded so that a 16-byte LDS read is conflict-free.
+ // Fragments are read in groups of P3_PF ahead of their WMMAs with a scheduling barrier between groups, otherwise the
+ // compiler hoists all reads next to Q (64 VGPRs) and O (64) and spills.
+-// The next tile's quants are loaded into registers before the current tile's math, so the loads overlap it.
++// The next tile's quants are loaded into registers during the current tile's math, so the loads overlap it.
++// A prefill block is 24 waves, one block per WGP, and stages 3 tiles between two barriers: each tile is dequantized once for 24
++// tokens. A barrier stops the whole WGP there, so the scales and cell positions are loaded ahead too: no wave waits for memory
++// between the barriers. The grid is whole rounds of one block of 24 tokens per WGP; the blocks of the rest hold fewer tokens
++// (their other waves only stage), so that the rest spreads over all WGPs.
+ // The mask is the derived form (cell positions and per-token visible ranges, src[GGML_FA_EXT_SRC_KQ_DERIVED_*]) or the packed
+ // f16 one, of which only -inf or not is read.
+ //
+@@ -52,6 +56,8 @@ static constexpr int P3_ND   = P3_D / 16;   // WMMA steps over the head dimensio
+ static constexpr int P3_MAXQ_DEC = 48;      // widest batch with the keys in parts (about even with the generic kernel at ~64, behind it above)
+ static constexpr int P3_MAX_PARTS = 96;     // fixed decode key-part count: a tile is always part t % P3_MAX_PARTS, so the
+                                             // split does not move with the padded KV extent or the query width
++static constexpr int P3_WGP  = 48;          // WGPs of the card (7900 XTX, W7900): the blocks of one round
++static constexpr int P3_STAGE = 3;          // tiles a prefill block stages between two barriers
+ static constexpr int P3_MINQ = 192;         // from here on the keys in one part; the generic kernel takes the batches in between
+ 
+ #if P3_RDNA3
+@@ -82,27 +88,41 @@ static __device__ __forceinline__ p3_float8 p3_wmma(p3_uint8 a, const p3_uint8 b
+ typedef uint64_t p3_u64_a2 __attribute__((aligned(2)));
+ typedef uint16_t p3_u16_a2 __attribute__((aligned(2)));
+ 
+-// q8_0 blocks are 2-byte aligned (34 bytes)
+-static __device__ __forceinline__ uint2 p3_ld8(const char * p) {
+-    const uint64_t v = *(const p3_u64_a2 *) p;
++// q8_0 blocks are 2-byte aligned (34 bytes). The offset is unsigned 32-bit: a load with a scalar base needs no 64-bit add per lane.
++static __device__ __forceinline__ uint2 p3_ld8(const char * base, const uint32_t off) {
++    const uint64_t v = *(const p3_u64_a2 *) (base + off);
+     return make_uint2((uint32_t) v, (uint32_t) (v >> 32));
+ }
+ 
+-// two f16 of 1024 + byte 0/1 (sel 0x0c010c00) or 2/3 (0x0c030c02) of w
++// two f16 of 1024 + byte 0/1 (sel 0x04010400) or 2/3 (0x04030402) of w
+ static __device__ __forceinline__ p3_half2 p3_h2(const uint32_t w, const uint32_t sel) {
+-    return __builtin_bit_cast(p3_half2, __builtin_amdgcn_perm(w, w, sel) | 0x64006400u);
++    return __builtin_bit_cast(p3_half2, __builtin_amdgcn_perm(0x64646464u, w, sel));
+ }
+ 
+ // 8 q8_0 quants times the scale d, as f16 pairs: q + 128 as a byte is the f16 1024 + q + 128, minus 1152 exactly, times
+ // d rounded once (as q * d in f32 to f16)
+-static __device__ __forceinline__ void p3_q8(const uint2 q, const uint16_t d, uint32_t out[4]) {
+-    const p3_half2 d2  = __builtin_bit_cast(p3_half2, (uint32_t) d * 0x10001u);
++// both halves of a times the low half of d
++static __device__ __forceinline__ uint32_t p3_mul_lo(const p3_half2 a, const uint32_t d) {
++    const uint32_t a32 = __builtin_bit_cast(uint32_t, a);
++    uint32_t r;
++    asm("v_pk_mul_f16 %0, %1, %2 op_sel_hi:[1,0]" : "=v"(r) : "v"(a32), "v"(d));
++    return r;
++}
++
++static __device__ __forceinline__ void p3_q8(const uint2 q, const uint32_t d32, uint32_t out[4]) {
+     const p3_half2 off = {(_Float16) 1152.0f, (_Float16) 1152.0f};
+     const uint32_t u0 = q.x ^ 0x80808080u, u1 = q.y ^ 0x80808080u;
+-    out[0] = __builtin_bit_cast(uint32_t, (p3_h2(u0, 0x0c010c00u) - off) * d2);
+-    out[1] = __builtin_bit_cast(uint32_t, (p3_h2(u0, 0x0c030c02u) - off) * d2);
+-    out[2] = __builtin_bit_cast(uint32_t, (p3_h2(u1, 0x0c010c00u) - off) * d2);
+-    out[3] = __builtin_bit_cast(uint32_t, (p3_h2(u1, 0x0c030c02u) - off) * d2);
++    out[0] = p3_mul_lo(p3_h2(u0, 0x04010400u) - off, d32);
++    out[1] = p3_mul_lo(p3_h2(u0, 0x04030402u) - off, d32);
++    out[2] = p3_mul_lo(p3_h2(u1, 0x04010400u) - off, d32);
++    out[3] = p3_mul_lo(p3_h2(u1, 0x04030402u) - off, d32);
++}
++
++// Hides a per-lane offset from the loop optimizer: its zero extension stays next to the load, which then takes the scalar base
++// and this register, without a 64-bit add per lane.
++static __device__ __forceinline__ uint32_t p3_opaque(uint32_t & x) {
++    asm("" : "+v"(x));
++    return x;
+ }
+ 
+ // How a K or V row is read. A unit is what one load brings in: ND dims, in groups of 8 that go to different places of the row.
+@@ -112,9 +132,29 @@ template <> struct p3_src<GGML_TYPE_Q8_0> {
+     typedef uint2 raw;
+     static constexpr int ND = 8;
+     static __device__ __forceinline__ int group(const int u, const int) { return u; }
+-    static __device__ __forceinline__ raw load(const char * row, const int u) { return p3_ld8(row + (34 * (u / 4) + 2 + 8 * (u % 4))); }
+-    static __device__ __forceinline__ void expand(const raw q, const char * row, const int u, uint32_t out[1][4]) {
+-        p3_q8(q, *(const p3_u16_a2 *) (row + 34 * (u / 4)), out[0]);
++    // byte offsets in a row of the quants of unit u and of their scale
++    static __device__ __forceinline__ uint32_t qoff(const uint32_t u) { return 34 * (u / 4) + 2 + 8 * (u % 4); }
++    static __device__ __forceinline__ uint32_t doff(const uint32_t u) { return 34 * (u / 4); }
++    static __device__ __forceinline__ void expand(const raw q, const uint32_t d, uint32_t out[1][4]) {
++        p3_q8(q, d, out[0]);
++    }
++    // the same unit of two keys with the scales d0 and d1 (16 bits each), as key pairs per dim: the bytes of the two keys are
++    // put side by side first, so the values come out in place
++    static __device__ __forceinline__ void expand2(const raw q0, const raw q1, const uint32_t d0, const uint32_t d1, uint32_t out[1][8]) {
++        const p3_half2 off = {(_Float16) 1152.0f, (_Float16) 1152.0f};
++        const uint32_t d  = d0 | (d1 << 16);
++        const uint32_t a[2] = {q0.x ^ 0x80808080u, q0.y ^ 0x80808080u};
++        const uint32_t b[2] = {q1.x ^ 0x80808080u, q1.y ^ 0x80808080u};
++#pragma unroll
++        for (int w = 0; w < 2; ++w) {
++#pragma unroll
++            for (int y = 0; y < 2; ++y) {
++                // dims 4 w + 2 y and the next one, of both keys
++                const uint32_t t = __builtin_amdgcn_perm(b[w], a[w], y == 0 ? 0x05010400u : 0x07030602u);
++                out[0][4 * w + 2 * y]     = __builtin_bit_cast(uint32_t, (p3_h2(t, 0x04010400u) - off) * __builtin_bit_cast(p3_half2, d));
++                out[0][4 * w + 2 * y + 1] = __builtin_bit_cast(uint32_t, (p3_h2(t, 0x04030402u) - off) * __builtin_bit_cast(p3_half2, d));
++            }
++        }
+     }
+ };
+ 
+@@ -123,7 +163,8 @@ template <> struct p3_src<GGML_TYPE_IQ4_NL> {
+     typedef uint2 raw;
+     static constexpr int ND = 16;
+     static __device__ __forceinline__ int group(const int u, const int j) { return 4 * (u / 2) + u % 2 + 2 * j; }
+-    static __device__ __forceinline__ raw load(const char * row, const int u) { return p3_ld8(row + (18 * (u / 2) + 2 + 8 * (u % 2))); }
++    static __device__ __forceinline__ uint32_t qoff(const uint32_t u) { return 18 * (u / 2) + 2 + 8 * (u % 2); }
++    static __device__ __forceinline__ uint32_t doff(const uint32_t u) { return 18 * (u / 2); }
+     // 4 codes to the bytes kvalues_iq4nl + 128
+     static __device__ __forceinline__ uint32_t look(const uint32_t q) {
+         const uint32_t q7  = q & 0x07070707u;
+@@ -131,18 +172,30 @@ template <> struct p3_src<GGML_TYPE_IQ4_NL> {
+         const uint32_t vhi = __builtin_amdgcn_perm(0xF1D9C5B5u, 0xA6998D81u, q7);
+         return __builtin_amdgcn_perm(vhi, vlo, 0x03020100u | ((q & 0x08080808u) >> 1));
+     }
+-    static __device__ __forceinline__ void expand(const raw q, const char * row, const int u, uint32_t out[2][4]) {
+-        const uint16_t d = *(const p3_u16_a2 *) (row + 18 * (u / 2));
++    static __device__ __forceinline__ void expand(const raw q, const uint32_t d, uint32_t out[2][4]) {
+ #pragma unroll
+         for (int j = 0; j < 2; ++j) {
+             // p3_q8 takes signed quants
+             p3_q8(make_uint2(look(q.x >> (4 * j)) ^ 0x80808080u, look(q.y >> (4 * j)) ^ 0x80808080u), d, out[j]);
+         }
+     }
++    static __device__ __forceinline__ void expand2(const raw q0, const raw q1, const uint32_t d0, const uint32_t d1, uint32_t out[2][8]) {
++        uint32_t pk[2][2][4];
++        expand(q0, d0, pk[0]);
++        expand(q1, d1, pk[1]);
++#pragma unroll
++        for (int n = 0; n < 2; ++n) {
++#pragma unroll
++            for (int x = 0; x < 4; ++x) {
++                out[n][2 * x]     = __builtin_amdgcn_perm(pk[1][n][x], pk[0][n][x], 0x05040100u);
++                out[n][2 * x + 1] = __builtin_amdgcn_perm(pk[1][n][x], pk[0][n][x], 0x07060302u);
++            }
++        }
++    }
+ };
+ 
+ // The units of one tile held by a thread: K units of one key, V units of a key pair.
+-template <int NT, ggml_type T> struct p3_raw {
++template <int NT, ggml_type T, bool AH> struct p3_raw {
+     typedef p3_src<T> src;
+     static constexpr int NU = P3_D / src::ND;          // units of a row
+     static constexpr int NG = src::ND / 8;             // groups of 8 dims in a unit
+@@ -152,45 +205,89 @@ template <int NT, ggml_type T> struct p3_raw {
+     static constexpr int VP = (VN + NT - 1) / NT;
+     typename src::raw kq[KP];
+     typename src::raw vq[VP][2];
++    // byte offsets in the tile of the quants and of the scales
++    uint32_t kqo[KP], kdo[KP], vqo[VP][2], vdo[VP][2];
++    // the scales come with the quants, ahead of their use
++    static constexpr bool AHEAD = AH;
++    uint32_t kd[KP], vd[VP][2];
++    // K unit of slot j, or -1. A slot that is not full goes to the last threads, the one of V to the first: an even load per wave.
++    static __device__ __forceinline__ int kidx(const int tid, const int j) {
++        if ((j + 1) * NT <= KN) {
++            return tid + j * NT;
++        }
++        const int i = tid + KN - NT;
++        return i >= j * NT ? i : -1;
++    }
++    // every thread has a unit in slot j
++    static constexpr bool kfull(const int j) { return (j + 1) * NT <= KN; }
++    static constexpr bool vfull(const int j) { return (j + 1) * NT <= VN; }
+ };
+ 
+-template <int NT, ggml_type T>
+-static __device__ __forceinline__ void p3_load(p3_raw<NT, T> & r, const int tid, const char * Kt, const int64_t k_nb1,
+-        const char * Vt, const int64_t v_nb1) {
+-    typedef p3_raw<NT, T> R;
++template <int NT, ggml_type T, bool AH>
++static __device__ __forceinline__ void p3_offsets(p3_raw<NT, T, AH> & r, const int tid, const int key0, const int64_t k_nb1, const int64_t v_nb1) {
++    typedef p3_raw<NT, T, AH> R;
+ #pragma unroll
+     for (int j = 0; j < R::KP; ++j) {
+-        const int i = tid + j * NT;
+-        r.kq[j] = {};
+-        if (i < R::KN) {
+-            r.kq[j] = R::src::load(Kt + (i / R::NU) * (int) k_nb1, i % R::NU);
++        const uint32_t i   = (uint32_t) R::kidx(tid, j);
++        const uint32_t row = (i / R::NU + (uint32_t) key0) * (uint32_t) k_nb1;
++        r.kqo[j] = row + R::src::qoff(i % R::NU);
++        r.kdo[j] = row + R::src::doff(i % R::NU);
++    }
++#pragma unroll
++    for (int j = 0; j < R::VP; ++j) {
++        const uint32_t i = (uint32_t) (tid + j * NT);
++#pragma unroll
++        for (int e = 0; e < 2; ++e) {
++            const uint32_t row = (2 * (i % (P3_TILE / 2)) + e + (uint32_t) key0) * (uint32_t) v_nb1;
++            r.vqo[j][e] = row + R::src::qoff(i / (P3_TILE / 2));
++            r.vdo[j][e] = row + R::src::doff(i / (P3_TILE / 2));
++        }
++    }
++}
++
++template <int NT, ggml_type T, bool AH>
++static __device__ __forceinline__ void p3_load(p3_raw<NT, T, AH> & r, const int tid, const char * Kt, const char * Vt) {
++    typedef p3_raw<NT, T, AH> R;
++#pragma unroll
++    for (int j = 0; j < R::KP; ++j) {
++        if (R::kfull(j) || R::kidx(tid, j) >= 0) {
++            r.kq[j] = p3_ld8(Kt, p3_opaque(r.kqo[j]));
++            if constexpr (R::AHEAD) {
++                r.kd[j] = *(const p3_u16_a2 *) (Kt + p3_opaque(r.kdo[j]));
++            }
+         }
+     }
+ #pragma unroll
+     for (int j = 0; j < R::VP; ++j) {
+-        const int i = tid + j * NT;
+ #pragma unroll
+         for (int e = 0; e < 2; ++e) {
+-            r.vq[j][e] = {};
+-            if (i < R::VN) {
+-                r.vq[j][e] = R::src::load(Vt + (2 * (i % (P3_TILE / 2)) + e) * (int) v_nb1, i / (P3_TILE / 2));
++            if (R::vfull(j) || tid + j * NT < R::VN) {
++                r.vq[j][e] = p3_ld8(Vt, p3_opaque(r.vqo[j][e]));
++                if constexpr (R::AHEAD) {
++                    r.vd[j][e] = *(const p3_u16_a2 *) (Vt + p3_opaque(r.vdo[j][e]));
++                }
+             }
+         }
+     }
+ }
+ 
+-// The scales are read here, from cache lines the prefetch brought in.
+-template <int NT, ggml_type T>
+-static __device__ __forceinline__ void p3_store(const p3_raw<NT, T> & r, const int tid, const char * Kt, const int64_t k_nb1,
+-        const char * Vt, const int64_t v_nb1, _Float16 * sK, _Float16 * sV) {
+-    typedef p3_raw<NT, T> R;
++// Without AHEAD the scales are read here, from cache lines the prefetch brought in.
++template <int NT, ggml_type T, bool AH>
++static __device__ __forceinline__ void p3_store(p3_raw<NT, T, AH> & r, const int tid, const char * Kt, const char * Vt, _Float16 * sK, _Float16 * sV) {
++    typedef p3_raw<NT, T, AH> R;
+ #pragma unroll
+     for (int j = 0; j < R::KP; ++j) {
+-        const int i = tid + j * NT;
+-        if (i < R::KN) {
+-            const int key = i / R::NU, u = i % R::NU;
++        const int i = R::kidx(tid, j);
++        if (R::kfull(j) || i >= 0) {
++            const uint32_t key = (uint32_t) i / R::NU, u = (uint32_t) i % R::NU;
+             uint32_t k4[R::NG][4];
+-            R::src::expand(r.kq[j], Kt + key * (int) k_nb1, u, k4);
++            uint32_t d;
++            if constexpr (R::AHEAD) {
++                d = r.kd[j];
++            } else {
++                d = *(const p3_u16_a2 *) (Kt + p3_opaque(r.kdo[j]));
++            }
++            R::src::expand(r.kq[j], d, k4);
+ #pragma unroll
+             for (int n = 0; n < R::NG; ++n) {
+                 *(uint4 *) (sK + key * P3_KSTR + 8 * R::src::group(u, n)) = make_uint4(k4[n][0], k4[n][1], k4[n][2], k4[n][3]);
+@@ -200,21 +297,26 @@ static __device__ __forceinline__ void p3_store(const p3_raw<NT, T> & r, const i
+ #pragma unroll
+     for (int j = 0; j < R::VP; ++j) {
+         const int i = tid + j * NT;
+-        if (i < R::VN) {
+-            const int kp = i % (P3_TILE / 2), u = i / (P3_TILE / 2);
+-            uint32_t pk[2][R::NG][4];
++        if (R::vfull(j) || i < R::VN) {
++            const uint32_t kp = (uint32_t) i % (P3_TILE / 2), u = (uint32_t) i / (P3_TILE / 2);
++            uint32_t d[2];
+ #pragma unroll
+             for (int e = 0; e < 2; ++e) {
+-                R::src::expand(r.vq[j][e], Vt + (2 * kp + e) * (int) v_nb1, u, pk[e]);
++                if constexpr (R::AHEAD) {
++                    d[e] = r.vd[j][e];
++                } else {
++                    d[e] = *(const p3_u16_a2 *) (Vt + p3_opaque(r.vdo[j][e]));
++                }
+             }
++            uint32_t pk[R::NG][8];
++            R::src::expand2(r.vq[j][0], r.vq[j][1], d[0], d[1], pk);
+             // transposed: dim rows, a key pair per dword
+ #pragma unroll
+             for (int n = 0; n < R::NG; ++n) {
+                 const int g = R::src::group(u, n);
+ #pragma unroll
+-                for (int x = 0; x < 4; ++x) {
+-                    *(uint32_t *) (sV + (8 * g + 2 * x    ) * P3_VSTR + 2 * kp) = __builtin_amdgcn_perm(pk[1][n][x], pk[0][n][x], 0x05040100u);
+-                    *(uint32_t *) (sV + (8 * g + 2 * x + 1) * P3_VSTR + 2 * kp) = __builtin_amdgcn_perm(pk[1][n][x], pk[0][n][x], 0x07060302u);
++                for (int x = 0; x < 8; ++x) {
++                    *(uint32_t *) (sV + (8 * g + x) * P3_VSTR + 2 * kp) = pk[n][x];
+                 }
+             }
+         }
+@@ -224,9 +326,10 @@ static __device__ __forceinline__ void p3_store(const p3_raw<NT, T> & r, const i
+ 
+ // Q: f32, token t head h at Q + t * q_nb1 + h * q_nb2 (bytes). K, V: T_KV rows of P3_D, key k of KV head g at
+ // K + k * k_nb1 + g * k_nb2 (bytes). n_kv is a multiple of P3_TILE. blockIdx.z is stream * n_parts + part.
+-// !SPLIT: n_parts = 1, dst f32 [n_stream][n_q][n_heads][P3_D]. Otherwise dst gets the unnormalized sums [n_stream][n_q][n_heads][part][P3_D]
++// !SPLIT: n_parts = 1, n_parts_split is 4 * full blocks + the code of the tokens per block after them (M > 1), dst f32 [n_stream][n_q][n_heads][P3_D]. Otherwise dst gets the unnormalized sums [n_stream][n_q][n_heads][part][P3_D]
+ // and meta their maximum logit and sum of weights, the input of flash_attn_combine_results.
+-template <ggml_type T_KV, int NW, int WAVES_PER_EU, bool PACKED, bool SPLIT>
++// A block stages M tiles between two barriers, tile m by its waves m * NW / M and up.
++template <ggml_type T_KV, int NW, int WAVES_PER_EU, bool PACKED, bool SPLIT, int M>
+ __launch_bounds__(NW * 32, WAVES_PER_EU)
+ static __global__ void p3_attn(
+         const char * __restrict__ Q, const int64_t q_nb1, const int64_t q_nb2, const int64_t q_nb3,
+@@ -237,17 +340,32 @@ static __global__ void p3_attn(
+         float * __restrict__ dst, float2 * __restrict__ meta, const int n_parts_split,
+         const int n_q, const int n_kv, const int n_heads, const float scale) {
+ #if P3_RDNA3
+-    constexpr int NT = NW * 32;
+-    __shared__ __align__(16) _Float16 sK[P3_TILE * P3_KSTR];
+-    __shared__ __align__(16) _Float16 sV[P3_D * P3_VSTR];
++    constexpr int NT = NW * 32 / M; // threads that stage one tile
++    __shared__ __align__(16) _Float16 sK[M * P3_TILE * P3_KSTR];
++    __shared__ __align__(16) _Float16 sV[M * P3_D * P3_VSTR];
+ 
+-    const int tid  = threadIdx.x;
++    const int tid  = threadIdx.x % NT;
++    // wave-uniform, and known as such: the tests on it take no vector instructions
++    const int grp  = M > 1 ? (int) __builtin_amdgcn_readfirstlane(threadIdx.x / NT) : 0;
+     const int lane = tid % 32;
+     const int c    = lane % 16;
+     const int h    = lane / 16;
+     const int kvh  = blockIdx.y;
+ 
+-    const int  qtok  = blockIdx.x * NW + tid / 32;
++    int qtok = blockIdx.x * NW + threadIdx.x / 32;
++    if constexpr (!SPLIT && M > 1) {
++        // The blocks after the full ones hold 8, 12, 16 or 24 tokens, in waves that are spread evenly over the SIMDs.
++        // The other waves only stage.
++        static_assert(NW == 24, "wave patterns are for 24 waves");
++        const int full = n_parts_split >> 2, code = n_parts_split & 3;
++        if ((int) blockIdx.x >= full) {
++            const int  wv  = threadIdx.x / 32;
++            const int  per = code == 0 ? 8 : code == 1 ? 12 : code == 2 ? 16 : 24;
++            const int  idx = code == 0 ? wv / 3 : code == 1 ? wv / 8 * 4 + wv % 8 : code == 2 ? wv - wv / 3 : wv;
++            const bool sel = code == 0 ? wv % 3 == 0 : code == 1 ? wv % 8 < 4 : code == 2 ? wv % 3 != 2 : true;
++            qtok = sel ? full * NW + ((int) blockIdx.x - full) * per + idx : n_q;
++        }
++    }
+     const int  qhead = kvh * P3_GQA + c;
+     const bool live  = qtok < n_q; // wave-uniform
+ 
+@@ -257,7 +375,8 @@ static __global__ void p3_attn(
+     // tiles are dealt out in a fixed stride, so the part of a key (and with it the rounding) does not change when the
+     // padded KV extent or the query width changes (GREEDY-PURITY width purity)
+     const int kv_beg  = part * P3_TILE;
+-    const int kv_step = (SPLIT ? P3_MAX_PARTS : 1) * P3_TILE;
++    const int kv_step = (SPLIT ? P3_MAX_PARTS : M) * P3_TILE;
++    const int kv_grp  = grp * P3_TILE; // of this thread's tile in the staged ones
+ 
+     const char * Kh = K + (int64_t) stream * k_nb3 + (int64_t) kvh * k_nb2;
+     const char * Vh = V + (int64_t) stream * v_nb3 + (int64_t) kvh * v_nb2;
+@@ -270,8 +389,26 @@ static __global__ void p3_attn(
+     }
+     const uint16_t * mrow = PACKED ? (const uint16_t *) (mask + (int64_t) stream * m_nb3 + (int64_t) (live ? qtok : 0) * m_nb1) : nullptr;
+ 
+-    p3_raw<NT, T_KV> raw;
+-    p3_load<NT, T_KV>(raw, tid, Kh + (int64_t) kv_beg * k_nb1, k_nb1, Vh + (int64_t) kv_beg * v_nb1, v_nb1);
++    // scales and cell positions are loaded with the quants. Not with 4 waves: no registers left there.
++    constexpr bool AH = !SPLIT;
++    p3_raw<NT, T_KV, AH> raw;
++    p3_offsets<NT, T_KV, AH>(raw, tid, kv_grp, k_nb1, v_nb1);
++    if (M == 1 || kv_beg + kv_grp < n_kv) {
++        p3_load<NT, T_KV, AH>(raw, tid, Kh + (int64_t) kv_beg * k_nb1, Vh + (int64_t) kv_beg * v_nb1);
++    }
++    _Float16 * sKg = sK + grp * (P3_TILE * P3_KSTR);
++    _Float16 * sVg = sV + grp * (P3_D * P3_VSTR);
++    uint32_t cp_off = (uint32_t) lane * sizeof(int); // of this lane's key in the cell positions of a tile
++    int pos_m[M]; // AH: the cell positions of this lane's keys in the next tiles
++    if constexpr (AH && !PACKED) {
++#pragma unroll
++        for (int m = 0; m < M; ++m) {
++            pos_m[m] = 0;
++            if (kv_beg + m * P3_TILE < n_kv) {
++                pos_m[m] = *(const int *) ((const char *) (cell_pos + kv_beg + m * P3_TILE) + p3_opaque(cp_off));
++            }
++        }
++    }
+ 
+     // Q fragments: dims 16 * g + 0..15 of head c, in base-2 logit units
+     p3_uint8 qf[P3_ND];
+@@ -295,41 +432,96 @@ static __global__ void p3_attn(
+         acc[g] = p3_float8{0, 0, 0, 0, 0, 0, 0, 0};
+     }
+     float m_run = -INFINITY; // the reference maximum of this lane's head (both half-waves agree)
++    // a copy in a second register: two subtractions from different registers pair into one dual instruction
++    float m_two = -INFINITY;
++    if constexpr (!SPLIT) {
++        asm("" : "+v"(m_two));
++    }
++    float m_thr = -INFINITY; // !SPLIT: m_run - 20 (log-2 units)
++    // P exchange: this half-wave's keys go to the even or to the odd halves
++    uint32_t x_lo = h == 0 ? 0x05040100u : 0x01000504u;
++    uint32_t x_hi = h == 0 ? 0x07060302u : 0x03020706u;
++    asm("" : "+v"(x_lo));
++    asm("" : "+v"(x_hi));
++    // the same lane of the other half-wave, as a ds_bpermute index
++    int x_idx = (lane ^ 16) << 2;
++    asm("" : "+v"(x_idx));
++    // the start of S, kept in registers
++    p3_float8 zero8 = {0, 0, 0, 0, 0, 0, 0, 0};
++    asm("" : "+v"(zero8));
+     float l_run = 0.0f;      // the sum of p over this lane's keys
++    bool  no_max = true;     // some head of the wave has no maximum yet (wave-uniform)
+ 
+ const int kv_end = n_kv / P3_TILE * P3_TILE; // = n_kv; spelled out, the register allocation stays clear of spills
+     for (int kv0 = kv_beg; kv0 < kv_end; kv0 += kv_step) {
+         const char * Kt = Kh + (int64_t) kv0 * k_nb1;
+         const char * Vt = Vh + (int64_t) kv0 * v_nb1;
+-        p3_store<NT, T_KV>(raw, tid, Kt, k_nb1, Vt, v_nb1, sK, sV);
+-        // the keys of the tile this wave's token sees, and the additive mask bias of each key (log-2 units)
+-        bool  see;
+-        float m_bias;
+-        if constexpr (PACKED) {
+-            const uint16_t mv = live ? mrow[kv0 + lane] : 0xFC00u; // -inf
+-            see    = live && mv != 0xFC00u;
+-            m_bias = see ? (float) __builtin_bit_cast(_Float16, mv) : -INFINITY;
+-        } else {
+-            const int pos = cell_pos[kv0 + lane];
+-            see    = pos >= lo && pos <= hi;
+-            m_bias = see ? 0.0f : -INFINITY;
++        if (M == 1 || kv0 + kv_grp < n_kv) {
++            p3_store<NT, T_KV, AH>(raw, tid, Kt, Vt, sKg, sVg);
++        }
++        // the keys of each tile this wave's token sees, and the additive mask bias of each key (log-2 units)
++        uint32_t vis_m[M];
++        float    m_bias_m[M];
++#pragma unroll
++        for (int m = 0; m < M; ++m) {
++            vis_m[m]    = 0;
++            m_bias_m[m] = 0.0f; // the derived mask has no bias
++            if (M > 1 && kv0 + m * P3_TILE >= n_kv) {
++                continue;
++            }
++            if constexpr (PACKED) {
++                const uint16_t mv  = live ? mrow[kv0 + m * P3_TILE + lane] : 0xFC00u; // -inf
++                const bool     see = live && mv != 0xFC00u;
++                m_bias_m[m] = see ? (float) __builtin_bit_cast(_Float16, mv) : -INFINITY;
++                vis_m[m]    = (uint32_t) ggml_cuda_ballot(see);
++            } else {
++                int pos;
++                if constexpr (AH) {
++                    pos = pos_m[m];
++                } else {
++                    pos = *(const int *) ((const char *) (cell_pos + kv0 + m * P3_TILE) + p3_opaque(cp_off));
++                }
++                // 39, 41: signed >=, <=
++                vis_m[m] = (uint32_t) __builtin_amdgcn_sicmp(pos, lo, 39) & (uint32_t) __builtin_amdgcn_sicmp(pos, hi, 41);
++            }
+         }
+-        const uint32_t vis = (uint32_t) ggml_cuda_ballot(see);
+         p3_lds_barrier();
+-        // the next tile's loads are in flight during this tile's math
+-        if (kv0 + kv_step < n_kv) {
+-            p3_load<NT, T_KV>(raw, tid, Kt + (int64_t) kv_step * k_nb1, k_nb1, Vt + (int64_t) kv_step * v_nb1, v_nb1);
++        // the next tiles' loads are in flight during this math. !SPLIT: they start after the first sub-tile, when the waves
++        // of the block are no longer in step: issued by all waves at once after the barrier, they hold up the first products.
++        const auto load_next = [&]() __attribute__((always_inline)) {
++            if (kv0 + kv_step + kv_grp < n_kv) {
++                p3_load<NT, T_KV, AH>(raw, tid, Kt + (int64_t) kv_step * k_nb1, Vt + (int64_t) kv_step * v_nb1);
++            }
++            if constexpr (AH && !PACKED) {
++#pragma unroll
++                for (int m = 0; m < M; ++m) {
++                    if (kv0 + kv_step + m * P3_TILE < n_kv) {
++                        pos_m[m] = *(const int *) ((const char *) (cell_pos + kv0 + kv_step + m * P3_TILE) + p3_opaque(cp_off));
++                    }
++                }
++            }
++        };
++        if constexpr (SPLIT) {
++            load_next();
+         }
+ 
+ #pragma unroll
+-        for (int mt = 0; mt < P3_TILE / 16; ++mt) {
++        for (int mm = 0; mm < M * (P3_TILE / 16); ++mm) {
++            const int      m      = mm / (P3_TILE / 16), mt = mm % (P3_TILE / 16);
++            if constexpr (!SPLIT) {
++                if (mm == 1) {
++                    load_next();
++                }
++            }
++            const uint32_t vis    = vis_m[m];
++            const float    m_bias = m_bias_m[m];
+             const uint32_t sub = (vis >> (16 * mt)) & 0xFFFFu; // wave-uniform
+             if (sub == 0) {
+                 continue;
+             }
+             // S^T: keys mt * 16 + 2 * e + h of head c
+-            p3_float8 s = {0, 0, 0, 0, 0, 0, 0, 0};
+-            const _Float16 * kr = sK + (mt * 16 + c) * P3_KSTR;
++            p3_float8 s = zero8;
++            const _Float16 * kr = sK + m * (P3_TILE * P3_KSTR) + (mt * 16 + c) * P3_KSTR;
+ #pragma unroll
+             for (int g = 0; g < P3_ND; g += P3_PF) {
+                 p3_uint8 kf[P3_PF];
+@@ -344,55 +536,93 @@ const int kv_end = n_kv / P3_TILE * P3_TILE; // = n_kv; spelled out, the registe
+                 }
+             }
+             float mx = -INFINITY;
++            if constexpr (PACKED) {
++#pragma unroll
++                for (int e = 0; e < 8; ++e) {
++                    const int bit = 2 * e + h;
++                    const float bias = __shfl(m_bias, mt * 16 + bit, 32);
++                    s[e] = (sub >> bit) & 1u ? s[e] + 1.4426950408889634f * bias : -INFINITY;
++                }
++            } else if (sub != 0xFFFFu) {
++#pragma unroll
++                for (int e = 0; e < 8; ++e) {
++                    s[e] = (sub >> (2 * e + h)) & 1u ? s[e] : -INFINITY;
++                }
++            }
+ #pragma unroll
+             for (int e = 0; e < 8; ++e) {
+-                const int bit = 2 * e + h;
+-                const float bias = __shfl(m_bias, mt * 16 + bit, 32);
+-                s[e] = (sub >> bit) & 1u ? s[e] + 1.4426950408889634f * bias : -INFINITY;
+-                mx   = fmaxf(mx, s[e]);
++                mx = fmaxf(mx, s[e]);
+             }
+-            mx = fmaxf(mx, __shfl_xor(mx, 16, 32));
+ 
+-            // rescale only when some head's maximum grows
++            // rescale only when some head's maximum grows: it does when it grows in one of the two lanes of the head
+             if (__any(mx > m_run)) {
++                mx = fmaxf(mx, __builtin_bit_cast(float, __builtin_amdgcn_ds_bpermute(x_idx, __builtin_bit_cast(int, mx))));
+                 const float m_new = fmaxf(m_run, mx);
+                 const float alpha = m_new == -INFINITY ? 1.0f : __builtin_amdgcn_exp2f(m_run - m_new);
++                if constexpr (SPLIT) {
+ #pragma unroll
+-                for (int g = 0; g < P3_ND; ++g) {
+-                    acc[g] *= alpha;
++                    for (int g = 0; g < P3_ND; ++g) {
++                        acc[g] *= alpha;
++                    }
++                } else {
++                    // as for m_two: the products pair into dual instructions
++                    float alpha_two = alpha;
++                    asm("" : "+v"(alpha_two));
++#pragma unroll
++                    for (int g = 0; g < P3_ND; ++g) {
++#pragma unroll
++                        for (int e = 0; e < 8; ++e) {
++                            acc[g][e] *= e % 2 ? alpha_two : alpha;
++                        }
++                    }
+                 }
+                 l_run *= alpha;
+                 m_run  = m_new;
++                if constexpr (!SPLIT) {
++                    m_two = m_new;
++                    asm("" : "+v"(m_two));
++                    m_thr = m_new - 20.0f;
++                }
++                no_max = __any(m_run == -INFINITY);
+             }
+ 
+             // P of this lane's keys, summed as rounded; then all 16 keys in order in both half-waves
+-            uint32_t own[4];
++            float p[8];
+ #pragma unroll
+-            for (int x = 0; x < 4; ++x) {
+-                p3_half2 p2;
++            for (int e = 0; e < 8; ++e) {
++                p[e] = __builtin_amdgcn_exp2f(s[e] - (!SPLIT && e % 2 ? m_two : m_run));
++            }
++            // exp2(-inf - m_run) is 0, but not for a head that has no maximum yet
++            if (no_max) {
+ #pragma unroll
+-                for (int y = 0; y < 2; ++y) {
+-                    const float sv = s[2 * x + y];
+-                    p2[y]  = (_Float16) (sv == -INFINITY ? 0.0f : __builtin_amdgcn_exp2f(sv - m_run));
+-                    l_run += (float) p2[y];
++                for (int e = 0; e < 8; ++e) {
++                    p[e] = s[e] == -INFINITY ? 0.0f : p[e];
+                 }
++            }
++            uint32_t own[4];
++#pragma unroll
++            for (int x = 0; x < 4; ++x) {
++                const p3_half2 p2 = {(_Float16) p[2 * x], (_Float16) p[2 * x + 1]};
+                 own[x] = __builtin_bit_cast(uint32_t, p2);
++                l_run += (float) p2[0];
++                // l_run += (float) p2[1], read from the high half in place
++                asm("v_fma_mix_f32 %0, %1, 1.0, %0 op_sel:[1,0,0] op_sel_hi:[1,1,0]" : "+v"(l_run) : "v"(own[x]));
+             }
+             p3_uint8 pw;
+ #pragma unroll
+             for (int x = 0; x < 4; ++x) {
+-                const uint32_t oth = __shfl_xor(own[x], 16, 32);
+-                const uint32_t ev  = h == 0 ? own[x] : oth; // keys 4 x + 0, 4 x + 2
+-                const uint32_t od  = h == 0 ? oth : own[x]; // keys 4 x + 1, 4 x + 3
+-                pw[2 * x]     = __builtin_amdgcn_perm(od, ev, 0x05040100u);
+-                pw[2 * x + 1] = __builtin_amdgcn_perm(od, ev, 0x07060302u);
++                const uint32_t oth = (uint32_t) __builtin_amdgcn_ds_bpermute(x_idx, (int) own[x]);
++                pw[2 * x]     = __builtin_amdgcn_perm(oth, own[x], x_lo); // keys 4 x + 0, 4 x + 1
++                pw[2 * x + 1] = __builtin_amdgcn_perm(oth, own[x], x_hi); // keys 4 x + 2, 4 x + 3
+             }
+-            // nothing to add when every p of the wave rounds to zero
+-            if (!__any((own[0] | own[1] | own[2] | own[3]) != 0)) {
+-                continue;
++            // nothing to add when every p of the wave rounds to zero. A score above m_thr has a p that does not.
++            if (SPLIT || !__any(mx > m_thr)) {
++                if (!__any((own[0] | own[1] | own[2] | own[3]) != 0)) {
++                    continue;
++                }
+             }
+             // O^T += V^T P^T: dims 16 * g + 2 * e + h of head c
+-            const _Float16 * vr = sV + c * P3_VSTR + mt * 16;
++            const _Float16 * vr = sV + m * (P3_D * P3_VSTR) + c * P3_VSTR + mt * 16;
+ #pragma unroll
+             for (int g = 0; g < P3_ND; g += P3_PF) {
+                 p3_uint8 vf[P3_PF];
+@@ -518,11 +748,11 @@ bool ggml_cuda_flash_attn_ext_prefill_rdna3_applies(const int device, const ggml
+     return (uintptr_t) Q->data % 16 == 0 && Q->nb[1] % 16 == 0 && Q->nb[2] % 16 == 0 && Q->nb[3] % 16 == 0 &&
+         (uintptr_t) K->data % 2 == 0 && K->nb[1] % 2 == 0 && K->nb[2] % 2 == 0 &&
+         (uintptr_t) V->data % 2 == 0 && V->nb[1] % 2 == 0 && V->nb[2] % 2 == 0 &&
+-        K->nb[1] * P3_TILE <= INT32_MAX && V->nb[1] * P3_TILE <= INT32_MAX;
++        K->nb[1] * P3_STAGE * P3_TILE <= INT32_MAX && V->nb[1] * P3_STAGE * P3_TILE <= INT32_MAX;
+ }
+ 
+-template <ggml_type T_KV, int NW, int WAVES_PER_EU, bool SPLIT>
+-static void p3_launch_t(ggml_backend_cuda_context & ctx, ggml_tensor * dst, float * out, float2 * meta, const int n_parts) {
++template <ggml_type T_KV, int NW, int WAVES_PER_EU, bool SPLIT, int M>
++static void p3_launch_t(ggml_backend_cuda_context & ctx, ggml_tensor * dst, float * out, float2 * meta, const int n_parts, const int arg, const int nx) {
+     const ggml_tensor * Q        = dst->src[0];
+     const ggml_tensor * K        = dst->src[1];
+     const ggml_tensor * V        = dst->src[2];
+@@ -535,7 +765,7 @@ static void p3_launch_t(ggml_backend_cuda_context & ctx, ggml_tensor * dst, floa
+     memcpy(&scale, (const float *) dst->op_params + 0, sizeof(float));
+ 
+     const int  n_q = (int) Q->ne[1];
+-    const dim3 grid((unsigned) ((n_q + NW - 1) / NW), (unsigned) K->ne[2], (unsigned) (n_parts * Q->ne[3]));
++    const dim3 grid((unsigned) nx, (unsigned) K->ne[2], (unsigned) (n_parts * Q->ne[3]));
+     const auto launch = [&](const auto kernel) {
+         kernel<<<grid, NW * 32, 0, ctx.stream()>>>(
+             (const char *) Q->data, Q->nb[1], Q->nb[2], Q->nb[3], (const char *) K->data, K->nb[1], K->nb[2], K->nb[3],
+@@ -543,21 +773,22 @@ static void p3_launch_t(ggml_backend_cuda_context & ctx, ggml_tensor * dst, floa
+             cell_pos ? (const int *) cell_pos->data : nullptr, cell_pos ? (const int *) tok_lo->data : nullptr,
+             cell_pos ? (const int *) tok_hi->data : nullptr,
+             cell_pos ? nullptr : (const char *) mask->data, cell_pos ? 0 : mask->nb[1], cell_pos ? 0 : mask->nb[3],
+-            out, meta, n_parts, n_q, (int) K->ne[1], (int) Q->ne[2], scale);
++            out, meta, arg, n_q, (int) K->ne[1], (int) Q->ne[2], scale);
+         CUDA_CHECK(cudaGetLastError());
+     };
+     if (cell_pos) {
+-        launch(p3_attn<T_KV, NW, WAVES_PER_EU, false, SPLIT>);
++        launch(p3_attn<T_KV, NW, WAVES_PER_EU, false, SPLIT, M>);
+     } else {
+-        launch(p3_attn<T_KV, NW, WAVES_PER_EU, true, SPLIT>);
++        launch(p3_attn<T_KV, NW, WAVES_PER_EU, true, SPLIT, M>);
+     }
+ }
+ 
+-template <int NW, int WAVES_PER_EU, bool SPLIT>
+-static void p3_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, float * out, float2 * meta, const int n_parts) {
++// arg: the kernel's n_parts_split, nx: blocks per KV head and stream
++template <int NW, int WAVES_PER_EU, bool SPLIT, int M = 1>
++static void p3_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, float * out, float2 * meta, const int n_parts, const int arg, const int nx) {
+     switch (dst->src[1]->type) {
+-        case GGML_TYPE_Q8_0:   p3_launch_t<GGML_TYPE_Q8_0,   NW, WAVES_PER_EU, SPLIT>(ctx, dst, out, meta, n_parts); break;
+-        case GGML_TYPE_IQ4_NL: p3_launch_t<GGML_TYPE_IQ4_NL, NW, WAVES_PER_EU, SPLIT>(ctx, dst, out, meta, n_parts); break;
++        case GGML_TYPE_Q8_0:   p3_launch_t<GGML_TYPE_Q8_0,   NW, WAVES_PER_EU, SPLIT, M>(ctx, dst, out, meta, n_parts, arg, nx); break;
++        case GGML_TYPE_IQ4_NL: p3_launch_t<GGML_TYPE_IQ4_NL, NW, WAVES_PER_EU, SPLIT, M>(ctx, dst, out, meta, n_parts, arg, nx); break;
+         default: GGML_ABORT("fatal error");
+     }
+ }
+@@ -571,7 +802,7 @@ static void p3_decode(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+ 
+     ggml_cuda_pool_alloc<float>  parts(ctx.pool(), (size_t) n_parts * ggml_nelements(dst));
+     ggml_cuda_pool_alloc<float2> meta (ctx.pool(), (size_t) n_parts * ggml_nrows(dst));
+-    p3_launch<4, 6, true>(ctx, dst, parts.ptr, meta.ptr, n_parts);
++    p3_launch<4, 6, true>(ctx, dst, parts.ptr, meta.ptr, n_parts, n_parts, (int) (dst->src[0]->ne[1] + 3) / 4);
+ 
+     static const bool combine_q8 = [] { const char * e = getenv("GGML_CUDA_FA_COMBINE_Q8"); return e == nullptr || atoi(e) != 0; }();
+     block_q8_1 *  q8   = nullptr;
+@@ -594,11 +825,32 @@ void ggml_cuda_flash_attn_ext_prefill_rdna3(ggml_backend_cuda_context & ctx, ggm
+         p3_decode(ctx, dst);
+         return;
+     }
+-    // Six waves fit a SIMD, so a WGP holds two blocks of 12 or three of 8: 12 shares a tile among more tokens, 8 fills the
+-    // last round better once there are several.
+-    if (dst->src[0]->ne[1] <= 1152) {
+-        p3_launch<12, 6, false>(ctx, dst, (float *) dst->data, nullptr, 1);
+-    } else {
+-        p3_launch<8, 6, false>(ctx, dst, (float *) dst->data, nullptr, 1);
++    const int n_q   = (int) dst->src[0]->ne[1];
++    float *   out   = (float *) dst->data;
++    const int per_x = (int) (dst->src[1]->ne[2] * dst->src[0]->ne[3]); // blocks per token group
++    if (P3_WGP % per_x != 0) {
++        if (n_q <= 1152) {
++            p3_launch<12, 6, false>(ctx, dst, out, nullptr, 1, 0, (n_q + 11) / 12);
++        } else {
++            p3_launch<8, 6, false>(ctx, dst, out, nullptr, 1, 0, (n_q + 7) / 8);
++        }
++        return;
++    }
++    // Six waves fit a SIMD, 24 a WGP. Whole rounds of one block of 24 tokens per WGP, which stages a tile once for all of them.
++    // The rest also gets one block per WGP, with as few tokens as that allows: the SIMDs hold fewer waves that do math.
++    const int x_max = P3_WGP / per_x;
++    const int full  = n_q / (x_max * 24) * x_max;
++    const int rest  = n_q - full * 24;
++    int code = 3, per = 24;
++    if ((rest + 7) / 8 <= x_max) {
++        code = 0;
++        per  = 8;
++    } else if ((rest + 11) / 12 <= x_max) {
++        code = 1;
++        per  = 12;
++    } else if ((rest + 15) / 16 <= x_max) {
++        code = 2;
++        per  = 16;
+     }
++    p3_launch<24, 6, false, P3_STAGE>(ctx, dst, out, nullptr, 1, 4 * full + code, full + (rest + per - 1) / per);
+ }
