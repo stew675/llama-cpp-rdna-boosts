@@ -19,11 +19,12 @@ NemoChonk Nano-95B-A7B Preview (MXFP4, GSQ-RCO-IQ3_S), Qwen4 35B-A3B GSQ-RCO-IQ3
   optional).  Work continues on local branch **`rdna4-to-rdna3`**.
 * **`~/llama.cpp` is restored to clean r692 `e0e7ee1df` and rebuilt (`build-rocm`) on BOTH `fingon` and
   `halo`** after the last session's scratch experiments.
-* **Branch `rdna4-to-rdna3` is at `4cf7bee4` (pushed to `origin/rdna4-to-rdna3`)** — session 3 (`562ab0ec`)
-  plus the session-4 routed-kquant patch/docs/record (`4cf7bee4`).  The commit drops the 29 raw result `.log`
-  files from tracking (they remain on disk untracked in `wip/rdna4-to-rdna3/results/`, together with the new
-  session-4 raw `.log` files; raw logs are not pushed — ask the maintainer before re-adding any).  Nothing is
-  folded into delivery `patches/`, `release.json`, `WORKLOG.md` or `TODO.md`.
+* **Branch `rdna4-to-rdna3` is up to date on `origin/rdna4-to-rdna3`** — session 3 (`562ab0ec`), the
+  session-4 routed-kquant patch/docs/record (`4cf7bee4`), and the follow-up commits that untracked **all**
+  raw result `.log` files under `wip/rdna4-to-rdna3/results/` and added `wip/rdna4-to-rdna3/results/*.log` to
+  `.gitignore` (the log files remain on disk; records, op-matrix `.txt` and gate `.meta` stay tracked).  Raw
+  logs are not pushed — ask the maintainer before re-adding any.  Nothing is folded into delivery `patches/`,
+  `release.json`, `WORKLOG.md` or `TODO.md`.
 * **Do NOT commit/push/tag/fork-refresh/trigger containers without explicit maintainer permission for new
   work**, and check whether another campaign/session owns the next revision.  Do not touch delivery
   `patches/`, `release.json`, `WORKLOG.md`, block structure, or `TODO.md` without explicit approval.  Never push
