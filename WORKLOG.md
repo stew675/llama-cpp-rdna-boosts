@@ -15,6 +15,62 @@ index below.  That is the whole roll-over: one move, one row.
 
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
+## 261229.029 (r693, wip) -- `q4kw-rdna4-general` session 6: Path B Q8_0/IQ4_XS breadth implemented + validated but opt-in (15-21 % slower than stock RDNA4 paths); op-matrix fixture, q8_0/bf16 KV and server smoke closed; still WIP (no delivery change)
+
+**Campaign only — no delivery `patches/` change, no block, no TODO change, no promotion.**  Work is in
+[`wip/q4kw-rdna4-general/`](wip/q4kw-rdna4-general/README.md); new snapshot
+`patches/2026-12-29-q4kw-r693-q5q6-q8iq4xs-prefill.patch` (sha256 `a996a34e...`, applies cleanly to `~/llama.cpp`
+`rdna-boosts` @ r693 `2596623e1`; full `git diff 2596623e1 HEAD` tree match verified in a clean worktree;
+supersedes session 5's `...q5q6-prefill.patch`, kept).  `~/llama.cpp` branch `wip-q4kw-rdna4` @ `3a375e864` + `build-rocm`.
+
+**Implemented.**  Extended Path B layout-preserving prefill to **Q8_0** (`block_q8_0` int8 `qs[32]` + `d`, 8 blocks
+per 256-value unit) and **IQ4_XS** (`block_iq4_xs` nibbles via the `kvalues_iq4nl` in-register `v_perm_b32`
+biased-F16 codebook, per-32 scale `d*(ls-32)`), by generalizing the Q6_K cooperative kernels into a K-family
+template (`qkw_traits<2/3/4>`, `k_qkw_prefill_f16_coop`/`_coop_swiglu`/`_coop_multi`).  Same-type fused multi/GLU
+guards inherited from the existing machinery (heterogeneous pairs fall back to individual prefill matmuls); Q6_K
+arithmetic unchanged (Q6_K KLD bit-identical).  Added `GGML_CUDA_Q4KW_EXTRA_TYPES=1` (opt-in, default OFF) gating
+Q8_0/IQ4_XS eligibility, plus opt-in `GGML_CUDA_Q4KW_CENSUS=1` (one INFO line per op/type at first launch).  WIP
+test change in `~/llama.cpp` (`tests/test-backend-ops/gemm.cpp`): weighted `weights=true` multiple-of-16 `MUL_MAT`
+eval/perf fixtures for Q4_K/Q5_K/Q6_K/Q8_0/IQ4_XS.
+
+**Finding — extra types default OFF.**  On gfx1201 at the 27B FFN prefill shape (`m=17408,n=512,k=5120`, single
+MUL_MAT, `MULTI=0`, stock -> Q4KW TFLOPS) Q4_K 83.3->95.7 (+14.9 %), Q5_K 80.5->92.3 (+14.6 %), Q6_K 64.6->67.1
+(+3.8 %), but **Q8_0 98.4->83.8 (-14.8 %)** and **IQ4_XS 97.8->81.2 (-17.0 %)** (the down shape `5120x17408` is
+worse: -21.0/-20.7 %).  Stock RDNA4 already has an exact default-on MMB i8 Q8_0 dense path and a fast IQ4_XS MMQ
+path (~98 TFLOPS); the FP16-WMMA family tops out ~80-96.  Model-level `llama-bench` (`r=2`): UD-Q4_K_M stock/default/
+extra pp512 1548.0/**1671.3 (+8.0 %)**/1558.6 (+0.7 %), pp2048 1476.0/**1606.8 (+8.9 %)**/1509.8, pp8192
+1492.1/**1607.5 (+7.7 %)**/1503.5; UD-Q4_K_XL pp512 1499.1/**1640.4 (+9.4 %)**/1563.9 (+4.3 %), pp2048
+1432.5/**1588.6 (+10.9 %)**/1513.1, pp8192 1445.3/**1576.6 (+9.1 %)**/1505.6; Qwen3.8 Q8_0 pp512
+1804.5/1804.5(stock path)/**1491.1 (-17.4 %)**; pp2048/8192 extra -17.4/-16.6 %; `tg128` d0 parity everywhere.
+Quick prompt prompt-eval (DFlash2, 5298 tok): UD-M 1367.3/**1472.5 (+7.7 %)**/1389.0; UD-XL
+1327.9/**1445.0 (+8.8 %)**/1393.7; Q8_0 1587.3/1593.5(stock)/1345.3 (-15.2 %).  So the default arm keeps the
+Q4_K/Q5_K/Q6_K gain and the new types stay available behind the opt-in for validation/other arches only.
+
+**Gates (session 6).**  Prefill family-switch KLD on UD-M: default 0.000288/99.218 % (unchanged/bit-identical;
+control 0.000433/99.088 %), extra 0.000284/99.022 %; UD-XL (new base PPL 6.1922, control 0.000482/98.827 %):
+default 0.000292/99.055 %, extra 0.000330/99.185 %; Qwen3.8 Q8_0 (new base PPL 6.2161, control 0.000394/98.990 %):
+default 0.000000/100 % (stock path), extra 0.000361/99.218 %; Glimmer UD 0.000044/99.609 %, Swift Q4_K_S
+0.000114/99.479 %, Qwen3.8 Q6_K 0.000127/99.479 % re-verified unchanged.  Decode-width ub4 KLD 0.000000/100.000 %
+on UD-M extra, UD-XL default/extra and Q8_0 extra (controls 0.000409/98.627, 0.000392/98.824, 0.000343/99.020).
+`q8_0` KV UD-M prefill KLD default 0.000329/99.153 %, extra 0.000322/99.153 % (control 0.000451/98.794 %); `bf16` KV
+default 0.000313/98.860 %, extra 0.000300/99.153 % (control 0.000435/98.762 %).  Width probe PASS worst maxdiff 0
+on UD-M extra, UD-XL extra, Q8_0 extra, Q6_K default.  `test-backend-ops MUL_MAT` **830/830** for
+`type_a=(q4_K|q5_K|q6_K|q8_0|iq4_xs)` with Q4KW+EXTRA; the new weighted `weights=true` fixture reaches Q4KW for all
+five types (census lines) and passes 5/5 with Q4KW off and on — closes the prior op-matrix caveat.  4-slot
+`llama-server -np 4` UD-Q4_K_M concurrent smoke: 4/4 responses identical (118 chars) across slots and default/extra
+arms, no faults.  Plain + temp-0 DFlash2 spec greedy (full 4.8k prompt, `-n 128`, temp 0 seed 42; spec==plain per
+arm): UD-M stock==extra `601 chars sha=e1b97a9dc517`, default `565 chars sha=c38818d6110c`; UD-XL stock
+`602 sha=93c1c4708e98`, default `534 sha=412b732545a5`, extra `534 sha=7b54a1ae72b3`; Q8_0 stock==default
+`535 sha=2eb597253646`, extra `536 sha=efad2aa9a83e` — near-tie flips recorded honestly; KLD better than control.
+GPU fault journal clean on every run.
+
+**Still open / delegated.**  Multi-device (`-sm tensor`/`-sm layer` 2+ devices) prefill KLD/text/server cannot be
+run on this 1-GPU box and are delegated to the gfx11/multi-device follower (with gfx1100/gfx1151 execution; kernels
+stay `GGML_CUDA_CC_IS_RDNA4`-gated).  Remaining quant types IQ4_NL/Q3_K/IQ3_S/Q4_0/Q5_0 unstarted (IQ4_NL already
+has an exact default-on RDNA4 MMB i8 path — measure first); Path B prefill gap stays deferred to `TODO` #511;
+gfx11 rebase (follower) onto this header; promotion/credit/licensing and maintainer numeric-family/block decision
+owed before anything moves into `patches/`.
+
 ## 261229.028 (r693, wip) -- `TODO` #511 filed for the deferred Q4KW Path B prefill gap; campaign next focus set to Q8_0/IQ4_XS then op-matrix/validation cleanup
 
 **Docs/tracker only — no delivery patch or `release.json` change.**  At the maintainer's request (2026-12-29),
