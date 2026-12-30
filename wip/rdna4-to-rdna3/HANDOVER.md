@@ -60,13 +60,24 @@ GSQ-RCO-IQ3_S), Qwen4 35B-A3B GSQ-RCO-IQ3_S and other quants, Glimmer 1.5 30B Q4
     `patches/2026-12-29-r696-promotion-source.diff`.  Builds rc 0 + `check-shlib-symbols.sh` 16/16 on both
     boxes; GPU journals clean; anchors Qwen4 `01bd36d716b0`, NemoChonk `03538c6bf922`, Glimmer `ffae1bf513fd`,
     Flash-Next `7a8734a9f1a6`.  Multi-device arms remain delegated/owed.
+* **Session 7 (2026-12-30) — I6 MoE plumbing ported/validated experimentally on r696 (NOT folded):** patch
+  `patches/2026-12-30-i6-moe-plumbing-rdna3.diff` (sha256 `c1c87def…`), record
+  `results/r696-i6-moe-plumbing-rdna3.md`, README §S11.  Routed-compact MMQ admits RDNA3_0 (+ IQ bands via
+  `mmq_rdna3_id_iq_bands`), `mm_ids_helper_512_10` admits RDNA3_0, BF16-router 512-expert topk-moe verify fold
+  admits RDNA3_0+RDNA3_5; no new env (existing `GGML_CUDA_DISABLE_MMQ_ROUTED`, `_DISABLE_MMID_512`,
+  `GGML_CUDA_ROUTER_TOPK_RDNA3_VERIFY`, `GGML_CUDA_ROUTER_TOPK`).  `MUL_MAT_ID` op matrix 1805/1805 both boxes;
+  text anchors identical; censuses fire (temporary scratch prints removed; BF16 router census via existing env);
+  timing Qwen4 GSQ ub256 pp512 +0.45 % / pp2048 +0.68 %, mmid helper-cost halo GPU-resident +0.28..0.83 %,
+  Flash-Next halo BF16-router tg128 +0.45 %; shlib 16/16 + GPU faults clean both; both boxes restored clean
+  r696 and rebuilt.  Residual: router+shexp co-launch graph-order reach on NemoChonk; gfx1151 Q8_0 down
+  nwarps=2 packing if it arms.  No delivery patch/release/WORKLOG/TODO/tag/push/fork refresh touched.
 
 ## Next queued work (details/file/line refs/models/oracles in `ITEMS.md`)
 
-1. **I6 — MoE plumbing on gfx1100/gfx1151:** routed-compact MMQ (`mmq_routed_compact_arch_ok` excludes RDNA3_0),
-   `mm_ids_helper_512_10` (RDNA3_5 only; NemoChonk/Flash-Next 512/10), 512-expert/BF16-router topk-moe verify
-   fold (RDNA4-only today), router+shexp co-launch reach/packing (graph-order gap on NemoChonk; gfx1151 Q8_0
-   down nwarps=2 packing if it arms).
+1. **I6 — MoE plumbing on gfx1100/gfx1151:** session 7 ported/validated experimentally (see above / §S11):
+   routed-compact MMQ + IQ bands, `mm_ids_helper_512_10`, BF16-router 512-expert topk-moe verify fold — awaiting
+   the maintainer's fold decision.  Remaining I6 item: router+shexp co-launch reach/packing (graph-order gap on
+   NemoChonk; gfx1151 Q8_0 down nwarps=2 packing if it arms).
 2. **I9 — Flash-Next specifics:** BF16 router/HC/PLE paths, q8_0 indexer keys, gfx1100 arm owed (70.62 GiB >
    fingon host RAM; needs host-pool streaming or bigger box); QSA3 GQA-12 covered by I1/I5.
 3. **I2 — Qwen4 QSA/indexer policy residuals:** decode crossover (`qsa_dense_decode_until`), `indexer_relu_sum`

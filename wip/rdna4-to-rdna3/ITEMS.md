@@ -302,6 +302,21 @@ README §S9; patches `patches/2026-12-29-i5-*.diff`):**
 
 ## I6 — MoE plumbing on RDNA3_0
 
+**Progress 2026-12-30 session 7 — experimental (not folded; record `results/r696-i6-moe-plumbing-rdna3.md`, README §S11, patch `patches/2026-12-30-i6-moe-plumbing-rdna3.diff` sha256 `c1c87def…`):**
+* **Routed-compact MMQ** — `mmq_routed_compact_arch_ok` admits RDNA3_0; `mmq_rdna3_id_iq_bands` gives RDNA3_0 the
+  wide IQ bands too (RDNA3_5 keeps its measured plain path).  Qwen4 GSQ ub256 (routed-MMQ path) pp512 +0.45 % /
+  pp2048 +0.68 %; census `compact_routed type=iq3_s J=16` on gfx1100 (temporary print removed) vs off under
+  `GGML_CUDA_DISABLE_MMQ_ROUTED=1`.
+* **`mm_ids_helper_512_10`** — admits RDNA3_0; helper-cost isolation on halo GPU-resident NemoChonk +0.28..0.83 % pp;
+  census `mmid_512_10 fired n_tokens=512` on gfx1100 NemoChonk MXFP4; `GGML_CUDA_DISABLE_MMID_512=1` control.
+* **512-expert / BF16-router topk-moe verify fold** — RDNA3 admission now admits BF16 routers (and F32 <=512 as
+  before) on RDNA3_0+RDNA3_5; halo Flash-Next census `n_experts 512 T 1/2/3/4 bf16: folded` vs `plain topk`
+  under `GGML_CUDA_ROUTER_TOPK_RDNA3_VERIFY=0` / `GGML_CUDA_ROUTER_TOPK=0`; Flash-Next tg128 +0.45 %.
+* **Validation:** `MUL_MAT_ID` op matrix 1805/1805 both boxes; anchors unchanged (Qwen4 `01bd36d716b0`, NemoChonk
+  `03538c6bf922`, Flash-Next `7a8734a9f1a6` plain+MTP); shlib 16/16 + GPU faults clean both; builds rc 0; both
+  boxes restored clean r696 + rebuilt.  **Still open:** router+shexp co-launch graph-order reach (NemoChonk),
+  gfx1151 Q8_0 down nwarps=2 packing if it arms.
+
 * **Routed-compact MMQ** (`mmq.cuh:939-1046`, `:1226-1241`): `mmq_routed_compact_arch_ok` is
   `RDNA3_5 || RDNA4`; RDNA3_0 is excluded (the RDNA3_0 MMQ config table exists, but the compact routed tile
   enumeration was never enabled there).  Affects routed expert prefill for both families on the types that stay

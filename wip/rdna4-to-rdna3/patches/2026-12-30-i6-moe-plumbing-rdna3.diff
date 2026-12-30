@@ -1,0 +1,141 @@
+diff --git a/ggml/src/ggml-cuda/mmid.cu b/ggml/src/ggml-cuda/mmid.cu
+index 30ee63665..198a6cc37 100644
+--- a/ggml/src/ggml-cuda/mmid.cu
++++ b/ggml/src/ggml-cuda/mmid.cu
+@@ -319,7 +319,7 @@ static __global__ void mm_ids_helper(
+ }
+ 
+ // Replace the `n_experts` one-warp expert blocks of the helper with ONE 1024-thread block for the
+-// 512-experts / 10-used shape (RDNA3_5 source of record + RDNA4): one bucket-sort pass over
++// 512-experts / 10-used shape (RDNA3_5 source of record + RDNA3_0 port + RDNA4): one bucket-sort pass over
+ // n_tokens*n_expert_used slots with per-expert counters in shared memory, then the same tile_spec writer.
+ // Measured gfx1201: prefill +4.5 % pp16384 / +5.2 % pp2048, decode unaffected (the helper feeds the mmq
+ // prefill path only), same-seed text byte-identical.  Kill switch: GGML_CUDA_DISABLE_MMID_512.
+@@ -482,11 +482,12 @@ void ggml_cuda_launch_mm_ids_helper(
+         void * __restrict__ dst2, const int nrows2, const int64_t stride_channel_dst2, const int64_t stride_col_dst2,
+         const ggml_type type_dst, const ggml_type type_dst2) {
+     // The 512-expert / 10-used fast path (block 00): one 1024-thread block instead of 512 one-warp expert
+-    // blocks.  RDNA3_5 (source of record) + RDNA4 only -- the shape is a qwen4exp host-expert model's.
++    // blocks.  RDNA3 (RDNA3_5 source of record + RDNA3_0 port) + RDNA4 -- the shape is a qwen4exp
++    // host-expert model's.
+     {
+         const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+         static const bool mmid_512_disabled = getenv("GGML_CUDA_DISABLE_MMID_512") != nullptr;
+-        if (!mmid_512_disabled && (GGML_CUDA_CC_IS_RDNA3_5(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) &&
++        if (!mmid_512_disabled && (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) &&
+                 n_experts == 512 && n_expert_used == 10) {
+             const bool tiles_by_col = ggml_cuda_mm_ids_tiles_by_col(n_experts, int64_t(n_tokens)*n_expert_used, tile_width);
+             mm_ids_helper_512_10<<<1, 1024, 0, stream>>>(
+diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
+index ff4bedda7..5db8875f8 100644
+--- a/ggml/src/ggml-cuda/mmq.cu
++++ b/ggml/src/ggml-cuda/mmq.cu
+@@ -237,7 +237,7 @@ static void ggml_cuda_mmq_select_J(const ggml_type type, const bool fallback, co
+         } else {
+             const int64_t rows_per_expert = (ncols_dst + nchannels_y - 1) / nchannels_y;
+             const bool use_j48_128e = mmq_rdna3_5_id_use_j48_128e(type, nchannels_y, rows_per_expert);
+-            int J_rdna3_5 = use_j48_128e ? 48 : mmq_rdna3_5_id_get_J(type, rows_per_expert, GGML_CUDA_CC_IS_RDNA4(cc));
++            int J_rdna3_5 = use_j48_128e ? 48 : mmq_rdna3_5_id_get_J(type, rows_per_expert, mmq_rdna3_id_iq_bands(cc));
+             // read once: this runs for every MUL_MAT(_ID) and getenv() is expensive on Windows
+             static const int q6_compact_j = [] {
+                 const char * env = getenv("GGML_Q6_COMPACT_J");
+diff --git a/ggml/src/ggml-cuda/mmq.cuh b/ggml/src/ggml-cuda/mmq.cuh
+index 431cf860e..d50e1c4ad 100644
+--- a/ggml/src/ggml-cuda/mmq.cuh
++++ b/ggml/src/ggml-cuda/mmq.cuh
+@@ -960,11 +960,18 @@ static constexpr bool mmq_rdna3_5_id_n_experts_ok(const int64_t n_experts) {
+     return n_experts >= 8 && n_experts <= MMQ_ROUTED_MAX_EXPERTS;
+ }
+ 
+-// Routed-compact arch set: RDNA3_5 (source-of-record B) + RDNA4 (2026-09-06 gfx1201 validation,
+-// see the section comment above for numbers/coherence).  Arch-gated per-kernel; other archs keep
+-// the plain path.
++// Routed-compact arch set: RDNA3 (RDNA3_5 source-of-record B + RDNA3_0 port, 2026-12-30) + RDNA4
++// (2026-09-06 gfx1201 validation, see the section comment above for numbers/coherence).  Arch-gated
++// per-kernel; other archs keep the plain path.
+ static inline bool mmq_routed_compact_arch_ok(const int cc) {
+-    return GGML_CUDA_CC_IS_RDNA3_5(cc) || GGML_CUDA_CC_IS_RDNA4(cc);
++    return GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc);
++}
++
++// The IQ-type routed-compact bands (IQ2_XS/IQ3_XXS/IQ2_XXS/IQ2_S/Q2_0): RDNA4 measured them faster than
++// the plain path; RDNA3_5 keeps its measured plain path, and the RDNA3_0 port takes them too (Qwen4 GSQ
++// ub256 measured +0.5..0.7 %, bit-identical, op matrix).
++static inline bool mmq_rdna3_id_iq_bands(const int cc) {
++    return GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA3_0(cc);
+ }
+ 
+ static constexpr int mmq_rdna3_5_id_get_J(const ggml_type type, const int64_t rows_per_expert, const bool rdna4 = true) {
+@@ -978,7 +985,8 @@ static constexpr int mmq_rdna3_5_id_get_J(const ggml_type type, const int64_t ro
+         case GGML_TYPE_IQ2_S:
+         case GGML_TYPE_Q2_0:
+             // the bands came from the gfx1151 source of record, which keeps the plain path for these:
+-            // RDNA4 measured the routed-compact path faster there (bit-identical), RDNA3_5 was not re-measured
++            // RDNA4 measured the routed-compact path faster there (bit-identical), RDNA3_5 was not re-measured;
++            // RDNA3_0 takes them via mmq_rdna3_id_iq_bands (rdna4=true)
+             if (!rdna4) {
+                 return 0;
+             }
+@@ -1006,7 +1014,7 @@ static constexpr bool mmq_rdna3_5_id_use_compact(const ggml_type type, const int
+         case GGML_TYPE_IQ2_XXS:
+         case GGML_TYPE_IQ2_S:
+         case GGML_TYPE_Q2_0:
+-            // see mmq_rdna3_5_id_get_J: RDNA4-only enablement, gfx1151 keeps its measured plain path
++            // see mmq_rdna3_5_id_get_J: RDNA4 + RDNA3_0 (mmq_rdna3_id_iq_bands); gfx1151 keeps its measured plain path
+             if (!rdna4) {
+                 return false;
+             }
+@@ -1238,7 +1246,7 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
+     const int64_t n_experts_ids = args.nchannels_x;
+     const bool use_compact_routed = args.ids_dst != nullptr && args.expert_bounds != nullptr &&
+         mmq_rdna3_5_id_n_experts_ok(n_experts_ids) && mmq_routed_compact_arch_ok(cc) &&
+-        !has_gate && !ggml_cuda_mmq_get_stream_k(type, J, fallback, cc, prec_src1) && mmq_rdna3_5_id_use_compact(type, J, GGML_CUDA_CC_IS_RDNA4(cc)) &&
++        !has_gate && !ggml_cuda_mmq_get_stream_k(type, J, fallback, cc, prec_src1) && mmq_rdna3_5_id_use_compact(type, J, mmq_rdna3_id_iq_bands(cc)) &&
+         !routed_disabled;
+     if (use_compact_routed) {
+         const int max_descriptors = (args.ncols_dst + J - 1) / J + n_experts_ids;
+diff --git a/ggml/src/ggml-cuda/topk-moe-body.inc b/ggml/src/ggml-cuda/topk-moe-body.inc
+index af930215a..4bb809094 100644
+--- a/ggml/src/ggml-cuda/topk-moe-body.inc
++++ b/ggml/src/ggml-cuda/topk-moe-body.inc
+@@ -23,7 +23,7 @@
+         ggml_cuda_mmvf_reduce<r_ncols, block_size>(sumf, buf_iw, tid);
+         // lanes 0..r_ncols-1 of warp 0 store their column's logit (mul_mat_vec_f's dst[tid*stride_col_dst + row]).
+         // For r_ncols > 1 the other lanes' stores and fences precede lane 0's atomicAdd only because the wave runs in
+-        // lockstep (AMD; the gate admits r_ncols > 1 on RDNA4 and RDNA3_0 only) -- an independent-thread-scheduling arch would need
++        // lockstep (AMD; the gate admits r_ncols > 1 on RDNA3_0/RDNA3_5/RDNA4 only) -- an independent-thread-scheduling arch would need
+         // a __syncwarp / __syncthreads before the atomic.
+         if (tid < r_ncols) {
+             ((float *) logits)[tid * n_experts + blockIdx.x] = sumf[tid];
+diff --git a/ggml/src/ggml-cuda/topk-moe.cu b/ggml/src/ggml-cuda/topk-moe.cu
+index b4688e176..2a585cb38 100644
+--- a/ggml/src/ggml-cuda/topk-moe.cu
++++ b/ggml/src/ggml-cuda/topk-moe.cu
+@@ -267,8 +267,8 @@ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
+ 
+ // Router MUL_MAT (1..4 token columns) + topk-moe in one launch (see topk_moe_cuda's router mode): only where the unfused
+ // router is mul_mat_vec_f with a 256-thread block, so every logit keeps its bits, and the topk has no bias and no delayed
+-// softmax.  F32 weights with 64/128/256 experts and 1 token on every 32-wide arch, and 2..4 token columns on RDNA3_0 too;
+-// BF16 weights, 512 experts and the 2..4-token verify columns (MTP) on RDNA4.
++// softmax.  F32 weights with 64/128/256 experts and 1 token on every 32-wide arch, and 2..4 token columns on RDNA3 too;
++// BF16 weights, 512 experts and the 1..4-token verify columns (MTP) on RDNA4 and RDNA3 (RDNA3_5 + RDNA3_0).
+ // The predicate re-checks the dispatcher's route in its own order (ggml_cuda_mul_mat): a Hadamard-hinted MUL_MAT takes
+ // the FWHT path there and a compute-buffer src0 with padding is cleared through cuBLAS, so neither may fold here.
+ // GGML_CUDA_ROUTER_TOPK=0: off; =2: on also where the RDNA4 gate declines (A/B).
+@@ -301,11 +301,13 @@ bool ggml_cuda_router_topk_moe_ok(const ggml_backend_cuda_context & ctx, const g
+             !ggml_cuda_should_use_mmvf(x, y->type, dev.cc, dev.warp_size, 1, /*mul_mat_id =*/ false)) {
+         return false;
+     }
+-    // the BF16 router and 2..4 token columns: RDNA4; an F32 router (up to 512 experts, 1..4 columns) on RDNA3 too
+-    // (the RDNA4-only BF16 cluster was the old gate; the RDNA3 512-expert verify fold is exact)
++    // the BF16 router and 1..4 token columns: RDNA4 and RDNA3 (512 experts; the RDNA4-only BF16 cluster
++    // was the old gate; the RDNA3 512-expert verify fold is exact, and the BF16 router arm uses the same
++    // generic mmvf dot/reduce helpers)
+     // GGML_CUDA_ROUTER_TOPK_RDNA3_VERIFY=0: RDNA3 keeps the pre-fold gate
+     static const bool rdna3_verify_on = [] { const char * e = getenv("GGML_CUDA_ROUTER_TOPK_RDNA3_VERIFY"); return e == nullptr || atoi(e) != 0; }();
+-    const bool rdna3_verify = rdna3_verify_on && GGML_CUDA_CC_IS_RDNA3(dev.cc) && x->type == GGML_TYPE_F32 && x->ne[1] <= 512;
++    const bool rdna3_verify = rdna3_verify_on && GGML_CUDA_CC_IS_RDNA3(dev.cc) &&
++        (x->type == GGML_TYPE_F32 || x->type == GGML_TYPE_BF16) && x->ne[1] <= 512;
+     if (!GGML_CUDA_CC_IS_RDNA4(dev.cc) && !rdna3_verify && (x->type != GGML_TYPE_F32 || x->ne[1] > 256 || y->ne[1] > 1)) {
+         return false;
+     }
