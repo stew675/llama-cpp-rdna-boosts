@@ -15,6 +15,31 @@ index below.  That is the whole roll-over: one move, one row.
 
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
+## 261230.005 (r698) -- PR #691 (`rdna4-few-row-wmma-fix`, `@tmiland`) assessed and DECLINED; superseded by the r698 Q8_1 cache-key fix, no delivery change
+
+**No patch, no release, no `release.json` change.**  PR #691 was filed against the r692 tree and proposes
+returning 0 for RDNA4 in `ggml_cuda_mmq_few_min_ncols()` (with a new `GGML_CUDA_MMQ_FEW_RDNA4=1` escape) to
+stop 9..16-token batches producing repeated punctuation on a Qwen4 REAP hybrid model, claiming the RDNA4
+few-row WMMA kernel computes wrong results.
+
+**Assessment on the current `v20-96585a55b-r698` tree** (gfx1201, ROCm 10.2, `ROCBLAS_USE_HIPBLASLT=0`): the
+actual root cause is already fixed by r698's integrated PR #689 (261230.003) -- the few-row WMMA path keyed
+its cached Q8_1 activation as a constant layout although DS4 (Q4_K/Q5_K) and D4 (Q6_K/IQ4_NL) store sums
+differently, so a shared `src1` mixing both families read the wrong layout.  `Qwen3.8-27B-UD-Q4_K_M` at the
+16-token prompt `The capital of France is the city of` fires `mmq_few_wmma` for `q4_K`/`q5_K`/`q6_K`/`iq4_nl`
+and `mmq_few_multi n=2 ncols=16` (census), and reads identical normal text with default and
+`GGML_CUDA_RDNA_FEW_WAVES=0`.  `test-backend-ops -o MUL_MAT` on gfx1201 passes `q4_K` 231/231, `q5_K`
+162/162, `q6_K` 135/135 and `iq4_nl` 104/104 (includes the few-row `n=3,4,8,9,16` shapes); local Qwen4
+`UD-Q4_K_XL`/`Q4_K_M` short prompts are normal on both arms (and the local `UD-Q4_K_XL` 16-token graph does
+not reach `mmq_few_wmma` at all).  No kernel arithmetic defect remains on r698, so the proposed guard would
+only disable a validated exact RDNA4 matmul band by default and add an undocumented env var.
+
+**Outcome.**  PR #691 CLOSED as not planned with the evidence and re-entry conditions posted; submission
+preserved whole in `archive/work/rdna4-few-row-wmma-fix/` (`README.md`, patch, `RESOLUTION.md`), no `wip/` stub.
+Re-entry: reproduce on r698+ with the exact model/prompt, the `GGML_CUDA_RDNA_FEW_WAVES_LOG=1 -lv 4` census
+proving the few-row path ran, and an op-level failing oracle at n=9..16; then fix the kernel or cut a narrow
+guarded change against the current tree with the documented env var and gates.
+
 ## 261230.004 (r698) -- release actions: `v20-96585a55b-r698` tagged/pushed, personal fork `rdna-boosts` refreshed and pushed, GitHub Release published; container image publish/verify owed
 
 **Release state.**  Promotion commit `f818a4bc07bf01c7fa45e0a10e9e8c67d7bcab7c` on `main` (pushed to
