@@ -15,6 +15,54 @@ index below.  That is the whole roll-over: one move, one row.
 
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
+## 261229.026 (r693, wip) -- `q4kw-rdna4-general` session 5: Path A-vs-B evaluated; **layout-preserving prefill (Path B) selected**, stock decode parity; new snapshot on r693; still opt-in WIP (no delivery change)
+
+**Campaign only — no delivery `patches/` change, no block, no TODO handle, no promotion.**  Work is in
+[`wip/q4kw-rdna4-general/`](wip/q4kw-rdna4-general/README.md); new snapshot
+`patches/2026-12-29-q4kw-r693-layout-preserving.patch` (sha256 `776621c4...`, applies to `~/llama.cpp` `rdna-boosts`
+@ r693 `2596623e1`; supersedes session 4's `2026-12-29-q4kw-r693-breadth-decode.patch`, kept).  `~/llama.cpp` branch
+`wip-q4kw-rdna4` @ `0fb7a1c75` + `build-rocm` carry the working tree.
+
+**Path A (repacked layout, evaluated, not selected).**  Session-4 baseline Glimmer INT4-Q4_K: pp512 1457.28 ->
+1827.90 (+25.4 %), tg128 37.28 -> 36.23 (-2.8 %).  Added T=1 specialized decode kernels (decode/glu/multi only
+output token 0's `v=0` dot; token-0 arithmetic unchanged) and a T=1 32-thread quantizer (one warp per 256-value
+block, token-0 slots, bit-identical per-32 scales/quants); NWARPS scan 4=36.80, 8=36.96, 16=37.00, 32=36.95
+(Glimmer tg128).  Best A = NWARPS 16 + T=1 quantizer: tg128 **37.05 t/s (-0.6 % vs stock 37.28)**; greedy hash
+`dfd9a851fc53` unchanged.  Remaining ~0.18 ms/token is the standalone quant launch chain (4/layer, ~0.3 ms/token);
+closing it needs quant fused into norm/GLU producers.  Path A was not selected because it keeps the in-place
+`sizeof(q4kw_tile) == 16*sizeof(block_q4_K)` constraint and a nonzero decode numeric family.
+
+**Path B (selected).**  Prefill kernels now take `const block_q4_K *`, read the original row-major weight layout
+directly and dequantise into WMMA fragments on the fly (`hdr` from the block's first 16 bytes; `q4kw_load_qs`
+reproduces the repack's exact nibble/byte arrangement, so prefill arithmetic is bit-identical to session 4's
+prefill).  Dispatch is `T > 32` only — decode/verify `T <= 32` is untouched stock MMVQ/MMQ/few-row/test dispatch.
+Removed the repack kernel/mutex/sets, `q4kw_tile`/`q8_g256_tile`, INT32 decode kernels, 4 MiB activation cache
+fields/hooks, and the `ggml-cuda.cu` free/prepare/invalidate hooks; fusion guards in try-fuse/mmq/norm/mm are
+width-aware.  No weight repack, no persistent extra VRAM, stock load cost; prefill f16_tile pool scratch only
+(~21 MiB ub512 / ~82 MiB ub2048 on Glimmer).
+
+**Measured Path B (gfx1201, 1x R9700, f16 KV, sequential).**  Glimmer INT4-Q4_K: pp512 1462.12 -> **1772.61 t/s
+(+21.2 %)**, pp2048 1397.63 -> **1708.58 (+22.2 %)**, pp8192 1388.61 -> **1672.62 (+20.4 %)**, tg128 d0 37.26 ->
+37.23, d4096 36.64 -> 36.63, d16384 36.17 -> 36.18, d65536 34.65 -> 34.64 (parity).  Glimmer UD-Q4_K_XL pp512
+1371.13 -> **1659.21 (+21.0 %)**; Swift Q4_K_S pp512 1476.28 -> **1719.98 (+16.5 %)**, pp2048 +16.0 %, pp8192
++16.0 %, tg128 34.55 -> 34.52; Qwen3.8 UD-Q4_K_M pp512 1558.66 -> **1626.06 (+4.3 %)**; Qwen4 35B-A3B flat
+(4369 -> 4344 pp512, 107.9 -> 107.6 tg128, noise).  4.8k quick prompt prompt-eval: Glimmer INT4 1396.07 ->
+1626.37 t/s (+16.5 %), Qwen3.8 UD 1371.07 -> 1420.87 t/s (+3.6 %) (generation eval is not apples-to-apples because
+the prefill family switch changes draft proposals/acceptance).  Path B retains ~85 % of Path A's prefill gain with
+exact stock decode.
+
+**Gates (final snapshot).**  Prefill family-switch KLD PASS: Glimmer UD 0.000044/99.609 % (control 0.000340/99.251 %),
+Swift 0.000120/99.185 % (control 0.000388/98.827 %); **decode-width ub4 KLD PASS 0.000000 / 100.000 %** on both
+(stock decode; controls 0.000396/99.216 % and 0.000439/98.627 %); width probe PASS worst maxdiff 0 (flat + boundary,
+Glimmer INT4 + Swift); plain greedy hash identical (Glimmer `dfd9a851fc53`, Swift `db556809f0e6`), temp-0 DFlash2
+spec text identical (Glimmer `15e83e079e74`, Qwen3.8 UD `d765fa744575`); `test-backend-ops MUL_MAT type_a=q4_K`
+229/229; GPU journal clean.
+
+**Open.**  Path B prefill gap ~3-4 % vs Path A (coalescing/staging of original-layout row reads is a possible
+follow-up); Q5_K/Q6_K/Q8_0/IQ4_NL breadth (now free of the in-place size constraint); gfx11 port;
+multi-device/cross-arch validation; promotion/credit/licensing and maintainer decision.  Recommendation for Item 2:
+continue on Path B's layout-preserving pattern.
+
 ## 261229.025 (r693, wip) -- `q4kw-rdna4-general` session 4: multi-projection fusion wired, per-32 decode scales, cache persistence, norm fusion, breadth gates; snapshot on r693; still opt-in WIP (no delivery change)
 
 **Campaign only — no delivery `patches/` change, no block, no TODO handle.**  Work is in
