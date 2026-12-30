@@ -1,0 +1,98 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Tue, 29 Dec 2026 22:20:22 +0000
+Subject: [PATCH] server: whole prompt ubatches go to the prompts with the
+ fewest tokens left (recurrent / hybrid models)
+
+A continuing prompt of a recurrent / hybrid model takes whole ubatches only.  With more prompts than the step has room for
+whole ubatches (two are enough when -b == -ub), the fair share was rounded up to one ubatch and the lowest slots took every
+step: a 1.6K follow-up waited 19 s for the 100K cold prompt of a lower slot.  The ubatches now go to the prompts with the
+fewest tokens left; a prompt that got nothing for 4 steps in a row goes first.  Steps with a decoding slot, and steps with
+room for every prompt, are unchanged.  LLAMA_SERVER_PREFILL_SHORT_FIRST=0 turns it off.
+---
+ tools/server/server-context.cpp | 55 +++++++++++++++++++++++++++++++++
+ 1 file changed, 55 insertions(+)
+
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 484b2a4890..5997e57dca 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1333,6 +1333,15 @@ private:
+     bool    prefill_step_prev  = false; // the step that just finished carried prompt tokens
+     bool    prefill_idle_prev  = false; // the previous step was a deferred (decode-only) step
+ 
++    // LLAMA_SERVER_PREFILL_SHORT_FIRST (on unless 0): when a recurrent / hybrid model has more prompts to read than
++    // the step has whole ubatches, the ubatches go to the prompts with the fewest tokens left.  See
++    // share_prompt_ubatches().
++    const bool prefill_short_first = [] {
++        const char * e = getenv("LLAMA_SERVER_PREFILL_SHORT_FIRST");
++        return e == nullptr || atoi(e) != 0;
++    }();
++    std::vector<int32_t> prefill_skipped; // per slot: steps in a row that gave its prompt nothing
++
+     // rotating start for the fair-share walk, so the tie-break is not always slot 0
+     int32_t slot_next = 0;
+ 
+@@ -2895,6 +2904,48 @@ private:
+         compact_solo_slot();
+     }
+ 
++    // A prompt of a recurrent / hybrid model that goes on past this step takes whole ubatches only (the fill loop,
++    // issue #538), so a step has room for budget/n_ubatch of them.  With more prompts than that (two are enough when
++    // -b == -ub) the fair share is less than an ubatch, each prompt is rounded up to one, and the lowest slots took
++    // every step: a short follow-up waited for the whole cold prompt of a lower slot.  Give the ubatches to the
++    // prompts with the fewest tokens left instead.  A prompt that got nothing for 4 steps in a row goes first.
++    // Returns false when there is room for every prompt, or for no whole ubatch, or when a request is paused (it may
++    // not be able to resume yet, and a step whose ubatches all went to it would be empty); the fair share applies then.
++    bool share_prompt_ubatches(std::vector<int32_t> & prompt_budget, int32_t budget, std::vector<size_t> active, const std::vector<int64_t> & remaining) {
++        const int32_t n_ubatch = llama_n_ubatch(ctx_tgt);
++        const bool is_paused = std::any_of(active.begin(), active.end(), [&](size_t k) { return slots[k].state == SLOT_STATE_PREEMPTED; });
++        if (!prefill_short_first || !model_recurrent || is_paused || n_ubatch <= 0 || budget < n_ubatch || (int32_t) active.size() <= budget / n_ubatch) {
++            prefill_skipped.clear();
++            return false;
++        }
++        prefill_skipped.resize(slots.size(), 0);
++
++        std::vector<int64_t> left(slots.size(), 0);
++        for (const size_t k : active) {
++            const auto & s = slots[k];
++            left[k] = remaining[k];
++            if (s.state == SLOT_STATE_STARTED && s.task->params.cache_prompt) {
++                // not started yet: the part it has in the cache is not read again
++                left[k] -= (int64_t) s.prompt.tokens.get_common_prefix(s.task->tokens);
++            }
++            left[k] = std::max<int64_t>(left[k], 1);
++        }
++
++        std::stable_sort(active.begin(), active.end(), [&](size_t a, size_t b) {
++            const bool wait_a = prefill_skipped[a] >= 4;
++            const bool wait_b = prefill_skipped[b] >= 4;
++            return wait_a != wait_b ? wait_a : left[a] < left[b];
++        });
++
++        for (const size_t k : active) {
++            const int32_t take = left[k] <= budget ? (int32_t) left[k] : budget / n_ubatch * n_ubatch;
++            prompt_budget[k]   = take;
++            budget            -= take;
++            prefill_skipped[k] = take > 0 ? 0 : prefill_skipped[k] + 1;
++        }
++        return true;
++    }
++
+     // Max-min fair (water-filling) split of the prompt window across the slots that still have prompt tokens
+     // to place.  Each pass gives every remaining slot budget/n_active tokens; a slot that needs less leaves
+     // the difference in the pool, and the pool is shared again among the slots that can still use it.  The
+@@ -2954,6 +3005,10 @@ private:
+             remaining[k] = r;
+         }
+ 
++        if (share_prompt_ubatches(prompt_budget, budget, active, remaining)) {
++            return;
++        }
++
+         // No permanent starvation: even when the decode tokens have committed the whole window (only
+         // possible when n_parallel is at or above n_batch), every active prompt still gets one token.  The
+         // batch then exceeds n_batch by at most n_active tokens and the outer llama_process() loop splits it
+-- 
+2.53.0
+
