@@ -19,13 +19,11 @@ NemoChonk Nano-95B-A7B Preview (MXFP4, GSQ-RCO-IQ3_S), Qwen4 35B-A3B GSQ-RCO-IQ3
   optional).  Work continues on local branch **`rdna4-to-rdna3`**.
 * **`~/llama.cpp` is restored to clean r692 `e0e7ee1df` and rebuilt (`build-rocm`) on BOTH `fingon` and
   `halo`** after the last session's scratch experiments.
-* **The delivery repo working tree was committed as `562ab0ec` ("Add changes") during session 4** (session-3
-  work plus early session-4 logs); check `git status` first and do not lose the session-4 additions: they are
-  currently uncommitted/untracked — the routed-kquant patch `wip/rdna4-to-rdna3/patches/2026-12-29-routed-kquant-gfx11.diff`,
-  its result logs/record under `wip/rdna4-to-rdna3/results/`, and the matching updates to
-  `wip/rdna4-to-rdna3/{README,ITEMS,HANDOVER}.md`, `wip/CAMPAIGNS.md`, `wip/rdna4-to-rdna3/patches/README.md`,
-  `wip/rdna4-to-rdna3/results/README.md`.  Nothing is folded into delivery `patches/`, `release.json`,
-  `WORKLOG.md` or `TODO.md`; no push was made.
+* **Branch `rdna4-to-rdna3` is at `4cf7bee4` (pushed to `origin/rdna4-to-rdna3`)** — session 3 (`562ab0ec`)
+  plus the session-4 routed-kquant patch/docs/record (`4cf7bee4`).  The commit drops the 29 raw result `.log`
+  files from tracking (they remain on disk untracked in `wip/rdna4-to-rdna3/results/`, together with the new
+  session-4 raw `.log` files; raw logs are not pushed — ask the maintainer before re-adding any).  Nothing is
+  folded into delivery `patches/`, `release.json`, `WORKLOG.md` or `TODO.md`.
 * **Do NOT commit/push/tag/fork-refresh/trigger containers without explicit maintainer permission for new
   work**, and check whether another campaign/session owns the next revision.  Do not touch delivery
   `patches/`, `release.json`, `WORKLOG.md`, block structure, or `TODO.md` without explicit approval.  Never push
@@ -71,7 +69,7 @@ NemoChonk Nano-95B-A7B Preview (MXFP4, GSQ-RCO-IQ3_S), Qwen4 35B-A3B GSQ-RCO-IQ3
       fires the path); Q4KW breadth (`Q5_K`/`Q6_K`/`Q8_0`/`IQ4_NL`, routed/MoE Q4_K); RDNA4 decode-parity
       re-measure.  gfx1151 `MMQ_FEW_MULTI` census fires, text identical, op matrix 229/229, pp16 flat/noise;
       gfx1151 `MMQ_FEW` Q4_K `2xint2` loader gap remains (mirrored gfx11 fragment layout).
-  * **I3 residual — routed k-quants on gfx11 (session 4, experimental, not folded):**
+  * **I3 residual — routed k-quants on gfx11 (session 4, experimental, not folded; committed/pushed as `4cf7bee4`):**
     `patches/2026-12-29-routed-kquant-gfx11.diff` (sha256 `44974976…`) extends the gfx11 routed-exact harness
     with `Q4_K`/`Q5_K`/`Q6_K` (`WTYPE 9..11`) in both gemm and fused GLU, matching the dense gfx11 k-quant
     arithmetic (DS4 for Q4_K/Q5_K, D4 + per-16 scales for Q6_K); no new env (existing `GGML_CUDA_MMB_ROUTED=0`
