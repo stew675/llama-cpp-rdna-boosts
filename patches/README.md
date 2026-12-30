@@ -53,6 +53,54 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261230.001 amendment (r697, `wip/gemma4-26b-perf/` promotion): exact Gemma4 26B-A4B QAT RDNA4 fixes — derived-mask FA preload/tile skip, dense Q4_0 large-row rpb=8, MoE Q4_0 RDNA4 rows-abreast + exact VDR-2 lean decode (`0004` + `0012` + `0014`)
+
+**What it carries.**  Rebased the Gemma4 26B-A4B QAT campaign onto r696 and folded the exact candidate by
+last-touch into existing layer blocks (no block added, renumbered or retired; no new env var, CLI option,
+`#define` or `TODO`; `0300` unchanged).  Every change is arithmetic-exact / bit-identical — there is no
+numeric-policy exception and no non-exact default.
+
+* **FA derived-mask preload + per-query-tile skip (`0004`, `ggml/src/ggml-cuda/fattn-mma-f16.cuh`).**
+  The derived-mask path preloads per-CTA `tok_lo`/`tok_hi` in shared memory, uses an `int2` `cell_pos`, and
+  classifies each query tile as all-visible or all-masked so the fully-visible mask loader/add and fully-masked
+  KV tiles are skipped.  The shared derived-mask preload/bounds run **after** `Q_B` is loaded and synced:
+  with `Q_in_reg=true` (the baseline head-512 row) `tile_K` aliases `tile_Q`, and the mask/derived tail lies
+  inside the `tile_Q` allocation, so the pre-fix placement corrupted the Q tile (pre-fill point read KLD
+  0.011733 / 97.198 %).  The baseline head-512 row is kept (`Q_in_reg=true`); the non-exact fast head-512 row
+  is not carried.
+* **Dense Q4_0 large-row decode (`0014`, `ggml/src/ggml-cuda/mmvq.cu`).**  `GGML_TYPE_Q4_0` joins the exact
+  two-row `ncols_dst == 1` path; when `nrows_x % 8 == 0 && nrows_x >= 8*GGML_MMVQ_RDNA4_WEIGHT_MIN_BLOCKS` it
+  selects rpb=8 (the Gemma4 attn_q/k/v 8192+ row concat), otherwise rpb=2.  Rows are independent and keep
+  their one-warp arithmetic.
+* **MoE Q4_0 RDNA4 decode (`0012`, `ggml/src/ggml-cuda/mmvq-moe.cu`).**  Enables the existing `rows_abreast`
+  path on RDNA4 (`RDNA2 || RDNA4`) and adds the exact VDR-2 lean kernel
+  `mul_mat_vec_q_moe_q4_0_lean<2,false|true>` for resident F32 no-fusion gate_up and `red_dst`-fold down
+  decode (same rows-abreast arithmetic and warp reduction); the generic kernel remains for cold/CPU-pool/
+  shared/fusion cases.
+
+**Placement.**  `scripts/fold-into-blocks.py --fix-whitespace` onto the r696 chain (`base` `96585a55b`, old tip
+`a44257902`, new tree `b8c71b8eebfc65c81845091591bf8d7c2a23c5a3`, derived tip `1dce914f4`): block `0004`
+`ggml/src/ggml-cuda/fattn-mma-f16.cuh`; `0012` `ggml/src/ggml-cuda/mmvq-moe.cu`; `0014`
+`ggml/src/ggml-cuda/mmvq.cu`.  No block added/renumbered/retired; closure 17 within ratchet 32, block syntax
+73 within 76, rung reconciliation 0 unexplained / 0 moved / 0 new, whitespace OK.
+
+**Evidence (tree `b8c71b8eebfc65c81845091591bf8d7c2a23c5a3`, derived tip `1dce914f4`, release
+`v20-96585a55b-r697`).**  Calibrated in-domain Google prefill **0.000000 / 100.000 %** and decode-width ub8
+**-0.000000 / 100.000 %** against the r695 bases recorded on the same upstream base `96585a55b` (the r696
+delivery changes are elsewhere/inert on this path); Unsloth moved-path (`--allow-base-mismatch`) prefill and
+decode both **-0.000000 / 100.000 %**; canonical `gate-prefill-logits.sh` **0.000000 / 100.000 %**;
+`MUL_MAT` Q4_0 **131/131**, `MUL_MAT_ID` Q4_0 **146/146**; `FLASH_ATTN_EXT` derived **47/47**, hsk=512
+**73/73**; `test-logits-width-probe` **width_purity=PASS, worst maxdiff 0** (flat + boundary); greedy text
+Google `149 chars sha=f6d00647c9c7` (identical to r695) and coherence 4B Q8_0 `111 chars sha=7e6229b260f6`;
+MTP four-axis Protocol A `none == draft-mtp` on R / P / C / K (`2410a21f3f75` / `4ee8cc6513e5` /
+`cc067c8ccfd9` / `5ebd156073f6`); `llama-batched-bench -npl 1,4,8` rc 0.  Whole-set clean `all` build rc 0;
+`validate-set.sh` PASS; `check-shlib-symbols.sh` 16/16; `check-gen-docs.sh` OK; `check-credit.sh` PASS;
+`gate-optional-build.sh` SKIP; GPU journal clean over the session window (the 2026-12-29 10:39 journal fault
+predates this session).  Fresh Google `llama-bench` range vs the Vulkan reference is recorded in `WORKLOG.md`
+261230.001.  Records: `INVARIANTS.md` r697; `GREEDY-PURITY.md` §149; `scripts/numeric-defaults.tsv` row
+`r697-gemma4-exact`; campaign archived at `archive/work/gemma4-26b-perf/`; `wip/fa-longkv-prefill/` remains
+parked and untouched.
+
 ### 261229.036 amendment (r696, `wip/rdna4-to-rdna3/` promotion): gfx11 I5 sparse prefill + derived indexer + RDNA3_0 indexer4 default, I3 routed k-quants, I4 NemoChonk exact fusions, I8 Q4KW gfx11 opt-in + gfx1151 `MMQ_FEW_MULTI` (`0006` + `0007` + `0011` + `0012` + `0014` + `0016` + `0019`)
 
 **What it carries.**  Rebased the campaign branch onto r695 and folded the validated changes by last-touch into

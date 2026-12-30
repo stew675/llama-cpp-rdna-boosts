@@ -1,4 +1,4 @@
-From cf5f21b8e1a907616b92df1a1139944571488eb5 Mon Sep 17 00:00:00 2001
+From 5e94c237691c87adfd7a78d003a6edae4b0862d5 Mon Sep 17 00:00:00 2001
 From: Stew Forster <ci@rdna-boosts.invalid>
 Date: Sun, 6 Dec 2026 22:37:43 -0600
 Subject: [PATCH 12/20] rdna-boosts: block 0012: the model/loader/graph/context
@@ -551,7 +551,7 @@ Nano UD-Q4_K_XL 2x R9700 -sm tensor q8_0 -ub 1024 vs LLAMA_NEMOCHONK_SPARSE_ATTN
  ggml/src/ggml-cuda/mmq.cu                     |   900 +-
  ggml/src/ggml-cuda/mmvf.cu                    |     6 +-
  ggml/src/ggml-cuda/mmvq-ksplit-body.inc       |   150 +-
- ggml/src/ggml-cuda/mmvq-moe.cu                |   496 +-
+ ggml/src/ggml-cuda/mmvq-moe.cu                |   610 +-
  ggml/src/ggml-cuda/mmvq.cu                    |    43 +-
  ggml/src/ggml-cuda/mmvq.cuh                   |     3 +-
  ggml/src/ggml-cuda/moe-expert-cache.cu        | 19619 +++++++++++++++-
@@ -656,7 +656,7 @@ Nano UD-Q4_K_XL 2x R9700 -sm tensor q8_0 -ub 1024 vs LLAMA_NEMOCHONK_SPARSE_ATTN
  tests/test-sched-nosplit.cpp                  |   788 +
  tools/cli/cli.cpp                             |     6 +
  tools/completion/completion.cpp               |     8 +-
- 170 files changed, 49783 insertions(+), 2248 deletions(-)
+ 170 files changed, 49894 insertions(+), 2251 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/gdn-conv-body.inc
  create mode 100644 ggml/src/ggml-cuda/moe-host-pool-overflow-plan.h
  create mode 100644 ggml/src/ggml-cuda/moe-span-ring-plan.h
@@ -22468,7 +22468,7 @@ index 607656fb4..6711cf9c7 100644
                  }
              }
 diff --git a/ggml/src/ggml-cuda/mmvq-moe.cu b/ggml/src/ggml-cuda/mmvq-moe.cu
-index c519beb53..3e2c5305b 100644
+index c519beb53..8cb32abff 100644
 --- a/ggml/src/ggml-cuda/mmvq-moe.cu
 +++ b/ggml/src/ggml-cuda/mmvq-moe.cu
 @@ -7,12 +7,80 @@
@@ -22788,7 +22788,7 @@ index c519beb53..3e2c5305b 100644
      const uint32_t channel_y = fastmodulo(channel_dst, nchannels_y);
  
      const block_q8_1 * y = ((const block_q8_1 *) vy) + channel_y*stride_channel_y + token_idx*stride_col_y;
-@@ -164,8 +373,6 @@ static __global__ void mul_mat_vec_q_moe(
+@@ -164,13 +373,11 @@ static __global__ void mul_mat_vec_q_moe(
      // past the expert's last row -- into the next expert, and off the end of the tensor for the last
      // expert of the last host tensor (a cold read sources the pinned master in place).  Clamping the item
      // count skips them and leaves the valid-row accumulation order unchanged.
@@ -22797,6 +22797,13 @@ index c519beb53..3e2c5305b 100644
      const int n_items    = rows_valid * blocks_per_row_x;
      const int n_groups = warp_size / (qi/vdr);
      const int kqs      = vdr * (threadIdx.x % (qi/vdr));
+-#if defined(RDNA2)
+-    // RDNA2: the item loop below costs a divide per (row, K-block) item and keeps one dot product in flight.
++#if defined(RDNA2) || defined(RDNA4)
++    // RDNA2/RDNA4: the item loop below costs a divide per (row, K-block) item and keeps one dot product in flight.
+     // Walk the K-blocks with the rows of the block side by side instead.  A thread group g takes the items
+     // it == g (mod n_groups), so in row i it takes the K-blocks kbx == g - i*blocks_per_row_x (mod n_groups), in
+     // rising order: each row's partial sum is built from the same K-blocks in the same order as the item loop
 @@ -254,7 +461,8 @@ static __global__ void mul_mat_vec_q_moe(
      if (threadIdx.x < c_rows_per_block && (c_rows_per_block == 1 || uint32_t(row0 + threadIdx.x) < nrows_x)) {
          float result = tmp[threadIdx.x];
@@ -22911,7 +22918,7 @@ index c519beb53..3e2c5305b 100644
                      float amax = fabsf(xi);
                      amax = warp_reduce_max<QK8_1>(amax);
                      const float  d = amax / 127.0f;
-@@ -406,7 +570,8 @@ static __global__ void mul_mat_vec_q_moe(
+@@ -406,15 +570,94 @@ static __global__ void mul_mat_vec_q_moe(
      }
  
      if constexpr (!has_fusion) {
@@ -22921,8 +22928,86 @@ index c519beb53..3e2c5305b 100644
      } else if constexpr (type != GGML_TYPE_NVFP4) {
          GGML_UNUSED_VARS(x_scale, gate_scale);
      }
-@@ -414,7 +579,7 @@ static __global__ void mul_mat_vec_q_moe(
+ }
  
++// Lean exact Q4_0 MoE decode kernel: the resident F32 no-fusion (gate_up) and red_dst-fold (down)
++// cases of mul_mat_vec_q_moe on RDNA4, with the same VDR-2 rows-abreast arithmetic and warp
++// reduction.  It drops the cold/CPU-pool/fusion branches the generic kernel carries.
++template <int RPB, bool RED_FOLD>
++__launch_bounds__(32, 1)
++static __global__ void mul_mat_vec_q_moe_q4_0_lean(
++        const void * GGML_CUDA_RESTRICT vx_ptr, const void * GGML_CUDA_RESTRICT vy_ptr,
++        const int32_t * GGML_CUDA_RESTRICT ids_ptr, const ggml_cuda_mm_fusion_args_device fusion,
++        float * GGML_CUDA_RESTRICT dst,
++        const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t nrows_x,
++        const uint32_t stride_row_x, const uint32_t stride_channel_x,
++        const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
++        const uint32_t nchannels_dst) {
++    constexpr int qk = QK4_0;
++    constexpr int qi = QI4_0;
++    constexpr int vdr = VDR_Q4_0_Q8_1_MMVQ;
++    constexpr int warp_size = 32;
++    const int lane  = threadIdx.x;
++    const int row0  = RPB*(int) blockIdx.x;
++    if (row0 >= (int) nrows_x) {
++        return;
++    }
++    const int rows_valid = min(RPB, (int) nrows_x - row0);
++    const int blocks_per_row_x = ncols_x / qk;
++    const uint32_t channel_dst = blockIdx.y;
++
++    ggml_cuda_pdl_sync();
++    const int32_t raw_id = ids_ptr[channel_dst];
++    if (raw_id < 0) {
++        if (lane < RPB && row0 + lane < (int) nrows_x) {
++            dst[int64_t(channel_dst)*stride_channel_dst + row0 + lane] = 0.0f;
++        }
++        if constexpr (RED_FOLD) {
++            mul_mat_vec_q_moe_red_dst_step(fusion, dst, GGML_TYPE_F32, stride_channel_dst, nchannels_dst, row0, rows_valid);
++        }
++        return;
++    }
++    const uint32_t channel_x = (uint32_t) raw_id;
++    const uint32_t channel_y = fastmodulo(channel_dst, nchannels_y);
++    const block_q8_1 * y = ((const block_q8_1 *) vy_ptr) + channel_y*stride_channel_y;
++    const int kbx_offset = (int) (channel_x*stride_channel_x + (uint32_t) row0*stride_row_x);
++
++    float tmp[RPB];
++#pragma unroll
++    for (int i = 0; i < RPB; ++i) {
++        tmp[i] = 0.0f;
++    }
++    const int n_groups = warp_size / (qi/vdr);
++    const int g        = lane / (qi/vdr);
++    const int kqs      = vdr * (lane % (qi/vdr));
++    int kb0[RPB];
++#pragma unroll
++    for (int i = 0; i < RPB; ++i) {
++        kb0[i] = i < rows_valid ? ((g - i*blocks_per_row_x) & (n_groups - 1)) : blocks_per_row_x;
++    }
++    for (int k0 = 0; k0 < blocks_per_row_x; k0 += n_groups) {
++#pragma unroll
++        for (int i = 0; i < RPB; ++i) {
++            const int kbx = kb0[i] + k0;
++            if (kbx < blocks_per_row_x) {
++                const int kby = kbx * (qk/QK8_1);
++                tmp[i] += vec_dot_q4_0_q8_1(vx_ptr, &y[kby], kbx_offset + i*stride_row_x + kbx, kqs);
++            }
++        }
++    }
++    ggml_cuda_pdl_lc();
++#pragma unroll
++    for (int i = 0; i < RPB; ++i) {
++        tmp[i] = i == 0 ? warp_reduce_sum<warp_size, true>(tmp[i]) : warp_reduce_sum<warp_size>(tmp[i]);
++    }
++    if (lane < RPB && row0 + lane < (int) nrows_x) {
++        dst[int64_t(channel_dst)*stride_channel_dst + row0 + lane] = tmp[lane];
++    }
++    if constexpr (RED_FOLD) {
++        mul_mat_vec_q_moe_red_dst_step(fusion, dst, GGML_TYPE_F32, stride_channel_dst, nchannels_dst, row0, rows_valid);
++    }
++}
++
  template <ggml_type type>
  void mul_mat_vec_q_moe_launch(
 -        const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
@@ -22930,7 +23015,7 @@ index c519beb53..3e2c5305b 100644
          const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t nrows_x,
          const uint32_t stride_row_x, const uint32_t stride_col_y, const uint32_t stride_col_dst,
          const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
-@@ -429,8 +594,12 @@ void mul_mat_vec_q_moe_launch(
+@@ -429,8 +672,12 @@ void mul_mat_vec_q_moe_launch(
      // too (without it the fused kernel would index the compact gate arena with a cold (host) expert id).
      void *  cold_base  = nullptr;
      int64_t n_res_cold = 0;
@@ -22943,7 +23028,7 @@ index c519beb53..3e2c5305b 100644
      if (moe_cache_enabled()) {
          (void) moe_cache_get_cold(vx, &cold_base, &n_res_cold, &cold_channel_bytes, &cold_row_bytes);
          if (fusion.gate != nullptr) {
-@@ -440,6 +609,7 @@ void mul_mat_vec_q_moe_launch(
+@@ -440,6 +687,7 @@ void mul_mat_vec_q_moe_launch(
      }
      GGML_ASSERT(fusion.gate == nullptr || fusion.gate_ids != nullptr);
      // The kernel indexes in type-block units; the cold geometry is reported in bytes.
@@ -22951,9 +23036,12 @@ index c519beb53..3e2c5305b 100644
      const uint32_t cold_channel_stride      = cold_channel_bytes      > 0 ? (uint32_t) (cold_channel_bytes      / ts) : 0;
      const uint32_t cold_row_stride          = cold_row_bytes          > 0 ? (uint32_t) (cold_row_bytes          / ts) : 0;
      const uint32_t cold_gate_channel_stride = cold_gate_channel_bytes > 0 ? (uint32_t) (cold_gate_channel_bytes / ts) : 0;
-@@ -523,16 +693,25 @@ void mul_mat_vec_q_moe_launch(
+@@ -521,18 +769,27 @@ void mul_mat_vec_q_moe_launch(
+     // RDNA2: rows side by side in the kernel's K loop (see mul_mat_vec_q_moe).  GGML_CUDA_MOE_ROWS_ABREAST=0: off.
+     static const bool rows_abreast_on = [] { const char * e = getenv("GGML_CUDA_MOE_ROWS_ABREAST"); return e == nullptr || atoi(e) != 0; }();
      ggml_cuda_mm_fusion_args_device fusion_k = fusion;
-     fusion_k.moe_rows_abreast = rows_abreast_on && GGML_CUDA_CC_IS_RDNA2(ggml_cuda_info().devices[dev].cc);
+-    fusion_k.moe_rows_abreast = rows_abreast_on && GGML_CUDA_CC_IS_RDNA2(ggml_cuda_info().devices[dev].cc);
++    fusion_k.moe_rows_abreast = rows_abreast_on && (GGML_CUDA_CC_IS_RDNA2(ggml_cuda_info().devices[dev].cc) || GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[dev].cc));
  
 -    const auto launch = [&](auto rpb_c, auto fusion_c) {
 +    const auto launch_raw = [&](auto rpb_c, auto fusion_c,
@@ -22981,7 +23069,7 @@ index c519beb53..3e2c5305b 100644
      };
      const auto launch_rpb = [&](auto rpb_c) {
          if (has_fusion) {
-@@ -541,19 +720,164 @@ void mul_mat_vec_q_moe_launch(
+@@ -541,19 +798,194 @@ void mul_mat_vec_q_moe_launch(
              launch(rpb_c, std::false_type{});
          }
      };
@@ -23056,6 +23144,36 @@ index c519beb53..3e2c5305b 100644
 +        }
 +    }
 +
++    if constexpr (type == GGML_TYPE_Q4_0) {
++        const bool lean_ok = type_dst == GGML_TYPE_F32 && ncols_dst == 1 &&
++            ids != nullptr && cold_base == nullptr && cold_gate_base == nullptr &&
++            !cpu_lctx.active && cpu_fb_up_ids == nullptr && rpb == 2 &&
++            fusion_k.moe_rows_abreast &&
++            fusion.gate == nullptr && fusion.gate_ids == nullptr && fusion.shared_up == nullptr &&
++            fusion.x_bias == nullptr && fusion.gate_bias == nullptr &&
++            fusion.x_scale == nullptr && fusion.gate_scale == nullptr && !fusion.x_scale_channel_dst &&
++            fusion.glu_q8 == nullptr && fusion.shared_glu_q8 == nullptr &&
++            fusion.dst_gate == nullptr && fusion.conv_input == nullptr &&
++            (fusion.red_dst == nullptr || fusion.red_dst_type == GGML_TYPE_F32);
++        if (lean_ok) {
++            if (fusion.red_dst != nullptr) {
++                ggml_cuda_kernel_launch(mul_mat_vec_q_moe_q4_0_lean<2, true>, launch_params,
++                    vx, vy, ids, fusion_k, (float *) dst,
++                    (uint32_t) ncols_x, nchannels_y, (uint32_t) nrows_x,
++                    (uint32_t) stride_row_x, (uint32_t) stride_channel_x,
++                    (uint32_t) stride_channel_y, (uint32_t) stride_channel_dst,
++                    (uint32_t) nchannels_dst);
++            } else {
++                ggml_cuda_kernel_launch(mul_mat_vec_q_moe_q4_0_lean<2, false>, launch_params,
++                    vx, vy, ids, fusion_k, (float *) dst,
++                    (uint32_t) ncols_x, nchannels_y, (uint32_t) nrows_x,
++                    (uint32_t) stride_row_x, (uint32_t) stride_channel_x,
++                    (uint32_t) stride_channel_y, (uint32_t) stride_channel_dst,
++                    (uint32_t) nchannels_dst);
++            }
++            return;
++        }
++    }
      switch (rpb) {
          case 2:  launch_rpb(std::integral_constant<int, 2>{});  break;
          case 4:  launch_rpb(std::integral_constant<int, 4>{});  break;
