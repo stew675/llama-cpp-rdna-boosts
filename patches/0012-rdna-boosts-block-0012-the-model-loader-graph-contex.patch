@@ -1,4 +1,4 @@
-From 7ec12f42cafa0250b28a11cef51899f89c0ad188 Mon Sep 17 00:00:00 2001
+From 9c75b97aa59e946ba7da788d2ffcd8a9c6d3862d Mon Sep 17 00:00:00 2001
 From: Stew Forster <ci@rdna-boosts.invalid>
 Date: Sun, 6 Dec 2026 22:37:43 -0600
 Subject: [PATCH 12/20] rdna-boosts: block 0012: the model/loader/graph/context
@@ -512,7 +512,7 @@ Nano UD-Q4_K_XL 2x R9700 -sm tensor q8_0 -ub 1024 vs LLAMA_NEMOCHONK_SPARSE_ATTN
  ggml/src/ggml-cuda/cpy.cuh                    |     2 +
  ggml/src/ggml-cuda/dsv4-hc.cu                 |   176 +-
  ggml/src/ggml-cuda/fattn-qsa.cu               |   112 +
- ggml/src/ggml-cuda/fattn-qsa3.cu              |   131 +-
+ ggml/src/ggml-cuda/fattn-qsa3.cu              |   165 +-
  ggml/src/ggml-cuda/fattn-rdna-policy.cu       |    13 +
  ggml/src/ggml-cuda/fattn-rdna.cuh             |     1 +
  ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh   |    36 +
@@ -656,7 +656,7 @@ Nano UD-Q4_K_XL 2x R9700 -sm tensor q8_0 -ub 1024 vs LLAMA_NEMOCHONK_SPARSE_ATTN
  tests/test-sched-nosplit.cpp                  |   788 +
  tools/cli/cli.cpp                             |     6 +
  tools/completion/completion.cpp               |     8 +-
- 170 files changed, 50114 insertions(+), 2259 deletions(-)
+ 170 files changed, 50146 insertions(+), 2261 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/gdn-conv-body.inc
  create mode 100644 ggml/src/ggml-cuda/moe-host-pool-overflow-plan.h
  create mode 100644 ggml/src/ggml-cuda/moe-span-ring-plan.h
@@ -6627,7 +6627,7 @@ index e89e30cff..638bd45b7 100644
          (Q->ne[0] == 64 || Q->ne[0] == 128 || Q->ne[0] == 256);
  }
 diff --git a/ggml/src/ggml-cuda/fattn-qsa3.cu b/ggml/src/ggml-cuda/fattn-qsa3.cu
-index 089717319..76e620b5f 100644
+index 089717319..c54760cff 100644
 --- a/ggml/src/ggml-cuda/fattn-qsa3.cu
 +++ b/ggml/src/ggml-cuda/fattn-qsa3.cu
 @@ -77,6 +77,7 @@ static __device__ __forceinline__ v8f qsa3_wmma_f16(const qsa3_frag_t a, const q
@@ -6718,7 +6718,41 @@ index 089717319..76e620b5f 100644
      *reinterpret_cast<uint2 *>(o) = make_uint2((uint32_t) v[0] | ((uint32_t) v[1] << 16), (uint32_t) v[2] | ((uint32_t) v[3] << 16));
  }
  
-@@ -412,7 +431,65 @@ static __global__ __launch_bounds__(256) void qsa3_pack_values_q8_0_kernel(
+@@ -388,6 +407,33 @@ static __global__ __launch_bounds__(256) void qsa3_pack_keys_q8_0_kernel(
+     *reinterpret_cast<uint4 *>(d + 8) = *reinterpret_cast<const uint4 *>(tmp + 8);
+ }
+ 
++// Fused Q4_0 dequant + pack for D=256 (8 block_q4_0 per head row): avoids materializing
++// F32/F16 intermediate cast buffers in the compute graph for a q4_0 KV cache (issue #693).
++static __global__ __launch_bounds__(256) void qsa3_pack_keys_q4_0_kernel(
++        const block_q4_0 * __restrict__ nat, uint16_t * __restrict__ pk, const int H, const int N) {
++    const int q = N >> 2;
++    const int total = H * q * 64;
++    const int t = blockIdx.x * blockDim.x + threadIdx.x;
++    if (t >= total) return;
++    const int n0 = t & 3;
++    const int j  = (t >> 2) & 15;             // 16-elem chunk in [0, 15]; 2 chunks per block_q4_0
++    const int r  = t >> 6;
++    const int qq = r % q;
++    const int h  = r / q;
++    const block_q4_0 * blk = nat + ((size_t) h + (size_t) H * (4 * qq + n0)) * 8 + (j >> 1);
++    const float d = __half2float(blk->d);
++    const bool hi = (j & 1) != 0;
++    uint16_t tmp[16];
++#pragma unroll
++    for (int a = 0; a < 16; ++a) {
++        const int qv = (hi ? (int)(blk->qs[a] >> 4) : (int)(blk->qs[a] & 0x0F)) - 8;
++        tmp[a] = qsa3_f2h(d * (float) qv);
++    }
++    uint16_t * dst = pk + (size_t) 16 * n0 + (size_t) 64 * j + (size_t) 1024 * ((size_t) qq + (size_t) q * h);
++    *reinterpret_cast<uint4 *>(dst)     = *reinterpret_cast<const uint4 *>(tmp);
++    *reinterpret_cast<uint4 *>(dst + 8) = *reinterpret_cast<const uint4 *>(tmp + 8);
++}
++
+ static __global__ __launch_bounds__(256) void qsa3_pack_values_q8_0_kernel(
+         const block_q8_0 * __restrict__ nat, uint16_t * __restrict__ pv, const int H, const int N) {
+     const int q = N >> 2;
+@@ -412,7 +458,65 @@ static __global__ __launch_bounds__(256) void qsa3_pack_values_q8_0_kernel(
      *reinterpret_cast<uint2 *>(o) = make_uint2((uint32_t) v[0] | ((uint32_t) v[1] << 16), (uint32_t) v[2] | ((uint32_t) v[3] << 16));
  }
  
@@ -6784,7 +6818,7 @@ index 089717319..76e620b5f 100644
      int nk, n_q, gqa, cap;
      float scale;
  };
-@@ -451,6 +528,9 @@ __global__ __launch_bounds__(256) void qsa3_attn_kernel(
+@@ -451,6 +555,9 @@ __global__ __launch_bounds__(256) void qsa3_attn_kernel(
              const int qi = row / HQ, h = row - HQ*qi;
              const int query = QSA3_G * g + qi;
              float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
@@ -6794,7 +6828,7 @@ index 089717319..76e620b5f 100644
              const uint16_t h0 = __builtin_bit_cast(uint16_t, (_Float16) v.x * hs), h1 = __builtin_bit_cast(uint16_t, (_Float16) v.y * hs);
              const uint16_t h2 = __builtin_bit_cast(uint16_t, (_Float16) v.z * hs), h3 = __builtin_bit_cast(uint16_t, (_Float16) v.w * hs);
              *reinterpret_cast<uint2 *>(stage + row * 32 + dq) = make_uint2((uint32_t) h0 | ((uint32_t) h1 << 16), (uint32_t) h2 | ((uint32_t) h3 << 16));
-@@ -522,8 +602,14 @@ __global__ __launch_bounds__(256) void qsa3_attn_kernel(
+@@ -522,8 +629,14 @@ __global__ __launch_bounds__(256) void qsa3_attn_kernel(
                  const int d = 32*w + 16*t + r;
  #if defined(RDNA4)
                  // the lane's two runs are keys 4*hi..4*hi+3 (block kb_hi) and 4*hi+8..4*hi+11 (kb_{hi+2})
@@ -6809,7 +6843,7 @@ index 089717319..76e620b5f 100644
                  vf[t] = __builtin_bit_cast(qsa3_frag_t, (uint2[4]){v0, v1, v2, v3});
  #endif
              }
-@@ -663,6 +749,7 @@ __global__ __launch_bounds__(256) void qsa3_attn_kernel(
+@@ -663,6 +776,7 @@ __global__ __launch_bounds__(256) void qsa3_attn_kernel(
              const int row = 16*i + rr, qi = row / HQ, h = row - HQ*qi;
              const int query = QSA3_G * g + qi;
              if (query < s.n_q) {
@@ -6817,7 +6851,7 @@ index 089717319..76e620b5f 100644
                  *reinterpret_cast<float4 *>(dst) = *reinterpret_cast<const float4 *>(ostage + rr * 32 + dq);
              }
          }
-@@ -696,14 +783,14 @@ bool ggml_cuda_flash_attn_qsa3_supported(int device, const ggml_tensor * dst) {
+@@ -696,14 +810,14 @@ bool ggml_cuda_flash_attn_qsa3_supported(int device, const ggml_tensor * dst) {
      if (!(GGML_CUDA_CC_IS_RDNA3_0(cc) || GGML_CUDA_CC_IS_RDNA3_5(cc) || GGML_CUDA_CC_IS_RDNA4(cc))) {
          return false;                                     // F16 WMMA: first-gen (gfx11) or _gfx12 builtin
      }
@@ -6840,7 +6874,7 @@ index 089717319..76e620b5f 100644
      static const int qsa3_env = []() {
          const char * e = getenv("GGML_CUDA_QSA3");
          return e ? atoi(e) : -1;
-@@ -711,9 +798,6 @@ bool ggml_cuda_flash_attn_qsa3_supported(int device, const ggml_tensor * dst) {
+@@ -711,9 +825,6 @@ bool ggml_cuda_flash_attn_qsa3_supported(int device, const ggml_tensor * dst) {
      if (qsa3_env == 0) {
          return false;
      }
@@ -6850,22 +6884,27 @@ index 089717319..76e620b5f 100644
      if (q->ne[1] < 128) {                                 // prefill-only: the W=1..8 band keeps the VEC kernel
          return false;
      }
-@@ -737,6 +821,7 @@ bool ggml_cuda_flash_attn_qsa3_supported(int device, const ggml_tensor * dst) {
+@@ -735,8 +846,10 @@ bool ggml_cuda_flash_attn_qsa3_supported(int device, const ggml_tensor * dst) {
+         return false;
+     }
      // src[7]/src[8] are the NATURAL contiguous views [D=256, n_head_kv, n_kv] the launcher packs
-     // into F16 block layouts itself (F16, BF16, Q8_0; plus Q4_0/Q5_1 for V when K is Q8_0, the
-     // mixed pair, to avoid graph F16 casts).
+-    // into F16 block layouts itself (F16, BF16, Q8_0; plus Q4_0/Q5_1 for V when K is Q8_0, the
+-    // mixed pair, to avoid graph F16 casts).
++    // into F16 block layouts itself (F16, BF16, Q8_0, Q4_0 keys; F16, BF16, Q8_0, Q4_0, Q5_1
++    // values).  A type outside the fused pack kernels is left to the VEC path by the graph rather
++    // than materialising a whole-cache F16 cast in the compute graph (issue #693).
 +    auto pack_view_ok = [&](const ggml_tensor * p, const bool is_v) -> bool {
          if (!ggml_is_contiguous(p) || p->ne[0] != k->ne[0] || p->ne[1] != k->ne[2] || p->ne[2] != k->ne[1] || p->ne[3] != 1) {
              return false;
          }
-@@ -746,7 +831,14 @@ bool ggml_cuda_flash_attn_qsa3_supported(int device, const ggml_tensor * dst) {
+@@ -746,7 +859,14 @@ bool ggml_cuda_flash_attn_qsa3_supported(int device, const ggml_tensor * dst) {
          if (p->type == GGML_TYPE_Q8_0) {
              return (uintptr_t(p->data) % alignof(block_q8_0)) == 0;
          }
-+        if (is_v && k->type == GGML_TYPE_Q8_0 && p->type == GGML_TYPE_Q4_0) {
++        if (p->type == GGML_TYPE_Q4_0) {
 +            return (uintptr_t(p->data) % alignof(block_q4_0)) == 0;
 +        }
-+        if (is_v && k->type == GGML_TYPE_Q8_0 && p->type == GGML_TYPE_Q5_1) {
++        if (is_v && p->type == GGML_TYPE_Q5_1) {
 +            return (uintptr_t(p->data) % alignof(block_q5_1)) == 0;
 +        }
          return false;
@@ -6873,7 +6912,7 @@ index 089717319..76e620b5f 100644
      if (!pack_view_ok(pk, false) || !pack_view_ok(pv, true)) {
          return false;
      }
-@@ -773,10 +865,13 @@ template <typename T>
+@@ -773,10 +893,13 @@ template <typename T>
  struct qsa3_scratch {
      ggml_cuda_pool_alloc<T> pool;
      T *    ptr    = nullptr;
@@ -6887,7 +6926,7 @@ index 089717319..76e620b5f 100644
              void * p = ggml_cuda_slab_wide_aux_alloc(device, n * sizeof(T), &gen);
              if (p != nullptr) {
                  ptr  = (T *) p;
-@@ -788,6 +883,7 @@ struct qsa3_scratch {
+@@ -788,6 +911,7 @@ struct qsa3_scratch {
              pool.alloc(n);
              ptr = pool.get();
          }
@@ -6895,7 +6934,7 @@ index 089717319..76e620b5f 100644
      ~qsa3_scratch() {
          if (slab) {
              ggml_cuda_slab_wide_aux_free(device, ptr, n * sizeof(T));
-@@ -806,6 +902,7 @@ void ggml_cuda_flash_attn_qsa3(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+@@ -806,6 +930,7 @@ void ggml_cuda_flash_attn_qsa3(ggml_backend_cuda_context & ctx, ggml_tensor * ds
      const ggml_tensor * mask = dst->src[4];
      const ggml_tensor * cell_vis = dst->src[5];
      const ggml_tensor * q_vis    = dst->src[6];
@@ -6903,7 +6942,16 @@ index 089717319..76e620b5f 100644
      const ggml_tensor * pk   = dst->src[7];   // natural F16 [D, n_head_kv, n_kv]; packed below
      const ggml_tensor * pv   = dst->src[8];
  
-@@ -837,9 +934,17 @@ void ggml_cuda_flash_attn_qsa3(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+@@ -830,6 +955,8 @@ void ggml_cuda_flash_attn_qsa3(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+         if (tk > 0) {
+             if (pk->type == GGML_TYPE_Q8_0) {
+                 qsa3_pack_keys_q8_0_kernel<<<(tk + 255) / 256, 256, 0, ctx.stream()>>>((const block_q8_0 *) pk->data, pk16.get(), nh_kv, nk);
++            } else if (pk->type == GGML_TYPE_Q4_0) {
++                qsa3_pack_keys_q4_0_kernel<<<(tk + 255) / 256, 256, 0, ctx.stream()>>>((const block_q4_0 *) pk->data, pk16.get(), nh_kv, nk);
+             } else if (pk->type == GGML_TYPE_BF16) {
+                 qsa3_pack_keys_bf16_kernel<<<(tk + 255) / 256, 256, 0, ctx.stream()>>>((const uint16_t *) pk->data, pk16.get(), nh_kv, nk);
+             } else {
+@@ -837,9 +964,17 @@ void ggml_cuda_flash_attn_qsa3(ggml_backend_cuda_context & ctx, ggml_tensor * ds
              }
          }
          if (tv > 0) {
@@ -6921,7 +6969,7 @@ index 089717319..76e620b5f 100644
          }
          CUDA_CHECK(cudaGetLastError());
      }
-@@ -854,15 +959,19 @@ void ggml_cuda_flash_attn_qsa3(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+@@ -854,15 +989,19 @@ void ggml_cuda_flash_attn_qsa3(ggml_backend_cuda_context & ctx, ggml_tensor * ds
          // When that does not fit the 48 KiB budget (a very long cache) the kernel falls back to the
          // rank sort and only the key array is allocated.
          const int    bitmap_words = (nk + 31) / 32;

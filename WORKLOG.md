@@ -15,6 +15,64 @@ index below.  That is the whole roll-over: one move, one row.
 
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
+## 261230.014 (r703) -- issue #693: RDNA3/RDNA3.5 QSA3 q4_0 KV graph-cast bloat (fused Q4_0 key pack, no graph casts) and the r697 FA derived-mask LDS overlap with the RDNA3 probability tile (PR #694); release `v20-96585a55b-r703` prepared
+
+**Findings surfaced before the release commit (2026-12-30).** Issue #693 (@zbldr, gfx1101 Qwen4-35B-A3B IQ3_XXS) reported two
+regressions vs r674: (1) +4 prefill nodes per QSA layer (main 6308 -> 6348, draft 201 -> 205 / 207 -> 211) and a
+n_ctx-linear `sched_reserve` compute-buffer bloat with q4_0 KV (192k: main 428.17 -> 962.77 MiB, draft
+423.98/423.98 -> 876.86 MiB); (2) KLD shift vs r674 (reporter RMS Δp 2.052-2.691 % on f16/q4_0).  Bisected to two
+independent r692/r697 changes:
+
+* **QSA3 graph casts (r692 I1 QSA3 default ON for RDNA3_0).**  For a KV type with no fused qsa3 pack kernel (`q4_0`
+  K/V, or V `q4_0`/`q5_1` beside non-q8_0 K) `qsa3_f16_cast`/`qsa3_f16_natural` materialised
+  `ggml_cast(q4_0 -> F32 -> F16)` (+4 nodes per QSA layer) and full-cache F16/F32 tensors in the compute buffer,
+  n_ctx-proportional per QSA layer.  The same bloat was active on `halo` (gfx1151: 192k main 967.19 -> 280.79 MiB,
+  draft 875.93 -> 423.98 MiB; nodes 6348 -> 6308 main, 179/185 -> 175/181 draft).  Fix: fused
+  `qsa3_pack_keys_q4_0_kernel` in `fattn-qsa3.cu` plus direct-view support for Q4_0 K and Q4_0/Q5_1 V beside any
+  supported K; `qwen4exp.cpp` keeps the packed path only for fused-pack types with contiguous natural views and
+  never materialises a graph cast; `ggml.c` `ggml_flash_attn_qsa_set_packed` op-contract asserts updated.  With the
+  fix the reporter shape reserves 428.17 MiB main / 423.98 MiB draft and 6308/201 prefill nodes (identical to r674),
+  with QSA3 still enabled.  The new pack is bit-identical to the old graph-cast path at a q4_0 QSA3 point (two-tree
+  KLD -0.000010 / 100.000 %, ctx 2560 ub 2048).
+* **r697 FA derived-mask LDS overlap (contributor PR #694, @briansp2020).**  The r697 derived-mask preload kept
+  `s_tok_lo`/`s_tok_hi`/`s_bounds` at `tile_mask + ncols1*(nbatch_fa + 8)`, which on RDNA3 (`!swz && nstages <= 1`)
+  is the probability tile of the scalar VKQ path; a half-visible K/V pair overwrote the ranges and later tiles were
+  masked wrong.  The fix places the ranges after `ntile_prob` under `#if defined(RDNA3)` (RDNA3_0 and RDNA3_5; no
+  change on RDNA4).  `test-backend-ops -o FLASH_ATTN_EXT` pre-fix 8100/8121 on gfx1100 -> 8141/8141 after (new QSA
+  cases included; gfx1151 8141/8141, gfx1201 8205/8205).  At the reporter's wikitext point the fix restores
+  bit-identity vs r674 (-0.000010 / 100.000 %, RMS Δp 0.000 %, same-top-p 100.000 %; halo stock-vs-fixed
+  0.001 % / 99.980 % because RDNA3_5's row is `nstages > 1`, so the LDS offset is inert there as well as safe).
+* **Residual note:** r702's documented I2 always-QSA default on RDNA3 (`LLAMA_QSA_DENSE_SHORTCUT` off) remains a
+  separate §46 family switch; `=1` restores the r674/r700 dense-shortcut regime (the r703 KLD bit-identity above is
+  measured with `LLAMA_QSA_DENSE_SHORTCUT=1`; r703 default vs r674 reads the r702 I2 family-switch difference
+  0.021655 / 93.588 % at the ctx 512 point).
+
+**Fold (no new block/renumber/retirement/`0300` change/TODO).**  Folded with `scripts/fold-into-blocks.py
+--fix-whitespace` (last-touch) on r702 (`base` `96585a55b`, old tip `4606b46ef`, new tree
+`83d4804b88b3af870d192335f29a0e58586c98a1`, derived tip `1148a3feb`): 5 paths into existing blocks `0004`
+(`fattn-mma-f16.cuh`), `0012` (`fattn-qsa3.cu`), `0014` (`ggml.c` op-contract asserts), `0016` (`qwen4exp.cpp`,
+`tests/test-backend-ops/attention.cpp`).  No block added/renumbered/retired, no new env/option/`#define`/TODO;
+closure 17 within ratchet 32, block syntax 73 within 76, rung reconciliation 0 unexplained / 0 moved / 0 new,
+whitespace OK, hub churn code-only (1 header), credit 67 handles / 272 rows / 0 debt, numeric register 108 rows.
+
+**Validation (tree `83d4804b88b3af870d192335f29a0e58586c98a1`, derived tip `1148a3feb`, release
+`v20-96585a55b-r703`).**  Whole-set builds rc 0 on gfx1201 (`soar`), gfx1100 (`fingon`) and gfx1151 (`halo`);
+`check-shlib-symbols.sh` 16/16 all three; `check-gpu-faults.sh` clean both cross-arch boxes; `FLASH_ATTN_QSA`
+59/59 (six new packed Q4_0/mixed K/V cases) and `FLASH_ATTN_EXT` 8141/8141 on fingon and halo, 8205/8205 on soar;
+`gate-qsa-multiseq-purity.sh` 21/21 PASS halo; KLD vs r674 base -0.000010 / 100.000 % (f16 ctx 512 chunks 20
+Qwen4 Swift, `LLAMA_QSA_DENSE_SHORTCUT=1`), q4_0 QSA3 new pack vs old graph cast -0.000010 / 100.000 % (ctx 2560
+ub 2048 Qwen4 Swift); performance no regression (interleaved `llama-bench` q4_0 KV, Qwen4): fingon pp512
+1011 -> 1041 / 1070 -> 1102, pp2048 1037 -> 1066 / 1095 -> 1128, tg128 113 -> 115 / 115 -> 116 t/s; halo pp512
+1020 -> 1059 / 1078 -> 1088, pp2048 1472 -> 1482 / 1490 -> 1505, tg128 58.4-62.9 -> 62.1-63.0 t/s.
+`scripts/validate-set.sh` PASS (strict 21/21 fresh-tarball apply, tree match, whitespace OK, closure 17 within
+ratchet 32, block syntax 73 within 76, rung reconciliation 0 unexplained / 0 moved / 0 new, hub churn code-only,
+credit 67 handles / 272 rows / 0 debt, numeric register 108 rows); `check-credit.sh --strict` PASS;
+`check-numeric-policy.py` PASS (108 rows).
+
+**Records.**  `patches/README.md` 261230.014; `INVARIANTS.md` r703; `GREEDY-PURITY.md` §154;
+`scripts/numeric-defaults.tsv` rows `r703-qsa3-q4_0-fused-pack`, `r703-fa-derived-mask-lds-rdna3`;
+`CONTRIBUTORS.md` rows PR #694 (@briansp2020) and issue #693 (@zbldr); `WORKLOG.md` 261230.014.
+
 ## 261230.013 (r702) -- release actions: `v20-96585a55b-r702` tagged/pushed, personal fork `rdna-boosts` refreshed and pushed, GitHub Release published; container image publish/verify owed
 
 **Release state.**  Promotion commit `323752eb927d8f20275a75cb020aab8a3ce8d6b3` on `main` (pushed to

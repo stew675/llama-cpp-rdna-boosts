@@ -1,4 +1,4 @@
-From 79c85cd10a5c0f4d3cc7c7d3f769819697f7faa3 Mon Sep 17 00:00:00 2001
+From b90361cfa849e1190db0f41fba0d65ba186a00e5 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:54 -0600
 Subject: [PATCH 14/20] rdna-boosts: block 0014: the streamed KV: the growable
@@ -105,7 +105,7 @@ r658 (block split for contributor PR #665): `cells_move()` also calls `kv_pool_i
  ggml/src/ggml-cuda/moe-weighted-reduction.cu  |   88 +-
  .../template-instances/generate_cu_files.py   |   50 +-
  ggml/src/ggml-hip/CMakeLists.txt              |   10 +
- ggml/src/ggml.c                               |   16 +-
+ ggml/src/ggml.c                               |   26 +-
  src/llama-expert-gtt.cpp                      |   51 +
  src/llama-expert-tier.cpp                     |  367 ++
  src/llama-graph.cpp                           |   92 +-
@@ -126,7 +126,7 @@ r658 (block split for contributor PR #665): `cells_move()` also calls `kv_pool_i
  tests/test-recurrent-state-depth.cpp          |    1 +
  tests/test-spec-type-exclusion.cpp            |   83 +
  tests/test-speculative-adaptive.cpp           |  235 +
- 43 files changed, 10642 insertions(+), 574 deletions(-)
+ 43 files changed, 10649 insertions(+), 577 deletions(-)
  create mode 100644 common/fit-draft-balance.h
  create mode 100644 tests/test-fit-draft-balance.cpp
 
@@ -11579,10 +11579,27 @@ index 30ae812d3..cba51f259 100644
 +    target_link_libraries(ggml-hip PRIVATE hsa-runtime64::hsa-runtime64)
 +endif()
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index c8b3538e7..9919ef5a3 100644
+index c8b3538e7..6232a9f64 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
-@@ -6094,6 +6094,8 @@ struct ggml_tensor * ggml_kv_pool(
+@@ -6009,9 +6009,13 @@ void ggml_flash_attn_qsa_set_packed(
+     }
+ 
+     const struct ggml_tensor * k = a->src[1];   // permuted [D, n_kv, n_head_kv]
+-    GGML_ASSERT(packed_keys->type   == GGML_TYPE_F16 || packed_keys->type   == GGML_TYPE_BF16 || packed_keys->type   == GGML_TYPE_Q8_0);
+-    GGML_ASSERT(packed_values->type == GGML_TYPE_F16 || packed_values->type == GGML_TYPE_BF16 || packed_values->type == GGML_TYPE_Q8_0 ||
+-                (k->type == GGML_TYPE_Q8_0 && (packed_values->type == GGML_TYPE_Q4_0 || packed_values->type == GGML_TYPE_Q5_1)));
++    // the fused pack kernels read F16/BF16/Q8_0/Q4_0 keys and F16/BF16/Q8_0/Q4_0/Q5_1 values
++    // directly from the natural cache view (issue #693)
++    GGML_ASSERT(packed_keys->type   == GGML_TYPE_F16 || packed_keys->type   == GGML_TYPE_BF16 ||
++                packed_keys->type   == GGML_TYPE_Q8_0 || packed_keys->type == GGML_TYPE_Q4_0);
++    GGML_ASSERT(packed_values->type == GGML_TYPE_F16 || packed_values->type == GGML_TYPE_BF16 ||
++                packed_values->type == GGML_TYPE_Q8_0 || packed_values->type == GGML_TYPE_Q4_0 ||
++                packed_values->type == GGML_TYPE_Q5_1);
+     GGML_ASSERT(ggml_is_contiguous(packed_keys) && ggml_is_contiguous(packed_values));
+     // the natural view swaps k's dims 1 and 2: [D, n_head_kv, n_kv]
+     GGML_ASSERT(packed_keys->ne[0]   == k->ne[0] && packed_keys->ne[1]   == k->ne[2] && packed_keys->ne[2]   == k->ne[1] && packed_keys->ne[3]   == 1);
+@@ -6094,6 +6098,8 @@ struct ggml_tensor * ggml_kv_pool(
      // K and V may have different cache types (the mixed K=q8_0 / V=q4_0|q5_1 pair); each operand's
      // mirror and pool copy must agree, and the two operands share the cell grid.
      GGML_ASSERT(mirror_k->type == pool_k->type);
@@ -11591,7 +11608,7 @@ index c8b3538e7..9919ef5a3 100644
      GGML_ASSERT(mirror_k->ne[0] == pool_k->ne[0]);
      GGML_ASSERT(mirror_v->ne[0] == pool_v->ne[0]);
      GGML_ASSERT(tbl->ne[0] > 0 && inv->ne[0] > 0);  // one table entry per block, one inverse entry per slot
-@@ -7652,7 +7654,7 @@ struct ggml_tensor * ggml_hc_mix(
+@@ -7652,7 +7658,7 @@ struct ggml_tensor * ggml_hc_mix(
          struct ggml_tensor  * w_inject,
          int64_t               hc,
          float                 eps) {
@@ -11600,7 +11617,7 @@ index c8b3538e7..9919ef5a3 100644
      GGML_ASSERT(w_norm->type   == GGML_TYPE_F32);
      // Q8_0 down/up (inject F32 or Q8_0), or BF16 down/up/inject (Flash-Next GSQ-RCO keeps the hc weights in BF16);
      // a Q8_0 down may come with a Q6_K up (Unsloth UD-IQ4_XS); both Q8_0-up and Q6_K-up fused mixers are exact to
-@@ -7675,8 +7677,8 @@ struct ggml_tensor * ggml_hc_mix(
+@@ -7675,8 +7681,8 @@ struct ggml_tensor * ggml_hc_mix(
      GGML_ASSERT(w_inject == NULL || (w_inject->ne[0] == hc_dim && w_inject->ne[1] == hc));
      GGML_ASSERT(x->ne[3] == 1);
  
@@ -11611,7 +11628,7 @@ index c8b3538e7..9919ef5a3 100644
              n_embd + (w_inject ? hc : 0), n_tokens);
  
      ggml_set_op_params_i32(result, 0, (int32_t) hc);
-@@ -7700,9 +7702,9 @@ struct ggml_tensor * ggml_hc_combine(
+@@ -7700,9 +7706,9 @@ struct ggml_tensor * ggml_hc_combine(
          struct ggml_tensor  * block_out,
          struct ggml_tensor  * inject,
          int64_t               hc) {
@@ -11624,7 +11641,7 @@ index c8b3538e7..9919ef5a3 100644
      GGML_ASSERT(hc > 0);
  
      const int64_t n_embd   = residual->ne[0];
-@@ -7715,7 +7717,7 @@ struct ggml_tensor * ggml_hc_combine(
+@@ -7715,7 +7721,7 @@ struct ggml_tensor * ggml_hc_combine(
      GGML_ASSERT(inject->ne[1] == n_tokens || inject->ne[1] == 1);
      GGML_ASSERT(residual->ne[3] == 1);
  

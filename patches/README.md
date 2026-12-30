@@ -53,6 +53,38 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261230.014 amendment (r703, GitHub issue #693 / contributor PR #694, register @briansp2020 + @zbldr): QSA3 q4_0 KV graph casts removed (fused Q4_0 key pack), and RDNA3 derived-mask ranges clear the scalar-VKQ probability tile (`0004` + `0012` + `0014` + `0016`)
+
+**What it carries.**  Two independent fixes behind issue #693, folded by last-touch into existing layer blocks (no
+block added, renumbered or retired; `0300` unchanged; no new env, CLI option, `#define` or `TODO`):
+
+* **QSA3 no graph cache casts (`0012`/`0014`/`0016`).**  `ggml/src/ggml-cuda/fattn-qsa3.cu` gains
+  `qsa3_pack_keys_q4_0_kernel` (fused Q4_0 dequant + block layout pack, bit-identical to `q4_0 -> F32 -> F16`) and
+  accepts Q4_0 K and Q4_0/Q5_1 V natural views beside any supported K; `src/models/qwen4exp.cpp` keeps the packed
+  path only for fused-pack types with contiguous natural K/V views and passes those views straight to
+  `ggml_flash_attn_qsa_set_packed` (no `ggml_cast`/`ggml_cont` node, no whole-cache F16/F32 tensor in the compute
+  buffer); `ggml/src/ggml.c`'s op-contract asserts accept the same types.  On q4_0 KV this removes the +4 nodes per
+  QSA layer and the n_ctx-linear compute-buffer bloat on RDNA3_0 and RDNA3_5 (at 192k: gfx1100 main 962.77 ->
+  428.17 MiB, draft 876.86 -> 423.98 MiB, nodes 6348/205 -> 6308/201; gfx1151 main 967.19 -> 280.79 MiB, draft
+  875.93 -> 423.98 MiB, nodes 6348/179 -> 6308/175), with QSA3 still enabled.  Bit-identical to the old graph-cast
+  path (q4_0 QSA3 point -0.000010 / 100.000 %, ctx 2560 ub 2048 Qwen4 Swift).  Exact numeric rows
+  `r703-qsa3-q4_0-fused-pack`.
+* **RDNA3 derived-mask LDS offset (`0004`, contributor PR #694, @briansp2020).**  `fattn-mma-f16.cuh` places
+  `s_tok_lo`/`s_tok_hi`/`s_bounds` after `ntile_prob = !swz && nstages <= 1 ? ncols*nbatch_fa : 0` under
+  `#if defined(RDNA3)` (RDNA3_0/RDNA3_5; RDNA4 unchanged), because the r697 preload at
+  `tile_mask + ncols1*(nbatch_fa + 8)` overwrote the RDNA3 scalar-VKQ probability tile on a half-visible K/V pair
+  and masked later tiles wrong.  `test-backend-ops -o FLASH_ATTN_EXT`: 8100/8121 pre-fix -> 8141/8141 fixed on
+  gfx1100 and gfx1151 (8205/8205 gfx1201); Qwen4 wikitext point bit-identical vs r674 (-0.000010 / 100.000 %,
+  RMS Δp 0.000 %; pre-fix 2.244 % / 97.941 %).  `tests/test-backend-ops/attention.cpp` (`0016`) adds symmetric Q4_0
+  and mixed K/V packed qsa3 cases (op matrix 59/59).  Exact numeric row `r703-fa-derived-mask-lds-rdna3`.
+
+**Placement.**  `scripts/fold-into-blocks.py --fix-whitespace` (last-touch) onto r702 (`base` `96585a55b`, old tip
+`4606b46ef`, new tree `83d4804b88b3af870d192335f29a0e58586c98a1`, derived tip `1148a3feb`): `0004`
+`ggml/src/ggml-cuda/fattn-mma-f16.cuh`; `0012` `ggml/src/ggml-cuda/fattn-qsa3.cu`; `0014` `ggml/src/ggml.c`; `0016`
+`src/models/qwen4exp.cpp` + `tests/test-backend-ops/attention.cpp`.  Closure 17 within ratchet 32, block syntax 73
+within 76, rung reconciliation 0 unexplained / 0 moved / 0 new, whitespace OK, hub churn code-only.  Release
+`v20-96585a55b-r703`; details `WORKLOG.md` 261230.014, `INVARIANTS.md` r703, `GREEDY-PURITY.md` §154.
+
 ### 261230.011 amendment (r701, `archive/work/fa-longkv-prefill/` campaign promotion): RDNA4 FA long-KV prefill (native q8_0 head>256 read + dedicated head-512/GQA-8 kernel), exact WP4/WP5/WP6 decode, dense Q4_0 VDR-4 family switch at P1 (`0003` + `0004` + `0006` + `0007` + `0012` + `0014` + `0016`)
 
 **What it carries.**  The completed FA long-KV prefill + Gemma4 decode campaign, folded by last-touch into
@@ -6265,6 +6297,8 @@ and **25/25** under `GGML_CUDA_QSA3=0`, so the eight packed cases really ran.  `
 
 **r527 (contributor PR #520, @zhq445078388):** the mixed-K/V FA host-stage query and band predicate recognise a compiled mixed pair.  `ggml_cuda_fattn_kv_pair_native_host()` returns true for a compiled K=q8_0 / V=q4_0|q5_1 pair (no F16 staging arena reserved by `--fit`), and `ggml_cuda_fattn_band_wmma_applies()` carries the compiled-pair guard matching `ggml_cuda_flash_attn_ext_supported()`; the scratch-allocation half is in block `0016`.  `INVARIANTS.md` r527.
 
+**r703 amendment (GitHub issue #693, contributor PR #694, @briansp2020).**  `ggml/src/ggml-cuda/fattn-mma-f16.cuh` places the derived-mask token-range preload (`s_tok_lo`/`s_tok_hi`/`s_bounds`) after the RDNA3 scalar-VKQ probability tile (`ntile_prob = !swz && nstages <= 1 ? ncols*nbatch_fa : 0` under `#if defined(RDNA3)`), clearing the LDS overlap introduced by r697.  Details/evidence: 261230.014 amendment above.
+
 ### `0005` — F3 · the GDN family
 
 **r656 NemoChonk prefill promotion.**  Carries the fused NemoChonk prefill GDN conv + front kernels and matcher (`gdn-conv.cu`/`gdn-conv.cuh`: `nc_gdn_conv_front_{qk,v}_kernel`, the compute-time span-overlap check and the alloc deps that hold `x_root`/state/gate until the gate PAD; kill switch `GGML_CUDA_GDN_CONV_FRONT_FUSE=0`), the `BV=32` rectangular BF16 chunked-GDN scan (`GGML_CUDA_GDN_SCAN_BV32=0`) and the KKT K-row LDS staging (`GGML_CUDA_GDN_KKT_STAGE_K=0`) in `gated_delta_net_chunked_bf16.cu`.  Exact rows `r656-nemochonk-gdn-conv-front` / `-gdn-scan-bv32` / `-gdn-kkt-stage-k`; details and evidence: 261226.024 amendment above.
@@ -7054,6 +7088,8 @@ GDN launch produces (`ggml_cuda_gdn_ng_arm` / `_skip`) and accepts the merged qk
 **r702 amendment (`archive/work/rdna4-to-rdna3/` promotion).**  `ggml/src/ggml-cuda/indexer-score.cu` `ggml_cuda_match_idx_relu_sum` resolves the relu view root (`relu->view_src ? relu->view_src : relu`) and keeps the fusion RDNA3_5-only (the RDNA3_0 admission was reverted; default RDNA3_0 prefill takes the fused WMMA indexer instead).  `ggml/src/ggml-cuda/topk-moe.cu` admits `GGML_TYPE_BF16` routers (up to 512 experts, 1..4 columns) on RDNA3_0/RDNA3_5 in the `rdna3_verify` fold (`GGML_CUDA_ROUTER_TOPK_RDNA3_VERIFY=0`, `GGML_CUDA_ROUTER_TOPK=0`); `src/models/nemochonk.cpp` admits the q8 dense decode/verify indexer on RDNA3/RDNA3_5 via `nemochonk_dev_rdna_wmma` (`GGML_CUDA_LIGHTNING_INDEXER4_Q8=0` restores the filtered path).  Details/evidence: 261230.012 amendment above.
 
 
+**r703 amendment (GitHub issue #693, contributor PR #694).**  `ggml/src/ggml-cuda/fattn-qsa3.cu` gains the fused `qsa3_pack_keys_q4_0_kernel` and direct-view support for Q4_0 K and Q4_0/Q5_1 V beside any supported K, so a q4_0 QSA cache no longer materialises a whole-cache F32/F16 cast in the graph (bit-identical to the old cast chain).  Details/evidence: 261230.014 amendment above.
+
 **r701 amendment (`archive/work/fa-longkv-prefill/` promotion).**  `mm.cu` skips the dead `mul_mat_scale_id` pass after the MWR fold; `mmvq-moe.cu` adds the exact flattened Q4_0 lean MoE schedule and single-warp lean weighted down+reduction kernel for the exact fold; `mmvq-ksplit-body.inc` publishes the dense fused gate+up+GEGLU output as Q8_1 for the shared FFN down (existing `GGML_CUDA_FUSE_GLU_Q8_1=0` switch); `mmvq.cuh` gains the `allow_decode` mark argument.  Exact (0.000000 / 100.000 % vs r700 fallback with VDR4 off).  Details/evidence: 261230.011 amendment above.
 
 **r692 note.**  `GGML_CUDA_QSA3` packed-block QSA prefill is default ON for RDNA3_0 (gfx1100) as well as RDNA3_5/RDNA4 (`GGML_CUDA_QSA3=0` remains the kill switch); the predicate comment in `fattn-qsa3.cu` no longer claims greedy-text identity (the re-measurement moved a near-tie; the §46 family-switch KLD point is the oracle).  Folded on the r691 release tree; shipped in r692.  Details and evidence: 261229.019 amendment above.
@@ -7609,6 +7645,8 @@ block both adds and removes the same four `add_alloc_dep` lines; `DIAGNOSTIC.md`
 **r702 amendment (`archive/work/rdna4-to-rdna3/` promotion).**  `ggml/src/ggml-cuda/mmvq.cu` gains the host-only `ggml_mmvq_rdna35_verify_rpb_enabled` / `calc_rows_per_block_weight_host` policy (`GGML_CUDA_MMVQ_RDNA35_VERIFY_RPB=0` forces one row per block on RDNA3_5), admits `MMVQ_PARAMETERS_RDNA3_5` to the verify-band `rpb_w` guard, passes template `rows_per_block=1` in `launch_ksplit` when the switch is off so the grid and the device kernel agree, and routes the row-concat matcher through the same helper.  Bit-identical; `DIAGNOSTIC.md`/`ENVIRONMENT.md` §83.  Details/evidence: 261230.012 amendment above.
 
 
+**r703 amendment (GitHub issue #693).**  `ggml/src/ggml.c` `ggml_flash_attn_qsa_set_packed` op-contract asserts accept Q4_0 keys and Q4_0/Q5_1 values alongside F16/BF16/Q8_0, matching the qsa3 fused pack kernels.  Details/evidence: 261230.014 amendment above.
+
 **r701 amendment (`archive/work/fa-longkv-prefill/` promotion).**  `mmvq.cu` gains the dense Q4_0 VDR-4 host dispatch/kill switch (`GGML_CUDA_Q4_0_VDR4`), the `MUL_MAT_ID` GLU->Q8_1 mark, the dense fused-pair Q8_1 publish arming, and the one-token dense gate/up pair `allow_decode` mark; exact except the VDR4 family switch.  Details/evidence: 261230.011 amendment above.
 
 **r626 amendment (contributor PR #632, `@briansp2020`, register in `CONTRIBUTORS.md`) — the qwen4exp sparse-MTP draft KV window.**  A granted `--spec-draft-kv-window` routes qwen4exp's sparse-draft MTP context (`create_memory`) to the plain KV cache with dense draft attention (the indexer cache has no window), logging one reroute INFO beside the existing window-geometry INFO; a declined window keeps the sparse hybrid-idx cache at full `-c` cells and logs the same WARN; `graph_mtp` follows the memory type actually built via `dynamic_cast`.  `--spec-draft-kv-window 0` is unchanged.  `common/draft-reserve.cpp`'s comment corrected (a separate `-md` qwen4exp head also takes a granted window; the reserve still over-charges it conservatively).  `scripts/gate-qwen4exp-mtp-window.sh` is gate 77; records `ENVIRONMENT.md` §3/§17.2, `INVARIANTS.md` r626, `patches/README.md` 261224.011.
@@ -7798,6 +7836,8 @@ arithmetic and the kill switch's ordering, issue #435), @dolmario (the Windows/W
 
 **r702 amendment (`archive/work/rdna4-to-rdna3/` promotion).**  `ggml/src/ggml-cuda/mmq.cuh`/`mmq.cu` admit RDNA3_0 to the routed-compact MMQ path (`mmq_routed_compact_arch_ok` returns `RDNA3 || RDNA4`; `mmq_rdna3_id_iq_bands` gives RDNA3_0 the IQ2_XS/IQ3_XXS/IQ2_XXS/IQ2_S/Q2_0 bands while RDNA3_5 keeps its plain path; existing `GGML_CUDA_DISABLE_MMQ_ROUTED`).  `src/models/qwen4exp.cpp` RDNA3/RDNA3.5 default to always-QSA prefill (`LLAMA_QSA_DENSE_SHORTCUT=1` restores the shortcut), the auto `LLAMA_QSA_SCORE_WMMA` score-size threshold defaults to 0 on RDNA3_0 (`LLAMA_QSA_SCORE_WMMA_MB=N` restores a threshold), and the L2a relu is a non-view `ggml_relu` before the reshape so the relu+head_sum fusion matches while the allocator still reuses the single-child buffer (issue #60).  Details/evidence: 261230.012 amendment above.
 
+
+**r703 amendment (GitHub issue #693, contributor PR #694).**  `src/models/qwen4exp.cpp` restricts the QSA3 packed path to the fused-pack cache types with contiguous natural K/V views (`qwen4exp_qsa3_{key,value}_type`) and passes the views directly to `ggml_flash_attn_qsa_set_packed`, removing the whole-cache graph casts on q4_0 KV; `tests/test-backend-ops/attention.cpp` adds symmetric Q4_0 and mixed K/V packed qsa3 op cases (59/59).  Details/evidence: 261230.014 amendment above.
 
 **r701 amendment (`archive/work/fa-longkv-prefill/` promotion).**  `fattn.cu` asks the shared `ggml_cuda_fa_prefill_stages` predicate for staging eligibility; `ggml-cuda-try-fuse.cu` runs the GLU->Q8_1 mark before the expert-cache GLU->MMID stand-down and arms the dense pair's Q8_1 publish; `tests/test-backend-ops/attention.cpp` adds the Gemma4 head-512/GQA-8 and SWA head-256 op cases (op cases also in block `0006`'s `gemm.cpp`).  Details/evidence: 261230.011 amendment above.
 
