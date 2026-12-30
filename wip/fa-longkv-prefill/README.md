@@ -1,14 +1,18 @@
 # FA long-KV prefill — RDNA4 structural kernel/latency work (ACTIVE)
 
-**Status: ACTIVE — design/plan phase complete (2026-12-30); implementation starts at `HANDOVER.md`.**
+**Status: ACTIVE — WP0 + WP1.1 done (2026-12-30); next session starts at WP1.2/WP1.3 (and WP2).**
 Opened 2026-12-29, parked, and re-activated 2026-12-30 with a fresh baseline on the r697 delivery
-(`v20-96585a55b-r697`) and vanilla Vulkan `96585a55b`.  Start with:
+(`v20-96585a55b-r697`) and vanilla Vulkan `96585a55b`.  Current WIP branch: `~/llama.cpp:fa-longkv-exp`
+commit `4635fe3fb` (WP0 harness + WP1.1).  Start with:
 
 - [`DESIGN.md`](DESIGN.md) — baseline measurements, root-cause analysis, option matrix and chosen
   direction (including the exact native q8_0 prefill-read win and the "Vulkan is not winning by
   being loose" evidence).
 - [`IMPLEMENTATION-PLAN.md`](IMPLEMENTATION-PLAN.md) — ordered work packages WP0-WP6, files,
   experiments, validation matrix and stop/ask conditions.
+- [`results/2026-12-30-wp0-wp1.1-session.md`](results/2026-12-30-wp0-wp1.1-session.md) — session
+  record: WP0 op baselines/census/KLD base + WP1.1 native q8_0 read policy (Gemma4 +6.8..8.5 % @
+  d16384, +12.3..13.7 % @ d65536, exact 0.000000/100 %, Qwen3.8 head-256 unchanged).
 - [`HANDOVER.md`](HANDOVER.md) — next-session prompt.
 
 This campaign is a separate, engine-level follow-up to the archived
