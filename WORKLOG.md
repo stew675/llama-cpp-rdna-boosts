@@ -15,6 +15,49 @@ index below.  That is the whole roll-over: one move, one row.
 
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
+## 261229.027 (r693, wip) -- `q4kw-rdna4-general` session 5 continuation: Q4KW Path B Q5_K/Q6_K quant breadth; source snapshot updated; still opt-in WIP (no delivery change)
+
+**Campaign only — no delivery `patches/` change, no block, no TODO handle, no promotion.**  Work is in
+[`wip/q4kw-rdna4-general/`](wip/q4kw-rdna4-general/README.md); new snapshot
+`patches/2026-12-29-q4kw-r693-q5q6-prefill.patch` (sha256 `94ca76c4...`, applies to `~/llama.cpp` `rdna-boosts`
+@ r693 `2596623e1`; supersedes the Path B Q4_K-only snapshot, kept).  `~/llama.cpp` branch `wip-q4kw-rdna4` @
+`cd13f4b3b` + `build-rocm` carry the working tree.
+
+**Implemented.**  Extended Path B layout-preserving prefill from Q4_K to **Q5_K and Q6_K** (Item 2):
+`q4kw_block_t<0/1/2>` type-templated Q4_K/Q5_K prefill/SwiGLU/multi kernels (Q5_K adds the `qh[32]` 5th bit to
+the existing nibble dequant; `q6kw_load_frag` + dedicated cooperative Q6_K prefill/SwiGLU/multi kernels read
+`ql/qh/scales/d` per 16-value sub-block); eligibility and host dispatch accept all three types; fused multi/GLU
+require same weight type (heterogeneous pairs fall back to individual Q4KW prefill matmuls).  Decode/verify
+`T <= 32` remains untouched stock; no repack, no persistent VRAM/load cost.  GPU journal clean.
+
+**Measured (gfx1201, 1x R9700, f16 KV, sequential).**  Qwen3.8 Q6_K pp512 1215.42 -> **1332.82 (+9.7 %)**,
+pp2048 1217.25 -> 1284.13 (+5.5 %); Swift Q5_K_M pp512 1406.03 -> **1635.11 (+16.3 %)**; Qwen3.8 UD-Q4_K_M
+pp512 1570.73 -> **1717.75 (+9.4 %)**, pp2048 +7.6 %, pp8192 +8.7 %; Qwen3.8 UD-Q4_K_XL pp512 1506.26 ->
+**1688.94 (+12.1 %)**, pp2048 +9.3 %, pp8192 +11.0 %; Swift Q4_K_S pp512 1488.41 -> **1761.86 (+18.4 %)**, pp2048
+1478.05 -> 1724.13 (+16.6 %), tg128 parity; UD-Q4_K_M quick prompt prompt-eval 1369.58 -> **1479.02 t/s (+8.0 %)**
+(from +3.6 % with Q4_K only).  Glimmer INT4-Q4_K Path B numbers unchanged (pp512 +21.2 %, tg parity).
+
+**Gates.**  Prefill family-switch KLD PASS: Glimmer UD 0.000044/99.609 % (control 0.000340/99.251 %), Swift
+0.000114/99.479 % (control 0.000388/98.827 %), Qwen3.8 Q6_K 0.000127/99.479 % (control 0.000473/99.511 %), Qwen3.8
+UD-Q4_K_M 0.000288/99.218 % (control 0.000433/99.088 %); decode-width ub4 KLD **0.000000 / 100.000 %** on
+Glimmer/Swift/UD-M (stock decode); width probe PASS worst maxdiff 0 (Glimmer INT4, Swift, Qwen3.8 Q6_K, UD-M);
+`test-backend-ops MUL_MAT` q4_K 229/229, q5_K 160/160, q6_K 133/133 (recorded caveat: weighted q4_K op matrix
+cases are not 16-row multiples so they do not reach Q4KW — KLD/text/width are the oracle; a multiple-of-16 weighted
+case is owed before promotion).  Plain greedy on the 4096-token context identical stock vs Q4KW on Glimmer INT4
+(`dfd9a851fc53`), Swift and UD-M (`db556809f0e6`); full 4867-token prompt plain greedy identical on Swift
+(`48f4f25c975b`) but **near-tie flips on Qwen3.8 UD-Q4_K_M (`d765fa744575` -> `773b30717b91`) and Qwen3.8 Q6_K
+(`d03d0bc727a8` -> `6c847ce06d5e`)** once Q5_K/Q6_K join the lossy prefill family switch (KLD still better than
+same-kernel control); temp-0 DFlash2 spec text matches its plain full-prompt arm in both cases.
+
+**Cross-session note.**  The follower `rdna4-to-rdna3` session (origin @ `562ab0ec3`) independently selected the
+same prefill-only original-layout design on gfx1100/gfx1151 (+14.7..16.5 % prefill, `tg128` parity, prefill KLD
+0.000396/99.022 % and 0.000391/98.794 %, decode ub1 exact) and will rebase onto this r693 Path B header; its
+r692-based patch leaves the RDNA4 repacked arm unchanged.  Its recorded op-matrix caveat matches the one above.
+
+**Open.**  Path B prefill gap ~3-4 % vs Path A; remaining quant types (Q8_0/IQ4_XS/Q3_K/IQ4_NL/Q4_0); gfx11
+rebase (follower); routed MoE; multi-device/cross-arch; multiple-of-16 weighted op-matrix fixture;
+promotion/credit/licensing + maintainer decision.  Q4KW stays opt-in default OFF.
+
 ## 261229.026 (r693, wip) -- `q4kw-rdna4-general` session 5: Path A-vs-B evaluated; **layout-preserving prefill (Path B) selected**, stock decode parity; new snapshot on r693; still opt-in WIP (no delivery change)
 
 **Campaign only — no delivery `patches/` change, no block, no TODO handle, no promotion.**  Work is in
