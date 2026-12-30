@@ -17,32 +17,40 @@ GSQ-RCO-IQ3_S), Qwen4 35B-A3B GSQ-RCO-IQ3_S and other quants, Glimmer 1.5 30B Q4
 * Published release: **`v20-96585a55b-r700`** (base `96585a55b`, tree
   `f2f159bce894043d547a86c224d77160bc9eef59`, derived tip `d3d092784`; 20 official blocks `0000`-`0019` +
   temporary `0300` = 21 default blocks, 0 optional).  Work continues on branch **`rdna4-to-rdna3`**, rebased
-  onto `origin/main` r700 (`6bfdaaa8`; the session-10 I7 record commit is the branch tip on
-  `origin/rdna4-to-rdna3`).
+  onto `origin/main` r700 (`6bfdaaa8`; the session-10 I7 record commit plus the I7 wrap-up commit are
+  the branch tip on `origin/rdna4-to-rdna3`).
 * **`~/llama.cpp` must be left clean r700 `d3d092784` (tree `f2f159bce894043d547a86c224d77160bc9eef59`) and
   rebuilt (`build-rocm`) on BOTH `fingon` and `halo`** after any scratch experiment; both boxes were restored
-  clean r700 and rebuilt after session 10.  `~/llama.cpp` `rdna-boosts` branch is at `d3d092784`.
+  clean r700 and rebuilt after the I7 wrap-up.  `~/llama.cpp` `rdna-boosts` branch is at `d3d092784`.
 * **Do NOT commit/push/tag/fork-refresh/trigger containers without explicit maintainer permission for new
   work**, and check whether another campaign/session owns the next revision.  Do not touch delivery
   `patches/`, `release.json`, `WORKLOG.md`, block structure, or `TODO.md` without explicit approval.  Never push
   to upstream llama.cpp; only the personal fork / delivery repo per `AGENTS.md`.
-* Raw result `.log` files under `wip/rdna4-to-rdna3/results/` remain untracked/gitignored; `.md`, `.meta` and
-  op-matrix `.txt` records are tracked.  Ask the maintainer before adding raw logs to git.
+* Raw result `.log` files under `wip/rdna4-to-rdna3/results/` remain untracked/gitignored; `.md`, `.meta`,
+  summary timing `.txt`, op-matrix and probe `.txt` records are tracked.  Ask the maintainer before adding raw
+  logs to git.
 
 ## Already done
 
-* **Session 10 (2026-12-30) — I7 tuning parity COMPLETE experimentally on r700 (NOT folded):** record
-  `results/r701-i7-tuning-parity-rdna3.md`, README §S14, patches backed up under `patches/2026-12-30-i7-*.diff`;
-  campaign branch rebased onto r700 and pushed (`dcbe0a9a` then the I7 record commit); both boxes synced r700
+* **Session 10 + I7 wrap-up (2026-12-30) — I7 tuning parity COMPLETE experimentally on r700; validated win
+  env-wired and folded-ready (NOT folded):** record `results/r701-i7-tuning-parity-rdna3.md`, README §S14,
+  patches backed up under `patches/2026-12-30-i7-*.diff`; campaign branch rebased onto r700 and pushed
+  (`dcbe0a9a` then the I7 record + wrap-up commits); both boxes synced r700
   (tree `f2f159bce894043d547a86c224d77160bc9eef59`), rebuilt, shlib 16/16 + GPU faults clean, anchors re-captured
   (Qwen4 fingon `01bd36d716b0` / halo `705847fd24a5`, NemoChonk `03538c6bf922`, Glimmer `ffae1bf513fd`,
   Flash-Next `7a8734a9f1a6`).  **One validated win:** RDNA3_5 verify-width multi-row row-block rule at
-  `ncols_dst 5..8` except Q8_0 (`patches/2026-12-30-i7-mmvq-rdna35-verify-rpb5-noq8.diff`): halo batched-bench
-  `npl=8` Glimmer **65.7 -> 89.0 t/s (~+35 %)**, NemoChonk GSQ **+4.2 %**, Qwen4 flat, Flash-Next +0.8 %,
-  `npl=4` flat; width probe PASS maxdiff 0, `MUL_MAT` 4132/4132 halo, MTP four-axis Qwen4 halo `-n 2000` healthy
-  (R/P/C/K acceptance 0.484/0.466/0.582/0.651), text unchanged.  **Needs maintainer approval for a new env
-  kill switch** (no existing env covers the RDNA3_5 rule; `GGML_MMVQ_RDNA3_TWO_ROWS` is RDNA3_0 single-token
-  only).  Everything else measured and refuted/closed with instruments: `mmvf` F16 band no reach (no F16
+  `ncols_dst 5..8` except Q8_0 (`patches/2026-12-30-i7-mmvq-rdna35-verify-rpb5-noq8.diff`, updated in place,
+  sha256 `8b8518ce…`): **maintainer approved the kill-switch env `GGML_CUDA_MMVQ_RDNA35_VERIFY_RPB`** (default
+  ON; `=0` restores the pre-E9c single-row launch), now wired host-side (`calc_rows_per_block_weight_host` +
+  template `rpb=1` in `launch_ksplit`, including the verify-band guard and row-concat matcher; pure constexpr
+  rule unchanged for device code; RDNA4/RDNA3_0 untouched).  Halo batched-bench default vs `=0` (2 interleaved
+  rounds): Glimmer `npl=8` TG **89.35/89.01 vs 66.10/65.63 t/s (~+35 % retained)**, NemoChonk GSQ
+  **167.47/166.31 vs 160.03/160.32 (+4.5/+3.7 %)**, `npl=4` flat all; width probe PASS maxdiff 0 in both arms
+  (identical hashes), `MUL_MAT` 4132/4132 halo, halo text anchors identical both arms, MTP four-axis Qwen4 halo
+  `-n 2000` healthy (R/P/C/K acceptance 0.484/0.466/0.582/0.651); fingon Qwen4 `01bd36d716b0` default/`=0`.
+  Evidence `.txt` tracked as `results/r701-i7-e9c-env-rpb-*.txt`.  Both boxes restored clean r700 and rebuilt
+  after wrap-up (shlib 16/16, GPU faults clean).  Everything else measured and refuted/closed with instruments:
+  `mmvf` F16 band no reach (no F16
   MUL_MAT weights in scope; `mul_mat_vec_f_vb` already refuted session 9), `mmvq` MUL_MAT_ID band already
   tuned on r700 / cat2 Q6_K already RDNA3_5 (fires Flash-Next; RDNA3_0 nwarps mismatch) / RDNA3_5 single-token
   `two_rows` refuted, `mmq` small-M Q8_0 J=64 refuted / narrow-tile fallback mixed-refuted / k-quant hipBLASLt
@@ -134,10 +142,11 @@ GSQ-RCO-IQ3_S), Qwen4 35B-A3B GSQ-RCO-IQ3_S and other quants, Glimmer 1.5 30B Q4
    `gate-hc-fusions.sh` BF16-class pipe-census/anchors; `gate-ple-conv.sh` unserved-iGPU arm labelling.
 3. **I2 — Qwen4 QSA/indexer policy residuals:** **COMPLETE experimentally in session 8** (see above / §S12;
    patch awaiting the maintainer's fold decision).  No open I2 sub-items remain.
-4. **I7 — tuning parity: COMPLETE experimentally in session 10** (see above / §S14; nothing folded).  Only
-   the RDNA3_5 verify-rpb win needs a maintainer decision on a new kill-switch env before promotion; all other
-   I7 sub-items are closed/refuted with instruments.  Per the maintainer's plan, promotion of all patches we
-   have now (I6 + I2 + I9 + I7) is the next step, then a separate campaign for the residuals.
+4. **I7 — tuning parity: COMPLETE experimentally in session 10 + wrap-up** (see above / §S14; nothing folded).
+   The RDNA3_5 verify-rpb win's approved env `GGML_CUDA_MMVQ_RDNA35_VERIFY_RPB` is wired and validated default/`=0`
+   (patch sha256 `8b8518ce…`), so it is **folded-ready** and awaits the maintainer's fold decision; all other I7
+   sub-items are closed/refuted with instruments.  Per the maintainer's plan, promotion of all patches we have
+   now (I6 + I2 + I9 + I7) is the next step, then a separate campaign for the residuals.
 5. **I4/I8/I3 residuals as recorded:** shexp-down co-launch reorder; RDNA3_5 Q8_0 co-launch packing; cat2/mixed/
    mmid reach; HC BF16-mix reach; MMB MXFP4 tail/up-act only with a measured win; Q4KW gfx11 Q5_K/Q6_K breadth,
    routed/MoE Q4_K and RDNA4 repacked-decode re-measure; gfx1151 MMQ_FEW Q4_K `2xint2` loader gap; routed

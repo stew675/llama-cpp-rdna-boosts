@@ -1,11 +1,13 @@
-# r701 — I7 tuning parity on RDNA3_0 / RDNA3_5 (session 10, COMPLETE experimentally)
+# r701 — I7 tuning parity on RDNA3_0 / RDNA3_5 (session 10 + wrap-up, COMPLETE experimentally)
 
 Date: 2026-12-30.  Delivery tree base **`v20-96585a55b-r700`** (base `96585a55b`, tree
 `f2f159bce894043d547a86c224d77160bc9eef59`, derived tip `d3d092784`, 20 official + `0300` = 21
 default blocks, 0 optional).  `fingon` = gfx1100 (RX 7900 XTX), `halo` = gfx1151 (Radeon 8060S),
 ROCm 10.2.  **Experimental only:** nothing was folded into delivery `patches/`, `release.json`,
-`WORKLOG.md`, `TODO.md`, tags, the fork branch or containers; no block/env/option/TODO was created.
-Both boxes are restored to clean r700 and rebuilt.
+`WORKLOG.md`, `TODO.md`, tags, the fork branch or containers; no block/option/TODO was created.  The
+only new env is the maintainer-approved campaign kill switch `GGML_CUDA_MMVQ_RDNA35_VERIFY_RPB`
+(default ON; `=0` off), wired into the campaign patch below and NOT into the delivery.  Both boxes
+are restored to clean r700 and rebuilt.
 
 ## Rebase and r700 re-anchoring
 
@@ -67,13 +69,22 @@ Line references are the r700 tree (`~/llama.cpp` at `d3d092784`).
     verify-band `rpb_w` guard in `mmvq.cu:2277-2295` to `MMVQ_PARAMETERS_RDNA3_5` is a large win
     on dense k-quant batched decode at width 8 and neutral at widths 1/4.  Rows are an independent
     row-block decomposition; each row keeps its own dot product/reduction, so the result is
-    bit-identical (see validation).  Patch backup:
+    bit-identical (see validation).  **Maintainer approval (2026-12-30): the kill-switch env name
+    `GGML_CUDA_MMVQ_RDNA35_VERIFY_RPB`** was approved and is now wired into the patch (approval for
+    the env name only, not promotion).  Patch backup:
     [`../patches/2026-12-30-i7-mmvq-rdna35-verify-rpb5-noq8.diff`](../patches/2026-12-30-i7-mmvq-rdna35-verify-rpb5-noq8.diff)
-    (sha256 `1fd7aa7a…`).  **Open finding for the maintainer:** there is no existing runtime env
-    kill switch for this RDNA3_5 row-block policy (`GGML_MMVQ_RDNA3_TWO_ROWS` is documented and
-    implemented as RDNA3_0-only, `GGML_CUDA_DISABLE_MMVQ_DENSE_BAND` is a different band rule); a
-    new env (e.g. `GGML_CUDA_MMVQ_RDNA35_VERIFY_RPB=0`) needs maintainer approval before promotion.
-    Not folded.
+    (updated in place; sha256 `8b8518ce…`, was `1fd7aa7a…` before the env wiring).  **Wiring:**
+    default ON keeps the E9c RDNA3_5 multi-row rule for `ncols_dst 5..8`, all types except Q8_0;
+    `GGML_CUDA_MMVQ_RDNA35_VERIFY_RPB=0` restores the pre-E9c single-row launch for those shapes.
+    The pure `constexpr __host__ __device__` `calc_rows_per_block_weight` stays device-safe (no
+    `getenv` in device code): `mmvq.cu` adds a host-only helper `calc_rows_per_block_weight_host`
+    that forces rows-per-block 1 when the switch is off on `MMVQ_PARAMETERS_RDNA3_5`, used by
+    `calc_launch_params`, the Q4_K few-waves `rpb0`, the verify-band `rpb_w` guard, the row-concat
+    matcher (`mmvq.cu:4301` / `:4348`) and the final `launch_ksplit` dispatch (which explicitly
+    passes template `rows_per_block=1` so the grid and the device kernel agree; the kernel body
+    reads that template argument, not the env).  RDNA4/RDNA3_0 behaviour is unchanged.  **Status:
+    folded-ready — env exists in the patch and was validated both arms; NOT folded into delivery
+    `patches/`, record held for the maintainer's fold decision.**
   * **Refuted (RDNA3_5 single-token `two_rows`):** adding RDNA3_5 to the single-token `two_rows`
     rule at `mmvq.cu:2308-2339` was flat/slightly negative: Qwen4 GSQ `tg1024` 55.36 vs 55.13
     E9c / 56.00 base (run spread; no gain), NemoChonk GSQ 48.24 vs 48.53/48.56 (−0.6 %), NemoChonk
@@ -194,12 +205,45 @@ Line references are the r700 tree (`~/llama.cpp` at `d3d092784`).
   checkouts at `d3d092784` tree `f2f159bce894043d547a86c224d77160bc9eef59`, `git status` clean,
   `build-rocm` rebuilt rc 0, `check-shlib-symbols.sh` 16/16 and `check-gpu-faults.sh` clean on both.
 
+## I7 wrap-up — approved env wiring and default/`=0` validation (2026-12-30)
+
+Maintainer approved `GGML_CUDA_MMVQ_RDNA35_VERIFY_RPB` (default ON; `=0` off) and the patch was
+updated in place (sha256 `8b8518ce94e82e8360ffbe31f9da18c90ba50a4abc4146cd56b57f532df660a4`).
+Applied to clean r700 on both boxes, built (`llama-cli llama-bench llama-batched-bench
+test-backend-ops test-logits-width-probe`), validated, then both boxes restored to clean r700 and
+rebuilt.  Evidence `.txt` files are tracked under `results/` (`r701-i7-e9c-env-rpb-*.txt`); raw
+`.log` files stay untracked.
+
+* **halo (gfx1151) `llama-batched-bench -npp 512 -ntg 128 -npl 1,4,8`, q8_0 KV, 2 interleaved
+  rounds (default, `=0`, default, `=0`):**
+  * Glimmer 1.5 30B Q4_K_XL (`r701-i7-e9c-env-rpb-glimmer-halo.txt`): `npl=8` TG **89.35/89.01**
+    default vs **66.10/65.63** `=0` t/s (~+35 % retained; total 256.66/254.22 vs 212.70/211.00);
+    `npl=4` 51.27/51.19 vs 51.24/51.13 (flat); `npl=1` 13.96 vs 13.95/13.96 (flat).  `=0`
+    restores the pre-E9c baseline exactly.
+  * NemoChonk GSQ-RCO-IQ3_S (`...-nemochonk-gsq-halo.txt`): `npl=8` TG **167.47/166.31** default
+    vs **160.03/160.32** `=0` (+4.5/+3.7 %; total 492.35/489.60 vs 478.98/478.48); `npl=4`
+    127.04/126.25 vs 126.48/126.47 (flat); `npl=1` 46.70/46.56 vs 46.64/46.57 (flat).
+* **Width purity (halo, Glimmer P=4096 ub=512 `KV=q8_0 RS=0`,
+  `r701-i7-e9c-env-rpb-width-probe-glimmer.txt`):** default and `=0` both
+  `width_purity=PASS (worst maxdiff 0)` in flat and boundary arms, with identical W=1..8 and
+  boundary hashes (bit-identical, as expected for a row-block decomposition).
+* **halo text anchors unchanged, identical in both arms (`prompts/prose-rdna-boosts.txt -n 16
+  --seed 42 --temp 0`, no `-lv`):** Qwen4 GSQ `705847fd24a5`, NemoChonk GSQ `03538c6bf922`,
+  Glimmer `ffae1bf513fd`, Flash-Next `7a8734a9f1a6`.
+* **halo `MUL_MAT` op matrix** (`r701-i7-e9c-env-rpb-opmatrix-mulmat-halo.txt`): **4132/4132
+  PASS** on the default arm.
+* **fingon (gfx1100) quick check:** build rc 0; Qwen4 GSQ anchor **`01bd36d716b0`** default and
+  `=0` (RDNA3_0 behaviour unchanged by the RDNA3_5-only switch).
+* **Restore / final checks (both boxes):** `~/llama.cpp` at `d3d092784`, tree
+  `f2f159bce894043d547a86c224d77160bc9eef59`, `git status` clean, `build-rocm` rebuilt clean r700;
+  `check-shlib-symbols.sh` 16/16 both; `check-gpu-faults.sh` clean both.
+
 ## Findings / open questions carried to the maintainer
 
-1. **E9c needs one new env kill switch for promotion** (an existing switch does not cover the
-   RDNA3_5 verify row-block rule; `GGML_MMVQ_RDNA3_TWO_ROWS` is RDNA3_0 single-token only).  Do not
-   fold E9c before deciding the env name/approval.  The change is bit-identical per row and has
-   passed width probe, op matrix, text and MTP four-axis.
+1. **E9c is folded-ready (NOT folded):** `GGML_CUDA_MMVQ_RDNA35_VERIFY_RPB` is now in the patch
+   and validated default/`=0` on gfx1151 (plus RDNA3_0 quick check), so the previous env-name
+   approval blocker is closed; folding remains the maintainer's decision.  The change is
+   bit-identical per row and has passed width probe, op matrix, text and MTP four-axis.
 2. **gfx1151 dense-Q4_K hipBLASLt route:** Glimmer `pp2048/4096` +14..16 % at `-ub 2048` while
    Qwen4 loses ~1.5 % and gfx1100 loses ~7 %; a shape-scoped gfx1151 route is a possible future
    follow-up but is not a blanket default-on change.
@@ -211,7 +255,7 @@ Line references are the r700 tree (`~/llama.cpp` at `d3d092784`).
 ## Patch backups (sha256)
 
 ```
-1fd7aa7fa4402b6e4be257f6d845ffccd24b5e273e31a3f172e2bdcb9238a8fd  2026-12-30-i7-mmvq-rdna35-verify-rpb5-noq8.diff
+8b8518ce94e82e8360ffbe31f9da18c90ba50a4abc4146cd56b57f532df660a4  2026-12-30-i7-mmvq-rdna35-verify-rpb5-noq8.diff
 cada914a43fe6fb402ccbfe055f92a0c550e3b6d5e1ad1ac50a6e89b3df5beff  2026-12-30-i7-mmvq-rdna35-two-rows.diff
 8a4a12f45af1d396bd91f1b09d3d5bf9e3ba620da907090ee5c4dbc3a3fc8800  2026-12-30-i7-kquant-cublas-rdna3.diff
 c2c52630e396d7db5979ceced22114c52e2b95905b2062183c42294781541ee7  2026-12-30-i7-mmq-smallm-j-rdna3.diff

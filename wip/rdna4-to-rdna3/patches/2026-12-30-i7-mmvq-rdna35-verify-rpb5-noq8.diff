@@ -1,8 +1,8 @@
 diff --git a/ggml/src/ggml-cuda/mmvq-rdna-params.cuh b/ggml/src/ggml-cuda/mmvq-rdna-params.cuh
-index 300c08ec6..c14b49ee8 100644
+index 300c08ec6..05c6073d9 100644
 --- a/ggml/src/ggml-cuda/mmvq-rdna-params.cuh
 +++ b/ggml/src/ggml-cuda/mmvq-rdna-params.cuh
-@@ -129,7 +129,13 @@ static constexpr __host__ __device__ int calc_rows_per_block_weight(ggml_type ty
+@@ -129,7 +129,14 @@ static constexpr __host__ __device__ int calc_rows_per_block_weight(ggml_type ty
              (type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ2_S)) {
          return 2;
      }
@@ -13,15 +13,64 @@ index 300c08ec6..c14b49ee8 100644
 +    // npl8 +35 % TG, NemoChonk GSQ +4.2 %), so RDNA3_5 takes the rule for ncols 5..8 except Q8_0
 +    // (whose 2-warp block was flat/slightly worse).  Rows are an independent row-block
 +    // decomposition, so each row keeps its own unchanged dot product (bit-identical).
++    // Kill switch (host, mmvq.cu): GGML_CUDA_MMVQ_RDNA35_VERIFY_RPB=0 restores one row per block.
 +    if ((table_id == MMVQ_PARAMETERS_RDNA4 || (table_id == MMVQ_PARAMETERS_RDNA3_5 && ncols_dst >= 5 && type != GGML_TYPE_Q8_0)) && ncols_dst >= 2 && ncols_dst <= MMVQ_MAX_BATCH_SIZE) {
          // Multi-row blocks only pay off for one-wave blocks: the 8-wave Q8_0 short-K block
          // (calc_nwarps_weight) was measured slower at every row count (K = 2880, 8 tokens:
          // +21..41 %, issue #71). Two rows beat one from 4 tokens on (gfx1201, K 640 / 2560 / 2880, 512..10240
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index 8309f764f..d4b177cff 100644
+index 8309f764f..3c1af4673 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
-@@ -2280,7 +2280,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
+@@ -834,6 +834,23 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
+ #endif
+ #include "mmvq-rdna-params.cuh"
+ 
++// GGML_CUDA_MMVQ_RDNA35_VERIFY_RPB=0: disable the RDNA3_5 verify-width multi-row row-block rule
++// (mmvq-rdna-params.cuh) and restore one row per block for those launches.  Read on the host only:
++// the device body takes rows_per_block as its kernel template argument, so the host launcher must
++// pass 1 when the rule is off (getenv() cannot run in device code).  RDNA4 / RDNA3_0 are untouched.
++static bool ggml_mmvq_rdna35_verify_rpb_enabled() {
++    static const bool on = [] { const char * e = getenv("GGML_CUDA_MMVQ_RDNA35_VERIFY_RPB"); return e == nullptr || atoi(e) != 0; }();
++    return on;
++}
++
++// Host-side rows-per-block policy: the pure constexpr rule plus the RDNA3_5 verify-band kill switch.
++static int calc_rows_per_block_weight_host(ggml_type type, int ncols_dst, mmvq_parameter_table_id table_id, bool small_k, int nwarps) {
++    if (table_id == MMVQ_PARAMETERS_RDNA3_5 && !ggml_mmvq_rdna35_verify_rpb_enabled()) {
++        return 1;
++    }
++    return calc_rows_per_block_weight(type, ncols_dst, table_id, small_k, nwarps);
++}
++
+ // The weights and outputs of MUL_MATs on one src1; matrix m owns the row blocks [m > 0 ? block_end[m - 1] : 0, block_end[m]).
+ struct mmvq_group_args {
+     const void * x[MMVQ_MAX_GROUP_SIZE];
+@@ -1673,7 +1690,7 @@ static std::pair<dim3, dim3> calc_launch_params(
+         const int ncols_dst, const int nrows_x, const int nchannels_dst, const int nsamples_or_ntokens,
+         const int warp_size, const mmvq_parameter_table_id table_id, const bool small_k = false, const bool halve_iters = false, const bool long_k = false, const bool small_m = false) {
+     const int nwarps = weight_rule ? calc_nwarps_weight(type, ncols_dst, table_id, long_k, small_m) : calc_nwarps(type, ncols_dst, table_id, small_k, halve_iters);
+-    const int rpb = weight_rule ? calc_rows_per_block_weight(type, ncols_dst, table_id, small_k, nwarps) : calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps);
++    const int rpb = weight_rule ? calc_rows_per_block_weight_host(type, ncols_dst, table_id, small_k, nwarps) : calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps);
+     const int64_t nblocks = (nrows_x + rpb - 1) / rpb;
+     const dim3 block_nums(nblocks, nchannels_dst, nsamples_or_ntokens);
+     const dim3 block_dims(warp_size, nwarps, 1);
+@@ -1711,7 +1728,7 @@ static void mul_mat_vec_q_switch_fusion_ksplit(
+         if (ggml_cuda_rdna3_0_few_waves() && ids == nullptr && fusion.gdn_gate_seg < 0 && fusion.cat_dst[0] == nullptr &&
+                 fusion.cat2_k < 0) {
+             const mmvq_parameter_table_id table_id_h = get_device_table_id(ggml_cuda_info().devices[ggml_cuda_get_device()].cc);
+-            const int rpb0 = rows_per_block > 0 ? rows_per_block : calc_rows_per_block_weight(type, c_ncols_dst, table_id_h, false, 1);
++            const int rpb0 = rows_per_block > 0 ? rows_per_block : calc_rows_per_block_weight_host(type, c_ncols_dst, table_id_h, false, 1);
+             const int64_t nrows_dst = nrows_loop != 0 ? (int64_t) nrows_loop : (int64_t) block_nums.x * rpb0;
+             if (mmvq_q4k_wide_shape(ncols_x, nrows_dst, c_ncols_dst)) {
+                 if constexpr (c_ncols_dst == 1) {
+@@ -2275,12 +2292,12 @@ static void mul_mat_vec_q_switch_ncols_dst(
+                 if constexpr (c_rpb_weight > 1) {
+                     // the rows the launch will actually use (Q8_0 short-K: 8-warp blocks take fewer rows;
+                     // RDNA3_0 Q4_K: GGML_MMVQ_RDNA3_Q4K_WEIGHT_RPB, Q6_K: 2)
+-                    const int rpb_w = calc_rows_per_block_weight(type, c_ncols_dst, table_id, false,
++                    const int rpb_w = calc_rows_per_block_weight_host(type, c_ncols_dst, table_id, false,
+                         calc_nwarps_weight(type, c_ncols_dst, table_id, long_k, small_m));
                      // gfx1100 Q8_0: two-row blocks pay from 256 blocks on (GGML_MMVQ_RDNA3_Q8_0_MIN_BLOCKS)
                      const int min_blocks_w = table_id == MMVQ_PARAMETERS_RDNA3_0 && type == GGML_TYPE_Q8_0 ?
                          GGML_MMVQ_RDNA3_Q8_0_MIN_BLOCKS : GGML_MMVQ_RDNA4_WEIGHT_MIN_BLOCKS;
@@ -30,3 +79,43 @@ index 8309f764f..d4b177cff 100644
                          (nrows_x % rpb_w != 0 || nrows_x < rpb_w * min_blocks_w)) {
                          if (long_k) {
                              launch_ksplit_sm(ncols_tag, std::integral_constant<int, 1>{}, std::true_type{});
+@@ -2344,7 +2361,16 @@ static void mul_mat_vec_q_switch_ncols_dst(
+                     }
+                 }
+ #endif // defined(GGML_USE_HIP)
+-                if (long_k) {
++                // RDNA3_5 with GGML_CUDA_MMVQ_RDNA35_VERIFY_RPB=0: the device kernel reads a
++                // template rows_per_block (0 = its constexpr policy), so pass 1 explicitly to
++                // keep the launch grid and the kernel's rows per block in agreement.
++                if (table_id == MMVQ_PARAMETERS_RDNA3_5 && !ggml_mmvq_rdna35_verify_rpb_enabled()) {
++                    if (long_k) {
++                        launch_ksplit_sm(ncols_tag, std::integral_constant<int, 1>{}, std::true_type{});
++                    } else {
++                        launch_ksplit_sm(ncols_tag, std::integral_constant<int, 1>{}, std::false_type{});
++                    }
++                } else if (long_k) {
+                     launch_ksplit_sm(ncols_tag, std::integral_constant<int, 0>{}, std::true_type{});
+                 } else {
+                     launch_ksplit_sm(ncols_tag, std::integral_constant<int, 0>{}, std::false_type{});
+@@ -4298,8 +4324,8 @@ int ggml_cuda_mul_mat_row_concat_try_fuse(ggml_backend_cuda_context & ctx, const
+         const bool is_30 = table_id == MMVQ_PARAMETERS_RDNA3_0;
+         const auto small_m_of = [&](int64_t n) { return is_30 && mmvq_rdna3_0_small_m_weight(type, n); };
+         const auto rpb_of = [&](int64_t n) {
+-            const int rpb_w = calc_rows_per_block_weight(type, (int) T, table_id, false,
+-                                                         calc_nwarps_weight(type, (int) T, table_id, long_k, small_m_of(n)));
++            const int rpb_w = calc_rows_per_block_weight_host(type, (int) T, table_id, false,
++                                                              calc_nwarps_weight(type, (int) T, table_id, long_k, small_m_of(n)));
+             const int64_t min_blocks = is_30 ? GGML_MMVQ_RDNA3_Q8_0_MIN_BLOCKS : GGML_MMVQ_RDNA4_WEIGHT_MIN_BLOCKS;
+             return rpb_w > 1 && (n % rpb_w != 0 || n < (int64_t) rpb_w * min_blocks) ? 1 : rpb_w;
+         };
+@@ -4345,8 +4371,8 @@ int ggml_cuda_mul_mat_row_concat_try_fuse(ggml_backend_cuda_context & ctx, const
+         }
+         const auto small_m_of = [&](int64_t n) { return is_30 && mmvq_rdna3_0_small_m_weight(type, n); };
+         const bool small_m = small_m_of(total);
+-        const int rpb = calc_rows_per_block_weight(type, 1, table_id, false,
+-                                                   calc_nwarps_weight(type, 1, table_id, long_k, small_m));
++        const int rpb = calc_rows_per_block_weight_host(type, 1, table_id, false,
++                                                        calc_nwarps_weight(type, 1, table_id, long_k, small_m));
+         const int min_blocks = is_30 && type == GGML_TYPE_Q8_0 ? GGML_MMVQ_RDNA3_Q8_0_MIN_BLOCKS :
+                                GGML_MMVQ_RDNA4_WEIGHT_MIN_BLOCKS;
+         for (int k = 0; k < n_mm; ++k) {
