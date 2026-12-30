@@ -1,4 +1,4 @@
-From cb66c62e3d0322263642f92556d6a4f8bb07ca68 Mon Sep 17 00:00:00 2001
+From 7a106c769a1a32042a9539e8b674e8f9c8647b7c Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:47 -0600
 Subject: [PATCH 06/20] rdna-boosts: block 0006: the MoE family: MMB quantized
@@ -281,9 +281,9 @@ Qwen3.8-27B-NVFP4-Q8_0, 1x R9700 (ROCBLAS_USE_HIPBLASLT=0): pp512/pp2048 +3.7/+3
  ggml/src/ggml-cuda/unary.cu                   |   53 +
  ggml/src/ggml-moe-weighted-reduction.h        |  158 +
  tests/test-backend-ops/fusion.cpp             |   22 +
- tests/test-backend-ops/gemm.cpp               |   63 +
+ tests/test-backend-ops/gemm.cpp               |   80 +
  tests/test-moe-kq-i8-q50-q80.cpp              |  506 +
- 28 files changed, 16740 insertions(+), 53 deletions(-)
+ 28 files changed, 16757 insertions(+), 53 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/mmq-moe-kq-f16.cu
  create mode 100644 ggml/src/ggml-cuda/mmq-moe-kq-f16.cuh
  create mode 100644 ggml/src/ggml-cuda/mmq-moe-kq.cu
@@ -17015,7 +17015,7 @@ index d70619e2d..110f3ed8c 100644
      // NVFP4 weight scale without gate/up: MMQ applies it in the write-back, the trailing bias add stays a separate node
      test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_NVFP4,  GGML_GLU_OP_SWIGLU,       150,  2560, 256, false, 1, 1, false, false, false, true, { 1, 1 }));
 diff --git a/tests/test-backend-ops/gemm.cpp b/tests/test-backend-ops/gemm.cpp
-index 4a5911783..54efa1edc 100644
+index 4a5911783..36ef28398 100644
 --- a/tests/test-backend-ops/gemm.cpp
 +++ b/tests/test-backend-ops/gemm.cpp
 @@ -1435,18 +1435,31 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
@@ -17135,6 +17135,30 @@ index 4a5911783..54efa1edc 100644
  
      // Q4_K multi-column mat-vec
      for (int64_t m : {4096, 6144, 6272, 14336}) {
+@@ -2465,6 +2528,23 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
+             test_cases.emplace_back(new test_mul_mat(ta, GGML_TYPE_F32, 10240, n,  5120, {1, 1}, {1, 1}));
+         }
+     }
++    // FA long-KV prefill (r701): Gemma4-26B-A4B model-shaped GEMM cases (Q4_0 weights, Q6_K lm_head).
++    // Routed MoE: 128 experts, 8 used; gate_up [2816 -> 1408] with broadcast input, down [704 -> 2816].
++    for (int64_t nt : {1, 8, 512}) {
++        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_0, GGML_TYPE_F32, 128, 8, true,  1408, nt, 2816));
++        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_0, GGML_TYPE_F32, 128, 8, false, 2816, nt,  704));
++    }
++    // Dense projections: 2816x2816, 8192x2816 (global q), 2048x2816 (SWA kv), 2112x2816 (shared FF up), 2816x2112 (shared FF down).
++    for (int64_t n : {1, 512}) {
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 2816, n, 2816, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 8192, n, 2816, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 2048, n, 2816, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 2112, n, 2816, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 2816, n, 2112, {1, 1}, {1, 1}));
++    }
++    // Q6_K lm_head at decode.
++    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 262144, 1, 2816, {1, 1}, {1, 1}));
++
+     // routed experts of a 2048-token ubatch of Qwen4-35B-A3B as the model runs them (the f16 routed-expert GEMM with GGML_CUDA_MOE_KQ_F16=1): gate / up 2048 -> 512
+     // with src1 broadcast to the experts, down 512 -> 2048 per slot
+     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 256, 8, true,   512, 2048, 2048));
 diff --git a/tests/test-moe-kq-i8-q50-q80.cpp b/tests/test-moe-kq-i8-q50-q80.cpp
 new file mode 100644
 index 000000000..991ca2c0e

@@ -1,4 +1,4 @@
-From 172cfaa001d8adb2d58172eadcd1411dba50c178 Mon Sep 17 00:00:00 2001
+From 70a9d766adf0feb53e9cabc56952c13452eb576e Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:45 -0600
 Subject: [PATCH 03/20] rdna-boosts: block 0003: the quantize/dispatch API:
@@ -116,7 +116,7 @@ r625 (contributor PR #630, @briansp2020, register in CONTRIBUTORS.md): gfx1100 (
  ggml/src/ggml-cuda/mmvf.cuh                   |  28 +-
  ggml/src/ggml-cuda/mmvq-rdna-params.cuh       | 169 +++++
  ggml/src/ggml-cuda/mmvq-rdna.cuh              | 158 +++++
- ggml/src/ggml-cuda/mmvq-vecdot.cuh            | 100 +++
+ ggml/src/ggml-cuda/mmvq-vecdot.cuh            | 111 +++
  ggml/src/ggml-cuda/mmvq-wmma.cu               | 395 +++++++++++
  ggml/src/ggml-cuda/mmvq-wmma.cuh              |  20 +
  ggml/src/ggml-cuda/mmvq.cuh                   | 143 ++++
@@ -140,7 +140,7 @@ r625 (contributor PR #630, @briansp2020, register in CONTRIBUTORS.md): gfx1100 (
  tests/test-backend-ops/gemm.cpp               |   5 +
  tests/test-fp8.cpp                            |   5 +-
  tools/server/server-common.h                  |   5 +
- 61 files changed, 3758 insertions(+), 178 deletions(-)
+ 61 files changed, 3769 insertions(+), 178 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/fusion-predicates.cuh
  create mode 100644 ggml/src/ggml-cuda/mmvq-rdna-params.cuh
  create mode 100644 ggml/src/ggml-cuda/mmvq-rdna.cuh
@@ -3691,7 +3691,7 @@ index 000000000..850394d54
 +    return on && type == GGML_TYPE_Q6_K && ncols <= 2*QK_K;
 +}
 diff --git a/ggml/src/ggml-cuda/mmvq-vecdot.cuh b/ggml/src/ggml-cuda/mmvq-vecdot.cuh
-index def3cb799..58c821ab4 100644
+index def3cb799..e2352e8ff 100644
 --- a/ggml/src/ggml-cuda/mmvq-vecdot.cuh
 +++ b/ggml/src/ggml-cuda/mmvq-vecdot.cuh
 @@ -1,3 +1,11 @@
@@ -3706,7 +3706,7 @@ index def3cb799..58c821ab4 100644
  typedef float (*vec_dot_q_cuda_t)(const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs);
  
  // The wide-VDR MoE expert entry points (mul_mat_vec_q_moe) are a RDNA4/RDNA3_0
-@@ -6,3 +14,95 @@ typedef float (*vec_dot_q_cuda_t)(const void * __restrict__ vbq, const block_q8_
+@@ -6,3 +14,106 @@ typedef float (*vec_dot_q_cuda_t)(const void * __restrict__ vbq, const block_q8_
  // MoE expert matmul reduces exactly like the rest of that arch.  Scope it here,
  // once, for both selectors below: a per-quant gate is how the Q4_K/Q6_K arms
  // (the Q4_K_M expert types) once leaked onto gfx1151.
@@ -3714,6 +3714,8 @@ index def3cb799..58c821ab4 100644
 +#define GGML_CUDA_MMVQ_MOE_DENSE 1
 +#endif
 +
++// Q4_0 dense VDR-4 is a family switch selected at the host dispatch; q4_0_vdr4=false restores stock VDR-2.
++template <bool q4_0_vdr4 = true>
 +static constexpr __device__ vec_dot_q_cuda_t get_vec_dot_q_cuda(ggml_type type, bool moe = false) {
 +#ifdef GGML_CUDA_MMVQ_MOE_DENSE
 +    moe = false;
@@ -3723,7 +3725,11 @@ index def3cb799..58c821ab4 100644
 +        case GGML_TYPE_Q2_0:    return vec_dot_q2_0_q8_1;
 +        case GGML_TYPE_TQ1_0:   return vec_dot_tq1_0_q8_1;
 +        case GGML_TYPE_TQ2_0:   return vec_dot_tq2_0_q8_1;
++#if defined(RDNA4)
++        case GGML_TYPE_Q4_0:    return (moe || !q4_0_vdr4) ? vec_dot_q4_0_q8_1 : vec_dot_q4_0_q8_1_dense;
++#else
 +        case GGML_TYPE_Q4_0:    return vec_dot_q4_0_q8_1;
++#endif
 +        case GGML_TYPE_Q4_1:    return vec_dot_q4_1_q8_1;
 +        case GGML_TYPE_Q5_0:    return vec_dot_q5_0_q8_1;
 +        case GGML_TYPE_Q5_1:    return vec_dot_q5_1_q8_1;
@@ -3771,6 +3777,7 @@ index def3cb799..58c821ab4 100644
 +    }
 +}
 +
++template <bool q4_0_vdr4 = true>
 +static constexpr __host__ __device__ int get_vdr_mmvq(ggml_type type, bool moe = false) {
 +#ifdef GGML_CUDA_MMVQ_MOE_DENSE
 +    moe = false;
@@ -3780,7 +3787,11 @@ index def3cb799..58c821ab4 100644
 +        case GGML_TYPE_Q2_0:    return VDR_Q2_0_Q8_1_MMVQ;
 +        case GGML_TYPE_TQ1_0:   return VDR_TQ1_0_Q8_1_MMVQ;
 +        case GGML_TYPE_TQ2_0:   return VDR_TQ2_0_Q8_1_MMVQ;
++#if defined(RDNA4)
++        case GGML_TYPE_Q4_0:    return (moe || !q4_0_vdr4) ? VDR_Q4_0_Q8_1_MMVQ : 4;
++#else
 +        case GGML_TYPE_Q4_0:    return VDR_Q4_0_Q8_1_MMVQ;
++#endif
 +        case GGML_TYPE_Q4_1:    return VDR_Q4_1_Q8_1_MMVQ;
 +        case GGML_TYPE_Q5_0:    return VDR_Q5_0_Q8_1_MMVQ;
 +        case GGML_TYPE_Q5_1:    return VDR_Q5_1_Q8_1_MMVQ;

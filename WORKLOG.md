@@ -15,6 +15,103 @@ index below.  That is the whole roll-over: one move, one row.
 
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
+## 261230.011 (r701) -- `archive/work/fa-longkv-prefill/` promotion: RDNA4 FA long-KV prefill (native q8_0 head>256 read + head-512/GQA-8 PP kernel), exact WP4/WP5/WP6 decode, dense Q4_0 VDR-4 family switch at P1; folded into existing blocks `0003`+`0004`+`0006`+`0007`+`0012`+`0014`+`0016`; release `v20-96585a55b-r701` prepared
+
+**Decisions confirmed by the maintainer before the fold (2026-12-30).**  VDR4 promoted at the calibrated P1
+family-switch point (not the archived failing ub4 point); a persistent `GGML_CUDA_Q4_0_VDR4` kill switch
+(default on, `=0` restores stock VDR-2) approved and documented in `DIAGNOSTIC.md` §7.4 with the shared-section
+pointer in `ENVIRONMENT.md` §7.4; WP0 `test-backend-ops` Gemma4 cases kept; WP1.1 stays an unconditional exact
+predicate with no new switch.
+
+**Fold (no new block/renumber).**  Rebased the campaign onto delivery r700 (`origin/main` `6bfdaaa8e`, base
+`96585a55b`, old tip `d3d092784`) and pre-fold-fixed the stale `pp_attn_q512` geometry comments (`PP2_GROUPS` =
+4 row groups / 8 warps, `PP2_BQ` = 8 query tokens) plus the VDR4 kill-switch template plumbing in the campaign
+tree.  Preserving last-touch fold with `scripts/fold-into-blocks.py --fix-whitespace` (never
+`recut-chain.py`): 14 paths into existing blocks `0003` (`mmvq-vecdot.cuh`), `0004` (`fattn-common.cuh`,
+`fattn-prefill-rdna4.cu/.cuh`), `0006` (`tests/test-backend-ops/gemm.cpp`), `0007` (`vecdotq.cuh`), `0012`
+(`mm.cu`, `mmvq-ksplit-body.inc`, `mmvq-moe.cu`, `mmvq.cuh`), `0014` (`mmvq.cu`), `0016` (`fattn.cu`,
+`ggml-cuda-try-fuse.cu`, `tests/test-backend-ops/attention.cpp`) -> tree
+`7ed5b6cbe27d723fe8076ea728c25735cc11c617`, derived tip `4331694f2`, release `v20-96585a55b-r701`, 20 official
++ `0300` = 21 default blocks, 0 optional; no block added/renumbered/retired, `0300` untouched, no CLI
+option/`#define`/TODO, one new env var (`GGML_CUDA_Q4_0_VDR4`).  The VDR4 `VDR_Q4_0_Q8_1_MMVQ_DENSE` macro use in
+block `0003` was written as the literal `4` so closure stayed at r700's **17** (within ratchet 32) instead of
+growing to 18; block syntax 73 within 76; rung reconciliation 0 unexplained / 0 moved / 2 new; hub churn
+code-only (2 headers); whitespace OK.  `validate-set.sh` PASS; `check-credit.sh --strict` PASS (67 handles / 270
+rows / 0 debt); `check-gen-docs.sh` OK; `check-windows-paths.sh`, `check-windows-portability.sh`,
+`check-macro-brace-init.py`, `check-hub-header-churn.py`, `check-numeric-policy.py` (101 rows) PASS;
+`gate-optional-build.sh` SKIP (0 optional); `check-offline-tests.sh` PASS (4 environment-exempt); whole-set
+clean `~/bin/build-llama-rocm` (`CLEAN=1`) rc 0; `check-shlib-symbols.sh` 16/16; gate-40 other-config builds
+(`GGML_HIP_NO_VMM=ON`, `GGML_HIP_RCCL=OFF`) rc 0.
+
+**Promoted changes and numeric evidence.**
+1. **WP1.1 exact native q8_0 prefill read for head > 256 (`0004`/`0016`).**  `ggml_cuda_fa_prefill_stages`
+   shared by `launch_fattn` and `ggml_cuda_flash_attn_ext_stage_eligible`; Gemma4 head-512 layers read the raw
+   q8_0 cache natively, head <= 256 stays staged.  Calibrated point **0.000000 / 100.000 %** (base PPL 2.1436);
+   FA head-512 cases 13/13; deep prefill +6.8..8.5 % at d16384 and +12.3..13.7 % at d65536.  Numeric row
+   `r701-fa-prefill-native-q8` (`exact`).
+2. **WP2 head-512/GQA-8 dedicated PP kernel `pp_attn_q512` (`0004`).**  Warp-pair D-split, BQ=8, 8 warps /
+   256 threads, 57,856 B LDS / 256 VGPR / 0 B scratch, behind existing `GGML_CUDA_PP_ATTN`; op 53.6-61.8 TF at
+   kv 16K-65K, Gemma4 deep prefill ahead of Vulkan (+6.4/+8.6 % at d16384, +10.9/+16.8 % at d65536).
+   Approved prefill family-switch exception at `--ctx 2048 --chunks 3 --kv q8_0`: base PPL 2.1436, control PPL
+   2.1458, candidate **0.007057 / 98.110 %** vs same-kernel ub256 control **0.012379 / 97.198 %**; numeric row
+   `r701-fa-pp-attn-head512` (`exception`).
+3. **WP4/WP5/WP6 exact decode (`0012`/`0014`/`0016`).**  Flattened MoE Q4_0 lean schedule, single-warp lean
+   weighted down+reduction fold, dead `mul_mat_scale_id` skip after the MWR fold, GLU->Q8_1 for `MUL_MAT_ID`
+   (mark before the expert-cache stand-down) and for the dense fused gate+up+GEGLU pair publishing the shared
+   FFN down's Q8_1.  Candidate with `GGML_CUDA_Q4_0_VDR4=0` vs r700 fallback base `26674a972` at P1 reads
+   **0.000000 / 100.000 %** (base PPL 1.5824); WP6 dense ub1 A/B (`GGML_CUDA_FUSE_GLU_Q8_1=0`, base PPL
+   17.6185) reads **-0.000000 / 100.000 %**; greedy Gemma4 `761 chars sha=a0d3f5e2fdc5`; width probe PASS
+   maxdiff 0; `MUL_MAT` Q4_0 131/131, `MUL_MAT_ID` Q4_0 146/146.  Numeric row `r701-wp5-wp6-decode-exact`
+   (`exact`).
+4. **WP0 model-shaped op cases (`0006`/`0016`).**  Gemma4 head-512/GQA-8 causal packed/derived + fullmask and
+   SWA head-256 `FLASH_ATTN_EXT` cases; Gemma4 Q4_0 dense/MoE and Q6_K lm_head `MUL_MAT`/`MUL_MAT_ID` cases.
+5. **WP5 dense Q4_0 VDR-4 (`0003`/`0007`).**  `vec_dot_q4_0_q8_1_dense` one-lane-per-block VDR-4 for RDNA4
+   dense Q4_0 (MoE stays VDR-2), host-selected template family switch with approved `GGML_CUDA_Q4_0_VDR4`
+   kill switch (`=0` restores stock VDR-2).  Calibrated P1 `--ctx 4096 --chunks 1 --ub 4 --kv q8_0`: base/
+   control PPL **1.5824**, true same-kernel control **0.000000 / 100.000 %** (base/control files byte-identical,
+   sha256 `5ee74cb7...`; VDR2-off reads 0.000000 / 100.000 %), candidate **0.001863 / 98.730 %** PASS, candidate
+   PPL 1.5802; `--ub 2`/`8` identical.  The archived `--ctx 2048 --chunks 2 --ub 4 --kv q8_0` point reads
+   **0.003554 / 97.801 %** against a true 0.000000 / 100.000 % control and is documented as a FAIL, never the
+   record; secondary passing point `--ctx 2048 --chunks 2 --ub 4 --kv f16` 0.002582 / 98.289 %.  Numeric row
+   `r701-q4-0-vdr4-rdna4` (`family-switch`).
+
+**Validation (tree `7ed5b6cbe27d723fe8076ea728c25735cc11c617`, derived tip `4331694f2`, release
+`v20-96585a55b-r701`).**  Whole-set clean build rc 0; `validate-set.sh` PASS (strict 21/21 fresh-tarball apply,
+tree match, whitespace OK, closure 17 within ratchet 32, block syntax 73 within 76, rung 0 unexplained / 0 moved
+/ 2 new (define `VDR_Q4_0_Q8_1_MMVQ_DENSE` + env `GGML_CUDA_Q4_0_VDR4`), hub churn code-only, credit 67 handles / 270 rows / 0 debt, numeric register 101
+rows); `check-credit.sh --strict` PASS; `check-gen-docs.sh` OK; `check-shlib-symbols.sh` 16/16;
+`check-offline-tests.sh` PASS (4 environment-exempt); `gate-optional-build.sh` SKIP; canonical
+`gate-prefill-logits.sh` **0.000017 / 99.922 %** (Qwen3.8-27B Q8_0, 40 chunks); WP1.1 exact isolated
+(`GGML_CUDA_PP_ATTN=0`) 0.000000 / 100.000 %;
+PP head-512 family-switch **0.007057 / 98.110 %** vs control 0.012379 / 97.198 %; exact WP5/WP6 VDR4-off P1
+**0.000000 / 100.000 %** vs r700 fallback 26674a972;
+WP6 dense GLU->Q8_1 ub1 A/B **-0.000000 / 100.000 %**; VDR4 P1 gate **0.001863 /
+98.730 %** PASS (fresh r700 fallback base 26674a972, base/control sha256 `5ee74cb7...`); archived VDR4 ub4 point
+still FAIL 0.003554 / 97.801 % (not recorded); `test-backend-ops test -o FLASH_ATTN_EXT` full matrix **8205/8205** PASS;
+`MUL_MAT` Q4_0 131/131, `MUL_MAT_ID` Q4_0 146/146, `MUL_MAT` q4_K 231/231, `MUL_MAT_ID` q4_K 181/181; `test-logits-width-probe` Gemma4 and
+Qwen3.8-27B PASS maxdiff 0; `gate-mwr-exact.sh` PASS (including scaled-down arm), `gate-lora-fusion.sh` PASS, `gate-moe-nonid-glu.sh` PASS
+(gate 79), `gate-glu-inplace.sh` PASS (dense + 2-GPU `-sm tensor` MoE arm on soar), `gate-fusion-alias-copy.sh` PASS,
+`gate-norm-rows-alias.sh` PASS; `gate-spec-purity.sh` PASS on soar 3-GPU `-sm tensor` (q8_0 prose `1691
+94d1f9071ec4` vs draft identical, bf16 reasoning `2696 9fde951db8b9` identical; all eight four-axis arms PASS;
+width probe q8_0/bf16 PASS maxdiff 0); end-to-end Gemma4 `llama-bench` (`p 512,8192`, `d 0,16384,65536`, `n 128`, `-r 2`): ROCm pp512/8192
+5522.87/6234.34 @d0, 4252.36/4846.72 @d16384, 2668.72/2932.30 @d65536, tg128 160.94/145.11/125.21 t/s vs
+Vulkan 5842.92/6064.79, 3999.93/4459.79, 2398.06/2508.04 and tg 175.40/153.92/127.79 t/s; Qwen3.8-27B cross-model
+pp512 1693.29/1508.03 and tg128 33.98/32.27 t/s @d0/d16384; MTP four-axis Protocol A (Qwen3.6-35B-A3B UD-Q4_K_M,
+`-n 3000`, bf16 KV, `-b/-ub 1024`, draft-mtp n3 vs none) `none == draft-mtp` all axes R `9274 87870767ff66`, P
+`6226 83c8ddd5aac7`, C `12654 8a6a5dbf15cb`, K `2173 b99f18798b64`; `llama-batched-bench -npl 1,4,8` rc 0
+(local 1 GPU and soar 3-GPU tensor); greedy Gemma4 **761 chars sha=a0d3f5e2fdc5**, Qwen3.8-27B UD-Q4_K_M
+coherent **139 chars sha=ad1333a99867**, coherence Qwen3.5-4B Q8_0 **111 chars sha=7e6229b260f6** (1 GPU and soar 3-GPU `-sm tensor`); gate-40 other-config
+builds `GGML_HIP_NO_VMM=ON` and `GGML_HIP_RCCL=OFF` rc 0 with `check-shlib-symbols.sh` 16/16 both; GPU journal
+clean.  2-GPU/3-GPU tensor arms were validated on `soar` (coherence, `gate-spec-purity.sh`, 2-GPU
+`gate-glu-inplace.sh` MoE arm, 3-GPU `llama-batched-bench`); cross-arch gfx1100/gfx1151 builds/coherence remain owed.
+Gate evidence recorded with `scripts/gate-evidence.sh`.
+
+**Records.**  `archive/work/fa-longkv-prefill/` (moved whole, no stub; snapshots/results preserved);
+`patches/README.md` 261230.011; `INVARIANTS.md` r701; `GREEDY-PURITY.md` §151/§152; `DIAGNOSTIC.md` /
+`ENVIRONMENT.md` §7.4/§8; `scripts/numeric-defaults.tsv` rows `r701-fa-prefill-native-q8`,
+`r701-fa-pp-attn-head512`, `r701-wp5-wp6-decode-exact`, `r701-q4-0-vdr4-rdna4`; `MANIFESTS.md` current delivery
+header; `wip/CAMPAIGNS.md` archived row; `release.json`.
+
 ## 261230.010 (r700) -- PR #690 (`q4k-strips-gfx11-r694`, `@briansp2020`) assessed and DECLINED; retired Q4KW repack approach superseded by Path B, submission archived, ITEMS I8 corrected, no delivery change
 
 **No patch, no release, no `release.json` change, no block/env/TODO change.**  PR #690, filed against the r694 tree
@@ -382,12 +479,12 @@ worker reports pushed.  No full container image build ran on the primary box.
 **Campaign archived.**  Moved `wip/gemma4-26b-perf/` whole to `archive/work/gemma4-26b-perf/` (no stub;
 snapshots `gemma4-26b-perf.patch`, `exact-combo-r695.patch`, `exact-decode-r695.patch`, README/HANDOVER
 preserved); `wip/CAMPAIGNS.md` updated with the archived note and the open row removed; current-doc path
-references repointed to `archive/work/gemma4-26b-perf/`.  `wip/fa-longkv-prefill/` remains parked and
+references repointed to `archive/work/gemma4-26b-perf/`.  `archive/work/fa-longkv-prefill/` remains parked and
 untouched (its historical relative link to `../gemma4-26b-perf/README.md` was left as-is per the direction not
 to modify that campaign).
 
 **Open findings / residuals.**  Deep head-512 long-KV prefill gap vs Vulkan (~50 % at d65536 on the exact
-`Q_in_reg=true` row) remains a structural follow-up parked in `wip/fa-longkv-prefill/` (no new `TODO` filed
+`Q_in_reg=true` row) remains a structural follow-up parked in `archive/work/fa-longkv-prefill/` (no new `TODO` filed
 without approval).  The non-exact prototype fast head-512 FA row and dense split-K `nwarps` were rejected and
 would need an opt-in or a maintainer numeric exception.  Multi-device Gemma4 arms were not run this session
 (1-GPU arm used); cross-arch gfx1100/gfx1151 execution remains delegated as before.
@@ -454,7 +551,7 @@ tg d0 -15.5 %; d4096 -10.4 % / -18.6 % / -12.8 %; d16384 -29.1 % / -33.0 % / -11
 -50.1 % / -10.2 %.  This still beats the r695 baseline at every point (campaign record: pp8192 d0/d4096/d16384/
 d65536 4317.2/3616.1/2412.9/1061.9 -> 5044.8/4154.8/2740.0/1146.8; tg d0/d4096/d16384/d65536
 136.54/126.61/124.75/109.90 -> 142.85/135.31/129.25/111.92); the deep head-512 long-KV gap remains the
-structural follow-up parked in `wip/fa-longkv-prefill/` (untouched).  Non-exact fast FA row / dense split-K
+structural follow-up parked in `archive/work/fa-longkv-prefill/` (untouched).  Non-exact fast FA row / dense split-K
 `nwarps` were rejected and would need opt-in or a maintainer numeric exception.
 
 **Records.**  `patches/README.md` 261230.001; `scripts/numeric-defaults.tsv` row `r697-gemma4-exact`;

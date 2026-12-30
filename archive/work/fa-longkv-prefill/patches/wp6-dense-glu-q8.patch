@@ -1,0 +1,167 @@
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+index 551cfeb70..b24afa4d1 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+@@ -5653,7 +5653,12 @@ static int ggml_cuda_gate_up_pair_try_fuse(ggml_backend_cuda_context * cuda_ctx,
+                 if (scaled_pair) {
+                     ggml_cuda_pair_scale_trace(up_scale, gate_scale);
+                 }
++                if (ids == nullptr) {
++                    ggml_cuda_glu_q8_1_mark(*cuda_ctx, cgraph, i + 4, /*allow_decode=*/true);
++                }
+                 ggml_cuda_mul_mat_vec_q(*cuda_ctx, arena ? &src0_c : src0, src1, arena ? &ids_c : ids, glu, &fusion_local);
++                cuda_ctx->glu_q8_1_node = nullptr;
++                cuda_ctx->glu_q8_1_mm   = nullptr;
+                 return 4;   // the GLU at i + 4 is the last node the launch writes
+             }
+         } else if (ggml_cuda_can_fuse(cgraph, i, { op, op, GGML_OP_GLU }, {})) {
+@@ -5798,7 +5803,12 @@ static int ggml_cuda_gate_up_pair_try_fuse(ggml_backend_cuda_context * cuda_ctx,
+                 if (scaled_pair) {
+                     ggml_cuda_pair_scale_trace(up_scale, gate_scale);
+                 }
++                if (ids == nullptr) {
++                    ggml_cuda_glu_q8_1_mark(*cuda_ctx, cgraph, i + 2, /*allow_decode=*/true);
++                }
+                 ggml_cuda_mul_mat_vec_q(*cuda_ctx, arena ? &src0_c : src0, src1, arena ? &ids_c : ids, glu, &fusion_local);
++                cuda_ctx->glu_q8_1_node = nullptr;
++                cuda_ctx->glu_q8_1_mm   = nullptr;
+                 return 2;   // the GLU at i + 2 is the last node the launch writes
+             }
+ 
+diff --git a/ggml/src/ggml-cuda/mmvq-ksplit-body.inc b/ggml/src/ggml-cuda/mmvq-ksplit-body.inc
+index 6711cf9c7..c4850b759 100644
+--- a/ggml/src/ggml-cuda/mmvq-ksplit-body.inc
++++ b/ggml/src/ggml-cuda/mmvq-ksplit-body.inc
+@@ -478,6 +478,54 @@
+         }
+     }
+ 
++    // Dense 1-token fused gate/up + GLU: publish the GLU output as Q8_1 for the next dense MUL_MAT.
++    // Each block adds its valid rows to the 32-row group counter; the completing block quantizes the group
++    // with one warp (same arithmetic as quantize_q8_1 / the MoE glu_q8 epilogue) and resets the counter.
++    if constexpr (has_fusion && ncols_dst == 1 && QK8_1 % rows_per_cuda_block == 0) {
++        if (warp_size == 32 && !ids && use_gate && !use_dst_gate && fusion.glu_q8 != nullptr &&
++                channel_dst == 0 && sample_dst == 0 && dst_type_eff == GGML_TYPE_F32) {
++            const int nrows = (int) stride_col_dst;
++            if (row0 >= 0 && row0 < nrows) {
++                const uint32_t rows_valid = (uint32_t) ((nrows - row0) < rows_per_cuda_block ? (nrows - row0) : rows_per_cuda_block);
++                const int g = row0 / QK8_1;
++                const int nblk = nrows / QK8_1;
++                const int ystr = (int) fusion.glu_q8_stride_channel;
++                int * cnt = fusion.glu_q8_cnt + g;
++                __syncwarp();
++                __threadfence();
++                int prev = 0;
++                if (threadIdx.x == 0) {
++                    prev = atomicAdd(cnt, (int) rows_valid);
++                }
++                prev = ggml_cuda_shfl(prev, 0, 32);
++                if (prev + (int) rows_valid == QK8_1) {
++                    __threadfence();
++                    if (threadIdx.x < QK8_1) {
++                        const int64_t qidx = int64_t(g)*QK8_1 + threadIdx.x;
++                        const float xi = ((const float *) dst_v)[qidx];
++                        float amax = fabsf(xi);
++                        amax = warp_reduce_max<QK8_1>(amax);
++                        const float d = amax / 127.0f;
++                        const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
++                        const float sum = d * warp_reduce_sum<QK8_1, true>((int) q);
++                        block_q8_1 * y = fusion.glu_q8 + g;
++                        y->qs[threadIdx.x] = q;
++                        if (threadIdx.x == 0) {
++                            y->ds = make_half2(d, sum);
++                            *cnt = 0;
++                        }
++                        if (g == nblk - 1 && ystr > nblk) {
++                            char * pad0 = (char *) (fusion.glu_q8 + nblk);
++                            char * pad1 = (char *) (fusion.glu_q8 + ystr);
++                            for (char * p = pad0 + threadIdx.x; p < pad1; p += QK8_1) {
++                                *p = 0;
++                            }
++                        }
++                    }
++                }
++            }
++        }
++    }
+     if constexpr (!has_fusion) {
+         GGML_UNUSED_VARS(use_gate, use_bias, use_gate_bias, use_scale, use_gate_scale, use_dst_gate, use_conv_input, active_glu, glu_limit, gate_bias, x_bias, x_scale, gate_scale, tmp_gate, dst_gate, conv_input, conv_states, conv_kernel_size);
+     }
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 9b9a1c991..a6c467b57 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -2984,6 +2984,38 @@ void ggml_cuda_mul_mat_vec_q(
+                 }
+             }
+         }
++        // 1-token dense fused gate/up + GLU (the GLU node is elided by the pair fusion): publish the GLU
++        // output's Q8_1 from the pair kernel so the dense down MUL_MAT finds it in the quantize cache and skips
++        // its quantize_q8_1 launch.  Armed by ggml_cuda_glu_q8_1_mark(allow_decode) at the pair fusion site;
++        // GGML_CUDA_FUSE_GLU_Q8_1=0 leaves it unarmed.  One lane: the counters are the MoE arm's, index 0.
++        if (allow_q8_1_cache && !ids && fusion->gate && !fusion->dst_gate && !fusion->shared_up &&
++                ctx.glu_q8_1_node == dst && ctx.glu_q8_1_mm != nullptr &&
++                ggml_cuda_info().devices[ctx.device].warp_size == 32 &&
++                dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst) &&
++                dst->ne[0] % QK8_1 == 0 && dst->ne[1] == 1 && dst->ne[2] == 1 && dst->ne[3] == 1) {
++            const ggml_tensor * a = ctx.glu_q8_1_mm->src[1];
++            const ggml_tensor * a_key = a;
++            while (a_key->view_src != nullptr && a->data == a_key->view_src->data) {
++                a_key = a_key->view_src;
++            }
++            const int64_t ne10_padded = GGML_PAD(dst->ne[0], MATRIX_ROW_PADDING);
++            const int64_t nblk = dst->ne[0] / QK8_1;
++            const int64_t ystr = ne10_padded / QK8_1;
++            if (a->type == GGML_TYPE_F32 && a->ne[0] == dst->ne[0] && a->ne[1] == 1 && a->ne[2] == 1 && a->ne[3] == 1 &&
++                    nblk > 0 && ystr <= GGML_CUDA_MOE_GLU_Q8_CNT) {
++                bool found = false;
++                void * q8 = ctx.q8_1_cache_get(a_key, ctx.curr_stream_no, (size_t) ystr*sizeof(block_q8_1),
++                                               a->ne[0], a->ne[1], a->ne[2], a->ne[3],
++                                               a->nb[1]/ts_src1, a->nb[2]/ts_src1, a->nb[3]/ts_src1, found);
++                if (!found) {
++                    fusion_local.glu_q8 = (block_q8_1 *) q8;
++                    fusion_local.glu_q8_cnt = ctx.moe_glu_q8_counters();
++                    fusion_local.glu_q8_stride_channel = (uint32_t) ystr;
++                }
++            }
++        }
++        ctx.glu_q8_1_node = nullptr;
++        ctx.glu_q8_1_mm   = nullptr;
+         if (fusion->dst_gate) {
+             GGML_ASSERT(fusion->dst_gate->type == GGML_TYPE_F32 || fusion->dst_gate->type == GGML_TYPE_BF16);
+             fusion_local.dst_gate = fusion->dst_gate->data;
+@@ -5057,7 +5089,7 @@ bool ggml_cuda_glu_q8_1_mmid_ok(const ggml_tensor * mm) {
+ // GLU -> Q8_1: mark an F32 GLU whose consumer is a verify-band mmvq matmul so the GLU launcher also
+ // writes the matmul's Q8_1 blocks into the quantize cache.  GGML_CUDA_FUSE_GLU_Q8_1=0 turns it off.
+ // Always runs (it clears the marking on the context).
+-void ggml_cuda_glu_q8_1_mark(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
++void ggml_cuda_glu_q8_1_mark(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i, bool allow_decode) {
+     static const bool fuse_glu_q8_1 = [] { const char * e = getenv("GGML_CUDA_FUSE_GLU_Q8_1"); return e == nullptr || atoi(e) != 0; }();
+     ggml_tensor * node = cgraph->nodes[i];
+     ctx.glu_q8_1_node = nullptr;
+@@ -5087,8 +5119,11 @@ void ggml_cuda_glu_q8_1_mark(ggml_backend_cuda_context & ctx, const ggml_cgraph
+     while (a_root->view_src != nullptr) {
+         a_root = a_root->view_src;
+     }
++    // The dense fused gate/up+GLU pair (allow_decode) is the one call site that arms the Q8_1 publish for a
++    // single-token decode row: the pair kernel itself (mmvq.cu) writes the GLU output as Q8_1.
++    const bool width_ok = a->ne[1] >= 2 || (allow_decode && mm->op == GGML_OP_MUL_MAT && a->ne[1] == 1);
+     if (a_root == node && ggml_is_contiguous(a) && a->ne[0] % QK8_1 == 0 && ggml_nelements(a) == ggml_nelements(node) &&
+-            a->ne[1] >= 2 && ggml_is_quantized(mm->src[0]->type) && mm_ok) {
++            width_ok && ggml_is_quantized(mm->src[0]->type) && mm_ok) {
+         ctx.glu_q8_1_node = node;
+         ctx.glu_q8_1_mm   = mm;
+         static const bool epi_log = getenv("GGML_CUDA_GDN_EPI_LOG") != nullptr;
+diff --git a/ggml/src/ggml-cuda/mmvq.cuh b/ggml/src/ggml-cuda/mmvq.cuh
+index 6eca08bc6..55d14b9dc 100644
+--- a/ggml/src/ggml-cuda/mmvq.cuh
++++ b/ggml/src/ggml-cuda/mmvq.cuh
+@@ -144,7 +144,7 @@ int ggml_cuda_shexp_down_gate_try_fuse(ggml_backend_cuda_context & ctx, const gg
+ 
+ bool ggml_cuda_match_shared_expert(const ggml_cgraph * graph, int routed_idx, int shared_idx);
+ int  ggml_cuda_match_shared_expert_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
+-void ggml_cuda_glu_q8_1_mark(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
++void ggml_cuda_glu_q8_1_mark(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i, bool allow_decode = false);
+ 
+ // --- F2 policy the GDN family reads DOWNWARD (patch-restructure T4, LAYER-MAP.md §5.2 item H-1) ----------
+ // The mmvq table-id space and its host selector were file-local to mmvq.cu, which made the GDN verify-band

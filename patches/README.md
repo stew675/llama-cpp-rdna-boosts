@@ -53,6 +53,77 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261230.011 amendment (r701, `archive/work/fa-longkv-prefill/` campaign promotion): RDNA4 FA long-KV prefill (native q8_0 head>256 read + dedicated head-512/GQA-8 kernel), exact WP4/WP5/WP6 decode, dense Q4_0 VDR-4 family switch at P1 (`0003` + `0004` + `0006` + `0007` + `0012` + `0014` + `0016`)
+
+**What it carries.**  The completed FA long-KV prefill + Gemma4 decode campaign, folded by last-touch into
+existing layer blocks (no block added, renumbered or retired; `0300` unchanged; no CLI option/`#define`/TODO; one
+new kill-switch env var):
+
+* **WP1.1 native q8_0 prefill read (`0004`/`0016`).**  `ggml_cuda_fa_prefill_stages(cc, head_dim)` in
+  `fattn-common.cuh` (block `0004`) is shared by `launch_fattn` and `fattn.cu`'s
+  `ggml_cuda_flash_attn_ext_stage_eligible` (block `0016`): RDNA4 heads > 256 (Gemma4 global head-512 layers)
+  read the q8_0 cache natively instead of staging a whole-prefix F16 arena, while heads <= 256 keep the staged
+  path.  Exact: calibrated Gemma4 point **0.000000 / 100.000 %** (base PPL 2.1436); +6.8..8.5 % at d16384 and
+  +12.3..13.7 % at d65536.  No new switch.
+* **WP2 head-512/GQA-8 dedicated PP kernel (`0004`).**  `pp_attn_q512` in `fattn-prefill-rdna4.cu`: warp-pair
+  D-split, 4 row groups x 2 D-half warps = 8 warps / 256 threads, BQ=8 tokens, 57,856 B LDS / 256 VGPR / 0 B
+  scratch, behind the existing `GGML_CUDA_PP_ATTN` kill switch; stale comments corrected (`PP2_GROUPS` 4 row
+  groups / 8 warps, `PP2_BQ` 8 tokens).  Family-switch exception approved 2026-12-30: base PPL 2.1436, control
+  PPL 2.1458, candidate **0.007057 / 98.110 %** vs same-kernel ub256 control **0.012379 / 97.198 %**
+  (`--family-switch --allow-control-pass --ab "GGML_CUDA_PP_ATTN=0"` at `--ctx 2048 --chunks 3 --kv q8_0` on
+  `prompts/fa-family-switch-gemma4-26B-A4B.txt`).  Op 53.6-61.8 TF at kv 16K-65K; Gemma4 deep prefill ahead of
+  Vulkan (+6.4/+8.6 % at d16384, +10.9/+16.8 % at d65536).
+* **WP4/WP5/WP6 exact decode (`0012`/`0014`/`0016`).**  `mmvq-moe.cu` (`0012`) flattens the Q4_0 lean MoE
+  schedule's per-row `k0` loop into a `(row, K-block)` item loop preserving each row's group mapping/reduction
+  order, and adds the single-warp lean weighted down+reduction kernel (`mul_mat_vec_q_moe_q4_0_lean_weighted<2>`)
+  for the exact Q4_0 down+MWR fold; `mm.cu` (`0012`) skips the dead `mul_mat_scale_id` pass once the MWR fold
+  applied the scale; `mmvq.cu` (`0014`) extends `ggml_cuda_glu_q8_1_mark` to `MUL_MAT_ID` consumers and
+  `ggml-cuda-try-fuse.cu` (`0016`) runs the mark before the expert-cache GLU->MMID stand-down;
+  `mmvq-ksplit-body.inc`/`mmvq.cu` (`0012`/`0014`) let the dense fused gate+up+GEGLU pair publish the shared
+  FFN down's Q8_1 (per-32-row-group counter, `quantize_q8_1` arithmetic, existing `GGML_CUDA_FUSE_GLU_Q8_1=0`
+  switch).  Exact: candidate with `GGML_CUDA_Q4_0_VDR4=0` vs r700 fallback base `26674a972` at P1 reads
+  **0.000000 / 100.000 %** (base PPL 1.5824); WP6 dense ub1 A/B reads **-0.000000 / 100.000 %** (base PPL
+  17.6185).  Gemma4 decode +4.6/+4.1/+3.7 % vs WP2 (campaign tree); kernel sum -227.1 us/token.
+* **WP0 op cases (`0006`/`0016`).**  `tests/test-backend-ops/attention.cpp` (`0016`) adds Gemma4-shaped head-512
+  GQA-8 causal packed/derived cases (kv 8192/16384 x nb 32/77/512), fullmask control and SWA head-256 cases;
+  `gemm.cpp` (`0006`) adds Gemma4 Q4_0 dense/MoE and Q6_K lm_head shapes.
+* **WP5 dense Q4_0 VDR-4 (`0003`/`0007`).**  `vec_dot_q4_0_q8_1_dense` (`vecdotq.cuh`, `0007`) is the
+  one-lane-per-block VDR-4 dot for dense Q4_0 on RDNA4 (MoE stays VDR-2); `GGML_CUDA_Q4_0_VDR4` (default on,
+  `=0` restores stock VDR-2) is a host-selected template family switch through `mmvq-vecdot.cuh` (`0003`) and
+  the MMVQ/ksplit dispatch (`0014`/`0012`).  Calibrated P1 `--ctx 4096 --chunks 1 --ub 4 --kv q8_0`: base/
+  control PPL 1.5824, true same-kernel control 0.000000 / 100.000 % (base/control byte-identical, VDR2-off
+  0.000000 / 100.000 %), candidate **0.001863 / 98.730 %** PASS, candidate PPL 1.5802.  Archived
+  `--ctx 2048 --chunks 2 --ub 4 --kv q8_0` point **0.003554 / 97.801 %** is a documented FAIL, never the record;
+  secondary passing point `--ctx 2048 --chunks 2 --ub 4 --kv f16` 0.002582 / 98.289 %.
+
+**Placement.**  `scripts/fold-into-blocks.py --fix-whitespace` onto the r700 chain (`base` `96585a55b`, old tip
+`d3d092784`): `0003` `mmvq-vecdot.cuh`; `0004` `fattn-common.cuh`, `fattn-prefill-rdna4.cu/.cuh`; `0006`
+`tests/test-backend-ops/gemm.cpp`; `0007` `vecdotq.cuh`; `0012` `mm.cu`, `mmvq-ksplit-body.inc`, `mmvq-moe.cu`,
+`mmvq.cuh`; `0014` `mmvq.cu`; `0016` `fattn.cu`, `ggml-cuda-try-fuse.cu`, `tests/test-backend-ops/attention.cpp`
+-> tree `7ed5b6cbe27d723fe8076ea728c25735cc11c617`, derived tip `4331694f2`, release
+`v20-96585a55b-r701`, 20 official + `0300` = 21 default blocks, 0 optional.  No block added/renumbered/retired;
+closure 17 within ratchet 32, block syntax 73 within 76, rung reconciliation 0 unexplained / 0 moved / 2 new,
+whitespace OK, hub churn code-only.
+
+**Evidence.**  `validate-set.sh` PASS; `check-credit.sh --strict` PASS; `check-gen-docs.sh` OK;
+`check-windows-paths.sh`/`check-windows-portability.sh`/`check-macro-brace-init.py`/`check-hub-header-churn.py`
+PASS; `check-shlib-symbols.sh` 16/16 (and gate-40 `GGML_HIP_NO_VMM=ON` / `GGML_HIP_RCCL=OFF` builds rc 0); `check-offline-tests.sh` PASS (4 environment-exempt); `gate-optional-build.sh`
+SKIP; clean `~/bin/build-llama-rocm` (`CLEAN=1`) rc 0; canonical `gate-prefill-logits.sh` 0.000017 / 99.922 %;
+PP head-512 family-switch 0.007057 / 98.110 % vs control 0.012379 / 97.198 %; VDR4 P1 0.001863 / 98.730 % PASS;
+exact WP5/WP6 P1 0.000000 / 100.000 % (VDR4 off); `FLASH_ATTN_EXT` full matrix 8205/8205 PASS, `MUL_MAT` Q4_0 131/131,
+`MUL_MAT_ID` Q4_0 146/146; width probe Gemma4/Qwen3.8-27B PASS maxdiff 0; greedy Gemma4 `761 chars
+sha=a0d3f5e2fdc5`, Qwen3.8-27B UD-Q4_K_M coherent `139 chars sha=ad1333a99867`, coherence Qwen3.5-4B Q8_0
+`111 chars sha=7e6229b260f6` (1 GPU and soar 3-GPU tensor); `gate-spec-purity.sh` PASS on soar 3-GPU `-sm tensor`,
+`gate-glu-inplace.sh` 2-GPU MoE arm PASS on soar, `llama-batched-bench -npl 1,4,8` rc 0 (1 GPU and 3 GPU); MTP
+four-axis Protocol A `none == draft-mtp` on R/P/C/K (`9274 87870767ff66` / `6226 83c8ddd5aac7` /
+`12654 8a6a5dbf15cb` / `2173 b99f18798b64`); GPU journal clean.  Cross-arch gfx1100/gfx1151 builds/coherence
+remain owed.
+
+**Records.**  `INVARIANTS.md` r701; `GREEDY-PURITY.md` §151/§152; `DIAGNOSTIC.md`/`ENVIRONMENT.md` §7.4/§8;
+`scripts/numeric-defaults.tsv` rows `r701-fa-prefill-native-q8`, `r701-fa-pp-attn-head512`,
+`r701-wp5-wp6-decode-exact`, `r701-q4-0-vdr4-rdna4`; `WORKLOG.md` 261230.011;
+`archive/work/fa-longkv-prefill/`.
+
 ### 261230.008 amendment (r700, contributor PR #688, register @briansp2020): Q8_1 arena grow-and-copy waits for its writers and for the copy (`0014`)
 
 **What it carries.**  One ordering fix from contributor PR #688, plus a diagnostic hook and a gate-82 arm, folded by
@@ -215,7 +286,7 @@ MTP four-axis Protocol A `none == draft-mtp` on R / P / C / K (`2410a21f3f75` / 
 `gate-optional-build.sh` SKIP; GPU journal clean over the session window (the 2026-12-29 10:39 journal fault
 predates this session).  Fresh Google `llama-bench` range vs the Vulkan reference is recorded in `WORKLOG.md`
 261230.001.  Records: `INVARIANTS.md` r697; `GREEDY-PURITY.md` §149; `scripts/numeric-defaults.tsv` row
-`r697-gemma4-exact`; campaign archived at `archive/work/gemma4-26b-perf/`; `wip/fa-longkv-prefill/` remains
+`r697-gemma4-exact`; campaign archived at `archive/work/gemma4-26b-perf/`; `archive/work/fa-longkv-prefill/` remains
 parked and untouched.
 
 ### 261229.036 amendment (r696, `wip/rdna4-to-rdna3/` promotion): gfx11 I5 sparse prefill + derived indexer + RDNA3_0 indexer4 default, I3 routed k-quants, I4 NemoChonk exact fusions, I8 Q4KW gfx11 opt-in + gfx1151 `MMQ_FEW_MULTI` (`0006` + `0007` + `0011` + `0012` + `0014` + `0016` + `0019`)
@@ -5912,6 +5983,8 @@ no Windows host exists in this repo's validation set.  `DIAGNOSTIC.md` §6; `INV
 
 ### `0003` — F2 · the quantize / dispatch API
 
+**r701 amendment (`archive/work/fa-longkv-prefill/` promotion).**  `mmvq-vecdot.cuh` gains the host-selected Q4_0 dense VDR-4 template family (`get_vdr_mmvq`/`get_vec_dot_q_cuda` with `q4_0_vdr4`; `GGML_CUDA_Q4_0_VDR4` kill switch, default on, `=0` restores stock VDR-2; MoE Q4_0 stays VDR-2), with the dot itself in block `0007`'s `vecdotq.cuh`.  Details: 261230.011 amendment above.
+
 **r571 amendment (issue #571) -- declaration updates follow the moved API.**  The `ggml_flash_attn_qsa` / `ggml_indexer_score` signature updates moved with their declarations into `ggml-qsa.h`; `fusion-predicates.cuh` drops the duplicate `static`.
 *+5684 / −665 · 51 files · absorbed r382 07 (88 %), 08 (37 %)*
 
@@ -6037,6 +6110,8 @@ the 256 x 8192 hc-up launch 20.7 -> 3.9 us on gfx1100, tg128 102.9 -> 112.8 (+9.
 **r525 (contributor PR #514, @zhq445078388): `ggml_cuda_ar_large_kernel` and its ring/wait/reduce helpers.**  The full-duplex large-tensor kernel body lands at this rung's complete add-kernel anchor; its dispatch is in block `0002`.  Fences precede the block barrier and the warp-leader broadcast uses the Wave64-safe `ggml_cuda_shfl`; `INVARIANTS.md` r525.
 
 ### `0004` — F3 · the FA family
+
+**r701 amendment (`archive/work/fa-longkv-prefill/` promotion).**  `ggml_cuda_fa_prefill_stages` (exact RDNA4 head > 256 native q8_0 prefill read; shared with block `0016`'s `fattn.cu`) and the dedicated head-512/GQA-8 prefill kernel `pp_attn_q512` behind `GGML_CUDA_PP_ATTN` (warp-pair D-split, BQ=8, 8 warps, 57,856 B LDS / 256 VGPR / 0 scratch; approved family-switch exception 0.007057 / 98.110 % vs control 0.012379 / 97.198 %; stale geometry comments fixed).  Details/evidence: 261230.011 amendment above.
 
 **r656 NemoChonk prefill promotion.**  Carries the direct sparse top-k attention path for NemoChonk DSA/MQA layers (`ggml_cuda_flash_attn_ext_sparse_from_topk` in `fattn.cu`, `fattn-common.cuh`, `fattn-mma-f16.cuh`), its `LLAMA_NEMOCHONK_SPARSE_TOPK_CENSUS` census and the head-256 MQA sparse op test case.  The default-on switch is `LLAMA_NEMOCHONK_SPARSE_ATTN` (kill switch `=0` restores dense attention; family-switch row `r656-nemochonk-sparse-attn`, `GREEDY-PURITY.md` §132).  Details and evidence: 261226.024 amendment above.
 *+19902 / −730 · 1152 files · absorbed r382 05 (80 %), 03 (2 %)*
@@ -6430,6 +6505,8 @@ down epilogue's rounding), @noctrex (the RDNA3_0 routed stand-down, issue #385).
 description.
 
 ### `0007` — F3 · the small kernels
+
+**r701 amendment (`archive/work/fa-longkv-prefill/` promotion).**  `vecdotq.cuh` adds `vec_dot_q4_0_q8_1_dense` (RDNA4 dense Q4_0 VDR-4 one-lane-per-block dot; `GGML_CUDA_Q4_0_VDR4=0` restores stock VDR-2 via block `0003`'s selector).  Family-switch P1 record 0.001863 / 98.730 % (base/control PPL 1.5824, true control 0.000000 / 100.000 %); archived ub4 point 0.003554 / 97.801 % documented FAIL.  Details/evidence: 261230.011 amendment above.
 
 **r690 note.**  The few-row WMMA Q4_K `2xint2` loader and `q8_1_cache` reuse in `mmq-few.cu` landed in block `0016` by line ownership (261229.012); this block still owns the few-row WMMA code layer (`mmq-few.cu`/`mmq-few.cuh`).
 
@@ -6964,6 +7041,8 @@ GDN launch produces (`ggml_cuda_gdn_ng_arm` / `_skip`) and accepts the merged qk
 `DIAGNOSTIC.md` §49.
 
 ### `0012` — F5 · the model/loader/graph/context seams
+
+**r701 amendment (`archive/work/fa-longkv-prefill/` promotion).**  `mm.cu` skips the dead `mul_mat_scale_id` pass after the MWR fold; `mmvq-moe.cu` adds the exact flattened Q4_0 lean MoE schedule and single-warp lean weighted down+reduction kernel for the exact fold; `mmvq-ksplit-body.inc` publishes the dense fused gate+up+GEGLU output as Q8_1 for the shared FFN down (existing `GGML_CUDA_FUSE_GLU_Q8_1=0` switch); `mmvq.cuh` gains the `allow_decode` mark argument.  Exact (0.000000 / 100.000 % vs r700 fallback with VDR4 off).  Details/evidence: 261230.011 amendment above.
 
 **r692 note.**  `GGML_CUDA_QSA3` packed-block QSA prefill is default ON for RDNA3_0 (gfx1100) as well as RDNA3_5/RDNA4 (`GGML_CUDA_QSA3=0` remains the kill switch); the predicate comment in `fattn-qsa3.cu` no longer claims greedy-text identity (the re-measurement moved a near-tie; the §46 family-switch KLD point is the oracle).  Folded on the r691 release tree; shipped in r692.  Details and evidence: 261229.019 amendment above.
 
@@ -7515,6 +7594,8 @@ block both adds and removes the same four `add_alloc_dep` lines; `DIAGNOSTIC.md`
 
 ### `0014` — F6 · the streamed KV
 
+**r701 amendment (`archive/work/fa-longkv-prefill/` promotion).**  `mmvq.cu` gains the dense Q4_0 VDR-4 host dispatch/kill switch (`GGML_CUDA_Q4_0_VDR4`), the `MUL_MAT_ID` GLU->Q8_1 mark, the dense fused-pair Q8_1 publish arming, and the one-token dense gate/up pair `allow_decode` mark; exact except the VDR4 family switch.  Details/evidence: 261230.011 amendment above.
+
 **r626 amendment (contributor PR #632, `@briansp2020`, register in `CONTRIBUTORS.md`) — the qwen4exp sparse-MTP draft KV window.**  A granted `--spec-draft-kv-window` routes qwen4exp's sparse-draft MTP context (`create_memory`) to the plain KV cache with dense draft attention (the indexer cache has no window), logging one reroute INFO beside the existing window-geometry INFO; a declined window keeps the sparse hybrid-idx cache at full `-c` cells and logs the same WARN; `graph_mtp` follows the memory type actually built via `dynamic_cast`.  `--spec-draft-kv-window 0` is unchanged.  `common/draft-reserve.cpp`'s comment corrected (a separate `-md` qwen4exp head also takes a granted window; the reserve still over-charges it conservatively).  `scripts/gate-qwen4exp-mtp-window.sh` is gate 77; records `ENVIRONMENT.md` §3/§17.2, `INVARIANTS.md` r626, `patches/README.md` 261224.011.
 
 **r624 amendment (contributor PR #626, `@briansp2020`, register in `CONTRIBUTORS.md`) — the ngram-mod rollback-window share.**  `need_n_rs_seq()` (here) now covers the ngram-mod draft length up to the 15-token rollback bound (with or without a model drafter; `LLAMA_SPEC_NGRAM_MOD_RS_SHARE=0` kill switch, default on), and `common_init_result` caps the share at the MoE verify band − 1 and below the ubatch, dropping it when ngram-mod drafts cannot be that short.  A covered ngram-mod draft takes the device `seq_rm` instead of the host checkpoint; the model drafter's `n_max` is never lowered and draft contexts keep `n_rs_seq = 0`.  `tests/test-spec-type-exclusion.cpp` covers the predicate; records `DIAGNOSTIC.md` §3, `INVARIANTS.md` r624, `GREEDY-PURITY.md` §129, `patches/README.md` 261224.007.
@@ -7699,6 +7780,8 @@ since r436 the `devpool*` pair on a faked ceiling), `gate-host-pool.sh` (discret
 arithmetic and the kill switch's ordering, issue #435), @dolmario (the Windows/WDDM pool accounting, issue #439).
 
 ### `0016` — F6 · the server
+
+**r701 amendment (`archive/work/fa-longkv-prefill/` promotion).**  `fattn.cu` asks the shared `ggml_cuda_fa_prefill_stages` predicate for staging eligibility; `ggml-cuda-try-fuse.cu` runs the GLU->Q8_1 mark before the expert-cache GLU->MMID stand-down and arms the dense pair's Q8_1 publish; `tests/test-backend-ops/attention.cpp` adds the Gemma4 head-512/GQA-8 and SWA head-256 op cases (op cases also in block `0006`'s `gemm.cpp`).  Details/evidence: 261230.011 amendment above.
 
 **r692 note.**  `ggml/src/ggml-cuda/mmb.cu` gains the gfx11 routed-expert exact INT8-WMMA `IQ3_S`/`IQ3_XXS`/`Q2_0`/`IQ2_S`/`IQ2_XS`/`IQ2_XXS` layouts (WTYPE 3..8) with per-type default-ON `GGML_CUDA_MMB_ROUTED_*` kill switches, plus the pool-LIFO hoist of `mmb_q80_i8_activation` in `ggml_cuda_mul_mat_id_mmb_glu`.  Details and evidence: 261229.021 amendment above (`DIAGNOSTIC.md` §10.12, `ENVIRONMENT.md` §10.11).
 

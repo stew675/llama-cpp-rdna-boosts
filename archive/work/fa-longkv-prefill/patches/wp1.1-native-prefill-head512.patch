@@ -1,0 +1,46 @@
+diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
+index 5a64e0571..763056ade 100644
+--- a/ggml/src/ggml-cuda/fattn-common.cuh
++++ b/ggml/src/ggml-cuda/fattn-common.cuh
+@@ -1584,6 +1584,19 @@ void launch_fattn_mask_to_KV_max(const ggml_cuda_kernel_launch_params & params,
+ template <int DV>
+ void launch_fattn_combine_results(const ggml_cuda_kernel_launch_params & params, const float * parts, const float2 * meta, float * dst, int parallel_blocks, block_q8_1 * q8, float * had_dst);
+ 
++// wip/fa-longkv-prefill WP1.1: whether a prefill launch stages the quantized K/V cache into the
++// whole-prefix F16 arena (and therefore reads F16 tiles) or reads the raw cache natively in the
++// kernel.  RDNA3_5 reads natively at every depth (measured there; see the note below).  RDNA4 and
++// RDNA3_0 stage for small heads, where one whole-prefix conversion amortises over many query
++// blocks; on RDNA4 a head above 256 (the Gemma4 global head-512 layers) instead reads the q8_0
++// cache natively: the per-tile dequant beats the whole-prefix F16 copy at every measured depth
++// (Gemma4 pp512/2048/8192: +6.8..8.5 % at d16384 and +12.3..13.7 % at d65536; KLD 0.000000,
++// 100.000 % same-top-p, bit-identical).  Both launch_fattn and the stage-eligibility predicate
++// ask this one helper so the staging arena and the read path cannot disagree.
++static inline bool ggml_cuda_fa_prefill_stages(const int cc, const int64_t head_dim) {
++    return !GGML_CUDA_CC_IS_RDNA3_5(cc) && !(GGML_CUDA_CC_IS_RDNA4(cc) && head_dim > 256);
++}
++
+ template <int DV, int ncols1, int ncols2, typename T_K_stride, typename T_V_stride, bool force_split = false>
+ void launch_fattn(
+     ggml_backend_cuda_context & ctx, ggml_tensor * dst, fattn_kernel_t fattn_kernel,
+@@ -1705,7 +1718,7 @@ void launch_fattn(
+     // 1087 vs 1073).  RDNA3_5 (Strix Halo, unified LPDDR5) is the other way round at every depth, the
+     // gap growing with it (gfx1151 9B q8_0 pp16k 1405 vs 1410, pp20k 1359 vs 1369, pp32k 1253 vs
+     // 1266, pp65k 1043 vs 1059), so it keeps the native read at prefill too.
+-    const bool prefill_stages = !GGML_CUDA_CC_IS_RDNA3_5(cc);
++    const bool prefill_stages = ggml_cuda_fa_prefill_stages(cc, Q->ne[0]);
+     // WIP NemoChonk prefill campaign (STEP 1B): the per-token kv_rows form has Q->ne[1] == 1 but
+     // Q->ne[3] == n_tokens streams, so it is a prefill, not the decode/verify band: stage K/V once
+     // instead of dequantizing the raw cache inside every token block.
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index ae61a4793..a902a1b26 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -2159,7 +2159,7 @@ bool ggml_cuda_flash_attn_ext_stage_eligible(const ggml_tensor * dst) {
+     const int cc = ggml_cuda_info().devices[device].cc;
+     // The launcher's native-read band (same predicate as launch_fattn): only a decode/verify launch (or
+     // any width on RDNA3_5, which reads the raw cache at prefill too) can reach the stage.
+-    const bool prefill_stages = !GGML_CUDA_CC_IS_RDNA3_5(cc);
++    const bool prefill_stages = ggml_cuda_fa_prefill_stages(cc, Q->ne[0]);
+     const bool native_width = Q->ne[1] <= 8 || !prefill_stages;
+     if (!native_width) {
+         return false;

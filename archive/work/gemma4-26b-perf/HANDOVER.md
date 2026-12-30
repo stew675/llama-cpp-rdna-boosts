@@ -152,7 +152,7 @@ See `README.md` "Session 3 continuation" for the full numbers and rejected exper
   head-512 row / dense split-K nwarps need opt-in or maintainer numeric exception — not default.
 - Nothing in `patches/`, no block/TODO/default change; promotion/release/archive remain cancelled
   pending maintainer review (the remaining deep-prefill structural work stays in parked
-  `wip/fa-longkv-prefill/`).
+  `archive/work/fa-longkv-prefill/`).
 
 ## Next-session prompt (2026-12-30) — rebase, promote as r697, archive
 
@@ -165,7 +165,7 @@ oracle); corpus `prompts/fa-family-switch-gemma4-26B-A4B.txt`; ROCm build via
 `~/bin/build-llama-rocm`.
 
 Read first: AGENTS.md, INVARIANTS.md, GREEDY-PURITY.md, scripts/numeric-defaults.tsv,
-`wip/gemma4-26b-perf/README.md` (Session 4), this HANDOVER, `wip/fa-longkv-prefill/README.md`
+`wip/gemma4-26b-perf/README.md` (Session 4), this HANDOVER, `archive/work/fa-longkv-prefill/README.md`
 (parked; do NOT start or modify it), `release.json`, `MANIFESTS.md`, `WORKLOG.md`,
 `patches/README.md`, `scripts/fold-into-blocks.py`, `scripts/make-release.sh`,
 `scripts/fork-refresh.sh`.
@@ -205,10 +205,10 @@ Maintainer direction:
    `scripts/build-containers.sh --verify-only`. Do not run full both-ROCm-line container build
    on the primary box during release.
 7. Archive: move `wip/gemma4-26b-perf/` to `archive/work/gemma4-26b-perf/` with no stub, update
-   `wip/CAMPAIGNS.md` and old paths per AGENTS, leave `wip/fa-longkv-prefill/` parked and
+   `wip/CAMPAIGNS.md` and old paths per AGENTS, leave `archive/work/fa-longkv-prefill/` parked and
    untouched. Record release/archive in WORKLOG; report remaining deep-prefill structural gap
    as a separate follow-up only if the maintainer asks (no new TODO without approval).
 
-Do not: push upstream; edit/delete calibrated bases silently; apply/start `wip/fa-longkv-prefill`;
+Do not: push upstream; edit/delete calibrated bases silently; apply/start `archive/work/fa-longkv-prefill`;
 introduce non-exact default arithmetic; create/renumber blocks or TODO items without asking;
 hand-edit patches/release.json hashes.
