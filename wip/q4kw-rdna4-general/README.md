@@ -16,13 +16,20 @@ nothing here is in `patches/`, no delivery block is proposed, and no `TODO` hand
 **opt-in and default OFF** (`GGML_CUDA_Q4KW=1`).  Current maintainer disposition (2026-12-29): keep the arm
 opt-in default OFF so consumers can choose prefill speed versus stock decode; promotion is not requested while
 the trade is open.  Path B removes the trade on decode (it is the stock path, bit-identical) and narrows the numeric
-claim to the prefill FP16-WMMA family switch.
+claim to the prefill FP16-WMMA family switch.  Session 7 (2026-12-29) audited the narrow-width band (T=33..128):
+the unguarded arm lost 15-40 % on the 27B FFN down shape and 15-36 % on Q6_K at narrow widths (tile padding to
+128 columns and low block count) and the fused SwiGLU was slower than separate Q4KW gate/up at T<=64; a
+narrow-width performance guard in `ggml_cuda_q4kw_should_use` plus a T>64 cutoff on the fused Q4KW SwiGLU removes
+the regressions (stock path on the rejected widths, measured flat; accepted widths retain the gains).  Session 7
+also screened the remaining quant types (IQ4_NL/Q3_K/IQ3_S/Q4_0/Q5_0) and closed quant breadth at Q4_K/Q5_K/Q6_K.
 
 Current snapshot:
+[`patches/2026-12-29-q4kw-r693-narrow-guard.patch`](patches/2026-12-29-q4kw-r693-narrow-guard.patch)
+(sha256 `1e02dc9318e48fb26efc6b2ebd8b9187e34e36b274ebe2163b61d5b94563616b`, against `~/llama.cpp`
+`rdna-boosts` @ r693 `2596623e1`; Q4_K/Q5_K/Q6_K only with the session-7 narrow-width performance guard and
+fused-SwiGLU T>64 cutoff).  Earlier snapshots are kept: session 6's clean
 [`patches/2026-12-29-q4kw-r693-q5q6-prefill-clean.patch`](patches/2026-12-29-q4kw-r693-q5q6-prefill-clean.patch)
-(sha256 `83b9dd431579e1a84637f34d312808aff264f4c0b50ffc25f4682d21f6380e41`, against `~/llama.cpp`
-`rdna-boosts` @ r693 `2596623e1`; Q4_K/Q5_K/Q6_K only, Q8_0/IQ4_XS loaders dropped).  Earlier snapshots are
-kept: session 6's refuted extra-types
+(sha256 `83b9dd43...`, unguarded), session 6's refuted extra-types
 [`patches/2026-12-29-q4kw-r693-q5q6-q8iq4xs-prefill.patch`](patches/2026-12-29-q4kw-r693-q5q6-q8iq4xs-prefill.patch)
 (sha256 `a996a34e...`, the Q8_0/IQ4_XS loaders now dropped — historical record only), session 5's Q5_K/Q6_K
 [`patches/2026-12-29-q4kw-r693-q5q6-prefill.patch`](patches/2026-12-29-q4kw-r693-q5q6-prefill.patch)
@@ -35,7 +42,7 @@ session 4's in-place repack + INT32-WMMA decode
 from ruuts' `github.com/ruuts/muse-glimmer-1.5-r9700` (MIT) `q4kw-rdna4.cuh`; credit is owed before any
 promotion (`CONTRIBUTORS.md`, and a `third_party/` attribution record if shipped).
 
-`~/llama.cpp` branch `wip-q4kw-rdna4` @ `5722391e7` carries the current source; `build-rocm` is built from it.
+`~/llama.cpp` branch `wip-q4kw-rdna4` @ `8f34cd553` carries the current source; `build-rocm` is built from it.
 
 ## Mechanism (Path B, current snapshot)
 
@@ -46,11 +53,18 @@ served (session 6 measured their stock RDNA4 paths faster; loaders dropped, see 
 rewrite, no repack pass and no persistent activation buffer:
 
 - `T <= 32` (decode/verify band) is untouched stock MMVQ/MMQ/few-row arithmetic and stock fusion dispatch;
+- `T > 32`, subject to the **narrow-width performance guard** in `ggml_cuda_q4kw_should_use` (session 7): real
+  shapes (`nrows*nunits >= 4096`; tiny op-matrix fixtures bypass it so the census probe still fires) need
+  `grid_m * grid_n >= 64` (2 blocks per WGP on gfx1201), >=85 % useful columns in the 128-token cooperative tile
+  for `T > 64`, and Q6_K additionally needs `T >= 256` and `T % 128 == 0`; Q4_K/Q5_K at `T=33..64` use the
+  48/64-column non-coop tiles only when the row grid is large enough (`m=17408` accepted, `m=5120` down shape
+  stays stock).  Rejected widths fall back to the exact stock path;
 - `T > 32`: `k_q4kw_prefill_f16` (Q4_K/Q5_K, T=33..64) / `k_q4kw_prefill_f16_coop` (Q4_K/Q5_K, T>64) and the
-  K-family `k_qkw_prefill_f16_coop` (Q6_K, all widths) driven by `qkw_traits<2>` (phase block pointer, phase
-  scale, 16-value fragment loader); plus fused `_coop_multi` for adjacent same-`src1`, same-type projections
-  (Q/K/V; `GGML_CUDA_Q4KW_MULTI=0` kill) and `_swiglu` / `_coop_swiglu` for gate+up+SwiGLU
-  (`GGML_CUDA_Q4KW_GLU=0` kill);
+  K-family `k_qkw_prefill_f16_coop` (Q6_K, widths `>=256` multiples of 128) driven by `qkw_traits<2>` (phase
+  block pointer, phase scale, 16-value fragment loader); plus fused `_coop_multi` for adjacent same-`src1`,
+  same-type projections (Q/K/V; `GGML_CUDA_Q4KW_MULTI=0` kill) and `_swiglu` / `_coop_swiglu` for gate+up+SwiGLU
+  (`GGML_CUDA_Q4KW_GLU=0` kill; the Q4KW fused SwiGLU launch is taken only for `T > 64`, below that the separate
+  Q4KW gate/up launches are faster and no regression);
 - Q4_K/Q5_K share the 8x32 sub-block layout: Q5_K adds the 5th bit from `qh[32]` to each nibble (same scale/min
   packing as Q4_K); Q6_K uses 16x16 sub-blocks (`ql[128]`, 2-bit `qh[64]`, int8 `scales[16]`, half `d`) with a
   per-16-chunk scale;
@@ -171,6 +185,105 @@ Path A work done on that layout:
   text and server concurrency are **not validated here** and are delegated to the gfx11/multi-device follower.
   Also unvalidated: gfx1100/gfx1151 compilation/execution (the kernels remain `GGML_CUDA_CC_IS_RDNA4`-gated), and
   cross-backend behaviour (out of scope by policy).
+
+## Session 7 changes (2026-12-29)
+
+### Narrow-width (T=33..128) performance audit and guard (primary)
+
+`test-backend-ops perf` on the 27B FFN shapes (`GGML_CUDA_Q4KW_MULTI=0`, single op; `m=17408,k=5120` = up/gate,
+`m=5120,k=17408` = down) showed the unguarded arm regressing in the narrow band.  Stock -> unguarded Q4KW TFLOPS:
+
+| shape | type | n=48 | n=64 | n=72 | n=80 | n=96 | n=128 | n=160 | n=192 | n=256 | n=320 | n=384 | n=512 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| up | Q4_K | 57.3->57.3 | 67.2->68.6 | 54.8->50.9 | 60.4->54.8 | 64.3->65.7 | 72.6->86.7 | 70.6->61.3 | 74.2->70.3 | 78.4->91.5 | 74.1->78.7 | 81.2->93.4 | 83.5->95.4 |
+| up | Q5_K | 52.5->56.8 | 61.2->63.4 | 54.0->48.6 | 59.8->52.5 | 62.8->61.4 | 67.9->80.3 | 65.1->55.8 | 68.5->66.4 | 75.1->87.1 | 71.3->75.6 | 78.6->89.8 | 80.6->91.8 |
+| up | Q6_K | 38.5->30.1 | 44.9->38.0 | 41.4->32.8 | 45.8->35.6 | 49.0->42.0 | 54.3->55.3 | 51.4->40.4 | 54.8->48.2 | 60.5->63.3 | 57.3->54.3 | 63.2->64.6 | 64.5->66.5 |
+| down | Q4_K | 48.8->29.5 | 55.8->34.3 | 41.8->29.4 | 46.2->32.3 | 49.6->37.9 | 54.9->48.9 | 59.2->51.4 | 62.3->60.1 | 66.9->77.8 | 69.5->72.7 | 76.4->85.5 | 80.3->89.1 |
+| down | Q5_K | 45.0->33.5 | 50.6->39.2 | 39.4->32.9 | 43.2->35.6 | 46.3->41.7 | 52.8->53.6 | 56.4->48.4 | 59.3->57.3 | 65.0->74.3 | 67.1->70.2 | 73.5->82.9 | 77.5->86.6 |
+| down | Q6_K | 34.1->21.8 | 39.3->28.7 | 32.6->22.9 | 36.2->25.2 | 38.7->29.3 | 42.4->38.0 | 45.0->37.1 | 47.9->44.0 | 53.5->57.5 | 54.5->52.7 | 60.1->62.5 | 63.2->64.0 |
+
+Two independent causes: (1) the 128x128 cooperative tile pads the token width up to a multiple of 128, so any
+width not near a 128-column multiple pays the padded work (e.g. n=160 computes 256 columns; n=192 computes 256;
+n=320 computes 384 -- the up-shape deltas follow the padding ratio almost exactly, and Q6_K at 320/160/192 loses
+for the same reason); (2) the 128-row tile needs enough blocks to fill gfx1201's 32 WGPs at 2 blocks/WGP, and the
+down shape `m=5120` has only `grid_m=40` blocks, so Q4_K/Q5_K/Q6_K lose 25-40 % there at n=33..96 regardless of
+tile width.  Q6_K's narrow K-family cooperative path is additionally 15-36 % behind stock on both shapes.  Model
+level on the unguarded arm: UD-Q4_K_M pp64 918 -> 829 (-9.7 %), pp96 1019 -> 959 (-5.9 %); and the fused Q4KW
+SwiGLU (4x1 warps, 64-row) was slower than the separate Q4KW gate/up launches at T<=64 (Swift Q4_K_S pp64 871
+vs 915 with `GGML_CUDA_Q4KW_GLU=0` and 903 stock).
+
+**Decision: guard the prefill eligibility rather than carry a narrow-width kernel over a stock path that is
+already faster.**  `ggml_cuda_q4kw_should_use` now (for weight shapes with `nrows*nunits >= 4096`; the weighted
+op-matrix fixture has 512 weight blocks and bypasses the guard so its census probe still exercises the kernels):
+- Q6_K: require `T >= 256` and `T % 128 == 0` (measured wins only at 256/384/512; every other width was flat to
+  -36 %);
+- Q4_K/Q5_K: for `T > 64`, require the 128-token tile to be >=85 % useful (`T*100 >= grid_n*128*85`) and
+  `grid_m*grid_n >= 64` (down shape narrow rejected; `m=17408` accepted).  For `T=33..64`, accept only when
+  `grid_m >= 64` (48/64-column non-coop tiles at `m=17408` are parity/win, down shape stays stock);
+- the fused Q4KW SwiGLU launch is taken only for `T > 64`; at `T <= 64` the separate Q4KW gate/up launches run
+  (via the existing `return 0` path, same as `GGML_CUDA_Q4KW_GLU=0`).
+Rejected widths execute the exact stock path, so they are bit-identical to stock.  T<=32 decode is untouched.
+
+After the guard (`test-backend-ops perf`, `MULTI=0`; rejected widths read stock and are flat within ~1 % run
+noise; accepted widths): Q4_K up n=33..64 +0.2..+2.9 %, n=128 +20.1 %, 256 +17.9 %, 384 +16.7 %, 512 +14.8 %;
+Q4_K down n=256 +16.6 %, 384 +12.5 %, 512 +11.3 %; Q5_K up n=33..64 +3.5..+8.4 %, n=128 +18.9 %, 256 +16.3 %,
+384 +14.6 %, 512 +14.3 %; Q5_K down n=256 +14.6 %, 384 +13.0 %, 512 +11.8 %; Q6_K up n=256 +4.3 %, 384 +2.4 %,
+512 +3.3 %; Q6_K down n=256 +7.5 %, 384 +4.1 %, 512 +1.1 %.  Rejected widths 72/80/96/160/192/320/416/... and
+all Q6_K widths <256 are stock-path (delta within noise; the few measured -1 to -1.6 % entries are clock noise,
+the same code path as `GGML_CUDA_Q4KW=0`).  Model-level small-prompt `llama-bench` (`r=2`, f16 KV, `-n 0`):
+
+| model | pp48 | pp64 | pp80 | pp96 | pp128 | pp160 | pp192 | pp256 | pp320 | pp512 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Qwen3.8 UD-Q4_K_M stock | 768.66 | 940.09 | 934.56 | 1012.18 | 1128.04 | 1159.13 | 1252.45 | 1388.53 | 1357.28 | 1549.70 |
+| Qwen3.8 UD-Q4_K_M Q4KW | 775.23 | 936.18 | 936.44 | 1008.78 | 1174.41 | 1159.34 | 1254.31 | 1509.38 | 1356.26 | 1681.73 |
+| delta | +0.9 % | -0.4 % | +0.2 % | -0.3 % | +4.1 % | +0.0 % | +0.1 % | +8.7 % | -0.1 % | +8.5 % |
+| Qwen3.8 Q6_K stock | 627.22 | 712.66 | 728.18 | 787.90 | 885.70 | -- | -- | 1095.60 | -- | 1219.09 |
+| Qwen3.8 Q6_K Q4KW | 626.54 | 710.29 | 728.46 | 787.00 | 887.39 | -- | -- | 1199.40 | -- | 1292.35 |
+| delta | -0.1 % | -0.3 % | +0.0 % | -0.1 % | +0.2 % | -- | -- | +9.5 % | -- | +6.0 % |
+| Swift Q4_K_S stock | 749.80 | 918.38 | 893.75 | 961.24 | 1070.21 | -- | -- | 1309.48 | -- | 1472.91 |
+| Swift Q4_K_S Q4KW | 763.03 | 922.40 | 891.40 | 959.22 | 1185.43 | -- | -- | 1561.96 | -- | 1715.37 |
+| delta | +1.8 % | +0.4 % | -0.3 % | -0.2 % | +10.8 % | -- | -- | +19.3 % | -- | +16.5 % |
+
+(Swift pp48/64/128 are the final post-cutoff run; pp80/96/256/512 are the guard run, unaffected by the T>64 GLU
+cutoff because those widths reject Q4KW on `should_use` or are >64.  pp64 was the -4.6 % regression the T>64 GLU
+cutoff fixed.)
+
+### Quant-breadth screening — item 2 CLOSED at Q4_K/Q5_K/Q6_K
+
+Stock `test-backend-ops perf` (`type_a=...`, `weights=true`, `GGML_CUDA_Q4KW=0`) at the 27B FFN shapes,
+TFLOPS up (`m=17408,k=5120`) / down (`m=5120,k=17408`):
+
+| type | n=48 up/down | n=64 up/down | n=512 up/down | local model coverage | decision |
+|---|---:|---:|---:|---|---|
+| IQ4_NL | 63.7 / 55.3 | 73.4 / 63.3 | 99.6 / 99.1 | pure IQ4_NL model: 257 IQ4_NL + 8 Q4_0; UD-M 7; UD-XL 6 | refuted (stock exact MMB i8 ~99 TF >= family max ~95/90) |
+| Q3_K | 43.5 / 38.8 | 50.7 / 44.6 | 68.4 / 66.8 | UD-M 7 partial tensors, UD-XL 3; no pure local Q3_K model | dropped (only type with headroom, but partial coverage/no pure model; not worth carrying now) |
+| IQ3_S | 54.4 / 47.7 | 65.1 / 56.1 | 89.1 / 86.6 | Swift GSQ-RCO-IQ3_S 144; IQ3_S model; UD-M 4; UD-XL 1 | refuted (stock exact MMB i8 89.1/86.6, near family max) |
+| Q4_0 | 64.8 /56.3 | 74.9 / 64.6 | 98.2 / 95.1 | IQ4_NL model 8; local Q5_0 model packs | refuted (stock ~95-98 TF) |
+| Q5_0 | 57.0 / 49.0 | 68.0 / 57.2 | 93.6 / 93.5 | NemoChonk Nano-95B Q5_0 (MoE; not 27B dense) | refuted (stock exact MMB i8 ~93.5 TF) |
+
+No loader was added for any remaining type; the header comment records the screening and why.  Item 2 is closed.
+
+### Session 7 verification (`8f34cd553` build, same box, sequential)
+
+- Prefill family-switch KLD: UD-Q4_K_M **PASS** 0.000288 / 99.218 % (control 0.000433 / 99.088 %, base PPL
+  6.2275); Qwen3.8 Q6_K **PASS** 0.000127 / 99.479 % (control 0.000473 / 99.511 %, base PPL 6.2235).
+- Decode-width ub4 KLD: UD-Q4_K_M **PASS** 0.000000 / 100.000 % (control 0.000409 / 98.627 %, base PPL 6.1649).
+- Width purity: `test-logits-width-probe` P=4096 ub=512 **PASS** worst maxdiff 0 on UD-Q4_K_M, Qwen3.8 Q6_K and
+  Swift Q4_K_S (flat + boundary).
+- Weighted `MUL_MAT` op-matrix fixture: `weights=true` cases m=256,n=48,k=512 and m=512,n=64,k=256 both **3/3**
+  (Q4_K/Q5_K/Q6_K) with census confirming Q4KW fired for all three types (the <4096-weight-block guard bypass
+  keeps the census probe reaching the kernels).
+- Greedy text, full 4.8k prompt `-n 128`, temp 0 seed 42, ub1024, f16 KV (temp-0 DFlash2 spec matches plain
+  within each arm): UD-Q4_K_M stock 601 chars `e1b97a9dc517` vs Q4KW 604 chars `ad02f05dd32c` (near-tie flip;
+  the guard now keeps the 178-token tail on stock, so the default hash differs from session 6's 565-char
+  `c38818d6110c`); Qwen3.8 Q6_K stock 536 `efad2aa9a83e` vs Q4KW 537 `e058db857221` (one-char near-tie flip);
+  Swift Q4_K_S stock == Q4KW 536 `af6e47095399` (identical).  KLD remains better than the same-kernel control.
+- `llama-bench` (`r=2`, f16 KV): UD-Q4_K_M pp512 1552.40 -> **1674.93 (+7.9 %)**, pp2048 1481.71 -> **1612.67
+  (+8.8 %)**, pp8192 1491.98 -> **1611.45 (+8.0 %)**, tg128 d0 34.20 -> 34.21 (parity); Qwen3.8 Q6_K pp512
+  1214.89 -> **1287.54 (+6.0 %)**, pp2048 1213.38 -> **1280.60 (+5.5 %)**, pp8192 1178.72 -> **1244.98 (+5.6 %)**,
+  tg128 26.10 -> 26.10 (parity); Swift Q4_K_S pp512 1461.59 -> **1706.30 (+16.7 %)**, pp2048 1464.68 -> **1701.18
+  (+16.1 %)**, pp8192 1415.79 -> **1642.27 (+16.0 %)**, tg128 34.47 -> 34.52 (parity).
+- GPU fault journal clean on every run.
 
 ## Measured on RDNA4 gfx1201 (idle 1x R9700, f16 KV, FA on, sequential)
 
@@ -297,6 +410,12 @@ UD-M default re-measured +8.0/+8.9/+7.7 % and Q6_K +6.9 % pp512 (run-to-run nois
     extra `534 chars sha=7b54a1ae72b3` (near-tie flips); Qwen3.8 Q8_0 stock == default `535 chars
     sha=2eb597253646`, extra `536 chars sha=efad2aa9a83e` (one-char near-tie flip).  These are recorded as
     near-tie divergences of the lossy family switch; KLD is better than the same-kernel control in every arm.
+- **Session 7 additions** (`8f34cd553`, guard + T>64 SwiGLU cutoff): prefill family-switch KLD UD-Q4_K_M PASS
+  0.000288/99.218 % (control 0.000433/99.088 %), Qwen3.8 Q6_K PASS 0.000127/99.479 % (control 0.000473/99.511 %);
+  decode ub4 KLD 0.000000/100.000 % (control 0.000409/98.627 %); width probe PASS worst maxdiff 0 on UD-Q4_K_M,
+  Q6_K, Swift Q4_K_S; weighted fixture 3/3 on both shapes with census Q4_K/Q5_K/Q6_K; full-prompt temp-0 greedy
+  hashes recorded above (UD-M near-tie flip, Q6_K one-char near-tie flip, Swift identical); GPU journal clean.
+  Session 6's default-arm KLD/bench results remain the record for the other models not re-run here.
 - `test-backend-ops MUL_MAT` (session 6): the weighted fixture (`m=256,n=48,k=512` and `m=512,n=64,k=256`,
   `weights=true`) reaches Q4KW for Q4_K/Q5_K/Q6_K and passes 3/3 on the cleaned snapshot (census confirms the
   three types).  While the refuted extra-types snapshot existed the same fixture covered Q8_0/IQ4_XS too (5/5,
@@ -320,12 +439,12 @@ UD-M default re-measured +8.0/+8.9/+7.7 % and Q6_K +6.9 % pp512 (run-to-run nois
    Path A** (Glimmer INT4-Q4_K pp512 1772.61 vs 1827.90 t/s), not to stock: Path B remains +16-22 % prefill over
    stock and is the selected design.  Maintainer decision 2026-12-29: not required for this campaign; track the
    optional shared-staged/coalesced original-layout read optimization in `TODO` #511.
-2. **Quant breadth (Item 2 residual) — Q8_0/IQ4_XS dropped (refuted), Q4_K/Q5_K/Q6_K only.**  Q8_0 and IQ4_XS
-   were implemented and correctness-validated, then dropped after measurement (15-21 % slower than stock on
-   RDNA4; loaders removed, refuted snapshot kept).  Remaining untried types are IQ4_NL (7/6 tensors on UD-M/XL),
-   Q3_K (7/3), IQ3_S (4/1), and Q4_0/Q5_0 on other packs — IQ4_NL is served by an exact default-on RDNA4 MMB i8
-   path (~98 TFLOPS class), so measure stock per-type throughput with `test-backend-ops perf` before writing a
-   loader: the FP16-WMMA family has to beat ~98 TFLOPS there to be worth carrying.
+2. **Quant breadth — CLOSED (session 7).**  Q8_0/IQ4_XS dropped in session 6; the remaining types were
+   screened in session 7 (table under Session 7 changes): IQ4_NL (99.6/99.1 TFLOPS up/down), IQ3_S (89.1/86.6),
+   Q4_0 (98.2/95.1) and Q5_0 (93.6/93.5) are all at or near the FP16-WMMA family max (~95/90) or served by exact
+   default-on RDNA4 paths and are refuted; Q3_K (68.4/66.8) is the only one with headroom but has only partial
+   coverage (7/3 tensors on UD-M/XL, no pure local model) and is not carried.  Final scope stays Q4_K/Q5_K/Q6_K;
+   no loader added.
 3. **Validation cleanup — closed on this box except multi-device.**  Weighted multiple-of-16 `MUL_MAT` fixture
    added for Q4_K/Q5_K/Q6_K and Q4KW-reached (census, 3/3); `q8_0` and `bf16` KV prefill KLD arms recorded and
    PASS; 4-slot server concurrency smoke passed.  **Still open/delegated:** 2+ device `-sm tensor` / `-sm layer`
@@ -349,8 +468,8 @@ UD-M default re-measured +8.0/+8.9/+7.7 % and Q6_K +6.9 % pp512 (run-to-run nois
   `GGML_CUDA_Q4KW_CENSUS=1`.  (Session 4's `GGML_CUDA_Q4KW_CACHE` and `GGML_CUDA_Q4KW_LOG` switches are removed
   with the repack/cache machinery; Q8_0/IQ4_XS are not served.)
 - Apply current snapshot to a fresh `rdna-boosts` @ `2596623e1` tree:
-  `git apply wip/q4kw-rdna4-general/patches/2026-12-29-q4kw-r693-q5q6-prefill-clean.patch`.
-- Current `~/llama.cpp` working tree (branch `wip-q4kw-rdna4` @ `5722391e7`, built at `build-rocm`) carries the
+  `git apply wip/q4kw-rdna4-general/patches/2026-12-29-q4kw-r693-narrow-guard.patch`.
+- Current `~/llama.cpp` working tree (branch `wip-q4kw-rdna4` @ `8f34cd553`, built at `build-rocm`) carries the
   same source diff; run `HIP_VISIBLE_DEVICES=0` and never run benchmarks in parallel.
 - Glimmer quick arm: `CTK=f16 CTV=f16 ./scripts/quick.sh name GGML_CUDA_Q4KW=1` (script is the UD-Q4_K_XL path;
   point `MODEL`/`DRAFT` at the INT4-Q4_K pair for the official model).

@@ -15,6 +15,70 @@ index below.  That is the whole roll-over: one move, one row.
 
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
+## 261229.031 (r693, wip) -- `q4kw-rdna4-general` session 7: narrow-width (T=33..128) audit + performance guard; fused Q4KW SwiGLU T>64 cutoff; quant-breadth screening CLOSED at Q4_K/Q5_K/Q6_K; still WIP (no delivery change)
+
+**Campaign only — no delivery `patches/` change, no block, no TODO change, no promotion.**  Work is in
+[`wip/q4kw-rdna4-general/`](wip/q4kw-rdna4-general/README.md); new snapshot
+`patches/2026-12-29-q4kw-r693-narrow-guard.patch` (sha256 `1e02dc9318e48fb26efc6b2ebd8b9187e34e36b274ebe2163b61d5b94563616b`,
+against `~/llama.cpp` `rdna-boosts` @ r693 `2596623e1`; `git diff` applied to a clean r693 worktree matches the
+source tree `3e3c609e271f2c72a0f0ed121433eb5837406659`; supersedes session 6's unguarded `...q5q6-prefill-clean.patch`,
+kept).  `~/llama.cpp` branch `wip-q4kw-rdna4` @ `8f34cd553` + `build-rocm`.
+
+**Narrow-width audit (primary).**  `test-backend-ops perf` on the 27B FFN shapes (`GGML_CUDA_Q4KW_MULTI=0`,
+single op; up `m=17408,n,k=5120`, down `m=5120,n,k=17408`) at n=33..512 showed unguarded Q4KW
+regressing in the narrow band: up Q4_K/Q5_K parity/win at n=48/64 but -7..-12 % at 72/80 and -13..-14 % at
+160/192; down Q4_K/Q5_K -23..-40 % at n=48..96 and -10..-13 % at 128/160/192; Q6_K -15..-36 % on both shapes at
+n<=96 (and -10..-21 % at 160/192); sawtooth at 128-column multiples confirmed the 128x128 cooperative tile pads
+n up to a multiple of 128 (n=160 computes 256 columns), and the down shape has only `grid_m=40` 128-row blocks
+(<2 blocks/WGP on gfx1201).  Model-level unguarded: UD-Q4_K_M pp64 918 -> 829 (-9.7 %), pp96 1019 -> 959
+(-5.9 %); the fused Q4KW SwiGLU (4x1 warps, 64-row) was also slower than separate Q4KW gate/up at T<=64 (Swift
+Q4_K_S pp64 871 vs 915 with `GGML_CUDA_Q4KW_GLU=0`, stock 903).
+
+**Fix — guard the prefill eligibility (`ggml_cuda_q4kw_should_use`), do not carry a narrow kernel over a faster
+stock path.**  For real shapes (`nrows*nunits >= 4096`; the weighted op fixture has 512 weight blocks and bypasses
+the guard so its census probe still reaches the kernels): Q6_K requires `T >= 256` and `T % 128 == 0`; Q4_K/Q5_K
+for `T > 64` require >=85 % useful columns in the 128-token tile and `grid_m*grid_n >= 64`; `T=33..64` requires
+`grid_m >= 64` (48/64-column non-coop tiles accepted on high-row shapes, down shape stock).  Fused Q4KW SwiGLU is
+taken only for `T > 64` (below it the separate Q4KW gate/up launches run, same path as `GLU=0`).  Rejected widths
+execute the exact stock path; T<=32 decode untouched.  After the guard op-level accepted: Q4_K up n=33..64
++0.2..+2.9 %, 128 +20.1 %, 256 +17.9 %, 384 +16.7 %, 512 +14.8 %; Q4_K down 256 +16.6 %, 384 +12.5 %, 512
++11.3 %; Q5_K up 33..64 +3.5..+8.4 %, 128 +18.9 %, 256 +16.3 %, 384 +14.6 %, 512 +14.3 %; Q5_K down 256 +14.6 %,
+384 +13.0 %, 512 +11.8 %; Q6_K up 256 +4.3 %, 384 +2.4 %, 512 +3.3 %; Q6_K down 256 +7.5 %, 384 +4.1 %, 512
++1.1 %; rejected widths (72/80/96/160/192/320/416 and all Q6_K <256) flat within ~1 % run noise (exact stock
+path).  Model-level small-prompt `llama-bench` (`r=2`): UD-Q4_K_M pp48 +0.9 %, pp64 -0.4 %, pp128 +4.1 %,
+pp256 +8.7 %, pp512 +8.5 %; Qwen3.8 Q6_K pp48/64/80/96/128 -0.3..+0.2 %, pp256 +9.5 %, pp512 +6.0 %; Swift
+Q4_K_S pp48 +1.8 %, pp64 +0.4 %, pp80/96 -0.2/-0.3 %, pp128 +10.8 %, pp256 +19.3 %, pp512 +16.5 %.
+
+**Quant-breadth screening — item 2 CLOSED.**  Stock `test-backend-ops perf` (`type_a=...`, `weights=true`,
+`GGML_CUDA_Q4KW=0`) at the 27B FFN shapes, TFLOPS up/down at n=48 / 64 / 512: IQ4_NL 63.7/55.3, 73.4/63.3,
+99.6/99.1; Q3_K 43.5/38.8, 50.7/44.6, 68.4/66.8; IQ3_S 54.4/47.7, 65.1/56.1, 89.1/86.6; Q4_0 64.8/56.3,
+74.9/64.6, 98.2/95.1; Q5_0 57.0/49.0, 68.0/57.2, 93.6/93.5.  Local coverage scanned: UD-Q4_K_M has IQ4_NL 7 /
+Q3_K 7 / IQ3_S 4; UD-Q4_K_XL 6/3/1; pure IQ4_NL model 257 IQ4_NL + 8 Q4_0; Swift GSQ-RCO-IQ3_S 144 IQ3_S (plus
+39 Q4_K); Q5_0 appears on NemoChonk Nano-95B (MoE), no pure 27B Q5_0.  IQ4_NL/IQ3_S/Q4_0/Q5_0 are all at or near
+this FP16-WMMA family max (~95/90) or served by existing exact default-on RDNA4 paths -> refuted; Q3_K is the
+only type with headroom but has only partial coverage (7/3 tensors UD-M/XL, no pure local Q3_K model) and is not
+carried.  No loader added; header comment records why; scope stays Q4_K/Q5_K/Q6_K.
+
+**Verification (session 7, `8f34cd553` build, sequential).**  Prefill family-switch KLD UD-Q4_K_M **PASS**
+0.000288/99.218 % (control 0.000433/99.088 %, base PPL 6.2275); Qwen3.8 Q6_K **PASS** 0.000127/99.479 % (control
+0.000473/99.511 %, base PPL 6.2235); decode ub4 UD-Q4_K_M **PASS** 0.000000/100.000 % (control 0.000409/98.627 %).
+Width probe PASS worst maxdiff 0 on UD-Q4_K_M, Q6_K and Swift Q4_K_S.  Weighted `MUL_MAT` fixture both eval shapes
+(m=256,n=48,k=512 and m=512,n=64,k=256) 3/3 with census firing Q4KW for Q4_K/Q5_K/Q6_K.  Greedy text full 4.8k
+prompt temp 0 seed 42 ub1024 f16 KV (temp-0 DFlash2 spec == plain per arm): UD-Q4_K_M stock 601
+`e1b97a9dc517` vs Q4KW 604 `ad02f05dd32c` (near-tie flip; guard keeps the 178-token tail on stock); Q6_K stock 536
+`efad2aa9a83e` vs Q4KW 537 `e058db857221` (one-char near-tie flip); Swift Q4_K_S stock == Q4KW 536
+`af6e47095399`.  `llama-bench` `r=2`: UD-Q4_K_M pp512 1552.40 -> 1674.93 (+7.9 %), pp2048 1481.71 -> 1612.67
+(+8.8 %), pp8192 1491.98 -> 1611.45 (+8.0 %), tg128 34.20 -> 34.21 parity; Qwen3.8 Q6_K pp512 1214.89 -> 1287.54
+(+6.0 %), pp2048 1213.38 -> 1280.60 (+5.5 %), pp8192 1178.72 -> 1244.98 (+5.6 %), tg128 26.10 -> 26.10 parity;
+Swift Q4_K_S pp512 1461.59 -> 1706.30 (+16.7 %), pp2048 1464.68 -> 1701.18 (+16.1 %), pp8192 1415.79 -> 1642.27
+(+16.0 %), tg128 34.47 -> 34.52 parity.  GPU fault journal clean on every run.
+
+**Campaign docs updated:** `wip/q4kw-rdna4-general/README.md` (session 7 changes, op-level/model-level tables,
+screening table, gates, open items: item 2 closed, narrow guard recorded), `wip/CAMPAIGNS.md`.  No delivery patch,
+`release.json`, `TODO.md` or `patches/` change; no TODO created/changed.  Open unchanged: Path B prefill gap under
+`TODO` #511; gfx11 rebase (follower; mirror the narrow guard if its tile config differs); multi-device arms
+delegated; routed MoE; promotion/credit/licensing.
+
 ## 261229.030 (r693, wip) -- `q4kw-rdna4-general` session 6 follow-up: Q8_0/IQ4_XS loaders DROPPED (maintainer decision) after measurement; clean Q4_K/Q5_K/Q6_K snapshot; still WIP (no delivery change)
 
 **Campaign only — no delivery `patches/` change, no block, no TODO change, no promotion.**  Follow-up to
