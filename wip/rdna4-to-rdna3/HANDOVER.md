@@ -22,9 +22,12 @@ NemoChonk Nano-95B-A7B Preview (MXFP4, GSQ-RCO-IQ3_S), Qwen4 35B-A3B GSQ-RCO-IQ3
 * **Branch `rdna4-to-rdna3` is up to date on `origin/rdna4-to-rdna3`** — session 3 (`562ab0ec`), the
   session-4 routed-kquant patch/docs/record (`4cf7bee4`), and the follow-up commits that untracked **all**
   raw result `.log` files under `wip/rdna4-to-rdna3/results/` and added `wip/rdna4-to-rdna3/results/*.log` to
-  `.gitignore` (the log files remain on disk; records, op-matrix `.txt` and gate `.meta` stay tracked).  Raw
-  logs are not pushed — ask the maintainer before re-adding any.  Nothing is folded into delivery `patches/`,
-  `release.json`, `WORKLOG.md` or `TODO.md`.
+  `.gitignore` (HEAD `372cd3bd`; log files remain on disk; records, op-matrix `.txt` and gate `.meta` stay
+  tracked).  Raw logs are not pushed — ask the maintainer before re-adding any.  **Session 5 left its I5
+  patches, result record, op-matrix `.txt`, gate `.meta` and README/ITEMS/HANDOVER/results/README edits
+  UNCOMMITTED in the local working tree** (not committed/pushed per the rule below); the raw I5 `.log` files
+  are on disk and gitignored.  Nothing is folded into delivery `patches/`, `release.json`, `WORKLOG.md` or
+  `TODO.md`.
 * **Do NOT commit/push/tag/fork-refresh/trigger containers without explicit maintainer permission for new
   work**, and check whether another campaign/session owns the next revision.  Do not touch delivery
   `patches/`, `release.json`, `WORKLOG.md`, block structure, or `TODO.md` without explicit approval.  Never push
@@ -80,6 +83,25 @@ NemoChonk Nano-95B-A7B Preview (MXFP4, GSQ-RCO-IQ3_S), Qwen4 35B-A3B GSQ-RCO-IQ3
     `-0.000000/99.993 %`, `0.000000/99.995 %`; fingon Q4_K_S prefill +0.8..+2.4 % / tg128 flat; halo Q4_K_M
     pp512 +0.9..+2.8 %, pp2048 +0.5..+0.6 %, pp4096 neutral/−1 %; batched S_PP +0.5..+3.5 %; shlib + GPU
     faults clean.  Record `results/r692-routed-kquant-gfx11.md`, README §S8.
+  * **I5 session 5 — sparse prefill + derived indexer on gfx11 (experimental, not folded; local uncommitted):**
+    record `results/r692-i5-sparse-and-indexer-rdna3.md`, README §S9, patches `patches/2026-12-29-i5-*.diff`.
+    **A direct sparse prefill** (`i5-direct-sparse-prefill-rdna3.diff`, sha256 `7cb8d15b…`): graph
+    `direct_sparse` + `fattn.cu` head-256 sparse MMA admit `gfx>=0x1100`; census fires, 8K/prose text and
+    shared anchors identical, KLD PASS both boxes (fingon 0.001271/98.364 % vs control 0.001412/98.413 %;
+    halo 0.001345/98.266 % vs 0.001377/98.242 %; combined halo 0.001282/98.486 % vs 0.001377/98.242 %); halo
+    GPU-resident pp8192/16384/32768 **+9.3..11.1 / +24.3..25.6 / +53.8..54.1 %** (GSQ) and
+    **+9.7..10.9 / +27.9..29.1 / +58.0..59.0 %** (MXFP4); fingon host-expert GSQ **+2.9..3.0 / +12.2..12.7 /
+    +32.6..32.9 %**; decode unchanged.  **B derived-mask + dense-parts prefill indexer**
+    (`i5-derived-indexer-rdna3.diff`, sha256 `add6f799…`): gfx11 WMMA4 keyreg derived branch, Q8_0 keys on
+    RDNA3, model gates; RDNA3_5 default-on via existing indexer4 enablement, RDNA3_0 behind existing
+    `GGML_CUDA_LIGHTNING_INDEXER4_GFX1100=1`; census fires both boxes, text/anchors identical, KLD PASS
+    (fingon env-on 0.000583/98.828 % vs control 0.001385/98.364 %; halo default 0.001320/98.559 % vs
+    0.001374/98.242 %); halo pp **+1.0..2.8 %**, fingon env-on **+0.3..2.0 %**.  Recommended combination A+B:
+    `i5-direct-sparse-and-derived-indexer-rdna3.diff` (sha256 `84dfdde8…`).  **C Q8_0 sparse-tile decode**
+    (`i5-q8-sparse-decode-rdna3.diff`, applies on A) is **NOT recommended**: decode census fires but 8K `-n 64`
+    text moved and the halo decode-width family-switch KLD gate FAILED (0.001494/97.997 % vs control
+    0.001703/98.095 %), with only +0.56..0.77 % tg256@d32768 (8K flat).  `LIGHTNING_INDEXER` 373/373+374/374,
+    `FLASH_ATTN_EXT` 8129/8129 both boxes, shlib 16/16, GPU faults clean; both boxes restored clean r692.
   * Validation on both boxes: `check-shlib-symbols.sh` 16/16, GPU journals clean; both boxes restored to
     clean r692 and rebuilt.  New campaign patches verified to apply cleanly to clean r692 individually and in
     sequence.
@@ -90,8 +112,13 @@ NemoChonk Nano-95B-A7B Preview (MXFP4, GSQ-RCO-IQ3_S), Qwen4 35B-A3B GSQ-RCO-IQ3
    §S8; `patches/2026-12-29-routed-kquant-gfx11.diff`), validated exact on both boxes with fingon +0.8..2.4 %
    prefill and halo pp4096 neutral/−1 % (gfx1151 big-tile tuning still owed).  Needs a maintainer fold
    decision before promotion; `IQ1_M` remains stock MMQ and the gfx1100 Flash-Next arm is still owed.
-2. **I5 — NemoChonk sparse attention/indexer RDNA4 gates:** direct sparse prefill, head-256 sparse WMMA,
-   Q8_0 sparse tile decode, derived kq mask + dense-parts indexer, Q8 indexer WMMA.
+2. **I5 — NemoChonk sparse attention/indexer RDNA4 gates:** session 5 (S9) ported **A direct sparse prefill**
+   and **B derived-mask + dense-parts prefill indexer** (recommended A+B patch
+   `patches/2026-12-29-i5-direct-sparse-and-derived-indexer-rdna3.diff`, validated both boxes, not folded);
+   **C Q8_0 sparse-tile decode** is kept as an instrument only (decode-width KLD gate FAILED, marginal win).
+   Remaining I5/I2: the RDNA3_0 `GGML_CUDA_LIGHTNING_INDEXER4_GFX1100` default decision (also moves Qwen4's
+   F16 WMMA4 indexer), RDNA3_5 q8 dense decode indexer, head-256 WMMA band decode/fetch-ahead rows, sparse
+   thresholds at intermediate depths.
 3. **I6 — MoE plumbing on gfx1100/gfx1151:** routed-compact MMQ, `mm_ids_helper_512_10` (gfx1100 lacks it),
    BF16-router/512-expert topk-moe verify, router+shexp co-launch (graph-order reach gap on NemoChonk;
    RDNA3_5 Q8_0 down nwarps=2 packing if it ever arms).

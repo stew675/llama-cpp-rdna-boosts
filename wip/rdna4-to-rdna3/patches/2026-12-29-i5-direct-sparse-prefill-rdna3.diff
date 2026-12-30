@@ -1,0 +1,116 @@
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index d57c60ebc..ae61a4793 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -863,16 +863,16 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
+         : (has_derived && cell_pos->ne[0] == K->ne[1] && cell_pos->ne[1] >= 1 && tok_lo->ne[0] == Q->ne[1] && tok_hi->ne[0] == Q->ne[1]);
+ 
+     // WIP NemoChonk prefill campaign (STEP 1A): permit the existing sparse-compaction MMA instance
+-    // (DKQ=256, DV=256, ncols1=8, ncols2=8) on RDNA4 WMMA for prefill width only.  The decode/verify
+-    // band (Q->ne[1] <= 8) keeps its dense width-pure path.
+-    const bool rdna4_wmma_prefill_sparse = amd_wmma_available(cc) && GGML_CUDA_CC_IS_RDNA4(cc) &&
++    // (DKQ=256, DV=256, ncols1=8, ncols2=8) on AMD WMMA (RDNA4 and RDNA3) for prefill width only.
++    // The decode/verify band (Q->ne[1] <= 8) keeps its dense width-pure path.
++    const bool rdna_wmma_prefill_sparse = amd_wmma_available(cc) && (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) &&
+         Q->ne[0] == 256 && V->ne[0] == 256 && ncols1 == 8 && ncols2 == 8 && Q->ne[1] > 8;
+ 
+     // the dense kernel handles up to 64/ncols2 queries per K/V pass, the single-query gather has to beat that
+     const int64_t n_gather = (ncols1 == 1 ? std::min<int64_t>(Q->ne[1], 64/ncols2) : ncols1) * (int64_t) n_kv_max;
+ 
+     return (((GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc)) || amd_mfma_available(cc)) ||
+-            rdna4_wmma_prefill_sparse) && dst->src[5] == nullptr &&
++            rdna_wmma_prefill_sparse) && dst->src[5] == nullptr &&
+         (mask != nullptr || has_derived) && mask_shape_ok && n_kv_max > 0 && max_bias == 0.0f && logit_softcap == 0.0f &&
+         K->ne[1] >= std::max<int64_t>(4096, GGML_CUDA_CC_IS_NVIDIA(cc) ? 2*n_gather : 2LL*n_kv_max);
+ #endif // !defined(GGML_USE_MUSA)
+@@ -1823,10 +1823,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+     }
+ 
+ #ifdef GGML_USE_HIP
+-    // WIP NemoChonk prefill campaign (STEP 1A): prefer the RDNA4 WMMA sparse MMA arm over the sparse tile
++    // WIP NemoChonk prefill campaign (STEP 1A): prefer the AMD WMMA sparse MMA arm over the sparse tile
+     // arm below -- the tile sparse kernel requires an F16 pair, while this shape (head 256, q8_0/q8_0) would
+     // otherwise be selected as TILE and fall back to its dense tile kernel.
+-    if (amd_wmma_available(cc) && GGML_CUDA_CC_IS_RDNA4(cc) &&
++    if (amd_wmma_available(cc) && (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) &&
+             ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(int(Q->ne[0]), int(V->ne[0]), 8, 8) &&
+             ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 8, 8)) {
+         return BEST_FATTN_KERNEL_MMA_F16;
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 5cf5a101b..2c505e716 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -4048,24 +4048,37 @@ static bool llama_nemochonk_decode_sparse_enabled() {
+     return v;
+ }
+ 
+-// every device of the layer is RDNA4 (llama_hint_device_rdna4: any of them)
+-static bool llama_dev_all_rdna4(ggml_backend_dev_t dev) {
++// every device of the layer is RDNA3 or RDNA4 (gfx1100+ / gfx1200+: AMD WMMA with a sparse MMA instance)
++static bool llama_hint_device_rdna_wmma(ggml_backend_dev_t dev) {
+     if (dev == nullptr) {
+         return false;
+     }
+-    if (!ggml_backend_dev_is_meta(dev)) {
+-        return llama_hint_device_rdna4(dev);
++    if (ggml_backend_dev_is_meta(dev)) {
++        const size_t n = ggml_backend_meta_dev_n_devs(dev);
++        if (n == 0) {
++            return false;
++        }
++        for (size_t i = 0; i < n; ++i) {
++            if (!llama_hint_device_rdna_wmma(ggml_backend_meta_dev_simple_dev(dev, i))) {
++                return false;
++            }
++        }
++        return true;
+     }
+-    const size_t n = ggml_backend_meta_dev_n_devs(dev);
+-    if (n == 0) {
++    const char * desc = ggml_backend_dev_description(dev);
++    if (desc == nullptr) {
+         return false;
+     }
+-    for (size_t i = 0; i < n; ++i) {
+-        if (!llama_hint_device_rdna4(ggml_backend_meta_dev_simple_dev(dev, i))) {
+-            return false;
+-        }
++    const char * p = strstr(desc, "gfx");
++    if (p == nullptr) {
++        return false;
+     }
+-    return true;
++    const long gfx = strtol(p + 3, nullptr, 16);
++    return gfx >= 0x1100; // gfx11xx (RDNA3/3.5) and gfx12xx (RDNA4)
++}
++
++static bool llama_dev_all_rdna_wmma(ggml_backend_dev_t dev) {
++    return llama_hint_device_rdna_wmma(dev);
+ }
+ 
+ // Q8_0 K/V has a sparse tile kernel on RDNA4 only (GGML_CUDA_FA_TILE_Q8_SPARSE=0: off, the row list form instead)
+@@ -4177,11 +4190,12 @@ ggml_tensor * llm_graph_context::build_attn(
+                     n_tokens / k->ne[3] <= 8 &&
+                     ((k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16) ||
+                      (k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0 && llama_nemochonk_tile_q8_sparse(model, il)));
+-            // The direct top-k list is read by the RDNA4 head-256 sparse MMA kernel only
++            // The direct top-k list is read by the head-256 sparse MMA kernel only
+             // (ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse): ncols1 = ncols2 = 8 (GQA ratio a
+             // multiple of 8), prefill width (n_tokens > 8), no ALiBi/softcap, mask present, at least
+-            // 4096 cells and twice the list.  Any other kernel ignores the list and attends to every
+-            // visible cell, so every shape that does not satisfy this builds the dense top-k mask.
++            // 4096 cells and twice the list.  On RDNA4 and RDNA3 (AMD WMMA) this is the direct path;
++            // any other kernel ignores the list and attends to every visible cell, so every shape
++            // that does not satisfy this builds the dense top-k mask.
+             // Deliberately not mirrored: the CDNA/NVIDIA MMA and HIP tile sparse paths also read the
+             // list when they run, but their eligibility is unvalidated here.
+             const bool direct_sparse = cparams.flash_attn && cparams.offload_kqv &&
+@@ -4190,7 +4204,7 @@ ggml_tensor * llm_graph_context::build_attn(
+                     q_cur->ne[0] == 256 && v_cur->ne[0] == 256 &&
+                     k->ne[1] > 0 && q_cur->ne[1] % (8*k->ne[1]) == 0 &&
+                     mask != nullptr && mask->ne[0] == k->ne[2] && mask->ne[2] == 1 &&
+-                    llama_dev_all_rdna4(model.dev_layer(il));
++                    llama_dev_all_rdna_wmma(model.dev_layer(il));
+             const bool gather_host_kv =
+                 cparams.flash_attn && !cparams.kv_offload_dir.empty() &&
+                 ggml_backend_sched_get_n_backends(sched) > 1 &&

@@ -1,0 +1,59 @@
+diff --git a/ggml/src/ggml-cuda/fattn-tile.cuh b/ggml/src/ggml-cuda/fattn-tile.cuh
+index 2b682c14f..fdf72b22f 100644
+--- a/ggml/src/ggml-cuda/fattn-tile.cuh
++++ b/ggml/src/ggml-cuda/fattn-tile.cuh
+@@ -1806,12 +1806,12 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
+     // Upstream `bb5aacd61` (#30370) + `9eb67f8fe` (#32741): the sparse tile arm runs on GCN, CDNA and
+     // RDNA1-4.  An F16 instance stages the operands that are not F16 already; a Q8_0 instance reads the raw cache.
+     if constexpr (!bias_indexed && !use_kv_rows && ggml_cuda_flash_attn_ext_tile_may_use_sparse(type_K, type_V, DKQ, DV, ncols2, use_logit_softcap)) {
+-        // The Q8_0 instance only at the decode / verify widths on RDNA4 (measured on gfx1201), dense otherwise.
++        // The Q8_0 instance only at the decode / verify widths on AMD WMMA (RDNA3/RDNA4), dense otherwise.
+         // GGML_CUDA_FA_TILE_Q8_SPARSE=0: always dense.
+         bool use_sparse = true;
+         if constexpr (type_K == GGML_TYPE_Q8_0) {
+             static const bool q8_sparse = [] { const char * e = getenv("GGML_CUDA_FA_TILE_Q8_SPARSE"); return e == nullptr || atoi(e) != 0; }();
+-            use_sparse = q8_sparse && GGML_CUDA_CC_IS_RDNA4(cc) && Q->ne[1] <= 8;
++            use_sparse = q8_sparse && (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) && Q->ne[1] <= 8;
+         }
+         if (use_sparse && ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, DKQ, DV)) {
+             const int nwarps    = ggml_cuda_fattn_tile_get_nthreads (type_K, type_V, DKQ, DV, ncols2, cc) / warp_size;
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index ae61a4793..c9b0f9495 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -1845,12 +1845,13 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+     // whole decode/verify band, so the sparse-vs-dense arm is uniform there (prefill keeps its width).
+     const int64_t n_q_band = Q->ne[1] <= 8 ? 1 : Q->ne[1];
+     // RDNA4, 2048 of 8K-245K cells, Q8_0 K/V, 8 heads: sparse never slower at 1 and 4 queries, 0.27 -> 0.05 ms at 245K.
++    // Admitted on AMD WMMA (RDNA3/RDNA4) for the same decode/verify width.
+     // GGML_CUDA_FA_TILE_Q8_SPARSE=0 disables the whole Q8_0 decode/verify sparse-tile arm, including this threshold.
+     static const bool q8_tile_sparse = [] {
+         const char * e = getenv("GGML_CUDA_FA_TILE_Q8_SPARSE");
+         return e == nullptr || atoi(e) != 0;
+     }();
+-    const int gqa_min = q8_tile_sparse && GGML_CUDA_CC_IS_RDNA4(cc) &&
++    const int gqa_min = q8_tile_sparse && (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) &&
+             K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0 && K->ne[3] == 1 ? 8 : 12;
+     if (tile_kernel != BEST_FATTN_KERNEL_NONE &&
+             gqa_opt_applies && gqa_ratio % 2 == 0 && (!quantized_kv || n_q_band > 2 || (gqa_ratio >= gqa_min && fast_convert)) &&
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 2c505e716..16477c794 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -4081,13 +4081,14 @@ static bool llama_dev_all_rdna_wmma(ggml_backend_dev_t dev) {
+     return llama_hint_device_rdna_wmma(dev);
+ }
+ 
+-// Q8_0 K/V has a sparse tile kernel on RDNA4 only (GGML_CUDA_FA_TILE_Q8_SPARSE=0: off, the row list form instead)
++// Q8_0 K/V sparse tile is admitted on AMD WMMA (RDNA3 and RDNA4); the row list form otherwise.
++// GGML_CUDA_FA_TILE_Q8_SPARSE=0: off, the row list form instead.
+ static bool llama_nemochonk_tile_q8_sparse(const llama_model & model, int il) {
+     static const bool enabled = [] {
+         const char * e = getenv("GGML_CUDA_FA_TILE_Q8_SPARSE");
+         return e == nullptr || atoi(e) != 0;
+     }();
+-    return enabled && llama_hint_device_rdna4(model.dev_layer(il));
++    return enabled && llama_hint_device_rdna_wmma(model.dev_layer(il));
+ }
+ 
+ // Mirror of nemochonk.cpp's decode-indexer switch: when the fused decode indexer is active, its

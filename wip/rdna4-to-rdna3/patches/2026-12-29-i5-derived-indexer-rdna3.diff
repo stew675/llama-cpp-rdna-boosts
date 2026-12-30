@@ -1,0 +1,129 @@
+diff --git a/ggml/src/ggml-cuda/lightning-indexer.cu b/ggml/src/ggml-cuda/lightning-indexer.cu
+index 0aa94cc57..0831511d5 100644
+--- a/ggml/src/ggml-cuda/lightning-indexer.cu
++++ b/ggml/src/ggml-cuda/lightning-indexer.cu
+@@ -789,6 +789,7 @@ struct indexer_layout {
+ template <typename K>
+ __global__ __launch_bounds__(128) void qsa_indexer_wmma16_keyreg(
+         const char * q, const char * k, const char * w, const char * mask,
++        const int * cell_pos, const int * tok_lo, const int * tok_hi,
+         char * dst, indexer_layout s) {
+ #if defined(AMD_WMMA_AVAILABLE) && (defined(RDNA3) || defined(RDNA4))
+     using namespace ggml_cuda_mma;
+@@ -863,9 +864,15 @@ __global__ __launch_bounds__(128) void qsa_indexer_wmma16_keyreg(
+             float value=0.0f;
+ #pragma unroll
+             for(int head=0;head<4;++head) value+=fmaxf(acc[head].x[l],0.0f)*wr[head];
+-            const half * mr=(const half *)(mask+size_t(stream%s.nm)*s.m3+size_t(token)*s.m1);
++            if(cell_pos) {
++                const int p=cell_pos[key];
++                if(p < tok_lo[token] || p > tok_hi[token]) value=-INFINITY;
++            } else {
++                const half * mr=(const half *)(mask+size_t(stream%s.nm)*s.m3+size_t(token)*s.m1);
++                value+=float(mr[key]);
++            }
+             float * out=(float *)(dst+size_t(stream)*s.d3+size_t(token)*s.d1);
+-            out[key]=value+float(mr[key]);
++            out[key]=value;
+         }
+     }
+ #else
+@@ -1218,17 +1225,19 @@ static bool supports_indexer4(int device, const ggml_tensor * dst) {
+     const auto * q=dst->src[0], * k=dst->src[1], * w=dst->src[2], * m=dst->src[3];
+     if (!q || !k || !w || !indexer4_arch_enabled(ggml_cuda_info().devices[device].cc)) { return false; }
+     if (!m) {
+-        // the mask as cell positions and visible ranges: the RDNA4 kernel, one stream
++        // the mask as cell positions and visible ranges: RDNA4 gfx12 kernels and the gfx11 WMMA4 kernel, one stream
+         const auto * cp=dst->src[GGML_IDX_TOPK_SRC_KQ_DERIVED_CELL_POS];
+         const auto * lo=dst->src[GGML_IDX_TOPK_SRC_KQ_DERIVED_TOK_LO], * hi=dst->src[GGML_IDX_TOPK_SRC_KQ_DERIVED_TOK_HI];
+-        if (!cp || !lo || !hi || !GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[device].cc) || q->ne[3] != 1 ||
++        if (!cp || !lo || !hi || (!GGML_CUDA_CC_IS_RDNA3(ggml_cuda_info().devices[device].cc) && !GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[device].cc)) || q->ne[3] != 1 ||
+                 cp->type != GGML_TYPE_I32 || lo->type != GGML_TYPE_I32 || hi->type != GGML_TYPE_I32 ||
+                 !ggml_is_contiguous(cp) || !ggml_is_contiguous(lo) || !ggml_is_contiguous(hi) ||
+                 ggml_nelements(cp) != k->ne[2] || ggml_nelements(lo) != q->ne[2] || ggml_nelements(hi) != q->ne[2]) { return false; }
+     }
+-    // Q8_0 keys: RDNA4 (measured on gfx1201), GGML_CUDA_LIGHTNING_INDEXER4_Q8=0: the generic kernel
++    // Q8_0 keys: RDNA4 (measured on gfx1201) and RDNA3 (gfx11 WMMA4 keyreg block_q8_0 arm);
++    // GGML_CUDA_LIGHTNING_INDEXER4_Q8=0: the generic kernel
+     static const bool q8_keys = [] { const char * e = getenv("GGML_CUDA_LIGHTNING_INDEXER4_Q8"); return e == nullptr || atoi(e) != 0; }();
+-    const bool k_q8 = q8_keys && k->type == GGML_TYPE_Q8_0 && GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[device].cc);
++    const bool k_q8 = q8_keys && k->type == GGML_TYPE_Q8_0 &&
++            (GGML_CUDA_CC_IS_RDNA3(ggml_cuda_info().devices[device].cc) || GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[device].cc));
+     if (q->type != GGML_TYPE_F32 || (k->type != GGML_TYPE_F32 && k->type != GGML_TYPE_F16 && !k_q8) ||
+             w->type != GGML_TYPE_F32 || (m && m->type != GGML_TYPE_F16) || dst->type != GGML_TYPE_F32 ||
+             q->ne[0] != 128 || q->ne[1] != 4 || k->ne[0] != 128 || k->ne[1] != 1 ||
+@@ -1266,12 +1275,16 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor *
+     }
+     const dim3 grid((s.nk+63)/64,(s.nq+15)/16,q->ne[3]), block(32,4);
+     ggml_cuda_kernel_launch_params launch(grid,block,0,ctx.stream());
++    const int * dcp = m ? nullptr : (const int *)dst->src[GGML_IDX_TOPK_SRC_KQ_DERIVED_CELL_POS]->data;
++    const int * dlo = m ? nullptr : (const int *)dst->src[GGML_IDX_TOPK_SRC_KQ_DERIVED_TOK_LO]->data;
++    const int * dhi = m ? nullptr : (const int *)dst->src[GGML_IDX_TOPK_SRC_KQ_DERIVED_TOK_HI]->data;
++    const char * mdata = m ? (const char*)m->data : nullptr;
+     if (k->type==GGML_TYPE_F32) {
+-        ggml_cuda_kernel_launch(qsa_indexer_wmma16_keyreg<float>,launch,(const char*)q->data,(const char*)k->data,(const char*)w->data,(const char*)m->data,(char*)dst->data,s);
++        ggml_cuda_kernel_launch(qsa_indexer_wmma16_keyreg<float>,launch,(const char*)q->data,(const char*)k->data,(const char*)w->data,mdata,dcp,dlo,dhi,(char*)dst->data,s);
+     } else if (k->type==GGML_TYPE_Q8_0) {
+-        ggml_cuda_kernel_launch(qsa_indexer_wmma16_keyreg<block_q8_0>,launch,(const char*)q->data,(const char*)k->data,(const char*)w->data,(const char*)m->data,(char*)dst->data,s);
++        ggml_cuda_kernel_launch(qsa_indexer_wmma16_keyreg<block_q8_0>,launch,(const char*)q->data,(const char*)k->data,(const char*)w->data,mdata,dcp,dlo,dhi,(char*)dst->data,s);
+     } else {
+-        ggml_cuda_kernel_launch(qsa_indexer_wmma16_keyreg<half>,launch,(const char*)q->data,(const char*)k->data,(const char*)w->data,(const char*)m->data,(char*)dst->data,s);
++        ggml_cuda_kernel_launch(qsa_indexer_wmma16_keyreg<half>,launch,(const char*)q->data,(const char*)k->data,(const char*)w->data,mdata,dcp,dlo,dhi,(char*)dst->data,s);
+     }
+     CUDA_CHECK(cudaGetLastError());
+ }
+diff --git a/src/models/nemochonk.cpp b/src/models/nemochonk.cpp
+index 0e4fc5cd0..1b92d2243 100644
+--- a/src/models/nemochonk.cpp
++++ b/src/models/nemochonk.cpp
+@@ -7,6 +7,31 @@
+ 
+ #include <vector>
+ 
++// RDNA3 or RDNA4 device (gfx11xx / gfx12xx): the AMD WMMA4 indexer kernels (any device of a meta layer)
++static bool nemochonk_dev_rdna_wmma(ggml_backend_dev_t dev) {
++    if (dev == nullptr) {
++        return false;
++    }
++    if (ggml_backend_dev_is_meta(dev)) {
++        const size_t n = ggml_backend_meta_dev_n_devs(dev);
++        for (size_t i = 0; i < n; ++i) {
++            if (nemochonk_dev_rdna_wmma(ggml_backend_meta_dev_simple_dev(dev, i))) {
++                return true;
++            }
++        }
++        return false;
++    }
++    const char * desc = ggml_backend_dev_description(dev);
++    if (desc == nullptr) {
++        return false;
++    }
++    const char * p = strstr(desc, "gfx");
++    if (p == nullptr) {
++        return false;
++    }
++    return strtol(p + 3, nullptr, 16) >= 0x1100;
++}
++
+ void llama_model_nemochonk::load_arch_hparams(llama_model_loader & ml) {
+     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,  hparams.f_norm_rms_eps);
+     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_EPS,      hparams.f_norm_eps);
+@@ -419,15 +444,15 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_top_k(llm_graph_input_
+     }();
+     const auto it = kq_derived.find(mask);
+     bool dense_parts = llama_nemochonk_derived_mask_enabled() && llama_nemochonk_sparse_topk_mode() == 3 && tokens > 8 &&
+-            streams == 1 && mask->type == GGML_TYPE_F16 && mask->ne[3] == 1 && llama_hint_device_rdna4(model.dev_layer(il)) &&
++            streams == 1 && mask->type == GGML_TYPE_F16 && mask->ne[3] == 1 && nemochonk_dev_rdna_wmma(model.dev_layer(il)) &&
+             it != kq_derived.end() && it->second.cell_pos != nullptr;
+     if (dense_parts) {
+         auto * probe = ggml_lightning_indexer(ctx0, q, keys, weights, mask);
+         ggml_lightning_indexer_add_kq_derived(probe, it->second.cell_pos, it->second.tok_lo, it->second.tok_hi);
+         dense_parts = ggml_backend_dev_supports_op(model.dev_layer(il), probe);
+     }
+-    const bool q8_dense = q8_wmma && keys->type == GGML_TYPE_Q8_0 && (tokens <= 8 || dense_parts) &&
+-            llama_hint_device_rdna4(model.dev_layer(il));
++    const bool q8_dense = q8_wmma && keys->type == GGML_TYPE_Q8_0 &&
++            ((tokens <= 8 && llama_hint_device_rdna4(model.dev_layer(il))) || dense_parts);
+     const bool indexer_topk_key_ok = keys->type != GGML_TYPE_F16 && keys->type != GGML_TYPE_F32 && !q8_dense;
+     // The fused filtered op parallelises its sample/filter passes over token rows (8 tokens per
+     // block, one warp per row).  At decode/verify widths (and short ubatch tails) that collapses to

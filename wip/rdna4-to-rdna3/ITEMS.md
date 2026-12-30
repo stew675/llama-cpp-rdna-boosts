@@ -260,6 +260,40 @@ throughput.
   `gate-nemochonk-decode.sh` on gfx11, NemoChonk text anchors (dense vs sparse family-switch KLD row from
   r656/r667), and long-context decode timing with heat pinned.
 
+**Progress 2026-12-29 session 5 — experimental, not folded (record `results/r692-i5-sparse-and-indexer-rdna3.md`,
+README §S9; patches `patches/2026-12-29-i5-*.diff`):**
+* **Direct sparse prefill + head-256 sparse WMMA (A, recommended, validated gfx1100 + gfx1151):** the
+  `direct_sparse` graph gate and `fattn.cu` head-256 sparse MMA admission/chooser preference now accept
+  `gfx>=0x1100` (RDNA3/3.5) as well as RDNA4; the existing head-256 GQA-16 sparse MMA kernel compiles and
+  runs on gfx11.  Census fires (`sparse FA census ... ncols1=8 ncols2=8 mask=0.0 MiB derived=1`), 8K/prose
+  text identical and shared anchors unchanged, family-switch KLD PASS both boxes (fingon 0.001271/98.364 % vs
+  control 0.001412/98.413 %; halo 0.001345/98.266 % vs 0.001377/98.242 %; combined halo 0.001282/98.486 % vs
+  0.001377/98.242 %).  Perf: halo GPU-resident GSQ pp8192/16384/32768 +9.3..11.1 / +24.3..25.6 /
+  +53.8..54.1 %, MXFP4 +9.7..10.9 / +27.9..29.1 / +58.0..59.0 %; fingon host-expert GSQ +2.9..3.0 /
+  +12.2..12.7 / +32.6..32.9 %; combined halo +11.0 / +26.5 / +58.1 %.  Decode unchanged.  Patch
+  `patches/2026-12-29-i5-direct-sparse-prefill-rdna3.diff` (sha256 `7cb8d15b…`).
+* **Derived kq mask + dense-parts prefill indexer (B, recommended):** added the derived visibility branch
+  (`cell_pos`/`tok_lo`/`tok_hi`) to the gfx11 WMMA4 `qsa_indexer_wmma16_keyreg` kernel, admitted derived +
+  Q8_0 keys in `supports_indexer4` on RDNA3, and admitted RDNA3 in `nemochonk.cpp` `dense_parts`/`q8_dense`.
+  On RDNA3_5 (`halo`) this is default-on via the existing indexer4 enablement; on RDNA3_0 (`fingon`) it stays
+  behind existing `GGML_CUDA_LIGHTNING_INDEXER4_GFX1100=1` (flipping that default also moves Qwen4's F16
+  indexer and is the separate I2 decision).  Census `NemoChonk indexer prefill: derived=1 tokens=8192 ...
+  parts=16` fires, text/anchors identical (Qwen4/Flash-Next shared anchors unchanged), family-switch KLD
+  PASS (fingon env-on 0.000583/98.828 % vs control 0.001385/98.364 %; halo default 0.001320/98.559 % vs
+  control 0.001374/98.242 %).  Perf: halo GSQ pp8192/16384/32768 +1.0..1.2 / +1.0..1.3 / +2.2..2.8 %,
+  fingon env-on +0.3..0.6 / +0.5..1.2 / +1.8..2.0 %.  Patch
+  `patches/2026-12-29-i5-derived-indexer-rdna3.diff` (sha256 `add6f799…`); recommended combination A+B
+  `patches/2026-12-29-i5-direct-sparse-and-derived-indexer-rdna3.diff` (sha256 `84dfdde8…`).
+* **Q8_0 sparse tile decode (C, instrument only, NOT recommended):** decode-width sparse census fires and
+  halo `tg256@d32768` is +0.56..0.77 % (8K flat +0.14 %), but 8K `-n 64` text moved and the halo
+  decode-width family-switch KLD gate FAILED (candidate 0.001494/97.997 % vs control 0.001703/98.095 %,
+  absolute 98.0 % floor missed by 0.003).  Patch `patches/2026-12-29-i5-q8-sparse-decode-rdna3.diff` (applies
+  on A), kept as instrument.
+* Validation: `LIGHTNING_INDEXER` op matrix 373/373 (fingon) + 374/374 (halo), `FLASH_ATTN_EXT` 8129/8129
+  both boxes, `check-shlib-symbols.sh` 16/16 both, GPU journals clean; both boxes restored to clean r692 and
+  rebuilt.  Remaining I5/I2: RDNA3_0 indexer4 default decision, RDNA3_5 q8 dense decode indexer,
+  head-256 WMMA band decode/fetch-ahead rows, sparse thresholds at intermediate depths.
+
 ## I6 — MoE plumbing on RDNA3_0
 
 * **Routed-compact MMQ** (`mmq.cuh:939-1046`, `:1226-1241`): `mmq_routed_compact_arch_ok` is

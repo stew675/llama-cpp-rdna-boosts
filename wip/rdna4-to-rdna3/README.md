@@ -435,6 +435,43 @@ Session 4 (2026-12-29, r692 tree `e0e7ee1df`, experimental; record
   routed-compact MMQ is already strong there); `llama-batched-bench` Q4_K_S S_PP **+0.5..+3.5 %**, S_TG
   unchanged.  `check-shlib-symbols.sh` 16/16 both boxes; both boxes restored to clean r692 and rebuilt.
 
+### S9 — I5: NemoChonk sparse prefill + derived-mask indexer on gfx11 (session 5, experimental, not folded)
+
+Session 5 (2026-12-29, r692 tree `e0e7ee1df`, experimental; full record
+[`results/r692-i5-sparse-and-indexer-rdna3.md`](results/r692-i5-sparse-and-indexer-rdna3.md); patches
+`../patches/2026-12-29-i5-*.diff`, sha256s in `patches/README.md`).  Three pieces, two recommended:
+
+* **A — direct sparse prefill (recommended):** the graph's `direct_sparse` gate and `fattn.cu`'s head-256
+  sparse MMA (`ncols1=8/ncols2=8`) admission/chooser preference accept RDNA3/3.5 (`gfx>=0x1100`) as well
+  as RDNA4; the head-256 GQA-16 sparse MMA kernel already existed and compiles on gfx11.  On NemoChonk GSQ
+  the 8K census fires (`sparse FA census: n_kv=8448 n_tokens=8188 ... ncols1=8 ncols2=8 ... mask=0.0 MiB
+  derived=1`), 8K/prose greedy text is identical on/off and the campaign anchors are unchanged on both
+  boxes.  Prefill-logit family switch vs `LLAMA_NEMOCHONK_SPARSE_ATTN=0` PASS both boxes: fingon
+  **0.001271/98.364 %** vs control 0.001412/98.413 %; halo **0.001345/98.266 %** vs control
+  0.001377/98.242 %; combined halo **0.001282/98.486 %** vs 0.001377/98.242 %.  Perf (2 interleaved rounds,
+  `-r 1`): halo GPU-resident GSQ pp8192/16384/32768 **+9.3..11.1 / +24.3..25.6 / +53.8..54.1 %**, MXFP4
+  **+9.7..10.9 / +27.9..29.1 / +58.0..59.0 %**; fingon host-expert GSQ **+2.9..3.0 / +12.2..12.7 /
+  +32.6..32.9 %**; combined halo 1 round 935.07/863.96/805.69 vs 842.20/682.75/509.55 (+11.0 / +26.5 /
+  +58.1 %).  Decode unchanged.
+* **B — derived-mask + dense-parts prefill indexer (recommended; RDNA3_5 default via existing indexer4
+  enablement, RDNA3_0 behind existing `GGML_CUDA_LIGHTNING_INDEXER4_GFX1100=1`):** the gfx11 WMMA4 keyreg
+  kernel gained the derived kq visibility branch, `supports_indexer4` admits derived + Q8_0 keys on RDNA3,
+  and `nemochonk.cpp` `dense_parts`/`q8_dense` admit RDNA3.  Census `NemoChonk indexer prefill: derived=1
+  tokens=8192 ... parts=16` fires (fingon env-on, halo default), text/anchors identical (Qwen4/Flash-Next
+  shared anchors unchanged), family-switch KLD PASS (fingon env-on **0.000583/98.828 %** vs control
+  0.001385/98.364 %; halo default **0.001320/98.559 %** vs control 0.001374/98.242 %).  Perf: halo GSQ pp
+  **+1.0..1.2 / +1.0..1.3 / +2.2..2.8 %**, fingon env-on **+0.3..0.6 / +0.5..1.2 / +1.8..2.0 %**.
+* **C — Q8_0 sparse-tile decode (instrument only, NOT recommended):** decode-width sparse census fires and
+  halo `tg256@d32768` is **+0.56..0.77 %** (8K flat +0.14 %), but 8K `-n 64` text moved and the halo
+  decode-width family-switch KLD gate **FAILED** (candidate 0.001494/97.997 % vs control
+  0.001703/98.095 %, absolute 98.0 % floor missed by 0.003).
+
+Recommended fold candidate: `../patches/2026-12-29-i5-direct-sparse-and-derived-indexer-rdna3.diff`
+(A+B, sha256 `84dfdde8…`, applies cleanly to r692); no new env/option/block/TODO.  `LIGHTNING_INDEXER`
+op matrix 373/373 (fingon) + 374/374 (halo), `FLASH_ATTN_EXT` 8129/8129 both boxes,
+`check-shlib-symbols.sh` 16/16 both, GPU journals clean; both boxes restored to clean r692 and rebuilt.
+Nothing folded/committed/pushed.
+
 ## Backlog (full register in [`ITEMS.md`](ITEMS.md))
 
 | id | item | models | status |
@@ -444,7 +481,7 @@ Session 4 (2026-12-29, r692 tree `e0e7ee1df`, experimental; record
 | `I2` | Qwen4/Flash-Next QSA/indexer parity: decode crossover, fused-indexer policy, Q8_0-key WMMA4 (Qwen4 flat; Flash-Next/NemoChonk owed), `indexer_relu_sum` fusion (`indexer-score.cu:884`, RDNA3_5 only) | Qwen4, Flash-Next | open (Q8 pilot refuted on Qwen4) |
 | `I3` | **exact routed-expert INT8-WMMA IQ / Q2_0 / k-quant kernels for gfx11** (`mmq-moe-kq-f16.cu`, `mmq-moe-kq.cu`) | all MoE packs (Flash-Next Q2_0/IQ*, Qwen4 GSQ/Q4_K_XL, NemoChonk GSQ) | **IQ/Q2_0 family SHIPPED in `v20-96585a55b-r692` (block `0016`, S5)**; **routed `Q4_K`/`Q5_K`/`Q6_K` ported experimentally in S8 (op matrix fusion + KLD exact both boxes; fingon +0.8..2.4 % prefill, halo pp512 +0.9..2.8 % / pp4096 neutral/−1 %; not folded); remaining: fold decision + gfx1151 big-tile tuning, `IQ1_M`, gfx1100 Flash-Next arm** |
 | `I4` | NemoChonk/Qwen4/Flash-Next RDNA4-only exact fusions → RDNA3 (GDN front/tail/conv+front/store, FFN-act q8_1/xsplit/up-act, HC read/write norm, mmvq decode folds, router+shexp co-launch, MMB MXFP4 tail tiling) | both families + Flash-Next (BF16 HC) | **NemoChonk: session 1 (GDN front/tail/conv+front, HC read-norm/tiny-K) + session 2 (S6b) ported/validated on gfx1100 AND gfx1151 — norm narrow, gfx1151 GDN gate/beta+rows, mmvq folds, qkv direct (Q8_K_XL + BF16 dense opt-in), router+topk bias fold, FFN-act Q8_1/xsplit; text identical, KLD `0.000000/100.000 %` each (qkv `-0.000010`, narrow `-0.000009`), gfx1151 tg1024 +0.15..1.1 % per group, qkv pp512 +1.6..2.1 %; not folded.  Records: `results/r692-nemochonk-i4-fusions-*.md` + `results/r692-nemochonk-i4-session2-*.md`.  Residuals/reach: HC write fold only on F32-mix packs (MXFP4 BF16 mix); GDN direct-store refuted; shexp-down co-launch graph-order gap; MMB MXFP4 tail/compact/up-act dead/not justified; cat2 mixed/mmid mark unreached; qkvz Q6_K unreached; up-act epilogue dead on all arches** |
-| `I5` | NemoChonk sparse attention + indexer RDNA4 gates (direct sparse prefill, head-256 sparse WMMA, Q8_0 sparse tile decode, derived kq mask + dense-parts indexer, Q8 indexer WMMA) | NemoChonk + shared indexer paths | inventory done |
+| `I5` | NemoChonk sparse attention + indexer RDNA4 gates (direct sparse prefill, head-256 sparse WMMA, Q8_0 sparse tile decode, derived kq mask + dense-parts indexer, Q8 indexer WMMA) | NemoChonk + shared indexer paths | **S9 (2026-12-29, experimental, not folded)**: A direct sparse prefill on RDNA3/3.5 (census, text anchors, KLD PASS both boxes; halo pp32768 **+54..59 %**, fingon host-expert **+33 %**) + B derived-mask dense-parts prefill indexer (gfx11 WMMA4 derived branch + RDNA3 q8 keys; halo default, gfx1100 env-on; KLD PASS; halo pp **+1.0..2.8 %**, fingon **+0.3..2.0 %**) recommended as `patches/2026-12-29-i5-direct-sparse-and-derived-indexer-rdna3.diff`; C Q8_0 sparse-tile decode instrument **not recommended** (KLD gate FAIL 0.001494/97.997 % vs control 0.001703/98.095 %, marginal +0.6 % @32K); residual: RDNA3_0 indexer4 default decision (I2), q8 dense decode indexer on RDNA3_5 |
 | `I6` | MoE plumbing on gfx1100/gfx1151: routed-compact MMQ (`mmq.cuh:967`), 512-expert id helper (`mmid.cu:489`), 512-expert/BF16-router topk-moe verify (`topk-moe.cu:307`), router+shexp co-launch (`try-fuse.cu:6578`) | NemoChonk, Flash-Next, Qwen4 routed | open; Flash-Next BF16 router exposes a gfx1151 gap too |
 | `I7` | RDNA4 decode/prefill tuning rows → RDNA3 (FA band fetch-ahead/head-256 rows, `mmvf` band/`mul_mat_vec_f_vb`, `mmvq`/`mmq` J rows, `norm` narrow, GDN bf16/hilo, HC exact nw) | all | open; lower priority until I1-I5 measured |
 | `I8` | **Glimmer dense Q4_K**: port/adapt Q4KW (gfx12 WMMA -> gfx11 fragment layouts, pure-INT32 decode + FP16-WMMA prefill), plus gfx1151 `MMQ_FEW_MULTI` and any dense-Q4_K gaps | Glimmer Q4_K quants | **S7 (2026-12-29, experimental): Q4KW gfx11 prefill-only over original layout — text identical both boxes, prefill KLD 0.000396/0.000391 PASS, decode-width ub1 KLD exact 0.000001/-0.000001, gfx1100 pp +14.7..15.6 % / tg128 parity, gfx1151 pp +15.3..16.5 % / tg128 parity; opt-in default OFF documented in HIGH-SPEED.md, not folded; gfx1151 `MMQ_FEW_MULTI` admitted (census fires, exact, pp16 flat) and gate 85 updated. Residual: decode-parity done for gfx11 (RDNA4 repacked decode still its own follow-up), credit/licensing (ruuts), Q4KW breadth (Q5_K/Q6_K/Q8_0/IQ4_NL/MoE), multiple-of-16 weighted op case** |
