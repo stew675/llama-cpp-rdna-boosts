@@ -15,6 +15,45 @@ index below.  That is the whole roll-over: one move, one row.
 
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
+## 261230.013 (r702) -- release actions: `v20-96585a55b-r702` tagged/pushed, personal fork `rdna-boosts` refreshed and pushed, GitHub Release published; container image publish/verify owed
+
+**Release state.**  Promotion commit `323752eb927d8f20275a75cb020aab8a3ce8d6b3` on `main` (pushed to
+`https://github.com/stew675/llama-cpp-rdna-boosts.git` fast-forward `865654e1..323752eb`), tagged annotated
+**`v20-96585a55b-r702`** (tag object `7e103ad44be1d0f44819277284d684c32c244b9e`) and pushed; this post-release
+record commit follows it on `main`.  `release.json` = `v20-96585a55b-r702` (base `96585a55b`, base_tree
+`df62369cce6e7bd3ca402a48988487746f25455c`, tree `115d4012fcba75285ce564fff159e22376ce2bbf`, derived tip
+`4606b46ef`, 20 official + `0300` = 21 default blocks, 0 optional).
+
+**Personal fork.**  `scripts/fork-refresh.sh --repo ~/llama.cpp --build --gates --push --yes` (first attempt stopped at
+the coherence gate because the default `/llm/models/Qwen3.5/4B/Q8_0/Qwen3.5-4B-Q8_0.gguf` is not on `fingon`; rerun
+with `COHERENCE_MODEL=/llm/models/Qwen3.5/9B/Q8_0/Qwen3.5-9B-Q8_0.gguf` after recording the canonical gfx1100
+prefill-logit base with `scripts/gate-prefill-logits.sh --record`, which read **-0.000011 / 100.000 %**): strict
+21/21 apply at `96585a55b`; applied tree `115d4012fcba75285ce564fff159e22376ce2bbf` == `release.json.tree`; applied
+tip `4606b46ef` == `release.json.tip`; build rc 0; `check-shlib-symbols.sh` 16/16; coherence and prefill-logit
+gates PASS; force-with-lease push `rdna-boosts` `4331694f2 -> 4606b46ef` to the personal fork only; confirmed by
+`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` =
+`4606b46ef903063bb19e9cfc244e2afdf0910087` (the commit dates stay author-stamped by the reproducibility contract;
+freshness is the ref push, not the landing page).
+
+**GitHub Actions / Release.**  `Release patch set` run 52838589632 success (GitHub Release published at
+https://github.com/stew675/llama-cpp-rdna-boosts/releases/tag/v20-96585a55b-r702 with `patches.tar.gz`,
+`rdna-boosts-all.patch`, `release.json`, `SHA256SUMS`); `Validate delivery set` runs 52838585954 (`main`
+`323752eb`) and 52838589697 (tag `v20-96585a55b-r702`) both success.
+
+**Containers (owed).**  `scripts/build-containers.sh --verify-only` immediately after the tag reads
+`3 missing, 0 stale, 0 module-coverage, 0 unverifiable, 3/6 present`: the immutable `r702` tags
+(`full-rocm-10.2-v20-96585a55b-r702`, `rocm-10.2-v20-96585a55b-r702`) and module coverage are missing while the
+moving tags resolve the previous release's worker build.  The off-host worker watcher on `radiance` polls for the
+new tag and runs the tag's own `scripts/build-containers.sh --push --prune`; re-run `--verify-only` once it reports
+pushed.  No container image build ran on the primary box.
+
+**Tree state.**  Both `~/llama.cpp` checkouts (`fingon` and `halo`) are clean at `4606b46ef` (tree
+`115d4012fcba75285ce564fff159e22376ce2bbf`) and clean-built (`CLEAN=1` rc 0, `check-shlib-symbols.sh` 16/16, GPU
+journal clean); `archive/work/rdna4-to-rdna3/` holds the campaign record with `RESOLUTION.md` and
+`results/r702-promotion.md`; `wip/rdna3-residuals/` remains seeded and untouched.  Cross-arch gfx1100/gfx1151
+validation is covered on this tree; multi-device (`-sm tensor`/`-sm layer` 2+ devices) arms remain delegated/owed
+as before.
+
 ## 261230.012 (r702) -- `archive/work/rdna4-to-rdna3/` promotion: RDNA3/RDNA3.5 QSA/indexer parity (I2), MoE plumbing (I6) and the RDNA3_5 verify-width row-block rule (I7, `GGML_CUDA_MMVQ_RDNA35_VERIFY_RPB`); folded into existing blocks `0000`+`0003`+`0007`+`0012`+`0014`+`0016`; release `v20-96585a55b-r702` prepared
 
 **Maintainer decisions / findings surfaced before the release commit (2026-12-30).**  Promoted the three validated
