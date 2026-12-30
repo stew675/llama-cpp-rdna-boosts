@@ -1,5 +1,10 @@
 # Fresh-session prompt — Gemma4 26B-A4B QAT RDNA4/Vulkan parity
 
+**Status (2026-12-29): campaign investigation/fix prototype DONE; queued for promotion.**
+The deeper structural head-512 long-KV prefill work is parked in
+[`../fa-longkv-prefill/`](../fa-longkv-prefill/README.md).
+Next session should promote this prototype into a new release and then archive this campaign.
+
 Continue the campaign recorded in `wip/gemma4-26b-perf/` (delivery repo
 `/home/stew675/llama-cpp-rdna-boosts`, branch `gemma4-26b-perf-investigation`).
 Read `AGENTS.md`, `INVARIANTS.md` entries relevant to FA/MMVQ, `GREEDY-PURITY.md`

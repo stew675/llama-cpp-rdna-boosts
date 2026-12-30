@@ -12,6 +12,10 @@ the experimental function changes live on `~/llama.cpp` branch `gemma4-perf-exp`
 **Nothing in this directory is in `patches/` yet**; no block was created and no `TODO`
 handle was taken (both need maintainer sign-off). Full release gates are still owed.
 
+**Status (2026-12-29): DONE — prototype complete, queued for promotion.** The remaining structural
+head-512 long-KV prefill work is a separate parked campaign:
+[`../fa-longkv-prefill/`](../fa-longkv-prefill/README.md).
+
 ## Baseline finding
 
 The delivery was **already faster than upstream ROCm at the same base**, so this was not
