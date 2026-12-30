@@ -1,4 +1,4 @@
-From baaf43824419706880fe852f9f69e7a40cd37c2e Mon Sep 17 00:00:00 2001
+From 7ec12f42cafa0250b28a11cef51899f89c0ad188 Mon Sep 17 00:00:00 2001
 From: Stew Forster <ci@rdna-boosts.invalid>
 Date: Sun, 6 Dec 2026 22:37:43 -0600
 Subject: [PATCH 12/20] rdna-boosts: block 0012: the model/loader/graph/context
@@ -540,7 +540,7 @@ Nano UD-Q4_K_XL 2x R9700 -sm tensor q8_0 -ub 1024 vs LLAMA_NEMOCHONK_SPARSE_ATTN
  ggml/src/ggml-cuda/gtt-expert-store.cuh       |     2 +
  ggml/src/ggml-cuda/hc-mix.cu                  |   686 +-
  ggml/src/ggml-cuda/hyperconn.cu               |   218 +-
- ggml/src/ggml-cuda/indexer-score.cu           |   151 +
+ ggml/src/ggml-cuda/indexer-score.cu           |   165 +-
  ggml/src/ggml-cuda/indexer-topk.cu            |    76 +
  ggml/src/ggml-cuda/kv-pool.cu                 |    40 +
  ggml/src/ggml-cuda/lightning-indexer.cu       |   416 +-
@@ -568,7 +568,7 @@ Nano UD-Q4_K_XL 2x R9700 -sm tensor q8_0 -ub 1024 vs LLAMA_NEMOCHONK_SPARSE_ATTN
  ggml/src/ggml-cuda/quantize.cuh               |     2 +
  ggml/src/ggml-cuda/ssm-scan.cu                |     3 +
  .../template-instances/generate_cu_files.py   |    67 +-
- ggml/src/ggml-cuda/topk-moe.cu                |    62 +-
+ ggml/src/ggml-cuda/topk-moe.cu                |    68 +-
  ggml/src/ggml-cuda/tq.cu                      |     2 +
  ggml/src/ggml-cuda/wddm-mem.cu                |    42 +
  ggml/src/ggml-hip/CMakeLists.txt              |     2 +
@@ -637,7 +637,7 @@ Nano UD-Q4_K_XL 2x R9700 -sm tensor q8_0 -ub 1024 vs LLAMA_NEMOCHONK_SPARSE_ATTN
  src/models/dflash2.cpp                        |    22 +-
  src/models/gemma4-assistant.cpp               |    16 +-
  src/models/models.h                           |   259 +-
- src/models/nemochonk.cpp                      |   236 +-
+ src/models/nemochonk.cpp                      |   238 +-
  src/models/qwen4exp.cpp                       |  2972 ++-
  src/models/step35.cpp                         |    16 +-
  tests/CMakeLists.txt                          |    11 +-
@@ -656,7 +656,7 @@ Nano UD-Q4_K_XL 2x R9700 -sm tensor q8_0 -ub 1024 vs LLAMA_NEMOCHONK_SPARSE_ATTN
  tests/test-sched-nosplit.cpp                  |   788 +
  tools/cli/cli.cpp                             |     6 +
  tools/completion/completion.cpp               |     8 +-
- 170 files changed, 50097 insertions(+), 2254 deletions(-)
+ 170 files changed, 50114 insertions(+), 2259 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/gdn-conv-body.inc
  create mode 100644 ggml/src/ggml-cuda/moe-host-pool-overflow-plan.h
  create mode 100644 ggml/src/ggml-cuda/moe-span-ring-plan.h
@@ -16992,7 +16992,7 @@ index 9bf0e1127..9755c5452 100644
      return 0;
  }
 diff --git a/ggml/src/ggml-cuda/indexer-score.cu b/ggml/src/ggml-cuda/indexer-score.cu
-index 8e560a30e..4a74246c6 100644
+index 8e560a30e..66bbae652 100644
 --- a/ggml/src/ggml-cuda/indexer-score.cu
 +++ b/ggml/src/ggml-cuda/indexer-score.cu
 @@ -114,12 +114,15 @@ static __device__ __forceinline__ float indexer_score_norm_col(
@@ -17252,18 +17252,48 @@ index 8e560a30e..4a74246c6 100644
      const ggml_cuda_kernel_launch_params launch_params = {blocks_num, dim3(IDX_SCORE_BLOCK, 1, 1), smem, stream};
      ggml_cuda_kernel_launch(indexer_fill_kernel, launch_params,
          (const char *) K->data, (const int *) BLK->data, (const int32_t *) POS->data,
-@@ -676,9 +824,12 @@ int ggml_cuda_match_idx_relu_sum(const ggml_cgraph * g, int i, ggml_cuda_idx_rel
+@@ -664,11 +812,14 @@ int ggml_cuda_match_idx_relu_sum(const ggml_cgraph * g, int i, ggml_cuda_idx_rel
+     }
+     // our L2a form: RELU([nb, H*nt, ns]) -> RESHAPE_4D([nb, H, nt, ns]) -> head views.  ggml
+     // collapses a view-of-a-view, so the head views' view_src is the RELU root while their strides
+-    // come from the reshape (`sc`).
++    // come from the reshape (`sc`).  When L2a uses ggml_relu_inplace the RELU is itself a view of
++    // the mul_mat result, so the collapsed root is relu->view_src; the plain chain (relu not
++    // in-place, after the reshape) has relu->view_src == nullptr and the root is relu itself.
++    const ggml_tensor * relu_root = relu->view_src != nullptr ? relu->view_src : relu;
+     const ggml_tensor * sc = relu;
+     int j = i + 1;
+     if (g->nodes[j]->op == GGML_OP_RESHAPE && g->nodes[j]->src[0] == relu &&
+-            g->nodes[j]->view_src == relu && g->nodes[j]->type == GGML_TYPE_F32 && ggml_is_contiguous(g->nodes[j])) {
++            g->nodes[j]->view_src == relu_root && g->nodes[j]->type == GGML_TYPE_F32 && ggml_is_contiguous(g->nodes[j])) {
+         sc = g->nodes[j];
+         ++j;
+     }
+@@ -676,9 +827,12 @@ int ggml_cuda_match_idx_relu_sum(const ggml_cgraph * g, int i, ggml_cuda_idx_rel
      if (H < 2 || H > 32 || nb < 64 || nt * ns < 64 || j + 1 >= g->n_nodes) {
          return 0;
      }
+-        return v->op == GGML_OP_VIEW && v->view_src == relu && v->type == GGML_TYPE_F32 &&
 +    auto is_slice = [&](const ggml_tensor * v, int64_t h) {
-         return v->op == GGML_OP_VIEW && v->view_src == relu && v->type == GGML_TYPE_F32 &&
++        return v->op == GGML_OP_VIEW && v->view_src == relu_root && v->type == GGML_TYPE_F32 &&
                 v->ne[0] == nb && v->ne[1] == nt && v->ne[2] == ns && v->ne[3] == 1 &&
                 v->nb[0] == sizeof(float) && v->nb[1] == sc->nb[2] && v->nb[2] == sc->nb[3] &&
 +               v->view_offs == (size_t) h * sc->nb[1];
 +    };
      const ggml_tensor * cont = g->nodes[j + 1];
      if (!is_slice(g->nodes[j], 0) || cont->op != GGML_OP_CONT || cont->src[0] != g->nodes[j]) {
+         return 0;
+@@ -729,6 +883,11 @@ int ggml_cuda_match_idx_relu_sum(const ggml_cgraph * g, int i, ggml_cuda_idx_rel
+ }
+ 
+ // Prefill indexer head reduction (relu + head-sum) for the qwen4exp sparse-attention graph.
++// RDNA3_5 only (source of record).  The 2026-12-30 I2 A/B on RDNA3_0 (forced-chain arm) measured the
++// fusion flat at pp4096 and ~0.7-1 % behind the plain chain at pp512/2048; its default prefill now
++// takes the fused WMMA4 indexer instead (qwen4exp auto threshold 0), so RDNA3_0 keeps the plain
++// chain when `LLAMA_QSA_SCORE_WMMA=0` is forced.  The kernel is a plain F32 fmaxf+add reduction,
++// bit-identical to the elementwise chain (same graph order).
+ int ggml_cuda_indexer_relu_sum_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
+     if (!GGML_CUDA_CC_IS_RDNA3_5(ggml_cuda_info().devices[ctx.device].cc)) {
          return 0;
 diff --git a/ggml/src/ggml-cuda/indexer-topk.cu b/ggml/src/ggml-cuda/indexer-topk.cu
 index abdd8db42..58401195f 100644
@@ -47014,7 +47044,7 @@ index af4c3e712..a3f4052f6 100755
  for type in TYPES_MMQ:
      with open(f"mmq-instance-{get_short_name(type)}.cu", "w") as f:
 diff --git a/ggml/src/ggml-cuda/topk-moe.cu b/ggml/src/ggml-cuda/topk-moe.cu
-index 1a394b4fb..b4688e176 100644
+index 1a394b4fb..2a585cb38 100644
 --- a/ggml/src/ggml-cuda/topk-moe.cu
 +++ b/ggml/src/ggml-cuda/topk-moe.cu
 @@ -131,8 +131,11 @@ static void topk_moe_trace(const bool router, const ggml_tensor * logits, const
@@ -47029,6 +47059,17 @@ index 1a394b4fb..b4688e176 100644
      }
  
      topk_moe_config config;
+@@ -264,8 +267,8 @@ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
+ 
+ // Router MUL_MAT (1..4 token columns) + topk-moe in one launch (see topk_moe_cuda's router mode): only where the unfused
+ // router is mul_mat_vec_f with a 256-thread block, so every logit keeps its bits, and the topk has no bias and no delayed
+-// softmax.  F32 weights with 64/128/256 experts and 1 token on every 32-wide arch, and 2..4 token columns on RDNA3_0 too;
+-// BF16 weights, 512 experts and the 2..4-token verify columns (MTP) on RDNA4.
++// softmax.  F32 weights with 64/128/256 experts and 1 token on every 32-wide arch, and 2..4 token columns on RDNA3 too;
++// BF16 weights, 512 experts and the 1..4-token verify columns (MTP) on RDNA4 and RDNA3 (RDNA3_5 + RDNA3_0).
+ // The predicate re-checks the dispatcher's route in its own order (ggml_cuda_mul_mat): a Hadamard-hinted MUL_MAT takes
+ // the FWHT path there and a compute-buffer src0 with padding is cleared through cuBLAS, so neither may fold here.
+ // GGML_CUDA_ROUTER_TOPK=0: off; =2: on also where the RDNA4 gate declines (A/B).
 @@ -278,10 +281,13 @@ bool ggml_cuda_router_topk_moe_ok(const ggml_backend_cuda_context & ctx, const g
      const ggml_tensor * y = router->src[1];
      const bool bad_padding_clear = ggml_backend_buffer_get_usage(x->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
@@ -47045,23 +47086,25 @@ index 1a394b4fb..b4688e176 100644
              router->type != GGML_TYPE_F32 ||
              !ggml_is_contiguous(x) || !ggml_is_matrix(x) || x->ne[0] % 2 != 0 || !ggml_is_contiguous(y) ||
              !ggml_is_contiguous(router) || y->ne[1] < 1 || y->ne[1] > 4 || y->ne[2] != 1 || y->ne[3] != 1 ||
-@@ -295,11 +301,11 @@ bool ggml_cuda_router_topk_moe_ok(const ggml_backend_cuda_context & ctx, const g
+@@ -295,11 +301,13 @@ bool ggml_cuda_router_topk_moe_ok(const ggml_backend_cuda_context & ctx, const g
              !ggml_cuda_should_use_mmvf(x, y->type, dev.cc, dev.warp_size, 1, /*mul_mat_id =*/ false)) {
          return false;
      }
 -    // the BF16 router, 512 experts and 2..4 token columns: RDNA4, and the 2..4 token columns of an F32 router with up to
 -    // 256 experts on RDNA3_0 (every other arch keeps the F32 1-token fold)
 -    // GGML_CUDA_ROUTER_TOPK_RDNA3_VERIFY=0: RDNA3_0 keeps the 1-token fold only
-+    // the BF16 router and 2..4 token columns: RDNA4; an F32 router (up to 512 experts, 1..4 columns) on RDNA3 too
-+    // (the RDNA4-only BF16 cluster was the old gate; the RDNA3 512-expert verify fold is exact)
++    // the BF16 router and 1..4 token columns: RDNA4 and RDNA3 (512 experts; the RDNA4-only BF16 cluster
++    // was the old gate; the RDNA3 512-expert verify fold is exact, and the BF16 router arm uses the same
++    // generic mmvf dot/reduce helpers)
 +    // GGML_CUDA_ROUTER_TOPK_RDNA3_VERIFY=0: RDNA3 keeps the pre-fold gate
      static const bool rdna3_verify_on = [] { const char * e = getenv("GGML_CUDA_ROUTER_TOPK_RDNA3_VERIFY"); return e == nullptr || atoi(e) != 0; }();
 -    const bool rdna3_verify = rdna3_verify_on && GGML_CUDA_CC_IS_RDNA3_0(dev.cc) && x->type == GGML_TYPE_F32 && x->ne[1] <= 256;
-+    const bool rdna3_verify = rdna3_verify_on && GGML_CUDA_CC_IS_RDNA3(dev.cc) && x->type == GGML_TYPE_F32 && x->ne[1] <= 512;
++    const bool rdna3_verify = rdna3_verify_on && GGML_CUDA_CC_IS_RDNA3(dev.cc) &&
++        (x->type == GGML_TYPE_F32 || x->type == GGML_TYPE_BF16) && x->ne[1] <= 512;
      if (!GGML_CUDA_CC_IS_RDNA4(dev.cc) && !rdna3_verify && (x->type != GGML_TYPE_F32 || x->ne[1] > 256 || y->ne[1] > 1)) {
          return false;
      }
-@@ -334,6 +340,7 @@ void ggml_cuda_router_topk_moe_prepare(ggml_backend_cuda_context &     ctx,
+@@ -334,6 +342,7 @@ void ggml_cuda_router_topk_moe_prepare(ggml_backend_cuda_context &     ctx,
                                         ggml_tensor *                   ids,
                                         const ggml_tensor *             denom,
                                         const ggml_tensor *             scale,
@@ -47069,7 +47112,7 @@ index 1a394b4fb..b4688e176 100644
                                         const ggml_cuda_topk_moe_args & args,
                                         ggml_cuda_router_topk_launch &  L) {
      GGML_ASSERT(weights->type == GGML_TYPE_F32 && ids->type == GGML_TYPE_I32);
-@@ -366,7 +373,9 @@ void ggml_cuda_router_topk_moe_prepare(ggml_backend_cuda_context &     ctx,
+@@ -366,7 +375,9 @@ void ggml_cuda_router_topk_moe_prepare(ggml_backend_cuda_context &     ctx,
      L.ids        = (int32_t *) ids->data;
      L.x          = x->data;
      L.x_type     = x->type;
@@ -47080,7 +47123,7 @@ index 1a394b4fb..b4688e176 100644
      L.ncols2     = (int) (x->ne[0] / 2);
      L.stride_row = (int64_t) (x->nb[1] / ggml_type_size(x->type));   // = nb[1] / sizeof(x_t)
  }
-@@ -375,24 +384,40 @@ void ggml_cuda_router_topk_moe_launch(ggml_backend_cuda_context & ctx, const ggm
+@@ -375,24 +386,40 @@ void ggml_cuda_router_topk_moe_launch(ggml_backend_cuda_context & ctx, const ggm
      const dim3 grid(L.grid_x, 1, 1);
      const dim3 block(WARP_SIZE, TOPK_MOE_ROWS_PER_BLOCK, 1);
      const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid, block, 0, ctx.stream());
@@ -47131,7 +47174,7 @@ index 1a394b4fb..b4688e176 100644
      const auto launch = [&](auto ne_c) {
          if (L.x_type == GGML_TYPE_BF16) {
              launch_x(ne_c, topk_moe_type_tag<nv_bfloat16>{});
-@@ -416,8 +441,9 @@ void ggml_cuda_op_router_topk_moe(ggml_backend_cuda_context &     ctx,
+@@ -416,8 +443,9 @@ void ggml_cuda_op_router_topk_moe(ggml_backend_cuda_context &     ctx,
                                    ggml_tensor *                   ids,
                                    const ggml_tensor *             denom,   // CLAMP, or SCALE(sum + bias)
                                    const ggml_tensor *             scale,
@@ -63476,7 +63519,7 @@ index 9ae71c10d..b48fb93ec 100644
  // Qwen4 MoE backbone evaluated without memory, with the clef decision head
  struct llama_model_clef2 : public llama_model_qwen4exp {
 diff --git a/src/models/nemochonk.cpp b/src/models/nemochonk.cpp
-index fbd2055b7..1b92d2243 100644
+index fbd2055b7..515ab24f2 100644
 --- a/src/models/nemochonk.cpp
 +++ b/src/models/nemochonk.cpp
 @@ -1,7 +1,37 @@
@@ -63555,7 +63598,7 @@ index fbd2055b7..1b92d2243 100644
  ggml_tensor * llama_model_nemochonk::graph::build_indexer_top_k(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il) {
      const auto & l = model.layers[il];
      const auto * cache = static_cast<const llama_memory_hybrid_idx_context *>(inp->mctx)->get_idx();
-@@ -371,8 +423,148 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_top_k(llm_graph_input_
+@@ -371,8 +423,150 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_top_k(llm_graph_input_
      weights = ggml_reshape_4d(ctx0, weights, heads, tokens, 1, streams);
  
      auto * mask = attn->self_attn_mask.raw;
@@ -63565,10 +63608,12 @@ index fbd2055b7..1b92d2243 100644
 +    // The STEP 2 arithmetic matches the dense generic tile kernel used for the quantized/BF16 key
 +    // caches.  F16/F32 dense keys take the RDNA4 WMMA4 kernel on this tree (different rounding), so
 +    // those key types stay on the dense reference path under the switch.
-+    // Q8_0 keys take the same WMMA4 kernel on RDNA4 at decode/verify width (tokens <= 8), where the
-+    // score matrix is small, so decode/verify scores them with the WMMA rounding.  Prefill does too where
-+    // it scores in parts (dense_parts below: at most 512 tokens per device, 0.5 GiB at 262144 cells);
-+    // the whole [n_kv, tokens] matrix would OOM a 2x R9700 262144-context -ub 2048 shape.
++    // Q8_0 keys take the same WMMA4 kernel on RDNA3/3.5 and RDNA4 at decode/verify width (tokens <= 8),
++    // where the score matrix is small, so decode/verify scores them with the WMMA rounding.  Prefill does
++    // too where it scores in parts (dense_parts below: at most 512 tokens per device, 0.5 GiB at 262144
++    // cells); the whole [n_kv, tokens] matrix would OOM a 2x R9700 262144-context -ub 2048 shape.
++    // 2026-12-30 I2: admitted RDNA3_5/RDNA3_0 too (halo NemoChonk GSQ tg128 d8192 +0.2 %, d32768 +0.6 %
++    // dense decode vs the filtered decode indexer).
 +    // GGML_CUDA_LIGHTNING_INDEXER4_Q8=0 (or GGML_CUDA_LIGHTNING_INDEXER4_GFX1201=0) restores the
 +    // filtered/generic path.
 +    static const bool q8_wmma = [] {
@@ -63590,7 +63635,7 @@ index fbd2055b7..1b92d2243 100644
 +        dense_parts = ggml_backend_dev_supports_op(model.dev_layer(il), probe);
 +    }
 +    const bool q8_dense = q8_wmma && keys->type == GGML_TYPE_Q8_0 &&
-+            ((tokens <= 8 && llama_hint_device_rdna4(model.dev_layer(il))) || dense_parts);
++            ((tokens <= 8 && nemochonk_dev_rdna_wmma(model.dev_layer(il))) || dense_parts);
 +    const bool indexer_topk_key_ok = keys->type != GGML_TYPE_F16 && keys->type != GGML_TYPE_F32 && !q8_dense;
 +    // The fused filtered op parallelises its sample/filter passes over token rows (8 tokens per
 +    // block, one warp per row).  At decode/verify widths (and short ubatch tails) that collapses to
@@ -63706,7 +63751,7 @@ index fbd2055b7..1b92d2243 100644
      cb(scores, "indexer_score", il);
      auto * indices = ggml_top_k(ctx0, scores, hparams.indexer_top_k);
      cb(indices, "indexer_top_k", il);
-@@ -390,8 +582,10 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
+@@ -390,8 +584,10 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
      const int64_t channels = h*(d + r*(d + v));
      GGML_ASSERT(ubatch.equal_seqs() && t*s == n_tokens);
  
@@ -63719,7 +63764,7 @@ index fbd2055b7..1b92d2243 100644
      static const bool order = [] { const char * e = getenv("LLAMA_NC_GDN_ORDER"); return e == nullptr || atoi(e) != 0; }();
      auto * z     = build_lora_mm(l.wg, x);
      auto * alpha = build_lora_mm(l.ssm_alpha, x);
-@@ -431,18 +625,14 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
+@@ -431,18 +627,14 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
  
      // the head axis (dim 1) sits inside the r steps, so the split dim is given, not read from the strides
      auto part = [&](int64_t offset, int64_t width, int64_t steps) {
@@ -63741,7 +63786,7 @@ index fbd2055b7..1b92d2243 100644
  
      // decay on the first update, read on the last one
      q = ggml_pad_ext(ctx0, q, 0, 0, 0, 0, r - 1, 0, 0, 0);
-@@ -450,6 +640,8 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
+@@ -450,6 +642,8 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
  
      // the delta-net kernel expects a square state
      value = ggml_pad(ctx0, value, d - v, 0, 0, 0);
@@ -63750,7 +63795,7 @@ index fbd2055b7..1b92d2243 100644
      auto * states = inp->mctx->get_s_l(il);
      auto * state = ggml_reshape_4d(ctx0, build_rs(inp, states, hparams.n_embd_s(), s), d, d, h, s);
      auto * out = build_recurrent_attn(inp, states,
-@@ -457,10 +649,26 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
+@@ -457,10 +651,26 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
              ggml_reshape_4d(ctx0, k,     d, h, t*r, s),
              ggml_reshape_4d(ctx0, value, d, h, t*r, s),
              ggml_reshape_4d(ctx0, g,     1, h, t*r, s),

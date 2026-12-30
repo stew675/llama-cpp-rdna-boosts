@@ -3431,3 +3431,12 @@ No end-user mechanism: the change brackets the Q8_1 activation arena's grow-and-
 | variable | default | class | what it does |
 |---|---|---|---|
 | `GGML_CUDA_Q8_1_ARENA_MIB` | `32` | **diagnostic / test hook** | Lower bound (MiB) on the initial `q8_1_cache_get()` arena size; growth still at least doubles.  `1` forces the grow-and-copy path many times in the gate-82 width probe and reproduces the pre-fix width-purity failure; unset, `0` or negative keeps the 32 MiB default.  Never needed to run the delivery. |
+
+
+## 83. The r702 RDNA3_5 verify-width row-block rule (`GGML_CUDA_MMVQ_RDNA35_VERIFY_RPB`, blocks `0003`/`0014`, r702) — default-on kill switch
+
+The RDNA3_5 mmvq weight-parameter table applies the multi-row rows-per-block decomposition at verify widths `ncols_dst 5..8` for every weight type except `Q8_0` (which keeps one row per block: its 2-warp block was flat/slightly worse).  Rows are an independent row-block decomposition: each row keeps its own dot product and reduction, so the output is bit-identical at every width (`test-logits-width-probe` PASS worst maxdiff 0 both arms; `MUL_MAT` 4132/4132; text anchors identical default vs `=0`).
+
+| variable | default | class | what it does |
+|---|---|---|---|
+| `GGML_CUDA_MMVQ_RDNA35_VERIFY_RPB` | **on** (RDNA3_5 only) | **kill-switch** | `=0` restores the pre-r702 single-row launch for the RDNA3_5 verify band (`ncols_dst 5..8`): the host rows-per-block policy helper forces 1, the verify-band `rpb_w` guard and the row-concat matcher read the same helper, and `launch_ksplit` passes template `rows_per_block=1` so the launch grid and the device kernel agree (`getenv` is host-only; the kernel body reads its template argument).  Default ON gives the multi-row rule (Glimmer `npl=8` TG 88.85/88.79 vs 65.67/65.42 t/s, NemoChonk GSQ 166.47/163.76 vs 160.25/157.64; `npl=4` flat).  RDNA4 and RDNA3_0 are untouched.  Inert on every other arch. |

@@ -15,6 +15,91 @@ index below.  That is the whole roll-over: one move, one row.
 
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
+## 261230.012 (r702) -- `archive/work/rdna4-to-rdna3/` promotion: RDNA3/RDNA3.5 QSA/indexer parity (I2), MoE plumbing (I6) and the RDNA3_5 verify-width row-block rule (I7, `GGML_CUDA_MMVQ_RDNA35_VERIFY_RPB`); folded into existing blocks `0000`+`0003`+`0007`+`0012`+`0014`+`0016`; release `v20-96585a55b-r702` prepared
+
+**Maintainer decisions / findings surfaced before the release commit (2026-12-30).**  Promoted the three validated
+`rdna4-to-rdna3` patches (I2 `2026-12-30-i2-qsa-indexer-rdna3.diff`, I6 `...-i6-moe-plumbing-rdna3.diff`, I7
+`...-i7-mmvq-rdna35-verify-rpb5-noq8.diff`); I9 had no new code and its refuted `mmvf-vb` instrument is archived,
+not promoted.  The approved kill switch `GGML_CUDA_MMVQ_RDNA35_VERIFY_RPB` (default ON; `=0` disables the RDNA3_5
+verify-width multi-row rule) is catalogued in `DIAGNOSTIC.md` §83 with the pointer in `ENVIRONMENT.md` §83.  Two
+findings recorded: (1) the I2 Qwen4 shortcut and fused-indexer family switches miss the absolute numeric limits at
+the low-confidence 8192/10 wikitext point (0.013591/94.857 % and 0.013430/94.894 %) but are no worse than their
+same-kernel ub256 controls (0.015227/94.554 % / 0.015209/94.545 %, §46 calibration, PASS under
+`--allow-control-pass`); because they are over limits they are registered as `exception` rows naming the 2026-12-30
+promotion decision and both control numbers (the r692 qsa3 precedent), not silently as `family-switch`; (2) the
+r696-recorded halo NemoChonk GSQ near-tie move (`82 chars sha=5c2362c3baa6`) did not reproduce on the folded r702
+tree — default and `GGML_CUDA_LIGHTNING_INDEXER4_Q8=0` both read `86 chars sha=03538c6bf922`, while `-lv 4` confirms
+the default takes the dense q8 decode path and `=0` the filtered path (the path is active; the near-tie simply does
+not cross on r702).
+
+**Fold (no new block/renumber/retirement/`0300` change/TODO).**  Folded with `scripts/fold-into-blocks.py
+--fix-whitespace` (last-touch, never `recut-chain.py`) on r701 (`base` `96585a55b`, old tip `4331694f2`): 10 paths
+into existing blocks `0000` (`mmid.cu`), `0003` (`mmvq-rdna-params.cuh`), `0007` (`topk-moe-body.inc`),
+`0012` (`indexer-score.cu`, `topk-moe.cu`, `nemochonk.cpp`), `0014` (`mmvq.cu`), `0016` (`mmq.cu`, `mmq.cuh`,
+`qwen4exp.cpp`).  `mmq.cu` was explicitly owned to `0016` (not its last old touch `0012`) so its new
+`mmq_rdna3_id_iq_bands` uses sit with the `mmq.cuh` definitions; closure stayed at r701's **17** (within ratchet 32),
+block syntax **73** (within 76), rung reconciliation 0 unexplained / 0 moved / 1 new env
+(`GGML_CUDA_MMVQ_RDNA35_VERIFY_RPB`), whitespace OK.  New tree `115d4012fcba75285ce564fff159e22376ce2bbf`, derived tip
+`4606b46ef` (derived via `scripts/make-release.sh --release v20-96585a55b-r702`), release `v20-96585a55b-r702`, 20
+official + `0300` = 21 default blocks, 0 optional.
+
+**Promoted changes and evidence.**
+1. **I2 Qwen4/Flash-Next QSA/indexer parity (`0012`/`0016`).**  `qwen4exp.cpp`: RDNA3/RDNA3.5 always-QSA prefill
+   default (`LLAMA_QSA_DENSE_SHORTCUT=1` restores the shortcut), auto `LLAMA_QSA_SCORE_WMMA` threshold 0 on RDNA3_0
+   (`LLAMA_QSA_SCORE_WMMA_MB=N` restores), non-view `ggml_relu` before the reshape so the relu+head_sum fusion
+   matches while the allocator still reuses the single-child buffer; `indexer-score.cu` resolves the relu view root
+   and keeps the fusion RDNA3_5-only (RDNA3_0 admission reverted, flat/slightly slower); `nemochonk.cpp` admits the
+   q8 dense decode/verify indexer on RDNA3/RDNA3_5 (`GGML_CUDA_LIGHTNING_INDEXER4_Q8=0` restores filtered).  KLD
+   family-switch: shortcut **0.013591 / 94.857 %** vs control **0.015227 / 94.554 %** (base PPL 5.8611, control
+   5.8692); fused-indexer **0.013430 / 94.894 %** vs control **0.015209 / 94.545 %** (5.8566/5.8714), both PASS under
+   `--allow-control-pass`; halo NemoChonk GSQ q8 decode indexer **0.000494 / 99.531 %** vs control **0.001977 /
+   98.124 %** (6.0382/6.0572) PASS absolute.  `LIGHTNING_INDEXER` **374/374** both boxes;
+   `gate-qsa-multiseq-purity.sh` **12/12 PASS** both boxes.  Text anchors: fingon Qwen4 default **101 chars
+   `0c2176f046ff`** (shortcut=1 `97 01bd36d716b0`, score_wmma=0 `90 705847fd24a5`); halo Qwen4 `705847fd24a5`; halo
+   NemoChonk GSQ/MXFP4 default == `GGML_CUDA_LIGHTNING_INDEXER4_Q8=0` == `03538c6bf922`; Glimmer `ffae1bf513fd`;
+   Flash-Next `7a8734a9f1a6`.  Numeric rows `r702-i2-qsa-shortcut-rdna3`, `r702-i2-qsa-fused-indexer-rdna3`
+   (`exception`), `r702-i2-q8-decode-indexer-rdna3` (`family-switch`).
+2. **I6 MoE plumbing on RDNA3_0/RDNA3_5 (`0000`/`0012`/`0016`).**  Routed-compact MMQ admits RDNA3_0
+   (`mmq_routed_compact_arch_ok` returns `RDNA3 || RDNA4`) with the IQ bands via `mmq_rdna3_id_iq_bands` (RDNA4 +
+   RDNA3_0; RDNA3_5 keeps its plain path); `mm_ids_helper_512_10` admits RDNA3_0; BF16-router 512-expert topk-moe
+   verify fold admits RDNA3_0/RDNA3_5 (existing switches `GGML_CUDA_DISABLE_MMQ_ROUTED`,
+   `GGML_CUDA_DISABLE_MMID_512`, `GGML_CUDA_ROUTER_TOPK_RDNA3_VERIFY`, `GGML_CUDA_ROUTER_TOPK`).  Exact: Qwen4 GSQ
+   ub256 prefill-logit vs `DISABLE_MMQ_ROUTED=1 DISABLE_MMID_512=1` **-0.000009 / 100.000 %** (base PPL 5.5812);
+   halo NemoChonk GSQ ub512 vs all three I6 switches off **0.000002 / 100.000 %** (base 4.4292); `MUL_MAT_ID`
+   **1805/1805** both boxes; text anchors identical (halo NemoChonk GSQ verifyoff/topkoff/i6mmqoff all
+   `03538c6bf922`).  Numeric row `r702-i6-moe-plumbing-rdna3` (`exact`).
+3. **I7 RDNA3_5 verify-width multi-row row-block rule (`0003`/`0014`).**  `mmvq-rdna-params.cuh` applies the
+   multi-row rule at `ncols_dst 5..8` for every RDNA3_5 type except `Q8_0`; `mmvq.cu` wires the host-only kill switch
+   `GGML_CUDA_MMVQ_RDNA35_VERIFY_RPB` (default ON; `=0` restores the single-row launch) through
+   `calc_rows_per_block_weight_host`, the verify-band `rpb_w` guard, the row-concat matcher and the `launch_ksplit`
+   template `rows_per_block=1` agreement; RDNA4/RDNA3_0 untouched.  Width probe Glimmer `P=4096 ub=512 KV=q8_0 RS=0`
+   **PASS worst maxdiff 0** with identical W=1..8 arm hashes in both arms; halo `MUL_MAT` **4132/4132**; halo text
+   anchors identical default vs `=0` (Qwen4 `705847fd24a5`, NemoChonk GSQ/MXFP4 `03538c6bf922`, Glimmer
+   `ffae1bf513fd`, Flash-Next `7a8734a9f1a6`); fingon Qwen4 default == `=0` `0c2176f046ff`; halo `llama-batched-bench
+   -npl 1,4,8` npl=8 TG default vs `=0`: Glimmer **88.85/88.79 vs 65.67/65.42 t/s** (~+35 %), NemoChonk GSQ
+   **166.47/163.76 vs 160.25/157.64**, npl 1/4 flat; MTP four-axis Qwen4 halo acceptance R **0.48445** / P
+   **0.46622** / C **0.58223** / K **0.65070**, draft faster than plain on all four.  Numeric row
+   `r702-i7-mmvq-rdna35-verify-rpb` (`exact`); `DIAGNOSTIC.md`/`ENVIRONMENT.md` §83.
+4. **I9 closed with no new code.**  Campaign record archived; refuted `2026-12-30-i9-mmvf-vb-gfx11.diff` stays in
+   `archive/work/rdna4-to-rdna3/patches/` and is not promoted.
+
+**Validation (tree `115d4012fcba75285ce564fff159e22376ce2bbf`, derived tip `4606b46ef`).**  Whole-set clean
+`~/bin/build-llama-rocm` (`CLEAN=1`) rc 0 on both `fingon` (gfx1100) and `halo` (gfx1151);
+`scripts/validate-set.sh` PASS (strict 21/21 fresh-tarball apply, tree match, closure 17 within ratchet 32, block
+syntax 73 within 76, rung 0 unexplained / 0 moved / 1 new env, whitespace OK, hub churn code-only, credit 67
+handles / 270 rows / 0 debt, numeric register 106 rows); `check-credit.sh --strict` PASS; `check-gen-docs.sh` OK;
+`check-numeric-policy.py` PASS (106 rows); `check-shlib-symbols.sh` 16/16 both boxes; `check-gpu-faults.sh` clean
+both boxes; op matrices both boxes `LIGHTNING_INDEXER` 374/374, `MUL_MAT_ID` 1805/1805, `MUL_MAT` 4132/4132;
+`gate-qsa-multiseq-purity.sh` 12/12 both boxes; KLD points, width probe, batched-bench, MTP four-axis and text
+anchors as above.  `check-offline-tests.sh` not owed (no `common/arg.cpp` option or upstream runtime-policy change).
+Gate evidence recorded with `scripts/gate-evidence.sh`; raw evidence in
+`archive/work/rdna4-to-rdna3/results/r702-*`.
+
+**Records.**  `archive/work/rdna4-to-rdna3/` (moved whole, no stub, `RESOLUTION.md` + `results/r702-promotion.md`);
+`patches/README.md` 261230.012; `INVARIANTS.md` r702; `GREEDY-PURITY.md` §153; `DIAGNOSTIC.md` / `ENVIRONMENT.md`
+§83; `scripts/numeric-defaults.tsv` rows `r702-*`; `MANIFESTS.md` current-delivery header + r702 per-block row;
+`wip/CAMPAIGNS.md` archived row; `release.json`.  `wip/rdna3-residuals/` left in place (the next campaign's job).
+
 ## 261230.011 (r701) -- `archive/work/fa-longkv-prefill/` promotion: RDNA4 FA long-KV prefill (native q8_0 head>256 read + head-512/GQA-8 PP kernel), exact WP4/WP5/WP6 decode, dense Q4_0 VDR-4 family switch at P1; folded into existing blocks `0003`+`0004`+`0006`+`0007`+`0012`+`0014`+`0016`; release `v20-96585a55b-r701` prepared
 
 **Decisions confirmed by the maintainer before the fold (2026-12-30).**  VDR4 promoted at the calibrated P1

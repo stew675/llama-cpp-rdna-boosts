@@ -2044,3 +2044,8 @@ The RDNA4 layout-preserving Q4_K/Q5_K/Q6_K prefill added in `v20-96585a55b-r695`
 ## 82. (pointer) Q8_1 arena grow-and-copy ordering — a diagnostic test hook, not an end-user variable
 
 `GGML_CUDA_Q8_1_ARENA_MIB` (default 32; diagnostic only) added in `v20-96585a55b-r700` (contributor PR #688, block `0014`) is catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §82.  No end-user option, tuning value or CLI flag was added.
+
+
+## 83. (pointer) RDNA3_5 verify-width row-block rule — a kill switch, not an end-user variable
+
+`GGML_CUDA_MMVQ_RDNA35_VERIFY_RPB` (default ON; `=0` disables the RDNA3_5 verify-width `ncols_dst 5..8` multi-row rows-per-block rule, restoring one row per block) added in `v20-96585a55b-r702` (blocks `0003`/`0014`) is catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §83.  No end-user option, tuning value or CLI flag was added.  Numeric register row `r702-i7-mmvq-rdna35-verify-rpb` (`exact`).

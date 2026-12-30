@@ -1,0 +1,55 @@
+==> qwen4exp hyper-connection fusion-equivalence gate
+    cli=/home/stew675/llama.cpp/build-rocm/bin/llama-cli
+    model=/llm/models/Qwen3.8/Flash-Next/GSQ-IQ3_XXS/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+    blk.0.hc_attn_down.weight          BF16
+    blk.0.hc_attn_inject.weight        BF16
+    blk.0.hc_attn_norm.weight          F32
+    blk.0.hc_attn_up.weight            BF16
+    mixer: bf16
+    class: FUSED mixer (BF16 hc_attn_down)
+    lowrank: 320
+    ctx=8192 ngen=96 extra='-ngl 99 -fa on -ncmoe 48 -ot per_layer_token_embd.*=CPU --load-mode dio --lazy-mode on'
+    ROCBLAS_USE_HIPBLASLT=0 MOE_EXPERT_HEATMAP=load
+    LLAMA_HC_BLK16=0 LLAMA_HC_RES16=0 GGML_CUDA_MMB_DOWN16=0
+    prompt sha256=18147e48a7f465d67520a7852f1966b4a988f57b5db93f937109d8f9917f19f0  (extractor: scripts/extract-generated.py)
+    logs: /tmp/tmp.Id1B83owQJ
+
+    mixer: fused (the model builds GGML_OP_HC_MIX in the decode band)
+    split state: local (dsv4_hc_post auto=OFF)
+    numeric-arm anchors: none
+
+arm            rc        chars            sha  verdict
+chain_chain    0           114   4c3e25f4ca2b  reference (true chain)
+mix_op         0           114   4c3e25f4ca2b  ok (numeric arm coincides with the chain on this class/state)
+comb_op        0           114   4c3e25f4ca2b  ok
+both_ops       0           114   4c3e25f4ca2b  ok (== mix_op: the combine op is exact with the fused mixer on)
+cuda_fuse_off  0           114   4c3e25f4ca2b  ok
+dsv4_pre_op    0           114   4c3e25f4ca2b  ok
+dsv4_post_op   0           114   4c3e25f4ca2b  ok
+all_ops        0           114   4c3e25f4ca2b  ok (numeric arm coincides with the chain on this class/state)
+ops_no_post    0           114   4c3e25f4ca2b  ok (numeric arm coincides with the chain on this class/state)
+defaults       0           114   4c3e25f4ca2b  ok (== ops_no_post: dsv4_hc_post auto=OFF)
+
+up kernel census (mixer bf16, lowrank 320):
+census         0             -  ok  [bf16-band320]
+census_off     0             -  ok  []
+
+launch pipelining census (device gfx1100, mixer bf16, lowrank 320):
+pipe           0             -  reported (no 'hc up:' line: this class builds no GGML_OP_HC_MIX to census)
+FAIL: GGML_CUDA_HC_MIX_PIPE=0 reads pipe=- - - - - - -- the switch does not stand the decision down
+  pipe off text: 114 chars 4c3e25f4ca2b == the shipping default
+
+  shexp fold off text: 114 chars 4c3e25f4ca2b == the shipping default
+  shexp fold census: reported (no 'hc_shexp_fold' line: this class has no shared-expert gate feeding a fused combine)
+
+long-prompt hc_gate_mix census (device gfx1100, blk.0 hc_attn_up=BF16):
+  mode=0 (off): silent
+  mode=1 (default): silent (BF16 hc_*_up is opt-in via mode=2)
+  mode=2 (opt-in): ok [0.33.605.802 I hc_gate_mix: dev=0 mode=2 calls=95 (bf16_xn=0, bf16_stream=0, f32_xn_2d=95, f32_xn_3d=0, i8_exact=0) wtype=(iq4_nl=0, q8_0=0, bf16=95)]
+
+DSV4_HC_POST -> RMS_NORM -> MUL fusion census:
+  on: ok [279 fused=1 line(s)]
+  off (GGML_CUDA_HC_POST_RMS=0): silent
+
+PASS: no GPU fault in the kernel journal (since 2026-12-30 08:24:17) or the arm logs
+FAIL: 1 arm(s) failed their grading -- a hard arm moved, a numeric arm left its anchor, or the shipping default matched neither explicit state (see /tmp/tmp.Id1B83owQJ)

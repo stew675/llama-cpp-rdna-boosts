@@ -1,4 +1,4 @@
-From 54bca74e8c644baf097d419054dd2a62674da9b0 Mon Sep 17 00:00:00 2001
+From e2945792ce9c1630bd0c0c6aafadde38eeefc1e0 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:43 -0600
 Subject: [PATCH 00/20] rdna-boosts: block 0000: foundational iface: op/subtype
@@ -154,7 +154,7 @@ r680 (contributor PR #679, register @briansp2020): the sparse tile FA kernel tak
  ggml/src/ggml-cuda/inkling2.cu                |    2 +
  ggml/src/ggml-cuda/mm.cuh                     |   15 +
  ggml/src/ggml-cuda/mmb.cu                     |   12 +
- ggml/src/ggml-cuda/mmid.cu                    |  358 +-
+ ggml/src/ggml-cuda/mmid.cu                    |  359 +-
  ggml/src/ggml-cuda/mmid.cuh                   |    1 +
  ggml/src/ggml-cuda/mmq-config.cuh             |    1 +
  ggml/src/ggml-cuda/mmq-few.cu                 |    6 +-
@@ -267,7 +267,7 @@ r680 (contributor PR #679, register @briansp2020): the sparse tile FA kernel tak
  tools/server/server-slot-sched.cpp            |  239 +-
  tools/server/server-slot-sched.h              |    8 +
  .../tests/unit/test_kv_keep_only_active.py    |   21 +
- 179 files changed, 25379 insertions(+), 6865 deletions(-)
+ 179 files changed, 25380 insertions(+), 6865 deletions(-)
  create mode 100644 ggml/include/ggml-ext.h
  create mode 100644 ggml/include/ggml-hc.h
  create mode 100644 ggml/include/ggml-meta.h
@@ -21142,7 +21142,7 @@ index 000000000..51fc6d8cb
 +typedef short mmb_bf16_frag_t __attribute__((ext_vector_type(16)));
 +typedef short mmb_f16_frag_t  __attribute__((ext_vector_type(16)));
 diff --git a/ggml/src/ggml-cuda/mmid.cu b/ggml/src/ggml-cuda/mmid.cu
-index 78000c41d..30ee63665 100644
+index 78000c41d..198a6cc37 100644
 --- a/ggml/src/ggml-cuda/mmid.cu
 +++ b/ggml/src/ggml-cuda/mmid.cu
 @@ -72,36 +72,86 @@ static __device__ __forceinline__ void dump_store(
@@ -21291,7 +21291,7 @@ index 78000c41d..30ee63665 100644
 -    if (expert < 0) {
 -        return;
 +// Replace the `n_experts` one-warp expert blocks of the helper with ONE 1024-thread block for the
-+// 512-experts / 10-used shape (RDNA3_5 source of record + RDNA4): one bucket-sort pass over
++// 512-experts / 10-used shape (RDNA3_5 source of record + RDNA3_0 port + RDNA4): one bucket-sort pass over
 +// n_tokens*n_expert_used slots with per-expert counters in shared memory, then the same tile_spec writer.
 +// Measured gfx1201: prefill +4.5 % pp16384 / +5.2 % pp2048, decode unaffected (the helper feeds the mmq
 +// prefill path only), same-seed text byte-identical.  Kill switch: GGML_CUDA_DISABLE_MMID_512.
@@ -21444,7 +21444,7 @@ index 78000c41d..30ee63665 100644
      const dim3 num_blocks(n_experts + 1 + nblocks_zero, 1, 1);
      const dim3 block_size(warp_size, 1, 1);
      const size_t ne_shared_pad = n_expert_used_template == 0 ? std::max(n_expert_used_var, warp_size) : n_unroll*warp_size;
-@@ -303,87 +467,117 @@ static void launch_mm_ids_helper(
+@@ -303,87 +467,118 @@ static void launch_mm_ids_helper(
      const size_t nbytes_shared = nbytes_store_core + ne_shared_pad * sizeof(mm_ids_helper_store);
      const size_t ne_store = nbytes_shared / sizeof(mm_ids_helper_store);
      const bool tiles_by_col = ggml_cuda_mm_ids_tiles_by_col(n_experts, int64_t(n_tokens)*n_expert_used_var, tile_width);
@@ -21470,11 +21470,12 @@ index 78000c41d..30ee63665 100644
 +        void * __restrict__ dst2, const int nrows2, const int64_t stride_channel_dst2, const int64_t stride_col_dst2,
 +        const ggml_type type_dst, const ggml_type type_dst2) {
 +    // The 512-expert / 10-used fast path (block 00): one 1024-thread block instead of 512 one-warp expert
-+    // blocks.  RDNA3_5 (source of record) + RDNA4 only -- the shape is a qwen4exp host-expert model's.
++    // blocks.  RDNA3 (RDNA3_5 source of record + RDNA3_0 port) + RDNA4 -- the shape is a qwen4exp
++    // host-expert model's.
 +    {
 +        const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
 +        static const bool mmid_512_disabled = getenv("GGML_CUDA_DISABLE_MMID_512") != nullptr;
-+        if (!mmid_512_disabled && (GGML_CUDA_CC_IS_RDNA3_5(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) &&
++        if (!mmid_512_disabled && (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) &&
 +                n_experts == 512 && n_expert_used == 10) {
 +            const bool tiles_by_col = ggml_cuda_mm_ids_tiles_by_col(n_experts, int64_t(n_tokens)*n_expert_used, tile_width);
 +            mm_ids_helper_512_10<<<1, 1024, 0, stream>>>(

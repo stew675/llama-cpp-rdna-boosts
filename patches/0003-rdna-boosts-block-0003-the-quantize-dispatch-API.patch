@@ -1,4 +1,4 @@
-From 70a9d766adf0feb53e9cabc56952c13452eb576e Mon Sep 17 00:00:00 2001
+From 9473e9b404993520111fda163aa5c90fcb542f2b Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:45 -0600
 Subject: [PATCH 03/20] rdna-boosts: block 0003: the quantize/dispatch API:
@@ -114,7 +114,7 @@ r625 (contributor PR #630, @briansp2020, register in CONTRIBUTORS.md): gfx1100 (
  ggml/src/ggml-cuda/mmq-vec-dot.cuh            | 100 ++-
  ggml/src/ggml-cuda/mmvf.cu                    | 598 +++++++++++++++-
  ggml/src/ggml-cuda/mmvf.cuh                   |  28 +-
- ggml/src/ggml-cuda/mmvq-rdna-params.cuh       | 169 +++++
+ ggml/src/ggml-cuda/mmvq-rdna-params.cuh       | 176 +++++
  ggml/src/ggml-cuda/mmvq-rdna.cuh              | 158 +++++
  ggml/src/ggml-cuda/mmvq-vecdot.cuh            | 111 +++
  ggml/src/ggml-cuda/mmvq-wmma.cu               | 395 +++++++++++
@@ -140,7 +140,7 @@ r625 (contributor PR #630, @briansp2020, register in CONTRIBUTORS.md): gfx1100 (
  tests/test-backend-ops/gemm.cpp               |   5 +
  tests/test-fp8.cpp                            |   5 +-
  tools/server/server-common.h                  |   5 +
- 61 files changed, 3769 insertions(+), 178 deletions(-)
+ 61 files changed, 3776 insertions(+), 178 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/fusion-predicates.cuh
  create mode 100644 ggml/src/ggml-cuda/mmvq-rdna-params.cuh
  create mode 100644 ggml/src/ggml-cuda/mmvq-rdna.cuh
@@ -3353,10 +3353,10 @@ index e6da480be..ac035066b 100644
  void ggml_cuda_op_mul_mat_vec_f(
 diff --git a/ggml/src/ggml-cuda/mmvq-rdna-params.cuh b/ggml/src/ggml-cuda/mmvq-rdna-params.cuh
 new file mode 100644
-index 000000000..300c08ec6
+index 000000000..05c6073d9
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/mmvq-rdna-params.cuh
-@@ -0,0 +1,169 @@
+@@ -0,0 +1,176 @@
 +#pragma once
 +
 +#include "common.cuh"
@@ -3488,7 +3488,14 @@ index 000000000..300c08ec6
 +            (type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ2_S)) {
 +        return 2;
 +    }
-+    if (table_id == MMVQ_PARAMETERS_RDNA4 && ncols_dst >= 2 && ncols_dst <= MMVQ_MAX_BATCH_SIZE) {
++    // RDNA3_5: the verify-width multi-row row-block decomposition was only the RDNA4 rule.  A
++    // gfx1151 batched-decode sweep (npl 1/4/8, Qwen4 GSQ / NemoChonk GSQ/MXFP4 / Glimmer, q8_0 KV)
++    // showed ncols_dst 2..4 flat and ncols_dst 5..8 a large win on dense k-quants (Glimmer Q4_K
++    // npl8 +35 % TG, NemoChonk GSQ +4.2 %), so RDNA3_5 takes the rule for ncols 5..8 except Q8_0
++    // (whose 2-warp block was flat/slightly worse).  Rows are an independent row-block
++    // decomposition, so each row keeps its own unchanged dot product (bit-identical).
++    // Kill switch (host, mmvq.cu): GGML_CUDA_MMVQ_RDNA35_VERIFY_RPB=0 restores one row per block.
++    if ((table_id == MMVQ_PARAMETERS_RDNA4 || (table_id == MMVQ_PARAMETERS_RDNA3_5 && ncols_dst >= 5 && type != GGML_TYPE_Q8_0)) && ncols_dst >= 2 && ncols_dst <= MMVQ_MAX_BATCH_SIZE) {
 +        // Multi-row blocks only pay off for one-wave blocks: the 8-wave Q8_0 short-K block
 +        // (calc_nwarps_weight) was measured slower at every row count (K = 2880, 8 tokens:
 +        // +21..41 %, issue #71). Two rows beat one from 4 tokens on (gfx1201, K 640 / 2560 / 2880, 512..10240
