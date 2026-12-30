@@ -15,6 +15,43 @@ index below.  That is the whole roll-over: one move, one row.
 
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
+## 261230.007 (r699) -- release actions: `v20-96585a55b-r699` tagged/pushed, personal fork `rdna-boosts` refreshed and pushed, GitHub Release published; container image publish/verify owed
+
+**Release state.**  Promotion commit `2d14851302c77babaf18e465e0219a448f4ec12d` on `main` (pushed to
+`https://github.com/stew675/llama-cpp-rdna-boosts.git` fast-forward `dc5dfdfd..2d148513`), tagged annotated
+**`v20-96585a55b-r699`** (tag object `49db43ab83c2ae81603ec5a6f5d2c7c608cee5c6`) and pushed; this post-release
+record commit follows it on `main`.  `release.json` = `v20-96585a55b-r699` (base `96585a55b`, base_tree
+`df62369cce6e7bd3ca402a48988487746f25455c`, tree `cdcbf074a23b512195f097a2cd8611a6aee6c538`, derived tip
+`23e5d2065`, 20 official + `0300` = 21 default blocks, 0 optional).
+
+**PR merge / credit.**  PR #692 merged into `main` (`d46b21ba`) for the formal merged-PR acknowledgement; the
+submission directory moved whole to `archive/work/pr-692-park-views-r695/` with `RESOLUTION.md`;
+`CONTRIBUTORS.md` carries the `register` row for `@briansp2020`; `wip/CAMPAIGNS.md` carries the archived note;
+no stub left in `wip/`.
+
+**Personal fork.**  `scripts/fork-refresh.sh --repo ~/llama.cpp --push --yes` (HTTPS origin allowed explicitly:
+`ALLOW_REMOTE=https://github.com/stew675/llama.cpp.git`): strict 21/21 apply at `96585a55b`; applied tree
+`cdcbf074a23b512195f097a2cd8611a6aee6c538` == `release.json.tree`; applied tip `23e5d2065` ==
+`release.json.tip`; force-with-lease push `rdna-boosts` `6bf43c317 -> 23e5d2065` to the personal fork only;
+confirmed by `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` =
+`23e5d2065b006e24ebfa31e72b0ad42ce27a5773`.
+
+**GitHub Actions / Release.**  `Release patch set` run 52776065200 success (GitHub Release published at
+https://github.com/stew675/llama-cpp-rdna-boosts/releases/tag/v20-96585a55b-r699 with `patches.tar.gz`,
+`rdna-boosts-all.patch`, `release.json`, `SHA256SUMS`); `Validate delivery set` runs 52776065227 (tag
+`v20-96585a55b-r699`) and 52776059364 (`main` `2d148513`) both success.
+
+**Containers (owed).**  `scripts/build-containers.sh --verify-only` immediately after the tag reads
+`3 missing, 0 stale, 0 module-coverage, 0 unverifiable, 3/6 present`: the immutable `r699` tags
+(`full-rocm-10.2-v20-96585a55b-r699`, `rocm-10.2-v20-96585a55b-r699`) and module coverage are missing while
+the moving tags currently resolve the previous release's worker build.  The off-host worker watcher on
+`radiance` polls for the new tag and runs the tag's own `scripts/build-containers.sh --push --prune`; re-run
+`--verify-only` once it reports pushed.  No container image build ran on the primary box.
+
+**Residuals.**  Cross-arch gfx1100 (`fingon`) and gfx1151 (`halo`) builds/coherence were not run (hosts
+unavailable per this session); the change is host-side Meta-buffer container bookkeeping plus a CPU-only test,
+with no architecture-specific code.
+
 ## 261230.006 (r699) -- PR #692 integrated: Meta scratch views do NOT rotate the compute containers; folded into blocks `0019` + `0016`; release `v20-96585a55b-r699` prepared
 
 **Integration only (no new block, no renumber, no new env/option/define/TODO).**  Fetched PR #692
