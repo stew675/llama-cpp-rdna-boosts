@@ -7,6 +7,8 @@ activation scales to per-32, restored the Glimmer norm-pair fusion for Q4KW cons
 decode-width numeric gates below.  Still a **campaign only** — nothing here is in `patches/`, no delivery block
 is proposed, and no `TODO` handle is taken.  The Q4KW arm stays **opt-in and default OFF**
 (`GGML_CUDA_Q4KW=1`) until the remaining items land and the maintainer makes a promotion decision.
+Current disposition (maintainer, 2026-12-29): keep the arm opt-in default OFF so consumers can choose the
+prefill-focused arm (Q4KW) versus stock decode; promotion is not requested while the T=1 decode loss stands.
 
 Current snapshot: [`patches/2026-12-29-q4kw-r693-breadth-decode.patch`](patches/2026-12-29-q4kw-r693-breadth-decode.patch)
 (sha256 `eb23ecfd75130d55619681a3bd948d0b7330d6f30090fe8642fb72d5f531d776`, against `~/llama.cpp`
@@ -107,6 +109,10 @@ extra is the 4 MiB activation-cache buffer plus pool scratch (Glimmer f16 prefil
    Q4KW mat throughput + per-32 scale math and half the standalone `k_quant_f32_to_q8_g256` launch per unique
    activation (2.7 ms / 9 tokens on Glimmer).  Fusing the activation quant into the norm producer or removing
    the remaining scale overhead would close it; per-64 scales are not an acceptable trade (see above).
+   Alternative studied 2026-12-29: a **layout-preserving prefill kernel** that reads the original
+   `block_q4_K` layout and dequantizes into WMMA fragments on the fly (no in-place repack), leaving decode
+   entirely stock; this trades rewrite effort for an exact/stock decode path and would drop the repack,
+   per-graph cache and Q4KW decode machinery if it retains the prefill win.
 2. **Quant breadth:** Q5_K / Q6_K / Q8_0 / IQ4_NL / Q4_0 variants (each needs its own repack layout/kernels;
    Q5_K/Q6_K blocks are larger than `block_q4_K`, so their in-place size invariant does not transfer).
 3. **Architecture breadth:** gfx11 (RDNA3/RDNA3_5) WMMA variants; all kernels here are under `RDNA4` and the
