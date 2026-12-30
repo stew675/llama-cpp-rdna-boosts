@@ -3393,3 +3393,9 @@ switches off at the same point, base PPL 3.6965, 0.000000 / 100.000 %).  Evidenc
 kill-switch and the `-lv 4` `moe_cache_bimodal_enter` / `transport: --bimodal active -> STAGE` /
 `moe_cache_rearm: bimodal prefill OFF` lines are the mechanism censuses.  The prefill/staging user disables it
 respects are the existing `GGML_SCHED_STAGE`, `GGML_SCHED_PIPELINE` and `GGML_SCHED_STAGE_SELECT` switches.
+
+## 80. The r694 short-prompt-first whole-ubatch admission (block `0016` feature, line ownership `0019` by last-touch, r694, contributor PR #687) — default-on kill switch
+
+| variable | default | class | what it does |
+|---|---|---|---|
+| `LLAMA_SERVER_PREFILL_SHORT_FIRST` | **on** | **kill-switch** | `0` restores the pre-r694 max-min fair share when a recurrent / hybrid model has more prompts waiting than the step has whole ubatches (`budget / n_ubatch`; two prompts are enough at `-b == -ub`).  Unset or non-zero gives the whole ubatches to the prompts with the fewest tokens left (SRPT), promoting a prompt that got nothing for **4** steps in a row so a long prompt under a short-prompt stream still progresses.  The branch is inert for non-recurrent models, when there is room for every prompt, when fewer than one whole ubatch of budget is free (e.g. `-b == -ub` with a decoding slot), and when a request is paused (`SLOT_STATE_PREEMPTED`); those keep the fair share.  It is host-side scheduling only (no kernel or arithmetic change): the solo text is unchanged, overlapped short text == solo text, and the kill switch reproduces pre-r694 TTFT and text.  The startup `prefill admission:` line states `short_first = on/off`; gate `scripts/gate-prefill-short-first.sh` (gate **94**) pins the TTFT win, text purity, non-starvation, census and `--self-test`. |

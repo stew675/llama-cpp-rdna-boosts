@@ -4658,3 +4658,32 @@ All eight arms and the PR's original numbers are in `benchmarks/2026-12-29-pr685
 **Record.**  `DIAGNOSTIC.md` / `ENVIRONMENT.md` §78; `INVARIANTS.md` r689; `patches/README.md` 261229.006;
 `tests/test-batch-alloc.cpp` `seqs_equal_predicate`; `benchmarks/2026-12-29-pr685-drafts-one-pass.md`;
 `archive/work/pr-685-drafts-one-pass-r684/RESOLUTION.md`; `WORKLOG.md` 261229.006.
+
+## 146 (r694, contributor PR #687, block `0019`/feature `0016`, release `v20-96585a55b-r694`) -- short-prompt-first whole-ubatch ordering on a recurrent / hybrid server is text-identical to solo; scheduling, not arithmetic
+
+**Claim.**  When a recurrent / hybrid model has more prompts waiting than a step has whole ubatches
+(`budget / n_ubatch`; two prompts at `-b == -ub`), `share_prompt_ubatches()` gives the whole ubatches to the
+prompts with the fewest tokens left (SRPT) and promotes any prompt that got nothing for 4 steps in a row; it
+returns to the max-min fair share for non-recurrent models, room-for-every-prompt, less-than-one-whole-ubatch
+and paused (`SLOT_STATE_PREEMPTED`) steps.  `LLAMA_SERVER_PREFILL_SHORT_FIRST=0` restores the pre-r694 policy.
+Host-side scheduling only: no kernel, arithmetic expression or layout change.
+
+**Rule.**  A recurrent/hybrid prompt keeps whole-ubatch boundaries (issue #538), so moving WHICH prompt gets the
+whole ubatch in a step does not change that prompt's ubatch sequence or its greedy text: the solo request is the
+text oracle, the overlapped request must reproduce it, and the kill switch must reproduce pre-r694 TTFT and text.
+Do not extend the branch to a step that carries a decoding slot or less than one whole ubatch of budget (the
+existing whole-ubatch fallback owns that trade), and keep the per-slot wait promotion (4 steps) so SRPT cannot
+starve a long prompt under a continuous short-prompt stream.  Replaying an inactive slot's wait counter into a
+new request is a defect (reset it); a paused request keeps the fair share.
+
+**Numbers (gfx1201, ROCm 10.2, Qwen3.5-4B Q8_0 hybrid, 1 GPU, `-np 2 -c 65536 -b/-ub 2048 -kvu -ctk/ctv q8_0`,
+greedy seed 42).**  600-token prompt on slot 1 arriving 250 ms into a 16K cold prompt on slot 0: short TTFT
+**1.725 s -> 0.529 s (3.26x)**; kill switch reproduces stock (1.732 s, same text); short greedy text byte-identical
+solo vs overlapped vs both arms (`2f3f7e44660a`); long first tokens identical (`e5a82702ea26`); under a continuous
+1.5K-prompt stream the 16K prompt finishes 3.12 s vs 1.94 s solo (1.61x) with one hash (`e5a82702ea26`).  The
+PR's NemoChonk-Nano table (2x R9700 `-sm tensor`, 1.6K follow-up behind 100K 19.2 -> 0.9 s at `-b 2048`, flat at
+`-b 4096`) was not re-run here.
+
+**Record.**  `DIAGNOSTIC.md` / `ENVIRONMENT.md` §80; `INVARIANTS.md` r694; `patches/README.md` 261229.025;
+`scripts/gate-prefill-short-first.sh` (gate 94); `benchmarks/2026-12-29-pr687-prompt-order.md`;
+`archive/work/pr-687-prompt-order-r692/RESOLUTION.md`; `WORKLOG.md` 261229.025.

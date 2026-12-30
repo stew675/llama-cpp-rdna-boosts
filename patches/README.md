@@ -53,6 +53,40 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261229.025 amendment (r694, contributor PR #687, register @briansp2020): short prompts first when several prompts wait on a recurrent / hybrid model (`0019` by last-touch; feature layer `0016`)
+
+**What it carries.**  `tools/server/server-context.cpp`: `share_prompt_ubatches()` called from
+`share_prompt_budget()` when a recurrent / hybrid model (`model_recurrent`) has more prompts waiting than the
+step has whole ubatches (`budget / n_ubatch`; two prompts are enough at `-b == -ub`).  It gives the whole
+ubatches to the prompts with the fewest tokens left (SRPT, subtracting a STARTED prompt's cache-prompt common
+prefix) and promotes a prompt that got nothing for **4** steps in a row (`k_wait_limit = 4`) so a long prompt
+under a short-prompt stream still progresses; inactive slots' skipped counters reset.  It returns false (the
+existing max-min fair share runs) for non-recurrent models, when there is room for every prompt, when fewer than
+one whole ubatch of budget is free, and when any active request is paused (`SLOT_STATE_PREEMPTED`).
+`LLAMA_SERVER_PREFILL_SHORT_FIRST=0` restores the pre-r694 policy (default ON, kill switch).  The startup
+`prefill admission:` census now carries `short_first = on|off`.  Host-side scheduling only: no kernel or
+arithmetic change.
+
+**Placement.**  Folded with `scripts/fold-into-blocks.py` onto the r693 chain (`base` `96585a55b`, old tip
+`2596623e1`, new tree `00593a14e7c250b55e5d43f3732f18f10d619186`): `tools/server/server-context.cpp` -> block
+`0019` by last-touch ownership (the feature is the server prompt-admission layer `0016`; `server-context.cpp`
+was last touched by old block `0019`, the same placement rule as r693's bimodal context lines); every untouched
+rung preserved, no block added/renumbered/retired; submission archived at `archive/work/pr-687-prompt-order-r692/`.
+
+**Assessment / evidence.**  The author's first upload had a 16-step limit in the patch while the README/logs
+measured 4; follow-up commit `4becefb8` corrected the patch to 4 and updated the tree hashes (verified:
+r693 + corrected patch -> `dafba2b961cec8310e3bda389ce7cb266bf74554`).  On gfx1201 Qwen3.5-4B Q8_0 (hybrid,
+1 GPU, `-np 2 -c 65536 -b 2048 -ub 2048 -kvu -ctk/ctv q8_0`) `gate-prefill-short-first.sh` (gate **94**) reads
+short TTFT **1.73 -> 0.53 s (3.26x)** with short text solo == overlapped == across arms (`2f3f7e44660a`), long
+text identical (`e5a82702ea26`), and under a continuous 1.5K-prompt stream the 16K long prompt finishes 3.12 vs
+1.94 s solo with one text; `--self-test` rejects the pre-r694 policy.  The PR's NemoChonk numbers were not
+re-run on this box.  Full server-gate ladder, coherence, prefill-logit, MTP Protocol A and batched-bench results
+are in `WORKLOG.md` 261229.025 / `benchmarks/2026-12-29-pr687-prompt-order.md`.
+
+**Records.**  `DIAGNOSTIC.md` / `ENVIRONMENT.md` §80; `INVARIANTS.md` r694; `GREEDY-PURITY.md` §146;
+`CONTRIBUTORS.md` PR #687; `scripts/gate-prefill-short-first.sh` (gate 94); `benchmarks/2026-12-29-pr687-prompt-order.md`;
+`archive/work/pr-687-prompt-order-r692/RESOLUTION.md`; `WORKLOG.md` 261229.025.
+
 ### 261229.023 amendment (r693, `wip/bimodal-slab` promotion): `--bimodal on|off` complete-layer prefill arena (`0012` + `0016` + `0019`)
 
 **What it carries.**  An opt-in (`--bimodal on`, env `LLAMA_ARG_BIMODAL`; default off) complete-layer prefill

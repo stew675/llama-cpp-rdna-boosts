@@ -15,6 +15,95 @@ index below.  That is the whole roll-over: one move, one row.
 
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
+## 261229.025 (r694) -- PR #687 integrated (server prompt admission): short prompts first when several prompts wait on a recurrent / hybrid model; release `v20-96585a55b-r694` prepared
+
+**Assessment (contributor PR #687, `@briansp2020`, base r692; applied on r693).**  One patch (+55 lines,
+`tools/server/server-context.cpp`): `share_prompt_ubatches()` runs inside `share_prompt_budget()` when a
+recurrent / hybrid model has more prompts waiting than the step has whole ubatches (`budget / n_ubatch`; two
+prompts at `-b == -ub`).  It gives the whole ubatches to the prompts with the fewest tokens left (SRPT), and
+promotes any prompt that got nothing for **4** steps in a row so a long prompt under a short-prompt stream still
+progresses; non-recurrent models, room-for-every-prompt, less-than-one-whole-ubatch and paused
+(`SLOT_STATE_PREEMPTED`) steps keep the max-min fair share.  `LLAMA_SERVER_PREFILL_SHORT_FIRST=0` restores the
+old policy.  Host-side scheduling only: no kernel, arithmetic expression or layout change.  **The first upload
+had a 16-step limit in the patch body/commit message while its README and logs measured 4** (60K under stream
+50.5 s at 4 vs 146 s at 16); the author pushed follow-up commit `4becefb8` correcting the attached patch to 4 and
+updating the tree hashes.  The corrected patch applies to r693 and produces the recorded tree
+`dafba2b961cec8310e3bda389ce7cb266bf74554` exactly.
+
+**Claims reproduce on gfx1201.**  The PR's NemoChonk table was not re-run here; the mechanism and text purity
+reproduce on Qwen3.5-4B Q8_0 (hybrid/recurrent, 1 GPU, `-np 2 -c 65536 -b 2048 -ub 2048 -kvu -ctk/ctv q8_0`): a
+600-token prompt on slot 1 arriving 250 ms into a 16K cold prompt on slot 0 reads short TTFT **1.725 s -> 0.529 s
+(3.26x)**, the kill switch reproduces stock (`1.732 s`, same text), the short greedy text is byte-identical solo
+vs overlapped and across arms (`2f3f7e44660a`), the long first tokens agree (`e5a82702ea26`), and under a
+continuous 1.5K-prompt stream the 16K prompt still finishes at 3.12 s vs 1.94 s solo (1.61x) with the same text
+(`e5a82702ea26`).  `scripts/gate-prefill-short-first.sh --self-test` rejects the pre-r694 policy.
+
+**Findings / adaptations:** (1) kept the measured 4-step limit (author's corrected patch); (2) reset
+`prefill_skipped` for inactive slots so a new request cannot inherit a cancelled request's wait promotion, and
+named `k_wait_limit = 4`; (3) appended `short_first = on|off` to the startup `prefill admission:` census (the
+existing fairness/duty regexes still match); (4) added gate **94** `scripts/gate-prefill-short-first.sh`
+(+ `--self-test`) because the existing fairness/duty/progress gates cannot reach this branch (`-ub 512` with
+`-b 2048`, or a decoding slot, trips the guard); (5) recorded the scheduling/text rule as `GREEDY-PURITY.md` §146
+and `INVARIANTS.md` r694; no numeric-defaults row (scheduling only, no prefill-logit change; canonical gate
+0.000000 / 100.000 %); `LLAMA_SERVER_PREFILL_SHORT_FIRST` catalogued in `DIAGNOSTIC.md`/`ENVIRONMENT.md` §80.
+**Pre-existing gate observation:** `gate-prefill-fairness.sh` on the 27B IQ3_S + draft-mtp n3 shape read a lone
+prefill delta of -8.2 % once (baseline 1338 t/s vs candidate 1228 t/s); stock r693 on the same shape read
+1232 -> 1227 t/s PASS and the candidate arm on the shipped build read 1227 t/s on both runs -- the single-prompt
+path is inert in this change and the candidate code is identical there; recorded rather than editing the gate.
+
+**Integration.**  PR #687 (updated head `4becefb8`) was merged into `main` (`848f130206acc7610b3a0e6af1bc0206438a65ce`) for the formal
+merged-PR acknowledgement; the submission directory was carried whole to
+`archive/work/pr-687-prompt-order-r692/` (no stub).  The change was folded as a preserving last-touch fold with
+`scripts/fold-into-blocks.py` onto the r693 chain (`base` `96585a55b`, old tip `2596623e1`, new tree
+`00593a14e7c250b55e5d43f3732f18f10d619186`): `tools/server/server-context.cpp` -> block `0019` by last-touch
+ownership (the server prompt-admission feature layer is `0016`; same placement rule as r693's bimodal context
+lines); every untouched rung preserved.  Submission archived whole at `archive/work/pr-687-prompt-order-r692/`
+(no stub) with `RESOLUTION.md`.  Patches regenerated (`0019`..`0300` + net); `release.json` derived
+`v20-96585a55b-r694` (base `96585a55b`, tree `00593a14e7c250b55e5d43f3732f18f10d619186`, tip `c1bc3f069`, 20
+official + `0300` = 21 default blocks, 0 optional).
+
+**Validation (tree `00593a14e7c250b55e5d43f3732f18f10d619186`, derived tip `c1bc3f069`).**
+`scripts/gate-prefill-short-first.sh` **PASS** (short TTFT 1.73 -> 0.53 s = 3.26x, text `2f3f7e44660a` /
+`e5a82702ea26`, stream non-starvation 3.12 vs 1.94 s, census `short_first = off/on`, GPU faults clean) and
+`--self-test` **PASS**; `gate-prefill-fairness.sh` dense 4B **PASS** (1.724 -> 0.654 s 2.6x, share 15/15, lone
+-2.1 %, text identical) and `--self-test` **PASS**; streamed host-expert (Flash-Next GSQ-IQ3_XXS 2-GPU
+`-sm tensor -ncmoe 47`, `MOE_EXPERT_CACHE_MIB=8192`) **PASS** (15.66 -> 6.35 s 2.5x, share 15/15, lone +0.4 %,
+text identical); pooled KV **PASS** (1.70 -> 0.41 s 4.1x, share 15/15, lone -0.1 %).  **MTP-n3 fairness arm
+(27B IQ3_S/Q4_K_XL and 35B-A3B Q4_K_M):** the gate's time-separated lone-prefill check failed on the shipped
+build (27B IQ3_S 1340 -> 1222 t/s three runs, Q4_K_XL 1283 -> 1180, 35B 4973 -> 4185) while the stock r693
+control on the same 27B IQ3_S shape read PASS (1232 -> 1227 t/s, -0.4 %); a direct alternating lone-prefill
+control on the shipped build read base/cand 1193/1293, 1291/1290, 1290/1287 t/s (steady ~1290 both, stream
+1190/1291, 1290/1288).  The single-prompt path is inert in this change (`share_prompt_ubatches` returns false,
+and the baseline FAIR=0 arm never calls it), so the gate delta is a run-to-run GPU/DPM drift on this box's
+time-separated lone servers, NOT a code regression; recorded rather than editing the gate.  `gate-prefill-duty.sh`
+dense 4B **PASS** (14 -> 126 tokens 9.0x, stretch 2.19x, lone -0.3 %, text identical), 27B IQ3_S + draft-mtp n3
+**PASS** (51 -> 395 tokens 7.7x, stretch 1.72x, acceptance 0.90307 both arms, lone -0.1 %), 35B-A3B `-ncmoe 20`
+**PASS** (14 -> 169 tokens 12.1x, stretch 1.96x, lone +0.9 %); `gate-prefill-progress.sh` **PASS** (5/5
+contended steps progressed, prompt done 1.55 s vs decoder 8.42 s); `gate-kv-admit.sh` **PASS**;
+`gate-park-idle-slots.sh` **PASS**; `gate-cache-ram.sh --quick` **PASS**; `gate-server-text-reuse.sh` **PASS
+20/20**; `gate-ckpt-reuse.sh` **PASS**.  Coherence Qwen3.5-4B Q8_0 `111 chars sha=7e6229b260f6` (1-GPU and 3-GPU
+tensor); canonical `gate-prefill-logits.sh` **0.000000 / 100.000 %**; MTP four-axis Protocol A
+(Qwen3.6-35B-A3B UD-Q4_K_M, 1 GPU, `-n 3000`, bf16 KV, `-b/-ub 1024`, draft-mtp n3 vs none) `none == draft-mtp`
+all axes (R `8910 2410a21f3f75`, P `5910 4ee8cc6513e5`, C `12666 cc067c8ccfd9`, K `2167 5ebd156073f6`;
+acceptance 0.75801 / 0.71993 / 0.87874 / 0.99462); `llama-batched-bench -npp 16 -ntg 32 -npl 1,4,8`
+(Qwen3.8-27B Q8_0, 3-GPU `-sm tensor`, q8_0 KV) rc 0.  Final checks: `scripts/validate-set.sh` **PASS** (strict
+21/21 fresh-tarball apply, tree match `00593a14e7c250b55e5d43f3732f18f10d619186`, whitespace OK, closure 17
+within ratchet 32, block syntax 73 within 76, rung 0 unexplained / 0 moved / 1 new env, hub churn 0, credit 67
+handles / 267 rows / 0 debt, numeric register 89 rows); `check-credit.sh --strict` PASS; `check-gen-docs.sh` OK;
+`check-shlib-symbols.sh` 16/16; `check-offline-tests.sh` PASS (4 environment-exempt); `check-gpu-faults.sh
+--since "2026-12-29 16:30:00"` clean (full-journal check flags the pre-existing 2026-12-29 10:39:48 fault from
+r691's rejected 3-rank direct gather trial, recorded there); `gate-optional-build.sh` SKIP (0 optional); whole-set
+`all` build rc 0 at the final tree (incremental rebuild of `libllama-server-impl.so` from the r693 build; the only
+delivery tree change is `tools/server/server-context.cpp`).  Cross-arch builds on `fingon` (gfx1100) and `halo`
+(gfx1151) were not run this session (hosts unavailable); the change is host-side server C++ with no
+architecture-specific code.  Release commit/tag/push and the container worker publish await maintainer
+confirmation.
+
+**Records.**  `patches/README.md` 261229.025; `DIAGNOSTIC.md` / `ENVIRONMENT.md` §80; `GREEDY-PURITY.md` §146;
+`INVARIANTS.md` r694; `CONTRIBUTORS.md` PR #687; `MANIFESTS.md` block 0016/0019 rows; `scripts/README.md` gate 94;
+`benchmarks/2026-12-29-pr687-prompt-order.md`; `archive/work/pr-687-prompt-order-r692/` with `RESOLUTION.md`;
+`wip/CAMPAIGNS.md` archive entry.
+
 ## 261229.024 (r693) -- release actions: `v20-96585a55b-r693` tagged/pushed, personal fork `rdna-boosts` refreshed and pushed; container publish/verify still owed (radiance worker build not waited on); TODO #510 filed for multi-device `--bimodal`
 
 **Release state.**  Promotion commit `9dad7cee0d48b1c3f3566c7ad85858cdaf2121cd` on `main` (fast-forwarded from
