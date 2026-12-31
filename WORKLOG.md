@@ -15,6 +15,20 @@ index below.  That is the whole roll-over: one move, one row.
 
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
+## 261231.009 (r711) -- release actions: `v20-96585a55b-r711` tagged/pushed, personal fork `rdna-boosts` refreshed and pushed, GitHub Release published; container image publish/verify owed
+
+**Release state.**  Release commit `884a7af5` on `main` (pushed to `https://github.com/stew675/llama-cpp-rdna-boosts.git` `7da2c125..884a7af5`), tagged annotated **`v20-96585a55b-r711`** (tag object `7d25f953f662ad33d218fa12b12356801055fd7c`) and pushed; this post-release record commit follows it on `main`.  `release.json` = `v20-96585a55b-r711` (base `96585a55b`, base_tree `df62369cce6e7bd3ca402a48988487746f25455c`, tree `a0ae2727969025a4e8f4adddc2b3b0dce5614ce2`, derived tip `3fbdec9e1`, 20 official + `0300` = 21 default blocks, 0 optional).
+
+**Personal fork.**  `scripts/fork-refresh.sh --repo ~/llama.cpp --build --gates --push --yes` with `ALLOW_REMOTE=https://github.com/stew675/llama.cpp.git` re-cut the released tree: strict 21/21 apply at `96585a55b`; applied tree `a0ae2727969025a4e8f4adddc2b3b0dce5614ce2` == `release.json.tree`; applied tip `3fbdec9e1` == `release.json.tip`; force-with-lease push `rdna-boosts` `5bd421d39 -> 3fbdec9e1` to the personal fork only; confirmed by `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` = `3fbdec9e10f68c697085130e733311d4f7c186a4`.  The refresh build rc 0, `check-shlib-symbols.sh` 16/16, coherence ran, and the prefill-logit gate read **0.000000 / 100.000 %**.
+
+**GitHub Actions / Release.**  `Release patch set` run 52985566902 completed success; GitHub Release published at https://github.com/stew675/llama-cpp-rdna-boosts/releases/tag/v20-96585a55b-r711 with `patches.tar.gz`, `rdna-boosts-all.patch`, `release.json`, `SHA256SUMS`.  `Validate delivery set` runs 52985566857 (tag) and 52985563923 (`main`) completed success.
+
+**Gate evidence.**  Recorded with `scripts/gate-evidence.sh` on tree `a0ae2727969025a4e8f4adddc2b3b0dce5614ce2` (11 PASS rows: validate-set, build-all, check-shlib-symbols, check-gen-docs, check-offline-tests, gate-prefill-logits, gate-host-pool, gate-host-expert-text, gate-uma-experts, coherence, slab-draft-aux-reserve-slab-init).
+
+**Containers (owed).**  `scripts/build-containers.sh --verify-only` immediately after the tag reads `3 missing, 0 stale, 0 module-coverage, 0 unverifiable, 3/6 present`: the immutable `r711` tags (`full-rocm-10.2-v20-96585a55b-r711`, `rocm-10.2-v20-96585a55b-r711`) and module coverage are missing while the moving tags resolve the previous release's worker build.  The off-host worker watcher on `radiance` polls for the new tag and runs the tag's own `scripts/build-containers.sh --push --prune`; re-run `--verify-only` once it reports pushed.  No container image build ran on the primary box.
+
+**Tree state.**  `~/llama.cpp` on `soar` is on `rdna-boosts` at `3fbdec9e10f68c697085130e733311d4f7c186a4` (tree `a0ae2727969025a4e8f4adddc2b3b0dce5614ce2`), clean and built (`build-rocm` rc 0); `fingon` (gfx1100) and `halo` (gfx1151) carry branch `r711-test` at the same commit/tree, clean and built rc 0.
+
 ## 261231.008 (r711) -- `slab-draft-aux-reserve` closed and archived: the `common`-derived slab draft reserve is authoritative over a later draft-model preflight; folded into block `0019`; release `v20-96585a55b-r711` prepared (release actions owed)
 
 **Campaign close (docs + one code fix into an existing block; no block added/renumbered/retired, `0300` untouched, no new env/option/`#define`/TODO/numeric row).**  `wip/slab-draft-aux-reserve/` moved whole to `archive/work/slab-draft-aux-reserve/` with `RESOLUTION.md` (no stub left), `wip/CAMPAIGNS.md` row removed/archived note added, and the two wiki links updated to the archive path.  The campaign harness's own 21 pre-fix rows are preserved in `results.jsonl`; the throughput comparison was not re-run (the accounting proof is the SLAB_INIT census + arena rise, with greedy text unchanged).
