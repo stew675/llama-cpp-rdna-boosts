@@ -1,0 +1,530 @@
+From a5cef9ed80ac4dca71d8e0a394febfca7c45585a Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Thu, 31 Dec 2026 02:59:39 -0800
+Subject: [PATCH] ggml-cuda: RDNA3 decode attention: 8 tokens per staged tile
+
+Batches of 5..48 tokens put 8 tokens in a block instead of 4, so a tile of keys is loaded and dequantized once for 8 tokens.
+Parts of up to 4 tiles look at the packed mask first and skip the tiles no token of the block sees (window layers). Rows without a
+visible key are not stored, and p3_combine adds the parts up in the order of flash_attn_combine_results. Bit-identical.
+---
+ ggml/src/ggml-cuda/fattn-prefill-rdna3.cu | 356 ++++++++++++++++++++--
+ 1 file changed, 326 insertions(+), 30 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/fattn-prefill-rdna3.cu b/ggml/src/ggml-cuda/fattn-prefill-rdna3.cu
+index 5e07474802..6f2b0009d4 100644
+--- a/ggml/src/ggml-cuda/fattn-prefill-rdna3.cu
++++ b/ggml/src/ggml-cuda/fattn-prefill-rdna3.cu
+@@ -22,10 +22,11 @@
+ // between the barriers. The grid is whole rounds of one block of 24 tokens per WGP; the blocks of the rest hold fewer tokens
+ // (their other waves only stage), so that the rest spreads over all WGPs.
+ // The mask is the derived form (cell positions and per-token visible ranges, src[GGML_FA_EXT_SRC_KQ_DERIVED_*]) or the packed
+-// f16 one, of which only -inf or not is read.
++// f16 one (-inf, or a bias that is added to the logit).
+ //
+-// Decode, verify and short-read batches (1..48 tokens) take the same kernel with 4 tokens per block and the keys split
+-// into parts, one block per part, KV head and 4 tokens; flash_attn_combine_results adds the parts up.
++// Decode, verify and short-read batches (1..48 tokens) take the same kernel with the keys split into parts: one block per
++// part, KV head and 4 tokens (up to 4 tokens, and always on gfx1102 and gfx1103) or 8 tokens (more). flash_attn_combine_results adds up the parts of the blocks of
++// 4 tokens. Those of 8 tokens store their sums part by part and only where a token sees a key; p3_combine adds them up in the same order.
+ 
+ #include "fattn-prefill-rdna3.cuh"
+ #include "common-reduce.cuh"
+@@ -58,6 +59,7 @@ static constexpr int P3_MAX_PARTS = 96;     // fixed decode key-part count: a ti
+                                             // split does not move with the padded KV extent or the query width
+ static constexpr int P3_WGP  = 48;          // round of 48 blocks (WGPs of a 7900 XTX/W7900); smaller cards schedule more rounds
+ static constexpr int P3_STAGE = 3;          // tiles a prefill block stages between two barriers
++static constexpr int P3_PRE  = 4;           // decode parts of up to this many tiles look at the mask first
+ static constexpr int P3_MINQ = 192;         // from here on the keys in one part; the generic kernel takes the batches in between
+ 
+ #if P3_RDNA3
+@@ -327,7 +329,8 @@ static __device__ __forceinline__ void p3_store(p3_raw<NT, T, AH> & r, const int
+ // Q: f32, token t head h at Q + t * q_nb1 + h * q_nb2 (bytes). K, V: T_KV rows of P3_D, key k of KV head g at
+ // K + k * k_nb1 + g * k_nb2 (bytes). n_kv is a multiple of P3_TILE. blockIdx.z is stream * n_parts + part.
+ // !SPLIT: n_parts = 1, n_parts_split is 4 * full blocks + the code of the tokens per block after them (M > 1), dst f32 [n_stream][n_q][n_heads][P3_D]. Otherwise dst gets the unnormalized sums [n_stream][n_q][n_heads][part][P3_D]
+-// and meta their maximum logit and sum of weights, the input of flash_attn_combine_results.
++// and meta their maximum logit and sum of weights, the input of flash_attn_combine_results. NW >= 8: dst is [part][n_stream][n_q][n_heads][P3_D]
++// with the dims of a row in the order of its stores (see there), and a meta sum of -0 marks a row that is not stored.
+ // A block stages M tiles between two barriers, tile m by its waves m * NW / M and up.
+ template <ggml_type T_KV, int NW, int WAVES_PER_EU, bool PACKED, bool SPLIT, int M>
+ __launch_bounds__(NW * 32, WAVES_PER_EU)
+@@ -366,6 +369,9 @@ static __global__ void p3_attn(
+             qtok = sel ? full * NW + ((int) blockIdx.x - full) * per + idx : n_q;
+         }
+     }
++    if constexpr (SPLIT) {
++        qtok = __builtin_amdgcn_readfirstlane(qtok); // wave-uniform, and known as such
++    }
+     const int  qhead = kvh * P3_GQA + c;
+     const bool live  = qtok < n_q; // wave-uniform
+ 
+@@ -389,12 +395,75 @@ static __global__ void p3_attn(
+     }
+     const uint16_t * mrow = PACKED ? (const uint16_t *) (mask + (int64_t) stream * m_nb3 + (int64_t) (live ? qtok : 0) * m_nb1) : nullptr;
+ 
++    // A short part: the tiles that some token of the block sees (bit j: tile kv_beg + j * kv_step). The others are not
++    // loaded, and a block that sees nothing ends here: in a window layer most blocks or tiles go this way.
++    constexpr bool PRE = SPLIT && PACKED && M == 1;
++    // the rows of a part in which the token sees no key are not stored: p3_combine does not read them
++    constexpr bool SKIP = SPLIT && NW >= 8;
++    // LEAN: the block must fit 192 registers (see p3_decode). What only a tile with hidden or biased keys needs is made
++    // there, not kept in registers over the loop.
++    constexpr bool LEAN = SPLIT && NW >= 8;
++    const bool pre     = PRE && n_kv <= P3_PRE * P3_MAX_PARTS * P3_TILE; // block-uniform
++    uint32_t   tiles   = 1;
++    if constexpr (PRE) {
++        if (pre) {
++            __shared__ __align__(16) uint32_t s_vis[(NW + 3) / 4 * 4];
++            uint16_t mv[P3_PRE];
++#pragma unroll
++            for (int j = 0; j < P3_PRE; ++j) {
++                mv[j] = 0xFC00u;
++                if (live && kv_beg + j * kv_step < n_kv) {
++                    mv[j] = mrow[kv_beg + j * kv_step + lane];
++                }
++            }
++            uint32_t mine = 0;
++#pragma unroll
++            for (int j = 0; j < P3_PRE; ++j) {
++                mine |= __any(mv[j] != 0xFC00u) ? 1u << j : 0u;
++            }
++            s_vis[threadIdx.x / 32] = mine;
++            p3_lds_barrier();
++            uint32_t all = 0;
++#pragma unroll
++            for (int w = 0; w < NW; w += 4) {
++                const uint4 v = *(const uint4 *) (s_vis + w);
++                all |= v.x | v.y | v.z | v.w;
++            }
++            tiles = __builtin_amdgcn_readfirstlane(all);
++            if (tiles == 0) {
++                // the result of a part without a visible key
++                if (live) {
++                    const int64_t row = (((int64_t) stream * n_q + qtok) * n_heads + qhead) * n_parts + part;
++                    if (h == 0) {
++                        meta[row] = make_float2(-1e30f, SKIP ? -0.0f : 0.0f);
++                    }
++                    if constexpr (!SKIP) {
++                        float * o = dst + row * P3_D + h;
++#pragma unroll
++                        for (int i = 0; i < P3_D / 2; ++i) {
++                            o[2 * i] = 0.0f;
++                        }
++                    }
++                }
++                return;
++            }
++        }
++    }
++    int       tj     = pre ? __builtin_ctz(tiles) : 0; // the tile of the part that is staged
++    const int kv_fst = kv_beg + tj * kv_step;
++
+     // scales and cell positions are loaded with the quants. Not with 4 waves: no registers left there.
+-    constexpr bool AH = !SPLIT;
++    constexpr bool AH = !SPLIT || NW >= 8;
+     p3_raw<NT, T_KV, AH> raw;
+     p3_offsets<NT, T_KV, AH>(raw, tid, kv_grp, k_nb1, v_nb1);
+-    if (M == 1 || kv_beg + kv_grp < n_kv) {
+-        p3_load<NT, T_KV, AH>(raw, tid, Kh + (int64_t) kv_beg * k_nb1, Vh + (int64_t) kv_beg * v_nb1);
++    if (M == 1 || kv_fst + kv_grp < n_kv) {
++        p3_load<NT, T_KV, AH>(raw, tid, Kh + (int64_t) kv_fst * k_nb1, Vh + (int64_t) kv_fst * v_nb1);
++    }
++    // SPLIT: the mask word of this lane's key in the next tile, loaded with the quants
++    uint32_t m_off = (uint32_t) lane * sizeof(uint16_t);
++    uint32_t mw_nx = 0xFC00u;
++    if constexpr (SPLIT && PACKED) {
++        mw_nx = *(const uint16_t *) ((const char *) (mrow + kv_fst) + p3_opaque(m_off));
+     }
+     _Float16 * sKg = sK + grp * (P3_TILE * P3_KSTR);
+     _Float16 * sVg = sV + grp * (P3_D * P3_VSTR);
+@@ -415,13 +484,34 @@ static __global__ void p3_attn(
+     {
+         const float   mul = scale * 1.4426950408889634f;
+         const float * q   = (const float *) (Q + (int64_t) stream * q_nb3 + (int64_t) (live ? qtok : 0) * q_nb1 + (int64_t) qhead * q_nb2);
++        if constexpr (SPLIT) {
++            // all loads first: a decode block is short, and this way it waits for Q once
++            float4 f[P3_ND][4];
+ #pragma unroll
+-        for (int g = 0; g < P3_ND; ++g) {
++            for (int g = 0; g < P3_ND; ++g) {
+ #pragma unroll
+-            for (int x = 0; x < 4; ++x) {
+-                const float4 f = *(const float4 *) (q + 16 * g + 4 * x);
+-                qf[g][2 * x + 0] = __builtin_bit_cast(uint32_t, p3_half2{(_Float16) (f.x * mul), (_Float16) (f.y * mul)});
+-                qf[g][2 * x + 1] = __builtin_bit_cast(uint32_t, p3_half2{(_Float16) (f.z * mul), (_Float16) (f.w * mul)});
++                for (int x = 0; x < 4; ++x) {
++                    f[g][x] = *(const float4 *) (q + 16 * g + 4 * x);
++                }
++            }
++            __builtin_amdgcn_sched_barrier(0);
++#pragma unroll
++            for (int g = 0; g < P3_ND; ++g) {
++#pragma unroll
++                for (int x = 0; x < 4; ++x) {
++                    qf[g][2 * x + 0] = __builtin_bit_cast(uint32_t, p3_half2{(_Float16) (f[g][x].x * mul), (_Float16) (f[g][x].y * mul)});
++                    qf[g][2 * x + 1] = __builtin_bit_cast(uint32_t, p3_half2{(_Float16) (f[g][x].z * mul), (_Float16) (f[g][x].w * mul)});
++                }
++            }
++        } else {
++#pragma unroll
++            for (int g = 0; g < P3_ND; ++g) {
++#pragma unroll
++                for (int x = 0; x < 4; ++x) {
++                    const float4 f = *(const float4 *) (q + 16 * g + 4 * x);
++                    qf[g][2 * x + 0] = __builtin_bit_cast(uint32_t, p3_half2{(_Float16) (f.x * mul), (_Float16) (f.y * mul)});
++                    qf[g][2 * x + 1] = __builtin_bit_cast(uint32_t, p3_half2{(_Float16) (f.z * mul), (_Float16) (f.w * mul)});
++                }
+             }
+         }
+     }
+@@ -451,29 +541,57 @@ static __global__ void p3_attn(
+     asm("" : "+v"(zero8));
+     float l_run = 0.0f;      // the sum of p over this lane's keys
+     bool  no_max = true;     // some head of the wave has no maximum yet (wave-uniform)
++    uint32_t seen = 0;       // SKIP: not 0 when the token sees a key of this part (wave-uniform)
++
++    // SPLIT: the staged tile and the bytes to the next one of the part, kept as running values (no multiply per tile)
++    const int64_t k_stp = (int64_t) kv_step * k_nb1, v_stp = (int64_t) kv_step * v_nb1;
++    const char * Kr = Kh + (int64_t) kv_fst * k_nb1;
++    const char * Vr = Vh + (int64_t) kv_fst * v_nb1;
+ 
+ const int kv_end = n_kv / P3_TILE * P3_TILE; // = n_kv; spelled out, the register allocation stays clear of spills
+-    for (int kv0 = kv_beg; kv0 < kv_end; kv0 += kv_step) {
+-        const char * Kt = Kh + (int64_t) kv0 * k_nb1;
+-        const char * Vt = Vh + (int64_t) kv0 * v_nb1;
++    for (int kv0 = kv_fst, kv_nx; kv0 < kv_end; kv0 = kv_nx) {
++        const char * Kt = SPLIT ? Kr : Kh + (int64_t) kv0 * k_nb1;
++        const char * Vt = SPLIT ? Vr : Vh + (int64_t) kv0 * v_nb1;
++        kv_nx = kv0 + kv_step;
++        int64_t k_adv = k_stp, v_adv = v_stp;
++        if constexpr (PRE) {
++            if (pre) {
++                const uint32_t rest = tiles >> tj >> 1;
++                const int      d    = rest ? __builtin_ctz(rest) + 1 : P3_PRE;
++                kv_nx = kv0 + d * kv_step;
++                k_adv = d * k_stp;
++                v_adv = d * v_stp;
++                tj   += d;
++            }
++        }
+         if (M == 1 || kv0 + kv_grp < n_kv) {
+             p3_store<NT, T_KV, AH>(raw, tid, Kt, Vt, sKg, sVg);
+         }
+         // the keys of each tile this wave's token sees, and the additive mask bias of each key (log-2 units)
+         uint32_t vis_m[M];
+         float    m_bias_m[M];
++        // no key that the token sees has a bias other than 0 (wave-uniform). Adding 0 would leave s as it is: s is a sum that
++        // starts at +0, so it is never -0.
++        bool     nob_m[M];
+ #pragma unroll
+         for (int m = 0; m < M; ++m) {
+             vis_m[m]    = 0;
+             m_bias_m[m] = 0.0f; // the derived mask has no bias
++            nob_m[m]    = true;
+             if (M > 1 && kv0 + m * P3_TILE >= n_kv) {
+                 continue;
+             }
+-            if constexpr (PACKED) {
++            if constexpr (PACKED && SPLIT) {
++                const uint32_t mw = mw_nx;
++                vis_m[m]    = live ? (uint32_t) __builtin_amdgcn_uicmp(mw, 0xFC00u, 33) : 0u; // 33: !=
++                nob_m[m]    = ((uint32_t) __builtin_amdgcn_uicmp(mw & 0x7FFFu, 0u, 33) & vis_m[m]) == 0;
++                m_bias_m[m] = (vis_m[m] >> lane) & 1u ? (float) __builtin_bit_cast(_Float16, (uint16_t) mw) : -INFINITY;
++            } else if constexpr (PACKED) {
+                 const uint16_t mv  = live ? mrow[kv0 + m * P3_TILE + lane] : 0xFC00u; // -inf
+                 const bool     see = live && mv != 0xFC00u;
+                 m_bias_m[m] = see ? (float) __builtin_bit_cast(_Float16, mv) : -INFINITY;
+                 vis_m[m]    = (uint32_t) ggml_cuda_ballot(see);
++                nob_m[m]    = !__any(see && (mv & 0x7FFFu) != 0);
+             } else {
+                 int pos;
+                 if constexpr (AH) {
+@@ -485,12 +603,22 @@ const int kv_end = n_kv / P3_TILE * P3_TILE; // = n_kv; spelled out, the registe
+                 vis_m[m] = (uint32_t) __builtin_amdgcn_sicmp(pos, lo, 39) & (uint32_t) __builtin_amdgcn_sicmp(pos, hi, 41);
+             }
+         }
++        if constexpr (SKIP) {
++            seen |= vis_m[0];
++        }
+         p3_lds_barrier();
+         // the next tiles' loads are in flight during this math. !SPLIT: they start after the first sub-tile, when the waves
+         // of the block are no longer in step: issued by all waves at once after the barrier, they hold up the first products.
+         const auto load_next = [&]() __attribute__((always_inline)) {
+-            if (kv0 + kv_step + kv_grp < n_kv) {
+-                p3_load<NT, T_KV, AH>(raw, tid, Kt + (int64_t) kv_step * k_nb1, Vt + (int64_t) kv_step * v_nb1);
++            if (kv_nx + kv_grp < n_kv) {
++                if constexpr (SPLIT) {
++                    p3_load<NT, T_KV, AH>(raw, tid, Kt + k_adv, Vt + v_adv);
++                    if constexpr (PACKED) {
++                        mw_nx = *(const uint16_t *) ((const char *) (mrow + kv_nx) + p3_opaque(m_off));
++                    }
++                } else {
++                    p3_load<NT, T_KV, AH>(raw, tid, Kt + (int64_t) (kv_nx - kv0) * k_nb1, Vt + (int64_t) (kv_nx - kv0) * v_nb1);
++                }
+             }
+             if constexpr (AH && !PACKED) {
+ #pragma unroll
+@@ -521,6 +649,11 @@ const int kv_end = n_kv / P3_TILE * P3_TILE; // = n_kv; spelled out, the registe
+             }
+             // S^T: keys mt * 16 + 2 * e + h of head c
+             p3_float8 s = zero8;
++            if constexpr (LEAN) {
++                float z = 0.0f;
++                asm("" : "+v"(z)); // the zeros are made here, not kept in eight registers over the loop
++                s = p3_float8{z, z, z, z, z, z, z, z};
++            }
+             const _Float16 * kr = sK + m * (P3_TILE * P3_KSTR) + (mt * 16 + c) * P3_KSTR;
+ #pragma unroll
+             for (int g = 0; g < P3_ND; g += P3_PF) {
+@@ -536,17 +669,25 @@ const int kv_end = n_kv / P3_TILE * P3_TILE; // = n_kv; spelled out, the registe
+                 }
+             }
+             float mx = -INFINITY;
+-            if constexpr (PACKED) {
++            if (PACKED && !nob_m[m]) {
++                uint32_t hv = (uint32_t) h;
++                if constexpr (LEAN) {
++                    asm("" : "+v"(hv)); // the lane constants of this branch stay in it
++                }
+ #pragma unroll
+                 for (int e = 0; e < 8; ++e) {
+-                    const int bit = 2 * e + h;
+-                    const float bias = __shfl(m_bias, mt * 16 + bit, 32);
++                    const uint32_t bit = 2 * e + hv;
++                    const float bias = __shfl(m_bias, (int) (mt * 16 + bit), 32);
+                     s[e] = (sub >> bit) & 1u ? s[e] + 1.4426950408889634f * bias : -INFINITY;
+                 }
+             } else if (sub != 0xFFFFu) {
++                uint32_t hv = (uint32_t) h;
++                if constexpr (LEAN) {
++                    asm("" : "+v"(hv));
++                }
+ #pragma unroll
+                 for (int e = 0; e < 8; ++e) {
+-                    s[e] = (sub >> (2 * e + h)) & 1u ? s[e] : -INFINITY;
++                    s[e] = (sub >> (2 * e + hv)) & 1u ? s[e] : -INFINITY;
+                 }
+             }
+ #pragma unroll
+@@ -559,7 +700,7 @@ const int kv_end = n_kv / P3_TILE * P3_TILE; // = n_kv; spelled out, the registe
+                 mx = fmaxf(mx, __builtin_bit_cast(float, __builtin_amdgcn_ds_bpermute(x_idx, __builtin_bit_cast(int, mx))));
+                 const float m_new = fmaxf(m_run, mx);
+                 const float alpha = m_new == -INFINITY ? 1.0f : __builtin_amdgcn_exp2f(m_run - m_new);
+-                if constexpr (SPLIT) {
++                if constexpr (SPLIT && NW < 8) {
+ #pragma unroll
+                     for (int g = 0; g < P3_ND; ++g) {
+                         acc[g] *= alpha;
+@@ -648,6 +789,13 @@ const int kv_end = n_kv / P3_TILE * P3_TILE; // = n_kv; spelled out, the registe
+                 }
+             }
+         }
++        if constexpr (SPLIT) {
++            Kr += k_adv;
++            Vr += v_adv;
++            if (kv_nx >= kv_end) {
++                break; // nothing is staged after the last tile
++            }
++        }
+         p3_lds_barrier();
+     }
+     if (!live) {
+@@ -658,8 +806,26 @@ const int kv_end = n_kv / P3_TILE * P3_TILE; // = n_kv; spelled out, the registe
+     const float   linv = SPLIT ? 1.0f : l > 0.0f ? 1.0f / l : 0.0f;
+     const int64_t row  = (((int64_t) stream * n_q + qtok) * n_heads + qhead) * n_parts + part;
+     if (SPLIT && h == 0) {
+-        // the combine kernel takes natural logits, and subtracts them: a part without a visible key must stay finite
+-        meta[row] = make_float2(m_run == -INFINITY ? -1e30f : m_run * 0.6931471805599453f, l);
++        // the combine kernel takes natural logits, and subtracts them: a part without a visible key must stay finite.
++        // SKIP: a sum of -0 marks rows that are not stored (they are all zeros).
++        meta[row] = make_float2(m_run == -INFINITY ? -1e30f : m_run * 0.6931471805599453f, SKIP && seen == 0 ? -0.0f : l);
++    }
++    if constexpr (SKIP) {
++        if (seen == 0) {
++            return;
++        }
++    }
++    if constexpr (SKIP) {
++        // Part by part, row by row. Dim 8 k + 2 x + h of a row is its float 8 k + 4 h + x: the two lanes of a head write
++        // half a cache line per store, side by side, and two stores in a row fill the line.
++        const int64_t n_rows = (int64_t) (gridDim.z / n_parts) * n_q * n_heads;
++        float4 * o4 = (float4 *) (dst + ((int64_t) part * n_rows + row / n_parts) * P3_D + h * 4);
++#pragma unroll
++        for (int g = 0; g < P3_ND; ++g) {
++            o4[4 * g]     = make_float4(acc[g][0], acc[g][1], acc[g][2], acc[g][3]);
++            o4[4 * g + 2] = make_float4(acc[g][4], acc[g][5], acc[g][6], acc[g][7]);
++        }
++        return;
+     }
+     float * o = dst + row * P3_D + h;
+ #pragma unroll
+@@ -676,6 +842,121 @@ const int kv_end = n_kv / P3_TILE * P3_TILE; // = n_kv; spelled out, the registe
+ #endif // P3_RDNA3
+ }
+ 
++// flash_attn_combine_results for the parts of p3_attn with NW >= 8: the same sums in the same order. One wave per output row: it
++// computes the scales of all parts once and keeps them in an LDS table, reads the parts 16 bytes per lane in groups that are in
++// flight together, and does not read a part that p3_attn did not store. Grid: tokens x heads x streams, as the generic kernel.
++
++typedef float4 p3_f4_a4 __attribute__((aligned(4)));
++
++__launch_bounds__(32)
++static __global__ void p3_combine(
++        const float * __restrict__ parts, const float2 * __restrict__ gmeta, float * __restrict__ dst, const int n_parts,
++        block_q8_1 * __restrict__ q8) {
++#if P3_RDNA3
++    constexpr int NL = (P3_MAX_PARTS + 31) / 32;
++    static_assert(NL == 3, "three words of parts");
++    static_assert(QK8_1 == 32 && P3_D == 128, "the lanes of a Q8_1 block");
++    __shared__ __align__(16) float2 tab[NL * 32];
++
++    const int64_t row  = ((int64_t) blockIdx.z * gridDim.x + blockIdx.x) * gridDim.y + blockIdx.y;
++    const int     lane = threadIdx.x;
++    const int64_t n_rows = (int64_t) gridDim.x * gridDim.y * gridDim.z;
++    parts += row * P3_D;
++    gmeta += row * n_parts;
++
++    float2   mt[NL];
++    uint32_t st[NL]; // the parts that are stored, a lane per part
++    float    kqmax = -INFINITY;
++#pragma unroll
++    for (int k = 0; k < NL; ++k) {
++        mt[k] = make_float2(-INFINITY, 0.0f);
++        if (32 * k + lane < n_parts) {
++            mt[k] = gmeta[32 * k + lane];
++        }
++    }
++#pragma unroll
++    for (int k = 0; k < NL; ++k) {
++        st[k] = (uint32_t) ggml_cuda_ballot(32 * k + lane < n_parts && __builtin_bit_cast(uint32_t, mt[k].y) != 0x80000000u);
++        kqmax = max(kqmax, mt[k].x);
++    }
++    kqmax = warp_reduce_max<32>(kqmax);
++#pragma unroll
++    for (int k = 0; k < NL; ++k) {
++        // a part that is not stored: scale 0, so that what is read in its place adds nothing
++        const bool on = (st[k] >> lane) & 1u;
++        tab[32 * k + lane] = make_float2(on ? expf(mt[k].x - kqmax) : 0.0f, mt[k].y);
++    }
++
++    // the order of p3_attn in a row: a lane holds the dims 8 * (lane / 2) + lane % 2 + 2 * (0..3)
++    uint32_t toff = (uint32_t) lane * sizeof(float4);
++    asm("" : "+v"(toff));
++    float num[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++    float den = 0.0f;
++    // a real loop: unrolled, all loads are issued first and their registers spill
++#pragma clang loop unroll(disable)
++    for (int k = 0; k < NL; ++k) {
++        const uint32_t stk = k == 0 ? st[0] : k == 1 ? st[1] : st[2];
++        float4 pv[32];
++#pragma unroll
++        for (int j = 0; j < 32; ++j) {
++            const int  l  = 32 * k + j;
++            const bool on = (stk >> j) & 1u; // wave-uniform
++            // not stored: values of this row's meta instead (finite, unless the row is NaN anyway), times the scale 0
++            const char *   base = on ? (const char *) (parts + (int64_t) l * n_rows * P3_D) : (const char *) (gmeta + min(l, n_parts - 2));
++            const uint32_t off  = toff & (on ? 0xFFFFFFFFu : 0u);
++            pv[j] = *(const p3_f4_a4 *) (base + off);
++        }
++#pragma unroll
++        for (int j = 0; j < 32; ++j) {
++            const float2 m = tab[32 * k + j];
++            num[0] += m.x * pv[j].x;
++            num[1] += m.x * pv[j].y;
++            num[2] += m.x * pv[j].z;
++            num[3] += m.x * pv[j].w;
++            den    += m.x * m.y;
++        }
++    }
++
++    const int d0 = 8 * (lane / 2) + lane % 2;
++    float v[4];
++#pragma unroll
++    for (int k = 0; k < 4; ++k) {
++        v[k] = num[k] == 0.0f && den == 0.0f ? 0.0f : num[k] / den;
++        dst[row * P3_D + d0 + 2 * k] = v[k];
++    }
++
++    if (q8 != nullptr) {
++        // as flash_attn_combine_results: the Q8_1 input of the MUL_MAT that follows. A block is the 4 dims of 8 lanes in a row.
++        block_q8_1 * y = q8 + row * (P3_D / QK8_1) + lane / 8;
++        float amax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
++        amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
++        amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
++        amax = fmaxf(amax, __shfl_xor(amax, 4, 32));
++        const float d = amax / 127.0f;
++        int8_t q[4];
++        int    sum = 0;
++#pragma unroll
++        for (int k = 0; k < 4; ++k) {
++            q[k] = amax == 0.0f ? 0 : roundf(v[k] / d);
++            sum += (int) q[k];
++        }
++        sum += __shfl_xor(sum, 1, 32);
++        sum += __shfl_xor(sum, 2, 32);
++        sum += __shfl_xor(sum, 4, 32);
++#pragma unroll
++        for (int k = 0; k < 4; ++k) {
++            y->qs[d0 % QK8_1 + 2 * k] = q[k];
++        }
++        if (lane % 8 == 0) {
++            y->ds = make_half2(d, d * sum);
++        }
++    }
++#else
++    GGML_UNUSED_VARS(parts, gmeta, dst, n_parts, q8);
++    NO_DEVICE_CODE;
++#endif // P3_RDNA3
++}
++
+ bool ggml_cuda_flash_attn_ext_prefill_rdna3_applies(const int device, const ggml_tensor * dst) {
+     static const bool enabled = [] {
+         const char * e = getenv("GGML_CUDA_PP_ATTN_RDNA3");
+@@ -793,7 +1074,7 @@ static void p3_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, float
+     }
+ }
+ 
+-// Decode, verify and short-read batches: the keys in parts, added up by the generic path's combine kernel, which also publishes
++// Decode, verify and short-read batches: the keys in parts, added up by the generic path's combine kernel or by p3_combine, which also publish
+ // the Q8_1 copy of the output for the projection that follows (as launch_fattn does).
+ static void p3_decode(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     const int n_tiles = (int) (dst->src[1]->ne[1] / P3_TILE);
+@@ -802,7 +1083,18 @@ static void p3_decode(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+ 
+     ggml_cuda_pool_alloc<float>  parts(ctx.pool(), (size_t) n_parts * ggml_nelements(dst));
+     ggml_cuda_pool_alloc<float2> meta (ctx.pool(), (size_t) n_parts * ggml_nrows(dst));
+-    p3_launch<4, 6, true>(ctx, dst, parts.ptr, meta.ptr, n_parts, n_parts, (int) (dst->src[0]->ne[1] + 3) / 4);
++    const int  n_q  = (int) dst->src[0]->ne[1];
++    // gfx1102 and gfx1103 have 128 registers per wave with 8 waves per SIMD, not the 192 the wide blocks need
++    const bool regs = ggml_cuda_info().devices[ctx.device].cc <= GGML_CUDA_CC_RDNA3 + 1;
++    const bool wide = n_q > 4 && regs && n_parts > 1; // p3_combine reads two meta entries in place of a part that is not stored
++    if (wide) {
++        // 8 tokens share a staged tile. 8 waves per SIMD: 4 blocks fit a WGP, so with
++        // 48 WGPs the 192 blocks of 96 parts and 2 KV heads run at once. With 3 per WGP the last 48 run alone and wait for
++        // memory on every tile.
++        p3_launch<8, 8, true>(ctx, dst, parts.ptr, meta.ptr, n_parts, n_parts, (n_q + 7) / 8);
++    } else {
++        p3_launch<4, 6, true>(ctx, dst, parts.ptr, meta.ptr, n_parts, n_parts, (n_q + 3) / 4);
++    }
+ 
+     static const bool combine_q8 = [] { const char * e = getenv("GGML_CUDA_FA_COMBINE_Q8"); return e == nullptr || atoi(e) != 0; }();
+     block_q8_1 *  q8   = nullptr;
+@@ -814,9 +1106,13 @@ static void p3_decode(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+                                       ne10, dst->ne[2], dst->ne[3], 1, ne10, ne10 * dst->ne[2], rows * ne10, found);
+         q8 = found ? nullptr : (block_q8_1 *) p;
+     }
+-    const ggml_cuda_kernel_launch_params params = ggml_cuda_kernel_launch_params(
+-        dim3(dst->ne[2], dst->ne[1], dst->ne[3]), dim3(P3_D, 1, 1), n_parts * sizeof(float2), ctx.stream());
+-    launch_fattn_combine_results<P3_D>(params, parts.ptr, meta.ptr, (float *) dst->data, n_parts, q8, nullptr);
++    if (wide) {
++        p3_combine<<<dim3(dst->ne[2], dst->ne[1], dst->ne[3]), 32, 0, ctx.stream()>>>(parts.ptr, meta.ptr, (float *) dst->data, n_parts, q8);
++    } else {
++        const ggml_cuda_kernel_launch_params params = ggml_cuda_kernel_launch_params(
++            dim3(dst->ne[2], dst->ne[1], dst->ne[3]), dim3(P3_D, 1, 1), n_parts * sizeof(float2), ctx.stream());
++        launch_fattn_combine_results<P3_D>(params, parts.ptr, meta.ptr, (float *) dst->data, n_parts, q8, nullptr);
++    }
+     CUDA_CHECK(cudaGetLastError());
+ }
+ 
+-- 
+2.53.0
+
