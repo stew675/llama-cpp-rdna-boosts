@@ -11,9 +11,9 @@ oracle and result in this directory as the work proceeds; at close, archive the 
 | `R2` | MoE reach + co-launch residuals (NemoChonk graph order, gfx1100 MTP draft, gfx1151 packing, concat/HC gaps) | I4/I6/I9 | reach / tuning |
 | `R3` | Q4KW gfx11 breadth + `MMQ_FEW` gfx1151 loader gap | I8 | port / tuning — **`R3b` CLOSED (unreachable), `R3d` CLOSED (docs) 2026-12-30; `R3a`/`R3c` scoped + deferred — `results/r3-q4kw-gfx11-breadth.md`** |
 | `R4` | routed `IQ1_M` coverage + gfx1151 routed Q4_K big-tile tuning | I3 | port / tuning — **`R4a` CLOSED 2026-12-30 (not ported, `results/r4a-iq1m-reach.md`); `R4b` candidate validated 2026-12-30 (not folded, `results/r4b-routed-q4k-gfx1151-tuning.md`)** |
-| `R5` | GDN BF16 activation / gfx11 hi-lo chunked kernel (opt-in path) | I7 | port / parked |
+| `R5` | GDN BF16 activation / gfx11 hi-lo chunked kernel (opt-in path) | I7 | port / parked — **CLOSED parked 2026-12-30 (`results/r5-gdn-bf16-parked.md`, no port)** |
 | `R6` | gate/instrument calibration: `gate-hc-fusions.sh`, `gate-ple-conv.sh` | I9/I4 | tooling — **CLOSED 2026-12-30 (r707)**: see `results/r6-gate-calibration.md` |
-| `R7` | verification gaps: 2-device gfx1100 d64K QSA3, scripted baseline/census harness, fresh halo baselines | I0/I1/I9 | verification / tooling |
+| `R7` | verification gaps: 2-device gfx1100 d64K QSA3, scripted baseline/census harness, fresh halo baselines | I0/I1/I9 | verification / tooling — **CLOSED 2026-12-30 (`results/r7-verification-gaps.md` + `results/r7b-baselines.md`)** |
 | `R8` | record close-out: reconcile stale "owed/open" notes in the archived campaign and `TODO` follow-ups | campaign | hygiene — **record work DONE 2026-12-30 (r707)**; `TODO` #507 closure awaits maintainer confirmation — see `results/r8-record-closeout.md` |
 
 ---
