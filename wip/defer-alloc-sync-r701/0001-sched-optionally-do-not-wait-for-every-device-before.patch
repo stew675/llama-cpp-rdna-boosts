@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Wed, 30 Dec 2026 16:41:50 +0000
+Subject: [PATCH] sched: optionally do not wait for every device before the
+ re-point when no buffer grows (GGML_SCHED_DEFER_ALLOC_SYNC, -sm layer)
+
+---
+ ggml/src/ggml-backend.cpp | 18 +++++++++++++++---
+ 1 file changed, 15 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index d394204772..a9e9e3d3c6 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -3350,6 +3350,16 @@ static size_t ggml_backend_sched_get_buffers_size(ggml_backend_sched_t sched) {
+     return size;
+ }
+ 
++// GGML_SCHED_DEFER_ALLOC_SYNC=1 (opt-in, -sm layer): when no buffer grows, do not wait for every device before the next
++// graph is re-pointed, so device 0 can start ubatch N+1 while device 1 finishes ubatch N.  The re-point only rewrites
++// host-side tensor pointers, but it can move an input copy onto memory that the previous graph still uses, and the
++// event of the current copy slot does not cover that graph (pipeline parallelism keeps several in flight).  A blocking
++// input upload is not ordered on the compute stream, so it then waits for its whole backend instead of the slot's event.
++static bool sched_defer_alloc_sync() {
++    static const bool on = [] { const char * e = getenv("GGML_SCHED_DEFER_ALLOC_SYNC"); return e != nullptr && atoi(e) != 0; }();
++    return on;
++}
++
+ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
+     bool backend_ids_changed = false;
+     for (int i = 0; i < sched->graph.n_nodes; i++) {
+@@ -3419,10 +3429,12 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
+                 sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids);
+         const size_t size_prev = shared ? ggml_backend_sched_get_buffers_size(sched) : 0;
+ 
++        const bool skip_sync = sched_defer_alloc_sync() && !buffers_grown && !multi_device;
++
+         if (buffers_grown || n_async_devices > 1 || multi_device) {
+             // the re-allocation may cause the split inputs to be moved to a different address
+             // synchronize without ggml_backend_sched_synchronize to avoid changing cur_copy
+-            for (int i = 0; i < sched->n_backends; i++) {
++            for (int i = 0; !skip_sync && i < sched->n_backends; i++) {
+                 ggml_backend_synchronize(sched->backends[i]);
+             }
+ 
+@@ -4637,7 +4649,7 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+             ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, ggml_nbytes(input_cpy));
+         } else {
+             // inputs from the user must be copied immediately to prevent the user overwriting the data before the copy is done
+-            if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
++            if (sched->events[split_backend_id][sched->cur_copy] != NULL && !sched_defer_alloc_sync()) {
+                 ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
+             } else {
+                 ggml_backend_synchronize(split_backend);
+@@ -5048,7 +5060,7 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+             // TODO: add public function to facilitate this, since applications do not have direct access to the backend interface
+             if (!copied && (!split_backend->iface.cpy_tensor_async || !split_backend->iface.cpy_tensor_async(input_backend, split_backend, input, input_cpy))) {
+                 ggml_backend_synchronize(input_backend);
+-                if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
++                if (sched->events[split_backend_id][sched->cur_copy] != NULL && !sched_defer_alloc_sync()) {
+                     ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
+                 } else {
+                     ggml_backend_synchronize(split_backend);
+-- 
+2.53.0
+
