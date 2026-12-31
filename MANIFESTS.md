@@ -10,27 +10,27 @@ current delivery.
 
 ## Current delivery
 
-**Current release: `release.json.release`** (`v20-96585a55b-r707`) — base `96585a55b` (the 2026-12-27 upstream
-snapshot), canonical tip `41c967993`, tree
-`1174918da9fd52e1664c9b64548d4e37985e3d44`; the previous release was `v20-96585a55b-r706`.
-Since the r693/r694 releases the base is `96585a55b`; r691-r707 are amendments and deliveries on that tree, and
+**Current release: `release.json.release`** (`v20-96585a55b-r708`) — base `96585a55b` (the 2026-12-27 upstream
+snapshot), canonical tip `b7a497917`, tree
+`f1a7896eb0588504baa2f9f381bb91a1472b3769`; the previous release was `v20-96585a55b-r707`.
+Since the r693/r694 releases the base is `96585a55b`; r691-r708 are amendments and deliveries on that tree, and
 each release's own record is the top of [`WORKLOG.md`](WORKLOG.md).
 
 **20 official blocks (`0000`-`0019`) + the temporary block `0300` = 21 default patches** against
 `release.json.base`, canonical chain `release.json.tip` / `.tree` (`release.json.n_default` is the apply
 count; `release.json.n_blocks` is the **official** count that names the `v<N>` tag).  Block 17 is the
 TQ1_0 / TQ2_0 (ternary) GPU path from r356 — the number was the two-arm server's until it was withdrawn at
-r352, and that server is frozen in `archive/work/prefill-decode-arms/artifact-r382/`.  There are **no optional artifacts at r707** (`optional/` is empty): `0100` (two-lane prefill) was promoted
+r352, and that server is frozen in `archive/work/prefill-decode-arms/artifact-r382/`.  There are **no optional artifacts at r708** (`optional/` is empty): `0100` (two-lane prefill) was promoted
 to official block `0019` and archived at `archive/work/two-lane-prefill/`.  `--include-optional` still
 applies any future `optional/*/01xx-*.patch` in numeric order (the checkout is then not the release tree).
 `scripts/validate-set.sh` is green (checksums and recorded counts, then the strict default apply on a
 fresh tarball (21/21, strict), tree equality, a conflict-marker/subject scan of every block tree, the optional artifacts
-(0 at r707; any present are applied strictly and tree-checked), the Windows portability lint of the files the set adds — issue
+(0 at r708; any present are applied strictly and tree-checked), the Windows portability lint of the files the set adds — issue
 #231 — then the **file-set reconciliation** of every block against the release it replaces, `TODO` #358,
 which is what catches a re-base that landed fewer files than the patch it replaces carried — checks 1-9).
 The optional **build** is not in CI: `scripts/gate-optional-build.sh` (gate 47) compiles the cumulative
 optional-applied tree on a GPU box, once per release while artifacts exist (issue #371); with `optional/`
-empty at r707 it prints SKIP and builds nothing.
+empty at r708 it prints SKIP and builds nothing.
 **The two-arm server (block 17 until r352) is WITHDRAWN from the delivery** and is frozen in
 `archive/work/prefill-decode-arms/artifact-r382/` as **an artifact that is never applied** (it was in `wip/` from
 r383 to r503 for reading order only, because its r382 cut no longer applies to the layer tree — six files
@@ -2025,6 +2025,7 @@ batch is co-batched; `runs/coverage-matrix/matrix.sh` **16/16** (4 models × {la
 
 | 0019 | **(r705, contributor PR #696, register @briansp2020) opt-in `-sm layer` alloc-sync deferral (`GGML_SCHED_DEFER_ALLOC_SYNC`, default OFF)** -- `scripts/gate-sched-defer-alloc.sh` (gate **95**): on 3x gfx1201 `Qwen3.5-4B Q8_0` default / `=0` / `=1` on a 2-device `-sm layer` scheduler must read one greedy hash (`56c8c4e51a4c`), default and `=0` print no census, `=1` prints exactly one `skipped the multi-device sync on a non-growing re-point (2 async device(s))`; 1-device and 2-device `-sm tensor` arms print no census and read one hash; 3-device `-sm layer` `=1` prints `(3 async device(s))` and reads one hash; GPU journal clean (`--no-faults` skips).  Opt-in default OFF because the wait is the multi-device race guard; `TODO` #512 tracks the 3-GPU Flash-Next decode regression (-17..-20 %, 48.27 -> 38.43/40.07 t/s tg128) while the 2-GPU prefill win is +21..+32 % (Flash-Next +24 %, dense 27B +32 %, Qwen4 host experts +21 %).  Amendment owes: whole-set `all` build, `validate-set.sh`, `check-credit.sh`, `check-gen-docs.sh`, `check-shlib-symbols.sh`, `check-offline-tests.sh`, canonical `gate-prefill-logits.sh`, coherence, MTP four-axis Protocol A, `llama-batched-bench -npl 1,4,8`, `gate-sched-prefetch.sh`, `gate-two-lane-prefill.sh`, cross-arch builds/coherence, GPU journals clean. | r705 (tree `27d7f748d03a372ec548be28810d4a78ae0e2851`, derived tip `c02a23451`, release `v20-96585a55b-r705`) |
 | 0016 / 0019 | **(r706, `TODO` #510 resolved) `--bimodal on` on multi-device `-sm layer` and `-sm tensor` splits** -- per-device complete-layer packing across layer splits and all-or-nothing whole-layer packing across tensor-split/Meta devices, per-device floor/budget caps, Meta device forwarding of bimodal-active/slab-enabled for `stage_input`, and fused/segmented table in-place take-over; guard allows discrete GPU device(s) only (integrated/CPU-only WARN and disable), MTP draft still silently disables.  Validate: greedy same-seed coherence with heatmap pinned on 2+ devices for `-sm layer` and `-sm tensor` (and across layouts), `scripts/gate-host-pool.sh`'s true 2-device `tsplit` arms, `gate-prefill-logits.sh` default and bimodal points (single GPU and 2-device layer/tensor), MTP four-axis Protocol A, `llama-batched-bench -npl 1,4,8`, induced-eviction arm on each layout, guard negative arms, single-GPU unchanged, cross-arch builds/guard. | r706 (tree `9db24d1bbbff15cccaba3acb4f2fc8b096dd858f`, derived tip `4d35c82b2`, release `v20-96585a55b-r706`) |
+| 0014 / 0016 | **(r708, `archive/work/rdna3-residuals/` fold)** gfx1151 dense Q4_K/Q6_K hipBLASLt route shape predicate (`RDNA3_5`, `ne11>=1536`, `K%1024==512`; Glimmer +15.4/+14.4 %, Flash-Next +0.6/+1.1 %, Qwen4 neutral; family-switch KLD 0.000453/99.055 %, row `r708-rdna35-cublas-kquant`), router+shexp-down Q8_0 `small_m` advance in `mmvq.cu` (`0014`, exact `SHEXP_CHECK` 0 mismatch, text `7a8734a9f1a6`), RDNA3_5 routed k-quant exact path declined for `T<1024` (`0016`, exact KLD 0.000000/100.000 %, `MUL_MAT_ID` 1805/1805). Validate: `validate-set.sh`, whole-set builds gfx1201/gfx1100/gfx1151, `check-shlib-symbols.sh` 16/16, `check-gen-docs.sh`, `check-offline-tests.sh`, canonical KLD, coherence, MTP four-axis, batched-bench, `gate-host-pool.sh`, `gate-kv-residency.sh --window-only`, `gate-kv-window-split.sh`, op matrices, GPU journals. | r708 (tree `f1a7896eb0588504baa2f9f381bb91a1472b3769`, derived tip `b7a497917`, release `v20-96585a55b-r708`) |
 | 0016 / 0019 | **(r707, contributor PR #697, register @briansp2020) windowed-KV slide credits and VMM pool reclaim** -- a device->host flip keeps its released mapping as a VMM physical allocation handle (`cuMemCreate`/`cuMemRelease`); `vmm_map` spends credits oldest-first before a device create; `grow_cells` spills every tensor first then maps; `ggml_cuda_vmm_region_reclaim_credits()` lets the VMM workspace pool reclaim credits on its own `cuMemCreate` failure and retry once (closing the residual pool OOM); `LLAMA_KV_REGION_DEBUG` credit lines, selftest take/spend checks, and `gate-kv-residency.sh --window-only` non-vacuity assertions (`wspill` credits taken/freed, `wres` none) with `rrestore` exercising reclaim at 64 MiB free.  Validate: `gate-kv-residency.sh --window-only` (gfx1201 + gfx1100), `gate-kv-window-split.sh`, `test-kv-cache`, whole-set build, `validate-set.sh`, `check-gen-docs.sh`, `check-shlib-symbols.sh`, `check-offline-tests.sh`, canonical `gate-prefill-logits.sh`, coherence, MTP four-axis Protocol A, `llama-batched-bench -npl 1,4,8`, `gate-host-pool.sh`, cross-arch builds/coherence/selftest. | r707 (tree `1174918da9fd52e1664c9b64548d4e37985e3d44`, derived tip `41c967993`, release `v20-96585a55b-r707`) |
 
 ## Failure handling (agent instruction)
