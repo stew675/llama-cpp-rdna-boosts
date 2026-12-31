@@ -15,6 +15,60 @@ index below.  That is the whole roll-over: one move, one row.
 
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
+## 261230.019 (r705) -- release actions: `v20-96585a55b-r705` tagged/pushed, personal fork `rdna-boosts` refreshed and pushed, GitHub Release published; PR #696 comment posted with 3-GPU finding; container image publish/verify owed
+
+**Release state.**  Promotion commit `44b15d77e81090a2ade4aed5785da2cc117379cd` on `main` (pushed to
+`https://github.com/stew675/llama-cpp-rdna-boosts.git` fast-forward `b4e71d35..44b15d77`), tagged annotated
+**`v20-96585a55b-r705`** (tag object `b6b0e7abad9b2f1f861f9d2ee230d8b7cfe7f3f0`) and pushed; this post-release
+record commit follows it on `main`.  `release.json` = `v20-96585a55b-r705` (base `96585a55b`, base_tree
+`df62369cce6e7bd3ca402a48988487746f25455c`, tree `27d7f748d03a372ec548be28810d4a78ae0e2851`, derived tip
+`c02a23451`, 20 official + `0300` = 21 default blocks, 0 optional).
+
+**Personal fork.**  `scripts/fork-refresh.sh --repo ~/llama.cpp --build --gates --push --yes` (with
+`ALLOW_REMOTE=https://github.com/stew675/llama.cpp.git`) built the released tree and passed the shared-library
+check (16/16), the coherence gate and the canonical prefill-logit gate (`0.000000 / 100.000 %` on Qwen3.8-27B
+Q8_0, candidate build `c02a23451`); strict 21/21 apply at `96585a55b`; applied tree
+`27d7f748d03a372ec548be28810d4a78ae0e2851` == `release.json.tree`; applied tip `c02a23451` ==
+`release.json.tip`; force-with-lease push `rdna-boosts` `51967c036 -> c02a23451` to the personal fork only;
+confirmed by `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` =
+`c02a234517a1d9985ab8c6b43e57673214141f70`.
+
+**GitHub Actions / Release.**  `Release patch set` run 52874497613 success; GitHub Release published at
+https://github.com/stew675/llama-cpp-rdna-boosts/releases/tag/v20-96585a55b-r705 with `patches.tar.gz`,
+`rdna-boosts-all.patch`, `release.json`, `SHA256SUMS`.  `Validate delivery set` runs 52874490447 (`main`) and
+52874497732 (`v20-96585a55b-r705`) were in progress at record time (the PR #696 merge-run 52872081126 was
+success).
+
+**PR #696 report.**  Comment posted on https://github.com/stew675/llama-cpp-rdna-boosts/pull/696#issuecomment-8239928747
+reporting the reproduced 2-GPU wins (+24 % Flash-Next pp8192, +32 % dense 27B, +21 % Qwen4 host experts,
+identical text, no faults), the 3-GPU Flash-Next decode regression (tg128 48.27 -> 38.43/40.07 t/s, -17..-20 %,
+no faults, `TODO` #512), the adaptation (`defer_alloc_sync_active` gating, `GGML_ENV_STR`, one-time census, gate
+95, default-OFF decision), and inviting a follow-up patch for 3+ GPUs.
+
+**Gate evidence.**  Recorded with `scripts/gate-evidence.sh` on tree `27d7f748d03a372ec548be28810d4a78ae0e2851`
+for build-all, validate-set, check-credit, check-gen-docs, check-numeric-policy, check-shlib-symbols,
+check-offline-tests, gate-optional-build, gate-prefill-logits, coherence, gate-sched-defer-alloc (gate 95),
+gate-sched-prefetch, gate-two-lane-prefill (gate 67), mtp-four-axis, llama-batched-bench and check-gpu-faults.
+Raw logs in `/tmp` (`validate696-final.log`, `build707-clean.log`, `check-offline-r705.log`,
+`gate-prefill-logits-r705.log`, `gate95-final.log`, `gate-sched-prefetch-r705.log`, `gate-two-lane-r705.log`,
+`mtp4-summary.log`, `batched-r705.log`, `coh-1g.log`, `coh-3g.log`, `fork-refresh-r705.log`); names in
+`WORKLOG.md` 261230.018.  Clean `CLEAN=1` builds rc 0 on all three boxes (gfx1201/gfx1100/gfx1151); GPU
+journals clean on all three.
+
+**Containers (owed).**  `scripts/build-containers.sh --verify-only` immediately after the tag reads
+`3 missing, 0 stale, 0 module-coverage, 0 unverifiable, 3/6 present`: the immutable `r705` tags
+(`full-rocm-10.2-v20-96585a55b-r705`, `rocm-10.2-v20-96585a55b-r705`) and module coverage are missing while the
+moving tags resolve the previous release's worker build.  The off-host worker watcher on `radiance` polls for
+the new tag and runs the tag's own `scripts/build-containers.sh --push --prune`; re-run `--verify-only` once it
+reports pushed.  No container image build ran on the primary box.
+
+**Tree state.**  `~/llama.cpp` on `soar` is on `rdna-boosts` at `c02a23451` (tree
+`27d7f748d03a372ec548be28810d4a78ae0e2851`) and built clean (`build-rocm` rc 0); `fingon` (gfx1100) and `halo`
+(gfx1151) carry the same tree content on branch `r705-test` (fetched from a bundle, `27d7f748d03a372ec548be28810d4a78ae0e2851`), built clean (`CLEAN=1` rc 0), with `check-shlib-symbols.sh` 16/16, coherence 9B
+`0fcee4c7c9cb` on fingon, 4B `7e6229b260f6` / 9B `0fcee4c7c9cb` on halo, gate 95 1-device PASS on both, and
+GPU journals clean.  No campaign or `wip/` state remains for PR #696 beyond the archived submission move;
+`wip/rdna3-residuals/` remains seeded and untouched.
+
 ## 261230.018 (r705) -- PR #696 integrated: opt-in `-sm layer` multi-device alloc-sync deferral (`GGML_SCHED_DEFER_ALLOC_SYNC`, default OFF); 2-GPU prefill +21..+32 %, 3-GPU Flash-Next decode -17..-20 % recorded as TODO #512; folded into block `0019`; release `v20-96585a55b-r705` prepared
 
 **Assessment (contributor PR #696, `@briansp2020`, branch `wip/defer-alloc-sync-r701`, base r701).**  One file
