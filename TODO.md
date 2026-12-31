@@ -39,7 +39,6 @@ item: it has no row and no detail section, and the number is a real handle the m
 | **378** | the two-arm server corrupts output under heavy concurrent load | beta candidate / correctness | **OPEN** — suspect 1 (the attendance pool's stale pages) is fixed at r363; suspect 2 (the pair itself) still needs a reproducer — §378 |
 | **441** | a `promote-patch.py` tool that executes a promotion re-cut's mechanics from a hand-written placement table | tooling / parked | **PARKED** — the placement judgement stays manual; two automation attempts failed on it — §441 |
 | **472** | native FP8 E4M3 for RDNA4: an FP8 weight type (`GGML_TYPE_F8_E4M3`) plus its WMMA GEMM, the activation staging, `GET_ROWS` and the HF conversion path | parked project (feature) (`wip/fp8-support/`) | **PARKED** — builds and is RDNA4-gated, gate 2 fails (0.69x Q8_0); nothing in `patches/` — §472 |
-| **507** | cross-arch builds/tests for the released BF16 activation changes on `fingon` (gfx1100/RDNA3) and `halo` (gfx1151/RDNA3.5) | validation / owed gate | **OPEN** — series applied/tree matched on both remotes in the campaign session, but the cold rebuild/tests were not completed and the remote checkouts were restored clean — §507 |
 | **508** | BF16 server-MTP short-arm regression vs F32: prefill -3.6 %, MTP decode -11.4 % on Qwen4 Q4_K_M + external MTP head despite identical output/acceptance | investigation / perf finding | **OPEN** — reproducing on r685 and deciding/fixing is owed before BF16 server-MTP can be called at parity — §508 |
 | **509** | BF16-weight (`wtype 2`) HC gates stay on cuBLAS/`DSV4_HC_PRE` rather than the fused `hc_gate_mix` path | accepted optimization gap (by design) | **OPEN** — a BF16-WMMA gate was deliberately not added because it is not chain-exact; revisit only with a chain-exact design — §509 |
 | **511** | Q4KW Path B prefill gap (~3-4 % relative to the old repacked Path A on Q4_K; still +16-22 % vs stock) | performance follow-up / deferred optimization (`archive/work/q4kw-rdna4-general/`) | **OPEN** — maintainer decision 2026-12-29: defer the repacked-layout prefill gap; Path B (stock decode parity + quant freedom) is the selected design and the gap is only relative to Path A, not stock — §511 |
@@ -164,26 +163,6 @@ supersede it.
 at the maintainer's instruction 2026-12-13 (`WORKLOG.md` 261213.002) — the subject is parked, not dead.  The
 campaign record lives in the `wip/fp8-support/` directory, which `AGENTS.md`'s WIP rules keep out of the delivery.
 
-
-### 507. Cross-arch builds/tests for the released BF16 activation changes on `fingon` (gfx1100) and `halo` (gfx1151)
-
-**What is owed.**  The r685 campaign changes (native BF16 result stores/fusions, BF16 GDN/HC/MoE paths, the
-`MUL_MAT_ID` sync gate fix) are validated on gfx1201 only.  In the campaign session the 13-patch series applied
-strictly on both remotes to the campaign tree `68f5d36a941e9de31a7c35dd5c8220807ea049e1`, but the cold rebuilds
-were still running at checkpoint and were stopped; both remote `~/llama.cpp` checkouts were restored clean to
-`rdna-boosts` at `dc4e2bfc4`.  The released r685 tree is `0ac6a157766c866bd56583ba288fa3faea4924d6` (code-identical
-to the campaign tree except one whitespace line).
-
-**Next action.**  On each of `fingon` (gfx1100) and `halo` (gfx1151): checkout the r685 patch set/tag on a
-branch or clean worktree, strict-apply the 21 default blocks at `96585a55b` (tree must match
-`0ac6a157...`), build the whole set (`UI=0` `all`), run the coherence hashes (9B `0fcee4c7c9cb` on gfx1100; 4B
-`7e6229b260f6` / 9B `0fcee4c7c9cb` on gfx1151), the BF16 forced-mode arms and `llama-bench -p 512 -n 32 -r 2
--at f32,bf16` (and `test-backend-ops -o MUL_MAT` / `MUL_MAT_ID` if time allows), check `scripts/check-gpu-faults.sh`,
-then restore both checkouts clean to `rdna-boosts` and leave no builds running.
-
-**Re-entry.**  Any failure of the BF16 changes on gfx1100/gfx1151, or a release gate that requires cross-arch
-coherence on the r685 tree.  Records: `WORKLOG.md` 261228.030/031; campaign `MEASUREMENTS.md` §18
-(`archive/work/bf16-activation-perf/`).
 
 ### 508. BF16 server-MTP short-arm regression vs F32 on Qwen4 Q4_K_M + external MTP head
 

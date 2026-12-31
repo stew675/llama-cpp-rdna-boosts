@@ -17,7 +17,7 @@
 > R2c gfx1151 co-launch never arms on available configs; R2d cat2 reached Flash-Next halo and qkvz Q6_K now
 > reached Flash-Next fingon, `mmid` mark unreached, F32-mix HC write+read fires vs MXFP4 BF16 decline; R2e
 > closed/not justified); R3a/R3c deferred, R3b/R3d closed, R4a closed/R4b candidate, R5/R6/R7 closed, R8
-> record done (`TODO` #507 left OPEN pending maintainer).  No delivery block/option/env/TODO was taken; no
+> record done (`TODO` #507 left OPEN pending maintainer and has since closed at `WORKLOG.md` 261231.012).  No delivery block/option/env/TODO was taken; no
 > `wip/` stub left.  Two candidates remain under `archive/work/rdna3-residuals/patches/` for the maintainer's
 > fold decision (R1 `01c0e8f2…`, R2b `e7176406…`, plus R4b `d84f7742…`).  Records:
 > `archive/work/rdna3-residuals/RESOLUTION.md`, `results/r1-kquant-cublas-gfx1151-shape.md`,
