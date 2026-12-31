@@ -1,0 +1,222 @@
+From 071acdce6e9e7fa4e3379bd71e7c2f44244584d2 Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Wed, 30 Dec 2026 17:25:37 -0800
+Subject: [PATCH] kv-region: a windowed KV keeps the VRAM that a slide releases
+
+When the KV window slides, grow_cells moves its oldest cells from VRAM to system
+RAM and maps the newest ones in VRAM.  The VRAM of the moved cells went back to
+the driver, where the workspace pools could take it.  With the card full, the
+next mapping then failed and grow_regions aborted ("growth refused ... free
+device memory").  The spill and the mapping also ran tensor by tensor, so a
+mapping could not use the VRAM that a later tensor was about to release.
+
+- vmm_remap (device -> host) keeps the released VRAM as a credit of the region:
+  a plain allocation, taken right after the move.  vmm_map gives credits back,
+  oldest first, right before it creates a device mapping.
+- grow_cells first moves the newly spilled cells of every tensor, then maps.
+- Credits are freed with the region.  If one cannot be taken, this is logged
+  once and the slide works as before.
+---
+ ggml/src/ggml-cuda/ggml-cuda-vmm-region.cu | 43 ++++++++++++
+ ggml/src/ggml-cuda/ggml-cuda.cu            | 79 ++++++++++++++--------
+ 2 files changed, 94 insertions(+), 28 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-vmm-region.cu b/ggml/src/ggml-cuda/ggml-cuda-vmm-region.cu
+index 3ea1de759b..8224a8627c 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-vmm-region.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-vmm-region.cu
+@@ -55,6 +55,10 @@ struct ggml_cuda_vmm_region {
+     // device write (see `vmm_attach`)
+     void *   dev_stage       = nullptr;
+     size_t   dev_stage_bytes = 0;
++    // Windowed KV slide credits: the VRAM a device->host flip released, kept as plain allocations so the next
++    // device mapping of this region takes it back instead of whatever else grabbed it meanwhile (a workspace
++    // pool).  The window's committed footprint therefore stays this region's across slides.
++    std::vector<std::pair<void *, size_t>> credits;
+     // DIAGNOSTIC-only scratch for `vmm_fingerprint`: it must NOT use `stage`/`dev_stage`, which hold a flip's
+     // live payload (using them silently corrupted the staged bytes and made the instrument lie).
+     void *   probe_host       = nullptr;
+@@ -287,6 +291,34 @@ struct vmm_reserve_spend {
+     }
+ };
+ 
++// Keep `bytes` of the VRAM a flip just released as a credit (best effort: nothing else runs in between).
++static void vmm_credit_take(ggml_cuda_vmm_region * r, size_t bytes) {
++    void * p = nullptr;
++    if (cudaMalloc(&p, bytes) != cudaSuccess) {
++        (void) cudaGetLastError();
++        static std::atomic<bool> warned{false};
++        if (!warned.exchange(true)) {
++            GGML_LOG_WARN("%s: device %d: could not keep the %.2f MiB a slide released; a later slide at the VRAM "
++                          "limit may be refused\n", __func__, r->device, bytes / 1048576.0);
++        }
++        return;
++    }
++    r->credits.emplace_back(p, bytes);
++}
++
++// Give back credits until at least `bytes` are free for the device mapping about to be created.  Oldest first,
++// so the VRAM the latest flip released is given back last.
++static void vmm_credit_spend(ggml_cuda_vmm_region * r, size_t bytes) {
++    size_t freed = 0;
++    size_t n     = 0;
++    while (freed < bytes && n < r->credits.size()) {
++        (void) cudaFree(r->credits[n].first);
++        freed += r->credits[n].second;
++        n++;
++    }
++    r->credits.erase(r->credits.begin(), r->credits.begin() + n);
++}
++
+ bool vmm_quarantine_enabled() {
+     static const bool on = [] {
+         const char * e = getenv("LLAMA_KV_REGION_QUARANTINE");
+@@ -317,6 +349,10 @@ bool vmm_map(ggml_cuda_vmm_region * r, size_t addr_off, size_t bytes, bool host
+                        __func__, r->device, bytes / 1048576.0, addr_off / 1048576.0, bytes / 1048576.0);
+         return false;
+     }
++    // a device mapping takes the VRAM an earlier slide released (after the hold, so the hold never gets it)
++    if (!host) {
++        vmm_credit_spend(r, bytes);
++    }
+     CUmemAllocationProp prop = {};
+     prop.type          = CU_MEM_ALLOCATION_TYPE_PINNED;
+     // A host-location handle is pinned system RAM granted device access: the device can read AND write it
+@@ -882,6 +918,9 @@ bool vmm_remap(ggml_cuda_vmm_region * r, const vmm_mapping & m, bool host) {
+     if (!vmm_attach(r, saved.off, saved.bytes, host, 0)) {
+         return false;
+     }
++    if (host && !saved.host) {
++        vmm_credit_take(r, saved.bytes);
++    }
+     if (dbg && host) {
+         // CANARY (§3.7.6): overwrite the just-flipped mapping with a known non-zero pattern, so a later change
+         // to it is proof that SOMETHING WROTE there, as opposed to a read returning stale bytes.  This is what
+@@ -1142,6 +1181,10 @@ void ggml_cuda_vmm_region_free(ggml_cuda_vmm_region * r) {
+     }
+     if (r->probe_host != nullptr) { (void) cudaFreeHost(r->probe_host); r->probe_host = nullptr; }
+     if (r->probe_dev  != nullptr) { (void) cudaFree(r->probe_dev);      r->probe_dev  = nullptr; }
++    for (const auto & c : r->credits) {
++        (void) cudaFree(c.first);
++    }
++    r->credits.clear();
+     {
+         std::lock_guard<std::mutex> lock(g_vmm_region_mtx);
+         auto it = std::find(g_vmm_regions.begin(), g_vmm_regions.end(), r);
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index c697f27071..99945c0df3 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -5938,29 +5938,73 @@ static int ggml_backend_cuda_kv_region_grow_cells(ggml_backend_buffer_t buffer,
+         if (stage_on && !batch_writes_spill && ctx->kv_stage != nullptr && ctx->kv_stage->dirty) {
+             stage_refresh_ok = ggml_cuda_kv_stage_mirror_refresh(ctx);
+         }
+-        for (size_t it = 0; it < ctx->vmm_tensors.size(); ++it) {
+-            auto & t = ctx->vmm_tensors[it];
++        // tensor `it`'s spill boundary and VRAM extent for this grow; false = the tensor is not windowed
++        auto window_of = [&](size_t it, size_t & lead_t, size_t & used_up) -> bool {
++            const auto & t = ctx->vmm_tensors[it];
+             if (t.nb1 == 0 || t.cells <= 0) {
+-                continue;
++                return false;
+             }
+             const size_t cells_mapped = std::min<size_t>(n_cells, (size_t) t.cells);
+             // diagnostic: a listed tensor never spills (so its cells are all VRAM, and its "boundary" is 0)
+             const size_t lead_c = ggml_cuda_kv_spill_skip((int) it)
+                     ? 0 : std::min(lead_cells, cells_mapped);
+-            const size_t lead_prev = t.lead_bytes;
+             // the boundary in THIS tensor's bytes, floored to a map unit: down, so the window never shrinks
+-            size_t lead_t = unit != 0 ? (lead_c * t.nb1 / unit) * unit : lead_c * t.nb1;
++            lead_t = unit != 0 ? (lead_c * t.nb1 / unit) * unit : lead_c * t.nb1;
+             if (lead_t < t.lead_bytes) {
+                 lead_t = t.lead_bytes;
+             }
+             // the VRAM extent is rounded UP to a whole unit (never past the tensor), so every mapping this
+             // region makes ends on the unit grid the spill boundary is quantised to
+             const size_t used_bytes = cells_mapped * t.nb1;
+-            size_t used_up = unit != 0 ? ((used_bytes + unit - 1) / unit) * unit : used_bytes;
++            used_up = unit != 0 ? ((used_bytes + unit - 1) / unit) * unit : used_bytes;
+             used_up = std::min(used_up, (size_t) t.cells * t.nb1);
+             if (lead_t > used_up) {
+                 lead_t = used_up;
+             }
++            return true;
++        };
++        // 1. hand the newly-spilled leading cells of EVERY tensor to system RAM before any tensor maps new
++        // VRAM: each device->host flip keeps the VRAM it released as a region credit, and the new device
++        // mappings below spend those credits, so a slide needs no VRAM beyond the committed window even when
++        // the card is otherwise full (one tensor's mapping must not have to wait for a later tensor's flip).
++        for (size_t it = 0; it < ctx->vmm_tensors.size(); ++it) {
++            size_t lead_t = 0, used_up = 0;
++            if (!window_of(it, lead_t, used_up)) {
++                continue;
++            }
++            const auto & t = ctx->vmm_tensors[it];
++            if (lead_t <= t.lead_bytes) {
++                continue;
++            }
++            for (int64_t st = 0; st < t.ne2; ++st) {
++                const size_t off = t.off + (size_t) st * t.nb2;
++                const size_t spill_bytes = lead_t - t.lead_bytes;
++                // item 3 of the campaign's owed list: the spill is PINNED, non-swappable RAM.  Ask the
++                // ceiling first so a run that is about to exhaust RAM says so instead of being OOM-killed.
++                // `ggml_cuda_kv_spill_allow` logs the arithmetic once; say which path stopped here too.
++                if (!ggml_cuda_kv_spill_allow(spill_bytes)) {
++                    GGML_LOG_ERROR("%s: device %d: the KV spill cannot pin %.2f MiB more, so the window "
++                                   "cannot slide; see the LLAMA_KV_SPILL_RAM_PCT ceiling above\n", __func__,
++                                   ctx->device, (double) spill_bytes / 1048576.0);
++                    return -1;
++                }
++                if (!ggml_cuda_vmm_region_ensure_span(ctx->vmm_region, off + t.lead_bytes,
++                            spill_bytes, /*host=*/ true)) {
++                    ggml_backend_cuda_kv_region_log("host growth", ctx, ctx->vmm_region,
++                            off + t.lead_bytes, spill_bytes,
++                            "the PINNED host mapping could not be created (pinned RAM or MemLock "
++                            "exhausted, or the span straddles the region end)");
++                    return -1;
++                }
++            }
++        }
++        for (size_t it = 0; it < ctx->vmm_tensors.size(); ++it) {
++            auto & t = ctx->vmm_tensors[it];
++            size_t lead_t = 0, used_up = 0;
++            if (!window_of(it, lead_t, used_up)) {
++                continue;
++            }
++            const size_t lead_prev = t.lead_bytes;
+             for (int64_t st = 0; st < t.ne2; ++st) {
+                 const size_t off = t.off + (size_t) st * t.nb2;
+                 // never ask the driver for a byte past the reservation: a straddling request is refused, and
+@@ -5982,28 +6026,7 @@ static int ggml_backend_cuda_kv_region_grow_cells(ggml_backend_buffer_t buffer,
+                     ggml_backend_cuda_kv_region_log("growth", ctx, ctx->vmm_region, off, used_up, why);
+                     return -1;
+                 }
+-                // 1. hand the newly-spilled leading cells to system RAM (the slide's forward step)
+-                if (lead_t > t.lead_bytes) {
+-                    const size_t spill_bytes = lead_t - t.lead_bytes;
+-                    // item 3 of the campaign's owed list: the spill is PINNED, non-swappable RAM.  Ask the
+-                    // ceiling first so a run that is about to exhaust RAM says so instead of being OOM-killed.
+-                    // `ggml_cuda_kv_spill_allow` logs the arithmetic once; say which path stopped here too.
+-                    if (!ggml_cuda_kv_spill_allow(spill_bytes)) {
+-                        GGML_LOG_ERROR("%s: device %d: the KV spill cannot pin %.2f MiB more, so the window "
+-                                       "cannot slide; see the LLAMA_KV_SPILL_RAM_PCT ceiling above\n", __func__,
+-                                       ctx->device, (double) spill_bytes / 1048576.0);
+-                        return -1;
+-                    }
+-                    if (!ggml_cuda_vmm_region_ensure_span(ctx->vmm_region, off + t.lead_bytes,
+-                                spill_bytes, /*host=*/ true)) {
+-                        ggml_backend_cuda_kv_region_log("host growth", ctx, ctx->vmm_region,
+-                                off + t.lead_bytes, spill_bytes,
+-                                "the PINNED host mapping could not be created (pinned RAM or MemLock "
+-                                "exhausted, or the span straddles the region end)");
+-                        return -1;
+-                    }
+-                }
+-                // 2. map the newly-used resident cells in VRAM
++                // 2. map the newly-used resident cells in VRAM (spends the credits the flips above left)
+                 const size_t from = std::max(t.dev_bytes, lead_t);
+                 if (used_up > from &&
+                         !ggml_cuda_vmm_region_ensure_span(ctx->vmm_region, off + from, used_up - from, /*host=*/ false)) {
+-- 
+2.53.0
+
