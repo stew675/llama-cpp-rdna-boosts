@@ -14,7 +14,7 @@ oracle and result in this directory as the work proceeds; at close, archive the 
 | `R5` | GDN BF16 activation / gfx11 hi-lo chunked kernel (opt-in path) | I7 | port / parked |
 | `R6` | gate/instrument calibration: `gate-hc-fusions.sh`, `gate-ple-conv.sh` | I9/I4 | tooling — **CLOSED 2026-12-30 (r707)**: see `results/r6-gate-calibration.md` |
 | `R7` | verification gaps: 2-device gfx1100 d64K QSA3, scripted baseline/census harness, fresh halo baselines | I0/I1/I9 | verification / tooling |
-| `R8` | record close-out: reconcile stale "owed/open" notes in the archived campaign and `TODO` follow-ups | campaign | hygiene |
+| `R8` | record close-out: reconcile stale "owed/open" notes in the archived campaign and `TODO` follow-ups | campaign | hygiene — **record work DONE 2026-12-30 (r707)**; `TODO` #507 closure awaits maintainer confirmation — see `results/r8-record-closeout.md` |
 
 ---
 
@@ -157,7 +157,19 @@ do not remove `TODO` #507 without maintainer approval.
 **Oracle / done.**  A recorded baseline/census table with prompt hashes / builds / pins and a repeatable script;
 no delivery code; if a gap is hardware-bound, record the bound in the README/ITEMS and close.
 
-## R8 — record close-out / residual hygiene
+## R8 — record close-out / residual hygiene — record work DONE 2026-12-30
+
+**Result:** `results/r8-record-closeout.md`.  The stale "owed/open" notes in the archived parent record
+(`archive/work/rdna4-to-rdna3/README.md`, `ITEMS.md`, `patches/README.md`) are annotated with their
+resolutions (gfx1100 Flash-Next arm completed in I9/r697; 2-device gfx1100 d64K hardware-bound -> R7a; I8
+credit/fixtures closed at r696 and repack superseded by r700 Path A retirement / Path B -> R3d; I4
+`write_read_norm` root-caused session 2; I2/I6/I7 folded-ready rows noted as shipped in r702).  Archive check:
+`wip/rdna4-to-rdna3/` absent (no stub), 41/41 campaign patch files have a row and matching sha256 in
+`patches/README.md`, no refuted instrument in the delivery, no active candidate unfiled.  Only `TODO` handle
+referenced by the campaign is **#507** (OPEN): left OPEN — closing/re-scoping a `TODO` needs the maintainer's
+confirmation.  No `TODO` row was added, renumbered or closed.
+
+<!-- original register text kept below for reference -->
 
 **Residue from the whole campaign.**  Reconcile stale "owed/open" notes left in the archived campaign and
 delivery records, without editing dated validation records in place:

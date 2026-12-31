@@ -1,5 +1,13 @@
 # rdna4-to-rdna3 — backed-up patch artifacts
 
+**ARCHIVED 2026-12-30 (r702) — campaign complete.**  Post-r702 note (R8 close-out, `wip/rdna3-residuals/`):
+the three folded-ready candidates below — `2026-12-30-i2-qsa-indexer-rdna3.diff`,
+`2026-12-30-i6-moe-plumbing-rdna3.diff` and `2026-12-30-i7-mmvq-rdna35-verify-rpb5-noq8.diff` — **were folded
+by last-touch and shipped in delivery release `v20-96585a55b-r702`**; their per-row "NOT folded" status is the
+pre-r702 session text (kept as the historical snapshot) and the delivery `patches/` are the source of truth.
+The earlier validated r692/r696 work shipped in r692/r696 (rows below); every refuted/experimental instrument
+stays archived here and none is applied by the delivery.  All 41 files have a row and a matching sha256 below.
+
 These are campaign/experimental patches, **not** delivery patches.  **r696 note:** the validated 2026-12-29 items (I5 A+B + indexer4 default, I3 routed k-quants, I4 all-fusions, I8 Q4KW gfx11 opt-in + gfx1151 MMQ_FEW_MULTI) are now **folded and shipped in delivery release `v20-96585a55b-r696`** (see the delivery `patches/`, `results/r696-promotion.md` and the promotion-source row below); the per-session r692 diffs remain as historical snapshots, and I5 C is NOT promoted.  They are copied here so the campaign
 survives across sessions and machines (the delivery set itself lives in `patches/` and is unchanged).
 

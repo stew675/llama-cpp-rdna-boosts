@@ -1,5 +1,18 @@
 # wip/rdna4-to-rdna3 — porting RDNA4-only optimizations to RDNA3 / RDNA3.5
 
+**ARCHIVED 2026-12-30 (r702) — campaign complete.**  The remaining validated work (I2, I6, I7; I9 had no new
+code) was folded by last-touch into existing blocks `0000`/`0003`/`0007`/`0012`/`0014`/`0016` and shipped in
+release `v20-96585a55b-r702`; I1/I3/I4/I5/I8 had shipped in r692/r696.  This directory is the closed record —
+nothing here is applied by the delivery.  Residual cleanup is `wip/rdna3-residuals/` (`R1`-`R8`, archived
+separately at its close).  **Close-out reconciliation (R8, 2026-12-30):** the stale "owed" notes in this record
+are annotated inline below — the gfx1100 Flash-Next arm owed by I1/I6/I3 was completed in I9 (session 9,
+`results/r697-i9-flashnext-rdna3.md`, anchor `7a8734a9f1a6`, load shape `-ncmoe 48 -ot per_layer_token_embd.*=CPU
+--load-mode dio --lazy-mode on`, peak 46 GiB/0 swap); the 2-device gfx1100 d64K arm remains hardware-bound on
+`fingon` (one served dGPU; `wip/rdna3-residuals/` `R7a`); I8's old "RDNA4 repacked-decode re-measure" is closed
+by the r700 Path A retirement (PR #690 declined) with Path B the shipped design (`R3d`); all 41 campaign patch
+artifacts have a row and matching sha256 in [`patches/README.md`](patches/README.md) and no refuted instrument is
+in the delivery.
+
 **Current state (2026-12-30, session 10 + I7 wrap-up, rebased onto r701):** the campaign branch is rebased onto
 **r701** (`v20-96585a55b-r701`, base `96585a55b`, tree `7ed5b6cbe27d723fe8076ea728c25735cc11c617`, derived tip
 `4331694f2`; r701 `origin/main` at `865654e1`, campaign branch replayed onto it — the former r700 session-9 anchor
@@ -188,6 +201,10 @@ Further investigations (all 2026-12-29, r690 build `62296b893`):
   owed (70.62 GiB > 64 GiB host RAM).  The folded candidate's numeric register row used `class=exception`
   naming the maintainer's 2026-12-29 default-on decision (the point is over absolute limits, §46 control
   `0.015607 / 94.449 %`); the general QSA3 fidelity/numeric policy is to be revisited later.
+  **Close-out (R8, 2026-12-30):** the gfx1100 Flash-Next arm was completed in I9 (session 9, r697, anchor
+  `7a8734a9f1a6`; host-expert load shape `-ncmoe 48 -ot per_layer_token_embd.*=CPU --load-mode dio --lazy-mode
+  on`, peak 46 GiB/0 swap) and the 70.62 GiB > 64 GiB bound was refuted; only the 2-device gfx1100 d64K arm
+  remains, hardware-bound (`wip/rdna3-residuals/` R7a).
 
 **Folded into block `0012`, SHIPPED in `v20-96585a55b-r692`:** the source diff
 [`patches/2026-12-29-qsa3-rdna3-default.diff`](patches/2026-12-29-qsa3-rdna3-default.diff) was corrected and
@@ -328,7 +345,8 @@ differing by 1–4 ulp from rocBLAS on gfx1100, but the pre-patch gfx1100 baseli
 `GGML_CUDA_TINY_K_MM=0` also disables `mm_small_k` so it is not a pure tiny-K kill switch (its base reads
 0.001945 / 98.235 % vs the ported arm, PASS); (b) **HC write+read fold reach**: `write_read_norm=0` on the
 host-expert graph (decode/prefill read-norm folds fire; write+read/write did not match — likely split
-boundaries, root-cause owed); (c) **GDN direct store** probe did not reach NemoChonk (`GDN_CONV_DIRECT` served
+boundaries, root-cause owed -> resolved in session 2: MXFP4 BF16 `hc_*_mix` vs F32 on GSQ/Q8_K_XL, see
+`results/r692-nemochonk-i4-session2-fingon.md`); (c) **GDN direct store** probe did not reach NemoChonk (`GDN_CONV_DIRECT` served
 T=2) and was reverted; (d) FFN-act step-6 xsplit/up-act require the RDNA4 grouped MXFP4 `nmx` path, while the
 MMB `ffn_act_f32` path is already active on RDNA3; router+shexp co-launch, mmvq decode folds, MMB MXFP4 tail
 tiling, norm narrow, gfx1151 merge gate/beta gap, I5/I6/I7 all remain open (see `ITEMS.md`).  Nothing was folded
@@ -426,6 +444,10 @@ Session 3 (2026-12-29, r692 tree `e0e7ee1df`, experimental; full record
     cases have m not multiple of 16, so the path is not exercised).  Credit/licensing (`third_party/ruuts/`,
     `CONTRIBUTORS.md`) is owed before promotion.  Q4KW stays **default OFF**, documented in `HIGH-SPEED.md`
     as an opt-in lossy prefill option (maintainer instruction 2026-12-29).
+    **Close-out (R8, 2026-12-30):** both closures happened at r696 — `third_party/ruuts/` + `CONTRIBUTORS.md`
+    credit and the multiple-of-16 weighted `MUL_MAT q4_K` fixtures (present from r695, 3/3 both boxes) are in
+    `v20-96585a55b-r696` (see `ITEMS.md` I8); the old RDNA4 repacked-decode re-measure is closed by the r700
+    Path A retirement / Path B design (`wip/rdna3-residuals/` R3d).
 * **gfx1151 `MMQ_FEW_MULTI`** — one-line `RDNA3_0 || RDNA4` → `RDNA3 || RDNA4` admit in
   `ggml_cuda_mul_mat_q_few_multi_supported`: halo W16 census now logs
   `rdna-few-waves: mmq_few_multi type=q4_K n=2 ncols=16` (and `ncols=12`), text identical
@@ -678,8 +700,8 @@ active I2/I6/I7/I9 backups still pass `git apply --check` on r701), verified the
 
 | id | item | models | status |
 |---|---|---|---|
-| `I0` | baseline/census harness for the model packs on both RDNA3 boxes | all | seed baselines done for Qwen4, NemoChonk (2 packs), Glimmer; Flash-Next on halo only (gfx1100 arm owed) |
-| `I1` | **QSA3 default ON for RDNA3_0** (`fattn-qsa3.cu:801`) | Qwen4 all quants, Flash-Next (GQA-12) | **SHIPPED in `v20-96585a55b-r692` (block `0012`)**; gates/op-matrix/multiseq PASS; residual: 2-device gfx1100 d64K + gfx1100 Flash-Next arms owed |
+| `I0` | baseline/census harness for the model packs on both RDNA3 boxes | all | seed baselines done for Qwen4, NemoChonk (2 packs), Glimmer; Flash-Next on halo only (gfx1100 arm owed -> completed in I9, r697) |
+| `I1` | **QSA3 default ON for RDNA3_0** (`fattn-qsa3.cu:801`) | Qwen4 all quants, Flash-Next (GQA-12) | **SHIPPED in `v20-96585a55b-r692` (block `0012`)**; gates/op-matrix/multiseq PASS; residual: 2-device gfx1100 d64K owed (hardware-bound, R7a); gfx1100 Flash-Next arm completed in I9 |
 | `I2` | Qwen4/Flash-Next QSA/indexer parity: decode crossover, fused-indexer policy, Q8_0-key WMMA4, `indexer_relu_sum` fusion, RDNA3_5 q8 dense decode indexer | Qwen4, Flash-Next | **COMPLETE experimentally (session 8, S12): gfx1100 dense-shortcut always-QSA (+2.2..4.5 %), auto fused-indexer threshold 0 (+0.5..0.6 % deep), decode crossover dense-always confirmed, relu_sum exact/flat (admission reverted), RDNA3_5 q8 dense decode indexer (+0.1..0.7 %, KLD PASS absolute)**; patch `patches/2026-12-30-i2-qsa-indexer-rdna3.diff`; not folded |
 | `I3` | **exact routed-expert INT8-WMMA IQ / Q2_0 / k-quant kernels for gfx11** (`mmq-moe-kq-f16.cu`, `mmq-moe-kq.cu`) | all MoE packs (Flash-Next Q2_0/IQ*, Qwen4 GSQ/Q4_K_XL, NemoChonk GSQ) | **IQ/Q2_0 family SHIPPED in `v20-96585a55b-r692` (block `0016`, S5)**; **routed `Q4_K`/`Q5_K`/`Q6_K` ported experimentally in S8 (op matrix fusion + KLD exact both boxes; fingon +0.8..2.4 % prefill, halo pp512 +0.9..2.8 % / pp4096 neutral/−1 %; not folded); remaining: fold decision + gfx1151 big-tile tuning, `IQ1_M`, gfx1100 Flash-Next arm** |
 | `I4` | NemoChonk/Qwen4/Flash-Next RDNA4-only exact fusions → RDNA3 (GDN front/tail/conv+front/store, FFN-act q8_1/xsplit/up-act, HC read/write norm, mmvq decode folds, router+shexp co-launch, MMB MXFP4 tail tiling) | both families + Flash-Next (BF16 HC) | **SHIPPED in `v20-96585a55b-r696` (blocks `0007`/`0011`/`0012`/`0014`/`0016`/`0019`, S10; exact KLD `-0.000000/100.000 %` gfx1100 and `0.000000/100.000 %` gfx1151 vs all switches off)**; residuals kept: HC write/write+read fold only on F32-mix packs (MXFP4 `hc_*_mix` is BF16), GDN direct-store refuted, shexp co-launch graph-order gap, cat2/mixed + mmid mark unreached, qkvz Q6_K unreached, MMB MXFP4 tail/compact/up-act not justified.  **NemoChonk: session 1 (GDN front/tail/conv+front, HC read-norm/tiny-K) + session 2 (S6b) ported/validated on gfx1100 AND gfx1151 — norm narrow, gfx1151 GDN gate/beta+rows, mmvq folds, qkv direct (Q8_K_XL + BF16 dense opt-in), router+topk bias fold, FFN-act Q8_1/xsplit; text identical, KLD `0.000000/100.000 %` each (qkv `-0.000010`, narrow `-0.000009`), gfx1151 tg1024 +0.15..1.1 % per group, qkv pp512 +1.6..2.1 %; not folded.  Records: `results/r692-nemochonk-i4-fusions-*.md` + `results/r692-nemochonk-i4-session2-*.md`.  Residuals/reach: HC write fold only on F32-mix packs (MXFP4 BF16 mix); GDN direct-store refuted; shexp-down co-launch graph-order gap; MMB MXFP4 tail/compact/up-act dead/not justified; cat2 mixed/mmid mark unreached; qkvz Q6_K unreached; up-act epilogue dead on all arches** |

@@ -57,6 +57,10 @@ settle.
   served dGPU); a gfx1100 arm of Flash-Next is owed (70.62 GiB > 64 GiB host RAM).  Maintainer decision
   2026-12-29: default ON for RDNA3_0 to match the existing RDNA4/RDNA3_5 enablement, with the general QSA3
   fidelity/numeric policy to be revisited later.  **Folded and shipped in `v20-96585a55b-r692`** (block `0012`).
+  **Close-out (R8, 2026-12-30):** the gfx1100 Flash-Next arm was completed in I9 (session 9, r697): it loads
+  with `-ncmoe 48 -ot per_layer_token_embd.*=CPU --load-mode dio --lazy-mode on`, peak 46 GiB RAM / 0 swap,
+  same anchor as halo `7a8734a9f1a6` (`results/r697-i9-flashnext-rdna3.md`) — the 70.62 GiB > 64 GiB bound was
+  wrong.  Only the 2-device gfx1100 d64K arm remains, hardware-bound (one served dGPU; `wip/rdna3-residuals/` R7a).
 
 ## I2 — Qwen4 QSA/indexer parity on RDNA3
 
@@ -131,7 +135,7 @@ q5_K 24/24, q6_K 24/24, fusion q4_K 170/170 both boxes; Qwen4 Q4_K_S/M greedy te
 (Q4_K_S), `-0.000000/99.993 %` (Q4_K_M fingon), `0.000000/99.995 %` (Q4_K_M halo); census q4k/q5k/q6k
 firing; fingon Q4_K_S prefill +0.8..+2.4 %, tg128 flat; halo Q4_K_M pp512 +0.9..+2.8 %, pp2048 +0.5..+0.6 %,
 pp4096 neutral/−1 %; batched S_PP +0.5..+3.5 %; shlib + GPU faults clean.
-**Remaining I3 work:** gfx1151 big-tile tuning (pp4096 neutral/−1 % vs stock routed-compact MMQ) remains a residual; `IQ1_M` still uncovered on both arches (RDNA4 doesn't cover it either); gfx1100 Flash-Next arm still owed.
+**Remaining I3 work:** gfx1151 big-tile tuning (pp4096 neutral/−1 % vs stock routed-compact MMQ) remains a residual; `IQ1_M` still uncovered on both arches (RDNA4 doesn't cover it either); gfx1100 Flash-Next arm still owed.  **Close-out (R8, 2026-12-30):** the gfx1100 Flash-Next arm was measured in I9 (session 9, r697 — `MUL_MAT_ID` 1805/1805, routed-compact MMQ fires for all 7 Flash-Next routed types, `mmid_512_10` +1.2..1.5 %; `results/r697-i9-flashnext-rdna3.md`); the remaining I3 items are the `R4` residuals in `wip/rdna3-residuals/`.
 The shipped IQ/Q2_0 arm is documented in `DIAGNOSTIC.md` §10.12 / `ENVIRONMENT.md` §10.11 with numeric rows
 `r692-routed-iq-gfx11` and `r692-routed-q20-rdna35`.
 
@@ -426,7 +430,10 @@ README §S9; patches `patches/2026-12-29-i5-*.diff`):**
     pp4096 +15.4..15.5 %, tg128 parity**.  Stays opt-in default OFF (lossy prefill family switch), documented
     in `HIGH-SPEED.md` per the maintainer instruction.  Historical session-3 residuals: credit/licensing
     (`third_party/ruuts/`, `CONTRIBUTORS.md`) and the multiple-of-16 weighted `MUL_MAT q4_K` fixture were
-    closed at r696; the RDNA4 arm (Path B, no repack) was not re-measured in that session.
+    closed at r696; the RDNA4 arm (Path B, no repack) was not re-measured in that session.  **Close-out (R8,
+    2026-12-30):** the RDNA4 repacked-decode re-measure is superseded — Path A repack was retired at r700 (PR
+    #690 declined) and Path B (layout-preserving, no repack) is the shipped RDNA4 design; residuals are in
+    `wip/rdna3-residuals/` R3.
 * **Other Glimmer RDNA4/gfx11 gaps:** the r690 Q4_K `2xint2` half-warp loader is the gfx12
   `MMQ_FEW_WMMA_NE == 2` branch (gfx11's mirrored fragment layout needs the full row in both half-warps, so
   it does not port as-is); **`GGML_CUDA_MMQ_FEW_MULTI` gfx1151 gap closed experimentally (2026-12-29,
@@ -489,7 +496,9 @@ counts an unserved iGPU card on `fingon`.
 * **Model:** `/llm/models/Qwen3.8/Flash-Next/GSQ-IQ3_XXS/` (`qwen4exp`, 48 blocks, 24 q / 2 KV = GQA 12,
   head 256, 512 experts / 10 used, **BF16 routers**, GDN hybrid, QSA, HC, PLE, 70.62 GiB with
   `per_layer_token_embd.*=CPU`).  `halo` (gfx1151) loads it; `fingon` gfx1100 arm is owed (needs host-pool
-  streaming or a larger host).
+  streaming or a larger host).  **Close-out (R8, 2026-12-30):** session 9 refuted this bound — the gfx1100 arm
+  runs with `-ncmoe 48 -ot per_layer_token_embd.*=CPU --load-mode dio --lazy-mode on` (peak 46 GiB RAM / 0 swap,
+  anchor `7a8734a9f1a6` == halo); see the I9 record below.
 * **Items it exercises:** `I1` QSA3 GQA-12 prefill (measured on `halo`: on 791/795 vs off 683/700 t/s,
   +14..16 %); `I2` q8_0 indexer keys WMMA4 (RDNA4-only today) and QSA decode crossover; `I3` exact routed
   INT8-WMMA IQ/Q2_0 (gate/up IQ2_XS/IQ2_XXS/IQ3_S/IQ2_S/IQ3_XXS, down IQ4_NL/Q2_0); `I4` BF16 HC weights +
