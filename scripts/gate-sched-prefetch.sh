@@ -49,7 +49,7 @@ NCMOE="${NCMOE:-8}"
 NGEN="${NGEN:-192}"
 PROMPT="${PROMPT:-$REPO_DIR/prompts/code-python.txt}"
 SKIP_META="${SKIP_META:-0}"
-KEEPOUT="${KEEPOUT:-(mktemp -d)}"
+KEEPOUT="${KEEPOUT:-$(mktemp -d)}"
 
 START="$(date '+%Y-%m-%d %H:%M:%S')"
 

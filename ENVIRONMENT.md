@@ -2049,3 +2049,19 @@ The RDNA4 layout-preserving Q4_K/Q5_K/Q6_K prefill added in `v20-96585a55b-r695`
 ## 83. (pointer) RDNA3_5 verify-width row-block rule — a kill switch, not an end-user variable
 
 `GGML_CUDA_MMVQ_RDNA35_VERIFY_RPB` (default ON; `=0` disables the RDNA3_5 verify-width `ncols_dst 5..8` multi-row rows-per-block rule, restoring one row per block) added in `v20-96585a55b-r702` (blocks `0003`/`0014`) is catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §83.  No end-user option, tuning value or CLI flag was added.  Numeric register row `r702-i7-mmvq-rdna35-verify-rpb` (`exact`).
+
+## 84. The `-sm layer` multi-device alloc-sync deferral (`GGML_SCHED_DEFER_ALLOC_SYNC`, block `0019` by last-touch, r705, contributor PR #696) — **opt-in, default OFF**
+
+`GGML_SCHED_DEFER_ALLOC_SYNC=1` lets `ggml_backend_sched_alloc_splits()` skip the full cross-backend synchronize on a non-growing graph re-point when the scheduler has more than one async device and no Meta backend (`-sm layer`), so device 0 can start ubatch N+1 while device 1 finishes N.  While the deferral is active, the two blocking split-input copy fallbacks in `ggml_backend_sched_copy_input()` synchronize their whole destination backend instead of only the current copy-slot event; stream-ordered copies keep their ordering.  The skip never applies on one device or `-sm tensor` (Meta), and a `-lv 4` INFO line prints once per process when it fires: `ggml_backend_sched_alloc_splits: GGML_SCHED_DEFER_ALLOC_SYNC=1: skipped the multi-device sync on a non-growing re-point (N async device(s))`.
+
+**Opt-in default OFF** because the sync it bypasses is the multi-device race guard, and the 3-GPU `-sm layer` arm is not a win on the qwen4exp shape: `TODO` #512 tracks it.  Measured on gfx1201 (`soar`, ROCm 10.2, `ROCBLAS_USE_HIPBLASLT=0`, `MOE_EXPERT_HEATMAP=load`, interleaved):
+
+| shape | off -> on | greedy text |
+|---|---|---|
+| 2x R9700, Flash-Next IQ3_XXS `-sm layer -b/-ub 2048 -c 131072` (`llama-bench -p 8192 -n 128`) | pp8192 2346.75/2361.59 -> **2921.67/2932.00 t/s (+24 %)**; tg128 51.00/50.99 -> **49.88/49.85 t/s (-2.2 %)** | 8K/31K/100K identical (`b2942a391920` / `4e8c5b3d4d89` / `acd9f217ea61`) |
+| 2x R9700, dense Qwen3.8-27B Q8_0 `-sm layer -b/-ub 2048` | pp8192 1890.40/1878.21 -> **2492.83/2503.74 t/s (+32 %)**; tg128 18.98 -> 18.85 (-0.7 %) | identical |
+| 2x R9700, Qwen4-35B-A3B UD-Q4_K_XL `-ncmoe 40 -sm layer -c 32768` | pp3141.8 -> **3789.3 t/s (+21 %)**; tg128 73.9 -> 74.6 | identical (`d249a7c570df`) |
+| 3x R9700, Flash-Next IQ3_XXS `-sm layer` | pp8192 2478.34/2495.70 -> 2560.39/2572.34 t/s (+3 %); tg128 **48.27 -> 38.43/40.07 t/s (-17..-20 %)** | identical; no GPU faults |
+| 3x R9700, dense 27B Q8_0 / Qwen4 host experts | pp +8 % / +3 %; tg -1 % / flat | identical |
+
+The variable is read once per process; unset or `0` keeps the full sync on every arm.  Gate `scripts/gate-sched-defer-alloc.sh` (gate **95**) pins default-OFF silence, the 2-device census and text identity, 1-device and `-sm tensor` inertness, the 3-device opt-in census/text and a clean GPU journal.

@@ -15,6 +15,67 @@ index below.  That is the whole roll-over: one move, one row.
 
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
+## 261230.018 (r705) -- PR #696 integrated: opt-in `-sm layer` multi-device alloc-sync deferral (`GGML_SCHED_DEFER_ALLOC_SYNC`, default OFF); 2-GPU prefill +21..+32 %, 3-GPU Flash-Next decode -17..-20 % recorded as TODO #512; folded into block `0019`; release `v20-96585a55b-r705` prepared
+
+**Assessment (contributor PR #696, `@briansp2020`, branch `wip/defer-alloc-sync-r701`, base r701).**  One file
+`ggml/src/ggml-backend.cpp`: `GGML_SCHED_DEFER_ALLOC_SYNC=1` (opt-in, default off) makes
+`ggml_backend_sched_alloc_splits()` skip the full multi-device synchronize when `buffers_grown == false` and no
+Meta backend is present (`-sm layer`, >1 async device), and makes the two blocking split-input copy fallbacks in
+`ggml_backend_sched_copy_input()` synchronize their whole destination backend while the skip is active.  The PR
+measured 2x R9700 Flash-Next IQ3_XXS `-sm layer -ub 2048 -b 2048 -c 131072`: pp 8K/31K/100K +19/+22/+21 %,
+decode -1-2 %; it disclosed 3 GPUs, other models, several slots and host experts as untested.
+
+**Claims reproduced and the 3-GPU finding (gfx1201 `soar`, ROCm 10.2, pins `ROCBLAS_USE_HIPBLASLT=0
+MOE_EXPERT_HEATMAP=load`, interleaved).**  **2x R9700 `-sm layer`**: Flash-Next `llama-bench -p 8192 -n 128`
+pp8192 2346.75/2361.59 -> **2921.67/2932.00 t/s (+24 %)**, tg128 51.00/50.99 -> 49.88/49.85 (-2.2 %), greedy
+8K/31K/100K identical (`b2942a391920` / `4e8c5b3d4d89` / `acd9f217ea61`); dense Qwen3.8-27B Q8_0 pp8192
+1890.40/1878.21 -> **2492.83/2503.74 (+32 %)**, tg128 18.98 -> 18.85; Qwen4-35B-A3B UD-Q4_K_XL `-ncmoe 40` pp
+3141.8 -> **3789.3 (+21 %)**, tg flat.  **3x R9700 `-sm layer`**: Flash-Next pp8192 2478.34/2495.70 ->
+2560.39/2572.34 (+3 %) but tg128 **48.27 -> 38.43/40.07 (-17..-20 %)** (`llama-cli` 8K decode 46.2 -> 38.5);
+greedy text identical on 8K/31K/100K and no GPU faults; dense 27B pp +8 % / tg -1 %, Qwen4 host experts pp +3 %
+/ tg flat.  The 3-GPU decode regression was reported to the contributor and filed as `TODO` #512 (maintainer
+confirmed the filing); the switch ships **opt-in default OFF** (maintainer decision), not default-on.
+
+**Adaptations.**  Gated the two `copy_input` full-backend synchronizations on a scheduler
+`defer_alloc_sync_active` flag set only when the skip actually ran, so 1-device and `-sm tensor` (Meta) are
+truly inert (the submitted patch changed them whenever the env was set); switched to `GGML_ENV_STR`; added the
+one-time `-lv 4` activation census.  Added gate 95 `scripts/gate-sched-defer-alloc.sh`, `ENVIRONMENT.md` /
+`DIAGNOSTIC.md` §84, `TODO` #512, `CONTRIBUTORS.md` PR #696 and the archived submission
+`archive/work/pr-696-defer-alloc-sync-r701/RESOLUTION.md` (no stub).  Also fixed
+`scripts/gate-sched-prefetch.sh`'s literal `KEEPOUT="(mktemp -d)"` default expansion (stray directory on a
+host run).  PR #696 merged into `main` (`b4e71d35`) for the formal merged-PR acknowledgement.
+
+**Fold (no new block/renumber/retirement/`0300` tree change).**  Folded with
+`scripts/fold-into-blocks.py --fix-whitespace` (last-touch) onto r704 (`base` `96585a55b`, old tip `51967c036`,
+new tree `27d7f748d03a372ec548be28810d4a78ae0e2851`, derived tip `c02a23451`): `0019`
+`ggml/src/ggml-backend.cpp`; 20 official + `0300` = 21 default blocks, 0 optional; rung reconciliation 0
+unexplained / 0 moved / 1 new env (`GGML_SCHED_DEFER_ALLOC_SYNC`), closure 17 within ratchet 32, block syntax 73
+within 76, whitespace OK, hub churn 0.
+
+**Validation (tree `27d7f748d03a372ec548be28810d4a78ae0e2851`, derived tip `c02a23451`, release
+`v20-96585a55b-r705`).**  Whole-set clean `~/bin/build-llama-rocm` (`CLEAN=1`) rc 0 on gfx1201, gfx1100 (`fingon`)
+and gfx1151 (`halo`); `check-shlib-symbols.sh` 16/16 on all three;
+`check-gen-docs.sh` OK; `check-offline-tests.sh` PASS (4 environment-exempt); `check-credit.sh --strict` PASS
+(67 handles / 274 rows / 0 debt); `check-numeric-policy.py` OK (109 rows); `gate-optional-build.sh` SKIP (0
+optional); `scripts/validate-set.sh` PASS (strict 21/21 fresh-tarball apply, tree match, whitespace OK, closure
+17 within ratchet 32, block syntax 73 within 76, rung 0 unexplained / 0 moved / 1 new env, hub churn 0);
+canonical `gate-prefill-logits.sh` **0.000000 / 100.000 %**; coherence 4B Q8_0 `111 chars sha=7e6229b260f6`
+(1-GPU layer + 3-GPU tensor) and 9B `116 chars sha=0fcee4c7c9cb` on `fingon`; MTP four-axis Protocol A
+(Qwen3.6-35B-A3B UD-Q4_K_M, 1 GPU, `-n 3000`, bf16 KV, `-b/-ub 1024`, draft-mtp n3 vs none) `none == draft-mtp`
+all axes (R `8910 2410a21f3f75`, P `5910 4ee8cc6513e5`, C `12666 cc067c8ccfd9`, K `2167 5ebd156073f6`);
+`llama-batched-bench -npp 16 -ntg 32 -npl 1,4,8` (Qwen3.8-27B Q8_0, 3-GPU tensor, q8_0 KV) rc 0 (TG 32.47 /
+143.38 / 228.14 t/s); gate 95 `gate-sched-defer-alloc.sh` **PASS** on 3x R9700 (1-device and 2-device tensor
+inert, 2-device layer default/`=0` silent and `=1` one `(2 async device(s))` census with identical text
+`56c8c4e51a4c`, 3-device `=1` `(3 async device(s))`, journal clean) and 1-device PASS on `fingon` (9B) and
+`halo`; `gate-sched-prefetch.sh` **PASS** (A 3118 inputs after compute, `=0` 0, tensor 3118, dense 0, journal
+clean); `gate-two-lane-prefill.sh` **PASS 15/15** (engaged text `86b7f9b5aa80`, journal clean); GPU journals
+clean on all three boxes.
+
+**Records.**  `patches/README.md` 261230.018; `INVARIANTS.md` r705; `CONTRIBUTORS.md` PR #696;
+`ENVIRONMENT.md`/`DIAGNOSTIC.md` §84; `TODO.md` #512; `MANIFESTS.md` gate 95 row + current release;
+`benchmarks/2026-12-30-pr696-defer-alloc-sync.md`;
+`archive/work/pr-696-defer-alloc-sync-r701/RESOLUTION.md`; `wip/CAMPAIGNS.md` archived note.
+
 ## 261230.017 (r704) -- release actions: `v20-96585a55b-r704` tagged/pushed, personal fork `rdna-boosts` refreshed and pushed, GitHub Release published; container image publish/verify owed
 
 **Release state.**  Promotion commit `4833cb813dfc28fbe51aaccda6246c4a4dca0375` on `main` (pushed to

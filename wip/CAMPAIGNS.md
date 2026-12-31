@@ -1,3 +1,17 @@
+> **ARCHIVED (2026-12-30, r705): PR #696 `defer-alloc-sync-r701` landed in block `0019` (opt-in, default OFF)** --
+> contributor PR #696 (`@briansp2020` `register`) was merged into `main` (`b4e71d35`) for the formal merged-PR
+> acknowledgement, then folded into existing block `0019` by last-touch: `ggml_backend_sched_alloc_splits()`
+> skips the full multi-device sync on a non-growing re-point under opt-in `GGML_SCHED_DEFER_ALLOC_SYNC=1`
+> (`-sm layer`, >1 async device, non-Meta; default OFF), and the two blocking `ggml_backend_sched_copy_input()`
+> fallbacks synchronize their whole destination backend only while the skip is active; a one-time `-lv 4`
+> census names the async device count.  2x R9700 gfx1201 prefill +21..+32 % (Flash-Next +24 %, dense 27B +32 %,
+> Qwen4 host experts +21 %) with bit-identical greedy text; 3x R9700 Flash-Next decode -17..-20 %
+> (tg128 48.27 -> 38.43/40.07) recorded as `TODO` #512.  Release `v20-96585a55b-r705` prepared (tree
+> `27d7f748d03a372ec548be28810d4a78ae0e2851`, derived tip `c02a23451`); submission moved whole to
+> `archive/work/pr-696-defer-alloc-sync-r701/RESOLUTION.md`; record `WORKLOG.md` 261230.018,
+> `INVARIANTS.md` r705, `ENVIRONMENT.md`/`DIAGNOSTIC.md` §84, `patches/README.md` 261230.018,
+> `benchmarks/2026-12-30-pr696-defer-alloc-sync.md`.
+>
 > **ARCHIVED (2026-12-30, r704): PR #695 `attn-24w-gfx11-r700` landed in block `0016`** --
 > contributor PR #695 (`@briansp2020` `register`) was merged into `main` for the formal merged-PR
 > acknowledgement, then folded into existing block `0016` by last-touch: `ggml/src/ggml-cuda/fattn-prefill-rdna3.cu`

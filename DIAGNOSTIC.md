@@ -3440,3 +3440,7 @@ The RDNA3_5 mmvq weight-parameter table applies the multi-row rows-per-block dec
 | variable | default | class | what it does |
 |---|---|---|---|
 | `GGML_CUDA_MMVQ_RDNA35_VERIFY_RPB` | **on** (RDNA3_5 only) | **kill-switch** | `=0` restores the pre-r702 single-row launch for the RDNA3_5 verify band (`ncols_dst 5..8`): the host rows-per-block policy helper forces 1, the verify-band `rpb_w` guard and the row-concat matcher read the same helper, and `launch_ksplit` passes template `rows_per_block=1` so the launch grid and the device kernel agree (`getenv` is host-only; the kernel body reads its template argument).  Default ON gives the multi-row rule (Glimmer `npl=8` TG 88.85/88.79 vs 65.67/65.42 t/s, NemoChonk GSQ 166.47/163.76 vs 160.25/157.64; `npl=4` flat).  RDNA4 and RDNA3_0 are untouched.  Inert on every other arch. |
+
+## 84. (pointer) The `-sm layer` multi-device alloc-sync deferral (`GGML_SCHED_DEFER_ALLOC_SYNC`, block `0019` by last-touch, r705, contributor PR #696) — an opt-in user variable, not a diagnostic
+
+`GGML_SCHED_DEFER_ALLOC_SYNC=1` (default OFF) is catalogued in [`ENVIRONMENT.md`](ENVIRONMENT.md) §84.  The `-lv 4` activation census is `ggml_backend_sched_alloc_splits: GGML_SCHED_DEFER_ALLOC_SYNC=1: skipped the multi-device sync on a non-growing re-point (N async device(s))`; gate `scripts/gate-sched-defer-alloc.sh` (gate 95).

@@ -31,7 +31,7 @@ still means the same subject after that item is closed and removed from this fil
 
 ## The open list
 
-**Next free handle: `#512`** — take this number for a new row and increment this line.  It is a bookmark, not an
+**Next free handle: `#513`** — take this number for a new row and increment this line.  It is a bookmark, not an
 item: it has no row and no detail section, and the number is a real handle the moment a row takes it.
 
 | # | subject | kind | status |
@@ -44,6 +44,7 @@ item: it has no row and no detail section, and the number is a real handle the m
 | **509** | BF16-weight (`wtype 2`) HC gates stay on cuBLAS/`DSV4_HC_PRE` rather than the fused `hc_gate_mix` path | accepted optimization gap (by design) | **OPEN** — a BF16-WMMA gate was deliberately not added because it is not chain-exact; revisit only with a chain-exact design — §509 |
 | **510** | enable `--bimodal on` for multi-device layer and tensor splits (`-sm layer` / `-sm tensor`) | feature follow-up / deferred multi-device support | **OPEN** — the r693 promotion restricts `--bimodal` to one physical discrete GPU and WARN-disables it on split/Meta layouts; multi-device design and validation are deferred — §510 |
 | **511** | Q4KW Path B prefill gap (~3-4 % relative to the old repacked Path A on Q4_K; still +16-22 % vs stock) | performance follow-up / deferred optimization (`archive/work/q4kw-rdna4-general/`) | **OPEN** — maintainer decision 2026-12-29: defer the repacked-layout prefill gap; Path B (stock decode parity + quant freedom) is the selected design and the gap is only relative to Path A, not stock — §511 |
+| **512** | `-sm layer` multi-device alloc-sync deferral (`GGML_SCHED_DEFER_ALLOC_SYNC`) regresses Flash-Next decode on 3 GPUs (-17..-20 %) | performance follow-up / opt-in default off (`archive/work/pr-696-defer-alloc-sync-r701/`) | **OPEN** — shipped opt-in default OFF at r705; 2-GPU prefill +21..+32 % validated, 3-GPU Flash-Next tg128 48.3 -> 38.4/40.1 t/s; fix for 3+ devices or gate to 2 devices — §512 |
 
 **Two allocation mistakes are on the record, and both are left in place because renumbering would break the dated
 records** (the commit messages that cite them are immutable).  The r187-r189 sessions allocated `#190`-`#196` (and
@@ -274,6 +275,34 @@ no numeric or decode regression is acceptable.  WIP only — nothing in `patches
 
 **Record.**  `archive/work/q4kw-rdna4-general/README.md` (session 5 Path A-vs-B measurements), `WORKLOG.md`
 261229.026/.027/.028.
+
+### 512. `-sm layer` multi-device alloc-sync deferral regresses Flash-Next decode on 3 GPUs
+
+**Status.** Opened at the maintainer's request on 2026-12-30 when r705 shipped contributor PR #696
+(`GGML_SCHED_DEFER_ALLOC_SYNC=1`) as opt-in default OFF (`ENVIRONMENT.md`/`DIAGNOSTIC.md` §84,
+`archive/work/pr-696-defer-alloc-sync-r701/RESOLUTION.md`).  The opt-in skips the full multi-device sync in
+`ggml_backend_sched_alloc_splits()` on a non-growing graph re-point and forces the two blocking
+`ggml_backend_sched_copy_input()` fallbacks to synchronize their whole destination backend while active.
+
+**Measured (gfx1201 `soar`, ROCm 10.2, `ROCBLAS_USE_HIPBLASLT=0`, `MOE_EXPERT_HEATMAP=load`).**  The 2-GPU arms
+are a strong prefill win and bit-neutral: Flash-Next IQ3_XXS `-sm layer -b/-ub 2048 -c 131072` pp8192
+2346.75/2361.59 -> 2921.67/2932.00 t/s (+24 %), tg128 51.00/50.99 -> 49.88/49.85 (-2.2 %); dense Qwen3.8-27B
+Q8_0 pp8192 1890.40/1878.21 -> 2492.83/2503.74 (+32 %), tg128 18.98 -> 18.85; Qwen4-35B-A3B UD-Q4_K_XL
+`-ncmoe 40` pp 3141.8 -> 3789.3 (+21 %), tg flat; greedy text identical on 8K/31K/100K prompts.  On **3x R9700
+`-sm layer`** the same Flash-Next shape reads pp8192 2478.34/2495.70 -> 2560.39/2572.34 (+3 %) but tg128
+**48.27 -> 38.43/40.07 t/s (-17..-20 %)**; `llama-cli` 8K decode 46.2 -> 38.5 t/s; greedy text identical on
+8K/31K/100K and no GPU faults.  Dense 27B on 3 GPUs reads pp +8 % / tg -1 %, Qwen4 host experts pp +3 % / tg
+flat.  `-sm tensor` and 1 GPU are inert (gate 95 census absent).
+
+**Next action.** Diagnose why the deferral loses ~17-20 % decode on a 3-GPU `-sm layer` qwen4exp/PLE shape (the
+full-backend sync in the two `copy_input` fallbacks is the prime suspect), then either fix it for 3+ devices or
+gate the skip to 2 async devices and keep 3+ on the full sync; extend gate 95's 3-device arm with a
+rate/threshold check if the fix lands.
+
+**Re-entry.** Any 3-GPU `-sm layer` Flash-Next decode arm or a change to `sched_defer_alloc_sync()` /
+`ggml_backend_sched_alloc_splits()` / `ggml_backend_sched_copy_input()`.  Records: `WORKLOG.md` 261230.018,
+`INVARIANTS.md` r705, `ENVIRONMENT.md`/`DIAGNOSTIC.md` §84, `benchmarks/2026-12-30-pr696-defer-alloc-sync.md`,
+`archive/work/pr-696-defer-alloc-sync-r701/RESOLUTION.md`.
 
 ---
 

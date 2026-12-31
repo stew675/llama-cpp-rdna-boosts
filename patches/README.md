@@ -53,6 +53,34 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261230.018 amendment (r705, contributor PR #696, register @briansp2020): opt-in `-sm layer` multi-device alloc-sync deferral (`GGML_SCHED_DEFER_ALLOC_SYNC`, default OFF) (`0019`)
+
+**What it carries.**  Contributor PR #696 (`@briansp2020`, base r701) adds an opt-in, default-OFF scheduler
+switch in `ggml/src/ggml-backend.cpp`: `GGML_SCHED_DEFER_ALLOC_SYNC=1` skips the full cross-backend synchronize
+in `ggml_backend_sched_alloc_splits()` on a non-growing re-point when the scheduler has >1 async device and no
+Meta backend (`-sm layer`), so device 0 can start ubatch N+1 while device 1 finishes N; while the skip is active
+the two non-stream-ordered `ggml_backend_sched_copy_input()` fallbacks synchronize their whole destination
+backend instead of only the current copy-slot event.  One `-lv 4` INFO line reports the activation and its async
+device count.  PR #696 was merged into `main` for the formal merged-PR acknowledgement (`b4e71d35`), then folded
+by last-touch (`scripts/fold-into-blocks.py --fix-whitespace`) onto r704 (`base` `96585a55b`, old tip
+`51967c036`, new tree `27d7f748d03a372ec548be28810d4a78ae0e2851`, derived tip `c02a23451`): `0019`
+`ggml/src/ggml-backend.cpp`; no block added/renumbered/retired, `0300` tree unchanged, one new env var
+(`GGML_SCHED_DEFER_ALLOC_SYNC`), one new `TODO` (#512).
+
+**Adaptation and findings.**  Kept the switch **opt-in default OFF** per the maintainer's decision (r705), not
+flipped default-on, because the bypassed sync is the multi-device race guard.  Gated the two `copy_input`
+fallback syncs on a scheduler `defer_alloc_sync_active` flag set only when the skip actually ran, so 1-device and
+`-sm tensor` (Meta) arms are truly unchanged; used `GGML_ENV_STR` and added the activation census.  Measured on
+gfx1201 (`soar`, ROCm 10.2, pins `ROCBLAS_USE_HIPBLASLT=0 MOE_EXPERT_HEATMAP=load`): 2x R9700 `-sm layer`
+Flash-Next IQ3_XXS `-b/-ub 2048 -c 131072` pp8192 2346.75/2361.59 -> **2921.67/2932.00 t/s (+24 %)**, tg128
+51.00/50.99 -> 49.88/49.85 (-2.2 %), greedy 8K/31K/100K identical; dense Qwen3.8-27B Q8_0 pp8192
+1890.40/1878.21 -> **2492.83/2503.74 (+32 %)**, tg128 18.98 -> 18.85; Qwen4-35B-A3B UD-Q4_K_XL `-ncmoe 40` pp
+3141.8 -> **3789.3 (+21 %)**, tg flat.  **3x R9700 `-sm layer` Flash-Next pp +3 % but tg128 48.27 ->
+38.43/40.07 (-17..-20 %)** (greedy text identical, no GPU faults); dense 27B pp +8 % / tg -1 %, Qwen4 host
+experts pp +3 % / tg flat.  The 3-GPU decode regression is recorded as `TODO` #512 and reported to the
+contributor.  Gate 95 `scripts/gate-sched-defer-alloc.sh` added; `ENVIRONMENT.md`/`DIAGNOSTIC.md` §84,
+`INVARIANTS.md` r705, `benchmarks/2026-12-30-pr696-defer-alloc-sync.md`.
+
 ### 261230.016 amendment (r704, contributor PR #695, register @briansp2020): RDNA3_0 prefill attention handles 24 tokens per block (three staged tiles between two barriers) (`0016`)
 
 **What it carries.**  Contributor PR #695 (`@briansp2020`, base r703) rewrites the prefill path of
@@ -8356,6 +8384,8 @@ that option and keeps the C-API `moe_cache = 1` branch documented.
 **Gate** `scripts/gate-two-lane-prefill.sh` (gate 67, 15/15 on gfx1201; `--self-test` on the pre-r502 build).
 
 **r572 amendment (contributor PR #569, @zhq445078388).**  `ggml_backend_sched_pipe_begin()` resets `sched->pipe_n_host = 0` at split-scan entry so stale split ids from a refused `stage_buffer()` / a previous graph cannot be matched by the next graph; OS-independent.
+
+**r705 amendment (contributor PR #696, @briansp2020).**  `GGML_SCHED_DEFER_ALLOC_SYNC=1` (opt-in, default OFF) skips the full multi-device sync in `ggml_backend_sched_alloc_splits()` on a non-growing re-point for `-sm layer` (>1 async device, non-Meta), with the two blocking `ggml_backend_sched_copy_input()` fallbacks synchronizing their whole destination backend only while the skip is active and a one-time `-lv 4` activation census; 2x R9700 prefill +21..+32 % with bit-identical text, 3x R9700 Flash-Next decode -17..-20 % (`TODO` #512).  Details/evidence: 261230.018 amendment above; `INVARIANTS.md` r705.
 
 **r632 amendment (contributor PR #637, @zhq445078388).**  Cap the slab-inactive (WDDM / `GGML_CUDA_SLAB=0` / declined slab) pipeline staging depth against live free-VRAM headroom minus the optional-allocation floor (`GGML_CUDA_OPTIONAL_ALLOC_MIN_FREE_MIB` ladder), degrade cleanly to depth 0 (serial/gather), re-enable on recovery and re-cap/release dropped slots when a held ring grows; kill switch `GGML_SCHED_PIPE_WDDM_CAP=0` restores the exact pre-patch legacy depth path; slab-active devices return before any memory query (`DIAGNOSTIC.md` §31; `INVARIANTS.md` r632).
 
