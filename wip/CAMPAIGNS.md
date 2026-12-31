@@ -1,3 +1,12 @@
+> **ARCHIVED (2026-12-31, r709): PR #699 `kv-seq-index-r707` landed in blocks `0012` + `0014`** --
+> contributor PR #699 (`@briansp2020` `register`) was merged into `main` (`067f350b`) and folded by last-touch:
+> `seq_rm_scan()` walks the per-sequence position index under the parked-region bound and the first mask row of
+> a sequence comes from the cell bitmap plus near-batch cells (`LLAMA_KV_MASK_BITS=0` restores the old loop;
+> removal has no switch), with `tests/test-kv-cache.cpp` coverage added for `seq_bits` and bounded `seq_rm`.
+> Release `v20-96585a55b-r709` prepared (tree `6d3e07980646863e8a42be5a175772c59ba995ed`, derived tip
+> `505e56edf`); submission archived at `archive/work/pr-699-kv-seq-index-r708/RESOLUTION.md`; record
+> `WORKLOG.md` 261231.004, `INVARIANTS.md` r709, `patches/README.md` 261231.004.
+
 > **ARCHIVED (2026-12-31, r707): `rdna3-residuals/` closed and moved to [`../archive/work/rdna3-residuals/RESOLUTION.md`](../archive/work/rdna3-residuals/RESOLUTION.md)** --
 > the residual-cleanup campaign seeded 2026-12-30 after the `rdna4-to-rdna3` promotion closed all items: R1
 > gfx1151 dense-Q4_K/Q6_K hipBLASLt route **shape predicate validated** (`K % 1024 == 512`, RDNA3_5 only;

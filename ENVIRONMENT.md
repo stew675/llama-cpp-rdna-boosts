@@ -2073,3 +2073,7 @@ The RDNA4 layout-preserving Q4_K/Q5_K/Q6_K prefill added in `v20-96585a55b-r695`
 | 3x R9700, dense 27B Q8_0 / Qwen4 host experts | pp +8 % / +3 %; tg -1 % / flat | identical |
 
 The variable is read once per process; unset or `0` keeps the full sync on every arm.  Gate `scripts/gate-sched-defer-alloc.sh` (gate **95**) pins default-OFF silence, the 2-device census and text identity, 1-device and `-sm tensor` inertness, the 3-device opt-in census/text and a clean GPU journal.
+
+## 85. (pointer) KV sequence-index removals and bitmap first mask row — a kill switch, not an end-user variable
+
+`LLAMA_KV_MASK_BITS` (default ON; `=0` restores the full-column loop for the first attention-mask row) added in `v20-96585a55b-r709` (contributor PR #699, blocks `0012` + `0014`) is catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §85.  No end-user option, tuning value or CLI flag was added.

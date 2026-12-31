@@ -1,4 +1,4 @@
-From 9c75b97aa59e946ba7da788d2ffcd8a9c6d3862d Mon Sep 17 00:00:00 2001
+From 18d2da4321178789cd9a7639587614c1009461b3 Mon Sep 17 00:00:00 2001
 From: Stew Forster <ci@rdna-boosts.invalid>
 Date: Sun, 6 Dec 2026 22:37:43 -0600
 Subject: [PATCH 12/20] rdna-boosts: block 0012: the model/loader/graph/context
@@ -600,7 +600,7 @@ Nano UD-Q4_K_XL 2x R9700 -sm tensor q8_0 -ub 1024 vs LLAMA_NEMOCHONK_SPARSE_ATTN
  src/llama-kv-cache-iswa.h                     |     3 +
  src/llama-kv-cache.cpp                        |   237 +-
  src/llama-kv-cache.h                          |   192 +-
- src/llama-kv-cells.h                          |   142 +
+ src/llama-kv-cells.h                          |   155 +-
  src/llama-kv-mask.cpp                         |   224 +-
  src/llama-kv-park.cpp                         |   596 +
  src/llama-kv-region.cpp                       |   717 +
@@ -645,7 +645,7 @@ Nano UD-Q4_K_XL 2x R9700 -sm tensor q8_0 -ub 1024 vs LLAMA_NEMOCHONK_SPARSE_ATTN
  tests/test-batch-alloc.cpp                    |    54 +
  tests/test-fusion-gate-beta-multiseq.cpp      |    28 +
  tests/test-kq-derived-multistream.cpp         |   629 +
- tests/test-kv-cache.cpp                       |    56 +-
+ tests/test-kv-cache.cpp                       |    99 +-
  tests/test-lazy-reader.cpp                    |   437 +
  tests/test-llama-archs.cpp                    |   166 +-
  tests/test-logits-width-probe.cpp             |    24 +
@@ -656,7 +656,7 @@ Nano UD-Q4_K_XL 2x R9700 -sm tensor q8_0 -ub 1024 vs LLAMA_NEMOCHONK_SPARSE_ATTN
  tests/test-sched-nosplit.cpp                  |   788 +
  tools/cli/cli.cpp                             |     6 +
  tools/completion/completion.cpp               |     8 +-
- 170 files changed, 50146 insertions(+), 2261 deletions(-)
+ 170 files changed, 50200 insertions(+), 2263 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/gdn-conv-body.inc
  create mode 100644 ggml/src/ggml-cuda/moe-host-pool-overflow-plan.h
  create mode 100644 ggml/src/ggml-cuda/moe-span-ring-plan.h
@@ -52433,7 +52433,7 @@ index ac6904c84..3c6bf8c20 100644
      // see llama_kv_cache::get_prev_tokens()
      void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
 diff --git a/src/llama-kv-cells.h b/src/llama-kv-cells.h
-index a24609436..394798047 100644
+index a24609436..45b918537 100644
 --- a/src/llama-kv-cells.h
 +++ b/src/llama-kv-cells.h
 @@ -10,6 +10,7 @@
@@ -52613,7 +52613,26 @@ index a24609436..394798047 100644
          seq[i].reset(seq_id);
          seq_pos_dec(seq_id, i);
  
-@@ -338,6 +444,9 @@ public:
+@@ -313,7 +419,8 @@ public:
+ 
+     // remove seq_id from its cells at positions in [p0, p1)
+     // return the lowest index of a cell that becomes empty, or size() if none does
+-    uint32_t seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
++    // only cells below index lim are looked at (a parked sequence owns the ones above)
++    uint32_t seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1, uint32_t lim = UINT32_MAX) {
+         assert(seq_id >= 0);
+         assert(seq_id < LLAMA_MAX_SEQ);
+ 
+@@ -324,7 +431,7 @@ public:
+             const uint32_t i = it->second;
+             ++it; // advance first: seq_rm(i, seq_id) erases this entry from sp
+ 
+-            if (seq_rm(i, seq_id)) {
++            if (i < lim && seq_rm(i, seq_id)) {
+                 res = std::min(res, i);
+             }
+         }
+@@ -338,6 +445,9 @@ public:
  
          if (seq[i].test(seq_id)) {
              seq_pos_rm(i);
@@ -52623,7 +52642,7 @@ index a24609436..394798047 100644
              seq[i].reset();
  
              seq[i].set(seq_id);
-@@ -348,6 +457,9 @@ public:
+@@ -348,6 +458,9 @@ public:
  
          if (seq[i].any()) {
              seq_pos_rm(i);
@@ -52633,7 +52652,7 @@ index a24609436..394798047 100644
              seq[i].reset();
  
              pos[i] = -1;
-@@ -372,6 +484,11 @@ public:
+@@ -372,6 +485,11 @@ public:
          return seq[i].count();
      }
  
@@ -52645,7 +52664,7 @@ index a24609436..394798047 100644
      // the full set of sequences this cell is visible to
      const seq_set_t & seq_get_all(uint32_t i) const {
          assert(i < pos.size());
-@@ -387,6 +504,21 @@ public:
+@@ -387,6 +505,21 @@ public:
          return seq[i].test(seq_id);
      }
  
@@ -52667,7 +52686,22 @@ index a24609436..394798047 100644
      }
  
      // the (pos, cell) pairs of sequence seq_id, ordered by position
-@@ -423,6 +555,10 @@ public:
+@@ -397,6 +530,14 @@ public:
+         return seq_pos[seq_id];
+     }
+ 
++    // bit i%64 of word i/64 is set if cell i carries sequence seq_id; empty if the sequence never had a cell
++    const std::vector<uint64_t> & seq_bits_get(llama_seq_id seq_id) const {
++        assert(seq_id >= 0);
++        assert(seq_id < LLAMA_MAX_SEQ);
++
++        return seq_bits[seq_id];
++    }
++
+     // the token of the cell of sequence seq_id at the largest position <= p
+     // when several cells share that position, the one with the highest index wins
+     // return LLAMA_TOKEN_NULL if the sequence has no cell at or before p
+@@ -423,6 +564,10 @@ public:
  
          seq[i].set(seq_id);
          seq_pos_inc(seq_id, i);
@@ -52678,7 +52712,7 @@ index a24609436..394798047 100644
      }
  
      // return the sequence id of this cell
-@@ -620,6 +756,9 @@ public:
+@@ -620,6 +765,9 @@ public:
          has_shift = true;
  
          if (pos[i] < 0) {
@@ -52688,7 +52722,7 @@ index a24609436..394798047 100644
              seq[i].reset();
              pos[i] = -1;
              shift[i] = 0;
-@@ -684,6 +823,9 @@ private:
+@@ -684,6 +832,9 @@ private:
      // the bitset seq[i] tells us which sequences are currently occupying the i-th cell
      std::vector<seq_set_t> seq;
  
@@ -68966,13 +69000,64 @@ index 000000000..615dd9e1a
 +    return 0;
 +}
 diff --git a/tests/test-kv-cache.cpp b/tests/test-kv-cache.cpp
-index dcaa2bc59..d95a2cb6b 100644
+index dcaa2bc59..17986b805 100644
 --- a/tests/test-kv-cache.cpp
 +++ b/tests/test-kv-cache.cpp
-@@ -50,6 +50,54 @@ int main() {
-         GGML_ASSERT(rows == expected);
-     }
+@@ -17,6 +17,17 @@ static void init_model(llama_model & model, uint32_t n_layer) {
+     model.layers.resize(n_layer);
+ }
  
++static void check_seq_bits(const llama_kv_cells & cells, llama_seq_id n_seq) {
++    for (llama_seq_id s = 0; s < n_seq; ++s) {
++        const auto & bits = cells.seq_bits_get(s);
++        GGML_ASSERT(bits.empty() || bits.size() == (cells.size() + 63)/64);
++        for (uint32_t i = 0; i < cells.size(); ++i) {
++            const bool bit = i/64 < bits.size() && ((bits[i/64] >> (i%64)) & 1) != 0;
++            GGML_ASSERT(bit == cells.seq_has(i, s));
++        }
++    }
++}
++
+ int main() {
+     for (int bit = 0; bit < 64; ++bit) {
+         GGML_ASSERT(ctz64(uint64_t{1} << bit) == bit);
+@@ -48,6 +59,86 @@ int main() {
+              2,  4,  5, 70, 71,
+         };
+         GGML_ASSERT(rows == expected);
++        check_seq_bits(cells, 3);
++    }
++
++    {
++        // remove seq_id from [p0, p1) only below the cell-index bound lim (parked cells sit above it)
++        llama_kv_cells cells;
++        cells.resize(32);
++        auto add = [&](uint32_t i, llama_pos pos, llama_seq_id seq) {
++            cells.pos_set(i, pos);
++            cells.seq_add(i, seq);
++        };
++
++        add( 2, 10, 0);
++        add(20, 11, 0); // in range but above lim: stays
++        add( 4, 12, 0);
++        add( 4,  0, 1); // shared with seq 1: seq 0 leaves, the cell stays
++        add( 7, 20, 0); // out of range: stays
++
++        check_seq_bits(cells, 2);
++        GGML_ASSERT(cells.seq_rm(0, 10, 13, 16) == 2);
++        GGML_ASSERT(!cells.seq_has(2, 0) && cells.is_empty(2));
++        GGML_ASSERT(cells.seq_has(20, 0));
++        GGML_ASSERT(!cells.seq_has(4, 0) && cells.seq_has(4, 1));
++        GGML_ASSERT(cells.seq_has(7, 0));
++        check_seq_bits(cells, 2);
++
++        // the unbounded form (default lim) removes the cell above 16 too
++        GGML_ASSERT(cells.seq_rm(0, 10, 13) == 20);
++        GGML_ASSERT(cells.is_empty(20));
++        GGML_ASSERT(cells.seq_has(7, 0));
++        check_seq_bits(cells, 2);
++    }
++
 +    {
 +        // move a set of cells in bulk to a new range, including cells that overlap the source and a cycle
 +        llama_kv_cells cells;
@@ -69019,12 +69104,11 @@ index dcaa2bc59..d95a2cb6b 100644
 +
 +        const auto & sp2 = cells.seq_pos_get(2);
 +        GGML_ASSERT(sp2.size() == 1 && sp2.begin()->first == 101 && sp2.begin()->second == 3);
-+    }
-+
-     llama_backend_init();
++        check_seq_bits(cells, 3);
+     }
  
-     {
-@@ -82,11 +130,13 @@ int main() {
+     llama_backend_init();
+@@ -82,11 +173,13 @@ int main() {
                      errors.clear();
                      llama_context * ctx = llama_init_from_model(model.get(), params);
                      GGML_ASSERT(ctx == nullptr);

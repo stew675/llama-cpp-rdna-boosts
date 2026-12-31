@@ -1,4 +1,4 @@
-From bc5f7ec2b6a4b68ba9dffe6e39323138cd2087be Mon Sep 17 00:00:00 2001
+From b80779cdf1c26cfdcf3e17dbcaa6130aa53e67f5 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:54 -0600
 Subject: [PATCH 14/20] rdna-boosts: block 0014: the streamed KV: the growable
@@ -109,9 +109,9 @@ r658 (block split for contributor PR #665): `cells_move()` also calls `kv_pool_i
  src/llama-expert-gtt.cpp                      |   51 +
  src/llama-expert-tier.cpp                     |  367 ++
  src/llama-graph.cpp                           |   92 +-
- src/llama-kv-cache.cpp                        |   44 +-
+ src/llama-kv-cache.cpp                        |   79 +-
  src/llama-kv-cache.h                          |   25 +-
- src/llama-kv-park.cpp                         |    6 +
+ src/llama-kv-park.cpp                         |   37 +-
  src/llama-kv-region.cpp                       |  758 +++
  src/llama-kv-region.h                         |   49 +
  src/llama-memory-hybrid-idx.cpp               |   41 +
@@ -126,7 +126,7 @@ r658 (block split for contributor PR #665): `cells_move()` also calls `kv_pool_i
  tests/test-recurrent-state-depth.cpp          |    1 +
  tests/test-spec-type-exclusion.cpp            |   83 +
  tests/test-speculative-adaptive.cpp           |  235 +
- 43 files changed, 10650 insertions(+), 578 deletions(-)
+ 43 files changed, 10689 insertions(+), 605 deletions(-)
  create mode 100644 common/fit-draft-balance.h
  create mode 100644 tests/test-fit-draft-balance.cpp
 
@@ -12275,7 +12275,7 @@ index cb1bdb335..2c505e716 100644
  
      auto * kq_mask = mask ? mask : inp->self_attn_mask.raw;
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index 4edd0fee8..6e0aadefd 100644
+index 4edd0fee8..0d59ab72d 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -423,6 +423,7 @@ llama_kv_cache::llama_kv_cache(
@@ -12333,7 +12333,49 @@ index 4edd0fee8..6e0aadefd 100644
      GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
  
      int32_t * data = (int32_t *) dst->data;
-@@ -3028,6 +3036,21 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
+@@ -1972,6 +1980,41 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T *
+                 }
+             }
+ 
++            // the first row of a sequence, columns = cells: from the sequence's cell bitmap, then the cells near the batch's
++            // positions from its position index (the loop below reads every cell).  LLAMA_KV_MASK_BITS=0: the loop
++            static const bool from_bits = [] { const char * e = getenv("LLAMA_KV_MASK_BITS"); return e == nullptr || atoi(e) != 0; }();
++            if (!alibi && !swa && !is_2d && !prev && rows == nullptr && from_bits) {
++                T * row = data + idst;
++                std::fill(row, row + n_kv, mask_drop);
++
++                const auto & bits = cells.seq_bits_get(seq_id);
++                const int64_t n_words = std::min<int64_t>(bits.size(), (n_kv + 63)/64);
++                for (int64_t w = 0; w < n_words; ++w) {
++                    const uint64_t word = bits[w];
++                    const int64_t  n    = std::min<int64_t>(64, n_kv - 64*w);
++                    if (word == ~0ull) {
++                        std::fill(row + 64*w, row + 64*w + n, mask_keep);
++                    } else if (word != 0) {
++                        for (int64_t b = 0; b < n; ++b) {
++                            if ((word >> b) & 1) {
++                                row[64*w + b] = mask_keep;
++                            }
++                        }
++                    }
++                }
++
++                const auto & sp = cells.seq_pos_get(seq_id);
++                for (auto it = sp.rbegin(); it != sp.rend() && it->first + (int32_t) (n_swa + 32) >= seq_pos_min[seq_id]; ++it) {
++                    if (it->second < n_kv) {
++                        idxs.push_back(it->second);
++                        if (causal && it->first > p1) {
++                            row[it->second] = mask_drop;
++                        }
++                    }
++                }
++                continue;
++            }
++
+             for (uint32_t jj = 0; jj < n_kv; ++jj) {
+                 // column of the mask
+                 uint32_t c = jj;
+@@ -3028,6 +3071,21 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
  bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo) {
      auto & cells = v_cells[strm];
  
@@ -12355,7 +12397,7 @@ index 4edd0fee8..6e0aadefd 100644
      // batch the scatter reads per contiguous run of destination indices
      // from inclusive, to exclusive - same convention as cell_ranges_t
      // contiguous cells yield a single run covering the whole block
-@@ -3192,6 +3215,9 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
+@@ -3192,6 +3250,9 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
          }
      }
  
@@ -12365,7 +12407,7 @@ index 4edd0fee8..6e0aadefd 100644
      return true;
  }
  
-@@ -3372,8 +3398,18 @@ bool llama_kv_cache_context::apply() {
+@@ -3372,8 +3433,18 @@ bool llama_kv_cache_context::apply() {
      // wip/kv-residency (TODO #117): this is the last point before the graph is built, and `n_kv` is the PADDED
      // extent its views use -- so it is also exactly the extent the region must have mapped.  Growing to the
      // used cells instead would leave a kernel reading unmapped VA (a GPU fault, not an error).  The used
@@ -12458,7 +12500,7 @@ index 3c6bf8c20..10608c78a 100644
      // the K/V views of the compact pool (same 4-D layout as get_k/get_v, n_kv = the pool's cells)
      ggml_tensor * get_k_pool(ggml_context * ctx, int32_t il) const;
 diff --git a/src/llama-kv-park.cpp b/src/llama-kv-park.cpp
-index 586767519..3e8a906e9 100644
+index 586767519..3cb87b771 100644
 --- a/src/llama-kv-park.cpp
 +++ b/src/llama-kv-park.cpp
 @@ -137,6 +137,7 @@ void llama_kv_cache::cells_move(const std::vector<uint32_t> & src, uint32_t dst)
@@ -12490,6 +12532,45 @@ index 586767519..3e8a906e9 100644
  
      // wip/kv-residency (TODO #118): a park MOVES cells, and park_bound() is the top of the CACHE -- above the cell
      // watermark a growable/windowed region has mapped.  The move is `ggml_backend_tensor_copy` (the copy engine),
+@@ -533,34 +539,11 @@ bool llama_kv_cache::can_park() const {
+ // seq_rm's scan for one sequence, bounded by the parked region (patch-restructure T5: moved out of `seq_rm`).
+ // Returns the lowest freed cell, or `cells.size()` when nothing was freed.
+ uint32_t llama_kv_cache::seq_rm_scan(llama_kv_cells & cells, llama_seq_id seq_id, llama_pos p0, llama_pos p1) const {
+-    // This SUPERSEDES the R09 adoption of upstream #32380's `seq_rm(seq_id, p0, p1)` for this call site:
+-    // that API walks the per-sequence index and has no notion of the parked region, so it would scan -- and
+-    // could free -- the cells a parked idle slot owns.  Block 12's scan is bounded by `park_bound()`
+-    // instead, which is both the correctness requirement (a parked cell belongs to no live sequence) and
+-    // the point of the bound (issue #273: 245760 cells scanned per speculative step for a 10.5K sequence).
+-    // A future upstream `seq_rm_below(seq_id, p0, p1, lim)` would be the fast form of the same thing.
+-    uint32_t new_head = cells.size();
+-
+-    // only the used range can match: an empty cell's pos is -1 (bounds taken before the loop changes them).
+-    // Parked sequences (seq_park) hold the cells from park_bound() up and no other sequence has a cell there, so a
+-    // sequence that is not parked stops below the bound -- the range get_n_kv() decodes over.  Without that a parked
+-    // idle slot at the top of the cache made every removal scan the whole cache (issue #273: 245760 cells scanned
+-    // per speculative step while the live sequence held 10.5K).
++    // Walks the sequence's position index, so a removal costs the cells it removes, not the cells in use: a speculative
++    // step drops a few drafted tokens.  Parked sequences (seq_park) hold the cells from park_bound() up and no other
++    // sequence has a cell there, so a sequence that is not parked stops below the bound (issue #273).
+     const bool below_park = !parked.empty() && parked.count(seq_id) == 0;
+-    const uint32_t i_end = below_park ? cells.used_max_p1_below(park_bound()) : cells.used_max_p1();
+-    for (uint32_t i = cells.used_min(); i < i_end; ++i) {
+-        if (!cells.pos_in(i, p0, p1)) {
+-            continue;
+-        }
+-
+-        if (cells.seq_has(i, seq_id) && cells.seq_rm(i, seq_id)) {
+-            if (new_head == cells.size()) {
+-                new_head = i;
+-            }
+-        }
+-    }
+-
+-    return new_head;
++    return cells.seq_rm(seq_id, p0, p1, below_park ? park_bound() : cells.size());
+ }
+ 
+ 
 diff --git a/src/llama-kv-region.cpp b/src/llama-kv-region.cpp
 index 040bb5e56..fcfa9eecf 100644
 --- a/src/llama-kv-region.cpp

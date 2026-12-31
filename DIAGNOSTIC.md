@@ -3446,3 +3446,11 @@ The RDNA3_5 mmvq weight-parameter table applies the multi-row rows-per-block dec
 ## 84. (pointer) The `-sm layer` multi-device alloc-sync deferral (`GGML_SCHED_DEFER_ALLOC_SYNC`, block `0019` by last-touch, r705, contributor PR #696) — an opt-in user variable, not a diagnostic
 
 `GGML_SCHED_DEFER_ALLOC_SYNC=1` (default OFF) is catalogued in [`ENVIRONMENT.md`](ENVIRONMENT.md) §84.  The `-lv 4` activation census is `ggml_backend_sched_alloc_splits: GGML_SCHED_DEFER_ALLOC_SYNC=1: skipped the multi-device sync on a non-growing re-point (N async device(s))`; gate `scripts/gate-sched-defer-alloc.sh` (gate 95).
+
+## 85. The r709 KV sequence-index removals and bitmap first mask row (blocks `0012` + `0014`, r709, contributor PR #699) — default-on kill switch
+
+`seq_rm_scan()` now walks the per-sequence position index under the parked-region bound (`seq_rm(seq_id, p0, p1, lim)`) instead of scanning every used cell, and the first attention-mask row of each sequence is built from the per-sequence cell bitmap (`seq_bits`) plus the near-batch cells from the position index instead of scanning every column.  SWA, M-RoPE, ALiBi and row-gathered masks keep the existing loop.  Both paths are CPU-side cell/mask bookkeeping with no kernel or arithmetic change; the removal has no switch because it is an exact replacement of the full used-cell scan.
+
+| variable | default | class | what it does |
+|---|---|---|---|
+| `LLAMA_KV_MASK_BITS` | **on** | **kill-switch** | `0` restores the full-column loop that builds the first attention-mask row of each sequence; unset or non-zero builds that row from the sequence cell bitmap plus the near-batch cells.  Covers the `!alibi`, `!swa`, `!is_2d`, `!prev`, row-less case only.  Verified text-identical on coherence (4B Q8_0) and a ~15k-token MTP draft-rollback arm; `tests/test-kv-cache.cpp` covers `seq_bits_get` consistency and the bounded `seq_rm` overload. |
