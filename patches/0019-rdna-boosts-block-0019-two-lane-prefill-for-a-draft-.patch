@@ -1,4 +1,4 @@
-From 31267c16c0ce5fe1ae3c1c1c0c12885b54f0ea4d Mon Sep 17 00:00:00 2001
+From c1a14ff44edfdd6c3c805895dd45269c06920eca Mon Sep 17 00:00:00 2001
 From: stew675 <stew675@users.noreply.github.com>
 Date: Tue, 15 Dec 2026 09:03:03 -0600
 Subject: [PATCH 19/20] rdna-boosts: block 0019: two-lane prefill for a
@@ -86,18 +86,18 @@ delivery cache active it keeps the r664 name-based down split, which measured sl
 Pool-backed masters still skip the split.  Scheduler-only and exact (same greedy text on default vs
 kill-switch arms); no new env var, option or #define.
 ---
- common/arg.cpp                     |   39 +
+ common/arg.cpp                     |   40 +
  common/common.cpp                  |    3 +
  common/common.h                    |   13 +
  ggml/include/ggml-backend.h        |   46 +
  ggml/src/ggml-backend-impl.h       |   13 +
- ggml/src/ggml-backend-meta.cpp     |   10 +-
+ ggml/src/ggml-backend-meta.cpp     |   64 +-
  ggml/src/ggml-backend.cpp          | 2140 +++++++++++++++++++++++++++-
  ggml/src/ggml-cpu/ggml-cpu.cpp     |    7 +
  ggml/src/ggml-cuda/ggml-cuda.cu    |  195 ++-
  ggml/src/ggml-rpc/ggml-rpc.cpp     |    3 +
  include/llama.h                    |   17 +
- src/llama-context.cpp              |   68 +-
+ src/llama-context.cpp              |   92 +-
  src/llama-context.h                |   43 +
  src/llama-cparams.h                |    3 +
  src/llama-ext.h                    |   17 +
@@ -109,13 +109,13 @@ kill-switch arms); no new env var, option or #define.
  tools/server/README.md             |   13 +-
  tools/server/server-context.cpp    |  106 +-
  tools/server/server-slot-sched.cpp |    1 +
- 23 files changed, 2766 insertions(+), 86 deletions(-)
+ 23 files changed, 2836 insertions(+), 95 deletions(-)
 
 diff --git a/common/arg.cpp b/common/arg.cpp
-index 731ecdad2..6a30c3cfe 100644
+index 731ecdad2..f6cf70dc5 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
-@@ -1939,6 +1939,37 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -1939,6 +1939,38 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              }
          }
      ).set_env("LLAMA_ARG_KV_REGION_POOL"));
@@ -136,8 +136,9 @@ index 731ecdad2..6a30c3cfe 100644
 +        {"--bimodal"}, "[on|off]",
 +        string_format("bimodal MoE prefill arena: on a multi-batch prefill, evict the partial MoE expert arena "
 +                      "and pin as many COMPLETE expert layers as fit as identity-resident for the prompt; "
-+                      "the heat-seeded arena is rebuilt at the prefill -> decode drop.  Supported on a single "
-+                      "discrete GPU only; other layouts log a WARN and disable it (default: %s).  OFF by default.",
++                      "the heat-seeded arena is rebuilt at the prefill -> decode drop.  Supported on discrete "
++                      "GPU device(s): one GPU, a -sm layer split, or a -sm tensor split over discrete GPUs; "
++                      "integrated/non-discrete devices log a WARN and disable it (default: %s).  OFF by default.",
 +                      params.bimodal ? "on" : "off"),
 +        [](common_params & params, const std::string & value) {
 +            if (common_arg_utils::is_truthy(value)) {
@@ -153,7 +154,7 @@ index 731ecdad2..6a30c3cfe 100644
      add_opt(common_arg(
          {"--kv-offload-dir"}, "DIR",
          "keep the K/V of sparse attention layers in a file in DIR, mapped to host memory (errors on unsupported models; Linux and macOS only, default: off)",
-@@ -2664,6 +2695,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -2664,6 +2696,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
          }
      ).set_env("LLAMA_ARG_NO_HOST"));
      add_opt(common_arg(
@@ -323,20 +324,73 @@ index 2013b17c6..36540b5a5 100644
  
  
 diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
-index cb1f8f133..ec6c8611d 100644
+index cb1f8f133..4224156c1 100644
 --- a/ggml/src/ggml-backend-meta.cpp
 +++ b/ggml/src/ggml-backend-meta.cpp
-@@ -415,6 +415,9 @@ static const ggml_backend_device_i ggml_backend_meta_device_iface = {
+@@ -337,6 +337,41 @@ static void ggml_backend_meta_device_slab_set_stage_unit(ggml_backend_dev_t dev,
+     }
+ }
+ 
++// --bimodal: the expert cache is process-global, so the Meta wrapper answers from its child devices
++// (enter once through any child; active if any child reports the global state).
++static bool ggml_backend_meta_device_moe_cache_bimodal_enter(ggml_backend_dev_t dev) {
++    ggml_backend_meta_device_context * ctx = (ggml_backend_meta_device_context *) dev->context;
++    bool any = false;
++    for (ggml_backend_dev_t d : ctx->simple_devs) {
++        if (ggml_backend_dev_moe_cache_bimodal_enter(d)) {
++            any = true;
++        }
++    }
++    return any;
++}
++
++static bool ggml_backend_meta_device_moe_cache_bimodal_active(ggml_backend_dev_t dev) {
++    ggml_backend_meta_device_context * ctx = (ggml_backend_meta_device_context *) dev->context;
++    for (ggml_backend_dev_t d : ctx->simple_devs) {
++        if (ggml_backend_dev_moe_cache_bimodal_active(d)) {
++            return true;
++        }
++    }
++    return false;
++}
++
++// The slab is armed process-wide on CUDA, but the meta wrapper must still forward the answer so the
++// generic transport selector's "slab enabled but no region carved" rule sees the children.
++static bool ggml_backend_meta_device_slab_enabled(ggml_backend_dev_t dev) {
++    ggml_backend_meta_device_context * ctx = (ggml_backend_meta_device_context *) dev->context;
++    for (ggml_backend_dev_t d : ctx->simple_devs) {
++        if (ggml_backend_dev_slab_enabled(d)) {
++            return true;
++        }
++    }
++    return false;
++}
++
+ static void ggml_backend_meta_device_slab_narrow2_floor(ggml_backend_dev_t dev, size_t bytes) {
+     // forward to the simple devices: the meta device owns no slab of its own
+     ggml_backend_meta_device_context * ctx = (ggml_backend_meta_device_context *) dev->context;
+@@ -394,7 +429,7 @@ static const ggml_backend_device_i ggml_backend_meta_device_iface = {
+     /* .slab_stage_region     = */ ggml_backend_meta_device_slab_stage_region,
+     /* .slab_set_stage_cap    = */ ggml_backend_meta_device_slab_set_stage_cap,
+     /* .slab_set_stage_unit   = */ ggml_backend_meta_device_slab_set_stage_unit,
+-    /* .slab_enabled         = */ nullptr,
++    /* .slab_enabled         = */ ggml_backend_meta_device_slab_enabled,
+     /* .slab_stage_slots      = */ ggml_backend_meta_device_slab_stage_slots,
+     // The optional hooks appended to `ggml_backend_device_i` after the slab ones: the meta device owns no host
+     // master, no heat prior and no GTT store of its own -- host experts are backed by the simple devices' own
+@@ -415,6 +450,11 @@ static const ggml_backend_device_i ggml_backend_meta_device_iface = {
      /* .gtt_store_arena                = */ nullptr,
      /* .gtt_store_free_bytes           = */ nullptr,
      /* .gtt_store_arena_min            = */ nullptr,
 +    /* .mem_pool_separate              = */ nullptr,
 +    /* .event_elapsed_time             = */ nullptr,
 +    /* .moe_cache_host_pool_verdict    = */ nullptr,
++    /* .moe_cache_bimodal_enter        = */ ggml_backend_meta_device_moe_cache_bimodal_enter,
++    /* .moe_cache_bimodal_active       = */ ggml_backend_meta_device_moe_cache_bimodal_active,
  };
  
  bool ggml_backend_dev_is_meta(ggml_backend_dev_t dev) {
-@@ -2858,7 +2861,12 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
+@@ -2858,7 +2898,12 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
  static enum ggml_status ggml_backend_meta_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor) {
      GGML_ASSERT(ggml_backend_buffer_is_meta(buffer));
      ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) buffer->context;
@@ -350,6 +404,35 @@ index cb1f8f133..ec6c8611d 100644
      return ggml_backend_meta_buffer_init_tensor_impl(buf_ctx->get_simple_tensor_container(tensor), tensor);
  }
  
+@@ -6110,10 +6155,10 @@ static bool ggml_backend_meta_moe_cache_take_over(ggml_backend_t backend, const
+     if (!ggml_backend_buffer_is_meta(weight_cpy->buffer)) {
+         return false;
+     }
+-    const ggml_backend_meta_split_state ss = ggml_backend_meta_get_split_state(weight_cpy, /*assume_sync =*/ false);
+-    if (ss.n_segments != 1 || ss.nr[0] != 1 || ss.axis < 0 || ss.axis >= GGML_MAX_DIMS) {
+-        return false;
+-    }
++    // No contiguous-axis-1 restriction here: a fused/segmented host table (`ffn_gate_up_exps`,
++    // ss.n_segments > 1) is registered per device with its slice list, and the simple CUDA take-over is
++    // keyed on (host master, device) and sets the alias for that device's simple tensor.  All-or-nothing
++    // across the split keeps the identity redirect consistent with the Meta consumer.
+     const size_t n_backends = ggml_backend_meta_n_backends(backend);
+     bool all = true;
+     for (size_t j = 0; j < n_backends; j++) {
+@@ -6140,10 +6185,9 @@ static bool ggml_backend_meta_moe_cache_in_place(ggml_backend_t backend, const s
+     if (!ggml_backend_buffer_is_meta(weight_cpy->buffer)) {
+         return false;
+     }
+-    const ggml_backend_meta_split_state ss = ggml_backend_meta_get_split_state(weight_cpy, /*assume_sync =*/ false);
+-    if (ss.n_segments != 1 || ss.nr[0] != 1 || ss.axis < 0 || ss.axis >= GGML_MAX_DIMS) {
+-        return false;
+-    }
++    // A fused/segmented table is registered per device with its slice list and its identity arena holds
++    // this device's whole slice, so the simple in-place predicate answers it exactly like an unfused table
++    // (it is keyed on the host master + this device).  Every device must agree (all-or-nothing).
+     const size_t n_backends = ggml_backend_meta_n_backends(backend);
+     bool any = false;
+     for (size_t j = 0; j < n_backends; j++) {
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
 index bd89f439d..daf0f8c5c 100644
 --- a/ggml/src/ggml-backend.cpp
@@ -3440,10 +3523,10 @@ index f83b9f676..18ac4fb62 100644
  
      // r143: the inverse of the preflight -- the model that registered host-resident expert tables is going
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index d1d1a6572..2bea76272 100644
+index d1d1a6572..f947bae21 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -731,6 +731,31 @@ llama_context::llama_context(
+@@ -731,6 +731,55 @@ llama_context::llama_context(
      cparams.embeddings_nextn_masked = false;
      cparams.offload_kqv             = params.offload_kqv;
      cparams.two_lane_prefill        = params.two_lane_prefill;
@@ -3454,20 +3537,44 @@ index d1d1a6572..2bea76272 100644
 +            // the bimodal arena policy is defined for.
 +            cparams.bimodal = false;
 +        } else {
-+            // --bimodal is supported on ONE discrete GPU only.  Layer/tensor splits
-+            // (including a Meta wrapper) and integrated devices are refused here; the option is turned
-+            // off with a warning rather than changing the transport/arena behaviour on those layouts.
-+            const bool one_phys = model.n_devices_split() == 1 && model.devices.size() == 1 &&
-+                                  !model.devices[0].is_meta;
-+            const bool discrete = one_phys &&
-+                                  ggml_backend_dev_type(model.devices[0].dev) == GGML_BACKEND_DEVICE_TYPE_GPU;
-+            if (!discrete) {
-+                const char * why = !one_phys ? "multi-device / split layout (layer, tensor or meta split)"
-+                                  : ggml_backend_dev_type(model.devices[0].dev) == GGML_BACKEND_DEVICE_TYPE_IGPU
-+                                      ? "integrated GPU (shared host/device memory)"
-+                                      : "non-discrete device";
-+                LLAMA_LOG_WARN("%s: --bimodal is only supported on a single discrete GPU; disabling it (%s)\n",
-+                               __func__, why);
++            // --bimodal requires discrete GPU device(s) only: one GPU, a -sm layer split, or a
++            // -sm tensor / Meta split over discrete GPUs.  Integrated/non-discrete devices (and a
++            // CPU-only model) are refused here; the option is turned off with a warning rather than
++            // changing the transport/arena behaviour on those layouts.
++            bool         all_discrete = !model.devices.empty();
++            const char * why          = all_discrete ? nullptr : "no GPU device";
++            auto check_dev = [&](ggml_backend_dev_t dev) {
++                const auto type = ggml_backend_dev_type(dev);
++                if (type == GGML_BACKEND_DEVICE_TYPE_GPU) {
++                    return;
++                }
++                all_discrete = false;
++                if (why == nullptr) {
++                    why = type == GGML_BACKEND_DEVICE_TYPE_IGPU
++                              ? "integrated GPU (shared host/device memory)"
++                              : "non-discrete device";
++                }
++            };
++            for (const auto & mdev : model.devices) {
++                if (mdev.is_meta) {
++                    const size_t n = ggml_backend_meta_dev_n_devs(mdev.dev);
++                    if (n == 0) {
++                        all_discrete = false;
++                        if (why == nullptr) {
++                            why = "empty Meta split";
++                        }
++                        continue;
++                    }
++                    for (size_t j = 0; j < n; ++j) {
++                        check_dev(ggml_backend_meta_dev_simple_dev(mdev.dev, j));
++                    }
++                } else {
++                    check_dev(mdev.dev);
++                }
++            }
++            if (!all_discrete) {
++                LLAMA_LOG_WARN("%s: --bimodal requires discrete GPU device(s) only; disabling it (%s)\n",
++                               __func__, why != nullptr ? why : "non-discrete device");
 +                cparams.bimodal = false;
 +            }
 +        }
@@ -3475,7 +3582,7 @@ index d1d1a6572..2bea76272 100644
      cparams.no_perf                 = params.no_perf;
  
      // +1: id n_layer() taps the output of the last layer ("input" of the head)
-@@ -1385,6 +1410,15 @@ llama_context::llama_context(
+@@ -1385,6 +1434,15 @@ llama_context::llama_context(
                  const bool merge_up_gate = merge_env == nullptr || merge_env[0] == '\0' || atoi(merge_env) != 0;
                  slice = model.max_host_expert_slice_bytes();
                  split_bytes = model.max_host_expert_split_bytes(merge_up_gate);
@@ -3491,7 +3598,7 @@ index d1d1a6572..2bea76272 100644
                  if (split_bytes > 0) {
                      n_slots = ggml_backend_dev_slab_stage_slots(stage_dev);
                      if (n_slots == 0) {
-@@ -1426,7 +1460,8 @@ llama_context::llama_context(
+@@ -1426,7 +1484,8 @@ llama_context::llama_context(
                          // + 256-byte pipeline packing alignment + h2d_stage_buffer slack) per staged input, so
                          // slab stage slots always accept padded alloc_bytes without refusal.  A merged up+gate
                          // split carries two inputs and needs two tails.
@@ -3501,7 +3608,7 @@ index d1d1a6572..2bea76272 100644
                          const size_t tail_reserve = 2048 * n_inputs;
                          unit += tail_reserve;
                          size_t vram_cap = (size_t) -1;
-@@ -4401,6 +4436,21 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
+@@ -4401,6 +4460,21 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
              ggml_backend_sched_drop_buffers(sched.get());
          }
      }
@@ -3523,7 +3630,7 @@ index d1d1a6572..2bea76272 100644
      if (drop_now && lane == 0) {
          ggml_backend_sched_drop_buffers(sched.get());
          // re-reserve the widest post-prefill (verify) layout so the first decode graphs fit.
-@@ -5093,6 +5143,20 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -5093,6 +5167,20 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
      const uint32_t n_tokens_all  = balloc->get_n_tokens();
      const uint32_t n_outputs_all = balloc->get_n_outputs();
  
@@ -3544,7 +3651,7 @@ index d1d1a6572..2bea76272 100644
      if (output_all) {
          // require that all tokens are output
          if (n_outputs_all != n_tokens_all) {
-@@ -6790,6 +6854,7 @@ uint64_t llama_state_seq_compat_id(const llama_context * ctx) {
+@@ -6790,6 +6878,7 @@ uint64_t llama_state_seq_compat_id(const llama_context * ctx) {
      add(cparams.n_threads);
      add(cparams.n_threads_batch);
      add(cparams.rs_replay);
@@ -3552,7 +3659,7 @@ index d1d1a6572..2bea76272 100644
      add(cparams.spec_draft_kv_window);
      add(cparams.kv_region_pool);
      add(cparams.kv_resident_cells);
-@@ -9248,6 +9313,7 @@ llama_context_params llama_context_default_params() {
+@@ -9248,6 +9337,7 @@ llama_context_params llama_context_default_params() {
          /*.drop_compute_buffers        =*/ false,
          /*.pos_2d                      =*/ false,
          /*.two_lane_prefill            =*/ false,
@@ -3869,7 +3976,7 @@ index 1b02bff64..8c149daa6 100644
              common_params p = params;
              p.kv_resident_cells = 4096;
 diff --git a/tools/cli/README.md b/tools/cli/README.md
-index f4737bade..dd0030052 100644
+index f4737bade..c128bb55b 100644
 --- a/tools/cli/README.md
 +++ b/tools/cli/README.md
 @@ -35,6 +35,9 @@
@@ -3877,7 +3984,7 @@ index f4737bade..dd0030052 100644
  | `--kv-window [auto\|N]` | the RESIDENT WINDOW of the attention KV, in cells: 'auto', '0' (off: fully resident), or N cells (default: 0).  The newest N cells stay in VRAM and everything older moves to pinned system RAM inside the SAME reservation -- one copy, no page table, no kernel change.  LOSSLESS and model-agnostic: nothing is dropped, a spilled cell is just read over the PCIe link, and that read costs decode in proportion to the depth past the window -- a window at or above the run depth costs nothing.  'auto' is sized by --fit; without --fit the cache declines it and says so.  OFF by default: a placement this consequential is an opt-in.  NOT the attendance pool (which keeps a device CACHE of a host-authoritative copy) and NOT the draft window (which TRUNCATES the drafter's cache).  LLAMA_KV_RESIDENT_CELLS is this option's deprecated alias<br/>(env: LLAMA_ARG_KV_WINDOW) |
  | `--kv-region-pool, --kv-attendance-pool [on\|off]` | take the ATTENDANCE POOL for the attention KV: <bool> = on/off (default: off).  The KV's AUTHORITATIVE copy moves to a pinned host mirror and the device keeps a compact pool of indexer pages plus a page table, which the sparse QSA decode resolves through (a miss is one DMA fill, then it hits).  Only a qwen4exp trunk can take it (a uniform indexer-block geometry, one stream, device-offloaded K/V); it declines everywhere else, on an integrated GPU, and while the resident window is active -- the two are ALTERNATIVES for the same bytes (cache-and-fill vs spill-and-read), never layers.  It buys VRAM (a ~204 MiB pool instead of a 1.6-2.4 GiB KV) but costs prompt throughput on a KV that fits (~48 % of pp32K), so it is a fittability feature and OFF by default.  The pool's SIZE is derived from the model (one decode band of the indexer working set); a legacy numeric size or 'auto' is accepted for compatibility and IGNORED<br/>(env: LLAMA_ARG_KV_REGION_POOL) |
 +| `-tlp, --two-lane-prefill` | run consecutive prefill ubatches on two backend schedulers with interleaved splits, so one device's work overlaps another's (default: disabled).  OFF by default.  Reaches only a -sm layer split with >= 2 non-CPU backends, pipeline parallelism off (e.g. any -ot override), a target context (never a draft) and no cache-managed routed-expert tier (-ncmoe / -lme / --host-experts / --moe-cache-mib); a requested run that cannot pair logs a WARN and stays single-lane |
-+| `--bimodal [on\|off]` | bimodal MoE prefill arena: on a multi-batch prefill, evict the partial MoE expert arena and pin as many COMPLETE expert layers as fit as identity-resident for the prompt; the heat-seeded arena is rebuilt at the prefill -> decode drop.  Supported on a single discrete GPU only; other layouts log a WARN and disable it (default: off).  OFF by default.<br/>(env: LLAMA_ARG_BIMODAL) |
++| `--bimodal [on\|off]` | bimodal MoE prefill arena: on a multi-batch prefill, evict the partial MoE expert arena and pin as many COMPLETE expert layers as fit as identity-resident for the prompt; the heat-seeded arena is rebuilt at the prefill -> decode drop.  Supported on discrete GPU device(s): one GPU, a -sm layer split, or a -sm tensor split over discrete GPUs; integrated/non-discrete devices log a WARN and disable it (default: off).  OFF by default.<br/>(env: LLAMA_ARG_BIMODAL) |
 +| `--kv-offload-dir DIR` | keep the K/V of sparse attention layers in a file in DIR, mapped to host memory (errors on unsupported models; Linux and macOS only, default: off)<br/>(env: LLAMA_ARG_KV_OFFLOAD_DIR) |
  | `-fa, --flash-attn [on\|off\|auto]` | set Flash Attention use ('on', 'off', or 'auto', default: 'auto')<br/>(env: LLAMA_ARG_FLASH_ATTN) |
  | `-p, --prompt PROMPT` | prompt to start generation with; for system message, use -sys |
@@ -3923,7 +4030,7 @@ index f4737bade..dd0030052 100644
  | `--spec-ngram-simple-size-m N` | ngram size M for ngram-simple speculative decoding, length of draft m-gram (default: 48) |
  | `--spec-ngram-simple-min-hits N` | minimum hits for ngram-simple speculative decoding (default: 1) |
 diff --git a/tools/completion/README.md b/tools/completion/README.md
-index 37d3a158c..b1f7aa166 100644
+index 37d3a158c..6bb1f3312 100644
 --- a/tools/completion/README.md
 +++ b/tools/completion/README.md
 @@ -118,6 +118,9 @@ llama-completion.exe -m models\gemma-1.1-7b-it.Q4_K_M.gguf --ignore-eos -n -1
@@ -3931,7 +4038,7 @@ index 37d3a158c..b1f7aa166 100644
  | `--kv-window [auto\|N]` | the RESIDENT WINDOW of the attention KV, in cells: 'auto', '0' (off: fully resident), or N cells (default: 0).  The newest N cells stay in VRAM and everything older moves to pinned system RAM inside the SAME reservation -- one copy, no page table, no kernel change.  LOSSLESS and model-agnostic: nothing is dropped, a spilled cell is just read over the PCIe link, and that read costs decode in proportion to the depth past the window -- a window at or above the run depth costs nothing.  'auto' is sized by --fit; without --fit the cache declines it and says so.  OFF by default: a placement this consequential is an opt-in.  NOT the attendance pool (which keeps a device CACHE of a host-authoritative copy) and NOT the draft window (which TRUNCATES the drafter's cache).  LLAMA_KV_RESIDENT_CELLS is this option's deprecated alias<br/>(env: LLAMA_ARG_KV_WINDOW) |
  | `--kv-region-pool, --kv-attendance-pool [on\|off]` | take the ATTENDANCE POOL for the attention KV: <bool> = on/off (default: off).  The KV's AUTHORITATIVE copy moves to a pinned host mirror and the device keeps a compact pool of indexer pages plus a page table, which the sparse QSA decode resolves through (a miss is one DMA fill, then it hits).  Only a qwen4exp trunk can take it (a uniform indexer-block geometry, one stream, device-offloaded K/V); it declines everywhere else, on an integrated GPU, and while the resident window is active -- the two are ALTERNATIVES for the same bytes (cache-and-fill vs spill-and-read), never layers.  It buys VRAM (a ~204 MiB pool instead of a 1.6-2.4 GiB KV) but costs prompt throughput on a KV that fits (~48 % of pp32K), so it is a fittability feature and OFF by default.  The pool's SIZE is derived from the model (one decode band of the indexer working set); a legacy numeric size or 'auto' is accepted for compatibility and IGNORED<br/>(env: LLAMA_ARG_KV_REGION_POOL) |
 +| `-tlp, --two-lane-prefill` | run consecutive prefill ubatches on two backend schedulers with interleaved splits, so one device's work overlaps another's (default: disabled).  OFF by default.  Reaches only a -sm layer split with >= 2 non-CPU backends, pipeline parallelism off (e.g. any -ot override), a target context (never a draft) and no cache-managed routed-expert tier (-ncmoe / -lme / --host-experts / --moe-cache-mib); a requested run that cannot pair logs a WARN and stays single-lane |
-+| `--bimodal [on\|off]` | bimodal MoE prefill arena: on a multi-batch prefill, evict the partial MoE expert arena and pin as many COMPLETE expert layers as fit as identity-resident for the prompt; the heat-seeded arena is rebuilt at the prefill -> decode drop.  Supported on a single discrete GPU only; other layouts log a WARN and disable it (default: off).  OFF by default.<br/>(env: LLAMA_ARG_BIMODAL) |
++| `--bimodal [on\|off]` | bimodal MoE prefill arena: on a multi-batch prefill, evict the partial MoE expert arena and pin as many COMPLETE expert layers as fit as identity-resident for the prompt; the heat-seeded arena is rebuilt at the prefill -> decode drop.  Supported on discrete GPU device(s): one GPU, a -sm layer split, or a -sm tensor split over discrete GPUs; integrated/non-discrete devices log a WARN and disable it (default: off).  OFF by default.<br/>(env: LLAMA_ARG_BIMODAL) |
 +| `--kv-offload-dir DIR` | keep the K/V of sparse attention layers in a file in DIR, mapped to host memory (errors on unsupported models; Linux and macOS only, default: off)<br/>(env: LLAMA_ARG_KV_OFFLOAD_DIR) |
  | `-fa, --flash-attn [on\|off\|auto]` | set Flash Attention use ('on', 'off', or 'auto', default: 'auto')<br/>(env: LLAMA_ARG_FLASH_ATTN) |
  | `-p, --prompt PROMPT` | prompt to start generation with; for system message, use -sys |
@@ -3955,7 +4062,7 @@ index 37d3a158c..b1f7aa166 100644
  | `--moe-cache-fit` | pick the MoE cache arguments that are not given from the free memory and the CPUs: the experts kept in the CPU, --moe-cache-mib, --load-mode, --threads, --threads-batch, --ubatch-size and --batch-size<br/>(env: LLAMA_ARG_MOE_CACHE_FIT) |
  | `-ncffn, --n-cpu-ffn N` | keep the dense FFN weights of the first N layers in the CPU<br/>(dense models; for MoE expert weights use --n-cpu-moe)<br/>(env: LLAMA_ARG_N_CPU_FFN) |
 diff --git a/tools/server/README.md b/tools/server/README.md
-index 4c61234fd..91769e2e7 100644
+index 4c61234fd..7054191b7 100644
 --- a/tools/server/README.md
 +++ b/tools/server/README.md
 @@ -56,6 +56,9 @@ For the full list of features, please refer to [server's changelog](https://gith
@@ -3963,7 +4070,7 @@ index 4c61234fd..91769e2e7 100644
  | `--kv-window [auto\|N]` | the RESIDENT WINDOW of the attention KV, in cells: 'auto', '0' (off: fully resident), or N cells (default: 0).  The newest N cells stay in VRAM and everything older moves to pinned system RAM inside the SAME reservation -- one copy, no page table, no kernel change.  LOSSLESS and model-agnostic: nothing is dropped, a spilled cell is just read over the PCIe link, and that read costs decode in proportion to the depth past the window -- a window at or above the run depth costs nothing.  'auto' is sized by --fit; without --fit the cache declines it and says so.  OFF by default: a placement this consequential is an opt-in.  NOT the attendance pool (which keeps a device CACHE of a host-authoritative copy) and NOT the draft window (which TRUNCATES the drafter's cache).  LLAMA_KV_RESIDENT_CELLS is this option's deprecated alias<br/>(env: LLAMA_ARG_KV_WINDOW) |
  | `--kv-region-pool, --kv-attendance-pool [on\|off]` | take the ATTENDANCE POOL for the attention KV: <bool> = on/off (default: off).  The KV's AUTHORITATIVE copy moves to a pinned host mirror and the device keeps a compact pool of indexer pages plus a page table, which the sparse QSA decode resolves through (a miss is one DMA fill, then it hits).  Only a qwen4exp trunk can take it (a uniform indexer-block geometry, one stream, device-offloaded K/V); it declines everywhere else, on an integrated GPU, and while the resident window is active -- the two are ALTERNATIVES for the same bytes (cache-and-fill vs spill-and-read), never layers.  It buys VRAM (a ~204 MiB pool instead of a 1.6-2.4 GiB KV) but costs prompt throughput on a KV that fits (~48 % of pp32K), so it is a fittability feature and OFF by default.  The pool's SIZE is derived from the model (one decode band of the indexer working set); a legacy numeric size or 'auto' is accepted for compatibility and IGNORED<br/>(env: LLAMA_ARG_KV_REGION_POOL) |
 +| `-tlp, --two-lane-prefill` | run consecutive prefill ubatches on two backend schedulers with interleaved splits, so one device's work overlaps another's (default: disabled).  OFF by default.  Reaches only a -sm layer split with >= 2 non-CPU backends, pipeline parallelism off (e.g. any -ot override), a target context (never a draft) and no cache-managed routed-expert tier (-ncmoe / -lme / --host-experts / --moe-cache-mib); a requested run that cannot pair logs a WARN and stays single-lane |
-+| `--bimodal [on\|off]` | bimodal MoE prefill arena: on a multi-batch prefill, evict the partial MoE expert arena and pin as many COMPLETE expert layers as fit as identity-resident for the prompt; the heat-seeded arena is rebuilt at the prefill -> decode drop.  Supported on a single discrete GPU only; other layouts log a WARN and disable it (default: off).  OFF by default.<br/>(env: LLAMA_ARG_BIMODAL) |
++| `--bimodal [on\|off]` | bimodal MoE prefill arena: on a multi-batch prefill, evict the partial MoE expert arena and pin as many COMPLETE expert layers as fit as identity-resident for the prompt; the heat-seeded arena is rebuilt at the prefill -> decode drop.  Supported on discrete GPU device(s): one GPU, a -sm layer split, or a -sm tensor split over discrete GPUs; integrated/non-discrete devices log a WARN and disable it (default: off).  OFF by default.<br/>(env: LLAMA_ARG_BIMODAL) |
 +| `--kv-offload-dir DIR` | keep the K/V of sparse attention layers in a file in DIR, mapped to host memory (errors on unsupported models; Linux and macOS only, default: off)<br/>(env: LLAMA_ARG_KV_OFFLOAD_DIR) |
  | `-fa, --flash-attn [on\|off\|auto]` | set Flash Attention use ('on', 'off', or 'auto', default: 'auto')<br/>(env: LLAMA_ARG_FLASH_ATTN) |
  | `--perf, --no-perf` | whether to enable internal libllama performance timings (default: false)<br/>(env: LLAMA_ARG_PERF) |

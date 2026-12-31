@@ -53,6 +53,73 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261230.020 amendment (r706, `TODO` #510 resolved): `--bimodal` on multi-device `-sm layer` / `-sm tensor` splits (`0016` + `0019`)
+
+**What it carries.**  Extends the r693 bimodal complete-layer prefill arena beyond one discrete GPU, with the
+single-GPU behaviour unchanged (no new block, renumber or retirement; `0300` untouched; no new env var, CLI
+option, `#define` or numeric-default register change):
+
+* **Block `0016`** (`ggml/src/ggml-cuda/moe-expert-cache.cu`): `moe_cache_bimodal_enter()` groups a layer's
+  tables across every device (a `-sm tensor` layer has one table per device).  A layer is candidate/kept only
+  as a whole; on a layer split each device's candidate is costed and budgeted against its own
+  `ggml_cuda_slab_arena_unit/arena_total/seed_floor` and `g_size_request[dev]`; on a tensor split the whole
+  layer must fit EVERY device's floor and budget, and allocation/rollback is all-or-nothing across every
+  device's tables (mirroring the Meta identity take-over/in-place contract).  Existing all-identity layers are
+  kept; every partial table on every device is evicted; the `-lv 4` census now reports the device count and
+  MiB total.  `moe_cache_rearm()` already releases/rebuilds all devices; normal slab eviction of pinned tables
+  and the drop rearm path are unchanged.
+* **Block `0019`** (`src/llama-context.cpp`, `ggml/src/ggml-backend-meta.cpp`, `common/arg.cpp`, generated
+  docs): the guard becomes discrete-device(s) only — one GPU, `-sm layer`, or a Meta wrapper whose physical
+  devices are all `GGML_BACKEND_DEVICE_TYPE_GPU`; integrated/non-discrete/CPU-only and any split with a
+  non-discrete child WARN (`--bimodal requires discrete GPU device(s) only; disabling it (...)`) and disable
+  (MTP draft context stays silently disabled).  The Meta device iface forwards `moe_cache_bimodal_enter`,
+  `moe_cache_bimodal_active` and `slab_enabled` so `sched_bimodal_force_stage()` works for the Meta backend and
+  its whole-split `stage_input` ring; the Meta `moe_cache_take_over`/`moe_cache_in_place` hooks no longer
+  reject fused/segmented (`n_segments > 1`) tables — their per-device slice tables are registered with slice
+  lists and the simple hooks are keyed on (host master, device), all-or-nothing across the split — so a pinned
+  complete fused layer (`ffn_gate_up_exps`) is consumed in place like an unfused one.  Option help and the three
+  generated docs are updated.
+
+**Placement.**  Folded by `scripts/fold-into-blocks.py --fix-whitespace` onto the official r705 chain (`base`
+`96585a55b`, old official tip `31267c16c`, new official tree `e792051de4d99695eedf6d159dec53ff3d3792b7`), then
+temporary `0300` replayed unchanged on top: `moe-expert-cache.cu` -> `0016`; `common/arg.cpp`,
+`ggml/src/ggml-backend-meta.cpp`, `src/llama-context.cpp`, `tools/{cli,completion,server}/README.md` -> `0019`.
+`make-patches.sh` + `make-release.sh` produced release `v20-96585a55b-r706` (tree
+`9db24d1bbbff15cccaba3acb4f2fc8b096dd858f`, derived tip `4d35c82b2`, 20 official + `0300` = 21 default, 0
+optional).
+
+**Evidence (gfx1201 / ROCm 10.2, Qwen4-35B-A3B GSQ-RCO-Q4_K_S with `-ncmoe 40 -lme mirror`, arena 4096
+MiB/device, `MOE_EXPERT_HEATMAP=load`, `ROCBLAS_USE_HIPBLASLT=0`; `-c 8192 -b/-ub 1024`, `prompts/code-python.txt`,
+`-n 32`, `--single-turn`).**  Same-seed greedy on/off (and across layouts) identical: **`653 chars
+sha=5e8dbddf7e48`** on 2-device `-sm layer` (pins 19 complete layers, 57 tables, 7562 MiB, 2 devices), 2-device
+`-sm tensor` (pins 20 complete layers, 120 tables, 8080 MiB, 2 devices), and 3-device `-sm layer` (keeps 3
+complete layers + pins 25 more, 75 tables, 10054 MiB, 3 devices; 3-device layer needs
+`GGML_SCHED_STAGE_FILL_KEEPUP=0` only because one card's measured fill rate was 8.7 GB/s; the default zero-carve
+path still reads the same text).  `-sm tensor` pins per device are gated by `g_size_request[dev]`; Meta
+`stage_input` forced-STAGE census fires (`--bimodal active -> STAGE`) and `staged in-place set=120 served=114` on
+the 2-device Qwen4 arm.  3-device uneven `-sm tensor` Flash-Next GSQ-RCO-IQ3_S (`-ncmoe 47 -lme mirror`,
+`prompts/code-python.txt`, `-n 32`) pins 13 complete layers (117 tables, 11126 MiB, 3 devices) with identical text
+**`693 chars sha=f274b3c660dc`**.  2-device fused-table Gemma4 26B-A4B Q4_0 (`-ncmoe 20 -lme mirror`, arena 2048
+MiB/device, `--single-turn`, `-c 4096 -b/-ub 512`) pins 9 complete layers (36 tables, 3708 MiB, 2 devices) with
+identical text **`612 chars sha=02e7af5a0fb2`**.  Prefill-logit off vs on: single GPU **0.000000 / 100.000 %**
+(base PPL 3.6816) and 2-device `-sm layer` **0.000000 / 100.000 %** (base PPL 3.6816), 2-device `-sm tensor`
+**0.000000 / 100.000 %** (base PPL 3.7035).  Induced eviction (`MOE_EXPERT_TAKEOVER_FAULT=1` on every take-over,
+both layouts) evicted pinned complete layers mid-prefill (`evicted 86..146 MiB ... 1 table(s) stood down` per
+device), re-armed all tables at the drop and read the identical `5e8dbddf7e48` text.  `gate-host-pool.sh`
+**64/64** with the true 2-device (`GPU2=0,2`) `tsplit` arms (pool 32538.1 MiB pinned, demoted 17 / retired 1,
+`tsplit SINK=1 == SINK=0` `156 chars sha=83d058e8af9c`).  Guard negative arms: integrated GPU (`halo`, gfx1151)
+WARNs `integrated GPU (shared host/device memory)` and disables; CPU-only (`--device none`) WARNs `no GPU device`
+and disables.  Single-GPU MTP four-axis Protocol A (Qwen3.6-35B-A3B UD-Q4_K_M, 1 GPU, `-n 3000`, bf16 KV,
+`-b/-ub 1024`, `--bimodal on`, draft-mtp n3 vs none) keeps `none == draft-mtp` all axes (R `8910
+2410a21f3f75`, P `5910 4ee8cc6513e5`, C `12666 cc067c8ccfd9`, K `2167 5ebd156073f6`);
+`llama-batched-bench -npp 16 -ntg 32 -npl 1,4,8` (27B Q8_0, q8_0 KV) rc 0 (TG 19.57 / 75.51 / 132.61 t/s).
+Whole-set builds rc 0 on gfx1201/gfx1100/gfx1151; cross-arch guard and coherence checked on `halo` (4B Q8_0
+`100 chars sha=1c5d32ac537d`, identical on/off).  Full validation record in `WORKLOG.md` 261230.020 and
+`INVARIANTS.md` r706.
+
+**Records.**  `ENVIRONMENT.md` §79, `DIAGNOSTIC.md` §79, `MANIFESTS.md` block row `0016`/`0019`, `INVARIANTS.md`
+r706, `WORKLOG.md` 261230.020, `TODO.md` #510 removed (closed).
+
 ### 261230.018 amendment (r705, contributor PR #696, register @briansp2020): opt-in `-sm layer` multi-device alloc-sync deferral (`GGML_SCHED_DEFER_ALLOC_SYNC`, default OFF) (`0019`)
 
 **What it carries.**  Contributor PR #696 (`@briansp2020`, base r701) adds an opt-in, default-OFF scheduler
@@ -560,7 +627,7 @@ chain `0000`-`0019` tip `8833a303e`, after reversing the temporary `0300` hunk s
 the temporary block; `0300` is replayed unchanged on top), then `make-patches.sh` + `make-release.sh --release
 v20-96585a55b-r693`.  Owners by last-touch: `llama-model.h` -> `0012`; `moe-expert-cache.{cu,h}`,
 `ggml-cuda-slab.cu`, `ggml-cuda-vmm.h` -> `0016`; the option/plumbing/scheduler/context/generated docs -> `0019`.
-No block added, renumbered or retired; `0300` remains temporary and untouched; the deferred multi-device/split follow-up is `TODO` #510 (maintainer-requested at r693).
+No block added, renumbered or retired; `0300` remains temporary and untouched; the deferred multi-device/split follow-up was `TODO` #510 (maintainer-requested at r693; implemented at r706, 261230.020).
 
 **Evidence (gfx1201 / ROCm 10.2, Qwen4-35B-A3B GSQ-RCO-Q4_K_S, 1x R9700, 16 GiB GPU ballast,
 `MOE_EXPERT_HEATMAP=load`, `LLAMA_MTP_INGEST_TAIL=8192`, 69 206-token prompt (`/tmp/bimodal-64k.txt`,

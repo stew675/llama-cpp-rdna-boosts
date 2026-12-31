@@ -3397,10 +3397,12 @@ switches off at the same point, base PPL 3.6965, 0.000000 / 100.000 %).  Evidenc
 ## 79. (pointer) Bimodal MoE prefill arena (`--bimodal`, blocks `0012`/`0016`/`0019`, r693) — an opt-in user option, not a diagnostic
 
 `--bimodal on|off` (`LLAMA_ARG_BIMODAL`, default off) is the end-user opt-in catalogued in
-[`ENVIRONMENT.md`](ENVIRONMENT.md) §79.  It adds no separate diagnostic variable: `--bimodal off` is its own
-kill-switch and the `-lv 4` `moe_cache_bimodal_enter` / `transport: --bimodal active -> STAGE` /
-`moe_cache_rearm: bimodal prefill OFF` lines are the mechanism censuses.  The prefill/staging user disables it
-respects are the existing `GGML_SCHED_STAGE`, `GGML_SCHED_PIPELINE` and `GGML_SCHED_STAGE_SELECT` switches.
+[`ENVIRONMENT.md`](ENVIRONMENT.md) §79; since r706 it covers one discrete GPU, `-sm layer` splits and `-sm tensor`
+splits over discrete GPUs (integrated/non-discrete devices WARN and disable).  It adds no separate diagnostic
+variable: `--bimodal off` is its own kill-switch and the `-lv 4` `moe_cache_bimodal_enter` (now reporting the
+device count) / `transport: --bimodal active -> STAGE` / `moe_cache_rearm: bimodal prefill OFF` lines are the
+mechanism censuses.  The prefill/staging user disables it respects are the existing `GGML_SCHED_STAGE`,
+`GGML_SCHED_PIPELINE` and `GGML_SCHED_STAGE_SELECT` switches.
 
 ## 80. The r694 short-prompt-first whole-ubatch admission (block `0016` feature, line ownership `0019` by last-touch, r694, contributor PR #687) — default-on kill switch
 

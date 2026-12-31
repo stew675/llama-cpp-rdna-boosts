@@ -1,4 +1,4 @@
-From f57df9747a0f74e017f0d5bbadfe1588602fce91 Mon Sep 17 00:00:00 2001
+From 519fa4c030fe265073f5ce0da8400e08e39a7336 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:55 -0600
 Subject: [PATCH 16/20] rdna-boosts: block 0016: the server: prompt admission,
@@ -303,7 +303,7 @@ again; an older conversation is evicted instead.  `tools/server/tests/unit/test_
  ggml/src/ggml-cuda/mmq.cuh                    |  718 +-
  ggml/src/ggml-cuda/mmvf.cu                    |  290 +-
  ggml/src/ggml-cuda/mmvq-wmma.cu               |   12 +
- ggml/src/ggml-cuda/moe-expert-cache.cu        |  511 +-
+ ggml/src/ggml-cuda/moe-expert-cache.cu        |  526 +-
  ggml/src/ggml-cuda/moe-expert-cache.h         |   17 +
  ggml/src/ggml-cuda/multi-ar-dynlib.cu         |  113 +
  ggml/src/ggml-cuda/multi-ar-dynlib.h          |   36 +
@@ -333,7 +333,7 @@ again; an older conversation is evicted instead.  `tools/server/tests/unit/test_
  tools/server/server-slot-sched.h              |   61 +
  tools/server/server-task.h                    |    9 +-
  .../tests/unit/test_kv_keep_only_active.py    |  131 +-
- 64 files changed, 18529 insertions(+), 1382 deletions(-)
+ 64 files changed, 18544 insertions(+), 1382 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/allreduce-module.h
  create mode 100644 ggml/src/ggml-cuda/allreduce-q8.cuh
  create mode 100644 ggml/src/ggml-cuda/dflash-conv.cu
@@ -21216,7 +21216,7 @@ index fd8355f77..fd9d17859 100644
          cur = nxt; s = sn;
      }
 diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
-index cb86c1756..e4d529315 100644
+index cb86c1756..072bdc57c 100644
 --- a/ggml/src/ggml-cuda/moe-expert-cache.cu
 +++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
 @@ -376,6 +376,7 @@ struct table_t {
@@ -21564,7 +21564,7 @@ index cb86c1756..e4d529315 100644
      }
      g_sizing_min_s         = 0;
      g_sizing_med_s         = 0;
-@@ -14658,6 +14802,217 @@ static int settle_slots_locked(int layer, const std::vector<int> & ids, int base
+@@ -14658,6 +14802,232 @@ static int settle_slots_locked(int layer, const std::vector<int> & ids, int base
  }
  
  
@@ -21614,17 +21614,10 @@ index cb86c1756..e4d529315 100644
 +        const std::vector<int> & ids = kv.second;
 +        bool skip_layer = false;
 +        bool all_identity = true;
-+        int  dev = -1;
 +        for (int i : ids) {
 +            const table_t & t = g_tables[i];
 +            if (table_pinned_head(t) || layer_pinned_head(layer)) {
 +                skip_layer = true;
-+                break;
-+            }
-+            if (dev < 0) {
-+                dev = t.device;
-+            } else if (t.device != dev) {
-+                skip_layer = true;   // mixed-device layer (tensor split): leave it alone in the PoC
 +                break;
 +            }
 +            if (!(t.identity && t.arena != nullptr && t.slots >= t.n_experts)) {
@@ -21638,7 +21631,9 @@ index cb86c1756..e4d529315 100644
 +            n_kept_layers++;
 +            continue;
 +        }
-+        // Evict every partial table of this layer and hand its arena range back to the slab.
++        // Evict every partial table of this layer (all devices: a tensor split has one table per device
++        // and a complete layer must be pinned on every device, since the Meta take-over/in-place hooks are
++        // all-or-nothing across the split) and hand its arena range back to the slab.
 +        for (int i : ids) {
 +            table_t & t = g_tables[i];
 +            if (t.slots > 0 || t.arena != nullptr) {
@@ -21653,9 +21648,9 @@ index cb86c1756..e4d529315 100644
 +    }
 +
 +    struct bimodal_cand_t {
-+        int    layer;
-+        int    device;
-+        size_t bytes;
++        int                   layer;
++        std::map<int, size_t> need;   // per-device bytes (one key on a single GPU / layer split)
++        size_t                bytes;  // total across devices, used to maximise the layer count
 +    };
 +    std::vector<bimodal_cand_t> cands;
 +    for (int layer : candidate_layers) {
@@ -21663,25 +21658,26 @@ index cb86c1756..e4d529315 100644
 +        if (ids.empty()) {
 +            continue;
 +        }
-+        const int    dev  = g_tables[ids.front()].device;
-+        const size_t unit = ggml_cuda_slab_arena_unit(dev);
-+        if (ggml_cuda_slab_arena_total(dev) == 0) {
-+            continue;
-+        }
-+        size_t need = 0;
-+        bool   ok   = true;
++        std::map<int, size_t> need_by_dev;
++        bool   ok  = true;
++        size_t sum = 0;
 +        for (int i : ids) {
 +            const table_t & t = g_tables[i];
-+            if (t.n_experts <= 0 || t.expert_bytes == 0 || t.host == nullptr) {
++            const int dev = t.device;
++            if (dev < 0 || t.n_experts <= 0 || t.expert_bytes == 0 || t.host == nullptr ||
++                ggml_cuda_slab_arena_total(dev) == 0) {
 +                ok = false;
 +                break;
 +            }
++            const size_t unit = ggml_cuda_slab_arena_unit(dev);
 +            const size_t head_pad = t.expert_bytes < 512 ? t.expert_bytes : 512;
 +            const size_t raw      = (size_t) t.n_experts * t.expert_bytes + head_pad;
-+            need += unit > 0 ? unit * ((raw + unit - 1) / unit) : raw;
++            const size_t need     = unit > 0 ? unit * ((raw + unit - 1) / unit) : raw;
++            need_by_dev[dev] += need;
++            sum += need;
 +        }
 +        if (ok) {
-+            cands.push_back({ layer, dev, need });
++            cands.push_back({ layer, std::move(need_by_dev), sum });
 +        }
 +    }
 +    // Ascending bytes maximises the number of complete layers that fit; tie-break on layer id.
@@ -21693,25 +21689,23 @@ index cb86c1756..e4d529315 100644
 +    });
 +
 +    std::map<int, size_t> avail;
-+    std::map<int, size_t> floor_used;
-+    for (const bimodal_cand_t & c : cands) {
-+        if (avail.count(c.device) != 0) {
-+            continue;
++    auto ensure_avail = [&](int dev) {
++        if (avail.count(dev) != 0) {
++            return;
 +        }
-+        const size_t seed_floor = ggml_cuda_slab_seed_floor(c.device);
++        const size_t seed_floor = ggml_cuda_slab_seed_floor(dev);
 +        const size_t margin     = (size_t) 256 << 20;   // wide_aux grows above the reserved wide band
 +        const size_t floor_off  = seed_floor > 0 ? seed_floor + margin : 0;
-+        floor_used[c.device] = floor_off;
-+        size_t by_arena = ggml_cuda_slab_arena_free_above(c.device, floor_off);
-+        // An explicit per-device/total budget (MOE_EXPERT_CACHE_MIB / _TOTAL) still bounds the arena in
-+        // bimodal mode: packing complete layers must not spend more than the operator's budget, or the
-+        // wide prefill compute buffer it was meant to leave headroom for can be starved.  Auto mode has
-+        // g_size_request == SIZE_MAX and is bounded by the arena free space alone.
-+        const size_t cap_req = (c.device >= 0 && c.device < GGML_CUDA_MAX_DEVICES) ? g_size_request[c.device] : 0;
++        size_t by_arena = ggml_cuda_slab_arena_free_above(dev, floor_off);
++        // An explicit per-device/total budget (MOE_EXPERT_CACHE_MIB / _TOTAL) still bounds the arena on
++        // EACH device in bimodal mode: packing complete layers must not spend more than the operator's
++        // budget, or the wide prefill compute buffer it was meant to leave headroom for can be starved.
++        // Auto mode has g_size_request == SIZE_MAX and is bounded by the arena free space alone.
++        const size_t cap_req = (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) ? g_size_request[dev] : 0;
 +        if (cap_req != 0 && cap_req != (size_t) -1) {
 +            size_t used = 0;
 +            for (const table_t & t : g_tables) {
-+                if (t.device == c.device && t.arena != nullptr && t.slots > 0) {
++                if (t.device == dev && t.arena != nullptr && t.slots > 0) {
 +                    used += (size_t) t.slots * t.expert_bytes;
 +                }
 +            }
@@ -21720,7 +21714,12 @@ index cb86c1756..e4d529315 100644
 +                by_arena = by_budget;
 +            }
 +        }
-+        avail[c.device] = by_arena;
++        avail[dev] = by_arena;
++    };
++    for (const bimodal_cand_t & c : cands) {
++        for (const auto & kv : c.need) {
++            ensure_avail(kv.first);
++        }
 +    }
 +
 +    const bool prev_force = g_bimodal_force_identity;
@@ -21729,8 +21728,14 @@ index cb86c1756..e4d529315 100644
 +    int    n_full_tables  = 0;
 +    size_t full_bytes     = 0;
 +    for (const bimodal_cand_t & c : cands) {
-+        size_t & rem = avail[c.device];
-+        if (c.bytes > rem) {
++        bool fits = true;
++        for (const auto & kv : c.need) {
++            if (kv.second > avail[kv.first]) {
++                fits = false;
++                break;
++            }
++        }
++        if (!fits) {
 +            continue;
 +        }
 +        const std::vector<int> & ids = by_layer[c.layer];
@@ -21748,7 +21753,8 @@ index cb86c1756..e4d529315 100644
 +            }
 +        }
 +        if (!ok) {
-+            // Roll the whole layer back to stood down (uniform 0 slots) and try a smaller layer.
++            // Roll the whole layer back to stood down (uniform 0 slots) across every device and try a
++            // smaller layer.
 +            for (int i : ids) {
 +                table_t & t = g_tables[i];
 +                if (t.slots > 0 || t.arena != nullptr) {
@@ -21758,7 +21764,9 @@ index cb86c1756..e4d529315 100644
 +            }
 +            continue;
 +        }
-+        rem -= c.bytes;
++        for (const auto & kv : c.need) {
++            avail[kv.first] -= kv.second;
++        }
 +        n_full_layers++;
 +        n_full_tables += (int) ids.size();
 +        full_bytes += c.bytes;
@@ -21767,13 +21775,20 @@ index cb86c1756..e4d529315 100644
 +
 +    g_bimodal_prefill = true;
 +    g_bimodal_active.store(true, std::memory_order_release);
-+    GGML_LOG_INFO("%s: bimodal prefill arena: evicted %d partial table(s); kept %d existing complete layer(s), "
-+                  "pinned %d complete layer(s) (%d tables, %.1f MiB) as identity-resident for the prefill\n",
-+                  __func__, n_evicted_tables, n_kept_layers, n_full_layers, n_full_tables,
-+                  (double) full_bytes / 1048576.0);
++    {
++        std::set<int> bdevs;
++        for (const table_t & t : g_tables) {
++            if (t.identity && t.arena != nullptr && t.slots >= t.n_experts && t.device >= 0) {
++                bdevs.insert(t.device);
++            }
++        }
++        GGML_LOG_INFO("%s: bimodal prefill arena: evicted %d partial table(s); kept %d existing complete layer(s), "
++                      "pinned %d complete layer(s) (%d tables, %.1f MiB, %d device(s)) as identity-resident for the prefill\n",
++                      __func__, n_evicted_tables, n_kept_layers, n_full_layers, n_full_tables,
++                      (double) full_bytes / 1048576.0, (int) bdevs.size());
++    }
 +    return n_full_layers + n_kept_layers > 0;
 +}
-+
 +
 +bool moe_cache_bimodal_active() {
 +    return g_bimodal_active.load(std::memory_order_acquire);
@@ -21782,7 +21797,7 @@ index cb86c1756..e4d529315 100644
  bool moe_cache_rearm() {
      g_write_seq++;
      if (!g_enabled) {
-@@ -14668,6 +15023,31 @@ bool moe_cache_rearm() {
+@@ -14668,6 +15038,31 @@ bool moe_cache_rearm() {
          return false;
      }
  
@@ -21814,7 +21829,7 @@ index cb86c1756..e4d529315 100644
      // Which layers have stood-down tables?  A layer is re-armed as a unit: gate/up/down must stay
      // slot-uniform, or the shared remap points a role at the wrong expert.  A stood-down table is one that
      // was ALLOCATED but currently has no slots (0 is a legal state: the table holds no backing and every
-@@ -15635,6 +16015,47 @@ bool moe_cache_host_pool_requested() {
+@@ -15635,6 +16030,47 @@ bool moe_cache_host_pool_requested() {
      return g_pool_requested;
  }
  
@@ -21862,7 +21877,7 @@ index cb86c1756..e4d529315 100644
  // wip/host-expert-tier: the persisted heat prior, opened by the model loader before it decides any
  // host-expert placement.  `moe_cache_set_host_source` opens it too, but only when the first tensor's DATA
  // is copied -- long after every buffer-type decision has been made, which would leave the pinned tier
-@@ -18975,6 +19396,7 @@ static void pf_read_submit(std::vector<pf_job_t> & jobs, std::atomic<int> & pend
+@@ -18975,6 +19411,7 @@ static void pf_read_submit(std::vector<pf_job_t> & jobs, std::atomic<int> & pend
  // Wait until `pending` reaches 0, working on the queue meanwhile (the caller is one of the readers).
  static void pf_read_wait(std::atomic<int> & pending) {
      pf_pool_t * P = pf_pool();
@@ -21870,7 +21885,7 @@ index cb86c1756..e4d529315 100644
          pf_job_t * job = nullptr;
          {
              std::lock_guard<std::mutex> lk(P->m);
-@@ -18988,6 +19410,7 @@ static void pf_read_wait(std::atomic<int> & pending) {
+@@ -18988,6 +19425,7 @@ static void pf_read_wait(std::atomic<int> & pending) {
              continue;
          }
          std::unique_lock<std::mutex> lk(P->m);
@@ -21878,7 +21893,7 @@ index cb86c1756..e4d529315 100644
              P->done.wait_for(lk, std::chrono::milliseconds(1));
          }
      }
-@@ -21819,6 +22242,7 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
+@@ -21819,6 +22257,7 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
      // `g_heat_prefill_ops` so a pre-prompt warmup pass does not consume the one-shot decision, and on the
      // pool so a run without `--host-experts pool` pays nothing.
      if (g_heat_on && g_pool_enabled && !g_pool_rank_done &&
@@ -21886,7 +21901,7 @@ index cb86c1756..e4d529315 100644
          g_pool_rank_done = true;
          pool_rank_from_prefill_locked();
      }
-@@ -24753,6 +25177,12 @@ static void report_locked() {
+@@ -24753,6 +25192,12 @@ static void report_locked() {
                        (long long) g_gather_mask_calls, (long long) g_gather_fills);
      }
      if (g_pool_enabled) {
@@ -21899,7 +21914,7 @@ index cb86c1756..e4d529315 100644
          const int64_t p_slots  = g_report_snap.p_slots;
          const int64_t p_hits   = g_report_snap.p_hits;
          const int64_t p_misses = g_report_snap.p_misses;
-@@ -25267,12 +25697,25 @@ static void report_locked() {
+@@ -25267,12 +25712,25 @@ static void report_locked() {
          // One census op per (layer, role, device) table per token; integer division loses at most
          // (n_band_tables - 1) ops.  The denominator comes from the sizing snapshot, not from the live
          // table set (which the model teardown has already freed by the time this report runs).
