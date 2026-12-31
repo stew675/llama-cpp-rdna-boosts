@@ -22998,7 +22998,7 @@ index 256ffa451..e122682c7 100644
  #endif
  
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
-index f1886918c..cc651f297 100644
+index f1886918c..a8f6ef4c4 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
 +++ b/ggml/src/ggml-cpu/ops.cpp
 @@ -1,14 +1,23 @@
@@ -23291,7 +23291,7 @@ index f1886918c..cc651f297 100644
  // ggml_compute_forward_flash_attn_back
  
  static void ggml_compute_forward_flash_attn_back_f32(
-@@ -13055,3 +13267,704 @@ void ggml_compute_forward_lightning_indexer(
+@@ -13055,3 +13267,714 @@ void ggml_compute_forward_lightning_indexer(
          }
      }
  }
@@ -23768,6 +23768,16 @@ index f1886918c..cc651f297 100644
 +    const int    * cell_d    = (const int    *) cell_blk->data;
 +    int          * dst_d     = (int          *) dst->data;
 +
++    const size_t blk_idx_s  = blk_idx  != nullptr ? blk_idx->nb[1]  / sizeof(int) : 0;
++    const size_t blk_tail_s = blk_tail != nullptr ? blk_tail->nb[1] / sizeof(int) : 0;
++    const size_t q_pos_s    = q_pos    != nullptr ? q_pos->nb[1]    / sizeof(int) : 0;
++    const size_t q_col_s    = q_col    != nullptr ? q_col->nb[1]    / sizeof(int) : 0;
++    const size_t add_ts     = additive != nullptr ? ggml_type_size(additive->type) : 1;
++    const size_t add_s1     = additive != nullptr ? additive->nb[1] / add_ts : 0;
++    const size_t add_ss     = additive != nullptr
++            ? ((additive->ne[2] == 1 && additive->ne[3] == n_stream ? additive->nb[3] : additive->nb[2]) / add_ts)
++            : 0;
++
 +    std::vector<float> vals(n_cells);
 +
 +    // cell_blk is [n_kv, n_stream]: stream s rows at c + s*n_kv, s = row/n_tps
@@ -23783,9 +23793,9 @@ index f1886918c..cc651f297 100644
 +        if (blk_idx != nullptr) {
 +            const int    * blk_d = (const int *) blk_idx->data;
 +            const int    * tail_d = (const int *) blk_tail->data;
-+            const int bi = blk_d[b + s*n_blocks];
++            const int bi = blk_d[b + (size_t) s*blk_idx_s];
 +
-+            sc += bi < 0 ? -INFINITY : (bi >= tail_d[t + s*n_tps] ? 1e9f : 0.0f);
++            sc += bi < 0 ? -INFINITY : (bi >= tail_d[t + (size_t) s*blk_tail_s] ? 1e9f : 0.0f);
 +        }
 +
 +        // derived visibility: same predicate as set_input_kq_mask_impl
@@ -23795,18 +23805,18 @@ index f1886918c..cc651f297 100644
 +            // cell_pos is [n_kv, n_col, n_stream]: one cell column per distinct sequence of the
 +            // ubatch, and the token names its own (q_col, null = one sequence, column 0)
 +            const int64_t n_col = cell_pos->ne[1];
-+            const int64_t col   = q_col != nullptr ? (int64_t) ((const int *) q_col->data)[t + s*n_tps] : 0;
++            const int64_t col   = q_col != nullptr ? (int64_t) ((const int *) q_col->data)[t + (size_t) s*q_col_s] : 0;
 +            const int cp = pos_d[c + col*n_kv + s*n_kv*n_col];
 +
-+            return sc + (cp >= 0 && cp <= q_d[t + s*n_tps] ? 0.0f : -INFINITY);
++            return sc + (cp >= 0 && cp <= q_d[t + (size_t) s*q_pos_s] ? 0.0f : -INFINITY);
 +        }
 +
 +        if (additive->type == GGML_TYPE_F32) {
 +            const float * add_d = (const float *) additive->data;
-+            return sc + add_d[c + row*n_kv];
++            return sc + add_d[c + (size_t) t*add_s1 + (size_t) s*add_ss];
 +        }
 +        const ggml_fp16_t * add_d = (const ggml_fp16_t *) additive->data;
-+        return sc + GGML_FP16_TO_FP32(add_d[c + row*n_kv]);
++        return sc + GGML_FP16_TO_FP32(add_d[c + (size_t) t*add_s1 + (size_t) s*add_ss]);
 +    };
 +
 +    // dst is [k, n_tps, 1, n_stream]; cell_blk is [n_kv, n_stream], so the
@@ -97854,10 +97864,10 @@ index 000000000..cd2ac4c17
 +int  ggml_cuda_indexer_relu_sum_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
 diff --git a/ggml/src/ggml-cuda/indexer-topk.cu b/ggml/src/ggml-cuda/indexer-topk.cu
 new file mode 100644
-index 000000000..21c83334f
+index 000000000..02e2621c6
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/indexer-topk.cu
-@@ -0,0 +1,1332 @@
+@@ -0,0 +1,1354 @@
 +#include "common-context.cuh"
 +#include "ggml-host-alloc.h"
 +#include "indexer-topk.cuh"
@@ -97916,6 +97926,12 @@ index 000000000..21c83334f
 +    const int * blk_idx;    // I32 [n_blocks, n_stream], -1 incomplete, INT32_MAX for the spare
 +    const int * blk_tail;   // I32 [n_tps, n_stream]
 +    int         n_col;      // sequences of the batch: a unified cache puts them all in one stream
++    size_t      q_pos_s;    // element stride between streams in q_pos
++    size_t      q_col_s;    // element stride between streams in q_col
++    size_t      blk_idx_s;  // element stride between streams in blk_idx
++    size_t      blk_tail_s; // element stride between streams in blk_tail
++    size_t      add_s1;     // element stride between tokens in additive
++    size_t      add_ss;     // element stride between streams in additive
 +};
 +
 +// cell_pos row of a query: one column per DISTINCT SEQUENCE of the ubatch, because a unified cache
@@ -97923,8 +97939,9 @@ index 000000000..21c83334f
 +// sequence are a per-sequence property, and `q_col` names the token's column (null = one sequence).
 +static __device__ __forceinline__ const int * indexer_topk_vis_row(
 +        const indexer_topk_extra extra, int t, int s, int n_kv, int n_tps) {
-+    const int col = extra.q_col != nullptr ? extra.q_col[t + s*n_tps] : 0;
-+    return extra.cell_pos + col*n_kv + s*n_kv*extra.n_col;
++    GGML_UNUSED(n_tps);
++    const int col = extra.q_col != nullptr ? extra.q_col[t + (size_t) s * extra.q_col_s] : 0;
++    return extra.cell_pos + (size_t) col*n_kv + (size_t) s*n_kv*extra.n_col;
 +}
 +
 +// ordered key of a whole block when the additive is null: value = score[block] + derived bias.
@@ -97933,10 +97950,10 @@ index 000000000..21c83334f
 +        const float * __restrict__ score,
 +        const indexer_topk_extra extra,
 +        int b, int t, int s, int n_blocks, int n_tps) {
-+    float sc = score[b + t*n_blocks + s*n_blocks*n_tps];
++    float sc = score[b + (size_t) t*n_blocks + (size_t) s*n_blocks*n_tps];
 +    if (extra.blk_idx != nullptr) {
-+        const int bi = extra.blk_idx[b + s*n_blocks];
-+        const int tail = extra.blk_tail[t + s*n_tps];
++        const int bi = extra.blk_idx[b + (size_t) s * extra.blk_idx_s];
++        const int tail = extra.blk_tail[t + (size_t) s * extra.blk_tail_s];
 +        sc += bi < 0 ? -INFINITY : (bi >= tail ? 1e9f : 0.0f);
 +    }
 +    return indexer_topk_float_to_ordered(sc);
@@ -97950,25 +97967,25 @@ index 000000000..21c83334f
 +        const indexer_topk_extra extra,
 +        int c, int t, int s,
 +        int n_blocks, int n_tps, int n_kv) {
-+    const int b = cell_blk[c + s*n_kv];
-+    float sc = score[b + t*n_blocks + s*n_blocks*n_tps];
++    const int b = cell_blk[c + (size_t) s*n_kv];
++    float sc = score[b + (size_t) t*n_blocks + (size_t) s*n_blocks*n_tps];
 +
 +    if (extra.blk_idx != nullptr) {
 +        // the block's first-cell position against this token's tail start: the tail is the
 +        // incomplete block and is always visible.  a foreign block needs no -inf here - the
 +        // visibility below drops every one of its cells, and -inf + -inf is still -inf, so
 +        // the values (and the selection) stay identical.
-+        const int bi = extra.blk_idx[b + s*n_blocks];
-+        sc += bi < 0 ? -INFINITY : (bi >= extra.blk_tail[t + s*n_tps] ? 1e9f : 0.0f);
++        const int bi = extra.blk_idx[b + (size_t) s * extra.blk_idx_s];
++        sc += bi < 0 ? -INFINITY : (bi >= extra.blk_tail[t + (size_t) s * extra.blk_tail_s] ? 1e9f : 0.0f);
 +    }
 +
 +    if (extra.cell_pos != nullptr) {
 +        // same predicate as set_input_kq_mask_impl: empty, foreign and future cells are -inf
 +        const int cp = indexer_topk_vis_row(extra, t, s, n_kv, n_tps)[c];
-+        return sc + (cp >= 0 && cp <= extra.q_pos[t + s*n_tps] ? 0.0f : -INFINITY);
++        return sc + (cp >= 0 && cp <= extra.q_pos[t + (size_t) s * extra.q_pos_s] ? 0.0f : -INFINITY);
 +    }
 +
-+    return sc + (float) additive[c + t*n_kv + s*n_kv*n_tps];
++    return sc + (float) additive[c + (size_t) t * extra.add_s1 + (size_t) s * extra.add_ss];
 +}
 +
 +template<int BLOCK_SIZE, int RADIX_BITS, typename kv_t>
@@ -98049,7 +98066,7 @@ index 000000000..21c83334f
 +
 +    const indexer_topk_radix_state state = states[row];
 +    const uint32_t key_inf = indexer_topk_float_to_ordered(-INFINITY);
-+    const int q    = extra.q_pos    != nullptr ? extra.q_pos[t + s*n_tps]    : 0;
++    const int q    = extra.q_pos    != nullptr ? extra.q_pos[t + (size_t) s * extra.q_pos_s] : 0;
 +    const int nskv = s*n_kv;
 +    // this query's cell_pos row (one column per sequence of the batch; see indexer_topk_vis_row)
 +    const int * cv_row = extra.cell_pos != nullptr ? indexer_topk_vis_row(extra, t, s, n_kv, n_tps) : nullptr;
@@ -98352,7 +98369,8 @@ index 000000000..21c83334f
 +
 +static __device__ __forceinline__ int indexer_topk_reg_qlim(const indexer_topk_reg * reg, const indexer_topk_extra extra,
 +        int t, int s, int n_tps) {
-+    return min(extra.q_pos[t + s*n_tps], reg->n_used - 1);
++    GGML_UNUSED(n_tps);
++    return min(extra.q_pos[t + (size_t) s * extra.q_pos_s], reg->n_used - 1);
 +}
 +
 +// the regular-layout gather.  Each thread walks VEC whole blocks (VEC*r cells) of the range;
@@ -98555,7 +98573,7 @@ index 000000000..21c83334f
 +    const int rank = states[row].rank;
 +    const uint32_t prefix  = states[row].prefix;
 +    const uint32_t key_inf = indexer_topk_float_to_ordered(-INFINITY);
-+    const int q    = extra.q_pos != nullptr ? extra.q_pos[t + s*n_tps] : 0;
++    const int q    = extra.q_pos != nullptr ? extra.q_pos[t + (size_t) s * extra.q_pos_s] : 0;
 +    const int nskv = s*n_kv;
 +    // this query's cell_pos row (one column per sequence of the batch; see indexer_topk_vis_row)
 +    const int * cv_row = extra.cell_pos != nullptr ? indexer_topk_vis_row(extra, t, s, n_kv, n_tps) : nullptr;
@@ -98680,7 +98698,7 @@ index 000000000..21c83334f
 +
 +    const indexer_topk_radix_state state = states[row];
 +    const uint32_t key_inf = indexer_topk_float_to_ordered(-INFINITY);
-+    const int q    = extra.q_pos != nullptr ? extra.q_pos[t + s*n_tps] : 0;
++    const int q    = extra.q_pos != nullptr ? extra.q_pos[t + (size_t) s * extra.q_pos_s] : 0;
 +    const int nskv = s*n_kv;
 +    // this query's cell_pos row (one column per sequence of the batch; see indexer_topk_vis_row)
 +    const int * cv_row = extra.cell_pos != nullptr ? indexer_topk_vis_row(extra, t, s, n_kv, n_tps) : nullptr;
@@ -98811,14 +98829,13 @@ index 000000000..21c83334f
 +
 +    const indexer_topk_radix_state state = states[row];
 +    const uint32_t key_inf = indexer_topk_float_to_ordered(-INFINITY);
-+    const int nsblk = s*n_blocks;
 +    const int * row_wvis = wvis + (size_t) row * n_blocks;
 +
 +    const int B0 = hb * bchunk;
 +    const int B1 = min(B0 + bchunk, n_blocks);
 +    int mysum = 0;
 +    for (int b = B0 + tid; b < B1; b += BLOCK_SIZE) {
-+        if (extra.blk_idx != nullptr && extra.blk_idx[b + nsblk] == -1) {
++        if (extra.blk_idx != nullptr && extra.blk_idx[b + (size_t) s * extra.blk_idx_s] == -1) {
 +            continue;   // incomplete block: no cells
 +        }
 +        int w;
@@ -98957,7 +98974,7 @@ index 000000000..21c83334f
 +    const int col1 = min(col0 + chunk, ncols);
 +    const uint32_t prefix  = states[row].prefix;
 +    const uint32_t key_inf = indexer_topk_float_to_ordered(-INFINITY);
-+    const int q    = extra.q_pos != nullptr ? extra.q_pos[t + s*n_tps] : 0;
++    const int q    = extra.q_pos != nullptr ? extra.q_pos[t + (size_t) s * extra.q_pos_s] : 0;
 +    const int nskv = s*n_kv;
 +    // this query's cell_pos row (one column per sequence of the batch; see indexer_topk_vis_row)
 +    const int * cv_row = extra.cell_pos != nullptr ? indexer_topk_vis_row(extra, t, s, n_kv, n_tps) : nullptr;
@@ -99115,6 +99132,11 @@ index 000000000..21c83334f
 +    int *         dst_d      = (int *) dst->data;
 +    cudaStream_t  stream     = ctx.stream();
 +
++    const size_t add_ts = additive != nullptr ? ggml_type_size(additive->type) : 1;
++    const size_t add_sb = additive != nullptr
++            ? (additive->ne[2] == 1 && additive->ne[3] == score->ne[2] ? additive->nb[3] : additive->nb[2])
++            : 0;
++
 +    const indexer_topk_extra extra = {
 +        cell_pos != nullptr ? (const int *) cell_pos->data : nullptr,
 +        q_pos    != nullptr ? (const int *) q_pos->data    : nullptr,
@@ -99122,6 +99144,12 @@ index 000000000..21c83334f
 +        blk_idx  != nullptr ? (const int *) blk_idx->data  : nullptr,
 +        blk_tail != nullptr ? (const int *) blk_tail->data : nullptr,
 +        cell_pos != nullptr ? (int) cell_pos->ne[1]         : 1,
++        q_pos    != nullptr ? q_pos->nb[1]    / sizeof(int) : 0,
++        q_col    != nullptr ? q_col->nb[1]    / sizeof(int) : 0,
++        blk_idx  != nullptr ? blk_idx->nb[1]  / sizeof(int) : 0,
++        blk_tail != nullptr ? blk_tail->nb[1] / sizeof(int) : 0,
++        additive != nullptr ? additive->nb[1] / add_ts      : 0,
++        additive != nullptr ? add_sb          / add_ts      : 0,
 +    };
 +
 +    GGML_ASSERT(score->type == GGML_TYPE_F32);
@@ -99130,13 +99158,17 @@ index 000000000..21c83334f
 +    GGML_ASSERT(dst->type == GGML_TYPE_I32);
 +    GGML_ASSERT(ggml_is_contiguous(score));
 +    GGML_ASSERT(ggml_is_contiguous(cell_blk));
-+    GGML_ASSERT(additive == nullptr || ggml_is_contiguous(additive));
-+    GGML_ASSERT(cell_pos == nullptr || (ggml_is_contiguous(cell_pos) && ggml_is_contiguous(q_pos)));
++    GGML_ASSERT(additive == nullptr || (additive->nb[0] == add_ts && additive->nb[1] % add_ts == 0 && add_sb % add_ts == 0));
++    GGML_ASSERT(cell_pos == nullptr || (ggml_is_contiguous(cell_pos) &&
++            q_pos->nb[0] == sizeof(int) && q_pos->nb[1] % sizeof(int) == 0));
 +    // q_col is the per-token sequence column into cell_pos; it is only present when the batch holds
 +    // more than one sequence, and then cell_pos must be too
-+    GGML_ASSERT(q_col == nullptr || (cell_pos != nullptr && ggml_is_contiguous(q_col) &&
++    GGML_ASSERT(q_col == nullptr || (cell_pos != nullptr &&
++            q_col->nb[0] == sizeof(int) && q_col->nb[1] % sizeof(int) == 0 &&
 +            q_col->ne[0] == score->ne[1] && q_col->ne[1] == score->ne[2]));
-+    GGML_ASSERT(blk_idx  == nullptr || (ggml_is_contiguous(blk_idx)  && ggml_is_contiguous(blk_tail)));
++    GGML_ASSERT(blk_idx  == nullptr || (
++            blk_idx->nb[0]  == sizeof(int) && blk_idx->nb[1]  % sizeof(int) == 0 &&
++            blk_tail->nb[0] == sizeof(int) && blk_tail->nb[1] % sizeof(int) == 0));
 +    GGML_ASSERT(blk_cells == nullptr || blk_cells->type == GGML_TYPE_I32);
 +    GGML_ASSERT(ggml_is_contiguous(dst));
 +
@@ -236929,7 +236961,7 @@ index 1f528ed2a..2be830d3a 100644
  
      res->t_logits = cur;
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 847174643..c0c80ac8a 100644
+index 847174643..16df3389b 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -1,11 +1,634 @@
@@ -239205,7 +239237,7 @@ index 847174643..c0c80ac8a 100644
      const int64_t n_kv = inp_kpool->n_kv;
  
      ggml_tensor * mask_all = ggml_new_tensor_4d(ctx0, type_mask, n_kv + n_sel, 1, 1, 1);
-@@ -1239,42 +2307,1073 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
+@@ -1239,42 +2307,1087 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
      zeros = ggml_repeat_4d(ctx0, zeros, n_sel, n_tokens, 1, 1);
      zeros = ggml_reshape_3d(ctx0, zeros, 1, n_sel, n_tokens);
  
@@ -239376,11 +239408,12 @@ index 847174643..c0c80ac8a 100644
 +    return true;
 +}
 +
-+// [QSA_SCORE_BOUNDS] prefill queries are scored in strips of at most this many tokens; each strip is
-+// then trimmed to the blocks it can actually see (qsa_score_key_limits), so the indexer scorer runs
-+// on roughly half its columns.  Only the single-sequence prefill case is stripped; anything else
-+// (decode, verify, multi-stream, M-RoPE images) keeps the whole batch and stays bit-identical.
-+// LLAMA_QSA_SCORE_STRIP=0 disables the strip + bound for A/B.
++// [QSA_SCORE_BOUNDS] prefill queries are scored in strips of at most this many tokens; for
++// single-sequence prefill each strip is also trimmed to the blocks it can actually see
++// (qsa_score_key_limits).  Multi-stream prefill (n_stream > 1) strips queries at full block width
++// so scorer intermediates stay bounded; decode/verify (n_tokens <= strip) keeps a single strip.
++// LLAMA_QSA_SCORE_STRIP=0 disables stripping; LLAMA_QSA_SCORE_STRIP_MULTISTREAM=0 disables
++// stripping for n_stream > 1 only.
 +static int64_t qwen4exp_query_strip(int64_t n_tokens, int64_t n_stream) {
 +    static const int64_t env_strip = []() -> int64_t {
 +        const char * env = getenv("LLAMA_QSA_SCORE_STRIP");
@@ -239388,10 +239421,17 @@ index 847174643..c0c80ac8a 100644
 +        // smaller strips multiply the per-strip matmul/top-k launches, larger ones trim less
 +        return env == nullptr ? 1024 : atoll(env);
 +    }();
++    static const bool env_multistream = []() -> bool {
++        const char * env = getenv("LLAMA_QSA_SCORE_STRIP_MULTISTREAM");
++        return env == nullptr || atoi(env) != 0;
++    }();
 +    if (env_strip <= 0) {
 +        return n_tokens;
 +    }
-+    return n_stream == 1 ? std::min<int64_t>(n_tokens, env_strip) : n_tokens;
++    if (n_stream > 1 && !env_multistream) {
++        return n_tokens;
++    }
++    return std::min<int64_t>(n_tokens, env_strip);
 +}
 +
 +// The bound is only meaningful where the score columns are complete-block ordinals and the tail is
@@ -239411,8 +239451,8 @@ index 847174643..c0c80ac8a 100644
 +        return bounds == nullptr || atoi(bounds) != 0;
 +    }();
 +    // the fused top-k skips trimmed blocks by cell index, which needs the derived-visibility
-+    // cell-clamped kernel path - keep the bound there only
-+    if (!enabled || !derived_bias || !derived_vis || ubatch.n_tokens < 128 || strip <= 0) {
++    // cell-clamped kernel path and single-stream layout - keep the bound there only
++    if (!enabled || !derived_bias || !derived_vis || mctx->get_n_stream() != 1 || ubatch.n_tokens < 128 || strip <= 0) {
 +        return {};
 +    }
 +    return mctx->qsa_score_key_limits(ubatch, n_blocks, strip, ratio, budget);
@@ -240096,6 +240136,12 @@ index 847174643..c0c80ac8a 100644
 +        // so W = 1..8 stays byte-identical.
 +        const bool    score_mem = qwen4exp_score_mem_enabled();
 +        const int64_t strip     = inp->score_strip > 0 ? inp->score_strip : n_tps;
++        static const bool strip_debug = getenv("LLAMA_QSA_SCORE_STRIP_DEBUG") != nullptr;
++        if (strip_debug) {
++            fprintf(stderr, "QSA query strip: n_tps=%lld n_stream=%lld strip=%lld strips=%lld\n",
++                    (long long) n_tps, (long long) n_stream, (long long) strip,
++                    (long long) ((n_tps + strip - 1)/strip));
++        }
 +
 +        // sum the indexer heads: ne[1] holds them side by side and there are only a few
 +        auto head_sum = [&](ggml_tensor * sc, int64_t nb, int64_t n_query) {
@@ -240137,7 +240183,7 @@ index 847174643..c0c80ac8a 100644
 +                    ? (!rdna3_0 || score_bytes > idx_score_wmma_threshold_bytes)
 +                    : (idx_score_wmma != 0);
 +            const bool use_wmma = wmma_wanted && n_tps >= 128 && idx_dim == 128 && n_idx_h == 4 &&
-+                    lightning_indexer_op_supported(model, il, n_tps);
++                    lightning_indexer_op_supported(model, il, n_query);
 +
 +            // ones-weights / zero-mask, shared across layers on the SAME device by name (the graph
 +            // context outlives a layer build); keying by dev_layer(il) avoids sharing a ROCm0 buffer
@@ -240304,7 +240350,7 @@ index 847174643..c0c80ac8a 100644
          float                     kq_scale,
          int                       il) {
      // the attention reads Q as F32, as in build_attn
-@@ -1283,14 +3382,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
+@@ -1283,14 +3396,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
      }
  
      // rotate q/k/v before they reach a quantized cache, as the dense path does. the indexer
@@ -240325,7 +240371,7 @@ index 847174643..c0c80ac8a 100644
      }
  
      // these nodes are added to the graph together so that they are not reordered
-@@ -1300,12 +3399,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
+@@ -1300,12 +3413,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
      ggml_build_forward_expand(gf, v_cur);
      ggml_build_forward_expand(gf, k_cur);
  
@@ -240338,7 +240384,7 @@ index 847174643..c0c80ac8a 100644
      const auto * mctx_cur = inp->mctx;
  
      // store to KV cache
-@@ -1317,63 +3410,304 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
+@@ -1317,63 +3424,304 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
          ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
      }
  
@@ -240677,7 +240723,7 @@ index 847174643..c0c80ac8a 100644
      }
  
      // Each query head packs the query and gate together.
-@@ -1407,8 +3741,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+@@ -1407,8 +3755,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
      Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
  
      // Apply IMRoPE
@@ -240697,7 +240743,7 @@ index 847174643..c0c80ac8a 100644
  
      cb(Qcur, "Qcur", il);
      cb(Kcur, "Kcur", il);
-@@ -1416,19 +3759,18 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+@@ -1416,19 +3773,18 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
  
      const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
  
@@ -240725,7 +240771,7 @@ index 847174643..c0c80ac8a 100644
      }
      cb(cur, "attn_pregate", il);
  
-@@ -1448,6 +3790,79 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+@@ -1448,6 +3804,79 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
      return cur;
  }
  
@@ -240805,7 +240851,7 @@ index 847174643..c0c80ac8a 100644
  ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
          llm_graph_input_rs * inp,
          ggml_tensor *        cur,
-@@ -1525,7 +3940,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
+@@ -1525,7 +3954,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
      if (inp) {
          state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
      } else {
@@ -240819,7 +240865,7 @@ index 847174643..c0c80ac8a 100644
      }
      state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
      cb(state, "state_predelta", il);
-@@ -1597,10 +4017,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
+@@ -1597,10 +4031,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
      return cur;
  }
  
@@ -240833,7 +240879,7 @@ index 847174643..c0c80ac8a 100644
      if (model.layers[il].ffn_gate_inp == nullptr) {
          cur = build_ffn(cur,
              model.layers[il].ffn_up,   NULL,
-@@ -1612,8 +4033,28 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+@@ -1612,8 +4047,28 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
          return cur;
      }
  
@@ -240863,7 +240909,7 @@ index 847174643..c0c80ac8a 100644
              model.layers[il].ffn_gate_inp,
              model.layers[il].ffn_up_exps,
              model.layers[il].ffn_gate_exps,
-@@ -1626,19 +4067,24 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+@@ -1626,19 +4081,24 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
              nullptr, model.layers[il].ffn_gate_up_exps);
      cb(moe_out, "ffn_moe_out", il);
  
@@ -240898,7 +240944,7 @@ index 847174643..c0c80ac8a 100644
          cb(shared_gate, "shared_expert_gate", il);
  
          shared_gate = ggml_sigmoid(ctx0, shared_gate);
-@@ -1661,49 +4107,295 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+@@ -1661,49 +4121,295 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
  //   mixed_n = (t[p]*m[0]) ^ ... ^ (t[p-n+1]*m[n-1]);  row = mixed_n % vocab[h] + offset[h]
  // The hash runs host-side because ggml has no int64 and no xor. EOS resets the window.
  
@@ -241211,7 +241257,7 @@ index 847174643..c0c80ac8a 100644
      const int64_t n_prev   = n_gram - 1;
  
      std::vector<int32_t> idx(n_heads * n_tokens);
-@@ -1730,44 +4422,188 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
+@@ -1730,44 +4436,188 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
          }
      }
  
@@ -241431,7 +241477,7 @@ index 847174643..c0c80ac8a 100644
  }
  
  // Read a conv history out of its own recurrent row and write the new tail back.
-@@ -1785,10 +4621,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
+@@ -1785,10 +4635,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
          return ggml_concat(ctx0, state, ggml_transpose(ctx0, x), 0);
      }
  
@@ -241447,7 +241493,7 @@ index 847174643..c0c80ac8a 100644
      const int64_t n_seqs    = ubatch.n_seqs;
      const int64_t row_total = conv_states_all->ne[0];
  
-@@ -1811,7 +4652,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
+@@ -1811,7 +4666,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
  
      ggml_tensor * conv_input = ggml_concat(ctx0, state, ggml_transpose(ctx0, x), 0);
  
@@ -241471,7 +241517,7 @@ index 847174643..c0c80ac8a 100644
  
      return conv_input;
  }
-@@ -1821,7 +4677,45 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
+@@ -1821,7 +4691,45 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
      const int64_t n_heads = hparams.ple_n_heads;
  
      // the attention cells see every ubatch regardless of the layer types
@@ -241518,7 +241564,7 @@ index 847174643..c0c80ac8a 100644
  
      ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
      ggml_set_input(ple_inp->rows);
-@@ -1899,31 +4793,34 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
+@@ -1899,31 +4807,34 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
              ggml_reshape_3d(ctx0, normalized, hc_dim, n_seq_tokens, n_seqs),
              hist, hc_dim, il);
  
@@ -241623,10 +241669,10 @@ index b2692d6a7..87d2b6ee7 100644
  
          layer.wqkv_gate = create_tensor(tn(LLM_TENSOR_ATTN_GATE, "weight", i), {n_embd, n_head_l}, TENSOR_NOT_REQUIRED);
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 717338418..0203d08db 100644
+index 717338418..60792b3e3 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -180,6 +180,33 @@ set(LLAMA_CONTEXT_TEST_SRC
+@@ -180,6 +180,35 @@ set(LLAMA_CONTEXT_TEST_SRC
      llama-context/test-util.cpp
  )
  llama_build(${LLAMA_CONTEXT_TEST_SRC})
@@ -241652,6 +241698,8 @@ index 717338418..0203d08db 100644
 +# MTP draft device h ping-pong / exact greedy argmax helpers + graph-cache LRU policy
 +# (PR #623): CPU-only, no model/GPU needed.
 +llama_build_and_test(test-mtp-helpers.cpp LABEL "main behavior")
++# multi-stream QSA query stripping policy + non-contiguous view stride oracle: CPU-only, no GPU needed.
++llama_build_and_test(test-qsa-multistream-strip.cpp LABEL "main behavior")
 +# RDNA4 exact INT8-WMMA Q5_0 / Q8_0 routed-expert unpacking and dot/SwiGLU oracle: CPU-only, no model/GPU needed.
 +llama_build_and_test(test-moe-kq-i8-q50-q80.cpp LABEL "main behavior")
 +# RDNA4 GGML_CUDA_ROUTER_TOPK_SHEXP_DOWN admission & block partitioning plan:
@@ -241660,7 +241708,7 @@ index 717338418..0203d08db 100644
  
  if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
      # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
-@@ -192,6 +219,13 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+@@ -192,6 +221,13 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
      llama_build_and_test(test-batch-alloc.cpp  LABEL behavior  LINK llama)
      llama_build_and_test(test-kv-cache.cpp LABEL behavior)
      target_include_directories(test-kv-cache PRIVATE ${PROJECT_SOURCE_DIR}/src)
@@ -241674,7 +241722,7 @@ index 717338418..0203d08db 100644
      llama_build_and_test(test-chat.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
      target_include_directories(test-chat PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
      target_link_libraries(test-chat PRIVATE server-context)
-@@ -230,6 +264,11 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+@@ -230,6 +266,11 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
  endif()
  
  llama_build(test-llama-archs.cpp)
@@ -241686,7 +241734,7 @@ index 717338418..0203d08db 100644
  if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
      llama_build(test-fp8.cpp)
      set(FP8_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-fp8")
-@@ -257,7 +296,7 @@ llama_test(
+@@ -257,7 +298,7 @@ llama_test(
      test-llama-archs
      NAME test-generate-models
      LABEL "main behavior backend"
@@ -241695,7 +241743,7 @@ index 717338418..0203d08db 100644
  )
  set_tests_properties(test-generate-models PROPERTIES
      FIXTURES_SETUP generate-models
-@@ -295,6 +334,28 @@ set_tests_properties(test-llama-context PROPERTIES
+@@ -295,6 +336,28 @@ set_tests_properties(test-llama-context PROPERTIES
      ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1"
  )
  
@@ -241724,7 +241772,7 @@ index 717338418..0203d08db 100644
  llama_build(test-fusion.cpp)
  
  llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp  LABEL behavior)
-@@ -315,6 +376,7 @@ llama_test_cmd(python3
+@@ -315,6 +378,7 @@ llama_test_cmd(python3
  llama_build_and_test(test-json-schema.cpp  LABEL behavior)
  llama_build_and_test(test-chat-auto-parser.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
  llama_build_and_test(test-chat-template.cpp  LABEL behavior)
@@ -241732,7 +241780,7 @@ index 717338418..0203d08db 100644
  # debug tool for chat template differential analysis (not registered as a test, run it manually)
  llama_build(test-chat-analysis.cpp)
  llama_build_and_test(test-log.cpp  LABEL behavior)
-@@ -356,6 +418,9 @@ llama_build_and_test(test-thread-safety.cpp  LABEL "main backend"  ARGS -m "${MO
+@@ -356,6 +420,9 @@ llama_build_and_test(test-thread-safety.cpp  LABEL "main backend"  ARGS -m "${MO
  set_tests_properties(test-thread-safety PROPERTIES FIXTURES_REQUIRED test-download-model)
  
  llama_build_and_test(test-arg-parser.cpp  LABEL behavior)
@@ -241742,7 +241790,7 @@ index 717338418..0203d08db 100644
  llama_build_and_test(test-quantize-target.cpp  LABEL quantize  LINK llama)
  llama_build_and_test(test-model-resolution.cpp  LABEL behavior)
  # the test serves its repos from an httplib server, and the library links it privately
-@@ -459,6 +524,9 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
+@@ -459,6 +526,9 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
      llama_build_and_test(test-gguf.cpp  LABEL behavior  LINK ggml)
      llama_build_and_test(test-alloc.cpp  LABEL "behavior backend"  LINK ggml)
      llama_build_and_test(test-backend-tensor.cpp LINK ggml)
@@ -244285,10 +244333,10 @@ index 7f42200bc..012ec8f23 100644
  test_group test_op_group(ggml_op op);
  
 diff --git a/tests/test-backend-ops/fusion.cpp b/tests/test-backend-ops/fusion.cpp
-index 2234cd45e..110f3ed8c 100644
+index 2234cd45e..a2af0b053 100644
 --- a/tests/test-backend-ops/fusion.cpp
 +++ b/tests/test-backend-ops/fusion.cpp
-@@ -1666,6 +1666,271 @@ struct test_dsv4_hc_chain : public test_case {
+@@ -1666,6 +1666,505 @@ struct test_dsv4_hc_chain : public test_case {
      }
  };
  
@@ -244457,6 +244505,240 @@ index 2234cd45e..110f3ed8c 100644
 +    }
 +};
 +
++// QSA indexer top-k with the NON-CONTIGUOUS views the qwen4exp query-strip graph builds:
++// q_pos/q_col/blk_tail are slice views of full-width [n_tokens, n_stream] roots (stream stride =
++// the root's row count, not the view's), blk_idx is a row-sliced view, and the additive is a
++// leading-token view of a 4D F16 mask or a 3D F32 bias (stream stride = the root's full token
++// count).  The CPU reference and the GPU backend must read the same bytes; a stride regression in
++// either implementation (the pre-PR assumption was `s * n_tps`) fails this case.
++struct test_indexer_topk_strided : public test_case {
++    const int64_t n_blocks;
++    const int64_t n_kv;
++    const int64_t n_tps;
++    const int64_t n_stream;
++    const int64_t n_col;
++    const int     r;
++    const int     k;
++    const int     additive_mode;   // 0 = derived visibility, 1 = F16 4D mask view, 2 = F32 3D bias view
++
++    ggml_tensor * score_t {};
++    ggml_tensor * cell_blk_t {};
++    ggml_tensor * cell_pos_t {};
++    ggml_tensor * blk_cells_t {};
++    ggml_tensor * q_pos_root {};
++    ggml_tensor * q_col_root {};
++    ggml_tensor * blk_idx_root {};
++    ggml_tensor * blk_tail_root {};
++    ggml_tensor * additive_root {};
++    ggml_tensor * out {};
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "INDEXER_TOPK";
++    }
++
++    std::string vars() override {
++        return VARS_TO_STR8(n_blocks, n_kv, n_tps, n_stream, n_col, r, k, additive_mode);
++    }
++
++    test_indexer_topk_strided(int64_t n_blocks = 64, int64_t n_kv = 256, int64_t n_tps = 6,
++            int64_t n_stream = 2, int64_t n_col = 2, int r = 4, int k = 32, int additive_mode = 0)
++        : n_blocks(n_blocks), n_kv(n_kv), n_tps(n_tps), n_stream(n_stream), n_col(n_col),
++          r(r), k(k), additive_mode(additive_mode) {}
++
++    double max_err() override { return 0.0; }
++    bool run_whole_graph() override { return true; }
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        const int64_t pad_t = 2;
++        const int64_t pad_b = 1;
++
++        score_t    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_blocks, n_tps, n_stream);
++        cell_blk_t = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_kv, n_stream);
++        blk_cells_t = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, r*n_blocks, n_stream);
++        if (additive_mode == 0) {
++            cell_pos_t = ggml_new_tensor_3d(ctx, GGML_TYPE_I32, n_kv, n_col, n_stream);
++        }
++
++        const int64_t tok_rows = n_tps + pad_t;
++        q_pos_root = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, tok_rows, n_stream);
++        ggml_tensor * q_pos_t = ggml_view_2d(ctx, q_pos_root, n_tps, n_stream,
++                q_pos_root->nb[1], (size_t) pad_t*sizeof(int32_t));
++        ggml_tensor * q_col_t = nullptr;
++        if (additive_mode == 0 && n_col > 1) {
++            q_col_root = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, tok_rows, n_stream);
++            q_col_t = ggml_view_2d(ctx, q_col_root, n_tps, n_stream,
++                    q_col_root->nb[1], (size_t) pad_t*sizeof(int32_t));
++        }
++        blk_idx_root = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_blocks + pad_b, n_stream);
++        ggml_tensor * blk_idx_t = ggml_view_2d(ctx, blk_idx_root, n_blocks, n_stream,
++                blk_idx_root->nb[1], (size_t) pad_b*sizeof(int32_t));
++        blk_tail_root = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, tok_rows, n_stream);
++        ggml_tensor * blk_tail_t = ggml_view_2d(ctx, blk_tail_root, n_tps, n_stream,
++                blk_tail_root->nb[1], (size_t) pad_t*sizeof(int32_t));
++
++        ggml_tensor * additive_t = nullptr;
++        if (additive_mode == 1) {
++            additive_root = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv, tok_rows, 1, n_stream);
++            additive_t = ggml_view_4d(ctx, additive_root, n_kv, n_tps, 1, n_stream,
++                    additive_root->nb[1], additive_root->nb[2], additive_root->nb[3],
++                    (size_t) pad_t*additive_root->nb[1]);
++        } else if (additive_mode == 2) {
++            additive_root = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_kv, tok_rows, n_stream);
++            additive_t = ggml_view_3d(ctx, additive_root, n_kv, n_tps, n_stream,
++                    additive_root->nb[1], additive_root->nb[2],
++                    (size_t) pad_t*additive_root->nb[1]);
++        }
++
++        ggml_tensor * cell_pos_arg = additive_mode == 0 ? cell_pos_t : nullptr;
++        ggml_tensor * q_pos_arg    = additive_mode == 0 ? q_pos_t    : nullptr;
++        ggml_tensor * blk_idx_arg  = additive_mode == 2 ? nullptr    : blk_idx_t;
++        ggml_tensor * blk_tail_arg = additive_mode == 2 ? nullptr    : blk_tail_t;
++
++        out = ggml_indexer_top_k(ctx, score_t, cell_blk_t, additive_t,
++                cell_pos_arg, q_pos_arg, blk_idx_arg, blk_tail_arg, blk_cells_t, k);
++        if (q_col_t != nullptr) {
++            ggml_indexer_top_k_set_vis_col(out, q_col_t);
++        }
++        ggml_set_name(out, "out");
++        return out;
++    }
++
++    void initialize_tensors(ggml_context * ctx) override {
++        const int64_t pad_t = 2;
++        const int64_t pad_b = 1;
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
++            if (t->op != GGML_OP_NONE) {
++                continue;
++            }
++            if (t == score_t) {
++                std::vector<float> data(ggml_nelements(t));
++                for (int64_t i = 0; i < (int64_t) data.size(); ++i) {
++                    data[i] = (float) (((uint32_t) (i * 2654435761u) % 1000003u) / 1000.0f);
++                }
++                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
++            } else if (t == cell_blk_t) {
++                std::vector<int32_t> data(ggml_nelements(t));
++                for (int64_t s = 0; s < n_stream; ++s) {
++                    for (int64_t c = 0; c < n_kv; ++c) {
++                        data[c + s*n_kv] = (int32_t) (((c / r) + s*3) % n_blocks);
++                    }
++                }
++                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
++            } else if (t == cell_pos_t) {
++                std::vector<int32_t> data(ggml_nelements(t));
++                for (int64_t s = 0; s < n_stream; ++s) {
++                    for (int64_t col = 0; col < n_col; ++col) {
++                        for (int64_t c = 0; c < n_kv; ++c) {
++                            const bool own = ((c / 2) % n_col) == col;
++                            data[c + col*n_kv + s*n_kv*n_col] = own ? (int32_t) (c % n_kv) : -1;
++                        }
++                    }
++                }
++                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
++            } else if (t == blk_cells_t) {
++                std::vector<int32_t> data(ggml_nelements(t));
++                for (int64_t i = 0; i < (int64_t) data.size(); ++i) {
++                    data[i] = (int32_t) (i % r);
++                }
++                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
++            } else if (t == q_pos_root) {
++                std::vector<int32_t> data(ggml_nelements(t), -1);
++                const int64_t rows = t->ne[0];
++                for (int64_t s = 0; s < n_stream; ++s) {
++                    for (int64_t row = 0; row < rows; ++row) {
++                        const int64_t v = row - pad_t;
++                        data[row + s*rows] = (v >= 0 && v < n_tps)
++                                ? (int32_t) ((n_kv/2 + (v*7 + s*13) % (n_kv/2)) % (n_kv + 1)) : -1;
++                    }
++                }
++                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
++            } else if (t == q_col_root) {
++                std::vector<int32_t> data(ggml_nelements(t), -1);
++                const int64_t rows = t->ne[0];
++                for (int64_t s = 0; s < n_stream; ++s) {
++                    for (int64_t row = 0; row < rows; ++row) {
++                        const int64_t v = row - pad_t;
++                        data[row + s*rows] = (v >= 0 && v < n_tps)
++                                ? (int32_t) ((v*3 + s) % n_col) : -1;
++                    }
++                }
++                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
++            } else if (t == blk_idx_root) {
++                std::vector<int32_t> data(ggml_nelements(t), -1);
++                const int64_t rows = t->ne[0];
++                for (int64_t s = 0; s < n_stream; ++s) {
++                    for (int64_t row = 0; row < rows; ++row) {
++                        const int64_t b = row - pad_b;
++                        if (b >= 0 && b < n_blocks) {
++                            data[row + s*rows] = (b % 7 == 0) ? -1 : (int32_t) (b * r);
++                        }
++                    }
++                }
++                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
++            } else if (t == blk_tail_root) {
++                std::vector<int32_t> data(ggml_nelements(t), -1);
++                const int64_t rows = t->ne[0];
++                for (int64_t s = 0; s < n_stream; ++s) {
++                    for (int64_t row = 0; row < rows; ++row) {
++                        const int64_t v = row - pad_t;
++                        data[row + s*rows] = (v >= 0 && v < n_tps)
++                                ? (int32_t) (((v*3 + s*5) % n_blocks) * r) : -1;
++                    }
++                }
++                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
++            } else if (t == additive_root) {
++                const int64_t rows = t->ne[1];
++                if (t->type == GGML_TYPE_F16) {
++                    std::vector<ggml_fp16_t> data(ggml_nelements(t));
++                    for (int64_t s = 0; s < n_stream; ++s) {
++                        for (int64_t row = 0; row < rows; ++row) {
++                            for (int64_t c = 0; c < n_kv; ++c) {
++                                const int64_t v = row - pad_t;
++                                const bool inf = v < 0 || v >= n_tps || ((c*3 + v*5 + s*7) % 17) == 0;
++                                const float f = inf ? -INFINITY
++                                        : (float) (((c % 9) - 4)*0.125 + (v % 5)*0.25 + s*0.5);
++                                data[c + row*n_kv + s*n_kv*rows] = ggml_fp32_to_fp16(f);
++                            }
++                        }
++                    }
++                    ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(ggml_fp16_t));
++                } else {
++                    std::vector<float> data(ggml_nelements(t), -INFINITY);
++                    for (int64_t s = 0; s < n_stream; ++s) {
++                        for (int64_t row = 0; row < rows; ++row) {
++                            const int64_t v = row - pad_t;
++                            if (v < 0 || v >= n_tps) {
++                                continue;
++                            }
++                            for (int64_t c = 0; c < n_kv; ++c) {
++                                const bool inf = ((c*3 + v*5 + s*7) % 17) == 0;
++                                data[c + row*n_kv + s*n_kv*rows] = inf ? -INFINITY
++                                        : (float) (((c % 9) - 4)*0.125 + (v % 5)*0.25 + s*0.5);
++                            }
++                        }
++                    }
++                    ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
++                }
++            } else {
++                init_tensor_uniform(t);
++            }
++        }
++    }
++
++    // top-k output order is unspecified; compare as a set of indices
++    double err(const float * a, const float * b, size_t n) override {
++        std::vector<int32_t> ia(n), ib(n);
++        double diff = 0.0;
++        for (size_t i = 0; i < n; ++i) {
++            ia[i] = (int32_t) a[i];
++            ib[i] = (int32_t) b[i];
++            diff += std::fabs(a[i] - ia[i]) + std::fabs(b[i] - ib[i]);
++        }
++        return diff + jdst(ia.data(), ib.data(), n);
++    }
++};
++
 +// GGML_OP_HC_COMBINE -> GGML_OP_HC_MIX as one whole graph: the combine+norm fusion the qwen4exp band runs
 +// by default (ggml_cuda_hc_combine_mix_try_fuse, GGML_CUDA_FUSE_HC_COMBINE_MIX).  The fused kernel writes the
 +// combine result and the mixer's grouped norm in one launch, so the pair needs its own case: a single-op
@@ -244560,7 +244842,7 @@ index 2234cd45e..110f3ed8c 100644
  // GGML_OP_SSM_CONV + GGML_OP_ADD (channel-wise bias, optional) + GGML_OP_UNARY(SILU) (fused operation)
  struct test_ssm_conv_bias_silu : public test_case {
      const ggml_type type;
-@@ -2173,6 +2438,21 @@ struct test_gdn_prologue : public test_case {
+@@ -2173,6 +2672,21 @@ struct test_gdn_prologue : public test_case {
      bool run_whole_graph() override { return true; }
      std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
  
@@ -244582,7 +244864,7 @@ index 2234cd45e..110f3ed8c 100644
      std::string vars() override {
          std::string s = VARS_TO_STR7(head_count, v_repeat, n_seq_tokens, n_seqs, replay, keep, merged);
          if (type_conv != GGML_TYPE_F32) {
-@@ -2331,6 +2611,7 @@ struct test_gated_delta_net_cache_fusion : public test_case {
+@@ -2331,6 +2845,7 @@ struct test_gated_delta_net_cache_fusion : public test_case {
      const int64_t head_size;
      const int64_t n_seq_tokens;
      const int64_t n_seqs;
@@ -244590,7 +244872,7 @@ index 2234cd45e..110f3ed8c 100644
      const bool    kda;
      const int64_t n_slots; // >0: use GET_ROWS(state_cache, s_copy) with non-zero slot index
  
-@@ -2338,7 +2619,7 @@ struct test_gated_delta_net_cache_fusion : public test_case {
+@@ -2338,7 +2853,7 @@ struct test_gated_delta_net_cache_fusion : public test_case {
      ggml_tensor * attn_out_node = nullptr;
  
      std::string vars() override {
@@ -244599,7 +244881,7 @@ index 2234cd45e..110f3ed8c 100644
          if (kda) {
              s += "," + VAR_TO_STR(kda);
          }
-@@ -2352,20 +2633,22 @@ struct test_gated_delta_net_cache_fusion : public test_case {
+@@ -2352,20 +2867,22 @@ struct test_gated_delta_net_cache_fusion : public test_case {
          if (is_htp_backend(backend) && !kda && (head_size == 64 || head_size == 128) && n_seq_tokens >= 64) {
              return 2e-2;
          }
@@ -244625,7 +244907,7 @@ index 2234cd45e..110f3ed8c 100644
  
          ggml_tensor * q = ggml_new_tensor_4d(ctx, type, head_size, H_k, n_seq_tokens, n_seqs);
          ggml_tensor * k = ggml_new_tensor_4d(ctx, type, head_size, H_k, n_seq_tokens, n_seqs);
-@@ -2397,7 +2680,7 @@ struct test_gated_delta_net_cache_fusion : public test_case {
+@@ -2397,7 +2914,7 @@ struct test_gated_delta_net_cache_fusion : public test_case {
          q = ggml_l2_norm(ctx, q, 1e-6f);
          k = ggml_l2_norm(ctx, k, 1e-6f);
  
@@ -244634,7 +244916,7 @@ index 2234cd45e..110f3ed8c 100644
          ggml_set_name(gdn_out, "gdn_out");
  
          // attn scores view (first part of the gdn output)
-@@ -2408,19 +2691,21 @@ struct test_gated_delta_net_cache_fusion : public test_case {
+@@ -2408,19 +2925,21 @@ struct test_gated_delta_net_cache_fusion : public test_case {
                  ggml_row_size(gdn_out->type, S_v * H_v * n_seq_tokens), 0);
          ggml_set_name(attn, "attn");
  
@@ -244664,7 +244946,7 @@ index 2234cd45e..110f3ed8c 100644
  
          ggml_tensor * cpy = ggml_cpy(ctx, src, dst);
          ggml_set_name(cpy, "gdn_cache_cpy");
-@@ -2444,6 +2729,23 @@ struct test_gated_delta_net_cache_fusion : public test_case {
+@@ -2444,6 +2963,23 @@ struct test_gated_delta_net_cache_fusion : public test_case {
      bool run_whole_graph() override { return true; }
      std::vector<ggml_tensor *> fusion_test_nodes() override { return { cpy_node, attn_out_node }; }
  
@@ -244688,7 +244970,7 @@ index 2234cd45e..110f3ed8c 100644
      uint64_t op_flops(ggml_tensor * t) override {
          GGML_UNUSED(t);
          const uint64_t S_v = head_size;
-@@ -4262,6 +4564,26 @@ struct test_l2_norm_batch : public test_case {
+@@ -4262,6 +4798,26 @@ struct test_l2_norm_batch : public test_case {
  
  void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases) {
  
@@ -244715,7 +244997,7 @@ index 2234cd45e..110f3ed8c 100644
      // fused relu + sqr (squared ReLU)
      for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
          test_cases.emplace_back(new test_relu_sqr(type, { 128, 2, 2, 2 }));
-@@ -4498,7 +4820,7 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
+@@ -4498,7 +5054,7 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
          }
      }
  
@@ -244724,7 +245006,7 @@ index 2234cd45e..110f3ed8c 100644
          test_cases.emplace_back(new test_rms_norm_mul_rope({ 256, 1, 1, 1 }, 1e-6f, false, true, false, GGML_ROPE_TYPE_NORMAL, false, false, set_rows_type));
          test_cases.emplace_back(new test_rms_norm_mul_rope({ 128, 4, 3, 1 }, 1e-6f, false, true, false, GGML_ROPE_TYPE_NORMAL, false, false, set_rows_type));
          for (int mode : {GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX, GGML_ROPE_TYPE_MROPE, GGML_ROPE_TYPE_IMROPE}) {
-@@ -4826,7 +5148,7 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
+@@ -4826,7 +5382,7 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
      test_cases.emplace_back(new test_mul_mat_id_fusion(GGML_TYPE_F16, GGML_TYPE_F32, 16, 16, false, 32, 32, 32, 3, false, true));
  
      for (int bs : {1, 4, 512}) {
@@ -244733,7 +245015,7 @@ index 2234cd45e..110f3ed8c 100644
              for (ggml_type type_b : {GGML_TYPE_F32}) {
                  // test with mul after (ffn_moe_weighted)
                  test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, type_b, 128, 8, false, 768, bs, 2048, 1, true));
-@@ -4843,6 +5165,33 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
+@@ -4843,6 +5399,37 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
      test_cases.emplace_back(new test_topk_qsa(512,  2048,  2, 1, 1500));
      test_cases.emplace_back(new test_topk_qsa(256,  2048,  4, 2, 2000));
      test_cases.emplace_back(new test_topk_qsa(64,   256,   2, 1, 200));
@@ -244764,10 +245046,14 @@ index 2234cd45e..110f3ed8c 100644
 +        tc->q_override = 1000;          test_cases.emplace_back(tc); }   // k above the visible count
 +    {   auto * tc = new test_indexer_topk_block(2048, 8192, 1, 1, 4, 512, 0);
 +        tc->neg_every = 8;              test_cases.emplace_back(tc); }   // derived bias -1 blocks
++    // QSA query-strip non-contiguous views: derived visibility, F16 4D mask view, F32 3D bias view
++    test_cases.emplace_back(new test_indexer_topk_strided(64, 256, 6, 2, 2, 4, 32, 0));
++    test_cases.emplace_back(new test_indexer_topk_strided(64, 256, 6, 2, 1, 4, 32, 1));
++    test_cases.emplace_back(new test_indexer_topk_strided(64, 256, 6, 2, 1, 4, 32, 2));
      test_cases.emplace_back(new test_group_norm_mul_add(GGML_TYPE_F32, {64, 64, 320, 1}));
      test_cases.emplace_back(new test_group_norm_mul_add(GGML_TYPE_F32, {9, 9, 1280, 1}));
      test_cases.emplace_back(new test_group_norm_mul_add(GGML_TYPE_F32, {64, 64, 320, 2}));
-@@ -4954,12 +5303,38 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
+@@ -4954,12 +5541,38 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
              false, 16, 8, false, false, true, false, { 1, 1 }));
      }
  
@@ -244806,7 +245092,7 @@ index 2234cd45e..110f3ed8c 100644
      test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_NVFP4,  GGML_GLU_OP_SWIGLU,       150,  6912, 256, false, 1, 1, false, false, true, true,  { 2, 3 }));
      // NVFP4 weight scale without gate/up: MMQ applies it in the write-back, the trailing bias add stays a separate node
      test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_NVFP4,  GGML_GLU_OP_SWIGLU,       150,  2560, 256, false, 1, 1, false, false, false, true, { 1, 1 }));
-@@ -5053,6 +5428,7 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
+@@ -5053,6 +5666,7 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
                      test_cases.emplace_back(new test_topk_moe({384,  1, 1, 1}, 6, with_norm, bias_probs, gate, scale_w)); // Used by DeepSeek-V4.1
                      test_cases.emplace_back(new test_topk_moe({384,  8, 1, 1}, 6, with_norm, bias_probs, gate, scale_w));
                      test_cases.emplace_back(new test_topk_moe({384, 22, 1, 1}, 6, with_norm, bias_probs, gate, scale_w));
@@ -244814,7 +245100,7 @@ index 2234cd45e..110f3ed8c 100644
                      // rows at and just past the limit where one block still covers all rows
                      test_cases.emplace_back(new test_topk_moe({32, 8, 1, 1}, 4, with_norm, bias_probs, gate, scale_w));
                      test_cases.emplace_back(new test_topk_moe({32, 8, 1, 1}, 8, with_norm, bias_probs, gate, scale_w));
-@@ -5173,15 +5549,34 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
+@@ -5173,15 +5787,34 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
      test_cases.emplace_back(new test_gdn_prologue(16, 2,  4, 1, true,  true,  false, GGML_TYPE_BF16));
      test_cases.emplace_back(new test_gdn_prologue(16, 3,  1, 1, false, false, false, GGML_TYPE_BF16));
  
@@ -244858,7 +245144,7 @@ index 2234cd45e..110f3ed8c 100644
  }
  #ifdef _MSC_VER
  #pragma optimize("", on)
-@@ -5202,16 +5597,16 @@ void add_perf_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
+@@ -5202,16 +5835,16 @@ void add_perf_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
      test_cases.emplace_back(new test_snake_fuse(GGML_TYPE_BF16, {7680, 192, 1, 1}));
  
      // qwen3-30b-a3b
@@ -256378,6 +256664,810 @@ index 000000000..87e26579e
 +
 +    llama_free(ctx);
 +    llama_model_free(model);
++    return 0;
++}
+diff --git a/tests/test-qsa-multistream-strip.cpp b/tests/test-qsa-multistream-strip.cpp
+new file mode 100644
+index 000000000..45a8fb7ac
+--- /dev/null
++++ b/tests/test-qsa-multistream-strip.cpp
+@@ -0,0 +1,798 @@
++// Deterministic CPU-only host unit test for multi-stream QSA query stripping
++// (OPT-NP2-QSA: qwen4exp_query_strip policy, non-contiguous view byte strides,
++// sliced scoring + indexer top-k oracle equivalence, and balanced strip concat).
++//
++// Zero GPU or external library dependencies. Supports --falsify (returns exit
++// code 1 by corrupting non-contiguous stream stride to contiguous s * n_query).
++
++#include <algorithm>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <limits>
++#include <vector>
++
++#include "ggml.h"
++#include "ggml-backend.h"
++#include "ggml-cpu.h"
++#include "ggml-qsa.h"
++
++namespace {
++
++int64_t eval_query_strip(int64_t n_tokens, int64_t n_stream, int64_t env_strip, bool env_multistream) {
++    if (env_strip <= 0) {
++        return n_tokens;
++    }
++    if (n_stream > 1 && !env_multistream) {
++        return n_tokens;
++    }
++    return std::min<int64_t>(n_tokens, env_strip);
++}
++
++struct StridedView2D {
++    const int32_t * data;
++    int64_t ne0;
++    int64_t ne1;
++    size_t  nb0;
++    size_t  nb1;
++
++    int32_t at(int64_t i0, int64_t i1, bool falsify_contig) const {
++        if (falsify_contig) {
++            return data[i0 + i1 * ne0];
++        }
++        const size_t s1 = nb1 / sizeof(int32_t);
++        return data[static_cast<size_t>(i0) + static_cast<size_t>(i1) * s1];
++    }
++};
++
++struct StridedViewAdd {
++    const float * data;
++    int64_t ne0;
++    int64_t ne1;
++    int64_t ne2;
++    int64_t ne3;
++    size_t  nb0;
++    size_t  nb1;
++    size_t  nb2;
++    size_t  nb3;
++
++    float at(int64_t c, int64_t t, int64_t s, int64_t n_stream, bool falsify_contig) const {
++        if (falsify_contig) {
++            return data[static_cast<size_t>(c) + static_cast<size_t>(t + s * ne1) * static_cast<size_t>(ne0)];
++        }
++        const size_t s1 = nb1 / sizeof(float);
++        const size_t ss = (ne2 == 1 && ne3 == n_stream ? nb3 : nb2) / sizeof(float);
++        return data[static_cast<size_t>(c) + static_cast<size_t>(t) * s1 + static_cast<size_t>(s) * ss];
++    }
++};
++
++struct StridedViewQ4D {
++    const float * data;
++    int64_t ne0;
++    int64_t ne1;
++    int64_t ne2;
++    int64_t ne3;
++    size_t  nb0;
++    size_t  nb1;
++    size_t  nb2;
++    size_t  nb3;
++
++    float at(int64_t d, int64_t h, int64_t t, int64_t s, bool falsify_contig) const {
++        if (falsify_contig) {
++            const size_t s1 = static_cast<size_t>(ne0);
++            const size_t s2 = s1 * static_cast<size_t>(ne1);
++            const size_t s3 = s2 * static_cast<size_t>(ne2);
++            return data[static_cast<size_t>(d) + static_cast<size_t>(h) * s1 +
++                        static_cast<size_t>(t) * s2 + static_cast<size_t>(s) * s3];
++        }
++        const char * base = reinterpret_cast<const char *>(data) +
++                            static_cast<size_t>(s) * nb3 +
++                            static_cast<size_t>(t) * nb2 +
++                            static_cast<size_t>(h) * nb1;
++        return reinterpret_cast<const float *>(base)[d];
++    }
++};
++
++struct StridedViewQ3D {
++    const float * data;
++    int64_t ne0;
++    int64_t ne1;
++    int64_t ne2;
++    size_t  nb0;
++    size_t  nb1;
++    size_t  nb2;
++
++    float at(int64_t d, int64_t ht, int64_t s, bool falsify_contig) const {
++        if (falsify_contig) {
++            const size_t s1 = static_cast<size_t>(ne0);
++            const size_t s2 = s1 * static_cast<size_t>(ne1);
++            return data[static_cast<size_t>(d) + static_cast<size_t>(ht) * s1 + static_cast<size_t>(s) * s2];
++        }
++        const char * base = reinterpret_cast<const char *>(data) +
++                            static_cast<size_t>(s) * nb2 +
++                            static_cast<size_t>(ht) * nb1;
++        return reinterpret_cast<const float *>(base)[d];
++    }
++};
++
++struct TopkStrip {
++    int64_t width;
++    int64_t n_query;
++    int64_t n_stream;
++    std::vector<int32_t> data; // [width, n_query, 1, n_stream]
++};
++
++TopkStrip concat_dim1(const TopkStrip & left, const TopkStrip & right) {
++    TopkStrip out;
++    out.width    = left.width;
++    out.n_query  = left.n_query + right.n_query;
++    out.n_stream = left.n_stream;
++    out.data.resize(static_cast<size_t>(out.width * out.n_query * out.n_stream));
++    for (int64_t s = 0; s < out.n_stream; ++s) {
++        const size_t l_off = static_cast<size_t>(s * left.n_query * left.width);
++        const size_t r_off = static_cast<size_t>(s * right.n_query * right.width);
++        const size_t o_off = static_cast<size_t>(s * out.n_query * out.width);
++        const size_t l_cnt = static_cast<size_t>(left.n_query * left.width);
++        const size_t r_cnt = static_cast<size_t>(right.n_query * right.width);
++        std::memcpy(out.data.data() + o_off, left.data.data() + l_off, l_cnt * sizeof(int32_t));
++        std::memcpy(out.data.data() + o_off + l_cnt, right.data.data() + r_off, r_cnt * sizeof(int32_t));
++    }
++    return out;
++}
++
++// Mirrors qwen4exp.cpp balanced-tail strip concatenation along dim 1.
++TopkStrip concat_strips_qwen4exp(std::vector<TopkStrip> strips) {
++    while (strips.size() > 1) {
++        TopkStrip right = std::move(strips.back());
++        strips.pop_back();
++        TopkStrip left = std::move(strips.back());
++        strips.pop_back();
++        strips.push_back(concat_dim1(left, right));
++    }
++    return std::move(strips.front());
++}
++
++uint32_t hash_u32(uint32_t x) {
++    x ^= x >> 16;
++    x *= 0x7feb352dU;
++    x ^= x >> 15;
++    x *= 0x846ca68bU;
++    x ^= x >> 16;
++    return x;
++}
++
++float det_float(uint32_t seed) {
++    const uint32_t h = hash_u32(seed);
++    return (static_cast<float>(h & 0xFFFFU) / 32768.0f) - 1.0f;
++}
++
++bool check_policy() {
++    const int64_t streams[]    = { 1, 2, 3, 4 };
++    const int64_t env_strips[] = { -1, 0, 256, 1024 };
++    const int64_t tokens[]     = { 1, 2, 4, 8, 9, 127, 128, 255, 256, 257, 1023, 1024, 1025, 2050, 3072, 6144 };
++
++    for (int64_t ns : streams) {
++        for (int64_t es : env_strips) {
++            for (int ms_int = 0; ms_int <= 1; ++ms_int) {
++                const bool ms = ms_int != 0;
++                for (int64_t nt : tokens) {
++                    const int64_t got = eval_query_strip(nt, ns, es, ms);
++                    int64_t expected = nt;
++                    if (es > 0 && (ns == 1 || ms)) {
++                        expected = std::min<int64_t>(nt, es);
++                    }
++                    if (got != expected) {
++                        std::fprintf(stderr, "FAIL policy: nt=%lld ns=%lld es=%lld ms=%d got=%lld expected=%lld\n",
++                                (long long) nt, (long long) ns, (long long) es, ms_int,
++                                (long long) got, (long long) expected);
++                        return false;
++                    }
++                    // Decode/verify band (n_tps <= 8) must remain a single strip under default 1024.
++                    if (nt <= 8 && es == 1024 && got != nt) {
++                        std::fprintf(stderr, "FAIL decode band: nt=%lld ns=%lld got=%lld\n",
++                                (long long) nt, (long long) ns, (long long) got);
++                        return false;
++                    }
++                }
++            }
++        }
++    }
++    return true;
++}
++
++// Verify exact byte-offset / view-stride / balanced-concat ordering at real-silicon
++// divisible (3072 / 1024 = 3) and non-divisible (2050 / 1024 = 3, tail 2) dimensions.
++bool check_real_shapes_stride_and_concat(int64_t n_tps, int64_t strip, int64_t n_stream, bool falsify) {
++    const int64_t idx_dim = 4; // compact dim for fast full-range stride check
++    const int64_t n_idx_h = 4;
++    const int64_t width   = 3;
++
++    std::vector<int32_t> q_vis(static_cast<size_t>(n_tps * n_stream));
++    std::vector<int32_t> q_col(static_cast<size_t>(n_tps * n_stream));
++    std::vector<int32_t> blk_tail(static_cast<size_t>(n_tps * n_stream));
++    std::vector<float>   q(static_cast<size_t>(idx_dim * n_idx_h * n_tps * n_stream));
++
++    for (int64_t s = 0; s < n_stream; ++s) {
++        for (int64_t t = 0; t < n_tps; ++t) {
++            const int32_t tag = static_cast<int32_t>((s + 1) * 100000 + t);
++            q_vis[static_cast<size_t>(t + s * n_tps)]    = tag;
++            q_col[static_cast<size_t>(t + s * n_tps)]    = static_cast<int32_t>((s + t) % 3);
++            blk_tail[static_cast<size_t>(t + s * n_tps)] = tag ^ 0x55AA;
++            for (int64_t h = 0; h < n_idx_h; ++h) {
++                for (int64_t d = 0; d < idx_dim; ++d) {
++                    const size_t idx = static_cast<size_t>(((s * n_tps + t) * n_idx_h + h) * idx_dim + d);
++                    q[idx] = static_cast<float>(tag) + static_cast<float>(h * 16 + d) * 0.01f;
++                }
++            }
++        }
++    }
++
++    const size_t q_nb0 = sizeof(float);
++    const size_t q_nb1 = static_cast<size_t>(idx_dim) * q_nb0;
++    const size_t q_nb2 = static_cast<size_t>(n_idx_h) * q_nb1;
++
++    std::vector<TopkStrip> strips;
++    for (int64_t first = 0; first < n_tps; first += strip) {
++        const int64_t n_query = std::min<int64_t>(strip, n_tps - first);
++
++        const StridedView2D qpos_s {
++            q_vis.data() + first, n_query, n_stream, sizeof(int32_t), static_cast<size_t>(n_tps) * sizeof(int32_t)
++        };
++        const StridedView2D qcol_s {
++            q_col.data() + first, n_query, n_stream, sizeof(int32_t), static_cast<size_t>(n_tps) * sizeof(int32_t)
++        };
++        const StridedView2D tail_s {
++            blk_tail.data() + first, n_query, n_stream, sizeof(int32_t), static_cast<size_t>(n_tps) * sizeof(int32_t)
++        };
++        const StridedViewQ4D query_4d {
++            q.data() + static_cast<size_t>(first * n_idx_h * idx_dim),
++            idx_dim, n_idx_h, n_query, n_stream,
++            q_nb0, q_nb1, q_nb2, q_nb2 * static_cast<size_t>(n_tps)
++        };
++        const StridedViewQ3D query_3d {
++            q.data() + static_cast<size_t>(first * n_idx_h * idx_dim),
++            idx_dim, n_idx_h * n_query, n_stream,
++            q_nb0, q_nb1, q_nb2 * static_cast<size_t>(n_tps)
++        };
++
++        TopkStrip tk;
++        tk.width    = width;
++        tk.n_query  = n_query;
++        tk.n_stream = n_stream;
++        tk.data.resize(static_cast<size_t>(width * n_query * n_stream));
++
++        for (int64_t s = 0; s < n_stream; ++s) {
++            for (int64_t t = 0; t < n_query; ++t) {
++                const int64_t full_t = first + t;
++                const int32_t exp_vis  = q_vis[static_cast<size_t>(full_t + s * n_tps)];
++                const int32_t exp_col  = q_col[static_cast<size_t>(full_t + s * n_tps)];
++                const int32_t exp_tail = blk_tail[static_cast<size_t>(full_t + s * n_tps)];
++
++                const int32_t got_vis  = qpos_s.at(t, s, falsify);
++                const int32_t got_col  = qcol_s.at(t, s, falsify);
++                const int32_t got_tail = tail_s.at(t, s, falsify);
++                if (got_vis != exp_vis || got_col != exp_col || got_tail != exp_tail) {
++                    std::fprintf(stderr,
++                            "FAIL stride check (n_tps=%lld strip=%lld ns=%lld first=%lld s=%lld t=%lld): "
++                            "vis %d!=%d col %d!=%d tail %d!=%d\n",
++                            (long long) n_tps, (long long) strip, (long long) n_stream,
++                            (long long) first, (long long) s, (long long) t,
++                            got_vis, exp_vis, got_col, exp_col, got_tail, exp_tail);
++                    return false;
++                }
++
++                // Check both 4D WMMA and 3D non-WMMA query views match the full tensor.
++                const float exp_q0 = q[static_cast<size_t>(((s * n_tps + full_t) * n_idx_h + 2) * idx_dim + 3)];
++                const float got_q4 = query_4d.at(3, 2, t, s, falsify);
++                const float got_q3 = query_3d.at(3, t * n_idx_h + 2, s, falsify);
++                if (std::memcmp(&got_q4, &exp_q0, sizeof(float)) != 0 ||
++                    std::memcmp(&got_q3, &exp_q0, sizeof(float)) != 0) {
++                    std::fprintf(stderr, "FAIL query view stride mismatch at s=%lld t=%lld\n",
++                            (long long) s, (long long) full_t);
++                    return false;
++                }
++
++                const size_t base = static_cast<size_t>((s * n_query + t) * width);
++                tk.data[base + 0] = got_vis;
++                tk.data[base + 1] = got_col;
++                tk.data[base + 2] = got_tail;
++            }
++        }
++        strips.push_back(std::move(tk));
++    }
++
++    const TopkStrip merged = concat_strips_qwen4exp(std::move(strips));
++    if (merged.n_query != n_tps || merged.n_stream != n_stream || merged.width != width) {
++        std::fprintf(stderr, "FAIL concat shape mismatch\n");
++        return false;
++    }
++    for (int64_t s = 0; s < n_stream; ++s) {
++        for (int64_t t = 0; t < n_tps; ++t) {
++            const size_t base = static_cast<size_t>((s * n_tps + t) * width);
++            if (merged.data[base + 0] != q_vis[static_cast<size_t>(t + s * n_tps)] ||
++                merged.data[base + 1] != q_col[static_cast<size_t>(t + s * n_tps)] ||
++                merged.data[base + 2] != blk_tail[static_cast<size_t>(t + s * n_tps)]) {
++                std::fprintf(stderr, "FAIL concat order mismatch at s=%lld t=%lld\n", (long long) s, (long long) t);
++                return false;
++            }
++        }
++    }
++    return true;
++}
++
++// Full end-to-end 0-ULP scoring + top-k oracle comparison between whole-batch
++// and striped multi-stream execution across derived-vis and uploaded-additive paths.
++bool check_end_to_end_oracle(
++        int64_t n_tps, int64_t strip, int64_t n_stream, int64_t n_blocks, int64_t r,
++        int64_t k, bool use_derived_vis, bool add_4d, bool falsify) {
++    const int64_t idx_dim = 16;
++    const int64_t n_idx_h = 4;
++    const int64_t n_kv    = n_blocks * r;
++    const int64_t n_col   = 2;
++
++    std::vector<float>   q(static_cast<size_t>(idx_dim * n_idx_h * n_tps * n_stream));
++    std::vector<float>   pooled(static_cast<size_t>(idx_dim * n_blocks * n_stream));
++    std::vector<int32_t> cell_blk(static_cast<size_t>(n_kv * n_stream));
++    std::vector<int32_t> cell_vis(static_cast<size_t>(n_kv * n_col * n_stream));
++    std::vector<int32_t> q_vis(static_cast<size_t>(n_tps * n_stream));
++    std::vector<int32_t> q_col(static_cast<size_t>(n_tps * n_stream));
++    std::vector<int32_t> blk_idx(static_cast<size_t>(n_blocks * n_stream));
++    std::vector<int32_t> blk_tail(static_cast<size_t>(n_tps * n_stream));
++    std::vector<float>   additive(static_cast<size_t>(n_kv * n_tps * n_stream));
++    std::vector<float>   bias(static_cast<size_t>(n_blocks * n_tps * n_stream));
++
++    for (size_t i = 0; i < q.size(); ++i) {
++        q[i] = det_float(static_cast<uint32_t>(i + 17));
++    }
++    for (size_t i = 0; i < pooled.size(); ++i) {
++        pooled[i] = det_float(static_cast<uint32_t>(i + 100003));
++    }
++    for (int64_t s = 0; s < n_stream; ++s) {
++        for (int64_t c = 0; c < n_kv; ++c) {
++            cell_blk[static_cast<size_t>(c + s * n_kv)] = static_cast<int32_t>(((c / r) + s * 3) % n_blocks);
++            for (int64_t col = 0; col < n_col; ++col) {
++                const int32_t v = ((c + col + s) % 5 == 0) ? -1 : static_cast<int32_t>((c + s * 7) % n_kv);
++                cell_vis[static_cast<size_t>(c + col * n_kv + s * n_kv * n_col)] = v;
++            }
++        }
++        for (int64_t b = 0; b < n_blocks; ++b) {
++            blk_idx[static_cast<size_t>(b + s * n_blocks)] = (b % 7 == 0) ? -1 : static_cast<int32_t>(b * r);
++        }
++        for (int64_t t = 0; t < n_tps; ++t) {
++            // Make streams strictly distinct so contiguous s*n_query corruption always diverges.
++            q_vis[static_cast<size_t>(t + s * n_tps)]    = static_cast<int32_t>(((t * 5 + s * 19) % n_kv));
++            q_col[static_cast<size_t>(t + s * n_tps)]    = static_cast<int32_t>((t + s) % n_col);
++            blk_tail[static_cast<size_t>(t + s * n_tps)] = static_cast<int32_t>(((t + s * 3) % n_blocks) * r);
++            for (int64_t c = 0; c < n_kv; ++c) {
++                const bool vis = ((c + t + s * 11) % 3) != 0;
++                additive[static_cast<size_t>(c + (t + s * n_tps) * n_kv)] = vis ? 0.0f : -std::numeric_limits<float>::infinity();
++            }
++            for (int64_t b = 0; b < n_blocks; ++b) {
++                bias[static_cast<size_t>(b + (t + s * n_tps) * n_blocks)] =
++                        ((b + t + s) % 11 == 0) ? 1e9f : 0.0f;
++            }
++        }
++    }
++
++    auto run_graph = [&](int64_t use_strip, bool apply_falsify) -> std::pair<std::vector<float>, TopkStrip> {
++        const size_t q_nb0 = sizeof(float);
++        const size_t q_nb1 = static_cast<size_t>(idx_dim) * q_nb0;
++        const size_t q_nb2 = static_cast<size_t>(n_idx_h) * q_nb1;
++
++        std::vector<float> full_scores(static_cast<size_t>(n_blocks * n_tps * n_stream), 0.0f);
++        std::vector<TopkStrip> strips;
++
++        for (int64_t first = 0; first < n_tps; first += use_strip) {
++            const int64_t n_query = std::min<int64_t>(use_strip, n_tps - first);
++            const StridedViewQ4D query_v {
++                q.data() + static_cast<size_t>(first * n_idx_h * idx_dim),
++                idx_dim, n_idx_h, n_query, n_stream,
++                q_nb0, q_nb1, q_nb2, q_nb2 * static_cast<size_t>(n_tps)
++            };
++            const StridedViewQ3D q3_v {
++                q.data() + static_cast<size_t>(first * n_idx_h * idx_dim),
++                idx_dim, n_idx_h * n_query, n_stream,
++                q_nb0, q_nb1, q_nb2 * static_cast<size_t>(n_tps)
++            };
++
++            std::vector<float> sc(static_cast<size_t>(n_blocks * n_query * n_stream), 0.0f);
++            for (int64_t s = 0; s < n_stream; ++s) {
++                for (int64_t t = 0; t < n_query; ++t) {
++                    for (int64_t b = 0; b < n_blocks; ++b) {
++                        float sum_4d = 0.0f;
++                        float sum_3d = 0.0f;
++                        for (int64_t h = 0; h < n_idx_h; ++h) {
++                            float dot4 = 0.0f;
++                            float dot3 = 0.0f;
++                            for (int64_t d = 0; d < idx_dim; ++d) {
++                                const float kv = pooled[static_cast<size_t>((s * n_blocks + b) * idx_dim + d)];
++                                dot4 += query_v.at(d, h, t, s, apply_falsify) * kv;
++                                dot3 += q3_v.at(d, t * n_idx_h + h, s, apply_falsify) * kv;
++                            }
++                            sum_4d += (dot4 > 0.0f ? dot4 : 0.0f);
++                            sum_3d += (dot3 > 0.0f ? dot3 : 0.0f);
++                        }
++                        if (!apply_falsify && std::memcmp(&sum_4d, &sum_3d, sizeof(float)) != 0) {
++                            std::fprintf(stderr, "FAIL 4D vs 3D query score mismatch\n");
++                            std::exit(1);
++                        }
++                        if (!use_derived_vis) {
++                            sum_4d += bias[static_cast<size_t>(b + (first + t + s * n_tps) * n_blocks)];
++                        }
++                        sc[static_cast<size_t>(b + (t + s * n_query) * n_blocks)] = sum_4d;
++                        full_scores[static_cast<size_t>(b + (first + t + s * n_tps) * n_blocks)] = sum_4d;
++                    }
++                }
++            }
++
++            const StridedView2D qpos_s {
++                q_vis.data() + first, n_query, n_stream, sizeof(int32_t), static_cast<size_t>(n_tps) * sizeof(int32_t)
++            };
++            const StridedView2D qcol_s {
++                q_col.data() + first, n_query, n_stream, sizeof(int32_t), static_cast<size_t>(n_tps) * sizeof(int32_t)
++            };
++            const StridedView2D tail_s {
++                blk_tail.data() + first, n_query, n_stream, sizeof(int32_t), static_cast<size_t>(n_tps) * sizeof(int32_t)
++            };
++            const StridedViewAdd add_s {
++                additive.data() + static_cast<size_t>(first * n_kv),
++                n_kv, n_query,
++                add_4d ? 1 : n_stream,
++                add_4d ? n_stream : 1,
++                sizeof(float),
++                static_cast<size_t>(n_kv) * sizeof(float),
++                static_cast<size_t>(n_kv * n_tps) * sizeof(float),
++                static_cast<size_t>(n_kv * n_tps) * sizeof(float)
++            };
++
++            TopkStrip tk;
++            tk.width    = k;
++            tk.n_query  = n_query;
++            tk.n_stream = n_stream;
++            tk.data.resize(static_cast<size_t>(k * n_query * n_stream));
++
++            std::vector<float> vals(static_cast<size_t>(n_kv));
++            for (int64_t s = 0; s < n_stream; ++s) {
++                for (int64_t t = 0; t < n_query; ++t) {
++                    auto cell_val = [&](int64_t c) -> float {
++                        const int32_t b = cell_blk[static_cast<size_t>(c + s * n_kv)];
++                        float v = sc[static_cast<size_t>(b + (t + s * n_query) * n_blocks)];
++                        if (use_derived_vis) {
++                            const int32_t bi   = blk_idx[static_cast<size_t>(b + s * n_blocks)];
++                            const int32_t tail = tail_s.at(t, s, apply_falsify);
++                            v += bi < 0 ? -std::numeric_limits<float>::infinity() : (bi >= tail ? 1e9f : 0.0f);
++                            const int32_t col = qcol_s.at(t, s, apply_falsify);
++                            const int32_t cp  = cell_vis[static_cast<size_t>(c + col * n_kv + s * n_kv * n_col)];
++                            const int32_t qp  = qpos_s.at(t, s, apply_falsify);
++                            return v + (cp >= 0 && cp <= qp ? 0.0f : -std::numeric_limits<float>::infinity());
++                        }
++                        return v + add_s.at(c, t, s, n_stream, apply_falsify);
++                    };
++
++                    for (int64_t c = 0; c < n_kv; ++c) {
++                        vals[static_cast<size_t>(c)] = cell_val(c);
++                    }
++                    std::nth_element(vals.begin(), vals.begin() + (k - 1), vals.end(),
++                            [](float a, float b) { return a > b; });
++                    const float thr = vals[static_cast<size_t>(k - 1)];
++
++                    int32_t * row_dst = tk.data.data() + static_cast<size_t>((s * n_query + t) * k);
++                    int64_t pos = 0;
++                    for (int64_t c = 0; c < n_kv && pos < k; ++c) {
++                        if (cell_val(c) > thr) {
++                            row_dst[pos++] = static_cast<int32_t>(c);
++                        }
++                    }
++                    for (int64_t c = 0; c < n_kv && pos < k; ++c) {
++                        if (cell_val(c) == thr) {
++                            row_dst[pos++] = static_cast<int32_t>(c);
++                        }
++                    }
++                }
++            }
++            strips.push_back(std::move(tk));
++        }
++
++        return { std::move(full_scores), concat_strips_qwen4exp(std::move(strips)) };
++    };
++
++    const auto oracle  = run_graph(n_tps, false);
++    const auto striped = run_graph(strip, falsify);
++
++    if (oracle.first.size() != striped.first.size() ||
++        std::memcmp(oracle.first.data(), striped.first.data(), oracle.first.size() * sizeof(float)) != 0) {
++        std::fprintf(stderr, "FAIL score bit-equivalence (n_tps=%lld strip=%lld ns=%lld derived=%d)\n",
++                (long long) n_tps, (long long) strip, (long long) n_stream, (int) use_derived_vis);
++        return false;
++    }
++    if (oracle.second.data != striped.second.data) {
++        std::fprintf(stderr, "FAIL top-k bit-equivalence (n_tps=%lld strip=%lld ns=%lld derived=%d add4d=%d)\n",
++                (long long) n_tps, (long long) strip, (long long) n_stream, (int) use_derived_vis, (int) add_4d);
++        return false;
++    }
++    return true;
++}
++
++
++// Production oracle: run the real CPU INDEXER_TOPK op on the non-contiguous views the
++// qwen4exp strip graph builds (q_pos/q_col/blk_tail/blk_idx slice views and the 4D/3D
++// additive views) and compare it against the same op on contiguous copies of the same
++// logical inputs.  A stride regression in ggml-cpu/ops.cpp or in the graph views moves
++// the strided result and fails here.
++bool check_cpu_op_strided(int additive_mode) {
++    const int64_t n_blocks = 32, n_kv = 128, n_tps = 5, n_stream = 2, n_col = 2;
++    const int     r = 4, k = 24;
++    const int64_t pad_t = 2, pad_b = 1;
++
++    // deterministic logical inputs ------------------------------------------------------------
++    std::vector<float>   score((size_t) n_blocks * n_tps * n_stream);
++    std::vector<int32_t> cell_blk((size_t) n_kv * n_stream);
++    std::vector<int32_t> cell_pos((size_t) n_kv * n_col * n_stream);
++    std::vector<int32_t> q_pos((size_t) n_tps * n_stream);
++    std::vector<int32_t> q_col((size_t) n_tps * n_stream);
++    std::vector<int32_t> blk_idx((size_t) n_blocks * n_stream);
++    std::vector<int32_t> blk_tail((size_t) n_tps * n_stream);
++    std::vector<int32_t> blk_cells((size_t) r * n_blocks * n_stream);
++    std::vector<float>   additive_f32((size_t) n_kv * n_tps * n_stream);
++
++    for (int64_t b = 0; b < n_blocks; ++b)
++        for (int64_t t = 0; t < n_tps; ++t)
++            for (int64_t s = 0; s < n_stream; ++s)
++                score[b + t*n_blocks + s*n_blocks*n_tps] =
++                        (float) (((b*37 + t*13 + s*29) % 1009) / 1009.0f);
++
++    for (int64_t s = 0; s < n_stream; ++s) {
++        for (int64_t c = 0; c < n_kv; ++c) {
++            cell_blk[c + s*n_kv] = (int32_t) (((c / r) + s*3) % n_blocks);
++            for (int64_t col = 0; col < n_col; ++col) {
++                const bool own = ((c / 2) % n_col) == col;
++                cell_pos[c + col*n_kv + s*n_kv*n_col] = own ? (int32_t) (c % n_kv) : -1;
++            }
++        }
++        for (int64_t t = 0; t < n_tps; ++t) {
++            q_pos[t + s*n_tps]    = (int32_t) ((n_kv/2 + (t*7 + s*13) % (n_kv/2)) % (n_kv + 1));
++            q_col[t + s*n_tps]    = (int32_t) ((t*3 + s) % n_col);
++            blk_tail[t + s*n_tps] = (int32_t) (((t*3 + s*5) % n_blocks) * r);
++            for (int64_t c = 0; c < n_kv; ++c) {
++                const bool inf = ((c*3 + t*5 + s*7) % 17) == 0;
++                additive_f32[c + t*n_kv + s*n_kv*n_tps] = inf ? -INFINITY
++                        : (float) (((c % 9) - 4)*0.125 + (t % 5)*0.25 + s*0.5);
++            }
++        }
++        for (int64_t b = 0; b < n_blocks; ++b) {
++            blk_idx[b + s*n_blocks] = (b % 7 == 0) ? -1 : (int32_t) (b * r);
++        }
++        for (int64_t i = 0; i < r*n_blocks; ++i) {
++            blk_cells[i + s*r*n_blocks] = (int32_t) (i % r);
++        }
++    }
++
++    auto run = [&](bool strided, std::vector<int32_t> & out) -> bool {
++        ggml_init_params ip = { 16u*1024u*1024u, nullptr, true };
++        ggml_context * ctx = ggml_init(ip);
++        if (!ctx) return false;
++
++        auto new_i32 = [&](int64_t ne0, int64_t ne1, int64_t ne2) {
++            return ne2 < 0 ? ggml_new_tensor_2d(ctx, GGML_TYPE_I32, ne0, ne1)
++                           : ggml_new_tensor_3d(ctx, GGML_TYPE_I32, ne0, ne1, ne2);
++        };
++
++        ggml_tensor * score_t = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_blocks, n_tps, n_stream);
++        ggml_tensor * cell_blk_t = new_i32(n_kv, n_stream, -1);
++        ggml_tensor * cell_pos_t = additive_mode == 0 ? new_i32(n_kv, n_col, n_stream) : nullptr;
++        ggml_tensor * blk_cells_t = new_i32(r*n_blocks, n_stream, -1);
++
++        ggml_tensor * q_pos_root = nullptr, * q_pos_t = nullptr;
++        ggml_tensor * q_col_root = nullptr, * q_col_t = nullptr;
++        ggml_tensor * blk_idx_root = nullptr, * blk_idx_t = nullptr;
++        ggml_tensor * blk_tail_root = nullptr, * blk_tail_t = nullptr;
++        ggml_tensor * additive_root = nullptr, * additive_t = nullptr;
++
++        if (strided) {
++            int64_t rows = n_tps + pad_t;
++            q_pos_root = new_i32(rows, n_stream, -1);
++            q_pos_t = ggml_view_2d(ctx, q_pos_root, n_tps, n_stream, q_pos_root->nb[1], pad_t*sizeof(int32_t));
++            if (additive_mode == 0) {
++                q_col_root = new_i32(rows, n_stream, -1);
++                q_col_t = ggml_view_2d(ctx, q_col_root, n_tps, n_stream, q_col_root->nb[1], pad_t*sizeof(int32_t));
++            }
++            blk_idx_root = new_i32(n_blocks + pad_b, n_stream, -1);
++            blk_idx_t = ggml_view_2d(ctx, blk_idx_root, n_blocks, n_stream, blk_idx_root->nb[1], pad_b*sizeof(int32_t));
++            blk_tail_root = new_i32(rows, n_stream, -1);
++            blk_tail_t = ggml_view_2d(ctx, blk_tail_root, n_tps, n_stream, blk_tail_root->nb[1], pad_t*sizeof(int32_t));
++            if (additive_mode == 1) {
++                additive_root = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv, rows, 1, n_stream);
++                additive_t = ggml_view_4d(ctx, additive_root, n_kv, n_tps, 1, n_stream,
++                        additive_root->nb[1], additive_root->nb[2], additive_root->nb[3], pad_t*additive_root->nb[1]);
++            } else if (additive_mode == 2) {
++                additive_root = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_kv, rows, n_stream);
++                additive_t = ggml_view_3d(ctx, additive_root, n_kv, n_tps, n_stream,
++                        additive_root->nb[1], additive_root->nb[2], pad_t*additive_root->nb[1]);
++            }
++        } else {
++            q_pos_t = new_i32(n_tps, n_stream, -1);
++            if (additive_mode == 0) q_col_t = new_i32(n_tps, n_stream, -1);
++            blk_idx_t = new_i32(n_blocks, n_stream, -1);
++            blk_tail_t = new_i32(n_tps, n_stream, -1);
++            if (additive_mode == 1) {
++                additive_root = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv, n_tps, 1, n_stream);
++                additive_t = additive_root;
++            }
++            if (additive_mode == 2) {
++                additive_root = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_kv, n_tps, n_stream);
++                additive_t = additive_root;
++            }
++        }
++
++        ggml_tensor * cell_pos_arg = additive_mode == 0 ? cell_pos_t : nullptr;
++        ggml_tensor * q_pos_arg    = additive_mode == 0 ? q_pos_t    : nullptr;
++        ggml_tensor * blk_idx_arg  = additive_mode == 2 ? nullptr    : blk_idx_t;
++        ggml_tensor * blk_tail_arg = additive_mode == 2 ? nullptr    : blk_tail_t;
++        ggml_tensor * out_t = ggml_indexer_top_k(ctx, score_t, cell_blk_t, additive_t,
++                cell_pos_arg, q_pos_arg, blk_idx_arg, blk_tail_arg, blk_cells_t, k);
++        if (additive_mode == 0 && q_col_t != nullptr) {
++            ggml_indexer_top_k_set_vis_col(out_t, q_col_t);
++        }
++        ggml_cgraph * gf = ggml_new_graph(ctx);
++        ggml_build_forward_expand(gf, out_t);
++
++        ggml_backend_t cpu = ggml_backend_cpu_init();
++        if (!cpu) { ggml_free(ctx); return false; }
++        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cpu);
++        if (!buf) { ggml_backend_free(cpu); ggml_free(ctx); return false; }
++
++        auto set_f32 = [&](ggml_tensor * t, const std::vector<float> & v) {
++            ggml_backend_tensor_set(t, v.data(), 0, v.size()*sizeof(float));
++        };
++        auto set_i32 = [&](ggml_tensor * t, const std::vector<int32_t> & v) {
++            ggml_backend_tensor_set(t, v.data(), 0, v.size()*sizeof(int32_t));
++        };
++        set_f32(score_t, score);
++        set_i32(cell_blk_t, cell_blk);
++        if (cell_pos_t) set_i32(cell_pos_t, cell_pos);
++        set_i32(blk_cells_t, blk_cells);
++
++        auto fill_tokens = [&](ggml_tensor * root, const std::vector<int32_t> & logical) {
++            std::vector<int32_t> d(ggml_nelements(root), (int32_t) -1);
++            const int64_t rows = root->ne[0];
++            for (int64_t s = 0; s < n_stream; ++s)
++                for (int64_t t = 0; t < rows; ++t) {
++                    const int64_t src = t - pad_t;
++                    d[t + s*rows] = (src >= 0 && src < n_tps) ? logical[src + s*n_tps] : (int32_t) -1;
++                }
++            set_i32(root, d);
++        };
++        auto fill_blocks = [&](ggml_tensor * root, const std::vector<int32_t> & logical) {
++            std::vector<int32_t> d(ggml_nelements(root), (int32_t) -1);
++            const int64_t rows = root->ne[0];
++            for (int64_t s = 0; s < n_stream; ++s)
++                for (int64_t b = 0; b < rows; ++b) {
++                    const int64_t src = b - pad_b;
++                    d[b + s*rows] = (src >= 0 && src < n_blocks) ? logical[src + s*n_blocks] : (int32_t) -1;
++                }
++            set_i32(root, d);
++        };
++        if (strided) {
++            fill_tokens(q_pos_root, q_pos);
++            if (q_col_root) fill_tokens(q_col_root, q_col);
++            fill_blocks(blk_idx_root, blk_idx);
++            fill_tokens(blk_tail_root, blk_tail);
++        } else {
++            set_i32(q_pos_t, q_pos);
++            if (q_col_t) set_i32(q_col_t, q_col);
++            set_i32(blk_idx_t, blk_idx);
++            set_i32(blk_tail_t, blk_tail);
++        }
++        if (additive_mode == 1) {
++            std::vector<ggml_fp16_t> d(ggml_nelements(additive_root));
++            const int64_t rows = n_tps + (strided ? pad_t : 0);
++            for (int64_t s = 0; s < n_stream; ++s)
++                for (int64_t t = 0; t < rows; ++t)
++                    for (int64_t c = 0; c < n_kv; ++c) {
++                        const int64_t src = strided ? t - pad_t : t;
++                        const bool inf = src < 0 || src >= n_tps || ((c*3 + src*5 + s*7) % 17) == 0;
++                        d[c + t*n_kv + s*n_kv*rows] = ggml_fp32_to_fp16(inf ? -INFINITY : additive_f32[c + src*n_kv + s*n_kv*n_tps]);
++                    }
++            ggml_backend_tensor_set(additive_root, d.data(), 0, d.size()*sizeof(ggml_fp16_t));
++        } else if (additive_mode == 2) {
++            std::vector<float> d(ggml_nelements(additive_root));
++            const int64_t rows = n_tps + (strided ? pad_t : 0);
++            for (int64_t s = 0; s < n_stream; ++s)
++                for (int64_t t = 0; t < rows; ++t)
++                    for (int64_t c = 0; c < n_kv; ++c) {
++                        const int64_t src = strided ? t - pad_t : t;
++                        d[c + t*n_kv + s*n_kv*rows] = (src < 0 || src >= n_tps) ? -INFINITY : additive_f32[c + src*n_kv + s*n_kv*n_tps];
++                    }
++            set_f32(additive_root, d);
++        }
++
++        const ggml_status st = ggml_backend_graph_compute(cpu, gf);
++        if (st != GGML_STATUS_SUCCESS) {
++            ggml_backend_buffer_free(buf);
++            ggml_backend_free(cpu);
++            ggml_free(ctx);
++            return false;
++        }
++        out.resize((size_t) ggml_nelements(out_t));
++        ggml_backend_tensor_get(out_t, out.data(), 0, out.size()*sizeof(int32_t));
++
++        ggml_backend_buffer_free(buf);
++        ggml_backend_free(cpu);
++        ggml_free(ctx);
++        return true;
++    };
++
++    std::vector<int32_t> ref, strided;
++    if (!run(false, ref) || !run(true, strided)) {
++        std::fprintf(stderr, "FAIL: CPU INDEXER_TOPK graph run failed (additive_mode=%d)\n", additive_mode);
++        return false;
++    }
++    if (ref != strided) {
++        std::fprintf(stderr, "FAIL: strided-view CPU INDEXER_TOPK differs from contiguous logical input (additive_mode=%d)\n", additive_mode);
++        return false;
++    }
++    return true;
++}
++
++} // namespace
++
++int main(int argc, char ** argv) {
++    bool falsify = false;
++    for (int i = 1; i < argc; ++i) {
++        if (std::strcmp(argv[i], "--falsify") == 0) {
++            falsify = true;
++        }
++    }
++
++    if (!check_policy()) {
++        return 1;
++    }
++
++    // Real-silicon divisible (3072 / 1024 = 3) and non-divisible (2050 / 1024 = 3, tail 2) shapes.
++    if (!check_real_shapes_stride_and_concat(3072, 1024, 2, falsify)) {
++        return 1;
++    }
++    if (!check_real_shapes_stride_and_concat(2050, 1024, 2, falsify)) {
++        return 1;
++    }
++    if (!check_real_shapes_stride_and_concat(2050, 1024, 3, falsify)) {
++        return 1;
++    }
++
++    // End-to-end 0-ULP scoring + top-k oracle across derived-vis, 4D additive, and 3D additive paths.
++    const bool paths[][2] = { { true, false }, { false, true }, { false, false } };
++    for (const auto & p : paths) {
++        // Divisible (24 / 8 = 3 strips, n_stream = 2)
++        if (!check_end_to_end_oracle(24, 8, 2, 16, 4, 12, p[0], p[1], falsify)) {
++            return 1;
++        }
++        // Non-divisible tail strip (18 / 8 = 3 strips, tail 2, n_stream = 2 and 3)
++        if (!check_end_to_end_oracle(18, 8, 2, 16, 4, 12, p[0], p[1], falsify)) {
++            return 1;
++        }
++        if (!check_end_to_end_oracle(18, 8, 3, 16, 4, 12, p[0], p[1], falsify)) {
++            return 1;
++        }
++        // Single-strip decode/verify band (n_tps = 4 <= strip)
++        if (!check_end_to_end_oracle(4, 1024, 2, 16, 4, 12, p[0], p[1], false)) {
++            return 1;
++        }
++    }
++
++    for (int additive_mode = 0; additive_mode <= 2; ++additive_mode) {
++        if (!check_cpu_op_strided(additive_mode)) {
++            return 1;
++        }
++    }
++
++    if (falsify) {
++        std::fprintf(stderr, "FAIL: --falsify did not trigger a mismatch\n");
++        return 1;
++    }
++
++    std::printf("test-qsa-multistream-strip: PASS\n");
 +    return 0;
 +}
 diff --git a/tests/test-recurrent-state-depth.cpp b/tests/test-recurrent-state-depth.cpp

@@ -1,4 +1,4 @@
-From 90a019a88137f0f944638d9508280a1e027ebdf9 Mon Sep 17 00:00:00 2001
+From e7633bb0384d406a648c81183b3b2cf1c760720a Mon Sep 17 00:00:00 2001
 From: Stew Forster <ci@rdna-boosts.invalid>
 Date: Sun, 6 Dec 2026 22:37:43 -0600
 Subject: [PATCH 12/20] rdna-boosts: block 0012: the model/loader/graph/context
@@ -503,7 +503,7 @@ Nano UD-Q4_K_XL 2x R9700 -sm tensor q8_0 -ub 1024 vs LLAMA_NEMOCHONK_SPARSE_ATTN
  ggml/src/ggml-cpu/ggml-cpu.c                  |    57 +
  ggml/src/ggml-cpu/ggml-cpu.cpp                |    67 +
  ggml/src/ggml-cpu/llamafile/sgemm.cpp         |     1 +
- ggml/src/ggml-cpu/ops.cpp                     |    11 +
+ ggml/src/ggml-cpu/ops.cpp                     |    31 +-
  ggml/src/ggml-cuda/allreduce-hip.cu           |   180 +
  ggml/src/ggml-cuda/argsort.cu                 |     1 +
  ggml/src/ggml-cuda/common-context.cuh         |   317 +
@@ -541,7 +541,7 @@ Nano UD-Q4_K_XL 2x R9700 -sm tensor q8_0 -ub 1024 vs LLAMA_NEMOCHONK_SPARSE_ATTN
  ggml/src/ggml-cuda/hc-mix.cu                  |   686 +-
  ggml/src/ggml-cuda/hyperconn.cu               |   218 +-
  ggml/src/ggml-cuda/indexer-score.cu           |   165 +-
- ggml/src/ggml-cuda/indexer-topk.cu            |   107 +-
+ ggml/src/ggml-cuda/indexer-topk.cu            |   167 +-
  ggml/src/ggml-cuda/kv-pool.cu                 |    40 +
  ggml/src/ggml-cuda/lightning-indexer.cu       |   416 +-
  ggml/src/ggml-cuda/mm.cu                      |  1279 +-
@@ -642,6 +642,7 @@ Nano UD-Q4_K_XL 2x R9700 -sm tensor q8_0 -ub 1024 vs LLAMA_NEMOCHONK_SPARSE_ATTN
  src/models/step35.cpp                         |    16 +-
  tests/CMakeLists.txt                          |    11 +-
  tests/test-backend-meta-plan.cpp              |   185 +
+ tests/test-backend-ops/fusion.cpp             |   238 +
  tests/test-batch-alloc.cpp                    |    54 +
  tests/test-fusion-gate-beta-multiseq.cpp      |    28 +
  tests/test-kq-derived-multistream.cpp         |   629 +
@@ -656,7 +657,7 @@ Nano UD-Q4_K_XL 2x R9700 -sm tensor q8_0 -ub 1024 vs LLAMA_NEMOCHONK_SPARSE_ATTN
  tests/test-sched-nosplit.cpp                  |   788 +
  tools/cli/cli.cpp                             |     6 +
  tools/completion/completion.cpp               |     8 +-
- 170 files changed, 50295 insertions(+), 2492 deletions(-)
+ 171 files changed, 50589 insertions(+), 2516 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/gdn-conv-body.inc
  create mode 100644 ggml/src/ggml-cuda/moe-host-pool-overflow-plan.h
  create mode 100644 ggml/src/ggml-cuda/moe-span-ring-plan.h
@@ -4676,7 +4677,7 @@ index 1797e9f89..e122682c7 100644
  #if !defined(__MMA__)
      if (n <= 8)
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
-index c615ef20c..cc651f297 100644
+index c615ef20c..a8f6ef4c4 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
 +++ b/ggml/src/ggml-cpu/ops.cpp
 @@ -9835,7 +9835,12 @@ static void ggml_compute_forward_flash_attn_qsa_f32(
@@ -4701,17 +4702,58 @@ index c615ef20c..cc651f297 100644
      GGML_ASSERT(score->type    == GGML_TYPE_F32);
      GGML_ASSERT(cell_blk->type == GGML_TYPE_I32);
      GGML_ASSERT(additive == nullptr || additive->type == GGML_TYPE_F16 || additive->type == GGML_TYPE_F32);
-@@ -13759,6 +13766,10 @@ static void ggml_compute_forward_indexer_topk_impl(
+@@ -13733,6 +13740,16 @@ static void ggml_compute_forward_indexer_topk_impl(
+     const int    * cell_d    = (const int    *) cell_blk->data;
+     int          * dst_d     = (int          *) dst->data;
+ 
++    const size_t blk_idx_s  = blk_idx  != nullptr ? blk_idx->nb[1]  / sizeof(int) : 0;
++    const size_t blk_tail_s = blk_tail != nullptr ? blk_tail->nb[1] / sizeof(int) : 0;
++    const size_t q_pos_s    = q_pos    != nullptr ? q_pos->nb[1]    / sizeof(int) : 0;
++    const size_t q_col_s    = q_col    != nullptr ? q_col->nb[1]    / sizeof(int) : 0;
++    const size_t add_ts     = additive != nullptr ? ggml_type_size(additive->type) : 1;
++    const size_t add_s1     = additive != nullptr ? additive->nb[1] / add_ts : 0;
++    const size_t add_ss     = additive != nullptr
++            ? ((additive->ne[2] == 1 && additive->ne[3] == n_stream ? additive->nb[3] : additive->nb[2]) / add_ts)
++            : 0;
++
+     std::vector<float> vals(n_cells);
+ 
+     // cell_blk is [n_kv, n_stream]: stream s rows at c + s*n_kv, s = row/n_tps
+@@ -13748,9 +13765,9 @@ static void ggml_compute_forward_indexer_topk_impl(
+         if (blk_idx != nullptr) {
+             const int    * blk_d = (const int *) blk_idx->data;
+             const int    * tail_d = (const int *) blk_tail->data;
+-            const int bi = blk_d[b + s*n_blocks];
++            const int bi = blk_d[b + (size_t) s*blk_idx_s];
+ 
+-            sc += bi < 0 ? -INFINITY : (bi >= tail_d[t + s*n_tps] ? 1e9f : 0.0f);
++            sc += bi < 0 ? -INFINITY : (bi >= tail_d[t + (size_t) s*blk_tail_s] ? 1e9f : 0.0f);
+         }
+ 
+         // derived visibility: same predicate as set_input_kq_mask_impl
+@@ -13759,15 +13776,19 @@ static void ggml_compute_forward_indexer_topk_impl(
              const int    * q_d   = (const int *) q_pos->data;
              // cell_pos is [n_kv, n_col, n_stream]: one cell column per distinct sequence of the
              // ubatch, and the token names its own (q_col, null = one sequence, column 0)
+-            return sc + (cp >= 0 && cp <= q_d[t + s*n_tps] ? 0.0f : -INFINITY);
 +            const int64_t n_col = cell_pos->ne[1];
-+            const int64_t col   = q_col != nullptr ? (int64_t) ((const int *) q_col->data)[t + s*n_tps] : 0;
++            const int64_t col   = q_col != nullptr ? (int64_t) ((const int *) q_col->data)[t + (size_t) s*q_col_s] : 0;
 +            const int cp = pos_d[c + col*n_kv + s*n_kv*n_col];
 +
-             return sc + (cp >= 0 && cp <= q_d[t + s*n_tps] ? 0.0f : -INFINITY);
++            return sc + (cp >= 0 && cp <= q_d[t + (size_t) s*q_pos_s] ? 0.0f : -INFINITY);
          }
  
+         if (additive->type == GGML_TYPE_F32) {
+             const float * add_d = (const float *) additive->data;
+-            return sc + add_d[c + row*n_kv];
++            return sc + add_d[c + (size_t) t*add_s1 + (size_t) s*add_ss];
+         }
+         const ggml_fp16_t * add_d = (const ggml_fp16_t *) additive->data;
+-        return sc + GGML_FP16_TO_FP32(add_d[c + row*n_kv]);
++        return sc + GGML_FP16_TO_FP32(add_d[c + (size_t) t*add_s1 + (size_t) s*add_ss]);
+     };
+ 
+     // dst is [k, n_tps, 1, n_stream]; cell_blk is [n_kv, n_stream], so the
 diff --git a/ggml/src/ggml-cuda/allreduce-hip.cu b/ggml/src/ggml-cuda/allreduce-hip.cu
 index a5eb87a80..8efcc0ebc 100644
 --- a/ggml/src/ggml-cuda/allreduce-hip.cu
@@ -17573,7 +17615,7 @@ index 8e560a30e..66bbae652 100644
      if (!GGML_CUDA_CC_IS_RDNA3_5(ggml_cuda_info().devices[ctx.device].cc)) {
          return 0;
 diff --git a/ggml/src/ggml-cuda/indexer-topk.cu b/ggml/src/ggml-cuda/indexer-topk.cu
-index abdd8db42..21c83334f 100644
+index abdd8db42..02e2621c6 100644
 --- a/ggml/src/ggml-cuda/indexer-topk.cu
 +++ b/ggml/src/ggml-cuda/indexer-topk.cu
 @@ -1,4 +1,5 @@
@@ -17582,7 +17624,7 @@ index abdd8db42..21c83334f 100644
  #include "indexer-topk.cuh"
  #include "common.cuh"
  
-@@ -48,9 +49,26 @@ static __global__ void indexer_topk_radix_init(indexer_topk_radix_state * states
+@@ -48,17 +49,41 @@ static __global__ void indexer_topk_radix_init(indexer_topk_radix_state * states
  // value(c) for row r: score[cell_blk(c, s), t, s] + bias(b, t, s) + additive(c, t, s)
  // the per-block bias is already folded into score unless extra.blk_idx is set, and the
  // per-cell additive is the mask (or the bias when blk_bias is off) unless extra.cell_pos is
@@ -17593,6 +17635,12 @@ index abdd8db42..21c83334f 100644
      const int * blk_idx;    // I32 [n_blocks, n_stream], -1 incomplete, INT32_MAX for the spare
      const int * blk_tail;   // I32 [n_tps, n_stream]
 +    int         n_col;      // sequences of the batch: a unified cache puts them all in one stream
++    size_t      q_pos_s;    // element stride between streams in q_pos
++    size_t      q_col_s;    // element stride between streams in q_col
++    size_t      blk_idx_s;  // element stride between streams in blk_idx
++    size_t      blk_tail_s; // element stride between streams in blk_tail
++    size_t      add_s1;     // element stride between tokens in additive
++    size_t      add_ss;     // element stride between streams in additive
 +};
 +
 +// cell_pos row of a query: one column per DISTINCT SEQUENCE of the ubatch, because a unified cache
@@ -17600,8 +17648,9 @@ index abdd8db42..21c83334f 100644
 +// sequence are a per-sequence property, and `q_col` names the token's column (null = one sequence).
 +static __device__ __forceinline__ const int * indexer_topk_vis_row(
 +        const indexer_topk_extra extra, int t, int s, int n_kv, int n_tps) {
-+    const int col = extra.q_col != nullptr ? extra.q_col[t + s*n_tps] : 0;
-+    return extra.cell_pos + col*n_kv + s*n_kv*extra.n_col;
++    GGML_UNUSED(n_tps);
++    const int col = extra.q_col != nullptr ? extra.q_col[t + (size_t) s * extra.q_col_s] : 0;
++    return extra.cell_pos + (size_t) col*n_kv + (size_t) s*n_kv*extra.n_col;
 +}
 +
 +// ordered key of a whole block when the additive is null: value = score[block] + derived bias.
@@ -17609,15 +17658,50 @@ index abdd8db42..21c83334f 100644
  static __device__ __forceinline__ uint32_t indexer_topk_block_key(
          const float * __restrict__ score,
          const indexer_topk_extra extra,
-@@ -86,6 +104,7 @@ static __device__ __forceinline__ float indexer_topk_value(
+         int b, int t, int s, int n_blocks, int n_tps) {
+-    float sc = score[b + t*n_blocks + s*n_blocks*n_tps];
++    float sc = score[b + (size_t) t*n_blocks + (size_t) s*n_blocks*n_tps];
+     if (extra.blk_idx != nullptr) {
+-        const int bi = extra.blk_idx[b + s*n_blocks];
+-        const int tail = extra.blk_tail[t + s*n_tps];
++        const int bi = extra.blk_idx[b + (size_t) s * extra.blk_idx_s];
++        const int tail = extra.blk_tail[t + (size_t) s * extra.blk_tail_s];
+         sc += bi < 0 ? -INFINITY : (bi >= tail ? 1e9f : 0.0f);
+     }
+     return indexer_topk_float_to_ordered(sc);
+@@ -72,24 +97,25 @@ static __device__ __forceinline__ float indexer_topk_value(
+         const indexer_topk_extra extra,
+         int c, int t, int s,
+         int n_blocks, int n_tps, int n_kv) {
+-    const int b = cell_blk[c + s*n_kv];
+-    float sc = score[b + t*n_blocks + s*n_blocks*n_tps];
++    const int b = cell_blk[c + (size_t) s*n_kv];
++    float sc = score[b + (size_t) t*n_blocks + (size_t) s*n_blocks*n_tps];
+ 
+     if (extra.blk_idx != nullptr) {
+         // the block's first-cell position against this token's tail start: the tail is the
+         // incomplete block and is always visible.  a foreign block needs no -inf here - the
+         // visibility below drops every one of its cells, and -inf + -inf is still -inf, so
+         // the values (and the selection) stay identical.
+-        const int bi = extra.blk_idx[b + s*n_blocks];
+-        sc += bi < 0 ? -INFINITY : (bi >= extra.blk_tail[t + s*n_tps] ? 1e9f : 0.0f);
++        const int bi = extra.blk_idx[b + (size_t) s * extra.blk_idx_s];
++        sc += bi < 0 ? -INFINITY : (bi >= extra.blk_tail[t + (size_t) s * extra.blk_tail_s] ? 1e9f : 0.0f);
+     }
  
      if (extra.cell_pos != nullptr) {
          // same predicate as set_input_kq_mask_impl: empty, foreign and future cells are -inf
+-        return sc + (cp >= 0 && cp <= extra.q_pos[t + s*n_tps] ? 0.0f : -INFINITY);
 +        const int cp = indexer_topk_vis_row(extra, t, s, n_kv, n_tps)[c];
-         return sc + (cp >= 0 && cp <= extra.q_pos[t + s*n_tps] ? 0.0f : -INFINITY);
++        return sc + (cp >= 0 && cp <= extra.q_pos[t + (size_t) s * extra.q_pos_s] ? 0.0f : -INFINITY);
      }
  
-@@ -133,6 +152,8 @@ static __global__ void indexer_topk_radix_histogram(
+-    return sc + (float) additive[c + t*n_kv + s*n_kv*n_tps];
++    return sc + (float) additive[c + (size_t) t * extra.add_s1 + (size_t) s * extra.add_ss];
+ }
+ 
+ template<int BLOCK_SIZE, int RADIX_BITS, typename kv_t>
+@@ -133,6 +159,8 @@ static __global__ void indexer_topk_radix_histogram(
      }
      __syncthreads();
  
@@ -17626,8 +17710,12 @@ index abdd8db42..21c83334f 100644
      block_histograms[histogram_offset + tid] = histogram[tid];
  }
  
-@@ -171,6 +192,8 @@ static __global__ void indexer_topk_radix_histogram_grouped(
-     const int q    = extra.q_pos    != nullptr ? extra.q_pos[t + s*n_tps]    : 0;
+@@ -168,9 +196,11 @@ static __global__ void indexer_topk_radix_histogram_grouped(
+ 
+     const indexer_topk_radix_state state = states[row];
+     const uint32_t key_inf = indexer_topk_float_to_ordered(-INFINITY);
+-    const int q    = extra.q_pos    != nullptr ? extra.q_pos[t + s*n_tps]    : 0;
++    const int q    = extra.q_pos    != nullptr ? extra.q_pos[t + (size_t) s * extra.q_pos_s] : 0;
      const int nskv = s*n_kv;
      // this query's cell_pos row (one column per sequence of the batch; see indexer_topk_vis_row)
 +    const int * cv_row = extra.cell_pos != nullptr ? indexer_topk_vis_row(extra, t, s, n_kv, n_tps) : nullptr;
@@ -17635,7 +17723,7 @@ index abdd8db42..21c83334f 100644
      const int chunk = (ncols + blocks_per_row - 1) / blocks_per_row;
      const int col0 = row_block * chunk;
      const int col1 = min(col0 + chunk, ncols);
-@@ -190,6 +213,7 @@ static __global__ void indexer_topk_radix_histogram_grouped(
+@@ -190,6 +220,7 @@ static __global__ void indexer_topk_radix_histogram_grouped(
              }
              uint32_t key = cur_key;
              if (extra.cell_pos != nullptr) {
@@ -17643,7 +17731,7 @@ index abdd8db42..21c83334f 100644
                  if (cp < 0 || cp > q) {
                      key = key_inf;
                  }
-@@ -201,6 +225,8 @@ static __global__ void indexer_topk_radix_histogram_grouped(
+@@ -201,6 +232,8 @@ static __global__ void indexer_topk_radix_histogram_grouped(
      }
      __syncthreads();
  
@@ -17652,7 +17740,7 @@ index abdd8db42..21c83334f 100644
      block_histograms[histogram_offset + tid] = histogram[tid];
  }
  
-@@ -220,6 +246,7 @@ static __global__ void indexer_topk_radix_select(
+@@ -220,6 +253,7 @@ static __global__ void indexer_topk_radix_select(
      for (int i = tid; i < NBINS; i += BLOCK_SIZE) {
          count = 0;
          for (int row_block = 0; row_block < blocks_per_row; ++row_block) {
@@ -17660,7 +17748,7 @@ index abdd8db42..21c83334f 100644
              count += block_histograms[offset + i];
          }
          histogram[i] = count;
-@@ -264,6 +291,9 @@ static __global__ void indexer_topk_hist_accum(
+@@ -264,6 +298,9 @@ static __global__ void indexer_topk_hist_accum(
      const int row = idx / blocks_per_row;
      const int bin = threadIdx.x;
      const int sel = (int) ((states[row].prefix >> shift) & (NBINS - 1));
@@ -17670,7 +17758,7 @@ index abdd8db42..21c83334f 100644
      const int v = (bin > sel) ? hist[bin] : 0;
      __shared__ int warpsum[NBINS / 32];
      int s = v;
-@@ -351,6 +381,7 @@ static __global__ void indexer_topk_write_blocks(
+@@ -351,6 +388,7 @@ static __global__ void indexer_topk_write_blocks(
      const int col0  = b * chunk;
      const int col1  = min(col0 + chunk, ncols);
  
@@ -17678,7 +17766,17 @@ index abdd8db42..21c83334f 100644
      const int g_base_b = g_base[row*blocks_per_row + b];
      const int e_base_b = e_base[row*blocks_per_row + b];
      const int rank = states[row].rank;
-@@ -486,6 +517,7 @@ static __device__ __forceinline__ void indexer_topk_write_regular(
+@@ -461,7 +499,8 @@ static __device__ __forceinline__ void indexer_topk_reg_block(int b, int r, int
+ 
+ static __device__ __forceinline__ int indexer_topk_reg_qlim(const indexer_topk_reg * reg, const indexer_topk_extra extra,
+         int t, int s, int n_tps) {
+-    return min(extra.q_pos[t + s*n_tps], reg->n_used - 1);
++    GGML_UNUSED(n_tps);
++    return min(extra.q_pos[t + (size_t) s * extra.q_pos_s], reg->n_used - 1);
+ }
+ 
+ // the regular-layout gather.  Each thread walks VEC whole blocks (VEC*r cells) of the range;
+@@ -486,6 +525,7 @@ static __device__ __forceinline__ void indexer_topk_write_regular(
      const int B0    = col0 / r;
      const int B1    = (col1 + r - 1) / r;
  
@@ -17686,7 +17784,7 @@ index abdd8db42..21c83334f 100644
      const int g_base_b = g_base[row*blocks_per_row + hb];
      const int e_base_b = e_base[row*blocks_per_row + hb];
      const int rank = states[row].rank;
-@@ -587,29 +619,29 @@ static const int indexer_topk_reg_log_lv = []() {
+@@ -587,29 +627,29 @@ static const int indexer_topk_reg_log_lv = []() {
  }();
  
  struct indexer_topk_reg_census {
@@ -17730,7 +17828,7 @@ index abdd8db42..21c83334f 100644
          return true;
      }
  };
-@@ -657,6 +689,7 @@ static __global__ void indexer_topk_write_blocks_grouped(
+@@ -657,14 +697,17 @@ static __global__ void indexer_topk_write_blocks_grouped(
      const int col0  = b * chunk;
      const int col1  = min(col0 + chunk, ncols);
  
@@ -17738,8 +17836,10 @@ index abdd8db42..21c83334f 100644
      const int g_base_b = g_base[row*blocks_per_row + b];
      const int e_base_b = e_base[row*blocks_per_row + b];
      const int rank = states[row].rank;
-@@ -665,6 +698,8 @@ static __global__ void indexer_topk_write_blocks_grouped(
-     const int q    = extra.q_pos != nullptr ? extra.q_pos[t + s*n_tps] : 0;
+     const uint32_t prefix  = states[row].prefix;
+     const uint32_t key_inf = indexer_topk_float_to_ordered(-INFINITY);
+-    const int q    = extra.q_pos != nullptr ? extra.q_pos[t + s*n_tps] : 0;
++    const int q    = extra.q_pos != nullptr ? extra.q_pos[t + (size_t) s * extra.q_pos_s] : 0;
      const int nskv = s*n_kv;
      // this query's cell_pos row (one column per sequence of the batch; see indexer_topk_vis_row)
 +    const int * cv_row = extra.cell_pos != nullptr ? indexer_topk_vis_row(extra, t, s, n_kv, n_tps) : nullptr;
@@ -17747,7 +17847,7 @@ index abdd8db42..21c83334f 100644
      __shared__ int sg[BLOCK_SIZE], se[BLOCK_SIZE];
      __shared__ int carry_g, carry_e;
      if (tid == 0) { carry_g = 0; carry_e = 0; }
-@@ -689,6 +724,7 @@ static __global__ void indexer_topk_write_blocks_grouped(
+@@ -689,6 +732,7 @@ static __global__ void indexer_topk_write_blocks_grouped(
                  }
                  uint32_t key = cur_key;
                  if (extra.cell_pos != nullptr) {
@@ -17755,8 +17855,12 @@ index abdd8db42..21c83334f 100644
                      if (cp < 0 || cp > q) {
                          key = key_inf;
                      }
-@@ -787,6 +823,9 @@ static __global__ void indexer_topk_histogram_pass1(
-     const int q    = extra.q_pos != nullptr ? extra.q_pos[t + s*n_tps] : 0;
+@@ -784,9 +828,12 @@ static __global__ void indexer_topk_histogram_pass1(
+ 
+     const indexer_topk_radix_state state = states[row];
+     const uint32_t key_inf = indexer_topk_float_to_ordered(-INFINITY);
+-    const int q    = extra.q_pos != nullptr ? extra.q_pos[t + s*n_tps] : 0;
++    const int q    = extra.q_pos != nullptr ? extra.q_pos[t + (size_t) s * extra.q_pos_s] : 0;
      const int nskv = s*n_kv;
      // this query's cell_pos row (one column per sequence of the batch; see indexer_topk_vis_row)
 +    const int * cv_row = extra.cell_pos != nullptr ? indexer_topk_vis_row(extra, t, s, n_kv, n_tps) : nullptr;
@@ -17765,7 +17869,7 @@ index abdd8db42..21c83334f 100644
      if (reg != nullptr && reg->ok) {
          // regular layout - per block (see indexer_topk_regular_check); wvis is not written,
          // the block passes derive w analytically the same way
-@@ -811,6 +850,7 @@ static __global__ void indexer_topk_histogram_pass1(
+@@ -811,6 +858,7 @@ static __global__ void indexer_topk_histogram_pass1(
              atomicAdd(&histogram[(key_inf >> shift) & (NBINS - 1)], inv);
          }
          __syncthreads();
@@ -17773,7 +17877,7 @@ index abdd8db42..21c83334f 100644
          block_histograms[off + tid] = histogram[tid];
          return;
      }
-@@ -854,6 +894,7 @@ static __global__ void indexer_topk_histogram_pass1(
+@@ -854,6 +902,7 @@ static __global__ void indexer_topk_histogram_pass1(
              }
              bool vis = true;
              if (extra.cell_pos != nullptr) {
@@ -17781,7 +17885,7 @@ index abdd8db42..21c83334f 100644
                  vis = (cp >= 0 && cp <= q);
              }
              if (vis) {
-@@ -876,6 +917,7 @@ static __global__ void indexer_topk_histogram_pass1(
+@@ -876,6 +925,7 @@ static __global__ void indexer_topk_histogram_pass1(
          atomicAdd(&histogram[inf_bin], inf_pending);
      }
      __syncthreads();
@@ -17789,16 +17893,23 @@ index abdd8db42..21c83334f 100644
      block_histograms[off + tid] = histogram[tid];
  }
  
-@@ -910,6 +952,8 @@ static __global__ void indexer_topk_histogram_blocks(
+@@ -909,12 +959,13 @@ static __global__ void indexer_topk_histogram_blocks(
+ 
      const indexer_topk_radix_state state = states[row];
      const uint32_t key_inf = indexer_topk_float_to_ordered(-INFINITY);
-     const int nsblk = s*n_blocks;
+-    const int nsblk = s*n_blocks;
 +    const int * row_wvis = wvis + (size_t) row * n_blocks;
 +
      const int B0 = hb * bchunk;
      const int B1 = min(B0 + bchunk, n_blocks);
      int mysum = 0;
-@@ -953,6 +997,7 @@ static __global__ void indexer_topk_histogram_blocks(
+     for (int b = B0 + tid; b < B1; b += BLOCK_SIZE) {
+-        if (extra.blk_idx != nullptr && extra.blk_idx[b + nsblk] == -1) {
++        if (extra.blk_idx != nullptr && extra.blk_idx[b + (size_t) s * extra.blk_idx_s] == -1) {
+             continue;   // incomplete block: no cells
+         }
+         int w;
+@@ -953,6 +1004,7 @@ static __global__ void indexer_topk_histogram_blocks(
          }
      }
      __syncthreads();
@@ -17806,7 +17917,7 @@ index abdd8db42..21c83334f 100644
      block_histograms[off + tid] = histogram[tid];
  }
  
-@@ -970,6 +1015,11 @@ static void indexer_topk_radix_cuda(
+@@ -970,6 +1022,11 @@ static void indexer_topk_radix_cuda(
      const int blocks_per_row = std::min((ncols + 1023) / 1024, 8);
  
      ggml_cuda_pool_alloc<indexer_topk_radix_state> states_alloc(pool, nrows);
@@ -17818,7 +17929,7 @@ index abdd8db42..21c83334f 100644
      indexer_topk_radix_state * states = states_alloc.get();
      int * histograms = histograms_alloc.get();
      int * g_cnt  = gc_alloc.get();
-@@ -978,6 +1028,8 @@ static void indexer_topk_radix_cuda(
+@@ -978,6 +1035,8 @@ static void indexer_topk_radix_cuda(
      int * e_base = eb_alloc.get();
  
      indexer_topk_radix_init<<<(nrows + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(states, nrows, k);
@@ -17827,7 +17938,7 @@ index abdd8db42..21c83334f 100644
      const dim3 row_grid(blocks_per_row * nrows);
      for (int shift = 32 - RADIX_BITS; shift >= 0; shift -= RADIX_BITS) {
          if (grouped) {
-@@ -1032,6 +1084,9 @@ static __global__ void indexer_topk_count_cells_grouped(
+@@ -1032,6 +1091,9 @@ static __global__ void indexer_topk_count_cells_grouped(
          int ncols, int n_tps, int n_blocks, int n_kv,
          int blocks_per_row, int chunk, const indexer_topk_reg * __restrict__ reg) {
      constexpr int BLOCK_SIZE = 256;
@@ -17837,8 +17948,12 @@ index abdd8db42..21c83334f 100644
      const int row = blockIdx.x / blocks_per_row;
      const int b   = blockIdx.x % blocks_per_row;
      const int tid = threadIdx.x;
-@@ -1045,6 +1100,8 @@ static __global__ void indexer_topk_count_cells_grouped(
-     const int q    = extra.q_pos != nullptr ? extra.q_pos[t + s*n_tps] : 0;
+@@ -1042,9 +1104,11 @@ static __global__ void indexer_topk_count_cells_grouped(
+     const int col1 = min(col0 + chunk, ncols);
+     const uint32_t prefix  = states[row].prefix;
+     const uint32_t key_inf = indexer_topk_float_to_ordered(-INFINITY);
+-    const int q    = extra.q_pos != nullptr ? extra.q_pos[t + s*n_tps] : 0;
++    const int q    = extra.q_pos != nullptr ? extra.q_pos[t + (size_t) s * extra.q_pos_s] : 0;
      const int nskv = s*n_kv;
      // this query's cell_pos row (one column per sequence of the batch; see indexer_topk_vis_row)
 +    const int * cv_row = extra.cell_pos != nullptr ? indexer_topk_vis_row(extra, t, s, n_kv, n_tps) : nullptr;
@@ -17846,7 +17961,7 @@ index abdd8db42..21c83334f 100644
      int lg = 0, le = 0;
      for (int c0 = col0 + tid*VEC; c0 < col1; c0 += BLOCK_SIZE*VEC) {
          int cur_b = -1;
-@@ -1062,6 +1119,7 @@ static __global__ void indexer_topk_count_cells_grouped(
+@@ -1062,6 +1126,7 @@ static __global__ void indexer_topk_count_cells_grouped(
              }
              uint32_t key = cur_key;
              if (extra.cell_pos != nullptr) {
@@ -17854,7 +17969,7 @@ index abdd8db42..21c83334f 100644
                  if (cp < 0 || cp > q) {
                      key = key_inf;
                  }
-@@ -1112,6 +1170,12 @@ static void indexer_topk_radix_cuda_blocks(
+@@ -1112,6 +1177,12 @@ static void indexer_topk_radix_cuda_blocks(
      const int n_cells = std::min(n_kv, n_blocks*r);
  
      ggml_cuda_pool_alloc<indexer_topk_radix_state> states_alloc(pool, nrows);
@@ -17867,7 +17982,7 @@ index abdd8db42..21c83334f 100644
      indexer_topk_radix_state * states = states_alloc.get();
      int * histograms = histograms_alloc.get();
      int * wvis = wvis_alloc.get();
-@@ -1128,9 +1192,10 @@ static void indexer_topk_radix_cuda_blocks(
+@@ -1128,9 +1199,10 @@ static void indexer_topk_radix_cuda_blocks(
      // kernel validates column 0 only -- so the fast path stays on the one-sequence layout it was
      // derived for, which is the prefill shape it exists for
      const bool reg_checked = reg_on && nrows == n_tps && extra.cell_pos != nullptr &&
@@ -17879,7 +17994,7 @@ index abdd8db42..21c83334f 100644
          indexer_topk_reg_log(census_dev != nullptr ? census.host : nullptr, n_tps, r, n_blocks, n_cells);
          indexer_topk_regular_check<<<1, 1024, 0, stream>>>(cell_blk, extra.cell_pos, n_cells, r,
                  reg_alloc.get(), census_dev);
-@@ -1138,6 +1203,10 @@ static void indexer_topk_radix_cuda_blocks(
+@@ -1138,6 +1210,10 @@ static void indexer_topk_radix_cuda_blocks(
      }
  
      indexer_topk_radix_init<<<(nrows + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(states, nrows, k);
@@ -17890,7 +18005,7 @@ index abdd8db42..21c83334f 100644
      for (int shift = 32 - RADIX_BITS; shift >= 0; shift -= RADIX_BITS) {
          if (shift == 32 - RADIX_BITS) {
              indexer_topk_histogram_pass1<BLOCK_SIZE, RADIX_BITS, 4>
-@@ -1180,15 +1249,21 @@ void ggml_cuda_indexer_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
+@@ -1180,26 +1256,49 @@ void ggml_cuda_indexer_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
      const ggml_tensor * blk_idx  = dst->src[5];
      const ggml_tensor * blk_tail = dst->src[6];
      const ggml_tensor * blk_cells = dst->src[7];
@@ -17900,6 +18015,11 @@ index abdd8db42..21c83334f 100644
      int *         dst_d      = (int *) dst->data;
      cudaStream_t  stream     = ctx.stream();
  
++    const size_t add_ts = additive != nullptr ? ggml_type_size(additive->type) : 1;
++    const size_t add_sb = additive != nullptr
++            ? (additive->ne[2] == 1 && additive->ne[3] == score->ne[2] ? additive->nb[3] : additive->nb[2])
++            : 0;
++
 +    const indexer_topk_extra extra = {
          cell_pos != nullptr ? (const int *) cell_pos->data : nullptr,
          q_pos    != nullptr ? (const int *) q_pos->data    : nullptr,
@@ -17907,20 +18027,37 @@ index abdd8db42..21c83334f 100644
          blk_idx  != nullptr ? (const int *) blk_idx->data  : nullptr,
          blk_tail != nullptr ? (const int *) blk_tail->data : nullptr,
 +        cell_pos != nullptr ? (int) cell_pos->ne[1]         : 1,
++        q_pos    != nullptr ? q_pos->nb[1]    / sizeof(int) : 0,
++        q_col    != nullptr ? q_col->nb[1]    / sizeof(int) : 0,
++        blk_idx  != nullptr ? blk_idx->nb[1]  / sizeof(int) : 0,
++        blk_tail != nullptr ? blk_tail->nb[1] / sizeof(int) : 0,
++        additive != nullptr ? additive->nb[1] / add_ts      : 0,
++        additive != nullptr ? add_sb          / add_ts      : 0,
 +    };
 +
      GGML_ASSERT(score->type == GGML_TYPE_F32);
      GGML_ASSERT(cell_blk->type == GGML_TYPE_I32);
      GGML_ASSERT(additive == nullptr || additive->type == GGML_TYPE_F16 || additive->type == GGML_TYPE_F32);
-@@ -1199,6 +1274,8 @@ void ggml_cuda_indexer_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
-     GGML_ASSERT(cell_pos == nullptr || (ggml_is_contiguous(cell_pos) && ggml_is_contiguous(q_pos)));
+     GGML_ASSERT(dst->type == GGML_TYPE_I32);
+     GGML_ASSERT(ggml_is_contiguous(score));
+     GGML_ASSERT(ggml_is_contiguous(cell_blk));
+-    GGML_ASSERT(additive == nullptr || ggml_is_contiguous(additive));
+-    GGML_ASSERT(cell_pos == nullptr || (ggml_is_contiguous(cell_pos) && ggml_is_contiguous(q_pos)));
++    GGML_ASSERT(additive == nullptr || (additive->nb[0] == add_ts && additive->nb[1] % add_ts == 0 && add_sb % add_ts == 0));
++    GGML_ASSERT(cell_pos == nullptr || (ggml_is_contiguous(cell_pos) &&
++            q_pos->nb[0] == sizeof(int) && q_pos->nb[1] % sizeof(int) == 0));
      // q_col is the per-token sequence column into cell_pos; it is only present when the batch holds
      // more than one sequence, and then cell_pos must be too
-+    GGML_ASSERT(q_col == nullptr || (cell_pos != nullptr && ggml_is_contiguous(q_col) &&
+-    GGML_ASSERT(blk_idx  == nullptr || (ggml_is_contiguous(blk_idx)  && ggml_is_contiguous(blk_tail)));
++    GGML_ASSERT(q_col == nullptr || (cell_pos != nullptr &&
++            q_col->nb[0] == sizeof(int) && q_col->nb[1] % sizeof(int) == 0 &&
 +            q_col->ne[0] == score->ne[1] && q_col->ne[1] == score->ne[2]));
-     GGML_ASSERT(blk_idx  == nullptr || (ggml_is_contiguous(blk_idx)  && ggml_is_contiguous(blk_tail)));
++    GGML_ASSERT(blk_idx  == nullptr || (
++            blk_idx->nb[0]  == sizeof(int) && blk_idx->nb[1]  % sizeof(int) == 0 &&
++            blk_tail->nb[0] == sizeof(int) && blk_tail->nb[1] % sizeof(int) == 0));
      GGML_ASSERT(blk_cells == nullptr || blk_cells->type == GGML_TYPE_I32);
      GGML_ASSERT(ggml_is_contiguous(dst));
+ 
 diff --git a/ggml/src/ggml-cuda/kv-pool.cu b/ggml/src/ggml-cuda/kv-pool.cu
 index 9cc26bcc8..b631b36bc 100644
 --- a/ggml/src/ggml-cuda/kv-pool.cu
@@ -68659,6 +68796,262 @@ index e71b24df7..9bb47aa74 100644
 +    printf("\n%zu/%zu cases PASSED\n", n_ok, results.size());
 +    return n_ok == results.size() ? 0 : 1;
 +}
+diff --git a/tests/test-backend-ops/fusion.cpp b/tests/test-backend-ops/fusion.cpp
+index 110f3ed8c..a2af0b053 100644
+--- a/tests/test-backend-ops/fusion.cpp
++++ b/tests/test-backend-ops/fusion.cpp
+@@ -1831,6 +1831,240 @@ struct test_indexer_topk_block : public test_case {
+     }
+ };
+ 
++// QSA indexer top-k with the NON-CONTIGUOUS views the qwen4exp query-strip graph builds:
++// q_pos/q_col/blk_tail are slice views of full-width [n_tokens, n_stream] roots (stream stride =
++// the root's row count, not the view's), blk_idx is a row-sliced view, and the additive is a
++// leading-token view of a 4D F16 mask or a 3D F32 bias (stream stride = the root's full token
++// count).  The CPU reference and the GPU backend must read the same bytes; a stride regression in
++// either implementation (the pre-PR assumption was `s * n_tps`) fails this case.
++struct test_indexer_topk_strided : public test_case {
++    const int64_t n_blocks;
++    const int64_t n_kv;
++    const int64_t n_tps;
++    const int64_t n_stream;
++    const int64_t n_col;
++    const int     r;
++    const int     k;
++    const int     additive_mode;   // 0 = derived visibility, 1 = F16 4D mask view, 2 = F32 3D bias view
++
++    ggml_tensor * score_t {};
++    ggml_tensor * cell_blk_t {};
++    ggml_tensor * cell_pos_t {};
++    ggml_tensor * blk_cells_t {};
++    ggml_tensor * q_pos_root {};
++    ggml_tensor * q_col_root {};
++    ggml_tensor * blk_idx_root {};
++    ggml_tensor * blk_tail_root {};
++    ggml_tensor * additive_root {};
++    ggml_tensor * out {};
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "INDEXER_TOPK";
++    }
++
++    std::string vars() override {
++        return VARS_TO_STR8(n_blocks, n_kv, n_tps, n_stream, n_col, r, k, additive_mode);
++    }
++
++    test_indexer_topk_strided(int64_t n_blocks = 64, int64_t n_kv = 256, int64_t n_tps = 6,
++            int64_t n_stream = 2, int64_t n_col = 2, int r = 4, int k = 32, int additive_mode = 0)
++        : n_blocks(n_blocks), n_kv(n_kv), n_tps(n_tps), n_stream(n_stream), n_col(n_col),
++          r(r), k(k), additive_mode(additive_mode) {}
++
++    double max_err() override { return 0.0; }
++    bool run_whole_graph() override { return true; }
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        const int64_t pad_t = 2;
++        const int64_t pad_b = 1;
++
++        score_t    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_blocks, n_tps, n_stream);
++        cell_blk_t = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_kv, n_stream);
++        blk_cells_t = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, r*n_blocks, n_stream);
++        if (additive_mode == 0) {
++            cell_pos_t = ggml_new_tensor_3d(ctx, GGML_TYPE_I32, n_kv, n_col, n_stream);
++        }
++
++        const int64_t tok_rows = n_tps + pad_t;
++        q_pos_root = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, tok_rows, n_stream);
++        ggml_tensor * q_pos_t = ggml_view_2d(ctx, q_pos_root, n_tps, n_stream,
++                q_pos_root->nb[1], (size_t) pad_t*sizeof(int32_t));
++        ggml_tensor * q_col_t = nullptr;
++        if (additive_mode == 0 && n_col > 1) {
++            q_col_root = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, tok_rows, n_stream);
++            q_col_t = ggml_view_2d(ctx, q_col_root, n_tps, n_stream,
++                    q_col_root->nb[1], (size_t) pad_t*sizeof(int32_t));
++        }
++        blk_idx_root = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_blocks + pad_b, n_stream);
++        ggml_tensor * blk_idx_t = ggml_view_2d(ctx, blk_idx_root, n_blocks, n_stream,
++                blk_idx_root->nb[1], (size_t) pad_b*sizeof(int32_t));
++        blk_tail_root = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, tok_rows, n_stream);
++        ggml_tensor * blk_tail_t = ggml_view_2d(ctx, blk_tail_root, n_tps, n_stream,
++                blk_tail_root->nb[1], (size_t) pad_t*sizeof(int32_t));
++
++        ggml_tensor * additive_t = nullptr;
++        if (additive_mode == 1) {
++            additive_root = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv, tok_rows, 1, n_stream);
++            additive_t = ggml_view_4d(ctx, additive_root, n_kv, n_tps, 1, n_stream,
++                    additive_root->nb[1], additive_root->nb[2], additive_root->nb[3],
++                    (size_t) pad_t*additive_root->nb[1]);
++        } else if (additive_mode == 2) {
++            additive_root = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_kv, tok_rows, n_stream);
++            additive_t = ggml_view_3d(ctx, additive_root, n_kv, n_tps, n_stream,
++                    additive_root->nb[1], additive_root->nb[2],
++                    (size_t) pad_t*additive_root->nb[1]);
++        }
++
++        ggml_tensor * cell_pos_arg = additive_mode == 0 ? cell_pos_t : nullptr;
++        ggml_tensor * q_pos_arg    = additive_mode == 0 ? q_pos_t    : nullptr;
++        ggml_tensor * blk_idx_arg  = additive_mode == 2 ? nullptr    : blk_idx_t;
++        ggml_tensor * blk_tail_arg = additive_mode == 2 ? nullptr    : blk_tail_t;
++
++        out = ggml_indexer_top_k(ctx, score_t, cell_blk_t, additive_t,
++                cell_pos_arg, q_pos_arg, blk_idx_arg, blk_tail_arg, blk_cells_t, k);
++        if (q_col_t != nullptr) {
++            ggml_indexer_top_k_set_vis_col(out, q_col_t);
++        }
++        ggml_set_name(out, "out");
++        return out;
++    }
++
++    void initialize_tensors(ggml_context * ctx) override {
++        const int64_t pad_t = 2;
++        const int64_t pad_b = 1;
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
++            if (t->op != GGML_OP_NONE) {
++                continue;
++            }
++            if (t == score_t) {
++                std::vector<float> data(ggml_nelements(t));
++                for (int64_t i = 0; i < (int64_t) data.size(); ++i) {
++                    data[i] = (float) (((uint32_t) (i * 2654435761u) % 1000003u) / 1000.0f);
++                }
++                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
++            } else if (t == cell_blk_t) {
++                std::vector<int32_t> data(ggml_nelements(t));
++                for (int64_t s = 0; s < n_stream; ++s) {
++                    for (int64_t c = 0; c < n_kv; ++c) {
++                        data[c + s*n_kv] = (int32_t) (((c / r) + s*3) % n_blocks);
++                    }
++                }
++                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
++            } else if (t == cell_pos_t) {
++                std::vector<int32_t> data(ggml_nelements(t));
++                for (int64_t s = 0; s < n_stream; ++s) {
++                    for (int64_t col = 0; col < n_col; ++col) {
++                        for (int64_t c = 0; c < n_kv; ++c) {
++                            const bool own = ((c / 2) % n_col) == col;
++                            data[c + col*n_kv + s*n_kv*n_col] = own ? (int32_t) (c % n_kv) : -1;
++                        }
++                    }
++                }
++                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
++            } else if (t == blk_cells_t) {
++                std::vector<int32_t> data(ggml_nelements(t));
++                for (int64_t i = 0; i < (int64_t) data.size(); ++i) {
++                    data[i] = (int32_t) (i % r);
++                }
++                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
++            } else if (t == q_pos_root) {
++                std::vector<int32_t> data(ggml_nelements(t), -1);
++                const int64_t rows = t->ne[0];
++                for (int64_t s = 0; s < n_stream; ++s) {
++                    for (int64_t row = 0; row < rows; ++row) {
++                        const int64_t v = row - pad_t;
++                        data[row + s*rows] = (v >= 0 && v < n_tps)
++                                ? (int32_t) ((n_kv/2 + (v*7 + s*13) % (n_kv/2)) % (n_kv + 1)) : -1;
++                    }
++                }
++                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
++            } else if (t == q_col_root) {
++                std::vector<int32_t> data(ggml_nelements(t), -1);
++                const int64_t rows = t->ne[0];
++                for (int64_t s = 0; s < n_stream; ++s) {
++                    for (int64_t row = 0; row < rows; ++row) {
++                        const int64_t v = row - pad_t;
++                        data[row + s*rows] = (v >= 0 && v < n_tps)
++                                ? (int32_t) ((v*3 + s) % n_col) : -1;
++                    }
++                }
++                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
++            } else if (t == blk_idx_root) {
++                std::vector<int32_t> data(ggml_nelements(t), -1);
++                const int64_t rows = t->ne[0];
++                for (int64_t s = 0; s < n_stream; ++s) {
++                    for (int64_t row = 0; row < rows; ++row) {
++                        const int64_t b = row - pad_b;
++                        if (b >= 0 && b < n_blocks) {
++                            data[row + s*rows] = (b % 7 == 0) ? -1 : (int32_t) (b * r);
++                        }
++                    }
++                }
++                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
++            } else if (t == blk_tail_root) {
++                std::vector<int32_t> data(ggml_nelements(t), -1);
++                const int64_t rows = t->ne[0];
++                for (int64_t s = 0; s < n_stream; ++s) {
++                    for (int64_t row = 0; row < rows; ++row) {
++                        const int64_t v = row - pad_t;
++                        data[row + s*rows] = (v >= 0 && v < n_tps)
++                                ? (int32_t) (((v*3 + s*5) % n_blocks) * r) : -1;
++                    }
++                }
++                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
++            } else if (t == additive_root) {
++                const int64_t rows = t->ne[1];
++                if (t->type == GGML_TYPE_F16) {
++                    std::vector<ggml_fp16_t> data(ggml_nelements(t));
++                    for (int64_t s = 0; s < n_stream; ++s) {
++                        for (int64_t row = 0; row < rows; ++row) {
++                            for (int64_t c = 0; c < n_kv; ++c) {
++                                const int64_t v = row - pad_t;
++                                const bool inf = v < 0 || v >= n_tps || ((c*3 + v*5 + s*7) % 17) == 0;
++                                const float f = inf ? -INFINITY
++                                        : (float) (((c % 9) - 4)*0.125 + (v % 5)*0.25 + s*0.5);
++                                data[c + row*n_kv + s*n_kv*rows] = ggml_fp32_to_fp16(f);
++                            }
++                        }
++                    }
++                    ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(ggml_fp16_t));
++                } else {
++                    std::vector<float> data(ggml_nelements(t), -INFINITY);
++                    for (int64_t s = 0; s < n_stream; ++s) {
++                        for (int64_t row = 0; row < rows; ++row) {
++                            const int64_t v = row - pad_t;
++                            if (v < 0 || v >= n_tps) {
++                                continue;
++                            }
++                            for (int64_t c = 0; c < n_kv; ++c) {
++                                const bool inf = ((c*3 + v*5 + s*7) % 17) == 0;
++                                data[c + row*n_kv + s*n_kv*rows] = inf ? -INFINITY
++                                        : (float) (((c % 9) - 4)*0.125 + (v % 5)*0.25 + s*0.5);
++                            }
++                        }
++                    }
++                    ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
++                }
++            } else {
++                init_tensor_uniform(t);
++            }
++        }
++    }
++
++    // top-k output order is unspecified; compare as a set of indices
++    double err(const float * a, const float * b, size_t n) override {
++        std::vector<int32_t> ia(n), ib(n);
++        double diff = 0.0;
++        for (size_t i = 0; i < n; ++i) {
++            ia[i] = (int32_t) a[i];
++            ib[i] = (int32_t) b[i];
++            diff += std::fabs(a[i] - ia[i]) + std::fabs(b[i] - ib[i]);
++        }
++        return diff + jdst(ia.data(), ib.data(), n);
++    }
++};
++
+ // GGML_OP_HC_COMBINE -> GGML_OP_HC_MIX as one whole graph: the combine+norm fusion the qwen4exp band runs
+ // by default (ggml_cuda_hc_combine_mix_try_fuse, GGML_CUDA_FUSE_HC_COMBINE_MIX).  The fused kernel writes the
+ // combine result and the mixer's grouped norm in one launch, so the pair needs its own case: a single-op
+@@ -5192,6 +5426,10 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
+         tc->q_override = 1000;          test_cases.emplace_back(tc); }   // k above the visible count
+     {   auto * tc = new test_indexer_topk_block(2048, 8192, 1, 1, 4, 512, 0);
+         tc->neg_every = 8;              test_cases.emplace_back(tc); }   // derived bias -1 blocks
++    // QSA query-strip non-contiguous views: derived visibility, F16 4D mask view, F32 3D bias view
++    test_cases.emplace_back(new test_indexer_topk_strided(64, 256, 6, 2, 2, 4, 32, 0));
++    test_cases.emplace_back(new test_indexer_topk_strided(64, 256, 6, 2, 1, 4, 32, 1));
++    test_cases.emplace_back(new test_indexer_topk_strided(64, 256, 6, 2, 1, 4, 32, 2));
+     test_cases.emplace_back(new test_group_norm_mul_add(GGML_TYPE_F32, {64, 64, 320, 1}));
+     test_cases.emplace_back(new test_group_norm_mul_add(GGML_TYPE_F32, {9, 9, 1280, 1}));
+     test_cases.emplace_back(new test_group_norm_mul_add(GGML_TYPE_F32, {64, 64, 320, 2}));
 diff --git a/tests/test-batch-alloc.cpp b/tests/test-batch-alloc.cpp
 index be8eee0e8..6710d3a1a 100644
 --- a/tests/test-batch-alloc.cpp

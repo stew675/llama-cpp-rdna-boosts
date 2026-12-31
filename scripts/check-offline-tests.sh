@@ -22,10 +22,10 @@
 #       test-conversion-fp8           needs `torch`
 #       test-kv-cache-scales          needs `torch`
 #   A skipped-by-environment test is REPORTED, never silently dropped, and `--strict` requires them to pass too
-#   (use it on a box that has git-lfs + jinja2 + torch).  The delivery's own seven tests -- `test-kv-cache`,
+#   (use it on a box that has git-lfs + jinja2 + torch).  The delivery's own eight tests -- `test-kv-cache`,
 #   `test-fp8-kv`, `test-arg-parser`, `test-llama-context`, (since r379) `test-backend-meta-plan`, (since r611)
-#   `test-sched-nosplit` and (since r714, PR #703) `test-sched-step3-gather` -- are never exempt: they are the
-#   reason the check exists.
+#   `test-sched-nosplit`, (since r714, PR #703) `test-sched-step3-gather` and (since r716, PR #704)
+#   `test-qsa-multistream-strip` -- are never exempt: they are the reason the check exists.
 #
 # USAGE
 #   ./scripts/check-offline-tests.sh [--build-dir DIR] [--fork PATH] [--jobs N] [--keep] [--strict]
@@ -81,6 +81,7 @@ REQUIRED=(
     test-backend-meta-plan     # r379: the split plan's only oracle (the state path's geometry)
     test-sched-nosplit         # r611: the scheduler identity no-split collapse / fallback / kill switch
     test-sched-step3-gather    # r714 (PR #703): the STEP3 tail-gather honors sched_input_gatherable at the decode band
+    test-qsa-multistream-strip # r716 (PR #704): QSA multi-stream query-strip policy + real CPU strided-view oracle
 )
 
 usage() { sed -n '2,40p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
