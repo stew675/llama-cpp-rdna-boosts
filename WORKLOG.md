@@ -15,6 +15,68 @@ index below.  That is the whole roll-over: one move, one row.
 
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
+## 261230.016 (r704) -- PR #695 integrated: RDNA3_0 prefill attention handles 24 tokens per block (three staged tiles between two barriers, bit-identical); folded into block `0016`; release `v20-96585a55b-r704` prepared
+
+**Assessment (contributor PR #695, `@briansp2020`, branch `wip/attn-24w-gfx11-r700`, base r700).**  One file
+`ggml/src/ggml-cuda/fattn-prefill-rdna3.cu` (+370/-118): the RDNA3_0 head-128 GQA-16 prefill path (q8_0, plus
+opt-in iq4_nl K/V) changes from 8/12-wave blocks to **24-wave blocks** (`P3_WGP = 48` blocks per round, the WGPs
+of a 7900 XTX/W7900; smaller cards schedule more rounds) staging **three** 32-key K/V tiles between two
+barriers, so every tile is dequantized once for 24 tokens instead of 8; whole rounds of one 24-token block per
+WGP and rest blocks of 8/12/16/24 active waves (other waves still stage); fully-visible sub-tiles skip mask
+work, scales and derived cell positions load ahead of the barriers, softmax rearranged to fewer instructions,
+and `p3_src` gains `expand2`, offset-based loads and `p3_opaque`.  The decode/verify/short-read path
+(`p3_decode`, `M=1`, `SPLIT`), applicability predicate and `GGML_CUDA_PP_ATTN_RDNA3` /
+`GGML_CUDA_DEC_ATTN_RDNA3` / `GGML_CUDA_ATTN_RDNA3_IQ4NL` switches are unchanged.  No new env var, CLI option,
+`#define`, temporary block or `TODO`.
+
+**Claims reproduced (ROCm 10.2; gfx1100 `fingon`, gfx1201 `soar`, gfx1151 `halo`).**  The patch applies cleanly
+to r703.  **Bit-identical**: two-tree `gate-prefill-logits.sh` comparisons against the pre-change r703 binary
+(Glimmer 1.5 30B UD-Q4_K_XL, q8_0 KV, pin `ROCBLAS_USE_HIPBLASLT=0`) read **0.000000 / 100.000 %** at ctx 2048
+chunks 1 `-ub 192` (rest code 0), `256` (code 1), `320` (code 2), `448` (code 3) and `1024` (whole rounds +
+rest), at ctx 512 chunks 1 `-ub 8/16/48` (decode/short-read; ub8 record-mode self-noise 0.000001 / 100.000 %),
+and at the opt-in `iq4_nl` prefill arm (ub 1024); the four existing q8_0 family-switch points reproduce exactly
+(0.000417/98.827 %, 0.000439/98.824 %, 0.000428/98.431 %, 0.000344/99.608 %).  **Speed**: interleaved
+`llama-bench` gfx1100 (`-b/-ub 2048`, q8_0 KV, `-r 3`) pre-change -> patched t/s: `-p 2048` at depth
+0/16K/49K/82K 1266.1/1162.0/1045.5/947.8 -> 1274.2/1190.3/1081.5/993.7 (**+0.6/+2.4/+3.4/+4.8 %**), `-p 512`
+at 82K 830.7 -> 865.4 (+4.2 %), `-p 256` at 82K 683.5 -> 720.4 (+5.4 %) -- the same -4..-5 % time at 82K the
+PR's r697 box reported; no VRAM change.  **Scope**: only gfx1100 was measured (PR discloses gfx1101/gfx1102 share
+`P3_RDNA3` but are unmeasured; gfx1102 register spill would cost speed, not correctness); gfx1201/gfx1151
+compile the kernel out and gate 84 confirms their text/hashes unchanged.
+
+**Adaptations made here.**  (1) Clarified the `P3_WGP` comment (fixed 48-block round; smaller cards schedule
+more rounds).  (2) Extended `tests/test-backend-ops/attention.cpp` (block `0016`) with prefill dispatch-width
+cases at **192, 320, 448 and 576** tokens (rest codes 8/16/24 plus one whole 24-token round) for packed and
+derived masks on q8_0 and iq4_nl (+16 op-matrix cases; the existing 256-token case covers code 1), so the new
+dispatch mapping is covered by gate 84 rather than only by the PR's own harness.  (3) Moved the submission whole
+to `archive/work/pr-695-attn-24w-gfx11-r700/` with a `RESOLUTION.md`; PR merged into `main` (`20eb7b91`) for the
+formal merged-PR acknowledgement.
+
+**Fold (no new block/renumber/retirement/`0300` change/TODO).**  Folded with `scripts/fold-into-blocks.py
+--fix-whitespace` (last-touch) onto r703 (`base` `96585a55b`, old tip `1148a3feb`, new tree
+`6c5d50b81d8c510cc4e7e08ca73dddf87fcf6c94`, derived tip `51967c036`): `0016`
+`ggml/src/ggml-cuda/fattn-prefill-rdna3.cu` + `tests/test-backend-ops/attention.cpp`; 20 official + `0300` = 21
+default blocks, 0 optional; closure 17 within ratchet 32, block syntax 73 within 76, rung reconciliation 0
+unexplained / 0 moved / 0 new, whitespace OK, hub churn 0.
+
+**Validation (tree `6c5d50b81d8c510cc4e7e08ca73dddf87fcf6c94`, derived tip `51967c036`, release
+`v20-96585a55b-r704`).**  Whole-set `all` builds rc 0 on gfx1201/gfx1100/gfx1151; `check-shlib-symbols.sh`
+16/16 all three; `check-gen-docs.sh` OK; `check-offline-tests.sh` PASS (4 environment-exempt); canonical
+`gate-prefill-logits.sh` **0.000000 / 100.000 %**; gate 84 `gate-rdna3-gqa16-attn.sh` PASS on gfx1100
+(`fingon`, FLASH_ATTN_EXT **8157/8157**, width probe PASS, iq4_nl opt-in, kill switches), inert on gfx1201
+(`soar`, gate 84 PASS) and gfx1151 (`halo`, gate 84 PASS); `FLASH_ATTN_EXT` **8221/8221** on gfx1201;
+`check-shlib-symbols.sh` 16/16; coherence 4B Q8_0 `111 chars sha=7e6229b260f6` (1-GPU layer + 3-GPU tensor, and
+halo) and 9B Q8_0 `116 chars sha=0fcee4c7c9cb` (fingon and halo); MTP four-axis Protocol A (Qwen3.6-35B-A3B
+UD-Q4_K_M, 1 GPU, `-n 3000`, bf16 KV, `-b/-ub 1024`, draft-mtp n3 vs none) `none == draft-mtp` all axes
+(R `8910 2410a21f3f75`, P `5910 4ee8cc6513e5`, C `12666 cc067c8ccfd9`, K `2167 5ebd156073f6`);
+`llama-batched-bench -npp 16 -ntg 32 -npl 1,4,8` (Qwen3.8-27B Q8_0, 3-GPU tensor, q8_0 KV) rc 0 (TG
+31.73 / 139.41 / 226.01 t/s); GPU journals clean on all three boxes.
+
+**Records.**  `patches/README.md` 261230.016; `INVARIANTS.md` r704; `GREEDY-PURITY.md` §155;
+`scripts/numeric-defaults.tsv` row `r704-pp-attn-rdna3-24w`; `CONTRIBUTORS.md` PR #695;
+`MANIFESTS.md` gate 84 row + current release; `DIAGNOSTIC.md`/`ENVIRONMENT.md` §8 note;
+`benchmarks/2026-12-30-pr695-attn-24w-gfx11.md`;
+`archive/work/pr-695-attn-24w-gfx11-r700/RESOLUTION.md`; `wip/CAMPAIGNS.md` archived note.
+
 ## 261230.015 (r703) -- release actions: `v20-96585a55b-r703` tagged/pushed, personal fork `rdna-boosts` refreshed and pushed, GitHub Release published; issue #693 replied to and closed; container image publish/verify owed
 
 **Release state.**  Promotion commit `dbeaaf24` on `main` (pushed to

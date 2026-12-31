@@ -53,6 +53,34 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261230.016 amendment (r704, contributor PR #695, register @briansp2020): RDNA3_0 prefill attention handles 24 tokens per block (three staged tiles between two barriers) (`0016`)
+
+**What it carries.**  Contributor PR #695 (`@briansp2020`, base r703) rewrites the prefill path of
+`ggml/src/ggml-cuda/fattn-prefill-rdna3.cu` (block `0016`; RDNA3_0 head-128 GQA-16 q8_0, plus the opt-in iq4_nl
+K/V): a prefill block is **24 waves** (one block per WGP on a 48-WGP card, `P3_WGP = 48`), staging **three** 32-key K/V tiles between two barriers so each tile is dequantized once for 24 query tokens instead
+of 8; the launch maps whole rounds of one 24-token block per WGP and rest blocks of 8/12/16/24 active waves
+(their other waves still stage).  Fully-visible sub-tiles skip mask work, scales and derived cell positions are
+loaded ahead of the barriers, the softmax is rearranged to fewer instructions, and the q8_0/iq4_nl loaders gain
+`expand2`, offset-based loads and `p3_opaque`; the decode/verify/short-read path (`p3_decode`, `M=1`, `SPLIT`),
+the applicability predicate and `GGML_CUDA_PP_ATTN_RDNA3` / `GGML_CUDA_DEC_ATTN_RDNA3` /
+`GGML_CUDA_ATTN_RDNA3_IQ4NL` are unchanged.  **Exact**: two-tree KLD against the pre-change r703 build reads
+0.000000 / 100.000 % at ctx 2048 ub 192/256/320/448/1024 (all rest codes plus whole rounds), ctx 512 ub 8/16/48
+decode/short-read and the iq4_nl opt-in prefill arm; the four recorded q8_0 family-switch points reproduce
+exactly (`r638-pp-attn-rdna3` 0.000417/98.827 %, `r638-dec-attn-rdna3` 0.000439/98.824 %,
+`r687-dec-attn-rdna3-ub16` 0.000428/98.431 %, `r687-dec-attn-rdna3-ub48` 0.000344/99.608 %).  `gfx1100` `llama-bench`
+reads +0.6..+5.4 % at depth (2048 tokens @82K +4.8 %, 512 @82K +4.2 %, 256 @82K +5.4 %); gfx1102 is unmeasured
+(disclosed; register spill would cost speed, not correctness) and gfx1201/gfx1151 are inert.
+
+**Adaptation and coverage.**  Clarified the `P3_WGP` comment; extended `tests/test-backend-ops/attention.cpp`
+(block `0016`) with prefill dispatch-width cases at 192/320/448/576 tokens (rest codes 8/16/24 and one whole
+24-token round) for packed and derived masks on q8_0 and iq4_nl (+16 op-matrix cases; `FLASH_ATTN_EXT`
+8157/8157 gfx1100, 8221/8221 gfx1201).  Folded by last-touch (`scripts/fold-into-blocks.py --fix-whitespace`)
+onto r703 (`base` `96585a55b`, old tip `1148a3feb`, new tree `6c5d50b81d8c510cc4e7e08ca73dddf87fcf6c94`,
+derived tip `51967c036`): `0016` `fattn-prefill-rdna3.cu` + `tests/test-backend-ops/attention.cpp`; no block
+added/renumbered/retired, `0300` unchanged, no new env var/CLI option/`#define`/TODO.  Release
+`v20-96585a55b-r704`; details `WORKLOG.md` 261230.016, `INVARIANTS.md` r704, `GREEDY-PURITY.md` §155,
+`benchmarks/2026-12-30-pr695-attn-24w-gfx11.md`.
+
 ### 261230.014 amendment (r703, GitHub issue #693 / contributor PR #694, register @briansp2020 + @zbldr): QSA3 q4_0 KV graph casts removed (fused Q4_0 key pack), and RDNA3 derived-mask ranges clear the scalar-VKQ probability tile (`0004` + `0012` + `0014` + `0016`)
 
 **What it carries.**  Two independent fixes behind issue #693, folded by last-touch into existing layer blocks (no
@@ -7844,6 +7872,8 @@ arithmetic and the kill switch's ordering, issue #435), @dolmario (the Windows/W
 **r692 note.**  `ggml/src/ggml-cuda/mmb.cu` gains the gfx11 routed-expert exact INT8-WMMA `IQ3_S`/`IQ3_XXS`/`Q2_0`/`IQ2_S`/`IQ2_XS`/`IQ2_XXS` layouts (WTYPE 3..8) with per-type default-ON `GGML_CUDA_MMB_ROUTED_*` kill switches, plus the pool-LIFO hoist of `mmb_q80_i8_activation` in `ggml_cuda_mul_mat_id_mmb_glu`.  Details and evidence: 261229.021 amendment above (`DIAGNOSTIC.md` §10.12, `ENVIRONMENT.md` §10.11).
 
 **r690 amendment (Glimmer campaign promotion).**  `ggml/src/ggml-cuda/mmq-few.cu` gains the RDNA4 few-row WMMA Q4_K `2xint2` half-warp loader, `q8_1_cache` (`layout=2`) reuse for the few-row WMMA `src1_q` quantisation, and the RDNA4 extension of `GGML_CUDA_MMQ_FEW_MULTI` (shared wide launch for 9..16-column neighbouring dense `MUL_MAT`s, bit-identical).  The change lives in block `0016` by line ownership (the last old block touching `mmq-few.cu`; `q8_1_cache_get` is block `0012`'s, and block `0007` remains the few-row WMMA layer); details and evidence: 261229.012 amendment above.
+
+**r704 amendment (contributor PR #695, @briansp2020).**  `fattn-prefill-rdna3.cu` prefill now uses 24-wave blocks staging three 32-key tiles between two barriers (one block per WGP on a 48-WGP round; rest blocks 8/12/16/24 active waves), bit-identical to the prior kernel (two-tree KLD 0.000000 / 100.000 % at ub 192/256/320/448/1024 and decode ub 8/16/48); `tests/test-backend-ops/attention.cpp` gains prefill dispatch widths 192/320/448/576 (packed/derived, q8_0/iq4_nl).  Details/evidence: 261230.016 amendment above; `INVARIANTS.md` r704; `benchmarks/2026-12-30-pr695-attn-24w-gfx11.md`.
 
 **r687 amendment (contributor PR #683, @briansp2020).**  `fattn-prefill-rdna3.cu` raises `P3_MAXQ_DEC` from 8 to 48, so the RDNA3_0 head-128 GQA-16 split-key attention path serves short-read batches up to 48 tokens (`GGML_CUDA_DEC_ATTN_RDNA3=0` still disables it); `tests/test-backend-ops/attention.cpp` gains the 9/16/32/48 packed/derived and multi-stream cases.  Numeric rows `r687-dec-attn-rdna3-ub16`/`-ub48`; details and evidence: 261229.002 amendment above.
 
