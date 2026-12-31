@@ -2834,7 +2834,7 @@ without an adapter.
 
 **What it is.**  A cuBLAS handle's first GEMM allocates device memory that lives for the life of that CUDA context:
 rocBLAS's own device memory, hipBLASLt's internal buffers, and llama.cpp's `cublasSetWorkspace` buffer.  Measured with
-`wip/vram-headroom-audit/hipalloc-trace.so` on gfx1201 in issue #485's shape, per context: 32 (librocblas) + 25 + 8
+`archive/work/vram-headroom-audit/hipalloc-trace.so` on gfx1201 in issue #485's shape, per context: 32 (librocblas) + 25 + 8
 (libhipblaslt) + 32 (llama.cpp) = **97 MiB**, and a multimodal run has two contexts.  r496 bounds the two the delivery
 owns to 8 MiB each (49 MiB per context, 132 for the pair instead of 180-194), which is worth **48 MiB** measured on
 both validation boxes and scales with the device count.

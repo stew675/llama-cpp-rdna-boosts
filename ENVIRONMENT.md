@@ -1732,7 +1732,7 @@ share section numbers.
 
 A cuBLAS handle is created lazily, per CUDA **context** (not per process), by the first GEMM that reaches the
 library, and everything it pulls in stays for the life of that context.  Measured on gfx1201 with
-`wip/vram-headroom-audit/hipalloc-trace.so` in the shape of GitHub issue #485 (a vision model plus a text model, i.e.
+`archive/work/vram-headroom-audit/hipalloc-trace.so` in the shape of GitHub issue #485 (a vision model plus a text model, i.e.
 the mtmd clip context and the text context), per context:
 
 | what | before r496 | default since r496 | who owns it |

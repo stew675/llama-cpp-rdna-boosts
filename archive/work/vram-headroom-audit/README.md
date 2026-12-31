@@ -1,10 +1,14 @@
 # wip/vram-headroom-audit — *who* allocates the VRAM that the headroom has to keep free
 
-**Status: OPEN, investigation only (2026-12-09).**  Nothing here is in `patches/`, nothing is applied to the
-fork, no block is proposed, and no gate reads it.  It exists because the delivery's own census
-(`GGML_CUDA_SLAB_STATS`) reports *sizes* (`outside_max`, `outside_failed`, `free_min`) but never the
-**caller**, and because a growing share of the outside-the-slab demand is allocated *inside* the HIP
-libraries (rocBLAS, hipBLASLt), where no llama.cpp instrument can see it at all.
+**Status: CLOSED and ARCHIVED (r710, 2026-12-31).**  Originally opened 2026-12-09 as an investigation-only
+campaign.  Its two code findings shipped separately: **F2/F4 at r496** (bounding rocBLAS device memory and
+llama.cpp's per-context cuBLAS workspace) and **F1 at r710** (running the 512 MiB H2D link calibration before
+the priming sizing fills the slab arena; block `0012`).  The campaign record lives here; the consolidated
+summary is [`../../../VRAM-AUDIT.md`](../../../VRAM-AUDIT.md), and the closure table is in
+[`RESOLUTION.md`](RESOLUTION.md).  It exists because the delivery's own census (`GGML_CUDA_SLAB_STATS`) reports
+*sizes* (`outside_max`, `outside_failed`, `free_min`) but never the **caller**, and because a growing share of
+the outside-the-slab demand is allocated *inside* the HIP libraries (rocBLAS, hipBLASLt), where no llama.cpp
+instrument can see it at all.
 
 > **One line:** the ~1 GiB is not one mystery reservation.  It is (a) `--fit`'s `--fit-target`
 > **1024 MiB/device** margin when the model has no expert cache, and (b) the slab's
@@ -396,3 +400,32 @@ configuration with the instrument in §2 rather than assumed.
 
 Traces and logs live outside the repo (`~/.cache/rdna-boosts/allocaudit/`) because a `-lv 4` log is tens of
 MiB; `run-audit.sh` recreates them.
+
+## 9. Close-out (r710, 2026-12-31)
+
+**Disposition of the findings.**
+
+| finding | disposition |
+|---|---|
+| **F1** — 512 MiB H2D calibration probe outside the slab | **FIXED r710, block `0012`.** `ggml_backend_cuda_moe_cache_register()` now runs the cached probe while the slab exists and `moe_cache_pending()` is true — i.e. at table registration, before the priming sizing fills the arena free runs.  On the 35B-A3B Q8_0 `-ncmoe 40` arm the calibration line changes from `from cudaMalloc` to `from the slab arena`, the probe no longer appears as an outside `hipMalloc`, and the census `free_min` rises from 1036 MiB to 1312/1408 MiB; no arithmetic or text change (coherence `7e6229b260f6`, prefill-logit KLD 0.000000 / 100.000 %). |
+| **F2** — rocBLAS internal device memory | **SHIPPED r496** as `GGML_CUDA_ROCBLAS_DEVMEM_MIB` (default 8, exported as `ROCBLAS_DEVICE_MEMORY_SIZE`; user export wins) plus `GGML_CUDA_CUBLAS_WS_MIB` for llama's own workspace. |
+| **F3** — hipBLASLt internal 25 + 8 MiB | **ACCEPTED LIMITATION** — library-owned, one-shot, shape-gated, no size knob; bounded by the headroom default. |
+| **F4** — llama's 32 MiB-per-stream rocBLAS workspace raw `cudaMalloc` | **SHIPPED r496** (`GGML_CUDA_CUBLAS_WS_MIB` default 8, `=0` restores 32). |
+| **F5** — headroom default vs measured demand | **KEEP 1536/1664/1792 MiB default.** The sweep 1536→256 completed on the 1-card shape, but the default is sized for the recorded late transients (741 MiB second-context graph allocation, 400 MiB Meta all-reduce temp, draft/aux region), not for the 1-card staging probe. |
+| **F6** — slab-transient campaign's pool/FA-staging work | **HOLDS** (pool high-water 0.4-8 MiB; FA staging slab-served; wide band pops observed). |
+| **F7** — `--fit` margin vs slab headroom | **DOCUMENTED, no code change** — dense runs use `--fit-target` (1024 MiB base); host-expert runs add the arena estimate, so the two accounts are distinct. |
+
+**§5c per-session growth (llama-server, Flash-Next + MTP).** The request series remains grow-to-max-then-flat,
+not a per-session leak: the workspace pool's high-water and the FA staging arena grow once and stay flat; the
+host-side pinned allocations (`output_reserve`, gallocr per-graph reservation, per-checkpoint `state_stage`)
+replace rather than accumulate, so the bound is the largest request seen, not the number of sessions.
+
+**§5d QSA3 scratch at headroom 256 + 80k.** Re-tested on the **r709** default-VMM build: a 1-device Flash-Next
+GSQ-RCO-IQ3_S `-ncmoe 48 -c 204800 -b/-ub 4096 --spec-type draft-mtp` server request of 83 936 tokens
+**completes** with `SLAB_STATS` `free_min=124 MiB` and `wide[... aux_refused=0]`; the wide band is armed before
+the QSA3 workspace request and the VMM pool's failed growths fall back to the slab wide band rather than
+aborting (`ggml_cuda_pool_vmm::alloc`'s fail-soft path).  The earlier `pool_leg` hard abort was not re-tested
+on a legacy-pool build: `ggml_cuda_pool_leg::alloc` still has no OOM fail-soft, so on a non-VMM/pool-leg build
+a low headroom still relies on `GGML_CUDA_SLAB_HEADROOM_MIB >= 1024` or `GGML_CUDA_QSA3=0`.  The small
+first-prefill FA-staging refusal (`SLAB_WIDE_AUX ... req=16.0 MiB refused: slab=1 wide_armed=0`) remains a
+16 MiB transient before the band is armed and is not the failure driver.

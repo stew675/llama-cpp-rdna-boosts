@@ -59433,10 +59433,10 @@ index 000000000..6663ce743
 +};
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu b/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu
 new file mode 100644
-index 000000000..d53e6c35b
+index 000000000..d2b4c0d6b
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu
-@@ -0,0 +1,554 @@
+@@ -0,0 +1,562 @@
 +#include "common-context.cuh"
 +// MoE expert-cache callbacks + op-offload staging hooks (block 06/09) and the FA/H2D staging
 +// accounting.  Split out of ggml-cuda.cu (an upstream hub).
@@ -59888,6 +59888,14 @@ index 000000000..d53e6c35b
 +        const struct ggml_backend_moe_slice * slices, int n_slices) {
 +    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 +    ggml_cuda_set_device(cuda_ctx->device);   // issue #294: the scheduler leaves another split's device current
++    // wip/vram-headroom-audit F1: the 512 MiB H2D calibration probe is one-shot and asks the slab arena first,
++    // but the priming sizing has already filled the arena free runs by the time the scheduler first asks for
++    // the link during a prefill -- so it fell back to a raw cudaMalloc outside every census and every floor.
++    // Table registration runs after the slab exists and before that priming sizing; probe here while the arena
++    // is still empty, so the block is served from the slab and immediately returned.
++    if (ggml_cuda_slab_active(cuda_ctx->device) && moe_cache_pending(cuda_ctx->device)) {
++        (void) cuda_h2d_gbps(cuda_ctx->device);
++    }
 +    return moe_cache_register_host(weight, weight_cpy, cuda_ctx->device, slice_off, split_axis,
 +                                   slices, n_slices) >= 0;
 +}

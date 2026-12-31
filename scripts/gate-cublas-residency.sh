@@ -8,7 +8,7 @@
 #       25 MiB  inside libhipblaslt  (not controllable)
 #        8 MiB  inside libhipblaslt  (not controllable)
 #       32 MiB  llama.cpp's own `cublasSetWorkspace` buffer
-#     = 97 MiB per context, measured with `wip/vram-headroom-audit/hipalloc-trace.so` on gfx1201 (issue #485's
+#     = 97 MiB per context, measured with `archive/work/vram-headroom-audit/hipalloc-trace.so` on gfx1201 (issue #485's
 #     own reporter used the same instrument).  A multimodal run has TWO contexts (the mtmd clip context and the
 #     text context), so it paid ~194 MiB before r496; on a 16 GiB card carrying a 15 GiB model that is the
 #     difference between a prefill that fits and one that hits `hipErrorOutOfMemory`.  It **multiplies by the

@@ -1,4 +1,4 @@
-From 18d2da4321178789cd9a7639587614c1009461b3 Mon Sep 17 00:00:00 2001
+From fb3cbcb7bc9a262d1cfde15f00e1af18e450c32c Mon Sep 17 00:00:00 2001
 From: Stew Forster <ci@rdna-boosts.invalid>
 Date: Sun, 6 Dec 2026 22:37:43 -0600
 Subject: [PATCH 12/20] rdna-boosts: block 0012: the model/loader/graph/context
@@ -527,7 +527,7 @@ Nano UD-Q4_K_XL 2x R9700 -sm tensor q8_0 -ub 1024 vs LLAMA_NEMOCHONK_SPARSE_ATTN
  ggml/src/ggml-cuda/gdn-conv.cu                |  1463 +-
  ggml/src/ggml-cuda/gdn-conv.cuh               |    48 +
  ggml/src/ggml-cuda/ggml-cuda-arena.cu         |     9 +
- .../ggml-cuda/ggml-cuda-moe-cache-hooks.cu    |    57 +
+ .../ggml-cuda/ggml-cuda-moe-cache-hooks.cu    |    65 +
  .../ggml-cuda/ggml-cuda-moe-cache-hooks.cuh   |    11 +
  ggml/src/ggml-cuda/ggml-cuda-slab.cu          |   631 +-
  ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu      |   461 +
@@ -656,7 +656,7 @@ Nano UD-Q4_K_XL 2x R9700 -sm tensor q8_0 -ub 1024 vs LLAMA_NEMOCHONK_SPARSE_ATTN
  tests/test-sched-nosplit.cpp                  |   788 +
  tools/cli/cli.cpp                             |     6 +
  tools/completion/completion.cpp               |     8 +-
- 170 files changed, 50200 insertions(+), 2263 deletions(-)
+ 170 files changed, 50208 insertions(+), 2263 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/gdn-conv-body.inc
  create mode 100644 ggml/src/ggml-cuda/moe-host-pool-overflow-plan.h
  create mode 100644 ggml/src/ggml-cuda/moe-span-ring-plan.h
@@ -10615,7 +10615,7 @@ index 079dcff3a..f2cf67132 100644
          return 0;
      }
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu b/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu
-index ab91f6df3..d53e6c35b 100644
+index ab91f6df3..d2b4c0d6b 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu
 @@ -60,8 +60,18 @@ void ggml_backend_cuda_stage_release(ggml_backend_t backend, int slot) {
@@ -10725,7 +10725,7 @@ index ab91f6df3..d53e6c35b 100644
  float ggml_cuda_device_h2d_fill_gbps(int device, size_t piece) {
      if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
          return 0.0f;
-@@ -389,7 +427,25 @@ bool ggml_backend_cuda_moe_cache_in_place(ggml_backend_t backend, const ggml_ten
+@@ -389,10 +427,36 @@ bool ggml_backend_cuda_moe_cache_in_place(ggml_backend_t backend, const ggml_ten
  }
  
  // P7a (GGML_SCHED_MOE_IDENTITY_NOSPLIT): explicit no-split query -- no weight_cpy sentinel (see the iface comment).
@@ -10751,7 +10751,18 @@ index ab91f6df3..d53e6c35b 100644
          const struct ggml_backend_moe_slice * slices, int n_slices) {
      ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
      ggml_cuda_set_device(cuda_ctx->device);   // issue #294: the scheduler leaves another split's device current
-@@ -450,6 +506,7 @@ size_t ggml_backend_cuda_fattn_stage_bound(ggml_backend_t backend, int type_k, i
++    // wip/vram-headroom-audit F1: the 512 MiB H2D calibration probe is one-shot and asks the slab arena first,
++    // but the priming sizing has already filled the arena free runs by the time the scheduler first asks for
++    // the link during a prefill -- so it fell back to a raw cudaMalloc outside every census and every floor.
++    // Table registration runs after the slab exists and before that priming sizing; probe here while the arena
++    // is still empty, so the block is served from the slab and immediately returned.
++    if (ggml_cuda_slab_active(cuda_ctx->device) && moe_cache_pending(cuda_ctx->device)) {
++        (void) cuda_h2d_gbps(cuda_ctx->device);
++    }
+     return moe_cache_register_host(weight, weight_cpy, cuda_ctx->device, slice_off, split_axis,
+                                    slices, n_slices) >= 0;
+ }
+@@ -450,6 +514,7 @@ size_t ggml_backend_cuda_fattn_stage_bound(ggml_backend_t backend, int type_k, i
      if (ops->fattn_kv_pair_native_host(cc, (ggml_type) type_k, (ggml_type) type_v)) {
          return 0;   // nothing is ever converted, so the arena stays empty
      }
