@@ -1,0 +1,232 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Thu, 31 Dec 2026 02:31:26 +0000
+Subject: [PATCH] ggml-cuda: the 2-4 token verify folds up to 8 tokens on RDNA4
+
+With MTP drafting and two sequences writing, one pass verifies up to 2 x 4
+tokens, and the folds that stop at 4 tokens declined: the Q8_0 row concat
+with its GDN gate / beta epilogue and concat elision, the NemoChonk GDN tail
+and the router + top-k launch.  The kernels take the token as a column or a
+block index already; the guards and the launch switches now go to 8.
+
+NemoChonk Nano UD-Q4_K_XL, 2x R9700, -sm tensor, MTP n-max 3, 52K + 71K
+tokens, 600 greedy tokens each, off on on off: two sequences 29.0 27.7 27.7
+29.0 ms per step, same text; one sequence unchanged (18.8 ms).
+GGML_CUDA_VERIFY_FOLDS_WIDE=0: 4 tokens, as before.
+---
+ ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu | 10 ++++++---
+ ggml/src/ggml-cuda/mmvq.cu               | 28 +++++++++++++++---------
+ ggml/src/ggml-cuda/mmvq.cuh              |  3 +++
+ ggml/src/ggml-cuda/topk-moe.cu           | 15 ++++++++++---
+ ggml/src/ggml-cuda/unary.cu              |  2 +-
+ 5 files changed, 41 insertions(+), 17 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+index b24afa4d11..2bd11d198f 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+@@ -2631,9 +2631,13 @@ static int ggml_cuda_ffn_act_f32_try_fuse(ggml_backend_cuda_context * cuda_ctx,
+ static int ggml_cuda_nc_gdn_tail_try_fuse(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i) {
+     static const bool fuse = [] { const char * e = getenv("GGML_CUDA_NC_GDN_TAIL"); return e == nullptr || atoi(e) != 0; }();
+     const ggml_tensor * c = cgraph->nodes[i];
+-    // tokens: 1 at decode, 2..4 at MTP verify (nc_gdn_verify_ok)
++    // tokens: 1 at decode, 2..4 at MTP verify (nc_gdn_verify_ok), 5..8 when two sequences verify (ggml_cuda_verify_folds_wide)
++    const auto nt_ok = [&](const int64_t n) {
++        return nc_gdn_verify_ok(cuda_ctx, n) || (n > 4 && n <= MMVQ_MAX_BATCH_SIZE && nc_gdn_verify_ok(cuda_ctx, 4) &&
++                                                 ggml_cuda_verify_folds_wide(ggml_cuda_info().devices[cuda_ctx->device].cc));
++    };
+     if (!fuse || c->op != GGML_OP_CONT || !cuda_ctx->stream_context().concurrent_events.empty() ||
+-            c->type != GGML_TYPE_F32 || !nc_gdn_verify_ok(cuda_ctx, c->ne[1]) || c->ne[2] != 1 || c->ne[3] != 1 ||
++            c->type != GGML_TYPE_F32 || !nt_ok(c->ne[1]) || c->ne[2] != 1 || c->ne[3] != 1 ||
+             !ggml_is_contiguous(c) || ggml_cuda_rms_norm_vec() ||
+             !(GGML_CUDA_CC_IS_RDNA3(ggml_cuda_info().devices[cuda_ctx->device].cc) ||
+               GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[cuda_ctx->device].cc))) {
+@@ -6752,7 +6756,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+     if (node->op == GGML_OP_MUL_MAT && i + 1 < cgraph->n_nodes) {
+         ggml_cuda_topk_moe_match m;
+         if (const int n_topk = ggml_cuda_topk_moe_match_at(cgraph, i + 1, m)) {
+-            if (ggml_cuda_router_topk_moe_ok(*cuda_ctx, node, m.logits, m.bias, m.args) && ggml_nrows(m.logits) <= 4) {
++            if (ggml_cuda_router_topk_moe_ok(*cuda_ctx, node, m.logits, m.bias, m.args) && ggml_nrows(m.logits) <= TOPK_MOE_ROWS_PER_BLOCK) {
+                 ggml_cuda_op_router_topk_moe(*cuda_ctx, node, m.weights, m.ids, m.denom, m.scale, m.bias, m.args);
+                 return n_topk;
+             }
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 261fb87274..4d350255e4 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -1780,9 +1780,9 @@ static void mul_mat_vec_q_switch_fusion_ksplit(
+     }
+     if (fusion.gdn_gate_seg >= 0) {
+         // row concat with the GDN gate / beta epilogue: decode (alpha, beta and z), the verify band (alpha and beta) and the
+-        // RDNA4 verify row concat (wg | alpha | beta at 2..4 tokens)
+-        // Q8_0 at 2..4 columns: the RDNA4 verify row concat (never small_m there; long-K declined by its matcher)
+-        if constexpr (mmvq_gdn_epi_direct_type(type) && (type != GGML_TYPE_Q8_0 || c_ncols_dst == 1 || (c_ncols_dst <= 4 && !small_m && !long_k)) && !small_k && !halve_iters &&
++        // RDNA4 verify row concat (wg | alpha | beta at 2..8 tokens)
++        // Q8_0 at 2..8 columns: the RDNA4 verify row concat (never small_m there; long-K declined by its matcher)
++        if constexpr (mmvq_gdn_epi_direct_type(type) && (type != GGML_TYPE_Q8_0 || c_ncols_dst == 1 || (c_ncols_dst <= MMVQ_MAX_BATCH_SIZE && !small_m && !long_k)) && !small_k && !halve_iters &&
+                       c_ncols_dst <= MMVQ_MAX_BATCH_SIZE) {
+             GGML_ASSERT(!has_fusion && fusion.cat2_k < 0 && fusion.cat_dst[0] != nullptr);
+             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
+@@ -1828,9 +1828,9 @@ static void mul_mat_vec_q_switch_fusion_ksplit(
+     }
+ 
+     if (fusion.cat_dst[0] != nullptr) {
+-        // dense row concat at the verify width (RDNA3_0 Q8_0, RDNA4 Q6_K / Q8_0, 2..4 tokens; ggml_cuda_mul_mat_row_concat_try_fuse):
++        // dense row concat at the verify width (RDNA3_0 Q8_0, RDNA4 Q6_K / Q8_0, 2..4 tokens, RDNA4 Q8_0 2..8; ggml_cuda_mul_mat_row_concat_try_fuse):
+         // every segment has the launch's launch configuration, each row its own unchanged dot product
+-        if constexpr ((type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q6_K) && c_ncols_dst >= 2 && c_ncols_dst <= 4 && !small_k && !halve_iters) {
++        if constexpr (((type == GGML_TYPE_Q8_0 && c_ncols_dst <= (long_k || small_m ? 4 : MMVQ_MAX_BATCH_SIZE)) || (type == GGML_TYPE_Q6_K && c_ncols_dst <= 4)) && c_ncols_dst >= 2 && !small_k && !halve_iters) {
+             GGML_ASSERT(!has_fusion && fusion.cat2_k < 0);
+             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
+             ggml_cuda_kernel_launch(mul_mat_vec_q_ksplit<type, c_ncols_dst, false, false, false, rows_per_block, long_k, small_m, true, false, q4_0_vdr4>, launch_params,
+@@ -2913,7 +2913,7 @@ void ggml_cuda_mul_mat_vec_q(
+         GGML_ASSERT( !ids || dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc));
+         GGML_ASSERT(  ids || dst->ne[1] == 1 || (fusion->gdn_gate_seg >= 0 && dst->ne[1] <= MMVQ_MAX_BATCH_SIZE) ||
+                   // dense row concat at the verify width (ggml_cuda_mul_mat_row_concat_try_fuse)
+-                  (fusion->cat_x[0] != nullptr && fusion->gdn_gate_seg < 0 && dst->ne[1] <= 4));
++                  (fusion->cat_x[0] != nullptr && fusion->gdn_gate_seg < 0 && dst->ne[1] <= (src0->type == GGML_TYPE_Q8_0 ? MMVQ_MAX_BATCH_SIZE : 4)));
+         // Scale fusion is only allowed for NVFP4 currently as the cost of checking this at run-time in the prologue is
+         // non-negligible for some models such as gpt-oss-20b. The per-token MoE scale is a second exception.
+         GGML_ASSERT((fusion->x_scale == nullptr && fusion->gate_scale == nullptr) || src0->type == GGML_TYPE_NVFP4 || fusion->x_scale_channel_dst);
+@@ -4252,7 +4252,10 @@ int ggml_cuda_mul_mat_row_concat_try_fuse(ggml_backend_cuda_context & ctx, const
+     // Q8_0 too (NemoChonk GDN q / k / v and wg / alpha / beta; RDNA3_0 Q8_0 verify row concat): GGML_CUDA_MMVQ_ROW_CONCAT_VERIFY_Q8=0:
+     // Q6_K only on RDNA4, and no verify row concat on RDNA3_0.
+     static const bool on_verify_q8 = [] { const char * e = getenv("GGML_CUDA_MMVQ_ROW_CONCAT_VERIFY_Q8"); return e == nullptr || atoi(e) != 0; }();
+-    const bool verify_rdna4 = T > 1 && T <= 4 && on_verify && table_id == MMVQ_PARAMETERS_RDNA4 &&
++    // 5..8 tokens (two sequences' verify batches in one pass): Q8_0 at short K only, see ggml_cuda_verify_folds_wide
++    const bool wide_ok = T <= MMVQ_MAX_BATCH_SIZE && node->src[0]->type == GGML_TYPE_Q8_0 && node->src[0]->ne[0] < 4096 &&
++        ggml_cuda_verify_folds_wide(cc_cat);
++    const bool verify_rdna4 = T > 1 && (T <= 4 || wide_ok) && on_verify && table_id == MMVQ_PARAMETERS_RDNA4 &&
+         (node->src[0]->type == GGML_TYPE_Q6_K || (on_verify_q8 && node->src[0]->type == GGML_TYPE_Q8_0));
+     // RDNA3_0/RDNA3_5: Q8_0 only, every matmul of the group the same type, K, row stride and output shape (one column
+     // stride for the launch)
+@@ -4354,7 +4357,7 @@ int ggml_cuda_mul_mat_row_concat_try_fuse(ggml_backend_cuda_context & ctx, const
+         total += mm[k]->ne[0];
+     }
+     if (verify_rdna4) {
+-        // the launcher picks 1, 2 or GGML_MMVQ_RDNA4_WEIGHT_RPB (4) rows per block for Q6_K and Q8_0 at 2..4 columns
++        // the launcher picks 1, 2 or GGML_MMVQ_RDNA4_WEIGHT_RPB (4) rows per block for Q6_K and Q8_0 at 2..8 columns
+         constexpr int rpb = 4;
+         bool all_small = true;
+         for (int k = 0; k < n_mm; ++k) {
+@@ -4440,7 +4443,7 @@ int ggml_cuda_mul_mat_row_concat_try_fuse(ggml_backend_cuda_context & ctx, const
+     for (int k = 0; k < n_mm; ++k) {
+         same_type = same_type && mm[k]->src[0]->type == type;
+     }
+-    // RDNA4 verify width (2..4 tokens, Q8_0, short K: the kernels the launch switch instantiates): the direct-form epilogue and
++    // RDNA4 verify width (2..8 tokens, Q8_0, short K: the kernels the launch switch instantiates): the direct-form epilogue and
+     // the concat elision below also run at T > 1.  GGML_CUDA_MMVQ_ROW_CONCAT_VERIFY_FOLDS=0: one token only, as before.
+     static const bool verify_folds_on = [] { const char * e = getenv("GGML_CUDA_MMVQ_ROW_CONCAT_VERIFY_FOLDS"); return e == nullptr || atoi(e) != 0; }();
+     const bool verify_folds = T > 1 && verify_rdna4 && verify_folds_on && type == GGML_TYPE_Q8_0 && !long_k;
+@@ -4490,7 +4493,7 @@ int ggml_cuda_mul_mat_row_concat_try_fuse(ggml_backend_cuda_context & ctx, const
+             fprintf(stderr, " tokens %d\n", (int) T);
+         }
+     }
+-    // Concat elision (one token, and 2..4 tokens with verify_folds; GGML_CUDA_MMVQ_ROW_CONCAT_CAT=0: off): a same-type group of three followed directly by
++    // Concat elision (one token, and 2..8 tokens with verify_folds; GGML_CUDA_MMVQ_ROW_CONCAT_CAT=0: off): a same-type group of three followed directly by
+     // CONCAT(mm0, mm1, dim 0) and CONCAT(that, mm2, dim 0), with nothing else reading the matmuls or the first concat
+     // (NemoChonk's GDN q | k | v), writes its rows straight into the second concat's buffer at their offsets; the two
+     // concats do not run.  Only the nodes of the group and views / no-ops lie between the launch and the second concat, so
+@@ -4970,6 +4973,11 @@ int ggml_cuda_shexp_down_gate_try_fuse(ggml_backend_cuda_context & ctx, const gg
+ }
+ 
+ 
++bool ggml_cuda_verify_folds_wide(const int cc) {
++    static const bool on = [] { const char * e = getenv("GGML_CUDA_VERIFY_FOLDS_WIDE"); return e == nullptr || atoi(e) != 0; }();
++    return on && GGML_CUDA_CC_IS_RDNA4(cc);
++}
++
+ // moved out of ggml-cuda.cu (Phase-2 self-contained extraction)
+ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, const bool verify_band, const bool scale_arm) {
+     // the weight scale is a matmul operand now, and the MUL / gate / GLU / bias arms do not apply it (#405); the
+diff --git a/ggml/src/ggml-cuda/mmvq.cuh b/ggml/src/ggml-cuda/mmvq.cuh
+index 55d14b9dc3..29397dec17 100644
+--- a/ggml/src/ggml-cuda/mmvq.cuh
++++ b/ggml/src/ggml-cuda/mmvq.cuh
+@@ -112,6 +112,9 @@ void ggml_cuda_mul_mat_id_weighted_rdna3_5(
+ 
+ // scale_arm: the caller's only fusion is the weight-scale fold (fusion.x_scale), which the MMVQ epilogue applies itself
+ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, const bool verify_band = false, const bool scale_arm = false);
++// The verify-width folds that stop at 4 tokens (Q8_0 row concat, NemoChonk GDN tail, router + top-k) at 5..8 tokens too: a pass
++// that verifies the drafts of two sequences.  RDNA4 only.  GGML_CUDA_VERIFY_FOLDS_WIDE=0: 4 tokens, as before.
++bool ggml_cuda_verify_folds_wide(int cc);
+ // a MUL_MAT_ID whose src1 the MoE MMVQ path quantizes through the Q8_1 cache (src1->ne[1] = the expert count)
+ bool ggml_cuda_glu_q8_1_mmid_ok(const ggml_tensor * mm);
+ 
+diff --git a/ggml/src/ggml-cuda/topk-moe.cu b/ggml/src/ggml-cuda/topk-moe.cu
+index 2a585cb383..7784e70bc7 100644
+--- a/ggml/src/ggml-cuda/topk-moe.cu
++++ b/ggml/src/ggml-cuda/topk-moe.cu
+@@ -5,6 +5,7 @@
+ #include "ggml.h"
+ #include "topk-moe.cuh"
+ #include "mmvf.cuh"
++#include "mmvq.cuh"
+ #include "mmb.cuh"
+ #include "common-rdna-host.cuh"
+ 
+@@ -265,7 +266,7 @@ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
+     return true;
+ }
+ 
+-// Router MUL_MAT (1..4 token columns) + topk-moe in one launch (see topk_moe_cuda's router mode): only where the unfused
++// Router MUL_MAT (1..4 token columns, RDNA4 1..8) + topk-moe in one launch (see topk_moe_cuda's router mode): only where the unfused
+ // router is mul_mat_vec_f with a 256-thread block, so every logit keeps its bits, and the topk has no bias and no delayed
+ // softmax.  F32 weights with 64/128/256 experts and 1 token on every 32-wide arch, and 2..4 token columns on RDNA3 too;
+ // BF16 weights, 512 experts and the 1..4-token verify columns (MTP) on RDNA4 and RDNA3 (RDNA3_5 + RDNA3_0).
+@@ -290,7 +291,7 @@ bool ggml_cuda_router_topk_moe_ok(const ggml_backend_cuda_context & ctx, const g
+             (y->type != GGML_TYPE_F32 && !(y->type == GGML_TYPE_BF16 && (x->type == GGML_TYPE_F32 || x->type == GGML_TYPE_BF16))) ||
+             router->type != GGML_TYPE_F32 ||
+             !ggml_is_contiguous(x) || !ggml_is_matrix(x) || x->ne[0] % 2 != 0 || !ggml_is_contiguous(y) ||
+-            !ggml_is_contiguous(router) || y->ne[1] < 1 || y->ne[1] > 4 || y->ne[2] != 1 || y->ne[3] != 1 ||
++            !ggml_is_contiguous(router) || y->ne[1] < 1 || y->ne[1] > TOPK_MOE_ROWS_PER_BLOCK || y->ne[2] != 1 || y->ne[3] != 1 ||
+             (x->ne[1] != 64 && x->ne[1] != 128 && x->ne[1] != 256 && x->ne[1] != 512)) {
+         return false;
+     }
+@@ -301,6 +302,10 @@ bool ggml_cuda_router_topk_moe_ok(const ggml_backend_cuda_context & ctx, const g
+             !ggml_cuda_should_use_mmvf(x, y->type, dev.cc, dev.warp_size, 1, /*mul_mat_id =*/ false)) {
+         return false;
+     }
++    // 5..8 columns: two sequences' verify batches in one pass
++    if (y->ne[1] > 4 && !ggml_cuda_verify_folds_wide(dev.cc)) {
++        return false;
++    }
+     // the BF16 router and 1..4 token columns: RDNA4 and RDNA3 (512 experts; the RDNA4-only BF16 cluster
+     // was the old gate; the RDNA3 512-expert verify fold is exact, and the BF16 router arm uses the same
+     // generic mmvf dot/reduce helpers)
+@@ -350,7 +355,7 @@ void ggml_cuda_router_topk_moe_prepare(ggml_backend_cuda_context &     ctx,
+     const int n_experts = x->ne[1];
+     const int n_tokens  = router->ne[1];   // token columns: logits [n_experts, n_tokens], one selection row each
+     GGML_ASSERT(ids->nb[1] / ggml_type_size(ids->type) == (size_t) n_experts);
+-    GGML_ASSERT(n_tokens >= 1 && n_tokens <= 4 && ggml_nrows(router) == n_tokens);
++    GGML_ASSERT(n_tokens >= 1 && n_tokens <= TOPK_MOE_ROWS_PER_BLOCK && ggml_nrows(router) == n_tokens);
+     L.n_expert_used = weights->ne[1];
+     L.scale_val = scale ? ggml_get_op_params_f32(scale, 0) : 1.0f;
+     L.clamp_val = -INFINITY;
+@@ -409,6 +414,10 @@ void ggml_cuda_router_topk_moe_launch(ggml_backend_cuda_context & ctx, const ggm
+             case 2: launch_t(ne_c, x_c, std::integral_constant<int, 2>{}, y_c); break;
+             case 3: launch_t(ne_c, x_c, std::integral_constant<int, 3>{}, y_c); break;
+             case 4: launch_t(ne_c, x_c, std::integral_constant<int, 4>{}, y_c); break;
++            case 5: launch_t(ne_c, x_c, std::integral_constant<int, 5>{}, y_c); break;
++            case 6: launch_t(ne_c, x_c, std::integral_constant<int, 6>{}, y_c); break;
++            case 7: launch_t(ne_c, x_c, std::integral_constant<int, 7>{}, y_c); break;
++            case 8: launch_t(ne_c, x_c, std::integral_constant<int, 8>{}, y_c); break;
+             default: GGML_ABORT("fatal error");
+         }
+     };
+diff --git a/ggml/src/ggml-cuda/unary.cu b/ggml/src/ggml-cuda/unary.cu
+index 7967fb23d0..3498ffe254 100644
+--- a/ggml/src/ggml-cuda/unary.cu
++++ b/ggml/src/ggml-cuda/unary.cu
+@@ -1610,7 +1610,7 @@ void ggml_cuda_nc_gdn_tail_q8_1(ggml_backend_cuda_context & ctx, const ggml_tens
+     const int nblk_data = (int) (row_len / QK8_1);
+     const int npad = (int) (GGML_PAD(row_len, MATRIX_ROW_PADDING) / QK8_1) - nblk_data;
+     GGML_ASSERT(row_len == (int64_t) ncols*nh && ncols % QK8_1 == 0 && ncols <= 256 && npad <= nh*((256 - ncols) / 32) &&
+-                mm->src[1]->ne[1] == nt && nt >= 1 && nt <= 4);
++                mm->src[1]->ne[1] == nt && nt >= 1 && nt <= 8);
+     static std::atomic<long long> n_launch{0}, n_launch_v{0};
+     static const bool log = getenv("GGML_CUDA_GDN_EPI_LOG") != nullptr;
+     if (log && (nt > 1 ? n_launch_v : n_launch).fetch_add(1) == 0) {
+-- 
+2.53.0
+
