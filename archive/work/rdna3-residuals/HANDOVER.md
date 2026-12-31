@@ -1,3 +1,8 @@
+> **CLOSED/ARCHIVED 2026-12-31** -- the campaign closed after session 2 (R1 shape-scoped gfx1151 route
+> candidate and R2 MoE reach/co-launch residuals; see [`RESOLUTION.md`](RESOLUTION.md)).  The session-1 handover
+> below is preserved as historical context; active work is complete and remaining items are maintainer decisions
+> listed in RESOLUTION.md.
+
 # rdna3-residuals — session handover (updated 2026-12-30, after session 1)
 
 State at this checkpoint (release `v20-96585a55b-r707`, tree

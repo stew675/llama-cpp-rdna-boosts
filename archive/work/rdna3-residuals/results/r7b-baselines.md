@@ -1,6 +1,6 @@
 # R7b — baseline/census harness + fresh halo baselines — CLOSED 2026-12-30
 
-**Harness:** `wip/rdna3-residuals/harness/baseline-census.sh` (+ `README.md` usage/packs).  Campaign-side
+**Harness:** `archive/work/rdna3-residuals/harness/baseline-census.sh` (+ `README.md` usage/packs).  Campaign-side
 only — not in `scripts/`, not in `patches/`, not applied by any release.  For one model pack on the box it
 runs on it records: box/arch/served-device count, build id, release/tree, model path/size; prompt
 (`prompts/prose-rdna-boosts.txt`) bytes/sha256 and the pins (`HIP_VISIBLE_DEVICES`,

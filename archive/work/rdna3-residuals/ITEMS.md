@@ -7,8 +7,8 @@ oracle and result in this directory as the work proceeds; at close, archive the 
 
 | id | item | source | kind |
 |---|---|---|---|
-| `R1` | gfx1151 dense-Q4_K hipBLASLt route: shape-scoped predicate | I7 | tuning / decision |
-| `R2` | MoE reach + co-launch residuals (NemoChonk graph order, gfx1100 MTP draft, gfx1151 packing, concat/HC gaps) | I4/I6/I9 | reach / tuning |
+| `R1` | gfx1151 dense-Q4_K hipBLASLt route: shape-scoped predicate | I7 | tuning / decision — **candidate validated 2026-12-31 (`results/r1-kquant-cublas-gfx1151-shape.md`, `patches/2026-12-31-r1-kquant-cublas-gfx1151-shape.diff`), not folded** |
+| `R2` | MoE reach + co-launch residuals (NemoChonk graph order, gfx1100 MTP draft, gfx1151 packing, concat/HC gaps) | I4/I6/I9 | reach / tuning — **CLOSED 2026-12-31 (`results/r2-moe-reach-residuals.md`); R2a/R2c/R2d/R2e closed with census; R2b candidate validated (not folded)** |
 | `R3` | Q4KW gfx11 breadth + `MMQ_FEW` gfx1151 loader gap | I8 | port / tuning — **`R3b` CLOSED (unreachable), `R3d` CLOSED (docs) 2026-12-30; `R3a`/`R3c` scoped + deferred — `results/r3-q4kw-gfx11-breadth.md`** |
 | `R4` | routed `IQ1_M` coverage + gfx1151 routed Q4_K big-tile tuning | I3 | port / tuning — **`R4a` CLOSED 2026-12-30 (not ported, `results/r4a-iq1m-reach.md`); `R4b` candidate validated 2026-12-30 (not folded, `results/r4b-routed-q4k-gfx1151-tuning.md`)** |
 | `R5` | GDN BF16 activation / gfx11 hi-lo chunked kernel (opt-in path) | I7 | port / parked — **CLOSED parked 2026-12-30 (`results/r5-gdn-bf16-parked.md`, no port)** |
@@ -19,6 +19,15 @@ oracle and result in this directory as the work proceeds; at close, archive the 
 ---
 
 ## R1 — gfx1151 dense-Q4_K hipBLASLt route (shape-scoped)
+
+**Result 2026-12-31 (`results/r1-kquant-cublas-gfx1151-shape.md`):** candidate validated on gfx1151, NOT folded.
+Predicate: RDNA3_5 only, dense `Q4_K`/`Q6_K`, `n_experts == 0`, `ne11 >= 1536`, and **`K % 1024 == 512`** (the
+`512 mod 1024` residue selects Glimmer `K=6656/19968` and Flash-Next `K=2560` wins and excludes Glimmer
+`K=4096`, Qwen4 `K=2048/4096` and Flash-Next `K=6144` losses).  Halo candidate vs off: Glimmer pp2048/4096
+**+15.4 % / +14.4 %** (544/525 vs 471/459 t/s), Flash-Next **+0.6 % / +1.1 %** (927.5 vs 917.1 pp4096),
+Qwen4 neutral; family-switch KLD **0.000453 / 99.055 %** PASS with control 0.000000/100.000; text identical
+on all three packs; width probe PASS maxdiff 0; `MUL_MAT` 4132/4132; gfx1100 route unchanged (RDNA3_5-only).
+Patch `patches/2026-12-31-r1-kquant-cublas-gfx1151-shape.diff` sha256 `01c0e8f2…`; no new env/option/define.
 
 **Residue from I7 (E2).**  Widening the r483 RDNA4 dense k-quant hipBLASLt route predicate to RDNA3 was
 refuted as a blanket port: at `-ub 2048`, gfx1100 Glimmer pp2048/4096 **-7.4 % / -7.0 %** and Qwen4 **-1.4 %**;
@@ -36,7 +45,19 @@ that reaches the route (`--ub 2048`) with a same-kernel control, width probe `RS
 same-seed text, prefill A/B 1 and 2+ devices.  If no stable predicate exists, record the refutation with the
 shape table and close.
 
-## R2 — MoE reach + co-launch residuals
+## R2 — MoE reach + co-launch residuals — CLOSED 2026-12-31
+
+**Result 2026-12-31 (`results/r2-moe-reach-residuals.md`):** R2a NemoChonk graph-order co-launch still
+unreached on both packs (router topk-moe folded, zero `SHEXP_DOWN` events; graph reorder needed, no code);
+R2b gfx1100 MTP draft Q8_0 shexp down T=1 declines `small_m=1` on clean r707, a 2-line `mmvq.cu` candidate
+(`patches/2026-12-31-r2b-shexp-q8-small-m-co-launch.diff`, sha256 `e7176406…`) makes it co-launch with
+`GGML_CUDA_ROUTER_TOPK_SHEXP_CHECK=1` 0 mismatches and identical greedy text `7a8734a9f1a6`, but no measurable
+timing win -> validated candidate, not folded; R2c gfx1151 co-launch never arms on the available configs
+(zero `SHEXP_DOWN` events on Flash-Next halo plain/MTP), so the Q8_0 `nwarps=2` packing remains conditional
+and is closed unreached; R2d cat2 reached on Flash-Next halo (`row_concat_cat2: iq4_xs + q6_K tokens 1`),
+qkvz Q6_K **now reached on Flash-Next fingon** (`qkvz_reorder: attn_qkv rows 10240 attn_gate rows 6144 tokens
+2/4`), `glu_q8_1_mark: mmid` and MXFP4 BF16 HC write fold still unreached/root-caused, F32-mix HC write+read
+fires (`82 fused writes, 82 with the read` halo NemoChonk GSQ); R2e closed/not justified per parent §5.
 
 **Residue from I4/I6/I9.**  The RDNA3/RDNA3_5 MoE plumbing and exact fusions are shipped, but these reach gaps
 remain as recorded:

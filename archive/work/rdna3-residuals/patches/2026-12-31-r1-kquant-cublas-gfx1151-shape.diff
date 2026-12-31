@@ -1,0 +1,156 @@
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+index b24afa4d1..dc7beeb55 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+@@ -5859,7 +5859,7 @@ static int ggml_cuda_gate_up_pair_try_fuse(ggml_backend_cuda_context * cuda_ctx,
+                                       src0->type == GGML_TYPE_Q6_K;
+             if (op == GGML_OP_MUL_MAT_ID && ids != nullptr && !scaled_pair && !disable_moe_mmq &&
+                     (GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA3_5(cc) || GGML_CUDA_CC_IS_RDNA3_0(cc)) && moe_mmq_type &&
+-                    ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[2], /*n_experts=*/src0->ne[2])) {
++                    ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[2], /*n_experts=*/src0->ne[2], src0->ne[0], src0->ne[1])) {
+                 ggml_cuda_mm_fusion_args_host fusion_data{};
+                 fusion_data.gate      = gate->src[0];
+                 fusion_data.glu_op    = ggml_get_glu_op(glu);
+diff --git a/ggml/src/ggml-cuda/mm.cu b/ggml/src/ggml-cuda/mm.cu
+index d55b95846..74948ca9b 100644
+--- a/ggml/src/ggml-cuda/mm.cu
++++ b/ggml/src/ggml-cuda/mm.cu
+@@ -649,9 +649,10 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
+         // BF16 keeps the F32 exponent range.  Gated on the ROUTE's own predicate so the kill switch and the
+         // ROCBLAS_USE_HIPBLASLT=0 control restore the pre-r483 arithmetic here as well (mmq.cuh).
+         if (ggml_cuda_info().devices[ctx.device].prefer_fp32_acc ||
+-                (GGML_CUDA_CC_IS_RDNA4(cc) && fast_bf16_hardware_available(cc) &&
++                ((GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA3_5(cc)) && fast_bf16_hardware_available(cc) &&
+                  (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q6_K) &&
+-                 ggml_is_contiguously_allocated(src0) && ggml_cuda_rdna4_kquant_cublas())) {
++                 ggml_is_contiguously_allocated(src0) && ggml_cuda_rdna4_kquant_cublas() &&
++                 (GGML_CUDA_CC_IS_RDNA4(cc) || ggml_cuda_rdna3_5_kquant_cublas_shape(src0->ne[0], src1->ne[1])))) {
+             compute_type = GGML_TYPE_BF16;
+         }
+         // FP8 weights without the native FP8 GEMM (all of HIP): the per-tensor weight scale is applied after this
+@@ -917,7 +918,7 @@ bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_tensor *
+     if (!is_id && ggml_cuda_should_use_mmq_few(x_up, y, nullptr, up, cc)) {
+         return false;
+     }
+-    if (use_mmvq || !ggml_cuda_should_use_mmq(x_up->type, cc, ncols, /*n_experts =*/ is_id ? x_up->ne[2] : 0)) {
++    if (use_mmvq || !ggml_cuda_should_use_mmq(x_up->type, cc, ncols, /*n_experts =*/ is_id ? x_up->ne[2] : 0, x_up->ne[0], x_up->ne[1])) {
+         return false;
+     }
+ 
+@@ -959,7 +960,7 @@ bool ggml_cuda_mul_mat_takes_mmq(ggml_backend_cuda_context & ctx, const ggml_ten
+     if (!use_mmvq && !dense_band_off && (GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA3_5(cc)) && ggml_is_quantized(src0->type) && ne11 <= MMVQ_MOE_MAX_BATCH_SIZE && src0->ne[1] % 128 != 0) {
+         use_mmvq = true;
+     }
+-    return !use_mmvq && ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0);
++    return !use_mmvq && ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0, src0->ne[0], src0->ne[1]);
+ }
+ 
+ // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue or cuBLASLt fp8 fold),
+@@ -1334,7 +1335,7 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+         ggml_cuda_mul_mat_q_few(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr);
+         return scale_fold;
+     }
+-    if (ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0)) {
++    if (ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0, src0->ne[0], src0->ne[1])) {
+         MMB_T(ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr), 5);
+         return scale_fold;
+     }
+@@ -1402,7 +1403,7 @@ bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
+         return false;
+     }
+ 
+-    if (ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[2], /*n_experts=*/src0->ne[2])) {
++    if (ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[2], /*n_experts=*/src0->ne[2], src0->ne[0], src0->ne[1])) {
+         return false;
+     }
+ 
+@@ -1661,7 +1662,7 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+             return false;
+         }
+ 
+-        if (ggml_cuda_should_use_mmq(src0->type, cc, ne12, /*n_experts=*/ne02)) {
++        if (ggml_cuda_should_use_mmq(src0->type, cc, ne12, /*n_experts=*/ne02, src0->ne[0], src0->ne[1])) {
+             ggml_cuda_mul_mat_q(ctx, src0, src1, ids, dst, scale_fold ? &fusion : nullptr);
+             return scale_fold;
+         }
+diff --git a/ggml/src/ggml-cuda/mm.cuh b/ggml/src/ggml-cuda/mm.cuh
+index 843564555..71887baa5 100644
+--- a/ggml/src/ggml-cuda/mm.cuh
++++ b/ggml/src/ggml-cuda/mm.cuh
+@@ -187,7 +187,8 @@ void ggml_cuda_mul_mat_q_pair(
+         const ggml_tensor * src0_0 = nullptr, const ggml_tensor * src0_1 = nullptr,
+         const ggml_tensor * ids_o = nullptr);
+ 
+-bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts);
++bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts, int64_t ne0 = 0, int64_t ne1 = 0);
++bool ggml_cuda_rdna3_5_kquant_cublas_shape(int64_t ne0, int64_t ne11);
+ 
+ // The RDNA4 dense K-quant large-batch route's switch (PR #476): OFF when `ROCBLAS_USE_HIPBLASLT=0` (the
+ // determinism control, and rocBLAS Tensile is not a win here) or `GGML_CUDA_RDNA4_CUBLAS_KQUANT=0` (the kill
+diff --git a/ggml/src/ggml-cuda/mmb.cu b/ggml/src/ggml-cuda/mmb.cu
+index a139e9d83..68fe6c0e8 100644
+--- a/ggml/src/ggml-cuda/mmb.cu
++++ b/ggml/src/ggml-cuda/mmb.cu
+@@ -2518,7 +2518,7 @@ static bool mmb_kquant_i8_supported_mm(const ggml_tensor * src0, const ggml_tens
+     // default-on floor).  Stay exact: decline wherever ggml_cuda_should_use_mmq() says the stock
+     // route is not MMQ.  On RDNA4 this arm is declined above (measured slower than stock MMQ at
+     // T=128/256/512/2048 for all three types, issue #675).
+-    if (!ggml_cuda_should_use_mmq(t, cc, T, 0)) return false;
++    if (!ggml_cuda_should_use_mmq(t, cc, T, 0, K, M)) return false;
+     return true;
+ #else
+     GGML_UNUSED(src0); GGML_UNUSED(src1); GGML_UNUSED(dst); GGML_UNUSED(device); GGML_UNUSED(capturing);
+diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
+index 5db8875f8..7284e7c20 100644
+--- a/ggml/src/ggml-cuda/mmq.cu
++++ b/ggml/src/ggml-cuda/mmq.cu
+@@ -987,7 +987,11 @@ bool ggml_cuda_rdna4_kquant_cublas() {
+     return on;
+ }
+ 
+-bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts) {
++bool ggml_cuda_rdna3_5_kquant_cublas_shape(int64_t ne0, int64_t ne11) {
++    return ne11 >= 1536 && ne0 > 0 && (ne0 % 1024) == 512;
++}
++
++bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts, int64_t ne0, int64_t ne1) {
+ #ifdef GGML_CUDA_FORCE_CUBLAS
+     return false;
+ #endif // GGML_CUDA_FORCE_CUBLAS
+@@ -1109,6 +1113,16 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
+     }
+ 
+     if (amd_wmma_available(cc)) {
++        // R1 candidate: gfx1151 dense Q4_K/Q6_K large-batch route to dequant + BF16 hipBLASLt.
++        // Scoped to RDNA3_5 and to K = 512 (mod 1024): the blanket RDNA3 arm lost on gfx1100,
++        // and on gfx1151 it is a win only for that K residue (Glimmer K=6656/19968, Flash-Next
++        // K=2560) while Qwen4 K=2048/4096 and Glimmer K=4096 lose.  Same predicate gates the
++        // BF16 compute type in mm.cu.
++        if (GGML_CUDA_CC_IS_RDNA3_5(cc) && n_experts == 0 && ggml_cuda_rdna4_kquant_cublas() &&
++                (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K) &&
++                ggml_cuda_rdna3_5_kquant_cublas_shape(ne0, ne11)) {
++            return false;
++        }
+         if (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc)) {
+             // High expert counts are almost always better on MMQ due to
+             //     the synchronization overhead in the cuBLAS/hipBLAS path:
+@@ -1267,8 +1281,8 @@ int ggml_cuda_mul_mat_q_pair_try_fuse(ggml_backend_cuda_context & ctx, const ggm
+         // that arm and fall through to plain MMQ (the RDNA W=9..16 WMMA window, issue #592)
+         (has_ids || (!ggml_cuda_should_use_mmq_few(src0, node->src[1], nullptr, node, cc) &&
+                      !ggml_cuda_should_use_mmq_few(src0_next, next->src[1], nullptr, next, cc))) &&
+-        ggml_cuda_should_use_mmq(src0->type, cc, mmq_cols, n_experts) &&
+-        ggml_cuda_should_use_mmq(src0_next->type, cc, mmq_cols, n_experts) &&
++        ggml_cuda_should_use_mmq(src0->type, cc, mmq_cols, n_experts, src0->ne[0], src0->ne[1]) &&
++        ggml_cuda_should_use_mmq(src0_next->type, cc, mmq_cols, n_experts, src0_next->ne[0], src0_next->ne[1]) &&
+         mmq_get_q8_1_ds_layout(src0->type, cc) == mmq_get_q8_1_ds_layout(src0_next->type, cc);
+     const int64_t ncols_dst = has_ids ? node->ne[2] : node->ne[1];
+     static const bool dense_band_off = getenv("GGML_CUDA_DISABLE_MMVQ_DENSE_BAND") != nullptr;
+@@ -1381,7 +1395,7 @@ int ggml_cuda_mul_mat_q_swiglu_try_fuse(ggml_backend_cuda_context & ctx, const g
+         ggml_are_same_shape(gate, up) && ggml_are_same_shape(gate, node) && gate->nb[0] == sizeof(float) && up->nb[0] == sizeof(float) &&
+         gate->ne[3] == 1 && (has_ids ? gate->ne[1] == ids->ne[0] && gate->ne[2] == ids->ne[1] : gate->ne[2] == 1);
+     const bool use_mmq = shape_ok && !bad_padding_clear && GGML_CUDA_CC_IS_RDNA3_5(cc) &&
+-        ggml_cuda_should_use_mmq(weights->type, cc, mmq_cols, n_experts);
++        ggml_cuda_should_use_mmq(weights->type, cc, mmq_cols, n_experts, weights->ne[0], weights->ne[1]);
+ 
+     if (use_mmq && ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_GLU, next->op }, { i + 1 })) {
+         if (!has_ids) {

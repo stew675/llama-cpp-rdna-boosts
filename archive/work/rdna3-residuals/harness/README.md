@@ -14,7 +14,7 @@
 Usage (per pack, per box):
 
 ```bash
-wip/rdna3-residuals/harness/baseline-census.sh \
+archive/work/rdna3-residuals/harness/baseline-census.sh \
   --name "Qwen4 GSQ-RCO-IQ3_S" \
   --model "$HOME/.cache/rdna-boosts/scratch/qwen4-gsq-rco-iq3-s/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf" \
   --extra "" --out results/r7b-baselines-<box>.txt

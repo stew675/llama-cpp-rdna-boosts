@@ -1,6 +1,6 @@
-# wip/rdna3-residuals — residual cleanup after the rdna4-to-rdna3 campaign (OPEN)
+# archive/work/rdna3-residuals — residual cleanup after the rdna4-to-rdna3 campaign (CLOSED/ARCHIVED 2026-12-31)
 
-**Status: OPEN — cleanup/scoping campaign, seeded 2026-12-30 ahead of the r702 promotion; `R6` CLOSED 2026-12-30 (`results/r6-gate-calibration.md`); `R8` record work DONE 2026-12-30 (`results/r8-record-closeout.md`, `TODO` #507 awaiting maintainer confirmation); `R4a` CLOSED (not ported); `R4b` candidate validated, not folded (`results/r4b-routed-q4k-gfx1151-tuning.md`); `R5` CLOSED parked; `R7` CLOSED (R7b harness + baselines captured).**  Nothing here is in
+**Status: CLOSED/ARCHIVED 2026-12-31 — cleanup/scoping campaign seeded 2026-12-30; `R1` candidate validated (`results/r1-kquant-cublas-gfx1151-shape.md`, not folded); `R2` CLOSED (`results/r2-moe-reach-residuals.md`, R2b candidate validated not folded); `R3b`/`R3d` CLOSED and `R3a`/`R3c` deferred; `R4a` CLOSED and `R4b` candidate validated; `R5`/`R7` CLOSED; `R6` CLOSED; `R8` record work DONE (`TODO` #507 awaiting maintainer confirmation).**  Nothing here is in
 `patches/`, nothing is applied to any `llama.cpp` checkout, and no delivery block, renumbering, default flip or
 `TODO.md` handle is taken.  Read [`ITEMS.md`](ITEMS.md) for the residual register and
 [`HANDOVER.md`](HANDOVER.md) for a fresh-session start prompt.
