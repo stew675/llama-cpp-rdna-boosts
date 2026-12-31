@@ -1,0 +1,149 @@
+From 810387c94cc2d0180a1183d0ca7b026411694b6a Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Thu, 31 Dec 2026 02:37:04 +0000
+Subject: [PATCH] kv-cache: removals and the mask row from the sequence index
+
+Every speculative step removes the rejected tokens and fills the attention
+mask.  The removal read every used cell to find a few, and the first mask
+row of each sequence read every cell as well.  The cells already keep a
+position index and a bitmap per sequence: the removal walks the index over
+[p0, p1), below the parked region as before, and the mask row comes from the
+bitmap plus the cells near the batch positions.  Same cells, same mask; SWA,
+M-RoPE, ALiBi and row-gathered masks keep the loop.
+LLAMA_KV_MASK_BITS=0: the loop for every mask.
+---
+ src/llama-kv-cache.cpp | 35 +++++++++++++++++++++++++++++++++++
+ src/llama-kv-cells.h   | 13 +++++++++++--
+ src/llama-kv-park.cpp  | 31 ++++---------------------------
+ 3 files changed, 50 insertions(+), 29 deletions(-)
+
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 6e0aadefd0..0d59ab72d6 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -1980,6 +1980,41 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T *
+                 }
+             }
+ 
++            // the first row of a sequence, columns = cells: from the sequence's cell bitmap, then the cells near the batch's
++            // positions from its position index (the loop below reads every cell).  LLAMA_KV_MASK_BITS=0: the loop
++            static const bool from_bits = [] { const char * e = getenv("LLAMA_KV_MASK_BITS"); return e == nullptr || atoi(e) != 0; }();
++            if (!alibi && !swa && !is_2d && !prev && rows == nullptr && from_bits) {
++                T * row = data + idst;
++                std::fill(row, row + n_kv, mask_drop);
++
++                const auto & bits = cells.seq_bits_get(seq_id);
++                const int64_t n_words = std::min<int64_t>(bits.size(), (n_kv + 63)/64);
++                for (int64_t w = 0; w < n_words; ++w) {
++                    const uint64_t word = bits[w];
++                    const int64_t  n    = std::min<int64_t>(64, n_kv - 64*w);
++                    if (word == ~0ull) {
++                        std::fill(row + 64*w, row + 64*w + n, mask_keep);
++                    } else if (word != 0) {
++                        for (int64_t b = 0; b < n; ++b) {
++                            if ((word >> b) & 1) {
++                                row[64*w + b] = mask_keep;
++                            }
++                        }
++                    }
++                }
++
++                const auto & sp = cells.seq_pos_get(seq_id);
++                for (auto it = sp.rbegin(); it != sp.rend() && it->first + (int32_t) (n_swa + 32) >= seq_pos_min[seq_id]; ++it) {
++                    if (it->second < n_kv) {
++                        idxs.push_back(it->second);
++                        if (causal && it->first > p1) {
++                            row[it->second] = mask_drop;
++                        }
++                    }
++                }
++                continue;
++            }
++
+             for (uint32_t jj = 0; jj < n_kv; ++jj) {
+                 // column of the mask
+                 uint32_t c = jj;
+diff --git a/src/llama-kv-cells.h b/src/llama-kv-cells.h
+index 394798047f..45b918537a 100644
+--- a/src/llama-kv-cells.h
++++ b/src/llama-kv-cells.h
+@@ -419,7 +419,8 @@ public:
+ 
+     // remove seq_id from its cells at positions in [p0, p1)
+     // return the lowest index of a cell that becomes empty, or size() if none does
+-    uint32_t seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
++    // only cells below index lim are looked at (a parked sequence owns the ones above)
++    uint32_t seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1, uint32_t lim = UINT32_MAX) {
+         assert(seq_id >= 0);
+         assert(seq_id < LLAMA_MAX_SEQ);
+ 
+@@ -430,7 +431,7 @@ public:
+             const uint32_t i = it->second;
+             ++it; // advance first: seq_rm(i, seq_id) erases this entry from sp
+ 
+-            if (seq_rm(i, seq_id)) {
++            if (i < lim && seq_rm(i, seq_id)) {
+                 res = std::min(res, i);
+             }
+         }
+@@ -529,6 +530,14 @@ public:
+         return seq_pos[seq_id];
+     }
+ 
++    // bit i%64 of word i/64 is set if cell i carries sequence seq_id; empty if the sequence never had a cell
++    const std::vector<uint64_t> & seq_bits_get(llama_seq_id seq_id) const {
++        assert(seq_id >= 0);
++        assert(seq_id < LLAMA_MAX_SEQ);
++
++        return seq_bits[seq_id];
++    }
++
+     // the token of the cell of sequence seq_id at the largest position <= p
+     // when several cells share that position, the one with the highest index wins
+     // return LLAMA_TOKEN_NULL if the sequence has no cell at or before p
+diff --git a/src/llama-kv-park.cpp b/src/llama-kv-park.cpp
+index 3e8a906e97..3cb87b7710 100644
+--- a/src/llama-kv-park.cpp
++++ b/src/llama-kv-park.cpp
+@@ -539,34 +539,11 @@ bool llama_kv_cache::can_park() const {
+ // seq_rm's scan for one sequence, bounded by the parked region (patch-restructure T5: moved out of `seq_rm`).
+ // Returns the lowest freed cell, or `cells.size()` when nothing was freed.
+ uint32_t llama_kv_cache::seq_rm_scan(llama_kv_cells & cells, llama_seq_id seq_id, llama_pos p0, llama_pos p1) const {
+-    // This SUPERSEDES the R09 adoption of upstream #32380's `seq_rm(seq_id, p0, p1)` for this call site:
+-    // that API walks the per-sequence index and has no notion of the parked region, so it would scan -- and
+-    // could free -- the cells a parked idle slot owns.  Block 12's scan is bounded by `park_bound()`
+-    // instead, which is both the correctness requirement (a parked cell belongs to no live sequence) and
+-    // the point of the bound (issue #273: 245760 cells scanned per speculative step for a 10.5K sequence).
+-    // A future upstream `seq_rm_below(seq_id, p0, p1, lim)` would be the fast form of the same thing.
+-    uint32_t new_head = cells.size();
+-
+-    // only the used range can match: an empty cell's pos is -1 (bounds taken before the loop changes them).
+-    // Parked sequences (seq_park) hold the cells from park_bound() up and no other sequence has a cell there, so a
+-    // sequence that is not parked stops below the bound -- the range get_n_kv() decodes over.  Without that a parked
+-    // idle slot at the top of the cache made every removal scan the whole cache (issue #273: 245760 cells scanned
+-    // per speculative step while the live sequence held 10.5K).
++    // Walks the sequence's position index, so a removal costs the cells it removes, not the cells in use: a speculative
++    // step drops a few drafted tokens.  Parked sequences (seq_park) hold the cells from park_bound() up and no other
++    // sequence has a cell there, so a sequence that is not parked stops below the bound (issue #273).
+     const bool below_park = !parked.empty() && parked.count(seq_id) == 0;
+-    const uint32_t i_end = below_park ? cells.used_max_p1_below(park_bound()) : cells.used_max_p1();
+-    for (uint32_t i = cells.used_min(); i < i_end; ++i) {
+-        if (!cells.pos_in(i, p0, p1)) {
+-            continue;
+-        }
+-
+-        if (cells.seq_has(i, seq_id) && cells.seq_rm(i, seq_id)) {
+-            if (new_head == cells.size()) {
+-                new_head = i;
+-            }
+-        }
+-    }
+-
+-    return new_head;
++    return cells.seq_rm(seq_id, p0, p1, below_park ? park_bound() : cells.size());
+ }
+ 
+ 
+-- 
+2.53.0
+
