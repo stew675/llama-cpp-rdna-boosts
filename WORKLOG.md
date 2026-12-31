@@ -15,6 +15,50 @@ index below.  That is the whole roll-over: one move, one row.
 
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
+## 261230.021 (r706) -- release actions: `v20-96585a55b-r706` tagged/pushed, personal fork `rdna-boosts` refreshed and pushed, GitHub Release published; container image publish/verify owed
+
+**Release state.**  Promotion commit `699db2ac526149fa0abd973b9b3e7a6de12ba487` on `main` (pushed to
+`https://github.com/stew675/llama-cpp-rdna-boosts.git` fast-forward `59075c00..699db2ac`), tagged annotated
+**`v20-96585a55b-r706`** (tag object `f7679b7c4311dfe69fc5b3c81f978139b6e41857`) and pushed; this post-release
+record commit follows it on `main`.  `release.json` = `v20-96585a55b-r706` (base `96585a55b`, base_tree
+`df62369cce6e7bd3ca402a48988487746f25455c`, tree `9db24d1bbbff15cccaba3acb4f2fc8b096dd858f`, derived tip
+`4d35c82b2`, 20 official + `0300` = 21 default blocks, 0 optional).
+
+**Personal fork.**  `scripts/fork-refresh.sh --repo ~/llama.cpp --build --gates --push --yes` (with
+`ALLOW_REMOTE=https://github.com/stew675/llama.cpp.git`) built the released tree and passed the shared-library
+check (16/16), the coherence gate and the canonical prefill-logit gate (`0.000000 / 100.000 %` on Qwen3.8-27B
+Q8_0, candidate build `4d35c82b2`); strict 21/21 apply at `96585a55b`; applied tree
+`9db24d1bbbff15cccaba3acb4f2fc8b096dd858f` == `release.json.tree`; applied tip `4d35c82b2` ==
+`release.json.tip`; force-with-lease push `rdna-boosts` `c02a23451 -> 4d35c82b2` to the personal fork only;
+confirmed by `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` =
+`4d35c82b24449717d66f9f58de0b608b12217f40`.
+
+**GitHub Actions / Release.**  `Release patch set` run 52882508449 success; GitHub Release published at
+https://github.com/stew675/llama-cpp-rdna-boosts/releases/tag/v20-96585a55b-r706 with `patches.tar.gz`,
+`rdna-boosts-all.patch`, `release.json`, `SHA256SUMS`.  `Validate delivery set` runs 52882505367 (`main`) and
+52882508450 (`v20-96585a55b-r706`) were in progress at record time.
+
+**Gate evidence.**  Recorded with `scripts/gate-evidence.sh` on tree `9db24d1bbbff15cccaba3acb4f2fc8b096dd858f`
+for build-all, validate-set, check-credit, check-gen-docs, check-shlib-symbols, check-offline-tests,
+gate-optional-build, gate-prefill-logits, coherence, gate-host-pool, mtp-four-axis, llama-batched-bench and
+check-gpu-faults.  Raw logs in `/tmp` (`validate-r706.log`, `build-r706-final.log`, `check-offline-r706.log`,
+`kld-default-r706.log`, `kld-bimodal-cmp.log`, `kld-bim-layer-cmp.log`, `kld-bim-tensor-cmp.log`,
+`gate-host-pool-r706.log`, `mtp_axes_r706_summary.txt`, `batched-r706.log`, `fork-refresh-r706.log`); names in
+`WORKLOG.md` 261230.020.  GPU journal clean on soar; cross-arch builds rc 0 on gfx1100 (`fingon`) and gfx1151
+(`halo`).
+
+**Containers (owed).**  `scripts/build-containers.sh --verify-only` immediately after the tag reads
+`3 missing, 0 stale, 0 module-coverage, 0 unverifiable, 3/6 present`: the immutable `r706` tags
+(`full-rocm-10.2-v20-96585a55b-r706`, `rocm-10.2-v20-96585a55b-r706`) and module coverage are missing while the
+moving tags resolve the previous release's worker build.  The off-host worker watcher on `radiance` polls for
+the new tag and runs the tag's own `scripts/build-containers.sh --push --prune`; re-run `--verify-only` once it
+reports pushed.  No container image build ran on the primary box.
+
+**Tree state.**  `~/llama.cpp` on `soar` is on `rdna-boosts` at `4d35c82b2` (tree
+`9db24d1bbbff15cccaba3acb4f2fc8b096dd858f`) and built clean (`build-rocm` rc 0); `fingon` (gfx1100) and `halo`
+(gfx1151) carry the same tree content on branch `r706-test` (tree `9db24d1bbbff15cccaba3acb4f2fc8b096dd858f`),
+built rc 0, with halo guard/coherence checked and GPU journals clean.
+
 ## 261230.020 (r706) -- `TODO` #510 resolved: `--bimodal on` extended to multi-device `-sm layer` and `-sm tensor` splits (per-device complete-layer packing, all-or-nothing across a Meta tensor split, fused in-place); folded into blocks `0016` + `0019`; release `v20-96585a55b-r706` prepared
 
 **What changed (no new block/renumber/retirement; `0300` unchanged; no new env var, CLI option, `#define` or numeric-register row).**
