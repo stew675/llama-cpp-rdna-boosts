@@ -357,5 +357,5 @@ HIP_VISIBLE_DEVICES=0 /tmp/bw-probe 512 5
   would extend; `patches/README.md` blocks 04 (KV types), 05 (FA), 09/10 (headroom/slab), 11 (qwen4exp), 12.
 * `GREEDY-PURITY.md` §46 (a new path owes a KLD-0 identity arm), §50 (a draft length is a verify width),
   §63 (never judge a verify-width change on a two-slot text diff).
-* `wip/vram-resident-slots/README.md` (`TODO` #112) — the same "who gets the OOM chain's victim" question for
+* `archive/work/vram-resident-slots/README.md` (NOT PLANNED, closed 2026-12-31; `TODO` #112) — the same "who gets the OOM chain's victim" question for
   device-resident state; its §4.2 is blocker 8 above.

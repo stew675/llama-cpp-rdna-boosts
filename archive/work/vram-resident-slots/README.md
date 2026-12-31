@@ -1,9 +1,15 @@
-# wip/vram-resident-slots — VRAM-resident slot snapshots for `llama-server` (PARKED)
+# archive/work/vram-resident-slots — VRAM-resident slot snapshots for `llama-server` (NOT PLANNED)
 
-**Status: PARKED (2026-10-28).  Not scheduled, nothing implemented, not a plan.**  This is a scoping note,
-moved here from `TODO.md` so the tracker stays forward-looking: **`#112` is the permanent handle** for the
-subject and old records that cite it still mean this.  Nothing here is delivery work — `wip/` is never
-applied, and no block in `patches/` reads it (see the WIP and promotion rules in `AGENTS.md`).
+**Status: NOT PLANNED and archived (2026-12-31).**  The maintainer's decision: do not build it — the risk vs
+benefit tradeoff is not worth it, the corner cases are broad, and there is no measured significant speed-up.
+The feature targets a VRAM-plentiful / RAM-scarce configuration, but prompt states can already be written to
+disk, and the existing host prompt cache and context checkpoints already provide the portable path.
+Disposition and rationale: [`RESOLUTION.md`](RESOLUTION.md).  Nothing was implemented and nothing here is
+delivery work; `wip/` was never applied and no block in `patches/` reads it.  This campaign was PARKED on
+2026-10-28 and left `TODO.md` at that time: **`#112` is the permanent handle** for the subject and old records
+that cite it still mean this.
+
+*Historical scoping note (retained unchanged for the record):*
 
 **Why it exists at all.**  r157 made `LLAMA_STATE_SEQ_FLAGS_ON_DEVICE` usable for the first time (2.23 s ->
 **14.7 ms** to save, **17.2 ms** to restore a 213.6 MiB state on 2 GPUs, `TODO` #110 / `WORKLOG.md`
@@ -220,4 +226,5 @@ Nothing above is gated today except the copy itself:
 * `WORKLOG.md` 261027.009 (r157) — the release entry.
 * `ENVIRONMENT.md` §4 — `LLAMA_STATE_STAGE_MIB` and the host-path family; §15 — the server prompt cache.
 * `TODO.md` — **#112** is this item's permanent handle and is never reused; the item left the tracker on
-  2026-10-28 when this note was created (`WORKLOG.md` 261028.013).
+  2026-10-28 when this note was created (`WORKLOG.md` 261028.013).  The campaign closed as NOT PLANNED and
+  was archived on 2026-12-31 (`RESOLUTION.md`, `WORKLOG.md` 261231.011).

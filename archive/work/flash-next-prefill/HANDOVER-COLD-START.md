@@ -125,7 +125,7 @@ ABBA matrix and the text/KLD gates green *after* the removal, and with the maint
 Also **assess these open `wip/` campaigns for obsolescence** (do not delete anything: report to the maintainer):
 `expert-transfer-engine` (its "one prefill transport instead of three" is *this* work — read its §7 for the
 measurements it already holds, and its two parked patches), `bimodal-slab`, `moe-static-hot-tier`,
-`vram-resident-slots`, `host-expert-coverage` (policy only, probably unaffected), and `pr362`. Update
+`archive/work/vram-resident-slots`, `host-expert-coverage` (policy only, probably unaffected), and `pr362`. Update
 `wip/CAMPAIGNS.md` with whatever the maintainer decides.
 
 ### D. Then, and only then, the op set
