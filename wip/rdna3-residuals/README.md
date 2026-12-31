@@ -1,6 +1,6 @@
 # wip/rdna3-residuals — residual cleanup after the rdna4-to-rdna3 campaign (OPEN)
 
-**Status: OPEN — cleanup/scoping campaign, seeded 2026-12-30 ahead of the r702 promotion.**  Nothing here is in
+**Status: OPEN — cleanup/scoping campaign, seeded 2026-12-30 ahead of the r702 promotion; `R6` CLOSED 2026-12-30 (`results/r6-gate-calibration.md`).**  Nothing here is in
 `patches/`, nothing is applied to any `llama.cpp` checkout, and no delivery block, renumbering, default flip or
 `TODO.md` handle is taken.  Read [`ITEMS.md`](ITEMS.md) for the residual register and
 [`HANDOVER.md`](HANDOVER.md) for a fresh-session start prompt.

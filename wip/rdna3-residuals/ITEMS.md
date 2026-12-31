@@ -12,7 +12,7 @@ oracle and result in this directory as the work proceeds; at close, archive the 
 | `R3` | Q4KW gfx11 breadth + `MMQ_FEW` gfx1151 loader gap | I8 | port / tuning |
 | `R4` | routed `IQ1_M` coverage + gfx1151 routed Q4_K big-tile tuning | I3 | port / tuning |
 | `R5` | GDN BF16 activation / gfx11 hi-lo chunked kernel (opt-in path) | I7 | port / parked |
-| `R6` | gate/instrument calibration: `gate-hc-fusions.sh`, `gate-ple-conv.sh` | I9/I4 | tooling |
+| `R6` | gate/instrument calibration: `gate-hc-fusions.sh`, `gate-ple-conv.sh` | I9/I4 | tooling — **CLOSED 2026-12-30 (r707)**: see `results/r6-gate-calibration.md` |
 | `R7` | verification gaps: 2-device gfx1100 d64K QSA3, scripted baseline/census harness, fresh halo baselines | I0/I1/I9 | verification / tooling |
 | `R8` | record close-out: reconcile stale "owed/open" notes in the archived campaign and `TODO` follow-ups | campaign | hygiene |
 
@@ -109,23 +109,34 @@ F32 path can use the gfx11 BF16 chunked file — verify the graph contract first
 `test-backend-ops` GDN ops, width probe, MTP + batched bench.  If not pursued, record the parked decision and
 do not remove `TODO` #507 without maintainer approval.
 
-## R6 — gate / instrument calibration hygiene
+## R6 — gate / instrument calibration hygiene — CLOSED 2026-12-30
 
-**Residue from I9/I4.**  Two delivery gates have known calibration/labelling issues on gfx11/`fingon`:
-
-* **R6a — `scripts/gate-hc-fusions.sh` BF16-hc class.**  The BF16 mixer's `hc up:` census has no `pipe=` field,
-  so the pipe-census arm reads `pipe=- ...` and fails on Flash-Next BF16-hc; the BF16 class has no `HC_MIX`
-  pipe decision.  Its built-in numeric anchors are IQ4_NL-class specific (needs `SOFT_EXPECT=""` for another
-  model/EXTRA_ARGS, documented).  Fix the gate to scope the pipe arm to the class that has the decision and to
-  accept/label BF16-hc anchors (or document the arm split, with a non-vacuous negative check).
-* **R6b — `scripts/gate-ple-conv.sh` unserved iGPU labels.**  On `fingon` it counts an unserved iGPU in
-  `/sys/class/drm/card*` and creates `0,1:tensor` / `0,1:layer` arms that the r401 filter collapses onto the one
-  served gfx1100; harmless but misleading.  Make the device enumeration use the served-device filter/labels.
-
-**Oracle / done.**  Re-run each gate on both boxes; existing PASS/FAIL claims preserved (BF16 HC arms identical
-`4c3e25f4ca2b`; PLE conv PASS both boxes `a753000294c9`); negative-test the corrected arm so it cannot pass
-vacuously; no delivery code change unless the gate itself is a delivery script (it is repo tooling — run
-`check-offline-tests.sh` / relevant gate after).
+**Result: closed** — `results/r6-gate-calibration.md` (transcripts `results/r6-*.txt`).  Tooling only
+(`scripts/gate-hc-fusions.sh`, `scripts/gate-ple-conv.sh`; no delivery patch, block, env, option or TODO).
+* **R6a** fixed: the launch-pipelining census is now graded only where the `census` line carries a
+  `pipe=` field (the Q8_0/IQ4_NL fused HC_MIX class); a BF16-hc class reports it as absent and checks
+  only that `GGML_CUDA_HC_MIX_PIPE=0` is inert.  The anchor class splits `Q8_0 -> fusedmixer` vs
+  `BF16 -> fusedmixer_bf16` (no built-in rows: the BF16 class is byte-identical to the chain and a
+  diverging numeric arm reports unless `SOFT_EXPECT` pins it).  Verified PASS on fingon+halo (BF16-hc
+  Flash-Next GSQ-IQ3_XXS: 444 `a512ee68c4b3` / 447 `3f049f67781c`, all 10 arms identical, up census
+  `bf16-band320`), PASS on the Q8_0 default model 3-device gfx1201 (446 `2913056a7b48`, anchors
+  enforced, pipe `ok (pipe=1, sub-paths 0)`), negative arm on Qwen4 UD-IQ4_XS (injected bad anchor
+  FAILs only the reference; pipe reads `ok [pipe=1 2 1 256 1 1]`).
+* **R6b** fixed: device arms count **served** devices from `llama-cli --list-devices` (r401 arch
+  filter) instead of `/sys/class/drm/card*`, so fingon/halo derive `served=1`, arm `0` (soar 3-device
+  negative arm derived the three splits).  Also found and fixed in the same gate: `MOE_EXPERT_HEATMAP=load`
+  was not pinned (a host-expert model learns/writes its heatmap at exit, and the prior is an input to
+  greedy text, §89), and the reference arm now uses the PLE-only off switch
+  `GGML_CUDA_PLE_CONV_MIN_T=2147483647` instead of the shared `GGML_CUDA_DISABLE_CONV_FUSION=1`, which
+  also stands the GDN conv fold down.  Verified PASS both boxes (fingon 290 `54048213a8d6`, halo 294
+  `626492b2e479`; both PLE switches inert); vacuous-arm negative on Qwen3.5-4B FAILs as designed.
+* **New finding recorded (not filed, maintainer decision):** the GDN conv decode/norm fold
+  (`GGML_CUDA_FUSE_GDN_CONV_NORM` / the 1-token `GGML_CUDA_FUSE_GDN_CONV_DECODE` fold) is not
+  bit-identical at the decode width: `gate-prefill-logits.sh --ub 1` on Qwen3.5-4B Q8_0 gfx1201 (r707)
+  reads **mean KLD 0.000601 / same-top-p 98.810 %** against its chain (identical for
+  `_DECODE=0`/`_NORM=0`/`DISABLE_CONV_FUSION=1`), and it carries a coherent greedy near-tie flip on
+  Flash-Next GSQ-IQ3_XXS gfx1100 `-ncmoe 48`.  Also: the parent campaign's `gate-ple-conv.sh` PASS
+  anchor `a753000294c9` was a degenerate `3333…` generation on the r702 candidate tree.
 
 ## R7 — verification gaps and harness
 

@@ -112,7 +112,12 @@
 #   blk.0 hc_attn_* tensor types) without running anything.
 #
 # ANCHORS ARE PER (class, split state, 3 devices).  A generated text is a per-split, per-device-count
-# reference, so the built-in anchor sets cover the two states of the normal 3-device invocation:
+# reference, so the built-in anchor sets cover the two states of the normal 3-device invocation.  The
+# anchor class also separates the two fused-mixer weight classes (`Q8_0` hc_attn_down -> `fusedmixer`,
+# `BF16` -> `fusedmixer_bf16`): the built-in `fusedmixer` rows belong to the Q8_0 default file
+# (STEW675-IQ4_NL), and a BF16-hc file (Flash-Next GSQ/GSQ-RCO) must not inherit them -- its arms were
+# measured byte-identical to the chain (r697 I9, 10/10 arms 4c3e25f4ca2b on both gfx11 boxes) and grade
+# against the chain directly; a diverging numeric arm on another BF16 file reports unless SOFT_EXPECT pins it:
 # `meta` (a tensor split, where `fused_dsv4_hc_post` auto-enables) and `local` (one device or
 # `-sm layer`), both at CTX 8192 / NGEN 96 / `EXTRA_ARGS` as the gate defaults it.  Since r566 the
 # DSV4 ops are exact, so both explicit states are text-identical and the split state is read from the
@@ -434,9 +439,10 @@ case "$(types_of "$MODEL" | sed -n 's/^class: //p' | head -1)" in
     *)        mixer_builds=unknown ;;
 esac
 case "$HC_TYPE" in
-    BF16|Q8_0) HC_CLASS=fusedmixer ;;
-    IQ4_NL)    HC_CLASS=iq4nl ;;
-    *)         HC_CLASS=none ;;
+    Q8_0)   HC_CLASS=fusedmixer ;;
+    BF16)   HC_CLASS=fusedmixer_bf16 ;;
+    IQ4_NL) HC_CLASS=iq4nl ;;
+    *)      HC_CLASS=none ;;
 esac
 anchors_for() { # $1 = hc class, $2 = split state (meta|local)
     case "$1/$2" in
@@ -449,6 +455,14 @@ anchors_for() { # $1 = hc class, $2 = split state (meta|local)
         # 5fa243ee997e / ops_no_post f346d80be400; local mix_op was f346d80be400 before A2.
         fusedmixer/meta)  echo "chain_chain=f346d80be400 mix_op=f346d80be400 all_ops=f346d80be400 ops_no_post=f346d80be400" ;;
         fusedmixer/local) echo "chain_chain=2913056a7b48 mix_op=2913056a7b48 all_ops=2913056a7b48 ops_no_post=2913056a7b48" ;;
+        # BF16-hc fused-mixer class (Flash-Next GSQ / GSQ-RCO files): the `fusedmixer` rows above belong to
+        # the Q8_0 file the gate defaults to and must not grade this class.  Every arm on this class was
+        # measured byte-identical to the true chain (r697 I9, both gfx11 boxes, 10/10 arms `4c3e25f4ca2b`),
+        # so the soft arms coincide with the chain and need no anchor; a numeric arm that actually differs
+        # on another BF16 file reports instead of inheriting the Q8_0 anchors.  Pass SOFT_EXPECT=... to pin
+        # a BF16 file's row.
+        fusedmixer_bf16/meta)  echo "" ;;
+        fusedmixer_bf16/local) echo "" ;;
         # Chain-mixer class: the mixer switch is inert and both DSV4 ops are now exact, so every soft arm
         # coincides with the chain and needs no anchor (the hard arms compare against the chain directly).
         iq4nl/meta)       echo "" ;;
@@ -527,7 +541,11 @@ if [ -n "$STATE" ]; then
 else
     echo "    split state: UNKNOWN (the 'defaults' arm matched neither explicit state)"
 fi
-if [ -n "$ANCHOR_SET" ]; then echo "    numeric-arm anchors: $ANCHOR_SET"; else echo "    numeric-arm anchors: none"; fi
+if [ -n "$ANCHOR_SET" ]; then
+    echo "    numeric-arm anchors ($HC_CLASS/$STATE): $ANCHOR_SET"
+else
+    echo "    numeric-arm anchors ($HC_CLASS/$STATE): none (no built-in row for this class/state; pass SOFT_EXPECT=... to anchor it)"
+fi
 
 ref_sha="${SHA_OF[chain_chain]:-}"
 ref_chars="${CHARS_OF[chain_chain]:-0}"
@@ -756,10 +774,25 @@ case "$pipe_arch_dev" in
     *)                                   pipe_arch=0 ;;
 esac
 echo
+# Does the `census` line carry the pipelining decision at all?  The `pipe=/kn=/pfc=/bpr=/pf=/qv=` fields are
+# printed only by the Q8_0/IQ4_NL fused HC_MIX up kernel (`hc-mix.cu`); the BF16 mixer's up census line
+# (`bf16-lowrank256` / `bf16-band320`) carries no pipe fields, and a chain-class model prints no `hc up:`
+# line at all.  There is no pipelining decision on those classes, so grading it (or its stand-down switch)
+# there is a gate-calibration error, not a delivery defect (r697 I9 finding; campaign R6a).
 echo "launch pipelining census (device ${pipe_arch_dev:-unknown}, mixer ${MIXER:-unknown}, lowrank ${LOWRANK:-unknown}):"
 on_set="${on_pipe:-?} ${on_kn:-?} ${on_pfc:-?} ${on_bpr:-?} ${on_pf:-?} ${on_qv:-?}"
 off_set="${off_pipe:-?} ${off_kn:-?} ${off_pfc:-?} ${off_bpr:-?} ${off_pf:-?} ${off_qv:-?}"
-if [ "$pipe_arch" = 1 ] && [ "$MIXER" = q8 ] && [ "$LOWRANK" = 256 ]; then
+census_has_up_line=0
+grep -q 'hc up:' "$KEEPOUT/census.log" 2>/dev/null && census_has_up_line=1
+pipe_decision=0
+[ "${on_pipe:--}" != "-" ] && pipe_decision=1
+if [ "$pipe_decision" = 0 ]; then
+    if [ "$census_has_up_line" = 1 ]; then
+        verdict="reported (mixer ${MIXER:-unknown}: the up-census line has no pipe= fields -- the launch-pipelining decision exists only on the Q8_0/IQ4_NL fused HC_MIX class)"
+    else
+        verdict="reported (no 'hc up:' line: this class builds no GGML_OP_HC_MIX to census)"
+    fi
+elif [ "$pipe_arch" = 1 ] && [ "$MIXER" = q8 ] && [ "$LOWRANK" = 256 ]; then
     if [ "$on_set" = "1 2 1 256 1 1" ]; then
         verdict="ok [pipe=$on_set]"
     elif [ "$on_kn" = "-" ]; then
@@ -770,24 +803,24 @@ if [ "$pipe_arch" = 1 ] && [ "$MIXER" = q8 ] && [ "$LOWRANK" = 256 ]; then
 elif [ "$pipe_arch" = 1 ]; then
     if [ "$on_set" = "1 0 0 0 0 0" ]; then
         verdict="ok (no shape here matches: pipe=1, every sub-path 0)"
-    elif [ "$on_pipe" = "-" ]; then
-        verdict="reported (no 'hc up:' line: this class builds no GGML_OP_HC_MIX to census)"
-        warns=$((warns+1))
     else
         verdict="FAIL (pipe=$on_set on a shape the gates do not cover: nothing may fire here)"
     fi
 elif [ "$on_set" = "0 0 0 0 0 0" ]; then
     verdict="ok (not RDNA3_0/RDNA4: the decision is off)"
-elif [ "$on_pipe" = "-" ]; then
-    verdict="reported (no 'hc up:' line: this class builds no GGML_OP_HC_MIX to census)"
-    warns=$((warns+1))
 else
     verdict="FAIL (pipe=$on_set off RDNA3_0/RDNA4: the arch gate is not holding)"
 fi
-case "$verdict" in FAIL*) fails=$((fails+1));; esac
+case "$verdict" in FAIL*) fails=$((fails+1));; reported*) warns=$((warns+1));; esac
 printf '%-14s %-6s %8s  %s\n' "pipe" "$(cat "$KEEPOUT/census.rc" 2>/dev/null || echo 1)" "-" "$verdict"
-if [ "$(cat "$KEEPOUT/pipe_off.rc" 2>/dev/null || echo 1)" -ne 0 ] || [ "$PIPE_TEXT_RC" -ne 0 ]; then
-    echo "FAIL: a pipelining arm exited $( [ "$(cat "$KEEPOUT/pipe_off.rc" 2>/dev/null || echo 1)" -ne 0 ] && cat "$KEEPOUT/pipe_off.rc" || echo "$PIPE_TEXT_RC" )"; fails=$((fails+1))
+if [ "$(cat "$KEEPOUT/census.rc" 2>/dev/null || echo 1)" -ne 0 ] || [ "$(cat "$KEEPOUT/pipe_off.rc" 2>/dev/null || echo 1)" -ne 0 ] || [ "$PIPE_TEXT_RC" -ne 0 ]; then
+    echo "FAIL: a pipelining arm exited $( [ "$(cat "$KEEPOUT/census.rc" 2>/dev/null || echo 1)" -ne 0 ] && cat "$KEEPOUT/census.rc" || { [ "$(cat "$KEEPOUT/pipe_off.rc" 2>/dev/null || echo 1)" -ne 0 ] && cat "$KEEPOUT/pipe_off.rc" || echo "$PIPE_TEXT_RC"; } )"; fails=$((fails+1))
+elif [ "$pipe_decision" = 0 ]; then
+    if [ "$off_set" != "$on_set" ]; then
+        echo "FAIL: GGML_CUDA_HC_MIX_PIPE=0 changed the field set from '$on_set' to '$off_set' on a class with no pipe decision"; fails=$((fails+1))
+    else
+        echo "  pipe_off: inert (no pipe decision on this class; switch arms read '$off_set' either way)"
+    fi
 elif [ "$off_set" != "0 0 0 0 0 0" ]; then
     echo "FAIL: GGML_CUDA_HC_MIX_PIPE=0 reads pipe=$off_set -- the switch does not stand the decision down"; fails=$((fails+1))
 else

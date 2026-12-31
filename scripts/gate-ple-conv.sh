@@ -6,8 +6,14 @@
 #       CONCAT(state | x^T) -> 4 dilated tap CONTs -> MUL/ADD chain -> SILU
 #   and the CUDA backend replaces that window with one kernel (`ple-conv.cu`: `write_tail` fills the concat's
 #   tail at the CONCAT node, `ggml_cuda_ple_conv_direct` runs the taps + SILU from `state`/`x`).  The
-#   matcher is `ple_conv_check` and the whole class is switchable with `GGML_CUDA_DISABLE_CONV_FUSION=1`,
-#   which is the reference path (CONCAT + SSM_CONV-style taps + CPY, no direct conv).
+#   matcher is `ple_conv_check`.  The gate's reference arm is the PLE-only off arm: the shared
+#   `GGML_CUDA_DISABLE_CONV_FUSION=1` switch stands down the GDN conv fold too (gdn-conv.cu), and on a
+#   GDN-hybrid model a numeric difference there can flip a greedy near-tie and read as a PLE fold
+#   mismatch (r707, campaign R6: `GGML_CUDA_FUSE_GDN_CONV_DECODE=0`/`_NORM=0` moved a Flash-Next text
+#   while both PLE switches did not, and a ub1 GDN point reads KLD 0.000601 / 98.810 % against the
+#   chain).  This gate only asks about the PLE fold, so its reference uses `GGML_CUDA_PLE_CONV_MIN_T`
+#   at a value the short prompt can never reach -- the full unfused PLE conv chain, with the GDN conv
+#   folds left at their defaults in both arms.
 #
 #   r441 (contributor PR #437) widens the fold in two ways that a text hash CANNOT see, which is why this
 #   gate exists rather than relying on a coherence arm:
@@ -22,8 +28,9 @@
 # WHAT IT CHECKS (per device arm)
 #   HARD  * the fused arm really fired: with `GGML_CUDA_CONV_DEBUG=1` its log carries `PLE_CONV_DIRECT`
 #           (a -lv-free run: the line is a direct stderr write, not a llama log record).
-#   HARD  * the reference arm (`GGML_CUDA_DISABLE_CONV_FUSION=1`) does NOT carry it -- otherwise both arms
-#           ran the same path and the comparison below is vacuous.
+#   HARD  * the reference arm (`GGML_CUDA_PLE_CONV_MIN_T=2147483647`, PLE-only: the fold declines at every
+#           T) does NOT carry it -- otherwise both arms ran the same path and the comparison below is
+#           vacuous.
 #   HARD  * the fused text == the reference text, byte for byte, and both are run-to-run STABLE over
 #           `RUNS >= 3` repeats per arm.  The conv-fold class has a documented run-to-run instability on a
 #           multi-device split (`MANIFESTS.md` gate 16, TODO #75), so a single repeat is not evidence.
@@ -76,6 +83,16 @@ for a in "$@"; do
     esac
 done
 
+# The expert-cache residency prior is an INPUT to greedy text (GREEDY-PURITY.md §89): a host-expert MoE
+# arm that lets the heat map learn writes a new state at exit, so the next fresh process reads a
+# different prior and the "bit-identical" arms disagree for a reason unrelated to the PLE conv fold.
+# Pin the frozen load (the same pin gate-hc-fusions.sh / gate-prefill-logits.sh carry) unless the caller
+# overrides it deliberately.
+export MOE_EXPERT_HEATMAP="${MOE_EXPERT_HEATMAP:-load}"
+
+# PLE-only off arm (see the header): the GDN conv fold is deliberately NOT disabled here.
+PLE_OFF_ENV="${PLE_OFF_ENV:-GGML_CUDA_PLE_CONV_MIN_T=2147483647}"
+
 [ "$RUNS" -ge 2 ] || { echo "ERROR: RUNS must be >= 2 (a single repeat is not evidence for this class)" >&2; exit 2; }
 [ -x "$LLAMA_CLI" ] || { echo "ERROR: no llama-cli at $LLAMA_CLI" >&2; exit 2; }
 [ -f "$MODEL" ] || { echo "ERROR: no model at $MODEL" >&2; exit 2; }
@@ -88,8 +105,16 @@ fail() { echo "FAIL: $*"; fails=$((fails + 1)); }
 
 # device arms: this family's GGUFs are big (the default model is a 57 GiB Q8_0), so a multi-card box takes
 # every split it can hold and a single-card box takes the one arm it has.  ARMS overrides.
+# Count the SERVED devices (the r401 arch filter drops an unserved device such as fingon's gfx1036 iGPU from
+# the table, issue #401): /sys/class/drm/card* counts every PCI card, which put a phantom second device into
+# the arm labels on a single-gfx1100 box (both arms still ran on the one served card -- misleading, not a
+# defect; campaign R6b).  Fall back to the DRM card count only if the CLI table is unavailable.
 if [ -z "${ARMS:-}" ]; then
-    n="$(ls /sys/class/drm 2>/dev/null | grep -cE '^card[0-9]+$' || echo 1)"
+    n="$(env -u HIP_VISIBLE_DEVICES -u ROCR_VISIBLE_DEVICES HSA_DISABLE_COREDUMP_ON_EXCEPTION=1 \
+         timeout 60 "$LLAMA_CLI" --list-devices 2>/dev/null | grep -cE '^[[:space:]]*ROCm[0-9]+:')"
+    if ! [ "${n:-0}" -ge 1 ] 2>/dev/null; then
+        n="$(ls /sys/class/drm 2>/dev/null | grep -cE '^card[0-9]+$' || echo 1)"
+    fi
     if   [ "$n" -ge 3 ]; then ARMS="$GPU,1:tensor $GPU,1,2:tensor $GPU,1,2:layer"
     elif [ "$n" -eq 2 ]; then ARMS="$GPU,1:tensor $GPU,1:layer"
     else                     ARMS="$GPU"
@@ -99,7 +124,8 @@ fi
 echo "==> PLE conv fold gate (block 0007, r441)"
 echo "    cli=$LLAMA_CLI"
 echo "    model=$MODEL"
-echo "    arms='$ARMS'  runs=$RUNS  ngen=$NGEN  ctx=$CTX  extra='$EXTRA_ARGS'"
+echo "    arms='$ARMS'  runs=$RUNS  ngen=$NGEN  ctx=$CTX  extra='$EXTRA_ARGS'  served=${n:-override}"
+echo "    ROCBLAS_USE_HIPBLASLT=0 MOE_EXPERT_HEATMAP=$MOE_EXPERT_HEATMAP  reference='$PLE_OFF_ENV'"
 echo "    logs=$KEEPOUT"
 
 run() { # TAG DEVICES SPLIT DEBUG PROMPT_N ENV...  -> prints "<chars> chars sha=<12>"
@@ -138,16 +164,16 @@ for arm in $ARMS; do
     else
         fail "$arm: the default arm logged no PLE_CONV_DIRECT -- the conv fold did not fire (vacuous arm)"
     fi
-    r="$(run "mech-off-$atag" "$devs" "$split" 1 8 GGML_CUDA_DISABLE_CONV_FUSION=1)"
+    r="$(run "mech-off-$atag" "$devs" "$split" 1 8 $PLE_OFF_ENV)"
     failed "$r" && fail "$arm: the reference mechanism arm did not complete"
     if direct_ran "$KEEPOUT/mech-off-$atag.log"; then
-        fail "$arm: GGML_CUDA_DISABLE_CONV_FUSION=1 still logged PLE_CONV_DIRECT -- the reference arm ran the fused path (vacuous)"
+        fail "$arm: $PLE_OFF_ENV still logged PLE_CONV_DIRECT -- the reference arm ran the fused path (vacuous)"
     fi
 
     # 2. bit-identity + run-to-run stability (RUNS repeats per arm)
     ref_sha=""; ref_chars=""
     for i in $(seq 1 "$RUNS"); do
-        t="$(run "ref-$atag-r$i" "$devs" "$split" 0 "$NGEN" GGML_CUDA_DISABLE_CONV_FUSION=1)"
+        t="$(run "ref-$atag-r$i" "$devs" "$split" 0 "$NGEN" $PLE_OFF_ENV)"
         if failed "$t"; then fail "$arm: reference repeat $i did not complete"; continue; fi
         if [ -z "$ref_sha" ]; then ref_sha="$(sha_of "$t")"; ref_chars="$(chars_of "$t")"
         elif [ "$(sha_of "$t")" != "$ref_sha" ] || [ "$(chars_of "$t")" != "$ref_chars" ]; then
