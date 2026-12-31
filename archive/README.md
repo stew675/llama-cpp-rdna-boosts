@@ -43,6 +43,16 @@ on wip branches; their content was materialised into `archive/work/` and the bra
 and is no longer applied separately), so `main` no longer has a `beta/` directory; the redundant
 `beta-integration` branch (fully contained in `main`) was retired.
 
+**2026-12-31 — raw-artifact cleanup (issue #698):** the archived campaign trees keep their
+Markdown records, patches/diffs, scripts/tools and summaries, but the raw run output — per-arm
+`.log`/`.err`/`.out` files, raw result `.txt`/`.json`/`.csv` dumps, trace archives, logit `.bin`
+dumps and KLD `.meta` sidecars — was pruned from the repository.  That included the generated KLD
+metadata filenames in `work/rdna4-to-rdna3/results/` that exceeded Windows' path limit; the one
+overlong investigative-drop patch name was shortened too.  Prompt inputs and the raw files still
+referenced by current docs or gates were kept.  `.gitignore` now ignores these raw artifacts under
+`archive/work/` so future campaigns only commit their summaries and scripts; use `git add -f` for a
+deliberate exception.
+
 If you are working on the CURRENT delivery, you do not need to read these —
 they exist so the historical record is preserved without cluttering
 `README.md` / `MANIFESTS.md` / `BASELINE.md`. The exception: when the block
