@@ -1,4 +1,4 @@
-From d3ccfd724337f63be2cc64ca2b78b76e18751728 Mon Sep 17 00:00:00 2001
+From aaa7b00075890af1fdd9e33a9b5f09f1528a0238 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:44 -0600
 Subject: [PATCH 02/20] rdna-boosts: block 0002: the hybrid HIP all-reduce and
@@ -68,12 +68,12 @@ so `GGML_CUDA_AR_P2P=1` still falls back to the host ring when peer access or ei
 and the default host-staged path is untouched.  Reported and diagnosed by @kapitalmouse (issue #621).
 ---
  ggml/src/ggml-cuda/allreduce-hip.cu | 1736 +++++++++++++++++++++++++++
- ggml/src/ggml-cuda/allreduce.cu     |   30 +-
+ ggml/src/ggml-cuda/allreduce.cu     |   73 +-
  ggml/src/ggml-cuda/allreduce.cuh    |    4 +
  ggml/src/ggml-cuda/mmvf.cu          |   27 +-
  ggml/src/ggml-cuda/topk-moe.cu      |   19 +-
  tools/server/server-context.cpp     |    2 +
- 6 files changed, 1810 insertions(+), 8 deletions(-)
+ 6 files changed, 1834 insertions(+), 27 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/allreduce-hip.cu
 
 diff --git a/ggml/src/ggml-cuda/allreduce-hip.cu b/ggml/src/ggml-cuda/allreduce-hip.cu
@@ -1819,7 +1819,7 @@ index 000000000..701ff655c
 +// keep the same rounding, and reach it through the launcher below rather than a cross-TU kernel launch.
 +#endif // defined(GGML_USE_HIP)
 diff --git a/ggml/src/ggml-cuda/allreduce.cu b/ggml/src/ggml-cuda/allreduce.cu
-index 2c7bfc397..afa787462 100644
+index 2c7bfc397..6d24647a0 100644
 --- a/ggml/src/ggml-cuda/allreduce.cu
 +++ b/ggml/src/ggml-cuda/allreduce.cu
 @@ -2,7 +2,7 @@
@@ -1831,7 +1831,86 @@ index 2c7bfc397..afa787462 100644
  
  #include "convert.cuh"
  #include "ggml-impl.h"
-@@ -816,6 +816,9 @@ bool ggml_cuda_ar_allreduce(
+@@ -274,30 +274,35 @@ struct ggml_cuda_ar_event_slot {
+ // PointerForRegisteredMem is 0 and the host pointer can't be used as a
+ // device pointer.
+ struct ggml_cuda_ar_host_mapping {
+-    uint8_t * host = nullptr;   // cudaFreeHost handle; also the H-side ptr for cudaMemcpyAsync
++    ggml_host_alloc_t alloc = nullptr;   // unified DEVICE scope backing
++    uint8_t * host = nullptr;   // host-side ptr for cudaMemcpyAsync
+     uint8_t * dev  = nullptr;   // device-side pointer for kernels / cudaMemset
+ 
+-    cudaError_t alloc(size_t bytes) {
+-        cudaError_t rc = cudaHostAlloc(reinterpret_cast<void **>(&host), bytes,
+-                                       cudaHostAllocPortable | cudaHostAllocMapped);
+-        if (rc != cudaSuccess) {
+-            host = nullptr;
+-            return rc;
+-        }
+-        rc = cudaHostGetDevicePointer(reinterpret_cast<void **>(&dev), host, 0);
+-        if (rc != cudaSuccess) {
+-            CUDA_CHECK(cudaFreeHost(host));
++    cudaError_t alloc_fn(size_t bytes) {
++        ggml_host_alloc_desc d{};
++        d.scope     = GGML_HOST_ALLOC_SCOPE_DEVICE;
++        d.size      = bytes;
++        d.alignment = 4096;
++        d.portable  = true;
++        d.mapped    = true;
++        d.tag       = "allreduce-host";
++        alloc = ggml_host_alloc_new(&d);
++        if (alloc == nullptr) {
+             host = nullptr;
+             dev  = nullptr;
++            return cudaErrorMemoryAllocation;
+         }
+-        return rc;
++        host = (uint8_t *) ggml_host_alloc_host_ptr(alloc);
++        dev  = (uint8_t *) ggml_host_alloc_dev_ptr(alloc);
++        return cudaSuccess;
+     }
+ 
+     void free() {
+-        if (host) {
+-            CUDA_CHECK(cudaFreeHost(host));
+-            host = nullptr;
+-            dev  = nullptr;
++        if (alloc) {
++            ggml_host_alloc_free(alloc);
++            alloc = nullptr;
++            host  = nullptr;
++            dev   = nullptr;
+         }
+     }
+ };
+@@ -486,7 +491,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
+     const size_t arrival_bytes =
+         (size_t)GGML_CUDA_AR_POOL_SIZE * n_devices *
+         GGML_CUDA_AR_KERNEL_BLOCKS * GGML_CUDA_AR_ARRIVAL_STRIDE;
+-    if (p->arrival.alloc(arrival_bytes) != cudaSuccess) {
++    if (p->arrival.alloc_fn(arrival_bytes) != cudaSuccess) {
+         GGML_LOG_ERROR("%s: alloc for arrival ring failed (%zu bytes)\n",
+                        __func__, arrival_bytes);
+         ggml_cuda_ar_pipeline_free(p);
+@@ -506,7 +511,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
+     p->buf_bytes = GGML_CUDA_AR_MAX_BYTES;
+     const size_t host_buf_total = (size_t) GGML_CUDA_AR_POOL_SIZE * p->buf_bytes;
+     for (size_t i = 0; i < n_devices; ++i) {
+-        if (p->host_buf[i].alloc(host_buf_total) != cudaSuccess) {
++        if (p->host_buf[i].alloc_fn(host_buf_total) != cudaSuccess) {
+             GGML_LOG_ERROR("%s: alloc for staging failed (%zu bytes)\n",
+                            __func__, host_buf_total);
+             ggml_cuda_ar_pipeline_free(p);
+@@ -520,7 +525,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
+     // cross-stream wait in copy_impl on the prior AR's add_kernel-done event.
+     for (size_t i = 0; i < n_devices; ++i) {
+         ggml_cuda_set_device(p->devices[i]);
+-        if (p->host_large[i].alloc(p->copy_bytes) != cudaSuccess) {
++        if (p->host_large[i].alloc_fn(p->copy_bytes) != cudaSuccess) {
+             GGML_LOG_ERROR("%s: alloc for large staging failed (%zu bytes)\n",
+                            __func__, p->copy_bytes);
+             ggml_cuda_ar_pipeline_free(p);
+@@ -816,6 +821,9 @@ bool ggml_cuda_ar_allreduce(
          for (int i = 0; i < n; ++i) {
              auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
              GGML_ASSERT(cuda_ctx->device == p->devices[i]);
@@ -1841,7 +1920,7 @@ index 2c7bfc397..afa787462 100644
              bf16_tmp[i].pool = &cuda_ctx->pool();
              bf16_tmp[i].alloc(ne);
              ggml_cuda_set_device(p->devices[i]);
-@@ -959,12 +962,12 @@ bool ggml_cuda_ar_allreduce(
+@@ -959,12 +967,12 @@ bool ggml_cuda_ar_allreduce(
      return ok;
  }
  
@@ -1858,7 +1937,7 @@ index 2c7bfc397..afa787462 100644
  // a nullptr pipeline as "init failed" and silently falls back to the meta
  // backend's generic AllReduce.
  ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int *, size_t) {
-@@ -976,4 +979,19 @@ bool ggml_cuda_ar_allreduce(ggml_cuda_ar_pipeline *, ggml_backend_t *, ggml_tens
+@@ -976,4 +984,19 @@ bool ggml_cuda_ar_allreduce(ggml_cuda_ar_pipeline *, ggml_backend_t *, ggml_tens
      return false;
  }
  

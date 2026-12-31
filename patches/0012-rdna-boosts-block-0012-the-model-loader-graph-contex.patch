@@ -1,4 +1,4 @@
-From 7f34c5d777bda4f20470e08b14d78b84819d56b5 Mon Sep 17 00:00:00 2001
+From 90a019a88137f0f944638d9508280a1e027ebdf9 Mon Sep 17 00:00:00 2001
 From: Stew Forster <ci@rdna-boosts.invalid>
 Date: Sun, 6 Dec 2026 22:37:43 -0600
 Subject: [PATCH 12/20] rdna-boosts: block 0012: the model/loader/graph/context
@@ -527,7 +527,7 @@ Nano UD-Q4_K_XL 2x R9700 -sm tensor q8_0 -ub 1024 vs LLAMA_NEMOCHONK_SPARSE_ATTN
  ggml/src/ggml-cuda/gdn-conv.cu                |  1463 +-
  ggml/src/ggml-cuda/gdn-conv.cuh               |    48 +
  ggml/src/ggml-cuda/ggml-cuda-arena.cu         |     9 +
- .../ggml-cuda/ggml-cuda-moe-cache-hooks.cu    |    65 +
+ .../ggml-cuda/ggml-cuda-moe-cache-hooks.cu    |   108 +-
  .../ggml-cuda/ggml-cuda-moe-cache-hooks.cuh   |    11 +
  ggml/src/ggml-cuda/ggml-cuda-slab.cu          |   631 +-
  ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu      |   461 +
@@ -536,12 +536,12 @@ Nano UD-Q4_K_XL 2x R9700 -sm tensor q8_0 -ub 1024 vs LLAMA_NEMOCHONK_SPARSE_ATTN
  ggml/src/ggml-cuda/ggml-cuda-vmm.h            |     8 +-
  ggml/src/ggml-cuda/ggml-cuda.cu               |   622 +
  ggml/src/ggml-cuda/graph.cuh                  |     4 +
- ggml/src/ggml-cuda/gtt-expert-store.cu        |    83 +
+ ggml/src/ggml-cuda/gtt-expert-store.cu        |   203 +-
  ggml/src/ggml-cuda/gtt-expert-store.cuh       |     2 +
  ggml/src/ggml-cuda/hc-mix.cu                  |   686 +-
  ggml/src/ggml-cuda/hyperconn.cu               |   218 +-
  ggml/src/ggml-cuda/indexer-score.cu           |   165 +-
- ggml/src/ggml-cuda/indexer-topk.cu            |    76 +
+ ggml/src/ggml-cuda/indexer-topk.cu            |   107 +-
  ggml/src/ggml-cuda/kv-pool.cu                 |    40 +
  ggml/src/ggml-cuda/lightning-indexer.cu       |   416 +-
  ggml/src/ggml-cuda/mm.cu                      |  1279 +-
@@ -605,8 +605,8 @@ Nano UD-Q4_K_XL 2x R9700 -sm tensor q8_0 -ub 1024 vs LLAMA_NEMOCHONK_SPARSE_ATTN
  src/llama-kv-park.cpp                         |   596 +
  src/llama-kv-region.cpp                       |   717 +
  src/llama-kv-region.h                         |    19 +
- src/llama-lazy-reader.cpp                     |  1507 ++
- src/llama-lazy-reader.h                       |   200 +
+ src/llama-lazy-reader.cpp                     |  1476 ++
+ src/llama-lazy-reader.h                       |   203 +
  src/llama-memory-hybrid-idx.cpp               |  1030 +-
  src/llama-memory-hybrid-idx.h                 |   148 +-
  src/llama-memory-hybrid-iswa.cpp              |     5 +
@@ -619,7 +619,7 @@ Nano UD-Q4_K_XL 2x R9700 -sm tensor q8_0 -ub 1024 vs LLAMA_NEMOCHONK_SPARSE_ATTN
  src/llama-memory.h                            |    29 +
  src/llama-mmap.cpp                            |    96 +-
  src/llama-mmap.h                              |    10 +
- src/llama-model-loader.cpp                    |   378 +-
+ src/llama-model-loader.cpp                    |   528 +-
  src/llama-model-loader.h                      |   313 +-
  src/llama-model.cpp                           |   714 +-
  src/llama-model.h                             |   111 +-
@@ -656,7 +656,7 @@ Nano UD-Q4_K_XL 2x R9700 -sm tensor q8_0 -ub 1024 vs LLAMA_NEMOCHONK_SPARSE_ATTN
  tests/test-sched-nosplit.cpp                  |   788 +
  tools/cli/cli.cpp                             |     6 +
  tools/completion/completion.cpp               |     8 +-
- 170 files changed, 50208 insertions(+), 2263 deletions(-)
+ 170 files changed, 50295 insertions(+), 2492 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/gdn-conv-body.inc
  create mode 100644 ggml/src/ggml-cuda/moe-host-pool-overflow-plan.h
  create mode 100644 ggml/src/ggml-cuda/moe-span-ring-plan.h
@@ -10615,10 +10615,16 @@ index 079dcff3a..f2cf67132 100644
          return 0;
      }
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu b/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu
-index ab91f6df3..d2b4c0d6b 100644
+index ab91f6df3..6b3f3ad2c 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu
-@@ -60,8 +60,18 @@ void ggml_backend_cuda_stage_release(ggml_backend_t backend, int slot) {
+@@ -1,4 +1,5 @@
+ #include "common-context.cuh"
++#include "ggml-host-alloc.h"
+ // MoE expert-cache callbacks + op-offload staging hooks (block 06/09) and the FA/H2D staging
+ // accounting.  Split out of ggml-cuda.cu (an upstream hub).
+ 
+@@ -60,8 +61,18 @@ void ggml_backend_cuda_stage_release(ggml_backend_t backend, int slot) {
      cuda_ctx->h2d_stage_release(slot);
  }
  
@@ -10637,7 +10643,7 @@ index ab91f6df3..d2b4c0d6b 100644
  static bool ggml_backend_cuda_stage_from_cache(ggml_backend_cuda_context * cuda_ctx, const void * src, size_t offset,
          size_t width, size_t stride_src, size_t n_copies, void * dst, size_t tail_zero, ggml_backend_event_t ev, bool defer) {
      GGML_UNUSED(defer);
-@@ -96,7 +106,9 @@ void ggml_backend_cuda_stage_upload(ggml_backend_t backend, void * dst, const vo
+@@ -96,7 +107,9 @@ void ggml_backend_cuda_stage_upload(ggml_backend_t backend, void * dst, const vo
      // filling the slot from the arena + the pinned host pool -- so a pooled table is staged without a
      // pageable transfer.  The plain fallback below (a 1-D pageable H2D) stays for a table the cache does
      // not manage; it is legal, only slower.
@@ -10647,7 +10653,7 @@ index ab91f6df3..d2b4c0d6b 100644
      cudaStream_t s = cuda_ctx->copy_stream();
      // wip/host-expert-master-drop (TODO #55): a POOL-BACKED host expert master is PAGEABLE, and a pageable
      // `cudaMemcpyAsync` is staged through a shared internal bounce (back-to-back copies tear -- measured as
-@@ -111,8 +123,18 @@ void ggml_backend_cuda_stage_upload(ggml_backend_t backend, void * dst, const vo
+@@ -111,8 +124,18 @@ void ggml_backend_cuda_stage_upload(ggml_backend_t backend, void * dst, const vo
          CUDA_CHECK(cudaEventRecord((cudaEvent_t) ev->context, s));
          return;
      }
@@ -10666,7 +10672,7 @@ index ab91f6df3..d2b4c0d6b 100644
      CUDA_CHECK(cudaEventRecord((cudaEvent_t) ev->context, s));
  }
  
-@@ -137,6 +159,7 @@ bool ggml_backend_cuda_stage_gather(ggml_backend_t backend, int slot, const void
+@@ -137,6 +160,7 @@ bool ggml_backend_cuda_stage_gather(ggml_backend_t backend, int slot, const void
      if (src_pinned && ops->source_pageable != nullptr && ops->source_pageable(src)) {
          src_pinned = false;
      }
@@ -10674,7 +10680,7 @@ index ab91f6df3..d2b4c0d6b 100644
      void * dst = cuda_ctx->h2d_stage_buffer(slot, total + tail_zero);
      if (dst == nullptr) {
          return false;
-@@ -172,12 +195,15 @@ bool ggml_backend_cuda_stage_gather(ggml_backend_t backend, int slot, const void
+@@ -172,12 +196,15 @@ bool ggml_backend_cuda_stage_gather(ggml_backend_t backend, int slot, const void
          }
          // the pinned slot may still be read by the copy that last targeted this ring slot
          CUDA_CHECK(cudaEventSynchronize(cuda_ctx->h2d_pin_ev[slot]));
@@ -10690,7 +10696,7 @@ index ab91f6df3..d2b4c0d6b 100644
          void * scratch = cuda_ctx->h2d_scratch(whole);
          if (scratch == nullptr) {
              return false;
-@@ -198,8 +224,17 @@ void ggml_backend_cuda_stage_wait(ggml_backend_t backend, ggml_backend_event_t e
+@@ -198,8 +225,17 @@ void ggml_backend_cuda_stage_wait(ggml_backend_t backend, ggml_backend_event_t e
      CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->copy_stream(), (cudaEvent_t) ev->context, 0));
  }
  
@@ -10708,15 +10714,43 @@ index ab91f6df3..d2b4c0d6b 100644
  static float g_h2d_bw[GGML_CUDA_MAX_DEVICES];
  static bool  g_h2d_done[GGML_CUDA_MAX_DEVICES] = {};
  
-@@ -219,6 +254,7 @@ static float cuda_h2d_gbps(int dev) {
+@@ -219,7 +255,16 @@ static float cuda_h2d_gbps(int dev) {
      done[dev] = true;
      bw[dev] = 0.0f;
  
+-    void * h = malloc(sz);
 +    const size_t sz = 512u << 20;
-     void * h = malloc(sz);
++    ggml_host_alloc_desc hdesc{};
++    hdesc.scope     = GGML_HOST_ALLOC_SCOPE_DEVICE;
++    hdesc.size      = sz;
++    hdesc.alignment = 4096;
++    hdesc.portable  = true;
++    hdesc.mapped    = true;
++    hdesc.tag       = "h2d-calibration";
++    ggml_host_alloc_t h_alloc = ggml_host_alloc_new(&hdesc);
++    void * h = h_alloc != nullptr ? ggml_host_alloc_host_ptr(h_alloc) : nullptr;
      void * d = nullptr;
      // wip/slab-transient-absorption: a ONE-OFF 512 MiB probe run at load, AFTER the slab exists.  Serving
-@@ -296,6 +332,8 @@ float ggml_cuda_device_h2d_gbps(int device) {
+     // it from the slab's arena (allocated before the cache sizes itself, then freed) removes a 512 MiB
+@@ -240,7 +285,7 @@ static float cuda_h2d_gbps(int dev) {
+                 CUDA_CHECK(cudaFree(d));
+             }
+         }
+-        free(h);
++        if (h_alloc != nullptr) { ggml_host_alloc_free(h_alloc); } else { free(h); }
+         return bw[dev];
+     }
+     memset(h, 1, sz);
+@@ -262,7 +307,7 @@ static float cuda_h2d_gbps(int dev) {
+     } else {
+         CUDA_CHECK(cudaFree(d));
+     }
+-    free(h);
++    if (h_alloc != nullptr) { ggml_host_alloc_free(h_alloc); } else { free(h); }
+     return bw[dev];
+ }
+ 
+@@ -296,6 +341,8 @@ float ggml_cuda_device_h2d_gbps(int device) {
  // the scheduler's lazy 512 MiB calibration.  The buffers are allocated and released inside the call: 4 MiB of
  // transient VRAM, no slab interaction (there is no slab yet), no retained allocation.
  static float g_h2d_fill_bw[GGML_CUDA_MAX_DEVICES];
@@ -10725,7 +10759,53 @@ index ab91f6df3..d2b4c0d6b 100644
  float ggml_cuda_device_h2d_fill_gbps(int device, size_t piece) {
      if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
          return 0.0f;
-@@ -389,10 +427,36 @@ bool ggml_backend_cuda_moe_cache_in_place(ggml_backend_t backend, const ggml_ten
+@@ -307,19 +354,27 @@ float ggml_cuda_device_h2d_fill_gbps(int device, size_t piece) {
+     g_h2d_fill_piece[device] = piece;
+     g_h2d_fill_bw[device]   = 0.0f;
+ 
+-    void * h = nullptr;
+-    void * d = nullptr;
+-    // Pinned on the host side: the host-expert tier's source is the pinned pool, so this is the copy the fill
+-    // really issues.  A failure falls back to pageable (which measures the same above 1 MiB on both boxes).
+-    const bool pinned = hipHostMalloc(&h, piece, hipHostMallocDefault) == hipSuccess;
+-    if (!pinned) {
+-        (void) hipGetLastError();
+-        h = malloc(piece);
++    ggml_host_alloc_desc hdesc{};
++    hdesc.scope     = GGML_HOST_ALLOC_SCOPE_DEVICE;
++    hdesc.size      = piece;
++    hdesc.alignment = 4096;
++    hdesc.portable  = true;
++    hdesc.mapped    = true;
++    hdesc.tag       = "fill-rate-probe";
++    ggml_host_alloc_t h_alloc = ggml_host_alloc_new(&hdesc);
++    if (h_alloc == nullptr) {
++        // A device-scope refusal falls back to a pageable buffer (which measures the same above 1 MiB on both
++        // boxes), keeping the probe a measurement rather than a refusal.
++        hdesc.scope = GGML_HOST_ALLOC_SCOPE_PAGEABLE;
++        h_alloc = ggml_host_alloc_new(&hdesc);
+     }
++    const bool pinned = hdesc.scope == GGML_HOST_ALLOC_SCOPE_DEVICE;
++    void * h = h_alloc != nullptr ? ggml_host_alloc_host_ptr(h_alloc) : nullptr;
++    void * d = nullptr;
+     if (h == nullptr || cudaMalloc(&d, piece) != cudaSuccess) {
+         (void) cudaGetLastError();
+         if (d != nullptr) { (void) cudaFree(d); }
+-        if (h != nullptr) { if (pinned) { (void) hipHostFree(h); } else { free(h); } }
++        if (h_alloc != nullptr) { ggml_host_alloc_free(h_alloc); } else { free(h); }
+         GGML_LOG_INFO("%s: device %d: fill-rate probe REFUSED (allocation), the transport keeps the pre-existing "
+                       "rule\n", __func__, device);
+         return 0.0f;
+@@ -350,7 +405,7 @@ float ggml_cuda_device_h2d_fill_gbps(int device, size_t piece) {
+                   pinned ? "pinned" : "pageable", (long long) us[0], (long long) us[1], (long long) us[2],
+                   (long long) us[3], (long long) us[4]);
+     (void) cudaFree(d);
+-    if (pinned) { (void) hipHostFree(h); } else { free(h); }
++    if (h_alloc != nullptr) { ggml_host_alloc_free(h_alloc); } else { free(h); }
+     return g_h2d_fill_bw[device];
+ }
+ 
+@@ -389,10 +444,36 @@ bool ggml_backend_cuda_moe_cache_in_place(ggml_backend_t backend, const ggml_ten
  }
  
  // P7a (GGML_SCHED_MOE_IDENTITY_NOSPLIT): explicit no-split query -- no weight_cpy sentinel (see the iface comment).
@@ -10762,7 +10842,7 @@ index ab91f6df3..d2b4c0d6b 100644
      return moe_cache_register_host(weight, weight_cpy, cuda_ctx->device, slice_off, split_axis,
                                     slices, n_slices) >= 0;
  }
-@@ -450,6 +514,7 @@ size_t ggml_backend_cuda_fattn_stage_bound(ggml_backend_t backend, int type_k, i
+@@ -450,6 +531,7 @@ size_t ggml_backend_cuda_fattn_stage_bound(ggml_backend_t backend, int type_k, i
      if (ops->fattn_kv_pair_native_host(cc, (ggml_type) type_k, (ggml_type) type_v)) {
          return 0;   // nothing is ever converted, so the arena stays empty
      }
@@ -15112,10 +15192,10 @@ index 4f4ec1b24..61fd3f578 100644
      std::vector<ggml_tensor>    prop_nodes;
      std::vector<uint32_t>       prop_src_off;
 diff --git a/ggml/src/ggml-cuda/gtt-expert-store.cu b/ggml/src/ggml-cuda/gtt-expert-store.cu
-index 616047f4b..7c084fc76 100644
+index 616047f4b..fc0df9afb 100644
 --- a/ggml/src/ggml-cuda/gtt-expert-store.cu
 +++ b/ggml/src/ggml-cuda/gtt-expert-store.cu
-@@ -4,10 +4,12 @@
+@@ -4,12 +4,15 @@
  // This file owns exactly three things:
  //   1. the region's lifetime -- `mmap` + `MADV_HUGEPAGE` + ONE `cudaHostRegister(Mapped[|ReadOnly])`, and at
  //      teardown `cudaHostUnregister` THEN `munmap` (probe 09: the registration is a hold that outlives the
@@ -15127,8 +15207,11 @@ index 616047f4b..7c084fc76 100644
 +// the model loader's (`plan_host_expert_placement`), so the discrete path and this one share one decision.
  
  #include "gtt-expert-store.cuh"
++#include "ggml-host-alloc.h"
  
-@@ -27,15 +29,32 @@
+ #include "common.cuh"
+ 
+@@ -27,15 +30,33 @@
  #include <cerrno>
  #endif
  
@@ -15143,6 +15226,7 @@ index 616047f4b..7c084fc76 100644
      int      device    = -1;
      bool     opened    = false;   // a budget was accepted (the region may not exist yet: `no_alloc`/`--fit`)
 +    size_t   extent    = 0;       // the planned extent (the budget), page rounded down
++    ggml_host_alloc_t alloc = nullptr; // unified growable/readonly/noreserve/one_address scope
      void *   base      = nullptr; // the region: host VA == device VA (asserted)
 +    size_t   created   = 0;       // the extent actually mapped and registered
      bool     ro        = false;   // registered ReadOnly
@@ -15161,7 +15245,7 @@ index 616047f4b..7c084fc76 100644
      int      n_tables  = 0;
      int64_t  n_slots   = 0;
      char     source[192] = {0};   // the budget's source, verbatim from the plan
-@@ -88,6 +107,7 @@ size_t ggml_cuda_gtt_store_lockable() {
+@@ -88,6 +109,7 @@ size_t ggml_cuda_gtt_store_lockable() {
      if (rl.rlim_cur == RLIM_INFINITY) {
          return SIZE_MAX;
      }
@@ -15169,7 +15253,7 @@ index 616047f4b..7c084fc76 100644
  #endif
  }
  
-@@ -105,8 +125,11 @@ static size_t gtt_meminfo_kib(const char * key) {
+@@ -105,8 +127,11 @@ static size_t gtt_meminfo_kib(const char * key) {
          return 0;
      }
      char line[256];
@@ -15181,7 +15265,7 @@ index 616047f4b..7c084fc76 100644
              break;
          }
      }
-@@ -133,6 +156,8 @@ static void gtt_smaps_of(const void * base, size_t * huge_kib, size_t * rss_kib)
+@@ -133,6 +158,8 @@ static void gtt_smaps_of(const void * base, size_t * huge_kib, size_t * rss_kib)
      snprintf(want, sizeof(want), "%lx", (unsigned long) (uintptr_t) base);
      char line[512];
      bool in = false;
@@ -15190,7 +15274,7 @@ index 616047f4b..7c084fc76 100644
          if (strchr(line, '-') != nullptr && (line[0] >= '0' && line[0] <= '9') &&
                  strncmp(line, want, strlen(want)) == 0 && line[strlen(want)] == '-') {
              in = true;
-@@ -145,6 +170,12 @@ static void gtt_smaps_of(const void * base, size_t * huge_kib, size_t * rss_kib)
+@@ -145,6 +172,12 @@ static void gtt_smaps_of(const void * base, size_t * huge_kib, size_t * rss_kib)
          if (!in) {
              continue;
          }
@@ -15203,7 +15287,38 @@ index 616047f4b..7c084fc76 100644
      fclose(f);
  #endif
  }
-@@ -204,6 +235,8 @@ static bool gtt_store_create_locked(gtt_store_t & s, char * err, size_t errn) {
+@@ -154,25 +187,12 @@ static void gtt_smaps_of(const void * base, size_t * huge_kib, size_t * rss_kib)
+ // ---------------------------------------------------------------------------------------------------------
+ 
+ static void gtt_store_release_locked(gtt_store_t & s) {
+-#if !defined(_WIN32)
+-    if (s.base != nullptr) {
+-        // unregister FIRST, then unmap: probe 09 measured the hold surviving `hipHostUnregister` while the
+-        // VMA lives, so releasing in the other order would leave the pages pinned with no way back.
+-        const cudaError_t err = cudaHostUnregister(s.base);
+-        if (err != cudaSuccess) {
+-            (void) cudaGetLastError();
+-            GGML_LOG_WARN("%s: device %d: cudaHostUnregister of the %.2f GiB GTT expert store failed: %s\n", __func__,
+-                    s.device, (double) s.created / 1073741824.0, cudaGetErrorString(err));
+-        }
+-        if (s.locked != 0) {
+-            (void) munlock(s.base, s.created);
+-        }
+-        if (munmap(s.base, s.created) != 0) {
+-            GGML_LOG_WARN("%s: device %d: munmap of the GTT expert store failed: %s\n", __func__, s.device,
+-                    strerror(errno));
+-        }
++    if (s.alloc != nullptr) {
++        // the unified allocator frees in the measured order: unregister -> munlock -> munmap (probe 09:
++        // the registration hold outlives cudaHostUnregister while the VMA lives).
++        ggml_host_alloc_free(s.alloc);
++        s.alloc = nullptr;
+     }
+-#endif
+     s.base    = nullptr;
+     s.created = 0;
+     s.used    = 0;
+@@ -204,83 +224,42 @@ static bool gtt_store_create_locked(gtt_store_t & s, char * err, size_t errn) {
      struct timespec t0 = {0, 0}, t1 = {0, 0};
      clock_gettime(CLOCK_MONOTONIC, &t0);
  
@@ -15212,7 +15327,110 @@ index 616047f4b..7c084fc76 100644
      if (extent < page) {
          snprintf(err, errn, "the %.2f MiB budget rounds to nothing at this page size", (double) s.extent / 1048576.0);
          return false;
-@@ -322,6 +355,7 @@ bool ggml_cuda_gtt_store_open(int device, size_t extent_bytes, const char * sour
+     }
+ 
+-    void * p = mmap(nullptr, extent, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+-    if (p == MAP_FAILED) {
+-        snprintf(err, errn, "mmap of %.2f MiB failed: %s", (double) extent / 1048576.0, strerror(errno));
++    ggml_host_alloc_desc d{};
++    d.scope       = s.ro ? GGML_HOST_ALLOC_SCOPE_DEVICE_RO : GGML_HOST_ALLOC_SCOPE_DEVICE;
++    d.size        = extent;
++    d.alignment   = 4096;
++    d.readonly    = s.ro;
++    d.noreserve   = true;
++    d.portable    = false;   // Mapped (+ ReadOnly), no Portable -- the historical GTT registration flags
++    d.mapped      = true;
++    d.no_lock     = !s.want_lock;
++    d.one_address = true;    // iommu=off: host pointer == device pointer, or nothing
++    d.tag         = "gtt-expert-store";
++    s.alloc = ggml_host_alloc_new(&d);
++    if (s.alloc == nullptr) {
++        snprintf(err, errn, "unified host allocation of %.2f MiB failed (mmap/register/one-address)",
++                 (double) extent / 1048576.0);
+         return false;
+     }
+-    // Best-effort: without THP the GTT store is still correct, just a 4 KiB tier (and the read rate is the thing
+-    // the census reports, so a machine that refused THP is visible rather than silent).
+-    if (madvise(p, extent, MADV_HUGEPAGE) != 0) {
+-        GGML_LOG_WARN("%s: device %d: MADV_HUGEPAGE on the %.2f GiB GTT expert store failed: %s (the GTT store will be "
+-                      "4 KiB pages; the census reports the realised granularity)\n", __func__, s.device,
+-                      (double) extent / 1073741824.0, strerror(errno));
+-    }
+-
+-    const unsigned int flags = cudaHostRegisterMapped | (s.ro ? cudaHostRegisterReadOnly : 0u);
+-    cudaError_t reg = cudaHostRegister(p, extent, flags);
+-    if (reg != cudaSuccess) {
+-        const char * msg = cudaGetErrorString(reg);
+-        (void) cudaGetLastError();
+-        // A driver that refuses the ReadOnly arm is not a reason to lose the GTT store: fall back to the writable
+-        // registration ONCE and say so (the census then reports `writable`, which is the 60 GB/s arm).
+-        if (s.ro) {
+-            GGML_LOG_WARN("%s: device %d: cudaHostRegister(Mapped|ReadOnly) of the %.2f GiB GTT expert store was "
+-                          "refused (%s); registering it WRITABLE instead -- expect the writable read rate\n",
+-                          __func__, s.device, (double) extent / 1073741824.0, msg);
+-            reg = cudaHostRegister(p, extent, cudaHostRegisterMapped);
+-            if (reg == cudaSuccess) {
+-                s.ro = false;
+-            }
+-        }
+-        if (reg != cudaSuccess) {
+-            msg = cudaGetErrorString(reg);
+-            (void) cudaGetLastError();
+-            (void) munmap(p, extent);
+-            snprintf(err, errn, "cudaHostRegister of %.2f MiB failed: %s", (double) extent / 1048576.0, msg);
+-            return false;
+-        }
++    char * p = (char *) ggml_host_alloc_host_ptr(s.alloc);
++    if (s.ro && !ggml_host_alloc_readonly(s.alloc)) {
++        GGML_LOG_WARN("%s: device %d: cudaHostRegister(Mapped|ReadOnly) of the %.2f GiB GTT expert store was "
++                      "refused; registering it WRITABLE instead -- expect the writable read rate\n",
++                      __func__, s.device, (double) extent / 1073741824.0);
++        s.ro = false;
+     }
+-
+-    // ONE address, or nothing.  With `iommu=off` the runtime returns the host pointer unchanged (measured);
+-    // if it ever returns a second address, the loader's fill (`read_raw` into `tensor->data`) and the
+-    // kernel's read would disagree, and there is no fault-and-retry on this part to catch it.
+-    void * d = p;
+-    if (cudaHostGetDevicePointer(&d, p, 0) != cudaSuccess) {
+-        (void) cudaGetLastError();
+-        d = p;
+-    }
+-    if (d != p) {
+-        (void) cudaHostUnregister(p);
+-        (void) munmap(p, extent);
+-        snprintf(err, errn, "the runtime gave the registered region a SECOND address (host %p, device %p); the "
+-                 "GTT store needs one (iommu=off)", p, d);
+-        return false;
+-    }
+-
+-    // `mlock` is what makes the tier a RESERVATION, and it is the only thing that makes it visible to the
+-    // memory accounting (probe 16: `Unevictable`/`Mlocked` report 0 for a merely-registered region, which is
+-    // reclaimable all the same).  The pages are already resident -- the registration faulted them in -- so
+-    // this is a bookkeeping pass over the VMA, not a second walk of DRAM.  The model loader has already
+-    // clamped the extent to `RLIMIT_MEMLOCK`, so a failure here means something else took the limit between
+-    // the check and this call: lock what we can, keep going, and let the census say the true number.
+-    s.locked = 0;
+-    if (s.want_lock) {
+-        if (mlock(p, extent) == 0) {
+-            s.locked = extent;
+-        } else {
+-            // Partial locking is possible (mlock fails on the page it cannot charge), so report the truth
+-            // rather than a boolean: the tier is then partly a reservation and partly reclaimable.
+-            GGML_LOG_WARN("%s: device %d: mlock of the %.2f GiB GTT store failed: %s -- the tier is "
+-                          "RECLAIMABLE and will stall under memory pressure (raise RLIMIT_MEMLOCK; "
+-                          "`ulimit -l` shows it)\n", __func__, s.device, (double) extent / 1073741824.0,
+-                          strerror(errno));
+-        }
++    s.locked = ggml_host_alloc_locked_bytes(s.alloc);
++    if (s.want_lock && s.locked == 0) {
++        GGML_LOG_WARN("%s: device %d: mlock of the %.2f GiB GTT store failed -- the tier is "
++                      "RECLAIMABLE and will stall under memory pressure (raise RLIMIT_MEMLOCK; "
++                      "`ulimit -l` shows it)\n", __func__, s.device, (double) extent / 1073741824.0);
+     }
+ 
+     clock_gettime(CLOCK_MONOTONIC, &t1);
+@@ -322,6 +301,7 @@ bool ggml_cuda_gtt_store_open(int device, size_t extent_bytes, const char * sour
          // already capped its budget by `ggml_cuda_gtt_store_free_bytes()`, so this is a share, not a grow: the
          // region, its extent, its registration and its source string all stay the first model's.
          if (extent_bytes < s.extent) {
@@ -15220,7 +15438,7 @@ index 616047f4b..7c084fc76 100644
              for (const auto & r : s.free_ranges) {
                  best = r.len > best ? r.len : best;
              }
-@@ -374,14 +408,19 @@ bool ggml_cuda_gtt_store_open(int device, size_t extent_bytes, const char * sour
+@@ -374,14 +354,19 @@ bool ggml_cuda_gtt_store_open(int device, size_t extent_bytes, const char * sour
  // First fit over the free list.  `align` is a page: a GGUF expert slab is 0.45-0.92 MiB, so the padding costs
  // well under 1 %.  Caller holds the lock.
  static void * gtt_store_reserve_locked(gtt_store_t & s, size_t size, size_t align) {
@@ -15240,7 +15458,7 @@ index 616047f4b..7c084fc76 100644
          s.free_ranges.erase(s.free_ranges.begin() + (long) i);
          if (tail.len > 0) {
              s.free_ranges.insert(s.free_ranges.begin() + (long) i, tail);
-@@ -389,6 +428,9 @@ static void * gtt_store_reserve_locked(gtt_store_t & s, size_t size, size_t alig
+@@ -389,6 +374,9 @@ static void * gtt_store_reserve_locked(gtt_store_t & s, size_t size, size_t alig
          if (head.len > 0) {
              s.free_ranges.insert(s.free_ranges.begin() + (long) i, head);
          }
@@ -15250,7 +15468,7 @@ index 616047f4b..7c084fc76 100644
          s.n_carves += 1;
          return (char *) s.base + off;
      }
-@@ -396,44 +438,66 @@ static void * gtt_store_reserve_locked(gtt_store_t & s, size_t size, size_t alig
+@@ -396,44 +384,66 @@ static void * gtt_store_reserve_locked(gtt_store_t & s, size_t size, size_t alig
  }
  
  void * ggml_cuda_gtt_store_reserve(int device, size_t size) {
@@ -15317,7 +15535,7 @@ index 616047f4b..7c084fc76 100644
  }
  
  // How many bytes a SECOND load may still place in the live GTT store: SIZE_MAX when no store is open on this
-@@ -449,6 +513,7 @@ size_t ggml_cuda_gtt_store_free_bytes(int device) {
+@@ -449,6 +459,7 @@ size_t ggml_cuda_gtt_store_free_bytes(int device) {
      if (!s.opened || s.base == nullptr) {
          return SIZE_MAX;
      }
@@ -15325,7 +15543,7 @@ index 616047f4b..7c084fc76 100644
      for (const auto & r : s.free_ranges) {
          best = r.len > best ? r.len : best;
      }
-@@ -461,6 +526,7 @@ size_t ggml_cuda_gtt_store_largest_free(int device) {
+@@ -461,6 +472,7 @@ size_t ggml_cuda_gtt_store_largest_free(int device) {
      }
      std::lock_guard<std::mutex> lock(g_store_mutex);
      const gtt_store_t & s = g_stores[device];
@@ -15333,7 +15551,7 @@ index 616047f4b..7c084fc76 100644
      for (const auto & r : s.free_ranges) {
          best = r.len > best ? r.len : best;
      }
-@@ -469,14 +535,27 @@ size_t ggml_cuda_gtt_store_largest_free(int device) {
+@@ -469,14 +481,27 @@ size_t ggml_cuda_gtt_store_largest_free(int device) {
  
  void * ggml_cuda_gtt_store_carve(int device, size_t size) {
      // The ALL-RESIDENT placement arm: one allocation per load, never released.
@@ -15361,7 +15579,7 @@ index 616047f4b..7c084fc76 100644
      bool ro = false;
      char source[192] = {0};
      void * base = nullptr;
-@@ -504,11 +583,15 @@ void ggml_cuda_gtt_store_report(int device, size_t filled_bytes, int n_tables, i
+@@ -504,11 +529,15 @@ void ggml_cuda_gtt_store_report(int device, size_t filled_bytes, int n_tables, i
      }
  
      const double mib = 1024.0 * 1024.0;
@@ -17355,10 +17573,16 @@ index 8e560a30e..66bbae652 100644
      if (!GGML_CUDA_CC_IS_RDNA3_5(ggml_cuda_info().devices[ctx.device].cc)) {
          return 0;
 diff --git a/ggml/src/ggml-cuda/indexer-topk.cu b/ggml/src/ggml-cuda/indexer-topk.cu
-index abdd8db42..58401195f 100644
+index abdd8db42..21c83334f 100644
 --- a/ggml/src/ggml-cuda/indexer-topk.cu
 +++ b/ggml/src/ggml-cuda/indexer-topk.cu
-@@ -48,9 +48,26 @@ static __global__ void indexer_topk_radix_init(indexer_topk_radix_state * states
+@@ -1,4 +1,5 @@
+ #include "common-context.cuh"
++#include "ggml-host-alloc.h"
+ #include "indexer-topk.cuh"
+ #include "common.cuh"
+ 
+@@ -48,9 +49,26 @@ static __global__ void indexer_topk_radix_init(indexer_topk_radix_state * states
  // value(c) for row r: score[cell_blk(c, s), t, s] + bias(b, t, s) + additive(c, t, s)
  // the per-block bias is already folded into score unless extra.blk_idx is set, and the
  // per-cell additive is the mask (or the bias when blk_bias is off) unless extra.cell_pos is
@@ -17385,7 +17609,7 @@ index abdd8db42..58401195f 100644
  static __device__ __forceinline__ uint32_t indexer_topk_block_key(
          const float * __restrict__ score,
          const indexer_topk_extra extra,
-@@ -86,6 +103,7 @@ static __device__ __forceinline__ float indexer_topk_value(
+@@ -86,6 +104,7 @@ static __device__ __forceinline__ float indexer_topk_value(
  
      if (extra.cell_pos != nullptr) {
          // same predicate as set_input_kq_mask_impl: empty, foreign and future cells are -inf
@@ -17393,7 +17617,7 @@ index abdd8db42..58401195f 100644
          return sc + (cp >= 0 && cp <= extra.q_pos[t + s*n_tps] ? 0.0f : -INFINITY);
      }
  
-@@ -133,6 +151,8 @@ static __global__ void indexer_topk_radix_histogram(
+@@ -133,6 +152,8 @@ static __global__ void indexer_topk_radix_histogram(
      }
      __syncthreads();
  
@@ -17402,7 +17626,7 @@ index abdd8db42..58401195f 100644
      block_histograms[histogram_offset + tid] = histogram[tid];
  }
  
-@@ -171,6 +191,8 @@ static __global__ void indexer_topk_radix_histogram_grouped(
+@@ -171,6 +192,8 @@ static __global__ void indexer_topk_radix_histogram_grouped(
      const int q    = extra.q_pos    != nullptr ? extra.q_pos[t + s*n_tps]    : 0;
      const int nskv = s*n_kv;
      // this query's cell_pos row (one column per sequence of the batch; see indexer_topk_vis_row)
@@ -17411,7 +17635,7 @@ index abdd8db42..58401195f 100644
      const int chunk = (ncols + blocks_per_row - 1) / blocks_per_row;
      const int col0 = row_block * chunk;
      const int col1 = min(col0 + chunk, ncols);
-@@ -190,6 +212,7 @@ static __global__ void indexer_topk_radix_histogram_grouped(
+@@ -190,6 +213,7 @@ static __global__ void indexer_topk_radix_histogram_grouped(
              }
              uint32_t key = cur_key;
              if (extra.cell_pos != nullptr) {
@@ -17419,7 +17643,7 @@ index abdd8db42..58401195f 100644
                  if (cp < 0 || cp > q) {
                      key = key_inf;
                  }
-@@ -201,6 +224,8 @@ static __global__ void indexer_topk_radix_histogram_grouped(
+@@ -201,6 +225,8 @@ static __global__ void indexer_topk_radix_histogram_grouped(
      }
      __syncthreads();
  
@@ -17428,7 +17652,7 @@ index abdd8db42..58401195f 100644
      block_histograms[histogram_offset + tid] = histogram[tid];
  }
  
-@@ -220,6 +245,7 @@ static __global__ void indexer_topk_radix_select(
+@@ -220,6 +246,7 @@ static __global__ void indexer_topk_radix_select(
      for (int i = tid; i < NBINS; i += BLOCK_SIZE) {
          count = 0;
          for (int row_block = 0; row_block < blocks_per_row; ++row_block) {
@@ -17436,7 +17660,7 @@ index abdd8db42..58401195f 100644
              count += block_histograms[offset + i];
          }
          histogram[i] = count;
-@@ -264,6 +290,9 @@ static __global__ void indexer_topk_hist_accum(
+@@ -264,6 +291,9 @@ static __global__ void indexer_topk_hist_accum(
      const int row = idx / blocks_per_row;
      const int bin = threadIdx.x;
      const int sel = (int) ((states[row].prefix >> shift) & (NBINS - 1));
@@ -17446,7 +17670,7 @@ index abdd8db42..58401195f 100644
      const int v = (bin > sel) ? hist[bin] : 0;
      __shared__ int warpsum[NBINS / 32];
      int s = v;
-@@ -351,6 +380,7 @@ static __global__ void indexer_topk_write_blocks(
+@@ -351,6 +381,7 @@ static __global__ void indexer_topk_write_blocks(
      const int col0  = b * chunk;
      const int col1  = min(col0 + chunk, ncols);
  
@@ -17454,7 +17678,7 @@ index abdd8db42..58401195f 100644
      const int g_base_b = g_base[row*blocks_per_row + b];
      const int e_base_b = e_base[row*blocks_per_row + b];
      const int rank = states[row].rank;
-@@ -486,6 +516,7 @@ static __device__ __forceinline__ void indexer_topk_write_regular(
+@@ -486,6 +517,7 @@ static __device__ __forceinline__ void indexer_topk_write_regular(
      const int B0    = col0 / r;
      const int B1    = (col1 + r - 1) / r;
  
@@ -17462,7 +17686,51 @@ index abdd8db42..58401195f 100644
      const int g_base_b = g_base[row*blocks_per_row + hb];
      const int e_base_b = e_base[row*blocks_per_row + hb];
      const int rank = states[row].rank;
-@@ -657,6 +688,7 @@ static __global__ void indexer_topk_write_blocks_grouped(
+@@ -587,29 +619,29 @@ static const int indexer_topk_reg_log_lv = []() {
+ }();
+ 
+ struct indexer_topk_reg_census {
+-    indexer_topk_reg * host = nullptr;  // cudaFreeHost handle and the host-side view
++    ggml_host_alloc_t alloc = nullptr;  // unified DEVICE scope backing (process lifetime)
++    indexer_topk_reg * host = nullptr;  // host-side view
+     indexer_topk_reg * dev  = nullptr;  // device-writable alias of `host` for the check kernel (nullptr = no census)
+ 
+-    bool alloc() {
++    bool alloc_fn() {
+         if (host != nullptr) {
+             return dev != nullptr;
+         }
+-        void * h = nullptr;
+-        if (cudaHostAlloc(&h, sizeof(indexer_topk_reg), cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess) {
+-            (void) cudaGetLastError();
++        ggml_host_alloc_desc d{};
++        d.scope     = GGML_HOST_ALLOC_SCOPE_DEVICE;
++        d.size      = sizeof(indexer_topk_reg);
++        d.alignment = 4096;
++        d.portable  = true;
++        d.mapped    = true;
++        d.tag       = "indexer-topk-census";
++        alloc = ggml_host_alloc_new(&d);
++        if (alloc == nullptr) {
+             return false;
+         }
+-        host = (indexer_topk_reg *) h;
++        host = (indexer_topk_reg *) ggml_host_alloc_host_ptr(alloc);
+         host->ok     = -1;
+         host->n_used = -1;
+-        void * d = nullptr;
+-        if (cudaHostGetDevicePointer(&d, h, 0) != cudaSuccess) {
+-            (void) cudaGetLastError();
+-            (void) cudaFreeHost(h);
+-            host = nullptr;
+-            return false;
+-        }
+-        dev = (indexer_topk_reg *) d;
++        dev = (indexer_topk_reg *) ggml_host_alloc_dev_ptr(alloc);
+         return true;
+     }
+ };
+@@ -657,6 +689,7 @@ static __global__ void indexer_topk_write_blocks_grouped(
      const int col0  = b * chunk;
      const int col1  = min(col0 + chunk, ncols);
  
@@ -17470,7 +17738,7 @@ index abdd8db42..58401195f 100644
      const int g_base_b = g_base[row*blocks_per_row + b];
      const int e_base_b = e_base[row*blocks_per_row + b];
      const int rank = states[row].rank;
-@@ -665,6 +697,8 @@ static __global__ void indexer_topk_write_blocks_grouped(
+@@ -665,6 +698,8 @@ static __global__ void indexer_topk_write_blocks_grouped(
      const int q    = extra.q_pos != nullptr ? extra.q_pos[t + s*n_tps] : 0;
      const int nskv = s*n_kv;
      // this query's cell_pos row (one column per sequence of the batch; see indexer_topk_vis_row)
@@ -17479,7 +17747,7 @@ index abdd8db42..58401195f 100644
      __shared__ int sg[BLOCK_SIZE], se[BLOCK_SIZE];
      __shared__ int carry_g, carry_e;
      if (tid == 0) { carry_g = 0; carry_e = 0; }
-@@ -689,6 +723,7 @@ static __global__ void indexer_topk_write_blocks_grouped(
+@@ -689,6 +724,7 @@ static __global__ void indexer_topk_write_blocks_grouped(
                  }
                  uint32_t key = cur_key;
                  if (extra.cell_pos != nullptr) {
@@ -17487,7 +17755,7 @@ index abdd8db42..58401195f 100644
                      if (cp < 0 || cp > q) {
                          key = key_inf;
                      }
-@@ -787,6 +822,9 @@ static __global__ void indexer_topk_histogram_pass1(
+@@ -787,6 +823,9 @@ static __global__ void indexer_topk_histogram_pass1(
      const int q    = extra.q_pos != nullptr ? extra.q_pos[t + s*n_tps] : 0;
      const int nskv = s*n_kv;
      // this query's cell_pos row (one column per sequence of the batch; see indexer_topk_vis_row)
@@ -17497,7 +17765,7 @@ index abdd8db42..58401195f 100644
      if (reg != nullptr && reg->ok) {
          // regular layout - per block (see indexer_topk_regular_check); wvis is not written,
          // the block passes derive w analytically the same way
-@@ -811,6 +849,7 @@ static __global__ void indexer_topk_histogram_pass1(
+@@ -811,6 +850,7 @@ static __global__ void indexer_topk_histogram_pass1(
              atomicAdd(&histogram[(key_inf >> shift) & (NBINS - 1)], inv);
          }
          __syncthreads();
@@ -17505,7 +17773,7 @@ index abdd8db42..58401195f 100644
          block_histograms[off + tid] = histogram[tid];
          return;
      }
-@@ -854,6 +893,7 @@ static __global__ void indexer_topk_histogram_pass1(
+@@ -854,6 +894,7 @@ static __global__ void indexer_topk_histogram_pass1(
              }
              bool vis = true;
              if (extra.cell_pos != nullptr) {
@@ -17513,7 +17781,7 @@ index abdd8db42..58401195f 100644
                  vis = (cp >= 0 && cp <= q);
              }
              if (vis) {
-@@ -876,6 +916,7 @@ static __global__ void indexer_topk_histogram_pass1(
+@@ -876,6 +917,7 @@ static __global__ void indexer_topk_histogram_pass1(
          atomicAdd(&histogram[inf_bin], inf_pending);
      }
      __syncthreads();
@@ -17521,7 +17789,7 @@ index abdd8db42..58401195f 100644
      block_histograms[off + tid] = histogram[tid];
  }
  
-@@ -910,6 +951,8 @@ static __global__ void indexer_topk_histogram_blocks(
+@@ -910,6 +952,8 @@ static __global__ void indexer_topk_histogram_blocks(
      const indexer_topk_radix_state state = states[row];
      const uint32_t key_inf = indexer_topk_float_to_ordered(-INFINITY);
      const int nsblk = s*n_blocks;
@@ -17530,7 +17798,7 @@ index abdd8db42..58401195f 100644
      const int B0 = hb * bchunk;
      const int B1 = min(B0 + bchunk, n_blocks);
      int mysum = 0;
-@@ -953,6 +996,7 @@ static __global__ void indexer_topk_histogram_blocks(
+@@ -953,6 +997,7 @@ static __global__ void indexer_topk_histogram_blocks(
          }
      }
      __syncthreads();
@@ -17538,7 +17806,7 @@ index abdd8db42..58401195f 100644
      block_histograms[off + tid] = histogram[tid];
  }
  
-@@ -970,6 +1014,11 @@ static void indexer_topk_radix_cuda(
+@@ -970,6 +1015,11 @@ static void indexer_topk_radix_cuda(
      const int blocks_per_row = std::min((ncols + 1023) / 1024, 8);
  
      ggml_cuda_pool_alloc<indexer_topk_radix_state> states_alloc(pool, nrows);
@@ -17550,7 +17818,7 @@ index abdd8db42..58401195f 100644
      indexer_topk_radix_state * states = states_alloc.get();
      int * histograms = histograms_alloc.get();
      int * g_cnt  = gc_alloc.get();
-@@ -978,6 +1027,8 @@ static void indexer_topk_radix_cuda(
+@@ -978,6 +1028,8 @@ static void indexer_topk_radix_cuda(
      int * e_base = eb_alloc.get();
  
      indexer_topk_radix_init<<<(nrows + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(states, nrows, k);
@@ -17559,7 +17827,7 @@ index abdd8db42..58401195f 100644
      const dim3 row_grid(blocks_per_row * nrows);
      for (int shift = 32 - RADIX_BITS; shift >= 0; shift -= RADIX_BITS) {
          if (grouped) {
-@@ -1032,6 +1083,9 @@ static __global__ void indexer_topk_count_cells_grouped(
+@@ -1032,6 +1084,9 @@ static __global__ void indexer_topk_count_cells_grouped(
          int ncols, int n_tps, int n_blocks, int n_kv,
          int blocks_per_row, int chunk, const indexer_topk_reg * __restrict__ reg) {
      constexpr int BLOCK_SIZE = 256;
@@ -17569,7 +17837,7 @@ index abdd8db42..58401195f 100644
      const int row = blockIdx.x / blocks_per_row;
      const int b   = blockIdx.x % blocks_per_row;
      const int tid = threadIdx.x;
-@@ -1045,6 +1099,8 @@ static __global__ void indexer_topk_count_cells_grouped(
+@@ -1045,6 +1100,8 @@ static __global__ void indexer_topk_count_cells_grouped(
      const int q    = extra.q_pos != nullptr ? extra.q_pos[t + s*n_tps] : 0;
      const int nskv = s*n_kv;
      // this query's cell_pos row (one column per sequence of the batch; see indexer_topk_vis_row)
@@ -17578,7 +17846,7 @@ index abdd8db42..58401195f 100644
      int lg = 0, le = 0;
      for (int c0 = col0 + tid*VEC; c0 < col1; c0 += BLOCK_SIZE*VEC) {
          int cur_b = -1;
-@@ -1062,6 +1118,7 @@ static __global__ void indexer_topk_count_cells_grouped(
+@@ -1062,6 +1119,7 @@ static __global__ void indexer_topk_count_cells_grouped(
              }
              uint32_t key = cur_key;
              if (extra.cell_pos != nullptr) {
@@ -17586,7 +17854,7 @@ index abdd8db42..58401195f 100644
                  if (cp < 0 || cp > q) {
                      key = key_inf;
                  }
-@@ -1112,6 +1169,12 @@ static void indexer_topk_radix_cuda_blocks(
+@@ -1112,6 +1170,12 @@ static void indexer_topk_radix_cuda_blocks(
      const int n_cells = std::min(n_kv, n_blocks*r);
  
      ggml_cuda_pool_alloc<indexer_topk_radix_state> states_alloc(pool, nrows);
@@ -17599,15 +17867,19 @@ index abdd8db42..58401195f 100644
      indexer_topk_radix_state * states = states_alloc.get();
      int * histograms = histograms_alloc.get();
      int * wvis = wvis_alloc.get();
-@@ -1128,6 +1191,7 @@ static void indexer_topk_radix_cuda_blocks(
+@@ -1128,9 +1192,10 @@ static void indexer_topk_radix_cuda_blocks(
      // kernel validates column 0 only -- so the fast path stays on the one-sequence layout it was
      // derived for, which is the prefill shape it exists for
      const bool reg_checked = reg_on && nrows == n_tps && extra.cell_pos != nullptr &&
 +            extra.q_col == nullptr && extra.q_pos != nullptr && r > 0;
      if (reg_checked) {
          static indexer_topk_reg_census census;
-         indexer_topk_reg * census_dev = (indexer_topk_reg_log_lv >= 1 && census.alloc()) ? census.dev : nullptr;
-@@ -1138,6 +1202,10 @@ static void indexer_topk_radix_cuda_blocks(
+-        indexer_topk_reg * census_dev = (indexer_topk_reg_log_lv >= 1 && census.alloc()) ? census.dev : nullptr;
++        indexer_topk_reg * census_dev = (indexer_topk_reg_log_lv >= 1 && census.alloc_fn()) ? census.dev : nullptr;
+         indexer_topk_reg_log(census_dev != nullptr ? census.host : nullptr, n_tps, r, n_blocks, n_cells);
+         indexer_topk_regular_check<<<1, 1024, 0, stream>>>(cell_blk, extra.cell_pos, n_cells, r,
+                 reg_alloc.get(), census_dev);
+@@ -1138,6 +1203,10 @@ static void indexer_topk_radix_cuda_blocks(
      }
  
      indexer_topk_radix_init<<<(nrows + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(states, nrows, k);
@@ -17618,7 +17890,7 @@ index abdd8db42..58401195f 100644
      for (int shift = 32 - RADIX_BITS; shift >= 0; shift -= RADIX_BITS) {
          if (shift == 32 - RADIX_BITS) {
              indexer_topk_histogram_pass1<BLOCK_SIZE, RADIX_BITS, 4>
-@@ -1180,15 +1248,21 @@ void ggml_cuda_indexer_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
+@@ -1180,15 +1249,21 @@ void ggml_cuda_indexer_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
      const ggml_tensor * blk_idx  = dst->src[5];
      const ggml_tensor * blk_tail = dst->src[6];
      const ggml_tensor * blk_cells = dst->src[7];
@@ -17640,7 +17912,7 @@ index abdd8db42..58401195f 100644
      GGML_ASSERT(score->type == GGML_TYPE_F32);
      GGML_ASSERT(cell_blk->type == GGML_TYPE_I32);
      GGML_ASSERT(additive == nullptr || additive->type == GGML_TYPE_F16 || additive->type == GGML_TYPE_F32);
-@@ -1199,6 +1273,8 @@ void ggml_cuda_indexer_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
+@@ -1199,6 +1274,8 @@ void ggml_cuda_indexer_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
      GGML_ASSERT(cell_pos == nullptr || (ggml_is_contiguous(cell_pos) && ggml_is_contiguous(q_pos)));
      // q_col is the per-token sequence column into cell_pos; it is only present when the batch holds
      // more than one sequence, and then cell_pos must be too
@@ -54463,10 +54735,10 @@ index 2936e5274..5ea1fc3c6 100644
 +extern bool g_kv_region_probe;
 diff --git a/src/llama-lazy-reader.cpp b/src/llama-lazy-reader.cpp
 new file mode 100644
-index 000000000..d1a630c28
+index 000000000..bc6f48a77
 --- /dev/null
 +++ b/src/llama-lazy-reader.cpp
-@@ -0,0 +1,1507 @@
+@@ -0,0 +1,1476 @@
 +#include "llama-lazy-reader.h"
 +
 +#include "llama-impl.h"
@@ -54987,18 +55259,19 @@ index 000000000..d1a630c28
 +
 +    // --- bounded pool layout ----------------------------------------------------
 +    if (cfg.budget > 0) {
-+        try {
-+            arena.assign(n_slots * row_stride, 0);
-+            slot_row.assign(n_slots, kNoRow);
-+            slot_ref.assign(n_slots, 0);
-+            slot_state.assign(n_slots, 0);
-+            slot_pin.assign(n_slots, 0);
-+            hash_row.assign(hash_cap, kNoRow);
-+            hash_slot.assign(hash_cap, 0);
-+        } catch (const std::bad_alloc &) {
++        // The managed ROW ARENA is the unified LOCKED scope: owned, page-aligned, THP-backed, mlocked --
++        // and deliberately NOT registered, because the device never reads it (workers write rows, gather()
++        // dequantizes on the CPU).  The index vectors and I/O scratch stay pageable.
++        const size_t arena_bytes = n_slots * row_stride;
++        ggml_host_alloc_desc desc{};
++        desc.scope     = GGML_HOST_ALLOC_SCOPE_LOCKED;
++        desc.size      = arena_bytes;
++        desc.alignment = 4096;
++        desc.tag       = "lazy-reader-arena";
++        arena_alloc = ggml_host_alloc_new(&desc);
++        if (arena_alloc == nullptr) {
 +            LLAMA_LOG_WARN("%s: out of memory allocating the %zu MiB lazy pool; declining the cap\n",
 +                    __func__, cfg.budget / (1024 * 1024));
-+            arena.clear();
 +            slot_row.clear();
 +            slot_ref.clear();
 +            slot_state.clear();
@@ -55012,52 +55285,21 @@ index 000000000..d1a630c28
 +            init_st = init_status::alloc_failed;
 +            return;
 +        }
-+        // A best-effort pin of the managed ROW ARENA.  Failure is not fatal: the
-+        // pool stays pageable (and says so once).  The index vectors and I/O
-+        // scratch are accounted in the budget but stay pageable; --load-mode mlock
-+        // does not double-pin this pool because the loader skips lazily served tensors.
-+        if (!arena.empty()) {
-+#if defined(_WIN32)
-+            bool locked = false;
-+            for (int tries = 1; ; tries++) {
-+                if (VirtualLock(arena.data(), arena.size())) {
-+                    locked = true;
-+                    break;
-+                }
-+                if (tries >= 2) {
-+                    break;
-+                }
-+                SIZE_T min_ws_size = 0;
-+                SIZE_T max_ws_size = 0;
-+                if (!GetProcessWorkingSetSize(GetCurrentProcess(), &min_ws_size, &max_ws_size)) {
-+                    break;
-+                }
-+                const size_t increment = arena.size() + 1048576;
-+                min_ws_size += increment;
-+                max_ws_size += increment;
-+                if (!SetProcessWorkingSetSize(GetCurrentProcess(), min_ws_size, max_ws_size)) {
-+                    break;
-+                }
-+            }
-+            if (locked) {
-+                pool_pinned = true;
-+            } else {
-+                LLAMA_LOG_WARN("%s: could not pin the %.2f MiB lazy pool arena; continuing pageable "
-+                        "(index and I/O scratch are pageable)\n",
-+                        __func__, (double) arena.size() / (1024.0 * 1024.0));
-+            }
-+#elif defined(_POSIX_MEMLOCK_RANGE) || defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__)
-+            if (mlock(arena.data(), arena.size()) == 0) {
-+                pool_pinned = true;
-+            } else {
-+                LLAMA_LOG_WARN("%s: could not pin the %.2f MiB lazy pool arena (%s); continuing pageable "
-+                        "(index and I/O scratch are pageable)\n",
-+                        __func__, (double) arena.size() / (1024.0 * 1024.0), strerror(errno));
-+            }
-+#else
-+            LLAMA_LOG_WARN("%s: page pinning is not supported on this platform; the lazy pool is pageable\n", __func__);
-+#endif
++        arena_data = (uint8_t *) ggml_host_alloc_host_ptr(arena_alloc);
++        arena_size = arena_bytes;
++        // Anonymous mmap is zero-filled, the equivalent of the old vector's `assign(..., 0)`.
++        pool_pinned = ggml_host_alloc_locked_bytes(arena_alloc) > 0;
++        if (!pool_pinned) {
++            LLAMA_LOG_WARN("%s: could not pin the %.2f MiB lazy pool arena; continuing with an unlocked "
++                    "(index and I/O scratch are pageable)\n",
++                    __func__, (double) arena_size / (1024.0 * 1024.0));
 +        }
++        slot_row.assign(n_slots, kNoRow);
++        slot_ref.assign(n_slots, 0);
++        slot_state.assign(n_slots, 0);
++        slot_pin.assign(n_slots, 0);
++        hash_row.assign(hash_cap, kNoRow);
++        hash_slot.assign(hash_cap, 0);
 +    }
 +
 +    // --- worker pool ------------------------------------------------------------
@@ -55145,12 +55387,11 @@ index 000000000..d1a630c28
 +        }
 +    }
 +    workers.clear();
-+    if (pool_pinned && !arena.empty()) {
-+#if defined(_WIN32)
-+        VirtualUnlock(arena.data(), arena.size());
-+#else
-+        munlock(arena.data(), arena.size());
-+#endif
++    if (arena_alloc != nullptr) {
++        ggml_host_alloc_free(arena_alloc);
++        arena_alloc = nullptr;
++        arena_data = nullptr;
++        arena_size = 0;
 +        pool_pinned = false;
 +    }
 +    for (void * p : worker_bufs) {
@@ -55426,7 +55667,7 @@ index 000000000..d1a630c28
 +                }
 +            }
 +        }
-+        uint8_t * dst = arena.data() + (size_t) j.slot * row_stride;
++        uint8_t * dst = arena_data + (size_t) j.slot * row_stride;
 +        const bool ok = read_row(worker, j.row, dst);
 +        bool notify_done = false;
 +        {
@@ -55809,7 +56050,7 @@ index 000000000..d1a630c28
 +                const int32_t r = req[i];
 +                const uint32_t s = slot_of[r];
 +                float * out = dst + i * (size_t) row_nelems;
-+                const uint8_t * src = arena.data() + (size_t) s * row_stride;
++                const uint8_t * src = arena_data + (size_t) s * row_stride;
 +                if (to_float != nullptr) {
 +                    to_float(src, out, row_nelems);
 +                } else {
@@ -55976,13 +56217,14 @@ index 000000000..d1a630c28
 +}
 diff --git a/src/llama-lazy-reader.h b/src/llama-lazy-reader.h
 new file mode 100644
-index 000000000..df8da1682
+index 000000000..9c7d05b3e
 --- /dev/null
 +++ b/src/llama-lazy-reader.h
-@@ -0,0 +1,200 @@
+@@ -0,0 +1,203 @@
 +#pragma once
 +
 +#include "ggml.h"
++#include "../ggml/src/ggml-host-alloc.h"
 +
 +#include <atomic>
 +#include <condition_variable>
@@ -56073,7 +56315,7 @@ index 000000000..df8da1682
 +    bool ready() const { return is_ready; }
 +    init_status status() const { return init_st; }
 +    bool unbuffered() const { return direct && !direct_degraded.load(std::memory_order_relaxed); }
-+    bool bounded() const { return !arena.empty(); }
++    bool bounded() const { return arena_data != nullptr && arena_size != 0; }
 +    bool pinned() const { return pool_pinned; }
 +    size_t budget() const { return budget_bytes; }
 +    size_t sector_align() const { return align_bytes; }
@@ -56149,7 +56391,9 @@ index 000000000..df8da1682
 +    size_t   hash_cap = 0;
 +    size_t   hash_live = 0;
 +    size_t   hash_tombstones = 0;
-+    std::vector<uint8_t> arena;
++    ggml_host_alloc_t arena_alloc = nullptr;
++    uint8_t * arena_data = nullptr;
++    size_t    arena_size = 0;
 +    std::vector<uint64_t> slot_row;   // UINT64_MAX = free
 +    std::vector<uint8_t>  slot_ref;
 +    std::vector<uint8_t>  slot_state; // 0 free, 1 loading, 2 ready, 3 failed
@@ -58684,18 +58928,97 @@ index 349a41d6c..1cde14dfe 100644
  
      static const bool SUPPORTED;
 diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
-index 343eb0c71..c71df075c 100644
+index 343eb0c71..dbb54e1c6 100644
 --- a/src/llama-model-loader.cpp
 +++ b/src/llama-model-loader.cpp
-@@ -15,6 +15,7 @@
+@@ -3,6 +3,7 @@
+ #include "ggml-alloc.h"
+ #include "ggml.h"
+ #include "gguf.h"
++#include "../ggml/src/ggml-host-alloc.h"
+ #include "llama-hparams.h"
+ #include "llama.h"
+ 
+@@ -15,77 +16,9 @@
  #include <future>
  #include <regex>
  #include <unordered_set>
+-#if defined(__linux__)
+-#include <sys/mman.h>
+-#endif
 +#include <thread>
- #if defined(__linux__)
- #include <sys/mman.h>
- #endif
-@@ -669,6 +670,25 @@ llama_model_loader::llama_model_loader(
+ #include <cerrno>
+ 
+-// wip/adaptive-kv-stream-comparison S3.8 -- EXPERIMENT, default OFF (HANDOVER-LOADMODE.md §4).
+-//
+-// The maintainer's proposal, as an arm: a non-mmap load mode (`none`, `dio`, `mlock`) should read the weights
+-// into buffers WE own -- anonymous `mmap` + `MADV_HUGEPAGE` + `mlock`, page-aligned (which `O_DIRECT` needs
+-// anyway) -- instead of the two shapes it uses today: a per-tensor `malloc`'d staging buffer from
+-// `ggml_backend_cpu_buffer_type()` (the `dio`/sync path), and the driver's `hipHostMalloc` upload ring (the
+-// `none` async-upload path).  `-lm mmap` keeps doing what it does: a file mapping of the GGUF.
+-//
+-// Why it is worth an arm and not a fix: the load-mode A/B's loss is a *copy-overlap* defect (PROGRESS.md
+-// §S3.8), and its two cheapest explanations are already excluded -- the model buffers' placement
+-// (`LLAMA_DEVICE_INPUT=1` leaves no host model buffer in either mode and the split survives) and the process's
+-// page fingerprint (RSS/VmLck/VmPin/THP/GTT/VRAM equal to the kilobyte).  What remains is the HISTORY of the
+-// host pages the loader touched, which is exactly what this arm changes.
+-//
+-// ONE confound, stated up front: with the arm on the async-upload ring is not built (it needs a
+-// device-accessible pinned buffer, i.e. the driver's pool, which is what we are avoiding), so the arm also gives
+-// up the load-time overlap.  That is a load-time cost, not a decode-time one; if the arm moves the decode rate,
+-// the follow-up is to give the ring the same treatment through `hipHostRegister`.
+-static bool llama_load_anon_mlock() {
+-    static const bool on = [] {
+-        const char * e = getenv("LLAMA_LOAD_ANON_MLOCK");
+-        return e != nullptr && atoi(e) != 0;
+-    }();
+-    return on;
+-}
+-
+-static bool llama_load_anon_supported() {
+-#if defined(__linux__)
+-    return true;
+-#else
+-    return false;
+-#endif
+-}
+-
+-static void * llama_load_anon_alloc(size_t n) {
+-#if defined(__linux__)
+-    void * p = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+-    if (p == MAP_FAILED) {
+-        return nullptr;
+-    }
+-    (void) madvise(p, n, MADV_HUGEPAGE);   // best effort
+-    if (mlock(p, n) != 0) {
+-        // not fatal: the buffer is still readable and writable, it is just reclaimable
+-        LLAMA_LOG_WARN("%s: could not mlock the %.2f MiB anon staging buffer (%s); the arm continues with an "
+-                       "unlocked buffer\n", __func__, (double) n / 1048576.0, strerror(errno));
+-    }
+-    return p;
+-#else
+-    (void) n;
+-    return nullptr;
+-#endif
+-}
+-
+-static void llama_load_anon_free(void * p, size_t n) {
+-    if (p == nullptr) {
+-        return;
+-    }
+-#if defined(__linux__)
+-    (void) munlock(p, n);
+-    (void) munmap(p, n);
+-#else
+-    (void) n;
+-    (void) p;
+-#endif
+-}
+-
+ static const size_t kiB = 1024;
+ static const size_t MiB = 1024*kiB;
+ static const size_t GiB = 1024*MiB;
+@@ -669,6 +602,25 @@ llama_model_loader::llama_model_loader(
      this->use_mmap      = load_mode == LLAMA_LOAD_MODE_MMAP || load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK ||
                            load_mode == LLAMA_LOAD_MODE_AUTO || load_mode == LLAMA_LOAD_MODE_BUFFERED;
      this->use_direct_io = load_mode == LLAMA_LOAD_MODE_DIRECT_IO;
@@ -58721,7 +59044,7 @@ index 343eb0c71..c71df075c 100644
          int transport = 0;   // POOL_TR_MAP: the mapping
          if (load_mode == LLAMA_LOAD_MODE_DIRECT_IO) {
              transport = 2;   // POOL_TR_DIO
-@@ -687,6 +707,7 @@ llama_model_loader::llama_model_loader(
+@@ -687,6 +639,7 @@ llama_model_loader::llama_model_loader(
          for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
              ggml_backend_dev_moe_cache_set_host_fill_mode(ggml_backend_dev_get(i), transport);
          }
@@ -58729,7 +59052,7 @@ index 343eb0c71..c71df075c 100644
  
      // Host-resident expert weights are pinned by default (`ROCm_Host`): the GPU reads the host master in
      // place, which a pageable `CPU_Mapped` master cannot do without XNACK (issue #116).  The pageable
-@@ -1072,6 +1093,7 @@ llama_model_loader::llama_model_loader(
+@@ -1072,6 +1025,7 @@ llama_model_loader::llama_model_loader(
          LLAMA_LOG_WARN("%s: mmap is not supported on this platform\n", __func__);
          this->use_mmap = false;
      }
@@ -58737,7 +59060,7 @@ index 343eb0c71..c71df075c 100644
  
      this->check_tensors = check_tensors;
      this->no_alloc = no_alloc;
-@@ -1336,9 +1358,252 @@ ggml_backend_buffer_type_t llama_model_loader::lazy_read::buft() {
+@@ -1336,9 +1290,252 @@ ggml_backend_buffer_type_t llama_model_loader::lazy_read::buft() {
      return ggml_backend_dev_buffer_type(cpu_dev);
  }
  
@@ -58992,7 +59315,7 @@ index 343eb0c71..c71df075c 100644
          return false;
      }
      switch (arch) {
-@@ -1353,10 +1618,10 @@ static bool arch_reads_ple_on_demand(enum llm_arch arch, const std::string & nam
+@@ -1353,10 +1550,10 @@ static bool arch_reads_ple_on_demand(enum llm_arch arch, const std::string & nam
      }
  }
  
@@ -59007,7 +59330,7 @@ index 343eb0c71..c71df075c 100644
  size_t llama_model_loader::weights_resident_bytes(int n_layer_trunk, size_t * on_demand, size_t * on_device) const {
      // A tensor read on demand is NOT part of this load's footprint: its rows come from the read-only model
      // mapping, so its pages are reclaimable page cache (measured: ~0.6 GiB of a 10.7 GiB Qwen4 PLE shard
-@@ -1371,6 +1636,7 @@ size_t llama_model_loader::weights_resident_bytes(int n_layer_trunk, size_t * on
+@@ -1371,6 +1568,7 @@ size_t llama_model_loader::weights_resident_bytes(int n_layer_trunk, size_t * on
      // 121 GiB resident + 13 GiB swap (2026-10-19).
      const enum llm_arch arch = get_arch();
      bool head_is_skipped = false;
@@ -59015,7 +59338,7 @@ index 343eb0c71..c71df075c 100644
          for (const auto & kv : weights_map) {
              const int il = host_expert_layer_of(kv.first);
              if (il >= 0 && il < n_layer_trunk) {
-@@ -1382,6 +1648,11 @@ size_t llama_model_loader::weights_resident_bytes(int n_layer_trunk, size_t * on
+@@ -1382,6 +1580,11 @@ size_t llama_model_loader::weights_resident_bytes(int n_layer_trunk, size_t * on
      size_t resident  = 0;
      size_t reclaim   = 0;
      size_t device    = 0;
@@ -59027,7 +59350,7 @@ index 343eb0c71..c71df075c 100644
      for (const auto & kv : weights_map) {
          const ggml_tensor * t = kv.second.tensor;
          if (t == nullptr) {
-@@ -1392,6 +1663,22 @@ size_t llama_model_loader::weights_resident_bytes(int n_layer_trunk, size_t * on
+@@ -1392,6 +1595,22 @@ size_t llama_model_loader::weights_resident_bytes(int n_layer_trunk, size_t * on
              continue;
          }
          const size_t nbytes = ggml_nbytes(t);
@@ -59050,7 +59373,7 @@ index 343eb0c71..c71df075c 100644
          resident += keep;
          reclaim  += nbytes - keep;
          // issue #439: the part of the RESIDENT total that goes to a GPU device's own pool.  Asked of the
-@@ -1404,6 +1691,17 @@ size_t llama_model_loader::weights_resident_bytes(int n_layer_trunk, size_t * on
+@@ -1404,6 +1623,17 @@ size_t llama_model_loader::weights_resident_bytes(int n_layer_trunk, size_t * on
              device += keep;
          }
      }
@@ -59068,7 +59391,7 @@ index 343eb0c71..c71df075c 100644
      if (on_demand != nullptr) {
          *on_demand = reclaim;
      }
-@@ -1413,10 +1711,6 @@ size_t llama_model_loader::weights_resident_bytes(int n_layer_trunk, size_t * on
+@@ -1413,10 +1643,6 @@ size_t llama_model_loader::weights_resident_bytes(int n_layer_trunk, size_t * on
      return resident;
  }
  
@@ -59079,7 +59402,7 @@ index 343eb0c71..c71df075c 100644
  // wip/fit-slab-accounting: account a host-resident MoE expert tensor's bytes per REAL device, so the
  // fit's G1/G2 reservation and the post-prefill drop/rearm cover every device.  Under `-sm tensor` the
  // layer's device is the Meta wrapper and the tensor is split across its simple devices, so distribute the
-@@ -1431,16 +1725,12 @@ size_t llama_model_loader::weights_resident_bytes(int n_layer_trunk, size_t * on
+@@ -1431,16 +1657,12 @@ size_t llama_model_loader::weights_resident_bytes(int n_layer_trunk, size_t * on
  // buffer type on a GPU layer), and skip it entirely when there is no device at all -- a CPU-only
  // model has no device to reserve a staging ring or expert-cache arena on, and inserting a null key
  // made `llama_context` abort in `ggml_backend_dev_memory`.
@@ -59099,7 +59422,7 @@ index 343eb0c71..c71df075c 100644
      // Only a routed EXPERT BANK is accounted.  The name filter above also matches the per-expert
      // side tensors some arches carry -- gemma4's `ffn_down_exps.scale` is 128 x F32 = 512 B per layer,
      // i.e. 30 x 512 B = 15360 B of a 23.1 GiB host-expert set.  The expert cache only ever registers a
-@@ -1448,10 +1738,9 @@ size_t llama_model_loader::weights_resident_bytes(int n_layer_trunk, size_t * on
+@@ -1448,10 +1670,9 @@ size_t llama_model_loader::weights_resident_bytes(int n_layer_trunk, size_t * on
      // unsatisfiable by exactly that residue: no arena was ever sized and gemma4 paid a full per-op
      // expert upload with zero residency (TODO #77).  A bank has an expert axis; a scale/bias vector has
      // `ne[2] == 1`.
@@ -59111,7 +59434,7 @@ index 343eb0c71..c71df075c 100644
      ggml_backend_dev_t buft_dev = ggml_backend_buft_get_device(buft);
      ggml_backend_dev_t layer_dev = (buft_list_layer != nullptr && !buft_list_layer->empty())
                                   ? buft_list_layer->front().first : buft_dev;
-@@ -1490,7 +1779,8 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1490,7 +1711,8 @@ struct ggml_tensor * llama_model_loader::create_tensor(
          const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
          const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
      // set below, before buft_for_tensor() runs
@@ -59121,7 +59444,7 @@ index 343eb0c71..c71df075c 100644
  
      auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
          const ctx_key key { buft, is_lazy };
-@@ -1548,10 +1838,11 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1548,10 +1770,11 @@ struct ggml_tensor * llama_model_loader::create_tensor(
          }
  
          // skip unused tensors
@@ -59135,7 +59458,7 @@ index 343eb0c71..c71df075c 100644
  
              size_data -= nbytes;
              n_created++;
-@@ -1647,7 +1938,6 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1647,7 +1870,6 @@ struct ggml_tensor * llama_model_loader::create_tensor(
          const buft_list_t * buft_list;
          switch (info.layer) {
              case LLM_TENSOR_LAYER_INPUT:
@@ -59143,7 +59466,7 @@ index 343eb0c71..c71df075c 100644
                  // the per-layer token embedding is a huge table that the model gathers on the host
                  // (qwen4exp/gemma build_inp_ple), so it must stay host-resident even when the rest
                  // of the input layer is offloaded with LLAMA_DEVICE_INPUT=1; give it the CPU list.
-@@ -1691,11 +1981,15 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1691,11 +1913,15 @@ struct ggml_tensor * llama_model_loader::create_tensor(
          }
  
          // check overrides
@@ -59161,7 +59484,7 @@ index 343eb0c71..c71df075c 100644
                      if (n_cpu_moe_from_end > 0 && overrides->buft == ggml_backend_cpu_buffer_type() &&
                              std::string(overrides->pattern).rfind("blk\\.", 0) == 0) {
                          continue;
-@@ -1733,8 +2027,6 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1733,8 +1959,6 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                          continue;
                      }
                      if (overrides->buft == ggml_backend_cpu_buffer_type()) {
@@ -59170,7 +59493,7 @@ index 343eb0c71..c71df075c 100644
                          // Host-resident MoE experts: a device's host buffer type carries that device, and
                          // the scheduler places the consumers of its tensors there.  Picking the device-0
                          // host buffer for every layer would route every expert op to device 0 under
-@@ -1843,7 +2135,8 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1843,7 +2067,8 @@ struct ggml_tensor * llama_model_loader::create_tensor(
          // scheduler's per-op H2D from pageable memory also faults/stalls on ROCm 7.14.  Pinning the
          // expert set costs non-swappable RAM but is the only safe host master on RDNA.
          auto * buft_dev = ggml_backend_buft_get_device(buft);
@@ -59180,7 +59503,7 @@ index 343eb0c71..c71df075c 100644
              auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
              if (!cpu_dev) {
                  throw std::runtime_error("no CPU backend found");
-@@ -1869,7 +2162,12 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1869,7 +2094,12 @@ struct ggml_tensor * llama_model_loader::create_tensor(
      };
  
      if (files.empty()) {
@@ -59194,7 +59517,7 @@ index 343eb0c71..c71df075c 100644
              return nullptr;
          }
          ggml_type type = GGML_TYPE_F32;
-@@ -1905,7 +2203,6 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1905,7 +2135,6 @@ struct ggml_tensor * llama_model_loader::create_tensor(
          ggml_set_name(&t_meta, tn.str().c_str());
  
          ggml_backend_buffer_type_t buft = buft_for_tensor(&t_meta);
@@ -59202,7 +59525,7 @@ index 343eb0c71..c71df075c 100644
          if (buft == nullptr) { // e.g. TENSOR_SKIP
              return nullptr;
          }
-@@ -1925,10 +2222,26 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1925,10 +2154,26 @@ struct ggml_tensor * llama_model_loader::create_tensor(
          return NULL;
      }
  
@@ -59231,7 +59554,63 @@ index 343eb0c71..c71df075c 100644
          if (!arch_reads_ple_on_demand(get_arch(), tn.str())) {
              LLAMA_LOG_WARN("%s: tensor %s (size = %zu MiB) is marked TENSOR_READ_LAZY but the resident-weight "
                             "arithmetic does not know this arch's table, so its whole size is counted against the "
-@@ -2413,6 +2726,7 @@ bool llama_model_loader::load_all_data(
+@@ -2210,15 +2455,6 @@ bool llama_model_loader::load_all_data(
+ 
+     const bool release_mmap = llama_load_release_mmap();
+ 
+-    // LLAMA_LOAD_ANON_MLOCK is Linux-only: its allocator is an anonymous mmap + mlock, and a
+-    // windowed run implies the arm.  Off Linux (or if the allocation itself fails below) take
+-    // the normal staging path instead of aborting the load (issue #591).
+-    bool anon_stage_ok = llama_load_anon_mlock();
+-    if (anon_stage_ok && !llama_load_anon_supported()) {
+-        LLAMA_LOG_WARN("%s: LLAMA_LOAD_ANON_MLOCK is Linux-only; using the normal staging path\n", __func__);
+-        anon_stage_ok = false;
+-    }
+-
+     std::vector<std::future<std::pair<ggml_tensor *, bool>>> validation_result;
+ 
+     // 4 staging buffers for async uploads, each sized `buffer_size` below (LLAMA_LOAD_STAGE_MB,
+@@ -2250,11 +2486,6 @@ bool llama_model_loader::load_all_data(
+         if (use_mmap || check_tensors) {
+             return nullptr;
+         }
+-        if (anon_stage_ok) {
+-            LLAMA_LOG_DEBUG("%s: LLAMA_LOAD_ANON_MLOCK: the staging path is used and the async upload ring is not "
+-                            "built (it needs the driver's pinned pool, which is what this arm avoids)\n", func);
+-            return nullptr;
+-        }
+         // When not using mmaped io use async uploads from pinned memory to GPU memory.
+         // First determine if the backend supports the necessary features for async uploads.
+         auto * buf = bufs.empty() ? nullptr : bufs[0];
+@@ -2380,11 +2611,11 @@ bool llama_model_loader::load_all_data(
+         });
+     }
+ 
+-    // staging buffer for non-host buffers without async uploads, reused because a fresh allocation per tensor page faults on every load
+-    // allocated from the CPU buffer type, which uses vm_allocate on Apple platforms, so freeing it returns its pages to the OS right away
+-    ggml_backend_buffer_ptr read_buf;
+-    // LLAMA_LOAD_ANON_MLOCK's staging block (declared here so it outlives the tensor loop)
+-    struct { void * p = nullptr; size_t n = 0; } anon_stage;
++    // staging buffer for non-host buffers without async uploads, reused because a fresh allocation per tensor page faults on every load.
++    // Unified host-allocation scope (DEVICE = owned + page-aligned + THP + mlock + HostRegister), so the copy
++    // engine reads our pages directly; PAGEABLE fallback when the backend cannot register (old CPU buft shape).
++    ggml_host_alloc_t read_stage = nullptr;
++    size_t read_stage_size = 0;
+     for (struct ggml_tensor * cur : tensors) {
+         const auto * weight = get_weight(ggml_get_name(cur));
+         if (weight == nullptr) {
+@@ -2394,6 +2625,10 @@ bool llama_model_loader::load_all_data(
+ 
+         if (progress_callback) {
+             if (!progress_callback((float) size_done / size_data, progress_callback_user_data)) {
++                if (read_stage != nullptr) {
++                    ggml_host_alloc_free(read_stage);
++                    read_stage = nullptr;
++                }
+                 return false;
+             }
+         }
+@@ -2413,6 +2648,7 @@ bool llama_model_loader::load_all_data(
  
          const bool from_mapping = (use_mmap || lazy.has(cur) ||
                                     (host_expert_master_mapped() && host_expert_is_hole(store_name))) &&
@@ -59239,6 +59618,76 @@ index 343eb0c71..c71df075c 100644
  
          if (from_mapping) {
              const auto & mapping = mappings.at(weight->idx);
+@@ -2573,35 +2809,32 @@ bool llama_model_loader::load_all_data(
+                     const size_t buf_size       = read_size + align - 1;
+ 
+                     // tensors come biggest-first: shrink the buffer when it gets too large, so peak memory stays close to one tensor
+-                    void * stage_base = nullptr;
+-                    if (anon_stage_ok) {
+-                        // LLAMA_LOAD_ANON_MLOCK: OUR anon+THP+mlock buffer, page-aligned (what O_DIRECT needs)
+-                        if (anon_stage.n < buf_size || anon_stage.n > 2*buf_size) {
+-                            llama_load_anon_free(anon_stage.p, anon_stage.n);
+-                            anon_stage.p = llama_load_anon_alloc(buf_size);
+-                            anon_stage.n = anon_stage.p != nullptr ? buf_size : 0;
+-                            if (anon_stage.p == nullptr) {
+-                                LLAMA_LOG_WARN("%s: failed to allocate a %zu-byte anon staging buffer; using the "
+-                                               "normal staging path\n", __func__, buf_size);
+-                                anon_stage_ok = false;
+-                            }
++                    if (read_stage == nullptr || read_stage_size < buf_size || read_stage_size > 2*buf_size) {
++                        // free the old buffer first, so only one is alive
++                        if (read_stage != nullptr) {
++                            ggml_host_alloc_free(read_stage);
++                            read_stage = nullptr;
++                            read_stage_size = 0;
+                         }
+-                        if (anon_stage.p != nullptr) {
+-                            stage_base = anon_stage.p;
++                        ggml_host_alloc_desc d{};
++                        d.scope     = GGML_HOST_ALLOC_SCOPE_DEVICE;
++                        d.size      = buf_size;
++                        d.alignment = align > 1 ? align : 4096;
++                        d.portable  = true;
++                        d.mapped    = true;
++                        d.tag       = "loader-stage";
++                        read_stage = ggml_host_alloc_new(&d);
++                        if (read_stage == nullptr) {
++                            // the backend cannot register a device-accessible range: keep the old pageable path
++                            d.scope = GGML_HOST_ALLOC_SCOPE_PAGEABLE;
++                            read_stage = ggml_host_alloc_new(&d);
+                         }
+-                    }
+-                    if (stage_base == nullptr) {
+-                        const size_t read_buf_size = read_buf ? ggml_backend_buffer_get_size(read_buf.get()) : 0;
+-                        if (!read_buf || read_buf_size < buf_size || read_buf_size > 2*buf_size) {
+-                            // free the old buffer first, so only one is alive
+-                            read_buf.reset();
+-                            read_buf.reset(ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), buf_size));
+-                            if (!read_buf) {
+-                                throw std::runtime_error(format("failed to allocate a %zu-byte staging buffer", buf_size));
+-                            }
++                        if (read_stage == nullptr) {
++                            throw std::runtime_error(format("failed to allocate a %zu-byte staging buffer", buf_size));
+                         }
+-                        stage_base = ggml_backend_buffer_get_base(read_buf.get());
++                        read_stage_size = ggml_host_alloc_size(read_stage);
+                     }
++                    void * stage_base = ggml_host_alloc_host_ptr(read_stage);
+                     uint8_t * read_dst = (uint8_t *) GGML_PAD((uintptr_t) stage_base, align);
+                     file->seek(aligned_offset, SEEK_SET);
+                     file->read_raw_unsafe(read_dst, read_size);
+@@ -2641,7 +2874,10 @@ bool llama_model_loader::load_all_data(
+         size_done += n_size;
+     }
+ 
+-    llama_load_anon_free(anon_stage.p, anon_stage.n);
++    if (read_stage != nullptr) {
++        ggml_host_alloc_free(read_stage);
++        read_stage = nullptr;
++    }
+ 
+     // free temporary resources used for async uploads
+     for (auto * event : events) {
 diff --git a/src/llama-model-loader.h b/src/llama-model-loader.h
 index 6236ebf36..702af74e2 100644
 --- a/src/llama-model-loader.h

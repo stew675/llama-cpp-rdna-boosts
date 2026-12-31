@@ -70,6 +70,11 @@
 #      such an edit forces a full-tree rebuild for zero behaviour (issues #571/#604;
 #      scripts/check-hub-header-churn.py).  A real code change is reported, not failed;
 #      --strict fails both.
+#  16. no raw host allocation / registration primitive lives outside the unified host
+#      allocator (`ggml_host_alloc`): the campaign archive/work/host-memory-unification's U6
+#      census check (scripts/check-host-alloc.py), with an explicit allowlist for the
+#      documented exclusions.  File-backed registrations are not allowlisted: the
+#      mapped-weights pin is a real mlock.
 #  14. the default-on numeric register (scripts/numeric-defaults.tsv) is valid and every
 #      default-on mechanism whose recorded reaching point exceeds 0.005 mean KLD or falls below
 #      98.0 % same-top-p names its maintainer exception (AGENTS.md default-on numeric policy;
@@ -314,6 +319,16 @@ command -v python3 >/dev/null || fail "python3 is required by scripts/check-macr
 python3 "$REPO_DIR/scripts/check-macro-brace-init.py" --root "$src" --diff-from "HEAD~$n_default" \
   || fail "macro brace-initializer scan failed (see above): a macro argument contains a braced
      initializer list with a top-level comma; parenthesize the list (e.g. std::vector<T>({A, B}))"
+
+# Unified host-allocation census (archive/work/host-memory-unification U6): every host allocation/registration
+# the device copies to/from must go through ggml_host_alloc; the only raw primitives are its own core and
+# the explicitly allowlisted exclusions (documented in the script header).
+echo "==> scanning for raw host allocation/registration primitives outside ggml_host_alloc"
+command -v python3 >/dev/null || fail "python3 is required by scripts/check-host-alloc.py"
+python3 "$REPO_DIR/scripts/check-host-alloc.py" --root "$src" \
+  || fail "host-allocation census failed (see above): route the raw host allocation/registration through
+     ggml_host_alloc (ggml/src/ggml-host-alloc.h), or add a reasoned allow entry only for a documented
+     exclusion in scripts/check-host-alloc.py -- file-backed cudaHostRegister is never allowlisted"
 
 # Credit (AGENTS.md, "Credit for external contributions"): every handle a block note names must be registered in
 # CONTRIBUTORS.md, and every claimed credit form must really be in that block's patch.  STRICT since r370, when the

@@ -1,4 +1,4 @@
-From 1e31277eae63a19bbcdebdd415c9d5dc343a4efb Mon Sep 17 00:00:00 2001
+From eb41b28b63fc8cc8d5dd4db6bf8859571e6e88f1 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:53 -0600
 Subject: [PATCH 13/20] rdna-boosts: block 0013: the MTP draft family: adaptive
@@ -28,7 +28,7 @@ Guarded to n_max 7 (n_max 15 measured -9 % code / -3 % prose against fixed 15).
  common/speculative.h              |   50 +-
  ggml/src/ggml-backend.cpp         |    2 +
  ggml/src/ggml-cuda/fattn.cu       |    2 +
- ggml/src/ggml-cuda/mtp-greedy.cu  |  361 +++++
+ ggml/src/ggml-cuda/mtp-greedy.cu  |  371 +++++
  ggml/src/ggml-cuda/mtp-greedy.cuh |   20 +
  src/llama-context.cpp             |  717 +++++++++-
  src/llama-context.h               |   51 +
@@ -43,7 +43,7 @@ Guarded to n_max 7 (n_max 15 measured -9 % code / -3 % prose against fixed 15).
  tests/test-mtp-draft-vocab.cpp    |  385 +++++
  tests/test-mtp-helpers.cpp        |  165 +++
  tests/test-mtp-vocab-plan.cpp     |  274 ++++
- 24 files changed, 5040 insertions(+), 151 deletions(-)
+ 24 files changed, 5050 insertions(+), 151 deletions(-)
  create mode 100644 common/draft-reserve.cpp
  create mode 100644 common/draft-reserve.h
  create mode 100644 common/speculative-adaptive.h
@@ -3505,11 +3505,12 @@ index 632e18689..eea720e67 100644
  } // namespace
 diff --git a/ggml/src/ggml-cuda/mtp-greedy.cu b/ggml/src/ggml-cuda/mtp-greedy.cu
 new file mode 100644
-index 000000000..c881cfdc6
+index 000000000..02604b9f5
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/mtp-greedy.cu
-@@ -0,0 +1,361 @@
+@@ -0,0 +1,371 @@
 +#include "mtp-greedy.cuh"
++#include "ggml-host-alloc.h"
 +#include "common-context.cuh"
 +#include "common-reduce.cuh"
 +#include "common.cuh"
@@ -3544,6 +3545,7 @@ index 000000000..c881cfdc6
 +struct mtp_greedy_handle {
 +    int                           device       = -1; // logical ggml device-table position
 +    int                           phys_device  = -1; // physical CUDA/HIP runtime ordinal
++    ggml_host_alloc_t             host_alloc   = nullptr;
 +    mtp_greedy_host_slot_cuda   * host_slot    = nullptr;
 +    mtp_greedy_host_slot_cuda   * host_dev     = nullptr;
 +    mtp_greedy_partial          * partials_dev = nullptr;
@@ -3738,13 +3740,21 @@ index 000000000..c881cfdc6
 +    h->phys_device = phys_dev;
 +
 +    bool ok = true;
-+    if (cudaHostAlloc(reinterpret_cast<void **>(&h->host_slot),
-+                      sizeof(mtp_greedy_host_slot_cuda),
-+                      cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess) {
-+        ok = false;
-+    }
-+    if (ok && cudaHostGetDevicePointer(reinterpret_cast<void **>(&h->host_dev), h->host_slot, 0) != cudaSuccess) {
-+        ok = false;
++    {
++        ggml_host_alloc_desc d{};
++        d.scope     = GGML_HOST_ALLOC_SCOPE_DEVICE;
++        d.size      = sizeof(mtp_greedy_host_slot_cuda);
++        d.alignment = 4096;
++        d.portable  = true;
++        d.mapped    = true;
++        d.tag       = "mtp-greedy-host";
++        h->host_alloc = ggml_host_alloc_new(&d);
++        if (h->host_alloc == nullptr) {
++            ok = false;
++        } else {
++            h->host_slot = (mtp_greedy_host_slot_cuda *) ggml_host_alloc_host_ptr(h->host_alloc);
++            h->host_dev  = (mtp_greedy_host_slot_cuda *) ggml_host_alloc_dev_ptr(h->host_alloc);
++        }
 +    }
 +    if (ok && cudaMalloc(reinterpret_cast<void **>(&h->partials_dev),
 +                         MTP_GREEDY_MAX_BLOCKS * sizeof(mtp_greedy_partial)) != cudaSuccess) {
@@ -3766,7 +3776,7 @@ index 000000000..c881cfdc6
 +    if (!ok) {
 +        if (h->done_dev != nullptr)     { (void) cudaFree(h->done_dev); }
 +        if (h->partials_dev != nullptr) { (void) cudaFree(h->partials_dev); }
-+        if (h->host_slot != nullptr)    { (void) cudaFreeHost(h->host_slot); }
++        if (h->host_alloc != nullptr)   { ggml_host_alloc_free(h->host_alloc); h->host_alloc = nullptr; }
 +        delete h;
 +        if (prev_phys >= 0 && prev_phys != phys_dev) { (void) cudaSetDevice(prev_phys); }
 +        return nullptr;
@@ -3795,7 +3805,7 @@ index 000000000..c881cfdc6
 +    }
 +    if (h->done_dev != nullptr)     { (void) cudaFree(h->done_dev); }
 +    if (h->partials_dev != nullptr) { (void) cudaFree(h->partials_dev); }
-+    if (h->host_slot != nullptr)    { (void) cudaFreeHost(h->host_slot); }
++    if (h->host_alloc != nullptr)   { ggml_host_alloc_free(h->host_alloc); h->host_alloc = nullptr; }
 +    const int owned_phys = h->phys_device;
 +    delete h;
 +    if (prev_phys >= 0 && prev_phys != owned_phys) {

@@ -1,0 +1,3941 @@
+From 9367d39ce69c6eb963f7abcc1f554a19a87c0d35 Mon Sep 17 00:00:00 2001
+From: Stew Forster <ci@rdna-boosts.invalid>
+Date: Thu, 31 Dec 2026 12:21:48 -0600
+Subject: [PATCH] wip: unified host allocation scope (host-memory-unification
+ campaign)
+
+---
+ common/common.cpp                             |  20 -
+ ggml/src/CMakeLists.txt                       |   2 +
+ ggml/src/ggml-backend-impl.h                  |   8 +
+ ggml/src/ggml-backend.cpp                     |  24 +-
+ ggml/src/ggml-cuda/allreduce-hip.cu           |  49 +-
+ ggml/src/ggml-cuda/allreduce.cu               |  43 +-
+ ggml/src/ggml-cuda/common-context.cuh         |  35 +-
+ .../ggml-cuda/ggml-cuda-moe-cache-hooks.cu    |  43 +-
+ ggml/src/ggml-cuda/ggml-cuda-vmm-region.cu    |  50 +-
+ ggml/src/ggml-cuda/ggml-cuda.cu               | 629 +++++++++-----
+ ggml/src/ggml-cuda/gtt-expert-store.cu        | 122 +--
+ ggml/src/ggml-cuda/indexer-topk.cu            |  31 +-
+ ggml/src/ggml-cuda/moe-cpu-pool.cu            |  33 +-
+ ggml/src/ggml-cuda/moe-expert-cache.cu        | 342 ++++----
+ ggml/src/ggml-cuda/mtp-greedy.cu              |  28 +-
+ ggml/src/ggml-host-alloc.cpp                  | 782 ++++++++++++++++++
+ ggml/src/ggml-host-alloc.h                    |  88 ++
+ src/llama-lazy-reader.cpp                     |  97 +--
+ src/llama-lazy-reader.h                       |   7 +-
+ src/llama-model-loader.cpp                    | 150 +---
+ src/models/qwen4exp.cpp                       |  48 +-
+ 21 files changed, 1820 insertions(+), 811 deletions(-)
+ create mode 100644 ggml/src/ggml-host-alloc.cpp
+ create mode 100644 ggml/src/ggml-host-alloc.h
+
+diff --git a/common/common.cpp b/common/common.cpp
+index cf4c979bb..88a12aee9 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -2413,26 +2413,6 @@ static void common_batch_set_zero_state(common_batch & batch, const llama_model
+ }
+ 
+ common_init_result_ptr common_init_from_params(common_params & params, bool model_only, bool preload_draft) {
+-    // A WINDOWED KV run gets the loader's anon+mlock staging path BY DEFAULT (wip/adaptive-kv-stream-comparison,
+-    // PROGRESS.md §S3.9).  The staged transport's win is measured AWAY under a non-mapped --load-mode: `-lm
+-    // dio`/`mlock`/`none` read 16.5 t/s where the mapped family reads 24.7 on the x16 box, and 9.4 against 14.3
+-    // on the 3-GPU box (the same 0.66 ratio), because the difference is the LOADER's host staging and nothing the
+-    // ring controls.  The loader is the only place it can be decided, and it has to be decided here: the request
+-    // is known from the parsed params, and the model is loaded below (the fit's `auto` decision comes later and
+-    // cannot reach the loader, which is why `auto` counts as a request).
+-    //
+-    // SCOPED TO A WINDOWED RUN ON PURPOSE.  With no window requested this sets nothing, so a non-windowed run
+-    // loads through exactly the path that ships today and the wider host-allocation policy stays where it belongs
+-    // (wip/host-memory-unification/).  An explicit LLAMA_LOAD_ANON_MLOCK=0/1 always wins in both directions.
+-    // The arm itself is Linux-only (anon mmap + mlock); off Linux a windowed run keeps the normal
+-    // staging path (issue #591).
+-#if defined(__linux__)
+-    if ((params.kv_resident_cells != 0 || !common_get_env("LLAMA_KV_RESIDENT_CELLS").empty()) &&
+-            common_get_env("LLAMA_LOAD_ANON_MLOCK").empty()) {
+-        common_set_env("LLAMA_LOAD_ANON_MLOCK", "1");
+-    }
+-#endif
+-
+     // --spec-draft-n-max is capped at 15 (a clamp, not an error).  There are two independent
+     // bounds, and they have different severities:
+     //
+diff --git a/ggml/src/CMakeLists.txt b/ggml/src/CMakeLists.txt
+index 522a5abff..c928f6647 100644
+--- a/ggml/src/CMakeLists.txt
++++ b/ggml/src/CMakeLists.txt
+@@ -195,6 +195,8 @@ add_library(ggml-base
+             ggml-alloc.c
+             ggml-backend.cpp
+             ggml-backend-meta.cpp
++            ggml-host-alloc.cpp
++            ggml-host-alloc.h
+             ggml-opt.cpp
+             ggml-threading.cpp
+             ggml-threading.h
+diff --git a/ggml/src/ggml-backend-impl.h b/ggml/src/ggml-backend-impl.h
+index f50ae76c0..746d9a0c2 100644
+--- a/ggml/src/ggml-backend-impl.h
++++ b/ggml/src/ggml-backend-impl.h
+@@ -473,6 +473,14 @@ extern "C" {
+ 
+         // Optional full-Meta-split compute scope (enter=true before subgraphs/allreduces, enter=false after).
+         void (*moe_cache_split_scope)(ggml_backend_t backend, bool enter);
++
++        // (optional) APPENDED: will this `set_tensor_async` call have copied the caller's host source into
++        // backend-owned stable staging BEFORE it returns (snapshot at issue)?  A true answer lets the
++        // scheduler skip the conservative split-backend synchronize for a copied host input: the caller may
++        // overwrite the source as soon as the call returns.  NULL / false = the conservative reading (the
++        // source stays live until the queued copy completes, so the scheduler drains the split backend).
++        bool (*set_tensor_async_snapshots)(ggml_backend_t backend, const struct ggml_tensor * tensor,
++                                           const void * data, size_t size);
+     };
+ 
+ 
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 7a4d1a84e..2a1968b18 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -10,6 +10,7 @@
+ 
+ #include "ggml-backend.h"
+ #include "ggml-backend-impl.h"
++#include "ggml-host-alloc.h"
+ #include "ggml-alloc.h"
+ #include "ggml-ext.h"
+ #include "ggml-impl.h"
+@@ -1279,10 +1280,22 @@ void ggml_backend_tensor_copy(const struct ggml_tensor * src, struct ggml_tensor
+         GGML_LOG_DEBUG("%s: warning: slow copy from %s to %s\n", __func__, ggml_backend_buffer_name(src->buffer), ggml_backend_buffer_name(dst->buffer));
+ #endif // NDEBUG
+         size_t nbytes = ggml_nbytes(src);
+-        void * data = malloc(nbytes);
++        ggml_host_alloc_desc desc{};
++        desc.scope     = GGML_HOST_ALLOC_SCOPE_DEVICE;
++        desc.size      = nbytes;
++        desc.alignment = 4096;
++        desc.portable  = true;
++        desc.mapped    = true;
++        desc.tag       = "tensor-copy";
++        ggml_host_alloc_t alloc = ggml_host_alloc_new(&desc);
++        void * data = alloc != nullptr ? ggml_host_alloc_host_ptr(alloc) : malloc(nbytes);
+         ggml_backend_tensor_get(src, data, 0, nbytes);
+         ggml_backend_tensor_set(dst, data, 0, nbytes);
+-        free(data);
++        if (alloc != nullptr) {
++            ggml_host_alloc_free(alloc);
++        } else {
++            free(data);
++        }
+     }
+ }
+ 
+@@ -4656,8 +4669,13 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+     if (sched->fast_async_host_input[split_backend_id] && sched->events[split_backend_id][sched->cur_copy] == NULL &&
+             ggml_backend_dev_type(ggml_backend_get_device(input_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU &&
+             ggml_backend_buffer_is_host(input_buf) && !ggml_backend_sched_is_host_weight(input) && ggml_nbytes(input) > 0) {
++        const bool snapshotted = split_backend->iface.set_tensor_async_snapshots != NULL &&
++            split_backend->iface.set_tensor_async_snapshots(split_backend, input_cpy, input->data, ggml_nbytes(input));
+         ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, ggml_nbytes(input));
+-        return true;
++        // The snapshot-at-issue contract: when the backend copied the host source before returning, the
++        // scheduler does not need to drain the split backend for this input (the caller may reuse the
++        // source immediately).  Without the contract, keep the conservative drain.
++        return !snapshotted;
+     }
+ 
+     if ((input->flags & GGML_TENSOR_FLAG_INPUT) ||
+diff --git a/ggml/src/ggml-cuda/allreduce-hip.cu b/ggml/src/ggml-cuda/allreduce-hip.cu
+index 30dffce3c..5086d66d4 100644
+--- a/ggml/src/ggml-cuda/allreduce-hip.cu
++++ b/ggml/src/ggml-cuda/allreduce-hip.cu
+@@ -567,30 +567,35 @@ struct ggml_cuda_ar_event_slot {
+ // CPU never touches the buffer -- only the device reads/writes via the mapped
+ // device pointer.
+ struct ggml_cuda_ar_host_mapping {
+-    uint8_t * host = nullptr;   // hipHostFree handle; also the H-side ptr for hipMemcpyAsync
++    ggml_host_alloc_t alloc = nullptr;   // unified DEVICE scope backing
++    uint8_t * host = nullptr;   // host-side ptr for hipMemcpyAsync
+     uint8_t * dev  = nullptr;   // device-side pointer for kernels / hipMemset
+ 
+-    hipError_t alloc(size_t bytes) {
+-        hipError_t rc = hipHostMalloc(reinterpret_cast<void **>(&host), bytes,
+-                                      hipHostMallocPortable | hipHostMallocMapped);
+-        if (rc != hipSuccess) {
+-            host = nullptr;
+-            return rc;
+-        }
+-        rc = hipHostGetDevicePointer(reinterpret_cast<void **>(&dev), host, 0);
+-        if (rc != hipSuccess) {
+-            CUDA_CHECK(hipHostFree(host));
++    hipError_t alloc_fn(size_t bytes) {
++        ggml_host_alloc_desc d{};
++        d.scope     = GGML_HOST_ALLOC_SCOPE_DEVICE;
++        d.size      = bytes;
++        d.alignment = 4096;
++        d.portable  = true;
++        d.mapped    = true;
++        d.tag       = "allreduce-host";
++        alloc = ggml_host_alloc_new(&d);
++        if (alloc == nullptr) {
+             host = nullptr;
+             dev  = nullptr;
++            return hipErrorOutOfMemory;
+         }
+-        return rc;
++        host = (uint8_t *) ggml_host_alloc_host_ptr(alloc);
++        dev  = (uint8_t *) ggml_host_alloc_dev_ptr(alloc);
++        return hipSuccess;
+     }
+ 
+     void free() {
+-        if (host) {
+-            CUDA_CHECK(hipHostFree(host));
+-            host = nullptr;
+-            dev  = nullptr;
++        if (alloc) {
++            ggml_host_alloc_free(alloc);
++            alloc = nullptr;
++            host  = nullptr;
++            dev   = nullptr;
+         }
+     }
+ };
+@@ -1402,7 +1407,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init_raw(
+     const size_t arrival_bytes =
+         (size_t)GGML_CUDA_AR_POOL_SIZE * n_devices *
+         GGML_CUDA_AR_KERNEL_BLOCKS * GGML_CUDA_AR_ARRIVAL_STRIDE;
+-    if (p->arrival.alloc(arrival_bytes) != hipSuccess) {
++    if (p->arrival.alloc_fn(arrival_bytes) != hipSuccess) {
+         GGML_LOG_ERROR("%s: alloc for arrival ring failed (%zu bytes)\n",
+                        __func__, arrival_bytes);
+         ggml_cuda_ar_pipeline_free(p);
+@@ -1419,7 +1424,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init_raw(
+         const size_t large_arrival_bytes =
+             (size_t)GGML_CUDA_AR_POOL_SIZE * n_devices *
+             GGML_CUDA_AR_LARGE_MAX_BLOCKS * GGML_CUDA_AR_ARRIVAL_STRIDE;
+-        if (p->large_arrival.alloc(large_arrival_bytes) != hipSuccess ||
++        if (p->large_arrival.alloc_fn(large_arrival_bytes) != hipSuccess ||
+             hipMemset(p->large_arrival.dev, 0, large_arrival_bytes) != hipSuccess) {
+             GGML_LOG_ERROR("%s: alloc/memset for large arrival ring failed\n", __func__);
+             ggml_cuda_ar_pipeline_free(p);
+@@ -1458,13 +1463,13 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init_raw(
+     }
+     p->spin_budget_cycles      = (uint64_t) p->spin_timeout_ms * (uint64_t) wall_khz;
+     p->spin_hard_budget_cycles = (uint64_t) p->spin_hard_ms    * (uint64_t) wall_khz;
+-    if (p->poison.alloc(64) != hipSuccess) {
++    if (p->poison.alloc_fn(64) != hipSuccess) {
+         GGML_LOG_ERROR("%s: alloc for spin-timeout poison flag failed\n", __func__);
+         ggml_cuda_ar_pipeline_free(p);
+         return nullptr;
+     }
+     *(int *) p->poison.host = 0;
+-    if (p->slow.alloc(64) != hipSuccess) {
++    if (p->slow.alloc_fn(64) != hipSuccess) {
+         GGML_LOG_ERROR("%s: alloc for spin-timeout slow flag failed\n", __func__);
+         ggml_cuda_ar_pipeline_free(p);
+         return nullptr;
+@@ -1476,7 +1481,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init_raw(
+     // the previous slot's. Indexed by (slot * buf_bytes) at the call site.
+     p->buf_bytes = GGML_CUDA_AR_MAX_BYTES;
+     const size_t host_wire_total = (size_t) GGML_CUDA_AR_POOL_SIZE * n_devices * p->buf_bytes;
+-    if (p->host_wire.alloc(host_wire_total) != hipSuccess) {
++    if (p->host_wire.alloc_fn(host_wire_total) != hipSuccess) {
+         GGML_LOG_ERROR("%s: alloc for staging failed (%zu bytes)\n",
+                        __func__, host_wire_total);
+         ggml_cuda_ar_pipeline_free(p);
+@@ -1541,7 +1546,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init_raw(
+     // cross-stream wait in copy_impl on the prior AR's add_kernel-done event.
+     for (size_t i = 0; i < n_devices; ++i) {
+         ggml_cuda_set_device(p->devices[i]);
+-        if (p->host_large[i].alloc(p->copy_bytes) != hipSuccess) {
++        if (p->host_large[i].alloc_fn(p->copy_bytes) != hipSuccess) {
+             GGML_LOG_ERROR("%s: alloc for large staging failed (%zu bytes)\n",
+                            __func__, p->copy_bytes);
+             ggml_cuda_ar_pipeline_free(p);
+diff --git a/ggml/src/ggml-cuda/allreduce.cu b/ggml/src/ggml-cuda/allreduce.cu
+index afa787462..6d24647a0 100644
+--- a/ggml/src/ggml-cuda/allreduce.cu
++++ b/ggml/src/ggml-cuda/allreduce.cu
+@@ -274,30 +274,35 @@ struct ggml_cuda_ar_event_slot {
+ // PointerForRegisteredMem is 0 and the host pointer can't be used as a
+ // device pointer.
+ struct ggml_cuda_ar_host_mapping {
+-    uint8_t * host = nullptr;   // cudaFreeHost handle; also the H-side ptr for cudaMemcpyAsync
++    ggml_host_alloc_t alloc = nullptr;   // unified DEVICE scope backing
++    uint8_t * host = nullptr;   // host-side ptr for cudaMemcpyAsync
+     uint8_t * dev  = nullptr;   // device-side pointer for kernels / cudaMemset
+ 
+-    cudaError_t alloc(size_t bytes) {
+-        cudaError_t rc = cudaHostAlloc(reinterpret_cast<void **>(&host), bytes,
+-                                       cudaHostAllocPortable | cudaHostAllocMapped);
+-        if (rc != cudaSuccess) {
+-            host = nullptr;
+-            return rc;
+-        }
+-        rc = cudaHostGetDevicePointer(reinterpret_cast<void **>(&dev), host, 0);
+-        if (rc != cudaSuccess) {
+-            CUDA_CHECK(cudaFreeHost(host));
++    cudaError_t alloc_fn(size_t bytes) {
++        ggml_host_alloc_desc d{};
++        d.scope     = GGML_HOST_ALLOC_SCOPE_DEVICE;
++        d.size      = bytes;
++        d.alignment = 4096;
++        d.portable  = true;
++        d.mapped    = true;
++        d.tag       = "allreduce-host";
++        alloc = ggml_host_alloc_new(&d);
++        if (alloc == nullptr) {
+             host = nullptr;
+             dev  = nullptr;
++            return cudaErrorMemoryAllocation;
+         }
+-        return rc;
++        host = (uint8_t *) ggml_host_alloc_host_ptr(alloc);
++        dev  = (uint8_t *) ggml_host_alloc_dev_ptr(alloc);
++        return cudaSuccess;
+     }
+ 
+     void free() {
+-        if (host) {
+-            CUDA_CHECK(cudaFreeHost(host));
+-            host = nullptr;
+-            dev  = nullptr;
++        if (alloc) {
++            ggml_host_alloc_free(alloc);
++            alloc = nullptr;
++            host  = nullptr;
++            dev   = nullptr;
+         }
+     }
+ };
+@@ -486,7 +491,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
+     const size_t arrival_bytes =
+         (size_t)GGML_CUDA_AR_POOL_SIZE * n_devices *
+         GGML_CUDA_AR_KERNEL_BLOCKS * GGML_CUDA_AR_ARRIVAL_STRIDE;
+-    if (p->arrival.alloc(arrival_bytes) != cudaSuccess) {
++    if (p->arrival.alloc_fn(arrival_bytes) != cudaSuccess) {
+         GGML_LOG_ERROR("%s: alloc for arrival ring failed (%zu bytes)\n",
+                        __func__, arrival_bytes);
+         ggml_cuda_ar_pipeline_free(p);
+@@ -506,7 +511,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
+     p->buf_bytes = GGML_CUDA_AR_MAX_BYTES;
+     const size_t host_buf_total = (size_t) GGML_CUDA_AR_POOL_SIZE * p->buf_bytes;
+     for (size_t i = 0; i < n_devices; ++i) {
+-        if (p->host_buf[i].alloc(host_buf_total) != cudaSuccess) {
++        if (p->host_buf[i].alloc_fn(host_buf_total) != cudaSuccess) {
+             GGML_LOG_ERROR("%s: alloc for staging failed (%zu bytes)\n",
+                            __func__, host_buf_total);
+             ggml_cuda_ar_pipeline_free(p);
+@@ -520,7 +525,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
+     // cross-stream wait in copy_impl on the prior AR's add_kernel-done event.
+     for (size_t i = 0; i < n_devices; ++i) {
+         ggml_cuda_set_device(p->devices[i]);
+-        if (p->host_large[i].alloc(p->copy_bytes) != cudaSuccess) {
++        if (p->host_large[i].alloc_fn(p->copy_bytes) != cudaSuccess) {
+             GGML_LOG_ERROR("%s: alloc for large staging failed (%zu bytes)\n",
+                            __func__, p->copy_bytes);
+             ggml_cuda_ar_pipeline_free(p);
+diff --git a/ggml/src/ggml-cuda/common-context.cuh b/ggml/src/ggml-cuda/common-context.cuh
+index 59f56abe9..f7bd6c32d 100644
+--- a/ggml/src/ggml-cuda/common-context.cuh
++++ b/ggml/src/ggml-cuda/common-context.cuh
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include "common.cuh"
++#include "ggml-host-alloc.h"
+ 
+ #include <array>
+ #include <memory>
+@@ -467,6 +468,7 @@ struct ggml_backend_cuda_context {
+     // frees it after the load -- so a later decode reuse of a slot recorded by that backend failed
+     // `hipEventSynchronize` with `hipErrorUnknown`.
+     struct splice_pin_slot {
++        ggml_host_alloc_t alloc = nullptr;
+         void *      buf = nullptr;
+         size_t      sz  = 0;
+         cudaEvent_t ev  = nullptr;
+@@ -1617,10 +1619,11 @@ struct ggml_backend_cuda_context {
+                 h2d_stage_size[s] = 0;
+                 h2d_stage_slab[s] = false;
+             }
+-            if (h2d_pin[s] != nullptr) {
+-                CUDA_CHECK(cudaFreeHost(h2d_pin[s]));
+-                h2d_pin[s]      = nullptr;
+-                h2d_pin_size[s] = 0;
++            if (h2d_pin_alloc[s] != nullptr) {
++                ggml_host_alloc_free(h2d_pin_alloc[s]);
++                h2d_pin_alloc[s] = nullptr;
++                h2d_pin[s]       = nullptr;
++                h2d_pin_size[s]  = 0;
+             }
+             if (h2d_pin_ev[s] != nullptr) {
+                 CUDA_CHECK(cudaEventDestroy(h2d_pin_ev[s]));
+@@ -1645,23 +1648,31 @@ struct ggml_backend_cuda_context {
+     // 1-D H2D'd on the copy stream.  A pageable buffer would make that copy block the host (so it could
+     // not be queued); the per-slot event guards reuse until the copy that read it has completed.
+     void * h2d_pin[H2D_STAGE_SLOTS]         = {};
++    ggml_host_alloc_t h2d_pin_alloc[H2D_STAGE_SLOTS] = {};
+     size_t h2d_pin_size[H2D_STAGE_SLOTS]    = {};
+     cudaEvent_t h2d_pin_ev[H2D_STAGE_SLOTS] = {};
+ 
+     void * h2d_pin_buffer(int slot, size_t size) {
+         GGML_ASSERT(slot >= 0 && slot < H2D_STAGE_SLOTS);
+         if (size > h2d_pin_size[slot]) {
+-            if (h2d_pin[slot] != nullptr) {
+-                CUDA_CHECK(cudaFreeHost(h2d_pin[slot]));
+-                h2d_pin[slot]      = nullptr;
+-                h2d_pin_size[slot] = 0;
++            if (h2d_pin_alloc[slot] != nullptr) {
++                ggml_host_alloc_free(h2d_pin_alloc[slot]);
++                h2d_pin_alloc[slot] = nullptr;
++                h2d_pin[slot]       = nullptr;
++                h2d_pin_size[slot]  = 0;
+             }
+-            void * p = nullptr;
+-            if (cudaMallocHost(&p, size) != cudaSuccess) {
+-                (void) cudaGetLastError(); // clear the sticky error
++            ggml_host_alloc_desc desc{};
++            desc.scope     = GGML_HOST_ALLOC_SCOPE_DEVICE;
++            desc.size      = size;
++            desc.alignment = 4096;
++            desc.portable  = true;
++            desc.mapped    = true;
++            desc.tag       = "h2d-pin";
++            h2d_pin_alloc[slot] = ggml_host_alloc_new(&desc);
++            if (h2d_pin_alloc[slot] == nullptr) {
+                 return nullptr;
+             }
+-            h2d_pin[slot]      = p;
++            h2d_pin[slot]      = ggml_host_alloc_host_ptr(h2d_pin_alloc[slot]);
+             h2d_pin_size[slot] = size;
+         }
+         if (h2d_pin_ev[slot] == nullptr) {
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu b/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu
+index d2b4c0d6b..6b3f3ad2c 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu
+@@ -1,4 +1,5 @@
+ #include "common-context.cuh"
++#include "ggml-host-alloc.h"
+ // MoE expert-cache callbacks + op-offload staging hooks (block 06/09) and the FA/H2D staging
+ // accounting.  Split out of ggml-cuda.cu (an upstream hub).
+ 
+@@ -255,7 +256,15 @@ static float cuda_h2d_gbps(int dev) {
+     bw[dev] = 0.0f;
+ 
+     const size_t sz = 512u << 20;
+-    void * h = malloc(sz);
++    ggml_host_alloc_desc hdesc{};
++    hdesc.scope     = GGML_HOST_ALLOC_SCOPE_DEVICE;
++    hdesc.size      = sz;
++    hdesc.alignment = 4096;
++    hdesc.portable  = true;
++    hdesc.mapped    = true;
++    hdesc.tag       = "h2d-calibration";
++    ggml_host_alloc_t h_alloc = ggml_host_alloc_new(&hdesc);
++    void * h = h_alloc != nullptr ? ggml_host_alloc_host_ptr(h_alloc) : nullptr;
+     void * d = nullptr;
+     // wip/slab-transient-absorption: a ONE-OFF 512 MiB probe run at load, AFTER the slab exists.  Serving
+     // it from the slab's arena (allocated before the cache sizes itself, then freed) removes a 512 MiB
+@@ -276,7 +285,7 @@ static float cuda_h2d_gbps(int dev) {
+                 CUDA_CHECK(cudaFree(d));
+             }
+         }
+-        free(h);
++        if (h_alloc != nullptr) { ggml_host_alloc_free(h_alloc); } else { free(h); }
+         return bw[dev];
+     }
+     memset(h, 1, sz);
+@@ -298,7 +307,7 @@ static float cuda_h2d_gbps(int dev) {
+     } else {
+         CUDA_CHECK(cudaFree(d));
+     }
+-    free(h);
++    if (h_alloc != nullptr) { ggml_host_alloc_free(h_alloc); } else { free(h); }
+     return bw[dev];
+ }
+ 
+@@ -345,19 +354,27 @@ float ggml_cuda_device_h2d_fill_gbps(int device, size_t piece) {
+     g_h2d_fill_piece[device] = piece;
+     g_h2d_fill_bw[device]   = 0.0f;
+ 
+-    void * h = nullptr;
++    ggml_host_alloc_desc hdesc{};
++    hdesc.scope     = GGML_HOST_ALLOC_SCOPE_DEVICE;
++    hdesc.size      = piece;
++    hdesc.alignment = 4096;
++    hdesc.portable  = true;
++    hdesc.mapped    = true;
++    hdesc.tag       = "fill-rate-probe";
++    ggml_host_alloc_t h_alloc = ggml_host_alloc_new(&hdesc);
++    if (h_alloc == nullptr) {
++        // A device-scope refusal falls back to a pageable buffer (which measures the same above 1 MiB on both
++        // boxes), keeping the probe a measurement rather than a refusal.
++        hdesc.scope = GGML_HOST_ALLOC_SCOPE_PAGEABLE;
++        h_alloc = ggml_host_alloc_new(&hdesc);
++    }
++    const bool pinned = hdesc.scope == GGML_HOST_ALLOC_SCOPE_DEVICE;
++    void * h = h_alloc != nullptr ? ggml_host_alloc_host_ptr(h_alloc) : nullptr;
+     void * d = nullptr;
+-    // Pinned on the host side: the host-expert tier's source is the pinned pool, so this is the copy the fill
+-    // really issues.  A failure falls back to pageable (which measures the same above 1 MiB on both boxes).
+-    const bool pinned = hipHostMalloc(&h, piece, hipHostMallocDefault) == hipSuccess;
+-    if (!pinned) {
+-        (void) hipGetLastError();
+-        h = malloc(piece);
+-    }
+     if (h == nullptr || cudaMalloc(&d, piece) != cudaSuccess) {
+         (void) cudaGetLastError();
+         if (d != nullptr) { (void) cudaFree(d); }
+-        if (h != nullptr) { if (pinned) { (void) hipHostFree(h); } else { free(h); } }
++        if (h_alloc != nullptr) { ggml_host_alloc_free(h_alloc); } else { free(h); }
+         GGML_LOG_INFO("%s: device %d: fill-rate probe REFUSED (allocation), the transport keeps the pre-existing "
+                       "rule\n", __func__, device);
+         return 0.0f;
+@@ -388,7 +405,7 @@ float ggml_cuda_device_h2d_fill_gbps(int device, size_t piece) {
+                   pinned ? "pinned" : "pageable", (long long) us[0], (long long) us[1], (long long) us[2],
+                   (long long) us[3], (long long) us[4]);
+     (void) cudaFree(d);
+-    if (pinned) { (void) hipHostFree(h); } else { free(h); }
++    if (h_alloc != nullptr) { ggml_host_alloc_free(h_alloc); } else { free(h); }
+     return g_h2d_fill_bw[device];
+ }
+ 
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-vmm-region.cu b/ggml/src/ggml-cuda/ggml-cuda-vmm-region.cu
+index 7372ba54c..1fa732f87 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-vmm-region.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-vmm-region.cu
+@@ -1,4 +1,5 @@
+ #include "common-context.cuh"
++#include "ggml-host-alloc.h"
+ // wip/kv-residency (TODO #117): the grow-only VMM region -- the O1 "fixed KV region" primitive.
+ // Contract, driver facts and the two traps: ggml-cuda-vmm-region.h.
+ //
+@@ -49,6 +50,7 @@ struct ggml_cuda_vmm_region {
+     void *   base    = nullptr;
+     std::vector<vmm_mapping> maps;
+     // pinned staging for a remap (grow-only, one unit's worth is enough for the sliding window)
++    ggml_host_alloc_t stage_alloc = nullptr;
+     void *   stage       = nullptr;
+     size_t   stage_bytes = 0;
+     // device scratch of the same size: a restore into a freshly mapped HOST-location chunk must go through a
+@@ -63,6 +65,7 @@ struct ggml_cuda_vmm_region {
+     std::vector<std::pair<CUmemGenericAllocationHandle, size_t>> credits;
+     // DIAGNOSTIC-only scratch for `vmm_fingerprint`: it must NOT use `stage`/`dev_stage`, which hold a flip's
+     // live payload (using them silently corrupted the staged bytes and made the instrument lie).
++    ggml_host_alloc_t probe_alloc = nullptr;
+     void *   probe_host       = nullptr;
+     size_t   probe_bytes      = 0;
+     void *   probe_dev        = nullptr;
+@@ -707,13 +710,24 @@ bool ggml_cuda_vmm_region_map_span(ggml_cuda_vmm_region * r, size_t off, size_t
+ // Grow the pinned scratch to hold `bytes` (the staged bytes of one mapping).
+ static bool vmm_ensure_stage(ggml_cuda_vmm_region * r, size_t bytes) {
+     if (bytes > r->stage_bytes) {
+-        if (r->stage != nullptr) { (void) cudaFreeHost(r->stage); r->stage = nullptr; r->stage_bytes = 0; }
+-        void * st = nullptr;
+-        if (cudaMallocHost(&st, bytes) != cudaSuccess) {
+-            (void) cudaGetLastError();
++        if (r->stage_alloc != nullptr) {
++            ggml_host_alloc_free(r->stage_alloc);
++            r->stage_alloc = nullptr;
++            r->stage = nullptr;
++            r->stage_bytes = 0;
++        }
++        ggml_host_alloc_desc desc{};
++        desc.scope     = GGML_HOST_ALLOC_SCOPE_DEVICE;
++        desc.size      = bytes;
++        desc.alignment = 4096;
++        desc.portable  = true;
++        desc.mapped    = true;
++        desc.tag       = "vmm-stage";
++        r->stage_alloc = ggml_host_alloc_new(&desc);
++        if (r->stage_alloc == nullptr) {
+             return false;
+         }
+-        r->stage = st;
++        r->stage = ggml_host_alloc_host_ptr(r->stage_alloc);
+         r->stage_bytes = bytes;
+     }
+     return true;
+@@ -870,13 +884,25 @@ static bool vmm_attach(ggml_cuda_vmm_region * r, size_t off, size_t bytes, bool
+ // re-check it later, so a mutation of the spill can be caught and localised.
+ static bool vmm_fingerprint(ggml_cuda_vmm_region * r, size_t off, size_t bytes, uint64_t * h, size_t * nz) {
+     if (bytes > r->probe_bytes) {
+-        if (r->probe_host != nullptr) { (void) cudaFreeHost(r->probe_host); r->probe_host = nullptr; }
++        if (r->probe_alloc != nullptr) { ggml_host_alloc_free(r->probe_alloc); r->probe_alloc = nullptr; }
++        r->probe_host = nullptr;
+         if (r->probe_dev  != nullptr) { (void) cudaFree(r->probe_dev);      r->probe_dev  = nullptr; }
+         r->probe_bytes = 0;
+-        if (cudaMallocHost(&r->probe_host, bytes) != cudaSuccess) { (void) cudaGetLastError(); return false; }
++        ggml_host_alloc_desc desc{};
++        desc.scope     = GGML_HOST_ALLOC_SCOPE_DEVICE;
++        desc.size      = bytes;
++        desc.alignment = 4096;
++        desc.portable  = true;
++        desc.mapped    = true;
++        desc.tag       = "vmm-probe-host";
++        r->probe_alloc = ggml_host_alloc_new(&desc);
++        if (r->probe_alloc == nullptr) {
++            return false;
++        }
++        r->probe_host = ggml_host_alloc_host_ptr(r->probe_alloc);
+         if (cudaMalloc(&r->probe_dev, bytes) != cudaSuccess) {
+             (void) cudaGetLastError();
+-            (void) cudaFreeHost(r->probe_host); r->probe_host = nullptr;
++            ggml_host_alloc_free(r->probe_alloc); r->probe_alloc = nullptr; r->probe_host = nullptr;
+             return false;
+         }
+         r->probe_bytes = bytes;
+@@ -1247,8 +1273,9 @@ void ggml_cuda_vmm_region_free(ggml_cuda_vmm_region * r) {
+     r->maps.clear();
+     r->mapped = 0;
+     r->mapped_host = 0;
+-    if (r->stage != nullptr) {
+-        (void) cudaFreeHost(r->stage);
++    if (r->stage_alloc != nullptr) {
++        ggml_host_alloc_free(r->stage_alloc);
++        r->stage_alloc = nullptr;
+         r->stage = nullptr;
+         r->stage_bytes = 0;
+     }
+@@ -1257,7 +1284,8 @@ void ggml_cuda_vmm_region_free(ggml_cuda_vmm_region * r) {
+         r->dev_stage = nullptr;
+         r->dev_stage_bytes = 0;
+     }
+-    if (r->probe_host != nullptr) { (void) cudaFreeHost(r->probe_host); r->probe_host = nullptr; }
++    if (r->probe_alloc != nullptr) { ggml_host_alloc_free(r->probe_alloc); r->probe_alloc = nullptr; }
++    r->probe_host = nullptr;
+     if (r->probe_dev  != nullptr) { (void) cudaFree(r->probe_dev);      r->probe_dev  = nullptr; }
+     {
+         std::lock_guard<std::mutex> lock(g_vmm_region_mtx);
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index af0e242a7..71fc7063d 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -3,6 +3,7 @@
+ #include "ggml-impl.h"
+ #include "ggml-moe-weighted-reduction.h"
+ #include "ggml-backend-impl.h"
++#include "ggml-host-alloc.h"
+ 
+ #if defined(GGML_USE_HIP) && defined(__linux__)
+ #include <hsa/hsa.h>
+@@ -258,27 +259,123 @@ static bool ggml_cuda_pinned_memory_disabled() {
+     return disabled;
+ }
+ 
+-static void * ggml_cuda_host_malloc(size_t size) {
++// Unified host-allocation hooks (ggml/src/ggml-host-alloc.h).  Installed once at backend init; the
++// core decides the backing (anonymous mmap + THP + mlock + HostRegister on Linux, the driver pool on
++// Windows or under the GGML_HOST_ALLOC_DRIVER=1 diagnostic) and calls these for the backend half.
++static void * ggml_cuda_host_alloc_driver_alloc(size_t size, bool portable, bool mapped) {
+     if (ggml_cuda_pinned_memory_disabled()) {
+         return nullptr;
+     }
+-
+ #if defined(_WIN32) && defined(GGML_USE_HIP)
+     ggml_cuda_win32_flush_active_comm(/*alloc=*/0);
+ #endif
+     void * ptr = nullptr;
+-    cudaError_t err = cudaMallocHost((void **) &ptr, size);
++    cudaError_t err;
++    if (portable || mapped) {
++        err = cudaHostAlloc(&ptr, size, // host-alloc-allow: CUDA driver-pool hook
++                (portable ? cudaHostAllocPortable : 0) | (mapped ? cudaHostAllocMapped : 0)); // host-alloc-allow
++    } else {
++        err = cudaMallocHost((void **) &ptr, size); // host-alloc-allow: CUDA driver-pool hook
++    }
+     if (err != cudaSuccess) {
+         // clear the error
+         (void)cudaGetLastError();
+-        GGML_LOG_DEBUG("%s: failed to allocate %.2f MiB of pinned memory: %s\n", __func__,
++        GGML_LOG_DEBUG("%s: failed to allocate %.2f MiB of driver pinned memory: %s\n", __func__,
+                            size / 1024.0 / 1024.0, cudaGetErrorString(err));
+         return nullptr;
+     }
+-
+     return ptr;
+ }
+ 
++static void ggml_cuda_host_alloc_driver_free(void * ptr) {
++    if (ptr == nullptr) {
++        return;
++    }
++    if (cudaFreeHost(ptr) != cudaSuccess) { // host-alloc-allow: CUDA driver-pool hook
++        (void)cudaGetLastError();
++    }
++}
++
++static bool ggml_cuda_host_alloc_register_mem(void * ptr, size_t size, bool readonly, bool portable,
++        bool * out_readonly) {
++    if (ggml_cuda_pinned_memory_disabled()) {
++        return false;
++    }
++#if CUDART_VERSION >= 11010 || defined(GGML_USE_MUSA) || defined(GGML_USE_HIP) || defined(GGML_USE_HGGC)
++    const unsigned int base_flags = cudaHostRegisterMapped | (portable ? cudaHostRegisterPortable : 0); // host-alloc-allow: CUDA register hook
++    bool actual_ro = readonly;
++    cudaError_t err = cudaHostRegister(ptr, size, base_flags | (readonly ? cudaHostRegisterReadOnly : 0)); // host-alloc-allow: CUDA register hook
++    if (err != cudaSuccess && readonly) {
++        // ReadOnly registration may be unsupported; fall back to the writable registration
++        (void)cudaGetLastError();
++        actual_ro = false;
++        err = cudaHostRegister(ptr, size, base_flags); // host-alloc-allow: CUDA register hook
++    }
++    if (out_readonly != nullptr) {
++        *out_readonly = actual_ro;
++    }
++    if (err != cudaSuccess) {
++        (void)cudaGetLastError();
++        GGML_LOG_DEBUG("%s: failed to register %.2f MiB of host memory: %s\n", __func__,
++                           size / 1024.0 / 1024.0, cudaGetErrorString(err));
++        return false;
++    }
++    return true;
++#else
++    (void) ptr;
++    (void) size;
++    (void) readonly;
++    (void) portable;
++    (void) out_readonly;
++    return false;
++#endif
++}
++
++static void ggml_cuda_host_alloc_unregister_mem(void * ptr, size_t size) {
++    (void) size;
++    if (cudaHostUnregister(ptr) != cudaSuccess) { // host-alloc-allow: CUDA register hook
++        (void)cudaGetLastError();
++    }
++}
++
++static void * ggml_cuda_host_alloc_device_ptr(const void * ptr) {
++    void * dev = nullptr;
++    if (cudaHostGetDevicePointer(&dev, (void *) ptr, 0) != cudaSuccess) {
++        (void)cudaGetLastError();
++        return nullptr;
++    }
++    return dev;
++}
++
++static void ggml_cuda_host_alloc_install_hooks() {
++    static std::once_flag once;
++    std::call_once(once, [] {
++        ggml_host_alloc_hooks hooks;
++        hooks.driver_alloc   = ggml_cuda_host_alloc_driver_alloc;
++        hooks.driver_free    = ggml_cuda_host_alloc_driver_free;
++        hooks.register_mem   = ggml_cuda_host_alloc_register_mem;
++        hooks.unregister_mem = ggml_cuda_host_alloc_unregister_mem;
++        hooks.device_ptr     = ggml_cuda_host_alloc_device_ptr;
++        ggml_host_alloc_set_hooks(&hooks);
++    });
++}
++
++static void * ggml_cuda_host_malloc(size_t size) {
++    ggml_cuda_host_alloc_install_hooks();
++    ggml_host_alloc_desc desc{};
++    desc.scope     = GGML_HOST_ALLOC_SCOPE_DEVICE;
++    desc.size      = size;
++    desc.alignment = 4096;
++    desc.portable  = true;
++    desc.mapped    = true;
++    desc.tag       = "cuda-host";
++    ggml_host_alloc_t a = ggml_host_alloc_new(&desc);
++    if (a == nullptr) {
++        return nullptr;
++    }
++    return ggml_host_alloc_host_ptr(a);
++}
++
+ static bool ggml_cuda_register_host_enabled() {
+ #if defined(_WIN32) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+     const int def = 1;
+@@ -2255,7 +2352,8 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+     // Release the splice-gather ring before its streams go away: the events were recorded on them.
+     for (auto & s : splice_pin_ring) {
+         if (s.ev != nullptr) { (void) cudaEventSynchronize(s.ev); CUDA_CHECK(cudaEventDestroy(s.ev)); }
+-        if (s.buf != nullptr) { CUDA_CHECK(hipHostFree(s.buf)); }
++        if (s.alloc != nullptr) { ggml_host_alloc_free(s.alloc); s.alloc = nullptr; }
++        s.buf = nullptr;
+     }
+     splice_pin_ring.clear();
+     // a lazy done event still pending on one of these streams is recorded before the stream goes away
+@@ -2463,7 +2561,12 @@ struct ggml_backend_cuda_buffer_context {
+     ~ggml_backend_cuda_buffer_context() {
+ #ifdef GGML_USE_HIP
+         if (staged_host_buf != nullptr) {
+-            CUDA_CHECK(cudaFreeHost(staged_host_buf));
++            ggml_host_alloc_t alloc = ggml_host_alloc_find(staged_host_buf);
++            if (alloc != nullptr) {
++                ggml_host_alloc_free(alloc);
++            } else {
++                GGML_LOG_WARN("%s: staged host buffer is not a unified allocation\n", __func__);
++            }
+         }
+         if (staged_stream != nullptr) {
+             CUDA_CHECK(cudaStreamDestroy(staged_stream));
+@@ -2600,6 +2703,7 @@ struct ggml_cuda_async_input_origin {
+ 
+ struct ggml_cuda_async_input_dev {
+     std::mutex  mtx;                 // serializes the ring bytes for this device
++    ggml_host_alloc_t alloc = nullptr;   // unified DEVICE scope ring (process lifetime)
+     char *      ring     = nullptr;  // pinned host ring
+     size_t      cap      = 0;
+     size_t      head     = 0;
+@@ -2705,25 +2809,23 @@ static ggml_cuda_async_input_origin & ggml_cuda_async_input_origin_locked(ggml_c
+ // synchronous path for this copy.
+ static bool ggml_cuda_async_input_arm_locked(ggml_cuda_async_input_dev & d, ggml_cuda_async_input_origin & o) {
+     if (d.ring == nullptr) {
+-#if defined(_WIN32) && defined(GGML_USE_HIP)
+-        // Lock order: d.mtx (caller) -> g_win32_comm_mtx (flush); flush never takes d.mtx.
+-        ggml_cuda_win32_flush_active_comm(/*alloc=*/0);
+-#endif
+-        if (cudaMallocHost((void **) &d.ring, GGML_CUDA_ASYNC_INPUT_RING) != cudaSuccess) {
+-            (void) cudaGetLastError();
++        ggml_host_alloc_desc desc{};
++        desc.scope     = GGML_HOST_ALLOC_SCOPE_DEVICE;
++        desc.size      = GGML_CUDA_ASYNC_INPUT_RING;
++        desc.alignment = 4096;
++        desc.portable  = true;
++        desc.mapped    = true;
++        desc.tag       = "async-input-ring";
++        d.alloc = ggml_host_alloc_new(&desc);
++        if (d.alloc == nullptr) {
+             d.ring = nullptr;
+             return false;
+         }
++        d.ring = (char *) ggml_host_alloc_host_ptr(d.alloc);
+         d.cap = GGML_CUDA_ASYNC_INPUT_RING;
+         if (g_async_input_batch) {
+-            void * dp = nullptr;
+-            if (cudaHostGetDevicePointer(&dp, d.ring, 0) == cudaSuccess) {
+-                d.ring_dev = (char *) dp;
+-                GGML_LOG_INFO("%s: device ring: batched graph-input uploads on (GGML_CUDA_ASYNC_INPUT_BATCH=0 disables)\n", __func__);
+-            } else {
+-                (void) cudaGetLastError();
+-                d.ring_dev = nullptr;
+-            }
++            d.ring_dev = (char *) ggml_host_alloc_dev_ptr(d.alloc);
++            GGML_LOG_INFO("%s: device ring: batched graph-input uploads on (GGML_CUDA_ASYNC_INPUT_BATCH=0 disables)\n", __func__);
+         }
+     }
+     if (o.ev == nullptr && cudaEventCreateWithFlags(&o.ev, cudaEventDisableTiming) != cudaSuccess) {
+@@ -3009,14 +3111,24 @@ static constexpr size_t ggml_cuda_pin_chunk_bytes = 64ull << 20;
+ static char * ggml_cuda_pin_chunk(int device, std::unique_lock<std::mutex> & lock) {
+     static std::mutex mutex[GGML_CUDA_MAX_DEVICES];
+     static void *     buf[GGML_CUDA_MAX_DEVICES] = {};
++    static ggml_host_alloc_t alloc[GGML_CUDA_MAX_DEVICES] = {};
+     static bool       failed[GGML_CUDA_MAX_DEVICES] = {};
+     lock = std::unique_lock<std::mutex>(mutex[device]);
+     if (buf[device] == nullptr && !failed[device]) {
+         ggml_cuda_set_device(device);
+-        if (cudaMallocHost(&buf[device], ggml_cuda_pin_chunk_bytes) != cudaSuccess) {
+-            (void) cudaGetLastError();
++        ggml_host_alloc_desc desc{};
++        desc.scope     = GGML_HOST_ALLOC_SCOPE_DEVICE;
++        desc.size      = ggml_cuda_pin_chunk_bytes;
++        desc.alignment = 4096;
++        desc.portable  = true;
++        desc.mapped    = true;
++        desc.tag       = "pin-chunk";
++        alloc[device] = ggml_host_alloc_new(&desc);
++        if (alloc[device] == nullptr) {
+             buf[device]    = nullptr;
+             failed[device] = true;
++        } else {
++            buf[device] = ggml_host_alloc_host_ptr(alloc[device]);
+         }
+     }
+     return (char *) buf[device];
+@@ -3040,7 +3152,15 @@ static size_t ggml_cuda_bounce_min() {
+ }
+ 
+ #if defined(GGML_USE_HIP) || defined(GGML_USE_CUDA)
+-static bool ggml_cuda_host_ptr_pageable(const void * ptr) {
++static bool ggml_cuda_host_ptr_pageable(const void * ptr, size_t len) {
++    // Range registry first: answers the unified DEVICE/LOCKED/PAGEABLE scopes without a
++    // cudaPointerGetAttributes round trip, and keeps the attribute fallback for foreign/caller pinned memory.
++    if (ptr != nullptr) {
++        const bool known = ggml_host_alloc_find(ptr) != nullptr;
++        if (known) {
++            return !ggml_host_alloc_is_device_accessible(ptr, len != 0 ? len : 1);
++        }
++    }
+     cudaPointerAttributes attr;
+     if (cudaPointerGetAttributes(&attr, ptr) != cudaSuccess) {
+         (void) cudaGetLastError();   // an unregistered host pointer is an error on some runtimes
+@@ -3048,6 +3168,27 @@ static bool ggml_cuda_host_ptr_pageable(const void * ptr) {
+     }
+     return attr.type != cudaMemoryTypeHost && attr.type != cudaMemoryTypeDevice && attr.type != cudaMemoryTypeManaged;
+ }
++
++// Synchronous D2H bounce through the unified pin chunk: a pageable destination must never be the target of a
++// bare cudaMemcpyAsync(DeviceToHost) (the runtime stages it through a shared internal bounce and tears / is
++// 1.7-4.5x slower on ROCm).  Strengthens the caller's stream ordering (waits for the copy) but is safe.
++static bool ggml_cuda_d2h_bounce(int device, const char * src, void * data, size_t nbytes, cudaStream_t stream) {
++    if (nbytes == 0) {
++        return true;
++    }
++    std::unique_lock<std::mutex> lock;
++    char * pin = ggml_cuda_pin_chunk(device, lock);
++    if (pin == nullptr) {
++        return false;   // caller falls back to the direct copy (old behaviour on pinned exhaustion)
++    }
++    for (size_t done = 0; done < nbytes; done += ggml_cuda_pin_chunk_bytes) {
++        const size_t n = std::min(ggml_cuda_pin_chunk_bytes, nbytes - done);
++        CUDA_CHECK(cudaMemcpyAsync(pin, src + done, n, cudaMemcpyDeviceToHost, stream));
++        CUDA_CHECK(cudaStreamSynchronize(stream));
++        memcpy((char *) data + done, pin, n);
++    }
++    return true;
++}
+ #if defined(_WIN32) && defined(GGML_USE_HIP)
+ // On Windows WDDM/HIP, a VMM region (`--kv-window`) only grants OWNER access, and `hipMemcpyAsync` between a
+ // device's VMM VA and a `hipHostMalloc` buffer allocated on a DIFFERENT device aborts with `unspecified launch
+@@ -3064,7 +3205,10 @@ static bool ggml_cuda_win32_host_ptr_foreign(int device, const void * ptr) {
+ #else
+ // vendors/musa.h has no cudaPointerGetAttributes/cudaMemoryType* aliases; keep the MUSA transport direct rather
+ // than add untested defines (the bounce is a ROCm win).  The threshold also makes the call sites short-circuit.
+-static bool ggml_cuda_host_ptr_pageable(const void * /*ptr*/) { return false; }
++static bool ggml_cuda_host_ptr_pageable(const void * /*ptr*/, size_t /*len*/) { return false; }
++static bool ggml_cuda_d2h_bounce(int /*device*/, const char * /*src*/, void * /*data*/, size_t /*nbytes*/, cudaStream_t /*stream*/) {
++    return false;
++}
+ #endif
+ 
+ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+@@ -3095,7 +3239,7 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
+ #if defined(_WIN32) && defined(GGML_USE_HIP)
+         (ctx->vmm_region != nullptr && ggml_cuda_win32_host_ptr_foreign(ctx->device, data)) ||
+ #endif
+-        (size >= ggml_cuda_bounce_min() && ggml_cuda_host_ptr_pageable(data));
++        (size >= ggml_cuda_bounce_min() && ggml_cuda_host_ptr_pageable(data, size));
+     if (need_bounce && (pin = ggml_cuda_pin_chunk(ctx->device, lock)) != nullptr) {
+         for (size_t done = 0; done < size; done += ggml_cuda_pin_chunk_bytes) {
+             const size_t n = std::min(ggml_cuda_pin_chunk_bytes, size - done);
+@@ -3132,7 +3276,7 @@ static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, co
+ #if defined(_WIN32) && defined(GGML_USE_HIP)
+         (ctx->vmm_region != nullptr && ggml_cuda_win32_host_ptr_foreign(ctx->device, data)) ||
+ #endif
+-        (size >= ggml_cuda_bounce_min() && ggml_cuda_host_ptr_pageable(data));
++        (size >= ggml_cuda_bounce_min() && ggml_cuda_host_ptr_pageable(data, size));
+     if (need_bounce && (pin = ggml_cuda_pin_chunk(ctx->device, lock)) != nullptr) {
+         for (size_t done = 0; done < size; done += ggml_cuda_pin_chunk_bytes) {
+             const size_t n = std::min(ggml_cuda_pin_chunk_bytes, size - done);
+@@ -3162,21 +3306,31 @@ static const bool ggml_cuda_stage_pin_on = [] {
+ static char * ggml_cuda_stage_pin(int device, size_t need, std::unique_lock<std::mutex> & lock) {
+     static std::mutex mutex[GGML_CUDA_MAX_DEVICES];
+     static void *     buf[GGML_CUDA_MAX_DEVICES] = {};
++    static ggml_host_alloc_t alloc[GGML_CUDA_MAX_DEVICES] = {};
+     static size_t     cap[GGML_CUDA_MAX_DEVICES] = {};
+     lock = std::unique_lock<std::mutex>(mutex[device]);
+     if (cap[device] >= need) {
+         return (char *) buf[device];
+     }
+-    if (buf[device] != nullptr) {
+-        (void) cudaFreeHost(buf[device]);
++    if (alloc[device] != nullptr) {
++        ggml_host_alloc_free(alloc[device]);
++        alloc[device] = nullptr;
+         buf[device] = nullptr;
+         cap[device] = 0;
+     }
+-    if (cudaMallocHost(&buf[device], need) != cudaSuccess) {
+-        (void) cudaGetLastError();
++    ggml_host_alloc_desc desc{};
++    desc.scope     = GGML_HOST_ALLOC_SCOPE_DEVICE;
++    desc.size      = need;
++    desc.alignment = 4096;
++    desc.portable  = true;
++    desc.mapped    = true;
++    desc.tag       = "stage-pin";
++    alloc[device] = ggml_host_alloc_new(&desc);
++    if (alloc[device] == nullptr) {
+         buf[device] = nullptr;
+         return nullptr;
+     }
++    buf[device] = ggml_host_alloc_host_ptr(alloc[device]);
+     cap[device] = need;
+     return (char *) buf[device];
+ }
+@@ -3209,8 +3363,18 @@ static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
+             pin = ggml_cuda_stage_pin(ctx->device, need, lock);
+         }
+         const bool one_shot = pin == nullptr;
++        ggml_host_alloc_t pin_alloc = nullptr;
+         if (one_shot) {
+-            CUDA_CHECK(cudaMallocHost(&pin, need));
++            ggml_host_alloc_desc desc{};
++            desc.scope     = GGML_HOST_ALLOC_SCOPE_DEVICE;
++            desc.size      = need;
++            desc.alignment = 4096;
++            desc.portable  = true;
++            desc.mapped    = true;
++            desc.tag       = "tensor-2d-oneshot";
++            pin_alloc = ggml_host_alloc_new(&desc);
++            GGML_ASSERT(pin_alloc != nullptr && "failed to allocate one-shot 2-D staging buffer");
++            pin = ggml_host_alloc_host_ptr(pin_alloc);
+         }
+         if (stride_tensor == size) {
+             for (size_t e = 0; e < n_copies; ++e) {
+@@ -3224,7 +3388,7 @@ static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
+         }
+         CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+         if (one_shot) {
+-            CUDA_CHECK(cudaFreeHost(pin));   // a cached staging buffer is kept for the next tensor
++            ggml_host_alloc_free(pin_alloc);   // a cached staging buffer is kept for the next tensor
+         }
+         return;
+     }
+@@ -3997,25 +4161,30 @@ static float ggml_cuda_kv_region_spill_read_gbps(int device) {
+     sz = std::max(sz, (size_t) (128u << 20));
+     sz = std::min(sz, (size_t) (256u << 20));
+ 
+-    char * h = nullptr;
+-    if (cudaHostAlloc(&h, sz, cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess) {
+-        (void) cudaGetLastError();
++    ggml_host_alloc_desc desc{};
++    desc.scope     = GGML_HOST_ALLOC_SCOPE_DEVICE;
++    desc.size      = sz;
++    desc.alignment = 4096;
++    desc.portable  = true;
++    desc.mapped    = true;
++    desc.tag       = "kv-spill-read-probe";
++    ggml_host_alloc_t h_alloc = ggml_host_alloc_new(&desc);
++    if (h_alloc == nullptr) {
+         return 0.0f;
+     }
++    char * h = (char *) ggml_host_alloc_host_ptr(h_alloc);
+     memset(h, 0x5a, sz);
+-    void * hd = nullptr;
++    void * hd = ggml_host_alloc_dev_ptr(h_alloc);
+     unsigned * sink = nullptr;
+-    if (cudaHostGetDevicePointer(&hd, h, 0) != cudaSuccess ||
+-        cudaMalloc(&sink, sizeof(unsigned)) != cudaSuccess) {
++    if (cudaMalloc(&sink, sizeof(unsigned)) != cudaSuccess) {
+         (void) cudaGetLastError();
+-        if (sink != nullptr) { (void) cudaFree(sink); }
+-        (void) cudaFreeHost(h);
++        ggml_host_alloc_free(h_alloc);
+         return 0.0f;
+     }
+     if (cudaDeviceSynchronize() != cudaSuccess) {
+         (void) cudaGetLastError();
+         (void) cudaFree(sink);
+-        (void) cudaFreeHost(h);
++        ggml_host_alloc_free(h_alloc);
+         return 0.0f;
+     }
+     const int64_t t0 = ggml_time_us();
+@@ -4026,7 +4195,7 @@ static float ggml_cuda_kv_region_spill_read_gbps(int device) {
+     }
+     const double dt = (double) (ggml_time_us() - t0) * 1e-6;
+     (void) cudaFree(sink);
+-    (void) cudaFreeHost(h);
++    ggml_host_alloc_free(h_alloc);
+     if (ok && dt > 0.0) {
+         bw[device] = (float) ((double) sz / dt / 1e9);   // GB/s, 1e9 bytes
+         GGML_LOG_INFO("%s: device %d: in-place host read (a spilled KV cell) measures %.2f GB/s over %.1f MiB\n",
+@@ -4283,7 +4452,8 @@ static bool ggml_cuda_kv_spill_skip(int tensor_index);
+ // LLAMA_KV_STAGE_VERIFY (the byte-compare oracle), LLAMA_KV_STAGE_MIRROR_FAULT (refuse every fill).
+ 
+ struct ggml_cuda_kv_stage_seg {
+-    char * base     = nullptr;   // mmap + MADV_HUGEPAGE, then cudaHostRegister(Portable|Mapped)
++    ggml_host_alloc_t alloc = nullptr;   // unified DEVICE scope (mmap+THP+mlock+register, or driver-pool A/B arm)
++    char * base     = nullptr;   // ggml_host_alloc_host_ptr(alloc)
+     char * base_dev = nullptr;   // the device alias (UVA: the host pointer is the device address)
+     size_t bytes    = 0;         // pinned
+     size_t stride   = 0;         // bytes per stream (`bytes / ne2`)
+@@ -4338,27 +4508,24 @@ static bool ggml_cuda_kv_stage_hostalloc() {
+     return on;
+ }
+ 
++static bool ggml_cuda_kv_stage_mlock() {
++    static const bool on = [] {
++        const char * e = getenv("LLAMA_KV_STAGE_MLOCK");
++        return e == nullptr || e[0] == '\0' || atoi(e) != 0;
++    }();
++    return on;
++}
++
+ static void ggml_cuda_kv_stage_seg_release(ggml_cuda_kv_stage_seg & s) {
+-    if (s.base == nullptr) {
+-        return;
++    if (s.alloc != nullptr) {
++        ggml_host_alloc_free(s.alloc);
+     }
+-    if (ggml_cuda_kv_stage_hostalloc()) {
+-        (void) cudaFreeHost(s.base);
+-        (void) cudaGetLastError();
+-        s.base = s.base_dev = nullptr;
+-        s.bytes = s.stride = s.valid = 0;
+-        return;
+-    }
+-#if defined(__linux__)
+-    (void) cudaHostUnregister(s.base);
+-    (void) cudaGetLastError();
+-    (void) munlock(s.base, s.bytes);   // S3: undo the explicit mlock taken in seg_grow (ROCm #14771)
+-    munmap(s.base, s.bytes);
+-#else
+-    (void) cudaFreeHost(s.base);
+-#endif
+-    s.base = s.base_dev = nullptr;
+-    s.bytes = s.stride = s.valid = 0;
++    s.alloc    = nullptr;
++    s.base     = nullptr;
++    s.base_dev = nullptr;
++    s.bytes    = 0;
++    s.stride   = 0;
++    s.valid    = 0;
+ }
+ 
+ // Grow one segment to `need` bytes per stream (kept: the bytes already valid).  A growth REPLACES the
+@@ -4384,75 +4551,26 @@ static bool ggml_cuda_kv_stage_seg_grow(ggml_cuda_kv_stage_seg & s, const size_t
+     }
+     ggml_cuda_set_device(device);
+ 
+-    char * base = nullptr;
+     const bool hostalloc = ggml_cuda_kv_stage_hostalloc();
+-#if defined(_WIN32) && defined(GGML_USE_HIP)
+-    // On Windows both hostalloc and fallback branches call cudaMallocHost; flush before allocating.
+-    ggml_cuda_win32_flush_active_comm(/*alloc=*/0);
+-#endif
+-    if (hostalloc) {
+-        if (cudaMallocHost((void **) &base, total) != cudaSuccess) {
+-            (void) cudaGetLastError();
+-            return false;
+-        }
+-    } else
+-#if defined(__linux__)
+-    {
+-    base = (char *) mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+-    if (base == MAP_FAILED) {
+-        (void) cudaGetLastError();
+-        return false;
+-    }
+-    (void) madvise(base, total, MADV_HUGEPAGE);   // best effort; no THP is only the historical pin cost
+-    // NOT memset here, on purpose: a host touch (added to pre-fault huge pages, hoping for the probes' 55.8 GB/s)
+-    // measured NO change in either the fill rate or the decode rate -- the DMA reaches 55.3 GB/s from a mapping
+-    // whose pages were first written by the copy engine -- and it costs host memory bandwidth at every growth.
+-    }
+-#else
+-    {
+-    if (cudaMallocHost((void **) &base, total) != cudaSuccess) {
+-        (void) cudaGetLastError();
+-        return false;
+-    }
+-    }
+-#endif
+-    // LINUX ONLY, and so is the `cudaHostRegister` beside it: `mlock`/`munlock` are POSIX, and this file
+-    // includes `<cerrno>`, `<cstring>` and `<sys/mman.h>` under `!defined(_WIN32)`, so an unguarded block here
+-    // is a Windows build error (`mlock`/`strerror`/`errno` all undeclared -- GitHub issue #426, where it stopped
+-    // `ggml-cuda.cu` on every Windows HIP build).  Off Linux the `!hostalloc` branch above did NOT mmap: it
+-    // allocated through `cudaMallocHost`, i.e. a driver-pool buffer that is pinned and device-mapped already --
+-    // exactly the hostalloc arm -- so there is nothing here to lock and nothing to register.
+-#if defined(__linux__)
+-    if (!hostalloc) {
+-    // wip/adaptive-kv-stream-comparison S3: `hipHostRegister` is NOT a pin on ROCm -- the range stays a GUP/userptr
+-    // BO on the normal LRU (VmLck/VmPin 0, ROCm issue #14771), and a reclaim path can re-populate or evict it while
+-    // the copy engine is streaming, which is the class of stall ROCm issue #12528 measures (pinning drives KFD
+-    // queue eviction).  So take the pin we thought we had: MCL_CURRENT|MCL_FUTURE on just this range.  This is OUR
+-    // allocation, so it is ours to lock; `LLAMA_KV_STAGE_MLOCK=0` is the A/B arm.
+-    {
+-        static const bool mlock_on = [] {
+-            const char * e = getenv("LLAMA_KV_STAGE_MLOCK");
+-            return e == nullptr || e[0] == '\0' || atoi(e) != 0;
+-        }();
+-        if (mlock_on && mlock(base, total) != 0) {
+-            GGML_LOG_WARN("%s: device %d: the stage mirror could not lock %.2f MiB (mlock: %s); it stays a "
+-                          "reclaimable registered range, which ROCm may evict mid-fill (rocm-systems #14771)\n",
+-                          __func__, device, (double) total / 1048576.0, strerror(errno));
+-        }
+-    }
+-    if (cudaHostRegister(base, total, cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess) {
+-        (void) cudaGetLastError();
+-        munmap(base, total);
++    ggml_host_alloc_desc d{};
++    d.scope       = GGML_HOST_ALLOC_SCOPE_DEVICE;
++    d.size        = total;
++    d.alignment   = 2u << 20;
++    d.portable    = true;
++    d.mapped      = true;
++    d.driver_pool = hostalloc;
++    d.no_lock     = !ggml_cuda_kv_stage_mlock();
++    d.tag         = "kv-stage";
++    // NOT pre-faulted with a memset: a host touch measured no change in either the fill rate or the decode
++    // rate, and it costs host memory bandwidth at every growth.  The unified allocator owns the pages
++    // (anonymous mmap + THP + mlock + HostRegister; or the driver-pool arm under LLAMA_KV_STAGE_HOSTALLOC).
++    ggml_host_alloc_t alloc = ggml_host_alloc_new(&d);
++    if (alloc == nullptr) {
+         return false;
+     }
+-    }   // !hostalloc: an anonymous Linux mapping -- the pin and the registration are what make it DMA-able
+-#endif // defined(__linux__)
+-    void * dev = nullptr;
+-    if (cudaHostGetDevicePointer(&dev, base, 0) != cudaSuccess) {
+-        // UVA: the host pointer IS the device address.  An unavailable alias is not a failure.
+-        (void) cudaGetLastError();
+-        dev = base;
+-    }
++    char * base = (char *) ggml_host_alloc_host_ptr(alloc);
++    char * dev  = (char *) ggml_host_alloc_dev_ptr(alloc);
++
+     // Keep what is already valid, per stream, at the NEW stride.
+     if (s.base != nullptr) {
+         for (size_t st = 0; st < n; ++st) {
+@@ -4463,8 +4581,9 @@ static bool ggml_cuda_kv_stage_seg_grow(ggml_cuda_kv_stage_seg & s, const size_t
+         *pinned -= s.bytes;
+         ggml_cuda_kv_stage_seg_release(s);
+     }
++    s.alloc    = alloc;
+     s.base     = base;
+-    s.base_dev = (char *) dev;
++    s.base_dev = dev;
+     s.bytes    = total;
+     s.stride   = want;
+     *pinned   += total;
+@@ -6507,9 +6626,12 @@ static void ggml_cuda_rows_to_host(int device, const char * name, const char * s
+     };
+ 
+     if (stride_tensor == size && stride_data == size) {   // a tight block is ONE 1-D copy
+-        check(cudaMemcpyAsync(data, src, (n_copies - 1) * stride_tensor + size, cudaMemcpyDeviceToHost, stream));
+-        if (sync) {
+-            check(cudaStreamSynchronize(stream));
++        const size_t total = (n_copies - 1) * stride_tensor + size;
++        if (!ggml_cuda_host_ptr_pageable(data, total) || !ggml_cuda_d2h_bounce(device, src, data, total, stream)) {
++            check(cudaMemcpyAsync(data, src, total, cudaMemcpyDeviceToHost, stream));
++            if (sync) {
++                check(cudaStreamSynchronize(stream));
++            }
+         }
+         ggml_cuda_d2h_census(name, "tight", device, size, n_copies, stride_tensor, stride_data, sync);
+         return;
+@@ -6547,6 +6669,13 @@ static void ggml_cuda_rows_to_host(int device, const char * name, const char * s
+         win32_pin = ggml_cuda_pin_chunk(device, win32_pin_lock);
+     }
+ #endif
++    const size_t row_span = n_copies > 0 ? (n_copies - 1) * stride_data + size : 0;
++    const bool pageable_data = ggml_cuda_host_ptr_pageable(data, row_span);
++    std::unique_lock<std::mutex> pageable_pin_lock;
++    char * pageable_pin = nullptr;
++    if (pageable_data) {
++        pageable_pin = ggml_cuda_pin_chunk(device, pageable_pin_lock);
++    }
+     for (size_t e = 0; e < n_copies; ++e) {
+ #if defined(_WIN32) && defined(GGML_USE_HIP)
+         if (win32_pin != nullptr) {
+@@ -6555,7 +6684,11 @@ static void ggml_cuda_rows_to_host(int device, const char * name, const char * s
+             memcpy((char *) data + e * stride_data, win32_pin, size);
+         } else
+ #endif
+-        {
++        if (pageable_pin != nullptr) {
++            check(cudaMemcpyAsync(pageable_pin, src + e * stride_tensor, size, cudaMemcpyDeviceToHost, stream));
++            check(cudaStreamSynchronize(stream));
++            memcpy((char *) data + e * stride_data, pageable_pin, size);
++        } else {
+             check(cudaMemcpyAsync((char *) data + e * stride_data, src + e * stride_tensor, size, cudaMemcpyDeviceToHost, stream));
+         }
+     }
+@@ -6635,7 +6768,7 @@ static void ggml_backend_cuda_kv_region_rows_from_host(ggml_backend_cuda_buffer_
+             return;
+         }
+     }
+-    if (foreign_pinned || ggml_cuda_host_ptr_pageable(data)) {
++    if (foreign_pinned || ggml_cuda_host_ptr_pageable(data, size)) {
+         for (size_t e = 0; e < n_copies; ++e) {
+             ggml_backend_cuda_buffer_set_tensor(buffer, tensor, (const char *) data + e * stride_data,
+                     offset + e * stride_tensor, size);
+@@ -10507,7 +10640,12 @@ static bool ggml_backend_buft_is_cuda_host(ggml_backend_buffer_type_t buft) {
+ 
+ static void ggml_backend_cuda_host_buffer_free_buffer(ggml_backend_buffer_t buffer) {
+     ggml_cuda_mmb_fp8_invalidate_buffer(buffer, -1, buffer->context, buffer->size);
+-    CUDA_CHECK(cudaFreeHost(buffer->context));
++    ggml_host_alloc_t alloc = ggml_host_alloc_find(buffer->context);
++    if (alloc != nullptr) {
++        ggml_host_alloc_free(alloc);
++    } else {
++        GGML_LOG_WARN("%s: host buffer is not a unified allocation\n", __func__);
++    }
+ }
+ 
+ static ggml_backend_buffer_t ggml_backend_cuda_host_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+@@ -10634,6 +10772,7 @@ ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type() {
+ // Windows keeps the one-shot pinned allocation: `mmap`/`cudaHostRegister` over a reserved range is a
+ // POSIX-only shape here, and the Windows arm is not exercised by this campaign's gates.
+ struct ggml_backend_cuda_kv_pool_mirror_ctx {
++    ggml_host_alloc_t alloc = nullptr;   // unified growable DEVICE scope (or full driver arm on Windows)
+     void * base  = nullptr;   // the contiguous reservation (page aligned)
+     size_t size  = 0;         // the reserved extent (a whole number of units, >= the buffer size)
+     size_t unit  = 0;         // grow granularity
+@@ -10678,26 +10817,11 @@ static void ggml_backend_cuda_kv_pool_mirror_buffer_free_buffer(ggml_backend_buf
+     if (ctx == nullptr) {
+         return;
+     }
+-    if (ctx->full) {
+-        CUDA_CHECK(cudaFreeHost(ctx->base));
+-    }
+-#if !defined(_WIN32)
+-    else {
+-        for (size_t i = 0; i < ctx->mapped.size(); ++i) {
+-            if (!ctx->mapped[i]) {
+-                continue;
+-            }
+-            const size_t off = i * ctx->unit;
+-            const cudaError_t err = cudaHostUnregister((char *) ctx->base + off);
+-            if (err != cudaSuccess) {
+-                (void) cudaGetLastError();
+-            }
+-        }
+-        if (munmap(ctx->base, ctx->size) != 0) {
+-            GGML_LOG_WARN("%s: munmap of the KV pool mirror failed: %s\n", __func__, strerror(errno));
+-        }
++    if (ctx->alloc != nullptr) {
++        ggml_host_alloc_free(ctx->alloc);
++        ctx->alloc = nullptr;
++        ctx->base  = nullptr;
+     }
+-#endif
+     delete ctx;
+ }
+ 
+@@ -10756,19 +10880,9 @@ static bool ggml_backend_cuda_kv_pool_mirror_ensure(
+         if (!ggml_cuda_kv_spill_allow(len)) {
+             return false;
+         }
+-        void * p = mmap((char *) ctx->base + uoff, len, PROT_READ | PROT_WRITE,
+-                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+-        if (p != (char *) ctx->base + uoff) {
+-            GGML_LOG_ERROR("%s: mmap of a %.2f MiB KV pool mirror unit at %.2f MiB failed: %s\n", __func__,
+-                    (double) len / 1048576.0, (double) uoff / 1048576.0, strerror(errno));
+-            return false;
+-        }
+-        const cudaError_t err = cudaHostRegister(p, len, 0);
+-        if (err != cudaSuccess) {
+-            (void) cudaGetLastError();
+-            GGML_LOG_ERROR("%s: failed to pin a %.2f MiB KV pool mirror unit at %.2f MiB: %s\n", __func__,
+-                    (double) len / 1048576.0, (double) uoff / 1048576.0, cudaGetErrorString(err));
+-            (void) mmap(p, len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
++        if (!ggml_host_alloc_pin_range(ctx->alloc, uoff, len)) {
++            GGML_LOG_ERROR("%s: failed to map/pin a %.2f MiB KV pool mirror unit at %.2f MiB\n", __func__,
++                    (double) len / 1048576.0, (double) uoff / 1048576.0);
+             return false;
+         }
+         ctx->mapped[i] = 1;
+@@ -10896,30 +11010,41 @@ static const ggml_backend_buffer_i ggml_backend_cuda_kv_pool_mirror_buffer_i = {
+ static ggml_backend_buffer_t ggml_backend_cuda_kv_pool_mirror_buffer_type_alloc_buffer(
+         ggml_backend_buffer_type_t buft, size_t size) {
+     auto * ctx = new ggml_backend_cuda_kv_pool_mirror_ctx();
++    ctx->unit = ggml_cuda_kv_pool_mirror_unit();
+ #if defined(_WIN32)
+-    const cudaError_t err = cudaMallocHost(&ctx->base, size);
+-    if (err != cudaSuccess) {
+-        (void) cudaGetLastError();
+-        GGML_LOG_ERROR("%s: failed to pin %.2f MiB for the KV pool mirror: %s\n", __func__,
+-                (double) size / 1048576.0, cudaGetErrorString(err));
+-        delete ctx;
+-        return nullptr;
+-    }
+     ctx->size = size;
+     ctx->full = true;
+ #else
+-    ctx->unit = ggml_cuda_kv_pool_mirror_unit();
+     ctx->size = ((size + ctx->unit - 1) / ctx->unit) * ctx->unit;
+-    void * base = mmap(nullptr, ctx->size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+-    if (base == MAP_FAILED) {
+-        GGML_LOG_ERROR("%s: failed to reserve %.2f MiB of VA for the KV pool mirror: %s\n", __func__,
+-                (double) ctx->size / 1048576.0, strerror(errno));
++    ctx->full = false;
++#endif
++    ggml_host_alloc_desc d{};
++    d.scope       = GGML_HOST_ALLOC_SCOPE_DEVICE;
++    d.size        = ctx->size;
++    d.alignment   = 4096;
++    d.growable    = !ctx->full;
++    d.noreserve   = false;
++    d.no_lock     = false;   // mlock per unit: the mirror is a real reservation, not a reclaimable registered range
++    d.one_address = true;    // the mirror relies on host pointer == device pointer (UVA, measured)
++#if defined(_WIN32)
++    d.portable    = false;   // preserve the historical full-arm cudaMallocHost shape
++    d.mapped      = false;
++#else
++    d.portable    = true;
++    d.mapped      = true;
++#endif
++    d.tag         = "kv-pool-mirror";
++    ctx->alloc = ggml_host_alloc_new(&d);
++    if (ctx->alloc == nullptr) {
++        GGML_LOG_ERROR("%s: failed to reserve %.2f MiB for the KV pool mirror\n", __func__,
++                (double) ctx->size / 1048576.0);
+         delete ctx;
+         return nullptr;
+     }
+-    ctx->base = base;
+-    ctx->mapped.assign(ctx->size / ctx->unit, 0);
+-#endif
++    ctx->base = ggml_host_alloc_host_ptr(ctx->alloc);
++    if (!ctx->full) {
++        ctx->mapped.assign(ctx->size / ctx->unit, 0);
++    }
+     ggml_backend_buffer_t buffer = ggml_backend_buffer_init(
+             buft, ggml_backend_cuda_kv_pool_mirror_buffer_i, ctx, size);
+     return buffer;
+@@ -11739,8 +11864,9 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
+     // Snapshot through the pinned upload ring instead: a ring slot is not reused until the ring wraps, and
+     // the wrap is guarded by a device sync.  Unconditional -- this is a correctness fix, not an async-path
+     // optimisation.
+-    if (size > 0 && size <= GGML_CUDA_ASYNC_INPUT_MAX &&
+-        ggml_backend_buffer_get_usage(buf) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
++    const bool ring_eligible = size > 0 && size <= GGML_CUDA_ASYNC_INPUT_MAX &&
++        ggml_backend_buffer_get_usage(buf) == GGML_BACKEND_BUFFER_USAGE_COMPUTE;
++    if (ring_eligible) {
+         if (ggml_cuda_async_input_set(cuda_ctx->device, (char *) tensor->data + offset, data, size)) {
+             return;
+         }
+@@ -11764,8 +11890,63 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
+                           "(%zu bytes); this is slow and may tear -- please report\n", __func__, size);
+         }
+     }
++    // Non-ring-eligible pageable sources (and a ring-eligible source when the ring is unavailable) are staged
++    // through the unified pin chunk at issue (snapshot at issue: the caller may overwrite the source as soon
++    // as this returns).  A pinned device-accessible source keeps the direct asynchronous copy -- the loader's
++    // ROCm_Host upload ring depends on that overlap.
++    const bool src_pageable = data != nullptr && size > 0 && ggml_cuda_host_ptr_pageable(data, size);
++    const bool need_snapshot = src_pageable || ring_eligible;
++    if (data != nullptr && size > 0 && need_snapshot) {
++        std::unique_lock<std::mutex> pin_lock;
++        char * pin = ggml_cuda_pin_chunk(cuda_ctx->device, pin_lock);
++        if (pin != nullptr) {
++            for (size_t done = 0; done < size; done += ggml_cuda_pin_chunk_bytes) {
++                const size_t n = std::min(ggml_cuda_pin_chunk_bytes, size - done);
++                memcpy(pin, (const char *) data + done, n);
++                CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset + done, pin, n, cudaMemcpyHostToDevice, cuda_ctx->stream()));
++                CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
++            }
++            return;
++        }
++    }
+ 
+     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
++    if (need_snapshot) {
++        // the pin chunk was unavailable: wait for the copy so the host source is still copied when we return
++        CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
++    }
++}
++
++static bool ggml_backend_cuda_set_tensor_async_snapshots(ggml_backend_t backend, const ggml_tensor * tensor,
++        const void * data, size_t size) {
++    (void) backend;
++    if (tensor == nullptr) {
++        return false;
++    }
++    ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
++    if (buf == nullptr) {
++        return false;
++    }
++    if (ggml_backend_buft_is_cuda_kv_pool_mirror(buf->buft)) {
++        return true;
++    }
++    if (buf->iface.set_tensor == ggml_backend_cuda_kv_region_set_tensor) {
++        return true;
++    }
++    if (size == 0) {
++        return true;
++    }
++    if (data == nullptr) {
++        return false;
++    }
++    // the pinned upload ring copies the source at issue for its eligible window (and the fallback for that
++    // window also snapshots through the pin-chunk bounce)
++    if (size <= GGML_CUDA_ASYNC_INPUT_MAX &&
++        ggml_backend_buffer_get_usage(buf) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
++        return true;
++    }
++    // pageable sources are staged synchronously through the pin-chunk bounce
++    return ggml_cuda_host_ptr_pageable(data, size);
+ }
+ 
+ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+@@ -11804,6 +11985,13 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
+     // slab pointer while another device is current access-violates (0xC0000005) inside amdhip64_7.dll.
+     ggml_cuda_set_device(cuda_ctx->device);
+ 
++    // Destination-shape policy (U7): a destination in the unified device-accessible scope is copied
++    // directly; a pageable destination bounces through the unified pin chunk (synchronous) so it never
++    // reaches a bare D2H DMA and preserves the caller's stream ordering.
++    if (ggml_cuda_host_ptr_pageable(data, size) &&
++        ggml_cuda_d2h_bounce(cuda_ctx->device, (const char *) tensor->data + offset, data, size, cuda_ctx->stream())) {
++        return;
++    }
+     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
+ }
+ 
+@@ -11913,8 +12101,18 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
+             ggml_cuda_win32_flush_active_comm(/*alloc=*/0);
+ #endif
+             if (s.ev != nullptr) { (void) hipEventSynchronize(s.ev); (void) hipEventDestroy(s.ev); s.ev = nullptr; }
+-            if (s.buf != nullptr) { (void) hipHostFree(s.buf); s.buf = nullptr; }
+-            CUDA_CHECK(hipHostMalloc(&s.buf, need, hipHostMallocDefault));
++            if (s.alloc != nullptr) { ggml_host_alloc_free(s.alloc); s.alloc = nullptr; }
++            s.buf = nullptr;
++            ggml_host_alloc_desc desc{};
++            desc.scope     = GGML_HOST_ALLOC_SCOPE_DEVICE;
++            desc.size      = need;
++            desc.alignment = 4096;
++            desc.portable  = true;
++            desc.mapped    = true;
++            desc.tag       = "splice-pin";
++            s.alloc = ggml_host_alloc_new(&desc);
++            GGML_ASSERT(s.alloc != nullptr && "failed to allocate splice pin ring slot");
++            s.buf = ggml_host_alloc_host_ptr(s.alloc);
+             CUDA_CHECK(hipEventCreateWithFlags(&s.ev, hipEventDisableTiming));
+             s.sz = need;
+         } else if (s.ev != nullptr) {
+@@ -12016,6 +12214,7 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const
+ // causal chain (all `d2h`, `done`, and stream waits on both streams) before any handle is re-recorded.
+ struct ggml_cuda_peer_stage {
+     static constexpr int k_ev_ring = 16;
++    ggml_host_alloc_t alloc           = nullptr;
+     void *      buf                   = nullptr;
+     size_t      size                  = 0;
+     cudaEvent_t d2h[k_ev_ring]        = {};   // D2H completed, recorded on the source stream
+@@ -12096,23 +12295,26 @@ static void ggml_cuda_peer_copy_staged(
+     const size_t want_bytes = nbytes < k_max_stage ? nbytes : k_max_stage;
+ 
+     if (st.buf == nullptr || st.size < want_bytes) {
+-        if (st.buf != nullptr) {
++        if (st.alloc != nullptr) {
+             // The previous read of the staging buffer must complete before it is handed back.
+             ggml_cuda_peer_stage_drain_locked(st, dst_device);
+             ggml_cuda_set_device(src_device);
+-            (void) cudaFreeHost(st.buf);
++            ggml_host_alloc_free(st.alloc);
++            st.alloc = nullptr;
+             st.buf  = nullptr;
+             st.size = 0;
+         }
+-#if defined(_WIN32) && defined(GGML_USE_HIP)
+-        ggml_cuda_win32_flush_active_comm(/*alloc=*/0);
+-#endif
+         ggml_cuda_set_device(src_device);
+-#if defined(GGML_USE_HIP)
+-        CUDA_CHECK(cudaHostAlloc(&st.buf, want_bytes, cudaHostAllocPortable));
+-#else
+-        CUDA_CHECK(cudaMallocHost(&st.buf, want_bytes));
+-#endif
++        ggml_host_alloc_desc desc{};
++        desc.scope     = GGML_HOST_ALLOC_SCOPE_DEVICE;
++        desc.size      = want_bytes;
++        desc.alignment = 4096;
++        desc.portable  = true;
++        desc.mapped    = true;
++        desc.tag       = "peer-stage";
++        st.alloc = ggml_host_alloc_new(&desc);
++        GGML_ASSERT(st.alloc != nullptr && "failed to allocate peer copy staging buffer");
++        st.buf = ggml_host_alloc_host_ptr(st.alloc);
+         st.size = want_bytes;
+     }
+     if (st.d2h[0] == nullptr) {
+@@ -15314,6 +15516,7 @@ static const ggml_backend_i ggml_backend_cuda_interface = {
+     /* .moe_cache_pass_view     = */ ggml_backend_cuda_moe_cache_pass_view,
+     /* .moe_cache_identity_nosplit = */ ggml_backend_cuda_moe_cache_identity_nosplit,
+     /* .moe_cache_split_scope   = */ ggml_backend_cuda_moe_cache_split_scope,
++    /* .set_tensor_async_snapshots = */ ggml_backend_cuda_set_tensor_async_snapshots,
+ };
+ 
+ // A per-arch VARIANT library (r401) is a different backend implementation, not another handle on one: it owns
+@@ -15400,39 +15603,22 @@ void ggml_backend_cuda_get_device_memory(int device, size_t * free, size_t * tot
+     *total /= share_count;
+ }
+ 
++// Mapped-weights pin path: a file-backed `cudaHostRegister` is NOT a pin on ROCm (rocm-systems #14771:
++// a registered file-backed MAP_SHARED range is re-read from disk after MADV_PAGEOUT).  This proc therefore
++// takes a REAL mlock/VirtualLock through the unified host allocator's range helper instead of registering it
++// with the driver; the name is kept for the backend-reg ABI the (dormant) upstream MoE cache queries.
+ bool ggml_backend_cuda_register_host_buffer(void * buffer, size_t size) {
+     if (!ggml_cuda_register_host_enabled()) {
+         return false;
+     }
+-
+-#if CUDART_VERSION >= 11010 || defined(GGML_USE_MUSA) || defined(GGML_USE_HIP) || defined(GGML_USE_HGGC)
+-    cudaError_t err = cudaHostRegister(buffer, size, cudaHostRegisterPortable | cudaHostRegisterReadOnly);
+-    if (err != cudaSuccess) {
+-        // clear the error
+-        (void)cudaGetLastError();
+-
+-        GGML_LOG_DEBUG("%s: failed to register %.2f MiB of pinned memory: %s\n", __func__,
+-                           size / 1024.0 / 1024.0, cudaGetErrorString(err));
+-        return false;
+-    }
+-    return true;
+-#else
+-    GGML_UNUSED(buffer);
+-    GGML_UNUSED(size);
+-    return false;
+-#endif // CUDART_VERSION >= 11010 || defined(GGML_USE_MUSA) || defined(GGML_USE_HIP) || defined(GGML_USE_HGGC)
++    return ggml_host_alloc_lock_range(buffer, size);
+ }
+ 
+ void ggml_backend_cuda_unregister_host_buffer(void * buffer) {
+     if (!ggml_cuda_register_host_enabled()) {
+         return;
+     }
+-
+-    cudaError_t err = cudaHostUnregister(buffer);
+-    if (err != cudaSuccess) {
+-        // clear the error
+-        (void)cudaGetLastError();
+-    }
++    ggml_host_alloc_unlock_range_ptr(buffer);
+ }
+ 
+ 
+@@ -17600,6 +17786,7 @@ ggml_backend_reg_t ggml_backend_cuda_reg() {
+         static std::mutex mutex;
+         std::lock_guard<std::mutex> lock(mutex);
+         if (!initialized) {
++            ggml_cuda_host_alloc_install_hooks();
+             ggml_backend_cuda_reg_context * ctx = new ggml_backend_cuda_reg_context;
+             const int min_batch_size = ggml_cuda_op_offload_min_batch();
+ 
+diff --git a/ggml/src/ggml-cuda/gtt-expert-store.cu b/ggml/src/ggml-cuda/gtt-expert-store.cu
+index 7c084fc76..fc0df9afb 100644
+--- a/ggml/src/ggml-cuda/gtt-expert-store.cu
++++ b/ggml/src/ggml-cuda/gtt-expert-store.cu
+@@ -12,6 +12,7 @@
+ // the model loader's (`plan_host_expert_placement`), so the discrete path and this one share one decision.
+ 
+ #include "gtt-expert-store.cuh"
++#include "ggml-host-alloc.h"
+ 
+ #include "common.cuh"
+ 
+@@ -40,6 +41,7 @@ struct gtt_store_t {
+     int      device    = -1;
+     bool     opened    = false;   // a budget was accepted (the region may not exist yet: `no_alloc`/`--fit`)
+     size_t   extent    = 0;       // the planned extent (the budget), page rounded down
++    ggml_host_alloc_t alloc = nullptr; // unified growable/readonly/noreserve/one_address scope
+     void *   base      = nullptr; // the region: host VA == device VA (asserted)
+     size_t   created   = 0;       // the extent actually mapped and registered
+     bool     ro        = false;   // registered ReadOnly
+@@ -185,25 +187,12 @@ static void gtt_smaps_of(const void * base, size_t * huge_kib, size_t * rss_kib)
+ // ---------------------------------------------------------------------------------------------------------
+ 
+ static void gtt_store_release_locked(gtt_store_t & s) {
+-#if !defined(_WIN32)
+-    if (s.base != nullptr) {
+-        // unregister FIRST, then unmap: probe 09 measured the hold surviving `hipHostUnregister` while the
+-        // VMA lives, so releasing in the other order would leave the pages pinned with no way back.
+-        const cudaError_t err = cudaHostUnregister(s.base);
+-        if (err != cudaSuccess) {
+-            (void) cudaGetLastError();
+-            GGML_LOG_WARN("%s: device %d: cudaHostUnregister of the %.2f GiB GTT expert store failed: %s\n", __func__,
+-                    s.device, (double) s.created / 1073741824.0, cudaGetErrorString(err));
+-        }
+-        if (s.locked != 0) {
+-            (void) munlock(s.base, s.created);
+-        }
+-        if (munmap(s.base, s.created) != 0) {
+-            GGML_LOG_WARN("%s: device %d: munmap of the GTT expert store failed: %s\n", __func__, s.device,
+-                    strerror(errno));
+-        }
++    if (s.alloc != nullptr) {
++        // the unified allocator frees in the measured order: unregister -> munlock -> munmap (probe 09:
++        // the registration hold outlives cudaHostUnregister while the VMA lives).
++        ggml_host_alloc_free(s.alloc);
++        s.alloc = nullptr;
+     }
+-#endif
+     s.base    = nullptr;
+     s.created = 0;
+     s.used    = 0;
+@@ -242,78 +231,35 @@ static bool gtt_store_create_locked(gtt_store_t & s, char * err, size_t errn) {
+         return false;
+     }
+ 
+-    void * p = mmap(nullptr, extent, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+-    if (p == MAP_FAILED) {
+-        snprintf(err, errn, "mmap of %.2f MiB failed: %s", (double) extent / 1048576.0, strerror(errno));
++    ggml_host_alloc_desc d{};
++    d.scope       = s.ro ? GGML_HOST_ALLOC_SCOPE_DEVICE_RO : GGML_HOST_ALLOC_SCOPE_DEVICE;
++    d.size        = extent;
++    d.alignment   = 4096;
++    d.readonly    = s.ro;
++    d.noreserve   = true;
++    d.portable    = false;   // Mapped (+ ReadOnly), no Portable -- the historical GTT registration flags
++    d.mapped      = true;
++    d.no_lock     = !s.want_lock;
++    d.one_address = true;    // iommu=off: host pointer == device pointer, or nothing
++    d.tag         = "gtt-expert-store";
++    s.alloc = ggml_host_alloc_new(&d);
++    if (s.alloc == nullptr) {
++        snprintf(err, errn, "unified host allocation of %.2f MiB failed (mmap/register/one-address)",
++                 (double) extent / 1048576.0);
+         return false;
+     }
+-    // Best-effort: without THP the GTT store is still correct, just a 4 KiB tier (and the read rate is the thing
+-    // the census reports, so a machine that refused THP is visible rather than silent).
+-    if (madvise(p, extent, MADV_HUGEPAGE) != 0) {
+-        GGML_LOG_WARN("%s: device %d: MADV_HUGEPAGE on the %.2f GiB GTT expert store failed: %s (the GTT store will be "
+-                      "4 KiB pages; the census reports the realised granularity)\n", __func__, s.device,
+-                      (double) extent / 1073741824.0, strerror(errno));
+-    }
+-
+-    const unsigned int flags = cudaHostRegisterMapped | (s.ro ? cudaHostRegisterReadOnly : 0u);
+-    cudaError_t reg = cudaHostRegister(p, extent, flags);
+-    if (reg != cudaSuccess) {
+-        const char * msg = cudaGetErrorString(reg);
+-        (void) cudaGetLastError();
+-        // A driver that refuses the ReadOnly arm is not a reason to lose the GTT store: fall back to the writable
+-        // registration ONCE and say so (the census then reports `writable`, which is the 60 GB/s arm).
+-        if (s.ro) {
+-            GGML_LOG_WARN("%s: device %d: cudaHostRegister(Mapped|ReadOnly) of the %.2f GiB GTT expert store was "
+-                          "refused (%s); registering it WRITABLE instead -- expect the writable read rate\n",
+-                          __func__, s.device, (double) extent / 1073741824.0, msg);
+-            reg = cudaHostRegister(p, extent, cudaHostRegisterMapped);
+-            if (reg == cudaSuccess) {
+-                s.ro = false;
+-            }
+-        }
+-        if (reg != cudaSuccess) {
+-            msg = cudaGetErrorString(reg);
+-            (void) cudaGetLastError();
+-            (void) munmap(p, extent);
+-            snprintf(err, errn, "cudaHostRegister of %.2f MiB failed: %s", (double) extent / 1048576.0, msg);
+-            return false;
+-        }
+-    }
+-
+-    // ONE address, or nothing.  With `iommu=off` the runtime returns the host pointer unchanged (measured);
+-    // if it ever returns a second address, the loader's fill (`read_raw` into `tensor->data`) and the
+-    // kernel's read would disagree, and there is no fault-and-retry on this part to catch it.
+-    void * d = p;
+-    if (cudaHostGetDevicePointer(&d, p, 0) != cudaSuccess) {
+-        (void) cudaGetLastError();
+-        d = p;
+-    }
+-    if (d != p) {
+-        (void) cudaHostUnregister(p);
+-        (void) munmap(p, extent);
+-        snprintf(err, errn, "the runtime gave the registered region a SECOND address (host %p, device %p); the "
+-                 "GTT store needs one (iommu=off)", p, d);
+-        return false;
+-    }
+-
+-    // `mlock` is what makes the tier a RESERVATION, and it is the only thing that makes it visible to the
+-    // memory accounting (probe 16: `Unevictable`/`Mlocked` report 0 for a merely-registered region, which is
+-    // reclaimable all the same).  The pages are already resident -- the registration faulted them in -- so
+-    // this is a bookkeeping pass over the VMA, not a second walk of DRAM.  The model loader has already
+-    // clamped the extent to `RLIMIT_MEMLOCK`, so a failure here means something else took the limit between
+-    // the check and this call: lock what we can, keep going, and let the census say the true number.
+-    s.locked = 0;
+-    if (s.want_lock) {
+-        if (mlock(p, extent) == 0) {
+-            s.locked = extent;
+-        } else {
+-            // Partial locking is possible (mlock fails on the page it cannot charge), so report the truth
+-            // rather than a boolean: the tier is then partly a reservation and partly reclaimable.
+-            GGML_LOG_WARN("%s: device %d: mlock of the %.2f GiB GTT store failed: %s -- the tier is "
+-                          "RECLAIMABLE and will stall under memory pressure (raise RLIMIT_MEMLOCK; "
+-                          "`ulimit -l` shows it)\n", __func__, s.device, (double) extent / 1073741824.0,
+-                          strerror(errno));
+-        }
++    char * p = (char *) ggml_host_alloc_host_ptr(s.alloc);
++    if (s.ro && !ggml_host_alloc_readonly(s.alloc)) {
++        GGML_LOG_WARN("%s: device %d: cudaHostRegister(Mapped|ReadOnly) of the %.2f GiB GTT expert store was "
++                      "refused; registering it WRITABLE instead -- expect the writable read rate\n",
++                      __func__, s.device, (double) extent / 1073741824.0);
++        s.ro = false;
++    }
++    s.locked = ggml_host_alloc_locked_bytes(s.alloc);
++    if (s.want_lock && s.locked == 0) {
++        GGML_LOG_WARN("%s: device %d: mlock of the %.2f GiB GTT store failed -- the tier is "
++                      "RECLAIMABLE and will stall under memory pressure (raise RLIMIT_MEMLOCK; "
++                      "`ulimit -l` shows it)\n", __func__, s.device, (double) extent / 1073741824.0);
+     }
+ 
+     clock_gettime(CLOCK_MONOTONIC, &t1);
+diff --git a/ggml/src/ggml-cuda/indexer-topk.cu b/ggml/src/ggml-cuda/indexer-topk.cu
+index 58401195f..21c83334f 100644
+--- a/ggml/src/ggml-cuda/indexer-topk.cu
++++ b/ggml/src/ggml-cuda/indexer-topk.cu
+@@ -1,4 +1,5 @@
+ #include "common-context.cuh"
++#include "ggml-host-alloc.h"
+ #include "indexer-topk.cuh"
+ #include "common.cuh"
+ 
+@@ -618,29 +619,29 @@ static const int indexer_topk_reg_log_lv = []() {
+ }();
+ 
+ struct indexer_topk_reg_census {
+-    indexer_topk_reg * host = nullptr;  // cudaFreeHost handle and the host-side view
++    ggml_host_alloc_t alloc = nullptr;  // unified DEVICE scope backing (process lifetime)
++    indexer_topk_reg * host = nullptr;  // host-side view
+     indexer_topk_reg * dev  = nullptr;  // device-writable alias of `host` for the check kernel (nullptr = no census)
+ 
+-    bool alloc() {
++    bool alloc_fn() {
+         if (host != nullptr) {
+             return dev != nullptr;
+         }
+-        void * h = nullptr;
+-        if (cudaHostAlloc(&h, sizeof(indexer_topk_reg), cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess) {
+-            (void) cudaGetLastError();
++        ggml_host_alloc_desc d{};
++        d.scope     = GGML_HOST_ALLOC_SCOPE_DEVICE;
++        d.size      = sizeof(indexer_topk_reg);
++        d.alignment = 4096;
++        d.portable  = true;
++        d.mapped    = true;
++        d.tag       = "indexer-topk-census";
++        alloc = ggml_host_alloc_new(&d);
++        if (alloc == nullptr) {
+             return false;
+         }
+-        host = (indexer_topk_reg *) h;
++        host = (indexer_topk_reg *) ggml_host_alloc_host_ptr(alloc);
+         host->ok     = -1;
+         host->n_used = -1;
+-        void * d = nullptr;
+-        if (cudaHostGetDevicePointer(&d, h, 0) != cudaSuccess) {
+-            (void) cudaGetLastError();
+-            (void) cudaFreeHost(h);
+-            host = nullptr;
+-            return false;
+-        }
+-        dev = (indexer_topk_reg *) d;
++        dev = (indexer_topk_reg *) ggml_host_alloc_dev_ptr(alloc);
+         return true;
+     }
+ };
+@@ -1194,7 +1195,7 @@ static void indexer_topk_radix_cuda_blocks(
+             extra.q_col == nullptr && extra.q_pos != nullptr && r > 0;
+     if (reg_checked) {
+         static indexer_topk_reg_census census;
+-        indexer_topk_reg * census_dev = (indexer_topk_reg_log_lv >= 1 && census.alloc()) ? census.dev : nullptr;
++        indexer_topk_reg * census_dev = (indexer_topk_reg_log_lv >= 1 && census.alloc_fn()) ? census.dev : nullptr;
+         indexer_topk_reg_log(census_dev != nullptr ? census.host : nullptr, n_tps, r, n_blocks, n_cells);
+         indexer_topk_regular_check<<<1, 1024, 0, stream>>>(cell_blk, extra.cell_pos, n_cells, r,
+                 reg_alloc.get(), census_dev);
+diff --git a/ggml/src/ggml-cuda/moe-cpu-pool.cu b/ggml/src/ggml-cuda/moe-cpu-pool.cu
+index c70974fdb..132ae8b4e 100644
+--- a/ggml/src/ggml-cuda/moe-cpu-pool.cu
++++ b/ggml/src/ggml-cuda/moe-cpu-pool.cu
+@@ -1,4 +1,5 @@
+ #include "common-context.cuh"
++#include "ggml-host-alloc.h"
+ #include "common-reduce.cuh"
+ #include "ggml-cuda-moe-cache-hooks.cuh"
+ #include "moe-cpu-pool.h"
+@@ -676,6 +677,7 @@ static constexpr int kMaxStreamSlots = 4;
+ // in `moe_cpu_pool_stream_slot_table` (moe-cpu-pool-plan.h) with an explicit `bound` flag so
+ // `stream == nullptr` (CUDA default stream) never collides with or steals an unbound slot.
+ struct moe_cpu_stream_slot {
++    ggml_host_alloc_t                      page_alloc    = nullptr;
+     moe_cpu_doorbell_page *                page_host     = nullptr;
+     moe_cpu_doorbell_page *                page_dev      = nullptr;
+     std::atomic<moe_cpu_doorbell_page *>   page_host_atomic{nullptr};
+@@ -837,29 +839,29 @@ static bool alloc_stream_slot_page_locked(int dev, moe_cpu_dev_state & st, int s
+     int prev_dev = -1;
+     const bool had_dev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+     (void) cudaSetDevice(ggml_cuda_get_physical_device(dev));
+-    void * h = nullptr;
+-    void * d = nullptr;
+-    const cudaError_t aerr = cudaHostAlloc(&h, sizeof(moe_cpu_doorbell_page),
+-                                           cudaHostAllocMapped | cudaHostAllocPortable);
+-    if (aerr != cudaSuccess || h == nullptr) {
++    ggml_host_alloc_desc ddesc{};
++    ddesc.scope     = GGML_HOST_ALLOC_SCOPE_DEVICE;
++    ddesc.size      = sizeof(moe_cpu_doorbell_page);
++    ddesc.alignment = 4096;
++    ddesc.portable  = true;
++    ddesc.mapped    = true;
++    ddesc.tag       = "moe-doorbell";
++    ggml_host_alloc_t halloc = ggml_host_alloc_new(&ddesc);
++    if (halloc == nullptr) {
+         (void) cudaGetLastError();
+         if (had_dev) { (void) cudaSetDevice(prev_dev); }
+         return false;
+     }
++    void * h = ggml_host_alloc_host_ptr(halloc);
++    void * d = ggml_host_alloc_dev_ptr(halloc);
+     std::memset(h, 0, sizeof(moe_cpu_doorbell_page));
+-    const cudaError_t gerr = cudaHostGetDevicePointer(&d, h, 0);
+-    if (gerr != cudaSuccess || d == nullptr) {
+-        (void) cudaGetLastError();
+-        (void) cudaFreeHost(h);
+-        if (had_dev) { (void) cudaSetDevice(prev_dev); }
+-        return false;
+-    }
+     moe_cpu_doorbell_page * ph = (moe_cpu_doorbell_page *) h;
+     moe_cpu_doorbell_page * pd = (moe_cpu_doorbell_page *) d;
+     const uint32_t init_q16 = st.live_pcie_q16_shadow.load(std::memory_order_acquire);
+     ph->dev_id        = (uint32_t) dev;
+     ph->live_pcie_q16 = init_q16;
+     moe_cpu_stream_slot & slot = st.slots[si];
++    slot.page_alloc  = halloc;
+     slot.page_host   = ph;
+     slot.page_dev    = pd;
+     slot.page_host_atomic.store(ph, std::memory_order_release);
+@@ -1559,6 +1561,7 @@ static void release_and_teardown_device(int dev) {
+     moe_cpu_dev_state & st = g_devs_ptr()[dev];
+     std::thread to_join;
+     moe_cpu_doorbell_page * pages_to_free[kMaxStreamSlots] = {};
++    ggml_host_alloc_t page_allocs_to_free[kMaxStreamSlots] = {};
+     uint32_t * fb_flags_to_free = nullptr;
+     int n_pages_to_free = 0;
+     bool was_active = false;
+@@ -1609,8 +1612,10 @@ static void release_and_teardown_device(int dev) {
+         for (int si = 0; si < n_slots && si < kMaxStreamSlots; ++si) {
+             moe_cpu_stream_slot & slot = st.slots[si];
+             if (slot.page_host != nullptr) {
++                page_allocs_to_free[n_pages_to_free] = slot.page_alloc;
+                 pages_to_free[n_pages_to_free++] = slot.page_host;
+             }
++            slot.page_alloc = nullptr;
+             slot.page_host_atomic.store(nullptr, std::memory_order_release);
+             slot.page_dev_atomic.store(nullptr, std::memory_order_release);
+             slot.page_host     = nullptr;
+@@ -1661,7 +1666,9 @@ static void release_and_teardown_device(int dev) {
+         // flag array so no in-flight publish/wait_acc/fallback kernel can ever dereference them.
+         (void) cudaDeviceSynchronize();
+         for (int i = 0; i < n_pages_to_free; ++i) {
+-            (void) cudaFreeHost(pages_to_free[i]);
++            if (page_allocs_to_free[i] != nullptr) {
++                ggml_host_alloc_free(page_allocs_to_free[i]);
++            }
+         }
+         if (fb_flags_to_free != nullptr) {
+             (void) cudaFree(fb_flags_to_free);
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
+index 072bdc57c..f80ecd171 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.cu
++++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
+@@ -10,6 +10,7 @@
+ #include "ggml-cuda-moe-cache-hooks.cuh"   // wip/flash-next-prefill: ggml_cuda_device_h2d_gbps()
+ #include "gtt-expert-store.cuh"
+ #include "ggml-cuda-vmm.h"
++#include "ggml-host-alloc.h"
+ #include "moe-glu-fuse.h"
+ 
+ #include "common.cuh"
+@@ -182,6 +183,7 @@ static bool moe_cache_type_remap_servable(ggml_type type) {
+ // (see `expert_host_src`).  `busy` means a device copy is reading it, so it must not be rewritten until
+ // `ev` signals.
+ struct bounce_t {
++    ggml_host_alloc_t alloc = nullptr;
+     char *      host    = nullptr;
+     cudaEvent_t ev      = nullptr;
+     bool        busy    = false;
+@@ -358,6 +360,8 @@ struct table_t {
+     int         dr_device   = -1;
+     int64_t     dr_cap      = 0;
+     int32_t *   dr_map_dev  = nullptr;
++    ggml_host_alloc_t dr_map_alloc = nullptr;
++    ggml_host_alloc_t dr_lag_alloc = nullptr;
+     int32_t *   dr_map_host = nullptr;
+     int32_t *   dr_lag_host = nullptr;
+     int32_t *   dr_lag_dev  = nullptr;
+@@ -545,9 +549,6 @@ static constexpr size_t POOL_PLACE_ALIGN = 4096;
+ // -> `kfd_process_evict_queues`/`restore`, which loses the MES proc-ctx state that keeps replayed graphs fast.
+ // Rounding the allocation length up to a whole number of PMDs gives every pool VMA only complete huge pages.
+ static constexpr size_t POOL_MMAP_ALIGN = (size_t) 2 * 1024 * 1024;
+-static inline size_t pool_mmap_round(size_t bytes) {
+-    return (bytes + POOL_MMAP_ALIGN - 1) & ~(POOL_MMAP_ALIGN - 1);
+-}
+ static constexpr int POOL_SINK_PARTIAL_MAX = 24;
+ 
+ struct host_pool_t {
+@@ -572,6 +573,7 @@ struct host_pool_t {
+         uint32_t    wait_epoch_mask = 0; // devices that must pass moe_cache_pass_end() before state 3 -> 0
+         uint64_t    evict_epoch[GGML_CUDA_MAX_DEVICES] = {};
+     };
++    ggml_host_alloc_t alloc = nullptr;   // unified host-allocation scope backing the pool
+     char *      base        = nullptr;   // cudaHostAlloc(portable|mapped), slots * host_bytes
+     // rNNN: the ALLOCATION start.  `base` is shifted from it by `file_offs % POOL_PLACE_ALIGN` so the pool's
+     // address is CONGRUENT to the GGUF tensor offset for every slot -- which is what lets a placement read go
+@@ -1359,6 +1361,7 @@ int64_t                             g_gather_read_bytes = 0;   // the last COMPL
+ int64_t                             g_gather_read_host  = 0;   // the host-side part (neither tier: a bounce copy)
+ static int64_t *                    g_gather_read_dev[GGML_CUDA_MAX_DEVICES]  = {};   // device counter
+ static int64_t *                    g_gather_read_pin[GGML_CUDA_MAX_DEVICES]  = {};   // pinned mirror
++static ggml_host_alloc_t            g_gather_read_pin_alloc[GGML_CUDA_MAX_DEVICES] = {};
+ static void *                       g_gather_read_ev [GGML_CUDA_MAX_DEVICES]  = {};   // after the mirror's copy
+ int64_t                             g_stage_arena_bytes = 0;
+ int64_t                             g_stage_host_bytes  = 0;
+@@ -1901,8 +1904,8 @@ static void devremap_free_locked(table_t & t) {
+     }
+     device_guard dg(t.dr_device);
+     if (t.dr_map_dev  != nullptr) { (void) cudaFree(t.dr_map_dev); }
+-    if (t.dr_map_host != nullptr) { (void) cudaFreeHost(t.dr_map_host); }
+-    if (t.dr_lag_host != nullptr) { (void) cudaFreeHost(t.dr_lag_host); }
++    if (t.dr_map_alloc != nullptr) { ggml_host_alloc_free(t.dr_map_alloc); t.dr_map_alloc = nullptr; }
++    if (t.dr_lag_alloc != nullptr) { ggml_host_alloc_free(t.dr_lag_alloc); t.dr_lag_alloc = nullptr; }
+     if (t.dr_map_ev   != nullptr) { (void) cudaEventDestroy(t.dr_map_ev); }
+     if (t.dr_lag_ev   != nullptr) { (void) cudaEventDestroy(t.dr_lag_ev); }
+     (void) cudaGetLastError();
+@@ -4373,86 +4376,6 @@ static inline void moe_host_pool_kfd_rearm_start() {}
+ // leak), and the pool's SLOTS are index bookkeeping inside this one allocation, so recycling a slot never
+ // pins or unpins anything: measured over a run with 35 559 slot fills, one register and one unregister
+ // per host tensor.
+-static void * pool_mmap_thp_alloc(size_t bytes) {
+-#if defined(__linux__)
+-    // issue #556: return a VMA whose start is 2 MiB aligned and whose length is a multiple of 2 MiB (the
+-    // caller passes an already-rounded `bytes`; round here too so the postcondition does not depend on it).
+-    // `mmap` only page-aligns, so map the extra alignment unit and trim the head and tail with `munmap`.
+-    const size_t len = pool_mmap_round(bytes);
+-    const size_t map_len = len + POOL_MMAP_ALIGN;
+-    void * raw = mmap(nullptr, map_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+-    if (raw == MAP_FAILED) {
+-        return nullptr;
+-    }
+-    const uintptr_t addr    = (uintptr_t) raw;
+-    const uintptr_t aligned = (addr + POOL_MMAP_ALIGN - 1) & ~(uintptr_t) (POOL_MMAP_ALIGN - 1);
+-    const size_t    head    = (size_t) (aligned - addr);
+-    const size_t    tail    = map_len - head - len;
+-    if (head != 0) {
+-        (void) munmap(raw, head);
+-    }
+-    if (tail != 0) {
+-        (void) munmap((void *) (aligned + len), tail);
+-    }
+-    void * p = (void *) aligned;
+-    (void) madvise(p, len, MADV_HUGEPAGE);   // best effort: no THP just means the historical pin cost
+-    return p;                                // deliberately NOT pinned yet -- `pool_mmap_thp_pin`
+-#endif
+-    (void) bytes;
+-    return nullptr;
+-}
+-
+-// Pin the (already populated) mirror and resolve its device alias.  Registering an EMPTY anonymous range
+-// makes the kernel allocate and pin a zero page per page, all of which the fill overwrites; registering it
+-// after the fill only walks pages that already exist.
+-static bool pool_mmap_thp_pin(host_pool_t & p) {
+-#if defined(__linux__)
+-    if (p.base == nullptr || p.mmap_bytes == 0 || p.registered) {
+-        return p.registered;
+-    }
+-    // rNNN: register the ALLOCATION (`base_alloc`), not the shifted `base` -- `cudaHostRegister` wants a page-
+-    // aligned start, and the shift exists precisely to make `base` congruent to the GGUF offset instead.  The
+-    // slack is pinned too (a few KiB); the device alias is then taken at the same shift.
+-    if (cudaHostRegister(p.base_alloc, p.alloc_bytes,
+-                         cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess) {
+-        (void) cudaGetLastError();
+-        return false;
+-    }
+-    p.registered = true;
+-    void * dev = nullptr;
+-    if (cudaHostGetDevicePointer(&dev, p.base_alloc, 0) != cudaSuccess) {
+-        // UVA: the host pointer IS the device address (the delivered KV pool mirror relies on the same
+-        // property), so an unavailable alias is not a failure.
+-        (void) cudaGetLastError();
+-        dev = p.base_alloc;
+-    }
+-    p.base_dev = (char *) dev + (p.base - (char *) p.base_alloc);
+-    return true;
+-#else
+-    (void) p;
+-    return false;
+-#endif
+-}
+-
+-static void pool_mmap_thp_release(host_pool_t & p) {
+-#if defined(__linux__)
+-    if (p.base_alloc == nullptr || p.mmap_bytes == 0) {
+-        return;
+-    }
+-    // rNNN: unregister and unmap the ALLOCATION, which is what was mapped and registered (see the pin).
+-    if (p.registered) {
+-        (void) cudaHostUnregister(p.base_alloc);
+-        p.registered = false;
+-    }
+-    munmap(p.base_alloc, p.alloc_bytes);
+-    p.base_alloc  = nullptr;
+-    p.alloc_bytes = 0;
+-    p.mmap_bytes  = 0;
+-#else
+-    (void) p;
+-#endif
+-}
+-
+ // Diagnostic (issue #278): emulate the platform's LATCHED pinned refusal -- what a Windows box does when WDDM
+ // refuses a pinned allocation against the adapter's shared-segment budget (see `g_pinned_off`).  Two shapes,
+ // because WHEN the tier goes is what the report is about:
+@@ -4933,19 +4856,15 @@ static host_pool_t * table_pool_locked(table_t & t) {
+                           (double) slots * (double) t.host_bytes / (1024.0 * 1024.0));
+         }
+     } else if (slots >= 1) {
+-        void * mem = nullptr;
+         // PORTABLE + MAPPED pinned memory: the pool is process-wide, so a device other than the one that
+         // allocated the pool copies out of it.  Plain `cudaMallocHost` is tied to the allocating ROCm
+         // context; a cross-device H2D from it falls back to a pageable staging memmove that crashes on a
+         // 2-D strided copy.  The mapped UVA alias is copied from with cudaMemcpyDeviceToDevice instead.
+         //
+-        // wip/host-expert-pool-region: `MOE_HOST_POOL_ALLOC` is the A/B for the pool's MEMORY TYPE, because
+-        // the pinned master a pool must match is a plain `cudaMallocHost` (ggml_cuda_host_malloc) while the
+-        // pool is `cudaHostAlloc(Portable|Mapped)`.  On ROCm those are different driver objects and can be
+-        // mapped with different caching for the device, which would show up as per-byte cost on the in-place
+-        // cold reads (18 % of accesses, and that fraction DECAYS over a run as the arena warms, i.e. exactly
+-        // the observed "worse starting state that converges").  `plain` = cudaMallocHost (the master's
+-        // shape), `mapped` = cudaHostAllocMapped only, `portable` = the historical pair (default).
++        // wip/host-expert-pool-region: `MOE_HOST_POOL_ALLOC` is the A/B for the pool's MEMORY TYPE.  The
++        // default `thp` is the unified DEVICE scope (anonymous mmap + THP + mlock + HostRegister, deferred
++        // until after the fill -- r215: ~1 ms vs ~5.4 s on an empty range); `plain`, `portable` and `mapped`
++        // keep the historical driver-pool arms through the same allocator (`ggml_host_alloc_desc.driver_pool`).
+         static const char * pool_alloc = [] { const char * e = getenv("MOE_HOST_POOL_ALLOC"); return e != nullptr ? e : "thp"; }();
+         const size_t pool_bytes = (size_t) slots * t.host_bytes;
+         // rNNN: PLACEMENT ALIGNMENT.  The pool is allocated with one alignment unit of slack at BOTH ends and
+@@ -4957,8 +4876,8 @@ static host_pool_t * table_pool_locked(table_t & t) {
+         // tensor with the slack absorbing both round-outs.  See `pool_dio_read`'s congruent branch.
+         const size_t place_pad   = (size_t) ((uint64_t) t.src_offs % (uint64_t) POOL_PLACE_ALIGN);
+         const size_t alloc_bytes = pool_bytes + 2 * POOL_PLACE_ALIGN;
+-        size_t       alloc_len   = alloc_bytes;   // the mmap arm rounds this up to a whole PMD (issue #556)
+         cudaError_t  alloc_err  = (cudaError_t) -1;   // for HIP, whose enum has no `cudaErrorUnknown`
++        ggml_host_alloc_t pool_alloc_handle = nullptr;
+ #if defined(_WIN32) && defined(GGML_USE_HIP)
+         int64_t wddm_ceil_mib = 0, wddm_hard_ceil_mib = 0, wddm_res_mib = 0;
+         const bool wddm_refuse = !g_pool_budget_explicit &&
+@@ -4986,41 +4905,46 @@ static host_pool_t * table_pool_locked(table_t & t) {
+             }
+         } else {
+ #endif
+-        /**/ if (strcmp(pool_alloc, "thp") == 0) {
+-            const size_t thp_bytes = pool_mmap_round(alloc_bytes);
+-            mem = pool_mmap_thp_alloc(thp_bytes);
+-            if (mem != nullptr) {
+-                p.mmap_bytes = pool_bytes;
+-                alloc_len    = thp_bytes;   // register/munmap the whole rounded mapping
+-                alloc_err    = cudaSuccess;
++        {
++            const bool thp = strcmp(pool_alloc, "thp") == 0;
++            ggml_host_alloc_desc d{};
++            d.scope       = GGML_HOST_ALLOC_SCOPE_DEVICE;
++            d.size        = alloc_bytes;
++            d.alignment   = thp ? POOL_MMAP_ALIGN : POOL_PLACE_ALIGN;
++            d.portable    = true;
++            d.mapped      = true;
++            d.driver_pool = !thp;
++            d.defer_pin   = thp;   // register/lock AFTER the fill (r215: ~1 ms vs ~5.4 s on an empty range)
++            d.tag         = "moe-host-pool";
++            if (strcmp(pool_alloc, "plain") == 0) {
++                d.portable = false;
++                d.mapped   = false;
++            } else if (strcmp(pool_alloc, "mapped") == 0) {
++                d.portable = false;
++                d.mapped   = true;
++            }
++            pool_alloc_handle = ggml_host_alloc_new(&d);
++            if (pool_alloc_handle == nullptr) {
++                alloc_err = cudaErrorMemoryAllocation;
++                (void) cudaGetLastError();
+             } else {
+-                // No `mmap`/THP (a non-POSIX build, or the reservation was refused): fall back to the
+-                // historical shape rather than leaving the host tier off.
+-                alloc_err = cudaHostAlloc(&mem, alloc_bytes, cudaHostAllocPortable | cudaHostAllocMapped);
++                alloc_err = cudaSuccess;
+             }
+         }
+-        else if (strcmp(pool_alloc, "plain") == 0) {
+-            alloc_err = cudaMallocHost(&mem, alloc_bytes);
+-        } else if (strcmp(pool_alloc, "mapped") == 0) {
+-            alloc_err = cudaHostAlloc(&mem, alloc_bytes, cudaHostAllocMapped);
+-        } else {
+-            alloc_err = cudaHostAlloc(&mem, alloc_bytes, cudaHostAllocPortable | cudaHostAllocMapped);
+-        }
+         if (alloc_err == cudaSuccess) {
++            void * mem = ggml_host_alloc_host_ptr(pool_alloc_handle);
++            p.alloc       = pool_alloc_handle;
+             p.base_alloc  = mem;
+-            p.alloc_bytes = alloc_len;
++            p.alloc_bytes = alloc_bytes;
+             p.base        = (char *) mem + place_pad;
++            // the POSIX default defers lock+register until after the fill; the driver arms are already pinned.
++            p.mmap_bytes  = strcmp(pool_alloc, "thp") == 0 ? pool_bytes : 0;
+             g_pinned_tier_bytes += (int64_t) pool_bytes;
+-            void * dev    = nullptr;
+             if (p.mmap_bytes == 0) {
+-                // the CUDA arms are pinned already: take their alias from the ALLOCATION and shift it
+-                if (cudaHostGetDevicePointer(&dev, mem, 0) != cudaSuccess) {
+-                    (void) cudaGetLastError();
+-                    dev = mem;
+-                }
+-                p.base_dev = (char *) dev + place_pad;
++                void * dev = ggml_host_alloc_dev_ptr(pool_alloc_handle);
++                p.base_dev = (char *) (dev != nullptr ? dev : mem) + place_pad;
+             } else {
+-                p.base_dev = nullptr;   // an mmap pool gets its alias from `pool_mmap_thp_pin`, after the fill
++                p.base_dev = nullptr;   // deferred: alias resolved after the fill by ggml_host_alloc_pin
+             }
+             p.slots       = slots;
+             p.host_bytes  = t.host_bytes;
+@@ -5085,15 +5009,20 @@ static host_pool_t * table_pool_locked(table_t & t) {
+     if (!res.first->second.failed && g_pool_prewarm) {
+         pool_prepopulate_locked(res.first->second, t);   // DIO-fill the slots now, ranked by the prefill routing
+     }
+-    if (!res.first->second.failed && res.first->second.mmap_bytes > 0 &&
+-            !pool_mmap_thp_pin(res.first->second)) {
+-        // The pool's device alias is what the in-place cold read and the cross-device fill source need, so
+-        // an unpinned pool must not be handed to the scheduler: fall back to the per-table bounce ring.
+-        GGML_LOG_WARN("%s: could not pin the mmap-backed host pool of layer=%d role=%s (%.1f MiB); "
+-                      "falling back to the per-table bounce ring\n",
+-                      __func__, t.layer, t.role.c_str(),
+-                      (double) res.first->second.mmap_bytes / (1024.0 * 1024.0));
+-        res.first->second.failed = true;
++    if (!res.first->second.failed && res.first->second.alloc != nullptr) {
++        if (!ggml_host_alloc_pin(res.first->second.alloc)) {
++            // The pool's device alias is what the in-place cold read and the cross-device fill source need,
++            // so an unpinned pool must not be handed to the scheduler: fall back to the bounce ring.
++            GGML_LOG_WARN("%s: could not pin the unified-backed host pool of layer=%d role=%s (%.1f MiB); "
++                          "falling back to the per-table bounce ring\n",
++                          __func__, t.layer, t.role.c_str(),
++                          (double) res.first->second.alloc_bytes / (1024.0 * 1024.0));
++            res.first->second.failed = true;
++        } else if (res.first->second.mmap_bytes > 0) {
++            void * dev = ggml_host_alloc_dev_ptr(res.first->second.alloc);
++            res.first->second.base_dev = (char *) (dev != nullptr ? dev : res.first->second.base_alloc)
++                                       + (res.first->second.base - (char *) res.first->second.base_alloc);
++        }
+     }
+     if (!res.first->second.failed) {
+         moe_host_pool_kfd_rearm_start();
+@@ -5422,19 +5351,15 @@ static void pool_free_locked(host_pool_t & p) {
+     }
+     pool_sink_free_locked(p);
+     p.slot_ev.clear();
+-    if (p.base != nullptr) {
+-        // r215: an `mmap`+THP pool is released with unregister+munmap.  `cudaHostUnregister` ALONE does not
+-        // give the pages back on this stack (measured in `archive/work/host-expert-eager-push/`, P4 §5:
+-        // 2.0 of 256 MiB re-readable after unregister, i.e. still pinned; and it is not deferred) -- the pin
+-        // is tied to the VMA, so the `munmap` is what releases it.  Verified on teardown: AnonHugePages
+-        // 48.97 GiB -> 0 and MemAvailable back to baseline.
+-        if (p.mmap_bytes > 0) {
+-            pool_mmap_thp_release(p);
+-        } else {
+-            // rNNN: the CUDA allocator was given `base_alloc` (and `base` is that pointer shifted for
+-            // alignment congruence), so the raw pointer is what goes back.
+-            (void) cudaFreeHost(p.base_alloc != nullptr ? p.base_alloc : (void *) p.base);
+-        }
++    if (p.alloc != nullptr) {
++        // r215: an `mmap`+THP pool is released with unregister -> munlock -> munmap.  `cudaHostUnregister`
++        // ALONE does not give the pages back on this stack (measured in `archive/work/host-expert-eager-push/`,
++        // P4 §5), because the pin is tied to the VMA; the allocator's free order is exactly that.
++        // The CUDA driver arms are released with cudaFreeHost.
++        ggml_host_alloc_free(p.alloc);
++        p.alloc      = nullptr;
++        p.mmap_bytes = 0;
++        p.registered = false;
+         p.base       = nullptr;
+         p.base_alloc = nullptr;
+         p.base_dev   = nullptr;
+@@ -6806,9 +6731,9 @@ static int bounce_shared_grow_locked(table_t & t, int replace) {
+     if (replace >= 0) {
+         // The entry is idle (its event has signalled), so its old buffer can go before the larger one is pinned.
+         bounce_t & e = ring[(size_t) replace];
+-        if (e.host != nullptr) {
+-            (void) cudaFreeHost(e.host);
+-            (void) cudaGetLastError();
++        if (e.alloc != nullptr) {
++            ggml_host_alloc_free(e.alloc);
++            e.alloc = nullptr;
+             g_dev_bounce_live -= (int64_t) e.cap;
+             pinned_tier_release(e.cap);
+         }
+@@ -6816,14 +6741,18 @@ static int bounce_shared_grow_locked(table_t & t, int replace) {
+         e.cap  = 0;
+         e.busy = false;
+     }
+-    void *      mem = nullptr;
++    ggml_host_alloc_desc bdesc{};
++    bdesc.scope = GGML_HOST_ALLOC_SCOPE_DEVICE; bdesc.size = want; bdesc.alignment = 4096;
++    bdesc.portable = true; bdesc.mapped = true; bdesc.tag = "moe-bounce-shared";
++    ggml_host_alloc_t balloc = ggml_host_alloc_new(&bdesc);
++    void *      mem = balloc != nullptr ? ggml_host_alloc_host_ptr(balloc) : nullptr;
+     cudaEvent_t ev  = replace >= 0 ? ring[(size_t) replace].ev : nullptr;
+-    const cudaError_t alloc_err = cudaHostAlloc(&mem, want, cudaHostAllocPortable | cudaHostAllocMapped);
++    const cudaError_t alloc_err = balloc != nullptr ? cudaSuccess : cudaErrorMemoryAllocation;
+     if (alloc_err != cudaSuccess || mem == nullptr ||
+         (ev == nullptr && cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess)) {
+         (void) cudaGetLastError();
+-        if (mem != nullptr) {
+-            (void) cudaFreeHost(mem);
++        if (balloc != nullptr) {
++            ggml_host_alloc_free(balloc);
+         }
+         if (replace < 0 && ev != nullptr) {
+             (void) cudaEventDestroy(ev);
+@@ -6845,6 +6774,7 @@ static int bounce_shared_grow_locked(table_t & t, int replace) {
+         g_dev_bounce_regrows++;
+     }
+     bounce_t & e = ring[(size_t) idx];
++    e.alloc = balloc;
+     e.host = (char *) mem;
+     e.cap  = want;
+     e.ev   = ev;
+@@ -6977,8 +6907,9 @@ static void bounce_shared_free_locked(int device) {
+         if (e.ev != nullptr) {
+             (void) cudaEventDestroy(e.ev);
+         }
+-        if (e.host != nullptr) {
+-            (void) cudaFreeHost(e.host);
++        if (e.alloc != nullptr) {
++            ggml_host_alloc_free(e.alloc);
++            e.alloc = nullptr;
+             g_dev_bounce_live -= (int64_t) e.cap;
+             pinned_tier_release(e.cap);
+         }
+@@ -7126,14 +7057,17 @@ static int bounce_acquire(table_t & t) {
+         }
+     }
+ #endif
+-    void *      mem = nullptr;
++    ggml_host_alloc_desc bdesc{};
++    bdesc.scope = GGML_HOST_ALLOC_SCOPE_DEVICE; bdesc.size = t.host_bytes; bdesc.alignment = 4096;
++    bdesc.portable = true; bdesc.mapped = true; bdesc.tag = "moe-bounce-table";
++    ggml_host_alloc_t balloc = ggml_host_alloc_new(&bdesc);
++    void *      mem = balloc != nullptr ? ggml_host_alloc_host_ptr(balloc) : nullptr;
+     cudaEvent_t ev  = nullptr;
+-    const cudaError_t alloc_err = cudaHostAlloc(&mem, t.host_bytes,
+-                                                cudaHostAllocPortable | cudaHostAllocMapped);
++    const cudaError_t alloc_err = balloc != nullptr ? cudaSuccess : cudaErrorMemoryAllocation;
+     if (alloc_err != cudaSuccess || cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
+         (void) cudaGetLastError();
+-        if (mem != nullptr) {
+-            (void) cudaFreeHost(mem);
++        if (balloc != nullptr) {
++            ggml_host_alloc_free(balloc);
+         }
+         if (ev != nullptr) {
+             (void) cudaEventDestroy(ev);
+@@ -7160,6 +7094,7 @@ static int bounce_acquire(table_t & t) {
+         return -1;
+     }
+     bounce_t b;
++    b.alloc = balloc;
+     b.host = (char *) mem;
+     b.ev   = ev;
+     b.busy = false;
+@@ -7736,6 +7671,7 @@ static bool read_expert_bytes_locked(table_t & t, int32_t expert, size_t rd_off,
+ // once into a portable slot so peer GPUs copy their slices from RAM instead of issuing duplicate storage
+ // reads.  Strictly non-blocking under `g_mutex`; falls back cleanly to per-device `bounce_acquire`.
+ struct split_cold_slot_t {
++    ggml_host_alloc_t alloc = nullptr;
+     char *       host       = nullptr;
+     void *       dev        = nullptr;
+     size_t       cap        = 0;
+@@ -7788,9 +7724,9 @@ static bool split_cold_slot_drained_locked(const split_cold_slot_t & s) {
+ }
+ 
+ static void split_cold_release_host_locked(split_cold_slot_t & s) {
+-    if (s.host == nullptr) { return; }
+-    (void) cudaFreeHost(s.host);
+-    (void) cudaGetLastError();
++    if (s.alloc == nullptr) { s.host = nullptr; s.dev = nullptr; s.cap = 0; return; }
++    ggml_host_alloc_free(s.alloc);
++    s.alloc = nullptr;
+     g_split_cold_live_bytes = g_split_cold_live_bytes >= (int64_t) s.cap ? (g_split_cold_live_bytes - (int64_t) s.cap) : 0;
+     pinned_tier_release(s.cap);
+     s.host = nullptr;
+@@ -7912,13 +7848,13 @@ static bool split_cold_acquire_locked(table_t & t, int32_t expert, void * stream
+ #endif
+         if (budget_ok) {
+             device_guard dg(dev);
+-            void * mem = nullptr;
+-            if (cudaHostAlloc(&mem, want, cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess && mem != nullptr) {
+-                void * dev_ptr = nullptr;
+-                if (cudaHostGetDevicePointer(&dev_ptr, mem, 0) != cudaSuccess) {
+-                    (void) cudaGetLastError();
+-                    dev_ptr = nullptr;
+-                }
++            ggml_host_alloc_desc sdesc{};
++            sdesc.scope = GGML_HOST_ALLOC_SCOPE_DEVICE; sdesc.size = want; sdesc.alignment = 4096;
++            sdesc.portable = true; sdesc.mapped = true; sdesc.tag = "moe-split-cold";
++            ggml_host_alloc_t salloc = ggml_host_alloc_new(&sdesc);
++            if (salloc != nullptr) {
++                void * mem = ggml_host_alloc_host_ptr(salloc);
++                void * dev_ptr = ggml_host_alloc_dev_ptr(salloc);
+                 if (idle_small >= 0) {
+                     split_cold_release_host_locked(g_split_cold[(size_t) idle_small]);
+                     idx = idle_small;
+@@ -7926,6 +7862,7 @@ static bool split_cold_acquire_locked(table_t & t, int32_t expert, void * stream
+                     g_split_cold.emplace_back();
+                     idx = (int) g_split_cold.size() - 1;
+                 }
++                g_split_cold[(size_t) idx].alloc = salloc;
+                 g_split_cold[(size_t) idx].host = (char *) mem;
+                 g_split_cold[(size_t) idx].dev  = dev_ptr;
+                 g_split_cold[(size_t) idx].cap  = want;
+@@ -11419,9 +11356,8 @@ static void startup_fill_deferred_identities_locked() {
+         }
+ 
+         void * staging_raw         = nullptr;
++        ggml_host_alloc_t staging_alloc = nullptr;
+         size_t staging_alloc_bytes = 0;
+-        // Use 0u (hipHostMallocDefault) when single-device: vendors/hip.h does not define cudaHostAllocDefault.
+-        const unsigned int alloc_flags = n_active_devs > 1 ? (unsigned int) cudaHostAllocPortable : 0u;
+ 
+ #if defined(_WIN32) && defined(GGML_USE_HIP)
+         {
+@@ -11440,7 +11376,16 @@ static void startup_fill_deferred_identities_locked() {
+         if (n_halves >= 1 && slots_per_half >= 1) {
+             device_guard dg(first_dev);
+             const size_t want = (size_t) n_halves * (size_t) slots_per_half * slot_stride + align;
+-            if (cudaHostAlloc(&staging_raw, want, alloc_flags) == cudaSuccess && staging_raw != nullptr) {
++            ggml_host_alloc_desc sdesc{};
++            sdesc.scope = GGML_HOST_ALLOC_SCOPE_DEVICE;
++            sdesc.size = want;
++            sdesc.alignment = 4096;
++            sdesc.portable = n_active_devs > 1;
++            sdesc.mapped = n_active_devs > 1;
++            sdesc.tag = "moe-startup-staging";
++            staging_alloc = ggml_host_alloc_new(&sdesc);
++            if (staging_alloc != nullptr) {
++                staging_raw = ggml_host_alloc_host_ptr(staging_alloc);
+                 staging_alloc_bytes  = want;
+                 g_pinned_tier_bytes += (int64_t) staging_alloc_bytes;
+             } else {
+@@ -11657,7 +11602,10 @@ static void startup_fill_deferred_identities_locked() {
+             }
+             {
+                 device_guard dg(first_dev);
+-                (void) cudaFreeHost(staging_raw);
++                if (staging_alloc != nullptr) {
++                    ggml_host_alloc_free(staging_alloc);
++                    staging_alloc = nullptr;
++                }
+                 (void) cudaGetLastError();
+                 pinned_tier_release(staging_alloc_bytes);
+                 staging_raw = nullptr;
+@@ -11732,7 +11680,7 @@ static void pool_post_sizing_overflow_locked() {
+                 device_guard dg(t.device >= 0 ? t.device : 0);
+                 for (bounce_t & b : t.bounce) {
+                     if (b.ev != nullptr) { (void) cudaEventDestroy(b.ev); }
+-                    if (b.host != nullptr) { (void) cudaFreeHost(b.host); pinned_tier_release(t.host_bytes); }
++                    if (b.alloc != nullptr) { ggml_host_alloc_free(b.alloc); b.alloc = nullptr; pinned_tier_release(t.host_bytes); }
+                 }
+                 (void) cudaGetLastError();
+                 t.bounce.clear();
+@@ -13655,17 +13603,23 @@ static int64_t * gather_read_counter(int device) {
+                 (void) cudaGetLastError();
+                 return nullptr;
+             }
++            ggml_host_alloc_desc hdesc{};
++            hdesc.scope = GGML_HOST_ALLOC_SCOPE_DEVICE; hdesc.size = sizeof(int64_t); hdesc.alignment = 4096;
++            hdesc.portable = true; hdesc.mapped = true; hdesc.tag = "moe-gather-read-pin";
++            ggml_host_alloc_t halloc = ggml_host_alloc_new(&hdesc);
+             if (cudaMemset(d, 0, sizeof(int64_t)) != cudaSuccess ||
+-                cudaMallocHost((void **) &h, sizeof(int64_t)) != cudaSuccess ||
++                halloc == nullptr ||
+                 cudaEventCreateWithFlags((cudaEvent_t *) &e, cudaEventDisableTiming) != cudaSuccess) {
+                 (void) cudaGetLastError();
+                 if (d != nullptr) { (void) cudaFree(d); }
+-                if (h != nullptr) { (void) cudaFreeHost(h); }
++                if (halloc != nullptr) { ggml_host_alloc_free(halloc); }
+                 return nullptr;
+             }
++            h = (int64_t *) ggml_host_alloc_host_ptr(halloc);
+             *h = 0;
+             g_gather_read_dev[device] = d;
+             g_gather_read_pin[device] = h;
++            g_gather_read_pin_alloc[device] = halloc;
+             g_gather_read_ev [device] = e;
+         }
+     }
+@@ -14260,8 +14214,9 @@ void moe_cache_forget_all(int device) {
+                 if (b.ev != nullptr) {
+                     (void) cudaEventDestroy(b.ev);
+                 }
+-                if (b.host != nullptr) {
+-                    (void) cudaFreeHost(b.host);
++                if (b.alloc != nullptr) {
++                    ggml_host_alloc_free(b.alloc);
++                    b.alloc = nullptr;
+                     pinned_tier_release(t.host_bytes);   // a per-table entry is `host_bytes` long
+                 }
+             }
+@@ -16975,6 +16930,7 @@ bool moe_cache_source_pageable(const void * p) {
+ // process, exactly like the pool and the bounce rings, and a teardown-time free is the one place pinned
+ // allocations have already bitten this file.
+ struct span_buf_t {
++    ggml_host_alloc_t alloc = nullptr;
+     void *      raw       = nullptr;
+     size_t      raw_bytes = 0;
+     char *      host      = nullptr;   // `align`-aligned base inside `raw`
+@@ -17391,30 +17347,37 @@ static span_buf_t * span_buf_ensure(span_buf_t & b, size_t need, size_t align,
+         }
+     }
+ #endif
+-    if (b.raw != nullptr) {
+-        (void) cudaFreeHost(b.raw);
++    if (b.alloc != nullptr) {
++        ggml_host_alloc_free(b.alloc);
++        b.alloc = nullptr;
+         pinned_tier_release(b.raw_bytes);   // was left counted: the census then held every freed regrowth
+         b.raw       = nullptr;
+         b.raw_bytes = 0;
+         b.host      = nullptr;
+         b.cap       = 0;
+     }
+-    void * mem = nullptr;
+-    if (cudaHostAlloc(&mem, want, cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess || mem == nullptr) {
++    ggml_host_alloc_desc sdesc{};
++    sdesc.scope = GGML_HOST_ALLOC_SCOPE_DEVICE; sdesc.size = want; sdesc.alignment = 4096;
++    sdesc.portable = true; sdesc.mapped = true; sdesc.tag = "moe-span-ring";
++    ggml_host_alloc_t salloc = ggml_host_alloc_new(&sdesc);
++    void * mem = salloc != nullptr ? ggml_host_alloc_host_ptr(salloc) : nullptr;
++    if (salloc == nullptr || mem == nullptr) {
+         (void) cudaGetLastError();
++        if (salloc != nullptr) { ggml_host_alloc_free(salloc); }
+         g_span_off = true;
+-        GGML_LOG_WARN("%s: the coalesced prefill read is OFF for this run (cudaHostAlloc of %zu B was "
++        GGML_LOG_WARN("%s: the coalesced prefill read is OFF for this run (unified pinned allocation of %zu B was "
+                       "refused; %.1f MiB of the pinned tier was already allocated); the per-expert read path "
+                       "serves it as before\n", __func__, want,
+                       (double) g_pinned_tier_bytes / (1024.0 * 1024.0));
+         return nullptr;
+     }
+     if (!span_buf_bind_ev(b)) {
+-        (void) cudaFreeHost(mem);
++        ggml_host_alloc_free(salloc);
+         (void) cudaGetLastError();
+         g_span_off = true;
+         return nullptr;
+     }
++    b.alloc     = salloc;
+     b.raw       = mem;
+     b.raw_bytes = want;
+     b.host      = (char *) (((uintptr_t) mem + align - 1) & ~((uintptr_t) align - 1));
+@@ -22881,10 +22844,21 @@ static bool devremap_alloc_locked(table_t & t) {
+     t.dr_cap    = t.remap_cap;
+     const size_t mb = (size_t) t.n_experts * sizeof(int32_t);
+     const size_t lb = (size_t) (t.dr_cap + 1) * sizeof(int32_t);   // + the lag completion flag
++    ggml_host_alloc_desc mdesc{};
++    mdesc.scope = GGML_HOST_ALLOC_SCOPE_DEVICE; mdesc.size = mb; mdesc.alignment = 4096;
++    mdesc.portable = true; mdesc.mapped = false; mdesc.tag = "moe-devremap-map";
++    ggml_host_alloc_desc ldesc{};
++    ldesc.scope = GGML_HOST_ALLOC_SCOPE_DEVICE; ldesc.size = lb; ldesc.alignment = 4096;
++    ldesc.portable = true; ldesc.mapped = true; ldesc.tag = "moe-devremap-lag";
++    t.dr_map_alloc = ggml_host_alloc_new(&mdesc);
++    t.dr_lag_alloc = ggml_host_alloc_new(&ldesc);
++    if (t.dr_map_alloc != nullptr) t.dr_map_host = (int32_t *) ggml_host_alloc_host_ptr(t.dr_map_alloc);
++    if (t.dr_lag_alloc != nullptr) {
++        t.dr_lag_host = (int32_t *) ggml_host_alloc_host_ptr(t.dr_lag_alloc);
++        t.dr_lag_dev  = (int32_t *) ggml_host_alloc_dev_ptr(t.dr_lag_alloc);
++    }
+     if (cudaMalloc((void **) &t.dr_map_dev, mb) != cudaSuccess ||
+-        cudaHostAlloc((void **) &t.dr_map_host, mb, cudaHostAllocPortable) != cudaSuccess ||
+-        cudaHostAlloc((void **) &t.dr_lag_host, lb, cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess ||
+-        cudaHostGetDevicePointer((void **) &t.dr_lag_dev, t.dr_lag_host, 0) != cudaSuccess ||
++        t.dr_map_host == nullptr || t.dr_lag_host == nullptr || t.dr_lag_dev == nullptr ||
+         cudaEventCreateWithFlags(&t.dr_map_ev, cudaEventDisableTiming) != cudaSuccess ||
+         cudaEventCreateWithFlags(&t.dr_lag_ev, cudaEventDisableTiming) != cudaSuccess) {
+         (void) cudaGetLastError();
+diff --git a/ggml/src/ggml-cuda/mtp-greedy.cu b/ggml/src/ggml-cuda/mtp-greedy.cu
+index c881cfdc6..02604b9f5 100644
+--- a/ggml/src/ggml-cuda/mtp-greedy.cu
++++ b/ggml/src/ggml-cuda/mtp-greedy.cu
+@@ -1,4 +1,5 @@
+ #include "mtp-greedy.cuh"
++#include "ggml-host-alloc.h"
+ #include "common-context.cuh"
+ #include "common-reduce.cuh"
+ #include "common.cuh"
+@@ -33,6 +34,7 @@ static_assert(sizeof(mtp_greedy_partial) == 16, "mtp_greedy_partial must be 16 b
+ struct mtp_greedy_handle {
+     int                           device       = -1; // logical ggml device-table position
+     int                           phys_device  = -1; // physical CUDA/HIP runtime ordinal
++    ggml_host_alloc_t             host_alloc   = nullptr;
+     mtp_greedy_host_slot_cuda   * host_slot    = nullptr;
+     mtp_greedy_host_slot_cuda   * host_dev     = nullptr;
+     mtp_greedy_partial          * partials_dev = nullptr;
+@@ -227,13 +229,21 @@ void * ggml_backend_cuda_mtp_greedy_alloc(ggml_backend_t backend, void ** host_s
+     h->phys_device = phys_dev;
+ 
+     bool ok = true;
+-    if (cudaHostAlloc(reinterpret_cast<void **>(&h->host_slot),
+-                      sizeof(mtp_greedy_host_slot_cuda),
+-                      cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess) {
+-        ok = false;
+-    }
+-    if (ok && cudaHostGetDevicePointer(reinterpret_cast<void **>(&h->host_dev), h->host_slot, 0) != cudaSuccess) {
+-        ok = false;
++    {
++        ggml_host_alloc_desc d{};
++        d.scope     = GGML_HOST_ALLOC_SCOPE_DEVICE;
++        d.size      = sizeof(mtp_greedy_host_slot_cuda);
++        d.alignment = 4096;
++        d.portable  = true;
++        d.mapped    = true;
++        d.tag       = "mtp-greedy-host";
++        h->host_alloc = ggml_host_alloc_new(&d);
++        if (h->host_alloc == nullptr) {
++            ok = false;
++        } else {
++            h->host_slot = (mtp_greedy_host_slot_cuda *) ggml_host_alloc_host_ptr(h->host_alloc);
++            h->host_dev  = (mtp_greedy_host_slot_cuda *) ggml_host_alloc_dev_ptr(h->host_alloc);
++        }
+     }
+     if (ok && cudaMalloc(reinterpret_cast<void **>(&h->partials_dev),
+                          MTP_GREEDY_MAX_BLOCKS * sizeof(mtp_greedy_partial)) != cudaSuccess) {
+@@ -255,7 +265,7 @@ void * ggml_backend_cuda_mtp_greedy_alloc(ggml_backend_t backend, void ** host_s
+     if (!ok) {
+         if (h->done_dev != nullptr)     { (void) cudaFree(h->done_dev); }
+         if (h->partials_dev != nullptr) { (void) cudaFree(h->partials_dev); }
+-        if (h->host_slot != nullptr)    { (void) cudaFreeHost(h->host_slot); }
++        if (h->host_alloc != nullptr)   { ggml_host_alloc_free(h->host_alloc); h->host_alloc = nullptr; }
+         delete h;
+         if (prev_phys >= 0 && prev_phys != phys_dev) { (void) cudaSetDevice(prev_phys); }
+         return nullptr;
+@@ -284,7 +294,7 @@ void ggml_backend_cuda_mtp_greedy_free(void * handle) {
+     }
+     if (h->done_dev != nullptr)     { (void) cudaFree(h->done_dev); }
+     if (h->partials_dev != nullptr) { (void) cudaFree(h->partials_dev); }
+-    if (h->host_slot != nullptr)    { (void) cudaFreeHost(h->host_slot); }
++    if (h->host_alloc != nullptr)   { ggml_host_alloc_free(h->host_alloc); h->host_alloc = nullptr; }
+     const int owned_phys = h->phys_device;
+     delete h;
+     if (prev_phys >= 0 && prev_phys != owned_phys) {
+diff --git a/ggml/src/ggml-host-alloc.cpp b/ggml/src/ggml-host-alloc.cpp
+new file mode 100644
+index 000000000..aa344d2b4
+--- /dev/null
++++ b/ggml/src/ggml-host-alloc.cpp
+@@ -0,0 +1,782 @@
++// Unified host allocation scope -- backend-agnostic core.  See ggml-host-alloc.h.
++//
++// POSIX (Linux) DEVICE/LOCKED shape: anonymous mmap + MADV_HUGEPAGE + mlock (+ HostRegister for
++// DEVICE), page-aligned (or larger, e.g. 2 MiB), no pre-fault by default.  Free order is
++// unregister -> munlock -> munmap.  A growable allocation reserves VA with PROT_NONE and maps/locks/
++// registers on demand.
++//
++// Windows (and the `GGML_HOST_ALLOC_DRIVER=1` diagnostic on any platform) uses the backend's
++// driver-pool hooks behind the same API; no POSIX mmap/register shape there.
++//
++// A no-hook build (or a backend that installs no hooks) falls back to PAGEABLE for DEVICE scopes.
++
++#include "ggml-host-alloc.h"
++#include "ggml-impl.h"
++
++#include <algorithm>
++#include <cerrno>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <string>
++#include <utility>
++#include <vector>
++
++#ifdef _WIN32
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#include <malloc.h>
++#else
++#include <sys/mman.h>
++#include <unistd.h>
++#endif
++
++struct ggml_host_alloc_extent {
++    size_t begin = 0;
++    size_t end   = 0;
++    bool   locked     = false;
++    bool   registered = false;
++};
++
++struct ggml_host_alloc {
++    ggml_host_alloc_desc desc{};
++    std::string tag;
++
++    bool pageable    = false;   // PAGEABLE backing (or DEVICE fallback with no hooks)
++    bool driver      = false;   // backend driver pool backing
++    bool growable    = false;
++    bool posix_map   = false;   // own anonymous mmap (fixed or growable reservation)
++    bool device_accessible = false;
++    bool readonly    = false;
++    bool readonly_actual = false;
++    bool pinned      = false;
++
++    void * raw   = nullptr;  // driver raw pointer (over-allocated for alignment)
++    void * host  = nullptr;  // caller-visible host pointer (aligned)
++    void * dev   = nullptr;  // device alias (host ptr when UVA / not device accessible)
++    size_t size  = 0;        // requested size
++    size_t cap   = 0;        // mapped/reserved extent
++
++    std::vector<ggml_host_alloc_extent> extents;
++};
++
++namespace {
++
++std::mutex g_mutex;
++std::vector<ggml_host_alloc *> g_allocs;
++std::vector<std::pair<void *, size_t>> g_locked_ranges;   // caller-mapped ranges pinned via lock_range
++ggml_host_alloc_hooks g_hooks{};
++bool g_hooks_set = false;
++
++bool env_flag(const char * name) {
++    const char * e = getenv(name);
++    return e != nullptr && atoi(e) != 0;
++}
++
++bool driver_forced() {
++    static const bool on = env_flag("GGML_HOST_ALLOC_DRIVER");
++    return on;
++}
++
++size_t host_page_size() {
++    static const size_t ps = [] () -> size_t {
++#ifdef _WIN32
++        return 4096;
++#else
++        long p = sysconf(_SC_PAGESIZE);
++        return p > 0 ? (size_t) p : 4096;
++#endif
++    }();
++    return ps;
++}
++
++size_t align_up(size_t v, size_t a) {
++    return (v + a - 1) & ~(a - 1);
++}
++
++bool is_pow2(size_t x) {
++    return x != 0 && (x & (x - 1)) == 0;
++}
++
++size_t norm_alignment(size_t align) {
++    if (align == 0) {
++        return 64;
++    }
++    size_t a = 1;
++    while (a < align && a < ((size_t) 1 << 30)) {
++        a <<= 1;
++    }
++    return a < 16 ? 16 : a;
++}
++
++ggml_host_alloc_hooks get_hooks() {
++    std::lock_guard<std::mutex> lock(g_mutex);
++    return g_hooks;
++}
++
++void warn_mlock(ggml_host_alloc * a, size_t len, int err) {
++    GGML_LOG_WARN("%s: %s: could not mlock %.2f MiB (%s); continuing with an unlocked buffer "
++                  "(the range is still registered; on ROCm a registered range alone is not a pin)\n",
++                  __func__, a->tag.c_str(), (double) len / 1048576.0, strerror(err));
++}
++
++void lock_extent(ggml_host_alloc * a, ggml_host_alloc_extent & e) {
++    if (a->desc.no_lock || e.locked || e.end <= e.begin) {
++        return;
++    }
++#ifndef _WIN32
++    if (mlock((char *) a->host + e.begin, e.end - e.begin) != 0) {
++        warn_mlock(a, e.end - e.begin, errno);
++        return;
++    }
++#endif
++    e.locked = true;
++}
++
++bool register_extent(ggml_host_alloc * a, ggml_host_alloc_extent & e, const ggml_host_alloc_hooks & h) {
++    if (!a->device_accessible || e.registered || e.end <= e.begin) {
++        return true;
++    }
++    if (h.register_mem == nullptr) {
++        return false;
++    }
++    bool actual_ro = a->readonly;
++    if (!h.register_mem((char *) a->host + e.begin, e.end - e.begin, a->readonly, a->desc.portable, &actual_ro)) {
++        return false;
++    }
++    a->readonly_actual = actual_ro;
++    e.registered = true;
++    return true;
++}
++
++void resolve_alias(ggml_host_alloc * a, const ggml_host_alloc_hooks & h) {
++    if (!a->device_accessible) {
++        a->dev = a->host;
++        return;
++    }
++    void * d = nullptr;
++    if (h.device_ptr != nullptr) {
++        d = h.device_ptr(a->host);
++    }
++    // UVA: the host pointer IS the device alias when the hook has no different answer.
++    a->dev = d != nullptr ? d : a->host;
++}
++
++// Materialise [begin, end) (page-aligned) for a new extent and optionally pin/register it.
++bool map_new_extent(ggml_host_alloc * a, size_t begin, size_t end, const ggml_host_alloc_hooks & h,
++                    bool pin_now) {
++    if (end <= begin) {
++        return true;
++    }
++    ggml_host_alloc_extent e{begin, end, false, false};
++    if (a->posix_map && a->growable) {
++#ifndef _WIN32
++        int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED;
++        if (a->desc.noreserve) {
++            flags |= MAP_NORESERVE;
++        }
++        void * p = mmap((char *) a->host + begin, end - begin, PROT_READ | PROT_WRITE, flags, -1, 0);
++        if (p != (char *) a->host + begin) {
++            GGML_LOG_ERROR("%s: %s: mmap of %.2f MiB at offset %.2f MiB failed: %s\n", __func__,
++                    a->tag.c_str(), (double) (end - begin) / 1048576.0, (double) begin / 1048576.0, strerror(errno));
++            if (p != MAP_FAILED) {
++                (void) munmap(p, end - begin);
++            }
++            return false;
++        }
++#if defined(__linux__)
++        (void) madvise(p, end - begin, MADV_HUGEPAGE);
++#endif
++#endif
++    }
++
++    if (pin_now) {
++        if (a->desc.scope == GGML_HOST_ALLOC_SCOPE_LOCKED || a->device_accessible) {
++            lock_extent(a, e);
++        }
++        if (a->device_accessible && !register_extent(a, e, h)) {
++            GGML_LOG_WARN("%s: %s: HostRegister of %.2f MiB at offset %.2f MiB failed\n", __func__,
++                    a->tag.c_str(), (double) (end - begin) / 1048576.0, (double) begin / 1048576.0);
++            if (a->posix_map && a->growable) {
++#ifndef _WIN32
++                // restore the reservation hole so the rest of the range is still valid VA
++                void * r = mmap((char *) a->host + begin, end - begin, PROT_NONE,
++                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
++                if (r == MAP_FAILED) {
++                    (void) munmap((char *) a->host + begin, end - begin);
++                }
++#endif
++            }
++            return false;
++        }
++    }
++
++    a->extents.push_back(e);
++    if (pin_now) {
++        a->pinned = true;
++    }
++    return true;
++}
++
++bool range_covered(const ggml_host_alloc * a, size_t begin, size_t end) {
++    if (begin >= end) {
++        return true;
++    }
++    size_t cur = begin;
++    while (cur < end) {
++        size_t next = cur;
++        for (const auto & e : a->extents) {
++            if (e.begin <= cur && cur < e.end && e.end > next) {
++                next = e.end;
++            }
++        }
++        if (next == cur) {
++            return false;
++        }
++        cur = next;
++    }
++    return true;
++}
++
++// Map / pin every page of [lo, hi) not already an extent.  For fixed mappings the whole extent is
++// already mapped; only the pin bookkeeping is new.
++bool map_range(ggml_host_alloc * a, size_t lo, size_t hi, bool pin_now, const ggml_host_alloc_hooks & h) {
++    const size_t ps = host_page_size();
++    lo = (lo / ps) * ps;
++    hi = std::min(a->cap, align_up(hi, ps));
++    if (hi <= lo) {
++        return true;
++    }
++    std::vector<std::pair<size_t, size_t>> gaps;
++    size_t cur = lo;
++    while (cur < hi) {
++        size_t next = cur;
++        for (const auto & e : a->extents) {
++            if (e.begin <= cur && cur < e.end && e.end > next) {
++                next = e.end;
++            }
++        }
++        if (next == cur) {
++            size_t gap_end = hi;
++            for (const auto & e : a->extents) {
++                if (e.begin > cur && e.begin < gap_end) {
++                    gap_end = e.begin;
++                }
++            }
++            gaps.emplace_back(cur, gap_end);
++            cur = gap_end;
++        } else {
++            cur = next;
++        }
++    }
++    for (const auto & g : gaps) {
++        if (!map_new_extent(a, g.first, g.second, h, pin_now)) {
++            return false;
++        }
++    }
++    return true;
++}
++
++void free_alloc(ggml_host_alloc * a, const ggml_host_alloc_hooks & h) {
++    if (a == nullptr) {
++        return;
++    }
++    if (a->posix_map) {
++#ifndef _WIN32
++        // free order: HostUnregister -> munlock -> munmap
++        for (auto it = a->extents.rbegin(); it != a->extents.rend(); ++it) {
++            if (it->registered && h.unregister_mem != nullptr) {
++                h.unregister_mem((char *) a->host + it->begin, it->end - it->begin);
++            }
++            if (it->locked) {
++                (void) munlock((char *) a->host + it->begin, it->end - it->begin);
++            }
++        }
++        if (a->host != nullptr) {
++            (void) munmap(a->host, a->cap);
++        }
++#endif
++    } else if (a->driver) {
++        if (h.driver_free != nullptr && a->raw != nullptr) {
++            h.driver_free(a->raw);
++        }
++    } else if (a->pageable) {
++#ifdef _WIN32
++        if (a->host != nullptr) {
++            _aligned_free(a->host);
++        }
++#else
++        free(a->host);
++#endif
++    }
++}
++
++bool alloc_pageable(ggml_host_alloc * a, size_t align) {
++    a->pageable = true;
++    a->size = a->desc.size;
++    a->cap  = align_up(a->desc.size, align);
++#ifdef _WIN32
++    a->host = _aligned_malloc(a->cap, align);
++#else
++    void * p = nullptr;
++    if (posix_memalign(&p, align, a->cap) != 0) {
++        p = nullptr;
++    }
++    a->host = p;
++#endif
++    if (a->host == nullptr) {
++        return false;
++    }
++    a->raw = nullptr;
++    a->dev = a->host;
++    a->pinned = true;
++    a->extents.push_back(ggml_host_alloc_extent{0, a->cap, false, false});
++    return true;
++}
++
++} // namespace
++
++extern "C" {
++
++void ggml_host_alloc_set_hooks(const struct ggml_host_alloc_hooks * hooks) {
++    std::lock_guard<std::mutex> lock(g_mutex);
++    if (hooks != nullptr) {
++        g_hooks = *hooks;
++        g_hooks_set = true;
++    } else {
++        g_hooks = ggml_host_alloc_hooks{};
++        g_hooks_set = false;
++    }
++}
++
++ggml_host_alloc_t ggml_host_alloc_new(const struct ggml_host_alloc_desc * desc) {
++    if (desc == nullptr || desc->size == 0) {
++        return nullptr;
++    }
++    const ggml_host_alloc_hooks h = get_hooks();
++
++    const size_t ps = host_page_size();
++    const ggml_host_alloc_scope scope = desc->scope;
++    const bool wants_dev  = (scope == GGML_HOST_ALLOC_SCOPE_DEVICE || scope == GGML_HOST_ALLOC_SCOPE_DEVICE_RO);
++    const bool wants_lock = (scope == GGML_HOST_ALLOC_SCOPE_LOCKED || wants_dev);
++    if (!wants_lock && scope != GGML_HOST_ALLOC_SCOPE_PAGEABLE) {
++        return nullptr;
++    }
++
++#ifndef _WIN32
++    const bool force_driver = driver_forced() || desc->driver_pool;
++#else
++    const bool force_driver = true;
++#endif
++    const bool can_driver = h.driver_alloc != nullptr;
++
++    enum { BK_PAGEABLE, BK_DRIVER, BK_POSIX } bk = BK_PAGEABLE;
++    if (scope == GGML_HOST_ALLOC_SCOPE_PAGEABLE) {
++        bk = BK_PAGEABLE;
++    } else if (force_driver) {
++        // Windows always; `GGML_HOST_ALLOC_DRIVER=1` forces the driver-pool arm as a diagnostic
++        bk = can_driver ? BK_DRIVER : BK_PAGEABLE;
++    } else if (scope == GGML_HOST_ALLOC_SCOPE_LOCKED) {
++        bk = BK_POSIX;
++    } else {
++        // DEVICE / DEVICE_RO: no hooks => no device accessibility, fall back to PAGEABLE
++        bk = (can_driver && h.register_mem != nullptr) ? BK_POSIX : BK_PAGEABLE;
++    }
++
++    auto * a = new ggml_host_alloc();
++    a->desc = *desc;
++    a->tag = desc->tag != nullptr ? desc->tag : "host-alloc";
++    a->growable = desc->growable;
++    a->readonly = desc->readonly || scope == GGML_HOST_ALLOC_SCOPE_DEVICE_RO;
++    a->readonly_actual = a->readonly;
++    a->device_accessible = wants_dev && bk != BK_PAGEABLE;
++
++    size_t align = norm_alignment(desc->alignment);
++    if (wants_lock && align < ps) {
++        align = ps;
++    }
++    if (!is_pow2(align) || desc->size > SIZE_MAX - align) {
++        delete a;
++        return nullptr;
++    }
++
++    if (bk == BK_PAGEABLE) {
++        if (!alloc_pageable(a, align)) {
++            delete a;
++            return nullptr;
++        }
++    } else if (bk == BK_DRIVER) {
++        a->driver = true;
++        // Guarantee the requested alignment by over-allocating and trimming the pointer.
++        const size_t extra = align > 64 ? align : 0;
++        if (desc->size > SIZE_MAX - extra) {
++            delete a;
++            return nullptr;
++        }
++        void * raw = h.driver_alloc(desc->size + extra, desc->portable, desc->mapped);
++        if (raw == nullptr) {
++            delete a;
++            return nullptr;
++        }
++        a->raw  = raw;
++        a->host = (void *) align_up((uintptr_t) raw, align);
++        a->size = desc->size;
++        a->cap  = desc->size;
++        resolve_alias(a, h);
++        if (desc->one_address && a->dev != a->host) {
++            h.driver_free(raw);
++            delete a;
++            return nullptr;
++        }
++        a->extents.push_back(ggml_host_alloc_extent{0, a->cap, !desc->no_lock, a->device_accessible});
++        a->pinned = true;
++    } else { // BK_POSIX
++#ifndef _WIN32
++        size_t cap = align_up(align_up(desc->size, ps), align);
++        const size_t extra = align > ps ? align : 0;
++        if (cap > SIZE_MAX - extra) {
++            delete a;
++            return nullptr;
++        }
++        const size_t map_len = cap + extra;
++        int prot  = PROT_READ | PROT_WRITE;
++        int flags = MAP_PRIVATE | MAP_ANONYMOUS;
++        if (desc->noreserve) {
++            flags |= MAP_NORESERVE;
++        }
++        if (desc->growable) {
++            prot = PROT_NONE;
++            flags |= MAP_NORESERVE;
++        }
++        void * raw = mmap(nullptr, map_len, prot, flags, -1, 0);
++        if (raw == MAP_FAILED) {
++            GGML_LOG_DEBUG("%s: %s: mmap of %.2f MiB failed: %s\n", __func__,
++                    a->tag.c_str(), (double) map_len / 1048576.0, strerror(errno));
++            delete a;
++            return nullptr;
++        }
++        const uintptr_t aligned = align_up((uintptr_t) raw, align);
++        const size_t head = (size_t) (aligned - (uintptr_t) raw);
++        const size_t tail = map_len - head - cap;
++        if (head != 0) {
++            (void) munmap(raw, head);
++        }
++        if (tail != 0) {
++            (void) munmap((void *) (aligned + cap), tail);
++        }
++        a->posix_map = true;
++        a->host = (void *) aligned;
++        a->size = desc->size;
++        a->cap  = cap;
++        a->dev  = a->host;
++#if defined(__linux__)
++        if (!desc->growable) {
++            (void) madvise(a->host, cap, MADV_HUGEPAGE);
++        }
++#endif
++        if (desc->growable) {
++            resolve_alias(a, h);
++            if (desc->one_address && a->dev != a->host) {
++                free_alloc(a, h);
++                delete a;
++                return nullptr;
++            }
++            a->pinned = false;
++        } else {
++            const bool pin_now = !desc->defer_pin;
++            if (!map_new_extent(a, 0, cap, h, pin_now)) {
++                free_alloc(a, h);
++                delete a;
++                return nullptr;
++            }
++            if (a->device_accessible) {
++                resolve_alias(a, h);
++                if (desc->one_address && a->dev != a->host) {
++                    free_alloc(a, h);
++                    delete a;
++                    return nullptr;
++                }
++            } else {
++                a->dev = a->host;
++            }
++            a->pinned = pin_now;
++        }
++#else
++        delete a;
++        return nullptr;
++#endif
++    }
++
++    if (a->host == nullptr) {
++        delete a;
++        return nullptr;
++    }
++
++    {
++        std::lock_guard<std::mutex> lock(g_mutex);
++        g_allocs.push_back(a);
++    }
++    return a;
++}
++
++void * ggml_host_alloc_host_ptr(ggml_host_alloc_t a) {
++    return a != nullptr ? a->host : nullptr;
++}
++
++void * ggml_host_alloc_dev_ptr(ggml_host_alloc_t a) {
++    return a != nullptr ? (a->dev != nullptr ? a->dev : a->host) : nullptr;
++}
++
++size_t ggml_host_alloc_size(ggml_host_alloc_t a) {
++    return a != nullptr ? a->size : 0;
++}
++
++ggml_host_alloc_t ggml_host_alloc_find(const void * ptr) {
++    if (ptr == nullptr) {
++        return nullptr;
++    }
++    std::lock_guard<std::mutex> lock(g_mutex);
++    for (ggml_host_alloc * a : g_allocs) {
++        const uintptr_t p = (uintptr_t) ptr;
++        const uintptr_t b = (uintptr_t) a->host;
++        if (p >= b && p < b + a->cap) {
++            return a;
++        }
++    }
++    return nullptr;
++}
++
++bool ggml_host_alloc_pin(ggml_host_alloc_t a) {
++    if (a == nullptr) {
++        return false;
++    }
++    if (a->pageable || a->driver) {
++        a->pinned = true;
++        return true;
++    }
++    if (!a->posix_map) {
++        return false;
++    }
++    const ggml_host_alloc_hooks h = get_hooks();
++    for (auto & e : a->extents) {
++        if (a->desc.scope == GGML_HOST_ALLOC_SCOPE_LOCKED || a->device_accessible) {
++            lock_extent(a, e);
++        }
++        if (a->device_accessible && !register_extent(a, e, h)) {
++            return false;
++        }
++    }
++    if (a->device_accessible) {
++        resolve_alias(a, h);
++        if (a->desc.one_address && a->dev != a->host) {
++            return false;
++        }
++    }
++    a->pinned = true;
++    return true;
++}
++
++bool ggml_host_alloc_grow(ggml_host_alloc_t a, size_t to_size) {
++    if (a == nullptr) {
++        return false;
++    }
++    if (!a->growable) {
++        return to_size <= a->cap;
++    }
++    if (to_size > a->cap) {
++        return false;
++    }
++    if (a->pageable || a->driver) {
++        a->size = std::max(a->size, to_size);
++        return true;
++    }
++    if (!a->posix_map) {
++        return false;
++    }
++    const ggml_host_alloc_hooks h = get_hooks();
++    const bool pin_now = !a->desc.defer_pin || a->pinned;
++    if (!map_range(a, 0, to_size, pin_now, h)) {
++        return false;
++    }
++    a->size = std::max(a->size, to_size);
++    if (pin_now && a->device_accessible) {
++        resolve_alias(a, h);
++        if (a->desc.one_address && a->dev != a->host) {
++            return false;
++        }
++    }
++    return true;
++}
++
++bool ggml_host_alloc_pin_range(ggml_host_alloc_t a, size_t off, size_t len) {
++    if (a == nullptr) {
++        return false;
++    }
++    if (len == 0) {
++        return true;
++    }
++    if (off > a->cap || len > a->cap - off) {
++        return false;
++    }
++    if (a->pageable || a->driver) {
++        return true;
++    }
++    if (!a->posix_map) {
++        return false;
++    }
++    if (!a->growable) {
++        return ggml_host_alloc_pin(a);
++    }
++    const ggml_host_alloc_hooks h = get_hooks();
++    const bool pin_now = !a->desc.defer_pin || a->pinned;
++    if (!map_range(a, off, off + len, pin_now, h)) {
++        return false;
++    }
++    if (pin_now && a->device_accessible) {
++        resolve_alias(a, h);
++        if (a->desc.one_address && a->dev != a->host) {
++            return false;
++        }
++    }
++    if (off + len > a->size) {
++        a->size = off + len;
++    }
++    return true;
++}
++
++void ggml_host_alloc_free(ggml_host_alloc_t a) {
++    if (a == nullptr) {
++        return;
++    }
++    const ggml_host_alloc_hooks h = get_hooks();
++    {
++        std::lock_guard<std::mutex> lock(g_mutex);
++        auto it = std::find(g_allocs.begin(), g_allocs.end(), a);
++        if (it != g_allocs.end()) {
++            g_allocs.erase(it);
++        }
++    }
++    free_alloc(a, h);
++    delete a;
++}
++
++bool ggml_host_alloc_is_device_accessible(const void * ptr, size_t len) {
++    if (ptr == nullptr || len == 0) {
++        return false;
++    }
++    std::lock_guard<std::mutex> lock(g_mutex);
++    const uintptr_t p = (uintptr_t) ptr;
++    for (ggml_host_alloc * a : g_allocs) {
++        const uintptr_t b = (uintptr_t) a->host;
++        if (p < b || p + len < p || p + len > b + a->cap) {
++            continue;
++        }
++        if (!a->device_accessible) {
++            continue;
++        }
++        if (!a->growable) {
++            return true;
++        }
++        if (range_covered(a, (size_t) (p - b), (size_t) (p - b) + len)) {
++            return true;
++        }
++    }
++    return false;
++}
++
++bool ggml_host_alloc_readonly(ggml_host_alloc_t a) {
++    return a != nullptr && a->readonly_actual;
++}
++
++size_t ggml_host_alloc_locked_bytes(ggml_host_alloc_t a) {
++    if (a == nullptr) {
++        return 0;
++    }
++    size_t n = 0;
++    for (const auto & e : a->extents) {
++        if (e.locked) {
++            n += e.end - e.begin;
++        }
++    }
++    return n;
++}
++
++bool ggml_host_alloc_lock_range(void * ptr, size_t len) {
++    if (ptr == nullptr || len == 0) {
++        return false;
++    }
++    const size_t ps = host_page_size();
++    const uintptr_t b = (uintptr_t) ptr & ~(uintptr_t) (ps - 1);
++    const uintptr_t e = align_up((uintptr_t) ptr + len, ps);
++#ifdef _WIN32
++    if (VirtualLock((void *) b, (SIZE_T) (e - b)) == 0) {
++        GGML_LOG_DEBUG("%s: VirtualLock of %.2f MiB at %p failed\n", __func__, (double) (e - b) / 1048576.0, (void *) b);
++        return false;
++    }
++#else
++    if (mlock((void *) b, e - b) != 0) {
++        GGML_LOG_DEBUG("%s: mlock of %.2f MiB at %p failed: %s\n", __func__,
++                (double) (e - b) / 1048576.0, (void *) b, strerror(errno));
++        return false;
++    }
++#endif
++    {
++        std::lock_guard<std::mutex> lock(g_mutex);
++        g_locked_ranges.emplace_back(ptr, len);
++    }
++    return true;
++}
++
++void ggml_host_alloc_unlock_range(void * ptr, size_t len) {
++    if (ptr == nullptr || len == 0) {
++        return;
++    }
++    const size_t ps = host_page_size();
++    const uintptr_t b = (uintptr_t) ptr & ~(uintptr_t) (ps - 1);
++    const uintptr_t e = align_up((uintptr_t) ptr + len, ps);
++#ifdef _WIN32
++    (void) VirtualUnlock((void *) b, (SIZE_T) (e - b));
++#else
++    if (munlock((void *) b, e - b) != 0) {
++        GGML_LOG_DEBUG("%s: munlock of %.2f MiB at %p failed: %s\n", __func__,
++                (double) (e - b) / 1048576.0, (void *) b, strerror(errno));
++    }
++#endif
++    {
++        std::lock_guard<std::mutex> lock(g_mutex);
++        for (auto it = g_locked_ranges.begin(); it != g_locked_ranges.end(); ++it) {
++            if (it->first == ptr && (len == 0 || it->second == len)) {
++                g_locked_ranges.erase(it);
++                break;
++            }
++        }
++    }
++}
++
++void ggml_host_alloc_unlock_range_ptr(void * ptr) {
++    if (ptr == nullptr) {
++        return;
++    }
++    size_t len = 0;
++    {
++        std::lock_guard<std::mutex> lock(g_mutex);
++        for (const auto & r : g_locked_ranges) {
++            if (r.first == ptr) {
++                len = r.second;
++                break;
++            }
++        }
++    }
++    if (len == 0) {
++        return;
++    }
++    ggml_host_alloc_unlock_range(ptr, len);
++}
++
++} // extern "C"
+diff --git a/ggml/src/ggml-host-alloc.h b/ggml/src/ggml-host-alloc.h
+new file mode 100644
+index 000000000..3f3ab6a5e
+--- /dev/null
++++ b/ggml/src/ggml-host-alloc.h
+@@ -0,0 +1,88 @@
++#pragma once
++
++// Unified host-side allocation scope for memory that a device copies to/from (H2D/D2H) or maps.
++//
++// One narrow API replaces the four shapes the tree grew independently: the driver's pinned pool
++// (`hipHostMalloc` / `cudaMallocHost`), a pageable aligned malloc, an anonymous `mmap` + THP
++// (+ `mlock` + `HostRegister`) range, and a growable reservation with per-unit mapping.  Backends
++// install the device hooks (driver alloc/free, HostRegister/unregister, device alias); the core is
++// backend-agnostic and compiles for every backend and OS.
++//
++// Scopes:
++//   PAGEABLE  - malloc/aligned, not device-accessible (reference/fallback)
++//   LOCKED    - owned + page-aligned + THP + mlock, NO registration (CPU-only hot buffers)
++//   DEVICE    - LOCKED + HostRegister(Portable|Mapped) + UVA device alias
++//   DEVICE_RO - DEVICE with a ReadOnly registration where the backend supports it
++//
++// Windows uses the driver-pool fallback behind the same API (no POSIX mmap/register shape).
++// The VMM host spill (`cuMemCreate(HOST)`) is deliberately NOT part of this API: it is not CPU
++// addressable and is measured ~2x slower under compute.
++
++#include "ggml.h"
++
++#include <stdbool.h>
++#include <stddef.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++typedef struct ggml_host_alloc * ggml_host_alloc_t;
++
++typedef enum {
++    GGML_HOST_ALLOC_SCOPE_PAGEABLE  = 0,
++    GGML_HOST_ALLOC_SCOPE_LOCKED    = 1,
++    GGML_HOST_ALLOC_SCOPE_DEVICE    = 2,
++    GGML_HOST_ALLOC_SCOPE_DEVICE_RO = 3,
++} ggml_host_alloc_scope;
++
++struct ggml_host_alloc_desc {
++    ggml_host_alloc_scope scope;
++    size_t size;           // requested bytes (rounded by the allocator; alignment honoured)
++    size_t alignment;      // page / 2 MiB / POOL_PLACE_ALIGN as required (0 = default)
++    bool   growable;       // reserve VA, map/lock/register units on demand
++    bool   defer_pin;      // allocate VA + pages now; mlock+register after the caller's fill
++    bool   readonly;       // RO registration if supported, else writable fallback
++    bool   noreserve;      // MAP_NORESERVE on the mapping/reservation
++    bool   portable;       // driver flag: Portable
++    bool   mapped;         // driver flag: Mapped
++    bool   driver_pool;    // per-site A/B arm: force the driver-pool backing
++    bool   no_lock;        // per-site A/B arm: skip mlock
++    bool   one_address;    // refuse when the device alias differs from the host pointer
++    const char * tag;      // census / log name (not owned; may be NULL)
++};
++
++// Backend hooks.  All members may be NULL (a backend with no host memory support falls back to
++// PAGEABLE for DEVICE scopes).  Hooks are process-wide and installed once at backend init.
++typedef struct ggml_host_alloc_hooks {
++    void * (*driver_alloc)  (size_t size, bool portable, bool mapped);
++    void   (*driver_free)   (void * ptr);
++    bool   (*register_mem)  (void * ptr, size_t size, bool readonly, bool portable, bool * out_readonly);
++    void   (*unregister_mem)(void * ptr, size_t size);
++    void * (*device_ptr)    (const void * ptr);   // NULL = no alias info (UVA: host pointer)
++} ggml_host_alloc_hooks;
++
++GGML_API void ggml_host_alloc_set_hooks(const struct ggml_host_alloc_hooks * hooks);
++
++GGML_API ggml_host_alloc_t ggml_host_alloc_new(const struct ggml_host_alloc_desc * desc);
++GGML_API void *            ggml_host_alloc_host_ptr(ggml_host_alloc_t a);
++GGML_API void *            ggml_host_alloc_dev_ptr (ggml_host_alloc_t a);
++GGML_API size_t            ggml_host_alloc_size    (ggml_host_alloc_t a);
++GGML_API ggml_host_alloc_t ggml_host_alloc_find    (const void * ptr);
++GGML_API bool              ggml_host_alloc_pin     (ggml_host_alloc_t a);
++GGML_API bool              ggml_host_alloc_grow    (ggml_host_alloc_t a, size_t to_size);
++GGML_API bool              ggml_host_alloc_pin_range(ggml_host_alloc_t a, size_t off, size_t len);
++GGML_API void              ggml_host_alloc_free    (ggml_host_alloc_t a);
++GGML_API bool              ggml_host_alloc_is_device_accessible(const void * ptr, size_t len);
++GGML_API bool              ggml_host_alloc_readonly(ggml_host_alloc_t a);
++GGML_API size_t            ggml_host_alloc_locked_bytes(ggml_host_alloc_t a);
++// Real pin/unpin of an arbitrary mapped host range (e.g. a file-backed model mapping): mlock on POSIX,
++// VirtualLock on Windows.  Used for the mapped-weights pin path instead of a file-backed HostRegister,
++// which rocm-systems #14771 measured is NOT a pin (the range is re-read after MADV_PAGEOUT).
++GGML_API bool              ggml_host_alloc_lock_range(void * ptr, size_t len);
++GGML_API void              ggml_host_alloc_unlock_range(void * ptr, size_t len);
++GGML_API void              ggml_host_alloc_unlock_range_ptr(void * ptr);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/llama-lazy-reader.cpp b/src/llama-lazy-reader.cpp
+index d1a630c28..bc6f48a77 100644
+--- a/src/llama-lazy-reader.cpp
++++ b/src/llama-lazy-reader.cpp
+@@ -518,18 +518,19 @@ llama_lazy_reader::llama_lazy_reader(const config & cfg) :
+ 
+     // --- bounded pool layout ----------------------------------------------------
+     if (cfg.budget > 0) {
+-        try {
+-            arena.assign(n_slots * row_stride, 0);
+-            slot_row.assign(n_slots, kNoRow);
+-            slot_ref.assign(n_slots, 0);
+-            slot_state.assign(n_slots, 0);
+-            slot_pin.assign(n_slots, 0);
+-            hash_row.assign(hash_cap, kNoRow);
+-            hash_slot.assign(hash_cap, 0);
+-        } catch (const std::bad_alloc &) {
++        // The managed ROW ARENA is the unified LOCKED scope: owned, page-aligned, THP-backed, mlocked --
++        // and deliberately NOT registered, because the device never reads it (workers write rows, gather()
++        // dequantizes on the CPU).  The index vectors and I/O scratch stay pageable.
++        const size_t arena_bytes = n_slots * row_stride;
++        ggml_host_alloc_desc desc{};
++        desc.scope     = GGML_HOST_ALLOC_SCOPE_LOCKED;
++        desc.size      = arena_bytes;
++        desc.alignment = 4096;
++        desc.tag       = "lazy-reader-arena";
++        arena_alloc = ggml_host_alloc_new(&desc);
++        if (arena_alloc == nullptr) {
+             LLAMA_LOG_WARN("%s: out of memory allocating the %zu MiB lazy pool; declining the cap\n",
+                     __func__, cfg.budget / (1024 * 1024));
+-            arena.clear();
+             slot_row.clear();
+             slot_ref.clear();
+             slot_state.clear();
+@@ -543,52 +544,21 @@ llama_lazy_reader::llama_lazy_reader(const config & cfg) :
+             init_st = init_status::alloc_failed;
+             return;
+         }
+-        // A best-effort pin of the managed ROW ARENA.  Failure is not fatal: the
+-        // pool stays pageable (and says so once).  The index vectors and I/O
+-        // scratch are accounted in the budget but stay pageable; --load-mode mlock
+-        // does not double-pin this pool because the loader skips lazily served tensors.
+-        if (!arena.empty()) {
+-#if defined(_WIN32)
+-            bool locked = false;
+-            for (int tries = 1; ; tries++) {
+-                if (VirtualLock(arena.data(), arena.size())) {
+-                    locked = true;
+-                    break;
+-                }
+-                if (tries >= 2) {
+-                    break;
+-                }
+-                SIZE_T min_ws_size = 0;
+-                SIZE_T max_ws_size = 0;
+-                if (!GetProcessWorkingSetSize(GetCurrentProcess(), &min_ws_size, &max_ws_size)) {
+-                    break;
+-                }
+-                const size_t increment = arena.size() + 1048576;
+-                min_ws_size += increment;
+-                max_ws_size += increment;
+-                if (!SetProcessWorkingSetSize(GetCurrentProcess(), min_ws_size, max_ws_size)) {
+-                    break;
+-                }
+-            }
+-            if (locked) {
+-                pool_pinned = true;
+-            } else {
+-                LLAMA_LOG_WARN("%s: could not pin the %.2f MiB lazy pool arena; continuing pageable "
+-                        "(index and I/O scratch are pageable)\n",
+-                        __func__, (double) arena.size() / (1024.0 * 1024.0));
+-            }
+-#elif defined(_POSIX_MEMLOCK_RANGE) || defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__)
+-            if (mlock(arena.data(), arena.size()) == 0) {
+-                pool_pinned = true;
+-            } else {
+-                LLAMA_LOG_WARN("%s: could not pin the %.2f MiB lazy pool arena (%s); continuing pageable "
+-                        "(index and I/O scratch are pageable)\n",
+-                        __func__, (double) arena.size() / (1024.0 * 1024.0), strerror(errno));
+-            }
+-#else
+-            LLAMA_LOG_WARN("%s: page pinning is not supported on this platform; the lazy pool is pageable\n", __func__);
+-#endif
+-        }
++        arena_data = (uint8_t *) ggml_host_alloc_host_ptr(arena_alloc);
++        arena_size = arena_bytes;
++        // Anonymous mmap is zero-filled, the equivalent of the old vector's `assign(..., 0)`.
++        pool_pinned = ggml_host_alloc_locked_bytes(arena_alloc) > 0;
++        if (!pool_pinned) {
++            LLAMA_LOG_WARN("%s: could not pin the %.2f MiB lazy pool arena; continuing with an unlocked "
++                    "(index and I/O scratch are pageable)\n",
++                    __func__, (double) arena_size / (1024.0 * 1024.0));
++        }
++        slot_row.assign(n_slots, kNoRow);
++        slot_ref.assign(n_slots, 0);
++        slot_state.assign(n_slots, 0);
++        slot_pin.assign(n_slots, 0);
++        hash_row.assign(hash_cap, kNoRow);
++        hash_slot.assign(hash_cap, 0);
+     }
+ 
+     // --- worker pool ------------------------------------------------------------
+@@ -676,12 +646,11 @@ void llama_lazy_reader::shutdown() {
+         }
+     }
+     workers.clear();
+-    if (pool_pinned && !arena.empty()) {
+-#if defined(_WIN32)
+-        VirtualUnlock(arena.data(), arena.size());
+-#else
+-        munlock(arena.data(), arena.size());
+-#endif
++    if (arena_alloc != nullptr) {
++        ggml_host_alloc_free(arena_alloc);
++        arena_alloc = nullptr;
++        arena_data = nullptr;
++        arena_size = 0;
+         pool_pinned = false;
+     }
+     for (void * p : worker_bufs) {
+@@ -957,7 +926,7 @@ void llama_lazy_reader::worker_loop(int worker) {
+                 }
+             }
+         }
+-        uint8_t * dst = arena.data() + (size_t) j.slot * row_stride;
++        uint8_t * dst = arena_data + (size_t) j.slot * row_stride;
+         const bool ok = read_row(worker, j.row, dst);
+         bool notify_done = false;
+         {
+@@ -1340,7 +1309,7 @@ bool llama_lazy_reader::ensure_chunk(const std::vector<int32_t> & req, size_t po
+                 const int32_t r = req[i];
+                 const uint32_t s = slot_of[r];
+                 float * out = dst + i * (size_t) row_nelems;
+-                const uint8_t * src = arena.data() + (size_t) s * row_stride;
++                const uint8_t * src = arena_data + (size_t) s * row_stride;
+                 if (to_float != nullptr) {
+                     to_float(src, out, row_nelems);
+                 } else {
+diff --git a/src/llama-lazy-reader.h b/src/llama-lazy-reader.h
+index df8da1682..9c7d05b3e 100644
+--- a/src/llama-lazy-reader.h
++++ b/src/llama-lazy-reader.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include "ggml.h"
++#include "../ggml/src/ggml-host-alloc.h"
+ 
+ #include <atomic>
+ #include <condition_variable>
+@@ -91,7 +92,7 @@ struct llama_lazy_reader {
+     bool ready() const { return is_ready; }
+     init_status status() const { return init_st; }
+     bool unbuffered() const { return direct && !direct_degraded.load(std::memory_order_relaxed); }
+-    bool bounded() const { return !arena.empty(); }
++    bool bounded() const { return arena_data != nullptr && arena_size != 0; }
+     bool pinned() const { return pool_pinned; }
+     size_t budget() const { return budget_bytes; }
+     size_t sector_align() const { return align_bytes; }
+@@ -167,7 +168,9 @@ private:
+     size_t   hash_cap = 0;
+     size_t   hash_live = 0;
+     size_t   hash_tombstones = 0;
+-    std::vector<uint8_t> arena;
++    ggml_host_alloc_t arena_alloc = nullptr;
++    uint8_t * arena_data = nullptr;
++    size_t    arena_size = 0;
+     std::vector<uint64_t> slot_row;   // UINT64_MAX = free
+     std::vector<uint8_t>  slot_ref;
+     std::vector<uint8_t>  slot_state; // 0 free, 1 loading, 2 ready, 3 failed
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index c71df075c..dbb54e1c6 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -3,6 +3,7 @@
+ #include "ggml-alloc.h"
+ #include "ggml.h"
+ #include "gguf.h"
++#include "../ggml/src/ggml-host-alloc.h"
+ #include "llama-hparams.h"
+ #include "llama.h"
+ 
+@@ -16,77 +17,8 @@
+ #include <regex>
+ #include <unordered_set>
+ #include <thread>
+-#if defined(__linux__)
+-#include <sys/mman.h>
+-#endif
+ #include <cerrno>
+ 
+-// wip/adaptive-kv-stream-comparison S3.8 -- EXPERIMENT, default OFF (HANDOVER-LOADMODE.md §4).
+-//
+-// The maintainer's proposal, as an arm: a non-mmap load mode (`none`, `dio`, `mlock`) should read the weights
+-// into buffers WE own -- anonymous `mmap` + `MADV_HUGEPAGE` + `mlock`, page-aligned (which `O_DIRECT` needs
+-// anyway) -- instead of the two shapes it uses today: a per-tensor `malloc`'d staging buffer from
+-// `ggml_backend_cpu_buffer_type()` (the `dio`/sync path), and the driver's `hipHostMalloc` upload ring (the
+-// `none` async-upload path).  `-lm mmap` keeps doing what it does: a file mapping of the GGUF.
+-//
+-// Why it is worth an arm and not a fix: the load-mode A/B's loss is a *copy-overlap* defect (PROGRESS.md
+-// §S3.8), and its two cheapest explanations are already excluded -- the model buffers' placement
+-// (`LLAMA_DEVICE_INPUT=1` leaves no host model buffer in either mode and the split survives) and the process's
+-// page fingerprint (RSS/VmLck/VmPin/THP/GTT/VRAM equal to the kilobyte).  What remains is the HISTORY of the
+-// host pages the loader touched, which is exactly what this arm changes.
+-//
+-// ONE confound, stated up front: with the arm on the async-upload ring is not built (it needs a
+-// device-accessible pinned buffer, i.e. the driver's pool, which is what we are avoiding), so the arm also gives
+-// up the load-time overlap.  That is a load-time cost, not a decode-time one; if the arm moves the decode rate,
+-// the follow-up is to give the ring the same treatment through `hipHostRegister`.
+-static bool llama_load_anon_mlock() {
+-    static const bool on = [] {
+-        const char * e = getenv("LLAMA_LOAD_ANON_MLOCK");
+-        return e != nullptr && atoi(e) != 0;
+-    }();
+-    return on;
+-}
+-
+-static bool llama_load_anon_supported() {
+-#if defined(__linux__)
+-    return true;
+-#else
+-    return false;
+-#endif
+-}
+-
+-static void * llama_load_anon_alloc(size_t n) {
+-#if defined(__linux__)
+-    void * p = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+-    if (p == MAP_FAILED) {
+-        return nullptr;
+-    }
+-    (void) madvise(p, n, MADV_HUGEPAGE);   // best effort
+-    if (mlock(p, n) != 0) {
+-        // not fatal: the buffer is still readable and writable, it is just reclaimable
+-        LLAMA_LOG_WARN("%s: could not mlock the %.2f MiB anon staging buffer (%s); the arm continues with an "
+-                       "unlocked buffer\n", __func__, (double) n / 1048576.0, strerror(errno));
+-    }
+-    return p;
+-#else
+-    (void) n;
+-    return nullptr;
+-#endif
+-}
+-
+-static void llama_load_anon_free(void * p, size_t n) {
+-    if (p == nullptr) {
+-        return;
+-    }
+-#if defined(__linux__)
+-    (void) munlock(p, n);
+-    (void) munmap(p, n);
+-#else
+-    (void) n;
+-    (void) p;
+-#endif
+-}
+-
+ static const size_t kiB = 1024;
+ static const size_t MiB = 1024*kiB;
+ static const size_t GiB = 1024*MiB;
+@@ -2523,15 +2455,6 @@ bool llama_model_loader::load_all_data(
+ 
+     const bool release_mmap = llama_load_release_mmap();
+ 
+-    // LLAMA_LOAD_ANON_MLOCK is Linux-only: its allocator is an anonymous mmap + mlock, and a
+-    // windowed run implies the arm.  Off Linux (or if the allocation itself fails below) take
+-    // the normal staging path instead of aborting the load (issue #591).
+-    bool anon_stage_ok = llama_load_anon_mlock();
+-    if (anon_stage_ok && !llama_load_anon_supported()) {
+-        LLAMA_LOG_WARN("%s: LLAMA_LOAD_ANON_MLOCK is Linux-only; using the normal staging path\n", __func__);
+-        anon_stage_ok = false;
+-    }
+-
+     std::vector<std::future<std::pair<ggml_tensor *, bool>>> validation_result;
+ 
+     // 4 staging buffers for async uploads, each sized `buffer_size` below (LLAMA_LOAD_STAGE_MB,
+@@ -2563,11 +2486,6 @@ bool llama_model_loader::load_all_data(
+         if (use_mmap || check_tensors) {
+             return nullptr;
+         }
+-        if (anon_stage_ok) {
+-            LLAMA_LOG_DEBUG("%s: LLAMA_LOAD_ANON_MLOCK: the staging path is used and the async upload ring is not "
+-                            "built (it needs the driver's pinned pool, which is what this arm avoids)\n", func);
+-            return nullptr;
+-        }
+         // When not using mmaped io use async uploads from pinned memory to GPU memory.
+         // First determine if the backend supports the necessary features for async uploads.
+         auto * buf = bufs.empty() ? nullptr : bufs[0];
+@@ -2693,11 +2611,11 @@ bool llama_model_loader::load_all_data(
+         });
+     }
+ 
+-    // staging buffer for non-host buffers without async uploads, reused because a fresh allocation per tensor page faults on every load
+-    // allocated from the CPU buffer type, which uses vm_allocate on Apple platforms, so freeing it returns its pages to the OS right away
+-    ggml_backend_buffer_ptr read_buf;
+-    // LLAMA_LOAD_ANON_MLOCK's staging block (declared here so it outlives the tensor loop)
+-    struct { void * p = nullptr; size_t n = 0; } anon_stage;
++    // staging buffer for non-host buffers without async uploads, reused because a fresh allocation per tensor page faults on every load.
++    // Unified host-allocation scope (DEVICE = owned + page-aligned + THP + mlock + HostRegister), so the copy
++    // engine reads our pages directly; PAGEABLE fallback when the backend cannot register (old CPU buft shape).
++    ggml_host_alloc_t read_stage = nullptr;
++    size_t read_stage_size = 0;
+     for (struct ggml_tensor * cur : tensors) {
+         const auto * weight = get_weight(ggml_get_name(cur));
+         if (weight == nullptr) {
+@@ -2707,6 +2625,10 @@ bool llama_model_loader::load_all_data(
+ 
+         if (progress_callback) {
+             if (!progress_callback((float) size_done / size_data, progress_callback_user_data)) {
++                if (read_stage != nullptr) {
++                    ggml_host_alloc_free(read_stage);
++                    read_stage = nullptr;
++                }
+                 return false;
+             }
+         }
+@@ -2887,35 +2809,32 @@ bool llama_model_loader::load_all_data(
+                     const size_t buf_size       = read_size + align - 1;
+ 
+                     // tensors come biggest-first: shrink the buffer when it gets too large, so peak memory stays close to one tensor
+-                    void * stage_base = nullptr;
+-                    if (anon_stage_ok) {
+-                        // LLAMA_LOAD_ANON_MLOCK: OUR anon+THP+mlock buffer, page-aligned (what O_DIRECT needs)
+-                        if (anon_stage.n < buf_size || anon_stage.n > 2*buf_size) {
+-                            llama_load_anon_free(anon_stage.p, anon_stage.n);
+-                            anon_stage.p = llama_load_anon_alloc(buf_size);
+-                            anon_stage.n = anon_stage.p != nullptr ? buf_size : 0;
+-                            if (anon_stage.p == nullptr) {
+-                                LLAMA_LOG_WARN("%s: failed to allocate a %zu-byte anon staging buffer; using the "
+-                                               "normal staging path\n", __func__, buf_size);
+-                                anon_stage_ok = false;
+-                            }
++                    if (read_stage == nullptr || read_stage_size < buf_size || read_stage_size > 2*buf_size) {
++                        // free the old buffer first, so only one is alive
++                        if (read_stage != nullptr) {
++                            ggml_host_alloc_free(read_stage);
++                            read_stage = nullptr;
++                            read_stage_size = 0;
+                         }
+-                        if (anon_stage.p != nullptr) {
+-                            stage_base = anon_stage.p;
++                        ggml_host_alloc_desc d{};
++                        d.scope     = GGML_HOST_ALLOC_SCOPE_DEVICE;
++                        d.size      = buf_size;
++                        d.alignment = align > 1 ? align : 4096;
++                        d.portable  = true;
++                        d.mapped    = true;
++                        d.tag       = "loader-stage";
++                        read_stage = ggml_host_alloc_new(&d);
++                        if (read_stage == nullptr) {
++                            // the backend cannot register a device-accessible range: keep the old pageable path
++                            d.scope = GGML_HOST_ALLOC_SCOPE_PAGEABLE;
++                            read_stage = ggml_host_alloc_new(&d);
+                         }
+-                    }
+-                    if (stage_base == nullptr) {
+-                        const size_t read_buf_size = read_buf ? ggml_backend_buffer_get_size(read_buf.get()) : 0;
+-                        if (!read_buf || read_buf_size < buf_size || read_buf_size > 2*buf_size) {
+-                            // free the old buffer first, so only one is alive
+-                            read_buf.reset();
+-                            read_buf.reset(ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), buf_size));
+-                            if (!read_buf) {
+-                                throw std::runtime_error(format("failed to allocate a %zu-byte staging buffer", buf_size));
+-                            }
++                        if (read_stage == nullptr) {
++                            throw std::runtime_error(format("failed to allocate a %zu-byte staging buffer", buf_size));
+                         }
+-                        stage_base = ggml_backend_buffer_get_base(read_buf.get());
++                        read_stage_size = ggml_host_alloc_size(read_stage);
+                     }
++                    void * stage_base = ggml_host_alloc_host_ptr(read_stage);
+                     uint8_t * read_dst = (uint8_t *) GGML_PAD((uintptr_t) stage_base, align);
+                     file->seek(aligned_offset, SEEK_SET);
+                     file->read_raw_unsafe(read_dst, read_size);
+@@ -2955,7 +2874,10 @@ bool llama_model_loader::load_all_data(
+         size_done += n_size;
+     }
+ 
+-    llama_load_anon_free(anon_stage.p, anon_stage.n);
++    if (read_stage != nullptr) {
++        ggml_host_alloc_free(read_stage);
++        read_stage = nullptr;
++    }
+ 
+     // free temporary resources used for async uploads
+     for (auto * event : events) {
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 8698021c7..c0c80ac8a 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -8,6 +8,7 @@
+ #include "ggml-ext.h"
+ #include "ggml-hc.h"
+ #include "ggml-qsa.h"
++#include "../../ggml/src/ggml-host-alloc.h"
+ 
+ #include <algorithm>
+ #include <atomic>
+@@ -29,6 +30,51 @@
+ #include <unistd.h>
+ #endif
+ 
++// PLE gather scratch: persistent DEVICE-scope host buffer (the copy engine reads it directly for the
++// per-ubatch `ggml_backend_tensor_set(emb, ...)` upload).  Vector-like interface for the call sites.
++struct qwen4exp_host_scratch {
++    ggml_host_alloc_t alloc = nullptr;
++    float * ptr = nullptr;
++    size_t size_count = 0;
++    size_t cap_count = 0;
++
++    ~qwen4exp_host_scratch() {
++        if (alloc != nullptr) {
++            ggml_host_alloc_free(alloc);
++        }
++    }
++
++    void resize(size_t n) {
++        if (n > cap_count) {
++            ggml_host_alloc_desc d{};
++            d.scope     = GGML_HOST_ALLOC_SCOPE_DEVICE;
++            d.size      = n * sizeof(float);
++            d.alignment = 4096;
++            d.portable  = true;
++            d.mapped    = true;
++            d.tag       = "qwen4exp-ple-emb-scratch";
++            ggml_host_alloc_t na = ggml_host_alloc_new(&d);
++            if (na == nullptr) {
++                throw std::bad_alloc();
++            }
++            float * np = (float *) ggml_host_alloc_host_ptr(na);
++            if (ptr != nullptr && size_count > 0) {
++                memcpy(np, ptr, std::min(size_count, n) * sizeof(float));
++            }
++            if (alloc != nullptr) {
++                ggml_host_alloc_free(alloc);
++            }
++            alloc = na;
++            ptr = np;
++            cap_count = n;
++        }
++        size_count = n;
++    }
++
++    float * data() { return ptr; }
++    size_t size() const { return size_count; }
++};
++
+ // qsa3 (the packed-block WMMA QSA prefill path) is gated at COMPILE TIME, not by an environment
+ // variable, on purpose.  The rocprofiler-register shipped with ROCm 7.14 calls setenv() during
+ // early init (publishing GLOG_* vars), which can reallocate the process environment under a
+@@ -4329,7 +4375,7 @@ public:
+ 
+     // scratch, reused across set_input() calls
+     std::vector<llama_token> prev;
+-    std::vector<float> emb_scratch;
++    qwen4exp_host_scratch emb_scratch;
+ };
+ 
+ void llm_graph_input_ple::set_input(const llama_ubatch * ubatch) {
+-- 
+2.98.0
+
