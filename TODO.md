@@ -505,3 +505,13 @@ escape on a media request, or mtmd taking a per-part tokenization.
 
 Record: `patches/README.md` block `0016`, `MANIFESTS.md` gate 43, `DIAGNOSTIC.md` §26, `INVARIANTS.md` r499,
 `archive/work/tool-text/`.
+
+### No handle — k-quant indexer keys stay on the indexer score chain
+
+**Accepted limitation** (KV-residency campaign close, 2026-12-31; `archive/work/kv-residency-cleanup/RESOLUTION.md`,
+`archive/work/kv-residency/HANDOVER.md` §12.6, `archive/work/kv-residency/BA-POOL-DESIGN.md` §10.3).  The fused
+indexer scorer and the derived indexer pool serve the quantized key types whose block size divides `idx_dim`
+(128): `q8_0`, the `q4`/`q5` family and `iq4_nl`.  k-quant indexer keys (`q6_k` etc.) stay on the indexer
+score chain because their 256-element superblock does not divide 128, so a row is not a whole number of blocks
+and the loader cannot serve them.  Re-entry: an indexer key layout whose block size divides `idx_dim`, or a
+loader that can handle a partial superblock; then the same fused-vs-chain text/KLD arm on that key type.

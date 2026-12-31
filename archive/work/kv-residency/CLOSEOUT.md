@@ -3,8 +3,9 @@
 This directory is the **closed** record of the KV-residency campaign (`TODO` #118, the KV cache's VRAM
 footprint: windowed/streamed residency, the fixed-region half, and the cache's own bookkeeping).  It was
 archived when all three of its goals had shipped and everything left was either a decision, a gate or an
-adjacent measurement — those leftovers are now their own campaign,
-[`wip/kv-residency-cleanup/`](../../../wip/kv-residency-cleanup/README.md).
+adjacent measurement — those leftovers became their own campaign,
+[`kv-residency-cleanup/`](../kv-residency-cleanup/README.md), which closed and was archived on 2026-12-31
+([`RESOLUTION.md`](../kv-residency-cleanup/RESOLUTION.md)).
 
 **Nothing here is applied to the fork, and nothing here may be** (`AGENTS.md`, WIP/promotion rules).  The
 shipped form of the campaign's work is `patches/` **block 15**, described in `patches/README.md` and
@@ -23,7 +24,7 @@ shipped form of the campaign's work is `patches/` **block 15**, described in `pa
 
 ## What moved out of this campaign
 
-Everything still open is in **[`wip/kv-residency-cleanup/`](../../../wip/kv-residency-cleanup/README.md)**:
+What moved out was in **[`kv-residency-cleanup/`](../kv-residency-cleanup/README.md)** (now closed, [`RESOLUTION.md`](../kv-residency-cleanup/RESOLUTION.md)):
 the residency/pool gate (`README.md` §8 **P0**), O1's go/no-go (`§8 P1`, `§11.5`), a window for a *separate*
 draft model (`O3-DRAFTER-RING.md` §7.3), a pool-size policy above ~200k, and the record hygiene those
 imply.  `TODO` #124 (Goal A across `-sm tensor`) stays a TODO row with its design here

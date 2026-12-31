@@ -854,8 +854,8 @@ enough for every shape) would stop the gate rejecting a partial fix.
   `benchmarks/2026-10-31-multislot-verify-width.md`; `scripts/gate-spec-align.sh`.
 * Existing two-slot harness: `scripts/gate-prefill-server-slots.sh` (`TODO` #317, block 16);
   `scripts/gate-prefill-logits.sh` for any prefill change.
-* Adjacent campaigns: `wip/bimodal-slab/` (wide/narrow ubatch modes), `wip/kv-residency-cleanup/`
-  (window/pool), `optional/two-lane-prefill/` (device-level prefill overlap).
+* Adjacent campaigns: `wip/bimodal-slab/` (wide/narrow ubatch modes), `archive/work/kv-residency-cleanup/`
+  (window/pool, closed 2026-12-31), `optional/two-lane-prefill/` (device-level prefill overlap).
 * Reproduce §2: `./probe.py --port 8099 {decode,prefill,starve,itl,tps}` (arms, defaults and the server
   invocation are in this README and the script's header).  The numbers here are one session on one card —
   a gate must re-take them on the release build and on gfx1151.  This is a scoping note, not a validated

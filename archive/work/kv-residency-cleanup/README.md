@@ -1,9 +1,16 @@
-# wip/kv-residency-cleanup — the KV-residency campaign's leftovers (OPEN)
+# archive/work/kv-residency-cleanup — the KV-residency campaign's leftovers (ARCHIVED 2026-12-31)
+
+**Status: CLOSED and archived 2026-12-31 (no delivery revision).**  The residue this campaign was opened for is
+disposed of in [`RESOLUTION.md`](RESOLUTION.md): the residency gate shipped at r206, the pool-size policy closed at
+r247, O1 closed as not offered, the separate-draft window closed as already satisfied by the draft models' own
+sliding-window caches, the O6/target-context/per-cache-close-outs recorded, and k-quant indexer keys recorded as an
+accepted limitation in `TODO.md`.  Nothing in this directory is active work; the text below is the historical
+campaign record (paths updated to this archive location).
 
 **What this is.**  The KV-residency campaign (`TODO` **#118**: the KV cache's VRAM footprint — windowed /
 streamed residency, the fixed-region half, the cache's own bookkeeping) **finished its mechanism work and was
 archived** on 2026-11-01 as
-[`archive/work/kv-residency/`](../../archive/work/kv-residency/CLOSEOUT.md).  Goals A (the resident window),
+[`archive/work/kv-residency/`](../kv-residency/CLOSEOUT.md).  Goals A (the resident window),
 B (the attendance pool) and C (the MTP draft window) all ship in **block 15**; the r197 release is
 `v16-6050b467c-r197` (tip `ba7c2b7b8`, tree `eaf673210`), which also closed `TODO` #129.
 
@@ -25,7 +32,7 @@ since r247), all sharing
 |---|---|---|
 | `LLAMA_KV_RESIDENT_CELLS` | off (`0`/unset) | the **window**: newest `W` cells in VRAM, the tail in pinned system RAM in one VA reservation (no kernel change).  `auto` = `--fit` sizes it, and only for a `-c` the user pinned (the decision `TODO` #122 records: P1, fittability only).  `-nkvo` declines it (r197); a `-sm tensor` split carries it, one region per child device (r204, `TODO` #124); a MIRRORED dsv4/HRM cache declines it |
 | `--kv-attendance-pool [on\|off]` (alias `--kv-region-pool`; was `LLAMA_KV_REGION_POOL` before r246) | **off** | the **pool**: the authoritative KV in a pinned host mirror + a compact device pool of indexer-block pages, resolved in-graph by `GGML_OP_KV_POOL`.  qwen4exp/QSA only (it is the sparse reader's page table); declines while a window is active, on `!offload` and on a `-sm tensor` split.  **Since r247 the size is derived from the model** (one decode band of the indexer working set), not a knob |
-| `--spec-draft-kv-window` (was `LLAMA_SPEC_DRAFT_WINDOW`, r246) | **`0`** (off, since r247) | the **MTP draft window**: the MTP draft context's KV is a window instead of `-c` cells.  `auto` = *the cap or nothing* (65536 cells, or a logged decline), `0` = off, `N` = N cells.  MTP draft contexts only (embedded or separate `-md` MTP head); a non-MTP separate draft (e.g. DFlash2) still holds the full `-c` cache |
+| `--spec-draft-kv-window` (was `LLAMA_SPEC_DRAFT_WINDOW`, r246) | **`0`** (off, since r247) | the **MTP draft window**: the MTP draft context's KV is a window instead of `-c` cells.  `auto` = *the cap or nothing* (65536 cells, or a logged decline), `0` = off, `N` = N cells.  MTP draft contexts only (embedded or separate `-md` MTP head); a non-MTP DFlash/DFlash2/DSpark draft declares its own `attention.sliding_window` metadata and gets a windowed iswa cache from it (see §2.3) |
 | `LLAMA_KV_SPILL_RAM_PCT` / `LLAMA_KV_POOL_MIRROR_UNIT_MIB` | 85 % / 1 MiB | the pinned-RAM ceilings and the mirror's grow unit |
 
 Two facts that make the rest of this file readable: a streamed cache reports `is_streaming()` and therefore
@@ -34,14 +41,14 @@ and **every** streamed arm is byte-identical to its plain arm by contract — a 
 answer, not a crash, so the oracle is text *plus* prefill logits, never throughput.
 
 Shipped description: `patches/README.md` (block 15), `ENVIRONMENT.md` §17.  History and the full design:
-[`archive/work/kv-residency/`](../../archive/work/kv-residency/CLOSEOUT.md) — start at its `HANDOVER.md`
+[`archive/work/kv-residency/`](../kv-residency/CLOSEOUT.md) — start at its `HANDOVER.md`
 (§5 measurement rules, §6 the exact gate commands) and `BA-POOL-DESIGN.md` §7-§10.
 
 **Out of scope here** (delivery items, not campaign work): `TODO` #128 (the gfx1201 decode-module MTP
 cost), #120 (`q4_0`/`q5_0`/`iq4_nl`/`bf16` KV write folds), #127 (`cpy_2d_vec16` is F32-only), #116 (FP8).
 `TODO` #124 (Goal A across `-sm tensor`) **shipped in r204** — the window runs on a tensor split (one region per
 child device), so its design note
-[`archive/work/kv-residency/A6-TENSOR-SPLIT-WINDOW.md`](../../archive/work/kv-residency/A6-TENSOR-SPLIT-WINDOW.md)
+[`archive/work/kv-residency/A6-TENSOR-SPLIT-WINDOW.md`](../kv-residency/A6-TENSOR-SPLIT-WINDOW.md)
 is history and its arms are `scripts/gate-kv-window-split.sh` (plus the `LLAMA_KV_RESIDENT_CELLS` run of
 `scripts/gate-state-pipe.sh`); a MIRRORED dsv4/HRM cache still declines the window, deliberately.
 
@@ -95,7 +102,7 @@ flips / 0 host MiB on `wres`, 16 flips / 64 MiB host-backed on `wspill`.  Pool: 
 **Not wired into `scripts/validate-gpu.sh`** (the worker has one gfx1151 card and no Flash-Next GGUF); it is a
 by-hand release gate, like the park/ckpt/state gates.
 
-### 2.2 O1 "KV-grow" — decide it, then either ship or close (`README.md` §8 **P1**, §11(5))
+### 2.2 O1 "KV-grow" — **CLOSED as not offered (2026-12-31)** (`README.md` §8 **P1**, §11(5))
 
 **What it is.**  The grow-only VMM region used as the KV buffer *without* a window: reserve the whole `-c` as
 VA, commit physical lazily as the used extent grows, never unmap (the growth is monotone, so it is legal
@@ -108,21 +115,33 @@ is committed, so on a `-ncmoe` shape the slab takes the difference, and a run th
 context can then refuse where the plain arm completes (O1's KNOWN LIMIT — the comment on the buffer choice
 in `src/llama-kv-cache.cpp`).
 
-**The decision** (the maintainer's): (a) offer it opt-in and gate it — `SLAB_INIT` layout identical when
-the used context equals `-c`; a *small* used context must leave the arena **larger** than today; `--fit`
-must see the term; and the refusal arm (grow past the reserve) must be reported, not an abort; or (b) close
-it in the plan as "not offered: the refusal mode is worse than the OOM it avoids".
+**The decision (the maintainer's, 2026-12-31): option (b) — closed as not offered.**  The refusal mode is
+worse than the OOM it avoids: on a slab-armed MoE config the arena takes the uncommitted VRAM, so a run that
+later needs the whole `-c` refuses where the plain arm completes.  The grow-only provider is already not
+selectable at runtime (the grow-only region buft serves only `--fit`'s measurement probe), and the lossless
+`--kv-window` is the shipped alternative.  Option (a) (a new opt-in knob, arena-yield/headroom gate and its
+gate ladder) was not taken.  See [`RESOLUTION.md`](RESOLUTION.md).
 
-A cheap experiment before deciding: on a `-c`-generous `-ncmoe` server shape, compare arena MiB / residency
-% / `identity fast path ON` between plain and grow-only at the same real depth.  Size: S to decide, M to
-ship and gate.
+The experiment that was considered before closing: on a `-c`-generous `-ncmoe` server shape, compare
+arena MiB / residency % / `identity fast path ON` between plain and grow-only at the same real depth.  It
+was not run: the known refusal mode and the lack of a runtime consumer are enough to close it.
 
-### 2.3 A window for a *separate* draft model (`O3-DRAFTER-RING.md` §7(3); the archive's `HANDOVER-A19.md` §2)
+### 2.3 A window for a *separate* draft model — **CLOSED as already satisfied (2026-12-31)** (`O3-DRAFTER-RING.md` §7(3); the archive's `HANDOVER-A19.md` §2)
 
-**State.**  `--spec-draft-kv-window` is **MTP draft contexts only** (embedded head or a separate `-md` MTP
-head; default **`0`** since r247, with `auto` = the cap or nothing).  A *non-MTP* separate draft GGUF still
-keeps the full `-c` cache — DFlash2 (`Qwen3.8-27B-DFlash2-Q4_K_M.gguf`) and the plain DFlash drafters — so
-what remains here is a window for that non-MTP class (if wanted).
+**Resolution (2026-12-31): closed as already satisfied.**  Every DFlash/DFlash2/DSpark draft GGUF on the
+fleet declares `attention.sliding_window` (2048 for DFlash2, 128/1024 for DSpark), so
+`llama_model_dflash::create_memory()` already gives it an iswa cache whose windowed half is sized
+`min(size_base, n_swa * streams + n_ubatch)` — the draft cache scales with the declared window, not `-c`.
+Measured on the current r711 tree, Qwen3.8-27B Q4_K_M + DFlash2-Q4_K_M, `-c 32768`, q8_0 KV: the draft logs
+`n_swa = 2048`, `draft cache size 2560 cells / 26.56 MiB` (5 layers), against the target's 32768-cell cache.
+A generic lossy ring for a draft model with no declared SWA would mirror `--spec-draft-kv-window` (default 0
+because a window the request outgrows costs decode) and no model in the fleet needs it.  See
+[`RESOLUTION.md`](RESOLUTION.md) for the log excerpts.
+
+**Historical state.**  `--spec-draft-kv-window` is **MTP draft contexts only** (embedded head or a separate
+`-md` MTP head; default **`0`** since r247, with `auto` = the cap or nothing).  The 2026-11-01 note recorded
+that a *non-MTP* separate draft GGUF kept the full `-c` cache; the model-declared SWA cache above closes that
+item without a new knob.
 
 **Why it is not a one-liner.**  Such a draft context is not the embedded head's shape: it alternates a KV
 *injection* graph (target features, up to `-ub` rows, main scheduler) with a noise-block decoder graph
@@ -158,14 +177,17 @@ pool, `-c 204800`, `-ub 6144`, `-lv 4`).**  The measured explicit `--kv-region-p
 * on this box the pool is a RAM-for-VRAM trade at a 4.3 % hit rate at 180k; it stays opt-in (`off` by
   default), inert when unset, and the derived size is the recorded policy.
 
-**Records for the cross-arm:** [`bench-56gb/RESULTS.md`](../../archive/work/bench-56gb/RESULTS.md) (rows A-E, K) and
-[`bench-56gb/README.md`](../../archive/work/bench-56gb/README.md) (the rig; it is the only way to reproduce a 200k context on a
+**Records for the cross-arm:** [`bench-56gb/RESULTS.md`](../bench-56gb/RESULTS.md) (rows A-E, K) and
+[`bench-56gb/README.md`](../bench-56gb/README.md) (the rig; it is the only way to reproduce a 200k context on a
 small box without a small box).
 
-### 2.5 Close-outs — decide and record, no code
+### 2.5 Close-outs — **CLOSED and recorded (2026-12-31)** — no code
 
-These are decisions a reader currently has to make for themselves, because the archive still states them as
-open:
+**Disposed (2026-12-31):** all four close-outs below are recorded in [`RESOLUTION.md`](RESOLUTION.md) — O6
+closed (RDNA-first policy, no non-RDNA consumer), the target context recorded (single-GPU Flash-Next
+`-c 262144` runme shape; multi-device `-ncmoe` split window supported and measured), the per-cache window
+exemption closed (never built; the pool keeps the indexer resident by construction), and k-quant indexer keys
+added to `TODO.md`'s accepted limitations.  The list is kept as the historical brief:
 
 * **O6 / a portable (non-RDNA) provider** (`README.md` §8 P5): close it — the delivery is RDNA-first by
   policy and a non-RDNA provider has no consumer.
@@ -230,8 +252,9 @@ open:
 
 | where | what |
 |---|---|
-| [`archive/work/kv-residency/CLOSEOUT.md`](../../archive/work/kv-residency/CLOSEOUT.md) | what shipped, what was declined, where to read first |
-| [`archive/work/kv-residency/`](../../archive/work/kv-residency/) | the whole campaign: `HANDOVER.md` (§5 rules, §6 gate commands), `HANDOVER-A19.md` §2 (the two candidates this file formalises), `BA-POOL-DESIGN.md` §7-§10, `A2-MIXED-BACKING.md` §3.7, `O3-DRAFTER-RING.md`, `A6-TENSOR-SPLIT-WINDOW.md` (`TODO` #124), `C1`/`C2`/`C3` (the r196/r197 promotions) |
+| [`archive/work/kv-residency/CLOSEOUT.md`](../kv-residency/CLOSEOUT.md) | what shipped, what was declined, where to read first |
+| [`archive/work/kv-residency/`](../kv-residency/) | the whole campaign: `HANDOVER.md` (§5 rules, §6 gate commands), `HANDOVER-A19.md` §2 (the two candidates this file formalises), `BA-POOL-DESIGN.md` §7-§10, `A2-MIXED-BACKING.md` §3.7, `O3-DRAFTER-RING.md`, `A6-TENSOR-SPLIT-WINDOW.md` (`TODO` #124), `C1`/`C2`/`C3` (the r196/r197 promotions) |
 | `patches/README.md` block 15, `ENVIRONMENT.md` §17 | the shipped description and every knob |
 | `WORKLOG.md` 261031.008 / .009 / .014, 261101.001 / .002 | the Goal B / Goal C / r196 / r197 release records |
 | `benchmarks/mtp-adaptive-methodology.md`, `benchmarks/prefill-logit-methodology.md` | the two gates any change here must run |
+| [`RESOLUTION.md`](RESOLUTION.md) | the 2026-12-31 close-out: O1 closed, separate-draft window closed, close-outs recorded, k-quant indexer keys in `TODO.md` |

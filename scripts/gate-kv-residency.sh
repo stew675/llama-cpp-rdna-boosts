@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # KV-RESIDENCY gate (block 15: the resident window `LLAMA_KV_RESIDENT_CELLS` and the attendance pool
-# `--kv-region-pool`; `wip/kv-residency-cleanup/README.md` §2.1, the archive plan's phase P0).
+# `--kv-region-pool`; `archive/work/kv-residency-cleanup/README.md` §2.1, the archive plan's phase P0).
 #
 # WHY THIS EXISTS
 #   Block 15 is the one shipped feature with no release gate of its own.  It shipped on a SUBSTITUTE: the
@@ -579,7 +579,7 @@ pstale_arm() {
 }
 
 # ---------------------------------------------------------------------------------------------------------
-echo "==> gate: KV residency (block 15: the window and the attendance pool; wip/kv-residency-cleanup §2.1 P0)"
+echo "==> gate: KV residency (block 15: the window and the attendance pool; archive/work/kv-residency-cleanup §2.1 P0)"
 info "llama-cli    : $LLAMA_CLI"
 info "window arm   : $MODEL_WIN, -c $CTX_WIN"
 [ "$DO_POOL" = 1 ] && info "pool arm     : $MODEL_POOL (+ $(basename "$DRAFT_POOL")), -c $CTX_POOL"

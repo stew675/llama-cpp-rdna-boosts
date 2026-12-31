@@ -688,7 +688,7 @@ in CI.  The model-level gates are manual:
    block 14.
 
 19. **KV residency** — `scripts/gate-kv-residency.sh` (r206, the archive plan's phase **P0**,
-   `wip/kv-residency-cleanup/` §2.1): for the **window** and the **attendance pool**, a resident arm and a
+   `archive/work/kv-residency-cleanup/` §2.1): for the **window** and the **attendance pool**, a resident arm and a
    deliberately under-sized arm, on one binary.  A residency defect is a *wrong answer*, not a crash, so the
    oracle is same-seed text (plus the drafter's acceptance) -- and that is only an oracle if the arm provably
    LEFT the resident placement, which is why the gate fails when the two arms report the same residency.  **Every

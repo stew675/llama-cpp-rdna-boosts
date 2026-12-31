@@ -1,4 +1,4 @@
-# archive/work/kv-residency — the KV cache in VRAM: how much, where, and how little can be resident (**ARCHIVED 2026-11-01** — Goals A+B+C shipped as block 15; what was left moved to `wip/kv-residency-cleanup/`)
+# archive/work/kv-residency — the KV cache in VRAM: how much, where, and how little can be resident (**ARCHIVED 2026-11-01** — Goals A+B+C shipped as block 15; what was left moved to `archive/work/kv-residency-cleanup/`, closed 2026-12-31)
 
 **Archived record — read [`CLOSEOUT.md`](CLOSEOUT.md) first** (the disposition).  For the history:
 [`HANDOVER-A19.md`](HANDOVER-A19.md) is the last state-of-the-campaign handover, [`HANDOVER.md`](HANDOVER.md) is
@@ -9,7 +9,7 @@ the A-era record of how Goals A and B were built and remains the source for thei
 and C (the MTP draft window, r193) are all delivered in **block 15**, and `TODO` #118's delivery ask is closed;
 so are `#121`-`#125` and `#129`.  The campaign's remaining items — the residency gate, O1's go/no-go, a window
 for a *separate* draft model, a pool-size policy above ~200k, and the record hygiene they imply — moved to
-[`wip/kv-residency-cleanup/`](../../../wip/kv-residency-cleanup/README.md).  Nothing in this directory is active
+[`kv-residency-cleanup/`](../kv-residency-cleanup/README.md) (closed 2026-12-31: [`RESOLUTION.md`](../kv-residency-cleanup/RESOLUTION.md)).  Nothing in this directory is active
 work; it is the record.  [`CLOSEOUT.md`](CLOSEOUT.md) is the disposition (what shipped, what was declined,
 where to read first).  The shipped form is `patches/` block 15.
 
