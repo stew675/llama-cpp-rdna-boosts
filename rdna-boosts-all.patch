@@ -32207,7 +32207,7 @@ index 658d2cd72..58de95516 100644
  
  void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * weights_scale) {
 diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
-index 4054d3268..acf1c243f 100644
+index 4054d3268..ef12cd1c2 100644
 --- a/ggml/src/ggml-cuda/fattn-common.cuh
 +++ b/ggml/src/ggml-cuda/fattn-common.cuh
 @@ -1,18 +1,99 @@
@@ -33269,8 +33269,8 @@ index 4054d3268..acf1c243f 100644
 +    } else {
 +        *dst = fattn_normalize(dst_val, rowsum);
 +    }
- }
- 
++}
++
 +// wip/fa-stage-chunking: merge one KV chunk's unnormalized partial into the running accumulator.
 +// One block per output row, one thread per DV element.  `acc`/`acc_meta` stay unnormalized until the
 +// finalize, so the next chunk can merge into them; only the finalize divides by the rowsum.  Same
@@ -33326,8 +33326,8 @@ index 4054d3268..acf1c243f 100644
 +    for (int i = threadIdx.x; i < ne00/2; i += blockDim.x) {
 +        out[i] = make_half2(q[2*i + 0]*scale, q[2*i + 1]*scale);
 +    }
-+}
-+
+ }
+ 
 +// T_K_stride / T_V_stride are upstream 94a1e4b72's: the strides are passed divided by the element size
 +// of the type the kernel reads, so a typed instance carries its own scale.  force_split (the delivery's)
 +// is last, defaulted, and pinned only by the padded GQA-6 tile fold.
@@ -33631,7 +33631,7 @@ index 4054d3268..acf1c243f 100644
  
      const char * K_data = (const char *) K->data;
      size_t nb11 = K->nb[1];
-@@ -809,31 +1891,66 @@ void launch_fattn(
+@@ -809,31 +1891,72 @@ void launch_fattn(
      size_t nb22 = V->nb[2];
      size_t nb23 = V->nb[3];
  
@@ -33662,9 +33662,15 @@ index 4054d3268..acf1c243f 100644
 +            const size_t n_mem = size_t(n_kv_max)*n_lists;
 +            sparse_membership.alloc((n_mem + sizeof(int) - 1)/sizeof(int));
 +            uint8_t * cell_mem = nullptr;
-+            // the bitmap form takes 40 KiB of shared memory at 262144 cells, 16-bit places in the list and 32-bit atomics on
-+            // the membership bytes
-+            if (K->ne[1] > 262144 || n_kv_max % 4 != 0 || n_kv_max > 65536) {
++            // the bitmap form takes 10 bytes of shared memory per 64 cells (bitmap + 16-bit places in the list,
++            // 32-bit atomics on the membership bytes) plus the kernel's ~1 KiB static arrays: ~61 KiB total at
++            // 393216 cells (AMD has 64 KiB), ~41 KiB at 262144 cells (NVIDIA has 48 KiB)
++#ifdef GGML_USE_HIP
++            constexpr int64_t bitmap_max_cells = 393216;
++#else
++            constexpr int64_t bitmap_max_cells = 262144;
++#endif
++            if (K->ne[1] > bitmap_max_cells || n_kv_max % 4 != 0 || n_kv_max > 65536) {
 +                const size_t cell_stride = (size_t(K->ne[1]) + 3) & ~size_t(3);
 +                const size_t n_cell_bytes = cell_stride * n_lists;
 +                sparse_cell_mem.alloc((n_cell_bytes + sizeof(int) - 1)/sizeof(int));
@@ -33704,7 +33710,7 @@ index 4054d3268..acf1c243f 100644
          if (ggml_is_contiguously_allocated(K)) {
              // the row lists index one K/V stream: with several streams (separate slots) convert all of it
              const to_fp16_rows_cuda_t to_fp16_rows = rows && (kv_rows || K->ne[3] == 1) && nb12*bs == K->ne[0]*ts && nb11 == K->ne[2]*nb12 ?
-@@ -863,7 +1980,7 @@ void launch_fattn(
+@@ -863,7 +1986,7 @@ void launch_fattn(
          K_data = (char *) K_f16;
      }
  
@@ -33713,7 +33719,7 @@ index 4054d3268..acf1c243f 100644
          if (V_is_K_view) {
              V_data = K_data;
              nb21   = nb11;
-@@ -873,8 +1990,13 @@ void launch_fattn(
+@@ -873,8 +1996,13 @@ void launch_fattn(
              const size_t bs = ggml_blck_size(V->type);
              const size_t ts = ggml_type_size(V->type);
  
@@ -33729,7 +33735,7 @@ index 4054d3268..acf1c243f 100644
              if (ggml_is_contiguously_allocated(V)) {
                  const to_fp16_rows_cuda_t to_fp16_rows = rows && (kv_rows || V->ne[3] == 1) && nb22*bs == V->ne[0]*ts && nb21 == V->ne[2]*nb22 ?
                      ggml_get_to_fp16_rows_cuda(V->type) : nullptr;
-@@ -922,7 +2044,7 @@ void launch_fattn(
+@@ -922,7 +2050,7 @@ void launch_fattn(
      // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
      //     multiple sequences of possibly different lengths, or kv_rows lists that end with padding.
      // The scan reads ncols1 mask rows per tile, including the last tile.
@@ -33738,7 +33744,7 @@ index 4054d3268..acf1c243f 100644
          n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows);
      if (scan_mask) {
          const int64_t s31 = mask->nb[1] / sizeof(half2);
-@@ -947,9 +2069,176 @@ void launch_fattn(
+@@ -947,9 +2075,176 @@ void launch_fattn(
          nb23 = 0;
      }
  
@@ -33915,7 +33921,7 @@ index 4054d3268..acf1c243f 100644
      GGML_ASSERT(max_blocks_per_sm > 0);
      int parallel_blocks = max_blocks_per_sm;
  
-@@ -957,7 +2246,10 @@ void launch_fattn(
+@@ -957,7 +2252,10 @@ void launch_fattn(
      const int ntiles_KV = (n_kv + nbatch_fa - 1) / nbatch_fa; // Max. number of parallel blocks limited by KV cache length.
  
      dim3 blocks_num;
@@ -33927,7 +33933,7 @@ index 4054d3268..acf1c243f 100644
          // Stream-K splits the work before the mask scan is applied, so skipped KV tiles make the blocks uneven.
          const bool prefer_whole_tiles = GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_GB10 && async_kv_preload && scan_mask;
  
-@@ -984,7 +2276,29 @@ void launch_fattn(
+@@ -984,7 +2282,29 @@ void launch_fattn(
          blocks_num.y = 1;
          blocks_num.z = 1;
  
@@ -33958,7 +33964,7 @@ index 4054d3268..acf1c243f 100644
              const int nblocks_stream_k_raw = std::min(max_blocks, ntiles_KV*ntiles_dst);
              // Round down to a multiple of ntiles_dst so that each output tile gets the same number of blocks (avoids fixup).
              // Only do this if the occupancy loss from rounding is acceptable.
-@@ -1000,33 +2314,79 @@ void launch_fattn(
+@@ -1000,33 +2320,79 @@ void launch_fattn(
              blocks_num.x = nblocks_stream_k;
          }
  
@@ -34055,7 +34061,7 @@ index 4054d3268..acf1c243f 100644
          }
  
          blocks_num.x = ntiles_x;
-@@ -1062,79 +2422,336 @@ void launch_fattn(
+@@ -1062,79 +2428,336 @@ void launch_fattn(
  
      GGML_ASSERT(block_dim.x % warp_size == 0);
  
@@ -46369,7 +46375,7 @@ index 3a24b02d8..469345e6d 100644
  EXTERN_DECL_FATTN_VEC_CASES(256, GGML_TYPE_Q8_0)
  EXTERN_DECL_FATTN_VEC_CASES(256, GGML_TYPE_BF16)
 diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
-index 55f66c469..a902a1b26 100644
+index 55f66c469..749859105 100644
 --- a/ggml/src/ggml-cuda/fattn.cu
 +++ b/ggml/src/ggml-cuda/fattn.cu
 @@ -8,6 +8,35 @@
@@ -46593,8 +46599,8 @@ index 55f66c469..a902a1b26 100644
 +// membership bytes from top_k and the base kq mask, without materialising a dense [n_kv, T] mask.
 +//
 +// One block per query-tile list (ncols1 consecutive query tokens).  Cells are emitted in ascending
-+// order (the dense/1A accumulation order).  Up to 262144 cells a bitmap in shared memory gives the
-+// list and each cell's place in it; deeper contexts use a per-list byte plane in the pool scratch
++// order (the dense/1A accumulation order).  Up to 262144 cells (393216 on HIP) a bitmap in shared
++// memory gives the list and each cell's place in it; deeper contexts use a per-list byte plane in the pool scratch
 +// (queries applied one at a time, each followed by a barrier, so no atomics are
 +// needed and the cell scan stays ascending).
 +static __global__ void flash_attn_topk_to_sparse_indices_kernel(

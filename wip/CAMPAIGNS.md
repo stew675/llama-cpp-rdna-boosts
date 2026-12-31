@@ -1,3 +1,14 @@
+> **ARCHIVED (2026-12-31, r717): PR #705 `bitmap-lists-384k-r713` landed in blocks `0004` + `0016`** --
+> contributor PR #705 (`@briansp2020` `register`) merged into `main` (`6064de65`) and folded by last-touch:
+> sparse top-k attention union lists use the shared-memory bitmap up to 393216 cells under `GGML_USE_HIP` (was
+> 262144; CUDA/MUSA keep 262144), 10 bytes/64 cells + ~1 KiB static = ~61 KiB of AMD's 64 KiB LDS, same dense/1A
+> accumulation order so exact; comment in `fattn.cu` updated.  Extended `fah384k` harness 42/42 output hashes
+> identical pre/post on gfx1201/gfx1100/gfx1151 incl. the changed 262145..393216 path and 393217 byte-plane
+> control; no new env/option/define/block; release `v20-96585a55b-r717` prepared (tree
+> `377425b94bc1b0439ee4fec8ce639cdfe58dba0c`, derived tip `9899f94a9`); submission archived at
+> `archive/work/pr-705-sparse-list-bitmap-384k-r717/RESOLUTION.md`; record `WORKLOG.md` 261231.024, `INVARIANTS.md`
+> r717, `patches/README.md` 261231.024, `benchmarks/2026-12-31-pr705-sparse-list-bitmap-384k.md`.
+
 > **ARCHIVED (2026-12-31, r715): `host-memory-unification/` landed and moved to [`../archive/work/host-memory-unification/`](../archive/work/host-memory-unification/README.md)** --
 > the campaign implemented the unified host-allocation scope `ggml/src/ggml-host-alloc.{h,cpp}`
 > (PAGEABLE/LOCKED/DEVICE/DEVICE_RO, `GGML_HOST_ALLOC_DRIVER=1` diagnostic, real lock-range helper), migrated
