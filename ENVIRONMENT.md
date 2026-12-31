@@ -2077,3 +2077,7 @@ The variable is read once per process; unset or `0` keeps the full sync on every
 ## 85. (pointer) KV sequence-index removals and bitmap first mask row — a kill switch, not an end-user variable
 
 `LLAMA_KV_MASK_BITS` (default ON; `=0` restores the full-column loop for the first attention-mask row) added in `v20-96585a55b-r709` (contributor PR #699, blocks `0012` + `0014`) is catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §85.  No end-user option, tuning value or CLI flag was added.
+
+## 86. (pointer) 5..8-token RDNA4 verify-width folds — a kill switch, not an end-user variable
+
+`GGML_CUDA_VERIFY_FOLDS_WIDE` (default ON, RDNA4 only; `=0` restores the 4-token limits for the Q8_0 row concat + GDN epilogue/elision, the NemoChonk GDN tail and the router + top-k launch) added in `v20-96585a55b-r712` (contributor PR #700, blocks `0007` + `0014` + `0016`) is catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §86.  No end-user option, tuning value or CLI flag was added.

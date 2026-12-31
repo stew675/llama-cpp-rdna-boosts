@@ -1,4 +1,4 @@
-From baa068af1b1cfef9a4d1b41d0da5d1b1450804cd Mon Sep 17 00:00:00 2001
+From 9ac81c3314e4aaca3096e7b37b193e1fb2fe2bc0 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:48 -0600
 Subject: [PATCH 07/20] rdna-boosts: block 0007: the small kernels: norm,
@@ -158,7 +158,7 @@ r678 (contributor PR #678, register @briansp2020): the RDNA3_0 Q4_K x2_half acti
  ggml/src/ggml-cuda/topk-moe-dev.cuh           |  292 +++
  ggml/src/ggml-cuda/topk-moe.cu                |  479 ++--
  ggml/src/ggml-cuda/topk-moe.cuh               |   49 +
- ggml/src/ggml-cuda/unary.cu                   |  356 ++-
+ ggml/src/ggml-cuda/unary.cu                   |  357 ++-
  ggml/src/ggml-cuda/unary.cuh                  |   37 +
  ggml/src/ggml-cuda/vecdotq.cuh                |   82 +
  ggml/src/ggml-cuda/wddm-mem.cu                |  276 +++
@@ -171,7 +171,7 @@ r678 (contributor PR #678, register @briansp2020): the RDNA3_0 Q4_K x2_half acti
  tests/test-fusion-gate-beta-multiseq.cpp      |    2 +
  tests/test-logits-width-probe.cpp             |  238 ++
  tests/test-recurrent-state-depth.cpp          |  316 +++
- 90 files changed, 9982 insertions(+), 675 deletions(-)
+ 90 files changed, 9983 insertions(+), 675 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/gdn-norm-gate.cuh
  create mode 100644 ggml/src/ggml-cuda/mmvq-ksplit-body.inc
  create mode 100644 ggml/src/ggml-cuda/q4kw-rdna4.cuh
@@ -12565,7 +12565,7 @@ index eef84670f..04ec7477b 100644
 +
 +void ggml_cuda_router_topk_moe_launch(ggml_backend_cuda_context & ctx, const ggml_cuda_router_topk_launch & L);
 diff --git a/ggml/src/ggml-cuda/unary.cu b/ggml/src/ggml-cuda/unary.cu
-index 7dc653200..7967fb23d 100644
+index 7dc653200..79c9203e0 100644
 --- a/ggml/src/ggml-cuda/unary.cu
 +++ b/ggml/src/ggml-cuda/unary.cu
 @@ -398,6 +398,21 @@ static __global__ void sigmoid_mul_add_f32(const float * g, const float * x, con
@@ -12834,7 +12834,7 @@ index 7dc653200..7967fb23d 100644
  static __global__ void ffn_act_q8_1_kernel(const float * x, const float scale, const float softcap, float * dst,
          block_q8_1 * y, const int64_t k) {
      ggml_cuda_pdl_lc();
-@@ -1397,3 +1573,165 @@ void ggml_cuda_ffn_act_q8_1(ggml_backend_cuda_context & ctx, const ggml_tensor *
+@@ -1397,3 +1573,166 @@ void ggml_cuda_ffn_act_q8_1(ggml_backend_cuda_context & ctx, const ggml_tensor *
  }
  
  // F32-only variant of the chain above (no Q8_1 side output).
@@ -12875,10 +12875,10 @@ index 7dc653200..7967fb23d 100644
 +    const int nblk_data = (int) (row_len / QK8_1);
 +    const int npad = (int) (GGML_PAD(row_len, MATRIX_ROW_PADDING) / QK8_1) - nblk_data;
 +    GGML_ASSERT(row_len == (int64_t) ncols*nh && ncols % QK8_1 == 0 && ncols <= 256 && npad <= nh*((256 - ncols) / 32) &&
-+                mm->src[1]->ne[1] == nt && nt >= 1 && nt <= 4);
-+    static std::atomic<long long> n_launch{0}, n_launch_v{0};
++                mm->src[1]->ne[1] == nt && nt >= 1 && nt <= 8);
++    static std::atomic<long long> n_launch[9];   // one-shot census per token width (1..8)
 +    static const bool log = getenv("GGML_CUDA_GDN_EPI_LOG") != nullptr;
-+    if (log && (nt > 1 ? n_launch_v : n_launch).fetch_add(1) == 0) {
++    if (log && n_launch[nt].fetch_add(1) == 0) {
 +        fprintf(stderr, "nc_gdn_tail: %d heads x %d, row %lld, %d pad blocks, %d tokens\n", nh, ncols, (long long) row_len,
 +                npad, nt);
 +    }
@@ -12956,9 +12956,10 @@ index 7dc653200..7967fb23d 100644
 +    const int nh    = (int) q->ne[1];
 +    const int r     = (int) k->ne[2];
 +    const int nt    = (int) q->ne[3];
-+    static std::atomic<long long> n_launch{0}, n_launch_v{0};
++    static std::atomic<long long> n_launch[10];   // one-shot census per token width (1..8) and >8 (prefill)
 +    static const bool log = getenv("GGML_CUDA_GDN_EPI_LOG") != nullptr;
-+    if (log && (nt > 1 ? n_launch_v : n_launch).fetch_add(1) == 0) {
++    const int tk = nt <= 8 ? nt : 9;
++    if (log && n_launch[tk].fetch_add(1) == 0) {
 +        fprintf(stderr, "nc_gdn_front: %d heads x %d, %d steps, value %d, %d tokens\n", nh, ncols, r, (int) v->ne[0], nt);
 +    }
 +    // WIP STEP 6 bit 2: the fold's rows are ncols = 128 wide, so the 256-thread norm block left half its

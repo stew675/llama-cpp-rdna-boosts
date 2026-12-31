@@ -10,27 +10,27 @@ current delivery.
 
 ## Current delivery
 
-**Current release: `release.json.release`** (`v20-96585a55b-r711`) — base `96585a55b` (the 2026-12-27 upstream
-snapshot), canonical tip `3fbdec9e1`, tree
-`a0ae2727969025a4e8f4adddc2b3b0dce5614ce2`; the previous release was `v20-96585a55b-r710`.
-Since the r693/r694 releases the base is `96585a55b`; r691-r711 are amendments and deliveries on that tree, and
+**Current release: `release.json.release`** (`v20-96585a55b-r712`) — base `96585a55b` (the 2026-12-27 upstream
+snapshot), canonical tip `c6e07529b`, tree
+`15e297af2471ac981360b1306ee44ad9f9d57480`; the previous release was `v20-96585a55b-r711`.
+Since the r693/r694 releases the base is `96585a55b`; r691-r712 are amendments and deliveries on that tree, and
 each release's own record is the top of [`WORKLOG.md`](WORKLOG.md).
 
 **20 official blocks (`0000`-`0019`) + the temporary block `0300` = 21 default patches** against
 `release.json.base`, canonical chain `release.json.tip` / `.tree` (`release.json.n_default` is the apply
 count; `release.json.n_blocks` is the **official** count that names the `v<N>` tag).  Block 17 is the
 TQ1_0 / TQ2_0 (ternary) GPU path from r356 — the number was the two-arm server's until it was withdrawn at
-r352, and that server is frozen in `archive/work/prefill-decode-arms/artifact-r382/`.  There are **no optional artifacts at r711** (`optional/` is empty): `0100` (two-lane prefill) was promoted
+r352, and that server is frozen in `archive/work/prefill-decode-arms/artifact-r382/`.  There are **no optional artifacts at r712** (`optional/` is empty): `0100` (two-lane prefill) was promoted
 to official block `0019` and archived at `archive/work/two-lane-prefill/`.  `--include-optional` still
 applies any future `optional/*/01xx-*.patch` in numeric order (the checkout is then not the release tree).
 `scripts/validate-set.sh` is green (checksums and recorded counts, then the strict default apply on a
 fresh tarball (21/21, strict), tree equality, a conflict-marker/subject scan of every block tree, the optional artifacts
-(0 at r711; any present are applied strictly and tree-checked), the Windows portability lint of the files the set adds — issue
+(0 at r712; any present are applied strictly and tree-checked), the Windows portability lint of the files the set adds — issue
 #231 — then the **file-set reconciliation** of every block against the release it replaces, `TODO` #358,
 which is what catches a re-base that landed fewer files than the patch it replaces carried — checks 1-9).
 The optional **build** is not in CI: `scripts/gate-optional-build.sh` (gate 47) compiles the cumulative
 optional-applied tree on a GPU box, once per release while artifacts exist (issue #371); with `optional/`
-empty at r711 it prints SKIP and builds nothing.
+empty at r712 it prints SKIP and builds nothing.
 **The two-arm server (block 17 until r352) is WITHDRAWN from the delivery** and is frozen in
 `archive/work/prefill-decode-arms/artifact-r382/` as **an artifact that is never applied** (it was in `wip/` from
 r383 to r503 for reading order only, because its r382 cut no longer applies to the layer tree — six files
@@ -2030,6 +2030,7 @@ batch is co-batched; `runs/coverage-matrix/matrix.sh` **16/16** (4 models × {la
 | 0019 | **(r711, `archive/work/slab-draft-aux-reserve/` closure) derived slab draft reserve survives a later model-load preflight** — the target+draft context reserve derived by `common` is authoritative (`llama_model_moe_cache_preflight_derived` -> `ggml_backend_dev_moe_cache_preflight_derived` -> `ggml_cuda_slab_set_aux_reserve(bytes, derived)`), so a separate draft model's own load preflight (flat weights-inclusive 3584 MiB) no longer overwrites it; the `moe_cache_preflight` latch/max is unchanged.  Validate: `validate-set.sh`, whole-set builds gfx1201/gfx1100/gfx1151, `check-shlib-symbols.sh` 16/16 all three, `check-gen-docs.sh`, `check-offline-tests.sh`, canonical `gate-prefill-logits.sh` 0.000000/100.000 %, `gate-host-pool.sh` 64/64, `gate-host-expert-text.sh` 3/3, `gate-uma-experts.sh --quick --no-ram` 55/0 halo, coherence + GPU journals clean, measured host-draft `SLAB_INIT aux` 3.50 -> 0.67 GiB / arena 21077.3 -> 23887.6 MiB (gfx1201) and `aux` 0.94 GiB / arena 14867.3 MiB (gfx1100). | r711 (tree `a0ae2727969025a4e8f4adddc2b3b0dce5614ce2`, derived tip `3fbdec9e1`, release `v20-96585a55b-r711`) |
 | 0012 | **(r710, `archive/work/vram-headroom-audit/` closure) H2D link calibration from slab registration before priming sizing** — `ggml_backend_cuda_moe_cache_register()` probes `cuda_h2d_gbps()` when the slab is active and `moe_cache_pending()` is true, so the one-shot 512 MiB probe is served from the slab arena rather than raw `cudaMalloc` after priming.  Validate: `validate-set.sh`, whole-set `all` build, `check-shlib-symbols.sh` 16/16, `check-gen-docs.sh`, canonical `gate-prefill-logits.sh`, coherence (1 GPU + 3-GPU tensor), `gate-host-pool.sh` 64/64, probe arm `from the slab arena` free_min 1036 → 1312/1408 MiB with unchanged text, GPU journal clean. | r710 (tree `123261af42169a4a44599607ddb24f8bf40be64f`, derived tip `5bd421d39`, release `v20-96585a55b-r710`) |
 | 0012 / 0014 | **(r709, contributor PR #699, register @briansp2020) KV cell removals and first attention-mask row from the sequence index** -- `seq_rm_scan` walks the per-sequence `seq_pos` index under the parked-region bound (`seq_rm(seq_id,p0,p1,lim)`), and the first attention-mask row comes from the per-sequence cell bitmap plus near-batch cells (`LLAMA_KV_MASK_BITS=0` restores the old loop; removal has no switch). `tests/test-kv-cache.cpp` covers `seq_bits_get` and bounded `seq_rm`. Validate: whole-set builds gfx1201/gfx1100/gfx1151, `validate-set.sh`, `check-shlib-symbols.sh` 16/16, `check-gen-docs.sh`, `check-offline-tests.sh`, `test-kv-cache`, canonical `gate-prefill-logits.sh`, coherence (default == kill switch), ~15k-token MTP rollback text identity, `gate-spec-purity.sh --no-probe --no-four-axis`, `gate-park-idle-slots.sh`, `gate-ckpt-reuse.sh`, `gate-state-pipe.sh`, `gate-seqpar.sh`, `gate-kv-window-split.sh`, `gate-kv-residency.sh --window-only`, `gate-host-pool.sh` 64/64, MTP four-axis, `llama-batched-bench`, `gate-optional-build.sh` SKIP, GPU journals. | r709 (tree `6d3e07980646863e8a42be5a175772c59ba995ed`, derived tip `505e56edf`, release `v20-96585a55b-r709`) |
+| 0007 / 0014 / 0016 | **(r712, contributor PR #700, register @briansp2020) RDNA4 5..8-token verify-width folds** -- the Q8_0 dense row concat (`K < 4096`), its direct-form GDN gate/beta epilogue and `q\|k\|v` concat elision, the NemoChonk GDN tail and the router `MUL_MAT` + `topk_moe` launch now take 5..8 tokens on RDNA4 (`GGML_CUDA_VERIFY_FOLDS_WIDE=0` restores 4; RDNA3/RDNA3.5 keep 2..4; Q6_K and long-K/small-m Q8_0 stay `<= 4`; per-token-width `GGML_CUDA_GDN_EPI_LOG` census).  Validate: `validate-set.sh`, whole-set builds gfx1201/gfx1100/gfx1151, `check-shlib-symbols.sh` 16/16, `check-gen-docs.sh`, `check-offline-tests.sh`, canonical + `--ab GGML_CUDA_VERIFY_FOLDS_WIDE=0` (`--ub 8`, T=8 reaching) KLD 0.000000/100.000 %, gate 74 (MTP-5 5-token + two-slot 8-token), gate 76 (T=6 F32/BF16 256/512 experts), `gate-gdn-epi.sh`, `gate-gdn-verify-folds.sh`, `gate-spec-purity.sh`, MTP four-axis, `MUL_MAT`/`TOPK_MOE` op matrices, `llama-batched-bench -npl 1,4,8`, coherence, GPU journals. | r712 (tree `15e297af2471ac981360b1306ee44ad9f9d57480`, derived tip `c6e07529b`, release `v20-96585a55b-r712`) |
 ## Failure handling (agent instruction)
 
 Apply in the order above, to a branch from `release.json.base`, with `scripts/apply-all.sh`.  If a block

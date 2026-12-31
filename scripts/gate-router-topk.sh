@@ -23,6 +23,10 @@
 #         whole co-launch down; default, `_SHEXP_DOWN_EXT=0`, `_SHEXP_DOWN=0` and `ROUTER_TOPK=0`
 #         must read one greedy text; the check arm must report 0 mismatched words on both
 #         devices.
+#   HARD (r712, PR #700): the 5..8-token verify fold.  With MTP-5 the 256-expert Qwen3.6 arm
+#         (F32+BF16 routers) and the 512-expert BF16 Flash-Next arm must log `T 6 ...: folded`;
+#         `GGML_CUDA_VERIFY_FOLDS_WIDE=0` must log `T 6 -: plain topk` instead and the two arms
+#         must read the same greedy text.
 #   HARD: `check-gpu-faults.sh` clean over the gate's window (--no-faults skips).
 #
 # Usage: ./gate-router-topk.sh [--no-faults]
@@ -61,6 +65,14 @@ for f in "$MODEL_MOE" "$MODEL_FN" "$MTP_FN" "$MODEL_EXT" "$MTP_EXT"; do [ -f "$f
 echo "==> router + topk-moe verify fold and shexp co-launch gate (gate 76)"
 
 echo "-- Qwen3.6-35B-A3B UD-Q4_K_M, 1 GPU, MTP-3 (BF16 router layer + 256 experts)"
+run_moe5(){ # <tag> <extra env...>  (MTP-5: a 6-token verify pass, the PR #700 wide band)
+    local tag=$1; shift
+    HIP_VISIBLE_DEVICES="$GPU" timeout "$TIME_LIMIT" env ROCBLAS_USE_HIPBLASLT=0 MOE_EXPERT_HEATMAP=load "$@" \
+        "$LLAMA_CLI" -m "$MODEL_MOE" -ngl 99 -sm layer -fa on -c 4096 -p "$PROMPT" -n "$NGEN" \
+        --seed 42 --temp 0 --no-display-prompt --single-turn --spec-type draft-mtp --spec-draft-n-max 5 \
+        > "$KEEPOUT/$tag.log" 2>&1
+    echo $?
+}
 run_moe(){ # <tag> <extra env...>
     local tag=$1; shift
     HIP_VISIBLE_DEVICES="$GPU" timeout "$TIME_LIMIT" env ROCBLAS_USE_HIPBLASLT=0 MOE_EXPERT_HEATMAP=load "$@" \
@@ -80,6 +92,16 @@ rc=$(run_moe moe_def); [ "$rc" = 0 ] || fail "Qwen3.6 default arm failed rc=$rc"
 rc=$(run_moe moe_no GGML_CUDA_ROUTER_TOPK=0); [ "$rc" = 0 ] || fail "Qwen3.6 off text arm failed rc=$rc"
 h_def=$(sha "$KEEPOUT/moe_def.log"); h_off=$(sha "$KEEPOUT/moe_no.log")
 if [ -n "$h_def" ] && [ "$h_def" = "$h_off" ]; then ok "Qwen3.6 MTP-3 default == ROUTER_TOPK=0 text ($h_def)"; else fail "Qwen3.6 text differs default=$h_def off=$h_off"; fi
+rc=$(run_moe5 moe5_cen GGML_CUDA_ROUTER_TOPK_LOG=1); [ "$rc" = 0 ] || fail "Qwen3.6 MTP-5 census arm failed rc=$rc"
+grep -q 'n_experts 256 T 6 f32: folded' "$KEEPOUT/moe5_cen.log" && ok "census: 256-expert T=6 F32 fold fires" || fail "census missing 256-expert T=6 F32 fold"
+grep -q 'n_experts 256 T 6 bf16: folded' "$KEEPOUT/moe5_cen.log" && ok "census: 256-expert T=6 BF16 fold fires" || fail "census missing 256-expert T=6 BF16 fold"
+rc=$(run_moe5 moe5_wideoff_cen GGML_CUDA_ROUTER_TOPK_LOG=1 GGML_CUDA_VERIFY_FOLDS_WIDE=0); [ "$rc" = 0 ] || fail "Qwen3.6 MTP-5 wide-off census arm failed rc=$rc"
+if grep -qE 'n_experts 256 T (5|6|7|8) .*: folded' "$KEEPOUT/moe5_wideoff_cen.log"; then fail "VERIFY_FOLDS_WIDE=0 still folded a 5..8-token 256-expert router"; else ok "256-expert VERIFY_FOLDS_WIDE=0 stands the T=6 fold down"; fi
+grep -q 'n_experts 256 T 6 -: plain topk' "$KEEPOUT/moe5_wideoff_cen.log" && ok "wide=0 runs T=6 as plain topk" || fail "wide=0 did not run T=6 as plain topk"
+rc=$(run_moe5 moe5_def); [ "$rc" = 0 ] || fail "Qwen3.6 MTP-5 default text arm failed rc=$rc"
+rc=$(run_moe5 moe5_wideoff GGML_CUDA_VERIFY_FOLDS_WIDE=0); [ "$rc" = 0 ] || fail "Qwen3.6 MTP-5 wide-off text arm failed rc=$rc"
+h5_def=$(sha "$KEEPOUT/moe5_def.log"); h5_off=$(sha "$KEEPOUT/moe5_wideoff.log")
+if [ -n "$h5_def" ] && [ "$h5_def" = "$h5_off" ]; then ok "Qwen3.6 MTP-5 default == VERIFY_FOLDS_WIDE=0 text ($h5_def)"; else fail "Qwen3.6 MTP-5 text differs default=$h5_def wideoff=$h5_off"; fi
 
 echo "-- Flash-Next Q4_K_XL, 2 GPUs -sm tensor --n-cpu-moe $NCMOE_FN, MTP-3 (512 experts, F32 router + Q8_0 shexp)"
 run_fn(){ # <tag> <extra env...>
@@ -109,6 +131,15 @@ grep -a 'GGML_CUDA_ROUTER_TOPK_SHEXP_CHECK dev 0:' "$KEEPOUT/fn_chk.log" | grep 
 grep -a 'GGML_CUDA_ROUTER_TOPK_SHEXP_CHECK dev 1:' "$KEEPOUT/fn_chk.log" | grep -q 'down 0, router 0' && ok "co-launch check dev 1: 0 mismatched words" || fail "co-launch check dev 1 missing/failed"
 
 echo "-- Flash-Next GSQ-RCO-IQ3_S, 2 GPUs -sm tensor --n-cpu-moe $NCMOE_EXT, MTP-3 (512 experts, BF16 router + IQ4_NL/Q8_0 shexp)"
+run_ext5(){ # <tag> <extra env...>  (MTP-5: 6-token verify pass, PR #700 wide band)
+    local tag=$1; shift
+    HIP_VISIBLE_DEVICES="$GPU2" timeout "$TIME_LIMIT" env ROCBLAS_USE_HIPBLASLT=0 GGML_CUDA_SLAB_HEADROOM_MIB=4096 MOE_EXPERT_HEATMAP=load "$@" \
+        "$LLAMA_CLI" -m "$MODEL_EXT" -ngl 99 -sm tensor -mg 0 -fa on -c 4096 --n-cpu-moe "$NCMOE_EXT" \
+        -p "$PROMPT_FN" -n "$NGEN" --seed 42 --temp 0 --no-display-prompt --single-turn \
+        --spec-type draft-mtp -md "$MTP_EXT" -ngld 99 --spec-draft-n-max 5 \
+        > "$KEEPOUT/$tag.log" 2>&1
+    echo $?
+}
 run_ext(){ # <tag> <extra env...>
     local tag=$1; shift
     HIP_VISIBLE_DEVICES="$GPU2" timeout "$TIME_LIMIT" env ROCBLAS_USE_HIPBLASLT=0 GGML_CUDA_SLAB_HEADROOM_MIB=4096 MOE_EXPERT_HEATMAP=load "$@" \
@@ -135,6 +166,15 @@ if [ -n "$e1" ] && [ "$e1" = "$e2" ] && [ "$e1" = "$e3" ] && [ "$e1" = "$e4" ]; 
 rc=$(run_ext ext_chk GGML_CUDA_ROUTER_TOPK_SHEXP_CHECK=1 GGML_CUDA_DISABLE_GRAPHS=1); [ "$rc" = 0 ] || fail "Flash-Next EXT check arm failed rc=$rc"
 grep -a 'GGML_CUDA_ROUTER_TOPK_SHEXP_CHECK dev 0:' "$KEEPOUT/ext_chk.log" | grep -q 'down 0, router 0' && ok "EXT co-launch check dev 0: 0 mismatched words" || fail "EXT co-launch check dev 0 missing/failed"
 grep -a 'GGML_CUDA_ROUTER_TOPK_SHEXP_CHECK dev 1:' "$KEEPOUT/ext_chk.log" | grep -q 'down 0, router 0' && ok "EXT co-launch check dev 1: 0 mismatched words" || fail "EXT co-launch check dev 1 missing/failed"
+rc=$(run_ext5 ext5_cen GGML_CUDA_ROUTER_TOPK_LOG=1); [ "$rc" = 0 ] || fail "Flash-Next EXT MTP-5 census arm failed rc=$rc"
+grep -q 'n_experts 512 T 6 bf16: folded' "$KEEPOUT/ext5_cen.log" && ok "census: 512-expert T=6 BF16 fold fires" || fail "census missing 512-expert T=6 BF16 fold"
+rc=$(run_ext5 ext5_wideoff_cen GGML_CUDA_ROUTER_TOPK_LOG=1 GGML_CUDA_VERIFY_FOLDS_WIDE=0); [ "$rc" = 0 ] || fail "Flash-Next EXT MTP-5 wide-off census arm failed rc=$rc"
+if grep -qE 'n_experts 512 T (5|6|7|8) .*: folded' "$KEEPOUT/ext5_wideoff_cen.log"; then fail "EXT VERIFY_FOLDS_WIDE=0 still folded a 5..8-token router"; else ok "EXT 512-expert VERIFY_FOLDS_WIDE=0 stands the T=6 fold down"; fi
+grep -q 'n_experts 512 T 6 -: plain topk' "$KEEPOUT/ext5_wideoff_cen.log" && ok "EXT wide=0 runs T=6 as plain topk" || fail "EXT wide=0 did not run T=6 as plain topk"
+rc=$(run_ext5 ext5_def); [ "$rc" = 0 ] || fail "Flash-Next EXT MTP-5 default text arm failed rc=$rc"
+rc=$(run_ext5 ext5_wideoff GGML_CUDA_VERIFY_FOLDS_WIDE=0); [ "$rc" = 0 ] || fail "Flash-Next EXT MTP-5 wide-off text arm failed rc=$rc"
+e5_def=$(sha "$KEEPOUT/ext5_def.log"); e5_off=$(sha "$KEEPOUT/ext5_wideoff.log")
+if [ -n "$e5_def" ] && [ "$e5_def" = "$e5_off" ]; then ok "EXT MTP-5 default == VERIFY_FOLDS_WIDE=0 text ($e5_def)"; else fail "EXT MTP-5 text differs default=$e5_def wideoff=$e5_off"; fi
 
 if [ "$FAULTS" = 1 ] && [ -x "$REPO_DIR/scripts/check-gpu-faults.sh" ]; then
     if timeout 120 bash "$REPO_DIR/scripts/check-gpu-faults.sh" --since "$GATE_SINCE_TS" >/dev/null 2>&1; then ok "no GPU fault in gate window"; else fail "GPU fault in gate window"; fi

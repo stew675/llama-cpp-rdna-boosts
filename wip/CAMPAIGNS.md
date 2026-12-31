@@ -1,3 +1,13 @@
+> **ARCHIVED (2026-12-31, r712): PR #700 `verify-folds-wide-r707` landed in blocks `0007` + `0014` + `0016`** --
+> contributor PR #700 (`@briansp2020` `register`) was merged into `main` (`c134a0f7`) and folded by last-touch
+> (`mmvq.cuh`/`topk-moe.cu` deferred to `0014` for closure): the RDNA4 verify-width folds that stopped at 4 tokens
+> (Q8_0 row concat + GDN epilogue/elision, NemoChonk GDN tail, router + top-k) now take 5..8 tokens behind
+> `GGML_CUDA_VERIFY_FOLDS_WIDE` (default on RDNA4, `=0` restores 4; RDNA3 keeps 2..4), with a per-token-width
+> `GGML_CUDA_GDN_EPI_LOG` census and extended gates 74/76.  Release `v20-96585a55b-r712` prepared (tree
+> `15e297af2471ac981360b1306ee44ad9f9d57480`, derived tip `c6e07529b`); submission archived at
+> `archive/work/pr-700-verify-folds-wide-r711/RESOLUTION.md`; record `WORKLOG.md` 261231.014, `INVARIANTS.md` r712,
+> `patches/README.md` 261231.014, `benchmarks/2026-12-31-pr700-verify-folds-wide.md`.
+
 > **ARCHIVED (2026-12-31, r709): PR #699 `kv-seq-index-r707` landed in blocks `0012` + `0014`** --
 > contributor PR #699 (`@briansp2020` `register`) was merged into `main` (`067f350b`) and folded by last-touch:
 > `seq_rm_scan()` walks the per-sequence position index under the parked-region bound and the first mask row of
