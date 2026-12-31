@@ -1,3 +1,14 @@
+> **ARCHIVED (2026-12-31, r713): PR #702 `dec8-gfx11-r711` landed in block `0016`** --
+> contributor PR #702 (`@briansp2020` `register`) was merged into `main` (`d47ef24d`) and folded by last-touch
+> into block `0016`: the RDNA3_0 head-128 GQA-16 q8_0 decode/verify `p3_attn` kernel handles 8 tokens per block
+> for 5..48 tokens on gfx1100/gfx1101 (gfx1102/1103 stay 4), skips fully masked tiles up to 12K cells, and uses
+> `p3_combine` (same part order as `flash_attn_combine_results`) for the sparse stored rows; bit-identical
+> (0.000000 / 100.000 % KLD points, op perf Q=8 -15.5 %, Q=32 -11.8 %, real prompts/tg flat), with wide-band
+> Q=5..8 op-matrix cases added.  Release `v20-96585a55b-r713` prepared (tree
+> `9a1316a342a01b194d143c42a09b082df5e00893`, derived tip `8441ddc85`); submission archived at
+> `archive/work/pr-702-decode-8tok-r713/RESOLUTION.md`; record `WORKLOG.md` 261231.016, `INVARIANTS.md` r713,
+> `patches/README.md` 261231.016, `benchmarks/2026-12-31-pr702-decode-8tok.md`.
+
 > **ARCHIVED (2026-12-31, r712): PR #700 `verify-folds-wide-r707` landed in blocks `0007` + `0014` + `0016`** --
 > contributor PR #700 (`@briansp2020` `register`) was merged into `main` (`c134a0f7`) and folded by last-touch
 > (`mmvq.cuh`/`topk-moe.cu` deferred to `0014` for closure): the RDNA4 verify-width folds that stopped at 4 tokens
