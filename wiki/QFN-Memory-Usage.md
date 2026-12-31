@@ -302,7 +302,8 @@ multiply each tensor's element count by its type's bytes-per-block; `general.arc
   — `GGML_CUDA_SLAB_HEADROOM_MIB`, `MOE_EXPERT_CACHE_MIB`, `LLAMA_PLE_*`, `MOE_HOST_POOL_RAM_PCT`
 - [`DIAGNOSTIC.md`](https://github.com/stew675/llama-cpp-rdna-boosts/blob/main/DIAGNOSTIC.md)
   — the kill-switches and diagnostics behind them (same section numbers)
-- [`wip/slab-draft-aux-reserve/`](https://github.com/stew675/llama-cpp-rdna-boosts/blob/main/wip/slab-draft-aux-reserve/README.md)
-  — the open campaign this page's MTP/arena numbers came out of, and the **2.4 GiB draft-reserve
-  accounting error** it found (the slab's `aux` reserve is written by the *last* preflight, so a
-  host-resident draft re-arms it with a weights-inclusive constant)
+- [`archive/work/slab-draft-aux-reserve/`](https://github.com/stew675/llama-cpp-rdna-boosts/blob/main/archive/work/slab-draft-aux-reserve/README.md)
+  — the archived campaign this page's MTP/arena numbers came out of, and the **2.4 GiB draft-reserve
+  accounting error** it found (the slab's `aux` reserve was written by the *last* preflight, so a
+  host-resident draft re-armed it with a weights-inclusive constant).  Fixed in block `0019` at r711
+  (`reserve` is now authoritative when derived; see `RESOLUTION.md` in that directory)

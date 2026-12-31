@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# A/B harness for wip/slab-draft-aux-reserve -- the slab's draft (aux) reserve accounting.
+# A/B harness for archive/work/slab-draft-aux-reserve -- the slab's draft (aux) reserve accounting.
 #
 # Why a SERVER harness and not llama-bench: llama-bench feeds random tokens, so the expert routing is
 # synthetic, the heat prior (the residency the slab sizes itself against) is not exercised, and a cell
@@ -21,7 +21,7 @@
 set -uo pipefail
 
 HERE=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
-REPO=$(cd "$HERE/../.." && pwd)
+REPO=$(cd "$HERE/../../.." && pwd)
 MODEL_DIR=${MODEL_DIR:-/llm/models/Qwen3.8/Flash-Next/GSQ-RCO-IQ3_S}
 SERVER=${SERVER:-$HOME/llama.cpp/build-rocm/bin/llama-server}
 OUT=${OUT:-/tmp/slab-draft-aux}

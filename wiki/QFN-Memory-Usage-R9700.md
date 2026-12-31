@@ -374,5 +374,6 @@ the two `SLAB_INIT`/`re-arm` WARNs.
   — block 14 (streamed KV / attendance pool) and block 15 (`-lme` host-expert tiers)
 - [`INVARIANTS.md`](https://github.com/stew675/llama-cpp-rdna-boosts/blob/main/INVARIANTS.md) —
   the slab/arena sizing rules and the r214 narrow-2 commitment
-- [`wip/slab-draft-aux-reserve/`](https://github.com/stew675/llama-cpp-rdna-boosts/blob/main/wip/slab-draft-aux-reserve/README.md)
-  — the open campaign behind the `aux=1.85 GiB` reserve on this page
+- [`archive/work/slab-draft-aux-reserve/`](https://github.com/stew675/llama-cpp-rdna-boosts/blob/main/archive/work/slab-draft-aux-reserve/README.md)
+  — the archived campaign behind the `aux=1.85 GiB` reserve on this page; fixed in block `0019` at r711
+  (the derived draft-context reserve is authoritative over a later model-load preflight)

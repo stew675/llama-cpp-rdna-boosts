@@ -1,7 +1,12 @@
 # The slab's draft (aux) reserve is overwritten by the draft model's own preflight — a 2.4 GiB VRAM accounting error
 
-**Status: OPEN (2026-11-14) — found and measured, NOT fixed. Nothing in `patches/`; no `TODO` handle yet.**
-The fix's owner block is a maintainer decision (§7): the code is spread over blocks **09**, **10** and **14**.
+**Status: CLOSED (2026-12-31, r711) — FIXED in existing block `0019` (folded by last-touch; no new block,
+no new env/option/`#define`/TODO/numeric row).**  The fix adopts option **a (writer identity)**: the target+draft
+context-derived reserve from `common` is marked AUTHORITATIVE (`llama_model_moe_cache_preflight_derived` ->
+`ggml_backend_dev_moe_cache_preflight_derived` -> `ggml_cuda_slab_set_aux_reserve(bytes, derived)`), and once a
+derived value has been recorded a later non-derived model-load preflight (the separate draft model's own load,
+which can only pass the flat weights-inclusive default) no longer overwrites it.  The `moe_cache_preflight`
+latch (`g_preflight_aux` max) is unchanged.  Validation and placement: [`RESOLUTION.md`](RESOLUTION.md).
 
 **The claim, in one line.** `ggml_cuda_slab_set_aux_reserve()` is called from *every* preflight that returns
 "cache on", so the slab's reserve is whatever the **last** call carried — and when the draft model has
@@ -159,12 +164,17 @@ Whichever is chosen, the *flat constant* itself deserves a comment: it is weight
 so it is only correct for a model that has not loaded yet — which is never the case at the point it is used
 for a draft.
 
-## 7. Owner block — ask first
+## 7. Owner block — resolved (r711: block `0019`)
 
 `ggml-cuda-slab.cu` arrives in **block 10** (amended by **12**); `moe_cache_preflight` /
 `ggml_cuda_slab_set_aux_reserve` in **09** (amended by 10/15); `common_draft_reserve_derive` and
 `LLAMA_MOE_CACHE_AUX_RESERVE_MIB` in **09** and **14**. So the fix is an amendment to 09/10/14 — **a block
 decision, which `AGENTS.md` says is never a gate outcome**. Ask before cutting it.
+
+**Resolved at r711:** the maintainer's campaign close folded the fix into the existing block chain with
+`scripts/fold-into-blocks.py --fix-whitespace` (last-touch; `ggml-ext.h`, `ggml-cuda-slab.cu` and
+`ggml-cuda-vmm.h` explicitly deferred to `0019` so the new API, setter signature and both call sites land in
+one rung).  No new block was created and no block was renumbered.
 
 Gates for the change (nothing here is a prefill-kernel change):
 
@@ -179,7 +189,7 @@ Gates for the change (nothing here is a prefill-kernel change):
 ## 8. Reproduce
 
 ```bash
-cd wip/slab-draft-aux-reserve
+cd archive/work/slab-draft-aux-reserve
 ./ab-server.sh 2 A B E          # ~12 min: 2 interleaved rounds of the bug and its workaround
 ./ab-server.sh 1 C D            # the arena-only slope control
 ```
