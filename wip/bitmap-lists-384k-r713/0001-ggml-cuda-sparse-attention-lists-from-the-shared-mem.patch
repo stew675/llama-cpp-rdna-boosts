@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Thu, 31 Dec 2026 18:54:55 +0000
+Subject: [PATCH] ggml-cuda: sparse attention lists from the shared-memory
+ bitmap up to 393216 cells on HIP (was 262144)
+
+---
+ ggml/src/ggml-cuda/fattn-common.cuh | 11 ++++++++---
+ ggml/src/ggml-cuda/fattn.cu         |  2 +-
+ 2 files changed, 9 insertions(+), 4 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
+index acf1c243f8..e6bab878e3 100644
+--- a/ggml/src/ggml-cuda/fattn-common.cuh
++++ b/ggml/src/ggml-cuda/fattn-common.cuh
+@@ -1915,9 +1915,14 @@ void launch_fattn(
+             const size_t n_mem = size_t(n_kv_max)*n_lists;
+             sparse_membership.alloc((n_mem + sizeof(int) - 1)/sizeof(int));
+             uint8_t * cell_mem = nullptr;
+-            // the bitmap form takes 40 KiB of shared memory at 262144 cells, 16-bit places in the list and 32-bit atomics on
+-            // the membership bytes
+-            if (K->ne[1] > 262144 || n_kv_max % 4 != 0 || n_kv_max > 65536) {
++            // the bitmap form takes 10 bytes of shared memory per 64 cells, 16-bit places in the list and 32-bit atomics on
++            // the membership bytes: 60 KiB at 393216 cells (AMD has 64 KiB), 40 KiB at 262144 cells (NVIDIA has 48 KiB)
++#ifdef GGML_USE_HIP
++            constexpr int64_t bitmap_max_cells = 393216;
++#else
++            constexpr int64_t bitmap_max_cells = 262144;
++#endif
++            if (K->ne[1] > bitmap_max_cells || n_kv_max % 4 != 0 || n_kv_max > 65536) {
+                 const size_t cell_stride = (size_t(K->ne[1]) + 3) & ~size_t(3);
+                 const size_t n_cell_bytes = cell_stride * n_lists;
+                 sparse_cell_mem.alloc((n_cell_bytes + sizeof(int) - 1)/sizeof(int));
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index a902a1b26b..0bf088c577 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -508,7 +508,7 @@ void ggml_cuda_flash_attn_ext_sparse_census(
+ // membership bytes from top_k and the base kq mask, without materialising a dense [n_kv, T] mask.
+ //
+ // One block per query-tile list (ncols1 consecutive query tokens).  Cells are emitted in ascending
+-// order (the dense/1A accumulation order).  Up to 262144 cells a bitmap in shared memory gives the
++// order (the dense/1A accumulation order).  Up to 262144 cells (393216 on HIP) a bitmap in shared memory gives the
+ // list and each cell's place in it; deeper contexts use a per-list byte plane in the pool scratch
+ // (queries applied one at a time, each followed by a barrier, so no atomics are
+ // needed and the cell scan stays ascending).
+-- 
+2.53.0
+
