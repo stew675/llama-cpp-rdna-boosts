@@ -1,3 +1,18 @@
+> **ARCHIVED (2026-12-30, r707): PR #697 `kv-window-credits-r705` landed in blocks `0016` + `0019`** --
+> contributor PR #697 (`@briansp2020` `register`) was merged into `main` (`6fc91cb8`) for the formal merged-PR
+> acknowledgement, then folded into existing blocks `0016` + `0019` by last-touch: a windowed-KV device->host
+> flip keeps its released VRAM as a VMM physical allocation handle (`cuMemCreate`/`cuMemRelease`) instead of a
+> plain `cudaMalloc` block, `vmm_map` spends credits oldest-first before a device create, `grow_cells` spills every
+> tensor first then maps, and `ggml_cuda_vmm_region_reclaim_credits()` lets the VMM workspace pool reclaim credits
+> when its own `cuMemCreate` fails (retry once) so the retained footprint cannot starve a pool growth.  Added
+> `LLAMA_KV_REGION_DEBUG` credit lines, selftest take/spend checks and `gate-kv-residency.sh --window-only`
+> non-vacuity assertions (`wspill` 16 credits taken/freed, `wres` none; restore at 64 MiB free logs `reclaimed
+> 8 MiB for a 6 MiB request` and reads `605ada875848`/`6cdf9720a759` on gfx1201/gfx1100).  No block
+> added/renumbered, no new env/option/define/TODO; release `v20-96585a55b-r707` prepared (tree
+> `1174918da9fd52e1664c9b64548d4e37985e3d44`, derived tip `41c967993`); submission moved whole to
+> `archive/work/kv-window-credits-r705/RESOLUTION.md`; record `WORKLOG.md` 261230.022, `INVARIANTS.md` r707,
+> `patches/README.md` 261230.022, `benchmarks/2026-12-30-pr697-kv-window-credits.md`.
+>
 > **ARCHIVED (2026-12-30, r705): PR #696 `defer-alloc-sync-r701` landed in block `0019` (opt-in, default OFF)** --
 > contributor PR #696 (`@briansp2020` `register`) was merged into `main` (`b4e71d35`) for the formal merged-PR
 > acknowledgement, then folded into existing block `0019` by last-touch: `ggml_backend_sched_alloc_splits()`

@@ -1,4 +1,4 @@
-From 519fa4c030fe265073f5ce0da8400e08e39a7336 Mon Sep 17 00:00:00 2001
+From 9ce6a25ef4a620142412d79c7221c9a65a8c6122 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:55 -0600
 Subject: [PATCH 16/20] rdna-boosts: block 0016: the server: prompt admission,
@@ -291,8 +291,8 @@ again; an older conversation is evicted instead.  `tools/server/tests/unit/test_
  ggml/src/ggml-cuda/ggml-cuda-instrument.cuh   |   95 +
  ggml/src/ggml-cuda/ggml-cuda-slab.cu          |  147 +
  ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu      | 2016 ++++-
- ggml/src/ggml-cuda/ggml-cuda-vmm-region.cu    |  133 +
- ggml/src/ggml-cuda/ggml-cuda-vmm-region.h     |    6 +
+ ggml/src/ggml-cuda/ggml-cuda-vmm-region.cu    |  265 +
+ ggml/src/ggml-cuda/ggml-cuda-vmm-region.h     |   13 +
  ggml/src/ggml-cuda/ggml-cuda-vmm.h            |    4 +
  ggml/src/ggml-cuda/ggml-cuda.cu               | 6738 +++++++++++++++--
  ggml/src/ggml-cuda/graph.cuh                  |    7 +-
@@ -333,7 +333,7 @@ again; an older conversation is evicted instead.  `tools/server/tests/unit/test_
  tools/server/server-slot-sched.h              |   61 +
  tools/server/server-task.h                    |    9 +-
  .../tests/unit/test_kv_keep_only_active.py    |  131 +-
- 64 files changed, 18544 insertions(+), 1382 deletions(-)
+ 64 files changed, 18683 insertions(+), 1382 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/allreduce-module.h
  create mode 100644 ggml/src/ggml-cuda/allreduce-q8.cuh
  create mode 100644 ggml/src/ggml-cuda/dflash-conv.cu
@@ -8523,7 +8523,7 @@ index ee2b1c911..b24afa4d1 100644
      if (producers.empty()) {
          return;
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-vmm-region.cu b/ggml/src/ggml-cuda/ggml-cuda-vmm-region.cu
-index 2bd2bf568..3ea1de759 100644
+index 2bd2bf568..7372ba54c 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda-vmm-region.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda-vmm-region.cu
 @@ -8,6 +8,8 @@
@@ -8552,7 +8552,20 @@ index 2bd2bf568..3ea1de759 100644
      int      device  = -1;
      int      phys    = -1;
      size_t   size    = 0;   // the VA reservation
-@@ -57,8 +62,16 @@ struct vmm_mapping {
+@@ -50,6 +55,12 @@ struct vmm_mapping {
+     // device write (see `vmm_attach`)
+     void *   dev_stage       = nullptr;
+     size_t   dev_stage_bytes = 0;
++    // Windowed KV slide credits: the VRAM a device->host flip released, kept as VMM physical allocations (the
++    // same allocator the mappings use, NOT a cudaMalloc allocation -- the HIP runtime's allocator caches whole
++    // segments and fragments the pool the VMM workspace pool needs at the VRAM limit) so the next device
++    // mapping of this region takes it back instead of whatever else grabbed it meanwhile (a workspace pool).
++    // The window's committed footprint therefore stays this region's across slides.
++    std::vector<std::pair<CUmemGenericAllocationHandle, size_t>> credits;
+     // DIAGNOSTIC-only scratch for `vmm_fingerprint`: it must NOT use `stage`/`dev_stage`, which hold a flip's
+     // live payload (using them silently corrupted the staged bytes and made the instrument lie).
+     void *   probe_host       = nullptr;
+@@ -57,8 +68,16 @@ struct vmm_mapping {
      void *   probe_dev        = nullptr;
      // Intersection of physical device ordinals granted access across every mapping in this region.
      // Initialized to the owner bit on creation and updated on every `vmm_map` under `g_vmm_region_mtx`.
@@ -8569,7 +8582,95 @@ index 2bd2bf568..3ea1de759 100644
  __global__ void vmm_copy_kernel(uint4 * __restrict__ dst, const uint4 * __restrict__ src, size_t n4) {
      for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (size_t) gridDim.x * blockDim.x) {
          dst[i] = src[i];
-@@ -345,6 +358,7 @@ bool vmm_map(ggml_cuda_vmm_region * r, size_t addr_off, size_t bytes, bool host
+@@ -274,6 +293,76 @@ struct vmm_reserve_spend {
+     }
+ };
+ 
++static size_t vmm_credit_bytes(const ggml_cuda_vmm_region * r) {
++    size_t total = 0;
++    for (const auto & c : r->credits) {
++        total += c.second;
++    }
++    return total;
++}
++
++// Keep `bytes` of the VRAM a flip just released as a credit (best effort: nothing else runs in between).
++// The credit is a VMM physical allocation handle (not a plain cudaMalloc): it lives in the same allocator as
++// the mappings and the slide reserve, so spending it returns physical the next cuMemCreate can actually use.
++static void vmm_credit_take(ggml_cuda_vmm_region * r, size_t bytes) {
++    vmm_bind_device(r->device);
++    CUmemAllocationProp prop = {};
++    prop.type          = CU_MEM_ALLOCATION_TYPE_PINNED;
++    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
++    prop.location.id   = r->phys;
++    CUmemGenericAllocationHandle h = 0;
++    if (cuMemCreate(&h, bytes, &prop, 0) != cudaSuccess) {
++        (void) cudaGetLastError();
++        static std::atomic<bool> warned{false};
++        if (!warned.exchange(true)) {
++            GGML_LOG_WARN("%s: device %d: could not keep the %.2f MiB a slide released; a later slide at the VRAM "
++                          "limit may be refused\n", __func__, r->device, bytes / 1048576.0);
++        }
++        return;
++    }
++    size_t held = 0;
++    {
++        std::lock_guard<std::mutex> lock(g_vmm_region_mtx);
++        r->credits.emplace_back(h, bytes);
++        held = vmm_credit_bytes(r);
++    }
++    if (vmm_debug_on()) {
++        GGML_LOG_INFO("%s: device %d: slide credit taken %.2f MiB (held %.2f MiB)\n", __func__, r->device,
++                bytes / 1048576.0, held / 1048576.0);
++    }
++}
++
++// Give back credits until at least `bytes` are free for the device mapping about to be created.  Oldest first,
++// so the VRAM the latest flip released is given back last.
++static void vmm_credit_spend(ggml_cuda_vmm_region * r, size_t bytes) {
++    {
++        std::lock_guard<std::mutex> lock(g_vmm_region_mtx);
++        if (r->credits.empty()) {
++            return;
++        }
++    }
++    vmm_bind_device(r->device);
++    size_t freed = 0;
++    size_t held  = 0;
++    {
++        std::lock_guard<std::mutex> lock(g_vmm_region_mtx);
++        size_t n = 0;
++        while (freed < bytes && n < r->credits.size()) {
++            (void) cuMemRelease(r->credits[n].first);
++            freed += r->credits[n].second;
++            n++;
++        }
++        if (n > 0) {
++            r->credits.erase(r->credits.begin(), r->credits.begin() + n);
++        }
++        held = vmm_credit_bytes(r);
++    }
++    if (freed > 0 && vmm_debug_on()) {
++        GGML_LOG_INFO("%s: device %d: slide credit spent %.2f MiB for a %.2f MiB mapping (held %.2f MiB)\n",
++                __func__, r->device, freed / 1048576.0, bytes / 1048576.0, held / 1048576.0);
++    }
++}
++
+ bool vmm_quarantine_enabled() {
+     static const bool on = [] {
+         const char * e = getenv("LLAMA_KV_REGION_QUARANTINE");
+@@ -304,6 +393,10 @@ bool vmm_map(ggml_cuda_vmm_region * r, size_t addr_off, size_t bytes, bool host
+                        __func__, r->device, bytes / 1048576.0, addr_off / 1048576.0, bytes / 1048576.0);
+         return false;
+     }
++    // a device mapping takes the VRAM an earlier slide released (after the hold, so the hold never gets it)
++    if (!host) {
++        vmm_credit_spend(r, bytes);
++    }
+     CUmemAllocationProp prop = {};
+     prop.type          = CU_MEM_ALLOCATION_TYPE_PINNED;
+     // A host-location handle is pinned system RAM granted device access: the device can read AND write it
+@@ -345,6 +438,7 @@ bool vmm_map(ggml_cuda_vmm_region * r, size_t addr_off, size_t bytes, bool host
      // off there, INVARIANTS.md r493), and WDDM grants no GPU-to-GPU peer access, so there is nothing to grant.  The
      // OWNER access above is the whole requirement; a device that does need to read this range stages through host
      // on that platform (`ggml_cuda_peer_copy_staged`), and the census below is what proves this branch ran.
@@ -8577,7 +8678,7 @@ index 2bd2bf568..3ea1de759 100644
  #if defined(_WIN32) && defined(GGML_USE_HIP)
      static const bool peer_note = [](const char * fn, int dev) {
          GGML_LOG_INFO("%s: device %d: Windows WDDM/HIP: peer access to a VMM region is not granted "
-@@ -355,6 +369,7 @@ bool vmm_map(ggml_cuda_vmm_region * r, size_t addr_off, size_t bytes, bool host
+@@ -355,6 +449,7 @@ bool vmm_map(ggml_cuda_vmm_region * r, size_t addr_off, size_t bytes, bool host
      (void) peer_note;
  #else
      const int n_dev = ggml_backend_cuda_get_device_count();
@@ -8585,7 +8686,7 @@ index 2bd2bf568..3ea1de759 100644
          const int p = ggml_cuda_get_physical_device(d);
          if (p == r->phys) {
              continue;
-@@ -363,8 +378,22 @@ bool vmm_map(ggml_cuda_vmm_region * r, size_t addr_off, size_t bytes, bool host
+@@ -363,8 +458,22 @@ bool vmm_map(ggml_cuda_vmm_region * r, size_t addr_off, size_t bytes, bool host
          peer.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
          peer.location.id   = p;
          peer.flags         = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
@@ -8608,7 +8709,48 @@ index 2bd2bf568..3ea1de759 100644
      (void) cuMemRelease(handle);   // the mapping keeps the physical alive
      if (vmm_trace_on()) {
          fprintf(stderr, "MMAP   addr=%8.3f MiB bytes=%7.3f host=%d\n", addr_off / 1048576.0, bytes / 1048576.0, (int) host);
-@@ -429,6 +458,17 @@ ggml_cuda_vmm_region * ggml_cuda_vmm_region_create(int device, size_t bytes, siz
+@@ -389,6 +498,40 @@ void vmm_unmap(ggml_cuda_vmm_region * r, size_t addr_off, size_t bytes) {
+ 
+ }  // namespace
+ 
++// Release up to `bytes` of slide credits held by windowed regions on `device`; see the header.  The workspace
++// pool calls this when its own `cuMemCreate` fails, so the region's retained footprint cannot starve a pool
++// growth the process needs (it reclaims oldest credits first, the same order vmm_credit_spend uses).
++size_t ggml_cuda_vmm_region_reclaim_credits(int device, size_t bytes) {
++    if (bytes == 0 || device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
++        return 0;
++    }
++    vmm_bind_device(device);
++    size_t freed = 0;
++    std::lock_guard<std::mutex> lock(g_vmm_region_mtx);
++    for (ggml_cuda_vmm_region * r : g_vmm_regions) {
++        if (r == nullptr || r->device != device) {
++            continue;
++        }
++        size_t n = 0;
++        while (freed < bytes && n < r->credits.size()) {
++            (void) cuMemRelease(r->credits[n].first);
++            freed += r->credits[n].second;
++            n++;
++        }
++        if (n > 0) {
++            r->credits.erase(r->credits.begin(), r->credits.begin() + n);
++        }
++        if (freed >= bytes) {
++            break;
++        }
++    }
++    if (freed > 0) {
++        GGML_LOG_INFO("%s: device %d: reclaimed %.2f MiB of slide credits for a %.2f MiB request\n", __func__,
++                device, freed / 1048576.0, bytes / 1048576.0);
++    }
++    return freed;
++}
++
+ ggml_cuda_vmm_region * ggml_cuda_vmm_region_create(int device, size_t bytes, size_t unit, char * err, size_t errsz) {
+     auto fail = [&](const char * why) -> ggml_cuda_vmm_region * {
+         if (err != nullptr && errsz > 0) {
+@@ -429,6 +572,17 @@ ggml_cuda_vmm_region * ggml_cuda_vmm_region_create(int device, size_t bytes, siz
          delete r;
          return fail("cuMemAddressReserve refused the VA reservation");
      }
@@ -8626,10 +8768,31 @@ index 2bd2bf568..3ea1de759 100644
      if (err != nullptr && errsz > 0) {
          err[0] = '\0';
      }
-@@ -1102,6 +1142,14 @@ void ggml_cuda_vmm_region_free(ggml_cuda_vmm_region * r) {
+@@ -842,6 +996,9 @@ bool vmm_remap(ggml_cuda_vmm_region * r, const vmm_mapping & m, bool host) {
+     if (!vmm_attach(r, saved.off, saved.bytes, host, 0)) {
+         return false;
+     }
++    if (host && !saved.host) {
++        vmm_credit_take(r, saved.bytes);
++    }
+     if (dbg && host) {
+         // CANARY (§3.7.6): overwrite the just-flipped mapping with a known non-zero pattern, so a later change
+         // to it is proof that SOMETHING WROTE there, as opposed to a read returning stale bytes.  This is what
+@@ -1102,6 +1259,25 @@ void ggml_cuda_vmm_region_free(ggml_cuda_vmm_region * r) {
      }
      if (r->probe_host != nullptr) { (void) cudaFreeHost(r->probe_host); r->probe_host = nullptr; }
      if (r->probe_dev  != nullptr) { (void) cudaFree(r->probe_dev);      r->probe_dev  = nullptr; }
++    {
++        std::lock_guard<std::mutex> lock(g_vmm_region_mtx);
++        if (!r->credits.empty() && vmm_debug_on()) {
++            GGML_LOG_INFO("%s: device %d: slide credit freed %.2f MiB at region free\n", __func__, r->device,
++                    vmm_credit_bytes(r) / 1048576.0);
++        }
++        for (const auto & c : r->credits) {
++            (void) cuMemRelease(c.first);
++        }
++        r->credits.clear();
++    }
 +    {
 +        std::lock_guard<std::mutex> lock(g_vmm_region_mtx);
 +        auto it = std::find(g_vmm_regions.begin(), g_vmm_regions.end(), r);
@@ -8641,7 +8804,7 @@ index 2bd2bf568..3ea1de759 100644
      if (r->base != nullptr) {
          if (cuMemAddressFree((CUdeviceptr) (uintptr_t) r->base, r->size) != cudaSuccess) {
              (void) cudaGetLastError();
-@@ -1110,6 +1158,58 @@ void ggml_cuda_vmm_region_free(ggml_cuda_vmm_region * r) {
+@@ -1110,6 +1286,58 @@ void ggml_cuda_vmm_region_free(ggml_cuda_vmm_region * r) {
      delete r;
  }
  
@@ -8700,7 +8863,29 @@ index 2bd2bf568..3ea1de759 100644
  bool ggml_cuda_vmm_region_capable(int device) {
      // No driver traffic: the backend latched both facts at init, in the right context.  A buffer type asks
      // THIS (issue #275) -- see the header.
-@@ -1417,7 +1517,40 @@ bool ggml_cuda_vmm_region_selftest(int device) {
+@@ -1328,8 +1556,10 @@ bool ggml_cuda_vmm_region_selftest(int device) {
+             // an ALIGNED flip (a whole unit, the shape the window produces): exactly that unit changes kind
+             check(ggml_cuda_vmm_region_ensure_span(w, u2, u2, true), "window: flip a whole mapping to host");
+             check(ggml_cuda_vmm_region_mapped_host(w) == u2, "window: only the flipped mapping is host");
++            check(vmm_credit_bytes(w) == u2, "window: a slide keeps the VRAM it released as a credit");
+             check(ggml_cuda_vmm_region_ensure_span(w, u2, u2, false), "window: flip it back");
+             check(ggml_cuda_vmm_region_mapped_host(w) == 0, "window: nothing is host after flipping back");
++            check(vmm_credit_bytes(w) == 0, "window: a device mapping spends the credit");
+ 
+             // every byte survives both flips, in every unit
+             for (size_t at = 0; at < 3 * u2; at += u2) {
+@@ -1353,8 +1583,10 @@ bool ggml_cuda_vmm_region_selftest(int device) {
+             // tensor split (TODO #124), where refusing this aborted the batch.
+             check(ggml_cuda_vmm_region_ensure_span(w, 0, 2 * u2, true), "window: flip two whole mappings at once");
+             check(ggml_cuda_vmm_region_mapped_host(w) == 2 * u2, "window: both whole mappings are host");
++            check(vmm_credit_bytes(w) == 2 * u2, "window: both released mappings are credited");
+             check(ggml_cuda_vmm_region_ensure_span(w, 0, 2 * u2, false), "window: flip them back");
+             check(ggml_cuda_vmm_region_mapped_host(w) == 0, "window: nothing is host after flipping back");
++            check(vmm_credit_bytes(w) == 0, "window: both credits are spent when mapping devices back");
+             for (size_t at = 0; at < 3 * u2; at += u2) {
+                 (void) cudaMemset(d_bad, 0, sizeof(int));
+                 st_check_kernel<<<256, 256>>>((const uint32_t *) ((char *) ggml_cuda_vmm_region_base(w) + at),
+@@ -1417,7 +1649,40 @@ bool ggml_cuda_vmm_region_selftest(int device) {
      }
  
      // Verify peer-copy guard recognizes this live VMM region through `ggml_cuda_slab_peer_copy_ok`.
@@ -8742,10 +8927,24 @@ index 2bd2bf568..3ea1de759 100644
  
      // The VERDICT is WARN/ERROR, never INFO (issue #275 follow-up).  An INFO line is invisible at every
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-vmm-region.h b/ggml/src/ggml-cuda/ggml-cuda-vmm-region.h
-index 63b85ad05..79eebeecc 100644
+index 63b85ad05..b5996ca08 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda-vmm-region.h
 +++ b/ggml/src/ggml-cuda/ggml-cuda-vmm-region.h
-@@ -123,6 +123,12 @@ void   ggml_cuda_vmm_region_free  (ggml_cuda_vmm_region * r);
+@@ -69,6 +69,13 @@ bool ggml_cuda_vmm_region_prepare_window(ggml_cuda_vmm_region * r, size_t stage_
+ // Retake the device's slide reserve if a retake after a slide at the VRAM limit failed.
+ void ggml_cuda_vmm_region_reserve_retake(ggml_cuda_vmm_region * r);
+ 
++// Release up to `bytes` of the slide credits held by windowed regions on `device` (best effort, oldest first)
++// so another allocation (the workspace pool's VMM growth) can use the physical memory.  The credits are the
++// VRAM a device->host slide released and the region keeps for its next device mapping; reclaiming them is the
++// fallback when the card is so full that the pool itself cannot grow (which would otherwise abort).  Returns
++// the bytes released; 0 = no credits were held on this device.
++size_t ggml_cuda_vmm_region_reclaim_credits(int device, size_t bytes);
++
+ // wip/kv-residency (TODO #118) A2: map [off, off + bytes) from PINNED SYSTEM RAM instead of VRAM.
+ //
+ // This is what makes a *windowed* KV possible without touching a kernel: one VA reservation, the resident
+@@ -123,6 +130,12 @@ void   ggml_cuda_vmm_region_free  (ggml_cuda_vmm_region * r);
  // when either [dst, dst + nbytes) or [src, src + nbytes) overlaps a live VMM region whose `cuMemSetAccess`
  // grants do not cover both physical endpoints (Windows WDDM/HIP grants owner access only; Linux best-effort
  // peer grants can fail under tight VRAM).  Lock-free single-atomic fast path when no VMM regions exist.

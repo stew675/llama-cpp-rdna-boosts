@@ -36,7 +36,11 @@
 #     wres          W=8192, ABOVE the run depth: nothing spills, so no mapping may ever flip to host
 #     wspill        W=2048, FAR BELOW the depth: the boundary must slide (FLIP > 0) and host-backed mappings
 #                   must appear, and the text must still be byte-identical to wref (a spill is numerically
-#                   transparent, `patches/README.md` block 15)
+#                   transparent, `patches/README.md` block 15).  Since r707 (PR #697) a device->host flip also
+#                   takes a slide credit that the next device mapping spends: the debug run must log both
+#                   (and wres, which never flips, neither), so the mechanism is non-vacuous and a regression
+#                   that drops the credits is visible here even on a card with enough free VRAM to hide the
+#                   original abort.
 #   Stage (r587, block 0014; Qwen3.6-35B-A3B UD-Q4_K_M, q8_0 KV, `--kv-window 4096`, the 70k prompt so
 #   the decode reaches the native/stage-capable kernel; MODEL_STAGE / PROMPT_STAGE override):
 #     sref          `LLAMA_KV_STAGE=0`: the in-place spill reference
@@ -862,6 +866,14 @@ if [ "$DO_WINDOW" = 1 ]; then
     [ "$(host_max wspill)" -gt 0 ] \
         && pass "wspill mapped $(host_max wspill) MiB to pinned host RAM" \
         || fail "wspill reported no host-backed mapping (want > 0)"
+    [ "$(count wspill 'slide credit taken')" -gt 0 ] \
+        && pass "wspill kept the VRAM its slides released ($(count wspill 'slide credit taken') credit(s) taken)" \
+        || fail "wspill logged no 'slide credit taken' line: a slide released VRAM to the pools instead of the region (r707 regression)"
+    [ "$(count wspill 'slide credit freed')" -gt 0 ] \
+        && pass "wspill released its held credits at region free (the selftest pins the spend on a device mapping)" \
+        || fail "wspill logged no 'slide credit freed' line at region free: the credit accounting leaked"
+    [ "$(count wres 'slide credit taken')" = 0 ] && pass "wres took no slide credit (nothing spilled)" \
+        || fail "wres logged $(count wres 'slide credit taken') credit(s) with W above the run depth"
     [ "$(count wspill 'refusing to flip')" = 0 ] && pass "wspill landed every slide on the map grid" \
         || fail "wspill logged $(count wspill 'refusing to flip') 'refusing to flip' refusal(s)"
     [ "$(count wref 'WINDOWED KV ENABLED')" = 0 ] && pass "wref (no knob) built no window" \
