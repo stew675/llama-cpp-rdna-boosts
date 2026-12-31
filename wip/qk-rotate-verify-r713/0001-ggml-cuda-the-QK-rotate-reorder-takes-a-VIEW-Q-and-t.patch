@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Mon, 7 Dec 2026 16:25:46 +0000
+Subject: [PATCH 1/2] ggml-cuda: the QK rotate reorder takes a VIEW Q and the
+ 2-8 token verify graphs (gated attention)
+
+The graph_optimize QK rotate reorder moves the V / K projections in front of the Q projection and defers V's Hadamard
+rotation behind the Q chain, so the try-fuse QK pair with the V-FWHT fold runs the Q chain, V's rotation and the K chain
+with its K / V q8_0 cache writes in one launch.  It matched only a Q chain that starts with a RESHAPE of the projection,
+and deferred the rotation in 1-token graphs only.  Gated attention (qwen4exp: Flash-Next, Qwen4-35B-A3B) reads Q as a
+strided VIEW of the merged Q + gate projection, and under MTP its attention runs at the verify width (2-8 tokens), so on
+every attention layer of a verify step the Q chain, the V rotation and the K chain were three launches.
+
+Now the reorder also takes a VIEW at the projection (graphs of at most 8 tokens: prefill keeps its order) and defers the
+rotation at 2-8 tokens.  The same nodes on one stream, and the pair kernel's blocks each run the single launch's body
+(per-token indexing, per-row FWHT): bit-identical.  Flash-Next MTP-3 verify: 2 launches fewer per attention layer
+(rms_norm_mul_rope_f32_qk_pair 2141, fwht_cuda 4398 -> 2257 in a 512-token window), decode +0.25..0.4 %.
+GGML_CUDA_QK_ROTATE_VERIFY=0: off (the VIEW Q at any width and the deferral at 2-8 tokens).
+---
+ ggml/src/ggml-cuda/ggml-cuda.cu | 16 ++++++++++++----
+ 1 file changed, 12 insertions(+), 4 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index af0e242a75..5b476b22a6 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -14600,21 +14600,29 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+         // chain then ends with its rotation, and V's rotation sits between the V and K projections, which stops the
+         // row concat.  Take Q's rotation along with the Q chain and move V's rotation (the Hadamard MUL_MATs between the
+         // chains, the views they read and everything downstream of them) behind the Q chain.  Same nodes, one stream:
+-        // bit-identical.  1-token graphs only (the row concat is a 1-token fusion; prefill keeps the stock order).
+-        static const bool qk_skip_plain = [] { const char * e = getenv("GGML_CUDA_ROPE_QK_PAIR_SKIP_PLAIN"); return e == nullptr || atoi(e) != 0; }();
++        // bit-identical.  1-token graphs (the row concat is a 1-token fusion), and 2-8 token graphs with GGML_CUDA_QK_ROTATE_VERIFY
++        // (below); prefill keeps the stock order.
+         // GGML_CUDA_QK_ROTATE_HADAMARD=0: off (the Q chain then ends at its ROPE, as before).
++        static const bool qk_skip_plain = [] { const char * e = getenv("GGML_CUDA_ROPE_QK_PAIR_SKIP_PLAIN"); return e == nullptr || atoi(e) != 0; }();
+         static const bool qk_rotate_had = [] { const char * e = getenv("GGML_CUDA_QK_ROTATE_HADAMARD"); return e == nullptr || atoi(e) != 0; }();
+         // gemma4: the plain V norm sits between the V and K projections, so the row concat takes K and Q but not V.  In
+         // 1-token graphs defer it (and anything reading it) behind the Q chain like a Hadamard rotation: V, K and Q then
+         // run as one launch.  The K chain matcher skips the plain norm (ggml_cuda_qk_pair_k_at).  Same nodes, one
+         // stream: bit-identical.  GGML_CUDA_QK_DEFER_PLAIN=0: off.
+         static const bool qk_defer_plain = [] { const char * e = getenv("GGML_CUDA_QK_DEFER_PLAIN"); return e == nullptr || atoi(e) != 0; }();
++        // Gated attention (qwen4exp / Flash-Next): the Q chain reads a strided VIEW of the merged Q + gate projection instead
++        // of a RESHAPE, and the MTP verify graphs (2-8 tokens) run attention too.  Take both: the V / K projections move in
++        // front of the Q projection and V's rotation behind the Q chain, so the Q chain, V's rotation and the K chain meet
++        // in one launch (the QK pair with the V fold).  Graphs of at most 8 tokens.  Same nodes, one stream: bit-identical.
++        // GGML_CUDA_QK_ROTATE_VERIFY=0: off (both: the VIEW Q at any width, and the rotation deferral at 2-8 tokens).
++        static const bool qk_rotate_verify = [] { const char * e = getenv("GGML_CUDA_QK_ROTATE_VERIFY"); return e == nullptr || atoi(e) != 0; }();
+         const auto is_had = [](const ggml_tensor * t) {
+             return t->op == GGML_OP_MUL_MAT && ggml_get_op_params_i32(t, 1) == GGML_HINT_SRC0_IS_HADAMARD;
+         };
+         for (int i = 0; qk_rotate && i + 8 < cgraph->n_nodes; ++i) {
+             ggml_tensor ** n = cgraph->nodes;
+-            if (n[i]->op != GGML_OP_MUL_MAT || n[i + 1]->op != GGML_OP_RESHAPE || n[i + 1]->src[0] != n[i] ||
++            const bool q_view = qk_rotate_verify && n[i + 1]->op == GGML_OP_VIEW && n[i]->ne[1] <= 8;   // prefill keeps its order
++            if (n[i]->op != GGML_OP_MUL_MAT || (n[i + 1]->op != GGML_OP_RESHAPE && !q_view) || n[i + 1]->src[0] != n[i] ||
+                     n[i + 2]->op != GGML_OP_RMS_NORM || n[i + 2]->src[0] != n[i + 1] ||
+                     n[i + 3]->op != GGML_OP_MUL      || n[i + 3]->src[0] != n[i + 2] ||
+                     n[i + 4]->op != GGML_OP_ROPE     || n[i + 4]->src[0] != n[i + 3]) {
+@@ -14623,7 +14631,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+             // the K chain RMS_NORM, MUL, ROPE with the same rope parameters and positions; between them only V / K
+             // projections and views that read none of the Q nodes (the Q nodes come first, so they read none of them)
+             // q_end: the last Q node, its ROPE or (quantized KV) the RESHAPE after its Hadamard MUL_MAT
+-            const bool had = qk_rotate_had && n[i]->ne[1] == 1;
++            const bool had = qk_rotate_had && (n[i]->ne[1] == 1 || (qk_rotate_verify && n[i]->ne[1] <= 8));
+             int q_end = i + 4;
+             if (had &&
+                     n[i + 5]->op == GGML_OP_RESHAPE && n[i + 5]->src[0] == n[i + 4] &&
+-- 
+2.53.0
+
