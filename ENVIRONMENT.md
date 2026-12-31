@@ -957,13 +957,11 @@ On Linux HIP the fill is copied by a direct ROCr/HSA SDMA async engine by defaul
 | `LLAMA_KV_STAGE_SLOTS` | **`2`** (1..8) | tuning | Ring depth: how many KV layers' staged prefixes the device holds at once.  Measured flat at 2/4/8 — the fill is link-bound, not pipeline-bound — so raise it only on an experiment |
 | `LLAMA_KV_STAGE_AHEAD` | **`1`** (1..slots−1) | tuning | How many KV layers ahead the fill is issued.  1 is the point of the mechanism (one layer's compute hides one layer's fill); more only adds slots for no measured gain |
 
-**A windowed run also implies `LLAMA_LOAD_ANON_MLOCK=1`** (the loader's own anon `mmap`+THP+`mlock` staging path):
-without it a non-mapped `--load-mode` (`dio`/`mlock`/`none`) destroys the stage's win — 9.4 t/s against 14.3 on
-the 3-device x8 box, the same 0.66 ratio the x16 box reads — because the loss was the loader's host staging, not
-the ring.  It is scoped to a windowed run and an explicit value always wins.  **The arm is Linux-only**: off Linux
-the implication is not set and a windowed run keeps the normal staging path; an explicit `LLAMA_LOAD_ANON_MLOCK=1`
-there, or an allocation failure on Linux, warns once and falls back to the normal staging buffer instead of
-aborting the load; see `DIAGNOSTIC.md` §17.0.
+**The loader's host staging is the unified DEVICE scope by default (r715, `archive/work/host-memory-unification/`)**:
+non-mapped load modes read into owned, page-aligned, THP, `mlock`-ed, HostRegister-registered pages, so the
+§S3.9 non-mapped load-mode loss is gone in every mode (the `LLAMA_LOAD_ANON_MLOCK` opt-in and the windowed-run
+implication were retired; the variable is ignored).  On Linux/HIP the default is that unified scope; the driver
+pool is the Windows path and the `GGML_HOST_ALLOC_DRIVER=1` diagnostic (`DIAGNOSTIC.md` §87).
 
 | variable | default | class | what it does |
 |---|---|---|---|
@@ -2081,3 +2079,11 @@ The variable is read once per process; unset or `0` keeps the full sync on every
 ## 86. (pointer) 5..8-token RDNA4 verify-width folds — a kill switch, not an end-user variable
 
 `GGML_CUDA_VERIFY_FOLDS_WIDE` (default ON, RDNA4 only; `=0` restores the 4-token limits for the Q8_0 row concat + GDN epilogue/elision, the NemoChonk GDN tail and the router + top-k launch) added in `v20-96585a55b-r712` (contributor PR #700, blocks `0007` + `0014` + `0016`) is catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §86.  No end-user option, tuning value or CLI flag was added.
+
+## 87. (pointer) Unified host allocation scope (`GGML_HOST_ALLOC_DRIVER`, r715) — a diagnostic, not an end-user variable
+
+The unified host-allocation scope (`ggml/src/ggml-host-alloc.*`) is default ON for every migrated host buffer; the
+only global diagnostic is `GGML_HOST_ALLOC_DRIVER=1`, catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §87.  The
+per-feature A/B arms (`LLAMA_KV_STAGE_HOSTALLOC`, `MOE_HOST_POOL_ALLOC`, `LLAMA_KV_STAGE_MLOCK`,
+`MOE_EXPERT_GTT_MLOCK`) remain diagnostics; the former `LLAMA_LOAD_ANON_MLOCK` opt-in is retired (ignored).
+No end-user option, tuning value or CLI flag was added.
