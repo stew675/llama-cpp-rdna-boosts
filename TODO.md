@@ -40,7 +40,6 @@ item: it has no row and no detail section, and the number is a real handle the m
 | **441** | a `promote-patch.py` tool that executes a promotion re-cut's mechanics from a hand-written placement table | tooling / parked | **PARKED** — the placement judgement stays manual; two automation attempts failed on it — §441 |
 | **472** | native FP8 E4M3 for RDNA4: an FP8 weight type (`GGML_TYPE_F8_E4M3`) plus its WMMA GEMM, the activation staging, `GET_ROWS` and the HF conversion path | parked project (feature) (`wip/fp8-support/`) | **PARKED** — builds and is RDNA4-gated, gate 2 fails (0.69x Q8_0); nothing in `patches/` — §472 |
 | **508** | BF16 server-MTP short-arm regression vs F32: prefill -3.6 %, MTP decode -11.4 % on Qwen4 Q4_K_M + external MTP head despite identical output/acceptance | investigation / perf finding | **OPEN** — reproducing on r685 and deciding/fixing is owed before BF16 server-MTP can be called at parity — §508 |
-| **509** | BF16-weight (`wtype 2`) HC gates stay on cuBLAS/`DSV4_HC_PRE` rather than the fused `hc_gate_mix` path | accepted optimization gap (by design) | **OPEN** — a BF16-WMMA gate was deliberately not added because it is not chain-exact; revisit only with a chain-exact design — §509 |
 | **511** | Q4KW Path B prefill gap (~3-4 % relative to the old repacked Path A on Q4_K; still +16-22 % vs stock) | performance follow-up / deferred optimization (`archive/work/q4kw-rdna4-general/`) | **OPEN** — maintainer decision 2026-12-29: defer the repacked-layout prefill gap; Path B (stock decode parity + quant freedom) is the selected design and the gap is only relative to Path A, not stock — §511 |
 | **512** | `-sm layer` multi-device alloc-sync deferral (`GGML_SCHED_DEFER_ALLOC_SYNC`) regresses Flash-Next decode on 3 GPUs (-17..-20 %) | performance follow-up / opt-in default off (`archive/work/pr-696-defer-alloc-sync-r701/`) | **OPEN** — shipped opt-in default OFF at r705; 2-GPU prefill +21..+32 % validated, 3-GPU Flash-Next tg128 48.3 -> 38.4/40.1 t/s; fix for 3+ devices or gate to 2 devices — §512 |
 
@@ -182,25 +181,6 @@ accepted-limitation with the decision.  Do not mark BF16 server-MTP at parity un
 
 **Re-entry.**  Any BF16 server+MTP short-arm measurement, or a user report of BF16 MTP decode being slower than
 F32 with equal acceptance.  Record: `WORKLOG.md` 261228.030/031.
-
-### 509. BF16-weight (`wtype 2`) HC gates stay on cuBLAS/`DSV4_HC_PRE` rather than the fused `hc_gate_mix` path
-
-**Design gap.**  The r685 BF16-stream `hc_gate_mix` fusion (`LLAMA_HC_GATEMIX_BF16`, default on) admits only
-the exact `IQ4_NL`/`Q8_0` INT8-WMMA weight path (`wtype <= 1`) with BF16 `pre`/`xn`/`dst`; BF16 hc-gate weights
-(`wtype 2`) deliberately decline and keep their existing cuBLAS/`DSV4_HC_PRE` fallback.  The 600-token Qwen4
-Q4_K_M BF16 census reads `hc_gate_mix: ... calls=40 (bf16_stream=40, i8_exact=40) wtype=(iq4_nl=0, q8_0=40,
-bf16=0)`, leaving the 39-40 `hc_ffn_up` BF16-weight gates on the fallback.  A BF16-WMMA gate kernel was
-considered and deliberately not added because it does not reproduce the unfused BF16 chain bit-for-bit; BF16
-hc-gate weights also remain opt-in `LLAMA_HC_GATEMIX=2` by policy (`ENVIRONMENT.md` §10.9).
-
-**Next action.**  Only if a chain-exact BF16-weight `hc_gate_mix` design is found: implement it behind the
-existing `LLAMA_HC_GATEMIX=2` opt-in, prove chain-exactness (BF16 greedy hashes identical to the unfused chain,
-census `bf16_stream`/`wtype=bf16` non-vacuous), and add its numeric-register row.  Otherwise this remains a
-documented design limitation, not a regression.
-
-**Re-entry.**  A chain-exact BF16-WMMA gate arithmetic proposal or a measured prefill win that justifies one.
-Record: `archive/work/bf16-activation-perf/MEASUREMENTS.md` §17, `WORKLOG.md` 261228.029/031.
-
 
 ### 511. Q4KW Path B prefill gap versus the old repacked layout (~3-4 %)
 
@@ -494,3 +474,24 @@ indexer scorer and the derived indexer pool serve the quantized key types whose 
 score chain because their 256-element superblock does not divide 128, so a row is not a whole number of blocks
 and the loader cannot serve them.  Re-entry: an indexer key layout whose block size divides `idx_dim`, or a
 loader that can handle a partial superblock; then the same fused-vs-chain text/KLD arm on that key type.
+
+### #509 — BF16-weight (`wtype 2`) HC gates stay on cuBLAS/`DSV4_HC_PRE` rather than the fused `hc_gate_mix` path
+
+**Accepted limitation (design gap by construction, closed 2026-12-31; `WORKLOG.md` 261231.013).**  The r685
+BF16-stream `hc_gate_mix` fusion (`LLAMA_HC_GATEMIX_BF16`, default on) admits only the exact `IQ4_NL`/`Q8_0`
+INT8-WMMA weight path (`wtype <= 1`) with BF16 `pre`/`xn`/`dst`; BF16 hc-gate weights (`wtype 2`) stay on the
+unfused cuBLAS GEMM + `DSV4_HC_PRE` fallback.  The 600-token Qwen4 Q4_K_M BF16 census reads `hc_gate_mix: ...
+calls=40 (bf16_stream=40, i8_exact=40) wtype=(iq4_nl=0, q8_0=40, bf16=0)`, leaving the 39-40 `hc_ffn_up`
+BF16-weight gates on the fallback.  A BF16-WMMA gate kernel is not chain-exact: a temporary admission of
+`hc_gate_mix_kernel<4,2,true>` behind `LLAMA_HC_GATEMIX=2` matched the known 600-token greedy anchor
+`54c4744ca136` but measured **0.017727 mean KLD / 94.510 % same-top-p** against the unfused BF16 default on the
+Qwen4 Q4_K_M `gate-prefill-logits.sh` point (`--extra "--act-type bf16" --ctx 512 --chunks 4`, base PPL
+5.4802), and **0.021550 / 95.000 %** against the pinned `ROCBLAS_USE_HIPBLASLT=0` default (base PPL 5.5222).
+The r568 exact-order BF16 dense kernel's arithmetic is itself a different family from the shipping hipBLASLt
+BF16 GEMM (**0.023316 / 93.824 %**), so no chain-exact fused arithmetic is available against the library
+kernel; the fused path was not added.  BF16 hc-gate weights also remain opt-in `LLAMA_HC_GATEMIX=2` by policy
+(`ENVIRONMENT.md` §10.9, `DIAGNOSTIC.md` §10.10), and the F32-stream BF16-weight path stays the documented
+numeric arm.  **Re-entry:** a chain-exact BF16-WMMA gate arithmetic proposal (or a measured prefill win that
+justifies a maintainer-approved family switch with its numeric-register row).  Record:
+`archive/work/bf16-activation-perf/MEASUREMENTS.md` §17, `INVARIANTS.md` r685/r711, `WORKLOG.md`
+261228.029/031 + 261231.013.
