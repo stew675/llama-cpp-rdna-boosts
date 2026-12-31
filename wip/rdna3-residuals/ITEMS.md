@@ -10,7 +10,7 @@ oracle and result in this directory as the work proceeds; at close, archive the 
 | `R1` | gfx1151 dense-Q4_K hipBLASLt route: shape-scoped predicate | I7 | tuning / decision |
 | `R2` | MoE reach + co-launch residuals (NemoChonk graph order, gfx1100 MTP draft, gfx1151 packing, concat/HC gaps) | I4/I6/I9 | reach / tuning |
 | `R3` | Q4KW gfx11 breadth + `MMQ_FEW` gfx1151 loader gap | I8 | port / tuning |
-| `R4` | routed `IQ1_M` coverage + gfx1151 routed Q4_K big-tile tuning | I3 | port / tuning — **`R4a` CLOSED 2026-12-30 (not ported, `results/r4a-iq1m-reach.md`); `R4b` open** |
+| `R4` | routed `IQ1_M` coverage + gfx1151 routed Q4_K big-tile tuning | I3 | port / tuning — **`R4a` CLOSED 2026-12-30 (not ported, `results/r4a-iq1m-reach.md`); `R4b` candidate validated 2026-12-30 (not folded, `results/r4b-routed-q4k-gfx1151-tuning.md`)** |
 | `R5` | GDN BF16 activation / gfx11 hi-lo chunked kernel (opt-in path) | I7 | port / parked |
 | `R6` | gate/instrument calibration: `gate-hc-fusions.sh`, `gate-ple-conv.sh` | I9/I4 | tooling — **CLOSED 2026-12-30 (r707)**: see `results/r6-gate-calibration.md` |
 | `R7` | verification gaps: 2-device gfx1100 d64K QSA3, scripted baseline/census harness, fresh halo baselines | I0/I1/I9 | verification / tooling |
@@ -86,7 +86,7 @@ A lossy opt-in stays opt-in and priced; a new default-on would need the numeric 
 * **R4a — `IQ1_M` routed-expert coverage on gfx11. — CLOSED 2026-12-30 (`results/r4a-iq1m-reach.md`): measured reach = 2 tensors, `blk.1.ffn_{gate,up}_exps` of Qwen4 GSQ-RCO-IQ3_S/XXS only (1/40 GLU pairs, 2/120 executed routed tensors), 0 in every other pack; stock MMQ/MMVQ serves it (`MUL_MAT_ID type_a=iq1_m` 8/8 on all three arches), no exact/RDNA4 kernel exists; value ceiling ~0.1 % vs the exact path's +2.7..4.8 %; decision: not ported, stays on stock MMQ/MMVQ on both arches.**  Not covered by the gfx11 exact routed INT8-WMMA harness
   (RDNA4 does not cover it either); Qwen4 GSQ's file header lists `IQ1_M` routed types though pp512 census
   showed 0 on the measured shape.  First measure actual reach on the packs (census + load) before porting.
-* **R4b — gfx1151 routed Q4_K big-tile tuning.**  gfx1151 routed Q4_K pp4096 was neutral/-1 % vs stock
+* **R4b — gfx1151 routed Q4_K big-tile tuning. — CANDIDATE VALIDATED 2026-12-30 (not folded, `results/r4b-routed-q4k-gfx1151-tuning.md`, patch `patches/2026-12-30-r4b-kquant-routed-gfx1151-tmin.diff`): clock-stabilised halo A/B shows the loss is the T<=512 small-tile band (-0.3..-1.1 %), not the big tile (T=2048 +1.3 %); candidate declines the k-quant routed exact path on RDNA3_5 for T<1024 -> ub512 neutral, ub2048 +1.1..1.2 % retained, op matrix/text/KLD exact, gfx1100 unchanged.  Fold is a maintainer decision.**  gfx1151 routed Q4_K pp4096 was neutral/-1 % vs stock
   routed-compact MMQ (pp512 +0.9..+2.8 %); tune the tile/occupancy on gfx1151 without regressing gfx1100.
 
 **Oracle / done.**  `test-backend-ops -o MUL_MAT_ID` per routed type (`GGML_CUDA_MMB_MIN_T=1`) and

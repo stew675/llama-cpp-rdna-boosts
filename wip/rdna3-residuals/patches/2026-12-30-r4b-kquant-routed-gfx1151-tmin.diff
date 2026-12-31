@@ -1,0 +1,17 @@
+diff --git a/ggml/src/ggml-cuda/mmb.cu b/ggml/src/ggml-cuda/mmb.cu
+index a139e9d83..734c8a528 100644
+--- a/ggml/src/ggml-cuda/mmb.cu
++++ b/ggml/src/ggml-cuda/mmb.cu
+@@ -9438,6 +9438,12 @@ bool ggml_cuda_mmb_supported_mmid(const ggml_tensor * src0, const ggml_tensor *
+     if (ids->nb[0] != sizeof(int32_t) || ids->ne[2] != 1 || ids->ne[3] != 1) return false;
+     const int64_t t_min = nmx_rdna4 ? 64 : mmb_min_t();
+     if (T < t_min || n_used > 64 || (T * n_used) >> 16 >= 1024) return false;   // tile index must fit in 16 bits per expert
++    // RDNA3_5 (gfx1151): the routed k-quant exact INT8-WMMA path's small-tile band (T=512, per-expert rows
++    // < 64 so every expert takes the BM=64/BN=32 tile) reads 0.3-1.1 % behind stock routed-compact MMQ,
++    // while T >= 1024 reads +0.4..+1.3 % ahead (clock-stabilised interleaved A/B, campaign R4b).  Keep the
++    // stock MMQ route for the k-quants below T=1024 on RDNA3_5 only; gfx1100 keeps its T>=512 win.
++    if (GGML_CUDA_CC_IS_RDNA3_5(cc) && T < 1024 &&
++        (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K)) return false;
+     return true;
+ }
+ 
