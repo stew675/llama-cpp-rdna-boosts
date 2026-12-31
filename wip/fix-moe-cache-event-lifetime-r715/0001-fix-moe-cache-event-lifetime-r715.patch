@@ -1,0 +1,3793 @@
+diff --git a/ggml/src/ggml-cuda/common-context.cuh b/ggml/src/ggml-cuda/common-context.cuh
+index f7bd6c32d..089ce3e27 100644
+--- a/ggml/src/ggml-cuda/common-context.cuh
++++ b/ggml/src/ggml-cuda/common-context.cuh
+@@ -461,4 +461,8 @@ struct ggml_backend_cuda_context {
+     std::string name;
+     cudaEvent_t copy_event = nullptr;
++    // Per-context staging order guard: the event must not outlive this context's streams.
++    cudaEvent_t moe_stage_order_ev = nullptr;
++    uint64_t    moe_stage_order_seq = 0;
++    bool        moe_stage_order_valid = false;
+ 
+     // Host-pinned ring for the strided splice H2D (see `ggml_backend_cuda_set_tensor_2d_async`,
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu b/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu
+index 6b3f3ad2c..6f7e1b8a4 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu
+@@ -80,14 +80,15 @@ static bool ggml_backend_cuda_stage_from_cache(ggml_backend_cuda_context * cuda_
+         return false;
+     }
+-    static cudaEvent_t order_ev[GGML_CUDA_MAX_DEVICES] = {};
++    cudaEvent_t & order_ev = cuda_ctx->moe_stage_order_ev;
+     const int dev = cuda_ctx->device;
+-    if (order_ev[dev] == nullptr && cudaEventCreateWithFlags(&order_ev[dev], cudaEventDisableTiming) != cudaSuccess) {
++    if (order_ev == nullptr && cudaEventCreateWithFlags(&order_ev, cudaEventDisableTiming) != cudaSuccess) {
+         (void) cudaGetLastError();
+-        order_ev[dev] = nullptr;
++        order_ev = nullptr;
+         return false;
+     }
+     cudaStream_t s = cuda_ctx->copy_stream();
+     if (!moe_cache_stage_table(dev, src, offset, width, stride_src, n_copies, dst,
+-                               cuda_ctx->stream(), s, order_ev[dev])) {
++                               cuda_ctx->stream(), s, order_ev,
++                               &cuda_ctx->moe_stage_order_seq, &cuda_ctx->moe_stage_order_valid)) {
+         return false;
+     }
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 71fc7063d..a4bce0bbe 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2357,4 +2357,9 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+     }
+     splice_pin_ring.clear();
++    if (moe_stage_order_ev != nullptr) {
++        (void) cudaEventSynchronize(moe_stage_order_ev);
++        CUDA_CHECK(cudaEventDestroy(moe_stage_order_ev));
++        moe_stage_order_ev = nullptr;
++    }
+     // a lazy done event still pending on one of these streams is recorded before the stream goes away
+     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
+@@ -2362,4 +2367,5 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+             if (streams[i][j] != nullptr) {
+                 ggml_cuda_async_input_flush_done(i, streams[i][j]);
++                moe_cache_stream_destroyed(i, (void *) streams[i][j]);
+             }
+         }
+diff --git a/ggml/src/ggml-cuda/moe-event-lifetime.h b/ggml/src/ggml-cuda/moe-event-lifetime.h
+new file mode 100644
+index 000000000..6bd6535b0
+--- /dev/null
++++ b/ggml/src/ggml-cuda/moe-event-lifetime.h
+@@ -0,0 +1,70 @@
++#pragma once
++
++// Long-lived MoE cache events can outlive the backend context and streams that recorded them.
++// An event handle can retain a runtime-internal reference to its recording stream even after the
++// event completed, so it must be synchronized and destroyed before that stream is destroyed.
++// Track the last recording stream and retire the event when that stream goes away.
++
++template <typename Event, typename Ops>
++struct moe_stream_event {
++    Event        ev            = nullptr;
++    const void * record_stream = nullptr;
++    bool         recorded      = false;
++
++    bool ensure() {
++        if (ev != nullptr) {
++            return true;
++        }
++        ev = Ops::create();
++        record_stream = nullptr;
++        recorded = false;
++        return ev != nullptr;
++    }
++
++    bool record(void * stream) {
++        if (ev == nullptr || !Ops::record(ev, stream)) {
++            return false;
++        }
++        record_stream = stream;
++        recorded = true;
++        return true;
++    }
++
++    bool query() const {
++        return ev != nullptr && Ops::query(ev);
++    }
++
++    bool owns(const void * stream) const {
++        return ev != nullptr && recorded && stream != nullptr && record_stream == stream;
++    }
++
++    // A stream is about to be destroyed: finish the event work, then drop the handle.
++    bool retire(const void * stream) {
++        if (!owns(stream)) {
++            return false;
++        }
++        if (recorded) {
++            Ops::sync(ev);
++        }
++        Ops::destroy(ev);
++        ev = nullptr;
++        record_stream = nullptr;
++        recorded = false;
++        return true;
++    }
++
++    // Synchronous teardown for table or pool free sites that own the event outright.
++    bool destroy_now() {
++        if (ev == nullptr) {
++            return false;
++        }
++        if (recorded) {
++            Ops::sync(ev);
++        }
++        Ops::destroy(ev);
++        ev = nullptr;
++        record_stream = nullptr;
++        recorded = false;
++        return true;
++    }
++};
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
+index f80ecd171..d49524347 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.cu
++++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
+@@ -3,4 +3,5 @@
+ 
+ #include "moe-expert-cache.h"
++#include "moe-event-lifetime.h"
+ #include "moe-cpu-pool.h"
+ #include "moe-expert-cache-plan.h"
+@@ -69,4 +70,31 @@
+ #include <vector>
+ 
++struct moe_cuda_event_ops {
++    static cudaEvent_t create() {
++        cudaEvent_t ev = nullptr;
++        if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
++            (void) cudaGetLastError();
++            return nullptr;
++        }
++        return ev;
++    }
++    static void destroy(cudaEvent_t ev) {
++        if (ev != nullptr) {
++            (void) cudaEventDestroy(ev);
++        }
++    }
++    static bool record(cudaEvent_t ev, void * stream) {
++        return cudaEventRecord(ev, (cudaStream_t) stream) == cudaSuccess;
++    }
++    static bool query(cudaEvent_t ev) {
++        return cudaEventQuery(ev) == cudaSuccess;
++    }
++    static void sync(cudaEvent_t ev) {
++        (void) cudaEventSynchronize(ev);
++    }
++};
++
++using moe_cuda_event_t = moe_stream_event<cudaEvent_t, moe_cuda_event_ops>;
++
+ // int64_t min/max without `std::min`/`std::max` (issue #217).  With HIP on Windows (clang + the MSVC STL)
+ // clang's force-included `cuda_wrappers/algorithm` and the MSVC STL `<utility>` each define an inline
+@@ -184,11 +212,11 @@ static bool moe_cache_type_remap_servable(ggml_type type) {
+ // `ev` signals.
+ struct bounce_t {
+-    ggml_host_alloc_t alloc = nullptr;
+-    char *      host    = nullptr;
+-    cudaEvent_t ev      = nullptr;
+-    bool        busy    = false;
+-    bool        reading = false;   // host parallel decode read in flight (`ev` not yet recorded)
+-    uint64_t    seq     = 0;       // acquisition order (the bounded ring waits on the oldest entry)
+-    size_t      cap     = 0;       // shared per-device ring only: bytes at `host` (a per-table entry is `host_bytes`)
++    ggml_host_alloc_t alloc   = nullptr;
++    char *            host    = nullptr;
++    moe_cuda_event_t  ev;
++    bool              busy    = false;
++    bool              reading = false;   // host parallel decode read in flight (`ev` not yet recorded)
++    uint64_t          seq     = 0;       // acquisition order (the bounded ring waits on the oldest entry)
++    size_t            cap     = 0;       // shared per-device ring only: bytes at `host` (a per-table entry is `host_bytes`)
+ };
+ 
+@@ -366,6 +394,6 @@ struct table_t {
+     int32_t *   dr_lag_host = nullptr;
+     int32_t *   dr_lag_dev  = nullptr;
+-    cudaEvent_t dr_map_ev   = nullptr;
+-    cudaEvent_t dr_lag_ev   = nullptr;
++    moe_cuda_event_t dr_map_ev;
++    moe_cuda_event_t dr_lag_ev;
+     int64_t     dr_lag_n    = 0;
+     int64_t     dr_lag_nused = 0;   // n_used of the lagged call (its decay_call_locked step)
+@@ -622,5 +650,5 @@ struct host_pool_t {
+     // `slot * GGML_CUDA_MAX_DEVICES + device`, nullptr = never used; created lazily on the recording
+     // device (a single event per slot + a cross-device record/sync fails with `invalid resource handle`).
+-    std::vector<cudaEvent_t>             slot_ev;
++    std::vector<moe_cuda_event_t>        slot_ev;
+     std::vector<int64_t>                 last;          // per expert, last use
+     int64_t     clock       = 0;
+@@ -655,7 +683,17 @@ struct host_pool_t {
+     std::vector<uint32_t>       slot_retire_mask;
+     std::vector<uint64_t>       slot_retire_call;
+-    cudaEvent_t cold_stream_ev[GGML_CUDA_MAX_DEVICES]    = {};
+-    void *      cold_stream[GGML_CUDA_MAX_DEVICES]       = {};
+-    bool        cold_stream_dirty[GGML_CUDA_MAX_DEVICES] = {};
++    static constexpr int MOE_COLD_DIRTY_MAX_STREAMS = 8;
++    struct cold_stream_fence_t {
++        void *           stream = nullptr;
++        moe_cuda_event_t ev[2];
++        int              next = 0;
++    };
++    cold_stream_fence_t cold_fences[GGML_CUDA_MAX_DEVICES][MOE_COLD_DIRTY_MAX_STREAMS];
++    int                 cold_fence_count[GGML_CUDA_MAX_DEVICES]                                    = {};
++    bool                cold_stream_dirty[GGML_CUDA_MAX_DEVICES]                                   = {};
++    void *              cold_stream_dirty_streams[GGML_CUDA_MAX_DEVICES][MOE_COLD_DIRTY_MAX_STREAMS] = {};
++    int                 cold_stream_dirty_count[GGML_CUDA_MAX_DEVICES]                             = {};
++    bool                cold_stream_dirty_overflow[GGML_CUDA_MAX_DEVICES]                          = {};
++    std::vector<uint32_t> slot_need_cold_drain;
+     bool        failed               = false;
+     // r215: nonzero = the backing is an `mmap`+`MADV_HUGEPAGE` region pinned with `cudaHostRegister`
+@@ -1359,9 +1397,10 @@ int64_t                             g_gather_fills    = 0;
+ // graph later (no synchronize; a one-graph-stale sample is exactly right for a monotone decision input).
+ int64_t                             g_gather_read_bytes = 0;   // the last COMPLETE snapshot (host, monotone)
+-int64_t                             g_gather_read_host  = 0;   // the host-side part (neither tier: a bounce copy)
++std::atomic<int64_t>                g_gather_read_host{0};    // the host-side part (neither tier: a bounce copy)
+ static int64_t *                    g_gather_read_dev[GGML_CUDA_MAX_DEVICES]  = {};   // device counter
+ static int64_t *                    g_gather_read_pin[GGML_CUDA_MAX_DEVICES]  = {};   // pinned mirror
+ static ggml_host_alloc_t            g_gather_read_pin_alloc[GGML_CUDA_MAX_DEVICES] = {};
+-static void *                       g_gather_read_ev [GGML_CUDA_MAX_DEVICES]  = {};   // after the mirror's copy
++static moe_cuda_event_t             g_gather_read_ev[GGML_CUDA_MAX_DEVICES];          // after the mirror's copy
++static std::mutex                   g_gather_read_mutex;
+ int64_t                             g_stage_arena_bytes = 0;
+ int64_t                             g_stage_host_bytes  = 0;
+@@ -1787,7 +1826,7 @@ static std::atomic<int64_t>         g_sink_split_pending_partials{0};
+ 
+ struct sink_post_ev_slot_t {
+-    uint64_t    epoch = 0;
+-    cudaEvent_t ev    = nullptr;
+-    bool        valid = false;
++    uint64_t         epoch = 0;
++    moe_cuda_event_t ev;
++    bool             valid = false;
+ };
+ struct sink_dev_stream_state_t {
+@@ -1800,5 +1839,7 @@ struct sink_dev_split_state_t {
+     int                     stream_overflow = 0;
+     bool                    dirty           = false;
++    bool                    had_stream_sync = false;
+     uint64_t                epoch           = 0;
++    uint64_t                completed_epoch = 0;
+     int                     n_streams       = 0;
+     sink_dev_stream_state_t streams[MOE_SINK_MAX_DEV_STREAMS] = {};
+@@ -1904,15 +1945,17 @@ static void devremap_free_locked(table_t & t) {
+     }
+     device_guard dg(t.dr_device);
++    (void) t.dr_map_ev.destroy_now();
++    (void) t.dr_lag_ev.destroy_now();
+     if (t.dr_map_dev  != nullptr) { (void) cudaFree(t.dr_map_dev); }
+     if (t.dr_map_alloc != nullptr) { ggml_host_alloc_free(t.dr_map_alloc); t.dr_map_alloc = nullptr; }
+     if (t.dr_lag_alloc != nullptr) { ggml_host_alloc_free(t.dr_lag_alloc); t.dr_lag_alloc = nullptr; }
+-    if (t.dr_map_ev   != nullptr) { (void) cudaEventDestroy(t.dr_map_ev); }
+-    if (t.dr_lag_ev   != nullptr) { (void) cudaEventDestroy(t.dr_lag_ev); }
+     (void) cudaGetLastError();
+     t.dr_map_dev = t.dr_lag_dev = t.dr_map_host = t.dr_lag_host = nullptr;
+-    t.dr_map_ev = t.dr_lag_ev = nullptr;
+     ggml_cuda_graph_mem_freed(t.dr_device);   // the map / lag buffers are kernel arguments of captured graphs
+     t.dr_cap = 0; t.dr_device = -1; t.dr_lag_n = 0; t.dr_lag_nused = 0; t.dr_map_ok = false;
+     t.dr_pool_ptr = nullptr; t.dr_pool_gen = 0;
++    t.dr_last_ids = nullptr;
++    t.dr_last_stream = nullptr;
++    t.last_compute_stream = nullptr;
+ }
+ 
+@@ -3029,25 +3072,26 @@ static int pool_fill_batch_locked(host_pool_t & p, const int32_t * want, int n);
+ static void   pool_prepopulate_locked(host_pool_t & p, const table_t & t);
+ 
+-// The (slot, device) in-flight event, created lazily on `device` (the device whose stream will record
+-// it).  Returns nullptr when the index is invalid or the event cannot be created (the caller then just
+-// skips the drain marker; the slot is conservatively left reusable only after a full sync).
+-static cudaEvent_t pool_slot_event(host_pool_t & p, int slot, int device) {
++// Record (or re-create after a stream-destroy retirement) the (slot, device) in-flight event on
++// `stream` under `device_guard`.  When `sync_on_fail` is true, creation/recording failure falls back
++// to `cudaStreamSynchronize(stream)` so the slot cannot be overwritten while a copy is still reading it.
++static bool pool_slot_record_locked(host_pool_t & p, int slot, int device, void * stream,
++                                    bool sync_on_fail = true) {
+     if (slot < 0 || slot >= p.slots || device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+-        return nullptr;
++        return false;
+     }
+     const size_t idx = (size_t) slot * GGML_CUDA_MAX_DEVICES + (size_t) device;
+     if (idx >= p.slot_ev.size()) {
+-        return nullptr;
++        return false;
+     }
+-    if (p.slot_ev[idx] == nullptr) {
+-        device_guard dg(device);
+-        cudaEvent_t ev = nullptr;
+-        if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
+-            (void) cudaGetLastError();
+-            return nullptr;
+-        }
+-        p.slot_ev[idx] = ev;
++    device_guard dg(device);
++    if (p.slot_ev[idx].ensure() && p.slot_ev[idx].record(stream)) {
++        return true;
+     }
+-    return p.slot_ev[idx];
++    (void) cudaGetLastError();
++    if (sync_on_fail) {
++        (void) cudaStreamSynchronize((cudaStream_t) stream);
++        (void) cudaGetLastError();
++    }
++    return false;
+ }
+ 
+@@ -4964,5 +5008,6 @@ static host_pool_t * table_pool_locked(table_t & t) {
+             p.slot_demoted.assign((size_t) slots, 0);
+             p.last.assign((size_t) t.n_experts, 0);
+-            p.slot_ev.assign((size_t) slots * GGML_CUDA_MAX_DEVICES, nullptr);   // lazily created per device
++            p.slot_ev.assign((size_t) slots * GGML_CUDA_MAX_DEVICES, moe_cuda_event_t{});   // lazily created per device
++            p.slot_need_cold_drain.assign((size_t) slots, 0u);
+             if (!p.demote_ok && g_pool_sink && g_pool_sink_split) {
+                 for (const table_t & tt : g_tables) {
+@@ -5073,4 +5118,6 @@ static void pool_slot_cpu_publish_fence(host_pool_t & p, int s, int32_t expert)
+ }
+ 
++static bool pool_cold_streams_drained_locked(const host_pool_t & p, uint32_t dev_mask);
++
+ // Non-blocking drain check across all devices for one host-pool slot.  Every caller that frees or
+ // overwrites a live/retiring pool slot must observe all recorded per-device `slot_ev` events drained
+@@ -5085,11 +5132,11 @@ static bool pool_slot_drained_locked(const host_pool_t & p, int s) {
+     for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
+         const size_t idx = (size_t) s * GGML_CUDA_MAX_DEVICES + (size_t) d;
+-        if (idx >= p.slot_ev.size() || p.slot_ev[idx] == nullptr) {
++        if (idx >= p.slot_ev.size() || p.slot_ev[idx].ev == nullptr || !p.slot_ev[idx].recorded) {
+             continue;
+         }
+ #if defined(GGML_USE_HIP)
+-        const bool ready = hipEventQuery((hipEvent_t) p.slot_ev[idx]) != hipErrorNotReady;
++        const bool ready = hipEventQuery((hipEvent_t) p.slot_ev[idx].ev) != hipErrorNotReady;
+ #else
+-        const bool ready = cudaEventQuery(p.slot_ev[idx]) != cudaErrorNotReady;
++        const bool ready = cudaEventQuery(p.slot_ev[idx].ev) != cudaErrorNotReady;
+ #endif
+         (void) cudaGetLastError();
+@@ -5098,4 +5145,9 @@ static bool pool_slot_drained_locked(const host_pool_t & p, int s) {
+         }
+     }
++    if (s >= 0 && (size_t) s < p.slot_need_cold_drain.size() && p.slot_need_cold_drain[(size_t) s] != 0u) {
++        if (!pool_cold_streams_drained_locked(p, p.slot_need_cold_drain[(size_t) s])) {
++            return false;
++        }
++    }
+     return true;
+ }
+@@ -5154,4 +5206,7 @@ static void pool_reap_locked(host_pool_t & p) {
+         p.slot_expert[(size_t) s] = -1;
+         p.slot_state[(size_t) s]  = 0;
++        if ((size_t) s < p.slot_need_cold_drain.size()) {
++            p.slot_need_cold_drain[(size_t) s] = 0u;
++        }
+         p.gen++;
+     }
+@@ -5322,4 +5377,68 @@ static char * pool_peek_locked(host_pool_t & p, int expert, int * out_slot) {
+ }
+ 
++static void pool_clear_all_cold_dirty_locked(host_pool_t & p, int dev) {
++    if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES) { return; }
++    for (int i = 0; i < host_pool_t::MOE_COLD_DIRTY_MAX_STREAMS; i++) {
++        p.cold_stream_dirty_streams[dev][i] = nullptr;
++    }
++    p.cold_stream_dirty_count[dev]    = 0;
++    p.cold_stream_dirty_overflow[dev] = false;
++    p.cold_stream_dirty[dev]          = false;
++}
++
++static void pool_mark_cold_dirty_locked(host_pool_t & p, int dev, void * stream) {
++    if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES) { return; }
++    if (stream == nullptr) {
++        p.cold_stream_dirty_overflow[dev] = true;
++    } else {
++        bool found = false;
++        const int n = p.cold_stream_dirty_count[dev];
++        for (int i = 0; i < n; i++) {
++            if (p.cold_stream_dirty_streams[dev][i] == stream) {
++                found = true;
++                break;
++            }
++        }
++        if (!found) {
++            if (n < host_pool_t::MOE_COLD_DIRTY_MAX_STREAMS) {
++                p.cold_stream_dirty_streams[dev][n] = stream;
++                p.cold_stream_dirty_count[dev]      = n + 1;
++            } else {
++                p.cold_stream_dirty_overflow[dev] = true;
++            }
++        }
++    }
++    p.cold_stream_dirty[dev] = true;
++}
++
++static bool pool_has_cold_dirty_stream_locked(const host_pool_t & p, int dev, void * stream) {
++    if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES || stream == nullptr) { return false; }
++    const int n = p.cold_stream_dirty_count[dev];
++    for (int i = 0; i < n; i++) {
++        if (p.cold_stream_dirty_streams[dev][i] == stream) {
++            return true;
++        }
++    }
++    return false;
++}
++
++static void pool_clear_cold_dirty_stream_locked(host_pool_t & p, int dev, void * stream) {
++    if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES || stream == nullptr) { return; }
++    int n = p.cold_stream_dirty_count[dev];
++    for (int i = 0; i < n; ) {
++        if (p.cold_stream_dirty_streams[dev][i] == stream) {
++            for (int m = i + 1; m < n; m++) {
++                p.cold_stream_dirty_streams[dev][m - 1] = p.cold_stream_dirty_streams[dev][m];
++            }
++            --n;
++            p.cold_stream_dirty_streams[dev][n] = nullptr;
++        } else {
++            ++i;
++        }
++    }
++    p.cold_stream_dirty_count[dev] = n;
++    p.cold_stream_dirty[dev] = (n > 0 || p.cold_stream_dirty_overflow[dev]);
++}
++
+ // r143: drop a host pool's pinned storage.  Called only when the model that owned its master is going
+ // away, i.e. with no graph in flight (the caller synchronizes first): every slot is dead, the per-slot
+@@ -5335,21 +5454,26 @@ static void pool_free_locked(host_pool_t & p) {
+     }
+     for (size_t idx = 0; idx < p.slot_ev.size(); idx++) {
+-        cudaEvent_t ev = p.slot_ev[idx];
+-        if (ev != nullptr) {
++        if (p.slot_ev[idx].ev != nullptr) {
+             device_guard dg((int) (idx % GGML_CUDA_MAX_DEVICES));
+-            (void) cudaEventDestroy(ev);
++            (void) p.slot_ev[idx].destroy_now();
+         }
+     }
+     for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
+-        if (p.cold_stream_ev[d] != nullptr) {
+-            device_guard dg(d);
+-            (void) cudaEventDestroy(p.cold_stream_ev[d]);
+-            p.cold_stream_ev[d] = nullptr;
++        for (int i = 0; i < host_pool_t::MOE_COLD_DIRTY_MAX_STREAMS; i++) {
++            auto & cf = p.cold_fences[d][i];
++            if (cf.ev[0].ev != nullptr || cf.ev[1].ev != nullptr) {
++                device_guard dg(d);
++                (void) cf.ev[0].destroy_now();
++                (void) cf.ev[1].destroy_now();
++            }
++            cf.stream = nullptr;
++            cf.next   = 0;
+         }
+-        p.cold_stream[d]       = nullptr;
+-        p.cold_stream_dirty[d] = false;
++        p.cold_fence_count[d] = 0;
++        pool_clear_all_cold_dirty_locked(p, d);
+     }
+     pool_sink_free_locked(p);
+     p.slot_ev.clear();
++    p.slot_need_cold_drain.clear();
+     if (p.alloc != nullptr) {
+         // r215: an `mmap`+THP pool is released with unregister -> munlock -> munmap.  `cudaHostUnregister`
+@@ -5678,4 +5802,5 @@ static void sink_dev_register_stream_locked(int dev, void * stream) {
+         st.streams[st.n_streams].stream = stream;
+         st.streams[st.n_streams].dirty  = false;
++        st.had_stream_sync = false;
+         st.n_streams++;
+     } else {
+@@ -5692,8 +5817,5 @@ static void sink_dev_clear_state_locked(int dev, bool destroy_events) {
+             device_guard dg(dev);
+             for (int k = 0; k < MOE_SINK_POST_EV_RING; k++) {
+-                if (st.streams[s].ring[k].ev != nullptr) {
+-                    (void) cudaEventDestroy(st.streams[s].ring[k].ev);
+-                    st.streams[s].ring[k].ev = nullptr;
+-                }
++                (void) st.streams[s].ring[k].ev.destroy_now();
+                 st.streams[s].ring[k].valid = false;
+                 st.streams[s].ring[k].epoch = 0;
+@@ -5705,36 +5827,148 @@ static void sink_dev_clear_state_locked(int dev, bool destroy_events) {
+     st.stream_overflow = 0;
+     if (destroy_events) {
+-        st.n_streams  = 0;
+-        st.meta_depth = 0;
+-        st.epoch      = 0;
++        st.n_streams       = 0;
++        st.meta_depth      = 0;
++        st.epoch           = 0;
++        st.completed_epoch = 0;
++        st.had_stream_sync = false;
++    }
++}
++
++static bool moe_ev_is_drained_locked(const moe_cuda_event_t & e) {
++    if (e.ev == nullptr || !e.recorded) {
++        return true;
++    }
++#if defined(GGML_USE_HIP)
++    const bool ready = hipEventQuery((hipEvent_t) e.ev) == hipSuccess;
++#else
++    const bool ready = cudaEventQuery(e.ev) == cudaSuccess;
++#endif
++    (void) cudaGetLastError();
++    return ready;
++}
++
++static bool pool_has_cold_fence_ev_locked(const host_pool_t & p, int dev) {
++    if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES) { return false; }
++    const int n = p.cold_fence_count[dev];
++    for (int i = 0; i < n; i++) {
++        const auto & cf = p.cold_fences[dev][i];
++        if (cf.ev[0].ev != nullptr || cf.ev[1].ev != nullptr) {
++            return true;
++        }
+     }
++    return false;
+ }
+ 
+ static void pool_record_cold_stream_locked(host_pool_t & p, int dev, void * stream) {
+     if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES || stream == nullptr) {
+-        if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) { p.cold_stream_dirty[dev] = true; }
++        if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) { pool_mark_cold_dirty_locked(p, dev, stream); }
+         return;
+     }
+-    p.cold_stream[dev] = stream;
+     sink_dev_register_stream_locked(dev, stream);
+     // R2-P2-4: never treat a capture-mode skip as clean/drained.
+     if (moe_stream_is_capturing(stream)) {
+-        p.cold_stream_dirty[dev] = true;
++        pool_mark_cold_dirty_locked(p, dev, stream);
+         return;
+     }
+     device_guard dg(dev);
+-    if (p.cold_stream_ev[dev] == nullptr &&
+-        cudaEventCreateWithFlags(&p.cold_stream_ev[dev], cudaEventDisableTiming) != cudaSuccess) {
+-        (void) cudaGetLastError();
+-        p.cold_stream_ev[dev]    = nullptr;
+-        p.cold_stream_dirty[dev] = true;
++    int idx = -1;
++    const int n = p.cold_fence_count[dev];
++    for (int i = 0; i < n; i++) {
++        if (p.cold_fences[dev][i].stream == stream) {
++            idx = i;
++            break;
++        }
++    }
++    if (idx < 0) {
++        if (n < host_pool_t::MOE_COLD_DIRTY_MAX_STREAMS) {
++            idx = n;
++            p.cold_fence_count[dev] = n + 1;
++            p.cold_fences[dev][idx] = host_pool_t::cold_stream_fence_t{};
++            p.cold_fences[dev][idx].stream = stream;
++        } else {
++            int evict_idx = -1;
++            // First prefer a non-dirty slot whose events have already drained.
++            for (int i = 0; i < host_pool_t::MOE_COLD_DIRTY_MAX_STREAMS; i++) {
++                const auto & cf = p.cold_fences[dev][i];
++                if (!pool_has_cold_dirty_stream_locked(p, dev, cf.stream) &&
++                    moe_ev_is_drained_locked(cf.ev[0]) && moe_ev_is_drained_locked(cf.ev[1])) {
++                    evict_idx = i;
++                    break;
++                }
++            }
++            if (evict_idx < 0) {
++                // Next prefer the oldest non-dirty slot (wait out its in-flight events).
++                for (int i = 0; i < host_pool_t::MOE_COLD_DIRTY_MAX_STREAMS; i++) {
++                    if (!pool_has_cold_dirty_stream_locked(p, dev, p.cold_fences[dev][i].stream)) {
++                        evict_idx = i;
++                        break;
++                    }
++                }
++                if (evict_idx < 0) {
++                    // All 8 slots are dirty: sync slot 0's events, keeping its dirty mark latched.
++                    evict_idx = 0;
++                }
++                auto & fe = p.cold_fences[dev][evict_idx];
++                for (int k = 0; k < 2; k++) {
++                    if (fe.ev[k].ev != nullptr && fe.ev[k].recorded) {
++#if defined(GGML_USE_HIP)
++                        const bool sync_ok = hipEventSynchronize((hipEvent_t) fe.ev[k].ev) == hipSuccess;
++#else
++                        const bool sync_ok = cudaEventSynchronize(fe.ev[k].ev) == cudaSuccess;
++#endif
++                        if (!sync_ok) {
++                            (void) cudaGetLastError();
++                            pool_mark_cold_dirty_locked(p, dev, stream);
++                            return;
++                        }
++                        fe.ev[k].recorded = false;
++                    }
++                }
++            }
++            auto & fe = p.cold_fences[dev][evict_idx];
++            (void) fe.ev[0].destroy_now();
++            (void) fe.ev[1].destroy_now();
++            for (int m = evict_idx + 1; m < host_pool_t::MOE_COLD_DIRTY_MAX_STREAMS; m++) {
++                p.cold_fences[dev][m - 1] = p.cold_fences[dev][m];
++            }
++            idx = host_pool_t::MOE_COLD_DIRTY_MAX_STREAMS - 1;
++            p.cold_fences[dev][idx] = host_pool_t::cold_stream_fence_t{};
++            p.cold_fences[dev][idx].stream = stream;
++        }
++    }
++    auto & f = p.cold_fences[dev][idx];
++    int slot_k = -1;
++    if (moe_ev_is_drained_locked(f.ev[0])) {
++        slot_k = 0;
++    } else if (moe_ev_is_drained_locked(f.ev[1])) {
++        slot_k = 1;
++    } else {
++        // Both events on this same stream are still in flight: synchronize the older one before
++        // re-recording so hipEventRecord is never called on a pending event.
++        const int oldest = (f.next & 1);
++#if defined(GGML_USE_HIP)
++        const bool sync_ok = hipEventSynchronize((hipEvent_t) f.ev[oldest].ev) == hipSuccess;
++#else
++        const bool sync_ok = cudaEventSynchronize(f.ev[oldest].ev) == cudaSuccess;
++#endif
++        if (!sync_ok) {
++            (void) cudaGetLastError();
++            pool_mark_cold_dirty_locked(p, dev, stream);
++            return;
++        }
++        f.ev[oldest].recorded = false;
++        slot_k = oldest;
++    }
++    if (!f.ev[slot_k].ensure()) {
++        pool_mark_cold_dirty_locked(p, dev, stream);
+         return;
+     }
+-    if (cudaEventRecord(p.cold_stream_ev[dev], (cudaStream_t) stream) != cudaSuccess) {
++    if (!f.ev[slot_k].record(stream)) {
+         (void) cudaGetLastError();
+-        p.cold_stream_dirty[dev] = true;
++        pool_mark_cold_dirty_locked(p, dev, stream);
+         return;
+     }
+-    p.cold_stream_dirty[dev] = false;
++    f.next = (slot_k + 1) & 1;
++    pool_clear_cold_dirty_stream_locked(p, dev, stream);
+ }
+ 
+@@ -5743,12 +5977,11 @@ static bool pool_cold_streams_drained_locked(const host_pool_t & p, uint32_t dev
+         if ((dev_mask & (1u << d)) == 0u) { continue; }
+         if (p.cold_stream_dirty[d]) { return false; }
+-        if (p.cold_stream_ev[d] == nullptr) { continue; }
+-#if defined(GGML_USE_HIP)
+-        const bool ready = hipEventQuery((hipEvent_t) p.cold_stream_ev[d]) == hipSuccess;
+-#else
+-        const bool ready = cudaEventQuery(p.cold_stream_ev[d]) == cudaSuccess;
+-#endif
+-        (void) cudaGetLastError();
+-        if (!ready) { return false; }
++        const int n = p.cold_fence_count[d];
++        for (int i = 0; i < n; i++) {
++            const auto & f = p.cold_fences[d][i];
++            if (!moe_ev_is_drained_locked(f.ev[0]) || !moe_ev_is_drained_locked(f.ev[1])) {
++                return false;
++            }
++        }
+     }
+     return true;
+@@ -5757,5 +5990,5 @@ static bool pool_cold_streams_drained_locked(const host_pool_t & p, uint32_t dev
+ static bool pool_sink_partial_post_compute_drained_locked(const host_pool_t & p,
+                                                           const host_pool_t::sink_partial_t & pe) {
+-    (void) p;
++    uint32_t eff_mask = pe.wait_epoch_mask;
+     uint64_t dev_epoch[GGML_CUDA_MAX_DEVICES]       = {};
+     bool     dev_dirty[GGML_CUDA_MAX_DEVICES]       = {};
+@@ -5766,6 +5999,11 @@ static bool pool_sink_partial_post_compute_drained_locked(const host_pool_t & p,
+ 
+     for (int d = 0; d < GGML_CUDA_MAX_DEVICES && d < 32; d++) {
+-        if ((pe.wait_epoch_mask & (1u << d)) == 0u) { continue; }
++        if ((eff_mask & (1u << d)) == 0u) { continue; }
+         const sink_dev_split_state_t & st = g_sink_dev_state[d];
++        if (st.n_streams == 0 && st.had_stream_sync && !st.dirty && !p.cold_stream_dirty[d] &&
++            st.stream_overflow == 0 && st.completed_epoch >= pe.evict_epoch[d]) {
++            eff_mask &= ~(1u << d);
++            continue;
++        }
+         dev_epoch[d]       = st.epoch;
+         dev_dirty[d]       = st.dirty || p.cold_stream_dirty[d];
+@@ -5777,9 +6015,9 @@ static bool pool_sink_partial_post_compute_drained_locked(const host_pool_t & p,
+                 const sink_post_ev_slot_t & slot = st.streams[s].ring[k];
+                 bool ready = false;
+-                if (slot.valid && slot.ev != nullptr) {
++                if (slot.valid && slot.ev.ev != nullptr && slot.ev.recorded) {
+ #if defined(GGML_USE_HIP)
+-                    ready = hipEventQuery((hipEvent_t) slot.ev) == hipSuccess;
++                    ready = hipEventQuery((hipEvent_t) slot.ev.ev) == hipSuccess;
+ #else
+-                    ready = cudaEventQuery(slot.ev) == cudaSuccess;
++                    ready = cudaEventQuery(slot.ev.ev) == cudaSuccess;
+ #endif
+                     (void) cudaGetLastError();
+@@ -5790,5 +6028,5 @@ static bool pool_sink_partial_post_compute_drained_locked(const host_pool_t & p,
+         ptrs[d] = st.n_streams > 0 ? metas[d] : nullptr;
+     }
+-    return moe_sink_post_compute_drained_plan(pe.wait_epoch_mask, GGML_CUDA_MAX_DEVICES,
++    return moe_sink_post_compute_drained_plan(eff_mask, GGML_CUDA_MAX_DEVICES,
+                                               pe.evict_epoch, dev_epoch, dev_dirty,
+                                               stream_overflow, n_streams, ptrs);
+@@ -5825,9 +6063,9 @@ static void sink_dev_note_split_compute_end_locked(int device, void * stream) {
+     for (int k = 0; k < MOE_SINK_POST_EV_RING; k++) {
+         bool ready = false;
+-        if (ss.ring[k].valid && ss.ring[k].ev != nullptr) {
++        if (ss.ring[k].valid && ss.ring[k].ev.ev != nullptr && ss.ring[k].ev.recorded) {
+ #if defined(GGML_USE_HIP)
+-            ready = hipEventQuery((hipEvent_t) ss.ring[k].ev) == hipSuccess;
++            ready = hipEventQuery((hipEvent_t) ss.ring[k].ev.ev) == hipSuccess;
+ #else
+-            ready = cudaEventQuery(ss.ring[k].ev) == cudaSuccess;
++            ready = cudaEventQuery(ss.ring[k].ev.ev) == cudaSuccess;
+ #endif
+             (void) cudaGetLastError();
+@@ -5841,13 +6079,10 @@ static void sink_dev_note_split_compute_end_locked(int device, void * stream) {
+     }
+     device_guard dg(device);
+-    if (ss.ring[kslot].ev == nullptr &&
+-        cudaEventCreateWithFlags(&ss.ring[kslot].ev, cudaEventDisableTiming) != cudaSuccess) {
+-        (void) cudaGetLastError();
+-        ss.ring[kslot].ev    = nullptr;
++    if (!ss.ring[kslot].ev.ensure()) {
+         ss.ring[kslot].valid = false;
+         ss.dirty             = true;
+         return;
+     }
+-    if (cudaEventRecord(ss.ring[kslot].ev, (cudaStream_t) stream) != cudaSuccess) {
++    if (!ss.ring[kslot].ev.record(stream)) {
+         (void) cudaGetLastError();
+         ss.ring[kslot].valid = false;
+@@ -5876,25 +6111,45 @@ static void pool_sink_on_compute_end_if_active(int device, void * stream) {
+ static bool pool_fence_cold_streams_on_slot_locked(host_pool_t & p, int s, int skip_dev) {
+     for (int d = 0; d < GGML_CUDA_MAX_DEVICES && d < 32; d++) {
+-        if (d != skip_dev && (p.sink_dev_mask & (1u << d)) != 0u &&
+-            p.cold_stream[d] != nullptr && moe_stream_is_capturing(p.cold_stream[d])) {
+-            return false;
++        if (d == skip_dev || (p.sink_dev_mask & (1u << d)) == 0u) { continue; }
++        const int n = p.cold_fence_count[d];
++        for (int i = 0; i < n; i++) {
++            void * st = p.cold_fences[d][i].stream;
++            if (st != nullptr && moe_stream_is_capturing(st)) {
++                return false;
++            }
+         }
+     }
+     for (int d = 0; d < GGML_CUDA_MAX_DEVICES && d < 32; d++) {
+-        if (d == skip_dev || (p.sink_dev_mask & (1u << d)) == 0u || p.cold_stream[d] == nullptr) { continue; }
+-        cudaEvent_t ev = pool_slot_event(p, s, d);
+-        if (ev == nullptr) { return false; }
+-        device_guard dg(d);
+-        if (cudaEventRecord(ev, (cudaStream_t) p.cold_stream[d]) != cudaSuccess) {
+-            (void) cudaGetLastError();
+-            p.cold_stream_dirty[d] = true;
+-            return false;
++        if (d == skip_dev || (p.sink_dev_mask & (1u << d)) == 0u) { continue; }
++        void * snap[host_pool_t::MOE_COLD_DIRTY_MAX_STREAMS] = {};
++        int n_snap = 0;
++        const int n = p.cold_fence_count[d];
++        for (int i = 0; i < n; i++) {
++            void * st = p.cold_fences[d][i].stream;
++            if (st != nullptr) {
++                snap[n_snap++] = st;
++            }
+         }
+-        if (p.cold_stream_ev[d] != nullptr) {
+-            if (cudaEventRecord(p.cold_stream_ev[d], (cudaStream_t) p.cold_stream[d]) != cudaSuccess) {
+-                (void) cudaGetLastError();
+-                p.cold_stream_dirty[d] = true;
+-            } else {
+-                p.cold_stream_dirty[d] = false;
++        if (n_snap == 0) { continue; }
++        const size_t ev_idx = (s >= 0) ? ((size_t) s * GGML_CUDA_MAX_DEVICES + (size_t) d) : p.slot_ev.size();
++        const bool ev_idx_ok = (s >= 0 && ev_idx < p.slot_ev.size());
++        if (n_snap == 1 && ev_idx_ok && moe_ev_is_drained_locked(p.slot_ev[ev_idx])) {
++            if (!pool_slot_record_locked(p, s, d, snap[0], /*sync_on_fail=*/false)) {
++                pool_mark_cold_dirty_locked(p, d, snap[0]);
++                if (s >= 0 && (size_t) s < p.slot_need_cold_drain.size()) {
++                    p.slot_need_cold_drain[(size_t) s] |= (1u << d);
++                }
++                return false;
++            }
++            pool_record_cold_stream_locked(p, d, snap[0]);
++        } else {
++            // Multiple peer streams (or slot_ev still pending): never re-record slot_ev[s, d];
++            // record each stream into its own double-buffered cold_fences[d] slot and require
++            // cold drain on slot `s` inside pool_slot_drained_locked().
++            for (int i = 0; i < n_snap; i++) {
++                pool_record_cold_stream_locked(p, d, snap[i]);
++            }
++            if (s >= 0 && (size_t) s < p.slot_need_cold_drain.size()) {
++                p.slot_need_cold_drain[(size_t) s] |= (1u << d);
+             }
+         }
+@@ -5912,13 +6167,6 @@ static void pool_cold_touch_and_fence_locked(table_t & t, int32_t expert, int ps
+     const int dev = t.device >= 0 ? t.device : 0;
+     if (!moe_stream_is_capturing(stream)) {
+-        cudaEvent_t ev = pool_slot_event(*p, ps, dev);
+-        if (ev == nullptr) {
+-            p->cold_stream_dirty[dev] = true;
+-            return;
+-        }
+-        device_guard dg(dev);
+-        if (cudaEventRecord(ev, (cudaStream_t) stream) != cudaSuccess) {
+-            (void) cudaGetLastError();
+-            p->cold_stream_dirty[dev] = true;
++        if (!pool_slot_record_locked(*p, ps, dev, stream, /*sync_on_fail=*/false)) {
++            pool_mark_cold_dirty_locked(*p, dev, stream);
+             return;
+         }
+@@ -5930,15 +6178,12 @@ static void pool_record_prs_events_locked(host_pool_t & p, const std::vector<int
+     if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES) { return; }
+     if (stream == nullptr || moe_stream_is_capturing(stream)) {
+-        p.cold_stream_dirty[dev] = true;
++        pool_mark_cold_dirty_locked(p, dev, stream);
+         return;
+     }
+-    device_guard dg(dev);
+     for (int32_t v : prs) {
+         const int ps = (v <= -2) ? (-v - 2) : -1;
+         if (ps >= 0 && ps < p.slots) {
+-            cudaEvent_t ev = pool_slot_event(p, ps, dev);
+-            if (ev == nullptr || cudaEventRecord(ev, (cudaStream_t) stream) != cudaSuccess) {
+-                (void) cudaGetLastError();
+-                p.cold_stream_dirty[dev] = true;
++            if (!pool_slot_record_locked(p, ps, dev, stream, /*sync_on_fail=*/false)) {
++                pool_mark_cold_dirty_locked(p, dev, stream);
+             }
+         }
+@@ -5959,4 +6204,7 @@ static void pool_sink_reap_partials_locked(host_pool_t & p) {
+             p.slot_expert[(size_t) s_free] = -1;
+             p.slot_state[(size_t) s_free]  = 0;
++            if ((size_t) s_free < p.slot_need_cold_drain.size()) {
++                p.slot_need_cold_drain[(size_t) s_free] = 0u;
++            }
+             pool_sink_clear_slot_meta(p, s_free);
+         }
+@@ -5993,5 +6241,5 @@ static void pool_sink_on_table_standdown_locked(const table_t & t, bool synced =
+     }
+     if (synced) {
+-        p.cold_stream_dirty[t.device] = false;
++        pool_clear_all_cold_dirty_locked(p, t.device);
+         sink_dev_clear_state_locked(t.device, /*destroy_events=*/false);
+     }
+@@ -6518,4 +6766,7 @@ static void pool_rerank_from_heat_locked(table_t & t) {
+         pool->slot_expert[(size_t) sl] = -1;
+         pool->slot_state[(size_t) sl]  = 0;
++        if ((size_t) sl < pool->slot_need_cold_drain.size()) {
++            pool->slot_need_cold_drain[(size_t) sl] = 0u;
++        }
+         pool->gen++;
+         if ((int) pool->slot_retire_mask.size() == pool->slots) {
+@@ -6654,4 +6905,18 @@ static bool table_bounce_shared(const table_t & t) {
+ 
+ // Does `t`'s shared ring already hold an entry it can use (the per-table ring's `!t.bounce.empty()`)?
++// Record (or re-create after a stream-destroy retirement) a bounce entry's drain event on `stream`.
++// If event creation or recording fails, synchronize synchronously so `e.host` cannot be overwritten
++// while the queued H2D is still reading it.  Caller holds `g_mutex`.
++static void bounce_record_locked(bounce_t & e, int device, void * stream) {
++    device_guard dg(device);
++    if (e.ev.ensure() && e.ev.record(stream)) {
++        e.busy = true;
++        return;
++    }
++    (void) cudaStreamSynchronize((cudaStream_t) stream);
++    (void) cudaGetLastError();
++    e.busy = false;
++}
++
+ static bool bounce_shared_can_serve_locked(const table_t & t) {
+     if (!table_bounce_shared(t)) {
+@@ -6746,15 +7011,16 @@ static int bounce_shared_grow_locked(table_t & t, int replace) {
+     bdesc.portable = true; bdesc.mapped = true; bdesc.tag = "moe-bounce-shared";
+     ggml_host_alloc_t balloc = ggml_host_alloc_new(&bdesc);
+-    void *      mem = balloc != nullptr ? ggml_host_alloc_host_ptr(balloc) : nullptr;
+-    cudaEvent_t ev  = replace >= 0 ? ring[(size_t) replace].ev : nullptr;
++    void *           mem = balloc != nullptr ? ggml_host_alloc_host_ptr(balloc) : nullptr;
++    moe_cuda_event_t ev  = replace >= 0 ? ring[(size_t) replace].ev : moe_cuda_event_t{};
+     const cudaError_t alloc_err = balloc != nullptr ? cudaSuccess : cudaErrorMemoryAllocation;
+-    if (alloc_err != cudaSuccess || mem == nullptr ||
+-        (ev == nullptr && cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess)) {
++    if (alloc_err != cudaSuccess || mem == nullptr || !ev.ensure()) {
+         (void) cudaGetLastError();
+         if (balloc != nullptr) {
+             ggml_host_alloc_free(balloc);
+         }
+-        if (replace < 0 && ev != nullptr) {
+-            (void) cudaEventDestroy(ev);
++        if (replace < 0) {
++            (void) ev.destroy_now();
++        } else {
++            ring[(size_t) replace].ev = ev;
+         }
+         g_pinned_off       = true;
+@@ -6802,24 +7068,28 @@ static int bounce_acquire_shared_locked(table_t & t) {
+         }
+         if (e.busy) {
++            if (e.ev.ev == nullptr || !e.ev.recorded) {
++                e.busy = false;
++            } else {
+ #if defined(GGML_USE_HIP)
+-            const hipError_t qe    = hipEventQuery((hipEvent_t) e.ev);
+-            const bool       ready = qe != hipErrorNotReady;
+-            if (ready && qe != hipSuccess) {
+-                static bool warned_q = false;
+-                if (!warned_q) {
+-                    warned_q = true;
+-                    fprintf(stderr, "%s: reusing a shared bounce entry whose drain event cannot be queried (device=%d "
+-                                    "entry=%d: %s); an in-flight H2D may tear this fill.  Report this with the run's "
+-                                    "start-up log (issue #294).\n", __func__, t.device, i, cudaGetErrorString(qe));
++                const hipError_t qe    = hipEventQuery((hipEvent_t) e.ev.ev);
++                const bool       ready = qe != hipErrorNotReady;
++                if (ready && qe != hipSuccess) {
++                    static bool warned_q = false;
++                    if (!warned_q) {
++                        warned_q = true;
++                        fprintf(stderr, "%s: reusing a shared bounce entry whose drain event cannot be queried (device=%d "
++                                        "entry=%d: %s); an in-flight H2D may tear this fill.  Report this with the run's "
++                                        "start-up log (issue #294).\n", __func__, t.device, i, cudaGetErrorString(qe));
++                    }
+                 }
+-            }
+ #else
+-            const bool ready = cudaEventQuery(e.ev) != cudaErrorNotReady;
++                const bool ready = cudaEventQuery(e.ev.ev) != cudaErrorNotReady;
+ #endif
+-            (void) cudaGetLastError();
+-            if (!ready) {
+-                continue;
++                (void) cudaGetLastError();
++                if (!ready) {
++                    continue;
++                }
++                e.busy = false;
+             }
+-            e.busy = false;
+         }
+         if (e.host != nullptr && e.cap >= need) {
+@@ -6866,6 +7136,6 @@ static int bounce_acquire_shared_locked(table_t & t) {
+     if (e.busy) {
+         const int64_t tw = ggml_time_us();
+-        if (e.ev != nullptr) {
+-            (void) cudaEventSynchronize(e.ev);
++        if (e.ev.ev != nullptr && e.ev.recorded) {
++            (void) cudaEventSynchronize(e.ev.ev);
+             (void) cudaGetLastError();
+         }
+@@ -6905,7 +7175,5 @@ static void bounce_shared_free_locked(int device) {
+     device_guard dg(device);
+     for (bounce_t & e : g_dev_bounce[device]) {
+-        if (e.ev != nullptr) {
+-            (void) cudaEventDestroy(e.ev);
+-        }
++        (void) e.ev.destroy_now();
+         if (e.alloc != nullptr) {
+             ggml_host_alloc_free(e.alloc);
+@@ -6939,6 +7207,6 @@ static int bounce_drain_oldest_locked(table_t & t) {
+         return -1;
+     }
+-    if (t.bounce[(size_t) best].ev != nullptr) {
+-        (void) cudaEventSynchronize(t.bounce[(size_t) best].ev);
++    if (t.bounce[(size_t) best].ev.ev != nullptr && t.bounce[(size_t) best].ev.recorded) {
++        (void) cudaEventSynchronize(t.bounce[(size_t) best].ev.ev);
+         (void) cudaGetLastError();
+     }
+@@ -6959,33 +7227,38 @@ static int bounce_acquire(table_t & t) {
+         }
+         if (t.bounce[(size_t) i].busy) {
+-            // issue #294: only `NotReady` means "still copying".  A query that FAILS (a handle from another
+-            // device's context, a sticky error from an earlier swallowed call) used to fall through as
+-            // "drained" and hand this entry back while its `cudaMemcpyAsync` may still be reading it, which
+-            // tears the next expert's bytes into an arena slot.  Say so once; a persistently unqueryable
+-            // entry is still reused (skipping it forever would grow the ring without bound), so this line is
+-            // the tripwire that says the ring is no longer load-bearing.
++            bounce_t & e = t.bounce[(size_t) i];
++            if (e.ev.ev == nullptr || !e.ev.recorded) {
++                e.busy = false;
++            } else {
++                // issue #294: only `NotReady` means "still copying".  A query that FAILS (a handle from another
++                // device's context, a sticky error from an earlier swallowed call) used to fall through as
++                // "drained" and hand this entry back while its `cudaMemcpyAsync` may still be reading it, which
++                // tears the next expert's bytes into an arena slot.  Say so once; a persistently unqueryable
++                // entry is still reused (skipping it forever would grow the ring without bound), so this line is
++                // the tripwire that says the ring is no longer load-bearing.
+ #if defined(GGML_USE_HIP)
+-            const hipError_t qe = hipEventQuery((hipEvent_t) t.bounce[(size_t) i].ev);
+-            const bool ready = qe != hipErrorNotReady;
+-            if (ready && qe != hipSuccess) {
+-                static bool warned_q = false;
+-                if (!warned_q) {
+-                    warned_q = true;
+-                    // fprintf, not GGML_LOG_WARN: llama-cli's default threshold is ERROR (see the
+-                    // `DEGENERATE TENSOR SPLIT` line), and this is the one line a reporter can act on.
+-                    fprintf(stderr, "%s: reusing a bounce entry whose drain event cannot be queried (layer=%d "
+-                                    "role=%s device=%d entry=%d: %s); an in-flight H2D may tear this fill.  "
+-                                    "Report this with the run's start-up log (issue #294).\n",
+-                            __func__, t.layer, t.role.c_str(), t.device, i, cudaGetErrorString(qe));
++                const hipError_t qe = hipEventQuery((hipEvent_t) e.ev.ev);
++                const bool ready = qe != hipErrorNotReady;
++                if (ready && qe != hipSuccess) {
++                    static bool warned_q = false;
++                    if (!warned_q) {
++                        warned_q = true;
++                        // fprintf, not GGML_LOG_WARN: llama-cli's default threshold is ERROR (see the
++                        // `DEGENERATE TENSOR SPLIT` line), and this is the one line a reporter can act on.
++                        fprintf(stderr, "%s: reusing a bounce entry whose drain event cannot be queried (layer=%d "
++                                        "role=%s device=%d entry=%d: %s); an in-flight H2D may tear this fill.  "
++                                        "Report this with the run's start-up log (issue #294).\n",
++                                __func__, t.layer, t.role.c_str(), t.device, i, cudaGetErrorString(qe));
++                    }
+                 }
+-            }
+ #else
+-            const bool ready = cudaEventQuery(t.bounce[(size_t) i].ev) != cudaErrorNotReady;
++                const bool ready = cudaEventQuery(e.ev.ev) != cudaErrorNotReady;
+ #endif
+-            (void) cudaGetLastError();
+-            if (!ready) {
+-                continue;
++                (void) cudaGetLastError();
++                if (!ready) {
++                    continue;
++                }
++                e.busy = false;
+             }
+-            t.bounce[(size_t) i].busy = false;
+         }
+         t.bounce[(size_t) i].seq = ++g_bounce_seq;
+@@ -7062,15 +7335,13 @@ static int bounce_acquire(table_t & t) {
+     bdesc.portable = true; bdesc.mapped = true; bdesc.tag = "moe-bounce-table";
+     ggml_host_alloc_t balloc = ggml_host_alloc_new(&bdesc);
+-    void *      mem = balloc != nullptr ? ggml_host_alloc_host_ptr(balloc) : nullptr;
+-    cudaEvent_t ev  = nullptr;
++    void *           mem = balloc != nullptr ? ggml_host_alloc_host_ptr(balloc) : nullptr;
++    moe_cuda_event_t ev;
+     const cudaError_t alloc_err = balloc != nullptr ? cudaSuccess : cudaErrorMemoryAllocation;
+-    if (alloc_err != cudaSuccess || cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
++    if (alloc_err != cudaSuccess || !ev.ensure()) {
+         (void) cudaGetLastError();
+         if (balloc != nullptr) {
+             ggml_host_alloc_free(balloc);
+         }
+-        if (ev != nullptr) {
+-            (void) cudaEventDestroy(ev);
+-        }
++        (void) ev.destroy_now();
+         // ONE line, then the tier is off.  This used to be silent apart from the fill-failure line, which
+         // named a synthesized error instead of the allocation that actually failed (issue #274 follow-up).
+@@ -7206,5 +7477,5 @@ static cudaError_t cuda_memcpy_2d_chunked_async(void * dst, size_t dpitch,
+ // `host_pool_t`.  Keeps in-flight partials in `slot_state == 3` until every device in `p.sink_dev_mask` has
+ // queued its slice copy and recorded its per-(slot, device) event.  Evicting a live `slot_state == 1` slot
+-// requires drained `slot_ev` + `cold_stream_ev`, bumps `p.gen++`, and fences peer cold streams onto `slot_ev`
++// requires drained `slot_ev` + `cold_fences`, bumps `p.gen++`, and fences peer cold streams onto `slot_ev`
+ // so no CPU overwrite can ever race an in-flight GPU UVA read.  Caller holds `g_mutex`.
+ static void pool_sink_demote_split_locked(table_t & t, host_pool_t & p, int32_t victim,
+@@ -7279,5 +7550,5 @@ static void pool_sink_demote_split_locked(table_t & t, host_pool_t & p, int32_t
+                 const int kd = arena_tbls_bind[k]->device;
+                 if (kd >= 0 && kd < 32 && arena_tbls_bind[k]->slots <= 0 &&
+-                    p.cold_stream_ev[kd] == nullptr && !p.cold_stream_dirty[kd]) {
++                    !pool_has_cold_fence_ev_locked(p, kd) && !p.cold_stream_dirty[kd]) {
+                     wm &= ~(1u << kd);
+                 }
+@@ -7310,4 +7581,7 @@ static void pool_sink_demote_split_locked(table_t & t, host_pool_t & p, int32_t
+         }
+         if (pe.abandoned) { g_sink_split_abandoned++; } else { g_sink_split_reclaimed++; }
++        if ((size_t) pe.slot < p.slot_need_cold_drain.size()) {
++            p.slot_need_cold_drain[(size_t) pe.slot] = 0u;
++        }
+         bind_partial(idx, pe.slot);
+         return true;
+@@ -7509,10 +7783,5 @@ static void pool_sink_demote_split_locked(table_t & t, host_pool_t & p, int32_t
+         g_sink_decl_copy++;
+         if (any_queued) {
+-            cudaEvent_t ev = pool_slot_event(p, s_sink, dev);
+-            device_guard dg(dev);
+-            if (ev == nullptr || cudaEventRecord(ev, st) != cudaSuccess) {
+-                (void) cudaStreamSynchronize(st);
+-                (void) cudaGetLastError();
+-            }
++            (void) pool_slot_record_locked(p, s_sink, dev, (void *) st);
+             pe.abandoned = true;
+         } else if (moe_sink_can_release_on_copy_fail_plan(
+@@ -7524,4 +7793,7 @@ static void pool_sink_demote_split_locked(table_t & t, host_pool_t & p, int32_t
+             p.slot_expert[(size_t) s_sink] = -1;
+             p.slot_state[(size_t) s_sink]  = 0;
++            if ((size_t) s_sink < p.slot_need_cold_drain.size()) {
++                p.slot_need_cold_drain[(size_t) s_sink] = 0u;
++            }
+             pool_sink_clear_slot_meta(p, s_sink);
+             pe = {};
+@@ -7533,12 +7805,5 @@ static void pool_sink_demote_split_locked(table_t & t, host_pool_t & p, int32_t
+     }
+ 
+-    cudaEvent_t ev = pool_slot_event(p, s_sink, dev);
+-    {
+-        device_guard dg(dev);
+-        if (ev == nullptr || cudaEventRecord(ev, st) != cudaSuccess) {
+-            (void) cudaStreamSynchronize(st);
+-            (void) cudaGetLastError();
+-        }
+-    }
++    (void) pool_slot_record_locked(p, s_sink, dev, (void *) st);
+ 
+     const uint32_t new_mask = pe.mask | my_bit;
+@@ -7682,7 +7947,7 @@ struct split_cold_slot_t {
+     uint32_t     done_mask  = 0;
+     uint64_t     seq        = 0;
+-    bool         reading    = false;
+-    bool         held       = false;   // published by decode wave, held until owner consumes/releases
+-    cudaEvent_t  ev[GGML_CUDA_MAX_DEVICES] = {};
++    bool             reading    = false;
++    bool             held       = false;   // published by decode wave, held until owner consumes/releases
++    moe_cuda_event_t ev[GGML_CUDA_MAX_DEVICES];
+ };
+ static std::vector<split_cold_slot_t> g_split_cold;
+@@ -7712,9 +7977,9 @@ static bool split_cold_slot_drained_locked(const split_cold_slot_t & s) {
+     }
+     for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
+-        if (s.ev[d] == nullptr) { continue; }
++        if (s.ev[d].ev == nullptr || !s.ev[d].recorded) { continue; }
+ #if defined(GGML_USE_HIP)
+-        const bool ready = hipEventQuery((hipEvent_t) s.ev[d]) != hipErrorNotReady;
++        const bool ready = hipEventQuery((hipEvent_t) s.ev[d].ev) != hipErrorNotReady;
+ #else
+-        const bool ready = cudaEventQuery(s.ev[d]) != cudaErrorNotReady;
++        const bool ready = cudaEventQuery(s.ev[d].ev) != cudaErrorNotReady;
+ #endif
+         (void) cudaGetLastError();
+@@ -7741,9 +8006,8 @@ static void split_cold_free_locked(int device, const std::set<const void *> * de
+         }
+         for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
+-            if (s.ev[d] != nullptr && (drop_all || device < 0 || d == device)) {
++            if (s.ev[d].ev != nullptr && (drop_all || device < 0 || d == device)) {
+                 device_guard dg(d);
+-                (void) cudaEventDestroy(s.ev[d]);
++                (void) s.ev[d].destroy_now();
+                 (void) cudaGetLastError();
+-                s.ev[d] = nullptr;
+             }
+         }
+@@ -7765,12 +8029,6 @@ static bool split_cold_acquire_locked(table_t & t, int32_t expert, void * stream
+ 
+     auto ensure_dev_event = [&](split_cold_slot_t & sc) -> bool {
+-        if (sc.ev[dev] != nullptr) { return true; }
+         device_guard dg(dev);
+-        if (cudaEventCreateWithFlags(&sc.ev[dev], cudaEventDisableTiming) != cudaSuccess) {
+-            (void) cudaGetLastError();
+-            sc.ev[dev] = nullptr;
+-            return false;
+-        }
+-        return true;
++        return sc.ev[dev].ensure();
+     };
+     auto bind_out = [&](const split_cold_slot_t & sc, int slot_idx) {
+@@ -8111,9 +8369,7 @@ static int decode_split_cold_try_reserve_idle_locked(table_t & t, bool * out_has
+     }
+     split_cold_slot_t & sc = g_split_cold[(size_t) idx];
+-    if (sc.ev[dev] == nullptr) {
++    {
+         device_guard dg(dev);
+-        if (cudaEventCreateWithFlags(&sc.ev[dev], cudaEventDisableTiming) != cudaSuccess) {
+-            (void) cudaGetLastError();
+-            sc.ev[dev] = nullptr;
++        if (!sc.ev[dev].ensure()) {
+             return -1;
+         }
+@@ -8170,15 +8426,15 @@ static bool decode_split_cold_sync_oldest_unlocked(std::unique_lock<std::mutex>
+     const split_cold_slot_t & sc = g_split_cold[(size_t) best];
+     for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
+-        if (sc.ev[d] == nullptr) {
++        if (sc.ev[d].ev == nullptr || !sc.ev[d].recorded) {
+             continue;
+         }
+ #if defined(GGML_USE_HIP)
+-        const bool ready = hipEventQuery((hipEvent_t) sc.ev[d]) != hipErrorNotReady;
++        const bool ready = hipEventQuery((hipEvent_t) sc.ev[d].ev) != hipErrorNotReady;
+ #else
+-        const bool ready = cudaEventQuery(sc.ev[d]) != cudaErrorNotReady;
++        const bool ready = cudaEventQuery(sc.ev[d].ev) != cudaErrorNotReady;
+ #endif
+         (void) cudaGetLastError();
+         if (!ready) {
+-            waits[n_waits++] = { d, sc.ev[d] };
++            waits[n_waits++] = { d, sc.ev[d].ev };
+         }
+     }
+@@ -8248,4 +8504,7 @@ static void decode_prefetch_release_entry_locked(decode_prefetch_entry_t & e, in
+                 p.slot_expert[(size_t) e.pool_slot] = -1;
+                 p.slot_state[(size_t) e.pool_slot]  = 0;
++                if ((size_t) e.pool_slot < p.slot_need_cold_drain.size()) {
++                    p.slot_need_cold_drain[(size_t) e.pool_slot] = 0u;
++                }
+                 p.gen++;
+             }
+@@ -8435,5 +8694,5 @@ static bool expert_host_src(table_t & t, int32_t expert, host_pool_t * pool, boo
+             if (sc.host == pf->buf_host && pf->split_cold_published && !sc.reading && sc.held &&
+                 sc.seq == pf->split_cold_seq && key_ok &&
+-                t.device >= 0 && t.device < GGML_CUDA_MAX_DEVICES && sc.ev[t.device] != nullptr) {
++                t.device >= 0 && t.device < GGML_CUDA_MAX_DEVICES && sc.ev[t.device].ev != nullptr) {
+                 sc.held      = false;
+                 pf->consumed = true;
+@@ -8571,9 +8830,12 @@ static void expert_src_done(table_t & t, host_pool_t * pool, const expert_src_t
+         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
+             device_guard dg(dev);
+-            if (sc.ev[dev] != nullptr) {
+-                if (cudaEventRecord(sc.ev[dev], st) != cudaSuccess) {
++            if (sc.ev[dev].ensure()) {
++                if (!sc.ev[dev].record(stream)) {
+                     (void) cudaStreamSynchronize(st);
+                     (void) cudaGetLastError();
+                 }
++            } else {
++                (void) cudaStreamSynchronize(st);
++                (void) cudaGetLastError();
+             }
+             if (split_cold_ok && dev < 32) {
+@@ -8590,8 +8852,5 @@ static void expert_src_done(table_t & t, host_pool_t * pool, const expert_src_t
+         // Mark when this slot's copy to THIS device has drained, so a later hand-over to an arena victim
+         // can safely overwrite it (per-device: a process-wide slot may serve several devices).
+-        cudaEvent_t ev = pool_slot_event(*pool, src.pool_slot, dev);
+-        if (ev != nullptr) {
+-            (void) cudaEventRecord(ev, st);
+-        }
++        (void) pool_slot_record_locked(*pool, src.pool_slot, dev, stream);
+         if (retire && src.pool_slot < (int) pool->slot_state.size()) {
+             // wip/moe-cpu-overlap B4: block NEW CPU pins (seq_cst) before retiring; already-pinned
+@@ -8602,6 +8861,5 @@ static void expert_src_done(table_t & t, host_pool_t * pool, const expert_src_t
+         }
+     } else if (src.bounce >= 0 && src.bounce < (int) t.bounce.size()) {
+-        (void) cudaEventRecord(t.bounce[(size_t) src.bounce].ev, st);
+-        t.bounce[(size_t) src.bounce].busy = true;
++        bounce_record_locked(t.bounce[(size_t) src.bounce], dev, stream);
+     }
+ }
+@@ -9192,8 +9450,5 @@ moe_cache_alias access_locked(table_t & t, int32_t expert, void * stream,
+                         g_sink_decl_copy++;
+                     } else {
+-                        cudaEvent_t ev = pool_slot_event(*pool, s_sink, t.device >= 0 ? t.device : 0);
+-                    if (ev != nullptr) {
+-                            (void) cudaEventRecord(ev, (cudaStream_t) stream);
+-                        }
++                        (void) pool_slot_record_locked(*pool, s_sink, t.device >= 0 ? t.device : 0, stream);
+                         // P1-1: D2H copy is still in flight; publish_cpu_fence=false keeps
+                         // fence_slot_expert == -1 until pool_slot_drained_locked() succeeds.
+@@ -11680,5 +11935,5 @@ static void pool_post_sizing_overflow_locked() {
+                 device_guard dg(t.device >= 0 ? t.device : 0);
+                 for (bounce_t & b : t.bounce) {
+-                    if (b.ev != nullptr) { (void) cudaEventDestroy(b.ev); }
++                    (void) b.ev.destroy_now();
+                     if (b.alloc != nullptr) { ggml_host_alloc_free(b.alloc); b.alloc = nullptr; pinned_tier_release(t.host_bytes); }
+                 }
+@@ -13114,4 +13369,5 @@ static void report_locked();                 // the whole exit census (defined w
+ static void span_ring_layout_invalidate_locked();
+ static void span_ring_forget_locked(int device, const std::set<const void *> & dead_hosts, bool full_reset);
++static int  span_ring_retire_stream_locked(int phys, void * stream);
+ 
+ 
+@@ -13594,33 +13850,27 @@ static int64_t * gather_read_counter(int device) {
+         return nullptr;
+     }
++    std::lock_guard<std::mutex> lock(g_gather_read_mutex);
+     if (g_gather_read_dev[device] == nullptr) {
+-        std::lock_guard<std::mutex> lock(g_mutex);
+-        if (g_gather_read_dev[device] == nullptr) {
+-            int64_t * d = nullptr;
+-            int64_t * h = nullptr;
+-            void    * e = nullptr;
+-            if (cudaMalloc((void **) &d, sizeof(int64_t)) != cudaSuccess) {
+-                (void) cudaGetLastError();
+-                return nullptr;
+-            }
+-            ggml_host_alloc_desc hdesc{};
+-            hdesc.scope = GGML_HOST_ALLOC_SCOPE_DEVICE; hdesc.size = sizeof(int64_t); hdesc.alignment = 4096;
+-            hdesc.portable = true; hdesc.mapped = true; hdesc.tag = "moe-gather-read-pin";
+-            ggml_host_alloc_t halloc = ggml_host_alloc_new(&hdesc);
+-            if (cudaMemset(d, 0, sizeof(int64_t)) != cudaSuccess ||
+-                halloc == nullptr ||
+-                cudaEventCreateWithFlags((cudaEvent_t *) &e, cudaEventDisableTiming) != cudaSuccess) {
+-                (void) cudaGetLastError();
+-                if (d != nullptr) { (void) cudaFree(d); }
+-                if (halloc != nullptr) { ggml_host_alloc_free(halloc); }
+-                return nullptr;
+-            }
+-            h = (int64_t *) ggml_host_alloc_host_ptr(halloc);
+-            *h = 0;
+-            g_gather_read_dev[device] = d;
+-            g_gather_read_pin[device] = h;
+-            g_gather_read_pin_alloc[device] = halloc;
+-            g_gather_read_ev [device] = e;
++        int64_t * d = nullptr;
++        int64_t * h = nullptr;
++        if (cudaMalloc((void **) &d, sizeof(int64_t)) != cudaSuccess) {
++            (void) cudaGetLastError();
++            return nullptr;
+         }
++        ggml_host_alloc_desc hdesc{};
++        hdesc.scope = GGML_HOST_ALLOC_SCOPE_DEVICE; hdesc.size = sizeof(int64_t); hdesc.alignment = 4096;
++        hdesc.portable = true; hdesc.mapped = true; hdesc.tag = "moe-gather-read-pin";
++        ggml_host_alloc_t halloc = ggml_host_alloc_new(&hdesc);
++        if (cudaMemset(d, 0, sizeof(int64_t)) != cudaSuccess || halloc == nullptr) {
++            (void) cudaGetLastError();
++            if (d != nullptr) { (void) cudaFree(d); }
++            if (halloc != nullptr) { ggml_host_alloc_free(halloc); }
++            return nullptr;
++        }
++        h = (int64_t *) ggml_host_alloc_host_ptr(halloc);
++        *h = 0;
++        g_gather_read_dev[device] = d;
++        g_gather_read_pin[device] = h;
++        g_gather_read_pin_alloc[device] = halloc;
+     }
+     return g_gather_read_dev[device];
+@@ -13632,8 +13882,8 @@ static void gather_read_mirror_async(int device, void * stream) {
+         return;
+     }
++    std::lock_guard<std::mutex> lock(g_gather_read_mutex);
+     int64_t * d = g_gather_read_dev[device];
+     int64_t * h = g_gather_read_pin[device];
+-    void    * e = g_gather_read_ev [device];
+-    if (d == nullptr || h == nullptr || e == nullptr) {
++    if (d == nullptr || h == nullptr || !g_gather_read_ev[device].ensure()) {
+         return;
+     }
+@@ -13642,5 +13892,5 @@ static void gather_read_mirror_async(int device, void * stream) {
+         return;
+     }
+-    if (cudaEventRecord((cudaEvent_t) e, (cudaStream_t) stream) != cudaSuccess) {
++    if (!g_gather_read_ev[device].record(stream)) {
+         (void) cudaGetLastError();
+     }
+@@ -13652,7 +13902,8 @@ static void gather_read_mirror_async(int device, void * stream) {
+ int64_t moe_cache_gather_read(int device) {
+     if (device >= 0 && device < GGML_CUDA_MAX_DEVICES) {
++        std::lock_guard<std::mutex> lock(g_gather_read_mutex);
+         int64_t * h = g_gather_read_pin[device];
+-        void    * e = g_gather_read_ev [device];
+-        if (h != nullptr && e != nullptr && cudaEventQuery((cudaEvent_t) e) == cudaSuccess) {
++        moe_cuda_event_t & ev = g_gather_read_ev[device];
++        if (h != nullptr && ev.ev != nullptr && ev.recorded && cudaEventQuery(ev.ev) == cudaSuccess) {
+             const int64_t v = *h;
+             if (v > g_gather_read_bytes) {
+@@ -13660,6 +13911,7 @@ int64_t moe_cache_gather_read(int device) {
+             }
+         }
++        return g_gather_read_bytes + g_gather_read_host.load(std::memory_order_relaxed);
+     }
+-    return g_gather_read_bytes + g_gather_read_host;
++    return g_gather_read_bytes + g_gather_read_host.load(std::memory_order_relaxed);
+ }
+ 
+@@ -14130,4 +14382,192 @@ static void reset_preflight_state_locked(int device) {
+ }
+ 
++// A backend context is about to destroy one of its streams. Retire only the cache events recorded
++// on that stream so other contexts on the same device keep their events and in-flight guards.
++void moe_cache_stream_destroyed(int device, void * stream) {
++    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || stream == nullptr) {
++        return;
++    }
++    device_guard dg(device);
++    const int phys = ggml_cuda_get_physical_device(device);
++    int retired_dr_map        = 0;
++    int retired_dr_lag        = 0;
++    int retired_gather        = 0;
++    int retired_bounce_shared = 0;
++    int retired_bounce_table  = 0;
++    int retired_span          = 0;
++    int retired_pool_slot     = 0;
++    int retired_cold          = 0;
++    int retired_sink          = 0;
++    int retired_split_cold    = 0;
++    bool retired_any          = false;
++    {
++        std::unique_lock<std::mutex> lock(g_mutex);
++        if (g_decode_io_inflight > 0) {
++            decode_io_sync()->cv.wait(lock, [] { return g_decode_io_inflight == 0; });
++        }
++        for (bounce_t & e : g_dev_bounce[device]) {
++            if (e.ev.retire(stream)) {
++                e.busy = false;
++                retired_bounce_shared++;
++                retired_any = true;
++            }
++        }
++        for (table_t & t : g_tables) {
++            if (t.device == device) {
++                for (bounce_t & e : t.bounce.own) {
++                    if (e.ev.retire(stream)) {
++                        e.busy = false;
++                        retired_bounce_table++;
++                        retired_any = true;
++                    }
++                }
++            }
++            if (t.dr_device == device) {
++                if (t.dr_map_ev.retire(stream)) {
++                    t.dr_map_ok = false;
++                    retired_dr_map++;
++                    retired_any = true;
++                }
++                if (t.dr_lag_ev.retire(stream)) {
++                    retired_dr_lag++;
++                    retired_any = true;
++                    if (!t.dr_lag_flag) {
++                        t.dr_lag_n = 0;
++                        t.dr_lag_nused = 0;
++                    }
++                }
++            }
++            if (t.dr_last_stream == stream) {
++                t.dr_last_stream = nullptr;
++                t.dr_last_ids = nullptr;
++            }
++            if (t.last_compute_stream == stream) {
++                t.last_compute_stream = nullptr;
++            }
++        }
++        // Span ring: MOE_HOST_POOL_SHARED_SPAN_RING puts all devices in row 0, so scan every row.
++        // `span_buf_t::ev_dev[]` is indexed by physical runtime device ordinal (`phys`).
++        retired_span = span_ring_retire_stream_locked(phys, stream);
++        if (retired_span > 0) {
++            retired_any = true;
++        }
++        // Process-wide L2 host pools: per-(slot, device) events and cold-stream fence events.
++        for (auto & kv : g_host_pools) {
++            host_pool_t & p = kv.second;
++            for (int s = 0; s < p.slots; s++) {
++                const size_t idx = (size_t) s * GGML_CUDA_MAX_DEVICES + (size_t) device;
++                if (idx < p.slot_ev.size() && p.slot_ev[idx].retire(stream)) {
++                    retired_pool_slot++;
++                    retired_any = true;
++                }
++            }
++            int n_cf = p.cold_fence_count[device];
++            bool cold_stream_match = false;
++            for (int i = 0; i < n_cf; ) {
++                auto & cf = p.cold_fences[device][i];
++                if (cf.ev[0].retire(stream)) {
++                    retired_cold++;
++                    retired_any = true;
++                }
++                if (cf.ev[1].retire(stream)) {
++                    retired_cold++;
++                    retired_any = true;
++                }
++                if (cf.stream == stream) {
++                    // Destroy any orphan handle whose ensure() succeeded but record() failed
++                    // (skipped by retire() because recorded == false) without inflating retired_cold.
++                    if (cf.ev[0].ev != nullptr) {
++                        (void) cf.ev[0].destroy_now();
++                    }
++                    if (cf.ev[1].ev != nullptr) {
++                        (void) cf.ev[1].destroy_now();
++                    }
++                    cold_stream_match = true;
++                    for (int m = i + 1; m < n_cf; m++) {
++                        p.cold_fences[device][m - 1] = p.cold_fences[device][m];
++                    }
++                    --n_cf;
++                    p.cold_fences[device][n_cf] = host_pool_t::cold_stream_fence_t{};
++                    retired_any = true;
++                } else {
++                    ++i;
++                }
++            }
++            p.cold_fence_count[device] = n_cf;
++            const bool was_dirty = pool_has_cold_dirty_stream_locked(p, device, stream);
++            if (was_dirty || (cold_stream_match && p.cold_stream_dirty_overflow[device])) {
++                (void) cudaStreamSynchronize((cudaStream_t) stream);
++                retired_any = true;
++            }
++            if (was_dirty) {
++                pool_clear_cold_dirty_stream_locked(p, device, stream);
++                retired_any = true;
++            }
++        }
++        // Split-sink post-compute event ring on this device.
++        if (device < 32) {
++            sink_dev_split_state_t & st = g_sink_dev_state[device];
++            for (int s = 0; s < st.n_streams; ) {
++                sink_dev_stream_state_t & ss = st.streams[s];
++                for (int k = 0; k < MOE_SINK_POST_EV_RING; k++) {
++                    if (ss.ring[k].ev.retire(stream)) {
++                        ss.ring[k].valid = false;
++                        ss.ring[k].epoch = 0;
++                        retired_sink++;
++                        retired_any = true;
++                    }
++                }
++                if (ss.stream == stream) {
++                    (void) cudaStreamSynchronize((cudaStream_t) stream);
++                    ss.dirty = false;
++                    for (int m = s + 1; m < st.n_streams; m++) {
++                        st.streams[m - 1] = st.streams[m];
++                    }
++                    st.n_streams--;
++                    st.streams[st.n_streams] = sink_dev_stream_state_t{};
++                    if (st.n_streams == 0 && !st.dirty && st.stream_overflow == 0) {
++                        if (st.completed_epoch < st.epoch) {
++                            st.completed_epoch = st.epoch;
++                        }
++                        st.had_stream_sync = true;
++                    }
++                    retired_any = true;
++                } else {
++                    s++;
++                }
++            }
++        }
++        // Peer split-cold staging slots.
++        for (split_cold_slot_t & sc : g_split_cold) {
++            if (sc.ev[device].retire(stream)) {
++                retired_split_cold++;
++                retired_any = true;
++            }
++        }
++    }
++    if (retired_any) {
++        (void) cudaGetLastError();
++    }
++    {
++        std::lock_guard<std::mutex> lock(g_gather_read_mutex);
++        if (g_gather_read_ev[device].retire(stream)) {
++            retired_gather++;
++            (void) cudaGetLastError();
++        }
++    }
++    const int retired_total = retired_dr_map + retired_dr_lag + retired_gather +
++        retired_bounce_shared + retired_bounce_table + retired_span +
++        retired_pool_slot + retired_cold + retired_sink + retired_split_cold;
++    if (retired_total > 0 && getenv("GGML_MOE_STAGE_DEBUG") != nullptr) {
++        GGML_LOG_DEBUG("%s: dev=%d stream=%p total=%d dr_map=%d dr_lag=%d gather=%d "
++                       "bounce_shared=%d bounce_table=%d span=%d pool_slot=%d "
++                       "cold=%d sink=%d split_cold=%d\n",
++                       __func__, device, stream, retired_total,
++                       retired_dr_map, retired_dr_lag, retired_gather,
++                       retired_bounce_shared, retired_bounce_table, retired_span,
++                       retired_pool_slot, retired_cold, retired_sink, retired_split_cold);
++    }
++}
++
+ void moe_cache_forget_all(int device) {
+     std::unique_lock<std::mutex> lock(g_mutex);
+@@ -14212,7 +14652,5 @@ void moe_cache_forget_all(int device) {
+             device_guard dg(t.device >= 0 ? t.device : 0);
+             for (bounce_t & b : t.bounce) {
+-                if (b.ev != nullptr) {
+-                    (void) cudaEventDestroy(b.ev);
+-                }
++                (void) b.ev.destroy_now();
+                 if (b.alloc != nullptr) {
+                     ggml_host_alloc_free(b.alloc);
+@@ -16815,6 +17253,5 @@ bool moe_cache_upload_pageable(void * dst, const void * src_host, size_t size, v
+                                           (cudaStream_t) stream);
+                     if (err == cudaSuccess) {
+-                        (void) cudaEventRecord(t.bounce[(size_t) idx].ev, (cudaStream_t) stream);
+-                        t.bounce[(size_t) idx].busy = true;
++                        bounce_record_locked(t.bounce[(size_t) idx], device, stream);
+                     }
+                 }
+@@ -16838,9 +17275,5 @@ bool moe_cache_upload_pageable(void * dst, const void * src_host, size_t size, v
+                                 if (v <= -2) {
+                                     const int ps = -v - 2;
+-                                    cudaEvent_t ev = pool_slot_event(*pool, ps, dev);
+-                                    if (ev != nullptr &&
+-                                        cudaEventRecord(ev, (cudaStream_t) stream) != cudaSuccess) {
+-                                        (void) cudaGetLastError();
+-                                    }
++                                    (void) pool_slot_record_locked(*pool, ps, dev, stream);
+                                 }
+                             }
+@@ -16860,6 +17293,5 @@ bool moe_cache_upload_pageable(void * dst, const void * src_host, size_t size, v
+                                           (cudaStream_t) stream);
+                     if (err == cudaSuccess) {
+-                        (void) cudaEventRecord(t.bounce[(size_t) idx].ev, (cudaStream_t) stream);
+-                        t.bounce[(size_t) idx].busy = true;
++                        bounce_record_locked(t.bounce[(size_t) idx], device, stream);
+                     }
+                 }
+@@ -16890,6 +17322,5 @@ bool moe_cache_upload_pageable(void * dst, const void * src_host, size_t size, v
+                 return false;
+             }
+-            (void) cudaEventRecord(t.bounce[(size_t) idx].ev, (cudaStream_t) stream);
+-            t.bounce[(size_t) idx].busy = true;
++            bounce_record_locked(t.bounce[(size_t) idx], device, stream);
+             done += n;
+         }
+@@ -16937,14 +17368,13 @@ struct span_buf_t {
+     size_t      cap       = 0;         // usable span bytes from `host`
+     size_t      align     = 0;         // the alignment `host` was cut to
+-    cudaEvent_t ev        = nullptr;
+     bool        busy      = false;     // a device copy (or pending host read) still uses `host`
+-    bool        reading   = false;     // background host read in flight: `ev` is NOT recorded yet
++    bool        reading   = false;     // background host read in flight: `ev_dev` is NOT recorded yet
+     bool        compact   = false;     // P3a two-tier span ring: true = compact (<= compact_alloc), false = large/uniform
+     // P3b: per-device reader events indexed by runtime (physical) device ordinal (`cudaGetDevice`),
+     // plus `ev_mask` tracking every device whose H2D read out of `host` has not yet been confirmed complete.
+-    int          ev_device = -1;
+-    cudaEvent_t  ev_dev[GGML_CUDA_MAX_DEVICES]    = {};
+-    cudaStream_t ev_stream[GGML_CUDA_MAX_DEVICES] = {};
+-    uint32_t     ev_mask   = 0;
++    int              ev_device = -1;
++    moe_cuda_event_t ev_dev[GGML_CUDA_MAX_DEVICES];
++    cudaStream_t     ev_stream[GGML_CUDA_MAX_DEVICES] = {};
++    uint32_t         ev_mask   = 0;
+     // P3b: read-only full-expert span tag in portable pinned `host` for cross-device peer reuse.
+     const void * cache_host       = nullptr;
+@@ -17028,15 +17458,12 @@ static bool span_buf_record_reader(span_buf_t & b, cudaStream_t st) {
+         return false;
+     }
+-    if (b.ev_dev[cur] == nullptr &&
+-        cudaEventCreateWithFlags(&b.ev_dev[cur], cudaEventDisableTiming) != cudaSuccess) {
+-        (void) cudaGetLastError();
+-        b.ev_dev[cur] = nullptr;
++    if (!b.ev_dev[cur].ensure()) {
+         return false;
+     }
+     const uint32_t bit = 1u << (unsigned) cur;
+-    if ((b.ev_mask & bit) != 0 && b.ev_stream[cur] != st) {
+-        if (cudaStreamWaitEvent(st, b.ev_dev[cur], 0) != cudaSuccess) {
++    if ((b.ev_mask & bit) != 0 && b.ev_stream[cur] != st && b.ev_dev[cur].recorded) {
++        if (cudaStreamWaitEvent(st, b.ev_dev[cur].ev, 0) != cudaSuccess) {
+             (void) cudaGetLastError();
+-            if (cudaEventSynchronize(b.ev_dev[cur]) != cudaSuccess) {
++            if (cudaEventSynchronize(b.ev_dev[cur].ev) != cudaSuccess) {
+                 (void) cudaGetLastError();
+                 return false;
+@@ -17044,5 +17471,5 @@ static bool span_buf_record_reader(span_buf_t & b, cudaStream_t st) {
+         }
+     }
+-    if (cudaEventRecord(b.ev_dev[cur], st) != cudaSuccess) {
++    if (!b.ev_dev[cur].record((void *) st)) {
+         (void) cudaGetLastError();
+         return false;
+@@ -17050,5 +17477,4 @@ static bool span_buf_record_reader(span_buf_t & b, cudaStream_t st) {
+     b.ev_mask       |= bit;
+     b.ev_stream[cur] = st;
+-    b.ev             = b.ev_dev[cur];
+     b.ev_device      = cur;
+     b.busy           = true;
+@@ -17065,12 +17491,12 @@ static bool span_buf_poll_drained(span_buf_t & b) {
+         if ((mask & bit) == 0) { continue; }
+         mask &= ~bit;
+-        cudaEvent_t ev = b.ev_dev[d];
+-        if (ev == nullptr) { b.ev_mask &= ~bit; b.ev_stream[d] = nullptr; continue; }
++        moe_cuda_event_t & ev = b.ev_dev[d];
++        if (ev.ev == nullptr || !ev.recorded) { b.ev_mask &= ~bit; b.ev_stream[d] = nullptr; continue; }
+         span_raw_dev_guard dg(d);
+         if (!dg.ok) { return false; }
+ #if defined(GGML_USE_HIP)
+-        const bool ready = (hipEventQuery((hipEvent_t) ev) == hipSuccess);
++        const bool ready = (hipEventQuery((hipEvent_t) ev.ev) == hipSuccess);
+ #else
+-        const bool ready = (cudaEventQuery(ev) == cudaSuccess);
++        const bool ready = (cudaEventQuery(ev.ev) == cudaSuccess);
+ #endif
+         if (ready) { b.ev_mask &= ~bit; b.ev_stream[d] = nullptr; }
+@@ -17094,9 +17520,9 @@ static bool span_buf_drain_all_readers(span_buf_t & b, bool count_ring_wait) {
+         if ((mask & bit) == 0) { continue; }
+         mask &= ~bit;
+-        cudaEvent_t ev = b.ev_dev[d];
+-        if (ev == nullptr) { b.ev_mask &= ~bit; b.ev_stream[d] = nullptr; continue; }
++        moe_cuda_event_t & ev = b.ev_dev[d];
++        if (ev.ev == nullptr || !ev.recorded) { b.ev_mask &= ~bit; b.ev_stream[d] = nullptr; continue; }
+         const int64_t t_d = ggml_time_us();
+         span_raw_dev_guard dg(d);
+-        const bool ok = dg.ok && (cudaEventSynchronize(ev) == cudaSuccess);
++        const bool ok = dg.ok && (cudaEventSynchronize(ev.ev) == cudaSuccess);
+         if (!ok) { (void) cudaGetLastError(); all_ok = false; }
+         else     { b.ev_mask &= ~bit; b.ev_stream[d] = nullptr; }
+@@ -17129,11 +17555,10 @@ static void span_ring_forget_locked(int device, const std::set<const void *> & d
+                 b.busy = false; b.reading = false;
+                 if (b.raw == nullptr) { b.compact = false; }
+-                b.ev_mask = 0; b.ev = nullptr; b.ev_device = -1;
++                b.ev_mask = 0; b.ev_device = -1;
+                 for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
+-                    if (b.ev_dev[d] != nullptr) {
++                    if (b.ev_dev[d].ev != nullptr) {
+                         span_raw_dev_guard dg(d);
+-                        if (dg.ok) { (void) cudaEventDestroy(b.ev_dev[d]); }
++                        if (dg.ok) { (void) b.ev_dev[d].destroy_now(); }
+                         (void) cudaGetLastError();
+-                        b.ev_dev[d] = nullptr;
+                     }
+                     b.ev_stream[d] = nullptr;
+@@ -17144,13 +17569,12 @@ static void span_ring_forget_locked(int device, const std::set<const void *> & d
+                 }
+                 if (phys >= 0 && phys < GGML_CUDA_MAX_DEVICES) {
+-                    if (b.ev_dev[phys] != nullptr) {
++                    if (b.ev_dev[phys].ev != nullptr) {
+                         span_raw_dev_guard dg(phys);
+-                        if (dg.ok) { (void) cudaEventDestroy(b.ev_dev[phys]); }
++                        if (dg.ok) { (void) b.ev_dev[phys].destroy_now(); }
+                         (void) cudaGetLastError();
+-                        b.ev_dev[phys] = nullptr;
+                     }
+                     b.ev_stream[phys] = nullptr;
+                     b.ev_mask        &= ~(1u << (unsigned) phys);
+-                    if (b.ev_device == phys) { b.ev = nullptr; b.ev_device = -1; }
++                    if (b.ev_device == phys) { b.ev_device = -1; }
+                     if (b.ev_mask == 0 && !b.reading) { b.busy = false; }
+                 }
+@@ -17160,5 +17584,37 @@ static void span_ring_forget_locked(int device, const std::set<const void *> & d
+ }
+ 
+-// Point `b.ev` at the CURRENT device's event before `b` is handed out for a new disk read.
++// Retire any span-ring reader events recorded on `stream` for physical device `phys`.
++// Scans every row because MOE_HOST_POOL_SHARED_SPAN_RING stores all devices' buffers in row 0.
++static int span_ring_retire_stream_locked(int phys, void * stream) {
++    if (phys < 0 || phys >= GGML_CUDA_MAX_DEVICES || stream == nullptr) {
++        return 0;
++    }
++    span_raw_dev_guard rdg(phys);
++    if (!rdg.ok) {
++        return 0;
++    }
++    int retired = 0;
++    const uint32_t bit = 1u << (unsigned) phys;
++    for (int row = 0; row < GGML_CUDA_MAX_DEVICES; row++) {
++        const int used = g_span_used[row] < SPAN_RING_CAP ? g_span_used[row] : SPAN_RING_CAP;
++        for (int i = 0; i < used; i++) {
++            span_buf_t & b = g_span_buf[row][i];
++            if (b.ev_dev[phys].retire(stream)) {
++                b.ev_stream[phys] = nullptr;
++                b.ev_mask &= ~bit;
++                if (b.ev_device == phys) {
++                    b.ev_device = -1;
++                }
++                if (b.ev_mask == 0 && !b.reading) {
++                    b.busy = false;
++                }
++                retired++;
++            }
++        }
++    }
++    return retired;
++}
++
++// Ensure the CURRENT device's reader event exists before `b` is handed out for a new disk read.
+ static bool span_buf_bind_ev(span_buf_t & b) {
+     int cur = -1;
+@@ -17173,10 +17629,7 @@ static bool span_buf_bind_ev(span_buf_t & b) {
+         g_span_rebinds++;
+     }
+-    if (b.ev_dev[cur] == nullptr && cudaEventCreateWithFlags(&b.ev_dev[cur], cudaEventDisableTiming) != cudaSuccess) {
+-        (void) cudaGetLastError();
+-        b.ev_dev[cur] = nullptr;
++    if (!b.ev_dev[cur].ensure()) {
+         return false;
+     }
+-    b.ev        = b.ev_dev[cur];
+     b.ev_device = cur;
+     return true;
+@@ -17857,6 +18310,5 @@ static bool stage_span_direct_pool_fill_locked(table_t & t, host_pool_t * pool,
+             return true;
+         }
+-        cudaEvent_t ev = pool_slot_event(*pool, slot, device);
+-        if (ev != nullptr) { (void) cudaEventRecord(ev, st); }
++        (void) pool_slot_record_locked(*pool, slot, device, (void *) st);
+         served[(size_t) e] = 1;
+     }
+@@ -18401,5 +18853,5 @@ bool moe_cache_gather_host(const ggml_tensor * weight, const ggml_tensor * weigh
+                 for (int e = 0; e < n_experts; e++) {
+                     if (span_done[(size_t) e] != 0) {
+-                        g_gather_read_host += (int64_t) expert_bytes;
++                        g_gather_read_host.fetch_add((int64_t) expert_bytes, std::memory_order_relaxed);
+                     }
+                 }
+@@ -18434,5 +18886,5 @@ bool moe_cache_gather_host(const ggml_tensor * weight, const ggml_tensor * weigh
+             if (err == cudaSuccess) {
+                 g_gather_fills++;
+-                g_gather_read_host += (int64_t) expert_bytes;
++                g_gather_read_host.fetch_add((int64_t) expert_bytes, std::memory_order_relaxed);
+             }
+         }
+@@ -18616,5 +19068,5 @@ static int stage_bulk_form(int device) {
+ bool moe_cache_stage_table(int device, const void * host_src, size_t offset, size_t width, size_t stride_src,
+                            size_t n_copies, void * dst, void * compute_stream, void * copy_stream,
+-                           void * order_event) {
++                           void * order_event, uint64_t * order_seq, bool * order_valid) {
+     g_routed_op_seen = true;
+     if (dst != nullptr && g_prefill_l1_active.load(std::memory_order_relaxed) > 0) {
+@@ -18625,6 +19077,4 @@ bool moe_cache_stage_table(int device, const void * host_src, size_t offset, siz
+         return false;
+     }
+-    static uint64_t ordered_seq[GGML_CUDA_MAX_DEVICES]   = {};
+-    static bool     ordered_valid[GGML_CUDA_MAX_DEVICES] = {};
+     std::lock_guard<std::mutex> lock(g_mutex);
+     bool matched = false;
+@@ -18700,5 +19150,5 @@ bool moe_cache_stage_table(int device, const void * host_src, size_t offset, siz
+                 return true;
+             }
+-            if (!force && ordered_valid[device] && ordered_seq[device] == seq) {
++            if (!force && order_valid != nullptr && *order_valid && order_seq != nullptr && *order_seq == seq) {
+                 return true;
+             }
+@@ -18709,6 +19159,10 @@ bool moe_cache_stage_table(int device, const void * host_src, size_t offset, siz
+                 return false;
+             }
+-            ordered_seq[device]   = seq;
+-            ordered_valid[device] = true;
++            if (order_seq != nullptr) {
++                *order_seq = seq;
++            }
++            if (order_valid != nullptr) {
++                *order_valid = true;
++            }
+             return true;
+         };
+@@ -19756,4 +20210,7 @@ static int pool_fill_batch_locked(host_pool_t & p, const int32_t * want, int n)
+         p.slot_expert[(size_t) slot] = e;
+         p.slot_state[(size_t) slot]  = 0;
++        if ((size_t) slot < p.slot_need_cold_drain.size()) {
++            p.slot_need_cold_drain[(size_t) slot] = 0u;
++        }
+         p.gen++;
+         pool_read_job j;
+@@ -20312,8 +20769,5 @@ static bool moe_cache_stage_used_table(const ggml_tensor * weight, const ggml_te
+                     if (v <= -2) {
+                         const int ps = -v - 2;
+-                        cudaEvent_t ev = pool_slot_event(*pool, ps, dev);
+-                        if (ev != nullptr && cudaEventRecord(ev, st) != cudaSuccess) {
+-                            (void) cudaGetLastError();
+-                        }
++                        (void) pool_slot_record_locked(*pool, ps, dev, (void *) st);
+                     }
+                 }
+@@ -20342,8 +20796,5 @@ static bool moe_cache_stage_used_table(const ggml_tensor * weight, const ggml_te
+                     }
+                     if (err == cudaSuccess || copy_queued) {
+-                        cudaEvent_t ev = pool_slot_event(*pool, ps, dev);
+-                        if (ev != nullptr && cudaEventRecord(ev, st) != cudaSuccess) {
+-                            (void) cudaGetLastError();
+-                        }
++                        (void) pool_slot_record_locked(*pool, ps, dev, (void *) st);
+                     }
+                 }
+@@ -21204,15 +21655,19 @@ static int decode_bounce_try_reserve_locked(table_t & t, bool * out_shared) {
+             }
+             if (e.busy) {
++                if (e.ev.ev == nullptr || !e.ev.recorded) {
++                    e.busy = false;
++                } else {
+ #if defined(GGML_USE_HIP)
+-                const hipError_t qe = hipEventQuery((hipEvent_t) e.ev);
+-                const bool ready = qe != hipErrorNotReady;
++                    const hipError_t qe = hipEventQuery((hipEvent_t) e.ev.ev);
++                    const bool ready = qe != hipErrorNotReady;
+ #else
+-                const bool ready = cudaEventQuery(e.ev) != cudaErrorNotReady;
++                    const bool ready = cudaEventQuery(e.ev.ev) != cudaErrorNotReady;
+ #endif
+-                (void) cudaGetLastError();
+-                if (!ready) {
+-                    continue;
++                    (void) cudaGetLastError();
++                    if (!ready) {
++                        continue;
++                    }
++                    e.busy = false;
+                 }
+-                e.busy = false;
+             }
+             if (e.host != nullptr && e.cap >= need) {
+@@ -21243,15 +21698,19 @@ static int decode_bounce_try_reserve_locked(table_t & t, bool * out_shared) {
+         }
+         if (e.busy) {
++            if (e.ev.ev == nullptr || !e.ev.recorded) {
++                e.busy = false;
++            } else {
+ #if defined(GGML_USE_HIP)
+-            const hipError_t qe = hipEventQuery((hipEvent_t) e.ev);
+-            const bool ready = qe != hipErrorNotReady;
++                const hipError_t qe = hipEventQuery((hipEvent_t) e.ev.ev);
++                const bool ready = qe != hipErrorNotReady;
+ #else
+-            const bool ready = cudaEventQuery(e.ev) != cudaErrorNotReady;
++                const bool ready = cudaEventQuery(e.ev.ev) != cudaErrorNotReady;
+ #endif
+-            (void) cudaGetLastError();
+-            if (!ready) {
+-                continue;
++                (void) cudaGetLastError();
++                if (!ready) {
++                    continue;
++                }
++                e.busy = false;
+             }
+-            e.busy = false;
+         }
+         if (e.host != nullptr) {
+@@ -21650,4 +22109,7 @@ static void decode_run_access_waves(std::unique_lock<std::mutex> & lock, int dev
+                     pool->slot_expert[(size_t) ps] = -1;
+                     pool->slot_state[(size_t) ps]  = 0;
++                    if ((size_t) ps < pool->slot_need_cold_drain.size()) {
++                        pool->slot_need_cold_drain[(size_t) ps] = 0u;
++                    }
+                     pool->gen++;
+                     pool_probe_skipped = true;
+@@ -21658,4 +22120,7 @@ static void decode_run_access_waves(std::unique_lock<std::mutex> & lock, int dev
+                     pool->slot_expert[(size_t) ps] = -1;
+                     pool->slot_state[(size_t) ps]  = 0;
++                    if ((size_t) ps < pool->slot_need_cold_drain.size()) {
++                        pool->slot_need_cold_drain[(size_t) ps] = 0u;
++                    }
+                     pool->gen++;
+                     pool_base_skipped = true;
+@@ -22839,4 +23304,9 @@ static inline int32_t devremap_next_seq(table_t & t) {
+ 
+ 
++static bool devremap_ensure_events_locked(table_t & t) {
++    device_guard dg(t.dr_device);
++    return t.dr_map_ev.ensure() && t.dr_lag_ev.ensure();
++}
++
+ static bool devremap_alloc_locked(table_t & t) {
+     device_guard dg(t.device);
+@@ -22859,7 +23329,13 @@ static bool devremap_alloc_locked(table_t & t) {
+     }
+     if (cudaMalloc((void **) &t.dr_map_dev, mb) != cudaSuccess ||
+-        t.dr_map_host == nullptr || t.dr_lag_host == nullptr || t.dr_lag_dev == nullptr ||
+-        cudaEventCreateWithFlags(&t.dr_map_ev, cudaEventDisableTiming) != cudaSuccess ||
+-        cudaEventCreateWithFlags(&t.dr_lag_ev, cudaEventDisableTiming) != cudaSuccess) {
++        t.dr_map_host == nullptr || t.dr_lag_host == nullptr || t.dr_lag_dev == nullptr) {
++        (void) cudaGetLastError();
++        devremap_free_locked(t);
++        t.dr_failed = true;
++        GGML_LOG_WARN("%s: device remap buffers failed for layer=%d role=%s: the eager path serves it\n",
++                      __func__, t.layer, t.role.c_str());
++        return false;
++    }
++    if (!devremap_ensure_events_locked(t)) {
+         (void) cudaGetLastError();
+         devremap_free_locked(t);
+@@ -22939,4 +23415,7 @@ static bool devremap_prep_locked(table_t & t, void * stream) {
+         return false;
+     }
++    if (!devremap_ensure_events_locked(t)) {
++        return false;
++    }
+     const cudaStream_t s = (cudaStream_t) stream;
+     // 1. The residency policy on the previous call's routing (never block: not back yet = skip this call's policy).
+@@ -22944,5 +23423,5 @@ static bool devremap_prep_locked(table_t & t, void * stream) {
+         const bool lag_ready = t.dr_lag_flag
+             ? (__atomic_load_n(&t.dr_lag_host[t.dr_cap], __ATOMIC_ACQUIRE) & MOE_DEVREMAP_SEQ_MASK) == t.dr_lag_seq
+-            : cudaEventQuery(t.dr_lag_ev) == cudaSuccess;
++            : t.dr_lag_ev.query();
+         if (!lag_ready) {
+             (void) cudaGetLastError();
+@@ -23026,5 +23505,5 @@ static bool devremap_prep_locked(table_t & t, void * stream) {
+     const bool pool_dirty = submirror && (t.dr_pool_ptr != cur_pool_ptr || t.dr_pool_gen != cur_pool_gen);
+     if (t.slot_dirty || !t.dr_map_ok || pool_dirty) {
+-        if (cudaEventQuery(t.dr_map_ev) != cudaSuccess) {   // the previous upload still reads the staging: decline
++        if (!t.dr_map_ev.query()) {   // the previous upload still reads the staging: decline
+             (void) cudaGetLastError();
+             return false;
+@@ -23106,5 +23585,5 @@ static bool devremap_prep_locked(table_t & t, void * stream) {
+             return false;
+         }
+-        (void) cudaEventRecord(t.dr_map_ev, s);
++        (void) t.dr_map_ev.record(stream);
+         t.slot_dirty  = false;
+         t.dr_map_ok   = true;
+@@ -23561,5 +24040,5 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
+         if (!use_flag) {
+             for (int j = 0; j < n_jobs; j++) {
+-                (void) cudaEventRecord(g_tables[job_id[j]].dr_lag_ev, s);
++                (void) g_tables[job_id[j]].dr_lag_ev.record(stream);
+             }
+         }
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.h b/ggml/src/ggml-cuda/moe-expert-cache.h
+index ba5a272c4..e0c3bfbce 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.h
++++ b/ggml/src/ggml-cuda/moe-expert-cache.h
+@@ -160,4 +160,8 @@ int64_t moe_cache_gather_read(int device);
+ void moe_cache_forget_all(int device);
+ 
++// The backend context is about to destroy `stream` on `device`. Retire cache events recorded on
++// this stream so a later context cannot query a handle bound to a destroyed stream.
++void moe_cache_stream_destroyed(int device, void * stream);
++
+ // WIP r42: fail-soft guard -- free the whole arena (once) so a compute allocation that needs the VRAM
+ // can succeed; the cache is disabled for the rest of the run.  Returns true when it released anything.
+@@ -429,5 +433,5 @@ bool moe_cache_upload_pageable(void * dst, const void * src_host, size_t size, v
+ bool moe_cache_stage_table(int device, const void * host_src, size_t offset, size_t width, size_t stride_src,
+                            size_t n_copies, void * dst, void * compute_stream, void * copy_stream,
+-                           void * order_event);
++                           void * order_event, uint64_t * order_seq, bool * order_valid);
+ 
+ // Prefill zero-copy L1 hot experts (`MOE_PREFILL_ZERO_COPY_L1=1`, default on, 0 disables).
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 0203d08db..6a90d4f4c 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -195,4 +195,5 @@ llama_build_and_test(test-kq-derived-multistream.cpp LABEL "main behavior")
+ llama_build_and_test(test-moe-cpu-pool.cpp LABEL "main behavior")
+ llama_build_and_test(test-moe-cache-plan.cpp LABEL "main behavior")
++llama_build_and_test(test-moe-event-lifetime.cpp LABEL "main behavior")
+ # draft-aware -sm layer fit balance helper (PR #627): CPU-only, no model/GPU needed.
+ llama_build_and_test(test-fit-draft-balance.cpp LABEL "main behavior")
+diff --git a/tests/test-moe-event-lifetime.cpp b/tests/test-moe-event-lifetime.cpp
+new file mode 100644
+index 000000000..b46918128
+--- /dev/null
++++ b/tests/test-moe-event-lifetime.cpp
+@@ -0,0 +1,1771 @@
++// Release-active CPU-only regression for ggml/src/ggml-cuda/moe-event-lifetime.h.
++// Models the observed HIP lifetime contract: a recorded event keeps a reference to its
++// recording stream, so querying or destroying it after that stream is destroyed is a fault.
++
++#include "../ggml/src/ggml-cuda/moe-event-lifetime.h"
++
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <vector>
++
++#define CHECK(cond)                                                              \
++    do {                                                                         \
++        if (!(cond)) {                                                           \
++            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
++            std::exit(1);                                                        \
++        }                                                                        \
++    } while (0)
++
++struct mock_stream {
++    int id = 0;
++    int generation = 1;
++    bool alive = true;
++};
++
++struct mock_event {
++    int id = 0;
++    mock_stream * record_stream = nullptr;
++    int record_generation = 0;
++    bool recorded = false;
++    bool pending = false;
++    bool destroyed = false;
++};
++
++struct mock_runtime {
++    int next_event_id = 1;
++    int create_calls = 0;
++    int destroy_calls = 0;
++    int sync_calls = 0;
++    int record_calls = 0;
++    int query_calls = 0;
++    int pending_overwrites = 0;
++    bool fail_next_record = false;
++    int faults = 0;
++    std::string last_fault;
++    std::vector<mock_event *> events;
++
++    ~mock_runtime() {
++        for (mock_event * ev : events) {
++            delete ev;
++        }
++    }
++
++    void fault(const char * what) {
++        ++faults;
++        last_fault = what;
++    }
++
++    mock_event * create() {
++        ++create_calls;
++        mock_event * ev = new mock_event();
++        ev->id = next_event_id++;
++        events.push_back(ev);
++        return ev;
++    }
++
++    bool record(mock_event * ev, mock_stream * stream) {
++        if (ev == nullptr || ev->destroyed || (stream != nullptr && !stream->alive)) {
++            fault("record_invalid");
++            return false;
++        }
++        if (fail_next_record) {
++            fail_next_record = false;
++            return false;
++        }
++        // Mirror ROCm/HIP hip_runtime_api.h: re-recording a pending event overwrites its prior
++        // state with undefined ordering between the two outstanding records.
++        if (ev->recorded && ev->pending) {
++            ++pending_overwrites;
++        }
++        ev->record_stream = stream;
++        ev->record_generation = stream != nullptr ? stream->generation : 0;
++        ev->recorded = true;
++        ev->pending = true;
++        ++record_calls;
++        return true;
++    }
++
++    bool query(mock_event * ev) {
++        if (ev == nullptr || ev->destroyed) {
++            fault("query_destroyed");
++            return false;
++        }
++        ++query_calls;
++        if (ev->recorded && ev->record_stream != nullptr) {
++            if (!ev->record_stream->alive ||
++                ev->record_stream->generation != ev->record_generation) {
++                fault("stale_query");
++                return false;
++            }
++        }
++        return !ev->pending;
++    }
++
++    void sync(mock_event * ev) {
++        if (ev == nullptr || ev->destroyed) {
++            fault("sync_destroyed");
++            return;
++        }
++        if (ev->recorded && ev->record_stream != nullptr &&
++            (!ev->record_stream->alive ||
++             ev->record_stream->generation != ev->record_generation)) {
++            fault("sync_after_stream");
++            return;
++        }
++        ev->pending = false;
++        ++sync_calls;
++    }
++
++    void destroy(mock_event * ev) {
++        if (ev == nullptr) {
++            return;
++        }
++        if (ev->destroyed) {
++            fault("double_destroy");
++            return;
++        }
++        if (ev->recorded && ev->record_stream != nullptr &&
++            (!ev->record_stream->alive ||
++             ev->record_stream->generation != ev->record_generation)) {
++            fault("destroy_after_stream");
++            return;
++        }
++        if (ev->pending) {
++            fault("destroy_pending");
++        }
++        ev->destroyed = true;
++        ++destroy_calls;
++    }
++
++    void complete_all() {
++        for (mock_event * ev : events) {
++            if (!ev->destroyed) {
++                ev->pending = false;
++            }
++        }
++    }
++
++    void complete_stream(mock_stream * s) {
++        for (mock_event * ev : events) {
++            if (!ev->destroyed && ev->recorded && ev->record_stream == s) {
++                ev->pending = false;
++            }
++        }
++    }
++
++    int live_events() const {
++        int live = 0;
++        for (const mock_event * ev : events) {
++            if (!ev->destroyed) {
++                ++live;
++            }
++        }
++        return live;
++    }
++
++    void destroy_stream(mock_stream * s, bool enforce_no_live_event = true) {
++        CHECK(s != nullptr);
++        CHECK(s->alive);
++        if (enforce_no_live_event) {
++            for (mock_event * ev : events) {
++                if (!ev->destroyed && ev->recorded && ev->record_stream == s) {
++                    fault("stream_destroyed_with_live_event");
++                    return;
++                }
++            }
++        }
++        s->alive = false;
++    }
++
++    // Reuse the same stream address for a new context, like a runtime allocator reusing a freed
++    // stream object. The generation distinguishes the new stream from the old one.
++    void reuse_stream(mock_stream * s, int id) {
++        CHECK(!s->alive);
++        s->id = id;
++        s->generation++;
++        s->alive = true;
++    }
++};
++
++static mock_runtime * g_mock = nullptr;
++
++struct mock_event_ops {
++    static void * create() {
++        return g_mock->create();
++    }
++    static void destroy(void * ev) {
++        g_mock->destroy((mock_event *) ev);
++    }
++    static bool record(void * ev, void * stream) {
++        return g_mock->record((mock_event *) ev, (mock_stream *) stream);
++    }
++    static bool query(void * ev) {
++        return g_mock->query((mock_event *) ev);
++    }
++    static void sync(void * ev) {
++        g_mock->sync((mock_event *) ev);
++    }
++};
++
++using mock_stream_event = moe_stream_event<void *, mock_event_ops>;
++
++static void test_fixed_reuse_after_stream_destroy() {
++    mock_runtime rt;
++    g_mock = &rt;
++
++    mock_stream stream;
++    stream.id = 1;
++    mock_stream_event ev;
++    CHECK(ev.ensure());
++    void * old_event = ev.ev;
++    CHECK(ev.record(&stream));
++    CHECK(!ev.query());   // in flight
++    CHECK(ev.retire(&stream));
++    CHECK(ev.ev == nullptr);
++    CHECK(!ev.owns(&stream));
++    CHECK(rt.sync_calls == 1);
++    CHECK(rt.destroy_calls == 1);
++    rt.destroy_stream(&stream);
++
++    rt.reuse_stream(&stream, 2);
++    CHECK(ev.ensure());
++    CHECK(ev.ev != old_event);
++    CHECK(ev.record(&stream));
++    rt.complete_all();
++    CHECK(ev.query());
++    CHECK(ev.retire(&stream));
++    rt.destroy_stream(&stream);
++
++    CHECK(rt.faults == 0);
++    CHECK(rt.create_calls == 2);
++    CHECK(rt.destroy_calls == 2);
++    CHECK(rt.sync_calls == 2);
++}
++
++static void test_fixed_query_success_keeps_stream_owner() {
++    mock_runtime rt;
++    g_mock = &rt;
++
++    mock_stream stream;
++    stream.id = 3;
++    mock_stream_event ev;
++    CHECK(ev.ensure());
++    CHECK(ev.record(&stream));
++    rt.complete_all();
++    CHECK(ev.query());
++    CHECK(ev.owns(&stream));   // completed event still owns the recording stream
++    CHECK(ev.retire(&stream));
++    CHECK(rt.sync_calls == 1);
++    rt.destroy_stream(&stream);
++    CHECK(rt.faults == 0);
++}
++
++static void test_fixed_active_same_device_contexts() {
++    mock_runtime rt;
++    g_mock = &rt;
++
++    mock_stream stream_a;
++    mock_stream stream_b;
++    stream_a.id = 10;
++    stream_b.id = 11;
++
++    mock_stream_event ev_a;
++    mock_stream_event ev_b;
++    CHECK(ev_a.ensure());
++    CHECK(ev_b.ensure());
++    CHECK(ev_a.record(&stream_a));
++    CHECK(ev_b.record(&stream_b));
++
++    CHECK(ev_a.retire(&stream_a));
++    rt.destroy_stream(&stream_a);
++    CHECK(ev_b.ev != nullptr);
++    CHECK(ev_b.owns(&stream_b));
++    rt.complete_all();
++    CHECK(ev_b.query());
++    CHECK(ev_b.retire(&stream_b));
++    rt.destroy_stream(&stream_b);
++
++    // A shared per-device event re-recorded by a second context belongs to the latest stream.
++    mock_stream stream_c;
++    mock_stream stream_d;
++    stream_c.id = 12;
++    stream_d.id = 13;
++    mock_stream_event shared;
++    CHECK(shared.ensure());
++    CHECK(shared.record(&stream_c));
++    CHECK(shared.record(&stream_d));
++    CHECK(!shared.retire(&stream_c));
++    rt.destroy_stream(&stream_c);
++    CHECK(shared.owns(&stream_d));
++    CHECK(shared.retire(&stream_d));
++    rt.destroy_stream(&stream_d);
++
++    CHECK(rt.faults == 0);
++}
++
++static void test_fixed_double_destroy_is_safe() {
++    mock_runtime rt;
++    g_mock = &rt;
++
++    mock_stream stream;
++    stream.id = 20;
++    mock_stream_event ev;
++    CHECK(ev.ensure());
++    CHECK(ev.record(&stream));
++    CHECK(ev.retire(&stream));
++    CHECK(!ev.retire(&stream));
++    CHECK(!ev.destroy_now());
++    rt.destroy_stream(&stream);
++    CHECK(rt.destroy_calls == 1);
++    CHECK(rt.faults == 0);
++
++    mock_stream stream2;
++    stream2.id = 21;
++    mock_stream_event ev2;
++    CHECK(ev2.ensure());
++    CHECK(ev2.record(&stream2));
++    CHECK(ev2.destroy_now());
++    CHECK(!ev2.destroy_now());
++    rt.destroy_stream(&stream2);
++    CHECK(rt.destroy_calls == 2);
++    CHECK(rt.faults == 0);
++}
++
++static void test_fixed_many_context_cycles() {
++    mock_runtime rt;
++    g_mock = &rt;
++
++    mock_stream streams[2];
++    streams[0].id = 100;
++    streams[1].id = 101;
++    mock_stream_event events[2];
++    for (int cycle = 0; cycle < 64; ++cycle) {
++        const int idx = cycle & 1;
++        mock_stream & stream = streams[idx];
++        mock_stream_event & ev = events[idx];
++        if (!stream.alive) {
++            rt.reuse_stream(&stream, 200 + cycle);
++        }
++        CHECK(ev.ensure());
++        CHECK(ev.record(&stream));
++        rt.complete_all();
++        CHECK(ev.query());
++        CHECK(ev.retire(&stream));
++        rt.destroy_stream(&stream);
++    }
++    CHECK(rt.faults == 0);
++    CHECK(rt.create_calls == 64);
++    CHECK(rt.destroy_calls == 64);
++}
++
++static void test_legacy_raw_event_fails() {
++    mock_runtime rt;
++    g_mock = &rt;
++
++    mock_stream stream;
++    stream.id = 30;
++    void * raw = mock_event_ops::create();
++    CHECK(mock_event_ops::record(raw, &stream));
++    rt.complete_all();
++    CHECK(mock_event_ops::query(raw));
++
++    // Old code leaves the event alive and does not retire it before stream destruction.
++    rt.destroy_stream(&stream, /*enforce_no_live_event=*/false);
++    rt.reuse_stream(&stream, 31);
++    CHECK(!mock_event_ops::query(raw));
++    CHECK(rt.faults == 1);
++    CHECK(rt.last_fault == "stale_query");
++}
++
++struct mock_bounce_entry {
++    int               owner_ctx = -1;
++    mock_stream_event ev;
++    bool              busy = false;
++    bool              reading = false;
++};
++
++static bool mock_bounce_record(mock_bounce_entry & e, mock_stream * stream, int ctx_id) {
++    if (!e.ev.ensure() || !e.ev.record(stream)) {
++        e.busy = false;
++        return false;
++    }
++    e.owner_ctx = ctx_id;
++    e.busy = true;
++    return true;
++}
++
++static bool mock_bounce_acquire_query(mock_bounce_entry & e) {
++    if (e.reading) {
++        return false;
++    }
++    if (e.busy) {
++        if (e.ev.ev == nullptr || !e.ev.recorded) {
++            e.busy = false;
++        } else {
++            if (!e.ev.query()) {
++                return false;
++            }
++            e.busy = false;
++        }
++    }
++    return true;
++}
++
++static void mock_bounce_retire_stream(std::vector<mock_bounce_entry> & ring, mock_stream * stream) {
++    for (mock_bounce_entry & e : ring) {
++        if (e.ev.retire(stream)) {
++            e.busy = false;
++        }
++    }
++}
++
++static void test_fixed_bounce_ring_stream_destroy(bool shared_ring) {
++    mock_runtime rt;
++    g_mock = &rt;
++
++    // Context A records busy bounce work on S1; surviving context C records busy work on S2.
++    // Model stays alive: S1 is destroyed before context B enters bounce acquire.
++    mock_stream s1; s1.id = shared_ring ? 301 : 401;
++    mock_stream s2; s2.id = shared_ring ? 302 : 402;
++
++    std::vector<mock_bounce_entry> dev_shared(2);
++    std::vector<mock_bounce_entry> table0_own(2);
++    std::vector<mock_bounce_entry> table1_own(2);
++
++    auto & ring_a = shared_ring ? dev_shared : table0_own;
++    auto & ring_c = shared_ring ? dev_shared : table1_own;
++    const size_t slot_a = 0;
++    const size_t slot_c = 1;
++
++    CHECK(mock_bounce_record(ring_a[slot_a], &s1, /*ctx A*/ 1));
++    CHECK(mock_bounce_record(ring_c[slot_c], &s2, /*ctx C*/ 3));
++
++    // Host sync already completed the H2D for S1, yet `busy` remains true and the event still
++    // owns S1 until stream destruction retires it.
++    rt.complete_all();
++    CHECK(ring_a[slot_a].busy);
++    CHECK(ring_a[slot_a].ev.owns(&s1));
++    CHECK(ring_c[slot_c].busy);
++    CHECK(ring_c[slot_c].ev.owns(&s2));
++
++    // Context A teardown retires S1 across both shared and per-table bounce rings.
++    mock_bounce_retire_stream(dev_shared, &s1);
++    mock_bounce_retire_stream(table0_own, &s1);
++    mock_bounce_retire_stream(table1_own, &s1);
++    rt.destroy_stream(&s1);
++
++    // Context B acquires from the same ring: slot_a must be reusable with ZERO stale queries.
++    const int queries_before = rt.query_calls;
++    CHECK(mock_bounce_acquire_query(ring_a[slot_a]));
++    CHECK(rt.query_calls == queries_before);
++    CHECK(ring_a[slot_a].ev.ev == nullptr);
++    CHECK(!ring_a[slot_a].busy);
++
++    // Surviving context C's busy entry on S2 MUST remain intact and queryable.
++    CHECK(ring_c[slot_c].ev.ev != nullptr);
++    CHECK(ring_c[slot_c].ev.owns(&s2));
++    CHECK(ring_c[slot_c].busy);
++    CHECK(mock_bounce_acquire_query(ring_c[slot_c]));
++    CHECK(rt.query_calls == queries_before + 1);
++    CHECK(!ring_c[slot_c].busy);
++
++    // Context B reuses slot_a on a reused stream object (new generation) cleanly.
++    rt.reuse_stream(&s1, shared_ring ? 303 : 403);
++    CHECK(mock_bounce_record(ring_a[slot_a], &s1, /*ctx B*/ 2));
++    CHECK(ring_a[slot_a].ev.owns(&s1));
++    CHECK(ring_a[slot_a].busy);
++
++    mock_bounce_retire_stream(dev_shared, &s1);
++    mock_bounce_retire_stream(table0_own, &s1);
++    mock_bounce_retire_stream(table1_own, &s1);
++    rt.destroy_stream(&s1);
++
++    mock_bounce_retire_stream(dev_shared, &s2);
++    mock_bounce_retire_stream(table0_own, &s2);
++    mock_bounce_retire_stream(table1_own, &s2);
++    rt.destroy_stream(&s2);
++
++    CHECK(rt.faults == 0);
++}
++
++static void test_legacy_bounce_ring_stale_query_fails(bool shared_ring) {
++    mock_runtime rt;
++    g_mock = &rt;
++
++    mock_stream s1; s1.id = shared_ring ? 501 : 601;
++    std::vector<mock_bounce_entry> dev_shared(1);
++    std::vector<mock_bounce_entry> table0_own(1);
++    auto & ring = shared_ring ? dev_shared : table0_own;
++
++    CHECK(mock_bounce_record(ring[0], &s1, /*ctx A*/ 1));
++    rt.complete_all();
++    // Legacy bug: moe_cache_stream_destroyed did NOT retire shared or per-table bounce ring events.
++    rt.destroy_stream(&s1, /*enforce_no_live_event=*/false);
++    // Next context enters bounce acquire and queries the stale drain event.
++    CHECK(!mock_bounce_acquire_query(ring[0]));
++    CHECK(rt.faults == 1);
++    CHECK(rt.last_fault == "stale_query");
++}
++
++static int run_legacy_mode() {
++    mock_runtime rt;
++    g_mock = &rt;
++
++    mock_stream stream;
++    stream.id = 40;
++    void * raw = mock_event_ops::create();
++    CHECK(mock_event_ops::record(raw, &stream));
++    rt.complete_all();
++    CHECK(mock_event_ops::query(raw));
++    rt.destroy_stream(&stream, /*enforce_no_live_event=*/false);
++    const bool query_ok = mock_event_ops::query(raw);
++    std::printf("LEGACY PATH: query_ok=%d fault=%s\n", query_ok ? 1 : 0, rt.last_fault.c_str());
++    return query_ok ? 0 : 1;
++}
++
++static int run_legacy_bounce_mode(bool shared_ring) {
++    mock_runtime rt;
++    g_mock = &rt;
++
++    mock_stream s1; s1.id = shared_ring ? 701 : 702;
++    std::vector<mock_bounce_entry> ring(1);
++    CHECK(mock_bounce_record(ring[0], &s1, /*ctx A*/ 1));
++    rt.complete_all();
++    rt.destroy_stream(&s1, /*enforce_no_live_event=*/false);
++    const bool ok = mock_bounce_acquire_query(ring[0]);
++    std::printf("LEGACY BOUNCE (%s): query_ok=%d fault=%s\n",
++                shared_ring ? "shared" : "per-table", ok ? 1 : 0, rt.last_fault.c_str());
++    return ok ? 0 : 1;
++}
++
++// -------------------------------------------------------------------------
++// Span ring (shared row 0), pool slot_ev, cold_stream_ev, sink post_compute,
++// and split_cold lifetime tests (Stage 5 P1 closure).
++// -------------------------------------------------------------------------
++
++struct mock_span_buf {
++    mock_stream_event ev_dev[4];
++    mock_stream *     ev_stream[4] = {};
++    uint32_t          ev_mask      = 0;
++    int               ev_device    = -1;
++    bool              busy         = false;
++    bool              reading      = false;
++};
++
++static bool mock_span_record(mock_span_buf & b, int phys, mock_stream * stream) {
++    if (!b.ev_dev[phys].ensure() || !b.ev_dev[phys].record(stream)) {
++        return false;
++    }
++    b.ev_mask |= (1u << (unsigned) phys);
++    b.ev_stream[phys] = stream;
++    b.ev_device = phys;
++    b.busy = true;
++    return true;
++}
++
++static bool mock_span_poll_drained(mock_span_buf & b) {
++    if (b.reading) {
++        return false;
++    }
++    if (b.ev_mask == 0) {
++        b.busy = false;
++        return true;
++    }
++    uint32_t mask = b.ev_mask;
++    for (int d = 0; d < 4 && mask != 0; ++d) {
++        const uint32_t bit = 1u << (unsigned) d;
++        if ((mask & bit) == 0) {
++            continue;
++        }
++        mask &= ~bit;
++        if (b.ev_dev[d].ev == nullptr || !b.ev_dev[d].recorded) {
++            b.ev_mask &= ~bit;
++            b.ev_stream[d] = nullptr;
++            continue;
++        }
++        if (b.ev_dev[d].query()) {
++            b.ev_mask &= ~bit;
++            b.ev_stream[d] = nullptr;
++        }
++    }
++    if (b.ev_mask == 0) {
++        b.busy = false;
++        return true;
++    }
++    return false;
++}
++
++static int mock_span_retire_stream(mock_span_buf grid[4][2], const int used[4], int phys, mock_stream * stream) {
++    int retired = 0;
++    const uint32_t bit = 1u << (unsigned) phys;
++    for (int row = 0; row < 4; ++row) {
++        for (int i = 0; i < used[row]; ++i) {
++            mock_span_buf & b = grid[row][i];
++            if (b.ev_dev[phys].retire(stream)) {
++                b.ev_stream[phys] = nullptr;
++                b.ev_mask &= ~bit;
++                if (b.ev_device == phys) {
++                    b.ev_device = -1;
++                }
++                if (b.ev_mask == 0 && !b.reading) {
++                    b.busy = false;
++                }
++                ++retired;
++            }
++        }
++    }
++    return retired;
++}
++
++static void test_fixed_span_ring_shared_row0() {
++    mock_runtime rt;
++    g_mock = &rt;
++
++    // Shared span ring places all devices in row 0; dev 1's stream A is destroyed while dev 0's
++    // surviving stream C stays active on the same buffer entry (and another entry on dev 1).
++    mock_span_buf grid[4][2];
++    const int used[4] = { 2, 0, 0, 0 };
++    mock_stream s_a; s_a.id = 801;
++    mock_stream s_c_dev0; s_c_dev0.id = 802;
++    mock_stream s_c_dev1; s_c_dev1.id = 803;
++
++    CHECK(mock_span_record(grid[0][0], /*phys=*/1, &s_a));
++    CHECK(mock_span_record(grid[0][0], /*phys=*/0, &s_c_dev0));
++    CHECK(mock_span_record(grid[0][1], /*phys=*/1, &s_c_dev1));
++    rt.complete_all();
++
++    // Retiring dev 1 / s_a must scan row 0 even though phys==1, retire only s_a, keep s_c_dev0
++    // (so grid[0][0].busy remains true) and keep grid[0][1] intact.
++    CHECK(mock_span_retire_stream(grid, used, /*phys=*/1, &s_a) == 1);
++    rt.destroy_stream(&s_a);
++    CHECK(grid[0][0].ev_dev[1].ev == nullptr);
++    CHECK(grid[0][0].ev_stream[1] == nullptr);
++    CHECK((grid[0][0].ev_mask & (1u << 1)) == 0u);
++    CHECK((grid[0][0].ev_mask & (1u << 0)) != 0u);
++    CHECK(grid[0][0].busy);
++    CHECK(grid[0][1].ev_dev[1].owns(&s_c_dev1));
++
++    // Context B polls both entries: zero stale queries, surviving streams drain cleanly.
++    CHECK(mock_span_poll_drained(grid[0][0]));
++    CHECK(!grid[0][0].busy);
++    CHECK(mock_span_poll_drained(grid[0][1]));
++    CHECK(!grid[0][1].busy);
++
++    // Generation reuse on s_a's address works cleanly on grid[0][0].
++    rt.reuse_stream(&s_a, 804);
++    CHECK(mock_span_record(grid[0][0], /*phys=*/1, &s_a));
++    CHECK(mock_span_retire_stream(grid, used, /*phys=*/1, &s_a) == 1);
++    rt.destroy_stream(&s_a);
++    CHECK(mock_span_retire_stream(grid, used, /*phys=*/0, &s_c_dev0) == 1);
++    rt.destroy_stream(&s_c_dev0);
++    CHECK(mock_span_retire_stream(grid, used, /*phys=*/1, &s_c_dev1) == 1);
++    rt.destroy_stream(&s_c_dev1);
++    CHECK(rt.faults == 0);
++}
++
++struct mock_host_pool {
++    static constexpr int MAX_COLD_DIRTY_STREAMS = 8;
++    struct cold_stream_fence {
++        mock_stream *     stream = nullptr;
++        mock_stream_event ev[2];
++        int               next = 0;
++    };
++    int slots = 2;
++    uint32_t sink_dev_mask = 0x3u;
++    std::vector<mock_stream_event> slot_ev;
++    std::vector<uint32_t> slot_need_cold_drain;
++    cold_stream_fence cold_fences[4][MAX_COLD_DIRTY_STREAMS];
++    int               cold_fence_count[4]                                  = {};
++    bool              cold_stream_dirty[4]                                 = {};
++    mock_stream *     cold_stream_dirty_streams[4][MAX_COLD_DIRTY_STREAMS] = {};
++    int               cold_stream_dirty_count[4]                           = {};
++    bool              cold_stream_dirty_overflow[4]                        = {};
++
++    mock_host_pool() : slot_ev((size_t) slots * 4), slot_need_cold_drain((size_t) slots, 0u) {}
++
++    void clear_all_cold_dirty(int d) {
++        for (int i = 0; i < MAX_COLD_DIRTY_STREAMS; ++i) {
++            cold_stream_dirty_streams[d][i] = nullptr;
++        }
++        cold_stream_dirty_count[d]    = 0;
++        cold_stream_dirty_overflow[d] = false;
++        cold_stream_dirty[d]          = false;
++    }
++
++    void mark_cold_dirty(int d, mock_stream * st) {
++        if (st == nullptr) {
++            cold_stream_dirty_overflow[d] = true;
++        } else {
++            bool found = false;
++            const int n = cold_stream_dirty_count[d];
++            for (int i = 0; i < n; ++i) {
++                if (cold_stream_dirty_streams[d][i] == st) {
++                    found = true;
++                    break;
++                }
++            }
++            if (!found) {
++                if (n < MAX_COLD_DIRTY_STREAMS) {
++                    cold_stream_dirty_streams[d][n] = st;
++                    cold_stream_dirty_count[d]      = n + 1;
++                } else {
++                    cold_stream_dirty_overflow[d] = true;
++                }
++            }
++        }
++        cold_stream_dirty[d] = true;
++    }
++
++    bool has_cold_dirty_stream(int d, mock_stream * st) const {
++        if (st == nullptr) { return false; }
++        const int n = cold_stream_dirty_count[d];
++        for (int i = 0; i < n; ++i) {
++            if (cold_stream_dirty_streams[d][i] == st) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    void clear_cold_dirty_stream(int d, mock_stream * st) {
++        if (st == nullptr) { return; }
++        int n = cold_stream_dirty_count[d];
++        for (int i = 0; i < n; ) {
++            if (cold_stream_dirty_streams[d][i] == st) {
++                for (int m = i + 1; m < n; ++m) {
++                    cold_stream_dirty_streams[d][m - 1] = cold_stream_dirty_streams[d][m];
++                }
++                --n;
++                cold_stream_dirty_streams[d][n] = nullptr;
++            } else {
++                ++i;
++            }
++        }
++        cold_stream_dirty_count[d] = n;
++        cold_stream_dirty[d] = (n > 0 || cold_stream_dirty_overflow[d]);
++    }
++
++    bool record_slot(int s, int d, mock_stream * st) {
++        const size_t idx = (size_t) s * 4 + (size_t) d;
++        return slot_ev[idx].ensure() && slot_ev[idx].record(st);
++    }
++    bool slot_drained(int s) const {
++        for (int d = 0; d < 4; ++d) {
++            const size_t idx = (size_t) s * 4 + (size_t) d;
++            if (slot_ev[idx].ev == nullptr || !slot_ev[idx].recorded) {
++                continue;
++            }
++            if (!slot_ev[idx].query()) {
++                return false;
++            }
++        }
++        if (s >= 0 && (size_t) s < slot_need_cold_drain.size() && slot_need_cold_drain[(size_t) s] != 0u) {
++            if (!cold_drained(slot_need_cold_drain[(size_t) s])) {
++                return false;
++            }
++        }
++        return true;
++    }
++    bool fence_cold_streams_on_slot(int s, int skip_dev) {
++        for (int d = 0; d < 4; ++d) {
++            if (d == skip_dev || (sink_dev_mask & (1u << d)) == 0u) { continue; }
++            mock_stream * snap[MAX_COLD_DIRTY_STREAMS] = {};
++            int n_snap = 0;
++            for (int i = 0; i < cold_fence_count[d]; ++i) {
++                mock_stream * st = cold_fences[d][i].stream;
++                if (st != nullptr) { snap[n_snap++] = st; }
++            }
++            if (n_snap == 0) { continue; }
++            const size_t ev_idx = (s >= 0) ? ((size_t) s * 4 + (size_t) d) : slot_ev.size();
++            const bool ev_idx_ok = (s >= 0 && ev_idx < slot_ev.size());
++            if (n_snap == 1 && ev_idx_ok && ev_drained(slot_ev[ev_idx])) {
++                if (!record_slot(s, d, snap[0])) {
++                    mark_cold_dirty(d, snap[0]);
++                    if (s >= 0 && (size_t) s < slot_need_cold_drain.size()) {
++                        slot_need_cold_drain[(size_t) s] |= (1u << d);
++                    }
++                    return false;
++                }
++                (void) record_cold(d, snap[0]);
++            } else {
++                for (int i = 0; i < n_snap; ++i) {
++                    (void) record_cold(d, snap[i]);
++                }
++                if (s >= 0 && (size_t) s < slot_need_cold_drain.size()) {
++                    slot_need_cold_drain[(size_t) s] |= (1u << d);
++                }
++            }
++        }
++        return true;
++    }
++    static bool ev_drained(const mock_stream_event & e) {
++        return e.ev == nullptr || !e.recorded || e.query();
++    }
++    int find_cold_fence(int d, mock_stream * st) const {
++        for (int i = 0; i < cold_fence_count[d]; ++i) {
++            if (cold_fences[d][i].stream == st) { return i; }
++        }
++        return -1;
++    }
++    bool record_cold(int d, mock_stream * st) {
++        if (st == nullptr) {
++            mark_cold_dirty(d, st);
++            return false;
++        }
++        int idx = find_cold_fence(d, st);
++        if (idx < 0) {
++            const int n = cold_fence_count[d];
++            if (n < MAX_COLD_DIRTY_STREAMS) {
++                idx = n;
++                cold_fence_count[d] = n + 1;
++                cold_fences[d][idx] = cold_stream_fence{};
++                cold_fences[d][idx].stream = st;
++            } else {
++                int evict_idx = -1;
++                for (int i = 0; i < MAX_COLD_DIRTY_STREAMS; ++i) {
++                    const auto & cf = cold_fences[d][i];
++                    if (!has_cold_dirty_stream(d, cf.stream) &&
++                        ev_drained(cf.ev[0]) && ev_drained(cf.ev[1])) {
++                        evict_idx = i;
++                        break;
++                    }
++                }
++                if (evict_idx < 0) {
++                    for (int i = 0; i < MAX_COLD_DIRTY_STREAMS; ++i) {
++                        if (!has_cold_dirty_stream(d, cold_fences[d][i].stream)) {
++                            evict_idx = i;
++                            break;
++                        }
++                    }
++                    if (evict_idx < 0) { evict_idx = 0; }
++                    auto & fe = cold_fences[d][evict_idx];
++                    for (int k = 0; k < 2; ++k) {
++                        if (fe.ev[k].ev != nullptr && fe.ev[k].recorded) {
++                            g_mock->sync((mock_event *) fe.ev[k].ev);
++                            fe.ev[k].recorded = false;
++                        }
++                    }
++                }
++                auto & fe = cold_fences[d][evict_idx];
++                (void) fe.ev[0].destroy_now();
++                (void) fe.ev[1].destroy_now();
++                for (int m = evict_idx + 1; m < MAX_COLD_DIRTY_STREAMS; ++m) {
++                    cold_fences[d][m - 1] = cold_fences[d][m];
++                }
++                idx = MAX_COLD_DIRTY_STREAMS - 1;
++                cold_fences[d][idx] = cold_stream_fence{};
++                cold_fences[d][idx].stream = st;
++            }
++        }
++        auto & f = cold_fences[d][idx];
++        int slot_k = -1;
++        if (ev_drained(f.ev[0])) {
++            slot_k = 0;
++        } else if (ev_drained(f.ev[1])) {
++            slot_k = 1;
++        } else {
++            const int oldest = (f.next & 1);
++            g_mock->sync((mock_event *) f.ev[oldest].ev);
++            f.ev[oldest].recorded = false;
++            slot_k = oldest;
++        }
++        if (!f.ev[slot_k].ensure() || !f.ev[slot_k].record(st)) {
++            mark_cold_dirty(d, st);
++            return false;
++        }
++        f.next = (slot_k + 1) & 1;
++        clear_cold_dirty_stream(d, st);
++        return true;
++    }
++    bool cold_drained(uint32_t mask) const {
++        for (int d = 0; d < 4; ++d) {
++            if ((mask & (1u << d)) == 0u) { continue; }
++            if (cold_stream_dirty[d]) { return false; }
++            for (int i = 0; i < cold_fence_count[d]; ++i) {
++                const auto & f = cold_fences[d][i];
++                if (!ev_drained(f.ev[0]) || !ev_drained(f.ev[1])) { return false; }
++            }
++        }
++        return true;
++    }
++    int retire_stream(int d, mock_stream * st, int * out_cold, bool legacy_clear_any_dirty = false) {
++        int slot_ret = 0;
++        for (int s = 0; s < slots; ++s) {
++            const size_t idx = (size_t) s * 4 + (size_t) d;
++            if (slot_ev[idx].retire(st)) {
++                ++slot_ret;
++            }
++        }
++        int cold_ret = 0;
++        int n_cf = cold_fence_count[d];
++        bool cold_stream_match = false;
++        for (int i = 0; i < n_cf; ) {
++            auto & cf = cold_fences[d][i];
++            if (cf.ev[0].retire(st)) { ++cold_ret; }
++            if (cf.ev[1].retire(st)) { ++cold_ret; }
++            if (cf.stream == st) {
++                if (cf.ev[0].ev != nullptr) {
++                    (void) cf.ev[0].destroy_now();
++                }
++                if (cf.ev[1].ev != nullptr) {
++                    (void) cf.ev[1].destroy_now();
++                }
++                cold_stream_match = true;
++                for (int m = i + 1; m < n_cf; ++m) {
++                    cold_fences[d][m - 1] = cold_fences[d][m];
++                }
++                --n_cf;
++                cold_fences[d][n_cf] = cold_stream_fence{};
++            } else {
++                ++i;
++            }
++        }
++        cold_fence_count[d] = n_cf;
++        const bool was_dirty = has_cold_dirty_stream(d, st);
++        if (legacy_clear_any_dirty) {
++            if (cold_stream_match && cold_stream_dirty[d]) {
++                clear_all_cold_dirty(d);
++            }
++        } else {
++            if (was_dirty) {
++                clear_cold_dirty_stream(d, st);
++            }
++        }
++        if (out_cold != nullptr) {
++            *out_cold += cold_ret;
++        }
++        return slot_ret;
++    }
++};
++
++static void test_fixed_pool_slot_and_cold_stream() {
++    mock_runtime rt;
++    g_mock = &rt;
++
++    mock_host_pool pool;
++    mock_stream s_a; s_a.id = 810;
++    mock_stream s_c; s_c.id = 811;
++
++    CHECK(pool.record_slot(0, 0, &s_a));
++    CHECK(pool.record_slot(1, 0, &s_c));
++    CHECK(pool.record_cold(0, &s_a));
++    pool.mark_cold_dirty(0, &s_a); // simulate capturing/failed cold record on s_a
++    rt.complete_all();
++
++    int cold_ret = 0;
++    CHECK(pool.retire_stream(0, &s_a, &cold_ret) == 1);
++    CHECK(cold_ret == 1);
++    rt.destroy_stream(&s_a);
++
++    // Slot 0 is now retired (no stale query); slot 1 on surviving s_c stays intact and queryable.
++    const int q_before = rt.query_calls;
++    CHECK(pool.slot_drained(0));
++    CHECK(rt.query_calls == q_before);
++    CHECK(pool.slot_ev[1 * 4 + 0].owns(&s_c));
++    CHECK(pool.slot_drained(1));
++    CHECK(rt.query_calls == q_before + 1);
++
++    // cold_stream_dirty owned by s_a must be cleared and its fence removed so pool is not wedged.
++    CHECK(pool.cold_fence_count[0] == 0);
++    CHECK(!pool.cold_stream_dirty[0]);
++    CHECK(pool.cold_stream_dirty_count[0] == 0);
++    CHECK(!pool.cold_stream_dirty_overflow[0]);
++    CHECK(pool.cold_drained(1u));
++
++    // Reuse stream address with new generation.
++    rt.reuse_stream(&s_a, 812);
++    CHECK(pool.record_slot(0, 0, &s_a));
++    CHECK(pool.record_cold(0, &s_a));
++    cold_ret = 0;
++    CHECK(pool.retire_stream(0, &s_a, &cold_ret) == 1);
++    CHECK(cold_ret == 1);
++    rt.destroy_stream(&s_a);
++    CHECK(pool.retire_stream(0, &s_c, &cold_ret) == 1);
++    rt.destroy_stream(&s_c);
++    CHECK(rt.faults == 0);
++}
++
++static void test_fixed_cold_dirty_cross_stream_isolation() {
++    mock_runtime rt;
++    g_mock = &rt;
++
++    mock_host_pool pool;
++    mock_stream s_a; s_a.id = 815;
++    mock_stream s_c; s_c.id = 816;
++
++    // Stream A records cold fence so cold_fences[0] holds s_a.
++    CHECK(pool.record_cold(0, &s_a));
++    // Stream C fails to record a slot fence after submitting work on the same device/pool;
++    // cold_fences[0] still holds A, while dirty belongs to surviving stream C.
++    pool.mark_cold_dirty(0, &s_c);
++    CHECK(pool.find_cold_fence(0, &s_a) >= 0);
++    CHECK(pool.cold_stream_dirty[0]);
++    CHECK(pool.cold_stream_dirty_count[0] == 1);
++    CHECK(!pool.cold_stream_dirty_overflow[0]);
++    CHECK(pool.has_cold_dirty_stream(0, &s_c));
++
++    // A later successful cold fence on A must NOT clear C's dirty flag or overwrite pending ev.
++    CHECK(pool.record_cold(0, &s_a));
++    CHECK(rt.pending_overwrites == 0);
++    CHECK(pool.cold_stream_dirty[0]);
++    CHECK(pool.cold_stream_dirty_count[0] == 1);
++    CHECK(!pool.cold_drained(1u));
++
++    // Destroying A retires A's cold fence events and removes A's slot,
++    // but must preserve C's dirty flag so slot reclamation stays blocked.
++    int cold_ret = 0;
++    CHECK(pool.retire_stream(0, &s_a, &cold_ret) == 0);
++    CHECK(cold_ret == 2); // s_a recorded twice while first event was still pending (double-buffered)
++    rt.destroy_stream(&s_a);
++    CHECK(pool.find_cold_fence(0, &s_a) < 0);
++    CHECK(pool.cold_fence_count[0] == 0);
++    CHECK(pool.cold_stream_dirty[0]);
++    CHECK(pool.cold_stream_dirty_count[0] == 1);
++    CHECK(pool.has_cold_dirty_stream(0, &s_c));
++    CHECK(!pool.cold_drained(1u));
++
++    // Once C itself completes and is retired, drain opens without inflating retired_cold.
++    cold_ret = 0;
++    CHECK(pool.retire_stream(0, &s_c, &cold_ret) == 0);
++    CHECK(cold_ret == 0); // pure dirty-owner sync/clear must not inflate retired_cold event count
++    rt.destroy_stream(&s_c);
++    CHECK(!pool.cold_stream_dirty[0]);
++    CHECK(pool.cold_stream_dirty_count[0] == 0);
++    CHECK(!pool.cold_stream_dirty_overflow[0]);
++    CHECK(pool.cold_drained(1u));
++
++    // Multi-stream dirty {C2, D} recovery path 1 (per-stream completion, NO pending overwrite):
++    // C2 re-records (pending), then D re-records (pending); dirty clears, drained stays false.
++    mock_stream s_c2; s_c2.id = 817;
++    mock_stream s_d;  s_d.id  = 818;
++    pool.mark_cold_dirty(0, &s_c2);
++    pool.mark_cold_dirty(0, &s_d);
++    pool.mark_cold_dirty(0, &s_c2); // duplicate mark must not grow set
++    CHECK(pool.cold_stream_dirty[0]);
++    CHECK(pool.cold_stream_dirty_count[0] == 2);
++    CHECK(!pool.cold_stream_dirty_overflow[0]);
++    CHECK(pool.record_cold(0, &s_c2)); // C2 pending
++    CHECK(pool.cold_stream_dirty[0]);
++    CHECK(pool.cold_stream_dirty_count[0] == 1);
++    CHECK(!pool.has_cold_dirty_stream(0, &s_c2));
++    CHECK(pool.has_cold_dirty_stream(0, &s_d));
++    CHECK(!pool.cold_drained(1u));
++    CHECK(pool.record_cold(0, &s_d));  // D pending (separate slot, must NOT overwrite C2)
++    CHECK(rt.pending_overwrites == 0);
++    CHECK(!pool.cold_stream_dirty[0]);
++    CHECK(pool.cold_stream_dirty_count[0] == 0);
++    CHECK(pool.cold_fence_count[0] == 2);
++    CHECK(!pool.cold_drained(1u));
++    // Subcase 1: complete D ONLY while C2 is still pending -> drain MUST stay blocked.
++    rt.complete_stream(&s_d);
++    CHECK(!pool.cold_drained(1u));
++    // Now complete C2 -> drain recovers cleanly.
++    rt.complete_stream(&s_c2);
++    CHECK(pool.cold_drained(1u));
++
++    // Subcase 2: {C2, D} both re-recorded pending, retire & destroy D ONLY while C2 stays pending.
++    pool.mark_cold_dirty(0, &s_c2);
++    pool.mark_cold_dirty(0, &s_d);
++    CHECK(pool.record_cold(0, &s_c2));
++    CHECK(pool.record_cold(0, &s_d));
++    CHECK(rt.pending_overwrites == 0);
++    CHECK(!pool.cold_stream_dirty[0]);
++    CHECK(!pool.cold_drained(1u));
++    cold_ret = 0;
++    CHECK(pool.retire_stream(0, &s_d, &cold_ret) == 0);
++    CHECK(cold_ret == 1);
++    rt.destroy_stream(&s_d);
++    CHECK(pool.find_cold_fence(0, &s_d) < 0);
++    CHECK(pool.find_cold_fence(0, &s_c2) >= 0);
++    CHECK(!pool.cold_drained(1u)); // C2 still pending!
++    rt.complete_stream(&s_c2);
++    CHECK(pool.cold_drained(1u));
++    cold_ret = 0;
++    CHECK(pool.retire_stream(0, &s_c2, &cold_ret) == 0);
++    CHECK(cold_ret == 1);
++    rt.destroy_stream(&s_c2);
++    CHECK(pool.cold_fence_count[0] == 0);
++    CHECK(pool.cold_drained(1u));
++
++    // Same-stream double-buffer + 3rd-record oldest-sync fallback (zero pending overwrites).
++    rt.reuse_stream(&s_c2, 819);
++    CHECK(pool.record_cold(0, &s_c2)); // ev[0] pending
++    CHECK(pool.record_cold(0, &s_c2)); // ev[1] pending
++    const int syncs_before_3rd = rt.sync_calls;
++    CHECK(pool.record_cold(0, &s_c2)); // syncs oldest ev[0], re-records ev[0]
++    CHECK(rt.sync_calls == syncs_before_3rd + 1);
++    CHECK(rt.pending_overwrites == 0);
++    rt.complete_stream(&s_c2);
++    CHECK(pool.cold_drained(1u));
++    cold_ret = 0;
++    CHECK(pool.retire_stream(0, &s_c2, &cold_ret) == 0);
++    CHECK(cold_ret == 2);
++    rt.destroy_stream(&s_c2);
++
++    // Multi-stream dirty {C3, D3} recovery path 2: retiring C3 then D3 sequentially.
++    mock_stream s_c3; s_c3.id = 822;
++    mock_stream s_d3; s_d3.id = 823;
++    pool.mark_cold_dirty(0, &s_c3);
++    pool.mark_cold_dirty(0, &s_d3);
++    CHECK(pool.cold_stream_dirty_count[0] == 2);
++    cold_ret = 0;
++    CHECK(pool.retire_stream(0, &s_c3, &cold_ret) == 0);
++    CHECK(cold_ret == 0);
++    rt.destroy_stream(&s_c3);
++    CHECK(pool.cold_stream_dirty[0]);
++    CHECK(pool.cold_stream_dirty_count[0] == 1);
++    CHECK(pool.has_cold_dirty_stream(0, &s_d3));
++    CHECK(!pool.cold_drained(1u));
++    cold_ret = 0;
++    CHECK(pool.retire_stream(0, &s_d3, &cold_ret) == 0);
++    CHECK(cold_ret == 0);
++    rt.destroy_stream(&s_d3);
++    CHECK(pool.cold_fence_count[0] == 0);
++    CHECK(!pool.cold_stream_dirty[0]);
++    CHECK(pool.cold_stream_dirty_count[0] == 0);
++    CHECK(!pool.cold_stream_dirty_overflow[0]);
++    CHECK(pool.cold_drained(1u));
++
++    // > MAX_COLD_DIRTY_STREAMS distinct active fence streams (FIFO sync fallback, no overwrite).
++    mock_stream fence_streams[mock_host_pool::MAX_COLD_DIRTY_STREAMS + 1];
++    for (int i = 0; i < mock_host_pool::MAX_COLD_DIRTY_STREAMS; ++i) {
++        fence_streams[i].id = 860 + i;
++        CHECK(pool.record_cold(0, &fence_streams[i]));
++    }
++    CHECK(pool.cold_fence_count[0] == mock_host_pool::MAX_COLD_DIRTY_STREAMS);
++    const int syncs_before_evict = rt.sync_calls;
++    fence_streams[mock_host_pool::MAX_COLD_DIRTY_STREAMS].id = 870;
++    CHECK(pool.record_cold(0, &fence_streams[mock_host_pool::MAX_COLD_DIRTY_STREAMS]));
++    CHECK(rt.sync_calls >= syncs_before_evict + 1);
++    CHECK(rt.pending_overwrites == 0);
++    CHECK(pool.cold_fence_count[0] == mock_host_pool::MAX_COLD_DIRTY_STREAMS);
++    CHECK(pool.find_cold_fence(0, &fence_streams[0]) < 0);
++    CHECK(pool.find_cold_fence(0, &fence_streams[mock_host_pool::MAX_COLD_DIRTY_STREAMS]) >= 0);
++    // Clean up all fence streams (stream 0 already had its event destroyed on eviction).
++    for (int i = 0; i < mock_host_pool::MAX_COLD_DIRTY_STREAMS + 1; ++i) {
++        cold_ret = 0;
++        (void) pool.retire_stream(0, &fence_streams[i], &cold_ret);
++        rt.destroy_stream(&fence_streams[i]);
++    }
++    CHECK(pool.cold_fence_count[0] == 0);
++    CHECK(pool.cold_drained(1u));
++
++    // Overflow safety: > MAX_COLD_DIRTY_STREAMS keeps dirty=true until full clear.
++    mock_stream extra_streams[mock_host_pool::MAX_COLD_DIRTY_STREAMS + 1];
++    for (int i = 0; i < mock_host_pool::MAX_COLD_DIRTY_STREAMS + 1; ++i) {
++        extra_streams[i].id = 840 + i;
++        pool.mark_cold_dirty(0, &extra_streams[i]);
++    }
++    CHECK(pool.cold_stream_dirty_count[0] == mock_host_pool::MAX_COLD_DIRTY_STREAMS);
++    CHECK(pool.cold_stream_dirty_overflow[0]);
++    CHECK(pool.cold_stream_dirty[0]);
++    for (int i = 0; i < mock_host_pool::MAX_COLD_DIRTY_STREAMS + 1; ++i) {
++        pool.clear_cold_dirty_stream(0, &extra_streams[i]);
++    }
++    CHECK(pool.cold_stream_dirty_count[0] == 0);
++    CHECK(pool.cold_stream_dirty_overflow[0]);
++    CHECK(pool.cold_stream_dirty[0]);
++    CHECK(!pool.cold_drained(1u));
++    pool.clear_all_cold_dirty(0);
++    CHECK(!pool.cold_stream_dirty_overflow[0]);
++    CHECK(!pool.cold_stream_dirty[0]);
++    CHECK(pool.cold_drained(1u));
++
++    // Explicit nullptr overflow safety: mark_cold_dirty(0, nullptr) latches overflow and blocks
++    // drain even after clearing non-null streams; only clear_all_cold_dirty clears it.
++    mock_stream s_nonnull; s_nonnull.id = 880;
++    pool.mark_cold_dirty(0, &s_nonnull);
++    pool.mark_cold_dirty(0, nullptr);
++    CHECK(pool.cold_stream_dirty_overflow[0]);
++    CHECK(pool.cold_stream_dirty[0]);
++    CHECK(!pool.cold_drained(1u));
++    pool.clear_cold_dirty_stream(0, &s_nonnull);
++    CHECK(pool.cold_stream_dirty_count[0] == 0);
++    CHECK(pool.cold_stream_dirty_overflow[0]);
++    CHECK(pool.cold_stream_dirty[0]);
++    CHECK(!pool.cold_drained(1u));
++    pool.clear_all_cold_dirty(0);
++    CHECK(!pool.cold_stream_dirty_overflow[0]);
++    CHECK(!pool.cold_stream_dirty[0]);
++    CHECK(pool.cold_drained(1u));
++
++    CHECK(rt.pending_overwrites == 0);
++    CHECK(rt.faults == 0);
++}
++
++static void test_fixed_peer_multistream_slot_fence() {
++    mock_runtime rt;
++    g_mock = &rt;
++
++    mock_host_pool pool;
++    pool.sink_dev_mask = (1u << 0) | (1u << 1);
++    mock_stream s_c2; s_c2.id = 885;
++    mock_stream s_d;  s_d.id  = 886;
++
++    // Peer device 1 has two active fence streams {C2, D}.
++    CHECK(pool.record_cold(1, &s_c2));
++    CHECK(pool.record_cold(1, &s_d));
++    CHECK(pool.cold_fence_count[1] == 2);
++
++    // Device 0 fences peer cold streams onto slot 0 via production helper logic.
++    // Must NOT write slot_ev[0, 1] twice; must record each stream in cold_fences[1] and latch
++    // slot_need_cold_drain[0] |= (1u << 1).
++    CHECK(pool.fence_cold_streams_on_slot(/*s=*/0, /*skip_dev=*/0));
++    CHECK(rt.pending_overwrites == 0);
++    CHECK(pool.slot_ev[0 * 4 + 1].ev == nullptr);
++    CHECK((pool.slot_need_cold_drain[0] & (1u << 1)) != 0u);
++    CHECK(!pool.slot_drained(0));
++
++    // Completing ONLY D while C2 stays pending MUST keep slot_drained(0) == false.
++    rt.complete_stream(&s_d);
++    CHECK(!pool.slot_drained(0));
++    // Completing C2 releases slot_drained(0).
++    rt.complete_stream(&s_c2);
++    CHECK(pool.slot_drained(0));
++
++    // Subcase 2: both re-fenced pending, retire & destroy ONLY D while C2 stays pending.
++    CHECK(pool.fence_cold_streams_on_slot(/*s=*/0, /*skip_dev=*/0));
++    CHECK(rt.pending_overwrites == 0);
++    CHECK(!pool.slot_drained(0));
++    int cold_ret = 0;
++    CHECK(pool.retire_stream(1, &s_d, &cold_ret) == 0);
++    CHECK(cold_ret == 2); // s_d double-buffered ev[0] & ev[1] both pending
++    rt.destroy_stream(&s_d);
++    CHECK(!pool.slot_drained(0)); // C2 still pending!
++    rt.complete_stream(&s_c2);
++    CHECK(pool.slot_drained(0));
++
++    // Subcase 3: single-stream peer fast path when slot_ev[0, 1] is drained -> records slot_ev cleanly.
++    pool.slot_need_cold_drain[0] = 0u; // slot recycled to state 0
++    CHECK(pool.fence_cold_streams_on_slot(/*s=*/0, /*skip_dev=*/0));
++    CHECK(rt.pending_overwrites == 0);
++    CHECK(pool.slot_ev[0 * 4 + 1].owns(&s_c2));
++    CHECK(pool.slot_need_cold_drain[0] == 0u);
++    CHECK(!pool.slot_drained(0));
++
++    // Subcase 4: single-stream peer when slot_ev[0, 1] is ALREADY pending on another stream S_other:
++    // must NOT overwrite pending slot_ev[0, 1], must latch slot_need_cold_drain[0] |= (1u << 1).
++    mock_stream s_other; s_other.id = 887;
++    rt.complete_stream(&s_c2);
++    CHECK(pool.record_slot(0, 1, &s_other)); // slot_ev[0, 1] pending on s_other
++    CHECK(pool.fence_cold_streams_on_slot(/*s=*/0, /*skip_dev=*/0));
++    CHECK(rt.pending_overwrites == 0);
++    CHECK(pool.slot_ev[0 * 4 + 1].owns(&s_other));
++    CHECK((pool.slot_need_cold_drain[0] & (1u << 1)) != 0u);
++    CHECK(!pool.slot_drained(0));
++    rt.complete_stream(&s_c2);
++    CHECK(!pool.slot_drained(0)); // s_other still pending on slot_ev[0, 1]
++    rt.complete_stream(&s_other);
++    CHECK(pool.slot_drained(0));
++
++    // Clean up all streams and events.
++    cold_ret = 0;
++    CHECK(pool.retire_stream(1, &s_other, &cold_ret) == 1);
++    rt.destroy_stream(&s_other);
++    cold_ret = 0;
++    CHECK(pool.retire_stream(1, &s_c2, &cold_ret) == 0);
++    rt.destroy_stream(&s_c2);
++    CHECK(rt.live_events() == 0);
++    CHECK(rt.pending_overwrites == 0);
++    CHECK(rt.faults == 0);
++}
++
++static void test_fixed_cold_record_fail_no_leak() {
++    mock_runtime rt;
++    g_mock = &rt;
++
++    mock_host_pool pool;
++    mock_stream s_other; s_other.id = 890;
++    mock_stream s_dirty; s_dirty.id = 891;
++    mock_stream s_fail;  s_fail.id  = 892;
++
++    // Surviving stream holds a live pending cold fence; another stream is dirty; overflow latched.
++    CHECK(pool.record_cold(0, &s_other));
++    pool.mark_cold_dirty(0, &s_dirty);
++    pool.mark_cold_dirty(0, nullptr); // latch overflow too
++
++    // Case 1: first cold record on s_fail allocates handle in ensure() then fails record().
++    rt.fail_next_record = true;
++    CHECK(!pool.record_cold(0, &s_fail));
++    const int fail_idx = pool.find_cold_fence(0, &s_fail);
++    CHECK(fail_idx >= 0);
++    CHECK(pool.cold_fences[0][fail_idx].ev[0].ev != nullptr);
++    CHECK(!pool.cold_fences[0][fail_idx].ev[0].recorded);
++    CHECK(pool.has_cold_dirty_stream(0, &s_fail));
++    CHECK(rt.live_events() == 2); // s_other ev[0] + orphan s_fail ev[0]
++
++    // Retiring s_fail must destroy the orphan handle without inflating retired_cold,
++    // while keeping s_other's fence, s_dirty's dirty mark, and overflow intact.
++    int cold_ret = 0;
++    CHECK(pool.retire_stream(0, &s_fail, &cold_ret) == 0);
++    CHECK(cold_ret == 0);
++    rt.destroy_stream(&s_fail);
++    CHECK(pool.find_cold_fence(0, &s_fail) < 0);
++    CHECK(!pool.has_cold_dirty_stream(0, &s_fail));
++    CHECK(pool.find_cold_fence(0, &s_other) >= 0);
++    CHECK(pool.has_cold_dirty_stream(0, &s_dirty));
++    CHECK(pool.cold_stream_dirty_overflow[0]);
++    CHECK(pool.cold_stream_dirty[0]);
++    CHECK(rt.live_events() == 1); // only s_other's live event remains
++
++    // Case 2: both slots pending, oldest synced (recorded=false), then record() fails on reuse.
++    mock_stream s_fail2; s_fail2.id = 893;
++    CHECK(pool.record_cold(0, &s_fail2)); // ev[0] pending
++    CHECK(pool.record_cold(0, &s_fail2)); // ev[1] pending
++    rt.fail_next_record = true;
++    CHECK(!pool.record_cold(0, &s_fail2)); // syncs ev[0] (recorded=false), then record fails
++    const int fail2_idx = pool.find_cold_fence(0, &s_fail2);
++    CHECK(fail2_idx >= 0);
++    CHECK(pool.cold_fences[0][fail2_idx].ev[0].ev != nullptr);
++    CHECK(!pool.cold_fences[0][fail2_idx].ev[0].recorded);
++    CHECK(pool.cold_fences[0][fail2_idx].ev[1].owns(&s_fail2));
++    cold_ret = 0;
++    CHECK(pool.retire_stream(0, &s_fail2, &cold_ret) == 0);
++    CHECK(cold_ret == 1); // only ev[1] was recorded & retired; orphan ev[0] destroyed silently
++    rt.destroy_stream(&s_fail2);
++    CHECK(pool.find_cold_fence(0, &s_fail2) < 0);
++    CHECK(pool.has_cold_dirty_stream(0, &s_dirty));
++    CHECK(pool.cold_stream_dirty_overflow[0]);
++    CHECK(rt.live_events() == 1); // only s_other remains
++
++    // Clean up remaining streams.
++    cold_ret = 0;
++    CHECK(pool.retire_stream(0, &s_dirty, &cold_ret) == 0);
++    CHECK(cold_ret == 0);
++    rt.destroy_stream(&s_dirty);
++    CHECK(pool.cold_stream_dirty_overflow[0]);
++    cold_ret = 0;
++    CHECK(pool.retire_stream(0, &s_other, &cold_ret) == 0);
++    CHECK(cold_ret == 1);
++    rt.destroy_stream(&s_other);
++    pool.clear_all_cold_dirty(0);
++    CHECK(rt.live_events() == 0);
++    CHECK(rt.destroy_calls == rt.create_calls);
++    CHECK(rt.faults == 0);
++}
++
++struct mock_sink_post_slot {
++    uint64_t          epoch = 0;
++    mock_stream_event ev;
++    bool              valid = false;
++};
++
++struct mock_sink_stream_state {
++    mock_stream *       stream = nullptr;
++    bool                dirty  = false;
++    mock_sink_post_slot ring[2];
++};
++
++struct mock_sink_dev_state {
++    uint64_t               epoch           = 0;
++    uint64_t               completed_epoch = 0;
++    bool                   had_stream_sync = false;
++    bool                   dirty           = false;
++    int                    n_streams       = 0;
++    mock_sink_stream_state streams[4];
++
++    void add_stream(mock_stream * st) {
++        streams[n_streams].stream = st;
++        streams[n_streams].dirty  = false;
++        had_stream_sync = false;
++        ++n_streams;
++    }
++
++    int retire_stream(mock_stream * st) {
++        int retired = 0;
++        for (int s = 0; s < n_streams; ) {
++            mock_sink_stream_state & ss = streams[s];
++            for (int k = 0; k < 2; ++k) {
++                if (ss.ring[k].ev.retire(st)) {
++                    ss.ring[k].valid = false;
++                    ss.ring[k].epoch = 0;
++                    ++retired;
++                }
++            }
++            if (ss.stream == st) {
++                ss.dirty = false;
++                for (int m = s + 1; m < n_streams; ++m) {
++                    streams[m - 1] = streams[m];
++                }
++                --n_streams;
++                streams[n_streams] = mock_sink_stream_state{};
++                if (n_streams == 0 && !dirty) {
++                    if (completed_epoch < epoch) {
++                        completed_epoch = epoch;
++                    }
++                    had_stream_sync = true;
++                }
++            } else {
++                ++s;
++            }
++        }
++        return retired;
++    }
++
++    bool drained_past(uint64_t evict_epoch) const {
++        if (n_streams == 0 && had_stream_sync && !dirty && completed_epoch >= evict_epoch) {
++            return true;
++        }
++        if (dirty || epoch <= evict_epoch || n_streams <= 0) {
++            return false;
++        }
++        for (int s = 0; s < n_streams; ++s) {
++            if (streams[s].dirty) { return false; }
++            bool ok = false;
++            for (int k = 0; k < 2; ++k) {
++                if (streams[s].ring[k].valid && streams[s].ring[k].epoch > evict_epoch &&
++                    streams[s].ring[k].ev.ev != nullptr && streams[s].ring[k].ev.recorded &&
++                    streams[s].ring[k].ev.query()) {
++                    ok = true;
++                    break;
++                }
++            }
++            if (!ok) { return false; }
++        }
++        return true;
++    }
++};
++
++static void test_fixed_sink_post_compute_ring() {
++    mock_runtime rt;
++    g_mock = &rt;
++
++    mock_sink_dev_state st;
++    mock_stream s_a; s_a.id = 820;
++    mock_stream s_c; s_c.id = 821;
++    st.add_stream(&s_a);
++    st.add_stream(&s_c);
++
++    // Partial evicted at epoch 5; both s_a and s_c record post-compute events at epoch 6.
++    st.epoch = 5;
++    const uint64_t evict_epoch = st.epoch;
++    st.epoch = 6;
++    CHECK(st.streams[0].ring[0].ev.ensure() && st.streams[0].ring[0].ev.record(&s_a));
++    st.streams[0].ring[0].epoch = 6;
++    st.streams[0].ring[0].valid = true;
++    CHECK(st.streams[1].ring[0].ev.ensure() && st.streams[1].ring[0].ev.record(&s_c));
++    st.streams[1].ring[0].epoch = 6;
++    st.streams[1].ring[0].valid = true;
++    rt.complete_all();
++
++    // Destroy s_a: only s_a's ring event is retired and removed; s_c stays intact and gates drain.
++    CHECK(st.retire_stream(&s_a) == 1);
++    rt.destroy_stream(&s_a);
++    CHECK(st.n_streams == 1);
++    CHECK(!st.had_stream_sync);
++    CHECK(st.streams[0].stream == &s_c);
++    CHECK(st.streams[0].ring[0].ev.owns(&s_c));
++    CHECK(st.drained_past(evict_epoch));
++
++    // Destroy last stream s_c: ring event retired, completed_epoch advances, drained_past stays true.
++    CHECK(st.retire_stream(&s_c) == 1);
++    rt.destroy_stream(&s_c);
++    CHECK(st.n_streams == 0);
++    CHECK(st.had_stream_sync);
++    CHECK(st.completed_epoch == 6);
++    CHECK(st.drained_past(evict_epoch));
++    CHECK(rt.faults == 0);
++}
++
++struct mock_split_cold_slot {
++    mock_stream_event ev[4];
++    bool              reading = false;
++    bool              held    = false;
++
++    bool drained() const {
++        if (reading || held) { return false; }
++        for (int d = 0; d < 4; ++d) {
++            if (ev[d].ev == nullptr || !ev[d].recorded) { continue; }
++            if (!ev[d].query()) { return false; }
++        }
++        return true;
++    }
++};
++
++static void test_fixed_default_stream_record_is_valid() {
++    mock_runtime rt;
++    g_mock = &rt;
++
++    // CUDA/HIP default stream is nullptr (0). Recording a pool slot event on the default stream
++    // must succeed (so pool_slot_record_locked never drops the drain guard), while owns/retire
++    // must never treat nullptr as a destroyable backend-context stream.
++    mock_stream_event ev;
++    CHECK(ev.ensure());
++    CHECK(ev.record(nullptr));
++    CHECK(ev.recorded);
++    CHECK(!ev.owns(nullptr));
++    CHECK(!ev.retire(nullptr));
++    CHECK(ev.ev != nullptr);
++    CHECK(rt.record_calls == 1);
++    CHECK(rt.destroy_calls == 0);
++    rt.complete_all();
++    CHECK(ev.query());
++    CHECK(ev.destroy_now());
++    CHECK(rt.destroy_calls == 1);
++    CHECK(rt.faults == 0);
++}
++
++static void test_fixed_split_cold_ring() {
++    mock_runtime rt;
++    g_mock = &rt;
++
++    mock_split_cold_slot sc;
++    mock_stream s_a; s_a.id = 830;
++    mock_stream s_c; s_c.id = 831;
++    CHECK(sc.ev[0].ensure() && sc.ev[0].record(&s_a));
++    CHECK(sc.ev[1].ensure() && sc.ev[1].record(&s_c));
++    rt.complete_all();
++
++    CHECK(sc.ev[0].retire(&s_a));
++    rt.destroy_stream(&s_a);
++    CHECK(sc.ev[0].ev == nullptr);
++    CHECK(sc.ev[1].owns(&s_c));
++
++    const int q_before = rt.query_calls;
++    CHECK(sc.drained());
++    CHECK(rt.query_calls == q_before + 1); // only s_c queried, never retired s_a
++
++    rt.reuse_stream(&s_a, 832);
++    CHECK(sc.ev[0].ensure() && sc.ev[0].record(&s_a));
++    CHECK(sc.ev[0].retire(&s_a));
++    rt.destroy_stream(&s_a);
++    CHECK(sc.ev[1].retire(&s_c));
++    rt.destroy_stream(&s_c);
++    CHECK(rt.faults == 0);
++}
++
++static int run_legacy_span_mode() {
++    mock_runtime rt;
++    g_mock = &rt;
++    mock_stream s1; s1.id = 901;
++    mock_span_buf b;
++    CHECK(mock_span_record(b, /*phys=*/1, &s1));
++    rt.complete_all();
++    rt.destroy_stream(&s1, /*enforce_no_live_event=*/false);
++    const bool ok = mock_span_poll_drained(b);
++    std::printf("LEGACY SPAN: query_ok=%d fault=%s\n", ok ? 1 : 0, rt.last_fault.c_str());
++    return ok ? 0 : 1;
++}
++
++static int run_legacy_pool_slot_mode() {
++    mock_runtime rt;
++    g_mock = &rt;
++    mock_stream s1; s1.id = 902;
++    mock_host_pool pool;
++    CHECK(pool.record_slot(0, 0, &s1));
++    rt.complete_all();
++    rt.destroy_stream(&s1, /*enforce_no_live_event=*/false);
++    const bool ok = pool.slot_drained(0);
++    std::printf("LEGACY POOL_SLOT: query_ok=%d fault=%s\n", ok ? 1 : 0, rt.last_fault.c_str());
++    return ok ? 0 : 1;
++}
++
++static int run_legacy_cold_stream_mode() {
++    mock_runtime rt;
++    g_mock = &rt;
++    mock_stream s1; s1.id = 903;
++    mock_host_pool pool;
++    CHECK(pool.record_cold(0, &s1));
++    rt.complete_all();
++    rt.destroy_stream(&s1, /*enforce_no_live_event=*/false);
++    const bool ok = pool.cold_drained(1u);
++    std::printf("LEGACY COLD_STREAM: query_ok=%d fault=%s\n", ok ? 1 : 0, rt.last_fault.c_str());
++    return ok ? 0 : 1;
++}
++
++static int run_legacy_sink_post_mode() {
++    mock_runtime rt;
++    g_mock = &rt;
++    mock_stream s1; s1.id = 904;
++    mock_sink_dev_state st;
++    st.add_stream(&s1);
++    st.epoch = 2;
++    CHECK(st.streams[0].ring[0].ev.ensure() && st.streams[0].ring[0].ev.record(&s1));
++    st.streams[0].ring[0].epoch = 2;
++    st.streams[0].ring[0].valid = true;
++    rt.complete_all();
++    rt.destroy_stream(&s1, /*enforce_no_live_event=*/false);
++    const bool ok = st.drained_past(1);
++    std::printf("LEGACY SINK_POST: query_ok=%d fault=%s\n", ok ? 1 : 0, rt.last_fault.c_str());
++    return ok ? 0 : 1;
++}
++
++static int run_legacy_split_cold_mode() {
++    mock_runtime rt;
++    g_mock = &rt;
++    mock_stream s1; s1.id = 905;
++    mock_split_cold_slot sc;
++    CHECK(sc.ev[0].ensure() && sc.ev[0].record(&s1));
++    rt.complete_all();
++    rt.destroy_stream(&s1, /*enforce_no_live_event=*/false);
++    const bool ok = sc.drained();
++    std::printf("LEGACY SPLIT_COLD: query_ok=%d fault=%s\n", ok ? 1 : 0, rt.last_fault.c_str());
++    return ok ? 0 : 1;
++}
++
++static int run_legacy_cold_dirty_cross_stream_mode() {
++    mock_runtime rt;
++    g_mock = &rt;
++    mock_host_pool pool;
++    mock_stream s_a; s_a.id = 906;
++    mock_stream s_c; s_c.id = 907;
++    CHECK(pool.record_cold(0, &s_a));
++    pool.mark_cold_dirty(0, &s_c);
++    int cold_ret = 0;
++    // Legacy behavior clears cold_stream_dirty[0] whenever cold_stream[0] == s_a is retired.
++    (void) pool.retire_stream(0, &s_a, &cold_ret, /*legacy_clear_any_dirty=*/true);
++    const bool wrongly_drained = pool.cold_drained(1u);
++    std::printf("LEGACY COLD_DIRTY_CROSS_STREAM: wrongly_drained=%d dirty=%d\n",
++                wrongly_drained ? 1 : 0, pool.cold_stream_dirty[0] ? 1 : 0);
++    return wrongly_drained ? 1 : 0;
++}
++
++static int run_legacy_cold_dirty_multi_stuck_mode() {
++    // Models Stage 7's single-bool multi-stream dirty tracking: once two streams mark dirty,
++    // specific ownership is permanently discarded, so completing BOTH streams via fence record
++    // and stream retirement leaves cold_stream_dirty stuck true and wedges drain.
++    bool dirty = false;
++    mock_stream * dirty_stream = nullptr;
++    bool dirty_multi = false;
++    auto mark = [&](mock_stream * st) {
++        if (!dirty) {
++            dirty = true;
++            dirty_stream = st;
++            dirty_multi = (st == nullptr);
++        } else if (dirty_stream != st) {
++            dirty_multi = true;
++            dirty_stream = nullptr;
++        }
++    };
++    auto clear_if_owned = [&](mock_stream * st) {
++        if (!dirty || (!dirty_multi && dirty_stream == st)) {
++            dirty = false;
++            dirty_stream = nullptr;
++            dirty_multi = false;
++        }
++    };
++
++    mock_stream s_c2; s_c2.id = 908;
++    mock_stream s_d;  s_d.id  = 909;
++    mark(&s_c2);
++    mark(&s_d);
++    // Both streams finish via fence record AND retirement.
++    clear_if_owned(&s_c2);
++    clear_if_owned(&s_d);
++    clear_if_owned(&s_c2);
++    clear_if_owned(&s_d);
++    const bool drained = !dirty;
++    std::printf("LEGACY COLD_DIRTY_MULTI_STUCK: stuck_dirty=%d dirty_multi=%d drained=%d\n",
++                dirty ? 1 : 0, dirty_multi ? 1 : 0, drained ? 1 : 0);
++    return drained ? 0 : 1;
++}
++
++static int run_legacy_cold_fence_cross_overwrite_mode() {
++    // Models Stage 9's single cold_stream_ev[dev]: when {C2, D} are both dirty, re-recording D
++    // overwrites C2's still-pending event, losing C2's completion credential. Once D completes
++    // or is retired while C2 is still pending, cold_drained wrongly returns true.
++    mock_runtime rt;
++    g_mock = &rt;
++    mock_stream_event legacy_ev;
++    mock_stream s_c2; s_c2.id = 910;
++    mock_stream s_d;  s_d.id  = 911;
++    CHECK(legacy_ev.ensure());
++    CHECK(legacy_ev.record(&s_c2)); // C2 pending
++    CHECK(legacy_ev.record(&s_d));  // overwrites C2's pending event!
++    const bool overwrote = (rt.pending_overwrites > 0);
++    rt.complete_stream(&s_d);       // C2 is NOT completed!
++    const bool wrongly_drained_on_complete = (legacy_ev.ev == nullptr || !legacy_ev.recorded || legacy_ev.query());
++
++    mock_stream_event legacy_ev2;
++    mock_stream s_c2b; s_c2b.id = 912;
++    mock_stream s_db;  s_db.id  = 913;
++    CHECK(legacy_ev2.ensure());
++    CHECK(legacy_ev2.record(&s_c2b)); // C2b pending
++    CHECK(legacy_ev2.record(&s_db));  // overwrites C2b's pending event!
++    CHECK(legacy_ev2.retire(&s_db));  // D retired while C2b still pending
++    const bool wrongly_drained_on_retire = (legacy_ev2.ev == nullptr || !legacy_ev2.recorded);
++    std::printf("LEGACY COLD_FENCE_CROSS_OVERWRITE: pending_overwrites=%d wrongly_drained_complete=%d wrongly_drained_retire=%d\n",
++                rt.pending_overwrites, wrongly_drained_on_complete ? 1 : 0, wrongly_drained_on_retire ? 1 : 0);
++    return (overwrote && wrongly_drained_on_complete && wrongly_drained_on_retire) ? 1 : 0;
++}
++
++static int run_legacy_peer_slot_fence_overwrite_mode() {
++    // Models Stage 11's pool_fence_cold_streams_on_slot_locked loop that wrote the same
++    // slot_ev[s, d] for both peer streams {C2, D} without slot_need_cold_drain.
++    mock_runtime rt;
++    g_mock = &rt;
++    mock_host_pool pool;
++    mock_stream s_c2; s_c2.id = 914;
++    mock_stream s_d;  s_d.id  = 915;
++    CHECK(pool.record_slot(0, 1, &s_c2)); // C2 pending in slot_ev[0, 1]
++    CHECK(pool.record_slot(0, 1, &s_d));  // D overwrites pending slot_ev[0, 1]!
++    const bool overwrote = (rt.pending_overwrites > 0);
++    rt.complete_stream(&s_d);             // C2 is NOT completed!
++    const bool wrongly_drained = pool.slot_drained(0);
++    std::printf("LEGACY PEER_SLOT_FENCE_OVERWRITE: pending_overwrites=%d wrongly_drained=%d\n",
++                rt.pending_overwrites, wrongly_drained ? 1 : 0);
++    return (overwrote && wrongly_drained) ? 1 : 0;
++}
++
++int main(int argc, char ** argv) {
++    for (int i = 1; i < argc; ++i) {
++        if (std::strcmp(argv[i], "--legacy") == 0) {
++            return run_legacy_mode();
++        }
++        if (std::strcmp(argv[i], "--legacy-bounce-shared") == 0) {
++            return run_legacy_bounce_mode(true);
++        }
++        if (std::strcmp(argv[i], "--legacy-bounce-table") == 0) {
++            return run_legacy_bounce_mode(false);
++        }
++        if (std::strcmp(argv[i], "--legacy-span") == 0) {
++            return run_legacy_span_mode();
++        }
++        if (std::strcmp(argv[i], "--legacy-pool-slot") == 0) {
++            return run_legacy_pool_slot_mode();
++        }
++        if (std::strcmp(argv[i], "--legacy-cold-stream") == 0) {
++            return run_legacy_cold_stream_mode();
++        }
++        if (std::strcmp(argv[i], "--legacy-cold-dirty-cross-stream") == 0) {
++            return run_legacy_cold_dirty_cross_stream_mode();
++        }
++        if (std::strcmp(argv[i], "--legacy-cold-dirty-multi-stuck") == 0) {
++            return run_legacy_cold_dirty_multi_stuck_mode();
++        }
++        if (std::strcmp(argv[i], "--legacy-cold-fence-cross-overwrite") == 0) {
++            return run_legacy_cold_fence_cross_overwrite_mode();
++        }
++        if (std::strcmp(argv[i], "--legacy-peer-slot-fence-overwrite") == 0) {
++            return run_legacy_peer_slot_fence_overwrite_mode();
++        }
++        if (std::strcmp(argv[i], "--legacy-sink-post") == 0) {
++            return run_legacy_sink_post_mode();
++        }
++        if (std::strcmp(argv[i], "--legacy-split-cold") == 0) {
++            return run_legacy_split_cold_mode();
++        }
++    }
++    test_fixed_reuse_after_stream_destroy();
++    test_fixed_query_success_keeps_stream_owner();
++    test_fixed_active_same_device_contexts();
++    test_fixed_double_destroy_is_safe();
++    test_fixed_many_context_cycles();
++    test_fixed_bounce_ring_stream_destroy(true);
++    test_fixed_bounce_ring_stream_destroy(false);
++    test_fixed_span_ring_shared_row0();
++    test_fixed_pool_slot_and_cold_stream();
++    test_fixed_cold_dirty_cross_stream_isolation();
++    test_fixed_peer_multistream_slot_fence();
++    test_fixed_cold_record_fail_no_leak();
++    test_fixed_sink_post_compute_ring();
++    test_fixed_default_stream_record_is_valid();
++    test_fixed_split_cold_ring();
++    test_legacy_raw_event_fails();
++    test_legacy_bounce_ring_stale_query_fails(true);
++    test_legacy_bounce_ring_stale_query_fails(false);
++    std::printf("ALL MOE EVENT LIFETIME TESTS PASSED\n");
++    return 0;
++}
