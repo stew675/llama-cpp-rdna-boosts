@@ -1,0 +1,447 @@
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 7a4d1a84ed69273ec1e81f2eb049e1261227ee4f..1da54ddd97698aaa5b6af7263a961f286ba14ce6 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -4937,7 +4937,10 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+                 // with the device gather: one kernel per table, routing read on the device, no id host
+                 // readback and no run fragmentation.  Same stream as update_host, so the arena state it
+                 // just touched is ordered.
++                // Honor the normal gather predicate here too: decode/verify-band
++                // declines must use the scheduler copy path, not STEP3 tail-gather.
+                 if ((ggml_backend_sched_step3_mode() & 2) != 0 &&
++                    sched_input_gatherable(sched, split, input, input_cpy) &&
+                     ids_tensor->buffer != NULL && !ggml_backend_buffer_is_host(ids_tensor->buffer) &&
+                     split_backend->iface.moe_cache_gather != NULL &&
+                     split_backend->iface.moe_cache_gather(split_backend, input, input_cpy, ids_tensor, 0, -1)) {
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index ec13ce0496b82034be0f42ed94ba6c4e6b78861e..0203d08db903ba7eb4416b8667df81e4c1a42ff5 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -526,6 +526,7 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
+     llama_build_and_test(test-backend-tensor.cpp LINK ggml)
+     llama_build_and_test(test-backend-meta-plan.cpp LINK ggml)
+     llama_build_and_test(test-sched-nosplit.cpp LINK ggml)
++    llama_build_and_test(test-sched-step3-gather.cpp LINK ggml)
+ endif()
+ 
+ llama_build(test-export-graph-ops.cpp)
+diff --git a/tests/test-sched-step3-gather.cpp b/tests/test-sched-step3-gather.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..2b27f99afa74db5e7b7abc37e4739aab3729983c
+--- /dev/null
++++ b/tests/test-sched-step3-gather.cpp
+@@ -0,0 +1,414 @@
++// tests/test-sched-step3-gather.cpp
++//
++// STEP3 tail-gather scheduler guard regression, CPU-only:
++//   * decode/verify-band declined host-expert updates must not call device gather;
++//   * the same guard must respect GGML_SCHED_DEVGATHER=0 and force/mode-2;
++//   * an above-band prefetch/tail path must still be able to use STEP3 gather.
++//
++// A small mock device backend supplies the MoE scheduler hooks and records
++// gather calls. No GPU is required.
++
++#include "ggml.h"
++#include "ggml-alloc.h"
++#include "ggml-backend.h"
++#include "ggml-cpp.h"
++
++#include "../ggml/src/ggml-backend-impl.h"
++
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++
++#ifdef _WIN32
++#include <malloc.h>
++static void set_env(const char * name, const char * value) {
++    _putenv_s(name, value);
++}
++static void unset_env(const char * name) {
++    _putenv_s(name, "");
++}
++#else
++#include <sys/wait.h>
++#include <unistd.h>
++static void set_env(const char * name, const char * value) {
++    setenv(name, value, 1);
++}
++static void unset_env(const char * name) {
++    unsetenv(name);
++}
++#endif
++
++static int g_failures = 0;
++
++static void check(bool ok, const char * case_name, const char * what) {
++    if (!ok) {
++        g_failures++;
++        printf("[FAIL] %s: %s\n", case_name, what);
++    }
++}
++
++static void pass(const char * case_name, const char * detail) {
++    printf("[PASS] %s: %s\n", case_name, detail);
++}
++
++struct case_spec_t {
++    const char * name;
++    const char * devgather;
++    int64_t      band;
++    int64_t      n_tok;
++    bool         pool_backed;
++    bool         first_gather_fails;
++    int          expected_gather_calls;
++};
++
++static const case_spec_t k_cases[] = {
++    { "band-mode1-blocked",      nullptr, 8,  4, true, false, 0 },
++    { "band-mode0-kill-switch",  "0",    8,  4, true, false, 0 },
++    { "band-mode2-blocked",      "force", 8,  4, true, false, 0 },
++    { "above-band-mode1-tail",   nullptr, 8, 16, true, true,  2 },
++    { "above-band-mode2-tail",   "force", 8, 16, true, true,  2 },
++};
++
++static const case_spec_t * find_case(const char * name) {
++    for (const case_spec_t & c : k_cases) {
++        if (strcmp(c.name, name) == 0) {
++            return &c;
++        }
++    }
++    return nullptr;
++}
++
++// ---- mock device backend -------------------------------------------------------------------------------------------
++
++static ggml_backend_t g_cpu = nullptr;
++
++struct mock_state_t {
++    int64_t band = 8;
++    bool    pool_backed = true;
++    bool    update_ok = false;
++    bool    first_gather_fails = false;
++    int     gather_calls = 0;
++    int     update_calls = 0;
++    int64_t last_update_n_tok = 0;
++};
++static mock_state_t g_mock_state;
++
++static ggml_guid         g_mock_guid = { 0x53, 0x54, 0x45, 0x50, 0x33, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xab };
++static ggml_backend_buffer_type g_mock_buft;
++static ggml_backend_device      g_mock_dev;
++static ggml_backend             g_mock_backend;
++
++static void * mock_aligned_alloc(size_t size) {
++#ifdef _WIN32
++    return _aligned_malloc(size ? size : 1, 64);
++#else
++    void * p = nullptr;
++    if (posix_memalign(&p, 64, size ? size : 1) != 0) {
++        return nullptr;
++    }
++    return p;
++#endif
++}
++
++static void mock_aligned_free(void * p) {
++#ifdef _WIN32
++    _aligned_free(p);
++#else
++    free(p);
++#endif
++}
++
++static void mock_buffer_free(ggml_backend_buffer_t buffer) {
++    mock_aligned_free(buffer->context);
++}
++
++static void * mock_buffer_base(ggml_backend_buffer_t buffer) {
++    return buffer->context;
++}
++
++static void mock_buffer_memset(ggml_backend_buffer_t, struct ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
++    memset((char *) tensor->data + offset, value, size);
++}
++
++static void mock_buffer_set(ggml_backend_buffer_t, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
++    memcpy((char *) tensor->data + offset, data, size);
++}
++
++static void mock_buffer_get(ggml_backend_buffer_t, const struct ggml_tensor * tensor, void * data, size_t offset, size_t size) {
++    memcpy(data, (const char *) tensor->data + offset, size);
++}
++
++static void mock_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
++    memset(buffer->context, value, buffer->size);
++}
++
++static ggml_backend_buffer_t mock_buft_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
++    void * data = mock_aligned_alloc(size);
++    if (data == nullptr) {
++        return nullptr;
++    }
++    ggml_backend_buffer_i iface = {};
++    iface.free_buffer   = mock_buffer_free;
++    iface.get_base      = mock_buffer_base;
++    iface.memset_tensor = mock_buffer_memset;
++    iface.set_tensor    = mock_buffer_set;
++    iface.get_tensor    = mock_buffer_get;
++    iface.clear         = mock_buffer_clear;
++    return ggml_backend_buffer_init(buft, iface, data, size);
++}
++
++static const char * mock_buft_name(ggml_backend_buffer_type_t) { return "MOCK"; }
++static size_t mock_buft_alignment(ggml_backend_buffer_type_t) { return 64; }
++static bool mock_buft_is_host(ggml_backend_buffer_type_t) { return false; }
++
++static const char * mock_be_name(ggml_backend_t) { return "MOCK"; }
++static void mock_be_free(ggml_backend_t) {}
++
++static enum ggml_status mock_be_graph_compute(ggml_backend_t, struct ggml_cgraph *) {
++    return GGML_STATUS_SUCCESS;
++}
++
++static bool mock_be_moe_cache_update(ggml_backend_t, const struct ggml_tensor *, const struct ggml_tensor *,
++        const int32_t *, int64_t, int64_t n_tok, size_t, size_t, size_t, int,
++        const struct ggml_backend_moe_slice *, int) {
++    g_mock_state.update_calls++;
++    g_mock_state.last_update_n_tok = n_tok;
++    return g_mock_state.update_ok;
++}
++
++static bool mock_be_moe_cache_gather(ggml_backend_t, const struct ggml_tensor *, const struct ggml_tensor *,
++        const struct ggml_tensor *, size_t, int) {
++    g_mock_state.gather_calls++;
++    if (g_mock_state.first_gather_fails && g_mock_state.gather_calls == 1) {
++        return false;
++    }
++    return true;
++}
++
++static int64_t mock_be_moe_cache_band(ggml_backend_t) {
++    return g_mock_state.band;
++}
++
++static bool mock_be_moe_cache_pool_backed(ggml_backend_t, const struct ggml_tensor *) {
++    return g_mock_state.pool_backed;
++}
++
++static const char * mock_dev_name(ggml_backend_dev_t) { return "MOCK0"; }
++static const char * mock_dev_desc(ggml_backend_dev_t) { return "mock backend for STEP3 scheduler guard test"; }
++static void mock_dev_memory(ggml_backend_dev_t, size_t * free_mem, size_t * total_mem) { *free_mem = 0; *total_mem = 0; }
++static enum ggml_backend_dev_type mock_dev_type(ggml_backend_dev_t) { return GGML_BACKEND_DEVICE_TYPE_GPU; }
++
++static void mock_dev_props(ggml_backend_dev_t dev, struct ggml_backend_dev_props * props) {
++    props->name        = mock_dev_name(dev);
++    props->description = mock_dev_desc(dev);
++    props->type        = mock_dev_type(dev);
++}
++
++static ggml_backend_buffer_type_t mock_dev_buffer_type(ggml_backend_dev_t) { return &g_mock_buft; }
++
++static bool mock_dev_supports_op(ggml_backend_dev_t, const struct ggml_tensor * op) {
++    return op->op == GGML_OP_MUL_MAT_ID || op->op == GGML_OP_MUL_MAT ||
++           op->op == GGML_OP_NONE || op->op == GGML_OP_VIEW ||
++           op->op == GGML_OP_RESHAPE || op->op == GGML_OP_PERMUTE ||
++           op->op == GGML_OP_TRANSPOSE;
++}
++
++static bool mock_dev_supports_buft(ggml_backend_dev_t, ggml_backend_buffer_type_t buft) {
++    return buft == &g_mock_buft;
++}
++
++static bool mock_dev_offload_op(ggml_backend_dev_t, const struct ggml_tensor * op) {
++    return op->op == GGML_OP_MUL_MAT_ID;
++}
++
++static void mock_init(void) {
++    g_mock_buft = {};
++    g_mock_buft.iface.get_name      = mock_buft_name;
++    g_mock_buft.iface.alloc_buffer  = mock_buft_alloc_buffer;
++    g_mock_buft.iface.get_alignment = mock_buft_alignment;
++    g_mock_buft.iface.is_host       = mock_buft_is_host;
++    g_mock_buft.device              = &g_mock_dev;
++
++    g_mock_dev = {};
++    g_mock_dev.iface.get_name        = mock_dev_name;
++    g_mock_dev.iface.get_description = mock_dev_desc;
++    g_mock_dev.iface.get_memory      = mock_dev_memory;
++    g_mock_dev.iface.get_type        = mock_dev_type;
++    g_mock_dev.iface.get_props       = mock_dev_props;
++    g_mock_dev.iface.get_buffer_type = mock_dev_buffer_type;
++    g_mock_dev.iface.supports_op     = mock_dev_supports_op;
++    g_mock_dev.iface.supports_buft   = mock_dev_supports_buft;
++    g_mock_dev.iface.offload_op      = mock_dev_offload_op;
++
++    g_mock_backend = {};
++    g_mock_backend.guid = &g_mock_guid;
++    g_mock_backend.iface.get_name = mock_be_name;
++    g_mock_backend.iface.free = mock_be_free;
++    g_mock_backend.iface.graph_compute = mock_be_graph_compute;
++    g_mock_backend.iface.moe_cache_update = mock_be_moe_cache_update;
++    g_mock_backend.iface.moe_cache_gather = mock_be_moe_cache_gather;
++    g_mock_backend.iface.moe_cache_band = mock_be_moe_cache_band;
++    g_mock_backend.iface.moe_cache_pool_backed = mock_be_moe_cache_pool_backed;
++    g_mock_backend.device = &g_mock_dev;
++}
++
++// ---- single child case ---------------------------------------------------------------------------------------------
++
++static int run_case(const case_spec_t & spec) {
++    g_mock_state = {};
++    g_mock_state.band = spec.band;
++    g_mock_state.pool_backed = spec.pool_backed;
++    g_mock_state.update_ok = false;
++    g_mock_state.first_gather_fails = spec.first_gather_fails;
++
++    const int k_embd = 8;
++    const int k_ff = 4;
++    const int k_experts = 4;
++    const int k_used = 2;
++    const int k_tok = (int) spec.n_tok;
++
++    ggml_init_params params = {
++        /* .mem_size   = */ (size_t) (ggml_tensor_overhead() * 8 + ggml_graph_overhead_custom(16, false)),
++        /* .mem_buffer = */ nullptr,
++        /* .no_alloc   = */ true,
++    };
++    ggml_context * ctx = ggml_init(params);
++    if (ctx == nullptr) {
++        printf("[FAIL] %s: ggml_init failed\n", spec.name);
++        return 1;
++    }
++
++    ggml_tensor * w = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k_embd, k_ff, k_experts);
++    ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k_embd, k_used, k_tok);
++    ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, k_used, k_tok);
++    ggml_set_name(w, "blk.0.ffn_gate_exps.weight");
++    ggml_tensor * out = ggml_mul_mat_id(ctx, w, b, ids);
++    ggml_set_name(out, "out");
++
++    ggml_cgraph * gf = ggml_new_graph_custom(ctx, 16, false);
++    ggml_build_forward_expand(gf, out);
++
++    ggml_backend_buffer_t wbuf = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), ggml_nbytes(w));
++    ggml_backend_buffer_t dbuf = ggml_backend_buft_alloc_buffer(&g_mock_buft,
++        ((ggml_nbytes(b) + 63) & ~(size_t) 63) + ggml_nbytes(ids));
++    bool alloc_ok = wbuf != nullptr && dbuf != nullptr;
++    if (alloc_ok) {
++        ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++        alloc_ok = ggml_backend_tensor_alloc(wbuf, w, ggml_backend_buffer_get_base(wbuf)) == GGML_STATUS_SUCCESS &&
++                   ggml_backend_tensor_alloc(dbuf, b, ggml_backend_buffer_get_base(dbuf)) == GGML_STATUS_SUCCESS &&
++                   ggml_backend_tensor_alloc(dbuf, ids, (char *) ggml_backend_buffer_get_base(dbuf) +
++                       ((ggml_nbytes(b) + 63) & ~(size_t) 63)) == GGML_STATUS_SUCCESS;
++    }
++    if (alloc_ok) {
++        memset(w->data, 0, ggml_nbytes(w));
++        memset(b->data, 0, ggml_nbytes(b));
++        for (int t = 0; t < k_tok; ++t) {
++            ((int32_t *) ids->data)[2 * t + 0] = 0;
++            ((int32_t *) ids->data)[2 * t + 1] = k_experts - 1;
++        }
++    }
++
++    ggml_backend_t backends[2] = { &g_mock_backend, g_cpu };
++    ggml_backend_buffer_type_t bufts[2] = { &g_mock_buft, ggml_backend_get_default_buffer_type(g_cpu) };
++    ggml_backend_sched_t sched = ggml_backend_sched_new(backends, bufts, 2, 16, false, false);
++    if (sched != nullptr) {
++        ggml_backend_sched_set_tensor_backend(sched, b, &g_mock_backend);
++        ggml_backend_sched_set_tensor_backend(sched, ids, &g_mock_backend);
++        ggml_backend_sched_set_tensor_backend(sched, out, &g_mock_backend);
++    }
++
++    bool allocated = alloc_ok && sched != nullptr && ggml_backend_sched_alloc_graph(sched, gf);
++    enum ggml_status status = allocated ? ggml_backend_sched_graph_compute(sched, gf) : GGML_STATUS_FAILED;
++
++    const bool ok = allocated && status == GGML_STATUS_SUCCESS &&
++                    g_mock_state.update_calls >= 1 &&
++                    g_mock_state.last_update_n_tok == spec.n_tok &&
++                    g_mock_state.gather_calls == spec.expected_gather_calls;
++    check(allocated, spec.name, "alloc_graph failed");
++    check(status == GGML_STATUS_SUCCESS, spec.name, "graph_compute failed");
++    check(g_mock_state.update_calls >= 1, spec.name, "moe_cache_update was not called");
++    check(g_mock_state.gather_calls == spec.expected_gather_calls, spec.name,
++          "unexpected device gather call count");
++    if (ok) {
++        char detail[160];
++        snprintf(detail, sizeof(detail), "n_tok=%lld band=%lld devgather=%s gather_calls=%d (expected %d)",
++                 (long long) spec.n_tok, (long long) spec.band,
++                 spec.devgather ? spec.devgather : "default",
++                 g_mock_state.gather_calls, spec.expected_gather_calls);
++        pass(spec.name, detail);
++    }
++
++    if (sched != nullptr) {
++        ggml_backend_sched_free(sched);
++    }
++    if (wbuf != nullptr) {
++        ggml_backend_buffer_free(wbuf);
++    }
++    if (dbuf != nullptr) {
++        ggml_backend_buffer_free(dbuf);
++    }
++    ggml_free(ctx);
++    return g_failures == 0 ? 0 : 1;
++}
++
++static int run_child(const char * case_name) {
++    const case_spec_t * spec = find_case(case_name);
++    if (spec == nullptr) {
++        printf("[FAIL] unknown case: %s\n", case_name);
++        return 2;
++    }
++    ggml_backend_load_all();
++    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
++    if (cpu_dev == nullptr) {
++        printf("[FAIL] %s: no CPU backend device\n", case_name);
++        return 1;
++    }
++    g_cpu = ggml_backend_dev_init(cpu_dev, nullptr);
++    if (g_cpu == nullptr) {
++        printf("[FAIL] %s: CPU backend init failed\n", case_name);
++        return 1;
++    }
++    mock_init();
++    const int rc = run_case(*spec);
++    ggml_backend_free(g_cpu);
++    return rc;
++}
++
++static int spawn_case(const char * self_exe, const case_spec_t & spec) {
++    set_env("LLAMA_NEMOCHONK_STEP3", "3");
++    set_env("GGML_SCHED_STAGE_MIN_TOKENS", "64");
++    if (spec.devgather != nullptr) {
++        set_env("GGML_SCHED_DEVGATHER", spec.devgather);
++    } else {
++        unset_env("GGML_SCHED_DEVGATHER");
++    }
++    const std::string cmd = std::string("\"") + self_exe + "\" --child " + spec.name;
++    int rc = std::system(cmd.c_str());
++#ifndef _WIN32
++    if (rc != -1 && WIFEXITED(rc)) {
++        rc = WEXITSTATUS(rc);
++    }
++#endif
++    unset_env("GGML_SCHED_DEVGATHER");
++    return rc;
++}
++
++int main(int argc, char ** argv) {
++    if (argc == 3 && strcmp(argv[1], "--child") == 0) {
++        return run_child(argv[2]);
++    }
++
++    for (const case_spec_t & spec : k_cases) {
++        const int rc = spawn_case(argv[0], spec);
++        if (rc != 0) {
++            printf("[FAIL] %s: child exited with %d\n", spec.name, rc);
++            g_failures++;
++        }
++    }
++    if (g_failures == 0) {
++        printf("ALL STEP3 SCHEDULER GUARD TESTS PASSED\n");
++    }
++    return g_failures == 0 ? 0 : 1;
++}
