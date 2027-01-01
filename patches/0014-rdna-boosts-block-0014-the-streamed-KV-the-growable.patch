@@ -1,4 +1,4 @@
-From d41afca9c3fb4b8c6647ab714448529e897149e3 Mon Sep 17 00:00:00 2001
+From 7463b72d351376f1e017fa859e11af29ee80575c Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:54 -0600
 Subject: [PATCH 14/20] rdna-boosts: block 0014: the streamed KV: the growable
@@ -93,7 +93,7 @@ r658 (block split for contributor PR #665): `cells_move()` also calls `kv_pool_i
  common/speculative.cpp                        |  380 +-
  .../speculative-simple/speculative-simple.cpp |    8 +-
  ggml/cmake/common.cmake                       |    1 +
- ggml/src/ggml-cuda/common-context.cuh         |   88 +-
+ ggml/src/ggml-cuda/common-context.cuh         |   92 +-
  ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh   |    3 +
  ggml/src/ggml-cuda/fattn-vec.cuh              |    2 +
  ggml/src/ggml-cuda/fattn.cu                   |   52 +-
@@ -128,7 +128,7 @@ r658 (block split for contributor PR #665): `cells_move()` also calls `kv_pool_i
  tests/test-recurrent-state-depth.cpp          |    1 +
  tests/test-spec-type-exclusion.cpp            |   83 +
  tests/test-speculative-adaptive.cpp           |  235 +
- 45 files changed, 10759 insertions(+), 640 deletions(-)
+ 45 files changed, 10763 insertions(+), 640 deletions(-)
  create mode 100644 common/fit-draft-balance.h
  create mode 100644 tests/test-fit-draft-balance.cpp
 
@@ -4064,7 +4064,7 @@ index d7f79f501..ad7f13734 100644
              message(FATAL_ERROR "FlashAttention: no tile instance TU for ${COMBINATION}")
          endif()
 diff --git a/ggml/src/ggml-cuda/common-context.cuh b/ggml/src/ggml-cuda/common-context.cuh
-index 3db299546..f7bd6c32d 100644
+index 3db299546..089ce3e27 100644
 --- a/ggml/src/ggml-cuda/common-context.cuh
 +++ b/ggml/src/ggml-cuda/common-context.cuh
 @@ -1,6 +1,7 @@
@@ -4109,7 +4109,18 @@ index 3db299546..f7bd6c32d 100644
      virtual bool set_wide_routing(bool /*on*/) { return true; }
  };
  
-@@ -445,6 +468,7 @@ struct ggml_backend_cuda_context {
+@@ -437,6 +460,10 @@ struct ggml_backend_cuda_context {
+     int device;
+     std::string name;
+     cudaEvent_t copy_event = nullptr;
++    // Per-context staging order guard: the event must not outlive this context's streams.
++    cudaEvent_t moe_stage_order_ev = nullptr;
++    uint64_t    moe_stage_order_seq = 0;
++    bool        moe_stage_order_valid = false;
+ 
+     // Host-pinned ring for the strided splice H2D (see `ggml_backend_cuda_set_tensor_2d_async`,
+     // `stride_tensor == size && n_copies > 1`).  Owned by the context so the events and pinned
+@@ -445,6 +472,7 @@ struct ggml_backend_cuda_context {
      // frees it after the load -- so a later decode reuse of a slot recorded by that backend failed
      // `hipEventSynchronize` with `hipErrorUnknown`.
      struct splice_pin_slot {
@@ -4117,7 +4128,7 @@ index 3db299546..f7bd6c32d 100644
          void *      buf = nullptr;
          size_t      sz  = 0;
          cudaEvent_t ev  = nullptr;
-@@ -666,6 +690,7 @@ struct ggml_backend_cuda_context {
+@@ -666,6 +694,7 @@ struct ggml_backend_cuda_context {
      // moe-weighted-reduction.cu) at ARM time and carried here so the mmvq launcher, in F2, never names a kernel-family
      // symbol (patch-restructure T4, LAYER-MAP.md §5.2).  Valid exactly when `mwr_fold_experts` is the launched node.
      bool                mwr_fold_contract = false;  // the reduction's arithmetic: contract the fold's MUL+ADD or not
@@ -4125,7 +4136,7 @@ index 3db299546..f7bd6c32d 100644
      bool                mwr_fold_log      = false;  // the MWR_DEBUG census lines for this fold
      const ggml_cgraph * mwr_done_graph   = nullptr;
      int                 mwr_done_idx     = -1;
-@@ -871,14 +896,27 @@ struct ggml_backend_cuda_context {
+@@ -871,14 +900,27 @@ struct ggml_backend_cuda_context {
          }
          found = false;
          if (q8_1_arena_pos + size > q8_1_arena_size) {
@@ -4154,7 +4165,7 @@ index 3db299546..f7bd6c32d 100644
                  // Captured CUDA/HIP graphs keep pointers into the old arena, and the multi-token graph that
                  // grows it is never captured, so the next decode replay would write to freed memory (page fault
                  // in quantize_q8_1 under -sm tensor -ub 2048).  Keep it until the context is destroyed.
-@@ -1581,10 +1619,11 @@ struct ggml_backend_cuda_context {
+@@ -1581,10 +1623,11 @@ struct ggml_backend_cuda_context {
                  h2d_stage_size[s] = 0;
                  h2d_stage_slab[s] = false;
              }
@@ -4170,7 +4181,7 @@ index 3db299546..f7bd6c32d 100644
              }
              if (h2d_pin_ev[s] != nullptr) {
                  CUDA_CHECK(cudaEventDestroy(h2d_pin_ev[s]));
-@@ -1609,23 +1648,31 @@ struct ggml_backend_cuda_context {
+@@ -1609,23 +1652,31 @@ struct ggml_backend_cuda_context {
      // 1-D H2D'd on the copy stream.  A pageable buffer would make that copy block the host (so it could
      // not be queued); the per-slot event guards reuse until the copy that read it has completed.
      void * h2d_pin[H2D_STAGE_SLOTS]         = {};
@@ -4210,7 +4221,7 @@ index 3db299546..f7bd6c32d 100644
              h2d_pin_size[slot] = size;
          }
          if (h2d_pin_ev[slot] == nullptr) {
-@@ -1747,12 +1794,23 @@ struct ggml_backend_cuda_context {
+@@ -1747,12 +1798,23 @@ struct ggml_backend_cuda_context {
      // `obj` is the host-side wrapper the `del` callback destroys; `dev` is the DEVICE buffer inside it, which is
      // what the pool's LIFO is about (the two are different address spaces -- handing the wrapper to the pool would
      // compare a heap pointer against a device VA and defer every release).
@@ -4234,7 +4245,7 @@ index 3db299546..f7bd6c32d 100644
          while (!pool_stack.empty() && pool_stack.back().dead) {
              // A kill only frees the block when it is REALLY the pool's newest allocation.  `pool_stack` holds
              // the cached blocks and cannot see the plain `ggml_cuda_pool_alloc` temporaries of every caller, so
-@@ -1761,6 +1819,9 @@ struct ggml_backend_cuda_context {
+@@ -1761,6 +1823,9 @@ struct ggml_backend_cuda_context {
              // three plain blocks above it, and the clear at ITS exit would then free offset 0 below them -- the
              // r414 class again, measured on gfx1201 as TODO #444's `pool free OUT OF ORDER` abort.  A block that
              // is not the newest stays dead and is drained (top first) by `pool_stack_release_all` at graph end.
@@ -4244,7 +4255,7 @@ index 3db299546..f7bd6c32d 100644
              pool_stack.back().del(pool_stack.back().obj);
              pool_stack.pop_back();
          }
-@@ -1866,6 +1927,7 @@ struct ggml_backend_cuda_context {
+@@ -1866,6 +1931,7 @@ struct ggml_backend_cuda_context {
          }
          bf16_src1_cache_clear();
          auto * buf = new ggml_cuda_pool_alloc<nv_bfloat16>(pool(), n);
