@@ -26,7 +26,8 @@
 #   `test-fp8-kv`, `test-arg-parser`, `test-llama-context`, (since r379) `test-backend-meta-plan`, (since r611)
 #   `test-sched-nosplit`, (since r714, PR #703) `test-sched-step3-gather`, (since r716, PR #704)
 #   `test-qsa-multistream-strip`, (since r718, PR #708) `test-moe-event-lifetime`, (since r727, PR #711)
-#   `test-moe-cpu-ids-init` and (since r729, PR #713) `test-server-utf8-token-obs` -- are never exempt: they
+#   `test-moe-cpu-ids-init`, (since r729, PR #713) `test-server-utf8-token-obs` and (since r731, PR #716)
+#   `test-moe-cpu-pool-oracle` -- are never exempt: they
 #   are the reason the check exists.
 #
 # USAGE
@@ -87,6 +88,7 @@ REQUIRED=(
     test-moe-event-lifetime    # r718 (PR #708): MoE cross-context event lifetime/retirement mock contract
     test-moe-cpu-ids-init      # r727 (PR #711): MoE cpu_ids_dev init order/rollback state-machine contract
     test-server-utf8-token-obs # r729 (PR #713): server UTF-8/stop-word token observation state-machine contract
+    test-moe-cpu-pool-oracle  # r731 (PR #716): CPU-miss pool pre-gate/oracle/worker-pool contract
 )
 
 usage() { sed -n '2,40p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }

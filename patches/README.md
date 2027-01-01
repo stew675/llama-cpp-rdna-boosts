@@ -53,6 +53,51 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 270101.021 amendment (r731, contributor PR #716, register @zhq445078388): opt-in CPU-miss pool `auto` pre-gate, idle-core budgeting, low-priority dynamic workers and oracle hardening (`0001` + `0012` + `0016` + `0018` + `0019`)
+
+**What it carries.**  The opt-in `MOE_CPU_MISS_POOL=auto` policy (default `MOE_CPU_MISS_POOL=0` unchanged)
+starts in a dormant pre-gate (`MOE_CPU_ORACLE_PREGATE_DORMANT`, `pcie_frac == 1.0`): no startup CPU
+micro-bench, no worker threads and no dispatcher wake until sustained decode-band (`n_tok` 1..4) cold traffic
+passes an L2 (GPU-readable) or L3 (non-GPU-readable) winsorized Page CUSUM gate (`K_min = 4`, per-token cap
+`H/4`, subnormal `H/4 == 0` guard, accumulator clamped `[0, 2H]`, cumulative cold-volume floor and minimum
+walk-step gain) and the OS external-CPU/idle-core budget (`floor(cores * (1 - ext_cpu_busy)) - reserve >=
+min_idle_cores`); prefill batches are isolated, `n_tok` is tracked exactly including remap lag, and two
+consecutive ~500 ms no-idle-core samples yield.  The worker pool decouples capacity from active limit,
+spawns its helpers once per immutable generation (low-priority by default: `MOE_CPU_POOL_LOW_PRIO=1`), fails
+soft on partial/zero helper-creation failure, and releases idle threads only when every active device is
+settled DMA-only; lockstep peers share one startup bench and coordinate probe/stand-down; settled clean-DMA
+passes use `fast_skip` (1-in-16 or adaptive 1-in-64) with heartbeat kept; dirty `-1` `cpu_ids_dev` masks
+without a publish force true GPU fallback (or fail closed).  `MOE_CPU_PREGATE_DISABLE=1` restores the
+pre-r731 immediate `auto` oracle/bench; explicit `MOE_CPU_MISS_POOL_PCIE_FRAC` and `MOE_CPU_MISS_POOL=1`
+keep the legacy path.
+
+* **block `0001`**: `moe-cpu-pool-plan.h` (pre-gate config/telemetry/CUSUM, OS sampler helpers, dynamic
+  worker pool, cohort coordinator, pass-transition/dispatch state machines), `moe-cpu-pool-kernels.h`
+  (generation-tagged immutable worker pool, fail-soft spawn, low-priority helper/dispatcher), `moe-cpu-pool.cu`
+  (pre-gate lazy admission, external-CPU sampler, fast-skip, dirty-fallback flag/hook, worker release and
+  dirty-count API), `moe-cpu-pool.h` (new fields/declarations), `tests/test-moe-cpu-pool.cpp` plus new
+  `tests/test-moe-cpu-pool-oracle.cpp` (explicit owner; 301 checks + 11 `--falsify*`, including the T35
+  helper fail-soft E1/E2 case); `tests/CMakeLists.txt` entry is in block `0018`.
+* **block `0012`**: `mmvq-moe.cu` dirty `cpu_ids_dev` fail-safe GPU fallback arm.
+* **block `0016`**: `moe-expert-cache.{cu,h}` per-device dirty/staged-dirty counts via the block-0001 API,
+  `n_tok`/`dr_lag_ntok` accounting, passive L2/L3 cold telemetry, and per-table cold lookup; keeps PR #711's
+  RAII init/rollback and PR #712's route/order/multi-wave seams.
+* **block `0018`**: `tests/CMakeLists.txt` registers `test-moe-cpu-pool-oracle` (required offline ctest,
+  twelve delivery tests).
+* **block `0019`**: `ggml-cuda.cu` `moe_cpu_pool_pass_begin_fast_skip` pass guard.
+
+**Adaptation / polish.**  Rebased from r722 onto r730 (preserved #711/#712 and #715's CMake context); fixed
+two `check-system-headers.py` rule-G `#ifdef SCHED_BATCH` findings (OS guard), added `<system_error>`, added
+GCC 16 enum-cast fixes; kept block closure at 22 by moving the dirty/staged-dirty counters behind block-0001
+`moe_cpu_pool_*` APIs; renamed the test target/file to `test-moe-cpu-pool-oracle` and added the claimed
+helper-thread fail-soft coverage that the submission's standalone `test_worker_pool_dynamic_limit` file did
+not carry.  Gate 87 updated: `auto` must start dormant and stay dormant on the short arm, `MOE_CPU_PREGATE_DISABLE=1`
+restores legacy auto/bench, and a low-threshold `MOE_CPU_PREGATE_L2_*` arm admits `tier=L2` and benches once.
+Env `ENVIRONMENT.md` §69 (tuning), `DIAGNOSTIC.md` §69 (`MOE_CPU_PREGATE_DISABLE`); numeric row
+`r642-moe-cpu-miss-pool` stays `opt-in` default OFF (no numeric class change).  Gate 87 PASS on gfx1201
+(`e378db26a5fb`) and gfx1100 (`0cc705e2ff62` default/off, opt-in `e378db26a5fb` non-exact expected); see
+`WORKLOG.md` 270101.021 for the full validation record.
+
 ### 270101.019 amendment (r730, contributor PR #715, register @briansp2020; layout credit @kazuho MIT): opt-in RDNA3_0 Q4_K 16-row strips (`GGML_CUDA_Q4K_STRIPS=1`, default OFF) (`0012` + `0014` + `0016` + `0018` + `0019`)
 
 **What it carries.**  A separate opt-in RDNA3_0 decode/writing-pass arm (does not replace or combine with Q4KW):

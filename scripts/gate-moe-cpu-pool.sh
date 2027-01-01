@@ -33,8 +33,13 @@
 #                        with B > 0, J > 0, gpu_timeouts=0, gpu_overflows=0
 #   HARD opt-in text     exits 0 and prints a non-empty generated text (its hash is
 #                        reported; divergence from off is EXPECTED and not a failure)
-#   HARD auto oracle     `MOE_CPU_MISS_POOL=auto` (no explicit PCIE_FRAC) arms, runs the
-#                        startup CPU micro-bench and prints no doorbell fault (PR #657)
+#   HARD auto pregate    `MOE_CPU_MISS_POOL=auto` (no explicit PCIE_FRAC) starts dormant:
+#                        `dev N pregate_dormant_init`, `pregate_admits=0 pregate_cpu_bench_calls=0`,
+#                        no `armed`/`batches=`/`cpu_bench=` and no doorbell fault (r731, PR #716)
+#   HARD legacy auto     `MOE_CPU_PREGATE_DISABLE=1` restores the immediate auto oracle: arms,
+#                        runs the startup CPU micro-bench and prints no doorbell fault (PR #657)
+#   HARD pregate admit   low-threshold `MOE_CPU_PREGATE_L2_*` arm admits `tier=L2`
+#                        (`pregate_admits=1 pregate_cpu_bench_calls=1`, one lazy `cpu_bench=`)
 #   HARD fault fallback  `MOE_CPU_MISS_POOL_INJECT_FAULT=timeout|invalid|overflow` with
 #                        explicit PCIE_FRAC=0.2 must log `gpu_fallbacks=N>0`, the matching
 #                        `status=6|1|4` line, and read the SAME greedy hash as the default/off
@@ -117,12 +122,30 @@ need 'moe_cpu_pool: batches=[1-9][0-9]* jobs=[1-9][0-9]* .*gpu_timeouts=0 gpu_ov
 forbid 'failed_flag=1|invalid doorbell request|fail-closed fault' on_c "opt-in arm has no doorbell fault"
 need 'moe_cpu_pool: batches=' on_c "opt-in arm prints the exit census"
 
-# --- auto-oracle (no explicit share) and fault-injection arms (PR #657 hardening) ----------
+# --- auto pregate dormant, legacy auto oracle (pregate disabled) and pregate admission ---------
 run_arm auto_c "-lv 4" MOE_CPU_MISS_POOL=auto
-[ $? -eq 0 ] || fail "auto-oracle census arm exit"
-need 'moe_cpu_pool: dev [0-9]+ armed' auto_c "auto-oracle arm reports armed"
-need 'cpu_bench=[0-9]+\.[0-9]+ GB/s' auto_c "auto-oracle startup CPU micro-bench ran"
-forbid 'failed_flag=1|invalid doorbell request|fail-closed fault' auto_c "auto-oracle arm has no doorbell fault"
+[ $? -eq 0 ] || fail "auto-pregate dormant census arm exit"
+need 'moe_cpu_pool: dev [0-9]+ pregate_dormant_init' auto_c "auto arm starts in pregate_dormant_init"
+need 'pregate_admits=0 pregate_cpu_bench_calls=0' auto_c "auto pregate arm stayed dormant (0 admits / 0 bench)"
+forbid 'moe_cpu_pool: dev [0-9]+ armed' auto_c "auto pregate arm does not arm workers"
+forbid 'moe_cpu_pool: batches=' auto_c "auto pregate arm ran no CPU pool batches"
+forbid 'cpu_bench=' auto_c "auto pregate arm deferred the startup micro-bench"
+forbid 'failed_flag=1|invalid doorbell request|fail-closed fault' auto_c "auto pregate arm has no doorbell fault"
+
+run_arm auto_legacy_c "-lv 4" MOE_CPU_MISS_POOL=auto MOE_CPU_PREGATE_DISABLE=1
+[ $? -eq 0 ] || fail "legacy auto-oracle census arm exit"
+need 'moe_cpu_pool: dev [0-9]+ armed' auto_legacy_c "legacy auto-oracle arm reports armed"
+need 'cpu_bench=[0-9]+\.[0-9]+ GB/s' auto_legacy_c "legacy auto-oracle startup CPU micro-bench ran"
+forbid 'failed_flag=1|invalid doorbell request|fail-closed fault' auto_legacy_c "legacy auto-oracle arm has no doorbell fault"
+
+run_arm auto_admit_c "-lv 4" MOE_CPU_MISS_POOL=auto \
+    MOE_CPU_PREGATE_L2_MIN_CUM_MIB=1 MOE_CPU_PREGATE_L2_MIN_MIB_PER_TOK=0 \
+    MOE_CPU_PREGATE_L2_EXCESS_MIB=1 MOE_CPU_PREGATE_L2_MIN_GAIN=0
+[ $? -eq 0 ] || fail "pregate low-threshold admission arm exit"
+need 'moe_cpu_pool: dev [0-9]+ pregate_admit tier=L2' auto_admit_c "low-threshold pregate arm admits tier=L2"
+need 'pregate_admits=1 pregate_cpu_bench_calls=1' auto_admit_c "low-threshold pregate arm records one lazy admit/bench"
+need 'cpu_bench=[0-9]+\.[0-9]+ GB/s' auto_admit_c "low-threshold pregate arm ran the lazy CPU micro-bench"
+forbid 'failed_flag=1|invalid doorbell request|fail-closed fault' auto_admit_c "low-threshold pregate arm has no doorbell fault"
 
 run_arm inj_t_c "-lv 4" MOE_CPU_MISS_POOL=auto MOE_CPU_MISS_POOL_PCIE_FRAC=0.2 MOE_CPU_MISS_POOL_INJECT_FAULT=timeout
 [ $? -eq 0 ] || fail "fault-injection timeout census arm exit"
@@ -177,7 +200,7 @@ done
 if [ "$FAULTS" = 1 ] && [ -x "$REPO_DIR/scripts/check-gpu-faults.sh" ]; then
     if "$REPO_DIR/scripts/check-gpu-faults.sh" --since "$SINCE" \
             --log "$TMP/def_c.log" --log "$TMP/off_c.log" --log "$TMP/on_c.log" \
-            --log "$TMP/auto_c.log" --log "$TMP/inj_t_c.log" --log "$TMP/inj_i_c.log" --log "$TMP/inj_o_c.log" \
+            --log "$TMP/auto_c.log" --log "$TMP/auto_legacy_c.log" --log "$TMP/auto_admit_c.log" --log "$TMP/inj_t_c.log" --log "$TMP/inj_i_c.log" --log "$TMP/inj_o_c.log" \
             --log "$TMP/def.log" --log "$TMP/off.log" --log "$TMP/on.log" \
             --log "$TMP/inj_t.log" --log "$TMP/inj_i.log" --log "$TMP/inj_o.log" >/dev/null 2>&1; then
         pass "GPU journal clean"

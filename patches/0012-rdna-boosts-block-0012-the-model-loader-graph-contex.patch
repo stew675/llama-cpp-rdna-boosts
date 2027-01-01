@@ -1,4 +1,4 @@
-From 40b3324d19940edf13851f5ba35c7653a5ee706c Mon Sep 17 00:00:00 2001
+From f3658d5441940de2a62ab82c467f6a6785836fe2 Mon Sep 17 00:00:00 2001
 From: Stew Forster <ci@rdna-boosts.invalid>
 Date: Sun, 6 Dec 2026 22:37:43 -0600
 Subject: [PATCH 12/20] rdna-boosts: block 0012: the model/loader/graph/context
@@ -486,7 +486,6 @@ offload, flash attention); every other shape builds the dense top-k mask.  Short
 Nano UD-Q4_K_XL 2x R9700 -sm tensor q8_0 -ub 1024 vs LLAMA_NEMOCHONK_SPARSE_ATTN=0: 0.001356 ->
 0.000000 / 98.392 -> 99.978 %.  No new env var, option, define or block.
 
-
 r730 (contributor PR #715, register @briansp2020; layout credit @kazuho, MIT): add the opt-in RDNA3_0 Q4_K
 strips path (GGML_CUDA_Q4K_STRIPS=1, default OFF): new ggml/src/ggml-cuda/q4k-strips.cu / q4k-strips.cuh
 repack large uniform-scale dense Q4_K matrices in place into 16-row strips and serve 1..8 tokens with the
@@ -561,7 +560,7 @@ MUL_MAT consumer.
  ggml/src/ggml-cuda/mmq.cu                     |   924 +-
  ggml/src/ggml-cuda/mmvf.cu                    |     6 +-
  ggml/src/ggml-cuda/mmvq-ksplit-body.inc       |   202 +-
- ggml/src/ggml-cuda/mmvq-moe.cu                |   756 +-
+ ggml/src/ggml-cuda/mmvq-moe.cu                |   788 +-
  ggml/src/ggml-cuda/mmvq.cu                    |    43 +-
  ggml/src/ggml-cuda/mmvq.cuh                   |     5 +-
  ggml/src/ggml-cuda/moe-expert-cache.cu        | 19619 +++++++++++++++-
@@ -669,7 +668,7 @@ MUL_MAT consumer.
  tests/test-sched-nosplit.cpp                  |   788 +
  tools/cli/cli.cpp                             |     6 +
  tools/completion/completion.cpp               |     8 +-
- 173 files changed, 51262 insertions(+), 2531 deletions(-)
+ 173 files changed, 51294 insertions(+), 2531 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/gdn-conv-body.inc
  create mode 100644 ggml/src/ggml-cuda/moe-host-pool-overflow-plan.h
  create mode 100644 ggml/src/ggml-cuda/moe-span-ring-plan.h
@@ -23118,7 +23117,7 @@ index 607656fb4..5dfff0951 100644
          GGML_UNUSED_VARS(use_gate, use_bias, use_gate_bias, use_scale, use_gate_scale, use_dst_gate, use_conv_input, active_glu, glu_limit, gate_bias, x_bias, x_scale, gate_scale, tmp_gate, dst_gate, conv_input, conv_states, conv_kernel_size);
      }
 diff --git a/ggml/src/ggml-cuda/mmvq-moe.cu b/ggml/src/ggml-cuda/mmvq-moe.cu
-index c519beb53..949294aeb 100644
+index c519beb53..6a141937e 100644
 --- a/ggml/src/ggml-cuda/mmvq-moe.cu
 +++ b/ggml/src/ggml-cuda/mmvq-moe.cu
 @@ -7,12 +7,80 @@
@@ -23863,7 +23862,7 @@ index c519beb53..949294aeb 100644
      };
      const auto launch_rpb = [&](auto rpb_c) {
          if (has_fusion) {
-@@ -541,19 +942,196 @@ void mul_mat_vec_q_moe_launch(
+@@ -541,19 +942,228 @@ void mul_mat_vec_q_moe_launch(
              launch(rpb_c, std::false_type{});
          }
      };
@@ -23871,11 +23870,15 @@ index c519beb53..949294aeb 100644
 +    // mul_mat_vec_q_moe with the 1-block mapped-memory publish and wait-and-accumulate kernels so
 +    // host AVX2/scalar workers compute CPU-delegated misses concurrently with GPU VRAM-hit experts.
 +    moe_cpu_pool_launch_ctx cpu_lctx{};
-+    const int32_t * cpu_fb_up_ids   = nullptr;
-+    const int32_t * cpu_fb_gate_ids = nullptr;
++    const int32_t *  cpu_fb_up_ids   = nullptr;
++    const int32_t *  cpu_fb_gate_ids = nullptr;
++    const uint32_t * dirty_fb_flag   = nullptr;
 +    if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0 ||
 +                  type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ2_S) {
-+        if (moe_cpu_pool_any_active() && moe_cache_enabled()) {
++        const bool any_dirty = moe_cpu_pool_any_dirty_cpu_ids();
++        const bool dev_needs_cpu_lookup = any_dirty ||
++            (moe_cpu_pool_any_active() && moe_cpu_pool_device_active(dev) && !moe_cpu_pool_steady_dma_only(dev));
++        if (dev_needs_cpu_lookup && moe_cache_enabled()) {
 +            const bool expect_glu = (fusion.gate != nullptr);
 +            const bool unsupported_glu_mod = expect_glu &&
 +                (fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
@@ -23935,6 +23938,31 @@ index c519beb53..949294aeb 100644
 +                    }
 +                }
 +            }
++            const bool dirty_masked = (have_up && up_desc.cpu_ids_dirty) ||
++                                      (have_gate && gate_desc.cpu_ids_dirty);
++            if (!cpu_lctx.active && dirty_masked) {
++                const bool can_gpu_fallback = (cold_base != nullptr) &&
++                                              (!expect_glu || cold_gate_base != nullptr);
++                const bool have_fb_ids = have_up && up_desc.cpu_ids_dev != nullptr &&
++                                         (!expect_glu || (have_gate && gate_desc.cpu_ids_dev != nullptr));
++                const int fdev = (have_up && up_desc.device >= 0)
++                        ? up_desc.device
++                        : ((have_gate && gate_desc.device >= 0) ? gate_desc.device : ggml_cuda_get_device());
++                const uint32_t * always_fb = (can_gpu_fallback && have_fb_ids)
++                        ? moe_cpu_pool_always_fallback_flag_dev(fdev)
++                        : nullptr;
++                const moe_cpu_pool_compute_dispatch_mode dmode = moe_cpu_pool_resolve_compute_dispatch(
++                        /*publish_succeeded=*/false, dirty_masked, can_gpu_fallback,
++                        have_fb_ids, always_fb != nullptr);
++                if (dmode == MOE_CPU_DISPATCH_DIRTY_GPU_FALLBACK) {
++                    dirty_fb_flag   = always_fb;
++                    cpu_fb_up_ids   = up_desc.cpu_ids_dev;
++                    cpu_fb_gate_ids = expect_glu ? gate_desc.cpu_ids_dev : nullptr;
++                    moe_cpu_pool_note_dirty_fallback(fdev, (void *) stream);
++                } else if (dmode == MOE_CPU_DISPATCH_FAIL_CLOSED_FAULT) {
++                    moe_cpu_pool_mark_device_fault(fdev, "dirty cpu_ids_dev without GPU fallback flag/cold_base");
++                }
++            }
 +        }
 +    }
 +
@@ -23979,38 +24007,41 @@ index c519beb53..949294aeb 100644
 +
 +    if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0 ||
 +                  type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ2_S) {
-+        if (cpu_lctx.active) {
-+            moe_cpu_pool_fusion_args cpu_fargs{};
-+            cpu_fargs.glu_q8                = fusion.glu_q8;
-+            cpu_fargs.glu_q8_stride_channel = fusion.glu_q8_stride_channel;
-+            cpu_fargs.red_dst               = fusion.red_dst;
-+            cpu_fargs.red_w                 = fusion.red_w;
-+            cpu_fargs.red_scale             = fusion.red_scale;
-+            cpu_fargs.red_wscale            = fusion.red_wscale;
-+            cpu_fargs.red_ids               = fusion.red_ids;
-+            cpu_fargs.red_ids_stride        = fusion.red_ids_stride;
-+            cpu_fargs.red_wscale_per_expert = fusion.red_wscale_per_expert;
-+            cpu_fargs.red_contract          = fusion.red_contract;
-+            moe_cpu_pool_wait_and_accumulate(
-+                    cpu_lctx,
-+                    (float *) dst,
-+                    (const float *) fusion.x_bias,
-+                    (const float *) fusion.x_scale,
-+                    fusion.x_scale_channel_dst,
-+                    nrows_x,
-+                    (uint32_t) nchannels_dst,
-+                    ncols_dst,
-+                    stride_channel_dst,
-+                    stride_col_dst,
-+                    cpu_fargs,
-+                    (void *) stream);
++        if (cpu_lctx.active || dirty_fb_flag != nullptr) {
++            if (cpu_lctx.active) {
++                moe_cpu_pool_fusion_args cpu_fargs{};
++                cpu_fargs.glu_q8                = fusion.glu_q8;
++                cpu_fargs.glu_q8_stride_channel = fusion.glu_q8_stride_channel;
++                cpu_fargs.red_dst               = fusion.red_dst;
++                cpu_fargs.red_w                 = fusion.red_w;
++                cpu_fargs.red_scale             = fusion.red_scale;
++                cpu_fargs.red_wscale            = fusion.red_wscale;
++                cpu_fargs.red_ids               = fusion.red_ids;
++                cpu_fargs.red_ids_stride        = fusion.red_ids_stride;
++                cpu_fargs.red_wscale_per_expert = fusion.red_wscale_per_expert;
++                cpu_fargs.red_contract          = fusion.red_contract;
++                moe_cpu_pool_wait_and_accumulate(
++                        cpu_lctx,
++                        (float *) dst,
++                        (const float *) fusion.x_bias,
++                        (const float *) fusion.x_scale,
++                        fusion.x_scale_channel_dst,
++                        nrows_x,
++                        (uint32_t) nchannels_dst,
++                        ncols_dst,
++                        stride_channel_dst,
++                        stride_col_dst,
++                        cpu_fargs,
++                        (void *) stream);
++            }
 +
 +            // wip/moe-cpu-overlap B2 R2 (P0-1): keep the primary remapped ids / fusion.gate_ids on the
 +            // fallback launch too so an asymmetric lane (one side enc < 0) resolves its VRAM/cold
 +            // slot via the exact primary rule; the CPU-pool entries arrive in the separate cpu_* ids
-+            // parameters. wait_acc_kernel wrote the VRAM fallback flag; healthy passes return inside
++            // parameters. wait_acc_kernel wrote the VRAM fallback flag (or dirty_fb_flag forces GPU
++            // recompute when publish did not run on a dirty table); healthy passes return inside
 +            // the kernel on s_fb_flag == 0.
-+            const uint32_t * fb_flag = cpu_lctx.fallback_flag_dev;
++            const uint32_t * fb_flag = cpu_lctx.active ? cpu_lctx.fallback_flag_dev : dirty_fb_flag;
 +            if (fb_flag != nullptr && cpu_fb_up_ids != nullptr) {
 +                const uint32_t cpu_ids_stride_fb = (uint32_t) nchannels_dst;
 +                const auto launch_fb = [&](auto rpb_c, auto fusion_c) {
