@@ -1,0 +1,717 @@
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
+index d4952434720b6c7a8b7aa5b4d4221c25df7045d9..c313e1425cb2f157fcb7b805b15af2b9d0f98f24 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.cu
++++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
+@@ -30,6 +30,7 @@
+ #include <cstring>
+ #include <map>
+ #include <memory>
++#include <new>
+ #include <stdint.h>
+ #if !defined(_WIN32)
+ #include <dirent.h>
+@@ -13080,24 +13081,148 @@ void alloc_all_locked() {
+             if (armed) {
+                 // Pre-allocate cpu_ids_dev (initialized to all -1) once at sizing so HIP-Graph
+                 // capture sees a constant active state and stable device pointer across all replays.
+-                device_guard dg_cpu(d);
+-                for (table_t & t : g_tables) {
++                //
++                // Cross-stream ordering & fail-soft rollback (#657 round 17j):
++                // cudaMemset() enqueues asynchronously on the legacy default stream (stream 0),
++                // which is NOT ordered with hipStreamNonBlocking compute streams. Wait for
++                // stream 0 completion once per device after the sizing loop (cold path only;
++                // zero hot-path device sync) BEFORE publishing any t.cpu_ids_dev pointer, and
++                // roll back cleanly on any malloc/memset/sync failure so callers never observe
++                // uninitialized or racy cpu_ids_dev or silently miss delegated rows.
++                struct cpu_ids_init_pending_t {
++                    table_t *            table = nullptr;
++                    int32_t *            dev   = nullptr;
++                    int64_t              cap   = 0;
++                    std::vector<int32_t> host_buf;
++                };
++                auto reset_cpu_ids_fields = [](table_t & t) noexcept {
++                    t.cpu_ids_dev   = nullptr;
++                    t.cpu_ids_cap   = 0;
++                    t.cpu_ids_host.clear();
++                    t.cpu_ids_dirty = false;
++                };
++                auto is_cpu_ids_eligible = [&](const table_t & t) -> bool {
+                     if (t.device != d || t.identity || t.slots <= 0 || t.slots >= t.n_experts ||
+                         t.host == nullptr || t.n_slices != 0 || t.cpu_ids_dev != nullptr) {
++                        return false;
++                    }
++                    return moe_cpu_pool_qtype_supported(moe_cpu_pool_qtype_from_ggml(t.wtype));
++                };
++                size_t n_eligible = 0;
++                for (const table_t & t : g_tables) {
++                    if (is_cpu_ids_eligible(t)) {
++                        ++n_eligible;
++                    }
++                }
++                if (n_eligible == 0) {
++                    continue;
++                }
++                std::vector<cpu_ids_init_pending_t> init_pending;
++                try {
++                    init_pending.reserve(n_eligible);
++                } catch (const std::bad_alloc &) {
++                    GGML_LOG_WARN("%s: dev %d cpu_ids_dev pending vector reserve(%zu) failed; "
++                                  "skipping cpu_ids_dev init (0 GPU allocs)\n",
++                                  __func__, d, n_eligible);
++                    continue;
++                }
++                device_guard dg_cpu(d);
++                struct cpu_ids_pending_guard_t {
++                    std::vector<cpu_ids_init_pending_t> & items;
++                    void rollback_all() noexcept {
++                        bool freed_any = false;
++                        for (cpu_ids_init_pending_t & p : items) {
++                            if (p.dev != nullptr) {
++                                (void) cudaFree(p.dev);
++                                p.dev = nullptr;
++                                freed_any = true;
++                            }
++                            if (p.table != nullptr) {
++                                p.table->cpu_ids_dev   = nullptr;
++                                p.table->cpu_ids_cap   = 0;
++                                p.table->cpu_ids_host.clear();
++                                p.table->cpu_ids_dirty = false;
++                            }
++                            p.host_buf.clear();
++                        }
++                        if (freed_any) {
++                            (void) cudaGetLastError();
++                        }
++                    }
++                    ~cpu_ids_pending_guard_t() {
++                        rollback_all();
++                    }
++                } pending_guard{ init_pending };
++                for (table_t & t : g_tables) {
++                    if (!is_cpu_ids_eligible(t)) {
+                         continue;
+                     }
+-                    if (!moe_cpu_pool_qtype_supported(moe_cpu_pool_qtype_from_ggml(t.wtype))) {
++                    const int64_t cap   = std::max<int64_t>(256, (int64_t) t.n_experts * 8);
++                    const size_t  bytes = (size_t) cap * sizeof(int32_t);
++                    std::vector<int32_t> host_buf;
++                    try {
++                        host_buf.assign((size_t) cap, -1);
++                    } catch (const std::bad_alloc &) {
++                        GGML_LOG_WARN("%s: dev %d cpu_ids_host alloc(%zu B) failed for layer=%d role=%s; "
++                                      "table will run unmasked GPU path (0 GPU alloc)\n",
++                                      __func__, d, bytes, t.layer, t.role.c_str());
++                        reset_cpu_ids_fields(t);
+                         continue;
+                     }
+-                    const int64_t cap = std::max<int64_t>(256, (int64_t) t.n_experts * 8);
+-                    if (cudaMalloc((void **) &t.cpu_ids_dev, (size_t) cap * sizeof(int32_t)) == cudaSuccess) {
+-                        t.cpu_ids_cap = cap;
+-                        t.cpu_ids_host.assign((size_t) cap, -1);
+-                        (void) cudaMemset(t.cpu_ids_dev, 0xFF, (size_t) cap * sizeof(int32_t));
+-                        t.cpu_ids_dirty = false;
++                    int32_t * dev = nullptr;
++                    const cudaError_t alloc_err = cudaMalloc((void **) &dev, bytes);
++                    if (alloc_err != cudaSuccess || dev == nullptr) {
++                        (void) cudaGetLastError();
++                        GGML_LOG_WARN("%s: dev %d cpu_ids_dev cudaMalloc(%zu B) failed for layer=%d role=%s (%s); "
++                                      "table will run unmasked GPU path\n",
++                                      __func__, d, bytes, t.layer, t.role.c_str(),
++                                      cudaGetErrorString(alloc_err != cudaSuccess ? alloc_err : cudaErrorMemoryAllocation));
++                        reset_cpu_ids_fields(t);
++                        continue;
++                    }
++                    const cudaError_t memset_err = cudaMemset(dev, 0xFF, bytes);
++                    if (memset_err != cudaSuccess) {
++                        (void) cudaGetLastError();
++                        (void) cudaFree(dev);
++                        (void) cudaGetLastError();
++                        GGML_LOG_WARN("%s: dev %d cpu_ids_dev cudaMemset(%zu B) failed for layer=%d role=%s (%s); "
++                                      "rolled back, table will run unmasked GPU path\n",
++                                      __func__, d, bytes, t.layer, t.role.c_str(),
++                                      cudaGetErrorString(memset_err));
++                        reset_cpu_ids_fields(t);
++                        continue;
++                    }
++                    try {
++                        init_pending.push_back({ &t, dev, cap, std::move(host_buf) });
++                    } catch (const std::bad_alloc &) {
++                        (void) cudaFree(dev);
++                        (void) cudaGetLastError();
++                        GGML_LOG_WARN("%s: dev %d cpu_ids_dev pending push_back failed for layer=%d role=%s; "
++                                      "rolled back, table will run unmasked GPU path\n",
++                                      __func__, d, t.layer, t.role.c_str());
++                        reset_cpu_ids_fields(t);
++                        continue;
++                    }
++                }
++                if (!init_pending.empty()) {
++                    const cudaError_t sync_err = cudaStreamSynchronize((cudaStream_t) nullptr);
++                    if (sync_err == cudaSuccess) {
++                        // Pure noexcept commit: all host_bufs are pre-allocated and swapped in.
++                        for (cpu_ids_init_pending_t & p : init_pending) {
++                            table_t & t = *p.table;
++                            t.cpu_ids_dev   = p.dev;
++                            t.cpu_ids_cap   = p.cap;
++                            t.cpu_ids_host.swap(p.host_buf);
++                            t.cpu_ids_dirty = false;
++                            p.dev           = nullptr;
++                            p.table         = nullptr;
++                        }
+                     } else {
+                         (void) cudaGetLastError();
+-                        t.cpu_ids_dev = nullptr;
++                        GGML_LOG_WARN("%s: dev %d cpu_ids_dev default-stream init sync failed (%s); "
++                                      "rolling back %zu table(s) to unmasked GPU path\n",
++                                      __func__, d, cudaGetErrorString(sync_err), init_pending.size());
++                        pending_guard.rollback_all();
+                     }
+                 }
+             }
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 1c802ff1df10c7c53d4481c24488e31c8c77f1ce..84d87cd2f2edaf90dbdc35c1447f675f460ea90c 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -195,6 +195,7 @@ llama_build_and_test(test-kq-derived-multistream.cpp LABEL "main behavior")
+ llama_build_and_test(test-moe-cpu-pool.cpp LABEL "main behavior")
+ llama_build_and_test(test-moe-cache-plan.cpp LABEL "main behavior")
+ llama_build_and_test(test-moe-event-lifetime.cpp LABEL "main behavior")
++llama_build_and_test(test-moe-cpu-ids-init.cpp LABEL "main behavior")
+ # draft-aware -sm layer fit balance helper (PR #627): CPU-only, no model/GPU needed.
+ llama_build_and_test(test-fit-draft-balance.cpp LABEL "main behavior")
+ # scheduler prefill MoE up+gate split-merge decision table (PR #622, default ON with
+diff --git a/tests/test-moe-cpu-ids-init.cpp b/tests/test-moe-cpu-ids-init.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..4d611c3e95e4a1ffbbee3172244ec715e0bc7220
+--- /dev/null
++++ b/tests/test-moe-cpu-ids-init.cpp
+@@ -0,0 +1,528 @@
++// Model-free Release-active unit test for MoE cpu_ids_dev cross-stream initialization
++// ordering, host-allocation exception safety, and fail-soft rollback
++// (ggml/src/ggml-cuda/moe-expert-cache.cu, round 17j).
++//
++// Zero GPU/HIP runtime required. Uses Release-active CHECK() (never plain assert())
++// and provides three negative falsification modes that must exit non-zero (RC=1) under -DNDEBUG:
++//   --legacy-unord-publish   : publishes t.cpu_ids_dev before stream-0 sync completes
++//   --legacy-no-rollback     : omits rollback/free of init_pending on stream-0 sync failure
++//   --legacy-host-alloc-fail : allocates GPU buffers before reserving pending / host shadow
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <new>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++namespace {
++
++int g_checks = 0;
++int g_fails  = 0;
++
++#define CHECK_INIT(cond, msg)                                                           \
++    do {                                                                                \
++        ++g_checks;                                                                     \
++        if (!(cond)) {                                                                  \
++            std::fprintf(stderr, "FAIL line %d: %s (%s)\n", __LINE__, #cond, (msg));    \
++            ++g_fails;                                                                  \
++        }                                                                               \
++    } while (0)
++
++enum fake_err : int {
++    FAKE_OK     = 0,
++    FAKE_OOM    = 1,
++    FAKE_MEMSET = 2,
++    FAKE_SYNC   = 3,
++};
++
++struct mock_table {
++    int                  device        = 0;
++    bool                 identity      = false;
++    int                  slots         = 4;
++    int                  n_experts     = 64;
++    bool                 has_host      = true;
++    int                  n_slices      = 0;
++    bool                 qt_supported  = true;
++    int                  layer         = 0;
++    std::string          role          = "up";
++    int32_t *            cpu_ids_dev   = nullptr;
++    int64_t              cpu_ids_cap   = 0;
++    std::vector<int32_t> cpu_ids_host;
++    bool                 cpu_ids_dirty = true;
++};
++
++struct mock_cuda_backend {
++    int  fail_malloc_call      = -1;
++    int  fail_memset_call      = -1;
++    int  fail_sync_call        = -1;
++    bool fail_pending_reserve  = false;
++    int  fail_host_alloc_call  = -1;
++    int  fail_push_call        = -1;
++
++    int malloc_calls     = 0;
++    int memset_calls     = 0;
++    int sync_calls       = 0;
++    int free_calls       = 0;
++    int live_allocs      = 0;
++    int host_alloc_calls = 0;
++    int push_calls       = 0;
++
++    bool stream0_synced_since_last_memset = true;
++    bool observed_pre_sync_publish        = false;
++    std::vector<mock_table *> * watched_tables = nullptr;
++
++    struct alloc_rec {
++        std::vector<int32_t> buf;
++        bool                 freed   = false;
++        bool                 synced  = false;
++        bool                 filled  = false;
++    };
++    std::vector<alloc_rec *> recs;
++
++    ~mock_cuda_backend() {
++        for (alloc_rec * r : recs) {
++            delete r;
++        }
++        recs.clear();
++    }
++
++    fake_err cuda_malloc(int32_t ** out, size_t bytes) {
++        const int idx = malloc_calls++;
++        if (idx == fail_malloc_call) {
++            *out = nullptr;
++            return FAKE_OOM;
++        }
++        const size_t n = bytes / sizeof(int32_t);
++        alloc_rec * r = new alloc_rec();
++        r->buf.assign(n, 0x12345678); // intentionally uninitialized poison
++        recs.push_back(r);
++        ++live_allocs;
++        *out = r->buf.data();
++        return FAKE_OK;
++    }
++
++    fake_err cuda_memset_ff(int32_t * ptr, size_t bytes) {
++        const int idx = memset_calls++;
++        if (idx == fail_memset_call) {
++            return FAKE_MEMSET;
++        }
++        std::memset(ptr, 0xFF, bytes);
++        stream0_synced_since_last_memset = false;
++        for (alloc_rec * r : recs) {
++            if (!r->freed && r->buf.data() == ptr) {
++                r->filled = true;
++                r->synced = false;
++                break;
++            }
++        }
++        return FAKE_OK;
++    }
++
++    fake_err cuda_stream0_sync() {
++        // Verify that no eligible table published cpu_ids_dev before stream 0 sync completes.
++        if (watched_tables != nullptr) {
++            for (const mock_table * t : *watched_tables) {
++                if (t->cpu_ids_dev != nullptr) {
++                    observed_pre_sync_publish = true;
++                }
++            }
++        }
++        const int idx = sync_calls++;
++        if (idx == fail_sync_call) {
++            return FAKE_SYNC;
++        }
++        stream0_synced_since_last_memset = true;
++        for (alloc_rec * r : recs) {
++            if (!r->freed && r->filled) {
++                r->synced = true;
++            }
++        }
++        return FAKE_OK;
++    }
++
++    void cuda_free(int32_t * ptr) {
++        if (ptr == nullptr) {
++            return;
++        }
++        ++free_calls;
++        for (alloc_rec * r : recs) {
++            if (!r->freed && r->buf.data() == ptr) {
++                r->freed = true;
++                --live_allocs;
++                return;
++            }
++        }
++    }
++
++    void alloc_host_shadow(std::vector<int32_t> & out, int64_t cap) {
++        const int idx = host_alloc_calls++;
++        if (idx == fail_host_alloc_call) {
++            throw std::bad_alloc();
++        }
++        out.assign((size_t) cap, -1);
++    }
++
++    bool all_live_filled_and_synced(const int32_t * ptr, int64_t cap) const {
++        for (const alloc_rec * r : recs) {
++            if (!r->freed && r->buf.data() == ptr) {
++                if (!r->filled || !r->synced || (int64_t) r->buf.size() != cap) {
++                    return false;
++                }
++                for (int32_t v : r->buf) {
++                    if (v != -1) {
++                        return false;
++                    }
++                }
++                return true;
++            }
++        }
++        return false;
++    }
++};
++
++struct init_flags {
++    bool legacy_unord_publish   = false;
++    bool legacy_no_rollback     = false;
++    bool legacy_host_alloc_fail = false;
++};
++
++// Mirrors ggml/src/ggml-cuda/moe-expert-cache.cu sizing-loop cpu_ids_dev init (17j).
++static void run_cpu_ids_init(
++        mock_cuda_backend &       be,
++        std::vector<mock_table> & tables,
++        int                       d,
++        const init_flags &        flags) {
++    struct cpu_ids_init_pending_t {
++        mock_table *         table = nullptr;
++        int32_t *            dev   = nullptr;
++        int64_t              cap   = 0;
++        std::vector<int32_t> host_buf;
++    };
++    auto reset_cpu_ids_fields = [](mock_table & t) noexcept {
++        t.cpu_ids_dev   = nullptr;
++        t.cpu_ids_cap   = 0;
++        t.cpu_ids_host.clear();
++        t.cpu_ids_dirty = false;
++    };
++    auto is_eligible = [&](const mock_table & t) -> bool {
++        return t.device == d && !t.identity && t.slots > 0 && t.slots < t.n_experts &&
++               t.has_host && t.n_slices == 0 && t.cpu_ids_dev == nullptr && t.qt_supported;
++    };
++
++    std::vector<mock_table *> watched;
++    for (mock_table & t : tables) {
++        if (t.cpu_ids_dev == nullptr) {
++            watched.push_back(&t);
++        }
++    }
++    be.watched_tables = &watched;
++
++    if (flags.legacy_host_alloc_fail) {
++        // Negative counterexample: reproduces pre-fix order where push_back after
++        // cudaMalloc/cudaMemset or host.assign after publishing dev/cap can throw,
++        // leaking GPU buffers or leaving a half-initialized table.
++        std::vector<cpu_ids_init_pending_t> init_pending;
++        try {
++            for (mock_table & t : tables) {
++                if (!is_eligible(t)) {
++                    continue;
++                }
++                const int64_t cap   = std::max<int64_t>(256, (int64_t) t.n_experts * 8);
++                const size_t  bytes = (size_t) cap * sizeof(int32_t);
++                int32_t * dev = nullptr;
++                if (be.cuda_malloc(&dev, bytes) != FAKE_OK || dev == nullptr) {
++                    reset_cpu_ids_fields(t);
++                    continue;
++                }
++                if (be.cuda_memset_ff(dev, bytes) != FAKE_OK) {
++                    be.cuda_free(dev);
++                    reset_cpu_ids_fields(t);
++                    continue;
++                }
++                if (be.push_calls++ == be.fail_push_call) {
++                    throw std::bad_alloc(); // leaks dev AND all prior init_pending items
++                }
++                init_pending.push_back({ &t, dev, cap, {} });
++            }
++            if (!init_pending.empty() && be.cuda_stream0_sync() == FAKE_OK) {
++                for (cpu_ids_init_pending_t & p : init_pending) {
++                    mock_table & t = *p.table;
++                    t.cpu_ids_dev = p.dev;
++                    t.cpu_ids_cap = p.cap;
++                    be.alloc_host_shadow(t.cpu_ids_host, p.cap); // half-init if throws
++                    t.cpu_ids_dirty = false;
++                }
++            }
++        } catch (const std::bad_alloc &) {
++            // Intentionally swallowed to let CHECK_INIT inspect leaked GPU allocs & half-init state.
++        }
++        be.watched_tables = nullptr;
++        return;
++    }
++
++    size_t n_eligible = 0;
++    for (const mock_table & t : tables) {
++        if (is_eligible(t)) {
++            ++n_eligible;
++        }
++    }
++    if (n_eligible == 0) {
++        be.watched_tables = nullptr;
++        return;
++    }
++
++    std::vector<cpu_ids_init_pending_t> init_pending;
++    try {
++        if (be.fail_pending_reserve) {
++            throw std::bad_alloc();
++        }
++        init_pending.reserve(n_eligible);
++    } catch (const std::bad_alloc &) {
++        be.watched_tables = nullptr;
++        return;
++    }
++
++    struct cpu_ids_pending_guard_t {
++        mock_cuda_backend &                   be;
++        std::vector<cpu_ids_init_pending_t> & items;
++        void rollback_all() noexcept {
++            for (cpu_ids_init_pending_t & p : items) {
++                if (p.dev != nullptr) {
++                    be.cuda_free(p.dev);
++                    p.dev = nullptr;
++                }
++                if (p.table != nullptr) {
++                    p.table->cpu_ids_dev   = nullptr;
++                    p.table->cpu_ids_cap   = 0;
++                    p.table->cpu_ids_host.clear();
++                    p.table->cpu_ids_dirty = false;
++                }
++                p.host_buf.clear();
++            }
++        }
++        ~cpu_ids_pending_guard_t() {
++            rollback_all();
++        }
++    } pending_guard{ be, init_pending };
++
++    for (mock_table & t : tables) {
++        if (!is_eligible(t)) {
++            continue;
++        }
++        const int64_t cap   = std::max<int64_t>(256, (int64_t) t.n_experts * 8);
++        const size_t  bytes = (size_t) cap * sizeof(int32_t);
++        std::vector<int32_t> host_buf;
++        try {
++            be.alloc_host_shadow(host_buf, cap);
++        } catch (const std::bad_alloc &) {
++            reset_cpu_ids_fields(t);
++            continue;
++        }
++        int32_t * dev = nullptr;
++        const fake_err alloc_err = be.cuda_malloc(&dev, bytes);
++        if (alloc_err != FAKE_OK || dev == nullptr) {
++            reset_cpu_ids_fields(t);
++            continue;
++        }
++        const fake_err memset_err = be.cuda_memset_ff(dev, bytes);
++        if (memset_err != FAKE_OK) {
++            be.cuda_free(dev);
++            reset_cpu_ids_fields(t);
++            continue;
++        }
++        if (flags.legacy_unord_publish) {
++            // Negative counterexample: publishes pointer before stream 0 sync completes.
++            t.cpu_ids_dev   = dev;
++            t.cpu_ids_cap   = cap;
++            t.cpu_ids_host.assign((size_t) cap, -1);
++            t.cpu_ids_dirty = false;
++        }
++        try {
++            if (be.push_calls++ == be.fail_push_call) {
++                throw std::bad_alloc();
++            }
++            init_pending.push_back({ &t, dev, cap, std::move(host_buf) });
++        } catch (const std::bad_alloc &) {
++            be.cuda_free(dev);
++            reset_cpu_ids_fields(t);
++            continue;
++        }
++    }
++
++    if (!init_pending.empty()) {
++        const fake_err sync_err = be.cuda_stream0_sync();
++        if (sync_err == FAKE_OK) {
++            // Pure noexcept commit: host_buf already allocated and swapped in.
++            for (cpu_ids_init_pending_t & p : init_pending) {
++                mock_table & t = *p.table;
++                t.cpu_ids_dev   = p.dev;
++                t.cpu_ids_cap   = p.cap;
++                t.cpu_ids_host.swap(p.host_buf);
++                t.cpu_ids_dirty = false;
++                p.dev           = nullptr;
++                p.table         = nullptr;
++            }
++        } else if (!flags.legacy_no_rollback) {
++            pending_guard.rollback_all();
++        } else {
++            // Negative counterexample: intentionally clear dev pointer without freeing.
++            for (cpu_ids_init_pending_t & p : init_pending) {
++                p.dev   = nullptr;
++                p.table = nullptr;
++            }
++        }
++    }
++    be.watched_tables = nullptr;
++}
++
++static std::vector<mock_table> make_tables() {
++    std::vector<mock_table> ts(4);
++    ts[0].layer = 0; ts[0].n_experts = 16;  // cap = max(256, 128) = 256
++    ts[1].layer = 1; ts[1].n_experts = 64;  // cap = 512
++    ts[2].layer = 2; ts[2].n_experts = 128; // cap = 1024
++    ts[3].layer = 3; ts[3].qt_supported = false; // ineligible
++    return ts;
++}
++
++} // namespace
++
++int main(int argc, char ** argv) {
++    init_flags flags{};
++    for (int i = 1; i < argc; ++i) {
++        if (std::strcmp(argv[i], "--legacy-unord-publish") == 0) {
++            flags.legacy_unord_publish = true;
++        } else if (std::strcmp(argv[i], "--legacy-no-rollback") == 0) {
++            flags.legacy_no_rollback = true;
++        } else if (std::strcmp(argv[i], "--legacy-host-alloc-fail") == 0) {
++            flags.legacy_host_alloc_fail = true;
++        }
++    }
++
++    // 1. Normal path: zero pre-sync publish, single stream-0 sync, all eligible tables published & all -1.
++    {
++        mock_cuda_backend be;
++        auto ts = make_tables();
++        run_cpu_ids_init(be, ts, 0, flags);
++        CHECK_INIT(!be.observed_pre_sync_publish, "no cpu_ids_dev published before stream-0 sync");
++        CHECK_INIT(be.sync_calls == 1, "exactly one stream-0 sync per device");
++        CHECK_INIT(be.live_allocs == 3, "three eligible tables allocated");
++        CHECK_INIT(be.free_calls == 0, "no frees on happy path");
++        const int64_t want_caps[3] = { 256, 512, 1024 };
++        for (size_t i = 0; i < 3; ++i) {
++            CHECK_INIT(ts[i].cpu_ids_dev != nullptr, "eligible table published");
++            CHECK_INIT(ts[i].cpu_ids_cap == want_caps[i], "cap matches max(256, 8*n_experts)");
++            CHECK_INIT((int64_t) ts[i].cpu_ids_host.size() == want_caps[i], "host shadow sized");
++            CHECK_INIT(!ts[i].cpu_ids_dirty, "dirty cleared");
++            CHECK_INIT(be.all_live_filled_and_synced(ts[i].cpu_ids_dev, want_caps[i]), "dev filled -1 and synced");
++        }
++        CHECK_INIT(ts[3].cpu_ids_dev == nullptr && ts[3].cpu_ids_cap == 0, "ineligible table untouched");
++    }
++
++    // 2. Mid-loop cudaMalloc failure (table 1): table 1 cleanly unmasked; tables 0 & 2 published.
++    {
++        mock_cuda_backend be;
++        be.fail_malloc_call = 1;
++        auto ts = make_tables();
++        run_cpu_ids_init(be, ts, 0, flags);
++        CHECK_INIT(!be.observed_pre_sync_publish, "no pre-sync publish on malloc fail");
++        CHECK_INIT(be.sync_calls == 1, "single sync for remaining pending tables");
++        CHECK_INIT(be.live_allocs == 2, "only healthy tables live");
++        CHECK_INIT(ts[0].cpu_ids_dev != nullptr && ts[2].cpu_ids_dev != nullptr, "healthy tables published");
++        CHECK_INIT(ts[1].cpu_ids_dev == nullptr && ts[1].cpu_ids_cap == 0 && ts[1].cpu_ids_host.empty(),
++                   "failed malloc table rolled back");
++        CHECK_INIT(!ts[1].cpu_ids_dirty, "failed malloc table dirty cleared");
++    }
++
++    // 3. Mid-loop cudaMemset failure (table 1): immediate free of table 1; tables 0 & 2 published.
++    {
++        mock_cuda_backend be;
++        be.fail_memset_call = 1;
++        auto ts = make_tables();
++        run_cpu_ids_init(be, ts, 0, flags);
++        CHECK_INIT(!be.observed_pre_sync_publish, "no pre-sync publish on memset fail");
++        CHECK_INIT(be.sync_calls == 1, "single sync for remaining pending tables");
++        CHECK_INIT(be.free_calls == 1, "failed memset buffer freed immediately");
++        CHECK_INIT(be.live_allocs == 2, "no leak on memset fail");
++        CHECK_INIT(ts[0].cpu_ids_dev != nullptr && ts[2].cpu_ids_dev != nullptr, "healthy tables published");
++        CHECK_INIT(ts[1].cpu_ids_dev == nullptr && ts[1].cpu_ids_cap == 0 && ts[1].cpu_ids_host.empty(),
++                   "failed memset table rolled back");
++        CHECK_INIT(!ts[1].cpu_ids_dirty, "failed memset table dirty cleared");
++    }
++
++    // 4. stream-0 sync failure: ALL pending tables rolled back and freed (live_allocs == 0).
++    {
++        mock_cuda_backend be;
++        be.fail_sync_call = 0;
++        auto ts = make_tables();
++        run_cpu_ids_init(be, ts, 0, flags);
++        CHECK_INIT(!be.observed_pre_sync_publish, "no pre-sync publish on sync fail");
++        CHECK_INIT(be.sync_calls == 1, "attempted one stream-0 sync");
++        CHECK_INIT(be.free_calls == 3, "all pending buffers freed on sync fail");
++        CHECK_INIT(be.live_allocs == 0, "zero live allocs after sync-fail rollback");
++        for (size_t i = 0; i < 3; ++i) {
++            CHECK_INIT(ts[i].cpu_ids_dev == nullptr, "table cpu_ids_dev null after sync fail");
++            CHECK_INIT(ts[i].cpu_ids_cap == 0, "table cpu_ids_cap 0 after sync fail");
++            CHECK_INIT(ts[i].cpu_ids_host.empty(), "table cpu_ids_host empty after sync fail");
++            CHECK_INIT(!ts[i].cpu_ids_dirty, "table cpu_ids_dirty false after sync fail");
++        }
++    }
++
++    // 5. init_pending.reserve() host OOM: zero GPU allocs, zero leaks.
++    if (!flags.legacy_host_alloc_fail) {
++        mock_cuda_backend be;
++        be.fail_pending_reserve = true;
++        auto ts = make_tables();
++        run_cpu_ids_init(be, ts, 0, flags);
++        CHECK_INIT(be.malloc_calls == 0, "zero cudaMalloc when init_pending.reserve fails");
++        CHECK_INIT(be.live_allocs == 0, "zero live allocs when init_pending.reserve fails");
++        CHECK_INIT(be.sync_calls == 0, "zero syncs when init_pending.reserve fails");
++        for (size_t i = 0; i < 3; ++i) {
++            CHECK_INIT(ts[i].cpu_ids_dev == nullptr && ts[i].cpu_ids_cap == 0 && ts[i].cpu_ids_host.empty(),
++                       "tables untouched on pending reserve fail");
++        }
++    }
++
++    // 6. Mid-loop cpu_ids_host pre-alloc failure (table 1): zero GPU alloc for table 1; tables 0 & 2 published.
++    {
++        mock_cuda_backend be;
++        be.fail_host_alloc_call = 1;
++        auto ts = make_tables();
++        run_cpu_ids_init(be, ts, 0, flags);
++        CHECK_INIT(be.malloc_calls == (flags.legacy_host_alloc_fail ? 3 : 2),
++                   "host shadow alloc failure prevents cudaMalloc on table 1");
++        CHECK_INIT(be.live_allocs == 2, "zero leaked GPU buffers on host shadow fail");
++        CHECK_INIT(ts[0].cpu_ids_dev != nullptr && (int64_t) ts[0].cpu_ids_host.size() == 256,
++                   "table 0 fully initialized");
++        CHECK_INIT(ts[2].cpu_ids_dev != nullptr && (int64_t) ts[2].cpu_ids_host.size() == 1024,
++                   "table 2 fully initialized");
++        CHECK_INIT(ts[1].cpu_ids_dev == nullptr && ts[1].cpu_ids_cap == 0 &&
++                   ts[1].cpu_ids_host.empty() && !ts[1].cpu_ids_dirty,
++                   "failed host shadow table has all 4 fields cleared (no half-init)");
++    }
++
++    // 7. Defensive pending push_back failure (table 1): table 1 freed immediately; tables 0 & 2 published.
++    {
++        mock_cuda_backend be;
++        be.fail_push_call = 1;
++        auto ts = make_tables();
++        run_cpu_ids_init(be, ts, 0, flags);
++        CHECK_INIT(be.free_calls == 1, "push_back failure frees current GPU buffer");
++        CHECK_INIT(be.live_allocs == 2, "zero leaked GPU buffers on push_back failure");
++        CHECK_INIT(ts[0].cpu_ids_dev != nullptr && ts[2].cpu_ids_dev != nullptr,
++                   "prior and subsequent healthy tables remain published");
++        CHECK_INIT(ts[1].cpu_ids_dev == nullptr && ts[1].cpu_ids_cap == 0 &&
++                   ts[1].cpu_ids_host.empty() && !ts[1].cpu_ids_dirty,
++                   "failed push_back table has all 4 fields cleared");
++    }
++
++    std::printf("MOE_CPU_IDS_INIT checks=%d fails=%d unord=%d norollback=%d hostfail=%d\n",
++                g_checks, g_fails,
++                flags.legacy_unord_publish ? 1 : 0,
++                flags.legacy_no_rollback ? 1 : 0,
++                flags.legacy_host_alloc_fail ? 1 : 0);
++    return g_fails == 0 ? 0 : 1;
++}
