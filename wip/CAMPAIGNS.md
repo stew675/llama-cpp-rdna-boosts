@@ -1,3 +1,16 @@
+> **ARCHIVED (2027-01-01, r726): issue #714 host-allocation mlock fallback landed in block `0001`** --
+> contributor report `@zbldr` (issue #714, `register`) was reproduced on r725 under a finite `RLIMIT_MEMLOCK`
+> (29 `could not mlock` warnings: `cuda-host` 24.58 MiB + host-pool tables under `ulimit -l 8192`).  The unified
+> allocator (`ggml/src/ggml-host-alloc.{cpp,h}`, block `0001`) now preflights a finite `RLIMIT_MEMLOCK` for
+> non-growable DEVICE/DEVICE_RO allocations and selects the driver pinned pool up front, retries a failed fixed
+> mapping lock through the driver pool, and makes the deferred-pin path decline instead of serving an unlocked
+> device range (LOCKED/growable keep best-effort).  New gate 98 `scripts/gate-host-alloc-mlock.sh` PASS on
+> gfx1201/gfx1100/gfx1151; canonical prefill-logits **0.000000 / 100.000 %**; release
+> `v20-2836c22f3-r726` (tree `8ac8d684755bd1f192c350e31b86b8ed9e7dd20c`, derived tip `d4d3a0e23`).  Campaign
+> record archived at
+> [`archive/work/issue-714/`](../archive/work/issue-714/README.md); release actions in `WORKLOG.md`
+> 270101.010-270101.011.
+
 > **ARCHIVED (2027-01-01, r725): upstream re-base campaign `upstream-rebase-261231` released** -- the delivery
 > moved from `v20-96585a55b-r722` (base `96585a55b`) to the 2027-01-01 upstream snapshot `2836c22f3` (139 commits,
 > 87 shared files, 8 hops, 139/139 carried) as release `v20-2836c22f3-r725` (tree

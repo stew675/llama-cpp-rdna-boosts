@@ -2072,9 +2072,12 @@ The RDNA4 layout-preserving Q4_K/Q5_K/Q6_K prefill added in `v20-96585a55b-r695`
 ## 87. (pointer) Unified host allocation scope (`GGML_HOST_ALLOC_DRIVER`, r715) — a diagnostic, not an end-user variable
 
 The unified host-allocation scope (`ggml/src/ggml-host-alloc.*`) is default ON for every migrated host buffer; the
-only global diagnostic is `GGML_HOST_ALLOC_DRIVER=1`, catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §87.  The
-per-feature A/B arms (`LLAMA_KV_STAGE_HOSTALLOC`, `MOE_HOST_POOL_ALLOC`, `LLAMA_KV_STAGE_MLOCK`,
-`MOE_EXPERT_GTT_MLOCK`) remain diagnostics; the former `LLAMA_LOAD_ANON_MLOCK` opt-in is retired (ignored).
+only global diagnostic is `GGML_HOST_ALLOC_DRIVER=1`, catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §87.  On
+POSIX a non-growable DEVICE/DEVICE_RO allocation whose `mlock` cannot fit the process's finite `RLIMIT_MEMLOCK`
+selects the driver pinned pool up front (r726, issue #714: `mmap + HostRegister` without the lock is not a pin on
+ROCm, rocm-systems #14771); no variable is needed for this fallback.  The per-feature A/B arms
+(`LLAMA_KV_STAGE_HOSTALLOC`, `MOE_HOST_POOL_ALLOC`, `LLAMA_KV_STAGE_MLOCK`, `MOE_EXPERT_GTT_MLOCK`) remain
+diagnostics; the former `LLAMA_LOAD_ANON_MLOCK` opt-in is retired (ignored).
 No end-user option, tuning value or CLI flag was added.
 
 

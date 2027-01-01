@@ -1,6 +1,6 @@
 # issue #714 — r715 host-allocation fallback leaves DEVICE buffers unpinned when `mlock` fails
 
-**Status: root cause identified; proposed fix in this directory. Not yet folded into `patches/`**
+**Status: LANDED in r726 (`v20-2836c22f3-r726`, block `0001`, tree `8ac8d684755bd1f192c350e31b86b8ed9e7dd20c`), archived from `wip/issue-714/`.**  The proposed patch was adapted to the post-rebase tree: `ggml/src/ggml-host-alloc.{cpp,h}` preflight a finite `RLIMIT_MEMLOCK` for non-growable DEVICE/DEVICE_RO allocations and choose the driver pinned pool up front; a fixed mapping that still cannot lock retries through the driver pool; the deferred-pin path returns false instead of serving an unlocked device-accessible range; CPU-only LOCKED allocations and growable reservations keep the best-effort unlocked arm.  Gate 98 `scripts/gate-host-alloc-mlock.sh` pins the behaviour.  The original diagnosis and measurements below are retained.
 
 Issue: <https://github.com/stew675/llama-cpp-rdna-boosts/issues/714>
 

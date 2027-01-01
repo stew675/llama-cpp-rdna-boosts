@@ -3485,7 +3485,7 @@ All host-side buffers whose bytes a device copies to/from or maps go through `gg
 `mmap` + `MADV_HUGEPAGE` + `mlock` + `HostRegister(Portable|Mapped)` shape (no pre-fault); Windows uses the
 backend driver pool behind the same API.  The per-feature A/B arms `LLAMA_KV_STAGE_HOSTALLOC`,
 `MOE_HOST_POOL_ALLOC`, `LLAMA_KV_STAGE_MLOCK` and `MOE_EXPERT_GTT_MLOCK` keep their names and now select the
-matching arm through the allocator.  `LLAMA_LOAD_ANON_MLOCK` is retired/ignored.
+matching arm through the allocator.  On POSIX a non-growable DEVICE/DEVICE_RO allocation whose `mlock` cannot fit the process's finite `RLIMIT_MEMLOCK` selects the driver pinned pool up front (r726, issue #714: `mmap + HostRegister` without the lock is not a pin on ROCm, rocm-systems #14771; the preflight logs `using the driver pinned pool` at `-lv 4`, a failed fixed-mapping lock retries through the driver pool, and CPU-only LOCKED allocations and growable reservations keep the best-effort unlocked arm).  `LLAMA_LOAD_ANON_MLOCK` is retired/ignored.
 
 | variable | default | class | what it does |
 |---|---|---|---|
