@@ -35,9 +35,9 @@ Raw logs stay local; extracted numbers, commands and hashes are committed here.
 | date (local) | 2027-01-01 |
 | hostname / box | `radix` (primary gfx1201 box) |
 | deliverable branch / tip | `wip/expert-bundles` / `73b8d298b7e955a3c10cabee5b1a3e3a8eed05d3` before this session's docs commit |
-| code branch / tip | `wip/expert-bundles` / `d01ed3e0d` (Stage 2 bundle code; tree `421aa5c2ba8f63ee18f5061526207bb96f15c770`) |
+| code branch / tip | `wip/expert-bundles` / `87eb0e81c` (Stage 3 host bundle layout; tree `16973dd5237ef49f00b204a0198ed7e7ab201fe0`) |
 | `release.json` release / base / base_tree / tree / tip | `v20-2836c22f3-r726` / `2836c22f3` / `a553bb5e775933583361db8f88d8ce9431acfbb2` / `8ac8d684755bd1f192c350e31b86b8ed9e7dd20c` / `d4d3a0e23` |
-| `~/llama.cpp` HEAD / HEAD^{tree} | `d01ed3e0d` / `421aa5c2ba8f63ee18f5061526207bb96f15c770` |
+| `~/llama.cpp` HEAD / HEAD^{tree} | `87eb0e81c` / `16973dd5237ef49f00b204a0198ed7e7ab201fe0` |
 | GPU / driver / ROCm | 1 usable device: AMD Radeon AI PRO R9700 (gfx1201), 32,624 MiB VRAM reported by ggml (iGPU gfx1036 filtered out by the arch server); kernel/driver `7.3.11-300.fc45.x86_64`; ROCm 10.2.0 (`/opt/rocm-10.2.0-gfx120X`, libamdhip64 7.17.26434) |
 | RAM / CPU | 93 GiB RAM (~80 GiB available); AMD Ryzen 7 9800X3D 8-Core / 16 threads |
 | model file(s) + sha256 | target `NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` (53,382,640,032 B) sha256 `ddd9c24d20d8d7b0d7c0a0f20a57f547eb09296ad45817645e0c3a2baa1d6347`; draft `mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` (3,530,462,432 B) sha256 `36ce093d088dd22895b633231b15a126de621ebe18b4b9d68d5d222734b51b19`; heatmap `...moe-heatmap` (233,888 B) sha256 `14b2fca5218d4308c796dda1dcf5b227a2c62a3b080a4244d307ffd392fb7d78` |
@@ -214,11 +214,112 @@ conservative registry/census plus a safe shared bundle wave prerequisite for Sta
 | `gate-moe-cache-cli.sh` | **single-device PASS; C1/D1 FAIL (environment); F SKIP** | all A/B/E arms PASS (including `--moe-cache-mib`, sub-2048, precedence, negative-id, parse notices).  C1/D1 expect 3-device/2-device shares; this box has 1 usable device so translation reports `1 device(s)`.  F skipped (no `PREFIX_BIN` pre-fix binary) |
 | `gate-moe-sizing.sh` | **FAIL (environment)** | gate expects its 2-GPU near-full Flash-Next shape; with 1 usable GPU no promotion/drop-to-0 occurs (`default promote=0`, `identity delta 0/0`); all four text hashes equal `894070e522f7`, non-cliff and hash/GPU-journal checks pass.  Sizing code untouched by Stage 2 |
 
+## 3c. Stage 3 — runtime host-tier bundle layout (session-04-stage3)
+
+**Code (`~/llama.cpp` `wip/expert-bundles`, commit `87eb0e81c`, tree
+`16973dd5237ef49f00b204a0198ed7e7ab201fe0`):** `ggml/src/ggml-cuda/moe-expert-cache.cu` only:
+* extended the Stage 2 bundle registry with host-layout geometry: `table_t.bundle_off` / `bundle_stride` and
+  `bundle_t.host_stride` / `pool_eligible` / `pool_key`; sibling slices are ordered `[up | down | gate]`,
+  each 256-byte aligned (NemoChonk `expert_bytes=1671168` is already 256-aligned: `host_stride=3342336`,
+  zero padding bytes) and one shared host pool record holds all sibling slices.
+* host pool tier: one `host_pool_t` per `(layer, device)` bundle, keyed by a stable bundle key, with slot
+  stride `bundle_stride` and a source-slice descriptor per table (`src_host`, `path`, `file_offs`,
+  `host_bytes`, `slice_bytes`, `bundle_off`).  One logical expert fill reads both sibling slices from the
+  GGUF file/mapping into one contiguous pinned record (two underlying source offsets on mapped/pool layouts);
+  batch placement and rerank fill the whole record; per-bundle ranking uses the summed sibling heat prior
+  (up/down sidecars differ slightly) and the union of sibling arena complements.  The mirror bulk stage path
+  copies a table's slice strided out of the packed record (`2-D` DMA, source pitch `bundle_stride`).
+* updated `expert_host_src`, cold `moe_cache_get_cold`, span/read paths, `moe_cache_stage_table` /
+  `stage_used_table` / `gather_host` / `upload_pageable` pool-device offsets, pool budget/overflow sizing
+  (grouped by bundle key, slot stride), `pool_matches_table`, pooling/repair lookups and stage census.
+* **Scope/fallback notes:** the physical `[up|down|gate]` record is active on the **pageable host-pool
+  tier** (`-lme mirror`, `-lme 32`/`8`, `--host-experts pool`, all `--load-mode` arms).  Explicit pinned
+  master (`--host-experts pinned` / `MOE_HOST_TIER=tensor`) and the UMA GTT store (no gfx1151 on this box)
+  compute the descriptor geometry but keep the per-table host layout and report
+  `host_layout=per-table fallback` in the census.  The pool->arena **sink exchange is disabled for bundle
+  pools** (a shared record needs the paired-slot exchange planned for Stage 4), which is the cause of the
+  small spill-arm MTP delta below.  Span coalescing remains per table (each span request reads one table's
+  slice; `span_requests == span_slices`), while a bundle pool fill records its two underlying slice reads.
+* `MOE_EXPERT_BUNDLE=0` restores the old per-table layout, zeroes all Stage 3 host-layout counters and keeps
+  the pre-Stage 3 census (`56` pool tensors / `28672` slots / `45696 MiB` mirror).
+* `-lv 4` census additions: every bundle line now carries `host_stride` and `host_layout` (`pool([up|down|gate]
+  record)` or per-table fallback), and a new line reports `pools`, `slots`, `fill_requests`, `slice_reads`,
+  `src_offsets`, `file_slices`, `map_slices`, `span_requests`, `span_slices`, `span_MiB`, explicitly noting
+  that `[up|down]` logical fills read two underlying source ranges/offsets on mapped/pool layouts.
+
+**Census findings (`-lv 4`, MTP-3, 8192-token prompt, `-n 1024`; text arms separately without `-lv`):**
+* **Mirror (`-lme mirror`, `--load-mode dio`)**: `27` bundles / `54` tables; host layout
+  `pools=27 slots=13824 fill_requests=13824 slice_reads=27648 src_offsets=27648 file_slices=27648 map_slices=0`
+  (`host_stride=3342336`, `host_layout=pool([up|down|gate] record)`); host pool L2 `29 tensors / 14848 slots /
+  45696.0 MiB pinned` (same bytes as Stage 2, including layer 37's two per-table fallback pools); cache
+  `h=0.9571 (728823/761510)` fills `40678` evictions `10422`; draft acceptance `0.68594` — identical to Stage 2.
+* **`-lme 32`**: host layout `pools=27 slots=9924 fill_requests=17666 slice_reads=35332 src_offsets=35332
+  file_slices=35332 map_slices=0 span_requests=3888 span_slices=3888 span_MiB=8293.9`; host pool L2
+  `29 tensors / 10636 slots / 32767.5 MiB pinned`, `h=0.6412 (19952/31115)`, fills `19097`; cache
+  `h=0.9577 (728013/760200)` fills `43362` evictions `13106`; coalesced prefill `4129 reads / 8948.9 MiB /
+  5615 experts`; parallel decode `1625 waves / 6137 experts / 9780.8 MiB`; bundle waves `1565 / 5923 /
+  9439.8 MiB`; draft acceptance `0.68594`.
+* **`-lme 8`**: host layout `pools=27 slots=2481 fill_requests=7443 slice_reads=14886 src_offsets=14886
+  file_slices=14886 map_slices=0 span_requests=3408 span_slices=3408 span_MiB=27775.9`; host pool L2
+  `29 tensors / 2659 slots / 8191.9 MiB pinned`, `h=0.1384 (5283/38183)`, fills `8299`; cache
+  `h=0.9613 (731027/760450)` fills `50609` evictions `20353`; coalesced prefill `3558 reads / 29133.8 MiB /
+  18280 experts`; parallel decode `4374 waves / 20998 experts / 33465.6 MiB`; bundle waves `4242 / 20364 /
+  32455.1 MiB`; draft acceptance `0.68594`.
+* **`MOE_EXPERT_BUNDLE=0` mirror control**: bundles OFF (`0` bundles), host layout line `pools=0 slots=0
+  fill_requests=0 slice_reads=0 src_offsets=0 ...`; host pool `56 tensors / 28672 slots / 45696.0 MiB pinned`;
+  cache `h=0.9570 (728275/760970)` fills `40680` evictions `10424`; draft acceptance `0.68594` — restores the
+  Stage 0/1 per-table layout exactly.  Greedy hash remains `8bfdf91d3633` in every arm.
+
+**Load modes / text / KLD (final committed build, text arms no `-lv`):** `llama-cli` 8192-token prompt +
+`--ignore-eos -n 1024`, all arms hash **`4423 chars sha=8bfdf91d3633`**:
+* `-lme mirror --load-mode dio` plain and MTP-3; `--load-mode buffered` plain; `--load-mode mmap` plain;
+* `--host-experts pool -lme 32 --load-mode buffered` plain; `-lme 32` plain and MTP-3 (`dio`); `-lme 8` plain
+  and MTP-3 (`dio`); `MOE_EXPERT_BUNDLE=0` mirror plain.
+* **Prefill-logit KLD** vs `~/.cache/rdna-boosts/gates/prefill-logit-gfx1201-NemoChonk-MXFP4-campaign-baseline-r726.kld`
+  (same recorded `--base`, `--model`, `--kv q8_0 --ctx 8192 --chunks 1 --ub 8192 --threads 15 --fa on --ngl 99
+  --device 0`, extra `-ncmoe 40 -lme mirror --load-mode dio --lazy-mode off --bimodal on -Cr 1-15 --cpu-strict 1`,
+  same pins): **mean KLD `-0.000000`, same-top-p `100.000 %`**, GPU journal clean — **PASS** (log
+  `/tmp/eb-stage3-kld-committed.log`).
+
+**Measurements (same box/model/pins as §2–§3b; each arm 3 fresh processes; text arms no `-lv`; raw logs
+`/home/stew675/eb-baseline/stage3/`):**
+
+| arm | prefill pp8192 t/s (3 reps) | decode plain t/s | decode MTP-3 t/s | text hash | notes |
+|---|---|---|---|---|---|
+| Stage 2 bundle mirror (`-lme mirror`) | 4113.5 / 3962.2 / 4015.0 | 62.4 / 62.4 / 62.4 | 104.7 / 104.8 / 104.7 | `8bfdf91d3633` | prior session reference |
+| **Stage 3 bundle mirror** | **4412.8 / 4126.1 / 4080.2** | **62.4 / 62.4 / 62.4** | **104.6 / 104.6 / 104.7** | `8bfdf91d3633` | neutral/better prefill; census identical cache/draft acceptance |
+| Stage 2 bundle `-lme 32` | 3102.6 / 2819.3 / 2856.5 | 60.3 / 60.3 / 60.3 | 96.8 / 96.9 / 96.9 | `8bfdf91d3633` | prior session reference |
+| **Stage 3 bundle `-lme 32`** | **3248.2 / 2884.5 / 2902.7** | **59.8 / 59.8 / 59.7** | **92.7 / 92.8 / 92.6** | `8bfdf91d3633` | prefill +4–5 %, plain −0.8 %, MTP −4.2 % vs Stage 2 — bundle pool sink exchange disabled pending Stage 4 paired slots |
+| Stage 2 bundle `-lme 8` | 2720.4 / 2437.0 / 2432.9 | 55.3–55.4 | 73.0–73.8 | `8bfdf91d3633` | prior session reference |
+| **Stage 3 bundle `-lme 8`** | **2715.2 / 2375.0 / 2368.5** | **54.5 / 54.5 / 54.6** | **72.6 / 72.7 / 72.6** | `8bfdf91d3633` | prefill / plain / MTP ~−1–2 % vs Stage 2, same cause (static bundle pool without sink exchange) |
+| `MOE_EXPERT_BUNDLE=0` mirror control | — | — | — | `8bfdf91d3633` | census restores per-table 56-tensor pool + zero layout counters |
+
+**Gate set (`PLAN.md` §3.2):**
+
+| gate | result | notes |
+|---|---|---|
+| `gate-prefill-logits.sh` (recorded `--base`) | **PASS** | mean KLD `-0.000000`, same-top-p `100.000 %`, GPU journal clean |
+| `gate-host-pool.sh` | **PASS 64/64** | all arms, sink/KLD/pin-late checks clean (Flash-Next model declines bundles on differing up/down wtypes, so per-table path) |
+| `gate-host-read-transport.sh` | **PASS 33/33** | ref/file/dio/auto text equal, transport censuses, span coupling, mlock hole/nohole (`--host-experts pinned`) all pass |
+| `gate-moe-promise.sh` | **seq PASS; fault arm FAIL (environment)** | seq: no repair line, `broken=0 repaired=0`, `stale=2598`, short prompts identical. `fault` needs `FAULT_DEVS=0,1,2` identity arena; box has only 1 usable R9700 (iGPU filtered), so `broken=0` and repair unexercised; text still byte-identical `c16ca3874bc2` — same environmental limit recorded in Stage 2 |
+| `gate-uma-experts.sh` | **OWED (recorded, not run)** | requires gfx1151/UMA device; this box exposes only one usable gfx1201 R9700 (iGPU filtered).  GTT-store tier remains per-table fallback |
+| `check-shlib-symbols.sh` | **PASS** | all 16 shipped shared libraries in `build-rocm/bin` resolve every symbol |
+| memory/accounting | **PASS** | pinned host tier bytes unchanged: mirror `45696.0 MiB`, `-lme 32` `32767.5 MiB`, `-lme 8` `8191.9 MiB`; bundle record padding `0` B (`1671168` is 256-byte aligned) |
+| `MOE_EXPERT_BUNDLE=0` | **PASS** | text hash `8bfdf91d3633`, host-layout counters zero, old layout/census restored |
+
+**Verdict:** Stage 3 runtime `[up|down|gate]` host bundle layout is **text/KLD exact** on every tested load mode
+and arm and **memory-neutral** (same pinned bytes, no padding on NemoChonk), with the `-lv 4` census proving the
+physical record path fires (`pools=27`, `slice_reads=2 × fill_requests` on `[up|down]`).  Mirror performance is
+neutral/slightly better; spill arms `-lme 32`/`-lme 8` show a small MTP/plain delta from disabling the pool sink
+exchange for shared bundle records (paired exchange is Stage 4 work).  Pinned-master and GTT-store physical
+layout remain per-table fallback (GTT gate owed on gfx1151); multi-device fault arm remains environmental.
+
 ## 4. Later stages — A/B ledger
 
 | stage / session | tree | change | baseline (prefill / decode / MTP) | candidate (prefill / decode / MTP) | text / KLD | verdict |
 |---|---|---|---|---|---|---|
 | Stage 2 / session-03-stage2 | `421aa5c2ba8f…` | logical sibling bundle registry + shared access wave/row order, `MOE_EXPERT_BUNDLE` kill switch, `-lv 4` census | mirror 3986.9–4115.4 / 62.4–62.5 / 104.8–104.9; lme32 2827.7–3108.3 / 60.3 / 97.0–97.1; lme8 2442.7–2740.4 / 55.4–55.5 / 71.6–74.1 | mirror 4113.5/3962.2/4015.0 / 62.4 / 104.7–104.8; lme32 3102.6/2819.3/2856.5 / 60.3 / 96.8–96.9; lme8 2720.4/2437.0/2432.9 / 55.4–55.3 / 73.0–73.8 | hash `8bfdf91d3633` all arms; KLD 0.000000 / 100.000 % | **neutral within noise; exact; gates pass except environmental multi-device arms** |
+| Stage 3 / session-04-stage3 | `16973dd5237ef…` | runtime `[up|down|gate]` host bundle record in host pool, banked slice reads, strided stage copy, Stage 3 census, `MOE_EXPERT_BUNDLE=0` fallback | mirror 4113.5/3962.2/4015.0 / 62.4 / 104.7–104.8; lme32 3102.6/2819.3/2856.5 / 60.3 / 96.8–96.9; lme8 2720.4/2437.0/2432.9 / 55.3–55.4 / 73.0–73.8 | mirror 4412.8/4126.1/4080.2 / 62.4 / 104.6–104.7; lme32 3248.2/2884.5/2902.7 / 59.7–59.8 / 92.6–92.8; lme8 2715.2/2375.0/2368.5 / 54.5–54.6 / 72.6–72.7 | hash `8bfdf91d3633` all arms/load modes; KLD 0.000000 / 100.000 % | **exact; mirror neutral, spill MTP −1…−4 % from bundle sink exchange disabled pending Stage 4; gates pass except environmental multi-device arms and UMA gate owed** |
 | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
 
 ## 5. Session log
@@ -229,3 +330,4 @@ conservative registry/census plus a safe shared bundle wave prerequisite for Sta
 | 2027-01-01 | session-01-baseline | Stage 0 baseline on radix/gfx1201 (NemoChonk MXFP4, 8192-token prefill, 1024-token decode plain+MTP-3, hashes, KLD base, `-lv 4` census, full trace) | `d4d3a0e23` (no code change) | `8ac8d684755bd1f192c350e31b86b8ed9e7dd20c` | baseline recorded in §1–§2; `patches/` unchanged (0 code commits); backup snapshot `session-01-baseline` |
 | 2027-01-01 | session-02-stage1 | Stage 1 existing-knob A/Bs + trace analysis/analyzer (`wip/expert-bundles/tools/analyze-trace.py`) | `d4d3a0e23` (no code change) | `8ac8d684755bd1f192c350e31b86b8ed9e7dd20c` | §3 filled with dedup/pool-sizing/arena-sizing/CPU-pool/lme+arena sweep + trace analysis + go/no-go; `patches/` unchanged (0 code commits); backup snapshot `session-02-stage1` |
 | 2027-01-01 | session-03-stage2 | Stage 2 logical expert bundles (registry, `MOE_EXPERT_BUNDLE=0`, `-lv 4` census, bundle-aware remap join + access wave/row ordering; fix for repair-batch stale-remap expansion) | `d01ed3e0d` | `421aa5c2ba8f63ee18f5061526207bb96f15c770` | §3b filled: 27 bundles / 54 tables, census + `BUNDLE=0` restore, mirror+`lme32`/`lme8` neutral within noise, hash `8bfdf91d3633`, KLD 0.000000/100%, named MoE gates (multi-device arms tool-limited on this 1-GPU box); backup snapshot `session-03-stage2` |
+| 2027-01-01 | session-04-stage3 | Stage 3 runtime host-tier bundle layout (host pool `[up\|down\|gate]` record, slice descriptors/offsets, strided stage copy, bundle-aware source/cold/span/gather/repair paths, Stage 3 census, `MOE_EXPERT_BUNDLE=0` fallback; pinned/GTT per-table fallback) | `87eb0e81c` | `16973dd5237ef49f00b204a0198ed7e7ab201fe0` | §3c filled: mirror 27 bundles host records, 3 load modes + partial pool text hash `8bfdf91d3633`, KLD 0.000000/100%, mirror neutral/better prefill, lme32/lme8 small spill delta from disabled bundle sink exchange, host-pool 64/64 + host-read 33/33 pass, moe-promise seq pass/fault env, UMA owed, shlib pass; backup snapshot `session-04-stage3` |
