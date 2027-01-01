@@ -34,14 +34,15 @@ Raw logs stay local; extracted numbers, commands and hashes are committed here.
 |---|---|
 | date (local) | 2027-01-01 |
 | hostname / box | `radix` (primary gfx1201 box) |
-| deliverable branch / tip | `wip/expert-bundles` / `73b8d298b7e955a3c10cabee5b1a3e3a8eed05d3` before this session's docs commit |
-| code branch / tip | `wip/expert-bundles` / `2ed1a4339` (Stage 4 paired VRAM slots + shared residency; tree `33e9e865e33f3bf1716ff45449f565242a308c99`) |
-| `release.json` release / base / base_tree / tree / tip | `v20-2836c22f3-r726` / `2836c22f3` / `a553bb5e775933583361db8f88d8ce9431acfbb2` / `8ac8d684755bd1f192c350e31b86b8ed9e7dd20c` / `d4d3a0e23` |
-| `~/llama.cpp` HEAD / HEAD^{tree} | `2ed1a4339` / `33e9e865e33f3bf1716ff45449f565242a308c99` |
+| deliverable branch / tip | `wip/expert-bundles` / `76eb206d` after rebase onto `origin/main` `ffc4faca` (r731), before this session's docs commit |
+| code branch / tip | `wip/expert-bundles` / `5dbf49d8ceb594cbe88a1e6acb9f1862c359311b` (Stage 5 whole-expert bundle CPU/GPU partitioning; tree `1c4e644d2fa299d2b430681f1d5de730d5ec3f7d`) |
+| `release.json` release / base / base_tree / tree / tip | `v20-2836c22f3-r731` / `2836c22f3` / `a553bb5e775933583361db8f88d8ce9431acfbb2` / `0015cd45800e8d654cc7e7110953f2c743310b8f` / `7ce444991` |
+| `~/llama.cpp` HEAD / HEAD^{tree} | `5dbf49d8c` / `1c4e644d2fa299d2b430681f1d5de730d5ec3f7d` (code base `rdna-boosts` @ `7ce444991`, tree `0015cd45800e8d654cc7e7110953f2c743310b8f`) |
 | GPU / driver / ROCm | 1 usable device: AMD Radeon AI PRO R9700 (gfx1201), 32,624 MiB VRAM reported by ggml (iGPU gfx1036 filtered out by the arch server); kernel/driver `7.3.11-300.fc45.x86_64`; ROCm 10.2.0 (`/opt/rocm-10.2.0-gfx120X`, libamdhip64 7.17.26434) |
 | RAM / CPU | 93 GiB RAM (~80 GiB available); AMD Ryzen 7 9800X3D 8-Core / 16 threads |
 | model file(s) + sha256 | target `NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` (53,382,640,032 B) sha256 `ddd9c24d20d8d7b0d7c0a0f20a57f547eb09296ad45817645e0c3a2baa1d6347`; draft `mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` (3,530,462,432 B) sha256 `36ce093d088dd22895b633231b15a126de621ebe18b4b9d68d5d222734b51b19`; heatmap `...moe-heatmap` (233,888 B) sha256 `14b2fca5218d4308c796dda1dcf5b227a2c62a3b080a4244d307ffd392fb7d78` |
-| build | `~/bin/build-llama-rocm` rc 0 (`build-rocm`, warm no-op build, 0.87 s); binaries timestamped 2027-01-01 11:11; `llama-cli --version` build 13901, commit d4d3a0e23, Clang 24.0.0 |
+| build | `~/bin/build-llama-rocm` rc 0 (`build-rocm`, Stage 5 commit); `llama-cli --version` build 13905, commit `5dbf49d8c`, Clang 24.0.0; binaries timestamped 2027-01-01 17:52 |
+| supported-quant MoE test models | gate model `Qwen3.6-35B-A3B-UD-Q4_K_M.gguf` (22,663,387,424 B; 41 MoE layers, 256 experts/top-8, gate/up Q4_K 589,824 B per expert, down Q5_K/Q6_K, 40 gate+up bundles / 80 of 120 tables, 40 declined down tables); 3-sibling bundle model `Qwen3.6-35B-A3B-Q8_0.gguf` (37,801,097,504 B; 41 MoE layers, 256 experts, all gate/up/down Q8_0 1,114,112 B, 40 three-table bundles / 119 of 120 tables, 1 declined) |
 
 Common MoE environment for every arm below (runme-equivalent plus deterministic pins):
 ```bash
@@ -423,6 +424,127 @@ leaked duplicate pool slots / churned the pool on deep spill; fixed by skipping 
 keeping duplicate reclaim, and gating paired exchange to pools covering >50 % with a surplus duplicate
 guarantee; no per-table retirement for paired records.
 
+## 3e. Stage 5 — row-aware and whole-expert CPU/GPU partitioning (session-06-stage5)
+
+**Rebase / sync onto current delivery + fork state (2027-01-01, before Stage 5 work):**
+* Delivery `origin/main` had advanced from r726 (`39d89f57`, campaign seed) to r731 (`ffc4faca`; releases r727-r731:
+  PR #711 MoE `cpu_ids_dev` cross-stream init/rollback, PR #712 RDNA4 CPU-miss pool Q4_K/IQ3_S/IQ2_S exact parity
+  + route isolation, PR #713 server UTF-8/stop-word token observations, PR #715 opt-in RDNA3_0 Q4_K strips,
+  PR #716 opt-in CPU-miss pool `auto` pre-gate / idle-core budgeting / dynamic workers).  The upstream base point
+  is unchanged (`2836c22f3`); the delivery/fork tip moved `d4d3a0e23` -> `7ce444991`, tree
+  `8ac8d684755bd1f192c350e31b86b8ed9e7dd20c` -> `0015cd45800e8d654cc7e7110953f2c743310b8f`.
+* Delivery campaign branch `wip/expert-bundles` rebased onto `origin/main` `ffc4faca`; only `WORKLOG.md`
+  conflicted (campaign seed entry's `270101.013` collided with main's r727 entry).  Resolved by keeping all main
+  entries r727-r731 and renumbering the campaign seed entry to `270101.023` (top of the 270101 blocks); no
+  delivery patch/block changed.
+* Code branch `wip/expert-bundles` rebased `--onto origin/rdna-boosts` (`7ce444991`) from the old r726 fork tip
+  `d4d3a0e23`; local `rdna-boosts` fast-forwarded to `7ce444991`.  Stage 2-4 commits auto-merged with no textual
+  conflict (new base touched `mm.cu`/`mmb.cu` Q4_K strips and `moe-expert-cache.cu` CPU-pool pregate/init/dirty
+  tracking around, not inside, the campaign hunks); post-rebase commits are Stage 2 `1e7a0e9ba`, Stage 3
+  `ead461a73`, Stage 4 `680f1b1df`.  Diff vs new base stayed the same 4 files (`mm.cu`, `mmb.cu`,
+  `moe-expert-cache.cu/.h`, +2050/-291 at Stage 4).  The previously backed-up campaign series under
+  `wip/expert-bundles/patches/` (session-05 snapshot) was verified intact before the rebase and is preserved in
+  the delivery branch history/SNAPSHOTS; the session-06 backup re-exports the rebased series against the new
+  fork base.
+* Rebase verification (build `~/bin/build-llama-rocm` rc 0): NemoChonk MXFP4 8192-prompt/1024-token greedy text
+  **plain `4423 chars sha=8bfdf91d3633`**, **MTP-3 `4423 chars sha=8bfdf91d3633`**; prefill-logit vs the recorded
+  r726 base **mean KLD `-0.000000` / same-top-p `100.000 %`** (PASS).  The recorded base meta still names build
+  `d4d3a0e23`; gate compares ROCm line/model/corpus/ctx/kv/pins, not the build SHA.
+* Also note: new base PR #716 moved `MOE_CPU_MISS_POOL=auto` to a dormant pre-gate; explicit
+  `MOE_CPU_MISS_POOL_PCIE_FRAC=<frac>` still arms immediately (the gate's opt-in arm), and
+  `MOE_CPU_PREGATE_DISABLE=1` restores legacy auto.  This campaign made no change to that policy.
+
+**Code (`~/llama.cpp` `wip/expert-bundles`, commit `5dbf49d8c`, tree
+`1c4e644d2fa299d2b430681f1d5de730d5ec3f7d`):** `ggml/src/ggml-cuda/moe-expert-cache.cu` only (+506/-20):
+* **One whole-expert bundle decision per bundle, never split.**  Added
+  `cpu_pool_partition_bundle_locked` (dispatched from `cpu_pool_partition_table_locked` when the table is in a
+  logical bundle; declined/fused/split tables and `MOE_EXPERT_BUNDLE=0` keep the old per-table path).  A bundle
+  plan requires every sibling table to be CPU-eligible and consistent (same device/n_experts, CPU-pool active,
+  stream ready, supported qtype, GPU cold source ready, same cold/L2 policy, same VRAM residency per expert);
+  the shared job cap is the minimum of the siblings' `cpu_pool_table_max_jobs_locked`.  Any sibling failure or
+  mixed residency declines the whole bundle to GPU-only (`fallbacks` census).
+* **Row-aware / permanent-slot-earner priority.**  The plan groups rows by expert id and selects whole experts
+  (all rows of an expert across all sibling tables move together): VRAM hits stay on GPU; non-cold misses are
+  delegated first when L2-only is off; cold-capable ("permanent-slot earner") misses are kept on GPU in
+  multi-row order, so the CPU pool takes the excess lowest-row whole experts (fewest rows first, stable expert-id
+  tiebreak) up to the bundle-min cap / PCIe share.  Eager path, devremap sub-mirror repair batch, and the
+  non-sub-mirror devremap kernel are all bundle-aware: repair batch validates every sibling job has the same
+  routing and identical plan and drops CPU for the whole bundle if not (`split_guard` must stay 0); the kernel
+  gets `jobs.bundle_cpu` + bundle-min `cpu_max_jobs` + consistency checks on slots/pool tier/sibling presence
+  and runs the same deterministic whole-expert selection (identical inputs -> identical mask for every sibling);
+  if any sibling is absent/ineligible/inconsistent the host suppresses `cpu_ids` for the whole bundle.
+* **MOE_CPU_MISS_POOL stays opt-in default OFF** and its non-exact numeric caveat is unchanged (`r662`,
+  `r728`; `GREEDY-PURITY.md` §130).  `MOE_EXPERT_CACHE_DEDUP` was re-evaluated only for the bundle decision:
+  no new evidence to overturn Stage 1's flat/-0.4 % result, so it stays default OFF; any flip remains a
+  maintainer numeric-policy decision, not a campaign side effect.
+* **`-lv 4` census addition:** `expert bundles cpu pool: decisions=... whole_experts=... rows=...
+  multirow=... perm_earners_gpu=... fallbacks=... split_guard=...` (one line after the Stage 4 vram slots line;
+  zero counters on the default/off arm).
+
+**Census on supported-quant MoE models (`-lv 4`, separate from text arms; raw logs
+`/home/stew675/eb-baseline/stage5/`):**
+* **Gate model Qwen3.6-35B-A3B UD-Q4_K_M (1 GPU, `-ngl 99 -sm layer -ncmoe 40 -c 2048 -b 512 -ub 512 -fa on
+  -t 8 -n 32`, cache 1024 MiB, heatmap load), opt-in `MOE_CPU_MISS_POOL=auto
+  MOE_CPU_MISS_POOL_PCIE_FRAC=0.2`:** 40 bundles (gate+up Q4_K pairs; 80/120 tables; 40 down tables declined
+  because down is Q5_K/Q6_K), 40 paired bundle slots; `expert bundles cpu pool: decisions=2734
+  whole_experts=7166 rows=7170 multirow=4 perm_earners_gpu=2904 fallbacks=0 split_guard=0`; cache
+  `h=0.7534 (22754/30203)` fills 4830 evictions 3147; `moe_cpu_pool: batches=1429 jobs=3835 weight_read=4219.9
+  MiB l2_ram=7312/7360 (99.3%) gpu_timeouts=0 gpu_overflows=0 avx2=yes`; exit 0.  (Same shape before Stage 5:
+  bundle per-table CPU path `decisions` line absent, batches 1461 jobs 5659; whole-expert grouping keeps the
+  whole gate+up expert together and changes the opt-in row split as expected for a non-exact arm.)
+* **Default / explicit `MOE_CPU_MISS_POOL=0` on the same shape:** no `moe_cpu_pool:` lines;
+  `expert bundles cpu pool` line prints `decisions=0 whole_experts=0 rows=0 ... fallbacks=0 split_guard=0`
+  (bundle path present, CPU off).
+* **Three-sibling bundle model Qwen3.6-35B-A3B Q8_0 (uniform Q8_0 gate+up+down, 40 bundles / 119 of 120 tables,
+  1 declined; 1 GPU, `-ncmoe 40 -c 512 -n 16`), opt-in CPU pool:** each bundle is
+  `tables=[up,down,gate]` with paired `[up|down|gate]` slots; `expert bundles cpu pool: decisions=240
+  whole_experts=961 rows=961 multirow=0 perm_earners_gpu=1281 fallbacks=0 split_guard=0`; cache h=0.5435
+  fills 1405 evictions 442; `moe_cpu_pool: batches=160 jobs=639 l2_ram=959/960 (99.9%) gpu_timeouts=0
+  gpu_overflows=0`; exit 0, text hash `580 chars sha=f15b4aadf56d`.  40 bundles with 3 siblings each share one
+  CPU/GPU expert decision; no split (`split_guard=0`).
+* **`MOE_EXPERT_BUNDLE=0` fallback on UD-Q4_K_M with CPU pool opt-in:** bundle registry
+  `OFF (MOE_EXPERT_BUNDLE=0): 0 bundles, 0/120 tables`, no Stage 5 decisions, per-table CPU path runs
+  (`moe_cpu_pool: batches=1440 jobs=5564 l2_ram=10437/10769 (96.9%) gpu_timeouts=0 gpu_overflows=0`), exit 0,
+  text hash `797 chars sha=f2b9d2d57bbc` (non-exact arm; note this is the per-table fallback run, distinct from
+  the bundled opt-in split).
+
+**Numeric / A-B record (supported quant; MOE_CPU_MISS_POOL remains opt-in, default OFF):**
+
+| arm (Qwen3.6-35B-A3B UD-Q4_K_M gate shape) | greedy text hash | numeric status |
+|---|---|---|
+| default (MOE_CPU_MISS_POOL unset) | `e378db26a5fb` | reference, inert (no `moe_cpu_pool:` census) |
+| explicit `MOE_CPU_MISS_POOL=0` | `e378db26a5fb` | byte-identical to default; inert |
+| opt-in `MOE_CPU_MISS_POOL=auto MOE_CPU_MISS_POOL_PCIE_FRAC=0.2` (bundled whole-expert plan) | `8924643df1ea` | **non-exact expected** (CPU vs GPU arithmetic differs while active); recorded default stays OFF |
+| `MOE_CPU_MISS_POOL_INJECT_FAULT=timeout|invalid|overflow` opt-in | `e378db26a5fb` (all three == default/off) | true GPU fallback is 0-ULP; status 6/1/4 and `gpu_fallbacks>0` lines |
+| pre-Stage 5 build, same opt-in arm (per-table planning) | `54dad706700c` (pre-change log) | confirms whole-expert plan changes the opt-in split, not the off/default path |
+
+The pure scheduling path (CPU pool off) is unchanged: NemoChonk text `8bfdf91d3633` plain == MTP-3 and KLD
+`-0.000000 / 100.000 %` on the final Stage 5 tree.  Only the opt-in CPU-pool arm moves numerics, matching the
+`opt-in` classification in `scripts/numeric-defaults.tsv` (`r642-moe-cpu-miss-pool`; maintainer decisions
+`r662`/`r728` unchanged); no default flip was made or proposed.
+
+**Stage 5 gates / anchors (final tree `1c4e644d2fa299d2b430681f1d5de730d5ec3f7d`, commit `5dbf49d8c`):**
+
+| gate / oracle | result | notes |
+|---|---|---|
+| `scripts/gate-moe-cpu-pool.sh` (default Qwen3.6 UD-Q4_K_M shape, all arms) | **PASS** (all checks) | default/off silent; opt-in armed + batches/jobs>0 + zero timeouts/overflows; auto pregate dormant (0 admits/0 bench); legacy auto bench; low-threshold pregate `tier=L2` admit+bench; timeout/invalid/overflow status 6/1/4 + `gpu_fallbacks>0`; hashes default=off `e378db26a5fb`, opt-in `8924643df1ea` (non-empty, differs expected), fault arms == off `e378db26a5fb`; GPU journal clean |
+| Stage 4 text anchors (NemoChonk MXFP4, 8192-token prompt / 1024 tokens, `-lme mirror`) | **PASS** | plain `4423 chars sha=8bfdf91d3633`; MTP-3 `4423 chars sha=8bfdf91d3633`; 64.8 / 105.3 t/s |
+| `scripts/gate-prefill-logits.sh` (recorded r726 base, NemoChonk) | **PASS** | mean KLD `-0.000000`, same-top-p `100.000 %`, GPU journal clean |
+| `scripts/gate-moe-residency-repro.sh --quick` | **PASS** | claim 4/4 `5b864cccc2a1`, rows-host 4/4, pressure/trigger agree; census h=0.9567 fills 12745 evictions 5035, draft acceptance 0.67568, journal clean |
+| `scripts/gate-host-pool.sh` | **PASS 64/64** | all arms `156 chars sha=83d058e8af9c`; sink/sinkfail, pinlate, KLD mixture and fault checks clean |
+| `scripts/check-shlib-symbols.sh` | **PASS** | all 16 shipped shared libraries resolve every symbol |
+| bundle/row censuses (UD-Q4_K_M opt-in; Q8_0 3-sibling; `BUNDLE=0`) | **PASS** | whole-expert decisions non-vacuous, `fallbacks=0`, `split_guard=0`, `BUNDLE=0` per-table fallback still active; see numbers above |
+| `gate-uma-experts.sh` / environmental multi-device gates | **OWED / unchanged** | same 1-usable-R9700 box limits recorded in §3d; no new gate claim on gfx1100/gfx1151 |
+
+**Findings / decisions:** (1) `MOE_CPU_MISS_POOL=auto` is dormant-by-default since r731 (PR #716); the campaign's
+opt-in test arm uses explicit `MOE_CPU_MISS_POOL_PCIE_FRAC=0.2` to exercise the CPU pool deterministically, while
+`auto` and the low-threshold pregate arm prove the dormant/admit paths via the gate.  (2) Whole-expert selection
+uses the bundle-wide minimum job capacity and identical expert-id ordering across siblings, so a bundle with
+mixed up/down geometries (e.g. Q8_0 gate+up+down) still makes one decision; missing/divergent sibling plans in
+the devremap repair batch are dropped together (`split_guard`), never partially delegated.  (3) No default changed:
+`MOE_EXPERT_BUNDLE` remains default ON with `=0` fallback, `MOE_CPU_MISS_POOL` remains opt-in OFF (non-exact),
+and `MOE_EXPERT_CACHE_DEDUP` remains default OFF pending a maintainer decision.
+
 ## 4. Later stages — A/B ledger
 
 | stage / session | tree | change | baseline (prefill / decode / MTP) | candidate (prefill / decode / MTP) | text / KLD | verdict |
@@ -430,6 +552,7 @@ guarantee; no per-table retirement for paired records.
 | Stage 2 / session-03-stage2 | `421aa5c2ba8f…` | logical sibling bundle registry + shared access wave/row order, `MOE_EXPERT_BUNDLE` kill switch, `-lv 4` census | mirror 3986.9–4115.4 / 62.4–62.5 / 104.8–104.9; lme32 2827.7–3108.3 / 60.3 / 97.0–97.1; lme8 2442.7–2740.4 / 55.4–55.5 / 71.6–74.1 | mirror 4113.5/3962.2/4015.0 / 62.4 / 104.7–104.8; lme32 3102.6/2819.3/2856.5 / 60.3 / 96.8–96.9; lme8 2720.4/2437.0/2432.9 / 55.4–55.3 / 73.0–73.8 | hash `8bfdf91d3633` all arms; KLD 0.000000 / 100.000 % | **neutral within noise; exact; gates pass except environmental multi-device arms** |
 | Stage 3 / session-04-stage3 | `16973dd5237ef…` | runtime `[up|down|gate]` host bundle record in host pool, banked slice reads, strided stage copy, Stage 3 census, `MOE_EXPERT_BUNDLE=0` fallback | mirror 4113.5/3962.2/4015.0 / 62.4 / 104.7–104.8; lme32 3102.6/2819.3/2856.5 / 60.3 / 96.8–96.9; lme8 2720.4/2437.0/2432.9 / 55.3–55.4 / 73.0–73.8 | mirror 4412.8/4126.1/4080.2 / 62.4 / 104.6–104.7; lme32 3248.2/2884.5/2902.7 / 59.7–59.8 / 92.6–92.8; lme8 2715.2/2375.0/2368.5 / 54.5–54.6 / 72.6–72.7 | hash `8bfdf91d3633` all arms/load modes; KLD 0.000000 / 100.000 % | **exact; mirror neutral, spill MTP −1…−4 % from bundle sink exchange disabled pending Stage 4; gates pass except environmental multi-device arms and UMA gate owed** |
 | Stage 4 / session-05-stage4 | `33e9e865e33f…` | paired VRAM arena slots (`slots * bundle_stride`, `slot_stride`/`slot_off`), shared logical residency/admission/LRU/devremap/repair, paired pool sink exchange, Stage 4 census, `MOE_EXPERT_BUNDLE=0` fallback | mirror 4412.8/4126.1/4080.2 / 62.4 / 104.6–104.7; lme32 3248.2/2884.5/2902.7 / 59.7–59.8 / 92.6–92.8; lme8 2715.2/2375.0/2368.5 / 54.5–54.6 / 72.6–72.7 | mirror 4233.3/4041.2/4039.8 / 64.5–64.6 / 105.1–105.2; lme32 3175.1/2893.3/2888.8 / 61.0–61.1 / 96.3–96.4; lme8 2695.6/2449.7/2463.2 / 55.7–55.8 / 71.4 | hash `8bfdf91d3633` all arms; KLD 0.000000 / 100.000 % | **exact; lme32 MTP recovered (92.7 -> 96.4), mirror plain +3.5 %, lme8 deep-spill sink inert and ~Stage 3; gates pass except environmental 1-GPU/bf16/UMA + fault arms** |
+| Stage 5 / session-06-stage5 | `1c4e644d2fa2…` | row-aware whole-expert bundle CPU/GPU partitioning across eager + devremap repair/kernel paths, bundle-min capacity/permanent-earner priority, sibling consistency/split guard, Stage 5 census, per-table + `MOE_EXPERT_BUNDLE=0` fallbacks; `MOE_CPU_MISS_POOL` stays opt-in | NemoChonk anchors `8bfdf91d3633` / KLD 0.000000-100.000 %; gate default/off `e378db26a5fb`; CPU-pool opt-in pre-change `54dad706700c` | NemoChonk anchors unchanged `8bfdf91d3633` / KLD 0.000000-100.000 %; gate opt-in bundled plan `8924643df1ea` (non-exact expected); fault arms `e378db26a5fb`; Q8_0 3-sibling bundle opt-in `f15b4aadf56d`; `BUNDLE=0` fallback `f2b9d2d57bbc` | pure scheduling exact (KLD 0.000000 / 100.000 %); CPU-pool opt-in non-exact as expected, default OFF; `split_guard=0`, `fallbacks=0` | **Stage 5 complete; gate 87 PASS, host-pool 64/64, residency quick PASS, shlib 16/16; CPU pool opt-in only; no default flip** |
 | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
 
 ## 5. Session log
@@ -442,3 +565,4 @@ guarantee; no per-table retirement for paired records.
 | 2027-01-01 | session-03-stage2 | Stage 2 logical expert bundles (registry, `MOE_EXPERT_BUNDLE=0`, `-lv 4` census, bundle-aware remap join + access wave/row ordering; fix for repair-batch stale-remap expansion) | `d01ed3e0d` | `421aa5c2ba8f63ee18f5061526207bb96f15c770` | §3b filled: 27 bundles / 54 tables, census + `BUNDLE=0` restore, mirror+`lme32`/`lme8` neutral within noise, hash `8bfdf91d3633`, KLD 0.000000/100%, named MoE gates (multi-device arms tool-limited on this 1-GPU box); backup snapshot `session-03-stage2` |
 | 2027-01-01 | session-04-stage3 | Stage 3 runtime host-tier bundle layout (host pool `[up\|down\|gate]` record, slice descriptors/offsets, strided stage copy, bundle-aware source/cold/span/gather/repair paths, Stage 3 census, `MOE_EXPERT_BUNDLE=0` fallback; pinned/GTT per-table fallback) | `87eb0e81c` | `16973dd5237ef49f00b204a0198ed7e7ab201fe0` | §3c filled: mirror 27 bundles host records, 3 load modes + partial pool text hash `8bfdf91d3633`, KLD 0.000000/100%, mirror neutral/better prefill, lme32/lme8 small spill delta from disabled bundle sink exchange, host-pool 64/64 + host-read 33/33 pass, moe-promise seq pass/fault env, UMA owed, shlib pass; backup snapshot `session-04-stage3` |
 | 2027-01-01 | session-05-stage4 | Stage 4 paired VRAM arena slots and shared residency (paired `slots * bundle_stride` arena region, `slot_stride`/`slot_off` consumers/kernel stride, shared map/admission/eviction/LRU/devremap/repair, paired bounce-safe fill, paired pool sink exchange, Stage 4 census, `MOE_EXPERT_BUNDLE=0` and per-table fallbacks) | `2ed1a4339` | `33e9e865e33f3bf1716ff45449f565242a308c99` | §3d filled: text hash `8bfdf91d3633` plain/MTP all mirror/lme32/lme8 + BUNDLE=0, KLD 0.000000/100%, lme32 MTP 96.4 recovered, mirror plain 64.6 / MTP 105, lme8 71.4, host-pool 64/64 + host-read 33/33 + residency-repro + shlib pass; sizing/promise-fault/cache-cli multi-device/spec-purity bf16 env limits recorded, UMA owed; backup snapshot `session-05-stage4` |
+| 2027-01-01 | session-06-stage5 | Rebase campaign onto delivery/fork r731 (`7ce444991` / tree `0015cd4580…`); Stage 5 row-aware whole-expert bundle CPU/GPU partitioning (`cpu_pool_partition_bundle_locked`, bundle-min capacity + permanent-earner/row priority, eager + devremap repair/kernel sibling consistency and split guard, Stage 5 census, per-table/`MOE_EXPERT_BUNDLE=0` fallbacks) | `5dbf49d8c` | `1c4e644d2fa299d2b430681f1d5de730d5ec3f7d` | §3e filled: rebase anchors `8bfdf91d3633` / KLD 0.000000-100%; gate 87 PASS (opt-in `8924643df1ea` vs off `e378db26a5fb`, fault arms 0-ULP); UD-Q4_K_M bundle cpu pool `decisions=2734 whole_experts=7166 rows=7170 fallbacks=0 split_guard=0`; Q8_0 3-sibling bundle `decisions=240 whole_experts=961 split_guard=0`; `BUNDLE=0` per-table fallback active; host-pool 64/64, residency quick, shlib 16/16; CPU pool opt-in non-exact, no default flip; backup snapshot `session-06-stage5` |

@@ -1,7 +1,7 @@
-From d01ed3e0d2923a1a9fa4a47cd1fdc2ddbc8dd4f6 Mon Sep 17 00:00:00 2001
+From 1e7a0e9ba2928146d0c116f80ca6a7c4230cd3b5 Mon Sep 17 00:00:00 2001
 From: Stew Forster <ci@rdna-boosts.invalid>
 Date: Fri, 1 Jan 2027 14:02:33 -0600
-Subject: [PATCH 1/3] expert-bundles Stage 2: conservative sibling bundle
+Subject: [PATCH 1/4] expert-bundles Stage 2: conservative sibling bundle
  registry + shared access wave
 
 Register sibling expert tables (ffn_gate/up/down_exps) of a layer/device when geometry and routed expert count match; exclude fused, split-axis and need_full tables with decline reasons. Default-on campaign switch MOE_EXPERT_BUNDLE=0 restores per-table behaviour.
@@ -13,10 +13,10 @@ Extend decode_run_access_waves with a bundle wrapper: row-aware id ordering (row
  2 files changed, 413 insertions(+), 4 deletions(-)
 
 diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
-index c2454ba03728282bbfdbb2166caeb7d487fc769b..6aa737899414312e1d8ddd6d501aad3b07d661d7 100644
+index c568d02b858976f15a1482da88d9309de383317b..da8984770a4dae41fbfdb1ff36367f4e9208fefe 100644
 --- a/ggml/src/ggml-cuda/moe-expert-cache.cu
 +++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
-@@ -506,6 +506,30 @@ struct table_t {
+@@ -509,6 +509,30 @@ struct table_t {
      uint32_t *  heat_dev  = nullptr;        // device mirror for the prefill tally (lazy, fail-soft)
      uint32_t *  heat_dec_dev = nullptr;     // device mirror for the sampled identity DECODE tally (TODO #88)
      int64_t     heat_dev_cap = 0;           // capacity in elements
@@ -47,7 +47,7 @@ index c2454ba03728282bbfdbb2166caeb7d487fc769b..6aa737899414312e1d8ddd6d501aad3b
  };
  
  // TODO #88: the band a heat-driven arena decision ranks by (defined with the heat-map code below).
-@@ -513,6 +537,8 @@ static const std::vector<uint32_t> & heat_rank_vec(const table_t & t);
+@@ -516,6 +540,8 @@ static const std::vector<uint32_t> & heat_rank_vec(const table_t & t);
  
  std::mutex                          g_mutex;
  std::vector<table_t>                g_tables;
@@ -56,7 +56,7 @@ index c2454ba03728282bbfdbb2166caeb7d487fc769b..6aa737899414312e1d8ddd6d501aad3b
  // Stable registration key: (host master weight, device).  It must not be the tensor the op reads
  // (`weight_cpy`): the graph allocator reuses those pointers across layers, so the consumer alias map
  // below is re-pointed on every hook call while registration stays fixed.
-@@ -899,6 +925,13 @@ bool    g_arena_sizing      = moe_cache_sizing_default;
+@@ -902,6 +928,13 @@ bool    g_arena_sizing      = moe_cache_sizing_default;
  bool    g_sizing_promote_id = moe_cache_promote_id_default;
  double  g_sizing_promote_max_loss_pp = moe_cache_promote_max_loss_pp_default;   // percentage points of average prior mass
  bool    g_decode_dedup      = moe_cache_dedup_default;
@@ -70,7 +70,7 @@ index c2454ba03728282bbfdbb2166caeb7d487fc769b..6aa737899414312e1d8ddd6d501aad3b
  bool    g_sizing_applied    = false;
  bool    g_sizing_identity_mode = false;
  int     g_sizing_min_s      = 0;
-@@ -2788,6 +2821,141 @@ std::string sem_role(const ggml_tensor * t) {
+@@ -2826,6 +2859,141 @@ std::string sem_role(const ggml_tensor * t) {
      return n;
  }
  
@@ -212,7 +212,7 @@ index c2454ba03728282bbfdbb2166caeb7d487fc769b..6aa737899414312e1d8ddd6d501aad3b
  static void halve_counts_locked(table_t & t) {
      for (auto it = t.count.begin(); it != t.count.end(); ++it) {
          *it >>= 1;
-@@ -8210,6 +8378,15 @@ static uint64_t g_par_dec_waves   = 0;
+@@ -8248,6 +8416,15 @@ static uint64_t g_par_dec_waves   = 0;
  static uint64_t g_par_dec_experts = 0;
  static uint64_t g_par_dec_bytes   = 0;
  static uint64_t g_par_dec_us      = 0;
@@ -228,7 +228,7 @@ index c2454ba03728282bbfdbb2166caeb7d487fc769b..6aa737899414312e1d8ddd6d501aad3b
  
  static bool decode_miss_parallel_enabled() {
      static const bool on = [] {
-@@ -14745,11 +14922,20 @@ void moe_cache_forget_all(int device) {
+@@ -15049,11 +15226,20 @@ void moe_cache_forget_all(int device) {
          g_par_dec_experts = 0;
          g_par_dec_bytes   = 0;
          g_par_dec_us      = 0;
@@ -249,7 +249,7 @@ index c2454ba03728282bbfdbb2166caeb7d487fc769b..6aa737899414312e1d8ddd6d501aad3b
      devremap_batch_clear_locked();   // the pending sibling ids are g_tables indices too
      // TODO #388: the staged in-place views are keyed by a tensor pointer AND a g_tables index, and the model that
      // owned both has just gone: drop them wholesale rather than re-indexing (a live view here would name a ring
-@@ -16666,6 +16852,7 @@ int moe_cache_table(const void * src0, int layer, const char * role, int n_exper
+@@ -16970,6 +17156,7 @@ int moe_cache_table(const void * src0, int layer, const char * role, int n_exper
      g_tables.push_back(std::move(t));
      g_key_to_id.emplace(key, id);
      g_sem_to_id.emplace(std::make_tuple(layer, sem_role((const ggml_tensor *) src0), device), id);
@@ -257,7 +257,7 @@ index c2454ba03728282bbfdbb2166caeb7d487fc769b..6aa737899414312e1d8ddd6d501aad3b
      bind_host_dev_locked(g_tables[id]);
      pool_sink_register_if_exists_locked(g_tables[id]);
      span_ring_layout_invalidate_locked();
-@@ -21803,12 +21990,162 @@ struct decode_access_target_t {
+@@ -22107,12 +22294,162 @@ struct decode_access_target_t {
      bool            active     = false;
  };
  
@@ -421,7 +421,7 @@ index c2454ba03728282bbfdbb2166caeb7d487fc769b..6aa737899414312e1d8ddd6d501aad3b
      auto run_serial_remaining = [&]() {
          for (int k = 0; k < n_targets; k++) {
              if (!targets[k].active || targets[k].cursor >= targets[k].acc_n) {
-@@ -21828,6 +22165,9 @@ static void decode_run_access_waves(std::unique_lock<std::mutex> & lock, int dev
+@@ -22132,6 +22469,9 @@ static void decode_run_access_waves(std::unique_lock<std::mutex> & lock, int dev
                  bool cold = false;
                  (void) access_locked(u, targets[k].acc_ids[targets[k].cursor], stream,
                                       targets[k].acc_ids, targets[k].acc_n, &cold);
@@ -431,7 +431,7 @@ index c2454ba03728282bbfdbb2166caeb7d487fc769b..6aa737899414312e1d8ddd6d501aad3b
                  if (u.fill_failed || u.arena == nullptr || u.slots <= 0) {
                      targets[k].active = false;
                      break;
-@@ -21951,6 +22291,7 @@ static void decode_run_access_waves(std::unique_lock<std::mutex> & lock, int dev
+@@ -22255,6 +22595,7 @@ static void decode_run_access_waves(std::unique_lock<std::mutex> & lock, int dev
  
          std::vector<wave_cand_t> cands;
          cands.reserve((size_t) wave_cap);
@@ -439,7 +439,7 @@ index c2454ba03728282bbfdbb2166caeb7d487fc769b..6aa737899414312e1d8ddd6d501aad3b
          int end_k = n_targets;
          int end_i = 0;
          for (int k = 0; k < n_targets && (int) cands.size() < wave_cap; k++) {
-@@ -21984,6 +22325,9 @@ static void decode_run_access_waves(std::unique_lock<std::mutex> & lock, int dev
+@@ -22288,6 +22629,9 @@ static void decode_run_access_waves(std::unique_lock<std::mutex> & lock, int dev
                      continue;
                  }
                  cands.push_back({ k, tid, e, i });
@@ -449,7 +449,7 @@ index c2454ba03728282bbfdbb2166caeb7d487fc769b..6aa737899414312e1d8ddd6d501aad3b
                  if ((int) cands.size() >= wave_cap) {
                      end_k = k;
                      end_i = i + 1;
-@@ -22471,6 +22815,11 @@ static void decode_run_access_waves(std::unique_lock<std::mutex> & lock, int dev
+@@ -22775,6 +23119,11 @@ static void decode_run_access_waves(std::unique_lock<std::mutex> & lock, int dev
              g_par_dec_experts += (uint64_t) n_ok;
              g_par_dec_bytes   += (uint64_t) ok_bytes;
              g_par_dec_us      += (uint64_t) (io_us > 0 ? io_us : 0);
@@ -461,7 +461,7 @@ index c2454ba03728282bbfdbb2166caeb7d487fc769b..6aa737899414312e1d8ddd6d501aad3b
          }
  
          for (int k = 0; k < n_targets && k <= end_k; k++) {
-@@ -22961,7 +23310,7 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
+@@ -23266,7 +23615,7 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
          target.acc_n      = (int) acc_ids->size();
          target.cursor     = 0;
          target.active     = true;
@@ -470,7 +470,7 @@ index c2454ba03728282bbfdbb2166caeb7d487fc769b..6aa737899414312e1d8ddd6d501aad3b
      }
  
      if (g_tables_gen != saved_gen || table < 0 || table >= (int) g_tables.size()) {
-@@ -23689,7 +24038,7 @@ static void devremap_submirror_repair_batch(std::unique_lock<std::mutex> & lock,
+@@ -24013,7 +24362,7 @@ static void devremap_submirror_repair_batch(std::unique_lock<std::mutex> & lock,
          return;
      }
  
@@ -479,7 +479,7 @@ index c2454ba03728282bbfdbb2166caeb7d487fc769b..6aa737899414312e1d8ddd6d501aad3b
  
      if (g_tables_gen != saved_gen) {
          return;
-@@ -24003,15 +24352,25 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
+@@ -24331,15 +24680,25 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
      };
      add_job(t, id);
      // The layer's other tables on this device read the same routing (gate / up / down): serve them in this launch.
@@ -506,7 +506,7 @@ index c2454ba03728282bbfdbb2166caeb7d487fc769b..6aa737899414312e1d8ddd6d501aad3b
              if (!devremap_prep_locked(u, stream)) {
                  u.remap_n_used  = 0;
                  u.remap_prefill = false;
-@@ -26069,6 +26428,52 @@ static void report_locked() {
+@@ -26401,6 +26760,52 @@ static void report_locked() {
                        (unsigned long long) g_par_dec_experts,
                        par_mib, par_ms, par_bw);
      }

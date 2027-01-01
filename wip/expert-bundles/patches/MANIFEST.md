@@ -1,19 +1,19 @@
-# Campaign patch manifest — session-05-stage4
+# Campaign patch manifest — session-06-stage5
 
 | field | value |
 |---|---|
-| generated | 2027-01-01T17:14:27-06:00 |
-| session | session-05-stage4 |
+| generated | 2027-01-01T17:52:53-06:00 |
+| session | session-06-stage5 |
 | delivery branch | wip/expert-bundles |
-| delivery release.json | release `v20-2836c22f3-r726`, base `2836c22f3`, tree `8ac8d684755bd1f192c350e31b86b8ed9e7dd20c`, tip `d4d3a0e23` |
-| code base ref | `rdna-boosts` @ `d4d3a0e231ba5a6e66ef4d2d0eada5a6000592de` (tree `8ac8d684755bd1f192c350e31b86b8ed9e7dd20c`) |
-| code branch | `wip/expert-bundles` @ `2ed1a4339c7eef3d6603964957659e9c8ac78d1a` (tree `33e9e865e33f3bf1716ff45449f565242a308c99`) |
-| campaign commits | 3 |
-| net patch sha256 | `35eb9ace4b627d08259b2254100ee018e78fac6806450308430c25f098392494` |
+| delivery release.json | release `v20-2836c22f3-r731`, base `2836c22f3`, tree `0015cd45800e8d654cc7e7110953f2c743310b8f`, tip `7ce444991` |
+| code base ref | `rdna-boosts` @ `7ce44499102149f4470cac840558e427b81264ee` (tree `0015cd45800e8d654cc7e7110953f2c743310b8f`) |
+| code branch | `wip/expert-bundles` @ `5dbf49d8ceb594cbe88a1e6acb9f1862c359311b` (tree `1c4e644d2fa299d2b430681f1d5de730d5ec3f7d`) |
+| campaign commits | 4 |
+| net patch sha256 | `5cd30ace865760f354f8275ad23056c1db37efaa0d9c149a63fd1578142b7aab` |
 
 ## Apply
 
-On a checkout at the code base tree (`d4d3a0e231ba5a6e66ef4d2d0eada5a6000592de`), apply the series strictly:
+On a checkout at the code base tree (`7ce44499102149f4470cac840558e427b81264ee`), apply the series strictly:
 
 ```bash
 git am /wip/expert-bundles/patches/000*.patch
@@ -24,17 +24,18 @@ git am /wip/expert-bundles/patches/000*.patch
 
 ```text
  ggml/src/ggml-cuda/mm.cu               |    9 +-
- ggml/src/ggml-cuda/mmb.cu              |  169 +--
- ggml/src/ggml-cuda/moe-expert-cache.cu | 2156 ++++++++++++++++++++++++++++----
+ ggml/src/ggml-cuda/mmb.cu              |  169 +-
+ ggml/src/ggml-cuda/moe-expert-cache.cu | 2702 +++++++++++++++++++++++++++++---
  ggml/src/ggml-cuda/moe-expert-cache.h  |    7 +-
- 4 files changed, 2050 insertions(+), 291 deletions(-)
+ 4 files changed, 2566 insertions(+), 321 deletions(-)
 ```
 
 ## Patch checksums
 
 ```text
-af2be11d36919ec9b6627949d0dd3cf9cd97592679160051452d787d3aa820cc  ./0001-expert-bundles-Stage-2-conservative-sibling-bundle-r.patch
-b8b214de034aea31b5c8361a939df82a2b3197f5561dc70a9d8fe1cadb47ea5d  ./0002-expert-bundles-Stage-3-runtime-host-tier-bundle-layo.patch
-9c78b995a3b76dcb3f0d6f4eedb37bf2bb04ed8e7db55f0e2b7c3d167475e71f  ./0003-expert-bundles-Stage-4-paired-VRAM-arena-slots-and-s.patch
-35eb9ace4b627d08259b2254100ee018e78fac6806450308430c25f098392494  ./campaign-net.patch
+2f65430e6e8225802db2edd65f44cf12ff5882f63f75d90290c6664b0d05551e  ./0001-expert-bundles-Stage-2-conservative-sibling-bundle-r.patch
+2f8fdf3120d18c2ee2cf880c944b6b5689fff56a592d54fc2ca85fd895af9b2d  ./0002-expert-bundles-Stage-3-runtime-host-tier-bundle-layo.patch
+e6f72dc7da44960bb04251cdcc3f75d4d6ef8ad90e570e3ad37e49618d9430d5  ./0003-expert-bundles-Stage-4-paired-VRAM-arena-slots-and-s.patch
+0ff68c5991b3a113afb76800fba5f8d5f605af3147727d84db1d3f8029bc82b6  ./0004-expert-bundles-Stage-5-row-aware-whole-expert-bundle.patch
+5cd30ace865760f354f8275ad23056c1db37efaa0d9c149a63fd1578142b7aab  ./campaign-net.patch
 ```

@@ -1,16 +1,16 @@
 # expert-bundles — GGUF-compatible runtime expert bundling and row-aware MoE offload (Caldera-inspired)
 
-**Status: OPEN (seeded 2027-01-01, session 0; Stage 0 baseline, Stage 1 knob A/Bs + trace analysis, Stage 2 logical expert bundles, Stage 3 runtime host-tier bundle layout and Stage 4 paired VRAM arena slots + shared residency recorded 2027-01-01; next Stage 5).**  This is a multi-session campaign.  Nothing here is in
+**Status: OPEN (seeded 2027-01-01, session 0; Stage 0 baseline, Stage 1 knob A/Bs + trace analysis, Stage 2 logical expert bundles, Stage 3 runtime host-tier bundle layout, Stage 4 paired VRAM arena slots + shared residency, and Stage 5 row-aware whole-expert bundle CPU/GPU partitioning recorded 2027-01-01; next Stage 6 (optional/conditional) or Stage 7 close-out).**  This is a multi-session campaign.  Nothing here is in
 `patches/`, nothing is applied by `scripts/apply-all.sh`, and nothing is part of a release gate.  Promotion into
 the delivery is a block decision and belongs to the maintainer.  The record of this campaign is this directory.
 
 | what | value |
 |---|---|
-| delivery branch | `wip/expert-bundles` in this repo (created from `main` at `39d89f57`), pushed to `origin` |
-| code branch | `wip/expert-bundles` in `~/llama.cpp` (cut from the release branch `rdna-boosts`, tree `8ac8d684755bd1f192c350e31b86b8ed9e7dd20c`), pushed to the personal fork |
-| base release | `v20-2836c22f3-r726` (`release.json` at seed time) |
+| delivery branch | `wip/expert-bundles` in this repo (created from `main` at `39d89f57`; rebased onto `main` r731 `ffc4faca` in session-06), pushed to `origin` |
+| code branch | `wip/expert-bundles` in `~/llama.cpp` (rebased onto release branch `rdna-boosts` @ `7ce444991`, tree `0015cd45800e8d654cc7e7110953f2c743310b8f`; current Stage 5 tip `5dbf49d8c`), pushed to the personal fork |
+| base release | `v20-2836c22f3-r731` (current release; seeded at r726) |
 | model / box | primary target `/llm/models/NemoChonk/Nano-95B-A7B-Preview/MXFP4/runme`; validate on gfx1201 first, record gfx1100/gfx1151 arms separately |
-| first step | [`PLAN.md`](PLAN.md) Stages 0–4 complete — next is Stage 5 (row-aware and whole-expert CPU/GPU partitioning) |
+| first step | [`PLAN.md`](PLAN.md) Stages 0–5 complete — next is Stage 6 (optional/conditional router-prediction prefetch) or Stage 7 close-out |
 | session backup | [`backup-session.sh`](backup-session.sh) → `patches/` |
 | measurements | [`MEASUREMENTS.md`](MEASUREMENTS.md) |
 | cold-start brief | [`HANDOVER.md`](HANDOVER.md) |
