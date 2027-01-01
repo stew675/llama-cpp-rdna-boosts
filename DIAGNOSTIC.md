@@ -3445,9 +3445,22 @@ The RDNA3_5 mmvq weight-parameter table applies the multi-row rows-per-block dec
 |---|---|---|---|
 | `GGML_CUDA_MMVQ_RDNA35_VERIFY_RPB` | **on** (RDNA3_5 only) | **kill-switch** | `=0` restores the pre-r702 single-row launch for the RDNA3_5 verify band (`ncols_dst 5..8`): the host rows-per-block policy helper forces 1, the verify-band `rpb_w` guard and the row-concat matcher read the same helper, and `launch_ksplit` passes template `rows_per_block=1` so the launch grid and the device kernel agree (`getenv` is host-only; the kernel body reads its template argument).  Default ON gives the multi-row rule (Glimmer `npl=8` TG 88.85/88.79 vs 65.67/65.42 t/s, NemoChonk GSQ 166.47/163.76 vs 160.25/157.64; `npl=4` flat).  RDNA4 and RDNA3_0 are untouched.  Inert on every other arch. |
 
-## 84. (pointer) The `-sm layer` multi-device alloc-sync deferral (`GGML_SCHED_DEFER_ALLOC_SYNC`, block `0019` by last-touch, r705, contributor PR #696) — an opt-in user variable, not a diagnostic
+## 84. The `-sm layer` multi-device alloc-sync deferral (`GGML_SCHED_DEFER_ALLOC_SYNC`, block `0019` by last-touch, r705, contributor PR #696; 3-GPU fix + default ON r721, `TODO` #512 retired) — default-on kill switch
 
-`GGML_SCHED_DEFER_ALLOC_SYNC=1` (default OFF) is catalogued in [`ENVIRONMENT.md`](ENVIRONMENT.md) §84.  The `-lv 4` activation census is `ggml_backend_sched_alloc_splits: GGML_SCHED_DEFER_ALLOC_SYNC=1: skipped the multi-device sync on a non-growing re-point (N async device(s))`; gate `scripts/gate-sched-defer-alloc.sh` (gate 95).
+`GGML_SCHED_DEFER_ALLOC_SYNC` (default **ON** since r721; read once with `GGML_ENV_STR`; unset/empty/`1` = on, `=0` = off) lets `ggml_backend_sched_alloc_splits()` skip the full cross-backend synchronize on a non-growing graph re-point when the scheduler has more than one async device and no Meta backend (`-sm layer`), so device 0 starts ubatch N+1 while device 1 finishes N.  While the deferral is active, the two blocking split-input copy fallbacks in `ggml_backend_sched_copy_input()` wait for **every recorded copy-slot event** of their destination backend (each ordered after its graph's last split on that backend) before overwriting the slot, instead of only the current copy-slot event; stream-ordered copies keep their own ordering.  That covers every in-flight graph without draining the whole destination stream — a full backend synchronize also waits for the cross-device event the current graph already queued on that stream, which serialized the 3-GPU pipeline stages and caused the r705 3-GPU Flash-Next decode regression (`TODO` #512, fixed r721).
+
+The skip never applies on one device or `-sm tensor` (Meta), and a `-lv 4` INFO line prints once per process when it fires: `ggml_backend_sched_alloc_splits: GGML_SCHED_DEFER_ALLOC_SYNC: skipped the multi-device sync on a non-growing re-point (N async device(s))`.
+
+`=0` restores the pre-r705 full sync on every arm (kill switch for A/B/bisect; bit-neutral, numeric register row `r721-sched-defer-alloc-sync` `exact`).  Measured on gfx1201 (`soar`, ROCm 10.2, pins `ROCBLAS_USE_HIPBLASLT=0 MOE_EXPERT_HEATMAP=load`, interleaved; `=0` -> default ON):
+
+| shape | `=0` -> default ON | greedy text |
+|---|---|---|
+| 3x R9700, Flash-Next IQ3_XXS `-sm layer -b/-ub 2048` (`llama-bench -p 8192 -n 128`) | pp8192 2362.63/2419.95 -> **2904.72/2946.88 t/s (+23..+24 %)**; tg128 46.45/48.18 -> **48.18/48.12 t/s (parity)** | identical; no GPU faults |
+| 2x R9700, dense Qwen3.8-27B Q8_0 `-sm layer -b/-ub 2048` | pp8192 1909.38/1884.12 -> **2569.53/2550.83 t/s (+35 %)**; tg16 18.87/18.89 -> 18.93/18.89 | identical |
+| 3x R9700, Qwen3.5-4B Q8_0 `-sm layer` (`gate-sched-defer-alloc.sh`) | tg128 91.97 -> 91.97 t/s | identical (`56c8c4e51a4c` on 2-device layer) |
+| 2x R9700, Flash-Next IQ3_XXS / dense 27B / Qwen4 host experts (r705 measurements) | pp +21..+32 %, decode -2.2 % / -0.7 % / flat | identical |
+
+The r705 3-GPU Flash-Next decode regression (-17..-20 %, tg128 48.27 -> 38.43/40.07 t/s) is gone.  Gate `scripts/gate-sched-defer-alloc.sh` (gate **95**) pins default-ON census on 2/3-device `-sm layer`, `=0` silence, 1-device and `-sm tensor` inertness, text identity across default/`=0`/`=1`, and a 3-device tg128 rate check (default >= 90 % of `=0`).
 
 ## 85. The r709 KV sequence-index removals and bitmap first mask row (blocks `0012` + `0014`, r709, contributor PR #699) — default-on kill switch
 

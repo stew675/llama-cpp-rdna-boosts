@@ -53,6 +53,47 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261231.032 amendment (r721, `TODO` #512 resolved): `-sm layer` alloc-sync deferral fixed for 3+ devices and flipped default ON (`0019`)
+
+**What it carries.**  `ggml/src/ggml-backend.cpp` (block `0019` by last-touch): the two blocking split-input copy
+fallbacks in `ggml_backend_sched_copy_input()` now wait for **every recorded copy-slot event** of their destination
+backend (`sched_defer_sync_copy_slots()`, each event recorded after its graph's last split on that backend) instead
+of calling `ggml_backend_synchronize(split_backend)` while the `GGML_SCHED_DEFER_ALLOC_SYNC` skip is active.  The
+full-backend drain also waited the cross-device event the CURRENT graph had already queued on that stream, which
+serialized the pipeline stages on 3+ devices and caused the r705 3-GPU Flash-Next decode regression (`TODO` #512).
+Waiting every copy-slot event covers every in-flight graph (the r705 race guard) without draining that stream;
+stream-ordered copies keep their own ordering.  `GGML_SCHED_DEFER_ALLOC_SYNC` is now **default ON** (unset/empty/`1`
+= on, `=0` restores the pre-r705 full sync); one device and `-sm tensor` (Meta) remain inert; the one-time `-lv 4`
+census is `ggml_backend_sched_alloc_splits: GGML_SCHED_DEFER_ALLOC_SYNC: skipped the multi-device sync on a
+non-growing re-point (N async device(s))`.  No block added/renumbered/retired, `0300` unchanged, no new env var /
+option / `#define`; `TODO` #512 retired; numeric register row `r721-sched-defer-alloc-sync` (`exact`).
+
+**Measurements (gfx1201 `soar`, ROCm 10.2, pins `ROCBLAS_USE_HIPBLASLT=0 MOE_EXPERT_HEATMAP=load`, interleaved;
+`=0` -> default ON).**  3x R9700 Flash-Next IQ3_XXS `-sm layer -b/-ub 2048`, `llama-bench -p 8192 -n 128`:
+pp8192 2362.63/2419.95 -> **2904.72/2946.88 t/s (+23..+24 %)**, tg128 46.45/48.18 -> **48.18/48.12 t/s
+(parity)** (r705's regression was -17..-20 %, 48.27 -> 38.43/40.07); 2x R9700 dense Qwen3.8-27B Q8_0 pp8192
+1909.38/1884.12 -> **2569.53/2550.83 t/s (+35 %)**, tg16 parity; gate 95 3x R9700 Qwen3.5-4B `-sm layer` tg128
+91.97 -> 91.97 t/s and 2-device layer text `56c8c4e51a4c`.  Greedy text identical and GPU journals clean.
+
+**Placement and validation.**  Folded by `scripts/fold-into-blocks.py --fix-whitespace` onto r720 (`base`
+`96585a55b`, old tip `31760a518`, temp fork commit `c5a747966`): `0019` `ggml/src/ggml-backend.cpp`; release
+`v20-96585a55b-r721` (tree `b8594d8cfde5a3914ed617cd6c5157b776e0bc46`, derived tip `463dca830`).
+Gate 95 `scripts/gate-sched-defer-alloc.sh` extended: default and `=1` print one census on 2/3-device `-sm layer`,
+`=0` is silent, text identical across default/`=0`/`=1` on 2-device layer and tensor arms, 1-device/`-sm tensor`
+inert, and the 3-device arm now requires tg128 default >= 90 % of `=0` (`RATE_MIN_PCT`) -- PASS on 3x R9700
+(91.97 vs 91.97 t/s).  `validate-set.sh` PASS (strict 21/21, tree match, whitespace OK, closure 17/32, syntax
+73/76, rung 0 unexplained / 0 moved / 1 new, hub churn 0, credit 67 handles / 284 rows / 0 debt, numeric register
+118 rows); whole-set `all` builds rc 0 on gfx1201 (`soar`), gfx1100 (`fingon`), gfx1151 (`halo`);
+`check-shlib-symbols.sh` 16/16 all three; `check-gen-docs.sh` OK; `check-offline-tests.sh` PASS (4
+environment-exempt); canonical `gate-prefill-logits.sh` **0.000000 / 100.000 %**; 3-device `-sm layer`
+`gate-prefill-logits.sh --ab "GGML_SCHED_DEFER_ALLOC_SYNC=0"` on Qwen3.8-27B Q8_0 (`--ctx 512 --chunks 4
+--device 0,1,2 --sm layer --pin ROCBLAS_USE_HIPBLASLT=0`, base PPL 5.7876) **0.000000 / 100.000 %**;
+`gate-sched-prefetch.sh` PASS (3118 after-compute inputs, 0 with `=0`); `gate-two-lane-prefill.sh` PASS 15/15
+(`86b7f9b5aa80`); coherence 4B `7e6229b260f6` (soar 1/3-GPU tensor), halo 4B `634 chars sha=56c8c4e51a4c`,
+fingon 9B `638 chars sha=67df5ccfa819` (gate prompt); GPU journals clean.  Records: `WORKLOG.md` 261231.032,
+`INVARIANTS.md` r721, `benchmarks/2026-12-31-r721-defer-alloc-sync-3gpu.md`,
+`archive/work/pr-696-defer-alloc-sync-r701/RESOLUTION-R721.md`.
+
 ### 261231.030 amendment (r720, contributor PR #707, register @briansp2020): context-checkpoint short-tail opt-in (`LLAMA_SERVER_CKPT_SHORT_TAIL`, opt-in default OFF) (`0019`)
 
 **What it carries.**  Contributor PR #707 (`@briansp2020`, base r713, merged `1e6f8fdb`): on a hybrid/recurrent (or SWA) server with context checkpoints enabled, the server stops 4 tokens before the end of every prompt to create a checkpoint, so the last 4 tokens run as a forward pass of their own (plus the state copy); for a short prompt that is about half of the prompt time.  With the new opt-in `LLAMA_SERVER_CKPT_SHORT_TAIL=K` (maintainer-approved rename from the submission's `LLAMA_CKPT_SHORT_TAIL`; unset/`0` = off, the pre-change behaviour) the break is skipped when the prompt fill starts with at most `K` prompt tokens left: the tokens run in one pass, a fresh short prompt gets no checkpoint, a cached prefix + short tail creates the checkpoint at the start of the tail, and a batch after an `mtmd` chunk in the same fill keeps the break.  An over-threshold prompt (fill starts with >K tokens left) keeps the split, the `n - 4` checkpoint and the text.  The short prompt's chunking then equals `--ctx-checkpoints 0`, so greedy text can move on near-ties (the same class as a different `-ub`); **opt-in default OFF** by maintainer decision 2026-12-31, documented in `ENVIRONMENT.md` §88 (pointer `DIAGNOSTIC.md` §88).  No block added/renumbered/retired, `0300` unchanged, no TODO/option/`#define`; new gate **97** `scripts/gate-ckpt-short-tail.sh` and numeric row `r720-ckpt-short-tail` (`opt-in`, server-side top-vocab probe 0.000503 mean KLD / 100.000 % same-top-p over 12 short prompts on Qwen3.5-4B; `llama-perplexity` does not use server context checkpoints so no `gate-prefill-logits.sh` point reaches this code).
@@ -8560,6 +8601,8 @@ that option and keeps the C-API `moe_cache = 1` branch documented.
 **Gate** `scripts/gate-two-lane-prefill.sh` (gate 67, 15/15 on gfx1201; `--self-test` on the pre-r502 build).
 
 **r572 amendment (contributor PR #569, @zhq445078388).**  `ggml_backend_sched_pipe_begin()` resets `sched->pipe_n_host = 0` at split-scan entry so stale split ids from a refused `stage_buffer()` / a previous graph cannot be matched by the next graph; OS-independent.
+
+**r721 amendment (`TODO` #512 resolved, default ON).**  The two blocking `copy_input` fallbacks wait for every recorded copy-slot event on their destination backend instead of the whole backend while the skip is active (fixes the 3-GPU Flash-Next decode regression); `GGML_SCHED_DEFER_ALLOC_SYNC` is default ON with `=0` the kill switch; 3x R9700 Flash-Next pp8192 2362.63/2419.95 -> 2904.72/2946.88 t/s (+23..+24 %), tg128 46.45/48.18 -> 48.18/48.12 (parity), 2x 27B Q8_0 pp8192 +35 %; gate 95 extended with the 3-device rate check; details in 261231.032 above and `INVARIANTS.md` r721.
 
 **r705 amendment (contributor PR #696, @briansp2020).**  `GGML_SCHED_DEFER_ALLOC_SYNC=1` (opt-in, default OFF) skips the full multi-device sync in `ggml_backend_sched_alloc_splits()` on a non-growing re-point for `-sm layer` (>1 async device, non-Meta), with the two blocking `ggml_backend_sched_copy_input()` fallbacks synchronizing their whole destination backend only while the skip is active and a one-time `-lv 4` activation census; 2x R9700 prefill +21..+32 % with bit-identical text, 3x R9700 Flash-Next decode -17..-20 % (`TODO` #512).  Details/evidence: 261230.018 amendment above; `INVARIANTS.md` r705.
 
