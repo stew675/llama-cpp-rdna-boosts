@@ -22,10 +22,11 @@
 #       test-conversion-fp8           needs `torch`
 #       test-kv-cache-scales          needs `torch`
 #   A skipped-by-environment test is REPORTED, never silently dropped, and `--strict` requires them to pass too
-#   (use it on a box that has git-lfs + jinja2 + torch).  The delivery's own eight tests -- `test-kv-cache`,
+#   (use it on a box that has git-lfs + jinja2 + torch).  The delivery's own ten tests -- `test-kv-cache`,
 #   `test-fp8-kv`, `test-arg-parser`, `test-llama-context`, (since r379) `test-backend-meta-plan`, (since r611)
-#   `test-sched-nosplit`, (since r714, PR #703) `test-sched-step3-gather` and (since r716, PR #704)
-#   `test-qsa-multistream-strip`, (since r718, PR #708) `test-moe-event-lifetime` -- are never exempt: they are the reason the check exists.
+#   `test-sched-nosplit`, (since r714, PR #703) `test-sched-step3-gather`, (since r716, PR #704)
+#   `test-qsa-multistream-strip`, (since r718, PR #708) `test-moe-event-lifetime` and (since r727, PR #711)
+#   `test-moe-cpu-ids-init` -- are never exempt: they are the reason the check exists.
 #
 # USAGE
 #   ./scripts/check-offline-tests.sh [--build-dir DIR] [--fork PATH] [--jobs N] [--keep] [--strict]
@@ -83,6 +84,7 @@ REQUIRED=(
     test-sched-step3-gather    # r714 (PR #703): the STEP3 tail-gather honors sched_input_gatherable at the decode band
     test-qsa-multistream-strip # r716 (PR #704): QSA multi-stream query-strip policy + real CPU strided-view oracle
     test-moe-event-lifetime    # r718 (PR #708): MoE cross-context event lifetime/retirement mock contract
+    test-moe-cpu-ids-init      # r727 (PR #711): MoE cpu_ids_dev init order/rollback state-machine contract
 )
 
 usage() { sed -n '2,40p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
