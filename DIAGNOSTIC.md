@@ -3477,3 +3477,11 @@ matching arm through the allocator.  `LLAMA_LOAD_ANON_MLOCK` is retired/ignored.
 | variable | default | class | what it does |
 |---|---|---|---|
 | `GGML_HOST_ALLOC_DRIVER` | `0` (unset) | **diagnostic / A/B** | `1` forces the driver-pool backing (`cudaHostAlloc`/`cudaMallocHost` via the backend hooks) for every unified `DEVICE`/`DEVICE_RO`/`LOCKED` allocation instead of the owned `mmap`+THP+`mlock`+`HostRegister` scope; it is the global bisection/A-B arm (the per-site A/B knobs above still work).  Never needed to run the delivery. |
+
+
+## 88. (pointer) Context-checkpoint short-tail opt-in (`LLAMA_SERVER_CKPT_SHORT_TAIL`, r720) — an opt-in end-user variable, not a diagnostic
+
+`LLAMA_SERVER_CKPT_SHORT_TAIL` (default unset/`0` = off; a positive `K` skips the `n - 4` checkpoint break when
+the prompt batch starts with at most `K` tokens left) added in `v20-96585a55b-r720` (contributor PR #707, block
+`0019` by last-touch / feature layer `0016`) is catalogued in [`ENVIRONMENT.md`](ENVIRONMENT.md) §88.  Gate
+`scripts/gate-ckpt-short-tail.sh` (gate 97).  No kill-switch or diagnostic variable was added.

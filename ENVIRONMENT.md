@@ -2087,3 +2087,24 @@ only global diagnostic is `GGML_HOST_ALLOC_DRIVER=1`, catalogued in [`DIAGNOSTIC
 per-feature A/B arms (`LLAMA_KV_STAGE_HOSTALLOC`, `MOE_HOST_POOL_ALLOC`, `LLAMA_KV_STAGE_MLOCK`,
 `MOE_EXPERT_GTT_MLOCK`) remain diagnostics; the former `LLAMA_LOAD_ANON_MLOCK` opt-in is retired (ignored).
 No end-user option, tuning value or CLI flag was added.
+
+
+## 88. Context-checkpoint short-tail opt-in (`LLAMA_SERVER_CKPT_SHORT_TAIL`, block `0019` by last-touch / feature layer `0016`, r720, contributor PR #707) — **opt-in, default OFF**
+
+On a hybrid/recurrent (or SWA) model with `--ctx-checkpoints > 0` the server stops 4 tokens before the end of a
+prompt to create a checkpoint, so the last 4 tokens run as a separate forward pass (plus the state copy).  Setting
+`LLAMA_SERVER_CKPT_SHORT_TAIL=K` (a positive token count, e.g. `64`) removes that break when the prompt batch
+starts with at most K prompt tokens left: the tokens run in one pass, a fresh short prompt creates no checkpoint,
+and a cached prefix plus short tail creates the checkpoint at the start of the tail.  A prompt that starts with
+more than K tokens left is unchanged (same split, same `n_tokens - 4` checkpoint, same text).  A batch after an
+`mtmd` chunk keeps the current break.
+
+**Opt-in default OFF** (maintainer decision 2026-12-31): the short prompt's chunking becomes equal to
+`--ctx-checkpoints 0`, so greedy text can move on near-ties (the same class as a different `-ub`).  With the
+variable unset or `0` the pre-change split is kept and the output is byte-identical to the previous release.  On
+the gate's short prompts the opt-in's greedy text is byte-identical to `--ctx-checkpoints 0` (on Qwen4-35B-A3B
+Q4_K_M 3 of 4 short prompts differ from stock and match `--ctx-checkpoints 0`); short-prompt latency drops ~2x
+(contributor 2x R9700 Nano/Qwen4 tables in `benchmarks/2026-12-31-pr707-ckpt-short-tail.md`).  The variable is
+read once per process.  Gate `scripts/gate-ckpt-short-tail.sh` (gate **97**) pins default == `=0`, the `=64`
+checkpoint skip and `--ctx-checkpoints 0` text identity, the over-threshold invariance, the timing win and a
+clean GPU journal.  Numeric register row `r720-ckpt-short-tail` (`opt-in`).

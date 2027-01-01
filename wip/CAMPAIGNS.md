@@ -1,3 +1,18 @@
+> **ARCHIVED (2026-12-31, r720): PR #707 `ckpt-short-tail-r713` landed in block `0019`** --
+> contributor PR #707 (`@briansp2020` `register`) merged into `main` (`1e6f8fdb`) and folded by last-touch:
+> `tools/server/server-context.cpp` (`0019`, feature layer `0016`) adds the opt-in `LLAMA_SERVER_CKPT_SHORT_TAIL=K`
+> (default unset/`0` = off; maintainer decision: opt-in because short-prompt chunking then equals
+> `--ctx-checkpoints 0` and greedy text can move), skipping the `n - 4` checkpoint break when a prompt batch starts
+> with at most K prompt tokens left (short prompt one pass, no fresh checkpoint; cached prefix + short tail
+> checkpoints at the tail start; over-threshold prompt unchanged).  New gate **97** `scripts/gate-ckpt-short-tail.sh`
+> PASS on gfx1201/gfx1100/gfx1151 (2.30x / 2.15x / 1.92x short-prompt speedup, default == `=0`, `=64` short text ==
+> `--ctx-checkpoints 0`, over-threshold text/checkpoint unchanged); `gate-ckpt-reuse.sh`, server gates, MTP
+> four-axis, `llama-batched-bench`, canonical prefill-logits and coherence all PASS; numeric row
+> `r720-ckpt-short-tail` (`opt-in`, server probe 0.000503 / 100.000 % over 12 short prompts).  Release
+> `v20-96585a55b-r720` prepared (tree `ee521a90307f4ad5ff54811cfc36ea1d8a8a613f`, derived tip `31760a518`);
+> submission archived at `archive/work/pr-707-ckpt-short-tail-r720/RESOLUTION.md`; record `WORKLOG.md` 261231.030,
+> `INVARIANTS.md` r720, `patches/README.md` 261231.030, `benchmarks/2026-12-31-pr707-ckpt-short-tail.md`.
+
 > **ARCHIVED (2026-12-31, r719): PR #706 `qk-rotate-verify-r713` landed in blocks `0007` + `0019`** --
 > contributor PR #706 (`@briansp2020` `register`) merged into `main` (`a2d4c02a`) and folded by last-touch:
 > `ggml-cuda.cu` (`0019`, feature layer `0016`) accepts a strided `VIEW` Q at the projection (<= 8 tokens) and

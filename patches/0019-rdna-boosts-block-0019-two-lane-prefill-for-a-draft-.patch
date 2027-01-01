@@ -1,4 +1,4 @@
-From b8ec3e359b53f1027628fb43ddb04c2dc132aad5 Mon Sep 17 00:00:00 2001
+From c76fb95ee79cb4c9ba5a3da5d708e9ae241ec6c4 Mon Sep 17 00:00:00 2001
 From: stew675 <stew675@users.noreply.github.com>
 Date: Tue, 15 Dec 2026 09:03:03 -0600
 Subject: [PATCH 19/20] rdna-boosts: block 0019: two-lane prefill for a
@@ -110,9 +110,9 @@ kill-switch arms); no new env var, option or #define.
  tools/cli/README.md                  |   13 +-
  tools/completion/README.md           |    8 +-
  tools/server/README.md               |   13 +-
- tools/server/server-context.cpp      |  106 +-
+ tools/server/server-context.cpp      |  120 +-
  tools/server/server-slot-sched.cpp   |    1 +
- 26 files changed, 3467 insertions(+), 385 deletions(-)
+ 26 files changed, 3480 insertions(+), 386 deletions(-)
 
 diff --git a/common/arg.cpp b/common/arg.cpp
 index 731ecdad2..f6cf70dc5 100644
@@ -5631,7 +5631,7 @@ index 4c61234fd..7054191b7 100644
  | `--spec-ngram-simple-size-m N` | ngram size M for ngram-simple speculative decoding, length of draft m-gram (default: 48) |
  | `--spec-ngram-simple-min-hits N` | minimum hits for ngram-simple speculative decoding (default: 1) |
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 321992256..185f023c4 100644
+index 321992256..c577ecdcc 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -1199,6 +1199,10 @@ public:
@@ -5743,7 +5743,28 @@ index 321992256..185f023c4 100644
          // No permanent starvation: even when the decode tokens have committed the whole window (only
          // possible when n_parallel is at or above n_batch), every active prompt still gets one token.  The
          // batch then exceeds n_batch by at most n_active tokens and the outer llama_process() loop splits it
-@@ -7520,7 +7587,33 @@ static json get_res_models(const server_context_meta & meta) {
+@@ -6105,7 +6172,19 @@ private:
+                         //  - 4 + n_ubatch
+                         //  - 4
+                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
+-                        if (do_checkpoint) {
++                        // LLAMA_SERVER_CKPT_SHORT_TAIL=K (opt-in, default 0 = off; 0 restores the pre-change split):
++                        // no break when this batch started with at most K prompt tokens left.  The break costs a
++                        // forward pass of its own plus a state copy.  A restore near the end of the prompt then uses
++                        // the checkpoint from before this batch (at most K tokens earlier) and recomputes those
++                        // tokens in a pass it runs anyway; a fresh prompt that short gets no checkpoint.  Not after
++                        // an mtmd chunk in this fill: that batch takes no checkpoint (has_mtmd), so the break is its
++                        // only one.  The prompt runs as one chunk instead of two, so the output equals that of
++                        // --ctx-checkpoints 0 for such prompts.
++                        static const int ckpt_short_tail = [] {
++                            const char * e = getenv("LLAMA_SERVER_CKPT_SHORT_TAIL");
++                            return e != nullptr ? std::max(0, atoi(e)) : 0;
++                        }();
++                        if (do_checkpoint && (has_mtmd || (int32_t) slot.task->n_tokens() - n_prompt_start > ckpt_short_tail)) {
+                             static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
+ 
+                             bool should_break = false;
+@@ -7520,7 +7599,33 @@ static json get_res_models(const server_context_meta & meta) {
      };
  }
  
@@ -5778,7 +5799,7 @@ index 321992256..185f023c4 100644
      // note: do NOT use ctx_server here, otherwise it's not possible to use this during sleep
  
      task_params tparams;
-@@ -7558,6 +7651,9 @@ static json get_res_props(const server_context_meta & meta, const common_params
+@@ -7558,6 +7663,9 @@ static json get_res_props(const server_context_meta & meta, const common_params
          { "is_sleeping",                 is_sleeping },
          { "cors_proxy_enabled",          params.ui_mcp_proxy },
      };
@@ -5788,7 +5809,7 @@ index 321992256..185f023c4 100644
  
      if (!params.server_connect_code.empty()) {
          props["connect_code"] = params.server_connect_code;
-@@ -7758,7 +7854,7 @@ void server_routes::init_routes() {
+@@ -7758,7 +7866,7 @@ void server_routes::init_routes() {
              std::unique_lock<std::mutex> lock(mutex_cache);
              res->ok(cached_props);
          } else {
@@ -5797,7 +5818,7 @@ index 321992256..185f023c4 100644
          }
          return res;
      };
-@@ -9225,7 +9321,7 @@ void server_routes::update_cached_responses(bool is_sleeping) {
+@@ -9225,7 +9333,7 @@ void server_routes::update_cached_responses(bool is_sleeping) {
  
      if (is_sleeping) {
          cached_models  = get_res_models(*meta);

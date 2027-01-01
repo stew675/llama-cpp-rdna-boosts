@@ -264016,7 +264016,7 @@ index db012dc0e..02cb755c2 100644
  json oaicompat_completion_params_parse(const json & body);
  
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 0be126f6c..185f023c4 100644
+index 0be126f6c..c577ecdcc 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -377,6 +377,14 @@ struct server_slot {
@@ -265762,7 +265762,28 @@ index 0be126f6c..185f023c4 100644
                              break;
                          }
  
-@@ -4904,6 +6192,9 @@ private:
+@@ -4884,7 +6172,19 @@ private:
+                         //  - 4 + n_ubatch
+                         //  - 4
+                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
+-                        if (do_checkpoint) {
++                        // LLAMA_SERVER_CKPT_SHORT_TAIL=K (opt-in, default 0 = off; 0 restores the pre-change split):
++                        // no break when this batch started with at most K prompt tokens left.  The break costs a
++                        // forward pass of its own plus a state copy.  A restore near the end of the prompt then uses
++                        // the checkpoint from before this batch (at most K tokens earlier) and recomputes those
++                        // tokens in a pass it runs anyway; a fresh prompt that short gets no checkpoint.  Not after
++                        // an mtmd chunk in this fill: that batch takes no checkpoint (has_mtmd), so the break is its
++                        // only one.  The prompt runs as one chunk instead of two, so the output equals that of
++                        // --ctx-checkpoints 0 for such prompts.
++                        static const int ckpt_short_tail = [] {
++                            const char * e = getenv("LLAMA_SERVER_CKPT_SHORT_TAIL");
++                            return e != nullptr ? std::max(0, atoi(e)) : 0;
++                        }();
++                        if (do_checkpoint && (has_mtmd || (int32_t) slot.task->n_tokens() - n_prompt_start > ckpt_short_tail)) {
+                             static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
+ 
+                             bool should_break = false;
+@@ -4904,6 +6204,9 @@ private:
                      // the number of tokens added to the batch for the current slot
                      const auto n_tokens_cur = batch.size() - n_tokens_prev;
  
@@ -265772,7 +265793,7 @@ index 0be126f6c..185f023c4 100644
                      const auto n_tokens_start = slot.prompt.n_tokens() - n_tokens_cur;
  
                      const bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch;
-@@ -4968,6 +6259,128 @@ private:
+@@ -4968,6 +6271,128 @@ private:
                  }
              });
          }
@@ -265901,7 +265922,7 @@ index 0be126f6c..185f023c4 100644
      }
  
      // see https://github.com/ggml-org/llama.cpp/pull/29969
-@@ -5149,7 +6562,8 @@ private:
+@@ -5149,7 +6574,8 @@ private:
              // A smaller batch splits the drafts of a slot, which is not supported, so with speculative decoding
              // a request is paused at the first failure
              // TODO: should a request be paused before n_batch is halved down to 1?
@@ -265911,7 +265932,7 @@ index 0be126f6c..185f023c4 100644
                  // idle slots keep their cells until the next task, free them before pausing a running request
                  if (try_clear_idle_slots() || preempt_slot(off)) {
                      return false; // retry, cells were freed
-@@ -5429,7 +6843,12 @@ private:
+@@ -5429,7 +6855,12 @@ private:
                              SLT_INF(slot, "accepted %2zu/%2zu draft tokens (restore checkpoint)\n", accepted.size() - 1, slot.spec_draft.size());
                          }
  
@@ -265925,7 +265946,7 @@ index 0be126f6c..185f023c4 100644
                          slot.spec_is_replay = true;
                          slot.spec_draft = std::move(accepted);
  
-@@ -5437,7 +6856,7 @@ private:
+@@ -5437,7 +6868,7 @@ private:
  
                          SLT_DBG(slot, "restoring speculative checkpoint (pos_min = %d, pos_max = %d, size = %zu)\n", ckpt.pos_min, ckpt.pos_max, ckpt.size());
  
@@ -265934,7 +265955,7 @@ index 0be126f6c..185f023c4 100644
  
                          if (slot.ctx_dft) {
                              GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
-@@ -5666,6 +7085,26 @@ void server_context::start_loop() {
+@@ -5666,6 +7097,26 @@ void server_context::start_loop() {
  
  void server_context::terminate() {
      impl->queue_tasks.terminate();
@@ -265961,7 +265982,7 @@ index 0be126f6c..185f023c4 100644
      impl->queue_results.terminate();
  }
  
-@@ -5820,11 +7259,15 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+@@ -5820,11 +7271,15 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
          // process prompt
          std::vector<server_tokens> inputs;
  
@@ -265980,7 +266001,7 @@ index 0be126f6c..185f023c4 100644
              inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt));
          } else {
              // Everything else, including multimodal completions.
-@@ -6144,7 +7587,33 @@ static json get_res_models(const server_context_meta & meta) {
+@@ -6144,7 +7599,33 @@ static json get_res_models(const server_context_meta & meta) {
      };
  }
  
@@ -266015,7 +266036,7 @@ index 0be126f6c..185f023c4 100644
      // note: do NOT use ctx_server here, otherwise it's not possible to use this during sleep
  
      task_params tparams;
-@@ -6182,6 +7651,9 @@ static json get_res_props(const server_context_meta & meta, const common_params
+@@ -6182,6 +7663,9 @@ static json get_res_props(const server_context_meta & meta, const common_params
          { "is_sleeping",                 is_sleeping },
          { "cors_proxy_enabled",          params.ui_mcp_proxy },
      };
@@ -266025,7 +266046,7 @@ index 0be126f6c..185f023c4 100644
  
      if (!params.server_connect_code.empty()) {
          props["connect_code"] = params.server_connect_code;
-@@ -6382,7 +7854,7 @@ void server_routes::init_routes() {
+@@ -6382,7 +7866,7 @@ void server_routes::init_routes() {
              std::unique_lock<std::mutex> lock(mutex_cache);
              res->ok(cached_props);
          } else {
@@ -266034,7 +266055,7 @@ index 0be126f6c..185f023c4 100644
          }
          return res;
      };
-@@ -6901,7 +8373,20 @@ void server_routes::init_routes() {
+@@ -6901,7 +8385,20 @@ void server_routes::init_routes() {
              meta->chat_params,
              files,
              session);
@@ -266056,7 +266077,7 @@ index 0be126f6c..185f023c4 100644
          return res;
      };
  
-@@ -7807,14 +9292,20 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
+@@ -7807,14 +9304,20 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
      }
  
      common_chat_session session;
@@ -266079,7 +266100,7 @@ index 0be126f6c..185f023c4 100644
  
      json response = {{"input_tokens", static_cast<int64_t>(n_tokens)}};
      if (is_oai) {
-@@ -7830,7 +9321,7 @@ void server_routes::update_cached_responses(bool is_sleeping) {
+@@ -7830,7 +9333,7 @@ void server_routes::update_cached_responses(bool is_sleeping) {
  
      if (is_sleeping) {
          cached_models  = get_res_models(*meta);
