@@ -1,3 +1,19 @@
+> **ARCHIVED (2026-12-31, r722): PR #709 `low-memory-r720` landed in blocks `0014` + `0019`** --
+> contributor PR #709 (`@briansp2020` `register`) merged into `main` (`db64fab3`) and folded by last-touch with
+> explicit QSA owners: `0014` (`common-context.cuh`, `fattn-qsa.{cu,cuh}`, `fattn-qsa3.cu`) adds the QSA3
+> scratch-failure fallback to the VEC kernel with a 1024-launch retry and the context fields; `0019`
+> (`ggml-cuda.cu`) adds graph-instantiation OOM retry (drop other captured graphs + legacy cached blocks not used
+> by the current capture) and the legacy pool's cross-context cached-block release (`GGML_CUDA_GRAPH_MEM_GEN=0`
+> or capture disables; VMM unchanged).  No new switch/env/option/`#define`; `validate-set.sh` PASS (strict 21/21,
+> tree `dde18b77f21fffd1aec52ec9963cb477419cd3c7`, derived tip `42ffd8504`), whole-set builds on
+> gfx1201/gfx1100/gfx1151, canonical prefill-logits **0.000000 / 100.000 %**, `FLASH_ATTN_QSA` 59/59 all three,
+> `test-thread-safety`, `gate-graph-replay-width`, `gate-spec-purity`, `gate-host-pool` 64/64, MTP four-axis,
+> `llama-batched-bench`, coherence PASS; low-memory fallback reproduced on gfx1201 VMM and legacy builds with the
+> residual runtime/`try_fuse` OOM and `HSA_NO_SCRATCH_RECLAIM=1` caveat recorded; release `v20-96585a55b-r722`
+> prepared; submission archived at `archive/work/pr-709-low-memory-r722/RESOLUTION.md`; record `WORKLOG.md`
+> 261231.034, `INVARIANTS.md` r722, `patches/README.md` 261231.034,
+> `benchmarks/2026-12-31-pr709-low-memory-fallback.md`.
+
 > **ARCHIVED (2026-12-31, r720): PR #707 `ckpt-short-tail-r713` landed in block `0019`** --
 > contributor PR #707 (`@briansp2020` `register`) merged into `main` (`1e6f8fdb`) and folded by last-touch:
 > `tools/server/server-context.cpp` (`0019`, feature layer `0016`) adds the opt-in `LLAMA_SERVER_CKPT_SHORT_TAIL=K`

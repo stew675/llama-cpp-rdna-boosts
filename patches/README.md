@@ -53,6 +53,50 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261231.034 amendment (r722, contributor PR #709, register @briansp2020): ggml-cuda device-memory fail-soft -- QSA3 scratch fallback, graph instantiation retry, legacy cross-context cached-block release (`0014` + `0019`)
+
+**What it carries.**  `ggml/src/ggml-cuda/fattn-qsa3.cu` now allocates its seven QSA3 prefill workspace
+blocks through `ggml_cuda_pool::try_alloc()` and, when the device cannot fit them, returns without launching so
+`fattn-qsa.cu` runs the existing VEC kernel with no scratch; `common-context.cuh` adds the per-context
+`qsa3_nk_oom` latch and 1024-launch retry counter (`qsa3_retry`), with one WARN per fallback episode and a
+reset when the packed kernel fits again.  `ggml-cuda.cu` adds `ggml_cuda_graph_instantiate()`: on
+`cudaErrorMemoryAllocation` it refuses to synchronize while another thread captures, drops the context's other
+captured graphs and legacy pool blocks cached by captures other than the current one (`release_idle`), and
+retries once.  The legacy pool registers live instances per device and, when its own flush + retry still OOMs,
+`ggml_cuda_pool_leg_release_others()` releases cached blocks held by other legacy pools on the device whose
+contexts last computed on this thread and retries once; it holds `ggml_cuda_lock` across the capture check,
+synchronize and release, `GGML_CUDA_GRAPH_MEM_GEN=0` or an active capture disables it, and VMM pools
+(no cached blocks) are unchanged.  `ggml_cuda_pool_debug` honours `try_alloc` as well.  No block
+added/renumbered/retired, `0300` unchanged, no new env var / option / `#define` / numeric row.  The QSA files
+were explicitly owned by `0014` together with `common-context.cuh` so the new fields are not used by an earlier
+block (closure stays 17 within ratchet 32).  `ENVIRONMENT.md` §12 records the contributor's
+`HSA_NO_SCRATCH_RECLAIM=1` observation with its caveat; `DIAGNOSTIC.md` §7.4 and §8 document the no-switch OOM
+fallbacks.
+
+**Placement and validation (tree `dde18b77f21fffd1aec52ec9963cb477419cd3c7`, derived tip `42ffd8504`, release
+`v20-96585a55b-r722`).**  PR #709 merged into `main` (`db64fab3`), submission moved whole to
+`archive/work/pr-709-low-memory-r722/`; folded by `scripts/fold-into-blocks.py --fix-whitespace` onto r721
+(`base` `96585a55b`, old tip `463dca830`): `0014` `common-context.cuh`, `fattn-qsa.cu`, `fattn-qsa.cuh`,
+`fattn-qsa3.cu`; `0019` `ggml-cuda.cu`.  `validate-set.sh` PASS (strict 21/21, tree match, whitespace OK,
+closure 17/32, syntax 73/76, rung 0 unexplained / 0 moved / 1 new, hub churn code-only, credit 67 handles / 284
+rows / 0 debt, numeric register 118 rows); whole-set `all` builds rc 0 on gfx1201 (`soar`), gfx1100 (`fingon`),
+gfx1151 (`halo`); `check-shlib-symbols.sh` 16/16 all three; `check-gen-docs.sh` OK; `check-offline-tests.sh`
+PASS; canonical `gate-prefill-logits.sh` **0.000000 / 100.000 %**; `test-backend-ops -o FLASH_ATTN_QSA` 59/59 on
+all three; `test-thread-safety` PASS; `gate-graph-replay-width.sh` PASS; `gate-spec-purity.sh --no-probe
+--no-four-axis` PASS (q8_0 `94d1f9071ec4`, bf16 `9fde951db8b9`); `gate-host-pool.sh` 64/64 (`156 chars
+sha=83d058e8af9c`); MTP four-axis Protocol A `none == draft-mtp` all axes (R `8910 2410a21f3f75`, P
+`5910 4ee8cc6513e5`, C `12666 cc067c8ccfd9`, K `2167 5ebd156073f6`); `llama-batched-bench -npp 16 -ntg 32 -npl
+1,4,8` rc 0 (TG 32.81 / 144.01 / 237.03 t/s); coherence 4B `7e6229b260f6` (1-GPU layer + 3-GPU tensor), fingon
+9B `0fcee4c7c9cb`, halo 4B `7e6229b260f6`; low-memory fallback verified on gfx1201 VMM default and legacy
+`GGML_HIP_NO_VMM=ON` builds (QSA3 WARN at 4096 K/V cells + 40k-token completion; legacy MTP cross-context
+releases 18.32 / 266.87 / 17.97 MiB; residual later `ggml_cuda_try_fuse` OOM at 0.10 GiB free and the
+`HSA_NO_SCRATCH_RECLAIM=1` ROCm 10.2 caveat recorded); `gate-optional-build.sh` SKIP (0 optional);
+`build-containers.sh --check-module --force` 11/11 arches; GPU journals clean all three.  The contributor's
+ROCm 10.1 `HSA_NO_SCRATCH_RECLAIM=1` no-shortfall arms, full `FLASH_ATTN_EXT` 8165/8165 and 7900 XTX timing table
+are recorded as theirs (`benchmarks/2026-12-31-pr709-low-memory-fallback.md`).  Records: `WORKLOG.md`
+261231.034, `INVARIANTS.md` r722, `benchmarks/2026-12-31-pr709-low-memory-fallback.md`,
+`archive/work/pr-709-low-memory-r722/RESOLUTION.md`.
+
 ### 261231.032 amendment (r721, `TODO` #512 resolved): `-sm layer` alloc-sync deferral fixed for 3+ devices and flipped default ON (`0019`)
 
 **What it carries.**  `ggml/src/ggml-backend.cpp` (block `0019` by last-touch): the two blocking split-input copy
@@ -7899,6 +7943,8 @@ block both adds and removes the same four `add_alloc_dep` lines; `DIAGNOSTIC.md`
 
 ### `0014` — F6 · the streamed KV
 
+**r722 amendment (contributor PR #709).**  `ggml/src/ggml-cuda/common-context.cuh` adds `qsa3_nk_oom` / `qsa3_retry`, `n_captures`, `try_alloc()` / `release_idle()` on the pool interface, and `compute_thread`; `fattn-qsa.cu`, `fattn-qsa.cuh` and `fattn-qsa3.cu` add the QSA3 scratch-failure fallback to the VEC kernel with a retry latch (explained in the 261231.034 amendment above and `INVARIANTS.md` r722).  No new env/option/define.
+
 **r718 amendment (contributor PR #708).**  `ggml/src/ggml-cuda/common-context.cuh` adds `moe_stage_order_ev`, `moe_stage_order_seq` and `moe_stage_order_valid` to `ggml_backend_cuda_context` so the MoE staging order guard and its event belong to one context (block `0016` consumes them); no behaviour change outside the cross-context lifetime fix.  Details/evidence: 261231.026 amendment above.
 
 **r702 amendment (`archive/work/rdna4-to-rdna3/` promotion).**  `ggml/src/ggml-cuda/mmvq.cu` gains the host-only `ggml_mmvq_rdna35_verify_rpb_enabled` / `calc_rows_per_block_weight_host` policy (`GGML_CUDA_MMVQ_RDNA35_VERIFY_RPB=0` forces one row per block on RDNA3_5), admits `MMVQ_PARAMETERS_RDNA3_5` to the verify-band `rpb_w` guard, passes template `rows_per_block=1` in `launch_ksplit` when the switch is off so the grid and the device kernel agree, and routes the row-concat matcher through the same helper.  Bit-identical; `DIAGNOSTIC.md`/`ENVIRONMENT.md` §83.  Details/evidence: 261230.012 amendment above.
@@ -8559,6 +8605,8 @@ the retired block carried their `From:` line with the PR's three `Co-authored-by
 ([`../CONTRIBUTORS.md`](../CONTRIBUTORS.md), form `register` since r444).
 
 ### `0019` — F5/F6 · the two-lane prefill
+
+**r722 amendment (contributor PR #709).**  `ggml/src/ggml-cuda/ggml-cuda.cu`: `ggml_cuda_graph_instantiate()` retries graph instantiation after dropping the context's other captured graphs and legacy cached pool blocks not used by the current capture, and `ggml_cuda_pool_leg_release_others()` releases other same-thread-computed legacy pools' cached blocks after a failed flush + retry; `ggml_cuda_pool_debug::try_alloc` added.  Details/evidence: 261231.034 amendment above and `INVARIANTS.md` r722.
 
 **r719 amendment (contributor PR #706).**  `ggml/src/ggml-cuda/ggml-cuda.cu` extends the `graph_optimize` QK rotate reorder to a VIEW Q (up to 8 tokens) and the Hadamard deferral to 2..8 tokens under `GGML_CUDA_QK_ROTATE_VERIFY` (default on), with a `QK_ROTATE_VERIFY ARM` census under `GGML_CUDA_QK_PAIR_CENSUS`; the feature layer is `0016`, this block is the file's last-touch owner.  Details/evidence: 261231.028 amendment above, numeric row `r719-qk-rotate-verify`.
 
