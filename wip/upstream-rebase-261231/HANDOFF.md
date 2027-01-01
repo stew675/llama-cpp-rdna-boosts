@@ -11,7 +11,7 @@ derived tip `bc628a98e`, tree `8b48e4962655eed3c601c1048078712b5f563f32`, 20 off
 
 **Carried: 138 of 139 upstream commits** (HOP-1..HOP-7 + `9965d267d`). Only `2836c22f3` (opencl Adreno fix) remains.
 
-## Priority: TODO #514 (FA #36325 overflow rescale) — fixed, awaiting maintainer confirmation to close
+## TODO #514 (FA #36325 overflow rescale) — FIXED AND CLOSED (WORKLOG 270101.005)
 - Implemented accumulator-driven trigger in `fattn-common.cuh`, `fattn-mma-f16.cuh`, `fattn-tile.cuh`,
   `fattn-tile-gqa6-fold.cuh`: scan the F16 VKQ accumulator only once the row sum passes 8.0, raise
   `KQ_max` by log(2) only when an accumulator element exceeds 8192.0 (1/8 of F16 max); keeps the
@@ -20,7 +20,7 @@ derived tip `bc628a98e`, tree `8b48e4962655eed3c601c1048078712b5f563f32`, 20 off
 - Width probe flat+boundary maxdiff 0 PASS; `FLASH_ATTN_EXT` 8243/8243 (fixup tree) and 8271/8271 (HOP-7/union);
   gfx1100 `gate-gqa6-fold` PASS (census 1/0, text `ca199dcf8218`, off/fold KLD 0.000001/100 %).
 - No default-on logit movement remains -> no `scripts/numeric-defaults.tsv` row required.
-- **TODO #514 left OPEN pending the maintainer's confirmation** (AGENTS rule 16); do not close unconfirmed.
+- **TODO #514 closed** on the maintainer's confirmation (WORKLOG 270101.005; removed from TODO.md).
 
 ## HOP-7 (`12994e6f6..87e4d57f6`, 25 commits) — DONE
 - Carry tip `f0f5dd95b`, tree `26e752da6d18de770f50c2f59c690a566d187278`.
@@ -55,8 +55,7 @@ derived tip `bc628a98e`, tree `8b48e4962655eed3c601c1048078712b5f563f32`, 20 off
    `~/llama-cpp-rdna-boosts/wip/upstream-rebase-261231/tools/hop.sh 9965d267d..2836c22f3`
    then preserve build/coherence/KLD/FA (no re-cut needed unless a structural issue; if re-cut at 2836, fold by
    ownership and update release.json).
-2. Ask maintainer confirmation to close TODO #514.
-3. At the tip only with explicit maintainer approval: merge `rebase-270101` to `main`, `scripts/fork-refresh.sh`
+2. At the tip only with explicit maintainer approval: merge `rebase-270101` to `main`, `scripts/fork-refresh.sh`
    (personal fork `rdna-boosts` only, never upstream), next tag `v20-2836c22f3-r724` (or revision from tag list),
    GitHub Release, verify containers with `scripts/build-containers.sh --verify-only` after radiance worker.
-4. `release.json` currently `v20-9965d267d-r723`; no tag cut (rung only).
+3. `release.json` currently `v20-9965d267d-r723`; no tag cut (rung only).

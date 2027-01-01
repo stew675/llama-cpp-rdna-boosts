@@ -13,7 +13,7 @@ State (2027-01-01, HOP-7 done + HOP-8 structural stop/re-cut at `9965d267d`):
   FA 8271/8271/shlib/gen-docs green; evidence recorded on tree `8b48e496...` and `26e752...`.
 - TODO #514 (FA #36325 overflow rescale) fix is in the tree: accumulator-driven trigger (row sum scan > 8.0,
   VKQ > 8192 rescale) restored canonical KLD **0.000000 / 100.000 %**; width probe + gfx1100 gate-gqa6-fold PASS.
-  TODO #514 is left OPEN only for the maintainer's confirmation to close (AGENTS rule 16).
+  **TODO #514 is CLOSED** on maintainer confirmation (WORKLOG 270101.005; removed from TODO.md).
 
 ## Next
 1. Carry the last upstream commit `2836c22f3` (`87e4d57f6..2836c22f3` remaining after structural stop at `9965d267d`):
@@ -22,8 +22,7 @@ State (2027-01-01, HOP-7 done + HOP-8 structural stop/re-cut at `9965d267d`):
    (opencl Adreno fix, ovl 0; expected clean).  Then per-hop ritual: preserve.py, build, coherence each arch,
    gate-prefill-logits, FLASH_ATTN_EXT, shlib, gen-docs, record evidence; update LEDGER/HANDOFF/WORKLOG.
 2. If the tree moves (final re-cut at 2836), regenerate patches + release.json and re-run validate-set/check-rung/credit.
-3. Ask the maintainer to confirm closing TODO #514.
-4. At the tip only with explicit maintainer approval: merge to `main`, `scripts/fork-refresh.sh` (personal fork
+3. At the tip only with explicit maintainer approval: merge to `main`, `scripts/fork-refresh.sh` (personal fork
    `rdna-boosts` ONLY), tag next revision (`v20-2836c22f3-r724`), publish GitHub Release, verify containers with
    `scripts/build-containers.sh --verify-only` after the radiance worker reports the tag pushed.
 
