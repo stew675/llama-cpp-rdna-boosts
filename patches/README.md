@@ -53,6 +53,10 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 270101.007 amendment (r725, `upstream-rebase-261231` final re-cut, blocks `0016` + `0019`): graph-arena `sched_owner` is the active top-level scheduler; `MUL_MAT_ID` AMD MMVF dispatch call and `needs_sync` mirror restored
+
+**What it carries.**  Two merge-resolution defects from the 139-commit upstream re-base (`2836c22f3`), both caught by the release ladder and fixed before tagging: (1) block `0019` `src/llama-context.cpp`: the graph-arena reuse check compared `arena_ptr->sched_owner` with `sched_ub` (the per-arena child scheduler when `on_main` is false) while `get_gf_res_prev` matches `params.sched` (the active top-level scheduler), so a non-main arena never matched and its graph was rebuilt every ubatch; `sched_owner` now records/checks the active top-level scheduler (`sched.get()`), restoring upstream arena reuse and fixing `test-llama-context` `comp_padding` (deepseek4/deepseek41) on `check-offline-tests.sh`; (2) block `0016` `ggml/src/ggml-cuda/mm.cu`: the union with upstream `09c141064`'s BF16-src1 MMVF arm had dropped the `ggml_cuda_mul_mat_vec_f(...); return false;` from the AMD even-K MMVF branch, so AMD F32/BF16 routed experts at `ne2 <= 8` fell through toward the sort/scatter fallback (assert under graph capture); the call+return is restored, the non-AMD `ggml_cuda_should_use_mmvf` arm materialises when needed, and `ggml_cuda_mul_mat_id_needs_sync` mirrors both arms (`test-backend-ops -o MUL_MAT_ID` 1847/1847 x3 PASS).  No block added/renumbered/retired, `0300` unchanged, no new env/option/`#define`/TODO/numeric row; closure 22 within ratchet 32, block syntax 73 within 76.  Release `v20-2836c22f3-r725` (tree `4c27995e`, derived tip `2331f310a`), base `2836c22f3`.
+
 ### 261231.034 amendment (r722, contributor PR #709, register @briansp2020): ggml-cuda device-memory fail-soft -- QSA3 scratch fallback, graph instantiation retry, legacy cross-context cached-block release (`0014` + `0019`)
 
 **What it carries.**  `ggml/src/ggml-cuda/fattn-qsa3.cu` now allocates its seven QSA3 prefill workspace
@@ -8139,6 +8143,8 @@ arithmetic and the kill switch's ordering, issue #435), @dolmario (the Windows/W
 
 ### `0016` — F6 · the server
 
+**r725 amendment (`upstream-rebase-261231` re-base union fix).**  `ggml/src/ggml-cuda/mm.cu`: `ggml_cuda_mul_mat_id()`'s AMD even-K MMVF branch keeps the `ggml_cuda_mul_mat_vec_f(ctx, src0, src1, ids, dst); return false;` call the re-base union with upstream `09c141064` dropped (the branch had only the L1 materialize and fell through to the sort/scatter fallback), the non-AMD `ggml_cuda_should_use_mmvf` arm materialises when a prefill L1 is staged, and `ggml_cuda_mul_mat_id_needs_sync` mirrors the combined `(AMD && even K) || should_use_mmvf` predicate so graph capture agrees with the dispatch.  `test-backend-ops -o MUL_MAT_ID` 1847/1847 x3 PASS.
+
 **r718 amendment (contributor PR #708).**  New `moe-event-lifetime.h` (`moe_stream_event`) and `moe_cache_stream_destroyed()` in `moe-expert-cache.cu` retire long-lived MoE cache events for a dying stream before `cudaStreamDestroy` (dr_map/dr_lag, gather, shared/per-table bounce, shared-row-0 span, pool slot_ev, per-stream double-buffered cold fences + bounded dirty set + `slot_need_cold_drain`, split-sink post-compute ring, split_cold; orphan unrecorded handles cleaned); `ggml-cuda-moe-cache-hooks.cu` uses the per-context order event/seq/valid (`0014`) and the 6-argument `moe_cache_stage_table()` (deferred from the submission's `0012` target for closure); `GGML_MOE_STAGE_DEBUG` gates the retirement summary.  Arithmetic-neutral.  Details/evidence: 261231.026 amendment above.
 
 **r717 amendment (contributor PR #705).**  `ggml/src/ggml-cuda/fattn.cu` updates the sparse top-k list kernel comment to state the HIP 393216-cell bitmap limit (comment-only; last-touch owner).  Details/evidence: 261231.024 amendment above.
@@ -8605,6 +8611,8 @@ the retired block carried their `From:` line with the PR's three `Co-authored-by
 ([`../CONTRIBUTORS.md`](../CONTRIBUTORS.md), form `register` since r444).
 
 ### `0019` — F5/F6 · the two-lane prefill
+
+**r725 amendment (`upstream-rebase-261231` re-base union fix).**  `src/llama-context.cpp` / `src/llama-context.h`: the graph-arena `sched_owner` field records/checks the active top-level scheduler (`sched.get()`) instead of `sched_ub` (the per-arena child scheduler when `on_main` is false), so `get_gf_res_prev`'s `params.sched` match succeeds for non-main arenas and upstream's graph-arena reuse is restored; `test-llama-context` `comp_padding` (deepseek4/deepseek41) PASS on `check-offline-tests.sh`.
 
 **r722 amendment (contributor PR #709).**  `ggml/src/ggml-cuda/ggml-cuda.cu`: `ggml_cuda_graph_instantiate()` retries graph instantiation after dropping the context's other captured graphs and legacy cached pool blocks not used by the current capture, and `ggml_cuda_pool_leg_release_others()` releases other same-thread-computed legacy pools' cached blocks after a failed flush + retry; `ggml_cuda_pool_debug::try_alloc` added.  Details/evidence: 261231.034 amendment above and `INVARIANTS.md` r722.
 

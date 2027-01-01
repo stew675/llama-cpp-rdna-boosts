@@ -10,10 +10,11 @@ current delivery.
 
 ## Current delivery
 
-**Current release: `release.json.release`** (`v20-96585a55b-r722`) — base `96585a55b` (the 2026-12-27 upstream
-snapshot), canonical tip `42ffd8504`, tree
-`dde18b77f21fffd1aec52ec9963cb477419cd3c7`; the previous release was `v20-96585a55b-r721`.
-Since the r693/r694 releases the base is `96585a55b`; r691-r712 are amendments and deliveries on that tree, and
+**Current release: `release.json.release`** (`v20-2836c22f3-r725`) — base `2836c22f3` (the 2027-01-01 upstream
+snapshot, re-based by `upstream-rebase-261231`), canonical tip `2331f310a`, tree
+`4c27995eb666de006e3956bfe732075322ccb84c`; the previous release was `v20-96585a55b-r722` (r723/r724 were the
+re-base rungs, superseded before tagging).  The delivery moved from the 2026-12-27 snapshot `96585a55b` to
+`2836c22f3` (139 upstream commits across 8 hops); r691-r722 were amendments and deliveries on `96585a55b`, and
 each release's own record is the top of [`WORKLOG.md`](WORKLOG.md).
 
 **20 official blocks (`0000`-`0019`) + the temporary block `0300` = 21 default patches** against

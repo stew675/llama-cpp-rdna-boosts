@@ -35,12 +35,17 @@ census + dispatch census + candidate-list census, one verdict per line); it is a
 it is expected to read differently per line.  Only the AMD devices the maintainer runs are validated: gfx1201
 (RDNA4) primarily, plus gfx1151 (RDNA3_5) and gfx1100 (RDNA3_0).
 
-**The base is fixed by a re-base.**  The last re-base is the **2026-12-24 snapshot `9c6a37dab`** (released as
-`v20-9c6a37dab-r629`): the delivery moved from upstream `6a72ead81` to **`9c6a37dab`** (143 commits across 10
-hops, the 2026-12-24 snapshot tip), re-cut as the same 21 default patches (20 official `0000`-`0019` + temporary
-`0300`, 0 optional) with the tree oracle equal to the carry tree
-(`f7b4958ebb9bc15328dc0fa6a525715943ec60ee`) exactly, derived tip `6e4e396d6`, syntax 74 within ratchet 76,
-block closure 9 within ratchet 32, and `validate-set.sh` green.  The previous re-base was the **2026-12-06
+**The base is fixed by a re-base.**  The last re-base is the **2027-01-01 snapshot `2836c22f3`** (released as
+`v20-2836c22f3-r725`, campaign `archive/work/upstream-rebase-261231/`): the delivery moved from upstream
+`96585a55b` to **`2836c22f3`** (139 commits across 8 hops, the 2027-01-01 snapshot tip), re-cut as the same 21
+default patches (20 official `0000`-`0019` + temporary `0300`, 0 optional) with the tree oracle equal to the
+carry tree (`4c27995eb666de006e3956bfe732075322ccb84c`) exactly, derived tip `2331f310a`, syntax 73 within
+ratchet 76, block closure 22 within ratchet 32, and `validate-set.sh` green.  The previous re-base was the
+**2026-12-24 snapshot `9c6a37dab`** (released as `v20-9c6a37dab-r629`): the delivery moved from upstream
+`6a72ead81` to **`9c6a37dab`** (143 commits across 10 hops, the 2026-12-24 snapshot tip), re-cut as the same
+21 default patches (20 official `0000`-`0019` + temporary `0300`, 0 optional) with the tree oracle equal to the
+carry tree (`f7b4958ebb9bc15328dc0fa6a525715943ec60ee`) exactly, derived tip `6e4e396d6`, syntax 74 within
+ratchet 76, block closure 9 within ratchet 32, and `validate-set.sh` green.  The previous re-base was the **2026-12-06
 snapshot `8e821c729`** (released as `v18-8e821c729-r450`): the delivery moved from upstream `c59af87cb` to
 `8e821c729` (169 commits, the 2026-12-06 snapshot tip; the 2026-12-01 `v18-81a22ceb7-r400` re-base onto
 `81a22ceb7` is the previous one), re-cut as 19 default patches with the tree oracle equal to the carry tree

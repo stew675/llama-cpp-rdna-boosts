@@ -1,8 +1,12 @@
-> **ACTIVE (2027-01-01): upstream re-base campaign `upstream-rebase-261231`** — re-basing the `v20-96585a55b-r722`
-> delivery onto the 2027-01-01 upstream snapshot `2836c22f3` (139 commits, 87 shared files) by the ping-pong ladder;
-> HOP-1..HOP-5 carried (98/139), carry tree `2fa132693d7562f68d0d56d7c64ad1e341dc4470` on `4943bdb97`, each hop green on
-> the local ladder; tracked by GitHub issue #710; `TODO` #513 holds three Q2-deferred upstream capabilities.  Not a
-> delivery change yet (no re-cut, no release); see `upstream-rebase-261231/README.md` and `HANDOFF.md`.
+> **ARCHIVED (2027-01-01, r725): upstream re-base campaign `upstream-rebase-261231` released** -- the delivery
+> moved from `v20-96585a55b-r722` (base `96585a55b`) to the 2027-01-01 upstream snapshot `2836c22f3` (139 commits,
+> 87 shared files, 8 hops, 139/139 carried) as release `v20-2836c22f3-r725` (tree
+> `4c27995eb666de006e3956bfe732075322ccb84c`, derived tip `2331f310a`, 20 official + `0300` = 21 default, 0
+> optional); two re-base union defects (graph-arena `sched_owner`, `MUL_MAT_ID` AMD MMVF dispatch) were found by
+> the release ladder and fixed before tagging.  Tracked by issue #710 (closed); `TODO` #513 holds three
+> Q2-deferred upstream capabilities.  Campaign record archived at
+> [`archive/work/upstream-rebase-261231/`](../archive/work/upstream-rebase-261231/); release actions in
+> `WORKLOG.md` 270101.006-270101.009.
 
 > **ARCHIVED (2026-12-31, r722): PR #709 `low-memory-r720` landed in blocks `0014` + `0019`** --
 > contributor PR #709 (`@briansp2020` `register`) merged into `main` (`db64fab3`) and folded by last-touch with
