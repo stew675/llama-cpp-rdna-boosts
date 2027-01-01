@@ -1,3 +1,10 @@
+> **ARCHIVED (2027-01-01, r730): PR #715 `q4k-strips-r722` landed in blocks `0012` + `0014` + `0016` + `0018` + `0019`** --
+> contributor PR #715 (`@briansp2020` `register`; layout credit `@kazuho` MIT) merged into `main` (`c93ba3a5`) and
+> folded: opt-in `GGML_CUDA_Q4K_STRIPS=1` (default OFF, RDNA3_0 single GPU, K>=4096, >=16M weights) repacks
+> uniform-scale dense Q4_K matrices into 16-row strips (`sudot4` 1..8, INT8-WMMA 9..127, exact tile >=128),
+> inert on other arches; new in-memory `GGML_TYPE_Q4_K_STRIPS`; gate 99 `scripts/gate-q4k-strips.sh`; numeric
+> row `r730-q4k-strips` (`opt-in`); submission archived at `archive/work/pr-715-q4k-strips-r729/RESOLUTION.md`.
+
 > **ARCHIVED (2027-01-01, r729): PR #713 `fix-server-utf8-token-obs-r722` landed in blocks `0018` + `0019`** --
 > contributor PR #713 (`@zhq445078388` `register`) merged into `main` (`251b9442`) and folded by last-touch:
 > `0019` (`tools/server/server-context.cpp`, `tools/server/server-task.cpp`) keeps every raw per-token

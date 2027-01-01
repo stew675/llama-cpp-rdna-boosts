@@ -53,6 +53,38 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 270101.019 amendment (r730, contributor PR #715, register @briansp2020; layout credit @kazuho MIT): opt-in RDNA3_0 Q4_K 16-row strips (`GGML_CUDA_Q4K_STRIPS=1`, default OFF) (`0012` + `0014` + `0016` + `0018` + `0019`)
+
+**What it carries.**  A separate opt-in RDNA3_0 decode/writing-pass arm (does not replace or combine with Q4KW):
+the loader repacks large uniform-scale dense Q4_K matrices in place into 16-row strips in a new in-memory-only
+type `GGML_TYPE_Q4_K_STRIPS`; 1..8 tokens run `sudot4`, 9..127 tokens run `v_wmma_i32_16x16x16_iu8`, and >=128
+tokens run the exact INT8-Q4_K tile with a strip loader (same bits as Q4_K).
+
+* **block `0012`**: new `ggml/src/ggml-cuda/q4k-strips.cu` / `q4k-strips.cuh` (explicit owners; strip repack
+  verification/pack kernels, `sudot4` vector kernel, INT8-WMMA kernel, host `ggml_cuda_q4k_strips_convert` /
+  `supported` / `mul_mat_q4k_strips`); `ggml/include/ggml.h` adds the enum, `ggml-cpu/ops.cpp` rejects the type
+  in the clamp abort switch, and `norm.cu` lets the Q8_1 producer seam recognize a strips consumer.
+  `ggml.c`'s traits entry and `mmvq.cu`'s MMVQ exclusion + fused GLU Q8_1 mark are in block `0014`.
+* **block `0016`**: `mm.cu` dispatch (F32/F32 <=128 tokens -> q4k-strips; wider or BF16 I/O -> the MMB tiles)
+  and `mmb.cu` WTYPE 21 strip dequant tile + exact INT8-WMMA QT=3 loader.
+* **block `0018`**: `gguf.cpp` refuses a GGUF tensor carrying type id 144; `tests/CMakeLists.txt` +
+  `tests/test-q4k-strips.cpp` (explicit owner) add the op-level oracle target (run by gate 99; self-skips off
+  RDNA3_0, so not an offline ctest).
+* **block `0019`**: `llama-model.cpp` loader hook `llama_model_q4k_strips()` (`GGML_CUDA_Q4K_STRIPS=1`, default
+  OFF; single RDNA3_0 GPU, K >= 4096, >=16M weights, name regex, WARN with the repack count and a WARN if
+  `GGML_CUDA_Q4KW=1` is also set); `ggml-cuda.cu` proc address `ggml_backend_cuda_q4k_strips_convert`, MUL_MAT
+  support dispatch and host get/set/copy asserts; `ggml-cpu/ggml-cpu.cpp` rejects the type in compute ops so
+  it never lands on CPU.
+* **Scope / limits.**  One RDNA3_0 (gfx1100/gfx1101/gfx1102) GPU only; K >= 4096, >= 16M weights, uniform
+  8-scale/8-min super-blocks (Glimmer 30B UD-Q4_K_XL: 313/313 + drafter 26/26); other matrices keep Q4_K and
+  one WARN reports `N of M`.  Not bit-identical below 128 tokens (opt-in default OFF; numeric row
+  `r730-q4k-strips`), exact >=128.  Does not combine with `GGML_CUDA_Q4KW=1` (the repacked layout is not Q4_K).
+  Measured gfx1100 r729: `llama-bench` pp64 +9.9 %, pp512 +4.8 %, pp2048 +3.8 %, tg128 +0.1 %, KLD ub1024/256
+  exact 0.000000 / 100.000 %, ub8 0.000478 / 98.824 %; contributor r722 DFlash-2 writing pass -6..-12 % (their
+  table).  Inert on gfx1201/gfx1151 (0 repacked, same text).  Credit: layout kazuho's MIT
+  `citri-museglimmer15-rx7900xtx` (`third_party/citri-museglimmer15-rx7900xtx/`, `NOTICE`), kernels PR #715.
+  Gate 99 `scripts/gate-q4k-strips.sh`; docs `ENVIRONMENT.md`/`DIAGNOSTIC.md` §89 and `HIGH-SPEED.md`.
+
 ### 270101.017 amendment (r729, contributor PR #713, register @zhq445078388): llama-server UTF-8 and stop-word token observation alignment across stream/non-stream (`0018` + `0019`)
 
 **What it carries.**  A host-only correctness fix for the normal sampling `/completion` path (and the OpenAI
@@ -7491,6 +7523,8 @@ GDN launch produces (`ggml_cuda_gdn_ng_arm` / `_skip`) and accepts the merged qk
 
 ### `0012` — F5 · the model/loader/graph/context seams
 
+* **r730 (PR #715, @briansp2020):** the opt-in Q4_K 16-row strips layout (`GGML_CUDA_Q4K_STRIPS=1`, default OFF); see the 270101.019 amendment above.
+
 **r716 amendment (contributor PR #704).**  `ggml/src/ggml-cpu/ops.cpp` and `ggml/src/ggml-cuda/indexer-topk.cu` derive the `q_pos`/`q_col`/`blk_idx`/`blk_tail`/additive stream strides from real `nb[1..3]` (the multi-stream strip's non-contiguous views); `tests/test-backend-ops/fusion.cpp` adds three strided-view `INDEXER_TOPK` cases.  Details/evidence: 261231.022 amendment above, gate 96.
 
 **r702 amendment (`archive/work/rdna4-to-rdna3/` promotion).**  `ggml/src/ggml-cuda/indexer-score.cu` `ggml_cuda_match_idx_relu_sum` resolves the relu view root (`relu->view_src ? relu->view_src : relu`) and keeps the fusion RDNA3_5-only (the RDNA3_0 admission was reverted; default RDNA3_0 prefill takes the fused WMMA indexer instead).  `ggml/src/ggml-cuda/topk-moe.cu` admits `GGML_TYPE_BF16` routers (up to 512 experts, 1..4 columns) on RDNA3_0/RDNA3_5 in the `rdna3_verify` fold (`GGML_CUDA_ROUTER_TOPK_RDNA3_VERIFY=0`, `GGML_CUDA_ROUTER_TOPK=0`); `src/models/nemochonk.cpp` admits the q8 dense decode/verify indexer on RDNA3/RDNA3_5 via `nemochonk_dev_rdna_wmma` (`GGML_CUDA_LIGHTNING_INDEXER4_Q8=0` restores the filtered path).  Details/evidence: 261230.012 amendment above.
@@ -8050,6 +8084,8 @@ block both adds and removes the same four `add_alloc_dep` lines; `DIAGNOSTIC.md`
 
 ### `0014` — F6 · the streamed KV
 
+* **r730 (PR #715, @briansp2020):** the opt-in Q4_K 16-row strips layout (`GGML_CUDA_Q4K_STRIPS=1`, default OFF); see the 270101.019 amendment above.
+
 **r722 amendment (contributor PR #709).**  `ggml/src/ggml-cuda/common-context.cuh` adds `qsa3_nk_oom` / `qsa3_retry`, `n_captures`, `try_alloc()` / `release_idle()` on the pool interface, and `compute_thread`; `fattn-qsa.cu`, `fattn-qsa.cuh` and `fattn-qsa3.cu` add the QSA3 scratch-failure fallback to the VEC kernel with a retry latch (explained in the 261231.034 amendment above and `INVARIANTS.md` r722).  No new env/option/define.
 
 **r718 amendment (contributor PR #708).**  `ggml/src/ggml-cuda/common-context.cuh` adds `moe_stage_order_ev`, `moe_stage_order_seq` and `moe_stage_order_valid` to `ggml_backend_cuda_context` so the MoE staging order guard and its event belong to one context (block `0016` consumes them); no behaviour change outside the cross-context lifetime fix.  Details/evidence: 261231.026 amendment above.
@@ -8245,6 +8281,8 @@ since r436 the `devpool*` pair on a faked ceiling), `gate-host-pool.sh` (discret
 arithmetic and the kill switch's ordering, issue #435), @dolmario (the Windows/WDDM pool accounting, issue #439).
 
 ### `0016` — F6 · the server
+
+* **r730 (PR #715, @briansp2020):** the opt-in Q4_K 16-row strips layout (`GGML_CUDA_Q4K_STRIPS=1`, default OFF); see the 270101.019 amendment above.
 
 **r728 amendment (contributor PR #712, register @zhq445078388).**  `ggml/src/ggml-cuda/moe-expert-cache.cu` `cpu_pool_table_max_jobs_locked()` passes the per-device cooperative route flag (`moe_cpu_pool_device_coop_route`) into `moe_cpu_pool_max_jobs_for_shape`, so only `RDNA4_V1` tables get the 9984-float cap; every non-RDNA4 route keeps the legacy 8192-float limits.  Still opt-in, default OFF.  Details/evidence: 270101.015 amendment above, gate 87.
 
@@ -8570,6 +8608,8 @@ now says that a request whose recent text is 1/8 or more outside the subset draf
 that `LLAMA_MTP_VOCAB_FALLBACK=0` stands it down; the three generated docs are regenerated in this block.
 
 ### `0018` — F7 · the load-time model scan
+
+* **r730 (PR #715, @briansp2020):** the opt-in Q4_K 16-row strips layout (`GGML_CUDA_Q4K_STRIPS=1`, default OFF); see the 270101.019 amendment above.
 *+1767 / −24 · 28 files · new in r469 (contributor PR #419, @overdoingism; author), amended r472 (issue #468),
 amended r481 (issue #478), amended r534 (contributor PR #511, @ioctlLR: the CPU multimodal-projector file mapping)*
 
@@ -8722,6 +8762,8 @@ the retired block carried their `From:` line with the PR's three `Co-authored-by
 ([`../CONTRIBUTORS.md`](../CONTRIBUTORS.md), form `register` since r444).
 
 ### `0019` — F5/F6 · the two-lane prefill
+
+* **r730 (PR #715, @briansp2020):** the opt-in Q4_K 16-row strips layout (`GGML_CUDA_Q4K_STRIPS=1`, default OFF); see the 270101.019 amendment above.
 
 **r729 amendment (contributor PR #713, register @zhq445078388).**  `tools/server/server-context.cpp` (last-touch) and `tools/server/server-task.cpp` (explicit owner; the file had no prior block): keep every raw per-token observation with `O(1)`/`O(log N)` byte cursors, make the streaming flush UTF-8-safe across partial-stop/termination boundaries, search complete stop words on the valid UTF-8 prefix while an incomplete tail is pending, preserve `STOP_TYPE_WORD` against context/indent/EOG overwrites, flush pending tail observations on non-stop termination, and emit an OpenAI chat empty-content delta when a chunk carries logprobs without a text delta.  Observation/serialization only (no logit/content change, no new env/option/define); details and evidence: 270101.017 amendment above.
 

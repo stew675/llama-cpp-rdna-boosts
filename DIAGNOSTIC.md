@@ -3502,3 +3502,11 @@ matching arm through the allocator.  On POSIX a non-growable DEVICE/DEVICE_RO al
 the prompt batch starts with at most `K` tokens left) added in `v20-96585a55b-r720` (contributor PR #707, block
 `0019` by last-touch / feature layer `0016`) is catalogued in [`ENVIRONMENT.md`](ENVIRONMENT.md) §88.  Gate
 `scripts/gate-ckpt-short-tail.sh` (gate 97).  No kill-switch or diagnostic variable was added.
+
+
+## 89. (pointer) Q4_K 16-row strips opt-in (`GGML_CUDA_Q4K_STRIPS`, r730) — an opt-in end-user variable, not a diagnostic
+
+`GGML_CUDA_Q4K_STRIPS=1` (default unset/`0` = off; opt-in on one RDNA3_0 GPU) repacks large uniform-scale dense
+Q4_K matrices into 16-row strips and is catalogued in [`ENVIRONMENT.md`](ENVIRONMENT.md) §89.  Gate
+`scripts/gate-q4k-strips.sh` (gate 99).  No kill-switch or diagnostic variable was added (the switch itself is the
+opt-in; `GGML_CUDA_Q4KW=1` does not combine with it).

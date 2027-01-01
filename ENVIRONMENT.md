@@ -2102,3 +2102,29 @@ Q4_K_M 3 of 4 short prompts differ from stock and match `--ctx-checkpoints 0`); 
 read once per process.  Gate `scripts/gate-ckpt-short-tail.sh` (gate **97**) pins default == `=0`, the `=64`
 checkpoint skip and `--ctx-checkpoints 0` text identity, the over-threshold invariance, the timing win and a
 clean GPU journal.  Numeric register row `r720-ckpt-short-tail` (`opt-in`).
+
+
+## 89. Q4_K 16-row strips opt-in (`GGML_CUDA_Q4K_STRIPS`, blocks `0012` kernels + `0014`/`0016`/`0018`/`0019` seams, r730, contributor PR #715) — **opt-in, default OFF**
+
+With `GGML_CUDA_Q4K_STRIPS=1` (unset or `0` = off, the default) the loader repacks large dense Q4_K tensors
+matching the matmul-weight name regex (`blk.N.ffn_{gate,up,down}`, `attn_{q,k,v,gate,output}`, `output`, `fc`)
+once after loading, in place, into strips of 16 rows: a matrix qualifies only on **one RDNA3_0 (gfx1100/gfx1101/
+gfx1102) GPU**, with `K >= 4096`, at least 16M weights, and only when every super-block's 8 scales and 8 mins are
+equal (Fuse-Glimmer-1.5 30B UD-Q4_K_XL has 313 of 313 large matrices plus 26 of 26 in the DFlash-2 drafter; a
+matrix that does not qualify keeps its normal layout and one WARN line reports `N of M large Q4_K tensors
+repacked`).  The repacked type exists in memory only (`GGML_TYPE_Q4_K_STRIPS`; GGUF files carrying type id 144
+are refused and host reads/writes/copies abort).  Widths 1..8 use `sudot4`, 9..127 use
+`v_wmma_i32_16x16x16_iu8`, and >=128 use the exact INT8-Q4_K tile loader (same bits as Q4_K from 128 tokens up).
+**It does not combine with Q4KW**: a repacked matrix no longer has the `block_q4_K` layout Q4KW reads, so with
+both `GGML_CUDA_Q4K_STRIPS=1` and `GGML_CUDA_Q4KW=1` set Q4KW does nothing for those tensors and the loader emits a WARN naming the conflict.  Pick one switch.
+
+**Opt-in default OFF** under the numeric policy: below 128 tokens the arm is not bit-identical to stock (a
+different rounding family), while the >=128 path is exact.  On gfx1100 / r729 / Glimmer 30B UD-Q4_K_XL the measured
+`llama-bench` deltas are pp64 **+9.9 %**, pp512 **+4.8 %**, pp2048 **+3.8 %**, tg128 **+0.1 %**; the contributor's
+r722 DFlash-2 writing-pass table reads **-6..-12 %** time per pass (their number, not re-timed here); KLD vs stock
+at `--ub 1024`/`--ub 256` is exact **0.000000 / 100.000 %**, and at `--ub 8` (reaching 1..8-token path) reads
+**0.000478 ± / 98.824 %** (contributor r722: 0.000427 / 99.585 %).  Gate `scripts/gate-q4k-strips.sh` (gate 99)
+pins default == `=0` silent, RDNA3_0 repack non-vacuity, run-to-run text, op test 105/105, width probe PASS,
+ub1024 exact KLD, ub8 cost record, non-RDNA3_0 inertness and a clean GPU journal; numeric register row
+`r730-q4k-strips` (`opt-in`).  Credit: layout kazuho's MIT `citri-museglimmer15-rx7900xtx` (`third_party/`), kernels
+PR #715 `@briansp2020`.

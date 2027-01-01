@@ -100,6 +100,12 @@ only help a specific weight type or architecture, or are A/B/diagnostic arms rat
   `GGML_CUDA_Q4KW_GLU=0` / `GGML_CUDA_Q4KW_MULTI=0` are the A/B kills and `GGML_CUDA_Q4KW_CENSUS=1` is the
   census (the old `_CACHE` name is gone: the Path B arm has no weight/activation cache).  Credit: kernels
   adapted from ruuts' MIT `muse-glimmer-1.5-r9700` `q4kw-rdna4.cuh`.
+* `GGML_CUDA_Q4K_STRIPS=1` — opt-in RDNA3_0 (gfx1100/gfx1101/gfx1102, one GPU) 16-row strips repack of large
+  uniform-scale dense Q4_K weights: `sudot4` at 1..8 tokens, INT8 WMMA at 9..127, exact INT8 tile from 128.
+  Measured on Glimmer 1.5 30B UD-Q4_K_XL gfx1100 r729: pp64 +9.9 %, pp512 +4.8 %, pp2048 +3.8 %, tg128 +0.1 %;
+  KLD exact at ub1024/256 and 0.000478 / 98.824 % at ub8.  **It does not combine with Q4KW** (pick one); it is
+  default OFF because the <128-token path is not bit-identical to stock.  See `ENVIRONMENT.md` §89 and
+  `scripts/gate-q4k-strips.sh` (gate 99).
 * `GGML_CUDA_MMB_ROUTED=1` — the legacy BF16 routed path (RDNA4's opt-in row); not a measured win over the
   default on RDNA4, and RDNA3/RDNA3.5 already default to the exact routed path.
 * `LLAMA_HC_GATEMIX=2` — a numeric opt-in arm (BF16 hyper-connection gate mix on RDNA4), not a general speed

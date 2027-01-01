@@ -1,4 +1,4 @@
-From 332e973b9a7fcfec22fbff528ab85d54932fbb62 Mon Sep 17 00:00:00 2001
+From 1ea807fbe6985d5ff429f508dff8d667f81094f7 Mon Sep 17 00:00:00 2001
 From: overdoingism <overdoingism@users.noreply.github.com>
 Date: Mon, 7 Dec 2026 16:42:27 +0800
 Subject: [PATCH 18/20] rdna-boosts: block 0018: the model scan: data a loader
@@ -113,10 +113,14 @@ staging gate and offload_all so a small batch stays on the GPU.  Wired in llama-
 llama-mtmd-cli, llama-mtmd-debug and llama-tts; host weights count as system memory in
 mtmd_get_memory_usage.  Generated docs regenerated.
 
-
 r729 (contributor PR #713, register @zhq445078388): add tests/test-server-utf8-token-obs.cpp -- the
 Release-active offline contract for llama-server's UTF-8 / stop-word token observation state machine
 (211 checks plus seven --legacy* falsification modes) -- to the offline test suite.
+
+
+r730 (contributor PR #715, register @briansp2020): gguf.cpp refuses a GGUF tensor carrying the in-memory
+GGML_TYPE_Q4_K_STRIPS id; add tests/test-q4k-strips.cpp (the op-level oracle for the repacked layout, run by
+gate-q4k-strips.sh and self-skipping off RDNA3_0) to the tests build; test-gguf's random GGUF type selection now skips the in-memory-only type id 144.
 ---
  common/CMakeLists.txt                |    1 +
  common/arg.cpp                       |   55 +-
@@ -127,15 +131,17 @@ Release-active offline contract for llama-server's UTF-8 / stop-word token obser
  docs/multimodal.md                   |    2 +
  examples/diffusion/diffusion-cli.cpp |    6 +-
  ggml/include/gguf.h                  |   28 +
- ggml/src/gguf.cpp                    |  305 ++++-
+ ggml/src/gguf.cpp                    |  307 ++++-
  include/llama.h                      |    2 +
  src/llama-model-loader.h             |    1 +
  src/llama-quant.cpp                  |    2 +-
  src/llama.cpp                        |    6 +-
- tests/CMakeLists.txt                 |    7 +
+ tests/CMakeLists.txt                 |    9 +
+ tests/test-gguf.cpp                  |   13 +-
  tests/test-model-scan.cpp            |  573 +++++++++
  tests/test-moe-cpu-ids-init.cpp      |  528 ++++++++
  tests/test-moe-event-lifetime.cpp    | 1772 ++++++++++++++++++++++++++
+ tests/test-q4k-strips.cpp            |  114 ++
  tests/test-qsa-multistream-strip.cpp |  798 ++++++++++++
  tests/test-sched-step3-gather.cpp    |  414 ++++++
  tests/test-server-utf8-token-obs.cpp |  698 ++++++++++
@@ -153,10 +159,11 @@ Release-active offline contract for llama-server's UTF-8 / stop-word token obser
  tools/server/README.md               |   11 +-
  tools/server/server-context.cpp      |    1 +
  tools/tts/tts.cpp                    |    3 +-
- 35 files changed, 6162 insertions(+), 50 deletions(-)
+ 37 files changed, 6290 insertions(+), 53 deletions(-)
  create mode 100644 tests/test-model-scan.cpp
  create mode 100644 tests/test-moe-cpu-ids-init.cpp
  create mode 100644 tests/test-moe-event-lifetime.cpp
+ create mode 100644 tests/test-q4k-strips.cpp
  create mode 100644 tests/test-qsa-multistream-strip.cpp
  create mode 100644 tests/test-sched-step3-gather.cpp
  create mode 100644 tests/test-server-utf8-token-obs.cpp
@@ -1192,7 +1199,7 @@ index 7423d3fcc..7f252fd0d 100644
  }
  #endif
 diff --git a/ggml/src/gguf.cpp b/ggml/src/gguf.cpp
-index 84e145b0a..512c2607d 100644
+index 84e145b0a..db4bfce6f 100644
 --- a/ggml/src/gguf.cpp
 +++ b/ggml/src/gguf.cpp
 @@ -3,7 +3,9 @@
@@ -1480,6 +1487,15 @@ index 84e145b0a..512c2607d 100644
      struct gguf_context * ctx = new gguf_context;
  
      bool ok = true;
+@@ -722,7 +976,7 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
+             }
+ 
+             // check that tensor type is within defined range
+-            if (type < 0 || type >= GGML_TYPE_COUNT) {
++            if (type < 0 || type >= GGML_TYPE_COUNT || type == GGML_TYPE_Q4_K_STRIPS) {
+                 GGML_LOG_ERROR("%s: tensor '%s' has invalid ggml type %d. should be in [0, %d)\n",
+                     __func__, info.t.name, type, GGML_TYPE_COUNT);
+                 ok = false;
 @@ -773,6 +1027,8 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
      }
      GGML_ASSERT(int64_t(ctx->info.size()) == n_tensors);
@@ -1648,7 +1664,7 @@ index 6c1527cbf..0169f4df6 100644
          ml.lazy.size_bytes      = (size_t) params.lazy_size_mib * 1024 * 1024;
          ml.lazy.threshold_bytes = (size_t) params.lazy_threshold_mib * 1024 * 1024;
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index a9c6fd974..af9406c11 100644
+index a9c6fd974..3c0c9989c 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
 @@ -194,6 +194,8 @@ llama_build_and_test(test-kq-derived-multistream.cpp LABEL "main behavior")
@@ -1681,7 +1697,16 @@ index a9c6fd974..af9406c11 100644
  llama_build_and_test(
      test-peg-parser.cpp
      peg-parser/simple-tokenize.cpp
-@@ -525,6 +531,7 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
+@@ -450,6 +456,8 @@ llama_build(test-backend-ops/main.cpp
+ llama_test(test-backend-ops NAME test-backend-ops-groups ARGS --check-groups)
+ unset(LLAMA_TEST_NAME)
+ llama_build(test-backend-allreduce.cpp LINK ggml)
++# op-level oracle for the in-memory Q4_K strips weight type (run by gate-q4k-strips.sh; self-skips off RDNA3_0)
++llama_build(test-q4k-strips.cpp LINK ggml)
+ 
+ # MoE cache internal ops and compute buffer borrowing
+ llama_build_and_test(test-moe-cache-ops.cpp)
+@@ -525,6 +533,7 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
      llama_build_and_test(test-backend-tensor.cpp LINK ggml)
      llama_build_and_test(test-backend-meta-plan.cpp LINK ggml)
      llama_build_and_test(test-sched-nosplit.cpp LINK ggml)
@@ -1689,6 +1714,42 @@ index a9c6fd974..af9406c11 100644
  endif()
  
  llama_build(test-export-graph-ops.cpp)
+diff --git a/tests/test-gguf.cpp b/tests/test-gguf.cpp
+index e95c71947..ddcf81e9f 100644
+--- a/tests/test-gguf.cpp
++++ b/tests/test-gguf.cpp
+@@ -122,12 +122,21 @@ static bool expect_context_not_null(const enum handcrafted_file_type hft) {
+ 
+ typedef std::pair<enum ggml_type, std::array<int64_t, GGML_MAX_DIMS>> tensor_config_t;
+ 
++// GGML_TYPE_Q4_K_STRIPS exists in memory only and the GGUF loader refuses it (delivery r730).
++static enum ggml_type random_gguf_type(std::mt19937 & rng) {
++    enum ggml_type t = ggml_type(rng() % GGML_TYPE_COUNT);
++    while (t == GGML_TYPE_Q4_K_STRIPS) {
++        t = ggml_type(rng() % GGML_TYPE_COUNT);
++    }
++    return t;
++}
++
+ static std::vector<tensor_config_t> get_tensor_configs(std::mt19937 & rng) {
+     std::vector<tensor_config_t> tensor_configs;
+     tensor_configs.reserve(100);
+ 
+     for (int i = 0; i < 100; ++i) {
+-        const enum ggml_type type = ggml_type(rng() % GGML_TYPE_COUNT);
++        const enum ggml_type type = random_gguf_type(rng);
+         if (ggml_type_size(type) == 0) {
+             continue;
+         }
+@@ -1006,7 +1015,7 @@ static struct random_gguf_context_result get_random_gguf_context(ggml_backend_t
+ 
+     for (int i = 0; i < 256; ++i) {
+         const std::string name = "my_tensor_" + std::to_string(i);
+-        const enum ggml_type type = ggml_type(rng() % GGML_TYPE_COUNT);
++        const enum ggml_type type = random_gguf_type(rng);
+         const size_t type_size = ggml_type_size(type);
+ 
+         if (type_size == 0) {
 diff --git a/tests/test-model-scan.cpp b/tests/test-model-scan.cpp
 new file mode 100644
 index 000000000..994971109
@@ -4579,6 +4640,126 @@ index 000000000..315013c07
 +    test_legacy_bounce_ring_stale_query_fails(false);
 +    std::printf("ALL MOE EVENT LIFETIME TESTS PASSED\n");
 +    return 0;
++}
+diff --git a/tests/test-q4k-strips.cpp b/tests/test-q4k-strips.cpp
+new file mode 100644
+index 000000000..971b4044d
+--- /dev/null
++++ b/tests/test-q4k-strips.cpp
+@@ -0,0 +1,114 @@
++// Op-level check of GGML_TYPE_Q4_K_STRIPS: MUL_MAT on the GPU with the weights as Q4_K and after the repack, both against
++// the exact product (dequantized weights, F32, CPU backend).  test-backend-ops cannot create this type.
++#include "ggml.h"
++#include "ggml-alloc.h"
++#include "ggml-backend.h"
++#include "ggml-cpu.h"
++#include <cstdio>
++#include <cstdlib>
++
++#include <cstring>
++#include <random>
++#include <vector>
++
++struct q4k { ggml_fp16_t d, dmin; uint8_t scales[12], qs[128]; };
++static_assert(sizeof(q4k) == 144, "block_q4_K");
++
++static std::vector<float> run(ggml_backend_t be, ggml_tensor * w, const std::vector<float> & x, int64_t T) {
++    ggml_init_params ip = { ggml_tensor_overhead()*8 + ggml_graph_overhead(), nullptr, true };
++    ggml_context * ctx = ggml_init(ip);
++    ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, w->ne[0], T);
++    ggml_tensor * y = ggml_mul_mat(ctx, w, b);
++    ggml_cgraph * gf = ggml_new_graph(ctx);
++    ggml_build_forward_expand(gf, y);
++    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
++    ggml_backend_tensor_set(b, x.data(), 0, ggml_nbytes(b));
++    GGML_ASSERT(ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS);
++    std::vector<float> r(ggml_nelements(y));
++    ggml_backend_tensor_get(y, r.data(), 0, ggml_nbytes(y));
++    ggml_backend_buffer_free(buf);
++    ggml_free(ctx);
++    return r;
++}
++static double nmse(const std::vector<float> & a, const std::vector<float> & ref) {
++    double e = 0, s = 0;
++    for (size_t i = 0; i < a.size(); i++) { const double d = (double) a[i] - ref[i]; e += d*d; s += (double) ref[i]*ref[i]; }
++    return e/s;
++}
++int main(int argc, char ** argv) {
++    if (argc != 3) { printf("usage: %s K ROWS   (one shape per process)\n", argv[0]); return 1; }
++    ggml_backend_load_all();
++    ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
++    if (dev == nullptr) {
++        printf("SKIP: no GPU backend (Q4K strips is CUDA/HIP RDNA3_0 only)\n");
++        return 0;
++    }
++    ggml_backend_dev_props props = {};
++    ggml_backend_dev_get_props(dev, &props);
++    const char * desc = props.description != nullptr ? props.description : "";
++    if (strstr(desc, "gfx1100") == nullptr && strstr(desc, "gfx1101") == nullptr && strstr(desc, "gfx1102") == nullptr) {
++        printf("SKIP: Q4K strips is RDNA3_0 only (%s)\n", desc);
++        return 0;
++    }
++    ggml_backend_t cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
++    GGML_ASSERT(cpu);
++    auto * convert = (bool (*)(ggml_tensor *)) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_q4k_strips_convert");
++    if (convert == nullptr) {
++        printf("FAIL: no q4k strips convert proc address on %s\n", desc);
++        return 1;
++    }
++    std::mt19937 rng(1);
++    int fail = 0, n = 0;
++    {
++        const int64_t K = atoll(argv[1]), M = atoll(argv[2]);
++        std::vector<q4k> q(K/256*M);
++        for (auto & b : q) {
++            const int ls = 1 + rng()%63, lm = rng()%64;
++            for (int i = 0; i < 4; i++) {
++                b.scales[i] = ls | (ls >> 4) << 6; b.scales[4+i] = lm | (lm >> 4) << 6; b.scales[8+i] = (ls & 15) | (lm & 15) << 4;
++            }
++            for (auto & c : b.qs) c = rng();
++            b.d = ggml_fp32_to_fp16((1 + rng()%100)*1e-5f); b.dmin = ggml_fp32_to_fp16((1 + rng()%100)*1e-4f);
++        }
++        ggml_init_params ip = { ggml_tensor_overhead()*4, nullptr, true };
++        ggml_context * cg = ggml_init(ip), * cc = ggml_init(ip);
++        ggml_tensor * w = ggml_new_tensor_2d(cg, GGML_TYPE_Q4_K, K, M), * ws = ggml_new_tensor_2d(cg, GGML_TYPE_Q4_K, K, M), * f = ggml_new_tensor_2d(cc, GGML_TYPE_F32, K, M);
++        ggml_backend_buffer_t bg = ggml_backend_alloc_ctx_tensors_from_buft(cg, ggml_backend_dev_buffer_type(dev)), bc = ggml_backend_alloc_ctx_tensors(cc, cpu);
++        ggml_backend_buffer_set_usage(bg, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++        ggml_get_type_traits(GGML_TYPE_Q4_K)->to_float(q.data(), (float *) f->data, K*M);
++        // one block with two different scales: must be refused and left as it was
++        q4k odd = q.back(); odd.scales[0] ^= 1;
++        std::vector<q4k> q2 = q; q2.back() = odd;
++        ggml_backend_tensor_set(w, q2.data(), 0, ggml_nbytes(w));
++        const bool took = convert(w);
++        std::vector<q4k> back(took ? 0 : q.size());
++        if (!took) ggml_backend_tensor_get(w, back.data(), 0, ggml_nbytes(w));
++        const bool refused = !took && w->type == GGML_TYPE_Q4_K && memcmp(back.data(), q2.data(), ggml_nbytes(w)) == 0;
++        printf("%5lld x %5lld  non-uniform refused, data unchanged: %s\n", (long long) K, (long long) M, refused ? "OK" : "FAIL");
++        n++; fail += !refused;
++        if (took) return 1;
++        ggml_backend_tensor_set(w, q.data(), 0, ggml_nbytes(w));
++        ggml_backend_tensor_set(ws, q.data(), 0, ggml_nbytes(ws));
++        // repacked before the backend exists, as in the model loader
++        if (!convert(ws)) { printf("convert FAIL\n"); return 1; }
++        ggml_backend_t gpu = ggml_backend_dev_init(dev, nullptr);
++        const int64_t Ts[] = {1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 32, 33, 64, 100, 127, 128, 129, 256, 512};
++        std::vector<std::vector<float>> xs, rs, ys;
++        std::normal_distribution<float> nd(0.1f, 1.0f);
++        for (int64_t T : Ts) {
++            std::vector<float> x(K*T); for (auto & v : x) v = nd(rng);
++            rs.push_back(run(cpu, f, x, T)); ys.push_back(run(gpu, w, x, T)); xs.push_back(std::move(x));
++        }
++        for (size_t i = 0; i < xs.size(); i++) {
++            const auto y = run(gpu, ws, xs[i], Ts[i]);
++            const double e0 = nmse(ys[i], rs[i]), e1 = nmse(y, rs[i]);
++            const bool ok = e1 < 5e-4; // the MUL_MAT limit of test-backend-ops
++            printf("%5lld x %5lld  T %3lld  nmse vs exact: Q4_K %.2e  strips %.2e  %s%s\n", (long long) K, (long long) M, (long long) Ts[i], e0, e1,
++                ok ? "OK" : "FAIL", y == ys[i] ? "  (same bits)" : "");
++            n++; fail += !ok;
++        }
++        ggml_backend_buffer_free(bg); ggml_backend_buffer_free(bc); ggml_free(cg); ggml_free(cc);
++    }
++    printf("%d/%d passed\n", n - fail, n);
++    return fail != 0;
 +}
 diff --git a/tests/test-qsa-multistream-strip.cpp b/tests/test-qsa-multistream-strip.cpp
 new file mode 100644
