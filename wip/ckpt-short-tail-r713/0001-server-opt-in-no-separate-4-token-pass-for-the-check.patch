@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Thu, 31 Dec 2026 18:54:56 +0000
+Subject: [PATCH] server: opt-in: no separate 4-token pass for the checkpoint
+ when few prompt tokens are left (LLAMA_CKPT_SHORT_TAIL=64)
+
+---
+ tools/server/server-context.cpp | 13 ++++++++++++-
+ 1 file changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 185f023c45..9d7d26e90e 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -6172,7 +6172,18 @@ private:
+                         //  - 4 + n_ubatch
+                         //  - 4
+                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
+-                        if (do_checkpoint) {
++                        // LLAMA_CKPT_SHORT_TAIL=K (opt-in, e.g. 64; default 0 = off): no break when this batch started with at most K prompt
++                        // tokens left.  The break costs a forward pass of its own plus a state copy.  A restore near the end
++                        // of the prompt then uses the checkpoint from before this batch (at most K tokens earlier) and
++                        // recomputes those tokens in a pass it runs anyway; a fresh prompt that short gets no checkpoint.
++                        // Not after an mtmd chunk in this fill: that batch takes no checkpoint (has_mtmd), so the break is
++                        // its only one.  The prompt runs as one chunk instead of two, so the output equals that of
++                        // --ctx-checkpoints 0 for such prompts.
++                        static const int ckpt_short_tail = [] {
++                            const char * e = getenv("LLAMA_CKPT_SHORT_TAIL");
++                            return e != nullptr ? std::max(0, atoi(e)) : 0;
++                        }();
++                        if (do_checkpoint && (has_mtmd || (int32_t) slot.task->n_tokens() - n_prompt_start > ckpt_short_tail)) {
+                             static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
+ 
+                             bool should_break = false;
+-- 
+2.53.0
+
