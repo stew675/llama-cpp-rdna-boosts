@@ -1,4 +1,4 @@
-From 650f77969acf90cfea4909285f2aaf22c263becc Mon Sep 17 00:00:00 2001
+From b8eede65a8714711d09136e6b53df7d8d5a2df48 Mon Sep 17 00:00:00 2001
 From: stew675 <stew675@users.noreply.github.com>
 Date: Tue, 15 Dec 2026 09:03:03 -0600
 Subject: [PATCH 19/20] rdna-boosts: block 0019: two-lane prefill for a
@@ -101,24 +101,24 @@ kill-switch arms); no new env var, option or #define.
  ggml/src/ggml-rpc/ggml-rpc.cpp       |    3 +
  include/llama.h                      |   17 +
  src/llama-context.cpp                |   92 +-
- src/llama-context.h                  |   43 +
+ src/llama-context.h                  |   39 +
  src/llama-cparams.h                  |    3 +
  src/llama-ext.h                      |   23 +
  src/llama-model.cpp                  |  102 +-
  src/llama.cpp                        |    2 +
  tests/test-server-component.cpp      |    7 +
- tools/cli/README.md                  |   13 +-
- tools/completion/README.md           |    8 +-
- tools/server/README.md               |   13 +-
+ tools/cli/README.md                  |   14 +-
+ tools/completion/README.md           |    9 +-
+ tools/server/README.md               |   14 +-
  tools/server/server-context.cpp      |  120 +-
  tools/server/server-slot-sched.cpp   |    1 +
- 26 files changed, 3653 insertions(+), 395 deletions(-)
+ 26 files changed, 3652 insertions(+), 395 deletions(-)
 
 diff --git a/common/arg.cpp b/common/arg.cpp
-index 731ecdad2..f6cf70dc5 100644
+index eeed501be..d312ac577 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
-@@ -1939,6 +1939,38 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -1961,6 +1961,38 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              }
          }
      ).set_env("LLAMA_ARG_KV_REGION_POOL"));
@@ -157,7 +157,7 @@ index 731ecdad2..f6cf70dc5 100644
      add_opt(common_arg(
          {"--kv-offload-dir"}, "DIR",
          "keep the K/V of sparse attention layers in a file in DIR, mapped to host memory (errors on unsupported models; Linux and macOS only, default: off)",
-@@ -2664,6 +2696,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -2686,6 +2718,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
          }
      ).set_env("LLAMA_ARG_NO_HOST"));
      add_opt(common_arg(
@@ -173,10 +173,10 @@ index 731ecdad2..f6cf70dc5 100644
              if (common_arg_utils::is_falsey(value) || value == "off") {
                  params.wmma_verify = 0;
 diff --git a/common/common.cpp b/common/common.cpp
-index abcaf28ce..88a12aee9 100644
+index 539e9fbc8..06db9a11d 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
-@@ -2226,7 +2226,10 @@ common_init_result::common_init_result(common_params & params, bool model_only,
+@@ -2376,7 +2376,10 @@ common_init_result::common_init_result(common_params & params, bool model_only,
                      __func__, (double) mtp_subset.per_device / 1048576.0,
                      (double) mtp_subset.total / 1048576.0);
          }
@@ -188,7 +188,7 @@ index abcaf28ce..88a12aee9 100644
      }
  
      // wip/slab-transient-absorption (step 4): load the draft MODEL now, BEFORE the target context.  The
-@@ -2410,26 +2413,6 @@ static void common_batch_set_zero_state(common_batch & batch, const llama_model
+@@ -2560,26 +2563,6 @@ static void common_batch_set_zero_state(common_batch & batch, const llama_model
  }
  
  common_init_result_ptr common_init_from_params(common_params & params, bool model_only, bool preload_draft) {
@@ -215,7 +215,7 @@ index abcaf28ce..88a12aee9 100644
      // --spec-draft-n-max is capped at 15 (a clamp, not an error).  There are two independent
      // bounds, and they have different severities:
      //
-@@ -3003,6 +2986,9 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+@@ -3153,6 +3136,9 @@ struct llama_context_params common_context_params_to_llama(const common_params &
      cparams.swa_full          = params.swa_full;
      cparams.kv_unified        = params.kv_unified;
      cparams.drop_compute_buffers = params.drop_compute_buffers;
@@ -226,10 +226,10 @@ index abcaf28ce..88a12aee9 100644
      cparams.kv_region_pool       = params.kv_region_pool;
      cparams.kv_resident_cells    = params.kv_resident_cells;
 diff --git a/common/common.h b/common/common.h
-index 57aed1068..fd715b837 100644
+index 2af5782a9..d9f247ada 100644
 --- a/common/common.h
 +++ b/common/common.h
-@@ -741,6 +741,19 @@ struct common_params {
+@@ -743,6 +743,19 @@ struct common_params {
  
      // --two-lane-prefill / -tlp: run consecutive prefill ubatches on two backend schedulers with interleaved
      // splits.  OFF by default; an ineligible layout logs a WARN and stays single-lane.
@@ -3378,7 +3378,7 @@ index 776409459..f2bc7e245 100644
  size_t ggml_cuda_slab_arena_unit  (int device);
  // Base of the work region for a `need`-byte compute buffer, moving the boundary up (evicting the arena
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 04c90d0b7..4395a8490 100644
+index c1efe1512..4b8c217c0 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -3,6 +3,7 @@
@@ -3518,7 +3518,7 @@ index 04c90d0b7..4395a8490 100644
  static bool ggml_cuda_register_host_enabled() {
  #if defined(_WIN32) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
      const int def = 1;
-@@ -1260,6 +1357,13 @@ static size_t ggml_cuda_pool_wide_min_bytes() {
+@@ -1255,6 +1352,13 @@ static size_t ggml_cuda_pool_wide_min_bytes() {
      return v;
  }
  
@@ -3532,7 +3532,7 @@ index 04c90d0b7..4395a8490 100644
  struct ggml_cuda_pool_leg : public ggml_cuda_pool {
      static const int MAX_BUFFERS = 256;
      // wip/slab-transient-absorption (step 2b): concurrent wide-band blocks one pool can hold.  The band
-@@ -1272,6 +1376,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+@@ -1267,6 +1371,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
      struct ggml_cuda_buffer {
          void * ptr = nullptr;
          size_t size = 0;
@@ -3540,7 +3540,7 @@ index 04c90d0b7..4395a8490 100644
      };
  
      ggml_cuda_buffer buffer_pool[MAX_BUFFERS] = {};
-@@ -1301,6 +1406,9 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+@@ -1296,6 +1401,9 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
          const char * cap = getenv("GGML_CUDA_POOL_CACHE_MB");
          const long long mb = cap ? atoll(cap) : 0;
          cache_cap = mb > 0 ? (size_t) mb << 20 : 0;
@@ -3550,7 +3550,7 @@ index 04c90d0b7..4395a8490 100644
      }
  
      bool set_wide_routing(bool on) override {
-@@ -1325,6 +1433,11 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+@@ -1320,6 +1428,11 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
      }
  
      ~ggml_cuda_pool_leg() {
@@ -3562,7 +3562,7 @@ index 04c90d0b7..4395a8490 100644
          clear_pool();
          // A live wide-band block here is a pool allocation outliving its pool: nothing to free (the band
          // owns the bytes), but it must be visible -- the `POOL_WIDE_LEAK` tripwire at the wide drop is the
-@@ -1360,6 +1473,31 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+@@ -1355,6 +1468,31 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
          // later free down the cudaMalloc path.  A leftover at destruction is reported there.
      }
  
@@ -3594,7 +3594,7 @@ index 04c90d0b7..4395a8490 100644
      // captured CUDA graphs can still use freed buffers, so they must be captured again
      void invalidate_cuda_graphs() {
  #ifdef USE_CUDA_GRAPH
-@@ -1520,8 +1658,20 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+@@ -1515,8 +1653,20 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
              err = ggml_cuda_device_malloc(&ptr, look_ahead_size, device);
              if (err == cudaSuccess) {
                  GGML_LOG_DEBUG(GGML_CUDA_NAME " pool[%d]: retry succeeded\n", device);
@@ -3615,7 +3615,7 @@ index 04c90d0b7..4395a8490 100644
          CUDA_CHECK(err);
          *actual_size = look_ahead_size;
          pool_size += look_ahead_size;
-@@ -1577,6 +1727,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+@@ -1572,6 +1722,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
              if (b.ptr == nullptr) {
                  b.ptr = ptr;
                  b.size = size;
@@ -3623,7 +3623,7 @@ index 04c90d0b7..4395a8490 100644
                  cached_size += size;
                  return;
              }
-@@ -1707,6 +1858,15 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
+@@ -1702,6 +1853,15 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
          }
      }
  
@@ -3639,7 +3639,7 @@ index 04c90d0b7..4395a8490 100644
      explicit ggml_cuda_pool_vmm(int device) :
          device(device),
          physical_device(ggml_cuda_get_physical_device(device)),
-@@ -1760,13 +1920,27 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
+@@ -1755,13 +1915,27 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
              // (`MANIFESTS.md`, the optional-transient rule), so the scratch is taken from the slab's wide band
              // -- the region a prefill already claims -- while that band is armed; if there is no band either,
              // abort with the sizes (the bare driver string named none of them).
@@ -3668,7 +3668,7 @@ index 04c90d0b7..4395a8490 100644
                  size_t free_b = 0, total_b = 0;
                  CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
                  GGML_ABORT("HipVMM Failure: out of memory\n"
-@@ -1999,6 +2173,18 @@ struct ggml_cuda_pool_debug : public ggml_cuda_pool {
+@@ -1994,6 +2168,18 @@ struct ggml_cuda_pool_debug : public ggml_cuda_pool {
          return ptr;
      }
  
@@ -3687,7 +3687,7 @@ index 04c90d0b7..4395a8490 100644
      void free(void * ptr, size_t size) override {
          ggml_cuda_set_device(device);
          CUDA_CHECK(cudaFree(ptr));
-@@ -2166,9 +2352,38 @@ static bool ggml_cuda_graph_capture_active() {
+@@ -2161,9 +2347,38 @@ static bool ggml_cuda_graph_capture_active() {
      return ggml_cuda_lock_counter.load(std::memory_order_relaxed) > 0;
  }
  
@@ -3726,7 +3726,7 @@ index 04c90d0b7..4395a8490 100644
      ggml_cuda_mmb_fp8_log_census(device);
      ggml_cuda_mmb_release_all();
      std::unique_lock<std::mutex> lock(ggml_cuda_lock);
-@@ -2244,14 +2459,21 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+@@ -2239,14 +2454,21 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
      // Release the splice-gather ring before its streams go away: the events were recorded on them.
      for (auto & s : splice_pin_ring) {
          if (s.ev != nullptr) { (void) cudaEventSynchronize(s.ev); CUDA_CHECK(cudaEventDestroy(s.ev)); }
@@ -3749,7 +3749,7 @@ index 04c90d0b7..4395a8490 100644
              }
          }
      }
-@@ -2452,7 +2674,12 @@ struct ggml_backend_cuda_buffer_context {
+@@ -2447,7 +2669,12 @@ struct ggml_backend_cuda_buffer_context {
      ~ggml_backend_cuda_buffer_context() {
  #ifdef GGML_USE_HIP
          if (staged_host_buf != nullptr) {
@@ -3763,7 +3763,7 @@ index 04c90d0b7..4395a8490 100644
          }
          if (staged_stream != nullptr) {
              CUDA_CHECK(cudaStreamDestroy(staged_stream));
-@@ -2589,6 +2816,7 @@ struct ggml_cuda_async_input_origin {
+@@ -2584,6 +2811,7 @@ struct ggml_cuda_async_input_origin {
  
  struct ggml_cuda_async_input_dev {
      std::mutex  mtx;                 // serializes the ring bytes for this device
@@ -3771,7 +3771,7 @@ index 04c90d0b7..4395a8490 100644
      char *      ring     = nullptr;  // pinned host ring
      size_t      cap      = 0;
      size_t      head     = 0;
-@@ -2694,25 +2922,23 @@ static ggml_cuda_async_input_origin & ggml_cuda_async_input_origin_locked(ggml_c
+@@ -2689,25 +2917,23 @@ static ggml_cuda_async_input_origin & ggml_cuda_async_input_origin_locked(ggml_c
  // synchronous path for this copy.
  static bool ggml_cuda_async_input_arm_locked(ggml_cuda_async_input_dev & d, ggml_cuda_async_input_origin & o) {
      if (d.ring == nullptr) {
@@ -3809,7 +3809,7 @@ index 04c90d0b7..4395a8490 100644
          }
      }
      if (o.ev == nullptr && cudaEventCreateWithFlags(&o.ev, cudaEventDisableTiming) != cudaSuccess) {
-@@ -2998,14 +3224,24 @@ static constexpr size_t ggml_cuda_pin_chunk_bytes = 64ull << 20;
+@@ -2993,14 +3219,24 @@ static constexpr size_t ggml_cuda_pin_chunk_bytes = 64ull << 20;
  static char * ggml_cuda_pin_chunk(int device, std::unique_lock<std::mutex> & lock) {
      static std::mutex mutex[GGML_CUDA_MAX_DEVICES];
      static void *     buf[GGML_CUDA_MAX_DEVICES] = {};
@@ -3836,7 +3836,7 @@ index 04c90d0b7..4395a8490 100644
          }
      }
      return (char *) buf[device];
-@@ -3029,7 +3265,15 @@ static size_t ggml_cuda_bounce_min() {
+@@ -3024,7 +3260,15 @@ static size_t ggml_cuda_bounce_min() {
  }
  
  #if defined(GGML_USE_HIP) || defined(GGML_USE_CUDA)
@@ -3853,7 +3853,7 @@ index 04c90d0b7..4395a8490 100644
      cudaPointerAttributes attr;
      if (cudaPointerGetAttributes(&attr, ptr) != cudaSuccess) {
          (void) cudaGetLastError();   // an unregistered host pointer is an error on some runtimes
-@@ -3037,6 +3281,27 @@ static bool ggml_cuda_host_ptr_pageable(const void * ptr) {
+@@ -3032,6 +3276,27 @@ static bool ggml_cuda_host_ptr_pageable(const void * ptr) {
      }
      return attr.type != cudaMemoryTypeHost && attr.type != cudaMemoryTypeDevice && attr.type != cudaMemoryTypeManaged;
  }
@@ -3881,7 +3881,7 @@ index 04c90d0b7..4395a8490 100644
  #if defined(_WIN32) && defined(GGML_USE_HIP)
  // On Windows WDDM/HIP, a VMM region (`--kv-window`) only grants OWNER access, and `hipMemcpyAsync` between a
  // device's VMM VA and a `hipHostMalloc` buffer allocated on a DIFFERENT device aborts with `unspecified launch
-@@ -3053,7 +3318,10 @@ static bool ggml_cuda_win32_host_ptr_foreign(int device, const void * ptr) {
+@@ -3048,7 +3313,10 @@ static bool ggml_cuda_win32_host_ptr_foreign(int device, const void * ptr) {
  #else
  // vendors/musa.h has no cudaPointerGetAttributes/cudaMemoryType* aliases; keep the MUSA transport direct rather
  // than add untested defines (the bounce is a ROCm win).  The threshold also makes the call sites short-circuit.
@@ -3893,7 +3893,7 @@ index 04c90d0b7..4395a8490 100644
  #endif
  
  static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
-@@ -3084,7 +3352,7 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
+@@ -3079,7 +3347,7 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
  #if defined(_WIN32) && defined(GGML_USE_HIP)
          (ctx->vmm_region != nullptr && ggml_cuda_win32_host_ptr_foreign(ctx->device, data)) ||
  #endif
@@ -3902,7 +3902,7 @@ index 04c90d0b7..4395a8490 100644
      if (need_bounce && (pin = ggml_cuda_pin_chunk(ctx->device, lock)) != nullptr) {
          for (size_t done = 0; done < size; done += ggml_cuda_pin_chunk_bytes) {
              const size_t n = std::min(ggml_cuda_pin_chunk_bytes, size - done);
-@@ -3121,7 +3389,7 @@ static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, co
+@@ -3116,7 +3384,7 @@ static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, co
  #if defined(_WIN32) && defined(GGML_USE_HIP)
          (ctx->vmm_region != nullptr && ggml_cuda_win32_host_ptr_foreign(ctx->device, data)) ||
  #endif
@@ -3911,7 +3911,7 @@ index 04c90d0b7..4395a8490 100644
      if (need_bounce && (pin = ggml_cuda_pin_chunk(ctx->device, lock)) != nullptr) {
          for (size_t done = 0; done < size; done += ggml_cuda_pin_chunk_bytes) {
              const size_t n = std::min(ggml_cuda_pin_chunk_bytes, size - done);
-@@ -3151,21 +3419,31 @@ static const bool ggml_cuda_stage_pin_on = [] {
+@@ -3146,21 +3414,31 @@ static const bool ggml_cuda_stage_pin_on = [] {
  static char * ggml_cuda_stage_pin(int device, size_t need, std::unique_lock<std::mutex> & lock) {
      static std::mutex mutex[GGML_CUDA_MAX_DEVICES];
      static void *     buf[GGML_CUDA_MAX_DEVICES] = {};
@@ -3947,7 +3947,7 @@ index 04c90d0b7..4395a8490 100644
      cap[device] = need;
      return (char *) buf[device];
  }
-@@ -3198,8 +3476,18 @@ static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
+@@ -3193,8 +3471,18 @@ static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
              pin = ggml_cuda_stage_pin(ctx->device, need, lock);
          }
          const bool one_shot = pin == nullptr;
@@ -3967,7 +3967,7 @@ index 04c90d0b7..4395a8490 100644
          }
          if (stride_tensor == size) {
              for (size_t e = 0; e < n_copies; ++e) {
-@@ -3213,7 +3501,7 @@ static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
+@@ -3208,7 +3496,7 @@ static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
          }
          CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
          if (one_shot) {
@@ -3976,7 +3976,7 @@ index 04c90d0b7..4395a8490 100644
          }
          return;
      }
-@@ -3986,25 +4274,30 @@ static float ggml_cuda_kv_region_spill_read_gbps(int device) {
+@@ -3981,25 +4269,30 @@ static float ggml_cuda_kv_region_spill_read_gbps(int device) {
      sz = std::max(sz, (size_t) (128u << 20));
      sz = std::min(sz, (size_t) (256u << 20));
  
@@ -4016,7 +4016,7 @@ index 04c90d0b7..4395a8490 100644
          return 0.0f;
      }
      const int64_t t0 = ggml_time_us();
-@@ -4015,7 +4308,7 @@ static float ggml_cuda_kv_region_spill_read_gbps(int device) {
+@@ -4010,7 +4303,7 @@ static float ggml_cuda_kv_region_spill_read_gbps(int device) {
      }
      const double dt = (double) (ggml_time_us() - t0) * 1e-6;
      (void) cudaFree(sink);
@@ -4025,7 +4025,7 @@ index 04c90d0b7..4395a8490 100644
      if (ok && dt > 0.0) {
          bw[device] = (float) ((double) sz / dt / 1e9);   // GB/s, 1e9 bytes
          GGML_LOG_INFO("%s: device %d: in-place host read (a spilled KV cell) measures %.2f GB/s over %.1f MiB\n",
-@@ -4272,7 +4565,8 @@ static bool ggml_cuda_kv_spill_skip(int tensor_index);
+@@ -4267,7 +4560,8 @@ static bool ggml_cuda_kv_spill_skip(int tensor_index);
  // LLAMA_KV_STAGE_VERIFY (the byte-compare oracle), LLAMA_KV_STAGE_MIRROR_FAULT (refuse every fill).
  
  struct ggml_cuda_kv_stage_seg {
@@ -4035,7 +4035,7 @@ index 04c90d0b7..4395a8490 100644
      char * base_dev = nullptr;   // the device alias (UVA: the host pointer is the device address)
      size_t bytes    = 0;         // pinned
      size_t stride   = 0;         // bytes per stream (`bytes / ne2`)
-@@ -4327,27 +4621,24 @@ static bool ggml_cuda_kv_stage_hostalloc() {
+@@ -4322,27 +4616,24 @@ static bool ggml_cuda_kv_stage_hostalloc() {
      return on;
  }
  
@@ -4079,7 +4079,7 @@ index 04c90d0b7..4395a8490 100644
  }
  
  // Grow one segment to `need` bytes per stream (kept: the bytes already valid).  A growth REPLACES the
-@@ -4373,75 +4664,26 @@ static bool ggml_cuda_kv_stage_seg_grow(ggml_cuda_kv_stage_seg & s, const size_t
+@@ -4368,75 +4659,26 @@ static bool ggml_cuda_kv_stage_seg_grow(ggml_cuda_kv_stage_seg & s, const size_t
      }
      ggml_cuda_set_device(device);
  
@@ -4172,7 +4172,7 @@ index 04c90d0b7..4395a8490 100644
      // Keep what is already valid, per stream, at the NEW stride.
      if (s.base != nullptr) {
          for (size_t st = 0; st < n; ++st) {
-@@ -4452,8 +4694,9 @@ static bool ggml_cuda_kv_stage_seg_grow(ggml_cuda_kv_stage_seg & s, const size_t
+@@ -4447,8 +4689,9 @@ static bool ggml_cuda_kv_stage_seg_grow(ggml_cuda_kv_stage_seg & s, const size_t
          *pinned -= s.bytes;
          ggml_cuda_kv_stage_seg_release(s);
      }
@@ -4183,7 +4183,7 @@ index 04c90d0b7..4395a8490 100644
      s.bytes    = total;
      s.stride   = want;
      *pinned   += total;
-@@ -5938,29 +6181,73 @@ static int ggml_backend_cuda_kv_region_grow_cells(ggml_backend_buffer_t buffer,
+@@ -5933,29 +6176,73 @@ static int ggml_backend_cuda_kv_region_grow_cells(ggml_backend_buffer_t buffer,
          if (stage_on && !batch_writes_spill && ctx->kv_stage != nullptr && ctx->kv_stage->dirty) {
              stage_refresh_ok = ggml_cuda_kv_stage_mirror_refresh(ctx);
          }
@@ -4263,7 +4263,7 @@ index 04c90d0b7..4395a8490 100644
              for (int64_t st = 0; st < t.ne2; ++st) {
                  const size_t off = t.off + (size_t) st * t.nb2;
                  // never ask the driver for a byte past the reservation: a straddling request is refused, and
-@@ -5982,28 +6269,7 @@ static int ggml_backend_cuda_kv_region_grow_cells(ggml_backend_buffer_t buffer,
+@@ -5977,28 +6264,7 @@ static int ggml_backend_cuda_kv_region_grow_cells(ggml_backend_buffer_t buffer,
                      ggml_backend_cuda_kv_region_log("growth", ctx, ctx->vmm_region, off, used_up, why);
                      return -1;
                  }
@@ -4293,7 +4293,7 @@ index 04c90d0b7..4395a8490 100644
                  const size_t from = std::max(t.dev_bytes, lead_t);
                  if (used_up > from &&
                          !ggml_cuda_vmm_region_ensure_span(ctx->vmm_region, off + from, used_up - from, /*host=*/ false)) {
-@@ -6473,9 +6739,12 @@ static void ggml_cuda_rows_to_host(int device, const char * name, const char * s
+@@ -6468,9 +6734,12 @@ static void ggml_cuda_rows_to_host(int device, const char * name, const char * s
      };
  
      if (stride_tensor == size && stride_data == size) {   // a tight block is ONE 1-D copy
@@ -4309,7 +4309,7 @@ index 04c90d0b7..4395a8490 100644
          }
          ggml_cuda_d2h_census(name, "tight", device, size, n_copies, stride_tensor, stride_data, sync);
          return;
-@@ -6513,6 +6782,13 @@ static void ggml_cuda_rows_to_host(int device, const char * name, const char * s
+@@ -6508,6 +6777,13 @@ static void ggml_cuda_rows_to_host(int device, const char * name, const char * s
          win32_pin = ggml_cuda_pin_chunk(device, win32_pin_lock);
      }
  #endif
@@ -4323,7 +4323,7 @@ index 04c90d0b7..4395a8490 100644
      for (size_t e = 0; e < n_copies; ++e) {
  #if defined(_WIN32) && defined(GGML_USE_HIP)
          if (win32_pin != nullptr) {
-@@ -6521,7 +6797,11 @@ static void ggml_cuda_rows_to_host(int device, const char * name, const char * s
+@@ -6516,7 +6792,11 @@ static void ggml_cuda_rows_to_host(int device, const char * name, const char * s
              memcpy((char *) data + e * stride_data, win32_pin, size);
          } else
  #endif
@@ -4336,7 +4336,7 @@ index 04c90d0b7..4395a8490 100644
              check(cudaMemcpyAsync((char *) data + e * stride_data, src + e * stride_tensor, size, cudaMemcpyDeviceToHost, stream));
          }
      }
-@@ -6601,7 +6881,7 @@ static void ggml_backend_cuda_kv_region_rows_from_host(ggml_backend_cuda_buffer_
+@@ -6596,7 +6876,7 @@ static void ggml_backend_cuda_kv_region_rows_from_host(ggml_backend_cuda_buffer_
              return;
          }
      }
@@ -4345,7 +4345,7 @@ index 04c90d0b7..4395a8490 100644
          for (size_t e = 0; e < n_copies; ++e) {
              ggml_backend_cuda_buffer_set_tensor(buffer, tensor, (const char *) data + e * stride_data,
                      offset + e * stride_tensor, size);
-@@ -7029,6 +7309,9 @@ struct ggml_backend_cuda_comm_context {
+@@ -7024,6 +7304,9 @@ struct ggml_backend_cuda_comm_context {
      std::vector<cudaEvent_t>    ce_ev_done;
      std::vector<cudaEvent_t>    ce_ev_recv;
      std::vector<cudaEvent_t>    ce_ev_out;
@@ -4355,7 +4355,7 @@ index 04c90d0b7..4395a8490 100644
      std::vector<std::pair<int, void *>> ce_old;   // buffers retired on growth, freed at teardown
      size_t                      ce_bytes = 0;
      // Issue #136 (item C): set when a scratch grow failed (OOM) or exceeded the optional budget
-@@ -7122,6 +7405,8 @@ struct ggml_backend_cuda_comm_context {
+@@ -7117,6 +7400,8 @@ struct ggml_backend_cuda_comm_context {
              if (ce_ev_done[i] != nullptr) (void) cudaEventDestroy(ce_ev_done[i]);
              if (ce_ev_recv[i] != nullptr) (void) cudaEventDestroy(ce_ev_recv[i]);
              if (ce_ev_out[i]  != nullptr) (void) cudaEventDestroy(ce_ev_out[i]);
@@ -4364,7 +4364,7 @@ index 04c90d0b7..4395a8490 100644
              if (ce_buf[i] != nullptr) (void) cudaFree(ce_buf[i]);
              if (ce_tmp[i] != nullptr) (void) cudaFree(ce_tmp[i]);
              if (ce_tmp2[i] != nullptr) (void) cudaFree(ce_tmp2[i]);
-@@ -9451,6 +9736,19 @@ static bool ggml_backend_cuda_comm_reduce_scatter_tensor(void * comm_ctx_v, stru
+@@ -9446,6 +9731,19 @@ static bool ggml_backend_cuda_comm_reduce_scatter_tensor(void * comm_ctx_v, stru
  // src[i]: rank i's slice (contiguous).  dst[i]: rank i's whole tensor (contiguous); rank r's slice lands at element
  // off[r].  Anything larger than the scratch is streamed through the receive region in rounds, so a gather never
  // grows the three copy-engine buffers.  false = not served; the caller then gathers with synchronous per-pair copies.
@@ -4384,7 +4384,7 @@ index 04c90d0b7..4395a8490 100644
  static bool ggml_backend_cuda_comm_all_gather_tensor(void * comm_ctx_v, struct ggml_tensor ** src,
                                                       struct ggml_tensor ** dst, const int64_t * off) {
      if (comm_ctx_v == nullptr) {
-@@ -9492,13 +9790,63 @@ static bool ggml_backend_cuda_comm_all_gather_tensor(void * comm_ctx_v, struct g
+@@ -9487,13 +9785,63 @@ static bool ggml_backend_cuda_comm_all_gather_tensor(void * comm_ctx_v, struct g
      {
          // never grow a scratch that already exists -- growth retires the old buffers until teardown (~72 MiB per
          // GPU at -ub 4096).  Chunk through what is there; only an empty scratch is created (up to 24 MiB).
@@ -4450,7 +4450,7 @@ index 04c90d0b7..4395a8490 100644
  
      void *       srcs[GGML_CUDA_MAX_DEVICES] = {};
      void *       dsts[GGML_CUDA_MAX_DEVICES] = {};
-@@ -9537,6 +9885,8 @@ static bool ggml_backend_cuda_comm_init_ce(ggml_backend_cuda_comm_context * ret)
+@@ -9532,6 +9880,8 @@ static bool ggml_backend_cuda_comm_init_ce(ggml_backend_cuda_comm_context * ret)
      ret->ce_ev_done.assign(nb, nullptr);
      ret->ce_ev_recv.assign(nb, nullptr);
      ret->ce_ev_out.assign(nb, nullptr);
@@ -4459,7 +4459,7 @@ index 04c90d0b7..4395a8490 100644
      for (size_t i = 0; i < nb; ++i) {
          ggml_cuda_set_device(ret->dev_ids[i]);
          // Peer access is OPT-IN (`GGML_CUDA_AR_CE_PEER=1`) since r165, and OFF is the measured default.
-@@ -9578,7 +9928,9 @@ static bool ggml_backend_cuda_comm_init_ce(ggml_backend_cuda_comm_context * ret)
+@@ -9573,7 +9923,9 @@ static bool ggml_backend_cuda_comm_init_ce(ggml_backend_cuda_comm_context * ret)
          if (cudaEventCreateWithFlags(&ret->ce_ev_send[i], cudaEventDisableTiming) != cudaSuccess ||
              cudaEventCreateWithFlags(&ret->ce_ev_done[i], cudaEventDisableTiming) != cudaSuccess ||
              cudaEventCreateWithFlags(&ret->ce_ev_recv[i], cudaEventDisableTiming) != cudaSuccess ||
@@ -4470,7 +4470,7 @@ index 04c90d0b7..4395a8490 100644
              return false;
          }
      }
-@@ -10401,7 +10753,12 @@ static bool ggml_backend_buft_is_cuda_host(ggml_backend_buffer_type_t buft) {
+@@ -10396,7 +10748,12 @@ static bool ggml_backend_buft_is_cuda_host(ggml_backend_buffer_type_t buft) {
  
  static void ggml_backend_cuda_host_buffer_free_buffer(ggml_backend_buffer_t buffer) {
      ggml_cuda_mmb_fp8_invalidate_buffer(buffer, -1, buffer->context, buffer->size);
@@ -4484,7 +4484,7 @@ index 04c90d0b7..4395a8490 100644
  }
  
  static ggml_backend_buffer_t ggml_backend_cuda_host_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
-@@ -10528,6 +10885,7 @@ ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type() {
+@@ -10523,6 +10880,7 @@ ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type() {
  // Windows keeps the one-shot pinned allocation: `mmap`/`cudaHostRegister` over a reserved range is a
  // POSIX-only shape here, and the Windows arm is not exercised by this campaign's gates.
  struct ggml_backend_cuda_kv_pool_mirror_ctx {
@@ -4492,7 +4492,7 @@ index 04c90d0b7..4395a8490 100644
      void * base  = nullptr;   // the contiguous reservation (page aligned)
      size_t size  = 0;         // the reserved extent (a whole number of units, >= the buffer size)
      size_t unit  = 0;         // grow granularity
-@@ -10572,26 +10930,11 @@ static void ggml_backend_cuda_kv_pool_mirror_buffer_free_buffer(ggml_backend_buf
+@@ -10567,26 +10925,11 @@ static void ggml_backend_cuda_kv_pool_mirror_buffer_free_buffer(ggml_backend_buf
      if (ctx == nullptr) {
          return;
      }
@@ -4523,7 +4523,7 @@ index 04c90d0b7..4395a8490 100644
      delete ctx;
  }
  
-@@ -10650,19 +10993,9 @@ static bool ggml_backend_cuda_kv_pool_mirror_ensure(
+@@ -10645,19 +10988,9 @@ static bool ggml_backend_cuda_kv_pool_mirror_ensure(
          if (!ggml_cuda_kv_spill_allow(len)) {
              return false;
          }
@@ -4546,7 +4546,7 @@ index 04c90d0b7..4395a8490 100644
              return false;
          }
          ctx->mapped[i] = 1;
-@@ -10790,30 +11123,41 @@ static const ggml_backend_buffer_i ggml_backend_cuda_kv_pool_mirror_buffer_i = {
+@@ -10785,30 +11118,41 @@ static const ggml_backend_buffer_i ggml_backend_cuda_kv_pool_mirror_buffer_i = {
  static ggml_backend_buffer_t ggml_backend_cuda_kv_pool_mirror_buffer_type_alloc_buffer(
          ggml_backend_buffer_type_t buft, size_t size) {
      auto * ctx = new ggml_backend_cuda_kv_pool_mirror_ctx();
@@ -4604,7 +4604,7 @@ index 04c90d0b7..4395a8490 100644
      ggml_backend_buffer_t buffer = ggml_backend_buffer_init(
              buft, ggml_backend_cuda_kv_pool_mirror_buffer_i, ctx, size);
      return buffer;
-@@ -11633,8 +11977,9 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
+@@ -11628,8 +11972,9 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
      // Snapshot through the pinned upload ring instead: a ring slot is not reused until the ring wraps, and
      // the wrap is guarded by a device sync.  Unconditional -- this is a correctness fix, not an async-path
      // optimisation.
@@ -4616,7 +4616,7 @@ index 04c90d0b7..4395a8490 100644
          if (ggml_cuda_async_input_set(cuda_ctx->device, (char *) tensor->data + offset, data, size)) {
              return;
          }
-@@ -11658,8 +12003,63 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
+@@ -11653,8 +11998,63 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
                            "(%zu bytes); this is slow and may tear -- please report\n", __func__, size);
          }
      }
@@ -4680,7 +4680,7 @@ index 04c90d0b7..4395a8490 100644
  }
  
  static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
-@@ -11698,6 +12098,13 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
+@@ -11693,6 +12093,13 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
      // slab pointer while another device is current access-violates (0xC0000005) inside amdhip64_7.dll.
      ggml_cuda_set_device(cuda_ctx->device);
  
@@ -4694,7 +4694,7 @@ index 04c90d0b7..4395a8490 100644
      CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
  }
  
-@@ -11807,8 +12214,18 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
+@@ -11802,8 +12209,18 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
              ggml_cuda_win32_flush_active_comm(/*alloc=*/0);
  #endif
              if (s.ev != nullptr) { (void) hipEventSynchronize(s.ev); (void) hipEventDestroy(s.ev); s.ev = nullptr; }
@@ -4715,7 +4715,7 @@ index 04c90d0b7..4395a8490 100644
              CUDA_CHECK(hipEventCreateWithFlags(&s.ev, hipEventDisableTiming));
              s.sz = need;
          } else if (s.ev != nullptr) {
-@@ -11910,6 +12327,7 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const
+@@ -11905,6 +12322,7 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const
  // causal chain (all `d2h`, `done`, and stream waits on both streams) before any handle is re-recorded.
  struct ggml_cuda_peer_stage {
      static constexpr int k_ev_ring = 16;
@@ -4723,7 +4723,7 @@ index 04c90d0b7..4395a8490 100644
      void *      buf                   = nullptr;
      size_t      size                  = 0;
      cudaEvent_t d2h[k_ev_ring]        = {};   // D2H completed, recorded on the source stream
-@@ -11990,23 +12408,26 @@ static void ggml_cuda_peer_copy_staged(
+@@ -11985,23 +12403,26 @@ static void ggml_cuda_peer_copy_staged(
      const size_t want_bytes = nbytes < k_max_stage ? nbytes : k_max_stage;
  
      if (st.buf == nullptr || st.size < want_bytes) {
@@ -4760,7 +4760,7 @@ index 04c90d0b7..4395a8490 100644
          st.size = want_bytes;
      }
      if (st.d2h[0] == nullptr) {
-@@ -12756,20 +13177,48 @@ static std::vector<ggml_cuda_graph_cluster> ggml_cuda_graph_get_clusters(cudaGra
+@@ -12754,20 +13175,48 @@ static std::vector<ggml_cuda_graph_cluster> ggml_cuda_graph_get_clusters(cudaGra
  }
  #endif // USE_CUDA_GRAPH_CLUSTER_CHECK
  
@@ -4814,7 +4814,7 @@ index 04c90d0b7..4395a8490 100644
  #endif // USE_CUDA_GRAPH_CLUSTER_CHECK
  
  #ifdef GGML_USE_HIP
-@@ -12789,7 +13238,7 @@ static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instanc
+@@ -12787,7 +13236,7 @@ static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instanc
              CUDA_CHECK(cudaGraphExecDestroy(instance.handle));
              instance.handle = nullptr;
          }
@@ -4823,7 +4823,7 @@ index 04c90d0b7..4395a8490 100644
          return;
      }
  #endif // GGML_USE_HIP
-@@ -12813,7 +13262,7 @@ static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instanc
+@@ -12811,7 +13260,7 @@ static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instanc
          (void)cudaGetLastError();
          CUDA_CHECK(cudaGraphExecDestroy(instance));
          instance.handle = nullptr;
@@ -4832,7 +4832,7 @@ index 04c90d0b7..4395a8490 100644
      } else {
          GGML_ASSERT(stat == cudaSuccess);
      }
-@@ -12838,11 +13287,11 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
+@@ -12836,11 +13285,11 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
      CUDA_CHECK(cudaStreamEndCapture(cuda_ctx->stream(), &cuda_graph));
  
      if (idx < graph->instances.size()) {
@@ -4846,7 +4846,7 @@ index 04c90d0b7..4395a8490 100644
  #ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
          graph->instances[idx].clusters = ggml_cuda_graph_get_clusters(cuda_graph, cuda_ctx->device);
  #endif // USE_CUDA_GRAPH_CLUSTER_CHECK
-@@ -13387,6 +13836,10 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+@@ -13385,6 +13834,10 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
      const cuda_gc_timer cuda_gc_timer_inst(cgraph);
      int64_t t_gc = g_cgc_on ? ggml_time_us() : 0;
      ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
@@ -4857,7 +4857,7 @@ index 04c90d0b7..4395a8490 100644
  
      ggml_cuda_set_device(cuda_ctx->device);
      ggml_cuda_async_input_wait(cuda_ctx->device, cuda_ctx->stream());
-@@ -13595,6 +14048,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+@@ -13593,6 +14046,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
          }
  
          graph->mem_gen = ggml_cuda_graph_mem_gen(cuda_ctx->device);
@@ -4865,7 +4865,7 @@ index 04c90d0b7..4395a8490 100644
          cuda_ctx->capturing = true;   // no arena growth / synchronising allocation may happen from here
          ggml_cuda_kv_stage_capture_begin(cuda_ctx);   // drain the stage's copy stream OUTSIDE the capture
          CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
-@@ -13784,7 +14238,7 @@ static void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx
+@@ -13782,7 +14236,7 @@ static void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx
                          params->add_alloc_dep(params->user_data, root_of(cgraph->nodes[fa]->src[1]), until);
                      }
                      // the same launch with the Q8_0 merged gate / beta chain (qwen4exp, 2..4 tokens; gdn_conv_front_q8gb_try)
@@ -4874,7 +4874,7 @@ index 04c90d0b7..4395a8490 100644
                                                               GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[cuda_ctx->device].cc)) ?
                                  ggml_cuda_gdn_conv_front_q8gb_chain(cgraph, gm) : -1; qa >= 0) {
                          ggml_tensor * until = cgraph->nodes[qa + 7];
-@@ -14319,15 +14773,16 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -14317,15 +14771,16 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                              rd->src[0]->ne[0] == 3 && rd->src[0]->ne[1] == 1) {
                          params->add_alloc_dep(params->user_data, root_of(rd->src[1]), mul);
                          params->add_alloc_dep(params->user_data, root_of(rd->src[0]), mul);
@@ -4894,7 +4894,7 @@ index 04c90d0b7..4395a8490 100644
                                  add->op == GGML_OP_ADD && add->src[0] != nullptr && add->src[1] != nullptr &&
                                  add->ne[0] == 3) {
                              const ggml_tensor * B = add->src[0];
-@@ -14493,21 +14948,32 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -14489,21 +14944,32 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
          // chain then ends with its rotation, and V's rotation sits between the V and K projections, which stops the
          // row concat.  Take Q's rotation along with the Q chain and move V's rotation (the Hadamard MUL_MATs between the
          // chains, the views they read and everything downstream of them) behind the Q chain.  Same nodes, one stream:
@@ -4930,7 +4930,7 @@ index 04c90d0b7..4395a8490 100644
                      n[i + 2]->op != GGML_OP_RMS_NORM || n[i + 2]->src[0] != n[i + 1] ||
                      n[i + 3]->op != GGML_OP_MUL      || n[i + 3]->src[0] != n[i + 2] ||
                      n[i + 4]->op != GGML_OP_ROPE     || n[i + 4]->src[0] != n[i + 3]) {
-@@ -14516,7 +14982,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -14512,7 +14978,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
              // the K chain RMS_NORM, MUL, ROPE with the same rope parameters and positions; between them only V / K
              // projections and views that read none of the Q nodes (the Q nodes come first, so they read none of them)
              // q_end: the last Q node, its ROPE or (quantized KV) the RESHAPE after its Hadamard MUL_MAT
@@ -4939,7 +4939,7 @@ index 04c90d0b7..4395a8490 100644
              int q_end = i + 4;
              if (had &&
                      n[i + 5]->op == GGML_OP_RESHAPE && n[i + 5]->src[0] == n[i + 4] &&
-@@ -14619,6 +15085,8 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -14615,6 +15081,8 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
              if (q_reads_moved) {
                  continue;
              }
@@ -4948,7 +4948,7 @@ index 04c90d0b7..4395a8490 100644
              if (!any_late) {
                  std::rotate(n + i, n + q_end + 1, n + j);
              } else {
-@@ -14640,6 +15108,15 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -14636,6 +15104,15 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                  }
                  std::copy(tmp, tmp + nt, n + i);
              }
@@ -4964,7 +4964,7 @@ index 04c90d0b7..4395a8490 100644
              i = j + 2;
          }
  
-@@ -14819,7 +15296,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -14815,7 +15292,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
              // node reading a weight and that activation moves earlier, and the scan stops at any node that writes into the
              // activation: bit-identical.  GGML_CUDA_GDN_QKVZ_REORDER=0: off.
              static const bool qkvz_reorder = [] { const char * e = getenv("GGML_CUDA_GDN_QKVZ_REORDER"); return e == nullptr || atoi(e) != 0; }();
@@ -4973,7 +4973,7 @@ index 04c90d0b7..4395a8490 100644
                  const auto root = [](const ggml_tensor * t) {
                      while (t->view_src) {
                          t = t->view_src;
-@@ -15207,6 +15684,7 @@ static const ggml_backend_i ggml_backend_cuda_interface = {
+@@ -15204,6 +15681,7 @@ static const ggml_backend_i ggml_backend_cuda_interface = {
      /* .moe_cache_pass_view     = */ ggml_backend_cuda_moe_cache_pass_view,
      /* .moe_cache_identity_nosplit = */ ggml_backend_cuda_moe_cache_identity_nosplit,
      /* .moe_cache_split_scope   = */ ggml_backend_cuda_moe_cache_split_scope,
@@ -4981,7 +4981,7 @@ index 04c90d0b7..4395a8490 100644
  };
  
  // A per-arch VARIANT library (r401) is a different backend implementation, not another handle on one: it owns
-@@ -15293,39 +15771,22 @@ void ggml_backend_cuda_get_device_memory(int device, size_t * free, size_t * tot
+@@ -15290,39 +15768,22 @@ void ggml_backend_cuda_get_device_memory(int device, size_t * free, size_t * tot
      *total /= share_count;
  }
  
@@ -5027,7 +5027,7 @@ index 04c90d0b7..4395a8490 100644
  }
  
  
-@@ -16047,13 +16508,36 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -16044,13 +16505,36 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
          case GGML_OP_HC_MIX:
              if (op->src[2]->type == GGML_TYPE_BF16) {
                  // the BF16 arm replays the mmvf block for K = hc_lr (320 or 256) at n_embd >= 1024 and
@@ -5068,7 +5068,7 @@ index 04c90d0b7..4395a8490 100644
              }
              return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
                  op->src[2]->type == GGML_TYPE_Q8_0 &&
-@@ -16065,8 +16549,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -16062,8 +16546,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                  (op->src[4] == nullptr || op->src[4]->type == GGML_TYPE_F32 || op->src[4]->type == GGML_TYPE_Q8_0) &&
                  op->type == GGML_TYPE_F32;
          case GGML_OP_HC_COMBINE:
@@ -5080,7 +5080,7 @@ index 04c90d0b7..4395a8490 100644
          case GGML_OP_FLASH_ATTN_EXT:
              // Q is read as F32 (a BF16 Q is not supported yet)
              return op->src[0]->type == GGML_TYPE_F32 && ggml_cuda_flash_attn_ext_supported(dev_ctx->device, op);
-@@ -16234,12 +16719,20 @@ static ggml_backend_event_t ggml_backend_cuda_device_event_new(ggml_backend_dev_
+@@ -16231,12 +16716,20 @@ static ggml_backend_event_t ggml_backend_cuda_device_event_new(ggml_backend_dev_
      ggml_cuda_set_device(dev_ctx->device);
  
      cudaEvent_t event;
@@ -5102,7 +5102,7 @@ index 04c90d0b7..4395a8490 100644
  
      return new ggml_backend_event {
          /* .device  = */ dev,
-@@ -16263,6 +16756,38 @@ static void ggml_backend_cuda_device_event_synchronize(ggml_backend_dev_t dev, g
+@@ -16260,6 +16753,38 @@ static void ggml_backend_cuda_device_event_synchronize(ggml_backend_dev_t dev, g
      CUDA_CHECK(cudaEventSynchronize((cudaEvent_t)event->context));
  }
  
@@ -5141,7 +5141,7 @@ index 04c90d0b7..4395a8490 100644
  static size_t g_h2d_stage_cap_bytes = 0;
  static size_t g_stage_max_table    = 0;
  // wip/flash-next-prefill: ONE transport buffer's bytes, published by `llama_context` (`slab_set_stage_unit`).  The
-@@ -16664,7 +17189,7 @@ void ggml_cuda_moe_transport_decide(int64_t arena_bytes, int64_t host_total_byte
+@@ -16661,7 +17186,7 @@ void ggml_cuda_moe_transport_decide(int64_t arena_bytes, int64_t host_total_byte
                    (double) region / 1048576.0, (double) region_after / 1048576.0);
  }
  
@@ -5150,7 +5150,7 @@ index 04c90d0b7..4395a8490 100644
      ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *) dev->context;
      const bool on = moe_cache_preflight(ctx->device, host_expert_bytes, aux_reserve_bytes);
      if (on && moe_cache_gtt_arena()) {
-@@ -16679,8 +17204,9 @@ static bool ggml_backend_cuda_device_moe_cache_preflight(ggml_backend_dev_t dev,
+@@ -16676,8 +17201,9 @@ static bool ggml_backend_cuda_device_moe_cache_preflight(ggml_backend_dev_t dev,
      }
      if (on) {
          // fit-slab-accounting revival (G3): remember the draft-context estimate for the slab reserve (it
@@ -5162,7 +5162,7 @@ index 04c90d0b7..4395a8490 100644
          // wip/slab-ring-region: size the slab's reserved, non-evictable staging region from the largest
          // host-resident weight table.  Done here, before the slab is created, so the hole is part of the
          // slab from birth and never competes with the post-slab consumers for free VRAM.  The context may
-@@ -16700,6 +17226,14 @@ static bool ggml_backend_cuda_device_moe_cache_preflight(ggml_backend_dev_t dev,
+@@ -16697,6 +17223,14 @@ static bool ggml_backend_cuda_device_moe_cache_preflight(ggml_backend_dev_t dev,
      return on;
  }
  
@@ -5177,7 +5177,7 @@ index 04c90d0b7..4395a8490 100644
  static void ggml_backend_cuda_device_moe_cache_set_reserve(ggml_backend_dev_t dev, size_t bytes) {
      ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *) dev->context;
      moe_cache_set_extra_reserve(ctx->device, bytes);
-@@ -16758,6 +17292,16 @@ static bool ggml_backend_cuda_device_moe_cache_rearm(ggml_backend_dev_t dev) {
+@@ -16755,6 +17289,16 @@ static bool ggml_backend_cuda_device_moe_cache_rearm(ggml_backend_dev_t dev) {
      return rearmed;
  }
  
@@ -5194,7 +5194,7 @@ index 04c90d0b7..4395a8490 100644
  // issue #130: route the host-pool entry points through the device API so that libllama does not
  // forward-declare and call a ggml-cuda symbol directly (a backend-DL build, and a Windows DLL, only
  // export what is marked GGML_API).  The pool is global in ggml-cuda, so any CUDA device serves.
-@@ -16773,6 +17317,13 @@ static void ggml_backend_cuda_device_moe_cache_set_host_fill_mode(ggml_backend_d
+@@ -16770,6 +17314,13 @@ static void ggml_backend_cuda_device_moe_cache_set_host_fill_mode(ggml_backend_d
      moe_cache_set_host_fill_mode(direct);
  }
  
@@ -5208,7 +5208,7 @@ index 04c90d0b7..4395a8490 100644
  static void ggml_backend_cuda_device_moe_cache_set_host_pool_budget(ggml_backend_dev_t dev, size_t bytes,
                                                                      bool explicit_abs) {
      (void) dev;
-@@ -17113,6 +17664,11 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
+@@ -17110,6 +17661,11 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
      /* .gtt_store_free_bytes      = */ ggml_backend_cuda_device_gtt_store_free_bytes,
      /* .gtt_store_arena_min       = */ ggml_backend_cuda_device_gtt_store_arena_min,
      /* .mem_pool_separate         = */ ggml_backend_cuda_device_mem_pool_separate,
@@ -5220,7 +5220,7 @@ index 04c90d0b7..4395a8490 100644
  };
  
  // backend reg
-@@ -17203,6 +17759,13 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
+@@ -17200,6 +17756,13 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
      GGML_UNUSED(reg);
  }
  
@@ -5234,7 +5234,7 @@ index 04c90d0b7..4395a8490 100644
  static ggml_backend_buffer_type_t ggml_backend_cuda_kv_region_buft_for_dev(ggml_backend_dev_t dev) {
      for (int i = 0; i < ggml_backend_cuda_get_device_count(); i++) {
          if (ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), i) == dev) {
-@@ -17391,6 +17954,7 @@ ggml_backend_reg_t ggml_backend_cuda_reg() {
+@@ -17425,6 +17988,7 @@ ggml_backend_reg_t ggml_backend_cuda_reg() {
          static std::mutex mutex;
          std::lock_guard<std::mutex> lock(mutex);
          if (!initialized) {
@@ -5257,10 +5257,10 @@ index 3b8563221..370b326ab 100644
  
  // backend reg interface
 diff --git a/include/llama.h b/include/llama.h
-index f83b9f676..18ac4fb62 100644
+index 54e9ab35f..014664da2 100644
 --- a/include/llama.h
 +++ b/include/llama.h
-@@ -497,6 +497,14 @@ extern "C" {
+@@ -498,6 +498,14 @@ extern "C" {
                            // input: an M-RoPE model's text positions are degenerate, so the much smaller
                            // derived mask serves every batch.  A 2-D batch that arrives anyway forces one
                            // mid-run re-reserve instead (see llama_context::decode).
@@ -5275,7 +5275,7 @@ index f83b9f676..18ac4fb62 100644
  
          // [EXPERIMENTAL]
          // backend sampler chain configuration (make sure the caller keeps the sampler chains alive)
-@@ -507,6 +515,9 @@ extern "C" {
+@@ -508,6 +516,9 @@ extern "C" {
          // a source/target/parent context
          // can be utilized in various ways, for example by sharing results or llama_memory between 2 contexts
          struct llama_context * ctx_other;
@@ -5285,7 +5285,7 @@ index f83b9f676..18ac4fb62 100644
          int32_t spec_draft_kv_window;  // MTP draft context only (`--spec-draft-kv-window`): its KV window in
                                         // CELLS per sequence (-1 = auto policy, 0 = a full `n_ctx` cache,
                                         // N = N cells; DEFAULT 0 since r247).  A window DROPS the drafter's
-@@ -692,12 +703,18 @@ extern "C" {
+@@ -693,12 +704,18 @@ extern "C" {
      LLAMA_API uint32_t llama_n_seq_max  (const struct llama_context * ctx);
      LLAMA_API uint32_t llama_n_rs_seq   (const struct llama_context * ctx);
      // halo-hybrid: number of prefill lanes the context resolved (1, or 2 with --two-lane-prefill / -tlp on an eligible layout)
@@ -5305,10 +5305,10 @@ index f83b9f676..18ac4fb62 100644
  
      // r143: the inverse of the preflight -- the model that registered host-resident expert tables is going
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index d1d1a6572..f947bae21 100644
+index 1d5ed88f2..cc2e43e47 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -731,6 +731,55 @@ llama_context::llama_context(
+@@ -733,6 +733,55 @@ llama_context::llama_context(
      cparams.embeddings_nextn_masked = false;
      cparams.offload_kqv             = params.offload_kqv;
      cparams.two_lane_prefill        = params.two_lane_prefill;
@@ -5364,7 +5364,7 @@ index d1d1a6572..f947bae21 100644
      cparams.no_perf                 = params.no_perf;
  
      // +1: id n_layer() taps the output of the last layer ("input" of the head)
-@@ -1385,6 +1434,15 @@ llama_context::llama_context(
+@@ -1411,6 +1460,15 @@ llama_context::llama_context(
                  const bool merge_up_gate = merge_env == nullptr || merge_env[0] == '\0' || atoi(merge_env) != 0;
                  slice = model.max_host_expert_slice_bytes();
                  split_bytes = model.max_host_expert_split_bytes(merge_up_gate);
@@ -5380,7 +5380,7 @@ index d1d1a6572..f947bae21 100644
                  if (split_bytes > 0) {
                      n_slots = ggml_backend_dev_slab_stage_slots(stage_dev);
                      if (n_slots == 0) {
-@@ -1426,7 +1484,8 @@ llama_context::llama_context(
+@@ -1452,7 +1510,8 @@ llama_context::llama_context(
                          // + 256-byte pipeline packing alignment + h2d_stage_buffer slack) per staged input, so
                          // slab stage slots always accept padded alloc_bytes without refusal.  A merged up+gate
                          // split carries two inputs and needs two tails.
@@ -5390,7 +5390,7 @@ index d1d1a6572..f947bae21 100644
                          const size_t tail_reserve = 2048 * n_inputs;
                          unit += tail_reserve;
                          size_t vram_cap = (size_t) -1;
-@@ -4401,6 +4460,21 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
+@@ -4472,6 +4531,21 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
              ggml_backend_sched_drop_buffers(sched.get());
          }
      }
@@ -5412,7 +5412,7 @@ index d1d1a6572..f947bae21 100644
      if (drop_now && lane == 0) {
          ggml_backend_sched_drop_buffers(sched.get());
          // re-reserve the widest post-prefill (verify) layout so the first decode graphs fit.
-@@ -5093,6 +5167,20 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -5470,6 +5544,20 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
      const uint32_t n_tokens_all  = balloc->get_n_tokens();
      const uint32_t n_outputs_all = balloc->get_n_outputs();
  
@@ -5433,7 +5433,7 @@ index d1d1a6572..f947bae21 100644
      if (output_all) {
          // require that all tokens are output
          if (n_outputs_all != n_tokens_all) {
-@@ -6790,6 +6878,7 @@ uint64_t llama_state_seq_compat_id(const llama_context * ctx) {
+@@ -7253,6 +7341,7 @@ uint64_t llama_state_seq_compat_id(const llama_context * ctx) {
      add(cparams.n_threads);
      add(cparams.n_threads_batch);
      add(cparams.rs_replay);
@@ -5441,7 +5441,7 @@ index d1d1a6572..f947bae21 100644
      add(cparams.spec_draft_kv_window);
      add(cparams.kv_region_pool);
      add(cparams.kv_resident_cells);
-@@ -9248,6 +9337,7 @@ llama_context_params llama_context_default_params() {
+@@ -9715,6 +9804,7 @@ llama_context_params llama_context_default_params() {
          /*.drop_compute_buffers        =*/ false,
          /*.pos_2d                      =*/ false,
          /*.two_lane_prefill            =*/ false,
@@ -5450,7 +5450,7 @@ index d1d1a6572..f947bae21 100644
          /*.n_sampler                   =*/ 0,
          /*.ctx_other                   =*/ nullptr,
 diff --git a/src/llama-context.h b/src/llama-context.h
-index 4355e2913..110aa492b 100644
+index 86a7cf7bc..ab81698a3 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
 @@ -77,6 +77,7 @@ struct llama_context {
@@ -5461,7 +5461,7 @@ index 4355e2913..110aa492b 100644
      uint32_t n_seq_max() const;
  
      uint32_t n_threads()       const;
-@@ -191,6 +192,13 @@ struct llama_context {
+@@ -194,6 +195,13 @@ struct llama_context {
      // halo-hybrid: the first half of process_ubatch (apply memory, build or reuse the graph, allocate it on
      // the lane's scheduler, set the inputs) without computing it. lane 0 is the main scheduler, lane 1 the
      // second prefill lane. Compute with graph_compute (lane 0) or graph_compute_pair (both).
@@ -5475,7 +5475,7 @@ index 4355e2913..110aa492b 100644
      int encode(const llama_batch_ext & batch_inp);
      int decode(const llama_batch_ext & batch_inp);
  
-@@ -209,6 +217,8 @@ struct llama_context {
+@@ -212,6 +220,8 @@ struct llama_context {
      size_t state_seq_get_size(llama_seq_id seq_id, llama_state_seq_flags flags);
  
      size_t state_seq_get_data(llama_seq_id seq_id,       uint8_t * dst, size_t size, llama_state_seq_flags flags);
@@ -5484,7 +5484,7 @@ index 4355e2913..110aa492b 100644
      ggml_backend_t state_backend(const ggml_tensor * t);
  
      // The batched state copy's DESTINATION: one PACKED pinned region per simple device of a `-sm tensor` split, and
-@@ -348,6 +358,10 @@ private:
+@@ -352,6 +362,10 @@ private:
      // from backend into host-side embd_layer_inp buffers
      // sched_x: the scheduler that owns the graph; lane 1 of the two-lane prefill passes its own sched,
      //   otherwise the context's own (nullptr).
@@ -5495,8 +5495,8 @@ index 4355e2913..110aa492b 100644
      bool layer_inp_host_reserve();
  
      // the pinned host buffer type the output buffer (and the host layer-input rows) are allocated from
-@@ -380,10 +394,21 @@ public:
-     ggml_status graph_compute(ggml_cgraph * gf, bool batched);
+@@ -385,10 +399,21 @@ public:
+     ggml_status graph_compute(ggml_cgraph * gf, bool batched, ggml_backend_sched_t sched = nullptr);
  
      // halo-hybrid: compute the graphs prepared on both lanes with their splits interleaved
 +    ggml_status graph_compute_pair(bool batched);
@@ -5517,7 +5517,7 @@ index 4355e2913..110aa492b 100644
      bool kq_mask_packed_reachable() const;
  
      // TODO #96: the width of the decode/verify layout the slab must keep always-resident.
-@@ -424,6 +449,8 @@ private:
+@@ -431,6 +456,8 @@ private:
  
      // create a new backend scheduler with the given parameters, unless the current one can be reused
      void sched_new(const sched_params & params);
@@ -5526,7 +5526,7 @@ index 4355e2913..110aa492b 100644
      void sched_alt_select(bool alt);
  
      // The Meta backend keeps, per (buffer, view slot), a rotating pair of view containers, and a graph must be
-@@ -587,6 +614,8 @@ private:
+@@ -594,6 +621,8 @@ private:
      std::vector<swap_info> output_swaps;
  
      ggml_backend_sched_ptr sched;
@@ -5535,7 +5535,7 @@ index 4355e2913..110aa492b 100644
  
      // the context passed as llama_context_params::ctx_other, e.g. the target of a draft context, it must outlive this context
      llama_context * ctx_parent = nullptr;
-@@ -599,6 +628,12 @@ private:
+@@ -606,6 +635,12 @@ private:
  
      sched_params sched_params_cur;
  
@@ -5548,24 +5548,23 @@ index 4355e2913..110aa492b 100644
      ggml_backend_sched_ptr sched_alt;
      bool                   sched_alt_in_use = false;
  
-@@ -676,10 +711,16 @@ private:
- 
-     // Separate arenas give batches with and without outputs distinct CUDA graph cache keys.
-     std::array<llm_graph_result_ptr, 2> gf_res_prev;
+@@ -696,6 +731,7 @@ private:
+         uint64_t               last_used = 0;
+     };
+     std::vector<gf_res_arena> gf_res_prev;
 +    llm_graph_result_ptr gf_res_prev_lane;   // halo-hybrid: the reuse state of the second prefill lane
      llm_graph_result_ptr gf_res_reserve;
  
+     // each arena costs host memory and the creation of its scheduler, more of them do not give more reuse when the
+@@ -712,6 +748,7 @@ private:
+     // the graph allocated in the main scheduler
      llm_graph_result * gf_res_prev_active = nullptr;
      llm_graph_result * gf_res_prev_active_alt = nullptr; // the reuse state of the scheduler not in `sched`
 +    llm_graph_result * gf_res_prev_active_lane = nullptr; // halo-hybrid: the reuse state of the second prefill lane
-+
-+    // halo-hybrid: the scheduler of the graph being built (a prefill lane's, or the main one); graph_get_cb pins
-+    // tensors into it
-+    mutable ggml_backend_sched_t sched_build = nullptr;
  
-     // host buffer for the model output (logits and embeddings)
-     ggml_backend_buffer_ptr buf_output;
-@@ -759,6 +800,8 @@ private:
+     // the graph of the last computed ubatch, on any scheduler
+     llm_graph_result * gf_res_last = nullptr;
+@@ -828,6 +865,8 @@ private:
      // was placed, so the slab could carve the H2D staging ring for the first prefill (not only after the
      // first prefill -> decode transition).
      bool slab_narrow_pinned = false;
@@ -5575,10 +5574,10 @@ index 4355e2913..110aa492b 100644
      // env: LLAMA_GRAPH_REUSE_DISABLE
      bool graph_reuse_disable = false;
 diff --git a/src/llama-cparams.h b/src/llama-cparams.h
-index 5d1095c4b..c30d8b5ec 100644
+index 9dce573bf..0172c2542 100644
 --- a/src/llama-cparams.h
 +++ b/src/llama-cparams.h
-@@ -87,6 +87,9 @@ struct llama_cparams {
+@@ -105,6 +105,9 @@ struct llama_cparams {
      ggml_type type_k;          // KV cache types, as handed to the memory module (the qwen4exp
      ggml_type type_v;          // QSA arm selection needs to know what the sparse kernel can read)
      bool pipeline_parallel;
@@ -5589,10 +5588,10 @@ index 5d1095c4b..c30d8b5ec 100644
      bool moe_random_routing; // benchmark only: random expert ids in the MoE GEMMs
  
 diff --git a/src/llama-ext.h b/src/llama-ext.h
-index c5eee951d..6efcda548 100644
+index cc3f4e9d5..84e90e27c 100644
 --- a/src/llama-ext.h
 +++ b/src/llama-ext.h
-@@ -469,3 +469,26 @@ LLAMA_API uint32_t llama_spec_draft_kv_cells(uint32_t n_ctx_seq, uint32_t n_ubat
+@@ -497,3 +497,26 @@ LLAMA_API uint32_t llama_spec_draft_kv_cells(uint32_t n_ctx_seq, uint32_t n_ubat
  // Did `--fit` hand a decision down?  Writes it to `cells` (0 = it decided no window is needed) and returns
  // true, so a cache can tell "the fit decided the KV stays fully resident" from "nobody sized `auto`".
  LLAMA_API bool llama_kv_region_resident_cells_decided(uint32_t * cells);
@@ -5620,7 +5619,7 @@ index c5eee951d..6efcda548 100644
 +// (the separate draft model's own load) must not overwrite the slab's reserve.
 +LLAMA_API void llama_model_moe_cache_preflight_derived(const struct llama_model * model, size_t aux_reserve_bytes);
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 91c0dc028..46b0be9ad 100644
+index a6fd4fca3..66985c072 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
 @@ -22,6 +22,7 @@
@@ -5631,7 +5630,7 @@ index 91c0dc028..46b0be9ad 100644
  
  #include <algorithm>
  #include <cassert>
-@@ -3415,6 +3416,55 @@ size_t llama_model::max_host_expert_split_bytes(bool merge_up_gate) const {
+@@ -3419,6 +3420,55 @@ size_t llama_model::max_host_expert_split_bytes(bool merge_up_gate) const {
      return max_bytes;
  }
  
@@ -5687,7 +5686,7 @@ index 91c0dc028..46b0be9ad 100644
  // TODO #124: keep this in step with the split-state callback's own MIRRORED rule for `cache_k_*`/`cache_v_*`
  // (`llama_meta_device_get_split_state`, above): HRM_TEXT replicates every cache tensor, and dsv4
  // (DEEPSEEK4/41, or DFLASH with the hyper-connection state) mirrors the KV cache and its state tensors.
-@@ -5312,7 +5362,7 @@ const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_te
+@@ -5316,7 +5366,7 @@ const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_te
      return model->tensors_by_name;
  }
  
@@ -5696,7 +5695,7 @@ index 91c0dc028..46b0be9ad 100644
      if (model == nullptr) {
          return;
      }
-@@ -5330,11 +5380,23 @@ void llama_model_moe_cache_preflight(const llama_model * model, size_t aux_reser
+@@ -5334,11 +5384,23 @@ void llama_model_moe_cache_preflight(const llama_model * model, size_t aux_reser
      // post-prefill drop already relies on that (`ggml_backend_dev_slab_work_size(kv.first)`).
      for (const auto & kv : model->moe_host_expert_bytes) {
          if (kv.second > 0) {
@@ -5721,7 +5720,7 @@ index 91c0dc028..46b0be9ad 100644
  void llama_model_moe_cache_forget(const llama_model * model) {
      if (model == nullptr) {
          return;
-@@ -5367,6 +5429,42 @@ bool llama_moe_cache_stats(const llama_model * model, int64_t * hits, int64_t *
+@@ -5371,6 +5433,42 @@ bool llama_moe_cache_stats(const llama_model * model, int64_t * hits, int64_t *
      return false;
  }
  
@@ -5785,10 +5784,10 @@ index 0169f4df6..030c557f5 100644
                  "mixed discrete + integrated box that shape faults in a split prefill (`mul_mat_q`, "
                  "HSA_STATUS_ERROR_MEMORY_FAULT) and takes the process with it (TODO #455).\n",
 diff --git a/tests/test-server-component.cpp b/tests/test-server-component.cpp
-index 1b02bff64..8c149daa6 100644
+index e6fc883bd..0285b10d0 100644
 --- a/tests/test-server-component.cpp
 +++ b/tests/test-server-component.cpp
-@@ -341,9 +341,16 @@ static void test_server_prompt_cache_disk(testing & t) {
+@@ -348,9 +348,16 @@ static void test_server_prompt_cache_disk(testing & t) {
              p.wmma_verify = -1;
              t.assert_true("compat wmma_verify", server_prompt_cache_disk_compat(p, 1, std::nullopt) != plain);
          }
@@ -5806,7 +5805,7 @@ index 1b02bff64..8c149daa6 100644
              common_params p = params;
              p.kv_resident_cells = 4096;
 diff --git a/tools/cli/README.md b/tools/cli/README.md
-index f4737bade..c128bb55b 100644
+index 97eb47c0e..329dadae3 100644
 --- a/tools/cli/README.md
 +++ b/tools/cli/README.md
 @@ -35,6 +35,9 @@
@@ -5819,7 +5818,7 @@ index f4737bade..c128bb55b 100644
  | `-fa, --flash-attn [on\|off\|auto]` | set Flash Attention use ('on', 'off', or 'auto', default: 'auto')<br/>(env: LLAMA_ARG_FLASH_ATTN) |
  | `-p, --prompt PROMPT` | prompt to start generation with; for system message, use -sys |
  | `--perf, --no-perf` | whether to enable internal libllama performance timings (default: false)<br/>(env: LLAMA_ARG_PERF) |
-@@ -62,13 +65,16 @@
+@@ -62,13 +65,17 @@
  | `-lm, --load-mode MODE` | model loading mode (default: auto)<br/>- auto: mmap, unless a device does not support it<br/>- none: no special loading mode<br/>- mmap: memory-map model (if mmap disabled, slower load but may reduce pageouts if not using mlock)<br/>- mlock: force system to keep model in RAM rather than swapping or compressing<br/>- mmap+mlock: mmap + force system to keep model in RAM rather than swapping or compressing<br/>  (mlock is a RESIDENCY request for the tensors the CPU reads -- a CPU-only or partly CPU-offloaded<br/>  model -- and for the load itself; it is not a read transport.  A fully offloaded model has nothing<br/>  left to keep resident, and host-resident MoE experts (--n-cpu-moe/-lme) are pinned by the expert<br/>  tier whatever this flag says, because an RDNA GPU has no XNACK)<br/>- dio: use DirectIO if available<br/>- buffered: mmap the model, but read host weights with buffered reads (a `pread` through the page<br/>  cache) instead of faulting them out of the mapping<br/><br/>(env: LLAMA_ARG_LOAD_MODE) |
  | `--host-experts MODE` | how to back host-resident MoE expert weights (--n-cpu-moe/--cpu-moe) (default: pinned)<br/>- pinned / auto: the device's pinned host buffer (ROCm_Host) - the only host master a no-XNACK GPU can read in place<br/>- pool: NO full pinned master - the weights stay in the read-only model mapping and every GPU read goes<br/>        through a bounded pinned host pool (MOE_HOST_POOL_MIB/FRAC, default MOE_HOST_POOL_FRAC=80% of<br/>        the host expert bytes, capped by MOE_HOST_POOL_RAM_PCT of MemAvailable).<br/>        Bounds the non-swappable footprint to the pool (the rest is reclaimable page cache) so a host<br/>        expert set larger than RAM can stream from disk; costs some prefill bandwidth.<br/>- mmap: removed on RDNA (a pageable host master faults; issue #116) |
  | `-lme, --limit-host-experts auto\|mirror\|N` | cap the NON-SWAPPABLE memory spent on MoE experts that are not in VRAM (default: auto)<br/>On a discrete GPU (host-resident experts, --n-cpu-moe/-ncmoe):<br/>- auto: pin the whole host expert set when it fits MOE_HOST_LIMIT_FRAC (default 80%) of the available<br/>        memory; otherwise no pinned master -- the experts stay in the read-only model mapping and the<br/>        bounded pinned pool (MOE_HOST_POOL_MIB/MOE_HOST_POOL_FRAC) serves the reads.  It is decided at<br/>        load, before any tensor is placed, and logged once.<br/>- N:    pin N GiB of host experts, spent on WHOLE tensors in descending hotness order (the persisted<br/>        expert heat map ranks them, so the bytes that are actually read are the ones that are pinned).<br/>        The rest stays in the model mapping.  An explicit N is honoured EXACTLY: the pool's<br/>        MOE_HOST_POOL_RAM_PCT ceiling scales only a DERIVED budget, never a number you typed.<br/>        N is refused only at or above 100% of the memory currently available (that memory cannot be<br/>        swapped out); between 85% and 100% it is accepted with a warning, and if headroom runs out the<br/>        pool's prewarm stops placing and the rest grows on demand.<br/>- mirror: the WHOLE host expert set, explicitly -- a covering pool, every expert resident (h=1.0000).<br/>        This is what `auto` resolves to on a box with memory to spare, but stated as a request instead of<br/>        inferred: neither MOE_HOST_LIMIT_FRAC nor MOE_HOST_POOL_RAM_PCT may scale it, and it is not<br/>        refused for exceeding the memory available -- an explicit mirror that does not fit is the<br/>        operator's call, not something to second-guess.<br/>On an integrated GPU (APU, one shared host/device memory pool) this is the SIZE OF THE REGISTERED GTT<br/>EXPERT STORE: a registered, huge-page region of host memory that the GPU reads in place, sliced into<br/>per-(tensor, expert) slots.  No -ncmoe is needed (host-expert offload is refused there), and the same<br/>budget and the same heat ranking apply -- N GiB spent on the hottest expert tables, the rest stays<br/>on its layer's device buffer:<br/>- auto: the whole expert set when it fits MOE_HOST_LIMIT_FRAC of MemAvailable (then nothing is ever<br/>        evicted), otherwise that ceiling as a bounded hot subset.<br/>- N:    exactly N GiB of registered GTT store (capped at the set).  N is refused only at or above 100%<br/>        of the memory currently available, for the same reason as above.<br/>- mirror: the whole expert set, explicitly (the physical lock/budget ceilings still apply to the<br/>        registered region, because it must be lockable to be a reservation).<br/>The store must be LOCKED to be a reservation: a registered-but-unlocked region is reclaimable under<br/>memory pressure (pages swapped, huge pages split, the next read 12-37x slower -- measured).  So the<br/>extent is clamped to RLIMIT_MEMLOCK (`ulimit -l`), and a model that only fits because of the store is<br/>REFUSED when it cannot be locked at all, rather than silently degrading.  `-lme auto` sizes to whatever<br/>the limit allows.  MOE_EXPERT_GTT=0 disables the store on an APU; MOE_EXPERT_GTT_MLOCK=0 leaves it<br/>unlocked (diagnostic: reclaimable by design).  (--host-experts pinned\|pool are deprecated shorthands<br/>for the same budget.) |
@@ -5834,10 +5833,11 @@ index f4737bade..c128bb55b 100644
  | `-ncmoe, --n-cpu-moe N` | keep the Mixture of Experts (MoE) weights of the LAST N trunk layers in the CPU (set<br/>LLAMA_HOST_EXPERTS_FROM_END=0 to restore the historical first-N placement)<br/>(env: LLAMA_ARG_N_CPU_MOE) |
 -| `--moe-cache-mib N` | GPU cache size in MiB for the MoE experts kept in the CPU, as a TOTAL across the devices that hold<br/>them (divided in proportion to the tensor split), or 0 to disable the cache (default: 0, disabled).<br/>This sizes THIS build's expert cache (per device: MOE_EXPERT_CACHE_MIB); upstream's llama_moe_cache is<br/>not used.  An explicit MOE_EXPERT_CACHE_MIB wins.  Refused below 2048 MiB/device<br/>(env: LLAMA_ARG_MOE_CACHE_MIB) |
 +| `--moe-cache-mib N` | GPU cache size in MiB for the MoE experts kept in the CPU, as a TOTAL across the devices that hold<br/>them (divided in proportion to the tensor split), or 0 to disable the cache (default: 0, disabled).<br/>This sizes THIS build's expert cache (per device: MOE_EXPERT_CACHE_MIB); upstream's llama_moe_cache is<br/>not used.  An explicit MOE_EXPERT_CACHE_MIB wins.  Small budgets down to 64 MiB/device are supported;<br/>on tight VRAM, --kv-window N reduces KV residency and frees space for the cache.<br/>(env: LLAMA_ARG_MOE_CACHE_MIB) |
++| `--moe-cache-host-mib N` | host RAM tier in MiB between the MoE cache and the model files, for models that do not fit in RAM. use with --moe-cache-mib or --moe-cache-fit, which picks it if not given. split among the GPUs like the cache (default: 0, disabled)<br/>(env: LLAMA_ARG_MOE_CACHE_HOST_MIB) |
  | `--moe-cache-cpu-share F` | accepted and IGNORED: upstream's share of its cache misses computed on the CPU.  This build decides<br/>which routed work the CPU does by workload size (GGML_OP_OFFLOAD_MIN_BATCH, per device), not by expert,<br/>so a value above 0 warns and changes nothing (default: 0)<br/>(env: LLAMA_ARG_MOE_CACHE_CPU_SHARE) |
- | `--moe-cache-fit` | pick the MoE cache arguments that are not given from the free memory and the CPUs: the experts kept in the CPU, --moe-cache-mib, --load-mode, --threads, --threads-batch, --ubatch-size and --batch-size<br/>(env: LLAMA_ARG_MOE_CACHE_FIT) |
+ | `--moe-cache-fit` | pick the MoE cache arguments that are not given from the free memory and the CPUs: the experts kept in the CPU, --moe-cache-mib, --moe-cache-host-mib, --load-mode, --threads, --threads-batch, --ubatch-size and --batch-size<br/>(env: LLAMA_ARG_MOE_CACHE_FIT) |
  | `-ncffn, --n-cpu-ffn N` | keep the dense FFN weights of the first N layers in the CPU<br/>(dense models; for MoE expert weights use --n-cpu-moe)<br/>(env: LLAMA_ARG_N_CPU_FFN) |
-@@ -211,6 +217,7 @@
+@@ -211,6 +218,7 @@
  | `--spec-draft-cpu-moe, -cmoed, --cpu-moe-draft` | keep all Mixture of Experts (MoE) weights in the CPU for the draft model<br/>(env: LLAMA_ARG_SPEC_DRAFT_CPU_MOE) |
  | `--spec-draft-n-cpu-moe, --spec-draft-ncmoe, -ncmoed, --n-cpu-moe-draft N` | keep the Mixture of Experts (MoE) weights of the LAST N trunk layers in the CPU for the draft model<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_CPU_MOE) |
  | `--spec-draft-n-max N` | number of tokens to draft for speculative decoding (default: 3, max: 15)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_MAX) |
@@ -5845,12 +5845,12 @@ index f4737bade..c128bb55b 100644
  | `--spec-draft-n-min N` | minimum number of draft tokens to use for speculative decoding (default: 0)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_MIN) |
  | `--spec-draft-n-ubatch N` | physical maximum batch size of the draft context, use a smaller value to spare VRAM (default: 0 - same as --n-ubatch)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_UBATCH) |
  | `--spec-draft-kv-window [auto\|N]` | MTP only: the draft context's own KV window, in cells per sequence -- 'auto', '0' (a full `-c` draft cache, the DEFAULT), or N cells (default: 0).  The draft context carries a KV of its own, sized `-c` (one draft layer: 256 MiB of a 27B at `-c 65536`, 1 GiB at `-c 262144`), although the drafter only reads its recent prefix; a window makes it a ring instead.  This is an APPROXIMATION the target verifies: a truncated draft is a slower run, never a wrong answer.  'auto' is THE CAP OR NOTHING -- 65536 cells, or no window at all when 65536 would not leave a batch of room below every sequence's own context.  OFF by default since r247: a window the request outgrows costs draft acceptance AND a per-step cost past the ring wrap (measured -9.7 % of MTP decode on a tensor split at 105k tokens; benchmarks/mtp-draft-window-depth.md), so 'auto' and N are a conscious opt-in.  Formerly the LLAMA_SPEC_DRAFT_WINDOW env var<br/>(env: LLAMA_ARG_SPEC_DRAFT_KV_WINDOW) |
-@@ -225,10 +232,12 @@
+@@ -225,10 +233,12 @@
  | `--spec-draft-device, -devd, --device-draft <dev1,dev2,..>` | comma-separated list of devices to use for offloading the draft model (none = don't offload, default: follows --device)<br/>use --list-devices to see a list of available devices |
  | `--spec-draft-ngl, -ngld, --gpu-layers-draft, --n-gpu-layers-draft N` | max. number of draft model layers to store in VRAM, either an exact number, 'auto', or 'all' (default: auto)<br/>(env: LLAMA_ARG_N_GPU_LAYERS_DRAFT) |
  | `--spec-draft-model, -md, --model-draft FNAME` | draft model for speculative decoding (default: unused)<br/>(env: LLAMA_ARG_SPEC_DRAFT_MODEL) |
 -| `--spec-type none,draft-simple,draft-eagle3,draft-mtp,draft-dflash,draft-dspark,draft-dflash2,draft-lilicorr,ngram-simple,ngram-map-k,ngram-map-k4v,ngram-mod,ngram-cache` | comma-separated list of types of speculative decoding to use (default: none)<br/><br/>(env: LLAMA_ARG_SPEC_TYPE) |
-+| `--spec-type none,draft-simple,draft-eagle3,draft-mtp,draft-mtp-adaptive,draft-dflash,draft-dspark,draft-dflash2,draft-lilicorr,ngram-simple,ngram-map-k,ngram-map-k4v,ngram-mod,ngram-v2,ngram-cache` | comma-separated list of types of speculative decoding to use (default: none)<br/><br/>(env: LLAMA_ARG_SPEC_TYPE) |
++| `--spec-type none,draft-simple,draft-eagle3,draft-mtp,draft-mtp-adaptive,draft-dfly,draft-dflash,draft-dspark,draft-dflash2,draft-lilicorr,ngram-simple,ngram-map-k,ngram-map-k4v,ngram-mod,ngram-v2,ngram-cache` | comma-separated list of types of speculative decoding to use (default: none)<br/><br/>(env: LLAMA_ARG_SPEC_TYPE) |
  | `--spec-ngram-mod-n-min N` | minimum number of ngram tokens to use for ngram-based speculative decoding (default: 48) |
  | `--spec-ngram-mod-n-max N` | maximum number of ngram tokens to use for ngram-based speculative decoding (default: 64) |
  | `--spec-ngram-mod-n-match N` | ngram-mod lookup length (default: 24) |
@@ -5860,7 +5860,7 @@ index f4737bade..c128bb55b 100644
  | `--spec-ngram-simple-size-m N` | ngram size M for ngram-simple speculative decoding, length of draft m-gram (default: 48) |
  | `--spec-ngram-simple-min-hits N` | minimum hits for ngram-simple speculative decoding (default: 1) |
 diff --git a/tools/completion/README.md b/tools/completion/README.md
-index 37d3a158c..6bb1f3312 100644
+index ff8efddb5..c24c01979 100644
 --- a/tools/completion/README.md
 +++ b/tools/completion/README.md
 @@ -118,6 +118,9 @@ llama-completion.exe -m models\gemma-1.1-7b-it.Q4_K_M.gguf --ignore-eos -n -1
@@ -5873,7 +5873,7 @@ index 37d3a158c..6bb1f3312 100644
  | `-fa, --flash-attn [on\|off\|auto]` | set Flash Attention use ('on', 'off', or 'auto', default: 'auto')<br/>(env: LLAMA_ARG_FLASH_ATTN) |
  | `-p, --prompt PROMPT` | prompt to start generation with; for system message, use -sys |
  | `--perf, --no-perf` | whether to enable internal libllama performance timings (default: false)<br/>(env: LLAMA_ARG_PERF) |
-@@ -145,13 +148,16 @@ llama-completion.exe -m models\gemma-1.1-7b-it.Q4_K_M.gguf --ignore-eos -n -1
+@@ -145,13 +148,17 @@ llama-completion.exe -m models\gemma-1.1-7b-it.Q4_K_M.gguf --ignore-eos -n -1
  | `-lm, --load-mode MODE` | model loading mode (default: auto)<br/>- auto: mmap, unless a device does not support it<br/>- none: no special loading mode<br/>- mmap: memory-map model (if mmap disabled, slower load but may reduce pageouts if not using mlock)<br/>- mlock: force system to keep model in RAM rather than swapping or compressing<br/>- mmap+mlock: mmap + force system to keep model in RAM rather than swapping or compressing<br/>  (mlock is a RESIDENCY request for the tensors the CPU reads -- a CPU-only or partly CPU-offloaded<br/>  model -- and for the load itself; it is not a read transport.  A fully offloaded model has nothing<br/>  left to keep resident, and host-resident MoE experts (--n-cpu-moe/-lme) are pinned by the expert<br/>  tier whatever this flag says, because an RDNA GPU has no XNACK)<br/>- dio: use DirectIO if available<br/>- buffered: mmap the model, but read host weights with buffered reads (a `pread` through the page<br/>  cache) instead of faulting them out of the mapping<br/><br/>(env: LLAMA_ARG_LOAD_MODE) |
  | `--host-experts MODE` | how to back host-resident MoE expert weights (--n-cpu-moe/--cpu-moe) (default: pinned)<br/>- pinned / auto: the device's pinned host buffer (ROCm_Host) - the only host master a no-XNACK GPU can read in place<br/>- pool: NO full pinned master - the weights stay in the read-only model mapping and every GPU read goes<br/>        through a bounded pinned host pool (MOE_HOST_POOL_MIB/FRAC, default MOE_HOST_POOL_FRAC=80% of<br/>        the host expert bytes, capped by MOE_HOST_POOL_RAM_PCT of MemAvailable).<br/>        Bounds the non-swappable footprint to the pool (the rest is reclaimable page cache) so a host<br/>        expert set larger than RAM can stream from disk; costs some prefill bandwidth.<br/>- mmap: removed on RDNA (a pageable host master faults; issue #116) |
  | `-lme, --limit-host-experts auto\|mirror\|N` | cap the NON-SWAPPABLE memory spent on MoE experts that are not in VRAM (default: auto)<br/>On a discrete GPU (host-resident experts, --n-cpu-moe/-ncmoe):<br/>- auto: pin the whole host expert set when it fits MOE_HOST_LIMIT_FRAC (default 80%) of the available<br/>        memory; otherwise no pinned master -- the experts stay in the read-only model mapping and the<br/>        bounded pinned pool (MOE_HOST_POOL_MIB/MOE_HOST_POOL_FRAC) serves the reads.  It is decided at<br/>        load, before any tensor is placed, and logged once.<br/>- N:    pin N GiB of host experts, spent on WHOLE tensors in descending hotness order (the persisted<br/>        expert heat map ranks them, so the bytes that are actually read are the ones that are pinned).<br/>        The rest stays in the model mapping.  An explicit N is honoured EXACTLY: the pool's<br/>        MOE_HOST_POOL_RAM_PCT ceiling scales only a DERIVED budget, never a number you typed.<br/>        N is refused only at or above 100% of the memory currently available (that memory cannot be<br/>        swapped out); between 85% and 100% it is accepted with a warning, and if headroom runs out the<br/>        pool's prewarm stops placing and the rest grows on demand.<br/>- mirror: the WHOLE host expert set, explicitly -- a covering pool, every expert resident (h=1.0000).<br/>        This is what `auto` resolves to on a box with memory to spare, but stated as a request instead of<br/>        inferred: neither MOE_HOST_LIMIT_FRAC nor MOE_HOST_POOL_RAM_PCT may scale it, and it is not<br/>        refused for exceeding the memory available -- an explicit mirror that does not fit is the<br/>        operator's call, not something to second-guess.<br/>On an integrated GPU (APU, one shared host/device memory pool) this is the SIZE OF THE REGISTERED GTT<br/>EXPERT STORE: a registered, huge-page region of host memory that the GPU reads in place, sliced into<br/>per-(tensor, expert) slots.  No -ncmoe is needed (host-expert offload is refused there), and the same<br/>budget and the same heat ranking apply -- N GiB spent on the hottest expert tables, the rest stays<br/>on its layer's device buffer:<br/>- auto: the whole expert set when it fits MOE_HOST_LIMIT_FRAC of MemAvailable (then nothing is ever<br/>        evicted), otherwise that ceiling as a bounded hot subset.<br/>- N:    exactly N GiB of registered GTT store (capped at the set).  N is refused only at or above 100%<br/>        of the memory currently available, for the same reason as above.<br/>- mirror: the whole expert set, explicitly (the physical lock/budget ceilings still apply to the<br/>        registered region, because it must be lockable to be a reservation).<br/>The store must be LOCKED to be a reservation: a registered-but-unlocked region is reclaimable under<br/>memory pressure (pages swapped, huge pages split, the next read 12-37x slower -- measured).  So the<br/>extent is clamped to RLIMIT_MEMLOCK (`ulimit -l`), and a model that only fits because of the store is<br/>REFUSED when it cannot be locked at all, rather than silently degrading.  `-lme auto` sizes to whatever<br/>the limit allows.  MOE_EXPERT_GTT=0 disables the store on an APU; MOE_EXPERT_GTT_MLOCK=0 leaves it<br/>unlocked (diagnostic: reclaimable by design).  (--host-experts pinned\|pool are deprecated shorthands<br/>for the same budget.) |
@@ -5888,11 +5888,12 @@ index 37d3a158c..6bb1f3312 100644
  | `-ncmoe, --n-cpu-moe N` | keep the Mixture of Experts (MoE) weights of the LAST N trunk layers in the CPU (set<br/>LLAMA_HOST_EXPERTS_FROM_END=0 to restore the historical first-N placement)<br/>(env: LLAMA_ARG_N_CPU_MOE) |
 -| `--moe-cache-mib N` | GPU cache size in MiB for the MoE experts kept in the CPU, as a TOTAL across the devices that hold<br/>them (divided in proportion to the tensor split), or 0 to disable the cache (default: 0, disabled).<br/>This sizes THIS build's expert cache (per device: MOE_EXPERT_CACHE_MIB); upstream's llama_moe_cache is<br/>not used.  An explicit MOE_EXPERT_CACHE_MIB wins.  Refused below 2048 MiB/device<br/>(env: LLAMA_ARG_MOE_CACHE_MIB) |
 +| `--moe-cache-mib N` | GPU cache size in MiB for the MoE experts kept in the CPU, as a TOTAL across the devices that hold<br/>them (divided in proportion to the tensor split), or 0 to disable the cache (default: 0, disabled).<br/>This sizes THIS build's expert cache (per device: MOE_EXPERT_CACHE_MIB); upstream's llama_moe_cache is<br/>not used.  An explicit MOE_EXPERT_CACHE_MIB wins.  Small budgets down to 64 MiB/device are supported;<br/>on tight VRAM, --kv-window N reduces KV residency and frees space for the cache.<br/>(env: LLAMA_ARG_MOE_CACHE_MIB) |
++| `--moe-cache-host-mib N` | host RAM tier in MiB between the MoE cache and the model files, for models that do not fit in RAM. use with --moe-cache-mib or --moe-cache-fit, which picks it if not given. split among the GPUs like the cache (default: 0, disabled)<br/>(env: LLAMA_ARG_MOE_CACHE_HOST_MIB) |
  | `--moe-cache-cpu-share F` | accepted and IGNORED: upstream's share of its cache misses computed on the CPU.  This build decides<br/>which routed work the CPU does by workload size (GGML_OP_OFFLOAD_MIN_BATCH, per device), not by expert,<br/>so a value above 0 warns and changes nothing (default: 0)<br/>(env: LLAMA_ARG_MOE_CACHE_CPU_SHARE) |
- | `--moe-cache-fit` | pick the MoE cache arguments that are not given from the free memory and the CPUs: the experts kept in the CPU, --moe-cache-mib, --load-mode, --threads, --threads-batch, --ubatch-size and --batch-size<br/>(env: LLAMA_ARG_MOE_CACHE_FIT) |
+ | `--moe-cache-fit` | pick the MoE cache arguments that are not given from the free memory and the CPUs: the experts kept in the CPU, --moe-cache-mib, --moe-cache-host-mib, --load-mode, --threads, --threads-batch, --ubatch-size and --batch-size<br/>(env: LLAMA_ARG_MOE_CACHE_FIT) |
  | `-ncffn, --n-cpu-ffn N` | keep the dense FFN weights of the first N layers in the CPU<br/>(dense models; for MoE expert weights use --n-cpu-moe)<br/>(env: LLAMA_ARG_N_CPU_FFN) |
 diff --git a/tools/server/README.md b/tools/server/README.md
-index 4c61234fd..7054191b7 100644
+index 34147a33e..5500818c0 100644
 --- a/tools/server/README.md
 +++ b/tools/server/README.md
 @@ -56,6 +56,9 @@ For the full list of features, please refer to [server's changelog](https://gith
@@ -5905,7 +5906,7 @@ index 4c61234fd..7054191b7 100644
  | `-fa, --flash-attn [on\|off\|auto]` | set Flash Attention use ('on', 'off', or 'auto', default: 'auto')<br/>(env: LLAMA_ARG_FLASH_ATTN) |
  | `--perf, --no-perf` | whether to enable internal libllama performance timings (default: false)<br/>(env: LLAMA_ARG_PERF) |
  | `-e, --escape, --no-escape` | whether to process escapes sequences (\n, \r, \t, \', \", \\) (default: true) |
-@@ -79,13 +82,16 @@ For the full list of features, please refer to [server's changelog](https://gith
+@@ -79,13 +82,17 @@ For the full list of features, please refer to [server's changelog](https://gith
  | `-lm, --load-mode MODE` | model loading mode (default: auto)<br/>- auto: mmap, unless a device does not support it<br/>- none: no special loading mode<br/>- mmap: memory-map model (if mmap disabled, slower load but may reduce pageouts if not using mlock)<br/>- mlock: force system to keep model in RAM rather than swapping or compressing<br/>- mmap+mlock: mmap + force system to keep model in RAM rather than swapping or compressing<br/>  (mlock is a RESIDENCY request for the tensors the CPU reads -- a CPU-only or partly CPU-offloaded<br/>  model -- and for the load itself; it is not a read transport.  A fully offloaded model has nothing<br/>  left to keep resident, and host-resident MoE experts (--n-cpu-moe/-lme) are pinned by the expert<br/>  tier whatever this flag says, because an RDNA GPU has no XNACK)<br/>- dio: use DirectIO if available<br/>- buffered: mmap the model, but read host weights with buffered reads (a `pread` through the page<br/>  cache) instead of faulting them out of the mapping<br/><br/>(env: LLAMA_ARG_LOAD_MODE) |
  | `--host-experts MODE` | how to back host-resident MoE expert weights (--n-cpu-moe/--cpu-moe) (default: pinned)<br/>- pinned / auto: the device's pinned host buffer (ROCm_Host) - the only host master a no-XNACK GPU can read in place<br/>- pool: NO full pinned master - the weights stay in the read-only model mapping and every GPU read goes<br/>        through a bounded pinned host pool (MOE_HOST_POOL_MIB/FRAC, default MOE_HOST_POOL_FRAC=80% of<br/>        the host expert bytes, capped by MOE_HOST_POOL_RAM_PCT of MemAvailable).<br/>        Bounds the non-swappable footprint to the pool (the rest is reclaimable page cache) so a host<br/>        expert set larger than RAM can stream from disk; costs some prefill bandwidth.<br/>- mmap: removed on RDNA (a pageable host master faults; issue #116) |
  | `-lme, --limit-host-experts auto\|mirror\|N` | cap the NON-SWAPPABLE memory spent on MoE experts that are not in VRAM (default: auto)<br/>On a discrete GPU (host-resident experts, --n-cpu-moe/-ncmoe):<br/>- auto: pin the whole host expert set when it fits MOE_HOST_LIMIT_FRAC (default 80%) of the available<br/>        memory; otherwise no pinned master -- the experts stay in the read-only model mapping and the<br/>        bounded pinned pool (MOE_HOST_POOL_MIB/MOE_HOST_POOL_FRAC) serves the reads.  It is decided at<br/>        load, before any tensor is placed, and logged once.<br/>- N:    pin N GiB of host experts, spent on WHOLE tensors in descending hotness order (the persisted<br/>        expert heat map ranks them, so the bytes that are actually read are the ones that are pinned).<br/>        The rest stays in the model mapping.  An explicit N is honoured EXACTLY: the pool's<br/>        MOE_HOST_POOL_RAM_PCT ceiling scales only a DERIVED budget, never a number you typed.<br/>        N is refused only at or above 100% of the memory currently available (that memory cannot be<br/>        swapped out); between 85% and 100% it is accepted with a warning, and if headroom runs out the<br/>        pool's prewarm stops placing and the rest grows on demand.<br/>- mirror: the WHOLE host expert set, explicitly -- a covering pool, every expert resident (h=1.0000).<br/>        This is what `auto` resolves to on a box with memory to spare, but stated as a request instead of<br/>        inferred: neither MOE_HOST_LIMIT_FRAC nor MOE_HOST_POOL_RAM_PCT may scale it, and it is not<br/>        refused for exceeding the memory available -- an explicit mirror that does not fit is the<br/>        operator's call, not something to second-guess.<br/>On an integrated GPU (APU, one shared host/device memory pool) this is the SIZE OF THE REGISTERED GTT<br/>EXPERT STORE: a registered, huge-page region of host memory that the GPU reads in place, sliced into<br/>per-(tensor, expert) slots.  No -ncmoe is needed (host-expert offload is refused there), and the same<br/>budget and the same heat ranking apply -- N GiB spent on the hottest expert tables, the rest stays<br/>on its layer's device buffer:<br/>- auto: the whole expert set when it fits MOE_HOST_LIMIT_FRAC of MemAvailable (then nothing is ever<br/>        evicted), otherwise that ceiling as a bounded hot subset.<br/>- N:    exactly N GiB of registered GTT store (capped at the set).  N is refused only at or above 100%<br/>        of the memory currently available, for the same reason as above.<br/>- mirror: the whole expert set, explicitly (the physical lock/budget ceilings still apply to the<br/>        registered region, because it must be lockable to be a reservation).<br/>The store must be LOCKED to be a reservation: a registered-but-unlocked region is reclaimable under<br/>memory pressure (pages swapped, huge pages split, the next read 12-37x slower -- measured).  So the<br/>extent is clamped to RLIMIT_MEMLOCK (`ulimit -l`), and a model that only fits because of the store is<br/>REFUSED when it cannot be locked at all, rather than silently degrading.  `-lme auto` sizes to whatever<br/>the limit allows.  MOE_EXPERT_GTT=0 disables the store on an APU; MOE_EXPERT_GTT_MLOCK=0 leaves it<br/>unlocked (diagnostic: reclaimable by design).  (--host-experts pinned\|pool are deprecated shorthands<br/>for the same budget.) |
@@ -5920,10 +5921,11 @@ index 4c61234fd..7054191b7 100644
  | `-ncmoe, --n-cpu-moe N` | keep the Mixture of Experts (MoE) weights of the LAST N trunk layers in the CPU (set<br/>LLAMA_HOST_EXPERTS_FROM_END=0 to restore the historical first-N placement)<br/>(env: LLAMA_ARG_N_CPU_MOE) |
 -| `--moe-cache-mib N` | GPU cache size in MiB for the MoE experts kept in the CPU, as a TOTAL across the devices that hold<br/>them (divided in proportion to the tensor split), or 0 to disable the cache (default: 0, disabled).<br/>This sizes THIS build's expert cache (per device: MOE_EXPERT_CACHE_MIB); upstream's llama_moe_cache is<br/>not used.  An explicit MOE_EXPERT_CACHE_MIB wins.  Refused below 2048 MiB/device<br/>(env: LLAMA_ARG_MOE_CACHE_MIB) |
 +| `--moe-cache-mib N` | GPU cache size in MiB for the MoE experts kept in the CPU, as a TOTAL across the devices that hold<br/>them (divided in proportion to the tensor split), or 0 to disable the cache (default: 0, disabled).<br/>This sizes THIS build's expert cache (per device: MOE_EXPERT_CACHE_MIB); upstream's llama_moe_cache is<br/>not used.  An explicit MOE_EXPERT_CACHE_MIB wins.  Small budgets down to 64 MiB/device are supported;<br/>on tight VRAM, --kv-window N reduces KV residency and frees space for the cache.<br/>(env: LLAMA_ARG_MOE_CACHE_MIB) |
++| `--moe-cache-host-mib N` | host RAM tier in MiB between the MoE cache and the model files, for models that do not fit in RAM. use with --moe-cache-mib or --moe-cache-fit, which picks it if not given. split among the GPUs like the cache (default: 0, disabled)<br/>(env: LLAMA_ARG_MOE_CACHE_HOST_MIB) |
  | `--moe-cache-cpu-share F` | accepted and IGNORED: upstream's share of its cache misses computed on the CPU.  This build decides<br/>which routed work the CPU does by workload size (GGML_OP_OFFLOAD_MIN_BATCH, per device), not by expert,<br/>so a value above 0 warns and changes nothing (default: 0)<br/>(env: LLAMA_ARG_MOE_CACHE_CPU_SHARE) |
- | `--moe-cache-fit` | pick the MoE cache arguments that are not given from the free memory and the CPUs: the experts kept in the CPU, --moe-cache-mib, --load-mode, --threads, --threads-batch, --ubatch-size and --batch-size<br/>(env: LLAMA_ARG_MOE_CACHE_FIT) |
+ | `--moe-cache-fit` | pick the MoE cache arguments that are not given from the free memory and the CPUs: the experts kept in the CPU, --moe-cache-mib, --moe-cache-host-mib, --load-mode, --threads, --threads-batch, --ubatch-size and --batch-size<br/>(env: LLAMA_ARG_MOE_CACHE_FIT) |
  | `-ncffn, --n-cpu-ffn N` | keep the dense FFN weights of the first N layers in the CPU<br/>(dense models; for MoE expert weights use --n-cpu-moe)<br/>(env: LLAMA_ARG_N_CPU_FFN) |
-@@ -287,6 +293,7 @@ For the full list of features, please refer to [server's changelog](https://gith
+@@ -287,6 +294,7 @@ For the full list of features, please refer to [server's changelog](https://gith
  | `--spec-draft-cpu-moe, -cmoed, --cpu-moe-draft` | keep all Mixture of Experts (MoE) weights in the CPU for the draft model<br/>(env: LLAMA_ARG_SPEC_DRAFT_CPU_MOE) |
  | `--spec-draft-n-cpu-moe, --spec-draft-ncmoe, -ncmoed, --n-cpu-moe-draft N` | keep the Mixture of Experts (MoE) weights of the LAST N trunk layers in the CPU for the draft model<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_CPU_MOE) |
  | `--spec-draft-n-max N` | number of tokens to draft for speculative decoding (default: 3, max: 15)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_MAX) |
@@ -5931,12 +5933,12 @@ index 4c61234fd..7054191b7 100644
  | `--spec-draft-n-min N` | minimum number of draft tokens to use for speculative decoding (default: 0)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_MIN) |
  | `--spec-draft-n-ubatch N` | physical maximum batch size of the draft context, use a smaller value to spare VRAM (default: 0 - same as --n-ubatch)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_UBATCH) |
  | `--spec-draft-kv-window [auto\|N]` | MTP only: the draft context's own KV window, in cells per sequence -- 'auto', '0' (a full `-c` draft cache, the DEFAULT), or N cells (default: 0).  The draft context carries a KV of its own, sized `-c` (one draft layer: 256 MiB of a 27B at `-c 65536`, 1 GiB at `-c 262144`), although the drafter only reads its recent prefix; a window makes it a ring instead.  This is an APPROXIMATION the target verifies: a truncated draft is a slower run, never a wrong answer.  'auto' is THE CAP OR NOTHING -- 65536 cells, or no window at all when 65536 would not leave a batch of room below every sequence's own context.  OFF by default since r247: a window the request outgrows costs draft acceptance AND a per-step cost past the ring wrap (measured -9.7 % of MTP decode on a tensor split at 105k tokens; benchmarks/mtp-draft-window-depth.md), so 'auto' and N are a conscious opt-in.  Formerly the LLAMA_SPEC_DRAFT_WINDOW env var<br/>(env: LLAMA_ARG_SPEC_DRAFT_KV_WINDOW) |
-@@ -301,10 +308,12 @@ For the full list of features, please refer to [server's changelog](https://gith
+@@ -301,10 +309,12 @@ For the full list of features, please refer to [server's changelog](https://gith
  | `--spec-draft-device, -devd, --device-draft <dev1,dev2,..>` | comma-separated list of devices to use for offloading the draft model (none = don't offload, default: follows --device)<br/>use --list-devices to see a list of available devices |
  | `--spec-draft-ngl, -ngld, --gpu-layers-draft, --n-gpu-layers-draft N` | max. number of draft model layers to store in VRAM, either an exact number, 'auto', or 'all' (default: auto)<br/>(env: LLAMA_ARG_N_GPU_LAYERS_DRAFT) |
  | `--spec-draft-model, -md, --model-draft FNAME` | draft model for speculative decoding (default: unused)<br/>(env: LLAMA_ARG_SPEC_DRAFT_MODEL) |
 -| `--spec-type none,draft-simple,draft-eagle3,draft-mtp,draft-dflash,draft-dspark,draft-dflash2,draft-lilicorr,ngram-simple,ngram-map-k,ngram-map-k4v,ngram-mod,ngram-cache` | comma-separated list of types of speculative decoding to use (default: none)<br/><br/>(env: LLAMA_ARG_SPEC_TYPE) |
-+| `--spec-type none,draft-simple,draft-eagle3,draft-mtp,draft-mtp-adaptive,draft-dflash,draft-dspark,draft-dflash2,draft-lilicorr,ngram-simple,ngram-map-k,ngram-map-k4v,ngram-mod,ngram-v2,ngram-cache` | comma-separated list of types of speculative decoding to use (default: none)<br/><br/>(env: LLAMA_ARG_SPEC_TYPE) |
++| `--spec-type none,draft-simple,draft-eagle3,draft-mtp,draft-mtp-adaptive,draft-dfly,draft-dflash,draft-dspark,draft-dflash2,draft-lilicorr,ngram-simple,ngram-map-k,ngram-map-k4v,ngram-mod,ngram-v2,ngram-cache` | comma-separated list of types of speculative decoding to use (default: none)<br/><br/>(env: LLAMA_ARG_SPEC_TYPE) |
  | `--spec-ngram-mod-n-min N` | minimum number of ngram tokens to use for ngram-based speculative decoding (default: 48) |
  | `--spec-ngram-mod-n-max N` | maximum number of ngram tokens to use for ngram-based speculative decoding (default: 64) |
  | `--spec-ngram-mod-n-match N` | ngram-mod lookup length (default: 24) |
@@ -5946,7 +5948,7 @@ index 4c61234fd..7054191b7 100644
  | `--spec-ngram-simple-size-m N` | ngram size M for ngram-simple speculative decoding, length of draft m-gram (default: 48) |
  | `--spec-ngram-simple-min-hits N` | minimum hits for ngram-simple speculative decoding (default: 1) |
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 321992256..c577ecdcc 100644
+index 7d7bdcd4e..968fda9dc 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -1199,6 +1199,10 @@ public:
@@ -5976,7 +5978,7 @@ index 321992256..c577ecdcc 100644
      // rotating start for the fair-share walk, so the tie-break is not always slot 0
      int32_t slot_next = 0;
  
-@@ -2002,11 +2015,12 @@ private:
+@@ -2010,11 +2023,12 @@ private:
          // the prompt admission policy, so a log always says which one ran (wip/session-scheduling)
          // `chunk` is the cap on a step that carries decode work; a step with no decoder waiting takes the
          // whole window (`no-decode = n_batch`), which is why the chunk is not a throughput setting.
@@ -5991,7 +5993,7 @@ index 321992256..c577ecdcc 100644
  
          // initialize slots
          for (int i = 0; i < params_base.n_parallel; i++) {
-@@ -2891,6 +2905,55 @@ private:
+@@ -2899,6 +2913,55 @@ private:
          compact_solo_slot();
      }
  
@@ -6047,7 +6049,7 @@ index 321992256..c577ecdcc 100644
      // Max-min fair (water-filling) split of the prompt window across the slots that still have prompt tokens
      // to place.  Each pass gives every remaining slot budget/n_active tokens; a slot that needs less leaves
      // the difference in the pool, and the pool is shared again among the slots that can still use it.  The
-@@ -2950,6 +3013,10 @@ private:
+@@ -2958,6 +3021,10 @@ private:
              remaining[k] = r;
          }
  
@@ -6058,7 +6060,7 @@ index 321992256..c577ecdcc 100644
          // No permanent starvation: even when the decode tokens have committed the whole window (only
          // possible when n_parallel is at or above n_batch), every active prompt still gets one token.  The
          // batch then exceeds n_batch by at most n_active tokens and the outer llama_process() loop splits it
-@@ -6105,7 +6172,19 @@ private:
+@@ -6114,7 +6181,19 @@ private:
                          //  - 4 + n_ubatch
                          //  - 4
                          // ref: https://github.com/ggml-org/llama.cpp/pull/20288
@@ -6079,7 +6081,7 @@ index 321992256..c577ecdcc 100644
                              static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
  
                              bool should_break = false;
-@@ -7520,7 +7599,33 @@ static json get_res_models(const server_context_meta & meta) {
+@@ -7529,7 +7608,33 @@ static json get_res_models(const server_context_meta & meta) {
      };
  }
  
@@ -6114,7 +6116,7 @@ index 321992256..c577ecdcc 100644
      // note: do NOT use ctx_server here, otherwise it's not possible to use this during sleep
  
      task_params tparams;
-@@ -7558,6 +7663,9 @@ static json get_res_props(const server_context_meta & meta, const common_params
+@@ -7567,6 +7672,9 @@ static json get_res_props(const server_context_meta & meta, const common_params
          { "is_sleeping",                 is_sleeping },
          { "cors_proxy_enabled",          params.ui_mcp_proxy },
      };
@@ -6124,7 +6126,7 @@ index 321992256..c577ecdcc 100644
  
      if (!params.server_connect_code.empty()) {
          props["connect_code"] = params.server_connect_code;
-@@ -7758,7 +7866,7 @@ void server_routes::init_routes() {
+@@ -7767,7 +7875,7 @@ void server_routes::init_routes() {
              std::unique_lock<std::mutex> lock(mutex_cache);
              res->ok(cached_props);
          } else {
@@ -6133,7 +6135,7 @@ index 321992256..c577ecdcc 100644
          }
          return res;
      };
-@@ -9225,7 +9333,7 @@ void server_routes::update_cached_responses(bool is_sleeping) {
+@@ -9241,7 +9349,7 @@ void server_routes::update_cached_responses(bool is_sleeping) {
  
      if (is_sleeping) {
          cached_models  = get_res_models(*meta);
@@ -6143,10 +6145,10 @@ index 321992256..c577ecdcc 100644
  
          should_reset_buckets = false;
 diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
-index b1c879a45..6b746229a 100644
+index d619a6603..04e1a3eba 100644
 --- a/tools/server/server-slot-sched.cpp
 +++ b/tools/server/server-slot-sched.cpp
-@@ -869,6 +869,7 @@ std::string server_prompt_cache_disk_compat(const common_params & params, uint64
+@@ -902,6 +902,7 @@ std::string server_prompt_cache_disk_compat(const common_params & params, uint64
      compat_add(buf, params.n_batch);
      compat_add(buf, params.n_ubatch);
      compat_add(buf, params.wmma_verify);

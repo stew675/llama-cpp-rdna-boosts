@@ -1,18 +1,62 @@
 # HANDOFF — campaign `upstream-rebase-261231`
 
-**Updated 2027-01-01 (HOP-1..HOP-6 done).**  `carry` tip `b310e8d63` (tree `db3d9ffec50bedd7b6f9860d5d3b2dcc179b9972`) on upstream `12994e6f6`.
-HOP-1 12 commits, HOP-2 9, HOP-3 30, HOP-4 20, HOP-5 28, HOP-6 13 carried (111 of 139). Every hop: preserve PASS (0 LOST), build rc 0 on gfx1201/gfx1100/gfx1151, coherence `7e6229b260f6`, KLD PASS, FA matrix pass, width probe PASS, shlib OK. Trees recorded at each hop in LEDGER.md; evidence rows in `gate-evidence.sh` for tree `db3d9ff...`.
+**Updated 2027-01-01 (HOP-7 done, HOP-8 structural stop + re-cut at `9965d267d`).**
+`~/llama.cpp`: `master` `2836c22f3` (pristine); `rebase-261231/up` `9965d267d`;
+`rebase-261231/carry` `940f92319` tree `8b48e4962655eed3c601c1048078712b5f563f32`;
+`rebase-261231/set` `ad12934e7` **same tree** `8b48e496...` (21 blocks on pristine `9965d267d`);
+`rdna-boosts` untouched `42ffd8504`.
+Delivery repo branch `rebase-270101`: **r723 rung** committed/pushed:
+`release.json` `v20-9965d267d-r723`, base `9965d267d`, base_tree `a7041a60632d4e572d3881394ff257e3dddaa49a`,
+derived tip `bc628a98e`, tree `8b48e4962655eed3c601c1048078712b5f563f32`, 20 official + `0300` = 21 default, 0 optional.
 
-**Next: HOP-7** (`12994e6f6..87e4d57f6`, ordinals 113-137) — mostly jinja/mtmd/metal/vulkan/opencl plus `7d9b57b78` DFly2 quantized KV/mmproj (6 shared files: `common/arg.cpp`, `src/llama-context.{cpp,h}`, `src/llama-cparams.h`, `src/llama-graph.{cpp,h}`) and `621e704f5` vulkan MoE-cache ops. Then **HOP-8** (`87e4d57f6..2836c22f3`, ordinals 138-139: `9965d267d` graph arenas per topology — expected structural stop second only to none so far — and `2836c22f3` opencl Adreno fix).
+**Carried: 138 of 139 upstream commits** (HOP-1..HOP-7 + `9965d267d`). Only `2836c22f3` (opencl Adreno fix) remains.
 
-**HOP-6 carried / resolved:**
-- `f9400339c` DFly2 native drafting (15 shared): unioned `COMMON_SPECULATIVE_TYPE_DRAFT_DFLY` with delivery `DRAFT_MTP_ADAPTIVE` + `NGRAM_V2` (count 16, type map/to_str/config); `dfly_capture` called in both the main decode extraction and the delivery `extract_outputs` two-lane lambda (using `n_tokens_prev_l`); encode guard union; includes deduped.  **Delivery seam fix**: `sched_alt_for()` puts a `ctx_other` draft batch with outputs on the second scheduler, and `encode()`'s `sched_alt_restore()` swaps that graph result into `gf_res_prev_active_alt`; `dfly_draft()` now accepts whichever slot carries `t_dfly_tokens`/`t_dfly_conf` (works with `LLAMA_DRAFT_SCHED2=0` too).  `test-llama-archs -a hy_v4_next_dfly -b CPU` schema 1/2 outputs/all-tokens **all PASS**.
-- `12994e6f6` FA F16 accumulator overflow (#36325): `FATTN_KQ_SUM_LIMIT` / `fattn_limit_KQ_sum` unioned into `fattn-common.cuh`, applied in `fattn-tile.cuh`, `fattn-mma-f16.cuh` and the delivery's padded GQA-6 fold copy (`fattn-tile-gqa6-fold.cuh`).  **Width-purity fix**: the rescale is applied only on tiles that actually have a visible cell for the column; unconditional application on fully-masked trailing KV tiles made F16 VKQ rescale a width/extent-dependent number of times (boundary W=4 vs W=8 maxdiff `0.159474`, width probe FAIL).  Now width probe flat+boundary maxdiff 0 PASS; KLD **0.000709 / 98.941 %** PASS (moved from 0.000000 by the upstream rescale's arithmetic, within limits).
-- Carry fixups: `--moe-cache-mib` positive value sets `common_params::moe_cache_mib_arg` so upstream `--moe-cache-host-mib`'s dependency check accepts it while the delivery translation leaves `moe_cache_size` 0 (`test-arg-parser` PASS); regenerated `tools/{cli,completion,server}/README.md` for `--moe-cache-host-mib` (HOP-2) and `draft-dfly` (HOP-6) (`check-gen-docs.sh` PASS).
+## Priority: TODO #514 (FA #36325 overflow rescale) — fixed, awaiting maintainer confirmation to close
+- Implemented accumulator-driven trigger in `fattn-common.cuh`, `fattn-mma-f16.cuh`, `fattn-tile.cuh`,
+  `fattn-tile-gqa6-fold.cuh`: scan the F16 VKQ accumulator only once the row sum passes 8.0, raise
+  `KQ_max` by log(2) only when an accumulator element exceeds 8192.0 (1/8 of F16 max); keeps the
+  visible-cell width-purity guard.  Replaces upstream's row-sum > 2.0 trigger.
+- Canonical `gate-prefill-logits.sh` restored to **0.000000 / 100.000 %** (was 0.000709/98.941 % on HOP-6).
+- Width probe flat+boundary maxdiff 0 PASS; `FLASH_ATTN_EXT` 8243/8243 (fixup tree) and 8271/8271 (HOP-7/union);
+  gfx1100 `gate-gqa6-fold` PASS (census 1/0, text `ca199dcf8218`, off/fold KLD 0.000001/100 %).
+- No default-on logit movement remains -> no `scripts/numeric-defaults.tsv` row required.
+- **TODO #514 left OPEN pending the maintainer's confirmation** (AGENTS rule 16); do not close unconfirmed.
 
-**Owed at the re-cut (no structural re-cut yet; patch set is still r722 on `96585a55b`):**
-- Fold the three carry fixups / unions into their owning blocks: common.h + arg.cpp `--moe-cache-mib` marker/validation; generated CLI docs into the last official block touching `common/arg.cpp` (never `0300`); FA visibility fix in `fattn-common/tile/mma` and block `0005`'s GQA-6 fold copy; `llama-context.cpp` DFly2 alt-scheduler slot fix (owner at re-cut).
-- Existing Q2 deferrals unchanged (TODO #513(a)-(c)): upstream HIP WMMA mmq-few rewrite, MMVQ config refactor, fusion_count label parity.
-- **TODO #514 (filed at maintainer request, 2027-01-01):** follow up the HOP-6 canonical KLD regression `0.000000 / 100.000 %` -> `0.000709 / 98.941 %` caused by upstream `12994e6f6`'s FA F16-accumulator rescale (`FATTN_KQ_SUM_LIMIT 2.0f`).  The threshold fires on ordinary long-context tiles; investigate an overflow-driven trigger (or other way to restore 0.000000 / 100.000 % while keeping the F16-overflow protection), instrument/A-B the rescale, keep width purity and gfx1100 `gate-gqa6-fold`, and if any default-on logit movement remains classify it in `scripts/numeric-defaults.tsv` with the maintainer's decision before accepting.  The current HOP-6 PASS is within gate limits but the maintainer is not happy with the move.
+## HOP-7 (`12994e6f6..87e4d57f6`, 25 commits) — DONE
+- Carry tip `f0f5dd95b`, tree `26e752da6d18de770f50c2f59c690a566d187278`.
+- `7d9b57b78` DFly2 quantized KV/mmproj unioned in `src/llama-graph.{cpp,h}` and `src/llama-context.cpp`
+  (`self_k_rot{,_mla}` fields; kept delivery `build_attn_inp_kq_mask(mctx, ubatch, cparams, false)` signature).
+- `621e704f5` vulkan MoE-cache ops unioned; `test-llama-archs.cpp` keeps `load_mode=LLAMA_LOAD_MODE_NONE`
+  alongside delivery lazy args.  `f48be4fe7` mtmd batching; jinja/metal/opencl auto-merged.
+- preserve PASS (0 LOST, FA 7742); builds rc 0 local/fingon(gfx1100)/halo(gfx1151); coherence `7e6229b260f6`
+  (local 4B 3-GPU tensor + halo 4B), fingon 9B `0fcee4c7c9cb`; KLD 0.000000/100.000 %; FA 8271/8271;
+  gfx1100 `gate-gqa6-fold` PASS; test-jinja/test-mtmd-model/test-mtmd-impl/test-arg-parser/test-chat/
+  test-llama-archs hy_v4_next_dfly PASS; shlib 16/16; gen-docs OK; evidence rows on tree `26e752...`.
 
-**Verified on tree `db3d9ff...` (`b310e8d63`):** preserve PASS (0 LOST, FA 7742); local/fingon/halo builds rc 0; coherence 4B `111 chars sha=7e6229b260f6` (3-GPU tensor) and halo 4B same, fingon 9B `0fcee4c7c9cb`; canonical KLD `0.000709 / 98.941 %`; `FLASH_ATTN_EXT` `8243/8243`; width probe flat+boundary PASS; `gate-gqa6-fold` PASS on gfx1100 (default/kill text `ca199dcf8218` identical, census 1/0, off/fold KLD `0.000001 / 100.000 %`); test-arg-parser, test-server-component, test-chat, test-mtmd-impl PASS; shlib 16/16; gen-docs OK; GPU journals clean.
+## HOP-8 structural stop + re-cut at `9965d267d` — DONE
+- `9965d267d` (graph arenas per topology `#31156`) conflicted in `src/llama-context.cpp/.h` across delivery seams;
+  aborted before staging, set `up` = `9965d267d`, resolved the union on carry commit `940f92319` tree `8b48e496...`.
+- Union design: upstream topology-keyed `gf_res_arena` vector + per-arena child scheduler (for normal contexts) with
+  delivery alt/lane schedulers retained (`gf_res_scheds` off for `ctx_other`, MTP, two-lane, tensor, pipeline);
+  `gf_res_last` for DFly2; `graph_params` takes scheduler override and inline callback; `graph_compute` takes the
+  graph's scheduler; `sched_owner` tracks each arena's scheduler; `gf_res_invalidate` clears active/alt/lane/last.
+- Re-cut: reverse-applied the r722 patches from the union tree (T-75) to build 21 rungs on pristine `9965d267d`,
+  then `make-patches.sh` + `make-release.sh --base 9965d267d --base-tree a7041a60... --release v20-9965d267d-r723
+  --fork ~/llama.cpp`.  Set tree `8b48e496...` == carry tree.
+- `validate-set.sh` PASS (strict 21/21; rung 0 unexplained / 0 loss / 0 shrunk / 0 moved, 29 new; closure 22 within
+  ratchet 32; block syntax 73 within 76; hub churn code-only; credit 0 debt; numeric policy OK).
+- Local build rc 0; coherence `7e6229b260f6`; canonical KLD **0.000000/100.000 %**; FA **8271/8271**; shlib 16/16;
+  gen-docs OK; evidence recorded on tree `8b48e496...`.  Remote fingon/halo trees are still HOP-7 `26e752...`;
+  union tree local validation only (remote not rebuilt after the 9965 union — next session should sync if needed).
+
+## Owed / next
+1. Carry the last commit `2836c22f3` (opencl Adreno fix, no delivery overlap):
+   `cd ~/llama.cpp && git checkout rebase-261231/carry && git branch -f rebase-261231/up 2836c22f3 &&`
+   `~/llama-cpp-rdna-boosts/wip/upstream-rebase-261231/tools/hop.sh 9965d267d..2836c22f3`
+   then preserve build/coherence/KLD/FA (no re-cut needed unless a structural issue; if re-cut at 2836, fold by
+   ownership and update release.json).
+2. Ask maintainer confirmation to close TODO #514.
+3. At the tip only with explicit maintainer approval: merge `rebase-270101` to `main`, `scripts/fork-refresh.sh`
+   (personal fork `rdna-boosts` only, never upstream), next tag `v20-2836c22f3-r724` (or revision from tag list),
+   GitHub Release, verify containers with `scripts/build-containers.sh --verify-only` after radiance worker.
+4. `release.json` currently `v20-9965d267d-r723`; no tag cut (rung only).

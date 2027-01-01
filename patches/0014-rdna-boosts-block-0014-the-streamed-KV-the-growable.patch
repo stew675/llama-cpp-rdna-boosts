@@ -1,4 +1,4 @@
-From 80606dec19b4484ec70bdbe51d990939c524d3ee Mon Sep 17 00:00:00 2001
+From e8c8bb57877ef1e19bd7a4d1be585abe2ed0e443 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:54 -0600
 Subject: [PATCH 14/20] rdna-boosts: block 0014: the streamed KV: the growable
@@ -85,7 +85,7 @@ r658 (block split for contributor PR #665): `cells_move()` also calls `kv_pool_i
 ---
  common/CMakeLists.txt                         |    3 +
  common/common.cpp                             |  451 +-
- common/common.h                               |  204 +-
+ common/common.h                               |  205 +-
  common/fit-draft-balance.h                    |  313 +
  common/fit.cpp                                | 1289 ++++-
  common/fit.h                                  |   12 +
@@ -102,7 +102,7 @@ r658 (block split for contributor PR #665): `cells_move()` also calls `kv_pool_i
  ggml/src/ggml-cuda/fattn.cu                   |   52 +-
  ggml/src/ggml-cuda/ggml-cuda-vmm-region.cu    |  155 +-
  ggml/src/ggml-cuda/ggml-cuda-vmm-region.h     |    7 +
- ggml/src/ggml-cuda/ggml-cuda.cu               | 5126 ++++++++++++++++-
+ ggml/src/ggml-cuda/ggml-cuda.cu               | 5127 ++++++++++++++++-
  ggml/src/ggml-cuda/kv-pool.cu                 |    5 +
  ggml/src/ggml-cuda/mmvq.cu                    |  619 +-
  ggml/src/ggml-cuda/mmvq.cuh                   |    3 +
@@ -131,7 +131,7 @@ r658 (block split for contributor PR #665): `cells_move()` also calls `kv_pool_i
  tests/test-recurrent-state-depth.cpp          |    1 +
  tests/test-spec-type-exclusion.cpp            |   83 +
  tests/test-speculative-adaptive.cpp           |  235 +
- 48 files changed, 10820 insertions(+), 653 deletions(-)
+ 48 files changed, 10822 insertions(+), 653 deletions(-)
  create mode 100644 common/fit-draft-balance.h
  create mode 100644 tests/test-fit-draft-balance.cpp
 
@@ -150,7 +150,7 @@ index 592758d21..517d3f8c0 100644
      fit.h
      file-lock.cpp
 diff --git a/common/common.cpp b/common/common.cpp
-index 1e534a8dd..fe3ca4187 100644
+index da982b9bd..88625df2c 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
 @@ -6,7 +6,9 @@
@@ -393,7 +393,7 @@ index 1e534a8dd..fe3ca4187 100644
  }
  
  void common_moe_cache_fit(common_params & params) {
-@@ -1807,11 +1984,52 @@ void common_moe_cache_fit(common_params & params) {
+@@ -1957,11 +2134,52 @@ void common_moe_cache_fit(common_params & params) {
      }
  }
  
@@ -450,7 +450,7 @@ index 1e534a8dd..fe3ca4187 100644
      pimpl(new impl{}) {
      common_moe_cache_fit(params);
  
-@@ -2000,6 +2218,14 @@ common_init_result::common_init_result(common_params & params, bool model_only)
+@@ -2150,6 +2368,14 @@ common_init_result::common_init_result(common_params & params, bool model_only)
                          draft_reserve.note.empty() ? "not derivable" : draft_reserve.note.c_str());
              }
          }
@@ -465,7 +465,7 @@ index 1e534a8dd..fe3ca4187 100644
          llama_model_moe_cache_preflight(model, aux_bytes);
      }
  
-@@ -2145,8 +2371,13 @@ common_init_result::common_init_result(common_params & params, bool model_only)
+@@ -2295,8 +2521,13 @@ common_init_result::common_init_result(common_params & params, bool model_only)
  llama_model * common_init_result::model() {
      return pimpl->model.get();
  }
@@ -479,7 +479,7 @@ index 1e534a8dd..fe3ca4187 100644
  }
  
  llama_context * common_init_result::context() {
-@@ -2178,25 +2409,159 @@ static void common_batch_set_zero_state(common_batch & batch, const llama_model
+@@ -2328,25 +2559,159 @@ static void common_batch_set_zero_state(common_batch & batch, const llama_model
      }
  }
  
@@ -641,7 +641,7 @@ index 1e534a8dd..fe3ca4187 100644
  
      llama_model * model = res->model();
      if (model == NULL) {
-@@ -2431,7 +2796,14 @@ void common_memory::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, lla
+@@ -2581,7 +2946,14 @@ void common_memory::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, lla
  }
  
  bool common_memory::seq_park(llama_seq_id seq_id, bool park) const {
@@ -656,7 +656,7 @@ index 1e534a8dd..fe3ca4187 100644
  bool common_memory::seq_compact(llama_seq_id seq_id) const {
      if (!ctx_tgt) {
          return false;
-@@ -2474,12 +2846,22 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
+@@ -2624,12 +2996,22 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
  // the bench tools load the model themselves and never call it.
  static void common_apply_backend_options(const common_params & params) {
      if (params.wmma_verify == 0) {
@@ -679,7 +679,7 @@ index 1e534a8dd..fe3ca4187 100644
  
      if (!params.devices.empty()) {
          mparams.devices = params.devices.data();
-@@ -2492,7 +2874,19 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+@@ -2642,7 +3024,19 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
      mparams.lazy_mode = params.lazy_mode;
      mparams.lazy_size_mib      = params.lazy_size_mib;
      mparams.lazy_threshold_mib = params.lazy_threshold_mib;
@@ -699,7 +699,7 @@ index 1e534a8dd..fe3ca4187 100644
      mparams.tensor_split    = params.tensor_split;
      mparams.check_tensors   = params.check_tensors;
      mparams.use_extra_bufts = !params.no_extra_bufts;
-@@ -2516,6 +2910,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+@@ -2666,6 +3060,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
      mparams.progress_callback_user_data = params.load_progress_callback_user_data;
      mparams.no_alloc                    = params.no_alloc;
      mparams.load_mtp                    = params.load_mtp || std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
@@ -707,7 +707,7 @@ index 1e534a8dd..fe3ca4187 100644
  
      return mparams;
  }
-@@ -2533,21 +2928,53 @@ struct llama_model * common_model_load(const std::vector<std::string> & paths, c
+@@ -2683,21 +3078,53 @@ struct llama_model * common_model_load(const std::vector<std::string> & paths, c
      return llama_model_load_from_splits(c_paths.data(), c_paths.size(), mparams);
  }
  
@@ -761,7 +761,7 @@ index 1e534a8dd..fe3ca4187 100644
      cparams.n_outputs_max     = std::max(params.n_outputs_max, 0);
      cparams.n_outputs_max_per_seq = std::max(params.n_outputs_max_per_seq, 0);
      cparams.n_batch           = params.n_batch;
-@@ -2574,6 +3001,16 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+@@ -2724,6 +3151,16 @@ struct llama_context_params common_context_params_to_llama(const common_params &
      cparams.op_offload        = !params.no_op_offload;
      cparams.swa_full          = params.swa_full;
      cparams.kv_unified        = params.kv_unified;
@@ -778,7 +778,7 @@ index 1e534a8dd..fe3ca4187 100644
  
      cparams.type_k   = params.cache_type_k;
      cparams.type_v   = params.cache_type_v;
-@@ -2693,6 +3130,8 @@ std::vector<llama_token> common_tokenize(
+@@ -2844,6 +3281,8 @@ std::vector<llama_token> common_tokenize(
          result.resize(n_tokens);
      }
      return result;
@@ -788,7 +788,7 @@ index 1e534a8dd..fe3ca4187 100644
      const struct llama_vocab * vocab,
             const std::string & text,
 diff --git a/common/common.h b/common/common.h
-index fa1ca7263..a970b74cd 100644
+index 82947d5eb..7d4e654f3 100644
 --- a/common/common.h
 +++ b/common/common.h
 @@ -21,6 +21,7 @@
@@ -799,7 +799,7 @@ index fa1ca7263..a970b74cd 100644
  #include <new>
  
  #if defined(__APPLE__)
-@@ -180,20 +181,22 @@ enum common_params_sampling_config : uint64_t {
+@@ -180,20 +181,23 @@ enum common_params_sampling_config : uint64_t {
  };
  
  enum common_speculative_type {
@@ -814,18 +814,19 @@ index fa1ca7263..a970b74cd 100644
 -    COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE,   // simple self-speculative decoding based on n-grams
 -    COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K,    // self-speculative decoding with n-gram keys only
 -    COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V,  // self-speculative decoding with n-gram keys and 4 m-gram values
-+    COMMON_SPECULATIVE_TYPE_NONE,                   // no speculative decoding
-+    COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE,            // standalone draft model speculative decoding
-+    COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3,            // Eagle3 speculative decoding
-+    COMMON_SPECULATIVE_TYPE_DRAFT_MTP,               // Multi-token prediction
-+    COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE,      // MTP with adaptive draft depth (delivery block 02)
-+    COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH,            // DFlash speculative decoding
-+    COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK,            // DSpark speculative decoding (DFlash + Markov head)
-+    COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2,           // DFlash2 speculative decoding (DFlash + selector)
-+    COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR,          // LiliCorr speculative decoding (DFlash + scorer)
-+    COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE,            // simple self-speculative decoding based on n-grams
-+    COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K,             // self-speculative decoding with n-gram keys only
-+    COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V,           // self-speculative decoding with n-gram keys and 4 m-gram values
++    COMMON_SPECULATIVE_TYPE_NONE,                     // no speculative decoding
++    COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE,             // standalone draft model speculative decoding
++    COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3,             // Eagle3 speculative decoding
++    COMMON_SPECULATIVE_TYPE_DRAFT_MTP,                // Multi-token prediction
++    COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE,       // MTP with adaptive draft depth (delivery block 02)
++    COMMON_SPECULATIVE_TYPE_DRAFT_DFLY,               // HY4 Flash DFly2 speculative decoding
++    COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH,             // DFlash speculative decoding
++    COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK,             // DSpark speculative decoding (DFlash + Markov head)
++    COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2,            // DFlash2 speculative decoding (DFlash + selector)
++    COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR,           // LiliCorr speculative decoding (DFlash + scorer)
++    COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE,             // simple self-speculative decoding based on n-grams
++    COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K,              // self-speculative decoding with n-gram keys only
++    COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V,            // self-speculative decoding with n-gram keys and 4 m-gram values
      COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
 -    COMMON_SPECULATIVE_TYPE_NGRAM_CACHE,    // self-speculative decoding with 3-level n-gram cache
 -    COMMON_SPECULATIVE_TYPE_COUNT           // number of types, unknown type
@@ -835,7 +836,7 @@ index fa1ca7263..a970b74cd 100644
  };
  
  // Grammar type enumeration
-@@ -374,9 +377,14 @@ struct common_params_speculative_draft {
+@@ -375,9 +379,14 @@ struct common_params_speculative_draft {
  
      int32_t n_ubatch = 0; // physical batch size of the draft context (0 - use the target's n_ubatch)
      // `--spec-draft-n-cpu-moe N`: see `common_params::n_cpu_moe`
@@ -850,7 +851,7 @@ index fa1ca7263..a970b74cd 100644
      bool cache_type_k_set = false;
      bool cache_type_v_set = false;
  
-@@ -389,6 +397,7 @@ struct common_params_speculative_draft {
+@@ -390,6 +399,7 @@ struct common_params_speculative_draft {
      // DEFAULT 0 since r247: a window below the depth the request reaches costs decode (measured -9.7 % of
      // MTP decode on a tensor split at 105k tokens), and the default path must not carry a placement
      // decision.  `auto` and `N` are a conscious opt-in; see benchmarks/mtp-draft-window-depth.md.
@@ -858,7 +859,7 @@ index fa1ca7263..a970b74cd 100644
  
      common_cpu_params cpuparams;
      common_cpu_params cpuparams_batch;
-@@ -405,7 +414,10 @@ struct common_params_speculative_ngram_mod {
+@@ -406,7 +416,10 @@ struct common_params_speculative_ngram_mod {
      int32_t n_min = 48;
  };
  
@@ -869,7 +870,7 @@ index fa1ca7263..a970b74cd 100644
  };
  
  struct common_params_speculative_ngram_map {
-@@ -429,6 +441,7 @@ struct common_params_speculative {
+@@ -430,6 +443,7 @@ struct common_params_speculative {
      common_params_speculative_draft draft;
  
      common_params_speculative_ngram_mod ngram_mod;
@@ -877,7 +878,7 @@ index fa1ca7263..a970b74cd 100644
      common_params_speculative_ngram_map ngram_simple;
      common_params_speculative_ngram_map ngram_map_k;
      common_params_speculative_ngram_map ngram_map_k4v;
-@@ -439,21 +452,101 @@ struct common_params_speculative {
+@@ -440,21 +454,101 @@ struct common_params_speculative {
          return !draft.mparams.empty();
      }
  
@@ -984,7 +985,7 @@ index fa1ca7263..a970b74cd 100644
      }
  };
  
-@@ -545,6 +638,19 @@ struct common_params {
+@@ -546,6 +640,19 @@ struct common_params {
      int64_t lazy_threshold_mib = 4096; // --lazy-threshold N: auto lazy-mode cutoff MiB
  
      // how host-resident expert weights (`-ncmoe`/`-cmoe`) are backed when the model is mmap'd
@@ -1004,7 +1005,7 @@ index fa1ca7263..a970b74cd 100644
  
      common_cpu_params cpuparams;
      common_cpu_params cpuparams_batch;
-@@ -633,6 +739,8 @@ struct common_params {
+@@ -634,6 +741,8 @@ struct common_params {
      bool swa_full          = false; // use full-size SWA cache (https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055)
      bool kv_unified        = false; // enable unified KV cache
  
@@ -1013,7 +1014,7 @@ index fa1ca7263..a970b74cd 100644
      bool drop_compute_buffers = true;
  
      bool input_prefix_bos  = false; // prefix BOS to user inputs, preceding input_prefix
-@@ -651,6 +759,16 @@ struct common_params {
+@@ -652,6 +761,16 @@ struct common_params {
      ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
      ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
      ggml_type act_type     = GGML_TYPE_F32; // activation data type (BF16 only where supported)
@@ -1029,9 +1030,9 @@ index fa1ca7263..a970b74cd 100644
 +    int32_t kv_resident_cells = 0;
  
      size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
-     float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
-@@ -668,6 +786,11 @@ struct common_params {
-         bool cpu_share     = false;
+     bool   moe_cache_mib_arg   = false; // --moe-cache-mib was given a positive value (delivery: translated to MOE_EXPERT_CACHE_MIB_TOTAL, so moe_cache_size stays 0)
+@@ -673,6 +792,11 @@ struct common_params {
+         bool host_size     = false;
      } moe_cache_fit_keep;
  
 +    // block 07 (r290): the verify band's WMMA iu8 floor in columns -- the first verify width that takes the
@@ -1042,7 +1043,7 @@ index fa1ca7263..a970b74cd 100644
  
      common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
  
-@@ -718,6 +841,15 @@ struct common_params {
+@@ -723,6 +847,15 @@ struct common_params {
      int32_t cache_disk_max_size_mib = -1;       // -1 = no limit
      int32_t cache_disk_min_tokens = 1024;          // shorter prompts are not saved to disk
  
@@ -1058,7 +1059,7 @@ index fa1ca7263..a970b74cd 100644
  
      // llama-connect params
      bool        server_connect      = false;
-@@ -1003,6 +1135,32 @@ std::string common_get_env(const std::string & name);
+@@ -1008,6 +1141,32 @@ std::string common_get_env(const std::string & name);
  void        common_set_env(const std::string & name, const std::string & value);
  
  //
@@ -1091,7 +1092,7 @@ index fa1ca7263..a970b74cd 100644
  //
  // Filesystem utils
  //
-@@ -1090,12 +1248,20 @@ common_gguf_info common_get_gguf_info(const std::string & fname);
+@@ -1095,12 +1254,20 @@ common_gguf_info common_get_gguf_info(const std::string & fname);
  
  // note: defines the model, context, samplers, ets. lifetimes
  struct common_init_result {
@@ -1433,7 +1434,7 @@ index 000000000..343167165
 +    return res;
 +}
 diff --git a/common/fit.cpp b/common/fit.cpp
-index 67349a707..c9f091722 100644
+index fb2278474..ec25e365f 100644
 --- a/common/fit.cpp
 +++ b/common/fit.cpp
 @@ -1,4 +1,5 @@
@@ -1703,7 +1704,7 @@ index 67349a707..c9f091722 100644
      }
  
      llama_context * ctx = llama_init_from_model(model, *cparams);
-@@ -98,6 +337,24 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
+@@ -99,6 +338,24 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
  
      llama_memory_breakdown memory_breakdown = llama_get_memory_breakdown(ctx);
  
@@ -1728,7 +1729,7 @@ index 67349a707..c9f091722 100644
      for (const auto & [buft, mb] : memory_breakdown) {
          if (ggml_backend_buft_is_host(buft)) {
              ret.back().mb.model   += mb.model;
-@@ -115,6 +372,11 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
+@@ -116,6 +373,11 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
                  ret[i].mb.model   += mb.model;
                  ret[i].mb.context += mb.context;
                  ret[i].mb.compute += mb.compute;
@@ -1740,7 +1741,7 @@ index 67349a707..c9f091722 100644
                  break;
              }
          }
-@@ -160,13 +422,57 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
+@@ -161,13 +423,57 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
          devs.push_back(llama_model_get_device(model, i));
      }
  
@@ -1799,7 +1800,7 @@ index 67349a707..c9f091722 100644
  
      common_memory_breakdown_print(ctx);
  
-@@ -281,11 +587,84 @@ common_device_memory_data_vec common_get_device_memory_data(
+@@ -283,11 +589,84 @@ common_device_memory_data_vec common_get_device_memory_data(
      return ret;
  }
  
@@ -1884,7 +1885,7 @@ index 67349a707..c9f091722 100644
      typedef std::vector<llama_device_memory_data> dmds_t;
      const llama_model_params default_mparams = llama_model_default_params();
  
-@@ -302,6 +681,9 @@ static void common_params_fit_impl(
+@@ -304,6 +683,9 @@ static void common_params_fit_impl(
  
      dmds_t   dmds_extra;       // memory of the extra model, laid out on the devices of the main model
      uint32_t n_ctx_extra = 0;  // context that memory was measured at
@@ -1894,7 +1895,7 @@ index 67349a707..c9f091722 100644
  
      // the extra model competes for the same memory as the main model, add it to every measurement
      // its memory is measured again whenever the context it follows changes
-@@ -316,6 +698,8 @@ static void common_params_fit_impl(
+@@ -318,6 +700,8 @@ static void common_params_fit_impl(
              uint32_t nsk_extra = 0;
              uint32_t nct_extra = 0;
              uint32_t nex_extra = 0;
@@ -1903,7 +1904,7 @@ index 67349a707..c9f091722 100644
  
              extra->cparams->n_ctx = cparams->n_ctx;
  
-@@ -340,14 +724,59 @@ static void common_params_fit_impl(
+@@ -342,14 +726,59 @@ static void common_params_fit_impl(
                  cparams_extra.ctx_other = loaded_main.ctx.get();
  
                  measured = common_get_device_memory_data_impl(
@@ -1966,7 +1967,7 @@ index 67349a707..c9f091722 100644
  
              dmds_extra = dmds_t(devs.size() + 1);
              dmds_extra.back().mb = measured.back().mb;
-@@ -382,10 +811,30 @@ static void common_params_fit_impl(
+@@ -384,10 +813,30 @@ static void common_params_fit_impl(
          }
      };
  
@@ -1998,7 +1999,7 @@ index 67349a707..c9f091722 100644
  
      // saturate instead of overflowing, this also preserves the UINT32_MAX sentinel of n_ctx_min:
      const uint32_t n_ctx_max       = (uint32_t) std::min<uint64_t>(uint64_t(hp_nct)    * n_streams, UINT32_MAX);
-@@ -397,11 +846,26 @@ static void common_params_fit_impl(
+@@ -399,11 +848,26 @@ static void common_params_fit_impl(
          if (n_streams > 1) {
              LOG_TRC("%s: context size unset and KV cache not unified -> using %" PRIu32 " for %" PRIu32 " sequences:\n",
                  __func__, n_ctx_max, n_streams);
@@ -2026,7 +2027,7 @@ index 67349a707..c9f091722 100644
  
      const size_t nd = devs.size(); // number of devices
  
-@@ -411,7 +875,627 @@ static void common_params_fit_impl(
+@@ -413,7 +877,627 @@ static void common_params_fit_impl(
          margins.push_back(margins_s[0]);
      } else {
          for (size_t id = 0; id < nd; id++) {
@@ -2655,7 +2656,7 @@ index 67349a707..c9f091722 100644
          }
      }
  
-@@ -489,6 +1573,87 @@ static void common_params_fit_impl(
+@@ -491,6 +1575,87 @@ static void common_params_fit_impl(
                  }
              }
              if (!changes_needed) {
@@ -2743,7 +2744,7 @@ index 67349a707..c9f091722 100644
                  LOG_TRC("%s: targets for free memory can be met on all devices, no changes needed\n", __func__);
                  return;
              }
-@@ -497,6 +1662,7 @@ static void common_params_fit_impl(
+@@ -499,6 +1664,7 @@ static void common_params_fit_impl(
  
      // step 2: try reducing memory use by reducing the context size
  
@@ -2751,7 +2752,7 @@ index 67349a707..c9f091722 100644
      {
          int64_t global_surplus = sum_projected_free;
          if (nd == 0) {
-@@ -507,6 +1673,7 @@ static void common_params_fit_impl(
+@@ -509,6 +1675,7 @@ static void common_params_fit_impl(
              }
          }
          if (global_surplus < 0) {
@@ -2759,7 +2760,7 @@ index 67349a707..c9f091722 100644
              if (nd <= 1) {
                  LOG_TRC("%s: cannot meet free memory target of %" PRId64 " MiB, need to reduce device memory by %" PRId64 " MiB\n",
                      __func__, margins[0]/MiB, -global_surplus/MiB);
-@@ -515,7 +1682,15 @@ static void common_params_fit_impl(
+@@ -517,7 +1684,15 @@ static void common_params_fit_impl(
                      "%s: cannot meet free memory targets on all devices, need to use %" PRId64 " MiB less in total\n",
                      __func__, -global_surplus/MiB);
              }
@@ -2776,7 +2777,7 @@ index 67349a707..c9f091722 100644
                  if (n_ctx_max > n_ctx_min_total) {
                      int64_t sum_used_target = sum_free;
                      if (nd == 0) {
-@@ -562,6 +1737,7 @@ static void common_params_fit_impl(
+@@ -564,6 +1739,7 @@ static void common_params_fit_impl(
                              LOG_TRC("%s: entire model can be fit by reducing context\n", __func__);
                              return;
                          }
@@ -2784,7 +2785,7 @@ index 67349a707..c9f091722 100644
                          LOG_TRC("%s: entire model should be fit across devices by reducing context\n", __func__);
                      } else {
                          const int64_t memory_reduction = sum_projected_used - sum_projected_used_min_ctx;
-@@ -578,6 +1754,56 @@ static void common_params_fit_impl(
+@@ -580,6 +1756,56 @@ static void common_params_fit_impl(
                  }
              } else {
                  LOG_TRC("%s: context size set by user to %" PRIu32 " -> no change\n", __func__, cparams->n_ctx);
@@ -2841,7 +2842,7 @@ index 67349a707..c9f091722 100644
              }
          }
      }
-@@ -752,6 +1978,22 @@ static void common_params_fit_impl(
+@@ -754,6 +1980,22 @@ static void common_params_fit_impl(
          return ret;
      };
  
@@ -2864,7 +2865,7 @@ index 67349a707..c9f091722 100644
      int64_t global_surplus_cpu_moe = 0;
      if (hp_nex > 0) {
          const static std::string pattern_moe_all = "blk\\.\\d+\\.ffn_(up|down|gate_up|gate)_(ch|)exps"; // matches all MoE tensors
-@@ -886,6 +2128,15 @@ static void common_params_fit_impl(
+@@ -888,6 +2130,15 @@ static void common_params_fit_impl(
      }
      assert(id_dense_start < nd);
  
@@ -2880,7 +2881,7 @@ index 67349a707..c9f091722 100644
      LOG_TRC("%s: converting dense-only layers to full layers and filling them front-to-back with overflow to next device/system memory:\n", __func__);
      for (size_t id = 0; id <= id_dense_start && id_dense_start < nd; id++) {
          std::vector<ngl_t> ngl_per_device_high = ngl_per_device;
-@@ -898,13 +2149,14 @@ static void common_params_fit_impl(
+@@ -900,13 +2151,14 @@ static void common_params_fit_impl(
          size_t id_dense_start_high = nd - 1;
          std::vector<int64_t> mem_high = get_memory_for_layers(__func__, ngl_per_device_high, overflow_bufts);
  
@@ -2899,7 +2900,7 @@ index 67349a707..c9f091722 100644
  
                  std::vector<ngl_t> ngl_per_device_test = ngl_per_device;
                  size_t id_dense_start_test = id_dense_start;
-@@ -922,7 +2174,7 @@ static void common_params_fit_impl(
+@@ -924,7 +2176,7 @@ static void common_params_fit_impl(
                  }
                  const std::vector<int64_t> mem_test = get_memory_for_layers(__func__, ngl_per_device_test, overflow_bufts);
  
@@ -2908,7 +2909,7 @@ index 67349a707..c9f091722 100644
                      ngl_per_device = ngl_per_device_test;
                      mem            = mem_test;
                      id_dense_start = id_dense_start_test;
-@@ -964,7 +2216,7 @@ static void common_params_fit_impl(
+@@ -966,7 +2218,7 @@ static void common_params_fit_impl(
              }
              LOG_TRC("%s: trying to fit one extra layer with overflow_type=LAYER_FRACTION_UP\n", __func__);
              std::vector<int64_t> mem_test = get_memory_for_layers(__func__, ngl_per_device_test, overflow_bufts_test);
@@ -2917,7 +2918,7 @@ index 67349a707..c9f091722 100644
                  ngl_per_device = ngl_per_device_test;
                  overflow_bufts = overflow_bufts_test;
                  mem            = mem_test;
-@@ -975,7 +2227,7 @@ static void common_params_fit_impl(
+@@ -977,7 +2229,7 @@ static void common_params_fit_impl(
                  ngl_per_device_test[id].overflow_type = LAYER_FRACTION_GATE;
                  LOG_TRC("%s: trying to fit one extra layer with overflow_type=LAYER_FRACTION_GATE\n", __func__);
                  mem_test = get_memory_for_layers(__func__, ngl_per_device_test, overflow_bufts_test);
@@ -2926,7 +2927,7 @@ index 67349a707..c9f091722 100644
                      ngl_per_device = ngl_per_device_test;
                      overflow_bufts = overflow_bufts_test;
                      mem            = mem_test;
-@@ -987,7 +2239,7 @@ static void common_params_fit_impl(
+@@ -989,7 +2241,7 @@ static void common_params_fit_impl(
                  ngl_per_device_test[id].overflow_type = LAYER_FRACTION_ATTN;
                  LOG_TRC("%s: trying to fit one extra layer with overflow_type=LAYER_FRACTION_ATTN\n", __func__);
                  mem_test = get_memory_for_layers(__func__, ngl_per_device_test, overflow_bufts_test);
@@ -2935,7 +2936,7 @@ index 67349a707..c9f091722 100644
                      ngl_per_device = ngl_per_device_test;
                      overflow_bufts = overflow_bufts_test;
                      mem            = mem_test;
-@@ -1027,11 +2279,14 @@ enum common_params_fit_status common_fit_params(
+@@ -1029,11 +2281,14 @@ enum common_params_fit_status common_fit_params(
          ggml_log_level log_level) {
      const int64_t t0_us = llama_time_us();
      common_params_fit_status status = COMMON_PARAMS_FIT_STATUS_SUCCESS;
@@ -2951,7 +2952,7 @@ index 67349a707..c9f091722 100644
      } catch (const std::runtime_error & e) {
          LOG_ERR("%s: encountered an error while trying to fit params to free device memory: %s\n", __func__, e.what());
 diff --git a/common/fit.h b/common/fit.h
-index 914a3c006..1555bb538 100644
+index a9607fb6c..549e2b572 100644
 --- a/common/fit.h
 +++ b/common/fit.h
 @@ -24,6 +24,18 @@ struct common_fit_extra_model {
@@ -3508,7 +3509,7 @@ index fc2eeac07..706eed52f 100644
      llama_sampler_apply(rbudget,  &cur_p);
  
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index 775ef903f..faf1788bb 100644
+index 03908e13c..214ab238a 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
 @@ -26,6 +26,7 @@
@@ -3530,7 +3531,7 @@ index 775ef903f..faf1788bb 100644
  static float common_dflash_p_cum(const char * name, const llama_model * model) {
      static constexpr float def = 0.3f;
      const char * v = getenv(name);
-@@ -163,6 +168,7 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
+@@ -164,6 +169,7 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
      {"ngram-map-k",        COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K},
      {"ngram-map-k4v",      COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V},
      {"ngram-mod",          COMMON_SPECULATIVE_TYPE_NGRAM_MOD},
@@ -3538,7 +3539,7 @@ index 775ef903f..faf1788bb 100644
      {"ngram-cache",        COMMON_SPECULATIVE_TYPE_NGRAM_CACHE}
  };
  
-@@ -3778,6 +3784,340 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
+@@ -3834,6 +3840,340 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
  // with the sampled token a 64-row verify, the width of one matmul tile; a 65th row costs a whole extra tile). A
  // continuation that runs into the end of the history goes on from the draft itself (repeated lines, table rows).
  // Nothing is shared between sequences and nothing is reset on low acceptance: a match is either exact or absent.
@@ -3879,7 +3880,7 @@ index 775ef903f..faf1788bb 100644
  struct common_speculative_impl_ngram_cache : public common_speculative_impl {
      common_params_speculative_ngram_cache params;
  
-@@ -3931,6 +4271,7 @@ static bool spec_type_is_ngram(common_speculative_type type) {
+@@ -3987,6 +4327,7 @@ static bool spec_type_is_ngram(common_speculative_type type) {
          case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
          case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:
          case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
@@ -3887,7 +3888,7 @@ index 775ef903f..faf1788bb 100644
          case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
          case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
              return true;
-@@ -4268,6 +4609,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
+@@ -4325,6 +4666,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
          case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:        return "ngram-map-k";
          case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:      return "ngram-map-k4v";
          case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:          return "ngram-mod";
@@ -3895,7 +3896,7 @@ index 775ef903f..faf1788bb 100644
          case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:        return "ngram-cache";
          default:                                         return "unknown";
      }
-@@ -4370,6 +4712,8 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
+@@ -4432,6 +4774,8 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
              case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
                  n_max = std::max(n_max, std::max(0, spec->ngram_mod.n_max));
                  break;
@@ -3904,7 +3905,7 @@ index 775ef903f..faf1788bb 100644
                  break;
              case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
                  n_max = std::max(n_max, (int32_t) 8);
-@@ -4652,12 +4996,16 @@ common_speculative_init_result::common_speculative_init_result(
+@@ -4715,12 +5059,16 @@ common_speculative_init_result::common_speculative_init_result(
      // note: for small models maybe we can set this to the maximum possible draft from all speculative types
      //       the extra memory for small models is likely negligible?
      cparams.n_rs_seq  = 0;
@@ -3921,12 +3922,12 @@ index 775ef903f..faf1788bb 100644
          llama_model * model_dft = model_dft_pre;
          if (model_dft == nullptr) {
              LOG_INF("%s: loading draft model '%s'\n", __func__, model_path.c_str());
-@@ -4766,23 +5114,18 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+@@ -4839,23 +5187,18 @@ common_speculative * common_speculative_init(common_params_speculative & params,
          };
  
          // when adding a new type - update here the logic above
 -        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 13);
-+        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 15);
++        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 16);
  
          // this list here defines the priority of the speculators
          // the one with highest priority are listed first
@@ -3947,7 +3948,7 @@ index 775ef903f..faf1788bb 100644
          add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3,       params.draft.ctx_dft != nullptr);
          add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_MTP,          params.draft.ctx_dft != nullptr);
          add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE, params.draft.ctx_dft != nullptr);
-@@ -4810,7 +5153,6 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+@@ -4888,7 +5231,6 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                  break;
              }
              case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: {
@@ -3955,7 +3956,7 @@ index 775ef903f..faf1788bb 100644
                  impls.push_back(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq, /*adaptive=*/ false, align));
                  break;
              }
-@@ -4892,6 +5234,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+@@ -4970,6 +5312,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                          std::make_unique<common_speculative_impl_ngram_mod>(config.params, n_seq));
                  break;
              }
@@ -3967,7 +3968,7 @@ index 775ef903f..faf1788bb 100644
              case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE: {
                  impls.push_back(create_state_ngram_cache(config, n_seq));
                  break;
-@@ -4914,6 +5261,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+@@ -4992,6 +5339,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
              case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:
              case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
              case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
@@ -3975,7 +3976,7 @@ index 775ef903f..faf1788bb 100644
              case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
                  return false;
              default:
-@@ -4931,8 +5279,10 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+@@ -5009,8 +5357,10 @@ common_speculative * common_speculative_init(common_params_speculative & params,
          /* .impls       = */ std::move(impls),
          /* .impl_last   = */ std::vector<common_speculative_impl *>(n_seq, nullptr),
          /* .synth_probs = */ {},
@@ -3986,7 +3987,7 @@ index 775ef903f..faf1788bb 100644
          bool has_ngram = false;
          const common_speculative_impl * mtp_impl = nullptr;
          for (const auto & impl : result->impls) {
-@@ -4951,6 +5301,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+@@ -5029,6 +5379,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                  SPC_INF("%s", "hybrid_arbiter: disabled via LLAMA_SPEC_HYBRID_ARBITER=0 (legacy priority order)\n");
              }
          }
@@ -3994,7 +3995,7 @@ index 775ef903f..faf1788bb 100644
  
      const int32_t n_max_configured = common_speculative_n_max(&params);
      const int32_t n_max_effective  = common_speculative_n_max(result.get());
-@@ -5343,6 +5694,10 @@ int32_t common_speculative_ngram_n_max(const common_params_speculative * spec) {
+@@ -5421,6 +5772,10 @@ int32_t common_speculative_ngram_n_max(const common_params_speculative * spec) {
      if (enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MOD)) {
          n_max = std::max(n_max, spec->ngram_mod.n_max);
      }
@@ -4005,7 +4006,7 @@ index 775ef903f..faf1788bb 100644
      if (enabled(COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE)) {
          n_max = std::max<int32_t>(n_max, spec->ngram_simple.size_m);
      }
-@@ -5385,6 +5740,15 @@ bool common_speculative_clamp_ngram_n_max(common_params_speculative * spec, int3
+@@ -5463,6 +5818,15 @@ bool common_speculative_clamp_ngram_n_max(common_params_speculative * spec, int3
      }
  
      // ngram-v2: `n_max` is the draft length (no floor; a shorter match drafts what it has).
@@ -4067,7 +4068,7 @@ index d7f79f501..ad7f13734 100644
              message(FATAL_ERROR "FlashAttention: no tile instance TU for ${COMBINATION}")
          endif()
 diff --git a/ggml/src/ggml-cuda/common-context.cuh b/ggml/src/ggml-cuda/common-context.cuh
-index 3db299546..32b88bfb3 100644
+index b403e751f..39517b0ed 100644
 --- a/ggml/src/ggml-cuda/common-context.cuh
 +++ b/ggml/src/ggml-cuda/common-context.cuh
 @@ -1,8 +1,12 @@
@@ -4429,10 +4430,10 @@ index c54760cff..59e79d1a0 100644
 +    return true;
  }
 diff --git a/ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh b/ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh
-index 5d078ed83..70db9ca58 100644
+index 761881f53..de7e84372 100644
 --- a/ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh
 +++ b/ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh
-@@ -662,6 +662,9 @@ static __global__ void flash_attn_tile_gqa6_fold(
+@@ -692,6 +692,9 @@ static __global__ void flash_attn_tile_gqa6_fold(
                              const int * cell_pos_ptr, const int * tok_lo_ptr, const int * tok_hi_ptr,
                              const int, const int,
                              // wip/adaptive-kv-stream-comparison: the overlapped KV stage is MMA-only.
@@ -4456,7 +4457,7 @@ index 5a318298d..469345e6d 100644
          const fattn_bias_indexed bias) {
      ggml_cuda_pdl_lc();
 diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
-index eea720e67..d0923923b 100644
+index a14511546..42d8062be 100644
 --- a/ggml/src/ggml-cuda/fattn.cu
 +++ b/ggml/src/ggml-cuda/fattn.cu
 @@ -8,6 +8,7 @@
@@ -4755,7 +4756,7 @@ index 1667e6b6a..63b85ad05 100644
  //
  // This is what makes a *windowed* KV possible without touching a kernel: one VA reservation, the resident
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 47597df53..b32fdef15 100644
+index 757d04eb0..5a4c860cf 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -4,6 +4,11 @@
@@ -4770,7 +4771,7 @@ index 47597df53..b32fdef15 100644
  #include "ggml-cuda/allreduce.cuh"
  #include "ggml-cuda/common-arch.cuh"
  #include "ggml-cuda/common-context.cuh"
-@@ -307,6 +312,8 @@ cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device);
+@@ -302,6 +307,8 @@ cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device);
  // Skipped while the movable-boundary slab is armed: the slab parks nearly all of the device's free VRAM
  // by design, so a floor read from `cudaMemGetInfo` would refuse every legitimate outside-the-slab
  // allocation on an MoE config.
@@ -4779,7 +4780,7 @@ index 47597df53..b32fdef15 100644
      static const long long floor_mib = [] {
          const char * env = getenv("GGML_CUDA_MIN_FREE_MIB");
          return env != nullptr ? atoll(env) : 0;
-@@ -330,6 +337,20 @@ cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device);
+@@ -325,6 +332,20 @@ cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device);
                        "below the GGML_CUDA_MIN_FREE_MIB budget of %lld MiB.  Lower the context / -ngl, or "
                        "lower the budget.  (Reported as an out-of-memory error; the fail-soft paths above "
                        "this point still run.)\n",
@@ -4800,7 +4801,7 @@ index 47597df53..b32fdef15 100644
      static const long long low_mib = [] {
          const char * env = getenv("GGML_CUDA_LOW_FREE_MIB");
          return env != nullptr ? atoll(env) : 512;
-@@ -1896,9 +1917,17 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+@@ -1891,9 +1912,17 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
  
  // wip/adaptive-kv-stream-comparison: the stage's pinned transport mirror and its device ring (defined with the
  // KV region, below).
@@ -4818,7 +4819,7 @@ index 47597df53..b32fdef15 100644
      bool slab_view = false;
      // The size this view REQUESTED (what bounds its tensor layout) and its base offset in the slab work
      // region; together they form the boundary contribution `ggml_cuda_slab_work_release` removes.
-@@ -1937,6 +1966,15 @@ struct ggml_backend_cuda_buffer_context {
+@@ -1932,6 +1961,15 @@ struct ggml_backend_cuda_buffer_context {
      // wip/adaptive-kv-stream-comparison (DESIGN §2.1/§2.4): the stage's pinned transport mirror -- one
      // `thp`-shaped segment per region tensor, refreshed when the window slides.  Allocated lazily on the
      // first slide, so a non-windowed region pays nothing.  nullptr until then.
@@ -4834,7 +4835,7 @@ index 47597df53..b32fdef15 100644
      std::string name;
  
  #ifdef GGML_USE_HIP
-@@ -2058,6 +2096,12 @@ struct ggml_backend_cuda_buffer_context {
+@@ -2053,6 +2091,12 @@ struct ggml_backend_cuda_buffer_context {
          }
  #endif // GGML_USE_HIP
          if (vmm_region != nullptr) {
@@ -4847,7 +4848,7 @@ index 47597df53..b32fdef15 100644
              ggml_cuda_vmm_region_free(vmm_region);   // unmaps its units and releases the VA
              vmm_region = nullptr;
              return;
-@@ -3108,6 +3152,7 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer_usage(gg
+@@ -3103,6 +3147,7 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer_usage(gg
          }
      }
  
@@ -4855,7 +4856,7 @@ index 47597df53..b32fdef15 100644
  }
  
  static size_t ggml_backend_cuda_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
-@@ -3135,8 +3180,8 @@ static size_t ggml_backend_cuda_buffer_type_get_alloc_size(ggml_backend_buffer_t
+@@ -3130,8 +3175,8 @@ static size_t ggml_backend_cuda_buffer_type_get_alloc_size(ggml_backend_buffer_t
      return size;
  }
  
@@ -4866,7 +4867,7 @@ index 47597df53..b32fdef15 100644
      /* .alloc_buffer        = */ ggml_backend_cuda_buffer_type_alloc_buffer,
      /* .alloc_buffer_n      = */ NULL,
      /* .get_alignment       = */ ggml_backend_cuda_buffer_type_get_alignment,
-@@ -3144,6 +3189,9 @@ static const ggml_backend_buffer_type_i ggml_backend_cuda_buffer_type_interface
+@@ -3139,6 +3184,9 @@ static const ggml_backend_buffer_type_i ggml_backend_cuda_buffer_type_interface
      /* .get_alloc_size      = */ ggml_backend_cuda_buffer_type_get_alloc_size,
      /* .get_alloc_size_n    = */ NULL,
      /* .is_host             = */ NULL,
@@ -4876,7 +4877,7 @@ index 47597df53..b32fdef15 100644
  };
  
  ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
-@@ -3160,10 +3208,28 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
+@@ -3155,10 +3203,28 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
  
      if (!ggml_backend_cuda_buffer_type_initialized) {
          for (int i = 0; i < ggml_backend_cuda_get_device_count(); i++) {
@@ -4907,7 +4908,7 @@ index 47597df53..b32fdef15 100644
              };
          }
          ggml_backend_cuda_buffer_type_initialized = true;
-@@ -3172,344 +3238,4796 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
+@@ -3167,344 +3233,4796 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
      return &ggml_backend_cuda_buffer_types[device];
  }
  
@@ -9545,15 +9546,15 @@ index 47597df53..b32fdef15 100644
 +            if (cudaMemsetAsync(dst, 0, bytes, kern(i)) != cudaSuccess) {
 +                (void) cudaGetLastError();
 +                return false;
-             }
++            }
 +        } else if (mce_wire_fp32) {
 +            if (cudaMemcpyAsync(dst, tensors[i]->data, bytes, cudaMemcpyDeviceToDevice, kern(i)) != cudaSuccess) {
 +                (void) cudaGetLastError();
 +                return false;
-+            }
+             }
 +        } else {
 +            mce_to_bf16(tensors[i]->data, (nv_bfloat16 *) dst, ne, kern(i));
-         }
++        }
 +        return stamp(i);
 +    };
 +    // one rank's chunk sum, in place into its accumulator chunk (`a` is also an input: elementwise, so sound)
@@ -9576,7 +9577,7 @@ index 47597df53..b32fdef15 100644
 +            ggml_cuda_ce_add_bf16<<<256, 256, 0, kern(p)>>>((const nv_bfloat16 *) a_ptr,
 +                                                            (const nv_bfloat16 *) b_ptr,
 +                                                            (nv_bfloat16 *) a_ptr, chunk_ne[c]);
-+        }
+         }
 +        if (cudaGetLastError() != cudaSuccess) {
 +            (void) cudaGetLastError();
 +            return false;
@@ -9958,7 +9959,7 @@ index 47597df53..b32fdef15 100644
          }
  static void * ggml_backend_cuda_comm_init(ggml_backend_t * backends, size_t n_backends) {
      for (size_t i = 0; i < n_backends; i++) {
-@@ -6119,6 +10637,7 @@ static bool ggml_backend_cuda_device_supports_buft(ggml_backend_dev_t dev, ggml_
+@@ -6114,6 +10632,7 @@ static bool ggml_backend_cuda_device_supports_buft(ggml_backend_dev_t dev, ggml_
          // this device's split and `MUL_MAT_ID` reads it in place.  Not a host buft on purpose: a host buft would
          // make the table a scheduler INPUT and re-upload the expert bank on every ubatch.
          (ggml_backend_buft_is_cuda_gtt_store(buft) && buft->device == dev) ||
@@ -9966,7 +9967,7 @@ index 47597df53..b32fdef15 100644
  }
  
  static int64_t get_op_batch_size(const ggml_tensor * op) {
-@@ -6136,6 +10655,15 @@ static int64_t get_op_batch_size(const ggml_tensor * op) {
+@@ -6131,6 +10650,15 @@ static int64_t get_op_batch_size(const ggml_tensor * op) {
      }
  }
  
@@ -9982,7 +9983,7 @@ index 47597df53..b32fdef15 100644
  static bool ggml_backend_buft_is_cuda_host_expert(ggml_backend_buffer_type_t buft) {
      // r307: the pageable model mapping behind the pool (`ROCm_HostMap`) is the second half of the tier.  It is
      // recognised by its name because `ggml_backend_buft_is_cuda_host()` above is the PINNED type's identity, and
-@@ -7157,8 +11685,90 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
+@@ -7152,8 +11680,91 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
      GGML_UNUSED(reg);
  }
  
@@ -10005,7 +10006,8 @@ index 47597df53..b32fdef15 100644
 +    return nullptr;
 +}
 +
-+// =============================================================================================
++// ======================================================================================}
++
 +// `ggml_backend_comm_rank_stream` -- a rank's OWN compute stream, resolved through that rank's library
 +// (issue #453 / wip/mixed-split-boundary S2).
 +//
@@ -10097,7 +10099,7 @@ index b631b36bc..7ccf860ec 100644
      GGML_ASSERT(mirror_v->nb[1] % 4 == 0 && pool_v->nb[1] % 4 == 0);
  
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index 6ccbe69ca..8eee32cf6 100644
+index b3aeca6ac..0012df119 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
 @@ -16,6 +16,7 @@
@@ -11149,7 +11151,7 @@ index 6ccbe69ca..8eee32cf6 100644
      ggml_cuda_mm_fusion_args_device fusion_local{};
      int64_t nrows_launch = ne01;   // + the row-concat weights
 @@ -2812,7 +2913,7 @@ void ggml_cuda_mul_mat_vec_q(
-         GGML_ASSERT( !ids || dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc));
+         GGML_ASSERT( !ids || dst->ne[2] <= ggml_cuda_mmvq_get_mmid_max_batch(src0->type, cc));
          GGML_ASSERT(  ids || dst->ne[1] == 1 || (fusion->gdn_gate_seg >= 0 && dst->ne[1] <= MMVQ_MAX_BATCH_SIZE) ||
                    // dense row concat at the verify width (ggml_cuda_mul_mat_row_concat_try_fuse)
 -                  (fusion->cat_x[0] != nullptr && fusion->gdn_gate_seg < 0 && dst->ne[1] <= 4));
@@ -11619,7 +11621,7 @@ index 6ccbe69ca..8eee32cf6 100644
 -    return GGML_CUDA_CC_IS_RDNA4(cc) && mm->src[1]->type == GGML_TYPE_F32 && mm->type == GGML_TYPE_F32 &&
 -           mm->ne[2] <= get_mmvq_mmid_max_batch(mm->src[0]->type, cc);
 +    return (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) && mm->src[1]->type == GGML_TYPE_F32 &&
-+           mm->type == GGML_TYPE_F32 && mm->ne[2] <= get_mmvq_mmid_max_batch(mm->src[0]->type, cc);
++           mm->type == GGML_TYPE_F32 && mm->ne[2] <= ggml_cuda_mmvq_get_mmid_max_batch(mm->src[0]->type, cc);
  }
  
  // GLU -> Q8_1: mark an F32 GLU whose consumer is a verify-band mmvq matmul so the GLU launcher also
@@ -11671,7 +11673,7 @@ index 6ccbe69ca..8eee32cf6 100644
      }
  }
 diff --git a/ggml/src/ggml-cuda/mmvq.cuh b/ggml/src/ggml-cuda/mmvq.cuh
-index 55d14b9dc..29397dec1 100644
+index d22a24d12..a4d47c49c 100644
 --- a/ggml/src/ggml-cuda/mmvq.cuh
 +++ b/ggml/src/ggml-cuda/mmvq.cuh
 @@ -112,6 +112,9 @@ void ggml_cuda_mul_mat_id_weighted_rdna3_5(
@@ -11951,7 +11953,7 @@ index a3f4052f6..0feedf2c9 100755
                          head_size_v = HEAD_SIZES_V_OVERRIDE.get(head_size_kq, head_size_kq)
                          f.write(SOURCE_FATTN_MMA_CASE.format(ncols1=ncols1, ncols2=ncols2,
 diff --git a/ggml/src/ggml-cuda/topk-moe.cu b/ggml/src/ggml-cuda/topk-moe.cu
-index 2a585cb38..7784e70bc 100644
+index 3be674d0f..36e74ee2e 100644
 --- a/ggml/src/ggml-cuda/topk-moe.cu
 +++ b/ggml/src/ggml-cuda/topk-moe.cu
 @@ -5,6 +5,7 @@
@@ -11981,7 +11983,7 @@ index 2a585cb38..7784e70bc 100644
          return false;
      }
 @@ -301,6 +302,10 @@ bool ggml_cuda_router_topk_moe_ok(const ggml_backend_cuda_context & ctx, const g
-             !ggml_cuda_should_use_mmvf(x, y->type, dev.cc, dev.warp_size, 1, /*mul_mat_id =*/ false)) {
+             !ggml_cuda_should_use_mmvf(x, y, dev.cc, dev.warp_size, 1, /*mul_mat_id =*/ false)) {
          return false;
      }
 +    // 5..8 columns: two sequences' verify batches in one pass
@@ -12556,7 +12558,7 @@ index 222eba4fc..1c3957385 100644
 +                                               : "the pinned host master (ROCm_Host)");
  }
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index cb1bdb335..2c505e716 100644
+index d7d4603be..93eebaf0b 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -16,6 +16,7 @@
@@ -12567,7 +12569,7 @@ index cb1bdb335..2c505e716 100644
  #include "llama-memory-hybrid.h"
  #include "llama-memory-hybrid-iswa.h"
  #include "llama-memory-recurrent.h"
-@@ -2128,6 +2129,37 @@ static bool llm_graph_f32_act(const ggml_tensor * w, bool experts) {
+@@ -2133,6 +2134,37 @@ static bool llm_graph_f32_act(const ggml_tensor * w, bool experts) {
             (w_data->buffer != nullptr && llm_graph_buffer_cpu_only(w_data->buffer));
  }
  
@@ -12605,7 +12607,7 @@ index cb1bdb335..2c505e716 100644
  // for the matmuls that read F32 activations, if the op before them cannot write F32 (a norm writes the type of its input)
  ggml_tensor * llm_graph_context::build_f32_input(ggml_tensor * cur) const {
      if (cur->type != GGML_TYPE_BF16) {
-@@ -2165,7 +2197,7 @@ ggml_tensor * llm_graph_context::build_lora_mm(
+@@ -2170,7 +2202,7 @@ ggml_tensor * llm_graph_context::build_lora_mm(
      ggml_tensor * cur_mm = build_hadamard_input(w, cur);
  
      const bool f32_act = llm_graph_f32_act(w, false);
@@ -12614,7 +12616,7 @@ index cb1bdb335..2c505e716 100644
          cur_mm = build_f32_input(cur_mm);
      }
  
-@@ -2261,7 +2293,7 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
+@@ -2266,7 +2298,7 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
      ggml_tensor * cur_mm = build_hadamard_input(w, cur);
  
      const bool f32_act = llm_graph_f32_act(w, true);
@@ -12623,7 +12625,7 @@ index cb1bdb335..2c505e716 100644
          cur_mm = build_f32_input(cur_mm);
      }
  
-@@ -4016,24 +4048,37 @@ static bool llama_nemochonk_decode_sparse_enabled() {
+@@ -4021,24 +4053,37 @@ static bool llama_nemochonk_decode_sparse_enabled() {
      return v;
  }
  
@@ -12672,7 +12674,7 @@ index cb1bdb335..2c505e716 100644
  }
  
  // Q8_0 K/V has a sparse tile kernel on RDNA4 only (GGML_CUDA_FA_TILE_Q8_SPARSE=0: off, the row list form instead)
-@@ -4145,11 +4190,12 @@ ggml_tensor * llm_graph_context::build_attn(
+@@ -4150,11 +4195,12 @@ ggml_tensor * llm_graph_context::build_attn(
                      n_tokens / k->ne[3] <= 8 &&
                      ((k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16) ||
                       (k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0 && llama_nemochonk_tile_q8_sparse(model, il)));
@@ -12688,7 +12690,7 @@ index cb1bdb335..2c505e716 100644
              // Deliberately not mirrored: the CDNA/NVIDIA MMA and HIP tile sparse paths also read the
              // list when they run, but their eligibility is unvalidated here.
              const bool direct_sparse = cparams.flash_attn && cparams.offload_kqv &&
-@@ -4158,7 +4204,7 @@ ggml_tensor * llm_graph_context::build_attn(
+@@ -4163,7 +4209,7 @@ ggml_tensor * llm_graph_context::build_attn(
                      q_cur->ne[0] == 256 && v_cur->ne[0] == 256 &&
                      k->ne[1] > 0 && q_cur->ne[1] % (8*k->ne[1]) == 0 &&
                      mask != nullptr && mask->ne[0] == k->ne[2] && mask->ne[2] == 1 &&
@@ -12697,7 +12699,7 @@ index cb1bdb335..2c505e716 100644
              const bool gather_host_kv =
                  cparams.flash_attn && !cparams.kv_offload_dir.empty() &&
                  ggml_backend_sched_get_n_backends(sched) > 1 &&
-@@ -4244,6 +4290,18 @@ ggml_tensor * llm_graph_context::build_attn(
+@@ -4249,6 +4295,18 @@ ggml_tensor * llm_graph_context::build_attn(
          // `data` pointers are the stable per-layer keys `launch_fattn` resolves.  `kv_stage_active()` is false on
          // every cache that is not windowed, so a default run does not even reach the resolver; a provider that
          // cannot stage exports no proc address and the hook is null.
@@ -12717,7 +12719,7 @@ index cb1bdb335..2c505e716 100644
  
      auto * kq_mask = mask ? mask : inp->self_attn_mask.raw;
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index 4edd0fee8..0d59ab72d 100644
+index a87412c9d..64bb12436 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -423,6 +423,7 @@ llama_kv_cache::llama_kv_cache(
@@ -12817,7 +12819,7 @@ index 4edd0fee8..0d59ab72d 100644
              for (uint32_t jj = 0; jj < n_kv; ++jj) {
                  // column of the mask
                  uint32_t c = jj;
-@@ -3028,6 +3071,21 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
+@@ -3032,6 +3075,21 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
  bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo) {
      auto & cells = v_cells[strm];
  
@@ -12839,7 +12841,7 @@ index 4edd0fee8..0d59ab72d 100644
      // batch the scatter reads per contiguous run of destination indices
      // from inclusive, to exclusive - same convention as cell_ranges_t
      // contiguous cells yield a single run covering the whole block
-@@ -3192,6 +3250,9 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
+@@ -3196,6 +3254,9 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
          }
      }
  
@@ -12849,7 +12851,7 @@ index 4edd0fee8..0d59ab72d 100644
      return true;
  }
  
-@@ -3372,8 +3433,18 @@ bool llama_kv_cache_context::apply() {
+@@ -3376,8 +3437,18 @@ bool llama_kv_cache_context::apply() {
      // wip/kv-residency (TODO #117): this is the last point before the graph is built, and `n_kv` is the PADDED
      // extent its views use -- so it is also exactly the extent the region must have mapped.  Growing to the
      // used cells instead would leave a kernel reading unmapped VA (a GPU fault, not an error).  The used
@@ -12871,7 +12873,7 @@ index 4edd0fee8..0d59ab72d 100644
      return true;
  }
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index 3c6bf8c20..10608c78a 100644
+index e7f63d9c0..c9367c11b 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
 @@ -173,7 +173,7 @@ public:
@@ -12883,7 +12885,7 @@ index 3c6bf8c20..10608c78a 100644
  
      bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
      // seq_rm's scan for one sequence, bounded by the parked region -- patch-restructure T5, moved into
-@@ -244,6 +244,18 @@ public:
+@@ -247,6 +247,18 @@ public:
      // wip/adaptive-kv-stream-comparison (DESIGN-overlapped-kv.md §2.5): this cache is WINDOWED, so a spilled
      // prefix can be prefetched into a device staging ring.  False for every cache that is not windowed (and for
      // an active attendance pool), so the graph's declare hook is unreachable on a default run.
@@ -12902,7 +12904,7 @@ index 3c6bf8c20..10608c78a 100644
      bool has_kv_pool() const;
      uint32_t kv_pool_page_cells() const;
      // the block count one selection can span, i.e. the widest pool a single attention row needs
-@@ -529,6 +541,10 @@ private:
+@@ -534,6 +546,10 @@ private:
      // drop every residency claim (the pages stay valid copies, they just stop being authoritative for
      // their block).  Needed by any path that rewrites cells in place WITHOUT going through the writers:
      // the K-shift (rope/per-token moves) and a state restore.
@@ -12913,7 +12915,7 @@ index 3c6bf8c20..10608c78a 100644
      void kv_window_setup(uint32_t kv_size, ggml_type type_k, ggml_type type_v, bool no_alloc,
                           bool offload, uint32_t n_layer, const layer_filter_cb & filter, bool v_enabled,
                           bool kv_pool_capable, int32_t kv_pool_cells);
-@@ -545,6 +561,8 @@ private:
+@@ -550,6 +566,8 @@ private:
      void kv_pool_layer_tables(ggml_context * ctx, uint32_t il, ggml_type type_k, ggml_type type_v,
              uint32_t n_embd_k_gqa, uint32_t n_embd_v_gqa, ggml_backend_dev_t dev_layer, bool has_v,
              const char * name_tag);
@@ -12922,7 +12924,7 @@ index 3c6bf8c20..10608c78a 100644
      // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())
      // note: this is not part of the KV state and it's only used to speed-up the find_slot() method
      std::vector<uint32_t> v_heads;
-@@ -563,6 +581,8 @@ private:
+@@ -568,6 +586,8 @@ private:
      stream_copy_info sc_info;
  
      std::vector<kv_layer> layers;
@@ -12931,7 +12933,7 @@ index 3c6bf8c20..10608c78a 100644
      std::map<llama_seq_id, std::pair<uint32_t, uint32_t>> parked;
  
      // the lowest parked cell, or the cache size
-@@ -674,6 +694,9 @@ public:
+@@ -679,6 +699,9 @@ public:
      bool is_streaming(uint32_t n_kv_asked) const;
  
      // wip/adaptive-kv-stream-comparison: this cache is windowed, so its spill can be staged (§2.5)
@@ -13014,7 +13016,7 @@ index 586767519..3cb87b771 100644
  
  
 diff --git a/src/llama-kv-region.cpp b/src/llama-kv-region.cpp
-index 040bb5e56..fcfa9eecf 100644
+index 040bb5e56..835dd44ab 100644
 --- a/src/llama-kv-region.cpp
 +++ b/src/llama-kv-region.cpp
 @@ -1,4 +1,21 @@
@@ -13873,8 +13875,8 @@ index 040bb5e56..fcfa9eecf 100644
 +                    //    can_use = pos_cell >= pos;
 +                    //}
 +
-+                    // SWA mask
-+                    if (llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, cells.seq_pos_max(seq_id_cell) + 1)) {
++                    // SWA mask (never recycle masked cells in a full-size SWA cache)
++                    if (!swa_keep_all && llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, cells.seq_pos_max(seq_id_cell) + 1)) {
 +                        can_use = true;
 +                    }
 +
@@ -13882,7 +13884,7 @@ index 040bb5e56..fcfa9eecf 100644
 +                    if (!can_use && evict_below >= 0 && seq_id_cell == seq_id && pos_cell < evict_below) {
 +                        can_use = true;
 +                    }
-+                } else if (!can_use && n_swa > 0 && swa_type != LLAMA_SWA_TYPE_NONE) {
++                } else if (!can_use && !swa_keep_all && n_swa > 0 && swa_type != LLAMA_SWA_TYPE_NONE) {
 +                    const llama_pos pos_cell = cells.pos_get(idx);
 +                    const auto &    seq_set  = cells.seq_get_all(idx);
 +
@@ -14377,10 +14379,10 @@ index 8ebc15a64..844aae38c 100644
  # GGML_SCHED_PREFILL_MOE_MERGE=0 kill switch): CPU-only, no model/GPU needed.
  llama_build_and_test(test-sched-moe-merge-plan.cpp LABEL "main behavior")
 diff --git a/tests/test-arg-parser.cpp b/tests/test-arg-parser.cpp
-index f96898c98..05eef2821 100644
+index 79176a840..757bd68c3 100644
 --- a/tests/test-arg-parser.cpp
 +++ b/tests/test-arg-parser.cpp
-@@ -398,6 +398,23 @@ static void test(void) {
+@@ -403,6 +403,23 @@ static void test(void) {
      assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_SPECULATIVE));
      assert(params.speculative.draft.n_max == 123);
  
@@ -14402,9 +14404,9 @@ index f96898c98..05eef2821 100644
 +    }
 +
      {
-         common_params synth_params;
-         argv = {"binary_name", "--spec-synth-len", "3.4"};
-@@ -418,6 +435,45 @@ static void test(void) {
+         // A metadata-only sidecar exercises auto-detection without downloading weights.
+         const std::string path = "test-arg-parser-dfly.gguf";
+@@ -454,6 +471,45 @@ static void test(void) {
          assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), synth_params, LLAMA_EXAMPLE_SERVER));
      }
  
