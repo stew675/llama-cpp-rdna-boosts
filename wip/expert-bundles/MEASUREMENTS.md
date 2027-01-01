@@ -35,9 +35,9 @@ Raw logs stay local; extracted numbers, commands and hashes are committed here.
 | date (local) | 2027-01-01 |
 | hostname / box | `radix` (primary gfx1201 box) |
 | deliverable branch / tip | `wip/expert-bundles` / `73b8d298b7e955a3c10cabee5b1a3e3a8eed05d3` before this session's docs commit |
-| code branch / tip | `wip/expert-bundles` / `87eb0e81c` (Stage 3 host bundle layout; tree `16973dd5237ef49f00b204a0198ed7e7ab201fe0`) |
+| code branch / tip | `wip/expert-bundles` / `2ed1a4339` (Stage 4 paired VRAM slots + shared residency; tree `33e9e865e33f3bf1716ff45449f565242a308c99`) |
 | `release.json` release / base / base_tree / tree / tip | `v20-2836c22f3-r726` / `2836c22f3` / `a553bb5e775933583361db8f88d8ce9431acfbb2` / `8ac8d684755bd1f192c350e31b86b8ed9e7dd20c` / `d4d3a0e23` |
-| `~/llama.cpp` HEAD / HEAD^{tree} | `87eb0e81c` / `16973dd5237ef49f00b204a0198ed7e7ab201fe0` |
+| `~/llama.cpp` HEAD / HEAD^{tree} | `2ed1a4339` / `33e9e865e33f3bf1716ff45449f565242a308c99` |
 | GPU / driver / ROCm | 1 usable device: AMD Radeon AI PRO R9700 (gfx1201), 32,624 MiB VRAM reported by ggml (iGPU gfx1036 filtered out by the arch server); kernel/driver `7.3.11-300.fc45.x86_64`; ROCm 10.2.0 (`/opt/rocm-10.2.0-gfx120X`, libamdhip64 7.17.26434) |
 | RAM / CPU | 93 GiB RAM (~80 GiB available); AMD Ryzen 7 9800X3D 8-Core / 16 threads |
 | model file(s) + sha256 | target `NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` (53,382,640,032 B) sha256 `ddd9c24d20d8d7b0d7c0a0f20a57f547eb09296ad45817645e0c3a2baa1d6347`; draft `mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` (3,530,462,432 B) sha256 `36ce093d088dd22895b633231b15a126de621ebe18b4b9d68d5d222734b51b19`; heatmap `...moe-heatmap` (233,888 B) sha256 `14b2fca5218d4308c796dda1dcf5b227a2c62a3b080a4244d307ffd392fb7d78` |
@@ -314,12 +314,122 @@ neutral/slightly better; spill arms `-lme 32`/`-lme 8` show a small MTP/plain de
 exchange for shared bundle records (paired exchange is Stage 4 work).  Pinned-master and GTT-store physical
 layout remain per-table fallback (GTT gate owed on gfx1151); multi-device fault arm remains environmental.
 
+## 3d. Stage 4 — paired VRAM arena slots and shared residency (session-05-stage4)
+
+**Code (`~/llama.cpp` `wip/expert-bundles`, commit `2ed1a4339`, tree
+`33e9e865e33f3bf1716ff45449f565242a308c99`):** `moe-expert-cache.cu`, `moe-expert-cache.h`, `mm.cu`, `mmb.cu`:
+* **Paired arena layout**: an arena-eligible sibling bundle allocates ONE shared slot region
+  `slots * bundle_stride` (`bundle_t.arena_paired`; `table_t.slot_bundled/slot_owner/slot_stride/slot_off`).
+  Every sibling's slice of slot `s` is at `arena + slot_off + s * slot_stride` (`table_slot_ptr` /
+  `table_slot_stride` helpers replace every direct `arena + slot * expert_bytes` in the cache).  The owner
+  table allocates/frees the shared backing (slab/GTT/cudaMalloc), siblings join it; the per-table fallback
+  remains for declined/fused/split tables and incremental `g_slots_hint` allocations.  `MOE_EXPERT_BUNDLE=0`
+  disables the registry and restores the old per-table arenas.
+* **Consumer stride without arithmetic change**: `moe_cache_get_table` returns the paired `slot_stride`
+  alongside the slice base; `mm.cu` writes it into the redirected `src0c.nb[2]`/`nb[3]` (every routed
+  kernel already derives its expert channel stride from nb[2]).  `moe_cache_redirect_fused` does the same
+  for both gate/up lanes.  `mmb.cu` now accepts a non-contiguous expert dimension when rows stay contiguous
+  (the paired `slot_stride` geometry, matching the contiguous pre-optimize table) and its prefill-L1 kernel
+  takes the L1 arena stride separately from the staged-table stride (`moe_cache_get_prefill_l1` stride).
+* **Shared residency**: the bundle leader's `slot_expert`/`expert_slot` (plus `slot_prov`/`slot_land` and
+  counts) is canonical and mirrored to every sibling; one shared admission/eviction/LRU policy; a miss fills
+  all sibling slices into one logical paired slot (`access_bundle_locked`), with a contiguous bundle-pool
+  record D2D fast path and per-sibling bounce/source handling that records each drain marker before acquiring
+  the next source (fixes a shared-bounce ring tear where the up slice received down bytes).  Shared
+  devremap/sub-mirror repair: the leader's lag policy drives the pair and siblings build identical device
+  maps from the shared map.  Seeding uses the summed sibling heat/tally so siblings seed the same slots.
+* **Paired arena->pool sink exchange**: for a `bundle_layout` pool record the demote is one contiguous
+  `bundle_stride` D2H; demotes skip victims already resident in the pool (no duplicate leak/D2H), reuse free
+  slots or reclaim duplicates, and the exchange is active only when the pool covers > 50 % of the tensor
+  (`pool.slots * 2 > n_experts`) and `pool.slots + arena.slots > n_experts`; deep-spill pools (`-lme 8`)
+  leave it inert (measured: forcing churn there cost −14 % MTP).  No per-table promote-slot retirement is
+  done for paired records (the surplus duplicate invariant guarantees reclaimable slots).
+* **Fallbacks / limits**: fused/split/`need_full` tables and declined layer 37 stay per-table; GTT
+  prefill-in-place declines bundle-paired tables to the scheduler copy; pinned-master/GTT host layout stays
+  Stage 3 per-table (VRAM pairing applies; GTT gate still owed on gfx1151).  `moe_cache_validate` level 3
+  reports 0 slot content mismatches on the paired `-lme 32` arm.
+* **Stage 4 `-lv 4` census**: per-bundle `vram_layout=paired([up|down|gate] slots)` or per-table fallback,
+  plus `expert bundles vram slots: paired_bundles paired_slots paired_fills shared_evictions sink_demotes
+  sink_MiB` (paired_slots is record slots; total table slots = 2 × paired_slots + fallback tables).
+
+**Text / KLD (final build, text arms no `-lv`; all 8192-token prompt + `--ignore-eos -n 1024`):**
+* **`4423 chars sha=8bfdf91d3633`** in every arm: plain and MTP-3 at `-lme mirror`, `-lme 32`, `-lme 8`;
+  `MOE_EXPERT_BUNDLE=0` mirror plain; 3 fresh reps each.
+* **Prefill-logit KLD** vs `~/.cache/rdna-boosts/gates/prefill-logit-gfx1201-NemoChonk-MXFP4-campaign-baseline-r726.kld`
+  (same recorded `--base`/args as Stage 3): **mean KLD `-0.000000` / same-top-p `100.000 %`**, GPU journal
+  clean — **PASS**.
+
+**Census (`-lv 4`, MTP-3, 8192-token prompt, `-n 1024`, separate from text arms):**
+* **mirror**: `paired_bundles=27 paired_slots=5804 paired_fills=13584 shared_evictions=11414 sink_demotes=0`
+  (mirror pool exchange inert by size); cache `h=0.9587` fills `39678` evictions `11592`; host pool L2
+  `29 tensors / 14848 slots / 45696.0 MiB` h=1.0000; bundle host layout `pools=27 slots=13824
+  fill_requests=13824 slice_reads=27648`; draft acceptance `0.68594` — matches Stage 3 draft acceptance.
+* **`-lme 32`**: `paired_fills=7789 shared_evictions=5619 sink_demotes=2701 sink_MiB=8609.4` (paired
+  exchange active); cache `h=0.9593` fills `33956` evictions `5870`; pool L2 `h=0.5967 (14177/23758)`,
+  `29 tensors / 10636 slots / 32767.5 MiB`; coalesced prefill `4077 reads / 9847.8 MiB / 6179 experts`;
+  parallel decode `586 waves / 1609 experts / 2564.3 MiB`; bundle waves `526 / 1395 / 2223.3 MiB`; draft
+  acceptance `0.68594`.
+* **`-lme 8`**: `paired_fills=13407 shared_evictions=11237 sink_demotes=0` (adaptive inert: pool 84/512
+  records covers <50 %); cache `h=0.9700` fills `39691` evictions `11605`; pool L2 `h=0.1339
+  (5091/38025)`, `29 tensors / 2659 slots / 8191.9 MiB`; coalesced prefill `3566 reads / 29132.2 MiB /
+  18279 experts`; parallel decode `3835 waves / 18908 experts / 30134.6 MiB`; bundle waves `3702 / 18265 /
+  29109.8 MiB`; draft acceptance `0.68594`.
+* **`MOE_EXPERT_BUNDLE=0` mirror**: bundles OFF (0/56); cache `h=0.9570 (728275/760970)` fills `40680`
+  evictions `10424`; host pool `56 tensors / 28672 slots / 45696.0 MiB`; host layout counters zero; draft
+  acceptance `0.68594` — restores the Stage 0/3 baseline exactly.
+
+**Timing / B1-B3 (3 fresh reps, no `-lv`, stage4 harness; raw logs `/home/stew675/eb-baseline/stage4/`):**
+
+| arm | prefill pp8192 `llama-batched-bench` 3 passes t/s | decode plain t/s | decode MTP-3 t/s | text hash |
+|---|---|---|---|---|
+| **Stage 4 mirror** | **4233.3 / 4041.2 / 4039.8** | **64.5 / 64.6 / 64.6** | **105.1 / 104.9 / 105.2** | `8bfdf91d3633` |
+| **Stage 4 `-lme 32`** | **3175.1 / 2893.3 / 2888.8** | **61.0 / 61.0 / 61.1** | **96.3 / 96.4 / 96.4** | `8bfdf91d3633` |
+| **Stage 4 `-lme 8`** | **2695.6 / 2449.7 / 2463.2** | **55.8 / 55.7 / 55.7** | **71.4 / 71.4 / 71.4** | `8bfdf91d3633` |
+| Stage 3 reference | mirror 4412.8/4126.1/4080.2; lme32 3248.2/2884.5/2902.7; lme8 2715.2/2375.0/2368.5 | mirror 62.4; lme32 59.7-59.8; lme8 54.5-54.6 | mirror 104.6-104.7; lme32 92.6-92.8; lme8 72.6-72.7 | `8bfdf91d3633` |
+| Stage 2 reference | lme32 3102.6/2819.3/2856.5; lme8 2720.4/2437.0/2432.9 | mirror 62.4; lme32 60.3; lme8 55.4-55.3 | mirror 104.7-104.8; lme32 96.8-96.9; lme8 73.0-73.8 | `8bfdf91d3633` |
+
+**Verdict:** paired VRAM arena slots + shared residency are **text/KLD exact** (`8bfdf91d3633` everywhere,
+KLD 0.000000/100.000 %), the paired census fires on all 27 bundles, and `MOE_EXPERT_BUNDLE=0` restores the
+baseline layout/census.  The paired sink exchange **recovers the Stage 3 `-lme 32` MTP delta** (92.7 -> 96.4
+t/s, matching Stage 2's 96.8), mirror is slightly faster than Stage 3 (plain +3.5 %, MTP +0.5 %), and `-lme 8`
+holds Stage 3's MTP rate (~71.4 vs 72.6) while plain improves (55.7 vs 54.5); the deep-spill sink is
+intentionally inert (its churn cost −14 %).  Mirror prefill `llama-batched-bench` is ~4 % below Stage 3
+(4040-4233 vs 4080-4413, inside Stage 2's 3962-4113 range).
+
+**Gates and oracles (`PLAN.md` §4.2):**
+
+| gate / oracle | result | notes |
+|---|---|---|
+| `gate-prefill-logits.sh` (recorded `--base`) | **PASS** | mean KLD `-0.000000`, same-top-p `100.000 %`, GPU journal clean |
+| `gate-host-pool.sh` | **PASS 64/64** | all arms, sink/sinkfail, KLD mixture, fault checks clean (Flash-Next declines bundles -> per-table path) |
+| `gate-host-read-transport.sh` | **PASS 33/33** | load-mode/ref/file/dio/auto text equality, censuses, mlock hole checks |
+| `gate-moe-residency-repro.sh` | **PASS** | claim 8/8 `5b864cccc2a1`, rows-host 4/4, pressure 2/2, trigger 2/2; census h=0.9567 fills 12745 evictions 5035, draft acceptance 0.67568, GPU journal clean |
+| `check-shlib-symbols.sh` | **PASS** | all 16 shipped shared libraries resolve every symbol |
+| `gate-moe-sizing.sh` | **FAIL (environment)** | gate expects its 2-GPU near-full Flash-Next shape; 1 usable R9700 -> default promote=0, identity delta 0/0; all four hashes `894070e522f7`, non-cliff and reserve checks pass |
+| `gate-moe-promise.sh` | **seq PASS; fault arm FAIL (environment)** | seq: no repair line, `broken=0 repaired=0`, `stale=2598`, short prompts identical; fault needs `FAULT_DEVS=0,1,2` identity arena, box has 1 usable R9700 so `broken=0`; text byte-identical `c16ca3874bc2` (same limit as Stage 2/3) |
+| `gate-moe-cache-cli.sh` | **single-device PASS; C1/D1 FAIL (environment); F SKIP** | A/B/E single-device arms pass (`B0` hash `461ca8cd0e88`); C1/D1 expect 3/2-device shares, box reports 1 device; F skipped (no pre-fix binary) |
+| `gate-spec-purity.sh` | **q8_0 PASS; bf16 FAIL (environment); width probe PASS** | q8_0 prose manifest + all four q8_0 axes plain==draft; width probe both KV q8_0/bf16 pass (worst maxdiff 0); bf16 manifest/axes failed to run on 1 GPU at `-c 102400` (27B Q8_0 + bf16 KV does not fit one card; the 3-device `-sm tensor` arm owes on a 3-GPU box) |
+| `gate-uma-experts.sh` | **OWED (recorded, not run)** | requires gfx1151/UMA; GTT prefill-in-place declines paired tables; GTT gate remains owed |
+| MTP four-axis (Qwen3.6-35B-A3B UD-Q4_K_M, 1 GPU, `-n 3000`, Protocol A) | **PASS (plain == draft-mtp all 4 axes)** | R `b45673322921` 114.3 / 219.6 t/s acc `0.80585` (2121/2632); P `ad1fc521b846` 115.1 / 203.6 acc `0.72479` (1409/1944); C `d1f4e1a23de9` 120.3 / 246.1 acc `0.88465` (2178/2462); K `b99f18798b64` 126.0 / 270.8 acc `0.98148` (371/378) |
+| `llama-batched-bench -npl 1,4,8` (mirror, pp16/tg32) | **recorded** | B=1 30.55 t/s, B=4 149.61, B=8 225.78 (lme32: 10.34/95.40/174.47; lme8: 7.19/64.32/100.15) |
+| `moe_cache_validate` level 3 (`-lme 32`, paired, n=8) | **0 mismatches** | after-rearm checks clean; arena bytes match `slots * expert_bytes` accounting |
+
+**Findings / fixes recorded in place:** (1) MMB graph-opt vs redirected paired tensor contiguity mismatch
+caused wrong prefill text on bimodal identity layers; fixed by accepting the strided-expert geometry in
+`ggml_cuda_mmb_supported_mmid` and passing the L1 arena stride into the MMB exact kernels.  (2) Acquiring
+two sibling bounce sources before copying tore the up slice with down bytes; fixed by resolving/copying one
+sibling at a time (drain marker recorded before the next acquire).  (3) Pairing the sink exchange initially
+leaked duplicate pool slots / churned the pool on deep spill; fixed by skipping victims already pool-resident,
+keeping duplicate reclaim, and gating paired exchange to pools covering >50 % with a surplus duplicate
+guarantee; no per-table retirement for paired records.
+
 ## 4. Later stages — A/B ledger
 
 | stage / session | tree | change | baseline (prefill / decode / MTP) | candidate (prefill / decode / MTP) | text / KLD | verdict |
 |---|---|---|---|---|---|---|
 | Stage 2 / session-03-stage2 | `421aa5c2ba8f…` | logical sibling bundle registry + shared access wave/row order, `MOE_EXPERT_BUNDLE` kill switch, `-lv 4` census | mirror 3986.9–4115.4 / 62.4–62.5 / 104.8–104.9; lme32 2827.7–3108.3 / 60.3 / 97.0–97.1; lme8 2442.7–2740.4 / 55.4–55.5 / 71.6–74.1 | mirror 4113.5/3962.2/4015.0 / 62.4 / 104.7–104.8; lme32 3102.6/2819.3/2856.5 / 60.3 / 96.8–96.9; lme8 2720.4/2437.0/2432.9 / 55.4–55.3 / 73.0–73.8 | hash `8bfdf91d3633` all arms; KLD 0.000000 / 100.000 % | **neutral within noise; exact; gates pass except environmental multi-device arms** |
 | Stage 3 / session-04-stage3 | `16973dd5237ef…` | runtime `[up|down|gate]` host bundle record in host pool, banked slice reads, strided stage copy, Stage 3 census, `MOE_EXPERT_BUNDLE=0` fallback | mirror 4113.5/3962.2/4015.0 / 62.4 / 104.7–104.8; lme32 3102.6/2819.3/2856.5 / 60.3 / 96.8–96.9; lme8 2720.4/2437.0/2432.9 / 55.3–55.4 / 73.0–73.8 | mirror 4412.8/4126.1/4080.2 / 62.4 / 104.6–104.7; lme32 3248.2/2884.5/2902.7 / 59.7–59.8 / 92.6–92.8; lme8 2715.2/2375.0/2368.5 / 54.5–54.6 / 72.6–72.7 | hash `8bfdf91d3633` all arms/load modes; KLD 0.000000 / 100.000 % | **exact; mirror neutral, spill MTP −1…−4 % from bundle sink exchange disabled pending Stage 4; gates pass except environmental multi-device arms and UMA gate owed** |
+| Stage 4 / session-05-stage4 | `33e9e865e33f…` | paired VRAM arena slots (`slots * bundle_stride`, `slot_stride`/`slot_off`), shared logical residency/admission/LRU/devremap/repair, paired pool sink exchange, Stage 4 census, `MOE_EXPERT_BUNDLE=0` fallback | mirror 4412.8/4126.1/4080.2 / 62.4 / 104.6–104.7; lme32 3248.2/2884.5/2902.7 / 59.7–59.8 / 92.6–92.8; lme8 2715.2/2375.0/2368.5 / 54.5–54.6 / 72.6–72.7 | mirror 4233.3/4041.2/4039.8 / 64.5–64.6 / 105.1–105.2; lme32 3175.1/2893.3/2888.8 / 61.0–61.1 / 96.3–96.4; lme8 2695.6/2449.7/2463.2 / 55.7–55.8 / 71.4 | hash `8bfdf91d3633` all arms; KLD 0.000000 / 100.000 % | **exact; lme32 MTP recovered (92.7 -> 96.4), mirror plain +3.5 %, lme8 deep-spill sink inert and ~Stage 3; gates pass except environmental 1-GPU/bf16/UMA + fault arms** |
 | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
 
 ## 5. Session log
@@ -331,3 +441,4 @@ layout remain per-table fallback (GTT gate owed on gfx1151); multi-device fault 
 | 2027-01-01 | session-02-stage1 | Stage 1 existing-knob A/Bs + trace analysis/analyzer (`wip/expert-bundles/tools/analyze-trace.py`) | `d4d3a0e23` (no code change) | `8ac8d684755bd1f192c350e31b86b8ed9e7dd20c` | §3 filled with dedup/pool-sizing/arena-sizing/CPU-pool/lme+arena sweep + trace analysis + go/no-go; `patches/` unchanged (0 code commits); backup snapshot `session-02-stage1` |
 | 2027-01-01 | session-03-stage2 | Stage 2 logical expert bundles (registry, `MOE_EXPERT_BUNDLE=0`, `-lv 4` census, bundle-aware remap join + access wave/row ordering; fix for repair-batch stale-remap expansion) | `d01ed3e0d` | `421aa5c2ba8f63ee18f5061526207bb96f15c770` | §3b filled: 27 bundles / 54 tables, census + `BUNDLE=0` restore, mirror+`lme32`/`lme8` neutral within noise, hash `8bfdf91d3633`, KLD 0.000000/100%, named MoE gates (multi-device arms tool-limited on this 1-GPU box); backup snapshot `session-03-stage2` |
 | 2027-01-01 | session-04-stage3 | Stage 3 runtime host-tier bundle layout (host pool `[up\|down\|gate]` record, slice descriptors/offsets, strided stage copy, bundle-aware source/cold/span/gather/repair paths, Stage 3 census, `MOE_EXPERT_BUNDLE=0` fallback; pinned/GTT per-table fallback) | `87eb0e81c` | `16973dd5237ef49f00b204a0198ed7e7ab201fe0` | §3c filled: mirror 27 bundles host records, 3 load modes + partial pool text hash `8bfdf91d3633`, KLD 0.000000/100%, mirror neutral/better prefill, lme32/lme8 small spill delta from disabled bundle sink exchange, host-pool 64/64 + host-read 33/33 pass, moe-promise seq pass/fault env, UMA owed, shlib pass; backup snapshot `session-04-stage3` |
+| 2027-01-01 | session-05-stage4 | Stage 4 paired VRAM arena slots and shared residency (paired `slots * bundle_stride` arena region, `slot_stride`/`slot_off` consumers/kernel stride, shared map/admission/eviction/LRU/devremap/repair, paired bounce-safe fill, paired pool sink exchange, Stage 4 census, `MOE_EXPERT_BUNDLE=0` and per-table fallbacks) | `2ed1a4339` | `33e9e865e33f3bf1716ff45449f565242a308c99` | §3d filled: text hash `8bfdf91d3633` plain/MTP all mirror/lme32/lme8 + BUNDLE=0, KLD 0.000000/100%, lme32 MTP 96.4 recovered, mirror plain 64.6 / MTP 105, lme8 71.4, host-pool 64/64 + host-read 33/33 + residency-repro + shlib pass; sizing/promise-fault/cache-cli multi-device/spec-purity bf16 env limits recorded, UMA owed; backup snapshot `session-05-stage4` |

@@ -1,15 +1,15 @@
-# Campaign patch manifest — session-04-stage3
+# Campaign patch manifest — session-05-stage4
 
 | field | value |
 |---|---|
-| generated | 2027-01-01T15:26:31-06:00 |
-| session | session-04-stage3 |
+| generated | 2027-01-01T17:14:27-06:00 |
+| session | session-05-stage4 |
 | delivery branch | wip/expert-bundles |
 | delivery release.json | release `v20-2836c22f3-r726`, base `2836c22f3`, tree `8ac8d684755bd1f192c350e31b86b8ed9e7dd20c`, tip `d4d3a0e23` |
 | code base ref | `rdna-boosts` @ `d4d3a0e231ba5a6e66ef4d2d0eada5a6000592de` (tree `8ac8d684755bd1f192c350e31b86b8ed9e7dd20c`) |
-| code branch | `wip/expert-bundles` @ `87eb0e81c07f028e653f3aab52c76cf6cf568740` (tree `16973dd5237ef49f00b204a0198ed7e7ab201fe0`) |
-| campaign commits | 2 |
-| net patch sha256 | `f7d08bf5b4efc5e9a337a01a78946682687686b7f1819a131d349fa0aa730bbc` |
+| code branch | `wip/expert-bundles` @ `2ed1a4339c7eef3d6603964957659e9c8ac78d1a` (tree `33e9e865e33f3bf1716ff45449f565242a308c99`) |
+| campaign commits | 3 |
+| net patch sha256 | `35eb9ace4b627d08259b2254100ee018e78fac6806450308430c25f098392494` |
 
 ## Apply
 
@@ -23,15 +23,18 @@ git am /wip/expert-bundles/patches/000*.patch
 ## Files
 
 ```text
- ggml/src/ggml-cuda/moe-expert-cache.cu | 999 +++++++++++++++++++++++++++++----
- ggml/src/ggml-cuda/moe-expert-cache.h  |   4 +
- 2 files changed, 893 insertions(+), 110 deletions(-)
+ ggml/src/ggml-cuda/mm.cu               |    9 +-
+ ggml/src/ggml-cuda/mmb.cu              |  169 +--
+ ggml/src/ggml-cuda/moe-expert-cache.cu | 2156 ++++++++++++++++++++++++++++----
+ ggml/src/ggml-cuda/moe-expert-cache.h  |    7 +-
+ 4 files changed, 2050 insertions(+), 291 deletions(-)
 ```
 
 ## Patch checksums
 
 ```text
-e9ee9e74fd431573637b466e3641f5c47a6865c5f0d9b41dfefc2af778d7a29c  ./0001-expert-bundles-Stage-2-conservative-sibling-bundle-r.patch
-b932f96103bdcc8a8e069b68197d23f6b218667b64cca5b0b4bb2b1a74fd0fdc  ./0002-expert-bundles-Stage-3-runtime-host-tier-bundle-layo.patch
-f7d08bf5b4efc5e9a337a01a78946682687686b7f1819a131d349fa0aa730bbc  ./campaign-net.patch
+af2be11d36919ec9b6627949d0dd3cf9cd97592679160051452d787d3aa820cc  ./0001-expert-bundles-Stage-2-conservative-sibling-bundle-r.patch
+b8b214de034aea31b5c8361a939df82a2b3197f5561dc70a9d8fe1cadb47ea5d  ./0002-expert-bundles-Stage-3-runtime-host-tier-bundle-layo.patch
+9c78b995a3b76dcb3f0d6f4eedb37bf2bb04ed8e7db55f0e2b7c3d167475e71f  ./0003-expert-bundles-Stage-4-paired-VRAM-arena-slots-and-s.patch
+35eb9ace4b627d08259b2254100ee018e78fac6806450308430c25f098392494  ./campaign-net.patch
 ```

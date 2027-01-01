@@ -1,86 +1,77 @@
 # HANDOVER — expert-bundles
 
-**Current state (2027-01-01, session-04-stage3):** Stage 0 baseline, Stage 1 knob A/Bs + trace analysis,
-Stage 2 logical expert bundles and **Stage 3 runtime host-tier bundle layout** are complete and recorded in
-[`MEASUREMENTS.md`](MEASUREMENTS.md) (§2, §3, §3b, §3c).  Code is on `wip/expert-bundles` in `~/llama.cpp`
-at **`87eb0e81c`** (tree `16973dd5237ef49f00b204a0198ed7e7ab201fe0`); `patches/` holds the campaign backup
-only (no delivery block work).  The campaign branch's bundle path is **default ON** with
-`MOE_EXPERT_BUNDLE=0` as the kill switch.
+**Current state (2027-01-01, session-05-stage4):** Stage 0 baseline, Stage 1 knob A/Bs + trace analysis,
+Stage 2 logical expert bundles, Stage 3 runtime host-tier bundle layout and **Stage 4 paired VRAM arena slots
+and shared residency** are complete and recorded in [`MEASUREMENTS.md`](MEASUREMENTS.md) (§2, §3, §3b, §3c,
+§3d).  Code is on `wip/expert-bundles` in `~/llama.cpp` at **`2ed1a4339`** (tree
+`33e9e865e33f3bf1716ff45449f565242a308c99`); `patches/` holds the campaign backup only (no delivery block
+work).  The campaign branch's bundle path is **default ON** with `MOE_EXPERT_BUNDLE=0` as the kill switch.
 
-## What landed in Stage 3 (`moe-expert-cache.cu` only)
+## What landed in Stage 4 (`moe-expert-cache.cu`/`.h`, `mm.cu`, `mmb.cu`)
 
-* Host-layout geometry on the Stage 2 registry: `table_t.bundle_off` / `bundle_stride`, `bundle_t.host_stride` /
-  `pool_eligible` / `pool_key`.  Sibling slices are ordered `[up | down | gate]` and 256-byte aligned
-  (`host_stride=3342336`, zero padding on NemoChonk).
-* **Pageable host-pool tier**: one `host_pool_t` per `(layer, device)` bundle with slot stride
-  `bundle_stride`; one logical expert record holds all sibling slices.  Fills read the sibling slices from the
-  GGUF mapping/file into one contiguous pinned record (two distinct source offsets for `[up|down]`); batch
-  placement and rerank fill whole records; ranking uses summed sibling heat and the union of sibling arena
-  complements; the mirror stage path copies a table's slice with a strided 2-D DMA out of the packed record.
-* Updated `expert_host_src`, `moe_cache_get_cold`, span/read paths, `moe_cache_stage_table` /
-  `stage_used_table` / `gather_host` / `upload_pageable` pool-device offsets, pool budget/overflow sizing,
-  repair lookups and the stage census.  `-lv 4` now prints per-bundle `host_stride`/`host_layout` plus
-  `pools/slots/fill_requests/slice_reads/src_offsets/file_slices/map_slices/span_requests/span_slices/
-  span_MiB`, explicitly reporting the two underlying source offsets of a mapped/pool `[up|down]` record.
-* `MOE_EXPERT_BUNDLE=0` restores the old per-table host layout and zeroes the Stage 3 counters; text hash
-  `8bfdf91d3633` unchanged and the mirror census regresses to the Stage 0/1 numbers (56 pool tensors,
-  28672 slots, 45696 MiB, cache `h=0.9570`).
-* **Scope/fallbacks (honest limits):** physical `[up|down|gate]` records are active on the pageable host-pool
-  tier (`-lme mirror`, `-lme 32`/`8`, `--host-experts pool`, all `--load-mode` arms).  Explicit pinned master
-  (`--host-experts pinned` / `MOE_HOST_TIER=tensor`) and the UMA GTT store (not available on this discrete
-  box) compute descriptor geometry but keep the per-table layout and census-report `host_layout=per-table
-  fallback`.  The pool->arena **sink exchange is disabled for bundle pools** because a shared record needs the
-  paired-slot exchange planned for Stage 4; the spill-arm MTP delta below is caused by this.
+* **Paired VRAM arena layout:** an arena-eligible bundle allocates ONE shared region of `slots * bundle_stride`
+  (`bundle_t.arena_paired`; `table_t.slot_bundled/slot_owner/slot_stride/slot_off`).  Each sibling slice is at
+  `arena + slot_off + s * slot_stride` (`table_slot_ptr` / `table_slot_stride` helpers; all cache-side slot
+  addressing audited).  Owner allocates/frees the shared backing (slab/GTT/cudaMalloc); siblings join it.
+* **Consumer stride:** `moe_cache_get_table` returns `slot_stride`; `mm.cu` writes it into the redirected
+  tensor's `nb[2]`/`nb[3]` (all routed kernels already use nb[2] as the expert stride), and
+  `moe_cache_redirect_fused` does the same for both lanes.  `mmb.cu` accepts a strided expert dimension when
+  rows stay contiguous (the paired geometry) and its prefill-L1 kernels take the L1 arena stride separately
+  from the staged table stride (`moe_cache_get_prefill_l1`).
+* **Shared residency:** leader table's `slot_expert`/`expert_slot`/`slot_prov`/`slot_land` and counts are
+  canonical and mirrored to siblings; one shared admission/eviction/LRU policy (`access_bundle_locked`); a
+  miss fills every sibling slice into the paired slot (contiguous bundle-pool record D2D fast path; per-sibling
+  bounce/source handling records each drain marker before acquiring the next source).  Shared devremap and
+  sub-mirror repair (leader lag policy drives the pair; siblings build identical maps); seeded ranks use the
+  summed sibling heat/tally.
+* **Paired pool sink exchange:** a `bundle_layout` pool record demotes with one contiguous `bundle_stride` D2H;
+  skips victims already resident in the pool (no duplicate leak/D2H), reuses free slots or reclaims duplicates,
+  and is active only when the pool covers >50 % of the tensor (`slots*2 > n_experts`) and
+  `pool.slots + arena.slots > n_experts`; deep-spill pools (`-lme 8`) leave it inert (forcing churn there
+  measured −14 % MTP).  No per-table promote-slot retirement for paired records.
+* **Fallbacks / limits:** declined/fused/split/`need_full` tables (e.g. layer 37 on NemoChonk) and incremental
+  `g_slots_hint` allocations stay per-table; `MOE_EXPERT_BUNDLE=0` restores the old layout/census; GTT
+  prefill-in-place declines paired tables; pinned-master/GTT host layout stays Stage 3 per-table (GTT gate
+  still owed on gfx1151).  `MOE_EXPERT_CACHE_VALIDATE=3` reports 0 slot-content mismatches on `-lme 32`.
+* **`-lv 4` census additions:** per-bundle `vram_layout=paired([up|down|gate] slots)` or per-table fallback,
+  and `expert bundles vram slots: paired_bundles paired_slots paired_fills shared_evictions sink_demotes
+  sink_MiB` (`paired_slots` is record slots).
 
-## Stage 3 numbers of record (radix, 1×R9700 gfx1201, NemoChonk MXFP4)
-
-Text anchors: hash **`4423 chars sha=8bfdf91d3633`** in every arm/rep and every load mode tested
-(`-lme mirror` plain+MTP-3 with `dio`; `mirror` plain with `buffered`/`mmap`; `--host-experts pool -lme 32
---load-mode buffered` plain; `-lme 32` plain+MTP-3; `-lme 8` plain+MTP-3; `MOE_EXPERT_BUNDLE=0` plain).
-Prefill-logit compare against `~/.cache/rdna-boosts/gates/prefill-logit-gfx1201-NemoChonk-MXFP4-campaign-baseline-r726.kld`:
-**mean KLD `-0.000000` / same-top-p `100.000 %`** (GPU journal clean).
-
-* Census mirror: 27 bundles / 54 tables; `host_layout=pool([up|down|gate] record)`; host layout
-  `pools=27 slots=13824 fill_requests=13824 slice_reads=27648 src_offsets=27648 file_slices=27648 map_slices=0`;
-  pool L2 `29 tensors / 14848 slots / 45696.0 MiB` (same bytes as Stage 2, layer 37 per-table fallback);
-  cache `h=0.9571`, fills `40678`, evictions `10422`, draft acceptance `0.68594` (same as Stage 2).
-* Census `-lme 32`: `pools=27 slots=9924 fill_requests=17666 slice_reads=35332 src_offsets=35332`,
-  `span_requests=3888 span_slices=3888 span_MiB=8293.9`, pool `32767.5 MiB` pinned, cache `h=0.9577`,
-  fills `43362`, evictions `13106`; coalesced prefill 4129 reads / 8948.9 MiB; parallel decode 1625 waves /
-  6137 experts / 9780.8 MiB; draft acceptance `0.68594`.
-* Census `-lme 8`: `pools=27 slots=2481 fill_requests=7443 slice_reads=14886 src_offsets=14886`,
-  `span_requests=3408 span_slices=3408 span_MiB=27775.9`, pool `8191.9 MiB` pinned, cache `h=0.9613`,
-  fills `50609`, evictions `20353`; coalesced prefill 3558 reads / 29133.8 MiB; parallel decode 4374 waves /
-  20998 experts / 33465.6 MiB; draft acceptance `0.68594`.
-* Timing (3 fresh reps, no `-lv`):
-  * mirror: prefill pp8192 `4412.8 / 4126.1 / 4080.2` t/s, plain `62.4`, MTP-3 `104.6–104.7` (Stage 2
-    `4113.5 / 3962.2 / 4015.0`, `62.4`, `104.7–104.8`) — neutral/slightly better prefill.
-  * `-lme 32`: prefill `3248.2 / 2884.5 / 2902.7`, plain `59.7–59.8`, MTP-3 `92.6–92.8` (Stage 2
-    `3102.6 / 2819.3 / 2856.5`, `60.3`, `96.8–96.9`) — prefill +4–5 %, plain −0.8 %, MTP −4.2 % (disabled
-    bundle sink exchange).
-  * `-lme 8`: prefill `2715.2 / 2375.0 / 2368.5`, plain `54.5–54.6`, MTP-3 `72.6–72.7` (Stage 2
-    `2720.4 / 2437.0 / 2432.9`, `55.3–55.4`, `73.0–73.8`) — ~−1–2 % across the board, same cause.
-* Gates (`PLAN.md` §3.2):
-  * **PASS**: `gate-prefill-logits.sh`, `gate-host-pool.sh` (64/64), `gate-host-read-transport.sh` (33/33),
-    `check-shlib-symbols.sh` (16/16 libs).
-  * **Environmental / owed**: `gate-moe-promise.sh` seq PASS (`broken=0 repaired=0`, `stale=2598`); fault arm
-    still needs `FAULT_DEVS=0,1,2` identity arena and this box exposes only one usable R9700 (iGPU filtered),
-    text still identical `c16ca3874bc2` (same limit as Stage 2).  `gate-uma-experts.sh` **recorded owed**
-    (requires gfx1151/UMA).
+**Stage 4 numbers of record (radix, 1×R9700 gfx1201, NemoChonk MXFP4):**
+* Text hash **`4423 chars sha=8bfdf91d3633`** in every arm/rep: plain and MTP-3 at `-lme mirror`, `-lme 32`,
+  `-lme 8`, and `MOE_EXPERT_BUNDLE=0` mirror plain.  Prefill-logit vs recorded base: **mean KLD `-0.000000` /
+  same-top-p `100.000 %`** — PASS.
+* Census: mirror 27 paired bundles / 5804 record slots / `paired_fills=13584 shared_evictions=11414
+  sink_demotes=0`, cache h=0.9587; `-lme 32` `paired_fills=7789 shared_evictions=5619 sink_demotes=2701
+  sink_MiB=8609.4`, cache h=0.9593, pool L2 h=0.5967; `-lme 8` `paired_fills=13407 shared_evictions=11237
+  sink_demotes=0` (adaptive inert), cache h=0.9700; draft acceptance `0.68594` everywhere.
+* Timing (3 fresh reps): mirror prefill **4233.3 / 4041.2 / 4039.8**, plain **64.5–64.6**, MTP-3
+  **104.9–105.2**; `-lme 32` prefill **3175.1 / 2893.3 / 2888.8**, plain **61.0–61.1**, MTP-3 **96.3–96.4**
+  (Stage 3 was 92.6–92.8: paired sink exchange recovered the spill MTP delta; Stage 2 was 96.8–96.9);
+  `-lme 8` prefill **2695.6 / 2449.7 / 2463.2**, plain **55.7–55.8**, MTP-3 **71.4** (Stage 3 72.6–72.7).
+* Gates: **PASS** `gate-prefill-logits.sh`, `gate-host-pool.sh` (64/64), `gate-host-read-transport.sh`
+  (33/33), `gate-moe-residency-repro.sh` (8/8 `5b864cccc2a1`, rows-host 4/4, pressure/trigger agree),
+  `check-shlib-symbols.sh` (16/16), MTP four-axis on Qwen3.6-35B-A3B Q4_K_M (plain == draft-mtp R/P/C/K),
+  batched-bench `-npl 1,4,8` recorded.  **Environmental / owed:** `gate-moe-sizing.sh` expects 2 GPUs (1
+  usable R9700; all four hashes `894070e522f7`); `gate-moe-promise.sh` seq PASS `stale=2598`, fault arm needs
+  `FAULT_DEVS=0,1,2`; `gate-moe-cache-cli.sh` single-device PASS, C1/D1 3/2-device shares env-fail, F skipped
+  no pre-fix binary; `gate-spec-purity.sh` q8_0 + width probe PASS, bf16 arms failed to launch on 1 GPU at
+  `-c 102400` (owes the 3-device arm); `gate-uma-experts.sh` owed on gfx1151.
 
 ## Next step
 
-**Stage 4 — paired VRAM arena slots and shared residency** per [`PLAN.md`](PLAN.md) §4: extend the bundle
-record identity into VRAM slots (`slots * bundle_stride`, per-table slice offsets in `slot_stride`/`slot_off`),
-shared admission/eviction/LRU/devremap, pair-aware pool sink exchange (the Stage 3 spill MTP delta is the
-target), and audit all `expert_slot`/`slot_expert` consumers (sizing, heat/prefill seed, demote/sink, slab
-eviction, CPU-miss pool partition, devremap sub-mirror repair, representability floors).  Keep the per-table
-fallback for declined/fused/split tables and `MOE_EXPERT_BUNDLE=0` killing the whole bundle path.  Oracles:
-`gate-moe-sizing.sh`, `gate-moe-promise.sh`, `gate-moe-residency-repro.sh`, `gate-host-pool.sh`,
-`gate-moe-cache-cli.sh`, `gate-prefill-logits.sh` (0.000000 / 100.000 %), `gate-spec-purity.sh`, MTP
-four-axis, `llama-batched-bench -npl 1,4,8`, plus B1/B2/B3 on mirror/`-lme 32`/`-lme 8`.  Stage 3 left
-pinned-master/GTT-store physical layout as per-table fallback (GTT gate owed on gfx1151) if later stages need
-to revisit it.
+**Stage 5 — row-aware and whole-expert CPU/GPU partitioning** per [`PLAN.md`](PLAN.md) §5.  Integrate the
+Stage 2 bundle/row priority with `MOE_CPU_MISS_POOL` (`cpu_pool_partition_table_locked` and the devremap
+path): one whole-expert decision per bundle, prioritise multi-row / permanent-slot earners, never split a
+bundle between GPU and CPU.  Remember `MOE_CPU_MISS_POOL` is opt-in non-exact (`r662`) and **inert on
+NemoChonk MXFP4** (`moe_cpu_pool_qtype_from_ggml` accepts only Q4_K/Q6_K/Q8_0/IQ3_S/IQ2_S); test on a
+supported-quant MoE model (e.g. Qwen3.6-35B-A3B Q4_K or similar) with the CPU-pool gate `gate-moe-cpu-pool.sh`
+and an A/B numeric record.  Keep the `MOE_EXPERT_BUNDLE=0` fallback and per-table fallback for declined split/
+fused tables.  Premise from Stage 4: the paired arena slot offset/stride path is transparent to the CPU pool
+descriptor (`moe_cache_get_cpu_pool_table` matches the paired slice base; kernels derive slot stride from
+nb[2]); CPU-pool partition/fallback still uses per-table `cpu_ids_dev` and `expert_slot`, so a shared bundle
+decision needs `cpu_pool_partition_table_locked` to plan the leader's bundle slot map and both siblings'
+fallback descriptors; verify GPU fallback with paired stride and test the opt-in arm on a supported quant.
 
 ## Cold-start prompt for the next session
 
@@ -91,16 +82,14 @@ Paste this to start a new session:
 > `wip/expert-bundles/README.md`, `wip/expert-bundles/PLAN.md`, `wip/expert-bundles/MEASUREMENTS.md` and
 > `wip/expert-bundles/HANDOVER.md` first, then follow `AGENTS.md` (including the `-lv`, timeout,
 > `llama-cli --single-turn`, device-pin and benchmark rules). Stage 0 baseline, Stage 1 knob/trace analysis,
-> Stage 2 logical expert bundles and **Stage 3 runtime host-tier bundle layout** are complete and committed
-> in `~/llama.cpp` at `87eb0e81c` (tree `16973dd5237ef49f00b204a0198ed7e7ab201fe0`; host pool bundle records,
-> `MOE_EXPERT_BUNDLE=0` kill switch, Stage 3 `-lv 4` census, text/KLD exact; see `MEASUREMENTS.md` §3c).
-> This session's task is **Stage 4: paired VRAM arena slots and shared residency** — extend the bundle record
-> into VRAM slots (`slots * bundle_stride`, per-table slice offsets, shared `expert_slot`/logical map, shared
-> admission/eviction/LRU/devremap and paired pool sink exchange), audit all `expert_slot`/`slot_expert`
-> consumers, keep the per-table fallback for declined/fused/split tables, and keep `MOE_EXPERT_BUNDLE=0`
-> restoring baseline behaviour. Verify text hash `8bfdf91d3633` (plain and MTP-3), prefill-logit
-> `0.000000 / 100.000 %` against the recorded base, the Stage 4 gates in `PLAN.md` §4.2, and B1/B2/B3 on
-> mirror + `-lme 32` + `-lme 8`; keep prefills 8192 tokens and generations 1024 tokens (`prompt-8192.txt`,
-> `--ignore-eos`), pin `HIP_VISIBLE_DEVICES`, `MOE_EXPERT_HEATMAP=load`, `ROCBLAS_USE_HIPBLASLT=0`, and keep
-> text arms free of `-lv`. Do not create/modify delivery blocks or `patches/`; record in `MEASUREMENTS.md`
-> and `HANDOVER.md`, then run `wip/expert-bundles/backup-session.sh session-05-stage4`.
+> Stage 2 logical bundles, Stage 3 runtime host-tier bundle layout and **Stage 4 paired VRAM arena slots and
+> shared residency** are complete and committed in `~/llama.cpp` at `2ed1a4339` (tree
+> `33e9e865e33f3bf1716ff45449f565242a308c99`; paired arena region, shared residency/devremap/sink,
+> `MOE_EXPERT_BUNDLE=0` kill switch, Stage 4 census, text/KLD exact; see `MEASUREMENTS.md` §3d). This
+> session's task is **Stage 5: row-aware and whole-expert CPU/GPU partitioning** per `PLAN.md` §5: integrate
+> bundle/row priority with `MOE_CPU_MISS_POOL` (`cpu_pool_partition_table_locked` and the devremap path),
+> one whole-expert bundle decision, never split a bundle between GPU and CPU, keep `MOE_CPU_MISS_POOL` opt-in
+> and numeric caveat recorded, and test on a supported-quant MoE model because NemoChonk MXFP4 is inert for the
+> CPU pool. Verify the Stage 4 text/KLD anchors and the Stage 5 CPU-pool/bundle censuses, update
+> `MEASUREMENTS.md` and `HANDOVER.md`, and run `wip/expert-bundles/backup-session.sh session-06-stage5`. Do not
+> create/modify delivery blocks or `patches/`.

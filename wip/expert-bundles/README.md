@@ -1,6 +1,6 @@
 # expert-bundles — GGUF-compatible runtime expert bundling and row-aware MoE offload (Caldera-inspired)
 
-**Status: OPEN (seeded 2027-01-01, session 0; Stage 0 baseline, Stage 1 knob A/Bs + trace analysis, Stage 2 logical expert bundles and Stage 3 runtime host-tier bundle layout recorded 2027-01-01; next Stage 4).**  This is a multi-session campaign.  Nothing here is in
+**Status: OPEN (seeded 2027-01-01, session 0; Stage 0 baseline, Stage 1 knob A/Bs + trace analysis, Stage 2 logical expert bundles, Stage 3 runtime host-tier bundle layout and Stage 4 paired VRAM arena slots + shared residency recorded 2027-01-01; next Stage 5).**  This is a multi-session campaign.  Nothing here is in
 `patches/`, nothing is applied by `scripts/apply-all.sh`, and nothing is part of a release gate.  Promotion into
 the delivery is a block decision and belongs to the maintainer.  The record of this campaign is this directory.
 
@@ -10,7 +10,7 @@ the delivery is a block decision and belongs to the maintainer.  The record of t
 | code branch | `wip/expert-bundles` in `~/llama.cpp` (cut from the release branch `rdna-boosts`, tree `8ac8d684755bd1f192c350e31b86b8ed9e7dd20c`), pushed to the personal fork |
 | base release | `v20-2836c22f3-r726` (`release.json` at seed time) |
 | model / box | primary target `/llm/models/NemoChonk/Nano-95B-A7B-Preview/MXFP4/runme`; validate on gfx1201 first, record gfx1100/gfx1151 arms separately |
-| first step | [`PLAN.md`](PLAN.md) Stages 0–3 complete — next is Stage 4 (paired VRAM arena slots and shared residency) |
+| first step | [`PLAN.md`](PLAN.md) Stages 0–4 complete — next is Stage 5 (row-aware and whole-expert CPU/GPU partitioning) |
 | session backup | [`backup-session.sh`](backup-session.sh) → `patches/` |
 | measurements | [`MEASUREMENTS.md`](MEASUREMENTS.md) |
 | cold-start brief | [`HANDOVER.md`](HANDOVER.md) |
