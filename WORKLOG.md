@@ -15,6 +15,10 @@ index below.  That is the whole roll-over: one move, one row.
 
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
+## 270101.003 -- TODO #514 filed at maintainer request to follow up the HOP-6 canonical KLD regression (0.000000/100 % -> 0.000709/98.941 %); next-session prompt refreshed
+
+**Scope.**  No code change.  The maintainer asked for a follow-up on the HOP-6 numeric move: canonical `gate-prefill-logits.sh` was `0.000000 / 100.000 %` through HOP-5 and read `0.000709 / 98.941 %` on HOP-6 tree `db3d9ff...` after porting upstream `12994e6f6` (`FATTN_KQ_SUM_LIMIT 2.0f` / `fattn_limit_KQ_sum`, now rescaling only visible-cell tiles to keep width purity).  Filed **TODO #514** (next free handle advanced to `#515`): investigate whether the row-sum threshold `2.0` fires on ordinary long-context tiles and can be replaced by an overflow-driven trigger or otherwise made bit-exact against the HOP-5 baseline while keeping the F16-overflow protection, width probe purity, FA matrix and gfx1100 `gate-gqa6-fold`; any remaining default-on logit movement must be recorded in `scripts/numeric-defaults.tsv` and decided by the maintainer before acceptance.  Updated `TODO.md`, `wip/upstream-rebase-261231/HANDOFF.md`, `NEXT-SESSION-PROMPT.md` and the LEDGER HOP-6 row; the fresh-session continuation prompt is in `wip/upstream-rebase-261231/NEXT-SESSION-PROMPT.md`.
+
 ## 270101.002 -- upstream-rebase-261231 HOP-6 carried (111/139): DFly2 native drafting unioned, FA #36325 F16 rescale ported with visible-tile width-purity fix, gfx1100 gate-gqa6-fold PASS; no structural stop yet
 
 **Scope.**  HOP-6 ordinals 100-112 (`4943bdb97..12994e6f6`, 13 commits) carried onto the delivery union tree; `~/llama.cpp` `rebase-261231/carry` tip `b310e8d63` (tree `db3d9ffec50bedd7b6f9860d5d3b2dcc179b9972`), `rebase-261231/up` = `12994e6f6`.  No structural re-cut yet: r722 patch set on `96585a55b` and `release.json` unchanged (fixups listed below are owed at the re-cut).

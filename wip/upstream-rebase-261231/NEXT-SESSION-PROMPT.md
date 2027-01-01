@@ -14,7 +14,9 @@ repo (a rung), then continue.
   Binding method + trap lists are carried from `archive/work/upstream-rebase-261227/` and its
   predecessors; read those `PROCEDURE.md`/`TRAPS.md` before acting.
 - Delivery repo branch: `rebase-270101` (current campaign branch; `main` unchanged, `rdna-boosts` untouched
-  at `42ffd8504`).  `WORKLOG.md` top entry is `270101.002`; `TODO` #513 holds three Q2-deferred capabilities.
+  at `42ffd8504`).  `WORKLOG.md` top entry is `270101.003`; `TODO` #513 holds three Q2-deferred capabilities,
+  and **TODO #514** (maintainer-requested) follows up the HOP-6 canonical KLD regression
+  (`0.000000 / 100.000 %` -> `0.000709 / 98.941 %` from upstream `12994e6f6`'s FA F16 rescale).
 - `~/llama.cpp`:
   - `master` = `2836c22f3` (pristine mirror; never carries delivery code; never push to upstream).
   - `rebase-261231/up` = hop upstream anchor (currently `12994e6f6`).
@@ -28,6 +30,13 @@ repo (a rung), then continue.
 - **No structural re-cut has happened yet** — the delivery patch set is still the r722 set on `96585a55b`;
   `release.json` is unchanged.  HOP-6 carry fixups (listed in HANDOFF.md) must be folded into blocks at the
   re-cut.
+- **HOP-6 KLD regression — TODO #514.**  The maintainer is not happy that canonical KLD moved from
+  `0.000000 / 100.000 %` to `0.000709 / 98.941 %` at HOP-6 (upstream `12994e6f6` F16-accumulator rescale,
+  threshold 2.0).  Treat #514 as a priority follow-up: ablate/instrument `fattn_limit_KQ_sum`, make the
+  rescale overflow-driven (or otherwise restore bit-exact canonical logits) while keeping F16-overflow
+  safety, width purity, FA matrix and gfx1100 `gate-gqa6-fold`; if any default-on movement remains it needs
+  a `scripts/numeric-defaults.tsv` row and the maintainer's numeric-policy decision before acceptance.  Do
+  not re-litigate that the gate itself passed — it is the delta from 0.000000 that the maintainer objects to.
 
 ## What to do next
 
@@ -44,7 +53,8 @@ repo (a rung), then continue.
    - `~/bin/build-llama-rocm` (rc 0 required).
    - coherence: 4B Q8_0 3-GPU tensor (`111 chars sha=7e6229b260f6`); cross-arch `ssh fingon` (gfx1100) 9B
      `0fcee4c7c9cb`, `ssh halo` (gfx1151) 4B `7e6229b260f6`.
-   - `bash ~/llama-cpp-rdna-boosts/scripts/gate-prefill-logits.sh` (must be within 0.005 / >=98 %).
+   - `bash ~/llama-cpp-rdna-boosts/scripts/gate-prefill-logits.sh` (must be within 0.005 / >=98 %; and keep
+     watching the exact value against the 0.000000/100 % baseline until TODO #514 is resolved).
    - `./build-rocm/bin/test-backend-ops -o FLASH_ATTN_EXT`; `scripts/check-shlib-symbols.sh`;
      `scripts/check-gen-docs.sh`; plus the gate AGENTS.md names for what the hop touched.
    - record PASS rows with `scripts/gate-evidence.sh record --tree <tree> --gate <gate> --verdict PASS --note "..."`.
@@ -68,7 +78,8 @@ repo (a rung), then continue.
   upstream's.  Union beats choice; delivery override presumed load-bearing (evidence bar: op-level
   measurement).  Never drop delivery code without measurement + maintainer decision (DECISIONS.md).
 - Q2 deferrals already recorded (do not re-litigate): `8899c4972` MMVQ config refactor, `333ab2e26` HIP
-  WMMA mmq-few rewrite, `0447d8f3f` fusion label parity — TODO #513.
+  WMMA mmq-few rewrite, `0447d8f3f` fusion label parity — TODO #513.  TODO #514 is the KLD regression
+  follow-up (not a Q2 deferral): it is open and must be resolved or explicitly accepted by the maintainer.
 - `fusion.cu`/`fusion.cuh` stay deleted; port upstream hunks into `ggml-cuda-try-fuse.*`.
 - Upstream `llama_moe_cache` stays separate/dormant from the delivery CUDA expert cache.
 - No `--ours`/`--theirs` on files; never `git apply` concatenated series; use `scripts/apply-all.sh`.
