@@ -95,3 +95,13 @@ default and legacy `GGML_HIP_NO_VMM=ON` build (logs and repro scripts in `logs/`
 Not run: NVIDIA/CUDA (no host); full `FLASH_ATTN_EXT` 8165/8165 was the contributor's gfx1100 arm and its
 kernel surface is untouched here; the full no-free + `HSA_NO_SCRATCH_RECLAIM=1` pass remains the contributor's
 ROCm 10.1 observation.  See `benchmarks/2026-12-31-pr709-low-memory-fallback.md`.
+
+**Contributor follow-up (2027-01-01, PR #709 comment 8281851520).**  2x R9700 (`-sm tensor`, ROCm 10.2, legacy pool,
+NemoChonk Nano 384K; local builds r720 + both PR commits and r707 + the legacy-pool commit only): with ~400 MiB
+free per card the server passed 4/4 (two more 100K prompts, 15 tool calls, two chats at once); at 24-47 MiB free
+per card the next 100K prompt completed and then 4/4 aborted in the first few tool calls with rocBLAS
+`CUBLAS_STATUS_ALLOC_FAILED`, an allocation path PR #709 does not cover (`TODO` #515).  `HSA_NO_SCRATCH_RECLAIM=1`
+made no difference in either case (consistent with the gfx1201 ROCm 10.2 arm here), and `hipMemGetInfo` reported 0
+free while sysfs `mem_info_vram_used` still showed ~400 MiB available.  Recorded as the contributor's arms, not
+reproduced here; documented in `ENVIRONMENT.md` §12 and `INVARIANTS.md` r722, with the rocBLAS residual tracked in
+`TODO` #515.

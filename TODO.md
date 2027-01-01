@@ -31,7 +31,7 @@ still means the same subject after that item is closed and removed from this fil
 
 ## The open list
 
-**Next free handle: `#515`** — take this number for a new row and increment this line.  It is a bookmark, not an
+**Next free handle: `#516`** — take this number for a new row and increment this line.  It is a bookmark, not an
 item: it has no row and no detail section, and the number is a real handle the moment a row takes it.
 
 | # | subject | kind | status |
@@ -42,6 +42,7 @@ item: it has no row and no detail section, and the number is a real handle the m
 | **508** | BF16 server-MTP short-arm regression vs F32: prefill -3.6 %, MTP decode -11.4 % on Qwen4 Q4_K_M + external MTP head despite identical output/acceptance | investigation / perf finding | **OPEN** — reproducing on r685 and deciding/fixing is owed before BF16 server-MTP can be called at parity — §508 |
 | **511** | Q4KW Path B prefill gap (~3-4 % relative to the old repacked Path A on Q4_K; still +16-22 % vs stock) | performance follow-up / deferred optimization (`archive/work/q4kw-rdna4-general/`) | **OPEN** — maintainer decision 2026-12-29: defer the repacked-layout prefill gap; Path B (stock decode parity + quant freedom) is the selected design and the gap is only relative to Path A, not stock — §511 |
 | **513** | upstream-rebase-261231 follow-ups: (a) A/B/op-level evaluation of upstream's rewritten HIP WMMA mmq-few kernel (`333ab2e26`, CDNA MFMA + RDNA improvements) vs the delivery's WMMA mmq-few kernel; (b) evaluate upstream's MMVQ config refactor (`8899c4972`: per-arch `mmvq-config-*.cuh`, `k_mode` small-K, `prefetch_dist`) vs delivery MMVQ tables; (c) complete the `ggml_cuda_fusion_count` label set in `ggml-cuda-try-fuse.cu` for `test-fusion` baseline parity | rebase follow-up / measurement | **OPEN** — owed by the 2026-12-31..2027-01-01 upstream re-base (campaign `wip/upstream-rebase-261231`, HOP-2/HOP-4/HOP-5 kept the delivery kernels; no delivery code dropped) — §513 |
+| **515** | rocBLAS near-full allocation abort (`CUBLAS_STATUS_ALLOC_FAILED`) on 2x R9700 ROCm 10.2 `-sm tensor` at 24-47 MiB free/card | follow-up / correctness-under-pressure (investigation) | **OPEN** — PR #709 fail-soft does not cover the rocBLAS allocation path; contributor offered to test — §515 |
 
 **Two allocation mistakes are on the record, and both are left in place because renumbering would break the dated
 records** (the commit messages that cite them are immutable).  The r187-r189 sessions allocated `#190`-`#196` (and
@@ -212,6 +213,29 @@ Raised by the 2026-12-31..2027-01-01 upstream re-base onto `2836c22f3` (campaign
 - **(b) MMVQ config refactor (`8899c4972`)** — upstream splits the MMVQ configuration into per-arch `mmvq-config-*.cuh` headers with a `ggml_cuda_mmvq_config` struct (`nthreads/occupancy/I/J/vdr/prefetch_dist/k_mode`), adds small-K `k_mode` and GB10 prefetch, and templates `vecdotq.cuh` `vec_dot_*` on `vdr`.  The delivery keeps its own MMVQ kernel/config (`calc_nwarps`/`calc_rows_per_block`, `mmvq-rdna-params.cuh`, `mmvq-vecdot.cuh`).  Owed: evaluate upstream's new RDNA config rows / small-K `k_mode` / `prefetch_dist` rows against the delivery's measured tables (decode + verify widths, `test-backend-ops perf -o MUL_MAT`/`MUL_MAT_ID`), and only then consider adopting the struct.
 - **(c) `test-fusion` parity** — upstream's `0447d8f3f` adds the fusion debug API and ~45 `ggml_cuda_fusion_count` labels.  The API, proc addresses, `graph.disable_fusion` guard and the main labels are ported into `ggml-cuda-try-fuse.cu`; the remaining label sites (RMS/NORM chains, DSV4 post, SSM_CONV state cast, etc.) are not yet all ported.  Owed: complete the labels so `test-fusion` stats match the upstream shape (no AMD CSV baseline exists; CUDA.csv is NVIDIA-only).
 
+
+### 515. rocBLAS near-full allocation abort (`CUBLAS_STATUS_ALLOC_FAILED`) on 2x R9700 ROCm 10.2
+
+**Finding (contributor follow-up on PR #709, 2027-01-01).**  Two R9700, `-sm tensor`, ROCm 10.2, legacy pool,
+NemoChonk Nano at 384K context (local builds r720 plus both PR #709 commits, and r707 plus the legacy-pool commit
+only).  With ~400 MiB free per card the server passed 4/4 (two more 100K prompts, 15 tool calls, two chats at
+once).  At 24-47 MiB free per card the next 100K prompt completed, then 4/4 aborted in the first few tool calls
+with `CUBLAS_STATUS_ALLOC_FAILED` from rocBLAS.  `HSA_NO_SCRATCH_RECLAIM=1` made no difference in either case.
+`hipMemGetInfo` reported 0 free while sysfs `mem_info_vram_used` still showed about 400 MiB available.
+
+**Why it is open.**  PR #709 (r722) covers QSA3 scratch fallback, graph-instantiation OOM retry and legacy
+cross-context cached-block release, not a rocBLAS allocation failure.  Existing bounds are
+`GGML_CUDA_CUBLAS_WS_MIB` and `GGML_CUDA_ROCBLAS_DEVMEM_MIB` (both 8 MiB per context since r496, `ENVIRONMENT.md`
+§58) plus rocBLAS/Tensile's own workspace; whether the abort comes from those, a tile workspace, or another
+allocation path is unknown.  The contributor offered to test on the 2x R9700 ROCm 10.2 setup.
+
+**Next action.**  Reproduce a near-full 2x R9700 `-sm tensor` rocBLAS abort with an allocation trace (or
+interposer), identify the failing allocation, and A/B the existing workspace/device-memory bounds and any rocBLAS
+path that can be bounded or retried; add the arm to the r722 low-memory harness and record the outcome here or as
+an accepted limitation.  Re-entry: an allocation trace or a fix candidate on that setup.
+
+**Record.**  PR #709 follow-up comment 8281851520; `ENVIRONMENT.md` §12; `INVARIANTS.md` r722;
+`archive/work/pr-709-low-memory-r722/RESOLUTION.md`.
 
 ---
 

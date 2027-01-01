@@ -826,6 +826,8 @@ The kill-switch order, census and oracles are in [`DIAGNOSTIC.md`](DIAGNOSTIC.md
 | `GGML_CUDA_ENABLE_UNIFIED_MEMORY` | Forces managed allocations; not used in any validated configuration here. |
 | `HSA_NO_SCRATCH_RECLAIM` | **ROCm runtime knob, not a delivery switch (r722 note).**  When a card is run almost full, the ROCm runtime can reclaim the queues' own stack/scratch (~300 MiB) under memory pressure and fail to reacquire it for the next kernel (`HSA_STATUS_ERROR_OUT_OF_RESOURCES` / a launch error).  The contributor reported that `HSA_NO_SCRATCH_RECLAIM=1` avoids that residual class on ROCm 10.1 (gfx1100) in their low-memory server harness; it did **not** prevent a later unrelated `ggml_cuda_try_fuse` OOM abort in this session's ROCm 10.2 / gfx1201 legacy-MTP harness, so treat it as a diagnostic workaround for near-full cards, not a fix or a supported configuration. |
 
+**Near-full cards (r722 follow-up, contributor 2x R9700 / ROCm 10.2 / `-sm tensor` / legacy pool, NemoChonk Nano at 384K context):** with about 400 MiB free per card the server passed 4/4 (two more 100K prompts, 15 tool calls, two chats at once); at 24-47 MiB free per card the next 100K prompt completed and then 4/4 aborted in the first few tool calls with rocBLAS `CUBLAS_STATUS_ALLOC_FAILED`, a path the r722 fail-soft does not cover (`TODO` #515); `HSA_NO_SCRATCH_RECLAIM=1` made no difference in either case.  `hipMemGetInfo` can report 0 free while sysfs `mem_info_vram_used` still shows about 400 MiB available, so measure the near-full state from sysfs.
+
 ---
 
 ## 13. Retired / superseded

@@ -41,3 +41,9 @@ Protocol A `none == draft-mtp` all axes (R `8910 2410a21f3f75`, P `5910 4ee8cc65
 coherence 4B `111 chars sha=7e6229b260f6` (1-GPU layer and 3-GPU tensor), fingon 9B `116 chars sha=0fcee4c7c9cb`,
 halo 4B `111 chars sha=7e6229b260f6`; GPU journals clean.  **Not run:** NVIDIA/CUDA; the contributor's full
 `FLASH_ATTN_EXT` matrix and their ROCm 10.1 no-shortfall arms are recorded as theirs.
+
+**Contributor follow-up (2027-01-01, PR #709 comment 8281851520).**  2x R9700 `-sm tensor` (ROCm 10.2, legacy
+pool, NemoChonk Nano 384K): ~400 MiB free per card passed 4/4; at 24-47 MiB free the next 100K prompt completed then
+4/4 aborted in early tool calls with rocBLAS `CUBLAS_STATUS_ALLOC_FAILED` (outside PR #709; `TODO` #515);
+`HSA_NO_SCRATCH_RECLAIM=1` made no difference either way; `hipMemGetInfo` read 0 free while sysfs
+`mem_info_vram_used` showed ~400 MiB available.  Contributor arms, not re-run here.
