@@ -71,20 +71,77 @@ Command family (full commands are in the B0–B8 rows):
 
 ## 3. Stage 1 — existing-knob A/Bs and trace analysis
 
-| arm | baseline | knob / value | prefill | decode plain | decode MTP-3 | text hash | notes |
-|---|---|---|---|---|---|---|---|
-| dedup | TBD | `MOE_EXPERT_CACHE_DEDUP=1` | TBD | TBD | TBD | TBD | |
-| pool sizing | TBD | `MOE_HOST_POOL_SIZING=1` | TBD | TBD | TBD | TBD | host-pool shape |
-| arena sizing | TBD | `MOE_EXPERT_CACHE_SIZING=0` | TBD | TBD | TBD | TBD | |
-| CPU pool (opt-in, numeric caveat) | TBD | `MOE_CPU_MISS_POOL=auto` | TBD | TBD | TBD | TBD | do not default-on |
-| arena/lme sweep | TBD | values: TBD | TBD | TBD | TBD | TBD | |
+Stage-1 harness (local `/home/stew675/eb-baseline/stage1/run_arm.sh`): same box/tree/common MoE env as Stage 0,
+`prompt-8192.txt` + `--ignore-eos -n 1024`, `-c 16384 -b 8192 -ub 8192`, `-lme` overridden per arm, no `-lv` on
+all timing/text arms; each arm is 3 sequential `llama-batched-bench -npp 8192,8192,8192 -ntg 1 -npl 1` prefill
+runs in one process + 3 plain `llama-cli --spec-type none` + 3 MTP-3 `llama-cli -md <draft> --spec-type draft-mtp
+--spec-draft-n-max 3` fresh processes.  Census arms are separate `-lv 4` MTP-3 runs.  Raw logs
+`/home/stew675/eb-baseline/stage1/`.  **Text hash was 4423 chars `sha=8bfdf91d3633` in every arm and every
+rep**, including every sweep arm.
 
-Trace analysis (Stage 1; preliminary numbers from the Stage-0 B8 trace):
-* unique experts per table per token / per 4-token verify: **per token 10/10**; per 4-token verify batch **26.03 unique / 40 raw ids** mean (min 13, max 40); 2-token verify **17.86 / 20**.
-* adjacent-ID runs among decode misses: **not yet isolated to misses**; among all unique routed D experts the run distribution is 1:444,824 / 2:23,430 / 3:890 / 4:38 / 5:2 (mean 1.054), i.e. almost all isolated -> span grouping on decode IDs has little to coalesce.
-* per-expert row-count distribution: **mean 1.538 rows/unique expert** (1:327,140; 2:95,838; 3:45,564; 4:25,634; 5+: ~300) -> row-aware priority would focus on the repeated-top-expert minority; the exact miss-weighted split is Stage 1 work.
-* up/down residency divergence under current tables: **TBD** (needs a per-table residency replay; current trace replay models uniform slots and logs shipped h 0.9359 vs logged 0.9571).
-* Preliminary replay signal: quota (`--policies quota`) reads h 0.9388 vs shipped 0.9359 and −4.6 % MiB/token, while static top-f is 0.9687 — the per-layer sizing already recovers most of the static gap on the runtime arm (logged residency 0.9570), so Stage 1 should measure `MOE_EXPERT_CACHE_SIZING`, dedup and the pool/sizing knobs before committing to Stage 2–4.
+| arm | baseline (Stage 0 / ctrl) | knob / value | prefill pp8192 t/s (3 reps) | decode plain t/s | decode MTP-3 t/s | text hash | notes |
+|---|---|---|---|---|---|---|---|
+| baseline ctrl | — | default (`-lme mirror`, auto arena) | 3986.9–4115.4 | 62.4–62.5 | 104.8–104.9 | `8bfdf91d3633` | re-measured same harness as Stage 0: 104.8–104.9 MTP, 62.4–62.5 plain |
+| dedup | baseline | `MOE_EXPERT_CACHE_DEDUP=1` | 3985.6–4193.4 | 62.4–62.5 | **104.4–104.5** | `8bfdf91d3633` | census: `decode_dedup=on (raw=760930 uniq=494784 skipped=35.0%)`, h 0.9342 (denominator now unique ids), fills 40136 vs 40680, H2D 38.26 vs 38.40 MiB/tok; **no win** (−0.4 % MTP, flat plain/prefill) -> do not default-on from this evidence |
+| pool sizing | `-lme 32` baseline | `MOE_HOST_POOL_SIZING=1` | 2804.1–3114.3 (vs lme32 2827.7–3108.3) | 60.3–60.4 (vs 60.3) | 96.9–97.1 (vs 97.0–97.1) | `8bfdf91d3633` | partial `-lme 32` COMPLEMENT 267/512 (52.1 %); pool sizing is **flat within noise** at identical pinned bytes (mirror band is not read by design) |
+| arena sizing | baseline | `MOE_EXPERT_CACHE_SIZING=0` | 4066.7–4361.0 | **61.9** (vs 62.4–62.5) | **103.4** (vs 104.8–104.9) | `8bfdf91d3633` | census: `L1 sizing=uniform`, non-cliff fit 28 layers slots 215–217 (vs marginal 192/192/296); h **0.9512** vs 0.9570, fills 41455/evictions 11159, H2D **43.56 vs 38.40 MiB/tok** -> default per-layer sizing is earning a small real decode win; keep |
+| CPU pool (opt-in, numeric caveat) | baseline | `MOE_CPU_MISS_POOL=auto` | 4086.2–4343.1 | 62.4–62.5 | 104.7–104.8 | `8bfdf91d3633` | **inert on this model**: no `moe_cpu_pool:` census at `-lv 4`; `moe_cpu_pool_qtype_from_ggml()` accepts only Q4_K/Q6_K/Q8_0/IQ3_S/IQ2_S, MXFP4 maps to UNSUPPORTED -> n_overflow_tables=0, dormant.  Timings/hash identical; do not default-on; needs a supported-quant model to measure |
+| lme sweep | full host fit = `-lme mirror` | `-lme 32` / `-lme 8` | **lme32 2827.7–3108.3**; **lme8 2442.7–2740.4** | **lme32 60.3**; **lme8 55.4–55.5** | **lme32 97.0–97.1**; **lme8 71.6–74.1** | `8bfdf91d3633` | lme32: COMPLEMENT 267/512 (52.1 %), 32,767.5 MiB pinned, L2 h=0.9431, coalesced prefill 4,801 reads / 12,373.9 MiB (2.58 MiB/read), parallel decode 759 waves / 2,069 experts / 3,297.5 MiB; lme8: COMPLEMENT 67/512 (13.1 %), 8,191.9 MiB pinned, L2 h=0.2972, coalesced prefill 3,544 reads / 29,191.1 MiB (8.24 MiB/read), parallel decode 3,308 waves / 10,115 experts / 16,120.8 MiB.  Spill regime: mirror = full pinned fit no disk demand; lme32 = partial pool (prefill −25–30 %, MTP −7 %); lme8 = deep disk-backed pool (prefill −35–40 %, MTP −29 %, plain −11 %) |
+| arena sweep | auto arena (~19,214 MiB MTP / 21,688 MiB plain) | `MOE_EXPERT_CACHE_MIB=8192` / `4096` | **8192 3962.5–4002.8**; **4096 3181.3–3243.2** | **8192 53.7–53.8**; **4096 49.0–49.1** | **8192 87.6**; **4096 77.0** | `8bfdf91d3633` | VRAM arena is a strong decode lever: halving to 8192 costs −16 % MTP / −14 % plain (prefill ~flat); 4096 costs −26.5 % MTP / −21.5 % plain and −20 % prefill (bimodal cannot pin full layers at 4 GiB) |
+
+Trace analysis (Stage 1; tool `wip/expert-bundles/tools/analyze-trace.py`, stdlib only, run against
+`/home/stew675/eb-baseline/nemochonk-mtp-1024-dm0.trace` with the `.moe-heatmap` sidecar and 19,214 MiB arena =
+215 uniform slots/table; local output `/home/stew675/eb-baseline/stage1/trace-analysis.txt`):
+* **Unique experts / dedup gain:** per token `T=1` **10.00 / 10 raw** (0 %); `T=2` **17.86 / 20** (10.7 % saved);
+  `T=4` **26.03 / 40** (34.9 % saved); `T=13` **63.96 / 130** (50.8 % saved); prefill `T=8188` 425.71 / 81,880
+  (99.5 % saved, whole-table staging).  Dedup is structurally large on wide verify batches, but the knob A/B is
+  flat/slightly negative on NemoChonk (see table).
+* **Per-expert row counts (decode):** 494,516 unique-expert observations, 760,480 rows, **mean 1.538 rows/unique
+  expert**; distribution 1 row: 327,140; 2: 95,838; 3: 45,564; 4: 25,634; 5: 96; 6: 64; 7: 48; 8: 40; 9: 36;
+  10: 34; 11: 12; 12: 10.  Row-aware priority has a real but minority target (33.9 % of observations serve ≥2 rows).
+* **Adjacent-ID runs among misses:** simulated shipped uniform cache (sidecar-seeded, 215 slots) has **h=0.9385**
+  (runtime logged 0.9570 with per-layer sizing; uniform model, judge deltas); 42,579 miss runs / 43,238 miss experts,
+  **mean 1.015, max 4**, runs≥2 only **643 (1.51 %)** (1:41,936; 2:629; 3:12; 4:2).  Among all unique decode
+  experts the upper bound is also fragmented (mean 1.054, runs≥2 5.19 %).  Span grouping on decode misses has
+  essentially nothing to coalesce on this model.
+* **Residency/miss vs arena slots:** uniform sweep h / MiB-per-token = 64: 0.8259 / 155.4; 96: 0.8662 / 119.4;
+  128: 0.8943 / 94.3; 160: 0.9151 / 75.7; 192: 0.9301 / 62.4; **215: 0.9385 / 54.9**; 256: 0.9517 / 43.2;
+  320: 0.9679 / 28.6; 384: 0.9821 / 16.0; 512: 1.0000 / 0.0.  (Uniform-slot model traffic is higher than the
+  runtime's unique-miss 38.4 MiB/tok; use the curve for shape.)  Runtime per-layer sizing raises h from 0.9512
+  (sizing off) to 0.9570 and cuts H2D 43.56 -> 38.40 MiB/tok, but still leaves ~2.4 pp to the static top-f bound
+  (0.981) — sizing covers the layer skew partly, not the residual per-expert skew.
+* **Up/down residency divergence:** passes-layers checked 18,928; resident sets exactly equal 15,470 (**81.73 %**),
+  mean symmetric difference **0.0018**; of 492,602 routed-expert checks, only **96 (0.02 %)** were resident in exactly
+  one of the up/down sibling tables.  The current independent sibling policies are already in near-lockstep on this
+  model/shape, so shared paired-slot residency has almost no divergence to fix.
+* **Per-table hit-rate skew:** min 0.852 (`layer 4 ffn_down_exps`) / max 0.975 (`layer 22 ffn_up_exps`) / median
+  0.951 under the uniform replay.
+
+### Stage 1 recommendation (go/no-go and order)
+
+* **Existing knobs:** keep `MOE_EXPERT_CACHE_SIZING` (default on; off costs −1.3 % MTP and +11.8 % H2D traffic);
+  auto arena size is important (8192 MiB −16 % MTP, 4096 MiB −26.5 % MTP); `MOE_HOST_POOL_SIZING=1` is flat at
+  `-lme 32`; `MOE_EXPERT_CACHE_DEDUP=1` is flat/−0.4 % despite 35 % skipped IDs -> **do not default-on dedup** from
+  this evidence.  `MOE_CPU_MISS_POOL=auto` is inert on MXFP4 (unsupported qtype) — numeric caveat unchanged.
+* **Stage 2 (logical bundles / shared wave / row-aware): GO, but scoped as the bundle registry + one
+  up/down wave/event prerequisite.** Expect modest mirror-shape gains: siblings already agree 99.98 % on routed
+  residency, adjacent decode miss runs are 1.51 %, and dedup is not a standalone win.  Do not use Stage 2 to flip
+  dedup default-on.
+* **Stage 3 (runtime host [up|down] bundle layout): GO, highest-value layout stage.** The spill arms
+  (`-lme 32 / 8`) exercise coalesced prefill reads (2.58–8.24 MiB/read) and parallel decode waves (759–3,308);
+  a contiguous per-expert bundle can turn two sibling reads/copies into one larger read/copy on the pinned mirror,
+  partial pool and disk-backed pool, and this is where the measured headroom is.  Measure on mirror + `-lme 32`
+  + `-lme 8`.
+* **Stage 4 (paired VRAM slots / shared residency): GO only as the Stage 3 layout's paired-slot consumer, but
+  de-prioritized on residency grounds.** 0.02 % routed-expert residency xor means paired residency has almost no
+  behavioural divergence to repair; expected benefit is shared fill/event/copy overhead, not hit-rate.
+* **Stage 5 (row-aware / whole-expert CPU partition): DEFER/BLOCKED on NemoChonk MXFP4.** CPU pool cannot arm on
+  this weight type; numeric caveat (non-exact) remains; only test on a supported Q4_K/Q6_K/Q8_0/IQ3_S/IQ2_S model
+  if the maintainer wants it.
+* **Stage 6 (next-layer router prediction): CONDITIONAL/DEFER.** Mirror has no disk demand misses, 0 coalesced span
+  and 0 parallel decode waves; only the spill arms (`-lme < set`, smaller-VRAM cards) show the miss pressure
+  (MTP −7 % at lme32, −29 % at lme8).  Justified after Stage 3 only if spill shapes are a target; no miss stream to
+  predict on the runme mirror.
 
 ## 4. Later stages — A/B ledger
 
@@ -98,3 +155,4 @@ Trace analysis (Stage 1; preliminary numbers from the Stage-0 B8 trace):
 |---|---|---|---|---|---|
 | 2027-01-01 | session 0 | campaign seeded; branches + plan + backup tooling | no code change | `wip/expert-bundles` @ setup commit | docs pushed; baseline next |
 | 2027-01-01 | session-01-baseline | Stage 0 baseline on radix/gfx1201 (NemoChonk MXFP4, 8192-token prefill, 1024-token decode plain+MTP-3, hashes, KLD base, `-lv 4` census, full trace) | `d4d3a0e23` (no code change) | `8ac8d684755bd1f192c350e31b86b8ed9e7dd20c` | baseline recorded in §1–§2; `patches/` unchanged (0 code commits); backup snapshot `session-01-baseline` |
+| 2027-01-01 | session-02-stage1 | Stage 1 existing-knob A/Bs + trace analysis/analyzer (`wip/expert-bundles/tools/analyze-trace.py`) | `d4d3a0e23` (no code change) | `8ac8d684755bd1f192c350e31b86b8ed9e7dd20c` | §3 filled with dedup/pool-sizing/arena-sizing/CPU-pool/lme+arena sweep + trace analysis + go/no-go; `patches/` unchanged (0 code commits); backup snapshot `session-02-stage1` |
