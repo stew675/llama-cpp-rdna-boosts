@@ -85,7 +85,7 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
   from its 3 `Q6_K` down tables) and `gfx1100`/`gfx1151` stay on the generic route.  `gfx1200` is
   allowlisted as the RDNA4 sibling target but is not validated on silicon here.
 
-**Placement and validation.**  PR #712 merged into `main` (`f8f7ace1`), submission moved to
+**Placement and validation.**  PR #712 merged into `main` (`e1de1527`), submission moved to
 `archive/work/pr-712-moe-cpu-pool-rdna4-parity-r728/RESOLUTION.md`; folded by
 `scripts/fold-into-blocks.py --fix-whitespace` onto r727 (`base` `2836c22f3`, old tip `fdfde7fbb`):
 `0001` seven files (the two new headers as explicit owners; last-touch none) and `0016`

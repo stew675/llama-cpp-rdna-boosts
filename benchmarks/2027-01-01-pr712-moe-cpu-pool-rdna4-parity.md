@@ -2,7 +2,7 @@
 
 Contributor PR #712 (`@zhq445078388` / `yikuaier <445078388@qq.com>`), folded into blocks `0001` +
 `0016` as an opt-in improvement (default `MOE_CPU_MISS_POOL=0` unchanged).  Merged into `main`
-`f8f7ace1`; submission archived at
+`e1de1527`; submission archived at
 `archive/work/pr-712-moe-cpu-pool-rdna4-parity-r728/`; release `v20-2836c22f3-r728`
 (tree `0a9dd24b56616c0d1720c144b7cec35935a9334f`, derived tip `ae1bafa1e`).
 

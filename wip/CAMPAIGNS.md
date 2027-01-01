@@ -1,5 +1,5 @@
 > **ARCHIVED (2027-01-01, r728): PR #712 `moe-cpu-pool-rdna4-parity-r722` landed in blocks `0001` + `0016`** --
-> contributor PR #712 (`@zhq445078388` `register`) merged into `main` (`f8f7ace1`) and folded by last-touch:
+> contributor PR #712 (`@zhq445078388` `register`) merged into `main` (`e1de1527`) and folded by last-touch:
 > `0001` (`ggml/src/ggml-cuda/moe-cpu-pool-{plan,kernels}.h`, `moe-cpu-pool.{h,cu}`,
 > `tests/test-moe-cpu-pool.cpp`, new `moe-cpu-pool-q4k-rdna4.h` + `moe-cpu-pool-iq-rdna4.h`) adds RDNA4
 > (concrete `gfx1200`/`gfx1201`) exact parity for the opt-in pool's `Q4_K` (VDR4), `IQ3_S` and `IQ2_S`
