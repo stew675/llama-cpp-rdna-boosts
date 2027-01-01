@@ -379,7 +379,7 @@ leave the GPU IRQ cores free (`AGENTS.md`).
 | `GGML_CUDA_GRAPH_OPT` | off | **opt-in**, diagnostic/experimental | The concurrent fork/join scheduler: a decode graph whose `attn_norm` forks 3 ways runs the branches on their own streams and joins before attention.  The stream-number layout is a contract — `0` compute, `1..4` copy streams, `5..7` the branch streams, `static_assert`ed and printed by a `-lv 4` census.  Gate `scripts/gate-graph-opt-streams.sh` (**needs `--fit off`**, or no concurrent event is created and it fails rather than passing vacuously).  Measured effect is inside noise. |
 | `GGML_FORCE_NO_INTEGRATED` | off | tuning | Ignore integrated GPUs when picking devices. |
 
-*The kill-switches, A/B arms and diagnostics for this section are in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §7.4.*  The r701 RDNA4 dense Q4_0 VDR-4 family switch (`GGML_CUDA_Q4_0_VDR4=0` restores stock VDR-2) is a kill switch and is catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §7.4 with its calibrated P1 family-switch row `r701-q4-0-vdr4-rdna4`.
+*The kill-switches, A/B arms and diagnostics for this section are in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §7.4.*  The r701 RDNA4 dense Q4_0 VDR-4 family switch (`GGML_CUDA_Q4_0_VDR4=0` restores stock VDR-2) is a kill switch and is catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §7.4 with its calibrated P1 family-switch row `r701-q4-0-vdr4-rdna4`.  The r719 verify-width QK rotate kill switch (`GGML_CUDA_QK_ROTATE_VERIFY=0` restores the pre-change VIEW-Q/deferral conditions) is catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §7.4 with its exact row `r719-qk-rotate-verify`.
 
 ### 7.5 Numerics selectors
 

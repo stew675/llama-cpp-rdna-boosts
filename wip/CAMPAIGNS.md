@@ -1,3 +1,15 @@
+> **ARCHIVED (2026-12-31, r719): PR #706 `qk-rotate-verify-r713` landed in blocks `0007` + `0019`** --
+> contributor PR #706 (`@briansp2020` `register`) merged into `main` (`a2d4c02a`) and folded by last-touch:
+> `ggml-cuda.cu` (`0019`, feature layer `0016`) accepts a strided `VIEW` Q at the projection (<= 8 tokens) and
+> defers the quantized-KV Hadamard rotation at 2..8 tokens under `GGML_CUDA_QK_ROTATE_VERIFY` (default ON, `=0`
+> restores pre-change), with a `QK_ROTATE_VERIFY ARM` census under `GGML_CUDA_QK_PAIR_CENSUS`; `concat.cu` (`0007`)
+> bounds the tiled transposed CONCAT fast path at `src1->ne[2] <= 65535` (grid z).  Exact: -0.000000 / 100.000 %
+> KLD at Qwen4 q8_0 ub8, text identical (MTP `266 chars sha=9d1f19ec133e`), CONCAT 254/254 on all three arches,
+> rocprofv3 launch counts 210 pair/210 fwht -> 0/420 + 420 singles.  Release `v20-96585a55b-r719` prepared (tree
+> `79fac28074a50735c6ddce158910d418eb685602`, derived tip `d962316b2`); submission archived at
+> `archive/work/pr-706-qk-rotate-verify-r719/RESOLUTION.md`; record `WORKLOG.md` 261231.028, `INVARIANTS.md` r719,
+> `patches/README.md` 261231.028, `benchmarks/2026-12-31-pr706-qk-rotate-verify.md`.
+
 > **ARCHIVED (2026-12-31, r718): PR #708 `fix-moe-cache-event-lifetime-r715` landed in blocks `0014` + `0016` + `0018` + `0019`** --
 > contributor PR #708 (`@zhq445078388` `register`, Windows 2x R9700 report) retires every long-lived cross-context
 > MoE expert-cache event at stream destruction (`moe_stream_event` / `moe_cache_stream_destroyed`), moves the staging
