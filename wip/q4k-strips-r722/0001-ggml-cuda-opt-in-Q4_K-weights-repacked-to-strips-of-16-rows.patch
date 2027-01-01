@@ -1,0 +1,1074 @@
+From 9174ce56687f2ddae7595af5b6c43b9b6c9ac27e Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Tue, 29 Dec 2026 16:40:17 -0800
+Subject: [PATCH] ggml-cuda: opt-in Q4_K weights repacked to strips of 16 rows
+ (RDNA3_0, GGML_CUDA_Q4K_STRIPS=1)
+
+Large dense Q4_K matrices whose super-blocks each have one scale and one min are repacked in place after loading, to
+a type that exists in memory only (GGML_TYPE_Q4_K_STRIPS).  One gfx1100-class GPU, K >= 4096, 16M weights or more.
+
+- 1 to 8 tokens: sudot4 kernel, one row per lane.  Every width sums the same 16 parts in the same order.
+- 9 to 127 tokens: v_wmma_i32_16x16x16_iu8, 16 tokens at a time.
+- from 128 tokens on: the tile Q4_K takes.  The exact INT8 tile gets a loader for the layout and gives the same bits.
+
+The layout follows kazuho/citri-museglimmer15-rx7900xtx (MIT), muse_rows.comp.
+---
+ ggml/include/ggml.h               |   3 +-
+ ggml/src/ggml-cuda/ggml-cuda.cu   |  32 ++
+ ggml/src/ggml-cuda/mm.cu          |  11 +
+ ggml/src/ggml-cuda/mmb.cu         |  55 ++-
+ ggml/src/ggml-cuda/mmvq.cu        |   7 +-
+ ggml/src/ggml-cuda/norm.cu        |   5 +-
+ ggml/src/ggml-cuda/q4k-strips.cu  | 534 ++++++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/q4k-strips.cuh |  25 ++
+ ggml/src/ggml.c                   |   6 +
+ ggml/src/gguf.cpp                 |   2 +-
+ src/llama-model.cpp               |  29 ++
+ 11 files changed, 695 insertions(+), 14 deletions(-)
+ create mode 100644 ggml/src/ggml-cuda/q4k-strips.cu
+ create mode 100644 ggml/src/ggml-cuda/q4k-strips.cuh
+
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index 7b382111f0..542f2cbfd0 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -280,7 +280,8 @@ extern "C" {
+         GGML_TYPE_Q2_0    = 42,
+         GGML_TYPE_F8_E4M3 = 43,
+         GGML_TYPE_PTQ1_0  = 143, // ternary, group 128
+-        GGML_TYPE_COUNT   = 144,
++        GGML_TYPE_Q4_K_STRIPS = 144, // in memory only: Q4_K repacked by the CUDA/HIP backend (q4k-strips.cuh)
++        GGML_TYPE_COUNT   = 145,
+     };
+ 
+     // [TAG_GGML_PREC]
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 4395a8490e..2d30320f45 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1,3 +1,4 @@
++#include "q4k-strips.cuh"
+ #include "common-reduce.cuh"
+ #include "ggml-cuda.h"
+ #include "ggml-impl.h"
+@@ -3325,6 +3326,7 @@ static bool ggml_cuda_d2h_bounce(int /*device*/, const char * /*src*/, void * /*
+ #endif
+ 
+ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
++    GGML_ASSERT(tensor->type != GGML_TYPE_Q4_K_STRIPS);
+     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+ 
+     ggml_cuda_set_device(ctx->device);
+@@ -3375,6 +3377,7 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
+ }
+ 
+ static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
++    GGML_ASSERT(tensor->type != GGML_TYPE_Q4_K_STRIPS);
+     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+ 
+     ggml_cuda_set_device(ctx->device);
+@@ -3450,6 +3453,7 @@ static char * ggml_cuda_stage_pin(int device, size_t need, std::unique_lock<std:
+ 
+ static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor, const void * data,
+         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
++    GGML_ASSERT(tensor->type != GGML_TYPE_Q4_K_STRIPS);
+     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+ 
+     ggml_cuda_set_device(ctx->device);
+@@ -3519,6 +3523,7 @@ static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
+ 
+ static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer, const struct ggml_tensor * tensor, void * data,
+         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
++    GGML_ASSERT(tensor->type != GGML_TYPE_Q4_K_STRIPS);
+     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+ 
+     ggml_cuda_set_device(ctx->device);
+@@ -3534,6 +3539,9 @@ static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer,
+ }
+ 
+ static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, struct ggml_tensor * const * tensors, const void * const * data, const size_t * offsets, const size_t * sizes, size_t n_tensors) {
++    for (size_t i = 0; i < n_tensors; ++i) {
++        GGML_ASSERT(tensors[i]->type != GGML_TYPE_Q4_K_STRIPS);
++    }
+     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+ 
+     ggml_cuda_set_device(ctx->device);
+@@ -3562,6 +3570,9 @@ static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer,
+ }
+ 
+ static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer, const struct ggml_tensor * const * tensors, void * const * data, const size_t * offsets, const size_t * sizes, size_t n_tensors) {
++    for (size_t i = 0; i < n_tensors; ++i) {
++        GGML_ASSERT(tensors[i]->type != GGML_TYPE_Q4_K_STRIPS);
++    }
+     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+ 
+     ggml_cuda_set_device(ctx->device);
+@@ -3681,6 +3692,7 @@ static int ggml_cuda_foreign_buft_ordinal(ggml_backend_buffer_type_t buft) {
+ }
+ 
+ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * src, ggml_tensor * dst) {
++    GGML_ASSERT(src->type != GGML_TYPE_Q4_K_STRIPS && dst->type != GGML_TYPE_Q4_K_STRIPS);
+     if (!ggml_backend_buffer_is_cuda(src->buffer)) {
+         // A buffer owned by ANOTHER per-arch variant library (issue #453 / wip/mixed-split-boundary S3b).  This
+         // is the cross-library scheduler copy, and it is taken once per split input per graph: a tensor split
+@@ -3758,6 +3770,9 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
+ }
+ 
+ static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, const struct ggml_tensor * const * srcs, struct ggml_tensor * const * dsts, size_t n_tensors) {
++    for (size_t i = 0; i < n_tensors; ++i) {
++        GGML_ASSERT(srcs[i]->type != GGML_TYPE_Q4_K_STRIPS && dsts[i]->type != GGML_TYPE_Q4_K_STRIPS);
++    }
+     ggml_backend_cuda_buffer_context * dst_ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+ 
+     for (size_t i = 0; i < n_tensors; i++) {
+@@ -11924,6 +11939,7 @@ static void ggml_cuda_kv_pool_mirror_sync(ggml_backend_cuda_context * cuda_ctx)
+ }
+ 
+ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
++    GGML_ASSERT(tensor->type != GGML_TYPE_Q4_K_STRIPS);
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+     if (moe_cache_has_prefill_l1_staged() && tensor->data != nullptr && size > 0) {
+         const uintptr_t base = (uintptr_t) tensor->data;
+@@ -12063,6 +12079,7 @@ static bool ggml_backend_cuda_set_tensor_async_snapshots(ggml_backend_t backend,
+ }
+ 
+ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
++    GGML_ASSERT(tensor->type != GGML_TYPE_Q4_K_STRIPS);
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+ 
+@@ -12110,6 +12127,7 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
+ 
+ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct ggml_tensor * tensor, const void * data,
+         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
++    GGML_ASSERT(tensor->type != GGML_TYPE_Q4_K_STRIPS);
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+     if (moe_cache_has_prefill_l1_staged() && tensor->data != nullptr && n_copies > 0 && size > 0) {
+         bool overflow = false;
+@@ -12259,6 +12277,7 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
+ 
+ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const struct ggml_tensor * tensor, void * data,
+         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
++    GGML_ASSERT(tensor->type != GGML_TYPE_Q4_K_STRIPS);
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+ 
+@@ -12473,6 +12492,7 @@ static void ggml_cuda_peer_copy_staged(
+ 
+ static bool ggml_backend_cuda_cpy_tensor_async_impl(ggml_backend_t backend_src, ggml_backend_t backend_dst, const ggml_tensor * src, ggml_tensor * dst,
+         ggml_backend_event_t ev_nowait) {
++    GGML_ASSERT(src->type != GGML_TYPE_Q4_K_STRIPS && dst->type != GGML_TYPE_Q4_K_STRIPS);
+     ggml_backend_buffer_t buf_src = src->view_src ? src->view_src->buffer : src->buffer;
+     ggml_backend_buffer_t buf_dst = dst->view_src ? dst->view_src->buffer : dst->buffer;
+ 
+@@ -16056,6 +16076,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+                 if (a->nb[0] != ggml_element_size(a) || b->nb[0] != ggml_element_size(b)) {
+                     return false; // TODO this could in principle be implemented though currently there is no use case.
+                 }
++                if (a->type == GGML_TYPE_Q4_K_STRIPS) {
++                    return ggml_cuda_q4k_strips_supported(a, b, op);
++                }
+                 if (a->type == GGML_TYPE_TQ1_0 || a->type == GGML_TYPE_TQ2_0) {
+                     // MUL_MAT only: MUL_MAT_ID has no TQ path, its experts stay with the CPU backend
+                     return ggml_cuda_tq_on() && op->op == GGML_OP_MUL_MAT && ggml_cuda_mul_mat_tq_supported(a, b, op);
+@@ -17823,8 +17846,17 @@ static void * ggml_backend_cuda_comm_rank_stream(ggml_backend_t backend) {
+     return stream != nullptr ? (void *) stream : nullptr;
+ }
+ 
++static bool ggml_backend_cuda_q4k_strips_convert(ggml_tensor * t) {
++    return t->buffer != nullptr && ggml_backend_buffer_is_cuda(t->buffer) &&
++        ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
++        ggml_cuda_q4k_strips_convert(t, ((ggml_backend_cuda_buffer_context *) t->buffer->context)->device);
++}
++
+ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+     GGML_UNUSED(reg);
++    if (strcmp(name, "ggml_backend_cuda_q4k_strips_convert") == 0) {
++        return (void *) ggml_backend_cuda_q4k_strips_convert;
++    }
+     if (strcmp(name, "ggml_backend_cuda_kv_pool_mirror_buft") == 0) {
+         return (void *) ggml_backend_cuda_kv_pool_mirror_buft_for_dev;
+     }
+diff --git a/ggml/src/ggml-cuda/mm.cu b/ggml/src/ggml-cuda/mm.cu
+index 74948ca9b5..5139342f00 100644
+--- a/ggml/src/ggml-cuda/mm.cu
++++ b/ggml/src/ggml-cuda/mm.cu
+@@ -1,3 +1,4 @@
++#include "q4k-strips.cuh"
+ #include "common-arch.cuh"
+ #include "common-context.cuh"
+ #include "mm.cuh"
+@@ -1215,6 +1216,16 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+         return scale_folded;
+     }
+ 
++    if (src0->type == GGML_TYPE_Q4_K_STRIPS) {
++        GGML_ASSERT(ggml_cuda_q4k_strips_supported(src0, src1, dst));
++        // the tiles of mmb.cu take over where they do for Q4_K, and above the token limit in any case
++        if (ne11 <= ggml_cuda_q4k_strips_max_tokens() && !ggml_cuda_mmb_supported_mm(src0, src1, dst, ctx.device, ctx.capturing)) {
++            ggml_cuda_mul_mat_q4k_strips(ctx, src0, src1, dst);
++        } else {
++            ggml_cuda_mul_mat_mmb(ctx, src0, src1, dst);
++        }
++        return false;
++    }
+     if (src0->type == GGML_TYPE_TQ1_0 || src0->type == GGML_TYPE_TQ2_0) {
+         ggml_cuda_mul_mat_tq(ctx, src0, src1, dst);   // supports_op admits only what it takes (tq.cuh)
+         return false;   // the TQ kernel reads its own quantized scale form; no weight-scale fold
+diff --git a/ggml/src/ggml-cuda/mmb.cu b/ggml/src/ggml-cuda/mmb.cu
+index 3a3ccbcbc8..ae217e2b94 100644
+--- a/ggml/src/ggml-cuda/mmb.cu
++++ b/ggml/src/ggml-cuda/mmb.cu
+@@ -267,6 +267,20 @@ __device__ __forceinline__ void mmb_dq_row68(const uint4 w0, const uint4 w1, con
+     }
+ }
+ 
++// GGML_TYPE_Q4_K_STRIPS (q4k-strips.cuh): the factors are exact products, so the values equal mmb_dq_row_q4k's
++__device__ __forceinline__ void mmb_dq_row_q4k_strip(const float2 f, const uint4 q0, const uint4 q1, uint32_t * arow) {
++    const uint32_t qs[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
++#pragma unroll
++    for (int w = 0; w < 8; ++w) {
++        const uint32_t v = qs[w];
++        const uint32_t lo = v & 0x0F0F0F0Fu, hi = (v >> 4) & 0x0F0F0F0Fu;
++        arow[4*w]     = mmb_pack2(fmaf((float)( lo        & 0xFFu), f.x, f.y), fmaf((float)((lo >>  8) & 0xFFu), f.x, f.y));
++        arow[4*w + 1] = mmb_pack2(fmaf((float)((lo >> 16) & 0xFFu), f.x, f.y), fmaf((float)((lo >> 24)      ), f.x, f.y));
++        arow[4*w + 2] = mmb_pack2(fmaf((float)( hi        & 0xFFu), f.x, f.y), fmaf((float)((hi >>  8) & 0xFFu), f.x, f.y));
++        arow[4*w + 3] = mmb_pack2(fmaf((float)((hi >> 16) & 0xFFu), f.x, f.y), fmaf((float)((hi >> 24)      ), f.x, f.y));
++    }
++}
++
+ // dequantize one weight row's 64-value quarter of a Q4_K super-block. A 256-value super-block is
+ // 144 B: half2 dm at +0, scales[12] at +4, qs[128] at +16; the quarter (ksh & 3) takes qs 32 bytes
+ // at +16 + 32*(ksh&3). Low nibbles -> values 0..31, high nibbles -> 32..63; sub-block scales are
+@@ -878,6 +892,10 @@ __device__ __forceinline__ void mmb_tile_gemm(const uint8_t * __restrict__ Wbase
+                     a0[i] = *(const uint4 *)(p); a1[i] = *(const uint4 *)(p + 16); a3[i] = *(const uint4 *)(p + 32); a4[i] = *(const uint4 *)(p + 48); a2[i] = *(const uint32_t *)(p + 64); }
+                 else if constexpr (WTYPE == 3) { const uint8_t * p = Wbase + (size_t)row * wrow_bytes + (size_t)(ks >> 2) * 144;
+                     a0[i] = *(const uint4 *)(p); a1[i] = *(const uint4 *)(p + 16 + (size_t)(ks & 3) * 32); a3[i] = *(const uint4 *)(p + 32 + (size_t)(ks & 3) * 32); }
++                else if constexpr (WTYPE == 21) { const uint8_t * p = Wbase + (size_t)(row & ~15) * wrow_bytes; const int sr = row & 15;
++                    const float2 f = ((const float2 *)(p + (wrow_bytes / 144) * 2048))[(ks >> 2) * 16 + sr];
++                    a0[i] = make_uint4(__float_as_uint(f.x), __float_as_uint(f.y), 0, 0);
++                    a1[i] = ((const uint4 *) p)[ks * 32 + sr]; a3[i] = ((const uint4 *) p)[ks * 32 + 16 + sr]; }
+                 else if constexpr (WTYPE == 4) { const uint8_t * p = Wbase + (size_t)row * wrow_bytes + (size_t)ks * 48;
+                     a0[i] = *(const uint4 *)(p); a1[i] = *(const uint4 *)(p + 16); a3[i] = *(const uint4 *)(p + 32); }
+                 else if constexpr (WTYPE == 15) { const uint8_t * p = Wbase + (size_t)row * wrow_bytes + (size_t)ks * 36;   // NVFP4: prefetched like WTYPE 0
+@@ -900,6 +918,7 @@ __device__ __forceinline__ void mmb_tile_gemm(const uint8_t * __restrict__ Wbase
+             if constexpr (WTYPE == 0) mmb_dq_row36(a0[i], a1[i], a2[i], (uint32_t *)(As + (abo + row) * MMB_LDS_STRIDE));
+             else if constexpr (WTYPE == 1) mmb_dq_row68(a0[i], a1[i], a3[i], a4[i], a2[i], (uint32_t *)(As + (abo + row) * MMB_LDS_STRIDE));
+             else if constexpr (WTYPE == 3) mmb_dq_row_q4k(a0[i], a1[i], a3[i], ksh, (uint32_t *)(As + (abo + row) * MMB_LDS_STRIDE));
++            else if constexpr (WTYPE == 21) mmb_dq_row_q4k_strip(make_float2(__uint_as_float(a0[i].x), __uint_as_float(a0[i].y)), a1[i], a3[i], (uint32_t *)(As + (abo + row) * MMB_LDS_STRIDE));
+             else if constexpr (WTYPE == 4) mmb_dq_row_q5_1(a0[i], a1[i], a3[i], (uint32_t *)(As + (abo + row) * MMB_LDS_STRIDE));
+             else if constexpr (SPLIT_A) {
+                 constexpr int PARTS = MMB_NT / BM;
+@@ -1212,6 +1231,7 @@ mmb_dense_kernel(const uint8_t * __restrict__ W, const uint16_t * __restrict__ X
+     const int m0 = blockIdx.x * BM, t0 = blockIdx.y * BN;
+     const size_t wrow_bytes = WTYPE == 2 ? (size_t) K * 2 :
+                               WTYPE == 3 ? (size_t)(K / 256) * 144 :
++                              WTYPE == 21 ? (size_t)(K / 256) * 144 :
+                               WTYPE == 4 ? (size_t)(K / 32) * 24 :
+                               WTYPE == 5 ? (size_t)(K / 256) * 110 :
+                               WTYPE == 6 ? (size_t)(K / 256) * 176 :
+@@ -2495,7 +2515,7 @@ static bool mmb_kquant_i8_supported_mm(const ggml_tensor * src0, const ggml_tens
+     if (dev < 0) return false;
+     const int cc = ggml_cuda_info().devices[dev].cc;
+     if (!GGML_CUDA_CC_IS_RDNA3(cc)) return false;    // gfx11 only; RDNA4 (issue #675) and other arches keep their stock paths
+-    const ggml_type t = src0->type;
++    const ggml_type t = src0->type == GGML_TYPE_Q4_K_STRIPS ? GGML_TYPE_Q4_K : src0->type;
+     if (t != GGML_TYPE_Q4_K && t != GGML_TYPE_Q5_K && t != GGML_TYPE_Q6_K) return false;
+     if (mmb_gfx11_generic_dense_optin(t)) return false;
+     if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) return false;
+@@ -5207,7 +5227,7 @@ static std::pair<const uint8_t *, const uint2 *> mmb_kquant_i8_activation(
+ }
+ 
+ // Exact per-32 Q8_1 x Q4_K/Q5_K/Q6_K INT8-WMMA dense GEMM (BM=128, BN=128, BK=64, LD=72,
+-// NT=256).  QT: 0=Q4_K, 1=Q5_K, 2=Q6_K.
++// NT=256).  QT: 0=Q4_K, 1=Q5_K, 2=Q6_K, 3=Q4_K_STRIPS (q4k-strips.cuh).
+ template <int QT>
+ __launch_bounds__(256, 2)
+ __global__ void mmb_kquant_exact_gemm_kernel(
+@@ -5257,7 +5277,14 @@ __global__ void mmb_kquant_exact_gemm_kernel(
+             if (!valid_w) return o;
+             const int sb = kb >> 2;
+             const int j  = kb & 3;
+-            if constexpr (QT < 2) {
++            if constexpr (QT == 3) {
++                const uint8_t * strip = W + (size_t) (row_m & ~15) * (size_t)(K >> 8) * sizeof(block_q4_K);
++                const uint4 *   q     = reinterpret_cast<const uint4 *>(strip) + (size_t) kb * 32 + (row_m & 15);
++                const uint2     f     = reinterpret_cast<const uint2 *>(strip + (size_t)(K >> 8) * 2048)[sb * 16 + (row_m & 15)];
++                o.p0 = make_uint4(f.x, f.y, 0, 0);
++                o.p1 = q[0];
++                o.p2 = q[16];
++            } else if constexpr (QT < 2) {
+                 constexpr int BS = QT == 0 ? int(sizeof(block_q4_K)) : int(sizeof(block_q5_K));
+                 const uint8_t * base = W + (size_t) row_m * (size_t)(K >> 8) * BS + (size_t) sb * BS;
+                 o.p0 = *reinterpret_cast<const uint4 *>(base);
+@@ -5299,7 +5326,17 @@ __global__ void mmb_kquant_exact_gemm_kernel(
+         if (is_w) {
+             if (valid_w) {
+                 const int j = kb & 3;
+-                if constexpr (QT < 2) {
++                if constexpr (QT == 3) {
++                    // the products are exact in F32, so rounding them gives the half2 products of the Q4_K branch
++                    const half2 dm = __float22half2_rn(make_float2(__uint_as_float(pf.p0.x), __uint_as_float(pf.p0.y)));
++                    sw_raw[0][r] = sw_raw[1][r] = __builtin_bit_cast(uint32_t, dm);
++                    const uint32_t q[8] = { pf.p1.x, pf.p1.y, pf.p1.z, pf.p1.w, pf.p2.x, pf.p2.y, pf.p2.z, pf.p2.w };
++                    uint2 * ad = reinterpret_cast<uint2 *>(As + r * LD);
++#pragma unroll
++                    for (int w = 0; w < 8; ++w) {
++                        ad[w] = make_uint2(q[w] & 0x0F0F0F0F, (q[w] >> 4) & 0x0F0F0F0F);
++                    }
++                } else if constexpr (QT < 2) {
+                     uint32_t sc0, m0v, sc1, m1v;
+                     const int s0 = 2 * j;
+                     if (s0 < 4) {
+@@ -5392,7 +5429,7 @@ __global__ void mmb_kquant_exact_gemm_kernel(
+                 const mmb_i8_frag_t a0 = mmb_i8_ld_frag(As + ao);
+                 const mmb_i8_frag_t a1 = mmb_i8_ld_frag(As + ao + 16);
+                 const int mb = w_m * 32 + im * 16;
+-                if constexpr (QT < 2) {
++                if constexpr (QT != 2) {
+                     float2 dmf[8];
+ #pragma unroll
+                     for (int e = 0; e < 8; ++e) {
+@@ -5473,7 +5510,7 @@ static void mmb_dense_kquant_i8_launch_t(ggml_backend_cuda_context & ctx, const
+     cudaStream_t stream = ctx.stream();
+     const int K = (int) src0->ne[0], M = (int) src0->ne[1];
+     const int T = (int) (src1->ne[1] * src1->ne[2] * src1->ne[3]);
+-    const auto act = mmb_kquant_i8_activation<(QT < 2)>(ctx, src1, K, T, stream);
++    const auto act = mmb_kquant_i8_activation<(QT != 2)>(ctx, src1, K, T, stream);
+     const dim3 grid((M + 127) / 128, (T + 127) / 128);
+     if (mmb_dbg()) {
+         static unsigned cnt = 0;
+@@ -5487,6 +5524,7 @@ static void mmb_dense_kquant_i8_launch_t(ggml_backend_cuda_context & ctx, const
+ static void mmb_dense_kquant_i8_launch(ggml_backend_cuda_context & ctx, const ggml_tensor * src0,
+                                        const ggml_tensor * src1, ggml_tensor * dst) {
+     if (src0->type == GGML_TYPE_Q4_K)      mmb_dense_kquant_i8_launch_t<0>(ctx, src0, src1, dst);
++    else if (src0->type == GGML_TYPE_Q4_K_STRIPS) mmb_dense_kquant_i8_launch_t<3>(ctx, src0, src1, dst);
+     else if (src0->type == GGML_TYPE_Q5_K) mmb_dense_kquant_i8_launch_t<1>(ctx, src0, src1, dst);
+     else                                   mmb_dense_kquant_i8_launch_t<2>(ctx, src0, src1, dst);
+ }
+@@ -9561,7 +9599,7 @@ void ggml_cuda_mul_mat_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor *
+     }
+     const uint16_t * shadow_pre = ((src0->type == GGML_TYPE_IQ4_NL && mmb_shadow()) || src0->type == GGML_TYPE_Q6_K) ? mmb_shadow_lookup(src0) : nullptr;
+     static const int tile_ov = [] { const char * e = getenv("GGML_CUDA_MMB_TILE"); return e ? atoi(e) : -1; }();
+-    const bool big_ok = !mmb_cfg().big_q4k_only || (!shadow_pre && src0->type == GGML_TYPE_Q4_K);
++    const bool big_ok = !mmb_cfg().big_q4k_only || (!shadow_pre && (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q4_K_STRIPS));
+     const bool big = tile_ov >= 0 ? (tile_ov != 0) : big_ok && ((M >= 6144 && K >= 2560) || (shadow_pre && K >= 2560 && T >= 4096));
+     // HC gate (K=320, M=10240).  "producer slots ... 1 = HC gate" -- when the graph marks this
+     // output BF16-only, the gate is written ONCE into the pinned slot 1 and the dsv4_hc_pre
+@@ -9654,6 +9692,9 @@ void ggml_cuda_mul_mat_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor *
+     } else if (src0->type == GGML_TYPE_Q8_0) {
+         if (big) mmb_dense_kernel<128, 256, 64, 64, 1><<<grid, MMB_NT, 0, stream>>>(W, xhp, D, Dh, store_f32, M, K, T);
+         else     mmb_dense_kernel<128, 128, 32, 64, 1><<<grid, MMB_NT, 0, stream>>>(W, xhp, D, Dh, store_f32, M, K, T);
++    } else if (src0->type == GGML_TYPE_Q4_K_STRIPS) {
++        if (big) mmb_dense_kernel<128, 256, 64, 64, 21><<<grid, MMB_NT, 0, stream>>>(W, xhp, D, Dh, store_f32, M, K, T);
++        else     mmb_dense_kernel<128, 128, 32, 64, 21><<<grid, MMB_NT, 0, stream>>>(W, xhp, D, Dh, store_f32, M, K, T);
+     } else if (src0->type == GGML_TYPE_Q4_K) {
+         if (big) mmb_dense_kernel<128, 256, 64, 64, 3><<<grid, MMB_NT, 0, stream>>>(W, xhp, D, Dh, store_f32, M, K, T);
+         else     mmb_dense_kernel<128, 128, 32, 64, 3><<<grid, MMB_NT, 0, stream>>>(W, xhp, D, Dh, store_f32, M, K, T);
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 8eee32cf6d..849bd49591 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -1,3 +1,4 @@
++#include "q4k-strips.cuh"
+ #include "common-arch.cuh"
+ #include "common-context.cuh"
+ #include "common-launch.cuh"
+@@ -366,8 +367,8 @@ int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
+ }
+ 
+ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
+-    if (!ggml_is_quantized(type) || type == GGML_TYPE_TQ1_0 || type == GGML_TYPE_TQ2_0) {
+-        return false; // TQ1_0 / TQ2_0: tq.cu
++    if (!ggml_is_quantized(type) || type == GGML_TYPE_TQ1_0 || type == GGML_TYPE_TQ2_0 || type == GGML_TYPE_Q4_K_STRIPS) {
++        return false; // TQ1_0 / TQ2_0: tq.cu, Q4_K_STRIPS: q4k-strips.cu
+     }
+     // k-quants cost more to decode and mvq redoes that per column, so MMQ wins sooner.
+     // Only list quant-types MMQ supports, others would fall back to cuBLAS.
+@@ -5179,7 +5180,7 @@ void ggml_cuda_glu_q8_1_mark(ggml_backend_cuda_context & ctx, const ggml_cgraph
+     // single-token decode row: the pair kernel itself (mmvq.cu) writes the GLU output as Q8_1.
+     const bool width_ok = a->ne[1] >= 2 || (allow_decode && mm->op == GGML_OP_MUL_MAT && a->ne[1] == 1);
+     if (a_root == node && ggml_is_contiguous(a) && a->ne[0] % QK8_1 == 0 && ggml_nelements(a) == ggml_nelements(node) &&
+-            width_ok && ggml_is_quantized(mm->src[0]->type) && mm_ok) {
++            width_ok && ggml_is_quantized(mm->src[0]->type) && (mm_ok || ggml_cuda_q4k_strips_reads_q8_1(mm))) {
+         ctx.glu_q8_1_node = node;
+         ctx.glu_q8_1_mm   = mm;
+         static const bool epi_log = getenv("GGML_CUDA_GDN_EPI_LOG") != nullptr;
+diff --git a/ggml/src/ggml-cuda/norm.cu b/ggml/src/ggml-cuda/norm.cu
+index dc649e961d..b956789503 100644
+--- a/ggml/src/ggml-cuda/norm.cu
++++ b/ggml/src/ggml-cuda/norm.cu
+@@ -1,3 +1,4 @@
++#include "q4k-strips.cuh"
+ #include "ggml-backend-impl.h"
+ #include "common-context.cuh"
+ #include "graph.cuh"            // ggml_cuda_stream_context (the concurrent-region guard)
+@@ -2058,7 +2059,7 @@ int ggml_cuda_add_rms_q8_1_try_fuse(ggml_backend_cuda_context & ctx, const ggml_
+         if (!(n->src[0] == mul || n_src1 == mul)) {
+             continue;
+         }
+-        if (n->op == GGML_OP_MUL_MAT && ggml_cuda_should_fuse_mul_mat_vec_q(n, true) &&
++        if (n->op == GGML_OP_MUL_MAT && (ggml_cuda_should_fuse_mul_mat_vec_q(n, true) || ggml_cuda_q4k_strips_reads_q8_1(n)) &&
+                 ggml_cuda_op_add_rms_norm_q8_1(ctx, node, norm, mul)) {
+             return 2;
+         }
+@@ -2118,7 +2119,7 @@ static bool norm_q8_1_match(const ggml_cgraph * cgraph, int i, int window = 32)
+         const bool mmid_single = n->op != GGML_OP_MUL_MAT_ID || n->ne[2] == 1;
+         if ((n->op == GGML_OP_MUL_MAT || n->op == GGML_OP_MUL_MAT_ID) &&
+                 node->ne[0] % QK8_1 == 0 &&
+-                ggml_cuda_should_fuse_mul_mat_vec_q(n, true) &&
++                (ggml_cuda_should_fuse_mul_mat_vec_q(n, true) || ggml_cuda_q4k_strips_reads_q8_1(n)) &&
+                 mmid_single) {
+             return true;
+         }
+diff --git a/ggml/src/ggml-cuda/q4k-strips.cu b/ggml/src/ggml-cuda/q4k-strips.cu
+new file mode 100644
+index 0000000000..95b1a91706
+--- /dev/null
++++ b/ggml/src/ggml-cuda/q4k-strips.cu
+@@ -0,0 +1,534 @@
++#include "q4k-strips.cuh"
++#include "common.cuh"
++#include "common-launch.cuh"
++#include "common-math.cuh"
++#include "ggml-cuda-try-fuse.cuh"
++#include "quantize.cuh"
++#include "common-reduce.cuh"
++
++// Layout after kazuho/citri-museglimmer15-rx7900xtx (MIT), muse_rows.comp.
++
++#if defined(GGML_USE_HIP)
++// ---- repacking ----
++
++static __device__ __forceinline__ void q4k_scales(const block_q4_K * b, uint32_t (&ls)[8], uint32_t (&lm)[8]) {
++#pragma unroll
++    for (int j = 0; j < 4; ++j) {
++        const uint32_t s = b->scales[j], m = b->scales[4 + j], h = b->scales[8 + j];
++        ls[j]     = s & 63;
++        lm[j]     = m & 63;
++        ls[4 + j] = (h & 15) | ((s >> 6) << 4);
++        lm[4 + j] = (h >> 4) | ((m >> 6) << 4);
++    }
++}
++
++static __global__ void q4k_strips_check(const block_q4_K * w, const int64_t n, int * bad) {
++    const int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
++    if (i >= n) {
++        return;
++    }
++    uint32_t ls[8], lm[8];
++    q4k_scales(w + i, ls, lm);
++    bool ok = true;
++#pragma unroll
++    for (int j = 1; j < 8; ++j) {
++        ok = ok && ls[j] == ls[0] && lm[j] == lm[0];
++    }
++    if (!ok) {
++        *bad = 1;
++    }
++}
++
++// src: whole strips in the Q4_K layout; dst: the same strips.  One super-block per thread.
++static __global__ void q4k_strips_pack(const block_q4_K * src, uint32_t * dst, const int G, const int n) {
++    const int i = blockIdx.x*blockDim.x + threadIdx.x;
++    if (i >= n) {
++        return;
++    }
++    const int row = i / G, g = i % G, r = row & 15;
++    const block_q4_K * b  = src + i;
++    const uint32_t *   qs = (const uint32_t *) b->qs;
++    uint32_t *         st = dst + (size_t) (row >> 4)*G*Q4K_STRIP_WORDS;
++#pragma unroll
++    for (int bl = 0; bl < 8; ++bl) {
++        const int sh = 4*(bl & 1);
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            const uint32_t lo = (qs[(bl >> 1)*8 + 2*j]     >> sh) & 0x0F0F0F0Fu;
++            const uint32_t hi = (qs[(bl >> 1)*8 + 2*j + 1] >> sh) & 0x0F0F0F0Fu;
++            st[((8*g + bl)*16 + r)*4 + j] = lo | (hi << 4);
++        }
++    }
++    uint32_t ls[8], lm[8];
++    q4k_scales(b, ls, lm);
++    const float2 dm = __half22float2(b->dm);
++    ((float2 *) (st + (size_t) G*512))[g*16 + r] = make_float2(dm.x*(float) ls[0], -(dm.y*(float) lm[0]));
++}
++
++// ---- activations ----
++
++// per super-block g of K and group of L tokens: [block 8][half 2][token L][4] int8x4, [block 8][token L] d, [token L] sum of d*bsum
++static constexpr int q4k_strips_gw(const int L) {
++    return 73*L;
++}
++
++// lanes L = ncols for up to 8 tokens; 16 above, in groups of 16 tokens, the missing ones 0.
++// One block of 32 values per thread; 8 adjacent lanes hold a super-block of a token.  n is a multiple of 8.
++static __global__ void q4k_strips_pack_y(const block_q8_1 * y, uint32_t * r, const int G, const int stride_col, const int ncols, const int L, const int n) {
++    const int i = blockIdx.x*blockDim.x + threadIdx.x;
++    if (i >= n) {
++        return;
++    }
++    const int b = i & 7, t = (i >> 3) % L, g = (i >> 3) / L % G, grp = (i >> 3) / L / G, col = grp*L + t;
++    uint32_t * yg = r + ((size_t) grp*G + g)*q4k_strips_gw(L);
++    uint32_t q[8] = {0};
++    float d = 0.0f, ds = 0.0f;
++    if (col < ncols) {
++        const block_q8_1 * p = y + (size_t) col*stride_col + 8*g + b;
++        int sum = 0;
++#pragma unroll
++        for (int j = 0; j < 8; ++j) {
++            q[j] = ((const uint32_t *) p->qs)[j];
++            sum  = ggml_cuda_dp4a(0x01010101, q[j], sum);
++        }
++        d  = __low2float(p->ds);
++        ds = d*(float) sum;
++    }
++#pragma unroll
++    for (int j = 0; j < 8; ++j) {
++        yg[(8*b + 4*(j >> 2))*L + 4*t + (j & 3)] = q[j];
++    }
++    ((float *) yg)[(64 + b)*L + t] = d;
++#pragma unroll
++    for (int o = 4; o > 0; o >>= 1) {
++        ds += ggml_cuda_shfl_xor(ds, o);
++    }
++    if (b == 0) {
++        ((float *) yg)[72*L + t] = ds;
++    }
++}
++
++// q4k_strips_pack_y on the F32 activations: the Q8_1 codes and scales of quantize_q8_1, written in the packed layout.
++// 8 values per thread; a wave holds a super-block of a token, 4 adjacent lanes a block.  n is a multiple of 32.
++static __global__ void q4k_strips_quant_y(const float * x, uint32_t * r, const int G, const int64_t s01, const int ncols, const int L, const int n) {
++    const int i = blockIdx.x*blockDim.x + threadIdx.x;
++    if (i >= n) {
++        return;
++    }
++    const int k = i & 3, b = (i >> 2) & 7, t = (i >> 5) % L, g = (i >> 5) / L % G, grp = (i >> 5) / L / G, col = grp*L + t;
++    uint32_t * yg = r + ((size_t) grp*G + g)*q4k_strips_gw(L);
++    uint32_t q[2] = {0, 0};
++    float d = 0.0f, ds = 0.0f;
++    if (col < ncols) {
++        const float * p = x + (size_t) col*s01 + 256*g + 32*b + 8*k;
++        float v[8];
++#pragma unroll
++        for (int j = 0; j < 8; ++j) {
++            v[j] = p[j];
++        }
++        float amax = fabsf(v[0]);   // not 0: a block of NaN stays NaN, as in quantize_q8_1
++#pragma unroll
++        for (int j = 1; j < 8; ++j) {
++            amax = fmaxf(amax, fabsf(v[j]));
++        }
++        amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, 1));
++        amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, 2));
++        const float dq = amax / 127.0f;
++        int sum = 0;
++#pragma unroll
++        for (int j = 0; j < 8; ++j) {
++            const int8_t c = amax == 0.0f ? 0 : roundf(v[j] / dq);
++            q[j >> 2] |= (uint32_t) (uint8_t) c << (8*(j & 3));
++            sum += c;
++        }
++        sum += ggml_cuda_shfl_xor(sum, 1);
++        sum += ggml_cuda_shfl_xor(sum, 2);
++        d  = __low2float(make_half2(dq, dq));
++        ds = d*(float) sum;
++    }
++    yg[(8*b + 4*(k >> 1))*L + 4*t + 2*(k & 1)]     = q[0];
++    yg[(8*b + 4*(k >> 1))*L + 4*t + 2*(k & 1) + 1] = q[1];
++    if (k == 0) {
++        ((float *) yg)[(64 + b)*L + t] = d;
++    }
++#pragma unroll
++    for (int o = 16; o > 2; o >>= 1) {
++        ds += ggml_cuda_shfl_xor(ds, o);
++    }
++    if ((i & 31) == 0) {
++        ((float *) yg)[72*L + t] = ds;
++    }
++}
++
++// ---- kernels ----
++
++#if defined(RDNA3_0)
++typedef const __attribute__((address_space(4))) uint32_t * q4k_cu32;
++typedef const __attribute__((address_space(4))) float *    q4k_cf32;
++typedef int q4k_v4i __attribute__((ext_vector_type(4)));
++typedef int q4k_v8i __attribute__((ext_vector_type(8)));
++
++static __device__ __forceinline__ int q4k_dot(const uint32_t w, const uint32_t x, const int a) {
++    return __builtin_amdgcn_sudot4(false, w, true, x, a, false);
++}
++#endif
++
++// 1..8 tokens: a block computes 32 rows, one per lane; S waves take alternate super-blocks.
++// A token's result must not depend on T: every width sums the same 16 parts (super-blocks g % 16) in the same order, with the
++// same explicit fused multiply-adds.  With S = 8 a wave computes two of the parts, one after the other.
++// GRP: all loads of a super-block go out together; else the compiler orders them (two blocks at a time from 4 tokens on).
++template <int T, int S, bool GRP = false>
++__launch_bounds__(32*S, 1)
++static __global__ void mul_mat_q4k_strips_vec(const uint32_t * GGML_CUDA_RESTRICT w, const uint32_t * GGML_CUDA_RESTRICT y,
++        float * GGML_CUDA_RESTRICT dst, const int G, const int stride_dst) {
++#if defined(RDNA3_0)
++    constexpr int NP = 16;
++    __shared__ float part[NP][T][32];
++    const int lane = threadIdx.x & 31, wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
++    const int row = 32*blockIdx.x + lane, sr = row & 15;
++    const uint32_t * ws = w + (size_t) (row >> 4)*G*Q4K_STRIP_WORDS;
++    const float2 *   wf = (const float2 *) (ws + (size_t) G*512);
++    q4k_cu32 yc = (q4k_cu32) (uintptr_t) y;
++#pragma clang loop unroll(disable)
++    for (int p = wave; p < NP; p += S) {
++        float acc[T];
++#pragma unroll
++        for (int t = 0; t < T; ++t) {
++            acc[t] = 0.0f;
++        }
++        for (int g = p; g < G; g += NP) {
++            q4k_v4i q[8];
++#pragma unroll
++            for (int b = 0; b < 8; ++b) {
++                q[b] = *(const q4k_v4i *) (ws + ((8*g + b)*16 + sr)*4);
++            }
++            float2 f = wf[g*16 + sr];
++            if (GRP) {
++                asm volatile("" : "+v"(q[0]), "+v"(q[1]), "+v"(q[2]), "+v"(q[3]), "+v"(q[4]), "+v"(q[5]), "+v"(q[6]), "+v"(q[7]), "+v"(f.x), "+v"(f.y));
++            }
++            q4k_cu32 yg = yc + g*q4k_strips_gw(T);
++            float sf[T];
++#pragma unroll
++            for (int t = 0; t < T; ++t) {
++                sf[t] = 0.0f;
++            }
++#pragma unroll
++            for (int b = 0; b < 8; ++b) {
++                const uint32_t v[4] = { (uint32_t) q[b][0], (uint32_t) q[b][1], (uint32_t) q[b][2], (uint32_t) q[b][3] };
++                uint32_t lo[4], hi[4];
++#pragma unroll
++                for (int j = 0; j < 4; ++j) {
++                    lo[j] = v[j] & 0x0F0F0F0Fu;
++                    hi[j] = (v[j] >> 4) & 0x0F0F0F0Fu;
++                }
++#pragma unroll
++                for (int t = 0; t < T; ++t) {
++                    int s = 0;
++#pragma unroll
++                    for (int j = 0; j < 4; ++j) {
++                        s = q4k_dot(lo[j], yg[(8*b + 4*(j/2))*T + 4*t + 2*(j%2)],     s);
++                        s = q4k_dot(hi[j], yg[(8*b + 4*(j/2))*T + 4*t + 2*(j%2) + 1], s);
++                    }
++                    sf[t] = __builtin_fmaf(((q4k_cf32) yg)[(64 + b)*T + t], (float) s, sf[t]);
++                }
++            }
++#pragma unroll
++            for (int t = 0; t < T; ++t) {
++                acc[t] = __builtin_fmaf(f.y, ((q4k_cf32) yg)[72*T + t], __builtin_fmaf(f.x, sf[t], acc[t]));
++            }
++        }
++#pragma unroll
++        for (int t = 0; t < T; ++t) {
++            part[p][t][lane] = acc[t];
++        }
++    }
++    __syncthreads();
++    for (int t = wave; t < T; t += S) {
++        float s = 0.0f;
++#pragma unroll
++        for (int u = 0; u < NP; ++u) {
++            s += part[u][t][lane];
++        }
++        dst[(size_t) t*stride_dst + row] = s;
++    }
++#else
++    GGML_UNUSED_VARS(w, y, dst, G, stride_dst);
++    NO_DEVICE_CODE;
++#endif
++}
++
++// 16 tokens on the int8 matrix instructions: a block computes one strip, S waves take alternate super-blocks.  Lane l holds
++// row l % 16 of the weights and token l % 16 (both halves of a wave load the same); element e of a result is row 2e + l/16,
++// token l % 16.  ncols are stored.  S = 13 gives every wave the same work at K = 6656 and 19968.
++// NB: the loads of 2 or 8 blocks go out together.  8 is faster at K = 4096, where a wave has one or two super-blocks.
++template <int S, int NB>
++__launch_bounds__(32*S, 1)
++static __global__ void mul_mat_q4k_strips_wmma(const uint32_t * GGML_CUDA_RESTRICT w, const uint32_t * GGML_CUDA_RESTRICT y,
++        float * GGML_CUDA_RESTRICT dst, const int G, const int stride_dst, const int ncols) {
++#if defined(RDNA3_0)
++    constexpr int T = 16;
++    __shared__ float part[S][256];
++    const int lane = threadIdx.x & 31, l16 = lane & 15, hi = lane >> 4, wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
++    const uint32_t * ws = w + (size_t) blockIdx.x*G*Q4K_STRIP_WORDS;
++    float acc[8] = {0.0f};
++    for (int g = wave; g < G; g += S) {
++        const uint32_t * yg = y + (size_t) g*q4k_strips_gw(T);
++        float sf[8] = {0.0f};
++        float m = ((const float *) yg)[72*T + l16];
++        const auto block = [&](q4k_v4i q, const q4k_v4i B0, const q4k_v4i B1, const float d) {
++            if (NB == 8) {
++                asm volatile("" : "+v"(q));   // unpack the nibbles of a block here, not all blocks ahead
++            }
++            const uint32_t v[4] = { (uint32_t) q[0], (uint32_t) q[1], (uint32_t) q[2], (uint32_t) q[3] };
++            q4k_v8i sum = 0;
++#pragma unroll
++            for (int k = 0; k < 2; ++k) {
++                q4k_v4i A = { (int) (v[2*k]     & 0x0F0F0F0Fu), (int) ((v[2*k]     >> 4) & 0x0F0F0F0Fu),
++                              (int) (v[2*k + 1] & 0x0F0F0F0Fu), (int) ((v[2*k + 1] >> 4) & 0x0F0F0F0Fu) };
++                asm volatile("v_wmma_i32_16x16x16_iu8 %0, %1, %2, %0 neg_lo:[1,1,0]" : "+v"(sum) : "v"(A), "v"(k == 0 ? B0 : B1));
++            }
++#pragma unroll
++            for (int e = 0; e < 8; ++e) {
++                sf[e] += d*(float) sum[e];
++            }
++        };
++        if (NB == 8) {
++            q4k_v4i q[8], B[16];
++            float d[8];
++#pragma unroll
++            for (int i = 0; i < 8; ++i) {
++                q[i] = *(const q4k_v4i *) (ws + ((8*g + i)*16 + l16)*4);
++                d[i] = ((const float *) yg)[(64 + i)*T + l16];
++            }
++#pragma unroll
++            for (int i = 0; i < 16; ++i) {
++                B[i] = *(const q4k_v4i *) (yg + 4*i*T + 4*l16);
++            }
++            // a super-block at a time: its loads go out together and are complete here
++            asm volatile("" : "+v"(q[0]), "+v"(q[1]), "+v"(q[2]), "+v"(q[3]), "+v"(q[4]), "+v"(q[5]), "+v"(q[6]), "+v"(q[7]),
++                "+v"(d[0]), "+v"(d[1]), "+v"(d[2]), "+v"(d[3]), "+v"(d[4]), "+v"(d[5]), "+v"(d[6]), "+v"(d[7]), "+v"(m));
++            asm volatile("" : "+v"(B[0]), "+v"(B[1]), "+v"(B[2]), "+v"(B[3]), "+v"(B[4]), "+v"(B[5]), "+v"(B[6]), "+v"(B[7]),
++                "+v"(B[8]), "+v"(B[9]), "+v"(B[10]), "+v"(B[11]), "+v"(B[12]), "+v"(B[13]), "+v"(B[14]), "+v"(B[15]));
++#pragma unroll
++            for (int i = 0; i < 8; ++i) {
++                block(q[i], B[2*i], B[2*i + 1], d[i]);
++            }
++        } else {
++#pragma unroll
++            for (int b2 = 0; b2 < 8; b2 += 2) {
++                q4k_v4i q[2], B[4];
++                float d[2];
++#pragma unroll
++                for (int i = 0; i < 2; ++i) {
++                    q[i] = *(const q4k_v4i *) (ws + ((8*g + b2 + i)*16 + l16)*4);
++                    d[i] = ((const float *) yg)[(64 + b2 + i)*T + l16];
++                }
++#pragma unroll
++                for (int i = 0; i < 4; ++i) {
++                    B[i] = *(const q4k_v4i *) (yg + 4*(2*b2 + i)*T + 4*l16);
++                }
++                // two blocks at a time: their loads go out together and are complete here
++                if (b2 == 0) {
++                    asm volatile("" : "+v"(q[0]), "+v"(q[1]), "+v"(B[0]), "+v"(B[1]), "+v"(B[2]), "+v"(B[3]), "+v"(d[0]), "+v"(d[1]), "+v"(m));
++                } else {
++                    asm volatile("" : "+v"(q[0]), "+v"(q[1]), "+v"(B[0]), "+v"(B[1]), "+v"(B[2]), "+v"(B[3]), "+v"(d[0]), "+v"(d[1]));
++                }
++#pragma unroll
++                for (int i = 0; i < 2; ++i) {
++                    block(q[i], B[2*i], B[2*i + 1], d[i]);
++                }
++            }
++        }
++        q4k_cf32 fc = (q4k_cf32) (uintptr_t) (ws + (size_t) G*512 + g*32);
++#pragma unroll
++        for (int e = 0; e < 8; ++e) {
++            const float a0 = fc[4*e], b0 = fc[4*e + 1], a1 = fc[4*e + 2], b1 = fc[4*e + 3];
++            acc[e] += (hi ? a1 : a0)*sf[e] + (hi ? b1 : b0)*m;
++        }
++    }
++#pragma unroll
++    for (int e = 0; e < 8; ++e) {
++        part[wave][(2*e + hi)*16 + l16] = acc[e];
++    }
++    __syncthreads();
++    for (int i = threadIdx.x; i < 256; i += 32*S) {
++        if ((i & 15) >= ncols) {
++            continue;
++        }
++        float v = 0.0f;
++#pragma unroll
++        for (int u = 0; u < S; ++u) {
++            v += part[u][i];
++        }
++        dst[(size_t) (i & 15)*stride_dst + 16*blockIdx.x + (i >> 4)] = v;
++    }
++#else
++    GGML_UNUSED_VARS(w, y, dst, G, stride_dst, ncols);
++    NO_DEVICE_CODE;
++#endif
++}
++
++template <int T>
++static void q4k_strips_launch_vec(const ggml_tensor * src0, const uint32_t * y, ggml_tensor * dst, const int G, cudaStream_t stream) {
++    const dim3 grid(src0->ne[1]/32);
++    const uint32_t * w = (const uint32_t *) src0->data;
++    const int stride_dst = (int) (dst->nb[1]/sizeof(float));
++    if (T >= 3 && grid.x <= 288 && (G <= 16 || (T <= 4 && G <= 32))) {
++        // a short launch: fewer round trips to memory per wave.  Measured at 4 tokens (K 4096 and 6656) and at 8 (K 4096 only).
++        ggml_cuda_kernel_launch((mul_mat_q4k_strips_vec<T, 8, true>), ggml_cuda_kernel_launch_params(grid, dim3(256), 0, stream), w, y, (float *) dst->data, G, stride_dst);
++    } else if (T == 1 || (T <= 4 && G >= 64)) {
++        ggml_cuda_kernel_launch(mul_mat_q4k_strips_vec<T, 16>, ggml_cuda_kernel_launch_params(grid, dim3(512), 0, stream), w, y, (float *) dst->data, G, stride_dst);
++    } else {
++        ggml_cuda_kernel_launch(mul_mat_q4k_strips_vec<T,  8>, ggml_cuda_kernel_launch_params(grid, dim3(256), 0, stream), w, y, (float *) dst->data, G, stride_dst);
++    }
++}
++#endif // defined(GGML_USE_HIP)
++
++// ---- host ----
++
++bool ggml_cuda_q4k_strips_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
++    return dst->op == GGML_OP_MUL_MAT && dst->src[2] == nullptr && ggml_is_matrix(src0) && ggml_is_matrix(src1) &&
++        // the tile above the token limit reads an F32 src1 only
++        (src1->type == GGML_TYPE_F32 || (src1->type == GGML_TYPE_BF16 && src1->ne[1] <= ggml_cuda_q4k_strips_max_tokens())) &&
++        ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
++        (dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_BF16) && ggml_is_contiguous(src0) && src0->view_src == nullptr;
++}
++
++bool ggml_cuda_q4k_strips_convert(ggml_tensor * t, const int device) {
++#if defined(GGML_USE_HIP)
++    if (t->type != GGML_TYPE_Q4_K || t->view_src != nullptr || !ggml_is_matrix(t) || !ggml_is_contiguous(t) ||
++            t->ne[0] < 4096 || t->ne[0] % MATRIX_ROW_PADDING != 0 || t->ne[1] % 32 != 0 || ggml_nelements(t) < 16*1000*1000) {
++        return false;
++    }
++    // K 4096 (7900 XTX, 6656 rows) as strips: 12 % slower at 1 token (0.5 % of a pass), 2 to 10 % faster at 2 to 8, 1 % slower at 9 to 16
++    if (ggml_cuda_info().device_count != 1 || !GGML_CUDA_CC_IS_RDNA3_0(ggml_cuda_info().devices[device].cc)) {
++        return false;
++    }
++    ggml_cuda_set_device(device);
++    CUDA_CHECK(cudaDeviceSynchronize());
++
++    const int     G        = (int) (t->ne[0]/QK_K);
++    const int64_t nstrips  = t->ne[1]/16;
++    const size_t  strip    = (size_t) 16*G*sizeof(block_q4_K);
++    const int64_t per_pass = std::max<int64_t>(1, (4 << 20)/strip);
++    char * scratch = nullptr;
++    if (cudaMalloc((void **) &scratch, per_pass*strip) != cudaSuccess) {
++        return false;
++    }
++    int bad = 0;
++    CUDA_CHECK(cudaMemcpy(scratch, &bad, sizeof(int), cudaMemcpyHostToDevice));
++    const int64_t nblocks = t->ne[1]*G;
++    q4k_strips_check<<<dim3((nblocks + 255)/256), 256, 0, cudaStreamPerThread>>>((const block_q4_K *) t->data, nblocks, (int *) scratch);
++    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
++    CUDA_CHECK(cudaMemcpy(&bad, scratch, sizeof(int), cudaMemcpyDeviceToHost));
++    if (!bad) {
++        for (int64_t s = 0; s < nstrips; s += per_pass) {
++            const int64_t n = std::min(per_pass, nstrips - s);
++            char * p = (char *) t->data + s*strip;
++            CUDA_CHECK(cudaMemcpyAsync(scratch, p, n*strip, cudaMemcpyDeviceToDevice, cudaStreamPerThread));
++            const int nb = (int) (n*16*G);
++            q4k_strips_pack<<<dim3((nb + 255)/256), 256, 0, cudaStreamPerThread>>>((const block_q4_K *) scratch, (uint32_t *) p, G, nb);
++            CUDA_CHECK(cudaGetLastError());
++        }
++        CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
++        t->type = GGML_TYPE_Q4_K_STRIPS;
++    }
++    CUDA_CHECK(cudaFree(scratch));
++    return !bad;
++#else
++    GGML_UNUSED_VARS(t, device);
++    return false;
++#endif
++}
++
++void ggml_cuda_mul_mat_q4k_strips(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
++#if defined(GGML_USE_HIP)
++    GGML_ASSERT(dst->type == GGML_TYPE_F32 && src0->ne[0] % MATRIX_ROW_PADDING == 0);
++    cudaStream_t  stream = ctx.stream();
++    const int64_t K = src0->ne[0], ncols = src1->ne[1], s11 = src1->nb[1]/ggml_type_size(src1->type);
++    const int     G = (int) (K/QK_K);
++    const int     stride_col = (int) (K/QK8_1);
++
++    const ggml_tensor * key = src1;
++    while (key->view_src != nullptr && src1->data == key->view_src->data) {
++        key = key->view_src;
++    }
++    const int    L     = ncols <= 8 ? (int) ncols : 16;
++    const int    ngrp  = (int) ((ncols + L - 1)/L);
++    const size_t gsize = (size_t) G*q4k_strips_gw(L)*sizeof(uint32_t);
++    const int64_t s12 = src1->nb[2]/ggml_type_size(src1->type), s13 = src1->nb[3]/ggml_type_size(src1->type);
++    const size_t qsize = ncols*stride_col*sizeof(block_q8_1);
++    const auto pack = [&](const void * q, char * y) {
++        const int n = 8*L*G*ngrp;
++        ggml_cuda_kernel_launch(q4k_strips_pack_y, ggml_cuda_kernel_launch_params(dim3((n + 255)/256), dim3(256), 0, stream),
++            (const block_q8_1 *) q, (uint32_t *) y, G, stride_col, (int) ncols, L, n);
++    };
++    const auto quantize = [&](void * q) {
++        GGML_ASSERT(ctx.q8_1_src_range_ok(src1, src1->data));
++        quantize_row_q8_1_cuda(src1->data, src1->type, q, K, s11, s12, s13, K, ncols, 1, 1, stream);
++    };
++    char * y;
++    ggml_cuda_pool_alloc<char> tmp(ctx.pool());
++    if (ncols > 16) {
++        // not in the cache: its arena keeps every activation of the graph, more than 1 GB at 128 tokens
++        y = tmp.alloc(ngrp*gsize + qsize);
++        quantize(y + ngrp*gsize);
++        pack(y + ngrp*gsize, y);
++    } else {
++        bool cached = false;
++        y = (char *) ctx.q8_1_cache_get(key, ctx.curr_stream_no, ngrp*gsize, K, ncols, 1, 1, s11, s12, s13, cached, /*layout=*/ L == 16 ? 3 : 2);
++        if (!cached) {
++            const void * q = ggml_cuda_convert_lookup(ctx, src1, GGML_TYPE_Q8_1);
++            if (q == nullptr && L == 16 && src1->type == GGML_TYPE_F32) {
++                // one launch quantizes and packs
++                GGML_ASSERT(ctx.q8_1_src_range_ok(src1, src1->data));
++                const int n = 32*L*G*ngrp;
++                ggml_cuda_kernel_launch(q4k_strips_quant_y, ggml_cuda_kernel_launch_params(dim3((n + 255)/256), dim3(256), 0, stream),
++                    (const float *) src1->data, (uint32_t *) y, G, s11, (int) ncols, L, n);
++            } else if (q == nullptr && L == 16) {
++                quantize(tmp.alloc(qsize));   // only the packed copy stays in the arena
++                pack(tmp.get(), y);
++            } else if (q == nullptr) {
++                const size_t arena_y = y - ctx.q8_1_arena;
++                bool q_cached = false;
++                void * qb = ctx.q8_1_cache_get(key, ctx.curr_stream_no, qsize, K, ncols, 1, 1, s11, s12, s13, q_cached);
++                if (!q_cached) {
++                    quantize(qb);
++                }
++                y = ctx.q8_1_arena + arena_y;   // the second entry may have moved the arena
++                pack(qb, y);
++            } else {
++                pack(q, y);
++            }
++        }
++    }
++
++    switch (ncols) {
++        case 1: q4k_strips_launch_vec<1>(src0, (const uint32_t *) y, dst, G, stream); return;
++        case 2: q4k_strips_launch_vec<2>(src0, (const uint32_t *) y, dst, G, stream); return;
++        case 3: q4k_strips_launch_vec<3>(src0, (const uint32_t *) y, dst, G, stream); return;
++        case 4: q4k_strips_launch_vec<4>(src0, (const uint32_t *) y, dst, G, stream); return;
++        case 5: q4k_strips_launch_vec<5>(src0, (const uint32_t *) y, dst, G, stream); return;
++        case 6: q4k_strips_launch_vec<6>(src0, (const uint32_t *) y, dst, G, stream); return;
++        case 7: q4k_strips_launch_vec<7>(src0, (const uint32_t *) y, dst, G, stream); return;
++        case 8: q4k_strips_launch_vec<8>(src0, (const uint32_t *) y, dst, G, stream); return;
++        default: break;
++    }
++    const int stride_dst = (int) (dst->nb[1]/sizeof(float));
++    for (int i = 0; i < ngrp; ++i) {
++        const ggml_cuda_kernel_launch_params lp(dim3(src0->ne[1]/16), dim3(416), 0, stream);
++        const uint32_t * yi = (const uint32_t *) (y + i*gsize);
++        float *          di = (float *) dst->data + (size_t) i*16*stride_dst;
++        const int        nc = (int) std::min<int64_t>(16, ncols - 16*i);
++        if (G <= 16) {
++            ggml_cuda_kernel_launch((mul_mat_q4k_strips_wmma<13, 8>), lp, (const uint32_t *) src0->data, yi, di, G, stride_dst, nc);
++        } else {
++            ggml_cuda_kernel_launch((mul_mat_q4k_strips_wmma<13, 2>), lp, (const uint32_t *) src0->data, yi, di, G, stride_dst, nc);
++        }
++    }
++#else
++    GGML_UNUSED_VARS(ctx, src0, src1, dst);
++    GGML_ABORT("Q4_K strips need the HIP build");
++#endif
++}
+diff --git a/ggml/src/ggml-cuda/q4k-strips.cuh b/ggml/src/ggml-cuda/q4k-strips.cuh
+new file mode 100644
+index 0000000000..a7b0fb4f1e
+--- /dev/null
++++ b/ggml/src/ggml-cuda/q4k-strips.cuh
+@@ -0,0 +1,25 @@
++#pragma once
++
++#include "common-context.cuh"
++
++// GGML_TYPE_Q4_K_STRIPS: Q4_K weights whose super-blocks each have one scale and one min, repacked in place after loading
++// (GGML_CUDA_Q4K_STRIPS=1, RDNA3_0).  A strip holds 16 rows of G = K/256 super-blocks: [G][block 8][row 16] 16 bytes of
++// codes, then [G][row 16] float2 (d*scale, -dmin*min).  Word j of a block: low nibbles = values 8j..8j+3, high nibbles =
++// 8j+4..8j+7.  A strip uses 16*G*136 bytes of the 16*G*144 its rows had, so sizes and offsets are those of Q4_K.
++// Only MUL_MAT reads this type; reading or writing such a tensor from the host aborts.
++static constexpr int Q4K_STRIP_WORDS = 576; // uint32 per super-block column of a strip (16*144 bytes)
++
++// repacks t (in a weight buffer of this device) and sets its type; false (t unchanged) if it is not eligible
++bool ggml_cuda_q4k_strips_convert(ggml_tensor * t, int device);
++
++bool ggml_cuda_q4k_strips_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);
++
++// Up to this many tokens the kernels below run.  Above it the tiles of mmb.cu do: the exact INT8 one where Q4_K has it
++// (same results), else the BF16 one.
++static constexpr int ggml_cuda_q4k_strips_max_tokens() { return 128; }
++void ggml_cuda_mul_mat_q4k_strips(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
++
++// whether a producer of mm->src[1] may write its Q8_1 rows ahead for this MUL_MAT (the widths the producers support)
++static inline bool ggml_cuda_q4k_strips_reads_q8_1(const ggml_tensor * mm) {
++    return mm->op == GGML_OP_MUL_MAT && mm->src[0]->type == GGML_TYPE_Q4_K_STRIPS && mm->src[1]->type == GGML_TYPE_F32 && mm->ne[1] <= 8;
++}
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 6232a9f64d..902308a1c7 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -810,6 +810,12 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
+         .to_float                 = (ggml_to_float_t) dequantize_row_q4_K,
+         .from_float_ref           = (ggml_from_float_t) quantize_row_q4_K_ref,
+     },
++    [GGML_TYPE_Q4_K_STRIPS] = {
++        .type_name                = "q4_K_strips",
++        .blck_size                = QK_K,
++        .type_size                = sizeof(block_q4_K),
++        .is_quantized             = true,
++    },
+     [GGML_TYPE_Q5_K] = {
+         .type_name                = "q5_K",
+         .blck_size                = QK_K,
+diff --git a/ggml/src/gguf.cpp b/ggml/src/gguf.cpp
+index 512c2607db..db4bfce6ff 100644
+--- a/ggml/src/gguf.cpp
++++ b/ggml/src/gguf.cpp
+@@ -976,7 +976,7 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
+             }
+ 
+             // check that tensor type is within defined range
+-            if (type < 0 || type >= GGML_TYPE_COUNT) {
++            if (type < 0 || type >= GGML_TYPE_COUNT || type == GGML_TYPE_Q4_K_STRIPS) {
+                 GGML_LOG_ERROR("%s: tensor '%s' has invalid ggml type %d. should be in [0, %d)\n",
+                     __func__, info.t.name, type, GGML_TYPE_COUNT);
+                 ok = false;
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 46b0be9ada..48789386a4 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -2231,6 +2231,34 @@ bool llama_hint_device_rdna4(ggml_backend_dev_t dev) {
+     return strtol(p + 3, nullptr, 16) >= 0x1200;   // gfx1200/gfx1201 = RDNA4
+ }
+ 
++// GGML_CUDA_Q4K_STRIPS=1: repack the Q4_K matrices that only MUL_MAT reads (q4k-strips.cuh)
++static void llama_model_q4k_strips(const std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> & ctxs_bufs) {
++    const char * e = getenv("GGML_CUDA_Q4K_STRIPS");
++    if (e == nullptr || atoi(e) == 0) {
++        return;
++    }
++    static const std::regex names("blk\\.\\d+\\.(ffn_(gate|up|down)|attn_(q|k|v|gate|output))\\.weight|output\\.weight|fc\\.weight");
++    int n = 0, n_large = 0, n_q4k = 0;
++    for (const auto & [ctx, bufs] : ctxs_bufs) {
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr; t = ggml_get_next_tensor(ctx.get(), t)) {
++            if (t->type != GGML_TYPE_Q4_K || t->buffer == nullptr || ggml_backend_buffer_is_host(t->buffer)) {
++                continue;
++            }
++            n_q4k++;
++            ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
++            if (dev == nullptr || !std::regex_match(t->name, names)) {
++                continue;
++            }
++            auto * convert = (bool (*)(ggml_tensor *)) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_q4k_strips_convert");
++            n_large += t->ne[0] >= 4096 && ggml_nelements(t) >= 16*1000*1000;
++            n += convert != nullptr && convert(t);
++        }
++    }
++    // warning level: the server shows no lower one of the library by default, and a file without uniform scales is only slower
++    LLAMA_LOG_WARN("%s: %d of %d large Q4_K tensors repacked (%d Q4_K tensors in all)%s\n", __func__, n, n_large, n_q4k,
++        n < n_large ? ": the others keep the normal layout and are slower (scales not uniform, or GPU / shape not supported)" : "");
++}
++
+ static void llama_model_hint_bf16_dense(
+         const std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> & ctxs_bufs) {
+     if (!llama_hint_env_flag("GGML_CUDA_MMB") ||
+@@ -2812,6 +2840,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+     check_host_expert_split_shares();
+ 
+     llama_model_hint_bf16_dense(pimpl->ctxs_bufs);
++    llama_model_q4k_strips(pimpl->ctxs_bufs);
+ 
+     return true;
+ }
+-- 
+2.53.0
+
