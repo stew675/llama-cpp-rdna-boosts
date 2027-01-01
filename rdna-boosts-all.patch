@@ -247166,7 +247166,7 @@ index b2692d6a7..87d2b6ee7 100644
  
          layer.wqkv_gate = create_tensor(tn(LLM_TENSOR_ATTN_GATE, "weight", i), {n_embd, n_head_l}, TENSOR_NOT_REQUIRED);
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 717338418..84d87cd2f 100644
+index 717338418..af9406c11 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
 @@ -180,6 +180,37 @@ set(LLAMA_CONTEXT_TEST_SRC
@@ -247271,7 +247271,7 @@ index 717338418..84d87cd2f 100644
  llama_build(test-fusion.cpp)
  
  llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp  LABEL behavior)
-@@ -315,6 +380,7 @@ llama_test_cmd(python3
+@@ -315,9 +380,11 @@ llama_test_cmd(python3
  llama_build_and_test(test-json-schema.cpp  LABEL behavior)
  llama_build_and_test(test-chat-auto-parser.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
  llama_build_and_test(test-chat-template.cpp  LABEL behavior)
@@ -247279,7 +247279,11 @@ index 717338418..84d87cd2f 100644
  # debug tool for chat template differential analysis (not registered as a test, run it manually)
  llama_build(test-chat-analysis.cpp)
  llama_build_and_test(test-log.cpp  LABEL behavior)
-@@ -356,6 +422,9 @@ llama_build_and_test(test-thread-safety.cpp  LABEL "main backend"  ARGS -m "${MO
++llama_build_and_test(test-server-utf8-token-obs.cpp LABEL "main behavior")
+ llama_build_and_test(
+     test-peg-parser.cpp
+     peg-parser/simple-tokenize.cpp
+@@ -356,6 +423,9 @@ llama_build_and_test(test-thread-safety.cpp  LABEL "main backend"  ARGS -m "${MO
  set_tests_properties(test-thread-safety PROPERTIES FIXTURES_REQUIRED test-download-model)
  
  llama_build_and_test(test-arg-parser.cpp  LABEL behavior)
@@ -247289,7 +247293,7 @@ index 717338418..84d87cd2f 100644
  llama_build_and_test(test-quantize-target.cpp  LABEL quantize  LINK llama)
  llama_build_and_test(test-model-resolution.cpp  LABEL behavior)
  # the test serves its repos from an httplib server, and the library links it privately
-@@ -459,6 +528,9 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
+@@ -459,6 +529,9 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
      llama_build_and_test(test-gguf.cpp  LABEL behavior  LINK ggml)
      llama_build_and_test(test-alloc.cpp  LABEL "behavior backend"  LINK ggml)
      llama_build_and_test(test-backend-tensor.cpp LINK ggml)
@@ -268714,6 +268718,710 @@ index 3f6f17584..0285b10d0 100644
      }
  
      {
+diff --git a/tests/test-server-utf8-token-obs.cpp b/tests/test-server-utf8-token-obs.cpp
+new file mode 100644
+index 000000000..e6b254ff9
+--- /dev/null
++++ b/tests/test-server-utf8-token-obs.cpp
+@@ -0,0 +1,698 @@
++// Model-free Release-active unit test for llama-server UTF-8 multi-byte token observation,
++// partial-stop interaction, multi-byte stop-word non-leakage, termination tail flushing,
++// and O(N) streaming observation cursor (tools/server/server-context.cpp + server-task.cpp).
++//
++// Zero GPU/HTTP runtime required. Uses Release-active CHECK() (never plain assert())
++// and provides negative falsification modes that must exit non-zero (RC=1) under -DNDEBUG:
++//   --legacy                  : pre-fix baseline observation drops & stop misalignment
++//   --legacy-split-utf8       : emits raw invalid UTF-8 bytes during partial-stop flush
++//   --legacy-early-emit       : emits incomplete UTF-8 token before stop-word resolves
++//   --legacy-drop-tail             : omits pending flush when hitting n_predict / EOG / ctx limit
++//   --legacy-on2                   : uses O(N^2) byte summation scan instead of prefix sums
++//   --legacy-flush-split-utf8      : flush_incomplete bypasses validate_utf8 on non-tail tokens
++//   --legacy-incomplete-mask-stop  : incomplete UTF-8 tail gates full stop-word search on valid prefix
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <string>
++#include <vector>
++
++namespace {
++
++int g_checks = 0;
++int g_fails  = 0;
++
++#define CHECK_U8(cond, msg)                                                             \
++    do {                                                                                \
++        ++g_checks;                                                                     \
++        if (!(cond)) {                                                                  \
++            std::fprintf(stderr, "FAIL line %d: %s (%s)\n", __LINE__, #cond, (msg));    \
++            ++g_fails;                                                                  \
++        }                                                                               \
++    } while (0)
++
++struct tok_obs {
++    int32_t     tok = -1;
++    std::string raw_bytes;
++    int32_t     top5_ids[5]{};
++    bool        is_eog = false;
++};
++
++// Minimal valid-UTF-8 prefix length scanner (matches llama.cpp validate_utf8 behavior).
++static size_t scan_valid_utf8_len(const std::string & s) {
++    size_t i = 0;
++    const size_t n = s.size();
++    while (i < n) {
++        const uint8_t c = (uint8_t) s[i];
++        size_t need = 0;
++        if (c < 0x80u) {
++            need = 1;
++        } else if ((c & 0xE0u) == 0xC0u) {
++            need = 2;
++        } else if ((c & 0xF0u) == 0xE0u) {
++            need = 3;
++        } else if ((c & 0xF8u) == 0xF0u) {
++            need = 4;
++        } else {
++            return i;
++        }
++        if (i + need > n) {
++            return i;
++        }
++        for (size_t k = 1; k < need; ++k) {
++            if (((uint8_t) s[i + k] & 0xC0u) != 0x80u) {
++                return i;
++            }
++        }
++        i += need;
++    }
++    return n;
++}
++
++// Simulates common_json::dump_safe() error_handler_t::replace behavior on a single SSE chunk.
++static std::string json_dump_safe_utf8(const std::string & s) {
++    std::string out;
++    out.reserve(s.size());
++    size_t i = 0;
++    const size_t n = s.size();
++    while (i < n) {
++        const size_t vlen = scan_valid_utf8_len(s.substr(i));
++        if (vlen > 0) {
++            out.append(s, i, vlen);
++            i += vlen;
++        } else {
++            out.append("\xEF\xBF\xBD", 3); // U+FFFD replacement character
++            ++i;
++        }
++    }
++    return out;
++}
++
++// Matches llama.cpp string_find_partial_stop(text, stop).
++static size_t find_partial_stop(const std::string & text, const std::string & stop) {
++    if (stop.empty() || text.empty()) {
++        return std::string::npos;
++    }
++    const size_t max_len = std::min(text.size(), stop.size() - 1);
++    for (size_t len = max_len; len > 0; --len) {
++        if (text.compare(text.size() - len, len, stop, 0, len) == 0) {
++            return text.size() - len;
++        }
++    }
++    return std::string::npos;
++}
++
++enum sim_stop_type {
++    SIM_STOP_NONE = 0,
++    SIM_STOP_WORD = 1,
++    SIM_STOP_EOS  = 2,
++    SIM_STOP_LIMIT_TOKEN = 3,
++    SIM_STOP_LIMIT_CTX   = 4,
++};
++
++struct sim_flags {
++    bool legacy                      = false;
++    bool legacy_split_utf8           = false;
++    bool legacy_early_emit           = false;
++    bool legacy_drop_tail            = false;
++    bool legacy_on2                  = false;
++    bool legacy_flush_split_utf8     = false;
++    bool legacy_incomplete_mask_stop = false;
++};
++
++struct obs_result {
++    std::string              content;
++    std::string              json_content; // concatenation after per-chunk dump_safe
++    std::vector<std::string> chunk_deltas;
++    std::vector<int32_t>     tokens;
++    std::vector<tok_obs>     probs;
++    sim_stop_type            stop_type               = SIM_STOP_NONE;
++    size_t                   stop_keep_bytes         = std::string::npos;
++    size_t                   stop_kept_tokens        = 0;
++    size_t                   empty_delta_prob_chunks = 0;
++    uint64_t                 scan_steps              = 0;
++    bool                     any_invalid_utf8_chunk  = false;
++};
++
++// Simulates tools/server/server-context.cpp process_token + send_stream_observations +
++// send_final_response for both stream=false and stream=true.
++static obs_result simulate_server_obs(
++        const std::vector<tok_obs> & sampled,
++        const std::string &          stop_word,
++        size_t                       legacy_stop_word_toks_len,
++        bool                         stream,
++        const sim_flags &            flags,
++        size_t                       n_predict = 0,
++        size_t                       ctx_limit_at = 0) {
++    obs_result out;
++    std::string          generated_text;
++    std::vector<tok_obs> gen_probs;
++    std::vector<size_t>  end_bytes;
++    size_t               n_sent_text      = 0;
++    size_t               n_sent_token_obs = 0;
++    size_t               n_gen            = 0;
++    sim_stop_type        stop_type        = SIM_STOP_NONE;
++    bool                 has_next_token   = true;
++
++    auto generated_tokens_within = [&](size_t max_bytes) -> size_t {
++        return (size_t) (std::upper_bound(end_bytes.begin(), end_bytes.end(), max_bytes) - end_bytes.begin());
++    };
++
++    auto generated_token_bytes = [&](size_t token_count) -> size_t {
++        if (flags.legacy_on2) {
++            size_t bytes = 0;
++            const size_t n = std::min(token_count, gen_probs.size());
++            for (size_t i = 0; i < n; ++i) {
++                bytes += gen_probs[i].raw_bytes.size();
++                ++out.scan_steps;
++            }
++            return bytes;
++        }
++        ++out.scan_steps;
++        if (token_count == 0 || end_bytes.empty()) {
++            return 0;
++        }
++        const size_t idx = std::min(token_count, end_bytes.size()) - 1;
++        return end_bytes[idx];
++    };
++
++    auto emit_chunk = [&](const std::string & delta, const tok_obs * tkn) {
++        if (scan_valid_utf8_len(delta) < delta.size()) {
++            out.any_invalid_utf8_chunk = true;
++        }
++        out.chunk_deltas.push_back(delta);
++        out.content      += delta;
++        out.json_content += json_dump_safe_utf8(delta);
++        if (tkn != nullptr) {
++            if (delta.empty()) {
++                ++out.empty_delta_prob_chunks;
++            }
++            out.tokens.push_back(tkn->tok);
++            out.probs.push_back(*tkn);
++        }
++    };
++
++    auto send_stream_observations = [&](size_t n_tokens, size_t send_bytes, bool flush_incomplete) {
++        const size_t n_obs = std::min(n_tokens, gen_probs.size());
++        const size_t safe_send_bytes = std::min(send_bytes, generated_text.size());
++        for (size_t i = n_sent_token_obs; i < n_obs; ++i) {
++            const size_t token_end = generated_token_bytes(i + 1);
++            const size_t target    = std::min(token_end, safe_send_bytes);
++            std::string delta;
++            if (target > n_sent_text) {
++                const size_t avail      = target - n_sent_text;
++                const bool   flush_tail = flush_incomplete &&
++                    (flags.legacy_flush_split_utf8 || (i + 1 == n_obs && target == safe_send_bytes));
++                const size_t emit_len   = (flush_tail || flags.legacy_split_utf8)
++                    ? avail
++                    : scan_valid_utf8_len(generated_text.substr(n_sent_text, avail));
++                if (emit_len > 0) {
++                    delta = generated_text.substr(n_sent_text, emit_len);
++                    n_sent_text += emit_len;
++                }
++            }
++            emit_chunk(delta, &gen_probs[i]);
++        }
++        n_sent_token_obs = std::max(n_sent_token_obs, n_obs);
++        if (safe_send_bytes > n_sent_text) {
++            const size_t avail = safe_send_bytes - n_sent_text;
++            const size_t emit_len = (flush_incomplete || flags.legacy_split_utf8)
++                ? avail
++                : scan_valid_utf8_len(generated_text.substr(n_sent_text, avail));
++            if (emit_len > 0) {
++                std::string delta = generated_text.substr(n_sent_text, emit_len);
++                n_sent_text += emit_len;
++                emit_chunk(delta, nullptr);
++            }
++        }
++    };
++
++    for (const tok_obs & tok : sampled) {
++        ++n_gen;
++        generated_text += tok.raw_bytes;
++        const size_t valid_len = scan_valid_utf8_len(generated_text);
++        const bool incomplete  = valid_len < generated_text.size();
++
++        if (flags.legacy) {
++            if (!incomplete) {
++                const size_t pos = std::min(n_sent_text, generated_text.size());
++                const size_t sp  = stop_word.empty() ? std::string::npos : generated_text.find(stop_word, pos);
++                bool clipped = false;
++                if (sp != std::string::npos) {
++                    generated_text.resize(sp);
++                    stop_type = SIM_STOP_WORD;
++                    clipped = true;
++                }
++                const size_t new_pos = std::min(n_sent_text, generated_text.size());
++                const std::string delta = generated_text.substr(new_pos);
++                n_sent_text += delta.size();
++                gen_probs.push_back(tok);
++                if (stream) {
++                    emit_chunk(delta, &tok);
++                }
++                if (clipped) {
++                    break;
++                }
++            }
++            continue;
++        }
++
++        // Fixed path (PR-5): always retain full raw token observation + cumulative end byte.
++        gen_probs.push_back(tok);
++        const size_t prev_end = end_bytes.empty() ? 0 : end_bytes.back();
++        end_bytes.push_back(prev_end + tok.raw_bytes.size());
++
++        bool stop_word_clipped = false;
++        const bool search_stop = flags.legacy_incomplete_mask_stop
++            ? !incomplete
++            : (!incomplete || valid_len > n_sent_text);
++        if (search_stop) {
++            const size_t pos = std::min(n_sent_text, valid_len);
++            const std::string str_valid = generated_text.substr(pos, valid_len - pos);
++            bool send_text = !incomplete;
++
++            if (!str_valid.empty()) {
++                const size_t sp = stop_word.empty() ? std::string::npos : str_valid.find(stop_word);
++                if (sp != std::string::npos) {
++                    const size_t keep_bytes = pos + sp;
++                    generated_text.resize(keep_bytes);
++                    out.stop_keep_bytes  = keep_bytes;
++                    out.stop_kept_tokens = generated_tokens_within(keep_bytes);
++                    stop_type            = SIM_STOP_WORD;
++                    has_next_token       = false;
++                    stop_word_clipped    = true;
++                } else if (!incomplete && has_next_token && !tok.is_eog && !stop_word.empty()) {
++                    send_text = (find_partial_stop(str_valid, stop_word) == std::string::npos);
++                }
++            }
++
++            if (stop_word_clipped) {
++                if (stream) {
++                    send_stream_observations(out.stop_kept_tokens, out.stop_keep_bytes, false);
++                } else {
++                    n_sent_text = generated_text.size();
++                }
++            } else if (send_text) {
++                if (stream) {
++                    send_stream_observations(gen_probs.size(), generated_text.size(), false);
++                } else {
++                    n_sent_text = generated_text.size();
++                }
++            }
++        }
++        if (incomplete && !stop_word_clipped && flags.legacy_early_emit && stream && n_sent_token_obs + 1 == gen_probs.size()) {
++            // Stage 1 defect: prematurely emitting truncated token before stop word confirms.
++            emit_chunk("", &tok);
++            n_sent_token_obs = gen_probs.size();
++        }
++
++        if (stop_type != SIM_STOP_WORD && ctx_limit_at > 0 && n_gen >= ctx_limit_at) {
++            stop_type      = SIM_STOP_LIMIT_CTX;
++            has_next_token = false;
++        }
++        if (n_gen > 0 && has_next_token && n_predict > 0 && n_gen >= n_predict) {
++            stop_type      = SIM_STOP_LIMIT_TOKEN;
++            has_next_token = false;
++        }
++        if (stop_type != SIM_STOP_WORD && tok.is_eog) {
++            stop_type      = SIM_STOP_EOS;
++            has_next_token = false;
++        }
++        if (!has_next_token) {
++            break;
++        }
++    }
++
++    // send_final_response()
++    if (stream && !flags.legacy && !flags.legacy_drop_tail && stop_type != SIM_STOP_WORD &&
++            (n_sent_token_obs < gen_probs.size() || n_sent_text < generated_text.size())) {
++        send_stream_observations(gen_probs.size(), generated_text.size(), /*flush_incomplete=*/true);
++    }
++
++    out.stop_type = stop_type;
++    if (!stream) {
++        out.content      = generated_text;
++        out.json_content = json_dump_safe_utf8(generated_text);
++        for (const tok_obs & t : gen_probs) {
++            out.tokens.push_back(t.tok);
++            out.probs.push_back(t);
++        }
++        if (flags.legacy && stop_type == SIM_STOP_WORD) {
++            const size_t pop = std::min(out.probs.size(), legacy_stop_word_toks_len);
++            out.probs.resize(out.probs.size() - pop);
++        } else if (!flags.legacy && stop_type == SIM_STOP_WORD) {
++            out.tokens.resize(std::min(out.tokens.size(), out.stop_kept_tokens));
++            out.probs.resize(std::min(out.probs.size(), out.stop_kept_tokens));
++        }
++    }
++    return out;
++}
++
++static tok_obs make_tok(int32_t id, const char * bytes, size_t len, bool is_eog = false) {
++    tok_obs t;
++    t.tok = id;
++    t.raw_bytes.assign(bytes, len);
++    t.is_eog = is_eog;
++    for (int i = 0; i < 5; ++i) {
++        t.top5_ids[i] = id + i;
++    }
++    return t;
++}
++
++static void verify_pair_aligned(const char * label, const obs_result & ns, const obs_result & st) {
++    CHECK_U8(ns.content == st.content, label);
++    CHECK_U8(ns.json_content == st.json_content, label);
++    CHECK_U8(ns.tokens == st.tokens, label);
++    CHECK_U8(ns.probs.size() == st.probs.size(), label);
++    CHECK_U8(ns.tokens.size() == ns.probs.size(), label);
++    const size_t n = std::min(ns.probs.size(), st.probs.size());
++    for (size_t i = 0; i < n; ++i) {
++        CHECK_U8(ns.probs[i].tok == st.probs[i].tok, "prob token id parity");
++        CHECK_U8(ns.probs[i].raw_bytes == st.probs[i].raw_bytes, "prob raw bytes parity");
++        CHECK_U8(std::memcmp(ns.probs[i].top5_ids, st.probs[i].top5_ids, sizeof(ns.probs[i].top5_ids)) == 0,
++                 "top5 parity");
++    }
++}
++
++} // namespace
++
++int main(int argc, char ** argv) {
++    sim_flags flags{};
++    for (int i = 1; i < argc; ++i) {
++        if (std::strcmp(argv[i], "--legacy") == 0) {
++            flags.legacy = true;
++        } else if (std::strcmp(argv[i], "--legacy-split-utf8") == 0) {
++            flags.legacy_split_utf8 = true;
++        } else if (std::strcmp(argv[i], "--legacy-early-emit") == 0) {
++            flags.legacy_early_emit = true;
++        } else if (std::strcmp(argv[i], "--legacy-drop-tail") == 0) {
++            flags.legacy_drop_tail = true;
++        } else if (std::strcmp(argv[i], "--legacy-on2") == 0) {
++            flags.legacy_on2 = true;
++        } else if (std::strcmp(argv[i], "--legacy-flush-split-utf8") == 0) {
++            flags.legacy_flush_split_utf8 = true;
++        } else if (std::strcmp(argv[i], "--legacy-incomplete-mask-stop") == 0) {
++            flags.legacy_incomplete_mask_stop = true;
++        }
++    }
++
++    // Case 1: Split multi-byte UTF-8 (Chinese 3-byte, emoji 4-byte, and #657 529/544 33267/118 pattern).
++    {
++        const uint8_t zh_a[] = { 0xE4u, 0xBDu };
++        const uint8_t zh_b[] = { 0xA0u };
++        const uint8_t em_a[] = { 0xF0u, 0x9Fu };
++        const uint8_t em_b[] = { 0x9Au, 0x80u };
++        const uint8_t s529[] = { 0x20u, 0xE2u, 0x9Fu };
++        const uint8_t s530[] = { 0xBAu };
++
++        std::vector<tok_obs> seq = {
++            make_tok(10, "ok ", 3),
++            make_tok(11, reinterpret_cast<const char *>(zh_a), sizeof(zh_a)),
++            make_tok(12, reinterpret_cast<const char *>(zh_b), sizeof(zh_b)),
++            make_tok(13, reinterpret_cast<const char *>(em_a), sizeof(em_a)),
++            make_tok(14, reinterpret_cast<const char *>(em_b), sizeof(em_b)),
++            make_tok(33267, reinterpret_cast<const char *>(s529), sizeof(s529)),
++            make_tok(118, reinterpret_cast<const char *>(s530), sizeof(s530)),
++        };
++
++        const obs_result ns = simulate_server_obs(seq, "", 0, false, flags);
++        const obs_result st = simulate_server_obs(seq, "", 0, true,  flags);
++        verify_pair_aligned("utf8_split_pair", ns, st);
++        CHECK_U8(!st.any_invalid_utf8_chunk, "case1: zero invalid UTF-8 bytes in SSE chunks");
++        CHECK_U8(ns.tokens.size() == seq.size(), "all 7 UTF-8 tokens retained in non-stream");
++        CHECK_U8(st.empty_delta_prob_chunks == 2u,
++                 "2 pure-incomplete UTF-8 lead chunks emit empty delta with logprobs (s529 emits valid prefix space)");
++        if (st.chunk_deltas.size() == seq.size()) {
++            CHECK_U8(st.chunk_deltas[5] == " ", "token 33267 emits only its valid UTF-8 space prefix");
++            CHECK_U8(st.chunk_deltas[6] == std::string("\xE2\x9F\xBA", 3),
++                     "token 118 emits the completed U+27FA code point");
++        }
++        if (ns.probs.size() == seq.size()) {
++            CHECK_U8(ns.probs[5].tok == 33267 && ns.probs[5].raw_bytes.size() == 3u,
++                     "token 33267 keeps its exact 3 bytes");
++            CHECK_U8(ns.probs[6].tok == 118 && ns.probs[6].raw_bytes.size() == 1u,
++                     "token 118 keeps its exact 1 byte");
++        }
++    }
++
++    // Case 2: Stop word landing strictly on a token boundary ("hello world" stop="world").
++    {
++        std::vector<tok_obs> seq = {
++            make_tok(1, "hello", 5),
++            make_tok(2, " ", 1),
++            make_tok(3, "world", 5),
++            make_tok(4, "!", 1),
++        };
++        const obs_result ns = simulate_server_obs(seq, "world", 1, false, flags);
++        const obs_result st = simulate_server_obs(seq, "world", 1, true,  flags);
++        verify_pair_aligned("stop_boundary_pair", ns, st);
++        CHECK_U8(ns.content == "hello ", "retained text ends at stop boundary");
++        CHECK_U8(ns.tokens.size() == 2u && ns.probs.size() == 2u, "only complete tokens before stop retained");
++    }
++
++    // Case 3: Stop word landing INSIDE a token.
++    {
++        std::vector<tok_obs> seq = {
++            make_tok(100, "O(n) ", 5),
++            make_tok(101, "time complexity", 15),
++            make_tok(102, " is fast", 8),
++        };
++        const obs_result ns = simulate_server_obs(seq, "complexity", 2, false, flags);
++        const obs_result st = simulate_server_obs(seq, "complexity", 2, true,  flags);
++        verify_pair_aligned("stop_interior_pair", ns, st);
++        CHECK_U8(ns.content == "O(n) time ", "retained prefix bytes match exact stop position");
++        CHECK_U8(ns.tokens.size() == 1u && ns.tokens[0] == 100, "crossing token not fabricated");
++        CHECK_U8(st.tokens.size() == 1u && st.probs.size() == 1u, "stream excludes crossing token");
++    }
++
++    // Case 4: Multi-token stop word preceded by incomplete UTF-8 char.
++    {
++        const uint8_t zh_a[] = { 0xE4u, 0xB8u };
++        const uint8_t zh_b[] = { 0xADu };
++        std::vector<tok_obs> seq = {
++            make_tok(20, reinterpret_cast<const char *>(zh_a), sizeof(zh_a)),
++            make_tok(21, reinterpret_cast<const char *>(zh_b), sizeof(zh_b)),
++            make_tok(22, " END!", 5),
++        };
++        const obs_result ns = simulate_server_obs(seq, "END", 1, false, flags);
++        const obs_result st = simulate_server_obs(seq, "END", 1, true,  flags);
++        verify_pair_aligned("utf8_plus_stop_pair", ns, st);
++        CHECK_U8(!st.any_invalid_utf8_chunk, "case4: zero invalid UTF-8 bytes in SSE chunks");
++        CHECK_U8(ns.content == std::string("\xE4\xB8\xAD ", 4), "complete UTF-8 char + prefix retained");
++        CHECK_U8(ns.tokens.size() == 2u && ns.tokens[0] == 20 && ns.tokens[1] == 21,
++                 "both UTF-8 tokens retained, crossing stop token excluded");
++    }
++
++    // Case 5 (Stage 2 P1): partial stop "STOP" adjacent to split UTF-8 [53], [E2 9F], [BA].
++    {
++        const uint8_t iff_a[] = { 0xE2u, 0x9Fu };
++        const uint8_t iff_b[] = { 0xBAu };
++        std::vector<tok_obs> seq = {
++            make_tok(50, "S", 1),
++            make_tok(51, reinterpret_cast<const char *>(iff_a), sizeof(iff_a)),
++            make_tok(52, reinterpret_cast<const char *>(iff_b), sizeof(iff_b)),
++        };
++        const obs_result ns = simulate_server_obs(seq, "STOP", 1, false, flags);
++        const obs_result st = simulate_server_obs(seq, "STOP", 1, true,  flags);
++        verify_pair_aligned("partial_stop_split_utf8", ns, st);
++        CHECK_U8(!st.any_invalid_utf8_chunk, "partial stop + split UTF-8 emits zero invalid UTF-8 chunks");
++        CHECK_U8(st.json_content == std::string("S\xE2\x9F\xBA", 4),
++                 "partial stop + split UTF-8 produces exact text with zero U+FFFD");
++        CHECK_U8(st.empty_delta_prob_chunks == 1u, "split lead token emits empty delta with token/prob");
++    }
++
++    // Case 6 (Stage 2 P2 #1): multi-byte stop word U+27FA at byte 0 and after visible prefix.
++    {
++        const uint8_t iff_a[] = { 0xE2u, 0x9Fu };
++        const uint8_t iff_b[] = { 0xBAu };
++        const std::string stop_iff("\xE2\x9F\xBA", 3);
++        std::vector<tok_obs> seq_b0 = {
++            make_tok(60, reinterpret_cast<const char *>(iff_a), sizeof(iff_a)),
++            make_tok(61, reinterpret_cast<const char *>(iff_b), sizeof(iff_b)),
++        };
++        const obs_result ns0 = simulate_server_obs(seq_b0, stop_iff, 1, false, flags);
++        const obs_result st0 = simulate_server_obs(seq_b0, stop_iff, 1, true,  flags);
++        verify_pair_aligned("mb_stop_byte0", ns0, st0);
++        CHECK_U8(ns0.tokens.empty() && st0.tokens.empty() && st0.probs.empty(),
++                 "multi-byte stop at byte 0 leaks zero tokens or probs");
++
++        std::vector<tok_obs> seq_pref = {
++            make_tok(62, "hi", 2),
++            make_tok(63, reinterpret_cast<const char *>(iff_a), sizeof(iff_a)),
++            make_tok(64, reinterpret_cast<const char *>(iff_b), sizeof(iff_b)),
++        };
++        const obs_result nsp = simulate_server_obs(seq_pref, stop_iff, 1, false, flags);
++        const obs_result stp = simulate_server_obs(seq_pref, stop_iff, 1, true,  flags);
++        verify_pair_aligned("mb_stop_with_prefix", nsp, stp);
++        CHECK_U8(nsp.content == "hi" && stp.tokens.size() == 1u && stp.tokens[0] == 62,
++                 "multi-byte stop with prefix retains only prefix token");
++    }
++
++    // Case 7 (Stage 2 P2 #2): partial stop held back at n_predict / EOG / ctx limit, plus
++    // STOP_TYPE_WORD preservation when EOG or ctx limit occurs on the exact same token.
++    {
++        std::vector<tok_obs> seq_s = { make_tok(70, "S", 1) };
++        const obs_result ns_bud = simulate_server_obs(seq_s, "STOP", 1, false, flags, /*n_predict=*/1);
++        const obs_result st_bud = simulate_server_obs(seq_s, "STOP", 1, true,  flags, /*n_predict=*/1);
++        verify_pair_aligned("partial_stop_budget_flush", ns_bud, st_bud);
++        CHECK_U8(st_bud.content == "S" && st_bud.tokens.size() == 1u, "partial stop flushed at n_predict");
++
++        std::vector<tok_obs> seq_eog = { make_tok(71, "S", 1, /*is_eog=*/true) };
++        const obs_result ns_eog = simulate_server_obs(seq_eog, "STOP", 1, false, flags);
++        const obs_result st_eog = simulate_server_obs(seq_eog, "STOP", 1, true,  flags);
++        verify_pair_aligned("partial_stop_eog_flush", ns_eog, st_eog);
++        CHECK_U8(st_eog.content == "S" && st_eog.tokens.size() == 1u, "partial stop flushed at EOG");
++
++        const obs_result ns_ctx = simulate_server_obs(seq_s, "STOP", 1, false, flags, 0, /*ctx_limit_at=*/1);
++        const obs_result st_ctx = simulate_server_obs(seq_s, "STOP", 1, true,  flags, 0, /*ctx_limit_at=*/1);
++        verify_pair_aligned("partial_stop_ctx_flush", ns_ctx, st_ctx);
++        CHECK_U8(st_ctx.content == "S" && st_ctx.tokens.size() == 1u, "partial stop flushed at ctx limit");
++
++        // Full stop word on same token as EOG / ctx limit must preserve STOP_TYPE_WORD.
++        std::vector<tok_obs> seq_word_eog = {
++            make_tok(72, "ok ", 3),
++            make_tok(73, "STOP", 4, /*is_eog=*/true),
++        };
++        const obs_result ns_we = simulate_server_obs(seq_word_eog, "STOP", 1, false, flags);
++        const obs_result st_we = simulate_server_obs(seq_word_eog, "STOP", 1, true,  flags);
++        verify_pair_aligned("stop_word_plus_eog", ns_we, st_we);
++        CHECK_U8(ns_we.stop_type == SIM_STOP_WORD && st_we.stop_type == SIM_STOP_WORD,
++                 "STOP_TYPE_WORD preserved against EOG overwrite");
++        CHECK_U8(ns_we.tokens.size() == 1u && st_we.tokens.size() == 1u, "crossing STOP+EOG excluded");
++
++        const obs_result ns_wc = simulate_server_obs(seq_word_eog, "STOP", 1, false, flags, 0, /*ctx_limit_at=*/2);
++        const obs_result st_wc = simulate_server_obs(seq_word_eog, "STOP", 1, true,  flags, 0, /*ctx_limit_at=*/2);
++        verify_pair_aligned("stop_word_plus_ctx", ns_wc, st_wc);
++        CHECK_U8(ns_wc.stop_type == SIM_STOP_WORD && st_wc.stop_type == SIM_STOP_WORD,
++                 "STOP_TYPE_WORD preserved against ctx limit overwrite");
++    }
++
++    // Case 8: Incomplete UTF-8 bytes at n_predict budget limit flush identically in stream vs non-stream.
++    {
++        const uint8_t iff_a[] = { 0xE2u, 0x9Fu };
++        std::vector<tok_obs> seq_inc = {
++            make_tok(80, "A", 1),
++            make_tok(81, reinterpret_cast<const char *>(iff_a), sizeof(iff_a)),
++        };
++        const obs_result ns_inc = simulate_server_obs(seq_inc, "", 0, false, flags, /*n_predict=*/2);
++        const obs_result st_inc = simulate_server_obs(seq_inc, "", 0, true,  flags, /*n_predict=*/2);
++        verify_pair_aligned("incomplete_utf8_budget_eof", ns_inc, st_inc);
++        CHECK_U8(st_inc.tokens.size() == 2u && st_inc.probs.size() == 2u,
++                 "incomplete trailing UTF-8 token flushed on budget EOF");
++    }
++
++    // Case 9 (Stage 2 P2 #3): 100,000-token stream linear step-count guard (O(N), not O(N^2)).
++    {
++        const size_t n_long = flags.legacy_on2 ? 1000u : 100000u;
++        std::vector<tok_obs> long_seq;
++        long_seq.reserve(n_long);
++        for (size_t i = 0; i < n_long; ++i) {
++            long_seq.push_back(make_tok((int32_t) (i & 0x7FFF), "a", 1));
++        }
++        const obs_result st_long = simulate_server_obs(long_seq, "", 0, true, flags);
++        CHECK_U8(st_long.tokens.size() == n_long, "long stream emits all tokens");
++        CHECK_U8(st_long.scan_steps <= 2ull * (uint64_t) n_long,
++                 "streaming observation cursor must be O(N) total scan steps");
++    }
++
++    // Case 10 (Stage 4 P1): flush_incomplete must not split already-complete UTF-8 code
++    // points across non-tail tokens (stop=["U+27FA X"], [E2 9F], [BA], [E2], n_predict=3).
++    {
++        const uint8_t t0[] = { 0xE2u, 0x9Fu };
++        const uint8_t t1[] = { 0xBAu };
++        const uint8_t t2[] = { 0xE2u };
++        const std::string stop_iff_x("\xE2\x9F\xBAX", 4);
++        std::vector<tok_obs> seq = {
++            make_tok(1001, reinterpret_cast<const char *>(t0), sizeof(t0)),
++            make_tok(1002, reinterpret_cast<const char *>(t1), sizeof(t1)),
++            make_tok(1003, reinterpret_cast<const char *>(t2), sizeof(t2)),
++        };
++        const obs_result ns = simulate_server_obs(seq, stop_iff_x, 1, false, flags, /*n_predict=*/3);
++        const obs_result st = simulate_server_obs(seq, stop_iff_x, 1, true,  flags, /*n_predict=*/3);
++        verify_pair_aligned("flush_incomplete_preserves_complete_utf8", ns, st);
++        CHECK_U8(st.stop_type == SIM_STOP_LIMIT_TOKEN && ns.stop_type == SIM_STOP_LIMIT_TOKEN,
++                 "case10: stops by token budget limit");
++        CHECK_U8(st.json_content == std::string("\xE2\x9F\xBA\xEF\xBF\xBD", 6),
++                 "case10: preserves completed U+27FA and replaces only trailing incomplete byte");
++        CHECK_U8(ns.json_content == std::string("\xE2\x9F\xBA\xEF\xBF\xBD", 6),
++                 "case10: non-stream matches U+27FA + U+FFFD");
++        CHECK_U8(st.tokens.size() == 3u && st.probs.size() == 3u,
++                 "case10: all 3 token observations retained");
++        if (st.chunk_deltas.size() == 3u) {
++            CHECK_U8(st.chunk_deltas[0].empty(), "case10: token 0 defers incomplete lead bytes");
++            CHECK_U8(st.chunk_deltas[1] == std::string("\xE2\x9F\xBA", 3),
++                     "case10: token 1 emits completed U+27FA intact");
++            CHECK_U8(st.chunk_deltas[2] == std::string("\xE2", 1),
++                     "case10: tail token flushes only remaining incomplete byte");
++        }
++    }
++
++    // Case 11 (Stage 4 P2): incomplete UTF-8 tail bytes must not mask a complete stop word
++    // in the preceding valid UTF-8 prefix.
++    {
++        // 11a: s529 shape [20 E2 9F] with stop=[" "], n_predict=1.
++        const uint8_t s529[] = { 0x20u, 0xE2u, 0x9Fu };
++        std::vector<tok_obs> seq_sp = {
++            make_tok(33267, reinterpret_cast<const char *>(s529), sizeof(s529)),
++        };
++        const obs_result ns_sp = simulate_server_obs(seq_sp, " ", 1, false, flags, /*n_predict=*/1);
++        const obs_result st_sp = simulate_server_obs(seq_sp, " ", 1, true,  flags, /*n_predict=*/1);
++        verify_pair_aligned("incomplete_tail_masks_space_stop", ns_sp, st_sp);
++        CHECK_U8(ns_sp.stop_type == SIM_STOP_WORD && st_sp.stop_type == SIM_STOP_WORD,
++                 "case11a: space stop detected despite incomplete tail");
++        CHECK_U8(ns_sp.content.empty() && st_sp.content.empty(),
++                 "case11a: zero text leaked before space stop");
++        CHECK_U8(ns_sp.tokens.empty() && st_sp.tokens.empty() &&
++                 ns_sp.probs.empty() && st_sp.probs.empty(),
++                 "case11a: zero tokens or probs leaked on masked space stop");
++
++        // 11b: cross-token multi-byte stop [E2 9F] + [BA E2] with stop=["U+27FA"], n_predict=2.
++        const uint8_t mb_a[] = { 0xE2u, 0x9Fu };
++        const uint8_t mb_b[] = { 0xBAu, 0xE2u };
++        const std::string stop_iff("\xE2\x9F\xBA", 3);
++        std::vector<tok_obs> seq_mb = {
++            make_tok(1101, reinterpret_cast<const char *>(mb_a), sizeof(mb_a)),
++            make_tok(1102, reinterpret_cast<const char *>(mb_b), sizeof(mb_b)),
++        };
++        const obs_result ns_mb = simulate_server_obs(seq_mb, stop_iff, 1, false, flags, /*n_predict=*/2);
++        const obs_result st_mb = simulate_server_obs(seq_mb, stop_iff, 1, true,  flags, /*n_predict=*/2);
++        verify_pair_aligned("incomplete_tail_masks_mb_stop", ns_mb, st_mb);
++        CHECK_U8(ns_mb.stop_type == SIM_STOP_WORD && st_mb.stop_type == SIM_STOP_WORD,
++                 "case11b: multi-byte stop detected despite incomplete tail");
++        CHECK_U8(ns_mb.content.empty() && st_mb.content.empty(),
++                 "case11b: zero text leaked before multi-byte stop");
++        CHECK_U8(ns_mb.tokens.empty() && st_mb.tokens.empty() &&
++                 ns_mb.probs.empty() && st_mb.probs.empty(),
++                 "case11b: zero tokens or probs leaked on masked multi-byte stop");
++
++        // 11c: visible prefix followed by [20 E2 9F] with stop=[" "], n_predict=2.
++        std::vector<tok_obs> seq_pref = {
++            make_tok(1103, "ok", 2),
++            make_tok(33267, reinterpret_cast<const char *>(s529), sizeof(s529)),
++        };
++        const obs_result ns_pf = simulate_server_obs(seq_pref, " ", 1, false, flags, /*n_predict=*/2);
++        const obs_result st_pf = simulate_server_obs(seq_pref, " ", 1, true,  flags, /*n_predict=*/2);
++        verify_pair_aligned("incomplete_tail_masks_stop_with_prefix", ns_pf, st_pf);
++        CHECK_U8(ns_pf.stop_type == SIM_STOP_WORD && st_pf.stop_type == SIM_STOP_WORD,
++                 "case11c: space stop with prefix preserved as STOP_TYPE_WORD");
++        CHECK_U8(ns_pf.content == "ok" && st_pf.content == "ok",
++                 "case11c: only visible prefix retained");
++        CHECK_U8(ns_pf.tokens.size() == 1u && ns_pf.tokens[0] == 1103 &&
++                 st_pf.tokens.size() == 1u && st_pf.probs.size() == 1u,
++                 "case11c: only prefix token/prob retained");
++    }
++
++    std::printf("SERVER_UTF8_TOKEN_OBS checks=%d fails=%d legacy=%d split=%d early=%d drop=%d on2=%d flush_split=%d mask_stop=%d\n",
++                g_checks, g_fails,
++                flags.legacy ? 1 : 0,
++                flags.legacy_split_utf8 ? 1 : 0,
++                flags.legacy_early_emit ? 1 : 0,
++                flags.legacy_drop_tail ? 1 : 0,
++                flags.legacy_on2 ? 1 : 0,
++                flags.legacy_flush_split_utf8 ? 1 : 0,
++                flags.legacy_incomplete_mask_stop ? 1 : 0);
++    return g_fails == 0 ? 0 : 1;
++}
 diff --git a/tests/test-spec-type-exclusion.cpp b/tests/test-spec-type-exclusion.cpp
 new file mode 100644
 index 000000000..b3d859fea
@@ -270617,7 +271325,7 @@ index db012dc0e..02cb755c2 100644
  json oaicompat_completion_params_parse(const json & body);
  
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 02467d7f6..968fda9dc 100644
+index 02467d7f6..202ce0354 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -377,6 +377,14 @@ struct server_slot {
@@ -270635,7 +271343,22 @@ index 02467d7f6..968fda9dc 100644
      bool spec_is_replay = false;
      std::mt19937 spec_synth_rng;
  
-@@ -517,6 +525,11 @@ struct server_slot {
+@@ -404,6 +412,14 @@ struct server_slot {
+     size_t n_sent_text = 0; // number of sent text character (i.e. handle partial UTF-8 on streaming)
+ 
+     std::vector<completion_token_output> generated_token_probs;
++    std::vector<size_t>                  generated_token_end_bytes;
++
++    // Streaming observation cursor and the byte boundary retained after a
++    // stop word was matched.  A token crossing the boundary is not emitted as
++    // a fabricated partial token/probability observation.
++    size_t n_sent_token_obs = 0;
++    size_t stop_keep_bytes  = std::string::npos;
++    size_t stop_kept_tokens = 0;
+ 
+     bool has_next_token = true;
+     bool has_new_line   = false;
+@@ -517,6 +533,11 @@ struct server_slot {
      // not in server_slot_stats to avoid copying to every task result
      std::vector<uint64_t> n_accepted_per_pos;
  
@@ -270647,7 +271370,7 @@ index 02467d7f6..968fda9dc 100644
      std::function<void(int /* id_slot */)>   callback_on_release;
      std::function<void(const server_slot &)> callback_on_reset; // called before reset()
  
-@@ -529,6 +542,8 @@ struct server_slot {
+@@ -529,6 +550,8 @@ struct server_slot {
  
          spec_is_replay = false;
  
@@ -270656,7 +271379,27 @@ index 02467d7f6..968fda9dc 100644
          last_nl_pos    = 0;
          generated      = {};
          has_new_line   = false;
-@@ -939,6 +954,25 @@ struct server_slot {
+@@ -549,6 +572,10 @@ struct server_slot {
+         }
+         generated_tokens.clear();
+         generated_token_probs.clear();
++        generated_token_end_bytes.clear();
++        n_sent_token_obs = 0;
++        stop_keep_bytes  = std::string::npos;
++        stop_kept_tokens = 0;
+         json_schema = json();
+ 
+         preempt_tokens.clear();
+@@ -706,6 +733,8 @@ struct server_slot {
+         }
+ 
+         generated_token_probs.push_back(token);
++        const size_t prev_end = generated_token_end_bytes.empty() ? 0 : generated_token_end_bytes.back();
++        generated_token_end_bytes.push_back(prev_end + token.text_to_send.size());
+     }
+ 
+     int get_n_draft_max() const {
+@@ -939,6 +968,25 @@ struct server_slot {
          }
  
          common_speculative_print_stats(spec);
@@ -270682,7 +271425,7 @@ index 02467d7f6..968fda9dc 100644
      }
  
      json to_json(bool only_metrics = false) const {
-@@ -1165,6 +1199,10 @@ public:
+@@ -1165,6 +1213,10 @@ public:
          return metrics;
      }
  
@@ -270693,7 +271436,7 @@ index 02467d7f6..968fda9dc 100644
      void reset_metrics_bucket() {
          metrics.reset_bucket();
      }
-@@ -1201,6 +1239,10 @@ private:
+@@ -1201,6 +1253,10 @@ private:
  
      bool add_bos_token = true;
  
@@ -270704,7 +271447,7 @@ index 02467d7f6..968fda9dc 100644
      int32_t n_ctx; // total context for all clients / slots
  
      // set to llama_model_n_swa(model)
-@@ -1219,11 +1261,308 @@ private:
+@@ -1219,11 +1275,308 @@ private:
  
      int n_empty_consecutive = 0;
  
@@ -271013,7 +271756,7 @@ index 02467d7f6..968fda9dc 100644
      server_metrics metrics;
  
      // queued prompt stats - llama_decode() is async, so the timing is only valid after a sync
-@@ -1261,6 +1600,9 @@ private:
+@@ -1261,6 +1614,9 @@ private:
  
      void destroy() {
          flush_prompt_cache();
@@ -271023,7 +271766,7 @@ index 02467d7f6..968fda9dc 100644
  
          spec.reset();
          spec_init.reset();
-@@ -1329,6 +1671,32 @@ private:
+@@ -1329,6 +1685,32 @@ private:
  
      // load the model and initialize llama_context
      // this may also be called to resume from sleeping state
@@ -271056,7 +271799,7 @@ index 02467d7f6..968fda9dc 100644
      bool load_model(common_params & params) {
          load_progress_data load_progress_text  (this, "text_model");
          load_progress_data load_progress_mmproj(this, "mmproj_model");
-@@ -1341,11 +1709,11 @@ private:
+@@ -1341,11 +1723,11 @@ private:
          params_base.n_outputs_max = output_limits.total;
          params_base.n_outputs_max_per_seq = output_limits.per_seq;
  
@@ -271072,7 +271815,7 @@ index 02467d7f6..968fda9dc 100644
          const bool has_spec = has_draft || spec_mtp;
  
          if (callback_state) {
-@@ -1374,6 +1742,7 @@ private:
+@@ -1374,6 +1756,7 @@ private:
          if (has_mmproj) {
              mparams.use_gpu          = params_base.mmproj_use_gpu;
              mparams.device           = params_base.mmproj_device;
@@ -271080,7 +271823,7 @@ index 02467d7f6..968fda9dc 100644
              mparams.print_timings    = false;
              mparams.n_threads        = params_base.cpuparams.n_threads;
              mparams.flash_attn_type  = params_base.flash_attn_type;
-@@ -1381,6 +1750,7 @@ private:
+@@ -1381,6 +1764,7 @@ private:
              mparams.image_min_tokens = params_base.image_min_tokens;
              mparams.image_max_tokens = params_base.image_max_tokens;
              mparams.batch_max_tokens = params_base.mtmd_batch_max_tokens;
@@ -271088,7 +271831,7 @@ index 02467d7f6..968fda9dc 100644
              mparams.media_marker     = media_marker.c_str();
              // progress callback
              mparams.progress_callback           = load_progress_callback;
-@@ -1441,7 +1811,7 @@ private:
+@@ -1441,7 +1825,7 @@ private:
              params_base.load_progress_callback_user_data = &load_progress_text;
          }
  
@@ -271097,7 +271840,7 @@ index 02467d7f6..968fda9dc 100644
  
          model_tgt = llama_init->model();
          ctx_tgt   = llama_init->context();
-@@ -1489,7 +1859,7 @@ private:
+@@ -1489,7 +1873,7 @@ private:
                  params_dft.load_progress_callback           = load_progress_callback;
                  params_dft.load_progress_callback_user_data = &load_progress_spec;
  
@@ -271106,7 +271849,7 @@ index 02467d7f6..968fda9dc 100644
                  model_dft = spec_init->model();
                  ctx_dft   = spec_init->context();
  
-@@ -1581,7 +1951,8 @@ private:
+@@ -1581,7 +1965,8 @@ private:
          n_swa = params_base.swa_full ? 0 : llama_model_n_swa(model_tgt);
  
          // the min position of a hybrid memory is the position of its recurrent state, not the start of the SWA window
@@ -271116,7 +271859,7 @@ index 02467d7f6..968fda9dc 100644
  
          // Necessary similarity of prompt for slot selection
          slot_sched.slot_prompt_similarity = params_base.slot_prompt_similarity;
-@@ -1630,6 +2001,35 @@ private:
+@@ -1630,6 +2015,35 @@ private:
          SRV_INF("initializing, n_slots = %d, n_ctx_slot = %d, kv_unified = '%s'\n",
                  params_base.n_parallel, n_ctx_slot(), params_base.kv_unified ? "true" : "false");
  
@@ -271152,7 +271895,7 @@ index 02467d7f6..968fda9dc 100644
          // initialize slots
          for (int i = 0; i < params_base.n_parallel; i++) {
              slots.emplace_back();
-@@ -1901,7 +2301,7 @@ private:
+@@ -1901,7 +2315,7 @@ private:
              bool enable_thinking = false;
  
              try {
@@ -271161,7 +271904,7 @@ index 02467d7f6..968fda9dc 100644
  
                  SRV_TRC("%s: chat template, example_format: '%s'\n", __func__,
                      common_chat_format_example(chat_templates.get(), params_base.use_jinja, params_base.default_template_kwargs).c_str());
-@@ -1912,8 +2312,13 @@ private:
+@@ -1912,8 +2326,13 @@ private:
                  const bool template_supports_thinking = params_base.use_jinja && common_chat_templates_support_enable_thinking(chat_templates.get());
                  enable_thinking = params_base.enable_reasoning != 0 && template_supports_thinking;
                  SRV_TRC("%s: chat template, thinking = %d\n", __func__, enable_thinking);
@@ -271176,7 +271919,7 @@ index 02467d7f6..968fda9dc 100644
                  SRV_ERR("%s: please consider disabling jinja via --no-jinja, or use a custom chat template via --chat-template\n", __func__);
                  SRV_ERR("%s: for example: --no-jinja --chat-template chatml\n", __func__);
                  return false;
-@@ -1944,10 +2349,23 @@ private:
+@@ -1944,10 +2363,23 @@ private:
                  /* media_path            */ params_base.media_path,
                  /* media_allow_private   */ params_base.media_allow_private_urls,
                  /* force_pure_content    */ params_base.force_pure_content_parser,
@@ -271200,7 +271943,7 @@ index 02467d7f6..968fda9dc 100644
              {
                  auto caps = common_chat_templates_get_caps(chat_params.tmpls.get());
                  auto it = params_base.default_template_kwargs.find("preserve_reasoning");
-@@ -2000,6 +2418,153 @@ private:
+@@ -2000,6 +2432,153 @@ private:
          return nullptr;
      }
  
@@ -271354,7 +272097,7 @@ index 02467d7f6..968fda9dc 100644
      std::vector<server_slot_info> get_slot_infos() const {
          std::vector<server_slot_info> res;
          for (const server_slot & slot : slots) {
-@@ -2018,6 +2583,48 @@ private:
+@@ -2018,6 +2597,48 @@ private:
          return res;
      }
  
@@ -271403,7 +272146,7 @@ index 02467d7f6..968fda9dc 100644
      // the tasks that can give or take the start of a prompt
      static bool can_share_task(const server_task & task) {
          return (task.type == SERVER_TASK_TYPE_COMPLETION || task.type == SERVER_TASK_TYPE_INFILL)
-@@ -2136,11 +2743,24 @@ private:
+@@ -2136,11 +2757,24 @@ private:
  
          const int64_t t_start = ggml_time_us();
  
@@ -271430,7 +272173,7 @@ index 02467d7f6..968fda9dc 100644
              slot.prompt_clear();
  
              // with a unified KV cache, the restore can fail because idle slots still hold the cells it needs
-@@ -2150,7 +2770,7 @@ private:
+@@ -2150,7 +2784,7 @@ private:
  
                  SLT_INF(slot, "%s", "retrying prompt restore after clearing idle slots\n");
  
@@ -271439,7 +272182,7 @@ index 02467d7f6..968fda9dc 100644
                      slot.prompt_clear();
                  }
              }
-@@ -2159,6 +2779,323 @@ private:
+@@ -2159,6 +2793,323 @@ private:
          prompt_cache->update();
  
          SRV_TRC("prompt cache update took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
@@ -271763,7 +272506,7 @@ index 02467d7f6..968fda9dc 100644
      }
  
      // return true if at least one slot has been cleared
-@@ -2166,13 +3103,33 @@ private:
+@@ -2166,13 +3117,33 @@ private:
      //       - smarter decision which slot to clear (LRU or longest prompt?)
      //       - move slot to level 2 cache instead of removing?
      //       - instead of purging, try to store and resume later?
@@ -271798,7 +272541,284 @@ index 02467d7f6..968fda9dc 100644
          for (auto & slot : slots) {
              if (slot.is_processing()) {
                  continue;
-@@ -2751,7 +3708,15 @@ private:
+@@ -2411,6 +3382,55 @@ private:
+         return true;
+     }
+ 
++    size_t generated_tokens_within(const server_slot & slot, size_t max_bytes) const {
++        const auto & ends = slot.generated_token_end_bytes;
++        return (size_t) (std::upper_bound(ends.begin(), ends.end(), max_bytes) - ends.begin());
++    }
++
++    size_t generated_token_bytes(const server_slot & slot, size_t token_count) const {
++        if (token_count == 0 || slot.generated_token_end_bytes.empty()) {
++            return 0;
++        }
++        const size_t idx = std::min(token_count, slot.generated_token_end_bytes.size()) - 1;
++        return slot.generated_token_end_bytes[idx];
++    }
++
++    void send_stream_observations(server_slot & slot, size_t n_tokens, size_t send_bytes, bool flush_incomplete = false) {
++        const size_t n_obs = std::min(n_tokens, slot.generated_token_probs.size());
++        const size_t safe_send_bytes = std::min(send_bytes, slot.generated.text.size());
++        for (size_t i = slot.n_sent_token_obs; i < n_obs; ++i) {
++            const size_t token_end = generated_token_bytes(slot, i + 1);
++            const size_t target    = std::min(token_end, safe_send_bytes);
++            std::string delta;
++            if (target > slot.n_sent_text) {
++                const size_t avail      = target - slot.n_sent_text;
++                const bool   flush_tail = flush_incomplete && i + 1 == n_obs && target == safe_send_bytes;
++                const size_t emit_len   = flush_tail
++                    ? avail
++                    : validate_utf8(slot.generated.text.substr(slot.n_sent_text, avail));
++                if (emit_len > 0) {
++                    delta = slot.generated.text.substr(slot.n_sent_text, emit_len);
++                    slot.n_sent_text += emit_len;
++                }
++            }
++            send_partial_response(slot, slot.generated_token_probs[i], false, false, &delta);
++        }
++        slot.n_sent_token_obs = std::max(slot.n_sent_token_obs, n_obs);
++        if (safe_send_bytes > slot.n_sent_text) {
++            const size_t avail    = safe_send_bytes - slot.n_sent_text;
++            const size_t emit_len = flush_incomplete
++                ? avail
++                : validate_utf8(slot.generated.text.substr(slot.n_sent_text, avail));
++            if (emit_len > 0) {
++                std::string delta = slot.generated.text.substr(slot.n_sent_text, emit_len);
++                slot.n_sent_text += emit_len;
++                completion_token_output empty_tkn;
++                empty_tkn.tok = LLAMA_TOKEN_NULL;
++                send_partial_response(slot, empty_tkn, false, false, &delta, false);
++            }
++        }
++    }
++
+     bool process_token(completion_token_output & result, server_slot & slot) {
+         // remember which tokens were sampled - used for repetition penalties during sampling
+         const std::string token_str = result.text_to_send;
+@@ -2422,47 +3442,69 @@ private:
+         }
+         slot.has_next_token = true;
+ 
++        // Keep the full raw per-token observation.  Stop-word handling below
++        // decides which complete tokens belong to the retained content.
++        slot.add_token(result);
++
+         // check if there is incomplete UTF-8 character at the end
+-        bool incomplete = validate_utf8(slot.generated.text) < slot.generated.text.size();
+-
+-        // search stop word and delete it
+-        if (!incomplete) {
+-            size_t pos = std::min(slot.n_sent_text, slot.generated.text.size());
+-
+-            const std::string str_test = slot.generated.text.substr(pos);
+-            bool send_text = true;
+-
+-            size_t stop_pos = slot.find_stopping_strings(str_test, token_str.size(), true);
+-            if (stop_pos != std::string::npos) {
+-                slot.generated.truncate(pos + stop_pos);
+-                pos = std::min(slot.n_sent_text, slot.generated.text.size());
+-            } else if (slot.has_next_token && !llama_vocab_is_eog(vocab, result.tok) ) {
+-                stop_pos = slot.find_stopping_strings(str_test, token_str.size(), false);
+-                send_text = stop_pos == std::string::npos;
+-            }
+-
+-            // check if there is any token to predict
+-            if (send_text) {
+-                // no send the stop word in the response
+-                result.text_to_send = slot.generated.text.substr(pos, std::string::npos);
+-                slot.n_sent_text += result.text_to_send.size();
+-                // add the token to slot queue and cache
+-            } else {
+-                result.text_to_send = "";
++        const size_t valid_len  = validate_utf8(slot.generated.text);
++        const bool   incomplete = valid_len < slot.generated.text.size();
++
++        std::string delta_text;
++        const size_t prev_sent_text = slot.n_sent_text;
++        bool stop_word_clipped = false;
++
++        // Search complete stop words within the valid UTF-8 prefix even when
++        // trailing bytes are incomplete, so an unfinished tail cannot mask a
++        // complete stop word earlier in the buffer (e.g. [20 E2 9F] with
++        // stop=[" "] or [E2 9F] + [BA E2] with stop=["U+27FA"]).
++        if (!incomplete || valid_len > slot.n_sent_text) {
++            size_t pos = std::min(slot.n_sent_text, valid_len);
++
++            const std::string str_valid = slot.generated.text.substr(pos, valid_len - pos);
++            bool send_text = !incomplete;
++
++            if (!str_valid.empty()) {
++                size_t stop_pos = slot.find_stopping_strings(str_valid, str_valid.size(), true);
++                if (stop_pos != std::string::npos) {
++                    const size_t keep_bytes = pos + stop_pos;
++                    slot.generated.truncate(keep_bytes);
++                    pos = std::min(slot.n_sent_text, slot.generated.text.size());
++
++                    slot.stop_keep_bytes  = keep_bytes;
++                    slot.stop_kept_tokens = generated_tokens_within(slot, keep_bytes);
++                    stop_word_clipped = true;
++                } else if (!incomplete && slot.has_next_token && !llama_vocab_is_eog(vocab, result.tok)) {
++                    stop_pos = slot.find_stopping_strings(str_valid, str_valid.size(), false);
++                    send_text = stop_pos == std::string::npos;
++                }
+             }
+ 
+-            slot.add_token(result);
+-            if (slot.task->params.stream) {
+-                send_partial_response(slot, result, false);
++            if (stop_word_clipped || send_text) {
++                if (slot.task->params.stream) {
++                    if (stop_word_clipped) {
++                        send_stream_observations(slot, slot.stop_kept_tokens, slot.stop_keep_bytes);
++                    } else {
++                        // no send the stop word in the response
++                        send_stream_observations(slot, slot.generated_token_probs.size(), slot.generated.text.size());
++                    }
++                } else {
++                    slot.n_sent_text += slot.generated.text.size() - pos;
++                }
++                delta_text = slot.generated.text.substr(prev_sent_text, slot.n_sent_text - prev_sent_text);
+             }
+         }
+ 
+-        if (incomplete) {
++        if (incomplete && !stop_word_clipped) {
+             slot.has_next_token = true;
++            // Defer emission until the UTF-8 code point completes so a
++            // multi-byte stop word cannot leak truncated tokens beforehand.
++            // If generation terminates while incomplete, send_final_response()
++            // flushes all pending observations with flush_incomplete = true.
+         }
+ 
+         // if context shifting is disabled, make sure that we don't run out of context
+-        if (!params_base.ctx_shift && slot.prompt.n_tokens() + 1 >= slot.n_ctx) {
++        if (slot.stop != STOP_TYPE_WORD && !params_base.ctx_shift && slot.prompt.n_tokens() + 1 >= slot.n_ctx) {
+             slot.truncated      = true;
+             slot.stop           = STOP_TYPE_LIMIT_CONTEXT;
+             slot.has_next_token = false;
+@@ -2481,7 +3523,7 @@ private:
+ 
+         const bool hit_token_or_context_limit = slot.stop == STOP_TYPE_LIMIT_TOKEN || slot.stop == STOP_TYPE_LIMIT_CONTEXT;
+ 
+-        if (slot.has_new_line) {
++        if (slot.has_new_line && slot.stop != STOP_TYPE_WORD) {
+             // require that each new line has a whitespace prefix (i.e. indentation) of at least slot.params.n_indent
+             if (slot.task->params.n_indent > 0) {
+                 // check the current indentation
+@@ -2520,7 +3562,7 @@ private:
+         }
+ 
+         // check if there is a new line in the generated text
+-        if (result.text_to_send.find('\n') != std::string::npos) {
++        if (delta_text.find('\n') != std::string::npos) {
+             slot.has_new_line = true;
+ 
+             // if we have seen a new line, we stop after a certain time limit, but only upon another new line
+@@ -2532,7 +3574,7 @@ private:
+             }
+         }
+ 
+-        if (llama_vocab_is_eog(vocab, result.tok)) {
++        if (slot.stop != STOP_TYPE_WORD && llama_vocab_is_eog(vocab, result.tok)) {
+             slot.stop           = STOP_TYPE_EOS;
+             slot.has_next_token = false;
+ 
+@@ -2626,7 +3668,7 @@ private:
+         queue_results.send(std::move(res));
+     }
+ 
+-    void send_partial_response(server_slot & slot, const completion_token_output & tkn, bool is_progress, bool is_begin = false) {
++    void send_partial_response(server_slot & slot, const completion_token_output & tkn, bool is_progress, bool is_begin = false, const std::string * content_delta = nullptr, bool include_token = true) {
+         auto res = std::make_unique<server_task_result_cmpl_partial>();
+ 
+         res->id    = slot.task->id;
+@@ -2642,8 +3684,12 @@ private:
+         if (is_begin) {
+             res->is_begin = true;
+         } else {
+-            res->content = slot.generated.substr(slot.n_sent_text - tkn.text_to_send.size(), tkn.text_to_send.size());
+-            res->tokens.assign(1, tkn.tok);
++            const std::string & delta = content_delta != nullptr ? *content_delta : tkn.text_to_send;
++            const size_t delta_len = std::min(delta.size(), slot.n_sent_text);
++            res->content = slot.generated.substr(slot.n_sent_text - delta_len, delta_len);
++            if (include_token) {
++                res->tokens.assign(1, tkn.tok);
++            }
+         }
+ 
+         res->n_decoded             = slot.stats.n_gen;
+@@ -2657,7 +3703,7 @@ private:
+         res->oaicompat_cmpl_id = slot.task->params.oaicompat_cmpl_id;
+ 
+         // populate res.probs_output
+-        if (slot.task->params.sampling.n_probs > 0) {
++        if (slot.task->params.sampling.n_probs > 0 && include_token) {
+             res->prob_output = tkn; // copy the token probs
+         }
+ 
+@@ -2682,6 +3728,18 @@ private:
+     }
+ 
+     void send_final_response(server_slot & slot) {
++        // Flush any observations still held back by a partial stop match or an
++        // incomplete UTF-8 sequence when generation stops without a stop word.
++        if (slot.task->params.stream && slot.stop != STOP_TYPE_WORD &&
++                (slot.n_sent_token_obs < slot.generated_token_probs.size() ||
++                 slot.n_sent_text < slot.generated.text.size())) {
++            send_stream_observations(
++                    slot,
++                    slot.generated_token_probs.size(),
++                    slot.generated.text.size(),
++                    /*flush_incomplete=*/true);
++        }
++
+         auto res = std::make_unique<server_task_result_cmpl_final>();
+ 
+         res->id      = slot.task->id;
+@@ -2701,6 +3759,9 @@ private:
+         } else {
+             res->content     = std::move(slot.generated);
+             res->tokens      = std::move(slot.generated_tokens);
++            if (slot.stop == STOP_TYPE_WORD && !res->tokens.empty()) {
++                res->tokens.resize(std::min(res->tokens.size(), slot.stop_kept_tokens));
++            }
+         }
+         res->stats           = slot.stats;
+         res->prompt          = slot.task->tokens.detokenize(ctx_tgt, true);
+@@ -2723,20 +3784,17 @@ private:
+         res->oaicompat_model   = slot.task->params.oaicompat_model;
+         res->oaicompat_cmpl_id = slot.task->params.oaicompat_cmpl_id;
+ 
+-        // populate res.probs_output
++        // populate res.probs_output.  A stop-word boundary retains only
++        // complete tokens ending at or before the stop byte; a crossing token
++        // is not split into a fabricated partial token/probability entry.
++        size_t kept_token_probs = slot.generated_token_probs.size();
++        if (!slot.task->params.stream && slot.stop == STOP_TYPE_WORD) {
++            kept_token_probs = std::min(kept_token_probs, slot.stop_kept_tokens);
++        }
+         if (slot.task->params.sampling.n_probs > 0) {
+-            if (!slot.task->params.stream && slot.stop == STOP_TYPE_WORD) {
+-                const llama_tokens stop_word_toks = common_tokenize(ctx_tgt, slot.stopping_word, false);
+-
+-                size_t safe_offset = std::min(slot.generated_token_probs.size(), stop_word_toks.size());
+-                res->probs_output = std::vector<completion_token_output>(
+-                        slot.generated_token_probs.begin(),
+-                        slot.generated_token_probs.end() - safe_offset);
+-            } else {
+-                res->probs_output = std::vector<completion_token_output>(
+-                        slot.generated_token_probs.begin(),
+-                        slot.generated_token_probs.end());
+-            }
++            res->probs_output = std::vector<completion_token_output>(
++                    slot.generated_token_probs.begin(),
++                    slot.generated_token_probs.begin() + kept_token_probs);
+         }
+ 
+         res->generation_params = slot.task->params; // copy the parameters
+@@ -2751,7 +3809,15 @@ private:
          res->n_tokens  = slot.task->n_tokens();
          res->res_type  = slot.task->params.res_type;
  
@@ -271815,7 +272835,7 @@ index 02467d7f6..968fda9dc 100644
  
          std::vector<float> embd_res(n_embd_out, 0.0f);
  
-@@ -3035,6 +4000,28 @@ private:
+@@ -3035,6 +4101,28 @@ private:
      void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
          const int id_task = slot.task->id;
  
@@ -271844,7 +272864,7 @@ index 02467d7f6..968fda9dc 100644
          // the checkpoints of the current task, of the last min-step tokens and the oldest one are kept
          // before the last min-step tokens, only the newest checkpoint of every min-step span is kept
          {
-@@ -3055,6 +4042,7 @@ private:
+@@ -3055,6 +4143,7 @@ private:
                      SLT_TRC(slot, "erasing context checkpoint too close to a later one (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                              cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
  
@@ -271852,7 +272872,7 @@ index 02467d7f6..968fda9dc 100644
                      it = slot.prompt.checkpoints.erase(it);
                      continue;
                  }
-@@ -3065,7 +4053,8 @@ private:
+@@ -3065,7 +4154,8 @@ private:
  
          while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
              // make room for the new checkpoint, if needed
@@ -271862,7 +272882,7 @@ index 02467d7f6..968fda9dc 100644
  
              SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                      cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
-@@ -3079,6 +4068,7 @@ private:
+@@ -3079,6 +4169,7 @@ private:
              for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end(); ) {
                  if ((*it)->n_tokens == n_tokens_new) {
                      SLT_TRC(slot, "superseding context checkpoint at n_tokens = %" PRId64 "\n", (*it)->n_tokens);
@@ -271870,7 +272890,7 @@ index 02467d7f6..968fda9dc 100644
                      it = slot.prompt.checkpoints.erase(it);
                  } else {
                      ++it;
-@@ -3096,6 +4086,12 @@ private:
+@@ -3096,6 +4187,12 @@ private:
          //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
          cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
  
@@ -271883,7 +272903,7 @@ index 02467d7f6..968fda9dc 100644
          cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
          cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
          // stash the draft's speculative state with the checkpoint
-@@ -3357,6 +4353,8 @@ private:
+@@ -3357,6 +4454,8 @@ private:
  
                      const int id_task = task.id;
  
@@ -271892,7 +272912,7 @@ index 02467d7f6..968fda9dc 100644
                      const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), prompt_cache.get());
  
                      server_slot * slot = plan.id_slot == -1 ? nullptr : get_slot_by_id(plan.id_slot);
-@@ -3367,7 +4365,11 @@ private:
+@@ -3367,7 +4466,11 @@ private:
  
                      if (slot == nullptr) {
                          // if no slot is available, we defer this task for processing later
@@ -271905,7 +272925,7 @@ index 02467d7f6..968fda9dc 100644
                          queue_tasks.defer(std::move(task));
                          break;
                      }
-@@ -3392,6 +4394,10 @@ private:
+@@ -3392,6 +4495,10 @@ private:
                      }
  
                      // the task is not deferred past this point
@@ -271916,7 +272936,7 @@ index 02467d7f6..968fda9dc 100644
                      if (plan.update_cache && prompt_cache) {
                          update_prompt_cache(*slot, task);
                      }
-@@ -3421,7 +4427,19 @@ private:
+@@ -3421,7 +4528,19 @@ private:
                          slot->state = SLOT_STATE_WAIT_OTHER;
                      }
  
@@ -271937,7 +272957,7 @@ index 02467d7f6..968fda9dc 100644
                  } break;
              case SERVER_TASK_TYPE_CANCEL:
                  {
-@@ -3918,6 +4936,26 @@ private:
+@@ -3918,6 +5037,26 @@ private:
  
                  metrics_flush_idle();
  
@@ -271964,7 +272984,7 @@ index 02467d7f6..968fda9dc 100644
                  return; // skip further processing
  
              } else {
-@@ -4108,6 +5146,71 @@ private:
+@@ -4108,6 +5247,71 @@ private:
          });
      }
  
@@ -272036,7 +273056,7 @@ index 02467d7f6..968fda9dc 100644
      void pre_decode() {
          start_waiting_slots();
          // the recomputed tokens of a paused request are decoded by now, it goes on where it was
-@@ -4195,6 +5298,8 @@ private:
+@@ -4195,6 +5399,8 @@ private:
              }
          });
  
@@ -272045,7 +273065,7 @@ index 02467d7f6..968fda9dc 100644
          // start populating the batch for this iteration
          batch.clear();
  
-@@ -4204,6 +5309,13 @@ private:
+@@ -4204,6 +5410,13 @@ private:
          std::vector<server_slot *> generating;
          std::vector<server_slot *> drafting;
  
@@ -272059,7 +273079,7 @@ index 02467d7f6..968fda9dc 100644
          // determine which slots are generating and drafting
          iterate(slots, [&](server_slot & slot) {
              if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
-@@ -4229,7 +5341,7 @@ private:
+@@ -4229,7 +5442,7 @@ private:
                  const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
                  const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
  
@@ -272068,7 +273088,7 @@ index 02467d7f6..968fda9dc 100644
  
                  if (n_draft_max > 0) {
                      GGML_ASSERT(slot.can_speculate());
-@@ -4254,7 +5366,14 @@ private:
+@@ -4254,7 +5467,14 @@ private:
                              slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                          }
  
@@ -272084,7 +273104,7 @@ index 02467d7f6..968fda9dc 100644
  
                          const bool spec_reject = slot.use_spec_rejection();
  
-@@ -4263,7 +5382,7 @@ private:
+@@ -4263,7 +5483,7 @@ private:
                              /* .n_max    = */ n_draft_max,
                              /* .pos0     = */ slot.prompt.tokens.pos_next(),
                              /* .id_last  = */ slot.sampled,
@@ -272093,7 +273113,7 @@ index 02467d7f6..968fda9dc 100644
                              /* .result   = */ &slot.spec_draft,
                              /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
                              /* .temp     = */ slot.task->params.sampling.temp,
-@@ -4314,7 +5433,7 @@ private:
+@@ -4314,7 +5534,7 @@ private:
                  if (use_ckpt_tgt) {
                      //const int64_t t_start = ggml_time_us();
  
@@ -272102,7 +273122,7 @@ index 02467d7f6..968fda9dc 100644
  
                      //const int64_t t_total = ggml_time_us() - t_start;
                      //printf("checkpoint total: %f ms\n", t_total / 1000.0);
-@@ -4343,12 +5462,116 @@ private:
+@@ -4343,12 +5563,116 @@ private:
          auto & alora_scale       = batch.alora_scale;
          auto & alora_disabled_id = batch.alora_disabled_id;
  
@@ -272220,7 +273240,7 @@ index 02467d7f6..968fda9dc 100644
                      return; // batch is full, skip remaining slots
                  }
  
-@@ -4361,7 +5584,11 @@ private:
+@@ -4361,7 +5685,11 @@ private:
                      return;
                  }
  
@@ -272233,7 +273253,7 @@ index 02467d7f6..968fda9dc 100644
                  if (slot.state == SLOT_STATE_WAIT_OTHER) {
                      if (slot.id_slot_donor == -1) {
                          SLT_DBG(slot, "%s", "waiting for parent slot to complete\n");
-@@ -4370,6 +5597,18 @@ private:
+@@ -4370,6 +5698,18 @@ private:
                      return;
                  }
  
@@ -272252,7 +273272,7 @@ index 02467d7f6..968fda9dc 100644
                  // no prompt, the rows come from the audio stream
                  if (slot.task->type == SERVER_TASK_TYPE_TRANSCRIBE_RT) {
                      return;
-@@ -4382,10 +5621,14 @@ private:
+@@ -4382,10 +5722,14 @@ private:
                      }
  
                      // the recomputed tokens are not counted as prompt tokens again, they must not change the prompt timings and metrics
@@ -272268,7 +273288,7 @@ index 02467d7f6..968fda9dc 100644
                      }
  
                      if (!slot_batched) {
-@@ -4407,6 +5650,12 @@ private:
+@@ -4407,6 +5751,12 @@ private:
  
                          slot.state = SLOT_STATE_PROCESSING_PROMPT;
  
@@ -272281,7 +273301,7 @@ index 02467d7f6..968fda9dc 100644
                          SLT_TRC(slot, "new prompt, n_ctx_slot = %d, n_keep = %d, task.n_tokens = %d\n",
                                  slot.n_ctx, slot.task->params.n_keep, slot.task->n_tokens());
  
-@@ -4654,6 +5903,10 @@ private:
+@@ -4654,6 +6004,10 @@ private:
                                          // restore the draft's speculative state
                                          common_speculative_set_state(spec.get(), slot.id, cur.data_spec);
  
@@ -272292,7 +273312,7 @@ index 02467d7f6..968fda9dc 100644
                                          SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, reuse.n_past, (float) cur.size() / 1024 / 1024);
                                      }
                                  }
-@@ -4673,6 +5926,7 @@ private:
+@@ -4673,6 +6027,7 @@ private:
                                      const auto & cur = **it;
                                      if (cur.pos_max > pos_next || cur.n_tokens > n_prefix) {
                                          SLT_TRC(slot, "erased invalidated context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_swa = %d, pos_next = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, n_swa, pos_next, (float) cur.size() / 1024 / 1024);
@@ -272300,7 +273320,7 @@ index 02467d7f6..968fda9dc 100644
                                          it = slot.prompt.checkpoints.erase(it);
                                      } else {
                                          ++it;
-@@ -4711,7 +5965,9 @@ private:
+@@ -4711,7 +6066,9 @@ private:
                          // cannot fit the prompt in the current batch - will try next iter
                          // with non-causal attention the whole batch must fit in one ubatch, see llama_decode
                          const int32_t n_batch_max = llama_get_causal_attn(ctx_tgt) ? n_batch : std::min(n_batch, n_ubatch);
@@ -272311,7 +273331,7 @@ index 02467d7f6..968fda9dc 100644
                              return;
                          }
                      }
-@@ -4836,8 +6092,40 @@ private:
+@@ -4836,8 +6193,40 @@ private:
  
                      const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
  
@@ -272354,7 +273374,7 @@ index 02467d7f6..968fda9dc 100644
                          // get next token to process
                          llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                          if (cur_tok == LLAMA_TOKEN_NULL) {
-@@ -4855,7 +6143,7 @@ private:
+@@ -4855,7 +6244,7 @@ private:
                          }
  
                          // the outputs of a decision are read from one batch, do not split them
@@ -272363,7 +273383,7 @@ index 02467d7f6..968fda9dc 100644
                              break;
                          }
  
-@@ -4893,7 +6181,19 @@ private:
+@@ -4893,7 +6282,19 @@ private:
                          //  - 4 + n_ubatch
                          //  - 4
                          // ref: https://github.com/ggml-org/llama.cpp/pull/20288
@@ -272384,7 +273404,7 @@ index 02467d7f6..968fda9dc 100644
                              static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
  
                              bool should_break = false;
-@@ -4913,6 +6213,9 @@ private:
+@@ -4913,6 +6314,9 @@ private:
                      // the number of tokens added to the batch for the current slot
                      const auto n_tokens_cur = batch.size() - n_tokens_prev;
  
@@ -272394,7 +273414,7 @@ index 02467d7f6..968fda9dc 100644
                      const auto n_tokens_start = slot.prompt.n_tokens() - n_tokens_cur;
  
                      const bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch;
-@@ -4977,6 +6280,128 @@ private:
+@@ -4977,6 +6381,128 @@ private:
                  }
              });
          }
@@ -272523,7 +273543,7 @@ index 02467d7f6..968fda9dc 100644
      }
  
      // see https://github.com/ggml-org/llama.cpp/pull/29969
-@@ -5158,7 +6583,8 @@ private:
+@@ -5158,7 +6684,8 @@ private:
              // A smaller batch splits the drafts of a slot, which is not supported, so with speculative decoding
              // a request is paused at the first failure
              // TODO: should a request be paused before n_batch is halved down to 1?
@@ -272533,7 +273553,7 @@ index 02467d7f6..968fda9dc 100644
                  // idle slots keep their cells until the next task, free them before pausing a running request
                  if (try_clear_idle_slots() || preempt_slot(off)) {
                      return false; // retry, cells were freed
-@@ -5438,7 +6864,12 @@ private:
+@@ -5438,7 +6965,12 @@ private:
                              SLT_INF(slot, "accepted %2zu/%2zu draft tokens (restore checkpoint)\n", accepted.size() - 1, slot.spec_draft.size());
                          }
  
@@ -272547,7 +273567,7 @@ index 02467d7f6..968fda9dc 100644
                          slot.spec_is_replay = true;
                          slot.spec_draft = std::move(accepted);
  
-@@ -5446,7 +6877,7 @@ private:
+@@ -5446,7 +6978,7 @@ private:
  
                          SLT_DBG(slot, "restoring speculative checkpoint (pos_min = %d, pos_max = %d, size = %zu)\n", ckpt.pos_min, ckpt.pos_max, ckpt.size());
  
@@ -272556,7 +273576,7 @@ index 02467d7f6..968fda9dc 100644
  
                          if (slot.ctx_dft) {
                              GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
-@@ -5675,6 +7106,26 @@ void server_context::start_loop() {
+@@ -5675,6 +7207,26 @@ void server_context::start_loop() {
  
  void server_context::terminate() {
      impl->queue_tasks.terminate();
@@ -272583,7 +273603,7 @@ index 02467d7f6..968fda9dc 100644
      impl->queue_results.terminate();
  }
  
-@@ -5829,11 +7280,15 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+@@ -5829,11 +7381,15 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
          // process prompt
          std::vector<server_tokens> inputs;
  
@@ -272602,7 +273622,7 @@ index 02467d7f6..968fda9dc 100644
              inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt));
          } else {
              // Everything else, including multimodal completions.
-@@ -6153,7 +7608,33 @@ static json get_res_models(const server_context_meta & meta) {
+@@ -6153,7 +7709,33 @@ static json get_res_models(const server_context_meta & meta) {
      };
  }
  
@@ -272637,7 +273657,7 @@ index 02467d7f6..968fda9dc 100644
      // note: do NOT use ctx_server here, otherwise it's not possible to use this during sleep
  
      task_params tparams;
-@@ -6191,6 +7672,9 @@ static json get_res_props(const server_context_meta & meta, const common_params
+@@ -6191,6 +7773,9 @@ static json get_res_props(const server_context_meta & meta, const common_params
          { "is_sleeping",                 is_sleeping },
          { "cors_proxy_enabled",          params.ui_mcp_proxy },
      };
@@ -272647,7 +273667,7 @@ index 02467d7f6..968fda9dc 100644
  
      if (!params.server_connect_code.empty()) {
          props["connect_code"] = params.server_connect_code;
-@@ -6391,7 +7875,7 @@ void server_routes::init_routes() {
+@@ -6391,7 +7976,7 @@ void server_routes::init_routes() {
              std::unique_lock<std::mutex> lock(mutex_cache);
              res->ok(cached_props);
          } else {
@@ -272656,7 +273676,7 @@ index 02467d7f6..968fda9dc 100644
          }
          return res;
      };
-@@ -6917,6 +8401,20 @@ void server_routes::init_routes() {
+@@ -6917,6 +8502,20 @@ void server_routes::init_routes() {
              data.at("prompt") = std::move(prompt);
          }
          res->ok({{ "prompt", std::move(data.at("prompt")) }});
@@ -272677,7 +273697,7 @@ index 02467d7f6..968fda9dc 100644
          return res;
      };
  
-@@ -7822,14 +9320,20 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
+@@ -7822,14 +9421,20 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
      }
  
      common_chat_session session;
@@ -272700,7 +273720,7 @@ index 02467d7f6..968fda9dc 100644
  
      json response = {{"input_tokens", static_cast<int64_t>(n_tokens)}};
      if (is_oai) {
-@@ -7845,7 +9349,7 @@ void server_routes::update_cached_responses(bool is_sleeping) {
+@@ -7845,7 +9450,7 @@ void server_routes::update_cached_responses(bool is_sleeping) {
  
      if (is_sleeping) {
          cached_models  = get_res_models(*meta);
@@ -273709,6 +274729,23 @@ index f32a47017..6a1d952d7 100644
      // a donor must give at least this many tokens more than the slot of the task already has
      int32_t n_donor_min = 256;
  
+diff --git a/tools/server/server-task.cpp b/tools/server/server-task.cpp
+index 8a665f9c8..37bcc5bcf 100644
+--- a/tools/server/server-task.cpp
++++ b/tools/server/server-task.cpp
+@@ -1223,6 +1223,12 @@ json server_task_result_cmpl_partial::to_json_oaicompat_chat() {
+         add_delta(server_chat_msg_diff_to_json_oaicompat(diff));
+     }
+ 
++    // An incomplete UTF-8 token may produce no text delta yet; still emit a
++    // chunk carrying its logprobs so token/prob observation is complete.
++    if (deltas.empty() && prob_output.probs.size() > 0) {
++        add_delta(json { {"content", ""} });
++    }
++
+     if (!deltas.empty()) {
+         auto & last_json = deltas[deltas.size() - 1];
+         GGML_ASSERT(last_json.at("choices").size() >= 1);
 diff --git a/tools/server/server-task.h b/tools/server/server-task.h
 index 9462e74f9..1c65b1cf1 100644
 --- a/tools/server/server-task.h

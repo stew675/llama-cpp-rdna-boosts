@@ -53,6 +53,50 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 270101.017 amendment (r729, contributor PR #713, register @zhq445078388): llama-server UTF-8 and stop-word token observation alignment across stream/non-stream (`0018` + `0019`)
+
+**What it carries.**  A host-only correctness fix for the normal sampling `/completion` path (and the OpenAI
+chat streaming logprob fallback), with no logit or generation-content change:
+
+* **block `0019`, `tools/server/server-context.cpp`**: `server_slot` keeps the full raw per-token observation
+  (every processed token pushed to `generated_token_probs`) plus the cumulative `generated_token_end_bytes`
+  prefix array updated in `add_token()` (`O(1)`, cleared in `reset()`), so `generated_token_bytes()` is
+  `O(1)` and `generated_tokens_within()` is `O(log N)` via `std::upper_bound`.  `send_stream_observations()`
+  advances `slot.n_sent_text` strictly through `validate_utf8(...)` for non-tail tokens (with `flush_incomplete`
+  only on the tail at non-stop termination, invoked from `send_final_response()`), emits a token observation
+  with an empty delta for an incomplete lead-byte token rather than dropping the token from the stream, and
+  emits leftover bytes past the last token boundary with `include_token = false`.  `process_token()` searches
+  complete stop words on the valid UTF-8 prefix `[n_sent_text, valid_len)` even while trailing bytes are
+  incomplete, truncates to the stop boundary, records `stop_keep_bytes` / `stop_kept_tokens` (complete tokens
+  ending at or before the stop byte), skips the incomplete-defer override when a stop word clipped, and guards
+  `STOP_TYPE_WORD` against the context-limit, indentation-limit and EOG stop-type overwrites.  The stop-word
+  non-stream observation trim in `send_final_response()` uses the exact kept complete tokens instead of the
+  old `common_tokenize(stopping_word)` count heuristic.
+* **block `0019`, `tools/server/server-task.cpp`** (explicit owner; no prior block touches the file): the
+  OpenAI chat partial response emits `{"content": ""}` when a chunk has no text diff but does carry logprobs,
+  so an empty-delta token observation is not dropped.
+* **block `0018`, `tests/CMakeLists.txt` + `tests/test-server-utf8-token-obs.cpp`** (test file explicit owner):
+  the Release-active offline contract (211 checks; seven `--legacy*` falsification modes all RC=1), added to
+  the required offline ctest list (eleven delivery tests).
+
+**Scope / limits.**  Serialization and observation only -- logits and generation text are unchanged, and stream
+and non-stream token/logprob observations now agree.  Two baseline limitations are deliberately untouched and
+out of scope: the realtime ASR synthetic-newline insertion path (which appends to `slot.generated` without a
+`generated_token_end_bytes` entry) and the `n_indent` emit-before-truncate path.  The submitted unit test is a
+standalone state-machine mirror, not linked production code; the production oracle is the live `llama-server`
+HTTP comparison (r728 vs r729) on `/completion` streaming/non-streaming and `/v1/chat/completions` streaming
+logprobs, plus the cross-arch whole-set build/unit runs.  No new environment variable, CLI option, `#define`
+outside the test, hub-header edit, `TODO` or numeric-register row (post-sampling observation only).
+
+**Verified claims (gfx1201 / ROCm 10.2; reproduced here).**  On `Qwen3.5-4B-Q8_0` at `temp 0`, `seed 42`,
+`n_probs 5`, `return_tokens true`: a 128-token Chinese generation reads `128 tokens / 126 completion_probabilities`
+on r728 and `128 / 128` on r729; a mixed-script generation reads `85 / 77` on r728 and `85 / 85` on r729; stream
+and non-stream content is byte-identical base vs fixed and stream/non-stream observation counts now agree.
+A 6-case `/completion` matrix (Chinese, emoji, `stop=[" "]`, `stop=["\n\n"]`, `stop=[" OZZZ"]`,
+`stop=["U+27FA"]`) plus a 54-point `n_predict`/stop sweep and `/v1/chat/completions` streaming with logprobs
+(`enable_thinking: false`) keep content identical to r728 while chat logprob chunks rise to one per generated
+token (58 -> 64) as the empty-delta fallback fires.  The full r729 gate ladder is in `WORKLOG.md` 270101.017.
+
 ### 270101.015 amendment (r728, contributor PR #712, register @zhq445078388): RDNA4 CPU-miss pool exact parity (`Q4_K`/`IQ3_S`/`IQ2_S`) and per-device route isolation (`0001` + `0016`)
 
 **What it carries.**  The opt-in CPU-miss pool's RDNA4 exact-parity series, still default
@@ -8536,6 +8580,8 @@ each** -- `--model-scan` for a model file, `--chat-template-scan` for a template
 the r472 amendment's first fix: a heuristic that can refuse a production `--chat-template-file` at startup is not a
 feature to turn on for everyone (a consumer who wants it opts in; a consumer who does not is where r463 was).
 
+**r729 amendment (contributor PR #713).**  `tests/test-server-utf8-token-obs.cpp` (+ its `tests/CMakeLists.txt` entry) is the Release-active 211-check state-machine contract for the server UTF-8 / stop-word token observation paths (seven `--legacy*` counterexamples all RC=1); added to the required offline ctest list (eleven delivery tests).  Details/evidence: 270101.017 amendment above.
+
 **r727 amendment (contributor PR #711).**  `tests/test-moe-cpu-ids-init.cpp` (+ its `tests/CMakeLists.txt` entry) is the Release-active 64-check mock state-machine contract for the `moe-expert-cache.cu` `cpu_ids_dev` init order/rollback (three `--legacy*` counterexamples RC=1); added to the required offline ctest list (ten delivery tests).  Details/evidence: 270101.013 amendment above, gate 87.
 
 **r718 amendment (contributor PR #708).**  `tests/test-moe-event-lifetime.cpp` (+ its `tests/CMakeLists.txt` entry) is the CPU-only mock lifetime contract for `moe_stream_event` and the MoE cache event-class retirement/drain state machines (release-active, `--legacy*` counterexamples); the delivery adds the missing `#include <cstdint>` for Linux and adds it to the required offline ctest list (nine delivery tests).  Details/evidence: 261231.026 amendment above.
@@ -8676,6 +8722,8 @@ the retired block carried their `From:` line with the PR's three `Co-authored-by
 ([`../CONTRIBUTORS.md`](../CONTRIBUTORS.md), form `register` since r444).
 
 ### `0019` — F5/F6 · the two-lane prefill
+
+**r729 amendment (contributor PR #713, register @zhq445078388).**  `tools/server/server-context.cpp` (last-touch) and `tools/server/server-task.cpp` (explicit owner; the file had no prior block): keep every raw per-token observation with `O(1)`/`O(log N)` byte cursors, make the streaming flush UTF-8-safe across partial-stop/termination boundaries, search complete stop words on the valid UTF-8 prefix while an incomplete tail is pending, preserve `STOP_TYPE_WORD` against context/indent/EOG overwrites, flush pending tail observations on non-stop termination, and emit an OpenAI chat empty-content delta when a chunk carries logprobs without a text delta.  Observation/serialization only (no logit/content change, no new env/option/define); details and evidence: 270101.017 amendment above.
 
 **r725 amendment (`upstream-rebase-261231` re-base union fix).**  `src/llama-context.cpp` / `src/llama-context.h`: the graph-arena `sched_owner` field records/checks the active top-level scheduler (`sched.get()`) instead of `sched_ub` (the per-arena child scheduler when `on_main` is false), so `get_gf_res_prev`'s `params.sched` match succeeds for non-main arenas and upstream's graph-arena reuse is restored; `test-llama-context` `comp_padding` (deepseek4/deepseek41) PASS on `check-offline-tests.sh`.
 
