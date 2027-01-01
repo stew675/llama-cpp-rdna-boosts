@@ -15,6 +15,18 @@ index below.  That is the whole roll-over: one move, one row.
 
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
+## 270101.008 (r725) -- release actions: `v20-2836c22f3-r725` tagged/pushed, `main` merged, personal fork `rdna-boosts` refreshed and pushed, GitHub Release published; container image publish/verify owed
+
+**Release state.**  Release commit `95cf2176` on `main` (merged `rebase-270101`, pushed to `https://github.com/stew675/llama-cpp-rdna-boosts.git`), tagged annotated **`v20-2836c22f3-r725`** (tag object `5f33dda29b2493c8b473419c4d79e55199487654`) and pushed; this post-release record commit follows it on `main`.  `release.json` = `v20-2836c22f3-r725` (base `2836c22f3`, base_tree `a553bb5e775933583361db8f88d8ce9431acfbb2`, tree `4c27995eb666de006e3956bfe732075322ccb84c`, derived tip `2331f310a`); 20 official + `0300` = 21 default blocks, 0 optional.
+
+**Personal fork.**  `ALLOW_REMOTE=https://github.com/stew675/llama.cpp.git scripts/fork-refresh.sh --repo ~/llama.cpp --push --yes` re-cut the released tree: strict 21/21 apply at `2836c22f3`; applied tree `4c27995eb666de006e3956bfe732075322ccb84c` == `release.json.tree`; applied tip `2331f310a` == `release.json.tip`; force-with-lease push `rdna-boosts` `42ffd8504 -> 2331f310a` to the personal fork only; confirmed `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` = `2331f310ab3e9c9672c9ef53864d6ebad266c2a1`.
+
+**GitHub Release.**  `Release patch set` run 53160313549 completed success; GitHub Release `v20-2836c22f3-r725` published (not a draft) with `patches.tar.gz`, `rdna-boosts-all.patch`, `release.json`, `SHA256SUMS`.  `Validate delivery set` runs on `main` (53160290597) and `rebase-270101` (53160283016) completed success; the tag-triggered run 53160313648 was in progress at record time (the same `validate-set.sh` passed locally on the release tree).
+
+**Containers (owed).**  `scripts/build-containers.sh --verify-only` immediately after the tag reads `4 missing, 0 stale, 0 module-coverage, 0 unverifiable, 2/6 present`: the immutable `r725` tags and module coverage are missing while the moving tags resolve the previous worker build.  The off-host worker watcher on `radiance` polls for the new tag and runs the tag's own `scripts/build-containers.sh --push --prune`; re-run `--verify-only` once it reports pushed.  No container image build ran on the primary box.
+
+**Tree state.**  `~/llama.cpp` on `soar` is on `rdna-boosts` at `2331f310ab3e9c9672c9ef53864d6ebad266c2a1` (tree `4c27995eb666de006e3956bfe732075322ccb84c`), clean and built (`build-rocm` rc 0); `fingon` (gfx1100) and `halo` (gfx1151) carry branch `carry-r725` at the same tree, clean and built rc 0; GPU journals clean on all three boxes.  `~/llama-src` worktree refreshed to the release tree by `--check-module --force`.
+
 ## 270101.007 (r725) -- release-gate defects fixed in the re-base union (graph-arena sched_owner, MUL_MAT_ID AMD MMVF dispatch); r724 re-cut as r725, tree 4c27995e
 
 **Scope.**  Running the release ladder on the r724 tree `08ba6133` found two real union regressions; both are fixed, the 21-block set is re-cut (fold-into-blocks, last-touch owners), and the fixed tree is release revision **r725** (r724 was a rung, never tagged; previous tag revision r722).
