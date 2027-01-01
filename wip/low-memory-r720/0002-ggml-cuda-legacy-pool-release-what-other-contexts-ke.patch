@@ -1,0 +1,142 @@
+From eb773ce725c1a42a31838a0239cb3ff0f370539b Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Thu, 31 Dec 2026 12:41:44 -0800
+Subject: [PATCH 2/2] ggml-cuda: legacy pool, release what other contexts keep
+ cached before giving up
+
+A pool that is still out of memory after flushing its own cache now also releases the blocks cached by the
+other pools on the device (e.g. a draft context after a long prefill) and tries once more.  Only pools of
+contexts that last computed on the same thread are touched.
+---
+ ggml/src/ggml-cuda/common-context.cuh |  3 ++
+ ggml/src/ggml-cuda/ggml-cuda.cu       | 51 +++++++++++++++++++++++++++
+ 2 files changed, 54 insertions(+)
+
+diff --git a/ggml/src/ggml-cuda/common-context.cuh b/ggml/src/ggml-cuda/common-context.cuh
+index 04778918d4..32b88bfb39 100644
+--- a/ggml/src/ggml-cuda/common-context.cuh
++++ b/ggml/src/ggml-cuda/common-context.cuh
+@@ -5,6 +5,8 @@
+ 
+ #include <climits>
+ #include <array>
++#include <atomic>
++#include <thread>
+ #include <memory>
+ #include <string>
+ #include <unordered_map>
+@@ -1045,6 +1047,7 @@ struct ggml_backend_cuda_context {
+     // reads the K/V cache natively for that call instead -- the same arithmetic and the same tokens,
+     // just without the once-per-ubatch F16 copy.
+     bool capturing = false;
++    std::atomic<std::thread::id> compute_thread { std::thread::id() }; // the thread of the last graph_compute
+     // How many FA stage requests arrived while `capturing` (r326).  The first one logs a line, so a gate can
+     // tell "9..16-row staged prefill ran inside a capture" from "it never did" instead of inferring it.
+     size_t fattn_stage_capture_calls = 0;
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 3c21879999..613f34c5f5 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1357,6 +1357,13 @@ static size_t ggml_cuda_pool_wide_min_bytes() {
+     return v;
+ }
+ 
++// Every live legacy pool, per device, so that a pool that is still out of memory after its own flush can release what
++// the other pools on its device keep cached (e.g. a draft context's, from an earlier long prefill).
++struct ggml_cuda_pool_leg;
++static std::mutex g_pool_leg_mtx; // the registry and changes of ggml_backend_cuda_context::compute_thread
++static std::vector<ggml_cuda_pool_leg *> g_pool_leg_reg[GGML_CUDA_MAX_DEVICES];
++static size_t ggml_cuda_pool_leg_release_others(int device, const ggml_cuda_pool_leg * self);
++
+ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+     static const int MAX_BUFFERS = 256;
+     // wip/slab-transient-absorption (step 2b): concurrent wide-band blocks one pool can hold.  The band
+@@ -1399,6 +1406,9 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+         const char * cap = getenv("GGML_CUDA_POOL_CACHE_MB");
+         const long long mb = cap ? atoll(cap) : 0;
+         cache_cap = mb > 0 ? (size_t) mb << 20 : 0;
++        GGML_ASSERT(device >= 0 && device < GGML_CUDA_MAX_DEVICES);
++        std::lock_guard<std::mutex> lk(g_pool_leg_mtx);
++        g_pool_leg_reg[device].push_back(this);
+     }
+ 
+     bool set_wide_routing(bool on) override {
+@@ -1423,6 +1433,11 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+     }
+ 
+     ~ggml_cuda_pool_leg() {
++        {
++            std::lock_guard<std::mutex> lk(g_pool_leg_mtx);
++            auto & reg = g_pool_leg_reg[device];
++            reg.erase(std::remove(reg.begin(), reg.end(), this), reg.end());
++        }
+         clear_pool();
+         // A live wide-band block here is a pool allocation outliving its pool: nothing to free (the band
+         // owns the bytes), but it must be visible -- the `POOL_WIDE_LEAK` tripwire at the wide drop is the
+@@ -1643,6 +1658,14 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+             err = ggml_cuda_device_malloc(&ptr, look_ahead_size, device);
+             if (err == cudaSuccess) {
+                 GGML_LOG_DEBUG(GGML_CUDA_NAME " pool[%d]: retry succeeded\n", device);
++            } else {
++                (void)cudaGetLastError();
++                const size_t freed = ggml_cuda_pool_leg_release_others(device, this);
++                if (freed > 0) {
++                    GGML_LOG_WARN(GGML_CUDA_NAME " pool[%d]: out of memory for %.2f MiB, released %.2f MiB cached by the other "
++                                  "pools on the device, retrying\n", device, look_ahead_size/1024.0/1024.0, freed/1024.0/1024.0);
++                    err = ggml_cuda_device_malloc(&ptr, look_ahead_size, device);
++                }
+             }
+         }
+         if (err == cudaErrorMemoryAllocation && may_fail) {
+@@ -1724,6 +1747,26 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+     }
+ };
+ 
++// Only pools of contexts that last computed on this thread: another thread could be computing with its own right now.
++// clear_pool() bumps the device's graph mem-gen, so graphs that captured these blocks are captured again; without that
++// check (GGML_CUDA_GRAPH_MEM_GEN=0), or while a capture is in progress, nothing is released.
++static size_t ggml_cuda_pool_leg_release_others(int device, const ggml_cuda_pool_leg * self) {
++    static const bool mem_gen_check = [] { const char * e = getenv("GGML_CUDA_GRAPH_MEM_GEN"); return !e || atoi(e) != 0; }();
++    if (!mem_gen_check || ggml_cuda_graph_capture_active()) {
++        return 0;
++    }
++    CUDA_CHECK(cudaDeviceSynchronize());
++    std::lock_guard<std::mutex> lk(g_pool_leg_mtx);
++    size_t freed = 0;
++    for (ggml_cuda_pool_leg * p : g_pool_leg_reg[device]) {
++        if (p != self && p->ctx.compute_thread.load() == std::this_thread::get_id() && p->cached_size > 0) {
++            freed += p->cached_size;
++            p->clear_pool();
++        }
++    }
++    return freed;
++}
++
+ // pool with virtual memory
+ #if defined(GGML_USE_VMM)
+ // TRIAGE switch for the VMM pool's free-order invariant (`GGML_CUDA_POOL_TRACE=1`).  Off by default: it costs
+@@ -2320,6 +2363,10 @@ static bool ggml_cuda_graph_capture_active() {
+ static void ggml_cuda_async_input_flush_done(int device, cudaStream_t stream);   // GGML_CUDA_ASYNC_INPUT_LAZY_DONE, below
+ 
+ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
++    {
++        std::lock_guard<std::mutex> lk(g_pool_leg_mtx);
++        compute_thread = std::thread::id(); // no other pool releases this context's cached blocks from here on
++    }
+     ggml_cuda_mmb_fp8_log_census(device);
+     ggml_cuda_mmb_release_all();
+     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
+@@ -13773,6 +13820,10 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+     const cuda_gc_timer cuda_gc_timer_inst(cgraph);
+     int64_t t_gc = g_cgc_on ? ggml_time_us() : 0;
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
++    if (cuda_ctx->compute_thread.load() != std::this_thread::get_id()) {
++        std::lock_guard<std::mutex> lk(g_pool_leg_mtx);
++        cuda_ctx->compute_thread = std::this_thread::get_id();
++    }
+ 
+     ggml_cuda_set_device(cuda_ctx->device);
+     ggml_cuda_async_input_wait(cuda_ctx->device, cuda_ctx->stream());
+-- 
+2.53.0
+

@@ -1,0 +1,373 @@
+From a6ed3a4a41814fbe91258a715584bb39e00e0795 Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Thu, 31 Dec 2026 12:41:44 -0800
+Subject: [PATCH 1/2] ggml-cuda: keep going when device memory is nearly full
+ (attention scratch, graph instantiation)
+
+- The packed QSA prefill kernel needs scratch for the whole K/V prefix.  When that does not fit, run the
+  kernel without scratch instead of aborting, and try the packed one again after 1024 launches.
+- When instantiating a captured graph runs out of memory, drop the context's other captured graphs and
+  the cached pool blocks this capture did not use, and try once more.
+---
+ ggml/src/ggml-cuda/common-context.cuh | 18 ++++++
+ ggml/src/ggml-cuda/fattn-qsa.cu       |  4 +-
+ ggml/src/ggml-cuda/fattn-qsa.cuh      |  3 +-
+ ggml/src/ggml-cuda/fattn-qsa3.cu      | 42 ++++++++++---
+ ggml/src/ggml-cuda/ggml-cuda.cu       | 91 ++++++++++++++++++++++++---
+ 5 files changed, 136 insertions(+), 22 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/common-context.cuh b/ggml/src/ggml-cuda/common-context.cuh
+index 089ce3e277..04778918d4 100644
+--- a/ggml/src/ggml-cuda/common-context.cuh
++++ b/ggml/src/ggml-cuda/common-context.cuh
+@@ -3,6 +3,7 @@
+ #include "common.cuh"
+ #include "ggml-host-alloc.h"
+ 
++#include <climits>
+ #include <array>
+ #include <memory>
+ #include <string>
+@@ -140,6 +141,12 @@ struct ggml_cuda_pool {
+     virtual void * alloc(size_t size, size_t * actual_size) = 0;
+     virtual void free(void * ptr, size_t size) = 0;
+ 
++    // alloc() for a caller that has a fallback: nullptr when the device is out of memory instead of an abort
++    virtual void * try_alloc(size_t size, size_t * actual_size) { return alloc(size, actual_size); }
++
++    // free the cached (not live) blocks that capture number `capture` did not touch; the device must be synchronized
++    virtual void release_idle(uint64_t /*capture*/) {}
++
+     // Is [`ptr`, `ptr` + `size`) the pool's NEWEST live allocation, i.e. does it END at the pool's top?
+     // `ggml_cuda_pool_vmm` is a bump stack whose `free` asserts LIFO, so a *cached* block (the per-graph caches
+     // below) may only be released when nothing was allocated above it.  The caches cannot know that (`pool_stack`
+@@ -184,6 +191,14 @@ struct ggml_cuda_pool_alloc {
+         return ptr;
+     }
+ 
++    // nullptr when the device is out of memory
++    T * try_alloc(size_t size) {
++        GGML_ASSERT(pool != nullptr);
++        GGML_ASSERT(ptr == nullptr);
++        ptr = (T *) pool->try_alloc(size * sizeof(T), &this->actual_size);
++        return ptr;
++    }
++
+     T * alloc(ggml_cuda_pool & pool, size_t size) {
+         this->pool = &pool;
+         return alloc(size);
+@@ -1781,6 +1796,9 @@ struct ggml_backend_cuda_context {
+ 
+     // pool
+     std::unique_ptr<ggml_cuda_pool> pools[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS];
++    int qsa3_nk_oom  = INT_MAX; // K/V length at which the qsa3 scratch did not fit
++    int qsa3_retry   = 0;       // launches left before it is tried again
++    uint64_t n_captures = 0; // graph captures started so far
+ 
+     // The device pool is a STACK: `ggml_cuda_pool_vmm::free` asserts LIFO (and the non-VMM pool silently
+     // corrupts its accounting on an out-of-order free).  The per-graph caches below keep their buffers
+diff --git a/ggml/src/ggml-cuda/fattn-qsa.cu b/ggml/src/ggml-cuda/fattn-qsa.cu
+index 638bd45b7a..be018a79fa 100644
+--- a/ggml/src/ggml-cuda/fattn-qsa.cu
++++ b/ggml/src/ggml-cuda/fattn-qsa.cu
+@@ -738,8 +738,8 @@ void ggml_cuda_flash_attn_qsa(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+     // prefill takes the packed-block WMMA kernel when the graph built the packs (fattn-qsa3.cu);
+     // the W=1..8 decode/verify band never satisfies its q->ne[1] >= 128 gate, so it keeps the
+     // VEC kernel below and width purity holds by construction.
+-    if (ggml_cuda_flash_attn_qsa3_supported(ctx.device, dst)) {
+-        ggml_cuda_flash_attn_qsa3(ctx, dst);
++    // It needs scratch for the whole K/V prefix; without the memory for it the VEC kernel, which needs none, runs instead.
++    if (ggml_cuda_flash_attn_qsa3_supported(ctx.device, dst) && ggml_cuda_flash_attn_qsa3(ctx, dst)) {
+         return;
+     }
+ 
+diff --git a/ggml/src/ggml-cuda/fattn-qsa.cuh b/ggml/src/ggml-cuda/fattn-qsa.cuh
+index e58b920a5d..5f05673048 100644
+--- a/ggml/src/ggml-cuda/fattn-qsa.cuh
++++ b/ggml/src/ggml-cuda/fattn-qsa.cuh
+@@ -25,5 +25,6 @@ void ggml_cuda_flash_attn_qsa(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+ bool ggml_cuda_flash_attn_qsa_supported(int device, const ggml_tensor * dst);
+ 
+ // packed-block WMMA prefill (fattn-qsa3.cu); the launcher above prefers it when it applies
+-void ggml_cuda_flash_attn_qsa3(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
++// false: no memory for its scratch, nothing was launched
++bool ggml_cuda_flash_attn_qsa3(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+ bool ggml_cuda_flash_attn_qsa3_supported(int device, const ggml_tensor * dst);
+diff --git a/ggml/src/ggml-cuda/fattn-qsa3.cu b/ggml/src/ggml-cuda/fattn-qsa3.cu
+index c54760cff8..59e79d1a02 100644
+--- a/ggml/src/ggml-cuda/fattn-qsa3.cu
++++ b/ggml/src/ggml-cuda/fattn-qsa3.cu
+@@ -897,7 +897,11 @@ struct qsa3_scratch {
+     int    device = -1;
+     bool   slab   = false;
+ 
+-    qsa3_scratch(ggml_backend_cuda_context & c, size_t n_) : pool(c.pool()), n(n_), device(c.device) {
++    // `prev`: the block before this one was allocated, otherwise this one is not tried
++    qsa3_scratch(ggml_backend_cuda_context & c, size_t n_, bool prev = true) : pool(c.pool()), n(n_), device(c.device) {
++        if (!prev) {
++            return;
++        }
+         if (n > 0 && ggml_cuda_slab_active(device)) {
+             size_t gen = 0;
+             void * p = ggml_cuda_slab_wide_aux_alloc(device, n * sizeof(T), &gen);
+@@ -908,8 +912,7 @@ struct qsa3_scratch {
+             }
+         }
+         if (n > 0) {
+-            pool.alloc(n);
+-            ptr = pool.get();
++            ptr = pool.try_alloc(n);
+         }
+     }
+     ~qsa3_scratch() {
+@@ -921,9 +924,10 @@ struct qsa3_scratch {
+     qsa3_scratch & operator=(const qsa3_scratch &) = delete;
+ 
+     T * get() const { return ptr; }
++    bool ok() const { return ptr != nullptr || n == 0; }
+ };
+ 
+-void ggml_cuda_flash_attn_qsa3(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++bool ggml_cuda_flash_attn_qsa3(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     const ggml_tensor * q    = dst->src[0];
+     const ggml_tensor * k    = dst->src[1];
+     const ggml_tensor * ids  = dst->src[3];
+@@ -944,10 +948,32 @@ void ggml_cuda_flash_attn_qsa3(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+     const int ngroups = (n_q + QSA3_G - 1) / QSA3_G;
+     const int cap     = (QSA3_G * ns + 3) & ~3;
+ 
++    // did not fit at this length before: do not flush the pool for it again on every layer, retry it later
++    if (nk >= ctx.qsa3_nk_oom && ctx.qsa3_retry-- > 0) {
++        return false;
++    }
++
+     // Fused pack: one pass per tensor from the natural [D, n_head_kv, n_kv] F16/BF16/Q8_0 view
+     // into the F16 block layouts the WMMA attention kernel reads.
+     qsa3_scratch<uint16_t> pk16(ctx, (size_t) 256 * nk * nh_kv);
+-    qsa3_scratch<uint16_t> pv16(ctx, (size_t) 256 * nk * nh_kv);
++    qsa3_scratch<uint16_t> pv16(ctx, (size_t) 256 * nk * nh_kv, pk16.ok());
++    qsa3_scratch<uint32_t> ublk(ctx, (size_t) ngroups * cap, pv16.ok());
++    qsa3_scratch<uint16_t> umask(ctx, (size_t) ngroups * cap, ublk.ok());
++    qsa3_scratch<int>      ucount(ctx, (size_t) ngroups, umask.ok());
++    qsa3_scratch<int>      srow(ctx, (size_t) n_q * ns, ucount.ok());
++    qsa3_scratch<int>      sflag(ctx, (size_t) n_q, srow.ok());
++    if (!sflag.ok()) {
++        if (ctx.qsa3_nk_oom == INT_MAX) {
++            GGML_LOG_WARN("%s: device %d: no memory for the scratch at %d K/V cells, using the slower kernel without scratch for now\n",
++                          __func__, ctx.device, nk);
++        }
++        ctx.qsa3_nk_oom = std::min(ctx.qsa3_nk_oom, nk);
++        ctx.qsa3_retry  = 1024;
++        return false;
++    }
++    if (nk >= ctx.qsa3_nk_oom) {
++        ctx.qsa3_nk_oom = INT_MAX; // it fits again
++    }
+     {
+         const int q4 = nk >> 2;
+         const int tk = nh_kv * q4 * 64;
+@@ -979,11 +1005,6 @@ void ggml_cuda_flash_attn_qsa3(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+         CUDA_CHECK(cudaGetLastError());
+     }
+ 
+-    qsa3_scratch<uint32_t> ublk(ctx, (size_t) ngroups * cap);
+-    qsa3_scratch<uint16_t> umask(ctx, (size_t) ngroups * cap);
+-    qsa3_scratch<int>      ucount(ctx, (size_t) ngroups);
+-    qsa3_scratch<int>      srow(ctx, (size_t) n_q * ns);
+-    qsa3_scratch<int>      sflag(ctx, (size_t) n_q);
+     {
+         // rows-kernel dynamic smem: [ns] keys + the nk-bit presence bitmap + 256 scan offsets.
+         // When that does not fit the 48 KiB budget (a very long cache) the kernel falls back to the
+@@ -1031,4 +1052,5 @@ void ggml_cuda_flash_attn_qsa3(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+                 (float          *) dst->data, layout);
+     }
+     CUDA_CHECK(cudaGetLastError());
++    return true;
+ }
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index d3df4594db..3c21879999 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1369,6 +1369,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+     struct ggml_cuda_buffer {
+         void * ptr = nullptr;
+         size_t size = 0;
++        uint64_t capture = 0; // the capture (ctx.n_captures) that freed it, 0 = freed outside a capture
+     };
+ 
+     ggml_cuda_buffer buffer_pool[MAX_BUFFERS] = {};
+@@ -1457,6 +1458,31 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+         // later free down the cudaMalloc path.  A leftover at destruction is reported there.
+     }
+ 
++    bool may_fail = false; // try_alloc: return nullptr on out of memory
++
++    void * try_alloc(size_t size, size_t * actual_size) override {
++        may_fail = true;
++        void * ptr = alloc(size, actual_size);
++        may_fail = false;
++        return ptr;
++    }
++
++    // no ggml_cuda_graph_mem_freed: only this context's captured graphs use these blocks, and the caller has dropped the others
++    void release_idle(uint64_t capture) override {
++        ggml_cuda_set_device(device);
++        for (ggml_cuda_buffer & b : buffer_pool) {
++            if (b.ptr != nullptr && b.capture != capture) {
++                CUDA_CHECK(cudaFree(b.ptr));
++                pool_size   -= b.size;
++                cached_size -= b.size;
++                if (device >= 0 && device < GGML_CUDA_MAX_DEVICES) {
++                    g_pool_mapped[device].fetch_sub(b.size, std::memory_order_relaxed);
++                }
++                b = {};
++            }
++        }
++    }
++
+     // captured CUDA graphs can still use freed buffers, so they must be captured again
+     void invalidate_cuda_graphs() {
+ #ifdef USE_CUDA_GRAPH
+@@ -1619,6 +1645,10 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+                 GGML_LOG_DEBUG(GGML_CUDA_NAME " pool[%d]: retry succeeded\n", device);
+             }
+         }
++        if (err == cudaErrorMemoryAllocation && may_fail) {
++            (void)cudaGetLastError();
++            return nullptr;
++        }
+         CUDA_CHECK(err);
+         *actual_size = look_ahead_size;
+         pool_size += look_ahead_size;
+@@ -1674,6 +1704,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+             if (b.ptr == nullptr) {
+                 b.ptr = ptr;
+                 b.size = size;
++                b.capture = ctx.capturing ? ctx.n_captures : 0;
+                 cached_size += size;
+                 return;
+             }
+@@ -1804,6 +1835,15 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
+         }
+     }
+ 
++    bool may_fail = false; // try_alloc: return nullptr on out of memory
++
++    void * try_alloc(size_t size, size_t * actual_size) override {
++        may_fail = true;
++        void * ptr = alloc(size, actual_size);
++        may_fail = false;
++        return ptr;
++    }
++
+     explicit ggml_cuda_pool_vmm(int device) :
+         device(device),
+         physical_device(ggml_cuda_get_physical_device(device)),
+@@ -1875,6 +1915,9 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
+                 if (band != nullptr) {
+                     return band;
+                 }
++                if (may_fail) {
++                    return nullptr;
++                }
+                 size_t free_b = 0, total_b = 0;
+                 CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+                 GGML_ABORT("HipVMM Failure: out of memory\n"
+@@ -13070,20 +13113,49 @@ static std::vector<ggml_cuda_graph_cluster> ggml_cuda_graph_get_clusters(cudaGra
+ }
+ #endif // USE_CUDA_GRAPH_CLUSTER_CHECK
+ 
+-static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instance, cudaGraph_t cuda_graph, int device) {
++// Instantiating takes device memory outside the pools.  When there is none left, release what this capture does not use, the
++// cached pool blocks it did not touch and the context's other captured graphs (they are captured again), and try once more.
++static void ggml_cuda_graph_instantiate(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph, cudaGraphExec_t * handle, cudaGraph_t cuda_graph) {
++    cudaError_t err = cudaGraphInstantiate(handle, cuda_graph, nullptr, nullptr, 0);
++    if (err == cudaErrorMemoryAllocation) {
++        (void) cudaGetLastError();
++        // a capture on another thread (the counter includes this one) must not see a synchronize
++        std::lock_guard<std::mutex> lock(ggml_cuda_lock);
++        if (ggml_cuda_lock_counter.load(std::memory_order_relaxed) != 1) {
++            CUDA_CHECK(err);
++        }
++        *handle = nullptr;
++        static bool warned = false;
++        if (!warned) {
++            warned = true;
++            GGML_LOG_WARN("%s: device %d is out of memory, releasing cached memory and retrying\n", __func__, cuda_ctx->device);
++        }
++        CUDA_CHECK(cudaDeviceSynchronize());
++        for (auto it = cuda_ctx->cuda_graphs.begin(); it != cuda_ctx->cuda_graphs.end(); ) {
++            it = it->second.get() == graph ? std::next(it) : cuda_ctx->cuda_graphs.erase(it);
++        }
++        for (auto & pool : cuda_ctx->pools[cuda_ctx->device]) {
++            if (pool != nullptr) {
++                pool->release_idle(cuda_ctx->n_captures);
++            }
++        }
++        err = cudaGraphInstantiate(handle, cuda_graph, nullptr, nullptr, 0);
++    }
++    CUDA_CHECK(err);
++}
++
++static void ggml_cuda_graph_update_executable(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph, ggml_cuda_graph_instance & instance, cudaGraph_t cuda_graph) {
+ #ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
+-    std::vector<ggml_cuda_graph_cluster> clusters = ggml_cuda_graph_get_clusters(cuda_graph, device);
++    std::vector<ggml_cuda_graph_cluster> clusters = ggml_cuda_graph_get_clusters(cuda_graph, cuda_ctx->device);
+     if (instance.clusters != clusters) {
+         if (ggml_cuda_graph_debug_enabled()) {
+             GGML_LOG_DEBUG("%s: cluster dims changed, re-instantiating CUDA graph\n", __func__);
+         }
+         CUDA_CHECK(cudaGraphExecDestroy(instance));
+-        CUDA_CHECK(cudaGraphInstantiate(&instance.handle, cuda_graph, nullptr, nullptr, 0));
++        ggml_cuda_graph_instantiate(cuda_ctx, graph, &instance.handle, cuda_graph);
+         instance.clusters = std::move(clusters);
+         return;
+     }
+-#else
+-    GGML_UNUSED(device);
+ #endif // USE_CUDA_GRAPH_CLUSTER_CHECK
+ 
+ #ifdef GGML_USE_HIP
+@@ -13103,7 +13175,7 @@ static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instanc
+             CUDA_CHECK(cudaGraphExecDestroy(instance.handle));
+             instance.handle = nullptr;
+         }
+-        CUDA_CHECK(cudaGraphInstantiate(&instance.handle, cuda_graph, nullptr, nullptr, 0));
++        ggml_cuda_graph_instantiate(cuda_ctx, graph, &instance.handle, cuda_graph);
+         return;
+     }
+ #endif // GGML_USE_HIP
+@@ -13127,7 +13199,7 @@ static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instanc
+         (void)cudaGetLastError();
+         CUDA_CHECK(cudaGraphExecDestroy(instance));
+         instance.handle = nullptr;
+-        CUDA_CHECK(cudaGraphInstantiate(&instance.handle, cuda_graph, nullptr, nullptr, 0));
++        ggml_cuda_graph_instantiate(cuda_ctx, graph, &instance.handle, cuda_graph);
+     } else {
+         GGML_ASSERT(stat == cudaSuccess);
+     }
+@@ -13152,11 +13224,11 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
+     CUDA_CHECK(cudaStreamEndCapture(cuda_ctx->stream(), &cuda_graph));
+ 
+     if (idx < graph->instances.size()) {
+-        ggml_cuda_graph_update_executable(graph->instances[idx], cuda_graph, cuda_ctx->device);
++        ggml_cuda_graph_update_executable(cuda_ctx, graph, graph->instances[idx], cuda_graph);
+     } else {
+         GGML_ASSERT(idx == graph->instances.size());
+         graph->instances.emplace_back();
+-        CUDA_CHECK(cudaGraphInstantiate(&graph->instances[idx].handle, cuda_graph, nullptr, nullptr, 0));
++        ggml_cuda_graph_instantiate(cuda_ctx, graph, &graph->instances[idx].handle, cuda_graph);
+ #ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
+         graph->instances[idx].clusters = ggml_cuda_graph_get_clusters(cuda_graph, cuda_ctx->device);
+ #endif // USE_CUDA_GRAPH_CLUSTER_CHECK
+@@ -13909,6 +13981,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+         }
+ 
+         graph->mem_gen = ggml_cuda_graph_mem_gen(cuda_ctx->device);
++        cuda_ctx->n_captures++;
+         cuda_ctx->capturing = true;   // no arena growth / synchronising allocation may happen from here
+         ggml_cuda_kv_stage_capture_begin(cuda_ctx);   // drain the stage's copy stream OUTSIDE the capture
+         CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
+-- 
+2.53.0
+
