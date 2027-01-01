@@ -31,7 +31,7 @@ still means the same subject after that item is closed and removed from this fil
 
 ## The open list
 
-**Next free handle: `#513`** — take this number for a new row and increment this line.  It is a bookmark, not an
+**Next free handle: `#514`** — take this number for a new row and increment this line.  It is a bookmark, not an
 item: it has no row and no detail section, and the number is a real handle the moment a row takes it.
 
 | # | subject | kind | status |
@@ -41,6 +41,7 @@ item: it has no row and no detail section, and the number is a real handle the m
 | **472** | native FP8 E4M3 for RDNA4: an FP8 weight type (`GGML_TYPE_F8_E4M3`) plus its WMMA GEMM, the activation staging, `GET_ROWS` and the HF conversion path | parked project (feature) (`wip/fp8-support/`) | **PARKED** — builds and is RDNA4-gated, gate 2 fails (0.69x Q8_0); nothing in `patches/` — §472 |
 | **508** | BF16 server-MTP short-arm regression vs F32: prefill -3.6 %, MTP decode -11.4 % on Qwen4 Q4_K_M + external MTP head despite identical output/acceptance | investigation / perf finding | **OPEN** — reproducing on r685 and deciding/fixing is owed before BF16 server-MTP can be called at parity — §508 |
 | **511** | Q4KW Path B prefill gap (~3-4 % relative to the old repacked Path A on Q4_K; still +16-22 % vs stock) | performance follow-up / deferred optimization (`archive/work/q4kw-rdna4-general/`) | **OPEN** — maintainer decision 2026-12-29: defer the repacked-layout prefill gap; Path B (stock decode parity + quant freedom) is the selected design and the gap is only relative to Path A, not stock — §511 |
+| **513** | upstream-rebase-261231 follow-ups: (a) A/B/op-level evaluation of upstream's rewritten HIP WMMA mmq-few kernel (`333ab2e26`, CDNA MFMA + RDNA improvements) vs the delivery's WMMA mmq-few kernel; (b) evaluate upstream's MMVQ config refactor (`8899c4972`: per-arch `mmvq-config-*.cuh`, `k_mode` small-K, `prefetch_dist`) vs delivery MMVQ tables; (c) complete the `ggml_cuda_fusion_count` label set in `ggml-cuda-try-fuse.cu` for `test-fusion` baseline parity | rebase follow-up / measurement | **OPEN** — owed by the 2026-12-31..2027-01-01 upstream re-base (campaign `wip/upstream-rebase-261231`, HOP-2/HOP-4/HOP-5 kept the delivery kernels; no delivery code dropped) — §513 |
 
 **Two allocation mistakes are on the record, and both are left in place because renumbering would break the dated
 records** (the commit messages that cite them are immutable).  The r187-r189 sessions allocated `#190`-`#196` (and
@@ -200,6 +201,16 @@ no numeric or decode regression is acceptable.  WIP only — nothing in `patches
 
 **Record.**  `archive/work/q4kw-rdna4-general/README.md` (session 5 Path A-vs-B measurements), `WORKLOG.md`
 261229.026/.027/.028.
+
+---
+
+### 513. upstream-rebase-261231 follow-ups — three upstream capability deltas kept out of the delivery (measurements owed)
+
+Raised by the 2026-12-31..2027-01-01 upstream re-base onto `2836c22f3` (campaign `wip/upstream-rebase-261231`, carry tree through HOP-5 at `4943bdb97`).  All three are Q2 resolutions (delivery mechanism kept, delivery code not dropped); each needs a measurement or a mechanical completion before upstream's version can be called equivalent.
+
+- **(a) HIP WMMA mmq-few rewrite (`333ab2e26`)** — upstream rewrites the WMMA few-row MMQ kernel family (`mul_mat_q_few_wmma` → `mmq_few_hip_*`) and ports it to CDNA MFMA, with a new src1 quantize layout (`quantize_mmq_few_hip_q8_1_cuda`) and narrow order variants.  The delivery keeps its own WMMA few-row kernel family (wide/multi, few-waves, RDNA3/3.5/4 tuning) and its quantizer.  Owed: an **op-level** A/B (`test-backend-ops perf -o MUL_MAT_ID`, few-row WMMA shapes on gfx1201/gfx1100/gfx1151) plus `test-backend-ops` correctness at the shapes each side serves; adopt only with a measured win and a full shelf of gates.
+- **(b) MMVQ config refactor (`8899c4972`)** — upstream splits the MMVQ configuration into per-arch `mmvq-config-*.cuh` headers with a `ggml_cuda_mmvq_config` struct (`nthreads/occupancy/I/J/vdr/prefetch_dist/k_mode`), adds small-K `k_mode` and GB10 prefetch, and templates `vecdotq.cuh` `vec_dot_*` on `vdr`.  The delivery keeps its own MMVQ kernel/config (`calc_nwarps`/`calc_rows_per_block`, `mmvq-rdna-params.cuh`, `mmvq-vecdot.cuh`).  Owed: evaluate upstream's new RDNA config rows / small-K `k_mode` / `prefetch_dist` rows against the delivery's measured tables (decode + verify widths, `test-backend-ops perf -o MUL_MAT`/`MUL_MAT_ID`), and only then consider adopting the struct.
+- **(c) `test-fusion` parity** — upstream's `0447d8f3f` adds the fusion debug API and ~45 `ggml_cuda_fusion_count` labels.  The API, proc addresses, `graph.disable_fusion` guard and the main labels are ported into `ggml-cuda-try-fuse.cu`; the remaining label sites (RMS/NORM chains, DSV4 post, SSM_CONV state cast, etc.) are not yet all ported.  Owed: complete the labels so `test-fusion` stats match the upstream shape (no AMD CSV baseline exists; CUDA.csv is NVIDIA-only).
 
 ---
 
