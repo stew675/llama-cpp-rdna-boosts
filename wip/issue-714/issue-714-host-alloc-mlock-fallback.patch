@@ -1,0 +1,177 @@
+diff --git a/ggml/src/ggml-host-alloc.cpp b/ggml/src/ggml-host-alloc.cpp
+index aa344d2b4..ef2b379df 100644
+--- a/ggml/src/ggml-host-alloc.cpp
++++ b/ggml/src/ggml-host-alloc.cpp
+@@ -6,7 +6,10 @@
+ // registers on demand.
+ //
+ // Windows (and the `GGML_HOST_ALLOC_DRIVER=1` diagnostic on any platform) uses the backend's
+-// driver-pool hooks behind the same API; no POSIX mmap/register shape there.
++// driver-pool hooks behind the same API; no POSIX mmap/register shape there.  On POSIX a DEVICE
++// allocation whose mlock cannot fit RLIMIT_MEMLOCK also uses the driver pinned pool: a registered
++// but unlocked range is NOT a pin on ROCm (rocm-systems #14771), so continuing with it silently
++// turns a pinned host buffer into a reclaimable one.
+ //
+ // A no-hook build (or a backend that installs no hooks) falls back to PAGEABLE for DEVICE scopes.
+ 
+@@ -16,6 +19,7 @@
+ #include <algorithm>
+ #include <cerrno>
+ #include <cstdint>
++#include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+ #include <mutex>
+@@ -34,6 +38,7 @@
+ #include <malloc.h>
+ #else
+ #include <sys/mman.h>
++#include <sys/resource.h>
+ #include <unistd.h>
+ #endif
+ 
+@@ -121,22 +126,61 @@ ggml_host_alloc_hooks get_hooks() {
+ }
+ 
+ void warn_mlock(ggml_host_alloc * a, size_t len, int err) {
+-    GGML_LOG_WARN("%s: %s: could not mlock %.2f MiB (%s); continuing with an unlocked buffer "
+-                  "(the range is still registered; on ROCm a registered range alone is not a pin)\n",
++    GGML_LOG_WARN("%s: %s: could not mlock %.2f MiB (%s); a registered range alone is not a pin on ROCm\n",
+                   __func__, a->tag.c_str(), (double) len / 1048576.0, strerror(err));
+ }
+ 
+-void lock_extent(ggml_host_alloc * a, ggml_host_alloc_extent & e) {
++// True when this process's RLIMIT_MEMLOCK cannot cover `bytes` more locked pages.  A normal Linux
++// RLIMIT_MEMLOCK is far below the multi-hundred-MiB DEVICE buffers (ROCm_Host, host-expert pool), so
++// the mlock in the POSIX shape fails there.  `mmap + HostRegister` alone is NOT a pin on ROCm
++// (rocm-systems #14771): the pages stay reclaimable and can be re-faulted on the GPU's prefill reads.
++// Detect the finite limit up front and use the driver's real pinned pool instead.
++bool posix_mlock_limit_insufficient(size_t bytes) {
++    if (bytes == 0) {
++        return false;
++    }
++#ifndef _WIN32
++    struct rlimit rl{};
++    if (getrlimit(RLIMIT_MEMLOCK, &rl) != 0 || rl.rlim_cur == RLIM_INFINITY) {
++        return false;
++    }
++    size_t locked = 0;
++#if defined(__linux__)
++    FILE * f = fopen("/proc/self/status", "r");
++    if (f != nullptr) {
++        char line[256];
++        while (fgets(line, sizeof(line), f) != nullptr) {
++            unsigned long long kb = 0;
++            if (sscanf(line, "VmLck: %llu kB", &kb) == 1) {
++                locked = (size_t) kb * 1024u;
++                break;
++            }
++        }
++        fclose(f);
++    }
++#endif
++    if (locked >= (size_t) rl.rlim_cur) {
++        return true;
++    }
++    return bytes > (size_t) rl.rlim_cur - locked;
++#else
++    (void) bytes;
++    return false;
++#endif
++}
++
++bool lock_extent(ggml_host_alloc * a, ggml_host_alloc_extent & e) {
+     if (a->desc.no_lock || e.locked || e.end <= e.begin) {
+-        return;
++        return true;
+     }
+ #ifndef _WIN32
+     if (mlock((char *) a->host + e.begin, e.end - e.begin) != 0) {
+         warn_mlock(a, e.end - e.begin, errno);
+-        return;
++        return false;
+     }
+ #endif
+     e.locked = true;
++    return true;
+ }
+ 
+ bool register_extent(ggml_host_alloc * a, ggml_host_alloc_extent & e, const ggml_host_alloc_hooks & h) {
+@@ -198,7 +242,14 @@ bool map_new_extent(ggml_host_alloc * a, size_t begin, size_t end, const ggml_ho
+ 
+     if (pin_now) {
+         if (a->desc.scope == GGML_HOST_ALLOC_SCOPE_LOCKED || a->device_accessible) {
+-            lock_extent(a, e);
++            const bool locked = lock_extent(a, e);
++            // Device-accessible fixed mappings cannot continue unlocked: the caller falls back to
++            // the driver pinned pool.  A LOCKED (CPU-only) allocation and a growable reservation
++            // keep the historical best-effort behaviour (their lock failure is visible in the WARN
++            // and `locked_bytes()`); a growable reservation cannot be re-backed mid-life.
++            if (!locked && a->device_accessible && !a->growable) {
++                return false;
++            }
+         }
+         if (a->device_accessible && !register_extent(a, e, h)) {
+             GGML_LOG_WARN("%s: %s: HostRegister of %.2f MiB at offset %.2f MiB failed\n", __func__,
+@@ -376,6 +427,22 @@ ggml_host_alloc_t ggml_host_alloc_new(const struct ggml_host_alloc_desc * desc)
+ #endif
+     const bool can_driver = h.driver_alloc != nullptr;
+ 
++    // Preflight the finite RLIMIT_MEMLOCK for a non-growable DEVICE allocation.  Choosing the
++    // driver pool up front avoids an mlock failure that would leave a registered-but-unpinned
++    // range behind (the r715 regression on a normal Linux RLIMIT_MEMLOCK).
++    bool preflight_driver = false;
++#ifndef _WIN32
++    if (!force_driver && wants_dev && !desc->growable && !desc->no_lock && can_driver &&
++            h.register_mem != nullptr) {
++        size_t align_slack = norm_alignment(desc->alignment);
++        if (align_slack < ps) {
++            align_slack = ps;
++        }
++        const size_t size_with_slack = desc->size > SIZE_MAX - 2 * align_slack ? desc->size : desc->size + 2 * align_slack;
++        preflight_driver = posix_mlock_limit_insufficient(size_with_slack);
++    }
++#endif
++
+     enum { BK_PAGEABLE, BK_DRIVER, BK_POSIX } bk = BK_PAGEABLE;
+     if (scope == GGML_HOST_ALLOC_SCOPE_PAGEABLE) {
+         bk = BK_PAGEABLE;
+@@ -384,6 +451,11 @@ ggml_host_alloc_t ggml_host_alloc_new(const struct ggml_host_alloc_desc * desc)
+         bk = can_driver ? BK_DRIVER : BK_PAGEABLE;
+     } else if (scope == GGML_HOST_ALLOC_SCOPE_LOCKED) {
+         bk = BK_POSIX;
++    } else if (preflight_driver) {
++        bk = BK_DRIVER;
++        GGML_LOG_INFO("%s: %s: mlock of %.2f MiB exceeds RLIMIT_MEMLOCK; using the driver pinned pool\n",
++                __func__, desc->tag != nullptr ? desc->tag : "host-alloc",
++                (double) desc->size / 1048576.0);
+     } else {
+         // DEVICE / DEVICE_RO: no hooks => no device accessibility, fall back to PAGEABLE
+         bk = (can_driver && h.register_mem != nullptr) ? BK_POSIX : BK_PAGEABLE;
+@@ -493,6 +565,15 @@ ggml_host_alloc_t ggml_host_alloc_new(const struct ggml_host_alloc_desc * desc)
+             if (!map_new_extent(a, 0, cap, h, pin_now)) {
+                 free_alloc(a, h);
+                 delete a;
++#ifndef _WIN32
++                // An mlock/registration failure on a fixed DEVICE mapping must not degrade to an
++                // unlocked userptr range: retry with the driver's pinned pool.
++                if (wants_dev && can_driver && !driver_forced() && !desc->driver_pool) {
++                    ggml_host_alloc_desc retry = *desc;
++                    retry.driver_pool = true;
++                    return ggml_host_alloc_new(&retry);
++                }
++#endif
+                 return nullptr;
+             }
+             if (a->device_accessible) {
+@@ -566,7 +647,9 @@ bool ggml_host_alloc_pin(ggml_host_alloc_t a) {
+     const ggml_host_alloc_hooks h = get_hooks();
+     for (auto & e : a->extents) {
+         if (a->desc.scope == GGML_HOST_ALLOC_SCOPE_LOCKED || a->device_accessible) {
+-            lock_extent(a, e);
++            if (!lock_extent(a, e) && a->device_accessible) {
++                return false;
++            }
+         }
+         if (a->device_accessible && !register_extent(a, e, h)) {
+             return false;
