@@ -1878,7 +1878,7 @@ runtime hit rate over `>= 1000` accesses, and low Windows commit headroom.  Sinc
 per-stream doorbell slots (up to 4 streams, further streams fail soft to GPU), invalidates captured
 graphs on topology/steady-DMA/fault changes, fences host-pool slot eviction against CPU readers, and
 recomputes CPU-delegated rows on the GPU (0-ULP) when a delegated op times out, is invalid or
-overflows.  Gate: `scripts/gate-moe-cpu-pool.sh` (gate 87).
+overflows.  Gate: `scripts/gate-moe-cpu-pool.sh` (gate 87).  **r728 (contributor PR #712):** on concrete `gfx1200`/`gfx1201` the `Q4_K`, `IQ3_S` and `IQ2_S` CPU kernels are bit-identical to the GPU path (the doorbell page is 65152 B, `out_buf` 9984 floats, fused GLU activation runs on the GPU in `wait_acc_kernel` and fails closed on shapes it cannot wave); `Q6_K`/`Q8_0` keep the original CPU kernels and `gfx1100`/`gfx1151` keep the generic route, so the default remains OFF and greedy purity is still not guaranteed for those types/arches.
 
 | variable | default | class | what it does |
 |---|---|---|---|

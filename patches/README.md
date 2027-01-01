@@ -53,6 +53,51 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 270101.015 amendment (r728, contributor PR #712, register @zhq445078388): RDNA4 CPU-miss pool exact parity (`Q4_K`/`IQ3_S`/`IQ2_S`) and per-device route isolation (`0001` + `0016`)
+
+**What it carries.**  The opt-in CPU-miss pool's RDNA4 exact-parity series, still default
+`MOE_CPU_MISS_POOL=0` (no default-on promotion; the maintainer's r662 decision stands):
+* **block `0001`**: new `moe-cpu-pool-q4k-rdna4.h` and `moe-cpu-pool-iq-rdna4.h` add scalar and AVX2+FMA
+  CPU vec-dot kernels for `Q4_K` (VDR4) and `IQ3_S`/`IQ2_S` (VDR2) matching gfx1201 wave32 4-group K
+  accumulation and the 16->8->4->2->1 butterfly reduction bit-for-bit (0 ULP); `moe-cpu-pool-plan.h`
+  adds the concrete `gfx1200`/`gfx1201` `gcnArchName` allowlist (`moe_cpu_parse_amd_exact_arch`,
+  `moe_cpu_pool_select_task_route`, `moe_cpu_device_route_caps`, bench cache key), the route-scoped
+  legacy `MOE_CPU_POOL_LEGACY_OUT_BUF_FLOATS = 8192` cap (only `RDNA4_V1` uses
+  `MOE_CPU_POOL_OUT_BUF_FLOATS = 9984`), the multi-wave GPU-GLU geometry helpers
+  (`moe_cpu_pool_gpu_glu_wave_cap`/`_range`/`_job_out_off`, fail-closed `moe_cpu_pool_glu_requires_gpu_act`,
+  `moe_cpu_pool_validate_host_glu_route`) and `MOE_CPU_DOORBELL_FLAG_GPU_GLU`; `moe-cpu-pool-kernels.h`
+  threads `q4k_order`/`iq_order`/`emit_raw_glu_dots` through the dispatchers and worker tasks;
+  `moe-cpu-pool.cu` grows the doorbell page to 65152 B (`< 64 KiB`), adds `op_flags`/`job_begin`/`job_count`
+  to cache line 0, publishes raw `[up, gate]` dots for multi-wave GPU activation (`wait_acc_kernel` calls
+  `ggml_cuda_op_glu_single`), isolates the legacy 8192-float cap per route in planner/publisher/host
+  validation, and exports `moe_cpu_pool_device_coop_route(device, wtype)`; `moe-cpu-pool.h` adds the
+  declaration and the `glu_op`/`glu_limit` fields to `moe_cpu_pool_launch_ctx`;
+  `tests/test-moe-cpu-pool.cpp` adds the Q4_K/IQ3_S/IQ2_S 0-ULP, multi-wave GPU-GLU, route/capacity
+  isolation and five new `--falsify*` modes (all six negative modes RC=1).
+* **block `0016`**: `ggml/src/ggml-cuda/moe-expert-cache.cu` `cpu_pool_table_max_jobs_locked()` passes the
+  per-device cooperative route flag into `moe_cpu_pool_max_jobs_for_shape`, so only `RDNA4_V1` tables get
+  the 9984-float cap; non-RDNA4 routes (`gfx12-generic`, `gfx1100`, `gfx1151`, CUDA, unsupported quants)
+  keep the legacy 8192-float single-wave/paired limits.
+  No new env var, CLI option, `#define`, hub-header edit, `TODO` or numeric row; the feature remains
+  opt-in default OFF (`r642-moe-cpu-miss-pool`).  **Parity scope:** exact on concrete `gfx1200`/`gfx1201`
+  for `Q4_K`, `IQ3_S` and `IQ2_S` only; `Q6_K`/`Q8_0` keep the original CPU kernels (measured
+  `Qwen3.6-35B-A3B UD-Q6_K` KLD 0.001158 / 96.825 % with the pool active; `UD-Q4_K_M` 0.000161 / 99.206 %
+  from its 3 `Q6_K` down tables) and `gfx1100`/`gfx1151` stay on the generic route.  `gfx1200` is
+  allowlisted as the RDNA4 sibling target but is not validated on silicon here.
+
+**Placement and validation.**  PR #712 merged into `main` (`f8f7ace1`), submission moved to
+`archive/work/pr-712-moe-cpu-pool-rdna4-parity-r728/RESOLUTION.md`; folded by
+`scripts/fold-into-blocks.py --fix-whitespace` onto r727 (`base` `2836c22f3`, old tip `fdfde7fbb`):
+`0001` seven files (the two new headers as explicit owners; last-touch none) and `0016`
+`moe-expert-cache.cu` (last-touch).  Internal round-name/PR-number comments cleaned on fold.  Release
+`v20-2836c22f3-r728` (tree `0a9dd24b56616c0d1720c144b7cec35935a9334f`, derived tip `ae1bafa1e`).
+`validate-set.sh`, whole-set builds on gfx1201/gfx1100/gfx1151, `test-moe-cpu-pool` (default PASS + six
+`--falsify*` RC=1 on all three; scalar build PASS), gate 87 PASS on gfx1201, and live RDNA4 parity
+(`Qwen4 Q4_K_M` 128/256-token hash + KLD equal to the OFF-vs-OFF floor / 100.000 %; `Qwen4 IQ3_S`
+256-token hash + KLD 100.000 % and 2-device `-sm tensor`; `Flash-Next IQ3_S` IQ3_S/IQ2_S KLD
+0.000000 / 100.000 %) -- full gate and cross-arch results in `WORKLOG.md` 270101.015 and
+`benchmarks/2027-01-01-pr712-moe-cpu-pool-rdna4-parity.md`.  Contributor Windows arms remain theirs.
+
 ### 270101.013 amendment (r727, contributor PR #711, register @zhq445078388): MoE `cpu_ids_dev` cross-stream init order and rollback (`0016` + `0018`)
 
 **What it carries.**  In `ggml/src/ggml-cuda/moe-expert-cache.cu` `alloc_all_locked()`, the opt-in CPU-miss pool's cold sizing loop published `t.cpu_ids_dev` / `cpu_ids_cap` / `cpu_ids_host` immediately after `cudaMemset(..., 0xFF)` was enqueued on the legacy default stream (stream 0, not implicitly ordered with ggml-cuda's `cudaStreamNonBlocking` compute streams), published the device pointer before `cpu_ids_host.assign()` (so a host `bad_alloc` left a half-initialised table with an escaping exception), ignored the `cudaMemset` result and had no sync-failure rollback.  The patch pre-counts eligible tables and reserves `init_pending` before any GPU allocation, pre-allocates each table's host shadow before `cudaMalloc`, protects uncommitted device buffers with a local RAII guard (free + clear all four table fields on failure/exception), synchronises the default stream once per device on the cold path only and commits `cpu_ids_dev`/`cap`/`host`/`dirty` via a `noexcept` swap.  Default `MOE_CPU_MISS_POOL` unset/`0` skips the block entirely (`moe_cpu_pool_disabled_by_env()`); no new env var, CLI option, `#define`, hub-header edit, block or numeric row.  `tests/test-moe-cpu-ids-init.cpp` is the Release-active 64-check mock state-machine contract (unit logic mirror; three `--legacy*` counterexamples RC=1), added to the required offline ctest list (ten delivery tests); the production oracle is gate 87 plus the three-arch build.  No block added/renumbered/retired, `0300` unchanged.
@@ -5981,6 +6026,8 @@ The 261209.009 amendment above has the mechanism and the Windows evidence.
 
 ### `0001` — F1 · the CUDA backend scaffolding
 
+**r728 amendment (contributor PR #712, register @zhq445078388).**  New `moe-cpu-pool-q4k-rdna4.h` / `moe-cpu-pool-iq-rdna4.h` exact RDNA4 (`gfx1200`/`gfx1201`) `Q4_K`/`IQ3_S`/`IQ2_S` CPU vec-dots; `moe-cpu-pool-plan.h` route allowlist/`gcnArchName` guard, legacy 8192-float cap isolation, multi-wave GPU-GLU geometry and fail-closed validators; `moe-cpu-pool-kernels.h` order/raw-dot threading; `moe-cpu-pool.cu` 65152 B doorbell page, `out_buf` 9984, multi-wave `wait_acc_kernel` GPU activation, route-scoped capacity validation; `moe-cpu-pool.h` route accessor + `glu_op`/`glu_limit`; `tests/test-moe-cpu-pool.cpp` adds the 0-ULP/multi-wave/route-isolation arms and five `--falsify*` modes.  Feature remains opt-in default OFF; parity covers `Q4_K`/`IQ3_S`/`IQ2_S` on RDNA4 only.  Details/evidence: 270101.015 amendment above, gate 87.
+
 **r573 amendment (contributor PR #566, @zhq445078388).** `stage_upload` / `stage_gather` carry `tail_zero` and zero the trailing row-padding bytes on the copy stream before recording the done event on every fill path; `H2D_STAGE_TAIL_RESERVE = 2048` raises `h2d_stage_bound`.
 *+14627 / −2588 · 90 files · absorbed r382 10 (30 %), 14 (26 %), 12 (7 %)*
 
@@ -8154,6 +8201,8 @@ since r436 the `devpool*` pair on a faked ceiling), `gate-host-pool.sh` (discret
 arithmetic and the kill switch's ordering, issue #435), @dolmario (the Windows/WDDM pool accounting, issue #439).
 
 ### `0016` — F6 · the server
+
+**r728 amendment (contributor PR #712, register @zhq445078388).**  `ggml/src/ggml-cuda/moe-expert-cache.cu` `cpu_pool_table_max_jobs_locked()` passes the per-device cooperative route flag (`moe_cpu_pool_device_coop_route`) into `moe_cpu_pool_max_jobs_for_shape`, so only `RDNA4_V1` tables get the 9984-float cap; every non-RDNA4 route keeps the legacy 8192-float limits.  Still opt-in, default OFF.  Details/evidence: 270101.015 amendment above, gate 87.
 
 **r727 amendment (contributor PR #711).**  `ggml/src/ggml-cuda/moe-expert-cache.cu`: `alloc_all_locked()`'s cold `cpu_ids_dev` init (opt-in CPU-miss pool) pre-allocates the host shadow before `cudaMalloc`, protects uncommitted device buffers with a local RAII rollback guard, syncs the legacy default stream once per device before the `noexcept` publish commit, and fails soft on allocation/memset/sync failure; default `MOE_CPU_MISS_POOL=0` skips the block.  Details/evidence: 270101.013 amendment above, gate 87.
 

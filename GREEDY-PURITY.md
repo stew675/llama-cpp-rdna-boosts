@@ -4300,12 +4300,24 @@ arm (no short-run guard needed); `gate-park-idle-slots` and `llama-server -np 4`
 healthy with embedded auto == off text; prefill 128K neutral; gate 87 + release ladder PASS.  The
 campaign and TODO #501 are retired; the feature remains opt-in default OFF.
 
+**r728 partial exact parity (contributor PR #712).**  On concrete `gfx1200`/`gfx1201` (wave32, matching
+build flags) the pool takes an `RDNA4_V1` route for `Q4_K`, `IQ3_S` and `IQ2_S` whose CPU kernels reproduce
+the GPU's VDR / 4-group K accumulation and 16->8->4->2->1 butterfly bit-for-bit (live: `Qwen4 Q4_K_M`
+128/256-token greedy hash identical and `-ub 8` KLD equal to the OFF-vs-OFF floor / 100.000 %; `Qwen4
+IQ3_S` 256-token hash identical, KLD 100.000 %, 2-device `-sm tensor`; `Flash-Next IQ3_S` IQ3_S/IQ2_S
+KLD 0.000000 / 100.000 %); fused GLU activation is deferred to the GPU (`wait_acc_kernel`) and fails
+closed instead of using CPU `std::exp`.  This does **not** change the default: `Q6_K` and `Q8_0` remain
+the original divergent CPU kernels (measured `Qwen3.6-35B-A3B UD-Q6_K` KLD 0.001158 / 96.825 % with the
+pool active; `UD-Q4_K_M` 0.000161 / 99.206 % from its 3 `Q6_K` down tables), `gfx1100`/`gfx1151` keep the
+generic route, and `MOE_CPU_MISS_POOL` stays opt-in default OFF pending the remaining parity work.
+
 Record: `WORKLOG.md` 261225.026, 261226.004 and 261227.007; `benchmarks/2026-12-25-pr645-moe-cpu-miss-pool.md`,
 `benchmarks/2026-12-26-pr657-moe-cpu-overlap-hardening.md` and
 `benchmarks/2026-12-27-todo501-moe-cpu-pool-linux-validation.md`; `archive/work/pr-645-moe-cpu-miss-pool-r635/`,
 `archive/work/pr-657-moe-cpu-overlap-hardening-r646/` and `archive/work/moe-cpu-overlap-r662/`;
 `ENVIRONMENT.md`/`DIAGNOSTIC.md` §69; `scripts/gate-moe-cpu-pool.sh` (gate 87);
 `scripts/numeric-defaults.tsv` `r642-moe-cpu-miss-pool`; `INVARIANTS.md` r642/r648/r662.
+Record (r728): `WORKLOG.md` 270101.015; `benchmarks/2027-01-01-pr712-moe-cpu-pool-rdna4-parity.md`; `archive/work/pr-712-moe-cpu-pool-rdna4-parity-r728/`.
 
 
 ## 131 (r650, contributor PR #658, block `0016`) — the RDNA3_0 head-128 GQA-16 attention over `iq4_nl` K/V is a lossy numerical arm; ship it opt-in default OFF

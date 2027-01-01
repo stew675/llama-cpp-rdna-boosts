@@ -3183,7 +3183,11 @@ active CPU/GPU arithmetic is intentionally not greedy-identical (`GREEDY-PURITY.
 0.001368 / 98.413 %, active text differs on some shapes; `INVARIANTS.md` r662).  The mode switch and
 all tuning values are catalogued in [`ENVIRONMENT.md`](ENVIRONMENT.md) §69.  Gate 87
 `scripts/gate-moe-cpu-pool.sh` pins the default-off inertness, the opt-in mechanism/census, the
-auto-oracle startup bench and the 0-ULP GPU fallback.  One diagnostic test hook lives here:
+auto-oracle startup bench and the 0-ULP GPU fallback.  Since r728 (contributor PR #712) the pool takes
+an `RDNA4_V1` route on concrete `gfx1200`/`gfx1201` where `Q4_K`/`IQ3_S`/`IQ2_S` are bit-identical to
+the GPU path (65152 B doorbell, multi-wave GPU GLU handoff, legacy 8192-float cap isolated to
+non-RDNA4 routes and `gfx12-generic` rejected by a concrete `gcnArchName` guard); `Q6_K`/`Q8_0` and
+`gfx1100`/`gfx1151` remain non-exact and the default stays OFF.  One diagnostic test hook lives here:
 
 | variable | default | class | what it does |
 |---|---|---|---|
