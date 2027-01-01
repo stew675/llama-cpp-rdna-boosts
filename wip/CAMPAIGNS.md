@@ -1,3 +1,9 @@
+> **ACTIVE (2027-01-01): upstream re-base campaign `upstream-rebase-261231`** — re-basing the `v20-96585a55b-r722`
+> delivery onto the 2027-01-01 upstream snapshot `2836c22f3` (139 commits, 87 shared files) by the ping-pong ladder;
+> HOP-1..HOP-5 carried (98/139), carry tree `2fa132693d7562f68d0d56d7c64ad1e341dc4470` on `4943bdb97`, each hop green on
+> the local ladder; tracked by GitHub issue #710; `TODO` #513 holds three Q2-deferred upstream capabilities.  Not a
+> delivery change yet (no re-cut, no release); see `upstream-rebase-261231/README.md` and `HANDOFF.md`.
+
 > **ARCHIVED (2026-12-31, r722): PR #709 `low-memory-r720` landed in blocks `0014` + `0019`** --
 > contributor PR #709 (`@briansp2020` `register`) merged into `main` (`db64fab3`) and folded by last-touch with
 > explicit QSA owners: `0014` (`common-context.cuh`, `fattn-qsa.{cu,cuh}`, `fattn-qsa3.cu`) adds the QSA3
