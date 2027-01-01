@@ -1,4 +1,4 @@
-From aac87ed7dd3d1544c9256ad47e63b57854e28f63 Mon Sep 17 00:00:00 2001
+From de1090b6e545d2e0bd70428377ccf69f94f9aa67 Mon Sep 17 00:00:00 2001
 From: stew675 <stew675@users.noreply.github.com>
 Date: Tue, 15 Dec 2026 09:03:03 -0600
 Subject: [PATCH 19/20] rdna-boosts: block 0019: two-lane prefill for a
@@ -100,8 +100,8 @@ kill-switch arms); no new env var, option or #define.
  ggml/src/ggml-cuda/ggml-cuda.cu      | 1126 +++++++++----
  ggml/src/ggml-rpc/ggml-rpc.cpp       |    3 +
  include/llama.h                      |   17 +
- src/llama-context.cpp                |   92 +-
- src/llama-context.h                  |   39 +
+ src/llama-context.cpp                |   96 +-
+ src/llama-context.h                  |   41 +-
  src/llama-cparams.h                  |    3 +
  src/llama-ext.h                      |   23 +
  src/llama-model.cpp                  |  102 +-
@@ -112,7 +112,7 @@ kill-switch arms); no new env var, option or #define.
  tools/server/README.md               |   14 +-
  tools/server/server-context.cpp      |  120 +-
  tools/server/server-slot-sched.cpp   |    1 +
- 26 files changed, 3652 insertions(+), 395 deletions(-)
+ 26 files changed, 3655 insertions(+), 398 deletions(-)
 
 diff --git a/common/arg.cpp b/common/arg.cpp
 index eeed501be..d312ac577 100644
@@ -5305,7 +5305,7 @@ index 54e9ab35f..014664da2 100644
  
      // r143: the inverse of the preflight -- the model that registered host-resident expert tables is going
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 1d5ed88f2..cc2e43e47 100644
+index 1d5ed88f2..d2df79eb2 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -733,6 +733,55 @@ llama_context::llama_context(
@@ -5412,6 +5412,24 @@ index 1d5ed88f2..cc2e43e47 100644
      if (drop_now && lane == 0) {
          ggml_backend_sched_drop_buffers(sched.get());
          // re-reserve the widest post-prefill (verify) layout so the first decode graphs fit.
+@@ -4641,7 +4715,7 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
+ 
+     // the graph is no longer allocated if a context that shares the compute buffers reallocated them
+     const bool allocated = (lane == 0)
+-        ? (arena_ptr->allocated && arena_ptr->on_main == on_main && arena_ptr->sched_owner == sched_ub &&
++        ? (arena_ptr->allocated && arena_ptr->on_main == on_main && arena_ptr->sched_owner == sched.get() &&
+            (!on_main || gf_res_prev_active == res))
+         : (act == res);
+     if (!graph_reuse_disable && !skip_reuse_for_pipeline && allocated && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched_ub)) {
+@@ -4721,7 +4795,7 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
+         if (lane == 0) {
+             arena_ptr->allocated = true;
+             arena_ptr->on_main = on_main;
+-            arena_ptr->sched_owner = sched_ub;
++            arena_ptr->sched_owner = sched.get();
+             if (on_main) {
+                 gf_res_prev_active = res;
+             }
 @@ -5470,6 +5544,20 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
      const uint32_t n_tokens_all  = balloc->get_n_tokens();
      const uint32_t n_outputs_all = balloc->get_n_outputs();
@@ -5450,7 +5468,7 @@ index 1d5ed88f2..cc2e43e47 100644
          /*.n_sampler                   =*/ 0,
          /*.ctx_other                   =*/ nullptr,
 diff --git a/src/llama-context.h b/src/llama-context.h
-index 86a7cf7bc..ab81698a3 100644
+index 86a7cf7bc..688d01096 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
 @@ -77,6 +77,7 @@ struct llama_context {
@@ -5548,7 +5566,14 @@ index 86a7cf7bc..ab81698a3 100644
      ggml_backend_sched_ptr sched_alt;
      bool                   sched_alt_in_use = false;
  
-@@ -696,6 +731,7 @@ private:
+@@ -690,12 +725,13 @@ private:
+     struct gf_res_arena {
+         llm_graph_result_ptr   res;
+         ggml_backend_sched_ptr sched;             // created on first use, kept when the arena takes a new topology
+-        ggml_backend_sched_t   sched_owner = nullptr; // the scheduler the graph was allocated in
++        ggml_backend_sched_t   sched_owner = nullptr; // the top-level scheduler (active `sched`) the arena's graph belongs to
+         bool                   on_main   = false; // the last graph of res was allocated in the main scheduler
+         bool                   allocated = false; // res is allocated in that scheduler
          uint64_t               last_used = 0;
      };
      std::vector<gf_res_arena> gf_res_prev;

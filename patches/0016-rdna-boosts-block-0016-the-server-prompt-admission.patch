@@ -1,4 +1,4 @@
-From 7c7af001ef206a3fc6c29569609a0829ae6517f3 Mon Sep 17 00:00:00 2001
+From cfb24d12a3d912c40c5a82cce17544fa2025bdb5 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:55 -0600
 Subject: [PATCH 16/20] rdna-boosts: block 0016: the server: prompt admission,
@@ -298,7 +298,7 @@ again; an older conversation is evicted instead.  `tools/server/tests/unit/test_
  ggml/src/ggml-cuda/ggml-cuda.cu               | 6766 +++++++++++++++--
  ggml/src/ggml-cuda/graph.cuh                  |    7 +-
  ggml/src/ggml-cuda/inkling2.cu                |   23 -
- ggml/src/ggml-cuda/mm.cu                      |   15 +-
+ ggml/src/ggml-cuda/mm.cu                      |   23 +-
  ggml/src/ggml-cuda/mm.cuh                     |    3 +-
  ggml/src/ggml-cuda/mmb.cu                     | 1424 +++-
  ggml/src/ggml-cuda/mmq-few.cu                 |  119 +-
@@ -337,7 +337,7 @@ again; an older conversation is evicted instead.  `tools/server/tests/unit/test_
  tools/server/server-slot-sched.h              |   61 +
  tools/server/server-task.h                    |    9 +-
  .../tests/unit/test_kv_keep_only_active.py    |  131 +-
- 68 files changed, 20601 insertions(+), 1987 deletions(-)
+ 68 files changed, 20608 insertions(+), 1988 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/allreduce-module.h
  create mode 100644 ggml/src/ggml-cuda/allreduce-q8.cuh
  create mode 100644 ggml/src/ggml-cuda/dflash-conv.cu
@@ -17832,7 +17832,7 @@ index b1a457de7..303c9b77d 100644
 -    }
 -}
 diff --git a/ggml/src/ggml-cuda/mm.cu b/ggml/src/ggml-cuda/mm.cu
-index 11404f89b..9739cc693 100644
+index 11404f89b..8b3c7bff4 100644
 --- a/ggml/src/ggml-cuda/mm.cu
 +++ b/ggml/src/ggml-cuda/mm.cu
 @@ -649,9 +649,10 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
@@ -17875,7 +17875,17 @@ index 11404f89b..9739cc693 100644
          MMB_T(ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr), 5);
          return scale_fold;
      }
-@@ -1414,7 +1415,7 @@ bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
+@@ -1401,7 +1402,8 @@ bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
+             ggml_cuda_should_use_mmvf(src0, src1, cc, warp_size, dst->ne[2], /*mul_mat_id =*/ true)) {
+         return false;
+     } else if (dst->ne[2] <= MMVQ_MAX_BATCH_SIZE && mmvf_src1_ok(src0, src1) &&
+-            GGML_CUDA_CC_IS_AMD(cc) && src0->ne[0] % 2 == 0) {
++            ((GGML_CUDA_CC_IS_AMD(cc) && src0->ne[0] % 2 == 0) ||
++             ggml_cuda_should_use_mmvf(src0, src1, cc, warp_size, dst->ne[2], /*mul_mat_id =*/ true))) {
+         // the even-column test is upstream's MMVF requirement, and it must be modelled here too: this
+         // predicate has to return true EXACTLY when ggml_cuda_mul_mat_id() falls through to the
+         // sort/scatter fallback (the assert on that path checks it, and CUDA-graph capture depends on it).
+@@ -1414,7 +1416,7 @@ bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
          return false;
      }
  
@@ -17884,7 +17894,20 @@ index 11404f89b..9739cc693 100644
          return false;
      }
  
-@@ -1675,7 +1676,7 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+@@ -1637,7 +1639,12 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+                 if (moe_cache_has_prefill_l1_staged()) {
+                     moe_cache_materialize_prefill_l1(src0->data, ctx.device, ctx.stream());
+                 }
++                ggml_cuda_mul_mat_vec_f(ctx, src0, src1, ids, dst);
++                return false;
+             } else if (ggml_cuda_should_use_mmvf(src0, src1, cc, warp_size, ne2, /*mul_mat_id =*/ true)) {
++                if (moe_cache_has_prefill_l1_staged()) {
++                    moe_cache_materialize_prefill_l1(src0->data, ctx.device, ctx.stream());
++                }
+                 ggml_cuda_mul_mat_vec_f(ctx, src0, src1, ids, dst);
+                 return false;
+             }
+@@ -1675,7 +1682,7 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
              return false;
          }
  
