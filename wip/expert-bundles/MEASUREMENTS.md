@@ -34,10 +34,10 @@ Raw logs stay local; extracted numbers, commands and hashes are committed here.
 |---|---|
 | date (local) | 2027-01-01 |
 | hostname / box | `radix` (primary gfx1201 box) |
-| deliverable branch / tip | `wip/expert-bundles` / `9be5c2068a0f844142dd9fd5c34126f8958acb5c` before this session's docs commit |
-| code branch / tip | `wip/expert-bundles` / `d4d3a0e231ba5a6e66ef4d2d0eada5a6000592de` (no campaign code commits; same tree as `rdna-boosts`) |
+| deliverable branch / tip | `wip/expert-bundles` / `73b8d298b7e955a3c10cabee5b1a3e3a8eed05d3` before this session's docs commit |
+| code branch / tip | `wip/expert-bundles` / `d01ed3e0d` (Stage 2 bundle code; tree `421aa5c2ba8f63ee18f5061526207bb96f15c770`) |
 | `release.json` release / base / base_tree / tree / tip | `v20-2836c22f3-r726` / `2836c22f3` / `a553bb5e775933583361db8f88d8ce9431acfbb2` / `8ac8d684755bd1f192c350e31b86b8ed9e7dd20c` / `d4d3a0e23` |
-| `~/llama.cpp` HEAD / HEAD^{tree} | `d4d3a0e231ba5a6e66ef4d2d0eada5a6000592de` / `8ac8d684755bd1f192c350e31b86b8ed9e7dd20c` |
+| `~/llama.cpp` HEAD / HEAD^{tree} | `d01ed3e0d` / `421aa5c2ba8f63ee18f5061526207bb96f15c770` |
 | GPU / driver / ROCm | 1 usable device: AMD Radeon AI PRO R9700 (gfx1201), 32,624 MiB VRAM reported by ggml (iGPU gfx1036 filtered out by the arch server); kernel/driver `7.3.11-300.fc45.x86_64`; ROCm 10.2.0 (`/opt/rocm-10.2.0-gfx120X`, libamdhip64 7.17.26434) |
 | RAM / CPU | 93 GiB RAM (~80 GiB available); AMD Ryzen 7 9800X3D 8-Core / 16 threads |
 | model file(s) + sha256 | target `NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` (53,382,640,032 B) sha256 `ddd9c24d20d8d7b0d7c0a0f20a57f547eb09296ad45817645e0c3a2baa1d6347`; draft `mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` (3,530,462,432 B) sha256 `36ce093d088dd22895b633231b15a126de621ebe18b4b9d68d5d222734b51b19`; heatmap `...moe-heatmap` (233,888 B) sha256 `14b2fca5218d4308c796dda1dcf5b227a2c62a3b080a4244d307ffd392fb7d78` |
@@ -143,10 +143,82 @@ Trace analysis (Stage 1; tool `wip/expert-bundles/tools/analyze-trace.py`, stdli
   (MTP −7 % at lme32, −29 % at lme8).  Justified after Stage 3 only if spill shapes are a target; no miss stream to
   predict on the runme mirror.
 
+## 3b. Stage 2 — logical expert bundles (session-03-stage2)
+
+**Code (`~/llama.cpp` `wip/expert-bundles`, commit `d01ed3e0d`, tree
+`421aa5c2ba8f63ee18f5061526207bb96f15c770`):** conservative sibling bundle registry in
+`ggml/src/ggml-cuda/moe-expert-cache.cu` (+ header env note):
+* `table_t.bundle_id`, `g_bundles` keyed by `(layer, device)`; joins `ffn_gate_exps` + `ffn_up_exps` +
+  `ffn_down_exps` siblings when `n_experts`, `expert_bytes`, `host_bytes`, `wtype` and split/fused geometry
+  match (transposed `ne0` is allowed, since up/down shapes are transposed by design).  Declines and records
+  reasons for fused (`n_slices != 0`), split-axis/`host_pitch`/`src_off`/`host_bytes != expert_bytes`,
+  `need_full`, unsupported `_exps` roles, duplicate roles, and geometry/`n_experts` mismatch.  Per-table
+  fallback is unchanged.
+* `MOE_EXPERT_BUNDLE=0` kill switch (default ON on the campaign branch) disables the registry, sibling
+  joins, expansion and row ordering, restoring per-table behaviour; the `-lv 4` census still prints
+  `expert bundles (OFF (MOE_EXPERT_BUNDLE=0))` with zero activity counters.
+* Access path: `decode_run_access_waves` now wraps the existing wave engine with (a) stable row-aware id
+  ordering (rows served descending; duplicates counted only when dedup is off) for bundled targets, and
+  (b) eager-path sibling-target expansion guarded off for a sibling with a published remap/promise
+  (`remap_n_used != 0 || taken_cpy != nullptr || dr_last_ids != nullptr`).  In the default device-remap path,
+  `moe_cache_remap_dev` joins bundle siblings into the same remap kernel launch and `devremap_submirror_repair_batch`
+  passes them as one set of targets to `decode_run_access_waves`, so one logical repair wave covers the bundle.
+  Per-table arena/slots/residency maps are unchanged (shared paired slots remain Stage 4).
+* `-lv 4` bundle census names every bundle (layer/dev/n_experts/geometry/roles/table ids), every decline with
+  its reason, and activity counters (`sibling_targets`, `row_order`, `serial_accesses`, `remap_siblings`,
+  `bundle_waves`/experts/MiB).
+
+**Census findings on NemoChonk MXFP4 (`-lv 4`, MTP-3, 8192 prompt, `-n 1024`, no `-lv` text arms separate):**
+* **27 bundles, 54/56 tables bundled** (target layers `L3,L4,L5,L7,L8,L9,L10,L12,L13,L14,L15,L17,L18,L19,L20,
+  L22,L23,L24,L25,L27,L28,L29,L30,L32,L33,L34,L36`); 2 declines: layer `37` up `mxfp4` vs down `wtype=NONE`
+  (`incompatible geometry/n_experts with sibling table(s)` — conservative per-table fallback kept).
+* Pairs are `ffn_up_exps.weight` + `ffn_down_exps.weight`, `n_experts=512`, `expert_bytes=host_bytes=1671168`,
+  `wtype=mxfp4`; no `ffn_gate_exps` on this model.
+* Mirror default: `sibling_targets=27`, `row_order=9331/9331` reorders, `serial_accesses=379040`,
+  `remap_siblings=54`; `bundle_waves=0` (full pinned L2 mirror has no disk-backed parallel wave, as in Stage 0).
+* `-lme 32` spill: `bundle_waves=692` / `1907` experts / `3039.3 MiB` (total parallel decode: `751` waves /
+  `2103` experts / `3351.7 MiB`); `-lme 8` spill: `bundle_waves=3114` / `10506` experts / `16743.9 MiB`
+  (total parallel decode: `3237` waves / `10995` experts / `17523.3 MiB`) — the bundle path really fires on the
+  spill shapes.
+* Mirror default census vs `MOE_EXPERT_BUNDLE=0`: `h 0.9571 (728823/761510)` vs `0.9570 (728275/760970)`;
+  fills `40678` vs `40680`; evictions `10422` vs `10424`; H2D `38.39` vs `38.40 MiB/token`; draft acceptance
+  `0.68594 (688/1003)` in both.  `BUNDLE=0` restores the Stage 0 census numbers exactly.
+
+**Measurements (same box/model/pins as §2–§3; text arms no `-lv`; each arm 3 fresh processes; raw logs
+`/home/stew675/eb-baseline/stage2/`):**
+
+| arm | prefill pp8192 t/s (3 reps) | decode plain t/s | decode MTP-3 t/s | text hash | notes |
+|---|---|---|---|---|---|
+| Stage 1 baseline ctrl (`-lme mirror`) | 3986.9–4115.4 | 62.4–62.5 | 104.8–104.9 | `8bfdf91d3633` | prior session reference |
+| **Stage 2 bundle mirror (`-lme mirror`, default)** | **4113.5 / 3962.2 / 4015.0** | **62.4 / 62.4 / 62.4** | **104.7 / 104.8 / 104.7** | `8bfdf91d3633` | census `27 bundles / 54 tables`, same draft acceptance 0.68594 |
+| Stage 2 bundle-off control (`-lme mirror`, `MOE_EXPERT_BUNDLE=0`) | 4092.3 / 3960.9 / 3956.6 | 62.4 / 62.4 / 62.4 | 104.5 / 104.7 / 104.8 | `8bfdf91d3633` | same-session control; census 0 bundles / all counters 0 |
+| Stage 1 `-lme 32` spill | 2827.7–3108.3 | 60.3 | 97.0–97.1 | `8bfdf91d3633` | prior session reference (COMPLEMENT 267/512) |
+| **Stage 2 bundle `-lme 32`** | **3102.6 / 2819.3 / 2856.5** | **60.3 / 60.3 / 60.3** | **96.8 / 96.9 / 96.9** | `8bfdf91d3633` | `bundle_waves=692`, within noise of Stage 1 (MTP −0.2 %) |
+| Stage 1 `-lme 8` spill | 2442.7–2740.4 | 55.4–55.5 | 71.6–74.1 | `8bfdf91d3633` | prior session reference (COMPLEMENT 67/512) |
+| **Stage 2 bundle `-lme 8`** | **2720.4 / 2437.0 / 2432.9** | **55.4 / 55.4 / 55.3** | **73.0 / 73.8 / 73.0** | `8bfdf91d3633` | `bundle_waves=3114`, within noise of Stage 1 |
+
+**Verdict:** Stage 2 is **text/KLD exact** (`8bfdf91d3633` plain == MTP-3 across all arms; prefill-logit KLD
+`-0.000000 / 100.000 %` vs the recorded base) and **performance-neutral within noise** on NemoChonk mirror,
+`-lme 32` and `-lme 8` — consistent with the Stage 1 recommendation (sibling residency already 99.98 % in
+lockstep, adjacent miss runs 1.51 %, dedup not a standalone win).  The real Stage 2 deliverable is the
+conservative registry/census plus a safe shared bundle wave prerequisite for Stage 3 layout work.
+
+**Gate set (`PLAN.md` §2.3):**
+
+| gate | result | notes |
+|---|---|---|
+| `gate-prefill-logits.sh` (recorded `--base`) | **PASS** | `mean KLD = -0.000000`, same-top-p `100.000 %`, GPU journal clean (final build, log `stage2/B6-kld-compare-final.log`) |
+| `gate-host-pool.sh` | **PASS 64/64** | all arms, KLD mixture and fault checks clean (bundles declined on that model's differing up/down wtypes, so per-table path) |
+| `gate-moe-residency-repro.sh` | **PASS** | claim 8/8 `5b864cccc2a1`; rows-host 4/4; pressure 12288 2/2; trigger 2/2; census churn/acceptance 0.67568; clean GPU journal.  **Finding fixed during the session:** initial repair-batch sibling expansion changed the 12288 MiB MTP text (`d20fb487c150` vs `5b864cccc2a1`) by mutating a sibling after its per-pass remap was uploaded; restricted expansion to eager path with a published-remap guard and let `moe_cache_remap_dev` batch siblings explicitly.  `MOE_EXPERT_BUNDLE=0` also PASS. |
+| `gate-moe-promise.sh` | **seq PASS; fault arm FAIL (environment)** | seq: no repair line, `broken=0 repaired=0`, `stale=2544`, short prompts identical.  `fault` needs `FAULT_DEVS=0,1,2` identity arena; box exposes only 1 usable R9700 (iGPU filtered), so `broken=0` and repair is not exercised; text still byte-identical to no-fault (`c16ca3874bc2`) |
+| `gate-moe-cache-cli.sh` | **single-device PASS; C1/D1 FAIL (environment); F SKIP** | all A/B/E arms PASS (including `--moe-cache-mib`, sub-2048, precedence, negative-id, parse notices).  C1/D1 expect 3-device/2-device shares; this box has 1 usable device so translation reports `1 device(s)`.  F skipped (no `PREFIX_BIN` pre-fix binary) |
+| `gate-moe-sizing.sh` | **FAIL (environment)** | gate expects its 2-GPU near-full Flash-Next shape; with 1 usable GPU no promotion/drop-to-0 occurs (`default promote=0`, `identity delta 0/0`); all four text hashes equal `894070e522f7`, non-cliff and hash/GPU-journal checks pass.  Sizing code untouched by Stage 2 |
+
 ## 4. Later stages — A/B ledger
 
 | stage / session | tree | change | baseline (prefill / decode / MTP) | candidate (prefill / decode / MTP) | text / KLD | verdict |
 |---|---|---|---|---|---|---|
+| Stage 2 / session-03-stage2 | `421aa5c2ba8f…` | logical sibling bundle registry + shared access wave/row order, `MOE_EXPERT_BUNDLE` kill switch, `-lv 4` census | mirror 3986.9–4115.4 / 62.4–62.5 / 104.8–104.9; lme32 2827.7–3108.3 / 60.3 / 97.0–97.1; lme8 2442.7–2740.4 / 55.4–55.5 / 71.6–74.1 | mirror 4113.5/3962.2/4015.0 / 62.4 / 104.7–104.8; lme32 3102.6/2819.3/2856.5 / 60.3 / 96.8–96.9; lme8 2720.4/2437.0/2432.9 / 55.4–55.3 / 73.0–73.8 | hash `8bfdf91d3633` all arms; KLD 0.000000 / 100.000 % | **neutral within noise; exact; gates pass except environmental multi-device arms** |
 | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
 
 ## 5. Session log
@@ -156,3 +228,4 @@ Trace analysis (Stage 1; tool `wip/expert-bundles/tools/analyze-trace.py`, stdli
 | 2027-01-01 | session 0 | campaign seeded; branches + plan + backup tooling | no code change | `wip/expert-bundles` @ setup commit | docs pushed; baseline next |
 | 2027-01-01 | session-01-baseline | Stage 0 baseline on radix/gfx1201 (NemoChonk MXFP4, 8192-token prefill, 1024-token decode plain+MTP-3, hashes, KLD base, `-lv 4` census, full trace) | `d4d3a0e23` (no code change) | `8ac8d684755bd1f192c350e31b86b8ed9e7dd20c` | baseline recorded in §1–§2; `patches/` unchanged (0 code commits); backup snapshot `session-01-baseline` |
 | 2027-01-01 | session-02-stage1 | Stage 1 existing-knob A/Bs + trace analysis/analyzer (`wip/expert-bundles/tools/analyze-trace.py`) | `d4d3a0e23` (no code change) | `8ac8d684755bd1f192c350e31b86b8ed9e7dd20c` | §3 filled with dedup/pool-sizing/arena-sizing/CPU-pool/lme+arena sweep + trace analysis + go/no-go; `patches/` unchanged (0 code commits); backup snapshot `session-02-stage1` |
+| 2027-01-01 | session-03-stage2 | Stage 2 logical expert bundles (registry, `MOE_EXPERT_BUNDLE=0`, `-lv 4` census, bundle-aware remap join + access wave/row ordering; fix for repair-batch stale-remap expansion) | `d01ed3e0d` | `421aa5c2ba8f63ee18f5061526207bb96f15c770` | §3b filled: 27 bundles / 54 tables, census + `BUNDLE=0` restore, mirror+`lme32`/`lme8` neutral within noise, hash `8bfdf91d3633`, KLD 0.000000/100%, named MoE gates (multi-device arms tool-limited on this 1-GPU box); backup snapshot `session-03-stage2` |

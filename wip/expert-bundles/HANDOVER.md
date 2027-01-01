@@ -1,48 +1,83 @@
 # HANDOVER — expert-bundles
 
-**Current state (2027-01-01, session-02-stage1):** Stage 0 baseline and Stage 1 knob A/Bs + trace analysis are
-recorded in [`MEASUREMENTS.md`](MEASUREMENTS.md).  Code tree unchanged at `d4d3a0e23` / `8ac8d684755b…`
-(no campaign code commits; `patches/` has no code commits yet).
+**Current state (2027-01-01, session-03-stage2):** Stage 0 baseline, Stage 1 knob A/Bs + trace analysis, and
+**Stage 2 logical expert bundles** are complete and recorded in [`MEASUREMENTS.md`](MEASUREMENTS.md) (§2, §3,
+§3b).  Code is on `wip/expert-bundles` in `~/llama.cpp` at **`d01ed3e0d`** (tree
+`421aa5c2ba8f63ee18f5061526207bb96f15c770`); `patches/` holds the campaign backup only (no delivery block
+work).  The campaign branch's bundle path is **default ON** with `MOE_EXPERT_BUNDLE=0` as the kill switch.
 
-Stage 0 baseline of record (radix, 1×R9700 gfx1201, NemoChonk MXFP4; `prompt-8192.txt`, `--ignore-eos -n 1024`):
-prefill pp8192 ~4.0–4.1k t/s (batched-bench), decode plain 62.5 t/s, MTP-3 104.8 t/s, hash
-`4423 chars sha=8bfdf91d3633` (plain == MTP-3), MTP acceptance 0.68594 (688/1003), prefill-logit base PPL 6.5293
-(`~/.cache/rdna-boosts/gates/prefill-logit-gfx1201-NemoChonk-MXFP4-campaign-baseline-r726.kld`), census arena
-19,214 MiB / h=0.9570 / 38.40 MiB/tok (MTP-3), host L2 mirror 45,696 MiB pinned h=1.0000.
+## What landed in Stage 2 (`moe-expert-cache.cu` + header)
 
-Stage 1 key results (all arms hash `8bfdf91d3633`; full table in `MEASUREMENTS.md` §3):
-* `MOE_EXPERT_CACHE_SIZING=0`: plain 61.9, MTP 103.4, h 0.9512, H2D 43.56 MiB/tok (default sizing on is a keep).
-* `MOE_EXPERT_CACHE_DEDUP=1`: plain/MTP flat, MTP 104.4–104.5; census `skipped=35.0%` at T=4 but no win ->
-  do not default-on.
-* `MOE_HOST_POOL_SIZING=1` at `-lme 32`: flat within noise (pool sizing is not read in mirror band).
-* `MOE_CPU_MISS_POOL=auto`: **inert on MXFP4** — qtype unsupported (only Q4_K/Q6_K/Q8_0/IQ3_S/IQ2_S), no
-  `moe_cpu_pool:` census; numeric caveat unchanged.
-* lme spill sweep: mirror (full pinned fit) = baseline; `-lme 32` (COMPLEMENT 52.1 %, 32,767 MiB pinned) =
-  prefill ~2828–3108, plain 60.3, MTP 97.0; `-lme 8` (COMPLEMENT 13.1 %, 8,192 MiB pinned) = prefill ~2443–2740,
-  plain 55.4–55.5, MTP 71.6–74.1.  Coalesced prefill reads 4,801 / 12,374 MiB (2.58 MiB/read) at lme32 and
-  3,544 / 29,191 MiB (8.24 MiB/read) at lme8; parallel decode 759 / 3,308 waves.
-* arena sweep: `MOE_EXPERT_CACHE_MIB=8192` -> plain 53.8 / MTP 87.6; `=4096` -> prefill ~3181–3243, plain 49.0,
-  MTP 77.0.  Auto arena (~19.2 GiB) is a strong decode lever.
-* Trace (`tools/analyze-trace.py` on `/home/stew675/eb-baseline/nemochonk-mtp-1024-dm0.trace`): unique/table
-  10.00 at T=1, 17.86/20 at T=2, 26.03/40 at T=4 (34.9 % dedup saved); rows/unique expert mean 1.538;
-  **miss adjacent runs mean 1.015, runs≥2 only 1.51 %** (no decode span coalescing headroom);
-  **up/down sibling residency equal 81.73 % of layer-passes, routed-expert xor 0.02 %** (nearly lockstep);
-  uniform slot sweep 64→512: h 0.826→1.000; runtime sizing on 0.9570 vs uniform 0.9512.
+* Conservative sibling bundle registry: `table_t.bundle_id` + `g_bundles` keyed by `(layer, device)`,
+  joining `ffn_gate_exps` / `ffn_up_exps` / `ffn_down_exps` when `n_experts`, `expert_bytes`, `host_bytes`,
+  `wtype` and split/fused geometry are compatible (transposed `ne0` is expected/allowed).  Fused
+  (`n_slices != 0`), split-axis/strided/slice-offset, `need_full`, unsupported `_exps` roles, duplicate roles
+  and geometry/n_experts mismatches decline with recorded reasons and keep the per-table path.
+* `MOE_EXPERT_BUNDLE=0` disables the registry, sibling joins, expansion and row ordering, restoring the
+  exact per-table behaviour and zeroed census counters.
+* Access/scheduling: `decode_run_access_waves` wraps the existing wave engine with stable row-aware id
+  ordering (rows served descending) for bundled targets, plus **eager-path-only** sibling-target expansion
+  guarded off when a sibling has a published remap/promise (`remap_n_used != 0 || taken_cpy != nullptr ||
+  dr_last_ids != nullptr`).  The default device-remap path batches bundle siblings explicitly in
+  `moe_cache_remap_dev` into one remap kernel launch and one `devremap_submirror_repair_batch` wave, so each
+  sibling's remap is rebuilt after fills.  Per-table arena/slots/residency maps are unchanged (paired shared
+  slots remain Stage 4).
+* `-lv 4` bundle census names every bundle (layer/dev/n_experts/geometry/roles/table ids) and every decline
+  with its reason, plus activity counters `sibling_targets`, `row_order`, `serial_accesses`,
+  `remap_siblings`, `bundle_waves`/experts/MiB.
+* **Fixed-in-session finding (do not regress):** expanding a sibling *inside*
+  `devremap_submirror_repair_batch` can mutate a sibling after its per-pass remap was already uploaded
+  (retiring a cold pool id can make the uploaded map stale).  On Qwen3.6-35B-A3B Q8_0 at 12288 MiB this
+  changed the MTP text (`d20fb487c150` vs baseline `5b864cccc2a1`); keeping the repair batch explicit-job-only
+  and expansion eager-path-only with the published-remap guard restored it, and
+  `gate-moe-residency-repro.sh` passes with the bundle on.
 
-Stage-1 recommendation (in `MEASUREMENTS.md` §3): keep default sizing; **Stage 2 GO scoped** as bundle registry
-+ shared up/down wave/event prerequisite (expect modest mirror gain; do not flip dedup default-on); **Stage 3
-GO** as highest-value layout work, targeting mirror + `-lme 32` + `-lme 8` spill shapes; **Stage 4** only as the
-Stage 3 paired-slot consumer, de-prioritized on residency grounds (0.02 % divergence); **Stage 5 DEFER/BLOCKED**
-on MXFP4 (CPU pool unsupported qtype; numeric caveat); **Stage 6 CONDITIONAL** only for spill shapes after
-Stage 3 (mirror has no disk miss stream/waves/spans).
+## Stage 2 numbers of record (radix, 1×R9700 gfx1201, NemoChonk MXFP4)
 
-**Next step:** Stage 2 of [`PLAN.md`](PLAN.md): implement the logical expert-bundle registry in
-`~/llama.cpp` (sibling up/down tables of a layer, conservative fallbacks for split/fused/different geometry),
-a `MOE_EXPERT_BUNDLE=0` kill switch and `-lv 4` bundle census, then the shared up/down wave/access path
-(`decode_run_access_waves` extended to a bundle), keeping per-table residency for now.  Keep the default path
-untouched unless the bundle path is gated; verify text hash `8bfdf91d3633` plain+MTP-3, a fresh prefill-logit
-base compare `0.000000 / 100.000 %`, the named MoE gates, and measure mirror + lme32/lme8.  Do not add a new
-delivery block; all code stays on the campaign branch in `~/llama.cpp`.
+Text anchors: hash **`4423 chars sha=8bfdf91d3633`** (plain == MTP-3) on every arm and every rep, with
+`MOE_EXPERT_BUNDLE=0` restoring the same hash.  Prefill-logit compare against
+`~/.cache/rdna-boosts/gates/prefill-logit-gfx1201-NemoChonk-MXFP4-campaign-baseline-r726.kld`:
+**mean KLD `-0.000000` / same-top-p `100.000 %`**.
+
+* NemoChonk MXFP4 census: **27 bundles / 54 of 56 tables** (all `ffn_up_exps` + `ffn_down_exps` pairs,
+  `n=512`, `1671168 B`, `mxfp4`); layer 37 declines (up `mxfp4` vs down `wtype=NONE`); mirror default
+  `h=0.9571`, fills `40678`, H2D `38.39 MiB/tok` vs `BUNDLE=0` `h=0.9570`, fills `40680`, `38.40 MiB/tok`;
+  draft acceptance `0.68594` in both.
+* Spill censuses prove the bundle wave path: `-lme 32` `bundle_waves=692` / 1907 experts / 3039.3 MiB;
+  `-lme 8` `bundle_waves=3114` / 10506 experts / 16743.9 MiB.
+* Timing (3 fresh reps, no `-lv`):
+  * mirror: prefill pp8192 `4113.5 / 3962.2 / 4015.0` t/s, plain `62.4`, MTP-3 `104.7–104.8` (bundle-off
+    control `4092.3 / 3960.9 / 3956.6`, `62.4`, `104.5–104.8`) — neutral vs Stage 1 baseline
+    `3986.9–4115.4 / 62.4–62.5 / 104.8–104.9`.
+  * `-lme 32`: prefill `3102.6 / 2819.3 / 2856.5`, plain `60.3`, MTP-3 `96.8–96.9` vs Stage 1
+    `2827.7–3108.3 / 60.3 / 97.0–97.1` — within noise.
+  * `-lme 8`: prefill `2720.4 / 2437.0 / 2432.9`, plain `55.4–55.3`, MTP-3 `73.0–73.8` vs Stage 1
+    `2442.7–2740.4 / 55.4–55.5 / 71.6–74.1` — within noise.
+* Gate set (`PLAN.md` §2.3):
+  * **PASS**: `gate-prefill-logits.sh` (recorded base), `gate-host-pool.sh` (64/64),
+    `gate-moe-residency-repro.sh` (claim 8/8, rows-host 4/4, pressure 2/2, trigger 2/2, draft acceptance
+    0.67568; also PASS with `MOE_EXPERT_BUNDLE=0`).
+  * **Environmental limits on this 1×R9700 box** (single usable GPU; iGPU filtered): `gate-moe-promise.sh`
+    seq arm PASS (`broken=0 repaired=0`, `stale=2544`), fault arm needs `FAULT_DEVS=0,1,2` identity arena so
+    `broken=0` (repair not exercised; text still identical `c16ca3874bc2`); `gate-moe-cache-cli.sh`
+    single-device arms PASS, C1/D1 3-/2-device share arms FAIL because only 1 device is visible, F SKIP (no
+    pre-fix binary); `gate-moe-sizing.sh` expects its 2-GPU near-full shape and fails promotion/drop-to-0 on
+    one GPU while all four text hashes are equal.  These are recorded in `MEASUREMENTS.md` §3b, not delivery
+    defects; re-run on a multi-GPU box if the campaign needs those arms closed.
+
+## Next step
+
+**Stage 3 — runtime host-tier bundle layout (GGUF on disk unchanged)** per [`PLAN.md`](PLAN.md) §3: lay out
+host-tier tables (pinned master / bounded pool / UMA GTT store) per expert as `[up | down]` (plus gate where
+present) with alignment and `bundle_stride`/`bundle_off`, keeping GGUF mapping on disk and the per-table
+fallback.  Stage 1 selected mirror + `-lme 32` + `-lme 8` as the target shapes; Stage 2's registry/census is
+the membership source (use `g_bundles`/`table_t.bundle_id`, do not re-derive roles).  Keep `MOE_EXPERT_BUNDLE`
+as the campaign kill switch and extend the census (host span/request counts, two underlying source offsets on
+mapped/pool layouts).  Oracles: all load modes (`-lme mirror`, `--host-experts pool` with partial `-lme`,
+`-lme <n>` GTT on gfx1151 if available; `dio`/`buffered`/`mmap`), text hash `8bfdf91d3633` (plain+MTP-3),
+prefill-logit `0.000000 / 100.000 %`, `gate-host-pool.sh`, `gate-host-read-transport.sh`,
+`gate-uma-experts.sh` (owed/recorded if no gfx1151), `gate-moe-promise.sh`, `check-shlib-symbols.sh`,
+`MOE_EXPERT_BUNDLE=0` restoring baseline census/text, and B1/B2/B3 on mirror + `-lme 32` + `-lme 8`.
 
 ## Cold-start prompt for the next session
 
@@ -52,13 +87,20 @@ Paste this to start a new session:
 > `wip/expert-bundles`) and `/home/stew675/llama.cpp` (code repo, branch `wip/expert-bundles`). Read
 > `wip/expert-bundles/README.md`, `wip/expert-bundles/PLAN.md`, `wip/expert-bundles/MEASUREMENTS.md` and
 > `wip/expert-bundles/HANDOVER.md` first, then follow `AGENTS.md` (including the `-lv`, timeout,
-> `llama-cli --single-turn`, device-pin and benchmark rules). Stage 0 baseline and Stage 1 analysis are
-> complete; this session's task is **Stage 2: logical expert bundles** — implement the conservative sibling
-> bundle registry (up/down per layer, fallback for fused/split/different geometry), `MOE_EXPERT_BUNDLE=0`
-> kill switch and `-lv 4` census, then shared up/down access waves in `moe-expert-cache.cu`, keeping
-> per-table residency; verify same-seed greedy hash `8bfdf91d3633` (plain and MTP-3), prefill-logit
-> 0.000000/100.000 % against the recorded base, the MoE gates named in `PLAN.md` §2.3, and measure B1/B2/B3
-> plus `-lme 32`/`-lme 8` spill arms; record in `MEASUREMENTS.md` and `HANDOVER.md`, commit code in
-> `~/llama.cpp`, then run `wip/expert-bundles/backup-session.sh session-03-stage2`.  Keep prefills 8192 tokens
-> and generations 1024 tokens (`prompt-8192.txt`, `--ignore-eos`), pin `HIP_VISIBLE_DEVICES`,
-> `MOE_EXPERT_HEATMAP=load`, `ROCBLAS_USE_HIPBLASLT=0`, and keep text arms free of `-lv 4`.
+> `llama-cli --single-turn`, device-pin and benchmark rules). Stage 0 baseline, Stage 1 knob/trace analysis
+> and **Stage 2 logical expert bundles** are complete and committed in `~/llama.cpp` at `d01ed3e0d`
+> (`MOE_EXPERT_BUNDLE=0` kill switch, `-lv 4` census, textual/KLD exact; see `MEASUREMENTS.md` §3b).
+> This session's task is **Stage 3: runtime host-tier bundle layout (GGUF on disk unchanged)** — extend the
+> bundle registry into the host tier (pinned master / bounded host pool / GTT store), laying out each host
+> expert as `[up | down]` (plus gate) with per-slice offsets/alignment (`bundle_stride`/`bundle_off` or reuse
+> `src_off`/`slice[]`) and keeping the per-table fallback; update `expert_host_src`, span reads, `src_offs`
+> and host/source registration accordingly; keep `MOE_EXPERT_BUNDLE=0` restoring the old layout and extend
+> the `-lv 4` census with host span/read counts (honestly reporting two source offsets on mapped/pool
+> layouts). Verify same-seed greedy hash `8bfdf91d3633` (plain and MTP-3), prefill-logit
+> `0.000000/100.000 %` against the recorded base, the Stage 3 gates in `PLAN.md` §3.2 (including
+> `gate-host-pool.sh`, `gate-host-read-transport.sh`, `gate-moe-promise.sh`, `check-shlib-symbols.sh`, and
+> `gate-uma-experts.sh` recorded owed if no gfx1151), and measure mirror + `-lme 32` + `-lme 8` spill arms;
+> keep prefills 8192 tokens and generations 1024 tokens (`prompt-8192.txt`, `--ignore-eos`), pin
+> `HIP_VISIBLE_DEVICES`, `MOE_EXPERT_HEATMAP=load`, `ROCBLAS_USE_HIPBLASLT=0`, and keep text arms free of
+> `-lv 4`. Do not create/modify delivery blocks or `patches/`; record in `MEASUREMENTS.md` and `HANDOVER.md`,
+> then run `wip/expert-bundles/backup-session.sh session-04-stage3`.
