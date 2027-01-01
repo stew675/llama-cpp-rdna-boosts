@@ -3,9 +3,9 @@
 **Status: IN FLIGHT (started 2027-01-01).**  Tracked by GitHub issue
 https://github.com/stew675/llama-cpp-rdna-boosts/issues/710.
 
-**Delivery-repo branch:** `rebase-270101` (keep `main` stable; merge at promotion).
-**`~/llama.cpp` branches:** `master` = `2836c22f3` (pristine mirror), `rebase-270101/up` (pristine hop anchor),
-`rebase-270101/carry` (union tree under construction), `rebase-270101/set` (re-cut, at structural stops),
+**Delivery-repo branch:** `rebase-261231` (keep `main` stable; merge at promotion).
+**`~/llama.cpp` branches:** `master` = `2836c22f3` (pristine mirror), `rebase-261231/up` (pristine hop anchor),
+`rebase-261231/carry` (union tree under construction), `rebase-261231/set` (re-cut, at structural stops),
 `rdna-boosts` untouched at the released tip (`42ffd8504`) until promotion.
 
 Method and binding traps are carried from

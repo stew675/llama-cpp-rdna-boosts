@@ -2,7 +2,7 @@
 # hop.sh -- carry a hop's upstream commits onto the delivery tree, one at a time, stopping at the FIRST
 # conflict so each conflict stays attached to the commit that caused it.
 #
-# WHY one at a time (wip/upstream-rebase-270101/PROCEDURE.md section 3): a single `git merge` throws the
+# WHY one at a time (wip/upstream-rebase-261231/PROCEDURE.md section 3): a single `git merge` throws the
 # whole hop's conflict set at you at once, with upstream's intent for each hunk no longer visible.  The
 # per-commit carry is what makes the Q1/Q2/Q3 classification (PROCEDURE.md section 0) possible, and it is
 # free for the majority of commits, which do not overlap the delivery at all.
@@ -13,8 +13,8 @@
 #   tools/hop.sh --continue                    # finish the in-progress pick, then carry the REST of the hop
 #
 # Environment:
-#   CARRY_BRANCH   default rebase-270101/carry
-#   UP_BRANCH      default rebase-270101/up
+#   CARRY_BRANCH   default rebase-261231/carry
+#   UP_BRANCH      default rebase-261231/up
 #   REPO           default ~/llama.cpp
 #
 # Exit: 0 = the whole range carried (VERIFIED, not assumed), 2 = stopped at a conflict (resolve, then
@@ -23,8 +23,8 @@
 set -uo pipefail
 
 REPO="${REPO:-$HOME/llama.cpp}"
-CARRY_BRANCH="${CARRY_BRANCH:-rebase-270101/carry}"
-UP_BRANCH="${UP_BRANCH:-rebase-270101/up}"
+CARRY_BRANCH="${CARRY_BRANCH:-rebase-261231/carry}"
+UP_BRANCH="${UP_BRANCH:-rebase-261231/up}"
 DRY=0
 RESUME=0
 
@@ -194,6 +194,6 @@ echo
 echo "hop.sh: carried -- tree $(git rev-parse HEAD^{tree})"
 echo "hop.sh: $hop_n commit(s) added since $START; every commit of '$RANGE' is on $CARRY_BRANCH"
 echo "  next: the guard (PROCEDURE.md section 4)"
-echo "    wip/upstream-rebase-270101/tools/preserve.py --before <prev> <prev-carry> --after <this> <this-carry>"
+echo "    wip/upstream-rebase-261231/tools/preserve.py --before <prev> <prev-carry> --after <this> <this-carry>"
 echo "  then: build + coherence (PROCEDURE.md section 5)"
 exit 0

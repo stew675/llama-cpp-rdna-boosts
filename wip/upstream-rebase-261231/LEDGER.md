@@ -1,4 +1,4 @@
-# LEDGER — campaign `upstream-rebase-270101` (base `96585a55b` → tip `2836c22f3`, 139 commits)
+# LEDGER — campaign `upstream-rebase-261231` (base `96585a55b` → tip `2836c22f3`, 139 commits)
 
 | hop | commits | carry range | state | notes |
 |---|---|---|---|---|
