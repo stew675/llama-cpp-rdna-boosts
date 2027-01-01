@@ -1,0 +1,2785 @@
+diff --git a/ggml/src/ggml-cuda/moe-cpu-pool-iq-rdna4.h b/ggml/src/ggml-cuda/moe-cpu-pool-iq-rdna4.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..033efbfb9e7b34fcde681f14d18af510d48dd702
+--- /dev/null
++++ b/ggml/src/ggml-cuda/moe-cpu-pool-iq-rdna4.h
+@@ -0,0 +1,345 @@
++#pragma once
++
++// Exact RDNA4 (gfx1201) VDR2 IQ3_S / IQ2_S x Q8_1 CPU vec-dot kernels (AVX2+FMA and portable scalar).
++//
++// Matches ggml-cuda vecdotq.cuh::vec_dot_iq3_s_q8_1 & vec_dot_iq2_s_q8_1 (VDR=2, QI=16, 8 sublanes) +
++// mmvq-moe.cu (n_groups=4 item-split with v_fmac_f32_e32 contraction) + common-reduce.cuh
++// (GGML_CUDA_DPP_XOR / __shfl_xor 16 -> 8 -> 4 -> 2 -> 1 butterfly reduction) bit-for-bit (0 ULP):
++//   - 8 sublanes per 256-element superblock (s = 0..7)
++//   - Exact int32 sublane dot product:
++//       * IQ3_S: sumi * ls, ls = 1 + 2 * nibble(scales)
++//       * IQ2_S: (sumi0 * ls0 + sumi1 * ls1 + (sumi0 + sumi1) / 2) / 4
++//   - Per-sublane scale product: d = dw * d8 (IEEE-754 mul, no contraction with outer ops)
++//   - Per-lane K-block accumulation via explicit FMA: acc[kbx & 3][s] = fmaf(d, (float)val, acc[kbx & 3][s])
++//   - 16 -> 8 -> 4 -> 2 -> 1 butterfly sum across the 4 groups and 8 sublanes.
++//     Note: in Z_4, any row-phase cyclic shift (i * nb) mod 4 maps {0,2} to {0,2} or {1,3}; since
++//     IEEE-754 float addition is strictly commutative, ((G0 + G2) + (G1 + G3)) is bit-identical
++//     for every row_in_block and every nb (even or odd).
++//
++// Scope guard: selected ONLY when the runtime HIP device is RDNA4 wave32 and build flags match
++// default 16->8->4->2->1 butterfly reduction (not GGML_HIP_WARP_REDUCE_UPSTREAM without NO_DPP_XOR).
++// Other quant types and other GPU architectures keep the original CPU kernels unchanged.
++//
++// Zero CUDA/HIP headers; compiles cleanly under GCC (-ffp-contract=off), Clang/ROCm host pass,
++// and MSVC (both with /arch:AVX2 and portable scalar fallback).
++
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++
++#if defined(__GNUC__) && !defined(__clang__)
++#pragma GCC push_options
++#pragma GCC optimize ("fp-contract=off")
++#endif
++
++static inline float moe_cpu_iq_rdna4_butterfly_32_scalar(const float acc_g[4][8]) noexcept {
++#if defined(__clang__)
++#pragma clang fp contract(off)
++#endif
++    float b[8];
++    for (int s = 0; s < 8; ++s) {
++        const float a0 = acc_g[0][s] + acc_g[2][s];  // offset 16
++        const float a1 = acc_g[1][s] + acc_g[3][s];  // offset 16
++        b[s] = a0 + a1;                              // offset 8
++    }
++    const float c0 = b[0] + b[4];  // offset 4
++    const float c1 = b[1] + b[5];
++    const float c2 = b[2] + b[6];
++    const float c3 = b[3] + b[7];
++    const float d0 = c0 + c2;      // offset 2
++    const float d1 = c1 + c3;
++    return d0 + d1;                // offset 1
++}
++
++// Portable scalar reference for RDNA4 VDR2 IQ3_S x Q8_1 (0-ULP matched by AVX2+FMA and gfx1201 GPU).
++static inline float moe_cpu_vec_dot_iq3_s_q8_1_rdna4_vdr2_scalar(
++        const void * vx,
++        const void * vy,
++        int          nb) noexcept {
++#if defined(__clang__)
++#pragma clang fp contract(off)
++#endif
++    const uint8_t * xb = (const uint8_t *) vx;
++    const uint8_t * yb = (const uint8_t *) vy;
++    float acc_g[4][8] = {};
++
++    for (int kbx = 0; kbx < nb; ++kbx) {
++        const uint8_t * xp     = xb + (size_t) kbx * sizeof(moe_cpu_block_iq3_s);
++        const uint8_t * yp     = yb + (size_t) kbx * 8u * sizeof(moe_cpu_block_q8_1);
++        const float     dw     = moe_cpu_f16_to_f32(moe_cpu_ld16(xp + 0));
++        const uint8_t * qs     = xp + 2;
++        const uint8_t * qh     = xp + 66;
++        const uint8_t * signs  = xp + 74;
++        const uint8_t * scales = xp + 106;
++        float *         grp    = acc_g[kbx & 3];
++
++        for (int s = 0; s < 8; ++s) {
++            const uint8_t * qsg = qs + 8 * s;
++            const uint32_t  qhg = (uint32_t) qh[s];
++            const uint8_t * sg  = signs + 4 * s;
++            const uint8_t * ypg = yp + (size_t) s * sizeof(moe_cpu_block_q8_1);
++            const float     d8  = moe_cpu_f16_to_f32(moe_cpu_ld16(ypg));
++            const int8_t  * yq  = (const int8_t *) (ypg + 4);
++
++            int32_t sumi = 0;
++            for (int l = 0; l < 4; ++l) {
++                const uint32_t g0 = moe_cpu_iq3s_grid[(uint32_t) qsg[2 * l + 0] | ((qhg << (8 - 2 * l)) & 0x100u)];
++                const uint32_t g1 = moe_cpu_iq3s_grid[(uint32_t) qsg[2 * l + 1] | ((qhg << (7 - 2 * l)) & 0x100u)];
++                const uint8_t  sb = sg[l];
++                for (int b = 0; b < 4; ++b) {
++                    const int32_t v0 = (int32_t) ((g0 >> (8 * b)) & 0xFFu);
++                    const int32_t v1 = (int32_t) ((g1 >> (8 * b)) & 0xFFu);
++                    const int32_t w0 = ((sb >> b) & 1u) ? -v0 : v0;
++                    const int32_t w1 = ((sb >> (b + 4)) & 1u) ? -v1 : v1;
++                    sumi += w0 * (int32_t) yq[8 * l + b];
++                    sumi += w1 * (int32_t) yq[8 * l + 4 + b];
++                }
++            }
++            const int32_t ls  = 1 + 2 * (int32_t) ((scales[s >> 1] >> ((s & 1) * 4)) & 0x0Fu);
++            const int32_t val = sumi * ls;
++            const float   d   = dw * d8;
++            grp[s] = std::fmaf(d, (float) val, grp[s]);
++        }
++    }
++
++    return moe_cpu_iq_rdna4_butterfly_32_scalar(acc_g);
++}
++
++// Portable scalar reference for RDNA4 VDR2 IQ2_S x Q8_1 (0-ULP matched by AVX2+FMA and gfx1201 GPU).
++static inline float moe_cpu_vec_dot_iq2_s_q8_1_rdna4_vdr2_scalar(
++        const void * vx,
++        const void * vy,
++        int          nb) noexcept {
++#if defined(__clang__)
++#pragma clang fp contract(off)
++#endif
++    const uint8_t * xb = (const uint8_t *) vx;
++    const uint8_t * yb = (const uint8_t *) vy;
++    float acc_g[4][8] = {};
++
++    for (int kbx = 0; kbx < nb; ++kbx) {
++        const uint8_t * xp     = xb + (size_t) kbx * sizeof(moe_cpu_block_iq2_s);
++        const uint8_t * yp     = yb + (size_t) kbx * 8u * sizeof(moe_cpu_block_q8_1);
++        const float     dw     = moe_cpu_f16_to_f32(moe_cpu_ld16(xp + 0));
++        const uint8_t * qs     = xp + 2;
++        const uint8_t * signs  = xp + 34;
++        const uint8_t * qh     = xp + 66;
++        const uint8_t * scales = xp + 74;
++        float *         grp    = acc_g[kbx & 3];
++
++        for (int s = 0; s < 8; ++s) {
++            const uint8_t * qsg = qs + 4 * s;
++            const uint32_t  qhg = (uint32_t) qh[s];
++            const uint8_t * sg  = signs + 4 * s;
++            const uint8_t * ypg = yp + (size_t) s * sizeof(moe_cpu_block_q8_1);
++            const float     d8  = moe_cpu_f16_to_f32(moe_cpu_ld16(ypg));
++            const int8_t  * yq  = (const int8_t *) (ypg + 4);
++
++            int32_t sumi0 = 0;
++            int32_t sumi1 = 0;
++            for (int l = 0; l < 4; ++l) {
++                const uint64_t g64 = moe_cpu_iq2s_grid[(uint32_t) qsg[l] | ((qhg << (8 - 2 * l)) & 0x300u)];
++                const uint8_t  sb  = sg[l];
++                int32_t part = 0;
++                for (int b = 0; b < 8; ++b) {
++                    const int32_t v = (int32_t) ((g64 >> (8 * b)) & 0xFFu);
++                    const int32_t w = ((sb >> b) & 1u) ? -v : v;
++                    part += w * (int32_t) yq[8 * l + b];
++                }
++                if (l < 2) {
++                    sumi0 += part;
++                } else {
++                    sumi1 += part;
++                }
++            }
++            const int32_t ls0  = (int32_t) (scales[s] & 0x0Fu);
++            const int32_t ls1  = (int32_t) (scales[s] >> 4);
++            const int32_t sumi = (sumi0 * ls0 + sumi1 * ls1 + (sumi0 + sumi1) / 2) / 4;
++            const float   d    = dw * d8;
++            grp[s] = std::fmaf(d, (float) sumi, grp[s]);
++        }
++    }
++
++    return moe_cpu_iq_rdna4_butterfly_32_scalar(acc_g);
++}
++
++#if MOE_CPU_POOL_COMPILED_AVX2
++
++MOE_CPU_POOL_AVX2_TARGET
++static inline float moe_cpu_iq_rdna4_butterfly_32_avx2(const __m256 acc_g[4]) noexcept {
++#if defined(__clang__)
++#pragma clang fp contract(off)
++#endif
++    const __m256 v02   = _mm256_add_ps(acc_g[0], acc_g[2]); // offset 16
++    const __m256 v13   = _mm256_add_ps(acc_g[1], acc_g[3]); // offset 16
++    const __m256 v_all = _mm256_add_ps(v02, v13);           // offset 8
++    const __m128 c     = _mm_add_ps(_mm256_castps256_ps128(v_all),
++                                    _mm256_extractf128_ps(v_all, 1)); // offset 4
++    const __m128 d     = _mm_add_ps(c, _mm_shuffle_ps(c, c, _MM_SHUFFLE(1, 0, 3, 2))); // offset 2
++    const __m128 e     = _mm_add_ps(d, _mm_shuffle_ps(d, d, _MM_SHUFFLE(2, 3, 0, 1))); // offset 1
++    return _mm_cvtss_f32(e);
++}
++
++// High-throughput AVX2+FMA RDNA4 VDR2 IQ3_S x Q8_1 kernel.
++// 0-ULP bitwise identical to moe_cpu_vec_dot_iq3_s_q8_1_rdna4_vdr2_scalar and gfx1201 GPU.
++MOE_CPU_POOL_AVX2_TARGET
++static inline float moe_cpu_vec_dot_iq3_s_q8_1_rdna4_vdr2_avx2(
++        const void * vx,
++        const void * vy,
++        int          nb) noexcept {
++#if defined(__clang__)
++#pragma clang fp contract(off)
++#endif
++    const uint8_t * xb = (const uint8_t *) vx;
++    const uint8_t * yb = (const uint8_t *) vy;
++    const __m256i sign_shuf = _mm256_setr_epi8(
++            0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
++            2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3);
++    const __m256i bit_mask  = _mm256_set1_epi64x((long long) 0x8040201008040201ULL);
++    const __m256i ones16    = _mm256_set1_epi16(1);
++
++    __m256 acc_g[4] = {
++        _mm256_setzero_ps(),
++        _mm256_setzero_ps(),
++        _mm256_setzero_ps(),
++        _mm256_setzero_ps(),
++    };
++
++    for (int kbx = 0; kbx < nb; ++kbx) {
++        const uint8_t * xp = xb + (size_t) kbx * sizeof(moe_cpu_block_iq3_s);
++        const uint8_t * yp = yb + (size_t) kbx * 8u * sizeof(moe_cpu_block_q8_1);
++        if (kbx + 2 < nb) {
++            _mm_prefetch((const char *) (xp + 2 * sizeof(moe_cpu_block_iq3_s)), _MM_HINT_T0);
++            _mm_prefetch((const char *) (xp + 2 * sizeof(moe_cpu_block_iq3_s) + 64), _MM_HINT_T0);
++        }
++        const float     dw     = moe_cpu_f16_to_f32(moe_cpu_ld16(xp + 0));
++        const uint8_t * qs     = xp + 2;
++        const uint8_t * qh     = xp + 66;
++        const uint8_t * signs  = xp + 74;
++        const uint8_t * scales = xp + 106;
++
++        alignas(32) float   d8s[8];
++        alignas(32) int32_t vals[8];
++        for (int s = 0; s < 8; ++s) {
++            const uint8_t * qsg = qs + 8 * s;
++            const uint32_t  qhg = (uint32_t) qh[s];
++            const uint32_t  g0  = moe_cpu_iq3s_grid[(uint32_t) qsg[0] | ((qhg << 8) & 0x100u)];
++            const uint32_t  g1  = moe_cpu_iq3s_grid[(uint32_t) qsg[1] | ((qhg << 7) & 0x100u)];
++            const uint32_t  g2  = moe_cpu_iq3s_grid[(uint32_t) qsg[2] | ((qhg << 6) & 0x100u)];
++            const uint32_t  g3  = moe_cpu_iq3s_grid[(uint32_t) qsg[3] | ((qhg << 5) & 0x100u)];
++            const uint32_t  g4  = moe_cpu_iq3s_grid[(uint32_t) qsg[4] | ((qhg << 4) & 0x100u)];
++            const uint32_t  g5  = moe_cpu_iq3s_grid[(uint32_t) qsg[5] | ((qhg << 3) & 0x100u)];
++            const uint32_t  g6  = moe_cpu_iq3s_grid[(uint32_t) qsg[6] | ((qhg << 2) & 0x100u)];
++            const uint32_t  g7  = moe_cpu_iq3s_grid[(uint32_t) qsg[7] | ((qhg << 1) & 0x100u)];
++            const __m256i   gv  = _mm256_setr_epi32((int) g0, (int) g1, (int) g2, (int) g3,
++                                                    (int) g4, (int) g5, (int) g6, (int) g7);
++
++            const uint32_t s32      = moe_cpu_ld32(signs + 4 * s);
++            const __m256i  sb       = _mm256_shuffle_epi8(_mm256_set1_epi32((int) s32), sign_shuf);
++            const __m256i  neg_mask = _mm256_cmpeq_epi8(_mm256_and_si256(sb, bit_mask), bit_mask);
++            const __m256i  g_pos    = _mm256_andnot_si256(neg_mask, gv);
++            const __m256i  g_neg    = _mm256_and_si256(neg_mask, gv);
++
++            const uint8_t * ypg = yp + (size_t) s * sizeof(moe_cpu_block_q8_1);
++            d8s[s]              = moe_cpu_f16_to_f32(moe_cpu_ld16(ypg));
++            const __m256i   yv  = _mm256_loadu_si256((const __m256i *) (ypg + 4));
++
++            const __m256i p16  = _mm256_sub_epi16(_mm256_maddubs_epi16(g_pos, yv),
++                                                  _mm256_maddubs_epi16(g_neg, yv));
++            const int32_t sumi = moe_cpu_hsum_epi32_256(_mm256_madd_epi16(p16, ones16));
++            const int32_t ls   = 1 + 2 * (int32_t) ((scales[s >> 1] >> ((s & 1) * 4)) & 0x0Fu);
++            vals[s]            = sumi * ls;
++        }
++
++        const __m256 v_d   = _mm256_mul_ps(_mm256_set1_ps(dw), _mm256_load_ps(d8s));
++        const __m256 v_val = _mm256_cvtepi32_ps(_mm256_load_si256((const __m256i *) vals));
++        acc_g[kbx & 3]     = _mm256_fmadd_ps(v_d, v_val, acc_g[kbx & 3]);
++    }
++
++    return moe_cpu_iq_rdna4_butterfly_32_avx2(acc_g);
++}
++
++// High-throughput AVX2+FMA RDNA4 VDR2 IQ2_S x Q8_1 kernel.
++// 0-ULP bitwise identical to moe_cpu_vec_dot_iq2_s_q8_1_rdna4_vdr2_scalar and gfx1201 GPU.
++MOE_CPU_POOL_AVX2_TARGET
++static inline float moe_cpu_vec_dot_iq2_s_q8_1_rdna4_vdr2_avx2(
++        const void * vx,
++        const void * vy,
++        int          nb) noexcept {
++#if defined(__clang__)
++#pragma clang fp contract(off)
++#endif
++    const uint8_t * xb = (const uint8_t *) vx;
++    const uint8_t * yb = (const uint8_t *) vy;
++    const __m256i sign_shuf = _mm256_setr_epi8(
++            0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
++            2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3);
++    const __m256i bit_mask  = _mm256_set1_epi64x((long long) 0x8040201008040201ULL);
++    const __m256i ones16    = _mm256_set1_epi16(1);
++
++    __m256 acc_g[4] = {
++        _mm256_setzero_ps(),
++        _mm256_setzero_ps(),
++        _mm256_setzero_ps(),
++        _mm256_setzero_ps(),
++    };
++
++    for (int kbx = 0; kbx < nb; ++kbx) {
++        const uint8_t * xp = xb + (size_t) kbx * sizeof(moe_cpu_block_iq2_s);
++        const uint8_t * yp = yb + (size_t) kbx * 8u * sizeof(moe_cpu_block_q8_1);
++        if (kbx + 2 < nb) {
++            _mm_prefetch((const char *) (xp + 2 * sizeof(moe_cpu_block_iq2_s)), _MM_HINT_T0);
++            _mm_prefetch((const char *) (xp + 2 * sizeof(moe_cpu_block_iq2_s) + 64), _MM_HINT_T0);
++        }
++        const float     dw     = moe_cpu_f16_to_f32(moe_cpu_ld16(xp + 0));
++        const uint8_t * qs     = xp + 2;
++        const uint8_t * signs  = xp + 34;
++        const uint8_t * qh     = xp + 66;
++        const uint8_t * scales = xp + 74;
++
++        alignas(32) float   d8s[8];
++        alignas(32) int32_t vals[8];
++        for (int s = 0; s < 8; ++s) {
++            const uint8_t * qsg = qs + 4 * s;
++            const uint32_t  qhg = (uint32_t) qh[s];
++            const uint64_t  g0  = moe_cpu_iq2s_grid[(uint32_t) qsg[0] | ((qhg << 8) & 0x300u)];
++            const uint64_t  g1  = moe_cpu_iq2s_grid[(uint32_t) qsg[1] | ((qhg << 6) & 0x300u)];
++            const uint64_t  g2  = moe_cpu_iq2s_grid[(uint32_t) qsg[2] | ((qhg << 4) & 0x300u)];
++            const uint64_t  g3  = moe_cpu_iq2s_grid[(uint32_t) qsg[3] | ((qhg << 2) & 0x300u)];
++            const __m256i   gv  = _mm256_set_epi64x((long long) g3, (long long) g2,
++                                                    (long long) g1, (long long) g0);
++
++            const uint32_t s32      = moe_cpu_ld32(signs + 4 * s);
++            const __m256i  sb       = _mm256_shuffle_epi8(_mm256_set1_epi32((int) s32), sign_shuf);
++            const __m256i  neg_mask = _mm256_cmpeq_epi8(_mm256_and_si256(sb, bit_mask), bit_mask);
++            const __m256i  g_pos    = _mm256_andnot_si256(neg_mask, gv);
++            const __m256i  g_neg    = _mm256_and_si256(neg_mask, gv);
++
++            const uint8_t * ypg = yp + (size_t) s * sizeof(moe_cpu_block_q8_1);
++            d8s[s]              = moe_cpu_f16_to_f32(moe_cpu_ld16(ypg));
++            const __m256i   yv  = _mm256_loadu_si256((const __m256i *) (ypg + 4));
++
++            const __m256i p16   = _mm256_sub_epi16(_mm256_maddubs_epi16(g_pos, yv),
++                                                   _mm256_maddubs_epi16(g_neg, yv));
++            const __m256i p32   = _mm256_madd_epi16(p16, ones16);
++            const int32_t sumi0 = moe_cpu_hsum_epi32_128(_mm256_castsi256_si128(p32));
++            const int32_t sumi1 = moe_cpu_hsum_epi32_128(_mm256_extracti128_si256(p32, 1));
++            const int32_t ls0   = (int32_t) (scales[s] & 0x0Fu);
++            const int32_t ls1   = (int32_t) (scales[s] >> 4);
++            vals[s]             = (sumi0 * ls0 + sumi1 * ls1 + (sumi0 + sumi1) / 2) / 4;
++        }
++
++        const __m256 v_d   = _mm256_mul_ps(_mm256_set1_ps(dw), _mm256_load_ps(d8s));
++        const __m256 v_val = _mm256_cvtepi32_ps(_mm256_load_si256((const __m256i *) vals));
++        acc_g[kbx & 3]     = _mm256_fmadd_ps(v_d, v_val, acc_g[kbx & 3]);
++    }
++
++    return moe_cpu_iq_rdna4_butterfly_32_avx2(acc_g);
++}
++
++#endif  // MOE_CPU_POOL_COMPILED_AVX2
++
++#if defined(__GNUC__) && !defined(__clang__)
++#pragma GCC pop_options
++#endif
+diff --git a/ggml/src/ggml-cuda/moe-cpu-pool-kernels.h b/ggml/src/ggml-cuda/moe-cpu-pool-kernels.h
+index 7bb5f5e3a5d487a70e851e087dcd95c820f95773..1396d4a51ee8c81729a7391dc174e92e3f2987b8 100644
+--- a/ggml/src/ggml-cuda/moe-cpu-pool-kernels.h
++++ b/ggml/src/ggml-cuda/moe-cpu-pool-kernels.h
+@@ -128,6 +128,42 @@ enum moe_cpu_glu_op : int {
+     MOE_CPU_GLU_SWIGLU_CLAMP = 4,
+ };
+ 
++MOE_CPU_POOL_HD static inline bool moe_cpu_pool_glu_op_wants_gpu_act(moe_cpu_glu_op op) noexcept {
++    switch (op) {
++        case MOE_CPU_GLU_SWIGLU:
++        case MOE_CPU_GLU_GEGLU:
++        case MOE_CPU_GLU_SWIGLU_OAI:
++        case MOE_CPU_GLU_SWIGLU_CLAMP:
++            return true;
++        default:
++            return false;
++    }
++}
++
++// Host-side fail-closed guard matching execute_doorbell_request: prevents RDNA4-aligned fused
++// GLU ops from silently executing CPU std::exp activation when defer_glu is false or wave_cap == 0.
++static inline bool moe_cpu_pool_validate_host_glu_route(
++        bool              is_glu,
++        moe_cpu_qtype     qtype,
++        moe_cpu_q4k_order q4k_order,
++        moe_cpu_iq_order  iq_order,
++        moe_cpu_glu_op    glu_op,
++        bool              defer_glu,
++        uint32_t          nrows_x) noexcept {
++    if (defer_glu && !is_glu) {
++        return false;
++    }
++    if (defer_glu && moe_cpu_pool_gpu_glu_wave_cap(nrows_x) == 0u) {
++        return false;
++    }
++    const bool req_gpu = moe_cpu_pool_glu_requires_gpu_act(
++            is_glu, qtype, q4k_order, iq_order, moe_cpu_pool_glu_op_wants_gpu_act(glu_op));
++    if (req_gpu && !defer_glu) {
++        return false;
++    }
++    return true;
++}
++
+ // Exact IEEE-754 binary16 -> binary32 conversion (handles normals, subnormals, +-0, +-Inf, NaN).
+ static inline float moe_cpu_f16_to_f32(uint16_t h) noexcept {
+     const uint32_t sign = ((uint32_t) (h & 0x8000u)) << 16;
+@@ -1201,13 +1237,18 @@ static inline float moe_cpu_vec_dot_iq2_s_q8_1_avx2(
+ 
+ #endif  // MOE_CPU_POOL_COMPILED_AVX2
+ 
++#include "moe-cpu-pool-q4k-rdna4.h"
++#include "moe-cpu-pool-iq-rdna4.h"
++
+ // Unified row-range dispatchers (supports contiguous and strided -sm tensor host_pitch rows).
+ static inline float moe_cpu_vec_dot_dispatch(
+-        moe_cpu_qtype qtype,
+-        const void *  vx,
+-        const void *  vy,
+-        int           ncols_x,
+-        bool          use_avx2) noexcept {
++        moe_cpu_qtype     qtype,
++        const void *      vx,
++        const void *      vy,
++        int               ncols_x,
++        bool              use_avx2,
++        moe_cpu_q4k_order q4k_order = MOE_CPU_Q4K_ORDER_DEFAULT,
++        moe_cpu_iq_order  iq_order  = MOE_CPU_IQ_ORDER_DEFAULT) noexcept {
+     switch (qtype) {
+         case MOE_CPU_QTYPE_Q8_0: {
+             const int nb = ncols_x / 32;
+@@ -1222,6 +1263,16 @@ static inline float moe_cpu_vec_dot_dispatch(
+         }
+         case MOE_CPU_QTYPE_Q4_K: {
+             const int nb = ncols_x / 256;
++            if (q4k_order == MOE_CPU_Q4K_ORDER_RDNA4_VDR4) {
++#if MOE_CPU_POOL_COMPILED_AVX2
++                if (use_avx2) {
++                    return moe_cpu_vec_dot_q4_K_q8_1_rdna4_vdr4_avx2(vx, vy, nb);
++                }
++#else
++                (void) use_avx2;
++#endif
++                return moe_cpu_vec_dot_q4_K_q8_1_rdna4_vdr4_scalar(vx, vy, nb);
++            }
+ #if MOE_CPU_POOL_COMPILED_AVX2
+             if (use_avx2) {
+                 return moe_cpu_vec_dot_q4_K_q8_1_avx2(vx, vy, nb);
+@@ -1244,6 +1295,16 @@ static inline float moe_cpu_vec_dot_dispatch(
+         }
+         case MOE_CPU_QTYPE_IQ3_S: {
+             const int nb = ncols_x / 256;
++            if (iq_order == MOE_CPU_IQ_ORDER_RDNA4_VDR2) {
++#if MOE_CPU_POOL_COMPILED_AVX2
++                if (use_avx2) {
++                    return moe_cpu_vec_dot_iq3_s_q8_1_rdna4_vdr2_avx2(vx, vy, nb);
++                }
++#else
++                (void) use_avx2;
++#endif
++                return moe_cpu_vec_dot_iq3_s_q8_1_rdna4_vdr2_scalar(vx, vy, nb);
++            }
+ #if MOE_CPU_POOL_COMPILED_AVX2
+             if (use_avx2) {
+                 return moe_cpu_vec_dot_iq3_s_q8_1_avx2(vx, vy, nb);
+@@ -1255,6 +1316,16 @@ static inline float moe_cpu_vec_dot_dispatch(
+         }
+         case MOE_CPU_QTYPE_IQ2_S: {
+             const int nb = ncols_x / 256;
++            if (iq_order == MOE_CPU_IQ_ORDER_RDNA4_VDR2) {
++#if MOE_CPU_POOL_COMPILED_AVX2
++                if (use_avx2) {
++                    return moe_cpu_vec_dot_iq2_s_q8_1_rdna4_vdr2_avx2(vx, vy, nb);
++                }
++#else
++                (void) use_avx2;
++#endif
++                return moe_cpu_vec_dot_iq2_s_q8_1_rdna4_vdr2_scalar(vx, vy, nb);
++            }
+ #if MOE_CPU_POOL_COMPILED_AVX2
+             if (use_avx2) {
+                 return moe_cpu_vec_dot_iq2_s_q8_1_avx2(vx, vy, nb);
+@@ -1281,37 +1352,51 @@ static inline size_t moe_cpu_row_bytes_for_qtype(moe_cpu_qtype qtype, int ncols_
+ }
+ 
+ static inline void moe_cpu_gemv_rows(
+-        moe_cpu_qtype   qtype,
+-        const uint8_t * w_base,
+-        size_t          row_stride_bytes,
+-        const void *    x_q8_1,
+-        int             ncols_x,
+-        float *         out,
+-        int             r0,
+-        int             r1,
+-        bool            use_avx2) noexcept {
++        moe_cpu_qtype     qtype,
++        const uint8_t *   w_base,
++        size_t            row_stride_bytes,
++        const void *      x_q8_1,
++        int               ncols_x,
++        float *           out,
++        int               r0,
++        int               r1,
++        bool              use_avx2,
++        moe_cpu_q4k_order q4k_order = MOE_CPU_Q4K_ORDER_DEFAULT,
++        moe_cpu_iq_order  iq_order  = MOE_CPU_IQ_ORDER_DEFAULT) noexcept {
+     for (int r = r0; r < r1; ++r) {
+-        out[r] = moe_cpu_vec_dot_dispatch(qtype, w_base + (size_t) r * row_stride_bytes, x_q8_1, ncols_x, use_avx2);
++        out[r] = moe_cpu_vec_dot_dispatch(qtype, w_base + (size_t) r * row_stride_bytes, x_q8_1, ncols_x, use_avx2, q4k_order, iq_order);
+     }
+ }
+ 
+ static inline void moe_cpu_gemv_glu_rows(
+-        moe_cpu_qtype   qtype,
+-        const uint8_t * up_base,
+-        size_t          up_row_stride,
+-        const uint8_t * gate_base,
+-        size_t          gate_row_stride,
+-        const void *    x_q8_1,
+-        int             ncols_x,
+-        moe_cpu_glu_op  glu_op,
+-        float           glu_limit,
+-        float *         out,
+-        int             r0,
+-        int             r1,
+-        bool            use_avx2) noexcept {
++        moe_cpu_qtype     qtype,
++        const uint8_t *   up_base,
++        size_t            up_row_stride,
++        const uint8_t *   gate_base,
++        size_t            gate_row_stride,
++        const void *      x_q8_1,
++        int               ncols_x,
++        moe_cpu_glu_op    glu_op,
++        float             glu_limit,
++        float *           out,
++        int               r0,
++        int               r1,
++        bool              use_avx2,
++        moe_cpu_q4k_order q4k_order         = MOE_CPU_Q4K_ORDER_DEFAULT,
++        bool              emit_raw_glu_dots = false,
++        int               nrows_x           = 0,
++        moe_cpu_iq_order  iq_order          = MOE_CPU_IQ_ORDER_DEFAULT) noexcept {
++    if (emit_raw_glu_dots) {
++        float * out_gate = out + nrows_x;
++        for (int r = r0; r < r1; ++r) {
++            out[r]      = moe_cpu_vec_dot_dispatch(qtype, up_base   + (size_t) r * up_row_stride,   x_q8_1, ncols_x, use_avx2, q4k_order, iq_order);
++            out_gate[r] = moe_cpu_vec_dot_dispatch(qtype, gate_base + (size_t) r * gate_row_stride, x_q8_1, ncols_x, use_avx2, q4k_order, iq_order);
++        }
++        return;
++    }
+     for (int r = r0; r < r1; ++r) {
+-        const float up_v   = moe_cpu_vec_dot_dispatch(qtype, up_base   + (size_t) r * up_row_stride,   x_q8_1, ncols_x, use_avx2);
+-        const float gate_v = moe_cpu_vec_dot_dispatch(qtype, gate_base + (size_t) r * gate_row_stride, x_q8_1, ncols_x, use_avx2);
++        const float up_v   = moe_cpu_vec_dot_dispatch(qtype, up_base   + (size_t) r * up_row_stride,   x_q8_1, ncols_x, use_avx2, q4k_order, iq_order);
++        const float gate_v = moe_cpu_vec_dot_dispatch(qtype, gate_base + (size_t) r * gate_row_stride, x_q8_1, ncols_x, use_avx2, q4k_order, iq_order);
+         out[r] = moe_cpu_apply_glu(glu_op, gate_v, up_v, glu_limit);
+     }
+ }
+@@ -1330,8 +1415,11 @@ struct moe_cpu_gemv_task {
+     float *         out             = nullptr;
+     int             ncols_x         = 0;
+     int             nrows_x         = 0;
+-    moe_cpu_glu_op  glu_op          = MOE_CPU_GLU_NONE;
+-    float           glu_limit       = 0.0f;
++    moe_cpu_glu_op    glu_op            = MOE_CPU_GLU_NONE;
++    float             glu_limit         = 0.0f;
++    moe_cpu_q4k_order q4k_order         = MOE_CPU_Q4K_ORDER_DEFAULT;
++    moe_cpu_iq_order  iq_order          = MOE_CPU_IQ_ORDER_DEFAULT;
++    bool              emit_raw_glu_dots = false;
+ };
+ 
+ #if defined(_MSC_VER) && !defined(__clang__)
+@@ -1470,10 +1558,13 @@ private:
+             moe_cpu_gemv_glu_rows(tk.qtype, tk.up_base, tk.up_row_stride,
+                                   tk.gate_base, tk.gate_row_stride,
+                                   tk.x_q8_1, tk.ncols_x, tk.glu_op, tk.glu_limit,
+-                                  tk.out, tl.r0, tl.r1, use_avx2);
++                                  tk.out, tl.r0, tl.r1, use_avx2,
++                                  tk.q4k_order, tk.emit_raw_glu_dots, tk.nrows_x,
++                                  tk.iq_order);
+         } else {
+             moe_cpu_gemv_rows(tk.qtype, tk.up_base, tk.up_row_stride,
+-                              tk.x_q8_1, tk.ncols_x, tk.out, tl.r0, tl.r1, use_avx2);
++                              tk.x_q8_1, tk.ncols_x, tk.out, tl.r0, tl.r1, use_avx2,
++                              tk.q4k_order, tk.iq_order);
+         }
+     }
+ 
+diff --git a/ggml/src/ggml-cuda/moe-cpu-pool-plan.h b/ggml/src/ggml-cuda/moe-cpu-pool-plan.h
+index 47c71be3bc79d62e9b44d13b1fe27c4a07b45dc5..7a4a3b18933fa45e52dc4e3188735ad6aa3d7aa8 100644
+--- a/ggml/src/ggml-cuda/moe-cpu-pool-plan.h
++++ b/ggml/src/ggml-cuda/moe-cpu-pool-plan.h
+@@ -35,6 +35,140 @@ enum moe_cpu_qtype : int {
+     MOE_CPU_QTYPE_IQ2_S       = 5,
+ };
+ 
++// Q4_K CPU vec-dot accumulation order selector (decoupled from GPU headers for offline tests).
++enum moe_cpu_q4k_order : uint8_t {
++    MOE_CPU_Q4K_ORDER_DEFAULT    = 0,  // Original CPU Q4_K vec-dot (non-RDNA4 / other builds)
++    MOE_CPU_Q4K_ORDER_RDNA4_VDR4 = 1,  // RDNA4 wave32 VDR4 + 4-group K + 16->8->4->2->1 butterfly
++};
++
++// IQ3_S / IQ2_S CPU vec-dot accumulation order selector (decoupled from GPU headers for offline tests).
++enum moe_cpu_iq_order : uint8_t {
++    MOE_CPU_IQ_ORDER_DEFAULT    = 0,  // Original CPU IQ3_S/IQ2_S vec-dot (non-RDNA4 / other builds)
++    MOE_CPU_IQ_ORDER_RDNA4_VDR2 = 1,  // RDNA4 wave32 VDR2 + 4-group K + 16->8->4->2->1 butterfly
++};
++
++// Cooperative GPU-aligned CPU numerical route selector (pure-C++17, zero GPU headers).
++// Deliberately uses an explicit bounded allowlist instead of global GGML_CUDA_CC_IS_RDNA4(cc)
++// (which in common.cuh is an unbounded `cc >= 0x1001200` comparison and would misclassify
++// unknown future architectures such as gfx1202 / gfx1250 / gfx1300 / other vendors).
++// Note: verified silicon in #657 is gfx1201 (0x1001201); gfx1200 (0x1001200) is the sibling
++// Navi 44 RDNA4 target. Because ggml_cuda_parse_id("gfx12-generic") also maps to 0x1001200,
++// cooperative selection MUST additionally verify explicit concrete gcnArchName evidence
++// (`exact_arch`) without altering global cc semantics.
++static constexpr int MOE_CPU_AMD_CC_OFFSET  = 0x1000000;
++static constexpr int MOE_CPU_AMD_CC_GFX1200 = MOE_CPU_AMD_CC_OFFSET + 0x1200;
++static constexpr int MOE_CPU_AMD_CC_GFX1201 = MOE_CPU_AMD_CC_OFFSET + 0x1201;
++
++enum moe_cpu_amd_exact_arch : uint8_t {
++    MOE_CPU_AMD_EXACT_ARCH_UNKNOWN = 0,  // Unset, empty, generic (gfx12-generic), malformed, or non-gfx1200/1201
++    MOE_CPU_AMD_EXACT_ARCH_GFX1200 = 1,  // Concrete "gfx1200" (optional ":..." feature suffix)
++    MOE_CPU_AMD_EXACT_ARCH_GFX1201 = 2,  // Concrete "gfx1201" (optional ":..." feature suffix)
++};
++
++static inline moe_cpu_amd_exact_arch moe_cpu_parse_amd_exact_arch(const char * gcn_arch_name) noexcept {
++    if (gcn_arch_name == nullptr) {
++        return MOE_CPU_AMD_EXACT_ARCH_UNKNOWN;
++    }
++    if (std::strncmp(gcn_arch_name, "gfx1200", 7) == 0 &&
++        (gcn_arch_name[7] == '\0' || gcn_arch_name[7] == ':')) {
++        return MOE_CPU_AMD_EXACT_ARCH_GFX1200;
++    }
++    if (std::strncmp(gcn_arch_name, "gfx1201", 7) == 0 &&
++        (gcn_arch_name[7] == '\0' || gcn_arch_name[7] == ':')) {
++        return MOE_CPU_AMD_EXACT_ARCH_GFX1201;
++    }
++    return MOE_CPU_AMD_EXACT_ARCH_UNKNOWN;
++}
++
++static inline bool moe_cpu_exact_arch_matches_cc(moe_cpu_amd_exact_arch exact_arch, int cc) noexcept {
++    if (exact_arch == MOE_CPU_AMD_EXACT_ARCH_GFX1200) {
++        return cc == MOE_CPU_AMD_CC_GFX1200;
++    }
++    if (exact_arch == MOE_CPU_AMD_EXACT_ARCH_GFX1201) {
++        return cc == MOE_CPU_AMD_CC_GFX1201;
++    }
++    return false;
++}
++
++enum moe_cpu_coop_route : uint8_t {
++    MOE_CPU_COOP_ROUTE_GENERIC_CPU = 0,  // Unmodified generic CPU route (CPU-only, non-target, unknown, mismatch)
++    MOE_CPU_COOP_ROUTE_RDNA4_V1    = 1,  // Cooperative RDNA4 (concrete gfx1200/gfx1201 wave32, matching build flags)
++};
++
++struct moe_cpu_device_route_caps {
++    bool                   is_hip                 = false;
++    int                    cc                     = 0;
++    moe_cpu_amd_exact_arch exact_arch             = MOE_CPU_AMD_EXACT_ARCH_UNKNOWN;
++    int                    warp_size              = 0;
++    bool                   has_rdna4_q4k_moe_vdr4 = false;  // -DGGML_HIP_RDNA4_Q4K_MOE_VDR4
++    bool                   has_warp_reduce_upstr  = false;  // -DGGML_HIP_WARP_REDUCE_UPSTREAM
++    bool                   has_no_dpp_xor         = false;  // -DGGML_HIP_NO_DPP_XOR
++};
++
++struct moe_cpu_task_route {
++    moe_cpu_coop_route coop_route = MOE_CPU_COOP_ROUTE_GENERIC_CPU;
++    moe_cpu_q4k_order  q4k_order  = MOE_CPU_Q4K_ORDER_DEFAULT;
++    moe_cpu_iq_order   iq_order   = MOE_CPU_IQ_ORDER_DEFAULT;
++};
++
++static inline bool moe_cpu_cc_is_rdna4_gfx120x(int cc) noexcept {
++    return cc == MOE_CPU_AMD_CC_GFX1200 || cc == MOE_CPU_AMD_CC_GFX1201;
++}
++
++static inline bool moe_cpu_build_uses_butterfly_16_8_4_2_1(
++        const moe_cpu_device_route_caps & caps) noexcept {
++    // common-reduce.cuh enables GGML_CUDA_WARP_REDUCE_UPSTREAM (changing reduction order)
++    // only when GGML_HIP_WARP_REDUCE_UPSTREAM is defined AND GGML_HIP_NO_DPP_XOR is NOT defined.
++    return !(caps.has_warp_reduce_upstr && !caps.has_no_dpp_xor);
++}
++
++static inline moe_cpu_task_route moe_cpu_pool_select_task_route(
++        const moe_cpu_device_route_caps & caps,
++        moe_cpu_qtype                     qtype) noexcept {
++    moe_cpu_task_route r{};
++    if (!caps.is_hip || caps.warp_size != 32 ||
++        !moe_cpu_cc_is_rdna4_gfx120x(caps.cc) ||
++        !moe_cpu_exact_arch_matches_cc(caps.exact_arch, caps.cc)) {
++        return r;
++    }
++    if (!moe_cpu_build_uses_butterfly_16_8_4_2_1(caps)) {
++        return r;
++    }
++    if (qtype == MOE_CPU_QTYPE_Q4_K && !caps.has_rdna4_q4k_moe_vdr4) {
++        r.coop_route = MOE_CPU_COOP_ROUTE_RDNA4_V1;
++        r.q4k_order  = MOE_CPU_Q4K_ORDER_RDNA4_VDR4;
++        return r;
++    }
++    if (qtype == MOE_CPU_QTYPE_IQ3_S || qtype == MOE_CPU_QTYPE_IQ2_S) {
++        r.coop_route = MOE_CPU_COOP_ROUTE_RDNA4_V1;
++        r.iq_order   = MOE_CPU_IQ_ORDER_RDNA4_VDR2;
++        return r;
++    }
++    return r;
++}
++
++struct moe_cpu_bench_cache_key {
++    moe_cpu_coop_route coop_route = MOE_CPU_COOP_ROUTE_GENERIC_CPU;
++    moe_cpu_qtype      qtype      = MOE_CPU_QTYPE_UNSUPPORTED;
++    moe_cpu_q4k_order  q4k_order  = MOE_CPU_Q4K_ORDER_DEFAULT;
++    moe_cpu_iq_order   iq_order   = MOE_CPU_IQ_ORDER_DEFAULT;
++    int                threads    = 0;
++    int                ncols      = 0;
++    bool               use_avx2   = false;
++};
++
++static inline bool moe_cpu_bench_cache_key_eq(
++        const moe_cpu_bench_cache_key & a,
++        const moe_cpu_bench_cache_key & b) noexcept {
++    return a.coop_route == b.coop_route &&
++           a.qtype      == b.qtype &&
++           a.q4k_order  == b.q4k_order &&
++           a.iq_order   == b.iq_order &&
++           a.threads    == b.threads &&
++           a.ncols      == b.ncols &&
++           a.use_avx2   == b.use_avx2;
++}
++
+ enum moe_cpu_pool_mode : int {
+     MOE_CPU_POOL_AUTO  = 0,  // Active on overflow when hit_rate < 99% and commit headroom OK
+     MOE_CPU_POOL_OFF   = 1,  // default (unset) and MOE_CPU_MISS_POOL=0: opt-in feature off (zero overhead)
+@@ -50,13 +184,95 @@ enum moe_cpu_pool_inject_fault : int {
+     MOE_CPU_INJECT_OVERFLOW = 3,  // publish_kernel forces status 4 (overflow, n_jobs = 0) on first non-empty request
+ };
+ 
+-// Fixed per-device mapped doorbell control page geometry: strictly < 64 KiB (57.0 KiB total).
+-static constexpr uint32_t MOE_CPU_POOL_MAX_JOBS       = 16u;
+-static constexpr uint32_t MOE_CPU_POOL_X_BUF_BYTES    = 24576u;  // 24 KiB (682 block_q8_1)
+-static constexpr uint32_t MOE_CPU_POOL_OUT_BUF_FLOATS = 8192u;   // 32 KiB (8192 f32)
++// Fixed per-device mapped doorbell control page geometry: strictly < 64 KiB (65152 B total).
++static constexpr uint32_t MOE_CPU_POOL_MAX_JOBS              = 16u;
++static constexpr uint32_t MOE_CPU_POOL_X_BUF_BYTES           = 24576u;  // 24 KiB (682 block_q8_1)
++static constexpr uint32_t MOE_CPU_POOL_LEGACY_OUT_BUF_FLOATS = 8192u;   // 32 KiB legacy planning cap (non-RDNA4_V1 routes)
++static constexpr uint32_t MOE_CPU_POOL_OUT_BUF_FLOATS        = 9984u;   // 39 KiB (9984 f32; fits 7 * 1280 in Wave 0 on RDNA4_V1)
+ static constexpr uint32_t MOE_CPU_POOL_Q8_1_BYTES     = 36u;     // sizeof(block_q8_1)
+ static constexpr uint32_t MOE_CPU_POOL_QK8_1          = 32u;
+ 
++// Doorbell page op_flags bits (stored in cache line 0; zero page-size growth).
++static constexpr uint32_t MOE_CPU_DOORBELL_FLAG_GPU_GLU = 1u;  // CPU emits raw [up, gate] dots; GPU wait_acc applies native GLU
++
++// Pure-C++17 / device-shared helpers for multi-wave GPU-GLU doorbell scheduling.
++// Each GPU-GLU job writes 2 * nrows_x floats ([up, gate]) into page->out_buf.
++// Wave 0 holds up to wave_cap = MOE_CPU_POOL_OUT_BUF_FLOATS / (2 * nrows_x) jobs (7 jobs at nrows_x=640);
++// if total_jobs > wave_cap, wait_acc_kernel drives subsequent waves reusing out_buf safely without
++// silent overflow, job cutting, or CPU-GLU fallback.
++struct moe_cpu_gpu_glu_wave_range {
++    uint32_t begin = 0u;
++    uint32_t count = 0u;
++};
++
++MOE_CPU_POOL_HD static inline uint32_t moe_cpu_pool_gpu_glu_wave_cap(uint32_t nrows_x) noexcept {
++    if (nrows_x == 0u) {
++        return 0u;
++    }
++    const uint64_t floats_per_job = 2ull * (uint64_t) nrows_x;
++    if (floats_per_job > (uint64_t) MOE_CPU_POOL_OUT_BUF_FLOATS) {
++        return 0u;
++    }
++    uint32_t cap = (uint32_t) ((uint64_t) MOE_CPU_POOL_OUT_BUF_FLOATS / floats_per_job);
++    if (cap > MOE_CPU_POOL_MAX_JOBS) {
++        cap = MOE_CPU_POOL_MAX_JOBS;
++    }
++    return cap;
++}
++
++MOE_CPU_POOL_HD static inline moe_cpu_gpu_glu_wave_range moe_cpu_pool_gpu_glu_wave_range(
++        uint32_t total_jobs,
++        uint32_t wave_begin,
++        uint32_t nrows_x) noexcept {
++    moe_cpu_gpu_glu_wave_range r{};
++    const uint32_t cap = moe_cpu_pool_gpu_glu_wave_cap(nrows_x);
++    if (cap == 0u || wave_begin >= total_jobs) {
++        return r;
++    }
++    const uint32_t rem = total_jobs - wave_begin;
++    r.begin = wave_begin;
++    r.count = rem < cap ? rem : cap;
++    return r;
++}
++
++MOE_CPU_POOL_HD static inline uint32_t moe_cpu_pool_gpu_glu_job_out_off(
++        uint32_t job_idx,
++        uint32_t nrows_x) noexcept {
++    const uint32_t cap = moe_cpu_pool_gpu_glu_wave_cap(nrows_x);
++    if (cap == 0u) {
++        return 0u;
++    }
++    return (job_idx % cap) * (2u * nrows_x);
++}
++
++static inline bool moe_cpu_pool_can_defer_glu_to_gpu(
++        uint32_t n_jobs,
++        uint32_t nrows_x,
++        bool     want_gpu_glu) noexcept {
++    if (!want_gpu_glu || n_jobs == 0u || nrows_x == 0u) {
++        return false;
++    }
++    return moe_cpu_pool_gpu_glu_wave_cap(nrows_x) > 0u;
++}
++
++// Returns true when an RDNA4-aligned fused GLU op requires GPU-side native activation
++// (ggml_cuda_op_glu_single in wait_acc_kernel) for 0-ULP parity with mul_mat_vec_q_moe.
++// Callers MUST NOT silently fall back to CPU std::exp GLU when wave_cap(nrows_x) == 0;
++// instead moe_cpu_pool_max_jobs_for_shape(..., gpu_glu_multiwave=true) fails closed (returns 0).
++static inline bool moe_cpu_pool_glu_requires_gpu_act(
++        bool              is_glu,
++        moe_cpu_qtype     qtype,
++        moe_cpu_q4k_order q4k_order,
++        moe_cpu_iq_order  iq_order,
++        bool              glu_op_wants_gpu_act) noexcept {
++    if (!is_glu || !glu_op_wants_gpu_act) {
++        return false;
++    }
++    return (qtype == MOE_CPU_QTYPE_Q4_K && q4k_order == MOE_CPU_Q4K_ORDER_RDNA4_VDR4) ||
++           ((qtype == MOE_CPU_QTYPE_IQ3_S || qtype == MOE_CPU_QTYPE_IQ2_S) &&
++            iq_order == MOE_CPU_IQ_ORDER_RDNA4_VDR2);
++}
++
+ // 31-bit packed cpu_ids_dev layout: bit 30 indicates a valid L2 pinned RAM pool slot.
+ static constexpr int32_t MOE_CPU_ID_POOL_BIT   = (1 << 30); // 0x40000000: L2 pinned slot valid
+ static constexpr int32_t MOE_CPU_ID_RAW_MASK   = 0x7FFF;    // bits [0..14]: logical expert id (0..32767)
+@@ -821,7 +1037,9 @@ static inline int moe_cpu_pool_max_jobs_for_shape(
+         int64_t nrows_x,
+         int64_t n_tok,
+         bool    shared_x_across_slots,
+-        bool    for_glu_pair_lane) noexcept {
++        bool    for_glu_pair_lane,
++        bool    gpu_glu_multiwave      = false,
++        bool    rdna4_extended_out_buf = false) noexcept {
+     if (ncols_x <= 0 || nrows_x <= 0 || n_tok <= 0 || (ncols_x % MOE_CPU_POOL_QK8_1) != 0) {
+         return 0;
+     }
+@@ -829,10 +1047,24 @@ static inline int moe_cpu_pool_max_jobs_for_shape(
+     if (x_row_bytes == 0 || x_row_bytes > MOE_CPU_POOL_X_BUF_BYTES) {
+         return 0;
+     }
+-    if ((uint64_t) nrows_x > MOE_CPU_POOL_OUT_BUF_FLOATS) {
++    const uint64_t out_cap_floats = rdna4_extended_out_buf
++        ? (uint64_t) MOE_CPU_POOL_OUT_BUF_FLOATS
++        : (uint64_t) MOE_CPU_POOL_LEGACY_OUT_BUF_FLOATS;
++    if ((uint64_t) nrows_x > out_cap_floats) {
+         return 0;
+     }
+-    int max_by_out = (int) (MOE_CPU_POOL_OUT_BUF_FLOATS / (uint64_t) nrows_x);
++    int max_by_out = 0;
++    if (gpu_glu_multiwave) {
++        // Multi-wave GPU-GLU is strictly RDNA4_V1-only and reuses out_buf across waves;
++        // at least 1 job (2 * nrows_x floats) must fit in out_buf, and total jobs remain
++        // capped by MOE_CPU_POOL_MAX_JOBS and X-buf.
++        if (!rdna4_extended_out_buf || moe_cpu_pool_gpu_glu_wave_cap((uint32_t) nrows_x) == 0u) {
++            return 0;
++        }
++        max_by_out = (int) MOE_CPU_POOL_MAX_JOBS;
++    } else {
++        max_by_out = (int) (out_cap_floats / (uint64_t) nrows_x);
++    }
+     int max_by_x   = shared_x_across_slots
+         ? (((uint64_t) n_tok * x_row_bytes <= MOE_CPU_POOL_X_BUF_BYTES)
+                ? (int) MOE_CPU_POOL_MAX_JOBS
+@@ -1080,13 +1312,15 @@ static inline bool moe_cpu_pool_should_commit_partition_plan(
+ // median measured GB/s, and frees all scratch buffers immediately (zero persistent RAM footprint).
+ template <typename GemvTaskT, typename WorkerPoolT, typename RowBytesFn>
+ static inline double moe_cpu_pool_micro_bench_gbs(
+-        WorkerPoolT & pool,
+-        moe_cpu_qtype qtype,
+-        int           ncols_x,
+-        bool          use_avx2,
+-        RowBytesFn    row_bytes_fn,
+-        size_t        target_bytes = (size_t) (48u << 20),
+-        int           n_iters      = 2) noexcept {
++        WorkerPoolT &     pool,
++        moe_cpu_qtype     qtype,
++        int               ncols_x,
++        bool              use_avx2,
++        RowBytesFn        row_bytes_fn,
++        size_t            target_bytes = (size_t) (48u << 20),
++        int               n_iters      = 2,
++        moe_cpu_q4k_order q4k_order    = MOE_CPU_Q4K_ORDER_DEFAULT,
++        moe_cpu_iq_order  iq_order     = MOE_CPU_IQ_ORDER_DEFAULT) noexcept {
+     if (!moe_cpu_pool_qtype_supported(qtype)) {
+         return 0.0;
+     }
+@@ -1151,6 +1385,8 @@ static inline double moe_cpu_pool_micro_bench_gbs(
+         tasks[t].out             = out_buf + (size_t) t * rows_per_task;
+         tasks[t].ncols_x         = cols;
+         tasks[t].nrows_x         = (int) rows_per_task;
++        tasks[t].q4k_order       = q4k_order;
++        tasks[t].iq_order        = iq_order;
+     }
+ 
+     const int iters = (n_iters < 1) ? 1 : (n_iters > 7 ? 7 : n_iters);
+diff --git a/ggml/src/ggml-cuda/moe-cpu-pool-q4k-rdna4.h b/ggml/src/ggml-cuda/moe-cpu-pool-q4k-rdna4.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..cd67f85fc53afd1820559f62af8c38d99c4a5819
+--- /dev/null
++++ b/ggml/src/ggml-cuda/moe-cpu-pool-q4k-rdna4.h
+@@ -0,0 +1,295 @@
++#pragma once
++
++// Exact RDNA4 (gfx1201) VDR4 Q4_K x Q8_1 CPU vec-dot kernels (AVX2+FMA and portable scalar).
++//
++// Matches ggml-cuda vecdotq.cuh::vec_dot_q4_K_q8_1_vdr4 + vec_dot_q4_K_q8_1_impl_vmmq4 +
++// mmvq-moe.cu (n_groups=4 item-split) + common-reduce.cuh (GGML_CUDA_DPP_XOR / __shfl_xor
++// 16 -> 8 -> 4 -> 2 -> 1 butterfly reduction) bit-for-bit (0 ULP):
++//   - 8 sublanes per 256-element superblock (s = 0..7; g = s/2, h = s&1)
++//   - Per sublane, 4 iterations of 8-element exact int32 dot1/dot2 scaled by 6-bit sc/m,
++//     accumulated via two explicit FMAs into sumf_d / sumf_m
++//   - Per-sublane final scaling: fmaf(dw, sumf_d, -(dminw * sumf_m))
++//   - 4-group K-block accumulation (kbx mod 4) without FP contraction
++//   - 16 -> 8 -> 4 -> 2 -> 1 butterfly sum across groups and sublanes
++//
++// Scope guard: selected ONLY when the runtime HIP device is RDNA4 wave32 and build flags match
++// default VDR4 + 16->8->4->2->1 reduction (neither GGML_HIP_RDNA4_Q4K_MOE_VDR4 nor
++// GGML_CUDA_WARP_REDUCE_UPSTREAM). Other quant types and other GPU architectures keep the
++// original CPU kernels unchanged.
++//
++// Zero CUDA/HIP headers; compiles cleanly under GCC (-ffp-contract=off), Clang/ROCm host pass,
++// and MSVC (both with /arch:AVX2 and portable scalar fallback).
++
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++
++#if defined(__GNUC__) && !defined(__clang__)
++#pragma GCC push_options
++#pragma GCC optimize ("fp-contract=off")
++#endif
++
++// Portable scalar reference for RDNA4 VDR4 Q4_K x Q8_1 (0-ULP matched by AVX2+FMA below).
++// Relies on moe_cpu_block_q4_K, moe_cpu_block_q8_1, moe_cpu_f16_to_f32, moe_cpu_ld16, moe_cpu_ld32
++// being declared prior to including this header (as in moe-cpu-pool-kernels.h).
++static inline int32_t moe_cpu_q4k_rdna4_dot4_u8s8(uint32_t a, uint32_t b, int32_t c) noexcept {
++    int32_t s = c;
++    for (int j = 0; j < 4; ++j) {
++        const int32_t ai = (int32_t) ((a >> (8 * j)) & 0xFFu);
++        const int8_t  bi = (int8_t)  ((b >> (8 * j)) & 0xFFu);
++        s += ai * (int32_t) bi;
++    }
++    return s;
++}
++
++static inline float moe_cpu_vec_dot_q4_K_q8_1_rdna4_vdr4_scalar(
++        const void * vx,
++        const void * vy,
++        int          nb) noexcept {
++#if defined(__clang__)
++#pragma clang fp contract(off)
++#endif
++    const uint8_t * xb = (const uint8_t *) vx;
++    const uint8_t * yb = (const uint8_t *) vy;
++    float acc_g[4][8] = {};
++
++    for (int kbx = 0; kbx < nb; ++kbx) {
++        const uint8_t * xp     = xb + (size_t) kbx * sizeof(moe_cpu_block_q4_K);
++        const uint8_t * yp     = yb + (size_t) kbx * 8u * sizeof(moe_cpu_block_q8_1);
++        const float     dw     = moe_cpu_f16_to_f32(moe_cpu_ld16(xp + 0));
++        const float     dminw  = moe_cpu_f16_to_f32(moe_cpu_ld16(xp + 2));
++        const uint8_t * sc_raw = xp + 4;
++        const uint8_t * qs     = xp + 16;
++
++        uint8_t sc[8];
++        uint8_t m[8];
++        for (int j = 0; j < 4; ++j) {
++            sc[j]     = sc_raw[j] & 63u;
++            m[j]      = sc_raw[j + 4] & 63u;
++            sc[j + 4] = (uint8_t) ((sc_raw[j + 8] & 0x0Fu) | ((sc_raw[j] >> 6) << 4));
++            m[j + 4]  = (uint8_t) ((sc_raw[j + 8] >> 4) | ((sc_raw[j + 4] >> 6) << 4));
++        }
++
++        float * grp = acc_g[kbx & 3];
++        for (int g = 0; g < 4; ++g) {
++            const uint8_t * yp0  = yp + (size_t) (2 * g + 0) * sizeof(moe_cpu_block_q8_1);
++            const uint8_t * yp1  = yp + (size_t) (2 * g + 1) * sizeof(moe_cpu_block_q8_1);
++            const float     d8_0 = moe_cpu_f16_to_f32(moe_cpu_ld16(yp0));
++            const float     d8_1 = moe_cpu_f16_to_f32(moe_cpu_ld16(yp1));
++            const uint8_t * y0   = yp0 + 4;
++            const uint8_t * y1   = yp1 + 4;
++            const int32_t   sc0  = (int32_t) sc[2 * g + 0];
++            const int32_t   sc1  = (int32_t) sc[2 * g + 1];
++            const int32_t   m0   = (int32_t) m[2 * g + 0];
++            const int32_t   m1   = (int32_t) m[2 * g + 1];
++
++            for (int h = 0; h < 2; ++h) {
++                const uint8_t * q4p = qs + 32 * g + 8 * h;
++                const uint32_t  v0  = moe_cpu_ld32(q4p + 0);
++                const uint32_t  v1  = moe_cpu_ld32(q4p + 16);
++                const uint32_t  v2  = moe_cpu_ld32(q4p + 4);
++                const uint32_t  v3  = moe_cpu_ld32(q4p + 20);
++
++                const uint32_t u0 = moe_cpu_ld32(y0 + 8 * h + 0);
++                const uint32_t u1 = moe_cpu_ld32(y0 + 8 * h + 16);
++                const uint32_t u2 = moe_cpu_ld32(y1 + 8 * h + 0);
++                const uint32_t u3 = moe_cpu_ld32(y1 + 8 * h + 16);
++                const uint32_t u4 = moe_cpu_ld32(y0 + 8 * h + 4);
++                const uint32_t u5 = moe_cpu_ld32(y0 + 8 * h + 20);
++                const uint32_t u6 = moe_cpu_ld32(y1 + 8 * h + 4);
++                const uint32_t u7 = moe_cpu_ld32(y1 + 8 * h + 20);
++
++                float sumf_d = 0.0f;
++                float sumf_m = 0.0f;
++
++                // i = 0
++                {
++                    const int32_t dot1 = moe_cpu_q4k_rdna4_dot4_u8s8(v1 & 0x0F0F0F0Fu, u1,
++                                         moe_cpu_q4k_rdna4_dot4_u8s8(v0 & 0x0F0F0F0Fu, u0, 0));
++                    const int32_t dot2 = moe_cpu_q4k_rdna4_dot4_u8s8(0x01010101u, u1,
++                                         moe_cpu_q4k_rdna4_dot4_u8s8(0x01010101u, u0, 0));
++                    sumf_d = std::fmaf(d8_0, (float) (dot1 * sc0), sumf_d);
++                    sumf_m = std::fmaf(d8_0, (float) (dot2 * m0),  sumf_m);
++                }
++                // i = 1
++                {
++                    const int32_t dot1 = moe_cpu_q4k_rdna4_dot4_u8s8((v1 >> 4) & 0x0F0F0F0Fu, u3,
++                                         moe_cpu_q4k_rdna4_dot4_u8s8((v0 >> 4) & 0x0F0F0F0Fu, u2, 0));
++                    const int32_t dot2 = moe_cpu_q4k_rdna4_dot4_u8s8(0x01010101u, u3,
++                                         moe_cpu_q4k_rdna4_dot4_u8s8(0x01010101u, u2, 0));
++                    sumf_d = std::fmaf(d8_1, (float) (dot1 * sc1), sumf_d);
++                    sumf_m = std::fmaf(d8_1, (float) (dot2 * m1),  sumf_m);
++                }
++                // i = 2
++                {
++                    const int32_t dot1 = moe_cpu_q4k_rdna4_dot4_u8s8(v3 & 0x0F0F0F0Fu, u5,
++                                         moe_cpu_q4k_rdna4_dot4_u8s8(v2 & 0x0F0F0F0Fu, u4, 0));
++                    const int32_t dot2 = moe_cpu_q4k_rdna4_dot4_u8s8(0x01010101u, u5,
++                                         moe_cpu_q4k_rdna4_dot4_u8s8(0x01010101u, u4, 0));
++                    sumf_d = std::fmaf(d8_0, (float) (dot1 * sc0), sumf_d);
++                    sumf_m = std::fmaf(d8_0, (float) (dot2 * m0),  sumf_m);
++                }
++                // i = 3
++                {
++                    const int32_t dot1 = moe_cpu_q4k_rdna4_dot4_u8s8((v3 >> 4) & 0x0F0F0F0Fu, u7,
++                                         moe_cpu_q4k_rdna4_dot4_u8s8((v2 >> 4) & 0x0F0F0F0Fu, u6, 0));
++                    const int32_t dot2 = moe_cpu_q4k_rdna4_dot4_u8s8(0x01010101u, u7,
++                                         moe_cpu_q4k_rdna4_dot4_u8s8(0x01010101u, u6, 0));
++                    sumf_d = std::fmaf(d8_1, (float) (dot1 * sc1), sumf_d);
++                    sumf_m = std::fmaf(d8_1, (float) (dot2 * m1),  sumf_m);
++                }
++
++                const float sub = std::fmaf(dw, sumf_d, -(dminw * sumf_m));
++                grp[2 * g + h] = grp[2 * g + h] + sub;
++            }
++        }
++    }
++
++    // Butterfly reduction: 16 -> 8 -> 4 -> 2 -> 1 (matches GGML_CUDA_DPP_XOR / __shfl_xor).
++    float b[8];
++    for (int s = 0; s < 8; ++s) {
++        const float a0 = acc_g[0][s] + acc_g[2][s];  // offset 16
++        const float a1 = acc_g[1][s] + acc_g[3][s];  // offset 16
++        b[s] = a0 + a1;                              // offset 8
++    }
++    const float c0 = b[0] + b[4];  // offset 4
++    const float c1 = b[1] + b[5];
++    const float c2 = b[2] + b[6];
++    const float c3 = b[3] + b[7];
++    const float d0 = c0 + c2;      // offset 2
++    const float d1 = c1 + c3;
++    return d0 + d1;                // offset 1
++}
++
++#if MOE_CPU_POOL_COMPILED_AVX2
++
++// High-throughput 8-wide AVX2+FMA RDNA4 VDR4 Q4_K x Q8_1 kernel.
++// Eliminates all 16 scalar horizontal reductions per superblock by folding the 256-bit
++// int32 dot vector into a 128-bit vector [s0_i0, s0_i2, s1_i0, s1_i2] directly matching the
++// two VDR4 sublanes per 64-element pair, then running 4-wide FMA and 8-wide final fmsub/add.
++// 0-ULP bitwise identical to moe_cpu_vec_dot_q4_K_q8_1_rdna4_vdr4_scalar and gfx1201 GPU.
++MOE_CPU_POOL_AVX2_TARGET
++static inline float moe_cpu_vec_dot_q4_K_q8_1_rdna4_vdr4_avx2(
++        const void * vx,
++        const void * vy,
++        int          nb) noexcept {
++#if defined(__clang__)
++#pragma clang fp contract(off)
++#endif
++    const uint8_t * xb = (const uint8_t *) vx;
++    const uint8_t * yb = (const uint8_t *) vy;
++    const __m256i lowmask = _mm256_set1_epi8(0x0F);
++    const __m256i ones8   = _mm256_set1_epi8(1);
++    const __m256i ones16  = _mm256_set1_epi16(1);
++
++    __m256 acc_g[4] = {
++        _mm256_setzero_ps(),
++        _mm256_setzero_ps(),
++        _mm256_setzero_ps(),
++        _mm256_setzero_ps(),
++    };
++
++    for (int kbx = 0; kbx < nb; ++kbx) {
++        const uint8_t * xp = xb + (size_t) kbx * sizeof(moe_cpu_block_q4_K);
++        const uint8_t * yp = yb + (size_t) kbx * 8u * sizeof(moe_cpu_block_q8_1);
++        if (kbx + 2 < nb) {
++            _mm_prefetch((const char *) (xp + 2 * sizeof(moe_cpu_block_q4_K)), _MM_HINT_T0);
++            _mm_prefetch((const char *) (xp + 2 * sizeof(moe_cpu_block_q4_K) + 64), _MM_HINT_T0);
++        }
++
++        const float     dw     = moe_cpu_f16_to_f32(moe_cpu_ld16(xp + 0));
++        const float     dminw  = moe_cpu_f16_to_f32(moe_cpu_ld16(xp + 2));
++        const uint8_t * sc_raw = xp + 4;
++        const uint8_t * qs     = xp + 16;
++
++        uint8_t sc[8];
++        uint8_t m[8];
++        for (int j = 0; j < 4; ++j) {
++            sc[j]     = sc_raw[j] & 63u;
++            m[j]      = sc_raw[j + 4] & 63u;
++            sc[j + 4] = (uint8_t) ((sc_raw[j + 8] & 0x0Fu) | ((sc_raw[j] >> 6) << 4));
++            m[j + 4]  = (uint8_t) ((sc_raw[j + 8] >> 4) | ((sc_raw[j + 4] >> 6) << 4));
++        }
++
++        // For each pair g in 0..3, acc_dm[g] holds:
++        //   [sumf_d(sublane 2g), sumf_d(sublane 2g+1), sumf_m(sublane 2g), sumf_m(sublane 2g+1)]
++        __m128 acc_dm[4];
++        for (int g = 0; g < 4; ++g) {
++            const __m256i q  = _mm256_loadu_si256((const __m256i *) (qs + 32 * g));
++            const __m256i w0 = _mm256_and_si256(q, lowmask);
++            const __m256i w1 = _mm256_and_si256(_mm256_srli_epi16(q, 4), lowmask);
++
++            const uint8_t * yp0  = yp + (size_t) (2 * g + 0) * sizeof(moe_cpu_block_q8_1);
++            const uint8_t * yp1  = yp + (size_t) (2 * g + 1) * sizeof(moe_cpu_block_q8_1);
++            const __m128    d8_0 = _mm_set1_ps(moe_cpu_f16_to_f32(moe_cpu_ld16(yp0)));
++            const __m128    d8_1 = _mm_set1_ps(moe_cpu_f16_to_f32(moe_cpu_ld16(yp1)));
++
++            const __m256i y0 = _mm256_loadu_si256((const __m256i *) (yp0 + 4));
++            const __m256i y1 = _mm256_loadu_si256((const __m256i *) (yp1 + 4));
++
++            // Each 256-bit madd_epi16 produces 8 int32s: [d0, d1, d2, d3, d4, d5, d6, d7].
++            // Folding lo128 + hi128 yields [d0+d4, d1+d5, d2+d6, d3+d7] = [h0_i0, h0_i2, h1_i0, h1_i2].
++            const __m256i p1_0 = _mm256_madd_epi16(_mm256_maddubs_epi16(w0,    y0), ones16);
++            const __m256i p2_0 = _mm256_madd_epi16(_mm256_maddubs_epi16(ones8, y0), ones16);
++            const __m256i p1_1 = _mm256_madd_epi16(_mm256_maddubs_epi16(w1,    y1), ones16);
++            const __m256i p2_1 = _mm256_madd_epi16(_mm256_maddubs_epi16(ones8, y1), ones16);
++
++            const __m128i s1_0 = _mm_add_epi32(_mm256_castsi256_si128(p1_0), _mm256_extracti128_si256(p1_0, 1));
++            const __m128i s2_0 = _mm_add_epi32(_mm256_castsi256_si128(p2_0), _mm256_extracti128_si256(p2_0, 1));
++            const __m128i s1_1 = _mm_add_epi32(_mm256_castsi256_si128(p1_1), _mm256_extracti128_si256(p1_1, 1));
++            const __m128i s2_1 = _mm_add_epi32(_mm256_castsi256_si128(p2_1), _mm256_extracti128_si256(p2_1, 1));
++
++            // Pack [dot1(h0), dot1(h1), dot2(h0), dot2(h1)] for i=0,1,2,3 using 1 shuffle each.
++            const __m128i v_i0 = _mm_castps_si128(_mm_shuffle_ps(_mm_castsi128_ps(s1_0), _mm_castsi128_ps(s2_0), _MM_SHUFFLE(2, 0, 2, 0)));
++            const __m128i v_i2 = _mm_castps_si128(_mm_shuffle_ps(_mm_castsi128_ps(s1_0), _mm_castsi128_ps(s2_0), _MM_SHUFFLE(3, 1, 3, 1)));
++            const __m128i v_i1 = _mm_castps_si128(_mm_shuffle_ps(_mm_castsi128_ps(s1_1), _mm_castsi128_ps(s2_1), _MM_SHUFFLE(2, 0, 2, 0)));
++            const __m128i v_i3 = _mm_castps_si128(_mm_shuffle_ps(_mm_castsi128_ps(s1_1), _mm_castsi128_ps(s2_1), _MM_SHUFFLE(3, 1, 3, 1)));
++
++            const int32_t sc0 = (int32_t) sc[2 * g + 0];
++            const int32_t sc1 = (int32_t) sc[2 * g + 1];
++            const int32_t m0  = (int32_t) m[2 * g + 0];
++            const int32_t m1  = (int32_t) m[2 * g + 1];
++            const __m128i scm0 = _mm_setr_epi32(sc0, sc0, m0, m0);
++            const __m128i scm1 = _mm_setr_epi32(sc1, sc1, m1, m1);
++
++            __m128 dm = _mm_setzero_ps();
++            dm = _mm_fmadd_ps(d8_0, _mm_cvtepi32_ps(_mm_mullo_epi32(v_i0, scm0)), dm);
++            dm = _mm_fmadd_ps(d8_1, _mm_cvtepi32_ps(_mm_mullo_epi32(v_i1, scm1)), dm);
++            dm = _mm_fmadd_ps(d8_0, _mm_cvtepi32_ps(_mm_mullo_epi32(v_i2, scm0)), dm);
++            dm = _mm_fmadd_ps(d8_1, _mm_cvtepi32_ps(_mm_mullo_epi32(v_i3, scm1)), dm);
++            acc_dm[g] = dm;
++        }
++
++        // Assemble 8-wide sumf_d[0..7] and sumf_m[0..7].
++        const __m128 sd_lo = _mm_movelh_ps(acc_dm[0], acc_dm[1]);
++        const __m128 sd_hi = _mm_movelh_ps(acc_dm[2], acc_dm[3]);
++        const __m128 sm_lo = _mm_movehl_ps(acc_dm[1], acc_dm[0]);
++        const __m128 sm_hi = _mm_movehl_ps(acc_dm[3], acc_dm[2]);
++
++        const __m256 sumf_d_8 = _mm256_insertf128_ps(_mm256_castps128_ps256(sd_lo), sd_hi, 1);
++        const __m256 sumf_m_8 = _mm256_insertf128_ps(_mm256_castps128_ps256(sm_lo), sm_hi, 1);
++
++        // Per-sublane final scaling: fmaf(dw, sumf_d, -(dminw * sumf_m)) == fmsub(dw, sumf_d, dminw * sumf_m).
++        const __m256 dmin_m = _mm256_mul_ps(_mm256_set1_ps(dminw), sumf_m_8);
++        const __m256 v_kbx  = _mm256_fmsub_ps(_mm256_set1_ps(dw), sumf_d_8, dmin_m);
++
++        acc_g[kbx & 3] = _mm256_add_ps(acc_g[kbx & 3], v_kbx);
++    }
++
++    // Butterfly reduction: 16 -> 8 -> 4 -> 2 -> 1.
++    const __m256 v02   = _mm256_add_ps(acc_g[0], acc_g[2]); // offset 16
++    const __m256 v13   = _mm256_add_ps(acc_g[1], acc_g[3]); // offset 16
++    const __m256 v_all = _mm256_add_ps(v02, v13);           // offset 8
++    const __m128 c     = _mm_add_ps(_mm256_castps256_ps128(v_all),
++                                    _mm256_extractf128_ps(v_all, 1)); // offset 4
++    const __m128 d     = _mm_add_ps(c, _mm_shuffle_ps(c, c, _MM_SHUFFLE(1, 0, 3, 2))); // offset 2
++    const __m128 e     = _mm_add_ps(d, _mm_shuffle_ps(d, d, _MM_SHUFFLE(2, 3, 0, 1))); // offset 1
++    return _mm_cvtss_f32(e);
++}
++
++#endif  // MOE_CPU_POOL_COMPILED_AVX2
++
++#if defined(__GNUC__) && !defined(__clang__)
++#pragma GCC pop_options
++#endif
+diff --git a/ggml/src/ggml-cuda/moe-cpu-pool.cu b/ggml/src/ggml-cuda/moe-cpu-pool.cu
+index 132ae8b4ed970259211d2f225dbe6d00c0f602c1..94566a8cc063f7ad2c338d43083a0ad638db0d87 100644
+--- a/ggml/src/ggml-cuda/moe-cpu-pool.cu
++++ b/ggml/src/ggml-cuda/moe-cpu-pool.cu
+@@ -6,6 +6,7 @@
+ #include "moe-cpu-pool-kernels.h"
+ #include "moe-expert-cache.h"
+ #include "quantize-types.cuh"
++#include "unary.cuh"
+ 
+ #if !defined(GGML_IS_DEVICE_COMPILE) && !defined(__HIP_DEVICE_COMPILE__) && \
+     (!defined(__CUDA_ARCH__) || defined(__HIP_PLATFORM_AMD__) || defined(__HIP__)) && \
+@@ -67,7 +68,10 @@ struct alignas(64) moe_cpu_doorbell_page {
+     uint32_t out_floats;
+     uint32_t n_tok;
+     uint32_t dev_id;
+-    uint32_t _pad0[8];
++    uint32_t op_flags;
++    uint32_t job_begin;   // First job index in current wave (0 for Wave 0 / single-wave)
++    uint32_t job_count;   // Number of jobs in current wave (<= n_jobs)
++    uint32_t _pad0[5];
+ 
+     // Cache line 1 (64 B): Host/GPU completion, abort, live pcie_q16 & fail-closed fault header
+     uint32_t done_seq;
+@@ -84,12 +88,12 @@ struct alignas(64) moe_cpu_doorbell_page {
+     // Job descriptors (512 B)
+     moe_cpu_doorbell_job jobs[MOE_CPU_POOL_MAX_JOBS];
+ 
+-    // Packed Q8_1 activations (24 KiB) + F32 CPU outputs (32 KiB)
++    // Packed Q8_1 activations (24 KiB) + F32 CPU outputs (39 KiB)
+     uint8_t x_buf[MOE_CPU_POOL_X_BUF_BYTES];
+     float   out_buf[MOE_CPU_POOL_OUT_BUF_FLOATS];
+ };
+ 
+-static_assert(sizeof(moe_cpu_doorbell_page) == 57984u, "unexpected doorbell page size");
++static_assert(sizeof(moe_cpu_doorbell_page) == 65152u, "unexpected doorbell page size");
+ static_assert(sizeof(moe_cpu_doorbell_page) < 65536u,  "doorbell page must stay strictly < 64 KiB");
+ 
+ // =================================================================================================
+@@ -142,15 +146,19 @@ static __global__ void moe_cpu_pool_publish_kernel(
+         const uint32_t                       x_row_bytes,
+         const uint32_t                       nrows_x,
+         const uint32_t                       max_jobs,
+-        const uint32_t                       inject_overflow) {
++        const uint32_t                       inject_overflow,
++        const uint32_t                       want_gpu_glu,
++        const uint32_t                       out_buf_limit) {
+     __shared__ moe_cpu_doorbell_job s_jobs[MOE_CPU_POOL_MAX_JOBS];
+     __shared__ uint64_t             s_x_src_off[MOE_CPU_POOL_MAX_JOBS];
+     __shared__ uint32_t             s_n_jobs;
+     __shared__ uint32_t             s_n_uniq_x;
++    __shared__ uint32_t             s_op_flags;
+ 
+     if (threadIdx.x == 0) {
+         s_n_jobs   = 0u;
+         s_n_uniq_x = 0u;
++        s_op_flags = 0u;
+         page->fallback_needed = 0u;
+ 
+         if (moe_cpu_dev_load_acquire_sys(&page->abort_flag) != 0u) {
+@@ -194,8 +202,9 @@ static __global__ void moe_cpu_pool_publish_kernel(
+             __threadfence_system();
+             page->n_jobs = 0u;
+         } else {
+-            const uint32_t total = n_used * n_tok;
+-            const uint32_t cap   = max_jobs < MOE_CPU_POOL_MAX_JOBS ? max_jobs : MOE_CPU_POOL_MAX_JOBS;
++            const uint32_t total            = n_used * n_tok;
++            const uint32_t cap              = max_jobs < MOE_CPU_POOL_MAX_JOBS ? max_jobs : MOE_CPU_POOL_MAX_JOBS;
++            const uint32_t gpu_glu_wave_cap = (want_gpu_glu != 0u) ? moe_cpu_pool_gpu_glu_wave_cap(nrows_x) : 0u;
+             uint32_t nj         = 0u;
+             uint32_t nux        = 0u;
+             uint32_t out_o      = 0u;
+@@ -222,10 +231,20 @@ static __global__ void moe_cpu_pool_publish_kernel(
+                     fault_code = 4u;
+                     break;
+                 }
+-                if (nj >= cap || out_o + nrows_x > MOE_CPU_POOL_OUT_BUF_FLOATS) {
+-                    fault      = true;
+-                    fault_code = 4u;
+-                    break;
++                if (want_gpu_glu != 0u) {
++                    // Multi-wave GPU-GLU reuses out_buf per wave (each wave <= gpu_glu_wave_cap jobs);
++                    // never cap total jobs by whole-batch out_o, but fail closed if wave_cap == 0 or nj >= cap.
++                    if (nj >= cap || gpu_glu_wave_cap == 0u) {
++                        fault      = true;
++                        fault_code = 4u;
++                        break;
++                    }
++                } else {
++                    if (nj >= cap || (uint64_t) out_o + (uint64_t) nrows_x > (uint64_t) out_buf_limit) {
++                        fault      = true;
++                        fault_code = 4u;
++                        break;
++                    }
+                 }
+                 const uint32_t tok    = idx / n_used;
+                 const uint32_t ch_dst = idx % n_used;
+@@ -256,24 +275,42 @@ static __global__ void moe_cpu_pool_publish_kernel(
+                 jb.token_idx      = tok;
+                 jb.channel_dst    = ch_dst;
+                 jb.x_byte_off     = x_slot * x_row_bytes;
+-                jb.out_float_off  = out_o;
++                jb.out_float_off  = (want_gpu_glu != 0u)
++                    ? moe_cpu_pool_gpu_glu_job_out_off(nj, nrows_x)
++                    : out_o;
+                 jb._pad[0]        = 0u;
+                 jb._pad[1]        = 0u;
+-                out_o += nrows_x;
++                if (want_gpu_glu == 0u) {
++                    out_o += nrows_x;
++                }
+                 ++nj;
+             }
+ 
++            uint32_t op_flags = 0u;
++            if (!fault && want_gpu_glu != 0u && nj > 0u) {
++                if (gpu_glu_wave_cap == 0u) {
++                    // Fail closed: never silently fall back to CPU GLU or overflow out_buf.
++                    fault      = true;
++                    fault_code = 4u;
++                } else {
++                    op_flags = MOE_CPU_DOORBELL_FLAG_GPU_GLU;
++                }
++            }
++
+             if (fault) {
+-                page->gpu_overflows = page->gpu_overflows + 1u;
+-                page->status        = fault_code;
++                page->gpu_overflows   = page->gpu_overflows + 1u;
++                page->status          = fault_code;
+                 page->fallback_needed = 1u;
+                 __threadfence_system();
+                 moe_cpu_dev_store_release_sys(&page->failed_flag, 1u);
+                 __threadfence_system();
+-                page->n_jobs = 0u;
++                page->n_jobs    = 0u;
++                page->job_begin = 0u;
++                page->job_count = 0u;
+             } else {
+                 s_n_jobs   = nj;
+                 s_n_uniq_x = nux;
++                s_op_flags = op_flags;
+             }
+         }
+     }
+@@ -306,13 +343,22 @@ static __global__ void moe_cpu_pool_publish_kernel(
+     __syncthreads();
+ 
+     if (threadIdx.x == 0) {
++        const uint32_t op_flags = s_op_flags;
++        const bool     gpu_glu  = (op_flags & MOE_CPU_DOORBELL_FLAG_GPU_GLU) != 0u;
++        const uint32_t floats_per_job = gpu_glu ? (2u * nrows_x) : nrows_x;
++        const uint32_t wave0_count = gpu_glu
++            ? moe_cpu_pool_gpu_glu_wave_range(nj, 0u, nrows_x).count
++            : nj;
+         const uint32_t next_seq = page->gpu_seq + 1u;
+         page->gpu_seq    = next_seq;
+         page->op_id      = op_id;
+         page->n_jobs     = nj;
++        page->job_begin  = 0u;
++        page->job_count  = wave0_count;
+         page->x_bytes    = nux * x_row_bytes;
+-        page->out_floats = nj * nrows_x;
++        page->out_floats = wave0_count * floats_per_job;
+         page->n_tok      = n_tok;
++        page->op_flags   = op_flags;
+         __threadfence_system();
+         moe_cpu_dev_store_release_sys(&page->req_seq, next_seq);
+     }
+@@ -336,60 +382,164 @@ static __global__ void moe_cpu_pool_wait_acc_kernel(
+         const uint32_t                       stride_col_dst,
+         const moe_cpu_pool_fusion_args       fargs,
+         const uint32_t                       max_spins,
+-        uint32_t * __restrict__              fb_flag_vram) {
++        uint32_t * __restrict__              fb_flag_vram,
++        const ggml_glu_op                    glu_op,
++        const float                          glu_limit) {
+     __shared__ moe_cpu_doorbell_job s_jobs[MOE_CPU_POOL_MAX_JOBS];
+     __shared__ uint32_t             s_n_jobs;
+     __shared__ uint32_t             s_ready;
++    __shared__ uint32_t             s_next_ok;
++    __shared__ uint32_t             s_all_ready;
++    __shared__ uint32_t             s_op_flags;
++    __shared__ uint32_t             s_wave_begin;
++    __shared__ uint32_t             s_wave_count;
+ 
+     if (threadIdx.x == 0) {
+         const uint32_t nj = page->n_jobs;
+-        s_n_jobs = nj;
+-        s_ready  = 0u;
+-        if (nj > 0u) {
+-            const uint32_t want_seq = page->gpu_seq;
+-            uint32_t spins = 0u;
+-            for (;;) {
+-                if (moe_cpu_dev_load_acquire_sys(&page->abort_flag) != 0u ||
+-                    moe_cpu_dev_load_acquire_sys(&page->failed_flag) != 0u) {
+-                    break;
++        s_n_jobs     = nj;
++        s_ready      = 0u;
++        s_next_ok    = 0u;
++        s_all_ready  = 0u;
++        s_op_flags   = nj > 0u ? page->op_flags : 0u;
++        s_wave_begin = nj > 0u ? page->job_begin : 0u;
++        s_wave_count = nj > 0u ? page->job_count : 0u;
++    }
++    __syncthreads();
++
++    const uint32_t nj = s_n_jobs;
++    if (nj > 0u && threadIdx.x < nj) {
++        s_jobs[threadIdx.x] = page->jobs[threadIdx.x];
++    }
++    __syncthreads();
++
++    const bool gpu_glu = (s_op_flags & MOE_CPU_DOORBELL_FLAG_GPU_GLU) != 0u;
++
++    if (nj > 0u) {
++        for (;;) {
++            if (threadIdx.x == 0) {
++                s_ready = 0u;
++                const uint32_t want_seq = page->gpu_seq;
++                uint32_t spins = 0u;
++                for (;;) {
++                    if (moe_cpu_dev_load_acquire_sys(&page->abort_flag) != 0u ||
++                        moe_cpu_dev_load_acquire_sys(&page->failed_flag) != 0u) {
++                        break;
++                    }
++                    const uint32_t done = moe_cpu_dev_load_acquire_sys(&page->done_seq);
++                    if ((int32_t) (done - want_seq) >= 0) {
++                        if (moe_cpu_dev_load_acquire_sys(&page->abort_flag) == 0u &&
++                            moe_cpu_dev_load_acquire_sys(&page->failed_flag) == 0u) {
++                            s_ready = 1u;
++                        }
++                        break;
++                    }
++                    if (++spins >= max_spins) {
++                        page->gpu_timeouts = page->gpu_timeouts + 1u;
++                        page->status       = 6u;
++                        __threadfence_system();
++                        moe_cpu_dev_store_release_sys(&page->failed_flag, 1u);
++                        __threadfence_system();
++                        break;
++                    }
++#if defined(__HIP_DEVICE_COMPILE__)
++                    __builtin_amdgcn_s_sleep(16);
++#elif !defined(GGML_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
++                    __nanosleep(128);
++#endif
+                 }
+-                const uint32_t done = moe_cpu_dev_load_acquire_sys(&page->done_seq);
+-                if ((int32_t) (done - want_seq) >= 0) {
+-                    if (moe_cpu_dev_load_acquire_sys(&page->abort_flag) == 0u &&
+-                        moe_cpu_dev_load_acquire_sys(&page->failed_flag) == 0u) {
+-                        s_ready = 1u;
++            }
++            __syncthreads();
++
++            if (s_ready == 0u) {
++                break;
++            }
++
++            const uint32_t wb = s_wave_begin;
++            const uint32_t we = wb + s_wave_count;
++            for (uint32_t j = wb; j < we; ++j) {
++                const moe_cpu_doorbell_job jb = s_jobs[j];
++                const float scale = (x_scale != nullptr)
++                    ? x_scale[(size_t) jb.channel_dst + (size_t) jb.token_idx * (size_t) nchannels_dst]
++                    : 1.0f;
++                float * drow = dst + (size_t) jb.channel_dst * (size_t) stride_channel_dst +
++                                     (size_t) jb.token_idx   * (size_t) stride_col_dst;
++                const float * srow = page->out_buf + jb.out_float_off;
++                const float * grow = gpu_glu ? (srow + nrows_x) : nullptr;
++                const int32_t raw_e = moe_cpu_dev_id_raw_expert(jb.expert_id);
++                const size_t  bias_base = (size_t) raw_e * (size_t) stride_channel_dst;
++
++                for (uint32_t r = threadIdx.x; r < nrows_x; r += 256u) {
++                    float v = gpu_glu ? ggml_cuda_op_glu_single(glu_op, grow[r], srow[r], glu_limit) : srow[r];
++                    if (x_scale != nullptr) {
++                        v *= scale;
+                     }
+-                    break;
++                    if (x_bias != nullptr) {
++                        v += x_bias[bias_base + r];
++                    }
++                    drow[r] = v;
+                 }
+-                if (++spins >= max_spins) {
+-                    page->gpu_timeouts = page->gpu_timeouts + 1u;
+-                    page->status       = 6u;
++            }
++            // Barrier B: all threads finish reading page->out_buf, s_wave_*, and s_ready
++            // before thread 0 publishes any subsequent wave or loops to clear s_ready.
++            __syncthreads();
++
++            if (!gpu_glu || we >= nj) {
++                if (threadIdx.x == 0) {
++                    s_all_ready = 1u;
++                }
++                break;
++            }
++
++            // Use dedicated s_next_ok (never written in the wait phase above) so slow waves
++            // reading s_next_ok after Barrier C can never race with thread 0 clearing s_ready
++            // at the top of the next iteration (next write to s_next_ok is separated by Barrier A & B).
++            if (threadIdx.x == 0) {
++                const moe_cpu_gpu_glu_wave_range nxt = moe_cpu_pool_gpu_glu_wave_range(nj, we, nrows_x);
++                if (nxt.count == 0u) {
++                    page->status = 4u;
+                     __threadfence_system();
+                     moe_cpu_dev_store_release_sys(&page->failed_flag, 1u);
+                     __threadfence_system();
+-                    break;
++                    s_next_ok = 0u;
++                } else if (moe_cpu_dev_load_acquire_sys(&page->abort_flag) != 0u ||
++                           moe_cpu_dev_load_acquire_sys(&page->failed_flag) != 0u) {
++                    s_next_ok = 0u;
++                } else {
++                    s_wave_begin     = nxt.begin;
++                    s_wave_count     = nxt.count;
++                    const uint32_t next_seq = page->gpu_seq + 1u;
++                    page->gpu_seq    = next_seq;
++                    page->job_begin  = nxt.begin;
++                    page->job_count  = nxt.count;
++                    page->out_floats = nxt.count * (2u * nrows_x);
++                    __threadfence_system();
++                    moe_cpu_dev_store_release_sys(&page->req_seq, next_seq);
++                    s_next_ok = 1u;
+                 }
+-#if defined(__HIP_DEVICE_COMPILE__)
+-                __builtin_amdgcn_s_sleep(16);
+-#elif !defined(GGML_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+-                __nanosleep(128);
+-#endif
++            }
++            __syncthreads();
++
++            if (s_next_ok == 0u) {
++                break;
+             }
+         }
++    }
++
++    if (threadIdx.x == 0) {
+         // wip/moe-cpu-overlap B2: latch/clear the per-op GPU true fallback flag and count each op that
+         // actually executed the fallback path. abort_flag cancels everything (teardown); healthy
+-        // s_ready clears; timeout / host invalid request / publish fault or overflow (even n_jobs == 0)
++        // s_all_ready clears; timeout / host invalid request / publish fault or overflow (even n_jobs == 0)
+         // latches fallback_needed = 1 so the conditional fallback launch recomputes delegated rows.
+         // For n_jobs == 0 with failed_flag, publish_kernel's fallback_needed word decides (P2-1): an op
+         // with zero delegated lanes in a faulted graph keeps 0 (no fallback launch, no counter bump).
+         // Mirrors moe_cpu_fallback_wait_decide() in moe-cpu-pool-plan.h.
+         const uint32_t abort_now  = moe_cpu_dev_load_acquire_sys(&page->abort_flag);
+         const uint32_t failed_now = moe_cpu_dev_load_acquire_sys(&page->failed_flag);
+-        bool fb_need = (abort_now == 0u) && (s_ready == 0u) && (nj > 0u);
+-        if (!fb_need && abort_now == 0u && s_ready == 0u && failed_now != 0u) {
++        bool fb_need = (abort_now == 0u) && (s_all_ready == 0u) && (nj > 0u);
++        if (!fb_need && abort_now == 0u && s_all_ready == 0u && failed_now != 0u) {
+             fb_need = (moe_cpu_dev_load_acquire_sys(&page->fallback_needed) != 0u);
+         }
+-        if (s_ready != 0u) {
++        if (s_all_ready != 0u) {
+             page->fallback_needed = 0u;
+             __threadfence_system();
+         } else if (fb_need) {
+@@ -409,36 +559,10 @@ static __global__ void moe_cpu_pool_wait_acc_kernel(
+     }
+     __syncthreads();
+ 
+-    const uint32_t nj = s_n_jobs;
+-    if (nj == 0u || s_ready == 0u) {
++    if (nj == 0u || s_all_ready == 0u) {
+         return;
+     }
+ 
+-    if (threadIdx.x < nj) {
+-        s_jobs[threadIdx.x] = page->jobs[threadIdx.x];
+-    }
+-    __syncthreads();
+-
+-    for (uint32_t j = 0u; j < nj; ++j) {
+-        const moe_cpu_doorbell_job jb = s_jobs[j];
+-        const float scale = (x_scale != nullptr)
+-            ? x_scale[(size_t) jb.channel_dst + (size_t) jb.token_idx * (size_t) nchannels_dst]
+-            : 1.0f;
+-        float * drow = dst + (size_t) jb.channel_dst * (size_t) stride_channel_dst +
+-                             (size_t) jb.token_idx   * (size_t) stride_col_dst;
+-        const float * srow = page->out_buf + jb.out_float_off;
+-        const int32_t raw_e = moe_cpu_dev_id_raw_expert(jb.expert_id);
+-        const size_t  bias_base = (size_t) raw_e * (size_t) stride_channel_dst;
+-
+-        for (uint32_t r = threadIdx.x; r < nrows_x; r += 256u) {
+-            float v = srow[r] * scale;
+-            if (x_bias != nullptr) {
+-                v += x_bias[bias_base + r];
+-            }
+-            drow[r] = v;
+-        }
+-    }
+-
+     // 1-token fused GLU -> Q8_1 quantization for CPU-delegated lanes.
+     if (fargs.glu_q8 != nullptr && n_tok == 1u && (nrows_x % QK8_1) == 0u) {
+         __syncthreads();
+@@ -666,7 +790,11 @@ struct moe_cpu_op_desc {
+     int            nrows_x              = 0;
+     moe_cpu_glu_op glu_op               = MOE_CPU_GLU_NONE;
+     float          glu_limit            = 0.0f;
+-    bool           is_glu               = false;
++    bool               is_glu               = false;
++    bool               require_gpu_glu      = false;
++    moe_cpu_coop_route coop_route           = MOE_CPU_COOP_ROUTE_GENERIC_CPU;
++    moe_cpu_q4k_order  q4k_order            = MOE_CPU_Q4K_ORDER_DEFAULT;
++    moe_cpu_iq_order   iq_order             = MOE_CPU_IQ_ORDER_DEFAULT;
+     moe_cpu_pool_slot_fence up_pool_fence{};
+     moe_cpu_pool_slot_fence gate_pool_fence{};
+ };
+@@ -761,16 +889,102 @@ static bool             g_atexit_registered = false;
+ static constexpr int64_t kHotWindowMs = 50;
+ 
+ struct cpu_oracle_bench_cache_entry {
+-    moe_cpu_qtype qtype   = MOE_CPU_QTYPE_UNSUPPORTED;
+-    int           threads = 0;
+-    int           ncols   = 0;
+-    double        gbs     = 0.0;
++    moe_cpu_bench_cache_key key{};
++    double                  gbs = 0.0;
+ };
+ static std::vector<cpu_oracle_bench_cache_entry> & g_bench_cache_ref() {
+     static std::vector<cpu_oracle_bench_cache_entry> * p = new std::vector<cpu_oracle_bench_cache_entry>();
+     return *p;
+ }
+ 
++// Local drift guard against common.cuh AMD CC constants (zero edits to global GPU headers).
++#if defined(GGML_USE_HIP)
++static_assert(MOE_CPU_AMD_CC_OFFSET  == GGML_CUDA_CC_OFFSET_AMD, "AMD CC offset drift vs common.cuh");
++static_assert(MOE_CPU_AMD_CC_GFX1200 == GGML_CUDA_CC_RDNA4,      "RDNA4 CC base drift vs common.cuh");
++#endif
++
++#if defined(GGML_USE_HIP)
++// Query concrete gcnArchName directly for the target physical device (zero edits to
++// ggml_cuda_device_info ABI or global cc semantics). Cached lock-free per (dev, physical_dev).
++static inline moe_cpu_amd_exact_arch moe_cpu_pool_query_amd_exact_arch_cached(
++        int dev, int physical_dev) noexcept {
++    if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES || physical_dev < 0) {
++        return MOE_CPU_AMD_EXACT_ARCH_UNKNOWN;
++    }
++    static std::atomic<uint32_t> s_cache[GGML_CUDA_MAX_DEVICES]{};
++    const bool cacheable = (physical_dev <= 0x007FFFFF);
++    if (cacheable) {
++        const uint32_t entry = s_cache[dev].load(std::memory_order_acquire);
++        if ((entry & 0x80000000u) != 0u &&
++            ((entry >> 8) & 0x007FFFFFu) == (uint32_t) physical_dev) {
++            return (moe_cpu_amd_exact_arch) (entry & 0xFFu);
++        }
++    }
++    cudaDeviceProp prop{};
++    moe_cpu_amd_exact_arch exact = MOE_CPU_AMD_EXACT_ARCH_UNKNOWN;
++    if (cudaGetDeviceProperties(&prop, physical_dev) == cudaSuccess) {
++        prop.gcnArchName[sizeof(prop.gcnArchName) - 1] = '\0';
++        exact = moe_cpu_parse_amd_exact_arch(prop.gcnArchName);
++    } else {
++        (void) cudaGetLastError();
++        exact = MOE_CPU_AMD_EXACT_ARCH_UNKNOWN;
++    }
++    if (cacheable) {
++        const uint32_t packed = 0x80000000u |
++                                (((uint32_t) physical_dev & 0x007FFFFFu) << 8) |
++                                ((uint32_t) exact & 0xFFu);
++        s_cache[dev].store(packed, std::memory_order_release);
++    }
++    return exact;
++}
++#endif
++
++static inline moe_cpu_device_route_caps moe_cpu_pool_device_route_caps_for_device(int dev) noexcept {
++    moe_cpu_device_route_caps caps{};
++#if defined(GGML_USE_HIP)
++    caps.is_hip = true;
++#if defined(GGML_HIP_RDNA4_Q4K_MOE_VDR4)
++    caps.has_rdna4_q4k_moe_vdr4 = true;
++#endif
++#if defined(GGML_HIP_WARP_REDUCE_UPSTREAM)
++    caps.has_warp_reduce_upstr = true;
++#endif
++#if defined(GGML_HIP_NO_DPP_XOR)
++    caps.has_no_dpp_xor = true;
++#endif
++    if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
++        const auto & cuda_info = ggml_cuda_info();
++        if (dev < cuda_info.device_count) {
++            const auto & info = cuda_info.devices[dev];
++            caps.cc         = info.cc;
++            caps.warp_size  = info.warp_size;
++            caps.exact_arch = moe_cpu_pool_query_amd_exact_arch_cached(dev, info.physical_device);
++        }
++    }
++#else
++    (void) dev;
++#endif
++    return caps;
++}
++
++// Single source of truth for per-device, per-task cooperative RDNA4 route selection.
++// Uses bounded gfx1200/gfx1201 allowlist (never unbounded GGML_CUDA_CC_IS_RDNA4).
++static inline moe_cpu_task_route moe_cpu_pool_task_route_for_device(int dev, moe_cpu_qtype qtype) noexcept {
++    return moe_cpu_pool_select_task_route(moe_cpu_pool_device_route_caps_for_device(dev), qtype);
++}
++
++static inline moe_cpu_q4k_order moe_cpu_pool_q4k_order_for_device(int dev) noexcept {
++    return moe_cpu_pool_task_route_for_device(dev, MOE_CPU_QTYPE_Q4_K).q4k_order;
++}
++
++static inline moe_cpu_iq_order moe_cpu_pool_iq_order_for_device(int dev) noexcept {
++    return moe_cpu_pool_task_route_for_device(dev, MOE_CPU_QTYPE_IQ3_S).iq_order;
++}
++
++static inline bool moe_cpu_pool_glu_wants_gpu_act(ggml_glu_op op) noexcept {
++    return moe_cpu_pool_glu_op_wants_gpu_act(map_ggml_glu(op));
++}
++
+ static inline int64_t steady_now_ns() noexcept {
+     return std::chrono::duration_cast<std::chrono::nanoseconds>(
+             std::chrono::steady_clock::now().time_since_epoch()).count();
+@@ -1102,6 +1316,10 @@ static void execute_doorbell_request(int dev, moe_cpu_dev_state & st, int si, ui
+     }
+     const uint32_t op_id       = page->op_id;
+     const uint32_t n_jobs      = page->n_jobs;
++    const uint32_t job_begin   = page->job_begin;
++    const uint32_t job_count   = page->job_count;
++    const uint32_t op_flags    = page->op_flags;
++    const bool     defer_glu   = (op_flags & MOE_CPU_DOORBELL_FLAG_GPU_GLU) != 0u;
+     const int      active_rows = (int) (page->n_tok > 0u ? page->n_tok : 1u);
+ 
+     moe_cpu_op_desc desc{};
+@@ -1119,8 +1337,14 @@ static void execute_doorbell_request(int dev, moe_cpu_dev_state & st, int si, ui
+         : 0u;
+ 
+     bool req_valid = desc_ok && n_jobs > 0u && n_jobs <= MOE_CPU_POOL_MAX_JOBS &&
++                     job_count > 0u && job_begin < n_jobs && job_count <= (n_jobs - job_begin) &&
+                      desc.up_host != nullptr && desc.nrows_x > 0 && x_row_bytes > 0u &&
+-                     x_row_bytes <= MOE_CPU_POOL_X_BUF_BYTES;
++                     x_row_bytes <= MOE_CPU_POOL_X_BUF_BYTES &&
++                     ((op_flags & ~MOE_CPU_DOORBELL_FLAG_GPU_GLU) == 0u) &&
++                     (!desc.require_gpu_glu || defer_glu) &&
++                     moe_cpu_pool_validate_host_glu_route(
++                             desc.is_glu, desc.qtype, desc.q4k_order, desc.iq_order,
++                             desc.glu_op, defer_glu, (uint32_t) desc.nrows_x);
+ 
+     // wip/moe-cpu-overlap B2: diagnostic MOE_CPU_MISS_POOL_INJECT_FAULT=invalid forces the first
+     // request to fail closed on the host (status = 1, failed_flag = 1) to verify GPU true fallback.
+@@ -1156,8 +1380,8 @@ static void execute_doorbell_request(int dev, moe_cpu_dev_state & st, int si, ui
+                 req_valid = false;
+             }
+         }
+-        for (uint32_t j = 0u; j < n_jobs && req_valid; ++j) {
+-            const moe_cpu_doorbell_job & jb = page->jobs[j];
++        for (uint32_t j = 0u; j < job_count && req_valid; ++j) {
++            const moe_cpu_doorbell_job & jb = page->jobs[job_begin + j];
+             const int32_t up_raw = moe_cpu_id_raw_expert(jb.expert_id);
+             const int32_t up_ps  = moe_cpu_id_pool_slot(jb.expert_id);
+             if (up_raw < 0 || up_raw >= desc.up_n_experts) {
+@@ -1240,30 +1464,39 @@ static void execute_doorbell_request(int dev, moe_cpu_dev_state & st, int si, ui
+                 }
+             }
+ 
++            const uint64_t job_out_floats = defer_glu
++                ? (2ull * (uint64_t) desc.nrows_x)
++                : (uint64_t) desc.nrows_x;
++            const uint64_t out_cap_floats = (desc.coop_route == MOE_CPU_COOP_ROUTE_RDNA4_V1)
++                ? (uint64_t) MOE_CPU_POOL_OUT_BUF_FLOATS
++                : (uint64_t) MOE_CPU_POOL_LEGACY_OUT_BUF_FLOATS;
+             if ((uint64_t) jb.x_byte_off + (uint64_t) x_row_bytes > MOE_CPU_POOL_X_BUF_BYTES ||
+-                (uint64_t) jb.out_float_off + (uint64_t) desc.nrows_x > MOE_CPU_POOL_OUT_BUF_FLOATS) {
++                (uint64_t) jb.out_float_off + job_out_floats > out_cap_floats) {
+                 req_valid = false;
+                 break;
+             }
+ 
+             moe_cpu_gemv_task & tk = tasks[n_tasks++];
+-            tk.qtype           = desc.qtype;
+-            tk.up_base         = up_ptr;
+-            tk.up_row_stride   = desc.up_row_stride;
+-            tk.gate_base       = gate_ptr;
+-            tk.gate_row_stride = desc.gate_row_stride;
+-            tk.x_q8_1          = page->x_buf + jb.x_byte_off;
+-            tk.out             = page->out_buf + jb.out_float_off;
+-            tk.ncols_x         = desc.ncols_x;
+-            tk.nrows_x         = desc.nrows_x;
+-            tk.glu_op          = desc.glu_op;
+-            tk.glu_limit       = desc.glu_limit;
++            tk.qtype             = desc.qtype;
++            tk.up_base           = up_ptr;
++            tk.up_row_stride     = desc.up_row_stride;
++            tk.gate_base         = gate_ptr;
++            tk.gate_row_stride   = desc.gate_row_stride;
++            tk.x_q8_1            = page->x_buf + jb.x_byte_off;
++            tk.out               = page->out_buf + jb.out_float_off;
++            tk.ncols_x           = desc.ncols_x;
++            tk.nrows_x           = desc.nrows_x;
++            tk.glu_op            = desc.glu_op;
++            tk.glu_limit         = desc.glu_limit;
++            tk.q4k_order         = desc.q4k_order;
++            tk.iq_order          = desc.iq_order;
++            tk.emit_raw_glu_dots = defer_glu;
+ 
+             expert_bytes += (int64_t) row_b * (int64_t) desc.nrows_x * (desc.is_glu ? 2 : 1);
+         }
+     }
+ 
+-    if (!req_valid || n_tasks != (int) n_jobs) {
++    if (!req_valid || n_tasks != (int) job_count) {
+         // Fail closed: mark failed_flag = 1 on THIS stream slot only and DO NOT publish done_seq as
+         // ready so wait_acc_kernel never copies stale out_buf values into dst. Sibling streams keep
+         // their own doorbell pages and stay healthy.
+@@ -1289,7 +1522,9 @@ static void execute_doorbell_request(int dev, moe_cpu_dev_state & st, int si, ui
+     const auto t1 = std::chrono::steady_clock::now();
+ 
+     const int64_t us = std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
+-    st.stat_batches.fetch_add(1, std::memory_order_relaxed);
++    if (job_begin == 0u) {
++        st.stat_batches.fetch_add(1, std::memory_order_relaxed);
++    }
+     st.stat_jobs.fetch_add(n_tasks, std::memory_order_relaxed);
+     st.stat_bytes.fetch_add(expert_bytes, std::memory_order_relaxed);
+     st.stat_us.fetch_add(us > 0 ? us : 1, std::memory_order_relaxed);
+@@ -1503,7 +1738,7 @@ static bool ensure_device_ready_locked(int dev, moe_cpu_dev_state & st, int work
+ 
+     if (st.n_stream_slots.load(std::memory_order_acquire) == 0) {
+         // Slot 0 is allocated eagerly at arming: single-stream runs allocate exactly ONE doorbell page
+-        // (57984 B), preserving Gate 87 and zero extra pinned RAM for sequential workloads. It stays
++        // (65152 B), preserving Gate 87 and zero extra pinned RAM for sequential workloads. It stays
+         // UNBOUND (`bound = false`) until a real stream (including nullptr default stream) claims it.
+         st.live_pcie_q16_shadow.store(65536u, std::memory_order_release);
+         st.slot_table.reset();
+@@ -1738,6 +1973,10 @@ bool moe_cpu_pool_device_active(int device) {
+     return st.active.load(std::memory_order_acquire);
+ }
+ 
++moe_cpu_coop_route moe_cpu_pool_device_coop_route(int device, ggml_type wtype) {
++    return moe_cpu_pool_task_route_for_device(device, moe_cpu_pool_qtype_from_ggml(wtype)).coop_route;
++}
++
+ double moe_cpu_pool_get_pcie_frac(int device) {
+     if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+         return 1.0;
+@@ -1932,11 +2171,22 @@ bool moe_cpu_pool_configure_device(
+         const int bench_cols = (sample_ncols_x >= 256)
+             ? std::min(8192, (sample_ncols_x / 256) * 256)
+             : 2048;
++        const moe_cpu_task_route bench_route = moe_cpu_pool_task_route_for_device(device, in.qtype);
++        const bool               bench_avx2  = use_avx2_runtime();
++        const moe_cpu_bench_cache_key bench_key{
++            bench_route.coop_route,
++            in.qtype,
++            bench_route.q4k_order,
++            bench_route.iq_order,
++            plan.worker_threads,
++            bench_cols,
++            bench_avx2,
++        };
+         bool found_cached = false;
+         {
+             std::lock_guard<std::mutex> ilk(g_init_mu);
+             for (const auto & e : g_bench_cache_ref()) {
+-                if (e.qtype == in.qtype && e.threads == plan.worker_threads && e.ncols == bench_cols) {
++                if (moe_cpu_bench_cache_key_eq(e.key, bench_key)) {
+                     bench_gbs    = e.gbs;
+                     found_cached = true;
+                     break;
+@@ -1946,11 +2196,12 @@ bool moe_cpu_pool_configure_device(
+         if (!found_cached) {
+             g_worker_pool_ref().configure_threads(plan.worker_threads);
+             bench_gbs = moe_cpu_pool_micro_bench_gbs<moe_cpu_gemv_task>(
+-                    g_worker_pool_ref(), in.qtype, bench_cols, use_avx2_runtime(),
+-                    moe_cpu_row_bytes_for_qtype);
++                    g_worker_pool_ref(), in.qtype, bench_cols, bench_avx2,
++                    moe_cpu_row_bytes_for_qtype, (size_t) (48u << 20), 2,
++                    bench_route.q4k_order, bench_route.iq_order);
+             if (bench_gbs > 0.0) {
+                 std::lock_guard<std::mutex> ilk(g_init_mu);
+-                g_bench_cache_ref().push_back({ in.qtype, plan.worker_threads, bench_cols, bench_gbs });
++                g_bench_cache_ref().push_back({ bench_key, bench_gbs });
+             }
+         }
+         if (bench_gbs > 0.0) {
+@@ -2190,10 +2441,26 @@ moe_cpu_pool_launch_ctx moe_cpu_pool_publish(
+         return lctx;
+     }
+ 
++    const moe_cpu_task_route task_route        = moe_cpu_pool_task_route_for_device(dev, qt);
++    const moe_cpu_q4k_order  q4k_order         = task_route.q4k_order;
++    const moe_cpu_iq_order   iq_order          = task_route.iq_order;
++    const bool               use_rdna4_out_buf = (task_route.coop_route == MOE_CPU_COOP_ROUTE_RDNA4_V1);
++    const uint32_t           out_buf_limit     = use_rdna4_out_buf
++        ? MOE_CPU_POOL_OUT_BUF_FLOATS
++        : MOE_CPU_POOL_LEGACY_OUT_BUF_FLOATS;
++    const bool require_gpu_glu = moe_cpu_pool_glu_requires_gpu_act(
++            is_glu, qt, q4k_order, iq_order, moe_cpu_pool_glu_wants_gpu_act(glu_op));
++    // Fail-closed: never silently drop want_gpu_glu to 0 when 2 * nrows_x > MOE_CPU_POOL_OUT_BUF_FLOATS.
++    // Passing gpu_glu_multiwave = true into moe_cpu_pool_max_jobs_for_shape returns 0 when wave_cap == 0,
++    // preventing silent fallback to host std::exp GLU (which diverges from gfx1201 v_exp_f32 by 1-3 ULP).
++    const uint32_t want_gpu_glu = require_gpu_glu ? 1u : 0u;
++
+     const uint32_t x_row_bytes = (ncols_x / QK8_1) * (uint32_t) sizeof(block_q8_1);
+     const int max_jobs = moe_cpu_pool_max_jobs_for_shape(
+             (int64_t) ncols_x, (int64_t) nrows_x, (int64_t) n_tok,
+-            nchannels_y <= 1u, /*for_glu_pair_lane=*/false);
++            nchannels_y <= 1u, /*for_glu_pair_lane=*/false,
++            /*gpu_glu_multiwave=*/require_gpu_glu,
++            /*rdna4_extended_out_buf=*/use_rdna4_out_buf);
+     if (max_jobs <= 0 || x_row_bytes == 0u || x_row_bytes > MOE_CPU_POOL_X_BUF_BYTES) {
+         return lctx;
+     }
+@@ -2265,6 +2532,10 @@ moe_cpu_pool_launch_ctx moe_cpu_pool_publish(
+                 d.ncols_x == (int) ncols_x &&
+                 d.nrows_x == (int) nrows_x &&
+                 d.is_glu == is_glu &&
++                d.require_gpu_glu == require_gpu_glu &&
++                d.coop_route == task_route.coop_route &&
++                d.q4k_order == q4k_order &&
++                d.iq_order == iq_order &&
+                 d.glu_op == mapped_glu &&
+                 std::memcmp(&d.glu_limit, &glu_limit, sizeof(float)) == 0) {
+                 op_id = (uint32_t) i;
+@@ -2300,6 +2571,10 @@ moe_cpu_pool_launch_ctx moe_cpu_pool_publish(
+             nd.glu_op               = mapped_glu;
+             nd.glu_limit            = glu_limit;
+             nd.is_glu               = is_glu;
++            nd.require_gpu_glu      = require_gpu_glu;
++            nd.coop_route           = task_route.coop_route;
++            nd.q4k_order            = q4k_order;
++            nd.iq_order             = iq_order;
+             op_id                   = (uint32_t) st.ops.size();
+             st.ops.push_back(nd);
+         }
+@@ -2327,7 +2602,9 @@ moe_cpu_pool_launch_ctx moe_cpu_pool_publish(
+             x_row_bytes,
+             nrows_x,
+             (uint32_t) max_jobs,
+-            inject_overflow);
++            inject_overflow,
++            want_gpu_glu,
++            out_buf_limit);
+ 
+     if (!capturing && st.live_pcie_q16_shadow.load(std::memory_order_acquire) < 65536u) {
+         // Keep dispatcher hot and flush WDDM user-mode command buffer immediately (Pitfall P12).
+@@ -2341,8 +2618,10 @@ moe_cpu_pool_launch_ctx moe_cpu_pool_publish(
+     lctx.slot_idx     = si;
+     lctx.op_id        = op_id;
+     lctx.capturing    = capturing;
+-    lctx.doorbell_dev = (void *) page_dev;
++    lctx.doorbell_dev      = (void *) page_dev;
+     lctx.fallback_flag_dev = fb_flag_vram;
++    lctx.glu_op            = glu_op;
++    lctx.glu_limit         = glu_limit;
+     return lctx;
+ }
+ 
+@@ -2383,7 +2662,9 @@ void moe_cpu_pool_wait_and_accumulate(
+             stride_col_dst,
+             fargs,
+             max_spins,
+-            const_cast<uint32_t *>(lctx.fallback_flag_dev));
++            const_cast<uint32_t *>(lctx.fallback_flag_dev),
++            lctx.glu_op,
++            lctx.glu_limit);
+ }
+ 
+ void moe_cpu_pool_fallback_red_dst(
+diff --git a/ggml/src/ggml-cuda/moe-cpu-pool.h b/ggml/src/ggml-cuda/moe-cpu-pool.h
+index 61fcffbd3032256705567cc2d9d7287adef6fc83..5b240cb8930be47fe734f99e27588bc059e3c6a7 100644
+--- a/ggml/src/ggml-cuda/moe-cpu-pool.h
++++ b/ggml/src/ggml-cuda/moe-cpu-pool.h
+@@ -56,6 +56,8 @@ struct moe_cpu_pool_launch_ctx {
+     // fallback launch of mul_mat_vec_q_moe and moe_cpu_pool_fallback_red_dst read it with a single
+     // thread-0 cached VRAM load broadcast via shared memory (zero PCIe traffic, zero system atomics).
+     const uint32_t * fallback_flag_dev = nullptr;
++    ggml_glu_op      glu_op            = GGML_GLU_OP_SWIGLU;
++    float            glu_limit         = 0.0f;
+ };
+ 
+ struct moe_cpu_pool_fusion_args {
+@@ -99,6 +101,11 @@ bool moe_cpu_pool_devremap_enabled();
+ // True iff CPU-miss pool is currently active (and non-faulted) on `device`.
+ bool moe_cpu_pool_device_active(int device);
+ 
++// Resolved cooperative execution route for `(device, wtype)`. Non-RDNA4_V1 routes keep
++// the legacy 8192-float single-wave planning cap so delegation scope never expands on
++// generic/non-target devices.
++moe_cpu_coop_route moe_cpu_pool_device_coop_route(int device, ggml_type wtype);
++
+ // True iff `device`'s mapped doorbell page has `failed_flag != 0` (also deactivates & logs once).
+ bool moe_cpu_pool_device_faulted(int device);
+ 
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
+index d4952434720b6c7a8b7aa5b4d4221c25df7045d9..7fae0992f89c4f7d4f81f5bb01563c624627892a 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.cu
++++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
+@@ -13119,11 +13119,15 @@ static int cpu_pool_table_max_jobs_locked(const table_t & t, int64_t n_tok) {
+         nrows_s = row_b > 0 ? (int64_t) (t.expert_bytes / row_b) : 0;
+     }
+     const bool is_down = (t.sem.find("down") != std::string::npos);
++    const bool use_rdna4_out_buf =
++            (moe_cpu_pool_device_coop_route(t.device, t.wtype) == MOE_CPU_COOP_ROUTE_RDNA4_V1);
+     // Conservative `shared_x_across_slots = false`: `nchannels_y` is not known at partition time,
+     // so bounding by `X_BUF_BYTES / x_row_bytes` guarantees planner_cap <= publisher_cap for ALL
+     // `nchannels_y >= 1` (including broadcast MUL_MAT_ID with `nchannels_y > 1`).
++    // Non-RDNA4_V1 routes strictly keep the legacy 8192-float single-wave planning cap.
+     return moe_cpu_pool_max_jobs_for_shape(
+-            ncols_s, nrows_s, n_tok, /*shared_x_across_slots=*/false, /*for_glu_pair_lane=*/!is_down);
++            ncols_s, nrows_s, n_tok, /*shared_x_across_slots=*/false, /*for_glu_pair_lane=*/!is_down,
++            /*gpu_glu_multiwave=*/false, /*rdna4_extended_out_buf=*/use_rdna4_out_buf);
+ }
+ 
+ // Shared Phase 1 CPU-miss partition helper (used by both moe_cache_update_host and devremap_submirror_repair_batch).
+diff --git a/tests/test-moe-cpu-pool.cpp b/tests/test-moe-cpu-pool.cpp
+index ff9d7711042b2dd4571ffed2d6efd30166062536..58d49b9a484898da027a116f9e73543925b83a90 100644
+--- a/tests/test-moe-cpu-pool.cpp
++++ b/tests/test-moe-cpu-pool.cpp
+@@ -3760,12 +3760,753 @@ static void run_in_ram_benchmark() {
+     }
+ }
+ 
++
++// =================================================================================================
++// PR #657 IQ3_S / IQ2_S RDNA4 VDR2 Bitwise Alignment & Multi-Wave GPU-GLU Unit Tests
++// =================================================================================================
++
++#if defined(__GNUC__) && !defined(__clang__)
++#pragma GCC push_options
++#pragma GCC optimize ("fp-contract=off")
++#endif
++
++static float ref_gpu_iq3_s_rdna4_vdr2_explicit(const void * vx, const void * vy, int nb, int row_in_block) {
++#if defined(__clang__)
++#pragma clang fp contract(off)
++#endif
++    const uint8_t * xb = (const uint8_t *) vx;
++    const uint8_t * yb = (const uint8_t *) vy;
++    float lane_acc[32]{};
++    const int phase = (row_in_block * nb) & 3;
++    for (int i = 0; i < nb; ++i) {
++        const int grp = (i + phase) & 3;
++        const uint8_t * xp = xb + (size_t) i * sizeof(moe_cpu_block_iq3_s);
++        const uint8_t * yp = yb + (size_t) i * 8u * sizeof(moe_cpu_block_q8_1);
++        const float     dw = moe_cpu_f16_to_f32(moe_cpu_ld16(xp + 0));
++        const uint8_t * qs = xp + 2;
++        const uint8_t * qh = xp + 66;
++        const uint8_t * sg = xp + 74;
++        const uint8_t * sc = xp + 106;
++        for (int s = 0; s < 8; ++s) {
++            const uint8_t * qsg = qs + 8 * s;
++            const uint32_t  qhg = (uint32_t) qh[s];
++            const uint8_t * sgg = sg + 4 * s;
++            const uint8_t * ypg = yp + (size_t) s * sizeof(moe_cpu_block_q8_1);
++            const float     d8  = moe_cpu_f16_to_f32(moe_cpu_ld16(ypg));
++            const int8_t *  yq  = (const int8_t *) (ypg + 4);
++            int32_t sumi = 0;
++            for (int l = 0; l < 8; ++l) {
++                const uint32_t idx  = (uint32_t) qsg[l] | (((qhg >> l) & 1u) << 8);
++                const uint32_t grid = moe_cpu_iq3s_grid[idx];
++                const uint8_t  sb   = sgg[l >> 1];
++                const int      sh   = (l & 1) * 4;
++                for (int k = 0; k < 4; ++k) {
++                    const int32_t gval = (int32_t) ((grid >> (8 * k)) & 0xFFu);
++                    const int32_t sgn  = ((sb >> (sh + k)) & 1u) ? -1 : 1;
++                    sumi += sgn * gval * (int32_t) yq[4 * l + k];
++                }
++            }
++            const int32_t ls  = 1 + 2 * (int32_t) ((sc[s >> 1] >> ((s & 1) * 4)) & 0x0Fu);
++            const float   d   = dw * d8;
++            const int     tid = grp * 8 + s;
++            lane_acc[tid] = std::fmaf(d, (float) (sumi * ls), lane_acc[tid]);
++        }
++    }
++    // Exact RDNA4 16->8->4->2->1 XOR butterfly reduction
++    float cur[32];
++    for (int t = 0; t < 32; ++t) { cur[t] = lane_acc[t]; }
++    for (int offset = 16; offset >= 1; offset >>= 1) {
++        float nxt[32];
++        for (int t = 0; t < 32; ++t) { nxt[t] = cur[t] + cur[t ^ offset]; }
++        for (int t = 0; t < 32; ++t) { cur[t] = nxt[t]; }
++    }
++    return cur[0];
++}
++
++static float ref_gpu_iq2_s_rdna4_vdr2_explicit(const void * vx, const void * vy, int nb, int row_in_block) {
++#if defined(__clang__)
++#pragma clang fp contract(off)
++#endif
++    const uint8_t * xb = (const uint8_t *) vx;
++    const uint8_t * yb = (const uint8_t *) vy;
++    float lane_acc[32]{};
++    const int phase = (row_in_block * nb) & 3;
++    for (int i = 0; i < nb; ++i) {
++        const int grp = (i + phase) & 3;
++        const uint8_t * xp = xb + (size_t) i * sizeof(moe_cpu_block_iq2_s);
++        const uint8_t * yp = yb + (size_t) i * 8u * sizeof(moe_cpu_block_q8_1);
++        const float     dw = moe_cpu_f16_to_f32(moe_cpu_ld16(xp + 0));
++        const uint8_t * qs = xp + 2;
++        const uint8_t * sg = xp + 34;
++        const uint8_t * qh = xp + 66;
++        const uint8_t * sc = xp + 74;
++        for (int s = 0; s < 8; ++s) {
++            const uint8_t * qsg = qs + 4 * s;
++            const uint32_t  qhg = (uint32_t) qh[s];
++            const uint8_t * sgg = sg + 4 * s;
++            const uint8_t * ypg = yp + (size_t) s * sizeof(moe_cpu_block_q8_1);
++            const float     d8  = moe_cpu_f16_to_f32(moe_cpu_ld16(ypg));
++            const int8_t *  yq  = (const int8_t *) (ypg + 4);
++            int32_t sumi0 = 0;
++            int32_t sumi1 = 0;
++            for (int l = 0; l < 4; ++l) {
++                const uint32_t idx  = (uint32_t) qsg[l] | (((qhg >> (2 * l)) & 3u) << 8);
++                const uint64_t grid = moe_cpu_iq2s_grid[idx];
++                const uint8_t  sb   = sgg[l];
++                int32_t part = 0;
++                for (int k = 0; k < 8; ++k) {
++                    const int32_t gval = (int32_t) ((grid >> (8 * k)) & 0xFFu);
++                    const int32_t sgn  = ((sb >> k) & 1u) ? -1 : 1;
++                    part += sgn * gval * (int32_t) yq[8 * l + k];
++                }
++                if (l < 2) { sumi0 += part; } else { sumi1 += part; }
++            }
++            const int32_t ls0  = (int32_t) (sc[s] & 0x0Fu);
++            const int32_t ls1  = (int32_t) (sc[s] >> 4);
++            const int32_t sumi = (sumi0 * ls0 + sumi1 * ls1 + (sumi0 + sumi1) / 2) / 4;
++            const float   d    = dw * d8;
++            const int     tid  = grp * 8 + s;
++            lane_acc[tid] = std::fmaf(d, (float) sumi, lane_acc[tid]);
++        }
++    }
++    float cur[32];
++    for (int t = 0; t < 32; ++t) { cur[t] = lane_acc[t]; }
++    for (int offset = 16; offset >= 1; offset >>= 1) {
++        float nxt[32];
++        for (int t = 0; t < 32; ++t) { nxt[t] = cur[t] + cur[t ^ offset]; }
++        for (int t = 0; t < 32; ++t) { cur[t] = nxt[t]; }
++    }
++    return cur[0];
++}
++
++#if defined(__GNUC__) && !defined(__clang__)
++#pragma GCC pop_options
++#endif
++
++static void test_iq_rdna4_numeric_and_gpu_glu_wave() {
++    // 1. Bitwise (0-ULP) IQ3_S & IQ2_S RDNA4 VDR2 parity across nb=1..13 (incl. nb=10, ncols=2560),
++    //    row_in_block=0..3 phase invariance, scalar vs AVX2, and negative counterexample (DEFAULT diverges).
++    const bool has_avx2 = moe_cpu_host_has_avx2_fma();
++    const int nbs[] = { 1, 2, 3, 4, 5, 7, 10, 13 };
++    uint64_t rng = 0x517CC1B727220A95ULL;
++    auto next_u32 = [&]() -> uint32_t {
++        rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
++        return (uint32_t) (rng >> 32);
++    };
++    auto fill_f16 = [&](uint8_t * dst) {
++        // Non-trivial finite FP16 values in [-2.0, 2.0] with varied exponents
++        static const uint16_t kVals[16] = {
++            0x3C00, 0xBC00, 0x3A66, 0xB8CC, 0x3E33, 0xBF19, 0x3555, 0xB666,
++            0x3D11, 0xBD88, 0x3999, 0xB9AA, 0x3F00, 0xBE44, 0x3777, 0xB4CC
++        };
++        const uint16_t h = kVals[next_u32() & 15u];
++        dst[0] = (uint8_t) (h & 0xFFu);
++        dst[1] = (uint8_t) (h >> 8);
++    };
++
++    int iq3s_default_diffs = 0;
++    int iq2s_default_diffs = 0;
++
++    for (int nb : nbs) {
++        const int ncols = nb * 256;
++        std::vector<uint8_t> iq3s_row((size_t) nb * sizeof(moe_cpu_block_iq3_s));
++        std::vector<uint8_t> iq2s_row((size_t) nb * sizeof(moe_cpu_block_iq2_s));
++        std::vector<uint8_t> q8_row((size_t) nb * 8u * sizeof(moe_cpu_block_q8_1));
++
++        for (int trial = 0; trial < 8; ++trial) {
++            for (int b = 0; b < nb; ++b) {
++                uint8_t * p3 = iq3s_row.data() + (size_t) b * sizeof(moe_cpu_block_iq3_s);
++                for (size_t k = 2; k < sizeof(moe_cpu_block_iq3_s); ++k) { p3[k] = (uint8_t) next_u32(); }
++                fill_f16(p3 + 0);
++
++                uint8_t * p2 = iq2s_row.data() + (size_t) b * sizeof(moe_cpu_block_iq2_s);
++                for (size_t k = 2; k < sizeof(moe_cpu_block_iq2_s); ++k) { p2[k] = (uint8_t) next_u32(); }
++                fill_f16(p2 + 0);
++
++                for (int s = 0; s < 8; ++s) {
++                    uint8_t * py = q8_row.data() + ((size_t) b * 8u + (size_t) s) * sizeof(moe_cpu_block_q8_1);
++                    fill_f16(py + 0);
++                    py[2] = 0; py[3] = 0;
++                    for (int k = 0; k < 32; ++k) { py[4 + k] = (uint8_t) (int8_t) (next_u32() & 0xFFu); }
++                }
++            }
++
++            const float s3 = moe_cpu_vec_dot_dispatch(
++                    MOE_CPU_QTYPE_IQ3_S, iq3s_row.data(), q8_row.data(), ncols, false,
++                    MOE_CPU_Q4K_ORDER_DEFAULT, MOE_CPU_IQ_ORDER_RDNA4_VDR2);
++            const float a3 = moe_cpu_vec_dot_dispatch(
++                    MOE_CPU_QTYPE_IQ3_S, iq3s_row.data(), q8_row.data(), ncols, has_avx2,
++                    MOE_CPU_Q4K_ORDER_DEFAULT, MOE_CPU_IQ_ORDER_RDNA4_VDR2);
++            const float d3 = moe_cpu_vec_dot_dispatch(
++                    MOE_CPU_QTYPE_IQ3_S, iq3s_row.data(), q8_row.data(), ncols, has_avx2,
++                    MOE_CPU_Q4K_ORDER_DEFAULT, MOE_CPU_IQ_ORDER_DEFAULT);
++            CHECK(std::memcmp(&s3, &a3, sizeof(float)) == 0);
++            for (int r = 0; r < 4; ++r) {
++                const float ref3 = ref_gpu_iq3_s_rdna4_vdr2_explicit(iq3s_row.data(), q8_row.data(), nb, r);
++                CHECK(std::memcmp(&s3, &ref3, sizeof(float)) == 0);
++            }
++            if (std::memcmp(&s3, &d3, sizeof(float)) != 0) { ++iq3s_default_diffs; }
++
++            const float s2 = moe_cpu_vec_dot_dispatch(
++                    MOE_CPU_QTYPE_IQ2_S, iq2s_row.data(), q8_row.data(), ncols, false,
++                    MOE_CPU_Q4K_ORDER_DEFAULT, MOE_CPU_IQ_ORDER_RDNA4_VDR2);
++            const float a2 = moe_cpu_vec_dot_dispatch(
++                    MOE_CPU_QTYPE_IQ2_S, iq2s_row.data(), q8_row.data(), ncols, has_avx2,
++                    MOE_CPU_Q4K_ORDER_DEFAULT, MOE_CPU_IQ_ORDER_RDNA4_VDR2);
++            const float d2 = moe_cpu_vec_dot_dispatch(
++                    MOE_CPU_QTYPE_IQ2_S, iq2s_row.data(), q8_row.data(), ncols, has_avx2,
++                    MOE_CPU_Q4K_ORDER_DEFAULT, MOE_CPU_IQ_ORDER_DEFAULT);
++            CHECK(std::memcmp(&s2, &a2, sizeof(float)) == 0);
++            for (int r = 0; r < 4; ++r) {
++                const float ref2 = ref_gpu_iq2_s_rdna4_vdr2_explicit(iq2s_row.data(), q8_row.data(), nb, r);
++                CHECK(std::memcmp(&s2, &ref2, sizeof(float)) == 0);
++            }
++            if (std::memcmp(&s2, &d2, sizeof(float)) != 0) { ++iq2s_default_diffs; }
++        }
++    }
++    // Negative counterexample: DEFAULT order MUST measurably diverge from RDNA4_VDR2 on multi-block rows
++    CHECK(iq3s_default_diffs > 0);
++    CHECK(iq2s_default_diffs > 0);
++
++    // 2. Doorbell OUT_BUF & multi-wave GPU-GLU geometry:
++    //    nrows_x=640 -> wave_cap=7 (7*1280 = 8960 <= 9984), Wave 0 fits 1..7 jobs in 1 wave;
++    //    8..16 jobs split across 2..3 waves with zero overflow, zero job cutting, zero CPU-GLU fallback.
++    static_assert(MOE_CPU_POOL_OUT_BUF_FLOATS == 9984u, "expected 9984-float out_buf");
++    CHECK(moe_cpu_pool_gpu_glu_wave_cap(640u) == 7u);
++    CHECK(moe_cpu_pool_can_defer_glu_to_gpu(7u, 640u, true) == true);
++    CHECK(moe_cpu_pool_can_defer_glu_to_gpu(8u, 640u, true) == true);
++    CHECK(moe_cpu_pool_can_defer_glu_to_gpu(16u, 640u, true) == true);
++    CHECK(moe_cpu_pool_can_defer_glu_to_gpu(1u, 5120u, true) == false);
++    CHECK(moe_cpu_pool_gpu_glu_wave_cap(5120u) == 0u);
++    CHECK(moe_cpu_pool_can_defer_glu_to_gpu(7u, 640u, false) == false);
++
++    // Verify full wave partitioning for total_jobs = 1..16 (covering MTP n_tok=1..4 & 7th..16th job)
++    for (uint32_t total = 1u; total <= MOE_CPU_POOL_MAX_JOBS; ++total) {
++        uint32_t covered = 0u;
++        uint32_t waves   = 0u;
++        while (covered < total) {
++            const moe_cpu_gpu_glu_wave_range r = moe_cpu_pool_gpu_glu_wave_range(total, covered, 640u);
++            CHECK(r.begin == covered);
++            CHECK(r.count > 0u);
++            CHECK(r.count <= 7u);
++            for (uint32_t j = r.begin; j < r.begin + r.count; ++j) {
++                const uint32_t off = moe_cpu_pool_gpu_glu_job_out_off(j, 640u);
++                CHECK(off + 1280u <= MOE_CPU_POOL_OUT_BUF_FLOATS);
++            }
++            covered += r.count;
++            ++waves;
++        }
++        CHECK(covered == total);
++        if (total <= 7u) {
++            CHECK(waves == 1u);
++        } else if (total <= 14u) {
++            CHECK(waves == 2u);
++        } else {
++            CHECK(waves == 3u);
++        }
++    }
++
++    // 3. Multi-wave GPU-GLU planner cap (supports 7/8/16 jobs) vs legacy 8192-float GENERIC_CPU cap
++    //    vs RDNA4_V1 9984-float cap / X-buf / fail-closed bounds.
++    CHECK(moe_cpu_pool_max_jobs_for_shape(640, 2560, 1, false, false) == 3);
++    CHECK(moe_cpu_pool_max_jobs_for_shape(2560, 640, 4, true, false) == 12);                       // GENERIC_CPU legacy 8192
++    CHECK(moe_cpu_pool_max_jobs_for_shape(2560, 640, 4, true, false, false, false) == 12);         // GENERIC_CPU legacy 8192
++    CHECK(moe_cpu_pool_max_jobs_for_shape(2560, 640, 4, true, false, false, true) == 15);          // RDNA4_V1 9984
++    CHECK(moe_cpu_pool_max_jobs_for_shape(2560, 640, 4, true, false, true, true) == 16);           // RDNA4_V1 multiwave
++    CHECK(moe_cpu_pool_max_jobs_for_shape(2560, 640, 4, true, true, true, true) == 8);
++    CHECK(moe_cpu_pool_max_jobs_for_shape(2560, 640, 4, true, false, true, false) == 0);           // multiwave rejected on GENERIC_CPU
++    // X-buf and single-wave-fit bounds MUST NOT be relaxed by gpu_glu_multiwave=true:
++    CHECK(moe_cpu_pool_max_jobs_for_shape(2560, 640, 4, false, false, true, true) == 8);
++    CHECK(moe_cpu_pool_max_jobs_for_shape(4096, 256, 1, false, false, true, true) == 5);
++    CHECK(moe_cpu_pool_max_jobs_for_shape(4096, 256, 1, false, true, true, true) == 2);
++    CHECK(moe_cpu_pool_max_jobs_for_shape(2560, 5120, 1, true, false, true, true) == 0);
++    // Stage 2 P2 route-capacity isolation regression: GENERIC_CPU (e.g. gfx12-generic, gfx1100, gfx1151, CUDA)
++    // must keep exact base-r722 8192-float single-wave and paired gate/up limits; only RDNA4_V1 uses 9984.
++    CHECK(moe_cpu_pool_max_jobs_for_shape(2560, 4608, 1, false, false, false, false) == 1);        // GENERIC_CPU: 8192/4608 = 1
++    CHECK(moe_cpu_pool_max_jobs_for_shape(2560, 4608, 1, false, true,  false, false) == 0);        // GENERIC_CPU paired: 1/2 = 0
++    CHECK(moe_cpu_pool_max_jobs_for_shape(2560, 4608, 1, false, false, false, true)  == 2);        // RDNA4_V1: 9984/4608 = 2
++    CHECK(moe_cpu_pool_max_jobs_for_shape(2560, 4608, 1, false, true,  false, true)  == 1);        // RDNA4_V1 paired: 2/2 = 1
++    // 17e fail-closed GPU-GLU gating: RDNA4-aligned IQ3_S/IQ2_S/Q4_K fused GLU MUST require GPU-GLU
++    // and fail closed (max_jobs == 0) at nrows_x=5120 instead of silently falling back to CPU std::exp GLU.
++    {
++        const bool req_iq3 = moe_cpu_pool_glu_requires_gpu_act(
++                true, MOE_CPU_QTYPE_IQ3_S, MOE_CPU_Q4K_ORDER_DEFAULT, MOE_CPU_IQ_ORDER_RDNA4_VDR2, true);
++        const bool req_iq2 = moe_cpu_pool_glu_requires_gpu_act(
++                true, MOE_CPU_QTYPE_IQ2_S, MOE_CPU_Q4K_ORDER_DEFAULT, MOE_CPU_IQ_ORDER_RDNA4_VDR2, true);
++        const bool req_q4k = moe_cpu_pool_glu_requires_gpu_act(
++                true, MOE_CPU_QTYPE_Q4_K, MOE_CPU_Q4K_ORDER_RDNA4_VDR4, MOE_CPU_IQ_ORDER_DEFAULT, true);
++        const bool req_def = moe_cpu_pool_glu_requires_gpu_act(
++                true, MOE_CPU_QTYPE_IQ3_S, MOE_CPU_Q4K_ORDER_DEFAULT, MOE_CPU_IQ_ORDER_DEFAULT, true);
++        const bool req_noglu = moe_cpu_pool_glu_requires_gpu_act(
++                false, MOE_CPU_QTYPE_IQ3_S, MOE_CPU_Q4K_ORDER_DEFAULT, MOE_CPU_IQ_ORDER_RDNA4_VDR2, true);
++        const bool req_noact = moe_cpu_pool_glu_requires_gpu_act(
++                true, MOE_CPU_QTYPE_IQ3_S, MOE_CPU_Q4K_ORDER_DEFAULT, MOE_CPU_IQ_ORDER_RDNA4_VDR2, false);
++        CHECK(req_iq3 && req_iq2 && req_q4k);
++        CHECK(!req_def && !req_noglu && !req_noact);
++        // Negative counterexample: non-waved path returns 1 at nrows_x=5120 (old silent CPU-GLU fallback);
++        // fail-closed path with gpu_glu_multiwave=req_iq3 MUST return 0 (no silent CPU-GLU fallback).
++        CHECK(moe_cpu_pool_max_jobs_for_shape(2560, 5120, 1, true, false, false, true) == 1);
++        CHECK(moe_cpu_pool_max_jobs_for_shape(2560, 5120, 1, true, false, req_iq3, true) == 0);
++        CHECK(moe_cpu_pool_max_jobs_for_shape(2560, 5120, 1, true, false, req_iq2, true) == 0);
++        // Paired-lane table partitioner also returns 0 at nrows_x=5120, staying consistent with publish.
++        CHECK(moe_cpu_pool_max_jobs_for_shape(2560, 5120, 1, false, true, false, true) == 0);
++        // Boundary nrows_x=4992 (2*4992 == 9984 == OUT_BUF_FLOATS) still succeeds with wave_cap=1 on RDNA4_V1.
++        CHECK(moe_cpu_pool_gpu_glu_wave_cap(4992u) == 1u);
++        CHECK(moe_cpu_pool_max_jobs_for_shape(2560, 4992, 1, true, false, req_iq3, true) == 16);
++        CHECK(moe_cpu_pool_gpu_glu_wave_cap(4993u) == 0u);
++        CHECK(moe_cpu_pool_max_jobs_for_shape(2560, 4993, 1, true, false, req_iq3, true) == 0);
++
++        // Activation root-cause regression (3 real-sample 3-ULP vectors from snap_nt2/snap_nt4):
++        // Verify CPU moe_cpu_apply_glu matches exact IEEE-754 float32 (0 ULP), while -1 ULP on exp(-gate)
++        // reproduces the exact gfx1201 3-ULP fused output bit-for-bit.
++        struct glu_vec { uint32_t up_bits; uint32_t gate_bits; uint32_t cpu_bits; uint32_t gpu_bits; };
++        const glu_vec kReal3Ulp[3] = {
++            { 0xbf1a7386u, 0xbe44b7dau, 0x3d56a3beu, 0x3d56a3c1u }, // snap_nt2 s6 IQ3_S row 460
++            { 0x3e0fdd57u, 0xbf24499fu, 0xbcfeb4f8u, 0xbcfeb4fbu }, // snap_nt4 s3 IQ3_S row 294
++            { 0x3e9875f7u, 0xbe6b2a24u, 0xbcf814edu, 0xbcf814f0u }, // snap_nt4 s8 IQ3_S row 95
++        };
++        for (const glu_vec & v : kReal3Ulp) {
++            float up_f = 0.0f, gt_f = 0.0f;
++            std::memcpy(&up_f, &v.up_bits, sizeof(float));
++            std::memcpy(&gt_f, &v.gate_bits, sizeof(float));
++            const float c_out = moe_cpu_apply_glu(MOE_CPU_GLU_SWIGLU, gt_f, up_f, 0.0f);
++            uint32_t c_bits = 0u;
++            std::memcpy(&c_bits, &c_out, sizeof(uint32_t));
++            CHECK(c_bits == v.cpu_bits);
++            CHECK(c_bits != v.gpu_bits);
++            const float e_cr = std::exp(-gt_f);
++            uint32_t e_bits = 0u;
++            std::memcpy(&e_bits, &e_cr, sizeof(uint32_t));
++            const uint32_t e_m1_bits = e_bits - 1u;
++            float e_m1 = 0.0f;
++            std::memcpy(&e_m1, &e_m1_bits, sizeof(float));
++            const float g_sim = up_f * (gt_f / (1.0f + e_m1));
++            uint32_t g_sim_bits = 0u;
++            std::memcpy(&g_sim_bits, &g_sim, sizeof(uint32_t));
++            CHECK(g_sim_bits == v.gpu_bits);
++        }
++    }
++    {
++        moe_cpu_pool_config off_cfg = moe_cpu_pool_parse_config(nullptr, nullptr, nullptr, nullptr, 16);
++        CHECK(off_cfg.mode == MOE_CPU_POOL_OFF);
++        moe_cpu_pool_config exp_cfg = moe_cpu_pool_parse_config("auto", "0.50", nullptr, nullptr, 16);
++        CHECK(exp_cfg.mode == MOE_CPU_POOL_AUTO);
++        CHECK(exp_cfg.pcie_frac_explicit == true);
++        CHECK(std::fabs(exp_cfg.explicit_pcie_frac - 0.50) < 1e-9);
++    }
++
++    // 4. Subsequent-wave fault / timeout / abort fallback state-machine verification (7, 8, 16 jobs):
++    //    ensures healthy multi-wave clears fallback, while fault/timeout on Wave 1 or Wave 2 latches
++    //    fallback_needed=1 without publishing further waves, and abort cleanly tears down without fallback.
++    {
++        for (uint32_t nj : { 7u, 8u, 16u }) {
++            // Healthy path
++            const moe_cpu_fallback_wait_decision d_ok = moe_cpu_fallback_wait_decide(
++                    /*abort=*/false, /*s_all_ready=*/true, nj, /*failed=*/false, /*pub_fb=*/false);
++            CHECK(d_ok.fallback_needed == 0u && !d_ok.count_fallback);
++            // Subsequent-wave timeout/invalid (s_all_ready=0, failed=1, abort=0)
++            const moe_cpu_fallback_wait_decision d_fail = moe_cpu_fallback_wait_decide(
++                    /*abort=*/false, /*s_all_ready=*/false, nj, /*failed=*/true, /*pub_fb=*/false);
++            CHECK(d_fail.fallback_needed == 1u && d_fail.count_fallback);
++            // Subsequent-wave abort (teardown: s_all_ready=0, abort=1)
++            const moe_cpu_fallback_wait_decision d_abort = moe_cpu_fallback_wait_decide(
++                    /*abort=*/true, /*s_all_ready=*/false, nj, /*failed=*/false, /*pub_fb=*/false);
++            CHECK(d_abort.fallback_needed == 0u && !d_abort.count_fallback);
++        }
++    }
++
++    // 5. End-to-end worker pool test with emit_raw_glu_dots + multi-wave out_buf reuse (16 jobs @ 640 rows = 3 waves: 7+7+2)
++    {
++        constexpr int kRows = 640;
++        constexpr int kCols = 512; // 2 blocks
++        constexpr int kJobs = 16;
++        const size_t row_b = moe_cpu_row_bytes_for_qtype(MOE_CPU_QTYPE_IQ3_S, kCols);
++        std::vector<uint8_t> w_up((size_t) kRows * row_b);
++        std::vector<uint8_t> w_gt((size_t) kRows * row_b);
++        std::vector<uint8_t> x_q8((size_t) (kCols / 32) * sizeof(moe_cpu_block_q8_1));
++        for (size_t i = 0; i < w_up.size(); ++i) { w_up[i] = (uint8_t) next_u32(); }
++        for (size_t i = 0; i < w_gt.size(); ++i) { w_gt[i] = (uint8_t) next_u32(); }
++        for (int r = 0; r < kRows; ++r) {
++            for (int b = 0; b < kCols / 256; ++b) {
++                fill_f16(w_up.data() + (size_t) r * row_b + (size_t) b * sizeof(moe_cpu_block_iq3_s));
++                fill_f16(w_gt.data() + (size_t) r * row_b + (size_t) b * sizeof(moe_cpu_block_iq3_s));
++            }
++        }
++        for (int s = 0; s < kCols / 32; ++s) {
++            uint8_t * py = x_q8.data() + (size_t) s * sizeof(moe_cpu_block_q8_1);
++            fill_f16(py);
++            py[2] = 0; py[3] = 0;
++            for (int k = 0; k < 32; ++k) { py[4 + k] = (uint8_t) (int8_t) (next_u32() & 0xFFu); }
++        }
++
++        moe_cpu_worker_pool pool;
++        pool.configure_threads(4);
++        std::vector<float> out_buf(MOE_CPU_POOL_OUT_BUF_FLOATS, 0.0f);
++        std::vector<float> dst((size_t) kJobs * (size_t) kRows, 0.0f);
++        std::vector<int>   seen(kJobs, 0);
++
++        uint32_t covered = 0u;
++        uint32_t n_waves = 0u;
++        while (covered < (uint32_t) kJobs) {
++            const moe_cpu_gpu_glu_wave_range wr = moe_cpu_pool_gpu_glu_wave_range((uint32_t) kJobs, covered, (uint32_t) kRows);
++            CHECK(wr.count > 0u);
++            moe_cpu_gemv_task tasks[MOE_CPU_POOL_MAX_JOBS]{};
++            for (uint32_t j = 0u; j < wr.count; ++j) {
++                const uint32_t jid = wr.begin + j;
++                const uint32_t off = moe_cpu_pool_gpu_glu_job_out_off(jid, (uint32_t) kRows);
++                CHECK(off + 2u * (uint32_t) kRows <= MOE_CPU_POOL_OUT_BUF_FLOATS);
++                tasks[j].qtype             = MOE_CPU_QTYPE_IQ3_S;
++                tasks[j].up_base           = w_up.data();
++                tasks[j].up_row_stride     = row_b;
++                tasks[j].gate_base         = w_gt.data();
++                tasks[j].gate_row_stride   = row_b;
++                tasks[j].x_q8_1            = x_q8.data();
++                tasks[j].out               = out_buf.data() + off;
++                tasks[j].ncols_x           = kCols;
++                tasks[j].nrows_x           = kRows;
++                tasks[j].glu_op            = MOE_CPU_GLU_SWIGLU;
++                tasks[j].iq_order          = MOE_CPU_IQ_ORDER_RDNA4_VDR2;
++                tasks[j].emit_raw_glu_dots = true;
++            }
++            pool.run_batch(tasks, (int) wr.count, has_avx2);
++            for (uint32_t j = 0u; j < wr.count; ++j) {
++                const uint32_t jid = wr.begin + j;
++                const uint32_t off = moe_cpu_pool_gpu_glu_job_out_off(jid, (uint32_t) kRows);
++                const float * up_out = out_buf.data() + off;
++                const float * gt_out = up_out + kRows;
++                for (int r = 0; r < kRows; ++r) {
++                    const float ref_up = ref_gpu_iq3_s_rdna4_vdr2_explicit(w_up.data() + (size_t) r * row_b, x_q8.data(), kCols / 256, r & 3);
++                    const float ref_gt = ref_gpu_iq3_s_rdna4_vdr2_explicit(w_gt.data() + (size_t) r * row_b, x_q8.data(), kCols / 256, r & 3);
++                    CHECK(std::memcmp(&up_out[r], &ref_up, sizeof(float)) == 0);
++                    CHECK(std::memcmp(&gt_out[r], &ref_gt, sizeof(float)) == 0);
++                    dst[(size_t) jid * (size_t) kRows + (size_t) r] = moe_cpu_apply_glu(MOE_CPU_GLU_SWIGLU, gt_out[r], up_out[r], 0.0f);
++                }
++                seen[jid]++;
++            }
++            covered += wr.count;
++            ++n_waves;
++        }
++        CHECK(n_waves == 3u);
++        for (int j = 0; j < kJobs; ++j) {
++            CHECK(seen[j] == 1);
++        }
++        pool.shutdown();
++    }
++}
++
++#if defined(__GNUC__) && !defined(__clang__)
++#pragma GCC push_options
++#pragma GCC optimize ("fp-contract=off")
++#endif
++
++static float ref_gpu_q4k_rdna4_vdr4_explicit(const void * vx, const void * vy, int nb, int row_in_block) {
++#if defined(__clang__)
++#pragma clang fp contract(off)
++#endif
++    const uint8_t * xb = (const uint8_t *) vx;
++    const uint8_t * yb = (const uint8_t *) vy;
++    float lane_acc[32]{};
++    const int phase = (row_in_block * nb) & 3;
++    for (int i = 0; i < nb; ++i) {
++        const int grp = (i + phase) & 3;
++        const uint8_t * xp     = xb + (size_t) i * sizeof(moe_cpu_block_q4_K);
++        const uint8_t * yp     = yb + (size_t) i * 8u * sizeof(moe_cpu_block_q8_1);
++        const float     dw     = moe_cpu_f16_to_f32(moe_cpu_ld16(xp + 0));
++        const float     dminw  = moe_cpu_f16_to_f32(moe_cpu_ld16(xp + 2));
++        const uint8_t * sc_raw = xp + 4;
++        const uint8_t * qs     = xp + 16;
++
++        uint8_t sc[8];
++        uint8_t m[8];
++        for (int j = 0; j < 4; ++j) {
++            sc[j]     = sc_raw[j] & 63u;
++            m[j]      = sc_raw[j + 4] & 63u;
++            sc[j + 4] = (uint8_t) ((sc_raw[j + 8] & 0x0Fu) | ((sc_raw[j] >> 6) << 4));
++            m[j + 4]  = (uint8_t) ((sc_raw[j + 8] >> 4) | ((sc_raw[j + 4] >> 6) << 4));
++        }
++
++        for (int g = 0; g < 4; ++g) {
++            const uint8_t * yp0  = yp + (size_t) (2 * g + 0) * sizeof(moe_cpu_block_q8_1);
++            const uint8_t * yp1  = yp + (size_t) (2 * g + 1) * sizeof(moe_cpu_block_q8_1);
++            const float     d8_0 = moe_cpu_f16_to_f32(moe_cpu_ld16(yp0));
++            const float     d8_1 = moe_cpu_f16_to_f32(moe_cpu_ld16(yp1));
++            const uint8_t * y0   = yp0 + 4;
++            const uint8_t * y1   = yp1 + 4;
++            const int32_t   sc0  = (int32_t) sc[2 * g + 0];
++            const int32_t   sc1  = (int32_t) sc[2 * g + 1];
++            const int32_t   m0   = (int32_t) m[2 * g + 0];
++            const int32_t   m1   = (int32_t) m[2 * g + 1];
++            for (int h = 0; h < 2; ++h) {
++                const uint8_t * q4p = qs + 32 * g + 8 * h;
++                const uint32_t  v0  = moe_cpu_ld32(q4p + 0);
++                const uint32_t  v1  = moe_cpu_ld32(q4p + 16);
++                const uint32_t  v2  = moe_cpu_ld32(q4p + 4);
++                const uint32_t  v3  = moe_cpu_ld32(q4p + 20);
++                const uint32_t  u0  = moe_cpu_ld32(y0 + 8 * h + 0);
++                const uint32_t  u1  = moe_cpu_ld32(y0 + 8 * h + 16);
++                const uint32_t  u2  = moe_cpu_ld32(y1 + 8 * h + 0);
++                const uint32_t  u3  = moe_cpu_ld32(y1 + 8 * h + 16);
++                const uint32_t  u4  = moe_cpu_ld32(y0 + 8 * h + 4);
++                const uint32_t  u5  = moe_cpu_ld32(y0 + 8 * h + 20);
++                const uint32_t  u6  = moe_cpu_ld32(y1 + 8 * h + 4);
++                const uint32_t  u7  = moe_cpu_ld32(y1 + 8 * h + 20);
++                float sumf_d = 0.0f;
++                float sumf_m = 0.0f;
++                auto dot4 = [](uint32_t a, uint32_t b, int32_t c) -> int32_t {
++                    int32_t s = c;
++                    for (int k = 0; k < 4; ++k) {
++                        s += (int32_t) ((a >> (8 * k)) & 0xFFu) * (int32_t) (int8_t) ((b >> (8 * k)) & 0xFFu);
++                    }
++                    return s;
++                };
++                sumf_d = std::fmaf(d8_0, (float) (dot4(v1 & 0x0F0F0F0Fu, u1, dot4(v0 & 0x0F0F0F0Fu, u0, 0)) * sc0), sumf_d);
++                sumf_m = std::fmaf(d8_0, (float) (dot4(0x01010101u,     u1, dot4(0x01010101u,     u0, 0)) * m0),  sumf_m);
++                sumf_d = std::fmaf(d8_1, (float) (dot4((v1 >> 4) & 0x0F0F0F0Fu, u3, dot4((v0 >> 4) & 0x0F0F0F0Fu, u2, 0)) * sc1), sumf_d);
++                sumf_m = std::fmaf(d8_1, (float) (dot4(0x01010101u,             u3, dot4(0x01010101u,             u2, 0)) * m1),  sumf_m);
++                sumf_d = std::fmaf(d8_0, (float) (dot4(v3 & 0x0F0F0F0Fu, u5, dot4(v2 & 0x0F0F0F0Fu, u4, 0)) * sc0), sumf_d);
++                sumf_m = std::fmaf(d8_0, (float) (dot4(0x01010101u,     u5, dot4(0x01010101u,     u4, 0)) * m0),  sumf_m);
++                sumf_d = std::fmaf(d8_1, (float) (dot4((v3 >> 4) & 0x0F0F0F0Fu, u7, dot4((v2 >> 4) & 0x0F0F0F0Fu, u6, 0)) * sc1), sumf_d);
++                sumf_m = std::fmaf(d8_1, (float) (dot4(0x01010101u,             u7, dot4(0x01010101u,             u6, 0)) * m1),  sumf_m);
++                const int tid = grp * 8 + 2 * g + h;
++                lane_acc[tid] = lane_acc[tid] + std::fmaf(dw, sumf_d, -(dminw * sumf_m));
++            }
++        }
++    }
++    float cur[32];
++    for (int t = 0; t < 32; ++t) { cur[t] = lane_acc[t]; }
++    for (int offset = 16; offset >= 1; offset >>= 1) {
++        float nxt[32];
++        for (int t = 0; t < 32; ++t) { nxt[t] = cur[t] + cur[t ^ offset]; }
++        for (int t = 0; t < 32; ++t) { cur[t] = nxt[t]; }
++    }
++    return cur[0];
++}
++
++#if defined(__GNUC__) && !defined(__clang__)
++#pragma GCC pop_options
++#endif
++
++static moe_cpu_device_route_caps make_route_caps_test(
++        bool is_hip, int cc, int warp,
++        bool vdr4 = false, bool upstr = false, bool no_dpp = false,
++        moe_cpu_amd_exact_arch exact_arch = MOE_CPU_AMD_EXACT_ARCH_UNKNOWN) {
++    moe_cpu_device_route_caps c{};
++    c.is_hip                 = is_hip;
++    c.cc                     = cc;
++    c.exact_arch             = exact_arch;
++    c.warp_size              = warp;
++    c.has_rdna4_q4k_moe_vdr4 = vdr4;
++    c.has_warp_reduce_upstr  = upstr;
++    c.has_no_dpp_xor         = no_dpp;
++    return c;
++}
++
++static void test_q4k_rdna4_numeric_and_route_isolation(
++        bool falsify_q4k,
++        bool falsify_iq,
++        bool falsify_route,
++        bool falsify_glu_fallback) {
++    const bool has_avx2 = moe_cpu_host_has_avx2_fma();
++    const int nbs[] = { 1, 2, 3, 4, 5, 7, 8, 10, 13 };
++    uint64_t rng = 0x9E3779B97F4A7C15ULL;
++    auto next_u32 = [&]() -> uint32_t {
++        rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
++        return (uint32_t) (rng >> 32);
++    };
++    auto fill_f16 = [&](uint8_t * dst) {
++        static const uint16_t kVals[16] = {
++            0x3C00, 0xBC00, 0x3A66, 0xB8CC, 0x3E33, 0xBF19, 0x3555, 0xB666,
++            0x3D11, 0xBD88, 0x3999, 0xB9AA, 0x3F00, 0xBE44, 0x3777, 0xB4CC
++        };
++        const uint16_t h = kVals[next_u32() & 15u];
++        dst[0] = (uint8_t) (h & 0xFFu);
++        dst[1] = (uint8_t) (h >> 8);
++    };
++
++    // 1. Q4_K RDNA4 VDR4 0-ULP parity (scalar vs AVX2 vs explicit 16->8->4->2->1 butterfly reference).
++    int q4k_default_diffs = 0;
++    for (int nb : nbs) {
++        const int ncols = nb * 256;
++        std::vector<uint8_t> q4_row((size_t) nb * sizeof(moe_cpu_block_q4_K));
++        std::vector<uint8_t> q8_row((size_t) nb * 8u * sizeof(moe_cpu_block_q8_1));
++        for (int trial = 0; trial < 8; ++trial) {
++            for (int b = 0; b < nb; ++b) {
++                uint8_t * p = q4_row.data() + (size_t) b * sizeof(moe_cpu_block_q4_K);
++                for (size_t k = 4; k < sizeof(moe_cpu_block_q4_K); ++k) { p[k] = (uint8_t) next_u32(); }
++                fill_f16(p + 0);
++                fill_f16(p + 2);
++                for (int s = 0; s < 8; ++s) {
++                    uint8_t * py = q8_row.data() + ((size_t) b * 8u + (size_t) s) * sizeof(moe_cpu_block_q8_1);
++                    fill_f16(py + 0);
++                    py[2] = 0; py[3] = 0;
++                    for (int k = 0; k < 32; ++k) { py[4 + k] = (uint8_t) (int8_t) (next_u32() & 0xFFu); }
++                }
++            }
++            const moe_cpu_q4k_order q4_ord = falsify_q4k ? MOE_CPU_Q4K_ORDER_DEFAULT : MOE_CPU_Q4K_ORDER_RDNA4_VDR4;
++            const float s4 = moe_cpu_vec_dot_dispatch(MOE_CPU_QTYPE_Q4_K, q4_row.data(), q8_row.data(), ncols, false, q4_ord);
++            const float a4 = moe_cpu_vec_dot_dispatch(MOE_CPU_QTYPE_Q4_K, q4_row.data(), q8_row.data(), ncols, has_avx2, q4_ord);
++            const float d4 = moe_cpu_vec_dot_dispatch(MOE_CPU_QTYPE_Q4_K, q4_row.data(), q8_row.data(), ncols, has_avx2, MOE_CPU_Q4K_ORDER_DEFAULT);
++            CHECK(std::memcmp(&s4, &a4, sizeof(float)) == 0);
++            for (int r = 0; r < 4; ++r) {
++                const float ref4 = ref_gpu_q4k_rdna4_vdr4_explicit(q4_row.data(), q8_row.data(), nb, r);
++                CHECK(std::memcmp(&a4, &ref4, sizeof(float)) == 0);
++            }
++            if (std::memcmp(&s4, &d4, sizeof(float)) != 0) { ++q4k_default_diffs; }
++        }
++    }
++    CHECK(q4k_default_diffs > 0);
++
++    // 2. Falsify IQ order counterexample (feeds DEFAULT IQ order against RDNA4 VDR2 ref -> must fail).
++    if (falsify_iq) {
++        const int nb = 10;
++        const int ncols = nb * 256;
++        std::vector<uint8_t> iq3_row((size_t) nb * sizeof(moe_cpu_block_iq3_s));
++        std::vector<uint8_t> q8_row((size_t) nb * 8u * sizeof(moe_cpu_block_q8_1));
++        bool found_mismatch = false;
++        for (int trial = 0; trial < 32 && !found_mismatch; ++trial) {
++            for (int b = 0; b < nb; ++b) {
++                uint8_t * p3 = iq3_row.data() + (size_t) b * sizeof(moe_cpu_block_iq3_s);
++                for (size_t k = 2; k < sizeof(moe_cpu_block_iq3_s); ++k) { p3[k] = (uint8_t) next_u32(); }
++                fill_f16(p3 + 0);
++                for (int s = 0; s < 8; ++s) {
++                    uint8_t * py = q8_row.data() + ((size_t) b * 8u + (size_t) s) * sizeof(moe_cpu_block_q8_1);
++                    fill_f16(py + 0);
++                    py[2] = 0; py[3] = 0;
++                    for (int k = 0; k < 32; ++k) { py[4 + k] = (uint8_t) (int8_t) (next_u32() & 0xFFu); }
++                }
++            }
++            const float d3 = moe_cpu_vec_dot_dispatch(
++                    MOE_CPU_QTYPE_IQ3_S, iq3_row.data(), q8_row.data(), ncols, has_avx2,
++                    MOE_CPU_Q4K_ORDER_DEFAULT, MOE_CPU_IQ_ORDER_DEFAULT);
++            const float ref3 = ref_gpu_iq3_s_rdna4_vdr2_explicit(iq3_row.data(), q8_row.data(), nb, 0);
++            if (std::memcmp(&d3, &ref3, sizeof(float)) != 0) {
++                found_mismatch = true;
++                CHECK(false);
++            }
++        }
++        CHECK(!found_mismatch);
++    }
++
++    // 3. Host-side fail-closed GPU-GLU route validation (matches execute_doorbell_request).
++    CHECK(moe_cpu_pool_validate_host_glu_route(
++            true, MOE_CPU_QTYPE_Q4_K, MOE_CPU_Q4K_ORDER_RDNA4_VDR4, MOE_CPU_IQ_ORDER_DEFAULT,
++            MOE_CPU_GLU_SWIGLU, true, 640u));
++    CHECK(moe_cpu_pool_validate_host_glu_route(
++            true, MOE_CPU_QTYPE_IQ3_S, MOE_CPU_Q4K_ORDER_DEFAULT, MOE_CPU_IQ_ORDER_RDNA4_VDR2,
++            MOE_CPU_GLU_SWIGLU, true, 4992u));
++    CHECK(!moe_cpu_pool_validate_host_glu_route(
++            true, MOE_CPU_QTYPE_IQ3_S, MOE_CPU_Q4K_ORDER_DEFAULT, MOE_CPU_IQ_ORDER_RDNA4_VDR2,
++            MOE_CPU_GLU_SWIGLU, false, 640u));
++    CHECK(!moe_cpu_pool_validate_host_glu_route(
++            true, MOE_CPU_QTYPE_Q4_K, MOE_CPU_Q4K_ORDER_RDNA4_VDR4, MOE_CPU_IQ_ORDER_DEFAULT,
++            MOE_CPU_GLU_SWIGLU, true, 5120u));
++    CHECK(!moe_cpu_pool_validate_host_glu_route(
++            false, MOE_CPU_QTYPE_Q4_K, MOE_CPU_Q4K_ORDER_RDNA4_VDR4, MOE_CPU_IQ_ORDER_DEFAULT,
++            MOE_CPU_GLU_SWIGLU, true, 640u));
++    CHECK(moe_cpu_pool_validate_host_glu_route(
++            true, MOE_CPU_QTYPE_IQ3_S, MOE_CPU_Q4K_ORDER_DEFAULT, MOE_CPU_IQ_ORDER_DEFAULT,
++            MOE_CPU_GLU_SWIGLU, false, 5120u));
++    if (falsify_glu_fallback) {
++        // Negative counterexample: non-waved path returns 1 (silent CPU-GLU fallback) at nrows_x=5120.
++        CHECK(moe_cpu_pool_max_jobs_for_shape(2560, 5120, 1, true, false, false, true) == 0);
++    }
++
++    // 4. Per-device cooperative route isolation (17g + 17g5 exact gcnArchName guard).
++    const moe_cpu_qtype all_qts[] = {
++        MOE_CPU_QTYPE_Q4_K, MOE_CPU_QTYPE_IQ3_S, MOE_CPU_QTYPE_IQ2_S,
++        MOE_CPU_QTYPE_Q6_K, MOE_CPU_QTYPE_Q8_0,
++    };
++    auto is_generic = [](const moe_cpu_task_route & r) {
++        return r.coop_route == MOE_CPU_COOP_ROUTE_GENERIC_CPU &&
++               r.q4k_order  == MOE_CPU_Q4K_ORDER_DEFAULT &&
++               r.iq_order   == MOE_CPU_IQ_ORDER_DEFAULT;
++    };
++    auto is_rdna4_q4k = [](const moe_cpu_task_route & r) {
++        return r.coop_route == MOE_CPU_COOP_ROUTE_RDNA4_V1 &&
++               r.q4k_order  == MOE_CPU_Q4K_ORDER_RDNA4_VDR4 &&
++               r.iq_order   == MOE_CPU_IQ_ORDER_DEFAULT;
++    };
++    auto is_rdna4_iq = [](const moe_cpu_task_route & r) {
++        return r.coop_route == MOE_CPU_COOP_ROUTE_RDNA4_V1 &&
++               r.q4k_order  == MOE_CPU_Q4K_ORDER_DEFAULT &&
++               r.iq_order   == MOE_CPU_IQ_ORDER_RDNA4_VDR2;
++    };
++
++    for (const char * arch_name : { "gfx1201", "gfx1201:xnack-", "gfx1200", "gfx1200:sramecc-:xnack-" }) {
++        const auto exact = moe_cpu_parse_amd_exact_arch(arch_name);
++        const int cc = (exact == MOE_CPU_AMD_EXACT_ARCH_GFX1201) ? MOE_CPU_AMD_CC_GFX1201 : MOE_CPU_AMD_CC_GFX1200;
++        const auto caps = make_route_caps_test(true, cc, 32, false, false, false, exact);
++        CHECK(is_rdna4_q4k(moe_cpu_pool_select_task_route(caps, MOE_CPU_QTYPE_Q4_K)));
++        CHECK(is_rdna4_iq(moe_cpu_pool_select_task_route(caps, MOE_CPU_QTYPE_IQ3_S)));
++        CHECK(is_rdna4_iq(moe_cpu_pool_select_task_route(caps, MOE_CPU_QTYPE_IQ2_S)));
++        CHECK(is_generic(moe_cpu_pool_select_task_route(caps, MOE_CPU_QTYPE_Q6_K)));
++        CHECK(is_generic(moe_cpu_pool_select_task_route(caps, MOE_CPU_QTYPE_Q8_0)));
++    }
++
++    // Non-RDNA4 / RDNA3 / future / generic / missing / mismatch / CPU-only / wave64 / flag-mismatch stay GENERIC_CPU.
++    const moe_cpu_device_route_caps isolated_caps[] = {
++        make_route_caps_test(false, MOE_CPU_AMD_CC_GFX1201, 32, false, false, false, MOE_CPU_AMD_EXACT_ARCH_GFX1201),
++        make_route_caps_test(true,  MOE_CPU_AMD_CC_OFFSET + 0x1100, 32), // gfx1100
++        make_route_caps_test(true,  MOE_CPU_AMD_CC_OFFSET + 0x1151, 32), // gfx1151
++        make_route_caps_test(true,  MOE_CPU_AMD_CC_OFFSET + 0x1202, 32, false, false, false, MOE_CPU_AMD_EXACT_ARCH_GFX1201),
++        make_route_caps_test(true,  MOE_CPU_AMD_CC_OFFSET + 0x1300, 32), // unknown future
++        make_route_caps_test(true,  MOE_CPU_AMD_CC_GFX1200, 32, false, false, false, moe_cpu_parse_amd_exact_arch("gfx12-generic")),
++        make_route_caps_test(true,  MOE_CPU_AMD_CC_GFX1200, 32, false, false, false, MOE_CPU_AMD_EXACT_ARCH_UNKNOWN),
++        make_route_caps_test(true,  MOE_CPU_AMD_CC_GFX1201, 32, false, false, false, MOE_CPU_AMD_EXACT_ARCH_UNKNOWN),
++        make_route_caps_test(true,  MOE_CPU_AMD_CC_GFX1200, 32, false, false, false, MOE_CPU_AMD_EXACT_ARCH_GFX1201),
++        make_route_caps_test(true,  MOE_CPU_AMD_CC_GFX1201, 64, false, false, false, MOE_CPU_AMD_EXACT_ARCH_GFX1201),
++        make_route_caps_test(true,  MOE_CPU_AMD_CC_GFX1201, 32, false, true,  false, MOE_CPU_AMD_EXACT_ARCH_GFX1201),
++    };
++    for (const auto & c : isolated_caps) {
++        for (moe_cpu_qtype qt : all_qts) {
++            CHECK(is_generic(moe_cpu_pool_select_task_route(c, qt)));
++        }
++    }
++    // Q4K_MOE_VDR4 drops Q4_K only; IQ3_S/IQ2_S remain RDNA4_V1.
++    const auto caps_vdr4 = make_route_caps_test(true, MOE_CPU_AMD_CC_GFX1201, 32, true, false, false, MOE_CPU_AMD_EXACT_ARCH_GFX1201);
++    CHECK(is_generic(moe_cpu_pool_select_task_route(caps_vdr4, MOE_CPU_QTYPE_Q4_K)));
++    CHECK(is_rdna4_iq(moe_cpu_pool_select_task_route(caps_vdr4, MOE_CPU_QTYPE_IQ3_S)));
++    // UPSTREAM + NO_DPP_XOR restores butterfly -> RDNA4_V1.
++    const auto caps_nodpp = make_route_caps_test(true, MOE_CPU_AMD_CC_GFX1201, 32, false, true, true, MOE_CPU_AMD_EXACT_ARCH_GFX1201);
++    CHECK(is_rdna4_q4k(moe_cpu_pool_select_task_route(caps_nodpp, MOE_CPU_QTYPE_Q4_K)));
++    // Bench cache key isolation between GENERIC_CPU and RDNA4_V1 on same qtype/threads/ncols.
++    const moe_cpu_bench_cache_key k_gen{ MOE_CPU_COOP_ROUTE_GENERIC_CPU, MOE_CPU_QTYPE_Q4_K, MOE_CPU_Q4K_ORDER_DEFAULT,    MOE_CPU_IQ_ORDER_DEFAULT, 8, 2048, true };
++    const moe_cpu_bench_cache_key k_r4 { MOE_CPU_COOP_ROUTE_RDNA4_V1,    MOE_CPU_QTYPE_Q4_K, MOE_CPU_Q4K_ORDER_RDNA4_VDR4, MOE_CPU_IQ_ORDER_DEFAULT, 8, 2048, true };
++    CHECK(!moe_cpu_bench_cache_key_eq(k_gen, k_r4));
++    CHECK(moe_cpu_bench_cache_key_eq(k_r4, k_r4));
++
++    if (falsify_route) {
++        // Negative counterexample: simulating old unbounded `cc >= gfx1200` accepting gfx12-generic must fail.
++        const auto generic_caps = make_route_caps_test(
++                true, MOE_CPU_AMD_CC_GFX1200, 32, false, false, false,
++                moe_cpu_parse_amd_exact_arch("gfx12-generic"));
++        const bool legacy_would_accept = (generic_caps.cc >= MOE_CPU_AMD_CC_GFX1200);
++        const bool actual_accepts      = !is_generic(moe_cpu_pool_select_task_route(generic_caps, MOE_CPU_QTYPE_Q4_K));
++        CHECK(actual_accepts == legacy_would_accept);
++    }
++}
++
+ int main(int argc, char ** argv) {
+-    bool falsify = false;
+-    bool bench   = false;
++    bool falsify              = false;
++    bool falsify_q4k          = false;
++    bool falsify_iq           = false;
++    bool falsify_route        = false;
++    bool falsify_glu_fallback = false;
++    bool falsify_generic_cap  = false;
++    bool bench                = false;
+     for (int i = 1; i < argc; ++i) {
+         if (std::strcmp(argv[i], "--falsify") == 0) {
+             falsify = true;
++        } else if (std::strcmp(argv[i], "--falsify-q4k-order") == 0) {
++            falsify_q4k = true;
++        } else if (std::strcmp(argv[i], "--falsify-iq-order") == 0) {
++            falsify_iq = true;
++        } else if (std::strcmp(argv[i], "--falsify-route") == 0) {
++            falsify_route = true;
++        } else if (std::strcmp(argv[i], "--falsify-glu-fallback") == 0) {
++            falsify_glu_fallback = true;
++        } else if (std::strcmp(argv[i], "--falsify-generic-cap") == 0) {
++            falsify_generic_cap = true;
+         } else if (std::strcmp(argv[i], "--bench") == 0) {
+             bench = true;
+         }
+@@ -3834,6 +4575,15 @@ int main(int argc, char ** argv) {
+     test_graph_capture_invalidation_triggers();
+     test_fault_injection_env_parsing();
+     test_fallback_flag_and_decode_state_machine();
++    test_iq_rdna4_numeric_and_gpu_glu_wave();
++    test_q4k_rdna4_numeric_and_route_isolation(falsify_q4k, falsify_iq, falsify_route, falsify_glu_fallback);
++    if (falsify_generic_cap) {
++        // Negative counterexample: leaking the 9984-float RDNA4_V1 cap into GENERIC_CPU
++        // expands (2560, 4608, 1) from (1, 0) to (2, 1) and must fail the legacy-cap check.
++        const int leaked_single = moe_cpu_pool_max_jobs_for_shape(2560, 4608, 1, false, false, false, true);
++        const int leaked_pair   = moe_cpu_pool_max_jobs_for_shape(2560, 4608, 1, false, true,  false, true);
++        CHECK(leaked_single == 1 && leaked_pair == 0);
++    }
+     std::printf("ALL MOE CPU POOL TESTS PASSED\n");
+     if (bench) {
+         run_in_ram_benchmark();
