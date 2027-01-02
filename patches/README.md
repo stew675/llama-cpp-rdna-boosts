@@ -53,6 +53,44 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 270102.015 amendment (r743, contributor PR #724, register @zhq445078388): Windows PLE `PrefetchVirtualMemory` page deduplication, coalesced ranges, epoch-checked bitmap commit and page-unit census (`0012` + `0016` + `0018`)
+
+**What it carries.**  `src/llama-ple-prefetch-plan.h` *(new, 0012)* is a platform-independent C++17 planner for
+host-resident PLE table page dedup and contiguous range coalescing: 64-bit overflow-safe page span math, per-table
+`llama_ple_bitmap_state` (`std::mutex` + `epoch`), two-phase `llama_ple_plan_prefetch()` (read-only bitmap lookup,
+intra-batch dedup, range merge, epoch snapshot) -> OS prefetch -> `llama_ple_commit_prefetch_plan()` (marks only
+when the OS accepted the request and the epoch still matches; a concurrent `force_reset` aborts the commit instead
+of poisoning the bitmap), and unified page-unit census counters.  `src/llama-host-prefetch.h` *(new, 0012)* is the
+narrow header for the delivery-only prefetch helpers (`llama_os_page_size`, `llama_os_memory_pressure`,
+`llama_prefetch_result`, `llama_prefetch_checked_ex`, `llama_prefetch_checked`); `src/llama-mmap.h` (a hub header,
+27 objects) stays byte-identical to r742 (hub churn 0), and `src/llama-mmap.cpp` *(0012)* implements the helpers
+with a page-aligned/overflow-safe merge rewrite and the Windows `PrefetchVirtualMemory` call.  `src/models/qwen4exp.cpp`
+*(0016 by last-touch)* routes the host PLE gather on `_WIN32` through the planner for prompt-sized batches
+(>= 4096 rows): `LLAMA_PLE_ADVISE_ONCE=0` restores the legacy row prefetch path (still reported in page units),
+while the default deduplicates pages across batches, coalesces fresh pages into one `PrefetchVirtualMemory` call,
+resets the bitmap when `GlobalMemoryStatusEx` reports pressure (`dwMemoryLoad >= 92 %`, available physical RAM below
+`min(4 GiB, 10 % of total)`, or query failure) and updates `ple_advise_calls`/`ple_advise_skipped`/`ple_advise_resets`
+plus the `LLAMA_PLE_DEBUG` `ple prefetch (win):` line.  `tests/test-ple-prefetch-plan.cpp` + its `tests/CMakeLists.txt`
+entry *(0018)* is the Release-active 464-check suite (`T1`-`T13`, 8 `--falsify-ple-*` negative controls RC=1), added
+to the required offline ctest list.  Linux/macOS `madvise()` behavior and the existing Linux arm are unchanged.
+
+**Why / scope.**  Windows previously called `PrefetchVirtualMemory` over every gathered row on every prompt batch;
+the PLE table's pages were re-advised on each 2048-token ubatch.  The page bitmap + coalescing skips duplicates
+cross-batch and intra-batch while preserving the gathered bytes (a residency hint cannot move an answer); on the
+contributor's Windows 11 / dual-R9700 (`gfx1201`) 24K-prompt ABBA it skipped 55.0 % of page advisories
+(`574,474 -> 258,552` calls, `315,922` skipped, `0` resets), with identical text across 8/8 runs.  Their rep1
+`+4.99 %` arms were confounded by a pre-existing `ROCm_Host` reallocation they reported in both `OFF`/`ON`; the
+rep0 `+1.44 %` is the cleaner figure.  The contributor's Windows/MSVC build and silicon arms remain theirs; this
+repo validates the shared planner/test and Linux neutrality here plus gfx1100 (fingon).
+
+**Polish on integration.**  Replaced the submission's `src/llama-mmap.h` additions with the narrow
+`src/llama-host-prefetch.h` so the hub header is untouched (churn 0); `qwen4exp.cpp` folds into `0016` by last-touch
+(the submission named `0012`, but block `0016` is the last block that edits the file), keeping the feature layer in
+`0012`; `force_reset` clears the whole supplied bitmap (all `bitmap_n_words`) rather than only the current table's
+word count; explicit `<limits>` include in `qwen4exp.cpp`; docs updated (`DIAGNOSTIC.md` §4) and the new test added
+to `scripts/check-offline-tests.sh` (fourteen delivery tests).  No new env var/CLI option/`#define`/hub
+header/`TODO`/numeric row; no block added/renumbered/retired, `0300` unchanged.
+
 ### 270102.013 amendment (r742, contributor PR #723, register @briansp2020): NemoChonk separate MTP draft head requantized in memory (`LLAMA_NC_DRAFT_HEAD`, opt-in default OFF) (`0012` + `0019`)
 
 **What it carries.**  New narrow header `src/llama-loader-convert.h` (explicit `0012` owner):
@@ -7769,6 +7807,8 @@ GDN launch produces (`ggml_cuda_gdn_ng_arm` / `_skip`) and accepts the merged qk
 
 ### `0012` — F5 · the model/loader/graph/context seams
 
+* **r743 (PR #724, @zhq445078388):** the Windows PLE host-prefetch page-dedup/range-coalescing planner, narrow `src/llama-host-prefetch.h` helper header and `src/llama-mmap.cpp` prefetch helpers (`src/llama-ple-prefetch-plan.h` owned here; `qwen4exp.cpp` is in `0016`); see the 270102.015 amendment above.
+
 * **r742 (PR #723, @briansp2020):** the opt-in `LLAMA_NC_DRAFT_HEAD` in-memory requantization of a separate NemoChonk MTP draft file's output head (`src/llama-loader-convert.h`, loader seam, `nemochonk.cpp` in `0012`; the `llama-model.cpp` host-mapping guard in `0019`); see the 270102.013 amendment above.
 
 * **r730 (PR #715, @briansp2020):** the opt-in Q4_K 16-row strips layout (`GGML_CUDA_Q4K_STRIPS=1`, default OFF); see the 270101.019 amendment above.
@@ -8530,6 +8570,8 @@ arithmetic and the kill switch's ordering, issue #435), @dolmario (the Windows/W
 
 ### `0016` — F6 · the server
 
+* **r743 (PR #724, @zhq445078388):** `src/models/qwen4exp.cpp` (last-touch) routes the Windows host PLE gather through the prefetch planner (last block that edits the file; the planner and headers are in `0012`); see the 270102.015 amendment above.
+
 * **r730 (PR #715, @briansp2020):** the opt-in Q4_K 16-row strips layout (`GGML_CUDA_Q4K_STRIPS=1`, default OFF); see the 270101.019 amendment above.
 
 **r728 amendment (contributor PR #712, register @zhq445078388).**  `ggml/src/ggml-cuda/moe-expert-cache.cu` `cpu_pool_table_max_jobs_locked()` passes the per-device cooperative route flag (`moe_cpu_pool_device_coop_route`) into `moe_cpu_pool_max_jobs_for_shape`, so only `RDNA4_V1` tables get the 9984-float cap; every non-RDNA4 route keeps the legacy 8192-float limits.  Still opt-in, default OFF.  Details/evidence: 270101.015 amendment above, gate 87.
@@ -8856,6 +8898,8 @@ now says that a request whose recent text is 1/8 or more outside the subset draf
 that `LLAMA_MTP_VOCAB_FALLBACK=0` stands it down; the three generated docs are regenerated in this block.
 
 ### `0018` — F7 · the load-time model scan
+
+* **r743 (PR #724, @zhq445078388):** `tests/test-ple-prefetch-plan.cpp` (+ its `tests/CMakeLists.txt` entry, 464 checks + 8 `--falsify-ple-*` controls) joins the required offline ctest list; see the 270102.015 amendment above.
 
 * **r730 (PR #715, @briansp2020):** the opt-in Q4_K 16-row strips layout (`GGML_CUDA_Q4K_STRIPS=1`, default OFF); see the 270101.019 amendment above.
 *+1767 / −24 · 28 files · new in r469 (contributor PR #419, @overdoingism; author), amended r472 (issue #468),

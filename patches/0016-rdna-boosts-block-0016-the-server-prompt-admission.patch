@@ -1,4 +1,4 @@
-From c7f2185d24aea0fc9166687c137102ccf561cde0 Mon Sep 17 00:00:00 2001
+From fe607904f1c1e36743b5701ad6f602065000be9a Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:55 -0600
 Subject: [PATCH 16/20] rdna-boosts: block 0016: the server: prompt admission,
@@ -337,7 +337,7 @@ allocation; `hipHostUnregister` waited on the in-flight GPU work through the sch
  src/llama-memory-hybrid-iswa.h                |    3 +
  src/llama-memory-recurrent.cpp                |    2 +
  src/llama-memory.h                            |    2 +
- src/models/qwen4exp.cpp                       |  367 +-
+ src/models/qwen4exp.cpp                       |  489 +-
  tests/test-backend-meta-plan.cpp              |  772 ++
  tests/test-backend-ops/attention.cpp          |  196 +-
  tests/test-recurrent-state-depth.cpp          |  330 +
@@ -352,7 +352,7 @@ allocation; `hipHostUnregister` waited on the in-flight GPU work through the sch
  tools/server/server-slot-sched.h              |   61 +
  tools/server/server-task.h                    |    9 +-
  .../tests/unit/test_kv_keep_only_active.py    |  131 +-
- 68 files changed, 21774 insertions(+), 2083 deletions(-)
+ 68 files changed, 21894 insertions(+), 2085 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/allreduce-module.h
  create mode 100644 ggml/src/ggml-cuda/allreduce-q8.cuh
  create mode 100644 ggml/src/ggml-cuda/dflash-conv.cu
@@ -29103,10 +29103,18 @@ index ffbe30fd4..96e588b83 100644
      // densely, so pooling it would only make its reads leave VRAM.
      bool kv_pool;
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 1577e5da2..983a9eab2 100644
+index 1577e5da2..5855a1bb6 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
-@@ -8,6 +8,7 @@
+@@ -2,17 +2,22 @@
+ #include "llama-batch.h"
+ #include "llama-ext.h"
+ #include "llama-impl.h"
++#include "llama-host-prefetch.h"
++#include "llama-ple-prefetch-plan.h"
+ #include "llama-memory-hybrid-idx.h"
+ #include "llama-memory-recurrent.h"
+ #include "ggml-meta.h"
  #include "ggml-ext.h"
  #include "ggml-hc.h"
  #include "ggml-qsa.h"
@@ -29114,7 +29122,14 @@ index 1577e5da2..983a9eab2 100644
  
  #include <algorithm>
  #include <atomic>
-@@ -29,6 +30,62 @@
++#include <chrono>
+ #include <cstring>
+ #include <functional>
++#include <limits>
+ #include <set>
+ #include <mutex>
+ #include <string>
+@@ -29,6 +34,63 @@
  #include <unistd.h>
  #endif
  
@@ -29122,6 +29137,7 @@ index 1577e5da2..983a9eab2 100644
 +// per-ubatch `ggml_backend_tensor_set(emb, ...)` upload).  Vector-like interface for the call sites.
 +struct qwen4exp_host_scratch : llama_model_qwen4exp_host_scratch {
 +    std::mutex mtx;   // one model may back more than one context
++    llama_ple_bitmap_state ple_pf_state; // per-table epoch + mutex for Windows PLE advise-once
 +    ggml_host_alloc_t alloc = nullptr;
 +    float * ptr = nullptr;
 +    size_t size_count = 0;
@@ -29177,7 +29193,7 @@ index 1577e5da2..983a9eab2 100644
  // qsa3 (the packed-block WMMA QSA prefill path) is gated at COMPILE TIME, not by an environment
  // variable, on purpose.  The rocprofiler-register shipped with ROCm 7.14 calls setenv() during
  // early init (publishing GLOG_* vars), which can reallocate the process environment under a
-@@ -442,19 +499,39 @@ static bool qsa_derived_vis_supported(const llama_model & model, const llama_hpa
+@@ -442,19 +504,39 @@ static bool qsa_derived_vis_supported(const llama_model & model, const llama_hpa
      return ok;
  }
  
@@ -29222,7 +29238,7 @@ index 1577e5da2..983a9eab2 100644
  
      const ggml_init_params params = {
          /*.mem_size   =*/ 16*ggml_tensor_overhead(),
-@@ -472,11 +549,8 @@ static bool qsa3_op_supported(const llama_model & model, const llama_hparams & h
+@@ -472,11 +554,8 @@ static bool qsa3_op_supported(const llama_model & model, const llama_hparams & h
      const int64_t D    = hparams.n_embd_head_k(il);
      const int64_t gqa  = hparams.n_head_kv(il) != 0 ? (int64_t) hparams.n_head(il) / hparams.n_head_kv(il) : 0;
      const int64_t n_kv = 4;
@@ -29236,7 +29252,7 @@ index 1577e5da2..983a9eab2 100644
      ggml_tensor * q   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D,       128, gqa, 1);
      ggml_tensor * k   = ggml_new_tensor_4d(ctx, type_k,        D,       n_kv, 1,  1);
      ggml_tensor * v   = ggml_new_tensor_4d(ctx, type_v,        D,       n_kv, 1,  1);
-@@ -1089,6 +1163,60 @@ static ggml_tensor * hc_stream_mean(ggml_context * ctx, ggml_tensor * x) {
+@@ -1089,6 +1168,60 @@ static ggml_tensor * hc_stream_mean(ggml_context * ctx, ggml_tensor * x) {
      return ggml_scale(ctx, acc, 1.0f / (float) hc);
  }
  
@@ -29297,7 +29313,7 @@ index 1577e5da2..983a9eab2 100644
  // Hyper-connections keep hc parallel residual streams [n_embd, hc, T] in place of layer norms.
  // Returns the mixed [n_embd, T] stream; `inject` gets the [hc, T] scatter weights.
  ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
-@@ -1157,10 +1285,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
+@@ -1157,10 +1290,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
                          (w_inject_f == nullptr || w_inject_f->type == GGML_TYPE_Q8_0) &&
                          w_up->buffer != nullptr && !ggml_backend_buffer_is_host(w_up->buffer) &&
                          w_down_buf->buffer != nullptr && !ggml_backend_buffer_is_host(w_down_buf->buffer);
@@ -29324,7 +29340,7 @@ index 1577e5da2..983a9eab2 100644
      // nt == 0 appears in the reservation-only graphs (the old nt == 1 gate excluded them).
      // The band covers decode AND short prefill chunks: a <= HC_FUSED_MAX_TOKENS-token batch
      // cannot be told apart from a verify batch, and both must use the decode arithmetic.
-@@ -1181,11 +1321,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
+@@ -1181,11 +1326,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
          }
          ggml_tensor * mixed;
          if (planar) {
@@ -29338,7 +29354,7 @@ index 1577e5da2..983a9eab2 100644
              // the head view is strided (its row also holds the inject tail), and the
              // batched consumers (build_moe_ffn) reshape their input, so the verify
              // band needs a contiguous copy; nt == 1 does not take that path, so the
-@@ -1200,9 +1340,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
+@@ -1200,9 +1345,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
          cb(mixed, "hc_mixed", il);
          if (inject && w_inject_f) {
              *inject = planar
@@ -29350,7 +29366,7 @@ index 1577e5da2..983a9eab2 100644
              cb(*inject, "hc_inject", il);
          } else if (inject) {
              *inject = nullptr;
-@@ -1309,7 +1449,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
+@@ -1309,7 +1454,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
      // nt == 0: reservation-only graph (see build_hc_mix)
      // a BF16-mixer model (its mixers run the fused op up to HC_BF16_MAX_TOKENS) fuses the combine over the same band
      const bool bf16_hc = model.hc_head_down != nullptr && model.hc_head_down->type == GGML_TYPE_BF16;
@@ -29362,7 +29378,7 @@ index 1577e5da2..983a9eab2 100644
          ggml_tensor * cur = ggml_hc_combine(ctx0, residual, block_out, inject, hc);
          cb(cur, "hc_combine", il);
          return cur;
-@@ -2331,11 +2474,12 @@ static bool qsa_vis_columns_ok(const llama_ubatch & ubatch) {
+@@ -2331,11 +2479,12 @@ static bool qsa_vis_columns_ok(const llama_ubatch & ubatch) {
      return true;
  }
  
@@ -29380,7 +29396,7 @@ index 1577e5da2..983a9eab2 100644
  static int64_t qwen4exp_query_strip(int64_t n_tokens, int64_t n_stream) {
      static const int64_t env_strip = []() -> int64_t {
          const char * env = getenv("LLAMA_QSA_SCORE_STRIP");
-@@ -2343,10 +2487,17 @@ static int64_t qwen4exp_query_strip(int64_t n_tokens, int64_t n_stream) {
+@@ -2343,10 +2492,17 @@ static int64_t qwen4exp_query_strip(int64_t n_tokens, int64_t n_stream) {
          // smaller strips multiply the per-strip matmul/top-k launches, larger ones trim less
          return env == nullptr ? 1024 : atoll(env);
      }();
@@ -29399,7 +29415,7 @@ index 1577e5da2..983a9eab2 100644
  }
  
  // The bound is only meaningful where the score columns are complete-block ordinals and the tail is
-@@ -2366,8 +2517,8 @@ static std::vector<int64_t> qwen4exp_score_key_limits(const llama_memory_hybrid_
+@@ -2366,8 +2522,8 @@ static std::vector<int64_t> qwen4exp_score_key_limits(const llama_memory_hybrid_
          return bounds == nullptr || atoi(bounds) != 0;
      }();
      // the fused top-k skips trimmed blocks by cell index, which needs the derived-visibility
@@ -29410,7 +29426,7 @@ index 1577e5da2..983a9eab2 100644
          return {};
      }
      return mctx->qsa_score_key_limits(ubatch, n_blocks, strip, ratio, budget);
-@@ -2711,13 +2862,18 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
+@@ -2711,13 +2867,18 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
      // [issue #60] Auto's fused-vs-chain score-size threshold, in MiB.  The unfused chain's score
      // buffer is `score_blocks * n_idx_h * n_query * n_stream * 4`, and below the chunked branch
      // (also 128 MiB) it materialises the mul_mat result and its separate relu, so its reserve
@@ -29434,7 +29450,7 @@ index 1577e5da2..983a9eab2 100644
          return mb <= 0 ? 0 : (int64_t) mb * 1024 * 1024;
      }();
  
-@@ -3046,6 +3202,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
+@@ -3046,6 +3207,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
          // so W = 1..8 stays byte-identical.
          const bool    score_mem = qwen4exp_score_mem_enabled();
          const int64_t strip     = inp->score_strip > 0 ? inp->score_strip : n_tps;
@@ -29447,7 +29463,7 @@ index 1577e5da2..983a9eab2 100644
  
          // sum the indexer heads: ne[1] holds them side by side and there are only a few
          auto head_sum = [&](ggml_tensor * sc, int64_t nb, int64_t n_query) {
-@@ -3087,7 +3249,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
+@@ -3087,7 +3254,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
                      ? (!rdna3_0 || score_bytes > idx_score_wmma_threshold_bytes)
                      : (idx_score_wmma != 0);
              const bool use_wmma = wmma_wanted && n_tps >= 128 && idx_dim == 128 && n_idx_h == 4 &&
@@ -29456,7 +29472,7 @@ index 1577e5da2..983a9eab2 100644
  
              // ones-weights / zero-mask, shared across layers on the SAME device by name (the graph
              // context outlives a layer build); keying by dev_layer(il) avoids sharing a ROCm0 buffer
-@@ -3147,9 +3309,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
+@@ -3147,9 +3314,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
                              pooled_s->nb[1], pooled_s->nb[2], b0*pooled_s->nb[1]);
  
                      ggml_tensor * sc = ggml_mul_mat(ctx0, pooled_c, q_s);
@@ -29471,7 +29487,7 @@ index 1577e5da2..983a9eab2 100644
                      sc = ggml_reshape_4d(ctx0, sc, cb, n_idx_h, n_query, n_stream);
  
                      ggml_tensor * summed = head_sum(sc, cb, n_query);
-@@ -3159,9 +3323,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
+@@ -3159,9 +3328,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
                  strip_score = acc;
              } else if (score_mem) {
                  strip_score = ggml_mul_mat(ctx0, pooled_s, q_s);
@@ -29485,7 +29501,7 @@ index 1577e5da2..983a9eab2 100644
                  strip_score = ggml_reshape_4d(ctx0, strip_score, score_blocks, n_idx_h, n_query, n_stream);
                  strip_score = head_sum(strip_score, score_blocks, n_query);
              } else {
-@@ -3220,47 +3385,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
+@@ -3220,47 +3390,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
  
  // qsa3 packed-block layouts (the F16 layouts the WMMA prefill kernel reads, ggml/src/ggml-cuda/
  // fattn-qsa3.cu).  The pack itself is done by the launcher in one fused pass per tensor
@@ -29538,7 +29554,7 @@ index 1577e5da2..983a9eab2 100644
  
  // Dense GQA self-attention restricted to the cells that top_k names.
  // The mask build below copies the MLA sparse path in llm_graph_context::build_attn.
-@@ -3374,6 +3503,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
+@@ -3374,6 +3508,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
      // A batch too wide for the pool takes the cell-indexed path instead (`kv_pool_serves`).
      ggml_tensor * top_k_kv = nullptr;
      if (qsa_sparse && mctx_cur->has_kv_pool()) {
@@ -29546,7 +29562,7 @@ index 1577e5da2..983a9eab2 100644
          if (n_tokens <= pool_band && mctx_cur->kv_pool_serves((uint32_t) n_tokens)) {
              top_k_kv = mctx_cur->build_kv_pool_resolve(ctx0, top_k, inp->get_k_idxs(), il);
              ggml_build_forward_expand(gf, top_k_kv);
-@@ -3422,13 +3552,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
+@@ -3422,13 +3557,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
          // will not read them (the runtime arch/env policy lives there; issue #59/#60).
          constexpr bool qsa3_pack = LLAMA_QSA3_ENABLE != 0;
          if (qsa3_pack && n_stream == 1 && q_p->ne[1] >= 128 && k_raw->ne[0] == 256 && k_raw->ne[2] % 4 == 0 &&
@@ -29566,7 +29582,7 @@ index 1577e5da2..983a9eab2 100644
          }
  
          ggml_flash_attn_qsa_set_prec(cur, GGML_PREC_F32);
-@@ -3510,19 +3640,24 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+@@ -3510,19 +3645,24 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
          // useful as a cross-check, and still reachable with LLAMA_QSA_DENSE_SHORTCUT=1.  Decode is
          // unaffected by this default either way: it stays dense via qsa_dense_decode_until below.
          //
@@ -29601,7 +29617,7 @@ index 1577e5da2..983a9eab2 100644
          }();
          // ARCH POLICY (re-measured 2026-09-22, fork `gap-closing-r13`, qwen4exp IQ4_NL f16 KV):
          // decode uses the plain dense attend while n_kv < the per-arch crossover depth and
-@@ -3573,6 +3708,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+@@ -3573,6 +3713,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
          // batch that can be a verify is n_rs_seq + 1 (the rollback bound = the longest
          // enabled draft + 1), so the effective band is at least that wide; it is 1 without
          // speculation, which leaves the plain QSA_DECODE_BAND in charge.
@@ -29609,7 +29625,7 @@ index 1577e5da2..983a9eab2 100644
          if (shortcut && n_kv <= width) {
              build_qsa_store_k(mctx_hyb, cur, il);
          } else if (qsa_dense_decode_until > 0 && n_tokens <= qsa_decode_band && n_kv < qsa_dense_decode_until &&
-@@ -4264,7 +4400,6 @@ public:
+@@ -4264,7 +4405,6 @@ public:
  
      // scratch, reused across set_input() calls
      std::vector<llama_token> prev;
@@ -29617,7 +29633,7 @@ index 1577e5da2..983a9eab2 100644
  };
  
  void llm_graph_input_ple::set_input(const llama_ubatch * ubatch) {
-@@ -4325,15 +4460,17 @@ void llm_graph_input_ple::set_input(const llama_ubatch * ubatch) {
+@@ -4325,15 +4465,17 @@ void llm_graph_input_ple::set_input(const llama_ubatch * ubatch) {
          // exactly the flat layout of emb ([ple_head_dim*n_heads, n_tokens]).
          // A recoverable read/scratch failure is reported as a graph-setup error
          // rather than aborting the process.
@@ -29638,7 +29654,131 @@ index 1577e5da2..983a9eab2 100644
  
          if (debug) {
              fprintf(stderr, "ple managed: %" PRId64 " tokens, cache hits=%" PRIu64 " misses=%" PRIu64 " bytes=%" PRIu64 "\n",
-@@ -4432,10 +4569,17 @@ void llm_graph_input_ple::set_input(const llama_ubatch * ubatch) {
+@@ -4421,8 +4563,121 @@ void llm_graph_input_ple::set_input(const llama_ubatch * ubatch) {
+             }
+         }
+ #elif defined(_WIN32)
+-        // same batch on Windows: one PrefetchVirtualMemory call over the merged rows
+-        llama_prefetch_rows(tab, idx.data(), idx.size());
++        // Same advise-once page dedup + coalesced PrefetchVirtualMemory batch as Linux,
++        // using two-phase plan (read-only) -> OS prefetch -> epoch-checked commit so
++        // transient OS failures never poison the bitmap and resets are strictly atomic.
++        // LLAMA_PLE_ADVISE_ONCE=0 restores the uncached legacy row-prefetch path everywhere
++        // while keeping the same distinct-page census unit for A/B comparison.
++        static const bool win_advise_once = [] { const char * e = getenv("LLAMA_PLE_ADVISE_ONCE"); return e == nullptr || atoi(e) != 0; }();
++        static const bool win_ple_debug   = [] { const char * e = getenv("LLAMA_PLE_DEBUG"); return e != nullptr && atoi(e) != 0; }();
++        const auto t_pf_start = win_ple_debug ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
++        if (!win_advise_once) {
++            llama_prefetch_result pf_res{};
++            if (tab->buffer != nullptr && ggml_backend_buffer_is_host(tab->buffer) && !idx.empty()) {
++                GGML_ASSERT(ggml_is_matrix(tab));
++                const auto * base = (const char *) tab->data;
++                llama_memory_ranges mr;
++                mr.reserve(idx.size());
++                for (const int32_t r : idx) {
++                    GGML_ASSERT(r >= 0 && r < tab->ne[1]);
++                    mr.push_back({ base + (size_t) r * tab->nb[1], row_size });
++                }
++                pf_res = llama_prefetch_checked_ex(std::move(mr));
++                if (pf_res.ok) {
++                    pmodel.ple_advise_calls.fetch_add(pf_res.submitted_pages, std::memory_order_relaxed);
++                }
++            }
++            if (win_ple_debug) {
++                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pf_start).count();
++                LLAMA_LOG_INFO("%s: ple prefetch (win): mode=legacy rows=%zu os_calls=%" PRIu64
++                        " submitted_pages=%" PRIu64 " bitmap_skipped_pages=0 ok=%d %.3f ms\n",
++                        __func__, idx.size(), pf_res.os_calls, pf_res.submitted_pages, (int) pf_res.ok, ms);
++            }
++        } else if (tab->buffer != nullptr && ggml_backend_buffer_is_host(tab->buffer) && !idx.empty()) {
++            static const size_t page = llama_os_page_size();
++            llama_ple_prefetch_config cfg{};
++            cfg.base_addr     = static_cast<uint64_t>((uintptr_t) tab->data);
++            cfg.table_bytes   = static_cast<uint64_t>(ggml_nbytes(tab));
++            cfg.n_table_rows  = static_cast<uint64_t>(tab->ne[1]);
++            cfg.row_bytes     = static_cast<uint64_t>(row_size);
++            cfg.row_stride    = static_cast<uint64_t>(tab->nb[1]);
++            cfg.page_size     = static_cast<uint64_t>(page);
++            cfg.min_rows_once = 4096;
++            cfg.advise_once   = true;
++
++            uint64_t aligned_base = 0;
++            uint64_t n_pages      = 0;
++            const bool span_ok = llama_ple_compute_page_span(cfg, aligned_base, n_pages);
++            llama_ple_bitmap_state * pf_state = nullptr;
++            std::atomic<uint64_t> * advised = nullptr;
++            size_t advised_words = 0;
++            if (span_ok && idx.size() >= cfg.min_rows_once) {
++                std::call_once(pmodel.ple_advised_once, [&] {
++                    const size_t need = llama_ple_bitmap_words_for_pages(n_pages);
++                    if (need > 0) {
++                        pmodel.ple_advised.reset(new (std::nothrow) std::atomic<uint64_t>[need]());
++                        pmodel.ple_advised_words = pmodel.ple_advised ? need : 0;
++                    }
++                });
++                advised       = pmodel.ple_advised.get();
++                advised_words = pmodel.ple_advised_words;
++                if (advised != nullptr && advised_words > 0) {
++                    pf_state        = &qwen4exp_ple_scratch(pmodel).ple_pf_state;
++                    cfg.force_reset = llama_os_memory_pressure();
++                }
++            }
++
++            llama_ple_prefetch_plan plan;
++            llama_ple_prefetch_submit_result pf_submit{};
++            llama_ple_census_counters batch_census{};
++            bool committed = false;
++            if (span_ok) {
++                committed = llama_ple_execute_prefetch_plan(
++                        cfg, idx.data(), idx.size(), pf_state, advised, advised_words,
++                        [&](const std::vector<llama_ple_page_range> & ranges) -> llama_ple_prefetch_submit_result {
++                            llama_memory_ranges mr;
++                            mr.reserve(ranges.size());
++                            for (const auto & r : ranges) {
++                                if (r.length > 0 &&
++                                    r.offset <= std::numeric_limits<uint64_t>::max() - aligned_base &&
++                                    r.length <= std::numeric_limits<uint64_t>::max() - (aligned_base + r.offset) &&
++                                    r.length <= static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
++                                    mr.push_back({ (const void *) static_cast<uintptr_t>(aligned_base + r.offset),
++                                                   static_cast<size_t>(r.length) });
++                                }
++                            }
++                            if (mr.empty()) {
++                                return { false, 0, 0 };
++                            }
++                            const auto os_res = llama_prefetch_checked_ex(std::move(mr));
++                            return { os_res.ok, os_res.os_calls, os_res.submitted_pages };
++                        },
++                        plan, pf_submit, &batch_census);
++            }
++
++            if (batch_census.advise_calls > 0) {
++                pmodel.ple_advise_calls.fetch_add(batch_census.advise_calls, std::memory_order_relaxed);
++            }
++            if (batch_census.advise_skipped > 0) {
++                pmodel.ple_advise_skipped.fetch_add(batch_census.advise_skipped, std::memory_order_relaxed);
++            }
++            if (batch_census.advise_resets > 0) {
++                pmodel.ple_advise_resets.fetch_add(batch_census.advise_resets, std::memory_order_relaxed);
++            }
++            if (win_ple_debug) {
++                const auto & s = plan.stats;
++                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pf_start).count();
++                LLAMA_LOG_INFO("%s: ple prefetch (win): mode=plan rows=%" PRIu64 " valid=%" PRIu64 " invalid=%" PRIu64
++                        " touched_pages=%" PRIu64 " fresh_pages=%" PRIu64 " bitmap_skipped_pages=%" PRIu64
++                        " intrabatch_dedup=%" PRIu64 " ranges=%" PRIu64 " os_calls=%" PRIu64
++                        " submitted_pages=%" PRIu64 " ok=%d committed=%d bitmap=%d reset=%d epoch=%" PRIu64 " %.3f ms\n",
++                        __func__, s.input_rows, s.valid_rows, s.invalid_rows,
++                        s.pages_touched, s.pages_fresh, s.pages_skipped_bitmap,
++                        s.pages_deduped_intrabatch, s.merged_ranges, pf_submit.os_calls,
++                        pf_submit.submitted_pages, (int) pf_submit.ok, (int) committed,
++                        (int) s.used_bitmap, (int) s.bitmap_reset, plan.epoch, ms);
++            }
++        }
+ #endif
+ 
+         // the input sits in a host buffer: write the rows straight into it instead of copying the whole thing per prompt
+@@ -4432,10 +4687,17 @@ void llm_graph_input_ple::set_input(const llama_ubatch * ubatch) {
          const ggml_backend_buffer_t buf = emb->view_src ? emb->view_src->buffer : emb->buffer;
          const bool direct = direct_ok && buf != nullptr && ggml_backend_buffer_is_host(buf) &&
                              ggml_nbytes(emb) == idx.size() * (size_t) dim * sizeof(float);
@@ -29659,7 +29799,7 @@ index 1577e5da2..983a9eab2 100644
          // every row is dequantized on its own, so splitting the rows over threads gives the same bytes; a prompt ubatch
          // has ~100k rows at -ub 6144, a few ms of one thread's time between the GPU's ubatches.  One thread per 4096 rows,
          // so fewer than 8192 rows (decode) stay on this thread.  The width is the smaller of this ceiling, the hardware
-@@ -4488,7 +4632,7 @@ void llm_graph_input_ple::set_input(const llama_ubatch * ubatch) {
+@@ -4488,7 +4750,7 @@ void llm_graph_input_ple::set_input(const llama_ubatch * ubatch) {
              LLAMA_LOG_INFO("%s: ple gather: %zu rows, %d threads, direct=%d\n", __func__, n_rows, n_thr, (int) direct);
          }
          if (!direct) {
@@ -29668,7 +29808,7 @@ index 1577e5da2..983a9eab2 100644
          }
      } else {
          ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
-@@ -4541,9 +4685,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
+@@ -4541,9 +4803,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
  
      ggml_tensor * conv_input = ggml_concat(ctx0, state, ggml_transpose(ctx0, x), 0);
  

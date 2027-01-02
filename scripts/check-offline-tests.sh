@@ -27,8 +27,8 @@
 #   `test-sched-nosplit`, (since r714, PR #703) `test-sched-step3-gather`, (since r716, PR #704)
 #   `test-qsa-multistream-strip`, (since r718, PR #708) `test-moe-event-lifetime`, (since r727, PR #711)
 #   `test-moe-cpu-ids-init`, (since r729, PR #713) `test-server-utf8-token-obs`, (since r731, PR #716)
-#   `test-moe-cpu-pool-oracle` and (since r737, PR #718) `test-moe-cpu-pool-v8` -- are never exempt: they
-#   are the reason the check exists.
+#   `test-moe-cpu-pool-oracle`, (since r737, PR #718) `test-moe-cpu-pool-v8` and (since r743, PR #724)
+#   `test-ple-prefetch-plan` -- are never exempt: they are the reason the check exists.
 #
 # USAGE
 #   ./scripts/check-offline-tests.sh [--build-dir DIR] [--fork PATH] [--jobs N] [--keep] [--strict]
@@ -90,6 +90,7 @@ REQUIRED=(
     test-server-utf8-token-obs # r729 (PR #713): server UTF-8/stop-word token observation state-machine contract
     test-moe-cpu-pool-oracle  # r731 (PR #716): CPU-miss pool pre-gate/oracle/worker-pool contract
     test-moe-cpu-pool-v8      # r737 (PR #718): CPU-miss pool v8 L3 in-place/watchdog/rescue/promote policy contract
+    test-ple-prefetch-plan    # r743 (PR #724): host PLE prefetch page-dedup/coalescing planner + epoch-checked bitmap contract
 )
 
 usage() { sed -n '2,40p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
