@@ -1,0 +1,1841 @@
+diff --git a/src/llama-mmap.cpp b/src/llama-mmap.cpp
+index 26b4763..fbcadc0 100644
+--- a/src/llama-mmap.cpp
++++ b/src/llama-mmap.cpp
+@@ -1,6 +1,7 @@
+ #include "llama-mmap.h"
+ 
+ #include "llama-impl.h"
++#include "llama-ple-prefetch-plan.h"
+ 
+ #include "ggml.h"
+ 
+@@ -1120,58 +1121,135 @@ const bool llama_mlock::SUPPORTED = true;
+ const bool llama_mlock::SUPPORTED = false;
+ #endif
+ 
+-void llama_prefetch(llama_memory_ranges mr) {
++size_t llama_os_page_size() {
++#if defined(_WIN32)
++    static const size_t page_size = [] {
++        SYSTEM_INFO info{};
++        GetSystemInfo(&info);
++        return static_cast<size_t>(info.dwPageSize);
++    }();
++    return page_size;
++#elif defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__)
++    static const size_t page_size = [] {
++        const long p = sysconf(_SC_PAGESIZE);
++        return p > 0 ? static_cast<size_t>(p) : 0;
++    }();
++    return page_size;
++#else
++    return 0;
++#endif
++}
++
++bool llama_os_memory_pressure() {
++#if defined(_WIN32)
++    MEMORYSTATUSEX ms{};
++    ms.dwLength = sizeof(ms);
++    if (!GlobalMemoryStatusEx(&ms)) {
++        return true;
++    }
++    return llama_ple_win_memory_pressure(
++            static_cast<uint64_t>(ms.ullAvailPhys),
++            static_cast<uint64_t>(ms.ullTotalPhys),
++            static_cast<uint32_t>(ms.dwMemoryLoad));
++#else
++    return true;
++#endif
++}
++
++llama_prefetch_result llama_prefetch_checked_ex(llama_memory_ranges mr) {
++    llama_prefetch_result res{};
+ #if defined(__linux__) || defined(__APPLE__) || (defined(_WIN32) && _WIN32_WINNT >= 0x602)
+     if (mr.empty()) {
+-        return;
++        res.ok = true;
++        return res;
+     }
+ 
+ #if defined(_WIN32)
+     using prefetch_virtual_memory_t = BOOL (WINAPI *)(HANDLE, ULONG_PTR, PWIN32_MEMORY_RANGE_ENTRY, ULONG);
+     static const auto pPrefetchVirtualMemory = (prefetch_virtual_memory_t) (void *) GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "PrefetchVirtualMemory");
+     if (!pPrefetchVirtualMemory) {
+-        return;
++        return res;
+     }
+ 
+-    static const long page_size = [] {
+-        SYSTEM_INFO info;
+-        GetSystemInfo(&info);
+-        return (long) info.dwPageSize;
+-    }();
++    static const size_t page = llama_os_page_size();
+ #else
+-    static const long page_size = sysconf(_SC_PAGESIZE);
++    static const size_t page = llama_os_page_size();
+ #endif
+-    if (page_size <= 0) {
+-        return;
++    if (page == 0 || !llama_ple_is_pow2(static_cast<uint64_t>(page))) {
++        return res;
+     }
+ 
+-    const size_t page = (size_t) page_size;
+-    std::sort(mr.begin(), mr.end(), [](const llama_memory_range & a, const llama_memory_range & b) {
+-        return (uintptr_t) a.addr < (uintptr_t) b.addr;
+-    });
+-
+-    uintptr_t begin = 0, end = 0;
+-    size_t n_ranges = 0;
++    // Fast path: skip sort/merge when the caller already passed sorted,
++    // disjoint, page-aligned non-empty ranges (e.g. llama_ple_plan_prefetch).
++    bool already_merged = true;
++    uintptr_t prev_end = 0;
+     for (const auto & range : mr) {
+         if (!range.addr || range.size == 0) {
+-            continue;
++            already_merged = false;
++            break;
+         }
+-        const uintptr_t pointer = (uintptr_t) range.addr;
+-        const uintptr_t first = pointer / page * page;
+-        const uintptr_t last = (pointer + range.size + page - 1) / page * page;
+-        if (end && first > end) {
+-            mr[n_ranges++] = { (const void *) begin, end - begin };
+-            end = 0;
++        const uintptr_t ptr = (uintptr_t) range.addr;
++        if ((ptr & (page - 1)) != 0 || (range.size & (page - 1)) != 0) {
++            already_merged = false;
++            break;
++        }
++        if (ptr > UINTPTR_MAX - range.size) {
++            already_merged = false;
++            break;
+         }
+-        if (!end) {
+-            begin = first;
++        if (prev_end != 0 && ptr <= prev_end) {
++            already_merged = false;
++            break;
+         }
+-        end = std::max(end, last);
++        prev_end = ptr + range.size;
+     }
+-    if (end) {
+-        mr[n_ranges++] = { (const void *) begin, end - begin };
++
++    if (!already_merged) {
++        std::sort(mr.begin(), mr.end(), [](const llama_memory_range & a, const llama_memory_range & b) {
++            return (uintptr_t) a.addr < (uintptr_t) b.addr;
++        });
++
++        uintptr_t begin = 0, end = 0;
++        size_t n_ranges = 0;
++        const uintptr_t mask = ~((uintptr_t) page - 1);
++        for (const auto & range : mr) {
++            if (!range.addr || range.size == 0) {
++                continue;
++            }
++            const uintptr_t pointer = (uintptr_t) range.addr;
++            if (range.size > UINTPTR_MAX - pointer) {
++                continue;
++            }
++            const uintptr_t raw_end = pointer + range.size;
++            const uintptr_t first   = pointer & mask;
++            const uintptr_t last_pg = (raw_end - 1) & mask;
++            if (last_pg > UINTPTR_MAX - page) {
++                continue;
++            }
++            const uintptr_t last = last_pg + page;
++            if (end && first > end) {
++                mr[n_ranges++] = { (const void *) begin, end - begin };
++                end = 0;
++            }
++            if (!end) {
++                begin = first;
++            }
++            end = std::max(end, last);
++        }
++        if (end) {
++            mr[n_ranges++] = { (const void *) begin, end - begin };
++        }
++        mr.resize(n_ranges);
++    }
++    if (mr.empty()) {
++        return res;
++    }
++
++    uint64_t distinct_pages = 0;
++    for (const auto & range : mr) {
++        distinct_pages += static_cast<uint64_t>(range.size / page);
+     }
+-    mr.resize(n_ranges);
++
+ #if defined(_WIN32)
+     // prefetch the merged ranges in one call, so the reads can be issued concurrently
+     std::vector<WIN32_MEMORY_RANGE_ENTRY> entries;
+@@ -1179,20 +1257,45 @@ void llama_prefetch(llama_memory_ranges mr) {
+     for (const auto & range : mr) {
+         entries.push_back({ const_cast<PVOID>(range.addr), (SIZE_T) range.size });
+     }
+-    if (!entries.empty() && !pPrefetchVirtualMemory(GetCurrentProcess(), (ULONG_PTR) entries.size(), entries.data(), 0)) {
++    if (!pPrefetchVirtualMemory(GetCurrentProcess(), (ULONG_PTR) entries.size(), entries.data(), 0)) {
+         LLAMA_LOG_WARN("llama_prefetch: PrefetchVirtualMemory failed: %s\n",
+                 llama_format_win_err(GetLastError()).c_str());
++        return res;
+     }
++    res.ok              = true;
++    res.os_calls        = 1;
++    res.submitted_pages = distinct_pages;
++    return res;
+ #else
++    uint64_t ok_calls = 0;
++    uint64_t ok_pages = 0;
+     for (const auto & range : mr) {
+         // TODO: in a follow-up, use posix_madvise(.., POSIX_MADV_WILLNEED) to match the rest of this file
+         if (madvise(const_cast<void *>(range.addr), range.size, MADV_WILLNEED) != 0) {
+             LLAMA_LOG_WARN("llama_prefetch: madvise(MADV_WILLNEED) failed: %s\n", strerror(errno));
+-            return;
++            res.ok              = false;
++            res.os_calls        = ok_calls;
++            res.submitted_pages = ok_pages;
++            return res;
+         }
++        ++ok_calls;
++        ok_pages += static_cast<uint64_t>(range.size / page);
+     }
++    res.ok              = true;
++    res.os_calls        = ok_calls;
++    res.submitted_pages = ok_pages;
++    return res;
+ #endif
+ #else
+     GGML_UNUSED(mr);
++    return res;
+ #endif
+ }
++
++bool llama_prefetch_checked(llama_memory_ranges mr) {
++    return llama_prefetch_checked_ex(std::move(mr)).ok;
++}
++
++void llama_prefetch(llama_memory_ranges mr) {
++    (void) llama_prefetch_checked_ex(std::move(mr));
++}
+diff --git a/src/llama-mmap.h b/src/llama-mmap.h
+index 1cde14d..60b25de 100644
+--- a/src/llama-mmap.h
++++ b/src/llama-mmap.h
+@@ -106,5 +106,26 @@ struct llama_memory_range {
+ 
+ using llama_memory_ranges = std::vector<llama_memory_range>;
+ 
++// Host OS page size in bytes (0 if unavailable).
++size_t llama_os_page_size();
++
++// True when host physical memory is under reclaim pressure (or cannot be queried).
++bool llama_os_memory_pressure();
++
++// Result of submitting a batch of memory ranges to the host OS prefetch API.
++struct llama_prefetch_result {
++    bool     ok              = false; // true if OS accepted (or input was empty)
++    uint64_t os_calls        = 0;     // OS prefetch calls that succeeded
++    uint64_t submitted_pages = 0;     // distinct OS pages actually submitted and accepted
++};
++
++// Prefetch the host pages covering these memory ranges and report OS acceptance
++// plus distinct page count actually submitted.
++llama_prefetch_result llama_prefetch_checked_ex(llama_memory_ranges mr);
++
++// Prefetch the host pages covering these memory ranges.
++// Returns true if the OS accepted the request (or mr was empty), false otherwise.
++bool llama_prefetch_checked(llama_memory_ranges mr);
++
+ // Prefetch the host pages covering these memory ranges.
+ void llama_prefetch(llama_memory_ranges mr);
+diff --git a/src/llama-ple-prefetch-plan.h b/src/llama-ple-prefetch-plan.h
+new file mode 100644
+index 0000000..4ef94c6
+--- /dev/null
++++ b/src/llama-ple-prefetch-plan.h
+@@ -0,0 +1,500 @@
++#pragma once
++
++// Standalone, platform-independent C++17 planner for host-resident PLE table
++// page prefetch deduplication and contiguous range coalescing.
++//
++// Design goals:
++//   - Zero OS/platform headers or macros: unit-testable on any host.
++//   - 64-bit overflow-safe arithmetic for >4 GiB tensors and high addresses.
++//   - Two-phase plan (read-only lookup) -> OS prefetch -> commit (epoch-checked):
++//       * Transient OS failures never poison the bitmap; subsequent batches retry.
++//       * Full-table resets increment an epoch under std::mutex so plan/reset/commit
++//         are serialized with no half-cleared window or stale-epoch commit.
++//   - Supports LLAMA_PLE_ADVISE_ONCE=0 fallback (bitmap disabled).
++//   - Unified page-unit stats for LLAMA_PLE_DEBUG=1 and LLAMA_PLE_CENSUS=1.
++
++#include <algorithm>
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++#include <limits>
++#include <memory>
++#include <mutex>
++#include <new>
++#include <vector>
++
++struct llama_ple_page_range {
++    uint64_t offset = 0; // page-aligned byte offset from aligned_base
++    uint64_t length = 0; // non-zero multiple of page_size
++};
++
++struct llama_ple_prefetch_config {
++    uint64_t base_addr     = 0;    // raw tensor data pointer as integer
++    uint64_t table_bytes   = 0;    // total byte size of the tensor table
++    uint64_t n_table_rows  = 0;    // number of rows in the table (ne[1])
++    uint64_t row_bytes     = 0;    // bytes per row (ggml_row_size)
++    uint64_t row_stride    = 0;    // byte stride between rows (nb[1]); 0 => row_bytes
++    uint64_t page_size     = 4096; // OS page size (must be power of two >= 1)
++    size_t   min_rows_once = 4096; // advise-once threshold (aligns with Linux)
++    bool     advise_once   = true; // LLAMA_PLE_ADVISE_ONCE != 0 (false = kill-switch)
++    bool     force_reset   = false;// reset bitmap before planning (reclaim/pressure)
++};
++
++struct llama_ple_prefetch_plan_stats {
++    uint64_t input_rows               = 0; // total row indices passed in
++    uint64_t valid_rows               = 0; // rows passing bounds & overflow checks
++    uint64_t invalid_rows             = 0; // negative, out-of-range, or overflowing rows
++    uint64_t pages_touched            = 0; // total (row, page) visits across valid rows
++    uint64_t unique_batch_pages       = 0; // distinct pages emitted for this batch (== pages_fresh)
++    uint64_t pages_fresh              = 0; // distinct pages not yet marked in bitmap
++    uint64_t pages_skipped_bitmap     = 0; // distinct pages suppressed by cross-batch bitmap
++    uint64_t pages_deduped_intrabatch = 0; // redundant (row, page) visits within this batch
++    uint64_t pages_skipped            = 0; // pages_skipped_bitmap + pages_deduped_intrabatch
++    uint64_t merged_ranges            = 0; // coalesced contiguous ranges in out_plan.ranges
++    uint64_t plan_epoch               = 0; // bitmap epoch captured while holding state mutex
++    bool     bitmap_reset             = false;
++    bool     used_bitmap              = false;
++};
++
++struct llama_ple_prefetch_plan {
++    std::vector<llama_ple_page_range> ranges;        // sorted, disjoint, page-aligned byte ranges
++    std::vector<uint64_t>             planned_pages; // sorted distinct fresh page indices to commit on OS success
++    uint64_t                          epoch = 0;     // bitmap epoch captured during plan()
++    llama_ple_prefetch_plan_stats     stats{};
++};
++
++// Result of submitting a batch of memory ranges to the host OS prefetch API.
++struct llama_ple_prefetch_submit_result {
++    bool     ok              = false; // true if OS accepted (or request was empty)
++    uint64_t os_calls        = 0;     // OS prefetch calls that succeeded
++    uint64_t submitted_pages = 0;     // distinct OS pages actually submitted and accepted
++};
++
++// Unified page-unit census counters matching llama_model_qwen4exp's fields:
++//   - advise_calls   : distinct OS pages actually submitted and accepted
++//   - advise_skipped : distinct OS pages skipped by cross-batch bitmap (never intra-batch dedup)
++//   - advise_resets  : full-table bitmap resets performed
++struct llama_ple_census_counters {
++    uint64_t advise_calls   = 0;
++    uint64_t advise_skipped = 0;
++    uint64_t advise_resets  = 0;
++    uint64_t os_calls       = 0;
++};
++
++// Default safety cap on bitmap allocation: 16M * 8 bytes = 128 MiB bitmap,
++// covering up to 1G pages (~4 TiB at 4 KiB pages).
++inline constexpr size_t LLAMA_PLE_DEFAULT_MAX_BITMAP_WORDS = 16u * 1024u * 1024u;
++
++inline bool llama_ple_is_pow2(uint64_t v) {
++    return v != 0 && (v & (v - 1u)) == 0;
++}
++
++inline bool llama_ple_checked_add_u64(uint64_t a, uint64_t b, uint64_t & out) {
++    if (a > std::numeric_limits<uint64_t>::max() - b) {
++        return false;
++    }
++    out = a + b;
++    return true;
++}
++
++inline bool llama_ple_checked_mul_u64(uint64_t a, uint64_t b, uint64_t & out) {
++    if (b != 0 && a > std::numeric_limits<uint64_t>::max() / b) {
++        return false;
++    }
++    out = a * b;
++    return true;
++}
++
++// Compute the page-aligned span [aligned_base, aligned_base + n_pages * page_size)
++// covering [base_addr, base_addr + table_bytes). Returns false on invalid config
++// or 64-bit overflow.
++inline bool llama_ple_compute_page_span(
++        const llama_ple_prefetch_config & cfg,
++        uint64_t &                        aligned_base,
++        uint64_t &                        n_pages) {
++    aligned_base = 0;
++    n_pages      = 0;
++    if (!llama_ple_is_pow2(cfg.page_size) || cfg.table_bytes == 0 || cfg.row_bytes == 0) {
++        return false;
++    }
++    const uint64_t mask = ~(cfg.page_size - 1u);
++    aligned_base = cfg.base_addr & mask;
++    const uint64_t lead = cfg.base_addr - aligned_base;
++    uint64_t total = 0;
++    if (!llama_ple_checked_add_u64(lead, cfg.table_bytes, total)) {
++        return false;
++    }
++    // Overflow-safe ceil(total / page_size) for total >= 1.
++    const uint64_t pages = (total - 1u) / cfg.page_size + 1u;
++    uint64_t span_bytes = 0;
++    if (!llama_ple_checked_mul_u64(pages, cfg.page_size, span_bytes)) {
++        return false;
++    }
++    uint64_t span_end = 0;
++    if (!llama_ple_checked_add_u64(aligned_base, span_bytes, span_end)) {
++        return false;
++    }
++    n_pages = pages;
++    return true;
++}
++
++// Pure heuristic for Windows physical memory pressure: returns true when memory
++// cannot be determined, load >= 92%, or free physical RAM drops below min(4 GiB, 10%).
++inline bool llama_ple_win_memory_pressure(
++        uint64_t avail_phys_bytes,
++        uint64_t total_phys_bytes,
++        uint32_t memory_load_pct) {
++    if (total_phys_bytes == 0) {
++        return true;
++    }
++    constexpr uint64_t kFourGiB = 4ULL * 1024ULL * 1024ULL * 1024ULL;
++    const uint64_t ten_pct      = total_phys_bytes / 10ULL;
++    const uint64_t floor_bytes  = std::min<uint64_t>(kFourGiB, ten_pct);
++    return memory_load_pct >= 92u || avail_phys_bytes < floor_bytes;
++}
++
++// Compute number of 64-bit atomic words needed for n_pages, respecting max_words.
++// Returns 0 if n_pages == 0 or exceeds max_words * 64.
++inline size_t llama_ple_bitmap_words_for_pages(
++        uint64_t n_pages,
++        size_t   max_words = LLAMA_PLE_DEFAULT_MAX_BITMAP_WORDS) {
++    if (n_pages == 0 || max_words == 0) {
++        return 0;
++    }
++    const uint64_t words = (n_pages - 1u) / 64u + 1u;
++    if (words > static_cast<uint64_t>(max_words)) {
++        return 0;
++    }
++    return static_cast<size_t>(words);
++}
++
++// Per-table concurrency coordinator serializing full-table reset, read-only
++// plan lookup, and epoch-checked commit. Only touched once per prompt-sized
++// ubatch, so lock contention is negligible compared to gather / OS prefetch.
++struct llama_ple_bitmap_state {
++    std::mutex mtx;
++    uint64_t   epoch = 0; // incremented inside mtx on every full-table reset
++
++    uint64_t current_epoch() {
++        std::lock_guard<std::mutex> lock(mtx);
++        return epoch;
++    }
++};
++
++// Optional owning wrapper around the page bitmap plus its epoch/mutex state.
++class llama_ple_page_bitmap {
++public:
++    llama_ple_page_bitmap() = default;
++
++    bool init(uint64_t n_pages, size_t max_words = LLAMA_PLE_DEFAULT_MAX_BITMAP_WORDS) {
++        std::lock_guard<std::mutex> lock(state_.mtx);
++        const size_t need = llama_ple_bitmap_words_for_pages(n_pages, max_words);
++        if (need == 0) {
++            words_.reset();
++            n_words_ = 0;
++            n_pages_ = 0;
++            return false;
++        }
++        std::unique_ptr<std::atomic<uint64_t>[]> buf(new (std::nothrow) std::atomic<uint64_t>[need]());
++        if (!buf) {
++            words_.reset();
++            n_words_ = 0;
++            n_pages_ = 0;
++            return false;
++        }
++        words_   = std::move(buf);
++        n_words_ = need;
++        n_pages_ = n_pages;
++        state_.epoch = 0;
++        return true;
++    }
++
++    void reset() {
++        std::lock_guard<std::mutex> lock(state_.mtx);
++        for (size_t w = 0; w < n_words_; ++w) {
++            words_[w].store(0, std::memory_order_relaxed);
++        }
++        ++state_.epoch;
++    }
++
++    bool valid() const { return words_ != nullptr && n_words_ > 0 && n_pages_ > 0; }
++    std::atomic<uint64_t> * data() const { return words_.get(); }
++    size_t word_count() const { return n_words_; }
++    uint64_t page_count() const { return n_pages_; }
++    llama_ple_bitmap_state & state() { return state_; }
++
++private:
++    std::unique_ptr<std::atomic<uint64_t>[]> words_;
++    size_t                 n_words_ = 0;
++    uint64_t               n_pages_ = 0;
++    llama_ple_bitmap_state state_;
++};
++
++// Atomically reset the bitmap table and advance the epoch under state.mtx.
++inline bool llama_ple_reset_bitmap(
++        llama_ple_bitmap_state & state,
++        std::atomic<uint64_t> *  bitmap_words,
++        size_t                   bitmap_n_words) {
++    std::lock_guard<std::mutex> lock(state.mtx);
++    if (bitmap_words == nullptr || bitmap_n_words == 0) {
++        return false;
++    }
++    for (size_t w = 0; w < bitmap_n_words; ++w) {
++        bitmap_words[w].store(0, std::memory_order_relaxed);
++    }
++    ++state.epoch;
++    return true;
++}
++
++// Phase 1 (read-only lookup): build a sorted, deduplicated, coalesced prefetch
++// plan WITHOUT setting any bitmap bits.
++//
++// When use_bitmap is true:
++//   - Acquires state->mtx across optional force_reset, epoch snapshot, and all
++//     bitmap reads, eliminating half-cleared reset windows completely.
++//   - Call llama_ple_commit_prefetch_plan() ONLY after the OS prefetch succeeds.
++//
++// Invariants on out_plan.stats:
++//   - valid_rows + invalid_rows == input_rows
++//   - pages_touched == pages_fresh + pages_skipped
++//   - pages_skipped == pages_skipped_bitmap + pages_deduped_intrabatch
++//   - pages_fresh == unique_batch_pages == out_plan.planned_pages.size()
++//   - merged_ranges == out_plan.ranges.size()
++//   - If !used_bitmap: pages_skipped_bitmap == 0
++inline void llama_ple_plan_prefetch(
++        const llama_ple_prefetch_config & cfg,
++        const int32_t *                   rows,
++        size_t                            n_rows,
++        llama_ple_bitmap_state *          state,
++        std::atomic<uint64_t> *           bitmap_words,
++        size_t                            bitmap_n_words,
++        llama_ple_prefetch_plan &         out_plan,
++        std::vector<uint64_t> *           scratch_skipped = nullptr) {
++    out_plan.ranges.clear();
++    out_plan.planned_pages.clear();
++    out_plan.epoch = 0;
++    out_plan.stats = {};
++    llama_ple_prefetch_plan_stats & stats = out_plan.stats;
++    stats.input_rows = static_cast<uint64_t>(n_rows);
++
++    if (rows == nullptr || n_rows == 0) {
++        return;
++    }
++
++    uint64_t aligned_base = 0;
++    uint64_t n_pages      = 0;
++    if (!llama_ple_compute_page_span(cfg, aligned_base, n_pages)) {
++        stats.invalid_rows = stats.input_rows;
++        return;
++    }
++
++    const uint64_t lead           = cfg.base_addr - aligned_base;
++    const uint64_t stride         = cfg.row_stride != 0 ? cfg.row_stride : cfg.row_bytes;
++    const uint64_t need_words_u64 = (n_pages - 1u) / 64u + 1u;
++    const bool bitmap_ok =
++        state != nullptr &&
++        bitmap_words != nullptr &&
++        bitmap_n_words > 0 &&
++        need_words_u64 <= static_cast<uint64_t>(bitmap_n_words);
++
++    const bool use_bitmap =
++        cfg.advise_once &&
++        n_rows >= cfg.min_rows_once &&
++        bitmap_ok;
++
++    stats.used_bitmap = use_bitmap;
++
++    std::vector<uint64_t> & pages = out_plan.planned_pages;
++    std::vector<uint64_t> local_skipped;
++    std::vector<uint64_t> & skipped = scratch_skipped != nullptr ? *scratch_skipped : local_skipped;
++    skipped.clear();
++
++    // Hold state->mtx across optional full-table reset, epoch capture, and
++    // bitmap reads only; sorting and coalescing run lock-free below.
++    {
++        std::unique_lock<std::mutex> lock;
++        if (use_bitmap) {
++            lock = std::unique_lock<std::mutex>(state->mtx);
++            if (cfg.force_reset) {
++                const size_t clear_words = static_cast<size_t>(need_words_u64);
++                for (size_t w = 0; w < clear_words; ++w) {
++                    bitmap_words[w].store(0, std::memory_order_relaxed);
++                }
++                ++state->epoch;
++                stats.bitmap_reset = true;
++            }
++            out_plan.epoch   = state->epoch;
++            stats.plan_epoch = state->epoch;
++        }
++
++        bool has_prev_span = false;
++        uint64_t prev_p0 = 0;
++        uint64_t prev_p1 = 0;
++
++        for (size_t i = 0; i < n_rows; ++i) {
++            const int32_t r = rows[i];
++            if (r < 0 || static_cast<uint64_t>(r) >= cfg.n_table_rows) {
++                ++stats.invalid_rows;
++                continue;
++            }
++            uint64_t row_off = 0;
++            uint64_t row_end = 0;
++            uint64_t rel_beg = 0;
++            uint64_t rel_end = 0;
++            if (!llama_ple_checked_mul_u64(static_cast<uint64_t>(r), stride, row_off) ||
++                !llama_ple_checked_add_u64(row_off, cfg.row_bytes, row_end) ||
++                row_end > cfg.table_bytes ||
++                !llama_ple_checked_add_u64(lead, row_off, rel_beg) ||
++                !llama_ple_checked_add_u64(lead, row_end, rel_end)) {
++                ++stats.invalid_rows;
++                continue;
++            }
++            const uint64_t p0 = rel_beg / cfg.page_size;
++            const uint64_t p1 = (rel_end - 1u) / cfg.page_size;
++            if (p1 >= n_pages) {
++                ++stats.invalid_rows;
++                continue;
++            }
++            ++stats.valid_rows;
++
++            const uint64_t span_pages = p1 - p0 + 1u;
++            stats.pages_touched += span_pages;
++
++            // Fast skip for consecutive rows covering the exact same page span.
++            if (has_prev_span && p0 >= prev_p0 && p1 <= prev_p1) {
++                stats.pages_deduped_intrabatch += span_pages;
++                continue;
++            }
++            has_prev_span = true;
++            prev_p0 = p0;
++            prev_p1 = p1;
++
++            for (uint64_t p = p0; p <= p1; ++p) {
++                if (use_bitmap) {
++                    const size_t w = static_cast<size_t>(p >> 6);
++                    const uint64_t bit = 1ULL << (p & 63u);
++                    if ((bitmap_words[w].load(std::memory_order_relaxed) & bit) != 0) {
++                        skipped.push_back(p);
++                        continue;
++                    }
++                }
++                pages.push_back(p);
++            }
++        }
++    }
++
++    if (!skipped.empty()) {
++        std::sort(skipped.begin(), skipped.end());
++        const size_t before_skip = skipped.size();
++        skipped.erase(std::unique(skipped.begin(), skipped.end()), skipped.end());
++        const size_t after_skip = skipped.size();
++        stats.pages_skipped_bitmap      = static_cast<uint64_t>(after_skip);
++        stats.pages_deduped_intrabatch += static_cast<uint64_t>(before_skip - after_skip);
++    }
++
++    if (!pages.empty()) {
++        std::sort(pages.begin(), pages.end());
++        const size_t before_unique = pages.size();
++        pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
++        const size_t after_unique = pages.size();
++        stats.pages_deduped_intrabatch += static_cast<uint64_t>(before_unique - after_unique);
++
++        stats.unique_batch_pages = static_cast<uint64_t>(after_unique);
++        stats.pages_fresh        = stats.unique_batch_pages;
++
++        size_t idx = 0;
++        while (idx < after_unique) {
++            const uint64_t run_start = pages[idx];
++            uint64_t run_end = run_start;
++            ++idx;
++            while (idx < after_unique && pages[idx] == run_end + 1u) {
++                run_end = pages[idx];
++                ++idx;
++            }
++            const uint64_t offset = run_start * cfg.page_size;
++            const uint64_t length = (run_end - run_start + 1u) * cfg.page_size;
++            out_plan.ranges.push_back({ offset, length });
++        }
++        stats.merged_ranges = static_cast<uint64_t>(out_plan.ranges.size());
++    }
++
++    stats.pages_skipped = stats.pages_skipped_bitmap + stats.pages_deduped_intrabatch;
++}
++
++// Phase 2 (commit after OS success): mark planned_pages in the bitmap ONLY if
++// state.epoch still equals planned_epoch. Returns false if a reset occurred
++// between plan() and commit() (or bitmap is invalid).
++inline bool llama_ple_commit_prefetch_plan(
++        llama_ple_bitmap_state &      state,
++        std::atomic<uint64_t> *       bitmap_words,
++        size_t                        bitmap_n_words,
++        uint64_t                      planned_epoch,
++        const std::vector<uint64_t> & planned_pages) {
++    std::lock_guard<std::mutex> lock(state.mtx);
++    if (bitmap_words == nullptr || bitmap_n_words == 0) {
++        return false;
++    }
++    if (state.epoch != planned_epoch) {
++        return false;
++    }
++    for (const uint64_t p : planned_pages) {
++        const size_t w = static_cast<size_t>(p >> 6);
++        if (w < bitmap_n_words) {
++            const uint64_t bit = 1ULL << (p & 63u);
++            bitmap_words[w].fetch_or(bit, std::memory_order_relaxed);
++        }
++    }
++    return true;
++}
++
++// Record unified page-unit census deltas for a completed batch.
++inline void llama_ple_census_record(
++        llama_ple_census_counters &              census,
++        const llama_ple_prefetch_plan_stats &    stats,
++        const llama_ple_prefetch_submit_result & submit_res) {
++    if (submit_res.ok) {
++        census.advise_calls += submit_res.submitted_pages;
++        census.os_calls     += submit_res.os_calls;
++    }
++    if (stats.used_bitmap) {
++        census.advise_skipped += stats.pages_skipped_bitmap;
++        if (stats.bitmap_reset) {
++            census.advise_resets += 1;
++        }
++    }
++}
++
++// Full two-phase orchestrator shared by production and offline unit tests:
++//   plan (read-only) -> submit_fn(ranges) -> commit iff submit_fn succeeded -> census.
++// Returns true iff planned pages were committed (false when skipped/empty/OS failed/stale epoch).
++template <typename SubmitFn>
++inline bool llama_ple_execute_prefetch_plan(
++        const llama_ple_prefetch_config &  cfg,
++        const int32_t *                    rows,
++        size_t                             n_rows,
++        llama_ple_bitmap_state *           state,
++        std::atomic<uint64_t> *            bitmap_words,
++        size_t                             bitmap_n_words,
++        SubmitFn &&                        submit_fn,
++        llama_ple_prefetch_plan &          out_plan,
++        llama_ple_prefetch_submit_result & out_submit,
++        llama_ple_census_counters *        out_census = nullptr,
++        std::vector<uint64_t> *            scratch_skipped = nullptr) {
++    llama_ple_plan_prefetch(
++            cfg, rows, n_rows, state, bitmap_words, bitmap_n_words, out_plan, scratch_skipped);
++    out_submit = {};
++    out_submit.ok = true;
++
++    bool committed = false;
++    if (!out_plan.ranges.empty()) {
++        out_submit = submit_fn(out_plan.ranges);
++        if (out_submit.ok && out_plan.stats.used_bitmap && state != nullptr && !out_plan.planned_pages.empty()) {
++            committed = llama_ple_commit_prefetch_plan(
++                    *state, bitmap_words, bitmap_n_words, out_plan.epoch, out_plan.planned_pages);
++        }
++    }
++    if (out_census != nullptr) {
++        llama_ple_census_record(*out_census, out_plan.stats, out_submit);
++    }
++    return committed;
++}
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 983a9ea..4ea0c7c 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -2,6 +2,8 @@
+ #include "llama-batch.h"
+ #include "llama-ext.h"
+ #include "llama-impl.h"
++#include "llama-mmap.h"
++#include "llama-ple-prefetch-plan.h"
+ #include "llama-memory-hybrid-idx.h"
+ #include "llama-memory-recurrent.h"
+ #include "ggml-meta.h"
+@@ -12,6 +14,7 @@
+ 
+ #include <algorithm>
+ #include <atomic>
++#include <chrono>
+ #include <cstring>
+ #include <functional>
+ #include <set>
+@@ -34,6 +37,7 @@
+ // per-ubatch `ggml_backend_tensor_set(emb, ...)` upload).  Vector-like interface for the call sites.
+ struct qwen4exp_host_scratch : llama_model_qwen4exp_host_scratch {
+     std::mutex mtx;   // one model may back more than one context
++    llama_ple_bitmap_state ple_pf_state; // per-table epoch + mutex for Windows PLE advise-once
+     ggml_host_alloc_t alloc = nullptr;
+     float * ptr = nullptr;
+     size_t size_count = 0;
+@@ -4558,8 +4562,121 @@ void llm_graph_input_ple::set_input(const llama_ubatch * ubatch) {
+             }
+         }
+ #elif defined(_WIN32)
+-        // same batch on Windows: one PrefetchVirtualMemory call over the merged rows
+-        llama_prefetch_rows(tab, idx.data(), idx.size());
++        // Same advise-once page dedup + coalesced PrefetchVirtualMemory batch as Linux,
++        // using two-phase plan (read-only) -> OS prefetch -> epoch-checked commit so
++        // transient OS failures never poison the bitmap and resets are strictly atomic.
++        // LLAMA_PLE_ADVISE_ONCE=0 restores the uncached legacy row-prefetch path everywhere
++        // while keeping the same distinct-page census unit for A/B comparison.
++        static const bool win_advise_once = [] { const char * e = getenv("LLAMA_PLE_ADVISE_ONCE"); return e == nullptr || atoi(e) != 0; }();
++        static const bool win_ple_debug   = [] { const char * e = getenv("LLAMA_PLE_DEBUG"); return e != nullptr && atoi(e) != 0; }();
++        const auto t_pf_start = win_ple_debug ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
++        if (!win_advise_once) {
++            llama_prefetch_result pf_res{};
++            if (tab->buffer != nullptr && ggml_backend_buffer_is_host(tab->buffer) && !idx.empty()) {
++                GGML_ASSERT(ggml_is_matrix(tab));
++                const auto * base = (const char *) tab->data;
++                llama_memory_ranges mr;
++                mr.reserve(idx.size());
++                for (const int32_t r : idx) {
++                    GGML_ASSERT(r >= 0 && r < tab->ne[1]);
++                    mr.push_back({ base + (size_t) r * tab->nb[1], row_size });
++                }
++                pf_res = llama_prefetch_checked_ex(std::move(mr));
++                if (pf_res.ok) {
++                    pmodel.ple_advise_calls.fetch_add(pf_res.submitted_pages, std::memory_order_relaxed);
++                }
++            }
++            if (win_ple_debug) {
++                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pf_start).count();
++                LLAMA_LOG_INFO("%s: ple prefetch (win): mode=legacy rows=%zu os_calls=%" PRIu64
++                        " submitted_pages=%" PRIu64 " bitmap_skipped_pages=0 ok=%d %.3f ms\n",
++                        __func__, idx.size(), pf_res.os_calls, pf_res.submitted_pages, (int) pf_res.ok, ms);
++            }
++        } else if (tab->buffer != nullptr && ggml_backend_buffer_is_host(tab->buffer) && !idx.empty()) {
++            static const size_t page = llama_os_page_size();
++            llama_ple_prefetch_config cfg{};
++            cfg.base_addr     = static_cast<uint64_t>((uintptr_t) tab->data);
++            cfg.table_bytes   = static_cast<uint64_t>(ggml_nbytes(tab));
++            cfg.n_table_rows  = static_cast<uint64_t>(tab->ne[1]);
++            cfg.row_bytes     = static_cast<uint64_t>(row_size);
++            cfg.row_stride    = static_cast<uint64_t>(tab->nb[1]);
++            cfg.page_size     = static_cast<uint64_t>(page);
++            cfg.min_rows_once = 4096;
++            cfg.advise_once   = true;
++
++            uint64_t aligned_base = 0;
++            uint64_t n_pages      = 0;
++            const bool span_ok = llama_ple_compute_page_span(cfg, aligned_base, n_pages);
++            llama_ple_bitmap_state * pf_state = nullptr;
++            std::atomic<uint64_t> * advised = nullptr;
++            size_t advised_words = 0;
++            if (span_ok && idx.size() >= cfg.min_rows_once) {
++                std::call_once(pmodel.ple_advised_once, [&] {
++                    const size_t need = llama_ple_bitmap_words_for_pages(n_pages);
++                    if (need > 0) {
++                        pmodel.ple_advised.reset(new (std::nothrow) std::atomic<uint64_t>[need]());
++                        pmodel.ple_advised_words = pmodel.ple_advised ? need : 0;
++                    }
++                });
++                advised       = pmodel.ple_advised.get();
++                advised_words = pmodel.ple_advised_words;
++                if (advised != nullptr && advised_words > 0) {
++                    pf_state        = &qwen4exp_ple_scratch(pmodel).ple_pf_state;
++                    cfg.force_reset = llama_os_memory_pressure();
++                }
++            }
++
++            llama_ple_prefetch_plan plan;
++            llama_ple_prefetch_submit_result pf_submit{};
++            llama_ple_census_counters batch_census{};
++            bool committed = false;
++            if (span_ok) {
++                committed = llama_ple_execute_prefetch_plan(
++                        cfg, idx.data(), idx.size(), pf_state, advised, advised_words,
++                        [&](const std::vector<llama_ple_page_range> & ranges) -> llama_ple_prefetch_submit_result {
++                            llama_memory_ranges mr;
++                            mr.reserve(ranges.size());
++                            for (const auto & r : ranges) {
++                                if (r.length > 0 &&
++                                    r.offset <= std::numeric_limits<uint64_t>::max() - aligned_base &&
++                                    r.length <= std::numeric_limits<uint64_t>::max() - (aligned_base + r.offset) &&
++                                    r.length <= static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
++                                    mr.push_back({ (const void *) static_cast<uintptr_t>(aligned_base + r.offset),
++                                                   static_cast<size_t>(r.length) });
++                                }
++                            }
++                            if (mr.empty()) {
++                                return { false, 0, 0 };
++                            }
++                            const auto os_res = llama_prefetch_checked_ex(std::move(mr));
++                            return { os_res.ok, os_res.os_calls, os_res.submitted_pages };
++                        },
++                        plan, pf_submit, &batch_census);
++            }
++
++            if (batch_census.advise_calls > 0) {
++                pmodel.ple_advise_calls.fetch_add(batch_census.advise_calls, std::memory_order_relaxed);
++            }
++            if (batch_census.advise_skipped > 0) {
++                pmodel.ple_advise_skipped.fetch_add(batch_census.advise_skipped, std::memory_order_relaxed);
++            }
++            if (batch_census.advise_resets > 0) {
++                pmodel.ple_advise_resets.fetch_add(batch_census.advise_resets, std::memory_order_relaxed);
++            }
++            if (win_ple_debug) {
++                const auto & s = plan.stats;
++                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pf_start).count();
++                LLAMA_LOG_INFO("%s: ple prefetch (win): mode=plan rows=%" PRIu64 " valid=%" PRIu64 " invalid=%" PRIu64
++                        " touched_pages=%" PRIu64 " fresh_pages=%" PRIu64 " bitmap_skipped_pages=%" PRIu64
++                        " intrabatch_dedup=%" PRIu64 " ranges=%" PRIu64 " os_calls=%" PRIu64
++                        " submitted_pages=%" PRIu64 " ok=%d committed=%d bitmap=%d reset=%d epoch=%" PRIu64 " %.3f ms\n",
++                        __func__, s.input_rows, s.valid_rows, s.invalid_rows,
++                        s.pages_touched, s.pages_fresh, s.pages_skipped_bitmap,
++                        s.pages_deduped_intrabatch, s.merged_ranges, pf_submit.os_calls,
++                        pf_submit.submitted_pages, (int) pf_submit.ok, (int) committed,
++                        (int) s.used_bitmap, (int) s.bitmap_reset, plan.epoch, ms);
++            }
++        }
+ #endif
+ 
+         // the input sits in a host buffer: write the rows straight into it instead of copying the whole thing per prompt
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 82b7827..8ece919 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -213,6 +213,9 @@ llama_build_and_test(test-moe-kq-i8-q50-q80.cpp LABEL "main behavior")
+ # RDNA4 GGML_CUDA_ROUTER_TOPK_SHEXP_DOWN admission & block partitioning plan:
+ # CPU-only, no model/GPU needed (keeps 256-expert models inert per gate-router-topk.sh).
+ llama_build_and_test(test-router-shexp-plan.cpp LABEL "main behavior")
++# Windows PLE prefetch page deduplication & range coalescing planner (Release-active, model-free).
++llama_build_and_test(test-ple-prefetch-plan.cpp LABEL "main behavior")
++target_include_directories(test-ple-prefetch-plan PRIVATE ${PROJECT_SOURCE_DIR}/src)
+ 
+ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+     # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
+diff --git a/tests/test-ple-prefetch-plan.cpp b/tests/test-ple-prefetch-plan.cpp
+new file mode 100644
+index 0000000..4fbe6b7
+--- /dev/null
++++ b/tests/test-ple-prefetch-plan.cpp
+@@ -0,0 +1,904 @@
++// Release-active offline unit test suite for llama-ple-prefetch-plan.h.
++// Covers page deduplication, multi-page rows, adjacent/overlapping range merging,
++// >4 GiB 64-bit offsets & overflow rejection, bitmap reset / cap / memory-pressure
++// heuristic, LLAMA_PLE_ADVISE_ONCE=0 kill-switch fallback, bounds checking,
++// multi-threaded concurrent safety, two-phase OS-failure retry (P2-1),
++// atomic reset epoch boundary & concurrency (P2-2), unified census units across
++// OFF / sub-threshold / cold / warm / reset (P2-3), and 8 deterministic
++// --falsify-ple-* negative controls.
++
++#include "llama-ple-prefetch-plan.h"
++
++#include <atomic>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <limits>
++#include <thread>
++#include <vector>
++
++static int g_checks = 0;
++static int g_fails  = 0;
++
++static void check_impl(bool cond, const char * expr, int line, const char * msg) {
++    ++g_checks;
++    if (!cond) {
++        ++g_fails;
++        std::fprintf(stderr, "FAIL line %d: %s (%s)\n", line, expr, msg);
++    }
++}
++
++#define CHECK(cond, msg) check_impl((cond), #cond, __LINE__, (msg))
++
++static void check_stats_invariants(
++        const llama_ple_prefetch_plan & plan,
++        uint64_t                        page_size,
++        const char *                    tag) {
++    const auto & s      = plan.stats;
++    const auto & ranges = plan.ranges;
++    CHECK(s.valid_rows + s.invalid_rows == s.input_rows, tag);
++    CHECK(s.pages_touched == s.pages_fresh + s.pages_skipped, tag);
++    CHECK(s.pages_skipped == s.pages_skipped_bitmap + s.pages_deduped_intrabatch, tag);
++    CHECK(s.pages_fresh == s.unique_batch_pages, tag);
++    CHECK(s.pages_fresh == static_cast<uint64_t>(plan.planned_pages.size()), tag);
++    CHECK(s.merged_ranges == static_cast<uint64_t>(ranges.size()), tag);
++    if (!s.used_bitmap) {
++        CHECK(s.pages_skipped_bitmap == 0, tag);
++    }
++    for (size_t i = 0; i < ranges.size(); ++i) {
++        CHECK(ranges[i].length > 0, tag);
++        CHECK((ranges[i].offset % page_size) == 0, tag);
++        CHECK((ranges[i].length % page_size) == 0, tag);
++        if (i > 0) {
++            const uint64_t prev_end = ranges[i - 1].offset + ranges[i - 1].length;
++            CHECK(ranges[i].offset > prev_end, tag); // strictly separated & sorted
++        }
++    }
++}
++
++static llama_ple_prefetch_submit_result fake_submit_ok(
++        const std::vector<llama_ple_page_range> & ranges,
++        uint64_t                                  page_size) {
++    if (ranges.empty()) {
++        return { true, 0, 0 };
++    }
++    uint64_t pages = 0;
++    for (const auto & r : ranges) {
++        pages += r.length / page_size;
++    }
++    return { true, 1, pages };
++}
++
++static llama_ple_prefetch_submit_result fake_submit_fail(
++        const std::vector<llama_ple_page_range> &) {
++    return { false, 0, 0 };
++}
++
++static bool plan_and_commit_ok(
++        const llama_ple_prefetch_config & cfg,
++        const int32_t *                   rows,
++        size_t                            n_rows,
++        llama_ple_page_bitmap *           bm,
++        llama_ple_prefetch_plan &         out_plan,
++        std::vector<uint64_t> *           scratch_skipped = nullptr) {
++    llama_ple_prefetch_submit_result sr{};
++    return llama_ple_execute_prefetch_plan(
++            cfg, rows, n_rows,
++            bm ? &bm->state() : nullptr,
++            bm ? bm->data() : nullptr,
++            bm ? bm->word_count() : 0,
++            [&](const std::vector<llama_ple_page_range> & ranges) {
++                return fake_submit_ok(ranges, cfg.page_size);
++            },
++            out_plan, sr, nullptr, scratch_skipped);
++}
++
++// T1: Page deduplication within a batch and across repeat batches.
++static void test_t1_page_dedup(bool falsify_no_dedup) {
++    llama_ple_prefetch_config cfg{};
++    cfg.base_addr     = 0x0000000100000000ULL;
++    cfg.n_table_rows  = 1024;
++    cfg.row_bytes     = 1024; // 4 rows per 4 KiB page
++    cfg.row_stride    = 1024;
++    cfg.table_bytes   = cfg.n_table_rows * cfg.row_bytes;
++    cfg.page_size     = 4096;
++    cfg.min_rows_once = 4;
++    cfg.advise_once   = true;
++
++    uint64_t aligned_base = 0;
++    uint64_t n_pages      = 0;
++    CHECK(llama_ple_compute_page_span(cfg, aligned_base, n_pages), "T1 span ok");
++    CHECK(aligned_base == cfg.base_addr, "T1 aligned_base exact");
++    CHECK(n_pages == 256, "T1 n_pages == 256");
++
++    llama_ple_page_bitmap bm;
++    CHECK(bm.init(n_pages), "T1 bitmap init");
++
++    // 8 rows hitting only pages 0 and 2 (with duplicates and consecutive hits).
++    const std::vector<int32_t> batch1 = { 0, 1, 2, 3, 8, 9, 0, 8 };
++    llama_ple_prefetch_plan p1;
++    CHECK(plan_and_commit_ok(cfg, batch1.data(), batch1.size(), &bm, p1), "T1 batch1 committed");
++    check_stats_invariants(p1, cfg.page_size, "T1 batch1 invariants");
++    CHECK(p1.stats.used_bitmap, "T1 batch1 used bitmap");
++    CHECK(p1.stats.pages_fresh == 2, "T1 batch1 emits 2 unique pages");
++    CHECK(p1.stats.pages_skipped_bitmap == 0, "T1 batch1 cold bitmap skips 0");
++    CHECK(p1.stats.pages_deduped_intrabatch == 6, "T1 batch1 intrabatch dedups 6");
++    CHECK(p1.stats.merged_ranges == 2, "T1 batch1 emits 2 non-adjacent ranges (page 0 and page 2)");
++    CHECK(p1.ranges[0].offset == 0 && p1.ranges[0].length == 4096, "T1 range0 is page 0");
++    CHECK(p1.ranges[1].offset == 8192 && p1.ranges[1].length == 4096, "T1 range1 is page 2");
++
++    // Repeat batch: with bitmap dedup enabled, zero fresh pages & zero ranges.
++    llama_ple_prefetch_plan p2;
++    (void) plan_and_commit_ok(cfg, batch1.data(), batch1.size(), falsify_no_dedup ? nullptr : &bm, p2);
++    check_stats_invariants(p2, cfg.page_size, "T1 batch2 invariants");
++    CHECK(p2.stats.pages_fresh == 0, "T1 repeat batch must emit 0 fresh pages");
++    CHECK(p2.stats.pages_skipped_bitmap == 2, "T1 repeat batch skips 2 distinct bitmap pages");
++    CHECK(p2.stats.pages_skipped == p2.stats.pages_touched, "T1 repeat batch skips all touched visits");
++    CHECK(p2.ranges.empty(), "T1 repeat batch must emit 0 ranges");
++
++    // Third batch introducing 1 new page (row 4 -> page 1), plus already-seen pages 0 & 2.
++    const std::vector<int32_t> batch3 = { 0, 4, 8, 1 };
++    llama_ple_prefetch_plan p3;
++    CHECK(plan_and_commit_ok(cfg, batch3.data(), batch3.size(), &bm, p3), "T1 batch3 committed");
++    check_stats_invariants(p3, cfg.page_size, "T1 batch3 invariants");
++    CHECK(p3.stats.pages_fresh == 1, "T1 batch3 emits only page 1");
++    CHECK(p3.stats.pages_skipped_bitmap == 2, "T1 batch3 skips pages 0 and 2");
++    CHECK(p3.stats.merged_ranges == 1 && p3.ranges[0].offset == 4096 && p3.ranges[0].length == 4096, "T1 batch3 range is page 1");
++}
++
++// T2: Unaligned base address and multi-page rows spanning page boundaries.
++static void test_t2_unaligned_and_multipage_rows() {
++    llama_ple_prefetch_config cfg{};
++    cfg.base_addr     = 0x0000000200000F00ULL; // +3840 bytes inside first page
++    cfg.n_table_rows  = 16;
++    cfg.row_bytes     = 5000; // spans 2 or 3 pages depending on offset
++    cfg.row_stride    = 5120; // strided
++    cfg.table_bytes   = (cfg.n_table_rows - 1) * cfg.row_stride + cfg.row_bytes;
++    cfg.page_size     = 4096;
++    cfg.min_rows_once = 1;
++    cfg.advise_once   = true;
++
++    uint64_t aligned_base = 0;
++    uint64_t n_pages      = 0;
++    CHECK(llama_ple_compute_page_span(cfg, aligned_base, n_pages), "T2 span ok");
++    CHECK(aligned_base == 0x0000000200000000ULL, "T2 aligned_base rounded down");
++
++    // Row 0 covers [3840, 8840) => pages 0, 1, 2 (3 pages, 12288 bytes).
++    const std::vector<int32_t> r0 = { 0 };
++    llama_ple_prefetch_plan p;
++    llama_ple_plan_prefetch(cfg, r0.data(), r0.size(), nullptr, nullptr, 0, p);
++    check_stats_invariants(p, cfg.page_size, "T2 invariants");
++    CHECK(p.stats.pages_fresh == 3, "T2 row 0 spans 3 pages");
++    CHECK(p.stats.merged_ranges == 1, "T2 row 0 coalesces to 1 range");
++    CHECK(p.ranges[0].offset == 0 && p.ranges[0].length == 12288, "T2 range covers [0, 12288)");
++}
++
++// T3: Adjacent and overlapping range sorting & coalescing.
++static void test_t3_sort_and_merge(bool falsify_no_merge) {
++    llama_ple_prefetch_config cfg{};
++    cfg.base_addr     = 0x0000000300000000ULL;
++    cfg.n_table_rows  = 100;
++    cfg.row_bytes     = 4096;
++    cfg.row_stride    = 4096;
++    cfg.table_bytes   = cfg.n_table_rows * cfg.row_bytes;
++    cfg.page_size     = 4096;
++    cfg.min_rows_once = 1;
++    cfg.advise_once   = false;
++
++    // Deliberately unsorted rows forming two runs: [2..5] and [10..12], plus duplicates.
++    const std::vector<int32_t> rows = { 12, 4, 2, 10, 5, 3, 4, 11, 2, 12 };
++    llama_ple_prefetch_plan p;
++    llama_ple_plan_prefetch(cfg, rows.data(), rows.size(), nullptr, nullptr, 0, p);
++    check_stats_invariants(p, cfg.page_size, "T3 invariants");
++    if (falsify_no_merge) {
++        // Inject unmerged fragmented output to verify the check fails deterministically.
++        p.ranges.clear();
++        for (uint64_t pg : { 2ULL, 3ULL, 4ULL, 5ULL, 10ULL, 11ULL, 12ULL }) {
++            p.ranges.push_back({ pg * 4096ULL, 4096ULL });
++        }
++        p.stats.merged_ranges = static_cast<uint64_t>(p.ranges.size());
++    }
++    CHECK(p.stats.unique_batch_pages == 7, "T3 7 unique pages");
++    CHECK(p.stats.merged_ranges == 2, "T3 coalesced into 2 sorted ranges");
++    if (p.ranges.size() >= 2) {
++        CHECK(p.ranges[0].offset == 2 * 4096ULL && p.ranges[0].length == 4 * 4096ULL, "T3 run 0 is [2..5]");
++        CHECK(p.ranges[1].offset == 10 * 4096ULL && p.ranges[1].length == 3 * 4096ULL, "T3 run 1 is [10..12]");
++    }
++}
++
++// T4: Large offsets >4 GiB (64-bit safety) & near-UINT64_MAX overflow rejection.
++static void test_t4_large_64bit_offsets_and_overflow(bool falsify_32bit_trunc) {
++    constexpr uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
++    llama_ple_prefetch_config cfg{};
++    cfg.base_addr     = 0x0000010000000000ULL;
++    cfg.row_bytes     = 4096;
++    cfg.row_stride    = 4096;
++    cfg.n_table_rows  = (12ULL * kGiB) / 4096ULL; // 3,145,728 rows (12 GiB table)
++    cfg.table_bytes   = cfg.n_table_rows * cfg.row_bytes;
++    cfg.page_size     = 4096;
++    cfg.min_rows_once = 1;
++    cfg.advise_once   = false;
++
++    const int32_t hi_row = static_cast<int32_t>((9ULL * kGiB) / 4096ULL); // offset = 9 GiB > 4 GiB
++    const std::vector<int32_t> rows = { hi_row, hi_row + 1 };
++    llama_ple_prefetch_plan p;
++    llama_ple_plan_prefetch(cfg, rows.data(), rows.size(), nullptr, nullptr, 0, p);
++    check_stats_invariants(p, cfg.page_size, "T4 invariants");
++    CHECK(p.stats.merged_ranges == 1, "T4 single merged range at >4 GiB");
++    uint64_t observed_offset = p.ranges.empty() ? 0 : p.ranges[0].offset;
++    if (falsify_32bit_trunc) {
++        observed_offset = static_cast<uint64_t>(static_cast<uint32_t>(observed_offset));
++    }
++    CHECK(observed_offset == 9ULL * kGiB, "T4 64-bit offset preserved without 32-bit truncation");
++    CHECK(p.ranges.size() == 1 && p.ranges[0].length == 8192ULL, "T4 merged length is 8192 bytes");
++
++    // Near-UINT64_MAX base + table_bytes must fail span computation cleanly without wraparound.
++    llama_ple_prefetch_config ovf = cfg;
++    ovf.base_addr   = std::numeric_limits<uint64_t>::max() - 2048ULL;
++    ovf.table_bytes = 8192ULL;
++    uint64_t ab = 0, np = 0;
++    CHECK(!llama_ple_compute_page_span(ovf, ab, np), "T4 overflow span rejected");
++    llama_ple_prefetch_plan p_ovf;
++    llama_ple_plan_prefetch(ovf, rows.data(), rows.size(), nullptr, nullptr, 0, p_ovf);
++    CHECK(p_ovf.stats.invalid_rows == rows.size() && p_ovf.ranges.empty(), "T4 overflow plan rejects all rows");
++}
++
++// T5: Bitmap reset on force_reset=true & Windows memory-pressure heuristic.
++static void test_t5_bitmap_reset_and_pressure(bool falsify_no_reset) {
++    CHECK(llama_ple_win_memory_pressure(0, 0, 0), "T5 unknown total -> pressure");
++    CHECK(llama_ple_win_memory_pressure(30ULL << 30, 64ULL << 30, 92u), "T5 load >= 92% -> pressure");
++    CHECK(llama_ple_win_memory_pressure(3ULL << 30, 64ULL << 30, 50u), "T5 avail < 4 GiB -> pressure");
++    CHECK(!llama_ple_win_memory_pressure(20ULL << 30, 64ULL << 30, 65u), "T5 20/64 GiB @ 65% -> healthy");
++    CHECK(llama_ple_win_memory_pressure(1ULL << 30, 16ULL << 30, 70u), "T5 1/16 GiB (<10%) -> pressure");
++    CHECK(!llama_ple_win_memory_pressure(2ULL << 30, 16ULL << 30, 70u), "T5 2/16 GiB (>=10%) -> healthy");
++
++    llama_ple_prefetch_config cfg{};
++    cfg.base_addr     = 0x0000000400000000ULL;
++    cfg.n_table_rows  = 128;
++    cfg.row_bytes     = 4096;
++    cfg.row_stride    = 4096;
++    cfg.table_bytes   = cfg.n_table_rows * cfg.row_bytes;
++    cfg.page_size     = 4096;
++    cfg.min_rows_once = 2;
++    cfg.advise_once   = true;
++
++    llama_ple_page_bitmap bm;
++    CHECK(bm.init(128), "T5 bitmap init");
++    const std::vector<int32_t> rows = { 1, 2, 5 };
++
++    llama_ple_prefetch_plan p1, p2, p3;
++    CHECK(plan_and_commit_ok(cfg, rows.data(), rows.size(), &bm, p1), "T5 initial commit");
++    CHECK(p1.stats.pages_fresh == 3 && p1.epoch == 0, "T5 initial batch emits 3 pages in epoch 0");
++
++    (void) plan_and_commit_ok(cfg, rows.data(), rows.size(), &bm, p2);
++    CHECK(p2.stats.pages_fresh == 0 && p2.stats.pages_skipped_bitmap == 3, "T5 warm batch emits 0 pages");
++
++    cfg.force_reset = !falsify_no_reset;
++    CHECK(plan_and_commit_ok(cfg, rows.data(), rows.size(), &bm, p3), "T5 reset commit");
++    check_stats_invariants(p3, cfg.page_size, "T5 reset invariants");
++    CHECK(p3.stats.bitmap_reset, "T5 bitmap_reset flag set");
++    CHECK(p3.epoch == 1, "T5 reset advances epoch to 1");
++    CHECK(p3.stats.pages_fresh == 3, "T5 after reset re-emits all 3 pages");
++}
++
++// T6: Bitmap allocation cap and undersized external bitmap fallback.
++static void test_t6_bitmap_cap_and_fallback() {
++    CHECK(llama_ple_bitmap_words_for_pages(0) == 0, "T6 zero pages -> 0 words");
++    CHECK(llama_ple_bitmap_words_for_pages(64, 1) == 1, "T6 64 pages fits 1 word");
++    CHECK(llama_ple_bitmap_words_for_pages(65, 1) == 0, "T6 65 pages exceeds cap of 1 word");
++
++    llama_ple_page_bitmap tiny;
++    CHECK(tiny.init(64, 1), "T6 tiny init ok");
++    CHECK(!tiny.init(65, 1), "T6 capped init returns false");
++    CHECK(!tiny.valid(), "T6 failed init leaves bitmap invalid");
++
++    // External bitmap too small for 128 pages -> cleanly disables bitmap, still dedups intra-batch.
++    llama_ple_bitmap_state ext_state;
++    std::atomic<uint64_t> one_word[1]{};
++    llama_ple_prefetch_config cfg{};
++    cfg.base_addr     = 0x0000000500000000ULL;
++    cfg.n_table_rows  = 128;
++    cfg.row_bytes     = 4096;
++    cfg.row_stride    = 4096;
++    cfg.table_bytes   = cfg.n_table_rows * cfg.row_bytes;
++    cfg.page_size     = 4096;
++    cfg.min_rows_once = 1;
++    cfg.advise_once   = true;
++
++    const std::vector<int32_t> rows = { 10, 10, 11 };
++    llama_ple_prefetch_plan p;
++    llama_ple_plan_prefetch(cfg, rows.data(), rows.size(), &ext_state, one_word, 1, p);
++    check_stats_invariants(p, cfg.page_size, "T6 fallback invariants");
++    CHECK(!p.stats.used_bitmap, "T6 undersized bitmap disabled cleanly");
++    CHECK(p.stats.pages_fresh == 2 && p.stats.merged_ranges == 1, "T6 still dedups & merges intra-batch");
++    CHECK(p.stats.pages_skipped_bitmap == 0 && p.stats.pages_deduped_intrabatch == 1,
++          "T6 intra-batch dup not counted as bitmap skip");
++}
++
++// T7: LLAMA_PLE_ADVISE_ONCE=0 kill-switch and sub-threshold decode batch.
++static void test_t7_killswitch_and_decode_threshold(bool falsify_ignore_killswitch) {
++    llama_ple_prefetch_config cfg{};
++    cfg.base_addr     = 0x0000000600000000ULL;
++    cfg.n_table_rows  = 64;
++    cfg.row_bytes     = 4096;
++    cfg.row_stride    = 4096;
++    cfg.table_bytes   = cfg.n_table_rows * cfg.row_bytes;
++    cfg.page_size     = 4096;
++    cfg.min_rows_once = 4;
++    cfg.advise_once   = true;
++
++    llama_ple_page_bitmap bm;
++    CHECK(bm.init(64), "T7 bitmap init");
++    const std::vector<int32_t> rows = { 3, 4, 5, 6 };
++    llama_ple_prefetch_plan p1, p2, p3;
++
++    CHECK(plan_and_commit_ok(cfg, rows.data(), rows.size(), &bm, p1), "T7 initial commit");
++    CHECK(p1.stats.used_bitmap && p1.stats.pages_fresh == 4, "T7 initial batch marks bitmap");
++
++    // Kill-switch OFF (LLAMA_PLE_ADVISE_ONCE=0): must NOT suppress previously marked pages.
++    cfg.advise_once = falsify_ignore_killswitch ? true : false;
++    (void) plan_and_commit_ok(cfg, rows.data(), rows.size(), &bm, p2);
++    check_stats_invariants(p2, cfg.page_size, "T7 kill-switch invariants");
++    CHECK(!p2.stats.used_bitmap, "T7 kill-switch disables bitmap");
++    CHECK(p2.stats.pages_fresh == 4 && p2.stats.merged_ranges == 1, "T7 kill-switch re-emits all 4 pages");
++
++    // Re-enable advise_once, but send a decode-sized batch (< min_rows_once): bitmap stays inert.
++    cfg.advise_once = true;
++    const std::vector<int32_t> dec_rows = { 3, 4 };
++    (void) plan_and_commit_ok(cfg, dec_rows.data(), dec_rows.size(), &bm, p3);
++    check_stats_invariants(p3, cfg.page_size, "T7 decode invariants");
++    CHECK(!p3.stats.used_bitmap && p3.stats.pages_fresh == 2 && p3.stats.pages_skipped_bitmap == 0,
++          "T7 decode batch bypasses bitmap");
++}
++
++// T8: Invalid bounds, negative row ids, non-pow2 page size, and stride overflow.
++static void test_t8_bounds_and_invalid_inputs(bool falsify_bad_bounds) {
++    llama_ple_prefetch_config cfg{};
++    cfg.base_addr     = 0x0000000700000000ULL;
++    cfg.n_table_rows  = 16;
++    cfg.row_bytes     = 4096;
++    cfg.row_stride    = 4096;
++    cfg.table_bytes   = cfg.n_table_rows * cfg.row_bytes;
++    cfg.page_size     = 4096;
++    cfg.min_rows_once = 1;
++    cfg.advise_once   = false;
++
++    const std::vector<int32_t> rows = { -1, 0, 16, 1000, 15, std::numeric_limits<int32_t>::min() };
++    llama_ple_prefetch_plan p;
++    llama_ple_plan_prefetch(cfg, rows.data(), rows.size(), nullptr, nullptr, 0, p);
++    check_stats_invariants(p, cfg.page_size, "T8 invariants");
++    if (falsify_bad_bounds) {
++        p.stats.invalid_rows = 0;
++    }
++    CHECK(p.stats.valid_rows == 2 && p.stats.invalid_rows == 4, "T8 rejects 4 invalid rows");
++    CHECK(p.stats.pages_fresh == 2, "T8 emits only rows 0 and 15");
++
++    // Non-power-of-two page size rejected.
++    llama_ple_prefetch_config bad_pg = cfg;
++    bad_pg.page_size = 3000;
++    llama_ple_prefetch_plan p_bad;
++    llama_ple_plan_prefetch(bad_pg, rows.data(), rows.size(), nullptr, nullptr, 0, p_bad);
++    CHECK(p_bad.stats.valid_rows == 0 && p_bad.stats.invalid_rows == rows.size() && p_bad.ranges.empty(),
++          "T8 non-pow2 page size rejected");
++}
++
++// T9: Multi-threaded concurrent two-phase plan/commit over shared bitmap.
++// Because plan() is read-only (no eager fetch_or before OS call), concurrent
++// cold threads may redundantly prefetch the same page (claims >= 1), and once
++// all threads commit, a repeat batch must skip every single page.
++static void test_t9_multithread_concurrency() {
++    constexpr uint64_t kPages = 16384;
++    llama_ple_prefetch_config cfg{};
++    cfg.base_addr     = 0x0000000800000000ULL;
++    cfg.n_table_rows  = kPages;
++    cfg.row_bytes     = 4096;
++    cfg.row_stride    = 4096;
++    cfg.table_bytes   = kPages * 4096ULL;
++    cfg.page_size     = 4096;
++    cfg.min_rows_once = 1;
++    cfg.advise_once   = true;
++
++    llama_ple_page_bitmap bm;
++    CHECK(bm.init(kPages), "T9 bitmap init");
++
++    constexpr int kThreads = 8;
++    std::vector<int32_t> all_rows(kPages);
++    for (uint64_t i = 0; i < kPages; ++i) {
++        all_rows[static_cast<size_t>(i)] = static_cast<int32_t>((i * 40503ULL) % kPages);
++    }
++
++    std::atomic<uint64_t> bad_invariants{0};
++    std::vector<std::atomic<uint32_t>> claims(kPages);
++    for (auto & c : claims) {
++        c.store(0, std::memory_order_relaxed);
++    }
++
++    std::vector<std::thread> workers;
++    workers.reserve(kThreads);
++    for (int t = 0; t < kThreads; ++t) {
++        workers.emplace_back([&, t]() {
++            std::vector<int32_t> rows;
++            rows.reserve(kPages);
++            for (uint64_t i = 0; i < kPages; ++i) {
++                rows.push_back(all_rows[(static_cast<size_t>(i) + static_cast<size_t>(t) * 2049u) % kPages]);
++            }
++            llama_ple_prefetch_plan p;
++            std::vector<uint64_t> scratch_skip;
++            (void) plan_and_commit_ok(cfg, rows.data(), rows.size(), &bm, p, &scratch_skip);
++            const auto & s = p.stats;
++            if (s.pages_touched != s.pages_fresh + s.pages_skipped ||
++                s.pages_skipped != s.pages_skipped_bitmap + s.pages_deduped_intrabatch ||
++                s.pages_fresh != s.unique_batch_pages ||
++                s.merged_ranges != static_cast<uint64_t>(p.ranges.size())) {
++                bad_invariants.fetch_add(1, std::memory_order_relaxed);
++            }
++            for (const auto & r : p.ranges) {
++                const uint64_t p0 = r.offset / cfg.page_size;
++                const uint64_t cnt = r.length / cfg.page_size;
++                for (uint64_t pg = p0; pg < p0 + cnt; ++pg) {
++                    claims[static_cast<size_t>(pg)].fetch_add(1, std::memory_order_relaxed);
++                }
++            }
++        });
++    }
++    for (auto & w : workers) {
++        w.join();
++    }
++
++    CHECK(bad_invariants.load() == 0, "T9 all thread stats invariants hold");
++    uint64_t missed = 0;
++    for (uint64_t pg = 0; pg < kPages; ++pg) {
++        if (claims[static_cast<size_t>(pg)].load() < 1u) {
++            ++missed;
++        }
++    }
++    CHECK(missed == 0, "T9 every page prefetched at least once across 8 concurrent threads");
++
++    // Follow-up batch after all commits must skip every single page.
++    llama_ple_prefetch_plan p_warm;
++    (void) plan_and_commit_ok(cfg, all_rows.data(), all_rows.size(), &bm, p_warm);
++    check_stats_invariants(p_warm, cfg.page_size, "T9 warm invariants");
++    CHECK(p_warm.stats.pages_fresh == 0 && p_warm.stats.pages_skipped_bitmap == kPages,
++          "T9 post-commit warm batch skips all pages");
++}
++
++// T10: Realistic 65k-row ubatch simulation (cold batch coalesced, warm batch zero ranges).
++static void test_t10_realistic_65k_ubatch() {
++    constexpr uint64_t kRows = 200000;
++    constexpr uint64_t kRowBytes = 1024;
++    llama_ple_prefetch_config cfg{};
++    cfg.base_addr     = 0x0000020000000000ULL;
++    cfg.n_table_rows  = kRows;
++    cfg.row_bytes     = kRowBytes;
++    cfg.row_stride    = kRowBytes;
++    cfg.table_bytes   = kRows * kRowBytes;
++    cfg.page_size     = 4096;
++    cfg.min_rows_once = 4096;
++    cfg.advise_once   = true;
++
++    uint64_t aligned_base = 0, n_pages = 0;
++    CHECK(llama_ple_compute_page_span(cfg, aligned_base, n_pages), "T10 span ok");
++    llama_ple_page_bitmap bm;
++    CHECK(bm.init(n_pages), "T10 bitmap init");
++
++    constexpr size_t kBatch = 65536;
++    std::vector<int32_t> batch(kBatch);
++    uint64_t rng = 0x9E3779B97F4A7C15ULL;
++    for (size_t i = 0; i < kBatch; ++i) {
++        rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
++        batch[i] = static_cast<int32_t>((rng >> 32) % 32768u);
++    }
++
++    std::vector<uint64_t> scratch_skip;
++    llama_ple_prefetch_plan p1, p2;
++    CHECK(plan_and_commit_ok(cfg, batch.data(), batch.size(), &bm, p1, &scratch_skip), "T10 cold commit");
++    check_stats_invariants(p1, cfg.page_size, "T10 cold ubatch invariants");
++    CHECK(p1.stats.merged_ranges < p1.stats.pages_fresh, "T10 coalescing reduces range count below fresh pages");
++    CHECK(p1.stats.pages_fresh <= 8192, "T10 bounded to distinct pages in active row working set");
++    CHECK(p1.stats.pages_skipped_bitmap == 0, "T10 cold ubatch skips 0 bitmap pages");
++
++    (void) plan_and_commit_ok(cfg, batch.data(), batch.size(), &bm, p2, &scratch_skip);
++    check_stats_invariants(p2, cfg.page_size, "T10 warm ubatch invariants");
++    CHECK(p2.stats.pages_fresh == 0 && p2.stats.merged_ranges == 0, "T10 warm ubatch emits 0 fresh pages and 0 ranges");
++    CHECK(p2.stats.pages_skipped == kBatch, "T10 warm ubatch skips all 65536 touched page visits");
++    CHECK(p2.stats.pages_skipped_bitmap == p1.stats.pages_fresh,
++          "T10 warm ubatch bitmap-skipped distinct pages equals cold fresh pages");
++}
++
++// T11 (P2-1): Transient OS failure MUST NOT poison bitmap:
++//   fail -> retry same batch -> success -> subsequent batch suppressed.
++static void test_t11_os_failure_no_poison(bool falsify_poison_on_fail) {
++    llama_ple_prefetch_config cfg{};
++    cfg.base_addr     = 0x0000030000000000ULL;
++    cfg.n_table_rows  = 128;
++    cfg.row_bytes     = 1024;
++    cfg.row_stride    = 1024;
++    cfg.table_bytes   = cfg.n_table_rows * cfg.row_bytes;
++    cfg.page_size     = 4096;
++    cfg.min_rows_once = 4;
++    cfg.advise_once   = true;
++
++    llama_ple_page_bitmap bm;
++    CHECK(bm.init(32), "T11 bitmap init");
++    const std::vector<int32_t> batch = { 0, 1, 8, 9 }; // pages 0 and 2
++
++    // Step 1: OS call fails (API unavailable or PrefetchVirtualMemory returns FALSE).
++    llama_ple_prefetch_plan p_fail;
++    llama_ple_prefetch_submit_result sr_fail{};
++    llama_ple_census_counters census{};
++    int calls_step1 = 0;
++    const bool committed1 = llama_ple_execute_prefetch_plan(
++            cfg, batch.data(), batch.size(),
++            &bm.state(), bm.data(), bm.word_count(),
++            [&](const std::vector<llama_ple_page_range> & ranges) {
++                ++calls_step1;
++                return fake_submit_fail(ranges);
++            },
++            p_fail, sr_fail, &census);
++    if (falsify_poison_on_fail) {
++        // Simulate legacy eager fetch_or poisoning the bitmap despite OS failure.
++        (void) llama_ple_commit_prefetch_plan(bm.state(), bm.data(), bm.word_count(), p_fail.epoch, p_fail.planned_pages);
++    }
++    check_stats_invariants(p_fail, cfg.page_size, "T11 fail invariants");
++    CHECK(calls_step1 == 1, "T11 step1 attempted OS submit once");
++    CHECK(!sr_fail.ok && !committed1, "T11 step1 failed and did not commit");
++    CHECK(census.advise_calls == 0 && census.os_calls == 0 && census.advise_skipped == 0,
++          "T11 step1 OS failure does not inflate census");
++
++    // Step 2: Retry exact same batch - OS now succeeds; pages 0 and 2 MUST be retried.
++    llama_ple_prefetch_plan p_retry;
++    llama_ple_prefetch_submit_result sr_retry{};
++    int calls_step2 = 0;
++    const bool committed2 = llama_ple_execute_prefetch_plan(
++            cfg, batch.data(), batch.size(),
++            &bm.state(), bm.data(), bm.word_count(),
++            [&](const std::vector<llama_ple_page_range> & ranges) {
++                ++calls_step2;
++                return fake_submit_ok(ranges, cfg.page_size);
++            },
++            p_retry, sr_retry, &census);
++    check_stats_invariants(p_retry, cfg.page_size, "T11 retry invariants");
++    CHECK(p_retry.stats.pages_fresh == 2 && p_retry.stats.pages_skipped_bitmap == 0,
++          "T11 retry re-emits both pages after prior OS failure");
++    CHECK(calls_step2 == 1 && sr_retry.ok && committed2, "T11 retry succeeds and commits");
++    CHECK(census.advise_calls == 2 && census.os_calls == 1 && census.advise_skipped == 0,
++          "T11 retry records submitted pages in census");
++
++    // Step 3: Repeat same batch after success - MUST be suppressed (0 OS calls).
++    llama_ple_prefetch_plan p_warm;
++    llama_ple_prefetch_submit_result sr_warm{};
++    int calls_step3 = 0;
++    const bool committed3 = llama_ple_execute_prefetch_plan(
++            cfg, batch.data(), batch.size(),
++            &bm.state(), bm.data(), bm.word_count(),
++            [&](const std::vector<llama_ple_page_range> & ranges) {
++                ++calls_step3;
++                return fake_submit_ok(ranges, cfg.page_size);
++            },
++            p_warm, sr_warm, &census);
++    check_stats_invariants(p_warm, cfg.page_size, "T11 warm invariants");
++    CHECK(calls_step3 == 0 && !committed3 && sr_warm.ok, "T11 warm batch makes 0 OS calls");
++    CHECK(p_warm.stats.pages_fresh == 0 && p_warm.stats.pages_skipped_bitmap == 2,
++          "T11 warm batch suppresses both pages after successful commit");
++    CHECK(census.advise_calls == 2 && census.os_calls == 1 && census.advise_skipped == 2,
++          "T11 warm batch census records 2 skipped distinct pages");
++}
++
++// T12 (P2-2): Atomic force_reset epoch boundary & concurrency tests.
++static void test_t12_reset_epoch_and_concurrency(bool falsify_reset_race) {
++    llama_ple_prefetch_config cfg{};
++    cfg.base_addr     = 0x0000040000000000ULL;
++    cfg.n_table_rows  = 256;
++    cfg.row_bytes     = 4096;
++    cfg.row_stride    = 4096;
++    cfg.table_bytes   = cfg.n_table_rows * cfg.row_bytes;
++    cfg.page_size     = 4096;
++    cfg.min_rows_once = 2;
++    cfg.advise_once   = true;
++
++    // T12a: Fixed interleaving - reset occurs between plan() and commit().
++    {
++        llama_ple_page_bitmap bm;
++        CHECK(bm.init(256), "T12a bitmap init");
++        const std::vector<int32_t> batch = { 1, 3, 5 };
++
++        llama_ple_prefetch_plan plan1;
++        llama_ple_plan_prefetch(cfg, batch.data(), batch.size(), &bm.state(), bm.data(), bm.word_count(), plan1);
++        check_stats_invariants(plan1, cfg.page_size, "T12a plan1 invariants");
++        CHECK(plan1.epoch == 0 && plan1.stats.pages_fresh == 3, "T12a plan1 in epoch 0");
++
++        // Concurrent/interleaved reset advances epoch to 1 before plan1 commits.
++        CHECK(llama_ple_reset_bitmap(bm.state(), bm.data(), bm.word_count()), "T12a reset ok");
++        CHECK(bm.state().current_epoch() == 1, "T12a epoch advanced to 1");
++
++        // Stale commit from epoch 0 MUST be rejected (unless falsify bypasses epoch check).
++        const uint64_t commit_epoch = falsify_reset_race ? bm.state().current_epoch() : plan1.epoch;
++        const bool stale_committed = llama_ple_commit_prefetch_plan(
++                bm.state(), bm.data(), bm.word_count(), commit_epoch, plan1.planned_pages);
++        CHECK(!stale_committed, "T12a stale-epoch commit rejected after reset");
++
++        // New plan in epoch 1 MUST NOT see stale marks from epoch 0.
++        llama_ple_prefetch_plan plan2;
++        llama_ple_plan_prefetch(cfg, batch.data(), batch.size(), &bm.state(), bm.data(), bm.word_count(), plan2);
++        check_stats_invariants(plan2, cfg.page_size, "T12a plan2 invariants");
++        CHECK(plan2.epoch == 1 && plan2.stats.pages_fresh == 3 && plan2.stats.pages_skipped_bitmap == 0,
++              "T12a post-reset plan re-emits all 3 pages (no stale mark)");
++
++        // Valid commit in epoch 1 succeeds and suppresses subsequent batch.
++        CHECK(llama_ple_commit_prefetch_plan(
++                bm.state(), bm.data(), bm.word_count(), plan2.epoch, plan2.planned_pages),
++              "T12a epoch-1 commit succeeds");
++        llama_ple_prefetch_plan plan3;
++        llama_ple_plan_prefetch(cfg, batch.data(), batch.size(), &bm.state(), bm.data(), bm.word_count(), plan3);
++        CHECK(plan3.stats.pages_fresh == 0 && plan3.stats.pages_skipped_bitmap == 3,
++              "T12a epoch-1 warm batch skips all 3 pages");
++    }
++
++    // T12b: Fixed interleaving - concurrent reset across 3 distinct 64-bit words
++    // must never expose a half-cleared snapshot to a concurrent plan().
++    {
++        llama_ple_page_bitmap bm;
++        CHECK(bm.init(256), "T12b bitmap init");
++        const std::vector<int32_t> batch = { 0, 64, 128 }; // words 0, 1, 2
++        for (int iter = 0; iter < 64; ++iter) {
++            // Seed all 3 words in current epoch.
++            llama_ple_prefetch_plan seed;
++            CHECK(plan_and_commit_ok(cfg, batch.data(), batch.size(), &bm, seed), "T12b seed");
++            const uint64_t pre_epoch = seed.epoch;
++
++            std::atomic<int> ready{0};
++            std::atomic<bool> go{false};
++            llama_ple_prefetch_plan obs;
++
++            std::thread t_reset([&]() {
++                ready.fetch_add(1, std::memory_order_release);
++                while (!go.load(std::memory_order_acquire)) {}
++                (void) llama_ple_reset_bitmap(bm.state(), bm.data(), bm.word_count());
++            });
++            std::thread t_plan([&]() {
++                ready.fetch_add(1, std::memory_order_release);
++                while (!go.load(std::memory_order_acquire)) {}
++                llama_ple_plan_prefetch(cfg, batch.data(), batch.size(), &bm.state(), bm.data(), bm.word_count(), obs);
++            });
++            while (ready.load(std::memory_order_acquire) < 2) {}
++            go.store(true, std::memory_order_release);
++            t_reset.join();
++            t_plan.join();
++
++            // Either plan ran strictly BEFORE reset (epoch==pre_epoch, fresh=0, skip=3)
++            // or strictly AFTER reset (epoch==pre_epoch+1, fresh=3, skip=0).
++            // Never a partial half-cleared mix!
++            const bool saw_before = (obs.epoch == pre_epoch &&
++                                     obs.stats.pages_fresh == 0 &&
++                                     obs.stats.pages_skipped_bitmap == 3);
++            const bool saw_after  = (obs.epoch == pre_epoch + 1 &&
++                                     obs.stats.pages_fresh == 3 &&
++                                     obs.stats.pages_skipped_bitmap == 0);
++            CHECK(saw_before || saw_after, "T12b plan sees atomic all-or-nothing reset boundary");
++        }
++    }
++
++    // T12c: Multi-threaded concurrent plan/commit + periodic force_reset stress.
++    {
++        constexpr uint64_t kPages = 1024;
++        llama_ple_prefetch_config scfg = cfg;
++        scfg.n_table_rows = kPages;
++        scfg.table_bytes  = kPages * 4096ULL;
++
++        llama_ple_page_bitmap bm;
++        CHECK(bm.init(kPages), "T12c bitmap init");
++
++        std::atomic<uint64_t> bad_inv{0};
++        std::atomic<uint64_t> total_resets{0};
++        std::vector<std::thread> threads;
++
++        for (int t = 0; t < 4; ++t) {
++            threads.emplace_back([&, t]() {
++                std::vector<int32_t> rows;
++                rows.reserve(128);
++                for (int r = 0; r < 128; ++r) {
++                    rows.push_back(static_cast<int32_t>(static_cast<uint64_t>(t * 173 + r * 7) % kPages));
++                }
++                std::vector<uint64_t> scratch;
++                for (int it = 0; it < 40; ++it) {
++                    llama_ple_prefetch_plan p;
++                    llama_ple_prefetch_submit_result sr{};
++                    (void) llama_ple_execute_prefetch_plan(
++                            scfg, rows.data(), rows.size(),
++                            &bm.state(), bm.data(), bm.word_count(),
++                            [&](const std::vector<llama_ple_page_range> & ranges) {
++                                return fake_submit_ok(ranges, scfg.page_size);
++                            },
++                            p, sr, nullptr, &scratch);
++                    const auto & s = p.stats;
++                    if (s.pages_touched != s.pages_fresh + s.pages_skipped ||
++                        s.pages_skipped != s.pages_skipped_bitmap + s.pages_deduped_intrabatch ||
++                        s.pages_fresh != s.unique_batch_pages) {
++                        bad_inv.fetch_add(1, std::memory_order_relaxed);
++                    }
++                }
++            });
++        }
++        for (int rt = 0; rt < 2; ++rt) {
++            threads.emplace_back([&]() {
++                const std::vector<int32_t> rows = { 0, 64, 128, 512 };
++                llama_ple_prefetch_config rcfg = scfg;
++                rcfg.force_reset = true;
++                for (int it = 0; it < 20; ++it) {
++                    llama_ple_prefetch_plan p;
++                    llama_ple_prefetch_submit_result sr{};
++                    (void) llama_ple_execute_prefetch_plan(
++                            rcfg, rows.data(), rows.size(),
++                            &bm.state(), bm.data(), bm.word_count(),
++                            [&](const std::vector<llama_ple_page_range> & ranges) {
++                                return fake_submit_ok(ranges, rcfg.page_size);
++                            },
++                            p, sr);
++                    if (p.stats.bitmap_reset) {
++                        total_resets.fetch_add(1, std::memory_order_relaxed);
++                    } else {
++                        bad_inv.fetch_add(1, std::memory_order_relaxed);
++                    }
++                }
++            });
++        }
++        for (auto & th : threads) {
++            th.join();
++        }
++        CHECK(bad_inv.load() == 0, "T12c zero invariant violations under concurrent reset+plan+commit");
++        CHECK(bm.state().current_epoch() == total_resets.load(),
++              "T12c epoch equals exact number of completed resets");
++    }
++}
++
++// T13 (P2-3): Unified page-unit Windows census across all 5 states:
++//   OFF, sub-threshold, cold batch, warm batch, reset batch (+ A/B ratio & OS failure).
++static void test_t13_unified_census_five_states() {
++    llama_ple_prefetch_config cfg{};
++    cfg.base_addr     = 0x0000050000000000ULL;
++    cfg.n_table_rows  = 128;
++    cfg.row_bytes     = 1024; // 4 rows per 4 KiB page
++    cfg.row_stride    = 1024;
++    cfg.table_bytes   = cfg.n_table_rows * cfg.row_bytes;
++    cfg.page_size     = 4096;
++    cfg.min_rows_once = 4;
++    cfg.advise_once   = true;
++
++    // 8 row visits touching 2 distinct pages {0, 2} with 6 intra-batch duplicates.
++    const std::vector<int32_t> batch = { 0, 1, 2, 3, 8, 9, 0, 8 };
++    const std::vector<int32_t> small_batch = { 0, 1, 8 }; // < min_rows_once (2 distinct pages, 1 intra-batch dup)
++
++    auto run_state = [&](const llama_ple_prefetch_config & c,
++                         const std::vector<int32_t> &      rows,
++                         llama_ple_page_bitmap *           bm,
++                         bool                              os_ok,
++                         llama_ple_census_counters &       census,
++                         llama_ple_prefetch_plan &         plan) {
++        llama_ple_prefetch_submit_result sr{};
++        (void) llama_ple_execute_prefetch_plan(
++                c, rows.data(), rows.size(),
++                bm ? &bm->state() : nullptr,
++                bm ? bm->data() : nullptr,
++                bm ? bm->word_count() : 0,
++                [&](const std::vector<llama_ple_page_range> & ranges) {
++                    return os_ok ? fake_submit_ok(ranges, c.page_size) : fake_submit_fail(ranges);
++                },
++                plan, sr, &census);
++    };
++
++    // 1. OFF (LLAMA_PLE_ADVISE_ONCE=0): reports submitted distinct pages, 0 skipped, 0 resets.
++    {
++        llama_ple_prefetch_config off_cfg = cfg;
++        off_cfg.advise_once = false;
++        llama_ple_census_counters c{};
++        llama_ple_prefetch_plan p;
++        run_state(off_cfg, batch, nullptr, true, c, p);
++        CHECK(c.advise_calls == 2 && c.advise_skipped == 0 && c.advise_resets == 0 && c.os_calls == 1,
++              "T13 state1 OFF reports 2 submitted pages, 0 bitmap skipped");
++        // Verify legacy OFF arm over 3 identical batches totals 6 submitted pages.
++        run_state(off_cfg, batch, nullptr, true, c, p);
++        run_state(off_cfg, batch, nullptr, true, c, p);
++        CHECK(c.advise_calls == 6 && c.advise_skipped == 0 && c.os_calls == 3,
++              "T13 OFF 3x batches = 6 submitted pages, 0 skipped");
++    }
++
++    // 2. Sub-threshold (decode): intra-batch dedup MUST NOT count as bitmap skipped.
++    {
++        llama_ple_page_bitmap bm;
++        CHECK(bm.init(32), "T13 bitmap init");
++        llama_ple_census_counters c{};
++        llama_ple_prefetch_plan p;
++        run_state(cfg, small_batch, &bm, true, c, p);
++        CHECK(!p.stats.used_bitmap, "T13 state2 sub-threshold bypasses bitmap");
++        CHECK(p.stats.pages_deduped_intrabatch == 1, "T13 state2 tracks intra-batch dup separately");
++        CHECK(c.advise_calls == 2 && c.advise_skipped == 0 && c.advise_resets == 0 && c.os_calls == 1,
++              "T13 state2 sub-threshold reports 2 submitted pages, 0 bitmap skipped");
++    }
++
++    // 3, 4, 5: Cold -> Warm -> Warm -> Reset -> OS-fail (same bitmap, unified page unit).
++    {
++        llama_ple_page_bitmap bm;
++        CHECK(bm.init(32), "T13 ref bitmap init");
++        llama_ple_census_counters c{};
++        llama_ple_prefetch_plan p;
++
++        // 3. Cold batch
++        run_state(cfg, batch, &bm, true, c, p);
++        CHECK(c.advise_calls == 2 && c.advise_skipped == 0 && c.advise_resets == 0 && c.os_calls == 1,
++              "T13 state3 cold batch reports 2 submitted pages, 0 skipped");
++
++        // 4. Warm batch (x2)
++        run_state(cfg, batch, &bm, true, c, p);
++        CHECK(c.advise_calls == 2 && c.advise_skipped == 2 && c.advise_resets == 0 && c.os_calls == 1,
++              "T13 state4 warm batch1 reports 0 new submitted, 2 bitmap skipped");
++        run_state(cfg, batch, &bm, true, c, p);
++        CHECK(c.advise_calls == 2 && c.advise_skipped == 4 && c.advise_resets == 0 && c.os_calls == 1,
++              "T13 state4 warm batch2 accumulates 4 bitmap skipped");
++
++        // A/B consistency: OFF (6 submitted) vs REF (2 submitted) => 3.0x >= 1.25x.
++        CHECK(6ULL * 4ULL >= 5ULL * c.advise_calls, "T13 A/B OFF >= 1.25x REF in same distinct-page unit");
++
++        // 5. Reset batch
++        llama_ple_prefetch_config rcfg = cfg;
++        rcfg.force_reset = true;
++        run_state(rcfg, batch, &bm, true, c, p);
++        CHECK(c.advise_calls == 4 && c.advise_skipped == 4 && c.advise_resets == 1 && c.os_calls == 2,
++              "T13 state5 reset re-submits 2 pages, increments resets to 1, adds 0 skipped");
++
++        // Failed OS batch after another reset must count reset, 0 submitted, 0 skipped.
++        run_state(rcfg, batch, &bm, false, c, p);
++        CHECK(c.advise_calls == 4 && c.advise_skipped == 4 && c.advise_resets == 2 && c.os_calls == 2,
++              "T13 OS-failed reset batch counts reset only (0 submitted, 0 skipped)");
++    }
++}
++
++int main(int argc, char ** argv) {
++    bool falsify_no_dedup       = false;
++    bool falsify_no_merge       = false;
++    bool falsify_32bit_trunc    = false;
++    bool falsify_no_reset       = false;
++    bool falsify_ignore_killsw  = false;
++    bool falsify_bad_bounds     = false;
++    bool falsify_poison_on_fail = false;
++    bool falsify_reset_race     = false;
++
++    for (int i = 1; i < argc; ++i) {
++        if (std::strcmp(argv[i], "--falsify-ple-no-dedup") == 0) {
++            falsify_no_dedup = true;
++        } else if (std::strcmp(argv[i], "--falsify-ple-no-merge") == 0) {
++            falsify_no_merge = true;
++        } else if (std::strcmp(argv[i], "--falsify-ple-32bit-trunc") == 0) {
++            falsify_32bit_trunc = true;
++        } else if (std::strcmp(argv[i], "--falsify-ple-no-reset") == 0) {
++            falsify_no_reset = true;
++        } else if (std::strcmp(argv[i], "--falsify-ple-ignore-killswitch") == 0) {
++            falsify_ignore_killsw = true;
++        } else if (std::strcmp(argv[i], "--falsify-ple-bad-bounds") == 0) {
++            falsify_bad_bounds = true;
++        } else if (std::strcmp(argv[i], "--falsify-ple-poison-on-fail") == 0) {
++            falsify_poison_on_fail = true;
++        } else if (std::strcmp(argv[i], "--falsify-ple-reset-race") == 0) {
++            falsify_reset_race = true;
++        } else {
++            std::fprintf(stderr, "Unknown argument: %s\n", argv[i]);
++            return 2;
++        }
++    }
++
++    test_t1_page_dedup(falsify_no_dedup);
++    test_t2_unaligned_and_multipage_rows();
++    test_t3_sort_and_merge(falsify_no_merge);
++    test_t4_large_64bit_offsets_and_overflow(falsify_32bit_trunc);
++    test_t5_bitmap_reset_and_pressure(falsify_no_reset);
++    test_t6_bitmap_cap_and_fallback();
++    test_t7_killswitch_and_decode_threshold(falsify_ignore_killsw);
++    test_t8_bounds_and_invalid_inputs(falsify_bad_bounds);
++    test_t9_multithread_concurrency();
++    test_t10_realistic_65k_ubatch();
++    test_t11_os_failure_no_poison(falsify_poison_on_fail);
++    test_t12_reset_epoch_and_concurrency(falsify_reset_race);
++    test_t13_unified_census_five_states();
++
++    std::printf("SUMMARY_PLE_PREFETCH_PLAN checks=%d fails=%d\n", g_checks, g_fails);
++    return g_fails == 0 ? 0 : 1;
++}
