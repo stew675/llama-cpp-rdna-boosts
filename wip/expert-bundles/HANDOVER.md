@@ -1,6 +1,9 @@
 # HANDOVER — expert-bundles
 
-**Current state (2027-01-01, session-07-stage6):** Stages 0–5 are complete and **Stage 6 is complete and
+**Current state (2027-01-01, PARKED): the campaign record has been merged into `main` and PARKED by the
+maintainer — it is NOT promoted/folded into the delivery (no block, patch, env, option or release change;
+`wip/expert-bundles/patches/` is a campaign backup only, and the concept needs a rethink before any
+promotion attempt).**  Stages 0–5 are complete and **Stage 6 is complete and
 CLOSED as a negative result** (neutral/vacuous temporal predictor, regressive heat predictor on the spill
 arms).  Code is on `wip/expert-bundles` in `~/llama.cpp` at **`d4ea115b7`** (tree
 `6e9e6740d129a60daf711012b29180dedae0a7d0`), still based on the current delivery/fork release
@@ -52,7 +55,10 @@ the kill switch; `MOE_CPU_MISS_POOL` remains **opt-in default OFF** and non-exac
     **PASS**, `check-shlib-symbols.sh` **PASS 16/16**.  `gate-uma-experts.sh` remains **OWED on gfx1151**
     (same 1-usable-R9700 box limit as Stages 2–5).
 
-## Stage 7 preparation — validation matrix, promotion ask, archive (NEXT)
+## Stage 7 preparation — validation matrix, promotion ask, archive (DEFERRED — PARKED)
+
+**Parked:** do not run Stage 7 or fold/archive before the maintainer explicitly re-opens the campaign.  The
+steps below are kept as the resume checklist for when/if the concept is re-opened and approved.
 
 **Nothing in Stage 7 may create/modify delivery blocks or `patches/` without the maintainer's explicit
 approval** (`AGENTS.md` — *Report findings before shipping*, *ALWAYS ask before creating a new delivery patch
