@@ -1,109 +1,118 @@
 # HANDOVER — expert-bundles
 
-**Current state (2027-01-01, session-06-stage5):** Stage 0 baseline, Stage 1 knob A/Bs + trace analysis,
-Stage 2 logical expert bundles, Stage 3 runtime host-tier bundle layout, Stage 4 paired VRAM arena slots and
-shared residency, and **Stage 5 row-aware / whole-expert CPU/GPU partitioning** are complete and recorded in
-[`MEASUREMENTS.md`](MEASUREMENTS.md) (§2, §3, §3b, §3c, §3d, §3e).  Code is on `wip/expert-bundles` in
-`~/llama.cpp` at **`5dbf49d8c`** (tree `1c4e644d2fa299d2b430681f1d5de730d5ec3f7d`), rebased onto the current
-delivery/fork base **`v20-2836c22f3-r731`** (`rdna-boosts` @ `7ce444991`, tree
-`0015cd45800e8d654cc7e7110953f2c743310b8f`; upstream base `2836c22f3` unchanged).  `patches/` holds the
-campaign backup only (no delivery block work).  The campaign branch's bundle path is **default ON** with
-`MOE_EXPERT_BUNDLE=0` as the kill switch; `MOE_CPU_MISS_POOL` remains **opt-in default OFF** and non-exact
-(`r662`, `r728`, `GREEDY-PURITY.md` §130).
+**Current state (2027-01-01, session-07-stage6):** Stages 0–5 are complete and **Stage 6 is complete and
+CLOSED as a negative result** (neutral/vacuous temporal predictor, regressive heat predictor on the spill
+arms).  Code is on `wip/expert-bundles` in `~/llama.cpp` at **`d4ea115b7`** (tree
+`6e9e6740d129a60daf711012b29180dedae0a7d0`), still based on the current delivery/fork release
+**`v20-2836c22f3-r731`** (`rdna-boosts` @ `7ce444991`, tree `0015cd45800e8d654cc7e7110953f2c743310b8f`;
+upstream base `2836c22f3`).  Delivery campaign branch `wip/expert-bundles` is synced at the
+`session-07-stage6` backup commit (see `patches/MANIFEST.md` / `SNAPSHOTS.tsv`).  No delivery block or
+`patches/` artifact was touched.  The campaign bundle path is **default ON** with `MOE_EXPERT_BUNDLE=0` as
+the kill switch; `MOE_CPU_MISS_POOL` remains **opt-in default OFF** and non-exact (`r662`/`r728`,
+`GREEDY-PURITY.md` §130); `MOE_EXPERT_CACHE_DEDUP` remains default OFF.  Stage 6's
+`MOE_EXPERT_PREDICT*` switches are **default OFF, campaign-docs-only diagnostics**; the Stage 6 code is a
+**drop/no-fold candidate** for Stage 7 (keep only if the maintainer wants the diagnostic on the branch).
 
-## Rebase synced in session-06 (delivery + code)
+## Stage 6 result (what landed and why it is closed)
 
-* Delivery `origin/main` advanced r726 -> r731 (PRs #711-#713, #715, #716).  Delivery branch `wip/expert-bundles`
-  rebased onto `ffc4faca`; the only conflict was `WORKLOG.md` (campaign seed `270101.013` vs main's r727 entry),
-  resolved by keeping main's r727-r731 entries and renumbering the seed entry to `270101.023`.
-* Code branch `wip/expert-bundles` rebased `--onto origin/rdna-boosts` `7ce444991` from old r726 fork tip
-  `d4d3a0e23`; Stage 2-4 auto-merged (commits now `1e7a0e9ba`, `ead461a73`, `680f1b1df`) and Stage 5 sits on top
-  at `5dbf49d8c`.  Build rc 0; post-rebase anchors matched: NemoChonk text plain/MTP-3 **`4423 chars
-  sha=8bfdf91d3633`**, prefill-logit KLD **`-0.000000 / 100.000 %`**.  The new base's CPU-miss pool `auto`
-  pre-gate (PR #716) is untouched: explicit `MOE_CPU_MISS_POOL_PCIE_FRAC=<frac>` still arms immediately.
-  `patches/` previous session-05 series was verified intact before the rebase; session-06 backup re-exports the
-  rebased series against `rdna-boosts` `7ce444991`.
+* **Code (commit `d4ea115b7`, `ggml/src/ggml-cuda/moe-expert-cache.cu` only):** a default-OFF diagnostic
+  (`MOE_EXPERT_PREDICT=1`) that prefetches predicted next-layer routed experts into a bounded private pinned
+  lookahead ring of Stage-3 `[up|down|gate]` records (or per-table records under `MOE_EXPERT_BUNDLE=0`).
+  The ring is never an arena or host-pool slot, so no hotter resident is evicted; candidates already
+  arena/pool-resident are skipped.  A ready lookahead record serves a pageable decode demand miss directly
+  (`expert_host_src`, same GGUF slice bytes; routing/arithmetic untouched), with demand-copy event tracking
+  through `expert_src_done`.  One dedicated low-priority worker thread reads predicted slices (buffered
+  `pread` or O_DIRECT as the active pool transport), yielding while a synchronous decode I/O wave is active.
+  Prediction bookkeeping/events are freed on model teardown and retired on stream destroy; `forget_all` waits
+  for the worker to drain.  Switches (campaign docs only, default OFF): `MOE_EXPERT_PREDICT`,
+  `MOE_EXPERT_PREDICT_MODE=temporal|heat` (default `temporal`), `MOE_EXPERT_PREDICT_RING` (32, 2..256),
+  `MOE_EXPERT_PREDICT_MAX` (4 per layer trigger, 1..64).  `-lv 4` exit census reports layers/ids,
+  issued/ready/failed/used/evicted, hits/demand_misses, precision/recall, read-ahead bytes, read time,
+  saved-I/O time, alloc bytes and skip breakdown (arena/pool/present/geom/noslot).
+* **Predictors:** `temporal` captures each layer owner's previous decode token routed ids via an async
+  pinned D2H copy on the compute stream (no main-stream sync) and uses the previous layer's hook to prefetch
+  the next layer's predicted experts; `heat` uses the layer's persisted decode heat prior (historical router
+  frequency).  Both are safe/non-synchronizing and never change the router's decision.
+* **Why closed (numbers in `MEASUREMENTS.md` §3f):**
+  * `temporal` is **vacuous for prefetch on this cache**: its predicted ids are the previous token's routed
+    experts, which the decode path already admitted into the arena/pool (`skip[arena/pool]` ≈ 99.7 % of
+    checks; **0–1 entries issued over 256 tokens** on `-lme 8`/`-lme 32`).  Only the prediction overhead
+    shows: plain −1.3…−1.4 %, MTP −1.0…−1.3 %.
+  * `heat` is non-vacuous but predicts the historical hot set, overwhelmingly already resident; the few
+    cold candidates are false positives: **precision 0.001–0.002 / recall 0.001–0.002**, **13–14 GiB read
+    ahead for 256 tokens** against **3–6 ms ideal saved I/O**, and a measured **−3…−6 % decode regression**
+    on both `-lme 32` and `-lme 8` (prefill within noise; `MOE_EXPERT_BUNDLE=0` single-table arm exits clean
+    and serves real hits with identical text).
+  * **Exactness holds everywhere:** NemoChonk plain/MTP-3 anchor **`4423 chars sha=8bfdf91d3633`** in every
+    OFF/temporal/heat arm on mirror/`-lme 32`/`-lme 8`; prefill-logit KLD **`-0.000000 / 100.000 %`** both
+    switch OFF and `MOE_EXPERT_PREDICT=1 MOE_EXPERT_PREDICT_MODE=heat` on the mirror point.
+  * **Gates on final tree `6e9e6740d129…`:** `gate-prefill-logits.sh` PASS (OFF and heat ON),
+    `gate-host-pool.sh` **PASS 64/64**, `gate-moe-cpu-pool.sh` **PASS (gate 87)** (hashes unchanged from
+    Stage 5: default/off `e378db26a5fb`, opt-in `8924643df1ea`), `gate-moe-residency-repro.sh --quick`
+    **PASS**, `check-shlib-symbols.sh` **PASS 16/16**.  `gate-uma-experts.sh` remains **OWED on gfx1151**
+    (same 1-usable-R9700 box limit as Stages 2–5).
 
-## What landed in Stage 5 (`moe-expert-cache.cu` only)
+## Stage 7 preparation — validation matrix, promotion ask, archive (NEXT)
 
-* **One whole-expert bundle CPU/GPU decision, never split.**  `cpu_pool_partition_bundle_locked` (dispatched
-  from `cpu_pool_partition_table_locked` for bundled tables) plans at expert-id granularity across **every**
-  sibling table and every row of the window: a plan requires all siblings CPU-eligible/consistent (same
-  device/geometry, CPU-pool active, stream ready, supported qtype, GPU cold source ready, same cold/L2 policy,
-  same VRAM residency per expert), uses the **minimum** sibling `cpu_pool_table_max_jobs_locked` as the shared
-  cap, and moves all rows of a chosen expert on all siblings together.  Any ineligible/mixed sibling declines
-  the whole bundle to GPU-only (`fallbacks` census).
-* **Row-aware / permanent-slot-earner priority.**  VRAM hits always stay on GPU.  When L2-only is off,
-  non-cold misses go to CPU first; cold-capable misses (the "permanent-slot earners") are kept on GPU in
-  multi-row order, so CPU takes the excess lowest-row whole experts (fewest rows first, stable expert-id
-  tiebreak) up to the bundle-min cap / PCIe share.
-* **All three paths integrated:** eager `moe_cache_update_host` (via the shared helper), devremap sub-mirror
-  `devremap_submirror_repair_batch` (all sibling jobs must have the same routing and identical plan; otherwise
-  CPU is dropped for the whole bundle and `split_guard` increments), and the non-sub-mirror devremap kernel
-  (`jobs.bundle_cpu` + bundle-min `cpu_max_jobs` + host checks that all siblings are present, eligible, same
-  slots/pool tier; kernel runs the same deterministic whole-expert selection on identical inputs).  Missing or
-  inconsistent siblings suppress `cpu_ids` for the whole bundle (`g_bundle_cpu_fallbacks`).
-* **Fallbacks retained:** declined/fused/split/`need_full` tables and `MOE_EXPERT_BUNDLE=0` keep the old per-table
-  CPU pool path unchanged.
-* **Census (`-lv 4`):** `expert bundles cpu pool: decisions=... whole_experts=... rows=... multirow=...
-  perm_earners_gpu=... fallbacks=... split_guard=...` printed after the Stage 4 vram-slots line (zeros on
-  default/off).
-* **Dedup decision:** `MOE_EXPERT_CACHE_DEDUP` remains default OFF; Stage 1's flat/-0.4 % result is not
-  overturned and any flip needs a maintainer numeric-policy decision.
+**Nothing in Stage 7 may create/modify delivery blocks or `patches/` without the maintainer's explicit
+approval** (`AGENTS.md` — *Report findings before shipping*, *ALWAYS ask before creating a new delivery patch
+block*, *TODO items need approval*).  In particular: do not fold, renumber, archive the campaign, or delete
+the `wip/` entry before the maintainer decides on promotion and the block mapping.
 
-**Stage 5 numbers of record (radix, 1×R9700 gfx1201):**
-* **Gate model Qwen3.6-35B-A3B UD-Q4_K_M** (40 gate+up Q4_K bundles / 80 of 120 tables, 40 down declined):
-  opt-in CPU pool (`MOE_CPU_MISS_POOL=auto MOE_CPU_MISS_POOL_PCIE_FRAC=0.2`) census `decisions=2734
-  whole_experts=7166 rows=7170 multirow=4 perm_earners_gpu=2904 fallbacks=0 split_guard=0`; cache h=0.7534
-  fills 4830 evictions 3147; `moe_cpu_pool: batches=1429 jobs=3835 weight_read=4219.9 MiB l2_ram=7312/7360
-  (99.3%) gpu_timeouts=0 gpu_overflows=0`; exit 0.  Default/off: no `moe_cpu_pool:` lines, bundle cpu counts 0.
-* **Three-sibling bundle model Qwen3.6-35B-A3B Q8_0** (uniform Q8_0 gate+up+down, 40 bundles / 119 of 120
-  tables, each `[up,down,gate]` paired): `decisions=240 whole_experts=961 rows=961 perm_earners_gpu=1281
-  fallbacks=0 split_guard=0`; `moe_cpu_pool: batches=160 jobs=639 l2_ram=959/960 (99.9%)`; hash
-  `580 chars sha=f15b4aadf56d`; exit 0.
-* **`MOE_EXPERT_BUNDLE=0` on UD-Q4_K_M opt-in CPU pool:** registry OFF 0/120 tables, per-table CPU path
-  `batches=1440 jobs=5564 l2_ram=10437/10769 (96.9%)`, hash `797 chars sha=f2b9d2d57bbc`, exit 0.
-* **Numeric A/B (opt-in, non-exact expected):** default/off `e378db26a5fb` == explicit off; opt-in bundled plan
-  `8924643df1ea` (differs, expected); fault-injection timeout/invalid/overflow all == off `e378db26a5fb`
-  (0-ULP GPU fallback).  Pre-Stage5 opt-in arm (per-table) read `54dad706700c` — whole-expert planning changes
-  the opt-in split only; the CPU-off default path is unchanged.
-* **Anchors / gates (final tree `1c4e644d2fa2…`):** NemoChonk plain/MTP-3 `4423 chars sha=8bfdf91d3633`;
-  `gate-prefill-logits.sh` KLD `-0.000000 / 100.000 %` PASS; `gate-moe-cpu-pool.sh` **PASS** (all arms; default/off
-  silent, opt-in/fault/pregate/legacy arms clean, journal clean); `gate-moe-residency-repro.sh --quick` **PASS**
-  (claim 4/4 `5b864cccc2a1`, rows-host 4/4, pressure/trigger agree, h=0.9567 fills 12745 evictions 5035,
-  acceptance 0.67568); `gate-host-pool.sh` **PASS 64/64** (`83d058e8af9c`); `check-shlib-symbols.sh` **PASS**
-  16/16.  **Owed / environmental:** `gate-uma-experts.sh` on gfx1151 (same as Stage 2-4); multi-device gates
-  remain blocked by this box's 1 usable R9700 (iGPU filtered); no gfx1100/gfx1151 run for Stage 5.
-
-## Next step
-
-**Stage 6 — optional next-layer router prediction prefetch** per [`PLAN.md`](PLAN.md) §6, **only if** spill /
-disk-backed shapes are a target (Stage 1 marked it conditional/deferred: mirror has no disk demand misses, only
-`-lme 32` / `-lme 8` show miss pressure).  Keep it opt-in/diagnostic first, prediction census + A/B on the
-pool/disk shape, text/KLD unchanged on the default path, and record prediction precision/recall, bytes read
-ahead and latency saved.  If it is neutral or regresses on the spill shape, record and close Stage 6, then move
-to **Stage 7** (full validation matrix, rebase onto current release, fold-into-blocks with maintainer approval,
-archive to `archive/work/expert-bundles/` with `RESOLUTION.md`, delete the `wip/` entry).  Do not create or
-modify delivery blocks or `patches/` without the maintainer's explicit approval.
+1. **State/rebase check first.**  Confirm `release.json`/`origin/main` still name the same release and fork
+   tree (`v20-2836c22f3-r731`, `7ce444991`, tree `0015cd4580…`) and that code branch `d4ea115b7` is on that
+   base.  If the delivery has advanced, rebase code `wip/expert-bundles` onto the new `rdna-boosts` fork tip
+   and the delivery campaign branch onto the new `origin/main`; re-run the Stage 7 matrix below on the new
+   tree.
+2. **Maintainer decision on what (if anything) to promote.**  Present the Stage 2–5 result (bundle path
+   default ON with `MOE_EXPERT_BUNDLE=0`; CPU-miss whole-expert partitioning opt-in and non-exact, stays
+   opt-in default OFF; dedup default OFF; GTT/pinned-master per-table fallback; the campaign adds no
+   numeric default change) and the Stage 6 negative result (recommend dropping the Stage 6
+   `MOE_EXPERT_PREDICT*` code entirely before folding, or keeping it only as a campaign-branch diagnostic
+   if the maintainer wants the record).  Ask for the block/ownership mapping and approval before any fold.
+3. **If approved: fold with `scripts/fold-into-blocks.py --fix-whitespace`** (NOT `recut-chain.py`; use
+   `--owner PATH=NNNN` only where needed), then:
+   * `scripts/check-patch-whitespace.sh`, `scripts/check-block-syntax.py`, `scripts/check-block-closure.py`,
+     `scripts/check-rung-file-sets.py`, `scripts/make-patches.sh`, `scripts/make-release.sh`,
+     `scripts/validate-set.sh`; update `ENVIRONMENT.md`/`DIAGNOSTIC.md` for any promoted env switch
+     (`MOE_EXPERT_BUNDLE`), `INVARIANTS.md`, `patches/README.md`, `WORKLOG.md`, and numeric/default
+     classification in `scripts/numeric-defaults.tsv` if any default-on numeric mechanism moves (the bundle
+     path is layout/scheduling only and must stay text/KLD exact; `MOE_CPU_MISS_POOL` stays opt-in).
+   * run the full Stage 7 delivery ladder on the folded tree: `validate-set.sh`,
+     `check-shlib-symbols.sh`, `gate-host-pool.sh`, `gate-host-read-transport.sh`, `gate-moe-promise.sh`,
+     `gate-moe-residency-repro.sh`, `gate-moe-cache-cli.sh`, `gate-uma-experts.sh` (gfx1151 if available,
+     else record owed), `gate-prefill-logits.sh`, `gate-spec-purity.sh`, MTP four-axis,
+     `llama-batched-bench -npl 1,4,8`, coherence/text anchors, `scripts/check-gpu-faults.sh`; record evidence
+     with `scripts/gate-evidence.sh` where applicable.
+4. **Close-out (after the maintainer's decision/approval):** merge to `main` if promoted; move the whole
+   campaign record to `archive/work/expert-bundles/` with a `RESOLUTION.md` (promotion decision, blocks
+   changed, measured numbers, Stage 6 negative result, any deferred GTT/gfx1151 items); **delete the
+   `wip/expert-bundles/` entry with no stub** and update `wip/CAMPAIGNS.md`; back up/push the delivery
+   branch via `wip/expert-bundles/backup-session.sh` before deleting it (copy the script/patches to the
+   archive first), and verify both remotes.
 
 ## Cold-start prompt for the next session
-
-Paste this to start a new session:
 
 > Continue the `expert-bundles` campaign in `/home/stew675/llama-cpp-rdna-boosts` (delivery repo, branch
 > `wip/expert-bundles`) and `/home/stew675/llama.cpp` (code repo, branch `wip/expert-bundles`). Read
 > `wip/expert-bundles/README.md`, `wip/expert-bundles/PLAN.md`, `wip/expert-bundles/MEASUREMENTS.md` and
 > `wip/expert-bundles/HANDOVER.md` first, then follow `AGENTS.md` (including the `-lv`, timeout,
-> `llama-cli --single-turn`, device-pin and benchmark rules). Stage 0 baseline, Stage 1 knob/trace analysis,
-> Stage 2 logical bundles, Stage 3 runtime host-tier bundle layout, Stage 4 paired VRAM arena slots and shared
-> residency, and **Stage 5 row-aware whole-expert bundle CPU/GPU partitioning** are complete and committed in
-> `~/llama.cpp` at `5dbf49d8c` (tree `1c4e644d2fa299d2b430681f1d5de730d5ec3f7d`), rebased onto delivery/fork
-> r731 (`rdna-boosts` @ `7ce444991`, tree `0015cd45800e8d654cc7e7110953f2c743310b8f`; see `MEASUREMENTS.md`
-> §3e). The campaign bundle path is default ON with `MOE_EXPERT_BUNDLE=0`; `MOE_CPU_MISS_POOL` stays opt-in
-> default OFF with its non-exact caveat (`r662`/`r728`), and `MOE_EXPERT_CACHE_DEDUP` stays default OFF.
-> This session's task is **Stage 6: optional next-layer router prediction prefetch** per `PLAN.md` §6 — opt-in
-> diagnostic only, on a spill/pool/disk shape (`-lme 32`/`-lme 8` on NemoChonk or a supported-quant MoE shape),
-> with prediction/precision/recall census, bytes read ahead, latency saved, text/KLD unchanged on the default
-> path, and an A/B on the spill shape; if neutral/regressing, record and close Stage 6 and prepare Stage 7.
-> Do not create/modify delivery blocks or `patches/`; run
-> `wip/expert-bundles/backup-session.sh session-07-stage6` at the end.
+> `llama-cli --single-turn`, device-pin, idle-box and no-parallel timing rules). Stages 0–5 are complete;
+> Stage 6 (default-OFF `MOE_EXPERT_PREDICT` next-layer prediction lookahead, temporal/heat predictors) is
+> complete and **CLOSED as neutral/vacuous to regressive** (`MEASUREMENTS.md` §3f): temporal issued 0–1
+> entries/256 tokens, heat read 13–14 GiB ahead for 3–6 ms saved and regressed decode −3…−6 %; text/KLD
+> exact everywhere, gates green. Code is `~/llama.cpp` `wip/expert-bundles` @ `d4ea115b7` (tree
+> `6e9e6740d129a60daf711012b29180dedae0a7d0`), based on delivery/fork r731 (`7ce444991`). This session's
+> task is **Stage 7: validation matrix, rebase if the release moved, promotion ask, and archive** per
+> `PLAN.md` §7. First check the current release tree; then present the Stage 2–5 result and Stage 6 negative
+> result to the maintainer and **ask before any block/`patches/` change or fold** (recommend dropping the
+> Stage 6 `MOE_EXPERT_PREDICT*` code at fold unless the maintainer wants the diagnostic kept). Only after
+> approval: fold with `scripts/fold-into-blocks.py --fix-whitespace` (never `recut-chain.py`), regenerate
+> patches/release, run the full delivery ladder (`validate-set.sh`, `check-shlib-symbols.sh`,
+> `gate-host-pool.sh`, `gate-host-read-transport.sh`, `gate-moe-promise.sh`, `gate-moe-residency-repro.sh`,
+> `gate-moe-cache-cli.sh`, `gate-uma-experts.sh` or record owed, `gate-prefill-logits.sh`,
+> `gate-spec-purity.sh`, MTP four-axis, `llama-batched-bench -npl 1,4,8`, coherence, `check-gpu-faults.sh`),
+> update docs/records, then archive the whole campaign to `archive/work/expert-bundles/` with `RESOLUTION.md`
+> and delete the `wip/expert-bundles/` entry (no stub). Do not create/modify delivery blocks or `patches/`
+> without the maintainer's explicit approval. Commit code/docs first, then back up/push both branches and
+> verify both pushes.

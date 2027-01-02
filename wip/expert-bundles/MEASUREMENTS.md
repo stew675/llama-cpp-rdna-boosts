@@ -34,14 +34,14 @@ Raw logs stay local; extracted numbers, commands and hashes are committed here.
 |---|---|
 | date (local) | 2027-01-01 |
 | hostname / box | `radix` (primary gfx1201 box) |
-| deliverable branch / tip | `wip/expert-bundles` / `76eb206d` after rebase onto `origin/main` `ffc4faca` (r731), before this session's docs commit |
-| code branch / tip | `wip/expert-bundles` / `5dbf49d8ceb594cbe88a1e6acb9f1862c359311b` (Stage 5 whole-expert bundle CPU/GPU partitioning; tree `1c4e644d2fa299d2b430681f1d5de730d5ec3f7d`) |
+| deliverable branch / tip | `wip/expert-bundles` / session-07-stage6 backup commit after this docs update (see `patches/SNAPSHOTS.tsv`; base r731 `ffc4faca`) |
+| code branch / tip | `wip/expert-bundles` / `d4ea115b7985eebf14131bc4c739e0553cf8e5df` (Stage 6 opt-in prediction lookahead diagnostic; tree `6e9e6740d129a60daf711012b29180dedae0a7d0`) |
 | `release.json` release / base / base_tree / tree / tip | `v20-2836c22f3-r731` / `2836c22f3` / `a553bb5e775933583361db8f88d8ce9431acfbb2` / `0015cd45800e8d654cc7e7110953f2c743310b8f` / `7ce444991` |
-| `~/llama.cpp` HEAD / HEAD^{tree} | `5dbf49d8c` / `1c4e644d2fa299d2b430681f1d5de730d5ec3f7d` (code base `rdna-boosts` @ `7ce444991`, tree `0015cd45800e8d654cc7e7110953f2c743310b8f`) |
+| `~/llama.cpp` HEAD / HEAD^{tree} | `d4ea115b7` / `6e9e6740d129a60daf711012b29180dedae0a7d0` (code base `rdna-boosts` @ `7ce444991`, tree `0015cd45800e8d654cc7e7110953f2c743310b8f`) |
 | GPU / driver / ROCm | 1 usable device: AMD Radeon AI PRO R9700 (gfx1201), 32,624 MiB VRAM reported by ggml (iGPU gfx1036 filtered out by the arch server); kernel/driver `7.3.11-300.fc45.x86_64`; ROCm 10.2.0 (`/opt/rocm-10.2.0-gfx120X`, libamdhip64 7.17.26434) |
 | RAM / CPU | 93 GiB RAM (~80 GiB available); AMD Ryzen 7 9800X3D 8-Core / 16 threads |
 | model file(s) + sha256 | target `NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` (53,382,640,032 B) sha256 `ddd9c24d20d8d7b0d7c0a0f20a57f547eb09296ad45817645e0c3a2baa1d6347`; draft `mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` (3,530,462,432 B) sha256 `36ce093d088dd22895b633231b15a126de621ebe18b4b9d68d5d222734b51b19`; heatmap `...moe-heatmap` (233,888 B) sha256 `14b2fca5218d4308c796dda1dcf5b227a2c62a3b080a4244d307ffd392fb7d78` |
-| build | `~/bin/build-llama-rocm` rc 0 (`build-rocm`, Stage 5 commit); `llama-cli --version` build 13905, commit `5dbf49d8c`, Clang 24.0.0; binaries timestamped 2027-01-01 17:52 |
+| build | `cmake --build build-rocm --target llama-cli llama-bench -j 16` rc 0 for Stage 6 (`d4ea115b7`; full `~/bin/build-llama-rocm` had built the Stage 5 base at rc 0), Clang 24.0.0; binaries rebuilt 2027-01-01 ~18:12 |
 | supported-quant MoE test models | gate model `Qwen3.6-35B-A3B-UD-Q4_K_M.gguf` (22,663,387,424 B; 41 MoE layers, 256 experts/top-8, gate/up Q4_K 589,824 B per expert, down Q5_K/Q6_K, 40 gate+up bundles / 80 of 120 tables, 40 declined down tables); 3-sibling bundle model `Qwen3.6-35B-A3B-Q8_0.gguf` (37,801,097,504 B; 41 MoE layers, 256 experts, all gate/up/down Q8_0 1,114,112 B, 40 three-table bundles / 119 of 120 tables, 1 declined) |
 
 Common MoE environment for every arm below (runme-equivalent plus deterministic pins):
@@ -545,6 +545,112 @@ the devremap repair batch are dropped together (`split_guard`), never partially 
 `MOE_EXPERT_BUNDLE` remains default ON with `=0` fallback, `MOE_CPU_MISS_POOL` remains opt-in OFF (non-exact),
 and `MOE_EXPERT_CACHE_DEDUP` remains default OFF pending a maintainer decision.
 
+## 3f. Stage 6 — optional next-layer router prediction prefetch (session-07-stage6)
+
+**Justification check first (Stage 1/4/5 records):** the default NemoChonk mirror has full pinned L2 coverage and
+no disk-backed demand misses (Stage 0/1: 0 coalesced prefill spans, 0 parallel decode waves); the miss-pressure
+arms are the partial/disk-backed pools `-lme 32` (`267/512` complement, prefill −25–30 %, MTP −7 % in Stage 1)
+and `-lme 8` (`67/512` complement, MTP −29 %).  `MOE_CPU_MISS_POOL` remains inert on NemoChonk MXFP4 (unsupported
+qtype; only exercised on the supported-quant Qwen3.6 gate model).  Stage 6 is therefore conditional on the spill
+shapes and was implemented as a default-OFF diagnostic only on the campaign branch; no delivery block/patch was
+touched.
+
+**Code (`~/llama.cpp` `wip/expert-bundles`, commit `d4ea115b7`, tree
+`6e9e6740d129a60daf711012b29180dedae0a7d0`, only `ggml/src/ggml-cuda/moe-expert-cache.cu`):**
+* **Opt-in diagnostic switches (campaign docs only, default OFF):** `MOE_EXPERT_PREDICT=1` enables the predict
+  prefetch path; `MOE_EXPERT_PREDICT_MODE=temporal|heat` (default `temporal`); `MOE_EXPERT_PREDICT_RING=N`
+  (default 32 pinned lookahead records, 2..256); `MOE_EXPERT_PREDICT_MAX=N` (default 4 predicted entries per
+  next-layer trigger, 1..64).  With the switch unset the path is completely inert (default text/KLD unchanged).
+* **Predictors (safe, non-synchronizing, never change the router's decision):**
+  * `temporal` (default): each MoE layer's owner table asynchronously copies the decode-band routed ids tensor
+    (D2H into pinned memory on the compute stream, no sync) and the preceding layer's hook uses the previous
+    token's same-layer routing as the next-layer prediction (59 %/59 % raw precision/recall on the Stage 0
+    trace, but all of those ids are already resident after the token they were routed on).
+  * `heat`: the layer's persisted decode heat prior (`heat_rank_vec`), i.e. historical router frequency.
+* **Bounded private lookahead ring:** a pinned record per `(bundle_id | table_id, device, expert)` in the Stage 3
+  `[up|down|gate]` bundle geometry (or per single unsplit table under `MOE_EXPERT_BUNDLE=0`).  It is NEVER an
+  arena slot and NEVER a host-pool slot, so filling/recycling it cannot evict a hotter resident; candidates
+  already arena- or pool-resident are skipped.  A ready lookahead record is served directly by
+  `expert_host_src` on a pageable decode demand miss (the bytes are the same GGUF slice bytes; routing/arithmetic
+  are untouched) and its demand-copy event is tracked via `expert_src_done`; the ring only recycles drained
+  entries.  One dedicated low-priority worker thread reads the predicted slices (buffered `pread` or O_DIRECT as
+  the active pool transport) and yields while a synchronous decode I/O wave is active (`g_decode_io_active`).
+* **Teardown/stream safety:** prediction buffers/events are freed in `free_table_buffers_locked`, lookahead
+  slot events are retired in `moe_cache_stream_destroyed`, and `moe_cache_forget_all` waits for
+  `g_pred_inflight == 0` before freeing the ring (same wait it already performs for decode waves).
+* **`-lv 4` exit census:** `expert bundles predict prefetch (mode=...): layers= ids= issued= ready= failed=
+  used= evicted_unused= hits= demand_misses= precision= recall= read_ahead_MiB read_ms saved_io_ms
+  hit_bytes_MiB alloc_MiB skip[arena= pool= present= geom= noslot=]`.  `precision` = used entries / issued
+  entries; `recall` = lookahead-hit demand slices / (lookahead-hit + unpredicted pageable demand misses);
+  `saved_io` = sum of the prefetch read durations of first-hit entries (best-case I/O time the worker had
+  already paid); the A/B timing is the authoritative end-to-end latency.
+
+**Census arms (NemoChonk MXFP4, 8192-token prompt, MTP-3, `-n 256`, `-lv 4`; text/timing arms separate, no
+`-lv`; raw logs `/home/stew675/eb-baseline/stage6/`):**
+
+| arm | layers / ids | issued / ready / used | hits / demand misses | precision / recall | read ahead / read / saved I/O | skip breakdown (arena/pool/present/noslot) |
+|---|---|---|---|---|---|---|
+| `-lme 32` temporal (`PREDICT=1`) | 3213 / 84050 | **1** / 1 / 0 | 0 / 3342 | 0.000 / 0.000 | 1.6 MiB / 0.6 ms / 0.0 ms | 82029 / 5571 / 0 / 0 |
+| `-lme 32` heat (`PREDICT_MODE=heat`) | 3267 / 1647284 | 4163 / 4163 / 4 | 8 / 3334 | 0.001 / 0.002 | **13116.6 MiB / 3008.6 ms / 2.8 ms** | 652604 / 844910 / 1225 / 162655 |
+| `-lme 8` temporal (`PREDICT=1`) | 3213 / 84050 | **0** / 0 / 0 | 0 / 14504 | 0.000 / 0.000 | 0.0 MiB / 0.0 ms / 0.0 ms | 87291 / 310 / 0 / 0 |
+| `-lme 8` heat (`PREDICT_MODE=heat`) | 3267 / 1647287 | 4528 / 4528 / 8 | 16 / 14487 | 0.002 / 0.001 | **14233.8 MiB / 3438.3 ms / 6.0 ms** | 516543 / 190363 / 1151 / 699818 |
+
+Both predictive arms leave the cache/residency behaviour identical to OFF on the same n=256 runs: `-lme 32`
+`h=0.9357 (147262/157390)` fills `32372` evictions `4362` paired_fills `6315` sink_demotes `2008`; `-lme 8`
+`h=0.9530 (207469/217690)` fills `35012` evictions `7002` paired_fills `8910` sink_demotes `0`; the switch never
+changes which experts are resident or which arithmetic computes a row.  `MOE_EXPERT_BUNDLE=0` + `heat` smoke
+(`-lme 8 -n 32`, `-lv 4`) exits 0 with the single-table lookahead path active (`issued=1169 ready=1169 used=5
+hits=5`, hash `778 chars sha=5c30122c10d8`).
+
+**Timing / text A/B (NemoChonk MXFP4, 8192-token prompt, 1024 generated tokens, no `-lv`; idle box; each fresh
+process; logs `/home/stew675/eb-baseline/stage6/`):**
+
+| arm | prefill `llama-batched-bench -npp 8192,8192,8192` 3 passes t/s | decode plain t/s | decode MTP-3 t/s (3 reps) | greedy text hash |
+|---|---|---|---|---|
+| mirror OFF | — | 64.9 | 105.3 | `4423 chars sha=8bfdf91d3633` |
+| mirror temporal ON | — | 63.8 | 103.4 | `4423 chars sha=8bfdf91d3633` |
+| mirror heat ON | — | 62.2 | 103.5 | `4423 chars sha=8bfdf91d3633` |
+| `-lme 32` OFF | **3179.2 / 2897.3 / 2890.9** | **61.0** | **96.2 / 96.3 / 96.4** | `4423 chars sha=8bfdf91d3633` |
+| `-lme 32` temporal ON | 3177.3 / 2889.7 / 2875.4 | 60.2 (−1.3 %) | 95.0 / 95.0 / 95.0 (−1.3 %) | `4423 chars sha=8bfdf91d3633` |
+| `-lme 32` heat ON | 3173.8 / 2875.5 / 2871.1 | 57.8 (−5.2 %) | 92.3 / 92.3 / 92.2 (−4.2 %) | `4423 chars sha=8bfdf91d3633` |
+| `-lme 8` OFF | **2681.6 / 2464.7 / 2468.3** | **55.8** | **71.4 / 71.3 / 71.3** | `4423 chars sha=8bfdf91d3633` |
+| `-lme 8` temporal ON | 2689.5 / 2453.5 / 2463.9 | 55.0 (−1.4 %) | 70.6 / 70.7 / 70.6 (−1.0 %) | `4423 chars sha=8bfdf91d3633` |
+| `-lme 8` heat ON | 2686.9 / 2469.3 / 2461.0 | 52.5 (−5.9 %) | 69.2 / 69.1 / 69.1 (−3.1 %) | `4423 chars sha=8bfdf91d3633` |
+
+**Text / KLD oracle:** default OFF and both switch-ON arms read the NemoChonk plain/MTP-3 anchor
+**`4423 chars sha=8bfdf91d3633`**; prefill-logit KLD vs the recorded r726 base is **`-0.000000 / 100.000 %`**
+both with the switch OFF and with `MOE_EXPERT_PREDICT=1 MOE_EXPERT_PREDICT_MODE=heat` on the mirror point
+(PASS, log `s6-kld-off.log`, `s6-kld-predict-heat.log`).  The lookahead path served 8–16 real demand slices in
+the heat arms and 5 in the `BUNDLE=0` smoke with byte-identical greedy text, confirming it does not alter
+routing or arithmetic.
+
+**Gates / anchors (final Stage 6 tree `6e9e6740d129…`, commit `d4ea115b7`):**
+
+| gate / oracle | result | notes |
+|---|---|---|
+| NemoChonk text anchors (mirror plain/MTP-3, OFF / temporal / heat) | **PASS** | all `4423 chars sha=8bfdf91d3633` |
+| `scripts/gate-prefill-logits.sh` (recorded r726 base, switch OFF) | **PASS** | mean KLD `-0.000000`, same-top-p `100.000 %`, journal clean |
+| `scripts/gate-prefill-logits.sh` (switch ON, `MOE_EXPERT_PREDICT=1 MOE_EXPERT_PREDICT_MODE=heat`) | **PASS** | mean KLD `-0.000000`, same-top-p `100.000 %`, journal clean |
+| `scripts/gate-host-pool.sh` | **PASS 64/64** | all arms `156 chars sha=83d058e8af9c`, sink/fault/KLD checks clean |
+| `scripts/gate-moe-cpu-pool.sh` | **PASS (gate 87)** | default/off silent, opt-in armed, fault arms 0-ULP; hashes default/off `e378db26a5fb`, opt-in `8924643df1ea` (unchanged from Stage 5) |
+| `scripts/gate-moe-residency-repro.sh --quick` | **PASS** | claim 4/4 `5b864cccc2a1`, rows-host/pressure/trigger agree, census h=0.9567, draft acceptance 0.67568, journal clean |
+| `scripts/check-shlib-symbols.sh` | **PASS** | all 16 shipped shared libraries resolve every symbol (no header/guard change) |
+
+**Verdict (Stage 6 CLOSED — neutral/vacuous to regressive on the spill shape):** the temporal predictor is
+fundamentally **vacuous for prefetch** on this cache: every id it predicts is an expert routed on the previous
+token, which the decode path already admitted into the arena or host pool (`skip[arena/pool]` ≈ 99.7 % of
+candidate checks; 0–1 entries issued over 256 tokens on `-lme 8`/`-lme 32`), and the only measured savings is a
+1 % overhead from the D2H/CPU prediction bookkeeping (plain −1.3…−1.4 %, MTP −1.0…−1.3 %).  The non-vacuous heat
+arm predicts the historical hot set, which is also overwhelmingly already resident, so the few cold candidates it
+issues are almost all false positives: **precision 0.001–0.002 / recall 0.001–0.002**, **13–14 GiB read ahead
+for 256 tokens** against **3–6 ms of ideal saved I/O** and a measured **−3…−6 % decode regression** (prefill
+within noise).  Since Stage 6 is neutral/regressive on both miss-pressure arms and the default mirror has no
+disk misses, it is recorded and **closed as a negative result**; `MOE_EXPERT_PREDICT` stays default OFF as a
+campaign-only diagnostic (no delivery env/docs change, no block/patch change), and the Stage 6 code is a
+**drop/no-fold candidate** for the Stage 7 close-out (keep only if the maintainer wants the diagnostic record
+on the branch).  `MOE_EXPERT_BUNDLE` remains default ON (`=0` fallback), `MOE_CPU_MISS_POOL` remains opt-in
+non-exact default OFF, and `MOE_EXPERT_CACHE_DEDUP` remains default OFF.
+
 ## 4. Later stages — A/B ledger
 
 | stage / session | tree | change | baseline (prefill / decode / MTP) | candidate (prefill / decode / MTP) | text / KLD | verdict |
@@ -553,7 +659,7 @@ and `MOE_EXPERT_CACHE_DEDUP` remains default OFF pending a maintainer decision.
 | Stage 3 / session-04-stage3 | `16973dd5237ef…` | runtime `[up|down|gate]` host bundle record in host pool, banked slice reads, strided stage copy, Stage 3 census, `MOE_EXPERT_BUNDLE=0` fallback | mirror 4113.5/3962.2/4015.0 / 62.4 / 104.7–104.8; lme32 3102.6/2819.3/2856.5 / 60.3 / 96.8–96.9; lme8 2720.4/2437.0/2432.9 / 55.3–55.4 / 73.0–73.8 | mirror 4412.8/4126.1/4080.2 / 62.4 / 104.6–104.7; lme32 3248.2/2884.5/2902.7 / 59.7–59.8 / 92.6–92.8; lme8 2715.2/2375.0/2368.5 / 54.5–54.6 / 72.6–72.7 | hash `8bfdf91d3633` all arms/load modes; KLD 0.000000 / 100.000 % | **exact; mirror neutral, spill MTP −1…−4 % from bundle sink exchange disabled pending Stage 4; gates pass except environmental multi-device arms and UMA gate owed** |
 | Stage 4 / session-05-stage4 | `33e9e865e33f…` | paired VRAM arena slots (`slots * bundle_stride`, `slot_stride`/`slot_off`), shared logical residency/admission/LRU/devremap/repair, paired pool sink exchange, Stage 4 census, `MOE_EXPERT_BUNDLE=0` fallback | mirror 4412.8/4126.1/4080.2 / 62.4 / 104.6–104.7; lme32 3248.2/2884.5/2902.7 / 59.7–59.8 / 92.6–92.8; lme8 2715.2/2375.0/2368.5 / 54.5–54.6 / 72.6–72.7 | mirror 4233.3/4041.2/4039.8 / 64.5–64.6 / 105.1–105.2; lme32 3175.1/2893.3/2888.8 / 61.0–61.1 / 96.3–96.4; lme8 2695.6/2449.7/2463.2 / 55.7–55.8 / 71.4 | hash `8bfdf91d3633` all arms; KLD 0.000000 / 100.000 % | **exact; lme32 MTP recovered (92.7 -> 96.4), mirror plain +3.5 %, lme8 deep-spill sink inert and ~Stage 3; gates pass except environmental 1-GPU/bf16/UMA + fault arms** |
 | Stage 5 / session-06-stage5 | `1c4e644d2fa2…` | row-aware whole-expert bundle CPU/GPU partitioning across eager + devremap repair/kernel paths, bundle-min capacity/permanent-earner priority, sibling consistency/split guard, Stage 5 census, per-table + `MOE_EXPERT_BUNDLE=0` fallbacks; `MOE_CPU_MISS_POOL` stays opt-in | NemoChonk anchors `8bfdf91d3633` / KLD 0.000000-100.000 %; gate default/off `e378db26a5fb`; CPU-pool opt-in pre-change `54dad706700c` | NemoChonk anchors unchanged `8bfdf91d3633` / KLD 0.000000-100.000 %; gate opt-in bundled plan `8924643df1ea` (non-exact expected); fault arms `e378db26a5fb`; Q8_0 3-sibling bundle opt-in `f15b4aadf56d`; `BUNDLE=0` fallback `f2b9d2d57bbc` | pure scheduling exact (KLD 0.000000 / 100.000 %); CPU-pool opt-in non-exact as expected, default OFF; `split_guard=0`, `fallbacks=0` | **Stage 5 complete; gate 87 PASS, host-pool 64/64, residency quick PASS, shlib 16/16; CPU pool opt-in only; no default flip** |
-| TBD | TBD | TBD | TBD | TBD | TBD | TBD |
+| Stage 6 / session-07-stage6 | `6e9e6740d129…` | default-OFF diagnostic next-layer prediction prefetch (`MOE_EXPERT_PREDICT`, `_MODE` temporal/heat, `_RING`, `_MAX`), private pinned lookahead ring + low-priority worker, `-lv 4` precision/recall/bytes census; no delivery change | mirror 64.9 / 105.3 t/s; lme32 3179.2/2897.3/2890.9 / 61.0 / 96.2–96.4; lme8 2681.6/2464.7/2468.3 / 55.8 / 71.3–71.4 | mirror temporal 63.8 / 103.4, heat 62.2 / 103.5; lme32 temporal 60.2 / 95.0, heat 57.8 / 92.2–92.3; lme8 temporal 55.0 / 70.6–70.7, heat 52.5 / 69.1–69.2 | hash `8bfdf91d3633` all arms; KLD 0.000000 / 100.000 % (OFF and heat ON); temporal issued 0–1 / 256 tokens; heat precision 0.001–0.002 recall 0.001–0.002, 13–14 GiB read ahead | **Stage 6 CLOSED — neutral/vacuous (temporal) to regressive (heat, −3…−6 % decode) on spill arms; default OFF; negative result recorded; no default/block change; Stage 7 close-out next** |
 
 ## 5. Session log
 
@@ -566,3 +672,4 @@ and `MOE_EXPERT_CACHE_DEDUP` remains default OFF pending a maintainer decision.
 | 2027-01-01 | session-04-stage3 | Stage 3 runtime host-tier bundle layout (host pool `[up\|down\|gate]` record, slice descriptors/offsets, strided stage copy, bundle-aware source/cold/span/gather/repair paths, Stage 3 census, `MOE_EXPERT_BUNDLE=0` fallback; pinned/GTT per-table fallback) | `87eb0e81c` | `16973dd5237ef49f00b204a0198ed7e7ab201fe0` | §3c filled: mirror 27 bundles host records, 3 load modes + partial pool text hash `8bfdf91d3633`, KLD 0.000000/100%, mirror neutral/better prefill, lme32/lme8 small spill delta from disabled bundle sink exchange, host-pool 64/64 + host-read 33/33 pass, moe-promise seq pass/fault env, UMA owed, shlib pass; backup snapshot `session-04-stage3` |
 | 2027-01-01 | session-05-stage4 | Stage 4 paired VRAM arena slots and shared residency (paired `slots * bundle_stride` arena region, `slot_stride`/`slot_off` consumers/kernel stride, shared map/admission/eviction/LRU/devremap/repair, paired bounce-safe fill, paired pool sink exchange, Stage 4 census, `MOE_EXPERT_BUNDLE=0` and per-table fallbacks) | `2ed1a4339` | `33e9e865e33f3bf1716ff45449f565242a308c99` | §3d filled: text hash `8bfdf91d3633` plain/MTP all mirror/lme32/lme8 + BUNDLE=0, KLD 0.000000/100%, lme32 MTP 96.4 recovered, mirror plain 64.6 / MTP 105, lme8 71.4, host-pool 64/64 + host-read 33/33 + residency-repro + shlib pass; sizing/promise-fault/cache-cli multi-device/spec-purity bf16 env limits recorded, UMA owed; backup snapshot `session-05-stage4` |
 | 2027-01-01 | session-06-stage5 | Rebase campaign onto delivery/fork r731 (`7ce444991` / tree `0015cd4580…`); Stage 5 row-aware whole-expert bundle CPU/GPU partitioning (`cpu_pool_partition_bundle_locked`, bundle-min capacity + permanent-earner/row priority, eager + devremap repair/kernel sibling consistency and split guard, Stage 5 census, per-table/`MOE_EXPERT_BUNDLE=0` fallbacks) | `5dbf49d8c` | `1c4e644d2fa299d2b430681f1d5de730d5ec3f7d` | §3e filled: rebase anchors `8bfdf91d3633` / KLD 0.000000-100%; gate 87 PASS (opt-in `8924643df1ea` vs off `e378db26a5fb`, fault arms 0-ULP); UD-Q4_K_M bundle cpu pool `decisions=2734 whole_experts=7166 rows=7170 fallbacks=0 split_guard=0`; Q8_0 3-sibling bundle `decisions=240 whole_experts=961 split_guard=0`; `BUNDLE=0` per-table fallback active; host-pool 64/64, residency quick, shlib 16/16; CPU pool opt-in non-exact, no default flip; backup snapshot `session-06-stage5` |
+| 2027-01-01 | session-07-stage6 | Stage 6 optional next-layer router prediction prefetch (default-OFF diagnostic `MOE_EXPERT_PREDICT`, temporal previous-token / heat predictors, private pinned `[up|down|gate]` lookahead ring + low-priority worker, demand-hit serving, `-lv 4` precision/recall/bytes census, teardown/stream cleanup) | `d4ea115b7` | `6e9e6740d129a60daf711012b29180dedae0a7d0` | §3f filled: default anchors `4423 chars sha=8bfdf91d3633` plain/MTP all arms, KLD `-0.000000/100.000 %` OFF and heat ON; gate 87 PASS, host-pool 64/64, residency quick PASS, shlib 16/16; temporal vacuous (0–1 issued, −1 % overhead), heat precision 0.001–0.002 / recall 0.001–0.002, 13–14 GiB read ahead / 3–6 ms saved, −3…−6 % decode, **Stage 6 closed neutral/regressive**; default OFF, no default/block change; backup snapshot `session-07-stage6` |

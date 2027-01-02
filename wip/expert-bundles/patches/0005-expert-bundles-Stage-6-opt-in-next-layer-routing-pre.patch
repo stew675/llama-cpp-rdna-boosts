@@ -1,0 +1,1133 @@
+From d4ea115b7985eebf14131bc4c739e0553cf8e5df Mon Sep 17 00:00:00 2001
+From: Stew Forster <ci@rdna-boosts.invalid>
+Date: Fri, 1 Jan 2027 18:45:59 -0600
+Subject: [PATCH 5/5] expert-bundles Stage 6: opt-in next-layer
+ routing-prediction lookahead prefetch (diagnostic)
+
+Add a default-OFF diagnostic (MOE_EXPERT_PREDICT=1) that prefetches predicted
+routed experts of the next MoE layer into a bounded private pinned lookahead
+ring, served only from that ring on a pageable decode demand miss.  The ring
+is never an arena or host-pool slot, so no hotter resident is evicted; one
+low-priority worker thread reads predicted slices (yielding while a synchronous
+decode I/O wave is active) and never blocks the demand path.  Routing and
+arithmetic are untouched: a lookahead hit only avoids a disk read.
+
+Predictor arms (diagnostic, MOE_EXPERT_PREDICT_MODE):
+  temporal (default): previous decode token's same-layer routed ids captured
+  asynchronously from the device routing tensor to pinned host memory (no
+  main-stream sync); the preceding layer's hook prefetches the next layer's
+  predicted experts.
+  heat: the layer's persisted decode-heat prior (historical router frequency).
+Both are bounded by MOE_EXPERT_PREDICT_MAX entries per layer trigger and
+MOE_EXPERT_PREDICT_RING slots.
+
+Add the -lv 4 exit census counters (layers, ids, issued/ready/failed/used/
+evicted, hits, demand_misses, precision/recall, read_ahead bytes, read time,
+saved_io time, alloc bytes, skip breakdown).  Verified default path text/KLD
+exact (NemoChonk 8bfdf91d3633, KLD 0.000000/100.000%); both predictor arms are
+neutral/vacuous (temporal: previous-token ids are already arena/pool-resident,
+~0 entries issued) to regressive (heat: precision 0.001-0.002, 13-14 GiB read
+ahead for 256 tokens, -3..-6% decode) on the -lme 32/-lme 8 spill shapes.
+Stage 6 closed as neutral/regressive; default remains OFF.
+---
+ ggml/src/ggml-cuda/moe-expert-cache.cu | 909 ++++++++++++++++++++++++-
+ 1 file changed, 906 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
+index f9799ffb21bc6c1ed18aa74e76d8e10aceaa4cc5..43ddf69e0dd460d85c6fcb3e196463e07617239c 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.cu
++++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
+@@ -526,6 +526,18 @@ struct table_t {
+     bool        slot_owner    = false;
+     size_t      slot_stride   = 0;
+     size_t      slot_off      = 0;
++    // expert-bundles Stage 6: layer-owner predictor state.  `pred_pinned` is a pinned async D2H target for
++    // the current decode token's routed ids; `pred_last` is the last completed copy (previous token), used
++    // by the previous layer's hook to prefetch this layer's predicted experts.  Diagnostic only.
++    ggml_host_alloc_t   pred_alloc        = nullptr;
++    int32_t *           pred_pinned       = nullptr;
++    size_t              pred_pinned_bytes = 0;
++    int64_t             pred_n_used       = 0;
++    int64_t             pred_n_tok        = 0;
++    moe_cuda_event_t    pred_ev;
++    bool                pred_pending      = false;
++    bool                pred_has          = false;
++    std::vector<int32_t> pred_last;
+ };
+ 
+ // expert-bundles Stage 2/3: a logical routed-expert bundle joined from sibling tables of one layer/device
+@@ -1025,6 +1037,56 @@ static const bool g_bundle = [] {
+     const char * e = getenv("MOE_EXPERT_BUNDLE");
+     return e == nullptr || e[0] == '\0' || atoi(e) != 0;
+ }();
++// expert-bundles Stage 6: optional next-layer router-prediction lookahead prefetch.  DIAGNOSTIC, default OFF
++// (MOE_EXPERT_PREDICT=1 enables it).  The predictor is temporal: each MoE layer's owner table keeps the
++// previous decode token's routed ids (an async D2H copy to pinned host memory, no main-stream sync), and the
++// preceding layer's hook prefetches the next layer's predicted experts into a bounded private lookahead ring
++// (never an arena or host-pool slot, so no hotter resident is evicted).  The worker is one low-priority
++// background thread.  Routing and arithmetic are untouched; a lookahead hit only avoids a disk read.
++static const bool g_predict_on = [] {
++    const char * e = getenv("MOE_EXPERT_PREDICT");
++    return e != nullptr && e[0] != '\0' && atoi(e) != 0;
++}();
++static const int g_predict_ring = [] {
++    const char * e = getenv("MOE_EXPERT_PREDICT_RING");
++    int v = (e != nullptr && e[0] != '\0') ? atoi(e) : 32;
++    if (v < 2) { v = 2; }
++    if (v > 256) { v = 256; }
++    return v;
++}();
++static const int g_predict_max = [] {
++    const char * e = getenv("MOE_EXPERT_PREDICT_MAX");
++    int v = (e != nullptr && e[0] != '\0') ? atoi(e) : 4;
++    if (v < 1) { v = 1; }
++    if (v > 64) { v = 64; }
++    return v;
++}();
++// Diagnostic predictor arm: "temporal" (default) = previous token's same-layer routing; "heat" = the layer's
++// persisted decode heat prior (the router's historical frequency).  Both are safe/non-synchronizing; neither
++// touches the actual routing decision.
++static const bool g_predict_mode_heat = [] {
++    const char * e = getenv("MOE_EXPERT_PREDICT_MODE");
++    return e != nullptr && strcmp(e, "heat") == 0;
++}();
++static uint64_t g_pred_layers            = 0;   // layer hooks that ran the predictor
++static uint64_t g_pred_ids               = 0;   // predicted ids considered (unique)
++static uint64_t g_pred_cand_hit_pool     = 0;   // skipped: already resident in the host pool
++static uint64_t g_pred_cand_hit_arena    = 0;   // skipped: already resident in the VRAM arena
++static uint64_t g_pred_cand_present      = 0;   // skipped: already in the lookahead ring
++static uint64_t g_pred_cand_geom         = 0;   // skipped: geometry has no pageable file source
++static uint64_t g_pred_cand_noslot       = 0;   // skipped: lookahead ring full / no drained slot
++static uint64_t g_pred_entries_issued    = 0;   // lookahead entries scheduled (logical expert records)
++static uint64_t g_pred_entries_ready     = 0;   // entries whose read completed
++static uint64_t g_pred_entries_failed    = 0;   // entries whose read failed
++static uint64_t g_pred_entries_used      = 0;   // entries that served at least one demand slice
++static uint64_t g_pred_entries_evicted   = 0;   // unused entries recycled before use
++static uint64_t g_pred_read_bytes        = 0;   // bytes read ahead by the worker
++static uint64_t g_pred_read_us           = 0;   // wall time of the worker's reads
++static uint64_t g_pred_hits              = 0;   // demand slices served from the lookahead ring
++static uint64_t g_pred_hit_bytes         = 0;   // bytes served
++static uint64_t g_pred_hit_saved_us      = 0;   // sum of the prefetch read durations of first-hit entries
++static uint64_t g_pred_demand_misses     = 0;   // pageable decode demand slices with no pool/lookahead source
++static uint64_t g_pred_alloc_bytes       = 0;   // pinned bytes held by the lookahead ring
+ // expert-bundles Stage 3: host-pool bundle geometry helpers.  A bundle is eligible for a physically combined
+ // pool record only when every sibling is an unsplit pageable host table (the GGUF mapping / file is the
+ // source), so the pool can fill all slices of one expert record from two or three underlying source offsets.
+@@ -4011,6 +4073,9 @@ static const char * pool_transport_name(int a) {
+ // Closing open fds in `pool_transport_reopen_locked` while decode workers are reading them is unsafe;
+ // any runtime escalation requested during an unlocked decode wave is deferred until `g_decode_io_inflight == 0`.
+ static int         g_decode_io_inflight   = 0;
++// expert-bundles Stage 6: lock-free mirror of `g_decode_io_inflight` for the lookahead worker's low-priority
++// gate (it yields while any synchronous decode I/O wave is in flight, never competing with demand reads).
++static std::atomic<int> g_decode_io_active{0};
+ static int         g_pool_tr_pending_next = -1;
+ static std::string g_pool_tr_pending_why;
+ 
+@@ -8119,6 +8184,7 @@ struct expert_src_t {
+     bool           pool_hit        = false;     // the slot was already resident (not newly filled from disk)
+     int            bounce          = -1;
+     int            split_cold_slot = -1;        // index into `g_split_cold` peer handoff cache
++    int            lookahead_slot  = -1;        // expert-bundles Stage 6: private lookahead ring entry
+ };
+ 
+ // Diagnostic (issue #274): emulate "a pageable master has NO resolvable source for this expert", i.e. the
+@@ -9171,6 +9237,9 @@ static bool decode_split_cold_sync_oldest_unlocked(std::unique_lock<std::mutex>
+         bool active = true;
+         explicit inflight_pin_t(std::unique_lock<std::mutex> & l) : lk(l) {
+             g_decode_io_inflight++;
++            if (g_predict_on) {
++                g_decode_io_active.fetch_add(1, std::memory_order_relaxed);
++            }
+         }
+         ~inflight_pin_t() {
+             if (active) {
+@@ -9178,6 +9247,9 @@ static bool decode_split_cold_sync_oldest_unlocked(std::unique_lock<std::mutex>
+                     lk.lock();
+                 }
+                 g_decode_io_inflight--;
++                if (g_predict_on) {
++                    g_decode_io_active.fetch_sub(1, std::memory_order_relaxed);
++                }
+                 decode_io_sync()->cv.notify_all();
+                 pool_transport_flush_pending_locked();
+                 active = false;
+@@ -9291,6 +9363,734 @@ static void decode_prefetch_release_all_locked(decode_prefetch_ctx_t & ctx, int
+     ctx.entries.clear();
+ }
+ 
++// ---------------------------------------------------------------------------------------------------------
++// expert-bundles Stage 6: optional next-layer prediction lookahead (diagnostic, default OFF).
++//
++// A private ring of pinned host records, keyed either by a logical bundle `(bundle_id, expert)` (the
++// Stage 3 `[up|down|gate]` record geometry) or by a single table `(table_id, expert)`.  The ring is NEVER an
++// arena slot or a host-pool slot: filling or recycling it cannot evict a hotter resident.  One low-priority
++// worker thread reads the predicted slices and yields whenever a synchronous decode I/O wave is active.
++// Caller holds `g_mutex` for every helper except the worker's own read and queue pop.
++struct predict_slice_t {
++    std::string path;
++    const char * map_src = nullptr;
++    char *       dst     = nullptr;
++    size_t       off     = 0;
++    size_t       len     = 0;
++};
++
++struct predict_job_t {
++    int     slot       = -1;
++    int     device     = -1;
++    int32_t expert     = -1;
++    uint64_t seq       = 0;
++    bool    dio        = false;
++    size_t  bytes      = 0;
++    std::vector<predict_slice_t> slices;
++};
++
++struct predict_slot_t {
++    int              device     = -1;
++    int              bundle_id  = -1;   // >= 0: bundle record; < 0: single table
++    int              table_id   = -1;
++    int32_t          expert     = -1;
++    size_t           stride     = 0;
++    ggml_host_alloc_t alloc     = nullptr;
++    char *           host       = nullptr;
++    size_t           cap        = 0;
++    moe_cuda_event_t ev;
++    uint64_t         seq        = 0;
++    uint64_t         read_us    = 0;
++    bool             reading    = false;
++    bool             ready      = false;
++    bool             failed     = false;
++    bool             used       = false;
++};
++
++static std::vector<predict_slot_t>    g_pred_slots;
++// Deliberately leaked (like pf_pool): the detached worker parks on this condition variable for the life of
++// the process, and a static destructor would destroy it at exit while the worker is still waiting.
++struct predict_pool_t {
++    std::mutex                mu;
++    std::condition_variable   cv;
++    std::deque<predict_job_t> q;
++    bool                      started = false;
++};
++static predict_pool_t & g_pred_pool = *new predict_pool_t;
++static int                            g_pred_inflight       = 0;   // queued + in-flight jobs, under g_mutex
++static uint64_t                       g_pred_seq            = 0;
++
++static bool pool_has_resident_ro_locked(const host_pool_t & p, int32_t expert) {
++    if (expert < 0 || expert >= p.n_experts) {
++        return false;
++    }
++    const auto it = p.expert_slot.find(expert);
++    if (it == p.expert_slot.end()) {
++        return false;
++    }
++    const int hs = it->second;
++    return hs >= 0 && hs < p.slots && (size_t) hs < p.slot_state.size() &&
++           p.slot_state[(size_t) hs] == 1;
++}
++
++static void predict_worker() {
++    for (;;) {
++        predict_job_t job;
++        {
++            std::unique_lock<std::mutex> lk(g_pred_pool.mu);
++            g_pred_pool.cv.wait(lk, [] { return !g_pred_pool.q.empty(); });
++            job = std::move(g_pred_pool.q.front());
++            g_pred_pool.q.pop_front();
++        }
++        // Low priority: never issue a lookahead read while a synchronous decode I/O wave is active.
++        while (g_decode_io_active.load(std::memory_order_relaxed) > 0) {
++            std::this_thread::sleep_for(std::chrono::milliseconds(1));
++        }
++        const int64_t t0 = ggml_time_us();
++        bool ok = true;
++        pool_fd_t last_fd = -1;
++        std::string last_path;
++        size_t last_align = 4096;
++        for (const predict_slice_t & sl : job.slices) {
++            pool_fd_t fd = -1;
++            if (pool_file_io_available() && !sl.path.empty()) {
++                if (!last_path.empty() && sl.path == last_path && last_fd >= 0) {
++                    fd = last_fd;
++                } else {
++                    if (last_fd >= 0) {
++                        pool_close_file(last_fd);
++                        last_fd = -1;
++                        last_path.clear();
++                    }
++                    fd = pool_open_file(sl.path.c_str(), job.dio);
++                    if (fd >= 0) {
++                        last_align = 4096;
++                        pool_fd_align(fd, &last_align);
++                        last_path = sl.path;
++                        last_fd = fd;
++                    }
++                }
++            }
++            bool did = false;
++            if (fd >= 0) {
++                if (job.dio) {
++                    did = pool_dio_read(fd, sl.dst, sl.len, sl.off, last_align);
++                } else {
++                    did = pool_pread(fd, sl.dst, sl.len, sl.off) == (pool_ssize_t) sl.len;
++                }
++            }
++            if (!did && sl.map_src != nullptr) {
++                memcpy(sl.dst, sl.map_src, sl.len);
++                did = true;
++            }
++            if (!did) {
++                ok = false;
++                break;
++            }
++        }
++        if (last_fd >= 0) {
++            pool_close_file(last_fd);
++        }
++        const int64_t us = ggml_time_us() - t0;
++        std::lock_guard<std::mutex> lock(g_mutex);
++        if (job.slot >= 0 && job.slot < (int) g_pred_slots.size()) {
++            predict_slot_t & s = g_pred_slots[(size_t) job.slot];
++            if (s.reading && s.seq == job.seq) {
++                s.reading = false;
++                s.ready   = ok;
++                s.failed  = !ok;
++                s.read_us = ok ? (uint64_t) us : 0;
++                if (ok) {
++                    g_pred_entries_ready++;
++                    g_pred_read_bytes += (uint64_t) job.bytes;
++                    g_pred_read_us    += (uint64_t) us;
++                } else {
++                    g_pred_entries_failed++;
++                }
++            }
++        }
++        if (g_pred_inflight > 0) {
++            g_pred_inflight--;
++        }
++        decode_io_sync()->cv.notify_all();
++    }
++}
++
++static void predict_ensure_worker_locked() {
++    if (g_pred_pool.started) {
++        return;
++    }
++    g_pred_pool.started = true;
++    std::thread(predict_worker).detach();
++}
++
++static bool predict_ensure_buf_locked(table_t & t, size_t need) {
++    if (need == 0) {
++        return false;
++    }
++    if (t.pred_pinned != nullptr && t.pred_pinned_bytes >= need) {
++        return true;
++    }
++    if (t.pred_pending) {
++        return false;
++    }
++    device_guard dg(t.device >= 0 ? t.device : 0);
++    ggml_host_alloc_desc d{};
++    d.scope = GGML_HOST_ALLOC_SCOPE_DEVICE;
++    d.size = need;
++    d.alignment = 4096;
++    d.portable = true;
++    d.mapped = false;
++    d.tag = "moe-predict-ids";
++    ggml_host_alloc_t na = ggml_host_alloc_new(&d);
++    void * mem = na != nullptr ? ggml_host_alloc_host_ptr(na) : nullptr;
++    if (na == nullptr || mem == nullptr) {
++        if (na != nullptr) {
++            ggml_host_alloc_free(na);
++        }
++        (void) cudaGetLastError();
++        return false;
++    }
++    if (t.pred_alloc != nullptr) {
++        ggml_host_alloc_free(t.pred_alloc);
++    }
++    t.pred_alloc = na;
++    t.pred_pinned = (int32_t *) mem;
++    t.pred_pinned_bytes = need;
++    return true;
++}
++
++static void predict_latch_locked(table_t & t) {
++    if (!t.pred_pending) {
++        return;
++    }
++    if (t.pred_ev.ev != nullptr && t.pred_ev.recorded && !moe_ev_is_drained_locked(t.pred_ev)) {
++        return;
++    }
++    const size_t n = (size_t) (t.pred_n_used * t.pred_n_tok);
++    if (t.pred_pinned != nullptr && n > 0) {
++        t.pred_last.assign(t.pred_pinned, t.pred_pinned + n);
++        t.pred_has = true;
++    }
++    t.pred_pending = false;
++}
++
++static int predict_layer_owner_id_locked(int layer, int device) {
++    int best = -1;
++    for (int i = 0; i < (int) g_tables.size(); i++) {
++        const table_t & t = g_tables[(size_t) i];
++        if (t.layer == layer && t.device == device) {
++            if (best < 0) {
++                best = i;
++            }
++        }
++    }
++    return best;
++}
++
++static int predict_table_id_locked(const table_t & t) {
++    const table_t * base = g_tables.data();
++    const table_t * p = &t;
++    if (p < base || p >= base + g_tables.size()) {
++        return -1;
++    }
++    return (int) (p - base);
++}
++
++static bool predict_is_layer_owner_locked(const table_t & t) {
++    const int id = predict_table_id_locked(t);
++    if (id < 0) {
++        return false;
++    }
++    return predict_layer_owner_id_locked(t.layer, t.device) == id;
++}
++
++static bool predict_slot_key_matches_locked(const predict_slot_t & s, const table_t & t, int table_id,
++                                            int32_t expert) {
++    if (s.device != t.device || s.expert != expert) {
++        return false;
++    }
++    if (table_bundle_pool_ok_locked(t)) {
++        return s.bundle_id == t.bundle_id && s.table_id < 0;
++    }
++    return s.bundle_id < 0 && s.table_id == table_id;
++}
++
++static int predict_lookahead_find_locked(const table_t & t, int table_id, int32_t expert) {
++    if (!g_predict_on || expert < 0) {
++        return -1;
++    }
++    for (int i = 0; i < (int) g_pred_slots.size(); i++) {
++        const predict_slot_t & s = g_pred_slots[(size_t) i];
++        if (!s.ready || s.failed || s.host == nullptr) {
++            continue;
++        }
++        if (!predict_slot_key_matches_locked(s, t, table_id, expert)) {
++            continue;
++        }
++        if (table_bundle_pool_ok_locked(t)) {
++            if (t.bundle_off + t.expert_bytes <= s.stride) {
++                return i;
++            }
++        } else if (t.expert_bytes <= s.stride) {
++            return i;
++        }
++    }
++    return -1;
++}
++
++static bool predict_slot_reserve_buf_locked(predict_slot_t & s, size_t stride, int device) {
++    if (s.host != nullptr && s.cap >= stride && s.device == device) {
++        return true;
++    }
++    device_guard dg(device >= 0 ? device : 0);
++    ggml_host_alloc_desc d{};
++    d.scope = GGML_HOST_ALLOC_SCOPE_DEVICE;
++    d.size = stride;
++    d.alignment = 4096;
++    d.portable = true;
++    d.mapped = false;
++    d.tag = "moe-predict-lookahead";
++    ggml_host_alloc_t na = ggml_host_alloc_new(&d);
++    void * mem = na != nullptr ? ggml_host_alloc_host_ptr(na) : nullptr;
++    if (na == nullptr || mem == nullptr) {
++        if (na != nullptr) {
++            ggml_host_alloc_free(na);
++        }
++        (void) cudaGetLastError();
++        return false;
++    }
++    if (s.alloc != nullptr) {
++        g_pred_alloc_bytes -= (uint64_t) s.cap;
++        ggml_host_alloc_free(s.alloc);
++    }
++    s.alloc = na;
++    s.host = (char *) mem;
++    s.cap = stride;
++    s.device = device;
++    g_pred_alloc_bytes += (uint64_t) stride;
++    return true;
++}
++
++static int predict_acquire_slot_locked(int device, int bundle_id, int table_id, int32_t expert, size_t stride) {
++    for (int i = 0; i < (int) g_pred_slots.size(); i++) {
++        const predict_slot_t & s = g_pred_slots[(size_t) i];
++        if (s.device != device || s.expert != expert) {
++            continue;
++        }
++        const bool same_key = bundle_id >= 0 ? (s.bundle_id == bundle_id && s.table_id < 0)
++                                             : (s.bundle_id < 0 && s.table_id == table_id);
++        if (same_key && (s.ready || s.reading)) {
++            return -2;   // already present
++        }
++    }
++    int pick = -1;
++    for (int i = 0; i < (int) g_pred_slots.size(); i++) {
++        predict_slot_t & s = g_pred_slots[(size_t) i];
++        if (s.reading) {
++            continue;
++        }
++        if (s.device >= 0 && s.device != device) {
++            continue;
++        }
++        if (s.ev.ev != nullptr && s.ev.recorded && !moe_ev_is_drained_locked(s.ev)) {
++            continue;
++        }
++        if (pick < 0) {
++            pick = i;
++        } else {
++            const predict_slot_t & p = g_pred_slots[(size_t) pick];
++            const bool s_free = s.host == nullptr;
++            const bool p_free = p.host == nullptr;
++            if ((s_free && !p_free) || (s_free == p_free && s.seq < p.seq)) {
++                pick = i;
++            }
++        }
++    }
++    if (pick < 0) {
++        if ((int) g_pred_slots.size() >= g_predict_ring) {
++            return -3;   // ring full: every slot in flight or still read by a demand copy
++        }
++        g_pred_slots.emplace_back();
++        pick = (int) g_pred_slots.size() - 1;
++    }
++    predict_slot_t & s = g_pred_slots[(size_t) pick];
++    if (s.ready && !s.used) {
++        g_pred_entries_evicted++;
++    }
++    if (!predict_slot_reserve_buf_locked(s, stride, device)) {
++        return -4;
++    }
++    s.device = device;
++    s.bundle_id = bundle_id;
++    s.table_id = table_id;
++    s.expert = expert;
++    s.stride = stride;
++    s.seq = ++g_pred_seq;
++    s.reading = true;
++    s.ready = false;
++    s.failed = false;
++    s.used = false;
++    s.read_us = 0;
++    return pick;
++}
++
++struct predict_group_t {
++    int bundle_id = -1;
++    int table_id  = -1;
++    std::vector<int> tables;
++};
++
++static bool predict_group_geom_ok_locked(const predict_group_t & g, int device) {
++    if (g.tables.empty()) {
++        return false;
++    }
++    for (int id : g.tables) {
++        if (id < 0 || id >= (int) g_tables.size()) {
++            return false;
++        }
++        const table_t & tb = g_tables[(size_t) id];
++        if (tb.device != device || !tb.src_known || tb.src_path.empty() || tb.host == nullptr ||
++            tb.host_pinned || tb.n_slices != 0 || tb.split_axis >= 0 || tb.host_pitch != 0 ||
++            tb.src_off != 0 || tb.host_bytes == 0 || tb.host_bytes != tb.expert_bytes ||
++            tb.expert_bytes == 0 || tb.n_experts <= 0) {
++            return false;
++        }
++    }
++    return true;
++}
++
++static size_t predict_group_stride_locked(const predict_group_t & g) {
++    if (g.bundle_id >= 0 && (size_t) g.bundle_id < g_bundles.size()) {
++        return g_bundles[(size_t) g.bundle_id].host_stride;
++    }
++    if (g.table_id >= 0 && g.table_id < (int) g_tables.size()) {
++        return g_tables[(size_t) g.table_id].host_bytes;
++    }
++    return 0;
++}
++
++static bool predict_group_resident_locked(const predict_group_t & g, int32_t expert) {
++    for (int id : g.tables) {
++        if (id < 0 || id >= (int) g_tables.size()) {
++            continue;
++        }
++        table_t & tb = g_tables[(size_t) id];
++        if (tb.expert_slot.find(expert) != tb.expert_slot.end()) {
++            return true;
++        }
++    }
++    if (!g.tables.empty()) {
++        table_t & t0 = g_tables[(size_t) g.tables[0]];
++        host_pool_t * p = table_pool_peek_locked(t0);
++        if (p != nullptr && !p->failed && pool_matches_table(*p, t0) && pool_has_resident_ro_locked(*p, expert)) {
++            return true;
++        }
++    }
++    return false;
++}
++
++static void predict_trigger_next_locked(table_t & t, int device) {
++    if (!g_predict_on || t.layer < 0 || device < 0) {
++        return;
++    }
++    int next_layer = INT32_MAX;
++    for (const table_t & o : g_tables) {
++        if (o.device == device && o.layer > t.layer && o.layer < next_layer) {
++            next_layer = o.layer;
++        }
++    }
++    if (next_layer == INT32_MAX) {
++        return;
++    }
++    const int owner_id = predict_layer_owner_id_locked(next_layer, device);
++    if (owner_id < 0 || owner_id >= (int) g_tables.size()) {
++        return;
++    }
++    table_t & owner = g_tables[(size_t) owner_id];
++    if (!g_predict_mode_heat) {
++        predict_latch_locked(owner);
++        if (!owner.pred_has || owner.pred_last.empty()) {
++            return;
++        }
++    }
++    std::vector<predict_group_t> groups;
++    for (int id = 0; id < (int) g_tables.size(); id++) {
++        table_t & tb = g_tables[(size_t) id];
++        if (tb.layer != next_layer || tb.device != device) {
++            continue;
++        }
++        const bool bundled = table_bundle_pool_ok_locked(tb);
++        if (bundled) {
++            bool found = false;
++            for (predict_group_t & g : groups) {
++                if (g.bundle_id == tb.bundle_id) {
++                    g.tables.push_back(id);
++                    found = true;
++                    break;
++                }
++            }
++            if (!found) {
++                predict_group_t g;
++                g.bundle_id = tb.bundle_id;
++                g.table_id = -1;
++                g.tables.push_back(id);
++                groups.push_back(std::move(g));
++            }
++        } else {
++            predict_group_t g;
++            g.bundle_id = -1;
++            g.table_id = id;
++            g.tables.push_back(id);
++            groups.push_back(std::move(g));
++        }
++    }
++    if (groups.empty()) {
++        return;
++    }
++    // Unique predicted ids ordered by the predictor's score descending, id ascending.
++    std::vector<int32_t> ids;
++    std::vector<int> cnt;
++    if (g_predict_mode_heat) {
++        const std::vector<uint32_t> & hv = heat_rank_vec(owner);
++        std::vector<int32_t> cand;
++        for (int e = 0; e < owner.n_experts && e < (int) hv.size(); e++) {
++            if (hv[(size_t) e] > 0) {
++                cand.push_back(e);
++            }
++        }
++        std::stable_sort(cand.begin(), cand.end(), [&](int32_t a, int32_t b) {
++            const uint32_t ha = hv[(size_t) a];
++            const uint32_t hb = hv[(size_t) b];
++            if (ha != hb) {
++                return ha > hb;
++            }
++            return a < b;
++        });
++        for (int32_t e : cand) {
++            ids.push_back(e);
++            cnt.push_back(1);
++        }
++    } else {
++        for (int32_t e : owner.pred_last) {
++            if (e < 0 || e >= owner.n_experts) {
++                continue;
++            }
++            bool seen = false;
++            for (size_t k = 0; k < ids.size(); k++) {
++                if (ids[k] == e) {
++                    cnt[k]++;
++                    seen = true;
++                    break;
++                }
++            }
++            if (!seen) {
++                ids.push_back(e);
++                cnt.push_back(1);
++            }
++        }
++        std::vector<size_t> ord0(ids.size());
++        for (size_t k = 0; k < ord0.size(); k++) {
++            ord0[k] = k;
++        }
++        std::vector<int32_t> ids_sorted;
++        std::vector<int> cnt_sorted;
++        std::stable_sort(ord0.begin(), ord0.end(), [&](size_t a, size_t b) {
++            if (cnt[a] != cnt[b]) {
++                return cnt[a] > cnt[b];
++            }
++            return ids[a] < ids[b];
++        });
++        for (size_t k : ord0) {
++            ids_sorted.push_back(ids[k]);
++            cnt_sorted.push_back(cnt[k]);
++        }
++        ids.swap(ids_sorted);
++        cnt.swap(cnt_sorted);
++    }
++    std::vector<size_t> ord(ids.size());
++    for (size_t k = 0; k < ord.size(); k++) {
++        ord[k] = k;
++    }
++    g_pred_layers++;
++    g_pred_ids += (uint64_t) ids.size();
++    int issued = 0;
++    for (size_t oi = 0; oi < ord.size() && issued < g_predict_max; oi++) {
++        const int32_t e = ids[ord[oi]];
++        for (const predict_group_t & g : groups) {
++            if (issued >= g_predict_max) {
++                break;
++            }
++            if (!predict_group_geom_ok_locked(g, device)) {
++                g_pred_cand_geom++;
++                continue;
++            }
++            if (predict_group_resident_locked(g, e)) {
++                bool arena = false;
++                for (int id : g.tables) {
++                    if (g_tables[(size_t) id].expert_slot.find(e) != g_tables[(size_t) id].expert_slot.end()) {
++                        arena = true;
++                        break;
++                    }
++                }
++                if (arena) {
++                    g_pred_cand_hit_arena++;
++                } else {
++                    g_pred_cand_hit_pool++;
++                }
++                continue;
++            }
++            const size_t stride = predict_group_stride_locked(g);
++            if (stride == 0 || stride > (size_t) 256 * 1024 * 1024) {
++                g_pred_cand_geom++;
++                continue;
++            }
++            const int slot = predict_acquire_slot_locked(device, g.bundle_id, g.table_id, e, stride);
++            if (slot == -2) {
++                g_pred_cand_present++;
++                continue;
++            }
++            if (slot < 0) {
++                g_pred_cand_noslot++;
++                continue;
++            }
++            predict_slot_t & s = g_pred_slots[(size_t) slot];
++            predict_job_t job;
++            job.slot = slot;
++            job.device = device;
++            job.expert = e;
++            job.seq = s.seq;
++            job.dio = g_pool_dio;
++            bool ok = true;
++            for (int id : g.tables) {
++                const table_t & tb = g_tables[(size_t) id];
++                predict_slice_t sl;
++                sl.path = tb.src_path;
++                sl.off = tb.src_offs + (size_t) e * tb.host_bytes;
++                sl.len = tb.expert_bytes;
++                const size_t dst_off = g.bundle_id >= 0 ? tb.bundle_off : 0;
++                sl.dst = s.host + dst_off;
++                sl.map_src = (const char *) tb.host + (size_t) e * tb.host_bytes;
++                job.bytes += sl.len;
++                job.slices.push_back(std::move(sl));
++            }
++            if (!ok || job.slices.empty()) {
++                s.reading = false;
++                s.failed = true;
++                g_pred_entries_failed++;
++                continue;
++            }
++            predict_ensure_worker_locked();
++            g_pred_inflight++;
++            g_pred_entries_issued++;
++            issued++;
++            {
++                std::lock_guard<std::mutex> lk(g_pred_pool.mu);
++                g_pred_pool.q.push_back(std::move(job));
++            }
++            g_pred_pool.cv.notify_one();
++        }
++    }
++}
++
++// Capture this layer-owner's current routed ids for the NEXT token, then run the next-layer prefetch.
++// Device-routing path (default `GGML_MOE_DEVREMAP`): an async D2H copy into pinned memory, no sync.
++static void predict_hook_dev_locked(table_t & t, const ggml_tensor * ids, void * stream, int device) {
++    if (!g_predict_on || ids == nullptr || ids->data == nullptr || stream == nullptr) {
++        return;
++    }
++    if (!predict_is_layer_owner_locked(t)) {
++        return;
++    }
++    if (g_predict_mode_heat) {
++        predict_trigger_next_locked(t, device);
++        return;
++    }
++    predict_latch_locked(t);
++    const int64_t n_used = ids->ne[0];
++    const int64_t n_tok  = ids->ne[1];
++    if (n_used > 0 && n_tok > 0 && n_used * n_tok <= 4096 && ids->nb[0] == sizeof(int32_t)) {
++        const size_t need = (size_t) (n_used * n_tok) * sizeof(int32_t);
++        if (predict_ensure_buf_locked(t, need) && !t.pred_pending && t.pred_pinned != nullptr) {
++            device_guard dg(device >= 0 ? device : 0);
++            bool ok = true;
++            for (int64_t tok = 0; tok < n_tok; tok++) {
++                const char * src = (const char *) ids->data + (size_t) tok * (size_t) ids->nb[1];
++                if (cudaMemcpyAsync(t.pred_pinned + tok * n_used, src,
++                                    (size_t) n_used * sizeof(int32_t), cudaMemcpyDeviceToHost,
++                                    (cudaStream_t) stream) != cudaSuccess) {
++                    ok = false;
++                    break;
++                }
++            }
++            if (ok && t.pred_ev.ensure() && t.pred_ev.record(stream)) {
++                t.pred_n_used = n_used;
++                t.pred_n_tok  = n_tok;
++                t.pred_pending = true;
++            } else {
++                (void) cudaGetLastError();
++            }
++        }
++    }
++    predict_trigger_next_locked(t, device);
++}
++
++// Host-routing path (eager `moe_cache_update_host`): the ids are already on the host, so store them directly.
++static void predict_hook_host_locked(table_t & t, const int32_t * ids_host, int64_t n_used, int64_t n_tok, int device) {
++    if (!g_predict_on || ids_host == nullptr) {
++        return;
++    }
++    if (!predict_is_layer_owner_locked(t)) {
++        return;
++    }
++    if (g_predict_mode_heat) {
++        predict_trigger_next_locked(t, device);
++        return;
++    }
++    predict_latch_locked(t);
++    if (n_used > 0 && n_tok > 0 && n_used * n_tok <= 4096 && !t.pred_pending) {
++        t.pred_last.assign(ids_host, ids_host + n_used * n_tok);
++        t.pred_has = true;
++    }
++    predict_trigger_next_locked(t, device);
++}
++
++static void predict_record_lookahead_done_locked(int idx, void * stream) {
++    if (idx < 0 || idx >= (int) g_pred_slots.size()) {
++        return;
++    }
++    predict_slot_t & s = g_pred_slots[(size_t) idx];
++    if (s.device < 0) {
++        return;
++    }
++    device_guard dg(s.device);
++    if (!s.ev.ensure()) {
++        (void) cudaStreamSynchronize((cudaStream_t) stream);
++        (void) cudaGetLastError();
++        return;
++    }
++    if (!s.ev.record(stream)) {
++        (void) cudaStreamSynchronize((cudaStream_t) stream);
++        (void) cudaGetLastError();
++    }
++}
++
++static void predict_free_ring_locked() {
++    for (predict_slot_t & s : g_pred_slots) {
++        device_guard dg(s.device >= 0 ? s.device : 0);
++        (void) s.ev.destroy_now();
++        if (s.alloc != nullptr) {
++            ggml_host_alloc_free(s.alloc);
++            s.alloc = nullptr;
++        }
++        s.host = nullptr;
++        s.cap = 0;
++        s.reading = s.ready = s.failed = s.used = false;
++        (void) cudaGetLastError();
++    }
++    g_pred_slots.clear();
++    g_pred_alloc_bytes = 0;
++}
+ 
+ // TODO #87: `allow_empty_fill` lets the demand path take an EMPTY pool slot for a miss (and then keep it --
+ // the pool is the other tier, not a bounce buffer).  It never evicts: a full pool misses through the bounce.
+@@ -9323,6 +10123,34 @@ static bool expert_host_src(table_t & t, int32_t expert, host_pool_t * pool, boo
+     decode_prefetch_entry_t * pf = (decode_miss && !prefill && prefetch != nullptr)
+                                        ? decode_prefetch_find_locked(*prefetch, t, expert)
+                                        : nullptr;
++    // expert-bundles Stage 6: a ready lookahead record serves a pageable decode miss (only when the expert is
++    // not already pool-resident; the lookahead ring never evicts an arena or pool slot).
++    if (g_predict_on && decode_miss && !prefill && stream != nullptr) {
++        bool pool_has = false;
++        if (pool != nullptr && pool_matches_table(*pool, t) && t.src_off + t.expert_bytes <= t.host_bytes) {
++            pool_has = pool_has_resident_ro_locked(*pool, expert);
++        }
++        if (!pool_has) {
++            const int tid = predict_table_id_locked(t);
++            const int lidx = predict_lookahead_find_locked(t, tid, expert);
++            if (lidx >= 0) {
++                predict_slot_t & s = g_pred_slots[(size_t) lidx];
++                const char * base = s.host + (table_bundle_pool_ok_locked(t) ? t.bundle_off : 0);
++                g_pred_hits++;
++                g_pred_hit_bytes += (uint64_t) t.expert_bytes;
++                if (!s.used) {
++                    s.used = true;
++                    g_pred_entries_used++;
++                    g_pred_hit_saved_us += s.read_us;
++                }
++                out->base = base;
++                out->kind = cudaMemcpyHostToDevice;
++                out->lookahead_slot = lidx;
++                return true;
++            }
++            g_pred_demand_misses++;
++        }
++    }
+     if (pool != nullptr && pool_matches_table(*pool, t) && t.src_off + t.expert_bytes <= t.host_bytes) {
+         const size_t pool_off = pool_table_off(*pool, t);
+         // wip/host-pool-speed: the copy KIND out of the pool.  Default keeps the historical D2D from the
+@@ -9550,6 +10378,10 @@ static void expert_src_done(table_t & t, host_pool_t * pool, const expert_src_t
+                             bool retire, bool split_cold_ok = true) {
+     const cudaStream_t st = (cudaStream_t) stream;
+     const int dev = t.device >= 0 ? t.device : 0;
++    if (src.lookahead_slot >= 0) {
++        predict_record_lookahead_done_locked(src.lookahead_slot, stream);
++        return;
++    }
+     if (src.split_cold_slot >= 0 && src.split_cold_slot < (int) g_split_cold.size()) {
+         split_cold_slot_t & sc = g_split_cold[(size_t) src.split_cold_slot];
+         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
+@@ -12190,6 +13022,13 @@ static void free_table_buffers_locked(table_t & t) {
+         t.arena = nullptr;
+     }
+     if (t.remap_dev != nullptr){ (void) cudaFree(t.remap_dev); t.remap_dev = nullptr; }
++    if (t.pred_ev.ev != nullptr) { (void) t.pred_ev.destroy_now(); }
++    if (t.pred_alloc != nullptr) { ggml_host_alloc_free(t.pred_alloc); t.pred_alloc = nullptr; }
++    t.pred_pinned = nullptr;
++    t.pred_pinned_bytes = 0;
++    t.pred_pending = false;
++    t.pred_has = false;
++    t.pred_last.clear();
+     if (t.cpu_ids_dev != nullptr){ (void) cudaFree(t.cpu_ids_dev); t.cpu_ids_dev = nullptr; }
+     t.cpu_ids_cap   = 0;
+     set_cpu_ids_dirty_locked(t, false);
+@@ -16215,8 +17054,8 @@ void moe_cache_stream_destroyed(int device, void * stream) {
+     bool retired_any          = false;
+     {
+         std::unique_lock<std::mutex> lock(g_mutex);
+-        if (g_decode_io_inflight > 0) {
+-            decode_io_sync()->cv.wait(lock, [] { return g_decode_io_inflight == 0; });
++        if (g_decode_io_inflight > 0 || g_pred_inflight > 0) {
++            decode_io_sync()->cv.wait(lock, [] { return g_decode_io_inflight == 0 && g_pred_inflight == 0; });
+         }
+         for (bounce_t & e : g_dev_bounce[device]) {
+             if (e.ev.retire(stream)) {
+@@ -16225,6 +17064,11 @@ void moe_cache_stream_destroyed(int device, void * stream) {
+                 retired_any = true;
+             }
+         }
++        for (predict_slot_t & s : g_pred_slots) {
++            if (s.ev.retire(stream)) {
++                retired_any = true;
++            }
++        }
+         for (table_t & t : g_tables) {
+             if (t.device == device) {
+                 for (bounce_t & e : t.bounce.own) {
+@@ -16255,6 +17099,10 @@ void moe_cache_stream_destroyed(int device, void * stream) {
+                 t.dr_last_stream = nullptr;
+                 t.dr_last_ids = nullptr;
+             }
++            if (t.pred_ev.retire(stream)) {
++                t.pred_pending = false;
++                retired_any = true;
++            }
+             if (t.last_compute_stream == stream) {
+                 t.last_compute_stream = nullptr;
+             }
+@@ -16395,7 +17243,7 @@ void moe_cache_forget_all(int device) {
+     // wave owner that needs `g_mutex` to publish, decrement `g_decode_io_inflight` and notify always makes
+     // progress; the `pf_read_pool` workers it waits on never take `g_mutex`.  No lock-order cycle exists.
+     // Deliberately no timeout: freeing buffers while a wave reads into them would be a use-after-free.
+-    decode_io_sync()->cv.wait(lock, [] { return g_decode_io_inflight == 0; });
++    decode_io_sync()->cv.wait(lock, [] { return g_decode_io_inflight == 0 && g_pred_inflight == 0; });
+     // P5-P2-1 wave-abort sequence: bump `g_tables_gen` BEFORE the early return so even a forget call on an
+     // empty table list aborts waves that were started before a concurrent forget/reload (every wave
+     // re-validates table id + host + generation after each unlock and bails out when it changed), then wake
+@@ -16404,6 +17252,7 @@ void moe_cache_forget_all(int device) {
+     g_tables_gen++;
+     decode_io_sync()->cv.notify_all();
+     if (g_tables.empty()) {
++        predict_free_ring_locked();
+         reset_preflight_state_locked(device);
+         return;
+     }
+@@ -16419,6 +17268,7 @@ void moe_cache_forget_all(int device) {
+         g_report_printed = true;
+         report_locked();
+     }
++    predict_free_ring_locked();
+     // Flush the heat tallies HERE, while the tables they live on still exist.  The exit-time save in
+     // `moe_cache_report` walks `g_tables`, so a teardown that dropped them first wrote a HEADER-ONLY sidecar --
+     // and because that file is then a valid empty map, it silently TRUNCATED a curated writable prior to a
+@@ -16590,6 +17440,24 @@ void moe_cache_forget_all(int device) {
+         g_bundle_cpu_perm_gpu          = 0;
+         g_bundle_cpu_fallbacks         = 0;
+         g_bundle_cpu_split_guard       = 0;
++        g_pred_layers            = 0;
++        g_pred_ids               = 0;
++        g_pred_cand_hit_pool     = 0;
++        g_pred_cand_hit_arena    = 0;
++        g_pred_cand_present      = 0;
++        g_pred_cand_geom         = 0;
++        g_pred_cand_noslot       = 0;
++        g_pred_entries_issued    = 0;
++        g_pred_entries_ready     = 0;
++        g_pred_entries_failed    = 0;
++        g_pred_entries_used      = 0;
++        g_pred_entries_evicted   = 0;
++        g_pred_read_bytes        = 0;
++        g_pred_read_us           = 0;
++        g_pred_hits              = 0;
++        g_pred_hit_bytes         = 0;
++        g_pred_hit_saved_us      = 0;
++        g_pred_demand_misses     = 0;
+     }
+     for (auto it = g_dr_key_to_id.begin(); it != g_dr_key_to_id.end(); ) {
+         const int nid = (it->second >= 0 && (size_t) it->second < new_id.size()) ? new_id[(size_t) it->second] : -1;
+@@ -23716,6 +24584,9 @@ struct decode_io_wave_guard_t {
+         }
+         wave_id = ++g_decode_wave_seq;
+         g_decode_io_inflight++;
++        if (g_predict_on) {
++            g_decode_io_active.fetch_add(1, std::memory_order_relaxed);
++        }
+         active = true;
+         for (const decode_prefetch_entry_t & e : entries) {
+             if (e.register_inflight) {
+@@ -23737,6 +24608,9 @@ struct decode_io_wave_guard_t {
+             }
+         }
+         g_decode_io_inflight--;
++        if (g_predict_on) {
++            g_decode_io_active.fetch_sub(1, std::memory_order_relaxed);
++        }
+         active = false;
+         decode_io_sync()->cv.notify_all();
+     }
+@@ -25188,6 +26062,7 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
+     set_taken_cpy_locked(t_post, weight_cpy);   // TODO #335/#336: the scheduler skips `input_cpy` for this pass
+     // W3-2 telemetry: only a call that actually took over (no decline above) counts its width in the census.
+     decode_tok_note_locked(t_post, n_tok);
++    predict_hook_host_locked(t_post, t_post.hook_experts.data(), n_used, n_tok, device);
+     return true;
+ }
+ 
+@@ -26192,6 +27067,7 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
+             }
+         }
+         g_devremap_calls++;
++        predict_hook_dev_locked(tb, ids, stream, device);
+         return true;
+     };
+     // A sibling of this layer's first call with the same routing: its remap was already written in that launch.
+@@ -26254,6 +27130,7 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
+         decode_tok_note_locked(t, n_tok);
+         g_devremap_calls++;
+         g_devremap_submirror_repairs++;
++        predict_hook_dev_locked(t, ids, stream, device);
+         return true;
+     }
+     if (repair_hit) {
+@@ -26262,6 +27139,7 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
+             g_devremap_submirror_repairs++;
+             // W3-2 telemetry: only a call this path completed (a failed one is re-run and counted then).
+             decode_tok_note_locked(t, n_tok);
++            predict_hook_dev_locked(t, ids, stream, device);
+             return true;
+         }
+         g_devremap_submirror_fallbacks++;
+@@ -26608,6 +27486,7 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
+             decode_tok_note_locked(t_post, n_tok);
+             g_devremap_calls++;
+             g_devremap_submirror_repairs++;
++            predict_hook_dev_locked(t_post, ids, stream, device);
+             return true;
+         }
+         g_devremap_submirror_fallbacks++;
+@@ -26650,6 +27529,7 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
+         g_devremap_submirror_repairs++;
+         // W3-2 telemetry: only a call this path completed (a failed one is re-run and counted then).
+         decode_tok_note_locked(t, n_tok);
++        predict_hook_dev_locked(t, ids, stream, device);
+         return true;
+     }
+     g_devremap_submirror_fallbacks++;
+@@ -28613,6 +29493,29 @@ static void report_locked() {
+             }
+         }
+     }
++    if (g_predict_on) {
++        const double prec = g_pred_entries_issued > 0
++            ? (double) g_pred_entries_used / (double) g_pred_entries_issued : 0.0;
++        const uint64_t demand = g_pred_hits + g_pred_demand_misses;
++        const double rec = demand > 0 ? (double) g_pred_hits / (double) demand : 0.0;
++        GGML_LOG_INFO("%s: expert bundles predict prefetch (MOE_EXPERT_PREDICT=1, mode=%s): "
++                      "layers=%llu ids=%llu issued=%llu ready=%llu failed=%llu used=%llu evicted_unused=%llu "
++                      "hits=%llu demand_misses=%llu precision=%.3f recall=%.3f "
++                      "read_ahead=%.1f MiB read=%.1f ms saved_io=%.1f ms hit_bytes=%.1f MiB alloc=%.1f MiB "
++                      "skip[arena=%llu pool=%llu present=%llu geom=%llu noslot=%llu]\n",
++                      __func__, g_predict_mode_heat ? "heat" : "temporal",
++                      (unsigned long long) g_pred_layers, (unsigned long long) g_pred_ids,
++                      (unsigned long long) g_pred_entries_issued, (unsigned long long) g_pred_entries_ready,
++                      (unsigned long long) g_pred_entries_failed, (unsigned long long) g_pred_entries_used,
++                      (unsigned long long) g_pred_entries_evicted, (unsigned long long) g_pred_hits,
++                      (unsigned long long) g_pred_demand_misses, prec, rec,
++                      (double) g_pred_read_bytes / (1024.0 * 1024.0), (double) g_pred_read_us / 1000.0,
++                      (double) g_pred_hit_saved_us / 1000.0, (double) g_pred_hit_bytes / (1024.0 * 1024.0),
++                      (double) g_pred_alloc_bytes / (1024.0 * 1024.0),
++                      (unsigned long long) g_pred_cand_hit_arena, (unsigned long long) g_pred_cand_hit_pool,
++                      (unsigned long long) g_pred_cand_present, (unsigned long long) g_pred_cand_geom,
++                      (unsigned long long) g_pred_cand_noslot);
++    }
+     if (g_bounce_map_calls > 0) {
+         // wip/host-read-transport: the same reads served by the MODEL MAPPING.  Print it beside the storage
+         // line so the two arms of an A/B are both visible (a map arm has zero storage reads and would
+-- 
+2.98.0
+

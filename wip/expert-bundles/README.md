@@ -1,16 +1,16 @@
 # expert-bundles — GGUF-compatible runtime expert bundling and row-aware MoE offload (Caldera-inspired)
 
-**Status: OPEN (seeded 2027-01-01, session 0; Stage 0 baseline, Stage 1 knob A/Bs + trace analysis, Stage 2 logical expert bundles, Stage 3 runtime host-tier bundle layout, Stage 4 paired VRAM arena slots + shared residency, and Stage 5 row-aware whole-expert bundle CPU/GPU partitioning recorded 2027-01-01; next Stage 6 (optional/conditional) or Stage 7 close-out).**  This is a multi-session campaign.  Nothing here is in
+**Status: OPEN (seeded 2027-01-01, session 0; Stages 0–5 complete and recorded 2027-01-01: baseline; knob A/Bs + trace analysis; logical expert bundles; runtime host-tier bundle layout; paired VRAM arena slots + shared residency; row-aware whole-expert bundle CPU/GPU partitioning.  Stage 6 next-layer router prediction lookahead was implemented as a default-OFF diagnostic and CLOSED as neutral/vacuous to regressive on the spill arms (`MEASUREMENTS.md` §3f); next is Stage 7 close-out — validation matrix, maintenance approval for any fold/promotion, archive).**  This is a multi-session campaign.  Nothing here is in
 `patches/`, nothing is applied by `scripts/apply-all.sh`, and nothing is part of a release gate.  Promotion into
 the delivery is a block decision and belongs to the maintainer.  The record of this campaign is this directory.
 
 | what | value |
 |---|---|
 | delivery branch | `wip/expert-bundles` in this repo (created from `main` at `39d89f57`; rebased onto `main` r731 `ffc4faca` in session-06), pushed to `origin` |
-| code branch | `wip/expert-bundles` in `~/llama.cpp` (rebased onto release branch `rdna-boosts` @ `7ce444991`, tree `0015cd45800e8d654cc7e7110953f2c743310b8f`; current Stage 5 tip `5dbf49d8c`), pushed to the personal fork |
+| code branch | `wip/expert-bundles` in `~/llama.cpp` (rebased onto release branch `rdna-boosts` @ `7ce444991`, tree `0015cd45800e8d654cc7e7110953f2c743310b8f`; current Stage 6 tip `d4ea115b7`, tree `6e9e6740d129a60daf711012b29180dedae0a7d0`), pushed to the personal fork |
 | base release | `v20-2836c22f3-r731` (current release; seeded at r726) |
 | model / box | primary target `/llm/models/NemoChonk/Nano-95B-A7B-Preview/MXFP4/runme`; validate on gfx1201 first, record gfx1100/gfx1151 arms separately |
-| first step | [`PLAN.md`](PLAN.md) Stages 0–5 complete — next is Stage 6 (optional/conditional router-prediction prefetch) or Stage 7 close-out |
+| first step | [`PLAN.md`](PLAN.md) Stages 0–5 complete; Stage 6 closed as a negative result (default-OFF diagnostic, see `MEASUREMENTS.md` §3f) — next is Stage 7 close-out (validation matrix, maintainer approval before any fold/promotion, archive to `archive/work/expert-bundles/` with `RESOLUTION.md`, delete this `wip/` entry) |
 | session backup | [`backup-session.sh`](backup-session.sh) → `patches/` |
 | measurements | [`MEASUREMENTS.md`](MEASUREMENTS.md) |
 | cold-start brief | [`HANDOVER.md`](HANDOVER.md) |
@@ -36,7 +36,13 @@ is on disk.  We can:
    rows served, fetch the high-value whole experts first, and never split one expert between CPU and GPU when
    the opt-in CPU-miss pool is active;
 4. optionally add a dynamic next-layer router prediction prefetch for disk/host-pool-bound shapes, as an
-   opt-in diagnostic first.
+   opt-in diagnostic first.  **Stage 6 result:** implemented behind `MOE_EXPERT_PREDICT=1` (default OFF,
+   `MOE_EXPERT_PREDICT_MODE=temporal|heat`, `MOE_EXPERT_PREDICT_RING`, `MOE_EXPERT_PREDICT_MAX`; campaign-only
+   diagnostic switches, no delivery docs).  Both predictors are negative on the spill arms (`-lme 32`/
+   `-lme 8` NemoChonk): temporal predicts previous-token experts that are already arena/pool resident
+   (0–1 entries issued over 256 tokens, ~1 % overhead), heat reads 13–14 GiB ahead for 3–6 ms ideal saved
+   I/O at 0.001–0.002 precision/recall and regresses decode −3…−6 %; text/KLD exact everywhere.  Stage 6 is
+   closed as a negative result and the code is a drop/no-fold candidate for Stage 7 (`MEASUREMENTS.md` §3f).
 
 Static co-activation clustering/reordering of experts and a new pack format are deliberately **out of scope**
 (see `PLAN.md` §1).
