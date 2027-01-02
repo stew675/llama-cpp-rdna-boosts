@@ -2150,3 +2150,25 @@ pins default == `=0` silent, RDNA3_0 repack non-vacuity, run-to-run text, op tes
 ub1024 exact KLD, ub8 cost record, non-RDNA3_0 inertness and a clean GPU journal; numeric register row
 `r730-q4k-strips` (`opt-in`).  Credit: layout kazuho's MIT `citri-museglimmer15-rx7900xtx` (`third_party/`), kernels
 PR #715 `@briansp2020`.
+
+## 90. NemoChonk separate MTP draft head requantization (`LLAMA_NC_DRAFT_HEAD`, blocks `0012` + `0019`, r742, contributor PR #723) — **opt-in, default OFF**
+
+With `LLAMA_NC_DRAFT_HEAD=q3_K|q4_K|q5_K|q6_K` (unset or another value = off; an unknown value logs one WARN
+and is ignored) a NemoChonk **separate MTP draft file**'s 2-D `output.weight` (Q8_0, 262144 rows) is
+requantized in memory while the draft file is loaded.  Only that draft file is affected: the target model, an
+embedded MTP head, and the GGUF on disk are untouched.  The target verifies every draft with its own head, so
+**greedy text is byte-identical**; draft proposals (hence acceptance) may move slightly and sampled runs can
+differ.  Measured local gfx1201 2x R9700 (`-sm tensor`, q8_0 KV, `--spec-type draft-mtp --spec-draft-n-max 3`):
+`output.weight converted from q8_0 to q4_K (816 -> 432 MiB)`, draft `Meta()` model buffer 1283.14 -> 1091.14
+MiB per device (-192 MiB/GPU; `q3_K` 330, `q5_K` 528, `q6_K` 630 MiB); recall 256-token greedy
+130.3/130.7 -> 134.2/135.4 t/s (+2.7..+3.9 %), code-python 512-token 130.9/130.5 -> 130.0/130.5 (neutral),
+393K-context 136.2 -> 140.3 t/s (+3.0 %), identical greedy hashes; draft acceptance 0.52189 -> 0.53061.  The
+contributor's 10-prompt table (greedy 120.3 -> 131.0 t/s, +8.9 %, sampled +7.1 %, 30 -> 33 s load) is theirs.
+Works with `-ngld 0` (CPU draft) and `--load-mode none|dio`; non-NemoChonk models ignore the variable.
+**Opt-in default OFF** under the numeric policy: lossy by construction (requantized draft-head weights; the
+draft-side arithmetic moves, target logits do not).  The generic loader seam is
+`llama_model_tensor_convert_on_load` / `llama_model_tensor_has_converted` in the narrow
+`src/llama-loader-convert.h`; a context owning a converted tensor is not backed by the read-only file mapping.
+Gate `scripts/gate-nc-draft-head.sh` (gate **102**) pins default == `q4_K` greedy text, the conversion census,
+bogus-value warning/no-conversion, CPU-draft text/census and an optional `PREFIX_BIN` negative control; numeric
+register row `r742-nc-draft-head` (`opt-in`).

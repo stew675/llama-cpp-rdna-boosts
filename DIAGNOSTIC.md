@@ -3526,3 +3526,11 @@ the prompt batch starts with at most `K` tokens left) added in `v20-96585a55b-r7
 Q4_K matrices into 16-row strips and is catalogued in [`ENVIRONMENT.md`](ENVIRONMENT.md) §89.  Gate
 `scripts/gate-q4k-strips.sh` (gate 99).  No kill-switch or diagnostic variable was added (the switch itself is the
 opt-in; `GGML_CUDA_Q4KW=1` does not combine with it).
+
+## 90. (pointer) NemoChonk separate MTP draft head requantization (`LLAMA_NC_DRAFT_HEAD`, r742) — an opt-in end-user variable, not a diagnostic
+
+`LLAMA_NC_DRAFT_HEAD=q3_K|q4_K|q5_K|q6_K` (default unset = off; lossy by construction) requantizes a separate
+NemoChonk MTP draft file's `output.weight` in memory at load and is catalogued in
+[`ENVIRONMENT.md`](ENVIRONMENT.md) §90.  Gate `scripts/gate-nc-draft-head.sh` (gate 102).  No kill-switch,
+A/B arm or diagnostic variable was added (the switch itself is the opt-in; an unknown value warns and is
+ignored).

@@ -1,4 +1,4 @@
-From 40a7b3fb49db6ed37248defa925ffc45989be10e Mon Sep 17 00:00:00 2001
+From b545cababb21b5062cb60b6f33ac259ae63079ca Mon Sep 17 00:00:00 2001
 From: Stew Forster <ci@rdna-boosts.invalid>
 Date: Sun, 6 Dec 2026 22:37:43 -0600
 Subject: [PATCH 12/20] rdna-boosts: block 0012: the model/loader/graph/context
@@ -637,6 +637,7 @@ device buffer (build_layer_inp_dev) work.
  src/llama-kv-region.h                         |    19 +
  src/llama-lazy-reader.cpp                     |  1476 ++
  src/llama-lazy-reader.h                       |   203 +
+ src/llama-loader-convert.h                    |    24 +
  src/llama-memory-hybrid-idx.cpp               |  1030 +-
  src/llama-memory-hybrid-idx.h                 |   148 +-
  src/llama-memory-hybrid-iswa.cpp              |     5 +
@@ -649,7 +650,7 @@ device buffer (build_layer_inp_dev) work.
  src/llama-memory.h                            |    29 +
  src/llama-mmap.cpp                            |    96 +-
  src/llama-mmap.h                              |    10 +
- src/llama-model-loader.cpp                    |   528 +-
+ src/llama-model-loader.cpp                    |   631 +-
  src/llama-model-loader.h                      |   313 +-
  src/llama-model.cpp                           |   714 +-
  src/llama-model.h                             |   111 +-
@@ -667,7 +668,7 @@ device buffer (build_layer_inp_dev) work.
  src/models/dflash2.cpp                        |    22 +-
  src/models/gemma4-assistant.cpp               |    16 +-
  src/models/models.h                           |   270 +-
- src/models/nemochonk.cpp                      |   272 +-
+ src/models/nemochonk.cpp                      |   292 +-
  src/models/qwen4exp.cpp                       |  2972 ++-
  src/models/step35.cpp                         |    16 +-
  tests/CMakeLists.txt                          |    11 +-
@@ -687,7 +688,7 @@ device buffer (build_layer_inp_dev) work.
  tests/test-sched-nosplit.cpp                  |   788 +
  tools/cli/cli.cpp                             |     6 +
  tools/completion/completion.cpp               |     8 +-
- 173 files changed, 51427 insertions(+), 2546 deletions(-)
+ 174 files changed, 51573 insertions(+), 2547 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/gdn-conv-body.inc
  create mode 100644 ggml/src/ggml-cuda/moe-host-pool-overflow-plan.h
  create mode 100644 ggml/src/ggml-cuda/moe-span-ring-plan.h
@@ -699,6 +700,7 @@ device buffer (build_layer_inp_dev) work.
  create mode 100644 ggml/src/ggml-sched-moe-merge-plan.h
  create mode 100644 src/llama-lazy-reader.cpp
  create mode 100644 src/llama-lazy-reader.h
+ create mode 100644 src/llama-loader-convert.h
  create mode 100644 src/llama-mtp-vocab-plan.h
  create mode 100644 src/llama-state-pipe.cpp
  create mode 100644 tests/test-kq-derived-multistream.cpp
@@ -57518,6 +57520,36 @@ index 000000000..9c7d05b3e
 +    std::atomic<uint64_t> n_hits{0}, n_misses{0}, n_bytes_read{0};
 +    std::atomic<uint64_t> n_prefetched{0}, n_prefetch_dropped{0}, n_evictions{0}, n_fallbacks{0}, n_errors{0};
 +};
+diff --git a/src/llama-loader-convert.h b/src/llama-loader-convert.h
+new file mode 100644
+index 000000000..e4ac8c8e4
+--- /dev/null
++++ b/src/llama-loader-convert.h
+@@ -0,0 +1,24 @@
++#pragma once
++
++// In-memory requantization of a 2-D model tensor while it is loaded (LLAMA_NC_DRAFT_HEAD).
++//
++// The tensor's GGUF metadata tensor is retyped before create_tensor() so the buffer is allocated
++// in the new type; load_all_data() sees the type difference against the GGUF tensor table and
++// requantizes the rows from the file type as it reads them.  The file on disk is not changed.
++// Only the caller's named tensor is affected; a context that owns a converted tensor cannot be
++// backed by the read-only file mapping (load_tensors() disables the host-pointer mapping there).
++
++#include "ggml.h"
++
++#include <string>
++
++struct ggml_context;
++struct llama_model_loader;
++
++// Requantize the 2-D tensor `name` to `type` while it is loaded.  Call before create_tensor().
++// Returns false and leaves the tensor unchanged when the tensor is missing, not 2-D, already in
++// `type`, or `type` cannot be quantized without an importance matrix.
++bool llama_model_tensor_convert_on_load(llama_model_loader & ml, const std::string & name, ggml_type type);
++
++// True when `ctx` owns a tensor whose type differs from the GGUF tensor table (a converted tensor).
++bool llama_model_tensor_has_converted(const llama_model_loader & ml, const ggml_context * ctx);
 diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
 index b4b84eb9c..968e2e9b2 100644
 --- a/src/llama-memory-hybrid-idx.cpp
@@ -60022,18 +60054,21 @@ index 349a41d6c..1cde14dfe 100644
  
      static const bool SUPPORTED;
 diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
-index 343eb0c71..dbb54e1c6 100644
+index 343eb0c71..328bd2b16 100644
 --- a/src/llama-model-loader.cpp
 +++ b/src/llama-model-loader.cpp
-@@ -3,6 +3,7 @@
+@@ -3,8 +3,10 @@
  #include "ggml-alloc.h"
  #include "ggml.h"
  #include "gguf.h"
 +#include "../ggml/src/ggml-host-alloc.h"
  #include "llama-hparams.h"
  #include "llama.h"
++#include "llama-loader-convert.h"
  
-@@ -15,77 +16,9 @@
+ #include <algorithm>
+ #include <array>
+@@ -15,77 +17,9 @@
  #include <future>
  #include <regex>
  #include <unordered_set>
@@ -60112,7 +60147,7 @@ index 343eb0c71..dbb54e1c6 100644
  static const size_t kiB = 1024;
  static const size_t MiB = 1024*kiB;
  static const size_t GiB = 1024*MiB;
-@@ -669,6 +602,25 @@ llama_model_loader::llama_model_loader(
+@@ -669,6 +603,25 @@ llama_model_loader::llama_model_loader(
      this->use_mmap      = load_mode == LLAMA_LOAD_MODE_MMAP || load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK ||
                            load_mode == LLAMA_LOAD_MODE_AUTO || load_mode == LLAMA_LOAD_MODE_BUFFERED;
      this->use_direct_io = load_mode == LLAMA_LOAD_MODE_DIRECT_IO;
@@ -60138,7 +60173,7 @@ index 343eb0c71..dbb54e1c6 100644
          int transport = 0;   // POOL_TR_MAP: the mapping
          if (load_mode == LLAMA_LOAD_MODE_DIRECT_IO) {
              transport = 2;   // POOL_TR_DIO
-@@ -687,6 +639,7 @@ llama_model_loader::llama_model_loader(
+@@ -687,6 +640,7 @@ llama_model_loader::llama_model_loader(
          for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
              ggml_backend_dev_moe_cache_set_host_fill_mode(ggml_backend_dev_get(i), transport);
          }
@@ -60146,7 +60181,7 @@ index 343eb0c71..dbb54e1c6 100644
  
      // Host-resident expert weights are pinned by default (`ROCm_Host`): the GPU reads the host master in
      // place, which a pageable `CPU_Mapped` master cannot do without XNACK (issue #116).  The pageable
-@@ -1072,6 +1025,7 @@ llama_model_loader::llama_model_loader(
+@@ -1072,6 +1026,7 @@ llama_model_loader::llama_model_loader(
          LLAMA_LOG_WARN("%s: mmap is not supported on this platform\n", __func__);
          this->use_mmap = false;
      }
@@ -60154,7 +60189,7 @@ index 343eb0c71..dbb54e1c6 100644
  
      this->check_tensors = check_tensors;
      this->no_alloc = no_alloc;
-@@ -1336,9 +1290,252 @@ ggml_backend_buffer_type_t llama_model_loader::lazy_read::buft() {
+@@ -1336,9 +1291,252 @@ ggml_backend_buffer_type_t llama_model_loader::lazy_read::buft() {
      return ggml_backend_dev_buffer_type(cpu_dev);
  }
  
@@ -60409,7 +60444,7 @@ index 343eb0c71..dbb54e1c6 100644
          return false;
      }
      switch (arch) {
-@@ -1353,10 +1550,10 @@ static bool arch_reads_ple_on_demand(enum llm_arch arch, const std::string & nam
+@@ -1353,10 +1551,10 @@ static bool arch_reads_ple_on_demand(enum llm_arch arch, const std::string & nam
      }
  }
  
@@ -60424,7 +60459,7 @@ index 343eb0c71..dbb54e1c6 100644
  size_t llama_model_loader::weights_resident_bytes(int n_layer_trunk, size_t * on_demand, size_t * on_device) const {
      // A tensor read on demand is NOT part of this load's footprint: its rows come from the read-only model
      // mapping, so its pages are reclaimable page cache (measured: ~0.6 GiB of a 10.7 GiB Qwen4 PLE shard
-@@ -1371,6 +1568,7 @@ size_t llama_model_loader::weights_resident_bytes(int n_layer_trunk, size_t * on
+@@ -1371,6 +1569,7 @@ size_t llama_model_loader::weights_resident_bytes(int n_layer_trunk, size_t * on
      // 121 GiB resident + 13 GiB swap (2026-10-19).
      const enum llm_arch arch = get_arch();
      bool head_is_skipped = false;
@@ -60432,7 +60467,7 @@ index 343eb0c71..dbb54e1c6 100644
          for (const auto & kv : weights_map) {
              const int il = host_expert_layer_of(kv.first);
              if (il >= 0 && il < n_layer_trunk) {
-@@ -1382,6 +1580,11 @@ size_t llama_model_loader::weights_resident_bytes(int n_layer_trunk, size_t * on
+@@ -1382,6 +1581,11 @@ size_t llama_model_loader::weights_resident_bytes(int n_layer_trunk, size_t * on
      size_t resident  = 0;
      size_t reclaim   = 0;
      size_t device    = 0;
@@ -60444,7 +60479,7 @@ index 343eb0c71..dbb54e1c6 100644
      for (const auto & kv : weights_map) {
          const ggml_tensor * t = kv.second.tensor;
          if (t == nullptr) {
-@@ -1392,6 +1595,22 @@ size_t llama_model_loader::weights_resident_bytes(int n_layer_trunk, size_t * on
+@@ -1392,6 +1596,22 @@ size_t llama_model_loader::weights_resident_bytes(int n_layer_trunk, size_t * on
              continue;
          }
          const size_t nbytes = ggml_nbytes(t);
@@ -60467,7 +60502,7 @@ index 343eb0c71..dbb54e1c6 100644
          resident += keep;
          reclaim  += nbytes - keep;
          // issue #439: the part of the RESIDENT total that goes to a GPU device's own pool.  Asked of the
-@@ -1404,6 +1623,17 @@ size_t llama_model_loader::weights_resident_bytes(int n_layer_trunk, size_t * on
+@@ -1404,6 +1624,17 @@ size_t llama_model_loader::weights_resident_bytes(int n_layer_trunk, size_t * on
              device += keep;
          }
      }
@@ -60485,7 +60520,7 @@ index 343eb0c71..dbb54e1c6 100644
      if (on_demand != nullptr) {
          *on_demand = reclaim;
      }
-@@ -1413,10 +1643,6 @@ size_t llama_model_loader::weights_resident_bytes(int n_layer_trunk, size_t * on
+@@ -1413,10 +1644,6 @@ size_t llama_model_loader::weights_resident_bytes(int n_layer_trunk, size_t * on
      return resident;
  }
  
@@ -60496,7 +60531,7 @@ index 343eb0c71..dbb54e1c6 100644
  // wip/fit-slab-accounting: account a host-resident MoE expert tensor's bytes per REAL device, so the
  // fit's G1/G2 reservation and the post-prefill drop/rearm cover every device.  Under `-sm tensor` the
  // layer's device is the Meta wrapper and the tensor is split across its simple devices, so distribute the
-@@ -1431,16 +1657,12 @@ size_t llama_model_loader::weights_resident_bytes(int n_layer_trunk, size_t * on
+@@ -1431,16 +1658,12 @@ size_t llama_model_loader::weights_resident_bytes(int n_layer_trunk, size_t * on
  // buffer type on a GPU layer), and skip it entirely when there is no device at all -- a CPU-only
  // model has no device to reserve a staging ring or expert-cache arena on, and inserting a null key
  // made `llama_context` abort in `ggml_backend_dev_memory`.
@@ -60516,7 +60551,7 @@ index 343eb0c71..dbb54e1c6 100644
      // Only a routed EXPERT BANK is accounted.  The name filter above also matches the per-expert
      // side tensors some arches carry -- gemma4's `ffn_down_exps.scale` is 128 x F32 = 512 B per layer,
      // i.e. 30 x 512 B = 15360 B of a 23.1 GiB host-expert set.  The expert cache only ever registers a
-@@ -1448,10 +1670,9 @@ size_t llama_model_loader::weights_resident_bytes(int n_layer_trunk, size_t * on
+@@ -1448,10 +1671,9 @@ size_t llama_model_loader::weights_resident_bytes(int n_layer_trunk, size_t * on
      // unsatisfiable by exactly that residue: no arena was ever sized and gemma4 paid a full per-op
      // expert upload with zero residency (TODO #77).  A bank has an expert axis; a scale/bias vector has
      // `ne[2] == 1`.
@@ -60528,7 +60563,7 @@ index 343eb0c71..dbb54e1c6 100644
      ggml_backend_dev_t buft_dev = ggml_backend_buft_get_device(buft);
      ggml_backend_dev_t layer_dev = (buft_list_layer != nullptr && !buft_list_layer->empty())
                                   ? buft_list_layer->front().first : buft_dev;
-@@ -1490,7 +1711,8 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1490,7 +1712,8 @@ struct ggml_tensor * llama_model_loader::create_tensor(
          const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
          const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
      // set below, before buft_for_tensor() runs
@@ -60538,7 +60573,7 @@ index 343eb0c71..dbb54e1c6 100644
  
      auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
          const ctx_key key { buft, is_lazy };
-@@ -1548,10 +1770,11 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1548,10 +1771,11 @@ struct ggml_tensor * llama_model_loader::create_tensor(
          }
  
          // skip unused tensors
@@ -60552,7 +60587,7 @@ index 343eb0c71..dbb54e1c6 100644
  
              size_data -= nbytes;
              n_created++;
-@@ -1647,7 +1870,6 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1647,7 +1871,6 @@ struct ggml_tensor * llama_model_loader::create_tensor(
          const buft_list_t * buft_list;
          switch (info.layer) {
              case LLM_TENSOR_LAYER_INPUT:
@@ -60560,7 +60595,7 @@ index 343eb0c71..dbb54e1c6 100644
                  // the per-layer token embedding is a huge table that the model gathers on the host
                  // (qwen4exp/gemma build_inp_ple), so it must stay host-resident even when the rest
                  // of the input layer is offloaded with LLAMA_DEVICE_INPUT=1; give it the CPU list.
-@@ -1691,11 +1913,15 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1691,11 +1914,15 @@ struct ggml_tensor * llama_model_loader::create_tensor(
          }
  
          // check overrides
@@ -60578,7 +60613,7 @@ index 343eb0c71..dbb54e1c6 100644
                      if (n_cpu_moe_from_end > 0 && overrides->buft == ggml_backend_cpu_buffer_type() &&
                              std::string(overrides->pattern).rfind("blk\\.", 0) == 0) {
                          continue;
-@@ -1733,8 +1959,6 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1733,8 +1960,6 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                          continue;
                      }
                      if (overrides->buft == ggml_backend_cpu_buffer_type()) {
@@ -60587,7 +60622,7 @@ index 343eb0c71..dbb54e1c6 100644
                          // Host-resident MoE experts: a device's host buffer type carries that device, and
                          // the scheduler places the consumers of its tensors there.  Picking the device-0
                          // host buffer for every layer would route every expert op to device 0 under
-@@ -1843,7 +2067,8 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1843,7 +2068,8 @@ struct ggml_tensor * llama_model_loader::create_tensor(
          // scheduler's per-op H2D from pageable memory also faults/stalls on ROCm 7.14.  Pinning the
          // expert set costs non-swappable RAM but is the only safe host master on RDNA.
          auto * buft_dev = ggml_backend_buft_get_device(buft);
@@ -60597,7 +60632,7 @@ index 343eb0c71..dbb54e1c6 100644
              auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
              if (!cpu_dev) {
                  throw std::runtime_error("no CPU backend found");
-@@ -1869,7 +2094,12 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1869,7 +2095,12 @@ struct ggml_tensor * llama_model_loader::create_tensor(
      };
  
      if (files.empty()) {
@@ -60611,7 +60646,7 @@ index 343eb0c71..dbb54e1c6 100644
              return nullptr;
          }
          ggml_type type = GGML_TYPE_F32;
-@@ -1905,7 +2135,6 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1905,7 +2136,6 @@ struct ggml_tensor * llama_model_loader::create_tensor(
          ggml_set_name(&t_meta, tn.str().c_str());
  
          ggml_backend_buffer_type_t buft = buft_for_tensor(&t_meta);
@@ -60619,7 +60654,7 @@ index 343eb0c71..dbb54e1c6 100644
          if (buft == nullptr) { // e.g. TENSOR_SKIP
              return nullptr;
          }
-@@ -1925,10 +2154,26 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1925,10 +2155,26 @@ struct ggml_tensor * llama_model_loader::create_tensor(
          return NULL;
      }
  
@@ -60648,7 +60683,83 @@ index 343eb0c71..dbb54e1c6 100644
          if (!arch_reads_ple_on_demand(get_arch(), tn.str())) {
              LLAMA_LOG_WARN("%s: tensor %s (size = %zu MiB) is marked TENSOR_READ_LAZY but the resident-weight "
                             "arithmetic does not know this arch's table, so its whole size is counted against the "
-@@ -2210,15 +2455,6 @@ bool llama_model_loader::load_all_data(
+@@ -2084,6 +2330,75 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
+     }
+ }
+ 
++bool llama_model_tensor_convert_on_load(llama_model_loader & ml, const std::string & name, ggml_type type) {
++    if (ml.files.empty() || ml.metadata == nullptr || (int) type < 0 || (int) type >= GGML_TYPE_COUNT) {
++        return false;
++    }
++    const auto it = ml.weights_map.find(name);
++    if (it == ml.weights_map.end()) {
++        return false;
++    }
++    const int64_t tid = gguf_find_tensor(ml.metadata, name.c_str());
++    if (tid < 0) {
++        return false;
++    }
++    ggml_tensor * t = it->second.tensor;
++    const ggml_type src_type = gguf_get_tensor_type(ml.metadata, tid);
++    if (t->type != src_type || t->type == type || !ggml_is_matrix(t) ||
++            t->ne[0] % ggml_blck_size(type) != 0 || ggml_quantize_requires_imatrix(type) ||
++            ggml_get_type_traits(src_type)->to_float == nullptr) {
++        return false;
++    }
++    t->type  = type;
++    t->nb[0] = ggml_type_size(type);
++    t->nb[1] = ggml_row_size(type, t->ne[0]);
++    t->nb[2] = t->nb[1] * t->ne[1];
++    t->nb[3] = t->nb[2];
++    return true;
++}
++
++bool llama_model_tensor_has_converted(const llama_model_loader & ml, const ggml_context * ctx) {
++    if (ml.files.empty() || ml.metadata == nullptr || ctx == nullptr) {
++        return false;
++    }
++    for (ggml_tensor * t = ggml_get_first_tensor(const_cast<ggml_context *>(ctx)); t != nullptr;
++            t = ggml_get_next_tensor(const_cast<ggml_context *>(ctx), t)) {
++        const char * name = ggml_get_name(t);
++        if (name == nullptr) {
++            continue;
++        }
++        const int64_t tid = gguf_find_tensor(ml.metadata, name);
++        if (tid >= 0 && gguf_get_tensor_type(ml.metadata, tid) != t->type) {
++            return true;
++        }
++    }
++    return false;
++}
++
++// src: ne[1] rows of src_type; returns the same rows in t's type
++static std::vector<uint8_t> convert_rows(const ggml_tensor * t, ggml_type src_type, const uint8_t * src) {
++    const int64_t n_per_row = t->ne[0];
++    const int64_t n_rows    = t->ne[1];
++    const size_t  src_row   = ggml_row_size(src_type, n_per_row);
++    std::vector<uint8_t> out(ggml_nbytes(t));
++    ggml_quantize_init(t->type);
++    const int64_t n_thread = std::max<int64_t>(1, std::min<int64_t>(16, std::thread::hardware_concurrency()));
++    std::vector<std::thread> workers;
++    for (int64_t ith = 0; ith < n_thread; ++ith) {
++        workers.emplace_back([&, ith] {
++            std::vector<float> row(n_per_row);
++            for (int64_t i = n_rows*ith/n_thread; i < n_rows*(ith + 1)/n_thread; ++i) {
++                ggml_get_type_traits(src_type)->to_float(src + i*src_row, row.data(), n_per_row);
++                ggml_quantize_chunk(t->type, row.data(), out.data() + i*t->nb[1], 0, 1, n_per_row, nullptr);
++            }
++        });
++    }
++    for (auto & w : workers) {
++        w.join();
++    }
++    return out;
++}
++
+ void llama_model_loader::mark_mmap_used(uint32_t idx, size_t offs, size_t size) {
+     if (idx >= mmaps_used.size()) {
+         return;
+@@ -2210,15 +2525,6 @@ bool llama_model_loader::load_all_data(
  
      const bool release_mmap = llama_load_release_mmap();
  
@@ -60664,7 +60775,7 @@ index 343eb0c71..dbb54e1c6 100644
      std::vector<std::future<std::pair<ggml_tensor *, bool>>> validation_result;
  
      // 4 staging buffers for async uploads, each sized `buffer_size` below (LLAMA_LOAD_STAGE_MB,
-@@ -2250,11 +2486,6 @@ bool llama_model_loader::load_all_data(
+@@ -2250,11 +2556,6 @@ bool llama_model_loader::load_all_data(
          if (use_mmap || check_tensors) {
              return nullptr;
          }
@@ -60676,7 +60787,7 @@ index 343eb0c71..dbb54e1c6 100644
          // When not using mmaped io use async uploads from pinned memory to GPU memory.
          // First determine if the backend supports the necessary features for async uploads.
          auto * buf = bufs.empty() ? nullptr : bufs[0];
-@@ -2380,11 +2611,11 @@ bool llama_model_loader::load_all_data(
+@@ -2380,11 +2681,11 @@ bool llama_model_loader::load_all_data(
          });
      }
  
@@ -60693,7 +60804,7 @@ index 343eb0c71..dbb54e1c6 100644
      for (struct ggml_tensor * cur : tensors) {
          const auto * weight = get_weight(ggml_get_name(cur));
          if (weight == nullptr) {
-@@ -2394,6 +2625,10 @@ bool llama_model_loader::load_all_data(
+@@ -2394,12 +2695,49 @@ bool llama_model_loader::load_all_data(
  
          if (progress_callback) {
              if (!progress_callback((float) size_done / size_data, progress_callback_user_data)) {
@@ -60704,7 +60815,46 @@ index 343eb0c71..dbb54e1c6 100644
                  return false;
              }
          }
-@@ -2413,6 +2648,7 @@ bool llama_model_loader::load_all_data(
+ 
+         size_t n_size = ggml_nbytes(cur);
+ 
++        // a tensor whose metadata type was changed before create_tensor (llama_model_tensor_convert_on_load)
++        // is requantized from the GGUF tensor's file type while it is loaded
++        ggml_type conv_src = GGML_TYPE_COUNT;
++        if (metadata != nullptr && !files.empty() && ggml_get_name(cur) != nullptr) {
++            const int64_t tid = gguf_find_tensor(metadata, ggml_get_name(cur));
++            if (tid >= 0) {
++                const ggml_type file_type = gguf_get_tensor_type(metadata, tid);
++                if (file_type != cur->type) {
++                    conv_src = file_type;
++                }
++            }
++        }
++        if (conv_src != GGML_TYPE_COUNT) {
++            const size_t src_size = ggml_row_size(conv_src, cur->ne[0]) * cur->ne[1];
++            std::vector<uint8_t> read_buf;
++            const uint8_t * src;
++            if (use_mmap) {
++                src = (const uint8_t *) mappings.at(weight->idx)->addr() + weight->offs;
++            } else {
++                const auto & file = files.at(weight->idx);
++                read_buf.resize(src_size);
++                file->seek(weight->offs, SEEK_SET);
++                file->read_raw(read_buf.data(), src_size);
++                src = read_buf.data();
++            }
++            const std::vector<uint8_t> data = convert_rows(cur, conv_src, src);
++            ggml_backend_tensor_set(cur, data.data(), 0, n_size);
++            LLAMA_LOG_INFO("%s: %s converted from %s to %s (%.0f -> %.0f MiB)\n", __func__, ggml_get_name(cur),
++                    ggml_type_name(conv_src), ggml_type_name(cur->type), src_size/1048576.0, n_size/1048576.0);
++            size_done += n_size;
++            continue;
++        }
++
+         // wip/apu-expert-gtt P2: a resident expert table the GTT store holds is filled STRAIGHT from the GGUF
+         // into its slot -- the buffered `pread` arm (15.7 GB/s measured, and it needs no alignment round-out,
+         // unlike `O_DIRECT` whose 4096-byte requirement a 32-byte-aligned GGUF offset cannot meet).  Two
+@@ -2413,6 +2751,7 @@ bool llama_model_loader::load_all_data(
  
          const bool from_mapping = (use_mmap || lazy.has(cur) ||
                                     (host_expert_master_mapped() && host_expert_is_hole(store_name))) &&
@@ -60712,7 +60862,7 @@ index 343eb0c71..dbb54e1c6 100644
  
          if (from_mapping) {
              const auto & mapping = mappings.at(weight->idx);
-@@ -2573,35 +2809,32 @@ bool llama_model_loader::load_all_data(
+@@ -2573,35 +2912,32 @@ bool llama_model_loader::load_all_data(
                      const size_t buf_size       = read_size + align - 1;
  
                      // tensors come biggest-first: shrink the buffer when it gets too large, so peak memory stays close to one tensor
@@ -60770,7 +60920,7 @@ index 343eb0c71..dbb54e1c6 100644
                      uint8_t * read_dst = (uint8_t *) GGML_PAD((uintptr_t) stage_base, align);
                      file->seek(aligned_offset, SEEK_SET);
                      file->read_raw_unsafe(read_dst, read_size);
-@@ -2641,7 +2874,10 @@ bool llama_model_loader::load_all_data(
+@@ -2641,7 +2977,10 @@ bool llama_model_loader::load_all_data(
          size_done += n_size;
      }
  
@@ -65166,17 +65316,18 @@ index fd29976cc..cff4b8354 100644
  // Qwen4 MoE backbone evaluated without memory, with the clef decision head
  struct llama_model_clef2 : public llama_model_qwen4exp {
 diff --git a/src/models/nemochonk.cpp b/src/models/nemochonk.cpp
-index fbd2055b7..4e192cf35 100644
+index fbd2055b7..b227af535 100644
 --- a/src/models/nemochonk.cpp
 +++ b/src/models/nemochonk.cpp
-@@ -1,7 +1,37 @@
+@@ -1,6 +1,37 @@
  #include "models.h"
 +#include "ggml-ext.h"
 +#include "llama-ext.h"
 +#include "ggml-meta.h"
  #include "llama-memory-hybrid-idx.h"
  #include "llama-memory-recurrent.h"
- 
++#include "llama-loader-convert.h"
++
 +#include <vector>
 +
 +// RDNA3 or RDNA4 device (gfx11xx / gfx12xx): the AMD WMMA4 indexer kernels (any device of a meta layer)
@@ -65203,11 +65354,37 @@ index fbd2055b7..4e192cf35 100644
 +    }
 +    return strtol(p + 3, nullptr, 16) >= 0x1100;
 +}
-+
+ 
  void llama_model_nemochonk::load_arch_hparams(llama_model_loader & ml) {
      ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,  hparams.f_norm_rms_eps);
-     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_EPS,      hparams.f_norm_eps);
-@@ -239,21 +269,42 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
+@@ -87,8 +118,25 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {
+     const int64_t n_stream = hparams.dsv4_hc_mult;
+ 
+     tok_embd     = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,   "weight"), {n_embd, n_vocab}, 0);
+-    output       = create_tensor(tn(LLM_TENSOR_OUTPUT,       "weight"), {n_embd, n_vocab}, 0);
+     const auto nf = nextn_flags(ml);
++    // LLAMA_NC_DRAFT_HEAD=q3_K | q4_K | q5_K | q6_K: a separate MTP draft file keeps its output head in this type.  Drafts are
++    // verified by the trunk, and the head (262144 rows) is most of a draft pass.
++    if (const char * e = getenv("LLAMA_NC_DRAFT_HEAD"); e != nullptr && nf.trunk) {
++        ggml_type want = GGML_TYPE_COUNT;
++        for (const ggml_type type : { GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K }) {
++            if (strcmp(ggml_type_name(type), e) == 0) {
++                want = type;
++                break;
++            }
++        }
++        if (want == GGML_TYPE_COUNT) {
++            LLAMA_LOG_WARN("%s: LLAMA_NC_DRAFT_HEAD=%s ignored (expected q3_K, q4_K, q5_K or q6_K)\n", __func__, e);
++        } else if (!llama_model_tensor_convert_on_load(ml, tn(LLM_TENSOR_OUTPUT, "weight").str(), want)) {
++            LLAMA_LOG_WARN("%s: LLAMA_NC_DRAFT_HEAD=%s ignored: output.weight is already %s or cannot be converted\n",
++                    __func__, e, ggml_type_name(want));
++        }
++    }
++    output       = create_tensor(tn(LLM_TENSOR_OUTPUT,       "weight"), {n_embd, n_vocab}, 0);
+     if (nf.trunk && !ml.load_mtp) {
+         throw std::runtime_error("load the NemoChonk MTP head as a draft model");
+     }
+@@ -239,21 +287,42 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
  
      const int64_t n_stream = hparams.dsv4_hc_mult;
      auto * streams = ggml_repeat_4d(ctx0, ggml_reshape_2d(ctx0, x, 1, n_embd*n_tokens), n_stream, n_embd*n_tokens, 1, 1);
@@ -65254,7 +65431,7 @@ index fbd2055b7..4e192cf35 100644
          auto * shortcut = l.hc_moe_read ? read(l.hc_moe_read, l.ffn_pre_exp_norm, il) : nullptr;
          cb(cur, "attn_norm", il);
          ggml_build_forward_expand(gf, cur);
-@@ -279,6 +330,14 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
+@@ -279,6 +348,14 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
          }
          cb(streams, "l_out", il);
      }
@@ -65269,7 +65446,7 @@ index fbd2055b7..4e192cf35 100644
      return read(model.hc_head_read, model.output_norm, -1);
  }
  
-@@ -346,6 +405,27 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tens
+@@ -346,6 +423,27 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tens
  // WIP NemoChonk prefill campaign (STEP 2): default-off filtered/streamed indexer + exact top-k
  // switch.  0 = dense ggml_lightning_indexer + ggml_top_k (reference); 1 = fused filtered op.
  // Never enabled by the delivery default.
@@ -65297,7 +65474,7 @@ index fbd2055b7..4e192cf35 100644
  ggml_tensor * llama_model_nemochonk::graph::build_indexer_top_k(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il) {
      const auto & l = model.layers[il];
      const auto * cache = static_cast<const llama_memory_hybrid_idx_context *>(inp->mctx)->get_idx();
-@@ -371,8 +451,150 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_top_k(llm_graph_input_
+@@ -371,8 +469,150 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_top_k(llm_graph_input_
      weights = ggml_reshape_4d(ctx0, weights, heads, tokens, 1, streams);
  
      auto * mask = attn->self_attn_mask.raw;
@@ -65450,7 +65627,7 @@ index fbd2055b7..4e192cf35 100644
      cb(scores, "indexer_score", il);
      auto * indices = ggml_top_k(ctx0, scores, hparams.indexer_top_k);
      cb(indices, "indexer_top_k", il);
-@@ -390,8 +612,10 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
+@@ -390,8 +630,10 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
      const int64_t channels = h*(d + r*(d + v));
      GGML_ASSERT(ubatch.equal_seqs() && t*s == n_tokens);
  
@@ -65463,7 +65640,7 @@ index fbd2055b7..4e192cf35 100644
      static const bool order = [] { const char * e = getenv("LLAMA_NC_GDN_ORDER"); return e == nullptr || atoi(e) != 0; }();
      auto * z     = build_lora_mm(l.wg, x);
      auto * alpha = build_lora_mm(l.ssm_alpha, x);
-@@ -431,18 +655,14 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
+@@ -431,18 +673,14 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
  
      // the head axis (dim 1) sits inside the r steps, so the split dim is given, not read from the strides
      auto part = [&](int64_t offset, int64_t width, int64_t steps) {
@@ -65485,7 +65662,7 @@ index fbd2055b7..4e192cf35 100644
  
      // decay on the first update, read on the last one
      q = ggml_pad_ext(ctx0, q, 0, 0, 0, 0, r - 1, 0, 0, 0);
-@@ -450,6 +670,8 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
+@@ -450,6 +688,8 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
  
      // the delta-net kernel expects a square state
      value = ggml_pad(ctx0, value, d - v, 0, 0, 0);
@@ -65494,7 +65671,7 @@ index fbd2055b7..4e192cf35 100644
      auto * states = inp->mctx->get_s_l(il);
      auto * state = ggml_reshape_4d(ctx0, build_rs(inp, states, hparams.n_embd_s(), s), d, d, h, s);
      auto * out = build_recurrent_attn(inp, states,
-@@ -457,10 +679,26 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
+@@ -457,10 +697,26 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
              ggml_reshape_4d(ctx0, k,     d, h, t*r, s),
              ggml_reshape_4d(ctx0, value, d, h, t*r, s),
              ggml_reshape_4d(ctx0, g,     1, h, t*r, s),

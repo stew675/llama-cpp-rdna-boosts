@@ -242883,6 +242883,36 @@ index 000000000..9c7d05b3e
 +    std::atomic<uint64_t> n_hits{0}, n_misses{0}, n_bytes_read{0};
 +    std::atomic<uint64_t> n_prefetched{0}, n_prefetch_dropped{0}, n_evictions{0}, n_fallbacks{0}, n_errors{0};
 +};
+diff --git a/src/llama-loader-convert.h b/src/llama-loader-convert.h
+new file mode 100644
+index 000000000..e4ac8c8e4
+--- /dev/null
++++ b/src/llama-loader-convert.h
+@@ -0,0 +1,24 @@
++#pragma once
++
++// In-memory requantization of a 2-D model tensor while it is loaded (LLAMA_NC_DRAFT_HEAD).
++//
++// The tensor's GGUF metadata tensor is retyped before create_tensor() so the buffer is allocated
++// in the new type; load_all_data() sees the type difference against the GGUF tensor table and
++// requantizes the rows from the file type as it reads them.  The file on disk is not changed.
++// Only the caller's named tensor is affected; a context that owns a converted tensor cannot be
++// backed by the read-only file mapping (load_tensors() disables the host-pointer mapping there).
++
++#include "ggml.h"
++
++#include <string>
++
++struct ggml_context;
++struct llama_model_loader;
++
++// Requantize the 2-D tensor `name` to `type` while it is loaded.  Call before create_tensor().
++// Returns false and leaves the tensor unchanged when the tensor is missing, not 2-D, already in
++// `type`, or `type` cannot be quantized without an importance matrix.
++bool llama_model_tensor_convert_on_load(llama_model_loader & ml, const std::string & name, ggml_type type);
++
++// True when `ctx` owns a tensor whose type differs from the GGUF tensor table (a converted tensor).
++bool llama_model_tensor_has_converted(const llama_model_loader & ml, const ggml_context * ctx);
 diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
 index 0e26705df..346ae3e6d 100644
 --- a/src/llama-memory-hybrid-idx.cpp
@@ -245539,18 +245569,19 @@ index 6f2645ead..1cde14dfe 100644
  
  private:
 diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
-index 43d001b4d..dbb54e1c6 100644
+index 43d001b4d..328bd2b16 100644
 --- a/src/llama-model-loader.cpp
 +++ b/src/llama-model-loader.cpp
-@@ -3,6 +3,7 @@
+@@ -3,17 +3,22 @@
  #include "ggml-alloc.h"
  #include "ggml.h"
  #include "gguf.h"
 +#include "../ggml/src/ggml-host-alloc.h"
  #include "llama-hparams.h"
  #include "llama.h"
++#include "llama-loader-convert.h"
  
-@@ -10,10 +11,13 @@
+ #include <algorithm>
  #include <array>
  #include <cinttypes>
  #include <cstdint>
@@ -245564,7 +245595,7 @@ index 43d001b4d..dbb54e1c6 100644
  
  static const size_t kiB = 1024;
  static const size_t MiB = 1024*kiB;
-@@ -99,8 +103,8 @@ static std::vector<std::string> llama_get_list_splits(const std::string & path,
+@@ -99,8 +104,8 @@ static std::vector<std::string> llama_get_list_splits(const std::string & path,
          throw std::runtime_error(format("invalid split file: %s", path.c_str()));
      }
  
@@ -245575,7 +245606,7 @@ index 43d001b4d..dbb54e1c6 100644
          paths.push_back(std::string(buf.data(), ret));
      }
  
-@@ -540,6 +544,24 @@ namespace GGUFMeta {
+@@ -540,6 +545,24 @@ namespace GGUFMeta {
      template bool llama_model_loader::get_key_or_arr<std::array<float,    512>>(enum llm_kv kid, std::array<float,    512> & result, uint32_t n, bool required);
  
  
@@ -245600,7 +245631,7 @@ index 43d001b4d..dbb54e1c6 100644
  llama_model_loader::llama_model_loader(
          struct gguf_context * meta,
          llama_model_set_tensor_data_t set_tensor_data,
-@@ -548,15 +570,20 @@ llama_model_loader::llama_model_loader(
+@@ -548,15 +571,20 @@ llama_model_loader::llama_model_loader(
          std::vector<std::string> & splits,
          FILE * file,
          llama_load_mode load_mode,
@@ -245623,7 +245654,7 @@ index 43d001b4d..dbb54e1c6 100644
      }
  
      if (param_overrides_p != nullptr) {
-@@ -566,9 +593,68 @@ llama_model_loader::llama_model_loader(
+@@ -566,9 +594,68 @@ llama_model_loader::llama_model_loader(
      }
  
      tensor_buft_overrides = param_tensor_buft_overrides_p;
@@ -245694,7 +245725,7 @@ index 43d001b4d..dbb54e1c6 100644
  
      if (!fname.empty()) {
          // Load the main GGUF
-@@ -578,11 +664,14 @@ llama_model_loader::llama_model_loader(
+@@ -578,11 +665,14 @@ llama_model_loader::llama_model_loader(
              /*.ctx      = */ &ctx,
          };
  
@@ -245710,7 +245741,7 @@ index 43d001b4d..dbb54e1c6 100644
  
          get_key(llm_kv(LLM_KV_GENERAL_ARCHITECTURE), arch_name, false);
          llm_kv = LLM_KV(llm_arch_from_string(arch_name));
-@@ -682,11 +771,14 @@ llama_model_loader::llama_model_loader(
+@@ -682,11 +772,14 @@ llama_model_loader::llama_model_loader(
                  /*.no_alloc = */ true,
                  /*.ctx      = */ &ctx,
              };
@@ -245726,7 +245757,7 @@ index 43d001b4d..dbb54e1c6 100644
  
              bool allow_override_tensor = false;
              if (idx < n_backbone) {
-@@ -772,11 +864,14 @@ llama_model_loader::llama_model_loader(
+@@ -772,11 +865,14 @@ llama_model_loader::llama_model_loader(
              /*.ctx      = */ &ctx,
          };
  
@@ -245742,7 +245773,7 @@ index 43d001b4d..dbb54e1c6 100644
  
          // mmap places tensors at their file offsets, so an embedded GGUF must be aligned in the file too
          const size_t tensor_align = ggml_backend_buft_get_alignment(ggml_backend_cpu_buffer_type());
-@@ -803,6 +898,11 @@ llama_model_loader::llama_model_loader(
+@@ -803,6 +899,11 @@ llama_model_loader::llama_model_loader(
              weights_map.emplace(tensor_name, llama_tensor_weight(files.back().get(), 0, metadata, cur));
          }
      } else {
@@ -245754,7 +245785,7 @@ index 43d001b4d..dbb54e1c6 100644
          get_key(llm_kv(LLM_KV_GENERAL_ARCHITECTURE), arch_name, false);
          llm_kv = LLM_KV(llm_arch_from_string(arch_name));
      }
-@@ -925,6 +1025,7 @@ llama_model_loader::llama_model_loader(
+@@ -925,6 +1026,7 @@ llama_model_loader::llama_model_loader(
          LLAMA_LOG_WARN("%s: mmap is not supported on this platform\n", __func__);
          this->use_mmap = false;
      }
@@ -245762,7 +245793,7 @@ index 43d001b4d..dbb54e1c6 100644
  
      this->check_tensors = check_tensors;
      this->no_alloc = no_alloc;
-@@ -1189,39 +1290,429 @@ ggml_backend_buffer_type_t llama_model_loader::lazy_read::buft() {
+@@ -1189,39 +1291,429 @@ ggml_backend_buffer_type_t llama_model_loader::lazy_read::buft() {
      return ggml_backend_dev_buffer_type(cpu_dev);
  }
  
@@ -246209,7 +246240,7 @@ index 43d001b4d..dbb54e1c6 100644
  
      auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
          const ctx_key key { buft, is_lazy };
-@@ -1279,9 +1770,11 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1279,9 +1771,11 @@ struct ggml_tensor * llama_model_loader::create_tensor(
          }
  
          // skip unused tensors
@@ -246223,7 +246254,7 @@ index 43d001b4d..dbb54e1c6 100644
  
              size_data -= nbytes;
              n_created++;
-@@ -1377,7 +1870,10 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1377,7 +1871,10 @@ struct ggml_tensor * llama_model_loader::create_tensor(
          const buft_list_t * buft_list;
          switch (info.layer) {
              case LLM_TENSOR_LAYER_INPUT:
@@ -246235,7 +246266,7 @@ index 43d001b4d..dbb54e1c6 100644
                  break;
              case LLM_TENSOR_LAYER_OUTPUT:
                  buft_list = buft_list_output;
-@@ -1392,15 +1888,118 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1392,15 +1889,118 @@ struct ggml_tensor * llama_model_loader::create_tensor(
  
          ggml_backend_buffer_type_t buft = nullptr;
  
@@ -246358,7 +246389,7 @@ index 43d001b4d..dbb54e1c6 100644
                          if (use_mmap) {
                              static std::once_flag once;
                              std::call_once(once, [] {
-@@ -1420,6 +2019,40 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1420,6 +2020,40 @@ struct ggml_tensor * llama_model_loader::create_tensor(
              }
          }
  
@@ -246399,7 +246430,7 @@ index 43d001b4d..dbb54e1c6 100644
          if (!buft) {
              buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list);
              if (!buft) {
-@@ -1428,8 +2061,14 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1428,8 +2062,14 @@ struct ggml_tensor * llama_model_loader::create_tensor(
          }
  
          // avoid using a host buffer when using mmap
@@ -246415,7 +246446,7 @@ index 43d001b4d..dbb54e1c6 100644
              auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
              if (!cpu_dev) {
                  throw std::runtime_error("no CPU backend found");
-@@ -1455,7 +2094,12 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1455,7 +2095,12 @@ struct ggml_tensor * llama_model_loader::create_tensor(
      };
  
      if (files.empty()) {
@@ -246429,7 +246460,7 @@ index 43d001b4d..dbb54e1c6 100644
              return nullptr;
          }
          ggml_type type = GGML_TYPE_F32;
-@@ -1491,7 +2135,13 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1491,7 +2136,13 @@ struct ggml_tensor * llama_model_loader::create_tensor(
          ggml_set_name(&t_meta, tn.str().c_str());
  
          ggml_backend_buffer_type_t buft = buft_for_tensor(&t_meta);
@@ -246444,7 +246475,7 @@ index 43d001b4d..dbb54e1c6 100644
          ggml_context * ctx = ctx_for_buft(buft);
          ggml_tensor * ret = ggml_dup_tensor(ctx, &t_meta);
          ggml_set_name(ret, tn.str().c_str());
-@@ -1504,9 +2154,32 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1504,9 +2155,32 @@ struct ggml_tensor * llama_model_loader::create_tensor(
          return NULL;
      }
  
@@ -246479,7 +246510,7 @@ index 43d001b4d..dbb54e1c6 100644
      }
  
      ggml_tensor t_meta = *cur;
-@@ -1529,6 +2202,10 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1529,6 +2203,10 @@ struct ggml_tensor * llama_model_loader::create_tensor(
      if (buft == nullptr) {
          return nullptr;
      }
@@ -246490,7 +246521,7 @@ index 43d001b4d..dbb54e1c6 100644
  
      ggml_context * ctx = ctx_for_buft(buft);
  
-@@ -1595,9 +2272,24 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
+@@ -1595,9 +2273,24 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
      }
  }
  
@@ -246517,7 +246548,7 @@ index 43d001b4d..dbb54e1c6 100644
          mappings.reserve(files.size());
          mmaps_used.reserve(files.size());
          for (uint32_t idx = 0; idx < files.size(); idx++) {
-@@ -1614,11 +2306,14 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
+@@ -1614,11 +2307,14 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
                  }
              }
  
@@ -246534,10 +246565,79 @@ index 43d001b4d..dbb54e1c6 100644
              if (mlock_mmaps) {
                  std::unique_ptr<llama_mlock> mlock_mmap(new llama_mlock());
                  mlock_mmap->init(mapping->addr());
-@@ -1634,6 +2329,13 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
+@@ -1634,6 +2330,82 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
      }
  }
  
++bool llama_model_tensor_convert_on_load(llama_model_loader & ml, const std::string & name, ggml_type type) {
++    if (ml.files.empty() || ml.metadata == nullptr || (int) type < 0 || (int) type >= GGML_TYPE_COUNT) {
++        return false;
++    }
++    const auto it = ml.weights_map.find(name);
++    if (it == ml.weights_map.end()) {
++        return false;
++    }
++    const int64_t tid = gguf_find_tensor(ml.metadata, name.c_str());
++    if (tid < 0) {
++        return false;
++    }
++    ggml_tensor * t = it->second.tensor;
++    const ggml_type src_type = gguf_get_tensor_type(ml.metadata, tid);
++    if (t->type != src_type || t->type == type || !ggml_is_matrix(t) ||
++            t->ne[0] % ggml_blck_size(type) != 0 || ggml_quantize_requires_imatrix(type) ||
++            ggml_get_type_traits(src_type)->to_float == nullptr) {
++        return false;
++    }
++    t->type  = type;
++    t->nb[0] = ggml_type_size(type);
++    t->nb[1] = ggml_row_size(type, t->ne[0]);
++    t->nb[2] = t->nb[1] * t->ne[1];
++    t->nb[3] = t->nb[2];
++    return true;
++}
++
++bool llama_model_tensor_has_converted(const llama_model_loader & ml, const ggml_context * ctx) {
++    if (ml.files.empty() || ml.metadata == nullptr || ctx == nullptr) {
++        return false;
++    }
++    for (ggml_tensor * t = ggml_get_first_tensor(const_cast<ggml_context *>(ctx)); t != nullptr;
++            t = ggml_get_next_tensor(const_cast<ggml_context *>(ctx), t)) {
++        const char * name = ggml_get_name(t);
++        if (name == nullptr) {
++            continue;
++        }
++        const int64_t tid = gguf_find_tensor(ml.metadata, name);
++        if (tid >= 0 && gguf_get_tensor_type(ml.metadata, tid) != t->type) {
++            return true;
++        }
++    }
++    return false;
++}
++
++// src: ne[1] rows of src_type; returns the same rows in t's type
++static std::vector<uint8_t> convert_rows(const ggml_tensor * t, ggml_type src_type, const uint8_t * src) {
++    const int64_t n_per_row = t->ne[0];
++    const int64_t n_rows    = t->ne[1];
++    const size_t  src_row   = ggml_row_size(src_type, n_per_row);
++    std::vector<uint8_t> out(ggml_nbytes(t));
++    ggml_quantize_init(t->type);
++    const int64_t n_thread = std::max<int64_t>(1, std::min<int64_t>(16, std::thread::hardware_concurrency()));
++    std::vector<std::thread> workers;
++    for (int64_t ith = 0; ith < n_thread; ++ith) {
++        workers.emplace_back([&, ith] {
++            std::vector<float> row(n_per_row);
++            for (int64_t i = n_rows*ith/n_thread; i < n_rows*(ith + 1)/n_thread; ++i) {
++                ggml_get_type_traits(src_type)->to_float(src + i*src_row, row.data(), n_per_row);
++                ggml_quantize_chunk(t->type, row.data(), out.data() + i*t->nb[1], 0, 1, n_per_row, nullptr);
++            }
++        });
++    }
++    for (auto & w : workers) {
++        w.join();
++    }
++    return out;
++}
++
 +void llama_model_loader::mark_mmap_used(uint32_t idx, size_t offs, size_t size) {
 +    if (idx >= mmaps_used.size()) {
 +        return;
@@ -246548,7 +246648,7 @@ index 43d001b4d..dbb54e1c6 100644
  using mapping_ranges = std::vector<llama_model_loader::mapping_range>;
  
  // merge a list of [first, last) ranges into a sorted, non-overlapping list
-@@ -1751,10 +2453,12 @@ bool llama_model_loader::load_all_data(
+@@ -1751,10 +2523,12 @@ bool llama_model_loader::load_all_data(
      }
      GGML_ASSERT(size_data != 0 && "call init_mappings() first");
  
@@ -246563,7 +246663,7 @@ index 43d001b4d..dbb54e1c6 100644
      constexpr size_t n_buffers = 4;
  
      size_t alignment = 1;
-@@ -1762,8 +2466,17 @@ bool llama_model_loader::load_all_data(
+@@ -1762,8 +2536,17 @@ bool llama_model_loader::load_all_data(
          alignment = std::max(file->read_alignment(), alignment);
      }
  
@@ -246583,7 +246683,7 @@ index 43d001b4d..dbb54e1c6 100644
  
      std::vector<ggml_backend_buffer_t> host_buffers;
      std::vector<ggml_backend_event_t> events;
-@@ -1789,6 +2502,21 @@ bool llama_model_loader::load_all_data(
+@@ -1789,6 +2572,21 @@ bool llama_model_loader::load_all_data(
              return nullptr;
          }
  
@@ -246605,7 +246705,7 @@ index 43d001b4d..dbb54e1c6 100644
          if (buft != ggml_backend_dev_buffer_type(dev)) {
              LLAMA_LOG_DEBUG("%s: buffer type %s is not the default buffer type for device %s for async uploads\n", func,
                  ggml_backend_buft_name(buft), ggml_backend_dev_name(dev));
-@@ -1804,6 +2532,21 @@ bool llama_model_loader::load_all_data(
+@@ -1804,6 +2602,21 @@ bool llama_model_loader::load_all_data(
          }
  
          auto * host_buft = ggml_backend_dev_host_buffer_type(dev);
@@ -246627,7 +246727,7 @@ index 43d001b4d..dbb54e1c6 100644
          if (!host_buft) {
              LLAMA_LOG_DEBUG("%s: no host buffer type found for device %s\n", func,
                  ggml_backend_dev_name(dev));
-@@ -1812,16 +2555,16 @@ bool llama_model_loader::load_all_data(
+@@ -1812,16 +2625,16 @@ bool llama_model_loader::load_all_data(
  
          // If the backend is supported, create pinned memory buffers and events for synchronisation.
          for (size_t idx = 0; idx < n_buffers; ++idx) {
@@ -246648,7 +246748,7 @@ index 43d001b4d..dbb54e1c6 100644
  
              auto * event = ggml_backend_event_new(dev);
              if (!event) {
-@@ -1868,9 +2611,11 @@ bool llama_model_loader::load_all_data(
+@@ -1868,9 +2681,11 @@ bool llama_model_loader::load_all_data(
          });
      }
  
@@ -246663,7 +246763,7 @@ index 43d001b4d..dbb54e1c6 100644
      for (struct ggml_tensor * cur : tensors) {
          const auto * weight = get_weight(ggml_get_name(cur));
          if (weight == nullptr) {
-@@ -1880,13 +2625,30 @@ bool llama_model_loader::load_all_data(
+@@ -1880,13 +2695,63 @@ bool llama_model_loader::load_all_data(
  
          if (progress_callback) {
              if (!progress_callback((float) size_done / size_data, progress_callback_user_data)) {
@@ -246678,6 +246778,39 @@ index 43d001b4d..dbb54e1c6 100644
          size_t n_size = ggml_nbytes(cur);
  
 -        const bool from_mapping = use_mmap || lazy.has(cur);
++        // a tensor whose metadata type was changed before create_tensor (llama_model_tensor_convert_on_load)
++        // is requantized from the GGUF tensor's file type while it is loaded
++        ggml_type conv_src = GGML_TYPE_COUNT;
++        if (metadata != nullptr && !files.empty() && ggml_get_name(cur) != nullptr) {
++            const int64_t tid = gguf_find_tensor(metadata, ggml_get_name(cur));
++            if (tid >= 0) {
++                const ggml_type file_type = gguf_get_tensor_type(metadata, tid);
++                if (file_type != cur->type) {
++                    conv_src = file_type;
++                }
++            }
++        }
++        if (conv_src != GGML_TYPE_COUNT) {
++            const size_t src_size = ggml_row_size(conv_src, cur->ne[0]) * cur->ne[1];
++            std::vector<uint8_t> read_buf;
++            const uint8_t * src;
++            if (use_mmap) {
++                src = (const uint8_t *) mappings.at(weight->idx)->addr() + weight->offs;
++            } else {
++                const auto & file = files.at(weight->idx);
++                read_buf.resize(src_size);
++                file->seek(weight->offs, SEEK_SET);
++                file->read_raw(read_buf.data(), src_size);
++                src = read_buf.data();
++            }
++            const std::vector<uint8_t> data = convert_rows(cur, conv_src, src);
++            ggml_backend_tensor_set(cur, data.data(), 0, n_size);
++            LLAMA_LOG_INFO("%s: %s converted from %s to %s (%.0f -> %.0f MiB)\n", __func__, ggml_get_name(cur),
++                    ggml_type_name(conv_src), ggml_type_name(cur->type), src_size/1048576.0, n_size/1048576.0);
++            size_done += n_size;
++            continue;
++        }
++
 +        // wip/apu-expert-gtt P2: a resident expert table the GTT store holds is filled STRAIGHT from the GGUF
 +        // into its slot -- the buffered `pread` arm (15.7 GB/s measured, and it needs no alignment round-out,
 +        // unlike `O_DIRECT` whose 4096-byte requirement a 32-byte-aligned GGUF offset cannot meet).  Two
@@ -246695,7 +246828,7 @@ index 43d001b4d..dbb54e1c6 100644
  
          if (from_mapping) {
              const auto & mapping = mappings.at(weight->idx);
-@@ -1915,21 +2677,70 @@ bool llama_model_loader::load_all_data(
+@@ -1915,21 +2780,70 @@ bool llama_model_loader::load_all_data(
                  // locking a lazy tensor would fault all of it in, which is what lazy avoids
                  if (lmlocks && !lazy.has(cur)) {
                      const auto & lmlock = lmlocks->at(weight->idx);
@@ -246771,7 +246904,7 @@ index 43d001b4d..dbb54e1c6 100644
                  if (check_tensors) {
                      validation_result.emplace_back(std::async(std::launch::async, [cur, n_size] {
                          return std::make_pair(cur, ggml_validate_row_data(cur->type, cur->data, n_size));
-@@ -1998,16 +2809,33 @@ bool llama_model_loader::load_all_data(
+@@ -1998,16 +2912,33 @@ bool llama_model_loader::load_all_data(
                      const size_t buf_size       = read_size + align - 1;
  
                      // tensors come biggest-first: shrink the buffer when it gets too large, so peak memory stays close to one tensor
@@ -246811,7 +246944,7 @@ index 43d001b4d..dbb54e1c6 100644
                      file->seek(aligned_offset, SEEK_SET);
                      file->read_raw_unsafe(read_dst, read_size);
  
-@@ -2020,9 +2848,37 @@ bool llama_model_loader::load_all_data(
+@@ -2020,9 +2951,37 @@ bool llama_model_loader::load_all_data(
              }
          }
  
@@ -246849,7 +246982,7 @@ index 43d001b4d..dbb54e1c6 100644
      // free temporary resources used for async uploads
      for (auto * event : events) {
          ggml_backend_event_synchronize(event);
-@@ -2051,11 +2907,20 @@ bool llama_model_loader::load_all_data(
+@@ -2051,11 +3010,20 @@ bool llama_model_loader::load_all_data(
          // unmap offloaded tensors and metadata
          if (use_mmap) {
              for (uint32_t idx = 0; idx < mappings.size(); idx++) {
@@ -247318,18 +247451,19 @@ index 4fce1ea67..210e0c159 100644
      void unmap_weight(const llama_tensor_weight & w) const;
  
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 2ad84fe1a..7b5d7b4bf 100644
+index 2ad84fe1a..65ab4ca31 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
-@@ -7,6 +7,7 @@
+@@ -7,6 +7,8 @@
  #include "llama-mmap.h"
  #include "llama-cparams.h"
  #include "llama-model-loader.h"
++#include "llama-loader-convert.h"
 +#include "llama-mtp-vocab-plan.h"
  
  #include "llama-kv-cache.h"
  #include "llama-kv-cache-iswa.h"
-@@ -19,12 +20,15 @@
+@@ -19,12 +21,15 @@
  #include "models/models.h"
  
  #include "ggml.h"
@@ -247345,7 +247479,7 @@ index 2ad84fe1a..7b5d7b4bf 100644
  #include <cstdlib>
  #include <cstring>
  #include <cmath>
-@@ -432,8 +436,22 @@ llama_model * llama_model_create(llm_arch arch, const llama_model_params & param
+@@ -432,8 +437,22 @@ llama_model * llama_model_create(llm_arch arch, const llama_model_params & param
  
      if (model != nullptr) {
          model->arch = arch;
@@ -247370,7 +247504,7 @@ index 2ad84fe1a..7b5d7b4bf 100644
          }
      }
  
-@@ -449,10 +467,83 @@ llama_model * llama_model_create(llama_model_loader & ml, const llama_model_para
+@@ -449,10 +468,83 @@ llama_model * llama_model_create(llama_model_loader & ml, const llama_model_para
      return llama_model_create(arch, params);
  }
  
@@ -247455,7 +247589,7 @@ index 2ad84fe1a..7b5d7b4bf 100644
      const bool is_dsv4 = ud->model->arch == LLM_ARCH_DEEPSEEK4 || ud->model->arch == LLM_ARCH_DEEPSEEK41 ||
          (ud->model->arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0);
      const bool is_glm5_next = ud->model->arch == LLM_ARCH_GLM5_NEXT;
-@@ -525,6 +616,57 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+@@ -525,6 +617,57 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
      static const std::regex pattern_output_weight("output\\.weight");
      static const std::regex pattern_output_bias  ("output\\.bias");
  
@@ -247513,7 +247647,7 @@ index 2ad84fe1a..7b5d7b4bf 100644
      struct tensor_config {
          ggml_backend_meta_split_axis axis;
  
-@@ -603,6 +745,27 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+@@ -603,6 +746,27 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
              // aliased cache slots cannot satisfy the meta-split invariants, so replicate all tensors
              return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, tensor, 0, 0};
          }
@@ -247541,7 +247675,7 @@ index 2ad84fe1a..7b5d7b4bf 100644
          if (is_dsv4) {
              if (std::regex_match(tensor_name, pattern_kv_cache) ||
                      std::regex_match(tensor_name, pattern_dsv4_state)) {
-@@ -640,7 +803,10 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+@@ -640,7 +804,10 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                  return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "attn_output.weight");
              }
          }
@@ -247553,7 +247687,7 @@ index 2ad84fe1a..7b5d7b4bf 100644
              if (std::regex_match(tensor_name, pattern_ffn_up_shexp_weight) ||
                      std::regex_match(tensor_name, pattern_ffn_gate_shexp_weight)) {
                  return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "ffn_down_shexp.weight");
-@@ -742,6 +908,11 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+@@ -742,6 +909,11 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
              if (is_dsv4) {
                  return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
              }
@@ -247565,7 +247699,7 @@ index 2ad84fe1a..7b5d7b4bf 100644
              return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1);
          }
          if (std::regex_match(tensor_name, pattern_output_bias)) {
-@@ -755,7 +926,64 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+@@ -755,7 +927,64 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
      };
  
      // if a model has fused tensors they need to be separated into "segments", see the comments on ggml_backend_meta_split_state struct
@@ -247630,7 +247764,7 @@ index 2ad84fe1a..7b5d7b4bf 100644
          if (is_glm5_next && std::regex_match(tensor_name, pattern_r_cache)) {
              // the conv state holds the q, k and v windows one after the other
              const int64_t d_inner         = hparams.n_head(il) * hparams.n_embd_head_kda;
-@@ -889,7 +1117,29 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+@@ -889,7 +1118,29 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
          return {{tensor->ne[axis], 1}};
      };
  
@@ -247660,7 +247794,7 @@ index 2ad84fe1a..7b5d7b4bf 100644
          // for better performance it may make sense to round up blck_size to a higher power of 2 so that more efficient kernels can be used
          if (is_glm5_next && hparams.is_recr(il)) {
              // KDA, each device holds whole heads
-@@ -965,7 +1215,9 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+@@ -965,7 +1216,9 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
              }
          } else {
              // regular attention
@@ -247671,7 +247805,7 @@ index 2ad84fe1a..7b5d7b4bf 100644
              const uint32_t n_embd_q = n_gqa * hparams.n_embd_head_k(il);
  
              // to handle head sizes like 80, only increase granularity while it doesn't cause underutilization
-@@ -1067,6 +1319,47 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+@@ -1067,6 +1320,47 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                  std::regex_match(tensor_name, pattern_ffn_down_shexp_weight)) {
              const int64_t blck_size_perf = std::lcm(blck_size, 128);
              GGML_ASSERT(segments.size() == 1);
@@ -247719,7 +247853,7 @@ index 2ad84fe1a..7b5d7b4bf 100644
              return {blck_size_perf};
          }
  
-@@ -1098,11 +1391,16 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+@@ -1098,11 +1392,16 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
              }
          }
          const std::vector<std::pair<int64_t, uint32_t>> segments = get_split_segments(split_state.axis, tc.il);
@@ -247738,7 +247872,7 @@ index 2ad84fe1a..7b5d7b4bf 100644
              int64_t low = 0;
              size_t j = 0;
              for (; j < ud->n_devices - 1; j++) {
-@@ -1111,10 +1409,10 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+@@ -1111,10 +1410,10 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                  if (high % g_s != 0) {
                      high -= high % g_s;
                  }
@@ -247751,7 +247885,7 @@ index 2ad84fe1a..7b5d7b4bf 100644
              split_state.nr[is] = nr_s;
          }
          split_state.n_segments = segments.size();
-@@ -1503,6 +1801,8 @@ struct llama_model::impl {
+@@ -1503,6 +1802,8 @@ struct llama_model::impl {
  
      // bytes of the tensors that are read on demand from the mapped file
      size_t lazy_size = 0;
@@ -247760,7 +247894,7 @@ index 2ad84fe1a..7b5d7b4bf 100644
  
      buft_list_t cpu_buft_list;
      std::map<ggml_backend_dev_t, buft_list_t> gpu_buft_list;
-@@ -1519,6 +1819,10 @@ struct llama_model::impl {
+@@ -1519,6 +1820,10 @@ struct llama_model::impl {
      bool has_tensor_overrides;
  
      std::vector<float> tensor_split_owned;
@@ -247771,7 +247905,7 @@ index 2ad84fe1a..7b5d7b4bf 100644
  };
  
  bool llama_prec_policy::apply(ggml_tensor * res, const ggml_tensor * w) const {
-@@ -1884,6 +2188,142 @@ void llama_model_base::load_prec_policy(llama_model_loader & ml) {
+@@ -1884,6 +2189,142 @@ void llama_model_base::load_prec_policy(llama_model_loader & ml) {
      prec_policy.load(ml, *this);
  }
  
@@ -247914,7 +248048,7 @@ index 2ad84fe1a..7b5d7b4bf 100644
  bool llama_model_base::load_tensors(llama_model_loader & ml) {
      const auto & split_mode   = params.split_mode;
      const bool use_mlock      = params.load_mode == LLAMA_LOAD_MODE_MLOCK || params.load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK;
-@@ -1903,18 +2343,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -1903,18 +2344,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
              ggml_backend_dev_get_props(dev.dev, &props);
              if (!props.caps.mmap_support) {
                  ml.use_mmap = false;
@@ -247935,7 +248069,7 @@ index 2ad84fe1a..7b5d7b4bf 100644
                  break;
              }
          }
-@@ -1974,32 +2404,86 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -1974,32 +2405,86 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
          splits[i] = split_sum != 0.0f ? splits[i] / split_sum : float(i + 1) / n_devices();
      }
  
@@ -248036,7 +248170,7 @@ index 2ad84fe1a..7b5d7b4bf 100644
  
      const auto TENSOR_NOT_REQUIRED = llama_model_loader::TENSOR_NOT_REQUIRED;
  
-@@ -2016,6 +2500,35 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2016,6 +2501,35 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
  
          layers.resize(hparams.n_layer_all);
  
@@ -248072,7 +248206,7 @@ index 2ad84fe1a..7b5d7b4bf 100644
          // call the per-model loading function
          load_arch_tensors(ml);
  
-@@ -2041,6 +2554,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2041,6 +2555,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
  
      ml.done_getting_tensors();
  
@@ -248081,7 +248215,7 @@ index 2ad84fe1a..7b5d7b4bf 100644
      if (per_layer_tok_embd && ml.lazy.has(per_layer_tok_embd)) {
          LLAMA_LOG_INFO("%s: enabling prefetch for '%s'\n", __func__, per_layer_tok_embd->name);
  
-@@ -2060,6 +2575,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2060,6 +2576,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
          }
      }
  
@@ -248091,7 +248225,7 @@ index 2ad84fe1a..7b5d7b4bf 100644
      load_prec_policy(ml);
  
      // simple heuristic to disable prefetch when it is (probably) not helpful
-@@ -2072,6 +2590,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2072,6 +2591,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
          prefetch = !has_host_exps && (total == 0 || ml.n_bytes - ml.lazy.n_bytes() <= total);
      }
      ml.init_mappings(prefetch, use_mlock ? &pimpl->mlock_mmaps : nullptr);
@@ -248099,7 +248233,7 @@ index 2ad84fe1a..7b5d7b4bf 100644
      pimpl->mappings.reserve(ml.mappings.size());
  
      // create the backend buffers
-@@ -2112,10 +2631,52 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2112,10 +2632,53 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
  
          std::vector<ggml_backend_buffer_ptr> bufs;
  
@@ -248150,11 +248284,12 @@ index 2ad84fe1a..7b5d7b4bf 100644
 +                throw std::runtime_error(format("host expert master: no mapped range covers the %s expert tensors",
 +                                                ggml_backend_buft_name(buft)));
 +            }
-+        } else if ((ml.use_mmap || is_lazy_mapped) && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
++        } else if ((ml.use_mmap || is_lazy_mapped) && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft &&
++                !llama_model_tensor_has_converted(ml, ctx)) {
              GGML_ASSERT(!ml.no_alloc);
              const size_t max_size = ggml_get_max_tensor_size(ctx);
  
-@@ -2136,6 +2697,16 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2136,6 +2699,16 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                      bufs.emplace_back(buf);
                  }
              }
@@ -248171,7 +248306,7 @@ index 2ad84fe1a..7b5d7b4bf 100644
          } else {
              ggml_backend_buffer_t buf;
              if (ml.no_alloc) {
-@@ -2184,7 +2755,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2184,7 +2757,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
      }
  
      if (llama_supports_gpu_offload()) {
@@ -248182,7 +248317,7 @@ index 2ad84fe1a..7b5d7b4bf 100644
  
          int n_repeating = n_gpu;
          if (n_repeating > 0) {
-@@ -2193,8 +2766,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2193,8 +2768,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
          }
          LLAMA_LOG_INFO("%s: offloading %d repeating layers to GPU\n", __func__, n_repeating);
  
@@ -248193,7 +248328,7 @@ index 2ad84fe1a..7b5d7b4bf 100644
  
          LLAMA_LOG_INFO("%s: offloaded %d/%d layers to GPU\n", __func__, std::min(n_gpu_layers, max_offloadable_layers), max_backend_supported_layers);
      }
-@@ -2226,8 +2799,36 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2226,8 +2801,36 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
          }
      }
  
@@ -248230,7 +248365,7 @@ index 2ad84fe1a..7b5d7b4bf 100644
              pimpl->mapping_paths.emplace_back(ml.files.at(idx)->path());
              pimpl->mappings.emplace_back(std::move(ml.mappings[idx]));
          }
-@@ -2239,6 +2840,18 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2239,6 +2842,18 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
  
      load_tensors_hadamard();
  
@@ -248249,7 +248384,7 @@ index 2ad84fe1a..7b5d7b4bf 100644
      return true;
  }
  
-@@ -2252,9 +2865,14 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
+@@ -2252,9 +2867,14 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
          }
  
          // the rotation blocks of the inputs of ffn_down, attn_output and ssm_out would straddle the device slices,
@@ -248267,7 +248402,7 @@ index 2ad84fe1a..7b5d7b4bf 100644
          }
  
          if ((hadamard_version == 2) != hdmd.tied_output) {
-@@ -2668,6 +3286,14 @@ size_t llama_model::n_devices() const {
+@@ -2668,6 +3288,14 @@ size_t llama_model::n_devices() const {
      return devices.size();
  }
  
@@ -248282,7 +248417,7 @@ index 2ad84fe1a..7b5d7b4bf 100644
  const float * llama_model::tensor_split() const {
      return params.tensor_split;
  }
-@@ -2717,9 +3343,178 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() con
+@@ -2717,9 +3345,178 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() con
              }
          }
      }
@@ -248461,7 +248596,7 @@ index 2ad84fe1a..7b5d7b4bf 100644
  size_t llama_model::lazy_size() const {
      return pimpl->lazy_size;
  }
-@@ -2955,6 +3750,21 @@ void llama_model::print_info() const {
+@@ -2955,6 +3752,21 @@ void llama_model::print_info() const {
      vocab.print_info();
  }
  
@@ -248483,7 +248618,7 @@ index 2ad84fe1a..7b5d7b4bf 100644
  ggml_backend_dev_t llama_model::dev_layer(int il) const {
      return pimpl->dev_layer.at(il).dev;
  }
-@@ -3059,18 +3869,609 @@ llama_rope_params llama_model::get_rope_params_indexer(const llama_cparams & cpa
+@@ -3059,18 +3871,609 @@ llama_rope_params llama_model::get_rope_params_indexer(const llama_cparams & cpa
      return res;
  }
  
@@ -249104,7 +249239,7 @@ index 2ad84fe1a..7b5d7b4bf 100644
      if (hparams.rope_yarn_log_mul != 0.0f) {
          // ref: https://github.com/huggingface/transformers/blob/6d00f6b0a5679c36510f203e4226e36f517c3032/src/transformers/modeling_rope_utils.py#L336-L348
          // note: we assume mscale == 1.0f
-@@ -3112,6 +4513,85 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int i
+@@ -3112,6 +4515,85 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int i
      return layers[il].rope_short;
  }
  
@@ -249190,7 +249325,7 @@ index 2ad84fe1a..7b5d7b4bf 100644
  llama_memory_i * llama_model::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
      if (llm_arch_is_recurrent(arch)) {
          return new llama_memory_recurrent(
-@@ -3149,6 +4629,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -3149,6 +4631,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
              /* recurrent_rs_size */ std::max((uint32_t) 1, cparams.n_seq_max),
              /* n_seq_max         */ cparams.n_seq_max,
              /* n_rs_seq          */ cparams.n_rs_seq,
@@ -249198,7 +249333,7 @@ index 2ad84fe1a..7b5d7b4bf 100644
              /* offload           */ cparams.offload_kqv,
              /* unified           */ cparams.kv_unified,
              /* filter_attn       */ std::move(layers.attn),
-@@ -3184,6 +4665,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -3184,6 +4667,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
              /* filter_attn       */ std::move(layers.attn),
              /* filter_recr       */ std::move(layers.recr),
              /* filter_idx        */ std::move(layers.idx),
@@ -249207,7 +249342,7 @@ index 2ad84fe1a..7b5d7b4bf 100644
              /* attn_mmap_dir     */ cparams.kv_offload_dir.empty() ? nullptr : cparams.kv_offload_dir.c_str(),
              /* filter_attn_mmap  */ std::move(filter_attn_mmap));
      }
-@@ -3206,7 +4689,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -3206,7 +4691,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
          /* offload           */ cparams.offload_kqv,
          /* unified           */ cparams.kv_unified,
          /* filter_attn       */ std::move(layers.attn),
@@ -249218,7 +249353,7 @@ index 2ad84fe1a..7b5d7b4bf 100644
  }
  
  llama_model::memory_layers llama_model::get_memory_layers(const llama_memory_params & /*params*/, const llama_cparams & /*cparams*/) const {
-@@ -3249,6 +4734,69 @@ llama_memory_i * llama_model::create_memory_attn(const llama_memory_params & par
+@@ -3249,6 +4736,69 @@ llama_memory_i * llama_model::create_memory_attn(const llama_memory_params & par
  
      GGML_ASSERT(!hparams.is_swa_any());
  
@@ -249288,7 +249423,7 @@ index 2ad84fe1a..7b5d7b4bf 100644
      return new llama_kv_cache(
              *this,
              params.no_alloc,
-@@ -3258,14 +4806,20 @@ llama_memory_i * llama_model::create_memory_attn(const llama_memory_params & par
+@@ -3258,14 +4808,20 @@ llama_memory_i * llama_model::create_memory_attn(const llama_memory_params & par
              !cparams.flash_attn,
              cparams.offload_kqv,
              cparams.kv_unified,
@@ -249313,7 +249448,7 @@ index 2ad84fe1a..7b5d7b4bf 100644
  }
  
  llama_model::memory_layers llama_model::get_memory_layers_trunk() const {
-@@ -3319,7 +4873,12 @@ llama_model_params llama_model_default_params() {
+@@ -3319,7 +4875,12 @@ llama_model_params llama_model_default_params() {
          /*.split_mode                  =*/ LLAMA_SPLIT_MODE_LAYER,
          /*.load_mode                   =*/ LLAMA_LOAD_MODE_AUTO,
          /*.lazy_mode                   =*/ LLAMA_LAZY_MODE_AUTO,
@@ -249326,7 +249461,7 @@ index 2ad84fe1a..7b5d7b4bf 100644
          /*.tensor_split                =*/ nullptr,
          /*.progress_callback           =*/ nullptr,
          /*.progress_callback_user_data =*/ nullptr,
-@@ -3330,6 +4889,8 @@ llama_model_params llama_model_default_params() {
+@@ -3330,6 +4891,8 @@ llama_model_params llama_model_default_params() {
          /*.no_host                     =*/ false,
          /*.no_alloc                    =*/ false,
          /*.load_mtp                    =*/ false,
@@ -249335,7 +249470,7 @@ index 2ad84fe1a..7b5d7b4bf 100644
      };
  
      return result;
-@@ -3340,6 +4901,12 @@ const llama_vocab * llama_model_get_vocab(const llama_model * model) {
+@@ -3340,6 +4903,12 @@ const llama_vocab * llama_model_get_vocab(const llama_model * model) {
  }
  
  void llama_model_free(llama_model * model) {
@@ -249348,7 +249483,7 @@ index 2ad84fe1a..7b5d7b4bf 100644
      delete model;
  }
  
-@@ -3367,6 +4934,10 @@ int32_t llama_model_n_layer(const llama_model * model) {
+@@ -3367,6 +4936,10 @@ int32_t llama_model_n_layer(const llama_model * model) {
      return model->hparams.n_layer();
  }
  
@@ -249359,7 +249494,7 @@ index 2ad84fe1a..7b5d7b4bf 100644
  uint32_t llama_model_n_layer_offload(const llama_model * model) {
      return model->hparams.n_layer_all - model->layer_reuse.size();
  }
-@@ -3375,14 +4946,6 @@ int32_t llama_model_n_layer_nextn(const llama_model * model) {
+@@ -3375,14 +4948,6 @@ int32_t llama_model_n_layer_nextn(const llama_model * model) {
      return model->hparams.n_layer_nextn;
  }
  
@@ -249374,7 +249509,7 @@ index 2ad84fe1a..7b5d7b4bf 100644
  llama_dflash_variant llama_model_dflash_variant(const llama_model * model) {
      const auto * dflash = dynamic_cast<const llama_model_dflash *>(model);
      if (dflash == nullptr) {
-@@ -3420,6 +4983,17 @@ int32_t llama_model_n_swa(const llama_model * model) {
+@@ -3420,6 +4985,17 @@ int32_t llama_model_n_swa(const llama_model * model) {
      return model->hparams.n_swa;
  }
  
@@ -249392,7 +249527,7 @@ index 2ad84fe1a..7b5d7b4bf 100644
  uint32_t llama_model_n_cls_out(const struct llama_model * model) {
      return model->hparams.n_cls_out;
  }
-@@ -3827,10 +5401,171 @@ const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_te
+@@ -3827,10 +5403,171 @@ const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_te
      return model->tensors_by_name;
  }
  
@@ -249564,7 +249699,7 @@ index 2ad84fe1a..7b5d7b4bf 100644
  size_t llama_model_lazy_size(const struct llama_model * model) {
      return model->lazy_size();
  }
-@@ -3839,6 +5574,24 @@ int32_t llama_model_n_devices(const struct llama_model * model) {
+@@ -3839,6 +5576,24 @@ int32_t llama_model_n_devices(const struct llama_model * model) {
      return (int32_t)model->devices.size();
  }
  
@@ -249589,7 +249724,7 @@ index 2ad84fe1a..7b5d7b4bf 100644
  ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int i) {
      if (i < 0 || i >= (int)model->devices.size()) {
          return nullptr;
-@@ -3988,6 +5741,14 @@ static void llama_tensor_rows_to_f32(const ggml_tensor * tensor, int64_t row0, i
+@@ -3988,6 +5743,14 @@ static void llama_tensor_rows_to_f32(const ggml_tensor * tensor, int64_t row0, i
      }
  }
  
@@ -249604,7 +249739,7 @@ index 2ad84fe1a..7b5d7b4bf 100644
  uint32_t llama_model_get_tok_embd(const struct llama_model * model, float * out) {
      if (model->vocab.n_tokens() == 0 || model->tok_embd == nullptr) {
          return 0;
-@@ -4030,6 +5791,102 @@ uint32_t llama_model_get_tok_embd_rows(const struct llama_model * model, const l
+@@ -4030,6 +5793,102 @@ uint32_t llama_model_get_tok_embd_rows(const struct llama_model * model, const l
      return n_tokens * (uint32_t) tensor->ne[0];
  }
  
@@ -252911,17 +253046,18 @@ index 60c906517..cff4b8354 100644
  
  // Qwen4 MoE backbone evaluated without memory, with the clef decision head
 diff --git a/src/models/nemochonk.cpp b/src/models/nemochonk.cpp
-index 9734d2543..4e192cf35 100644
+index 9734d2543..b227af535 100644
 --- a/src/models/nemochonk.cpp
 +++ b/src/models/nemochonk.cpp
-@@ -1,7 +1,37 @@
+@@ -1,6 +1,37 @@
  #include "models.h"
 +#include "ggml-ext.h"
 +#include "llama-ext.h"
 +#include "ggml-meta.h"
  #include "llama-memory-hybrid-idx.h"
  #include "llama-memory-recurrent.h"
- 
++#include "llama-loader-convert.h"
++
 +#include <vector>
 +
 +// RDNA3 or RDNA4 device (gfx11xx / gfx12xx): the AMD WMMA4 indexer kernels (any device of a meta layer)
@@ -252948,11 +253084,37 @@ index 9734d2543..4e192cf35 100644
 +    }
 +    return strtol(p + 3, nullptr, 16) >= 0x1100;
 +}
-+
+ 
  void llama_model_nemochonk::load_arch_hparams(llama_model_loader & ml) {
      ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,  hparams.f_norm_rms_eps);
-     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_EPS,      hparams.f_norm_eps);
-@@ -239,19 +269,42 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
+@@ -87,8 +118,25 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {
+     const int64_t n_stream = hparams.dsv4_hc_mult;
+ 
+     tok_embd     = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,   "weight"), {n_embd, n_vocab}, 0);
+-    output       = create_tensor(tn(LLM_TENSOR_OUTPUT,       "weight"), {n_embd, n_vocab}, 0);
+     const auto nf = nextn_flags(ml);
++    // LLAMA_NC_DRAFT_HEAD=q3_K | q4_K | q5_K | q6_K: a separate MTP draft file keeps its output head in this type.  Drafts are
++    // verified by the trunk, and the head (262144 rows) is most of a draft pass.
++    if (const char * e = getenv("LLAMA_NC_DRAFT_HEAD"); e != nullptr && nf.trunk) {
++        ggml_type want = GGML_TYPE_COUNT;
++        for (const ggml_type type : { GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K }) {
++            if (strcmp(ggml_type_name(type), e) == 0) {
++                want = type;
++                break;
++            }
++        }
++        if (want == GGML_TYPE_COUNT) {
++            LLAMA_LOG_WARN("%s: LLAMA_NC_DRAFT_HEAD=%s ignored (expected q3_K, q4_K, q5_K or q6_K)\n", __func__, e);
++        } else if (!llama_model_tensor_convert_on_load(ml, tn(LLM_TENSOR_OUTPUT, "weight").str(), want)) {
++            LLAMA_LOG_WARN("%s: LLAMA_NC_DRAFT_HEAD=%s ignored: output.weight is already %s or cannot be converted\n",
++                    __func__, e, ggml_type_name(want));
++        }
++    }
++    output       = create_tensor(tn(LLM_TENSOR_OUTPUT,       "weight"), {n_embd, n_vocab}, 0);
+     if (nf.trunk && !ml.load_mtp) {
+         throw std::runtime_error("load the NemoChonk MTP head as a draft model");
+     }
+@@ -239,19 +287,42 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
  
      const int64_t n_stream = hparams.dsv4_hc_mult;
      auto * streams = ggml_repeat_4d(ctx0, ggml_reshape_2d(ctx0, x, 1, n_embd*n_tokens), n_stream, n_embd*n_tokens, 1, 1);
@@ -252999,7 +253161,7 @@ index 9734d2543..4e192cf35 100644
          auto * shortcut = l.hc_moe_read ? read(l.hc_moe_read, l.ffn_pre_exp_norm, il) : nullptr;
          cb(cur, "attn_norm", il);
          ggml_build_forward_expand(gf, cur);
-@@ -277,6 +330,14 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
+@@ -277,6 +348,14 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
          }
          cb(streams, "l_out", il);
      }
@@ -253014,7 +253176,7 @@ index 9734d2543..4e192cf35 100644
      return read(model.hc_head_read, model.output_norm, -1);
  }
  
-@@ -341,6 +402,30 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tens
+@@ -341,6 +420,30 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tens
      return ggml_add(ctx0, shared, build_lora_mm(l.ffn_latent_up, latent));
  }
  
@@ -253045,7 +253207,7 @@ index 9734d2543..4e192cf35 100644
  ggml_tensor * llama_model_nemochonk::graph::build_indexer_top_k(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il) {
      const auto & l = model.layers[il];
      const auto * cache = static_cast<const llama_memory_hybrid_idx_context *>(inp->mctx)->get_idx();
-@@ -366,8 +451,150 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_top_k(llm_graph_input_
+@@ -366,8 +469,150 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_top_k(llm_graph_input_
      weights = ggml_reshape_4d(ctx0, weights, heads, tokens, 1, streams);
  
      auto * mask = attn->self_attn_mask.raw;
@@ -253198,7 +253360,7 @@ index 9734d2543..4e192cf35 100644
      cb(scores, "indexer_score", il);
      auto * indices = ggml_top_k(ctx0, scores, hparams.indexer_top_k);
      cb(indices, "indexer_top_k", il);
-@@ -385,25 +612,57 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
+@@ -385,25 +630,57 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
      const int64_t channels = h*(d + r*(d + v));
      GGML_ASSERT(ubatch.equal_seqs() && t*s == n_tokens);
  
@@ -253265,7 +253427,7 @@ index 9734d2543..4e192cf35 100644
  
      // decay on the first update, read on the last one
      q = ggml_pad_ext(ctx0, q, 0, 0, 0, 0, r - 1, 0, 0, 0);
-@@ -411,6 +670,8 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
+@@ -411,6 +688,8 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
  
      // the delta-net kernel expects a square state
      value = ggml_pad(ctx0, value, d - v, 0, 0, 0);
@@ -253274,7 +253436,7 @@ index 9734d2543..4e192cf35 100644
      auto * states = inp->mctx->get_s_l(il);
      auto * state = ggml_reshape_4d(ctx0, build_rs(inp, states, hparams.n_embd_s(), s), d, d, h, s);
      auto * out = build_recurrent_attn(inp, states,
-@@ -418,10 +679,27 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
+@@ -418,10 +697,27 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
              ggml_reshape_4d(ctx0, k,     d, h, t*r, s),
              ggml_reshape_4d(ctx0, value, d, h, t*r, s),
              ggml_reshape_4d(ctx0, g,     1, h, t*r, s),

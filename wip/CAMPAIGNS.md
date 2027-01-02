@@ -1,3 +1,10 @@
+> **ARCHIVED (2027-01-02, r742): PR #723 `draft-head-r735` landed in blocks `0012` + `0019`** --
+> contributor PR #723 (`@briansp2020` `register`) merged into `main` and folded: opt-in `LLAMA_NC_DRAFT_HEAD=q3_K|q4_K|q5_K|q6_K`
+> requantizes a separate NemoChonk MTP draft file's Q8_0 `output.weight` in memory at load (GGUF untouched, target/embedded
+> head untouched, greedy text identical); narrow loader seam `src/llama-loader-convert.h`; default OFF (lossy by
+> construction); gate 102 `scripts/gate-nc-draft-head.sh`; submission archived at
+> `archive/work/pr-723-nc-draft-head-r742/RESOLUTION.md`.
+
 > **ARCHIVED (2027-01-02, r740): PR #722 `q80-gemm-r735` landed in block `0016`** --
 > contributor PR #722 (`@briansp2020` `register`) merged into `main` (`94298aae`) and folded: the RDNA4
 > branch of `mmb_q80_exact_gemm_kernel` now uses two LDS buffers by step parity (one LDS-only barrier per

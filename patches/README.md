@@ -53,6 +53,42 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 270102.013 amendment (r742, contributor PR #723, register @briansp2020): NemoChonk separate MTP draft head requantized in memory (`LLAMA_NC_DRAFT_HEAD`, opt-in default OFF) (`0012` + `0019`)
+
+**What it carries.**  New narrow header `src/llama-loader-convert.h` (explicit `0012` owner):
+`llama_model_tensor_convert_on_load(ml, name, type)` and `llama_model_tensor_has_converted(ml, ctx)`.
+`src/llama-model-loader.cpp` (`0012`) retypes a 2-D tensor's GGUF metadata tensor before `create_tensor()` and
+`load_all_data()` detects any context tensor whose type differs from the GGUF tensor table (`gguf_get_tensor_type`,
+so the original file type is read from the GGUF context rather than a side map) and requantizes its rows from
+the file type as it reads them; `--load-mode none|dio` and CPU buffers work (the read path is the loader's own).
+`src/models/nemochonk.cpp` (`0012`) calls it for a separate MTP draft file only (`nf.trunk`) on `output.weight`
+for `LLAMA_NC_DRAFT_HEAD=q3_K|q4_K|q5_K|q6_K`; another value logs one WARN and is ignored; the target, an
+embedded MTP head and the GGUF on disk are untouched.  `src/llama-model.cpp` (`0019`, last-touch) disables the
+read-only host-pointer mmap buffer for a context owning a converted tensor.  The submitted
+`llama-model-loader.h` member map was reworked to the narrow header: the hub header is untouched (churn 0) and
+there is no closure inversion.
+
+**Why / scope.**  The separate NemoChonk MTP draft GGUF carries its own Q8_0 `output.weight` (3072 x 262144,
+816 MiB), read on every draft pass; a smaller head cuts that read and frees VRAM while the target verifies every
+draft with its own head, so greedy text is identical.  **Opt-in default OFF** (lossy by construction: draft
+proposals/acceptance move; target logits do not).  Local gfx1201 2x R9700 `-sm tensor` q8_0 KV MTP n3:
+conversion log `output.weight converted from q8_0 to q4_K (816 -> 432 MiB)`, draft `Meta()` buffer 1283.14 ->
+1091.14 MiB per device (-192 MiB/GPU; `q3_K` 330 / `q5_K` 528 / `q6_K` 630 MiB); recall 256-token greedy
+130.3/130.7 -> 134.2/135.4 t/s (+2.7..+3.9 %), code-python 512 neutral (130.9/130.5 -> 130.0/130.5), 393K
+136.2 -> 140.3 (+3.0 %), identical greedy hashes; acceptance 0.52189 -> 0.53061; invalid value warns and
+converts nothing; non-NemoChonk ignores it.  The contributor's r735 10-prompt table (greedy 120.3 -> 131.0 t/s
++8.9 %, sampled +7.1 %, VRAM -192 MiB/GPU, load 30 -> 33 s) is recorded as theirs.
+
+**Gate, placement and validation.**  New gate **102** `scripts/gate-nc-draft-head.sh`: default text == `q4_K`
+text, default-census silence vs the conversion line, bogus warning/no-conversion, CPU-draft (`-ngld 0`)
+text/census, optional `PREFIX_BIN` negative control, GPU journal clean.  PR #723 merged into `main`, archived at
+`archive/work/pr-723-nc-draft-head-r742/`; folded by `scripts/fold-into-blocks.py --fix-whitespace` onto r741
+(`base` `2836c22f3`, old tip `7429c7795`): `0012` (new header explicit owner, loader.cpp, nemochonk.cpp) +
+`0019` (llama-model.cpp); no block added/renumbered/retired, `0300` unchanged, no block message amendment, no CLI
+option/`#define`/hub header/`TODO`.  New `ENVIRONMENT.md`/`DIAGNOSTIC.md` §90 and numeric row
+`r742-nc-draft-head` (`opt-in`).  Tree `ffe2d5d9e0f9ad3bd05429db9e91465e72840eef`, derived tip `02772f817`,
+release `v20-2836c22f3-r742`.
+
 ### 270102.007 amendment (r739, contributor PR #720, register @zhq445078388): RDNA4 wave32 exact `Q6_K` (VDR2) and `Q8_0` (VDR4) CPU vec-dot kernels for `MOE_CPU_MISS_POOL` (`0001`)
 
 **What it carries.**  Block `0001` only, 5 files (0 hub headers, 0 new environment variables, no CLI
@@ -7733,6 +7769,8 @@ GDN launch produces (`ggml_cuda_gdn_ng_arm` / `_skip`) and accepts the merged qk
 
 ### `0012` — F5 · the model/loader/graph/context seams
 
+* **r742 (PR #723, @briansp2020):** the opt-in `LLAMA_NC_DRAFT_HEAD` in-memory requantization of a separate NemoChonk MTP draft file's output head (`src/llama-loader-convert.h`, loader seam, `nemochonk.cpp` in `0012`; the `llama-model.cpp` host-mapping guard in `0019`); see the 270102.013 amendment above.
+
 * **r730 (PR #715, @briansp2020):** the opt-in Q4_K 16-row strips layout (`GGML_CUDA_Q4K_STRIPS=1`, default OFF); see the 270101.019 amendment above.
 
 **r716 amendment (contributor PR #704).**  `ggml/src/ggml-cpu/ops.cpp` and `ggml/src/ggml-cuda/indexer-topk.cu` derive the `q_pos`/`q_col`/`blk_idx`/`blk_tail`/additive stream strides from real `nb[1..3]` (the multi-stream strip's non-contiguous views); `tests/test-backend-ops/fusion.cpp` adds three strided-view `INDEXER_TOPK` cases.  Details/evidence: 261231.022 amendment above, gate 96.
@@ -8972,6 +9010,8 @@ the retired block carried their `From:` line with the PR's three `Co-authored-by
 ([`../CONTRIBUTORS.md`](../CONTRIBUTORS.md), form `register` since r444).
 
 ### `0019` — F5/F6 · the two-lane prefill
+
+* **r742 (PR #723, @briansp2020):** the opt-in `LLAMA_NC_DRAFT_HEAD` in-memory requantization of a separate NemoChonk MTP draft file's output head (`src/llama-loader-convert.h`, loader seam, `nemochonk.cpp` in `0012`; the `llama-model.cpp` host-mapping guard in `0019`); see the 270102.013 amendment above.
 
 * **r730 (PR #715, @briansp2020):** the opt-in Q4_K 16-row strips layout (`GGML_CUDA_Q4K_STRIPS=1`, default OFF); see the 270101.019 amendment above.
 
