@@ -1,4 +1,4 @@
-From f3658d5441940de2a62ab82c467f6a6785836fe2 Mon Sep 17 00:00:00 2001
+From 17d78d750994ec8e536adfc5a94e211dda8f2b63 Mon Sep 17 00:00:00 2001
 From: Stew Forster <ci@rdna-boosts.invalid>
 Date: Sun, 6 Dec 2026 22:37:43 -0600
 Subject: [PATCH 12/20] rdna-boosts: block 0012: the model/loader/graph/context
@@ -494,6 +494,12 @@ weights; layout follows kazuho's citri-museglimmer15-rx7900xtx, MIT, third_party
 in-memory-only GGML_TYPE_Q4_K_STRIPS enum to ggml.h (GGUF type id 144 refused by block 0018's loader),
 register it as unsupported in the CPU clamp switch, and let the norm Q8_1 producer seam recognize a strips
 MUL_MAT consumer.
+
+r732 (issue #714 follow-up, register @zbldr): the PLE graph-input gather scratch is model-owned and
+persistent across graph-input objects (`llama_model_qwen4exp::ple_emb_scratch`, `qwen4exp_host_scratch` in
+qwen4exp.cpp), so a graph input rebuilt per prefill ubatch no longer frees/re-registers a DEVICE-scope host
+allocation; `hipHostUnregister` waited on the in-flight GPU work through the sched_yield poll loop (blocks
+0012 + 0016).
 ---
  common/common.cpp                             |   439 +-
  common/common.h                               |    28 +-
@@ -647,7 +653,7 @@ MUL_MAT consumer.
  src/models/dflash.cpp                         |   231 +
  src/models/dflash2.cpp                        |    22 +-
  src/models/gemma4-assistant.cpp               |    16 +-
- src/models/models.h                           |   259 +-
+ src/models/models.h                           |   270 +-
  src/models/nemochonk.cpp                      |   238 +-
  src/models/qwen4exp.cpp                       |  2972 ++-
  src/models/step35.cpp                         |    16 +-
@@ -668,7 +674,7 @@ MUL_MAT consumer.
  tests/test-sched-nosplit.cpp                  |   788 +
  tools/cli/cli.cpp                             |     6 +
  tools/completion/completion.cpp               |     8 +-
- 173 files changed, 51294 insertions(+), 2531 deletions(-)
+ 173 files changed, 51305 insertions(+), 2531 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/gdn-conv-body.inc
  create mode 100644 ggml/src/ggml-cuda/moe-host-pool-overflow-plan.h
  create mode 100644 ggml/src/ggml-cuda/moe-span-ring-plan.h
@@ -64671,7 +64677,7 @@ index b483918b3..f9e821b12 100644
      res->t_logits = logits;
  
 diff --git a/src/models/models.h b/src/models/models.h
-index fd29976cc..cf69a1032 100644
+index fd29976cc..cff4b8354 100644
 --- a/src/models/models.h
 +++ b/src/models/models.h
 @@ -3,10 +3,16 @@
@@ -64719,7 +64725,7 @@ index fd29976cc..cf69a1032 100644
  
      int      n_phys     = 0;
      uint32_t core_start = 0;
-@@ -3290,31 +3303,237 @@ struct llama_model_clef_omni : public llama_model_qwen3vlmoe {
+@@ -3290,31 +3303,248 @@ struct llama_model_clef_omni : public llama_model_qwen3vlmoe {
      std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
  };
  
@@ -64730,8 +64736,19 @@ index fd29976cc..cf69a1032 100644
 -            ggml_tensor * cur;     // the mixed [n_embd, T] stream
 -            ggml_tensor * inject;  // [hc, T] scatter weights, null when the inject weights are null
 -        };
++// Persistent PLE graph-input gather scratch, owned by the model so it survives the graph-input object
++// (which is rebuilt whenever another input cannot reuse, e.g. every prefill ubatch on qwen4exp).  The
++// concrete DEVICE-scope allocation lives in qwen4exp.cpp; this base only gives unique_ptr a virtual dtor.
++struct llama_model_qwen4exp_host_scratch {
++    virtual ~llama_model_qwen4exp_host_scratch() = default;
++};
++
 +struct llama_model_qwen4exp : public llama_model_base {
 +    llama_model_qwen4exp(const struct llama_model_params & params) : llama_model_base(params) {}
++
++    // persistent PLE gather scratch (see qwen4exp_host_scratch in qwen4exp.cpp)
++    mutable std::unique_ptr<llama_model_qwen4exp_host_scratch> ple_emb_scratch;
++    mutable std::once_flag                                     ple_emb_scratch_once;
 +
 +    // the pages of the host PLE table already given to madvise(MADV_WILLNEED), one bit per page (llm_graph_input_ple;
 +    // filled in by the Linux arm of the gather only -- see the reclaim-counter note there)

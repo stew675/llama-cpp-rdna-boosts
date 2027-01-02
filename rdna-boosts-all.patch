@@ -249608,7 +249608,7 @@ index 30cfcb465..b4f14b888 100644
  
          cur = build_attn(inp,
 diff --git a/src/models/models.h b/src/models/models.h
-index 60c906517..cf69a1032 100644
+index 60c906517..cff4b8354 100644
 --- a/src/models/models.h
 +++ b/src/models/models.h
 @@ -3,10 +3,16 @@
@@ -249657,10 +249657,24 @@ index 60c906517..cf69a1032 100644
  
      int      n_phys     = 0;
      uint32_t core_start = 0;
-@@ -3292,12 +3306,81 @@ struct llama_model_clef_omni : public llama_model_qwen3vlmoe {
+@@ -3289,15 +3303,95 @@ struct llama_model_clef_omni : public llama_model_qwen3vlmoe {
+     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+ };
+ 
++// Persistent PLE graph-input gather scratch, owned by the model so it survives the graph-input object
++// (which is rebuilt whenever another input cannot reuse, e.g. every prefill ubatch on qwen4exp).  The
++// concrete DEVICE-scope allocation lives in qwen4exp.cpp; this base only gives unique_ptr a virtual dtor.
++struct llama_model_qwen4exp_host_scratch {
++    virtual ~llama_model_qwen4exp_host_scratch() = default;
++};
++
  struct llama_model_qwen4exp : public llama_model_base {
      llama_model_qwen4exp(const struct llama_model_params & params) : llama_model_base(params) {}
  
++    // persistent PLE gather scratch (see qwen4exp_host_scratch in qwen4exp.cpp)
++    mutable std::unique_ptr<llama_model_qwen4exp_host_scratch> ple_emb_scratch;
++    mutable std::once_flag                                     ple_emb_scratch_once;
++
 +    // the pages of the host PLE table already given to madvise(MADV_WILLNEED), one bit per page (llm_graph_input_ple;
 +    // filled in by the Linux arm of the gather only -- see the reclaim-counter note there)
 +    mutable std::once_flag                           ple_advised_once;
@@ -249739,7 +249753,7 @@ index 60c906517..cf69a1032 100644
  
      // if false, the derived model does not use the LM head and builds its own output
      virtual bool has_lm_head() const { return true; }
-@@ -3305,24 +3388,21 @@ struct llama_model_qwen4exp : public llama_model_base {
+@@ -3305,24 +3399,21 @@ struct llama_model_qwen4exp : public llama_model_base {
      struct graph : public llm_build_delta_net_base {
          graph(const llm_graph_params & params);
      protected:
@@ -249770,7 +249784,7 @@ index 60c906517..cf69a1032 100644
                              int   il);
  
          ggml_tensor * build_hc_combine(
-@@ -3334,38 +3414,50 @@ struct llama_model_qwen4exp : public llama_model_base {
+@@ -3334,38 +3425,50 @@ struct llama_model_qwen4exp : public llama_model_base {
          ggml_tensor * build_layer_attn(
                llm_graph_input_attn_kv * inp_attn,
    const llama_memory_hybrid_idx_context * mctx_hyb,
@@ -249805,12 +249819,12 @@ index 60c906517..cf69a1032 100644
 +        // the QSA cache layout inputs do not depend on the layer, only on its compress ratio,
 +        // so the layers sharing a ratio share one input set
 +        std::map<uint32_t, llm_graph_input_qsa *> qsa_inps;
-+
+ 
+-        // without memory: the ubatch holds the whole sequence, the cells are its tokens
 +        // store-only input for the dense shortcut (below the selection width the indexer keys
 +        // are still cached so scoring can start seamlessly when the context passes the budget)
 +        llm_graph_input_qsa_k * qsa_k_inp = nullptr;
- 
--        // without memory: the ubatch holds the whole sequence, the cells are its tokens
++
 +        // no-memory kpool layout inputs for clef-2 (delivery's cached QSA path stays llm_graph_input_qsa)
          llm_graph_input_kpool * build_inp_kpool_no_mem();
  
@@ -249835,7 +249849,7 @@ index 60c906517..cf69a1032 100644
                              int   il);
  
          ggml_tensor * build_qsa_sel_no_mem(
-@@ -3387,9 +3479,13 @@ struct llama_model_qwen4exp : public llama_model_base {
+@@ -3387,9 +3490,13 @@ struct llama_model_qwen4exp : public llama_model_base {
                      ggml_tensor * cur,
                              int   il);
  
@@ -249850,7 +249864,7 @@ index 60c906517..cf69a1032 100644
  
          ggml_tensor * build_norm_gated(
                      ggml_tensor * input,
-@@ -3426,12 +3522,17 @@ struct llama_model_qwen4exp : public llama_model_base {
+@@ -3426,12 +3533,17 @@ struct llama_model_qwen4exp : public llama_model_base {
                              int   il);
      };
  
@@ -250334,10 +250348,10 @@ index 1f528ed2a..2be830d3a 100644
  
      res->t_logits = cur;
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 847174643..16df3389b 100644
+index 847174643..983a9eab2 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
-@@ -1,11 +1,634 @@
+@@ -1,11 +1,645 @@
  #include "models.h"
 +#include "llama-batch.h"
 +#include "llama-ext.h"
@@ -250373,13 +250387,14 @@ index 847174643..16df3389b 100644
 +
 +// PLE gather scratch: persistent DEVICE-scope host buffer (the copy engine reads it directly for the
 +// per-ubatch `ggml_backend_tensor_set(emb, ...)` upload).  Vector-like interface for the call sites.
-+struct qwen4exp_host_scratch {
++struct qwen4exp_host_scratch : llama_model_qwen4exp_host_scratch {
++    std::mutex mtx;   // one model may back more than one context
 +    ggml_host_alloc_t alloc = nullptr;
 +    float * ptr = nullptr;
 +    size_t size_count = 0;
 +    size_t cap_count = 0;
 +
-+    ~qwen4exp_host_scratch() {
++    ~qwen4exp_host_scratch() override {
 +        if (alloc != nullptr) {
 +            ggml_host_alloc_free(alloc);
 +        }
@@ -250415,6 +250430,16 @@ index 847174643..16df3389b 100644
 +    float * data() { return ptr; }
 +    size_t size() const { return size_count; }
 +};
++
++// The PLE gather scratch is persistent on the model (issue #714): a graph-input object is rebuilt whenever
++// another input cannot reuse (each prefill ubatch on qwen4exp), and freeing/re-registering a DEVICE-scope
++// host allocation per ubatch waits on the GPU work in flight (hipHostUnregister), spinning on sched_yield.
++static qwen4exp_host_scratch & qwen4exp_ple_scratch(const llama_model_qwen4exp & model) {
++    std::call_once(model.ple_emb_scratch_once, [&]() {
++        model.ple_emb_scratch.reset(new qwen4exp_host_scratch());
++    });
++    return static_cast<qwen4exp_host_scratch &>(*model.ple_emb_scratch);
++}
 +
 +// qsa3 (the packed-block WMMA QSA prefill path) is gated at COMPILE TIME, not by an environment
 +// variable, on purpose.  The rocprofiler-register shipped with ROCm 7.14 calls setenv() during
@@ -250973,7 +250998,7 @@ index 847174643..16df3389b 100644
  
  // BF16 activations: the hc residual, the hc mixers and the blocks run in the activation type
  // the gates and the state of the gated delta net, the QSA selection and PLE run in F32
-@@ -45,7 +668,26 @@ static void qwen4exp_require_arr_len(llama_model_loader & ml, llm_kv kid, uint32
+@@ -45,7 +679,26 @@ static void qwen4exp_require_arr_len(llama_model_loader & ml, llm_kv kid, uint32
      }
  }
  
@@ -251000,7 +251025,7 @@ index 847174643..16df3389b 100644
      ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer_all, false);
      ml.get_key(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_shexp, false);
      ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,       hparams.f_norm_rms_eps);
-@@ -73,6 +715,7 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
+@@ -73,6 +726,7 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
                                          ml.llm_kv(LLM_KV_HYPER_CONNECTION_COUNT).c_str(), hparams.dsv4_hc_mult));
      }
      qwen4exp_require_nonzero(ml, LLM_KV_HYPER_CONNECTION_LOW_RANK, hparams.hc_low_rank);
@@ -251008,7 +251033,7 @@ index 847174643..16df3389b 100644
      hparams.n_embd_nextn_impl = hparams.dsv4_hc_mult * hparams.n_embd;
  
      ml.get_key(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, hparams.indexer_n_head);
-@@ -83,26 +726,23 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
+@@ -83,26 +737,23 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
      qwen4exp_require_nonzero(ml, LLM_KV_ATTENTION_INDEXER_TOP_K,      hparams.indexer_top_k);
      ml.get_key_or_arr(LLM_KV_ATTENTION_COMPRESS_RATIOS, hparams.dsv4_compress_ratios, hparams.n_layer_all, false);
  
@@ -251050,7 +251075,7 @@ index 847174643..16df3389b 100644
  
      // PLE n-gram hash embeddings; if the key group is absent every field stays zero
      hparams.is_ple_impl.reset();
-@@ -217,20 +857,21 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+@@ -217,20 +868,21 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
      const int64_t hc_lr  = hparams.hc_low_rank;
  
      const auto nf = nextn_flags(ml, LLM_TENSOR_HC_ATTN_NORM);
@@ -251077,7 +251102,7 @@ index 847174643..16df3389b 100644
              output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
          }
      }
-@@ -245,7 +886,8 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+@@ -245,7 +897,8 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
  
          // the converter pads the table; a model synthesised from metadata has no tensor to ask
          const std::string ple_name = tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight").str();
@@ -251087,7 +251112,7 @@ index 847174643..16df3389b 100644
              if (ple_w->tensor->ne[1] < ple_rows) {
                  throw std::runtime_error(format("%s has %" PRId64 " rows, too few for the PLE head ranges (%" PRId64 ")",
                                                  ple_name.c_str(), ple_w->tensor->ne[1], ple_rows));
-@@ -253,8 +895,15 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+@@ -253,8 +906,15 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
              ple_rows = ple_w->tensor->ne[1];
          }
  
@@ -251104,7 +251129,7 @@ index 847174643..16df3389b 100644
          // an FP8 table keeps its checkpoint bytes, so its per-tensor scale is applied after the gather
          per_layer_tok_embd_s = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "scale"), { 1 }, TENSOR_NOT_REQUIRED);
          if (per_layer_tok_embd_s && per_layer_tok_embd_s->type != GGML_TYPE_F32) {
-@@ -262,9 +911,16 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+@@ -262,9 +922,16 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
          }
      }
  
@@ -251122,7 +251147,7 @@ index 847174643..16df3389b 100644
          const int64_t n_ff_exp   = hparams.n_ff_exp() ? hparams.n_ff_exp() : n_ff / std::max<int64_t>(n_expert_used, 1);
          const int64_t n_ff_shexp = hparams.n_ff_shexp ? hparams.n_ff_shexp : n_ff;
  
-@@ -331,45 +987,51 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+@@ -331,45 +998,51 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
          if (hparams.is_ple(il)) {
              layer.ple_key        = create_tensor(tn(LLM_TENSOR_PLE_KEY,        "weight", il), { n_embd, hc_dim }, flags);
              layer.ple_value      = create_tensor(tn(LLM_TENSOR_PLE_VALUE,      "weight", il), { n_embd, n_embd }, flags);
@@ -251204,7 +251229,7 @@ index 847174643..16df3389b 100644
      }
  }
  
-@@ -396,10 +1058,83 @@ llama_model::memory_layers llama_model_qwen4exp::get_memory_layers(const llama_m
+@@ -396,10 +1069,83 @@ llama_model::memory_layers llama_model_qwen4exp::get_memory_layers(const llama_m
      return res;
  }
  
@@ -251288,7 +251313,7 @@ index 847174643..16df3389b 100644
      return std::make_unique<graph>(params);
  }
  
-@@ -417,16 +1152,70 @@ static ggml_tensor * hc_stream_mean(ggml_context * ctx, ggml_tensor * x) {
+@@ -417,16 +1163,70 @@ static ggml_tensor * hc_stream_mean(ggml_context * ctx, ggml_tensor * x) {
      return ggml_scale(ctx, acc, 1.0f / (float) hc);
  }
  
@@ -251362,7 +251387,7 @@ index 847174643..16df3389b 100644
          int            il) {
      const int64_t hc     = hparams.dsv4_hc_mult;
      const int64_t hc_dim = hc * n_embd;
-@@ -434,6 +1223,121 @@ llama_model_qwen4exp::graph::build_hc_mix(
+@@ -434,6 +1234,121 @@ llama_model_qwen4exp::graph::build_hc_mix(
  
      // the mixer writes the type of the streams: F32 once get_rows has cropped the BF16 residual
      qwen4exp_compute_type ct(ctx0, x->type);
@@ -251484,7 +251509,7 @@ index 847174643..16df3389b 100644
  
      // grouped RMSNorm: reduce over one stream, then scale all streams with the [n_embd, hc] gamma
      // the converter folded each gamma to (1 + w)
-@@ -445,18 +1349,41 @@ llama_model_qwen4exp::graph::build_hc_mix(
+@@ -445,18 +1360,41 @@ llama_model_qwen4exp::graph::build_hc_mix(
      cb(xn, "hc_norm", il);
  
      ggml_tensor * lo = nullptr;
@@ -251532,7 +251557,7 @@ index 847174643..16df3389b 100644
      }
      lo = ggml_silu(ctx0, lo);
      // F16 and F32 weights write F32 also with BF16 streams
-@@ -465,7 +1392,7 @@ llama_model_qwen4exp::graph::build_hc_mix(
+@@ -465,7 +1403,7 @@ llama_model_qwen4exp::graph::build_hc_mix(
  
      ggml_tensor * mixed = nullptr;
      if (cparams.fused_dsv4_hc_pre && il >= 0) {
@@ -251541,7 +251566,7 @@ index 847174643..16df3389b 100644
          mixed = ggml_dsv4_hc_pre_gated(ctx0,
                  ggml_reshape_3d(ctx0, xn,   n_embd, hc, nt),
                  ggml_reshape_3d(ctx0, gate, n_embd, hc, nt), 1.0f / (float) hc);
-@@ -488,12 +1415,7 @@ llama_model_qwen4exp::graph::build_hc_mix(
+@@ -488,12 +1426,7 @@ llama_model_qwen4exp::graph::build_hc_mix(
      }
      cb(mixed, "hc_mixed", il);
  
@@ -251555,7 +251580,7 @@ index 847174643..16df3389b 100644
  }
  
  ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
-@@ -507,10 +1429,52 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
+@@ -507,10 +1440,52 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
      block_out = qwen4exp_to_type(ctx0, block_out, residual->type);
      inject    = qwen4exp_to_type(ctx0, inject,    residual->type);
  
@@ -251608,7 +251633,7 @@ index 847174643..16df3389b 100644
      ggml_tensor * cur = nullptr;
      if (cparams.fused_dsv4_hc_post && il >= 0) {
          // identity comb: every stream adds the same block output, scaled by its own weight
-@@ -518,6 +1482,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
+@@ -518,6 +1493,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
          res->add_fused_node({LLM_FUSED_OP_DSV4_HC_POST, cur, il});
      } else {
          w = ggml_reshape_3d(ctx0, w, 1, hc, nt);
@@ -251621,7 +251646,7 @@ index 847174643..16df3389b 100644
  
          ggml_tensor * b = ggml_reshape_3d(ctx0, block_out, n_embd, 1, nt);
          b = ggml_repeat_4d(ctx0, b, n_embd, hc, nt, 1);
-@@ -535,6 +1505,9 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+@@ -535,6 +1516,9 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
  
      GGML_ASSERT(hparams.n_embd_head_v() == hparams.n_embd_head_k());
  
@@ -251631,7 +251656,7 @@ index 847174643..16df3389b 100644
      auto * inp = build_inp_mem_hybrid();
  
      // qwen4exp always builds llama_memory_hybrid_idx, so this downcast is safe
-@@ -547,10 +1520,11 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+@@ -547,10 +1531,11 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                  "the indexer cache must track the attention cache cell for cell");
      }
  
@@ -251644,7 +251669,7 @@ index 847174643..16df3389b 100644
          ggml_build_forward_expand(gf, ple_emb);
      }
  
-@@ -558,13 +1532,6 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+@@ -558,13 +1543,6 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
      cb(inpL, "model.input_embed", -1);
      ggml_build_forward_expand(gf, inpL);
  
@@ -251658,7 +251683,7 @@ index 847174643..16df3389b 100644
      ggml_tensor * inp_pos     = build_inp_pos();
      ggml_tensor * inp_out_ids = build_inp_out_ids();
  
-@@ -573,10 +1540,45 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+@@ -573,10 +1551,45 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
              ggml_reshape_3d(ctx0, qwen4exp_to_type(ctx0, inpL, cparams.act_type), n_embd, 1, n_tokens),
              n_embd, hc, n_tokens, 1);
      cb(res_hc, "hc_init", -1);
@@ -251705,7 +251730,7 @@ index 847174643..16df3389b 100644
          const bool tap_layer_inp = (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il];
  
          if (tap_layer_inp && !cparams.embeddings_layer_inp_attn) {
-@@ -585,18 +1587,39 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+@@ -585,18 +1598,39 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
              ggml_build_forward_expand(gf, res->t_layer_inp[il]);
          }
  
@@ -251748,7 +251773,7 @@ index 847174643..16df3389b 100644
  
          if (tap_layer_inp && cparams.embeddings_layer_inp_attn) {
              res->t_layer_inp[il] = cur;
-@@ -608,55 +1631,113 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+@@ -608,55 +1642,113 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
          if (hparams.is_recr(il)) {
              cur = build_layer_attn_linear(inp->get_recr(), cur, il);
          } else {
@@ -251883,7 +251908,7 @@ index 847174643..16df3389b 100644
  
      cb(cur, "result_norm", -1);
      res->t_embd = cur;
-@@ -666,19 +1747,41 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+@@ -666,19 +1758,41 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
      res->t_logits = cur;
  }
  
@@ -251931,7 +251956,7 @@ index 847174643..16df3389b 100644
  
      auto inp = std::make_unique<llm_graph_input_embd_h>(hparams.n_embd_inp(), hparams.n_embd_nextn());
  
-@@ -689,74 +1792,220 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+@@ -689,74 +1803,220 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
      ggml_set_input(inp->embd);
  
      inp->h = build_inp_embd_state(inp.get(), hparams.n_embd_nextn());
@@ -252121,22 +252146,16 @@ index 847174643..16df3389b 100644
 +
 +    res_hc = build_hc_combine(res_hc, cur, inject, il);
 +    cb(res_hc, "mtp_hc_attn_post", il);
-+
-+    // ---- MoE, identical to the trunk's build_layer_ffn ----
-+    cur = build_hc_mix(res_hc,
-+            layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up, layer.hc_ffn_inject,
-+            layer.hc_ffn_down_inject, &inject, il);
-+    cb(cur, "mtp_hc_ffn_pre", il);
-+
-+    cur = build_layer_ffn(cur, il);
-+    cb(cur, "mtp_ffn_out", il);
  
 -    hc_mix ffn_mix = build_hc_mix(res_hc, layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up, layer.hc_ffn_inject, layer.hc_ffn_down_inject, il);
 -    cur    = ffn_mix.cur;
 -    cur    = build_layer_ffn(cur, il);
 -    res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
-+    res_hc = build_hc_combine(res_hc, cur, inject, il);
-+    cb(res_hc, "mtp_hc_ffn_post", il);
++    // ---- MoE, identical to the trunk's build_layer_ffn ----
++    cur = build_hc_mix(res_hc,
++            layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up, layer.hc_ffn_inject,
++            layer.hc_ffn_down_inject, &inject, il);
++    cb(cur, "mtp_hc_ffn_pre", il);
  
 -    // the next draft step reads this residual as its h
 -    ggml_tensor * flat     = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, n_tokens);
@@ -252144,12 +252163,18 @@ index 847174643..16df3389b 100644
 -    res->t_h_nextn = cparams.embeddings_nextn_masked ? flat_out : flat;
 -    cb(res->t_h_nextn, "h_nextn", il);
 -    ggml_build_forward_expand(gf, res->t_h_nextn);
++    cur = build_layer_ffn(cur, il);
++    cb(cur, "mtp_ffn_out", il);
+ 
+-    hc_mix head_mix = build_hc_mix(ggml_reshape_3d(ctx0, flat_out, n_embd, hc, flat_out->ne[1]),
++    res_hc = build_hc_combine(res_hc, cur, inject, il);
++    cb(res_hc, "mtp_hc_ffn_post", il);
++
 +    // The next draft step re-enters here, so export the wide stream before it is collapsed.
 +    // As in the trunk, export the combine result rather than a reshape view of it.
 +    cb(res_hc, "h_nextn", -1);
 +    res->t_h_nextn = res_hc;
- 
--    hc_mix head_mix = build_hc_mix(ggml_reshape_3d(ctx0, flat_out, n_embd, hc, flat_out->ne[1]),
++
 +    // the head's own mixer collapses the streams and doubles as the output norm
 +    cur = build_hc_mix(res_hc,
              layer.nextn.hc_head_norm, layer.nextn.hc_head_down, layer.nextn.hc_head_up,
@@ -252190,7 +252215,7 @@ index 847174643..16df3389b 100644
      cb(cur, "result_output", -1);
      res->t_logits = cur;
  }
-@@ -766,6 +2015,7 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen4exp::graph::build_qkvz(
+@@ -766,6 +2026,7 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen4exp::graph::build_qkvz(
                      int64_t   n_seq_tokens,
                      int64_t   n_seqs,
                          int   il) {
@@ -252198,14 +252223,12 @@ index 847174643..16df3389b 100644
      if (model.layers[il].wqkv_z) {
          // qkv and z read the same input: one matmul, then the qkv rows and the z rows
          ggml_tensor * qkvz = build_lora_mm(model.layers[il].wqkv_z, input);
-@@ -805,23 +2055,50 @@ ggml_tensor * llama_model_qwen4exp::graph::build_norm_gated(
+@@ -805,23 +2066,50 @@ ggml_tensor * llama_model_qwen4exp::graph::build_norm_gated(
      return build_mul_act(normalized, gated);
  }
  
 -// QSA k-pool inputs, shared by the QSA layers: blocks of compress_ratio cells in sequence order, see llama_memory_hybrid_idx
 -class llama_model_qwen4exp::llm_graph_input_kpool : public llm_graph_input_i {
--public:
--    llm_graph_input_kpool(const llama_memory_hybrid_idx_context * mctx, uint32_t kpool) : mctx(mctx), kpool(kpool) {}
 +// the cells that ggml_top_k_mask keeps, as one list per group of n_group rows for ggml_flash_attn_ext_rows
 +// internal op "ggml_internal_top_k_rows", see ggml_compute_forward_top_k_rows in ggml-cpu/ops.cpp
 +static ggml_tensor * qsa_top_k_rows(
@@ -252242,8 +252265,8 @@ index 847174643..16df3389b 100644
 +
 +// no-memory kpool layout inputs for clef-2 (in-memory delivery QSA is llm_graph_input_qsa)
 +class llama_model_qwen4exp::llm_graph_input_kpool : public llm_graph_input_i {
-+public:
-+    llm_graph_input_kpool(const llama_memory_hybrid_idx_context * mctx, uint32_t kpool) : mctx(mctx), kpool(kpool) {}
+ public:
+     llm_graph_input_kpool(const llama_memory_hybrid_idx_context * mctx, uint32_t kpool) : mctx(mctx), kpool(kpool) {}
      virtual ~llm_graph_input_kpool() = default;
  
      void set_input(const llama_ubatch * ubatch) override {
@@ -252261,7 +252284,7 @@ index 847174643..16df3389b 100644
      void set_input_no_mem(const llama_ubatch * ubatch) {
          const int64_t n_tokens = ubatch->n_tokens;
          const int64_t n_pool   = pool_mask->ne[0];
-@@ -833,7 +2110,7 @@ public:
+@@ -833,7 +2121,7 @@ public:
          std::vector<int32_t> ppos(4*n_pool, 0);
  
          std::vector<llama_seq_id> pool_seq;
@@ -252270,7 +252293,7 @@ index 847174643..16df3389b 100644
  
          std::map<llama_seq_id, std::vector<int32_t>> open;
          for (int32_t i = 0; i < n_tokens; ++i) {
-@@ -873,115 +2150,25 @@ public:
+@@ -873,115 +2161,25 @@ public:
      }
  
      bool can_reuse(const llm_graph_params & params) override {
@@ -252395,7 +252418,7 @@ index 847174643..16df3389b 100644
  llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool_no_mem() {
      const uint32_t kpool  = hparams.indexer_kpool;
      const uint32_t n_pool = std::max<uint32_t>(n_tokens / kpool, 1);
-@@ -997,120 +2184,12 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
+@@ -997,120 +2195,12 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
          ggml_build_forward_expand(gf, t);
      }
  
@@ -252516,7 +252539,7 @@ index 847174643..16df3389b 100644
  ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel_no_mem(
          llm_graph_input_kpool * inp_kpool,
          ggml_tensor *           cur,
-@@ -1122,7 +2201,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel_no_mem(
+@@ -1122,7 +2212,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel_no_mem(
  
      GGML_ASSERT(hparams.dsv4_compress_ratios[il] == kpool);
  
@@ -252527,7 +252550,7 @@ index 847174643..16df3389b 100644
      ggml_tensor * k_raw = build_lora_mm(model.layers[il].index_k_proj, cur);
      k_raw = ggml_pad(ctx0, k_raw, 0, inp_kpool->n_kv + 1 - n_tokens, 0, 0);
      cb(k_raw, "indexer_k_raw", il);
-@@ -1142,11 +2223,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel_no_mem(
+@@ -1142,11 +2234,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel_no_mem(
      pooled = build_rope(pooled, inp_kpool->new_pool_pos, il);
      cb(pooled, "indexer_k", il);
  
@@ -252539,7 +252562,7 @@ index 847174643..16df3389b 100644
  ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
          llm_graph_input_kpool * inp_kpool,
          ggml_tensor *           pooled,
-@@ -1165,21 +2244,16 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
+@@ -1165,21 +2255,16 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
      q = build_rope(q, inp_pos, il);
      cb(q, "indexer_q", il);
  
@@ -252563,7 +252586,7 @@ index 847174643..16df3389b 100644
      if (inp_kpool->n_group > 0) {
          GGML_ASSERT(sel_rows != nullptr);
          GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
-@@ -1188,14 +2262,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
+@@ -1188,14 +2273,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
          const int64_t n_res   = llm_graph_input_kpool::n_sel_rows(inp_kpool->n_sel, n_group);
  
          *sel_rows = qsa_top_k_rows(ctx0, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs,
@@ -252580,7 +252603,7 @@ index 847174643..16df3389b 100644
          res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, *sel_rows, il});
          res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, sel,       il});
  
-@@ -1206,16 +2279,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
+@@ -1206,16 +2290,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
          GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
  
          ggml_tensor * keep = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, type_mask, inp_kpool->n_kv), 0.0f);
@@ -252599,7 +252622,7 @@ index 847174643..16df3389b 100644
      sel_idx = ggml_reshape_2d(ctx0, sel_idx, kpool*n_top_pool, n_tokens);
      sel_idx = ggml_concat(ctx0, sel_idx, inp_kpool->tail_idxs, 0);
      const int64_t n_sel = sel_idx->ne[0];
-@@ -1223,10 +2295,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
+@@ -1223,10 +2306,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
  
      ggml_build_forward_expand(gf, sel_idx);
  
@@ -252610,7 +252633,7 @@ index 847174643..16df3389b 100644
      const int64_t n_kv = inp_kpool->n_kv;
  
      ggml_tensor * mask_all = ggml_new_tensor_4d(ctx0, type_mask, n_kv + n_sel, 1, 1, 1);
-@@ -1239,42 +2307,1087 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
+@@ -1239,42 +2318,1087 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
      zeros = ggml_repeat_4d(ctx0, zeros, n_sel, n_tokens, 1, 1);
      zeros = ggml_reshape_3d(ctx0, zeros, 1, n_sel, n_tokens);
  
@@ -252619,17 +252642,13 @@ index 847174643..16df3389b 100644
 -    // some cells from several threads: map every dead slot to its own dump row, idx = dump + live*(idx - dump)
 -    // a picked pool is live when visible: a visible score is a rectified sum >= 0, an invisible one is -inf
 -    ggml_tensor * top_score = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, score, 1, n_pool, n_tokens), top_k); // [1, n_top_pool, n_tokens]
--    ggml_tensor * live_pool = ggml_clamp(ctx0, ggml_scale_bias(ctx0, top_score, 1.0f, 1.0f), 0.0f, 1.0f);
--    live_pool = ggml_reshape_2d(ctx0, ggml_repeat_4d(ctx0, live_pool, kpool, n_top_pool, n_tokens, 1), kpool*n_top_pool, n_tokens);
--    // a tail cell is live unless it is the n_kv sentinel
--    ggml_tensor * live_tail = ggml_cast(ctx0, inp_kpool->tail_idxs, GGML_TYPE_F32);
--    live_tail = ggml_clamp(ctx0, ggml_scale_bias(ctx0, live_tail, -1.0f, (float) n_kv), 0.0f, 1.0f);
--    ggml_tensor * live = ggml_concat(ctx0, live_pool, live_tail, 0); // [n_sel, n_tokens]
 +    ggml_tensor * top_score = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, score, 1, n_pool, n_tokens), top_k);
-+    ggml_tensor * live_pool = ggml_clamp(ctx0, ggml_scale_bias(ctx0, top_score, 1.0f, 1.0f), 0.0f, 1.0f);
-+    live_pool = ggml_reshape_2d(ctx0, ggml_repeat_4d(ctx0, live_pool, kpool, n_top_pool, n_tokens, 1), kpool*n_top_pool, n_tokens);
-+    ggml_tensor * live_tail = ggml_cast(ctx0, inp_kpool->tail_idxs, GGML_TYPE_F32);
-+    live_tail = ggml_clamp(ctx0, ggml_scale_bias(ctx0, live_tail, -1.0f, (float) n_kv), 0.0f, 1.0f);
+     ggml_tensor * live_pool = ggml_clamp(ctx0, ggml_scale_bias(ctx0, top_score, 1.0f, 1.0f), 0.0f, 1.0f);
+     live_pool = ggml_reshape_2d(ctx0, ggml_repeat_4d(ctx0, live_pool, kpool, n_top_pool, n_tokens, 1), kpool*n_top_pool, n_tokens);
+-    // a tail cell is live unless it is the n_kv sentinel
+     ggml_tensor * live_tail = ggml_cast(ctx0, inp_kpool->tail_idxs, GGML_TYPE_F32);
+     live_tail = ggml_clamp(ctx0, ggml_scale_bias(ctx0, live_tail, -1.0f, (float) n_kv), 0.0f, 1.0f);
+-    ggml_tensor * live = ggml_concat(ctx0, live_pool, live_tail, 0); // [n_sel, n_tokens]
 +    ggml_tensor * live = ggml_concat(ctx0, live_pool, live_tail, 0);
 +
 +    ggml_tensor * dump  = ggml_scale_bias(ctx0, ggml_cumsum(ctx0, ggml_fill(ctx0, live, 1.0f)), 1.0f, (float) (n_kv - 1));
@@ -253642,7 +253661,12 @@ index 847174643..16df3389b 100644
 +                strip_score = ggml_relu(ctx0, strip_score);
 +                strip_score = head_sum(strip_score, score_blocks, n_query);
 +            }
-+
+ 
+-    // dump rows n_kv + slot as a cumulative sum: the meta backend cannot split an arange, which has no source
+-    ggml_tensor * dump  = ggml_scale_bias(ctx0, ggml_cumsum(ctx0, ggml_fill(ctx0, live, 1.0f)), 1.0f, (float) (n_kv - 1));
+-    ggml_tensor * idx_f = ggml_cast(ctx0, sel_idx, GGML_TYPE_F32);
+-    idx_f   = ggml_add(ctx0, ggml_mul(ctx0, ggml_sub(ctx0, idx_f, dump), live), dump);
+-    sel_idx = ggml_cast(ctx0, idx_f, GGML_TYPE_I32);
 +            // one value per block, so it is cheaper to bias here than after the cells are expanded
 +            // (the derived path drops this tensor and lets the top-k add the bias in-kernel instead)
 +            if (blk_bias && !derived_bias) {
@@ -253651,15 +253675,13 @@ index 847174643..16df3389b 100644
 +                strip_score = ggml_add(ctx0, strip_score, bias_s);
 +            }
  
--    // dump rows n_kv + slot as a cumulative sum: the meta backend cannot split an arange, which has no source
--    ggml_tensor * dump  = ggml_scale_bias(ctx0, ggml_cumsum(ctx0, ggml_fill(ctx0, live, 1.0f)), 1.0f, (float) (n_kv - 1));
--    ggml_tensor * idx_f = ggml_cast(ctx0, sel_idx, GGML_TYPE_F32);
--    idx_f   = ggml_add(ctx0, ggml_mul(ctx0, ggml_sub(ctx0, idx_f, dump), live), dump);
--    sel_idx = ggml_cast(ctx0, idx_f, GGML_TYPE_I32);
+-    ggml_tensor * sel = ggml_set_rows(ctx0, mask_all, zeros, ggml_reshape_3d(ctx0, sel_idx, n_sel, n_tokens, 1));
 +            return strip_score;
 +        };
  
--    ggml_tensor * sel = ggml_set_rows(ctx0, mask_all, zeros, ggml_reshape_3d(ctx0, sel_idx, n_sel, n_tokens, 1));
+-    sel = ggml_view_2d(ctx0, sel, n_kv, n_tokens, sel->nb[2], 0);
+-    sel = ggml_cont(ctx0, sel);
+-    cb(sel, "indexer_sel", il);
 +        std::vector<ggml_tensor *> strips;
 +        for (int64_t first = 0; first < n_tps; first += strip) {
 +            const int64_t n_query = std::min(strip, n_tps - first);
@@ -253677,9 +253699,7 @@ index 847174643..16df3389b 100644
 +            strips.push_back(tk);
 +        }
  
--    sel = ggml_view_2d(ctx0, sel, n_kv, n_tokens, sel->nb[2], 0);
--    sel = ggml_cont(ctx0, sel);
--    cb(sel, "indexer_sel", il);
+-    return sel;
 +        // balanced concatenation along the query dimension keeps the strips in order
 +        while (strips.size() > 1) {
 +            ggml_tensor * right = strips.back(); strips.pop_back();
@@ -253695,8 +253715,7 @@ index 847174643..16df3389b 100644
 +        top_k = run_top_k(score, 0, n_tps, n_blocks);
 +        cb(top_k, "indexer_top_k", il);
 +    }
- 
--    return sel;
++
 +    return top_k;
  }
  
@@ -253723,7 +253742,7 @@ index 847174643..16df3389b 100644
          float                     kq_scale,
          int                       il) {
      // the attention reads Q as F32, as in build_attn
-@@ -1283,14 +3396,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
+@@ -1283,14 +3407,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
      }
  
      // rotate q/k/v before they reach a quantized cache, as the dense path does. the indexer
@@ -253744,7 +253763,7 @@ index 847174643..16df3389b 100644
      }
  
      // these nodes are added to the graph together so that they are not reordered
-@@ -1300,12 +3413,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
+@@ -1300,12 +3424,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
      ggml_build_forward_expand(gf, v_cur);
      ggml_build_forward_expand(gf, k_cur);
  
@@ -253757,7 +253776,7 @@ index 847174643..16df3389b 100644
      const auto * mctx_cur = inp->mctx;
  
      // store to KV cache
-@@ -1317,63 +3424,304 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
+@@ -1317,63 +3435,304 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
          ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
      }
  
@@ -253915,13 +253934,13 @@ index 847174643..16df3389b 100644
 +        ggml_flash_attn_qsa_set_prec(cur, GGML_PREC_F32);
 +        cur = ggml_reshape_2d(ctx0, cur, cur->ne[0]*cur->ne[1], cur->ne[2]*cur->ne[3]);
 +        cb(cur, "kqv_out", il);
- 
--        cur = build_attn_mha(q, k, v, sel, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
++
 +        // the rotation is its own inverse, so undo it on the value side of the output
 +        if (ggml_tensor * v_rot = inp->self_v_rot[il]) {
 +            cur = llama_mul_mat_hadamard(ctx0, cur, v_rot);
 +        }
-+
+ 
+-        cur = build_attn_mha(q, k, v, sel, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
 +        return cur;
      }
 +
@@ -254096,7 +254115,7 @@ index 847174643..16df3389b 100644
      }
  
      // Each query head packs the query and gate together.
-@@ -1407,8 +3755,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+@@ -1407,8 +3766,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
      Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
  
      // Apply IMRoPE
@@ -254116,7 +254135,7 @@ index 847174643..16df3389b 100644
  
      cb(Qcur, "Qcur", il);
      cb(Kcur, "Kcur", il);
-@@ -1416,19 +3773,18 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+@@ -1416,19 +3784,18 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
  
      const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
  
@@ -254144,7 +254163,7 @@ index 847174643..16df3389b 100644
      }
      cb(cur, "attn_pregate", il);
  
-@@ -1448,6 +3804,79 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+@@ -1448,6 +3815,79 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
      return cur;
  }
  
@@ -254224,7 +254243,7 @@ index 847174643..16df3389b 100644
  ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
          llm_graph_input_rs * inp,
          ggml_tensor *        cur,
-@@ -1525,7 +3954,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
+@@ -1525,7 +3965,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
      if (inp) {
          state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
      } else {
@@ -254238,7 +254257,7 @@ index 847174643..16df3389b 100644
      }
      state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
      cb(state, "state_predelta", il);
-@@ -1597,10 +4031,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
+@@ -1597,10 +4042,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
      return cur;
  }
  
@@ -254252,7 +254271,7 @@ index 847174643..16df3389b 100644
      if (model.layers[il].ffn_gate_inp == nullptr) {
          cur = build_ffn(cur,
              model.layers[il].ffn_up,   NULL,
-@@ -1612,8 +4047,28 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+@@ -1612,8 +4058,28 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
          return cur;
      }
  
@@ -254282,7 +254301,7 @@ index 847174643..16df3389b 100644
              model.layers[il].ffn_gate_inp,
              model.layers[il].ffn_up_exps,
              model.layers[il].ffn_gate_exps,
-@@ -1626,19 +4081,24 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+@@ -1626,19 +4092,24 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
              nullptr, model.layers[il].ffn_gate_up_exps);
      cb(moe_out, "ffn_moe_out", il);
  
@@ -254317,7 +254336,7 @@ index 847174643..16df3389b 100644
          cb(shared_gate, "shared_expert_gate", il);
  
          shared_gate = ggml_sigmoid(ctx0, shared_gate);
-@@ -1661,49 +4121,295 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+@@ -1661,49 +4132,294 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
  //   mixed_n = (t[p]*m[0]) ^ ... ^ (t[p-n+1]*m[n-1]);  row = mixed_n % vocab[h] + offset[h]
  // The hash runs host-side because ggml has no int64 and no xor. EOS resets the window.
  
@@ -254597,7 +254616,6 @@ index 847174643..16df3389b 100644
 +
      // scratch, reused across set_input() calls
      std::vector<llama_token> prev;
-+    qwen4exp_host_scratch emb_scratch;
  };
  
 -void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
@@ -254630,7 +254648,7 @@ index 847174643..16df3389b 100644
      const int64_t n_prev   = n_gram - 1;
  
      std::vector<int32_t> idx(n_heads * n_tokens);
-@@ -1730,44 +4436,188 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
+@@ -1730,44 +4446,197 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
          }
      }
  
@@ -254664,15 +254682,17 @@ index 847174643..16df3389b 100644
 +        // exactly the flat layout of emb ([ple_head_dim*n_heads, n_tokens]).
 +        // A recoverable read/scratch failure is reported as a graph-setup error
 +        // rather than aborting the process.
++        qwen4exp_host_scratch & scratch = qwen4exp_ple_scratch(pmodel);
++        std::lock_guard<std::mutex> scratch_lock(scratch.mtx);
 +        try {
-+            emb_scratch.resize(idx.size() * pmodel.hparams.ple_head_dim);
++            scratch.resize(idx.size() * pmodel.hparams.ple_head_dim);
 +        } catch (const std::bad_alloc &) {
 +            throw std::runtime_error("qwen4exp: out of memory allocating the PLE gather scratch");
 +        }
-+        if (!pmodel.lazy_reader->gather(idx.data(), idx.size(), emb_scratch.data(), n_threads)) {
++        if (!pmodel.lazy_reader->gather(idx.data(), idx.size(), scratch.data(), n_threads)) {
 +            throw std::runtime_error("qwen4exp: PLE manager gather failed (row read or scratch allocation)");
 +        }
-+        ggml_backend_tensor_set(emb, emb_scratch.data(), 0, emb_scratch.size()*sizeof(float));
++        ggml_backend_tensor_set(emb, scratch.data(), 0, scratch.size()*sizeof(float));
 +
 +        if (debug) {
 +            fprintf(stderr, "ple managed: %" PRId64 " tokens, cache hits=%" PRIu64 " misses=%" PRIu64 " bytes=%" PRIu64 "\n",
@@ -254776,10 +254796,17 @@ index 847174643..16df3389b 100644
 +        const ggml_backend_buffer_t buf = emb->view_src ? emb->view_src->buffer : emb->buffer;
 +        const bool direct = direct_ok && buf != nullptr && ggml_backend_buffer_is_host(buf) &&
 +                            ggml_nbytes(emb) == idx.size() * (size_t) dim * sizeof(float);
-+        if (!direct) {
-+            emb_scratch.resize(idx.size() * (size_t) dim);
++        std::unique_lock<std::mutex> scratch_lock;
++        qwen4exp_host_scratch * scratch = nullptr;
++        float * out = nullptr;
++        if (direct) {
++            out = (float *) emb->data;
++        } else {
++            scratch = &qwen4exp_ple_scratch(pmodel);
++            scratch_lock = std::unique_lock<std::mutex>(scratch->mtx);
++            scratch->resize(idx.size() * (size_t) dim);
++            out = scratch->data();
 +        }
-+        float * const out = direct ? (float *) emb->data : emb_scratch.data();
 +        // every row is dequantized on its own, so splitting the rows over threads gives the same bytes; a prompt ubatch
 +        // has ~100k rows at -ub 6144, a few ms of one thread's time between the GPU's ubatches.  One thread per 4096 rows,
 +        // so fewer than 8192 rows (decode) stay on this thread.  The width is the smaller of this ceiling, the hardware
@@ -254840,7 +254867,7 @@ index 847174643..16df3389b 100644
 +            LLAMA_LOG_INFO("%s: ple gather: %zu rows, %d threads, direct=%d\n", __func__, n_rows, n_thr, (int) direct);
          }
 +        if (!direct) {
-+            ggml_backend_tensor_set(emb, emb_scratch.data(), 0, emb_scratch.size()*sizeof(float));
++            ggml_backend_tensor_set(emb, scratch->data(), 0, scratch->size()*sizeof(float));
 +        }
 +    } else {
 +        ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
@@ -254850,7 +254877,7 @@ index 847174643..16df3389b 100644
  }
  
  // Read a conv history out of its own recurrent row and write the new tail back.
-@@ -1785,10 +4635,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
+@@ -1785,10 +4654,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
          return ggml_concat(ctx0, state, ggml_transpose(ctx0, x), 0);
      }
  
@@ -254866,7 +254893,7 @@ index 847174643..16df3389b 100644
      const int64_t n_seqs    = ubatch.n_seqs;
      const int64_t row_total = conv_states_all->ne[0];
  
-@@ -1811,7 +4666,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
+@@ -1811,7 +4685,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
  
      ggml_tensor * conv_input = ggml_concat(ctx0, state, ggml_transpose(ctx0, x), 0);
  
@@ -254890,7 +254917,7 @@ index 847174643..16df3389b 100644
  
      return conv_input;
  }
-@@ -1821,7 +4691,45 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
+@@ -1821,7 +4710,45 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
      const int64_t n_heads = hparams.ple_n_heads;
  
      // the attention cells see every ubatch regardless of the layer types
@@ -254937,7 +254964,7 @@ index 847174643..16df3389b 100644
  
      ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
      ggml_set_input(ple_inp->rows);
-@@ -1899,31 +4807,34 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
+@@ -1899,31 +4826,34 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
              ggml_reshape_3d(ctx0, normalized, hc_dim, n_seq_tokens, n_seqs),
              hist, hc_dim, il);
  
