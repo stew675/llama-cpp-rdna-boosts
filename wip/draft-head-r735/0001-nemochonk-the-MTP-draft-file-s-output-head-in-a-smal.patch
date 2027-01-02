@@ -1,0 +1,175 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Fri, 1 Jan 2027 16:07:59 +0000
+Subject: [PATCH] nemochonk: the MTP draft file's output head in a smaller type
+ (LLAMA_NC_DRAFT_HEAD)
+
+The separate MTP draft file brings its own Q8_0 output head (262144 rows), and every draft pass reads all of it: about
+675 us of each pass on 2 x R9700, at the memory limit.  LLAMA_NC_DRAFT_HEAD=q4_K (or q3_K, q5_K, q6_K) requantizes it in
+memory while the file is loaded.  The trunk verifies every draft with its own head, so greedy text does not change.
+
+2 x R9700, -sm tensor, UD-Q4_K_XL, n-max 3, r735, 10 prompts x 500 tokens: greedy 120.3 -> 131.0 t/s, default sampling
+115.2 -> 123.4 t/s, 192 MiB less VRAM per GPU.  Default: off.
+
+Loader: convert_on_load(name, type) for 2-D tensors; a context with a converted tensor is not backed by the file mapping.
+---
+ src/llama-model-loader.cpp | 73 ++++++++++++++++++++++++++++++++++++++
+ src/llama-model-loader.h   |  8 +++++
+ src/llama-model.cpp        |  3 +-
+ src/models/nemochonk.cpp   | 15 +++++++-
+ 4 files changed, 97 insertions(+), 2 deletions(-)
+
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index dbb54e1c6f..2664681114 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -2329,6 +2329,58 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
+     }
+ }
+ 
++bool llama_model_loader::convert_on_load(const std::string & name, ggml_type type) {
++    const auto it = weights_map.find(name);
++    if (it == weights_map.end() || files.empty()) {
++        return false;
++    }
++    ggml_tensor * t = it->second.tensor;
++    if (t->type == type || !ggml_is_matrix(t) || t->ne[0] % ggml_blck_size(type) != 0 || ggml_quantize_requires_imatrix(type) ||
++            ggml_get_type_traits(t->type)->to_float == nullptr) {
++        return false;
++    }
++    converted[name] = t->type;
++    t->type  = type;
++    t->nb[0] = ggml_type_size(type);
++    t->nb[1] = ggml_row_size(type, t->ne[0]);
++    t->nb[2] = t->nb[1] * t->ne[1];
++    t->nb[3] = t->nb[2];
++    return true;
++}
++
++bool llama_model_loader::has_converted(const ggml_context * ctx) const {
++    for (const auto & it : converted) {
++        if (ggml_get_tensor(const_cast<ggml_context *>(ctx), it.first.c_str()) != nullptr) {
++            return true;
++        }
++    }
++    return false;
++}
++
++// src: ne[1] rows of src_type; returns the same rows in t's type
++static std::vector<uint8_t> convert_rows(const ggml_tensor * t, ggml_type src_type, const uint8_t * src) {
++    const int64_t n_per_row = t->ne[0];
++    const int64_t n_rows    = t->ne[1];
++    const size_t  src_row   = ggml_row_size(src_type, n_per_row);
++    std::vector<uint8_t> out(ggml_nbytes(t));
++    ggml_quantize_init(t->type);
++    const int64_t n_thread = std::max<int64_t>(1, std::min<int64_t>(16, std::thread::hardware_concurrency()));
++    std::vector<std::thread> workers;
++    for (int64_t ith = 0; ith < n_thread; ++ith) {
++        workers.emplace_back([&, ith] {
++            std::vector<float> row(n_per_row);
++            for (int64_t i = n_rows*ith/n_thread; i < n_rows*(ith + 1)/n_thread; ++i) {
++                ggml_get_type_traits(src_type)->to_float(src + i*src_row, row.data(), n_per_row);
++                ggml_quantize_chunk(t->type, row.data(), out.data() + i*t->nb[1], 0, 1, n_per_row, nullptr);
++            }
++        });
++    }
++    for (auto & w : workers) {
++        w.join();
++    }
++    return out;
++}
++
+ void llama_model_loader::mark_mmap_used(uint32_t idx, size_t offs, size_t size) {
+     if (idx >= mmaps_used.size()) {
+         return;
+@@ -2635,6 +2687,27 @@ bool llama_model_loader::load_all_data(
+ 
+         size_t n_size = ggml_nbytes(cur);
+ 
++        if (const auto conv = converted.find(ggml_get_name(cur)); conv != converted.end()) {
++            const size_t src_size = ggml_row_size(conv->second, cur->ne[0]) * cur->ne[1];
++            std::vector<uint8_t> read_buf;
++            const uint8_t * src;
++            if (use_mmap) {
++                src = (const uint8_t *) mappings.at(weight->idx)->addr() + weight->offs;
++            } else {
++                const auto & file = files.at(weight->idx);
++                read_buf.resize(src_size);
++                file->seek(weight->offs, SEEK_SET);
++                file->read_raw(read_buf.data(), src_size);
++                src = read_buf.data();
++            }
++            const std::vector<uint8_t> data = convert_rows(cur, conv->second, src);
++            ggml_backend_tensor_set(cur, data.data(), 0, n_size);
++            LLAMA_LOG_INFO("%s: %s converted from %s to %s (%.0f -> %.0f MiB)\n", __func__, ggml_get_name(cur),
++                    ggml_type_name(conv->second), ggml_type_name(cur->type), src_size/1048576.0, n_size/1048576.0);
++            size_done += n_size;
++            continue;
++        }
++
+         // wip/apu-expert-gtt P2: a resident expert table the GTT store holds is filled STRAIGHT from the GGUF
+         // into its slot -- the buffered `pread` arm (15.7 GB/s measured, and it needs no alignment round-out,
+         // unlike `O_DIRECT` whose 4096-byte requirement a 32-byte-aligned GGUF offset cannot meet).  Two
+diff --git a/src/llama-model-loader.h b/src/llama-model-loader.h
+index 210e0c1597..d71aacd386 100644
+--- a/src/llama-model-loader.h
++++ b/src/llama-model-loader.h
+@@ -409,6 +409,14 @@ struct llama_model_loader {
+ 
+     size_t size_done = 0;
+     size_t size_data = 0;
++
++    // tensors stored on the device in another type than in the file: name -> file type (convert_on_load)
++    std::map<std::string, ggml_type> converted;
++
++    // Requantize a 2-D tensor to `type` while it is loaded.  Call before create_tensor; false: not possible, unchanged.
++    bool convert_on_load(const std::string & name, ggml_type type);
++    // a context with such a tensor cannot be backed by the file mapping
++    bool has_converted(const ggml_context * ctx) const;
+     // exact byte ranges of each mapped file that are backed directly by a host-pointer (mmap) buffer.
+     // A tensor duplicated host-side and device-side (a tied embedding) shares its range, so the device
+     // copy must not unmap pages the host copy still points into.
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 7b5d7b4bfd..85cf0b379c 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -2676,7 +2676,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+                 throw std::runtime_error(format("host expert master: no mapped range covers the %s expert tensors",
+                                                 ggml_backend_buft_name(buft)));
+             }
+-        } else if ((ml.use_mmap || is_lazy_mapped) && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
++        } else if ((ml.use_mmap || is_lazy_mapped) && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft &&
++                !ml.has_converted(ctx)) {
+             GGML_ASSERT(!ml.no_alloc);
+             const size_t max_size = ggml_get_max_tensor_size(ctx);
+ 
+diff --git a/src/models/nemochonk.cpp b/src/models/nemochonk.cpp
+index 4e192cf358..a499259fb7 100644
+--- a/src/models/nemochonk.cpp
++++ b/src/models/nemochonk.cpp
+@@ -117,8 +117,21 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {
+     const int64_t n_stream = hparams.dsv4_hc_mult;
+ 
+     tok_embd     = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,   "weight"), {n_embd, n_vocab}, 0);
+-    output       = create_tensor(tn(LLM_TENSOR_OUTPUT,       "weight"), {n_embd, n_vocab}, 0);
+     const auto nf = nextn_flags(ml);
++    // LLAMA_NC_DRAFT_HEAD=q3_K | q4_K | q5_K | q6_K: a separate MTP draft file keeps its output head in this type.  Drafts are
++    // verified by the trunk, and the head (262144 rows) is most of a draft pass.
++    if (const char * e = getenv("LLAMA_NC_DRAFT_HEAD"); e != nullptr && nf.trunk) {
++        bool ok = false;
++        for (const ggml_type type : { GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K }) {
++            if (strcmp(ggml_type_name(type), e) == 0) {
++                ok = ml.convert_on_load(tn(LLM_TENSOR_OUTPUT, "weight").str(), type);
++            }
++        }
++        if (!ok) {
++            LLAMA_LOG_WARN("%s: LLAMA_NC_DRAFT_HEAD=%s ignored (q3_K, q4_K, q5_K or q6_K)\n", __func__, e);
++        }
++    }
++    output       = create_tensor(tn(LLM_TENSOR_OUTPUT,       "weight"), {n_embd, n_vocab}, 0);
+     if (nf.trunk && !ml.load_mtp) {
+         throw std::runtime_error("load the NemoChonk MTP head as a draft model");
+     }
+-- 
+2.53.0
+
