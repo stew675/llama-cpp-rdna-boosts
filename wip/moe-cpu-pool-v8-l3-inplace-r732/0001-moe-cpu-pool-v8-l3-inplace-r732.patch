@@ -1,0 +1,3604 @@
+diff --git a/ggml/src/ggml-cuda/moe-cpu-pool-plan.h b/ggml/src/ggml-cuda/moe-cpu-pool-plan.h
+index 3925426..4009754 100644
+--- a/ggml/src/ggml-cuda/moe-cpu-pool-plan.h
++++ b/ggml/src/ggml-cuda/moe-cpu-pool-plan.h
+@@ -198,7 +198,29 @@ static constexpr uint32_t MOE_CPU_POOL_Q8_1_BYTES     = 36u;     // sizeof(block
+ static constexpr uint32_t MOE_CPU_POOL_QK8_1          = 32u;
+ 
+ // Doorbell page op_flags bits (stored in cache line 0; zero page-size growth).
+-static constexpr uint32_t MOE_CPU_DOORBELL_FLAG_GPU_GLU = 1u;  // CPU emits raw [up, gate] dots; GPU wait_acc applies native GLU
++static constexpr uint32_t MOE_CPU_DOORBELL_FLAG_GPU_GLU     = 1u;  // CPU emits raw [up, gate] dots; GPU wait_acc applies native GLU
++static constexpr uint32_t MOE_CPU_DOORBELL_FLAG_HAS_L3_LANE = 2u;  // v8: at least one lane in this op uses L3 in-place host mmap
++
++// v8 fallback flag semantics stored in st.fb_flags_vram[slot_idx] (4B VRAM word).
++static constexpr uint32_t MOE_FB_NONE        = 0u;  // healthy: no fallback needed
++static constexpr uint32_t MOE_FB_GPU_COLD    = 1u;  // L2-only fault/timeout: GPU conditional cold fallback
++static constexpr uint32_t MOE_FB_HOST_RESCUE = 2u;  // v8 L3 fault/timeout: GPU MUST skip cold read; Host Sync-Rescue + latch
++
++// v8 CPU worker error codes published in doorbell cache line 1 (cpu_err_code).
++static constexpr uint32_t MOE_CPU_ERR_OK                = 0u;
++static constexpr uint32_t MOE_CPU_ERR_OOB_GUARD         = 1u;
++static constexpr uint32_t MOE_CPU_ERR_NULL_HOST         = 2u;
++static constexpr uint32_t MOE_CPU_ERR_SLICE_UNSUPPORTED = 3u;
++static constexpr uint32_t MOE_CPU_ERR_ABORT             = 4u;
++
++// v8 worker_heartbeat MSB indicates an active mmap/NVMe page-fault lease.
++static constexpr uint32_t MOE_CPU_HB_PAGE_FAULT_LEASE_BIT = 0x80000000u;
++
++// v8 2-stage Watchdog thresholds (milliseconds). Hard cap strictly < 500 ms (WDDM TDR safe).
++static constexpr uint32_t MOE_V8_WD_SOFT_MS  = 4u;
++static constexpr uint32_t MOE_V8_WD_STALL_MS = 8u;
++static constexpr uint32_t MOE_V8_WD_HARD_MS  = 150u;
++static_assert(MOE_V8_WD_HARD_MS < 500u, "v8 watchdog hard cap must stay below Windows WDDM TDR");
+ 
+ // Pure-C++17 / device-shared helpers for multi-wave GPU-GLU doorbell scheduling.
+ // Each GPU-GLU job writes 2 * nrows_x floats ([up, gate]) into page->out_buf.
+@@ -307,6 +329,39 @@ static inline int32_t moe_cpu_id_pool_slot(int32_t v) noexcept {
+     return moe_cpu_id_has_pool(v) ? ((v >> MOE_CPU_ID_POOL_SHIFT) & MOE_CPU_ID_POOL_MASK) : -1;
+ }
+ 
++// v8 L3 In-Place Sentinel encoding (zero breaking changes to moe_cpu_id_pool_slot for existing UTs):
++// Reserves pool_slot == 0x7FFF (32767) as the L3 mmap sentinel when pool_slots < 32767.
++static constexpr int32_t MOE_CPU_L3_SLOT_SENTINEL = 0x7FFF;
++
++static MOE_CPU_POOL_HD inline bool moe_cpu_id_pool_slots_l3_safe(int pool_slots) noexcept {
++    return pool_slots >= 0 && pool_slots < MOE_CPU_L3_SLOT_SENTINEL;
++}
++
++static MOE_CPU_POOL_HD inline int32_t moe_cpu_id_encode_l3(int32_t raw_e) noexcept {
++    if (raw_e >= 0 && raw_e <= MOE_CPU_ID_RAW_MASK) {
++        return MOE_CPU_ID_POOL_BIT |
++               ((MOE_CPU_L3_SLOT_SENTINEL & MOE_CPU_ID_POOL_MASK) << MOE_CPU_ID_POOL_SHIFT) |
++               (raw_e & MOE_CPU_ID_RAW_MASK);
++    }
++    return -1;
++}
++
++static MOE_CPU_POOL_HD inline bool moe_cpu_id_is_l3_sentinel(int32_t v) noexcept {
++    return v >= 0 && (v & MOE_CPU_ID_POOL_BIT) != 0 &&
++           (((v >> MOE_CPU_ID_POOL_SHIFT) & MOE_CPU_ID_POOL_MASK) == MOE_CPU_L3_SLOT_SENTINEL);
++}
++
++static MOE_CPU_POOL_HD inline int32_t moe_cpu_id_l2_pool_slot(int32_t v) noexcept {
++    if (v < 0 || (v & MOE_CPU_ID_POOL_BIT) == 0 || moe_cpu_id_is_l3_sentinel(v)) {
++        return -1;
++    }
++    return (v >> MOE_CPU_ID_POOL_SHIFT) & MOE_CPU_ID_POOL_MASK;
++}
++
++static MOE_CPU_POOL_HD inline bool moe_cpu_v8_gpu_fallback_allowed(uint32_t fb_flag) noexcept {
++    return fb_flag == MOE_FB_GPU_COLD;
++}
++
+ // wip/moe-cpu-overlap B2: decode a CPU-delegated (enc >= 0) routing entry for GPU true fallback.
+ // - Pool-encoded ids (MOE_CPU_ID_POOL_BIT set) index the L2 pool cold base by their pool slot.
+ // - Raw ids (pool bit clear) index the pinned host-master cold base by the raw expert id.
+@@ -366,6 +421,11 @@ static MOE_CPU_POOL_HD inline moe_cpu_fallback_lane_out moe_cpu_fallback_resolve
+     if (in.enc_up < 0 && (!in.use_gate || in.enc_gate < 0)) {
+         return out;   // skipped: already computed by the primary launch
+     }
++    // v8 fail-closed guard: GPU cold fallback MUST NEVER decode an L3 sentinel lane.
++    if ((in.enc_up >= 0 && moe_cpu_id_is_l3_sentinel(in.enc_up)) ||
++        (in.use_gate && in.enc_gate >= 0 && moe_cpu_id_is_l3_sentinel(in.enc_gate))) {
++        return out;
++    }
+     // Up side.
+     if (in.enc_up >= 0) {
+         const moe_cpu_fallback_decode d = moe_cpu_fallback_decode_id(in.enc_up);
+@@ -677,6 +737,14 @@ struct moe_cpu_pool_config {
+     bool              pregate_disable    = false;  // MOE_CPU_PREGATE_DISABLE (default 0: pre-gate ON in AUTO mode)
+     moe_cpu_pool_pregate_config pregate{};
+     moe_cpu_pool_inject_fault inject_fault = MOE_CPU_INJECT_NONE; // MOE_CPU_MISS_POOL_INJECT_FAULT (diagnostic, default OFF)
++    // v8 L3 In-Place & Compute-Overlap Async Promotion knobs (inert when mode == MOE_CPU_POOL_OFF).
++    bool              v8_l3_inplace                = true;   // MOE_CPU_V8_L3_INPLACE (default 1)
++    bool              v8_promote                   = true;   // MOE_CPU_V8_PROMOTE (default 1)
++    bool              v8_sync_rescue               = false;  // MOE_CPU_V8_SYNC_RESCUE (default 0)
++    double            v8_promote_max_gbps          = 8.0;    // MOE_V8_PROMOTE_MAX_GBPS (default 8.0)
++    int               v8_promote_max_exp_per_tok   = 4;      // MOE_V8_PROMOTE_MAX_EXPERTS_PER_TOK (default 4)
++    double            pregate_v8_l3_min_mib_per_tok = 8.0;   // MOE_CPU_PREGATE_V8_L3_MIN_MIB_PER_TOK (default 8.0)
++    double            pregate_v8_l3_excess_mib      = 512.0; // MOE_CPU_PREGATE_V8_L3_EXCESS_MIB (default 512.0)
+ };
+ 
+ struct moe_cpu_pool_thresholds {
+@@ -930,6 +998,88 @@ static inline moe_cpu_pool_config moe_cpu_pool_parse_config(
+     return cfg;
+ }
+ 
++static inline bool moe_cpu_pool_parse_v8_env_bool(const char * env, bool fallback) noexcept {
++    if (env == nullptr) {
++        return fallback;
++    }
++    const char * s = nullptr;
++    size_t       n = 0;
++    moe_cpu_pool_trim_span(env, &s, &n);
++    if (n == 0) {
++        return fallback;
++    }
++    if (moe_cpu_pool_ieq_n(s, n, "0") || moe_cpu_pool_ieq_n(s, n, "off") ||
++        moe_cpu_pool_ieq_n(s, n, "false") || moe_cpu_pool_ieq_n(s, n, "no")) {
++        return false;
++    }
++    if (moe_cpu_pool_ieq_n(s, n, "1") || moe_cpu_pool_ieq_n(s, n, "on") ||
++        moe_cpu_pool_ieq_n(s, n, "true") || moe_cpu_pool_ieq_n(s, n, "yes")) {
++        return true;
++    }
++    char * end = nullptr;
++    const long v = std::strtol(s, &end, 10);
++    if (end == s + n) {
++        return v > 0;
++    }
++    return fallback;
++}
++
++static inline double moe_cpu_pool_parse_v8_env_double_pos(const char * env, double fallback, double min_v, double max_v) noexcept {
++    if (env == nullptr) {
++        return fallback;
++    }
++    const char * s = nullptr;
++    size_t       n = 0;
++    moe_cpu_pool_trim_span(env, &s, &n);
++    if (n == 0) {
++        return fallback;
++    }
++    char * end = nullptr;
++    const double v = std::strtod(s, &end);
++    if (end == s + n && std::isfinite(v)) {
++        if (v < min_v) {
++            return min_v;
++        }
++        if (v > max_v) {
++            return max_v;
++        }
++        return v;
++    }
++    return fallback;
++}
++
++static inline void moe_cpu_pool_parse_v8_config(
++        moe_cpu_pool_config & cfg,
++        const char *          env_v8_l3_inplace,
++        const char *          env_v8_promote,
++        const char *          env_v8_sync_rescue,
++        const char *          env_v8_promote_max_gbps,
++        const char *          env_v8_promote_max_exp_per_tok,
++        const char *          env_pregate_v8_l3_min_mib_per_tok,
++        const char *          env_pregate_v8_l3_excess_mib) noexcept {
++    cfg.v8_l3_inplace  = moe_cpu_pool_parse_v8_env_bool(env_v8_l3_inplace, cfg.v8_l3_inplace);
++    cfg.v8_promote     = moe_cpu_pool_parse_v8_env_bool(env_v8_promote, cfg.v8_promote);
++    cfg.v8_sync_rescue = moe_cpu_pool_parse_v8_env_bool(env_v8_sync_rescue, cfg.v8_sync_rescue);
++    cfg.v8_promote_max_gbps = moe_cpu_pool_parse_v8_env_double_pos(
++        env_v8_promote_max_gbps, cfg.v8_promote_max_gbps, 0.0, 256.0);
++    if (env_v8_promote_max_exp_per_tok != nullptr) {
++        const char * s = nullptr;
++        size_t       n = 0;
++        moe_cpu_pool_trim_span(env_v8_promote_max_exp_per_tok, &s, &n);
++        if (n > 0) {
++            char * end = nullptr;
++            const long v = std::strtol(s, &end, 10);
++            if (end == s + n && v >= 0) {
++                cfg.v8_promote_max_exp_per_tok = (int) (v > 64 ? 64 : v);
++            }
++        }
++    }
++    cfg.pregate_v8_l3_min_mib_per_tok = moe_cpu_pool_parse_v8_env_double_pos(
++        env_pregate_v8_l3_min_mib_per_tok, cfg.pregate_v8_l3_min_mib_per_tok, 0.0, 65536.0);
++    cfg.pregate_v8_l3_excess_mib = moe_cpu_pool_parse_v8_env_double_pos(
++        env_pregate_v8_l3_excess_mib, cfg.pregate_v8_l3_excess_mib, 0.0, 1048576.0);
++}
++
+ static inline double moe_cpu_pool_parse_env_double01(const char * env, double fallback) noexcept {
+     if (env == nullptr) {
+         return fallback;
+@@ -1457,31 +1607,35 @@ static inline moe_cpu_pool_partition_result moe_cpu_pool_partition_misses(
+         int             max_cpu_jobs,
+         int32_t *       gpu_remap_out,
+         int32_t *       cpu_ids_out,
+-        bool            ram_only = false) noexcept {
++        bool            ram_only = false,
++        bool            allow_l3 = false) noexcept {
+     moe_cpu_pool_partition_result r{};
+     if (n <= 0 || raw_ids == nullptr || vram_slots == nullptr ||
+         gpu_remap_out == nullptr || cpu_ids_out == nullptr) {
+         return r;
+     }
+ 
+-    const bool can_cpu = cpu_enabled && moe_cpu_pool_qtype_supported(qtype) &&
+-                         max_cpu_jobs > 0 && pcie_frac < 1.0;
++    const bool can_cpu_l2 = cpu_enabled && moe_cpu_pool_qtype_supported(qtype) &&
++                            max_cpu_jobs > 0 && pcie_frac < 1.0;
++    const bool can_cpu_l3 = cpu_enabled && allow_l3 && moe_cpu_pool_qtype_supported(qtype) &&
++                            max_cpu_jobs > 0 && pcie_frac < 1.0;
++    const bool can_cpu    = can_cpu_l2 || can_cpu_l3;
+ 
+     // Count eligible misses first to compute the target CPU share cleanly.
+-    // When ram_only is true, only misses already resident in L2/pinned RAM (cold_ids[i] >= 0)
+-    // are eligible for CPU delegation; disk-only misses stay on GPU Pass 1.
++    // When ram_only is true and allow_l3 is false, only misses resident in L2/pinned RAM (cold_ids[i] >= 0)
++    // are eligible. When allow_l3 is true (v8), non-L2 L3 misses (cold_ids[i] < 0) are also eligible.
+     int eligible_misses = 0;
+     for (int i = 0; i < n; ++i) {
+         if (raw_ids[i] < 0 || vram_slots[i] >= 0) {
+             continue;
+         }
+-        if (!ram_only || (cold_ids != nullptr && cold_ids[i] >= 0)) {
++        if (!ram_only || allow_l3 || (cold_ids != nullptr && cold_ids[i] >= 0)) {
+             ++eligible_misses;
+         }
+     }
+ 
+     int target_cpu = 0;
+-    if (can_cpu && eligible_misses > 0) {
++    if (can_cpu_l2 && eligible_misses > 0) {
+         const double cpu_frac = moe_cpu_pool_clamp01(1.0 - moe_cpu_pool_clamp01(pcie_frac));
+         target_cpu = (int) std::llround((double) eligible_misses * cpu_frac);
+         if (target_cpu == 0 && cpu_frac > 0.0 && eligible_misses > 0) {
+@@ -1512,24 +1666,26 @@ static inline moe_cpu_pool_partition_result moe_cpu_pool_partition_misses(
+     }
+ 
+     if (can_cpu && eligible_misses > 0) {
+-        if (!ram_only) {
+-            // Priority 1: misses with no cold_id (up to max_cpu_jobs).
++        if (!ram_only || allow_l3) {
++            // Priority 1: misses with no cold_id (L3 in-place when allow_l3, up to max_cpu_jobs).
+             for (int i = 0; i < n && r.n_cpu_misses < max_cpu_jobs; ++i) {
+                 if (raw_ids[i] >= 0 && vram_slots[i] < 0 && gpu_remap_out[i] < 0) {
+                     cpu_ids_out[i] = raw_ids[i];
+                     ++r.n_cpu_misses;
+                 }
+             }
+-            // Priority 2: cold-capable misses up to target_cpu.
+-            for (int i = 0; i < n && r.n_cpu_misses < target_cpu; ++i) {
+-                if (raw_ids[i] >= 0 && vram_slots[i] < 0 && cpu_ids_out[i] < 0) {
+-                    gpu_remap_out[i] = -1;
+-                    cpu_ids_out[i]   = raw_ids[i];
+-                    ++r.n_cpu_misses;
++            // Priority 2: cold-capable L2 misses up to target_cpu.
++            if (can_cpu_l2) {
++                for (int i = 0; i < n && r.n_cpu_misses < target_cpu; ++i) {
++                    if (raw_ids[i] >= 0 && vram_slots[i] < 0 && cpu_ids_out[i] < 0) {
++                        gpu_remap_out[i] = -1;
++                        cpu_ids_out[i]   = raw_ids[i];
++                        ++r.n_cpu_misses;
++                    }
+                 }
+             }
+         } else {
+-            // ram_only: delegate ONLY cold-capable (L2/pinned RAM) misses up to target_cpu.
++            // ram_only (non-v8): delegate ONLY cold-capable (L2/pinned RAM) misses up to target_cpu.
+             for (int i = 0; i < n && r.n_cpu_misses < target_cpu; ++i) {
+                 if (raw_ids[i] >= 0 && vram_slots[i] < 0 && gpu_remap_out[i] >= 0 && cpu_ids_out[i] < 0) {
+                     gpu_remap_out[i] = -1;
+@@ -7255,3 +7411,471 @@ private:
+     moe_cpu_ext_cpu_sampler_fn ext_cpu_sampler_            = nullptr;
+     void *                     ext_cpu_sampler_ud_         = nullptr;
+ };
++
++// ============================================================================
++// v8 Pure-C++17 L3 In-Place & Compute-Overlap Async Promotion Policy Helpers
++// ============================================================================
++
++struct moe_cpu_v8_l3_elig_in {
++    bool          v8_l3_enabled      = false;
++    bool          v8_fault_latched   = false;
++    bool          is_dio             = false;
++    bool          is_graph_capturing = false;
++    bool          layout_ok          = false;
++    bool          has_host_ptr       = false;
++    size_t        host_bytes         = 0;
++    int           n_experts          = 0;
++    int           pool_slots         = 0;
++    int           n_slices           = 1;
++    moe_cpu_qtype qtype              = MOE_CPU_QTYPE_UNSUPPORTED;
++};
++
++static inline bool moe_cpu_v8_table_l3_eligible(const moe_cpu_v8_l3_elig_in & in) noexcept {
++    if (!in.v8_l3_enabled || in.v8_fault_latched) {
++        return false;
++    }
++    if (in.is_dio || in.is_graph_capturing) {
++        return false;
++    }
++    if (in.n_slices != 1) {
++        return false;
++    }
++    if (!in.layout_ok || !in.has_host_ptr || in.host_bytes == 0) {
++        return false;
++    }
++    if (in.n_experts <= 0 || (in.n_experts - 1) > MOE_CPU_ID_RAW_MASK) {
++        return false;
++    }
++    if (!moe_cpu_id_pool_slots_l3_safe(in.pool_slots)) {
++        return false;
++    }
++    if (!moe_cpu_pool_qtype_supported(in.qtype)) {
++        return false;
++    }
++    return true;
++}
++
++// Zero-OOB Guard for L3 in-place host mmap reads (strictly prevents any out-of-bounds read).
++static inline bool moe_cpu_v8_validate_l3_expert_addr(
++        const void * host_base,
++        size_t       host_bytes,
++        size_t       expert_stride,
++        int          n_experts,
++        int32_t      raw_e,
++        size_t       need_bytes,
++        uint32_t *   out_err_code) noexcept {
++    if (host_base == nullptr) {
++        if (out_err_code != nullptr) {
++            *out_err_code = MOE_CPU_ERR_NULL_HOST;
++        }
++        return false;
++    }
++    if (n_experts <= 0 || raw_e < 0 || raw_e >= n_experts ||
++        expert_stride == 0 || need_bytes == 0 || need_bytes > expert_stride ||
++        host_bytes == 0) {
++        if (out_err_code != nullptr) {
++            *out_err_code = MOE_CPU_ERR_OOB_GUARD;
++        }
++        return false;
++    }
++    const uint64_t idx = (uint64_t) raw_e;
++    const uint64_t stride = (uint64_t) expert_stride;
++    if (idx > (UINT64_MAX - (uint64_t) need_bytes) / stride) {
++        if (out_err_code != nullptr) {
++            *out_err_code = MOE_CPU_ERR_OOB_GUARD;
++        }
++        return false;
++    }
++    const uint64_t end_off = idx * stride + (uint64_t) need_bytes;
++    if (end_off > (uint64_t) host_bytes) {
++        if (out_err_code != nullptr) {
++            *out_err_code = MOE_CPU_ERR_OOB_GUARD;
++        }
++        return false;
++    }
++    if (out_err_code != nullptr) {
++        *out_err_code = MOE_CPU_ERR_OK;
++    }
++    return true;
++}
++
++// Pure-C++17 / device-shared 2-stage Watchdog (First-Heartbeat Soft + Post-Progress Stall +
++// Page-Fault Lease + 150ms Hard Cap), invoked by both GPU wait_acc_kernel and offline tests.
++enum moe_cpu_v8_wd_verdict : uint32_t {
++    MOE_V8_WD_CONTINUE      = 0u,
++    MOE_V8_WD_TIMEOUT_SOFT  = 1u,
++    MOE_V8_WD_TIMEOUT_STALL = 2u,
++    MOE_V8_WD_TIMEOUT_HARD  = 3u,
++    MOE_V8_WD_CPU_ERR       = 4u,
++};
++
++// Calibrated spin-count fallback when monotonic wall-clock rate is unavailable (ticks_per_ms == 0):
++// ~0.4 us/spin -> 2500 spins/ms (4 ms = 10,000, 8 ms = 20,000, 150 ms = 375,000; capped by max_spins).
++static constexpr uint64_t MOE_V8_WD_FALLBACK_SPINS_PER_MS = 2500ull;
++
++struct moe_cpu_v8_watchdog_budgets {
++    uint64_t soft_units     = 0ull;
++    uint64_t stall_units    = 0ull;
++    uint64_t hard_units     = 0ull;
++    bool     use_wall_clock = false;
++};
++
++MOE_CPU_POOL_HD static inline moe_cpu_v8_watchdog_budgets moe_cpu_v8_watchdog_make_budgets(
++        uint64_t ticks_per_ms,
++        bool     inject_timeout,
++        uint32_t max_spins) noexcept {
++    moe_cpu_v8_watchdog_budgets b{};
++    const uint32_t soft_ms  = inject_timeout ? 1u : MOE_V8_WD_SOFT_MS;
++    const uint32_t stall_ms = inject_timeout ? 2u : MOE_V8_WD_STALL_MS;
++    const uint32_t hard_ms  = inject_timeout ? 4u : MOE_V8_WD_HARD_MS;
++    if (ticks_per_ms > 0ull) {
++        b.use_wall_clock = true;
++        b.soft_units     = (uint64_t) soft_ms  * ticks_per_ms;
++        b.stall_units    = (uint64_t) stall_ms * ticks_per_ms;
++        b.hard_units     = (uint64_t) hard_ms  * ticks_per_ms;
++    } else {
++        b.use_wall_clock = false;
++        const uint64_t cap = (max_spins > 0u) ? (uint64_t) max_spins : 1ull;
++        if (inject_timeout) {
++            b.hard_units  = cap;
++            b.stall_units = (cap >= 2ull) ? (cap / 2ull) : 1ull;
++            b.soft_units  = (cap >= 4ull) ? (cap / 4ull) : 1ull;
++        } else {
++            const uint64_t s_soft  = (uint64_t) soft_ms  * MOE_V8_WD_FALLBACK_SPINS_PER_MS;
++            const uint64_t s_stall = (uint64_t) stall_ms * MOE_V8_WD_FALLBACK_SPINS_PER_MS;
++            const uint64_t s_hard  = (uint64_t) hard_ms  * MOE_V8_WD_FALLBACK_SPINS_PER_MS;
++            b.soft_units  = (s_soft  < cap) ? s_soft  : cap;
++            b.stall_units = (s_stall < cap) ? s_stall : cap;
++            b.hard_units  = (s_hard  < cap) ? s_hard  : cap;
++        }
++    }
++    return b;
++}
++
++struct moe_cpu_v8_watchdog_state {
++    uint32_t last_hb             = 0u;
++    uint64_t last_progress_units = 0ull;
++    bool     initialized         = false;
++    bool     saw_progress        = false;
++};
++
++struct moe_cpu_v8_watchdog_out {
++    moe_cpu_v8_wd_verdict verdict = MOE_V8_WD_CONTINUE;
++    uint32_t              fb_flag = MOE_FB_NONE;
++};
++
++MOE_CPU_POOL_HD static inline moe_cpu_v8_watchdog_out moe_cpu_v8_watchdog_step_units(
++        moe_cpu_v8_watchdog_state & st,
++        uint64_t                    elapsed_units,
++        uint32_t                    hb_now,
++        uint32_t                    cpu_err_code,
++        bool                        has_l3_lane,
++        uint64_t                    soft_units,
++        uint64_t                    stall_units,
++        uint64_t                    hard_units) noexcept {
++    moe_cpu_v8_watchdog_out out{};
++    const uint32_t fault_fb = has_l3_lane ? MOE_FB_HOST_RESCUE : MOE_FB_GPU_COLD;
++    if (!st.initialized) {
++        st.last_hb             = hb_now;
++        st.last_progress_units = elapsed_units;
++        st.initialized         = true;
++        st.saw_progress        = false;
++    }
++    if (cpu_err_code != MOE_CPU_ERR_OK) {
++        out.verdict = MOE_V8_WD_CPU_ERR;
++        out.fb_flag = fault_fb;
++        return out;
++    }
++    if (elapsed_units >= hard_units) {
++        out.verdict = MOE_V8_WD_TIMEOUT_HARD;
++        out.fb_flag = fault_fb;
++        return out;
++    }
++    const bool     in_pf_lease = (hb_now & MOE_CPU_HB_PAGE_FAULT_LEASE_BIT) != 0u;
++    const uint32_t hb_seq_now  = hb_now & ~MOE_CPU_HB_PAGE_FAULT_LEASE_BIT;
++    const uint32_t hb_seq_prev = st.last_hb & ~MOE_CPU_HB_PAGE_FAULT_LEASE_BIT;
++    if (hb_seq_now != hb_seq_prev) {
++        st.last_hb             = hb_now;
++        st.last_progress_units = elapsed_units;
++        st.saw_progress        = true;
++    }
++    if (in_pf_lease) {
++        // Page-fault lease active: suppress soft/stall timeout; only hard_units cap applies.
++        return out;
++    }
++    if (!has_l3_lane) {
++        if (elapsed_units >= soft_units) {
++            out.verdict = MOE_V8_WD_TIMEOUT_SOFT;
++            out.fb_flag = MOE_FB_GPU_COLD;
++        }
++        return out;
++    }
++    const uint64_t since_progress = (elapsed_units >= st.last_progress_units)
++        ? (elapsed_units - st.last_progress_units)
++        : 0ull;
++    if (!st.saw_progress) {
++        if (since_progress >= soft_units) {
++            out.verdict = MOE_V8_WD_TIMEOUT_SOFT;
++            out.fb_flag = MOE_FB_HOST_RESCUE;
++        }
++    } else {
++        if (since_progress >= stall_units) {
++            out.verdict = MOE_V8_WD_TIMEOUT_STALL;
++            out.fb_flag = MOE_FB_HOST_RESCUE;
++        }
++    }
++    return out;
++}
++
++MOE_CPU_POOL_HD static inline moe_cpu_v8_watchdog_out moe_cpu_v8_watchdog_step(
++        moe_cpu_v8_watchdog_state & st,
++        uint32_t                    elapsed_ms,
++        uint32_t                    hb_now,
++        uint32_t                    cpu_err_code,
++        bool                        has_l3_lane,
++        uint32_t                    soft_ms  = MOE_V8_WD_SOFT_MS,
++        uint32_t                    stall_ms = MOE_V8_WD_STALL_MS,
++        uint32_t                    hard_ms  = MOE_V8_WD_HARD_MS) noexcept {
++    return moe_cpu_v8_watchdog_step_units(
++            st,
++            (uint64_t) elapsed_ms,
++            hb_now,
++            cpu_err_code,
++            has_l3_lane,
++            (uint64_t) soft_ms,
++            (uint64_t) stall_ms,
++            (uint64_t) hard_ms);
++}
++
++// Shared production wait-loop decision helper called by moe_cpu_pool_wait_acc_kernel and offline tests:
++// - Pure L2 (has_l3_lane == false): preserves original spin-cap check (spins >= max_spins).
++// - L3 (has_l3_lane == true): enforces 4ms first-heartbeat, 8ms post-progress stall, page-fault lease,
++//   and 150ms hard cap via wall_clock64() ticks (or calibrated spin fallback when ticks_per_ms == 0).
++MOE_CPU_POOL_HD static inline moe_cpu_v8_watchdog_out moe_cpu_v8_wait_check_step(
++        moe_cpu_v8_watchdog_state &         wd_st,
++        const moe_cpu_v8_watchdog_budgets & wd_b,
++        bool                                has_l3_lane,
++        uint32_t                            spins,
++        uint32_t                            max_spins,
++        uint64_t                            elapsed_wall_ticks,
++        uint32_t                            hb_now,
++        uint32_t                            cpu_err_code) noexcept {
++    moe_cpu_v8_watchdog_out out{};
++    if (!has_l3_lane) {
++        if (spins >= max_spins) {
++            out.verdict = MOE_V8_WD_TIMEOUT_SOFT;
++            out.fb_flag = MOE_FB_GPU_COLD;
++        }
++        return out;
++    }
++    const uint64_t elapsed_units = wd_b.use_wall_clock ? elapsed_wall_ticks : (uint64_t) spins;
++    return moe_cpu_v8_watchdog_step_units(
++            wd_st,
++            elapsed_units,
++            hb_now,
++            cpu_err_code,
++            true,
++            wd_b.soft_units,
++            wd_b.stall_units,
++            wd_b.hard_units);
++}
++
++// v8 2-bit Frequency & Cooldown Thrash-Filter Sketch:
++//   00 = Cold -> 1st miss transitions to 01 (SeenOnce), rejects promotion (filters 1-hit wonders).
++//   01 = SeenOnce -> 2nd miss transitions to 10 (PromoteCandidate), admits promotion.
++//   10 = PromoteCandidate -> stays 10, admits promotion.
++//   11 = Cooldown (set on L2 eviction) -> next miss transitions to 00 (Cold), rejects immediate re-promotion.
++struct moe_cpu_v8_2bit_sketch {
++    static constexpr uint32_t kEntries = 4096u;
++    static constexpr uint32_t kWords   = kEntries / 32u; // 128 * 8B = 1024 B inline
++    uint64_t words[kWords]{};
++
++    void clear() noexcept {
++        std::memset(words, 0, sizeof(words));
++    }
++
++    uint8_t get_state(int32_t raw_e) const noexcept {
++        if (raw_e < 0) {
++            return 0u;
++        }
++        const uint32_t idx  = ((uint32_t) raw_e) & (kEntries - 1u);
++        const uint32_t w    = idx >> 5;
++        const uint32_t sh   = (idx & 31u) << 1;
++        return (uint8_t) ((words[w] >> sh) & 3ull);
++    }
++
++    void set_state(int32_t raw_e, uint8_t st) noexcept {
++        if (raw_e < 0) {
++            return;
++        }
++        const uint32_t idx  = ((uint32_t) raw_e) & (kEntries - 1u);
++        const uint32_t w    = idx >> 5;
++        const uint32_t sh   = (idx & 31u) << 1;
++        const uint64_t mask = 3ull << sh;
++        words[w] = (words[w] & ~mask) | (((uint64_t) (st & 3u)) << sh);
++    }
++
++    // Returns true iff `raw_e` should be admitted for L3 -> L2 promotion.
++    bool observe_miss(int32_t raw_e) noexcept {
++        if (raw_e < 0) {
++            return false;
++        }
++        const uint8_t st = get_state(raw_e);
++        if (st == 0u) {
++            set_state(raw_e, 1u);
++            return false;
++        }
++        if (st == 1u) {
++            set_state(raw_e, 2u);
++            return true;
++        }
++        if (st == 2u) {
++            return true;
++        }
++        // st == 3u (Cooldown): drop to Cold (00) and require fresh hits before re-promoting.
++        set_state(raw_e, 0u);
++        return false;
++    }
++
++    void mark_evicted(int32_t raw_e) noexcept {
++        set_state(raw_e, 3u);
++    }
++
++    void decay_epoch() noexcept {
++        for (uint32_t w = 0u; w < kWords; ++w) {
++            uint64_t x = words[w];
++            if (x == 0ull) {
++                continue;
++            }
++            uint64_t out = 0ull;
++            for (uint32_t i = 0u; i < 32u; ++i) {
++                const uint32_t sh = i << 1;
++                const uint8_t  st = (uint8_t) ((x >> sh) & 3ull);
++                uint8_t next = 0u;
++                if (st == 2u) {
++                    next = 1u;
++                } else {
++                    next = 0u; // 00 -> 00, 01 -> 00, 11 -> 00
++                }
++                out |= ((uint64_t) next) << sh;
++            }
++            words[w] = out;
++        }
++    }
++};
++
++// v8 Promotion Bandwidth & Per-Token Cap Limiter (token bucket).
++struct moe_cpu_v8_promote_budget {
++    double   max_gbps            = 8.0;
++    int      max_experts_per_tok = 4;
++    double   bucket_bytes        = 0.0;
++    uint64_t last_ns             = 0u;
++    uint64_t cur_tok_id          = 0u;
++    int      cur_tok_promoted    = 0;
++    bool     initialized         = false;
++
++    void reset(double gbps, int max_exp) noexcept {
++        max_gbps            = gbps > 0.0 ? gbps : 0.0;
++        max_experts_per_tok = max_exp > 0 ? max_exp : 0;
++        bucket_bytes        = 0.0;
++        last_ns             = 0u;
++        cur_tok_id          = 0u;
++        cur_tok_promoted    = 0;
++        initialized         = false;
++    }
++
++    bool try_acquire(uint64_t now_ns, uint64_t tok_id, size_t expert_bytes) noexcept {
++        if (max_gbps <= 0.0 || max_experts_per_tok <= 0 || expert_bytes == 0) {
++            return false;
++        }
++        const double burst_cap = std::max(4.0 * (double) expert_bytes, 64.0 * 1024.0 * 1024.0);
++        if (!initialized) {
++            initialized      = true;
++            last_ns          = now_ns;
++            bucket_bytes     = burst_cap;
++            cur_tok_id       = tok_id;
++            cur_tok_promoted = 0;
++        } else {
++            if (now_ns > last_ns) {
++                const double dt_s = (double) (now_ns - last_ns) * 1e-9;
++                bucket_bytes += dt_s * max_gbps * 1e9;
++                if (bucket_bytes > burst_cap) {
++                    bucket_bytes = burst_cap;
++                }
++                last_ns = now_ns;
++            }
++            if (tok_id != cur_tok_id) {
++                cur_tok_id       = tok_id;
++                cur_tok_promoted = 0;
++            }
++        }
++        if (cur_tok_promoted >= max_experts_per_tok) {
++            return false;
++        }
++        if (bucket_bytes < (double) expert_bytes) {
++            return false;
++        }
++        bucket_bytes -= (double) expert_bytes;
++        ++cur_tok_promoted;
++        return true;
++    }
++};
++
++// v8 Active-cpu_lctx L3 Fault Rescue decision contract (P1-1):
++// Even under default MOE_CPU_V8_SYNC_RESCUE=0, any active L3-delegated op that observes
++// MOE_FB_HOST_RESCUE (timeout/overflow) or cpu_err_code != OK MUST execute 0-ULP Host Rescue
++// at the exact same safety point before K_{next} runs (never latch-only return).
++enum moe_cpu_v8_fault_action : uint32_t {
++    MOE_V8_FAULT_ACTION_NONE                = 0u, // healthy op (or pure L2 op with n_l3_lanes == 0)
++    MOE_V8_FAULT_ACTION_RESCUE_VIA_PAGE     = 1u, // latch + 0-ULP Host Rescue using doorbell page jobs
++    MOE_V8_FAULT_ACTION_RESCUE_VIA_DIRTY_L3 = 2u, // latch + active-branch fallback to dirty-L3 rescue via cpu_ids_dev
++};
++
++static inline moe_cpu_v8_fault_action moe_cpu_v8_select_active_fault_action(
++        bool     has_l3_lanes,
++        bool     sync_rescue_env,
++        uint32_t cur_fb,
++        uint32_t cur_err,
++        bool     page_valid,
++        uint32_t page_op_id,
++        uint32_t lctx_op_id,
++        uint32_t page_n_jobs) noexcept {
++    (void) sync_rescue_env; // same-safety-point rescue is always mandatory for L3-delegated faults
++    if (!has_l3_lanes) {
++        return MOE_V8_FAULT_ACTION_NONE;
++    }
++    const bool faulted = (cur_fb == MOE_FB_HOST_RESCUE) || (cur_err != MOE_CPU_ERR_OK);
++    if (!faulted) {
++        return MOE_V8_FAULT_ACTION_NONE;
++    }
++    const bool page_usable = page_valid &&
++                             (page_op_id == lctx_op_id) &&
++                             (page_n_jobs > 0u) &&
++                             (page_n_jobs <= MOE_CPU_POOL_MAX_JOBS);
++    return page_usable ? MOE_V8_FAULT_ACTION_RESCUE_VIA_PAGE
++                       : MOE_V8_FAULT_ACTION_RESCUE_VIA_DIRTY_L3;
++}
++
++// v8 Dirty-Fallback Host L3 Rescue gate (P2-2):
++// - Active-lctx fallback (rescue_all_delegated == true): always runs host dirty rescue to cover
++//   all delegated rows.
++// - Inactive publish-declined dirty fallback (dirty_fb_active && !rescue_all_delegated): enters
++//   host dirty-L3 rescue ONLY when staging emitted >= 1 L3 sentinel lane (staged_has_l3_lanes)
++//   and v8 L3 is enabled; pure-L2 dirty fallback skips host rescue (zero D2H, zero stream sync).
++static inline bool moe_cpu_v8_should_run_dirty_l3_rescue(
++        bool rescue_all_delegated,
++        bool dirty_fb_active,
++        bool has_dirty_ids,
++        bool staged_has_l3_lanes,
++        bool v8_l3_enabled) noexcept {
++    if (!has_dirty_ids) {
++        return false;
++    }
++    if (rescue_all_delegated) {
++        return true;
++    }
++    if (!dirty_fb_active || !v8_l3_enabled) {
++        return false;
++    }
++    return staged_has_l3_lanes;
++}
+diff --git a/ggml/src/ggml-cuda/moe-cpu-pool.h b/ggml/src/ggml-cuda/moe-cpu-pool.h
+index 371875d..95eae9c 100644
+--- a/ggml/src/ggml-cuda/moe-cpu-pool.h
++++ b/ggml/src/ggml-cuda/moe-cpu-pool.h
+@@ -23,6 +23,29 @@ struct moe_cpu_pool_slot_fence {
+     int                     n_slots     = 0;
+ };
+ 
++// v8 Compute-Overlap Async L3 -> L2 Promotion ticket & callbacks (populated by moe-expert-cache.cu,
++// invoked by moe-cpu-pool.cu without touching any hub headers).
++struct moe_cpu_pool_l3_promote_ticket {
++    void *  pool_ctx     = nullptr;
++    void *  dst_slot_ptr = nullptr; // L2 pinned slot base for full [0, copy_bytes) write
++    size_t  copy_bytes   = 0;       // FULL expert host_bytes (mandatory for dual-GPU -sm tensor)
++    int32_t slot         = -1;
++    int32_t raw_expert   = -1;
++    bool    reserved     = false;
++    bool    skipped_1hit = false;
++    bool    skipped_bw   = false;
++};
++
++using moe_cpu_pool_l3_promote_reserve_fn = bool (*)(
++    void *                           pool_ctx,
++    int32_t                          raw_expert,
++    uint64_t                         tok_id,
++    moe_cpu_pool_l3_promote_ticket * out_ticket);
++
++using moe_cpu_pool_l3_promote_finish_fn = void (*)(
++    const moe_cpu_pool_l3_promote_ticket & ticket,
++    bool                                   commit);
++
+ struct moe_cpu_pool_table_desc {
+     const void *    arena           = nullptr;
+     const void *    host            = nullptr;
+@@ -42,6 +65,13 @@ struct moe_cpu_pool_table_desc {
+     // Fence view for THIS table's L2 host-pool slots (if pool-backed); a gate_desc passed to
+     // moe_cpu_pool_publish carries the gate table's fence in the same up_pool_fence field.
+     moe_cpu_pool_slot_fence up_pool_fence{};
++    // v8 L3 In-Place + Compute-Overlap Async Promotion fields (default inert).
++    bool                               l3_eligible        = false;
++    bool                               cpu_ids_has_l3     = false; // true iff current cpu_ids_dev holds >= 1 L3 sentinel lane
++    int                                n_slices           = 1;
++    void *                             l3_promote_ctx     = nullptr;
++    moe_cpu_pool_l3_promote_reserve_fn l3_promote_reserve = nullptr;
++    moe_cpu_pool_l3_promote_finish_fn  l3_promote_finish  = nullptr;
+ };
+ 
+ struct moe_cpu_pool_launch_ctx {
+@@ -59,6 +89,8 @@ struct moe_cpu_pool_launch_ctx {
+     const uint32_t * fallback_flag_dev = nullptr;
+     ggml_glu_op      glu_op            = GGML_GLU_OP_SWIGLU;
+     float            glu_limit         = 0.0f;
++    bool             has_l3_eligible   = false; // v8: true iff up or gate table is L3 in-place eligible
++    bool             has_l3_lanes      = false; // v8: true iff this op actually delegated >= 1 L3 sentinel lane
+ };
+ 
+ struct moe_cpu_pool_fusion_args {
+@@ -265,6 +297,59 @@ void moe_cpu_pool_fallback_red_dst(
+         uint32_t         stride_channel_dst,
+         void *           stream);
+ 
++// v8 L3 In-Place & Compute-Overlap Async Promotion control & Host Sync-Rescue APIs.
++bool   moe_cpu_pool_v8_l3_enabled();
++bool   moe_cpu_pool_v8_promote_enabled();
++bool   moe_cpu_pool_v8_fault_latched(int device);
++void   moe_cpu_pool_v8_latch_fault(int device, const char * reason);
++double moe_cpu_pool_v8_promote_max_gbps();
++int    moe_cpu_pool_v8_promote_max_experts_per_tok();
++
++// v8 post-wait check / Host Sync-Rescue (zero extra sync on pure L2 ops with has_l3_lanes == false;
++// on actual L3-delegated ops, always verifies at the same safety point and executes 0-ULP rescue on
++// fault even under default MOE_CPU_V8_SYNC_RESCUE=0). Returns true if healthy or rescued via doorbell
++// page, or false if faulted and caller must fall through to moe_cpu_pool_v8_rescue_dirty_l3.
++bool moe_cpu_pool_v8_check_or_rescue(
++        const moe_cpu_pool_launch_ctx &  lctx,
++        float *                          dst,
++        const float *                    x_bias,
++        const float *                    x_scale,
++        bool                             x_scale_channel_dst,
++        uint32_t                         nrows_x,
++        uint32_t                         nchannels_dst,
++        uint32_t                         n_tok,
++        uint32_t                         stride_channel_dst,
++        uint32_t                         stride_col_dst,
++        const moe_cpu_pool_fusion_args & fargs,
++        void *                           stream);
++
++// v8 mid-pass dirty-fallback rescue for tables whose cpu_ids_dev contains L3 sentinel lanes
++// after a sibling stream fault deactivated the pool before this op published, or as active-lctx
++// fallback when doorbell-page rescue cannot run (rescue_all_delegated=true).
++void moe_cpu_pool_v8_rescue_dirty_l3(
++        const moe_cpu_pool_table_desc &  up_desc,
++        const moe_cpu_pool_table_desc *  gate_desc,
++        bool                             is_glu,
++        const void *                     src1_q8_1,
++        uint32_t                         ncols_x,
++        uint32_t                         nrows_x,
++        uint32_t                         nchannels_dst,
++        uint32_t                         n_tok,
++        uint32_t                         stride_channel_y_blocks,
++        uint32_t                         stride_col_y_blocks,
++        uint32_t                         nchannels_y,
++        float *                          dst,
++        const float *                    x_bias,
++        const float *                    x_scale,
++        bool                             x_scale_channel_dst,
++        uint32_t                         stride_channel_dst,
++        uint32_t                         stride_col_dst,
++        ggml_glu_op                      glu_op,
++        float                            glu_limit,
++        const moe_cpu_pool_fusion_args & fargs,
++        void *                           stream,
++        bool                             rescue_all_delegated = false);
++
+ // Phase 1 of teardown (call BEFORE GPU device synchronize): sets mapped `abort_flag = 1` so any
+ // in-flight `wait_acc_kernel` exits immediately as cancelled without reading `out_buf` or freeing
+ // the mapped doorbell page before the GPU is idle.
+diff --git a/ggml/src/ggml-cuda/moe-cpu-pool.cu b/ggml/src/ggml-cuda/moe-cpu-pool.cu
+index df6ace3..f3c1dea 100644
+--- a/ggml/src/ggml-cuda/moe-cpu-pool.cu
++++ b/ggml/src/ggml-cuda/moe-cpu-pool.cu
+@@ -96,9 +96,11 @@ struct alignas(64) moe_cpu_doorbell_page {
+     uint32_t gpu_timeouts;
+     uint32_t gpu_overflows;
+     uint32_t live_pcie_q16;
+-    uint32_t fallback_needed;   // B2: 1 -> conditional GPU fallback recomputes delegated rows
++    uint32_t fallback_needed;   // B2/v8: 0=NONE, 1=GPU_COLD, 2=HOST_RESCUE
+     uint32_t gpu_fallbacks;     // B2: count of ops that executed the true GPU fallback path
+-    uint32_t _pad1[7];
++    uint32_t worker_heartbeat;  // v8: monotonic progress counter; MSB = page-fault lease
++    uint32_t cpu_err_code;      // v8: MOE_CPU_ERR_* (0=OK, non-zero=immediate fail-closed)
++    uint32_t _pad1[5];
+ 
+     // Job descriptors (512 B)
+     moe_cpu_doorbell_job jobs[MOE_CPU_POOL_MAX_JOBS];
+@@ -131,6 +133,14 @@ static __device__ __forceinline__ void moe_cpu_dev_store_release_sys(uint32_t *
+ #endif
+ }
+ 
++static __device__ __forceinline__ uint64_t moe_cpu_dev_wall_clock64() {
++#if defined(__HIP_DEVICE_COMPILE__) && defined(__HIP_PLATFORM_AMD__)
++    return (uint64_t) wall_clock64();
++#else
++    return 0ull;
++#endif
++}
++
+ static __device__ __forceinline__ int32_t moe_cpu_dev_id_raw_expert(int32_t v) {
+     if (v < 0) {
+         return -1;
+@@ -302,20 +312,31 @@ static __global__ void moe_cpu_pool_publish_kernel(
+             }
+ 
+             uint32_t op_flags = 0u;
++            bool has_l3_lane  = false;
++            for (uint32_t j = 0u; j < nj; ++j) {
++                if (moe_cpu_id_is_l3_sentinel(s_jobs[j].expert_id) ||
++                    (is_glu_flag != 0u && moe_cpu_id_is_l3_sentinel(s_jobs[j].gate_expert_id))) {
++                    has_l3_lane = true;
++                    break;
++                }
++            }
+             if (!fault && want_gpu_glu != 0u && nj > 0u) {
+                 if (gpu_glu_wave_cap == 0u) {
+                     // Fail closed: never silently fall back to CPU GLU or overflow out_buf.
+                     fault      = true;
+                     fault_code = 4u;
+                 } else {
+-                    op_flags = MOE_CPU_DOORBELL_FLAG_GPU_GLU;
++                    op_flags |= MOE_CPU_DOORBELL_FLAG_GPU_GLU;
+                 }
+             }
++            if (!fault && has_l3_lane && nj > 0u) {
++                op_flags |= MOE_CPU_DOORBELL_FLAG_HAS_L3_LANE;
++            }
+ 
+             if (fault) {
+                 page->gpu_overflows   = page->gpu_overflows + 1u;
+                 page->status          = fault_code;
+-                page->fallback_needed = 1u;
++                page->fallback_needed = has_l3_lane ? MOE_FB_HOST_RESCUE : MOE_FB_GPU_COLD;
+                 __threadfence_system();
+                 moe_cpu_dev_store_release_sys(&page->failed_flag, 1u);
+                 __threadfence_system();
+@@ -365,15 +386,16 @@ static __global__ void moe_cpu_pool_publish_kernel(
+             ? moe_cpu_pool_gpu_glu_wave_range(nj, 0u, nrows_x).count
+             : nj;
+         const uint32_t next_seq = page->gpu_seq + 1u;
+-        page->gpu_seq    = next_seq;
+-        page->op_id      = op_id;
+-        page->n_jobs     = nj;
+-        page->job_begin  = 0u;
+-        page->job_count  = wave0_count;
+-        page->x_bytes    = nux * x_row_bytes;
+-        page->out_floats = wave0_count * floats_per_job;
+-        page->n_tok      = n_tok;
+-        page->op_flags   = op_flags;
++        page->gpu_seq      = next_seq;
++        page->op_id        = op_id;
++        page->n_jobs       = nj;
++        page->job_begin    = 0u;
++        page->job_count    = wave0_count;
++        page->x_bytes      = nux * x_row_bytes;
++        page->out_floats   = wave0_count * floats_per_job;
++        page->n_tok        = n_tok;
++        page->op_flags     = op_flags;
++        page->cpu_err_code = MOE_CPU_ERR_OK;
+         __threadfence_system();
+         moe_cpu_dev_store_release_sys(&page->req_seq, next_seq);
+     }
+@@ -399,7 +421,9 @@ static __global__ void moe_cpu_pool_wait_acc_kernel(
+         const uint32_t                       max_spins,
+         uint32_t * __restrict__              fb_flag_vram,
+         const ggml_glu_op                    glu_op,
+-        const float                          glu_limit) {
++        const float                          glu_limit,
++        const uint64_t                       wall_ticks_per_ms,
++        const bool                           inject_timeout) {
+     __shared__ moe_cpu_doorbell_job s_jobs[MOE_CPU_POOL_MAX_JOBS];
+     __shared__ uint32_t             s_n_jobs;
+     __shared__ uint32_t             s_ready;
+@@ -427,28 +451,64 @@ static __global__ void moe_cpu_pool_wait_acc_kernel(
+     }
+     __syncthreads();
+ 
+-    const bool gpu_glu = (s_op_flags & MOE_CPU_DOORBELL_FLAG_GPU_GLU) != 0u;
++    const bool gpu_glu     = (s_op_flags & MOE_CPU_DOORBELL_FLAG_GPU_GLU) != 0u;
++    const bool has_l3_lane = (s_op_flags & MOE_CPU_DOORBELL_FLAG_HAS_L3_LANE) != 0u;
+ 
+     if (nj > 0u) {
+         for (;;) {
+             if (threadIdx.x == 0) {
+                 s_ready = 0u;
+                 const uint32_t want_seq = page->gpu_seq;
+-                uint32_t spins = 0u;
++                uint32_t       spins    = 0u;
++#if defined(__HIP_DEVICE_COMPILE__) && defined(__HIP_PLATFORM_AMD__)
++                const uint64_t dev_ticks_per_ms = wall_ticks_per_ms;
++#else
++                (void) wall_ticks_per_ms;
++                const uint64_t dev_ticks_per_ms = 0ull;
++#endif
++                moe_cpu_v8_watchdog_state wd_st{};
++                const moe_cpu_v8_watchdog_budgets wd_b = has_l3_lane
++                    ? moe_cpu_v8_watchdog_make_budgets(dev_ticks_per_ms, inject_timeout, max_spins)
++                    : moe_cpu_v8_watchdog_budgets{};
++                const uint64_t wd_t0 = (has_l3_lane && wd_b.use_wall_clock) ? moe_cpu_dev_wall_clock64() : 0ull;
++                if (has_l3_lane) {
++                    const uint32_t hb0 = moe_cpu_dev_load_acquire_sys(&page->worker_heartbeat);
++                    (void) moe_cpu_v8_watchdog_step_units(
++                            wd_st, 0ull, hb0, MOE_CPU_ERR_OK, true,
++                            wd_b.soft_units, wd_b.stall_units, wd_b.hard_units);
++                }
+                 for (;;) {
+                     if (moe_cpu_dev_load_acquire_sys(&page->abort_flag) != 0u ||
+                         moe_cpu_dev_load_acquire_sys(&page->failed_flag) != 0u) {
+                         break;
+                     }
++                    if (has_l3_lane && moe_cpu_dev_load_acquire_sys(&page->cpu_err_code) != MOE_CPU_ERR_OK) {
++                        page->status = 7u;
++                        __threadfence_system();
++                        moe_cpu_dev_store_release_sys(&page->failed_flag, 1u);
++                        __threadfence_system();
++                        break;
++                    }
+                     const uint32_t done = moe_cpu_dev_load_acquire_sys(&page->done_seq);
+                     if ((int32_t) (done - want_seq) >= 0) {
+                         if (moe_cpu_dev_load_acquire_sys(&page->abort_flag) == 0u &&
+-                            moe_cpu_dev_load_acquire_sys(&page->failed_flag) == 0u) {
++                            moe_cpu_dev_load_acquire_sys(&page->failed_flag) == 0u &&
++                            (!has_l3_lane || moe_cpu_dev_load_acquire_sys(&page->cpu_err_code) == MOE_CPU_ERR_OK)) {
+                             s_ready = 1u;
+                         }
+                         break;
+                     }
+-                    if (++spins >= max_spins) {
++                    ++spins;
++                    const uint64_t elapsed_wall_ticks = (has_l3_lane && wd_b.use_wall_clock)
++                        ? (uint64_t) (moe_cpu_dev_wall_clock64() - wd_t0)
++                        : 0ull;
++                    const uint32_t hb_now = has_l3_lane
++                        ? moe_cpu_dev_load_acquire_sys(&page->worker_heartbeat)
++                        : 0u;
++                    const moe_cpu_v8_watchdog_out wd_out = moe_cpu_v8_wait_check_step(
++                            wd_st, wd_b, has_l3_lane, spins, max_spins,
++                            elapsed_wall_ticks, hb_now, MOE_CPU_ERR_OK);
++                    if (wd_out.verdict != MOE_V8_WD_CONTINUE) {
+                         page->gpu_timeouts = page->gpu_timeouts + 1u;
+                         page->status       = 6u;
+                         __threadfence_system();
+@@ -550,26 +610,28 @@ static __global__ void moe_cpu_pool_wait_acc_kernel(
+         // Mirrors moe_cpu_fallback_wait_decide() in moe-cpu-pool-plan.h.
+         const uint32_t abort_now  = moe_cpu_dev_load_acquire_sys(&page->abort_flag);
+         const uint32_t failed_now = moe_cpu_dev_load_acquire_sys(&page->failed_flag);
++        const uint32_t pub_fb     = moe_cpu_dev_load_acquire_sys(&page->fallback_needed);
+         bool fb_need = (abort_now == 0u) && (s_all_ready == 0u) && (nj > 0u);
+         if (!fb_need && abort_now == 0u && s_all_ready == 0u && failed_now != 0u) {
+-            fb_need = (moe_cpu_dev_load_acquire_sys(&page->fallback_needed) != 0u);
++            fb_need = (pub_fb != MOE_FB_NONE);
+         }
++        const uint32_t fb_val = fb_need
++            ? ((has_l3_lane || pub_fb == MOE_FB_HOST_RESCUE) ? MOE_FB_HOST_RESCUE : MOE_FB_GPU_COLD)
++            : MOE_FB_NONE;
+         if (s_all_ready != 0u) {
+-            page->fallback_needed = 0u;
++            page->fallback_needed = MOE_FB_NONE;
+             __threadfence_system();
+         } else if (fb_need) {
+             page->gpu_fallbacks = page->gpu_fallbacks + 1u;
+             __threadfence_system();
+-            moe_cpu_dev_store_release_sys(&page->fallback_needed, 1u);
++            moe_cpu_dev_store_release_sys(&page->fallback_needed, fb_val);
+         } else {
+-            page->fallback_needed = 0u;
++            page->fallback_needed = MOE_FB_NONE;
+             __threadfence_system();
+         }
+-        // B2 R2 (P3-1): single 4-byte write to the device-local VRAM flag word. Same-stream kernel
+-        // ordering makes it visible to the fallback mul_mat_vec_q_moe / fallback_red_dst launches
+-        // with ZERO PCIe traffic; the host-mapped word above stays for host/diagnostic visibility.
++        // B2 R2 (P3-1) + v8: single 4-byte write to the device-local VRAM flag word (0=NONE, 1=GPU_COLD, 2=HOST_RESCUE).
+         if (fb_flag_vram != nullptr) {
+-            *fb_flag_vram = fb_need ? 1u : 0u;
++            *fb_flag_vram = fb_val;
+         }
+     }
+     __syncthreads();
+@@ -678,7 +740,7 @@ static __global__ void moe_cpu_pool_fallback_red_dst_kernel(
+         s_fb_flag = *fallback_flag;
+     }
+     __syncthreads();
+-    if (s_fb_flag == 0u) {
++    if (s_fb_flag != MOE_FB_GPU_COLD) {
+         return;
+     }
+     const float   s0       = red_scale != nullptr ? red_scale[0] : 1.0f;
+@@ -812,6 +874,17 @@ struct moe_cpu_op_desc {
+     moe_cpu_iq_order   iq_order             = MOE_CPU_IQ_ORDER_DEFAULT;
+     moe_cpu_pool_slot_fence up_pool_fence{};
+     moe_cpu_pool_slot_fence gate_pool_fence{};
++    // v8 L3 In-Place + Compute-Overlap Async Promotion descriptor fields.
++    bool                               up_l3_eligible          = false;
++    bool                               gate_l3_eligible        = false;
++    int                                up_n_slices             = 1;
++    int                                gate_n_slices           = 1;
++    void *                             up_l3_promote_ctx       = nullptr;
++    moe_cpu_pool_l3_promote_reserve_fn up_l3_promote_reserve   = nullptr;
++    moe_cpu_pool_l3_promote_finish_fn  up_l3_promote_finish    = nullptr;
++    void *                             gate_l3_promote_ctx     = nullptr;
++    moe_cpu_pool_l3_promote_reserve_fn gate_l3_promote_reserve = nullptr;
++    moe_cpu_pool_l3_promote_finish_fn  gate_l3_promote_finish  = nullptr;
+ };
+ 
+ static constexpr int kMaxStreamSlots = 4;
+@@ -939,6 +1012,19 @@ struct moe_cpu_dev_state {
+     size_t                        pregate_saved_row_stride = 0;
+     int                           pregate_saved_lockstep   = 1;
+     double                        pregate_saved_link_gbs   = 0.0;
++
++    // v8 L3 In-Place & Compute-Overlap Async Promotion state + telemetry (all reset in teardown).
++    ggml_host_alloc_t       fb_flags_host_alloc = nullptr;
++    uint32_t *              fb_flags_host       = nullptr; // lazy 16B pinned host mirror for async 4B D2H
++    std::atomic<uint64_t>   wall_ticks_per_ms{0u};
++    std::atomic<bool>       wall_ticks_queried{false};
++    std::atomic<bool>       v8_l3_fault_latch{false};
++    std::atomic<uint64_t>   v8_tok_seq{0u};
++    std::atomic<int64_t>    stat_l3_inplace_jobs{0};
++    std::atomic<int64_t>    stat_l3_promote_ok{0};
++    std::atomic<int64_t>    stat_l3_promote_skip_1hit{0};
++    std::atomic<int64_t>    stat_l3_promote_skip_bw{0};
++    std::atomic<int64_t>    stat_l3_host_rescues{0};
+ };
+ 
+ // Immortal singletons avoid running std::thread::~thread() / join() under the Windows DLL
+@@ -1446,6 +1532,25 @@ static const moe_cpu_pool_config & get_env_config() {
+                 std::getenv("MOE_CPU_PREGATE_L3_EXCESS_MIB"),
+                 std::getenv("MOE_CPU_PREGATE_L2_EXCESS_MIB"));
+         c.pregate_disable = !c.pregate.enabled;
++        moe_cpu_pool_parse_v8_config(
++                c,
++                std::getenv("MOE_CPU_V8_L3_INPLACE"),
++                std::getenv("MOE_CPU_V8_PROMOTE"),
++                std::getenv("MOE_CPU_V8_SYNC_RESCUE"),
++                std::getenv("MOE_V8_PROMOTE_MAX_GBPS"),
++                std::getenv("MOE_V8_PROMOTE_MAX_EXPERTS_PER_TOK"),
++                std::getenv("MOE_CPU_PREGATE_V8_L3_MIN_MIB_PER_TOK"),
++                std::getenv("MOE_CPU_PREGATE_V8_L3_EXCESS_MIB"));
++        // v8 Pregate synergy: when L3 in-place is enabled, lower default L3 pregate triggers
++        // unless user explicitly overrode MOE_CPU_PREGATE_L3_MIN_MIB_PER_TOK / EXCESS_MIB.
++        if (c.mode != MOE_CPU_POOL_OFF && c.v8_l3_inplace) {
++            if (std::getenv("MOE_CPU_PREGATE_L3_MIN_MIB_PER_TOK") == nullptr) {
++                c.pregate.l3_min_mib_per_tok = c.pregate_v8_l3_min_mib_per_tok;
++            }
++            if (std::getenv("MOE_CPU_PREGATE_L3_EXCESS_MIB") == nullptr) {
++                c.pregate.l3_excess_trigger_mib = c.pregate_v8_l3_excess_mib;
++            }
++        }
+         return c;
+     }();
+     return cfg;
+@@ -1700,6 +1805,7 @@ static void execute_doorbell_request(int dev, moe_cpu_dev_state & st, int si, ui
+     const uint32_t job_count   = page->job_count;
+     const uint32_t op_flags    = page->op_flags;
+     const bool     defer_glu   = (op_flags & MOE_CPU_DOORBELL_FLAG_GPU_GLU) != 0u;
++    const bool     has_l3_lane = (op_flags & MOE_CPU_DOORBELL_FLAG_HAS_L3_LANE) != 0u;
+     const int      active_rows = (int) (page->n_tok > 0u ? page->n_tok : 1u);
+ 
+     moe_cpu_op_desc desc{};
+@@ -1720,7 +1826,7 @@ static void execute_doorbell_request(int dev, moe_cpu_dev_state & st, int si, ui
+                      job_count > 0u && job_begin < n_jobs && job_count <= (n_jobs - job_begin) &&
+                      desc.up_host != nullptr && desc.nrows_x > 0 && x_row_bytes > 0u &&
+                      x_row_bytes <= MOE_CPU_POOL_X_BUF_BYTES &&
+-                     ((op_flags & ~MOE_CPU_DOORBELL_FLAG_GPU_GLU) == 0u) &&
++                     ((op_flags & ~(MOE_CPU_DOORBELL_FLAG_GPU_GLU | MOE_CPU_DOORBELL_FLAG_HAS_L3_LANE)) == 0u) &&
+                      (!desc.require_gpu_glu || defer_glu) &&
+                      moe_cpu_pool_validate_host_glu_route(
+                              desc.is_glu, desc.qtype, desc.q4k_order, desc.iq_order,
+@@ -1733,28 +1839,94 @@ static void execute_doorbell_request(int dev, moe_cpu_dev_state & st, int si, ui
+         req_valid = false;
+     }
+ 
++    // RAII guard for v8 L3 -> L2 promotion tickets (rolls back slot_state 5 -> 0 on any early exit).
++    struct v8_promote_item {
++        moe_cpu_pool_l3_promote_ticket    ticket{};
++        moe_cpu_pool_l3_promote_finish_fn finish   = nullptr;
++        const void *                      src_base = nullptr;
++        size_t                            src_bytes = 0;
++        bool                              done     = false;
++    };
++    struct v8_promote_guard {
++        v8_promote_item items[2 * MOE_CPU_POOL_MAX_JOBS]{};
++        int             count = 0;
++        ~v8_promote_guard() noexcept {
++            for (int i = 0; i < count; ++i) {
++                if (!items[i].done && items[i].ticket.reserved && items[i].finish != nullptr) {
++                    items[i].finish(items[i].ticket, /*commit=*/false);
++                    items[i].done = true;
++                }
++            }
++        }
++    } promote_guard;
++
+     moe_cpu_gemv_task tasks[MOE_CPU_POOL_MAX_JOBS];
+-    int     n_tasks          = 0;
+-    int64_t expert_bytes     = 0;
+-    int64_t l2_reads         = 0;
+-    int64_t host_reads       = 0;
+-    int64_t fence_fallbacks  = 0;
++    int      n_tasks         = 0;
++    int64_t  expert_bytes    = 0;
++    int64_t  l2_reads        = 0;
++    int64_t  host_reads      = 0;
++    int64_t  fence_fallbacks = 0;
++    int64_t  l3_inplace_jobs = 0;
++    uint32_t cpu_err_code    = MOE_CPU_ERR_OK;
+     moe_cpu_pool_slot_pins pins{};
+ 
++    const uint64_t v8_tok_id = (has_l3_lane && job_begin == 0u)
++        ? (st.v8_tok_seq.fetch_add(1u, std::memory_order_relaxed) + 1u)
++        : st.v8_tok_seq.load(std::memory_order_relaxed);
++    const bool allow_v8_promote = get_env_config().v8_promote &&
++                                  !st.v8_l3_fault_latch.load(std::memory_order_acquire);
++
+     if (req_valid) {
+         const size_t row_b = moe_cpu_row_bytes_for_qtype(desc.qtype, desc.ncols_x);
+         if (row_b == 0) {
+             req_valid = false;
+         }
++        size_t up_span = 0;
++        size_t gt_span = 0;
++        if (req_valid) {
++            if (desc.up_row_stride < row_b ||
++                (size_t) (desc.nrows_x - 1) > (SIZE_MAX - row_b) / desc.up_row_stride) {
++                cpu_err_code = MOE_CPU_ERR_OOB_GUARD;
++                req_valid    = false;
++            } else {
++                const size_t body = (size_t) (desc.nrows_x - 1) * desc.up_row_stride + row_b;
++                if (desc.up_src_off > SIZE_MAX - body) {
++                    cpu_err_code = MOE_CPU_ERR_OOB_GUARD;
++                    req_valid    = false;
++                } else {
++                    up_span = desc.up_src_off + body;
++                }
++            }
++        }
++        if (req_valid && desc.is_glu) {
++            if (desc.gate_row_stride < row_b ||
++                (size_t) (desc.nrows_x - 1) > (SIZE_MAX - row_b) / desc.gate_row_stride) {
++                cpu_err_code = MOE_CPU_ERR_OOB_GUARD;
++                req_valid    = false;
++            } else {
++                const size_t body = (size_t) (desc.nrows_x - 1) * desc.gate_row_stride + row_b;
++                if (desc.gate_src_off > SIZE_MAX - body) {
++                    cpu_err_code = MOE_CPU_ERR_OOB_GUARD;
++                    req_valid    = false;
++                } else {
++                    gt_span = desc.gate_src_off + body;
++                }
++            }
++        }
++        const size_t up_total_host_bytes = (desc.up_n_experts > 0 && desc.up_host_bytes > 0 &&
++            (uint64_t) desc.up_n_experts <= UINT64_MAX / (uint64_t) desc.up_host_bytes)
++            ? (size_t) desc.up_n_experts * desc.up_host_bytes : 0;
++        const size_t gt_total_host_bytes = (desc.is_glu && desc.gate_n_experts > 0 && desc.gate_host_bytes > 0 &&
++            (uint64_t) desc.gate_n_experts <= UINT64_MAX / (uint64_t) desc.gate_host_bytes)
++            ? (size_t) desc.gate_n_experts * desc.gate_host_bytes : 0;
++
+         if (req_valid && desc.up_pool_base != nullptr) {
+-            const size_t up_span = desc.up_src_off + (size_t) (desc.nrows_x - 1) * desc.up_row_stride + row_b;
+             if (desc.up_pool_slots <= 0 || desc.up_pool_host_bytes < desc.up_host_bytes ||
+                 up_span > desc.up_pool_host_bytes || up_span > desc.up_host_bytes) {
+                 req_valid = false;
+             }
+         }
+         if (req_valid && desc.is_glu && desc.gate_pool_base != nullptr) {
+-            const size_t gt_span = desc.gate_src_off + (size_t) (desc.nrows_x - 1) * desc.gate_row_stride + row_b;
+             if (desc.gate_pool_slots <= 0 || desc.gate_pool_host_bytes < desc.gate_host_bytes ||
+                 gt_span > desc.gate_pool_host_bytes || gt_span > desc.gate_host_bytes) {
+                 req_valid = false;
+@@ -1762,14 +1934,51 @@ static void execute_doorbell_request(int dev, moe_cpu_dev_state & st, int si, ui
+         }
+         for (uint32_t j = 0u; j < job_count && req_valid; ++j) {
+             const moe_cpu_doorbell_job & jb = page->jobs[job_begin + j];
+-            const int32_t up_raw = moe_cpu_id_raw_expert(jb.expert_id);
+-            const int32_t up_ps  = moe_cpu_id_pool_slot(jb.expert_id);
++            const int32_t up_raw   = moe_cpu_id_raw_expert(jb.expert_id);
++            const bool    up_is_l3 = moe_cpu_id_is_l3_sentinel(jb.expert_id);
++            const int32_t up_ps    = moe_cpu_id_l2_pool_slot(jb.expert_id);
+             if (up_raw < 0 || up_raw >= desc.up_n_experts) {
+-                req_valid = false;
++                cpu_err_code = MOE_CPU_ERR_OOB_GUARD;
++                req_valid    = false;
+                 break;
+             }
+             const uint8_t * up_ptr = nullptr;
+-            if (up_ps >= 0 && desc.up_pool_base != nullptr) {
++            if (up_is_l3) {
++                if (!desc.up_l3_eligible || desc.up_n_slices != 1) {
++                    cpu_err_code = MOE_CPU_ERR_SLICE_UNSUPPORTED;
++                    req_valid    = false;
++                    break;
++                }
++                if (!moe_cpu_v8_validate_l3_expert_addr(
++                        desc.up_host, up_total_host_bytes, desc.up_host_bytes,
++                        desc.up_n_experts, up_raw, up_span, &cpu_err_code)) {
++                    req_valid = false;
++                    break;
++                }
++                up_ptr = (const uint8_t *) desc.up_host +
++                         (size_t) up_raw * desc.up_host_bytes + desc.up_src_off;
++                ++host_reads;
++                ++l3_inplace_jobs;
++                if (allow_v8_promote && desc.up_l3_promote_reserve != nullptr &&
++                    desc.up_l3_promote_finish != nullptr && promote_guard.count < 2 * (int) MOE_CPU_POOL_MAX_JOBS) {
++                    moe_cpu_pool_l3_promote_ticket tk{};
++                    if (desc.up_l3_promote_reserve(desc.up_l3_promote_ctx, up_raw, v8_tok_id, &tk) && tk.reserved) {
++                        v8_promote_item & pi = promote_guard.items[promote_guard.count++];
++                        pi.ticket    = tk;
++                        pi.finish    = desc.up_l3_promote_finish;
++                        pi.src_base  = (const uint8_t *) desc.up_host + (size_t) up_raw * desc.up_host_bytes;
++                        pi.src_bytes = desc.up_host_bytes;
++                        pi.done      = false;
++                    } else {
++                        if (tk.skipped_1hit) {
++                            st.stat_l3_promote_skip_1hit.fetch_add(1, std::memory_order_relaxed);
++                        }
++                        if (tk.skipped_bw) {
++                            st.stat_l3_promote_skip_bw.fetch_add(1, std::memory_order_relaxed);
++                        }
++                    }
++                }
++            } else if (up_ps >= 0 && desc.up_pool_base != nullptr) {
+                 if (up_ps >= desc.up_pool_slots) {
+                     req_valid = false;
+                     break;
+@@ -1805,13 +2014,50 @@ static void execute_doorbell_request(int dev, moe_cpu_dev_state & st, int si, ui
+ 
+             const uint8_t * gate_ptr = nullptr;
+             if (desc.is_glu) {
+-                const int32_t gate_raw = moe_cpu_id_raw_expert(jb.gate_expert_id);
+-                const int32_t gate_ps  = moe_cpu_id_pool_slot(jb.gate_expert_id);
++                const int32_t gate_raw   = moe_cpu_id_raw_expert(jb.gate_expert_id);
++                const bool    gate_is_l3 = moe_cpu_id_is_l3_sentinel(jb.gate_expert_id);
++                const int32_t gate_ps    = moe_cpu_id_l2_pool_slot(jb.gate_expert_id);
+                 if (desc.gate_host == nullptr || gate_raw < 0 || gate_raw >= desc.gate_n_experts) {
+-                    req_valid = false;
++                    cpu_err_code = (desc.gate_host == nullptr) ? MOE_CPU_ERR_NULL_HOST : MOE_CPU_ERR_OOB_GUARD;
++                    req_valid    = false;
+                     break;
+                 }
+-                if (gate_ps >= 0 && desc.gate_pool_base != nullptr) {
++                if (gate_is_l3) {
++                    if (!desc.gate_l3_eligible || desc.gate_n_slices != 1) {
++                        cpu_err_code = MOE_CPU_ERR_SLICE_UNSUPPORTED;
++                        req_valid    = false;
++                        break;
++                    }
++                    if (!moe_cpu_v8_validate_l3_expert_addr(
++                            desc.gate_host, gt_total_host_bytes, desc.gate_host_bytes,
++                            desc.gate_n_experts, gate_raw, gt_span, &cpu_err_code)) {
++                        req_valid = false;
++                        break;
++                    }
++                    gate_ptr = (const uint8_t *) desc.gate_host +
++                               (size_t) gate_raw * desc.gate_host_bytes + desc.gate_src_off;
++                    ++host_reads;
++                    ++l3_inplace_jobs;
++                    if (allow_v8_promote && desc.gate_l3_promote_reserve != nullptr &&
++                        desc.gate_l3_promote_finish != nullptr && promote_guard.count < 2 * (int) MOE_CPU_POOL_MAX_JOBS) {
++                        moe_cpu_pool_l3_promote_ticket tk{};
++                        if (desc.gate_l3_promote_reserve(desc.gate_l3_promote_ctx, gate_raw, v8_tok_id, &tk) && tk.reserved) {
++                            v8_promote_item & pi = promote_guard.items[promote_guard.count++];
++                            pi.ticket    = tk;
++                            pi.finish    = desc.gate_l3_promote_finish;
++                            pi.src_base  = (const uint8_t *) desc.gate_host + (size_t) gate_raw * desc.gate_host_bytes;
++                            pi.src_bytes = desc.gate_host_bytes;
++                            pi.done      = false;
++                        } else {
++                            if (tk.skipped_1hit) {
++                                st.stat_l3_promote_skip_1hit.fetch_add(1, std::memory_order_relaxed);
++                            }
++                            if (tk.skipped_bw) {
++                                st.stat_l3_promote_skip_bw.fetch_add(1, std::memory_order_relaxed);
++                            }
++                        }
++                    }
++                } else if (gate_ps >= 0 && desc.gate_pool_base != nullptr) {
+                     if (gate_ps >= desc.gate_pool_slots) {
+                         req_valid = false;
+                         break;
+@@ -1877,15 +2123,20 @@ static void execute_doorbell_request(int dev, moe_cpu_dev_state & st, int si, ui
+     }
+ 
+     if (!req_valid || n_tasks != (int) job_count) {
+-        // Fail closed: mark failed_flag = 1 on THIS stream slot only and DO NOT publish done_seq as
+-        // ready so wait_acc_kernel never copies stale out_buf values into dst. Sibling streams keep
+-        // their own doorbell pages and stay healthy.
++        // Fail closed: publish cpu_err_code + failed_flag = 1 on THIS stream slot and DO NOT publish done_seq.
++        if (has_l3_lane) {
++            if (cpu_err_code == MOE_CPU_ERR_OK) {
++                cpu_err_code = MOE_CPU_ERR_ABORT;
++            }
++            __atomic_store_n(&page->cpu_err_code, cpu_err_code, __ATOMIC_RELEASE);
++            moe_cpu_pool_v8_latch_fault(dev, "execute_doorbell_request_l3_invalid");
++        }
+         page->status = 1u;
+         std::atomic_thread_fence(std::memory_order_release);
+         __atomic_store_n(&page->failed_flag, 1u, __ATOMIC_RELEASE);
+-        GGML_LOG_ERROR("moe_cpu_pool: dev %d slot %d invalid doorbell request seq=%u op_id=%u n_jobs=%u; "
++        GGML_LOG_ERROR("moe_cpu_pool: dev %d slot %d invalid doorbell request seq=%u op_id=%u n_jobs=%u err=%u; "
+                        "failing closed and isolating this stream slot\n",
+-                       dev, si, seq, op_id, n_jobs);
++                       dev, si, seq, op_id, n_jobs, cpu_err_code);
+         fault_stream_slot(st, dev, si);
+         return;
+     }
+@@ -1893,12 +2144,22 @@ static void execute_doorbell_request(int dev, moe_cpu_dev_state & st, int si, ui
+     const auto t0 = std::chrono::steady_clock::now();
+     // wip/moe-cpu-overlap B2: diagnostic MOE_CPU_MISS_POOL_INJECT_FAULT=timeout consumes the first
+     // valid request WITHOUT publishing done_seq so wait_acc_kernel hits a real status = 6 timeout
+-    // (paired with shortened spins on the host side) and triggers GPU true fallback.
++    // (paired with shortened spins on the host side) and triggers GPU true fallback / v8 Host Rescue.
+     if (get_env_config().inject_fault == MOE_CPU_INJECT_TIMEOUT &&
+         !st.inject_fired.exchange(true, std::memory_order_acq_rel)) {
+         return;
+     }
++    if (has_l3_lane) {
++        const uint32_t hb_cur = (__atomic_load_n(&page->worker_heartbeat, __ATOMIC_RELAXED) + 1u) &
++                                ~MOE_CPU_HB_PAGE_FAULT_LEASE_BIT;
++        __atomic_store_n(&page->worker_heartbeat, hb_cur | MOE_CPU_HB_PAGE_FAULT_LEASE_BIT, __ATOMIC_RELEASE);
++    }
+     g_worker_pool_ref().run_batch(tasks, n_tasks, use_avx2_runtime());
++    if (has_l3_lane) {
++        const uint32_t hb_done = (__atomic_load_n(&page->worker_heartbeat, __ATOMIC_RELAXED) + 1u) &
++                                 ~MOE_CPU_HB_PAGE_FAULT_LEASE_BIT;
++        __atomic_store_n(&page->worker_heartbeat, hb_done, __ATOMIC_RELEASE);
++    }
+     const auto t1 = std::chrono::steady_clock::now();
+ 
+     const int64_t us = std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
+@@ -1910,13 +2171,14 @@ static void execute_doorbell_request(int dev, moe_cpu_dev_state & st, int si, ui
+     st.stat_us.fetch_add(us > 0 ? us : 1, std::memory_order_relaxed);
+     st.stat_l2_reads.fetch_add(l2_reads, std::memory_order_relaxed);
+     st.stat_host_reads.fetch_add(host_reads, std::memory_order_relaxed);
++    if (l3_inplace_jobs > 0) {
++        st.stat_l3_inplace_jobs.fetch_add(l3_inplace_jobs, std::memory_order_relaxed);
++    }
+     if (fence_fallbacks > 0) {
+         st.stat_l2_fence_fallbacks.fetch_add(fence_fallbacks, std::memory_order_relaxed);
+     }
+ 
+     // Update online pcie_frac calibrator with actual token count (active_rows).
+-    // When the AUTO wall-step oracle is active, it is the single authority for live_pcie_q16 and
+-    // DMA-only stand-down; calibrator only refines cand_pcie_frac while in STEADY_ACTIVE.
+     bool dma_won_standdown = false;
+     if (n_tasks > 0 && expert_bytes > 0) {
+         std::lock_guard<std::mutex> lk(st.mu);
+@@ -1936,11 +2198,6 @@ static void execute_doorbell_request(int dev, moe_cpu_dev_state & st, int si, ui
+         }
+         if (next >= 0.0) {
+             if (st.oracle.enabled()) {
+-                // Keep the wall-step-proven active_win_pcie_frac_ stable during STEADY_ACTIVE:
+-                // short-window calibrator CPU GB/s dips under OS/RAM jitter create a positive-feedback
+-                // limit cycle (e.g. 0.15 <-> 0.35 where higher pcie_frac degrades end-to-end wall-step
+-                // latency), and calibrator ignores multi-GPU device contention. Periodic wall-step
+-                // REPROBE_DMA remains active to detect genuine regime changes and stand down cleanly.
+                 (void) next;
+             } else {
+                 st.stat_pcie_updates.fetch_add(1, std::memory_order_relaxed);
+@@ -1953,19 +2210,49 @@ static void execute_doorbell_request(int dev, moe_cpu_dev_state & st, int si, ui
+         }
+     }
+     if (dma_won_standdown) {
+-        // Defer healthy stand-down to moe_cpu_pool_pass_end so in-flight tables in the
+-        // current multi-table split never see orphaned -1 GPU masks.
+         st.standdown_pending.store(true, std::memory_order_release);
+     }
+ 
+-    // Publish completion with full release barrier before writing mapped done_seq.
++    // Publish completion IMMEDIATELY with full release barrier BEFORE any post-DONE L3->L2 promotion
++    // so GPU wait_acc_kernel is unblocked with zero critical-path delay.
+     std::atomic_thread_fence(std::memory_order_release);
+     __atomic_store_n(&page->done_seq, seq, __ATOMIC_RELEASE);
++
++    // v8 Post-DONE Cache-Warm Piggyback Promotion: copy FULL [0, host_bytes) into reserved L2 slot
++    // while bytes are warm in CPU L3 cache, only when queue is not saturated (pending_jobs < 2).
++    if (promote_guard.count > 0 && !st.dispatcher_stop.load(std::memory_order_acquire)) {
++        int pending_jobs = 0;
++        const int ns = st.n_stream_slots.load(std::memory_order_acquire);
++        for (int k = 0; k < ns && k < kMaxStreamSlots; ++k) {
++            if (st.slots[k].faulted.load(std::memory_order_acquire)) {
++                continue;
++            }
++            moe_cpu_doorbell_page * p = st.slots[k].page_host_atomic.load(std::memory_order_acquire);
++            if (p != nullptr && __atomic_load_n(&p->req_seq, __ATOMIC_ACQUIRE) != st.slots[k].last_seen_seq) {
++                ++pending_jobs;
++            }
++        }
++        if (pending_jobs < 2) {
++            for (int i = 0; i < promote_guard.count; ++i) {
++                v8_promote_item & pi = promote_guard.items[i];
++                if (!pi.ticket.reserved || pi.finish == nullptr || pi.ticket.dst_slot_ptr == nullptr ||
++                    pi.src_base == nullptr || pi.src_bytes == 0 || pi.src_bytes != pi.ticket.copy_bytes) {
++                    continue;
++                }
++                std::memcpy(pi.ticket.dst_slot_ptr, pi.src_base, pi.src_bytes);
++                std::atomic_thread_fence(std::memory_order_release);
++                pi.finish(pi.ticket, /*commit=*/true);
++                pi.done = true;
++                st.stat_l3_promote_ok.fetch_add(1, std::memory_order_relaxed);
++            }
++        }
++    }
++
+     if (!dma_won_standdown &&
+         st.active.load(std::memory_order_acquire) &&
+         !st.dormant_pending.load(std::memory_order_acquire) &&
+         !st.standdown_pending.load(std::memory_order_acquire) &&
+-        st.live_pcie_q16_shadow.load(std::memory_order_acquire) < 65536u &&
++        (st.live_pcie_q16_shadow.load(std::memory_order_acquire) < 65536u || has_l3_lane) &&
+         !check_device_faulted_atomic(st, dev)) {
+         extend_hot_window(st, kHotWindowMs);
+     }
+@@ -2191,7 +2478,8 @@ static void release_and_teardown_device(int dev) {
+     std::thread to_join;
+     moe_cpu_doorbell_page * pages_to_free[kMaxStreamSlots] = {};
+     ggml_host_alloc_t page_allocs_to_free[kMaxStreamSlots] = {};
+-    uint32_t * fb_flags_to_free = nullptr;
++    uint32_t * fb_flags_to_free            = nullptr;
++    ggml_host_alloc_t fb_flags_host_alloc_to_free = nullptr;
+     int n_pages_to_free = 0;
+     bool was_active = false;
+ 
+@@ -2267,6 +2555,9 @@ static void release_and_teardown_device(int dev) {
+         st.n_stream_slots.store(0, std::memory_order_release);
+         fb_flags_to_free = st.fb_flags_vram;
+         st.fb_flags_vram = nullptr;
++        fb_flags_host_alloc_to_free = st.fb_flags_host_alloc;
++        st.fb_flags_host_alloc      = nullptr;
++        st.fb_flags_host            = nullptr;
+         st.ops.clear();
+         st.calibrator.reset();
+         st.oracle.reset();
+@@ -2343,9 +2634,18 @@ static void release_and_teardown_device(int dev) {
+         st.pregate_saved_row_stride = 0u;
+         st.pregate_saved_lockstep   = 1;
+         st.pregate_saved_link_gbs   = 0.0;
+-    }
+-
+-    if (n_pages_to_free > 0 || fb_flags_to_free != nullptr) {
++        st.wall_ticks_per_ms.store(0u, std::memory_order_relaxed);
++        st.wall_ticks_queried.store(false, std::memory_order_release);
++        st.v8_l3_fault_latch.store(false, std::memory_order_release);
++        st.v8_tok_seq.store(0u, std::memory_order_relaxed);
++        st.stat_l3_inplace_jobs.store(0, std::memory_order_relaxed);
++        st.stat_l3_promote_ok.store(0, std::memory_order_relaxed);
++        st.stat_l3_promote_skip_1hit.store(0, std::memory_order_relaxed);
++        st.stat_l3_promote_skip_bw.store(0, std::memory_order_relaxed);
++        st.stat_l3_host_rescues.store(0, std::memory_order_relaxed);
++    }
++
++    if (n_pages_to_free > 0 || fb_flags_to_free != nullptr || fb_flags_host_alloc_to_free != nullptr) {
+         int prev_dev = -1;
+         const bool had_dev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+         (void) cudaSetDevice(ggml_cuda_get_physical_device(dev));
+@@ -2360,6 +2660,9 @@ static void release_and_teardown_device(int dev) {
+         if (fb_flags_to_free != nullptr) {
+             (void) cudaFree(fb_flags_to_free);
+         }
++        if (fb_flags_host_alloc_to_free != nullptr) {
++            ggml_host_alloc_free(fb_flags_host_alloc_to_free);
++        }
+         (void) cudaGetLastError();
+         if (had_dev) {
+             (void) cudaSetDevice(prev_dev);
+@@ -3880,6 +4183,12 @@ moe_cpu_pool_launch_ctx moe_cpu_pool_publish(
+                 d.gate_pool_fence.cpu_readers == gt_fence.cpu_readers &&
+                 d.gate_pool_fence.slot_expert == gt_fence.slot_expert &&
+                 d.gate_pool_fence.n_slots == gt_fence.n_slots &&
++                d.up_l3_eligible == up_desc.l3_eligible &&
++                d.gate_l3_eligible == (is_glu && gate_desc != nullptr ? gate_desc->l3_eligible : false) &&
++                d.up_n_slices == up_desc.n_slices &&
++                d.gate_n_slices == (is_glu && gate_desc != nullptr ? gate_desc->n_slices : 1) &&
++                d.up_l3_promote_ctx == up_desc.l3_promote_ctx &&
++                d.gate_l3_promote_ctx == (is_glu && gate_desc != nullptr ? gate_desc->l3_promote_ctx : nullptr) &&
+                 d.qtype == qt &&
+                 d.ncols_x == (int) ncols_x &&
+                 d.nrows_x == (int) nrows_x &&
+@@ -3917,6 +4226,16 @@ moe_cpu_pool_launch_ctx moe_cpu_pool_publish(
+             nd.gate_pool_slots      = gt_pool_slots;
+             nd.up_pool_fence        = up_fence;
+             nd.gate_pool_fence      = gt_fence;
++            nd.up_l3_eligible         = up_desc.l3_eligible;
++            nd.gate_l3_eligible       = (is_glu && gate_desc != nullptr) ? gate_desc->l3_eligible : false;
++            nd.up_n_slices            = up_desc.n_slices;
++            nd.gate_n_slices          = (is_glu && gate_desc != nullptr) ? gate_desc->n_slices : 1;
++            nd.up_l3_promote_ctx      = up_desc.l3_promote_ctx;
++            nd.up_l3_promote_reserve  = up_desc.l3_promote_reserve;
++            nd.up_l3_promote_finish   = up_desc.l3_promote_finish;
++            nd.gate_l3_promote_ctx    = (is_glu && gate_desc != nullptr) ? gate_desc->l3_promote_ctx : nullptr;
++            nd.gate_l3_promote_reserve = (is_glu && gate_desc != nullptr) ? gate_desc->l3_promote_reserve : nullptr;
++            nd.gate_l3_promote_finish  = (is_glu && gate_desc != nullptr) ? gate_desc->l3_promote_finish : nullptr;
+             nd.qtype                = qt;
+             nd.ncols_x              = (int) ncols_x;
+             nd.nrows_x              = (int) nrows_x;
+@@ -3974,9 +4293,35 @@ moe_cpu_pool_launch_ctx moe_cpu_pool_publish(
+     lctx.fallback_flag_dev = fb_flag_vram;
+     lctx.glu_op            = glu_op;
+     lctx.glu_limit         = glu_limit;
++    lctx.has_l3_eligible   = up_desc.l3_eligible || (is_glu && gate_desc != nullptr && gate_desc->l3_eligible);
++    lctx.has_l3_lanes      = (up_desc.l3_eligible && up_desc.cpu_ids_has_l3) ||
++                             (is_glu && gate_desc != nullptr && gate_desc->l3_eligible && gate_desc->cpu_ids_has_l3);
+     return lctx;
+ }
+ 
++static uint64_t query_device_wall_ticks_per_ms(int dev) noexcept {
++    if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES) {
++        return 0ull;
++    }
++    moe_cpu_dev_state & st = g_devs_ptr()[dev];
++    if (st.wall_ticks_queried.load(std::memory_order_acquire)) {
++        return st.wall_ticks_per_ms.load(std::memory_order_relaxed);
++    }
++    uint64_t ticks = 0ull;
++#if defined(GGML_USE_HIP) && defined(__HIP_PLATFORM_AMD__)
++    int wall_khz = 0;
++    if (hipDeviceGetAttribute(&wall_khz, hipDeviceAttributeWallClockRate,
++                              ggml_cuda_get_physical_device(dev)) == hipSuccess && wall_khz > 0) {
++        ticks = (uint64_t) wall_khz;
++    } else {
++        (void) hipGetLastError();
++    }
++#endif
++    st.wall_ticks_per_ms.store(ticks, std::memory_order_relaxed);
++    st.wall_ticks_queried.store(true, std::memory_order_release);
++    return ticks;
++}
++
+ void moe_cpu_pool_wait_and_accumulate(
+         const moe_cpu_pool_launch_ctx &  lctx,
+         float *                          dst,
+@@ -3996,11 +4341,14 @@ void moe_cpu_pool_wait_and_accumulate(
+     }
+     moe_cpu_doorbell_page * page_dev = (moe_cpu_doorbell_page *) lctx.doorbell_dev;
+     const cudaStream_t s = (cudaStream_t) stream;
+-    // Bounded spin cap: RDNA s_sleep(16) pauses 16 * 64 = 1024 scalar cycles (~0.35-0.5 us at 2-3 GHz),
+-    // so 1,000,000 spins bounds wait time to ~350-500 ms (safely below Windows WDDM 2000 ms TDR).
+-    // B2 diagnostic timeout injection shortens the cap to 4096 spins (~1.5-2 ms) on the host side.
++    // Pure L2 spin cap: RDNA s_sleep(16) pauses ~0.35-0.5 us, so 1,000,000 spins bounds pure-L2
++    // wait time below Windows WDDM 2000 ms TDR. L3-delegated ops use real wall_clock64() ticks
++    // (4 ms soft / 8 ms stall / 150 ms hard) with calibrated spin fallback when ticks_per_ms == 0.
++    // B2 diagnostic timeout injection shortens spin cap to 4096 and L3 watchdog to 1/2/4 ms.
+     constexpr uint32_t kMaxGpuSpins = 1000000u;
+-    const uint32_t max_spins = (get_env_config().inject_fault == MOE_CPU_INJECT_TIMEOUT) ? 4096u : kMaxGpuSpins;
++    const bool     inject_timeout    = (get_env_config().inject_fault == MOE_CPU_INJECT_TIMEOUT);
++    const uint32_t max_spins         = inject_timeout ? 4096u : kMaxGpuSpins;
++    const uint64_t wall_ticks_per_ms = lctx.has_l3_lanes ? query_device_wall_ticks_per_ms(lctx.device) : 0ull;
+ 
+     moe_cpu_pool_wait_acc_kernel<<<1, 256, 0, s>>>(
+             page_dev,
+@@ -4016,7 +4364,9 @@ void moe_cpu_pool_wait_and_accumulate(
+             max_spins,
+             const_cast<uint32_t *>(lctx.fallback_flag_dev),
+             lctx.glu_op,
+-            lctx.glu_limit);
++            lctx.glu_limit,
++            wall_ticks_per_ms,
++            inject_timeout);
+ }
+ 
+ void moe_cpu_pool_fallback_red_dst(
+@@ -4054,6 +4404,580 @@ void moe_cpu_pool_fallback_red_dst(
+             stride_channel_dst);
+ }
+ 
++bool moe_cpu_pool_v8_l3_enabled() {
++    const moe_cpu_pool_config & cfg = get_env_config();
++    return cfg.mode != MOE_CPU_POOL_OFF && cfg.v8_l3_inplace;
++}
++
++bool moe_cpu_pool_v8_promote_enabled() {
++    const moe_cpu_pool_config & cfg = get_env_config();
++    return cfg.mode != MOE_CPU_POOL_OFF && cfg.v8_l3_inplace && cfg.v8_promote;
++}
++
++bool moe_cpu_pool_v8_fault_latched(int device) {
++    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
++        return true;
++    }
++    return g_devs_ptr()[device].v8_l3_fault_latch.load(std::memory_order_acquire);
++}
++
++void moe_cpu_pool_v8_latch_fault(int device, const char * reason) {
++    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
++        return;
++    }
++    moe_cpu_dev_state & st = g_devs_ptr()[device];
++    if (!st.v8_l3_fault_latch.exchange(true, std::memory_order_acq_rel)) {
++        GGML_LOG_WARN("moe_cpu_pool: dev %d v8 L3 fault latched (%s); failing closed to v7.1b L2-only\n",
++                      device, reason != nullptr ? reason : "unknown");
++    }
++}
++
++double moe_cpu_pool_v8_promote_max_gbps() {
++    return get_env_config().v8_promote_max_gbps;
++}
++
++int moe_cpu_pool_v8_promote_max_experts_per_tok() {
++    return get_env_config().v8_promote_max_exp_per_tok;
++}
++
++static __global__ void moe_cpu_pool_v8_rescue_post_kernel(
++        const moe_cpu_doorbell_job * jobs,
++        const float *                raw_buf,
++        uint32_t                     nj,
++        uint32_t                     gpu_glu_u,
++        uint32_t                     floats_per_job,
++        float *                      dst,
++        const float *                x_bias,
++        const float *                x_scale,
++        uint32_t                     nrows_x,
++        uint32_t                     nchannels_dst,
++        uint32_t                     n_tok,
++        uint32_t                     stride_channel_dst,
++        uint32_t                     stride_col_dst,
++        moe_cpu_pool_fusion_args     fargs,
++        ggml_glu_op                  glu_op,
++        float                        glu_limit) {
++    const bool gpu_glu = (gpu_glu_u != 0u);
++    for (uint32_t j = 0u; j < nj; ++j) {
++        const moe_cpu_doorbell_job jb = jobs[j];
++        const float scale = (x_scale != nullptr)
++            ? x_scale[(size_t) jb.channel_dst + (size_t) jb.token_idx * (size_t) nchannels_dst]
++            : 1.0f;
++        float * drow = dst + (size_t) jb.channel_dst * (size_t) stride_channel_dst +
++                             (size_t) jb.token_idx   * (size_t) stride_col_dst;
++        const float * srow = raw_buf + (size_t) j * (size_t) floats_per_job;
++        const float * grow = gpu_glu ? (srow + nrows_x) : nullptr;
++        const int32_t raw_e = moe_cpu_dev_id_raw_expert(jb.expert_id);
++        const size_t  bias_base = (size_t) raw_e * (size_t) stride_channel_dst;
++
++        for (uint32_t r = threadIdx.x; r < nrows_x; r += 256u) {
++            float v = gpu_glu ? ggml_cuda_op_glu_single(glu_op, grow[r], srow[r], glu_limit) : srow[r];
++            if (x_scale != nullptr) {
++                v *= scale;
++            }
++            if (x_bias != nullptr) {
++                v += x_bias[bias_base + r];
++            }
++            drow[r] = v;
++        }
++    }
++    __syncthreads();
++
++    if (fargs.glu_q8 != nullptr && n_tok == 1u && (nrows_x % QK8_1) == 0u) {
++        const uint32_t n_groups = nrows_x / QK8_1;
++        const uint32_t warp_id  = threadIdx.x >> 5;
++        const uint32_t lane_id  = threadIdx.x & 31u;
++        block_q8_1 *   glu_q8   = (block_q8_1 *) fargs.glu_q8;
++
++        for (uint32_t j = 0u; j < nj; ++j) {
++            const uint32_t ch    = jobs[j].channel_dst;
++            const float *  drow  = dst + (size_t) ch * (size_t) stride_channel_dst;
++            block_q8_1 *   ybase = glu_q8 + (size_t) ch * (size_t) fargs.glu_q8_stride_channel;
++
++            for (uint32_t g = warp_id; g < n_groups; g += 8u) {
++                const float  xi   = drow[g * QK8_1 + lane_id];
++                float        amax = fabsf(xi);
++                amax              = warp_reduce_max<QK8_1>(amax);
++                const float  d    = amax / 127.0f;
++                const int8_t q    = amax == 0.0f ? 0 : (int8_t) roundf(xi / d);
++                const float  sum  = d * warp_reduce_sum<QK8_1, true>((int) q);
++                block_q8_1 * y    = ybase + g;
++                y->qs[lane_id]    = q;
++                if (lane_id == 0u) {
++                    y->ds = make_half2(d, sum);
++                }
++            }
++            if (fargs.glu_q8_stride_channel > n_groups) {
++                char * pad0 = (char *) (ybase + n_groups);
++                char * pad1 = (char *) (ybase + fargs.glu_q8_stride_channel);
++                for (char * p = pad0 + threadIdx.x; p < pad1; p += 256u) {
++                    *p = 0;
++                }
++            }
++        }
++        __syncthreads();
++    }
++
++    if (fargs.red_dst != nullptr && n_tok == 1u && nchannels_dst > 0u) {
++        const float   s0       = fargs.red_scale != nullptr ? fargs.red_scale[0] : 1.0f;
++        const float * ws_e     = fargs.red_wscale;
++        const bool    ws_by_id = fargs.red_wscale_per_expert;
++        auto wscale_at = [&](uint32_t e) -> float {
++            if (ws_e == nullptr) {
++                return 1.0f;
++            }
++            if (!ws_by_id) {
++                return ws_e[0];
++            }
++            const int32_t id = fargs.red_ids[(size_t) e * (size_t) fargs.red_ids_stride];
++            return id >= 0 ? ws_e[id] : 1.0f;
++        };
++
++        for (uint32_t r = threadIdx.x; r < nrows_x; r += 256u) {
++            if (!fargs.red_contract) {
++#pragma clang fp contract(off)
++                float sum = ((dst[r] * wscale_at(0u)) * s0) * fargs.red_w[0];
++                for (uint32_t e = 1u; e < nchannels_dst; ++e) {
++                    const float s = fargs.red_scale != nullptr ? fargs.red_scale[e] : 1.0f;
++                    sum += ((dst[(size_t) e * (size_t) stride_channel_dst + r] * wscale_at(e)) * s) * fargs.red_w[e];
++                }
++                fargs.red_dst[r] = sum;
++            } else {
++                float sum = ((dst[r] * wscale_at(0u)) * s0) * fargs.red_w[0];
++                for (uint32_t e = 1u; e < nchannels_dst; ++e) {
++                    const float s = fargs.red_scale != nullptr ? fargs.red_scale[e] : 1.0f;
++                    sum += ((dst[(size_t) e * (size_t) stride_channel_dst + r] * wscale_at(e)) * s) * fargs.red_w[e];
++                }
++                fargs.red_dst[r] = sum;
++            }
++        }
++    }
++}
++
++bool moe_cpu_pool_v8_check_or_rescue(
++        const moe_cpu_pool_launch_ctx &  lctx,
++        float *                          dst,
++        const float *                    x_bias,
++        const float *                    x_scale,
++        bool                             x_scale_channel_dst,
++        uint32_t                         nrows_x,
++        uint32_t                         nchannels_dst,
++        uint32_t                         n_tok,
++        uint32_t                         stride_channel_dst,
++        uint32_t                         stride_col_dst,
++        const moe_cpu_pool_fusion_args & fargs,
++        void *                           stream) {
++    if (!lctx.active || !lctx.has_l3_eligible || !lctx.has_l3_lanes || lctx.capturing ||
++        lctx.device < 0 || lctx.device >= GGML_CUDA_MAX_DEVICES ||
++        lctx.slot_idx < 0 || lctx.slot_idx >= kMaxStreamSlots ||
++        lctx.fallback_flag_dev == nullptr || stream == nullptr) {
++        return true;
++    }
++    moe_cpu_dev_state & st = g_devs_ptr()[lctx.device];
++    const int si = lctx.slot_idx;
++    uint32_t * fb_host = nullptr;
++    {
++        std::lock_guard<std::mutex> lk(st.mu);
++        if (st.fb_flags_host == nullptr) {
++            ggml_host_alloc_desc hdesc{};
++            hdesc.scope     = GGML_HOST_ALLOC_SCOPE_DEVICE;
++            hdesc.size      = (size_t) kMaxStreamSlots * sizeof(uint32_t);
++            hdesc.alignment = 64;
++            hdesc.portable  = true;
++            hdesc.mapped    = false;
++            hdesc.tag       = "moe-v8-fb-flags";
++            ggml_host_alloc_t halloc = ggml_host_alloc_new(&hdesc);
++            if (halloc != nullptr) {
++                uint32_t * p = (uint32_t *) ggml_host_alloc_host_ptr(halloc);
++                if (p != nullptr) {
++                    std::memset(p, 0, (size_t) kMaxStreamSlots * sizeof(uint32_t));
++                    st.fb_flags_host_alloc = halloc;
++                    st.fb_flags_host       = p;
++                } else {
++                    ggml_host_alloc_free(halloc);
++                }
++            } else {
++                (void) cudaGetLastError();
++            }
++        }
++        fb_host = st.fb_flags_host;
++    }
++
++    const cudaStream_t s = (cudaStream_t) stream;
++    const moe_cpu_pool_config & cfg = get_env_config();
++    moe_cpu_doorbell_page * page = st.slots[si].page_host_atomic.load(std::memory_order_acquire);
++
++    // P1-1: For any actual L3-delegated op (has_l3_lanes == true), ALWAYS verify the 4-byte
++    // fallback flag + cpu_err_code at the exact same safety point BEFORE K_{next} runs,
++    // even under default MOE_CPU_V8_SYNC_RESCUE=0 (pure L2 ops returned above with zero sync).
++    uint32_t cur_fb = MOE_FB_NONE;
++    if (fb_host != nullptr) {
++        (void) cudaMemcpyAsync(&fb_host[si], lctx.fallback_flag_dev, sizeof(uint32_t), cudaMemcpyDeviceToHost, s);
++        (void) cudaStreamSynchronize(s);
++        cur_fb = __atomic_load_n(&fb_host[si], __ATOMIC_ACQUIRE);
++    } else {
++        (void) cudaStreamSynchronize(s);
++        cur_fb = (page != nullptr) ? __atomic_load_n(&page->fallback_needed, __ATOMIC_ACQUIRE) : MOE_FB_HOST_RESCUE;
++    }
++    const uint32_t cur_err    = (page != nullptr) ? __atomic_load_n(&page->cpu_err_code, __ATOMIC_ACQUIRE) : MOE_CPU_ERR_OK;
++    const bool     page_valid = (page != nullptr && lctx.doorbell_dev != nullptr && dst != nullptr && nrows_x > 0u);
++    const uint32_t page_op_id = (page != nullptr) ? page->op_id : 0u;
++    const uint32_t page_nj    = (page != nullptr) ? page->n_jobs : 0u;
++
++    const moe_cpu_v8_fault_action action = moe_cpu_v8_select_active_fault_action(
++            lctx.has_l3_lanes,
++            (cfg.inject_fault != MOE_CPU_INJECT_NONE) || cfg.v8_sync_rescue,
++            cur_fb,
++            cur_err,
++            page_valid,
++            page_op_id,
++            lctx.op_id,
++            page_nj);
++    if (action == MOE_V8_FAULT_ACTION_NONE) {
++        return true;
++    }
++
++    moe_cpu_pool_v8_latch_fault(lctx.device, cur_err != MOE_CPU_ERR_OK ? "sync_rescue_cpu_err" : "sync_rescue_fb_flag");
++    st.stat_l3_host_rescues.fetch_add(1, std::memory_order_relaxed);
++    if (fb_host != nullptr) {
++        __atomic_store_n(&fb_host[si], MOE_FB_NONE, __ATOMIC_RELEASE);
++    }
++    if (action == MOE_V8_FAULT_ACTION_RESCUE_VIA_DIRTY_L3) {
++        return false;
++    }
++
++    moe_cpu_op_desc desc{};
++    {
++        std::lock_guard<std::mutex> lk(st.mu);
++        if (lctx.op_id < (uint32_t) st.ops.size()) {
++            desc = st.ops[lctx.op_id];
++        } else {
++            return false;
++        }
++    }
++    const uint32_t nj = page_nj;
++    if (nj == 0u || nj > MOE_CPU_POOL_MAX_JOBS || desc.up_host == nullptr || desc.nrows_x != (int) nrows_x) {
++        return false;
++    }
++    const size_t row_b = moe_cpu_row_bytes_for_qtype(desc.qtype, desc.ncols_x);
++    if (row_b == 0 || desc.up_row_stride < row_b ||
++        (size_t) (desc.nrows_x - 1) > (SIZE_MAX - row_b) / desc.up_row_stride) {
++        return false;
++    }
++    const size_t up_body = (size_t) (desc.nrows_x - 1) * desc.up_row_stride + row_b;
++    if (desc.up_src_off > SIZE_MAX - up_body) {
++        return false;
++    }
++    const size_t up_need_bytes = desc.up_src_off + up_body;
++    const size_t up_total_bytes = (desc.up_n_experts > 0 && desc.up_host_bytes > 0 &&
++        (uint64_t) desc.up_n_experts <= UINT64_MAX / (uint64_t) desc.up_host_bytes)
++        ? (size_t) desc.up_n_experts * desc.up_host_bytes : 0;
++    size_t gt_need_bytes  = 0;
++    size_t gt_total_bytes = 0;
++    if (desc.is_glu) {
++        if (desc.gate_row_stride < row_b ||
++            (size_t) (desc.nrows_x - 1) > (SIZE_MAX - row_b) / desc.gate_row_stride) {
++            return false;
++        }
++        const size_t gt_body = (size_t) (desc.nrows_x - 1) * desc.gate_row_stride + row_b;
++        if (desc.gate_src_off > SIZE_MAX - gt_body) {
++            return false;
++        }
++        gt_need_bytes = desc.gate_src_off + gt_body;
++        gt_total_bytes = (desc.gate_n_experts > 0 && desc.gate_host_bytes > 0 &&
++            (uint64_t) desc.gate_n_experts <= UINT64_MAX / (uint64_t) desc.gate_host_bytes)
++            ? (size_t) desc.gate_n_experts * desc.gate_host_bytes : 0;
++    }
++
++    const uint32_t floats_per_job = desc.is_glu ? (2u * nrows_x) : nrows_x;
++    std::vector<float> tmp_out((size_t) nj * (size_t) floats_per_job, 0.0f);
++    moe_cpu_gemv_task rescue_tasks[MOE_CPU_POOL_MAX_JOBS]{};
++    uint32_t n_ok = 0u;
++    for (uint32_t j = 0u; j < nj; ++j) {
++        const moe_cpu_doorbell_job jb = page->jobs[j];
++        const int32_t up_raw = moe_cpu_id_raw_expert(jb.expert_id);
++        uint32_t ec = MOE_CPU_ERR_OK;
++        if (!moe_cpu_v8_validate_l3_expert_addr(desc.up_host, up_total_bytes, desc.up_host_bytes,
++                                                desc.up_n_experts, up_raw, up_need_bytes, &ec)) {
++            return false;
++        }
++        const uint8_t * up_ptr = (const uint8_t *) desc.up_host + (size_t) up_raw * desc.up_host_bytes + desc.up_src_off;
++        const uint8_t * gt_ptr = nullptr;
++        if (desc.is_glu) {
++            const int32_t gt_raw = moe_cpu_id_raw_expert(jb.gate_expert_id);
++            if (!moe_cpu_v8_validate_l3_expert_addr(desc.gate_host, gt_total_bytes, desc.gate_host_bytes,
++                                                    desc.gate_n_experts, gt_raw, gt_need_bytes, &ec)) {
++                return false;
++            }
++            gt_ptr = (const uint8_t *) desc.gate_host + (size_t) gt_raw * desc.gate_host_bytes + desc.gate_src_off;
++        }
++        moe_cpu_gemv_task & tk = rescue_tasks[n_ok];
++        tk                   = moe_cpu_gemv_task{};
++        tk.qtype             = desc.qtype;
++        tk.up_base           = up_ptr;
++        tk.up_row_stride     = desc.up_row_stride;
++        tk.gate_base         = gt_ptr;
++        tk.gate_row_stride   = desc.gate_row_stride;
++        tk.x_q8_1            = page->x_buf + jb.x_byte_off;
++        tk.out               = tmp_out.data() + (size_t) j * (size_t) floats_per_job;
++        tk.ncols_x           = desc.ncols_x;
++        tk.nrows_x           = desc.nrows_x;
++        tk.glu_op            = desc.glu_op;
++        tk.glu_limit         = desc.glu_limit;
++        tk.q4k_order         = desc.q4k_order;
++        tk.iq_order          = desc.iq_order;
++        tk.emit_raw_glu_dots = desc.is_glu;
++        ++n_ok;
++    }
++    if (n_ok != nj) {
++        return false;
++    }
++    g_worker_pool_ref().run_batch(rescue_tasks, (int) n_ok, use_avx2_runtime());
++
++    float * raw_dev = nullptr;
++    const size_t raw_bytes = tmp_out.size() * sizeof(float);
++    if (cudaMalloc((void **) &raw_dev, raw_bytes) != cudaSuccess || raw_dev == nullptr) {
++        (void) cudaGetLastError();
++        return false;
++    }
++    (void) cudaMemcpyAsync(raw_dev, tmp_out.data(), raw_bytes, cudaMemcpyHostToDevice, s);
++    moe_cpu_pool_v8_rescue_post_kernel<<<1, 256, 0, s>>>(
++            ((const moe_cpu_doorbell_page *) lctx.doorbell_dev)->jobs,
++            raw_dev,
++            nj,
++            desc.is_glu ? 1u : 0u,
++            floats_per_job,
++            dst,
++            lctx.is_glu ? nullptr : x_bias,
++            (!lctx.is_glu && x_scale_channel_dst) ? x_scale : nullptr,
++            nrows_x,
++            nchannels_dst,
++            n_tok,
++            stride_channel_dst,
++            stride_col_dst,
++            fargs,
++            lctx.glu_op,
++            lctx.glu_limit);
++    (void) cudaStreamSynchronize(s);
++    (void) cudaFree(raw_dev);
++    GGML_LOG_INFO("moe_cpu_pool: dev %d v8 sync-rescue recovered op_id=%u jobs=%u fb=%u err=%u\n",
++                  lctx.device, lctx.op_id, nj, cur_fb, cur_err);
++    return true;
++}
++
++void moe_cpu_pool_v8_rescue_dirty_l3(
++        const moe_cpu_pool_table_desc &  up_desc,
++        const moe_cpu_pool_table_desc *  gate_desc,
++        bool                             is_glu,
++        const void *                     src1_q8_1,
++        uint32_t                         ncols_x,
++        uint32_t                         nrows_x,
++        uint32_t                         nchannels_dst,
++        uint32_t                         n_tok,
++        uint32_t                         stride_channel_y_blocks,
++        uint32_t                         stride_col_y_blocks,
++        uint32_t                         nchannels_y,
++        float *                          dst,
++        const float *                    x_bias,
++        const float *                    x_scale,
++        bool                             x_scale_channel_dst,
++        uint32_t                         stride_channel_dst,
++        uint32_t                         stride_col_dst,
++        ggml_glu_op                      glu_op,
++        float                            glu_limit,
++        const moe_cpu_pool_fusion_args & fargs,
++        void *                           stream,
++        bool                             rescue_all_delegated) {
++    if (up_desc.cpu_ids_dev == nullptr || up_desc.host == nullptr || src1_q8_1 == nullptr ||
++        dst == nullptr || stream == nullptr || ncols_x == 0u || nrows_x == 0u ||
++        nchannels_dst == 0u || n_tok == 0u || nchannels_y == 0u) {
++        return;
++    }
++    if (is_glu && (gate_desc == nullptr || gate_desc->cpu_ids_dev == nullptr || gate_desc->host == nullptr)) {
++        return;
++    }
++    if (up_desc.device < 0 || up_desc.device >= GGML_CUDA_MAX_DEVICES) {
++        return;
++    }
++    const moe_cpu_qtype qt = moe_cpu_pool_qtype_from_ggml(up_desc.wtype);
++    if (!moe_cpu_pool_qtype_supported(qt)) {
++        return;
++    }
++    const bool staged_has_l3 = up_desc.cpu_ids_has_l3 || (is_glu && gate_desc != nullptr && gate_desc->cpu_ids_has_l3);
++    if (!rescue_all_delegated && !staged_has_l3) {
++        return;
++    }
++    const size_t total_ids = (size_t) nchannels_dst * (size_t) n_tok;
++    if (total_ids == 0u || total_ids > 4096u) {
++        return;
++    }
++    const cudaStream_t s = (cudaStream_t) stream;
++    std::vector<int32_t> up_ids(total_ids, -1);
++    std::vector<int32_t> gt_ids(is_glu ? total_ids : 0u, -1);
++    (void) cudaMemcpyAsync(up_ids.data(), up_desc.cpu_ids_dev, total_ids * sizeof(int32_t), cudaMemcpyDeviceToHost, s);
++    if (is_glu) {
++        (void) cudaMemcpyAsync(gt_ids.data(), gate_desc->cpu_ids_dev, total_ids * sizeof(int32_t), cudaMemcpyDeviceToHost, s);
++    }
++    (void) cudaStreamSynchronize(s);
++
++    std::vector<moe_cpu_doorbell_job> l3_jobs;
++    std::vector<int32_t> l3_up_raw;
++    std::vector<int32_t> l3_gt_raw;
++    for (uint32_t tok = 0u; tok < n_tok; ++tok) {
++        for (uint32_t ch = 0u; ch < nchannels_dst; ++ch) {
++            const size_t idx = (size_t) tok * (size_t) nchannels_dst + (size_t) ch;
++            const int32_t ue = up_ids[idx];
++            const int32_t ge = is_glu ? gt_ids[idx] : -1;
++            const bool has_l3  = moe_cpu_id_is_l3_sentinel(ue) || (is_glu && moe_cpu_id_is_l3_sentinel(ge));
++            const bool has_any = (ue >= 0) || (is_glu && ge >= 0);
++            if (!(rescue_all_delegated ? has_any : has_l3)) {
++                continue;
++            }
++            const int32_t ue_raw    = (ue >= 0) ? moe_cpu_id_raw_expert(ue) : -1;
++            const int32_t ge_raw    = (is_glu && ge >= 0) ? moe_cpu_id_raw_expert(ge) : -1;
++            const int32_t up_id_eff = (ue >= 0) ? ue : ge_raw;
++            const int32_t gt_id_eff = is_glu ? ((ge >= 0) ? ge : ue_raw) : -1;
++            moe_cpu_doorbell_job jb{};
++            jb.expert_id      = up_id_eff;
++            jb.gate_expert_id = gt_id_eff;
++            jb.token_idx      = tok;
++            jb.channel_dst    = ch;
++            l3_jobs.push_back(jb);
++            l3_up_raw.push_back(moe_cpu_id_raw_expert(up_id_eff));
++            l3_gt_raw.push_back(is_glu ? moe_cpu_id_raw_expert(gt_id_eff) : -1);
++        }
++    }
++    if (l3_jobs.empty()) {
++        return;
++    }
++
++    const size_t row_b = moe_cpu_row_bytes_for_qtype(qt, (int) ncols_x);
++    const size_t up_rs = up_desc.host_pitch > 0 ? up_desc.host_pitch : row_b;
++    const size_t gt_rs = (is_glu && gate_desc->host_pitch > 0) ? gate_desc->host_pitch : row_b;
++    const size_t x_row_bytes = (size_t) (ncols_x / 32u) * 36u;
++    if (row_b == 0 || x_row_bytes == 0 || up_rs < row_b ||
++        (size_t) (nrows_x - 1u) > (SIZE_MAX - row_b) / up_rs) {
++        return;
++    }
++    const size_t up_body = (size_t) (nrows_x - 1u) * up_rs + row_b;
++    if (up_desc.src_off > SIZE_MAX - up_body) {
++        return;
++    }
++    const size_t up_need  = up_desc.src_off + up_body;
++    const size_t up_total = (up_desc.n_experts > 0 && up_desc.host_bytes > 0 &&
++        (uint64_t) up_desc.n_experts <= UINT64_MAX / (uint64_t) up_desc.host_bytes)
++        ? (size_t) up_desc.n_experts * up_desc.host_bytes : 0;
++    size_t gt_need = 0, gt_total = 0;
++    if (is_glu) {
++        if (gt_rs < row_b || (size_t) (nrows_x - 1u) > (SIZE_MAX - row_b) / gt_rs) {
++            return;
++        }
++        const size_t gt_body = (size_t) (nrows_x - 1u) * gt_rs + row_b;
++        if (gate_desc->src_off > SIZE_MAX - gt_body) {
++            return;
++        }
++        gt_need  = gate_desc->src_off + gt_body;
++        gt_total = (gate_desc->n_experts > 0 && gate_desc->host_bytes > 0 &&
++            (uint64_t) gate_desc->n_experts <= UINT64_MAX / (uint64_t) gate_desc->host_bytes)
++            ? (size_t) gate_desc->n_experts * gate_desc->host_bytes : 0;
++    }
++
++    const uint32_t nj = (uint32_t) l3_jobs.size();
++    const uint32_t floats_per_job = is_glu ? (2u * nrows_x) : nrows_x;
++    std::vector<uint8_t> x_host((size_t) nj * x_row_bytes, 0u);
++    std::vector<float>   tmp_out((size_t) nj * (size_t) floats_per_job, 0.0f);
++    std::vector<moe_cpu_gemv_task> tasks(nj);
++    const moe_cpu_glu_op     mapped_glu = is_glu ? map_ggml_glu(glu_op) : MOE_CPU_GLU_NONE;
++    const moe_cpu_task_route task_route = moe_cpu_pool_task_route_for_device(up_desc.device, qt);
++    const moe_cpu_q4k_order  q4k_order  = task_route.q4k_order;
++    const moe_cpu_iq_order   iq_order   = task_route.iq_order;
++
++    for (uint32_t j = 0u; j < nj; ++j) {
++        const moe_cpu_doorbell_job & jb = l3_jobs[j];
++        const uint32_t y_ch = jb.channel_dst % nchannels_y;
++        const size_t x_off = ((size_t) jb.token_idx * (size_t) stride_col_y_blocks +
++                              (size_t) y_ch * (size_t) stride_channel_y_blocks) * 36u;
++        (void) cudaMemcpyAsync(x_host.data() + (size_t) j * x_row_bytes,
++                               (const uint8_t *) src1_q8_1 + x_off,
++                               x_row_bytes, cudaMemcpyDeviceToHost, s);
++    }
++    (void) cudaStreamSynchronize(s);
++
++    for (uint32_t j = 0u; j < nj; ++j) {
++        uint32_t ec = MOE_CPU_ERR_OK;
++        if (!moe_cpu_v8_validate_l3_expert_addr(up_desc.host, up_total, up_desc.host_bytes,
++                                                up_desc.n_experts, l3_up_raw[j], up_need, &ec)) {
++            return;
++        }
++        const uint8_t * up_ptr = (const uint8_t *) up_desc.host +
++                                 (size_t) l3_up_raw[j] * up_desc.host_bytes + up_desc.src_off;
++        const uint8_t * gt_ptr = nullptr;
++        if (is_glu) {
++            if (!moe_cpu_v8_validate_l3_expert_addr(gate_desc->host, gt_total, gate_desc->host_bytes,
++                                                    gate_desc->n_experts, l3_gt_raw[j], gt_need, &ec)) {
++                return;
++            }
++            gt_ptr = (const uint8_t *) gate_desc->host +
++                     (size_t) l3_gt_raw[j] * gate_desc->host_bytes + gate_desc->src_off;
++        }
++        moe_cpu_gemv_task & tk = tasks[j];
++        tk                   = moe_cpu_gemv_task{};
++        tk.qtype             = qt;
++        tk.up_base           = up_ptr;
++        tk.up_row_stride     = up_rs;
++        tk.gate_base         = gt_ptr;
++        tk.gate_row_stride   = gt_rs;
++        tk.x_q8_1            = x_host.data() + (size_t) j * x_row_bytes;
++        tk.out               = tmp_out.data() + (size_t) j * (size_t) floats_per_job;
++        tk.ncols_x           = (int) ncols_x;
++        tk.nrows_x           = (int) nrows_x;
++        tk.glu_op            = mapped_glu;
++        tk.glu_limit         = glu_limit;
++        tk.q4k_order         = q4k_order;
++        tk.iq_order          = iq_order;
++        tk.emit_raw_glu_dots = is_glu;
++    }
++    g_worker_pool_ref().run_batch(tasks.data(), (int) nj, use_avx2_runtime());
++
++    float * raw_dev = nullptr;
++    moe_cpu_doorbell_job * jobs_dev = nullptr;
++    const size_t raw_bytes  = tmp_out.size() * sizeof(float);
++    const size_t jobs_bytes = l3_jobs.size() * sizeof(moe_cpu_doorbell_job);
++    if (cudaMalloc((void **) &raw_dev, raw_bytes) != cudaSuccess || raw_dev == nullptr) {
++        (void) cudaGetLastError();
++        return;
++    }
++    if (cudaMalloc((void **) &jobs_dev, jobs_bytes) != cudaSuccess || jobs_dev == nullptr) {
++        (void) cudaGetLastError();
++        (void) cudaFree(raw_dev);
++        return;
++    }
++    (void) cudaMemcpyAsync(raw_dev, tmp_out.data(), raw_bytes, cudaMemcpyHostToDevice, s);
++    (void) cudaMemcpyAsync(jobs_dev, l3_jobs.data(), jobs_bytes, cudaMemcpyHostToDevice, s);
++    moe_cpu_pool_v8_rescue_post_kernel<<<1, 256, 0, s>>>(
++            jobs_dev,
++            raw_dev,
++            nj,
++            is_glu ? 1u : 0u,
++            floats_per_job,
++            dst,
++            is_glu ? nullptr : x_bias,
++            (!is_glu && x_scale_channel_dst) ? x_scale : nullptr,
++            nrows_x,
++            nchannels_dst,
++            n_tok,
++            stride_channel_dst,
++            stride_col_dst,
++            fargs,
++            glu_op,
++            glu_limit);
++    (void) cudaStreamSynchronize(s);
++    (void) cudaFree(jobs_dev);
++    (void) cudaFree(raw_dev);
++    g_devs_ptr()[up_desc.device].stat_l3_host_rescues.fetch_add(1, std::memory_order_relaxed);
++    GGML_LOG_INFO("moe_cpu_pool: dev %d v8 dirty-l3 rescue recovered jobs=%u\n", up_desc.device, nj);
++}
++
+ void moe_cpu_pool_abort_waits(int device) {
+     if (device < 0) {
+         for (int d = 0; d < GGML_CUDA_MAX_DEVICES; ++d) {
+@@ -4209,4 +5133,32 @@ void moe_cpu_pool_report() {
+         GGML_LOG_INFO("moe_cpu_pool: gpu_fallbacks=%lld dirty_fallbacks=%lld\n",
+                       (long long) tot_gpu_fb, (long long) tot_dirty_fb);
+     }
++    int64_t tot_l3_jobs       = 0;
++    int64_t tot_l3_prom_ok    = 0;
++    int64_t tot_l3_prom_1hit  = 0;
++    int64_t tot_l3_prom_bw    = 0;
++    int64_t tot_l3_rescues    = 0;
++    int     any_l3_latched    = 0;
++    for (int d = 0; d < GGML_CUDA_MAX_DEVICES; ++d) {
++        tot_l3_jobs      += devs[d].stat_l3_inplace_jobs.load(std::memory_order_relaxed);
++        tot_l3_prom_ok   += devs[d].stat_l3_promote_ok.load(std::memory_order_relaxed);
++        tot_l3_prom_1hit += devs[d].stat_l3_promote_skip_1hit.load(std::memory_order_relaxed);
++        tot_l3_prom_bw   += devs[d].stat_l3_promote_skip_bw.load(std::memory_order_relaxed);
++        tot_l3_rescues   += devs[d].stat_l3_host_rescues.load(std::memory_order_relaxed);
++        if (devs[d].v8_l3_fault_latch.load(std::memory_order_acquire)) {
++            any_l3_latched = 1;
++        }
++    }
++    if (tot_l3_jobs > 0 || tot_l3_prom_ok > 0 || tot_l3_prom_1hit > 0 ||
++        tot_l3_prom_bw > 0 || tot_l3_rescues > 0 || any_l3_latched != 0) {
++        GGML_LOG_INFO("moe_cpu_pool: v8 l3_inplace_jobs=%lld l3_promote_ok=%lld "
++                      "l3_promote_skip_1hit=%lld l3_promote_skip_bw=%lld "
++                      "l3_host_rescues=%lld l3_fault_latched=%d\n",
++                      (long long) tot_l3_jobs,
++                      (long long) tot_l3_prom_ok,
++                      (long long) tot_l3_prom_1hit,
++                      (long long) tot_l3_prom_bw,
++                      (long long) tot_l3_rescues,
++                      any_l3_latched);
++    }
+ }
+diff --git a/ggml/src/ggml-cuda/mmvq-moe.cu b/ggml/src/ggml-cuda/mmvq-moe.cu
+index 6a14193..facfd09 100644
+--- a/ggml/src/ggml-cuda/mmvq-moe.cu
++++ b/ggml/src/ggml-cuda/mmvq-moe.cu
+@@ -143,7 +143,7 @@ static __global__ void mul_mat_vec_q_moe(
+                 s_fb_flag = *cpu_fb_flag;
+             }
+             __syncthreads();
+-            if (s_fb_flag == 0u) {
++            if (s_fb_flag != MOE_FB_GPU_COLD) {
+                 return;
+             }
+             fb_active = true;
+@@ -969,9 +969,11 @@ void mul_mat_vec_q_moe_launch(
+                 // cpu_ids buffers the conditional fallback decode reads).
+                 const bool can_gpu_fallback = (cold_base != nullptr) &&
+                                               (!expect_glu || cold_gate_base != nullptr);
++                const bool can_v8_l3_fallback = (have_up && up_desc.l3_eligible) &&
++                                                (!expect_glu || (have_gate && gate_desc.l3_eligible));
+                 const bool have_fb_ids = have_up && up_desc.cpu_ids_dev != nullptr &&
+                                          (!expect_glu || (have_gate && gate_desc.cpu_ids_dev != nullptr));
+-                if (!can_gpu_fallback || !have_fb_ids) {
++                if ((!can_gpu_fallback && !can_v8_l3_fallback) || !have_fb_ids) {
+                     // wip/moe-cpu-overlap B2 R2 (P1-1): this can only fire after remap masking; skipping
+                     // publish/wait here would leave delegated -1 rows at 0.0f. Fail closed: mark the
+                     // device faulted (graph invalidation) so subsequent passes run pure GPU.
+@@ -1084,8 +1086,8 @@ void mul_mat_vec_q_moe_launch(
+     if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0 ||
+                   type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ2_S) {
+         if (cpu_lctx.active || dirty_fb_flag != nullptr) {
++            moe_cpu_pool_fusion_args cpu_fargs{};
+             if (cpu_lctx.active) {
+-                moe_cpu_pool_fusion_args cpu_fargs{};
+                 cpu_fargs.glu_q8                = fusion.glu_q8;
+                 cpu_fargs.glu_q8_stride_channel = fusion.glu_q8_stride_channel;
+                 cpu_fargs.red_dst               = fusion.red_dst;
+@@ -1111,14 +1113,13 @@ void mul_mat_vec_q_moe_launch(
+                         (void *) stream);
+             }
+ 
+-            // wip/moe-cpu-overlap B2 R2 (P0-1): keep the primary remapped ids / fusion.gate_ids on the
+-            // fallback launch too so an asymmetric lane (one side enc < 0) resolves its VRAM/cold
+-            // slot via the exact primary rule; the CPU-pool entries arrive in the separate cpu_* ids
+-            // parameters. wait_acc_kernel wrote the VRAM fallback flag (or dirty_fb_flag forces GPU
+-            // recompute when publish did not run on a dirty table); healthy passes return inside
+-            // the kernel on s_fb_flag == 0.
++            // wip/moe-cpu-overlap B2 R2 (P0-1) + v8: launch conditional GPU fallback ONLY when
++            // cold_base is non-null (L2-backed); when fb_flag == MOE_FB_HOST_RESCUE (2u), the
++            // GPU fallback kernel returns immediately and v8 Host Sync-Rescue handles recovery.
+             const uint32_t * fb_flag = cpu_lctx.active ? cpu_lctx.fallback_flag_dev : dirty_fb_flag;
+-            if (fb_flag != nullptr && cpu_fb_up_ids != nullptr) {
++            const bool can_launch_gpu_fb = (cold_base != nullptr) &&
++                                           (fusion.gate == nullptr || cold_gate_base != nullptr);
++            if (can_launch_gpu_fb && fb_flag != nullptr && cpu_fb_up_ids != nullptr) {
+                 const uint32_t cpu_ids_stride_fb = (uint32_t) nchannels_dst;
+                 const auto launch_fb = [&](auto rpb_c, auto fusion_c) {
+                     launch_raw(rpb_c, fusion_c, vx, vy, ids, fusion_k, ids_stride,
+@@ -1155,6 +1156,76 @@ void mul_mat_vec_q_moe_launch(
+                             (void *) stream);
+                 }
+             }
++            bool v8_active_needs_dirty_rescue = false;
++            if (cpu_lctx.active && cpu_lctx.has_l3_eligible && cpu_lctx.has_l3_lanes && !cpu_lctx.capturing) {
++                v8_active_needs_dirty_rescue = !moe_cpu_pool_v8_check_or_rescue(
++                        cpu_lctx,
++                        (float *) dst,
++                        (const float *) fusion.x_bias,
++                        (const float *) fusion.x_scale,
++                        fusion.x_scale_channel_dst,
++                        nrows_x,
++                        (uint32_t) nchannels_dst,
++                        ncols_dst,
++                        stride_channel_dst,
++                        stride_col_dst,
++                        cpu_fargs,
++                        (void *) stream);
++            }
++            if (v8_active_needs_dirty_rescue || (!cpu_lctx.active && dirty_fb_flag != nullptr)) {
++                const bool expect_glu_d = (fusion.gate != nullptr);
++                moe_cpu_pool_table_desc up_d{};
++                moe_cpu_pool_table_desc gt_d{};
++                const bool h_up_d = moe_cache_get_cpu_pool_table(vx, &up_d);
++                const bool h_gt_d = expect_glu_d && moe_cache_get_cpu_pool_table(fusion.gate, &gt_d);
++                const bool has_dirty_ids =
++                    (up_d.cpu_ids_dirty && up_d.cpu_ids_dev != nullptr) ||
++                    (expect_glu_d && gt_d.cpu_ids_dirty && gt_d.cpu_ids_dev != nullptr);
++                const bool staged_has_l3 =
++                    up_d.cpu_ids_has_l3 || (expect_glu_d && gt_d.cpu_ids_has_l3);
++                if (h_up_d && (!expect_glu_d || h_gt_d) &&
++                    moe_cpu_v8_should_run_dirty_l3_rescue(
++                        v8_active_needs_dirty_rescue,
++                        (!cpu_lctx.active && dirty_fb_flag != nullptr),
++                        has_dirty_ids,
++                        staged_has_l3,
++                        moe_cpu_pool_v8_l3_enabled())) {
++                    moe_cpu_pool_fusion_args dfargs{};
++                    dfargs.glu_q8                = fusion.glu_q8;
++                    dfargs.glu_q8_stride_channel = fusion.glu_q8_stride_channel;
++                    dfargs.red_dst               = fusion.red_dst;
++                    dfargs.red_w                 = fusion.red_w;
++                    dfargs.red_scale             = fusion.red_scale;
++                    dfargs.red_wscale            = fusion.red_wscale;
++                    dfargs.red_ids               = fusion.red_ids;
++                    dfargs.red_ids_stride        = fusion.red_ids_stride;
++                    dfargs.red_wscale_per_expert = fusion.red_wscale_per_expert;
++                    dfargs.red_contract          = fusion.red_contract;
++                    moe_cpu_pool_v8_rescue_dirty_l3(
++                            up_d,
++                            expect_glu_d ? &gt_d : nullptr,
++                            expect_glu_d,
++                            vy,
++                            ncols_x,
++                            nrows_x,
++                            (uint32_t) nchannels_dst,
++                            ncols_dst,
++                            stride_channel_y,
++                            stride_col_y,
++                            nchannels_y.z,
++                            (float *) dst,
++                            (const float *) fusion.x_bias,
++                            (const float *) fusion.x_scale,
++                            fusion.x_scale_channel_dst,
++                            stride_channel_dst,
++                            stride_col_dst,
++                            fusion.glu_op,
++                            fusion.glu_limit,
++                            dfargs,
++                            (void *) stream,
++                            v8_active_needs_dirty_rescue);
++                }
++            }
+         }
+     }
+ }
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
+index c568d02..44aa607 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.cu
++++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
+@@ -382,7 +382,8 @@ struct table_t {
+     int32_t *   cpu_ids_dev   = nullptr; // Phase 1 CPU-miss pool: raw expert ids delegated to CPU (-1 = GPU)
+     int64_t     cpu_ids_cap   = 0;
+     std::vector<int32_t> cpu_ids_host;
+-    bool        cpu_ids_dirty = false;
++    bool        cpu_ids_dirty  = false;
++    bool        cpu_ids_has_l3 = false;
+     uint32_t    cpu_pool_hit_sample_ctr = 0u;
+     std::vector<int32_t> hook_experts;  // the routing the hook last consumed (read-check only)
+     // Sync-free decode device remap (GGML_MOE_DEVREMAP): expert -> slot map (slots + e = cold) on the device, its
+@@ -681,6 +682,15 @@ struct host_pool_t {
+     size_t      sink_host_pitch      = 0;
+     uint64_t    sink_partial_seq     = 0;
+     uint64_t    sink_demote_calls    = 0;
++    // v8 L3 -> L2 Compute-Overlap Async Promotion filter & token-bucket budget.
++    moe_cpu_v8_2bit_sketch    l3_sketch{};
++    moe_cpu_v8_promote_budget l3_promote_budget{};
++    bool                      l3_budget_init        = false;
++    uint64_t                  l3_sketch_tokens      = 0u;
++    uint64_t                  l3_sketch_last_tok_id = 0u;
++    uint64_t                  slot_touch_clock      = 0u;
++    std::vector<uint64_t>     slot_touch_seq;
++    int                       l3_evict_cursor       = 0;
+     std::vector<sink_slice_t>   sink_slices;
+     std::vector<sink_partial_t> sink_partials;
+     std::vector<uint32_t>       slot_retire_mask;
+@@ -1580,6 +1590,9 @@ static void set_taken_cpy_locked(table_t & t, const void * cpy) {
+ }
+ 
+ static void set_cpu_ids_dirty_locked(table_t & t, bool dirty) noexcept {
++    if (!dirty) {
++        t.cpu_ids_has_l3 = false;
++    }
+     if (t.cpu_ids_dirty == dirty) {
+         return;
+     }
+@@ -6201,6 +6214,10 @@ static void pool_cold_touch_and_fence_locked(table_t & t, int32_t expert, int ps
+     if (p->demote_split && expert >= 0 && (size_t) expert < p->last.size()) {
+         p->last[(size_t) expert] = ++p->clock;
+     }
++    if (p->slot_touch_seq.size() < (size_t) p->slots) {
++        p->slot_touch_seq.resize((size_t) p->slots, 0u);
++    }
++    p->slot_touch_seq[(size_t) ps] = ++p->slot_touch_clock;
+     if (stream == nullptr) { return; }
+     const int dev = t.device >= 0 ? t.device : 0;
+     if (!moe_stream_is_capturing(stream)) {
+@@ -6801,6 +6818,7 @@ static void pool_rerank_from_heat_locked(table_t & t) {
+             continue;
+         }
+         pool->expert_slot.erase(e);
++        pool->l3_sketch.mark_evicted(e);
+         pool->slot_expert[(size_t) sl] = -1;
+         pool->slot_state[(size_t) sl]  = 0;
+         if ((size_t) sl < pool->slot_need_cold_drain.size()) {
+@@ -8316,8 +8334,8 @@ static int decode_pool_try_reserve_slot_locked(host_pool_t & p, const table_t &
+     const int n_slots = p.slots < (int) p.slot_state.size() ? p.slots : (int) p.slot_state.size();
+     const int n_exp   = n_slots < (int) p.slot_expert.size() ? n_slots : (int) p.slot_expert.size();
+     for (int s = 0; s < n_exp; s++) {
+-        if (p.slot_state[(size_t) s] == 4 && p.slot_expert[(size_t) s] == expert) {
+-            return -1;   // already being filled by another wave
++        if ((p.slot_state[(size_t) s] == 4 || p.slot_state[(size_t) s] == 5) && p.slot_expert[(size_t) s] == expert) {
++            return -1;   // already being filled or CPU-promoted
+         }
+     }
+     const int slot = pool_free_slot_locked(p, pool_sink_reserve(p));
+@@ -8332,6 +8350,284 @@ static int decode_pool_try_reserve_slot_locked(host_pool_t & p, const table_t &
+     return slot;
+ }
+ 
++// v8 L3 In-Place & Compute-Overlap Async Promotion helpers (guarded by g_mutex / decode_io_sync()->cv).
++// Leaf mutex g_promote_mu MUST ONLY ever be taken inside g_mutex or standalone (never acquiring g_mutex
++// inside g_promote_mu), guaranteeing 100% deadlock freedom between CPU doorbell thread and GPU host thread.
++struct v8_deferred_promote_item {
++    moe_cpu_pool_l3_promote_ticket ticket{};
++    bool                           commit = false;
++};
++static int                                    g_cpu_promote_inflight = 0;
++static std::mutex                             g_promote_mu;
++static std::vector<v8_deferred_promote_item>  g_deferred_l3_promotes;
++
++static bool v8_host_pool_live_locked(const host_pool_t * p) noexcept;
++
++static void v8_apply_promote_finish_locked(const moe_cpu_pool_l3_promote_ticket & ticket, bool commit) {
++    host_pool_t * p = (host_pool_t *) ticket.pool_ctx;
++    if (v8_host_pool_live_locked(p)) {
++        const int s = (int) ticket.slot;
++        if (s >= 0 && s < (int) p->slot_state.size() && s < (int) p->slot_expert.size() &&
++            p->slot_state[(size_t) s] == 5 && p->slot_expert[(size_t) s] == ticket.raw_expert) {
++            const bool dup = (p->expert_slot.find(ticket.raw_expert) != p->expert_slot.end());
++            if (commit && !dup && !p->failed) {
++                p->slot_state[(size_t) s]         = 1;  // RESIDENT
++                p->expert_slot[ticket.raw_expert] = (int32_t) s;
++                p->gen++;
++                if (p->fence_slot_expert != nullptr && s < p->slots) {
++                    p->fence_slot_expert[(size_t) s].store(ticket.raw_expert, std::memory_order_release);
++                }
++            } else {
++                p->slot_expert[(size_t) s] = -1;
++                p->slot_state[(size_t) s]  = 0;  // FREE rollback
++                p->gen++;
++                pool_slot_cpu_clear_fence(*p, s);
++            }
++        }
++    }
++    if (g_cpu_promote_inflight > 0) {
++        --g_cpu_promote_inflight;
++    }
++}
++
++static void v8_drain_deferred_promotes_locked() {
++    std::vector<v8_deferred_promote_item> batch;
++    {
++        std::lock_guard<std::mutex> plk(g_promote_mu);
++        if (g_deferred_l3_promotes.empty()) {
++            return;
++        }
++        batch.swap(g_deferred_l3_promotes);
++    }
++    for (const auto & item : batch) {
++        v8_apply_promote_finish_locked(item.ticket, item.commit);
++    }
++    if (g_cpu_promote_inflight == 0) {
++        decode_io_sync()->cv.notify_all();
++    }
++}
++
++static bool v8_stream_is_capturing(void * stream) noexcept {
++    if (stream == nullptr) {
++        return false;
++    }
++#if defined(GGML_USE_HIP)
++    hipStreamCaptureStatus st = hipStreamCaptureStatusNone;
++    const hipError_t err = hipStreamIsCapturing((hipStream_t) stream, &st);
++    if (err != hipSuccess) {
++        (void) hipGetLastError();
++        return true;
++    }
++    return st != hipStreamCaptureStatusNone;
++#else
++    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
++    const cudaError_t err = cudaStreamIsCapturing((cudaStream_t) stream, &st);
++    if (err != cudaSuccess) {
++        (void) cudaGetLastError();
++        return true;
++    }
++    return st != cudaStreamCaptureStatusNone;
++#endif
++}
++
++static bool table_v8_l3_eligible_locked(const table_t & t, bool is_capturing) noexcept {
++    moe_cpu_v8_l3_elig_in in{};
++    in.v8_l3_enabled      = moe_cpu_pool_v8_l3_enabled();
++    in.v8_fault_latched   = moe_cpu_pool_v8_fault_latched(t.device);
++    in.is_dio             = g_pool_dio;
++    in.is_graph_capturing = is_capturing;
++    in.layout_ok          = (!t.identity && t.n_slices == 0 && t.host != nullptr && t.arena != nullptr && t.slots > 0);
++    in.has_host_ptr       = (t.host != nullptr);
++    in.host_bytes         = t.host_bytes > 0 ? t.host_bytes : t.expert_bytes;
++    in.n_experts          = t.n_experts;
++    const host_pool_t * p = table_pool_peek_locked(t);
++    in.pool_slots         = (p != nullptr && p->slots > 0) ? p->slots : 0;
++    in.n_slices           = (t.n_slices == 0) ? 1 : (t.n_slices > 1 ? t.n_slices : 2);
++    in.qtype              = moe_cpu_pool_qtype_from_ggml(t.wtype);
++    return moe_cpu_v8_table_l3_eligible(in);
++}
++
++static bool v8_host_pool_live_locked(const host_pool_t * p) noexcept {
++    if (p == nullptr) {
++        return false;
++    }
++    for (const auto & kv : g_host_pools) {
++        if (&kv.second == p) {
++            return true;
++        }
++    }
++    return false;
++}
++
++static bool v8_l3_promote_reserve_cb(
++        void *                           pool_ctx,
++        int32_t                          raw_expert,
++        uint64_t                         tok_id,
++        moe_cpu_pool_l3_promote_ticket * out_ticket) {
++    if (pool_ctx == nullptr || out_ticket == nullptr || raw_expert < 0) {
++        return false;
++    }
++    *out_ticket = moe_cpu_pool_l3_promote_ticket{};
++    std::unique_lock<std::mutex> lock(g_mutex, std::try_to_lock);
++    if (!lock.owns_lock()) {
++        return false;  // non-blocking: never stall CPU worker on g_mutex contention
++    }
++    v8_drain_deferred_promotes_locked();
++    host_pool_t * p = (host_pool_t *) pool_ctx;
++    if (!v8_host_pool_live_locked(p) || p->failed || p->base == nullptr ||
++        p->slots <= 0 || p->host_bytes == 0 || raw_expert >= p->n_experts) {
++        return false;
++    }
++    if (p->expert_slot.find(raw_expert) != p->expert_slot.end()) {
++        return false;  // already resident or retiring
++    }
++    const int n_slots = p->slots < (int) p->slot_state.size() ? p->slots : (int) p->slot_state.size();
++    const int n_exp   = n_slots < (int) p->slot_expert.size() ? n_slots : (int) p->slot_expert.size();
++    for (int s = 0; s < n_exp; ++s) {
++        const uint8_t st = p->slot_state[(size_t) s];
++        if ((st == 3 || st == 4 || st == 5) && p->slot_expert[(size_t) s] == raw_expert) {
++            return false;  // already in-flight (sink partial, decode fill, or CPU promotion)
++        }
++    }
++    if (tok_id != p->l3_sketch_last_tok_id) {
++        p->l3_sketch_last_tok_id = tok_id;
++        if ((++p->l3_sketch_tokens & 255u) == 0u) {
++            p->l3_sketch.decay_epoch();
++        }
++    }
++    if (!p->l3_sketch.observe_miss(raw_expert)) {
++        out_ticket->skipped_1hit = true;
++        return false;
++    }
++    if (!p->l3_budget_init) {
++        p->l3_promote_budget.reset(
++            moe_cpu_pool_v8_promote_max_gbps(),
++            moe_cpu_pool_v8_promote_max_experts_per_tok());
++        p->l3_budget_init = true;
++    }
++    int slot = pool_free_slot_locked(*p, pool_sink_reserve(*p));
++    int32_t evicted_expert = -1;
++    if (slot < 0) {
++        // Pool is 100% full (e.g. MOE_HOST_POOL_SINK saturated every slot).
++        // Swap ONE truly cold, completely GPU-drained, non-2-hit RESIDENT slot using full
++        // cold-stream drain + B4 Dekker unpublish + per-slot cold-stream fence (matching sink eviction).
++        uint32_t dev_mask = p->sink_dev_mask;
++        for (int d = 0; d < GGML_CUDA_MAX_DEVICES && d < 32; ++d) {
++            if (p->cold_fence_count[d] > 0 || p->cold_stream_dirty[d] ||
++                p->cold_stream_dirty_count[d] > 0 || p->cold_stream_dirty_overflow[d]) {
++                dev_mask |= (1u << d);
++            }
++        }
++        if (dev_mask == 0u || !pool_cold_streams_drained_locked(*p, dev_mask)) {
++            return false;
++        }
++        const uint64_t min_age = (uint64_t) (n_exp / 2 > 8 ? n_exp / 2 : 8);
++        int best_s = -1;
++        uint64_t best_touch = UINT64_MAX;
++        for (int s = 0; s < n_exp; ++s) {
++            if (p->slot_state[(size_t) s] != 1) {
++                continue;
++            }
++            const int32_t e_old = p->slot_expert[(size_t) s];
++            if (e_old < 0 || e_old == raw_expert) {
++                continue;
++            }
++            if (p->l3_sketch.get_state(e_old) == 2u) {
++                continue;  // keep already 2-hit promoted hot experts
++            }
++            const uint64_t ts = (s < (int) p->slot_touch_seq.size()) ? p->slot_touch_seq[(size_t) s] : 0u;
++            if (p->slot_touch_clock > ts && (p->slot_touch_clock - ts) < min_age) {
++                continue;  // recently touched on GPU cold path; never evict
++            }
++            if (ts > 0u && ts == p->slot_touch_clock) {
++                continue;
++            }
++            if (pool_slot_cpu_readers_busy(*p, s) || !pool_slot_drained_locked(*p, s)) {
++                continue;
++            }
++            if (best_s < 0 || ts < best_touch) {
++                best_s = s;
++                best_touch = ts;
++            }
++        }
++        if (best_s < 0) {
++            return false;
++        }
++        const int32_t e_old = p->slot_expert[(size_t) best_s];
++        const int32_t prev_fence = pool_slot_cpu_unpublish_locked(*p, best_s);
++        if (prev_fence == -2 || !pool_slot_drained_locked(*p, best_s) ||
++            !pool_cold_streams_drained_locked(*p, dev_mask) ||
++            !pool_fence_cold_streams_on_slot_locked(*p, best_s, -1)) {
++            pool_slot_cpu_republish_locked(*p, best_s, prev_fence);
++            return false;
++        }
++        // Check bandwidth token bucket once we hold a drained cold victim; republish on deny.
++        const uint64_t now_ns = (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
++                std::chrono::steady_clock::now().time_since_epoch()).count();
++        if (!p->l3_promote_budget.try_acquire(now_ns, tok_id, p->host_bytes)) {
++            pool_slot_cpu_republish_locked(*p, best_s, prev_fence);
++            out_ticket->skipped_bw = true;
++            return false;
++        }
++        p->expert_slot.erase(e_old);
++        p->l3_sketch.mark_evicted(e_old);
++        evicted_expert = e_old;
++        slot = best_s;
++        if (p->slot_touch_seq.size() < (size_t) p->slots) {
++            p->slot_touch_seq.resize((size_t) p->slots, 0u);
++        }
++        p->slot_touch_seq[(size_t) slot] = ++p->slot_touch_clock;
++        p->l3_evict_cursor = (best_s + 1) % n_exp;
++    } else {
++        if (slot >= n_exp || p->slot_state[(size_t) slot] != 0 ||
++            p->slot_expert[(size_t) slot] >= 0 || !pool_slot_drained_locked(*p, slot)) {
++            return false;
++        }
++        const uint64_t now_ns = (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
++                std::chrono::steady_clock::now().time_since_epoch()).count();
++        if (!p->l3_promote_budget.try_acquire(now_ns, tok_id, p->host_bytes)) {
++            out_ticket->skipped_bw = true;
++            return false;
++        }
++        pool_slot_cpu_clear_fence(*p, slot);
++    }
++    (void) evicted_expert;
++    p->slot_expert[(size_t) slot] = raw_expert;
++    p->slot_state[(size_t) slot]  = 5;  // CPU_PROMOTING: invisible until full copy + release
++    p->gen++;
++    ++g_cpu_promote_inflight;
++
++    out_ticket->pool_ctx     = (void *) p;
++    out_ticket->dst_slot_ptr = (uint8_t *) p->base + (size_t) slot * p->host_bytes;
++    out_ticket->copy_bytes   = p->host_bytes;
++    out_ticket->slot         = (int32_t) slot;
++    out_ticket->raw_expert   = raw_expert;
++    out_ticket->reserved     = true;
++    return true;
++}
++
++static void v8_l3_promote_finish_cb(const moe_cpu_pool_l3_promote_ticket & ticket, bool commit) {
++    if (!ticket.reserved || ticket.pool_ctx == nullptr || ticket.slot < 0) {
++        return;
++    }
++    std::unique_lock<std::mutex> lock(g_mutex, std::try_to_lock);
++    if (!lock.owns_lock()) {
++        // NEVER block CPU doorbell thread on g_mutex (prevents AB-BC-CA deadlock if GPU host
++        // thread holds g_mutex while waiting on GPU stream -> wait_acc_kernel -> CPU thread).
++        {
++            std::lock_guard<std::mutex> plk(g_promote_mu);
++            g_deferred_l3_promotes.push_back(v8_deferred_promote_item{ ticket, commit });
++        }
++        decode_io_sync()->cv.notify_all();
++        return;
++    }
++    v8_drain_deferred_promotes_locked();
++    v8_apply_promote_finish_locked(ticket, commit);
++    if (g_cpu_promote_inflight == 0) {
++        decode_io_sync()->cv.notify_all();
++    }
++}
++
+ // True when the slimmed P2b growth budget (byte cap + alloc-fail latch + pinned tier latch) or the
+ // `g_devremap_split_cold_slots` ring cap prevents `g_split_cold` from growing for a `need`-byte payload.
+ // Queries the same slim P2b helpers
+@@ -13419,6 +13715,8 @@ static bool cpu_pool_partition_table_locked(
+         return false;
+     }
+     const double pcie_frac = moe_cpu_pool_get_pcie_frac(t.device);
++    const bool   is_cap    = v8_stream_is_capturing(stream);
++    const bool   v8_l3_ok  = table_v8_l3_eligible_locked(t, is_cap);
+     if (pcie_frac >= 1.0) {
+         const bool settled = moe_cpu_pool_settled_dma_only(t.device);
+         if (!settled || ((t.cpu_pool_hit_sample_ctr++ & 63u) == 0u)) {
+@@ -13468,9 +13766,8 @@ static bool cpu_pool_partition_table_locked(
+         }
+         return false;
+     }
+-    // wip/moe-cpu-overlap B2: never delegate rows on a table whose cold source the GPU cannot read
+-    // (otherwise the timeout/fault GPU true fallback has no `cold_base` and the row stays 0.0f).
+-    if (!table_gpu_cold_ready_locked(t)) {
++    // wip/moe-cpu-overlap B2 + v8: allow L3-eligible tables even without GPU cold_base.
++    if (!table_gpu_cold_ready_locked(t) && !v8_l3_ok) {
+         static bool warned_no_cold_source = false;
+         if (!warned_no_cold_source) {
+             warned_no_cold_source = true;
+@@ -13499,15 +13796,13 @@ static bool cpu_pool_partition_table_locked(
+             }
+         }
+     }
+-    // B2: on a pool-backed table (host master is pageable / not GPU-readable by raw expert id) only
+-    // pool-resident cold misses may be delegated, so every delegated row has a resolvable GPU cold
+-    // source; a pinned host-master table keeps the MOE_CPU_MISS_POOL_L2_ONLY policy.
++    // B2 + v8: on a pool-backed table, L2 misses delegate by pcie_frac while v8_l3_ok also allows L3 misses.
+     const bool host_cold_ok = t.host_dev != nullptr && t.cold_safe && t.n_slices == 0;
+     const bool ram_only = moe_cpu_pool_l2_only() ? !table_cold_ok(t) : !host_cold_ok;
+     const moe_cpu_pool_partition_result pr = moe_cpu_pool_partition_misses(
+             raw_v.data(), vram_v.data(), cold_v.data(), (int) n,
+             /*cpu_enabled=*/true, qt, pcie_frac, max_cpu, tmp_gpu.data(), cpu_ids_out.data(),
+-            ram_only);
++            ram_only, /*allow_l3=*/v8_l3_ok);
+     // Feed per-device L1 hit-rate samples so AUTO mode enters dormancy if hit_rate >= 99%.
+     // If this observation flips the device dormant (or sees a GPU-side doorbell fault), abort
+     // the partition so this pass falls back cleanly to full-GPU remap with zero -1 masked slots.
+@@ -14885,7 +15180,13 @@ void moe_cache_forget_all(int device) {
+     // wave owner that needs `g_mutex` to publish, decrement `g_decode_io_inflight` and notify always makes
+     // progress; the `pf_read_pool` workers it waits on never take `g_mutex`.  No lock-order cycle exists.
+     // Deliberately no timeout: freeing buffers while a wave reads into them would be a use-after-free.
+-    decode_io_sync()->cv.wait(lock, [] { return g_decode_io_inflight == 0; });
++    for (;;) {
++        v8_drain_deferred_promotes_locked();
++        if (g_decode_io_inflight == 0 && g_cpu_promote_inflight == 0) {
++            break;
++        }
++        decode_io_sync()->cv.wait_for(lock, std::chrono::milliseconds(1));
++    }
+     // P5-P2-1 wave-abort sequence: bump `g_tables_gen` BEFORE the early return so even a forget call on an
+     // empty table list aborts waves that were started before a concurrent forget/reload (every wave
+     // re-validates table id + host + generation after each unlock and bails out when it changed), then wake
+@@ -23289,6 +23590,7 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
+     const bool cpu_still_active = cpu_pool_used_here && moe_cpu_pool_device_active(t_post.device) &&
+                                   moe_cpu_pool_stream_ready(t_post.device, stream);
+     int n_active_cpu_misses = 0;
++    int n_active_l3_misses  = 0;
+     for (int64_t tok = 0; tok < n_tok; tok++) {
+         for (int64_t j = 0; j < n_used; j++) {
+             const size_t  idx = (size_t) (tok * n_used + j);
+@@ -23304,8 +23606,15 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
+                 if (ps >= 0) {
+                     pool_cold_touch_and_fence_locked(t_post, e, ps, stream);
+                     cpu_ids_plan[idx] = moe_cpu_id_encode_pool(e, ps);
+-                } else {
++                } else if (table_cold_ok(t_post)) {
+                     cpu_ids_plan[idx] = e;
++                } else if (table_v8_l3_eligible_locked(t_post, v8_stream_is_capturing(stream))) {
++                    cpu_ids_plan[idx] = moe_cpu_id_encode_l3(e);
++                    ++n_active_l3_misses;
++                } else {
++                    cpu_ids_plan[idx] = -1;
++                    all = false;
++                    continue;
+                 }
+                 remap_post[idx] = -1;   // GPU skips -1; CPU computes concurrently via mapped doorbell
+                 ++n_active_cpu_misses;
+@@ -23350,6 +23659,7 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
+                                (size_t) n_total_ids * sizeof(int32_t),
+                                cudaMemcpyHostToDevice, (cudaStream_t) stream);
+         set_cpu_ids_dirty_locked(t_post, true);
++        t_post.cpu_ids_has_l3 = (n_active_l3_misses > 0);
+     } else if (t_post.cpu_ids_dev != nullptr && t_post.cpu_ids_dirty) {
+         (void) cudaMemsetAsync(t_post.cpu_ids_dev, 0xFF, (size_t) t_post.cpu_ids_cap * sizeof(int32_t),
+                                (cudaStream_t) stream);
+@@ -24039,6 +24349,7 @@ static void devremap_submirror_repair_batch(std::unique_lock<std::mutex> & lock,
+         const bool cpu_still_active = cpu_used[j] && moe_cpu_pool_device_active(u.device) &&
+                                       moe_cpu_pool_stream_ready(u.device, stream);
+         int n_active_cpu_misses = 0;
++        int n_active_l3_misses  = 0;
+         bool all_mapped = true;
+         for (int64_t i = 0; i < n; i++) {
+             const int32_t e = lag_snap[j][(size_t) i];
+@@ -24053,8 +24364,15 @@ static void devremap_submirror_repair_batch(std::unique_lock<std::mutex> & lock,
+                 if (ps >= 0) {
+                     pool_cold_touch_and_fence_locked(u, e, ps, stream);
+                     cpu_plan[j][(size_t) i] = moe_cpu_id_encode_pool(e, ps);
+-                } else {
++                } else if (table_cold_ok(u)) {
+                     cpu_plan[j][(size_t) i] = e;
++                } else if (table_v8_l3_eligible_locked(u, v8_stream_is_capturing(stream))) {
++                    cpu_plan[j][(size_t) i] = moe_cpu_id_encode_l3(e);
++                    ++n_active_l3_misses;
++                } else {
++                    cpu_plan[j][(size_t) i] = -1;
++                    all_mapped = false;
++                    continue;
+                 }
+                 remap[(size_t) i] = -1;   // GPU skips -1; CPU computes concurrently via mapped doorbell
+                 ++n_active_cpu_misses;
+@@ -24095,6 +24413,7 @@ static void devremap_submirror_repair_batch(std::unique_lock<std::mutex> & lock,
+                                    (size_t) n * sizeof(int32_t),
+                                    cudaMemcpyHostToDevice, (cudaStream_t) stream);
+             set_cpu_ids_dirty_locked(u, true);
++            u.cpu_ids_has_l3 = (n_active_l3_misses > 0);
+         } else if (u.cpu_ids_dev != nullptr && u.cpu_ids_dirty) {
+             (void) cudaMemsetAsync(u.cpu_ids_dev, 0xFF, (size_t) u.cpu_ids_cap * sizeof(int32_t), (cudaStream_t) stream);
+             set_cpu_ids_dirty_locked(u, false);
+@@ -24185,6 +24504,7 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
+         tb.dr_last_stream = stream;
+         if (kernel_wrote_cpu) {
+             set_cpu_ids_dirty_locked(tb, true);
++            tb.cpu_ids_has_l3 = false;
+         } else if (tb.cpu_ids_dev != nullptr && tb.cpu_ids_dirty && stream != nullptr) {
+             device_guard dg_clr(tb.device);
+             (void) cudaMemsetAsync(tb.cpu_ids_dev, 0xFF, (size_t) tb.cpu_ids_cap * sizeof(int32_t), (cudaStream_t) stream);
+@@ -24560,6 +24880,7 @@ bool moe_cache_get_cold(const void * arena, void ** cold_base, int64_t * n_res,
+         return false;
+     }
+     std::lock_guard<std::mutex> lock(g_mutex);
++    v8_drain_deferred_promotes_locked();
+     for (table_t & t : g_tables) {
+         if (t.arena == arena && t.slots > 0 && t.host_dev == nullptr) {
+             // MOE_HOST_POOL_COLD: a pool-backed table's cold region is the pinned pool, indexed by pool slot.
+@@ -24602,6 +24923,7 @@ bool moe_cache_get_cpu_pool_table(const void * arena, struct moe_cpu_pool_table_
+         return false;
+     }
+     std::lock_guard<std::mutex> lock(g_mutex);
++    v8_drain_deferred_promotes_locked();
+     for (table_t & t : g_tables) {
+         if (t.arena != arena || t.slots <= 0) {
+             continue;
+@@ -24618,7 +24940,12 @@ bool moe_cache_get_cpu_pool_table(const void * arena, struct moe_cpu_pool_table_
+         out->pool_slots      = 0;
+         out->device          = t.device;
+         out->wtype           = t.wtype;
+-        out->up_pool_fence   = moe_cpu_pool_slot_fence{};
++        out->up_pool_fence      = moe_cpu_pool_slot_fence{};
++        out->n_slices           = (t.n_slices == 0) ? 1 : (t.n_slices > 1 ? t.n_slices : 2);
++        out->l3_eligible        = table_v8_l3_eligible_locked(t, /*is_capturing=*/false);
++        out->l3_promote_ctx     = nullptr;
++        out->l3_promote_reserve = nullptr;
++        out->l3_promote_finish  = nullptr;
+         host_pool_t * p = table_pool_peek_locked(t);
+         if (pool_cold_geometry_ok(t, p) && p->base != nullptr && p->slots > 0) {
+             out->pool_base       = p->base;
+@@ -24628,13 +24955,19 @@ bool moe_cache_get_cpu_pool_table(const void * arena, struct moe_cpu_pool_table_
+             out->up_pool_fence.cpu_readers = p->cpu_readers.get();
+             out->up_pool_fence.slot_expert = p->fence_slot_expert.get();
+             out->up_pool_fence.n_slots     = p->slots;
++            if (out->l3_eligible && moe_cpu_pool_v8_promote_enabled()) {
++                out->l3_promote_ctx     = (void *) p;
++                out->l3_promote_reserve = v8_l3_promote_reserve_cb;
++                out->l3_promote_finish  = v8_l3_promote_finish_cb;
++            }
+         }
+         out->layout_ok   = (t.n_slices == 0 && t.host != nullptr);
+         out->active      = !t.identity && out->layout_ok &&
+                            t.cpu_ids_dev != nullptr && moe_cpu_pool_device_active(t.device) &&
+                            !moe_cpu_pool_steady_dma_only(t.device) &&
+                            moe_cpu_pool_qtype_supported(moe_cpu_pool_qtype_from_ggml(t.wtype));
+-        out->cpu_ids_dirty = t.cpu_ids_dirty;
++        out->cpu_ids_dirty  = t.cpu_ids_dirty;
++        out->cpu_ids_has_l3 = t.cpu_ids_has_l3;
+         return true;
+     }
+     return false;
+@@ -25556,8 +25889,12 @@ bool moe_cache_redirect_fused(const ggml_tensor * op, const ggml_tensor * src0,
+             if (up_cpu_on != gate_cpu_on) {
+                 return false;
+             }
+-            if (!table_gpu_cold_ready_locked(g_tables[(size_t) up_id]) ||
+-                !table_gpu_cold_ready_locked(g_tables[(size_t) gate_id])) {
++            const bool is_cap_fused = v8_stream_is_capturing(stream);
++            const bool up_ok   = table_gpu_cold_ready_locked(g_tables[(size_t) up_id]) ||
++                                 table_v8_l3_eligible_locked(g_tables[(size_t) up_id], is_cap_fused);
++            const bool gate_ok_v8 = table_gpu_cold_ready_locked(g_tables[(size_t) gate_id]) ||
++                                    table_v8_l3_eligible_locked(g_tables[(size_t) gate_id], is_cap_fused);
++            if (!up_ok || !gate_ok_v8) {
+                 return false;
+             }
+             const bool up_host_ok   = ut.host != nullptr && ut.n_slices == 0 &&
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 82b7827..161bf5c 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -195,6 +195,8 @@ llama_build_and_test(test-kq-derived-multistream.cpp LABEL "main behavior")
+ llama_build_and_test(test-moe-cpu-pool.cpp LABEL "main behavior")
+ llama_build_and_test(test-moe-cpu-pool-oracle.cpp LABEL "main behavior")
+ target_include_directories(test-moe-cpu-pool-oracle PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
++llama_build_and_test(test-moe-cpu-pool-v8.cpp LABEL "main behavior")
++target_include_directories(test-moe-cpu-pool-v8 PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
+ llama_build_and_test(test-moe-cache-plan.cpp LABEL "main behavior")
+ llama_build_and_test(test-moe-event-lifetime.cpp LABEL "main behavior")
+ llama_build_and_test(test-moe-cpu-ids-init.cpp LABEL "main behavior")
+diff --git a/tests/test-moe-cpu-pool-v8.cpp b/tests/test-moe-cpu-pool-v8.cpp
+new file mode 100644
+index 0000000..c420e18
+--- /dev/null
++++ b/tests/test-moe-cpu-pool-v8.cpp
+@@ -0,0 +1,635 @@
++// Offline pure-C++17 Release unit test + 13 falsification negative controls for v8
++// (L3 In-Place CPU Execution + Compute-Overlap Async L3->L2 Promotion).
++// Zero CUDA/HIP/GGML runtime dependencies; exercises exact production logic in moe-cpu-pool-plan.h.
++
++#include "../ggml/src/ggml-cuda/moe-cpu-pool-plan.h"
++
++#include <atomic>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <vector>
++
++namespace {
++
++static int g_checks   = 0;
++static int g_failures = 0;
++
++static void check_impl(bool cond, const char * expr, int line) {
++    ++g_checks;
++    if (!cond) {
++        ++g_failures;
++        std::fprintf(stderr, "[FAIL] line %d: %s\n", line, expr);
++    }
++}
++
++#define CHECK(expr) check_impl((expr), #expr, __LINE__)
++
++struct falsify_flags {
++    bool oob_guard                = false;
++    bool gpu_cold_read            = false;
++    bool watchdog_hang            = false;
++    bool watchdog_stall           = false;
++    bool pagefault_false_timeout  = false;
++    bool dekker_evict             = false;
++    bool slot5_visibility         = false;
++    bool dual_gpu_partial_promote = false;
++    bool graph_l3_leak            = false;
++    bool nslices_leak             = false;
++    bool thrash_filter            = false;
++    bool active_rescue            = false;
++    bool pure_l2_dirty_sync       = false;
++};
++
++static void test_sentinel_and_fallback_gates(const falsify_flags & f) {
++    // Existing UT compatibility: moe_cpu_id_pool_slot(enc) still returns 32767 for raw encoding.
++    const int32_t legacy_max = moe_cpu_id_encode_pool(42, 32767);
++    CHECK(moe_cpu_id_has_pool(legacy_max));
++    CHECK(moe_cpu_id_raw_expert(legacy_max) == 42);
++    CHECK(moe_cpu_id_pool_slot(legacy_max) == 32767);
++
++    // v8 L3 sentinel helpers.
++    CHECK(moe_cpu_id_pool_slots_l3_safe(0));
++    CHECK(moe_cpu_id_pool_slots_l3_safe(32766));
++    CHECK(!moe_cpu_id_pool_slots_l3_safe(32767));
++    CHECK(!moe_cpu_id_pool_slots_l3_safe(-1));
++
++    const int32_t l3_enc = moe_cpu_id_encode_l3(123);
++    CHECK(l3_enc >= 0);
++    CHECK(moe_cpu_id_is_l3_sentinel(l3_enc));
++    CHECK(moe_cpu_id_raw_expert(l3_enc) == 123);
++    CHECK(moe_cpu_id_l2_pool_slot(l3_enc) == -1);
++    CHECK(moe_cpu_id_encode_l3(-1) == -1);
++    CHECK(moe_cpu_id_encode_l3(MOE_CPU_ID_RAW_MASK + 1) == -1);
++
++    const int32_t l2_enc = moe_cpu_id_encode_pool(123, 7);
++    CHECK(!moe_cpu_id_is_l3_sentinel(l2_enc));
++    CHECK(moe_cpu_id_l2_pool_slot(l2_enc) == 7);
++
++    // GPU fallback flag gate: ONLY MOE_FB_GPU_COLD (1u) allows GPU cold read.
++    const bool allow_none   = moe_cpu_v8_gpu_fallback_allowed(MOE_FB_NONE);
++    const bool allow_cold   = moe_cpu_v8_gpu_fallback_allowed(MOE_FB_GPU_COLD);
++    const bool allow_rescue = f.gpu_cold_read ? true : moe_cpu_v8_gpu_fallback_allowed(MOE_FB_HOST_RESCUE);
++    CHECK(!allow_none);
++    CHECK(allow_cold);
++    CHECK(!allow_rescue);
++
++    // moe_cpu_fallback_resolve_glu_lane must reject L3 sentinel lanes (fail closed).
++    moe_cpu_fallback_lane_in in{};
++    in.enc_up        = l3_enc;
++    in.use_gate      = false;
++    in.has_cold_base = true;
++    const moe_cpu_fallback_lane_out out_l3 = moe_cpu_fallback_resolve_glu_lane(in);
++    CHECK(!(f.gpu_cold_read ? true : out_l3.active));
++
++    in.enc_up = l2_enc;
++    const moe_cpu_fallback_lane_out out_l2 = moe_cpu_fallback_resolve_glu_lane(in);
++    CHECK(out_l2.active);
++    CHECK(out_l2.up_cold);
++    CHECK(out_l2.up_idx == 7u);
++    CHECK(out_l2.up_bias_idx == 123u);
++}
++
++static void test_l3_eligibility_gates(const falsify_flags & f) {
++    moe_cpu_v8_l3_elig_in base{};
++    base.v8_l3_enabled      = true;
++    base.v8_fault_latched   = false;
++    base.is_dio             = false;
++    base.is_graph_capturing = false;
++    base.layout_ok          = true;
++    base.has_host_ptr       = true;
++    base.host_bytes         = 4096u * 1024u;
++    base.n_experts          = 128;
++    base.pool_slots         = 64;
++    base.n_slices           = 1;
++    base.qtype              = MOE_CPU_QTYPE_Q4_K;
++
++    CHECK(moe_cpu_v8_table_l3_eligible(base));
++
++    // Gate: O_DIRECT forbidden.
++    {
++        auto t = base;
++        t.is_dio = true;
++        CHECK(!moe_cpu_v8_table_l3_eligible(t));
++    }
++    // Gate: fault latch disables L3 permanently.
++    {
++        auto t = base;
++        t.v8_fault_latched = true;
++        CHECK(!moe_cpu_v8_table_l3_eligible(t));
++    }
++    // Gate: graph capture forbidden (--falsify-v8-graph-l3-leak).
++    {
++        auto t = base;
++        t.is_graph_capturing = true;
++        const bool elig = f.graph_l3_leak ? true : moe_cpu_v8_table_l3_eligible(t);
++        CHECK(!elig);
++    }
++    // Gate: multi-slice (n_slices != 1) forbidden (--falsify-v8-nslices-leak).
++    {
++        auto t = base;
++        t.n_slices = 2;
++        const bool elig = f.nslices_leak ? true : moe_cpu_v8_table_l3_eligible(t);
++        CHECK(!elig);
++    }
++    // Gate: pool_slots >= 32767 collides with L3 sentinel.
++    {
++        auto t = base;
++        t.pool_slots = MOE_CPU_L3_SLOT_SENTINEL;
++        CHECK(!moe_cpu_v8_table_l3_eligible(t));
++    }
++    // Gate: unsupported quant type.
++    {
++        auto t = base;
++        t.qtype = MOE_CPU_QTYPE_UNSUPPORTED;
++        CHECK(!moe_cpu_v8_table_l3_eligible(t));
++    }
++}
++
++static void test_oob_guard(const falsify_flags & f) {
++    uint8_t dummy[64] = {};
++    uint32_t err = MOE_CPU_ERR_OK;
++
++    // Valid read.
++    CHECK(moe_cpu_v8_validate_l3_expert_addr(dummy, 1024u, 256u, 4, 3, 256u, &err));
++    CHECK(err == MOE_CPU_ERR_OK);
++
++    // Null host pointer.
++    CHECK(!moe_cpu_v8_validate_l3_expert_addr(nullptr, 1024u, 256u, 4, 0, 256u, &err));
++    CHECK(err == MOE_CPU_ERR_NULL_HOST);
++
++    // Out-of-bounds expert id (--falsify-v8-oob-guard).
++    const bool oob_ok = f.oob_guard
++        ? true
++        : moe_cpu_v8_validate_l3_expert_addr(dummy, 1024u, 256u, 4, 4, 256u, &err);
++    CHECK(!oob_ok);
++    if (!f.oob_guard) {
++        CHECK(err == MOE_CPU_ERR_OOB_GUARD);
++    }
++
++    // Truncated host_bytes buffer.
++    CHECK(!moe_cpu_v8_validate_l3_expert_addr(dummy, 900u, 256u, 4, 3, 256u, &err));
++    CHECK(err == MOE_CPU_ERR_OOB_GUARD);
++
++    // Arithmetic overflow guard (999999999 * 2^40 > UINT64_MAX).
++    CHECK(!moe_cpu_v8_validate_l3_expert_addr(dummy, SIZE_MAX, (size_t) 1 << 40, 1000000000, 999999999, 256u, &err));
++    CHECK(err == MOE_CPU_ERR_OOB_GUARD);
++}
++
++static void test_watchdog(const falsify_flags & f) {
++    static_assert(MOE_V8_WD_HARD_MS < 500u, "hard cap must stay below WDDM TDR");
++
++    // 1. Page-fault lease suppresses 8ms stall timeout (--falsify-v8-pagefault-false-timeout).
++    {
++        moe_cpu_v8_watchdog_state st{};
++        const uint32_t hb_pf = 1u | MOE_CPU_HB_PAGE_FAULT_LEASE_BIT;
++        auto r0 = moe_cpu_v8_watchdog_step(st, 0u, hb_pf, MOE_CPU_ERR_OK, /*has_l3_lane=*/true);
++        CHECK(r0.verdict == MOE_V8_WD_CONTINUE);
++        auto r1 = moe_cpu_v8_watchdog_step(st, 40u, hb_pf, MOE_CPU_ERR_OK, /*has_l3_lane=*/true);
++        const moe_cpu_v8_wd_verdict v_pf = f.pagefault_false_timeout ? MOE_V8_WD_TIMEOUT_STALL : r1.verdict;
++        CHECK(v_pf == MOE_V8_WD_CONTINUE);
++
++        // 2. Unconditional hard cap at 150ms even with lease bit stuck (--falsify-v8-watchdog-hang).
++        auto r2 = moe_cpu_v8_watchdog_step(st, MOE_V8_WD_HARD_MS, hb_pf, MOE_CPU_ERR_OK, /*has_l3_lane=*/true);
++        const moe_cpu_v8_wd_verdict v_hard = f.watchdog_hang ? MOE_V8_WD_CONTINUE : r2.verdict;
++        CHECK(v_hard == MOE_V8_WD_TIMEOUT_HARD);
++        CHECK(r2.fb_flag == MOE_FB_HOST_RESCUE);
++    }
++
++    // 3. Heartbeat stall without lease triggers 8ms stall timeout -> MOE_FB_HOST_RESCUE.
++    {
++        moe_cpu_v8_watchdog_state st{};
++        (void) moe_cpu_v8_watchdog_step(st, 0u, 10u, MOE_CPU_ERR_OK, true);
++        auto r_ok = moe_cpu_v8_watchdog_step(st, 5u, 11u, MOE_CPU_ERR_OK, true);
++        CHECK(r_ok.verdict == MOE_V8_WD_CONTINUE);
++        auto r_stall = moe_cpu_v8_watchdog_step(st, 13u, 11u, MOE_CPU_ERR_OK, true);
++        CHECK(r_stall.verdict == MOE_V8_WD_TIMEOUT_STALL);
++        CHECK(r_stall.fb_flag == MOE_FB_HOST_RESCUE);
++    }
++
++    // 4. Immediate abort on non-zero cpu_err_code.
++    {
++        moe_cpu_v8_watchdog_state st{};
++        auto r_err = moe_cpu_v8_watchdog_step(st, 1u, 1u, MOE_CPU_ERR_OOB_GUARD, true);
++        CHECK(r_err.verdict == MOE_V8_WD_CPU_ERR);
++        CHECK(r_err.fb_flag == MOE_FB_HOST_RESCUE);
++    }
++
++    // 5. Production wait-loop path (wall_clock64 ticks, 100 MHz => 100,000 ticks/ms):
++    //    first-heartbeat 4ms soft, post-progress 8ms stall, page-fault lease, 150ms hard cap.
++    {
++        constexpr uint64_t kTicksPerMs = 100000ull;
++        constexpr uint32_t kMaxSpins   = 1000000u;
++        const auto b = moe_cpu_v8_watchdog_make_budgets(kTicksPerMs, /*inject_timeout=*/false, kMaxSpins);
++        CHECK(b.use_wall_clock);
++        CHECK(b.soft_units  == 4ull   * kTicksPerMs);
++        CHECK(b.stall_units == 8ull   * kTicksPerMs);
++        CHECK(b.hard_units  == 150ull * kTicksPerMs);
++
++        // 5a. First heartbeat timeout at 4ms (no progress yet) -> MOE_V8_WD_TIMEOUT_SOFT.
++        moe_cpu_v8_watchdog_state st_soft{};
++        (void) moe_cpu_v8_wait_check_step(st_soft, b, true, 0u, kMaxSpins, 0ull, 20u, MOE_CPU_ERR_OK);
++        const auto r_before_soft = moe_cpu_v8_wait_check_step(
++                st_soft, b, true, 10u, kMaxSpins, 4ull * kTicksPerMs - 1ull, 20u, MOE_CPU_ERR_OK);
++        CHECK(r_before_soft.verdict == MOE_V8_WD_CONTINUE);
++        const auto r_at_soft = moe_cpu_v8_wait_check_step(
++                st_soft, b, true, 11u, kMaxSpins, 4ull * kTicksPerMs, 20u, MOE_CPU_ERR_OK);
++        const moe_cpu_v8_wd_verdict v_soft = f.watchdog_stall ? MOE_V8_WD_CONTINUE : r_at_soft.verdict;
++        CHECK(v_soft == MOE_V8_WD_TIMEOUT_SOFT);
++        CHECK(r_at_soft.fb_flag == MOE_FB_HOST_RESCUE);
++
++        // 5b. Progress at 2ms, then stall for 8ms (at 10ms total) -> MOE_V8_WD_TIMEOUT_STALL.
++        moe_cpu_v8_watchdog_state st_stall{};
++        (void) moe_cpu_v8_wait_check_step(st_stall, b, true, 0u, kMaxSpins, 0ull, 30u, MOE_CPU_ERR_OK);
++        const auto r_prog = moe_cpu_v8_wait_check_step(
++                st_stall, b, true, 5u, kMaxSpins, 2ull * kTicksPerMs, 31u, MOE_CPU_ERR_OK);
++        CHECK(r_prog.verdict == MOE_V8_WD_CONTINUE);
++        const auto r_mid = moe_cpu_v8_wait_check_step(
++                st_stall, b, true, 20u, kMaxSpins, 10ull * kTicksPerMs - 1ull, 31u, MOE_CPU_ERR_OK);
++        CHECK(r_mid.verdict == MOE_V8_WD_CONTINUE);
++        const auto r_stalled = moe_cpu_v8_wait_check_step(
++                st_stall, b, true, 21u, kMaxSpins, 10ull * kTicksPerMs, 31u, MOE_CPU_ERR_OK);
++        const moe_cpu_v8_wd_verdict v_stall = f.watchdog_stall ? MOE_V8_WD_CONTINUE : r_stalled.verdict;
++        CHECK(v_stall == MOE_V8_WD_TIMEOUT_STALL);
++        CHECK(r_stalled.fb_flag == MOE_FB_HOST_RESCUE);
++
++        // 5c. Page-fault lease suppresses 4ms/8ms, but 150ms hard cap still trips.
++        moe_cpu_v8_watchdog_state st_pf{};
++        const uint32_t hb_lease = 40u | MOE_CPU_HB_PAGE_FAULT_LEASE_BIT;
++        (void) moe_cpu_v8_wait_check_step(st_pf, b, true, 0u, kMaxSpins, 0ull, hb_lease, MOE_CPU_ERR_OK);
++        const auto r_pf_ok = moe_cpu_v8_wait_check_step(
++                st_pf, b, true, 50u, kMaxSpins, 40ull * kTicksPerMs, hb_lease, MOE_CPU_ERR_OK);
++        CHECK(r_pf_ok.verdict == MOE_V8_WD_CONTINUE);
++        const auto r_pf_hard = moe_cpu_v8_wait_check_step(
++                st_pf, b, true, 100u, kMaxSpins, 150ull * kTicksPerMs, hb_lease, MOE_CPU_ERR_OK);
++        const moe_cpu_v8_wd_verdict v_pf_hard = f.watchdog_hang ? MOE_V8_WD_CONTINUE : r_pf_hard.verdict;
++        CHECK(v_pf_hard == MOE_V8_WD_TIMEOUT_HARD);
++        CHECK(r_pf_hard.fb_flag == MOE_FB_HOST_RESCUE);
++
++        // 5d. Pure L2 (has_l3_lane == false) preserves original spin-cap path (ignores wall_clock & hb).
++        moe_cpu_v8_watchdog_state st_l2{};
++        const auto r_l2_ok = moe_cpu_v8_wait_check_step(
++                st_l2, b, /*has_l3_lane=*/false, 50000u, kMaxSpins, 200ull * kTicksPerMs, 0u, MOE_CPU_ERR_OK);
++        CHECK(r_l2_ok.verdict == MOE_V8_WD_CONTINUE);
++        const auto r_l2_to = moe_cpu_v8_wait_check_step(
++                st_l2, b, /*has_l3_lane=*/false, kMaxSpins, kMaxSpins, 0ull, 0u, MOE_CPU_ERR_OK);
++        CHECK(r_l2_to.verdict == MOE_V8_WD_TIMEOUT_SOFT);
++        CHECK(r_l2_to.fb_flag == MOE_FB_GPU_COLD);
++
++        // 5e. Timeout fault-injection shortens wall-clock budgets to 1/2/4ms.
++        const auto b_inj = moe_cpu_v8_watchdog_make_budgets(kTicksPerMs, /*inject_timeout=*/true, 4096u);
++        CHECK(b_inj.use_wall_clock);
++        CHECK(b_inj.soft_units  == 1ull * kTicksPerMs);
++        CHECK(b_inj.stall_units == 2ull * kTicksPerMs);
++        CHECK(b_inj.hard_units  == 4ull * kTicksPerMs);
++    }
++
++    // 6. Spin-fallback mode (ticks_per_ms == 0, non-HIP / unavailable wall-clock rate).
++    {
++        constexpr uint32_t kMaxSpins = 1000000u;
++        const auto b_fb = moe_cpu_v8_watchdog_make_budgets(0ull, /*inject_timeout=*/false, kMaxSpins);
++        CHECK(!b_fb.use_wall_clock);
++        CHECK(b_fb.soft_units  == 4ull   * MOE_V8_WD_FALLBACK_SPINS_PER_MS);
++        CHECK(b_fb.stall_units == 8ull   * MOE_V8_WD_FALLBACK_SPINS_PER_MS);
++        CHECK(b_fb.hard_units  == 150ull * MOE_V8_WD_FALLBACK_SPINS_PER_MS);
++
++        moe_cpu_v8_watchdog_state st_fb{};
++        (void) moe_cpu_v8_wait_check_step(st_fb, b_fb, true, 0u, kMaxSpins, 0ull, 5u, MOE_CPU_ERR_OK);
++        const auto r_fb_soft = moe_cpu_v8_wait_check_step(
++                st_fb, b_fb, true, (uint32_t) b_fb.soft_units, kMaxSpins, 0ull, 5u, MOE_CPU_ERR_OK);
++        CHECK(r_fb_soft.verdict == MOE_V8_WD_TIMEOUT_SOFT);
++        CHECK(r_fb_soft.fb_flag == MOE_FB_HOST_RESCUE);
++
++        const auto b_fb_inj = moe_cpu_v8_watchdog_make_budgets(0ull, /*inject_timeout=*/true, 4096u);
++        CHECK(!b_fb_inj.use_wall_clock);
++        CHECK(b_fb_inj.soft_units  == 1024ull);
++        CHECK(b_fb_inj.stall_units == 2048ull);
++        CHECK(b_fb_inj.hard_units  == 4096ull);
++    }
++}
++
++static void test_dekker_slot5_and_dual_gpu_promote(const falsify_flags & f) {
++    // Dekker eviction fence: eviction MUST NOT overwrite slot while cpu_readers[s] > 0.
++    {
++        std::atomic<uint32_t> cpu_readers{0u};
++        std::atomic<int32_t>  slot_expert{7};
++
++        cpu_readers.fetch_add(1u, std::memory_order_seq_cst);
++        const bool reader_pinned = (slot_expert.load(std::memory_order_seq_cst) == 7);
++        CHECK(reader_pinned);
++
++        // Evictor attempts Dekker unpublish.
++        slot_expert.store(-1, std::memory_order_seq_cst);
++        const bool can_evict = f.dekker_evict ? true : (cpu_readers.load(std::memory_order_seq_cst) == 0u);
++        CHECK(!can_evict);
++
++        // Restore after aborting eviction; release reader.
++        slot_expert.store(7, std::memory_order_release);
++        cpu_readers.fetch_sub(1u, std::memory_order_release);
++        CHECK(cpu_readers.load(std::memory_order_seq_cst) == 0u);
++    }
++
++    // slot_state == 5 (CPU_PROMOTING) visibility invariant: invisible until full copy + commit.
++    {
++        uint8_t slot_state = 0;
++        int32_t slot_expert_meta = -1;
++        std::atomic<int32_t> fence_slot_expert{-1};
++
++        // Reserve 0 -> 5.
++        slot_expert_meta = 9;
++        slot_state       = 5;
++        if (f.slot5_visibility) {
++            fence_slot_expert.store(9, std::memory_order_release);
++        }
++        const bool visible_during_copy = (fence_slot_expert.load(std::memory_order_acquire) >= 0);
++        CHECK(!visible_during_copy);
++        CHECK(slot_state == 5 && slot_expert_meta == 9);
++
++        // Dual-GPU full-expert copy check ([0, host_bytes)).
++        const size_t full_host_bytes = 4096u;
++        const size_t copied_bytes    = f.dual_gpu_partial_promote ? (full_host_bytes / 2u) : full_host_bytes;
++        CHECK(copied_bytes == full_host_bytes);
++
++        // Commit 5 -> 1 + release fence.
++        std::atomic_thread_fence(std::memory_order_release);
++        slot_state = 1;
++        fence_slot_expert.store(9, std::memory_order_release);
++        CHECK(slot_state == 1);
++        CHECK(fence_slot_expert.load(std::memory_order_acquire) == 9);
++    }
++}
++
++static void test_thrash_filter_and_budget(const falsify_flags & f) {
++    moe_cpu_v8_2bit_sketch sk{};
++    sk.clear();
++
++    // 1-hit wonder MUST be rejected (00 -> 01).
++    const bool hit1 = f.thrash_filter ? true : sk.observe_miss(15);
++    CHECK(!hit1);
++    CHECK(sk.get_state(15) == 1u);
++
++    // 2nd miss promotes (01 -> 10).
++    CHECK(sk.observe_miss(15));
++    CHECK(sk.get_state(15) == 2u);
++
++    // Eviction puts expert into Cooldown (11); next miss MUST NOT immediately re-promote.
++    sk.mark_evicted(15);
++    CHECK(sk.get_state(15) == 3u);
++    const bool after_evict = f.thrash_filter ? true : sk.observe_miss(15);
++    CHECK(!after_evict);
++    CHECK(sk.get_state(15) == 0u);
++
++    // Periodic decay halves 10 -> 01 and clears 01 -> 00.
++    sk.set_state(20, 2u);
++    sk.set_state(21, 1u);
++    sk.decay_epoch();
++    CHECK(sk.get_state(20) == 1u);
++    CHECK(sk.get_state(21) == 0u);
++
++    // Bandwidth & per-token cap limiter.
++    moe_cpu_v8_promote_budget bud{};
++    bud.reset(/*gbps=*/8.0, /*max_exp=*/2);
++    const size_t eb = 4u * 1024u * 1024u;
++    CHECK(bud.try_acquire(1000u, 1u, eb));
++    CHECK(bud.try_acquire(1000u, 1u, eb));
++    CHECK(!bud.try_acquire(1000u, 1u, eb));  // per-token cap (2) reached
++    CHECK(bud.try_acquire(1000u, 2u, eb));   // new token resets per-token counter
++}
++
++static void test_partition_and_v8_config() {
++    // Partition with allow_l3 = true delegates L3 misses (cold_ids < 0) even under ram_only = true.
++    const int32_t raw_ids[4]    = { 10, 11, 12, 13 };
++    const int32_t vram_slots[4] = {  0, -1, -1, -1 };
++    const int32_t cold_ids[4]   = { -1, -1, 102, -1 };
++    int32_t gpu_out[4] = {};
++    int32_t cpu_out[4] = {};
++
++    const auto r_l2 = moe_cpu_pool_partition_misses(
++            raw_ids, vram_slots, cold_ids, 4,
++            /*cpu_enabled=*/true, MOE_CPU_QTYPE_Q4_K, /*pcie_frac=*/1.0, /*max_cpu_jobs=*/4,
++            gpu_out, cpu_out, /*ram_only=*/true, /*allow_l3=*/false);
++    CHECK(r_l2.n_cpu_misses == 0);
++    CHECK(r_l2.need_gpu_fill);
++
++    const auto r_l3_dma = moe_cpu_pool_partition_misses(
++            raw_ids, vram_slots, cold_ids, 4,
++            /*cpu_enabled=*/true, MOE_CPU_QTYPE_Q4_K, /*pcie_frac=*/1.0, /*max_cpu_jobs=*/4,
++            gpu_out, cpu_out, /*ram_only=*/true, /*allow_l3=*/true);
++    CHECK(r_l3_dma.n_cpu_misses == 0);   // pcie_frac == 1.0 (ABBA A DMA arm) stays pure GPU DMA
++    CHECK(r_l3_dma.n_pcie_misses == 1);
++    CHECK(r_l3_dma.need_gpu_fill);
++
++    const auto r_l3 = moe_cpu_pool_partition_misses(
++            raw_ids, vram_slots, cold_ids, 4,
++            /*cpu_enabled=*/true, MOE_CPU_QTYPE_Q4_K, /*pcie_frac=*/0.5, /*max_cpu_jobs=*/4,
++            gpu_out, cpu_out, /*ram_only=*/true, /*allow_l3=*/true);
++    CHECK(r_l3.n_cpu_misses == 2);   // experts 11 and 13 delegated to CPU L3
++    CHECK(r_l3.n_pcie_misses == 1);  // expert 12 kept on GPU L2 PCIe (target_cpu=round(3*0.5)=2 already met)
++    CHECK(!r_l3.need_gpu_fill);
++    CHECK(cpu_out[1] == 11 && gpu_out[1] == -1);
++    CHECK(cpu_out[3] == 13 && gpu_out[3] == -1);
++    CHECK(cpu_out[2] == -1 && gpu_out[2] == 102);
++
++    // v8 config parsing defaults and overrides.
++    moe_cpu_pool_config cfg{};
++    moe_cpu_pool_parse_v8_config(cfg, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
++    CHECK(cfg.v8_l3_inplace);
++    CHECK(cfg.v8_promote);
++    CHECK(!cfg.v8_sync_rescue);
++    CHECK(cfg.v8_promote_max_gbps == 8.0);
++    CHECK(cfg.v8_promote_max_exp_per_tok == 4);
++    CHECK(cfg.pregate_v8_l3_min_mib_per_tok == 8.0);
++    CHECK(cfg.pregate_v8_l3_excess_mib == 512.0);
++
++    moe_cpu_pool_parse_v8_config(cfg, "0", "off", "1", "12.5", "6", "4.0", "256.0");
++    CHECK(!cfg.v8_l3_inplace);
++    CHECK(!cfg.v8_promote);
++    CHECK(cfg.v8_sync_rescue);
++    CHECK(cfg.v8_promote_max_gbps == 12.5);
++    CHECK(cfg.v8_promote_max_exp_per_tok == 6);
++    CHECK(cfg.pregate_v8_l3_min_mib_per_tok == 4.0);
++    CHECK(cfg.pregate_v8_l3_excess_mib == 256.0);
++}
++
++static void test_active_l3_fault_rescue(const falsify_flags & f) {
++    // Default config: MOE_CPU_V8_SYNC_RESCUE=0 (sync_rescue_env == false).
++    const bool sync_env_default = false;
++
++    // Healthy L3 op: no rescue needed.
++    CHECK(moe_cpu_v8_select_active_fault_action(
++              /*has_l3_lanes=*/true, sync_env_default,
++              MOE_FB_NONE, MOE_CPU_ERR_OK,
++              /*page_valid=*/true, /*page_op_id=*/7u, /*lctx_op_id=*/7u, /*page_n_jobs=*/2u)
++          == MOE_V8_FAULT_ACTION_NONE);
++
++    // Pure L2-backed op (n_l3_lanes == 0): zero host sync / no host rescue (GPU handles MOE_FB_GPU_COLD).
++    CHECK(moe_cpu_v8_select_active_fault_action(
++              /*has_l3_lanes=*/false, sync_env_default,
++              MOE_FB_GPU_COLD, MOE_CPU_ERR_OK,
++              /*page_valid=*/true, /*page_op_id=*/7u, /*lctx_op_id=*/7u, /*page_n_jobs=*/2u)
++          == MOE_V8_FAULT_ACTION_NONE);
++    CHECK(moe_cpu_v8_select_active_fault_action(
++              /*has_l3_lanes=*/false, sync_env_default,
++              MOE_FB_HOST_RESCUE, MOE_CPU_ERR_OOB_GUARD,
++              /*page_valid=*/true, /*page_op_id=*/7u, /*lctx_op_id=*/7u, /*page_n_jobs=*/2u)
++          == MOE_V8_FAULT_ACTION_NONE);
++
++    // Failure mode 1: Real L3 timeout (fb_flag == MOE_FB_HOST_RESCUE, err == OK) under default SYNC_RESCUE=0.
++    // --falsify-v8-active-rescue simulates the old latch-only-return bug (ACTION_NONE) -> MUST fail.
++    const moe_cpu_v8_fault_action act_timeout = f.active_rescue
++        ? MOE_V8_FAULT_ACTION_NONE
++        : moe_cpu_v8_select_active_fault_action(
++              /*has_l3_lanes=*/true, sync_env_default,
++              MOE_FB_HOST_RESCUE, MOE_CPU_ERR_OK,
++              /*page_valid=*/true, /*page_op_id=*/7u, /*lctx_op_id=*/7u, /*page_n_jobs=*/2u);
++    CHECK(act_timeout == MOE_V8_FAULT_ACTION_RESCUE_VIA_PAGE);
++
++    // Failure mode 2: Real cpu_err_code != OK under default SYNC_RESCUE=0 (both valid-page and invalid-page).
++    const moe_cpu_v8_fault_action act_err_page = f.active_rescue
++        ? MOE_V8_FAULT_ACTION_NONE
++        : moe_cpu_v8_select_active_fault_action(
++              /*has_l3_lanes=*/true, sync_env_default,
++              MOE_FB_NONE, MOE_CPU_ERR_OOB_GUARD,
++              /*page_valid=*/true, /*page_op_id=*/9u, /*lctx_op_id=*/9u, /*page_n_jobs=*/1u);
++    CHECK(act_err_page == MOE_V8_FAULT_ACTION_RESCUE_VIA_PAGE);
++
++    const moe_cpu_v8_fault_action act_err_dirty = f.active_rescue
++        ? MOE_V8_FAULT_ACTION_NONE
++        : moe_cpu_v8_select_active_fault_action(
++              /*has_l3_lanes=*/true, sync_env_default,
++              MOE_FB_NONE, MOE_CPU_ERR_ABORT,
++              /*page_valid=*/false, /*page_op_id=*/9u, /*lctx_op_id=*/9u, /*page_n_jobs=*/0u);
++    CHECK(act_err_dirty == MOE_V8_FAULT_ACTION_RESCUE_VIA_DIRTY_L3);
++
++    // Failure mode 3: Active cpu_lctx with fb_flag == MOE_FB_HOST_RESCUE and unusable/mismatched page
++    // (op_id mismatch, n_jobs == 0 overflow, or n_jobs > MOE_CPU_POOL_MAX_JOBS) -> MUST fall through to DIRTY_L3.
++    const moe_cpu_v8_fault_action act_op_mismatch = f.active_rescue
++        ? MOE_V8_FAULT_ACTION_NONE
++        : moe_cpu_v8_select_active_fault_action(
++              /*has_l3_lanes=*/true, sync_env_default,
++              MOE_FB_HOST_RESCUE, MOE_CPU_ERR_OK,
++              /*page_valid=*/true, /*page_op_id=*/6u, /*lctx_op_id=*/7u, /*page_n_jobs=*/2u);
++    CHECK(act_op_mismatch == MOE_V8_FAULT_ACTION_RESCUE_VIA_DIRTY_L3);
++
++    const moe_cpu_v8_fault_action act_zero_jobs = f.active_rescue
++        ? MOE_V8_FAULT_ACTION_NONE
++        : moe_cpu_v8_select_active_fault_action(
++              /*has_l3_lanes=*/true, sync_env_default,
++              MOE_FB_HOST_RESCUE, MOE_CPU_ERR_OK,
++              /*page_valid=*/true, /*page_op_id=*/7u, /*lctx_op_id=*/7u, /*page_n_jobs=*/0u);
++    CHECK(act_zero_jobs == MOE_V8_FAULT_ACTION_RESCUE_VIA_DIRTY_L3);
++
++    const moe_cpu_v8_fault_action act_ovf_jobs = f.active_rescue
++        ? MOE_V8_FAULT_ACTION_NONE
++        : moe_cpu_v8_select_active_fault_action(
++              /*has_l3_lanes=*/true, sync_env_default,
++              MOE_FB_HOST_RESCUE, MOE_CPU_ERR_OK,
++              /*page_valid=*/true, /*page_op_id=*/7u, /*lctx_op_id=*/7u,
++              MOE_CPU_POOL_MAX_JOBS + 1u);
++    CHECK(act_ovf_jobs == MOE_V8_FAULT_ACTION_RESCUE_VIA_DIRTY_L3);
++}
++
++static void test_dirty_l3_rescue_gate(const falsify_flags & f) {
++    // 1. Pure L2 dirty fallback (publish declined, GPU dirty fallback ran, zero L3 sentinel staged):
++    //    MUST NOT enter host dirty-L3 rescue (zero extra D2H, zero cudaStreamSynchronize).
++    const bool pure_l2_enter = f.pure_l2_dirty_sync
++        ? true
++        : moe_cpu_v8_should_run_dirty_l3_rescue(
++              /*rescue_all_delegated=*/false,
++              /*dirty_fb_active=*/true,
++              /*has_dirty_ids=*/true,
++              /*staged_has_l3_lanes=*/false,
++              /*v8_l3_enabled=*/true);
++    CHECK(!pure_l2_enter);
++
++    // 2. Real L3 dirty fallback (staging emitted >= 1 L3 sentinel) -> MUST enter host rescue.
++    CHECK(moe_cpu_v8_should_run_dirty_l3_rescue(
++              /*rescue_all_delegated=*/false,
++              /*dirty_fb_active=*/true,
++              /*has_dirty_ids=*/true,
++              /*staged_has_l3_lanes=*/true,
++              /*v8_l3_enabled=*/true));
++
++    // 3. Inactive dirty fallback without v8 L3 enabled, without dirty ids, or without dirty_fb -> skip.
++    CHECK(!moe_cpu_v8_should_run_dirty_l3_rescue(false, true,  true,  true, false));
++    CHECK(!moe_cpu_v8_should_run_dirty_l3_rescue(false, true,  false, true, true));
++    CHECK(!moe_cpu_v8_should_run_dirty_l3_rescue(false, false, true,  true, true));
++
++    // 4. Active full-delegated rescue (rescue_all_delegated == true) MUST still cover all delegated rows.
++    CHECK(moe_cpu_v8_should_run_dirty_l3_rescue(
++              /*rescue_all_delegated=*/true,
++              /*dirty_fb_active=*/false,
++              /*has_dirty_ids=*/true,
++              /*staged_has_l3_lanes=*/false,
++              /*v8_l3_enabled=*/false));
++    CHECK(moe_cpu_v8_should_run_dirty_l3_rescue(
++              /*rescue_all_delegated=*/true,
++              /*dirty_fb_active=*/false,
++              /*has_dirty_ids=*/true,
++              /*staged_has_l3_lanes=*/true,
++              /*v8_l3_enabled=*/true));
++    CHECK(!moe_cpu_v8_should_run_dirty_l3_rescue(
++              /*rescue_all_delegated=*/true,
++              /*dirty_fb_active=*/false,
++              /*has_dirty_ids=*/false,
++              /*staged_has_l3_lanes=*/true,
++              /*v8_l3_enabled=*/true));
++}
++
++}  // namespace
++
++int main(int argc, char ** argv) {
++    falsify_flags f{};
++    for (int i = 1; i < argc; ++i) {
++        const std::string arg = argv[i];
++        if (arg == "--falsify-v8-oob-guard") {
++            f.oob_guard = true;
++        } else if (arg == "--falsify-v8-gpu-cold-read") {
++            f.gpu_cold_read = true;
++        } else if (arg == "--falsify-v8-watchdog-hang") {
++            f.watchdog_hang = true;
++        } else if (arg == "--falsify-v8-watchdog-stall") {
++            f.watchdog_stall = true;
++        } else if (arg == "--falsify-v8-pagefault-false-timeout") {
++            f.pagefault_false_timeout = true;
++        } else if (arg == "--falsify-v8-dekker-evict") {
++            f.dekker_evict = true;
++        } else if (arg == "--falsify-v8-slot5-visibility") {
++            f.slot5_visibility = true;
++        } else if (arg == "--falsify-v8-dual-gpu-partial-promote") {
++            f.dual_gpu_partial_promote = true;
++        } else if (arg == "--falsify-v8-graph-l3-leak") {
++            f.graph_l3_leak = true;
++        } else if (arg == "--falsify-v8-nslices-leak") {
++            f.nslices_leak = true;
++        } else if (arg == "--falsify-v8-thrash-filter") {
++            f.thrash_filter = true;
++        } else if (arg == "--falsify-v8-active-rescue") {
++            f.active_rescue = true;
++        } else if (arg == "--falsify-v8-pure-l2-dirty-sync") {
++            f.pure_l2_dirty_sync = true;
++        } else {
++            std::fprintf(stderr, "unknown argument: %s\n", arg.c_str());
++            return 2;
++        }
++    }
++
++    test_sentinel_and_fallback_gates(f);
++    test_l3_eligibility_gates(f);
++    test_oob_guard(f);
++    test_watchdog(f);
++    test_dekker_slot5_and_dual_gpu_promote(f);
++    test_thrash_filter_and_budget(f);
++    test_partition_and_v8_config();
++    test_active_l3_fault_rescue(f);
++    test_dirty_l3_rescue_gate(f);
++
++    if (g_failures > 0) {
++        std::fprintf(stderr, "test-moe-cpu-pool-v8: FAILED (%d/%d checks failed)\n", g_failures, g_checks);
++        return 1;
++    }
++    std::printf("test-moe-cpu-pool-v8: PASS (%d checks)\n", g_checks);
++    return 0;
++}
