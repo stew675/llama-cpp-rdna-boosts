@@ -31,7 +31,7 @@ still means the same subject after that item is closed and removed from this fil
 
 ## The open list
 
-**Next free handle: `#516`** — take this number for a new row and increment this line.  It is a bookmark, not an
+**Next free handle: `#517`** — take this number for a new row and increment this line.  It is a bookmark, not an
 item: it has no row and no detail section, and the number is a real handle the moment a row takes it.
 
 | # | subject | kind | status |
@@ -42,6 +42,7 @@ item: it has no row and no detail section, and the number is a real handle the m
 | **508** | BF16 server-MTP short-arm regression vs F32: prefill -3.6 %, MTP decode -11.4 % on Qwen4 Q4_K_M + external MTP head despite identical output/acceptance | investigation / perf finding | **OPEN** — reproducing on r685 and deciding/fixing is owed before BF16 server-MTP can be called at parity — §508 |
 | **511** | Q4KW Path B prefill gap (~3-4 % relative to the old repacked Path A on Q4_K; still +16-22 % vs stock) | performance follow-up / deferred optimization (`archive/work/q4kw-rdna4-general/`) | **OPEN** — maintainer decision 2026-12-29: defer the repacked-layout prefill gap; Path B (stock decode parity + quant freedom) is the selected design and the gap is only relative to Path A, not stock — §511 |
 | **515** | rocBLAS near-full allocation abort (`CUBLAS_STATUS_ALLOC_FAILED`) on 2x R9700 ROCm 10.2 `-sm tensor` at 24-47 MiB free/card | follow-up / correctness-under-pressure (investigation) | **OPEN** — PR #709 fail-soft does not cover the rocBLAS allocation path; contributor offered to test — §515 |
+| **516** | `test-backend-ops -o MUL_MAT` fails the huge `n=2105344` f16/f32 case on r738/gfx1201 (`ERR 0.004260 > 0.0005`) | follow-up / op-oracle failure (investigation) | **OPEN** — reproduces on unmodified r738 and on PR #722; unrelated to the Q8_0 kernel — §516 |
 
 **Two allocation mistakes are on the record, and both are left in place because renumbering would break the dated
 records** (the commit messages that cite them are immutable).  The r187-r189 sessions allocated `#190`-`#196` (and
@@ -226,6 +227,25 @@ an accepted limitation.  Re-entry: an allocation trace or a fix candidate on tha
 
 **Record.**  PR #709 follow-up comment 8281851520; `ENVIRONMENT.md` §12; `INVARIANTS.md` r722;
 `archive/work/pr-709-low-memory-r722/RESOLUTION.md`.
+
+---
+
+### 516. `test-backend-ops -o MUL_MAT` fails the huge `n=2105344` f16/f32 case on r738/gfx1201
+
+**Finding (2027-01-02, while assessing PR #722).**  On local `radix` (gfx1201, 1 GPU, ROCm 10.2), the full
+`test-backend-ops -b ROCm0 -o MUL_MAT` matrix reads **4222/4223**: the single failing case is
+`MUL_MAT(type_a=f16,type_b=f32,m=16,n=2105344,k=32,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0,scale_gran=0,scale_view=0)`
+with `ERR = 0.004260092 > 0.000500000`.  The same case fails identically on the unmodified r738 build
+(`~/r738-bin`) and on the PR #722-patched build, so it is pre-existing and not caused by the Q8_0 exact GEMM
+change (that kernel serves `Q8_0` weights only; this case is `f16`/`f32`).  The contributor's r735 run reported
+4223/4223, so r736-r738 or this box/toolchain state may have moved it.
+
+**Next action.**  Identify the kernel/path serving this shape (`f16` x `f32`, `m=16`, `k=32`, huge `n`), determine
+whether the 0.00426 error is an arithmetic/accumulation defect (e.g. split-K/reduction order or overflow) or a
+case-specific tolerance artifact, and either fix it or record an accepted limitation.  Re-entry: an op-level bisect
+on r735 vs r738 or a kernel-level trace of the failing shape.
+
+**Record.**  Session observation 2027-01-02 (PR #722 assessment); `TODO.md` #516 (maintainer-approved).
 
 ---
 
