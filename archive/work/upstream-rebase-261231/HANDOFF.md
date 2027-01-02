@@ -31,4 +31,4 @@ and gfx1100 `gate-gqa6-fold` were run on parent tree `4188f82c` (mm.cu restore d
 arms).  Evidence recorded on `4c27995e` (and the three parent-tree rows on `4188f82c`).
 
 ## Owed
-Release promotion of r725 executed (merged to main, fork refreshed, tag `v20-2836c22f3-r725` pushed, GitHub Release published, issue #710 closed — WORKLOG 270101.008/270101.009); only the off-host radiance worker container build + `build-containers.sh --verify-only` remains owed.  Campaign archived at `archive/work/upstream-rebase-261231/`.  Open follow-up: TODO #513.  TODO #514 closed (270101.005).
+Release promotion of r725 executed (merged to main, fork refreshed, tag `v20-2836c22f3-r725` pushed, GitHub Release published, issue #710 closed — WORKLOG 270101.008/270101.009); only the off-host radiance worker container build + `build-containers.sh --verify-only` remains owed.  Campaign archived at `archive/work/upstream-rebase-261231/`.  Follow-up TODO #513 resolved at r733 (FOLLOWUP-513.md; (a)/(b) evaluated and delivery kept, (c) labels completed).  TODO #514 closed (270101.005).
