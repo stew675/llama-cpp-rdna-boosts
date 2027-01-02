@@ -1,3 +1,11 @@
+> **ARCHIVED (2027-01-02, r740): PR #722 `q80-gemm-r735` landed in block `0016`** --
+> contributor PR #722 (`@briansp2020` `register`) merged into `main` (`94298aae`) and folded: the RDNA4
+> branch of `mmb_q80_exact_gemm_kernel` now uses two LDS buffers by step parity (one LDS-only barrier per
+> 64-K step, overlapped loads), exact int32-to-float via integer bias `0x3E22F983` and `d*2^26` scales
+> (no `v_cvt_f32_i32`), grouped LDS rows, scalar loader role and 16-byte write-back inside M; bit-identical
+> prefill logits, +4.1-8.0 % prefill on 1/2/3 GPUs; submission archived at
+> `archive/work/pr-722-q80-gemm-rdna4-r740/RESOLUTION.md`.
+
 > **ARCHIVED (2027-01-02, r739): PR #720 `moe-cpu-pool-rdna4-q6k-q80-r732` landed in block `0001`** --
 > contributor PR #720 (`@zhq445078388` `register`) merged into `main` and folded: RDNA4 (`gfx1200`/`gfx1201`
 > wave32) exact CPU-vs-GPU parity for `MOE_CPU_MISS_POOL`'s `Q6_K` (VDR2, n_groups=2) and `Q8_0` (VDR4,
