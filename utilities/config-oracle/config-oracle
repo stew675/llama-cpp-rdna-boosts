@@ -1,0 +1,3364 @@
+#!/usr/bin/env python3
+"""config-oracle -- pure recommendation engine for llama-server/cli/bench.
+
+Read-only, zero-dependency configuration algorithm for
+stew675/llama-cpp-rdna-boosts. Computes an exact VRAM/RAM/KV/SSM/MoE budget
+and emits a copy-paste-ready runnable command with the numbers and rationale
+behind every flag.
+
+Zero OS probing and zero GGUF parsing live in this file. Facts are injected
+as JSON via --facts PATH (merged config-probe output) or via --hw-json PATH
+plus --model-json PATH ('-' reads stdin; both cannot be '-' at once). In CLI
+convenience mode only, when --model PATH / hardware overrides are supplied
+without precollected facts, the sibling config-probe script is loaded lazily
+with importlib to collect the missing half of the facts.
+
+Not part of the delivery set (utilities/README.md): nothing here is in
+patches/, nothing here is applied by scripts/apply-all.sh, and nothing here
+is a release gate.
+
+Exit codes:
+  0: Recommendation produced (OK, WARN_TIGHT, or OOM_RISK).
+  1: Internal invariant violation (e.g. --falsify-* negative control).
+  2: CLI usage error, malformed input JSON / field type, or missing input file.
+  3: UNKNOWN (missing/incomplete injected facts, insufficient hardware, or
+     corrupt/incomplete GGUF reported by config-probe).
+"""
+
+from __future__ import annotations
+
+import argparse
+import bisect
+import importlib.machinery
+import importlib.util
+import json
+import math
+import os
+import shlex
+import sys
+
+SCHEMA_VERSION = 1
+TOOL_NAME = "config-oracle"
+
+KV_BYTES_PER_ELEMENT: dict[str, float] = {
+    "f16": 2.0,
+    "fp16": 2.0,
+    "bf16": 2.0,
+    "f8_e4m3": 1.0,
+    "q8_0": 34.0 / 32.0,
+    "q5_1": 24.0 / 32.0,
+    "q4_0": 18.0 / 32.0,
+    "iq4_nl": 18.0 / 32.0,
+}
+
+KV_QUANT_MAP: dict[str, tuple[str, str, str]] = {
+    "f16": ("f16", "f16", "f16"),
+    "fp16": ("f16", "f16", "f16"),
+    "bf16": ("bf16", "bf16", "bf16"),
+    "f8_e4m3": ("f8_e4m3", "f8_e4m3", "f8_e4m3"),
+    "q8_0": ("k8v8", "q8_0", "q8_0"),
+    "k8v8": ("k8v8", "q8_0", "q8_0"),
+    "k8v4": ("k8v4", "q8_0", "q4_0"),
+    "q5_1": ("q5_1", "q5_1", "q5_1"),
+    "q4_0": ("k4v4", "q4_0", "q4_0"),
+    "k4v4": ("k4v4", "q4_0", "q4_0"),
+    "iq4_nl": ("iq4_nl", "iq4_nl", "iq4_nl"),
+}
+
+RDNA4_ARCHS = frozenset({"gfx1200", "gfx1201"})
+EXACT_PARITY_QUANTS = frozenset({"Q4_K", "IQ3_S", "IQ2_S"})
+NON_PARITY_NOTABLE_QUANTS = frozenset({"Q6_K", "Q8_0"})
+VALID_CPU_ISAS = ("avx512", "avx2_fma", "avx2", "scalar")
+VALID_OS_VALUES = ("linux", "windows")
+VALID_GOALS = ("balanced", "throughput", "low-mem", "latency")
+VALID_TARGETS = ("server", "cli", "bench")
+VALID_SHELLS = ("auto", "bash", "pwsh", "cmd")
+VALID_KV_QUANTS = (
+    "auto", "f16", "fp16", "q8_0", "k8v8", "k8v4",
+    "q4_0", "k4v4", "bf16", "q5_1", "iq4_nl", "f8_e4m3",
+)
+
+
+class OracleUnknownError(Exception):
+    """Raised when required GGUF or hardware facts cannot be confirmed (exit 3)."""
+
+
+class OracleUsageError(Exception):
+    """Raised on CLI usage or missing file IO errors (exit 2)."""
+
+
+class OracleInvariantError(Exception):
+    """Raised when an internal policy invariant check fails (exit 1)."""
+
+
+def _mib(nbytes: float) -> float:
+    return nbytes / 1048576.0
+
+
+def _r1(val: float) -> float:
+    return round(float(val), 1)
+
+
+def _align_up(value: int, alignment: int) -> int:
+    return ((value + alignment - 1) // alignment) * alignment
+
+
+def _trunk_layer_count(model: dict) -> int:
+    block_count = int(model.get("block_count") or 0)
+    nextn = int(model.get("nextn_predict_layers") or 0)
+    if 0 < nextn <= block_count:
+        return max(0, block_count - nextn)
+    return block_count
+
+
+# --- Budget math & r732 decision algorithm --------------------------------------
+
+
+def _compute_kv_cache_mib(
+    model: dict,
+    ctx: int,
+    slots: int,
+    kv_unified: bool,
+    ctk: str,
+    ctv: str,
+) -> tuple[float, int, int, dict]:
+    """Return (kv_cache_mib, kv_layers, ssm_layers, kv_meta)."""
+    block_count = int(model["block_count"])
+    interval = int(model.get("full_attention_interval") or 0)
+    if interval > 1:
+        kv_layer_indices = [i for i in range(block_count) if (i + 1) % interval == 0]
+    else:
+        kv_layer_indices = list(range(block_count))
+    kv_layers = len(kv_layer_indices)
+    ssm_layers = max(0, block_count - kv_layers)
+
+    slot_mult = 1 if (slots <= 1 or kv_unified) else slots
+    sw = int(model.get("sliding_window") or 0)
+    sw_pat = model.get("sliding_window_pattern")
+    arch = str(model.get("architecture") or "").strip().lower()
+    key_len = int(model["key_length"])
+    val_len = int(model["value_length"])
+    hkv_default = int(model["head_count_kv"])
+    hkv_list = model.get("head_count_kv_per_layer")
+    bpe_k = KV_BYTES_PER_ELEMENT[ctk]
+    bpe_v = KV_BYTES_PER_ELEMENT[ctv]
+
+    is_local_per_pos: list[bool] | None = None
+    swa_unknown_pattern = False
+    local_layers = 0
+    if sw > 0 and ctx > sw and kv_layers > 0:
+        valid_pat = (
+            isinstance(sw_pat, list)
+            and len(sw_pat) >= kv_layers
+            and all(isinstance(x, (bool, int)) for x in sw_pat)
+        )
+        if valid_pat:
+            is_local_per_pos = [bool(sw_pat[pos]) for pos in range(kv_layers)]
+        elif arch.startswith("muse-glimmer") and kv_layers >= 4:
+            is_local_per_pos = [((pos % 4) < 3) for pos in range(kv_layers)]
+        else:
+            is_local_per_pos = [False] * kv_layers
+            swa_unknown_pattern = True
+        local_layers = sum(1 for x in is_local_per_pos if x)
+
+    total_kv_bytes = 0.0
+    for pos_idx, layer_idx in enumerate(kv_layer_indices):
+        if isinstance(hkv_list, list) and layer_idx < len(hkv_list):
+            n_hkv = int(hkv_list[layer_idx])
+        else:
+            n_hkv = hkv_default
+        eff_tokens = ctx
+        if is_local_per_pos is not None and pos_idx < len(is_local_per_pos):
+            if is_local_per_pos[pos_idx]:
+                eff_tokens = sw
+        total_kv_bytes += eff_tokens * n_hkv * (key_len * bpe_k + val_len * bpe_v) * slot_mult
+
+    kv_meta = {
+        "sliding_window": sw,
+        "kv_layers": kv_layers,
+        "swa_active": bool(sw > 0 and ctx > sw),
+        "swa_local_layers": local_layers,
+        "swa_unknown_pattern": bool(swa_unknown_pattern),
+    }
+    return _mib(total_kv_bytes), kv_layers, ssm_layers, kv_meta
+
+
+def _compute_recurrent_state_mib(model: dict, ssm_layers: int, slots: int) -> float:
+    if ssm_layers <= 0:
+        return 0.0
+    inner = int(model.get("ssm_inner_size") or 0)
+    state = int(model.get("ssm_state_size") or 0)
+    conv_k = int(model.get("ssm_conv_kernel") or 0)
+    group_count = int(model.get("ssm_group_count") or 0)
+    if inner <= 0:
+        return 0.0
+    conv_channels = inner + 2 * max(0, group_count) * state
+    per_layer_bytes = (
+        inner * state * 4
+        + max(0, conv_k - 1) * conv_channels * 4
+    )
+    return _mib(ssm_layers * per_layer_bytes * max(1, slots))
+
+
+def _validate_optional_nonneg_mib(val, label: str) -> float | None:
+    if val is None:
+        return None
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise OracleUsageError("invalid %s: expected a non-negative number, got %r" % (label, val))
+    fval = float(val)
+    if not math.isfinite(fval) or fval < 0.0:
+        raise OracleUsageError("invalid %s: expected a finite non-negative number, got %r" % (label, val))
+    return fval
+
+
+def _compute_attachment_mib(
+    path: str | None,
+    probed_mib: float | None,
+    default_mib: float,
+    extra_mib: float = 0.0,
+) -> float:
+    if not path:
+        return 0.0
+    if probed_mib is not None:
+        return float(probed_mib) + extra_mib
+    return default_mib + extra_mib
+
+
+def _format_tensor_split(vrams: list[float], sep: str = ",") -> str:
+    min_v = min(vrams)
+    if min_v <= 0:
+        return sep.join(str(int(round(v))) for v in vrams)
+    parts: list[str] = []
+    for v in vrams:
+        ratio = v / float(min_v)
+        if abs(ratio - round(ratio)) < 0.02:
+            parts.append(str(int(round(ratio))))
+        else:
+            parts.append(("%.2f" % ratio).rstrip("0").rstrip("."))
+    return sep.join(parts)
+
+
+def _f32(val: float) -> float:
+    """Round a float64 to IEEE-754 binary32 (round-to-nearest-even) without struct."""
+    x = float(val)
+    if x == 0.0 or not math.isfinite(x):
+        return x
+    sign = -1.0 if math.copysign(1.0, x) < 0.0 else 1.0
+    ax = abs(x)
+    m, e = math.frexp(ax)
+    if e > 128:
+        raise OverflowError("float32 overflow")
+    if e >= -125:
+        r = round(math.ldexp(m, 24))
+        if r == 16777216:
+            if e + 1 > 128:
+                raise OverflowError("float32 overflow")
+            return math.ldexp(sign * 0.5, e + 1)
+        return math.ldexp(sign * float(r), e - 24)
+    r = round(math.ldexp(ax, 149))
+    if r == 0:
+        return math.copysign(0.0, x)
+    return math.ldexp(sign * float(r), -149)
+
+
+def _parse_tensor_split(tensor_split: str | None, n_gpus: int) -> list[float] | None:
+    """Parse a comma-separated -ts string into n_gpus finite positive float32 weights."""
+    if not tensor_split or n_gpus <= 0 or not isinstance(tensor_split, str):
+        return None
+    parts = [p.strip() for p in tensor_split.split(",")]
+    if len(parts) != n_gpus:
+        return None
+    weights: list[float] = []
+    cum = 0.0
+    for part in parts:
+        if not part:
+            return None
+        try:
+            val = float(part)
+        except ValueError:
+            return None
+        if not math.isfinite(val) or val <= 0.0:
+            return None
+        try:
+            f32_val = _f32(val)
+            cum = _f32(cum + f32_val)
+        except OverflowError:
+            return None
+        if not math.isfinite(f32_val) or f32_val <= 0.0:
+            return None
+        if not math.isfinite(cum) or cum <= 0.0:
+            return None
+        weights.append(f32_val)
+    if not math.isfinite(sum(weights)):
+        return None
+    return weights
+
+
+def _quote_bash(arg: str) -> str:
+    return shlex.quote(arg)
+
+
+def _quote_pwsh(arg: str) -> str:
+    if arg == "" or any(ch in arg for ch in " \t&();'\"$`|<>@{}[],"):
+        return "'" + arg.replace("'", "''") + "'"
+    return arg
+
+
+_CMD_QUOTE_TRIGGERS = " \t&|<>^();,="
+
+
+def _cmd_unsafe_reason(value: str) -> str | None:
+    for ch in ("%", "!", '"', "\r", "\n", "\x00"):
+        if ch in value:
+            return "contains %r" % ch
+    for ch in value:
+        if ord(ch) < 32 or ord(ch) == 127:
+            return "contains a control character"
+    return None
+
+
+def _quote_cmd(arg: str) -> str:
+    if arg == "":
+        return '""'
+    if any(ch in _CMD_QUOTE_TRIGGERS for ch in arg):
+        trailing = len(arg) - len(arg.rstrip("\\"))
+        body = arg
+        if trailing:
+            body = arg[:-trailing] + ("\\" * trailing * 2)
+        return '"' + body + '"'
+    return arg
+
+
+def _build_shell_commands(
+    env: dict[str, str], argv: list[str]
+) -> tuple[dict[str, str], str | None]:
+    # bash
+    bash_env = " ".join("%s=%s" % (k, _quote_bash(v)) for k, v in env.items())
+    bash_cmd = " ".join(_quote_bash(a) for a in argv)
+    bash_full = ("%s %s" % (bash_env, bash_cmd)).strip()
+
+    # pwsh (expression mode requires quoted string literals for $env:VAR = 'val')
+    pwsh_env = " ".join("$env:%s = '%s';" % (k, v.replace("'", "''")) for k, v in env.items())
+    pwsh_bin = _quote_pwsh(argv[0])
+    if pwsh_bin.startswith("'"):
+        pwsh_bin = "& " + pwsh_bin
+    pwsh_args = " ".join([pwsh_bin] + [_quote_pwsh(a) for a in argv[1:]])
+    pwsh_full = ("%s %s" % (pwsh_env, pwsh_args)).strip()
+
+    # cmd: cmd.exe expands %VAR% always and !VAR! under delayed expansion even inside
+    # double quotes, and has no reliable literal escape for them on a /c command line.
+    # Refuse to emit a command that could be silently rewritten instead of emitting a
+    # corrupted path.
+    cmd_problem: str | None = None
+    for idx, arg in enumerate(argv):
+        reason = _cmd_unsafe_reason(arg)
+        if reason is not None:
+            cmd_problem = "argv[%d] %r %s" % (idx, arg, reason)
+            break
+    if cmd_problem is None:
+        for key, value in env.items():
+            reason = _cmd_unsafe_reason(str(key))
+            if reason is None:
+                reason = _cmd_unsafe_reason(str(value))
+            if reason is not None:
+                cmd_problem = "env %s=%r %s" % (key, value, reason)
+                break
+    if cmd_problem is None:
+        cmd_env = " ".join('set "%s=%s" &&' % (k, v) for k, v in env.items())
+        cmd_args = " ".join(_quote_cmd(a) for a in argv)
+        cmd_full = ("%s %s" % (cmd_env, cmd_args)).strip()
+    else:
+        cmd_full = ""
+
+    return {"bash": bash_full, "pwsh": pwsh_full, "cmd": cmd_full}, cmd_problem
+
+
+def _effective_vram_list(gpus: list[dict], ram_total_mib: float) -> list[float]:
+    uma_share_cap_mib = 0.80 * ram_total_mib
+    eff: list[float] = []
+    for g in gpus:
+        nominal = float(g.get("vram_mib") or 0)
+        if bool(g.get("uma")):
+            eff.append(min(nominal, uma_share_cap_mib))
+        else:
+            eff.append(nominal)
+    uma_sum = sum(eff[i] for i, g in enumerate(gpus) if bool(g.get("uma")))
+    if uma_sum > uma_share_cap_mib and uma_sum > 0.0:
+        scale = uma_share_cap_mib / uma_sum
+        for i, g in enumerate(gpus):
+            if bool(g.get("uma")):
+                eff[i] *= scale
+    return eff
+
+
+def _expert_vram_budget(
+    free_for_experts: float,
+    n_gpus: int,
+    wddm_runtime_floor: bool,
+) -> float:
+    free = max(0.0, float(free_for_experts))
+    if wddm_runtime_floor:
+        return min(free * 0.85, max(0.0, free - 1024.0 * max(1, n_gpus)) * 0.90)
+    return free * 0.90
+
+
+def _wddm_lme_caps(
+    ram_total_mib: float,
+    ram_avail_mib: float,
+    mmproj_host_mib: float = 0.0,
+) -> tuple[float, float, float, float]:
+    ram_avail_for_lme_mib = max(0.0, float(ram_avail_mib) - float(mmproj_host_mib))
+    cliff_cap_mib = max(0.0, 0.50 * float(ram_total_mib) - 13312.0)
+    safe_cap_mib = min(
+        0.45 * float(ram_total_mib),
+        cliff_cap_mib,
+        max(0.0, ram_avail_for_lme_mib - 6144.0),
+    )
+    hard_cap_mib = 0.65 * float(ram_total_mib)
+    return hard_cap_mib, safe_cap_mib, cliff_cap_mib, ram_avail_for_lme_mib
+
+
+def _min_positive_moe_cache_mib(
+    vram_list: list[float],
+    dev_hosted: list[float] | None = None,
+    split_weights: list[float] | None = None,
+) -> int:
+    # r735 ggml/src/ggml-cuda/moe-expert-cache.cu:2239-2285: each device
+    # carrying host-resident experts requires >= 64 MiB for any positive cache.
+    if dev_hosted is not None:
+        pos = [float(x) for x in dev_hosted if float(x) > 0.0]
+        if pos:
+            total_hosted = sum(pos)
+            min_pos = min(pos)
+            return max(
+                64 * len(pos),
+                int(math.ceil(64.0 * total_hosted / min_pos)),
+            )
+    if (
+        split_weights is not None
+        and len(split_weights) == len(vram_list)
+        and all(math.isfinite(w) and w > 0.0 for w in split_weights)
+    ):
+        alloc_w = [float(w) for w in split_weights]
+    else:
+        alloc_w = [float(v) for v in vram_list]
+    if len(alloc_w) > 1 and min(alloc_w) > 0.0:
+        return int(math.ceil(64.0 * sum(alloc_w) / float(min(alloc_w))))
+    return 64
+
+
+def _layer_split_splits(vram_list: list[float]) -> list[float]:
+    n = len(vram_list)
+    if n <= 0:
+        return []
+    f32_vals: list[float] = []
+    for v in vram_list:
+        try:
+            fv = _f32(v)
+        except OverflowError:
+            return [float(i + 1) / float(n) for i in range(n - 1)] + [1.0]
+        f32_vals.append(fv if math.isfinite(fv) else 0.0)
+    splits: list[float] = []
+    cum = 0.0
+    for fv in f32_vals:
+        try:
+            cum = _f32(cum + fv)
+        except OverflowError:
+            return [_f32(float(i + 1) / float(n)) for i in range(n - 1)] + [1.0]
+        splits.append(cum)
+    split_sum = cum
+    if split_sum > 0.0 and math.isfinite(split_sum):
+        try:
+            splits = [_f32(s / split_sum) for s in splits]
+        except OverflowError:
+            return [_f32(float(i + 1) / float(n)) for i in range(n - 1)] + [1.0]
+    else:
+        splits = [_f32(float(i + 1) / float(n)) for i in range(n)]
+    splits[-1] = 1.0
+    return splits
+
+
+def _layer_owner_map(vram_list: list[float], block_count: int) -> dict[int, int]:
+    # Aligns with r735 src/llama-model.cpp:2374-2437: act_gpu_layers counts all
+    # weight layers (including nextn) plus 1 for the output layer, assigning
+    # each layer ip via upper_bound(splits, float(ip) / float(act_gpu_layers)).
+    n = len(vram_list)
+    if block_count <= 0:
+        return {}
+    if n <= 1:
+        return {ip: 0 for ip in range(block_count)}
+    splits = _layer_split_splits(vram_list)
+    act_gpu_layers = _f32(float(block_count + 1))
+    return {
+        ip: min(n - 1, bisect.bisect_right(splits, _f32(_f32(float(ip)) / act_gpu_layers)))
+        for ip in range(block_count)
+    }
+
+
+def _layer_split_budgets(
+    os_name: str,
+    all_uma: bool,
+    vram_list: list[float],
+    fixed_mib: float,
+    block_count: int,
+    *,
+    wddm_runtime_floor: bool = False,
+    split_weights: list[float] | None = None,
+) -> tuple[dict[int, int], list[float], list[float]]:
+    n = len(vram_list)
+    if (
+        split_weights is not None
+        and len(split_weights) == n
+        and all(math.isfinite(w) and w > 0.0 for w in split_weights)
+    ):
+        alloc_weights = [float(w) for w in split_weights]
+    else:
+        alloc_weights = [float(v) for v in vram_list]
+    total = sum(alloc_weights)
+    weights = [(w / total if total > 0.0 else 1.0 / max(1, n)) for w in alloc_weights]
+    reserves = (
+        [1536.0] + [1024.0] * max(0, n - 1)
+        if (not all_uma and os_name == "windows")
+        else [1024.0] * n
+    )
+    owner_map = _layer_owner_map(alloc_weights, block_count)
+    dev_exp_budget: list[float] = []
+    for d in range(n):
+        free_d = max(0.0, (vram_list[d] - reserves[d]) - fixed_mib * weights[d])
+        dev_exp_budget.append(_expert_vram_budget(free_d, 1, wddm_runtime_floor))
+    return owner_map, weights, dev_exp_budget
+
+
+def _layer_split_device_usage(
+    owner_map: dict[int, int],
+    weights: list[float],
+    layer_mib: dict[int, float],
+    trunk_layers: int,
+    min_static_expert_mib: float,
+    keep_layers: int,
+) -> tuple[list[float], list[float]]:
+    n = len(weights)
+    dev_static = [0.0] * n
+    dev_hosted = [0.0] * n
+    if n <= 0:
+        return dev_static, dev_hosted
+    nextn_exp_mib = 0.0
+    for lidx, val in layer_mib.items():
+        od = owner_map.get(lidx, n - 1)
+        if 0 <= lidx < trunk_layers:
+            if lidx < keep_layers:
+                dev_static[od] += val
+            else:
+                dev_hosted[od] += val
+        else:
+            dev_static[od] += val
+            nextn_exp_mib += val
+    unattrib_mib = max(0.0, min_static_expert_mib - nextn_exp_mib)
+    for d in range(n):
+        dev_static[d] += unattrib_mib * weights[d]
+    return dev_static, dev_hosted
+
+
+def _per_device_cache_cap(
+    dev_exp_budget: list[float],
+    dev_static: list[float],
+    dev_hosted: list[float],
+) -> float:
+    total_hosted = sum(dev_hosted)
+    if total_hosted <= 0.0:
+        return float("inf")
+    cap = float("inf")
+    for d in range(len(dev_exp_budget)):
+        if dev_hosted[d] > 0.0:
+            share_d = dev_hosted[d] / total_hosted
+            headroom_d = max(0.0, dev_exp_budget[d] - dev_static[d])
+            cap = min(cap, headroom_d / share_d)
+    return cap
+
+
+def _owner_device(owner_map: dict[int, int], n_gpus: int, lidx: int) -> int:
+    return owner_map.get(lidx, max(0, n_gpus - 1))
+
+
+def _select_bin_name(target: str, os_name: str, bin_override: str | None) -> str:
+    if bin_override:
+        return bin_override
+    base = {"server": "llama-server", "cli": "llama-cli", "bench": "llama-bench"}[target]
+    return base + (".exe" if os_name == "windows" else "")
+
+
+def verify_invariants(report: dict) -> list[str]:
+    """Verify hard r732 policy invariants on a completed recommendation report."""
+    errors: list[str] = []
+    hw = report.get("hardware", {}) or {}
+    model = report.get("model", {}) or {}
+    budget = report.get("budget", {}) or {}
+    rc = report.get("resolved_config", {}) or {}
+    env = report.get("env", {}) or {}
+    argv = report.get("argv", []) or []
+    request = report.get("request", {}) or {}
+    target = request.get("target", "")
+
+    os_name = hw.get("os", "")
+    gpus = hw.get("gpus", []) or []
+    n_gpus = len(gpus)
+    fit_mode = budget.get("fit_mode", "")
+    split_mode = rc.get("split_mode", "")
+    is_moe = bool(model.get("is_moe"))
+
+    # 1. Split mode invariants
+    if n_gpus >= 2 and is_moe:
+        if fit_mode == "full_vram" and split_mode != "tensor":
+            errors.append(
+                "split-mode invariant violated: 2+ GPU full_vram MoE must use -sm tensor, got '%s'"
+                % split_mode
+            )
+        if fit_mode == "moe_spill" and os_name == "windows" and split_mode != "layer":
+            errors.append(
+                "split-mode invariant violated: Windows WDDM 2+ GPU moe_spill must use -sm layer, got '%s'"
+                % split_mode
+            )
+        if fit_mode == "moe_spill" and os_name == "linux" and split_mode != "tensor":
+            errors.append(
+                "split-mode invariant violated: Linux 2+ GPU moe_spill must use -sm tensor, got '%s'"
+                % split_mode
+            )
+
+    # 1b. Primary shard, attachment flags, and llama-bench argument surface
+    shards = model.get("shards") or []
+    if shards and "-m" in argv:
+        try:
+            m_val = argv[argv.index("-m") + 1]
+        except IndexError:
+            m_val = None
+        if m_val != shards[0]:
+            errors.append(
+                "primary-shard invariant violated: argv -m must be '%s', got '%s'"
+                % (shards[0], m_val)
+            )
+    for bad_flag in ("--mtp", "--dflash2"):
+        if bad_flag in argv:
+            errors.append("forbidden non-r732 CLI option %s present in argv" % bad_flag)
+
+    if target == "bench":
+        bench_forbidden = {
+            "-cmoe", "--cpu-moe", "--moe-cache-mib", "-lme", "--host", "--port",
+            "-np", "--parallel", "-c", "--ctx-size", "--kv-unified", "--mmproj",
+            "-mm", "--mmproj-host-weights", "--spec-draft-model", "-md",
+            "--model-draft", "--spec-type", "-ctxcp", "--mtp", "--dflash2",
+        }
+        for tok in argv:
+            if tok in bench_forbidden:
+                errors.append("llama-bench argv contains unsupported option %s" % tok)
+        if "-ts" in argv:
+            try:
+                ts_val = argv[argv.index("-ts") + 1]
+            except IndexError:
+                ts_val = ""
+            if "," in ts_val:
+                errors.append(
+                    "llama-bench -ts must separate device weights with '/' inside one group, got '%s'"
+                    % ts_val
+                )
+
+    # 1b. UMA/IGPU invariant: r735 refuses host-side MoE expert offload when any active device is UMA/IGPU
+    any_uma = any(bool(g.get("uma")) for g in gpus)
+    all_uma = all(bool(g.get("uma")) for g in gpus)
+    if any_uma:
+        if fit_mode == "moe_spill":
+            errors.append(
+                "UMA invariant violated: r735 refuses host-side MoE offload when any active "
+                "device is UMA/IGPU (fit_mode='moe_spill' is forbidden)"
+            )
+        if rc.get("moe_offload_mode") in ("cmoe", "ncmoe"):
+            errors.append(
+                "UMA invariant violated: moe_offload_mode='%s' is forbidden when any active "
+                "device is UMA/IGPU" % rc.get("moe_offload_mode")
+            )
+        for bad_tok in ("-cmoe", "--cpu-moe", "-ncmoe", "--moe-cache-mib", "-lme"):
+            if bad_tok in argv:
+                errors.append(
+                    "UMA invariant violated: forbidden offload flag %s present in argv" % bad_tok
+                )
+        for bad_env in ("MOE_EXPERT_HEATMAP", "MOE_CPU_MISS_POOL", "MOE_HOST_POOL_PIN"):
+            if bad_env in env:
+                errors.append(
+                    "UMA invariant violated: forbidden offload env %s present" % bad_env
+                )
+
+    # 2. Pinned host cap invariants (-lme)
+    ram_total = float(hw.get("ram", {}).get("total_mib") or 0)
+    ram_avail = float(hw.get("ram", {}).get("available_mib") or 0)
+    mmproj_host_mib = float(budget.get("mmproj_host_mib") or 0)
+    spill_mib = float(budget.get("estimated_host_spill_mib") or 0)
+    lme_gib = rc.get("lme_gib")
+    if os_name == "windows" and ram_total > 0:
+        hard_cap, safe_cap, _cliff_cap, _ravail_lme = _wddm_lme_caps(
+            ram_total, ram_avail, mmproj_host_mib
+        )
+        cap_mib = min(hard_cap, safe_cap)
+        if lme_gib is not None:
+            lme_mib = float(lme_gib) * 1024.0
+            if lme_mib > hard_cap + 1.0:
+                errors.append(
+                    "WDDM -lme invariant violated: %d GiB (%.0f MiB) exceeds 0.65 * RAM hard cap (%.0f MiB)"
+                    % (lme_gib, lme_mib, hard_cap)
+                )
+            elif cap_mib < 1024.0:
+                errors.append(
+                    "WDDM -lme invariant violated: %d GiB (%.0f MiB) emitted while WDDM safe cap "
+                    "(%.0f MiB) < 1024 MiB; must omit -lme and set MOE_HOST_POOL_PIN=0"
+                    % (lme_gib, lme_mib, cap_mib)
+                )
+            elif lme_mib > safe_cap + 1.0:
+                errors.append(
+                    "WDDM -lme invariant violated: %d GiB (%.0f MiB) exceeds conservative WDDM cap (%.0f MiB)"
+                    % (lme_gib, lme_mib, safe_cap)
+                )
+            elif fit_mode == "moe_spill" and lme_mib > spill_mib + 1.0:
+                errors.append(
+                    "WDDM -lme invariant violated: %d GiB (%.0f MiB) exceeds estimated host spill (%.0f MiB)"
+                    % (lme_gib, lme_mib, spill_mib)
+                )
+        if fit_mode == "moe_spill" and not any_uma and cap_mib < 1024.0:
+            if lme_gib is not None or "-lme" in argv:
+                errors.append(
+                    "WDDM sub-GiB cap invariant violated: -lme must be omitted when cap (%.0f MiB) < 1024 MiB"
+                    % cap_mib
+                )
+            if env.get("MOE_HOST_POOL_PIN") != "0":
+                errors.append(
+                    "WDDM sub-GiB cap invariant violated: MOE_HOST_POOL_PIN=0 required when "
+                    "WDDM cap (%.0f MiB) < 1024 MiB (got %r)"
+                    % (cap_mib, env.get("MOE_HOST_POOL_PIN"))
+                )
+    if os_name == "linux" and lme_gib is not None:
+        lme_mib = float(lme_gib) * 1024.0
+        ram_avail_for_lme = max(0.0, ram_avail - mmproj_host_mib)
+        cap = min(0.70 * ram_avail_for_lme, spill_mib)
+        if lme_mib > cap + 1.0:
+            errors.append(
+                "Linux -lme invariant violated: %d GiB (%.0f MiB) exceeds min(0.70 * avail, spill) = %.0f MiB"
+                % (lme_gib, lme_mib, cap)
+            )
+
+    # 2b. Static resident experts + L1 cache must stay within unified expert VRAM budget
+    if fit_mode == "moe_spill" and rc.get("moe_offload_mode") in ("cmoe", "ncmoe"):
+        fixed_keys = (
+            "dense_mib", "kv_cache_mib", "recurrent_state_mib", "compute_scratch_mib",
+            "mmproj_overhead_mib", "mtp_overhead_mib", "dflash2_overhead_mib",
+        )
+        fixed_mib = sum(float(budget.get(k) or 0) for k in fixed_keys)
+        free_exp = max(0.0, float(budget.get("usable_vram_mib") or 0) - fixed_mib)
+        expert_mib = float(budget.get("expert_mib") or 0)
+        layer_mib: dict[int, float] = {}
+        for key, val in (model.get("per_layer_expert_bytes") or {}).items():
+            try:
+                lidx = int(key)
+            except (TypeError, ValueError):
+                continue
+            layer_mib[lidx] = float(val) / 1048576.0
+        trunk = _trunk_layer_count(model)
+        block_count = max(trunk, int(model.get("block_count") or 0))
+        nextn_layers = int(model.get("nextn_predict_layers") or 0)
+        n_cpu_valid: int | None = None
+        if rc.get("moe_offload_mode") == "ncmoe":
+            n_cpu_raw = rc.get("n_cpu_moe")
+            if isinstance(n_cpu_raw, bool) or not isinstance(n_cpu_raw, int) or n_cpu_raw < 1 or n_cpu_raw > trunk:
+                errors.append(
+                    "n_cpu_moe invariant violated: expected integer in [1, %d], got %r"
+                    % (trunk, n_cpu_raw)
+                )
+                n_cpu = max(0, min(trunk, int(n_cpu_raw) if isinstance(n_cpu_raw, int) and not isinstance(n_cpu_raw, bool) else 0))
+            else:
+                n_cpu_valid = n_cpu_raw
+                n_cpu = n_cpu_raw
+            start = max(0, trunk - n_cpu)
+            hosted = sum(layer_mib.get(l, 0.0) for l in range(start, trunk))
+        else:
+            hosted = sum(layer_mib.get(l, 0.0) for l in range(0, trunk))
+        if (
+            not layer_mib
+            and rc.get("moe_offload_mode") == "cmoe"
+            and trunk > 0
+            and nextn_layers == 0
+        ):
+            hosted = expert_mib
+        static_resident = max(0.0, expert_mib - hosted)
+        cache_mib = float(rc.get("moe_cache_mib") or 0)
+        wddm_runtime_floor = (os_name == "windows" and not all_uma)
+        limit = _expert_vram_budget(free_exp, n_gpus, wddm_runtime_floor)
+        if static_resident + cache_mib > limit + 1.0:
+            errors.append(
+                "MoE VRAM invariant violated: static resident %.1f + cache %.1f MiB exceeds "
+                "%s (%.1f of %.1f MiB)"
+                % (
+                    static_resident,
+                    cache_mib,
+                    "WDDM expert VRAM budget" if wddm_runtime_floor else "90% of free_for_experts",
+                    limit,
+                    free_exp,
+                )
+            )
+        eff_vram = _effective_vram_list(gpus, ram_total)
+        ts_raw = rc.get("tensor_split")
+        ts_weights: list[float] | None = None
+        if ts_raw is not None and ts_raw != "":
+            ts_weights = _parse_tensor_split(ts_raw, n_gpus)
+            if ts_weights is None:
+                errors.append(
+                    "tensor_split invariant violated: expected %d comma-separated positive "
+                    "finite numbers, got %r" % (n_gpus, ts_raw)
+                )
+        dev_host_for_floor: list[float] | None = None
+        # Multi-GPU -sm layer: no single card may exceed its per-card expert VRAM budget
+        if (
+            split_mode == "layer"
+            and n_gpus >= 2
+            and layer_mib
+            and trunk > 0
+            and (rc.get("moe_offload_mode") != "ncmoe" or n_cpu_valid is not None)
+        ):
+            trunk_exp = sum(v for l, v in layer_mib.items() if 0 <= l < trunk)
+            min_stat = max(0.0, expert_mib - trunk_exp)
+            keep_n = (
+                max(0, trunk - n_cpu_valid)
+                if rc.get("moe_offload_mode") == "ncmoe" and n_cpu_valid is not None
+                else 0
+            )
+            owner_map, weights, dev_exp_b = _layer_split_budgets(
+                os_name, all_uma, eff_vram, fixed_mib, block_count,
+                wddm_runtime_floor=wddm_runtime_floor,
+                split_weights=ts_weights,
+            )
+            dev_stat, dev_host = _layer_split_device_usage(
+                owner_map, weights, layer_mib, trunk, min_stat, keep_n
+            )
+            dev_host_for_floor = dev_host
+            tot_host = sum(dev_host)
+            for d in range(n_gpus):
+                d_cache = (cache_mib * (dev_host[d] / tot_host)) if (tot_host > 0.0 and dev_host[d] > 0.0) else 0.0
+                if dev_stat[d] + d_cache > dev_exp_b[d] + 1.0:
+                    errors.append(
+                        "Per-device MoE VRAM invariant violated on GPU %d: static %.1f + cache "
+                        "share %.1f MiB exceeds per-card %s (%.1f MiB)"
+                        % (
+                            d,
+                            dev_stat[d],
+                            d_cache,
+                            "WDDM expert VRAM budget" if wddm_runtime_floor else "90% free expert VRAM",
+                            dev_exp_b[d],
+                        )
+                    )
+        # Positive --moe-cache-mib floor: >= 64 MiB per participating device (0 is allowed to disable)
+        min_pos_cache = _min_positive_moe_cache_mib(
+            eff_vram, dev_host_for_floor, split_weights=ts_weights
+        )
+        if 0.0 < cache_mib < float(min_pos_cache):
+            errors.append(
+                "--moe-cache-mib invariant violated: positive cache %.0f MiB is below r735 minimum "
+                "%d MiB (>= 64 MiB per participating device; use 0 to disable)"
+                % (cache_mib, min_pos_cache)
+            )
+
+    # 3. Never emit global ROCBLAS_USE_HIPBLASLT=0
+    if env.get("ROCBLAS_USE_HIPBLASLT") == "0":
+        errors.append("global ROCBLAS_USE_HIPBLASLT=0 is forbidden (degrades BF16 dense prefill ~30%)")
+
+    return errors
+
+
+def recommend_config(model: dict, hardware: dict, request: dict) -> dict:
+    """Compute full VRAM/RAM budget and r732-verified configuration."""
+    os_name = hardware["os"]
+    cpu = hardware["cpu"]
+    ram = hardware["ram"]
+    gpus = hardware["gpus"]
+    n_gpus = len(gpus)
+    cpu_cores = int(cpu["physical_cores"])
+    cpu_isa = str(cpu["isa"])
+    ram_total_mib = float(ram["total_mib"])
+    ram_avail_mib = float(ram["available_mib"])
+
+    ctx = int(request["ctx"])
+    slots = int(request["slots"])
+    kv_quant_req = str(request.get("kv_quant", "auto")).lower()
+    kv_unified_req = str(request.get("kv_unified", "auto")).lower()
+    goal = str(request.get("goal", "balanced")).lower()
+    target = str(request.get("target", "server")).lower()
+    shell_req = str(request.get("shell", "auto")).lower()
+    shell = ("pwsh" if os_name == "windows" else "bash") if shell_req == "auto" else shell_req
+    bin_path = _select_bin_name(target, os_name, request.get("bin"))
+    mmproj = request.get("mmproj")
+    mtp = request.get("mtp")
+    dflash2 = request.get("dflash2")
+    model_att = model.get("attachments") if isinstance(model.get("attachments"), dict) else {}
+    mmproj_mib_raw = request.get("mmproj_mib")
+    if mmproj_mib_raw is None:
+        m_mm_path = model_att.get("mmproj_path")
+        if m_mm_path is None or mmproj == m_mm_path:
+            mmproj_mib_raw = model_att.get("mmproj_mib", model.get("mmproj_mib"))
+    mtp_mib_raw = request.get("mtp_mib")
+    if mtp_mib_raw is None:
+        m_mtp_path = model_att.get("mtp_path")
+        if m_mtp_path is None or mtp == m_mtp_path:
+            mtp_mib_raw = model_att.get("mtp_mib", model.get("mtp_mib"))
+    dflash2_mib_raw = request.get("dflash2_mib")
+    if dflash2_mib_raw is None:
+        m_df2_path = model_att.get("dflash2_path")
+        if m_df2_path is None or dflash2 == m_df2_path:
+            dflash2_mib_raw = model_att.get("dflash2_mib", model.get("dflash2_mib"))
+    mmproj_probed_mib = _validate_optional_nonneg_mib(mmproj_mib_raw, "mmproj_mib")
+    mtp_probed_mib = _validate_optional_nonneg_mib(mtp_mib_raw, "mtp_mib")
+    dflash2_probed_mib = _validate_optional_nonneg_mib(dflash2_mib_raw, "dflash2_mib")
+    heatmap_dir = request.get("heatmap_dir")
+    host = str(request.get("host", "127.0.0.1"))
+    port = int(request.get("port", 8080))
+    falsify_split_mode = bool(request.get("falsify_split_mode", False))
+    falsify_wddm_cap = bool(request.get("falsify_wddm_cap", False))
+
+    decisions: list[dict[str, str]] = []
+    warnings: list[str] = []
+    env: dict[str, str] = {}
+
+    if target != "bench" and mtp and dflash2:
+        raise OracleUsageError(
+            "--mtp and --dflash2 cannot be combined: r732 exposes a single --spec-draft-model slot"
+        )
+    if target == "bench":
+        for flag_name, attach_path in (("--mmproj", mmproj), ("--mtp", mtp), ("--dflash2", dflash2)):
+            if attach_path:
+                warnings.append(
+                    "llama-bench (r732) has no %s option; attachment '%s' is not emitted and is "
+                    "excluded from the bench budget (use --target server or cli for attachments)."
+                    % (flag_name, attach_path)
+                )
+        mmproj = None
+        mtp = None
+        dflash2 = None
+
+    # 1. VRAM pool & per-card reserve (per-card UMA shared-memory cap)
+    all_uma = all(bool(g.get("uma")) for g in gpus)
+    any_uma = any(bool(g.get("uma")) for g in gpus)
+    uma_share_cap_mib = 0.80 * ram_total_mib
+    effective_vram_list = _effective_vram_list(gpus, ram_total_mib)
+    effective_total_vram_mib = sum(effective_vram_list)
+
+    if all_uma:
+        total_vram_mib = effective_total_vram_mib
+        total_reserve_mib = 1024.0 * n_gpus
+        per_card_reserve_mib = 1024.0
+        usable_vram_mib = max(0.0, total_vram_mib - total_reserve_mib)
+        decisions.append({
+            "flag": "vram_pool",
+            "value": "%.0f MiB (UMA)" % usable_vram_mib,
+            "reason": (
+                "UMA device(s) (%s): each card capped at min(vram, 0.80*RAM=%.0f) MiB "
+                "(shared cap %.0f MiB) -> pool %.0f MiB - %.0f MiB reserve."
+                % (
+                    ", ".join(g["arch"] for g in gpus),
+                    uma_share_cap_mib,
+                    uma_share_cap_mib,
+                    total_vram_mib,
+                    total_reserve_mib,
+                )
+            ),
+        })
+    else:
+        total_vram_mib = effective_total_vram_mib
+        if os_name == "windows":
+            total_reserve_mib = 1536.0 + 1024.0 * max(0, n_gpus - 1)
+            per_card_reserve_mib = 1536.0 if n_gpus == 1 else round(total_reserve_mib / n_gpus, 1)
+        else:
+            total_reserve_mib = 1024.0 * n_gpus
+            per_card_reserve_mib = 1024.0
+        usable_vram_mib = max(0.0, total_vram_mib - total_reserve_mib)
+        if any_uma:
+            decisions.append({
+                "flag": "vram_pool",
+                "value": "%.0f MiB (mixed dGPU+UMA)" % usable_vram_mib,
+                "reason": (
+                    "Mixed discrete + UMA GPU set: each UMA card capped at min(vram_mib, "
+                    "0.80*RAM=%.0f) MiB, combined pool %.0f MiB before %.0f MiB reserve."
+                    % (uma_share_cap_mib, total_vram_mib, total_reserve_mib)
+                ),
+            })
+            warnings.append(
+                "Mixed discrete + UMA GPU set detected: each UMA device is capped at "
+                "min(vram_mib, 0.80 * RAM=%.1f MiB) rather than its nominal VRAM; combined pool "
+                "is %.1f MiB. Recommend A/B validation."
+                % (uma_share_cap_mib, total_vram_mib)
+            )
+
+    # 2. Model weight breakdown & exact per-layer expert accounting
+    dense_mib = _mib(model["dense_and_emb_bytes"])
+    expert_mib = _mib(model["expert_bytes"])
+    ple_host_mib = _mib(model["ple_bytes"])
+    model_weights_mib = dense_mib + expert_mib
+    is_moe = bool(model["is_moe"])
+    trunk_layers = _trunk_layer_count(model)
+    block_count = max(trunk_layers, int(model.get("block_count") or 0))
+    nextn_layers = int(model.get("nextn_predict_layers") or 0)
+    layer_exp_mib: dict[int, float] = {}
+    for key, val in (model.get("per_layer_expert_bytes") or {}).items():
+        try:
+            lidx = int(key)
+        except (TypeError, ValueError):
+            continue
+        layer_exp_mib[lidx] = _mib(float(val))
+    empty_per_layer_nextn_blocked = False
+    if layer_exp_mib:
+        trunk_expert_mib = sum(v for l, v in layer_exp_mib.items() if 0 <= l < trunk_layers)
+        min_static_expert_mib = max(0.0, expert_mib - trunk_expert_mib)
+    elif trunk_layers > 0 and nextn_layers == 0:
+        trunk_expert_mib = expert_mib
+        min_static_expert_mib = 0.0
+    else:
+        trunk_expert_mib = 0.0
+        min_static_expert_mib = expert_mib
+        if is_moe and trunk_layers > 0 and nextn_layers > 0:
+            empty_per_layer_nextn_blocked = True
+
+    # 3. kv_unified & cli_ctx
+    if kv_unified_req == "on":
+        kv_unified = True
+    elif kv_unified_req == "off":
+        kv_unified = False
+    else:
+        kv_unified = slots > 1
+    cli_ctx = ctx if (slots <= 1 or kv_unified) else ctx * slots
+
+    # 4. Attachments (pure facts-only; never stats local filesystem)
+    mmproj_full_mib = _compute_attachment_mib(mmproj, mmproj_probed_mib, 320.0) if mmproj else 0.0
+    mmproj_overhead_mib = mmproj_full_mib
+    mmproj_host_mib = 0.0
+    mmproj_host_weights = False
+    mtp_overhead_mib = (
+        _compute_attachment_mib(mtp, mtp_probed_mib, 256.0, extra_mib=768.0) if mtp else 0.0
+    )
+    dflash2_overhead_mib = (
+        _compute_attachment_mib(dflash2, dflash2_probed_mib, 0.0, extra_mib=512.0) if dflash2 else 0.0
+    )
+    attachments_mib = mmproj_overhead_mib + mtp_overhead_mib + dflash2_overhead_mib
+
+    # 5. Split-aware minimum MoE cache floor (effective emitted -ts weights when heterogeneous)
+    vram_list = effective_vram_list
+    archs = {g["arch"] for g in gpus}
+    is_homogeneous = (
+        len(archs) == 1
+        and (max(vram_list) - min(vram_list)) <= 1e-6
+    )
+    tensor_split: str | None = (
+        _format_tensor_split(vram_list) if (n_gpus >= 2 and not is_homogeneous) else None
+    )
+    ts_weights = _parse_tensor_split(tensor_split, n_gpus)
+    min_moe_cache_mib = _min_positive_moe_cache_mib(vram_list, split_weights=ts_weights)
+
+    # 6. Initial batch/ubatch and KV quant evaluation (with auto step-down)
+    if goal == "low-mem":
+        batch_size, ubatch_size = 2048, 512
+    elif goal == "throughput":
+        batch_size, ubatch_size = 4096, 4096
+    else:
+        batch_size, ubatch_size = 4096, 2048
+
+    tensor_groups = n_gpus if n_gpus > 1 else 1
+
+    def _eval_budget(kv_label_key: str, bsz: int, ubsz: int, gpu_groups: int) -> dict:
+        kv_lbl, ctk_v, ctv_v = KV_QUANT_MAP[kv_label_key]
+        kv_mib, kv_l, ssm_l, kv_meta = _compute_kv_cache_mib(
+            model, ctx, slots, kv_unified, ctk_v, ctv_v
+        )
+        rec_mib = _compute_recurrent_state_mib(model, ssm_l, slots)
+        groups = max(1, int(gpu_groups))
+        scratch_mib = (768.0 + (bsz / 1024.0) * 256.0) * groups
+        fixed_mib = dense_mib + kv_mib + rec_mib + scratch_mib + attachments_mib
+        est_total = fixed_mib + expert_mib
+        free_candidate = usable_vram_mib - fixed_mib
+        if est_total <= usable_vram_mib:
+            fmode = "full_vram"
+        elif (
+            is_moe
+            and not any_uma
+            and free_candidate > 0.0
+            and min_static_expert_mib <= 0.90 * free_candidate
+            and (fixed_mib + min_static_expert_mib + min_moe_cache_mib <= usable_vram_mib)
+        ):
+            fmode = "moe_spill"
+        else:
+            fmode = "oom_risk"
+        return {
+            "kv_quant": kv_lbl,
+            "ctk": ctk_v,
+            "ctv": ctv_v,
+            "kv_cache_mib": kv_mib,
+            "kv_layers": kv_l,
+            "ssm_layers": ssm_l,
+            "kv_meta": kv_meta,
+            "recurrent_state_mib": rec_mib,
+            "compute_scratch_mib": scratch_mib,
+            "fixed_non_expert_mib": fixed_mib,
+            "estimated_total_mib": est_total,
+            "headroom_mib": usable_vram_mib - est_total,
+            "free_for_experts_mib": usable_vram_mib - fixed_mib,
+            "fit_mode": fmode,
+            "batch_size": bsz,
+            "ubatch_size": ubsz,
+        }
+
+    # First pass assumes tensor split if multi-GPU
+    initial_kv_key = "q8_0" if kv_quant_req == "auto" else kv_quant_req
+    ev = _eval_budget(initial_kv_key, batch_size, ubatch_size, tensor_groups)
+
+    # Auto KV step-down when tight or low-mem
+    if kv_quant_req == "auto":
+        tight_kv = (
+            goal == "low-mem"
+            or ev["fit_mode"] == "oom_risk"
+            or (ev["fit_mode"] == "full_vram" and ev["headroom_mib"] < 2048.0)
+            or (ev["fit_mode"] == "moe_spill" and ev["free_for_experts_mib"] < 2048.0)
+        )
+        if tight_kv:
+            ev_k8v4 = _eval_budget("k8v4", batch_size, ubatch_size, tensor_groups)
+            if (
+                goal == "low-mem"
+                or ev_k8v4["fit_mode"] == "full_vram"
+                or ev["fit_mode"] == "oom_risk"
+                or ev_k8v4["free_for_experts_mib"] > ev["free_for_experts_mib"]
+            ):
+                ev = ev_k8v4
+
+    # Batch/ubatch adjustment based on headroom
+    if goal == "throughput" and ev["headroom_mib"] < 4096.0:
+        batch_size, ubatch_size = 4096, 2048
+        ev = _eval_budget(ev["kv_quant"], batch_size, ubatch_size, tensor_groups)
+    if (
+        ev["fit_mode"] == "oom_risk"
+        or (ev["fit_mode"] == "full_vram" and ev["headroom_mib"] < 2048.0)
+        or (ev["fit_mode"] == "moe_spill" and ev["free_for_experts_mib"] < 2048.0)
+    ):
+        if (batch_size, ubatch_size) != (2048, 512):
+            batch_size, ubatch_size = 2048, 512
+            ev = _eval_budget(ev["kv_quant"], batch_size, ubatch_size, tensor_groups)
+
+    # 7. Policy-consistent split mode & fit mode selection
+    def _choose_split_and_fit(kv_key: str, bsz: int, ubsz: int) -> tuple[str, dict]:
+        ev_tensor = _eval_budget(kv_key, bsz, ubsz, tensor_groups)
+        if n_gpus == 1:
+            return "none", ev_tensor
+        if not is_moe:
+            return "tensor", ev_tensor
+        if ev_tensor["fit_mode"] == "full_vram":
+            return "tensor", ev_tensor
+        if os_name == "windows":
+            ev_layer = _eval_budget(kv_key, bsz, ubsz, 1)
+            if any_uma:
+                # r735 refuses host-side MoE offload when any device is UMA/IGPU.
+                return "layer", ev_layer
+            if ev_layer["fit_mode"] in ("full_vram", "moe_spill"):
+                ev_layer["fit_mode"] = "moe_spill"
+                ev_layer["headroom_mib"] = usable_vram_mib - ev_layer["estimated_total_mib"]
+            return "layer", ev_layer
+        return "tensor", ev_tensor
+
+    split_mode, ev = _choose_split_and_fit(ev["kv_quant"], batch_size, ubatch_size)
+    fit_mode = ev["fit_mode"]
+
+    if mmproj and (fit_mode != "full_vram" or ev["headroom_mib"] < 2048.0):
+        mmproj_host_weights = True
+        new_mm_vram = min(mmproj_full_mib, 320.0)
+        if new_mm_vram != mmproj_overhead_mib:
+            mmproj_overhead_mib = new_mm_vram
+            mmproj_host_mib = max(0.0, mmproj_full_mib - mmproj_overhead_mib)
+            attachments_mib = mmproj_overhead_mib + mtp_overhead_mib + dflash2_overhead_mib
+            split_mode, ev = _choose_split_and_fit(ev["kv_quant"], batch_size, ubatch_size)
+            fit_mode = ev["fit_mode"]
+
+    if n_gpus == 1:
+        split_mode = "none"
+    elif split_mode == "tensor":
+        if not is_moe:
+            sm_reason = "Multi-GPU dense model uses tensor split for parallel GEMM throughput."
+        elif fit_mode == "full_vram":
+            sm_reason = (
+                "Multi-GPU MoE fits fully in VRAM: -sm tensor is silicon-verified "
+                "+35%..+62.5% TG and 2.2x c=4 on 2x R9700."
+            )
+        elif fit_mode == "moe_spill":
+            sm_reason = (
+                "Linux multi-GPU MoE spill: -sm tensor preferred per COMMUNITY-CONFIG.md "
+                "Linux PCIe 5.0 evidence."
+            )
+        else:
+            sm_reason = "Multi-GPU MoE tensor split (fallback for OOM diagnostics)."
+        decisions.append({"flag": "-sm", "value": "tensor", "reason": sm_reason})
+    else:
+        if any_uma and fit_mode == "full_vram":
+            decisions.append({
+                "flag": "-sm",
+                "value": "layer",
+                "reason": (
+                    "Layer split fits all weights in device memory (UMA/IGPU present, so "
+                    "host-side MoE offload is disabled per r735)."
+                ),
+            })
+        elif any_uma:
+            decisions.append({
+                "flag": "-sm",
+                "value": "layer",
+                "reason": (
+                    "Layer split used for OOM diagnostics (UMA/IGPU present, so host-side "
+                    "MoE offload is disabled per r735)."
+                ),
+            })
+        else:
+            decisions.append({
+                "flag": "-sm",
+                "value": "layer",
+                "reason": (
+                    "Windows WDDM multi-GPU MoE spill: -sm layer is silicon-verified "
+                    "+27%..+43% over tensor on 2x R9700 Q4_K_M overflow."
+                ),
+            })
+            if ev["estimated_total_mib"] <= usable_vram_mib:
+                decisions.append({
+                    "flag": "-sm / fit",
+                    "value": "layer / moe_spill",
+                    "reason": (
+                        "Tensor-split scratch overflows usable VRAM while layer-split scratch fits; "
+                        "r732 Windows moe_spill policy keeps -sm layer and sizes MoE offload against "
+                        "90%% of free expert VRAM."
+                    ),
+                })
+
+    if n_gpus >= 2 and not is_homogeneous:
+        vram_desc = ", ".join(
+            "%s=%.1f MiB" % (gpus[i]["arch"], vram_list[i]) for i in range(n_gpus)
+        )
+        decisions.append({
+            "flag": "-ts",
+            "value": tensor_split,
+            "reason": "Heterogeneous GPUs (%s): proportional -ts assigned." % vram_desc,
+        })
+        warnings.append(
+            "Heterogeneous GPUs detected (%s): proportional -ts %s emitted; run an A/B check "
+            "between -sm layer and -sm tensor per COMMUNITY-CONFIG.md."
+            % (vram_desc, tensor_split)
+        )
+
+    kmeta = ev.get("kv_meta") or {}
+    if kmeta.get("swa_unknown_pattern"):
+        warnings.append(
+            "SWA: sliding_window=%d with no valid sliding_window_pattern and non-muse-glimmer "
+            "architecture; KV cache conservatively sized at full context per Launcher budget.py "
+            "(local SWA cache sizing also depends on n_ubatch/alignment and unified-pool sequence "
+            "counts, so treat KV as an estimate)."
+            % int(kmeta.get("sliding_window") or 0)
+        )
+    elif kmeta.get("swa_active") and int(kmeta.get("swa_local_layers") or 0) > 0:
+        warnings.append(
+            "SWA KV estimate is approximate: %d of %d KV layer(s) capped at sliding_window=%d "
+            "tokens; actual r732 local cache depends on n_ubatch/alignment and unified-pool "
+            "sequence count (llama-kv-cache-iswa.cpp)."
+            % (
+                int(kmeta.get("swa_local_layers") or 0),
+                int(kmeta.get("kv_layers") or 0),
+                int(kmeta.get("sliding_window") or 0),
+            )
+        )
+
+    # 8. MoE offload, cache, and -lme pinned host RAM cap
+    moe_offload_mode = "none"
+    n_cpu_moe: int | None = None
+    moe_cache_mib: int | None = None
+    lme_mode = "off"
+    lme_gib: int | None = None
+    estimated_host_spill_mib = 0.0
+    spill_ratio = 0.0
+    wddm_shared_risk = False
+    host_ram_overflow = False
+    host_cmoe_blocked = False
+    static_oom_blocked = False
+
+    if fit_mode == "moe_spill":
+        free_for_experts = max(0.0, ev["free_for_experts_mib"])
+        wddm_runtime_floor = (os_name == "windows" and not all_uma)
+        expert_vram_budget = int(math.floor(
+            _expert_vram_budget(free_for_experts, n_gpus, wddm_runtime_floor)
+        ))
+
+        layer_split_multi = (
+            split_mode == "layer"
+            and n_gpus >= 2
+            and bool(layer_exp_mib)
+            and trunk_layers > 0
+        )
+        ls_owner_map: dict[int, int] = {}
+        ls_weights: list[float] = []
+        ls_dev_budget: list[float] = []
+        c_dev_static: list[float] = []
+        c_dev_hosted: list[float] = []
+        if layer_split_multi:
+            ls_owner_map, ls_weights, ls_dev_budget = _layer_split_budgets(
+                os_name, all_uma, vram_list, ev["fixed_non_expert_mib"], block_count,
+                wddm_runtime_floor=wddm_runtime_floor,
+                split_weights=ts_weights,
+            )
+            c_dev_static, c_dev_hosted = _layer_split_device_usage(
+                ls_owner_map, ls_weights, layer_exp_mib, trunk_layers, min_static_expert_mib, 0
+            )
+            overloaded_devs = [
+                (d, c_dev_static[d], ls_dev_budget[d])
+                for d in range(n_gpus)
+                if c_dev_static[d] > ls_dev_budget[d] + 1e-6
+            ]
+        else:
+            overloaded_devs = []
+
+        if min_static_expert_mib > expert_vram_budget or overloaded_devs:
+            static_oom_blocked = True
+            fit_mode = "oom_risk"
+            moe_offload_mode = "none"
+            n_cpu_moe = None
+            moe_cache_mib = None
+            lme_mode = "off"
+            lme_gib = None
+            estimated_host_spill_mib = 0.0
+            spill_ratio = 0.0
+            wddm_shared_risk = False
+            decisions.append({
+                "flag": "-cmoe / -ncmoe",
+                "value": "disabled (oom_risk)",
+                "reason": (
+                    "Non-offloadable static experts exceed %s budget under -sm %s; "
+                    "no valid MoE offload configuration fits."
+                    % (
+                        "WDDM expert VRAM" if wddm_runtime_floor else "90% free expert VRAM",
+                        split_mode,
+                    )
+                ),
+            })
+            if overloaded_devs:
+                ov_desc = ", ".join(
+                    "GPU %d static %.1f MiB > budget %.1f MiB" % (d, st, bd)
+                    for d, st, bd in overloaded_devs
+                )
+                warnings.append(
+                    "OOM_RISK: per-device non-offloadable static experts (incl. nextn/MTP head "
+                    "and unattributed bytes) exceed per-card expert VRAM budget under -sm layer: "
+                    "%s." % ov_desc
+                )
+            else:
+                warnings.append(
+                    "OOM_RISK: non-offloadable static experts (nextn/MTP head or unattributed "
+                    "tensors: %.1f MiB) exceed %s (%.1f MiB)."
+                    % (
+                        min_static_expert_mib,
+                        "WDDM expert VRAM budget" if wddm_runtime_floor else "90% of free expert VRAM",
+                        expert_vram_budget,
+                    )
+                )
+
+    if fit_mode == "moe_spill":
+        # -cmoe candidate: all trunk layers hosted, non-offloadable bytes stay resident
+        cmoe_min_pos_cache = (
+            _min_positive_moe_cache_mib(vram_list, c_dev_hosted, split_weights=ts_weights)
+            if layer_split_multi
+            else min_moe_cache_mib
+        )
+        cmoe_avail_cache = max(0.0, float(expert_vram_budget) - min_static_expert_mib)
+        if layer_split_multi:
+            cmoe_avail_cache = min(
+                cmoe_avail_cache,
+                _per_device_cache_cap(ls_dev_budget, c_dev_static, c_dev_hosted),
+            )
+        cmoe_cache_raw = max(0, int(math.floor(cmoe_avail_cache)))
+        cmoe_clamped_zero = False
+        if cmoe_avail_cache >= cmoe_min_pos_cache:
+            cmoe_cache_mib = int(min(math.ceil(trunk_expert_mib), cmoe_avail_cache))
+            cmoe_cache_mib = max(cmoe_min_pos_cache, cmoe_cache_mib)
+            cmoe_cache_mib = max(0, min(cmoe_cache_mib, cmoe_cache_raw))
+            if 0 < cmoe_cache_mib < cmoe_min_pos_cache:
+                cmoe_clamped_zero = True
+                cmoe_cache_mib = 0
+        else:
+            cmoe_clamped_zero = (cmoe_cache_raw > 0)
+            cmoe_cache_mib = 0
+        cmoe_host_spill_mib = max(0.0, trunk_expert_mib - cmoe_cache_mib)
+        cmoe_ram_need_mib = cmoe_host_spill_mib + ple_host_mib + mmproj_host_mib + 4096.0
+
+        # Precompute per-device-safe -ncmoe candidate on complete per-layer tables.
+        ncmoe_cand: dict | None = None
+        if layer_exp_mib and trunk_layers > 0:
+            min_cache_reserve = max(float(min_moe_cache_mib), float(int(expert_vram_budget * 0.20)))
+            keep_budget = max(0.0, float(expert_vram_budget) - min_cache_reserve)
+            max_keep = max(0, trunk_layers - 1)
+            keep_layers = 0
+            cum_static = min_static_expert_mib
+            if layer_split_multi:
+                d_static_cur, _ = _layer_split_device_usage(
+                    ls_owner_map, ls_weights, layer_exp_mib, trunk_layers, min_static_expert_mib, 0
+                )
+            for lidx in range(max_keep):
+                lb = layer_exp_mib.get(lidx, 0.0)
+                if cum_static + lb > keep_budget + 1e-9:
+                    break
+                if layer_split_multi:
+                    od = _owner_device(ls_owner_map, n_gpus, lidx)
+                    if d_static_cur[od] + lb > ls_dev_budget[od] + 1e-9:
+                        break
+                    d_static_cur[od] += lb
+                cum_static += lb
+                keep_layers += 1
+            cand_ncmoe = max(1, trunk_layers - keep_layers)
+            cand_hosted = sum(
+                layer_exp_mib.get(l, 0.0)
+                for l in range(max(0, trunk_layers - cand_ncmoe), trunk_layers)
+            )
+            cand_static = max(0.0, expert_mib - cand_hosted)
+            cand_avail_cache = max(0.0, float(expert_vram_budget) - cand_static)
+            cand_min_pos_cache = min_moe_cache_mib
+            if layer_split_multi:
+                n_dev_static, n_dev_hosted = _layer_split_device_usage(
+                    ls_owner_map, ls_weights, layer_exp_mib, trunk_layers, min_static_expert_mib, keep_layers
+                )
+                cand_min_pos_cache = _min_positive_moe_cache_mib(
+                    vram_list, n_dev_hosted, split_weights=ts_weights
+                )
+                cand_avail_cache = min(
+                    cand_avail_cache,
+                    _per_device_cache_cap(ls_dev_budget, n_dev_static, n_dev_hosted),
+                )
+            cand_cache_raw = max(0, int(math.floor(cand_avail_cache)))
+            cand_clamped_zero = False
+            if cand_avail_cache >= cand_min_pos_cache:
+                cand_cache = int(min(math.ceil(cand_hosted), cand_avail_cache))
+                cand_cache = max(cand_min_pos_cache, cand_cache)
+                cand_cache = max(0, min(cand_cache, cand_cache_raw))
+                if 0 < cand_cache < cand_min_pos_cache:
+                    cand_clamped_zero = True
+                    cand_cache = 0
+            else:
+                cand_clamped_zero = (cand_cache_raw > 0)
+                cand_cache = 0
+            cand_spill = max(0.0, cand_hosted - cand_cache)
+            ncmoe_cand = {
+                "keep_layers": keep_layers,
+                "n_cpu_moe": cand_ncmoe,
+                "hosted_mib": cand_hosted,
+                "static_resident_mib": cand_static,
+                "cache_mib": cand_cache,
+                "cache_raw_mib": cand_cache_raw,
+                "min_pos_cache_mib": cand_min_pos_cache,
+                "clamped_zero": cand_clamped_zero,
+                "spill_mib": cand_spill,
+            }
+
+        ncmoe_host_need_mib = (
+            (ncmoe_cand["spill_mib"] + ple_host_mib + mmproj_host_mib)
+            if ncmoe_cand is not None
+            else float("inf")
+        )
+        ncmoe_fits_ram = (ncmoe_cand is not None and ncmoe_host_need_mib <= ram_avail_mib)
+
+        if ram_avail_mib >= cmoe_ram_need_mib:
+            moe_offload_mode = "cmoe"
+            moe_cache_mib = cmoe_cache_mib
+            estimated_host_spill_mib = cmoe_host_spill_mib
+            spill_ratio = (estimated_host_spill_mib / expert_mib) if expert_mib > 0 else 0.0
+            if cmoe_clamped_zero:
+                warnings.append(
+                    "VRAM too tight for r735 minimum positive --moe-cache-mib (%d MiB across "
+                    "participating device(s); raw budget was %d MiB); clamped --moe-cache-mib to 0 "
+                    "(cache disabled) and accounted full %.1f MiB spill against host RAM."
+                    % (cmoe_min_pos_cache, cmoe_cache_raw, estimated_host_spill_mib)
+                )
+            budget_label = (
+                "WDDM expert budget"
+                if wddm_runtime_floor
+                else "90% of free"
+            )
+            decisions.append({
+                "flag": "-cmoe / --moe-cache-mib",
+                "value": "%d MiB" % moe_cache_mib,
+                "reason": (
+                    "Experts (%.1f MiB: trunk %.1f + non-offloadable %.1f) exceed remaining VRAM "
+                    "(%.1f MiB); -cmoe hosts all trunk experts with split-aware cache floor %d MiB "
+                    "and static+cache %.1f <= %s (%.1f MiB); spill %.1f MiB (%.0f%%)."
+                    % (
+                        expert_mib,
+                        trunk_expert_mib,
+                        min_static_expert_mib,
+                        free_for_experts,
+                        cmoe_min_pos_cache,
+                        min_static_expert_mib + moe_cache_mib,
+                        budget_label,
+                        expert_vram_budget,
+                        estimated_host_spill_mib,
+                        spill_ratio * 100.0,
+                    )
+                ),
+            })
+        elif layer_exp_mib and trunk_layers > 0 and ncmoe_cand is not None and ncmoe_fits_ram:
+            moe_offload_mode = "ncmoe"
+            # r732 default tail placement: -ncmoe N hosts the LAST N trunk layers'
+            # routed experts (trunk indices [trunk-N, trunk)); MTP/nextn head layers
+            # (>= trunk) are never offloaded.  Accumulate real per-layer bytes.
+            keep_layers = ncmoe_cand["keep_layers"]
+            n_cpu_moe = ncmoe_cand["n_cpu_moe"]
+            static_resident_mib = ncmoe_cand["static_resident_mib"]
+            offloaded_mib = ncmoe_cand["hosted_mib"]
+            moe_cache_mib = ncmoe_cand["cache_mib"]
+            if ncmoe_cand["clamped_zero"]:
+                warnings.append(
+                    "VRAM too tight for r735 minimum positive --moe-cache-mib (%d MiB across "
+                    "participating device(s); raw budget was %d MiB); clamped --moe-cache-mib to 0 "
+                    "(cache disabled) and accounted full %.1f MiB spill against host RAM."
+                    % (
+                        ncmoe_cand["min_pos_cache_mib"],
+                        ncmoe_cand["cache_raw_mib"],
+                        ncmoe_cand["spill_mib"],
+                    )
+                )
+            estimated_host_spill_mib = ncmoe_cand["spill_mib"]
+            spill_ratio = (estimated_host_spill_mib / expert_mib) if expert_mib > 0 else 0.0
+            decisions.append({
+                "flag": "-ncmoe / --moe-cache-mib",
+                "value": "%d / %d MiB" % (n_cpu_moe, moe_cache_mib),
+                "reason": (
+                    "Host RAM is tight (%.0f MiB avail); tail-placement -ncmoe %d keeps the first "
+                    "%d trunk layer(s) static (%.1f MiB incl. non-offloadable %.1f) + %d MiB L1 "
+                    "cache within %s (budget %d MiB; hosted tail %.1f MiB; spill ~%.1f MiB)."
+                    % (
+                        ram_avail_mib,
+                        n_cpu_moe,
+                        keep_layers,
+                        static_resident_mib,
+                        min_static_expert_mib,
+                        moe_cache_mib,
+                        "WDDM expert budget" if wddm_runtime_floor else "90% of free VRAM",
+                        expert_vram_budget,
+                        offloaded_mib,
+                        estimated_host_spill_mib,
+                    )
+                ),
+            })
+        else:
+            host_cmoe_blocked = True
+            fit_mode = "oom_risk"
+            moe_offload_mode = "none"
+            n_cpu_moe = None
+            moe_cache_mib = None
+            lme_mode = "off"
+            lme_gib = None
+            estimated_host_spill_mib = 0.0
+            spill_ratio = 0.0
+            wddm_shared_risk = False
+            host_ram_overflow = True
+            cmoe_host_need_mib = cmoe_host_spill_mib + ple_host_mib + mmproj_host_mib
+            if not layer_exp_mib or trunk_layers <= 0 or ncmoe_cand is None:
+                decisions.append({
+                    "flag": "-cmoe / -ncmoe",
+                    "value": "disabled (oom_risk)",
+                    "reason": (
+                        "Available host RAM (%.0f MiB) is below -cmoe requirement "
+                        "(spill %.0f + PLE %.0f + mmproj_host %.0f + 4096 = %.0f MiB), and "
+                        "per_layer_expert_bytes is empty so exact tail offload (-ncmoe) cannot be "
+                        "safely computed."
+                        % (
+                            ram_avail_mib,
+                            cmoe_host_spill_mib,
+                            ple_host_mib,
+                            mmproj_host_mib,
+                            cmoe_ram_need_mib,
+                        )
+                    ),
+                })
+                warnings.append(
+                    "OOM_RISK: available host RAM (%.0f MiB) is below -cmoe requirement "
+                    "(spill %.0f + PLE %.0f + mmproj_host %.0f + 4096 = %.0f MiB), and missing "
+                    "per_layer_expert_bytes prevents safely computing exact tail offload (-ncmoe). "
+                    "Provide per-layer distribution via config-probe, free host RAM, or reduce "
+                    "--ctx / quantization."
+                    % (
+                        ram_avail_mib,
+                        cmoe_host_spill_mib,
+                        ple_host_mib,
+                        mmproj_host_mib,
+                        cmoe_ram_need_mib,
+                    )
+                )
+            else:
+                decisions.append({
+                    "flag": "-cmoe / -ncmoe",
+                    "value": "disabled (oom_risk)",
+                    "reason": (
+                        "Neither -cmoe (need %.0f MiB incl. 4096 headroom) nor per-card safe "
+                        "-ncmoe %d (host need %.0f MiB) fits in available host RAM (%.0f MiB)."
+                        % (
+                            cmoe_ram_need_mib,
+                            ncmoe_cand["n_cpu_moe"],
+                            ncmoe_host_need_mib,
+                            ram_avail_mib,
+                        )
+                    ),
+                })
+                warnings.append(
+                    "OOM_RISK: neither -cmoe (spill %.0f + PLE %.0f + mmproj_host %.0f + 4096 "
+                    "= %.0f MiB) nor per-card safe -ncmoe %d (spill %.0f + PLE %.0f + mmproj_host "
+                    "%.0f = %.0f MiB) fits in available host RAM (%.0f MiB). Free host RAM, add "
+                    "system memory, or reduce --ctx / quantization."
+                    % (
+                        cmoe_host_spill_mib,
+                        ple_host_mib,
+                        mmproj_host_mib,
+                        cmoe_ram_need_mib,
+                        ncmoe_cand["n_cpu_moe"],
+                        ncmoe_cand["spill_mib"],
+                        ple_host_mib,
+                        mmproj_host_mib,
+                        ncmoe_host_need_mib,
+                        ram_avail_mib,
+                    )
+                )
+            if cmoe_host_need_mib > ram_avail_mib:
+                warnings.append(
+                    "Host RAM overflow risk: -cmoe host need (spill %.0f + PLE %.0f + mmproj_host "
+                    "%.0f = %.0f MiB) exceeds available host RAM (%.0f MiB); OS paging may "
+                    "severely degrade throughput."
+                    % (
+                        cmoe_host_spill_mib,
+                        ple_host_mib,
+                        mmproj_host_mib,
+                        cmoe_host_need_mib,
+                        ram_avail_mib,
+                    )
+                )
+
+        if fit_mode == "moe_spill":
+            total_host_need_mib = estimated_host_spill_mib + ple_host_mib + mmproj_host_mib
+            host_ram_overflow = total_host_need_mib > ram_avail_mib
+            if host_ram_overflow:
+                if mmproj_host_mib > 0.0:
+                    warnings.append(
+                        "Host RAM overflow risk: estimated spill (%.0f MiB) + PLE (%.0f MiB) + "
+                        "mmproj host (%.0f MiB) exceeds available host RAM (%.0f MiB); "
+                        "OS paging may severely degrade throughput."
+                        % (estimated_host_spill_mib, ple_host_mib, mmproj_host_mib, ram_avail_mib)
+                    )
+                else:
+                    warnings.append(
+                        "Host RAM overflow risk: estimated spill (%.0f MiB) + PLE (%.0f MiB) exceeds "
+                        "available host RAM (%.0f MiB); OS paging may severely degrade throughput."
+                        % (estimated_host_spill_mib, ple_host_mib, ram_avail_mib)
+                    )
+
+            if os_name == "windows":
+                wddm_hard_cap_mib, wddm_safe_cap_mib, wddm_cliff_cap_mib, ram_avail_for_lme_mib = (
+                    _wddm_lme_caps(ram_total_mib, ram_avail_mib, mmproj_host_mib)
+                )
+                cap_mib = min(wddm_safe_cap_mib, wddm_hard_cap_mib)
+                wddm_shared_risk = (
+                    estimated_host_spill_mib > wddm_safe_cap_mib
+                    or (ram_avail_for_lme_mib - estimated_host_spill_mib < 6144.0)
+                )
+                effective_lme_cap = min(cap_mib, estimated_host_spill_mib)
+                if effective_lme_cap >= 1024.0:
+                    lme_gib = int(math.floor(effective_lme_cap / 1024.0))
+                    lme_mode = "manual"
+                    decisions.append({
+                        "flag": "-lme",
+                        "value": "%d" % lme_gib,
+                        "reason": (
+                            "Windows WDDM conservative pinned host cap <= min(0.45*RAM=%.0f, "
+                            "0.50*RAM-13312=%.0f, avail-6144=%.0f, spill=%.0f) MiB to prevent "
+                            "WDDM commit exhaustion / 51-85 GiB host-arena trap."
+                            % (
+                                0.45 * ram_total_mib,
+                                wddm_cliff_cap_mib,
+                                max(0.0, ram_avail_for_lme_mib - 6144.0),
+                                estimated_host_spill_mib,
+                            )
+                        ),
+                    })
+                elif cap_mib < 1024.0:
+                    env["MOE_HOST_POOL_PIN"] = "0"
+                    decisions.append({
+                        "flag": "MOE_HOST_POOL_PIN",
+                        "value": "0 (-lme omitted)",
+                        "reason": (
+                            "WDDM safe cap (%.0f MiB) is below 1024 MiB; omitting -lme alone would "
+                            "fall back to r735 default auto (80%% available RAM), so "
+                            "MOE_HOST_POOL_PIN=0 disables the pinned host tier."
+                            % cap_mib
+                        ),
+                    })
+                else:
+                    decisions.append({
+                        "flag": "-lme",
+                        "value": "default (omitted)",
+                        "reason": (
+                            "Small host spill (%.0f MiB < 1024 MiB) with WDDM safe cap %.0f MiB "
+                            ">= 1024 MiB; leaving -lme to r735 default auto (80%% available RAM)."
+                            % (estimated_host_spill_mib, cap_mib)
+                        ),
+                    })
+                if wddm_shared_risk:
+                    warnings.append(
+                        "WDDM shared-memory risk: host spill (%.0f MiB) approaches or exceeds conservative "
+                        "Windows WDDM cap (%.0f MiB); %s."
+                        % (
+                            estimated_host_spill_mib,
+                            wddm_safe_cap_mib,
+                            "pinned host tier disabled via MOE_HOST_POOL_PIN=0"
+                            if env.get("MOE_HOST_POOL_PIN") == "0"
+                            else "-lme is capped to avoid commit exhaustion",
+                        )
+                    )
+            else:
+                ram_avail_for_lme_mib = max(0.0, ram_avail_mib - mmproj_host_mib)
+                linux_cap_mib = 0.70 * ram_avail_for_lme_mib
+                effective_lme_cap = min(linux_cap_mib, estimated_host_spill_mib)
+                if effective_lme_cap >= 1024.0:
+                    lme_gib = int(math.floor(effective_lme_cap / 1024.0))
+                    lme_mode = "manual"
+                    decisions.append({
+                        "flag": "-lme",
+                        "value": "%d" % lme_gib,
+                        "reason": (
+                            "Linux pinned host pool capped at min(0.70*avail=%.0f, spill=%.0f) = %.0f MiB."
+                            % (linux_cap_mib, estimated_host_spill_mib, effective_lme_cap)
+                        ),
+                    })
+                else:
+                    decisions.append({
+                        "flag": "-lme",
+                        "value": "default (omitted)",
+                        "reason": (
+                            "Small host spill: min(0.70*avail=%.0f, spill=%.0f) = %.0f MiB < 1024 MiB; "
+                            "keeping r735 default auto (80%% available RAM) instead of rounding up."
+                            % (linux_cap_mib, estimated_host_spill_mib, effective_lme_cap)
+                        ),
+                    })
+
+            env["MOE_EXPERT_HEATMAP"] = "1"
+            decisions.append({
+                "flag": "MOE_EXPERT_HEATMAP",
+                "value": "1",
+                "reason": "Enable expert residency/miss telemetry during MoE spill.",
+            })
+            if heatmap_dir:
+                env["MOE_EXPERT_HEATMAP_DIR"] = heatmap_dir
+    elif mmproj_host_mib > 0.0 and (ple_host_mib + mmproj_host_mib) > ram_avail_mib:
+        host_ram_overflow = True
+        warnings.append(
+            "Host RAM overflow risk: PLE (%.0f MiB) + mmproj host (%.0f MiB) exceeds "
+            "available host RAM (%.0f MiB); OS paging may severely degrade throughput."
+            % (ple_host_mib, mmproj_host_mib, ram_avail_mib)
+        )
+
+    # 9. CPU-Miss Pool (MOE_CPU_MISS_POOL)
+    all_rdna4 = all(g["arch"] in RDNA4_ARCHS for g in gpus)
+    dom_quant = model.get("dominant_routed_quant")
+    cpu_miss_pool = "off"
+    if (
+        fit_mode == "moe_spill"
+        and all_rdna4
+        and cpu_isa in ("avx2_fma", "avx512")
+        and cpu_cores >= 4
+        and spill_ratio >= 0.20
+        and dom_quant in EXACT_PARITY_QUANTS
+    ):
+        cpu_miss_pool = "auto"
+        env["MOE_CPU_MISS_POOL"] = "auto"
+        rq_map = model.get("routed_quant_bytes") or {}
+        rq_total = sum(rq_map.values())
+        non_parity_parts = [
+            "%s (%.1f%%)" % (q, 100.0 * b / rq_total)
+            for q, b in sorted(rq_map.items(), key=lambda kv: (-kv[1], kv[0]))
+            if q not in EXACT_PARITY_QUANTS and rq_total > 0
+        ]
+        decisions.append({
+            "flag": "MOE_CPU_MISS_POOL",
+            "value": "auto",
+            "reason": (
+                "Eligible RDNA4 MoE spill (quant=%s in exact-parity set r728 #712, "
+                "cpu_isa=%s, cores=%d, spill=%.0f%% >= 20%%): enables r731 #716 zero-overhead v7.1b pregate."
+                % (dom_quant, cpu_isa, cpu_cores, spill_ratio * 100.0)
+            ),
+        })
+        if non_parity_parts:
+            warnings.append(
+                "Mixed routed expert quants detected (%s): r728 #712 exact 0-ULP CPU-GPU parity covers "
+                "Q4_K/IQ3_S/IQ2_S; non-parity routed tables fall back to generic CPU kernels with minor KLD."
+                % ", ".join(non_parity_parts)
+            )
+    elif fit_mode == "moe_spill":
+        if all_rdna4 and dom_quant in NON_PARITY_NOTABLE_QUANTS:
+            reason_off = (
+                "Kept OFF: routed quant %s does not yet have exact CPU-GPU parity in r732 "
+                "(opt-in only if minor KLD is acceptable)."
+                % dom_quant
+            )
+            warnings.append(reason_off)
+        else:
+            reasons_missing = []
+            if not all_rdna4:
+                reasons_missing.append("non-RDNA4 GPU (%s)" % ",".join(sorted(archs)))
+            if cpu_isa not in ("avx2_fma", "avx512"):
+                reasons_missing.append("cpu_isa=%s" % cpu_isa)
+            if cpu_cores < 4:
+                reasons_missing.append("cpu_cores=%d < 4" % cpu_cores)
+            if spill_ratio < 0.20:
+                reasons_missing.append("spill_ratio=%.0f%% < 20%%" % (spill_ratio * 100.0))
+            if dom_quant not in EXACT_PARITY_QUANTS:
+                reasons_missing.append("routed_quant=%s" % (dom_quant or "none"))
+            reason_off = "Kept OFF (%s)." % "; ".join(reasons_missing)
+        decisions.append({
+            "flag": "MOE_CPU_MISS_POOL",
+            "value": "off",
+            "reason": reason_off,
+        })
+
+    # 10. Threads, PLE, multi-slot latency, mmproj host weights, attachments
+    threads = min(8, max(4, cpu_cores - 4)) if cpu_cores >= 8 else max(1, cpu_cores - 1)
+    decisions.append({
+        "flag": "-t",
+        "value": str(threads),
+        "reason": "Reserves top physical cores for GPU IRQs (%d physical cores detected)." % cpu_cores,
+    })
+
+    lazy_mode: str | None = None
+    if ple_host_mib > 0.0:
+        if ram_avail_mib > (ple_host_mib + estimated_host_spill_mib + mmproj_host_mib + 6144.0):
+            lazy_mode = "off"
+            if mmproj_host_mib > 0.0:
+                lm_reason = (
+                    "PLE (%.1f MiB) + spill (%.1f MiB) + mmproj_host (%.1f MiB) + 6144 MiB "
+                    "headroom fits in available host RAM (%.0f MiB): disabling lazy-mode avoids "
+                    "cold page faults."
+                    % (ple_host_mib, estimated_host_spill_mib, mmproj_host_mib, ram_avail_mib)
+                )
+            else:
+                lm_reason = (
+                    "PLE (%.1f MiB) + spill (%.1f MiB) + 6144 MiB headroom fits in available host RAM "
+                    "(%.0f MiB): disabling lazy-mode avoids cold page faults."
+                    % (ple_host_mib, estimated_host_spill_mib, ram_avail_mib)
+                )
+            decisions.append({
+                "flag": "--lazy-mode",
+                "value": "off",
+                "reason": lm_reason,
+            })
+        else:
+            if mmproj_host_mib > 0.0:
+                lm_reason = (
+                    "Keeping mmap-lazy default: available host RAM (%.0f MiB) <= PLE (%.1f) + "
+                    "spill (%.1f) + mmproj_host (%.1f) + 6144 MiB."
+                    % (ram_avail_mib, ple_host_mib, estimated_host_spill_mib, mmproj_host_mib)
+                )
+            else:
+                lm_reason = (
+                    "Keeping mmap-lazy default: available host RAM (%.0f MiB) <= PLE (%.1f) + "
+                    "spill (%.1f) + 6144 MiB."
+                    % (ram_avail_mib, ple_host_mib, estimated_host_spill_mib)
+                )
+            decisions.append({
+                "flag": "--lazy-mode",
+                "value": "default (mmap-lazy)",
+                "reason": lm_reason,
+            })
+
+    use_ctxcp_zero = (slots >= 2 and goal == "latency" and target == "server")
+    if use_ctxcp_zero:
+        env["LLAMA_SERVER_PREFILL_DUTY"] = "0"
+        decisions.append({
+            "flag": "-ctxcp / LLAMA_SERVER_PREFILL_DUTY",
+            "value": "0 / 0",
+            "reason": (
+                "Multi-slot latency goal (slots=%d): disables prompt-checkpoint overhead and "
+                "prefill duty throttling (trade-off: disables server context checkpoints)."
+                % slots
+            ),
+        })
+
+    if mmproj:
+        if mmproj_host_weights and mmproj_host_mib > 0.0:
+            mm_reason = (
+                "Multimodal projector weights offloaded to host RAM (%.1f MiB); "
+                "%.1f MiB staging/workspace reserved in VRAM."
+                % (mmproj_host_mib, mmproj_overhead_mib)
+            )
+        else:
+            mm_reason = (
+                "Multimodal projector overhead %.1f MiB reserved in the VRAM budget."
+                % mmproj_overhead_mib
+            )
+        decisions.append({
+            "flag": "--mmproj",
+            "value": mmproj,
+            "reason": mm_reason,
+        })
+    if mtp:
+        decisions.append({
+            "flag": "--spec-draft-model / --spec-type",
+            "value": "%s / draft-mtp" % mtp,
+            "reason": (
+                "External MTP draft head emitted as --spec-draft-model + --spec-type draft-mtp "
+                "(r732 common/arg.cpp:5086); overhead %.1f MiB." % mtp_overhead_mib
+            ),
+        })
+    if dflash2:
+        decisions.append({
+            "flag": "--spec-draft-model / --spec-type",
+            "value": "%s / draft-dflash2" % dflash2,
+            "reason": (
+                "DFlash2 draft sidecar emitted as --spec-draft-model + --spec-type draft-dflash2 "
+                "(r732 common/arg.cpp:5086); overhead %.1f MiB." % dflash2_overhead_mib
+            ),
+        })
+
+    if mmproj_host_weights:
+        decisions.append({
+            "flag": "--mmproj-host-weights",
+            "value": "on",
+            "reason": "Tight VRAM headroom: keeps multimodal projector weights in host RAM.",
+        })
+
+    # 11. OOM risk diagnostics & mitigation suggestions
+    if fit_mode == "oom_risk" and not host_cmoe_blocked and not static_oom_blocked:
+        if is_moe and not any_uma:
+            deficit_mib = (
+                ev["fixed_non_expert_mib"] + min_static_expert_mib + min_moe_cache_mib
+            ) - usable_vram_mib
+        else:
+            deficit_mib = ev["estimated_total_mib"] - usable_vram_mib
+        mitigations = [
+            "reduce --ctx (currently %d)" % ctx,
+            "use --kv-quant k8v4 (or k4v4)",
+        ]
+        if slots > 1:
+            mitigations.append("reduce --slots to 1 (currently %d)" % slots)
+        if model["architecture"] == "qwen4exp":
+            mitigations.append("enable --kv-attendance-pool on for qwen4exp")
+        warnings.append(
+            "OOM_RISK: VRAM deficit of %.1f MiB (usable %.1f MiB, required %.1f MiB). "
+            "Mitigations: %s."
+            % (
+                deficit_mib,
+                usable_vram_mib,
+                usable_vram_mib + deficit_mib,
+                "; ".join(mitigations),
+            )
+        )
+        if is_moe and any_uma:
+            warnings.append(
+                "UMA/IGPU detected: r735 refuses host-side MoE expert offload (-cmoe/-ncmoe) "
+                "when any active device is UMA/IGPU (src/llama-model.cpp:2511-2527, "
+                "llama-expert-tier.cpp:260-300, llama-model-loader.cpp:1950-1957); all expert "
+                "weights must remain resident in device memory."
+            )
+        if empty_per_layer_nextn_blocked and not any_uma:
+            warnings.append(
+                "nextn_predict_layers=%d with empty per_layer_expert_bytes: cannot separate "
+                "offloadable trunk experts from device-resident nextn experts (r735 "
+                "llama-model-loader.cpp); MoE offload is disabled conservatively. Provide "
+                "per_layer_expert_bytes via config-probe before enabling -cmoe/-ncmoe."
+                % nextn_layers
+            )
+
+    # 12. Apply negative-control falsifiers if explicitly requested (for selftest Section 8.9)
+    if falsify_split_mode:
+        split_mode = "tensor" if split_mode == "layer" else "layer"
+    if falsify_wddm_cap:
+        lme_mode = "manual"
+        lme_gib = max(1, int(math.ceil((ram_total_mib * 0.85) / 1024.0)))
+
+    # 13. Determine verdict
+    if fit_mode == "oom_risk":
+        verdict = "OOM_RISK"
+    elif (
+        host_ram_overflow
+        or wddm_shared_risk
+        or (fit_mode == "full_vram" and ev["headroom_mib"] < 2048.0)
+        or (fit_mode == "moe_spill" and ev["free_for_experts_mib"] < 2048.0)
+    ):
+        verdict = "WARN_TIGHT"
+    else:
+        verdict = "OK"
+
+    # 14. Build argv (always primary shard; target-specific legal r732 flags)
+    shards_list = model.get("shards") or []
+    primary_model = str(shards_list[0]) if shards_list else str(model.get("path", ""))
+    argv: list[str] = [bin_path, "-m", primary_model]
+    if target == "server":
+        argv += ["-c", str(cli_ctx), "-np", str(slots)]
+        if kv_unified:
+            argv.append("--kv-unified")
+    elif target == "cli":
+        argv += ["-c", str(cli_ctx)]
+
+    argv += ["-ngl", "99", "-fa", "1"]
+    if split_mode != "none":
+        argv += ["-sm", split_mode]
+    if tensor_split:
+        ts_argv = tensor_split.replace(",", "/") if target == "bench" else tensor_split
+        argv += ["-ts", ts_argv]
+
+    if target == "bench":
+        if moe_offload_mode == "cmoe":
+            if trunk_layers > 0:
+                argv += ["-ncmoe", str(trunk_layers)]
+            decisions.append({
+                "flag": "-ncmoe (bench translation of -cmoe)",
+                "value": str(trunk_layers),
+                "reason": (
+                    "llama-bench (r732) has no -cmoe; -ncmoe %d hosts all %d trunk layers' "
+                    "experts (tail placement, MTP/nextn head excluded)."
+                    % (trunk_layers, trunk_layers)
+                ),
+            })
+        elif moe_offload_mode == "ncmoe" and n_cpu_moe is not None:
+            argv += ["-ncmoe", str(n_cpu_moe)]
+        if moe_cache_mib is not None:
+            env["MOE_EXPERT_CACHE_MIB_TOTAL"] = str(moe_cache_mib)
+            decisions.append({
+                "flag": "MOE_EXPERT_CACHE_MIB_TOTAL",
+                "value": str(moe_cache_mib),
+                "reason": (
+                    "llama-bench (r732) has no --moe-cache-mib; set the equivalent total expert "
+                    "cache budget via env (backend splits it across devices by the tensor split)."
+                ),
+            })
+        if lme_mode == "manual" and lme_gib is not None:
+            env["MOE_HOST_POOL_MIB"] = str(lme_gib * 1024)
+            decisions.append({
+                "flag": "MOE_HOST_POOL_MIB",
+                "value": str(lme_gib * 1024),
+                "reason": (
+                    "llama-bench (r732) has no -lme; MOE_HOST_POOL_MIB bounds the pinned "
+                    "host-expert footprint to the same %d GiB cap." % lme_gib
+                ),
+            })
+    else:
+        if moe_offload_mode == "cmoe":
+            argv.append("-cmoe")
+        elif moe_offload_mode == "ncmoe" and n_cpu_moe is not None:
+            argv += ["-ncmoe", str(n_cpu_moe)]
+        if moe_cache_mib is not None:
+            argv += ["--moe-cache-mib", str(moe_cache_mib)]
+        if lme_mode == "manual" and lme_gib is not None:
+            argv += ["-lme", str(lme_gib)]
+
+    argv += [
+        "-ctk", ev["ctk"],
+        "-ctv", ev["ctv"],
+        "-b", str(batch_size),
+        "-ub", str(ubatch_size),
+        "-t", str(threads),
+    ]
+    if lazy_mode == "off":
+        argv += ["--lazy-mode", "off"]
+    if use_ctxcp_zero:
+        argv += ["-ctxcp", "0"]
+    if target != "bench":
+        if mmproj:
+            argv += ["--mmproj", mmproj]
+            if mmproj_host_weights:
+                argv.append("--mmproj-host-weights")
+        if mtp:
+            argv += ["--spec-draft-model", mtp, "--spec-type", "draft-mtp"]
+        if dflash2:
+            argv += ["--spec-draft-model", dflash2, "--spec-type", "draft-dflash2"]
+    if target == "server":
+        argv += ["--host", host, "--port", str(port)]
+    elif target == "bench":
+        argv += ["-p", "512", "-n", "128"]
+
+    commands, cmd_problem = _build_shell_commands(env, argv)
+    if cmd_problem:
+        warnings.append(
+            "CMD command omitted (commands.cmd is empty): %s; cmd.exe expands %%VAR%% and "
+            "!VAR! even inside quotes and cannot carry these bytes literally. Use --shell pwsh "
+            "(or bash)." % cmd_problem
+        )
+
+    # Record core flag decisions
+    decisions.insert(0, {
+        "flag": "-ctk / -ctv",
+        "value": "%s / %s" % (ev["ctk"], ev["ctv"]),
+        "reason": (
+            "KV cache %.1f MiB across %d KV layers (ctx=%d, slots=%d, kv_unified=%s)."
+            % (ev["kv_cache_mib"], ev["kv_layers"], ctx, slots, str(kv_unified).lower())
+        ),
+    })
+    decisions.append({
+        "flag": "-b / -ub",
+        "value": "%d / %d" % (batch_size, ubatch_size),
+        "reason": "Goal=%s; compute scratch %.1f MiB." % (goal, ev["compute_scratch_mib"]),
+    })
+
+    budget = {
+        "total_vram_mib": _r1(total_vram_mib),
+        "per_card_reserve_mib": _r1(per_card_reserve_mib),
+        "usable_vram_mib": _r1(usable_vram_mib),
+        "model_weights_mib": _r1(model_weights_mib),
+        "dense_mib": _r1(dense_mib),
+        "expert_mib": _r1(expert_mib),
+        "ple_host_mib": _r1(ple_host_mib),
+        "kv_cache_mib": _r1(ev["kv_cache_mib"]),
+        "recurrent_state_mib": _r1(ev["recurrent_state_mib"]),
+        "compute_scratch_mib": _r1(ev["compute_scratch_mib"]),
+        "mtp_overhead_mib": _r1(mtp_overhead_mib),
+        "dflash2_overhead_mib": _r1(dflash2_overhead_mib),
+        "mmproj_overhead_mib": _r1(mmproj_overhead_mib),
+        "mmproj_host_mib": _r1(mmproj_host_mib),
+        "estimated_total_mib": _r1(ev["estimated_total_mib"]),
+        "headroom_mib": _r1(ev["headroom_mib"]),
+        "host_ram_available_mib": _r1(ram_avail_mib),
+        "estimated_host_spill_mib": _r1(estimated_host_spill_mib),
+        "fit_mode": fit_mode,
+        "recommended_lme_gib": lme_gib,
+        "wddm_shared_risk": wddm_shared_risk,
+        "host_ram_overflow": host_ram_overflow,
+    }
+
+    resolved_config = {
+        "model_path": primary_model,
+        "split_mode": split_mode,
+        "tensor_split": tensor_split,
+        "moe_offload_mode": moe_offload_mode,
+        "n_cpu_moe": n_cpu_moe,
+        "moe_cache_mib": moe_cache_mib,
+        "lme_mode": lme_mode,
+        "lme_gib": lme_gib,
+        "context_size": ctx,
+        "cli_ctx": cli_ctx,
+        "n_parallel": slots,
+        "kv_unified": kv_unified,
+        "kv_quant": ev["kv_quant"],
+        "ctk": ev["ctk"],
+        "ctv": ev["ctv"],
+        "flash_attn": True,
+        "batch_size": batch_size,
+        "ubatch_size": ubatch_size,
+        "threads": threads,
+        "cpu_miss_pool": cpu_miss_pool,
+        "lazy_mode": lazy_mode,
+        "mmproj_host_weights": mmproj_host_weights,
+    }
+
+    report = {
+        "schema_version": SCHEMA_VERSION,
+        "tool": TOOL_NAME,
+        "verdict": verdict,
+        "exit_code": 0,
+        "hardware": hardware,
+        "model": model,
+        "request": {
+            "ctx": ctx,
+            "slots": slots,
+            "kv_quant": kv_quant_req,
+            "kv_unified": kv_unified_req,
+            "goal": goal,
+            "target": target,
+            "shell": shell,
+        },
+        "budget": budget,
+        "resolved_config": resolved_config,
+        "env": env,
+        "argv": argv,
+        "commands": commands,
+        "decisions": decisions,
+        "warnings": warnings,
+    }
+    return report
+
+
+# --- Human-readable report formatter --------------------------------------------
+
+
+def format_human_report(report: dict) -> str:
+    hw = report["hardware"]
+    m = report["model"]
+    req = report["request"]
+    b = report["budget"]
+    rc = report["resolved_config"]
+    lines: list[str] = []
+
+    lines.append("config-oracle -- %s" % m["path"])
+    lines.append("verdict: %s  fit_mode: %s" % (report["verdict"], b["fit_mode"]))
+    lines.append("")
+
+    # Hardware summary
+    gpu_desc = ", ".join(
+        "%s (%d MiB%s)" % (g["arch"], g["vram_mib"], ", UMA" if g.get("uma") else "")
+        for g in hw["gpus"]
+    )
+    lines.append("Hardware:")
+    lines.append("  os: %s" % hw["os"])
+    lines.append(
+        "  cpu: %d physical cores / %d threads (isa=%s)"
+        % (hw["cpu"]["physical_cores"], hw["cpu"]["logical_threads"], hw["cpu"]["isa"])
+    )
+    lines.append(
+        "  ram: %d MiB total, %d MiB available"
+        % (hw["ram"]["total_mib"], hw["ram"]["available_mib"])
+    )
+    lines.append("  gpus (%d): %s" % (len(hw["gpus"]), gpu_desc))
+    lines.append("")
+
+    # Model summary
+    lines.append("Model:")
+    lines.append(
+        "  name: %s  arch: %s  shards: %d  is_moe: %s"
+        % (m["name"], m["architecture"], m["shard_count"], m["is_moe"])
+    )
+    lines.append(
+        "  geometry: layers=%d  n_embd=%d  heads=%d  kv_heads=%d  k_dim=%d  v_dim=%d"
+        % (
+            m["block_count"], m["embedding_length"], m["head_count"],
+            m["head_count_kv"], m["key_length"], m["value_length"],
+        )
+    )
+    if m["is_moe"]:
+        lines.append(
+            "  moe: experts=%d  active=%d  dominant_routed_quant=%s"
+            % (m["expert_count"], m["expert_used_count"], m.get("dominant_routed_quant") or "unknown")
+        )
+    lines.append(
+        "  tensors: dense+emb=%.1f MiB  experts=%.1f MiB  ple_host=%.1f MiB  total=%.1f MiB"
+        % (b["dense_mib"], b["expert_mib"], b["ple_host_mib"], _mib(m["total_bytes"]))
+    )
+    lines.append("")
+
+    # Budget breakdown
+    lines.append("Memory budget (MiB):")
+    lines.append(
+        "  vram: total=%.1f  per_card_reserve=%.1f  usable=%.1f"
+        % (b["total_vram_mib"], b["per_card_reserve_mib"], b["usable_vram_mib"])
+    )
+    lines.append(
+        "  weights(vram_target)=%.1f  kv_cache=%.1f  recurrent_ssm=%.1f  scratch=%.1f"
+        % (b["model_weights_mib"], b["kv_cache_mib"], b["recurrent_state_mib"], b["compute_scratch_mib"])
+    )
+    if b["mmproj_overhead_mib"] or b["mtp_overhead_mib"] or b["dflash2_overhead_mib"]:
+        lines.append(
+            "  attachments: mmproj=%.1f  mtp=%.1f  dflash2=%.1f"
+            % (b["mmproj_overhead_mib"], b["mtp_overhead_mib"], b["dflash2_overhead_mib"])
+        )
+    lines.append(
+        "  estimated_total=%.1f  headroom=%.1f"
+        % (b["estimated_total_mib"], b["headroom_mib"])
+    )
+    if b["fit_mode"] == "moe_spill":
+        lines.append(
+            "  host_spill=%.1f MiB  host_ram_avail=%.1f MiB  recommended_lme=%s GiB  wddm_shared_risk=%s"
+            % (
+                b["estimated_host_spill_mib"],
+                b["host_ram_available_mib"],
+                b["recommended_lme_gib"] if b["recommended_lme_gib"] is not None else "off",
+                b["wddm_shared_risk"],
+            )
+        )
+    lines.append("")
+
+    # Per-flag rationale
+    lines.append("Decisions:")
+    for d in report["decisions"]:
+        lines.append("  %-28s %-18s -- %s" % (d["flag"], d["value"], d["reason"]))
+    lines.append("")
+
+    # Warnings
+    if report["warnings"]:
+        lines.append("Warnings:")
+        for w in report["warnings"]:
+            lines.append("  ! %s" % w)
+        lines.append("")
+
+    # Copy-paste runnable command
+    chosen_shell = req["shell"]
+    lines.append("Runnable command (%s, target=%s, ctx=%d, slots=%d, goal=%s):" % (
+        chosen_shell, req["target"], rc["context_size"], rc["n_parallel"], req["goal"]
+    ))
+    lines.append("  %s" % report["commands"][chosen_shell])
+    return "\n".join(lines) + "\n"
+
+
+def _emit_unknown(message: str, as_json: bool) -> int:
+    if as_json:
+        payload = {
+            "schema_version": SCHEMA_VERSION,
+            "tool": TOOL_NAME,
+            "verdict": "UNKNOWN",
+            "exit_code": 3,
+            "hardware": None,
+            "model": None,
+            "request": None,
+            "budget": None,
+            "resolved_config": None,
+            "env": {},
+            "argv": [],
+            "commands": {"bash": "", "pwsh": "", "cmd": ""},
+            "decisions": [],
+            "warnings": [message],
+        }
+        sys.stdout.write(json.dumps(payload, indent=2) + "\n")
+    else:
+        sys.stdout.write("verdict: UNKNOWN\nreason: %s\n" % message)
+    return 3
+
+
+# --- Pure GPU spec parsing and injected fact validation --------------------------
+
+
+def parse_gpu_specs(specs: list[str]) -> list[dict]:
+    """Parse repeatable/comma-separated --gpu <arch>:<vram_mib>[:uma] entries."""
+    gpus: list[dict] = []
+    idx = 0
+    for raw in specs:
+        for item in raw.split(","):
+            token = item.strip()
+            if not token:
+                continue
+            parts = token.split(":")
+            if len(parts) not in (2, 3):
+                raise OracleUsageError(
+                    "invalid --gpu spec '%s' (expected <arch>:<vram_mib>[:uma])" % token
+                )
+            arch = parts[0].strip().lower()
+            if not arch.startswith("gfx"):
+                raise OracleUsageError(
+                    "invalid GPU arch '%s' in --gpu spec '%s' (expected gfx*)" % (arch, token)
+                )
+            try:
+                vram_mib = int(parts[1].strip())
+            except ValueError:
+                raise OracleUsageError(
+                    "invalid VRAM MiB '%s' in --gpu spec '%s'" % (parts[1], token)
+                )
+            if vram_mib <= 0:
+                raise OracleUsageError(
+                    "VRAM MiB must be positive in --gpu spec '%s'" % token
+                )
+            uma = False
+            if len(parts) == 3:
+                flag = parts[2].strip().lower()
+                if flag == "uma":
+                    uma = True
+                elif flag in ("discrete", "dgpu"):
+                    uma = False
+                else:
+                    raise OracleUsageError(
+                        "invalid 3rd field '%s' in --gpu spec '%s' (expected 'uma')" % (flag, token)
+                    )
+            elif arch == "gfx1151":
+                uma = True
+            gpus.append({
+                "index": idx,
+                "arch": arch,
+                "vram_mib": vram_mib,
+                "uma": uma,
+                "name": arch + (" (UMA)" if uma else ""),
+            })
+            idx += 1
+    return gpus
+
+
+def _is_number(value) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return math.isfinite(float(value))
+
+
+def _hw_number(value, field: str) -> float:
+    if not _is_number(value):
+        raise OracleUsageError(
+            "invalid hardware field '%s': expected a finite number, got %r" % (field, value)
+        )
+    return float(value)
+
+
+def _hw_nonneg_int(value, field: str) -> int:
+    num = _hw_number(value, field)
+    if num < 0:
+        raise OracleUsageError(
+            "invalid hardware field '%s': must be non-negative, got %r" % (field, value)
+        )
+    if isinstance(value, float) and not num.is_integer():
+        raise OracleUsageError(
+            "invalid hardware field '%s': expected an integer, got %r" % (field, value)
+        )
+    return int(num)
+
+
+def _validate_hardware(hardware) -> dict:
+    if not isinstance(hardware, dict):
+        raise OracleUsageError("hardware facts must be a JSON object")
+
+    # Type/shape validation for every present field (exit 2) before reporting
+    # missing or insufficient hardware facts (exit 3).
+    os_raw = hardware.get("os")
+    if os_raw is not None and not isinstance(os_raw, str):
+        raise OracleUsageError(
+            "invalid hardware field 'os': expected a string, got %r" % (os_raw,)
+        )
+    os_name = ""
+    if os_raw is not None:
+        os_name = os_raw.strip().lower()
+        if os_name not in VALID_OS_VALUES:
+            raise OracleUsageError("unsupported --os '%s' (expected linux or windows)" % os_raw)
+
+    cpu_raw = hardware.get("cpu")
+    if cpu_raw is not None and not isinstance(cpu_raw, dict):
+        raise OracleUsageError("invalid hardware field 'cpu': expected a JSON object")
+    cpu_map = cpu_raw if isinstance(cpu_raw, dict) else {}
+    phys = None
+    if cpu_map.get("physical_cores") is not None:
+        phys = _hw_nonneg_int(cpu_map.get("physical_cores"), "cpu.physical_cores")
+    threads = None
+    if cpu_map.get("logical_threads") is not None:
+        threads = _hw_nonneg_int(cpu_map.get("logical_threads"), "cpu.logical_threads")
+    isa_raw = cpu_map.get("isa")
+    isa = "scalar"
+    if isa_raw is not None:
+        if not isinstance(isa_raw, str):
+            raise OracleUsageError(
+                "invalid hardware field 'cpu.isa': expected a string, got %r" % (isa_raw,)
+            )
+        isa = isa_raw.strip().lower()
+        if isa not in VALID_CPU_ISAS:
+            raise OracleUsageError("unsupported cpu.isa '%s'" % isa_raw)
+
+    ram_raw = hardware.get("ram")
+    if ram_raw is not None and not isinstance(ram_raw, dict):
+        raise OracleUsageError("invalid hardware field 'ram': expected a JSON object")
+    ram_map = ram_raw if isinstance(ram_raw, dict) else {}
+    total = None
+    if ram_map.get("total_mib") is not None:
+        total = _hw_nonneg_int(ram_map.get("total_mib"), "ram.total_mib")
+    avail = None
+    if ram_map.get("available_mib") is not None:
+        avail = _hw_nonneg_int(ram_map.get("available_mib"), "ram.available_mib")
+    page_fields: dict = {}
+    for pkey in ("pagefile_total_mib", "pagefile_available_mib"):
+        if ram_map.get(pkey) is not None:
+            page_fields[pkey] = _hw_nonneg_int(ram_map.get(pkey), "ram.%s" % pkey)
+
+    gpus_raw = hardware.get("gpus")
+    if gpus_raw is not None and not isinstance(gpus_raw, list):
+        raise OracleUsageError("invalid hardware field 'gpus': expected a JSON array")
+    gpus: list[dict] = []
+    if isinstance(gpus_raw, list):
+        for idx, g in enumerate(gpus_raw):
+            if not isinstance(g, dict):
+                raise OracleUsageError("each entry in hardware 'gpus' must be a JSON object")
+            arch_raw = g.get("arch", "")
+            if arch_raw is None:
+                arch_raw = ""
+            if not isinstance(arch_raw, str):
+                raise OracleUsageError(
+                    "invalid hardware field 'gpus[%d].arch': expected a string, got %r"
+                    % (idx, arch_raw)
+                )
+            arch = arch_raw.strip().lower()
+            vram_raw = g.get("vram_mib")
+            vram = 0 if vram_raw is None else _hw_nonneg_int(vram_raw, "gpus[%d].vram_mib" % idx)
+            uma_raw = g.get("uma", arch == "gfx1151")
+            if isinstance(uma_raw, bool):
+                uma = uma_raw
+            elif isinstance(uma_raw, int) and uma_raw in (0, 1):
+                uma = bool(uma_raw)
+            else:
+                raise OracleUsageError(
+                    "invalid hardware field 'gpus[%d].uma': expected a boolean, got %r"
+                    % (idx, uma_raw)
+                )
+            index_raw = g.get("index", idx)
+            index_val = idx if index_raw is None else _hw_nonneg_int(index_raw, "gpus[%d].index" % idx)
+            name_raw = g.get("name", arch)
+            if name_raw is None:
+                name_raw = arch
+            if not isinstance(name_raw, str):
+                raise OracleUsageError(
+                    "invalid hardware field 'gpus[%d].name': expected a string, got %r"
+                    % (idx, name_raw)
+                )
+            gpus.append({
+                "index": index_val,
+                "arch": arch,
+                "vram_mib": vram,
+                "uma": uma,
+                "name": name_raw,
+            })
+
+    # Missing or insufficient facts (exit 3 UNKNOWN).
+    if os_raw is None:
+        raise OracleUnknownError("hardware facts missing 'os' (linux or windows)")
+    if cpu_raw is None:
+        raise OracleUnknownError("hardware facts missing 'cpu'")
+    if cpu_map.get("physical_cores") is None:
+        raise OracleUnknownError(
+            "could not confirm CPU physical core count (missing cpu.physical_cores)"
+        )
+    if phys <= 0:
+        raise OracleUnknownError("could not confirm CPU physical core count")
+    if threads is None:
+        threads = phys
+    if ram_raw is None:
+        raise OracleUnknownError("hardware facts missing 'ram'")
+    if ram_map.get("total_mib") is None:
+        raise OracleUnknownError("could not detect system RAM (missing ram.total_mib)")
+    if total <= 0:
+        raise OracleUnknownError("could not detect system RAM")
+    if ram_map.get("available_mib") is None:
+        raise OracleUnknownError(
+            "available system RAM is unknown (missing ram.available_mib); "
+            "pass --ram-avail-mib <MiB> or include ram.available_mib in --hw-json/--facts"
+        )
+    if gpus_raw is None:
+        raise OracleUnknownError("no AMD GPU facts supplied (missing hardware.gpus)")
+    if not gpus:
+        raise OracleUnknownError(
+            "no AMD GPU detected and none supplied; pass --gpu gfx1201:32624 (or provide hardware.gpus)"
+        )
+    for g in gpus:
+        if not g["arch"] or not g["arch"].startswith("gfx"):
+            raise OracleUnknownError(
+                "could not confirm gfx* architecture for GPU '%s'; pass --gpu gfx1201:32624"
+                % (g["name"] or g["index"])
+            )
+        if g["vram_mib"] <= 0:
+            raise OracleUnknownError(
+                "could not confirm VRAM size for GPU '%s' (%s); pass --gpu %s:32624"
+                % (g["name"] or g["index"], g["arch"], g["arch"])
+            )
+
+    ram = {"total_mib": total, "available_mib": min(avail, total)}
+    ram.update(page_fields)
+    return {
+        "os": os_name,
+        "cpu": {
+            "physical_cores": phys,
+            "logical_threads": max(threads, phys),
+            "isa": isa,
+        },
+        "ram": ram,
+        "gpus": gpus,
+    }
+
+
+def _model_int(model: dict, key: str, default=None, required: bool = False,
+               positive: bool = False):
+    if key not in model or model[key] is None:
+        if required:
+            raise OracleUnknownError("model facts missing required key '%s'" % key)
+        return default
+    val = model[key]
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise OracleUsageError(
+            "invalid model field '%s': expected an integer, got %r" % (key, val)
+        )
+    if val < 0:
+        raise OracleUsageError(
+            "invalid model field '%s': must be non-negative, got %r" % (key, val)
+        )
+    if positive and val <= 0:
+        raise OracleUnknownError(
+            "invalid model geometry: '%s' must be positive, got %d" % (key, val)
+        )
+    return val
+
+
+def _model_bytes(value, field: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise OracleUsageError(
+            "invalid model field '%s': expected a non-negative integer, got %r" % (field, value)
+        )
+    if value < 0:
+        raise OracleUsageError(
+            "invalid model field '%s': must be non-negative, got %r" % (field, value)
+        )
+    return value
+
+
+def _model_bytes_field(model: dict, key: str, required: bool = False, default: int = 0) -> int:
+    if key not in model or model[key] is None:
+        if required:
+            raise OracleUnknownError("model facts missing required key '%s'" % key)
+        return default
+    return _model_bytes(model[key], key)
+
+
+def _model_type_pass(model: dict) -> None:
+    arch = model.get("architecture")
+    if arch is not None and not isinstance(arch, str):
+        raise OracleUsageError(
+            "invalid model field 'architecture': expected a string, got %r" % (arch,)
+        )
+    for key in (
+        "block_count", "embedding_length", "head_count", "head_count_kv",
+        "key_length", "value_length", "sliding_window", "full_attention_interval",
+        "expert_count", "expert_used_count", "ssm_inner_size", "ssm_state_size",
+        "ssm_conv_kernel", "ssm_group_count", "nextn_predict_layers", "indexer_top_k",
+        "shard_count", "gguf_version", "tensor_count", "dense_and_emb_bytes",
+        "expert_bytes", "ple_bytes", "total_bytes",
+    ):
+        val = model.get(key)
+        if val is None:
+            continue
+        if isinstance(val, bool) or not isinstance(val, int):
+            raise OracleUsageError(
+                "invalid model field '%s': expected an integer, got %r" % (key, val)
+            )
+        if val < 0:
+            raise OracleUsageError(
+                "invalid model field '%s': must be non-negative, got %r" % (key, val)
+            )
+    is_moe = model.get("is_moe")
+    if is_moe is not None and not isinstance(is_moe, bool):
+        raise OracleUsageError(
+            "invalid model field 'is_moe': expected a boolean, got %r" % (is_moe,)
+        )
+    for key in ("per_layer_expert_bytes", "routed_quant_bytes"):
+        val = model.get(key)
+        if val is None:
+            continue
+        if not isinstance(val, dict):
+            raise OracleUsageError(
+                "invalid model field '%s': expected a JSON object" % key
+            )
+        for k, v in val.items():
+            if key == "per_layer_expert_bytes":
+                try:
+                    int(str(k))
+                except (TypeError, ValueError):
+                    raise OracleUsageError(
+                        "invalid model field 'per_layer_expert_bytes' key %r" % (k,)
+                    )
+            elif not isinstance(k, str):
+                raise OracleUsageError(
+                    "invalid model field 'routed_quant_bytes' key %r" % (k,)
+                )
+            if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+                raise OracleUsageError(
+                    "invalid model field '%s[%s]': expected a non-negative integer, got %r"
+                    % (key, k, v)
+                )
+    dom = model.get("dominant_routed_quant")
+    if dom is not None and not isinstance(dom, str):
+        raise OracleUsageError(
+            "invalid model field 'dominant_routed_quant': expected a string or null, got %r"
+            % (dom,)
+        )
+    hkv = model.get("head_count_kv_per_layer")
+    if hkv is not None:
+        if not isinstance(hkv, list):
+            raise OracleUsageError(
+                "invalid model field 'head_count_kv_per_layer': expected a JSON array or null"
+            )
+        for idx, x in enumerate(hkv):
+            if isinstance(x, bool) or not isinstance(x, int) or x < 0:
+                raise OracleUsageError(
+                    "invalid model field 'head_count_kv_per_layer[%d]': expected a non-negative integer, got %r"
+                    % (idx, x)
+                )
+    swp = model.get("sliding_window_pattern")
+    if swp is not None and not isinstance(swp, (list, bool, int)):
+        raise OracleUsageError(
+            "invalid model field 'sliding_window_pattern': expected an array, boolean, integer, or null"
+        )
+    if isinstance(swp, list):
+        for idx, x in enumerate(swp):
+            if isinstance(x, bool):
+                continue
+            if isinstance(x, int) and x in (0, 1):
+                continue
+            raise OracleUsageError(
+                "invalid model field 'sliding_window_pattern[%d]': expected boolean, got %r"
+                % (idx, x)
+            )
+    shards = model.get("shards")
+    if shards is not None:
+        if not isinstance(shards, list):
+            raise OracleUsageError("invalid model field 'shards': expected a JSON array")
+        for idx, item in enumerate(shards):
+            if not isinstance(item, str) or not item:
+                raise OracleUsageError(
+                    "invalid model field 'shards[%d]': expected a non-empty string, got %r"
+                    % (idx, item)
+                )
+    for key in ("path", "name", "input_path"):
+        val = model.get(key)
+        if val is not None and not isinstance(val, str):
+            raise OracleUsageError(
+                "invalid model field '%s': expected a string, got %r" % (key, val)
+            )
+
+
+def _validate_model(model) -> dict:
+    if not isinstance(model, dict):
+        raise OracleUsageError("model facts must be a JSON object")
+    _model_type_pass(model)
+
+    if model.get("architecture") is None:
+        raise OracleUnknownError("model facts missing required key 'architecture'")
+    arch_raw = model.get("architecture")
+    if not isinstance(arch_raw, str):
+        raise OracleUsageError(
+            "invalid model field 'architecture': expected a string, got %r" % (arch_raw,)
+        )
+    arch = arch_raw.strip()
+    if not arch:
+        raise OracleUnknownError("model facts have an empty 'architecture'")
+
+    block_count = _model_int(model, "block_count", required=True, positive=True)
+    embedding_length = _model_int(model, "embedding_length", required=True, positive=True)
+    head_count_kv = _model_int(model, "head_count_kv", required=True, positive=True)
+    head_count = _model_int(model, "head_count", default=head_count_kv, positive=True)
+    key_length = _model_int(model, "key_length", required=True, positive=True)
+    value_length = _model_int(model, "value_length", required=True, positive=True)
+    sliding_window = _model_int(model, "sliding_window", default=0)
+    full_attention_interval = _model_int(model, "full_attention_interval", default=0)
+    expert_count = _model_int(model, "expert_count", default=0)
+    expert_used_count = _model_int(model, "expert_used_count", default=0)
+    ssm_inner_size = _model_int(model, "ssm_inner_size", default=0)
+    ssm_state_size = _model_int(model, "ssm_state_size", default=0)
+    ssm_conv_kernel = _model_int(model, "ssm_conv_kernel", default=0)
+    ssm_group_count = _model_int(model, "ssm_group_count", default=0)
+    nextn_predict_layers = _model_int(model, "nextn_predict_layers", default=0)
+    indexer_top_k = _model_int(model, "indexer_top_k", default=0)
+
+    if model.get("is_moe") is None:
+        raise OracleUnknownError("model facts missing required key 'is_moe'")
+    is_moe = model.get("is_moe")
+    if not isinstance(is_moe, bool):
+        raise OracleUsageError(
+            "invalid model field 'is_moe': expected a boolean, got %r" % (is_moe,)
+        )
+
+    dense_bytes = _model_bytes_field(model, "dense_and_emb_bytes", required=True)
+    expert_bytes = _model_bytes_field(model, "expert_bytes", required=True)
+    ple_bytes = _model_bytes_field(model, "ple_bytes", required=True)
+
+    if model.get("per_layer_expert_bytes") is None:
+        raise OracleUnknownError("model facts missing required key 'per_layer_expert_bytes'")
+    per_layer = model.get("per_layer_expert_bytes")
+    if not isinstance(per_layer, dict):
+        raise OracleUsageError("invalid model field 'per_layer_expert_bytes': expected a JSON object")
+    norm_per_layer: dict[str, int] = {}
+    for k, v in per_layer.items():
+        try:
+            int(str(k))
+        except (TypeError, ValueError):
+            raise OracleUsageError(
+                "invalid model field 'per_layer_expert_bytes' key %r" % (k,)
+            )
+        norm_per_layer[str(k)] = _model_bytes(v, "per_layer_expert_bytes[%s]" % k)
+
+    if model.get("routed_quant_bytes") is None:
+        raise OracleUnknownError("model facts missing required key 'routed_quant_bytes'")
+    routed = model.get("routed_quant_bytes")
+    if not isinstance(routed, dict):
+        raise OracleUsageError("invalid model field 'routed_quant_bytes': expected a JSON object")
+    norm_routed: dict[str, int] = {}
+    for k, v in routed.items():
+        if not isinstance(k, str):
+            raise OracleUsageError("invalid model field 'routed_quant_bytes' key %r" % (k,))
+        norm_routed[k] = _model_bytes(v, "routed_quant_bytes[%s]" % k)
+
+    dom = model.get("dominant_routed_quant")
+    if dom is not None and not isinstance(dom, str):
+        raise OracleUsageError(
+            "invalid model field 'dominant_routed_quant': expected a string or null, got %r"
+            % (dom,)
+        )
+
+    hkv_per_layer = model.get("head_count_kv_per_layer")
+    if hkv_per_layer is not None:
+        if not isinstance(hkv_per_layer, list):
+            raise OracleUsageError(
+                "invalid model field 'head_count_kv_per_layer': expected a JSON array or null"
+            )
+        norm_hkv: list[int] = []
+        for idx, x in enumerate(hkv_per_layer):
+            if isinstance(x, bool) or not isinstance(x, int) or x < 0:
+                raise OracleUsageError(
+                    "invalid model field 'head_count_kv_per_layer[%d]': expected a non-negative integer, got %r"
+                    % (idx, x)
+                )
+            norm_hkv.append(x)
+        hkv_per_layer = norm_hkv
+
+    swp = model.get("sliding_window_pattern")
+    if swp is not None and not isinstance(swp, (list, bool, int)):
+        raise OracleUsageError(
+            "invalid model field 'sliding_window_pattern': expected an array, boolean, integer, or null"
+        )
+    if isinstance(swp, list):
+        for idx, x in enumerate(swp):
+            if isinstance(x, bool):
+                continue
+            if isinstance(x, int) and x in (0, 1):
+                continue
+            raise OracleUsageError(
+                "invalid model field 'sliding_window_pattern[%d]': expected boolean, got %r"
+                % (idx, x)
+            )
+
+    shards_raw = model.get("shards")
+    shards: list[str] = []
+    if shards_raw is not None:
+        if not isinstance(shards_raw, list):
+            raise OracleUsageError("invalid model field 'shards': expected a JSON array")
+        for idx, item in enumerate(shards_raw):
+            if not isinstance(item, str) or not item:
+                raise OracleUsageError(
+                    "invalid model field 'shards[%d]': expected a non-empty string, got %r"
+                    % (idx, item)
+                )
+            shards.append(item)
+    path_raw = model.get("path")
+    if path_raw is None:
+        if shards:
+            path = shards[0]
+        else:
+            raise OracleUnknownError("model facts missing required key 'path'/'shards'")
+    else:
+        if not isinstance(path_raw, str):
+            raise OracleUsageError(
+                "invalid model field 'path': expected a string, got %r" % (path_raw,)
+            )
+        path = path_raw
+    if not path:
+        raise OracleUnknownError("model facts have an empty model path")
+    if not shards:
+        shards = [path]
+
+    name_raw = model.get("name")
+    if name_raw is None:
+        name = os.path.basename(path) or path
+    elif isinstance(name_raw, str):
+        name = name_raw
+    else:
+        raise OracleUsageError(
+            "invalid model field 'name': expected a string, got %r" % (name_raw,)
+        )
+
+    shard_count = _model_int(model, "shard_count", default=len(shards), positive=True)
+    total_bytes = _model_bytes_field(
+        model, "total_bytes", required=False, default=dense_bytes + expert_bytes + ple_bytes
+    )
+    input_path = model.get("input_path")
+    if input_path is None:
+        input_path = path
+    elif not isinstance(input_path, str):
+        raise OracleUsageError(
+            "invalid model field 'input_path': expected a string, got %r" % (input_path,)
+        )
+    gguf_version = _model_int(model, "gguf_version", default=3, positive=True)
+    tensor_count = _model_int(model, "tensor_count", default=0)
+    compress_ratios = model.get("compress_ratios")
+
+    out = dict(model)
+    out.update({
+        "path": path,
+        "input_path": input_path,
+        "name": name,
+        "shards": shards,
+        "shard_count": shard_count,
+        "gguf_version": gguf_version,
+        "architecture": arch,
+        "is_moe": is_moe,
+        "block_count": block_count,
+        "embedding_length": embedding_length,
+        "head_count": head_count,
+        "head_count_kv": head_count_kv,
+        "head_count_kv_per_layer": hkv_per_layer,
+        "key_length": key_length,
+        "value_length": value_length,
+        "sliding_window": sliding_window,
+        "sliding_window_pattern": swp,
+        "full_attention_interval": full_attention_interval,
+        "expert_count": expert_count,
+        "expert_used_count": expert_used_count,
+        "ssm_inner_size": ssm_inner_size,
+        "ssm_state_size": ssm_state_size,
+        "ssm_conv_kernel": ssm_conv_kernel,
+        "ssm_group_count": ssm_group_count,
+        "nextn_predict_layers": nextn_predict_layers,
+        "compress_ratios": compress_ratios,
+        "indexer_top_k": indexer_top_k,
+        "tensor_count": tensor_count,
+        "ple_bytes": ple_bytes,
+        "expert_bytes": expert_bytes,
+        "dense_and_emb_bytes": dense_bytes,
+        "total_bytes": total_bytes,
+        "per_layer_expert_bytes": norm_per_layer,
+        "routed_quant_bytes": norm_routed,
+        "dominant_routed_quant": dom,
+    })
+    return out
+
+
+def validate_facts(hardware, model=None) -> tuple[dict, dict]:
+    """Validate and normalize injected hardware/model fact dicts.
+
+    Accepts either two dicts (hardware, model) or one merged facts dict with
+    'hardware'/'model' keys. Malformed JSON types raise OracleUsageError
+    (exit 2); missing key facts, UNKNOWN verdict/status, or insufficient
+    hardware raise OracleUnknownError (exit 3). Returns (hardware, model).
+    """
+    if model is None and isinstance(hardware, dict) and (
+        "hardware" in hardware or "model" in hardware or "verdict" in hardware or "status" in hardware
+    ):
+        facts = hardware
+        _check_unknown_envelope(facts, "facts")
+        hardware = facts.get("hardware")
+        model = facts.get("model")
+    if hardware is None:
+        raise OracleUnknownError("hardware facts are missing (hardware=null)")
+    if model is None:
+        raise OracleUnknownError("model facts are missing (model=null)")
+    if isinstance(hardware, dict):
+        _check_unknown_envelope(hardware, "hardware")
+    if isinstance(model, dict):
+        _check_unknown_envelope(model, "model")
+    return _validate_hardware(hardware), _validate_model(model)
+
+
+# --- Fact input loading and optional sibling probe bridge ------------------------
+
+
+def _load_json_source(path: str, flag: str):
+    try:
+        if path == "-":
+            raw = sys.stdin.read()
+        else:
+            with open(path, "r", encoding="utf-8") as fh:
+                raw = fh.read()
+        return json.loads(raw)
+    except OSError as exc:
+        raise OracleUsageError("cannot read %s '%s': %s" % (flag, path, exc))
+    except UnicodeDecodeError as exc:
+        raise OracleUsageError("invalid UTF-8 in %s '%s': %s" % (flag, path, exc))
+    except json.JSONDecodeError as exc:
+        raise OracleUsageError("invalid JSON in %s '%s': %s" % (flag, path, exc))
+
+
+def _check_unknown_envelope(data: dict, label: str) -> None:
+    for key in ("verdict", "status"):
+        if key not in data:
+            continue
+        val = data.get(key)
+        if not isinstance(val, str):
+            raise OracleUsageError("%s '%s' field must be a string" % (label, key))
+        if val.strip().upper() == "UNKNOWN":
+            msg = data.get("error") or data.get("reason") or ("%s reports UNKNOWN" % label)
+            raise OracleUnknownError(str(msg))
+
+
+def _load_hw_json(path: str):
+    data = _load_json_source(path, "--hw-json")
+    if not isinstance(data, dict):
+        raise OracleUsageError("--hw-json root must be a JSON object")
+    _check_unknown_envelope(data, "--hw-json")
+    if "hardware" in data:
+        hw = data["hardware"]
+        if hw is None:
+            return None
+        if not isinstance(hw, dict):
+            raise OracleUsageError("--hw-json 'hardware' field must be a JSON object")
+        _check_unknown_envelope(hw, "--hw-json.hardware")
+        return hw
+    return data
+
+
+def _validate_attachments_envelope(att_raw, label: str) -> dict:
+    if not isinstance(att_raw, dict):
+        raise OracleUsageError("%s 'attachments' field must be a JSON object" % label)
+    for k in ("mmproj_path", "mtp_path", "dflash2_path"):
+        if k in att_raw and att_raw.get(k) is not None and not isinstance(att_raw.get(k), str):
+            raise OracleUsageError("%s 'attachments.%s' must be a string" % (label, k))
+    _validate_optional_nonneg_mib(att_raw.get("mmproj_mib"), "%s attachments.mmproj_mib" % label)
+    _validate_optional_nonneg_mib(att_raw.get("mtp_mib"), "%s attachments.mtp_mib" % label)
+    _validate_optional_nonneg_mib(att_raw.get("dflash2_mib"), "%s attachments.dflash2_mib" % label)
+    return att_raw
+
+
+def _load_model_json(path: str) -> tuple[dict, dict | None]:
+    data = _load_json_source(path, "--model-json")
+    if not isinstance(data, dict):
+        raise OracleUsageError("--model-json root must be a JSON object")
+    _check_unknown_envelope(data, "--model-json")
+    top_att = None
+    if "attachments" in data and data.get("attachments") is not None:
+        top_att = _validate_attachments_envelope(data.get("attachments"), "--model-json")
+    if "model" in data and "block_count" not in data:
+        inner = data["model"]
+        if inner is None:
+            raise OracleUnknownError("--model-json contains model=null")
+        if not isinstance(inner, dict):
+            raise OracleUsageError("--model-json 'model' field must be a JSON object")
+        _check_unknown_envelope(inner, "--model-json.model")
+        inner_att = None
+        if "attachments" in inner and inner.get("attachments") is not None:
+            inner_att = _validate_attachments_envelope(
+                inner.get("attachments"), "--model-json.model"
+            )
+        if top_att is not None and inner_att is not None:
+            merged: dict = {}
+            for pfx in ("mmproj", "mtp", "dflash2"):
+                pk = pfx + "_path"
+                mk = pfx + "_mib"
+                if top_att.get(pk) is not None or top_att.get(mk) is not None:
+                    if pk in top_att:
+                        merged[pk] = top_att.get(pk)
+                    if mk in top_att:
+                        merged[mk] = top_att.get(mk)
+                else:
+                    if pk in inner_att:
+                        merged[pk] = inner_att.get(pk)
+                    if mk in inner_att:
+                        merged[mk] = inner_att.get(mk)
+            return inner, merged
+        return inner, (top_att if top_att is not None else inner_att)
+    return data, top_att
+
+
+def _apply_hw_overrides(hw: dict, args) -> dict:
+    out = dict(hw)
+    if args.os_override is not None:
+        out["os"] = args.os_override
+    if args.cpu_cores is not None or args.cpu_threads is not None or args.cpu_isa is not None:
+        cpu = out.get("cpu")
+        if cpu is None:
+            cpu = {}
+        if isinstance(cpu, dict):
+            cpu = dict(cpu)
+            if args.cpu_cores is not None:
+                cpu["physical_cores"] = args.cpu_cores
+            if args.cpu_threads is not None:
+                cpu["logical_threads"] = args.cpu_threads
+            if args.cpu_isa is not None:
+                cpu["isa"] = args.cpu_isa
+            out["cpu"] = cpu
+    if args.ram_mib is not None or args.ram_avail_mib is not None:
+        ram = out.get("ram")
+        if ram is None:
+            ram = {}
+        if isinstance(ram, dict):
+            ram = dict(ram)
+            if args.ram_mib is not None:
+                ram["total_mib"] = args.ram_mib
+                if args.ram_avail_mib is None:
+                    ram["available_mib"] = int(args.ram_mib * 0.75)
+            if args.ram_avail_mib is not None:
+                ram["available_mib"] = args.ram_avail_mib
+            out["ram"] = ram
+    if args.gpu_specs:
+        out["gpus"] = parse_gpu_specs(args.gpu_specs)
+    return out
+
+
+class _NoCacheLoader(importlib.machinery.SourceFileLoader):
+    def set_data(self, path, data, *, _mode=0o666):
+        return None
+
+
+_PROBE_MODULE = None
+
+
+def _load_probe_module():
+    global _PROBE_MODULE
+    if _PROBE_MODULE is not None:
+        return _PROBE_MODULE
+    probe_path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "config-probe")
+    if not os.path.isfile(probe_path):
+        raise OracleUsageError(
+            "config-probe not found next to config-oracle: %s; pass --facts or "
+            "--hw-json + --model-json, or place config-probe beside this script" % probe_path
+        )
+    loader = _NoCacheLoader("config_probe_bridge", probe_path)
+    spec = importlib.util.spec_from_loader("config_probe_bridge", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    _PROBE_MODULE = mod
+    return mod
+
+
+def _call_probe(fn, *args, **kwargs):
+    try:
+        return fn(*args, **kwargs)
+    except Exception as exc:
+        name = exc.__class__.__name__
+        if name == "OracleUnknownError":
+            raise OracleUnknownError(str(exc)) from exc
+        if name == "OracleUsageError":
+            raise OracleUsageError(str(exc)) from exc
+        raise
+
+
+# --- CLI ------------------------------------------------------------------------
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        prog=TOOL_NAME,
+        description="Pure RDNA configuration recommendation engine for llama-cpp-rdna-boosts.",
+    )
+    ap.add_argument("model_pos", nargs="?", default=None, metavar="MODEL",
+                    help="Path to GGUF file (convenience alias for --model)")
+    ap.add_argument("--model", dest="model_opt", default=None, metavar="PATH",
+                    help="Path to GGUF file (convenience mode: parsed via sibling config-probe)")
+    ap.add_argument("--facts", default=None, metavar="PATH",
+                    help="Read merged config-probe facts JSON from PATH ('-' for stdin)")
+    ap.add_argument("--hw-json", default=None, metavar="PATH",
+                    help="Read hardware facts JSON from PATH ('-' for stdin)")
+    ap.add_argument("--model-json", dest="model_json", default=None, metavar="PATH",
+                    help="Read model facts JSON from PATH ('-' for stdin)")
+    ap.add_argument("--ctx", type=int, required=True, metavar="N",
+                    help="Context length per slot in tokens")
+    ap.add_argument("--slots", type=int, required=True, metavar="N",
+                    help="Number of parallel slots (-np)")
+    ap.add_argument("--kv-quant", default="auto", choices=VALID_KV_QUANTS,
+                    help="KV cache quantization (default: auto)")
+    ap.add_argument("--kv-unified", default="auto", choices=("auto", "on", "off"),
+                    help="Unified KV pool across slots (default: auto)")
+    ap.add_argument("--goal", default="balanced", choices=VALID_GOALS,
+                    help="Optimization goal (default: balanced)")
+    ap.add_argument("--target", default="server", choices=VALID_TARGETS,
+                    help="Target binary (default: server)")
+    ap.add_argument("--shell", default="auto", choices=VALID_SHELLS,
+                    help="Shell syntax for runnable command (default: auto)")
+    ap.add_argument("--bin", default=None, metavar="PATH",
+                    help="Override target binary path")
+    ap.add_argument("--mmproj", default=None, metavar="PATH",
+                    help="Optional multimodal projector GGUF path")
+    ap.add_argument("--mmproj-mib", type=float, default=None, metavar="MIB",
+                    help="Optional pre-probed mmproj file size in MiB (avoids local FS stat)")
+    ap.add_argument("--mtp", default=None, metavar="PATH",
+                    help="Optional MTP draft model GGUF path")
+    ap.add_argument("--mtp-mib", type=float, default=None, metavar="MIB",
+                    help="Optional pre-probed MTP draft file size in MiB (avoids local FS stat)")
+    ap.add_argument("--dflash2", default=None, metavar="PATH",
+                    help="Optional DFlash2 draft model GGUF path")
+    ap.add_argument("--dflash2-mib", type=float, default=None, metavar="MIB",
+                    help="Optional pre-probed DFlash2 draft file size in MiB (avoids local FS stat)")
+    ap.add_argument("--heatmap-dir", default=None, metavar="DIR",
+                    help="Directory for MOE_EXPERT_HEATMAP_DIR")
+    ap.add_argument("--host", default="127.0.0.1", metavar="ADDR",
+                    help="Server listen host (default: 127.0.0.1)")
+    ap.add_argument("--port", type=int, default=8080, metavar="N",
+                    help="Server listen port (default: 8080)")
+    ap.add_argument("--json", dest="as_json", action="store_true",
+                    help="Output a single JSON object (schema v1)")
+    ap.add_argument("--os", dest="os_override", default=None, choices=VALID_OS_VALUES,
+                    help="Override target OS (linux or windows)")
+    ap.add_argument("--gpu", dest="gpu_specs", action="append", default=None, metavar="SPEC",
+                    help="Override GPU(s): <arch>:<vram_mib>[:uma] (repeatable or comma-separated)")
+    ap.add_argument("--ram-mib", type=int, default=None, metavar="N",
+                    help="Override total system RAM in MiB")
+    ap.add_argument("--ram-avail-mib", type=int, default=None, metavar="N",
+                    help="Override available system RAM in MiB")
+    ap.add_argument("--cpu-cores", type=int, default=None, metavar="N",
+                    help="Override physical CPU core count")
+    ap.add_argument("--cpu-threads", type=int, default=None, metavar="N",
+                    help="Override logical CPU thread count")
+    ap.add_argument("--cpu-isa", default=None, choices=VALID_CPU_ISAS,
+                    help="Override CPU SIMD ISA")
+    ap.add_argument("--falsify-split-mode", action="store_true",
+                    help=argparse.SUPPRESS)
+    ap.add_argument("--falsify-wddm-cap", action="store_true",
+                    help=argparse.SUPPRESS)
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = build_arg_parser()
+    args = ap.parse_args(argv)
+    model_path = args.model_opt or args.model_pos
+    if args.ctx <= 0:
+        ap.error("--ctx must be a positive integer")
+    if args.slots <= 0:
+        ap.error("--slots must be a positive integer")
+    if args.port <= 0 or args.port > 65535:
+        ap.error("--port must be between 1 and 65535")
+    if args.facts is not None and (args.hw_json is not None or args.model_json is not None):
+        ap.error("--facts cannot be combined with --hw-json or --model-json")
+    if args.hw_json == "-" and args.model_json == "-":
+        ap.error("--hw-json and --model-json cannot both read from stdin ('-')")
+    if args.ram_mib is not None and args.ram_mib < 0:
+        ap.error("--ram-mib must be non-negative")
+    if args.ram_avail_mib is not None and args.ram_avail_mib < 0:
+        ap.error("--ram-avail-mib must be non-negative")
+    if args.mmproj_mib is not None and (not math.isfinite(args.mmproj_mib) or args.mmproj_mib < 0.0):
+        ap.error("--mmproj-mib must be a finite non-negative number")
+    if args.mtp_mib is not None and (not math.isfinite(args.mtp_mib) or args.mtp_mib < 0.0):
+        ap.error("--mtp-mib must be a finite non-negative number")
+    if args.dflash2_mib is not None and (not math.isfinite(args.dflash2_mib) or args.dflash2_mib < 0.0):
+        ap.error("--dflash2-mib must be a finite non-negative number")
+
+    try:
+        facts = None
+        facts_att = None
+        if args.facts is not None:
+            facts = _load_json_source(args.facts, "--facts")
+            if not isinstance(facts, dict):
+                raise OracleUsageError("--facts root must be a JSON object")
+            if "schema_version" in facts:
+                sv = facts.get("schema_version")
+                if isinstance(sv, bool) or not isinstance(sv, int):
+                    raise OracleUsageError("--facts 'schema_version' must be an integer")
+                if sv != SCHEMA_VERSION:
+                    raise OracleUsageError(
+                        "unsupported --facts schema_version %d (expected %d)"
+                        % (sv, SCHEMA_VERSION)
+                    )
+            if "tool" in facts and not isinstance(facts.get("tool"), str):
+                raise OracleUsageError("--facts 'tool' must be a string")
+            _check_unknown_envelope(facts, "--facts")
+            if "attachments" in facts and facts.get("attachments") is not None:
+                facts_att = _validate_attachments_envelope(facts.get("attachments"), "--facts")
+
+        hw_base = None
+        if facts is not None:
+            if "hardware" not in facts:
+                raise OracleUnknownError("facts JSON is missing the 'hardware' field")
+            hw_base = facts.get("hardware")
+            if hw_base is None:
+                raise OracleUnknownError("facts JSON has no hardware facts (hardware=null)")
+            if not isinstance(hw_base, dict):
+                raise OracleUsageError("--facts 'hardware' field must be a JSON object")
+            _check_unknown_envelope(hw_base, "--facts.hardware")
+        elif args.hw_json is not None:
+            hw_base = _load_hw_json(args.hw_json)
+            if hw_base is None:
+                raise OracleUnknownError("--hw-json contains no hardware facts (hardware=null)")
+
+        model_base = None
+        if facts is not None:
+            if "model" not in facts:
+                raise OracleUnknownError("facts JSON is missing the 'model' field")
+            model_base = facts.get("model")
+            if model_base is not None and not isinstance(model_base, dict):
+                raise OracleUsageError("--facts 'model' field must be a JSON object")
+            if model_base is not None:
+                _check_unknown_envelope(model_base, "--facts.model")
+            if model_base is None and not model_path:
+                raise OracleUnknownError(
+                    "facts JSON has no model facts (model=null); pass --model PATH "
+                    "or run config-probe with --model"
+                )
+        elif args.model_json is not None:
+            model_base, model_att = _load_model_json(args.model_json)
+            if model_att is not None:
+                facts_att = model_att
+        elif not model_path:
+            raise OracleUsageError(
+                "model facts are required: pass --facts PATH, --model-json PATH, or --model PATH"
+            )
+
+        probe = None
+        if model_base is None:
+            probe = _load_probe_module()
+            model_base = _call_probe(probe.parse_gguf_model, model_path)
+
+        if hw_base is None:
+            if probe is None:
+                probe = _load_probe_module()
+            hardware = _call_probe(
+                probe.detect_hardware,
+                os_override=args.os_override,
+                gpu_specs=args.gpu_specs,
+                ram_mib=args.ram_mib,
+                ram_avail_mib=args.ram_avail_mib,
+                cpu_cores=args.cpu_cores,
+                cpu_threads=args.cpu_threads,
+                cpu_isa=args.cpu_isa,
+            )
+        else:
+            hardware = _apply_hw_overrides(hw_base, args)
+
+        mmproj_path = args.mmproj if args.mmproj is not None else (
+            facts_att.get("mmproj_path") if isinstance(facts_att, dict) else None
+        )
+        mtp_path = args.mtp if args.mtp is not None else (
+            facts_att.get("mtp_path") if isinstance(facts_att, dict) else None
+        )
+        dflash2_path = args.dflash2 if args.dflash2 is not None else (
+            facts_att.get("dflash2_path") if isinstance(facts_att, dict) else None
+        )
+        mmproj_mib = args.mmproj_mib
+        if mmproj_mib is None and isinstance(facts_att, dict):
+            f_mm_path = facts_att.get("mmproj_path")
+            if args.mmproj is None or f_mm_path is None or args.mmproj == f_mm_path:
+                mmproj_mib = facts_att.get("mmproj_mib")
+        if mmproj_mib is None and probe is not None and mmproj_path:
+            mmproj_mib = _call_probe(probe.probe_attachment_mib, mmproj_path)
+        mtp_mib = args.mtp_mib
+        if mtp_mib is None and isinstance(facts_att, dict):
+            f_mtp_path = facts_att.get("mtp_path")
+            if args.mtp is None or f_mtp_path is None or args.mtp == f_mtp_path:
+                mtp_mib = facts_att.get("mtp_mib")
+        if mtp_mib is None and probe is not None and mtp_path:
+            mtp_mib = _call_probe(probe.probe_attachment_mib, mtp_path)
+        dflash2_mib = args.dflash2_mib
+        if dflash2_mib is None and isinstance(facts_att, dict):
+            f_df2_path = facts_att.get("dflash2_path")
+            if args.dflash2 is None or f_df2_path is None or args.dflash2 == f_df2_path:
+                dflash2_mib = facts_att.get("dflash2_mib")
+        if dflash2_mib is None and probe is not None and dflash2_path:
+            dflash2_mib = _call_probe(probe.probe_attachment_mib, dflash2_path)
+
+        hardware, model = validate_facts(hardware, model_base)
+        request = {
+            "ctx": args.ctx,
+            "slots": args.slots,
+            "kv_quant": args.kv_quant,
+            "kv_unified": args.kv_unified,
+            "goal": args.goal,
+            "target": args.target,
+            "shell": args.shell,
+            "bin": args.bin,
+            "mmproj": mmproj_path,
+            "mmproj_mib": mmproj_mib,
+            "mtp": mtp_path,
+            "mtp_mib": mtp_mib,
+            "dflash2": dflash2_path,
+            "dflash2_mib": dflash2_mib,
+            "heatmap_dir": args.heatmap_dir,
+            "host": args.host,
+            "port": args.port,
+            "falsify_split_mode": args.falsify_split_mode,
+            "falsify_wddm_cap": args.falsify_wddm_cap,
+        }
+        report = recommend_config(model, hardware, request)
+        inv_errors = verify_invariants(report)
+        if inv_errors:
+            for err in inv_errors:
+                sys.stderr.write("INVARIANT VIOLATION: %s\n" % err)
+            return 1
+    except OracleUsageError as exc:
+        sys.stderr.write("error: %s\n" % exc)
+        return 2
+    except OracleUnknownError as exc:
+        return _emit_unknown(str(exc), args.as_json)
+    except Exception as exc:
+        sys.stderr.write("error: %s\n" % exc)
+        return 2
+
+    if args.as_json:
+        sys.stdout.write(json.dumps(report, indent=2) + "\n")
+    else:
+        sys.stdout.write(format_human_report(report))
+    return int(report["exit_code"])
+
+
+_self = sys.modules.get(__name__)
+if _self is not None:
+    sys.modules.setdefault("config_oracle_lib", _self)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

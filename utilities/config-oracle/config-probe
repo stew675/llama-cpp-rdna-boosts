@@ -1,0 +1,1520 @@
+#!/usr/bin/env python3
+"""config-probe -- read-only hardware and GGUF fact collector for config-oracle.
+
+Collects host hardware facts (OS, CPU cores/threads/ISA, AMD GPU archs/count/
+VRAM/UMA, total and available system RAM) and GGUF v2/v3 model facts (header
+and tensor info table only, never payload bytes; full split-shard, alignment,
+offset, duplicate-tensor, geometry, PLE/quant/per-layer-expert accounting).
+Emits a stable JSON document (schema_version 1) that config-oracle consumes
+through --facts / --hw-json / --model-json, or directly via a shell pipe:
+
+    config-probe --model M.gguf | config-oracle --facts - --ctx 32768 --slots 1
+
+Not part of the delivery set (utilities/README.md): nothing here is in
+patches/, nothing here is applied by scripts/apply-all.sh, and nothing here
+is a release gate. Read-only, zero third-party dependencies, zero root, runs
+no GPU kernels, and leaves the machine untouched.
+
+Exit codes:
+  0: Facts collected (JSON on stdout).
+  2: CLI usage error or missing/unreadable input file.
+  3: UNKNOWN (corrupt/truncated/incomplete GGUF, split metadata mismatch,
+     duplicate tensor, missing geometry, unknown ggml_type, or unconfirmed
+     AMD GPU/RAM/CPU hardware without overrides).
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import json
+import math
+import os
+import re
+import struct
+import subprocess
+import sys
+
+SCHEMA_VERSION = 1
+TOOL_NAME = "config-probe"
+
+GGUF_MAGIC = b"GGUF"
+
+# ggml_type id -> (canonical_name, block_size, type_size_bytes)
+GGML_TYPES: dict[int, tuple[str, int, int]] = {
+    0: ("F32", 1, 4),
+    1: ("F16", 1, 2),
+    2: ("Q4_0", 32, 18),
+    3: ("Q4_1", 32, 20),
+    6: ("Q5_0", 32, 22),
+    7: ("Q5_1", 32, 24),
+    8: ("Q8_0", 32, 34),
+    9: ("Q8_1", 32, 36),
+    10: ("Q2_K", 256, 84),
+    11: ("Q3_K", 256, 110),
+    12: ("Q4_K", 256, 144),
+    13: ("Q5_K", 256, 176),
+    14: ("Q6_K", 256, 210),
+    15: ("Q8_K", 256, 292),
+    16: ("IQ2_XXS", 256, 66),
+    17: ("IQ2_XS", 256, 74),
+    18: ("IQ3_XXS", 256, 98),
+    19: ("IQ1_S", 256, 50),
+    20: ("IQ4_NL", 32, 18),
+    21: ("IQ3_S", 256, 110),
+    22: ("IQ2_S", 256, 82),
+    23: ("IQ4_XS", 256, 136),
+    24: ("I8", 1, 1),
+    25: ("I16", 1, 2),
+    26: ("I32", 1, 4),
+    27: ("I64", 1, 8),
+    28: ("F64", 1, 8),
+    29: ("IQ1_M", 256, 56),
+    30: ("BF16", 1, 2),
+    34: ("TQ1_0", 256, 54),
+    35: ("TQ2_0", 256, 66),
+    39: ("MXFP4", 32, 17),
+    40: ("NVFP4", 64, 36),
+    41: ("Q1_0", 128, 18),
+    42: ("Q2_0", 64, 18),
+    43: ("F8_E4M3", 1, 1),
+}
+
+# GGUF metadata value types
+GGUF_UINT8 = 0
+GGUF_INT8 = 1
+GGUF_UINT16 = 2
+GGUF_INT16 = 3
+GGUF_UINT32 = 4
+GGUF_INT32 = 5
+GGUF_FLOAT32 = 6
+GGUF_BOOL = 7
+GGUF_STRING = 8
+GGUF_ARRAY = 9
+GGUF_UINT64 = 10
+GGUF_INT64 = 11
+GGUF_FLOAT64 = 12
+
+_GGUF_FIXED: dict[int, tuple[str, int]] = {
+    GGUF_UINT8: ("<B", 1),
+    GGUF_INT8: ("<b", 1),
+    GGUF_UINT16: ("<H", 2),
+    GGUF_INT16: ("<h", 2),
+    GGUF_UINT32: ("<I", 4),
+    GGUF_INT32: ("<i", 4),
+    GGUF_FLOAT32: ("<f", 4),
+    GGUF_BOOL: ("<?", 1),
+    GGUF_UINT64: ("<Q", 8),
+    GGUF_INT64: ("<q", 8),
+    GGUF_FLOAT64: ("<d", 8),
+}
+
+SPLIT_RE = re.compile(r"^(?P<stem>.+)-(?P<idx>\d{5})-of-(?P<total>\d{5})\.gguf$")
+STACKED_EXP_RE = re.compile(
+    r"^(?:blk\.(?P<layer>\d+)\.)?ffn_(?:gate|up|down|gate_up)_exps\.weight$"
+)
+PER_EXP_RE = re.compile(
+    r"^blk\.(?P<layer>\d+)\.ffn_[a-z0-9_]+_exp\.(?P<exp>\d+)\.weight$"
+)
+GFX_RE = re.compile(r"\b(gfx[0-9a-fA-F]{3,5})\b", re.IGNORECASE)
+
+
+VALID_CPU_ISAS = ("avx512", "avx2_fma", "avx2", "scalar")
+VALID_OS_VALUES = ("linux", "windows")
+
+
+# Known AMD RDNA marketing names -> (gfx_arch, is_uma)
+_RDNA_NAME_MAP: list[tuple[re.Pattern[str], str, bool]] = [
+    (re.compile(r"\b(?:R9700|RX\s*9070(?:\s*XT|\s*GRE)?)\b", re.IGNORECASE), "gfx1201", False),
+    (re.compile(r"\bRX\s*9060(?:\s*XT)?\b", re.IGNORECASE), "gfx1200", False),
+    (re.compile(r"\b(?:RX\s*7900(?:\s*XTX|\s*XT|\s*GRE)?|PRO\s*W7900|PRO\s*W7800)\b", re.IGNORECASE), "gfx1100", False),
+    (re.compile(r"\b(?:Strix\s*Halo|Radeon\s*8060S|Radeon\s*8050S)\b", re.IGNORECASE), "gfx1151", True),
+    (re.compile(r"\b(?:RX\s*6950\s*XT|RX\s*6900\s*XT|RX\s*6800(?:\s*XT)?|PRO\s*W6800)\b", re.IGNORECASE), "gfx1030", False),
+]
+
+
+class OracleUnknownError(Exception):
+    """Raised when required GGUF or hardware facts cannot be confirmed (exit 3)."""
+
+
+class OracleUsageError(Exception):
+    """Raised on CLI usage or missing file IO errors (exit 2)."""
+
+
+def _align_up(value: int, alignment: int) -> int:
+    return ((value + alignment - 1) // alignment) * alignment
+
+
+# --- GGUF read-only header/tensor-table parser ----------------------------------
+
+
+class _FileCursor:
+    """Sequential read-only cursor over a binary file; never reads tensor payload."""
+
+    __slots__ = ("fh", "size", "pos")
+
+    def __init__(self, fh, size: int):
+        self.fh = fh
+        self.size = size
+        self.pos = 0
+
+    def read(self, n: int) -> bytes:
+        if n < 0 or self.pos + n > self.size:
+            raise OracleUnknownError(
+                "unexpected EOF in GGUF at byte %d (wanted %d, size %d)"
+                % (self.pos, n, self.size)
+            )
+        data = self.fh.read(n)
+        if len(data) != n:
+            raise OracleUnknownError(
+                "short read in GGUF at byte %d (wanted %d, got %d)"
+                % (self.pos, n, len(data))
+            )
+        self.pos += n
+        return data
+
+    def skip(self, n: int) -> None:
+        if n < 0 or self.pos + n > self.size:
+            raise OracleUnknownError(
+                "unexpected EOF in GGUF at byte %d (skip %d, size %d)"
+                % (self.pos, n, self.size)
+            )
+        self.pos += n
+        self.fh.seek(self.pos)
+
+    def u32(self) -> int:
+        return struct.unpack("<I", self.read(4))[0]
+
+    def u64(self) -> int:
+        return struct.unpack("<Q", self.read(8))[0]
+
+    def string(self) -> bytes:
+        n = self.u64()
+        if n > (1 << 28):
+            raise OracleUnknownError("unreasonable GGUF string length %d" % n)
+        return self.read(n)
+
+    def skip_string(self) -> None:
+        n = self.u64()
+        if n > (1 << 28):
+            raise OracleUnknownError("unreasonable GGUF string length %d" % n)
+        self.skip(n)
+
+
+def _read_gguf_value(c: _FileCursor, vtype: int, key: str, depth: int = 0):
+    if depth > 8:
+        raise OracleUnknownError("excessive GGUF array nesting on key '%s'" % key)
+    if vtype in _GGUF_FIXED:
+        fmt, size = _GGUF_FIXED[vtype]
+        return struct.unpack(fmt, c.read(size))[0]
+    if vtype == GGUF_STRING:
+        if key.startswith("tokenizer.ggml.chat_template"):
+            c.skip_string()
+            return None
+        raw = c.string()
+        return raw.decode("utf-8", "replace")
+    if vtype == GGUF_ARRAY:
+        elem_type = c.u32()
+        n = c.u64()
+        keep_array = (not key.startswith("tokenizer.")) and n <= 4096
+        if elem_type in _GGUF_FIXED:
+            fmt, size = _GGUF_FIXED[elem_type]
+            if keep_array:
+                raw = c.read(n * size)
+                return [struct.unpack_from(fmt, raw, i * size)[0] for i in range(n)]
+            c.skip(n * size)
+            return None
+        if elem_type == GGUF_STRING:
+            if keep_array:
+                return [c.string().decode("utf-8", "replace") for _ in range(n)]
+            for _ in range(n):
+                c.skip_string()
+            return None
+        if keep_array:
+            return [_read_gguf_value(c, elem_type, "", depth + 1) for _ in range(n)]
+        for _ in range(n):
+            _read_gguf_value(c, elem_type, "", depth + 1)
+        return None
+    raise OracleUnknownError("unknown GGUF metadata value type %d on key '%s'" % (vtype, key))
+
+
+def _tensor_nbytes(name: str, dims: list[int], ttype: int) -> tuple[str, int]:
+    if ttype not in GGML_TYPES:
+        raise OracleUnknownError(
+            "unknown ggml_type id %d on tensor '%s'; cannot compute byte size" % (ttype, name)
+        )
+    tname, blck, tsize = GGML_TYPES[ttype]
+    if not dims or any(d <= 0 for d in dims):
+        raise OracleUnknownError("invalid dimensions %s on tensor '%s'" % (dims, name))
+    ne0 = dims[0]
+    if ne0 % blck != 0:
+        raise OracleUnknownError(
+            "tensor '%s' ne0=%d is not divisible by block size %d for %s"
+            % (name, ne0, blck, tname)
+        )
+    n_rows = 1
+    for d in dims[1:]:
+        n_rows *= d
+    return tname, (ne0 // blck) * tsize * n_rows
+
+
+def _parse_single_gguf_shard(path: str) -> dict:
+    try:
+        size = os.path.getsize(path)
+    except OSError as exc:
+        raise OracleUsageError("cannot stat GGUF '%s': %s" % (path, exc))
+    if size < 24:
+        raise OracleUnknownError("file '%s' is too small (%d bytes) to be a valid GGUF" % (path, size))
+    try:
+        with open(path, "rb") as fh:
+            c = _FileCursor(fh, size)
+            magic = c.read(4)
+            if magic != GGUF_MAGIC:
+                raise OracleUnknownError("not a GGUF file (bad magic %r): %s" % (magic, path))
+            version = c.u32()
+            if version not in (2, 3):
+                raise OracleUnknownError("unsupported GGUF version %d in %s" % (version, path))
+            n_tensors = c.u64()
+            n_keys = c.u64()
+            if n_keys > size or n_tensors > size:
+                raise OracleUnknownError(
+                    "corrupt GGUF header in %s: claims %d keys and %d tensors"
+                    % (path, n_keys, n_tensors)
+                )
+            meta: dict = {}
+            for _ in range(n_keys):
+                key = c.string().decode("utf-8", "replace")
+                vtype = c.u32()
+                val = _read_gguf_value(c, vtype, key)
+                if val is not None:
+                    meta[key] = val
+            alignment = 32
+            if "general.alignment" in meta:
+                align_raw = meta["general.alignment"]
+                if (
+                    isinstance(align_raw, bool)
+                    or not isinstance(align_raw, int)
+                    or align_raw <= 0
+                    or (align_raw & (align_raw - 1)) != 0
+                ):
+                    raise OracleUnknownError(
+                        "invalid general.alignment %r in %s (must be a positive power of two)"
+                        % (align_raw, path)
+                    )
+                alignment = align_raw
+            tensors: list[dict] = []
+            for _ in range(n_tensors):
+                tname = c.string().decode("utf-8", "replace")
+                nd = c.u32()
+                if nd == 0 or nd > 8:
+                    raise OracleUnknownError("tensor '%s' has invalid ndim=%d" % (tname, nd))
+                dims = [c.u64() for _ in range(nd)]
+                ttype = c.u32()
+                offset = c.u64()
+                qname, nbytes = _tensor_nbytes(tname, dims, ttype)
+                tensors.append({
+                    "name": tname,
+                    "dims": dims,
+                    "type_id": ttype,
+                    "type_name": qname,
+                    "offset": offset,
+                    "nbytes": nbytes,
+                })
+            table_end = c.pos
+            data_start = _align_up(table_end, alignment) if tensors else table_end
+            if data_start > size:
+                raise OracleUnknownError(
+                    "truncated GGUF (data section starts at byte %d, file size %d, alignment %d): %s"
+                    % (data_start, size, alignment, path)
+                )
+            expected_offset = 0
+            for t in tensors:
+                off = int(t["offset"])
+                nb = int(t["nbytes"])
+                if off != expected_offset:
+                    raise OracleUnknownError(
+                        "tensor '%s' has offset %d, expected aligned offset %d in %s"
+                        % (t["name"], off, expected_offset, path)
+                    )
+                if data_start + off + nb > size:
+                    raise OracleUnknownError(
+                        "truncated GGUF: tensor '%s' data ends at byte %d beyond file size %d in %s"
+                        % (t["name"], data_start + off + nb, size, path)
+                    )
+                expected_offset = off + _align_up(nb, alignment)
+            return {
+                "path": path,
+                "size": size,
+                "version": version,
+                "meta": meta,
+                "tensors": tensors,
+                "alignment": alignment,
+                "table_end": table_end,
+                "data_start": data_start,
+            }
+    except (OracleUnknownError, OracleUsageError):
+        raise
+    except OSError as exc:
+        raise OracleUsageError("cannot read GGUF '%s': %s" % (path, exc))
+    except struct.error as exc:
+        raise OracleUnknownError("corrupt GGUF binary structure in '%s': %s" % (path, exc))
+
+
+def discover_gguf_shards(path: str) -> list[str]:
+    """Expand a split GGUF series from any shard; fail UNKNOWN if any shard is missing."""
+    if not os.path.isfile(path):
+        raise OracleUsageError("model file not found: %s" % path)
+    base = os.path.basename(path)
+    m = SPLIT_RE.match(base)
+    if not m:
+        return [path]
+    stem = m.group("stem")
+    idx = int(m.group("idx"))
+    total = int(m.group("total"))
+    if total <= 0 or idx < 1 or idx > total:
+        raise OracleUnknownError(
+            "invalid split GGUF index %d of %d in '%s'" % (idx, total, base)
+        )
+    dirn = os.path.dirname(os.path.abspath(path))
+    shards: list[str] = []
+    missing: list[str] = []
+    for i in range(1, total + 1):
+        cand = os.path.join(dirn, "%s-%05d-of-%05d.gguf" % (stem, i, total))
+        if os.path.isfile(cand):
+            shards.append(cand)
+        else:
+            missing.append(os.path.basename(cand))
+    if missing:
+        raise OracleUnknownError(
+            "incomplete split GGUF series (%d/%d present); missing: %s"
+            % (len(shards), total, ", ".join(missing))
+        )
+    return shards
+
+
+def _meta_int(meta: dict, key: str, default: int = 0) -> int:
+    val = meta.get(key)
+    if isinstance(val, bool):
+        return int(val)
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float) and math.isfinite(val):
+        return int(val)
+    return default
+
+
+def parse_gguf_model(path: str) -> dict:
+    """Parse a GGUF file (or split series) header + tensor table without reading tensor data."""
+    shards = discover_gguf_shards(path)
+    parsed_shards = [_parse_single_gguf_shard(s) for s in shards]
+
+    base_name = os.path.basename(path)
+    m_split = SPLIT_RE.match(base_name)
+    file_split_total = int(m_split.group("total")) if m_split else None
+
+    for sh in parsed_shards:
+        sm = sh["meta"]
+        for key in ("split.count", "split.no", "split.tensors.count"):
+            if key in sm:
+                val = sm[key]
+                if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                    raise OracleUnknownError(
+                        "invalid %s=%r in GGUF '%s'" % (key, val, sh["path"])
+                    )
+
+    declared_split_count: int | None = None
+    declared_tensors_total: int | None = None
+    if file_split_total is not None and file_split_total > 1:
+        if file_split_total != len(parsed_shards):
+            raise OracleUnknownError(
+                "split series '%s' expects %d shards but %d were loaded"
+                % (base_name, file_split_total, len(parsed_shards))
+            )
+        for i, sh in enumerate(parsed_shards):
+            sm = sh["meta"]
+            if "split.count" not in sm:
+                raise OracleUnknownError(
+                    "split shard '%s' is missing required metadata key 'split.count'" % sh["path"]
+                )
+            if sm["split.count"] != file_split_total:
+                raise OracleUnknownError(
+                    "split.count=%d in '%s' does not match filename split total %d"
+                    % (sm["split.count"], sh["path"], file_split_total)
+                )
+            if "split.no" not in sm:
+                raise OracleUnknownError(
+                    "split shard '%s' is missing required metadata key 'split.no'" % sh["path"]
+                )
+            if sm["split.no"] != i:
+                raise OracleUnknownError(
+                    "split.no=%d in '%s' does not match expected shard index %d (0-based)"
+                    % (sm["split.no"], sh["path"], i)
+                )
+            if "split.tensors.count" not in sm:
+                raise OracleUnknownError(
+                    "split shard '%s' is missing required metadata key 'split.tensors.count'" % sh["path"]
+                )
+            if declared_tensors_total is None:
+                declared_tensors_total = sm["split.tensors.count"]
+            elif sm["split.tensors.count"] != declared_tensors_total:
+                raise OracleUnknownError(
+                    "inconsistent split.tensors.count across shards: %d vs %d ('%s')"
+                    % (declared_tensors_total, sm["split.tensors.count"], sh["path"])
+                )
+        declared_split_count = file_split_total
+    else:
+        for sh in parsed_shards:
+            sm = sh["meta"]
+            sc = sm.get("split.count")
+            sno = sm.get("split.no")
+            if sc is not None and sc > 1:
+                raise OracleUnknownError(
+                    "GGUF '%s' declares split.count=%d but is a single file whose name does not "
+                    "match the split naming pattern ('*-00001-of-%05d.gguf'); cannot verify the shard set"
+                    % (sh["path"], sc, sc)
+                )
+            if sc is not None and sc not in (0, 1):
+                raise OracleUnknownError(
+                    "invalid split.count=%d in '%s'" % (sc, sh["path"])
+                )
+            if sno is not None and sno != 0:
+                raise OracleUnknownError(
+                    "split.no=%d in '%s' without a complete split series" % (sno, sh["path"])
+                )
+            if "split.tensors.count" in sm:
+                declared_tensors_total = sm["split.tensors.count"]
+
+    meta: dict = {}
+    for sh in parsed_shards:
+        for k, v in sh["meta"].items():
+            if k not in meta:
+                meta[k] = v
+
+    arch = str(meta.get("general.architecture", "") or "").strip()
+    if not arch:
+        raise OracleUnknownError("missing required metadata key 'general.architecture'")
+    model_name = str(meta.get("general.name", "") or os.path.basename(path))
+
+    block_count = _meta_int(meta, "%s.block_count" % arch, 0)
+    embedding_length = _meta_int(meta, "%s.embedding_length" % arch, 0)
+    if block_count <= 0 or embedding_length <= 0:
+        raise OracleUnknownError(
+            "missing or invalid model geometry: %s.block_count=%d, %s.embedding_length=%d"
+            % (arch, block_count, arch, embedding_length)
+        )
+
+    head_count = _meta_int(meta, "%s.attention.head_count" % arch, 0)
+    raw_head_count_kv = meta.get("%s.attention.head_count_kv" % arch)
+    head_count_kv_per_layer: list[int] | None = None
+    if isinstance(raw_head_count_kv, list) and raw_head_count_kv:
+        try:
+            head_count_kv_per_layer = [int(x) for x in raw_head_count_kv]
+        except (TypeError, ValueError):
+            raise OracleUnknownError(
+                "invalid metadata key '%s.attention.head_count_kv'" % arch
+            )
+        head_count_kv = max(head_count_kv_per_layer) if head_count_kv_per_layer else head_count
+    elif isinstance(raw_head_count_kv, int) and raw_head_count_kv > 0:
+        head_count_kv = raw_head_count_kv
+    else:
+        head_count_kv = head_count
+
+    default_head_dim = (embedding_length // head_count) if head_count > 0 else 128
+    key_length = _meta_int(meta, "%s.attention.key_length" % arch, default_head_dim)
+    value_length = _meta_int(meta, "%s.attention.value_length" % arch, key_length)
+    if key_length <= 0:
+        key_length = default_head_dim
+    if value_length <= 0:
+        value_length = key_length
+
+    sliding_window = _meta_int(meta, "%s.attention.sliding_window" % arch, 0)
+    sliding_window_pattern = meta.get("%s.attention.sliding_window_pattern" % arch)
+    full_attention_interval = _meta_int(meta, "%s.full_attention_interval" % arch, 0)
+    expert_count = _meta_int(meta, "%s.expert_count" % arch, 0)
+    expert_used_count = _meta_int(meta, "%s.expert_used_count" % arch, 0)
+    ssm_inner_size = _meta_int(meta, "%s.ssm.inner_size" % arch, 0)
+    ssm_state_size = _meta_int(meta, "%s.ssm.state_size" % arch, 0)
+    ssm_conv_kernel = _meta_int(meta, "%s.ssm.conv_kernel" % arch, 0)
+    ssm_group_count = _meta_int(meta, "%s.ssm.group_count" % arch, 0)
+    nextn_predict_layers = _meta_int(meta, "%s.nextn_predict_layers" % arch, 0)
+    compress_ratios = meta.get("%s.compress_ratios" % arch)
+    indexer_top_k = _meta_int(meta, "%s.indexer.top_k" % arch, 0)
+
+    ple_bytes = 0
+    expert_bytes = 0
+    dense_and_emb_bytes = 0
+    per_layer_expert_bytes: dict[int, int] = {}
+    routed_quant_bytes: dict[str, int] = {}
+    seen_tensors: set[str] = set()
+    tensor_count = 0
+
+    for sh in parsed_shards:
+        for t in sh["tensors"]:
+            tname = t["name"]
+            if tname in seen_tensors:
+                raise OracleUnknownError(
+                    "duplicate tensor name '%s' in GGUF shard '%s'" % (tname, sh["path"])
+                )
+            seen_tensors.add(tname)
+            tensor_count += 1
+            nb = t["nbytes"]
+            if tname == "per_layer_token_embd.weight" or tname.endswith(".per_layer_token_embd.weight"):
+                ple_bytes += nb
+                continue
+            m_stack = STACKED_EXP_RE.match(tname)
+            m_per = PER_EXP_RE.match(tname) if m_stack is None else None
+            if m_stack is not None or m_per is not None:
+                expert_bytes += nb
+                qname = t["type_name"]
+                routed_quant_bytes[qname] = routed_quant_bytes.get(qname, 0) + nb
+                m_hit = m_stack if m_stack is not None else m_per
+                layer_str = m_hit.group("layer")
+                if layer_str is not None:
+                    lidx = int(layer_str)
+                    per_layer_expert_bytes[lidx] = per_layer_expert_bytes.get(lidx, 0) + nb
+            else:
+                dense_and_emb_bytes += nb
+
+    if declared_tensors_total is not None and tensor_count != declared_tensors_total:
+        raise OracleUnknownError(
+            "GGUF split metadata declares split.tensors.count=%d but %d unique tensors were found"
+            % (declared_tensors_total, tensor_count)
+        )
+    if declared_split_count is not None and declared_split_count != len(parsed_shards):
+        raise OracleUnknownError(
+            "split.count=%d does not match %d loaded shard(s)"
+            % (declared_split_count, len(parsed_shards))
+        )
+
+    dominant_routed_quant = None
+    if routed_quant_bytes:
+        dominant_routed_quant = max(
+            routed_quant_bytes.items(), key=lambda kv: (kv[1], kv[0])
+        )[0]
+
+    is_moe = bool(expert_count > 0 or expert_bytes > 0)
+    total_bytes = ple_bytes + expert_bytes + dense_and_emb_bytes
+
+    return {
+        "path": shards[0],
+        "input_path": path,
+        "name": model_name,
+        "shards": shards,
+        "shard_count": len(shards),
+        "gguf_version": parsed_shards[0]["version"],
+        "architecture": arch,
+        "is_moe": is_moe,
+        "block_count": block_count,
+        "embedding_length": embedding_length,
+        "head_count": head_count,
+        "head_count_kv": head_count_kv,
+        "head_count_kv_per_layer": head_count_kv_per_layer,
+        "key_length": key_length,
+        "value_length": value_length,
+        "sliding_window": sliding_window,
+        "sliding_window_pattern": sliding_window_pattern,
+        "full_attention_interval": full_attention_interval,
+        "expert_count": expert_count,
+        "expert_used_count": expert_used_count,
+        "ssm_inner_size": ssm_inner_size,
+        "ssm_state_size": ssm_state_size,
+        "ssm_conv_kernel": ssm_conv_kernel,
+        "ssm_group_count": ssm_group_count,
+        "nextn_predict_layers": nextn_predict_layers,
+        "compress_ratios": compress_ratios,
+        "indexer_top_k": indexer_top_k,
+        "tensor_count": tensor_count,
+        "ple_bytes": ple_bytes,
+        "expert_bytes": expert_bytes,
+        "dense_and_emb_bytes": dense_and_emb_bytes,
+        "total_bytes": total_bytes,
+        "per_layer_expert_bytes": {str(k): v for k, v in sorted(per_layer_expert_bytes.items())},
+        "routed_quant_bytes": routed_quant_bytes,
+        "dominant_routed_quant": dominant_routed_quant,
+    }
+
+
+# --- Hardware detection (read-only, zero root) ----------------------------------
+
+
+def _run_cmd_quiet(cmd: list[str], timeout: float = 3.0) -> str | None:
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            return proc.stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return None
+
+
+def _map_rdna_name(name: str) -> tuple[str | None, bool]:
+    m_gfx = GFX_RE.search(name or "")
+    if m_gfx:
+        arch = m_gfx.group(1).lower()
+        return arch, (arch == "gfx1151")
+    for pat, arch, is_uma in _RDNA_NAME_MAP:
+        if pat.search(name or ""):
+            return arch, is_uma
+    return None, False
+
+
+def parse_gpu_specs(specs: list[str]) -> list[dict]:
+    """Parse repeatable/comma-separated --gpu <arch>:<vram_mib>[:uma] entries."""
+    gpus: list[dict] = []
+    idx = 0
+    for raw in specs:
+        for item in raw.split(","):
+            token = item.strip()
+            if not token:
+                continue
+            parts = token.split(":")
+            if len(parts) not in (2, 3):
+                raise OracleUsageError(
+                    "invalid --gpu spec '%s' (expected <arch>:<vram_mib>[:uma])" % token
+                )
+            arch = parts[0].strip().lower()
+            if not arch.startswith("gfx"):
+                raise OracleUsageError(
+                    "invalid GPU arch '%s' in --gpu spec '%s' (expected gfx*)" % (arch, token)
+                )
+            try:
+                vram_mib = int(parts[1].strip())
+            except ValueError:
+                raise OracleUsageError(
+                    "invalid VRAM MiB '%s' in --gpu spec '%s'" % (parts[1], token)
+                )
+            if vram_mib <= 0:
+                raise OracleUsageError(
+                    "VRAM MiB must be positive in --gpu spec '%s'" % token
+                )
+            uma = False
+            if len(parts) == 3:
+                flag = parts[2].strip().lower()
+                if flag == "uma":
+                    uma = True
+                elif flag in ("discrete", "dgpu"):
+                    uma = False
+                else:
+                    raise OracleUsageError(
+                        "invalid 3rd field '%s' in --gpu spec '%s' (expected 'uma')" % (flag, token)
+                    )
+            elif arch == "gfx1151":
+                uma = True
+            gpus.append({
+                "index": idx,
+                "arch": arch,
+                "vram_mib": vram_mib,
+                "uma": uma,
+                "name": arch + (" (UMA)" if uma else ""),
+            })
+            idx += 1
+    return gpus
+
+
+def _detect_linux_cpu() -> dict:
+    logical = os.cpu_count() or 0
+    phys_pairs: set[tuple[str, str]] = set()
+    flags_set: set[str] = set()
+    try:
+        with open("/proc/cpuinfo", "r", encoding="utf-8", errors="replace") as fh:
+            phys_id = None
+            core_id = None
+            for line in fh:
+                if ":" not in line:
+                    if phys_id is not None and core_id is not None:
+                        phys_pairs.add((phys_id, core_id))
+                    phys_id = None
+                    core_id = None
+                    continue
+                k, v = line.split(":", 1)
+                k = k.strip().lower()
+                v = v.strip()
+                if k == "physical id":
+                    phys_id = v
+                elif k == "core id":
+                    core_id = v
+                elif k == "flags" and not flags_set:
+                    flags_set.update(v.lower().split())
+            if phys_id is not None and core_id is not None:
+                phys_pairs.add((phys_id, core_id))
+    except OSError:
+        pass
+    phys = len(phys_pairs) if phys_pairs else logical
+    if "avx512f" in flags_set:
+        isa = "avx512"
+    elif "avx2" in flags_set and "fma" in flags_set:
+        isa = "avx2_fma"
+    elif "avx2" in flags_set:
+        isa = "avx2"
+    else:
+        isa = "scalar"
+    return {"physical_cores": phys, "logical_threads": logical, "isa": isa}
+
+
+def _detect_linux_ram() -> dict:
+    total_kb = 0
+    avail_kb: int | None = None
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("MemTotal:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        try:
+                            total_kb = int(parts[1])
+                        except ValueError:
+                            total_kb = 0
+                elif line.startswith("MemAvailable:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        try:
+                            avail_kb = int(parts[1])
+                        except ValueError:
+                            avail_kb = None
+    except OSError:
+        pass
+    return {
+        "total_mib": total_kb // 1024,
+        "available_mib": (avail_kb // 1024) if avail_kb is not None else None,
+    }
+
+
+def _detect_linux_gpus() -> list[dict]:
+    drm_root = "/sys/class/drm"
+    cards: list[dict] = []
+    if os.path.isdir(drm_root):
+        try:
+            entries = sorted(os.listdir(drm_root))
+        except OSError:
+            entries = []
+        for entry in entries:
+            if not re.fullmatch(r"card\d+", entry):
+                continue
+            dev_dir = os.path.join(drm_root, entry, "device")
+            vendor_path = os.path.join(dev_dir, "vendor")
+            try:
+                with open(vendor_path, "r", encoding="utf-8", errors="replace") as fh:
+                    vendor = fh.read().strip().lower()
+            except OSError:
+                continue
+            if vendor != "0x1002":
+                continue
+            vram_mib = 0
+            vram_path = os.path.join(dev_dir, "mem_info_vram_total")
+            try:
+                with open(vram_path, "r", encoding="utf-8", errors="replace") as fh:
+                    vram_mib = int(fh.read().strip()) // 1048576
+            except (OSError, ValueError):
+                vram_mib = 0
+            uevent_text = ""
+            try:
+                with open(os.path.join(dev_dir, "uevent"), "r", encoding="utf-8", errors="replace") as fh:
+                    uevent_text = fh.read()
+            except OSError:
+                pass
+            arch, uma = _map_rdna_name(uevent_text)
+            cards.append({
+                "index": len(cards),
+                "arch": arch or "",
+                "vram_mib": vram_mib,
+                "uma": uma,
+                "name": entry,
+            })
+
+    # Optional rocminfo / rocm-smi to resolve gfx* archs
+    rocm_archs: list[str] = []
+    out = _run_cmd_quiet(["rocminfo"], timeout=3.0)
+    if out:
+        for line in out.splitlines():
+            if "Name:" in line:
+                m = GFX_RE.search(line)
+                if m:
+                    rocm_archs.append(m.group(1).lower())
+    if not rocm_archs:
+        out_smi = _run_cmd_quiet(["rocm-smi", "--showproductname"], timeout=3.0)
+        if out_smi:
+            for m in GFX_RE.finditer(out_smi):
+                rocm_archs.append(m.group(1).lower())
+
+    for i, card in enumerate(cards):
+        if not card["arch"] and i < len(rocm_archs):
+            card["arch"] = rocm_archs[i]
+        if card["arch"] == "gfx1151":
+            card["uma"] = True
+    return cards
+
+
+def _detect_windows_ram() -> dict:
+    class _MEMORYSTATUSEX(ctypes.Structure):
+        _fields_ = [
+            ("dwLength", ctypes.c_ulong),
+            ("dwMemoryLoad", ctypes.c_ulong),
+            ("ullTotalPhys", ctypes.c_ulonglong),
+            ("ullAvailPhys", ctypes.c_ulonglong),
+            ("ullTotalPageFile", ctypes.c_ulonglong),
+            ("ullAvailPageFile", ctypes.c_ulonglong),
+            ("ullTotalVirtual", ctypes.c_ulonglong),
+            ("ullAvailVirtual", ctypes.c_ulonglong),
+            ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+        ]
+
+    total_mib = 0
+    avail_mib: int | None = None
+    page_total_mib = 0
+    page_avail_mib = 0
+    try:
+        st = _MEMORYSTATUSEX()
+        st.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+            total_mib = int(st.ullTotalPhys // 1048576)
+            avail_mib = int(st.ullAvailPhys // 1048576)
+            page_total_mib = int(st.ullTotalPageFile // 1048576)
+            page_avail_mib = int(st.ullAvailPageFile // 1048576)
+    except Exception:
+        pass
+    out = {"total_mib": total_mib, "available_mib": avail_mib}
+    if page_total_mib > 0:
+        out["pagefile_total_mib"] = page_total_mib
+        out["pagefile_available_mib"] = page_avail_mib
+    return out
+
+
+def _detect_windows_physical_cores() -> int:
+    # Try GetLogicalProcessorInformationEx(RelationProcessorCore=0)
+    try:
+        k32 = ctypes.windll.kernel32
+        buf_len = ctypes.c_ulong(0)
+        k32.GetLogicalProcessorInformationEx(0, None, ctypes.byref(buf_len))
+        if buf_len.value > 0:
+            buf = (ctypes.c_ubyte * buf_len.value)()
+            if k32.GetLogicalProcessorInformationEx(0, buf, ctypes.byref(buf_len)):
+                raw = bytes(buf)
+                offset = 0
+                count = 0
+                while offset + 8 <= len(raw):
+                    rel, rec_size = struct.unpack_from("<II", raw, offset)
+                    if rec_size < 8:
+                        break
+                    if rel == 0:
+                        count += 1
+                    offset += rec_size
+                if count > 0:
+                    return count
+    except Exception:
+        pass
+    # Fallback: PowerShell CIM (short timeout)
+    out = _run_cmd_quiet(
+        [
+            "powershell", "-NoProfile", "-Command",
+            "(Get-CimInstance Win32_Processor | Measure-Object -Property NumberOfCores -Sum).Sum",
+        ],
+        timeout=3.0,
+    )
+    if out:
+        try:
+            val = int(out.strip())
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return os.cpu_count() or 0
+
+
+def _detect_windows_cpu() -> dict:
+    logical = os.cpu_count() or 0
+    phys = _detect_windows_physical_cores()
+    isa = "scalar"
+    try:
+        is_pf = ctypes.windll.kernel32.IsProcessorFeaturePresent
+        if is_pf(41):  # PF_AVX512F_INSTRUCTIONS_AVAILABLE
+            isa = "avx512"
+        elif is_pf(40):  # PF_AVX2_INSTRUCTIONS_AVAILABLE (FMA3 standard on x86_64 AVX2)
+            isa = "avx2_fma"
+    except Exception:
+        pass
+    return {"physical_cores": phys, "logical_threads": logical, "isa": isa}
+
+
+def _detect_windows_gpus() -> list[dict]:
+    gpus: list[dict] = []
+    # 1. Try amd-smi / rocm-smi / hipInfo (<= 3s)
+    for tool_cmd in (
+        ["amd-smi", "static", "--json"],
+        ["rocm-smi", "--showproductname", "--showmeminfo", "vram"],
+        ["hipInfo"],
+    ):
+        out = _run_cmd_quiet(tool_cmd, timeout=3.0)
+        if not out:
+            continue
+        if tool_cmd[0] == "amd-smi":
+            try:
+                data = json.loads(out)
+                items = data if isinstance(data, list) else data.get("gpu_data", [])
+                for item in items:
+                    asic = item.get("asic", {}) if isinstance(item, dict) else {}
+                    vram_d = item.get("vram", {}) if isinstance(item, dict) else {}
+                    arch_str = str(asic.get("target_graphics_version", "") or asic.get("market_name", ""))
+                    arch, uma = _map_rdna_name(arch_str)
+                    vram_val = vram_d.get("size", {}).get("value", 0) if isinstance(vram_d.get("size"), dict) else 0
+                    if arch and int(vram_val) > 0:
+                        gpus.append({
+                            "index": len(gpus),
+                            "arch": arch,
+                            "vram_mib": int(vram_val),
+                            "uma": uma,
+                            "name": str(asic.get("market_name", arch)),
+                        })
+                if gpus:
+                    return gpus
+            except Exception:
+                pass
+        elif tool_cmd[0] == "rocm-smi":
+            per_gpu: dict[str, dict] = {}
+            for line in out.splitlines():
+                m_id = re.match(r"^\s*GPU\[(\d+)\]\s*:\s*(.*)$", line)
+                if not m_id:
+                    continue
+                gid, rest = m_id.group(1), m_id.group(2)
+                ent = per_gpu.setdefault(gid, {"arch": None, "uma": False, "vram_mib": 0, "name": ""})
+                if "vram total memory" in rest.lower():
+                    m_num = re.search(r":\s*(\d+)", rest)
+                    if m_num:
+                        raw_b = int(m_num.group(1))
+                        ent["vram_mib"] = raw_b // 1048576 if raw_b > 1048576 else raw_b
+                else:
+                    a, u = _map_rdna_name(rest)
+                    if a:
+                        ent["arch"], ent["uma"] = a, u
+                    if not ent["name"] and ":" in rest:
+                        ent["name"] = rest.split(":", 1)[1].strip()
+            for gid in sorted(per_gpu.keys(), key=int):
+                ent = per_gpu[gid]
+                if ent["arch"] and ent["vram_mib"] > 0:
+                    gpus.append({
+                        "index": len(gpus),
+                        "arch": ent["arch"],
+                        "vram_mib": ent["vram_mib"],
+                        "uma": ent["uma"],
+                        "name": ent["name"] or ent["arch"],
+                    })
+            if gpus:
+                return gpus
+        elif tool_cmd[0] == "hipInfo":
+            cur_name = ""
+            cur_arch = None
+            cur_uma = False
+            cur_vram = 0
+            for line in out.splitlines():
+                if "device#" in line.lower():
+                    if cur_arch and cur_vram > 0:
+                        gpus.append({
+                            "index": len(gpus),
+                            "arch": cur_arch,
+                            "vram_mib": cur_vram,
+                            "uma": cur_uma,
+                            "name": cur_name or cur_arch,
+                        })
+                    cur_name, cur_arch, cur_uma, cur_vram = "", None, False, 0
+                elif "name:" in line.lower():
+                    cur_name = line.split(":", 1)[1].strip()
+                    a, u = _map_rdna_name(cur_name)
+                    if a:
+                        cur_arch, cur_uma = a, u
+                elif "gcnarchname" in line.lower():
+                    m = GFX_RE.search(line)
+                    if m:
+                        cur_arch = m.group(1).lower()
+                        cur_uma = cur_arch == "gfx1151"
+                elif "totalglobalmem" in line.lower():
+                    m_gb = re.search(r"([0-9.]+)\s*GB", line, re.IGNORECASE)
+                    m_mb = re.search(r"([0-9.]+)\s*MB", line, re.IGNORECASE)
+                    if m_gb:
+                        cur_vram = int(float(m_gb.group(1)) * 1024)
+                    elif m_mb:
+                        cur_vram = int(float(m_mb.group(1)))
+            if cur_arch and cur_vram > 0:
+                gpus.append({
+                    "index": len(gpus),
+                    "arch": cur_arch,
+                    "vram_mib": cur_vram,
+                    "uma": cur_uma,
+                    "name": cur_name or cur_arch,
+                })
+            if gpus:
+                return gpus
+
+    # 2. Windows registry (read-only, 64-bit HardwareInformation.qwMemorySize)
+    try:
+        import winreg  # type: ignore
+
+        class_key_path = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, class_key_path) as root:
+            for i in range(64):
+                try:
+                    sub = winreg.EnumKey(root, i)
+                except OSError:
+                    break
+                if not re.fullmatch(r"\d{4}", sub):
+                    continue
+                try:
+                    with winreg.OpenKey(root, sub) as sk:
+                        desc, _ = winreg.QueryValueEx(sk, "DriverDesc")
+                        desc_str = str(desc)
+                        if not any(tok in desc_str.lower() for tok in ("amd", "radeon", "instinct")):
+                            continue
+                        qw_bytes = 0
+                        try:
+                            val, _ = winreg.QueryValueEx(sk, "HardwareInformation.qwMemorySize")
+                            if isinstance(val, int):
+                                qw_bytes = val
+                            elif isinstance(val, (bytes, bytearray)) and len(val) >= 8:
+                                qw_bytes = struct.unpack("<Q", val[:8])[0]
+                        except OSError:
+                            pass
+                        arch, uma = _map_rdna_name(desc_str)
+                        gpus.append({
+                            "index": len(gpus),
+                            "arch": arch or "",
+                            "vram_mib": int(qw_bytes // 1048576) if qw_bytes > 0 else 0,
+                            "uma": uma,
+                            "name": desc_str,
+                        })
+                except OSError:
+                    continue
+    except Exception:
+        pass
+    return gpus
+
+
+def _load_hw_json(path: str) -> dict:
+    try:
+        if path == "-":
+            raw = sys.stdin.read()
+        else:
+            with open(path, "r", encoding="utf-8") as fh:
+                raw = fh.read()
+        data = json.loads(raw)
+    except OSError as exc:
+        raise OracleUsageError("cannot read --hw-json '%s': %s" % (path, exc))
+    except UnicodeDecodeError as exc:
+        raise OracleUsageError("invalid UTF-8 in --hw-json '%s': %s" % (path, exc))
+    except json.JSONDecodeError as exc:
+        raise OracleUsageError("invalid JSON in --hw-json '%s': %s" % (path, exc))
+    if not isinstance(data, dict):
+        raise OracleUsageError("--hw-json root must be a JSON object")
+    if "hardware" in data:
+        if not isinstance(data["hardware"], dict):
+            raise OracleUsageError("--hw-json 'hardware' field must be a JSON object")
+        return data["hardware"]
+    return data
+
+
+def _hw_number(value, field: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise OracleUsageError(
+            "invalid --hw-json field '%s': expected a finite number, got %r" % (field, value)
+        )
+    num = float(value)
+    if not math.isfinite(num):
+        raise OracleUsageError(
+            "invalid --hw-json field '%s': expected a finite number, got %r" % (field, value)
+        )
+    return num
+
+
+def _hw_nonneg_int(value, field: str) -> int:
+    num = _hw_number(value, field)
+    if num < 0:
+        raise OracleUsageError(
+            "invalid --hw-json field '%s': must be non-negative, got %r" % (field, value)
+        )
+    if isinstance(value, float) and not num.is_integer():
+        raise OracleUsageError(
+            "invalid --hw-json field '%s': expected an integer, got %r" % (field, value)
+        )
+    return int(num)
+
+
+def detect_hardware(
+    os_override: str | None = None,
+    gpu_specs: list[str] | None = None,
+    ram_mib: int | None = None,
+    ram_avail_mib: int | None = None,
+    cpu_cores: int | None = None,
+    cpu_threads: int | None = None,
+    cpu_isa: str | None = None,
+    hw_json_path: str | None = None,
+) -> dict:
+    """Detect or assemble a validated hardware profile; raise OracleUnknownError if incomplete."""
+    base: dict = {}
+    if hw_json_path:
+        base = _load_hw_json(hw_json_path)
+
+    if ram_mib is not None and int(ram_mib) < 0:
+        raise OracleUsageError("--ram-mib must be non-negative")
+    if ram_avail_mib is not None and int(ram_avail_mib) < 0:
+        raise OracleUsageError("--ram-avail-mib must be non-negative")
+
+    os_raw = os_override if os_override is not None else base.get("os")
+    if os_raw is None:
+        os_raw = "windows" if sys.platform.startswith("win") else "linux"
+    if not isinstance(os_raw, str):
+        raise OracleUsageError("--hw-json field 'os' must be a string, got %r" % (os_raw,))
+    os_name = os_raw.strip().lower()
+    if os_name not in VALID_OS_VALUES:
+        raise OracleUsageError("unsupported --os '%s' (expected linux or windows)" % os_raw)
+
+    base_cpu_raw = base.get("cpu")
+    if base_cpu_raw is not None and not isinstance(base_cpu_raw, dict):
+        raise OracleUsageError("--hw-json field 'cpu' must be a JSON object")
+    base_cpu = base_cpu_raw if isinstance(base_cpu_raw, dict) else {}
+    base_ram_raw = base.get("ram")
+    if base_ram_raw is not None and not isinstance(base_ram_raw, dict):
+        raise OracleUsageError("--hw-json field 'ram' must be a JSON object")
+    base_ram = base_ram_raw if isinstance(base_ram_raw, dict) else {}
+    base_gpus_raw = base.get("gpus")
+    if "gpus" in base and base_gpus_raw is not None and not isinstance(base_gpus_raw, list):
+        raise OracleUsageError("--hw-json field 'gpus' must be a JSON array")
+    base_gpus = base_gpus_raw if isinstance(base_gpus_raw, list) else None
+
+    base_phys: int | None = None
+    if base_cpu.get("physical_cores") is not None:
+        base_phys = _hw_nonneg_int(base_cpu.get("physical_cores"), "cpu.physical_cores")
+    base_threads: int | None = None
+    if base_cpu.get("logical_threads") is not None:
+        base_threads = _hw_nonneg_int(base_cpu.get("logical_threads"), "cpu.logical_threads")
+    base_isa: str | None = None
+    if base_cpu.get("isa") is not None:
+        if not isinstance(base_cpu.get("isa"), str):
+            raise OracleUsageError(
+                "invalid --hw-json field 'cpu.isa': expected a string, got %r" % (base_cpu.get("isa"),)
+            )
+        base_isa = base_cpu.get("isa")
+
+    base_total: int | None = None
+    if base_ram.get("total_mib") is not None:
+        base_total = _hw_nonneg_int(base_ram.get("total_mib"), "ram.total_mib")
+    base_avail: int | None = None
+    if base_ram.get("available_mib") is not None:
+        base_avail = _hw_nonneg_int(base_ram.get("available_mib"), "ram.available_mib")
+
+    need_probe_cpu = (
+        (cpu_cores is None and base_phys is None)
+        or (cpu_isa is None and base_isa is None)
+    )
+    need_probe_ram = (ram_mib is None and base_total is None)
+    need_probe_gpus = ((not gpu_specs) and (base_gpus is None))
+
+    probed_cpu: dict = {}
+    probed_ram: dict = {}
+    probed_gpus: list[dict] = []
+
+    host_is_win = sys.platform.startswith("win")
+    if need_probe_cpu:
+        probed_cpu = _detect_windows_cpu() if host_is_win else _detect_linux_cpu()
+    if need_probe_ram:
+        probed_ram = _detect_windows_ram() if host_is_win else _detect_linux_ram()
+    if need_probe_gpus:
+        probed_gpus = _detect_windows_gpus() if host_is_win else _detect_linux_gpus()
+
+    if cpu_cores is not None:
+        final_phys = int(cpu_cores)
+    elif base_phys is not None:
+        final_phys = base_phys
+    else:
+        final_phys = int(probed_cpu.get("physical_cores") or 0)
+    if cpu_threads is not None:
+        final_threads = int(cpu_threads)
+    elif base_threads is not None:
+        final_threads = base_threads
+    else:
+        final_threads = int(probed_cpu.get("logical_threads") or final_phys)
+    final_isa = (
+        cpu_isa if cpu_isa is not None
+        else (base_isa if base_isa is not None else str(probed_cpu.get("isa") or "scalar"))
+    )
+    if final_isa not in VALID_CPU_ISAS:
+        raise OracleUsageError("unsupported --cpu-isa '%s'" % final_isa)
+
+    if ram_mib is not None:
+        final_ram_total = int(ram_mib)
+    elif base_total is not None:
+        final_ram_total = base_total
+    else:
+        final_ram_total = int(probed_ram.get("total_mib") or 0)
+
+    if ram_avail_mib is not None:
+        final_ram_avail = int(ram_avail_mib)
+    elif ram_mib is not None:
+        final_ram_avail = int(ram_mib * 0.75)
+    elif base_avail is not None:
+        final_ram_avail = base_avail
+    else:
+        probe_avail = probed_ram.get("available_mib")
+        if probe_avail is None:
+            raise OracleUnknownError(
+                "available system RAM is unknown (MemAvailable / GlobalMemoryStatusEx unavailable); "
+                "pass --ram-avail-mib <MiB> or include ram.available_mib in --hw-json"
+            )
+        final_ram_avail = int(probe_avail)
+
+    if gpu_specs:
+        final_gpus = parse_gpu_specs(gpu_specs)
+    elif base_gpus is not None:
+        final_gpus = []
+        for idx, g in enumerate(base_gpus):
+            if not isinstance(g, dict):
+                raise OracleUsageError("each entry in --hw-json gpus must be an object")
+            arch_raw = g.get("arch", "")
+            if arch_raw is None:
+                arch_raw = ""
+            if not isinstance(arch_raw, str):
+                raise OracleUsageError(
+                    "invalid --hw-json field 'gpus[%d].arch': expected a string, got %r" % (idx, arch_raw)
+                )
+            arch = arch_raw.strip().lower()
+            vram_raw = g.get("vram_mib", 0)
+            vram = 0 if vram_raw is None else _hw_nonneg_int(vram_raw, "gpus[%d].vram_mib" % idx)
+            uma_default = (arch == "gfx1151")
+            uma_raw = g.get("uma", uma_default)
+            if isinstance(uma_raw, bool):
+                uma = uma_raw
+            elif isinstance(uma_raw, int) and uma_raw in (0, 1):
+                uma = bool(uma_raw)
+            else:
+                raise OracleUsageError(
+                    "invalid --hw-json field 'gpus[%d].uma': expected a boolean, got %r" % (idx, uma_raw)
+                )
+            index_raw = g.get("index", idx)
+            index_val = idx if index_raw is None else _hw_nonneg_int(index_raw, "gpus[%d].index" % idx)
+            name_raw = g.get("name", arch)
+            if name_raw is None:
+                name_raw = arch
+            if not isinstance(name_raw, str):
+                raise OracleUsageError(
+                    "invalid --hw-json field 'gpus[%d].name': expected a string, got %r" % (idx, name_raw)
+                )
+            final_gpus.append({
+                "index": index_val,
+                "arch": arch,
+                "vram_mib": vram,
+                "uma": uma,
+                "name": name_raw,
+            })
+    else:
+        final_gpus = probed_gpus
+
+    # Never guess missing hardware
+    if not final_gpus:
+        raise OracleUnknownError(
+            "no AMD GPU detected and none supplied; pass --gpu gfx1201:32624 (or --hw-json PATH)"
+        )
+    for g in final_gpus:
+        if not g.get("arch") or not str(g["arch"]).startswith("gfx"):
+            raise OracleUnknownError(
+                "could not confirm gfx* architecture for GPU '%s'; pass --gpu gfx1201:32624"
+                % (g.get("name") or g.get("index"))
+            )
+        if int(g.get("vram_mib") or 0) <= 0:
+            raise OracleUnknownError(
+                "could not confirm VRAM size for GPU '%s' (%s); pass --gpu %s:32624"
+                % (g.get("name") or g.get("index"), g["arch"], g["arch"])
+            )
+    if final_ram_total <= 0:
+        raise OracleUnknownError(
+            "could not detect system RAM; pass --ram-mib <MiB> (or --hw-json PATH)"
+        )
+    if final_phys <= 0:
+        raise OracleUnknownError(
+            "could not detect CPU physical core count; pass --cpu-cores <N> (or --hw-json PATH)"
+        )
+
+    ram_dict = {
+        "total_mib": final_ram_total,
+        "available_mib": min(final_ram_avail, final_ram_total),
+    }
+    page_src = probed_ram if "pagefile_total_mib" in probed_ram else base_ram
+    if "pagefile_total_mib" in page_src:
+        ram_dict["pagefile_total_mib"] = page_src["pagefile_total_mib"]
+        ram_dict["pagefile_available_mib"] = page_src.get("pagefile_available_mib", 0)
+
+    return {
+        "os": os_name,
+        "cpu": {
+            "physical_cores": final_phys,
+            "logical_threads": max(final_threads, final_phys),
+            "isa": final_isa,
+        },
+        "ram": ram_dict,
+        "gpus": final_gpus,
+    }
+
+
+# --- Fact collection and CLI ----------------------------------------------------
+
+
+def probe_attachment_mib(path: str | None) -> float | None:
+    """Return optional attachment file size in MiB (read-only stat), or None if absent."""
+    if not path:
+        return None
+    try:
+        if os.path.isfile(path):
+            return round(os.path.getsize(path) / (1024.0 * 1024.0), 4)
+    except OSError:
+        pass
+    return None
+
+
+def collect_facts(
+    model_path: str | None = None,
+    hw_only: bool = False,
+    model_only: bool = False,
+    os_override: str | None = None,
+    gpu_specs: list[str] | None = None,
+    ram_mib: int | None = None,
+    ram_avail_mib: int | None = None,
+    cpu_cores: int | None = None,
+    cpu_threads: int | None = None,
+    cpu_isa: str | None = None,
+    mtp_path: str | None = None,
+    dflash2_path: str | None = None,
+    mmproj_path: str | None = None,
+) -> dict:
+    """Collect hardware and/or GGUF model facts into a schema-v1 envelope.
+
+    Raises OracleUsageError for usage/type/IO problems (exit 2) and
+    OracleUnknownError when hardware or GGUF facts cannot be confirmed (exit 3).
+    """
+    if hw_only and model_only:
+        raise OracleUsageError("--hw-only and --model-only are mutually exclusive")
+    if model_only and not model_path:
+        raise OracleUsageError("--model-only requires --model PATH")
+    if hw_only and model_path:
+        raise OracleUsageError("--hw-only cannot be combined with --model")
+
+    model = None
+    hardware = None
+    if model_path and not hw_only:
+        model = parse_gguf_model(model_path)
+    if not model_only:
+        hardware = detect_hardware(
+            os_override=os_override,
+            gpu_specs=gpu_specs,
+            ram_mib=ram_mib,
+            ram_avail_mib=ram_avail_mib,
+            cpu_cores=cpu_cores,
+            cpu_threads=cpu_threads,
+            cpu_isa=cpu_isa,
+        )
+    envelope = {
+        "schema_version": SCHEMA_VERSION,
+        "tool": TOOL_NAME,
+        "hardware": hardware,
+        "model": model,
+    }
+    if mtp_path is not None or dflash2_path is not None or mmproj_path is not None:
+        att = {
+            "mtp_path": mtp_path,
+            "mtp_mib": probe_attachment_mib(mtp_path) if mtp_path else None,
+            "dflash2_path": dflash2_path,
+            "dflash2_mib": probe_attachment_mib(dflash2_path) if dflash2_path else None,
+        }
+        if mmproj_path is not None:
+            att["mmproj_path"] = mmproj_path
+            att["mmproj_mib"] = probe_attachment_mib(mmproj_path) if mmproj_path else None
+        envelope["attachments"] = att
+    return envelope
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        prog=TOOL_NAME,
+        description="Read-only hardware and GGUF fact collector for config-oracle.",
+    )
+    ap.add_argument("model_pos", nargs="?", default=None, metavar="MODEL",
+                    help="Path to GGUF file (alternative to --model)")
+    ap.add_argument("--model", dest="model_opt", default=None, metavar="PATH",
+                    help="Path to GGUF file (auto-expands split series)")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--hw-only", action="store_true",
+                      help="Collect hardware facts only (model is null)")
+    mode.add_argument("--model-only", action="store_true",
+                      help="Collect model facts only (requires --model)")
+    ap.add_argument("--mmproj", default=None, metavar="PATH",
+                    help="Optional multimodal projector GGUF path to stat size into attachments.mmproj_mib")
+    ap.add_argument("--mtp", default=None, metavar="PATH",
+                    help="Optional MTP draft GGUF path to stat size into attachments.mtp_mib")
+    ap.add_argument("--dflash2", default=None, metavar="PATH",
+                    help="Optional DFlash2 draft GGUF path to stat size into attachments.dflash2_mib")
+    ap.add_argument("--os", dest="os_override", default=None, choices=VALID_OS_VALUES,
+                    help="Override target OS (linux or windows)")
+    ap.add_argument("--gpu", dest="gpu_specs", action="append", default=None, metavar="SPEC",
+                    help="Override GPU(s): <arch>:<vram_mib>[:uma] (repeatable or comma-separated)")
+    ap.add_argument("--ram-mib", type=int, default=None, metavar="N",
+                    help="Override total system RAM in MiB")
+    ap.add_argument("--ram-avail-mib", type=int, default=None, metavar="N",
+                    help="Override available system RAM in MiB")
+    ap.add_argument("--cpu-cores", type=int, default=None, metavar="N",
+                    help="Override physical CPU core count")
+    ap.add_argument("--cpu-threads", type=int, default=None, metavar="N",
+                    help="Override logical CPU thread count")
+    ap.add_argument("--cpu-isa", default=None, choices=VALID_CPU_ISAS,
+                    help="Override CPU SIMD ISA")
+    return ap
+
+
+def _emit_unknown(message: str) -> int:
+    payload = {
+        "schema_version": SCHEMA_VERSION,
+        "tool": TOOL_NAME,
+        "verdict": "UNKNOWN",
+        "exit_code": 3,
+        "hardware": None,
+        "model": None,
+        "error": message,
+    }
+    sys.stderr.write("verdict: UNKNOWN\nreason: %s\n" % message)
+    sys.stdout.write(json.dumps(payload, indent=2) + "\n")
+    return 3
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = build_arg_parser()
+    args = ap.parse_args(argv)
+    model_path = args.model_opt or args.model_pos
+    try:
+        payload = collect_facts(
+            model_path=model_path,
+            hw_only=args.hw_only,
+            model_only=args.model_only,
+            os_override=args.os_override,
+            gpu_specs=args.gpu_specs,
+            ram_mib=args.ram_mib,
+            ram_avail_mib=args.ram_avail_mib,
+            cpu_cores=args.cpu_cores,
+            cpu_threads=args.cpu_threads,
+            cpu_isa=args.cpu_isa,
+            mtp_path=args.mtp,
+            dflash2_path=args.dflash2,
+            mmproj_path=args.mmproj,
+        )
+    except OracleUsageError as exc:
+        sys.stderr.write("error: %s\n" % exc)
+        return 2
+    except OracleUnknownError as exc:
+        return _emit_unknown(str(exc))
+    except Exception as exc:
+        sys.stderr.write("error: %s\n" % exc)
+        return 2
+    sys.stdout.write(json.dumps(payload, indent=2) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
