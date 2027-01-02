@@ -53,6 +53,61 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 270102.007 amendment (r739, contributor PR #720, register @zhq445078388): RDNA4 wave32 exact `Q6_K` (VDR2) and `Q8_0` (VDR4) CPU vec-dot kernels for `MOE_CPU_MISS_POOL` (`0001`)
+
+**What it carries.**  Block `0001` only, 5 files (0 hub headers, 0 new environment variables, no CLI
+option, no `#define`, no block added/renumbered/retired, `0300` unchanged):
+* `ggml/src/ggml-cuda/moe-cpu-pool-q6k-q80-rdna4.h` *(new)*: pure C++17 scalar and AVX2+FMA exact
+  kernels for the RDNA4 (`gfx1200`/`gfx1201`) wave32 MoE vec-dot arithmetic:
+  * **`Q6_K` VDR2 (`n_groups = 2`, 16 sublanes per 256-element superblock)**: per sublane 4 explicit
+    `i = 0..3` FMAs of the exact int32 `dot4 * sc` scaled by `d8[i&1]`, outer
+    `fmaf(d, sumf, acc_g[kbx & 1][s])`, and the `16 -> 8 -> 4 -> 2 -> 1` butterfly (`Z_2` row-phase
+    invariant).  The AVX2 path uses unsigned `maddubs_epi16` minus `32*y` (no int16 saturation).
+  * **`Q8_0` VDR4 (`n_groups = 16`, 2 sublanes per 32-element block)**: sign-extended
+    `cvtepi8_epi16 + madd_epi16` int32 dot (zero `-128 * -128` sign-wrap overflow), strict
+    left-associative `d = dw * da`, outer FMA into `acc_g[kbx & 15][s]`, the butterfly (`Z_16`
+    row-phase invariant) and a bounds-checked `+64` AVX2 prefetch.
+* `ggml/src/ggml-cuda/moe-cpu-pool-plan.h`: `moe_cpu_q6k_order` / `moe_cpu_q80_order`; `Q6_K`/`Q8_0`
+  route selection to `MOE_CPU_COOP_ROUTE_RDNA4_V1` under the existing concrete-arch/wave32/reduction
+  guard (non-RDNA4, `gfx12-generic`, wave64 and upstream-reduction-order builds stay on the generic
+  route with `*_ORDER_DEFAULT` and the legacy 8192-float `out_buf`); the order fields in
+  `moe_cpu_task_route`, `moe_cpu_bench_cache_key`, `moe_cpu_pool_glu_requires_gpu_act` (Q6_K/Q8_0
+  fused GLU deferred to the GPU, no CPU `std::exp` fallback) and the micro-bench helpers.
+* `ggml/src/ggml-cuda/moe-cpu-pool-kernels.h`: dispatch to the RDNA4 AVX2+FMA/scalar kernels and order
+  threading through the GEMV helpers and host-GLU validation.
+* `ggml/src/ggml-cuda/moe-cpu-pool.cu`: both orders through `moe_cpu_op_desc`, `execute_doorbell_request`
+  (and the r738 v8 host-rescue task sites -- see below), the CPU bench cache key and
+  `moe_cpu_pool_publish` (descriptor compare/new-op fields and `require_gpu_glu`).
+* `tests/test-moe-cpu-pool.cpp`: route-isolation updates (`Q6_K`/`Q8_0` -> `RDNA4_V1`,
+  `glu_requires_gpu_act`), 0-ULP checks against an independent 32-lane wave32 reference incl. row
+  phases, `-128 * -128`, the `+0.0f` sign case and catastrophic cancellation, and the deterministic
+  `--falsify-q6k-order` / `--falsify-q80-order` negative controls (9 `--falsify*` modes total, RC=1).
+
+**Scope and polish.**  Still **opt-in, default `MOE_CPU_MISS_POOL=0`** (inert; default/off silent and
+hash-equal).  Rebased from r732 onto r738: the one context conflict (`moe_cpu_op_desc`'s field placement
+next to the r738 v8 fields) was resolved, and the two r738 v8 host-rescue task sites
+(`moe_cpu_pool_v8_check_or_rescue`, `moe_cpu_pool_v8_rescue_dirty_l3`) now propagate `q6k_order` /
+`q80_order`, so a rescue recomputes the same arithmetic order as the normal path.  No new env var,
+option, `#define`, hub header, TODO or numeric row; numeric row `r642-moe-cpu-miss-pool` stays
+`opt-in` (note updated).
+
+**Measured parity (gfx1201, pool active confirmed by the `-lv 4` census).**  `llama-perplexity -c 128
+--chunks 2 -ub 8 -b 8 -ncmoe 40`, cache 1024 MiB, pinned heat prior / hipBLASLt, base = pool OFF vs
+candidate = `MOE_CPU_MISS_POOL=1 MOE_CPU_MISS_POOL_PCIE_FRAC=0.2`:
+* `Qwen3.6-35B-A3B UD-Q6_K-requant` (123 Q6_K): r738 **0.001158 +- 0.000199 / 96.825 %** ->
+  r739 **0.000001 +- 0.000001 / 100.000 %** (batches=2601 jobs=9664, 0 timeouts/overflows);
+* `Qwen3.6-35B-A3B Q8_0` (123 Q8_0): r738 **0.005188 +- 0.004008 / 98.413 %** ->
+  r739 **-0.000001 +- 0.000001 / 100.000 %** (batches=2604 jobs=10214, 0/0);
+* `Qwen3.6-35B-A3B UD-Q4_K_M` (Q4_K + Q5_K + 3 Q6_K down): **0.000161 / 99.206 %** (r728 record) ->
+  **0.000000 +- 0.000001 / 100.000 %** (batches=1368 jobs=4896);
+* `Qwen4-35B-A3B Q4_K_M` (regression): **0.000002 +- 0.000001 / 100.000 %** (the r728 floor).
+* Q6_K `-lme 2` v8 rescue: normal `l3_inplace_jobs=28 l3_promote_ok=3`, timeout injection
+  `l3_host_rescues=2 l3_fault_latched=1`, same OFF greedy text (`580 chars sha=f15b4aadf56d`).
+`gfx1100`/`gfx1151` remain generic/non-exact (gate 87 on gfx1100 default/off `0cc705e2ff62`, opt-in
+`e378db26a5fb`).
+
+**Placement and validation (tree `c14ff39ac3cc210610e1e2b40163640dd01bd9cc`, derived tip `86c1d4abd`, release `v20-2836c22f3-r739`, base `2836c22f3`).**  PR #720 merged into `main` (`8c537ea9`), submission archived at `archive/work/pr-720-moe-cpu-pool-rdna4-q6k-q80-r739/`; folded by `scripts/fold-into-blocks.py --fix-whitespace` onto r738 (`base` `2836c22f3`, old tip `7381cefbc`): `0001` 5 files (new header explicit `0001` owner; 4 modified files last-touch `0001`).  `validate-set.sh` PASS (strict 21/21 fresh-tarball apply, tree match, whitespace OK, closure 22/32, syntax 73/76, rung 0 unexplained / 0 moved / 0 new, hub churn 0, credit 69 handles / 296 rows / 0 debt, numeric 119 rows, host-alloc clean); whole-set `all` builds rc 0 on gfx1201/gfx1100/gfx1151; `check-shlib-symbols.sh` 16/16 all three; `check-gen-docs.sh` OK; `check-offline-tests.sh` PASS (4 env-exempt); unit/falsify: `test-moe-cpu-pool` PASS + 9/9 RC=1, oracle 301/0 + 11 falsify, v8 141/141 + 13 falsify, ids-init 64/0 + 3 legacy on all three; canonical `gate-prefill-logits.sh` **0.000000 / 100.000 %**; gate 87 PASS on gfx1201 (default/off/opt-in `e378db26a5fb`, v8 L3/fault arms, journal clean) and gfx1100 (`0cc705e2ff62`/`e378db26a5fb`), gfx1151 APU dormant; `gate-host-pool.sh` 64/64 (`83d058e8af9c`), `gate-moe-promise.sh` PASS (`c16ca3874bc2`), `gate-host-expert-text.sh` 3/3 (`6081bf0ddec4`), `gate-moe-residency-repro.sh --quick` PASS (`5b864cccc2a1`, evictions 9348, acceptance 0.67568), `gate-fusion-alias-copy.sh`, `gate-state-pipe.sh`, `gate-spec-purity.sh --no-probe --no-four-axis` (`0fc94bf844e5`/`9fde951db8b9`), `gate-moe-cache-cli.sh --no-prefix`, `gate-optional-build.sh` SKIP PASS; MTP four-axis `none == draft-mtp` all axes (R `9274 87870767ff66`, P `6226 83c8ddd5aac7`, C `12654 8a6a5dbf15cb`, K `2173 b99f18798b64`); `llama-batched-bench -npp 16 -ntg 32 -npl 1,4,8` rc 0 (TG 32.15 / 137.12 / 232.06 t/s); coherence 4B `111 chars sha=7e6229b260f6` (1/3-GPU), gfx1100 9B `116 chars sha=0fcee4c7c9cb`, gfx1151 4B `111 chars sha=7e6229b260f6`; GPU journals clean all three.  Not run: Windows/MSVC/dual-R9700 silicon (the contributor's), NVIDIA/CUDA compile, gfx1200 silicon.
+
 ### 270102.005 amendment (r738, contributor PR #718, register @zhq445078388): opt-in CPU-miss pool v8 L3 in-place CPU execution, watchdog, fail-closed host sync-rescue and async L3->L2 promotion (`0001` + `0012` + `0016` + `0018`)
 
 **What it carries.**  Block `0001` (`ggml/src/ggml-cuda/moe-cpu-pool-{plan.h,h,cu}`): Scheme C 15-bit
@@ -6246,6 +6301,8 @@ The 261209.009 amendment above has the mechanism and the Windows evidence.
 ### `0001` — F1 · the CUDA backend scaffolding
 
 **r728 amendment (contributor PR #712, register @zhq445078388).**  New `moe-cpu-pool-q4k-rdna4.h` / `moe-cpu-pool-iq-rdna4.h` exact RDNA4 (`gfx1200`/`gfx1201`) `Q4_K`/`IQ3_S`/`IQ2_S` CPU vec-dots; `moe-cpu-pool-plan.h` route allowlist/`gcnArchName` guard, legacy 8192-float cap isolation, multi-wave GPU-GLU geometry and fail-closed validators; `moe-cpu-pool-kernels.h` order/raw-dot threading; `moe-cpu-pool.cu` 65152 B doorbell page, `out_buf` 9984, multi-wave `wait_acc_kernel` GPU activation, route-scoped capacity validation; `moe-cpu-pool.h` route accessor + `glu_op`/`glu_limit`; `tests/test-moe-cpu-pool.cpp` adds the 0-ULP/multi-wave/route-isolation arms and five `--falsify*` modes.  Feature remains opt-in default OFF; parity covers `Q4_K`/`IQ3_S`/`IQ2_S` on RDNA4 only.  Details/evidence: 270101.015 amendment above, gate 87.
+
+**r739 amendment (contributor PR #720, register @zhq445078388).**  New `moe-cpu-pool-q6k-q80-rdna4.h` adds exact RDNA4 (`gfx1200`/`gfx1201`) wave32 `Q6_K` (VDR2, `n_groups=2`) and `Q8_0` (VDR4, `n_groups=16`) scalar + AVX2+FMA CPU vec-dots, with `moe_cpu_q6k_order`/`moe_cpu_q80_order` route selection and order plumbing in `moe-cpu-pool-{plan.h,kernels.h,cu}` (fused GLU deferred to the GPU) and 0-ULP tests with `--falsify-q6k-order`/`--falsify-q80-order`; the r738 v8 rescue task sites also propagate both orders.  Feature remains opt-in default OFF; live RDNA4 parity extends to all five supported types (`Q6_K` 0.000001/100 %, `Q8_0` -0.000001/100 %), while `gfx1100`/`gfx1151` keep the generic route.  Details/evidence: 270102.007 amendment above, gate 87.
 
 **r573 amendment (contributor PR #566, @zhq445078388).** `stage_upload` / `stage_gather` carry `tail_zero` and zero the trailing row-padding bytes on the copy stream before recording the done event on every fill path; `H2D_STAGE_TAIL_RESERVE = 2048` raises `h2d_stage_bound`.
 *+14627 / −2588 · 90 files · absorbed r382 10 (30 %), 14 (26 %), 12 (7 %)*
