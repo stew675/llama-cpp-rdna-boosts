@@ -84,21 +84,23 @@ PROMPT_TEXT="$(cat "$PROMPT")"
 echo "==> CPU-miss MoE expert pool gate (gate 87)"
 echo "    cli=$LLAMA_CLI model=$MODEL gpu=$GPU ctx=$CTX n=$NGEN cache=${CACHE_MIB}MiB logs=$TMP"
 
-run_arm() { # tag lv env...
+run_arm() { # tag lv env...   (EXTRA_FLAGS="-lme 2" adds arm-specific CLI args)
     local tag="$1" lv="$2"; shift 2
     local -a envs=("$@")
     local -a flags=()
+    local -a extra=()
     [ -n "$lv" ] && flags=(-lv 4)
+    if [ -n "${EXTRA_FLAGS:-}" ]; then read -r -a extra <<< "$EXTRA_FLAGS"; fi
     if [ "${#envs[@]}" -gt 0 ]; then
         env -u MOE_CPU_MISS_POOL HIP_VISIBLE_DEVICES="$GPU" MOE_EXPERT_HEATMAP=load ROCBLAS_USE_HIPBLASLT=0 \
             MOE_EXPERT_CACHE_MIB="$CACHE_MIB" OMP_WAIT_POLICY=PASSIVE KMP_BLOCKTIME=0 "${envs[@]}" \
-            timeout 600 "$LLAMA_CLI" -m "$MODEL" -ngl 99 -sm layer -ncmoe 40 -c "$CTX" -b 512 -ub 512 \
+            timeout 600 "$LLAMA_CLI" -m "$MODEL" -ngl 99 -sm layer -ncmoe 40 "${extra[@]}" -c "$CTX" -b 512 -ub 512 \
             -fa on -t 8 -p "$PROMPT_TEXT" -n "$NGEN" --seed 42 --temp 0 --single-turn --no-display-prompt "${flags[@]}" \
             > "$TMP/$tag.out" 2> "$TMP/$tag.log"
     else
         env -u MOE_CPU_MISS_POOL HIP_VISIBLE_DEVICES="$GPU" MOE_EXPERT_HEATMAP=load ROCBLAS_USE_HIPBLASLT=0 \
             MOE_EXPERT_CACHE_MIB="$CACHE_MIB" OMP_WAIT_POLICY=PASSIVE KMP_BLOCKTIME=0 \
-            timeout 600 "$LLAMA_CLI" -m "$MODEL" -ngl 99 -sm layer -ncmoe 40 -c "$CTX" -b 512 -ub 512 \
+            timeout 600 "$LLAMA_CLI" -m "$MODEL" -ngl 99 -sm layer -ncmoe 40 "${extra[@]}" -c "$CTX" -b 512 -ub 512 \
             -fa on -t 8 -p "$PROMPT_TEXT" -n "$NGEN" --seed 42 --temp 0 --single-turn --no-display-prompt "${flags[@]}" \
             > "$TMP/$tag.out" 2> "$TMP/$tag.log"
     fi
@@ -121,6 +123,27 @@ need 'moe_cpu_pool: batches=[1-9][0-9]* jobs=[1-9][0-9]* .*gpu_timeouts=0 gpu_ov
      "opt-in arm ran batches/jobs > 0 with zero timeouts/overflows"
 forbid 'failed_flag=1|invalid doorbell request|fail-closed fault' on_c "opt-in arm has no doorbell fault"
 need 'moe_cpu_pool: batches=' on_c "opt-in arm prints the exit census"
+
+# --- v8 L3 in-place + async promotion arms (r737, contributor PR #718): -lme 2 forces a partial
+# pinned L2 complement so delegated misses are L3 pageable-master reads; they must run L3 jobs,
+# promote L3->L2, stay fault-free, and be suppressed by MOE_CPU_V8_L3_INPLACE=0.
+EXTRA_FLAGS="-lme 2" run_arm l3_c "-lv 4" MOE_CPU_MISS_POOL=auto MOE_CPU_MISS_POOL_PCIE_FRAC=0.2
+[ $? -eq 0 ] || fail "v8 L3 in-place census arm exit"
+need 'moe_cpu_pool: v8 l3_inplace_jobs=[1-9][0-9]*' l3_c "v8 L3 in-place arm runs L3 jobs"
+need 'l3_promote_ok=[1-9][0-9]*' l3_c "v8 L3 in-place arm promotes L3->L2"
+need 'l3_fault_latched=0' l3_c "v8 L3 in-place arm has no latched fault"
+forbid 'failed_flag=1|invalid doorbell request|fail-closed fault' l3_c "v8 L3 in-place arm has no doorbell fault"
+
+EXTRA_FLAGS="-lme 2" run_arm l3_off_c "-lv 4" MOE_CPU_MISS_POOL=auto MOE_CPU_MISS_POOL_PCIE_FRAC=0.2 MOE_CPU_V8_L3_INPLACE=0
+[ $? -eq 0 ] || fail "v8 L3 kill-switch census arm exit"
+need 'moe_cpu_pool: batches=' l3_off_c "v8 L3 kill-switch arm still runs the L2 pool"
+forbid 'v8 l3_inplace_jobs=' l3_off_c "MOE_CPU_V8_L3_INPLACE=0 suppresses the L3 path"
+
+EXTRA_FLAGS="-lme 2" run_arm l3_inj_t_c "-lv 4" MOE_CPU_MISS_POOL=auto MOE_CPU_MISS_POOL_PCIE_FRAC=0.2 MOE_CPU_MISS_POOL_INJECT_FAULT=timeout
+[ $? -eq 0 ] || fail "v8 L3 timeout-injection census arm exit"
+need 'v8 L3 fault latched \(sync_rescue_fb_flag\)' l3_inj_t_c "v8 L3 timeout latches the fault"
+need 'v8 sync-rescue recovered|l3_host_rescues=[1-9][0-9]*' l3_inj_t_c "v8 L3 timeout executes host rescue"
+need 'l3_fault_latched=1' l3_inj_t_c "v8 L3 timeout census records the latch"
 
 # --- auto pregate dormant, legacy auto oracle (pregate disabled) and pregate admission ---------
 run_arm auto_c "-lv 4" MOE_CPU_MISS_POOL=auto
@@ -172,8 +195,13 @@ run_arm inj_i "" MOE_CPU_MISS_POOL=auto MOE_CPU_MISS_POOL_PCIE_FRAC=0.2 MOE_CPU_
 [ $? -eq 0 ] || fail "fault-injection invalid text arm exit"
 run_arm inj_o "" MOE_CPU_MISS_POOL=auto MOE_CPU_MISS_POOL_PCIE_FRAC=0.2 MOE_CPU_MISS_POOL_INJECT_FAULT=overflow
 [ $? -eq 0 ] || fail "fault-injection overflow text arm exit"
+EXTRA_FLAGS="-lme 2" run_arm l3 "" MOE_CPU_MISS_POOL=auto MOE_CPU_MISS_POOL_PCIE_FRAC=0.2
+[ $? -eq 0 ] || fail "v8 L3 in-place text arm exit"
+EXTRA_FLAGS="-lme 2" run_arm l3_inj_t "" MOE_CPU_MISS_POOL=auto MOE_CPU_MISS_POOL_PCIE_FRAC=0.2 MOE_CPU_MISS_POOL_INJECT_FAULT=timeout
+[ $? -eq 0 ] || fail "v8 L3 timeout-injection text arm exit"
 H_DEF=$(hash_of def); H_OFF=$(hash_of off); H_ON=$(hash_of on)
 H_IT=$(hash_of inj_t); H_II=$(hash_of inj_i); H_IO=$(hash_of inj_o)
+H_L3=$(hash_of l3); H_L3IT=$(hash_of l3_inj_t)
 echo "    hashes: default=$H_DEF off=$H_OFF opt-in=$H_ON"
 if [ -n "$H_DEF" ] && [ "$H_DEF" = "$H_OFF" ]; then
     pass "default == explicit-off greedy hash ($H_DEF)"
@@ -196,13 +224,25 @@ for pair in "timeout:$H_IT" "invalid:$H_II" "overflow:$H_IO"; do
         fail "fault-injection $name greedy text differs from off (H_OFF=$H_OFF got=$h)"
     fi
 done
+if [ -n "$H_L3" ]; then
+    pass "v8 L3 in-place arm produced non-empty text ($H_L3)"
+else
+    fail "v8 L3 in-place arm produced no extractable text"
+fi
+if [ -n "$H_L3IT" ]; then
+    pass "v8 L3 timeout-injection text arm produced non-empty text ($H_L3IT)"
+else
+    fail "v8 L3 timeout-injection text arm produced no extractable text"
+fi
 
 if [ "$FAULTS" = 1 ] && [ -x "$REPO_DIR/scripts/check-gpu-faults.sh" ]; then
     if "$REPO_DIR/scripts/check-gpu-faults.sh" --since "$SINCE" \
             --log "$TMP/def_c.log" --log "$TMP/off_c.log" --log "$TMP/on_c.log" \
             --log "$TMP/auto_c.log" --log "$TMP/auto_legacy_c.log" --log "$TMP/auto_admit_c.log" --log "$TMP/inj_t_c.log" --log "$TMP/inj_i_c.log" --log "$TMP/inj_o_c.log" \
+            --log "$TMP/l3_c.log" --log "$TMP/l3_off_c.log" --log "$TMP/l3_inj_t_c.log" \
             --log "$TMP/def.log" --log "$TMP/off.log" --log "$TMP/on.log" \
-            --log "$TMP/inj_t.log" --log "$TMP/inj_i.log" --log "$TMP/inj_o.log" >/dev/null 2>&1; then
+            --log "$TMP/inj_t.log" --log "$TMP/inj_i.log" --log "$TMP/inj_o.log" \
+            --log "$TMP/l3.log" --log "$TMP/l3_inj_t.log" >/dev/null 2>&1; then
         pass "GPU journal clean"
     else
         fail "GPU faults (run scripts/check-gpu-faults.sh for detail)"

@@ -3193,10 +3193,21 @@ the OS idle-core budget admit it; `MOE_CPU_PREGATE_DISABLE=1` is its kill-switch
 pre-r731 auto oracle / startup micro-bench).  The pre-gate thresholds are tuning values catalogued in
 [`ENVIRONMENT.md`](ENVIRONMENT.md) §69.  Two diagnostics live here:
 
+**r738 (contributor PR #718):** the opt-in pool's **v8 L3 in-place** and **async L3->L2 promotion** are
+default-on sub-features of an enabled pool, each with a kill switch below; the matching tuning values
+(`MOE_V8_PROMOTE_MAX_GBPS`, `MOE_V8_PROMOTE_MAX_EXPERTS_PER_TOK`,
+`MOE_CPU_PREGATE_V8_L3_MIN_MIB_PER_TOK`, `MOE_CPU_PREGATE_V8_L3_EXCESS_MIB`) are in
+[`ENVIRONMENT.md`](ENVIRONMENT.md) §69.  The `-lv 4` exit census adds `moe_cpu_pool: v8 l3_inplace_jobs=...
+l3_promote_ok=... l3_promote_skip_1hit=... l3_promote_skip_bw=... l3_host_rescues=...
+l3_fault_latched=...`; a host-request decode error sets `status=7` and the fault latch freezes L3 for the
+rest of the run (`failing closed to v7.1b L2-only`).
+
 | variable | default | class | what it does |
 |---|---|---|---|
 | `MOE_CPU_MISS_POOL_INJECT_FAULT` | unset (`none`) | diagnostic | Test-only fault injection for the true GPU fallback arms: `timeout` skips the first host `done_seq` publish and shortens the wait spin cap (`status=6`), `invalid` forces the first host request invalid (`status=1`), `overflow` forces a publish-time overflow (`status=4`).  Each makes the delegated rows recompute on the GPU (0-ULP vs off) and counts `gpu_fallbacks=N`; `0`/`none`/`off`/`false`/`no`/unrecognized is inert.  Requires `MOE_CPU_MISS_POOL` enabled; gate 87 exercises all three. |
 | `MOE_CPU_PREGATE_DISABLE` | unset / `0` = pre-gate ON in `auto` | **kill-switch** | `1` disables the r731 dormant pre-gate in `MOE_CPU_MISS_POOL=auto` mode and restores the pre-r731 immediate startup oracle: startup `cpu_bench`, worker threads and the ABBA wall-step oracle at arm time.  Inert when `MOE_CPU_MISS_POOL` is unset/`0` or an explicit `MOE_CPU_MISS_POOL_PCIE_FRAC` is set; gate 87 `auto_legacy_c` exercises it. |
+| `MOE_CPU_V8_L3_INPLACE` | unset / `1` = on (when pool enabled) | **kill-switch** | `0` disables the r738 v8 L3 in-place CPU path (15-bit `0x7FFF` sentinel) and restores the pre-r738 v7.1b L2-only pool (`MOE_CPU_V8_L3_INPLACE=0`; gate 87 `l3_off_c` exercises it).  Inert when `MOE_CPU_MISS_POOL` is unset/`0`. |
+| `MOE_CPU_V8_PROMOTE` | unset / `1` = on (when pool enabled) | **kill-switch** | `0` disables the post-DONE async L3->L2 promotion while keeping the v8 L3 in-place reads (also disabled automatically if v8 L3 fails closed via the device fault latch).  Inert when `MOE_CPU_MISS_POOL` is unset/`0`. |
 
 The r648 hardening also adds `-lv 4` census counters (`graph_invalidations=...`,
 `l2_fence_fallbacks=...`, `gpu_fallbacks=...`) and logs `moe_cpu_pool: dev N oracle ...` / `graph

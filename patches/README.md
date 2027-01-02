@@ -53,6 +53,42 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 270102.005 amendment (r738, contributor PR #718, register @zhq445078388): opt-in CPU-miss pool v8 L3 in-place CPU execution, watchdog, fail-closed host sync-rescue and async L3->L2 promotion (`0001` + `0012` + `0016` + `0018`)
+
+**What it carries.**  Block `0001` (`ggml/src/ggml-cuda/moe-cpu-pool-{plan.h,h,cu}`): Scheme C 15-bit
+`0x7FFF` L3 sentinel and decode helpers (`moe_cpu_id_encode_l3` / `moe_cpu_id_is_l3_sentinel` /
+`moe_cpu_id_l2_pool_slot`, `moe_cpu_id_pool_slots_l3_safe`), unified `fallback_needed` values
+(`MOE_FB_NONE`/`GPU_COLD`/`HOST_RESCUE`) and `cpu_err_code` in the mapped doorbell page (zero page-size
+growth, 65152 B), real `wall_clock64()` `4/8/150 ms` two-stage heartbeat watchdog with first-heartbeat soft,
+post-progress stall, page-fault lease and hard cap (queried via `hipDeviceAttributeWallClockRate` with a
+calibrated spin fallback, pure-L2 spin cap unchanged), `moe_cpu_pool_v8_check_or_rescue` (same-safety-point
+4 B D2H into a lazy `ggml_host_alloc_new` pinned mirror or direct mapped-doorbell read, 0-ULP post kernel,
+dirty-L3 rescue via `cpu_ids_dev`, device fault latch reset on teardown), v8 L3 pre-gate defaults (`8.0`
+MiB/tok, `512.0` MiB excess) and the pure helpers (`moe_cpu_v8_table_l3_eligible`,
+`moe_cpu_v8_validate_l3_expert_addr`, watchdog state machine, 2-bit 2-hit sketch, promotion token bucket,
+fault action selector, dirty-L3 rescue gate).  Block `0012` (`ggml/src/ggml-cuda/mmvq-moe.cu`): GPU fallback
+kernel is launched only with non-null `cold_base`/`cold_gate_base`; the GPU fallback kernels return unless
+`MOE_FB_GPU_COLD`; active L3 ops call the check/rescue and fall through to `moe_cpu_pool_v8_rescue_dirty_l3`
+when needed.  Block `0016` (`ggml/src/ggml-cuda/moe-expert-cache.cu`): graph/DIO/`n_slices>0` fail-closed
+L3 eligibility; `cpu_ids_has_l3` tracking; post-DONE `slot_state == 5` full-`[0, host_bytes)` async
+L3->L2 promotion behind a 2-bit 2-hit sketch and `8.0 GB/s` / 4-experts-per-token budget; try-lock
+`g_mutex` with leaf `g_promote_mu` deferred commit queue and full-pool cold-victim drain.  Block `0018`
+(`tests/CMakeLists.txt`): registers `test-moe-cpu-pool-v8.cpp` (141 checks, 13 `--falsify-v8-*` RC=1),
+required offline ctest (thirteen delivery tests).
+
+**Scope and polish.**  Still **opt-in, default `MOE_CPU_MISS_POOL=0`** (inert; default-off and explicit-off
+arms silent and hash-equal); 0300 unchanged; no block added/renumbered/retired; no hub header/TODO/CLI
+option/`#define`.  The submission's dead `MOE_CPU_V8_SYNC_RESCUE` no-op knob was dropped (it selected the
+same branch for 0 and 1).  New vars: tuning `MOE_V8_PROMOTE_MAX_GBPS`, `MOE_V8_PROMOTE_MAX_EXPERTS_PER_TOK`,
+`MOE_CPU_PREGATE_V8_L3_MIN_MIB_PER_TOK`, `MOE_CPU_PREGATE_V8_L3_EXCESS_MIB` (`ENVIRONMENT.md` §69) and
+default-on kill switches `MOE_CPU_V8_L3_INPLACE`, `MOE_CPU_V8_PROMOTE` (`DIAGNOSTIC.md` §69); census
+`moe_cpu_pool: v8 l3_inplace_jobs=... l3_promote_ok=... l3_promote_skip_1hit=... l3_promote_skip_bw=...
+l3_host_rescues=... l3_fault_latched=...`; `status=7` on a host-request decode error.  Numeric row
+`r642-moe-cpu-miss-pool` note updated (class stays `opt-in`, no new row).  Gate 87 adds v8 L3/promotion,
+`MOE_CPU_V8_L3_INPLACE=0` and timeout-rescue arms on the `-lme 2` partial-L2 shape.
+
+**Placement and validation (tree `bfae305fbef3b2651fb596a00a70ac5276ce3541`, derived tip `7381cefbc`, release `v20-2836c22f3-r738`, base `2836c22f3`).**  Rebased onto r737 (submission was cut against r732; old tip `5a8dd6590`/`940717c0`); folded by `scripts/fold-into-blocks.py --fix-whitespace` onto r737, last-touch owners `0001` (pool files + explicit new test), `0012` (`mmvq-moe.cu`), `0016` (`moe-expert-cache.cu`), `0018` (`tests/CMakeLists.txt`).  `validate-set.sh` PASS (strict 21/21 fresh-tarball apply, tree match, whitespace OK, closure 22/32, syntax 73/76, rung 0 unexplained / 0 moved / 6 new, hub churn 0, credit OK, numeric 119 rows); whole-set `all` builds rc 0 on gfx1201/gfx1100/gfx1151; `check-shlib-symbols.sh` 16/16 all three; `check-gen-docs.sh` OK; `check-offline-tests.sh` PASS (4 environment-exempt, thirteen delivery tests); `test-moe-cpu-pool-v8` 141/141 + 13/13 falsify RC=1, `test-moe-cpu-pool-oracle` 301/0, `test-moe-cpu-pool` PASS, `test-moe-cpu-ids-init` 64/0 all three; canonical `gate-prefill-logits.sh` **0.000000 / 100.000 %**; gate 87 PASS on gfx1201 and gfx1100 (gfx1151 APU dormant); `gate-host-pool.sh` 64/64 (`83d058e8af9c`, tsplit `e8e834bc572a`); `gate-moe-promise.sh`, `gate-host-expert-text.sh` 3/3 (`6081bf0ddec4`), `gate-moe-residency-repro.sh --quick` (`5b864cccc2a1`, acceptance 0.67568), `gate-fusion-alias-copy.sh`, `gate-state-pipe.sh`, `gate-spec-purity.sh --no-probe --no-four-axis` (`0fc94bf844e5`/`9fde951db8b9`), `gate-moe-cache-cli.sh --no-prefix`, `gate-optional-build.sh` SKIP PASS; MTP four-axis `none == draft-mtp` all axes (R `9274 87870767ff66`, P `6585 b396207c29ef`, C `11008 3d5a6d29dc55`, K `11615 89f78f64986c`); `llama-batched-bench -npp 16 -ntg 32 -npl 1,4,8` rc 0 (TG 32.55 / 139.44 / 230.16 t/s); coherence local 4B `111 chars sha=7e6229b260f6`, fingon 9B `116 chars sha=0fcee4c7c9cb`, halo 4B `111 chars sha=7e6229b260f6`; GPU journals clean all three.  Local perf spot-check Qwen4 Q4_K_M `-lme 2` cache 1024 `-n 128`: off 31.2 / L2-only 29.2 / v8 36.3 t/s, same hash `c8295112decf`.  Contributor's Windows 11 / dual-R9700 arms remain theirs.  Submission archived at `archive/work/pr-718-moe-cpu-pool-v8-l3-inplace-r738/`.
+
 ### 270102.003 amendment (r737): the MTP drafter records its first ingested prompt-tail row so stale draft KV realigns (`0014`)
 
 **What it carries.**  Block `0014` `common/speculative.cpp` (`common_speculative_impl_draft_mtp::process()`): when a prompt row is appended to the MTP draft batch, record `ingest_first[seq_id] = t.pos[0]` for the first ingested row of each sequence.  `spec_draft_align_cache()` was already called with `ingest_first[seq_id]`, but the vector was never populated (always `-1`, so the helper returned immediately).  Now the alignment drops the stale draft-KV prefix before the first post-tail row (and trims an overlapping/ahead draft tail) exactly as it does for DFlash.

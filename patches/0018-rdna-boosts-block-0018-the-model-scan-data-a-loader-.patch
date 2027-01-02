@@ -1,4 +1,4 @@
-From 56164ab95fc552029aa1b1f7a90f262cee81af36 Mon Sep 17 00:00:00 2001
+From 566c2fb159cb3ca429a6e2e75ac6162a8c04eb53 Mon Sep 17 00:00:00 2001
 From: overdoingism <overdoingism@users.noreply.github.com>
 Date: Mon, 7 Dec 2026 16:42:27 +0800
 Subject: [PATCH 18/20] rdna-boosts: block 0018: the model scan: data a loader
@@ -135,7 +135,7 @@ gate-q4k-strips.sh and self-skipping off RDNA3_0) to the tests build; test-gguf'
  src/llama-model-loader.h             |    1 +
  src/llama-quant.cpp                  |    2 +-
  src/llama.cpp                        |    6 +-
- tests/CMakeLists.txt                 |   11 +
+ tests/CMakeLists.txt                 |   13 +
  tests/test-gguf.cpp                  |   13 +-
  tests/test-model-scan.cpp            |  573 +++++++++
  tests/test-moe-cpu-ids-init.cpp      |  528 ++++++++
@@ -158,7 +158,7 @@ gate-q4k-strips.sh and self-skipping off RDNA3_0) to the tests build; test-gguf'
  tools/server/README.md               |   11 +-
  tools/server/server-context.cpp      |    1 +
  tools/tts/tts.cpp                    |    3 +-
- 37 files changed, 6292 insertions(+), 53 deletions(-)
+ 37 files changed, 6294 insertions(+), 53 deletions(-)
  create mode 100644 tests/test-model-scan.cpp
  create mode 100644 tests/test-moe-cpu-ids-init.cpp
  create mode 100644 tests/test-moe-event-lifetime.cpp
@@ -1663,22 +1663,24 @@ index 6c1527cbf..0169f4df6 100644
          ml.lazy.size_bytes      = (size_t) params.lazy_size_mib * 1024 * 1024;
          ml.lazy.threshold_bytes = (size_t) params.lazy_threshold_mib * 1024 * 1024;
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index a9c6fd974..82b782785 100644
+index a9c6fd974..161bf5c05 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -193,7 +193,11 @@ llama_build_and_test(test-kq-derived-multistream.cpp LABEL "main behavior")
+@@ -193,7 +193,13 @@ llama_build_and_test(test-kq-derived-multistream.cpp LABEL "main behavior")
  # Phase 1 Pageable-RAM AVX2/scalar CPU-miss expert pool planner, exact kernels, and concurrency
  # tests (MOE_CPU_MISS_POOL, opt-in default OFF; PR #645): CPU-only, Release-active, no model/GPU needed.
  llama_build_and_test(test-moe-cpu-pool.cpp LABEL "main behavior")
 +llama_build_and_test(test-moe-cpu-pool-oracle.cpp LABEL "main behavior")
 +target_include_directories(test-moe-cpu-pool-oracle PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
++llama_build_and_test(test-moe-cpu-pool-v8.cpp LABEL "main behavior")
++target_include_directories(test-moe-cpu-pool-v8 PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
  llama_build_and_test(test-moe-cache-plan.cpp LABEL "main behavior")
 +llama_build_and_test(test-moe-event-lifetime.cpp LABEL "main behavior")
 +llama_build_and_test(test-moe-cpu-ids-init.cpp LABEL "main behavior")
  # draft-aware -sm layer fit balance helper (PR #627): CPU-only, no model/GPU needed.
  llama_build_and_test(test-fit-draft-balance.cpp LABEL "main behavior")
  # scheduler prefill MoE up+gate split-merge decision table (PR #622, default ON with
-@@ -202,6 +206,8 @@ llama_build_and_test(test-sched-moe-merge-plan.cpp LABEL "main behavior")
+@@ -202,6 +208,8 @@ llama_build_and_test(test-sched-moe-merge-plan.cpp LABEL "main behavior")
  # MTP draft device h ping-pong / exact greedy argmax helpers + graph-cache LRU policy
  # (PR #623): CPU-only, no model/GPU needed.
  llama_build_and_test(test-mtp-helpers.cpp LABEL "main behavior")
@@ -1687,7 +1689,7 @@ index a9c6fd974..82b782785 100644
  # RDNA4 exact INT8-WMMA Q5_0 / Q8_0 routed-expert unpacking and dot/SwiGLU oracle: CPU-only, no model/GPU needed.
  llama_build_and_test(test-moe-kq-i8-q50-q80.cpp LABEL "main behavior")
  # RDNA4 GGML_CUDA_ROUTER_TOPK_SHEXP_DOWN admission & block partitioning plan:
-@@ -376,9 +382,11 @@ llama_test_cmd(python3
+@@ -376,9 +384,11 @@ llama_test_cmd(python3
  llama_build_and_test(test-json-schema.cpp  LABEL behavior)
  llama_build_and_test(test-chat-auto-parser.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
  llama_build_and_test(test-chat-template.cpp  LABEL behavior)
@@ -1699,7 +1701,7 @@ index a9c6fd974..82b782785 100644
  llama_build_and_test(
      test-peg-parser.cpp
      peg-parser/simple-tokenize.cpp
-@@ -450,6 +458,8 @@ llama_build(test-backend-ops/main.cpp
+@@ -450,6 +460,8 @@ llama_build(test-backend-ops/main.cpp
  llama_test(test-backend-ops NAME test-backend-ops-groups ARGS --check-groups)
  unset(LLAMA_TEST_NAME)
  llama_build(test-backend-allreduce.cpp LINK ggml)
@@ -1708,7 +1710,7 @@ index a9c6fd974..82b782785 100644
  
  # MoE cache internal ops and compute buffer borrowing
  llama_build_and_test(test-moe-cache-ops.cpp)
-@@ -525,6 +535,7 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
+@@ -525,6 +537,7 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
      llama_build_and_test(test-backend-tensor.cpp LINK ggml)
      llama_build_and_test(test-backend-meta-plan.cpp LINK ggml)
      llama_build_and_test(test-sched-nosplit.cpp LINK ggml)
