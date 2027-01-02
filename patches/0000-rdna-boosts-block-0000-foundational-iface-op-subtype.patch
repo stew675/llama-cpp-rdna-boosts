@@ -1,4 +1,4 @@
-From ab6764da8015e4f2039713d339f29108099bf461 Mon Sep 17 00:00:00 2001
+From 511199b051ef3eefc0a1ec18df637a3d9221ea55 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:43 -0600
 Subject: [PATCH 00/20] rdna-boosts: block 0000: foundational iface: op/subtype
@@ -254,7 +254,7 @@ r680 (contributor PR #679, register @briansp2020): the sparse tile FA kernel tak
  tests/test-backend-ops/recurrent.cpp          |  148 +-
  tests/test-backend-sched.cpp                  |    7 +-
  tests/test-backend-tensor.cpp                 |    4 +
- tests/test-fa-causal.cpp                      |  358 ++
+ tests/test-fa-causal.cpp                      |  490 ++
  tests/test-fusion-gate-beta-multiseq.cpp      |    2 +
  tests/test-kv-cache.cpp                       |    1 +
  tests/test-lazy-reader.cpp                    |    2 +
@@ -272,7 +272,7 @@ r680 (contributor PR #679, register @briansp2020): the sparse tile FA kernel tak
  tools/server/server-slot-sched.cpp            |  249 +-
  tools/server/server-slot-sched.h              |    8 +
  .../tests/unit/test_kv_keep_only_active.py    |   21 +
- 184 files changed, 27007 insertions(+), 8785 deletions(-)
+ 184 files changed, 27139 insertions(+), 8785 deletions(-)
  create mode 100644 ggml/include/ggml-ext.h
  create mode 100644 ggml/include/ggml-hc.h
  create mode 100644 ggml/include/ggml-meta.h
@@ -44873,10 +44873,10 @@ index 21fcbc54e..2a94ec777 100644
          /* .context = */ NULL,
 diff --git a/tests/test-fa-causal.cpp b/tests/test-fa-causal.cpp
 new file mode 100644
-index 000000000..138023fb8
+index 000000000..d4e5e07f5
 --- /dev/null
 +++ b/tests/test-fa-causal.cpp
-@@ -0,0 +1,358 @@
+@@ -0,0 +1,490 @@
 +// FLASH_ATTN_EXT causal-mask row-causality regression test.
 +//
 +// The gfx11 (RDNA3/RDNA3_5) f16-accumulator WMMA VKQ multiply leaks the sign of a masked
@@ -44898,6 +44898,7 @@ index 000000000..138023fb8
 +#include <cstdint>
 +#include <cstdio>
 +#include <cstring>
++#include <random>
 +#include <vector>
 +
 +static uint32_t lcg_next(uint32_t & state) {
@@ -44928,7 +44929,8 @@ index 000000000..138023fb8
 +        const std::vector<ggml_fp16_t> & v_data,
 +        const std::vector<ggml_fp16_t> & mask_data,
 +        std::vector<float> & out,
-+        bool & supported) {
++        bool & supported,
++        const int n_kv_max = 0) {
 +    ggml_init_params params = { 128u*1024u*1024u, nullptr, true };
 +    ggml_context * ctx = ggml_init(params);
 +    if (!ctx) {
@@ -44946,6 +44948,9 @@ index 000000000..138023fb8
 +    ggml_tensor * v = ggml_permute(ctx, v0, 0, 2, 1, 3);
 +
 +    ggml_tensor * dst = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f/std::sqrt((float) c.head), 0.0f, 0.0f);
++    if (n_kv_max > 0) {
++        ggml_flash_attn_ext_set_n_kv_max(dst, (int32_t) n_kv_max);
++    }
 +    ggml_cgraph * gf = ggml_new_graph(ctx);
 +    ggml_build_forward_expand(gf, dst);
 +
@@ -45181,6 +45186,127 @@ index 000000000..138023fb8
 +    return fail;
 +}
 +
++
++// Sparse prefill (RDNA3/RDNA3_5/RDNA4 head-256 sparse MMA): a cell that is visible to one query
++// token in an 8-token tile but masked to another must not influence the masked token's row, even
++// when its V sign flips.  This is the mixed key pair case of r588, reached through the sparse union
++// list rather than the dense causal diagonal; it must stay on the f32-accumulating WMMA path.
++static int run_sparse_case(ggml_backend_t backend, bool & supported) {
++    const int head = 256, n_head = 16, n_head_kv = 1;
++    const int n_tokens = 32, kv_cells = 4096, n_kv_max = 512;
++    const fa_case c = { head, n_head, n_head_kv, n_tokens, kv_cells };
++
++    uint32_t seed = 0x51a7e5u ^ (uint32_t) (head*131 + n_tokens*17);
++    std::vector<float> q(c.q_elems());
++    std::vector<ggml_fp16_t> k(c.kv_elems());
++    std::vector<ggml_fp16_t> v(c.kv_elems());
++    for (float & x : q) {
++        x = rand_range(seed, -1.5f, 1.5f);
++    }
++    const size_t per_cell = (size_t) head*n_head_kv;
++    for (int cell = 0; cell < kv_cells; ++cell) {
++        for (size_t e = 0; e < per_cell; ++e) {
++            const float kf = rand_range(seed, -1.2f, 1.2f);
++            float vf = rand_range(seed, -1.2f, 1.2f);
++            vf = ((e + cell) & 1) ? -std::fabs(vf) - 0.05f : std::fabs(vf) + 0.05f;
++            k[(size_t) cell*per_cell + e] = ggml_fp32_to_fp16(kf);
++            v[(size_t) cell*per_cell + e] = ggml_fp32_to_fp16(vf);
++        }
++    }
++
++    // Deterministic sparse mask: each token selects n_kv_max of the kv_cells (same shape the sparse
++    // MMA compaction path consumes), stored as visible=0 / masked=-inf.
++    std::vector<ggml_fp16_t> mask(c.m_elems());
++    std::vector<uint8_t> visible((size_t) n_tokens * kv_cells, 0);
++    std::vector<int32_t> order(kv_cells);
++    for (int i = 0; i < kv_cells; ++i) {
++        order[i] = i;
++    }
++    std::mt19937 gen(0x5A17u ^ (uint32_t) head);
++    for (int j = 0; j < n_tokens; ++j) {
++        std::shuffle(order.begin(), order.end(), gen);
++        for (int i = 0; i < n_kv_max; ++i) {
++            visible[(size_t) j*kv_cells + order[i]] = 1;
++        }
++    }
++    for (int j = 0; j < n_tokens; ++j) {
++        for (int i = 0; i < kv_cells; ++i) {
++            mask[(size_t) j*kv_cells + i] = visible[(size_t) j*kv_cells + i] ? ggml_fp32_to_fp16(0.0f)
++                                                                              : ggml_fp32_to_fp16(-INFINITY);
++        }
++    }
++
++    // Find a cell visible to a later token of a tile but masked to an earlier token of the same
++    // 8-token tile, where that earlier token sees the cell's pair partner (so the key pair is mixed).
++    int leak_cell = -1, masked_row = -1;
++    const int last = n_tokens - 1;
++    for (int r = last - 7; r < last && leak_cell < 0; ++r) {
++        for (int cell = 0; cell < kv_cells; ++cell) {
++            const int other = cell ^ 1;
++            if (visible[(size_t) last*kv_cells + cell] &&
++                !visible[(size_t) r*kv_cells + cell] &&
++                visible[(size_t) r*kv_cells + other]) {
++                leak_cell = cell;
++                masked_row = r;
++                break;
++            }
++        }
++    }
++    if (leak_cell < 0) {
++        fprintf(stderr, "FAIL: sparse case could not construct a mixed key pair\n");
++        return 1;
++    }
++
++    // Flip only the sign of V at leak_cell (positive vs negative magnitude); the value is masked to
++    // masked_row, so that row must be bit-identical across the two runs.
++    std::vector<ggml_fp16_t> v_a = v, v_b = v;
++    for (size_t e = 0; e < per_cell; ++e) {
++        const float mag = std::fabs(ggml_fp16_to_fp32(v[(size_t) leak_cell*per_cell + e])) + 0.01f;
++        v_a[(size_t) leak_cell*per_cell + e] = ggml_fp32_to_fp16(mag);
++        v_b[(size_t) leak_cell*per_cell + e] = ggml_fp32_to_fp16(-mag);
++    }
++
++    std::vector<float> out_a, out_a2, out_b;
++    if (!compute_fa(backend, c, q, k, v_a, mask, out_a, supported, n_kv_max)) {
++        return 1;
++    }
++    if (!supported) {
++        printf("SKIP: sparse FLASH_ATTN_EXT unsupported on this backend (head=%d n_tokens=%d)\n", head, n_tokens);
++        return 0;
++    }
++    if (!compute_fa(backend, c, q, k, v_a, mask, out_a2, supported, n_kv_max) ||
++        !compute_fa(backend, c, q, k, v_b, mask, out_b, supported, n_kv_max)) {
++        return 1;
++    }
++    if (std::memcmp(out_a.data(), out_a2.data(), out_a.size()*sizeof(float)) != 0) {
++        fprintf(stderr, "FAIL: sparse FLASH_ATTN_EXT repeat is not bit-identical\n");
++        return 1;
++    }
++
++    const size_t n_row = (size_t) head*n_head;
++    const size_t off = (size_t) masked_row*n_row;
++    int fail = 0;
++    uint32_t max_diff_bits = 0;
++    for (size_t e = 0; e < n_row; ++e) {
++        uint32_t ba, bb;
++        std::memcpy(&ba, &out_a[off + e], sizeof(ba));
++        std::memcpy(&bb, &out_b[off + e], sizeof(bb));
++        if (ba != bb) {
++            fail = 1;
++            const uint32_t d = ba > bb ? ba - bb : bb - ba;
++            if (d > max_diff_bits) max_diff_bits = d;
++        }
++    }
++    if (fail) {
++        fprintf(stderr, "FAIL: sparse head=%d row=%d changed when only a masked cell's V sign flipped"
++                " (leak_cell=%d, bit delta %u)\n", head, masked_row, leak_cell, max_diff_bits);
++        return 1;
++    }
++    printf("OK: sparse head=%d row=%d bit-identical when masked cell V sign flipped (cell=%d)\n",
++           head, masked_row, leak_cell);
++    return 0;
++}
++
 +int main() {
 +    ggml_backend_load_all();
 +
@@ -45220,6 +45346,12 @@ index 000000000..138023fb8
 +    for (int h : heads) {
 +        bool supported = false;
 +        const int r = run_underflow_case(backend, h, supported);
++        if (supported) any_supported = true;
++        if (r != 0) fail = 1;
++    }
++    {
++        bool supported = false;
++        const int r = run_sparse_case(backend, supported);
 +        if (supported) any_supported = true;
 +        if (r != 0) fail = 1;
 +    }
