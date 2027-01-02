@@ -17412,7 +17412,7 @@ index 5b7f71a88..540825ef9 100644
      ggml_backend_load_best("metal",    silent, dir_path);
      ggml_backend_load_best("rpc",      silent, dir_path);
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
-index 2e7e0ed7f..5e403884b 100644
+index 2e7e0ed7f..b127de7d2 100644
 --- a/ggml/src/ggml-backend.cpp
 +++ b/ggml/src/ggml-backend.cpp
 @@ -10,8 +10,11 @@
@@ -19050,7 +19050,7 @@ index 2e7e0ed7f..5e403884b 100644
          }
  
          if (shared && ggml_backend_sched_get_buffers_size(sched) > size_prev) {
-@@ -2248,149 +3509,2134 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
+@@ -2248,149 +3509,2140 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
      return true;
  }
  
@@ -20859,6 +20859,12 @@ index 2e7e0ed7f..5e403884b 100644
 +        if (base->buffer == NULL || ggml_backend_buffer_get_usage(base->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
 +            continue;
 +        }
++        // a host-resident result (an APU's zero-copy split chain can run a GPU op in place on the CPU
++        // compute buffer) is already CPU-readable: the backend's async device read does not apply to a
++        // host buffer and the regular split-input copy below handles it (synchronize + host copy)
++        if (ggml_backend_buffer_is_host(base->buffer)) {
++            continue;
++        }
 +
 +        // which pass owns this input: the pre-compute pass copies what this split does not write (the copy then
 +        // overlaps its compute), the post-compute pass copies what it DOES write (the copy must follow it).  With
@@ -21291,7 +21297,7 @@ index 2e7e0ed7f..5e403884b 100644
              }
          }
  
-@@ -2400,7 +5646,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -2400,7 +5652,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
          for (int input_id = 0; input_id < split->n_inputs; input_id++) {
              struct ggml_tensor * input = split->inputs[input_id].tensor;
              if (!ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
@@ -21300,7 +21306,7 @@ index 2e7e0ed7f..5e403884b 100644
              }
          }
          // the host data of async copies can be overwritten by later splits or by the user after this function returns
-@@ -2409,16 +5655,23 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -2409,16 +5661,23 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
          }
          // after the copies above, which may read host memory reused by the copies of the next split
          // before the weights, whose copy callback may queue large uploads
@@ -21326,7 +21332,7 @@ index 2e7e0ed7f..5e403884b 100644
              if (ec != GGML_STATUS_SUCCESS) {
                  return ec;
              }
-@@ -2442,6 +5695,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -2442,6 +5701,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
  
                  enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &gv);
                  if (ec != GGML_STATUS_SUCCESS) {
@@ -21336,7 +21342,7 @@ index 2e7e0ed7f..5e403884b 100644
                      return ec;
                  }
  
-@@ -2454,6 +5710,110 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -2454,6 +5716,110 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
  
                  j0 = j1;
              }
@@ -21447,7 +21453,7 @@ index 2e7e0ed7f..5e403884b 100644
          }
  
          // record the event of this split
-@@ -2461,9 +5821,75 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -2461,9 +5827,75 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
              ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
          }
  
@@ -21524,7 +21530,7 @@ index 2e7e0ed7f..5e403884b 100644
      return GGML_STATUS_SUCCESS;
  }
  
-@@ -2477,11 +5903,13 @@ static void ggml_backend_sched_set_graph_size(ggml_backend_sched_t sched, size_t
+@@ -2477,11 +5909,13 @@ static void ggml_backend_sched_set_graph_size(ggml_backend_sched_t sched, size_t
      int                 * backend_ids   = (int *) malloc(hash_set.size * sizeof(int));
      struct ggml_tensor ** copies        = (ggml_tensor **) malloc(hash_set.size * n_copies * sizeof(struct ggml_tensor *));
      bool                * requires_copy = (bool *) malloc(hash_set.size * sizeof(bool));
@@ -21539,7 +21545,7 @@ index 2e7e0ed7f..5e403884b 100644
  
      for (size_t i = 0; i < sched->hash_set.size; i++) {
          if (!ggml_bitset_get(sched->hash_set.used, i)) {
-@@ -2494,11 +5922,13 @@ static void ggml_backend_sched_set_graph_size(ggml_backend_sched_t sched, size_t
+@@ -2494,11 +5928,13 @@ static void ggml_backend_sched_set_graph_size(ggml_backend_sched_t sched, size_t
  
      ggml_hash_set_free(&sched->hash_set);
      free(sched->hv_tensor_backend_ids);
@@ -21553,7 +21559,7 @@ index 2e7e0ed7f..5e403884b 100644
      sched->hv_tensor_copies        = copies;
      sched->hv_tensor_requires_copy = requires_copy;
  
-@@ -2545,21 +5975,20 @@ ggml_backend_sched_t ggml_backend_sched_new(
+@@ -2545,21 +5981,20 @@ ggml_backend_sched_t ggml_backend_sched_new(
  
      struct ggml_backend_sched * sched = (ggml_backend_sched *) calloc(1, sizeof(struct ggml_backend_sched));
  
@@ -21577,7 +21583,7 @@ index 2e7e0ed7f..5e403884b 100644
      sched->graph_size      = 0;
      sched->prev_graph_size = 0;
  
-@@ -2579,6 +6008,22 @@ ggml_backend_sched_t ggml_backend_sched_new(
+@@ -2579,6 +6014,22 @@ ggml_backend_sched_t ggml_backend_sched_new(
          ggml_backend_dev_get_props(ggml_backend_get_device(backends[b]), &props);
          sched->fast_async_host_input[b] = props.caps.fast_async_host_input && backends[b]->iface.set_tensor_async != NULL && !ggml_backend_is_meta(backends[b]);
  
@@ -21600,7 +21606,7 @@ index 2e7e0ed7f..5e403884b 100644
          if (sched->n_copies > 1) {
              for (int c = 0; c < sched->n_copies; c++) {
                  sched->events[b][c] = ggml_backend_event_new(backends[b]->device);
-@@ -2588,6 +6033,124 @@ ggml_backend_sched_t ggml_backend_sched_new(
+@@ -2588,6 +6039,124 @@ ggml_backend_sched_t ggml_backend_sched_new(
  
      sched->galloc = ggml_gallocr_new_n(sched->bufts, n_backends);
      sched->op_offload = op_offload;
@@ -21725,7 +21731,7 @@ index 2e7e0ed7f..5e403884b 100644
  
      ggml_backend_sched_reset(sched);
  
-@@ -2603,16 +6166,25 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
+@@ -2603,16 +6172,25 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
              ggml_backend_event_free(sched->events[b][c]);
          }
          ggml_backend_event_free(sched->prefetch_events[b]);
@@ -21751,7 +21757,7 @@ index 2e7e0ed7f..5e403884b 100644
      free(sched->hv_tensor_copies);
      free(sched->hv_tensor_requires_copy);
      free(sched->node_backend_ids);
-@@ -2622,6 +6194,7 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
+@@ -2622,6 +6200,7 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
      free(sched->context_buffer);
      free(sched->graph.nodes);
      free(sched->graph.leafs);
@@ -21759,7 +21765,7 @@ index 2e7e0ed7f..5e403884b 100644
      free(sched);
  }
  
-@@ -2633,9 +6206,11 @@ void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
+@@ -2633,9 +6212,11 @@ void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
          memset(sched->hv_tensor_backend_ids,  -1, sched->hash_set.size * sizeof(sched->hv_tensor_backend_ids[0]));
          memset(sched->hv_tensor_copies,        0, sched->hash_set.size * sched->n_backends * sched->n_copies * sizeof(struct ggml_tensor *));
          memset(sched->hv_tensor_requires_copy, 0, sched->hash_set.size * sizeof(sched->hv_tensor_requires_copy[0]));
@@ -21771,7 +21777,7 @@ index 2e7e0ed7f..5e403884b 100644
  }
  
  void ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph, size_t * sizes) {
-@@ -2669,6 +6244,17 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
+@@ -2669,6 +6250,17 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
      return true;
  }
  
@@ -21789,7 +21795,7 @@ index 2e7e0ed7f..5e403884b 100644
  ggml_backend_sched_t ggml_backend_sched_new_child(
          ggml_backend_sched_t parent,
          ggml_backend_t * backends,
-@@ -2734,13 +6320,374 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
+@@ -2734,13 +6326,374 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
          }
      }
  
@@ -22164,7 +22170,7 @@ index 2e7e0ed7f..5e403884b 100644
      }
      if (!sched->is_alloc) {
          // if the graph is not already allocated, always use copy 0 after a synchronization
-@@ -2768,6 +6715,16 @@ void ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_ba
+@@ -2768,6 +6721,16 @@ void ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_ba
      sched->callback_realloc_user_data = user_data;
  }
  
@@ -22181,7 +22187,7 @@ index 2e7e0ed7f..5e403884b 100644
  int ggml_backend_sched_get_n_splits(ggml_backend_sched_t sched) {
      GGML_ASSERT(sched);
      return sched->n_splits;
-@@ -2828,6 +6785,8 @@ ggml_backend_t ggml_backend_sched_get_tensor_backend(ggml_backend_sched_t sched,
+@@ -2828,6 +6791,8 @@ ggml_backend_t ggml_backend_sched_get_tensor_backend(ggml_backend_sched_t sched,
  bool ggml_op_alloc_size_may_expand(enum ggml_op op) {
      switch (op) {
          case GGML_OP_FLASH_ATTN_EXT:
@@ -22190,7 +22196,7 @@ index 2e7e0ed7f..5e403884b 100644
          case GGML_OP_MUL_MAT:
          case GGML_OP_MUL_MAT_ID:
          case GGML_OP_CUMSUM:
-@@ -3143,6 +7102,7 @@ static const struct ggml_backend_buffer_i ggml_backend_cpu_buffer_i = {
+@@ -3143,6 +7108,7 @@ static const struct ggml_backend_buffer_i ggml_backend_cpu_buffer_i = {
      /* .set_tensor_n    = */ NULL,
      /* .get_tensor_n    = */ NULL,
      /* .cpy_tensor_n    = */ NULL,
@@ -22198,7 +22204,7 @@ index 2e7e0ed7f..5e403884b 100644
  };
  
  static const struct ggml_backend_buffer_i ggml_backend_cpu_buffer_from_ptr_i = {
-@@ -3160,6 +7120,7 @@ static const struct ggml_backend_buffer_i ggml_backend_cpu_buffer_from_ptr_i = {
+@@ -3160,6 +7126,7 @@ static const struct ggml_backend_buffer_i ggml_backend_cpu_buffer_from_ptr_i = {
      /* .set_tensor_n    = */ NULL,
      /* .get_tensor_n    = */ NULL,
      /* .cpy_tensor_n    = */ NULL,
@@ -22206,7 +22212,7 @@ index 2e7e0ed7f..5e403884b 100644
  };
  
  // CPU backend buffer type
-@@ -3206,6 +7167,9 @@ ggml_backend_buffer_type_t ggml_backend_cpu_buffer_type(void) {
+@@ -3206,6 +7173,9 @@ ggml_backend_buffer_type_t ggml_backend_cpu_buffer_type(void) {
              /* .get_alloc_size      = */ NULL, // defaults to ggml_nbytes
              /* .get_alloc_size_n    = */ NULL,
              /* .is_host             = */ ggml_backend_cpu_buffer_type_is_host,
@@ -22216,7 +22222,7 @@ index 2e7e0ed7f..5e403884b 100644
          },
          /* .device  = */ NULL, // FIXME ggml_backend_reg_dev_get(ggml_backend_cpu_reg(), 0),
          /* .context = */ NULL,
-@@ -3231,6 +7195,9 @@ static ggml_backend_buffer_type_t ggml_backend_cpu_buffer_from_ptr_type(void) {
+@@ -3231,6 +7201,9 @@ static ggml_backend_buffer_type_t ggml_backend_cpu_buffer_from_ptr_type(void) {
              /* .get_alloc_size      = */ NULL, // defaults to ggml_nbytes
              /* .get_alloc_size_n    = */ NULL,
              /* .is_host             = */ ggml_backend_cpu_buffer_type_is_host,

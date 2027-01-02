@@ -53,6 +53,34 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 270102.019 amendment (r745): APU host-resident split results skip the async input prefetch (`0019`)
+
+**What it carries.**  `ggml/src/ggml-backend.cpp` (`0019`, last-touch) adds a host-buffer guard in
+`ggml_backend_sched_prefetch_inputs()`: when the source split input's `base->buffer` is host-resident
+(`ggml_backend_buffer_is_host()`), skip the async device prefetch and let the normal split-input copy path synchronize the
+producer and copy host-to-host.
+
+**Why / root cause.**  On an integrated APU the CUDA backend accepts the pinned host buffer type (`ROCm_Host`), and
+`llama_context` gives the CPU backend that per-device host buft, so a GPU-scheduled split op can run in place on a CPU
+split's host compute buffer and produce a host-resident result.  The r458 `after_compute` prefetch pass prefetches
+split-written inputs through the producer backend's `get_tensor_async()`, so `ggml_backend_cuda_get_tensor_async()` sees
+a `ROCm_Host` buffer and hits `GGML_ASSERT(ggml_backend_buft_is_cuda(buf->buft))` (`ggml-cuda.cu:12104`).  This is not
+the r715 host-memory-unification change: `GGML_SCHED_PREFETCH_AFTER=0` avoids the abort on the pre-fix build for both
+the NemoChonk `-ngld 0` repro and a plain Qwen3.5-4B Q8_0 `-ngl 0` run, and r715 did not change buffer-type roles or
+prefetch.  The same latent abort was noted at r481 for `-ngl 0` on gfx1151 and closed as not-a-defect then; with the
+supported CPU-draft path (`-ngld 0` MTP draft) it is a real fix.  This also clears gate 102's Halo `CPU_ARM=0` skip.
+
+**Polish / fold.**  Rebased onto r744 and folded by `scripts/fold-into-blocks.py --fix-whitespace` onto r744 (`base`
+`2836c22f3`, old tip `8816c1cd1`, last-touch owner `0019` for `ggml/src/ggml-backend.cpp`).  No block
+added/renumbered/retired, `0300` unchanged, no block message amendment, no new env var/option/`#define`/hub
+header/`TODO`/numeric row.
+
+**Local validation (Halo, gfx1151, ROCm 10.2).**  Exact NemoChonk separate-MTP-draft `-ngld 0` repro rc 0; plain
+`Qwen3.5-4B-Q8_0 -ngl 0` rc 0 (pre-fix rc 134 at the same assert); gate **102** `scripts/gate-nc-draft-head.sh` with
+default `CPU_ARM=1` **PASS** (all arms, CPU-draft greedy text `be898e8649d6` == default, conversion census, GPU journal
+clean); whole-set `all` build rc 0; `check-shlib-symbols.sh` 16/16 OK; `validate-set.sh` PASS (strict 21/21 fresh-tarball
+apply, tree `41253b24fa0e30aa77cf01f96af8065b3056202e`, closure 22/32, hub churn 0, rung 0 unexplained/0 moved/0 new).
+
 ### 270102.017 amendment (r744, contributor PR #726, register @zhq445078388): Windows HIP WDDM event kick, lock-free per-domain AR-dirty epoch skip, honest poll telemetry and opt-in async 1-token bypass (`0016` + `0018` + `0019`)
 
 **What it carries.**  New `ggml/src/ggml-cuda/moe-wddm-remap-plan.h` *(explicit `0016` owner)* is a pure C++17
@@ -9117,6 +9145,7 @@ the retired block carried their `From:` line with the PR's three `Co-authored-by
 ### `0019` — F5/F6 · the two-lane prefill
 
 * **r744 (PR #726, @zhq445078388):** `ggml/src/ggml-cuda/ggml-cuda.cu` (last-touch) adds the Windows HIP lock-free per-domain AR-dirty epoch skip for blocking-site `comm_flush` (`GGML_CUDA_WIN32_COMM_EPOCH_SKIP=1`), `bool` flush-ex/force telemetry, caller-stream flush merge and poll force flush, marking all collective arms; see the 270102.017 amendment above.
+* **r745:** `ggml/src/ggml-backend.cpp` (last-touch) skips the async split-input prefetch for a host-resident source result on an APU (GPU op running in place on the CPU split's `ROCm_Host` buffer), letting the normal synchronize + host copy handle it; fixes the CPU-draft `-ngld 0` abort on gfx1151; see the 270102.019 amendment above.
 * **r742 (PR #723, @briansp2020):** the opt-in `LLAMA_NC_DRAFT_HEAD` in-memory requantization of a separate NemoChonk MTP draft file's output head (`src/llama-loader-convert.h`, loader seam, `nemochonk.cpp` in `0012`; the `llama-model.cpp` host-mapping guard in `0019`); see the 270102.013 amendment above.
 
 * **r730 (PR #715, @briansp2020):** the opt-in Q4_K 16-row strips layout (`GGML_CUDA_Q4K_STRIPS=1`, default OFF); see the 270101.019 amendment above.
