@@ -1,3 +1,11 @@
+> **ARCHIVED (2027-01-01, r734): PR #717 `hc-vec-rounding-r732` landed in block `0012`** --
+> contributor PR #717 (`@briansp2020` `register`) merged into `main` (`499e0947`) and folded: the vectorized
+> DSV4 hyper-connection kernels (`dsv4_hc_pre_vec` / `dsv4_hc_post_vec`, n_tokens >= 32) now use the explicit
+> RN mul/add helpers in the same order as the scalar kernels and the 16-byte pre path leaves the BF16 side-copy
+> cases (`x16`/`w16` in, `dst16` out) to the scalar kernel, restoring exactness of the DSV4_HC_PRE/_POST ops and
+> the `DSV4_HC_POST -> RMS_NORM -> MUL` fuse against the unfused chain at prefill width; `scripts/gate-hc-fusions.sh`
+> gains prefill-width KLD arms; submission archived at `archive/work/pr-717-hc-vec-rounding-r732/RESOLUTION.md`.
+
 > **ARCHIVED (2027-01-01, r731): PR #716 `moe-cpu-pool-v71-pregate-r722` landed in blocks `0001` + `0012` + `0016` + `0018` + `0019`** --
 > contributor PR #716 (`@zhq445078388` `register`) merged into `main` and folded: the opt-in `MOE_CPU_MISS_POOL=auto`
 > policy gains a lazy `PREGATE_DORMANT` startup (no startup micro-bench, no worker wake until sustained decode-band

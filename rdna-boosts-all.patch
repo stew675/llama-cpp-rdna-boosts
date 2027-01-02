@@ -31985,7 +31985,7 @@ index 000000000..4e0308521
 +// coefficients must stay allocated until the output, or the allocator may put it on top of them and the fusion declines.
 +int ggml_cuda_dflash_conv_match(const ggml_cgraph * cgraph, int i, int device, ggml_tensor ** coeff, ggml_tensor ** dst);
 diff --git a/ggml/src/ggml-cuda/dsv4-hc.cu b/ggml/src/ggml-cuda/dsv4-hc.cu
-index 02c376971..8a4c427bb 100644
+index 02c376971..ff47d84ba 100644
 --- a/ggml/src/ggml-cuda/dsv4-hc.cu
 +++ b/ggml/src/ggml-cuda/dsv4-hc.cu
 @@ -3,8 +3,36 @@
@@ -32111,9 +32111,8 @@ index 02c376971..8a4c427bb 100644
 -        sum += xv * wv;
 +        const float prod = dsv4_mul_rn(xv, wv);
 +        sum = (ih == 0) ? prod : dsv4_add_rn(sum, prod);
-     }
- 
--    dst[i0*sd0 + it*sd1] = ggml_cuda_cast<T>(scale * sum);
++    }
++
 +    const float v = dsv4_mul_rn(scale, sum);
 +    if (store_f32) dsv4_hc_store(dst + i0*sd0 + it*sd1, v);
 +    if (dst16 != nullptr) {
@@ -32143,10 +32142,11 @@ index 02c376971..8a4c427bb 100644
 +    const int i4 = blockIdx.x * blockDim.x + threadIdx.x;
 +    if (i4 >= n_embd4) {
 +        return;
-+    }
+     }
 +    const int64_t it = blockIdx.y;
 +    ggml_cuda_pdl_sync();
-+
+ 
+-    dst[i0*sd0 + it*sd1] = ggml_cuda_cast<T>(scale * sum);
 +    const float4 * x4 = (const float4 *) x + it * sx2_4 + i4;
 +    float s0, s1, s2, s3;
 +    if constexpr (gated) {
@@ -32235,7 +32235,80 @@ index 02c376971..8a4c427bb 100644
  }
  
  
-@@ -472,6 +639,21 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+@@ -269,26 +436,30 @@ static __global__ void dsv4_hc_pre_vec(
+             hc_load(weights + i0 + ih*sw1 + it*sw2, wv);
+ #pragma unroll
+             for (int j = 0; j < V; ++j) {
+-                sum[j] += xv[j] * (1.0f / (1.0f + expf(-wv[j])));
++                const float prod = dsv4_mul_rn(xv[j], 1.0f / (1.0f + expf(-wv[j])));
++                sum[j] = ih == 0 ? prod : dsv4_add_rn(sum[j], prod);
+             }
+         } else if constexpr (affine) {
+-            const float v  = ggml_cuda_cast<float>(weights[ih*sw0 + it*sw1]) * w_scale_in[0] + w_base[ih];
+-            const float wv = w_scale_out / (1.0f + expf(-v)) + w_bias_out;
++            const float v   = dsv4_add_rn(dsv4_mul_rn(ggml_cuda_cast<float>(weights[ih*sw0 + it*sw1]), w_scale_in[0]), w_base[ih]);
++            const float sig = 1.0f / (1.0f + expf(-v));
++            const float wv  = dsv4_add_rn(dsv4_mul_rn(w_scale_out, sig), w_bias_out);
+ #pragma unroll
+             for (int j = 0; j < V; ++j) {
+-                sum[j] += xv[j] * wv;
++                const float prod = dsv4_mul_rn(xv[j], wv);
++                sum[j] = ih == 0 ? prod : dsv4_add_rn(sum[j], prod);
+             }
+         } else {
+             const float wv = ggml_cuda_cast<float>(weights[ih*sw0 + it*sw1]);
+ #pragma unroll
+             for (int j = 0; j < V; ++j) {
+-                sum[j] += xv[j] * wv;
++                const float prod = dsv4_mul_rn(xv[j], wv);
++                sum[j] = ih == 0 ? prod : dsv4_add_rn(sum[j], prod);
+             }
+         }
+     }
+ #pragma unroll
+     for (int j = 0; j < V; ++j) {
+-        sum[j] = scale * sum[j];
++        sum[j] = dsv4_mul_rn(scale, sum[j]);
+     }
+     hc_store(dst + i0 + it*sd1, sum);
+ }
+@@ -312,14 +483,15 @@ static __global__ void dsv4_hc_post_vec(
+ 
+     float p = ggml_cuda_cast<float>(post[idst*sp0 + it*sp1]);
+     if constexpr (gated) {
+-        p = gate_scale_out * (1.0f / (1.0f + expf(-(gate_scale_in * p))));
++        const float sig = 1.0f / (1.0f + expf(-dsv4_mul_rn(gate_scale_in, p)));
++        p = dsv4_mul_rn(gate_scale_out, sig);
+     }
+ 
+     float xv[V], sum[V];
+     hc_load(x + i0 + it*sx1, xv);
+ #pragma unroll
+     for (int j = 0; j < V; ++j) {
+-        sum[j] = xv[j] * p;
++        sum[j] = dsv4_mul_rn(xv[j], p);
+     }
+     if constexpr (has_comb) {
+         for (int isrc = 0; isrc < hc; ++isrc) {
+@@ -328,7 +500,7 @@ static __global__ void dsv4_hc_post_vec(
+             hc_load(residual + i0 + isrc*sr1 + it*sr2, rv);
+ #pragma unroll
+             for (int j = 0; j < V; ++j) {
+-                sum[j] += rv[j] * c;
++                sum[j] = dsv4_add_rn(sum[j], dsv4_mul_rn(rv[j], c));
+             }
+         }
+     } else {
+@@ -336,7 +508,7 @@ static __global__ void dsv4_hc_post_vec(
+         hc_load(residual + i0 + idst*sr1 + it*sr2, rv);
+ #pragma unroll
+         for (int j = 0; j < V; ++j) {
+-            sum[j] += rv[j];
++            sum[j] = dsv4_add_rn(sum[j], rv[j]);
+         }
+     }
+     hc_store(dst + i0 + idst*sd1 + it*sd2, sum);
+@@ -472,6 +644,21 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
      const float scale = ggml_get_op_params_f32(dst, 0);
      const bool  gated = ggml_get_op_params_i32(dst, 1) != 0;
  
@@ -32257,7 +32330,7 @@ index 02c376971..8a4c427bb 100644
      const int block_size = 256;
      const int64_t nr = n_embd * n_tokens;
      const dim3 block_dims(block_size, 1, 1);
-@@ -480,6 +662,57 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+@@ -480,14 +667,68 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
  
      GGML_ASSERT(!(gated && affine));
  
@@ -32315,7 +32388,20 @@ index 02c376971..8a4c427bb 100644
      {
          constexpr int V = hc_vec<T>::n;
          const int64_t sx0 = nbx0 / sizeof(T), sx1 = nbx1 / sizeof(T), sx2 = nbx2 / sizeof(T);
-@@ -501,17 +734,16 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+         const int64_t sw0 = nbw0 / sizeof(T), sw1 = nbw1 / sizeof(T), sw2 = nbw2 / sizeof(T);
+         const int64_t sd0 = nbd0 / sizeof(T), sd1 = nbd1 / sizeof(T);
+         const bool w_ok = gated ? (sw0 == 1 && sw1 % V == 0 && sw2 % V == 0 && (uintptr_t) weights->data % 16 == 0) : true;
+-        // small token counts are latency bound: the scalar kernel spreads them over more blocks
+-        if (n_tokens >= 32 && sx0 == 1 && sd0 == 1 && w_ok && n_embd <= INT_MAX && hc <= INT_MAX && n_tokens <= INT_MAX &&
++        // small token counts are latency bound: the scalar kernel spreads them over more blocks.
++        // The 16-byte path does not handle the BF16 side copies (x16 / w16 in, dst16 out); leave
++        // those cases to the scalar kernel (the vec4 path above handles dst16/store_f32 itself).
++        if (n_tokens >= 32 && !x16 && !w16 && dst16 == nullptr && store_f32 &&
++                sx0 == 1 && sd0 == 1 && w_ok && n_embd <= INT_MAX && hc <= INT_MAX && n_tokens <= INT_MAX &&
+                 hc_vec_ok(n_embd, { x->data, dst->data }, { sx1, sx2, sd1 }, V)) {
+             const int nv = (int) (n_embd / V);
+             const int bs = std::min(nv, 256);
+@@ -501,17 +742,16 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
              return;
          }
      }

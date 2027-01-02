@@ -134,6 +134,11 @@
 #                                     fused-mixer class; repointed 2026-12-01, `TODO` #369)
 #   MODEL_ROOT   qwen4exp model root (default: /llm/models/Qwen3.8/Flash-Next)
 #   LLAMA_CLI    llama-cli          (default: ~/llama.cpp/build-rocm/bin/llama-cli)
+#   LLAMA_PPL    llama-perplexity   (default: llama-perplexity beside LLAMA_CLI; used by the
+#                                     prefill-width DSV4_HC_PRE/_POST KLD arms, r734)
+#   KLD_CTX      KLD arm context     (default: 128; must be >= 32 to reach the vector paths)
+#   KLD_CHUNKS   KLD arm chunks      (default: 2)
+#   KLD_BASE_DIR disk dir for the KLD base (default: ~/.cache/rdna-boosts/gates)
 #   NGEN         generated tokens    (default: 96)
 #   CTX          context size        (default: 8192)
 #   MIN_CHARS    reference-arm floor (default: 64)
@@ -974,6 +979,75 @@ else
         echo "FAIL: GGML_CUDA_HC_POST_RMS=0 still logged 'hc-post-rms:' -- the switch did not silence the matcher"; fails=$((fails+1))
     else
         echo "  off (GGML_CUDA_HC_POST_RMS=0): silent"
+    fi
+fi
+
+echo
+# ---- prefill-width DSV4_HC_PRE/_POST exactness (r734, contributor PR #717) -----------------------
+# The text arms above run a ~13-token prompt, so they never reach the vectorized pre/post kernels in
+# dsv4-hc.cu (`dsv4_hc_pre_vec` / `dsv4_hc_post_vec`, n_tokens >= 32).  r566's exactness claim (both
+# ops == the unfused chain) held only for the scalar path until those kernels got the same explicit
+# RN mul/add helpers and the 16-byte pre path stopped taking the BF16 side-copy cases.  Compare full
+# logits at a prefill-width ubatch: the op arms (pre op, post op with its default fused path, and the
+# standalone post_vec arm) must be bit-identical to the true chain (<= 0.000005 mean KLD, >= 99.99 %
+# same-top-p).  The KLD base is large, so it lives on disk, never /tmp.
+KLD_CTX="${KLD_CTX:-128}"
+KLD_CHUNKS="${KLD_CHUNKS:-2}"
+KLD_BASE_DIR="${KLD_BASE_DIR:-$HOME/.cache/rdna-boosts/gates}"
+LLAMA_PPL="${LLAMA_PPL:-$(dirname "$LLAMA_CLI")/llama-perplexity}"
+echo "prefill-width DSV4_HC_PRE/_POST exactness (ctx=$KLD_CTX ub=$KLD_CTX chunks=$KLD_CHUNKS):"
+if [ ! -x "$LLAMA_PPL" ]; then
+    echo "FAIL: llama-perplexity not executable: $LLAMA_PPL" >&2; fails=$((fails+1))
+elif ! mkdir -p "$KLD_BASE_DIR"; then
+    echo "FAIL: cannot create KLD base dir: $KLD_BASE_DIR" >&2; fails=$((fails+1))
+else
+    KLD_RUN_DIR="$(mktemp -d "$KLD_BASE_DIR/hc-prefill-XXXXXX" 2>/dev/null)" || KLD_RUN_DIR=""
+    if [ -z "$KLD_RUN_DIR" ]; then
+        echo "FAIL: cannot create a temp dir under $KLD_BASE_DIR" >&2; fails=$((fails+1))
+    else
+        KLD_BASE="$KLD_RUN_DIR/chain.kld"
+        KLD_CHAIN_ENV="LLAMA_FUSED_HC_MIX=0 LLAMA_FUSED_HC_COMBINE=0 LLAMA_FUSED_DSV4_HC_PRE=0 LLAMA_FUSED_DSV4_HC_POST=0 GGML_CUDA_HC_POST_RMS=0"
+        # shellcheck disable=SC2086
+        env $KLD_CHAIN_ENV HIP_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES:-0}" timeout "$TIME_LIMIT" "$LLAMA_PPL" \
+            -m "$MODEL" -f "$GM_PROMPT_FILE" -c "$KLD_CTX" --chunks "$KLD_CHUNKS" \
+            $EXTRA_ARGS -b "$KLD_CTX" -ub "$KLD_CTX" --kl-divergence-base "$KLD_BASE" \
+            > "$KEEPOUT/kld_chain.log" 2>&1
+        kld_chain_rc=$?
+        if [ "$kld_chain_rc" -ne 0 ] || [ ! -s "$KLD_BASE" ]; then
+            echo "FAIL: chain KLD base arm exited $kld_chain_rc (base missing/empty)" >&2; fails=$((fails+1))
+        else
+            for arm in \
+                "pre_op:LLAMA_FUSED_DSV4_HC_PRE=1" \
+                "post_op:LLAMA_FUSED_DSV4_HC_POST=1" \
+                "post_vec:LLAMA_FUSED_DSV4_HC_POST=1 GGML_CUDA_HC_POST_RMS=0"; do
+                kname="${arm%%:*}"
+                kenvs="${arm#*:}"
+                klog="$KEEPOUT/kld_${kname}.log"
+                # shellcheck disable=SC2086
+                env $KLD_CHAIN_ENV $kenvs HIP_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES:-0}" \
+                    timeout "$TIME_LIMIT" "$LLAMA_PPL" -m "$MODEL" -f "$GM_PROMPT_FILE" \
+                    -c "$KLD_CTX" --chunks "$KLD_CHUNKS" $EXTRA_ARGS -b "$KLD_CTX" -ub "$KLD_CTX" \
+                    --kl-divergence-base "$KLD_BASE" --kl-divergence > "$klog" 2>&1
+                krc=$?
+                mean_kld="$(sed -n 's/^Mean    KLD:[[:space:]]*\([^[:space:]]*\).*/\1/p' "$klog" | head -1)"
+                top_p="$(sed -n 's/^Same top p:[[:space:]]*\([^[:space:]]*\).*/\1/p' "$klog" | head -1)"
+                if [ "$krc" -ne 0 ] || [ -z "$mean_kld" ] || [ -z "$top_p" ]; then
+                    echo "  $kname: FAIL (rc=$krc, no KLD verdict in log)"
+                    fails=$((fails+1))
+                elif awk -v k="$mean_kld" -v p="$top_p" 'BEGIN {
+                        kk = k + 0; pp = p + 0;
+                        lk = tolower(k); lp = tolower(p);
+                        if (lk ~ /nan|inf/ || lp ~ /nan|inf/) exit 1;
+                        if (kk < 0) kk = -kk;
+                        exit !((kk <= 0.000005) && (pp >= 99.99)) }'; then
+                    echo "  $kname: ok (mean KLD $mean_kld / same-top-p $top_p %) -- bit-identical to chain"
+                else
+                    echo "  $kname: FAIL (mean KLD $mean_kld / same-top-p $top_p % vs chain; expected <= 0.000005 / >= 99.99 %) -- vector path rounds differently"
+                    fails=$((fails+1))
+                fi
+            done
+        fi
+        rm -rf "$KLD_RUN_DIR"
     fi
 fi
 
