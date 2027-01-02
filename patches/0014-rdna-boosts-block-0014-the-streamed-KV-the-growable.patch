@@ -1,4 +1,4 @@
-From 364124161072d68d47b5b01cb7428efc8b977762 Mon Sep 17 00:00:00 2001
+From 36a273958a724ff19e46609fd3fe70711b0a5b2c Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:54 -0600
 Subject: [PATCH 14/20] rdna-boosts: block 0014: the streamed KV: the growable
@@ -94,7 +94,7 @@ fused GLU Q8_1 producer mark a strips MUL_MAT consumer at widths <= 8.
  common/fit.cpp                                | 1289 ++++-
  common/fit.h                                  |   12 +
  common/sampling.cpp                           |  442 +-
- common/speculative.cpp                        |  380 +-
+ common/speculative.cpp                        |  384 +-
  .../speculative-simple/speculative-simple.cpp |    8 +-
  ggml/cmake/common.cmake                       |    1 +
  ggml/src/ggml-cuda/common-context.cuh         |  113 +-
@@ -135,7 +135,7 @@ fused GLU Q8_1 producer mark a strips MUL_MAT consumer at widths <= 8.
  tests/test-recurrent-state-depth.cpp          |    1 +
  tests/test-spec-type-exclusion.cpp            |   83 +
  tests/test-speculative-adaptive.cpp           |  235 +
- 48 files changed, 10831 insertions(+), 655 deletions(-)
+ 48 files changed, 10835 insertions(+), 655 deletions(-)
  create mode 100644 common/fit-draft-balance.h
  create mode 100644 tests/test-fit-draft-balance.cpp
 
@@ -3513,7 +3513,7 @@ index fc2eeac07..706eed52f 100644
      llama_sampler_apply(rbudget,  &cur_p);
  
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index 03908e13c..214ab238a 100644
+index 03908e13c..ee716e099 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
 @@ -26,6 +26,7 @@
@@ -3543,7 +3543,18 @@ index 03908e13c..214ab238a 100644
      {"ngram-cache",        COMMON_SPECULATIVE_TYPE_NGRAM_CACHE}
  };
  
-@@ -3834,6 +3840,340 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
+@@ -2900,6 +2906,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                     }
+                 }
+ 
++                if (ingest_first[seq_id] < 0) {
++                    ingest_first[seq_id] = t.pos[0];
++                }
++
+                 // vision tokens carry an embedding instead of an id
+                 int32_t idx;
+                 if (t.id != LLAMA_TOKEN_NULL) {
+@@ -3834,6 +3844,340 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
  // with the sampled token a 64-row verify, the width of one matmul tile; a 65th row costs a whole extra tile). A
  // continuation that runs into the end of the history goes on from the draft itself (repeated lines, table rows).
  // Nothing is shared between sequences and nothing is reset on low acceptance: a match is either exact or absent.
@@ -3884,7 +3895,7 @@ index 03908e13c..214ab238a 100644
  struct common_speculative_impl_ngram_cache : public common_speculative_impl {
      common_params_speculative_ngram_cache params;
  
-@@ -3987,6 +4327,7 @@ static bool spec_type_is_ngram(common_speculative_type type) {
+@@ -3987,6 +4331,7 @@ static bool spec_type_is_ngram(common_speculative_type type) {
          case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
          case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:
          case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
@@ -3892,7 +3903,7 @@ index 03908e13c..214ab238a 100644
          case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
          case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
              return true;
-@@ -4325,6 +4666,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
+@@ -4325,6 +4670,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
          case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:        return "ngram-map-k";
          case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:      return "ngram-map-k4v";
          case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:          return "ngram-mod";
@@ -3900,7 +3911,7 @@ index 03908e13c..214ab238a 100644
          case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:        return "ngram-cache";
          default:                                         return "unknown";
      }
-@@ -4432,6 +4774,8 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
+@@ -4432,6 +4778,8 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
              case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
                  n_max = std::max(n_max, std::max(0, spec->ngram_mod.n_max));
                  break;
@@ -3909,7 +3920,7 @@ index 03908e13c..214ab238a 100644
                  break;
              case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
                  n_max = std::max(n_max, (int32_t) 8);
-@@ -4715,12 +5059,16 @@ common_speculative_init_result::common_speculative_init_result(
+@@ -4715,12 +5063,16 @@ common_speculative_init_result::common_speculative_init_result(
      // note: for small models maybe we can set this to the maximum possible draft from all speculative types
      //       the extra memory for small models is likely negligible?
      cparams.n_rs_seq  = 0;
@@ -3926,7 +3937,7 @@ index 03908e13c..214ab238a 100644
          llama_model * model_dft = model_dft_pre;
          if (model_dft == nullptr) {
              LOG_INF("%s: loading draft model '%s'\n", __func__, model_path.c_str());
-@@ -4839,23 +5187,18 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+@@ -4839,23 +5191,18 @@ common_speculative * common_speculative_init(common_params_speculative & params,
          };
  
          // when adding a new type - update here the logic above
@@ -3952,7 +3963,7 @@ index 03908e13c..214ab238a 100644
          add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3,       params.draft.ctx_dft != nullptr);
          add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_MTP,          params.draft.ctx_dft != nullptr);
          add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE, params.draft.ctx_dft != nullptr);
-@@ -4888,7 +5231,6 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+@@ -4888,7 +5235,6 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                  break;
              }
              case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: {
@@ -3960,7 +3971,7 @@ index 03908e13c..214ab238a 100644
                  impls.push_back(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq, /*adaptive=*/ false, align));
                  break;
              }
-@@ -4970,6 +5312,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+@@ -4970,6 +5316,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                          std::make_unique<common_speculative_impl_ngram_mod>(config.params, n_seq));
                  break;
              }
@@ -3972,7 +3983,7 @@ index 03908e13c..214ab238a 100644
              case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE: {
                  impls.push_back(create_state_ngram_cache(config, n_seq));
                  break;
-@@ -4992,6 +5339,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+@@ -4992,6 +5343,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
              case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:
              case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
              case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
@@ -3980,7 +3991,7 @@ index 03908e13c..214ab238a 100644
              case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
                  return false;
              default:
-@@ -5009,8 +5357,10 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+@@ -5009,8 +5361,10 @@ common_speculative * common_speculative_init(common_params_speculative & params,
          /* .impls       = */ std::move(impls),
          /* .impl_last   = */ std::vector<common_speculative_impl *>(n_seq, nullptr),
          /* .synth_probs = */ {},
@@ -3991,7 +4002,7 @@ index 03908e13c..214ab238a 100644
          bool has_ngram = false;
          const common_speculative_impl * mtp_impl = nullptr;
          for (const auto & impl : result->impls) {
-@@ -5029,6 +5379,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+@@ -5029,6 +5383,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                  SPC_INF("%s", "hybrid_arbiter: disabled via LLAMA_SPEC_HYBRID_ARBITER=0 (legacy priority order)\n");
              }
          }
@@ -3999,7 +4010,7 @@ index 03908e13c..214ab238a 100644
  
      const int32_t n_max_configured = common_speculative_n_max(&params);
      const int32_t n_max_effective  = common_speculative_n_max(result.get());
-@@ -5421,6 +5772,10 @@ int32_t common_speculative_ngram_n_max(const common_params_speculative * spec) {
+@@ -5421,6 +5776,10 @@ int32_t common_speculative_ngram_n_max(const common_params_speculative * spec) {
      if (enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MOD)) {
          n_max = std::max(n_max, spec->ngram_mod.n_max);
      }
@@ -4010,7 +4021,7 @@ index 03908e13c..214ab238a 100644
      if (enabled(COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE)) {
          n_max = std::max<int32_t>(n_max, spec->ngram_simple.size_m);
      }
-@@ -5463,6 +5818,15 @@ bool common_speculative_clamp_ngram_n_max(common_params_speculative * spec, int3
+@@ -5463,6 +5822,15 @@ bool common_speculative_clamp_ngram_n_max(common_params_speculative * spec, int3
      }
  
      // ngram-v2: `n_max` is the draft length (no floor; a shorter match drafts what it has).
