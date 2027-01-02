@@ -53,6 +53,63 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 270102.017 amendment (r744, contributor PR #726, register @zhq445078388): Windows HIP WDDM event kick, lock-free per-domain AR-dirty epoch skip, honest poll telemetry and opt-in async 1-token bypass (`0016` + `0018` + `0019`)
+
+**What it carries.**  New `ggml/src/ggml-cuda/moe-wddm-remap-plan.h` *(explicit `0016` owner)* is a pure C++17
+header (no CUDA/HIP/Windows headers) providing `wddm_comm_epoch_state` (`pending_epoch`/`flushed_epoch`,
+Snapshot-Flush-Advance so a concurrent all-reduce launch stays dirty), `wddm_comm_epoch_registry<MaxSlots>`
+(per-domain active/dirty scan without taking `g_win32_comm_mtx`), and the device-remap decisions
+(`wddm_remap_should_partial_repair`, `wddm_remap_map_needs_upload` with `mode_dirty`, cross-stream map overwrite/
+reuse guards, event-kick / force-flush / poll-telemetry helpers).  `ggml/src/ggml-cuda/ggml-cuda.cu` *(0019,
+last-touch)* adds `win32_slot` to the comm context, `ggml_cuda_win32_comm_mark_ar_launched()`, the default-on
+`GGML_CUDA_WIN32_COMM_EPOCH_SKIP` kill switch, per-domain dirty filtering at blocking-site `comm_flush`,
+`bool`-returning `ggml_cuda_win32_flush_active_comm_ex`/`_force` for honest telemetry, caller-stream flush merge
+(`stream_merged`), the `>= 1 ms` poll force flush (epoch skip ON only), and extended census
+(`epoch_skip`, `skipped_clean`, `stream_merged`).  `ggml/src/ggml-cuda/moe-expert-cache.cu` *(0016, last-touch)* adds
+the single pre-flush `cudaEventDisableTiming` `hipEventRecord` kick (`GGML_MOE_DEVREMAP_WDDM_EVENT_KICK=1` default,
+Windows HIP only), splits `poll_ge1ms_waits` from real `poll_force_comm_flushes`, and adds the cross-platform
+opt-in `GGML_MOE_DEVREMAP_ASYNC_1TOK=0` (default OFF: `n_tok == 1` async `!submirror` bypass for partial
+cold-capable tables, `dr_remap_ev` reader-event tracking, `dr_map_stream`/lost-event cross-stream guards and
+stream-destroy sync).  `tests/test-moe-wddm-remap-plan.cpp` + `tests/CMakeLists.txt` *(0018)* add the Release-active
+180-check offline suite and 16 `--falsify-wddm-remap-*` negative controls, added to the required offline ctest list
+(fifteen delivery tests).
+
+**Why / scope.**  On Windows WDDM, blocking-site `comm_flush` had been querying every rank stream of every active
+domain on every host block; the epoch registry skips clean domains lock-free while preserving the invariant that a
+launched all-reduce's spin-barrier kernels are queued before the host blocks.  The event kick pushes the remap
+kernel's UMD command queue to KMD before the poll wait without duplicating events in the poll loop.  The contributor's
+Windows 11 / dual-R9700 (`gfx1201`) 12-main-run matrix read 36/36 identical token-sequence SHA-256: `M1c_layer`
+33.573 -> 38.071 t/s (+13.40 %, `ge1ms -7.50 %`), `M1b_1x_IQ3S` 23.889 -> 25.083 t/s (+5.00 %), `M1c_tensor`
+B0 30.169 / B1 30.311 / DEF 30.375 t/s (+0.68 %, `ge1ms -17.42 %`, blocking-site `comm_flush` 104,932.5 -> 2,366.5
+= -97.74 %, `skipped_clean` 104,243+), follow-up ABBA 31.933 t/s (2/2 wins vs prior intermediate build; pooled n=8
+31.154 t/s); `async_1tok_bypass=0` in every main run (sub-mirror served 100 % of offers), which is why the async arm
+ships opt-in OFF.  The contributor's Windows/MSVC/3-arch arms remain theirs.
+
+**Polish on integration.**  (1) Rebased the test CMake hunk onto r743's `test-ple-prefetch-plan` line.  (2) Gated the
+new `device remap WDDM opt` teardown line on non-Windows so default Linux `-lv 4` output is unchanged; when the
+cross-platform async arm runs there it reports `event_kick=0`/`epoch_skip=0` instead of Windows defaults.  (3) Marked
+successful non-internal Windows all-reduce arms (CE/NCCL/mixed/multi-ar) in `ggml_cuda_win32_comm_mark_ar_launched()`
+as well, so the epoch skip cannot treat an explicit hybrid/ce/nccl arm's launch as clean.  (4) Folded by
+`scripts/fold-into-blocks.py --fix-whitespace` onto r743 by current last-touch ownership: `0016` (`moe-expert-cache.cu`
+last-touch + new header explicit), `0018` (`tests/CMakeLists.txt` + new test explicit), `0019` (`ggml-cuda.cu`
+last-touch) -- the submission named `0008`/`0001`/`0014`/`0016`, but a layer fold keeps whole-file last-touch.
+No block added/renumbered/retired, `0300` unchanged, no block message amendment, no new CLI option/`#define`/hub
+header/`TODO`/numeric row; new docs `DIAGNOSTIC.md` §1.2/§6 and `ENVIRONMENT.md` §1.2, `scripts/README.md` +
+`scripts/check-offline-tests.sh` (fifteen delivery tests).
+
+**Local validation (Linux / ROCm 10.2; gfx1201 local, gfx1100 `fingon`).**  `test-moe-wddm-remap-plan` 180/180 + 16/16
+`--falsify-wddm-remap-*` RC=1 on both arches (standalone g++/clang++ scalar and Windows-target syntax parse rc 0);
+`gate-moe-devremap-partial.sh` PASS (`f3de03cd510f`, submirror_repairs=470/468, all arms identical); default vs
+`GGML_MOE_DEVREMAP_ASYNC_1TOK=1` on Qwen4 IQ4_XS `-ncmoe 7 --host-experts pinned --moe-cache-mib 576
+--spec-type draft-mtp n3 -n 64` reads one greedy text `9ef48570a10a...` (`async_1tok_bypass=153`); canonical
+`gate-prefill-logits.sh` **0.000000 / 100.000 %**; `gate-moe-promise.sh` PASS (`c16ca3874bc2`, fault
+broken/repaired=120), `gate-host-pool.sh` 60/60 (`83d058e8af9c`), `gate-host-expert-text.sh --quick` 2/2
+(`6081bf0ddec4`), `gate-moe-residency-repro.sh --quick` PASS (`5b864cccc2a1`, evictions 9342, acceptance 0.67568);
+`validate-set.sh` PASS (tree `ebf5a1c3ebd395852f1e08503f1d4a574f428c1d`, closure 22/32, hub churn 0, rung 0
+unexplained/0 moved/5 new); whole-set `all` builds rc 0 gfx1201/gfx1100; `check-shlib-symbols.sh` 16/16 both;
+`check-offline-tests.sh` PASS (fifteen delivery tests); coherence 4B `7e6229b260f6` (1/3-GPU), gfx1100 9B
+`0fcee4c7c9cb`.  Full numbers: `benchmarks/2027-01-02-pr726-wddm-remap.md`.
+
 ### 270102.015 amendment (r743, contributor PR #724, register @zhq445078388): Windows PLE `PrefetchVirtualMemory` page deduplication, coalesced ranges, epoch-checked bitmap commit and page-unit census (`0012` + `0016` + `0018`)
 
 **What it carries.**  `src/llama-ple-prefetch-plan.h` *(new, 0012)* is a platform-independent C++17 planner for
@@ -8570,6 +8627,8 @@ arithmetic and the kill switch's ordering, issue #435), @dolmario (the Windows/W
 
 ### `0016` — F6 · the server
 
+* **r744 (PR #726, @zhq445078388):** new `ggml/src/ggml-cuda/moe-wddm-remap-plan.h` (per-domain WDDM comm epoch registry + remap decision helpers) and `ggml/src/ggml-cuda/moe-expert-cache.cu` (last-touch: pre-flush WDDM event kick, honest poll telemetry, opt-in cross-platform `GGML_MOE_DEVREMAP_ASYNC_1TOK` async 1-token bypass/cross-stream map guards, `mode_dirty` upload fix); see the 270102.017 amendment above.
+
 * **r743 (PR #724, @zhq445078388):** `src/models/qwen4exp.cpp` (last-touch) routes the Windows host PLE gather through the prefetch planner (last block that edits the file; the planner and headers are in `0012`); see the 270102.015 amendment above.
 
 * **r730 (PR #715, @briansp2020):** the opt-in Q4_K 16-row strips layout (`GGML_CUDA_Q4K_STRIPS=1`, default OFF); see the 270101.019 amendment above.
@@ -8899,6 +8958,8 @@ that `LLAMA_MTP_VOCAB_FALLBACK=0` stands it down; the three generated docs are r
 
 ### `0018` — F7 · the load-time model scan
 
+* **r744 (PR #726, @zhq445078388):** `tests/test-moe-wddm-remap-plan.cpp` (+ its `tests/CMakeLists.txt` entry, 180 checks + 16 `--falsify-wddm-remap-*` controls) joins the required offline ctest list (fifteen delivery tests); see the 270102.017 amendment above.
+
 * **r743 (PR #724, @zhq445078388):** `tests/test-ple-prefetch-plan.cpp` (+ its `tests/CMakeLists.txt` entry, 464 checks + 8 `--falsify-ple-*` controls) joins the required offline ctest list; see the 270102.015 amendment above.
 
 * **r730 (PR #715, @briansp2020):** the opt-in Q4_K 16-row strips layout (`GGML_CUDA_Q4K_STRIPS=1`, default OFF); see the 270101.019 amendment above.
@@ -9055,6 +9116,7 @@ the retired block carried their `From:` line with the PR's three `Co-authored-by
 
 ### `0019` — F5/F6 · the two-lane prefill
 
+* **r744 (PR #726, @zhq445078388):** `ggml/src/ggml-cuda/ggml-cuda.cu` (last-touch) adds the Windows HIP lock-free per-domain AR-dirty epoch skip for blocking-site `comm_flush` (`GGML_CUDA_WIN32_COMM_EPOCH_SKIP=1`), `bool` flush-ex/force telemetry, caller-stream flush merge and poll force flush, marking all collective arms; see the 270102.017 amendment above.
 * **r742 (PR #723, @briansp2020):** the opt-in `LLAMA_NC_DRAFT_HEAD` in-memory requantization of a separate NemoChonk MTP draft file's output head (`src/llama-loader-convert.h`, loader seam, `nemochonk.cpp` in `0012`; the `llama-model.cpp` host-mapping guard in `0019`); see the 270102.013 amendment above.
 
 * **r730 (PR #715, @briansp2020):** the opt-in Q4_K 16-row strips layout (`GGML_CUDA_Q4K_STRIPS=1`, default OFF); see the 270101.019 amendment above.

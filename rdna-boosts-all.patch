@@ -74263,7 +74263,7 @@ index 000000000..f2bc7e245
 +void   ggml_cuda_slab_reserve_wide(int device, size_t bytes);
 +size_t ggml_cuda_slab_seed_floor(int device);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index f21550760..5c57904f7 100644
+index f21550760..e199a633a 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -1,11 +1,25 @@
@@ -74292,7 +74292,7 @@ index f21550760..5c57904f7 100644
  #include "ggml-cuda/graph.cuh"
  #include "ggml-cuda/acc.cuh"
  #include "ggml-cuda/add-id.cuh"
-@@ -29,14 +43,37 @@
+@@ -29,14 +43,38 @@
  #include "ggml-cuda/cumsum.cuh"
  #include "ggml-cuda/diag.cuh"
  #include "ggml-cuda/fattn.cuh"
@@ -74315,6 +74315,7 @@ index f21550760..5c57904f7 100644
 +#include "ggml-cuda/moe-expert-cache.h"
 +#include "ggml-cuda/moe-cpu-pool.h"
 +#include "ggml-cuda/moe-split-prefill-plan.h"
++#include "ggml-cuda/moe-wddm-remap-plan.h"
 +#include "ggml-cuda/cpy-batch.cuh"
 +#include "ggml-cuda/mmq.cuh"
 +#include "ggml-cuda/mmq-few.cuh"
@@ -74331,7 +74332,7 @@ index f21550760..5c57904f7 100644
  #include "ggml-cuda/opt-step-adamw.cuh"
  #include "ggml-cuda/opt-step-sgd.cuh"
  #include "ggml-cuda/out-prod.cuh"
-@@ -61,18 +98,25 @@
+@@ -61,18 +99,25 @@
  #include "ggml-cuda/gla.cuh"
  #include "ggml-cuda/gated_delta_net.cuh"
  #include "ggml-cuda/dsv4-hc.cuh"
@@ -74357,7 +74358,7 @@ index f21550760..5c57904f7 100644
  #include <array>
  #include <atomic>
  #include <charconv>
-@@ -82,16 +126,42 @@
+@@ -82,16 +127,42 @@
  #include <cstddef>
  #include <cstdint>
  #include <cfloat>
@@ -74400,7 +74401,7 @@ index f21550760..5c57904f7 100644
  
  #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
  #include "ggml-backend-dl.h"
-@@ -116,7 +186,7 @@ void ggml_cuda_error(const char * stmt, const char * func, const char * file, in
+@@ -116,7 +187,7 @@ void ggml_cuda_error(const char * stmt, const char * func, const char * file, in
  }
  
  // map a (possibly virtual) device id to the physical CUDA device that backs it
@@ -74409,7 +74410,7 @@ index f21550760..5c57904f7 100644
      const ggml_cuda_device_info & info = ggml_cuda_info();
      GGML_ASSERT(device >= 0 && device < info.device_count);
      return info.devices[device].physical_device;
-@@ -138,10 +208,32 @@ void ggml_cuda_set_device(int device) {
+@@ -138,10 +209,32 @@ void ggml_cuda_set_device(int device) {
      CUDA_CHECK(cudaSetDevice(physical_device));
  }
  
@@ -74445,7 +74446,7 @@ index f21550760..5c57904f7 100644
  }
  
  static bool ggml_cuda_env_flag(const char * name) {
-@@ -168,24 +260,123 @@ static bool ggml_cuda_pinned_memory_disabled() {
+@@ -168,24 +261,123 @@ static bool ggml_cuda_pinned_memory_disabled() {
      return disabled;
  }
  
@@ -74574,7 +74575,7 @@ index f21550760..5c57904f7 100644
  static bool ggml_cuda_register_host_enabled() {
  #if defined(_WIN32) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
      const int def = 1;
-@@ -212,8 +403,223 @@ static int ggml_cuda_op_offload_min_batch() {
+@@ -212,8 +404,227 @@ static int ggml_cuda_op_offload_min_batch() {
      return min_batch;
  }
  
@@ -74783,7 +74784,11 @@ index f21550760..5c57904f7 100644
 +// GGML_CUDA_WIN32_SITE_FLUSH=0 disables this guard for A/B bisection.
 +static void ggml_cuda_win32_comm_register(void * comm_ctx_v);
 +static void ggml_cuda_win32_comm_unregister(void * comm_ctx_v);
++static void ggml_cuda_win32_comm_mark_ar_launched(int slot);
 +// ggml_cuda_win32_flush_active_comm is declared in mm.cuh (called from both this TU and mm.cu).
++bool ggml_cuda_win32_comm_epoch_skip_enabled();
++bool ggml_cuda_win32_flush_active_comm_ex(int kind, int caller_device, void * caller_stream);
++bool ggml_cuda_win32_flush_active_comm_force(int kind);
 +// ggml_cuda_graph_capture_active is defined further down (graph-capture bookkeeping).  Each site
 +// below guards a host block; a capture must never be queried, so the flush tests this first.
 +static bool ggml_cuda_graph_capture_active();
@@ -74800,7 +74805,7 @@ index f21550760..5c57904f7 100644
      cudaError_t err;
      if (ggml_cuda_unified_memory_enabled()) {
          err = cudaMallocManaged(ptr, size);
-@@ -221,7 +627,7 @@ static cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device)
+@@ -221,7 +632,7 @@ static cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device)
          if (err == hipSuccess) {
              // hipMemAdviseSetCoarseGrain is an optional performance hint;
              // ignore errors (e.g. hipErrorInvalidValue on some APU/iGPU configs).
@@ -74809,7 +74814,7 @@ index f21550760..5c57904f7 100644
              (void)hipGetLastError(); // clear any error
          }
  
-@@ -239,6 +645,81 @@ static cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device)
+@@ -239,6 +650,81 @@ static cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device)
      } else {
          err = cudaMalloc(ptr, size);
      }
@@ -74891,7 +74896,7 @@ index f21550760..5c57904f7 100644
      return err;
  }
  
-@@ -274,11 +755,113 @@ static int ggml_cuda_parse_id(const char * devName) {
+@@ -274,11 +760,113 @@ static int ggml_cuda_parse_id(const char * devName) {
  
      return GGML_CUDA_CC_OFFSET_AMD + cc;
  }
@@ -75005,7 +75010,7 @@ index f21550760..5c57904f7 100644
      cudaError_t err = cudaGetDeviceCount(&info.physical_device_count);
      if (err != cudaSuccess) {
          GGML_LOG_ERROR("%s: failed to initialize " GGML_CUDA_NAME ": %s\n", __func__, cudaGetErrorString(err));
-@@ -287,6 +870,44 @@ static ggml_cuda_device_info ggml_cuda_init() {
+@@ -287,6 +875,44 @@ static ggml_cuda_device_info ggml_cuda_init() {
  
      GGML_ASSERT(info.physical_device_count <= GGML_CUDA_MAX_DEVICES);
  
@@ -75050,7 +75055,7 @@ index f21550760..5c57904f7 100644
      // by default expose exactly the physical devices; GGML_CUDA_DEVICES can request a different
      // number of (virtual) devices to emulate multi-GPU systems on a machine with fewer GPUs
      info.device_count = info.physical_device_count;
-@@ -312,18 +933,38 @@ static ggml_cuda_device_info ggml_cuda_init() {
+@@ -312,18 +938,38 @@ static ggml_cuda_device_info ggml_cuda_init() {
      int physical_share_count[GGML_CUDA_MAX_DEVICES] = {};
      GGML_ASSERT(info.device_count == 0 || info.physical_device_count > 0);
      for (int id = 0; id < info.device_count; ++id) {
@@ -75093,7 +75098,7 @@ index f21550760..5c57904f7 100644
      if (info.device_count != info.physical_device_count) {
          GGML_LOG_INFO("%s: emulating %d virtual device(s) on %d physical device(s) (GGML_CUDA_DEVICES)\n",
                        __func__, info.device_count, info.physical_device_count);
-@@ -401,7 +1042,12 @@ static ggml_cuda_device_info ggml_cuda_init() {
+@@ -401,7 +1047,12 @@ static ggml_cuda_device_info ggml_cuda_init() {
  
          int device_vmm = 0;
  
@@ -75107,7 +75112,7 @@ index f21550760..5c57904f7 100644
          CUdevice device;
          CU_CHECK(cuDeviceGet(&device, physical_id));
          CU_CHECK(cuDeviceGetAttribute(&device_vmm, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, device));
-@@ -413,7 +1059,7 @@ static ggml_cuda_device_info ggml_cuda_init() {
+@@ -413,7 +1064,7 @@ static ggml_cuda_device_info ggml_cuda_init() {
              alloc_prop.location.id = physical_id;
              CU_CHECK(cuMemGetAllocationGranularity(&info.devices[id].vmm_granularity, &alloc_prop, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED));
          }
@@ -75116,7 +75121,7 @@ index f21550760..5c57904f7 100644
          info.devices[id].vmm = !!device_vmm;
  
          cudaDeviceProp prop;
-@@ -428,8 +1074,27 @@ static ggml_cuda_device_info ggml_cuda_init() {
+@@ -428,8 +1079,27 @@ static ggml_cuda_device_info ggml_cuda_init() {
  
          info.default_tensor_split[id] = total_vram;
          total_vram += device_vram;
@@ -75145,7 +75150,7 @@ index f21550760..5c57904f7 100644
          info.devices[id].nsm        = prop.multiProcessorCount;
          info.devices[id].smpb       = prop.sharedMemPerBlock;
          info.devices[id].warp_size  = prop.warpSize;
-@@ -452,8 +1117,14 @@ static ggml_cuda_device_info ggml_cuda_init() {
+@@ -452,8 +1122,14 @@ static ggml_cuda_device_info ggml_cuda_init() {
                  info.devices[id].cc += prop.minor * 0x10;
              }
          }
@@ -75162,7 +75167,7 @@ index f21550760..5c57904f7 100644
                        device_vmm ? "yes" : "no", prop.warpSize,
                        device_vram_mib);
  #elif defined(GGML_USE_MUSA)
-@@ -533,10 +1204,17 @@ static ggml_cuda_device_info ggml_cuda_init() {
+@@ -533,10 +1209,17 @@ static ggml_cuda_device_info ggml_cuda_init() {
      // CUBLAS_CHECK(cublasLoggerConfigure(1, 1, 0, nullptr));
  
      if (ggml_cuda_p2p_enabled()) {
@@ -75183,7 +75188,7 @@ index f21550760..5c57904f7 100644
                      continue;
                  }
                  int can_access_peer;
-@@ -556,51 +1234,272 @@ const ggml_cuda_device_info & ggml_cuda_info() {
+@@ -556,51 +1239,272 @@ const ggml_cuda_device_info & ggml_cuda_info() {
      return info;
  }
  
@@ -75462,7 +75467,7 @@ index f21550760..5c57904f7 100644
          }
          if (n_captured > 0) {
              GGML_LOG_DEBUG(GGML_CUDA_NAME " pool[%d]: memory freed, %d captured CUDA graphs must be captured again\n", device, n_captured);
-@@ -614,6 +1513,55 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+@@ -614,6 +1518,55 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
          int nnz = 0;
          size_t max_size = 0;
  #endif
@@ -75518,7 +75523,7 @@ index f21550760..5c57904f7 100644
          size_t best_diff = 1ull << 36;
          int ibest = -1;
          for (int i = 0; i < MAX_BUFFERS; ++i) {
-@@ -631,6 +1579,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+@@ -631,6 +1584,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
                          if (!best_diff) {
                              void * ptr = b.ptr;
                              *actual_size = b.size;
@@ -75526,7 +75531,7 @@ index f21550760..5c57904f7 100644
                              b.ptr = nullptr;
                              b.size = 0;
                              return ptr;
-@@ -643,6 +1592,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+@@ -643,6 +1597,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
              ggml_cuda_buffer& b = buffer_pool[ibest];
              void * ptr = b.ptr;
              *actual_size = b.size;
@@ -75534,7 +75539,7 @@ index f21550760..5c57904f7 100644
              b.ptr = nullptr;
              b.size = 0;
              return ptr;
-@@ -651,23 +1601,79 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+@@ -651,23 +1606,79 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
          size_t look_ahead_size = (size_t) (1.05 * size);
          look_ahead_size = 256 * ((look_ahead_size + 255)/256);
          ggml_cuda_set_device(device);
@@ -75616,7 +75621,7 @@ index f21550760..5c57904f7 100644
  #ifdef DEBUG_CUDA_MALLOC
          GGML_LOG_INFO("%s[%d]: %d buffers, max_size = %u MB, pool_size = %u MB, requested %u MB\n", __func__, device, nnz,
                             (uint32_t)(max_size / 1024 / 1024), (uint32_t)(pool_size / 1024 / 1024), (uint32_t)(size / 1024 / 1024));
-@@ -676,24 +1682,91 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+@@ -676,24 +1687,91 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
      }
  
      void free(void * ptr, size_t size) override {
@@ -75708,7 +75713,7 @@ index f21550760..5c57904f7 100644
  struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
      static const size_t CUDA_POOL_VMM_MAX_SIZE = 1ull << 35; // 32 GB
  
-@@ -702,11 +1775,93 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
+@@ -702,11 +1780,93 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
      CUdeviceptr pool_addr = 0;
      size_t pool_used = 0;
      size_t pool_size = 0;
@@ -75803,7 +75808,7 @@ index f21550760..5c57904f7 100644
  
      explicit ggml_cuda_pool_vmm(int device) :
          device(device),
-@@ -716,6 +1871,9 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
+@@ -716,6 +1876,9 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
  
      ~ggml_cuda_pool_vmm() {
          if (pool_addr != 0) {
@@ -75813,7 +75818,7 @@ index f21550760..5c57904f7 100644
  #if defined(GGML_USE_HIP)
              // Workaround for https://github.com/ROCm/ROCR-Runtime/issues/285
              for (std::pair<CUdeviceptr, size_t> & mapping : mappings) {
-@@ -724,7 +1882,7 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
+@@ -724,7 +1887,7 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
  #else
              CU_CHECK(cuMemUnmap(pool_addr, pool_size));
  #endif
@@ -75822,7 +75827,7 @@ index f21550760..5c57904f7 100644
          }
      }
  
-@@ -736,25 +1894,14 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
+@@ -736,25 +1899,14 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
          size_t avail = pool_size - pool_used;
  
          if (size > avail) {
@@ -75852,7 +75857,7 @@ index f21550760..5c57904f7 100644
  
              // allocate more physical memory
              CUmemAllocationProp prop = {};
-@@ -762,7 +1909,54 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
+@@ -762,7 +1914,54 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
              prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
              prop.location.id = physical_device;
              CUmemGenericAllocationHandle handle;
@@ -75908,7 +75913,7 @@ index f21550760..5c57904f7 100644
  
              // map at the end of the pool
              CUdeviceptr start_ptr = (CUdeviceptr)((char *)(pool_addr) + pool_size);
-@@ -821,6 +2015,9 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
+@@ -821,6 +2020,9 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
  
              // add to the pool
              pool_size += reserve_size;
@@ -75918,7 +75923,7 @@ index f21550760..5c57904f7 100644
  
              //printf("cuda pool[%d]: size increased to %llu MB (reserved %llu MB)\n",
              //       device, (unsigned long long) (pool_size/1024/1024),
-@@ -831,8 +2028,24 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
+@@ -831,8 +2033,24 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
  
          void * ptr = (void *) ((CUdeviceptr)((char *)(pool_addr) + pool_used));
          *actual_size = size;
@@ -75943,7 +75948,7 @@ index f21550760..5c57904f7 100644
  #ifdef DEBUG_CUDA_MALLOC
          printf("cuda pool[%d]: allocated %llu bytes at %llx\n", device, (unsigned long long) size, ptr);
  #endif
-@@ -840,14 +2053,93 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
+@@ -840,14 +2058,93 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
          return ptr;
      }
  
@@ -76038,7 +76043,7 @@ index f21550760..5c57904f7 100644
          GGML_ASSERT(ptr == (void *) ((char *)(pool_addr) + pool_used));
      }
  };
-@@ -877,6 +2169,18 @@ struct ggml_cuda_pool_debug : public ggml_cuda_pool {
+@@ -877,6 +2174,18 @@ struct ggml_cuda_pool_debug : public ggml_cuda_pool {
          return ptr;
      }
  
@@ -76057,7 +76062,7 @@ index f21550760..5c57904f7 100644
      void free(void * ptr, size_t size) override {
          ggml_cuda_set_device(device);
          CUDA_CHECK(cudaFree(ptr));
-@@ -906,7 +2210,11 @@ ggml_backend_cuda_context::ggml_backend_cuda_context(int device) :
+@@ -906,7 +2215,11 @@ ggml_backend_cuda_context::ggml_backend_cuda_context(int device) :
  }
  
  #ifdef USE_CUDA_GRAPH
@@ -76070,7 +76075,7 @@ index f21550760..5c57904f7 100644
      // Give all cached graphs 10s to be reused after an idle period, without updating each graph.
      if (!cuda_graphs.empty() && time_now - last_graph_use_time >= 10'000'000) {
          next_graph_eviction_time = time_now + 10'000'000;
-@@ -917,7 +2225,7 @@ ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(const void * first_node_
+@@ -917,7 +2230,7 @@ ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(const void * first_node_
      if (time_now >= next_graph_eviction_time) {
          next_graph_eviction_time = time_now + 5'000'000;
          for (auto it = cuda_graphs.begin(); it != cuda_graphs.end(); ) {
@@ -76079,7 +76084,7 @@ index f21550760..5c57904f7 100644
                  it = cuda_graphs.erase(it);
              } else {
                  ++it;
-@@ -925,9 +2233,21 @@ ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(const void * first_node_
+@@ -925,9 +2238,21 @@ ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(const void * first_node_
          }
      }
  
@@ -76103,7 +76108,7 @@ index f21550760..5c57904f7 100644
      }
      it->second->last_used_time = time_now;
      return it->second.get();
-@@ -1024,13 +2344,135 @@ static std::mutex ggml_cuda_lock;
+@@ -1024,13 +2349,135 @@ static std::mutex ggml_cuda_lock;
  static std::condition_variable ggml_cuda_lock_cv;
  static std::atomic<int> ggml_cuda_lock_counter;
  
@@ -76239,7 +76244,7 @@ index f21550760..5c57904f7 100644
      for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
          for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
              if (streams[i][j] != nullptr) {
-@@ -1054,9 +2496,66 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+@@ -1054,9 +2501,66 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
  
  // cuda buffer
  
@@ -76306,7 +76311,7 @@ index f21550760..5c57904f7 100644
      std::string name;
  
  #ifdef GGML_USE_HIP
-@@ -1171,18 +2670,52 @@ struct ggml_backend_cuda_buffer_context {
+@@ -1171,18 +2675,52 @@ struct ggml_backend_cuda_buffer_context {
      ~ggml_backend_cuda_buffer_context() {
  #ifdef GGML_USE_HIP
          if (staged_host_buf != nullptr) {
@@ -76360,7 +76365,7 @@ index f21550760..5c57904f7 100644
      delete ctx;
  }
  
-@@ -1211,6 +2744,9 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
+@@ -1211,6 +2749,9 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
          if (padded_size > original_size) {
              ggml_cuda_set_device(ctx->device);
              CUDA_CHECK(cudaMemsetAsync((char *)tensor->data + original_size, 0, padded_size - original_size, cudaStreamPerThread));
@@ -76370,7 +76375,7 @@ index f21550760..5c57904f7 100644
              CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
          }
      }
-@@ -1221,78 +2757,804 @@ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer,
+@@ -1221,78 +2762,804 @@ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer,
      ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
  
      ggml_cuda_set_device(ctx->device);
@@ -77224,7 +77229,7 @@ index f21550760..5c57904f7 100644
              data[i],
              sizes[i],
              cudaMemcpyHostToDevice,
-@@ -1303,9 +3565,15 @@ static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer,
+@@ -1303,9 +3570,15 @@ static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer,
  }
  
  static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer, const struct ggml_tensor * const * tensors, void * const * data, const size_t * offsets, const size_t * sizes, size_t n_tensors) {
@@ -77240,7 +77245,7 @@ index f21550760..5c57904f7 100644
  
      if (!ggml_cuda_pinned_memory_disabled() &&
              ggml_cuda_get_tensor_n(ctx->device, tensors, data, offsets, sizes, n_tensors)) {
-@@ -1327,10 +3595,143 @@ static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer,
+@@ -1327,10 +3600,143 @@ static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer,
      CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
  }
  
@@ -77384,7 +77389,7 @@ index f21550760..5c57904f7 100644
          // compare the backing physical devices: distinct virtual devices may share one physical GPU,
          // in which case a same-device copy (not a peer copy) is required
          const int src_physical = ggml_cuda_get_physical_device(src_ctx->device);
-@@ -1341,9 +3742,20 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
+@@ -1341,9 +3747,20 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
  #ifdef GGML_CUDA_NO_PEER_COPY
              return false;
  #else
@@ -77406,7 +77411,7 @@ index f21550760..5c57904f7 100644
          CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
          return true;
      }
-@@ -1353,6 +3765,9 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
+@@ -1353,6 +3770,9 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
  }
  
  static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, const struct ggml_tensor * const * srcs, struct ggml_tensor * const * dsts, size_t n_tensors) {
@@ -77416,7 +77421,7 @@ index f21550760..5c57904f7 100644
      ggml_backend_cuda_buffer_context * dst_ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
  
      for (size_t i = 0; i < n_tensors; i++) {
-@@ -1391,11 +3806,30 @@ static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer,
+@@ -1391,11 +3811,30 @@ static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer,
  #ifdef GGML_CUDA_NO_PEER_COPY
              GGML_ABORT("peer copy not supported");
  #else
@@ -77448,7 +77453,7 @@ index f21550760..5c57904f7 100644
      CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
      return true;
  }
-@@ -1404,6 +3838,10 @@ static void ggml_backend_cuda_buffer_clear(ggml_backend_buffer_t buffer, uint8_t
+@@ -1404,6 +3843,10 @@ static void ggml_backend_cuda_buffer_clear(ggml_backend_buffer_t buffer, uint8_t
      ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
  
      ggml_cuda_set_device(ctx->device);
@@ -77459,7 +77464,7 @@ index f21550760..5c57904f7 100644
      CUDA_CHECK(cudaMemsetAsync(ctx->dev_ptr, value, buffer->size, cudaStreamPerThread));
      CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
  }
-@@ -1423,14 +3861,26 @@ static const ggml_backend_buffer_i ggml_backend_cuda_buffer_interface = {
+@@ -1423,14 +3866,26 @@ static const ggml_backend_buffer_i ggml_backend_cuda_buffer_interface = {
      /* .set_tensor_n    = */ ggml_backend_cuda_buffer_set_tensor_n,
      /* .get_tensor_n    = */ ggml_backend_cuda_buffer_get_tensor_n,
      /* .cpy_tensor_n    = */ ggml_backend_cuda_buffer_cpy_tensor_n,
@@ -77486,7 +77491,7 @@ index f21550760..5c57904f7 100644
  static const char * ggml_backend_cuda_buffer_type_get_name(ggml_backend_buffer_type_t buft) {
      ggml_backend_cuda_buffer_type_context * ctx = (ggml_backend_cuda_buffer_type_context *)buft->context;
  
-@@ -1447,9 +3897,11 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_bac
+@@ -1447,9 +3902,11 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_bac
      ggml_cuda_set_device(buft_ctx->device);
  
      void * dev_ptr;
@@ -77499,7 +77504,7 @@ index f21550760..5c57904f7 100644
          (void)cudaGetLastError();
          GGML_LOG_ERROR("%s: allocating %.2f MiB on device %d: cudaMalloc failed: %s\n", __func__, size / 1024.0 / 1024.0, buft_ctx->device, cudaGetErrorString(err));
          return nullptr;
-@@ -1460,6 +3912,129 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_bac
+@@ -1460,6 +3917,129 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_bac
      return ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, size);
  }
  
@@ -77629,7 +77634,7 @@ index f21550760..5c57904f7 100644
  static size_t ggml_backend_cuda_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
      return 128;
  
-@@ -1485,8 +4060,8 @@ static size_t ggml_backend_cuda_buffer_type_get_alloc_size(ggml_backend_buffer_t
+@@ -1485,8 +4065,8 @@ static size_t ggml_backend_cuda_buffer_type_get_alloc_size(ggml_backend_buffer_t
      return size;
  }
  
@@ -77640,7 +77645,7 @@ index f21550760..5c57904f7 100644
      /* .alloc_buffer        = */ ggml_backend_cuda_buffer_type_alloc_buffer,
      /* .alloc_buffer_n      = */ NULL,
      /* .get_alignment       = */ ggml_backend_cuda_buffer_type_get_alignment,
-@@ -1494,6 +4069,9 @@ static const ggml_backend_buffer_type_i ggml_backend_cuda_buffer_type_interface
+@@ -1494,6 +4074,9 @@ static const ggml_backend_buffer_type_i ggml_backend_cuda_buffer_type_interface
      /* .get_alloc_size      = */ ggml_backend_cuda_buffer_type_get_alloc_size,
      /* .get_alloc_size_n    = */ NULL,
      /* .is_host             = */ NULL,
@@ -77650,7 +77655,7 @@ index f21550760..5c57904f7 100644
  };
  
  ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
-@@ -1510,10 +4088,28 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
+@@ -1510,10 +4093,28 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
  
      if (!ggml_backend_cuda_buffer_type_initialized) {
          for (int i = 0; i < ggml_backend_cuda_get_device_count(); i++) {
@@ -77681,7 +77686,7 @@ index f21550760..5c57904f7 100644
              };
          }
          ggml_backend_cuda_buffer_type_initialized = true;
-@@ -1522,1551 +4118,11275 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
+@@ -1522,1551 +4123,11395 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
      return &ggml_backend_cuda_buffer_types[device];
  }
  
@@ -78536,7 +78541,7 @@ index f21550760..5c57904f7 100644
 +        if (m.faults == 1) {
 +            GGML_LOG_WARN("%s: device %d: the KV stage mirror refuses to fill (LLAMA_KV_STAGE_MIRROR_FAULT); the "
 +                          "stage declines and the run keeps the in-place read\n", __func__, ctx->device);
-         }
++        }
 +        return false;
 +    }
 +    if (!ggml_cuda_kv_stage_seg_grow(s, to, (size_t) t.ne2, ctx->device, &m.pinned)) {
@@ -78546,7 +78551,7 @@ index f21550760..5c57904f7 100644
 +            GGML_LOG_WARN("%s: device %d: the KV stage mirror cannot pin %.2f MiB more (pinned %.2f MiB); the stage "
 +                          "declines and the run keeps the in-place read\n", __func__, ctx->device,
 +                          (double) (to*(size_t) t.ne2) / 1048576.0, (double) m.pinned / 1048576.0);
-+        }
+         }
 +        return false;
      }
  
@@ -79211,8 +79216,9 @@ index f21550760..5c57904f7 100644
 +    ctx->kv_stage->dirty = true;
 +    ctx->kv_stage->gen++;
 +    ggml_cuda_graph_mem_freed(ctx->device);
-+}
-+
+ }
+ 
+-//static bool ggml_backend_buffer_is_cuda_host(ggml_backend_buffer_t buffer) {
 +// The cache reports the first cell its batch writes before growing.  A write into the spilled prefix makes
 +// the mirror stale: mark it dirty (bumping the content generation so no ready slot may be served) and tell
 +// this batch's grow to skip its mirror fill, so the batch reads the region in place.  The next batch that
@@ -81225,6 +81231,7 @@ index f21550760..5c57904f7 100644
 +    try_allreduce_fn            try_allreduce = nullptr;
 +
 +    ggml_cuda_ar_pipeline *     ar_pipeline = nullptr;
++    int                         win32_slot  = -1;
 +
 +    // Number of ranks in the communicator when each rank is a separate process. Zero unless
 +    // comm_init_rank created this context.
@@ -81609,7 +81616,13 @@ index f21550760..5c57904f7 100644
 +        GGML_ASSERT((ggml_nbytes(tensors[i]) & 0xF) == 0);
 +    }
 +
-+    return ggml_cuda_ar_allreduce(comm_ctx->ar_pipeline, comm_ctx->backends.data(), tensors);
++    const bool ok = ggml_cuda_ar_allreduce(comm_ctx->ar_pipeline, comm_ctx->backends.data(), tensors);
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++    if (ok) {
++        ggml_cuda_win32_comm_mark_ar_launched(comm_ctx->win32_slot);
++    }
++#endif
++    return ok;
 +}
 +
 +// ---------------------------------------------------------------------------
@@ -84524,6 +84537,13 @@ index f21550760..5c57904f7 100644
 +        fn != ggml_backend_cuda_comm_try_allreduce_internal) {
 +        ok = ggml_backend_cuda_comm_try_allreduce_internal(comm_ctx, tensors);
 +    }
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++    // The internal pipeline marks its own launches; mark the other large-tensor arms too so the
++    // blocking-site epoch skip never treats a CE/NCCL/mixed/multi-ar launch as clean.
++    if (ok && fn != ggml_backend_cuda_comm_try_allreduce_internal) {
++        ggml_cuda_win32_comm_mark_ar_launched(comm_ctx->win32_slot);
++    }
++#endif
 +    ggml_backend_cuda_comm_bracket_out(comm_ctx);
 +    return ok;
 +}
@@ -84533,32 +84553,18 @@ index f21550760..5c57904f7 100644
 +// A rank whose spin-barrier kernels are still in that buffer makes a caller that blocks on another rank wait for ever.
 +// The meta backend blocks on rank 0 first, so queue every rank before it starts.
 +// The cost is one non-blocking query per rank, and a platform that submits at once has nothing to do.
-+static void ggml_backend_cuda_comm_flush(void * comm_ctx_v) {
-+    if (comm_ctx_v == nullptr) {
-+        return;
-+    }
-+    auto * comm_ctx = static_cast<ggml_backend_cuda_comm_context *>(comm_ctx_v);
-+    if (comm_ctx->ar_pipeline == nullptr) {
-+        return;   // no internal pipeline, so no spin barrier to release
-+    }
-+    for (size_t i = 0; i < comm_ctx->backends.size(); ++i) {
-+        if (comm_ctx->backends[i] == nullptr) {
-+            continue;
-+        }
-+        auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(comm_ctx->backends[i]->context);
-+        ggml_cuda_set_device(cuda_ctx->device);
-+        const hipError_t qerr = hipStreamQuery(cuda_ctx->stream());
-+        if (qerr != hipSuccess && qerr != hipErrorNotReady) {
-+            CUDA_CHECK(qerr);
-+        }
-+    }
-+}
-+
 +static constexpr int GGML_CUDA_WIN32_COMM_MAX = 8;
 +static std::mutex    g_win32_comm_mtx;
 +static void *        g_win32_comms[GGML_CUDA_WIN32_COMM_MAX] = {};
 +static std::atomic<int>      g_win32_comm_count{0};
 +static std::atomic<uint64_t> g_win32_site_flushes[3] = {};
++static wddm_comm_epoch_registry<GGML_CUDA_WIN32_COMM_MAX> g_win32_comm_epochs;
++static std::atomic<uint64_t> g_win32_site_flush_skipped_clean{0};
++static std::atomic<uint64_t> g_win32_site_flush_stream_merged{0};
++
++static void ggml_cuda_win32_comm_mark_ar_launched(int slot) {
++    (void) g_win32_comm_epochs.mark_ar_launched(slot);
++}
 +
 +static bool ggml_cuda_win32_site_flush_enabled() {
 +    static const bool on = [] {
@@ -84568,19 +84574,79 @@ index f21550760..5c57904f7 100644
 +    return on;
 +}
 +
++bool ggml_cuda_win32_comm_epoch_skip_enabled() {
++    static const bool on = [] {
++        const char * e = getenv("GGML_CUDA_WIN32_COMM_EPOCH_SKIP");
++        return e == nullptr || atoi(e) != 0;
++    }();
++    return on;
++}
++
++static bool ggml_backend_cuda_comm_flush_streams(void * comm_ctx_v, int caller_device, void * caller_stream) {
++    if (comm_ctx_v == nullptr) {
++        return false;
++    }
++    auto * comm_ctx = static_cast<ggml_backend_cuda_comm_context *>(comm_ctx_v);
++    if (comm_ctx->ar_pipeline == nullptr) {
++        return false;   // no internal pipeline, so no spin barrier to release
++    }
++    bool caller_stream_flushed = false;
++    for (size_t i = 0; i < comm_ctx->backends.size(); ++i) {
++        if (comm_ctx->backends[i] == nullptr) {
++            continue;
++        }
++        auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(comm_ctx->backends[i]->context);
++        ggml_cuda_set_device(cuda_ctx->device);
++        const cudaStream_t rank_stream = cuda_ctx->stream();
++        const hipError_t qerr = hipStreamQuery(rank_stream);
++        if (qerr != hipSuccess && qerr != hipErrorNotReady) {
++            CUDA_CHECK(qerr);
++        }
++        if (caller_device >= 0 && caller_stream != nullptr &&
++            cuda_ctx->device == caller_device && (void *) rank_stream == caller_stream) {
++            caller_stream_flushed = true;
++        }
++    }
++    return caller_stream_flushed;
++}
++
++static void ggml_backend_cuda_comm_flush(void * comm_ctx_v) {
++    if (comm_ctx_v == nullptr) {
++        return;
++    }
++    auto * comm_ctx = static_cast<ggml_backend_cuda_comm_context *>(comm_ctx_v);
++    if (comm_ctx->ar_pipeline == nullptr) {
++        return;   // no internal pipeline, so no spin barrier to release
++    }
++    const int slot = comm_ctx->win32_slot;
++    // Snapshot-Flush-Advance scoped strictly to this domain's own slot so a single-domain
++    // flush never advances another domain's watermark or clears another domain's dirty bit.
++    const uint64_t snap = (slot >= 0 && slot < GGML_CUDA_WIN32_COMM_MAX)
++        ? g_win32_comm_epochs.read_flush_snapshot(slot)
++        : 0u;
++    (void) ggml_backend_cuda_comm_flush_streams(comm_ctx_v, -1, nullptr);
++    if (slot >= 0 && slot < GGML_CUDA_WIN32_COMM_MAX) {
++        g_win32_comm_epochs.advance_flushed(slot, snap);
++    }
++}
++
 +static void ggml_cuda_win32_comm_register(void * comm_ctx_v) {
 +    if (comm_ctx_v == nullptr) {
 +        return;
 +    }
++    auto * comm_ctx = static_cast<ggml_backend_cuda_comm_context *>(comm_ctx_v);
 +    std::lock_guard<std::mutex> lock(g_win32_comm_mtx);
 +    for (int i = 0; i < GGML_CUDA_WIN32_COMM_MAX; ++i) {
 +        if (g_win32_comms[i] == comm_ctx_v) {
++            comm_ctx->win32_slot = i;
 +            return;
 +        }
 +    }
 +    for (int i = 0; i < GGML_CUDA_WIN32_COMM_MAX; ++i) {
 +        if (g_win32_comms[i] == nullptr) {
++            g_win32_comm_epochs.register_slot(i);
 +            g_win32_comms[i] = comm_ctx_v;
++            comm_ctx->win32_slot = i;
 +            g_win32_comm_count.fetch_add(1, std::memory_order_release);
 +            const bool site_on = ggml_cuda_win32_site_flush_enabled();
 +            const char * ar_env = getenv("GGML_CUDA_AR_WIN32_FLUSH");
@@ -84610,6 +84676,7 @@ index f21550760..5c57904f7 100644
 +    if (comm_ctx_v == nullptr) {
 +        return;
 +    }
++    auto * comm_ctx = static_cast<ggml_backend_cuda_comm_context *>(comm_ctx_v);
 +    bool removed = false;
 +    int remaining = -1;
 +    {
@@ -84617,6 +84684,8 @@ index f21550760..5c57904f7 100644
 +        for (int i = 0; i < GGML_CUDA_WIN32_COMM_MAX; ++i) {
 +            if (g_win32_comms[i] == comm_ctx_v) {
 +                g_win32_comms[i] = nullptr;
++                g_win32_comm_epochs.unregister_slot(i);
++                comm_ctx->win32_slot = -1;
 +                remaining = g_win32_comm_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
 +                removed = true;
 +                break;
@@ -84625,19 +84694,29 @@ index f21550760..5c57904f7 100644
 +    }
 +    // Print process-global counters once when the last active domain tears down.
 +    if (removed && remaining == 0) {
-+        const uint64_t n_alloc  = g_win32_site_flushes[0].exchange(0, std::memory_order_relaxed);
-+        const uint64_t n_sync   = g_win32_site_flushes[1].exchange(0, std::memory_order_relaxed);
-+        const uint64_t n_cublas = g_win32_site_flushes[2].exchange(0, std::memory_order_relaxed);
-+        const uint64_t total    = n_alloc + n_sync + n_cublas;
-+        GGML_LOG_INFO("%s: Windows WDDM blocking-site comm_flush census: enabled=%d, %llu flush(es) "
-+                      "(alloc=%llu, sync=%llu, cublas=%llu)\n",
++        const uint64_t n_alloc   = g_win32_site_flushes[0].exchange(0, std::memory_order_relaxed);
++        const uint64_t n_sync    = g_win32_site_flushes[1].exchange(0, std::memory_order_relaxed);
++        const uint64_t n_cublas  = g_win32_site_flushes[2].exchange(0, std::memory_order_relaxed);
++        const uint64_t n_skipped = g_win32_site_flush_skipped_clean.exchange(0, std::memory_order_relaxed);
++        const uint64_t n_merged  = g_win32_site_flush_stream_merged.exchange(0, std::memory_order_relaxed);
++        const uint64_t total     = n_alloc + n_sync + n_cublas;
++        GGML_LOG_INFO("%s: Windows WDDM blocking-site comm_flush census: enabled=%d, epoch_skip=%d, "
++                      "%llu flush(es) (alloc=%llu, sync=%llu, cublas=%llu), "
++                      "skipped_clean=%llu, stream_merged=%llu\n",
 +                      __func__, ggml_cuda_win32_site_flush_enabled() ? 1 : 0,
++                      ggml_cuda_win32_comm_epoch_skip_enabled() ? 1 : 0,
 +                      (unsigned long long) total, (unsigned long long) n_alloc,
-+                      (unsigned long long) n_sync, (unsigned long long) n_cublas);
++                      (unsigned long long) n_sync, (unsigned long long) n_cublas,
++                      (unsigned long long) n_skipped, (unsigned long long) n_merged);
 +    }
 +}
 +
-+void ggml_cuda_win32_flush_active_comm(int kind) {
++static bool ggml_cuda_win32_flush_active_comm_impl(
++        int kind, int caller_device, void * caller_stream, bool force,
++        bool * did_flush_out = nullptr) {
++    if (did_flush_out != nullptr) {
++        *did_flush_out = false;
++    }
 +    // NEVER inside a graph capture.  hipStreamQuery on a capturing stream returns
 +    // hipErrorStreamCaptureUnsupported and INVALIDATES the capture (measured on ROCm 10.2 in
 +    // hipStreamCaptureModeRelaxed, the mode this backend captures with; EndCapture then answers
@@ -84646,13 +84725,21 @@ index f21550760..5c57904f7 100644
 +    // ggml_cuda_pool_leg::alloc's `capturing` branch calls ggml_cuda_device_malloc, which is the
 +    // first site below.  The pool's own cache flush carries the same guard 20 lines up, for the
 +    // same reason; this is the one place that has to hold it for every site.
-+    if (!ggml_cuda_win32_site_flush_enabled() || ggml_cuda_graph_capture_active() ||
-+        g_win32_comm_count.load(std::memory_order_acquire) == 0) {
-+        return;
++    const bool site_on      = ggml_cuda_win32_site_flush_enabled();
++    const bool capturing    = ggml_cuda_graph_capture_active();
++    const int  active_comms = g_win32_comm_count.load(std::memory_order_acquire);
++    if (!site_on || capturing || active_comms <= 0) {
++        return false;
++    }
++    const bool epoch_skip = ggml_cuda_win32_comm_epoch_skip_enabled();
++    if (!force && !g_win32_comm_epochs.needs_flush(
++            static_cast<uint64_t>(active_comms), site_on, capturing, epoch_skip)) {
++        g_win32_site_flush_skipped_clean.fetch_add(1u, std::memory_order_relaxed);
++        return false;
 +    }
 +    thread_local bool in_flush = false;
 +    if (in_flush) {
-+        return;
++        return false;
 +    }
 +    in_flush = true;
 +    // Hold g_win32_comm_mtx across the flush so a concurrent comm_unregister cannot destroy
@@ -84660,24 +84747,63 @@ index f21550760..5c57904f7 100644
 +    // physical HIP ordinal space (hipGetDevice / hipSetDevice) to remain safe under per-arch
 +    // device-table remapping.
 +    std::lock_guard<std::mutex> lock(g_win32_comm_mtx);
++    const bool flush_all = force || !epoch_skip;
++    if (!flush_all && !g_win32_comm_epochs.any_dirty()) {
++        g_win32_site_flush_skipped_clean.fetch_add(1u, std::memory_order_relaxed);
++        in_flush = false;
++        return false;
++    }
 +    int prev_phys = -1;
 +    (void) hipGetDevice(&prev_phys);
 +    bool flushed = false;
++    bool caller_stream_flushed = false;
 +    for (int i = 0; i < GGML_CUDA_WIN32_COMM_MAX; ++i) {
-+        if (g_win32_comms[i] != nullptr) {
-+            ggml_backend_cuda_comm_flush(g_win32_comms[i]);
-+            flushed = true;
++        if (g_win32_comms[i] == nullptr) {
++            continue;
 +        }
++        if (!flush_all && !g_win32_comm_epochs.is_slot_dirty(i)) {
++            continue;
++        }
++        const uint64_t snap = g_win32_comm_epochs.read_flush_snapshot(i);
++        if (ggml_backend_cuda_comm_flush_streams(g_win32_comms[i], caller_device, caller_stream)) {
++            caller_stream_flushed = true;
++        }
++        g_win32_comm_epochs.advance_flushed(i, snap);
++        flushed = true;
 +    }
 +    if (flushed) {
++        if (did_flush_out != nullptr) {
++            *did_flush_out = true;
++        }
 +        if (prev_phys >= 0) {
 +            (void) hipSetDevice(prev_phys);
 +        }
 +        if (kind >= 0 && kind < 3) {
-+            g_win32_site_flushes[kind].fetch_add(1, std::memory_order_relaxed);
++            g_win32_site_flushes[kind].fetch_add(1u, std::memory_order_relaxed);
 +        }
++    } else if (!flush_all) {
++        g_win32_site_flush_skipped_clean.fetch_add(1u, std::memory_order_relaxed);
 +    }
 +    in_flush = false;
++    if (caller_stream_flushed && !wddm_remap_should_stream_flush(caller_stream_flushed, epoch_skip)) {
++        g_win32_site_flush_stream_merged.fetch_add(1u, std::memory_order_relaxed);
++        return true;
++    }
++    return false;
++}
++
++bool ggml_cuda_win32_flush_active_comm_ex(int kind, int caller_device, void * caller_stream) {
++    return ggml_cuda_win32_flush_active_comm_impl(kind, caller_device, caller_stream, /*force=*/false);
++}
++
++bool ggml_cuda_win32_flush_active_comm_force(int kind) {
++    bool did_flush = false;
++    (void) ggml_cuda_win32_flush_active_comm_impl(kind, -1, nullptr, /*force=*/true, &did_flush);
++    return did_flush;
++}
++
++void ggml_cuda_win32_flush_active_comm(int kind) {
++    (void) ggml_cuda_win32_flush_active_comm_ex(kind, -1, nullptr);
 +}
 +#endif // defined(_WIN32) && defined(GGML_USE_HIP)
 +
@@ -85419,9 +85545,9 @@ index f21550760..5c57904f7 100644
 +    }
 +
 +    return &bufts[device];
- }
- 
- //static bool ggml_backend_buffer_is_cuda_host(ggml_backend_buffer_t buffer) {
++}
++
++//static bool ggml_backend_buffer_is_cuda_host(ggml_backend_buffer_t buffer) {
  //    return buffer->buft->iface.get_name == ggml_backend_cuda_host_buffer_type_name;
  //}
  
@@ -90261,7 +90387,7 @@ index f21550760..5c57904f7 100644
                                  !ggml_cuda_fusion_stats_enabled(cuda_ctx->device);
  #else
      const bool use_cuda_graph = false;
-@@ -3074,10 +15394,6 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -3074,10 +15519,6 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
      GGML_UNUSED(cgraph);
  #endif
  
@@ -90272,7 +90398,7 @@ index f21550760..5c57904f7 100644
      ggml_cuda_stream_context & stream_context = cuda_ctx->stream_context();
      stream_context.reset();
  
-@@ -3173,6 +15489,8 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -3173,6 +15614,8 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
              }
  
              GGML_ASSERT(nodes_per_branch.size() == (size_t) count);
@@ -90281,7 +90407,7 @@ index f21550760..5c57904f7 100644
  
              //find the join point
              const ggml_tensor * join_node = nullptr;
-@@ -3226,11 +15544,33 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -3226,11 +15669,33 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                  concurrent_event.join_node = join_node;
  
                  for (size_t branch_idx = 0; branch_idx < nodes_per_branch.size(); branch_idx++) {
@@ -90316,7 +90442,7 @@ index f21550760..5c57904f7 100644
                  int fork_node_idx = node_indices[root_node];
                  int join_node_idx = node_indices[join_node];
  
-@@ -3303,6 +15643,16 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -3303,6 +15768,16 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
      }
  }
  
@@ -90333,7 +90459,7 @@ index f21550760..5c57904f7 100644
  // graph_optimize with the MMVQ group reorder, which GGML_CUDA_DISABLE_FUSION=1 turns off
  static void ggml_backend_cuda_graph_optimize_mmvq_groups(ggml_backend_t backend, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
      ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
-@@ -3335,12 +15685,65 @@ static const ggml_backend_i ggml_backend_cuda_interface = {
+@@ -3335,12 +15810,65 @@ static const ggml_backend_i ggml_backend_cuda_interface = {
      /* .graph_compute           = */ ggml_backend_cuda_graph_compute,
      /* .event_record            = */ ggml_backend_cuda_event_record,
      /* .event_wait              = */ ggml_backend_cuda_event_wait,
@@ -90401,7 +90527,7 @@ index f21550760..5c57904f7 100644
  }
  
  bool ggml_backend_is_cuda(ggml_backend_t backend) {
-@@ -3361,6 +15764,14 @@ static std::string ggml_cuda_device_description(int device) {
+@@ -3361,6 +15889,14 @@ static std::string ggml_cuda_device_description(int device) {
          description += " (dev p" + std::to_string(info.devices[device].physical_device) +
                         "/v" + std::to_string(info.devices[device].virtual_index) + ")";
      }
@@ -90416,7 +90542,7 @@ index f21550760..5c57904f7 100644
      return description;
  }
  
-@@ -3385,39 +15796,22 @@ void ggml_backend_cuda_get_device_memory(int device, size_t * free, size_t * tot
+@@ -3385,39 +15921,22 @@ void ggml_backend_cuda_get_device_memory(int device, size_t * free, size_t * tot
      *total /= share_count;
  }
  
@@ -90462,7 +90588,7 @@ index f21550760..5c57904f7 100644
  }
  
  
-@@ -3601,11 +15995,18 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_device_get_buffer_type(ggml_
+@@ -3601,11 +16120,18 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_device_get_buffer_type(ggml_
  }
  
  static ggml_backend_buffer_type_t ggml_backend_cuda_device_get_host_buffer_type(ggml_backend_dev_t dev) {
@@ -90483,7 +90609,7 @@ index f21550760..5c57904f7 100644
  static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
      ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
  
-@@ -3680,32 +16081,29 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -3680,32 +16206,29 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                  if (a->nb[0] != ggml_element_size(a) || b->nb[0] != ggml_element_size(b)) {
                      return false; // TODO this could in principle be implemented though currently there is no use case.
                  }
@@ -90524,7 +90650,7 @@ index f21550760..5c57904f7 100644
                          /*mul_mat_id =*/ true);
                  if (prec_src1 == GGML_PREC_F32 && !fp8_id_mmvf && (op->op == GGML_OP_MUL_MAT_ID || !f32_src1_ok || a->type != GGML_TYPE_F32)) {
                      return false;
-@@ -3766,6 +16164,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -3766,6 +16289,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
              return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32;
          case GGML_OP_GET_ROWS:
              {
@@ -90534,7 +90660,7 @@ index f21550760..5c57904f7 100644
                  switch (op->src[0]->type) {
                      case GGML_TYPE_F16:
                      case GGML_TYPE_F32:
-@@ -3794,6 +16195,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -3794,6 +16320,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                      case GGML_TYPE_IQ4_XS:
                          return true;
                      case GGML_TYPE_IQ4_NL:
@@ -90544,7 +90670,7 @@ index f21550760..5c57904f7 100644
                      case GGML_TYPE_MXFP4:
                      case GGML_TYPE_TQ1_0:
                      case GGML_TYPE_TQ2_0:
-@@ -3895,6 +16299,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -3895,6 +16424,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
              }
          case GGML_OP_DUP:
                  return true;
@@ -90555,7 +90681,7 @@ index f21550760..5c57904f7 100644
          case GGML_OP_ARGMAX:
              return op->src[0]->type == GGML_TYPE_F32 && op->src[0]->ne[0] <= INT32_MAX - 1024;
          case GGML_OP_COUNT_EQUAL:
-@@ -4125,16 +16533,85 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -4125,16 +16658,85 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
              return (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_BF16) &&
                  op->src[0]->type == op->type && op->src[1]->type == op->type && op->src[2]->type == op->type &&
                  (op->src[3] == nullptr || op->src[3]->type == op->type);
@@ -90644,7 +90770,7 @@ index f21550760..5c57904f7 100644
          case GGML_OP_TRI:
              return true;
          case GGML_OP_DIAG:
-@@ -4143,6 +16620,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -4143,6 +16745,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
              return true;
          case GGML_OP_LIGHTNING_INDEXER:
              return ggml_cuda_lightning_indexer_supported(dev_ctx->device, op);
@@ -90653,7 +90779,7 @@ index f21550760..5c57904f7 100644
          case GGML_OP_TOP_K_MASK:
              return op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32;
          case GGML_OP_CUSTOM:
-@@ -4154,67 +16633,1014 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -4154,67 +16758,1014 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
              return true;
  #endif // defined(GGML_USE_HIP) || defined(GGML_USE_MUSA) || defined(GGML_USE_HGGC)
  
@@ -91705,7 +91831,7 @@ index f21550760..5c57904f7 100644
  }
  
  static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
-@@ -4233,6 +17659,44 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
+@@ -4233,6 +17784,44 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
      /* .event_new               = */ ggml_backend_cuda_device_event_new,
      /* .event_free              = */ ggml_backend_cuda_device_event_free,
      /* .event_synchronize       = */ ggml_backend_cuda_device_event_synchronize,
@@ -91750,7 +91876,7 @@ index f21550760..5c57904f7 100644
  };
  
  // backend reg
-@@ -4323,6 +17787,71 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
+@@ -4323,6 +17912,71 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
      GGML_UNUSED(reg);
  }
  
@@ -91822,7 +91948,7 @@ index f21550760..5c57904f7 100644
  static void * ggml_backend_cuda_fusion_get(ggml_backend_dev_t dev) {
      ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
      return ggml_cuda_fusion_info_get(dev_ctx->device);
-@@ -4344,8 +17873,83 @@ static void ggml_backend_cuda_fusion_set_enabled(void * finfo, bool enabled) {
+@@ -4344,8 +17998,83 @@ static void ggml_backend_cuda_fusion_set_enabled(void * finfo, bool enabled) {
      ggml_cuda_fusion_info_set_enabled((struct ggml_cuda_fusion_info *) finfo, enabled);
  }
  
@@ -91906,7 +92032,7 @@ index f21550760..5c57904f7 100644
      if (strcmp(name, "ggml_backend_fusion_get") == 0) {
          return (void *) ggml_backend_cuda_fusion_get;
      }
-@@ -4364,17 +17968,38 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
+@@ -4364,17 +18093,38 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
      if (strcmp(name, "ggml_backend_comm_init") == 0) {
          return (void *)ggml_backend_cuda_comm_init;
      }
@@ -91945,7 +92071,7 @@ index f21550760..5c57904f7 100644
      if (strcmp(name, "ggml_backend_register_host_buffer") == 0) {
          return (void *)ggml_backend_cuda_register_host_buffer;
      }
-@@ -4403,6 +18028,7 @@ ggml_backend_reg_t ggml_backend_cuda_reg() {
+@@ -4403,6 +18153,7 @@ ggml_backend_reg_t ggml_backend_cuda_reg() {
          static std::mutex mutex;
          std::lock_guard<std::mutex> lock(mutex);
          if (!initialized) {
@@ -91953,7 +92079,7 @@ index f21550760..5c57904f7 100644
              ggml_backend_cuda_reg_context * ctx = new ggml_backend_cuda_reg_context;
              const int min_batch_size = ggml_cuda_op_offload_min_batch();
  
-@@ -4410,11 +18036,36 @@ ggml_backend_reg_t ggml_backend_cuda_reg() {
+@@ -4410,11 +18161,36 @@ ggml_backend_reg_t ggml_backend_cuda_reg() {
              const bool virtual_devices = info.device_count > info.physical_device_count;
  
              for (int i = 0; i < info.device_count; i++) {
@@ -91991,7 +92117,7 @@ index f21550760..5c57904f7 100644
                  dev_ctx->description = ggml_cuda_device_description(i);
  
                  char pci_bus_id[32] = {};
-@@ -4462,6 +18113,24 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
+@@ -4462,6 +18238,24 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
          return nullptr;
      }
  
@@ -92016,7 +92142,7 @@ index f21550760..5c57904f7 100644
      ggml_backend_t cuda_backend = new ggml_backend {
          /* .guid    = */ ggml_backend_cuda_guid(),
          /* .iface   = */ ggml_backend_cuda_interface,
-@@ -4472,4 +18141,21 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
+@@ -4472,4 +18266,21 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
      return cuda_backend;
  }
  
@@ -156891,10 +157017,10 @@ index 000000000..f91dcc1f5
 +}
 diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
 new file mode 100644
-index 000000000..44aa607c9
+index 000000000..26ce3961f
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
-@@ -0,0 +1,27178 @@
+@@ -0,0 +1,27371 @@
 +#include "common-context.cuh"
 +// wip/moe-expert-cache — Phase 1a foundation.  See moe-expert-cache.h for the contract.
 +
@@ -156905,6 +157031,7 @@ index 000000000..44aa607c9
 +#include "moe-arena-fit-plan.h"
 +#include "moe-split-prefill-plan.h"
 +#include "moe-host-pool-overflow-plan.h"
++#include "moe-wddm-remap-plan.h"
 +#include "ggml-cuda-moe-cache-hooks.cuh"   // wip/flash-next-prefill: ggml_cuda_device_h2d_gbps()
 +#include "gtt-expert-store.cuh"
 +#include "ggml-cuda-vmm.h"
@@ -157055,6 +157182,9 @@ index 000000000..44aa607c9
 +// rather than the ROCm/TheRock runtime shipped beside the binary (issue #278, r233).
 +bool    ggml_hip_runtime_module_info(char * path_out, size_t path_cap, bool * system_dir_out, int * version_out);
 +void    ggml_cuda_win32_flush_active_comm(int kind);
++bool    ggml_cuda_win32_flush_active_comm_ex(int kind, int caller_device, void * caller_stream);
++bool    ggml_cuda_win32_flush_active_comm_force(int kind);
++bool    ggml_cuda_win32_comm_epoch_skip_enabled();
 +#endif
 +
 +namespace {
@@ -157295,13 +157425,17 @@ index 000000000..44aa607c9
 +    int32_t *   dr_lag_dev  = nullptr;
 +    moe_cuda_event_t dr_map_ev;
 +    moe_cuda_event_t dr_lag_ev;
++    moe_cuda_event_t dr_remap_ev;
 +    int64_t     dr_lag_n    = 0;
 +    int64_t     dr_lag_nused = 0;   // n_used of the lagged call (its decay_call_locked step)
 +    int64_t     dr_lag_ntok  = 0;   // n_tok of the lagged call (for pregate decode-band accounting)
 +    int32_t     dr_lag_seq  = 0;
-+    bool        dr_lag_flag = false;
-+    bool        dr_map_ok   = false;
-+    bool        dr_failed   = false;
++    bool        dr_lag_flag      = false;
++    bool        dr_map_ok          = false;
++    bool        dr_map_submirror   = false;
++    bool        dr_map_reader_lost = false;
++    bool        dr_map_upload_lost = false;
++    bool        dr_failed          = false;
 +    // TODO #269: this table's cold source at sizing was a host pool that COVERS it (every expert has a
 +    // resident pool slot), so the remap's cold ids can be `slots + pool_slot`.  Decided once, at sizing:
 +    // it is a per-shape constant for a graph capture, and (see `pool_rerank_from_heat_locked`) a covering
@@ -157311,6 +157445,7 @@ index 000000000..44aa607c9
 +    uint64_t     dr_pool_gen = 0;
 +    const void * dr_last_ids    = nullptr;   // routing buffer and stream of the last take-over: a sibling joins a launch
 +    void *       dr_last_stream = nullptr;   // only when both match, so a launch never touches another context's table
++    void *       dr_map_stream  = nullptr;   // last stream that uploaded or launched a remap reading dr_map_dev
 +
 +    // Prefill residency snapshot (PRS): a small device copy of
 +    // `expert_slot` (-1 = not resident) consumed ONLY by the prefill staging kernel.  It is rebuilt from
@@ -158034,6 +158169,21 @@ index 000000000..44aa607c9
 +// `moe_cache_forget_all` (while the caller's log is still open) or the `atexit` hook (a run with no teardown).
 +// On Windows the atexit hook runs after `main` has returned and llama-server's async log is already gone, so
 +// the forget path is the one an operator actually sees.
++// OPT-WDDM-REMAP (M2): 0 (default, opt-in) keeps the clean default stack
++// (EPOCH_SKIP=1 + WDDM_EVENT_KICK=1) with zero redundant per-job dr_remap_ev records
++// on active_comms==0 workloads; set 1 to opt in to n_tok == 1 async !submirror bypass.
++static bool g_wddm_remap_async_1tok = [] {
++    const char * e = getenv("GGML_MOE_DEVREMAP_ASYNC_1TOK");
++    return e != nullptr && atoi(e) != 0;
++}();
++// OPT-WDDM-REMAP (final): 1 (default) issues a single lightweight DisableTiming
++// hipEventRecord(kick_ev, s) right after moe_cache_remap_kernel launch and before
++// ggml_cuda_win32_flush_active_comm_ex on Windows HIP so the UMD command queue
++// flushes promptly to KMD regardless of EPOCH_SKIP; 0 disables it for A/B isolation.
++static bool g_wddm_remap_event_kick = [] {
++    const char * e = getenv("GGML_MOE_DEVREMAP_WDDM_EVENT_KICK");
++    return e == nullptr || atoi(e) != 0;
++}();
 +static bool g_report_printed = false;
 +bool                                g_fill       = false;   // opt-in: copy the master into the slot
 +int                                 g_device     = -1;
@@ -158311,6 +158461,9 @@ index 000000000..44aa607c9
 +static int64_t *                    g_gather_read_pin[GGML_CUDA_MAX_DEVICES]  = {};   // pinned mirror
 +static ggml_host_alloc_t            g_gather_read_pin_alloc[GGML_CUDA_MAX_DEVICES] = {};
 +static moe_cuda_event_t             g_gather_read_ev[GGML_CUDA_MAX_DEVICES];          // after the mirror's copy
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++static moe_cuda_event_t             g_devremap_kick_ev[GGML_CUDA_MAX_DEVICES];        // per-device WDDM event kick slot (guarded by g_mutex)
++#endif
 +static std::mutex                   g_gather_read_mutex;
 +int64_t                             g_stage_arena_bytes = 0;
 +int64_t                             g_stage_host_bytes  = 0;
@@ -158877,6 +159030,7 @@ index 000000000..44aa607c9
 +    device_guard dg(t.dr_device);
 +    (void) t.dr_map_ev.destroy_now();
 +    (void) t.dr_lag_ev.destroy_now();
++    (void) t.dr_remap_ev.destroy_now();
 +    if (t.dr_map_dev  != nullptr) { (void) cudaFree(t.dr_map_dev); }
 +    if (t.dr_map_alloc != nullptr) { ggml_host_alloc_free(t.dr_map_alloc); t.dr_map_alloc = nullptr; }
 +    if (t.dr_lag_alloc != nullptr) { ggml_host_alloc_free(t.dr_lag_alloc); t.dr_lag_alloc = nullptr; }
@@ -158884,9 +159038,11 @@ index 000000000..44aa607c9
 +    t.dr_map_dev = t.dr_lag_dev = t.dr_map_host = t.dr_lag_host = nullptr;
 +    ggml_cuda_graph_mem_freed(t.dr_device);   // the map / lag buffers are kernel arguments of captured graphs
 +    t.dr_cap = 0; t.dr_device = -1; t.dr_lag_n = 0; t.dr_lag_nused = 0; t.dr_lag_ntok = 0; t.dr_map_ok = false;
++    t.dr_map_submirror = false; t.dr_map_reader_lost = false; t.dr_map_upload_lost = false;
 +    t.dr_pool_ptr = nullptr; t.dr_pool_gen = 0;
 +    t.dr_last_ids = nullptr;
 +    t.dr_last_stream = nullptr;
++    t.dr_map_stream = nullptr;
 +    t.last_compute_stream = nullptr;
 +}
 +
@@ -171920,6 +172076,7 @@ index 000000000..44aa607c9
 +            if (t.dr_device == device) {
 +                if (t.dr_map_ev.retire(stream)) {
 +                    t.dr_map_ok = false;
++                    t.dr_map_submirror = false;
 +                    retired_dr_map++;
 +                    retired_any = true;
 +                }
@@ -171930,6 +172087,21 @@ index 000000000..44aa607c9
 +                        t.dr_lag_n = 0;
 +                        t.dr_lag_nused = 0;
 +                        t.dr_lag_ntok = 0;
++                    }
++                }
++                if (wddm_remap_should_track_reader_event(g_wddm_remap_async_1tok)) {
++                    if (t.dr_remap_ev.retire(stream)) {
++                        retired_any = true;
++                    }
++                    if (t.dr_map_stream == stream) {
++                        if (t.dr_map_reader_lost || t.dr_map_upload_lost) {
++                            (void) cudaStreamSynchronize((cudaStream_t) stream);
++                            (void) cudaGetLastError();
++                            retired_any = true;
++                        }
++                        t.dr_map_stream = nullptr;
++                        t.dr_map_reader_lost = false;
++                        t.dr_map_upload_lost = false;
 +                    }
 +                }
 +            }
@@ -172040,6 +172212,11 @@ index 000000000..44aa607c9
 +                retired_any = true;
 +            }
 +        }
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++        if (g_devremap_kick_ev[device].retire(stream)) {
++            retired_any = true;
++        }
++#endif
 +    }
 +    if (retired_any) {
 +        (void) cudaGetLastError();
@@ -172253,6 +172430,15 @@ index 000000000..44aa607c9
 +        if (nid < 0) { it = g_dr_key_to_id.erase(it); } else { it->second = nid; ++it; }
 +    }
 +    devremap_batch_clear_locked();   // the pending sibling ids are g_tables indices too
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++    for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
++        if ((device < 0 || d == device) && g_devremap_kick_ev[d].ev != nullptr) {
++            device_guard dg(d);
++            (void) g_devremap_kick_ev[d].destroy_now();
++            (void) cudaGetLastError();
++        }
++    }
++#endif
 +    // TODO #388: the staged in-place views are keyed by a tensor pointer AND a g_tables index, and the model that
 +    // owned both has just gone: drop them wholesale rather than re-indexing (a live view here would name a ring
 +    // slot of a freed pass, and its id would index the table vector that just moved).
@@ -180761,6 +180947,11 @@ index 000000000..44aa607c9
 +static int64_t g_devremap_submirror_repairs = 0;
 +static int64_t g_devremap_submirror_fallbacks = 0;
 +static int64_t g_devremap_submirror_timeouts = 0;
++static int64_t g_devremap_async_1tok_bypass = 0;
++static int64_t g_devremap_stream_flush_merged = 0;
++static int64_t g_devremap_wddm_event_kicks = 0;
++static int64_t g_devremap_poll_ge1ms_waits = 0;
++static int64_t g_devremap_wddm_force_flushes = 0;
 +
 +struct devremap_batch_t {
 +    const void *         ids    = nullptr;
@@ -180791,6 +180982,24 @@ index 000000000..44aa607c9
 +#endif
 +}
 +
++static inline void devremap_event_kick(cudaStream_t s, int device) {
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++    if (wddm_remap_should_event_kick(g_wddm_remap_event_kick) &&
++        device >= 0 && device < GGML_CUDA_MAX_DEVICES) {
++        device_guard dg(device);
++        moe_cuda_event_t & kick_ev = g_devremap_kick_ev[device];
++        if (kick_ev.ensure() && kick_ev.record((void *) s)) {
++            g_devremap_wddm_event_kicks++;
++        } else {
++            (void) cudaGetLastError();
++        }
++    }
++#else
++    (void) s;
++    (void) device;
++#endif
++}
++
 +static inline void devremap_stream_flush(cudaStream_t s) {
 +#if defined(GGML_USE_HIP)
 +    const hipError_t qerr = hipStreamQuery(s);
@@ -180817,7 +181026,13 @@ index 000000000..44aa607c9
 +
 +static bool devremap_ensure_events_locked(table_t & t) {
 +    device_guard dg(t.dr_device);
-+    return t.dr_map_ev.ensure() && t.dr_lag_ev.ensure();
++    if (!t.dr_map_ev.ensure() || !t.dr_lag_ev.ensure()) {
++        return false;
++    }
++    if (wddm_remap_should_track_reader_event(g_wddm_remap_async_1tok) && !t.dr_remap_ev.ensure()) {
++        return false;
++    }
++    return true;
 +}
 +
 +static bool devremap_alloc_locked(table_t & t) {
@@ -180856,8 +181071,11 @@ index 000000000..44aa607c9
 +                      __func__, t.layer, t.role.c_str());
 +        return false;
 +    }
-+    t.dr_map_ok  = false;
-+    t.dr_pool_ptr = nullptr;
++    t.dr_map_ok          = false;
++    t.dr_map_submirror   = false;
++    t.dr_map_reader_lost = false;
++    t.dr_map_upload_lost = false;
++    t.dr_pool_ptr        = nullptr;
 +    t.dr_pool_gen = 0;
 +    t.dr_lag_n   = 0;
 +    t.dr_lag_nused = 0;
@@ -180867,6 +181085,7 @@ index 000000000..44aa607c9
 +    t.dr_lag_flag = false;
 +    t.dr_last_ids    = nullptr;
 +    t.dr_last_stream = nullptr;
++    t.dr_map_stream  = nullptr;
 +    return true;
 +}
 +
@@ -180886,19 +181105,17 @@ index 000000000..44aa607c9
 +// for the first touch and an admitted expert is in its arena slot before the op that needs it (issue #653;
 +// extended from pinned masters to covering host pools -- `-lme mirror`/`auto` is the default pool-backed
 +// host tier and the async map cost the routed up kernel ~1.9x on the NemoChonk MXFP4 verify width).
-+static bool devremap_partial_repair_locked(const table_t & t) {
-+    if (table_cold_ok(t)) {
-+        return t.slots < t.n_experts;   // pinned partial master (issue #653), unchanged
-+    }
++static bool devremap_partial_repair_locked(const table_t & t, int64_t n_tok) {
 +    static const bool pool_repair = [] {
 +        const char * e = getenv("MOE_HOST_POOL_PARTIAL_REPAIR");
 +        return e == nullptr || e[0] == '\0' || atoi(e) != 0;
 +    }();
-+    return pool_repair && devremap_cold_ok_locked(t) && t.slots < t.n_experts;
++    return wddm_remap_should_partial_repair(
++            table_cold_ok(t), t.dr_pool_ok, pool_repair, t.slots, t.n_experts, n_tok, g_wddm_remap_async_1tok);
 +}
 +
-+static bool devremap_submirror_job_locked(const table_t & t) {
-+    return !devremap_cold_ok_locked(t) || devremap_partial_repair_locked(t);
++static bool devremap_submirror_job_locked(const table_t & t, int64_t n_tok) {
++    return !devremap_cold_ok_locked(t) || devremap_partial_repair_locked(t, n_tok);
 +}
 +
 +// Sub-mirror hit fast path: when neither a pinned master nor a covering host pool exists (or the table is
@@ -180906,14 +181123,14 @@ index 000000000..44aa607c9
 +// when geometry matches) and a -1 miss sentinel.  On miss the host repairs from the current routing before
 +// any GEMM executes, or falls back to the eager path on a bad id / timeout.
 +static bool devremap_submirror_ok_locked(const table_t & t, int64_t n_used, int64_t n_tok) {
-+    return g_devremap_submirror && devremap_submirror_job_locked(t) &&
++    return g_devremap_submirror && devremap_submirror_job_locked(t, n_tok) &&
 +           n_used * n_tok <= 256 && t.slots >= (int) (n_used * n_tok);
 +}
 +
 +// Constant for a table and shape once the cache is sized (a graph replay needs a constant take-over decision).
 +static bool devremap_ok_locked(const table_t & t, int64_t n_used, int64_t n_tok, int device) {
 +    return g_sized && !t.dr_failed && !t.fill_failed &&
-+           ((devremap_cold_ok_locked(t) && !devremap_partial_repair_locked(t)) ||
++           ((devremap_cold_ok_locked(t) && !devremap_partial_repair_locked(t, n_tok)) ||
 +            devremap_submirror_ok_locked(t, n_used, n_tok)) &&
 +           t.n_slices == 0 && !t.identity &&
 +           !t.need_full &&   // issue #471: the map it builds encodes cold ids this table's type cannot resolve
@@ -180923,7 +181140,7 @@ index 000000000..44aa607c9
 +}
 +
 +// The one-call-late policy and the map upload for one table.  False: decline (the eager path serves the input).
-+static bool devremap_prep_locked(table_t & t, void * stream) {
++static bool devremap_prep_locked(table_t & t, void * stream, bool submirror) {
 +    if (t.dr_device < 0 && !devremap_alloc_locked(t)) {
 +        return false;
 +    }
@@ -181015,8 +181232,7 @@ index 000000000..44aa607c9
 +            decode_tok_note_locked(t, n / lag_nused);
 +        }
 +    }
-+    // 2. The device map, re-uploaded only after a residency change.
-+    const bool submirror = devremap_submirror_job_locked(t);
++    // 2. The device map, re-uploaded only after a residency or mode change.
 +    host_pool_t * sm_pool = nullptr;
 +    const void * cur_pool_ptr = nullptr;
 +    uint64_t     cur_pool_gen = 0;
@@ -181034,8 +181250,16 @@ index 000000000..44aa607c9
 +        }
 +    }
 +    const bool pool_dirty = submirror && (t.dr_pool_ptr != cur_pool_ptr || t.dr_pool_gen != cur_pool_gen);
-+    if (t.slot_dirty || !t.dr_map_ok || pool_dirty) {
-+        if (!t.dr_map_ev.query()) {   // the previous upload still reads the staging: decline
++    const bool track_reader = wddm_remap_should_track_reader_event(g_wddm_remap_async_1tok);
++    const bool same_map_stream = !track_reader || (t.dr_map_stream == nullptr || t.dr_map_stream == stream);
++    if (wddm_remap_map_needs_upload(t.slot_dirty, t.dr_map_ok, pool_dirty, t.dr_map_submirror, submirror)) {
++        const bool upload_ev_done = !t.dr_map_upload_lost && t.dr_map_ev.query();
++        const bool reader_ev_done = (!track_reader || same_map_stream)
++            ? true
++            : (!t.dr_map_reader_lost && t.dr_remap_ev.query());
++        if (!wddm_remap_can_overwrite_map(upload_ev_done, same_map_stream, reader_ev_done)) {
++            // Either the previous upload still reads staging, or a different stream's
++            // remap kernel may still be reading dr_map_dev: decline without touching metadata.
 +            (void) cudaGetLastError();
 +            return false;
 +        }
@@ -181115,11 +181339,38 @@ index 000000000..44aa607c9
 +            t.dr_map_ok = false;
 +            return false;
 +        }
-+        (void) t.dr_map_ev.record(stream);
-+        t.slot_dirty  = false;
-+        t.dr_map_ok   = true;
-+        t.dr_pool_ptr = cur_pool_ptr;
-+        t.dr_pool_gen = cur_pool_gen;
++        if (wddm_remap_handle_upload_record_fail(g_wddm_remap_async_1tok)) {
++            if (t.dr_map_ev.record(stream)) {
++                t.dr_map_upload_lost = false;
++            } else {
++                (void) cudaGetLastError();
++                t.dr_map_upload_lost = true;
++                t.dr_map_ok          = false;
++                t.dr_map_submirror   = false;
++                t.dr_map_stream      = stream;
++                return false;
++            }
++        } else {
++            (void) t.dr_map_ev.record(stream);
++        }
++        t.slot_dirty       = false;
++        t.dr_map_ok        = true;
++        t.dr_map_submirror = submirror;
++        t.dr_pool_ptr      = cur_pool_ptr;
++        t.dr_pool_gen      = cur_pool_gen;
++        if (track_reader) {
++            t.dr_map_stream = stream;
++        }
++    } else if (track_reader && !same_map_stream) {
++        const bool upload_ev_done = !t.dr_map_upload_lost && t.dr_map_ev.query();
++        const bool reader_ev_done = !t.dr_map_reader_lost && t.dr_remap_ev.query();
++        if (!wddm_remap_can_reuse_map(upload_ev_done, same_map_stream, reader_ev_done)) {
++            // Keep dr_map_ev / dr_remap_ev tracking the active owner stream so a third
++            // stream cannot read dr_map_dev before an in-flight H2D (e.g. after a failed
++            // kernel launch) or an in-flight cross-stream reader has completed.
++            (void) cudaGetLastError();
++            return false;
++        }
 +    }
 +    return true;
 +}
@@ -181385,7 +181636,7 @@ index 000000000..44aa607c9
 +    };
 +    const int64_t n  = n_used * n_tok;
 +    const int64_t s1 = (int64_t) (ids->nb[1] / sizeof(int32_t));
-+    const bool submirror = devremap_submirror_job_locked(t);
++    const bool submirror = devremap_submirror_job_locked(t, n_tok);
 +    const auto publish = [&](bool kernel_wrote_cpu) {
 +        if (id < 0 || id >= (int) g_tables.size()) {
 +            return false;
@@ -181496,7 +181747,7 @@ index 000000000..44aa607c9
 +    }
 +    device_guard       dg(t.device);
 +    const cudaStream_t s = (cudaStream_t) stream;
-+    if (!devremap_prep_locked(t, stream)) {
++    if (!devremap_prep_locked(t, stream, submirror)) {
 +        return decline();
 +    }
 +    moe_devremap_jobs jobs = {};
@@ -181551,13 +181802,13 @@ index 000000000..44aa607c9
 +    if (g_devremap_batch && t.layer >= 0) {
 +        for (int k = 0; k < (int) g_tables.size() && n_jobs < MOE_DEVREMAP_MAX_JOBS; k++) {
 +            table_t & u = g_tables[k];
-+            const bool u_sub = devremap_submirror_job_locked(u);
++            const bool u_sub = devremap_submirror_job_locked(u, n_tok);
 +            if (k == id || u.layer != t.layer || u.device != device || u.n_experts != t.n_experts ||
 +                u_sub != submirror || u.dr_last_ids != ids->data || u.dr_last_stream != stream ||
 +                !devremap_ok_locked(u, n_used, n_tok, device)) {
 +                continue;
 +            }
-+            if (!devremap_prep_locked(u, stream)) {
++            if (!devremap_prep_locked(u, stream, u_sub)) {
 +                u.remap_n_used  = 0;
 +                u.remap_prefill = false;
 +                u.dr_lag_n      = 0;
@@ -181582,7 +181833,27 @@ index 000000000..44aa607c9
 +    if (cudaGetLastError() != cudaSuccess) {
 +        return decline();
 +    }
++    if (wddm_remap_should_track_reader_event(g_wddm_remap_async_1tok)) {
++        for (int j = 0; j < n_jobs; j++) {
++            table_t & u = g_tables[job_id[j]];
++            if (u.dr_remap_ev.record(stream)) {
++                u.dr_map_reader_lost = false;
++            } else {
++                (void) cudaGetLastError();
++                u.dr_map_reader_lost = true;
++            }
++            u.dr_map_stream = stream;
++        }
++    }
 +    if (!submirror) {
++        if (g_wddm_remap_async_1tok && n_tok == 1) {
++            for (int j = 0; j < n_jobs; j++) {
++                const table_t & u = g_tables[job_id[j]];
++                if (devremap_cold_ok_locked(u) && u.slots < u.n_experts) {
++                    g_devremap_async_1tok_bypass++;
++                }
++            }
++        }
 +        if (!use_flag) {
 +            for (int j = 0; j < n_jobs; j++) {
 +                (void) g_tables[job_id[j]].dr_lag_ev.record(stream);
@@ -181612,11 +181883,19 @@ index 000000000..44aa607c9
 +        u.dr_last_ids    = ids->data;
 +        u.dr_last_stream = stream;
 +    }
-+#if defined(_WIN32) && defined(GGML_USE_HIP)
-+    ggml_cuda_win32_flush_active_comm(/*sync=*/1);
-+#endif
 +#if defined(_WIN32)
-+    devremap_stream_flush(s);
++#if defined(GGML_USE_HIP)
++    devremap_event_kick(s, device);
++#endif
++    bool stream_flushed = false;
++#if defined(GGML_USE_HIP)
++    stream_flushed = ggml_cuda_win32_flush_active_comm_ex(/*sync=*/1, device, stream);
++#endif
++    if (!stream_flushed) {
++        devremap_stream_flush(s);
++    } else {
++        g_devremap_stream_flush_merged++;
++    }
 +#endif
 +    bool job_miss[MOE_DEVREMAP_MAX_JOBS] = {};
 +    bool job_bad[MOE_DEVREMAP_MAX_JOBS]  = {};
@@ -181633,14 +181912,24 @@ index 000000000..44aa607c9
 +            if ((++spins & 4095u) == 0u) {
 +                const int64_t elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
 +                        std::chrono::steady_clock::now() - t_wait0).count();
-+#if defined(_WIN32)
 +                if (elapsed_ms > last_flush_ms) {
 +                    last_flush_ms = elapsed_ms;
-+                    devremap_stream_flush(s);
-+                }
-+#else
-+                (void) last_flush_ms;
++                    if (wddm_remap_should_count_ge1ms_wait(elapsed_ms)) {
++                        g_devremap_poll_ge1ms_waits++;
++                    }
++#if defined(_WIN32)
++#if defined(GGML_USE_HIP)
++                    if (wddm_remap_should_force_comm_flush(
++                            elapsed_ms, ggml_cuda_win32_comm_epoch_skip_enabled())) {
++                        const bool comm_flush_did_work = ggml_cuda_win32_flush_active_comm_force(/*sync=*/1);
++                        if (wddm_remap_should_count_force_comm_flush(comm_flush_did_work)) {
++                            g_devremap_wddm_force_flushes++;
++                        }
++                    }
 +#endif
++                    devremap_stream_flush(s);
++#endif
++                }
 +                if (elapsed_ms >= 5000) {
 +                    timed_out = true;
 +                    static bool warned_timeout = false;
@@ -183112,6 +183401,36 @@ index 000000000..44aa607c9
 +                      sm_total > 0 ? 100.0 * (double) g_devremap_submirror_hits / (double) sm_total : 0.0,
 +                      sm_total > 0 ? 100.0 * (double) (g_devremap_submirror_hits + g_devremap_submirror_repairs) / (double) sm_total : 0.0,
 +                      (long long) g_devremap_submirror_timeouts, g_devremap_submirror ? 1 : 0);
++    }
++    const int64_t sm_served = g_devremap_submirror_hits + g_devremap_submirror_repairs + g_devremap_submirror_fallbacks;
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++    const bool print_wddm_opt = sm_served > 0 || g_devremap_wddm_event_kicks > 0 || g_devremap_poll_ge1ms_waits > 0 ||
++        g_devremap_wddm_force_flushes > 0 || g_devremap_async_1tok_bypass > 0 || g_devremap_stream_flush_merged > 0;
++#else
++    // The WDDM counters above are compiled only for Windows HIP; keep the non-Windows teardown
++    // output unchanged unless the cross-platform async_1tok arm actually ran.
++    const bool print_wddm_opt = g_devremap_async_1tok_bypass > 0;
++#endif
++    if (print_wddm_opt) {
++        const char * epoch_env = getenv("GGML_CUDA_WIN32_COMM_EPOCH_SKIP");
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++        const int event_kick_on = g_wddm_remap_event_kick ? 1 : 0;
++        const int epoch_skip_on = (epoch_env == nullptr || atoi(epoch_env) != 0) ? 1 : 0;
++#else
++        (void) epoch_env;
++        const int event_kick_on = 0;
++        const int epoch_skip_on = 0;
++#endif
++        GGML_LOG_INFO("%s: device remap WDDM opt: event_kicks=%lld poll_ge1ms_waits=%lld "
++                      "poll_force_comm_flushes=%lld async_1tok_bypass=%lld stream_flush_merged=%lld "
++                      "(event_kick=%d, async_1tok=%d, epoch_skip=%d)\n", __func__,
++                      (long long) g_devremap_wddm_event_kicks,
++                      (long long) g_devremap_poll_ge1ms_waits,
++                      (long long) g_devremap_wddm_force_flushes,
++                      (long long) g_devremap_async_1tok_bypass,
++                      (long long) g_devremap_stream_flush_merged,
++                      event_kick_on,
++                      g_wddm_remap_async_1tok ? 1 : 0, epoch_skip_on);
 +    }
 +    // wip/apu-expert-gtt P4: the transport line is the TIER's too.  The gate used to be "the pool did fills",
 +    // which an APU never satisfies (no pool: pinning is refused on an integrated device), so the arm the tier
@@ -185598,6 +185917,308 @@ index 000000000..c46b98bd3
 +
 +static inline bool moe_sink_should_reset_global_plan(size_t kept_tables) {
 +    return kept_tables == 0;
++}
+diff --git a/ggml/src/ggml-cuda/moe-wddm-remap-plan.h b/ggml/src/ggml-cuda/moe-wddm-remap-plan.h
+new file mode 100644
+index 000000000..034d09af5
+--- /dev/null
++++ b/ggml/src/ggml-cuda/moe-wddm-remap-plan.h
+@@ -0,0 +1,296 @@
++#pragma once
++
++// Pure C++17 decision helpers and lock-free AR-dirty epoch state machine for
++// Windows WDDM device-remap and comm-flush optimizations (OPT-WDDM-REMAP).
++// Kept free of CUDA/HIP/Windows headers so CPU unit tests exercise the exact
++// production logic without GPU or OS dependencies.
++
++#include <atomic>
++#include <cstdint>
++
++struct wddm_comm_epoch_state {
++    std::atomic<uint64_t> pending_epoch{0u};
++    std::atomic<uint64_t> flushed_epoch{0u};
++
++    uint64_t mark_ar_launched() {
++        return pending_epoch.fetch_add(1u, std::memory_order_seq_cst) + 1u;
++    }
++
++    uint64_t read_flush_snapshot() const {
++        return pending_epoch.load(std::memory_order_seq_cst);
++    }
++
++    void advance_flushed(uint64_t snap) {
++        uint64_t cur = flushed_epoch.load(std::memory_order_seq_cst);
++        while (cur < snap) {
++            if (flushed_epoch.compare_exchange_weak(
++                    cur, snap, std::memory_order_seq_cst, std::memory_order_seq_cst)) {
++                break;
++            }
++        }
++    }
++
++    bool has_pending_ar() const {
++        // Load flushed before pending so a concurrent advance + launch never
++        // produces a false-clean (old_pending <= new_flushed) observation.
++        const uint64_t flushed = flushed_epoch.load(std::memory_order_seq_cst);
++        const uint64_t pending = pending_epoch.load(std::memory_order_seq_cst);
++        return flushed < pending;
++    }
++
++    bool needs_flush(
++            uint64_t active_comms,
++            bool site_flush_enabled,
++            bool graph_capturing,
++            bool epoch_skip_enabled) const {
++        if (!site_flush_enabled || graph_capturing || active_comms == 0u) {
++            return false;
++        }
++        if (!epoch_skip_enabled) {
++            return true;
++        }
++        return has_pending_ar();
++    }
++
++    void reset() {
++        pending_epoch.store(0u, std::memory_order_seq_cst);
++        flushed_epoch.store(0u, std::memory_order_seq_cst);
++    }
++};
++
++// Per-domain epoch registry (window-free: no shared dirty bitmask).
++// Each registered comm domain owns an independent monotonic pending/flushed pair
++// and an active flag.  The lock-free fast path scans all MaxSlots entries directly
++// so a concurrent AR launch can never observe a transient false-clean state between
++// a bitmask clear and a post-clear recheck.
++template <int MaxSlots = 8>
++struct wddm_comm_epoch_registry {
++    static_assert(MaxSlots > 0 && MaxSlots <= 64, "MaxSlots must be in [1, 64]");
++
++    wddm_comm_epoch_state slots[MaxSlots];
++    std::atomic<bool>     active[MaxSlots];
++
++    wddm_comm_epoch_registry() {
++        for (int i = 0; i < MaxSlots; ++i) {
++            active[i].store(false, std::memory_order_relaxed);
++        }
++    }
++
++    void register_slot(int slot) {
++        if (slot < 0 || slot >= MaxSlots) {
++            return;
++        }
++        slots[slot].reset();
++        active[slot].store(true, std::memory_order_seq_cst);
++    }
++
++    void unregister_slot(int slot) {
++        if (slot < 0 || slot >= MaxSlots) {
++            return;
++        }
++        active[slot].store(false, std::memory_order_seq_cst);
++        slots[slot].reset();
++    }
++
++    uint64_t mark_ar_launched(int slot) {
++        if (slot < 0 || slot >= MaxSlots) {
++            return 0u;
++        }
++        if (!active[slot].load(std::memory_order_seq_cst)) {
++            return 0u;
++        }
++        return slots[slot].mark_ar_launched();
++    }
++
++    uint64_t read_flush_snapshot(int slot) const {
++        if (slot < 0 || slot >= MaxSlots) {
++            return 0u;
++        }
++        return slots[slot].read_flush_snapshot();
++    }
++
++    void advance_flushed(int slot, uint64_t snap) {
++        if (slot < 0 || slot >= MaxSlots) {
++            return;
++        }
++        // Only monotonically advance flushed_epoch up to the pre-flush snapshot.
++        // Any AR launched after read_flush_snapshot keeps flushed < pending true
++        // at every instant until a subsequent flush covers that snapshot.
++        slots[slot].advance_flushed(snap);
++    }
++
++    bool has_pending_ar(int slot) const {
++        if (slot < 0 || slot >= MaxSlots) {
++            return false;
++        }
++        return slots[slot].has_pending_ar();
++    }
++
++    bool is_slot_dirty(int slot) const {
++        if (slot < 0 || slot >= MaxSlots) {
++            return false;
++        }
++        return active[slot].load(std::memory_order_seq_cst) && slots[slot].has_pending_ar();
++    }
++
++    bool any_dirty() const {
++        for (int i = 0; i < MaxSlots; ++i) {
++            if (is_slot_dirty(i)) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    bool needs_flush(
++            uint64_t active_comms,
++            bool site_flush_enabled,
++            bool graph_capturing,
++            bool epoch_skip_enabled) const {
++        if (!site_flush_enabled || graph_capturing || active_comms == 0u) {
++            return false;
++        }
++        if (!epoch_skip_enabled) {
++            return true;
++        }
++        return any_dirty();
++    }
++
++    void reset() {
++        for (int i = 0; i < MaxSlots; ++i) {
++            active[i].store(false, std::memory_order_seq_cst);
++            slots[i].reset();
++        }
++    }
++};
++
++// Decide whether a partial (overflowing) MoE table must route through the
++// synchronous sub-mirror miss/repair path instead of the async !submirror path.
++// Under M2 (async_1tok_enabled == true), single-token decode (n_tok == 1) on a
++// cold-capable table (pinned master or covering host pool) bypasses the sync
++// sub-mirror barrier because there is no multi-token warp PCIe read amplification.
++static inline bool wddm_remap_should_partial_repair(
++        bool table_cold_ok,
++        bool dr_pool_ok,
++        bool pool_repair_env,
++        int slots,
++        int n_experts,
++        int64_t n_tok,
++        bool async_1tok_enabled) {
++    const bool cold_ok = table_cold_ok || dr_pool_ok;
++    if (async_1tok_enabled && n_tok == 1 && cold_ok) {
++        return false;
++    }
++    if (table_cold_ok) {
++        return slots < n_experts;
++    }
++    return pool_repair_env && cold_ok && slots < n_experts;
++}
++
++// Decide whether dr_map_dev must be rebuilt and re-uploaded before launching
++// moe_cache_remap_kernel.  Switching between async !submirror (cold ids) and
++// sync submirror (-1 miss sentinel) sets mode_dirty so stale encodings are
++// never consumed by a subsequent kernel.
++static inline bool wddm_remap_map_needs_upload(
++        bool slot_dirty,
++        bool dr_map_ok,
++        bool pool_dirty,
++        bool dr_map_submirror,
++        bool submirror) {
++    const bool mode_dirty = dr_map_ok && (dr_map_submirror != submirror);
++    return slot_dirty || !dr_map_ok || pool_dirty || mode_dirty;
++}
++
++// Decide whether per-table reader event tracking (dr_remap_ev) is active.
++// Kept strictly under GGML_MOE_DEVREMAP_ASYNC_1TOK (default 0, opt-in M2:
++// n_tok == 1 !submirror bypass and cross-stream map reader protection),
++// decoupled from WDDM event kick (wddm_remap_should_event_kick).  When
++// ASYNC_1TOK=0, no dr_remap_ev is created, recorded, or queried so resource
++// usage matches A0.
++static inline bool wddm_remap_should_track_reader_event(bool async_1tok_enabled) {
++    return async_1tok_enabled;
++}
++
++// Decide whether Windows HIP sub-mirror remap should issue a single lightweight
++// DisableTiming hipEventRecord(kick_ev, s) right after moe_cache_remap_kernel
++// launch and before ggml_cuda_win32_flush_active_comm_ex to push the UMD command
++// buffer promptly to KMD regardless of EPOCH_SKIP.
++// Controlled solely by GGML_MOE_DEVREMAP_WDDM_EVENT_KICK (default 1; 0 for A/B
++// micro-isolation), independent of ASYNC_1TOK and EPOCH_SKIP.
++static inline bool wddm_remap_should_event_kick(bool event_kick_enabled) {
++    return event_kick_enabled;
++}
++
++// Decide whether a failed dr_map_ev.record(stream) should track dr_map_upload_lost,
++// clear dr_map_ok, record dr_map_stream, and decline (protecting staging against
++// cross-stream reuse/overwrite).  When GGML_MOE_DEVREMAP_ASYNC_1TOK=0 (r735 A0
++// baseline), preserve `(void) t.dr_map_ev.record(stream);` semantics with no
++// upload_lost tracking, no decline, and no extra stream teardown sync.
++static inline bool wddm_remap_handle_upload_record_fail(bool async_1tok_enabled) {
++    return async_1tok_enabled;
++}
++
++// Decide whether dr_map_dev may safely be overwritten on `stream`.
++// In addition to the staging upload event completing, a cross-stream overwrite
++// must wait for the previous stream's remap kernel reader event to drain.
++static inline bool wddm_remap_can_overwrite_map(
++        bool upload_ev_done,
++        bool same_stream,
++        bool reader_ev_done) {
++    if (!upload_ev_done) {
++        return false;
++    }
++    if (!same_stream && !reader_ev_done) {
++        return false;
++    }
++    return true;
++}
++
++// Decide whether an existing dr_map_dev mapping may be reused without upload on
++// `stream`.  Same-stream reuse is ordered by GPU stream FIFO.  Cross-stream reuse
++// must wait for BOTH the previous H2D upload event (which may still be in flight
++// if a remap kernel launch failed) AND the previous reader event to complete.
++static inline bool wddm_remap_can_reuse_map(
++        bool upload_ev_done,
++        bool same_stream,
++        bool reader_ev_done) {
++    if (same_stream) {
++        return true;
++    }
++    return upload_ev_done && reader_ev_done;
++}
++
++// Decide whether devremap_stream_flush(s) is still required after the blocking-site
++// comm flush.  When epoch_skip_enabled is true and comm_flush already queried the
++// exact (caller_device, caller_stream), the duplicate stream query is skipped.
++static inline bool wddm_remap_should_stream_flush(
++        bool caller_stream_flushed,
++        bool epoch_skip_enabled) {
++    if (!epoch_skip_enabled) {
++        return true;
++    }
++    return !caller_stream_flushed;
++}
++
++// Decide whether the sub-mirror spin-wait poll loop should issue an unconditional
++// forced comm flush (bypassing epoch gating) as a WDDM TDR safety net.
++// When epoch_skip_enabled is false (r735 A0 baseline), polling only kicks the local stream.
++static inline bool wddm_remap_should_force_comm_flush(
++        int64_t elapsed_ms,
++        bool epoch_skip_enabled) {
++    return epoch_skip_enabled && elapsed_ms >= 1;
++}
++
++// Decide whether the sub-mirror spin-wait poll loop crossed the >= 1 ms wait
++// threshold and should increment poll_ge1ms_waits.  Always unconditional across
++// epoch_skip=0/1 and active_comms=0/>0 so there is no telemetry blind spot.
++static inline bool wddm_remap_should_count_ge1ms_wait(int64_t elapsed_ms) {
++    return elapsed_ms >= 1;
++}
++
++// Decide whether poll_force_comm_flushes should increment: strictly true only
++// when ggml_cuda_win32_flush_active_comm_force() actually flushed at least one
++// active comm domain and returned true.
++static inline bool wddm_remap_should_count_force_comm_flush(bool comm_flush_did_work) {
++    return comm_flush_did_work;
 +}
 diff --git a/ggml/src/ggml-cuda/moe-weighted-reduction.cu b/ggml/src/ggml-cuda/moe-weighted-reduction.cu
 index 637223dc3..469178368 100644
@@ -259179,10 +259800,10 @@ index b2692d6a7..87d2b6ee7 100644
  
          layer.wqkv_gate = create_tensor(tn(LLM_TENSOR_ATTN_GATE, "weight", i), {n_embd, n_head_l}, TENSOR_NOT_REQUIRED);
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 717338418..10f64103b 100644
+index 717338418..df1b124cc 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -180,6 +180,44 @@ set(LLAMA_CONTEXT_TEST_SRC
+@@ -180,6 +180,48 @@ set(LLAMA_CONTEXT_TEST_SRC
      llama-context/test-util.cpp
  )
  llama_build(${LLAMA_CONTEXT_TEST_SRC})
@@ -259224,10 +259845,14 @@ index 717338418..10f64103b 100644
 +# Windows PLE prefetch page deduplication & range coalescing planner (Release-active, model-free).
 +llama_build_and_test(test-ple-prefetch-plan.cpp LABEL "main behavior")
 +target_include_directories(test-ple-prefetch-plan PRIVATE ${PROJECT_SOURCE_DIR}/src)
++# Windows WDDM device-remap event kick, AR-dirty epoch skip & opt-in async bypass plan:
++# CPU-only, Release-active, no model/GPU needed.
++llama_build_and_test(test-moe-wddm-remap-plan.cpp LABEL "main behavior")
++target_include_directories(test-moe-wddm-remap-plan PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
  
  if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
      # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
-@@ -192,6 +230,13 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+@@ -192,6 +234,13 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
      llama_build_and_test(test-batch-alloc.cpp  LABEL behavior  LINK llama)
      llama_build_and_test(test-kv-cache.cpp LABEL behavior)
      target_include_directories(test-kv-cache PRIVATE ${PROJECT_SOURCE_DIR}/src)
@@ -259241,7 +259866,7 @@ index 717338418..10f64103b 100644
      llama_build_and_test(test-chat.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
      target_include_directories(test-chat PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
      target_link_libraries(test-chat PRIVATE server-context)
-@@ -230,6 +275,11 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+@@ -230,6 +279,11 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
  endif()
  
  llama_build(test-llama-archs.cpp)
@@ -259253,7 +259878,7 @@ index 717338418..10f64103b 100644
  if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
      llama_build(test-fp8.cpp)
      set(FP8_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-fp8")
-@@ -257,7 +307,7 @@ llama_test(
+@@ -257,7 +311,7 @@ llama_test(
      test-llama-archs
      NAME test-generate-models
      LABEL "main behavior backend"
@@ -259262,7 +259887,7 @@ index 717338418..10f64103b 100644
  )
  set_tests_properties(test-generate-models PROPERTIES
      FIXTURES_SETUP generate-models
-@@ -295,6 +345,28 @@ set_tests_properties(test-llama-context PROPERTIES
+@@ -295,6 +349,28 @@ set_tests_properties(test-llama-context PROPERTIES
      ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1"
  )
  
@@ -259291,7 +259916,7 @@ index 717338418..10f64103b 100644
  llama_build(test-fusion.cpp)
  
  llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp  LABEL behavior)
-@@ -315,9 +387,11 @@ llama_test_cmd(python3
+@@ -315,9 +391,11 @@ llama_test_cmd(python3
  llama_build_and_test(test-json-schema.cpp  LABEL behavior)
  llama_build_and_test(test-chat-auto-parser.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
  llama_build_and_test(test-chat-template.cpp  LABEL behavior)
@@ -259303,7 +259928,7 @@ index 717338418..10f64103b 100644
  llama_build_and_test(
      test-peg-parser.cpp
      peg-parser/simple-tokenize.cpp
-@@ -356,6 +430,9 @@ llama_build_and_test(test-thread-safety.cpp  LABEL "main backend"  ARGS -m "${MO
+@@ -356,6 +434,9 @@ llama_build_and_test(test-thread-safety.cpp  LABEL "main backend"  ARGS -m "${MO
  set_tests_properties(test-thread-safety PROPERTIES FIXTURES_REQUIRED test-download-model)
  
  llama_build_and_test(test-arg-parser.cpp  LABEL behavior)
@@ -259313,7 +259938,7 @@ index 717338418..10f64103b 100644
  llama_build_and_test(test-quantize-target.cpp  LABEL quantize  LINK llama)
  llama_build_and_test(test-model-resolution.cpp  LABEL behavior)
  # the test serves its repos from an httplib server, and the library links it privately
-@@ -386,6 +463,8 @@ llama_build(test-backend-ops/main.cpp
+@@ -386,6 +467,8 @@ llama_build(test-backend-ops/main.cpp
  llama_test(test-backend-ops NAME test-backend-ops-groups ARGS --check-groups)
  unset(LLAMA_TEST_NAME)
  llama_build(test-backend-allreduce.cpp LINK ggml)
@@ -259322,7 +259947,7 @@ index 717338418..10f64103b 100644
  
  # MoE cache internal ops and compute buffer borrowing
  llama_build_and_test(test-moe-cache-ops.cpp)
-@@ -459,6 +538,9 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
+@@ -459,6 +542,9 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
      llama_build_and_test(test-gguf.cpp  LABEL behavior  LINK ggml)
      llama_build_and_test(test-alloc.cpp  LABEL "behavior backend"  LINK ggml)
      llama_build_and_test(test-backend-tensor.cpp LINK ggml)
@@ -282473,6 +283098,1362 @@ index 000000000..991ca2c0e
 +    }
 +
 +    std::printf("PASS: test-moe-kq-i8-q50-q80 (Q5_0 22B + Q8_0 34B unpack, Q8_1 D4 dot, SwiGLU)\n");
++    return 0;
++}
+diff --git a/tests/test-moe-wddm-remap-plan.cpp b/tests/test-moe-wddm-remap-plan.cpp
+new file mode 100644
+index 000000000..7416df09f
+--- /dev/null
++++ b/tests/test-moe-wddm-remap-plan.cpp
+@@ -0,0 +1,1350 @@
++// Release-active pure C++17 unit test suite for OPT-WDDM-REMAP (Windows WDDM event kick, AR-dirty epoch skip, and opt-in async bypass).
++// Covers M1 (per-domain lock-free AR-dirty epoch registry + Dekker dirty mask +
++// Snapshot-Flush-Advance + merged stream flush + kill-switch poll equivalence)
++// and M2 (n_tok == 1 async bypass + dr_map_submirror mode_dirty + cross-stream
++// map reader overwrite guard).
++//
++// Positive controls (default no-arg run, must exit RC=0):
++//   T1_NoCommZeroLockSkip
++//   T2_ActiveArMustFlushAndMerge
++//   T3_ConcurrentArDuringFlushNeverLost (deterministic + multi-threaded stress + false-clean window)
++//   T4_DeviceStreamIsolation
++//   T5_Async1TokAndModeSwitchDirty
++//   T6_TimeoutForceFlushAndKillSwitch
++//   T7_MultiDomainEpochIsolation
++//   T8_CrossStreamMapOverwriteGuard (overwrite + H2D-pending launch-fail reuse + record-fail teardown)
++//   T9_Async1TokOffZeroNewEvent
++//   T10_EventKickDecoupledKillSwitch
++//   T11_PollTelemetryHonestAccounting
++//
++// Deterministic negative controls (each must fail with RC=1):
++//   --falsify-wddm-remap-skip-active-ar
++//   --falsify-wddm-remap-lost-concurrent-ar
++//   --falsify-wddm-remap-cross-device-merge
++//   --falsify-wddm-remap-no-comm-takes-lock
++//   --falsify-wddm-remap-stale-map-switch
++//   --falsify-wddm-remap-async-without-cold
++//   --falsify-wddm-remap-timeout-no-force
++//   --falsify-wddm-remap-killswitch-ignored
++//   --falsify-wddm-remap-cross-domain-clear
++//   --falsify-wddm-remap-cross-stream-map
++//   --falsify-wddm-remap-killswitch-poll
++//   --falsify-wddm-remap-false-clean-window
++//   --falsify-wddm-remap-cross-stream-h2d-reuse
++//   --falsify-wddm-remap-a0-upload-fail
++//   --falsify-wddm-remap-event-kick-killswitch
++//   --falsify-wddm-remap-poll-telemetry-gating
++
++#include "moe-wddm-remap-plan.h"
++
++#include <atomic>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <thread>
++#include <vector>
++
++namespace {
++
++int g_checks = 0;
++int g_fails  = 0;
++
++void check_impl(bool cond, const char * expr, int line, const char * msg) {
++    ++g_checks;
++    if (!cond) {
++        ++g_fails;
++        std::fprintf(stderr, "FAIL line %d: %s (%s)\n", line, expr, msg);
++    }
++}
++
++#define CHECK(cond, msg) check_impl((cond), #cond, __LINE__, (msg))
++
++struct falsify_flags {
++    bool skip_active_ar      = false;
++    bool lost_concurrent_ar  = false;
++    bool cross_device_merge  = false;
++    bool no_comm_takes_lock  = false;
++    bool stale_map_switch    = false;
++    bool async_without_cold  = false;
++    bool timeout_no_force    = false;
++    bool killswitch_ignored  = false;
++    bool cross_domain_clear     = false;
++    bool cross_stream_map       = false;
++    bool killswitch_poll        = false;
++    bool false_clean_window     = false;
++    bool cross_stream_h2d_reuse = false;
++    bool a0_upload_fail         = false;
++    bool event_kick_killswitch  = false;
++    bool poll_telemetry_gating  = false;
++};
++
++struct mock_rank {
++    int      device;
++    void *   stream;
++    uint64_t queries = 0u;
++};
++
++struct mock_domain {
++    bool                   active = false;
++    std::vector<mock_rank> ranks;
++};
++
++static constexpr int kMaxDomains = 8;
++
++struct mock_wddm_comm_harness {
++    wddm_comm_epoch_registry<kMaxDomains> epochs;
++    std::mutex  mtx;
++    mock_domain domains[kMaxDomains];
++    uint64_t    active_comms       = 0u;
++    bool        site_flush_enabled = true;
++    bool        graph_capturing    = false;
++    bool        epoch_skip_enabled = true;
++    bool        event_kick_enabled = true;
++    bool        event_kick_fail    = false;
++
++    uint64_t lock_acquires           = 0u;
++    uint64_t comm_flushes            = 0u;
++    uint64_t skipped_clean           = 0u;
++    uint64_t stream_merged           = 0u;
++    uint64_t local_stream_kicks      = 0u;
++    uint64_t event_kicks             = 0u;
++    uint64_t site_comm_flush_calls   = 0u;
++    bool     last_kick_before_flush  = false;
++    uint64_t poll_ge1ms_waits        = 0u;
++    uint64_t poll_force_comm_flushes = 0u;
++    uint64_t force_flushes           = 0u;
++    std::atomic<bool> sim_false_clean_window{false};
++
++    int register_domain(const std::vector<mock_rank> & ranks) {
++        std::lock_guard<std::mutex> guard(mtx);
++        for (int i = 0; i < kMaxDomains; ++i) {
++            if (!domains[i].active) {
++                epochs.register_slot(i);
++                domains[i].ranks  = ranks;
++                domains[i].active = true;
++                ++active_comms;
++                return i;
++            }
++        }
++        return -1;
++    }
++
++    void unregister_domain(int slot) {
++        if (slot < 0 || slot >= kMaxDomains) {
++            return;
++        }
++        std::lock_guard<std::mutex> guard(mtx);
++        if (domains[slot].active) {
++            domains[slot].active = false;
++            domains[slot].ranks.clear();
++            epochs.unregister_slot(slot);
++            --active_comms;
++        }
++    }
++
++    void launch_ar(int slot) {
++        (void) epochs.mark_ar_launched(slot);
++    }
++
++    // Mirrors exported ggml_backend_cuda_comm_flush(comm_ctx).
++    void single_domain_flush(int slot, const falsify_flags & f) {
++        if (slot < 0 || slot >= kMaxDomains) {
++            return;
++        }
++        const uint64_t snap = epochs.read_flush_snapshot(slot);
++        uint64_t other_snaps[kMaxDomains] = {};
++        if (f.cross_domain_clear) {
++            for (int i = 0; i < kMaxDomains; ++i) {
++                if (domains[i].active) {
++                    other_snaps[i] = epochs.read_flush_snapshot(i);
++                }
++            }
++        }
++        for (size_t r = 0u; r < domains[slot].ranks.size(); ++r) {
++            ++domains[slot].ranks[r].queries;
++        }
++        if (f.cross_domain_clear) {
++            for (int i = 0; i < kMaxDomains; ++i) {
++                if (domains[i].active) {
++                    epochs.advance_flushed(i, other_snaps[i]);
++                }
++            }
++            return;
++        }
++        if (f.lost_concurrent_ar) {
++            epochs.advance_flushed(slot, epochs.read_flush_snapshot(slot));
++        } else {
++            epochs.advance_flushed(slot, snap);
++        }
++    }
++
++    // Mirrors ggml_cuda_win32_flush_active_comm_impl + moe_cache_remap_dev stream flush.
++    bool flush_blocking_site(
++            int caller_device,
++            void * caller_stream,
++            bool force,
++            const falsify_flags & f,
++            bool * did_flush_out = nullptr) {
++        if (did_flush_out != nullptr) {
++            *did_flush_out = false;
++        }
++        const bool eff_epoch_skip = f.killswitch_ignored ? true : epoch_skip_enabled;
++
++        if (!site_flush_enabled || graph_capturing || active_comms == 0u) {
++            if (f.no_comm_takes_lock && active_comms == 0u) {
++                std::lock_guard<std::mutex> guard(mtx);
++                ++lock_acquires;
++            }
++            return false;
++        }
++
++        if (!force) {
++            bool need = epochs.needs_flush(active_comms, site_flush_enabled, graph_capturing, eff_epoch_skip);
++            if (f.false_clean_window && sim_false_clean_window.load(std::memory_order_seq_cst)) {
++                need = false;
++            }
++            if (f.skip_active_ar) {
++                need = false;
++            }
++            if (!need) {
++                ++skipped_clean;
++                return false;
++            }
++        }
++
++        std::lock_guard<std::mutex> guard(mtx);
++        ++lock_acquires;
++        const bool flush_all = force || !eff_epoch_skip;
++        if (!flush_all && !epochs.any_dirty()) {
++            ++skipped_clean;
++            return false;
++        }
++
++        bool flushed = false;
++        bool caller_flushed = false;
++        for (int i = 0; i < kMaxDomains; ++i) {
++            if (!domains[i].active) {
++                continue;
++            }
++            if (!flush_all && !epochs.is_slot_dirty(i)) {
++                continue;
++            }
++            const uint64_t snap = epochs.read_flush_snapshot(i);
++            for (size_t r = 0u; r < domains[i].ranks.size(); ++r) {
++                ++domains[i].ranks[r].queries;
++                const bool dev_match = (domains[i].ranks[r].device == caller_device);
++                const bool str_match = (domains[i].ranks[r].stream == caller_stream);
++                if (caller_device >= 0 && caller_stream != nullptr) {
++                    if (f.cross_device_merge) {
++                        if (dev_match || str_match) {
++                            caller_flushed = true;
++                        }
++                    } else {
++                        if (dev_match && str_match) {
++                            caller_flushed = true;
++                        }
++                    }
++                }
++            }
++            if (f.lost_concurrent_ar) {
++                epochs.advance_flushed(i, epochs.read_flush_snapshot(i));
++            } else {
++                epochs.advance_flushed(i, snap);
++            }
++            flushed = true;
++        }
++
++        if (flushed) {
++            if (did_flush_out != nullptr) {
++                *did_flush_out = true;
++            }
++            ++comm_flushes;
++            if (force) {
++                ++force_flushes;
++            }
++        } else if (!flush_all) {
++            ++skipped_clean;
++        }
++
++        if (caller_flushed && !wddm_remap_should_stream_flush(caller_flushed, eff_epoch_skip)) {
++            ++stream_merged;
++            return true;
++        }
++        return false;
++    }
++
++    void record_event_kick(const falsify_flags & f) {
++        const bool do_kick = f.event_kick_killswitch
++            ? true
++            : wddm_remap_should_event_kick(event_kick_enabled);
++        if (do_kick) {
++            if (event_kick_fail) {
++                event_kick_fail = false;
++            } else {
++                ++event_kicks;
++            }
++        }
++    }
++
++    void local_stream_flush() {
++        ++local_stream_kicks;
++    }
++
++    void submirror_site_kick(int caller_device, void * caller_stream, const falsify_flags & f) {
++        const uint64_t calls_before = site_comm_flush_calls;
++        record_event_kick(f);
++        last_kick_before_flush = (site_comm_flush_calls == calls_before);
++        ++site_comm_flush_calls;
++        const bool merged = flush_blocking_site(caller_device, caller_stream, /*force=*/false, f);
++        if (!merged) {
++            local_stream_flush();
++        }
++    }
++
++    void submirror_poll_tick(int64_t elapsed_ms, const falsify_flags & f) {
++        const bool eff_epoch_skip = f.killswitch_ignored ? true : epoch_skip_enabled;
++        const bool count_wait = f.poll_telemetry_gating
++            ? (eff_epoch_skip && elapsed_ms >= 1)
++            : wddm_remap_should_count_ge1ms_wait(elapsed_ms);
++        if (count_wait) {
++            ++poll_ge1ms_waits;
++        }
++        bool do_force = false;
++        if (f.timeout_no_force) {
++            do_force = false;
++        } else if (f.killswitch_poll) {
++            do_force = (elapsed_ms >= 1);
++        } else {
++            do_force = wddm_remap_should_force_comm_flush(elapsed_ms, eff_epoch_skip);
++        }
++        if (do_force) {
++            bool did_work = false;
++            (void) flush_blocking_site(-1, nullptr, /*force=*/true, f, &did_work);
++            const bool count_force = f.poll_telemetry_gating
++                ? true
++                : wddm_remap_should_count_force_comm_flush(did_work);
++            if (count_force) {
++                ++poll_force_comm_flushes;
++            }
++        }
++        local_stream_flush();
++    }
++};
++
++void test_t1_no_comm_zero_lock_skip(const falsify_flags & f) {
++    int dummy_s0 = 0;
++    void * s0 = &dummy_s0;
++
++    mock_wddm_comm_harness h;
++    h.site_flush_enabled = true;
++    h.graph_capturing    = false;
++    h.epoch_skip_enabled = true;
++
++    CHECK(!h.epochs.needs_flush(0u, true, false, true), "T1: active_comms==0 must not need flush");
++    CHECK(!h.epochs.needs_flush(1u, false, false, true), "T1: site_flush_enabled==false must not need flush");
++    CHECK(!h.epochs.needs_flush(1u, true, true, true), "T1: graph_capturing==true must not need flush");
++
++    h.submirror_site_kick(0, s0, f);
++
++    CHECK(h.lock_acquires == 0u, "T1: active_comms==0 must take 0 locks");
++    CHECK(h.comm_flushes == 0u, "T1: active_comms==0 must execute 0 comm_flushes");
++    CHECK(h.local_stream_kicks == 1u, "T1: sync submirror must still kick local stream once");
++}
++
++void test_t2_active_ar_must_flush_and_merge(const falsify_flags & f) {
++    int dummy_s0 = 0;
++    int dummy_s1 = 0;
++    void * s0 = &dummy_s0;
++    void * s1 = &dummy_s1;
++
++    mock_wddm_comm_harness h;
++    const int d0 = h.register_domain({mock_rank{0, s0, 0u}, mock_rank{1, s1, 0u}});
++    CHECK(d0 == 0, "T2: first domain slot must be 0");
++
++    h.launch_ar(d0);
++    CHECK(h.epochs.has_pending_ar(d0), "T2: pending AR must be visible before flush");
++    CHECK(h.epochs.is_slot_dirty(d0), "T2: domain dirty bit must be set after launch");
++
++    h.submirror_site_kick(0, s0, f);
++    CHECK(h.comm_flushes == 1u, "T2: rank 0 must execute comm_flush when AR is pending");
++    CHECK(h.domains[d0].ranks[0].queries == 1u && h.domains[d0].ranks[1].queries == 1u,
++          "T2: comm_flush must query all ranks");
++    CHECK(h.stream_merged == 1u, "T2: rank 0 local stream flush must be merged");
++    CHECK(h.local_stream_kicks == 0u, "T2: rank 0 must skip redundant devremap_stream_flush");
++    CHECK(!h.epochs.has_pending_ar(d0), "T2: epoch must be clean after full-rank flush");
++    CHECK(!h.epochs.any_dirty(), "T2: any_dirty() must be false after full-rank flush");
++
++    const uint64_t locks_before = h.lock_acquires;
++    h.submirror_site_kick(1, s1, f);
++    CHECK(h.lock_acquires == locks_before, "T2: rank 1 must skip comm_flush without taking lock");
++    CHECK(h.comm_flushes == 1u, "T2: rank 1 must not trigger redundant comm_flush");
++    CHECK(h.skipped_clean == 1u, "T2: rank 1 skip must increment skipped_clean");
++    CHECK(h.local_stream_kicks == 1u, "T2: rank 1 must kick its own stream once");
++}
++
++void test_t3_concurrent_ar_during_flush_never_lost(const falsify_flags & f) {
++    // Part A: deterministic interleaving of AR launch between snapshot and advance.
++    {
++        wddm_comm_epoch_registry<kMaxDomains> reg;
++        reg.register_slot(0);
++        const uint64_t e1 = reg.mark_ar_launched(0);
++        CHECK(e1 == 1u, "T3a: first AR epoch must be 1");
++
++        const uint64_t snap = reg.read_flush_snapshot(0);
++        CHECK(snap == 1u, "T3a: snapshot must capture epoch 1");
++
++        const uint64_t e2 = reg.mark_ar_launched(0);
++        CHECK(e2 == 2u, "T3a: concurrent AR epoch must be 2");
++
++        if (f.lost_concurrent_ar) {
++            reg.advance_flushed(0, reg.read_flush_snapshot(0));
++        } else {
++            reg.advance_flushed(0, snap);
++        }
++
++        CHECK(reg.slots[0].flushed_epoch.load(std::memory_order_seq_cst) == 1u,
++              "T3a: flushed_epoch must advance only to snapshot (1), not 2");
++        CHECK(reg.needs_flush(1u, true, false, true),
++              "T3a: concurrent AR (epoch 2) must still require a flush");
++        CHECK(reg.is_slot_dirty(0) && reg.any_dirty(),
++              "T3a: per-slot epoch scan must keep slot dirty while epoch 2 is pending");
++
++        const uint64_t snap2 = reg.read_flush_snapshot(0);
++        reg.advance_flushed(0, snap2);
++        CHECK(!reg.needs_flush(1u, true, false, true),
++              "T3a: second flush must clear epoch 2");
++        CHECK(!reg.any_dirty(),
++              "T3a: any_dirty() must return false after epoch 2 is flushed");
++    }
++
++    // Part B: multi-threaded window-free Snapshot-Flush-Advance stress test.
++    {
++        wddm_comm_epoch_registry<kMaxDomains> reg;
++        reg.register_slot(0);
++        reg.register_slot(1);
++        std::atomic<bool> producer_done{false};
++        std::atomic<bool> invariant_broken{false};
++        constexpr uint64_t kIters = 20000u;
++
++        std::thread producer([&]() {
++            for (uint64_t i = 0u; i < kIters; ++i) {
++                (void) reg.mark_ar_launched(0);
++                (void) reg.mark_ar_launched(1);
++            }
++            producer_done.store(true, std::memory_order_seq_cst);
++        });
++
++        auto flusher_fn = [&](int slot) {
++            uint64_t last_seen_flushed = 0u;
++            while (!producer_done.load(std::memory_order_seq_cst) || reg.is_slot_dirty(slot)) {
++                const uint64_t snap = reg.read_flush_snapshot(slot);
++                const uint64_t cur_flushed = reg.slots[slot].flushed_epoch.load(std::memory_order_seq_cst);
++                if (cur_flushed < last_seen_flushed) {
++                    invariant_broken.store(true, std::memory_order_relaxed);
++                }
++                last_seen_flushed = cur_flushed;
++                reg.advance_flushed(slot, snap);
++                const uint64_t after_flushed = reg.slots[slot].flushed_epoch.load(std::memory_order_seq_cst);
++                const uint64_t after_pending = reg.slots[slot].pending_epoch.load(std::memory_order_seq_cst);
++                if (after_flushed > after_pending) {
++                    invariant_broken.store(true, std::memory_order_relaxed);
++                }
++            }
++        };
++
++        std::thread f0a(flusher_fn, 0);
++        std::thread f0b(flusher_fn, 0);
++        std::thread f1a(flusher_fn, 1);
++
++        producer.join();
++        f0a.join();
++        f0b.join();
++        f1a.join();
++
++        reg.advance_flushed(0, reg.read_flush_snapshot(0));
++        reg.advance_flushed(1, reg.read_flush_snapshot(1));
++
++        CHECK(!invariant_broken.load(std::memory_order_seq_cst),
++              "T3b: concurrent Snapshot-Flush-Advance must stay monotonic and <= pending");
++        CHECK(reg.slots[0].pending_epoch.load(std::memory_order_seq_cst) == kIters &&
++              reg.slots[1].pending_epoch.load(std::memory_order_seq_cst) == kIters,
++              "T3b: all producer AR launches across both slots must be accounted for");
++        CHECK(reg.slots[0].flushed_epoch.load(std::memory_order_seq_cst) == kIters &&
++              reg.slots[1].flushed_epoch.load(std::memory_order_seq_cst) == kIters,
++              "T3b: final barrier flush must catch up to pending_epoch on both slots");
++        CHECK(!reg.any_dirty(),
++              "T3b: any_dirty() must be false after both slots are caught up");
++    }
++
++    // Part C: exact P1-1 false-clean window interleaving (single-domain and global flush paths).
++    {
++        int ds0 = 0, ds1 = 0;
++        void * s0 = &ds0;
++        void * s1 = &ds1;
++        mock_wddm_comm_harness h;
++        const int d0 = h.register_domain({mock_rank{0, s0, 0u}, mock_rank{1, s1, 0u}});
++        CHECK(d0 == 0, "T3c: domain slot must be 0");
++
++        // Single-domain path: F takes snap P, L pushes to P+1, F advances to P (old mask-clear point),
++        // L immediately checks lock-free any_dirty() / needs_flush() and enters a blocking site.
++        h.launch_ar(d0);
++        const uint64_t snap_single = h.epochs.read_flush_snapshot(d0);
++        CHECK(snap_single == 1u, "T3c: single-domain snapshot must be P=1");
++        h.launch_ar(d0);
++        CHECK(h.epochs.slots[d0].pending_epoch.load(std::memory_order_seq_cst) == 2u,
++              "T3c: L must advance pending_epoch to P+1=2 before F completes advance");
++        h.epochs.advance_flushed(d0, snap_single);
++        h.sim_false_clean_window.store(f.false_clean_window, std::memory_order_seq_cst);
++
++        const bool dirty_after_single_adv = h.epochs.any_dirty() &&
++            !(f.false_clean_window && h.sim_false_clean_window.load(std::memory_order_seq_cst));
++        CHECK(dirty_after_single_adv,
++              "T3c: single-domain advance to P while P+1 is pending must never expose false-clean");
++        const uint64_t q0_single = h.domains[d0].ranks[0].queries;
++        const uint64_t q1_single = h.domains[d0].ranks[1].queries;
++        const uint64_t flushes_single = h.comm_flushes;
++        h.submirror_site_kick(0, s0, f);
++        h.sim_false_clean_window.store(false, std::memory_order_seq_cst);
++        CHECK(h.comm_flushes == flushes_single + 1u &&
++              h.domains[d0].ranks[0].queries == q0_single + 1u &&
++              h.domains[d0].ranks[1].queries == q1_single + 1u,
++              "T3c: L blocking site right after F advance(P) must flush P+1");
++        CHECK(!h.epochs.any_dirty(), "T3c: epoch 2 must be clean after L flushes");
++
++        // Global path: two-thread rendezvous where F snapshots P=3, L publishes P+1=4,
++        // F finishes advancing to 3 and waits while L checks the lock-free gate and flushes.
++        h.launch_ar(d0);
++        std::atomic<bool> f_snap_ready{false};
++        std::atomic<bool> l_published{false};
++        std::atomic<bool> f_advanced{false};
++        std::atomic<bool> l_checked{false};
++        std::atomic<bool> l_saw_dirty{false};
++
++        std::thread flusher([&]() {
++            const uint64_t snap_global = h.epochs.read_flush_snapshot(d0);
++            f_snap_ready.store(true, std::memory_order_seq_cst);
++            while (!l_published.load(std::memory_order_seq_cst)) {
++                std::this_thread::yield();
++            }
++            for (size_t r = 0u; r < h.domains[d0].ranks.size(); ++r) {
++                ++h.domains[d0].ranks[r].queries;
++            }
++            h.epochs.advance_flushed(d0, snap_global);
++            h.sim_false_clean_window.store(f.false_clean_window, std::memory_order_seq_cst);
++            f_advanced.store(true, std::memory_order_seq_cst);
++            while (!l_checked.load(std::memory_order_seq_cst)) {
++                std::this_thread::yield();
++            }
++            h.sim_false_clean_window.store(false, std::memory_order_seq_cst);
++        });
++
++        while (!f_snap_ready.load(std::memory_order_seq_cst)) {
++            std::this_thread::yield();
++        }
++        h.launch_ar(d0);
++        l_published.store(true, std::memory_order_seq_cst);
++        while (!f_advanced.load(std::memory_order_seq_cst)) {
++            std::this_thread::yield();
++        }
++
++        const uint64_t flushes_before = h.comm_flushes;
++        const bool fast_path_dirty = h.epochs.needs_flush(1u, true, false, true) &&
++            !(f.false_clean_window && h.sim_false_clean_window.load(std::memory_order_seq_cst));
++        l_saw_dirty.store(fast_path_dirty, std::memory_order_seq_cst);
++        (void) h.flush_blocking_site(0, s0, /*force=*/false, f);
++        l_checked.store(true, std::memory_order_seq_cst);
++        flusher.join();
++
++        CHECK(l_saw_dirty.load(std::memory_order_seq_cst),
++              "T3c: global flush advance(P) while P+1 is pending must keep needs_flush() true");
++        CHECK(h.comm_flushes == flushes_before + 1u,
++              "T3c: L blocking site in global path must not skip P+1");
++        CHECK(!h.epochs.any_dirty(),
++              "T3c: global path must converge clean once P+1 is flushed");
++    }
++}
++
++void test_t4_device_stream_isolation(const falsify_flags & f) {
++    int dummy_s0 = 0;
++    int dummy_s1 = 0;
++    int dummy_aux = 0;
++    void * s0  = &dummy_s0;
++    void * s1  = &dummy_s1;
++    void * aux = &dummy_aux;
++
++    mock_wddm_comm_harness h;
++    const int d0 = h.register_domain({mock_rank{0, s0, 0u}, mock_rank{1, s1, 0u}});
++
++    h.launch_ar(d0);
++    h.submirror_site_kick(2, s0, f);
++    CHECK(h.comm_flushes == 1u, "T4: different-device caller still flushes pending AR");
++    CHECK(h.stream_merged == 0u, "T4: different-device caller must never merge stream flush");
++    CHECK(h.local_stream_kicks == 1u, "T4: different-device caller must still kick local stream");
++
++    h.launch_ar(d0);
++    h.submirror_site_kick(0, aux, f);
++    CHECK(h.comm_flushes == 2u, "T4: auxiliary-stream caller still flushes pending AR");
++    CHECK(h.stream_merged == 0u, "T4: auxiliary-stream caller must never merge stream flush");
++    CHECK(h.local_stream_kicks == 2u, "T4: auxiliary-stream caller must still kick local stream");
++
++    h.launch_ar(d0);
++    const bool merged_unspecified = h.flush_blocking_site(-1, nullptr, /*force=*/false, f);
++    CHECK(!merged_unspecified, "T4: unspecified caller must return false (not merged)");
++    CHECK(h.stream_merged == 0u, "T4: unspecified caller must not increment stream_merged");
++}
++
++void test_t5_async_1tok_and_mode_switch_dirty(const falsify_flags & f) {
++    auto eval_submirror = [&](bool pinned, bool pool_ok, bool pool_repair, int slots, int n_exp, int64_t n_tok, bool async_1tok) -> bool {
++        const bool cold_ok = pinned || pool_ok;
++        if (f.async_without_cold && !cold_ok && n_tok == 1 && async_1tok) {
++            return false;
++        }
++        const bool partial = wddm_remap_should_partial_repair(
++                pinned, pool_ok, pool_repair, slots, n_exp, n_tok, async_1tok);
++        return !cold_ok || partial;
++    };
++
++    auto eval_map_upload = [&](bool slot_dirty, bool dr_map_ok, bool pool_dirty, bool dr_map_submirror, bool submirror) -> bool {
++        if (f.stale_map_switch) {
++            return slot_dirty || !dr_map_ok || pool_dirty;
++        }
++        return wddm_remap_map_needs_upload(slot_dirty, dr_map_ok, pool_dirty, dr_map_submirror, submirror);
++    };
++
++    const bool sub_1tok_pinned = eval_submirror(true, false, true, 64, 128, 1, true);
++    const bool sub_4tok_pinned = eval_submirror(true, false, true, 64, 128, 4, true);
++    CHECK(!sub_1tok_pinned, "T5: pinned partial table at n_tok==1 must use async !submirror");
++    CHECK(sub_4tok_pinned, "T5: pinned partial table at n_tok==4 must use sync submirror");
++
++    const bool sub_1tok_pool = eval_submirror(false, true, true, 64, 128, 1, true);
++    const bool sub_4tok_pool = eval_submirror(false, true, true, 64, 128, 4, true);
++    CHECK(!sub_1tok_pool, "T5: covering pool partial table at n_tok==1 must use async !submirror");
++    CHECK(sub_4tok_pool, "T5: covering pool partial table at n_tok==4 must use sync submirror");
++
++    CHECK(eval_map_upload(false, true, false, /*dr_map_submirror=*/false, /*submirror=*/true),
++          "T5: switching async->submirror must force dr_map_dev re-upload");
++    CHECK(eval_map_upload(false, true, false, /*dr_map_submirror=*/true, /*submirror=*/false),
++          "T5: switching submirror->async must force dr_map_dev re-upload");
++    CHECK(!eval_map_upload(false, true, false, /*dr_map_submirror=*/false, /*submirror=*/false),
++          "T5: steady async mode with clean map must not re-upload");
++
++    const bool sub_1tok_nocold = eval_submirror(false, false, true, 64, 128, 1, true);
++    CHECK(sub_1tok_nocold, "T5: non-cold table at n_tok==1 must remain sync submirror");
++}
++
++void test_t6_timeout_force_flush_and_kill_switch(const falsify_flags & f) {
++    int dummy_s0 = 0;
++    int dummy_s1 = 0;
++    void * s0 = &dummy_s0;
++    void * s1 = &dummy_s1;
++
++    // Part A: M1 enabled + clean epoch + elapsed_ms >= 1 must force comm flush.
++    {
++        mock_wddm_comm_harness h;
++        const int d0 = h.register_domain({mock_rank{0, s0, 0u}, mock_rank{1, s1, 0u}});
++        CHECK(d0 == 0, "T6a: domain slot must be 0");
++        CHECK(!wddm_remap_should_force_comm_flush(0, true), "T6a: elapsed_ms==0 must not force flush");
++        CHECK(wddm_remap_should_force_comm_flush(1, true), "T6a: M1 on + elapsed_ms>=1 must force flush");
++
++        h.submirror_poll_tick(1, f);
++        CHECK(h.force_flushes == 1u && h.comm_flushes == 1u,
++              "T6a: force flush must bypass clean epoch and flush all ranks");
++        CHECK(h.domains[d0].ranks[0].queries == 1u && h.domains[d0].ranks[1].queries == 1u,
++              "T6a: force flush must query every rank");
++    }
++
++    // Part B: Kill-switches off must match r735 A0 exactly (including >= 1 ms poll).
++    {
++        mock_wddm_comm_harness h;
++        h.epoch_skip_enabled = false;   // GGML_CUDA_WIN32_COMM_EPOCH_SKIP=0
++        const int d0 = h.register_domain({mock_rank{0, s0, 0u}, mock_rank{1, s1, 0u}});
++
++        h.submirror_site_kick(0, s0, f);
++        CHECK(h.comm_flushes == 1u, "T6b: epoch_skip=0 must always comm_flush on active domain");
++        CHECK(h.skipped_clean == 0u, "T6b: epoch_skip=0 must never skip clean epoch");
++        CHECK(h.stream_merged == 0u, "T6b: epoch_skip=0 must never merge devremap_stream_flush");
++        CHECK(h.local_stream_kicks == 1u, "T6b: epoch_skip=0 must always run local devremap_stream_flush");
++
++        // Poll at elapsed_ms >= 1 with epoch_skip=0 must NOT issue extra force comm flush.
++        const uint64_t q0_before = h.domains[d0].ranks[0].queries;
++        const uint64_t q1_before = h.domains[d0].ranks[1].queries;
++        const uint64_t kicks_before = h.local_stream_kicks;
++        h.submirror_poll_tick(1, f);
++        CHECK(h.force_flushes == 0u, "T6b: epoch_skip=0 poll must not issue force comm flush");
++        CHECK(h.domains[d0].ranks[0].queries == q0_before &&
++              h.domains[d0].ranks[1].queries == q1_before,
++              "T6b: epoch_skip=0 poll must not add any rank queries beyond r735 A0");
++        CHECK(h.local_stream_kicks == kicks_before + 1u,
++              "T6b: epoch_skip=0 poll must still kick local stream");
++
++        const bool eff_async_1tok = f.killswitch_ignored ? true : false;
++        const bool partial_pinned = wddm_remap_should_partial_repair(true, false, true, 64, 128, 1, eff_async_1tok);
++        const bool partial_pool   = wddm_remap_should_partial_repair(false, true, true, 64, 128, 1, eff_async_1tok);
++        CHECK(partial_pinned, "T6b: async_1tok=0 must restore pinned partial repair at n_tok==1");
++        CHECK(partial_pool, "T6b: async_1tok=0 must restore covering-pool partial repair at n_tok==1");
++    }
++}
++
++void test_t7_multi_domain_epoch_isolation(const falsify_flags & f) {
++    int ds0a = 0, ds1a = 0, ds0b = 0, ds1b = 0;
++    void * s0a = &ds0a;
++    void * s1a = &ds1a;
++    void * s0b = &ds0b;
++    void * s1b = &ds1b;
++
++    mock_wddm_comm_harness h;
++    const int domA = h.register_domain({mock_rank{0, s0a, 0u}, mock_rank{1, s1a, 0u}});
++    const int domB = h.register_domain({mock_rank{0, s0b, 0u}, mock_rank{1, s1b, 0u}});
++    CHECK(domA == 0 && domB == 1, "T7: domains must receive distinct slots 0 and 1");
++
++    // Forward interleaving: B launches AR, then A runs single-domain comm_flush(A).
++    h.launch_ar(domB);
++    CHECK(h.epochs.is_slot_dirty(domB) && !h.epochs.is_slot_dirty(domA),
++          "T7: only domain B must be dirty after B launches AR");
++
++    h.single_domain_flush(domA, f);
++    CHECK(h.epochs.has_pending_ar(domB),
++          "T7: single-domain flush(A) must never clear domain B pending epoch");
++    CHECK(h.epochs.is_slot_dirty(domB),
++          "T7: single-domain flush(A) must never clear domain B dirty state");
++
++    // Blocking site on A's stream must flush B (not skip!), must NOT merge A's stream, and must query all ranks of B.
++    const uint64_t a0_before = h.domains[domA].ranks[0].queries;
++    const uint64_t a1_before = h.domains[domA].ranks[1].queries;
++    h.submirror_site_kick(0, s0a, f);
++    CHECK(h.domains[domB].ranks[0].queries == 1u && h.domains[domB].ranks[1].queries == 1u,
++          "T7: blocking site must query all ranks of dirty domain B");
++    CHECK(h.domains[domA].ranks[0].queries == a0_before && h.domains[domA].ranks[1].queries == a1_before,
++          "T7: blocking site must skip clean domain A");
++    CHECK(h.stream_merged == 0u && h.local_stream_kicks == 1u,
++          "T7: flushing B must not falsely merge A's caller stream");
++    CHECK(!h.epochs.any_dirty(), "T7: any_dirty() must return false after B is flushed");
++
++    // Reverse interleaving: A launches AR, then B runs single-domain comm_flush(B).
++    h.launch_ar(domA);
++    h.single_domain_flush(domB, f);
++    CHECK(h.epochs.has_pending_ar(domA),
++          "T7: single-domain flush(B) must never clear domain A pending epoch");
++    CHECK(h.epochs.is_slot_dirty(domA),
++          "T7: single-domain flush(B) must never clear domain A dirty state");
++
++    // Graph pre-drain blocking site must query all ranks of A.
++    const uint64_t aq0_before = h.domains[domA].ranks[0].queries;
++    const uint64_t aq1_before = h.domains[domA].ranks[1].queries;
++    (void) h.flush_blocking_site(-1, nullptr, /*force=*/false, f);
++    CHECK(h.domains[domA].ranks[0].queries == aq0_before + 1u &&
++          h.domains[domA].ranks[1].queries == aq1_before + 1u,
++          "T7: pre-drain blocking site must query all ranks of dirty domain A");
++
++    // Register/unregister boundary: unregistering a dirty slot resets it; re-register starts clean.
++    h.launch_ar(domB);
++    CHECK(h.epochs.is_slot_dirty(domB),
++          "T7: domain B must be dirty before unregister");
++    h.unregister_domain(domB);
++    CHECK(!h.epochs.is_slot_dirty(domB),
++          "T7: unregistering dirty domain B must clear its dirty state");
++    CHECK(!h.epochs.has_pending_ar(domB),
++          "T7: unregistering domain B must reset its epoch");
++    const int domB2 = h.register_domain({mock_rank{0, s0b, 0u}, mock_rank{1, s1b, 0u}});
++    CHECK(domB2 == domB, "T7: re-registering should reuse freed slot");
++    CHECK(!h.epochs.is_slot_dirty(domB2), "T7: re-registered domain slot must start clean");
++
++    // Out-of-range overflow slot (-1 / >= kMaxDomains) must be safely ignored.
++    CHECK(h.epochs.mark_ar_launched(-1) == 0u && h.epochs.mark_ar_launched(kMaxDomains) == 0u,
++          "T7: overflow slots must be ignored safely");
++}
++
++struct mock_map_table {
++    bool   async_1tok_enabled      = true;
++    bool   events_ensured          = false;
++    bool   dr_map_ok               = false;
++    bool   dr_map_submirror        = false;
++    bool   slot_dirty              = false;
++    bool   pool_dirty              = false;
++    bool   dr_map_upload_lost      = false;
++    bool   dr_map_reader_lost      = false;
++    bool   upload_ev_created       = false;
++    bool   upload_ev_recorded      = false;
++    bool   upload_ev_done          = true;
++    void * upload_ev_owner         = nullptr;
++    bool   reader_ev_created       = false;
++    bool   reader_ev_recorded      = false;
++    bool   reader_ev_done          = true;
++    void * reader_ev_owner         = nullptr;
++    void * dr_map_stream           = nullptr;
++    int    device_map_mode         = -1;   // 0 = async !submirror, 1 = sync submirror
++
++    // Fault injection toggles for negative/boundary cases.
++    bool   kernel_launch_fail_next = false;
++    bool   upload_record_fail_next = false;
++    bool   reader_record_fail_next = false;
++
++    // Runtime API counters (used to verify P2 zero-new-event contract when async_1tok=0).
++    uint64_t remap_ev_creates      = 0u;
++    uint64_t remap_ev_records      = 0u;
++    uint64_t remap_ev_queries      = 0u;
++    uint64_t upload_ev_reuse_q     = 0u;
++    uint64_t stream_sync_calls     = 0u;
++
++    void ensure_events() {
++        if (events_ensured) {
++            return;
++        }
++        upload_ev_created = true;
++        if (wddm_remap_should_track_reader_event(async_1tok_enabled)) {
++            reader_ev_created = true;
++            ++remap_ev_creates;
++        }
++        events_ensured = true;
++    }
++
++    bool query_upload_ev() const {
++        return upload_ev_created && upload_ev_done;
++    }
++
++    bool query_reader_ev() {
++        ++remap_ev_queries;
++        return reader_ev_created && reader_ev_done;
++    }
++
++    // Mirrors devremap_prep_locked + moe_cache_remap_kernel launch metadata update.
++    bool prep_and_launch(void * stream, bool submirror, const falsify_flags & f) {
++        ensure_events();
++        const bool track_reader = wddm_remap_should_track_reader_event(async_1tok_enabled);
++        const bool same_stream  = !track_reader || (dr_map_stream == nullptr || dr_map_stream == stream);
++
++        if (wddm_remap_map_needs_upload(slot_dirty, dr_map_ok, pool_dirty, dr_map_submirror, submirror)) {
++            const bool upload_done = !dr_map_upload_lost && (!upload_ev_recorded || query_upload_ev());
++            const bool reader_done = (!track_reader || same_stream)
++                ? true
++                : (!dr_map_reader_lost && query_reader_ev());
++            const bool can_write = f.cross_stream_map
++                ? upload_done
++                : wddm_remap_can_overwrite_map(upload_done, same_stream, reader_done);
++            if (!can_write) {
++                return false;
++            }
++            // Enqueue H2D.
++            device_map_mode = submirror ? 1 : 0;
++            upload_ev_done  = false;
++            bool upload_rec_ok = true;
++            if (upload_record_fail_next) {
++                upload_record_fail_next = false;
++                upload_rec_ok           = false;
++                const bool handle_fail  = f.a0_upload_fail
++                    ? true
++                    : wddm_remap_handle_upload_record_fail(async_1tok_enabled);
++                if (handle_fail) {
++                    dr_map_upload_lost = true;
++                    dr_map_ok          = false;
++                    dr_map_submirror   = false;
++                    dr_map_stream      = stream;
++                    return false;
++                }
++            }
++            if (upload_rec_ok) {
++                upload_ev_recorded = true;
++                upload_ev_owner    = stream;
++                dr_map_upload_lost = false;
++            }
++            dr_map_ok        = true;
++            dr_map_submirror = submirror;
++            slot_dirty       = false;
++            pool_dirty       = false;
++            if (track_reader) {
++                dr_map_stream = stream;
++            }
++        } else if (track_reader && !same_stream) {
++            ++upload_ev_reuse_q;
++            const bool upload_done = !dr_map_upload_lost && query_upload_ev();
++            const bool reader_done = !dr_map_reader_lost && query_reader_ev();
++            const bool can_reuse = f.cross_stream_h2d_reuse
++                ? reader_done
++                : wddm_remap_can_reuse_map(upload_done, same_stream, reader_done);
++            if (!can_reuse) {
++                return false;
++            }
++        }
++
++        if (kernel_launch_fail_next) {
++            kernel_launch_fail_next = false;
++            // Launch failed: do not record dr_remap_ev or mutate dr_map_stream beyond what upload set.
++            return false;
++        }
++
++        if (track_reader) {
++            ++remap_ev_records;
++            if (reader_record_fail_next) {
++                reader_record_fail_next = false;
++                dr_map_reader_lost      = true;
++            } else {
++                dr_map_reader_lost = false;
++                reader_ev_recorded = true;
++                reader_ev_owner    = stream;
++                reader_ev_done     = false;   // kernel launch is now in flight on `stream`
++            }
++            dr_map_stream = stream;
++        }
++        return true;
++    }
++
++    // Mirrors moe_cache_stream_destroyed for dr_map_ev / dr_remap_ev / dr_map_stream.
++    void stream_destroyed(void * stream) {
++        if (upload_ev_created && upload_ev_recorded && upload_ev_owner == stream) {
++            upload_ev_created  = false;
++            upload_ev_recorded = false;
++            upload_ev_owner    = nullptr;
++            upload_ev_done     = true;
++            dr_map_ok          = false;
++            dr_map_submirror   = false;
++            events_ensured     = false;
++        }
++        if (wddm_remap_should_track_reader_event(async_1tok_enabled)) {
++            if (reader_ev_created && reader_ev_recorded && reader_ev_owner == stream) {
++                reader_ev_created  = false;
++                reader_ev_recorded = false;
++                reader_ev_owner    = nullptr;
++                reader_ev_done     = true;
++                events_ensured     = false;
++            }
++            if (dr_map_stream == stream) {
++                if (dr_map_reader_lost || dr_map_upload_lost) {
++                    ++stream_sync_calls;
++                }
++                dr_map_stream      = nullptr;
++                dr_map_reader_lost = false;
++                dr_map_upload_lost = false;
++            }
++        }
++    }
++};
++
++void test_t8_cross_stream_map_overwrite_guard(const falsify_flags & f) {
++    int dummy_a = 0, dummy_b = 0, dummy_c = 0;
++    void * streamA = &dummy_a;
++    void * streamB = &dummy_b;
++    void * streamC = &dummy_c;
++
++    // Pure planning helper checks for overwrite and reuse.
++    CHECK(!wddm_remap_can_overwrite_map(false, true, true),
++          "T8: unfinished H2D upload must forbid overwrite");
++    CHECK(!wddm_remap_can_overwrite_map(true, false, false),
++          "T8: cross-stream overwrite with in-flight reader must be forbidden");
++    CHECK(wddm_remap_can_overwrite_map(true, true, false),
++          "T8: same-stream FIFO overwrite must be allowed once upload is done");
++    CHECK(wddm_remap_can_overwrite_map(true, false, true),
++          "T8: cross-stream overwrite after reader drains must be allowed");
++
++    CHECK(wddm_remap_can_reuse_map(false, true, false),
++          "T8: same-stream reuse must be allowed by stream FIFO");
++    CHECK(!wddm_remap_can_reuse_map(false, false, true),
++          "T8: cross-stream reuse with in-flight H2D upload must be forbidden");
++    CHECK(!wddm_remap_can_reuse_map(true, false, false),
++          "T8: cross-stream reuse with in-flight reader must be forbidden");
++    CHECK(wddm_remap_can_reuse_map(true, false, true),
++          "T8: cross-stream reuse after upload and reader drain must be allowed");
++
++    // 1 -> 4 interleaving: A uploads async map (H2D done, reader still in flight); B tries sync mode switch.
++    {
++        mock_map_table tbl;
++        CHECK(tbl.prep_and_launch(streamA, /*submirror=*/false, f),
++              "T8: stream A initial async launch must succeed");
++        CHECK(tbl.device_map_mode == 0 && !tbl.dr_map_submirror && tbl.dr_map_stream == streamA,
++              "T8: table must record async mode and stream A");
++
++        tbl.upload_ev_done = true;
++        tbl.reader_ev_done = false;
++
++        const bool b_ok = tbl.prep_and_launch(streamB, /*submirror=*/true, f);
++        CHECK(!b_ok, "T8: 1->4 cross-stream switch while A reader is active must decline");
++        CHECK(tbl.device_map_mode == 0, "T8: declined switch must not overwrite dr_map_dev");
++        CHECK(!tbl.dr_map_submirror, "T8: declined switch must not mutate dr_map_submirror");
++        CHECK(tbl.dr_map_stream == streamA, "T8: declined switch must preserve dr_map_stream == A");
++
++        tbl.reader_ev_done = true;
++        CHECK(tbl.prep_and_launch(streamB, /*submirror=*/true, f),
++              "T8: 1->4 cross-stream retry after A drains must succeed");
++        CHECK(tbl.device_map_mode == 1 && tbl.dr_map_submirror && tbl.dr_map_stream == streamB,
++              "T8: retry must publish sync mode and stream B");
++    }
++
++    // 4 -> 1 reverse interleaving: B holds active sync reader; A tries async mode switch.
++    {
++        mock_map_table tbl;
++        CHECK(tbl.prep_and_launch(streamB, /*submirror=*/true, f),
++              "T8: stream B initial sync launch must succeed");
++        tbl.upload_ev_done = true;
++        tbl.reader_ev_done = false;
++
++        const bool a_ok = tbl.prep_and_launch(streamA, /*submirror=*/false, f);
++        CHECK(!a_ok, "T8: 4->1 cross-stream switch while B reader is active must decline");
++        CHECK(tbl.device_map_mode == 1, "T8: declined 4->1 switch must not overwrite dr_map_dev");
++        CHECK(tbl.dr_map_submirror, "T8: declined 4->1 switch must not mutate dr_map_submirror");
++        CHECK(tbl.dr_map_stream == streamB, "T8: declined 4->1 switch must preserve dr_map_stream == B");
++
++        tbl.reader_ev_done = true;
++        CHECK(tbl.prep_and_launch(streamA, /*submirror=*/false, f),
++              "T8: 4->1 cross-stream retry after B drains must succeed");
++        CHECK(tbl.device_map_mode == 0 && !tbl.dr_map_submirror && tbl.dr_map_stream == streamA,
++              "T8: retry must publish async mode and stream A");
++    }
++
++    // Exact P1-2 interleaving: A completes -> B switches mode, H2D pending & kernel launch fails ->
++    // C cross-stream same-mode reuse must decline -> B same-stream retry succeeds ->
++    // after B H2D completes, C cross-stream retry succeeds.
++    {
++        mock_map_table tbl;
++        CHECK(tbl.prep_and_launch(streamA, /*submirror=*/true, f),
++              "T8-P1-2: stream A sync launch must succeed");
++        tbl.upload_ev_done = true;
++        tbl.reader_ev_done = true;
++
++        tbl.kernel_launch_fail_next = true;
++        const bool b_fail = tbl.prep_and_launch(streamB, /*submirror=*/false, f);
++        CHECK(!b_fail, "T8-P1-2: stream B must fail when remap kernel launch fails");
++        CHECK(tbl.dr_map_ok && !tbl.dr_map_submirror && tbl.dr_map_stream == streamB,
++              "T8-P1-2: B upload metadata reflects stream B async H2D");
++        CHECK(!tbl.upload_ev_done && tbl.reader_ev_done,
++              "T8-P1-2: B H2D is still pending while old reader event (A) is done");
++
++        const bool c_early = tbl.prep_and_launch(streamC, /*submirror=*/false, f);
++        CHECK(!c_early,
++              "T8-P1-2: stream C cross-stream reuse while B H2D is pending must decline");
++        CHECK(tbl.dr_map_stream == streamB,
++              "T8-P1-2: declined C must preserve dr_map_stream == B");
++
++        // B same-stream retry is ordered by FIFO even while H2D is pending.
++        CHECK(tbl.prep_and_launch(streamB, /*submirror=*/false, f),
++              "T8-P1-2: stream B same-stream retry must succeed via FIFO");
++
++        // Once B's H2D and reader complete, stream C cross-stream retry succeeds.
++        tbl.upload_ev_done = true;
++        tbl.reader_ev_done = true;
++        CHECK(tbl.prep_and_launch(streamC, /*submirror=*/false, f),
++              "T8-P1-2: stream C retry after B H2D and reader complete must succeed");
++    }
++
++    // Upload event record failure + stream destruction safety: retiring A must not clear B's lost flag.
++    {
++        mock_map_table tbl;
++        CHECK(tbl.prep_and_launch(streamA, /*submirror=*/true, f),
++              "T8-uprec: stream A initial launch must succeed");
++        tbl.upload_ev_done = true;
++        tbl.reader_ev_done = true;
++
++        tbl.upload_record_fail_next = true;
++        CHECK(!tbl.prep_and_launch(streamB, /*submirror=*/false, f),
++              "T8-uprec: stream B must decline when dr_map_ev.record fails");
++        CHECK(tbl.dr_map_upload_lost && !tbl.dr_map_ok && tbl.dr_map_stream == streamB,
++              "T8-uprec: upload record failure must mark upload lost and owner B");
++
++        tbl.stream_destroyed(streamA);
++        CHECK(tbl.dr_map_upload_lost && tbl.dr_map_stream == streamB,
++              "T8-uprec: retiring old owner A must not clear B's upload_lost flag");
++        CHECK(!tbl.prep_and_launch(streamC, /*submirror=*/false, f),
++              "T8-uprec: stream C must decline while B upload is lost");
++        CHECK(!tbl.prep_and_launch(streamB, /*submirror=*/false, f),
++              "T8-uprec: stream B overwrite must decline while B upload staging is lost");
++
++        const uint64_t sync_before = tbl.stream_sync_calls;
++        tbl.stream_destroyed(streamB);
++        CHECK(tbl.stream_sync_calls == sync_before + 1u &&
++              !tbl.dr_map_upload_lost && tbl.dr_map_stream == nullptr,
++              "T8-uprec: destroying B must sync stream B before clearing upload_lost");
++        CHECK(tbl.prep_and_launch(streamC, /*submirror=*/false, f),
++              "T8-uprec: stream C must succeed after B is drained and destroyed");
++    }
++
++    // Reader event record failure + stream destruction safety: retiring A must not clear B's lost flag.
++    {
++        mock_map_table tbl;
++        CHECK(tbl.prep_and_launch(streamA, /*submirror=*/true, f),
++              "T8-rdrec: stream A initial launch must succeed");
++        tbl.upload_ev_done = true;
++        tbl.reader_ev_done = true;
++
++        tbl.reader_record_fail_next = true;
++        CHECK(tbl.prep_and_launch(streamB, /*submirror=*/true, f),
++              "T8-rdrec: stream B launch itself succeeded despite record failure");
++        CHECK(tbl.dr_map_reader_lost && tbl.dr_map_stream == streamB,
++              "T8-rdrec: reader record failure must mark reader lost and owner B");
++
++        tbl.stream_destroyed(streamA);
++        CHECK(tbl.dr_map_reader_lost && tbl.dr_map_stream == streamB,
++              "T8-rdrec: retiring old owner A must not clear B's reader_lost flag");
++        CHECK(!tbl.prep_and_launch(streamC, /*submirror=*/true, f),
++              "T8-rdrec: stream C must decline while B reader is lost");
++
++        const uint64_t sync_before = tbl.stream_sync_calls;
++        tbl.stream_destroyed(streamB);
++        CHECK(tbl.stream_sync_calls == sync_before + 1u &&
++              !tbl.dr_map_reader_lost && tbl.dr_map_stream == nullptr,
++              "T8-rdrec: destroying B must sync stream B before clearing reader_lost");
++        CHECK(tbl.prep_and_launch(streamC, /*submirror=*/true, f),
++              "T8-rdrec: stream C must succeed after B is drained and destroyed");
++    }
++}
++
++void test_t9_async_1tok_off_zero_new_event(const falsify_flags & f) {
++    int dummy_a = 0, dummy_b = 0;
++    void * streamA = &dummy_a;
++    void * streamB = &dummy_b;
++
++    CHECK(!wddm_remap_should_track_reader_event(false),
++          "T9: async_1tok=0 must disable dr_remap_ev tracking");
++    CHECK(wddm_remap_should_track_reader_event(true),
++          "T9: async_1tok=1 must enable dr_remap_ev tracking");
++    CHECK(!wddm_remap_handle_upload_record_fail(false),
++          "T9: async_1tok=0 must preserve r735 A0 upload event record-fail semantics");
++    CHECK(wddm_remap_handle_upload_record_fail(true),
++          "T9: async_1tok=1 must handle upload event record failure safely");
++
++    // ASYNC_1TOK=0: zero dr_remap_ev creates, records, queries, and zero extra reuse queries.
++    {
++        mock_map_table tbl;
++        tbl.async_1tok_enabled = false;
++        CHECK(tbl.prep_and_launch(streamA, /*submirror=*/true, f),
++              "T9: async_1tok=0 initial launch must succeed");
++        CHECK(tbl.prep_and_launch(streamA, /*submirror=*/true, f),
++              "T9: async_1tok=0 same-stream steady reuse must succeed");
++        CHECK(tbl.prep_and_launch(streamB, /*submirror=*/true, f),
++              "T9: async_1tok=0 cross-stream reuse must not block on absent dr_remap_ev");
++        tbl.stream_destroyed(streamA);
++        CHECK(tbl.remap_ev_creates == 0u,
++              "T9: async_1tok=0 must create 0 new dr_remap_ev handles");
++        CHECK(tbl.remap_ev_records == 0u,
++              "T9: async_1tok=0 must record 0 new dr_remap_ev events");
++        CHECK(tbl.remap_ev_queries == 0u,
++              "T9: async_1tok=0 must issue 0 dr_remap_ev queries");
++        CHECK(tbl.upload_ev_reuse_q == 0u,
++              "T9: async_1tok=0 must issue 0 extra dr_map_ev queries on reuse");
++        CHECK(tbl.stream_sync_calls == 0u,
++              "T9: async_1tok=0 teardown must issue 0 extra stream syncs");
++    }
++
++    // ASYNC_1TOK=0 + legacy dr_map_ev.record(stream) failure: strictly matches r735 A0
++    // (no dr_map_upload_lost, no decline, no dr_map_stream owner, no extra stream sync).
++    {
++        mock_map_table tbl;
++        tbl.async_1tok_enabled      = false;
++        tbl.upload_record_fail_next = true;
++        CHECK(tbl.prep_and_launch(streamA, /*submirror=*/true, f),
++              "T9-A0-upfail: async_1tok=0 must ignore legacy dr_map_ev.record failure");
++        CHECK(!tbl.dr_map_upload_lost,
++              "T9-A0-upfail: async_1tok=0 must not set dr_map_upload_lost");
++        CHECK(tbl.dr_map_ok && tbl.dr_map_submirror && tbl.dr_map_stream == nullptr,
++              "T9-A0-upfail: async_1tok=0 must publish map without tracking dr_map_stream");
++        CHECK(tbl.prep_and_launch(streamA, /*submirror=*/true, f),
++              "T9-A0-upfail: subsequent same-stream call must not be blocked");
++        CHECK(tbl.prep_and_launch(streamB, /*submirror=*/true, f),
++              "T9-A0-upfail: subsequent cross-stream call must not be blocked");
++        tbl.slot_dirty     = true;
++        tbl.upload_ev_done = true;
++        CHECK(tbl.prep_and_launch(streamA, /*submirror=*/true, f),
++              "T9-A0-upfail: subsequent upload must not be blocked by upload_lost");
++        tbl.stream_destroyed(streamA);
++        CHECK(tbl.remap_ev_creates == 0u && tbl.remap_ev_records == 0u &&
++              tbl.remap_ev_queries == 0u && tbl.upload_ev_reuse_q == 0u,
++              "T9-A0-upfail: async_1tok=0 must issue 0 new reader/reuse event calls");
++        CHECK(tbl.stream_sync_calls == 0u,
++              "T9-A0-upfail: async_1tok=0 teardown must issue 0 extra stream syncs");
++    }
++
++    // ASYNC_1TOK=1: lazily creates and records 1 dr_remap_ev per active table.
++    {
++        mock_map_table tbl;
++        tbl.async_1tok_enabled = true;
++        CHECK(tbl.prep_and_launch(streamA, /*submirror=*/false, f),
++              "T9: async_1tok=1 initial launch must succeed");
++        CHECK(tbl.remap_ev_creates == 1u && tbl.remap_ev_records == 1u,
++              "T9: async_1tok=1 must lazily create and record dr_remap_ev");
++    }
++}
++
++void test_t10_event_kick_decoupled_killswitch(const falsify_flags & f) {
++    int dummy_s0 = 0;
++    void * s0 = &dummy_s0;
++
++    CHECK(wddm_remap_should_event_kick(true), "T10: event_kick=1 must enable WDDM event kick");
++    CHECK(!wddm_remap_should_event_kick(false), "T10: event_kick=0 must disable WDDM event kick");
++
++    // Micro-isolation arm (ASYNC_1TOK=0, EPOCH_SKIP=0, WDDM_EVENT_KICK=1):
++    // 1x kick_ev per launch with 0 dr_remap_ev records.
++    {
++        mock_map_table tbl;
++        tbl.async_1tok_enabled = false;
++        CHECK(tbl.prep_and_launch(s0, /*submirror=*/true, f),
++              "T10: async_1tok=0 submirror launch must succeed");
++        CHECK(tbl.remap_ev_creates == 0u && tbl.remap_ev_records == 0u,
++              "T10: async_1tok=0 must keep dr_remap_ev disabled while event kick runs independently");
++
++        mock_wddm_comm_harness h;
++        h.epoch_skip_enabled = false;
++        h.event_kick_enabled = true;
++        h.submirror_site_kick(0, s0, f);
++        CHECK(h.last_kick_before_flush,
++              "T10: event kick must fire before comm_flush_ex");
++        CHECK(h.event_kicks == 1u && h.local_stream_kicks == 1u,
++              "T10: event_kick=1 with epoch_skip=0 must issue 1 event kick + 1 stream query");
++
++        // Poll tick must issue only hipStreamQuery, never duplicate event kicks.
++        h.submirror_poll_tick(1, f);
++        CHECK(h.event_kicks == 1u && h.local_stream_kicks == 2u,
++              "T10: poll tick must not record redundant kick events");
++
++        // Record failure must degrade cleanly to hipStreamQuery without incrementing event_kicks.
++        h.event_kick_fail = true;
++        h.submirror_site_kick(0, s0, f);
++        CHECK(h.event_kicks == 1u && h.local_stream_kicks == 3u,
++              "T10: failed event kick must degrade to stream query without counting kick");
++    }
++
++    // Micro-isolation arm (ASYNC_1TOK=1, EPOCH_SKIP=1, WDDM_EVENT_KICK=0):
++    // Kill-switch off must issue 0 event kicks even when ASYNC_1TOK=1 and EPOCH_SKIP=1.
++    {
++        mock_map_table tbl;
++        tbl.async_1tok_enabled = true;
++        CHECK(tbl.prep_and_launch(s0, /*submirror=*/true, f),
++              "T10: async_1tok=1 submirror launch must succeed");
++        CHECK(tbl.remap_ev_records == 1u,
++              "T10: async_1tok=1 keeps dr_remap_ev tracking independent of event_kick=0");
++
++        mock_wddm_comm_harness h;
++        h.epoch_skip_enabled = true;
++        h.event_kick_enabled = false;
++        h.submirror_site_kick(0, s0, f);
++        CHECK(h.event_kicks == 0u,
++              "T10: event_kick=0 must issue 0 event kicks even with async_1tok=1 and epoch_skip=1");
++        CHECK(h.local_stream_kicks == 1u,
++              "T10: event_kick=0 must still issue hipStreamQuery");
++    }
++}
++
++void test_t11_poll_telemetry_honest_accounting(const falsify_flags & f) {
++    int dummy_s0 = 0, dummy_s1 = 0;
++    void * s0 = &dummy_s0;
++    void * s1 = &dummy_s1;
++
++    CHECK(!wddm_remap_should_count_ge1ms_wait(0), "T11: elapsed_ms==0 must not count ge1ms wait");
++    CHECK(wddm_remap_should_count_ge1ms_wait(1), "T11: elapsed_ms==1 must count ge1ms wait");
++    CHECK(!wddm_remap_should_count_force_comm_flush(false),
++          "T11: force comm flush count must be false when comm_flush_force did no work");
++    CHECK(wddm_remap_should_count_force_comm_flush(true),
++          "T11: force comm flush count must be true when comm_flush_force flushed a domain");
++
++    // Case 1: epoch_skip=0, active_comms=0 (A0 on M1c_layer): ge1ms wait MUST be counted, force_comm_flushes == 0.
++    {
++        mock_wddm_comm_harness h;
++        h.epoch_skip_enabled = false;
++        h.submirror_poll_tick(0, f);
++        CHECK(h.poll_ge1ms_waits == 0u && h.poll_force_comm_flushes == 0u,
++              "T11: elapsed_ms==0 must not increment either poll telemetry counter");
++        h.submirror_poll_tick(1, f);
++        CHECK(h.poll_ge1ms_waits == 1u,
++              "T11: epoch_skip=0 and active_comms=0 must still count poll_ge1ms_waits");
++        CHECK(h.poll_force_comm_flushes == 0u,
++              "T11: epoch_skip=0 and active_comms=0 must report 0 poll_force_comm_flushes");
++    }
++
++    // Case 2: epoch_skip=1, active_comms=0 (A1/A2 on M1c_layer): ge1ms wait counted, force_comm_flushes MUST stay 0.
++    {
++        mock_wddm_comm_harness h;
++        h.epoch_skip_enabled = true;
++        h.submirror_poll_tick(1, f);
++        CHECK(h.poll_ge1ms_waits == 1u,
++              "T11: epoch_skip=1 and active_comms=0 must count poll_ge1ms_waits");
++        CHECK(h.poll_force_comm_flushes == 0u,
++              "T11: active_comms==0 must never increment poll_force_comm_flushes");
++    }
++
++    // Case 3: epoch_skip=1, active_comms=1, site_flush_enabled=false: comm_flush_force returns false -> 0.
++    {
++        mock_wddm_comm_harness h;
++        h.epoch_skip_enabled = true;
++        h.site_flush_enabled = false;
++        (void) h.register_domain({mock_rank{0, s0, 0u}, mock_rank{1, s1, 0u}});
++        h.submirror_poll_tick(1, f);
++        CHECK(h.poll_ge1ms_waits == 1u,
++              "T11: site_flush_enabled=false must still count poll_ge1ms_waits");
++        CHECK(h.poll_force_comm_flushes == 0u,
++              "T11: site_flush_enabled=false must never increment poll_force_comm_flushes");
++    }
++
++    // Case 4: epoch_skip=1, active_comms=1, site_flush_enabled=true (M1c_tensor): both counters increment honestly.
++    {
++        mock_wddm_comm_harness h;
++        h.epoch_skip_enabled = true;
++        h.site_flush_enabled = true;
++        (void) h.register_domain({mock_rank{0, s0, 0u}, mock_rank{1, s1, 0u}});
++        h.submirror_poll_tick(1, f);
++        CHECK(h.poll_ge1ms_waits == 1u,
++              "T11: active comm flush tick must count poll_ge1ms_waits");
++        CHECK(h.poll_force_comm_flushes == 1u && h.force_flushes == 1u,
++              "T11: active comm flush tick must increment poll_force_comm_flushes once");
++    }
++}
++
++} // namespace
++
++int main(int argc, char ** argv) {
++    falsify_flags f;
++    for (int i = 1; i < argc; ++i) {
++        if (std::strcmp(argv[i], "--falsify-wddm-remap-skip-active-ar") == 0) {
++            f.skip_active_ar = true;
++        } else if (std::strcmp(argv[i], "--falsify-wddm-remap-lost-concurrent-ar") == 0) {
++            f.lost_concurrent_ar = true;
++        } else if (std::strcmp(argv[i], "--falsify-wddm-remap-cross-device-merge") == 0) {
++            f.cross_device_merge = true;
++        } else if (std::strcmp(argv[i], "--falsify-wddm-remap-no-comm-takes-lock") == 0) {
++            f.no_comm_takes_lock = true;
++        } else if (std::strcmp(argv[i], "--falsify-wddm-remap-stale-map-switch") == 0) {
++            f.stale_map_switch = true;
++        } else if (std::strcmp(argv[i], "--falsify-wddm-remap-async-without-cold") == 0) {
++            f.async_without_cold = true;
++        } else if (std::strcmp(argv[i], "--falsify-wddm-remap-timeout-no-force") == 0) {
++            f.timeout_no_force = true;
++        } else if (std::strcmp(argv[i], "--falsify-wddm-remap-killswitch-ignored") == 0) {
++            f.killswitch_ignored = true;
++        } else if (std::strcmp(argv[i], "--falsify-wddm-remap-cross-domain-clear") == 0) {
++            f.cross_domain_clear = true;
++        } else if (std::strcmp(argv[i], "--falsify-wddm-remap-cross-stream-map") == 0) {
++            f.cross_stream_map = true;
++        } else if (std::strcmp(argv[i], "--falsify-wddm-remap-killswitch-poll") == 0) {
++            f.killswitch_poll = true;
++        } else if (std::strcmp(argv[i], "--falsify-wddm-remap-false-clean-window") == 0) {
++            f.false_clean_window = true;
++        } else if (std::strcmp(argv[i], "--falsify-wddm-remap-cross-stream-h2d-reuse") == 0) {
++            f.cross_stream_h2d_reuse = true;
++        } else if (std::strcmp(argv[i], "--falsify-wddm-remap-a0-upload-fail") == 0) {
++            f.a0_upload_fail = true;
++        } else if (std::strcmp(argv[i], "--falsify-wddm-remap-event-kick-killswitch") == 0) {
++            f.event_kick_killswitch = true;
++        } else if (std::strcmp(argv[i], "--falsify-wddm-remap-poll-telemetry-gating") == 0) {
++            f.poll_telemetry_gating = true;
++        } else {
++            std::fprintf(stderr, "Unknown argument: %s\n", argv[i]);
++            return 1;
++        }
++    }
++
++    test_t1_no_comm_zero_lock_skip(f);
++    test_t2_active_ar_must_flush_and_merge(f);
++    test_t3_concurrent_ar_during_flush_never_lost(f);
++    test_t4_device_stream_isolation(f);
++    test_t5_async_1tok_and_mode_switch_dirty(f);
++    test_t6_timeout_force_flush_and_kill_switch(f);
++    test_t7_multi_domain_epoch_isolation(f);
++    test_t8_cross_stream_map_overwrite_guard(f);
++    test_t9_async_1tok_off_zero_new_event(f);
++    test_t10_event_kick_decoupled_killswitch(f);
++    test_t11_poll_telemetry_honest_accounting(f);
++
++    if (g_fails > 0) {
++        std::fprintf(stderr, "test-moe-wddm-remap-plan: FAILED (%d/%d checks failed)\n", g_fails, g_checks);
++        return 1;
++    }
++    std::printf("test-moe-wddm-remap-plan: PASSED (%d checks)\n", g_checks);
 +    return 0;
 +}
 diff --git a/tests/test-mtp-draft-vocab.cpp b/tests/test-mtp-draft-vocab.cpp
