@@ -250058,7 +250058,7 @@ index 60c906517..cff4b8354 100644
  
  // Qwen4 MoE backbone evaluated without memory, with the clef decision head
 diff --git a/src/models/nemochonk.cpp b/src/models/nemochonk.cpp
-index 9734d2543..515ab24f2 100644
+index 9734d2543..4e192cf35 100644
 --- a/src/models/nemochonk.cpp
 +++ b/src/models/nemochonk.cpp
 @@ -1,7 +1,37 @@
@@ -250099,7 +250099,19 @@ index 9734d2543..515ab24f2 100644
  void llama_model_nemochonk::load_arch_hparams(llama_model_loader & ml) {
      ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,  hparams.f_norm_rms_eps);
      ml.get_key(LLM_KV_ATTENTION_LAYERNORM_EPS,      hparams.f_norm_eps);
-@@ -246,7 +276,10 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
+@@ -239,19 +269,42 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
+ 
+     const int64_t n_stream = hparams.dsv4_hc_mult;
+     auto * streams = ggml_repeat_4d(ctx0, ggml_reshape_2d(ctx0, x, 1, n_embd*n_tokens), n_stream, n_embd*n_tokens, 1, 1);
+-    auto read = [&](ggml_tensor * weights, ggml_tensor * norm, int il) {
++    auto read_pre = [&](ggml_tensor * weights) {
+         auto * sum = build_lora_mm(weights, streams);
+-        return build_norm(ggml_reshape_2d(ctx0, sum, n_embd, n_tokens), norm, nullptr, LLM_NORM_RMS, il);
++        return ggml_reshape_2d(ctx0, sum, n_embd, n_tokens);
++    };
++    auto read = [&](ggml_tensor * weights, ggml_tensor * norm, int il) {
++        return build_norm(read_pre(weights), norm, nullptr, LLM_NORM_RMS, il);
+     };
      auto write = [&](ggml_tensor * mix, ggml_tensor * weights, ggml_tensor * update) {
          auto * w = ggml_reshape_2d(ctx0, weights, 1, n_stream);
          auto * u = ggml_reshape_2d(ctx0, update, 1, n_embd*n_tokens);
@@ -250111,7 +250123,45 @@ index 9734d2543..515ab24f2 100644
      };
  
      for (int il = 0; il < n_layer; ++il) {
-@@ -341,6 +374,30 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tens
+         const auto & l = model.layers[il];
+-        auto * cur      = read(l.hc_attn_read, l.attn_norm, il);
++        // DFlash/DFlash2 target tap (matches the reference NemoChonk extractor): tap 0 is the
++        // unmodified embedding, later taps are the wide-residual attention read before its RMS
++        // norm.  Gated per layer so a graph that taps nothing keeps the same node sequence.
++        const bool tap_layer_inp = (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il];
++        ggml_tensor * attn_pre = nullptr;
++        if (tap_layer_inp) {
++            if (il == 0) {
++                res->t_layer_inp[il] = x;
++            } else {
++                attn_pre = read_pre(l.hc_attn_read);
++                res->t_layer_inp[il] = attn_pre;
++            }
++            cb(res->t_layer_inp[il], "layer_inp", il);
++            ggml_build_forward_expand(gf, res->t_layer_inp[il]);
++        }
++        auto * cur      = attn_pre
++            ? build_norm(attn_pre, l.attn_norm, nullptr, LLM_NORM_RMS, il)
++            : read(l.hc_attn_read, l.attn_norm, il);
+         auto * shortcut = l.hc_moe_read ? read(l.hc_moe_read, l.ffn_pre_exp_norm, il) : nullptr;
+         cb(cur, "attn_norm", il);
+         ggml_build_forward_expand(gf, cur);
+@@ -277,6 +330,14 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
+         }
+         cb(streams, "l_out", il);
+     }
++    if ((size_t) n_layer < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[n_layer]) {
++        // a tap at end_layer is the final wide-residual readout before output_norm
++        ggml_tensor * final_pre = read_pre(model.hc_head_read);
++        res->t_layer_inp[n_layer] = final_pre;
++        cb(res->t_layer_inp[n_layer], "layer_inp", n_layer);
++        ggml_build_forward_expand(gf, res->t_layer_inp[n_layer]);
++        return build_norm(final_pre, model.output_norm, nullptr, LLM_NORM_RMS, -1);
++    }
+     return read(model.hc_head_read, model.output_norm, -1);
+ }
+ 
+@@ -341,6 +402,30 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tens
      return ggml_add(ctx0, shared, build_lora_mm(l.ffn_latent_up, latent));
  }
  
@@ -250142,7 +250192,7 @@ index 9734d2543..515ab24f2 100644
  ggml_tensor * llama_model_nemochonk::graph::build_indexer_top_k(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il) {
      const auto & l = model.layers[il];
      const auto * cache = static_cast<const llama_memory_hybrid_idx_context *>(inp->mctx)->get_idx();
-@@ -366,8 +423,150 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_top_k(llm_graph_input_
+@@ -366,8 +451,150 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_top_k(llm_graph_input_
      weights = ggml_reshape_4d(ctx0, weights, heads, tokens, 1, streams);
  
      auto * mask = attn->self_attn_mask.raw;
@@ -250295,7 +250345,7 @@ index 9734d2543..515ab24f2 100644
      cb(scores, "indexer_score", il);
      auto * indices = ggml_top_k(ctx0, scores, hparams.indexer_top_k);
      cb(indices, "indexer_top_k", il);
-@@ -385,25 +584,57 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
+@@ -385,25 +612,57 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
      const int64_t channels = h*(d + r*(d + v));
      GGML_ASSERT(ubatch.equal_seqs() && t*s == n_tokens);
  
@@ -250362,7 +250412,7 @@ index 9734d2543..515ab24f2 100644
  
      // decay on the first update, read on the last one
      q = ggml_pad_ext(ctx0, q, 0, 0, 0, 0, r - 1, 0, 0, 0);
-@@ -411,6 +642,8 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
+@@ -411,6 +670,8 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
  
      // the delta-net kernel expects a square state
      value = ggml_pad(ctx0, value, d - v, 0, 0, 0);
@@ -250371,7 +250421,7 @@ index 9734d2543..515ab24f2 100644
      auto * states = inp->mctx->get_s_l(il);
      auto * state = ggml_reshape_4d(ctx0, build_rs(inp, states, hparams.n_embd_s(), s), d, d, h, s);
      auto * out = build_recurrent_attn(inp, states,
-@@ -418,10 +651,27 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
+@@ -418,10 +679,27 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
              ggml_reshape_4d(ctx0, k,     d, h, t*r, s),
              ggml_reshape_4d(ctx0, value, d, h, t*r, s),
              ggml_reshape_4d(ctx0, g,     1, h, t*r, s),
