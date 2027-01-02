@@ -111,6 +111,40 @@ def _trunk_layer_count(model: dict) -> int:
     return block_count
 
 
+# Integrated device archs the delivery validates as a split rank.  `src/llama.cpp`
+# (`llama_igpu_arch_validated`) validates exactly one: gfx1151 (the primary APU validation box).  Any
+# OTHER integrated arch (the 9950X3D's gfx1036, the 7950X's gfx1036, Strix Point's gfx1150, ...) is a
+# DIFFERENT architecture from every discrete RDNA card, so the delivery's per-arch HIP libraries never
+# serve it on a box with discrete cards (`ggml_cuda_device_served` skips an unserved arch: measured
+# `creating a Meta device for tensor parallelism from 3 devices` on a 3xR9700 + gfx1036 box).  A
+# device the driver enumerates but the delivery never puts in its device list carries no VRAM, no
+# split rank and no UMA refusal, so it is still REPORTED (it is real hardware) and excluded from the
+# active set -- an all-integrated box keeps its device, there is nothing else to run on.
+_DELIVERY_VALIDATED_APU_ARCHS = ("gfx1151",)
+
+
+def _gpu_excluded_as_unserved_apu(gpu: dict) -> bool:
+    if not bool(gpu.get("uma")):
+        return False
+    arch = str(gpu.get("arch") or "").lower()
+    if not arch:
+        return False
+    return not any(arch.startswith(a) for a in _DELIVERY_VALIDATED_APU_ARCHS)
+
+
+def _active_gpus(gpus: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Split a reported GPU list into the delivery-active set and excluded unserved APU devices."""
+    if not gpus or len(gpus) <= 1:
+        return list(gpus or []), []
+    excluded = [g for g in gpus if _gpu_excluded_as_unserved_apu(g)]
+    if not excluded:
+        return list(gpus), []
+    active = [g for g in gpus if not _gpu_excluded_as_unserved_apu(g)]
+    if not active:
+        return list(gpus), []
+    return active, excluded
+
+
 # --- Budget math & r732 decision algorithm --------------------------------------
 
 
@@ -600,7 +634,7 @@ def verify_invariants(report: dict) -> list[str]:
     target = request.get("target", "")
 
     os_name = hw.get("os", "")
-    gpus = hw.get("gpus", []) or []
+    gpus, _excluded_gpus = _active_gpus(hw.get("gpus", []) or [])
     n_gpus = len(gpus)
     fit_mode = budget.get("fit_mode", "")
     split_mode = rc.get("split_mode", "")
@@ -873,8 +907,7 @@ def recommend_config(model: dict, hardware: dict, request: dict) -> dict:
     os_name = hardware["os"]
     cpu = hardware["cpu"]
     ram = hardware["ram"]
-    gpus = hardware["gpus"]
-    n_gpus = len(gpus)
+    gpus_all = list(hardware["gpus"])
     cpu_cores = int(cpu["physical_cores"])
     cpu_isa = str(cpu["isa"])
     ram_total_mib = float(ram["total_mib"])
@@ -920,6 +953,34 @@ def recommend_config(model: dict, hardware: dict, request: dict) -> dict:
     decisions: list[dict[str, str]] = []
     warnings: list[str] = []
     env: dict[str, str] = {}
+
+    # Device set the delivery actually runs on: an integrated device of an arch the delivery does not
+    # validate as a split rank is not served by the per-arch HIP libraries that serve the discrete
+    # cards (`_active_gpus`).  It stays in the reported hardware list and out of the arithmetic.
+    gpus, excluded_gpus = _active_gpus(gpus_all)
+    n_gpus = len(gpus)
+    if excluded_gpus:
+        ex_desc = ", ".join(
+            "%s (%s MiB, UMA)" % (g.get("arch") or "unknown", g.get("vram_mib"))
+            for g in excluded_gpus
+        )
+        decisions.append({
+            "flag": "active_gpus",
+            "value": "%d of %d" % (n_gpus, len(gpus_all)),
+            "reason": (
+                "Integrated device(s) %s excluded from the active set: the delivery's per-arch HIP "
+                "libraries serve the discrete cards' arch only (`ggml_cuda_device_served`), and "
+                "llama.cpp validates only gfx1151 as an integrated split rank; the excluded device "
+                "stays in the reported hardware list but carries no VRAM, split rank or UMA refusal "
+                "(src/llama.cpp `llama_igpu_arch_validated`, r735)." % ex_desc
+            ),
+        })
+        warnings.append(
+            "Integrated device(s) %s are enumerated by the driver but not served by the delivery's "
+            "per-arch library or validated as a split rank (only gfx1151 is): excluded from the "
+            "active %d-device set.  Pipe an explicit --gpu list to model another device set."
+            % (ex_desc, n_gpus)
+        )
 
     if target != "bench" and mtp and dflash2:
         raise OracleUsageError(
@@ -1790,14 +1851,18 @@ def recommend_config(model: dict, hardware: dict, request: dict) -> dict:
         if non_parity_parts:
             warnings.append(
                 "Mixed routed expert quants detected (%s): r728 #712 exact 0-ULP CPU-GPU parity covers "
-                "Q4_K/IQ3_S/IQ2_S; non-parity routed tables fall back to generic CPU kernels with minor KLD."
+                "Q4_K/IQ3_S/IQ2_S, and since r739 Q6_K/Q8_0 are bit-identical on gfx1200/gfx1201 too "
+                "(ENVIRONMENT.md \u00a769); any other routed table falls back to generic CPU kernels "
+                "with minor KLD."
                 % ", ".join(non_parity_parts)
             )
     elif fit_mode == "moe_spill":
         if all_rdna4 and dom_quant in NON_PARITY_NOTABLE_QUANTS:
             reason_off = (
-                "Kept OFF: routed quant %s does not yet have exact CPU-GPU parity in r732 "
-                "(opt-in only if minor KLD is acceptable)."
+                "Kept OFF: routed quant %s is bit-identical on gfx1200/gfx1201 since r739 "
+                "(ENVIRONMENT.md \u00a769), but this tool's parity matrix (targets r735: "
+                "Q4_K/IQ3_S/IQ2_S) keeps the CPU-miss pool OFF for it by policy -- opt in with "
+                "MOE_CPU_MISS_POOL=1 if you accept it."
                 % dom_quant
             )
             warnings.append(reason_off)
@@ -2146,6 +2211,15 @@ def recommend_config(model: dict, hardware: dict, request: dict) -> dict:
         "cpu_miss_pool": cpu_miss_pool,
         "lazy_mode": lazy_mode,
         "mmproj_host_weights": mmproj_host_weights,
+        "active_gpu_count": n_gpus,
+        "excluded_gpus": [
+            {
+                "arch": g.get("arch") or "",
+                "vram_mib": g.get("vram_mib"),
+                "uma": bool(g.get("uma")),
+            }
+            for g in excluded_gpus
+        ],
     }
 
     report = {
@@ -2191,10 +2265,13 @@ def format_human_report(report: dict) -> str:
     lines.append("")
 
     # Hardware summary
+    _active, _excluded = _active_gpus(hw["gpus"])
     gpu_desc = ", ".join(
         "%s (%d MiB%s)" % (g["arch"], g["vram_mib"], ", UMA" if g.get("uma") else "")
         for g in hw["gpus"]
     )
+    if _excluded:
+        gpu_desc += "   [excluded from the active set: %d integrated]" % len(_excluded)
     lines.append("Hardware:")
     lines.append("  os: %s" % hw["os"])
     lines.append(

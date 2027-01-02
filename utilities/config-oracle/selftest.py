@@ -2729,7 +2729,17 @@ def run_split_tests(tmp: str) -> None:
             )
             check(p_bad.returncode == 2 and "Traceback" not in p_bad.stderr,
                   "P2-1: --model-json invalid top-level attachments (%s) exits 2 no traceback" % bad_label)
-        # Zero os.stat assertion even when wrapper attachment paths exist on disk
+        # Zero os.stat assertion even when wrapper attachment paths exist on disk.
+        # The guard covers the TOOL's own filesystem view.  argparse/gettext stat their compiled
+        # message catalog (`.../LC_MESSAGES/*.mo`) lazily the first time a usage string is formatted
+        # under a non-C locale (measured on Fedora / Python 3.15 / en_GB.UTF-8 with the previous
+        # version of this guard, which patched os.stat globally without priming gettext).  A `.mo`
+        # catalog lookup is stdlib locale plumbing, never a model/attachment stat: prime gettext
+        # before patching AND ignore locale catalog paths so every other path is still exact.
+        try:
+            CO.build_arg_parser().format_help()
+        except Exception:
+            pass
         orig_stat = os.stat
         orig_isfile = os.path.isfile
         orig_getsize = os.path.getsize
@@ -2737,15 +2747,28 @@ def run_split_tests(tmp: str) -> None:
         orig_stdout = sys.stdout
         stat_calls: list[str] = []
 
+        def _is_locale_catalog(p) -> bool:
+            try:
+                s = str(p).replace("\\", "/")
+            except Exception:
+                return False
+            return s.endswith(".mo") and "/locale/" in s
+
         def _guard_stat(p, *a, **kw):
+            if _is_locale_catalog(p):
+                return orig_stat(p, *a, **kw)
             stat_calls.append("stat:%r" % (p,))
             raise AssertionError("unexpected os.stat(%r)" % (p,))
 
         def _guard_isfile(p):
+            if _is_locale_catalog(p):
+                return orig_isfile(p)
             stat_calls.append("isfile:%r" % (p,))
             raise AssertionError("unexpected os.path.isfile(%r)" % (p,))
 
         def _guard_getsize(p):
+            if _is_locale_catalog(p):
+                return orig_getsize(p)
             stat_calls.append("getsize:%r" % (p,))
             raise AssertionError("unexpected os.path.getsize(%r)" % (p,))
 
@@ -2757,7 +2780,6 @@ def run_split_tests(tmp: str) -> None:
         import io as _io
         buf_out = _io.StringIO()
         try:
-            # Parse args before patching to avoid stdlib gettext locale stat calls
             os.stat = _guard_stat
             os.path.isfile = _guard_isfile
             os.path.getsize = _guard_getsize
@@ -3280,6 +3302,144 @@ def run_r735_and_example_tests(tmp: str) -> None:
           "r735 P3-1 EXAMPLE-REPORT.md Example 3 6-line JSON replays byte-for-byte identically")
 
 
+def run_gpu_arch_tests() -> None:
+    """Regression suite for the r741 GPU-arch / active-device-set fixes.
+
+    Measured shape (gfx1201 x3 + gfx1036 iGPU on the primary box, gfx1100 + gfx1036 on fingon):
+    the probe reported the APU as gfx1201/gfx1100 with uma=false because it collected every
+    rocminfo `Name:` line with a gfx token (agent names AND the `amdgcn-amd-amdhsa--gfx*` ISA
+    lines), so the oracle budgeted a phantom 4th device and emitted a spurious heterogeneous -ts.
+    """
+    # 1. rocminfo parser: only GPU agents count, ISA lines are ignored
+    rocminfo_text = "\n".join([
+        "=====================",
+        "Agent 1",
+        "  Name:                    AMD Ryzen 9 9950X3D2 16-Core Processor",
+        "  Device Type:             CPU",
+        "  ISA Info:",
+        "      Name:                    amdgcn-amd-amdhsa--gfx1201",
+        "Agent 2",
+        "  Name:                    gfx1201",
+        "  Device Type:             GPU",
+        "  ISA Info:",
+        "      Name:                    amdgcn-amd-amdhsa--gfx1201",
+        "      Name:                    amdgcn-amd-amdhsa--gfx12-generic",
+        "Agent 3",
+        "  Name:                    gfx1201",
+        "  Device Type:             GPU",
+        "  ISA Info:",
+        "      Name:                    amdgcn-amd-amdhsa--gfx1201",
+        "Agent 4",
+        "  Name:                    gfx1201",
+        "  Device Type:             GPU",
+        "  ISA Info:",
+        "      Name:                    amdgcn-amd-amdhsa--gfx1201",
+        "Agent 5",
+        "  Name:                    gfx1036",
+        "  Device Type:             GPU",
+        "  ISA Info:",
+        "      Name:                    amdgcn-amd-amdhsa--gfx1036",
+    ])
+    orig_run_cmd = CP._run_cmd_quiet
+    try:
+        CP._run_cmd_quiet = (
+            lambda cmd, timeout=3.0: rocminfo_text if cmd and cmd[0] == "rocminfo" else None
+        )
+        got_archs = CP._rocminfo_gpu_archs()
+        check(got_archs == ["gfx1201", "gfx1201", "gfx1201", "gfx1036"],
+              "r741 rocminfo parser keeps GPU agents only (ISA lines ignored): %r" % (got_archs,))
+        CP._run_cmd_quiet = lambda cmd, timeout=3.0: None
+        check(CP._rocminfo_gpu_archs() == [],
+              "r741 rocminfo parser returns [] when rocminfo is unavailable")
+    finally:
+        CP._run_cmd_quiet = orig_run_cmd
+
+    # 2. rocm-smi PCI map: joined on the PCI address, not the GPU ordinal
+    bus_text = (
+        "GPU[0]\t: PCI Bus: 0000:03:00.0\n"
+        "GPU[1]\t: PCI Bus: 0000:1A:00.0\n"
+    )
+    name_text = (
+        "GPU[0]\t: GFX Version: gfx1100\n"
+        "GPU[1]\t: GFX Version: gfx1036\n"
+    )
+
+    def _fake_smi(cmd, timeout=3.0):
+        if cmd[:2] == ["rocm-smi", "--showbus"]:
+            return bus_text
+        if cmd[:2] == ["rocm-smi", "--showproductname"]:
+            return name_text
+        return None
+
+    try:
+        CP._run_cmd_quiet = _fake_smi
+        smi_map = CP._rocm_smi_pci_archs()
+        check(smi_map == {"0000:03:00.0": "gfx1100", "0000:1a:00.0": "gfx1036"},
+              "r741 rocm-smi PCI map is keyed by the PCI address: %r" % (smi_map,))
+    finally:
+        CP._run_cmd_quiet = orig_run_cmd
+
+    # 3. APU archs are UMA facts for every integrated arch, not only gfx1151
+    for apu in ("gfx1151", "gfx1036", "gfx1150"):
+        arch, uma = CP._map_rdna_name(apu)
+        check(arch == apu and uma is True, "r741 %s maps to uma=True" % apu)
+    arch_dis, uma_dis = CP._map_rdna_name("gfx1201")
+    check(arch_dis == "gfx1201" and uma_dis is False, "r741 gfx1201 maps to uma=False")
+
+    # 4. active set: mixed discrete + unvalidated APU excludes the APU; gfx1151 stays active
+    gpu_1201 = {"index": 0, "arch": "gfx1201", "vram_mib": 32624, "uma": False, "name": "card1"}
+    gpus_mixed = [
+        dict(gpu_1201, index=0, name="card1"),
+        dict(gpu_1201, index=1, name="card2"),
+        dict(gpu_1201, index=2, name="card3"),
+        {"index": 3, "arch": "gfx1036", "vram_mib": 2048, "uma": True, "name": "card4"},
+    ]
+    active, excluded = CO._active_gpus(gpus_mixed)
+    check(len(active) == 3 and len(excluded) == 1 and excluded[0]["arch"] == "gfx1036",
+          "r741 active set excludes the unvalidated gfx1036 APU on a 3xR9700 box: %d/%d"
+          % (len(active), len(excluded)))
+    gpus_1151 = gpus_mixed[:3] + [
+        {"index": 3, "arch": "gfx1151", "vram_mib": 2048, "uma": True, "name": "card4"}
+    ]
+    active2, excluded2 = CO._active_gpus(gpus_1151)
+    check(len(active2) == 4 and not excluded2,
+          "r741 gfx1151 (the validated APU) stays in the active set")
+    active3, excluded3 = CO._active_gpus([gpus_mixed[3]])
+    check(len(active3) == 1 and not excluded3,
+          "r741 an all-integrated box keeps its only device")
+
+    # 5. recommend_config on the mixed box: 3 active devices, no heterogeneous -ts, no phantom device
+    hw_mixed = make_hw("linux", gpus=gpus_mixed, ram_total=93639, ram_avail=73312,
+                       cores=16, threads=32, isa="avx512")
+    mod_fit = make_model_dict([500] * 10, dense_mib=2048, block_count=10)
+    rep_mix = CO.recommend_config(mod_fit, hw_mixed, {"ctx": 8192, "slots": 1})
+    rc_mix = rep_mix["resolved_config"]
+    check(rep_mix["verdict"] == "OK"
+          and rep_mix["budget"]["fit_mode"] == "full_vram"
+          and rc_mix["active_gpu_count"] == 3
+          and len(rc_mix["excluded_gpus"]) == 1
+          and rc_mix["excluded_gpus"][0]["arch"] == "gfx1036"
+          and "-ts" not in rep_mix["argv"]
+          and any("excluded from the active" in w for w in rep_mix["warnings"])
+          and CO.verify_invariants(rep_mix) == [],
+          "r741 mixed box recommends on the 3 active devices (no -ts, no phantom rank)")
+    txt_mix = CO.format_human_report(rep_mix)
+    check("[excluded from the active set: 1 integrated]" in txt_mix,
+          "r741 human report marks the excluded integrated device")
+
+    # 6. gfx1151 in the mix keeps the UMA refusal (only gfx1036-class APUs are excluded)
+    hw_1151 = make_hw("linux", gpus=gpus_1151, ram_total=93639, ram_avail=73312,
+                      cores=16, threads=32, isa="avx512")
+    mod_big = make_model_dict([3000] * 20, dense_mib=4096, block_count=20)
+    rep_1151 = CO.recommend_config(mod_big, hw_1151, {"ctx": 8192, "slots": 1})
+    check(rep_1151["resolved_config"]["active_gpu_count"] == 4
+          and rep_1151["budget"]["fit_mode"] != "moe_spill"
+          and "-cmoe" not in rep_1151["argv"]
+          and "-ncmoe" not in rep_1151["argv"]
+          and CO.verify_invariants(rep_1151) == [],
+          "r741 gfx1151 in the mix keeps the UMA host-offload refusal")
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="config-probe + config-oracle deterministic self-tests")
     ap.add_argument(
@@ -3294,6 +3454,7 @@ def main(argv: list[str] | None = None) -> int:
         run_all_tests(tmp)
         run_split_tests(tmp)
         run_r735_and_example_tests(tmp)
+        run_gpu_arch_tests()
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

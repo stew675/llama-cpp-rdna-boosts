@@ -342,7 +342,14 @@ report = oracle.recommend_config(model, hw, {"ctx": 32768, "slots": 1})
 print(report["commands"]["pwsh"])
 ~~~
 
-## Key r732 policy summary
+## Key policy summary (snapshot of the delivery's runtime semantics; re-verified at r741)
+
+**Policy snapshot.**  The numbers above and below are a SNAPSHOT of the delivery's runtime
+semantics as of release `v20-2836c22f3-r741` (the r735 policy the tool was written against,
+re-verified against the r740 tree; the r741 polish added the GPU-arch/active-set fix and the
+Q6_K/Q8_0 note below).  `utilities/` is not covered by a release gate -- if the delivery's
+placement, WDDM, cache-floor or pool policy moves, re-check the constants here against the
+tree before quoting a recommendation.
 
 - Split mode: 1 GPU -> none; multi-GPU dense or multi-GPU MoE full_vram ->
   -sm tensor; 2+ GPU Windows moe_spill -> -sm layer; 2+ GPU Linux moe_spill ->
@@ -350,10 +357,17 @@ print(report["commands"]["pwsh"])
   '/' inside one -ts group instead of ','). -sm layer placement matches r735
   (act_gpu_layers = block_count + 1 including output layer, upper_bound on
   normalized cumulative weights) for both static experts and cache shares.
-- UMA / IGPU: when any active device is UMA/IGPU (full UMA or mixed dGPU+UMA),
-  r735 refuses host-side MoE expert offload (-cmoe/-ncmoe); models that fit
-  stay full_vram and oversized MoE models degrade to OOM_RISK without emitting
-  -cmoe/-ncmoe/--moe-cache-mib/-lme or MoE offload env vars.
+- Device set: an integrated (UMA) device whose arch the delivery does not validate as a split rank
+  (only gfx1151 is validated, `src/llama.cpp` `llama_igpu_arch_validated`) is NOT served by the
+  per-arch HIP libraries on a box with discrete cards (`ggml_cuda_device_served` skips an unserved
+  arch: measured `creating a Meta device for tensor parallelism from 3 devices` on a 3xR9700 +
+  gfx1036 box).  config-probe reports it (true arch + `uma`), config-oracle keeps it in the
+  reported hardware list and excludes it from the active set with a decision/warning; an
+  all-integrated box keeps its only device.
+- UMA / IGPU: when any ACTIVE device is UMA/IGPU (full UMA or mixed dGPU+gfx1151), r735 refuses
+  host-side MoE expert offload (-cmoe/-ncmoe); models that fit stay full_vram and oversized MoE
+  models degrade to OOM_RISK without emitting -cmoe/-ncmoe/--moe-cache-mib/-lme or MoE offload
+  env vars.
 - MoE spill: -cmoe only when host RAM clears spill + PLE + mmproj_host + 4096
   MiB and all per-device static/cache budgets hold; otherwise per-device-safe
   tail-placement -ncmoe N only when spill + PLE + mmproj_host <= available RAM;
@@ -370,7 +384,9 @@ print(report["commands"]["pwsh"])
   to r735 default auto.
 - MOE_CPU_MISS_POOL=auto only for moe_spill + all RDNA4 + avx2_fma/avx512 +
   >= 4 physical cores + spill >= 20% + dominant routed quant in
-  {Q4_K, IQ3_S, IQ2_S}. Q6_K/Q8_0 stay OFF with a parity warning.
+  {Q4_K, IQ3_S, IQ2_S}. Q6_K/Q8_0 are kept OFF by this tool's policy (the r735
+  parity set above): note they ARE bit-identical on gfx1200/gfx1201 since r739
+  (`ENVIRONMENT.md` §69) -- opt in with MOE_CPU_MISS_POOL=1 if you accept it.
 - llama-bench target: only -m, -ngl, -fa, -sm, -ts ('/' groups), -ncmoe,
   -ctk/-ctv, -b/-ub, -t, -p/-n, --lazy-mode. -cmoe maps to
   -ncmoe <trunk layers>; cache/host caps map to env MOE_EXPERT_CACHE_MIB_TOTAL
@@ -392,10 +408,12 @@ PYTHONDONTWRITEBYTECODE=1 python -B utilities/config-oracle/selftest.py --real-m
 
 selftest.py generates temporary sparse GGUF v2/v3 fixtures with complete,
 alignment-correct payload lengths (no committed binaries, zero network). It
-runs all 300 original checks plus dedicated split-architecture tests:
+runs 578 checks: the original suite plus dedicated split-architecture tests
 config-probe standalone modes and UNKNOWN exit 3, config-probe |
 config-oracle --facts - pipe parity, pure --hw-json + --model-json injection
 with fictional model paths (and an isolated config-oracle copy with no
-config-probe sibling), malformed fact type handling (RC=2 no traceback), and
-source-level physical isolation checks.
+config-probe sibling), malformed fact type handling (RC=2 no traceback),
+source-level physical isolation checks, and the r741 GPU-arch / active-device
+regression group (rocminfo GPU-agent parsing, rocm-smi PCI map, APU UMA facts,
+unvalidated-APU exclusion on a mixed box, gfx1151 retention).
 

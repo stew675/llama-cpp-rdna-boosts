@@ -653,15 +653,105 @@ def _run_cmd_quiet(cmd: list[str], timeout: float = 3.0) -> str | None:
     return None
 
 
+# Integrated (APU / iGPU) AMD architectures: they share host memory, so `uma` is a hardware fact for
+# every one of them, not only the gfx1151 APU the delivery validates as a split rank.
+#   gfx1150 / gfx1151 / gfx1152 / gfx1153  RDNA3.5 APUs (Strix Point / Strix Halo / Krackan)
+#   gfx1036 / gfx1037                     RDNA2 / RDNA2.5 APUs (Raphael, Phoenix, ...)
+#   gfx1103                               RDNA3 iGPU part
+_RDNA_APU_ARCHS = {
+    "gfx1150", "gfx1151", "gfx1152", "gfx1153",
+    "gfx1036", "gfx1037",
+    "gfx1103",
+}
+
+
 def _map_rdna_name(name: str) -> tuple[str | None, bool]:
     m_gfx = GFX_RE.search(name or "")
     if m_gfx:
         arch = m_gfx.group(1).lower()
-        return arch, (arch == "gfx1151")
+        return arch, (arch in _RDNA_APU_ARCHS)
     for pat, arch, is_uma in _RDNA_NAME_MAP:
         if pat.search(name or ""):
             return arch, is_uma
     return None, False
+
+
+def _rocminfo_gpu_archs() -> list[str]:
+    """Arch of each ROCm GPU in rocminfo's agent (HIP device) order.
+
+    rocminfo prints one `Agent N` block per HSA agent; ONLY a block whose `Device Type:` is `GPU` is
+    a device, and that block's own `Name:` line carries its gfx arch.  The `ISA Info` sub-lines
+    (`Name: amdgcn-amd-amdhsa--gfx...`) are code objects, NOT devices -- counting every `Name:` line
+    with a gfx token mixed them into the device list, so the Nth device of a mixed discrete + APU
+    box took an earlier GPU's arch (measured on gfx1201 x3 + gfx1036 and on gfx1100 + gfx1036: the
+    APU was reported as gfx1201 / gfx1100 with uma=false).
+    """
+    out = _run_cmd_quiet(["rocminfo"], timeout=3.0)
+    if not out:
+        return []
+    archs: list[str] = []
+    is_gpu = False
+    block_arch: str | None = None
+    in_isa = False
+    for line in out.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("Agent ") and stripped[6:].strip().isdigit():
+            if is_gpu and block_arch:
+                archs.append(block_arch)
+            is_gpu = False
+            block_arch = None
+            in_isa = False
+            continue
+        if stripped.startswith("ISA Info"):
+            in_isa = True
+            continue
+        if in_isa:
+            continue
+        if stripped.startswith("Device Type:"):
+            is_gpu = "GPU" in stripped.split(":", 1)[1]
+            continue
+        if block_arch is None and stripped.startswith("Name:"):
+            m = GFX_RE.search(stripped)
+            if m:
+                block_arch = m.group(1).lower()
+    if is_gpu and block_arch:
+        archs.append(block_arch)
+    return archs
+
+
+def _rocm_smi_pci_archs() -> dict[str, str]:
+    """Map a PCI slot name (lowercase, e.g. '0000:1a:00.0') -> gfx arch, from rocm-smi.
+
+    Two rocm-smi calls: `--showbus` gives GPU[N]'s PCI address and `--showproductname` its
+    `GFX Version:`.  Matching on the PCI address (not the ordinal) makes the map exact: rocm-smi's
+    GPU numbering and `/sys/class/drm/cardN` numbering are not guaranteed to agree, and a box may
+    expose fewer GPUs to rocminfo (no KFD node for an iGPU) than DRM enumerates -- measured on
+    fingon (gfx1100 + gfx1036: rocminfo lists 1 GPU agent, rocm-smi lists 2).
+    """
+    bus_out = _run_cmd_quiet(["rocm-smi", "--showbus"], timeout=3.0)
+    name_out = _run_cmd_quiet(["rocm-smi", "--showproductname"], timeout=3.0)
+    if not bus_out or not name_out:
+        return {}
+    buses: dict[int, str] = {}
+    cur: int | None = None
+    for line in bus_out.splitlines():
+        m = re.search(r"GPU\[(\d+)\]", line)
+        if m:
+            cur = int(m.group(1))
+        mb = re.search(r"PCI Bus:\s*([0-9A-Fa-f:.]+)", line)
+        if cur is not None and mb:
+            buses.setdefault(cur, mb.group(1).lower())
+    archs: dict[int, str] = {}
+    cur = None
+    for line in name_out.splitlines():
+        m = re.search(r"GPU\[(\d+)\]", line)
+        if m:
+            cur = int(m.group(1))
+        if cur is not None and "GFX Version:" in line:
+            g = GFX_RE.search(line)
+            if g:
+                archs.setdefault(cur, g.group(1).lower())
+    return {buses[i]: archs[i] for i in buses if i in archs}
 
 
 def parse_gpu_specs(specs: list[str]) -> list[dict]:
@@ -788,6 +878,7 @@ def _detect_linux_ram() -> dict:
 def _detect_linux_gpus() -> list[dict]:
     drm_root = "/sys/class/drm"
     cards: list[dict] = []
+    pci_slots: list[str] = []
     if os.path.isdir(drm_root):
         try:
             entries = sorted(os.listdir(drm_root))
@@ -818,6 +909,8 @@ def _detect_linux_gpus() -> list[dict]:
                     uevent_text = fh.read()
             except OSError:
                 pass
+            m_pci = re.search(r"PCI_SLOT_NAME=([0-9A-Fa-f:.]+)", uevent_text)
+            pci_slots.append(m_pci.group(1).lower() if m_pci else "")
             arch, uma = _map_rdna_name(uevent_text)
             cards.append({
                 "index": len(cards),
@@ -827,25 +920,22 @@ def _detect_linux_gpus() -> list[dict]:
                 "name": entry,
             })
 
-    # Optional rocminfo / rocm-smi to resolve gfx* archs
-    rocm_archs: list[str] = []
-    out = _run_cmd_quiet(["rocminfo"], timeout=3.0)
-    if out:
-        for line in out.splitlines():
-            if "Name:" in line:
-                m = GFX_RE.search(line)
-                if m:
-                    rocm_archs.append(m.group(1).lower())
-    if not rocm_archs:
-        out_smi = _run_cmd_quiet(["rocm-smi", "--showproductname"], timeout=3.0)
-        if out_smi:
-            for m in GFX_RE.finditer(out_smi):
-                rocm_archs.append(m.group(1).lower())
+    # Resolve gfx* archs per card.  Order of trust: the PCI-addressed rocm-smi map (exact, immune to
+    # ordinal/ordering differences), then rocminfo's GPU agents by index ONLY when the two lists
+    # describe the same number of GPUs, else leave it empty -- an arch we could not line up is a
+    # fact we do not have, and the oracle reports UNKNOWN rather than a wrong arch.
+    smi_by_pci = _rocm_smi_pci_archs()
+    rocminfo_archs = _rocminfo_gpu_archs()
+    aligned = len(rocminfo_archs) == len(cards)
 
     for i, card in enumerate(cards):
-        if not card["arch"] and i < len(rocm_archs):
-            card["arch"] = rocm_archs[i]
-        if card["arch"] == "gfx1151":
+        if not card["arch"]:
+            pci = pci_slots[i] if i < len(pci_slots) else ""
+            if pci and pci in smi_by_pci:
+                card["arch"] = smi_by_pci[pci]
+            elif aligned:
+                card["arch"] = rocminfo_archs[i]
+        if card["arch"] in _RDNA_APU_ARCHS:
             card["uma"] = True
     return cards
 
