@@ -53,6 +53,49 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 270102.021 amendment (r746, contributor PR #725, register @zhq445078388): opt-in completion-first (SRTF) server prefill scheduler (`LLAMA_SERVER_PREFILL_SRTF`, default OFF) (`0016` + `0018` + `0019`)
+
+**What it carries.**  Contributor PR #725 (`@zhq445078388` / `yikuaier <445078388@qq.com>`, branch
+`wip/server-prefill-ttft-srtf-r735`) adds `tools/server/server-prefill-plan.h` *(explicit `0016` owner)*, a pure
+C++17 (standard library only) planning header for the `llama-server` prompt scheduler: completion-first
+(shortest-remaining-time-first) budget allocation with a bounded starvation guard (`LLAMA_SERVER_PREFILL_SRTF_STARVE`,
+default 4, clamped 1..64; the starved group is ordered by descending `wait_steps`, oldest waiter first), a
+deterministic FIFO tie-break, whole-ubatch recurrent handling with the issue #547 sub-ubatch-room fallback, completion
+eligibility (`req_can_complete` / `any_completion_ready`), the completion-step `LLAMA_SERVER_PREFILL_DUTY` exemption,
+checkpoint-tail/user-message/media break mirrors and actual-fill wait-counter updates (`next_wait_steps`).
+`tools/server/server-context.cpp` *(0019, last-touch)* adds `collect_prefill_reqs()`, the SRTF `share_prompt_budget()`
+path, the config/census fields (`LLAMA_SERVER_PREFILL_SRTF`, `_STARVE`, `_SKIP_TAIL`), the completion duty
+exemption, actual-fill wait accounting per slot, and checkpoint-tail seam helpers (`should_break_checkpoint_tail`,
+`checkpoint_tail_blocks_completion`, `user_message_ckpt_blocks_completion`).  `tests/test-server-prefill-ttft.cpp` +
+`tests/CMakeLists.txt` *(0018)* add the 438-check Release-active replay/contract suite and 16 `--falsify-ttft-*`
+negative controls, added to the required offline ctest list (sixteen delivery tests).  New gate **103**
+`scripts/gate-prefill-srtf.sh` (+ `.py`) pins default-off inertness, single-request text identity, the opt-in short
+TTFT win on a recurrent model, the starvation arm, census and clean GPU journal.
+
+**Polish on integration (r746).**  (1) **Opt-in default OFF** by maintainer decision: unset/`0` keeps the legacy
+fair-share / short-first / water-fill / duty path and all existing server scheduler gates unchanged; SRTF requires
+the fair share (`LLAMA_SERVER_PREFILL_FAIR=0` disables it too) and its header no longer claims 0-ULP cross-arm
+text identity (batch order can move near-ties).  (2) **Recurrent planner fix**: the submitted SRTF plan could give a
+continuing recurrent prompt a sub-ubatch partial budget that the production fill loop rounds up to one whole ubatch,
+letting a lower slot steal the batch room allocated to a higher-priority completing prompt (reproduced on Qwen3.5-4B:
+SRTF lost its completion-first TTFT win).  `config.room` now carries the real batch room (`n_batch_fill - batch.size()`)
+and the planner allocates whole ubatches in SRTF order, leaving a sub-ubatch remainder unallocated once any prompt has
+taken tokens (only one ubatch to the highest-priority continuing prompt when nothing can complete), while the issue #547
+`room < n_ubatch` partial fallback stays.  Tests updated (435 -> 438 checks, new recurrent completion-first cases).
+(3) `LLAMA_SERVER_PREFILL_SRTF_SKIP_TAIL` stays default OFF per the r720 checkpoint-tail decision; the contributor's
+mixed-wave default-arm trade-off is recorded as theirs.
+
+**Placement and validation (tree `2e7677e1e9c8b5e5c82c06470c5ade8651cd4518`, derived tip `b846601c4`, release
+`v20-2836c22f3-r746`, base `2836c22f3`).**  PR #725 merged into `main`; submission archived at
+`archive/work/pr-725-server-prefill-srtf-r746/`.  Folded by `scripts/fold-into-blocks.py --fix-whitespace` onto r745
+(`base` `2836c22f3`, old tip `f2fc15aaa`): `0016` (`tools/server/server-prefill-plan.h` explicit owner), `0018`
+(`tests/CMakeLists.txt` + `tests/test-server-prefill-ttft.cpp` explicit owner), `0019`
+(`tools/server/server-context.cpp` last-touch; the submission named `0016`/`0019`/`0018` and the layer fold keeps
+whole-file last-touch, with the header at `0016` so the `0018` test has no closure inversion).  No block
+added/renumbered/retired, `0300` unchanged, no block message amendment, no new CLI option/`#define`/hub header/`TODO`/
+numeric row.  Docs: `ENVIRONMENT.md` §91 + `DIAGNOSTIC.md` §91 pointer, `CONTRIBUTORS.md` PR #725 `register`,
+`scripts/README.md` + `scripts/check-offline-tests.sh`.
+
 ### 270102.019 amendment (r745): APU host-resident split results skip the async input prefetch (`0019`)
 
 **What it carries.**  `ggml/src/ggml-backend.cpp` (`0019`, last-touch) adds a host-buffer guard in

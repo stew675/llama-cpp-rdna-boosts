@@ -22,14 +22,14 @@
 #       test-conversion-fp8           needs `torch`
 #       test-kv-cache-scales          needs `torch`
 #   A skipped-by-environment test is REPORTED, never silently dropped, and `--strict` requires them to pass too
-#   (use it on a box that has git-lfs + jinja2 + torch).  The delivery's own fifteen tests -- `test-kv-cache`,
+#   (use it on a box that has git-lfs + jinja2 + torch).  The delivery's own sixteen tests -- `test-kv-cache`,
 #   `test-fp8-kv`, `test-arg-parser`, `test-llama-context`, (since r379) `test-backend-meta-plan`, (since r611)
 #   `test-sched-nosplit`, (since r714, PR #703) `test-sched-step3-gather`, (since r716, PR #704)
 #   `test-qsa-multistream-strip`, (since r718, PR #708) `test-moe-event-lifetime`, (since r727, PR #711)
 #   `test-moe-cpu-ids-init`, (since r729, PR #713) `test-server-utf8-token-obs`, (since r731, PR #716)
 #   `test-moe-cpu-pool-oracle`, (since r737, PR #718) `test-moe-cpu-pool-v8`, (since r743, PR #724)
-#   `test-ple-prefetch-plan` and (since r744, PR #726) `test-moe-wddm-remap-plan` -- are never exempt: they are
-#   the reason the check exists.
+#   `test-ple-prefetch-plan`, (since r744, PR #726) `test-moe-wddm-remap-plan` and (since r746, PR #725)
+#   `test-server-prefill-ttft` -- are never exempt: they are the reason the check exists.
 #
 # USAGE
 #   ./scripts/check-offline-tests.sh [--build-dir DIR] [--fork PATH] [--jobs N] [--keep] [--strict]
@@ -93,6 +93,7 @@ REQUIRED=(
     test-moe-cpu-pool-v8      # r737 (PR #718): CPU-miss pool v8 L3 in-place/watchdog/rescue/promote policy contract
     test-ple-prefetch-plan    # r743 (PR #724): host PLE prefetch page-dedup/coalescing planner + epoch-checked bitmap contract
     test-moe-wddm-remap-plan  # r744 (PR #726): Windows WDDM event kick / AR-dirty epoch skip / opt-in async 1-tok plan contract
+    test-server-prefill-ttft  # r746 (PR #725): completion-first (SRTF) server prefill planner contract (opt-in)
 )
 
 usage() { sed -n '2,40p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }

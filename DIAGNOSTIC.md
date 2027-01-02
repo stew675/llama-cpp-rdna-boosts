@@ -3537,3 +3537,11 @@ NemoChonk MTP draft file's `output.weight` in memory at load and is catalogued i
 [`ENVIRONMENT.md`](ENVIRONMENT.md) §90.  Gate `scripts/gate-nc-draft-head.sh` (gate 102).  No kill-switch,
 A/B arm or diagnostic variable was added (the switch itself is the opt-in; an unknown value warns and is
 ignored).
+
+## 91. (pointer) Completion-first (SRTF) server prefill scheduler (`LLAMA_SERVER_PREFILL_SRTF`, r746) — opt-in end-user variables, not diagnostics
+
+The three opt-in/tuning variables (`LLAMA_SERVER_PREFILL_SRTF`, `LLAMA_SERVER_PREFILL_SRTF_STARVE`,
+`LLAMA_SERVER_PREFILL_SRTF_SKIP_TAIL`) added in `v20-2836c22f3-r746` (contributor PR #725, blocks `0016` +
+`0019`) are catalogued in [`ENVIRONMENT.md`](ENVIRONMENT.md) §91.  Gate `scripts/gate-prefill-srtf.sh` (gate
+103).  No default-on kill-switch or diagnostic variable was added; the `prefill admission:` startup census
+reports `srtf = on/off, starve = N, skip_tail = on/off`.

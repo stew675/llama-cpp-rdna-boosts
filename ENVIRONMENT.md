@@ -2173,3 +2173,24 @@ draft-side arithmetic moves, target logits do not).  The generic loader seam is
 Gate `scripts/gate-nc-draft-head.sh` (gate **102**) pins default == `q4_K` greedy text, the conversion census,
 bogus-value warning/no-conversion, CPU-draft text/census and an optional `PREFIX_BIN` negative control; numeric
 register row `r742-nc-draft-head` (`opt-in`).
+
+## 91. Completion-first (SRTF) server prefill scheduler (`LLAMA_SERVER_PREFILL_SRTF`, blocks `0016` + `0019`, r746, contributor PR #725) — **opt-in, default OFF**
+
+`LLAMA_SERVER_PREFILL_SRTF=1` (value-gated; unset or `0` = off, the shipped default) enables the
+completion-first (shortest-remaining-time-first) prompt scheduler in `tools/server/server-prefill-plan.h`.
+While active it replaces the default max-min fair-share / short-first / skew budget for prompt admission,
+exempts a completion step from the `LLAMA_SERVER_PREFILL_DUTY` deferral, and tracks starvation strictly from
+actually filled tokens (`next_wait_steps`, with the whole-ubatch recurrent rule honoured in the planner).  It
+requires the fair share (`LLAMA_SERVER_PREFILL_FAIR=0` disables SRTF too), and keeps near-tail checkpoint splits
+unless `LLAMA_SERVER_PREFILL_SRTF_SKIP_TAIL=1` is set as well.  The startup `prefill admission:` census adds
+`srtf = on/off, starve = N, skip_tail = on/off`.  **Opt-in default OFF** by maintainer decision (r746): the
+existing fair-share, short-prompt-first and checkpoint-tail defaults and gates stay unchanged; the contributor's
+own arms trade uniform-wave TTFT wins against a mixed-wave short-prompt regression when the checkpoint tail is
+kept (recorded in `benchmarks/2027-01-02-pr725-server-prefill-srtf.md`).  Gate `scripts/gate-prefill-srtf.sh`
+(gate **103**).
+
+| variable | default | class | what it does |
+|---|---|---|---|
+| `LLAMA_SERVER_PREFILL_SRTF` | `0` (unset = off) | **opt-in** | Value-gated `1` enables completion-first SRTF prompt budgeting, the completion-step duty exemption and the actual-fill starvation guard; unset or `0` keeps the legacy fair-share / short-first / water-fill / duty path.  Requires `LLAMA_SERVER_PREFILL_FAIR` on. |
+| `LLAMA_SERVER_PREFILL_SRTF_STARVE` | `4` (clamped `1..64`) | tuning (with SRTF on) | Consecutive low-progress steps (actual fill below `window / 4`, or `0`) before a slot is forced ahead of non-starved slots; inside the starved group slots are ordered by descending `wait_steps` (oldest waiter first). |
+| `LLAMA_SERVER_PREFILL_SRTF_SKIP_TAIL` | `0` (off) | **opt-in** (requires SRTF on) | `1` skips the 4-token / `4 + n_ubatch` near-tail checkpoint break on the step that completes a prompt.  User-message checkpoint boundaries are never bypassed and `-ctxcp 0` has no tail break; off by default to preserve the r720 checkpoint-tail decision. |

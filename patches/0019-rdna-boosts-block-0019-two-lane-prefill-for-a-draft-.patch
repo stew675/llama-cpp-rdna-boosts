@@ -1,4 +1,4 @@
-From 0241465d0cab2df88be3424759a705c4d111db66 Mon Sep 17 00:00:00 2001
+From 5f993537d89ec13e34a655547fec84382a2b58c9 Mon Sep 17 00:00:00 2001
 From: stew675 <stew675@users.noreply.github.com>
 Date: Tue, 15 Dec 2026 09:03:03 -0600
 Subject: [PATCH 19/20] rdna-boosts: block 0019: two-lane prefill for a
@@ -125,10 +125,10 @@ the in-memory CUDA/HIP type never lands on another backend.
  tools/cli/README.md                  |   14 +-
  tools/completion/README.md           |    9 +-
  tools/server/README.md               |   14 +-
- tools/server/server-context.cpp      |  327 +++-
+ tools/server/server-context.cpp      |  853 ++++++++--
  tools/server/server-slot-sched.cpp   |    1 +
  tools/server/server-task.cpp         |    6 +
- 27 files changed, 4071 insertions(+), 488 deletions(-)
+ 27 files changed, 4541 insertions(+), 544 deletions(-)
 
 diff --git a/common/arg.cpp b/common/arg.cpp
 index eeed501be..d312ac577 100644
@@ -6569,10 +6569,18 @@ index 34147a33e..5500818c0 100644
  | `--spec-ngram-simple-size-m N` | ngram size M for ngram-simple speculative decoding, length of draft m-gram (default: 48) |
  | `--spec-ngram-simple-min-hits N` | minimum hits for ngram-simple speculative decoding (default: 1) |
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 7d7bdcd4e..202ce0354 100644
+index 7d7bdcd4e..19b653f6e 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -412,6 +412,14 @@ struct server_slot {
+@@ -12,6 +12,7 @@
+ #include "server-schema.h"
+ #include "server-slot-sched.h"
+ #include "server-stream.h"
++#include "server-prefill-plan.h"
+ 
+ #include "build-info.h"
+ #include "common.h"
+@@ -412,6 +413,14 @@ struct server_slot {
      size_t n_sent_text = 0; // number of sent text character (i.e. handle partial UTF-8 on streaming)
  
      std::vector<completion_token_output> generated_token_probs;
@@ -6587,7 +6595,7 @@ index 7d7bdcd4e..202ce0354 100644
  
      bool has_next_token = true;
      bool has_new_line   = false;
-@@ -564,6 +572,10 @@ struct server_slot {
+@@ -564,6 +573,10 @@ struct server_slot {
          }
          generated_tokens.clear();
          generated_token_probs.clear();
@@ -6598,7 +6606,42 @@ index 7d7bdcd4e..202ce0354 100644
          json_schema = json();
  
          preempt_tokens.clear();
-@@ -721,6 +733,8 @@ struct server_slot {
+@@ -675,21 +688,19 @@ struct server_slot {
+     bool can_batch_with(server_slot & other_slot) const {
+         GGML_ASSERT(task);
+ 
+-        // span ids are per batch, the spans of two tasks would mix
+-        if (!task->decision.span.empty() || !other_slot.task->decision.span.empty() ||
+-            !task->pool.span.empty()     || !other_slot.task->pool.span.empty()) {
+-            return false;
+-        }
+-
+-        // lfm3 d1 has no memory, its prompt is read as one flat ubatch and the short convs would mix the sequences
+-        // TODO: batch them along the sequence dimension, this needs ubatches of sequences with unequal lengths
+-        if (task->decision.no_batching || other_slot.task->decision.no_batching) {
+-            return false;
+-        }
+-
+-        return task->type == other_slot.task->type
+-            && inp_embd.size() == other_slot.inp_embd.size()
+-            && are_lora_equal(lora, other_slot.lora);
++        // Single source of the batch compatibility rule (also used by the SRTF candidate
++        // collection in server-prefill-plan.h): span ids are per batch, lfm3 d1 no_batching
++        // tasks read one flat ubatch, and task type, input mode and LoRA must match.
++        return server_prefill_plan::batchable(
++                !task->decision.span.empty() || !task->pool.span.empty(),
++                !other_slot.task->decision.span.empty() || !other_slot.task->pool.span.empty(),
++                task->decision.no_batching,
++                other_slot.task->decision.no_batching,
++                (int32_t) task->type,
++                (int32_t) other_slot.task->type,
++                (int32_t) inp_embd.size(),
++                (int32_t) other_slot.inp_embd.size(),
++                are_lora_equal(lora, other_slot.lora));
+     }
+ 
+     // returns -1 if the generation is limitless
+@@ -721,6 +732,8 @@ struct server_slot {
          }
  
          generated_token_probs.push_back(token);
@@ -6607,7 +6650,7 @@ index 7d7bdcd4e..202ce0354 100644
      }
  
      int get_n_draft_max() const {
-@@ -1199,6 +1213,10 @@ public:
+@@ -1199,6 +1212,10 @@ public:
          return metrics;
      }
  
@@ -6618,7 +6661,7 @@ index 7d7bdcd4e..202ce0354 100644
      void reset_metrics_bucket() {
          metrics.reset_bucket();
      }
-@@ -1329,6 +1347,15 @@ private:
+@@ -1329,6 +1346,55 @@ private:
      bool    prefill_step_prev  = false; // the step that just finished carried prompt tokens
      bool    prefill_idle_prev  = false; // the previous step was a deferred (decode-only) step
  
@@ -6629,30 +6672,294 @@ index 7d7bdcd4e..202ce0354 100644
 +        const char * e = getenv("LLAMA_SERVER_PREFILL_SHORT_FIRST");
 +        return e == nullptr || atoi(e) != 0;
 +    }();
++
++    // LLAMA_SERVER_PREFILL_SRTF (opt-in, default 0 = off): completion-first (shortest-
++    // remaining-time-first) prompt budget plus the completion-step duty and checkpoint-tail
++    // exemptions; see server-prefill-plan.h.  Unset or 0 keeps the legacy fair-share /
++    // short_first / water-fill budget, prefill_duty and checkpoint-tail paths unchanged.
++    // Requires the fair share (LLAMA_SERVER_PREFILL_FAIR=0 disables it as well).
++    const bool prefill_srtf_env = [] {
++        const char * e = getenv("LLAMA_SERVER_PREFILL_SRTF");
++        return e != nullptr && atoi(e) != 0;
++    }();
++    const bool prefill_srtf = prefill_srtf_env && prefill_fair;
++
++    // LLAMA_SERVER_PREFILL_SRTF_STARVE (opt-in SRTF tuning, default 4, clamped to 1..64):
++    // a prompt that gets less than 1/4 of the prompt window for this many consecutive steps
++    // is forced first.
++    const int32_t prefill_srtf_starve = [] {
++        const char * e = getenv("LLAMA_SERVER_PREFILL_SRTF_STARVE");
++        if (e == nullptr) {
++            return 4;
++        }
++        const int v = atoi(e);
++        return v < 1 ? 1 : (v > 64 ? 64 : v);
++    }();
++
++    // LLAMA_SERVER_PREFILL_SRTF_SKIP_TAIL (opt-in, default 0): with SRTF on, skip the
++    // 4-token checkpoint tail break on a prompt's completion step.  Off by default so an
++    // enabled checkpoint context (-ctxcp > 0) keeps its near-tail checkpoint for later
++    // edit/rollback; -ctxcp 0 has do_checkpoint == false and needs no break anyway.
++    const bool prefill_srtf_skip_tail = [] {
++        const char * e = getenv("LLAMA_SERVER_PREFILL_SRTF_SKIP_TAIL");
++        return e != nullptr && atoi(e) != 0;
++    }();
++
++    // LLAMA_SERVER_CKPT_SHORT_TAIL=K (opt-in, default 0 = off; 0 restores the pre-change
++    // split): no near-tail checkpoint break when a fill started with at most K prompt tokens
++    // left.  Read once; shared by the fill loop and the prefill completion planner.
++    const int32_t ckpt_short_tail = [] {
++        const char * e = getenv("LLAMA_SERVER_CKPT_SHORT_TAIL");
++        return e != nullptr ? std::max(0, atoi(e)) : 0;
++    }();
 +    std::vector<int32_t> prefill_skipped; // per slot: steps in a row that gave its prompt nothing
 +
      // rotating start for the fair-share walk, so the tie-break is not always slot 0
      int32_t slot_next = 0;
  
-@@ -2010,11 +2037,12 @@ private:
+@@ -2010,11 +2076,15 @@ private:
          // the prompt admission policy, so a log always says which one ran (wip/session-scheduling)
          // `chunk` is the cap on a step that carries decode work; a step with no decoder waiting takes the
          // whole window (`no-decode = n_batch`), which is why the chunk is not a throughput setting.
 -        SRV_INF("prefill admission: fair share = %s, chunk = %s, skew = %d, duty = %d, no-decode = n_batch\n",
-+        SRV_INF("prefill admission: fair share = %s, chunk = %s, skew = %d, duty = %d, short_first = %s, no-decode = n_batch\n",
++        SRV_INF("prefill admission: fair share = %s, chunk = %s, skew = %d, duty = %d, short_first = %s, srtf = %s, starve = %d, skip_tail = %s, no-decode = n_batch\n",
                  prefill_fair ? "on" : "off",
                  prefill_chunk < 0 ? "n_ubatch" : prefill_chunk == 0 ? "off" : std::to_string(prefill_chunk).c_str(),
                  prefill_skew,
 -                prefill_duty <= 1 ? 1 : prefill_duty);
 +                prefill_duty <= 1 ? 1 : prefill_duty,
-+                prefill_short_first ? "on" : "off");
++                prefill_short_first ? "on" : "off",
++                prefill_srtf ? "on" : "off",
++                prefill_srtf_starve,
++                prefill_srtf_skip_tail ? "on" : "off");
  
          // initialize slots
          for (int i = 0; i < params_base.n_parallel; i++) {
-@@ -2899,6 +2927,55 @@ private:
+@@ -2899,16 +2969,319 @@ private:
          compact_solo_slot();
      }
  
++    // Collect the prompt slots that the production fill loop can actually batch in this
++    // step, in the same two-pass order iterate() visits them (non-children, then children),
++    // as pure planner inputs.  Used by the completion-first prompt budget and by the
++    // completion-step duty exemption.  Mirrors the fill loop's guards exactly:
++    //   * prompt filling only runs when cont_batching is on or the batch has no rows yet;
++    //   * TTS / realtime / realtime-transcribe bypass the shared batch;
++    //   * WAIT_OTHER children and non-prompt states owe nothing;
++    //   * the slot must batch with the rows already in the batch via can_batch_with()
++    //     (task type, input mode, LoRA, spans/no_batching); with no decode anchor the
++    //     first collected prompt slot becomes the anchor, exactly as the fill loop sets
++    //     slot_batched after its first fill;
++    //   * a PREEMPTED slot that cannot resume is skipped (the fill loop returns early).
++    void collect_prefill_reqs(std::vector<size_t> & active,
++            std::vector<server_prefill_plan::slot_req> & reqs,
++            server_slot * batch_anchor, bool prompt_fill) {
++        active.clear();
++        reqs.clear();
++        if (!prompt_fill) {
++            return;
++        }
++        for (int pass = 0; pass < 2; ++pass) {
++            for (size_t k = 0; k < slots.size(); ++k) {
++                auto & s = slots[k];
++                const bool is_child = s.is_processing() && s.task != nullptr && s.task->is_child();
++                if (is_child != (pass == 1)) {
++                    continue;
++                }
++                if (!s.is_processing() || s.task == nullptr) {
++                    continue;
++                }
++                if (s.task->type == SERVER_TASK_TYPE_TTS || s.task->type == SERVER_TASK_TYPE_REALTIME ||
++                    s.task->type == SERVER_TASK_TYPE_TRANSCRIBE_RT) {
++                    continue; // these bypass the shared batch
++                }
++                if (s.state == SLOT_STATE_WAIT_OTHER) {
++                    continue;
++                }
++                int64_t r = 0;
++                bool preempted = false;
++                bool prefix_optimistic = false;
++                bool prompt_state = false;
++                int64_t fill_start = 0;
++                if (s.state == SLOT_STATE_PREEMPTED) {
++                    if (!slot_sched.can_resume(get_slot_infos(), s.id, n_slot_release, (int32_t) llama_n_ctx(ctx_tgt))) {
++                        continue;
++                    }
++                    r = (int64_t) s.preempt_tokens.size() - (int64_t) s.prompt.n_tokens();
++                    preempted = true;
++                } else if (s.state == SLOT_STATE_PROCESSING_PROMPT || s.state == SLOT_STATE_STARTED) {
++                    prompt_state = true;
++                    fill_start = s.state == SLOT_STATE_PROCESSING_PROMPT ? (int64_t) s.prompt.n_tokens() : 0;
++                    if (s.state == SLOT_STATE_STARTED) {
++                        r = (int64_t) s.task->n_tokens();
++                        if (s.task->params.cache_prompt) {
++                            const int64_t cached = (int64_t) s.prompt.tokens.get_common_prefix(s.task->tokens);
++                            r -= cached;
++                            r = std::max<int64_t>(r, 1); // a fully cached prompt still evaluates one token
++                            // The cache-aligned prefix is resolved only inside the fill (the
++                            // additional clamps and get_reuse can roll it back to an earlier
++                            // checkpoint or to 0), so a slot whose fill has not started yet only
++                            // has a best-case remaining count.  Never let that optimistic
++                            // estimate claim a first-token completion this step.
++                            prefix_optimistic = cached > 0;
++                        }
++                    } else {
++                        r = (int64_t) s.task->n_tokens() - (int64_t) s.prompt.n_tokens();
++                    }
++                } else {
++                    continue; // states without prompt work
++                }
++
++                bool has_mtmd = false;
++                bool mtmd_blocks_completion = false;
++                bool fill_break_blocks_completion = false;
++                int64_t text_start = fill_start;
++                int64_t text_remaining = r;
++                if (prompt_state && !prefix_optimistic) {
++                    const int64_t n_task_tokens = (int64_t) s.task->n_tokens();
++                    const auto & task_tokens = s.task->tokens;
++                    // Mirror the fill loop's leading mtmd loop (server-context.cpp:6400-6441):
++                    // media chunks at the current fill start are decoded before the text
++                    // fill and set has_mtmd for the near-tail checkpoint rule.
++                    while (text_start < n_task_tokens &&
++                           text_start != (int64_t) s.n_tokens_split &&
++                           task_tokens[(size_t) text_start] == LLAMA_TOKEN_NULL) {
++                        has_mtmd = true;
++                        const auto & chunk = task_tokens.find_chunk((size_t) text_start);
++                        const int64_t chunk_tokens = (int64_t) mtmd_input_chunk_get_n_tokens(chunk.get());
++                        if (chunk_tokens <= 0) {
++                            break;
++                        }
++                        text_start += chunk_tokens;
++                    }
++                    // A media chunk at/after the current fill start (leading media
++                    // decoded in this fill, or a later media placeholder) makes the
++                    // synchronous text tail conservatively not completable for the duty
++                    // exemption.
++                    mtmd_blocks_completion = has_mtmd;
++                    // Any remaining media placeholder is hit by the fill loop's
++                    // `cur_tok == LLAMA_TOKEN_NULL` break before the prompt end.
++                    for (int64_t i = text_start; i < n_task_tokens; ++i) {
++                        if (task_tokens[(size_t) i] == LLAMA_TOKEN_NULL) {
++                            mtmd_blocks_completion = true;
++                            break;
++                        }
++                    }
++                    // Exact (non-optimistic) fill starts after the leading media chunks.
++                    // text_remaining is the text tail that follows them (mirrors the fill
++                    // loop's post-media n_prompt_start).  r itself keeps the whole remaining
++                    // task length including media placeholders, so a slot whose remainder is
++                    // only media still gets a budget and reaches the fill loop's media
++                    // processing instead of being dropped here.
++                    text_remaining = n_task_tokens - text_start;
++
++                    // Other early breaks inside the fill loop.
++                    if (s.task->n_tokens_shared > 0 && fill_start != (int64_t) s.task->n_tokens_shared) {
++                        bool has_waiting_child = false;
++                        for (const auto & other : slots) {
++                            if (other.state == SLOT_STATE_WAIT_OTHER && other.task != nullptr &&
++                                other.task->id_parent == s.task->id) {
++                                has_waiting_child = true;
++                                break;
++                            }
++                        }
++                        if (has_waiting_child &&
++                            text_start <= (int64_t) s.task->n_tokens_shared &&
++                            (int64_t) s.task->n_tokens_shared < n_task_tokens) {
++                            fill_break_blocks_completion = true;
++                        }
++                    }
++                    if (s.n_tokens_split >= 0 &&
++                        (int64_t) s.n_tokens_split >= text_start &&
++                        (int64_t) s.n_tokens_split < n_task_tokens) {
++                        fill_break_blocks_completion = true;
++                    }
++                    if (lora_all_alora(s.lora) && s.alora_invocation_start > 0) {
++                        const int64_t alora_boundary = (int64_t) s.alora_invocation_start - 1;
++                        if (alora_boundary > fill_start &&
++                            text_start <= alora_boundary &&
++                            alora_boundary < n_task_tokens) {
++                            fill_break_blocks_completion = true;
++                        }
++                    }
++                }
++                if (r <= 0) {
++                    continue;
++                }
++                if (batch_anchor != nullptr && !batch_anchor->can_batch_with(s)) {
++                    continue; // incompatible with rows already in the batch
++                }
++                if (batch_anchor == nullptr) {
++                    batch_anchor = &s; // the fill loop sets slot_batched after its first fill
++                }
++                // Mirror the fill loop's near-tail checkpoint break: a full-budget fill
++                // starting with r tokens left is cut at min(n_batch, 4) tokens before the
++                // end (or earlier at 4 + n_ubatch), unless -ctxcp 0, the opt-in SKIP_TAIL=1
++                // completion exemption, or ckpt_short_tail keeps it whole.  has_mtmd mirrors
++                // the leading media chunks processed by the fill loop: a media chunk in this
++                // fill suppresses the ckpt_short_tail exemption, exactly as in production.
++                // A media chunk in this fill (leading or later) still blocks the completion
++                // duty exemption conservatively; text_remaining is only the post-media tail.
++                server_prefill_plan::ckpt_tail_input tail;
++                tail.srtf_enabled            = prefill_srtf;
++                tail.skip_tail_on_completion = prefill_srtf_skip_tail;
++                tail.do_checkpoint           = params_base.n_ctx_checkpoints > 0 &&
++                                               s.task->type == SERVER_TASK_TYPE_COMPLETION &&
++                                               (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
++                                                ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
++                                                n_swa > 0);
++                tail.has_mtmd                = has_mtmd;
++                tail.n_batch                 = llama_n_batch(ctx_tgt);
++                tail.n_ubatch                = llama_n_ubatch(ctx_tgt);
++                tail.ckpt_short_tail         = ckpt_short_tail;
++                server_prefill_plan::user_ckpt_input user_ckpt;
++                user_ckpt.do_checkpoint     = tail.do_checkpoint;
++                user_ckpt.task_tokens       = (int64_t) s.task->n_tokens();
++                user_ckpt.prompt_start      = prompt_state ? text_start : fill_start;
++                user_ckpt.last_user_pos     = (int64_t) s.task->params.message_spans.last_user_message_pos();
++                if (user_ckpt.do_checkpoint && prompt_state && !prefix_optimistic) {
++                    for (const auto & span : s.task->params.message_spans.spans) {
++                        if (span.role == COMMON_CHAT_ROLE_USER) {
++                            user_ckpt.user_starts.push_back((int64_t) span.pos);
++                        }
++                    }
++                    if (s.state == SLOT_STATE_PROCESSING_PROMPT) {
++                        if (!s.prompt.checkpoints.empty()) {
++                            user_ckpt.has_checkpoints = true;
++                            user_ckpt.last_checkpoint_tokens = (int64_t) s.prompt.checkpoints.back()->n_tokens;
++                        }
++                    } else {
++                        // A STARTED fill erases checkpoints invalidated by the new prompt
++                        // (pos_max > pos_next || n_tokens > n_prefix) before filling; with
++                        // the resolved n_past == 0 only a zero-token, non-positive checkpoint
++                        // can survive into the fill loop.
++                        for (auto it = s.prompt.checkpoints.rbegin(); it != s.prompt.checkpoints.rend(); ++it) {
++                            if ((*it)->n_tokens == 0 && (*it)->pos_max <= 0) {
++                                user_ckpt.has_checkpoints = true;
++                                user_ckpt.last_checkpoint_tokens = 0;
++                                break;
++                            }
++                        }
++                    }
++                    user_ckpt.checkpoint_min_step = (int64_t) params_base.checkpoint_min_step;
++                }
++                server_prefill_plan::slot_req req;
++                req.remaining = r;
++                req.order     = (int64_t) s.task->id;
++                req.slot_id   = (int32_t) k;
++                req.preempted = preempted;
++                req.tail_cut_blocks_completion = mtmd_blocks_completion ||
++                        server_prefill_plan::checkpoint_tail_blocks_completion(tail, text_remaining);
++                req.prefix_optimistic = prefix_optimistic;
++                req.user_ckpt_blocks_completion = server_prefill_plan::user_message_ckpt_blocks_completion(user_ckpt);
++                req.mtmd_blocks_completion = mtmd_blocks_completion;
++                req.fill_break_blocks_completion = fill_break_blocks_completion;
++                active.push_back(k);
++                reqs.push_back(req);
++            }
++        }
++    }
++
 +    // A prompt of a recurrent / hybrid model that goes on past this step takes whole ubatches only (the fill loop,
 +    // issue #538), so a step has room for budget/n_ubatch of them.  With more prompts than that (two are enough when
 +    // -b == -ub) the fair share is less than an ubatch, each prompt is rounded up to one, and the lowest slots took
@@ -6705,7 +7012,51 @@ index 7d7bdcd4e..202ce0354 100644
      // Max-min fair (water-filling) split of the prompt window across the slots that still have prompt tokens
      // to place.  Each pass gives every remaining slot budget/n_active tokens; a slot that needs less leaves
      // the difference in the pool, and the pool is shared again among the slots that can still use it.  The
-@@ -2958,6 +3035,10 @@ private:
+     // result is that nobody fills n_batch first and every active prompt is admitted to every step.  Rotation
+     // makes the tie-break fair across steps.  WIP: wip/session-scheduling/ in the delivery repo.
+-    void share_prompt_budget(std::vector<int32_t> & prompt_budget, int32_t budget) {
++    void share_prompt_budget(std::vector<int32_t> & prompt_budget, int32_t budget, int32_t srtf_budget, int32_t prompt_room) {
+         if (slots.empty()) {
+             return;
+         }
+ 
++        if (prefill_srtf) {
++            std::vector<size_t> active;
++            std::vector<server_prefill_plan::slot_req> reqs;
++            const bool prompt_fill = server_prefill_plan::prompt_fill_this_step(
++                    params_base.cont_batching, (int32_t) batch.size());
++            collect_prefill_reqs(active, reqs, batch.slot_batched, prompt_fill);
++
++            server_prefill_plan::config cfg;
++            cfg.srtf_enabled = true;
++            cfg.starve_limit = prefill_srtf_starve;
++            cfg.recurrent    = model_recurrent;
++            cfg.n_ubatch     = llama_n_ubatch(ctx_tgt);
++            cfg.room         = (int64_t) prompt_room;
++            cfg.paused       = std::any_of(active.begin(), active.end(), [&](size_t k) {
++                return slots[k].state == SLOT_STATE_PREEMPTED;
++            });
++
++            prefill_skipped.resize(slots.size(), 0);
++            std::vector<int32_t> skipped(reqs.size(), 0);
++            for (size_t i = 0; i < reqs.size(); ++i) {
++                skipped[i] = prefill_skipped[active[i]];
++            }
++            const auto plan = server_prefill_plan::plan_prompt_budget(reqs, srtf_budget, cfg, skipped);
++            if (plan.applied) {
++                for (size_t i = 0; i < active.size(); ++i) {
++                    prompt_budget[active[i]] = plan.budget[i];
++                }
++                return;
++            }
++            // plan.applied == false (a paused slot is active): fall through to the legacy share,
++            // which allocates across every live prompt even if the paused one cannot resume yet.
++        }
++
+         std::vector<size_t>  active;
+         std::vector<int64_t> remaining(slots.size(), 0);
+ 
+@@ -2958,6 +3331,10 @@ private:
              remaining[k] = r;
          }
  
@@ -6716,7 +7067,7 @@ index 7d7bdcd4e..202ce0354 100644
          // No permanent starvation: even when the decode tokens have committed the whole window (only
          // possible when n_parallel is at or above n_batch), every active prompt still gets one token.  The
          // batch then exceeds n_batch by at most n_active tokens and the outer llama_process() loop splits it
-@@ -3301,6 +3382,55 @@ private:
+@@ -3301,6 +3678,55 @@ private:
          return true;
      }
  
@@ -6772,7 +7123,7 @@ index 7d7bdcd4e..202ce0354 100644
      bool process_token(completion_token_output & result, server_slot & slot) {
          // remember which tokens were sampled - used for repetition penalties during sampling
          const std::string token_str = result.text_to_send;
-@@ -3312,47 +3442,69 @@ private:
+@@ -3312,47 +3738,69 @@ private:
          }
          slot.has_next_token = true;
  
@@ -6875,7 +7226,7 @@ index 7d7bdcd4e..202ce0354 100644
              slot.truncated      = true;
              slot.stop           = STOP_TYPE_LIMIT_CONTEXT;
              slot.has_next_token = false;
-@@ -3371,7 +3523,7 @@ private:
+@@ -3371,7 +3819,7 @@ private:
  
          const bool hit_token_or_context_limit = slot.stop == STOP_TYPE_LIMIT_TOKEN || slot.stop == STOP_TYPE_LIMIT_CONTEXT;
  
@@ -6884,7 +7235,7 @@ index 7d7bdcd4e..202ce0354 100644
              // require that each new line has a whitespace prefix (i.e. indentation) of at least slot.params.n_indent
              if (slot.task->params.n_indent > 0) {
                  // check the current indentation
-@@ -3410,7 +3562,7 @@ private:
+@@ -3410,7 +3858,7 @@ private:
          }
  
          // check if there is a new line in the generated text
@@ -6893,7 +7244,7 @@ index 7d7bdcd4e..202ce0354 100644
              slot.has_new_line = true;
  
              // if we have seen a new line, we stop after a certain time limit, but only upon another new line
-@@ -3422,7 +3574,7 @@ private:
+@@ -3422,7 +3870,7 @@ private:
              }
          }
  
@@ -6902,7 +7253,7 @@ index 7d7bdcd4e..202ce0354 100644
              slot.stop           = STOP_TYPE_EOS;
              slot.has_next_token = false;
  
-@@ -3516,7 +3668,7 @@ private:
+@@ -3516,7 +3964,7 @@ private:
          queue_results.send(std::move(res));
      }
  
@@ -6911,7 +7262,7 @@ index 7d7bdcd4e..202ce0354 100644
          auto res = std::make_unique<server_task_result_cmpl_partial>();
  
          res->id    = slot.task->id;
-@@ -3532,8 +3684,12 @@ private:
+@@ -3532,8 +3980,12 @@ private:
          if (is_begin) {
              res->is_begin = true;
          } else {
@@ -6926,7 +7277,7 @@ index 7d7bdcd4e..202ce0354 100644
          }
  
          res->n_decoded             = slot.stats.n_gen;
-@@ -3547,7 +3703,7 @@ private:
+@@ -3547,7 +3999,7 @@ private:
          res->oaicompat_cmpl_id = slot.task->params.oaicompat_cmpl_id;
  
          // populate res.probs_output
@@ -6935,7 +7286,7 @@ index 7d7bdcd4e..202ce0354 100644
              res->prob_output = tkn; // copy the token probs
          }
  
-@@ -3572,6 +3728,18 @@ private:
+@@ -3572,6 +4024,18 @@ private:
      }
  
      void send_final_response(server_slot & slot) {
@@ -6954,7 +7305,7 @@ index 7d7bdcd4e..202ce0354 100644
          auto res = std::make_unique<server_task_result_cmpl_final>();
  
          res->id      = slot.task->id;
-@@ -3591,6 +3759,9 @@ private:
+@@ -3591,6 +4055,9 @@ private:
          } else {
              res->content     = std::move(slot.generated);
              res->tokens      = std::move(slot.generated_tokens);
@@ -6964,7 +7315,7 @@ index 7d7bdcd4e..202ce0354 100644
          }
          res->stats           = slot.stats;
          res->prompt          = slot.task->tokens.detokenize(ctx_tgt, true);
-@@ -3613,20 +3784,17 @@ private:
+@@ -3613,20 +4080,17 @@ private:
          res->oaicompat_model   = slot.task->params.oaicompat_model;
          res->oaicompat_cmpl_id = slot.task->params.oaicompat_cmpl_id;
  
@@ -6995,11 +7346,233 @@ index 7d7bdcd4e..202ce0354 100644
          }
  
          res->generation_params = slot.task->params; // copy the parameters
-@@ -6114,7 +6282,19 @@ private:
+@@ -5420,18 +5884,74 @@ private:
+         if (kv_free_step >= 0 && batch.size() > 0) {
+             n_batch_fill = (int32_t) std::min<int64_t>(n_batch, (int64_t) batch.size() + kv_free_step);
+         }
++        // The test is "some slot owes a decode token", not `batch.size() == 0`: slots that cannot batch
++        // together still serialise (two LoRA classes, can_batch_with()), so a generating slot can be left
++        // OUT of this step's batch and `batch.size()` would read zero while a decoder is in fact waiting.
++        // An audio/TTS slot is not in the shared batch either.  Both cases stay chunked here, which is the
++        // safe direction -- a wide step handed to a waiting decoder is exactly the stall this bounds.
++        bool decode_active = false;
++        for (const auto & slot : slots) {
++            if (slot.state == SLOT_STATE_GENERATING) {
++                decode_active = true;
++                break;
++            }
++        }
+         const int64_t t_step_now = ggml_time_us();
+         const int64_t step_us    = prefill_step_start > 0 ? t_step_now - prefill_step_start : 0;
+         if (prefill_step_prev) {
+             prefill_step_us = step_us;
+         }
+         prefill_step_start = t_step_now;
+-        bool prefill_now = true;
+-        if (prefill_duty > 1 && batch.size() > 0) {
+-            const bool steps_left = prefill_idle_steps < prefill_duty - 1;
+-            const bool time_left  = prefill_step_us <= 0 || prefill_idle_us < prefill_step_us;
+-            prefill_now = !(steps_left && time_left);
+-        }
++        // LLAMA_SERVER_PREFILL_SRTF: a prompt that this prefill step can finish (<= one small step
++        // left) is not deferred into a decode-only prefill_duty burst -- finishing it now emits the
++        // first token sooner.  The decision itself lives in server-prefill-plan.h.
++        bool completion_ready = false;
++        int32_t srtf_step_window = 0;
++        if (prefill_srtf && prefill_duty > 1 && n_batch_decode > 0 && !use_mixed_batch()) {
++            std::vector<size_t> active;
++            std::vector<server_prefill_plan::slot_req> reqs;
++            const bool prompt_fill = server_prefill_plan::prompt_fill_this_step(
++                    params_base.cont_batching, (int32_t) n_batch_decode);
++            collect_prefill_reqs(active, reqs, batch.slot_batched, prompt_fill);
++            // real available window: step budget capped by the room left after decode rows
++            // and by n_batch_fill (KV-full stop)
++            const int32_t avail = server_prefill_plan::prompt_step_budget(
++                    n_batch, n_ubatch, prefill_chunk, decode_active,
++                    (int32_t) n_batch_decode, n_batch_fill);
++            completion_ready = server_prefill_plan::any_completion_ready(reqs, avail);
++            if (completion_ready && prefill_fair && !use_mixed_batch()) {
++                // Confirm with the actual SRTF plan for this window: a starved long prompt
++                // ordered ahead of a shorter one can take the whole window, in which case
++                // no prompt finishes this step and duty must not be exempted.
++                server_prefill_plan::config cfg;
++                cfg.srtf_enabled = true;
++                cfg.starve_limit = prefill_srtf_starve;
++                cfg.recurrent    = model_recurrent;
++                cfg.n_ubatch     = llama_n_ubatch(ctx_tgt);
++                cfg.room         = (int64_t) n_batch_fill - (int64_t) batch.size();
++                cfg.paused       = std::any_of(active.begin(), active.end(), [&](size_t k) {
++                    return slots[k].state == SLOT_STATE_PREEMPTED;
++                });
++                prefill_skipped.resize(slots.size(), 0);
++                std::vector<int32_t> skipped(reqs.size(), 0);
++                for (size_t i = 0; i < reqs.size(); ++i) {
++                    skipped[i] = prefill_skipped[active[i]];
++                }
++                const auto plan = server_prefill_plan::plan_prompt_budget(reqs, avail, cfg, skipped);
++                if (plan.applied) {
++                    completion_ready = plan.any_completion;
++                }
++            }
++        }
++        server_prefill_plan::duty_state duty_st;
++        duty_st.srtf_enabled       = prefill_srtf;
++        duty_st.prefill_duty       = prefill_duty;
++        duty_st.batch_size         = (int32_t) batch.size();
++        duty_st.prefill_idle_steps = prefill_idle_steps;
++        duty_st.prefill_idle_us    = prefill_idle_us;
++        duty_st.prefill_step_us    = prefill_step_us;
++        duty_st.completion_ready   = completion_ready;
++        bool prefill_now = server_prefill_plan::decide_prefill_now(duty_st);
+         if (prefill_now) {
+             prefill_idle_steps = 0;
+             prefill_idle_us    = 0;
+@@ -5449,28 +5969,11 @@ private:
+         // and the same kernel launches, so it re-pays the step's fixed cost `b` for nothing).  So it applies
+         // only to a step that carries DECODE work: with nothing generating, the only work in flight is the
+         // prompts themselves and the whole logical window (n_batch, ubatch-split internally) is available.
+-        //
+-        // The test is "some slot owes a decode token", not `batch.size() == 0`: slots that cannot batch
+-        // together still serialise (two LoRA classes, can_batch_with()), so a generating slot can be left
+-        // OUT of this step's batch and `batch.size()` would read zero while a decoder is in fact waiting.
+-        // An audio/TTS slot is not in the shared batch either.  Both cases stay chunked here, which is the
+-        // safe direction -- a wide step handed to a waiting decoder is exactly the stall this bounds.
+-        bool decode_active = false;
+-        for (const auto & slot : slots) {
+-            if (slot.state == SLOT_STATE_GENERATING) {
+-                decode_active = true;
+-                break;
+-            }
+-        }
+-
+         if (!prefill_now) {
+             // a decode-only step: no prompt slot is admitted, and the zero budgets make the fill loop skip
+             // them (its guard is `n_tokens() > 0 && prompt_budget <= 0`)
+         } else {
+             // -1 = follow the ubatch (the default), 0 = no cap, >0 = explicit
+-            const int32_t want   = prefill_chunk > 0 ? prefill_chunk
+-                                 : prefill_chunk < 0 ? (int32_t) n_ubatch
+-                                 : n_batch;
+             // no decoder is waiting: nothing to bound, so the step takes the whole window.  A wide step never
+             // carries a decode token by construction (the decode token is added above, before this), so a
+             // decoder's first contended step is already chunk-bounded -- it only waits out an in-flight
+@@ -5479,11 +5982,14 @@ private:
+             // TTFR there (40.6 s vs 19.5 s).  The number of concurrent PROMPTS is irrelevant: the window is
+             // shared max-min fairly either way, so several prompts prefilling with nothing decoding is still
+             // the uncontended case.
+-            const int32_t cap    = decode_active ? std::min(n_batch, want) : n_batch;
+-            const int32_t budget = std::max(0, cap - (int32_t) batch.size());
++            const int32_t budget = server_prefill_plan::prefill_step_prompt_budget(
++                    n_batch, n_ubatch, prefill_chunk, decode_active, (int32_t) batch.size());
++            srtf_step_window = server_prefill_plan::cap_prompt_budget_by_room(
++                    budget, (int32_t) batch.size(), n_batch_fill);
+ 
+             if (prefill_fair && !use_mixed_batch()) {
+-                share_prompt_budget(prompt_budget, budget);
++                share_prompt_budget(prompt_budget, budget, srtf_step_window,
++                        std::max(0, n_batch_fill - (int32_t) batch.size()));
+             } else {
+                 // kill-switch: keep today's slot-order fill.  The per-step cap is a separate mechanism and
+                 // still applies -- every slot may add up to the whole remaining window, so the lowest slot
+@@ -5499,8 +6005,40 @@ private:
+ 
+         }
+ 
++        // LLAMA_SERVER_PREFILL_SRTF: wait counters are updated after the fill loop from the
++        // tokens actually filled, never from the planned budget.  Snapshot which slots owe
++        // prompt work before the fill loop runs.
++        std::vector<char> srtf_owed_prompt;
++        std::vector<char> srtf_owed_preempted;
++        std::vector<int32_t> srtf_added;
++        if (prefill_srtf) {
++            srtf_owed_prompt.assign(slots.size(), 0);
++            srtf_owed_preempted.assign(slots.size(), 0);
++            srtf_added.assign(slots.size(), 0);
++            for (size_t k = 0; k < slots.size(); ++k) {
++                const auto & s = slots[k];
++                if (!s.is_processing() || s.task == nullptr) {
++                    continue;
++                }
++                if (s.state == SLOT_STATE_PREEMPTED) {
++                    if ((int64_t) s.preempt_tokens.size() > (int64_t) s.prompt.n_tokens()) {
++                        srtf_owed_prompt[k] = 1;
++                        srtf_owed_preempted[k] = 1;
++                    }
++                } else if (s.state == SLOT_STATE_PROCESSING_PROMPT) {
++                    if ((int64_t) s.task->n_tokens() > (int64_t) s.prompt.n_tokens()) {
++                        srtf_owed_prompt[k] = 1;
++                    }
++                } else if (s.state == SLOT_STATE_STARTED) {
++                    if (s.task->n_tokens() > 0) {
++                        srtf_owed_prompt[k] = 1; // the cache prefix is only known inside the fill
++                    }
++                }
++            }
++        }
++
+         // next, batch any pending prompts without exceeding n_batch
+-        if (params_base.cont_batching || batch.size() == 0) {
++        if (server_prefill_plan::prompt_fill_this_step(params_base.cont_batching, (int32_t) batch.size())) {
+             bool add_ok = true; // false means the batch is full, skip remaining slots
+ 
+             iterate(slots, [&](server_slot & slot) {
+@@ -5563,6 +6101,9 @@ private:
+                         slot.prompt.tokens.push_back(cur_tok);
+                         n_recomputed++;
+                     }
++                    if (prefill_srtf) {
++                        srtf_added[slot.id] = n_recomputed;
++                    }
+ 
+                     if (!slot_batched) {
+                         slot_batched = &slot;
+@@ -5967,6 +6508,12 @@ private:
+                             ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
+                             n_swa > 0);
+ 
++                    // LLAMA_SERVER_PREFILL_SRTF: snapshot the prompt progress before this
++                    // fill's media chunks and text rows.  A trailing pure-media step advances
++                    // n_past through media placeholders with no row in the batch
++                    // (n_tokens_cur == 0), and that progress must still be accounted.
++                    const int32_t n_prompt_tokens_before = (int32_t) slot.prompt.n_tokens();
++
+                     // TODO: do the same for all models, then remove process_mtmd_chunk()
+                     if (use_mixed_batch() && !slot.can_split() && input_tokens.has_mtmd) {
+                         if (!add_prompt_mixed(slot)) {
+@@ -6057,6 +6604,15 @@ private:
+                         }
+                     }
+ 
++                    // LLAMA_SERVER_PREFILL_SRTF: this step can reach the end of the prompt (within its
++                    // budget and batch room).  The artificial 4-token checkpoint tail is then skipped so
++                    // the prompt emits its first token in this step instead of a tiny follow-up step.
++                    const int64_t prompt_remaining = (int64_t) slot.task->n_tokens() - (int64_t) n_prompt_start;
++                    const bool completes_this_step = prefill_srtf &&
++                        server_prefill_plan::prompt_completes_in_step(
++                                prompt_remaining, n_prompt_budget,
++                                (int64_t) n_batch_fill - (int64_t) batch.size());
++
+                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch_fill &&
+                            (int32_t) slot.prompt.n_tokens() - n_prompt_start < n_prompt_budget) {
+                         // get next token to process
+@@ -6114,25 +6670,40 @@ private:
                          //  - 4 + n_ubatch
                          //  - 4
                          // ref: https://github.com/ggml-org/llama.cpp/pull/20288
 -                        if (do_checkpoint) {
+-                            static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
+-
+-                            bool should_break = false;
+-                            for (int offset : checkpoint_offsets) {
+-                                const int n_last = std::min(n_batch, offset);
+-                                if (slot.task->n_tokens() == slot.prompt.n_tokens() + n_last) {
+-                                    should_break = true;
+-                                    break;
+-                                }
+-                            }
+-                            if (should_break) {
+-                                break;
+-                            }
 +                        // LLAMA_SERVER_CKPT_SHORT_TAIL=K (opt-in, default 0 = off; 0 restores the pre-change split):
 +                        // no break when this batch started with at most K prompt tokens left.  The break costs a
 +                        // forward pass of its own plus a state copy.  A restore near the end of the prompt then uses
@@ -7008,15 +7581,66 @@ index 7d7bdcd4e..202ce0354 100644
 +                        // an mtmd chunk in this fill: that batch takes no checkpoint (has_mtmd), so the break is its
 +                        // only one.  The prompt runs as one chunk instead of two, so the output equals that of
 +                        // --ctx-checkpoints 0 for such prompts.
-+                        static const int ckpt_short_tail = [] {
-+                            const char * e = getenv("LLAMA_SERVER_CKPT_SHORT_TAIL");
-+                            return e != nullptr ? std::max(0, atoi(e)) : 0;
-+                        }();
-+                        if (do_checkpoint && (has_mtmd || (int32_t) slot.task->n_tokens() - n_prompt_start > ckpt_short_tail)) {
-                             static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
++                        server_prefill_plan::ckpt_tail_input tail;
++                        tail.srtf_enabled        = prefill_srtf;
++                        tail.skip_tail_on_completion = prefill_srtf_skip_tail;
++                        tail.completes_this_step = completes_this_step;
++                        tail.do_checkpoint       = do_checkpoint;
++                        tail.has_mtmd            = has_mtmd;
++                        tail.task_tokens         = (int64_t) slot.task->n_tokens();
++                        tail.prompt_tokens       = (int64_t) slot.prompt.n_tokens();
++                        tail.n_prompt_start      = (int64_t) n_prompt_start;
++                        tail.n_batch             = n_batch;
++                        tail.n_ubatch            = n_ubatch;
++                        tail.ckpt_short_tail     = ckpt_short_tail;
++                        if (server_prefill_plan::should_break_checkpoint_tail(tail)) {
++                            break;
+                         }
+                     }
  
-                             bool should_break = false;
-@@ -7529,7 +7709,33 @@ static json get_res_models(const server_context_meta & meta) {
+                     // the number of tokens added to the batch for the current slot
+                     const auto n_tokens_cur = batch.size() - n_tokens_prev;
++                    if (prefill_srtf) {
++                        // Count the actual prompt progress: media placeholder tokens decoded
++                        // in this fill advance n_past without adding a batch row, so a
++                        // trailing pure-media step has n_tokens_cur == 0 but is not stalled.
++                        const int32_t n_prompt_added = (int32_t) slot.prompt.n_tokens() - n_prompt_tokens_before;
++                        srtf_added[slot.id] = std::max<int32_t>((int32_t) n_tokens_cur, n_prompt_added);
++                    }
+ 
+                     SLT_DBG(slot, "fair share: budget = %d, added = %d, batch = %d / %d\n",
+                             n_prompt_budget, (int32_t) n_tokens_cur, (int32_t) batch.size(), n_batch);
+@@ -6202,6 +6773,29 @@ private:
+             });
+         }
+ 
++        // LLAMA_SERVER_PREFILL_SRTF: strict actual-fill wait update.  A slot that was
++        // planned but filtered out, or that actually filled 0 tokens, increments its wait
++        // and is never cleared.
++        if (prefill_srtf) {
++            prefill_skipped.resize(slots.size(), 0);
++            for (size_t k = 0; k < slots.size(); ++k) {
++                if (!srtf_owed_prompt[k]) {
++                    prefill_skipped[k] = 0;
++                    continue;
++                }
++                bool completed = false;
++                if (srtf_added[k] > 0 && slots[k].task != nullptr) {
++                    if (srtf_owed_preempted[k]) {
++                        completed = slots[k].prompt.n_tokens() >= (int32_t) slots[k].preempt_tokens.size();
++                    } else {
++                        completed = slots[k].prompt.n_tokens() == slots[k].task->n_tokens();
++                    }
++                }
++                prefill_skipped[k] = server_prefill_plan::next_wait_steps(
++                        prefill_skipped[k], srtf_added[k], completed, srtf_step_window);
++            }
++        }
++
+         // Current-batch PLE prefetch with real history, normal priority: this batch's rows
+         // (including a generated decode token) are fetched before any advisory next-chunk work,
+         // so the gather never waits behind a lookahead backlog.  Media placeholders are kept
+@@ -7529,7 +8123,33 @@ static json get_res_models(const server_context_meta & meta) {
      };
  }
  
@@ -7051,7 +7675,7 @@ index 7d7bdcd4e..202ce0354 100644
      // note: do NOT use ctx_server here, otherwise it's not possible to use this during sleep
  
      task_params tparams;
-@@ -7567,6 +7773,9 @@ static json get_res_props(const server_context_meta & meta, const common_params
+@@ -7567,6 +8187,9 @@ static json get_res_props(const server_context_meta & meta, const common_params
          { "is_sleeping",                 is_sleeping },
          { "cors_proxy_enabled",          params.ui_mcp_proxy },
      };
@@ -7061,7 +7685,7 @@ index 7d7bdcd4e..202ce0354 100644
  
      if (!params.server_connect_code.empty()) {
          props["connect_code"] = params.server_connect_code;
-@@ -7767,7 +7976,7 @@ void server_routes::init_routes() {
+@@ -7767,7 +8390,7 @@ void server_routes::init_routes() {
              std::unique_lock<std::mutex> lock(mutex_cache);
              res->ok(cached_props);
          } else {
@@ -7070,7 +7694,7 @@ index 7d7bdcd4e..202ce0354 100644
          }
          return res;
      };
-@@ -9241,7 +9450,7 @@ void server_routes::update_cached_responses(bool is_sleeping) {
+@@ -9241,7 +9864,7 @@ void server_routes::update_cached_responses(bool is_sleeping) {
  
      if (is_sleeping) {
          cached_models  = get_res_models(*meta);
